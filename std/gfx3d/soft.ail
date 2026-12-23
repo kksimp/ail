@@ -1304,9 +1304,17 @@ pub fn settled(
             y1 := (y0 + 1).min(h - 1)
             tx := fx - x0.to_float()
             ty := fy - y0.to_float()
-            # Only where the frame before showed this surface there: not
-            # what has moved away or come into view since.
-            if not (gfx3d.smooth_same(block, before_depth[y0 * w + x0], qz) or gfx3d.smooth_same(block, before_depth[y0 * w + x1], qz) or gfx3d.smooth_same(block, before_depth[y1 * w + x0], qz) or gfx3d.smooth_same(block, before_depth[y1 * w + x1], qz))
+            # Only where the frame before showed this surface there, in one
+            # of the nine pixels about the place: not what has moved away or
+            # come into view since.
+            mx := qx.to_int().min(w - 1)
+            my := qy.to_int().min(h - 1)
+            mut same := false
+            for j in (my - 1).max(0)..(my + 2).min(h)
+                for i in (mx - 1).max(0)..(mx + 2).min(w)
+                    if gfx3d.smooth_same(block, before_depth[j * w + i], qz)
+                        same = true
+            if not same
                 continue
             for c in 0..3
                 mut low := 255
@@ -1339,8 +1347,11 @@ pub fn draw_deep(
     h int,
     textures List[gfx3d.Texture] = [],
     shaders List[gfx3d.Shader] = [],
+    count int = 0,
 )(List[u8], List[float])
     requires w > 0 and h > 0
+    # The camera's matrix, shaken in frame `count` of smoothing (std.gfx3d.70).
+    seen := scene.shaken(count, w, h)
     mut px := [0.to_u8() for _ in 0..w * h * 4]
     back := scene.background
     for at in 0..w * h
@@ -1393,7 +1404,7 @@ pub fn draw_deep(
         if not scene.camera.sees(item.model(), low, high)
             continue
         mesh, model := blown(scene, item, meshes[item.mesh].posed(item.pose))
-        mvp := scene.camera.view_proj.mul(model)
+        mvp := seen.mul(model)
         nm := item.normal_matrix()
         lmm := lm.mul(model)
         tex := picture_of(textures, item.texture)
@@ -1451,7 +1462,7 @@ pub fn draw_deep(
         shine_air(mut px, depth, block, scene, map, slots, lm, w, h)
     if block := hazes
         glow_air(mut px, depth, block, scene, w, h)
-    sparkle(mut px, depth, scene, textures, w, h)
+    sparkle(mut px, depth, scene, textures, w, h, seen)
     if block := scene.bloom_block(w, h)
         glow(mut px, block, w, h)
     (px, depth)
@@ -1471,12 +1482,13 @@ fn sparkle(
     textures List[gfx3d.Texture],
     w int,
     h int,
+    seen gfx3d.Mat4,
 )
     records, groups := scene.sparks()
     if groups.len() == 0
         return
     right, up := scene.camera.axes()
-    m := scene.camera.view_proj.m
+    m := seen.m
     packed := bytes.from_list(records)
     mut n := 0
     for group in groups

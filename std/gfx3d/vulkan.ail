@@ -551,6 +551,8 @@ pub struct Vulkan
     glow Glow? = none
     ## Smoothing over frames (std.gfx3d.70), for the size it was last used at.
     settle Settle? = none
+    ## How many frames smoothing over frames has drawn since a cut.
+    smooth_count int = 0
     beams Beams? = none
     other_beams Beams? = none
     ## What the halos' pass made (std.gfx3d.59), as `beams`.
@@ -2780,8 +2782,9 @@ fn Vulkan.record(
     u32_at(scissor, 12, h)
     buffers := rec(48)
     offsets := rec(48)
-    # Vulkan's clip space has y down, so the second row is negated.
-    mut to_clip := scene.camera.view_proj.m
+    # Vulkan's clip space has y down, so the second row is negated. The
+    # matrix is the camera's, shaken when frames are smoothed (std.gfx3d.70).
+    mut to_clip := scene.shaken(self.smooth_count, w, h).m
     for i in 0..4
         to_clip[i * 4 + 1] = 0.0 - to_clip[i * 4 + 1]
     push := rec(128)
@@ -3080,6 +3083,7 @@ pub fn Vulkan.draw(
         self.record_map(squares, plan, scene)?
     self.stamp(1)
     c4 := time.mono_ns()
+    self.cut_smoothing(scene)
     self.record(scene, lm, plan, target, false, post: post)
     self.settle_frame(scene, target, post, false)?
     unsafe
@@ -3984,6 +3988,12 @@ fn Vulkan.settling(mut self, target Target) Settle ! VulkanError
     self.settle = made
     made
 
+## Starts the count of smoothed frames afresh at a cut (std.gfx3d.70).
+fn Vulkan.cut_smoothing(mut self, scene gfx3d.Scene)
+    if how := scene.smoothing
+        if how.cut
+            self.smooth_count = 0
+
 ## After `record`: mixes the frame with the one before (std.gfx3d.70), keeps
 ## it for the next, and with `over` draws the window's overlay on it. The
 ## frame is left as `record` leaves it, to be copied from (layout 6).
@@ -3996,6 +4006,7 @@ fn Vulkan.settle_frame(
 ) ! VulkanError
     if scene.smoothing == none
         return
+    self.smooth_count += 1
     mut made := self.settling(target)?
     parts := post else return
     creases := parts.creases else return
@@ -4710,6 +4721,7 @@ pub fn Vulkan.present(
         self.record_map(squares, plan, scene)?
     self.stamp(1)
     # With smoothing over frames the overlay is drawn after it (std.gfx3d.70).
+    self.cut_smoothing(scene)
     self.record(scene, lm, plan, target, scene.smoothing == none, post: post)
     self.settle_frame(scene, target, post, true)?
     # Layouts: undefined 0, transfer destination 7, present 1000001002.

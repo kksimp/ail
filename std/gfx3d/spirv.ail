@@ -4185,6 +4185,7 @@ pub fn smooth_fragment_words() List[int]
     mut high := List[int]()
     mut along := List[int]()
     mut beside := List[List[int]]()
+    mut about := List[List[int]]()
     for axis in 0..2
         size := emit(mut m, 81, c.float_t, [how, axis + 1])
         last := emit(mut m, 130, c.int_t, [emit(mut m, 110, c.int_t, [size]), c.c1])
@@ -4209,6 +4210,24 @@ pub fn smooth_fragment_words() List[int]
             c.c0,
             last,
         ]))
+        mid := emit(mut m, 12, c.int_t, [c.glsl, 45, emit(mut m, 110, c.int_t, [q]), c.c0, last])
+        about.push([
+            emit(mut m, 12, c.int_t, [
+                c.glsl,
+                45,
+                emit(mut m, 128, c.int_t, [mid, minus]),
+                c.c0,
+                last,
+            ]),
+            mid,
+            emit(mut m, 12, c.int_t, [
+                c.glsl,
+                45,
+                emit(mut m, 128, c.int_t, [mid, c.c1]),
+                c.c0,
+                last,
+            ]),
+        ])
         own := if axis == 0 then x else y
         beside.push([
             emit(mut m, 12, c.int_t, [
@@ -4246,11 +4265,12 @@ pub fn smooth_fragment_words() List[int]
         emit(mut m, 133, c.float_t, [twentieth, emit(mut m, 12, c.float_t, [c.glsl, 4, expected])]),
         fiftieth,
     ])
+    # One of the nine texels about the place: `about` for x and for y. A
+    # depth of 1 is no surface, the same only as another such.
+    gone := emit(mut m, 190, c.bool_t, [deep, c.one])
     mut same := 0
-    mut lines := List[int]()
-    for row in [low[1], high[1]]
-        mut pair := List[int]()
-        for column in [low[0], high[0]]
+    for row in about[1]
+        for column in about[0]
             found := emit(mut m, 81, c.float_t, [
                 emit(mut m, 95, c.v4, [
                     emit(mut m, 100, c.image_t, [emit(mut m, 61, c.sampled_t, [depths_before])]),
@@ -4275,12 +4295,18 @@ pub fn smooth_fragment_words() List[int]
                 )]),
                 slack,
             ])
-            same = if same == 0 then near_enough else emit(
-                mut m,
-                166,
-                c.bool_t,
-                [same, near_enough],
-            )
+            none_there := emit(mut m, 190, c.bool_t, [found, c.one])
+            # OpSelect is 169.
+            alike := emit(mut m, 169, c.bool_t, [
+                emit(mut m, 166, c.bool_t, [none_there, gone]),
+                emit(mut m, 167, c.bool_t, [none_there, gone]),
+                near_enough,
+            ])
+            same = if same == 0 then alike else emit(mut m, 166, c.bool_t, [same, alike])
+    mut lines := List[int]()
+    for row in [low[1], high[1]]
+        mut pair := List[int]()
+        for column in [low[0], high[0]]
             pair.push(emit(mut m, 95, c.v4, [
                 emit(mut m, 100, c.image_t, [emit(mut m, 61, c.sampled_t, [before])]),
                 emit(mut m, 80, c.iv2, [column, row]),

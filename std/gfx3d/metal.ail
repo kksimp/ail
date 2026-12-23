@@ -678,7 +678,8 @@ SHADERS := """
         int last_x = int(s.how.y) - 1;
         int last_y = int(s.how.z) - 1;
         float4 now = frame.read(uint2(x, y));
-        float4 there = s.back * float4(pos.x, pos.y, deep.read(uint2(x, y)).x, 1.0);
+        float own = deep.read(uint2(x, y)).x;
+        float4 there = s.back * float4(pos.x, pos.y, own, 1.0);
         if (there.w <= 1.0e-6) return now;
         float qx = there.x / there.w;
         float qy = there.y / there.w;
@@ -707,11 +708,19 @@ SHADERS := """
         float qz = there.z / there.w;
         float expected = s.more.x * qz / (1.0 + s.more.y * qz);
         float slack = 0.05 * abs(expected) + 0.02;
+        // One of the nine pixels about the place; a depth of 1 is no
+        // surface, the same only as another such.
+        int mx = min(int(qx), last_x);
+        int my = min(int(qy), last_y);
         bool same = false;
-        for (int j = 0; j < 2; j++) \{
-            for (int i = 0; i < 2; i++) \{
-                float found = deep_before.read(uint2(i == 0 ? x0 : x1, j == 0 ? y0 : y1)).x;
-                if (abs(s.more.x * found / (1.0 + s.more.y * found) - expected) <= slack) same = true;
+        for (int j = -1; j < 2; j++) \{
+            for (int i = -1; i < 2; i++) \{
+                float found = deep_before.read(uint2(clamp(mx + i, 0, last_x), clamp(my + j, 0, last_y))).x;
+                if (found >= 1.0 || own >= 1.0) \{
+                    if (found >= 1.0 && own >= 1.0) same = true;
+                } else if (abs(s.more.x * found / (1.0 + s.more.y * found) - expected) <= slack) \{
+                    same = true;
+                }
             }
         }
         if (!same) return now;
@@ -1003,6 +1012,8 @@ pub struct Metal
     kept List[int] = []
     ## The depths of the last frame.
     kept_deep int = 0
+    ## How many frames smoothing over frames has drawn since a cut.
+    smooth_count int = 0
     kept_turn int = -1
     kept_vp gfx3d.Mat4? = none
     ## `Scene.lamps_in_order` of the frame being drawn (std.gfx3d.58).
@@ -1767,9 +1778,10 @@ fn frame_values(
     alpha float,
     slots List[float],
     last float = -1.0,
+    vp gfx3d.Mat4? = none,
 ) List[float]
     mut block := List[float]()
-    block.extend(scene.camera.view_proj.m)
+    block.extend((vp else scene.camera.view_proj).m)
     block.extend(lm.m)
     block.extend(sight_of(scene.camera))
     block.extend([
@@ -2586,6 +2598,13 @@ fn Metal.run(
     mut enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
     mut draws := 0
     mut indices := 0
+    # The camera's matrix, shaken when frames are smoothed (std.gfx3d.70).
+    if how := scene.smoothing
+        if how.cut
+            self.smooth_count = 0
+    shaken := scene.shaken(self.smooth_count, self.w, self.h)
+    if scene.smoothing != none
+        self.smooth_count += 1
     unsafe
         f := mem.alloc(FRAME_FLOATS * 4, 0.to_u8())
         ptr := address(f)
@@ -2611,7 +2630,15 @@ fn Metal.run(
                 if owed
                     owed = false
                     msg0(enc, "endEncoding")
-                    put_floats(f, frame_values(scene, lm, swap, 1.0, slots, last: last_copy))
+                    put_floats(f, frame_values(
+                        scene,
+                        lm,
+                        swap,
+                        1.0,
+                        slots,
+                        last: last_copy,
+                        vp: shaken,
+                    ))
                     enc = self.resume_main(command, pass_desc, last_resolve, scene, ptr, swap)
                     current = 0
                     written = -1.0
@@ -2646,7 +2673,15 @@ fn Metal.run(
             alpha := if blending then item.alpha.min(1.0) else 2.0
             if alpha != written
                 written = alpha
-                put_floats(f, frame_values(scene, lm, swap, alpha, slots, last: last_copy))
+                put_floats(f, frame_values(
+                    scene,
+                    lm,
+                    swap,
+                    alpha,
+                    slots,
+                    last: last_copy,
+                    vp: shaken,
+                ))
                 msg3(enc, "setVertexBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 3)
                 msg3(enc, "setFragmentBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 0)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.positions, 0, 0)
@@ -2673,13 +2708,13 @@ fn Metal.run(
             indices += mesh.count * run.count
         if owed
             msg0(enc, "endEncoding")
-            put_floats(f, frame_values(scene, lm, swap, 1.0, slots, last: last_copy))
+            put_floats(f, frame_values(scene, lm, swap, 1.0, slots, last: last_copy, vp: shaken))
             enc = self.resume_main(command, pass_desc, last_resolve, scene, ptr, swap)
         if groups.len() > 0
             right, up := scene.camera.axes()
             facing := mem.alloc(32, 0.to_u8())
             put_floats(facing, [right.x, right.y, right.z, 0.0, up.x, up.y, up.z, 0.0])
-            put_floats(f, frame_values(scene, lm, swap, 1.0, slots))
+            put_floats(f, frame_values(scene, lm, swap, 1.0, slots, vp: shaken))
             msg1(enc, "setDepthStencilState:", self.clear_depth)
             msg1(enc, "setCullMode:", 0)
             msg3(enc, "setVertexBytes:length:atIndex:", address(facing), 32, 1)

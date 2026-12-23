@@ -37,6 +37,8 @@ pub struct Renderer
     before List[u8] = []
     before_depth List[float] = []
     before_w int = 0
+    ## How many frames smoothing over frames has drawn since a cut.
+    before_count int = 0
     before_vp gfx3d.Mat4? = none
 
 ## The GPU when there is one std.gfx3d supports, else the CPU. `AIL_3D=software`
@@ -506,6 +508,9 @@ fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
         # A frame without smoothing, as `capture` draws, leaves the last one be.
         px = soft.draw(self.meshes, scene, w, h, textures: self.textures, shaders: self.shaders)
     else
+        if how := scene.smoothing
+            if how.cut
+                self.before_count = 0
         now, depth := soft.draw_deep(
             self.meshes,
             scene,
@@ -513,7 +518,9 @@ fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
             h,
             textures: self.textures,
             shaders: self.shaders,
+            count: self.before_count,
         )
+        self.before_count += 1
         px = now
         # Only a frame of the same size is taken from.
         fits := self.before.len() == w * h * 4 and self.before_w == w

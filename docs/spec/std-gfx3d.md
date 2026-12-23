@@ -706,25 +706,35 @@ surface that lies flat. *(ADR 1741)*
 **std.gfx3d.70** — With `Scene.smoothing` set, a renderer keeps the frame it
 shows and the depths of its solid items, and the next frame of the same size
 is smoothed with it after everything else of the frame, before the overlay.
-For a pixel with a solid item's depth `z` (below 1) at its middle `(x, y)`,
-the matrix `to_pixel * before * inverse(view_proj) * to_clip`, of this frame's
-camera and the one `before`, gives its place `(qx, qy)` and depth `qz` in the
-frame before (`smooth_block`, `smooth_from`). The pixel changes only when
-that place lies in the picture, in front of that camera, and one of the four
-pixels around it showed in the frame before a surface whose distance from
-that camera differs from the expected one, of `qz`, by no more than a
-twentieth of it and 0.02 (`smooth_same`): then each of red, green and blue
-becomes `now + (held - now) * keep` (`smooth_mix`), where `held` is the frame
-before read between those four pixels, kept between the least and the most of
-the nine pixels around the pixel in this frame, and `keep` is
-`Smoothing.keep`, at most 0.98. Every other pixel, the first frame, a frame
-of another size and a frame with `cut` set are left as drawn. Nothing follows
+With `Smoothing.shake` (the default) the items and particles of frame number
+`n`, counted from 0 at the renderer's first smoothed frame and again from a
+frame with `cut`, are drawn moved by `shake_at(n)` pixels to the right and up
+(`Scene.shaken`): eight places in turn, each from -0.5 to under 0.5 of a
+pixel, the numbers 1 to 8 written in twos and in threes and turned about the
+point. Everything else of the frame (the sky, shadows, what reads the depths)
+is worked out with the camera as given. For a pixel with depth `z` at its
+middle `(x, y)`, the matrix `to_pixel * before * inverse(view_proj) *
+to_clip`, of this frame's camera and the one `before`, both as given, gives
+its place `(qx, qy)` and depth `qz` in the frame before (`smooth_block`,
+`smooth_from`); `qz` is 1, no surface, when `z` is 1. The pixel changes only
+when that place lies in the picture, in front of that camera, and one of the
+nine pixels about it showed in the frame before the same surface
+(`smooth_same`): none when `qz` is 1, otherwise one whose distance from that
+camera differs from the expected one, of `qz`, by no more than a twentieth of
+it and 0.02. Then each of red, green and blue becomes `now + (held - now) *
+keep` (`smooth_mix`), where `held` is the frame before read between the four
+pixels around the place, kept between the least and the most of the nine
+pixels around the pixel in this frame, and `keep` is `Smoothing.keep`, at
+most 0.98. Every other pixel, the first frame, a frame of another size and a
+frame with `cut` set are left as drawn. So a view that stands still comes,
+with the shake, to what many samples a pixel would show, an edge or a line
+thinner than a pixel included, and without it is not changed. Nothing follows
 an item's own movement: where a surface comes into view the pixel is this
 frame's, so a moving item leaves no trail, and a surface that moves within
 itself (a patterned item sliding along its own plane) loses contrast at its
-edges of color while it moves, the more the larger `keep`. A view that stands
-still is not changed. Alpha is not changed. A renderer drawing without
-smoothing leaves what it kept alone. *(ADR 1742)*
+edges of color while it moves, the more the larger `keep`. Alpha is not
+changed. A renderer drawing without smoothing leaves what it kept, and the
+count of frames, alone. *(ADR 1742)*
 
 Each pixel then gains the sun's color times `diffuse`, `shafts` and the mean
 of the 5 by 5 texels around it. Along each axis the pixel lies `u = (x + 0.5)

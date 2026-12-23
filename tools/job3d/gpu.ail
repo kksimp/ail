@@ -740,7 +740,7 @@ fn settled(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
     scene.light = gfx3d.Light(dir: gfx3d.v3(-0.3, -0.7, -0.6).unit(), ambient: 0.35, diffuse: 0.65)
     plain := gpu.render(scene, 256, 256)?
     plain_cpu := cpu.render(scene, 256, 256)?
-    scene.smoothing = gfx3d.Smoothing(keep: 0.9)
+    scene.smoothing = gfx3d.Smoothing(keep: 0.9, shake: false)
     _ := gpu.render(scene, 256, 256)?
     _ := cpu.render(scene, 256, 256)?
     still := gpu.render(scene, 256, 256)?
@@ -768,6 +768,40 @@ fn settled(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
                     changed += 1
         print("smoothing, the view moved {step}: {off} of 65536 pixels differ {off < 2500}")
         print("  and it changes {changed} pixels, some {changed > 300}")
+    # With the view shaken by part of a pixel a frame: a still view comes to
+    # softer edges, the same on both, and a moving one stays the same on both.
+    scene.camera = gfx3d.orbit(origin, 9.0, 0.3, 0.4, 50.0, 1.0)
+    scene.smoothing = gfx3d.Smoothing(keep: 0.9, cut: true)
+    _ := gpu.render(scene, 256, 256)?
+    _ := cpu.render(scene, 256, 256)?
+    scene.smoothing = gfx3d.Smoothing(keep: 0.9)
+    for step in 0..12
+        if step >= 10
+            scene.camera = gfx3d.orbit(
+                origin,
+                9.0,
+                0.3 + 0.02 * (step - 9).to_float(),
+                0.4,
+                50.0,
+                1.0,
+            )
+        a := gpu.render(scene, 256, 256)?
+        b := cpu.render(scene, 256, 256)?
+        if step < 9
+            continue
+        mut off := 0
+        mut changed := 0
+        for y in 0..256
+            for x in 0..256
+                if not alike(a.pixel(x, y), b.pixel(x, y))
+                    off += 1
+                if not alike(a.pixel(x, y), plain.pixel(x, y))
+                    changed += 1
+        if step == 9
+            print("smoothing, shaken and still: {off} of 65536 pixels differ {off < 2500}")
+            print("  and it changes {changed} pixels, some {changed > 100}")
+        else
+            print("smoothing, shaken and moved {step - 9}: {off} of 65536 pixels differ {off < 2500}")
     _ := plain_cpu
 
 ## Meshes replaced and removed on the GPU between frames, under an item turned

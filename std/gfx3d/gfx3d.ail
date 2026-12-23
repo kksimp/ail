@@ -3151,6 +3151,10 @@ pub BLOOM_SHRINK := 8
 ## showed a surface at the same distance there.
 pub struct Smoothing
     pub keep float = 0.9
+    ## Whether the view is shaken by part of a pixel from frame to frame
+    ## (`shake_at`), so that a view that stands still is smoothed too: an edge
+    ## and a thin line come to what many samples a pixel would give.
+    pub shake bool = true
     ## A frame that takes nothing from the one before: the first after a cut.
     pub cut bool = false
 
@@ -3209,18 +3213,60 @@ pub fn Scene.smooth_block(self, before Mat4?, w int, h int) List[float]?
     out
 
 ## Where the frame before showed what the pixel with its middle at (`x`, `y`)
-## and depth `z` shows now, and at which depth, by `Scene.smooth_block`;
-## `none` behind that camera.
+## and depth `z` shows now, and at which depth (1, no surface, for a `z` of
+## 1), by `Scene.smooth_block`; `none` behind that camera.
 pub fn smooth_from(block List[float], x float, y float, z float)(float, float, float)?
     qw := block[3] * x + block[7] * y + block[11] * z + block[15]
     if qw <= 1.0e-6
         return none
-    ((block[0] * x + block[4] * y + block[8] * z + block[12]) / qw, (block[1] * x + block[5] * y + block[9] * z + block[13]) / qw, (block[2] * x + block[6] * y + block[10] * z + block[14]) / qw)
+    ((block[0] * x + block[4] * y + block[8] * z + block[12]) / qw, (block[1] * x + block[5] * y + block[9] * z + block[13]) / qw, (if z >= 1.0 then 1.0 else (block[2] * x + block[6] * y + block[10] * z + block[14]) / qw))
+
+## By how much of a pixel, to the right and up, the view is shaken in frame
+## number `count` of smoothing over frames (std.gfx3d.70): eight places in
+## turn, each from -0.5 to under 0.5, that fill a pixel evenly (the sequence
+## that halves, against the one that thirds).
+pub fn shake_at(count int)(float, float)
+    n := count.max(0) % 8 + 1
+    mut x := 0.0
+    mut part := 0.5
+    mut left := n
+    while left > 0
+        if left % 2 == 1
+            x += part
+        part = part / 2.0
+        left = left / 2
+    mut y := 0.0
+    part = 1.0 / 3.0
+    left = n
+    while left > 0
+        y += (left % 3).to_float() * part
+        part = part / 3.0
+        left = left / 3
+    (x - 0.5, y - 0.5)
+
+## The camera's matrix for frame number `count` of a `w` by `h` picture: the
+## camera's own, moved by `shake_at` when the scene smooths over frames with
+## `shake` (std.gfx3d.70).
+pub fn Scene.shaken(self, count int, w int, h int) Mat4
+    how := self.smoothing else return self.camera.view_proj
+    if not how.shake
+        return self.camera.view_proj
+    sx, sy := shake_at(count)
+    kx := 2.0 * sx / w.to_float()
+    ky := 2.0 * sy / h.to_float()
+    mut m := self.camera.view_proj.m
+    for c in 0..4
+        m[c * 4] = m[c * 4] + kx * m[c * 4 + 3]
+        m[c * 4 + 1] = m[c * 4 + 1] + ky * m[c * 4 + 3]
+    Mat4(m: m)
 
 ## Whether the depth `found` in the frame before is the surface expected at
 ## depth `expected` there (std.gfx3d.70): their distances by that frame's
-## curve differ by no more than a twentieth of the expected one and 0.02.
+## curve differ by no more than a twentieth of the expected one and 0.02, or
+## both are no surface at all (a depth of 1).
 pub fn smooth_same(block List[float], found float, expected float) bool
+    if found >= 1.0 or expected >= 1.0
+        return found >= 1.0 and expected >= 1.0
     a := block[20] * found / (1.0 + block[21] * found)
     b := block[20] * expected / (1.0 + block[21] * expected)
     (a - b).abs() <= 0.05 * b.abs() + 0.02

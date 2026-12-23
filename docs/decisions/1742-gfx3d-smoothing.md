@@ -25,8 +25,15 @@ distance (within a twentieth and 0.02); elsewhere the pixel stays as drawn.
   `smooth_same` and `smooth_mix` are the formulas, and the CPU and GPU pictures are compared in `tools/job3d/gpu.ail`.
 - No per-item movement is recorded. The depth test stands in for it: what an item uncovers or covers is a surface
   at another distance, so it is this frame's pixel and nothing trails.
-- The view is not shaken from frame to frame, so a still view is unchanged (and stays exactly testable). The gain
-  is in movement, where the flicker is.
+- `shake` (on by default) moves what is drawn by part of a pixel each frame, eight places in turn (`shake_at`),
+  and the mixing puts the frames back together: a view that stands still comes to what many samples a pixel show,
+  so edges are clean and a wire thinner than a pixel is whole (a still slanted wire a third of a pixel wide is less
+  than half as far from the picture drawn four times as large as the plain frame is). The count of frames is the
+  renderer's, so two renderers given the same frames shake alike and their pictures can still be compared.
+  Without `shake` only movement is smoothed, and a still view is unchanged.
+- Only the items and particles are shaken. The sky, the shadows and the passes that read the depths use the camera
+  as given; what they are off by is under a pixel and smoothed with the rest.
+- A pixel with no surface (depth 1) is the same only as another such, so the background behind an edge takes part.
 - Cost when off: none, no pass and no picture is made. When on: one pass over the frame and two copies; on Vulkan
   and Metal the frame is resolved into a picture of its own first.
 
@@ -47,8 +54,9 @@ distance (within a twentieth and 0.02); elsewhere the pixel stays as drawn.
 - **A picture of every pixel's movement** (motion vectors) written by the main pass. Cures the sliding pattern, at
   a second color attachment, the previous matrix of every item in its record, and a second set of bones. Too dear
   for what is left; the block's layout leaves room to add it.
-- **Shaking the view by part of a pixel each frame**, which also smooths a still view. Makes every frame differ, so
-  no picture could be compared exactly any more, and needs sharpening after.
+- **No shake.** The first version: only movement was smoothed, and a still picture gained nothing over the four
+  samples a pixel the GPUs already take. Kept as `shake: false`.
+- **A sharpening pass after the mixing.** Textures soften slightly under the shake; not yet worth a pass.
 - **No depth test, the neighbours' clamp alone.** Simpler by one picture; thin fast things nearly vanished.
 - **Mixing without the clamp.** Trails behind everything that moves.
 
