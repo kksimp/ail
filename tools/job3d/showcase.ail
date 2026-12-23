@@ -32,11 +32,14 @@ struct Kit
     road_rough int
     brick_bumps int
     bark_bumps int
+    square int
+    puff int
     trunk int
     card int
     blade int
     bulb int
     leaves int
+    crowns List[int]
     grass int
     windows int
     white int
@@ -259,6 +262,34 @@ fn dusk(side int) image.Image ! image.ImageError
             ])
     image.image(n, n, bytes.from_list(px))
 
+## A soft round puff: white, clear towards its edge, uneven inside.
+fn puff(seed int) image.Image ! image.ImageError
+    n := 64
+    mut px := List[u8]()
+    for y in 0..n
+        for x in 0..n
+            fx := (x.to_float() + 0.5) / n.to_float() * 2.0 - 1.0
+            fy := (y.to_float() + 0.5) / n.to_float() * 2.0 - 1.0
+            round := (1.0 - (fx * fx + fy * fy)).max(0.0)
+            uneven := 0.55 + 0.45 * lumps(x, y, 16, 4, seed)
+            px.extend([
+                255.to_u8(),
+                255.to_u8(),
+                255.to_u8(),
+                (round * round * uneven * 255.0).to_int().to_u8(),
+            ])
+    image.image(n, n, bytes.from_list(px))
+
+## One square of side 1 facing +z: the front of a box.
+fn square() gfx3d.Mesh
+    whole := gfx3d.box(1.0, 1.0, 0.0)
+    gfx3d.Mesh(
+        positions: whole.positions[0..12],
+        normals: whole.normals[0..12],
+        indices: whole.indices[0..6],
+        uvs: whole.uvs[0..8],
+    )
+
 fn kit(mut r render.Renderer) Kit ! image.ImageError
     mut faces := List[image.Image]()
     for side in 0..6
@@ -275,6 +306,11 @@ fn kit(mut r render.Renderer) Kit ! image.ImageError
         blade: r.add_mesh(gfx3d.box(1.2, 0.7, 0.01)),
         bulb: r.add_mesh(gfx3d.box(0.28, 0.2, 0.28)),
         leaves: r.add_texture(leafy(7, 420)?, anisotropy: 8),
+        crowns: [
+            r.add_mesh(gfx3d.crown(3.4, 2.6, 110, 0.75, seed: 1)),
+            r.add_mesh(gfx3d.crown(3.0, 2.9, 100, 0.75, seed: 2)),
+            r.add_mesh(gfx3d.crown(3.7, 2.4, 120, 0.7, seed: 3)),
+        ],
         grass: r.add_texture(blades(11)?),
         windows: r.add_texture(lit_windows(3)?),
         white: r.add_texture(image.solid(2, 2, 0xffffffff)?),
@@ -283,6 +319,8 @@ fn kit(mut r render.Renderer) Kit ! image.ImageError
         road_rough: r.add_texture(ground.1, anisotropy: 8),
         brick_bumps: r.add_texture(bricks(31)?, anisotropy: 8),
         bark_bumps: r.add_texture(bark(37)?),
+        square: r.add_mesh(square()),
+        puff: r.add_texture(puff(41)?),
     )
 
 ## `handle` when `on`.
@@ -338,7 +376,7 @@ fn street(k Kit, on bool, aspect float) gfx3d.Scene
             casts: false,
         ))
         lamps.push(gfx3d.PointLight(at: head, color: 0xffc070, strength: 2.2, reach: 9.0))
-    # The forest's edge: trunks, crowns of crossed leaf cards, grass at their feet.
+    # The forest's edge: trunks, crowns (std.gfx3d.67), grass at their feet.
     mut rng := Rng(state: 5)
     for n in 0..11
         x := 2.0 + (n % 4).to_float() * 2.6 + rng.below(100).to_float() / 80.0
@@ -349,19 +387,17 @@ fn street(k Kit, on bool, aspect float) gfx3d.Scene
             color: 0x4a3626,
             normals: bark_bumps,
         ))
-        for c in 0..7
-            high := 2.4 + (c % 4).to_float() * 0.55
-            green := [0x8fd060, 0x6fb848, 0xa8dc70][(n + c) % 3]
-            items.push(gfx3d.Instance(
-                mesh: k.card,
-                at: gfx3d.v3(x + (c % 3 - 1).to_float() * 0.5, high, z + (c % 2).to_float() * 0.4),
-                color: green,
-                texture: k.leaves,
-                turn: c.to_float() * 0.9 + n.to_float(),
-                cutoff: 0.5,
-                sway: 0.12,
-                through: through,
-            ))
+        green := [0x8fd060, 0x6fb848, 0xa8dc70][n % 3]
+        items.push(gfx3d.Instance(
+            mesh: k.crowns[n % 3],
+            at: gfx3d.v3(x, 3.3, z),
+            color: green,
+            texture: k.leaves,
+            turn: n.to_float(),
+            cutoff: 0.5,
+            sway: 0.12,
+            through: through,
+        ))
     for n in 0..60
         x := 1.0 + rng.below(1100).to_float() / 100.0
         z := -1.6 - rng.below(500).to_float() / 100.0
@@ -404,7 +440,45 @@ fn street(k Kit, on bool, aspect float) gfx3d.Scene
         scene.sky = true
         scene.occlusion = gfx3d.Occlusion(radius: 0.6, contact: 1.5)
         scene.bloom = gfx3d.Bloom(threshold: 0.75, strength: 0.6)
+        smoke(mut scene, k)
     scene
+
+## Smoke rising from the first barrel and a glow round each lamp's head
+## (std.gfx3d.68), after every other item.
+fn smoke(mut scene gfx3d.Scene, k Kit)
+    scene.veils = [gfx3d.Veil(meet: 0.5, near: 2.0), gfx3d.Veil(add: true, meet: 0.4)]
+    for n in 0..10
+        t := n.to_float() / 9.0
+        scene.items.push(gfx3d.Instance(
+                mesh: k.square,
+                at: gfx3d.v3(
+                    0.9 + 0.7 * t * t + 0.12 * (n % 2).to_float(),
+                    1.15 + 3.2 * t,
+                    2.2 - 0.15 * t,
+                ),
+                color: 0x807c78,
+                alpha: 0.95 - 0.6 * t,
+                scale: gfx3d.v3(0.9 + 1.5 * t, 0.9 + 1.5 * t, 1.0),
+                texture: k.puff,
+                roll: 0.9 * n.to_float(),
+                casts: false,
+                # Light from behind comes through smoke.
+                through: 0.8,
+                veil: 0,
+            ))
+    for lamp in scene.light.points
+        scene.items.push(gfx3d.Instance(
+            mesh: k.square,
+            at: gfx3d.v3(lamp.at.x, lamp.at.y, lamp.at.z + 0.2),
+            color: 0xffb060,
+            alpha: 0.5,
+            scale: gfx3d.v3(1.8, 1.8, 1.0),
+            texture: k.puff,
+            emissive: k.white,
+            glow: 1.0,
+            casts: false,
+            veil: 1,
+        ))
 
 ## The least time of each line so far and the parts of that frame: shadow
 ## map, solid items, see-through items, and the program's own time.
@@ -519,6 +593,9 @@ fn main() !
         one.items[n].normals = on.items[n].normals
         one.items[n].roughness = on.items[n].roughness
     lines.push(Line(name: "bump and roughness maps", scene: one))
+    one = off
+    smoke(mut one, k)
+    lines.push(Line(name: "smoke and glows (soft see-through)", scene: one))
     lines.push(Line(name: "everything on", scene: on))
     # A graphics card drops to its idle clock when it has little to do, and
     # then every frame takes several times as long. So the lines are drawn in

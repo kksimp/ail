@@ -380,6 +380,9 @@ pub struct Instance
     ## Drawn as the sky: the renderer adds one such item for a scene with
     ## `sky` (std.gfx3d.56). Programs leave it false.
     pub backdrop bool = false
+    ## The number in `Scene.veils` of the veil the item is drawn as
+    ## (std.gfx3d.68): see-through and soft, as smoke, snow or a glow.
+    pub veil int? = none
 
 ## A box around the item's mesh, which lies between `low` and `high` unposed.
 ## `bends` says whether the mesh has joints.
@@ -824,6 +827,8 @@ pub struct Scene
     pub grade Grade? = none
     ## Drawn after the items, in this order (std.gfx3d.40).
     pub particles List[Particles] = []
+    ## The veils items name by number (std.gfx3d.68), at most `MAX_VEILS`.
+    pub veils List[Veil] = []
     ## Shade where surfaces meet, over the solid items (std.gfx3d.45).
     pub occlusion Occlusion? = none
     ## A glow around what is bright, over everything drawn (std.gfx3d.46).
@@ -1223,7 +1228,115 @@ pub fn Scene.needs_lamps(self) bool
         or self.shadow_steps() > 1
         or self.fog != none
         or self.grade != none
-        or self.items.any(|i| i.shine > 0.0 or i.mapped() or i.layers != none or i.cutoff > 0.0 or i.shader != none or i.through > 0.0 or i.backdrop or i.patched() > 0.0)
+        or self.items.any(|i| i.shine > 0.0 or i.mapped() or i.layers != none or i.cutoff > 0.0 or i.shader != none or i.through > 0.0 or i.backdrop or i.patched() > 0.0 or i.veil != none)
+
+## How an item that names it is drawn soft and see-through (std.gfx3d.68).
+## Its share of a pixel is its `alpha` times its texture's alpha there, times
+## each fade below that is above 0.
+pub struct Veil
+    ## Its light is added to what is behind it, in place of covering it.
+    pub add bool = false
+    ## It fades out over this distance where it comes up to the solid surface
+    ## behind it, so that it does not end in a line there.
+    pub meet float = 0.0
+    ## It is gone within half this distance of the eye and whole from this
+    ## distance on.
+    pub near float = 0.0
+    ## It is whole up to four fifths of this distance from the eye and gone
+    ## from this distance on.
+    pub far float = 0.0
+
+## How many veils a scene has (std.gfx3d.68).
+pub MAX_VEILS := 6
+
+## The veil of item `n`, or `none`; for a number past `veils` or `MAX_VEILS`,
+## a veil with no fades.
+pub fn Scene.veil_of(self, n int) Veil?
+    at := self.items[n].veil else return none
+    if at >= 0 and at < self.veils.len() and at < MAX_VEILS
+        return self.veils[at]
+    Veil()
+
+## Whether the item is drawn after the solid ones, blended: one with a veil or
+## with `alpha` below 1.
+pub fn Instance.clear(self) bool
+    self.alpha < 1.0 or self.veil != none
+
+## The slot of item `n`'s veil as a GPU's record holds it: 0 for none, 1 more
+## than its number, 7 for a veil with no fades.
+pub fn Scene.veil_slot(self, n int) int
+    at := self.items[n].veil else return 0
+    if at >= 0 and at < self.veils.len() and at < MAX_VEILS
+        return at + 1
+    7
+
+## Whether some item has a veil.
+pub fn Scene.veiled(self) bool
+    self.items.any(|i| i.veil != none)
+
+## Whether a veil that is drawn fades where it meets a surface, so that the
+## frame's depths have to be kept to be read.
+pub fn Scene.veils_meet(self) bool
+    if not self.veils.any(|v| v.meet > 0.0)
+        return false
+    for n in 0..self.items.len()
+        if v := self.veil_of(n)
+            if v.meet > 0.0
+                return true
+    false
+
+## The two numbers that turn a depth of the frame, 0 near to 1 far, into a
+## distance from the nearest thing drawn, along the camera's direction:
+## `b * z / (1 + d * z)` (`depth_gap`). Zeros for a camera with no inverse.
+pub fn Camera.depth_curve(self)(float, float)
+    inv := self.view_proj.inverse() else return (0.0, 0.0)
+    m := inv.m
+    mut far := List[float]()
+    for z in [0.0, 0.5, 1.0]
+        w := m[11] * z + m[15]
+        if w.abs() < 1.0e-30
+            return (0.0, 0.0)
+        far.push(
+            v3((m[8] * z + m[12]) / w, (m[9] * z + m[13]) / w, (m[10] * z + m[14]) / w)
+                .minus(v3(m[12] / m[15], m[13] / m[15], m[14] / m[15]))
+                .length(),
+        )
+    if (far[2] - far[1]).abs() < 1.0e-30
+        return (0.0, 0.0)
+    d := (2.0 * far[1] - far[2]) / (far[2] - far[1])
+    (far[2] * (1.0 + d), d)
+
+## How far behind the depth `z` the depth `behind` is, by `Camera.depth_curve`.
+pub fn depth_gap(curve (float, float), z float, behind float) float
+    curve.0 * behind / (1.0 + curve.1 * behind) - curve.0 * z / (1.0 + curve.1 * z)
+
+## The share of itself a veil shows (std.gfx3d.68) with `gap` between it and
+## the surface behind and `dist` from the eye.
+pub fn veil_share(v Veil, gap float, dist float) float
+    mut k := 1.0
+    if v.meet > 0.0
+        k = k * (gap / v.meet).max(0.0).min(1.0)
+    if v.near > 0.0
+        k = k * (dist * 2.0 / v.near - 1.0).max(0.0).min(1.0)
+    if v.far > 0.0
+        k = k * ((v.far - dist) * 5.0 / v.far).max(0.0).min(1.0)
+    k
+
+## The 32 floats a GPU's frame block holds for the veils: the depth curve,
+## then for each slot 1 to 7 the veil's `meet`, `near`, `far` and 1 for `add`.
+pub fn Scene.veil_block(self) List[float]
+    mut out := [0.0 for _ in 0..32]
+    curve := self.camera.depth_curve()
+    out[0] = curve.0
+    out[1] = curve.1
+    for k in 0..self.veils.len().min(MAX_VEILS)
+        v := self.veils[k]
+        # With no curve nothing is known of the gap.
+        out[4 + k * 4] = if curve.0 == 0.0 then 0.0 else v.meet.max(0.0)
+        out[5 + k * 4] = v.near.max(0.0)
+        out[6 + k * 4] = v.far.max(0.0)
+        out[7 + k * 4] = if v.add then 1.0 else 0.0
+    out
 
 ## How many times larger than the texture its patches are (std.gfx3d.66).
 pub PATCH_SPAN := 8.0
@@ -1272,10 +1385,12 @@ pub fn Scene.draw_order(self) List[int]
     mut clear := List[int]()
     for i in 0..self.items.len()
         item := self.items[i]
-        if item.alpha >= 1.0
-            solid.push(i)
-        elif item.alpha > 0.0
+        if item.alpha <= 0.0
+            continue
+        if item.clear()
             clear.push(i)
+        else
+            solid.push(i)
     clear.sort(by: |i| 0.0 - self.camera.depth_of(self.items[i].at))
     for i in clear
         solid.push(i)
@@ -1350,6 +1465,7 @@ pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
     mut plain := Map[int, int]()
     mut last := (-1, -1, -1, -1, -1)
     mut last_alpha := 0.0
+    mut last_veil := none
     for n in order
         item := self.items[n]
         bends := item.pose.len() > 0 and item.mesh < joints.len() and joints[item.mesh] > 0
@@ -1361,7 +1477,7 @@ pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
             + (if item.cutoff > 0.0 then 1 else 0)
             + (if bends then 2 else 0)
             + (if item.shine > 0.0 then 4 else 0)
-        if item.alpha >= 1.0
+        if not item.clear()
             and item.emissive == none
             and item.layers == none
             and item.weights == none
@@ -1374,18 +1490,19 @@ pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
                 keys.push(key)
             continue
         both := (key, item.emissive else -1, item.layers else -1, item.weights else -1, item.shader else -1)
-        if item.alpha >= 1.0
+        if not item.clear()
             if at := opaque.get(both)
                 out[at].items.push(n)
             else
                 opaque[both] = out.len()
                 out.push(Batch(item: n, items: [n], bends: bends))
                 keys.push(key)
-        elif both == last and item.alpha == last_alpha
+        elif both == last and item.alpha == last_alpha and item.veil == last_veil
             clear[clear.len() - 1].items.push(n)
         else
             last = both
             last_alpha = item.alpha
+            last_veil = item.veil
             clear.push(Batch(item: n, items: [n], bends: bends))
     # Opaque batches may draw in any order: by mesh, then by pictures, so that
     # a renderer binds each mesh's buffers once and changes pictures least.
@@ -1484,10 +1601,11 @@ fn Scene.put_look(self, n int, mut out List[u8], bones int)
     out.push_f32_le(item.shine.max(0.0))
     out.push_f32_le(item.gloss)
     # From 16 up, `through` in 255ths (std.gfx3d.55); from 4096 up, `patches`
-    # in 255ths (std.gfx3d.66).
-    out.push_f32_le((if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0) + (if item.emissive != none then 4.0 else 0.0) + (if item.layers != none then 8.0 else 0.0) + 16.0 * item.let_through() * 255.0 + 4096.0 * item.patched() * 255.0)
-    # Under 0 for the sky (std.gfx3d.56).
-    out.push_f32_le(if item.backdrop then (if item.tile < 0.0 then -2.0 else -1.0) elif item.layers != none then item.tile else item.cutoff.max(0.0))
+    # in 255ths (std.gfx3d.66); from 1,048,576 up, the veil's slot.
+    slot := self.veil_slot(n)
+    out.push_f32_le((if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0) + (if item.emissive != none then 4.0 else 0.0) + (if item.layers != none and slot == 0 then 8.0 else 0.0) + 16.0 * item.let_through() * 255.0 + 4096.0 * item.patched() * 255.0 + 1048576.0 * slot.to_float())
+    # Under 0 for the sky (std.gfx3d.56). A veil's own `alpha` (std.gfx3d.68).
+    out.push_f32_le(if slot > 0 then item.alpha.max(0.0).min(1.0) elif item.backdrop then (if item.tile < 0.0 then -2.0 else -1.0) elif item.layers != none then item.tile else item.cutoff.max(0.0))
     # Where the item's joint matrices start, for a mesh that bends; the colors
     # of the two lights, 24 bits each, which a float holds exactly; and the glow,
     # which neither color tints.
@@ -1540,7 +1658,7 @@ pub fn Scene.plan(
     if self.light.shadows
         casting := casters else [
             n
-            for n in order if self.items[n].alpha >= 1.0 and self.items[n].casts
+            for n in order if not self.items[n].clear() and self.items[n].casts
         ]
         records.reserve((casting.len() + seen.len()) * INSTANCE_BYTES)
         for batch in self.batches(casting, joints: joints)
@@ -1554,7 +1672,7 @@ pub fn Scene.plan(
             lamp := points[slot]
             mut near := List[int]()
             for n in order
-                if self.items[n].alpha < 1.0 or not self.items[n].casts
+                if self.items[n].clear() or not self.items[n].casts
                     continue
                 if places := placed
                     if n < places.len() and not near_lamp(places.box(n), lamp)
@@ -1812,6 +1930,60 @@ fn add_quad(mut mesh Mesh, a Vec3, b Vec3, c Vec3, d Vec3, n Vec3, u0 float, u1 
 
 pub fn empty_mesh() Mesh
     Mesh(positions: [], normals: [], indices: [])
+
+## A tree's crown (std.gfx3d.67): `cards` squares `leaf` on a side, each with a
+## texture's whole picture on it and both sides showing, spread through a ball
+## `wide` across and `tall` high centred on the origin, more of them near its
+## outside. Every normal points out from the middle, so light shades the crown
+## as one round body and not card by card. The same `seed` gives the same
+## crown. For a tree far away, ask for fewer and larger cards.
+pub fn crown(wide float, tall float, cards int, leaf float, seed int = 1) Mesh
+    mut mesh := empty_mesh()
+    mut state := (seed * 2654435761 + 12345) & 0x7fffffff
+    mut draws := List[float]()
+    for _ in 0..cards.max(0) * 5
+        state = (state * 1103515245 + 12345) & 0x7fffffff
+        draws.push(((state >> 8) & 0xffff).to_float() / 65536.0)
+    half := leaf / 2.0
+    for n in 0..cards.max(0)
+        # A place: any direction, 0.45 to 1 of the way out.
+        high := draws[n * 5] * 2.0 - 1.0
+        round := (1.0 - high * high).max(0.0).sqrt()
+        about := draws[n * 5 + 1] * 6.2831853
+        out := 0.45 + 0.55 * draws[n * 5 + 2].sqrt()
+        way := v3(round * about.cos(), high, round * about.sin())
+        mid := v3(way.x * out * wide / 2.0, way.y * out * tall / 2.0, way.z * out * wide / 2.0)
+        # The card faces any direction of its own.
+        tip := draws[n * 5 + 3] * 2.0 - 1.0
+        flat := (1.0 - tip * tip).max(0.0).sqrt()
+        spin := draws[n * 5 + 4] * 6.2831853
+        face := v3(flat * spin.cos(), tip, flat * spin.sin())
+        aside := (if flat < 0.05 then v3(1.0, 0.0, 0.0) else v3(face.z, 0.0, 0.0 - face.x).unit())
+        up := face.cross(aside)
+        right := aside.times(half)
+        top := up.times(half)
+        corners := [
+            mid.minus(right).minus(top),
+            mid.plus(right).minus(top),
+            mid.plus(right).plus(top),
+            mid.minus(right).plus(top),
+        ]
+        us := [0.0, 1.0, 1.0, 0.0]
+        vs := [1.0, 1.0, 0.0, 0.0]
+        mut first := 0
+        for c in 0..4
+            at := corners[c]
+            # Out from the middle of the ball, as if the ball were round.
+            lean := v3(at.x / wide.max(1.0e-6), at.y / tall.max(1.0e-6), at.z / wide.max(1.0e-6))
+            normal := (if lean.length() < 1.0e-6 then way else lean.unit())
+            made := add_vertex(mut mesh, at, normal, us[c], vs[c])
+            if c == 0
+                first = made
+        add_triangle(mut mesh, first, first + 1, first + 2)
+        add_triangle(mut mesh, first, first + 2, first + 3)
+        add_triangle(mut mesh, first, first + 2, first + 1)
+        add_triangle(mut mesh, first, first + 3, first + 2)
+    mesh
 
 ## A box `sx` by `sy` by `sz` centred on the origin.
 pub fn box(sx float, sy float, sz float) Mesh
@@ -2494,7 +2666,7 @@ pub fn Scene.casters(
     kept := spans else []
     for n in order
         item := self.items[n]
-        if item.alpha < 1.0 or not item.casts
+        if item.clear() or not item.casts
             continue
         if mid := middle
             if item.mesh < 0 or item.mesh >= boxes.len()

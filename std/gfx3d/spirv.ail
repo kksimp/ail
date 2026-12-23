@@ -455,6 +455,7 @@ pub fn lit_fragment_words(
     code List[int] = [],
     covered bool = false,
     extras int = 0,
+    veiled bool = false,
 ) List[int]
     mesh_fragment(
         true,
@@ -464,6 +465,7 @@ pub fn lit_fragment_words(
         code: code,
         covered: covered,
         extras: extras,
+        veiled: veiled,
     )
 
 fn mesh_fragment(
@@ -474,6 +476,7 @@ fn mesh_fragment(
     code List[int] = [],
     covered bool = false,
     extras int = 0,
+    veiled bool = false,
 ) List[int]
     mut m := Module(words: [], next: 1)
     entry := m.id()
@@ -537,6 +540,16 @@ fn mesh_fragment(
         entry_args.push(lamps.in_world)
         entry_args.push(lamps.in_mat)
         entry_args.push(in_front)
+    # A veil (std.gfx3d.68): where the pixel is, the frame's depths at set 1,
+    # binding 7, and the block's veils.
+    coord := m.id()
+    deep := m.id()
+    int2 := m.id()
+    c20 := m.id()
+    low20 := m.id()
+    veils_t := m.id()
+    if veiled
+        entry_args.push(coord)
     m.op(15, entry_args)
     # OpExecutionMode OriginUpperLeft.
     m.op(16, [entry, 7])
@@ -566,6 +579,13 @@ fn mesh_fragment(
         m.op(72, [d.buffer_t, 0, 35, 0])
         m.op(71, [d.buffer, 34, 1])
         m.op(71, [d.buffer, 33, 1])
+    if veiled
+        # BuiltIn FragCoord is 15.
+        m.op(71, [coord, 11, 15])
+        m.op(71, [deep, 34, 1])
+        m.op(71, [deep, 33, 7])
+        m.op(71, [veils_t, 6, 16])
+        m.op(72, [lamps.frame_t, 9, 35, 1408])
     if lit
         decorate_lamps(mut m, lamps)
         # The normal and roughness maps: binding 0 of sets 2 and 3.
@@ -586,7 +606,7 @@ fn mesh_fragment(
         declare_depth(mut m, b, d)
         m.op(59, [d.in_v4, in_s, 1])
     if lit
-        declare_lamps(mut m, b, d, lamps)
+        declare_lamps(mut m, b, d, lamps, veils: (if veiled then veils_t else 0))
     painter := declare_paint(mut m, b, d, code)
     m.op(32, [out_v4_t, 3, b.v4])
     # OpTypeImage 25 (2D, sampled), OpTypeSampledImage 27. Storage class
@@ -624,6 +644,12 @@ fn mesh_fragment(
     m.op(59, [in_v3, in_ambient, 1])
     m.op(59, [in_v3, in_sun, 1])
     m.op(59, [out_v4_t, out_c, 3])
+    if veiled
+        m.op(59, [flat_v4, coord, 1])
+        m.op(59, [sampled_ptr, deep, 0])
+        m.op(23, [int2, b.int_t, 2])
+        m.op(43, [b.int_t, c20, 20])
+        m.op(43, [b.int_t, low20, 0xFFFFF])
     m.op(54, [b.void_t, entry, 0, b.fn_t])
     m.op(248, [m.id()])
     if lit
@@ -725,10 +751,13 @@ fn mesh_fragment(
         # Light on the far side comes through by the item's `through`
         # (std.gfx3d.55): mat.z from 16 up, in 255ths. OpShiftRightArithmetic
         # is 195, OpConvertSToF 111.
-        whole := emit(mut m, 110, b.int_t, [emit(mut m, 129, b.float_t, [
+        mut whole := emit(mut m, 110, b.int_t, [emit(mut m, 129, b.float_t, [
             emit(mut m, 81, b.float_t, [mat, 2]),
             lamps.half,
         ])])
+        if veiled
+            # A veil's slot lies above (std.gfx3d.68). OpBitwiseAnd is 199.
+            whole = emit(mut m, 199, b.int_t, [whole, low20])
         # From 4096 up, `patches` in 255ths (std.gfx3d.66): the steps are
         # `through` plus 256 times it. GLSL.std.450 Floor is 8.
         both := emit(mut m, 111, b.float_t, [emit(mut m, 195, b.int_t, [whole, b.c4])])
@@ -880,17 +909,105 @@ fn mesh_fragment(
             rgb_given = emit(mut m, 142, b.v3, [rgb_given, k])
             rgb_given = decoded(mut m, b, d, lamps, glsl, rgb_given)
         shaded = emit(mut m, 129, b.v3, [shaded, rgb_given])
+    mut soft := 0
+    mut plus := 0
     if lit
         shaded = toned(mut m, b, d, lamps, glsl, shaded)
         # Fog leaves the sky as it is (std.gfx3d.56).
         clear := shaded
-        shaded = fogged(mut m, b, d, lamps, glsl, shaded)
+        if veiled
+            # A soft (std.gfx3d.68): its slot is mat.z from 1,048,576 up. One
+            # that adds its light fades in fog, towards no color.
+            which := emit(mut m, 195, b.int_t, [
+                emit(mut m, 110, b.int_t, [emit(mut m, 129, b.float_t, [
+                    emit(mut m, 81, b.float_t, [mat, 2]),
+                    lamps.half,
+                ])]),
+                c20,
+            ])
+            soft = emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [
+                lamps.frame,
+                lamps.nth[9],
+                which,
+            ])])
+            plus = emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [soft, 3]), lamps.half])
+            shaded = fogged(mut m, b, d, lamps, glsl, shaded, dim: emit(
+                mut m,
+                169,
+                b.float_t,
+                [plus, b.zero, b.one],
+            ))
+        else
+            shaded = fogged(mut m, b, d, lamps, glsl, shaded)
         shaded = emit(mut m, 12, b.v3, [glsl, 46, shaded, clear, thrice(mut m, b, backdrop)])
     r := emit(mut m, 81, b.float_t, [shaded, 0])
     g := emit(mut m, 81, b.float_t, [shaded, 1])
     bl := emit(mut m, 81, b.float_t, [shaded, 2])
     mut out := emit(mut m, 80, b.v4, [r, g, bl, b.one])
-    if lit and not layered
+    if veiled
+        # A soft's share (std.gfx3d.68, gfx3d.veil_share): its own alpha is
+        # mat.w. OpImage 100, OpImageFetch 95.
+        bend := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [
+            lamps.frame,
+            lamps.nth[9],
+            b.c0,
+        ])])
+        bend_b := emit(mut m, 81, b.float_t, [bend, 0])
+        bend_d := emit(mut m, 81, b.float_t, [bend, 1])
+        spot := emit(mut m, 61, b.v4, [coord])
+        cell := emit(mut m, 80, int2, [
+            emit(mut m, 110, b.int_t, [emit(mut m, 81, b.float_t, [spot, 0])]),
+            emit(mut m, 110, b.int_t, [emit(mut m, 81, b.float_t, [spot, 1])]),
+        ])
+        deeps := emit(mut m, 100, image_t, [emit(mut m, 61, sampled_t, [deep])])
+        back_z := emit(mut m, 81, b.float_t, [emit(mut m, 95, b.v4, [deeps, cell, 2, b.c0]), 0])
+        mut along_z := List[int]()
+        for z in [back_z, emit(mut m, 81, b.float_t, [spot, 2])]
+            along_z.push(emit(mut m, 136, b.float_t, [
+                emit(mut m, 133, b.float_t, [bend_b, z]),
+                emit(mut m, 129, b.float_t, [b.one, emit(mut m, 133, b.float_t, [bend_d, z])]),
+            ]))
+        apart := emit(mut m, 131, b.float_t, [along_z[0], along_z[1]])
+        from := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [lamps.frame, b.c0])])
+        away := emit(mut m, 12, b.float_t, [glsl, 66, emit(mut m, 131, b.v3, [
+            emit(mut m, 61, b.v3, [lamps.in_world]),
+            emit(mut m, 79, b.v3, [from, from, 0, 1, 2]),
+        ])])
+        touch := emit(mut m, 81, b.float_t, [soft, 0])
+        close := emit(mut m, 81, b.float_t, [soft, 1])
+        span := emit(mut m, 81, b.float_t, [soft, 2])
+        dims := [
+            (touch, emit(mut m, 136, b.float_t, [apart, touch])),
+            (close, emit(mut m, 131, b.float_t, [emit(mut m, 136, b.float_t, [emit(mut m, 133, b.float_t, [away, lamps.sky[5]]), close]), b.one])),
+            (span, emit(mut m, 136, b.float_t, [emit(mut m, 133, b.float_t, [emit(mut m, 131, b.float_t, [span, away]), lamps.lampc[2]]), span])),
+        ]
+        mut shown := emit(mut m, 133, b.float_t, [
+            emit(mut m, 12, b.float_t, [
+                glsl,
+                43,
+                emit(mut m, 81, b.float_t, [mat, 3]),
+                b.zero,
+                b.one,
+            ]),
+            emit(mut m, 81, b.float_t, [texel, 3]),
+        ])
+        for len, k in dims
+            held := emit(mut m, 12, b.float_t, [glsl, 43, k, b.zero, b.one])
+            lit_on := emit(mut m, 186, d.bool_t, [len, b.zero])
+            shown = emit(mut m, 133, b.float_t, [shown, emit(
+                mut m,
+                169,
+                b.float_t,
+                [lit_on, held, b.one],
+            )])
+        scaled := emit(mut m, 142, b.v3, [shaded, shown])
+        out = emit(mut m, 80, b.v4, [
+            emit(mut m, 81, b.float_t, [scaled, 0]),
+            emit(mut m, 81, b.float_t, [scaled, 1]),
+            emit(mut m, 81, b.float_t, [scaled, 2]),
+            emit(mut m, 169, b.float_t, [plus, b.zero, shown]),
+        ])
+    elif lit and not layered
         # After every sample, so that a discarded pixel takes no part in
         # derivatives. OpSelectionMerge 247, OpKill 252; OpFOrdLessThan 184.
         alpha := emit(mut m, 81, b.float_t, [texel, 3])
@@ -989,7 +1106,7 @@ fn toned(mut m Module, b Base, d Depth, l Lamps, glsl int, shaded int) int
 
 ## `shaded`, clamped to 1, behind the frame's fog (std.gfx3d.38): as
 ## `soft.fill_triangle`. A density of 0, or an eye at no place, leaves it be.
-fn fogged(mut m Module, b Base, d Depth, l Lamps, glsl int, shaded int) int
+fn fogged(mut m Module, b Base, d Depth, l Lamps, glsl int, shaded int, dim int = 0) int
     world := emit(mut m, 61, b.v3, [l.in_world])
     eye := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c0])])
     fog := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c3])])
@@ -1014,7 +1131,9 @@ fn fogged(mut m Module, b Base, d Depth, l Lamps, glsl int, shaded int) int
     amount := emit(mut m, 169, b.float_t, [placed, some, b.zero])
     ones := emit(mut m, 80, b.v3, [b.one, b.one, b.one])
     clamped := emit(mut m, 12, b.v3, [glsl, 37, shaded, ones])
-    color := emit(mut m, 79, b.v3, [fog, fog, 0, 1, 2])
+    mut color := emit(mut m, 79, b.v3, [fog, fog, 0, 1, 2])
+    if dim != 0
+        color = emit(mut m, 142, b.v3, [color, dim])
     mixed := emit(mut m, 142, b.v3, [emit(mut m, 131, b.v3, [color, clamped]), amount])
     emit(mut m, 129, b.v3, [clamped, mixed])
 
@@ -1206,6 +1325,8 @@ struct Lamps
     ## (std.gfx3d.66): 256, 1 / 256, 1 / PATCH_SPAN and a level past the last.
     glow int
     patchc List[int]
+    ## The whole number 8, how many vectors the block's veils are.
+    eight_n int
     ## What the surroundings light a surface by (std.gfx3d.60), a variable of
     ## the function.
     bounced int
@@ -1258,6 +1379,7 @@ fn lamp_ids(mut m Module) Lamps
         glow: m.id(),
         bounced: m.id(),
         patchc: [m.id() for _ in 0..4],
+        eight_n: m.id(),
     )
 
 ## The frame block: the eye, the flags (x: point lights, y: shadows) and 32
@@ -1289,7 +1411,7 @@ fn decorate_lamps(mut m Module, l Lamps)
     m.op(71, [l.frame, 34, 1])
     m.op(71, [l.frame, 33, 3])
 
-fn declare_lamps(mut m Module, b Base, d Depth, l Lamps)
+fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
     # OpTypeArray is 28; 32 is gfx3d.MAX_POINT_LIGHTS.
     m.op(43, [b.int_t, l.count, 32])
     m.op(30, [l.lamp_t, b.v4, b.v4])
@@ -1303,7 +1425,12 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps)
     # 8.0 and 7.0 as bits.
     m.op(43, [b.float_t, l.eight, 0x41000000])
     m.op(43, [b.float_t, l.seven, 0x40E00000])
-    m.op(30, [l.frame_t, b.v4, b.v4, l.lamps_t, b.v4, b.v4, b.v4, b.v4, l.slots_t, b.v4])
+    mut members := [l.frame_t, b.v4, b.v4, l.lamps_t, b.v4, b.v4, b.v4, b.v4, l.slots_t, b.v4]
+    if veils != 0
+        m.op(43, [b.int_t, l.eight_n, 8])
+        m.op(28, [veils, b.v4, l.eight_n])
+        members.push(veils)
+    m.op(30, members)
     # OpTypeImage with Dim Cube (3), sampled.
     m.op(25, [l.cube[0], b.float_t, 3, 0, 0, 0, 1, 0])
     m.op(27, [l.cube[1], l.cube[0]])

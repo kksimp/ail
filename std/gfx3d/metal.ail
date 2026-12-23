@@ -62,7 +62,7 @@ pub error struct MetalError "{self.why}"
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; };
+    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[8]; };
     struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
     struct Skin \{ float4 joints; float4 weights; };
     struct Bent \{ float4 at; float3 n; };
@@ -210,10 +210,16 @@ SHADERS := """
                            texture2d<float> ground1 [[texture(5)]],
                            texture2d<float> ground2 [[texture(6)]],
                            texture2d<float> ground3 [[texture(7)]],
-                           texturecube<float> around [[texture(8)]]) \{
+                           texturecube<float> around [[texture(8)]],
+                           texture2d<float> behind [[texture(9)]]) \{
         float4 sampled = picture.sample(smooth, in.uv);
         float3 n = normalize(in.n);
         float cut = in.mat.w;
+        // A veil (std.gfx3d.68): mat.z from 1048576 up is its slot, and mat.w
+        // its own alpha in place of a cut-off.
+        int veil = int(in.mat.z + 0.5) >> 20;
+        float sheer = cut;
+        if (veil > 0) cut = 0.0;
         if (cut < 0.0) \{
             // The sky (std.gfx3d.56): the surroundings at their sharpest along
             // the line of sight, graded as light is and clear of fog.
@@ -229,7 +235,7 @@ SHADERS := """
             if (f.flags.y > 0.5) sky = sky.bgr;
             return float4(sky, f.flags.w > 1.5 ? 1.0 : f.flags.w);
         }
-        int maps = int(in.mat.z + 0.5);
+        int maps = int(in.mat.z + 0.5) & 0xFFFFF;
         // The picture in patches 8 times its size (std.gfx3d.66,
         // gfx3d.patch_tint): mat.z from 4096 up, in 255ths.
         float patches = float(maps >> 12) / 255.0;
@@ -254,8 +260,8 @@ SHADERS := """
             sampled = float4(mixed, 1.0);
             cut = 0.0;
         }
-        // A cut-out seen from behind is lit on that side.
-        if (cut > 0.0 && !front) n = -n;
+        // A cut-out seen from behind is lit on that side, and a veil.
+        if ((cut > 0.0 || veil > 0) && !front) n = -n;
         float3 bump = bumps.sample(smooth_bumps, in.uv).rgb * 2.0 - 1.0;
         float roughness = rough.sample(smooth_rough, in.uv).g;
         float3 px = dfdx(in.world);
@@ -440,9 +446,28 @@ SHADERS := """
         if (f.haze.x > 0.0 && f.eye.w > 0.0) \{
             float far = max(length(f.eye.xyz - in.world) - f.fog.w, 0.0);
             float thick = f.haze.x * exp(-f.haze.y * max(in.world.y, 0.0));
-            done = mix(done, f.fog.rgb, 1.0 - exp(-thick * far));
+            // A veil that adds its light fades in fog, towards no color.
+            bool adds = veil > 0 && f.veils[veil > 7 ? 7 : veil].w > 0.5;
+            done = mix(done, adds ? float3(0.0) : f.fog.rgb, 1.0 - exp(-thick * far));
         }
         if (f.flags.y > 0.5) done = done.bgr;
+        if (veil > 0) \{
+            // Its own alpha, its picture's and its fades (std.gfx3d.68): where
+            // it meets what is behind, near the eye and far away. veils[0] is
+            // the curve from a depth to a distance along the sight.
+            float4 v = f.veils[veil > 7 ? 7 : veil];
+            float share = saturate(sheer) * sampled.a;
+            if (v.x > 0.0) \{
+                float back = behind.read(uint2(int(in.pos.x), int(in.pos.y))).x;
+                float gap = f.veils[0].x * back / (1.0 + f.veils[0].y * back)
+                            - f.veils[0].x * in.pos.z / (1.0 + f.veils[0].y * in.pos.z);
+                share *= saturate(gap / v.x);
+            }
+            float away = length(f.eye.xyz - in.world);
+            if (v.y > 0.0) share *= saturate(away * 2.0 / v.y - 1.0);
+            if (v.z > 0.0) share *= saturate((v.z - away) * 5.0 / v.z);
+            return float4(done * share, v.w > 0.5 ? 0.0 : share);
+        }
         return float4(done, solid ? (cut > 0.0 ? inside : 1.0) : f.flags.w);
     }
     // Particles (std.gfx3d.40): a square facing the camera around each record.
@@ -802,7 +827,7 @@ SHADERS := """
     }
     """
 
-FRAME_FLOATS := 132
+FRAME_FLOATS := 164
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
@@ -842,6 +867,9 @@ pub struct Metal
     ## the shadow map's, and its one for cut-outs; 0 before the first bent frame.
     bent_pso int
     bent_clear_pso int
+    ## The pipelines of the veils (std.gfx3d.68), plain and, once a mesh bends,
+    ## bent.
+    veil_psos List[int] = []
     bent_map_pso int
     bent_map_cut_pso int
     map int
@@ -1043,6 +1071,7 @@ fn pipeline(
     fragment str,
     blend bool,
     covered bool = false,
+    veil bool = false,
 ) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
     vf := msg1(library, "newFunctionWithName:", ns_string(vertex))
@@ -1064,7 +1093,8 @@ fn pipeline(
     if blend
         msg1(first, "setBlendingEnabled:", 1)
         # MTLBlendFactor: one 1, source alpha 4, one minus source alpha 5.
-        msg1(first, "setSourceRGBBlendFactor:", 4)
+        # A veil's shader has multiplied its color already (std.gfx3d.68).
+        msg1(first, "setSourceRGBBlendFactor:", if veil then 1 else 4)
         msg1(first, "setDestinationRGBBlendFactor:", 5)
         msg1(first, "setSourceAlphaBlendFactor:", 1)
         msg1(first, "setDestinationAlphaBlendFactor:", 5)
@@ -1204,6 +1234,7 @@ pub fn open() Metal ! MetalError
             return MetalError(why: "std.gfx3d.8: {why}")
     mesh_pso := pipeline(device, library, "mesh_v", "mesh_f", false, covered: true)?
     clear_pso := pipeline(device, library, "mesh_v", "mesh_f", true)?
+    veil_pso := pipeline(device, library, "mesh_v", "mesh_f", true, veil: true)?
     back_pso := pipeline(device, library, "back_v", "back_f", false)?
     depth_desc := msg0(class_of("MTLDepthStencilDescriptor"), "new")
     # MTLCompareFunctionLess is 1.
@@ -1231,6 +1262,7 @@ pub fn open() Metal ! MetalError
         map_cut_pso: 0,
         bent_pso: 0,
         bent_clear_pso: 0,
+        veil_psos: [veil_pso],
         bent_map_pso: 0,
         bent_map_cut_pso: 0,
         map: 0,
@@ -1830,6 +1862,8 @@ fn frame_values(
     block.extend([scene.light.bounce.max(0.0), 0.0, 0.0, 0.0])
     # Shafts of light (std.gfx3d.62), for their own shader.
     block.extend(gfx3d.shaft_block(scene, lm))
+    # The veils' fades (std.gfx3d.68).
+    block.extend(scene.veil_block())
     block
 
 ## Copies the frame's instance records to a buffer the GPU reads.
@@ -1975,6 +2009,9 @@ fn Metal.hold_bones(mut self, joints List[u8]) ! MetalError
             covered: true,
         )?
         self.bent_clear_pso = pipeline(self.device, self.library, "mesh_bent_v", "mesh_f", true)?
+        self.veil_psos.push(
+            pipeline(self.device, self.library, "mesh_bent_v", "mesh_f", true, veil: true)?,
+        )
         self.bent_map_pso = depth_pipeline(self.device, self.library, false, bends: true)?
         self.bent_map_cut_pso = depth_pipeline(self.device, self.library, true, bends: true)?
     if joints.len() > self.bone_bytes
@@ -2302,6 +2339,14 @@ fn Metal.start_main(self, enc int, scene gfx3d.Scene)
     msg1(enc, "setFrontFacingWinding:", 1)
     if scene.light.shadows
         msg2(enc, "setFragmentTexture:atIndex:", self.map, 0)
+    # What a veil reads of the surfaces behind it (std.gfx3d.68): the depths
+    # `encode_creases` wrote, or anything where none is read.
+    msg2(
+        enc,
+        "setFragmentTexture:atIndex:",
+        if self.deep != 0 then self.deep else self.textures[0],
+        9,
+    )
     values := lamp_values(self.lamps_now)
     unsafe
         lamp_block := mem.alloc(values.len() * 4, 0.to_u8())
@@ -2481,7 +2526,9 @@ fn Metal.run(
     # are kept (MTLStoreActionStore is 1) for the passes between.
     aired := scene.shaft_pass(w, h) != none
     hazy := scene.halo_pass(w, h) != none
-    mut owed := scene.occlusion_block(w, h) != none or aired or hazy
+    # The veils that fade where they meet a surface read the depths too
+    # (std.gfx3d.68).
+    mut owed := scene.occlusion_block(w, h) != none or aired or hazy or scene.veils_meet()
     # Bloom (std.gfx3d.46) works on the resolved frame.
     glow := scene.bloom_block(w, h)
     frame_color, frame_depth := self.frame_pair(owed, owed)?
@@ -2571,6 +2618,7 @@ fn Metal.run(
         msg1(enc, "setRenderPipelineState:", self.mesh_pso)
         self.start_main(enc, scene)
         mut blending := false
+        mut unculled := false
         mut current := self.mesh_pso
         # The frame's block differs between draws only by the item's alpha, so
         # it is written and handed over when that changes or a new encoder
@@ -2580,7 +2628,7 @@ fn Metal.run(
         for run in plan.main
             item := scene.items[run.item]
             mesh := self.loaded[item.mesh]
-            if item.alpha < 1.0 and not blending
+            if item.clear() and not blending
                 blending = true
                 if owed
                     owed = false
@@ -2603,6 +2651,14 @@ fn Metal.run(
             if at := item.shader
                 if at < self.painted.len()
                     chosen = self.painted[at][(if run.bends then 2 else 0) + (if blending then 1 else 0)]
+            # A veil shows both sides (std.gfx3d.68): cull none is 0.
+            at_veil := if run.bends then 1 else 0
+            veiled := item.veil != none and at_veil < self.veil_psos.len()
+            if veiled
+                chosen = self.veil_psos[at_veil]
+            if blending and veiled != unculled
+                unculled = veiled
+                msg1(enc, "setCullMode:", if veiled then 0 else 2)
             if chosen != current
                 current = chosen
                 send1(enc, self.hot.pipeline, current)

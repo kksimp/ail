@@ -652,6 +652,43 @@ less than 1 / 255. The renderers take `patches` in 255 steps
 (`Instance.patched`). An item with no `texture`, or with `layers`
 (std.gfx3d.34), has none. *(ADR 1738)*
 
+**std.gfx3d.67** — `crown(wide, tall, cards, leaf, seed = 1)` is the mesh of a
+tree's crown: `cards` squares `leaf` on a side, each showing on both sides and
+carrying a texture's whole picture, with their middles spread through a ball
+`wide` across and `tall` high centred on the origin, from 0.45 of the way out
+to its surface, each facing a direction of its own. The normal at a corner
+points from the origin out through that corner, as on a round ball, so the
+crown is lit as one body: bright towards the light and dark away from it,
+whichever way a card faces. The same arguments give the same mesh on every
+machine. *(ADR 1739)*
+
+**std.gfx3d.68** — An item whose `veil` is a number is drawn soft and
+see-through, as smoke, snow, glass or a glow is, by the `Veil` at that place
+in `Scene.veils` (a plain `Veil()` where the list has none there; the list
+holds at most `MAX_VEILS`, 6). It is see-through whatever its `alpha`
+(std.gfx3d.11): drawn after the opaque items in the same order, hidden by
+nearer opaque surfaces, hiding nothing and casting no shadow. Both its sides
+show, each lit as the side facing the eye. Its share of a pixel is `alpha`,
+held to 0 to 1, times its `texture`'s alpha there (std.gfx3d.17, 1 with no
+texture), times each of these fades that its veil sets above 0
+(`veil_share`):
+
+- `meet`: `gap / meet` held to 0 to 1, where `gap` is how much farther along
+  the sight the opaque surface behind the pixel lies, so that the item fades
+  out where it comes up to a surface in place of ending in a line;
+- `near`: `dist * 2 / near - 1` held to 0 to 1, where `dist` is the distance
+  from the eye: gone within half of `near`, whole from `near` on;
+- `far`: `(far - dist) * 5 / far` held to 0 to 1: whole up to four fifths of
+  `far`, gone at `far`.
+
+The pixel becomes the item's color times the share plus what was there times
+`1 - share`, or with the veil's `add` what was there plus the color times the
+share. The color is lit, graded and fogged as any item's; one that is added
+fades in fog towards no color. `cutoff`, `layers` and `shader` are not used.
+The depth a GPU compares with is the one at the pixel's middle, and with a
+camera whose matrix cannot be turned back (`Camera.depth_curve` gives zeros)
+`meet` does nothing. *(ADR 1740)*
+
 Each pixel then gains the sun's color times `diffuse`, `shafts` and the mean
 of the 5 by 5 texels around it. Along each axis the pixel lies `u = (x + 0.5)
 / 4 - 1` texels in; the five start one before `floor(u)` and count `1 - f`, 1,
@@ -1462,4 +1499,38 @@ fn main() ! render.RenderError
     scene.items[0].patches = 1.0
     patchy := r.render(scene, 128, 128)?
     print(patchy.pixel(28, 64) == patchy.pixel(108, 64))
+```
+
+```ail rules=std.gfx3d.67
+use std.gfx3d
+
+fn main()
+    near := gfx3d.crown(4.0, 3.0, 120, 0.8, seed: 3)
+    far := gfx3d.crown(4.0, 3.0, 12, 2.4, seed: 3)
+    print("{near.triangle_count()} {far.triangle_count()}")
+```
+
+```ail rules=std.gfx3d.68
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    ground := r.add_mesh(gfx3d.box(20.0, 0.2, 20.0))
+    puff := r.add_mesh(gfx3d.box(3.0, 3.0, 0.0))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 2.0, 9.0), origin, 50.0, 1.0),
+        [
+            gfx3d.Instance(mesh: ground, at: origin, color: 0x506040),
+            # Smoke standing in the ground, and a glow in front of it.
+            gfx3d.Instance(mesh: puff, at: origin, color: 0xc0c0c0, alpha: 0.6, veil: 0),
+            gfx3d.Instance(mesh: puff, at: gfx3d.v3(0.0, 1.0, 2.0), color: 0xff8020, alpha: 0.5, veil: 1),
+        ],
+        0x101820,
+    )
+    scene.veils = [gfx3d.Veil(meet: 1.0, near: 2.0), gfx3d.Veil(add: true, far: 60.0)]
+    frame := r.render(scene, 64, 64)?
+    print(frame.pixel(32, 20) != 0x101820ff)
+    print(gfx3d.veil_share(scene.veils[0], 0.25, 9.0))
 ```

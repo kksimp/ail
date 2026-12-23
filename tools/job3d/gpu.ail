@@ -629,6 +629,77 @@ fn patched(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
             if patches > 0.0
                 print("  and they change {changed} pixels, many {changed > 8000}")
 
+## Veils (std.gfx3d.68): a soft blob that stands through a floor in front of a
+## wall, plain, fading where it meets them, added, and fading by distance.
+fn veiled(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    mut px := List[u8]()
+    for y in 0..64
+        for x in 0..64
+            fx := (x - 32).to_float() / 32.0
+            fy := (y - 32).to_float() / 32.0
+            px.push(255.to_u8())
+            px.push((200 + x / 2).to_u8())
+            px.push((120 + y).to_u8())
+            px.push(((1.0 - (fx * fx + fy * fy)).max(0.0) * 255.0).to_int().to_u8())
+    img := image.image(64, 64, bytes.from_list(px)) else err
+        return render.RenderError(why: err.why)
+    floor := gpu.add_mesh(gfx3d.box(12.0, 0.2, 12.0))
+    _ := cpu.add_mesh(gfx3d.box(12.0, 0.2, 12.0))
+    card := gpu.add_mesh(gfx3d.box(4.0, 4.0, 0.01))
+    _ := cpu.add_mesh(gfx3d.box(4.0, 4.0, 0.01))
+    blob := gpu.add_texture(img)
+    _ := cpu.add_texture(img)
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.5, 7.0), gfx3d.v3(0.0, 0.8, 0.0), 50.0, 1.0)
+    solid := [
+        gfx3d.Instance(mesh: floor, at: origin, color: 0x607080),
+        gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, 2.0, -2.5), color: 0x806050, pitch: 1.5708),
+    ]
+    mut plain := List[int]()
+    for name, veil in [
+        ("plain", gfx3d.Veil()),
+        ("meeting", gfx3d.Veil(meet: 1.0)),
+        ("added", gfx3d.Veil(add: true, meet: 0.5)),
+        ("near and far", gfx3d.Veil(near: 6.0, far: 9.0)),
+        ("added in fog", gfx3d.Veil(add: true)),
+        ("meeting in fog", gfx3d.Veil(meet: 1.0)),
+    ]
+        mut items := solid
+        for k in 0..3
+            items.push(gfx3d.Instance(
+                mesh: card,
+                at: gfx3d.v3((k - 1).to_float() * 2.2, 0.6, 1.5 - k.to_float() * 1.6),
+                color: [0xff6040, 0x40c0ff, 0xffffff][k],
+                alpha: 0.9,
+                texture: blob,
+                turn: (k - 1).to_float() * 0.5,
+                veil: 0,
+            ))
+        mut scene := gfx3d.scene(cam, items, 0x203040)
+        scene.veils = [veil]
+        if name.ends_with("in fog")
+            scene.fog = gfx3d.Fog(color: 0x90a0b0, start: 2.0, density: 0.15)
+        scene.light.points = [gfx3d.PointLight(
+            at: gfx3d.v3(0.0, 3.0, 3.0),
+            color: 0xfff0d0,
+            reach: 12.0,
+        )]
+        a := gpu.render(scene, 256, 256)?
+        b := cpu.render(scene, 256, 256)?
+        mut off := 0
+        mut changed := 0
+        for y in 0..256
+            for x in 0..256
+                if not alike(a.pixel(x, y), b.pixel(x, y))
+                    off += 1
+                if name == "plain"
+                    plain.push(a.pixel(x, y))
+                elif not alike(a.pixel(x, y), plain[y * 256 + x])
+                    changed += 1
+        print("veil {name}: {off} of 65536 pixels differ {off < 1500}")
+        if name != "plain"
+            print("  and it changes {changed} pixels, many {changed > 1500}")
+
 ## Meshes replaced and removed on the GPU between frames, under an item turned
 ## about all three axes.
 fn moved(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
@@ -1910,6 +1981,7 @@ fn main() ! render.RenderError
     shadowed(mut gpu, mut cpu)?
     textured(mut gpu, mut cpu)?
     patched(mut gpu, mut cpu)?
+    veiled(mut gpu, mut cpu)?
     moved(mut gpu, mut cpu)?
     lamplit(mut gpu, mut cpu)?
     lamp_shadowed(mut gpu, mut cpu)?
