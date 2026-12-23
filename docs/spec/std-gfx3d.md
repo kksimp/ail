@@ -203,7 +203,8 @@ picture's as it can. `model.glb` gives a part of a `MASK` material its
 presented cost, or `none` before the first: `gpu_ms`, the passes `shadows_ms`,
 `opaque_ms` and `see_through_ms`, `copy_ms` (getting the picture to the window
 or into the program), `cpu_ms` (the program preparing it), and the `draws` and
-`triangles` of the picture without the shadow map's. A time is `none` where the
+`triangles` the picture took, without the shadow map's and without what the
+camera cannot see. A time is `none` where the
 device cannot say: Metal gives no `opaque_ms` or `see_through_ms`, and the CPU
 rasteriser gives `cpu_ms` alone, its whole drawing time. A tile-based GPU may
 report a pass's share only roughly. *(ADR 1692)*

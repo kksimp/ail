@@ -90,36 +90,32 @@ pub fn Renderer.add_texture(mut self, img image.Image) int
 pub fn Renderer.timings(self) gfx3d.Timings?
     self.last
 
-## Keeps the device's times of a finished frame of `scene`, with its counts.
-fn Renderer.keep_timings(mut self, measured gfx3d.Timings?, scene gfx3d.Scene)
-    mut times := measured else return
-    for n in scene.draw_order()
-        item := scene.items[n]
-        if item.mesh < 0 or item.mesh >= self.meshes.len()
-            continue
-        triangles := self.meshes[item.mesh].triangle_count()
-        if triangles > 0
-            times.draws += 1
-            times.triangles += triangles
-    self.last = times
-
-## The CPU rasteriser's picture of `scene`, timed.
+## The CPU rasteriser's picture of `scene`, timed and counted: it draws what the
+## camera can see.
 fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
     start := time.mono_ns()
     px := soft.draw(self.meshes, scene, w, h, textures: self.textures)
     spent := (time.mono_ns() - start).to_float() / 1000000.0
-    self.keep_timings(
-        gfx3d.Timings(
-            gpu_ms: none,
-            shadows_ms: none,
-            opaque_ms: none,
-            see_through_ms: none,
-            copy_ms: none,
-            cpu_ms: spent,
-            draws: 0,
-            triangles: 0,
-        ),
-        scene,
+    mut draws := 0
+    mut triangles := 0
+    for n in scene.draw_order()
+        item := scene.items[n]
+        if item.mesh < 0 or item.mesh >= self.meshes.len()
+            continue
+        mesh := self.meshes[item.mesh]
+        low, high := mesh.bounds()
+        if mesh.triangle_count() > 0 and scene.camera.sees(item.model(), low, high)
+            draws += 1
+            triangles += mesh.triangle_count()
+    self.last = gfx3d.Timings(
+        gpu_ms: none,
+        shadows_ms: none,
+        opaque_ms: none,
+        see_through_ms: none,
+        copy_ms: none,
+        cpu_ms: spent,
+        draws: draws,
+        triangles: triangles,
     )
     px
 
@@ -133,14 +129,14 @@ pub fn Renderer.render_to(mut self, scene gfx3d.Scene, w int, h int, dst *u8) ! 
         device.draw(self.meshes, self.textures, scene, w, h, dst) else err
             return RenderError(why: err.why)
         self.gpu = device
-        self.keep_timings(device.timings, scene)
+        self.last = device.timings
         return
     if found := self.vk
         mut other := found
         other.draw(self.meshes, self.textures, scene, w, h, dst) else err
             return RenderError(why: err.why)
         self.vk = other
-        self.keep_timings(other.timings, scene)
+        self.last = other.timings
         return
     px := self.rasterize(scene, w, h)
     unsafe
@@ -190,7 +186,7 @@ pub fn Renderer.present(mut self, scene gfx3d.Scene) ! RenderError
     device.present(self.meshes, self.textures, scene) else err
         return RenderError(why: err.why)
     self.vk = device
-    self.keep_timings(device.timings, scene)
+    self.last = device.timings
 
 ## Draws `scene` into `target`, with no copy through the program.
 pub fn Renderer.render_shared(
@@ -204,7 +200,7 @@ pub fn Renderer.render_shared(
     device.draw_shared(self.meshes, self.textures, scene, w, h, target) else err
         return RenderError(why: err.why)
     self.gpu = device
-    self.keep_timings(device.timings, scene)
+    self.last = device.timings
 
 ## `scene` as a `w` by `h` picture.
 pub fn Renderer.render(mut self, scene gfx3d.Scene, w int, h int) image.Image ! RenderError

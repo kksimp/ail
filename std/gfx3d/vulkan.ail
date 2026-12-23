@@ -274,6 +274,9 @@ struct Loaded
     count int
     ## The memory behind the four buffers.
     memories List[int]
+    ## `Mesh.bounds`, to leave out what the camera cannot see.
+    low gfx3d.Vec3
+    high gfx3d.Vec3
 
 ## The images of one frame size.
 struct Target
@@ -343,7 +346,10 @@ pub struct Vulkan
     stamps int
     period float
     mask int
-    ## What the last frame cost, without its counts (std.gfx3d.29).
+    ## The draw calls and triangles the last recorded picture issued.
+    draws int
+    triangles int
+    ## What the last frame cost (std.gfx3d.29).
     pub timings gfx3d.Timings?
 
 # ---- Records: zeroed memory for the structures the loader reads ----
@@ -905,8 +911,8 @@ fn Vulkan.measured(self, cpu_ms float) gfx3d.Timings ! VulkanError
         see_through_ms: none,
         copy_ms: none,
         cpu_ms: cpu_ms,
-        draws: 0,
-        triangles: 0,
+        draws: self.draws,
+        triangles: self.triangles,
     )
     if self.stamps == 0
         return times
@@ -1052,6 +1058,8 @@ pub fn open() Vulkan ! VulkanError
         stamps: stamps,
         period: period,
         mask: mask,
+        draws: 0,
+        triangles: 0,
         timings: none,
     )
 
@@ -1304,7 +1312,10 @@ fn Vulkan.buffers_of(self, mesh gfx3d.Mesh) Loaded ! VulkanError
     indices := block(self.device, self.physical, mesh.indices.len().max(1) * 4, 0x40)?
     for i in 0..mesh.indices.len()
         u32_at(indices.map, i * 4, mesh.indices[i])
+    low, high := mesh.bounds()
     Loaded(
+        low: low,
+        high: high,
         positions: positions.buffer,
         normals: normals.buffer,
         uvs: uvs.buffer,
@@ -1598,7 +1609,8 @@ fn Vulkan.set_lamps(mut self, scene gfx3d.Scene) ! VulkanError
 fn Vulkan.record_map(mut self, meshes List[gfx3d.Mesh], scene gfx3d.Scene) ! VulkanError
     order := scene.draw_order()
     made := self.shading(order.len())?
-    lm := scene.light_matrix(meshes)
+    boxes := [(mesh.low, mesh.high) for mesh in self.loaded]
+    lm := scene.light_matrix(meshes, boxes: boxes)
     size := gfx3d.SHADOW_SIZE
     clears := rec(16)
     f32_at(clears, 0, 1.0)
@@ -1722,6 +1734,8 @@ fn Vulkan.record(mut self, scene gfx3d.Scene, target Target, over bool)
     push := rec(128)
     constants := rec(16)
     mut blending := false
+    mut draws := 0
+    mut indices := 0
     lamps := scene.needs_lamps()
     shade := if scene.light.shadows or lamps then self.shade else none
     mut solid := self.pipeline
@@ -1749,7 +1763,7 @@ fn Vulkan.record(mut self, scene gfx3d.Scene, target Target, over bool)
             if item.mesh < 0 or item.mesh >= self.loaded.len()
                 continue
             mesh := self.loaded[item.mesh]
-            if mesh.count == 0
+            if mesh.count == 0 or not scene.camera.sees(item.model(), mesh.low, mesh.high)
                 continue
             if item.alpha < 1.0
                 if not blending
@@ -1781,12 +1795,16 @@ fn Vulkan.record(mut self, scene gfx3d.Scene, target Target, over bool)
             vkCmdPushConstants(cb, layout, 0x11, 0, 128, push)
             # The instance number picks the light matrix.
             vkCmdDrawIndexed(cb, mesh.count, 1, 0, 0, k)
+            draws += 1
+            indices += mesh.count
         if not blending
             self.stamp(2)
         self.stamp(3)
         if over
             self.record_overlay(w)
         vkCmdEndRenderPass(cb)
+    self.draws = draws
+    self.triangles = indices / 3
     for r in [
         clears,
         pass_info,

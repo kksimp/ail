@@ -194,6 +194,9 @@ struct Loaded
     uvs int
     indices int
     count int
+    ## `Mesh.bounds`, to leave out what the camera cannot see.
+    low gfx3d.Vec3
+    high gfx3d.Vec3
 
 ## The device, the pipelines, the textures of the last size drawn and the
 ## meshes uploaded so far.
@@ -598,7 +601,10 @@ fn buffers_of(device int, mesh gfx3d.Mesh) Loaded
     ok := mesh.normals.len() == mesh.positions.len() and (mesh.indices.len() == 0 or inside)
     mapped := mesh.uvs.len() == limit * 2
     uvs := if mapped then mesh.uvs else [0.0 for _ in 0..limit * 2]
+    low, high := mesh.bounds()
     Loaded(
+        low: low,
+        high: high,
         positions: float_buffer(device, mesh.positions),
         normals: float_buffer(device, mesh.normals),
         uvs: float_buffer(device, uvs),
@@ -861,7 +867,8 @@ fn Metal.run(
     msg1(zs, "setLoadAction:", 2)
     command := msg0(self.queue, "commandBuffer")
     shadows := scene.light.shadows
-    lm := if shadows then scene.light_matrix(meshes) else gfx3d.identity()
+    boxes := [(mesh.low, mesh.high) for mesh in self.loaded]
+    lm := if shadows then scene.light_matrix(meshes, boxes: boxes) else gfx3d.identity()
     # The shadow map has its own command buffer, so that its GPU time is known.
     mut first_command := command
     if shadows
@@ -869,6 +876,8 @@ fn Metal.run(
         self.encode_map(first_command, scene, lm)?
         msg0(first_command, "commit")
     enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
+    mut draws := 0
+    mut indices := 0
     unsafe
         u := mem.alloc(UNIFORM_FLOATS * 4, 0.to_u8())
         ptr := address(u)
@@ -894,7 +903,7 @@ fn Metal.run(
             if item.mesh < 0 or item.mesh >= self.loaded.len()
                 continue
             mesh := self.loaded[item.mesh]
-            if mesh.count == 0
+            if mesh.count == 0 or not scene.camera.sees(item.model(), mesh.low, mesh.high)
                 continue
             if item.alpha < 1.0 and not blending
                 blending = true
@@ -914,6 +923,8 @@ fn Metal.run(
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.uvs, 0, 4)
             msg3(enc, "setFragmentBytes:length:atIndex:", ptr, UNIFORM_FLOATS * 4, 0)
             msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, mesh.count)
+            draws += 1
+            indices += mesh.count
         mem.free(u)
     msg0(enc, "endEncoding")
     prepared := time.mono_ns()
@@ -955,6 +966,6 @@ fn Metal.run(
         see_through_ms: none,
         copy_ms: copy_ms,
         cpu_ms: (prepared - start).to_float() / 1000000.0,
-        draws: 0,
-        triangles: 0,
+        draws: draws,
+        triangles: indices / 3,
     )
