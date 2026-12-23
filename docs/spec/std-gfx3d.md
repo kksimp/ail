@@ -555,6 +555,24 @@ shows. A GPU draws the background under halos as one item more, as it does
 the sky, on a square whose mesh takes one handle of the renderer at the first
 such frame, on every backend. *(ADR 1729)*
 
+**std.gfx3d.57** — Shiny things can mirror the scene itself.
+`renderer.capture(scene, at, size: 128, near: 0.1)` draws the scene as it is
+seen from `at`, six square pictures `size` pixels a side in the order
+`add_environment` takes (std.gfx3d.50): each is the view of
+`cube_camera(at, side, near)`, 90 degrees wide, turned left to right, with the
+scene's own ambient occlusion and bloom left out. Nothing nearer `at` than
+`near` is drawn, which leaves out a thing that stands there. It draws six
+frames and reads them back, so it is for now and then, not for every frame.
+`Scene.reflections`, a handle of `add_environment`, is what shiny surfaces
+mirror in place of `environment`, at the copy their gloss asks for, while
+`environment` stays what `Scene.sky` shows (std.gfx3d.56);
+`scene.mirrored()` is the one of the two that is mirrored.
+`renderer.update_environment(handle, faces)` replaces surroundings by six new
+pictures and refuses a handle that is not surroundings. What is mirrored is
+the scene as seen from `at`, wherever the surface is: right for a thing at
+`at` and for what is far away, and shifted for a surface far from `at` that
+mirrors something near. *(ADR 1724)*
+
 ## Examples
 
 ```ail rules=std.gfx3d.1,std.gfx3d.2,std.gfx3d.3,std.gfx3d.4,std.gfx3d.6,std.gfx3d.7
@@ -1172,4 +1190,42 @@ fn main() ! render.RenderError
     img := r.render(scene, 64, 64)?
     print(scene.halos())
     print(img.width)
+```
+
+```ail rules=std.gfx3d.57
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    wall := gfx3d.Instance(
+        mesh: box,
+        at: gfx3d.v3(4.0, 0.0, 0.0),
+        color: 0xff0000,
+        scale: gfx3d.v3(0.2, 6.0, 6.0),
+    )
+    mirror := gfx3d.Instance(
+        mesh: box,
+        at: origin,
+        color: 0x202020,
+        turn: 0.7853982,
+        shine: 1.0,
+        gloss: 64.0,
+    )
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 0.0, 3.0), origin, 60.0, 1.0),
+        [wall],
+        0x101018,
+    )
+    # What is seen from the mirror's place, without the mirror, kept as
+    # surroundings; a game draws them again when the scene has changed enough.
+    around := r.add_environment(r.capture(scene, origin, size: 32)?)
+    scene.items.push(mirror)
+    scene.reflections = around
+    scene.light.mirror = 2.0
+    img := r.render(scene, 64, 64)?
+    print(img.pixel(38, 32) != img.pixel(25, 32))
+    r.update_environment(around, r.capture(scene, origin, size: 32, near: 1.0)?)?
 ```

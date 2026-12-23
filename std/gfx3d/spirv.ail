@@ -1143,6 +1143,8 @@ struct Lamps
     ## The surroundings (std.gfx3d.50): the cube's image type, its sampled
     ## type, the pointer to one, the variable, and 1 / 64.
     cube List[int]
+    ## The cube the sky shows (std.gfx3d.57).
+    back_cube int
     ## 1 / 255, for `through` (std.gfx3d.55).
     leaf int
     ## Shadows from lamps (std.gfx3d.58): a pointer to a float of the function,
@@ -1195,6 +1197,7 @@ fn lamp_ids(mut m Module) Lamps
         seven: m.id(),
         sky: [m.id() for _ in 0..6],
         cube: [m.id() for _ in 0..5],
+        back_cube: m.id(),
         leaf: m.id(),
         f_float: m.id(),
         cast: [m.id() for _ in 0..4],
@@ -1227,6 +1230,8 @@ fn decorate_lamps(mut m Module, l Lamps)
     m.op(72, [l.frame_t, 8, 35, 1312])
     m.op(71, [l.cube[3], 34, 1])
     m.op(71, [l.cube[3], 33, 5])
+    m.op(71, [l.back_cube, 34, 1])
+    m.op(71, [l.back_cube, 33, 6])
     m.op(71, [l.frame, 34, 1])
     m.op(71, [l.frame, 33, 3])
 
@@ -1250,6 +1255,7 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps)
     m.op(27, [l.cube[1], l.cube[0]])
     m.op(32, [l.cube[2], 0, l.cube[1]])
     m.op(59, [l.cube[2], l.cube[3], 0])
+    m.op(59, [l.cube[2], l.back_cube, 0])
     # 1 / 64 as bits.
     m.op(43, [b.float_t, l.cube[4], 0x3C800000])
     # 1 / 255 as bits.
@@ -1762,7 +1768,25 @@ fn lamp_light(
         emit(mut m, 12, b.float_t, [glsl, 40, last, b.zero]),
     ])
     sharp := emit(mut m, 133, b.float_t, [copy, emit(mut m, 131, b.float_t, [b.one, backdrop])])
-    shown := emit(mut m, 88, b.v4, [emit(mut m, 61, l.cube[1], [l.cube[3]]), seen_way, 2, sharp])
+    mirror_shown := emit(mut m, 88, b.v4, [
+        emit(mut m, 61, l.cube[1], [l.cube[3]]),
+        seen_way,
+        2,
+        sharp,
+    ])
+    # The sky's own cube, which `reflections` leaves as it is (std.gfx3d.57).
+    sky_shown := emit(mut m, 88, b.v4, [
+        emit(mut m, 61, l.cube[1], [l.back_cube]),
+        seen_way,
+        2,
+        b.zero,
+    ])
+    shown := emit(mut m, 12, b.v4, [glsl, 46, mirror_shown, sky_shown, emit(mut m, 80, b.v4, [
+        backdrop,
+        backdrop,
+        backdrop,
+        backdrop,
+    ])])
     cube_rgb := decoded(mut m, b, d, l, glsl, emit(mut m, 79, b.v3, [shown, shown, 0, 1, 2]))
     there := emit(mut m, 190, d.bool_t, [last, b.zero])
     pick := emit(mut m, 169, b.float_t, [there, b.one, b.zero])

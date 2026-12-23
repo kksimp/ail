@@ -422,6 +422,8 @@ pub struct Vulkan
     ## set (std.gfx3d.50).
     sky_blank int = 0
     sky_view int = 0
+    ## The view at binding 6: what the sky shows (std.gfx3d.57).
+    back_view int = 0
     texture_layout int
     ## One descriptor set per texture uploaded, after the plain white one that
     ## untextured items use.
@@ -1711,6 +1713,8 @@ pub fn Vulkan.replace_texture(mut self, handle int, tex gfx3d.Texture) ! VulkanE
     old := self.held[at]
     if old[2] == self.sky_view
         self.sky_view = 0
+    if old[2] == self.back_view
+        self.back_view = 0
     size := tex.levels[0]
     # A picture of the same size is written into the image there is (std.gfx3d.30):
     # no frame is in flight between calls.
@@ -2005,11 +2009,16 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     # Storage buffers (type 7): bindings 1 and 3 for the fragment stage (0x10),
     # 4, the joint matrices, for the vertex stage (1). Binding 5 is the
     # surroundings, a sampled image (type 1), for the fragment stage.
-    bindings := rec(4 * 24)
+    # Binding 6 is what the sky shows, the same kind (std.gfx3d.57).
+    bindings := rec(5 * 24)
     u32_at(bindings, 72, 5)
     u32_at(bindings, 76, 1)
     u32_at(bindings, 80, 1)
     u32_at(bindings, 84, 0x10)
+    u32_at(bindings, 96, 6)
+    u32_at(bindings, 100, 1)
+    u32_at(bindings, 104, 1)
+    u32_at(bindings, 108, 0x10)
     u32_at(bindings, 0, 1)
     u32_at(bindings, 4, 7)
     u32_at(bindings, 8, 1)
@@ -2023,7 +2032,7 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     u32_at(bindings, 56, 1)
     u32_at(bindings, 60, 1)
     set_info := info(32, 32)
-    u32_at(set_info, 20, 4)
+    u32_at(set_info, 20, 5)
     i64_at(set_info, 24, bindings)
     layout_cell := rec(8)
     unsafe
@@ -2036,7 +2045,7 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     u32_at(pool_size, 0, 7)
     u32_at(pool_size, 4, 3)
     u32_at(pool_size, 8, 1)
-    u32_at(pool_size, 12, 1)
+    u32_at(pool_size, 12, 2)
     pool_info := info(33, 40)
     u32_at(pool_info, 20, 1)
     u32_at(pool_info, 24, 2)
@@ -2216,11 +2225,16 @@ fn Vulkan.set_lamps(mut self, scene gfx3d.Scene, squares List[gfx3d.ShadowStep])
     # their cube at binding 5, the white one without.
     mut last := -1.0
     mut view := self.sky_blank
-    if t := scene.environment
+    if t := scene.mirrored()
         if t >= 0 and t + 1 < self.held.len() and self.held[t + 1][9] == 1
             last = self.held[t + 1][10].to_float()
             view = self.held[t + 1][2]
     f32_at(at, 1312, last)
+    # What the sky shows stays `environment`, at binding 6 (std.gfx3d.57).
+    mut back := view
+    if t := scene.environment
+        if t >= 0 and t + 1 < self.held.len() and self.held[t + 1][9] == 1
+            back = self.held[t + 1][2]
     # Shadows from lamps (std.gfx3d.58): how many cast, the side of one of
     # their squares of the map, and how many squares lie in a row.
     casting := scene.lamp_shadows()
@@ -2244,6 +2258,22 @@ fn Vulkan.set_lamps(mut self, scene gfx3d.Scene, squares List[gfx3d.ShadowStep])
         release(write)
         release(image_info)
         self.sky_view = view
+    if back != self.back_view and back != 0
+        image_info := rec(24)
+        i64_at(image_info, 0, self.samplers[0])
+        i64_at(image_info, 8, back)
+        u32_at(image_info, 16, 5)
+        write := info(35, 64)
+        i64_at(write, 16, made.set)
+        u32_at(write, 24, 6)
+        u32_at(write, 32, 1)
+        u32_at(write, 36, 1)
+        i64_at(write, 40, image_info)
+        unsafe
+            vkUpdateDescriptorSets(self.device, 1, write, 0, 0)
+        release(write)
+        release(image_info)
+        self.back_view = back
     mut haze := [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     if fog := scene.fog
         haze = [

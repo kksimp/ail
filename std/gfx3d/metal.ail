@@ -2002,10 +2002,15 @@ fn Metal.run(
     # The surroundings (std.gfx3d.50): the white cube without.
     mut around := self.sky_blank
     mut last_copy := -1.0
-    if t := scene.environment
+    if t := scene.mirrored()
         if t >= 0 and t < textures.len() and textures[t].cube and t + 1 < self.textures.len()
             around = self.textures[t + 1]
             last_copy = textures[t].blurriest().to_float()
+    # What the sky shows stays `environment` (std.gfx3d.57).
+    mut behind := around
+    if t := scene.environment
+        if t >= 0 and t < textures.len() and textures[t].cube and t + 1 < self.textures.len()
+            behind = self.textures[t + 1]
     pass_desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
     first := msg1(msg0(pass_desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
     msg1(first, "setTexture:", self.color)
@@ -2125,7 +2130,7 @@ fn Metal.run(
             self.bind_texture(enc, item.roughness, 3)
             self.bind_texture(enc, item.emissive, 4)
             self.bind_ground(enc, item.layers, item.weights)
-            msg2(enc, "setFragmentTexture:atIndex:", around, 8)
+            msg2(enc, "setFragmentTexture:atIndex:", if item.backdrop then behind else around, 8)
             alpha := if blending then item.alpha.min(1.0) else 2.0
             if alpha != written
                 written = alpha

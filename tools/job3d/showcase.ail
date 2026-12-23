@@ -12,6 +12,7 @@ use std.gfx3d.render
 use std.image
 use std.image.png
 use std.mem
+use std.time
 
 ## The same numbers on every run.
 struct Rng
@@ -395,7 +396,7 @@ fn street(k Kit, on bool, aspect float) gfx3d.Scene
         scene.light.shadow_steps = 3
         scene.light.lamp_shadows = 2
         for n in 0..scene.light.points.len()
-            scene.light.points[n].halo = 0.35
+            scene.light.points[n].halo = 0.12
         scene.light.ground_color = 0x403428
         scene.light.mirror = 1.0
         scene.wetness = 0.85
@@ -439,7 +440,14 @@ fn main() !
     k := kit(mut r)?
     aspect := w.to_float() / h.to_float()
     off := street(k, false, aspect)
-    on := street(k, true, aspect)
+    mut on := street(k, true, aspect)
+    # What is seen from the steel ball, for shiny things to mirror
+    # (std.gfx3d.57): drawn once, from just outside the ball.
+    place := gfx3d.v3(-3.6, 0.61, 3.2)
+    started := time.mono_ns()
+    seen := r.add_environment(r.capture(on, place, size: 128, near: 0.65)?)
+    print("six pictures of the scene from the ball: {(time.mono_ns() - started) / 1000000} ms, once")
+    on.reflections = seen
     fs.write_bytes("{folder}/off.png", png.encode(r.render(off, w, h)?)?)?
     fs.write_bytes("{folder}/on.png", png.encode(r.render(on, w, h)?)?)?
     # The same street at night, where the lamps and their shadows show.
@@ -452,6 +460,11 @@ fn main() !
     night.sky = false
     night.background = 0x05070c
     night.fog = gfx3d.Fog(color: 0x05070c, density: 0.012)
+    for n in 0..night.light.points.len()
+        night.light.points[n].halo = 0.35
+    night.reflections = none
+    night.reflections = r.add_environment(r.capture(night, place, size: 128, near: 0.65)?)
+    night.light.mirror = 1.0
     fs.write_bytes("{folder}/night.png", png.encode(r.render(night, w, h)?)?)?
     print("{r.backend()}, {w}x{h}, {on.items.len()} items")
     mut lines := List[Line]()
@@ -482,6 +495,8 @@ fn main() !
     lines.push(Line(name: "the same with surroundings", scene: one))
     one.sky = true
     lines.push(Line(name: "the same with the sky drawn", scene: one))
+    one.reflections = seen
+    lines.push(Line(name: "the same mirroring the scene", scene: one))
     one = off
     for n in 0..one.items.len()
         one.items[n].through = on.items[n].through
