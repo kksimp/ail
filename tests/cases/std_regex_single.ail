@@ -1,0 +1,31 @@
+# std.regex: a pattern of one ASCII character takes its own path (std.regex.4, std.regex.6), replace builds
+# its result in one buffer (std.regex.7), and fs.read_text checks UTF-8 in blocks of 32 bytes.
+use std.regex
+
+fn main() !
+    vowel := regex.compile("[aeiou]")?
+    text := "héllo wörld, a drôle of a line"
+    for m in vowel.find_all(text)
+        print("{m.start}..{m.end} {m.text}")
+    print(vowel.replace(text, "<$0>"))
+    print(vowel.replace_first(text, "$$"))
+    print(vowel.replace("xyz", "_"))
+    print(vowel.split("banana"))
+    print("{vowel.is_match("rhythm")} {vowel.is_match("rhythm é a")}")
+    print(vowel.find_at(text, 5))
+    print(vowel.captures("xyze"))
+    long := "x".repeat(50)
+    print(regex.compile("a")?.replace("{long}a{long}a", long))
+
+    # A byte that is not UTF-8 at each place around the block size.
+    for at in [0, 1, 7, 8, 31, 32, 33, 63, 64, 95]
+        mut b := List[u8]()
+        for i in 0..96
+            b.push(if i == at then 255 else 97)
+        fs.write_bytes("bad.txt", bytes.from_list(b))?
+        read := fs.read_text("bad.txt") else "refused"
+        print("{at} {read}")
+    fs.write_text("ok.txt", "{"é".repeat(20)}{long}漢")?
+    print(fs.read_text("ok.txt")?.len())
+    fs.remove("bad.txt")?
+    fs.remove("ok.txt")?
