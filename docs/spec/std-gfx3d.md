@@ -513,8 +513,9 @@ Without surroundings, or with a camera that sees along parallel lines, the
 background color stays. `camera.sky_rays()` gives the lines of sight: through
 `x`, `y` of the view, each from -1 (left, bottom) to 1, the first vector plus
 `x` times the second plus `y` times the third. A GPU draws the sky as one item
-more, a square at depth `SKY_DEPTH`, which `Timings.draws` counts and which
-takes one mesh handle of the renderer the first time, on every backend.
+more, a square at depth `SKY_DEPTH`, which `Timings.draws` counts; its mesh
+takes one handle of the renderer at the first `add_environment`, on every
+backend. A scene without a sky is drawn as before.
 *(ADR 1723)*
 
 ## Examples

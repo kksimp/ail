@@ -39,6 +39,7 @@ sight in place of the lit color. The lines of sight are three vectors from the c
 
 ## Consequences
 
-- The first scene with a sky takes one mesh handle of the renderer, on every backend so that handles agree.
+- The first `add_environment` takes one mesh handle of the renderer for the square, on every backend so that
+  handles agree. A scene with a sky is copied once a frame to add the item; one without is drawn with no copy.
 - On a GPU the frame has one draw and four triangles more, and the scene draws with the lamps' pipelines.
 - `Instance.backdrop` is public because the renderer lives in another module; programs leave it false.
