@@ -208,7 +208,10 @@ fn CborReader.value(mut self, depth int) Json ! CborError
     ai := ib % 32
     match major
         0 => Json.Num(self.arg_float(ai)?)
-        1 => Json.Num(-1.0 - self.arg_float(ai)?)
+        1 =>
+            # -1 - n, rounded once: `lo + 1` is exact, and so is the high part.
+            self.read_arg(ai)?
+            Json.Num(-(self.hi.to_float() * 4294967296.0) - (self.lo + 1).to_float())
         2 => Json.Str(self.string_bytes(2, ai)?.base64())
         3 =>
             raw := self.string_bytes(3, ai)?

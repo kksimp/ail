@@ -159,13 +159,20 @@ pub fn correlation(xs List[float], ys List[float]) float?
 pub fn moving_average(xs List[float], n int) List[float]?
     if xs.len() == 0 or n < 1 or n > xs.len()
         return none
+    # Each run is the end of one block of `n` values and the start of the next, so its sum is two
+    # running sums added. Nothing is subtracted: a huge value, `inf` or `nan` stays in its own runs.
+    mut tails := [0.0 for _ in xs]
+    mut i := xs.len() - 1
+    while i >= 0
+        tails[i] = if (i + 1) % n == 0 or i + 1 == xs.len() then xs[i] else xs[i] + tails[i + 1]
+        i -= 1
     mut out := []
-    mut total := 0.0
-    for i in 0..xs.len()
-        total += xs[i]
-        if i >= n
-            total -= xs[i - n]
-        if i >= n - 1
+    mut head := 0.0
+    for j in 0..xs.len()
+        head = if j % n == 0 then xs[j] else head + xs[j]
+        if j >= n - 1
+            start := j - n + 1
+            total := if start % n == 0 then head else tails[start] + head
             out.push(total / n.to_float())
     out
 
