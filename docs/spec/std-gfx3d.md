@@ -255,7 +255,7 @@ bent instance is drawn without layers. The smaller sizes of a weight picture are
 the plain mean of its numbers. A texture of layers cannot be updated, only
 removed. *(ADR 1692)*
 
-**std.gfx3d.35** — `Scene.fog` is haze between the eye and the surfaces: at a
+**std.gfx3d.38** — `Scene.fog` is haze between the eye and the surfaces: at a
 distance past `start` from the camera a surface's color is mixed with the fog's
 by `1 - exp(-density * (distance - start))`, the density multiplied by
 `exp(-falloff * y)` at a surface `y` above 0. It applies to what the lights,
@@ -509,7 +509,7 @@ fn main()
     print(ground.layers != none)
 ```
 
-```ail rules=std.gfx3d.35
+```ail rules=std.gfx3d.38
 use std.gfx3d
 
 fn main()
