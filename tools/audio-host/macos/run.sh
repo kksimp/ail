@@ -33,10 +33,16 @@ if [ "${1:-}" = "--check" ] || [ "${1:-}" = "--input" ]; then
             about=$!
             ( sleep 15; kill -9 "$about" ) 2>/dev/null &
             stop=$!
+            disown "$stop"
             wait "$about" || echo "FAIL about: ended with $?"
             kill "$stop" 2>/dev/null || true
+            # Where the first open is stuck, if it still is after 6 seconds: the input process's own stack.
+            stack="$here/build/$(basename "$host").stack.txt"
+            rm -f "$stack"
+            ( sleep 6; p="$(pgrep -n -f "$(basename "$host") --input")" && /usr/bin/sample "$p" 1 -file "$stack" ) >/dev/null 2>&1 &
+            disown "$!"
         fi
-        AIL_AUDIO_HOST="$host" "$root/ail" run "$root/tools/audio-host/check.ail" "$part" || { bad=1; }
+        AIL_AUDIO_HOST="$host" "$root/ail" run "$root/tools/audio-host/check.ail" "$part" || bad=1
     done
     if [ "$part" = "--input" ] && [ "$bad" = 1 ]; then
         echo "== started from"
@@ -46,6 +52,16 @@ if [ "${1:-}" = "--check" ] || [ "${1:-}" = "--input" ]; then
             p="$(ps -o ppid= -p "$p" | tr -d ' ')"
             [ -n "$p" ] || break
         done
+        echo "== lid (Yes is closed: macOS cuts the built-in microphone off)"
+        ioreg -r -k AppleClamshellState -d 1 | grep '"AppleClamshellState"' || echo "no lid"
+        for host in "$exe" "$new"; do
+            stack="$here/build/$(basename "$host").stack.txt"
+            [ -s "$stack" ] || continue
+            echo "== where $(basename "$host") was stuck"
+            sed -n '/^Call graph/,/^Total number/p' "$stack" | grep -iE 'Thread_|audio|mach_msg|HAL|TCC' | cut -c1-160 | head -n 40 || true
+        done
+        echo "== errors of the system's audio service"
+        /usr/bin/log show --last 2m --style compact --predicate 'process == "coreaudiod" AND messageType >= 16' 2>/dev/null | tail -n 15 | cut -c1-300 || true
         echo "== what macOS logged about the microphone permission"
         /usr/bin/log show --last 3m --style compact --predicate 'subsystem == "com.apple.TCC" AND eventMessage CONTAINS "kTCCServiceMicrophone"' 2>/dev/null | tail -n 12 | cut -c1-600 || true
     fi
