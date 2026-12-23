@@ -353,6 +353,9 @@ pub struct Vulkan
     textures List[int]
     ## The image, memory, view and descriptor pool behind each of `textures`.
     held List[List[int]]
+    ## The buffer pictures go to the GPU through, and its size.
+    staging Block?
+    staging_bytes int
     instance int
     family int
     ## Whether the instance and device can present to a window.
@@ -1148,6 +1151,8 @@ pub fn open() Vulkan ! VulkanError
         texture_layout: texture_layout,
         textures: [],
         held: [],
+        staging: none,
+        staging_bytes: 0,
         instance: instance,
         family: family,
         windows: windows,
@@ -1277,15 +1282,65 @@ fn Vulkan.float_block(self, values List[float]) Block ! VulkanError
 
 ## Copies `tex` and all its sizes to an image on the GPU and returns the
 ## descriptor set that names it.
-fn Vulkan.upload(self, tex gfx3d.Texture)(int, List[int]) ! VulkanError
+## Writes the levels of `tex` into the image `handle`, which has their sizes.
+## `from` is the layout it is in: undefined 0 for a new one, shader read 5.
+fn Vulkan.fill(mut self, handle int, tex gfx3d.Texture, from int) ! VulkanError
     count := tex.levels.len()
-    w := tex.levels[0].width
-    h := tex.levels[0].height
     mut total := 0
     for level in tex.levels
         total += level.pixels.len()
-    # TRANSFER_SRC is 1.
-    staging := block(self.device, self.physical, total, 1)?
+    # One buffer is kept and grown: a new one for every picture costs more than
+    # the copy. TRANSFER_SRC is 1.
+    if total > self.staging_bytes
+        if old := self.staging
+            unsafe
+                vkDestroyBuffer(self.device, old.buffer, 0)
+                vkFreeMemory(self.device, old.memory, 0)
+        self.staging_bytes = 0
+        self.staging = block(self.device, self.physical, total, 1)?
+        self.staging_bytes = total
+    staging := self.staging else
+        return VulkanError(why: "std.gfx3d.10: there is no buffer for a picture")
+    region := rec(56)
+    u32_at(region, 16, 1)
+    u32_at(region, 28, 1)
+    u32_at(region, 52, 1)
+    self.begin()?
+    # Layouts: undefined 0, transfer destination 7, shader read 5. Transfer
+    # write is 0x1000, shader read 0x20; transfer stage 0x1000, fragment 0x80.
+    if from == 0
+        self.transition(handle, 0, 7, 0, 0x1000, 0x1, 0x1000, levels: count)
+    else
+        self.transition(handle, from, 7, 0x20, 0x1000, 0x80, 0x1000, levels: count)
+    mut offset := 0
+    for i, level in tex.levels.enumerate()
+        unsafe
+            dst := ptr_at(staging.map + offset)
+            # Eight bytes at a time: byte by byte is most of the cost of a
+            # picture repainted during play.
+            whole := level.pixels.len() / 8 * 8
+            wide := mem.cast(dst, 0.to_u64())
+            for k in 0..whole / 8
+                wide.offset(k).write(level.pixels.u64_le(k * 8))
+            for k in whole..level.pixels.len()
+                dst.offset(k).write(level.pixels[k])
+        i64_at(region, 0, offset)
+        u32_at(region, 20, i)
+        u32_at(region, 44, level.width)
+        u32_at(region, 48, level.height)
+        unsafe
+            vkCmdCopyBufferToImage(self.command, staging.buffer, handle, 7, 1, region)
+        offset += level.pixels.len()
+    self.transition(handle, 7, 5, 0x1000, 0x20, 0x1000, 0x80, levels: count)
+    unsafe
+        check(vkEndCommandBuffer(self.command), "vkEndCommandBuffer")?
+    self.submit()?
+    release(region)
+
+fn Vulkan.upload(mut self, tex gfx3d.Texture)(int, List[int]) ! VulkanError
+    count := tex.levels.len()
+    w := tex.levels[0].width
+    h := tex.levels[0].height
     a := info(14, 88)
     u32_at(a, 20, 1)
     # RGBA8 is 37.
@@ -1310,35 +1365,7 @@ fn Vulkan.upload(self, tex gfx3d.Texture)(int, List[int]) ! VulkanError
     release(requirements)
     unsafe
         check(vkBindImageMemory(self.device, handle, memory, 0), "vkBindImageMemory")?
-    region := rec(56)
-    u32_at(region, 16, 1)
-    u32_at(region, 28, 1)
-    u32_at(region, 52, 1)
-    self.begin()?
-    # Layouts: undefined 0, transfer destination 7, shader read 5. Transfer
-    # write is 0x1000, shader read 0x20; transfer stage 0x1000, fragment 0x80.
-    self.transition(handle, 0, 7, 0, 0x1000, 0x1, 0x1000, levels: count)
-    mut offset := 0
-    for i, level in tex.levels.enumerate()
-        unsafe
-            dst := ptr_at(staging.map + offset)
-            for k in 0..level.pixels.len()
-                dst.offset(k).write(level.pixels[k])
-        i64_at(region, 0, offset)
-        u32_at(region, 20, i)
-        u32_at(region, 44, level.width)
-        u32_at(region, 48, level.height)
-        unsafe
-            vkCmdCopyBufferToImage(self.command, staging.buffer, handle, 7, 1, region)
-        offset += level.pixels.len()
-    self.transition(handle, 7, 5, 0x1000, 0x20, 0x1000, 0x80, levels: count)
-    unsafe
-        check(vkEndCommandBuffer(self.command), "vkEndCommandBuffer")?
-    self.submit()?
-    release(region)
-    unsafe
-        vkDestroyBuffer(self.device, staging.buffer, 0)
-        vkFreeMemory(self.device, staging.memory, 0)
+    self.fill(handle, tex, 0)?
     view_info := info(15, 80)
     i64_at(view_info, 24, handle)
     u32_at(view_info, 32, 1)
@@ -1393,7 +1420,7 @@ fn Vulkan.upload(self, tex gfx3d.Texture)(int, List[int]) ! VulkanError
         vkUpdateDescriptorSets(self.device, 1, write, 0, 0)
     for r in [pool_size, pool_info, layouts, alloc, image_info, write]
         release(r)
-    (set, [handle, memory, view, pool])
+    (set, [handle, memory, view, pool, w, h, count, tex.anisotropy])
 
 ## Uploads the textures not yet on the GPU, after the white one.
 fn Vulkan.load_textures(mut self, textures List[gfx3d.Texture]) ! VulkanError
@@ -1418,6 +1445,13 @@ pub fn Vulkan.replace_texture(mut self, handle int, tex gfx3d.Texture) ! VulkanE
     if at <= 0 or at >= self.textures.len()
         return
     old := self.held[at]
+    size := tex.levels[0]
+    # A picture of the same size is written into the image there is (std.gfx3d.30):
+    # no frame is in flight between calls.
+    if old[4] == size.width and old[5] == size.height and old[6] == tex.levels.len()
+        if old[7] == tex.anisotropy
+            self.fill(old[0], tex, 5)?
+            return
     set, held := self.upload(tex)?
     self.textures[at] = set
     self.held[at] = held
