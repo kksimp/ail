@@ -868,10 +868,16 @@ pub fn draw(
     slots := gfx3d.shadow_slots(squares)
     map := if shadows then shadow_map(meshes, scene, squares, textures) else List[float]()
     knobs := scene.knobs()
+    # Creases are shaded once the solid items are drawn (std.gfx3d.45).
+    mut creases := scene.occlusion_block(w, h)
     for n in scene.draw_order()
         item := scene.items[n]
         if item.mesh < 0 or item.mesh >= meshes.len()
             continue
+        if item.alpha < 1.0
+            if block := creases
+                occlude(mut px, depth, block, w, h)
+                creases = none
         unposed, far := boxes[item.mesh]
         low, high := item.reach(meshes[item.mesh].skinned(), unposed, far, wind: scene.wind)
         if not scene.camera.sees(item.model(), low, high)
@@ -923,6 +929,8 @@ pub fn draw(
                     painter,
                     knobs,
                 )
+    if block := creases
+        occlude(mut px, depth, block, w, h)
     sparkle(mut px, depth, scene, textures, w, h)
     px
 
@@ -1044,3 +1052,99 @@ pub fn pick(meshes List[gfx3d.Mesh], scene gfx3d.Scene, x float, y float, w int,
     if hit < 0
         return none
     hit
+
+# ---- Ambient occlusion (std.gfx3d.45) ----
+
+## Where the pixel `x`, `y` at depth `d` is in the world, for `block` from
+## `gfx3d.Scene.occlusion_block`.
+fn unprojected(block List[float], x int, y int, d float) gfx3d.Vec3
+    nx := (x.to_float() + 0.5) / block[18] * 2.0 - 1.0
+    ny := 1.0 - (y.to_float() + 0.5) / block[19] * 2.0
+    qx := block[0] * nx + block[4] * ny + block[8] * d + block[12]
+    qy := block[1] * nx + block[5] * ny + block[9] * d + block[13]
+    qz := block[2] * nx + block[6] * ny + block[10] * d + block[14]
+    qw := block[3] * nx + block[7] * ny + block[11] * d + block[15]
+    gfx3d.v3(qx / qw, qy / qw, qz / qw)
+
+## How much of its light the pixel `x`, `y` keeps (std.gfx3d.45), from the
+## depths of the picture alone: 1 for the background.
+fn open_share(
+    depth List[float],
+    block List[float],
+    ring List[float],
+    w int,
+    h int,
+    x int,
+    y int,
+) float
+    d := depth[y * w + x]
+    if d >= 1.0
+        return 1.0
+    radius := block[16]
+    p := unprojected(block, x, y, d)
+    # How wide a pixel is in the world here, and so the ring in pixels.
+    per := unprojected(block, x + 1, y, d).minus(p).length()
+    if not (per > 0.0)
+        return 1.0
+    reach := (radius / per).min(gfx3d.OCCLUSION_REACH)
+    fade := ((reach - 2.0) / 4.0).max(0.0).min(1.0)
+    if fade <= 0.0
+        return 1.0
+    # The surface's normal, from the neighbor each way that is nearer in depth.
+    left := if x > 0 then depth[y * w + x - 1] else 2.0
+    right := if x < w - 1 then depth[y * w + x + 1] else 2.0
+    up := if y > 0 then depth[(y - 1) * w + x] else 2.0
+    down := if y < h - 1 then depth[(y + 1) * w + x] else 2.0
+    across := if (left - d).abs() < (right - d).abs()
+        p.minus(unprojected(block, x - 1, y, left))
+    else
+        unprojected(block, x + 1, y, right).minus(p)
+    along := if (up - d).abs() < (down - d).abs()
+        p.minus(unprojected(block, x, y - 1, up))
+    else
+        unprojected(block, x, y + 1, down).minus(p)
+    turned := along.cross(across)
+    size := turned.length()
+    if not (size > 0.0)
+        return 1.0
+    n := turned.times(1.0 / size)
+    bias := per + 0.02 * radius
+    least := 0.0001 * radius * radius
+    mut sum := 0.0
+    turn := gfx3d.occlusion_turn(x, y)
+    c := turn.cos() * reach
+    t := turn.sin() * reach
+    for k in 0..gfx3d.OCCLUSION_TAPS
+        tx := (x.to_float() + 0.5 + ring[k * 2] * c - ring[k * 2 + 1] * t).floor().to_int()
+        ty := (y.to_float() + 0.5 + ring[k * 2] * t + ring[k * 2 + 1] * c).floor().to_int()
+        if tx < 0 or ty < 0 or tx >= w or ty >= h
+            continue
+        there := depth[ty * w + tx]
+        if there >= 1.0
+            continue
+        v := unprojected(block, tx, ty, there).minus(p)
+        far := v.dot(v)
+        sum += (v.dot(n) - bias).max(0.0) / (far + least) * (1.0 - far / (radius * radius)).max(0.0)
+    shade := sum / gfx3d.OCCLUSION_TAPS.to_float() * radius * 2.0 * block[17] * fade
+    1.0 - shade.max(0.0).min(1.0)
+
+## Darkens the picture's creases (std.gfx3d.45): each pixel's share as a byte,
+## then the mean of the 4 by 4 shares around it times its color.
+fn occlude(mut px List[u8], depth List[float], block List[float], w int, h int)
+    ring := gfx3d.occlusion_ring()
+    mut shares := [255.to_u8() for _ in 0..w * h]
+    for y in 0..h
+        for x in 0..w
+            shares[y * w + x] = byte_of(open_share(depth, block, ring, w, h, x, y))
+    for y in 0..h
+        for x in 0..w
+            mut sum := 0
+            for j in -2..2
+                for i in -2..2
+                    sum += shares[(y + j).max(0).min(h - 1) * w + (x + i).max(0).min(w - 1)].to_int()
+            if sum == 16 * 255
+                continue
+            share := sum.to_float() / (16.0 * 255.0)
+            at := (y * w + x) * 4
+            for c in 0..3
+                px[at + c] = byte_of(px[at + c].to_int().to_float() / 255.0 * share)

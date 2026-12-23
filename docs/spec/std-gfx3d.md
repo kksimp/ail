@@ -332,6 +332,21 @@ where there is one). Without it the ambient light is the same from every side.
 `light.under()` is what a surface facing down gets less than one facing up.
 *(ADR 1692)*
 
+**std.gfx3d.45** — `Scene.occlusion`, an `Occlusion(radius:, strength:)`,
+darkens creases and the ground under things (ambient occlusion). After the solid
+items and before the see-through ones and the particles, each pixel's color is
+multiplied by the share of light it keeps, found from the frame's depth alone:
+16 places on a ring of `radius` world units around the pixel, turned differently
+at each pixel of any 4 by 4, each darkening by how far it rises above the
+pixel's surface and fading to nothing at `radius`; the share is then the mean
+over the 4 by 4 pixels around. The ring is at most 48 pixels wide, and the shade
+fades out where `radius` covers under 6 pixels. The background is not darkened.
+`radius` defaults to 0.5 and `strength`, which scales the shade, to 1; at 0 or
+below for either, or with no `occlusion` (the default), the frame is drawn as
+before. `scene.occlusion_block(w, h)` is the 32 floats a renderer works from.
+The renderers agree closely but not to the bit: a GPU takes the depth at a
+pixel's middle from its four samples. *(ADR 1713)*
+
 **std.gfx3d.29** — `renderer.timings()` is what the last frame drawn or
 presented cost, or `none` before the first: `gpu_ms`, the passes `shadows_ms`,
 `opaque_ms` and `see_through_ms`, `copy_ms` (getting the picture to the window
@@ -785,4 +800,17 @@ fn main()
     light.ambient_color = 0x6090ff
     light.ground_color = 0x805030
     print(light.under().z > 0.0)
+```
+
+```ail rules=std.gfx3d.45
+use std.gfx3d
+
+fn main()
+    ground := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x808080)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 5.0), ground.at, 60.0, 1.0)
+    mut scene := gfx3d.scene(cam, [ground], 0x204060)
+    print(scene.occlusion_block(640, 360) == none)
+    scene.occlusion = gfx3d.Occlusion(radius: 0.8, strength: 1.5)
+    if block := scene.occlusion_block(640, 360)
+        print("{block.len()} {block[16]} {block[17]} {block[18]} {block[19]}")
 ```

@@ -679,6 +679,8 @@ pub struct Scene
     pub grade Grade? = none
     ## Drawn after the items, in this order (std.gfx3d.40).
     pub particles List[Particles] = []
+    ## Shade where surfaces meet, over the solid items (std.gfx3d.45).
+    pub occlusion Occlusion? = none
     ## What shaders read as `Surface.time` and `Surface.p0` to `p3`: at most
     ## four numbers (std.gfx3d.41).
     pub time float = 0.0
@@ -1628,4 +1630,164 @@ pub fn shadow_slots(squares List[ShadowStep], flip bool = false) List[float]
         out.push(q.shift_z)
         out.push(q.bias)
         out.push(0.0)
+    out
+
+# ---- Ambient occlusion (std.gfx3d.45) ----
+
+## Shade in creases and where things stand on one another (std.gfx3d.45): a
+## solid surface is darkened by how much of what lies within `radius` of it, in
+## the world's units, rises in front of it. `strength` 1 takes about half the
+## light from the inside of a square corner; 0 takes none.
+pub struct Occlusion
+    pub radius float = 0.5
+    pub strength float = 1.0
+
+## How many places around a pixel ambient occlusion looks at.
+pub OCCLUSION_TAPS := 16
+
+## The widest ring of places, in pixels.
+pub OCCLUSION_REACH := 48.0
+
+## Where the places are: x and y for each, inside a circle of radius 1, on a
+## spiral that turns by the golden angle. A pixel turns the whole ring by
+## `occlusion_turn`, and the shade is then averaged over 4 by 4 pixels, which
+## between them have every turn.
+pub fn occlusion_ring() List[float]
+    [
+        0.1768, 0.0000, -0.2258, 0.2068, 0.0346, -0.3938, 0.2846, 0.3712, -0.5222, -0.0924, 0.4947,
+        -0.3147, -0.1655, 0.6155, -0.3156, -0.6076, 0.6846, 0.2500, -0.7123, 0.2940, 0.3434,
+        -0.7337, 0.2537, 0.8089, -0.7647, -0.4432, 0.8971, -0.1972, -0.5475, 0.7788, -0.1265,
+        -0.9761,
+    ]
+
+## The angle the pixel `x`, `y` turns the ring by: one of 16, each once in any
+## 4 by 4 pixels.
+pub fn occlusion_turn(x int, y int) float
+    ((x % 4 + y % 4 * 4) * 7 % 16).to_float() * 0.39269908
+
+## The inverse of the matrix, or `none` for one that flattens space.
+pub fn Mat4.inverse(self) Mat4?
+    m := self.m
+    mut inv := [0.0 for _ in 0..16]
+    inv[0] = m[5] * m[10] * m[15] -
+        m[5] * m[11] * m[14] -
+        m[9] * m[6] * m[15]
+        + m[9] * m[7] * m[14]
+        + m[13] * m[6] * m[11] -
+        m[13] * m[7] * m[10]
+    inv[4] = 0.0 -
+        m[4] * m[10] * m[15]
+        + m[4] * m[11] * m[14]
+        + m[8] * m[6] * m[15] -
+        m[8] * m[7] * m[14] -
+        m[12] * m[6] * m[11]
+        + m[12] * m[7] * m[10]
+    inv[8] = m[4] * m[9] * m[15] -
+        m[4] * m[11] * m[13] -
+        m[8] * m[5] * m[15]
+        + m[8] * m[7] * m[13]
+        + m[12] * m[5] * m[11] -
+        m[12] * m[7] * m[9]
+    inv[12] = 0.0 -
+        m[4] * m[9] * m[14]
+        + m[4] * m[10] * m[13]
+        + m[8] * m[5] * m[14] -
+        m[8] * m[6] * m[13] -
+        m[12] * m[5] * m[10]
+        + m[12] * m[6] * m[9]
+    inv[1] = 0.0 -
+        m[1] * m[10] * m[15]
+        + m[1] * m[11] * m[14]
+        + m[9] * m[2] * m[15] -
+        m[9] * m[3] * m[14] -
+        m[13] * m[2] * m[11]
+        + m[13] * m[3] * m[10]
+    inv[5] = m[0] * m[10] * m[15] -
+        m[0] * m[11] * m[14] -
+        m[8] * m[2] * m[15]
+        + m[8] * m[3] * m[14]
+        + m[12] * m[2] * m[11] -
+        m[12] * m[3] * m[10]
+    inv[9] = 0.0 -
+        m[0] * m[9] * m[15]
+        + m[0] * m[11] * m[13]
+        + m[8] * m[1] * m[15] -
+        m[8] * m[3] * m[13] -
+        m[12] * m[1] * m[11]
+        + m[12] * m[3] * m[9]
+    inv[13] = m[0] * m[9] * m[14] -
+        m[0] * m[10] * m[13] -
+        m[8] * m[1] * m[14]
+        + m[8] * m[2] * m[13]
+        + m[12] * m[1] * m[10] -
+        m[12] * m[2] * m[9]
+    inv[2] = m[1] * m[6] * m[15] -
+        m[1] * m[7] * m[14] -
+        m[5] * m[2] * m[15]
+        + m[5] * m[3] * m[14]
+        + m[13] * m[2] * m[7] -
+        m[13] * m[3] * m[6]
+    inv[6] = 0.0 -
+        m[0] * m[6] * m[15]
+        + m[0] * m[7] * m[14]
+        + m[4] * m[2] * m[15] -
+        m[4] * m[3] * m[14] -
+        m[12] * m[2] * m[7]
+        + m[12] * m[3] * m[6]
+    inv[10] = m[0] * m[5] * m[15] -
+        m[0] * m[7] * m[13] -
+        m[4] * m[1] * m[15]
+        + m[4] * m[3] * m[13]
+        + m[12] * m[1] * m[7] -
+        m[12] * m[3] * m[5]
+    inv[14] = 0.0 -
+        m[0] * m[5] * m[14]
+        + m[0] * m[6] * m[13]
+        + m[4] * m[1] * m[14] -
+        m[4] * m[2] * m[13] -
+        m[12] * m[1] * m[6]
+        + m[12] * m[2] * m[5]
+    inv[3] = 0.0 -
+        m[1] * m[6] * m[11]
+        + m[1] * m[7] * m[10]
+        + m[5] * m[2] * m[11] -
+        m[5] * m[3] * m[10] -
+        m[9] * m[2] * m[7]
+        + m[9] * m[3] * m[6]
+    inv[7] = m[0] * m[6] * m[11] -
+        m[0] * m[7] * m[10] -
+        m[4] * m[2] * m[11]
+        + m[4] * m[3] * m[10]
+        + m[8] * m[2] * m[7] -
+        m[8] * m[3] * m[6]
+    inv[11] = 0.0 -
+        m[0] * m[5] * m[11]
+        + m[0] * m[7] * m[9]
+        + m[4] * m[1] * m[11] -
+        m[4] * m[3] * m[9] -
+        m[8] * m[1] * m[7]
+        + m[8] * m[3] * m[5]
+    inv[15] = m[0] * m[5] * m[10] -
+        m[0] * m[6] * m[9] -
+        m[4] * m[1] * m[10]
+        + m[4] * m[2] * m[9]
+        + m[8] * m[1] * m[6] -
+        m[8] * m[2] * m[5]
+    det := m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12]
+    if det == 0.0 or det.is_nan()
+        return none
+    Mat4(m: [v / det for v in inv])
+
+## What a renderer needs to shade a `w` by `h` picture's creases, or `none`
+## when the scene asks for none: 32 floats, the matrix from the picture back to
+## the world, then `radius`, `strength`, `w` and `h`, then zeros. The picture's
+## x and y run from -1 to 1 with y up, and its depth from 0 to 1.
+pub fn Scene.occlusion_block(self, w int, h int) List[float]?
+    how := self.occlusion else return none
+    if how.radius <= 0.0 or how.strength <= 0.0
+        return none
+    back := self.camera.view_proj.inverse() else return none
+    mut out := back.m
+    out.extend([how.radius, how.strength, w.to_float(), h.to_float()])
+    out.extend([0.0 for _ in 0..12])
     out

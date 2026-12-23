@@ -163,6 +163,53 @@ fn skylit(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         print("sky light (shadows {shadows}): {off} of 65536 pixels differ {off < 1200}")
         print("  at 128,150: gpu {a.pixel(128, 150).to_hex()} cpu {b.pixel(128, 150).to_hex()}")
 
+## A corner of two walls with crates in it, one of glass: ambient occlusion
+## (std.gfx3d.45) darkens the creases the same on both, before the glass.
+fn creased(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    floor := gpu.add_mesh(gfx3d.box(20.0, 0.2, 20.0))
+    _ := cpu.add_mesh(gfx3d.box(20.0, 0.2, 20.0))
+    wall := gpu.add_mesh(gfx3d.box(6.0, 3.0, 0.3))
+    _ := cpu.add_mesh(gfx3d.box(6.0, 3.0, 0.3))
+    crate := gpu.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    _ := cpu.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    items := [
+        gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0xd0d0c8),
+        gfx3d.Instance(mesh: wall, at: gfx3d.v3(0.0, 1.5, -2.0), color: 0xd8d0c0),
+        gfx3d.Instance(mesh: wall, at: gfx3d.v3(-3.0, 1.5, 0.5), color: 0xd8d0c0, turn: 1.5708),
+        gfx3d.Instance(mesh: crate, at: gfx3d.v3(-1.0, 0.5, -0.8), color: 0xb08050, turn: 0.4),
+        gfx3d.Instance(mesh: crate, at: gfx3d.v3(-0.2, 0.5, 0.1), color: 0xb08050, turn: 1.1),
+        gfx3d.Instance(mesh: crate, at: gfx3d.v3(-0.8, 1.5, -0.6), color: 0xb08050, turn: 0.9),
+        gfx3d.Instance(mesh: crate, at: gfx3d.v3(1.8, 0.5, 0.4), color: 0x4080ff, alpha: 0.5),
+    ]
+    cam := gfx3d.camera(gfx3d.v3(3.5, 2.6, 5.0), gfx3d.v3(-0.5, 0.8, -0.5), 45.0, 1.0)
+    for shadows in [false, true]
+        light := gfx3d.Light(
+            dir: gfx3d.v3(-0.4, -0.8, -0.45).unit(),
+            ambient: 0.55,
+            diffuse: 0.45,
+            shadows: shadows,
+        )
+        mut scene := gfx3d.Scene(camera: cam, items: items, light: light, background: 0x8090a0)
+        plain := gpu.render(scene, 256, 256)?
+        flat := cpu.render(scene, 256, 256)?
+        scene.occlusion = gfx3d.Occlusion(radius: 0.5, strength: 1.0)
+        a := gpu.render(scene, 256, 256)?
+        b := cpu.render(scene, 256, 256)?
+        mut off := 0
+        mut darker := 0
+        mut before := 0
+        for y in 0..256
+            for x in 0..256
+                if not near(a.pixel(x, y), b.pixel(x, y))
+                    off += 1
+                if not near(plain.pixel(x, y), flat.pixel(x, y))
+                    before += 1
+                if not near(a.pixel(x, y), plain.pixel(x, y))
+                    darker += 1
+        print("ambient occlusion (shadows {shadows}): {off} of 65536 pixels differ, {before} without it {off < before + 800}")
+        print("  it darkens {darker} pixels {darker > 2000}")
+        print("  at 60,200: gpu {a.pixel(60, 200).to_hex()} cpu {b.pixel(60, 200).to_hex()}")
+
 ## A floor with a picture of four colored quarters, seen at a slant so that both
 ## its near squares and its far, shrunken ones show.
 fn textured(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
@@ -1106,6 +1153,7 @@ fn main() ! render.RenderError
     windy(mut gpu, mut cpu)?
     stepped(mut gpu, mut cpu)?
     skylit(mut gpu, mut cpu)?
+    creased(mut gpu, mut cpu)?
     glow_cost(mut gpu)?
     repainted(mut gpu)?
     first := gpu.add_mesh(gfx3d.extrude(region(0), 0.2))
