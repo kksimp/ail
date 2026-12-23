@@ -49,7 +49,7 @@ are placed. `AIL_OPT_OFF=vexit` turns it off.
 
 lzr executes 17% more instructions and is 25% faster: a match of five elements now costs the set-up of a pass
 instead of two scalar turns, and loses the mispredicted exit of a short counted run. Instruction counts are the
-wrong proxy here; the real hosts decide (job in `beat-c-plan/jobs/s12/`).
+wrong proxy here; the real hosts decide (`tools/native-vexit/bench.sh` prints both on a host).
 
 `tools/perfbench/micro/early_exit.ail`, ns a call by elements before the stop, before / after:
 
