@@ -26,6 +26,14 @@ fn sr_is_struct(t Ty) bool
         Struct(_) => true
         _ => false
 
+## What a slot of type `t` holds, by name. An `f32` is held as the `float` it
+## was rounded to (`f32_round` gives a `float`), so a field stored as one and
+## read as the other is one kind of slot.
+fn sr_slot(t Ty) str
+    match t
+        F32 => "float"
+        _ => t.name()
+
 fn sr_find(uf List[int], x int) int
     mut r := x
     while uf[r] != r
@@ -160,7 +168,7 @@ pub fn sroa_in(mut f Func) bool
                 continue
             t := f.vals[sval[key]]
             if gty.contains(g * 32 + k)
-                if gty[g * 32 + k].name() != t.name()
+                if sr_slot(gty[g * 32 + k]) != sr_slot(t)
                     gbad[g] = true
             else
                 gty[g * 32 + k] = t
@@ -179,7 +187,7 @@ pub fn sroa_in(mut f Func) bool
                 gbad[g] = true
             elif gbad[g]
                 continue
-            elif f.vals[i.dst].name() != gty[g * 32 + k].name()
+            elif sr_slot(f.vals[i.dst]) != sr_slot(gty[g * 32 + k])
                 gbad[g] = true
             elif kind[a] == 1 and b == cblk[a] and at < sat[a * 32 + k]
                 gbad[g] = true
