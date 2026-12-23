@@ -8,6 +8,8 @@ struct Pane
     seen List[str]
     views str
     released bool
+    keep bool
+    moves int
 
 impl app.App for Pane
     fn update(mut self, ev app.Event)
@@ -17,6 +19,9 @@ impl app.App for Pane
         if ev.kind == app.EventKind.Scroll
             self.scrolled += ev.dy
             self.scrolls += 1
+            time.sleep_ms(2)
+        if ev.kind == app.EventKind.Move
+            self.moves += 1
             time.sleep_ms(2)
         if ev.kind == app.EventKind.Move or ev.kind == app.EventKind.Down or ev.kind == app.EventKind.Up
             step := "{app.kind_name(ev.kind)} {ev.x}"
@@ -28,13 +33,20 @@ impl app.App for Pane
         if ev.kind == app.EventKind.Up
             self.released = true
 
+    fn every_move(self) bool
+        self.keep
+
     fn view(self) app.Node
         app.label(if self.released then "released" else "{self.scrolled}")
 
 fn main() !
     ail := env.get("AIL") else (env.get("AIL_BINARY") else "ail")
-    mut pane := Pane(scrolled: 0.0, scrolls: 0, seen: List[str](), views: "", released: false)
+    mut pane := Pane(scrolled: 0.0, scrolls: 0, seen: List[str](), views: "", released: false, keep: false, moves: 0)
     app.run_host(mut pane, ail, ["run", "tests/app/burst_host.ail"])?
     print("{pane.scrolled} {pane.scrolls < 100}")
     print(pane.seen.join(", "))
     print("{(pane.views.to_int() else 1000) < 50}")
+    # An app that draws asks for every `move`; scrolls still arrive joined.
+    mut draw := Pane(scrolled: 0.0, scrolls: 0, seen: List[str](), views: "", released: false, keep: true, moves: 0)
+    app.run_host(mut draw, ail, ["run", "tests/app/burst_host.ail"])?
+    print("{draw.moves} {draw.scrolled} {draw.scrolls < 100}")

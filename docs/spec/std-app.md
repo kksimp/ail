@@ -495,8 +495,9 @@ its fix (`expr.match.3`). *(ADR 1666)*
   two of them ends the run, so the order of events stays.
 - A view equal to the last one is not written out again (std.app.9).
 
-So an app that draws along the pointer's path gets every `move` only while it keeps up.
-`script` and `step` join nothing. *([ADR 1698](../decisions/1698-std-app-event-backlog.md))*
+`trait App` has `every_move(self) bool` (default `false`). While it is `true`, no `move` events
+are joined, so an app that draws along the pointer's path gets every one the host sends, however
+far behind it is. `script` and `step` join nothing. *([ADR 1698](../decisions/1698-std-app-event-backlog.md))*
 
 ## Examples
 

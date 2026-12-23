@@ -935,6 +935,10 @@ pub trait App
     ## event with the canvas and the point it fell on (std.app.51).
     fn drops(self) bool
         false
+    ## Whether `update` needs every `move` the host sends, as an app that draws along the
+    ## pointer's path does; otherwise a run of waiting ones arrives as one (std.app.54).
+    fn every_move(self) bool
+        false
     ## The milliseconds between `tick` events while the app animates, 0 for none;
     ## read after each `update`, so a change starts, retimes or stops them (std.app.52).
     fn tick_ms(self) int
@@ -1288,7 +1292,9 @@ pub fn run_with[T App](mut a T, cmd str, args List[str], inbox Inbox) ! AppError
         if pending.is_empty()
             if got := inbox.ch.try_recv()
                 pending.push(got)
-        if pending.is_empty() or pending[0].kind == EventKind.Close or time.mono_ns() - drawn_ns >= 16000000
+        if pending.is_empty()
+            or pending[0].kind == EventKind.Close
+            or time.mono_ns() - drawn_ns >= 16000000
             cur := screen(a)
             # Equal views are not written out as JSON at all.
             if cur != seen
@@ -1299,7 +1305,7 @@ pub fn run_with[T App](mut a T, cmd str, args List[str], inbox Inbox) ! AppError
                 seen = cur
             drawn_ns = time.mono_ns()
         ev = clock.next(inbox, a.tick_ms(), mut pending)
-        join_motion(mut ev, mut pending, inbox)
+        join_motion(mut ev, mut pending, inbox, a.every_move())
     c.stdin.close()
     for line in c.err
         io.eprint(line)
@@ -1359,9 +1365,10 @@ fn take_first(mut pending List[Event]) Event
 
 ## Joins a run of waiting `move` or `scroll` events into `ev` (std.app.54): the
 ## latest one stands for the run, and scroll distances add up.
-fn join_motion(mut ev Event, mut pending List[Event], inbox Inbox)
+fn join_motion(mut ev Event, mut pending List[Event], inbox Inbox, every_move bool)
     mut joined := 0
-    while (ev.kind == EventKind.Move or ev.kind == EventKind.Scroll) and joined < 1000
+    while (ev.kind == EventKind.Scroll or ev.kind == EventKind.Move and not every_move)
+        and joined < 1000
         if pending.is_empty()
             got := inbox.ch.try_recv() else break
             pending.push(got)

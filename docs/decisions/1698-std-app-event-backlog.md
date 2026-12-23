@@ -18,6 +18,7 @@ they queued and the window lagged: 200 scrolls drew 200 views (kksimp/ail#3018).
    wait, before a `close`, and at least every 16 ms.
 2. A run of waiting `move` events, or of `scroll` events, with the same canvas,
    button and modifiers is one event; scroll distances add up.
+   `App.every_move` (default `false`) turns the joining of `move` events off.
 3. The new view is compared with the last one as values before it is written as JSON.
 
 Everything else an `update` asks for is still sent after each event, so no
@@ -26,13 +27,14 @@ Everything else an `update` asks for is still sent after each event, so no
 ## Consequences
 
 - An app that keeps up sees no difference.
-- An app that draws along the pointer's path gets fewer points when it falls behind.
+- An app that draws along the pointer's path says `every_move` to keep every point;
+  without it, it gets fewer points when it falls behind.
 - One copy of the last view tree is kept between events.
 
 ## Rejected alternatives
 
-- A switch to keep every `move`: no app has asked for one, and it can be added as
-  a trait method with a default.
+- Joining only when an app asks: a slow view would stay slow for every app that
+  has not asked.
 - Joining events in the three hosts: three implementations, and a host cannot
   tell that the app is behind.
 - Building the view only when the queue is empty: a flood of events would freeze
