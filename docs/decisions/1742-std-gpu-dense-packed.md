@@ -37,6 +37,15 @@ Attention is 135 ms of each pass, so the products go from about 526 ms to 333 ms
 4. Metal only. `dense.packs(dev)` is the question to ask, and `AIL_GPU_PACKED=0` answers no, so a program that asks falls
    back to the tiles without a rebuild. Off Metal `open_packed` is a `GpuError`.
 
+5. `dense.open_packed_q8` (added 2026-12-23, kksimp/ail#2901): the same product over GGUF Q8_0 weights without widening
+   them. For every 32 rows and 32 columns the packed form holds the 32 rows' scales (halves) and then the i8 in lane order,
+   1,088 bytes, which is exactly what the blocks took. A lane loads its eight scales once for 32 columns and multiplies each
+   pair of i8 by them as it loads it; `d` times an i8 is exact in f32. Activations are f32, where `gemm_mx`'s Q8_0 form
+   (std.gpu.55) rounds them to half. Its gain over that kernel (18.5 ms a layer of the song model on the M2, 2.4 TFLOP/s) is
+   not measured: the f16 packed product reached about 2.7 TFLOP/s, so a tenth is the most to expect, and
+   `tools/gpu/layer/ditbench.ail` prints both. If it does not win there, `gemm_mx` stays the product to use and this one
+   remains for callers that want f32 activations.
+
 ## Consequences
 
 - A second copy of the weights: right for programs that upload or convert them, wrong for a model file mapped in place.

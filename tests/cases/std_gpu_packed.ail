@@ -107,6 +107,68 @@ fn product(
                 "std.gpu.71: {kind} {rows} x {cols} by {ntok}: token {t}, row {r}: {g}, want {want}",
             )
 
+## One packed Q8_0 product: `rows` x `cols` weights in blocks from byte `wat`, packed from byte `at` of a buffer of 0x4D.
+fn product_q8(
+    dev gpu.Device,
+    curved bool,
+    rows int,
+    cols int,
+    ntok int,
+    wat int,
+    at int,
+    add bool,
+) ! gpu.GpuError
+    mut raw := [0x4D.to_u8() for _ in 0..wat]
+    mut w := List[float]()
+    for r in 0..rows
+        for b in 0..cols / 32
+            # d is a power of two times 1 to 1.75, exact as a half
+            d := (4 + (r + b) % 4).to_float() / 256.0
+            raw.push_f16_le(d)
+            for k in 0..32
+                q := (r * 31 + b * 17 + k * 7) % 255 - 127
+                raw.push((if q < 0 then q + 256 else q).to_u8())
+                w.push(d * q.to_float())
+    xs := [((i * 29 + i / 7) % 61 - 30).to_float() / 16.0 * 1.000244140625 for i in 0..ntok * cols]
+    bs := [((r * 5) % 9 - 4).to_float() / 4.0 for r in 0..rows]
+    before := [((i * 3) % 11 - 5).to_float() / 4.0 for i in 0..ntok * rows]
+    out := buf(dev, before)?
+    x := buf(dev, xs)?
+    xv := x.read_f32(ntok * cols)
+    n := dense.packed_len_q8(rows, cols)
+    pk := dev.upload(bytes.from_list([0x4D.to_u8() for _ in 0..at + n + 6]))?
+    p := dense.open_packed_q8(dev, curved)?
+    dev.run_all([p.pack(dev.upload(bytes.from_list(raw))?, wat, pk, at, rows, cols, []), p.job(
+        pk,
+        x,
+        buf(dev, bs)?,
+        out,
+        dense.Shape(rows: rows, cols: cols, ntok: ntok, wat: at, add: add),
+    )])?
+    held := pk.take(at + n + 6)
+    for i in 0..at
+        assert(held[i] == 0x4D.to_u8(), "std.gpu.71: Q8_0 `pack` wrote before `at`, byte {i}")
+    for i in at + n..at + n + 6
+        assert(held[i] == 0x4D.to_u8(), "std.gpu.71: Q8_0 `pack` wrote past its bytes, byte {i}")
+    got := out.read_f32(ntok * rows)
+    for t in 0..ntok
+        for r in 0..rows
+            mut s := bs[r]
+            mut mag := 1.0 + s.abs()
+            for k in 0..cols
+                term := w[r * cols + k] * xv[t * cols + k]
+                s += term
+                mag += term.abs()
+            mut want := if curved then gelu(s) else s
+            if add
+                want += before[t * rows + r]
+                mag += before[t * rows + r].abs()
+            g := got[t * rows + r]
+            assert(
+                (g - want).abs() <= 0.000004 * mag,
+                "std.gpu.71: Q8_0 {rows} x {cols} by {ntok}: token {t}, row {r}: {g}, want {want}",
+            )
+
 ## Why `open_packed` fails on `dev`.
 fn refusal(dev gpu.Device) str
     _ := dense.open_packed(dev, dense.Kind()) else e
@@ -124,6 +186,17 @@ fn main() ! gpu.GpuError
         src.contains("kernel void dense_pack(") and src.contains("kernel void dense_packed("),
         "Metal's source holds the two kernels",
     )
+    assert(
+        dense.packed_len_q8(
+            6144,
+            2048,
+        ) == 6144 * 2048 / 32 * 34 and dense.packed_len_q8(33, 64) == 4352,
+        "a packed Q8_0 matrix takes Q8_0's bytes, in whole strips",
+    )
+    assert(
+        src.contains("kernel void dense_pack_q8(") and src.contains("kernel void dense_packed_q8("),
+        "and the Q8_0 pair",
+    )
     dev := gpu.open() else
         print("gpu packed ok")
         return
@@ -139,6 +212,9 @@ fn main() ! gpu.GpuError
         product(dev, kind, 1, 1, 1, 0, 0, 1, 0, false, false)?
         product(dev, kind, 71, 2307, 2, 3, 0, 80, 5, true, true)?
         product(dev, kind, 150, 45, 140, 3, 1, 151, 1, true, false)?
+    product_q8(dev, false, 70, 64, 37, 0, 0, false)?
+    product_q8(dev, true, 33, 96, 5, 3, 2, true)?
+    product_q8(dev, false, 64, 2048, 33, 1, 4, true)?
     # `half` changes nothing: its numbers are f32's
     product(dev, dense.Kind(half: true), 64, 96, 70, 0, 0, 64, 0, true, false)?
     print("gpu packed ok")

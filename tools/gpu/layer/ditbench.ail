@@ -2,11 +2,13 @@
 ## ffn 6144, 375 tokens, 114 encoder tokens, 16 query heads over 8 key heads of 128. Made-up weights: only time counts.
 ## Products: `gemm_k_pipeline` (`gemm_u4f`) and the MLX-shaped `gemm_x_pipeline` (`gemm_mx`) in each shape of `VARIANTS`,
 ## each with its largest difference from the first's outputs relative to their largest magnitude. Attention: `dit.attn` with
-## and without the window of 128, and `attn_flash_mx` in each shape of `FLASH` with and without it. 24 layers' milliseconds
+## and without the window of 128, and `attn_flash_mx` in each shape of `FLASH` with and without it. After the products,
+## `dense.open_packed_q8`'s packed product (std.gpu.71) over the same weights. 24 layers' milliseconds
 ## are printed beside one layer's; a step needs products of 390 ms or less and attention of 90 (12 windowed self, 12 plain
 ## self and 24 cross). Run: `./ail run tools/gpu/layer/ditbench.ail [REPS]` on a Mac.
 use std.gpu
 use std.gpu.quant
+use std.gpu.dense
 use std.gpu.dit
 use std.env
 use std.time
@@ -150,6 +152,36 @@ fn main() ! gpu.GpuError
         for i in 0..got.len()
             off = off.max((got[i] - reference[i]).abs())
         print("gemm_mx {g.name()}: {t:.2} ms ({2.0 * macs / t / 1000000000.0:.2} TFLOP/s); 24 layers {24.0 * t:.0} ms; off {off / top:.5}")
+
+    # The packed product (std.gpu.71): the same weights rearranged once, still 8 bits, f32 activations and sums.
+    if dense.packs(dev)
+        pk := dense.open_packed_q8(dev, false)?
+        mut packed := List[gpu.Buffer]()
+        mut packing := List[gpu.Job]()
+        for i in 0..shapes.len()
+            b := dev.buffer(dense.packed_len_q8(shapes[i][0], shapes[i][1]))?
+            packing.push(pk.pack(ws[i], 0, b, 0, shapes[i][0], shapes[i][1], []))
+            packed.push(b)
+        t0 := time.mono_ns()
+        dev.run_all(packing)?
+        once := (time.mono_ns() - t0).to_float() / 1000000.0
+        jobs := [
+            pk.job(packed[i], x, bias, out, dense.Shape(
+                rows: shapes[i][0],
+                cols: shapes[i][1],
+                ntok: s,
+                biased: false,
+                ostride: shapes[i][2],
+                obase: shapes[i][3],
+            ))
+            for i in 0..shapes.len()
+        ]
+        t := timed(dev, jobs, reps)?
+        got := out.read_f32(s * 2048)
+        mut off := 0.0
+        for i in 0..got.len()
+            off = off.max((got[i] - reference[i]).abs())
+        print("dense packed q8: {t:.2} ms ({2.0 * macs / t / 1000000000.0:.2} TFLOP/s); 24 layers {24.0 * t:.0} ms; off {off / top:.5}; packing a layer once {once:.1} ms")
 
     # 2. Attention: queries of 16 heads, keys and values of 8
     dim := 2048

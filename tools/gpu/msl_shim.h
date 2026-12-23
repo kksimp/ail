@@ -39,6 +39,11 @@ typedef V2<half> half2;
 typedef V2<uint> uint2;
 typedef V2<ushort> ushort2;
 typedef float2 packed_float2;
+typedef unsigned char uchar;
+typedef V2<signed char> char2;
+typedef char2 packed_char2;
+typedef half2 packed_half2;
+[[maybe_unused]] static float2 operator*(float2 a, float2 b) { return float2(a.x * b.x, a.y * b.y); }
 typedef ushort2 packed_ushort2;
 typedef float4 packed_float4;
 typedef ushort4 packed_ushort4;

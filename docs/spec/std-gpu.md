@@ -1220,9 +1220,14 @@ bf16 patterns in another order and zeros for the rest; `out` must not overlap th
 `Product.job` with `w` the packed matrix and `s.wat` its first number: the same sums as std.gpu.68 in f32 (within 4e-6 of the sum of the
 terms' magnitudes; the order of a sum's terms is the same, 8 columns a step), bias, GELU, `add`, `ostride` and `obase`, for any
 `ntok` and `cols`. A threadgroup is one SIMD group making 32 tokens by 32 rows, its weights and activations read where
-they are. It costs a second copy of the weights, so it fits a program that uploads or converts them anyway, not one that
+they are. `dense.open_packed_q8(dev, gelu)?` is the same product over GGUF Q8_0 weights, kept in 8 bits: the matrix is
+rows of `cols / 32` blocks of 34 bytes (a half `d`, then 32 i8), a weight is `d` times its i8, exact in f32, `cols` is a
+multiple of 32, and `wat`, `at` and `Shape.wat` count bytes (`at` even); the packed form takes `dense.packed_len_q8(rows, cols)`
+bytes, 34 for every 32 weights as the blocks do, with `rows` rounded up to a multiple of 32. Activations and sums are f32.
+It costs a second copy of the weights, so it fits a program that uploads or converts them anyway, not one that
 maps a model file. `tools/gpu/test_dense.sh` runs both kernels as C++; tests/cases/std_gpu_packed.ail checks the numbers on
-Metal; `tools/gpu/layer/densebench.ail` times it beside the tiles. *(ADR 1742)*
+Metal; `tools/gpu/layer/densebench.ail` times it beside the tiles, `tools/gpu/layer/ditbench.ail` the Q8_0 one beside
+`gemm_mx` (std.gpu.55). *(ADR 1742)*
 
 ```ail rules=std.gpu.71 norun
 use std.gpu

@@ -80,6 +80,7 @@ kernel void dense_gemm(
 
 #if !DN_SG
 #include "densep.h"
+#include "densepq.h"
 #endif
 
 #if DN_COOP
