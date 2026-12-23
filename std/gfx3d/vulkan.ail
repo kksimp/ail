@@ -267,6 +267,14 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetQueryPoolResults(
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateSampler(dev int, info int, alloc int, out int) i32
 
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdCopyBuffer(
+    cb int,
+    src int,
+    dst int,
+    count int,
+    regions int,
+)
+
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdCopyBufferToImage(
     cb int,
     buf int,
@@ -306,6 +314,8 @@ struct Loaded
     ## joints with their weights, and the indices start in it, after the
     ## positions at 0.
     starts List[int]
+    ## The size of that buffer.
+    bytes int
 
 ## The images of one frame size.
 struct Target
@@ -653,6 +663,26 @@ fn block(device int, physical int, size int, usage int, read bool = false) Block
         check(vkBindBufferMemory(device, buffer, memory, 0), "vkBindBufferMemory")?
         check(vkMapMemory(device, memory, 0, size, 0, mapped), "vkMapMemory")?
     Block(buffer: buffer, memory: memory, map: take(mapped))
+
+## A buffer of `size` bytes for `usage` in the GPU's own memory, and that memory.
+fn own_block(device int, physical int, size int, usage int)(int, int) ! VulkanError
+    a := info(12, 56)
+    i64_at(a, 24, size)
+    u32_at(a, 32, usage)
+    cell := rec(8)
+    unsafe
+        check(vkCreateBuffer(device, a, 0, cell), "vkCreateBuffer")?
+    release(a)
+    buffer := take(cell)
+    requirements := rec(24)
+    unsafe
+        vkGetBufferMemoryRequirements(device, buffer, requirements)
+    # DEVICE_LOCAL is 1.
+    memory := allocate(device, physical, requirements, 1)?
+    release(requirements)
+    unsafe
+        check(vkBindBufferMemory(device, buffer, memory, 0), "vkBindBufferMemory")?
+    (buffer, memory)
 
 ## A buffer of `size` bytes for `usage` that only the device reads and writes.
 fn device_block(device int, physical int, size int, usage int) int ! VulkanError
@@ -1540,6 +1570,25 @@ fn Vulkan.sized(mut self, w int, h int) Target ! VulkanError
     self.target = t
     t
 
+## The buffer that pictures and meshes pass through on their way to the GPU's
+## own memory, with room for `bytes`. One is kept and grown: a new one for every
+## picture or mesh costs more than the copy.
+fn Vulkan.staged(mut self, bytes int) Block ! VulkanError
+    if bytes <= self.staging_bytes
+        if held := self.staging
+            return held
+    if old := self.staging
+        unsafe
+            vkDestroyBuffer(self.device, old.buffer, 0)
+            vkFreeMemory(self.device, old.memory, 0)
+    self.staging = none
+    self.staging_bytes = 0
+    # TRANSFER_SRC is 1.
+    made := block(self.device, self.physical, bytes, 1)?
+    self.staging = made
+    self.staging_bytes = bytes
+    made
+
 ## Writes the pictures of `tex` and all their sizes into the image `handle`,
 ## which has that shape. `from` is the layout it is in: undefined 0 for a new one,
 ## shader read 5.
@@ -1552,18 +1601,7 @@ fn Vulkan.fill(mut self, handle int, tex gfx3d.Texture, from int) ! VulkanError
     for levels in pictures
         for level in levels
             total += level.pixels.len()
-    # One buffer is kept and grown: a new one for every picture costs more than
-    # the copy. TRANSFER_SRC is 1.
-    if total > self.staging_bytes
-        if old := self.staging
-            unsafe
-                vkDestroyBuffer(self.device, old.buffer, 0)
-                vkFreeMemory(self.device, old.memory, 0)
-        self.staging_bytes = 0
-        self.staging = block(self.device, self.physical, total, 1)?
-        self.staging_bytes = total
-    staging := self.staging else
-        return VulkanError(why: "std.gfx3d.10: there is no buffer for a picture")
+    staging := self.staged(total)?
     region := rec(56)
     u32_at(region, 16, 1)
     u32_at(region, 28, 1)
@@ -1738,8 +1776,10 @@ pub fn Vulkan.replace_texture(mut self, handle int, tex gfx3d.Texture) ! VulkanE
         vkDestroyImage(self.device, old[0], 0)
         vkFreeMemory(self.device, old[1], 0)
 
-## `mesh` in buffers the GPU reads.
-fn Vulkan.buffers_of(self, mesh gfx3d.Mesh) Loaded ! VulkanError
+## `mesh` as the bytes of its one buffer, added to `packed`, and what is known of
+## it before the buffer is made. `at` is where its bytes start in `packed`.
+fn pack(mesh gfx3d.Mesh, mut packed List[u8]) Loaded
+    at := packed.len()
     # Indices past the vertices would read outside the buffer on the GPU.
     limit := mesh.vertex_count()
     inside := (mesh.indices.min() else 0) >= 0 and (mesh.indices.max() else 0) < limit
@@ -1749,57 +1789,94 @@ fn Vulkan.buffers_of(self, mesh gfx3d.Mesh) Loaded ! VulkanError
     joints := mesh.joint_count()
     # One buffer and one allocation for the mesh: a world of thousands of
     # meshes must stay under the device's limit on allocations, often 4096.
-    mut packed := List[u8]()
     mut starts := List[int]()
     for v in mesh.positions
         packed.push_f32_le(v)
-    starts.push(packed.len())
+    starts.push(packed.len() - at)
     for v in mesh.normals
         packed.push_f32_le(v)
-    starts.push(packed.len())
+    starts.push(packed.len() - at)
     if mapped
         for v in mesh.uvs
             packed.push_f32_le(v)
     else
         for _ in 0..limit * 2
             packed.push_f32_le(0.0)
-    starts.push(packed.len())
+    starts.push(packed.len() - at)
     if tinted
         for v in mesh.colors
             packed.push_f32_le(v)
     else
         for _ in 0..limit * 3
             packed.push_f32_le(1.0)
-    starts.push(packed.len())
+    starts.push(packed.len() - at)
     if joints > 0
         for i in 0..limit
             for k in 0..4
                 packed.push_f32_le(mesh.joints[i * 4 + k].max(0).min(65535).to_float())
             for k in 0..4
                 packed.push_f32_le(mesh.weights[i * 4 + k])
-    starts.push(packed.len())
+    starts.push(packed.len() - at)
     for v in mesh.indices
         packed.push_u32_le(v)
     # A stream that is empty still has four bytes behind its start.
     packed.push_u32_le(0)
-    # VERTEX_BUFFER is 0x80, INDEX_BUFFER 0x40.
-    held := block(self.device, self.physical, packed.len(), 0xc0)?
-    copy_bytes(held.map, packed)
+    # The next mesh starts on a multiple of 16 bytes.
+    while packed.len() % 16 != 0
+        packed.push(0)
     low, high := mesh.bounds()
     Loaded(
         low: low,
         high: high,
-        positions: held.buffer,
-        normals: held.buffer,
-        uvs: held.buffer,
-        indices: held.buffer,
+        positions: 0,
+        normals: 0,
+        uvs: 0,
+        indices: 0,
         count: if ok then mesh.indices.len() else 0,
-        memories: [held.memory],
+        memories: [],
         joints: joints,
-        skin: if joints > 0 then held.buffer else 0,
-        colors: held.buffer,
+        skin: 0,
+        colors: 0,
         starts: starts,
+        bytes: packed.len() - at,
     )
+
+## Most bytes of meshes that go to the GPU in one copy command.
+LOAD_BYTES := 32 * 1024 * 1024
+
+## Makes a buffer in the GPU's own memory for each of `made`, whose bytes follow
+## each other in `packed`, and copies them there with one command for all. A
+## graphics card reads the vertices of every frame from its own memory; from the
+## computer's they cross the bus each time, and filling them there is slow too.
+fn Vulkan.own(mut self, mut made List[Loaded], packed List[u8]) ! VulkanError
+    staging := self.staged(packed.len())?
+    copy_bytes(staging.map, packed)
+    self.begin()?
+    region := rec(24)
+    mut from := 0
+    for k in 0..made.len()
+        size := made[k].bytes
+        # TRANSFER_DST is 2, VERTEX_BUFFER 0x80, INDEX_BUFFER 0x40.
+        buffer, memory := own_block(self.device, self.physical, size, 0xc2)?
+        i64_at(region, 0, from)
+        i64_at(region, 8, 0)
+        i64_at(region, 16, size)
+        unsafe
+            vkCmdCopyBuffer(self.command, staging.buffer, buffer, 1, region)
+        made[k].positions = buffer
+        made[k].normals = buffer
+        made[k].uvs = buffer
+        made[k].indices = buffer
+        made[k].colors = buffer
+        if made[k].joints > 0
+            made[k].skin = buffer
+        made[k].memories = [memory]
+        from += size
+    release(region)
+    unsafe
+        check(vkEndCommandBuffer(self.command), "vkEndCommandBuffer")?
+    # `submit` waits for the copy, so the next frame reads whole meshes.
+    self.submit()?
 
 ## Writes where a mesh's streams start in its buffer to `offsets`, the record
 ## vkCmdBindVertexBuffers reads: positions, normals, uvs, the instances (their
@@ -1813,8 +1890,15 @@ fn stream_starts(offsets int, starts List[int])
 ## Uploads the meshes not yet on the GPU. A mesh's handle is its place in the list.
 fn Vulkan.load(mut self, meshes List[gfx3d.Mesh]) ! VulkanError
     while self.loaded.len() < meshes.len()
-        made := self.buffers_of(meshes[self.loaded.len()])?
-        self.loaded.push(made)
+        mut packed := List[u8]()
+        mut made := List[Loaded]()
+        mut next := self.loaded.len()
+        while next < meshes.len() and (made.len() == 0 or packed.len() < LOAD_BYTES)
+            mut one := pack(meshes[next], mut packed)
+            made.push(one)
+            next += 1
+        self.own(mut made, packed)?
+        self.loaded.extend(made)
 
 ## Frees the buffers of an uploaded mesh and uploads `mesh` in its place; a mesh
 ## not yet uploaded is left for the next frame. No frame is in flight between
@@ -1828,7 +1912,10 @@ pub fn Vulkan.replace(mut self, handle int, mesh gfx3d.Mesh) ! VulkanError
         vkDestroyBuffer(self.device, old.positions, 0)
         for memory in old.memories
             vkFreeMemory(self.device, memory, 0)
-    self.loaded[handle] = self.buffers_of(mesh)?
+    mut packed := List[u8]()
+    mut made := [pack(mesh, mut packed)]
+    self.own(mut made, packed)?
+    self.loaded[handle] = made[0]
     # Its box may differ: every item is placed again.
     self.places.from.clear()
 
