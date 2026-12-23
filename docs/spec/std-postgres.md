@@ -261,7 +261,7 @@ MD5 is broken; the server asks for it only when its `pg_hba.conf` says `md5`, an
 
 #### More on std.postgres.7
 
-`scram_client_first(user, nonce)` is `n,,n=USER,r=NONCE`; `scram_client_final(user, password, nonce, server_first) ScramFinal ! PgError` reads `r=...,s=SALT,i=COUNT` and gives `message` (the client-final with its proof) and `server_final` (the `v=...` the server must answer with). It fails with kind `Auth` when the server nonce does not extend ours, a part is missing, the salt is not base64 or the count is not 1 to 100000000. `connect` sends an empty user name, as the server expects, and checks the server's signature with `crypto.ct_eq`; a wrong one fails with kind `Auth`.
+`scram_client_first(user, nonce)` is `n,,n=USER,r=NONCE`; `scram_client_final(user, password, nonce, server_first) ScramFinal ! PgError` reads `r=...,s=SALT,i=COUNT` and gives `message` (the client-final with its proof) and `server_final` (the `v=...` the server must answer with). It fails with kind `Auth` when the server nonce does not extend ours, a part is missing, the salt is not base64 or the count is not 1 to 100000000. `connect` sends an empty user name, as the server expects, and checks the server's signature with `crypto.ct_eq`; a wrong one fails with kind `Auth`, and so does a server that began SCRAM and reaches ReadyForQuery without sending it.
 
 #### More on std.postgres.8
 
