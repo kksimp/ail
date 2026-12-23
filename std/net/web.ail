@@ -418,6 +418,10 @@ fn finish_session(store any Store, opts SessionOpts, sess Session, resp net.Resp
         gone := clear_cookie(opts.name, base) else err
             return http.text(500, "bad session options: {err.message}")
         return with_cookie(resp, gone)
+    # std.net.web.7: another request destroyed or regenerated this session while the handler ran (a logout).
+    # Saving now would bring it back.
+    if not sess.fresh and store.load(sess.id) == none
+        return resp
     # A visitor who stored nothing gets no session: no cookie, no entry.
     if sess.fresh and not sess.dirty.load()
         return resp

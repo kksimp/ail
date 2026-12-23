@@ -84,7 +84,9 @@ session renews its expiry. *(ADR 1269)*
 `regenerate`, or `csrf_token`); a visitor who stored nothing leaves no entry in the store. `s.destroy()` deletes the
 session and sends a cookie that clears it. `s.regenerate()` keeps the data under a new random id (the old id is
 removed), which is what to call at a login so an id planted before it is worthless. Both take effect when the
-handler returns. *(ADR 1269)*
+handler returns. A request whose session was removed from the store while its handler ran (by `destroy` or
+`regenerate` in another request) neither saves it nor sets its cookie, so a logout is not undone by a request that
+overlaps it. *(ADR 1269)*
 
 ```ail rules=std.net.web.5,std.net.web.6,std.net.web.7
 use std.net

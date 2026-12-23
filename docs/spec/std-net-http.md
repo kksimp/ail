@@ -322,7 +322,7 @@ Details moved out of the numbered rules above, so `ail explain` stays short.
 
 #### More on http.client.3
 
-`struct Part { name str, filename str, content_type str, data bytes }`; `field(name, value)` is a text field and `file_part(name, filename, content_type, data)` a file. Each part is `--BOUNDARY`, a `Content-Disposition: form-data; name="..."` header (with `; filename="..."` when `filename` is not ""), a `Content-Type` header when `content_type` is not "", an empty line, the data and CRLF; the body ends with `--BOUNDARY--`. In a name or file name `"`, CR and LF are written `%22`, `%0D` and `%0A`. With no `boundary` a random one is used that occurs in no part's data. `post_multipart(link, parts) net.Response ! net.NetError` sends that body with `POST`.
+`struct Part { name str, filename str, content_type str, data bytes }`; `field(name, value)` is a text field and `file_part(name, filename, content_type, data)` a file. Each part is `--BOUNDARY`, a `Content-Disposition: form-data; name="..."` header (with `; filename="..."` when `filename` is not ""), a `Content-Type` header when `content_type` is not "", an empty line, the data and CRLF; the body ends with `--BOUNDARY--`. In a name or file name `"`, CR and LF are written `%22`, `%0D` and `%0A`. With no `boundary` a random one from the system's source (`std.crypto.2`, not `std.random`) is used that occurs in no part's data. `post_multipart(link, parts) net.Response ! net.NetError` sends that body with `POST`.
 
 #### More on http.client.4
 
