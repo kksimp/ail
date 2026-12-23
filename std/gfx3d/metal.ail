@@ -1420,13 +1420,24 @@ fn Metal.run(
             and self.loaded[scene.items[n].mesh].count > 0
     ]
     mut seen := List[int]()
+    sight := scene.camera.sight()
     for n in drawable
         item := scene.items[n]
         mesh := self.loaded[item.mesh]
         low, high := item.reach(mesh.joints > 0, mesh.low, mesh.high, wind: scene.wind)
-        if scene.camera.sees(item.model(), low, high)
+        if sight.sees(item.span(low, high))
             seen.push(n)
-    plan := scene.plan(drawable, seen, joints: [mesh.joints for mesh in self.loaded])
+    casters := scene.casters(
+        drawable,
+        [(mesh.low, mesh.high) for mesh in self.loaded],
+        [mesh.joints > 0 for mesh in self.loaded],
+    )
+    plan := scene.plan(
+        drawable,
+        seen,
+        joints: [mesh.joints for mesh in self.loaded],
+        casters: casters,
+    )
     self.hold_records(plan.records)?
     self.hold_bones(plan.joints)?
     records, groups := scene.sparks()
