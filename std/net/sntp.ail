@@ -1,0 +1,145 @@
+## std.net.sntp (sntp.1-sntp.4): the time from a time server (SNTP, RFC 4330),
+## for programs that can't trust the local clock. One request and one reply over
+## UDP, so a reply is only as trustworthy as the path to the server: SNTP has no
+## signatures. Asking several servers (`median`) outvotes one that is wrong, not
+## someone who controls the whole path.
+use std.net
+use std.time
+use std.crypto
+
+## The difference between the NTP epoch (1900) and the Unix epoch (1970).
+NTP_EPOCH := 2208988800
+
+## One server's answer (sntp.1).
+pub struct SntpTime
+    ## The server's clock when it sent the reply, as Unix milliseconds.
+    pub unix_ms int
+    ## The round trip, without the time the server took.
+    pub delay_ms int
+    ## How far the server's clock is ahead of `time.now_ms()`: add it to the
+    ## local clock to get the server's time.
+    pub offset_ms int
+    ## 1 for a server with its own clock, 2 to 15 for one that follows another.
+    pub stratum int
+    ## The `ip:port` that answered.
+    pub server str
+
+## A failed request (sntp.3).
+pub error struct SntpError "sntp: {self.message}"
+    pub message str
+
+fn sntp_fail(message str) SntpError
+    SntpError(message: message)
+
+## Ask `server` (`host`, or `host:port`) for the time (sntp.1), waiting up to
+## `timeout_ms` milliseconds for the answer.
+pub fn query(server str, timeout_ms int) SntpTime ! SntpError
+    addr := address(server)?
+    u := net.udp("0.0.0.0:0") else err
+        return sntp_fail("{err}")
+    got := exchange(u, addr, timeout_ms) else err
+        u.close()
+        return err
+    u.close()
+    got
+
+## Ask every server in `servers` and give the answer with the median offset
+## (sntp.4). More than half of them must answer.
+pub fn median(servers List[str], timeout_ms int) SntpTime ! SntpError
+    if servers.len() == 0
+        return sntp_fail("no servers to ask")
+    mut got := List[SntpTime]()
+    mut why := ""
+    for server in servers
+        t := query(server, timeout_ms) else err
+            why = err.message
+            continue
+        got.push(t)
+    if got.len() * 2 <= servers.len()
+        return sntp_fail("only {got.len()} of {servers.len()} servers answered ({why})")
+    # Insertion sort by offset: a handful of answers.
+    mut i := 1
+    while i < got.len()
+        mut j := i
+        while j > 0 and got[j - 1].offset_ms > got[j].offset_ms
+            t := got[j]
+            got[j] = got[j - 1]
+            got[j - 1] = t
+            j -= 1
+        i += 1
+    got[got.len() / 2]
+
+## `ip:port` of `server`, port 123 when it names none.
+fn address(server str) str ! SntpError
+    mut host := server
+    mut port := 123
+    if server.contains(":")
+        colon := server.rfind(":") else return sntp_fail("bad server {server}")
+        host = server.slice(0, colon)
+        port = server.slice(colon + 1, server.len()).to_int() else return sntp_fail("bad server {server}")
+    ips := net.lookup(host) else err
+        return sntp_fail("{err}")
+    "{ips[0]}:{port}"
+
+## One request over `u`, then datagrams until one answers it or the time is up.
+fn exchange(u net.Udp, addr str, timeout_ms int) SntpTime ! SntpError
+    # Version 4, mode 3 (client). The transmit timestamp is random, not the
+    # clock: the server copies it back, so a reply that someone off the path
+    # made up does not match (RFC 5905 section 14 leaves the value to the client).
+    nonce := crypto.random_bytes(8)
+    mut request := List[u8]()
+    request.push(0x23)
+    for _ in 1..40
+        request.push(0)
+    request.push_bytes(nonce)
+    sent_ms := time.now_ms()
+    start := time.mono_ns()
+    u.send_to(addr, bytes.from_list(request)) else err
+        return sntp_fail("send to {addr}: {err}")
+    while true
+        elapsed := (time.mono_ns() - start) / 1000000
+        if elapsed >= timeout_ms
+            break
+        got := u.recv(timeout_ms - elapsed) else err
+            return sntp_fail("{addr}: {err}")
+        d := got else break
+        took := (time.mono_ns() - start) / 1000000
+        if d.from != addr or not answers(d.data, nonce)
+            continue
+        return reading(d.data, addr, sent_ms, took)?
+    sntp_fail("{addr} did not answer in {timeout_ms} ms")
+
+## Whether `data` is a server's reply to the request that carried `nonce`
+## (RFC 4330 section 5).
+fn answers(data bytes, nonce bytes) bool
+    data.len() >= 48 and (data[0].to_int() & 7) == 4 and data[24..32] == nonce
+
+## The time a matching reply gives: `sent_ms` is the local clock when the
+## request left, `took` the milliseconds until the reply arrived.
+fn reading(data bytes, server str, sent_ms int, took int) SntpTime ! SntpError
+    stratum := data[1].to_int()
+    if stratum == 0
+        return sntp_fail("{server} refused (kiss code {data[12..16].text()})")
+    if (data[0].to_int() >> 6) == 3 or stratum > 15
+        return sntp_fail("{server} is not synchronised")
+    if data.u32_be(40) == 0 and data.u32_be(44) == 0
+        return sntp_fail("{server} sent no time")
+    received := unix_ms(data, 32)
+    transmitted := unix_ms(data, 40)
+    delay := took - (transmitted - received)
+    offset := ((received - sent_ms) + (transmitted - (sent_ms + took))) / 2
+    SntpTime(
+        unix_ms: transmitted,
+        delay_ms: if delay < 0 then 0 else delay,
+        offset_ms: offset,
+        stratum: stratum,
+        server: server,
+    )
+
+## The NTP timestamp at `at` as Unix milliseconds. Seconds with the top bit
+## clear belong to the era that starts in 2036 (RFC 4330 section 3).
+fn unix_ms(data bytes, at int) int
+    mut secs := data.u32_be(at)
+    if secs < 2147483648
+        secs += 4294967296
+    (secs - NTP_EPOCH) * 1000 + data.u32_be(at + 4) * 1000 / 4294967296
