@@ -1,0 +1,153 @@
+# The record scanner behind `std.csv` (std.csv.9, std.csv.12): one record of the
+# text from a byte offset, each field copied once from the text. The separator
+# and quote are ASCII bytes, which never occur inside a longer UTF-8 character,
+# so the bytes are scanned without building a list of characters.
+
+## The first offset at or after `i` holding `sep`, `\n` or `\r`, or `n`. Eight
+## bytes are tested at a time; a mark is 128 in the matching byte and nowhere else.
+fn csv_field_end(d int, i int, n int, sep int) int
+    ps := sep * 72340172838076673
+    pn := 10 * 72340172838076673
+    pr := 13 * 72340172838076673
+    mut j := i
+    while j + 8 <= n
+        w := load64(d + j)
+        a := w.bit_xor(ps)
+        b := w.bit_xor(pn)
+        c := w.bit_xor(pr)
+        ya := a.bit_and(9187201950435737471) + 9187201950435737471
+        yb := b.bit_and(9187201950435737471) + 9187201950435737471
+        yc := c.bit_and(9187201950435737471) + 9187201950435737471
+        t := ya.bit_or(a).bit_and(yb.bit_or(b)).bit_and(yc.bit_or(c)).bit_xor(-1).bit_and(-9187201950435737472)
+        if t != 0
+            return j + t.trailing_zeros().shr(3)
+        j += 8
+    while j < n
+        c := load8(d + j)
+        if c == sep or c == 10 or c == 13
+            break
+        j += 1
+    j
+
+## The first offset at or after `i` holding the quote or, when `esc` is 92, a
+## backslash (`esc` is the quote again otherwise), or `n`.
+fn csv_quote_at(d int, i int, n int, quote int, esc int) int
+    pq := quote * 72340172838076673
+    pe := esc * 72340172838076673
+    mut j := i
+    while j + 8 <= n
+        w := load64(d + j)
+        a := w.bit_xor(pq)
+        b := w.bit_xor(pe)
+        ya := a.bit_and(9187201950435737471) + 9187201950435737471
+        yb := b.bit_and(9187201950435737471) + 9187201950435737471
+        t := ya.bit_or(a).bit_and(yb.bit_or(b)).bit_xor(-1).bit_and(-9187201950435737472)
+        if t != 0
+            return j + t.trailing_zeros().shr(3)
+        j += 8
+    while j < n
+        c := load8(d + j)
+        if c == quote or c == esc
+            break
+        j += 1
+    j
+
+## Append the string at `r` to the list at `lp`.
+fn csv_put(lp int, r int)
+    k := load64(lp)
+    if k == load64(lp + 8)
+        list_grow(lp, 8)
+    store64(load64(lp + 16) + 8 * k, r)
+    store64(lp, k + 1)
+
+## The field of a quoted record that is not one slice of the text: the content
+## of `[from, to)` with each escape pair (`""`, or `\x` under `backslash`) cut
+## to its second byte, then the text `[to + 1, tail)` after the closing quote.
+## `drop` counts the pairs.
+fn csv_joined(p int, from int, to int, tail int, drop int, quote int, backslash bool) int
+    d := p + 16
+    after := to + 1
+    len := to - from - drop + (tail - after)
+    r := alloc_str(16 + len)
+    store64(r, len)
+    store64(r + 8, len)
+    mut out := r + 16
+    mut last := from
+    mut j := from
+    while j < to
+        c := load8(d + j)
+        if (backslash and c == 92) or (not backslash and c == quote)
+            copy_bytes(out, d + last, j - last)
+            out += j - last
+            last = j + 1
+            j += 2
+        else
+            j += 1
+    copy_bytes(out, d + last, to - last)
+    out += to - last
+    copy_bytes(out, d + after, tail - after)
+    if load64(p + 8) != load64(p)
+        store64(r + 8, u8_count(r, 0, len))
+    r
+
+## One record of `text` from byte `start`: its fields (the list starts with room
+## for `hint`). `state[0]` is the offset where the next record starts, or -1
+## when a quote is never closed; `state[1]` is 1 for an empty line.
+fn csv_record(text str, start int, sep int, quote int, backslash bool, hint int, state List[int]) List[int]
+    p := str_addr(text)
+    n := load64(p)
+    d := p + 16
+    ascii := load64(p + 8) == n
+    s := list_addr(state)
+    cells := load64(s + 16)
+    blank := start < n and (load8(d + start) == 10 or load8(d + start) == 13)
+    store64(cells + 8, if blank then 1 else 0)
+    lp := list_addr(list_new(hint))
+    mut i := start
+    while true
+        if i < n and load8(d + i) == quote
+            from := i + 1
+            mut j := from
+            mut drop := 0
+            mut closed := false
+            esc := if backslash then 92 else quote
+            while j < n
+                j = csv_quote_at(d, j, n, quote, esc)
+                if j >= n
+                    break
+                c := load8(d + j)
+                if backslash and c == 92 and j + 1 < n
+                    drop += 1
+                    j += 2
+                elif c == quote
+                    if not backslash and j + 1 < n and load8(d + j + 1) == quote
+                        drop += 1
+                        j += 2
+                    else
+                        closed = true
+                        break
+                else
+                    j += 1
+            if not closed
+                store64(cells, -1)
+                return list_at(lp)
+            tail := csv_field_end(d, j + 1, n, sep)
+            if drop == 0 and tail == j + 1
+                str_split_put(lp, p, from, j, ascii)
+            else
+                csv_put(lp, csv_joined(p, from, j, tail, drop, quote, backslash))
+            i = tail
+        else
+            e := csv_field_end(d, i, n, sep)
+            str_split_put(lp, p, i, e, ascii)
+            i = e
+        if i < n and load8(d + i) == sep
+            i += 1
+            continue
+        break
+    if i < n and load8(d + i) == 13
+        i += 1
+    if i < n and load8(d + i) == 10
+        i += 1
+    store64(cells, i)
+    list_at(lp)
