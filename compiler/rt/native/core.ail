@@ -278,18 +278,20 @@ fn thread_slot() int
     worker_index() + 1
 
 ## Each thread slot's own `SLOT_SZ` bytes of the pool block: what a thread writes all the time. The
-## slots are 128 bytes apart, the longest cache line of the targets (Apple's cores), so a write
+## slots are 256 bytes apart, a multiple of the longest cache line of the targets (Apple's cores), so a write
 ## by one worker never takes the line that another worker reads:
 ##   +0 the task it runs (`P_CUR`, task.ail)   +8 the mutexes it holds (`P_HELD`, task.ail)
 ##   +16 its text builder, three words (`P_SB`, fmt.ail)   +40 its pending failure, three words
-##   (`P_ERR`, err.ail)   +64 its part of the network counters, eight words (`P_NET`, net.ail)
+##   (`P_ERR`, err.ail)   +64 two buffers for long writes (`P_BUFS`, net_buf.ail)
+##   +128 its part of the network counters, eight words (`P_NET`, net.ail)
 P_SLOT := 32768
-SLOT_SZ := 128
+SLOT_SZ := 256
 ## The part of a slot that may hold pointers, for the collector.
-SLOT_PTRS := 64
+SLOT_PTRS := 80
 P_SB := 32784
 P_ERR := 32808
-P_NET := 32832
+P_BUFS := 32832
+P_NET := 32896
 
 ## Each worker's `parse_ok` flag: one word per thread slot, so `to_int` and
 ## `to_float` in a parallel loop (conc.par.8) or a task see their own result.

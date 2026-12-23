@@ -601,8 +601,8 @@ of the runtime of a program whose source mentions `spawn `, `par for` or
   (`ALLOC_LOCK`, 31, and the channel counts) are in 24–31. The image
   has 75 slots (68 to 74 are named in compiler/rt/native: `BR_DICT`, `GPU_ST`, `LANE_ISA`, `TLS_TICKETS`, `DOTPROD_OK`, `XS_SLOT`, `NET_STATS`; 64–67 are unused scratch slots, which `tests/native/driver/mem_write_read` writes).
 - **Thread slots.** What one thread writes all the time (its running task, the
-  mutexes it holds, its text builder, its pending failure and its network
-  counters) is in its own 128 bytes of the pool block (`P_SLOT`, `core.ail`),
+  mutexes it holds, its text builder, its pending failure, two buffers for long
+  writes and its network counters) is in its own 256 bytes of the pool block (`P_SLOT`, `core.ail`),
   so no worker's write takes a cache line that another reads.
 - **Task record** (8-byte words): 0 state (0 queued or running, 2 done,
   3 trapped), 1 function id, 2 result, 3 next in the queue, 4–6 the trap's
