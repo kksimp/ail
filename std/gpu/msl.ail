@@ -25,6 +25,8 @@ pub struct Kernel
     ## True when the kernel uses 16 x 16 cooperative matrices (`SPV_KHR_cooperative_matrix`): Vulkan and CUDA (through
     ## `std.gpu.ptx`), on a device whose `coop_matrix()` is true.
     pub coop bool = false
+    ## True when the SIMD groups are made of threadgroup memory and barriers instead of subgroups (`Library.with_split`).
+    pub split bool = false
 
 ## The words of the argument block a job's kernel reads (std.gpu.61): the thread count, then one address a buffer, then one
 ## 32-bit word a constant, each address 8 bytes from the start of the block.
@@ -1403,6 +1405,8 @@ struct Lw
     nthreads int
     group int
     local int
+    ## the variable of the `LocalInvocationIndex` built-in
+    lidx int = 0
     width int
     sublane int
     depth int
@@ -1417,6 +1421,8 @@ struct Lw
     mma int = 0
     mma_set int = 0
     bcol List[str] = []
+    ## SIMD groups split over narrower subgroups (`Library.with_split`): their operations go through threadgroup arrays.
+    split bool = false
 
 fn Lw.fail(mut self, why str) Val
     if self.why.is_empty()
@@ -3083,6 +3089,8 @@ fn Lw.u32c(mut self, v int) int
 
 ## The subgroup lane (`SubgroupLocalInvocationId`).
 fn Lw.lane_id(mut self) int
+    if self.split
+        return self.local
     if self.sublane == 0
         v := self.id()
         put(mut self.globals, 59, [self.pty(SC_INPUT, self.u32()), v, SC_INPUT])
@@ -3095,13 +3103,120 @@ fn Lw.lane_id(mut self) int
 fn Lw.reduce(mut self, fop int, sop int, uop int, v Val) Val
     self.simd = true
     self.grouped = true
+    if self.split
+        return self.split_reduce(fop, v)
     op := if self.is_float(v.ty) then fop elif self.is_signed(v.ty) then sop else uop
     Val(id: self.r(op, v.ty, [self.u32c(3), 3, v.id, self.u32c(32)]), ty: v.ty)
 
 fn Lw.shuffle(mut self, v Val, id int) Val
     self.simd = true
     self.grouped = true
+    if self.split
+        arr := self.split_share(v)
+        x := self.r(61, v.ty, [self.chain(SC_WORKGROUP, v.ty, arr, [id])])
+        self.split_barrier()
+        return Val(id: x, ty: v.ty)
     Val(id: self.r(345, v.ty, [self.u32c(3), v.id, id]), ty: v.ty)
+
+## Split SIMD groups (`Library.with_split`): every thread's `v` in a threadgroup array, one element a thread, with a barrier
+## after the stores. The caller reads the elements it wants, then calls `split_barrier` so the next operation may store.
+fn Lw.split_share(mut self, v Val) int
+    key := "split{v.ty}"
+    mut arr := self.spv.get(key) else 0
+    if arr == 0
+        el := self.sty(v.ty)
+        at := self.id()
+        put(mut self.globals, 28, [at, el, self.width])
+        pt := self.id()
+        put(mut self.globals, 32, [pt, SC_WORKGROUP, at])
+        arr = self.id()
+        put(mut self.globals, 59, [pt, arr, SC_WORKGROUP])
+        self.iface.push(arr)
+        self.spv[key] = arr
+    self.emit(62, [self.chain(SC_WORKGROUP, v.ty, arr, [self.local]), v.id])
+    self.split_barrier()
+    arr
+
+fn Lw.split_barrier(mut self)
+    self.emit(224, [self.u32c(2), self.u32c(2), self.u32c(264)])
+
+## A threadgroup word of the split SIMD groups, by name.
+fn Lw.split_word(mut self, name str) int
+    key := "split {name}"
+    if v := self.spv.get(key)
+        return v
+    v := self.id()
+    put(mut self.globals, 59, [self.pty(SC_WORKGROUP, self.u32()), v, SC_WORKGROUP])
+    self.iface.push(v)
+    self.spv[key] = v
+    v
+
+## `threadgroup_barrier` where SIMD groups are split. They may have done different numbers of SIMD-group operations, so of
+## `split_barrier`s, before it: a thread adds itself to `count` and waits, round after round, until `turn` moves. The first
+## thread (`first`) moves it when all are there. Its subgroup runs first after every barrier, before another thread of that
+## round can arrive, so every thread sees the move in the same round.
+fn Lw.split_join(mut self, first int)
+    t := self.u32()
+    zero := self.u32c(0)
+    one := self.u32c(1)
+    wg := self.u32c(2)
+    count := self.split_word("count")
+    turn := self.split_word("turn")
+    was := self.r(227, t, [turn, wg, zero])
+    self.r(234, t, [count, wg, zero, one])
+    header := self.id()
+    wait := self.id()
+    look := self.id()
+    pass_on := self.id()
+    looked := self.id()
+    go := self.id()
+    next := self.id()
+    end := self.id()
+    self.emit(249, [header])
+    self.label(header)
+    self.emit(246, [end, next, 0])
+    self.emit(249, [wait])
+    self.label(wait)
+    self.split_barrier()
+    self.emit(247, [go, 0])
+    self.emit(250, [first, look, go])
+    self.label(look)
+    all := self.r(170, self.t_bool(), [self.r(227, t, [count, wg, zero]), self.width])
+    self.emit(247, [looked, 0])
+    self.emit(250, [all, pass_on, looked])
+    self.label(pass_on)
+    self.emit(228, [count, wg, zero, zero])
+    self.r(234, t, [turn, wg, zero, one])
+    self.emit(249, [looked])
+    self.label(looked)
+    self.emit(249, [go])
+    self.label(go)
+    stay := self.r(170, self.t_bool(), [self.r(227, t, [turn, wg, zero]), was])
+    self.emit(249, [next])
+    self.label(next)
+    self.emit(250, [stay, header, end])
+    self.label(end)
+
+## A reduction over the 32 threads of a split SIMD group, in lane order; `fop` the subgroup operation it stands for.
+fn Lw.split_reduce(mut self, fop int, v Val) Val
+    arr := self.split_share(v)
+    base := self.r(199, self.u32(), [self.local, self.u32c(4294967264)])
+    float := self.is_float(v.ty)
+    sgn := self.is_signed(v.ty)
+    mut acc := 0
+    for k in 0..32
+        at := self.r(197, self.u32(), [base, self.u32c(k)])
+        x := self.r(61, v.ty, [self.chain(SC_WORKGROUP, v.ty, arr, [at])])
+        if k == 0
+            acc = x
+        elif fop == 350
+            acc = if float then self.fop(129, v.ty, [acc, x]) else self.r(128, v.ty, [acc, x])
+        elif fop == 358
+            acc = self.ext(v.ty, if float then 80 elif sgn then 42 else 41, [acc, x])
+        else
+            acc = self.ext(v.ty, if float then 79 elif sgn then 39 else 38, [acc, x])
+    self.split_barrier()
+    Val(id: acc, ty: v.ty)
 
 ## The SIMD-group lane `l` (of 32) and the first lane of its SIMD group in the subgroup.
 fn Lw.simd_lane(mut self)(int, int)
@@ -3425,10 +3540,13 @@ fn Lw.builtin(mut self, full str, args List[int]) Val
             sem = sem.bit_or(256)
         if flags.bit_and(1) != 0
             sem = sem.bit_or(64)
-        sc := if name == "threadgroup_barrier" then 2 else 3
         self.grouped = true
-        if sc == 3
+        if name == "simdgroup_barrier"
             self.simd = true
+        if self.split and name == "threadgroup_barrier"
+            self.split_join(self.r(170, self.t_bool(), [self.local, self.u32c(0)]))
+            return Val(id: 0, ty: self.t_void())
+        sc := if name == "threadgroup_barrier" or self.split then 2 else 3
         self.emit(224, [self.u32c(sc), self.u32c(sc), self.u32c(sem)])
         return Val(id: 0, ty: self.t_void())
     if name == "simd_sum"
@@ -3992,6 +4110,7 @@ pub struct Library
     prog P
     nocontract bool
     mma int = 0
+    split bool = false
 
 ## Preprocesses and parses an MSL library (std.gpu.61).
 pub fn compile(src str) Library ! MslError
@@ -4003,7 +4122,14 @@ pub fn compile(src str) Library ! MslError
 ## `mma` m16n8k8 f16, sm_75), 2 tf32 ones (sm_80), 0 none. Only `std.gpu.ptx` translates the instruction this makes, so it
 ## is for the CUDA host alone.
 pub fn Library.with_mma(self, mode int) Library
-    Library(prog: self.prog, nocontract: self.nocontract, mma: mode)
+    Library(prog: self.prog, nocontract: self.nocontract, mma: mode, split: self.split)
+
+## The library with its 32-lane SIMD groups split over narrower subgroups (std.gpu.61): a SIMD-group operation stores each
+## thread's value in a threadgroup array, waits at a workgroup barrier and reads the others'. SIMD groups of one threadgroup
+## then reach different numbers of barriers, which Vulkan leaves undefined, so this is only for lavapipe, which runs a
+## threadgroup's subgroups one after the other from barrier to barrier.
+pub fn Library.with_split(self) Library
+    Library(prog: self.prog, nocontract: self.nocontract, mma: self.mma, split: true)
 
 ## The names of the library's kernels.
 pub fn Library.kernels(self) List[str]
@@ -4014,6 +4140,16 @@ pub fn Library.kernels(self) List[str]
                 out.push(name)
     out
 
+## The body of kernel `def` lowered, its SIMD groups split or not.
+fn Library.lower(self, def FnDef, split bool) Lw
+    mut lw := new_lw(self.prog, self.nocontract)
+    if self.mma > 0
+        lw.mma = self.mma
+        lw.bcol = col_names(self.prog)
+    lw.split = split
+    lw.kernel_fn(def)
+    lw
+
 ## The SPIR-V of the kernel `name` (std.gpu.61).
 pub fn Library.kernel(self, name str) Kernel ! MslError
     defs := self.prog.fns.get(name) else return MslError(why: "std.gpu.4: no kernel named `{name}`")
@@ -4023,11 +4159,9 @@ pub fn Library.kernel(self, name str) Kernel ! MslError
             def = d
     if not def.kernel
         return MslError(why: "std.gpu.4: `{name}` is not a kernel")
-    mut lw := new_lw(self.prog, self.nocontract)
-    if self.mma > 0
-        lw.mma = self.mma
-        lw.bcol = col_names(self.prog)
-    lw.kernel_fn(def)
+    mut lw := self.lower(def, false)
+    if self.split and lw.simd
+        lw = self.lower(def, true)
     if not lw.why.is_empty()
         return MslError(why: "{lw.why} (kernel `{name}`)")
     words := lw.module(def)
@@ -4047,6 +4181,7 @@ pub fn Library.kernel(self, name str) Kernel ! MslError
         grouped: lw.grouped,
         simd: lw.simd,
         coop: lw.uses_coop(),
+        split: lw.split,
     )
 
 fn new_lw(p P, nocontract bool) Lw
@@ -4108,6 +4243,7 @@ fn Lw.kernel_fn(mut self, def FnDef)
     put(mut self.globals, 59, [self.pty(SC_INPUT, t_u32), lidx, SC_INPUT])
     put(mut self.decor, 71, [lidx, 11, 29])
     self.iface.push(lidx)
+    self.lidx = lidx
     # the threadgroup width: specialization constant 0, the WorkgroupSize built-in
     sx := self.id()
     put(mut self.globals, 50, [self.sty(t_u32), sx, 64])
@@ -4218,17 +4354,42 @@ fn Lw.capabilities(self) List[int]
             caps.push(9)
     if (caps.contains(22) or caps.contains(9)) and not caps.contains(4433)
         caps.push(4433)
-    if self.simd
+    if self.simd and not self.split
         caps.extend([61, 63, 65, 67])
     if self.uses_coop()
         caps.push(6022)
     caps
+
+## The code of `main` where SIMD groups are split: it calls the kernel's body, then keeps every thread waiting until all have
+## returned from it (`split_join`), since lavapipe drops the subgroups still waiting at a barrier once another has ended.
+fn Lw.split_main(mut self, voidt int, body int) List[int]
+    kept := self.code
+    self.code = []
+    self.label(self.id())
+    first := self.r(170, self.t_bool(), [self.r(61, self.u32(), [self.lidx]), self.u32c(0)])
+    clear := self.id()
+    start := self.id()
+    count := self.split_word("count")
+    self.emit(247, [start, 0])
+    self.emit(250, [first, clear, start])
+    self.label(clear)
+    self.emit(228, [count, self.u32c(2), self.u32c(0), self.u32c(0)])
+    self.emit(249, [start])
+    self.label(start)
+    self.emit(57, [voidt, self.id(), body])
+    self.split_join(first)
+    self.emit(253, [])
+    out := self.code
+    self.code = kept
+    out
 
 fn Lw.module(mut self, def FnDef) List[int]
     voidt := self.sty(self.t_void())
     fnty := self.id()
     put(mut self.globals, 33, [fnty, voidt])
     main := self.id()
+    body := if self.split then self.id() else main
+    outer := if self.split then self.split_main(voidt, body) else List[int]()
     mut out := [119734787, 66816, 0, self.next + 1, 0]
     for c in self.capabilities()
         put(mut out, 17, [c])
@@ -4249,7 +4410,11 @@ fn Lw.module(mut self, def FnDef) List[int]
     put(mut out, 16, [main, 17, 64, 1, 1])
     out.extend(self.decor)
     out.extend(self.globals)
-    put(mut out, 54, [voidt, main, 0, fnty])
+    if self.split
+        put(mut out, 54, [voidt, main, 0, fnty])
+        out.extend(outer)
+        put(mut out, 56, [])
+    put(mut out, 54, [voidt, body, 0, fnty])
     # the entry block: its label, the function variables, then the code after the label
     out.push(self.code[0])
     out.push(self.code[1])

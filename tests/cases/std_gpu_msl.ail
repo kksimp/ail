@@ -94,6 +94,16 @@ fn main() ! gpu.GpuError
             continue
         # SPIR-V's magic number and version 1.5
         print("{name}: {k.words[0] == 0x07230203 and k.words[1] == 0x10500}, {k.nbufs} buffers, {k.nconsts} constants, grouped {k.grouped}, simd {k.simd}")
+    # Split SIMD groups (`AIL_GPU_VK_SPLIT=1` on lavapipe, #2570): no subgroup capability (`OpCapability 61`); other kernels stay
+    for name in ["tgsum", "simdsum", "tiles"]
+        k := lib.with_split().kernel(name) else e
+            print("{name}: {e.why}")
+            continue
+        same := (lib.kernel(name) else k).words == k.words
+        mut sub := false
+        for i in 5..60
+            sub = sub or (k.words[i] == 131089 and k.words[i + 1] == 61)
+        print("{name} split: {k.split}, simd {k.simd}, subgroups {sub}, same {same}")
     print(msl.args_bytes(3, 1))
     # `_Pragma` in a macro body is the `#pragma` directive (gemvst.h's `ST_U`).
     prag := "#define U _Pragma(\"clang loop unroll(full)\")\nkernel void f(device float *x [[buffer(0)]]) \{\n    U\n    for (int t = 0; t < 4; t++) x[t] = 1.0f;\n}\n"
