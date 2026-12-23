@@ -233,8 +233,10 @@ fn sret_calls(mut f Func, conv Map[str, int], sum Map[str, List[bool]], parts Ma
                     lends[v] = true
         for v in blk.term.uses()
             bad[v] = true
-    # A result with parts lives in the frame only when it is lent to nobody (a callee could hand a part on)
-    # and each part read out of it is itself only read or lent.
+    # A part lives in the frame only when its result does, the result is lent to nobody (a callee could
+    # hand a part on), and each read of that part out of the result is itself only read or lent. The
+    # result is in the frame or not as it was without parts: a part on the heap changes nothing for it.
+    mut part_bad := Set[str]()
     if parts.len() > 0
         mut whose := Map[int, List[int]]()
         for blk in f.blocks
@@ -242,17 +244,13 @@ fn sret_calls(mut f Func, conv Map[str, int], sum Map[str, List[bool]], parts Ma
                 if i.op == "call" and i.dst >= 0
                     if ps := parts.get(i.name)
                         whose[i.dst] = ps
-                        if lends[i.dst]
-                            bad[i.dst] = true
         if whose.len() > 0
             for blk in f.blocks
                 for i in blk.insts
-                    if i.op == "load" and i.dst >= 0 and i.argc() >= 1
-                        if ps := whose.get(i.arg(0))
-                            for k in 0..ps.len() / 2
-                                if ps[k * 2] == i.imm and bad[i.dst]
-                                    bad[i.arg(0)] = true
+                    if i.op == "load" and i.dst >= 0 and i.argc() >= 1 and whose.contains(i.arg(0)) and bad[i.dst]
+                        part_bad.add("{i.arg(0)}|{i.imm}")
     mut words := 0
+    mut more := 0
     for b in 0..f.blocks.len()
         mut out := List[Inst]()
         for i in f.blocks[b].insts
@@ -260,21 +258,38 @@ fn sret_calls(mut f Func, conv Map[str, int], sum Map[str, List[bool]], parts Ma
             if i.op != "call" or bytes == 0 or i.dst < 0
                 out.push(i)
                 continue
-            # The result first, then its parts: all in the frame, or all on the heap as before.
+            # The result first, then its parts.
             ps := parts.get(i.name) else List[int]()
-            mut need := bytes / 8 + 1
-            for k in 0..ps.len() / 2
-                need += ps[k * 2 + 1] / 8 + 1
-            framed := not bad[i.dst] and words + need <= STACK_MAX_WORDS
-            if framed
-                words += need
+            # A tuple result and the parts count against a limit of their own, so no struct result that
+            # fitted the frame before them is pushed out of it.
+            need := bytes / 8 + 1
+            tuple := match f.vals[i.dst]
+                Tuple(_) => true
+                _ => false
+            mut framed := not bad[i.dst]
+            if framed and tuple
+                framed = more + need <= STACK_MAX_WORDS
+                if framed
+                    more += need
+            elif framed
+                framed = words + need <= STACK_MAX_WORDS
+                if framed
+                    words += need
             mut args := i.operands()
             for k in 0..ps.len() / 2 + 1
                 size := if k == 0 then bytes else ps[k * 2 - 1]
                 o := f.vals.len()
                 f.vals.push(if k == 0 then f.vals[i.dst] else Ty.Int)
                 f.names.push("")
-                if framed
+                mut here := framed
+                if k > 0
+                    here = framed
+                        and not lends[i.dst]
+                        and not part_bad.contains("{i.dst}|{ps[k * 2 - 2]}")
+                        and more + size / 8 + 1 <= STACK_MAX_WORDS
+                    if here
+                        more += size / 8 + 1
+                if here
                     h := f.vals.len()
                     f.vals.push(Ty.Int)
                     f.names.push("")

@@ -2013,11 +2013,13 @@ fn main()
 too. When a slot of the returned struct or tuple is always filled with an
 object the function builds for that slot and otherwise only reads, writes or
 lends (`(a.unit(), b.unit())`), that object is a part of the result and the
-caller provides it as well: the result and its parts all live in the caller's
-frame when the caller lends the result to no call and only reads, writes or
-lends each part it takes out, and are all allocated as before otherwise. A
-function whose result is handed over at a join, or whose result and parts
-exceed the frame's limit, has no parts. `AIL_OPT_OFF=sretparts` turns the
+caller provides it as well. The result lives in the caller's frame as
+native.stack.2 says; a part lives there too when the result does, the caller
+lends the result to no call and only reads, writes or lends that part when it
+takes it out, and is allocated as before otherwise. Tuple results and parts
+count against a frame limit of their own, so they push no struct result out of
+the frame. A function whose result is handed over at a join, or whose result
+and parts exceed the frame's limit, has no parts. `AIL_OPT_OFF=sretparts` turns the
 parts off. *(ADR 1727)*
 
 ```ail rules=native.stack.7
