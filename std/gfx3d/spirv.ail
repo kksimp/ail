@@ -445,14 +445,26 @@ pub fn glow_fragment_words() List[int]
 
 ## The fragment shader of a frame with lamps: the shadowed one, shadows applied
 ## only when the frame's block says so, plus each point light of the block at
-## set 1, binding 3 and the highlights of a shiny surface.
+## set 1, binding 3 and the highlights of a shiny surface. `extras` names the
+## effects whose code the shader holds, so that a frame without them does not
+## pay for them: `gfx3d.EXTRA_LAMP_SHADOWS`, `EXTRA_HALOS`, `EXTRA_SKY` and
+## `EXTRA_BOUNCE` added up, as `Scene.lit_extras` gives them.
 pub fn lit_fragment_words(
     glows bool = true,
     layered bool = false,
     code List[int] = [],
     covered bool = false,
+    extras int = 0,
 ) List[int]
-    mesh_fragment(true, true, glows: glows, layered: layered, code: code, covered: covered)
+    mesh_fragment(
+        true,
+        true,
+        glows: glows,
+        layered: layered,
+        code: code,
+        covered: covered,
+        extras: extras,
+    )
 
 fn mesh_fragment(
     shadows bool,
@@ -461,6 +473,7 @@ fn mesh_fragment(
     layered bool = false,
     code List[int] = [],
     covered bool = false,
+    extras int = 0,
 ) List[int]
     mut m := Module(words: [], next: 1)
     entry := m.id()
@@ -811,6 +824,7 @@ fn mesh_fragment(
             facing,
             through,
             backdrop,
+            extras,
         )
     if glows
         # The emissive map's colors, added when the item names one.
@@ -1549,6 +1563,7 @@ fn lamp_light(
     sun_facing int,
     through int,
     backdrop int,
+    extras int,
 ) int
     world := emit(mut m, 61, b.v3, [l.in_world])
     eye := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c0])])
@@ -1571,7 +1586,8 @@ fn lamp_light(
     reached := emit(mut m, 12, b.float_t, [glsl, 66, emit(mut m, 131, b.v3, [world, at])])
     line_far := emit(mut m, 12, b.float_t, [glsl, 46, reached, l.haloc[0], backdrop])
     has_eye := emit(mut m, 169, b.float_t, [emit(mut m, 186, d.bool_t, [w, b.zero]), b.one, b.zero])
-    lamps_seen(mut m, b, d, l, glsl, world, unit)
+    if (extras & gfx3d.EXTRA_LAMP_SHADOWS) != 0
+        lamps_seen(mut m, b, d, l, glsl, world, unit)
     header := m.id()
     check := m.id()
     body := m.id()
@@ -1615,14 +1631,15 @@ fn lamp_light(
     near := emit(mut m, 12, b.float_t, [glsl, 43, left, b.zero, b.one])
     # The first four lamps may cast shadows (std.gfx3d.58). OpIEqual is 170.
     mut seen_by := b.one
-    for back in 0..4
-        slot := 3 - back
-        held := emit(mut m, 61, b.float_t, [l.cast[slot]])
-        seen_by = emit(mut m, 169, b.float_t, [
-            emit(mut m, 170, d.bool_t, [i, l.nth[slot]]),
-            held,
-            seen_by,
-        ])
+    if (extras & gfx3d.EXTRA_LAMP_SHADOWS) != 0
+        for back in 0..4
+            slot := 3 - back
+            held := emit(mut m, 61, b.float_t, [l.cast[slot]])
+            seen_by = emit(mut m, 169, b.float_t, [
+                emit(mut m, 170, d.bool_t, [i, l.nth[slot]]),
+                held,
+                seen_by,
+            ])
     fade := emit(mut m, 133, b.float_t, [emit(mut m, 133, b.float_t, [near, near]), seen_by])
     color := emit(mut m, 142, b.v3, [emit(mut m, 79, b.v3, [given, given, 0, 1, 2]), fade])
     sum := emit(mut m, 61, b.v3, [l.added])
@@ -1634,68 +1651,72 @@ fn lamp_light(
     k := emit(mut m, 133, b.float_t, [seen, shine])
     was := emit(mut m, 61, b.v3, [l.mirrored])
     m.op(62, [l.mirrored, emit(mut m, 129, b.v3, [was, emit(mut m, 142, b.v3, [color, k])])])
-    # The lamp's halo: gfx3d.halo_share. GLSL.std.450 Sqrt 31, Atan 18.
-    q := emit(mut m, 131, b.v3, [spot, at])
-    nearest := emit(mut m, 148, b.float_t, [q, line])
-    h2 := emit(mut m, 12, b.float_t, [
-        glsl,
-        40,
-        emit(mut m, 131, b.float_t, [
-            emit(mut m, 148, b.float_t, [q, q]),
-            emit(mut m, 133, b.float_t, [nearest, nearest]),
-        ]),
-        b.zero,
-    ])
-    r2 := emit(mut m, 133, b.float_t, [reach, reach])
-    core := emit(mut m, 133, b.float_t, [l.haloc[1], reach])
-    core2 := emit(mut m, 133, b.float_t, [core, core])
-    half_in := emit(mut m, 12, b.float_t, [glsl, 31, emit(mut m, 12, b.float_t, [
-        glsl,
-        40,
-        emit(mut m, 131, b.float_t, [r2, h2]),
-        b.zero,
-    ])])
-    from_a := emit(mut m, 12, b.float_t, [
-        glsl,
-        40,
-        emit(mut m, 127, b.float_t, [nearest]),
-        emit(mut m, 127, b.float_t, [half_in]),
-    ])
-    to_b := emit(mut m, 12, b.float_t, [
-        glsl,
-        37,
-        emit(mut m, 131, b.float_t, [line_far, nearest]),
-        half_in,
-    ])
-    hh := emit(mut m, 12, b.float_t, [glsl, 31, emit(mut m, 129, b.float_t, [h2, core2])])
-    turned := emit(mut m, 131, b.float_t, [
-        emit(mut m, 12, b.float_t, [glsl, 18, emit(mut m, 136, b.float_t, [to_b, hh])]),
-        emit(mut m, 12, b.float_t, [glsl, 18, emit(mut m, 136, b.float_t, [from_a, hh])]),
-    ])
-    summed := emit(mut m, 131, b.float_t, [emit(mut m, 136, b.float_t, [turned, hh]), emit(
-        mut m,
-        136,
-        b.float_t,
-        [emit(mut m, 131, b.float_t, [to_b, from_a]), emit(mut m, 129, b.float_t, [r2, core2])],
-    )])
-    part := emit(mut m, 133, b.float_t, [
-        emit(mut m, 133, b.float_t, [emit(mut m, 12, b.float_t, [glsl, 40, summed, b.zero]), core]),
-        l.haloc[2],
-    ])
-    within := emit(mut m, 169, b.float_t, [
-        emit(mut m, 186, d.bool_t, [to_b, from_a]),
-        part,
-        b.zero,
-    ])
-    halo := emit(mut m, 133, b.float_t, [
-        emit(mut m, 133, b.float_t, [within, has_eye]),
-        emit(mut m, 81, b.float_t, [given, 3]),
-    ])
-    air := emit(mut m, 61, b.v3, [l.glow])
-    m.op(62, [l.glow, emit(mut m, 129, b.v3, [air, emit(mut m, 142, b.v3, [
-        emit(mut m, 79, b.v3, [given, given, 0, 1, 2]),
-        halo,
-    ])])])
+    if (extras & gfx3d.EXTRA_HALOS) != 0
+        # The lamp's halo: gfx3d.halo_share. GLSL.std.450 Sqrt 31, Atan 18.
+        q := emit(mut m, 131, b.v3, [spot, at])
+        nearest := emit(mut m, 148, b.float_t, [q, line])
+        h2 := emit(mut m, 12, b.float_t, [
+            glsl,
+            40,
+            emit(mut m, 131, b.float_t, [
+                emit(mut m, 148, b.float_t, [q, q]),
+                emit(mut m, 133, b.float_t, [nearest, nearest]),
+            ]),
+            b.zero,
+        ])
+        r2 := emit(mut m, 133, b.float_t, [reach, reach])
+        core := emit(mut m, 133, b.float_t, [l.haloc[1], reach])
+        core2 := emit(mut m, 133, b.float_t, [core, core])
+        half_in := emit(mut m, 12, b.float_t, [glsl, 31, emit(mut m, 12, b.float_t, [
+            glsl,
+            40,
+            emit(mut m, 131, b.float_t, [r2, h2]),
+            b.zero,
+        ])])
+        from_a := emit(mut m, 12, b.float_t, [
+            glsl,
+            40,
+            emit(mut m, 127, b.float_t, [nearest]),
+            emit(mut m, 127, b.float_t, [half_in]),
+        ])
+        to_b := emit(mut m, 12, b.float_t, [
+            glsl,
+            37,
+            emit(mut m, 131, b.float_t, [line_far, nearest]),
+            half_in,
+        ])
+        hh := emit(mut m, 12, b.float_t, [glsl, 31, emit(mut m, 129, b.float_t, [h2, core2])])
+        turned := emit(mut m, 131, b.float_t, [
+            emit(mut m, 12, b.float_t, [glsl, 18, emit(mut m, 136, b.float_t, [to_b, hh])]),
+            emit(mut m, 12, b.float_t, [glsl, 18, emit(mut m, 136, b.float_t, [from_a, hh])]),
+        ])
+        summed := emit(mut m, 131, b.float_t, [emit(mut m, 136, b.float_t, [turned, hh]), emit(
+            mut m,
+            136,
+            b.float_t,
+            [emit(mut m, 131, b.float_t, [to_b, from_a]), emit(mut m, 129, b.float_t, [r2, core2])],
+        )])
+        part := emit(mut m, 133, b.float_t, [
+            emit(mut m, 133, b.float_t, [
+                emit(mut m, 12, b.float_t, [glsl, 40, summed, b.zero]),
+                core,
+            ]),
+            l.haloc[2],
+        ])
+        within := emit(mut m, 169, b.float_t, [
+            emit(mut m, 186, d.bool_t, [to_b, from_a]),
+            part,
+            b.zero,
+        ])
+        halo := emit(mut m, 133, b.float_t, [
+            emit(mut m, 133, b.float_t, [within, has_eye]),
+            emit(mut m, 81, b.float_t, [given, 3]),
+        ])
+        air := emit(mut m, 61, b.v3, [l.glow])
+        m.op(62, [l.glow, emit(mut m, 129, b.v3, [air, emit(mut m, 142, b.v3, [
+            emit(mut m, 79, b.v3, [given, given, 0, 1, 2]),
+            halo,
+        ])])])
     m.op(249, [step])
     m.op(248, [step])
     m.op(62, [l.i, emit(mut m, 128, b.int_t, [i, b.c1])])
@@ -1781,18 +1802,20 @@ fn lamp_light(
         sharp,
     ])
     # The sky's own cube, which `reflections` leaves as it is (std.gfx3d.57).
-    sky_shown := emit(mut m, 88, b.v4, [
-        emit(mut m, 61, l.cube[1], [l.back_cube]),
-        seen_way,
-        2,
-        b.zero,
-    ])
-    shown := emit(mut m, 12, b.v4, [glsl, 46, mirror_shown, sky_shown, emit(mut m, 80, b.v4, [
-        backdrop,
-        backdrop,
-        backdrop,
-        backdrop,
-    ])])
+    mut shown := mirror_shown
+    if (extras & gfx3d.EXTRA_SKY) != 0
+        sky_shown := emit(mut m, 88, b.v4, [
+            emit(mut m, 61, l.cube[1], [l.back_cube]),
+            seen_way,
+            2,
+            b.zero,
+        ])
+        shown = emit(mut m, 12, b.v4, [glsl, 46, mirror_shown, sky_shown, emit(mut m, 80, b.v4, [
+            backdrop,
+            backdrop,
+            backdrop,
+            backdrop,
+        ])])
     cube_rgb := decoded(mut m, b, d, l, glsl, emit(mut m, 79, b.v3, [shown, shown, 0, 1, 2]))
     there := emit(mut m, 190, d.bool_t, [last, b.zero])
     pick := emit(mut m, 169, b.float_t, [there, b.one, b.zero])
@@ -1806,23 +1829,27 @@ fn lamp_light(
     # their blurriest copy towards the normal, times the block's ninth
     # vector's w, when that is above 0 and there are surroundings.
     m.op(62, [l.bounced, nothing])
-    bounce := emit(mut m, 81, b.float_t, [around, 3])
-    lighting := emit(mut m, 167, d.bool_t, [emit(mut m, 186, d.bool_t, [bounce, b.zero]), there])
-    bounce_work := m.id()
-    bounce_done := m.id()
-    m.op(247, [bounce_done, 0])
-    m.op(250, [lighting, bounce_work, bounce_done])
-    m.op(248, [bounce_work])
-    soft := emit(mut m, 88, b.v4, [
-        emit(mut m, 61, l.cube[1], [l.cube[3]]),
-        unit,
-        2,
-        emit(mut m, 12, b.float_t, [glsl, 40, last, b.zero]),
-    ])
-    soft_rgb := decoded(mut m, b, d, l, glsl, emit(mut m, 79, b.v3, [soft, soft, 0, 1, 2]))
-    m.op(62, [l.bounced, emit(mut m, 142, b.v3, [soft_rgb, bounce])])
-    m.op(249, [bounce_done])
-    m.op(248, [bounce_done])
+    if (extras & gfx3d.EXTRA_BOUNCE) != 0
+        bounce := emit(mut m, 81, b.float_t, [around, 3])
+        lighting := emit(mut m, 167, d.bool_t, [
+            emit(mut m, 186, d.bool_t, [bounce, b.zero]),
+            there,
+        ])
+        bounce_work := m.id()
+        bounce_done := m.id()
+        m.op(247, [bounce_done, 0])
+        m.op(250, [lighting, bounce_work, bounce_done])
+        m.op(248, [bounce_work])
+        soft := emit(mut m, 88, b.v4, [
+            emit(mut m, 61, l.cube[1], [l.cube[3]]),
+            unit,
+            2,
+            emit(mut m, 12, b.float_t, [glsl, 40, last, b.zero]),
+        ])
+        soft_rgb := decoded(mut m, b, d, l, glsl, emit(mut m, 79, b.v3, [soft, soft, 0, 1, 2]))
+        m.op(62, [l.bounced, emit(mut m, 142, b.v3, [soft_rgb, bounce])])
+        m.op(249, [bounce_done])
+        m.op(248, [bounce_done])
     from_around := emit(mut m, 133, b.v3, [rgb, emit(mut m, 61, b.v3, [l.bounced])])
     lit := emit(mut m, 129, b.v3, [
         emit(mut m, 129, b.v3, [emit(mut m, 129, b.v3, [shaded, extra]), from_around]),
