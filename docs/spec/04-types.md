@@ -2076,6 +2076,33 @@ fn main()
     print(ys)                            # [2176.0]
 ```
 
+**type.bytes.104** — *(experimental)* `ys.rows_q4_k_odd(w, xt, sx, nb, r0, r1)` on a `List[float]` is `rows_q6_k_sb`
+(`type.bytes.80`) for GGUF Q4_K rows (144-byte super-blocks) whose minimum is exactly 7.5 times the scale: the same arguments,
+order and precision. `sumi = sum(scale * dot)` and `summs = sum(min * xsum)` are the exact integers of `rows_q4_k`
+(`type.bytes.33`), and `d` is the half at byte 0. The half at byte 2 (`dmin`) is not read. For each row and token it starts
+from 0.0 and adds its super-blocks in order as `acc = acc + (d * sx) * (sumi - 7.5 * summs)`, the difference exact. With equal
+scale and minimum fields a weight is `d / 2 * scale * (2 * q - 15)`, an odd number from -15 to 15 times a scale (what GGUF
+IQ3_S stores), and the results are those of `rows_q6_k_sb` for the same weights. They are the same bits on every target, and a
+token gives the same float alone or in lanes. The traps are those of `rows_q6_k_sb`. *(ADR 1705)*
+
+```ail rules=type.bytes.104
+fn main()
+    # One Q4_K super-block: every nibble 8 (`2 * q - 15` = 1), every scale and minimum 1, `d` = 2.0, `dmin` not read.
+    mut blk := List[u8]()
+    blk.push_f16_le(2.0)
+    blk.push_f16_le(0.0)
+    for b in [1, 1, 1, 1, 1, 1, 1, 1, 0x11, 0x11, 0x11, 0x11]
+        blk.push_u8(b)
+    for _i in 0..128
+        blk.push_u8(0x88)
+    w := bytes.from_list(blk)
+    xt := bytes.from_list([(2).to_u8() for _k in 0..256]).block_i8(256)
+    mut ys := List[float]()
+    # sumi = 256 * 8 * 2 = 4096 and summs = 512: 2.0 * 1.0 * (4096 - 3840).
+    ys.rows_q4_k_odd(w, xt, [1.0], 1, 0, 1)
+    print(ys)                            # [512.0]
+```
+
 **type.bytes.98** — *(experimental)* `ys.rows_q8_0_s(w, xt, sx, cx, nb, r0, r1)`, `ys.rows_q4_0_s`, `ys.rows_q5_0_s`,
 `ys.rows_mxfp4_s` and `ys.rows_iq4_nl_s` (the same arguments) on a `List[float]` are `rows_q8_0`, `rows_q4_0` (`type.bytes.33`),
 `rows_q5_0`, `rows_mxfp4` (`type.bytes.61`) and `rows_iq4_nl` (`type.bytes.69`) for one plane, with the fold in singles: `xt`
