@@ -386,7 +386,9 @@ fn settings_bytes(pairs List[(int, int)]) bytes
 
 struct StreamState
     fields List[Field]
-    data bytes
+    ## The body received and not yet taken. A list, which grows in place: joining
+    ## `bytes` copies everything buffered for every DATA frame.
+    data List[u8]
     ## The client sent END_STREAM.
     ended bool
     ## The body is over `BODY_MAX`: answered 413 without the handler.
@@ -664,28 +666,31 @@ fn Session.on_data(mut self, f Frame) ! H2Error
             return self.die(E_PROTOCOL, "DATA on an idle stream")
         # A stream the server reset or answered: dropped (RFC 9113 6.1).
         return
-    mut st := self.streams[f.sid]
-    if st.ended
+    if self.streams[f.sid].ended
         self.reset(f.sid, E_STREAM_CLOSED)?
         return
-    if st.tunnel
+    if self.streams[f.sid].tunnel
         self.tunnel_data(f.sid, body, f.flags.bit_and(F_END_STREAM) != 0)?
         if f.data.len() > 0 and self.streams.contains(f.sid) and not self.streams[f.sid].ended
             self.send(frame_bytes(T_WINDOW, 0, f.sid, u32_bytes(f.data.len())))?
         return
-    if st.data.len() + body.len() > BODY_MAX
-        st.too_big = true
-    elif not st.too_big
-        st.data = st.data + body
-    st.got += body.len()
-    st.ended = f.flags.bit_and(F_END_STREAM) != 0
+    # Fields are changed where they are: a copy of the state would copy `data`
+    # at the next push.
+    if self.streams[f.sid].data.len() + body.len() > BODY_MAX
+        self.streams[f.sid].too_big = true
+    elif not self.streams[f.sid].too_big
+        self.streams[f.sid].data.push_bytes(body)
+    self.streams[f.sid].got += body.len()
+    ended := f.flags.bit_and(F_END_STREAM) != 0
+    self.streams[f.sid].ended = ended
     # std.net.http2.3: the body is as long as `content-length` says, whether the
     # handler reads it as it arrives or gets it whole.
-    if st.declared >= 0 and (st.got > st.declared or (st.ended and st.got != st.declared))
+    declared := self.streams[f.sid].declared
+    got := self.streams[f.sid].got
+    if declared >= 0 and (got > declared or (ended and got != declared))
         self.reset(f.sid, E_PROTOCOL)?
         return
-    self.streams[f.sid] = st
-    if st.ended
+    if ended
         self.complete(f.sid)
     elif f.data.len() > 0
         self.send(frame_bytes(T_WINDOW, 0, f.sid, u32_bytes(f.data.len())))?
@@ -749,7 +754,7 @@ fn Session.block_done(mut self) ! H2Error
         return
     self.streams[sid] = StreamState(
         fields: fields,
-        data: b"",
+        data: List[u8](),
         ended: self.blk_end,
         too_big: false,
         win: self.init_win,
@@ -1011,14 +1016,15 @@ fn request_of(st StreamState, peer str) net.Request
                 continue
             kv := piece.split("=", 2)
             query[unescape(kv[0])] = if kv.len() == 2 then unescape(kv[1]) else ""
+    data := bytes.from_list(st.data)
     net.Request(
         method: method,
         path: path,
         query: query,
         headers: headers,
-        body: st.data.text(),
+        body: data.text(),
         peer: peer,
-        data: st.data,
+        data: data,
         server: -1,
     )
 
@@ -1285,18 +1291,22 @@ fn Session.next_open(mut self) int ! H2Error
         self.handle(f)?
     -1
 
+## The buffered body of stream `sid`, which is then empty.
+fn Session.drain(mut self, sid int) bytes
+    data := bytes.from_list(self.streams[sid].data)
+    self.streams[sid].data = List[u8]()
+    data
+
 fn Session.take_data(mut self, sid int) bytes ! H2Error
     while true
         if not self.streams.contains(sid)
             return fail(H2Kind.Closed, "stream {sid} was reset or has finished")
-        st := self.streams[sid]
-        if st.too_big
+        if self.streams[sid].too_big
             self.reset(sid, E_CALM)?
             return fail(H2Kind.Protocol, "stream {sid} buffered over {BODY_MAX} unread bytes")
-        if st.data.len() > 0
-            self.streams[sid].data = b""
-            return st.data
-        if st.ended
+        if self.streams[sid].data.len() > 0
+            return self.drain(sid)
+        if self.streams[sid].ended
             return b""
         f := self.read_frame()?
         if f.ty < 0
@@ -1653,9 +1663,11 @@ fn Session.c_upgrade(mut self, fields List[Field], body bytes, settings bytes)
 fn Session.upgrade(mut self, fields List[Field], body bytes, settings bytes) ! H2Error
     self.apply_settings(settings)?
     self.start()?
+    mut early := List[u8]()
+    early.push_bytes(body)
     self.streams[1] = StreamState(
         fields: fields,
-        data: body,
+        data: early,
         ended: true,
         too_big: false,
         win: self.init_win,
@@ -1856,7 +1868,7 @@ fn par_call(conn net.Conn, peer str, sid int, fields List[Field], link Link, han
     sess := ref solo
     st := StreamState(
         fields: fields,
-        data: b"",
+        data: List[u8](),
         ended: true,
         too_big: false,
         win: 0,
@@ -2016,8 +2028,7 @@ fn Session.par_waits(mut self, mut waits List[Wait]) ! H2Error
                 "stream {w.sid} buffered over {BODY_MAX} unread bytes",
             )))
         elif self.streams[w.sid].data.len() > 0
-            data := self.streams[w.sid].data
-            self.streams[w.sid].data = b""
+            data := self.drain(w.sid)
             w.back.send(Reply(data: data, n: 0, err: none))
         elif self.streams[w.sid].ended
             w.back.send(ok_reply())
@@ -2345,9 +2356,8 @@ fn Session.start_tunnel(mut self, sid int, conn net.Conn, idle_ms int, done fn(i
     self.streams[sid].tunnel = true
     self.tunnels.push(Tunnel(sid: sid, conn: conn, idle_ms: idle_ms, last: mono_ms(), done: done))
     # A body the client sent before the tunnel began goes first.
-    early := self.streams[sid].data
     ended := self.streams[sid].ended
-    self.streams[sid].data = b""
+    early := self.drain(sid)
     if early.len() > 0 or ended
         self.tunnel_data(sid, early, ended)?
 
