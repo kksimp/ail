@@ -30,6 +30,10 @@ extern c "/System/Library/Frameworks/IOSurface.framework/IOSurface" fn IOSurface
 extern c "/System/Library/Frameworks/IOSurface.framework/IOSurface" fn IOSurfaceGetID(surface int) i32
 extern c "/System/Library/Frameworks/IOSurface.framework/IOSurface" fn IOSurfaceCreateMachPort(surface int) i32
 extern c "/usr/lib/libSystem.B.dylib" fn getpid() i32
+extern c "/usr/lib/libSystem.B.dylib" fn memcpy(dst int, src int, n int) int
+
+## The address of the first byte of `b`, to copy from in one call.
+extern c "ail:rt" fn gpu_vec_addr(b bytes) int
 extern c "/usr/lib/libSystem.B.dylib" fn task_self_trap() i32
 extern c "/usr/lib/libSystem.B.dylib" fn task_get_special_port(task int, which int, port int) i32
 extern c "/usr/lib/libSystem.B.dylib" fn bootstrap_look_up(bootstrap int, name *u8, port int) i32
@@ -832,10 +836,7 @@ fn Metal.hold_sparks(mut self, records List[u8]) ! MetalError
         if self.flakes == 0
             self.flake_bytes = 0
             return MetalError(why: "std.gfx3d.8: cannot make the particle buffer")
-    unsafe
-        dst := ptr_of(msg0(self.flakes, "contents"))
-        for i in 0..records.len()
-            dst.offset(i).write(records[i])
+    copy_bytes(msg0(self.flakes, "contents"), records)
 
 ## The pipeline that writes only depth, of one sample, for the shadow map.
 fn depth_pipeline(device int, library int, cut bool, bends bool = false) int ! MetalError
@@ -1094,41 +1095,45 @@ fn Metal.resize(mut self, w int, h int) ! MetalError
         self.w = 0
         return MetalError(why: "std.gfx3d.8: cannot make a {w}x{h} frame")
 
+## Copies `data` to the address `at` in one call (a loop of pointer writes made
+## a frame that handed over a mesh or a picture take three to five frames' time).
+fn copy_bytes(at int, data List[u8])
+    if data.len() == 0
+        return
+    held := bytes.from_list(data)
+    unsafe
+        _ := memcpy(at, gpu_vec_addr(held), held.len())
+
 ## Writes `values` to `dst` as 32-bit floats. The block must hold four bytes for each.
 fn put_floats(dst *u8, values List[float])
     mut packed := List[u8]()
     for v in values
         packed.push_f32_le(v)
+    copy_bytes(address(dst), packed)
+
+## A GPU buffer holding `data`, which is not empty.
+fn byte_buffer(device int, data List[u8]) int
+    held := bytes.from_list(data)
     unsafe
-        for i in 0..packed.len()
-            dst.offset(i).write(packed[i])
+        # MTLResourceStorageModeShared is 0.
+        msg3(device, "newBufferWithBytes:length:options:", gpu_vec_addr(held), held.len(), 0)
 
 ## A GPU buffer holding `values` as 32-bit floats.
 fn float_buffer(device int, values List[float]) int
-    n := values.len().max(1) * 4
-    unsafe
-        block := mem.alloc(n, 0.to_u8())
-        put_floats(block, values)
-        # MTLResourceStorageModeShared is 0.
-        buf := msg3(device, "newBufferWithBytes:length:options:", address(block), n, 0)
-        mem.free(block)
-        buf
+    mut packed := List[u8]()
+    for v in values
+        packed.push_f32_le(v)
+    if packed.len() == 0
+        packed.push_u32_le(0)
+    byte_buffer(device, packed)
 
 fn index_buffer(device int, values List[int]) int
-    n := values.len().max(1)
-    unsafe
-        block := mem.alloc(n, 0.to_u32())
-        for i in 0..values.len()
-            block.offset(i).write(values[i].to_u32())
-        buf := msg3(
-            device,
-            "newBufferWithBytes:length:options:",
-            address(mem.cast(block, 0.to_u8())),
-            n * 4,
-            0,
-        )
-        mem.free(block)
-        buf
+    mut packed := List[u8]()
+    for v in values
+        packed.push_u32_le(v)
+    if packed.len() == 0
+        packed.push_u32_le(0)
+    byte_buffer(device, packed)
 
 ## `mesh` in buffers the GPU reads.
 fn buffers_of(device int, mesh gfx3d.Mesh) Loaded
@@ -1203,9 +1208,6 @@ fn upload(device int, tex gfx3d.Texture) int
         return 0
     for i, level in tex.levels.enumerate()
         unsafe
-            block := mem.alloc(level.pixels.len(), 0.to_u8())
-            for k in 0..level.pixels.len()
-                block.offset(k).write(level.pixels[k])
             region := mem.alloc(6, 0)
             region.offset(3).write(level.width)
             region.offset(4).write(level.height)
@@ -1215,11 +1217,10 @@ fn upload(device int, tex gfx3d.Texture) int
                 "replaceRegion:mipmapLevel:withBytes:bytesPerRow:",
                 address(mem.cast(region, 0.to_u8())),
                 i,
-                address(block),
+                gpu_vec_addr(level.pixels),
                 level.width * 4,
             )
             mem.free(region)
-            mem.free(block)
     made
 
 ## The six sides of an environment and all their sizes as one cube texture
@@ -1440,10 +1441,7 @@ fn Metal.hold_records(mut self, records List[u8]) ! MetalError
             return MetalError(why: "std.gfx3d.8: cannot make the instance buffer")
     if records.len() == 0
         return
-    unsafe
-        dst := ptr_of(msg0(self.instances, "contents"))
-        for i in 0..records.len()
-            dst.offset(i).write(records[i])
+    copy_bytes(msg0(self.instances, "contents"), records)
 
 ## Builds the pipelines of the shader with `code` (std.gfx3d.41): the mesh
 ## shaders with the shader's function in them.
@@ -1583,10 +1581,7 @@ fn Metal.hold_bones(mut self, joints List[u8]) ! MetalError
         if self.bones == 0
             self.bone_bytes = 0
             return MetalError(why: "std.gfx3d.26: cannot make the joint buffer")
-    unsafe
-        dst := ptr_of(msg0(self.bones, "contents"))
-        for i in 0..joints.len()
-            dst.offset(i).write(joints[i])
+    copy_bytes(msg0(self.bones, "contents"), joints)
 
 ## Encodes the pass that draws the shadow map of `scene` into `command`.
 fn Metal.encode_map(
@@ -1961,22 +1956,35 @@ fn Metal.run(
             and scene.items[n].mesh < self.loaded.len()
             and self.loaded[scene.items[n].mesh].count > 0
     ]
+    # Where the frame's items are, worked out once for its shadow map, its
+    # culling and its records.
+    boxes := [(mesh.low, mesh.high) for mesh in self.loaded]
+    bent := [mesh.joints > 0 for mesh in self.loaded]
+    placed := scene.placed(boxes, bent)
     mut seen := List[int]()
+    sight := scene.camera.sight()
     for n in drawable
-        item := scene.items[n]
-        mesh := self.loaded[item.mesh]
-        low, high := item.reach(mesh.joints > 0, mesh.low, mesh.high, wind: scene.wind)
-        if scene.camera.sees(item.model(), low, high)
+        if placed.seen(n, sight)
             seen.push(n)
-    plan := scene.plan(drawable, seen, joints: [mesh.joints for mesh in self.loaded])
+    casters := scene.casters(drawable, boxes, bent, placed: placed)
+    plan := scene.plan(
+        drawable,
+        seen,
+        joints: [mesh.joints for mesh in self.loaded],
+        casters: casters,
+        placed: placed,
+    )
     self.hold_records(plan.records)?
     self.hold_bones(plan.joints)?
     records, groups := scene.sparks()
     self.hold_sparks(records)?
     shadows := scene.light.shadows
-    boxes := [(mesh.low, mesh.high) for mesh in self.loaded]
-    lm := if shadows then scene.light_matrix(meshes, boxes: boxes) else gfx3d.identity()
-    squares := scene.shadow_squares(lm, meshes, boxes: boxes)
+    lm := if shadows then scene.light_matrix(
+        meshes,
+        boxes: boxes,
+        placed: placed,
+    ) else gfx3d.identity()
+    squares := scene.shadow_squares(lm, meshes, boxes: boxes, placed: placed)
     slots := gfx3d.shadow_slots(squares, flip: true)
     # The shadow map has its own command buffer, so that its GPU time is known.
     mut first_command := command
@@ -1999,6 +2007,10 @@ fn Metal.run(
         self.start_main(enc, scene)
         mut blending := false
         mut current := self.mesh_pso
+        # The frame's block differs between draws only by the item's alpha, so
+        # it is written and handed over when that changes or a new encoder
+        # starts, not for every draw.
+        mut written := -1.0
         for run in plan.main
             item := scene.items[run.item]
             mesh := self.loaded[item.mesh]
@@ -2009,6 +2021,7 @@ fn Metal.run(
                     msg0(enc, "endEncoding")
                     enc = self.resume_main(command, pass_desc, last_resolve, scene)
                     current = 0
+                    written = -1.0
                 msg1(enc, "setDepthStencilState:", self.clear_depth)
                 # Front faces only: cull back 2.
                 msg1(enc, "setCullMode:", 2)
@@ -2029,18 +2042,15 @@ fn Metal.run(
             self.bind_texture(enc, item.emissive, 4)
             self.bind_ground(enc, item.layers, item.weights)
             msg2(enc, "setFragmentTexture:atIndex:", around, 8)
-            put_floats(f, frame_values(
-                scene,
-                lm,
-                swap,
-                if blending then item.alpha.min(1.0) else 2.0,
-                slots,
-                last: last_copy,
-            ))
+            alpha := if blending then item.alpha.min(1.0) else 2.0
+            if alpha != written
+                written = alpha
+                put_floats(f, frame_values(scene, lm, swap, alpha, slots, last: last_copy))
+                msg3(enc, "setVertexBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 3)
+                msg3(enc, "setFragmentBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 0)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.positions, 0, 0)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.normals, 0, 1)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.indices, 0, 2)
-            msg3(enc, "setVertexBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 3)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.uvs, 0, 4)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.colors, 0, 8)
             msg3(
@@ -2050,7 +2060,6 @@ fn Metal.run(
                 run.first * gfx3d.INSTANCE_BYTES,
                 5,
             )
-            msg3(enc, "setFragmentBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 0)
             msg4(
                 enc,
                 "drawPrimitives:vertexStart:vertexCount:instanceCount:",

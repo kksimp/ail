@@ -422,6 +422,38 @@ frees it: instances that still name it are drawn as if they named none, for any
 of `texture`, `normals` and `roughness`. A handle is not given out again, and a
 removed one cannot be updated. *(ADR 1692)*
 
+**std.gfx3d.51** — `renderer.add_prepared(tex)` keeps a `gfx3d.Texture` and
+returns its handle, and `renderer.update_prepared(handle, tex)` replaces one, as
+`add_texture`, `add_layers`, `add_weights` and `update_texture` do for pictures,
+but without making the smaller sizes: `gfx3d.texture(img)`, `gfx3d.layered(images)`
+and `gfx3d.weight_texture(img)` make them, in a task if the program likes, so
+that the frame that first shows the texture only copies it to the GPU. The
+anisotropy is that of `tex`. Either fails with what `tex.fault()` says when the
+texture is not well formed: a first picture of 1 to `TEXTURE_SIZE` pixels a
+side, each size after it half as wide and tall (never below one pixel) with
+four bytes a pixel, and for layers three more such lists. Layers replace only
+layers, and a removed handle cannot be updated. Rejected: an `add_texture`
+that makes the sizes in a task of its own (a renderer that starts tasks hides
+when a frame is whole), and a flag on `add_texture` saying the picture has its
+sizes (an `image.Image` holds one size). *(ADR 1692)*
+
+**std.gfx3d.52** — `renderer.set_detail(mesh, levels)` gives a mesh levels of
+detail: each `gfx3d.Detail(from: d, mesh: m)` says that an item naming `mesh`
+whose `at` is `d` or more from the camera's eye is drawn with the mesh `m`
+instead, and with `mesh: none` not drawn. The farthest level that applies
+wins; the distances rise from above 0, and every mesh named was added, else the
+call fails. The item is the same in every other way (place, scale, color,
+textures, pose), casts the shadow of the mesh it is drawn with, and is picked
+by it; `renderer.timings()` counts what was drawn. The levels of the mesh that
+stands in are not looked at. An empty list takes a mesh's levels away. A camera
+that sees along parallel lines has no eye and draws every item as named. The
+CPU, Vulkan and Metal pictures agree, since the mesh is chosen before any of
+them draws. Rejected: levels held by each `Instance` (thousands of items would
+repeat them, and a renderer could not keep them beside the mesh), a renderer
+that makes the coarser meshes itself (a later step: it needs a mesh simplifier),
+and switching by the item's size on screen (it depends on the picture's size,
+so two views of one scene would differ). *(ADR 1692)*
+
 **std.gfx3d.31** — `renderer.add_texture(img, anisotropy: n)` reads a surface
 seen at a low angle from up to `n` places along the way it is stretched, so it
 stays sharp into the distance. `n` is 1 (the default: off) to 16; the GPU rounds

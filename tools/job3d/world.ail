@@ -1,0 +1,376 @@
+## What a large world costs std.gfx3d a frame (ADR 1692): a seeded land of
+## chunks with thousands of repeated props over many meshes and pictures, seen
+## far, with a camera that flies a circle. Prints the frame's time on the clock,
+## the renderer's own timings, the draws and the peak memory, then what a frame
+## costs that hands over a new large mesh or a new picture.
+##
+##     ./ail run tools/job3d/world.ail [ITEMS [FRAMES [WIDTH HEIGHT [detail] [lit]]]]
+##
+## With `detail`, far land and props are drawn with coarser meshes and the
+## smallest props not at all (std.gfx3d.52). With `lit`, every lighting effect
+## is on, as a game's frame has them: shadows in three steps, sky light, 16
+## lamps, fog, tone mapping, ambient occlusion, bloom, wet ground and
+## surroundings mirrored on the props that shine.
+use std.gc
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+use std.mem
+use std.proc
+use std.time
+
+## A seeded sequence, the same on every machine.
+struct Dice
+    state int
+
+fn Dice.next(mut self) float
+    self.state = (self.state * 1103515245 + 12345) % 2147483648
+    (self.state / 256 % 65536).to_float() / 65536.0
+
+fn height(x float, z float) float
+    2.5 * (x * 0.031).sin() * (z * 0.027).cos() + 0.8 * (x * 0.11 + z * 0.07).sin()
+
+## A square of land `size` across with `n` by `n` squares, its corner at `x0`, `z0`.
+fn land(n int, size float, x0 float, z0 float) gfx3d.Mesh
+    mut positions := List[float]()
+    mut normals := List[float]()
+    mut uvs := List[float]()
+    mut indices := List[int]()
+    step := size / n.to_float()
+    for j in 0..n + 1
+        for i in 0..n + 1
+            x := i.to_float() * step
+            z := j.to_float() * step
+            positions.push(x)
+            positions.push(height(x0 + x, z0 + z))
+            positions.push(z)
+            dx := height(x0 + x + 0.5, z0 + z) - height(x0 + x - 0.5, z0 + z)
+            dz := height(x0 + x, z0 + z + 0.5) - height(x0 + x, z0 + z - 0.5)
+            up := gfx3d.v3(0.0 - dx, 1.0, 0.0 - dz).unit()
+            normals.push(up.x)
+            normals.push(up.y)
+            normals.push(up.z)
+            uvs.push(i.to_float() / n.to_float())
+            uvs.push(j.to_float() / n.to_float())
+    for j in 0..n
+        for i in 0..n
+            a := j * (n + 1) + i
+            for v in [a, a + n + 1, a + 1, a + 1, a + n + 1, a + n + 2]
+                indices.push(v)
+    gfx3d.Mesh(positions: positions, normals: normals, indices: indices, uvs: uvs)
+
+## A `size` by `size` picture of two colors in squares.
+fn picture(size int, seed int) image.Image
+    mut out := List[u8]()
+    for y in 0..size
+        for x in 0..size
+            dark := (x / 8 + y / 8 + seed) % 2 == 0
+            out.push((if dark then 60 + seed * 7 % 120 else 200).to_u8())
+            out.push((if dark then 90 + seed * 13 % 100 else 210).to_u8())
+            out.push((if dark then 50 + seed * 29 % 150 else 190).to_u8())
+            out.push(255.to_u8())
+    image.Image(width: size, height: size, pixels: bytes.from_list(out))
+
+## The most memory the program has held, in megabytes: Linux's own figure, and
+## elsewhere `sampled`, the most `held_mb` gave after a frame.
+fn peak_mb(sampled float) float
+    text := fs.read_text("/proc/self/status") else return sampled
+    for line in text.lines()
+        if line.starts_with("VmHWM:")
+            words := line.split(" ").filter(|w| w.len() > 0)
+            if words.len() >= 2
+                return (words[1].to_int() else 0).to_float() / 1024.0
+    sampled
+
+## The memory the program holds now, in megabytes, on every system.
+fn held_mb() float
+    (proc.memory(proc.pid()) else 0).to_float() / 1048576.0
+
+fn middle(values List[float], share float) float
+    if values.len() == 0
+        return 0.0
+    mut sorted := values
+    sorted.sort()
+    sorted[((sorted.len() - 1).to_float() * share).round().to_int()]
+
+fn mean(values List[float]) float
+    if values.len() == 0
+        return 0.0
+    values.sum() / values.len().to_float()
+
+## One frame of `scene` into `dst`, and its time on the clock in milliseconds.
+fn frame(mut r render.Renderer, scene gfx3d.Scene, w int, h int, dst *u8) float ! render.RenderError
+    start := time.mono_ns()
+    r.render_to(scene, w, h, dst)?
+    (time.mono_ns() - start).to_float() / 1000000.0
+
+fn main() ! render.RenderError
+    args := env.args()
+    count := if args.len() > 0 then args[0].to_int() else 20000 else 20000
+    frames := if args.len() > 1 then args[1].to_int() else 60 else 60
+    w := if args.len() > 3 then args[2].to_int() else 640 else 640
+    h := if args.len() > 3 then args[3].to_int() else 360 else 360
+    mut r := render.open()
+    mut dice := Dice(state: 20261223)
+    # The land: 24 by 24 chunks of 32 m, 64 different meshes of 512 triangles.
+    chunks := 24
+    across := 32.0
+    mut ground := List[int]()
+    for k in 0..64
+        ground.push(r.add_mesh(land(
+            16,
+            across,
+            (k % 8).to_float() * across,
+            (k / 8).to_float() * across,
+        )))
+    # 24 prop meshes and 48 pictures.
+    mut props := List[int]()
+    for k in 0..24
+        s := 0.4 + k.to_float() * 0.12
+        if k % 3 == 0
+            props.push(r.add_mesh(gfx3d.tube(
+                [gfx3d.v3(0.0, 0.0, 0.0), gfx3d.v3(0.0, s * 3.0, 0.0), gfx3d.v3(s, s * 5.0, 0.0)],
+                s * 0.3,
+            )))
+        else
+            props.push(r.add_mesh(gfx3d.box(s, s * (1.0 + (k % 4).to_float()), s * 1.3)))
+    if args.len() > 4 and args.slice(4).contains("detail")
+        # Land of 32 triangles from 200 m; props as a box from 120 m, and the
+        # smaller half of them gone from 350 m.
+        for k in 0..64
+            coarse := r.add_mesh(land(
+                4,
+                across,
+                (k % 8).to_float() * across,
+                (k / 8).to_float() * across,
+            ))
+            r.set_detail(ground[k], [gfx3d.Detail(from: 200.0, mesh: coarse)])?
+        for k in 0..24
+            s := 0.4 + k.to_float() * 0.12
+            block := r.add_mesh(gfx3d.box(s, s * 3.0, s))
+            mut levels := [gfx3d.Detail(from: 120.0, mesh: block)]
+            if k < 12
+                levels.push(gfx3d.Detail(from: 350.0))
+            r.set_detail(props[k], levels)?
+    mut skins := List[int]()
+    for k in 0..48
+        skins.push(r.add_texture(picture(64, k)))
+    mut items := List[gfx3d.Instance]()
+    for j in 0..chunks
+        for i in 0..chunks
+            items.push(gfx3d.Instance(
+                mesh: ground[(j % 8) * 8 + i % 8],
+                at: gfx3d.v3(i.to_float() * across, 0.0, j.to_float() * across),
+                color: 0xffffff,
+                texture: skins[(i + j) % 4],
+                casts: false,
+            ))
+    side := chunks.to_float() * across
+    for n in 0..count
+        x := dice.next() * side
+        z := dice.next() * side
+        kind := (dice.next() * 24.0).to_int().min(23)
+        s := 0.6 + dice.next() * 1.2
+        mut item := gfx3d.Instance(
+            mesh: props[kind],
+            at: gfx3d.v3(x, height(x, z), z),
+            color: 0x808080 + (dice.next() * 8355711.0).to_int(),
+            scale: gfx3d.v3(s, s, s),
+            turn: dice.next() * 6.28,
+        )
+        # A third wear one of 44 pictures; one in fifty is see-through.
+        if n % 3 == 0
+            item.texture = skins[4 + n / 3 % 44]
+        if n % 50 == 49
+            item.alpha = 0.5
+        items.push(item)
+    light := gfx3d.Light(
+        dir: gfx3d.v3(-0.4, -0.8, -0.45).unit(),
+        ambient: 0.35,
+        diffuse: 0.65,
+        shadows: true,
+        shadow_reach: 60.0,
+    )
+    print("{r.backend()}: {items.len()} items, 88 meshes, 48 pictures, {w}x{h}, {frames} frames")
+    mut walls := List[float]()
+    mut cpus := List[float]()
+    mut gpus := List[float]()
+    mut copies := List[float]()
+    mut draws := 0
+    mut triangles := 0
+    mut first := 0.0
+    mut most := 0.0
+    mut held := gc.stats()
+    mut scene := gfx3d.Scene(
+        camera: gfx3d.camera(
+            gfx3d.v3(0.0, 14.0, 0.0),
+            gfx3d.v3(side / 2.0, 0.0, side / 2.0),
+            60.0,
+            1.0,
+        ),
+        items: items,
+        light: light,
+        background: 0x9db8d0,
+    )
+    # The scene holds the items now. A second list of them would double what
+    # the collector walks at every run, about 100 ns an item.
+    items = []
+    if args.len() > 4 and args.slice(4).contains("lit")
+        scene.light.shadow_steps = 3
+        scene.light.ground_color = 0x4a4030
+        scene.light.ambient_color = 0xbcd0ff
+        scene.light.sun_color = 0xfff0d8
+        for k in 0..16
+            x := side * (0.3 + 0.4 * (k % 4).to_float() / 3.0)
+            z := side * (0.3 + 0.4 * (k / 4).to_float() / 3.0)
+            scene.light.points.push(gfx3d.PointLight(
+                at: gfx3d.v3(x, height(x, z) + 3.0, z),
+                color: if k % 2 == 0 then 0xffb060 else 0x60b0ff,
+                strength: 2.0,
+                reach: 25.0,
+            ))
+        scene.fog = gfx3d.Fog(color: 0x9db8d0, density: 0.004)
+        scene.grade = gfx3d.Grade(exposure: 1.25)
+        scene.occlusion = gfx3d.Occlusion(radius: 0.6)
+        scene.bloom = gfx3d.Bloom(threshold: 0.75, strength: 0.6)
+        scene.light.mirror = 1.0
+        scene.wetness = 0.85
+        mut faces := List[image.Image]()
+        for k in 0..6
+            faces.push(picture(64, k))
+        scene.environment = r.add_environment(faces)
+        # One prop in four shines, so the mirrored surroundings show.
+        for n in 0..scene.items.len()
+            if n % 4 == 0
+                scene.items[n].shine = 0.6
+                scene.items[n].gloss = 40.0
+    unsafe
+        dst := mem.alloc(w * h * 4, 0.to_u8())
+        for f in 0..frames + 1
+            t := f.to_float() / frames.to_float() * 6.2832
+            eye := gfx3d.v3(
+                side / 2.0 + side * 0.3 * t.cos(),
+                14.0,
+                side / 2.0 + side * 0.3 * t.sin(),
+            )
+            target := gfx3d.v3(side / 2.0, 0.0, side / 2.0)
+            # As a game does: the scene is kept, and only its camera moves.
+            scene.camera = gfx3d.camera(eye, target, 60.0, w.to_float() / h.to_float())
+            spent := frame(mut r, scene, w, h, dst)?
+            most = most.max(held_mb())
+            if f == 0
+                first = spent
+                held = gc.stats()
+                continue
+            walls.push(spent)
+            if times := r.timings()
+                cpus.push(times.cpu_ms)
+                gpus.push(times.gpu_ms else 0.0)
+                copies.push(times.copy_ms else 0.0)
+                draws += times.draws
+                triangles += times.triangles
+        print("first frame (hands over every mesh and picture): {first:.1} ms")
+        print("frame on the clock: middle {middle(walls, 0.5):.2} ms, 95th in 100 {middle(walls, 0.95):.2}, worst {middle(walls, 1.0):.2}")
+        print("renderer: cpu {mean(cpus):.2} ms, gpu {mean(gpus):.2} ms, {draws / frames} draws, {triangles / frames} triangles a frame")
+        # What the frame takes that the renderer does not count: the wait for
+        # the GPU beyond its own time, and the renderer's work before it starts
+        # its clock (a copy of the scene for levels of detail is there).
+        rest := mean(walls) - mean(cpus) - mean(gpus) - mean(copies)
+        print("of a mean frame of {mean(walls):.2} ms: copying the picture out {mean(copies):.2} ms, outside the renderer's clocks {rest:.2} ms")
+        now := gc.stats()
+        runs := (now.get("collections") else 0) - (held.get("collections") else 0)
+        paused := ((now.get("pause_us") else 0) - (held.get("pause_us") else 0)).to_float() / 1000.0
+        print("collector: {runs.to_float() / frames.to_float():.2} runs and {paused / frames.to_float():.2} ms of pauses a frame")
+        print("peak memory: {peak_mb(most):.0} MB")
+        # The last frame's pixels as one number: the same before and after a
+        # change that only makes frames cheaper, on one machine.
+        mut sum := 0
+        for at in 0..w * h * 4
+            sum = (sum * 31 + dst.offset(at).read().to_int()) % 1000000007
+        print("last frame's pixels: {sum}")
+        # What a game adds, on the same view: things that move, things that
+        # come and go, and a camera that turns fast. The worst frame is what
+        # a player feels.
+        loose := scene.items.len() - chunks * chunks
+        labels := [
+            "2,000 items moving",
+            "200 items going and 200 coming a frame",
+            "the camera turning 40 degrees a frame",
+        ]
+        for stage in 0..3
+            mut spent := List[float]()
+            mut work := List[float]()
+            mut own := List[float]()
+            for f in 0..(frames / 2).max(4)
+                began := time.mono_ns()
+                if stage == 0 and loose > 0
+                    for k in 0..2000
+                        n := chunks * chunks + k * 7 % loose
+                        at := scene.items[n].at
+                        scene.items[n].at = gfx3d.v3(at.x + 0.05, at.y, at.z + 0.03)
+                        scene.items[n].turn = scene.items[n].turn + 0.1
+                elif stage == 1 and loose > 400
+                    mut back := List[gfx3d.Instance]()
+                    for k in 0..200
+                        if gone := scene.items.pop()
+                            mut item := gone
+                            x := dice.next() * side
+                            z := dice.next() * side
+                            item.at = gfx3d.v3(x, height(x, z), z)
+                            back.push(item)
+                    for item in back
+                        scene.items.push(item)
+                elif stage == 2
+                    a := f.to_float() * 0.7
+                    eye := gfx3d.v3(side / 2.0, 14.0, side / 2.0)
+                    scene.camera = gfx3d.camera(
+                        eye,
+                        gfx3d.v3(eye.x + 50.0 * a.cos(), 4.0, eye.z + 50.0 * a.sin()),
+                        60.0,
+                        w.to_float() / h.to_float(),
+                    )
+                own.push((time.mono_ns() - began).to_float() / 1000000.0)
+                spent.push(frame(mut r, scene, w, h, dst)?)
+                if times := r.timings()
+                    work.push(times.cpu_ms)
+            print("{labels[stage]}: middle {middle(spent, 0.5):.2} ms, worst {middle(spent, 1.0):.2}; renderer cpu middle {middle(work, 0.5):.2} ms, worst {middle(work, 1.0):.2}; the change itself {middle(own, 0.5):.2} ms, worst {middle(own, 1.0):.2}")
+        # Frames that hand over something new, against the same frame without:
+        # a near view of a few hundred items, as light as a game's frame.
+        near := [scene.items[n] for n in 0..scene.items.len() if n % 64 == 0]
+        cam := gfx3d.camera(
+            gfx3d.v3(side / 2.0, 14.0, side * 0.2),
+            gfx3d.v3(side / 2.0, 0.0, side / 2.0),
+            60.0,
+            w.to_float() / h.to_float(),
+        )
+        scene = gfx3d.Scene(camera: cam, items: near, light: light, background: 0x9db8d0)
+        mut plain := List[float]()
+        mut meshed := List[float]()
+        mut skinned := List[float]()
+        mut sized := List[float]()
+        mut ready := List[float]()
+        for k in 0..7
+            plain.push(frame(mut r, scene, w, h, dst)?)
+            # 123 by 123 squares are 30,258 triangles.
+            big := land(123, across, k.to_float(), 0.0)
+            start := time.mono_ns()
+            _ := r.add_mesh(big)
+            _ := frame(mut r, scene, w, h, dst)?
+            meshed.push((time.mono_ns() - start).to_float() / 1000000.0)
+            face := picture(1024, k)
+            began := time.mono_ns()
+            made := gfx3d.texture(face)
+            sized.push((time.mono_ns() - began).to_float() / 1000000.0)
+            began3 := time.mono_ns()
+            _ := r.add_prepared(made)?
+            _ := frame(mut r, scene, w, h, dst)?
+            ready.push((time.mono_ns() - began3).to_float() / 1000000.0)
+            began2 := time.mono_ns()
+            _ := r.add_texture(face)
+            _ := frame(mut r, scene, w, h, dst)?
+            skinned.push((time.mono_ns() - began2).to_float() / 1000000.0)
+        print("near view, plain frame: {middle(plain, 0.5):.2} ms")
+        print("frame with a new mesh of 30,258 triangles: {middle(meshed, 0.5):.2} ms")
+        print("frame with a new 1024x1024 picture: {middle(skinned, 0.5):.2} ms, of which making its smaller sizes {middle(sized, 0.5):.2} ms")
+        print("frame with a new 1024x1024 picture whose sizes were made before (std.gfx3d.51): {middle(ready, 0.5):.2} ms")
+        mem.free(dst)

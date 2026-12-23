@@ -1,0 +1,49 @@
+## std.gfx3d.52: a mesh's levels of detail, chosen by how far an item is from
+## the camera's eye.
+use std.gfx3d
+use std.gfx3d.render
+
+fn counts(mut r render.Renderer, scene gfx3d.Scene) str ! render.RenderError
+    _ := r.render(scene, 64, 64)?
+    times := r.timings() else return "none"
+    "{times.draws} draws, {times.triangles} triangles"
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    shape := gfx3d.tube(gfx3d.arc(gfx3d.v3(0.0, -1.0, 0.0), gfx3d.v3(0.0, 1.0, 0.0), 0.0, 6), 0.5)
+    post := r.add_mesh(shape)
+    slab := r.add_mesh(gfx3d.box(1.0, 2.0, 1.0))
+    full := shape.triangle_count()
+    print("the post has more triangles than the box: {full > 12}")
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    items := [
+        gfx3d.Instance(mesh: post, at: origin, color: 0xff0000),
+        gfx3d.Instance(mesh: slab, at: gfx3d.v3(2.0, 0.0, 0.0), color: 0x00ff00),
+    ]
+    near := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 0.0, 8.0), origin, 50.0, 1.0), items, 0)
+    middle := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 0.0, 30.0), origin, 50.0, 1.0), items, 0)
+    far := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 0.0, 90.0), origin, 50.0, 1.0), items, 0)
+    before := counts(mut r, middle)?
+    print("no levels: {counts(mut r, near)? == before} {before == "2 draws, {full + 12} triangles"}")
+
+    r.set_detail(post, [gfx3d.Detail(from: 20.0, mesh: slab), gfx3d.Detail(from: 60.0)])?
+    print("near: {counts(mut r, near)? == before}")
+    print("from 20 the box stands in: {counts(mut r, middle)?}")
+    print("from 60 nothing: {counts(mut r, far)?}")
+    # The mesh is chosen before anything is drawn, so a picture with levels is
+    # the picture of the scene that names the other mesh.
+    with_levels := r.render(middle, 64, 64)?
+    mut named := middle
+    named.items[0].mesh = slab
+    mut plain := render.software()
+    _ := plain.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    _ := plain.add_mesh(gfx3d.box(1.0, 2.0, 1.0))
+    print("same picture: {with_levels.pixels == plain.render(named, 64, 64)?.pixels}")
+    print("picked near: {r.pick(near, 32.0, 32.0, 64, 64) else -1} far: {r.pick(far, 32.0, 32.0, 64, 64) else -1}")
+
+    r.set_detail(post, [])?
+    print("taken away: {counts(mut r, far)? == before}")
+    r.set_detail(post, [gfx3d.Detail(from: 30.0, mesh: slab), gfx3d.Detail(from: 10.0)]) else err
+        print(err.why)
+    r.set_detail(post, [gfx3d.Detail(from: 5.0, mesh: 9)]) else err
+        print(err.why)

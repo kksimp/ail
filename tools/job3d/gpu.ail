@@ -1409,9 +1409,54 @@ fn repainted(mut gpu render.Renderer) ! render.RenderError
         spent += time.mono_ns() - start
         shown := gpu.render(scene, 64, 64)?
         right = right and near(shown.pixel(32, 32), next.pixel(0, 0))
+    # A texture handed over with its sizes made shows as one made by the renderer (std.gfx3d.51).
+    other := gpu.add_prepared(gfx3d.texture(pictures[0]))?
+    gpu.update_texture(skin, pictures[0])?
+    plain := gpu.render(scene, 64, 64)?
+    mut shown_item := item
+    shown_item.texture = other
+    again := gpu.render(
+        gfx3d.Scene(camera: cam, items: [shown_item], light: light, background: 0),
+        64,
+        64,
+    )?
+    print("prepared texture: same picture {plain.pixels == again.pixels}")
     each := spent.to_float() / 50000000.0
     mips := copies.to_float() / 50000000.0
     print("update a 317x264 texture: {each:.2} ms each, {mips:.2} ms of it the smaller copies; frames show it {right}")
+
+## Levels of detail (std.gfx3d.52): a far post drawn as a box and a farther
+## one not at all, the same on the GPU as on the CPU.
+fn levelled(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    shape := gfx3d.tube(gfx3d.arc(gfx3d.v3(0.0, -1.0, 0.0), gfx3d.v3(0.0, 1.0, 0.0), 0.0, 6), 0.5)
+    block := gfx3d.box(1.0, 2.0, 1.0)
+    post := gpu.add_mesh(shape)
+    slab := gpu.add_mesh(block)
+    mut handles := List[int]()
+    for mesh in [shape, block]
+        handles.push(cpu.add_mesh(mesh))
+    levels := [gfx3d.Detail(from: 12.0, mesh: slab), gfx3d.Detail(from: 30.0)]
+    gpu.set_detail(post, levels)?
+    cpu.set_detail(handles[0], [
+        gfx3d.Detail(from: 12.0, mesh: handles[1]),
+        gfx3d.Detail(from: 30.0),
+    ])?
+    mut close := List[gfx3d.Instance]()
+    mut far := List[gfx3d.Instance]()
+    for z in [0.0, -10.0, -40.0]
+        close.push(gfx3d.Instance(mesh: post, at: gfx3d.v3(z * 0.15, 0.0, z), color: 0xc08040))
+        far.push(gfx3d.Instance(mesh: handles[0], at: gfx3d.v3(z * 0.15, 0.0, z), color: 0xc08040))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 1.0, 6.0), gfx3d.v3(0.0, 0.0, -10.0), 50.0, 1.0)
+    a := gpu.render(gfx3d.scene(cam, close, 0x102030), 256, 256)?
+    b := cpu.render(gfx3d.scene(cam, far, 0x102030), 256, 256)?
+    mut off := 0
+    for y in 0..256
+        for x in 0..256
+            if not near(a.pixel(x, y), b.pixel(x, y))
+                off += 1
+    mine := gpu.timings() else return
+    theirs := cpu.timings() else return
+    print("levels of detail: {off} of 65536 pixels differ {off < 1200}; {mine.draws} draws, {mine.triangles} triangles {mine.triangles == theirs.triangles and mine.draws == 2}")
 
 fn main() ! render.RenderError
     mut gpu := render.open_gpu()?
@@ -1460,6 +1505,7 @@ fn main() ! render.RenderError
     painted(mut gpu, mut cpu)?
     windy(mut gpu, mut cpu)?
     stepped(mut gpu, mut cpu)?
+    levelled(mut gpu, mut cpu)?
     skylit(mut gpu, mut cpu)?
     creased(mut gpu, mut cpu)?
     bloomed(mut gpu, mut cpu)?
