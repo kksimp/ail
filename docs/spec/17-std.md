@@ -634,7 +634,10 @@ modification time to `ms` milliseconds since 1970-01-01T00:00:00Z, so that
 
 **std.fs.31** — `read_link(path str) str ! IoError` returns the text a symbolic
 link holds, as it was written and not resolved. A path that is not a link
-fails with kind `other`. On Windows the text has `\` where `/` was written.
+fails with kind `other`. On Windows the text has `\` where `/` was written,
+and a junction (or a volume mounted in a directory) is read as a link too: its
+target is the absolute path the system follows. Where a run is limited to some
+paths, `read_link` needs the place of the link, not of its target.
 *(ADR 0977)*
 
 **std.fs.32** — `symlink(target str, path str) ! IoError` makes a symbolic link
