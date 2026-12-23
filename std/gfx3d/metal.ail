@@ -929,6 +929,15 @@ pub struct Metal
     ## own; and what is known of its cost so far.
     flight int = 0
     flight_first int = 0
+    ## The second set of the buffers the program writes each frame (instance
+    ## records, joints, particles): a frame takes the set the frame under way
+    ## does not read, so it can be recorded while that one is drawn.
+    spare_instances int = 0
+    spare_instance_bytes int = 0
+    spare_bones int = 0
+    spare_bone_bytes int = 0
+    spare_flakes int = 0
+    spare_flake_bytes int = 0
     flight_cost gfx3d.Timings? = none
 
 fn address(p *u8) int
@@ -2576,8 +2585,13 @@ fn Metal.run(
     ahead bool = false,
 ) ! MetalError
     swap := target == 0
-    # At most one frame is under way: this one writes what that one reads.
-    self.settle()?
+    # At most one frame is under way. A frame that is itself handed over
+    # (`ahead`) is recorded while that one is drawn, into the other set of
+    # buffers, and waits for it only once it is handed over itself; any other
+    # frame waits first.
+    if not ahead or target == 0
+        self.settle()?
+    self.turn_buffers()
     start := time.mono_ns()
     self.resize(w, h)?
     self.load(meshes)
@@ -2830,8 +2844,15 @@ fn Metal.run(
         io.eprint("std.gfx3d clocks, ms: sizing and passes {ms(start, c0)}, places and light {ms(c0, c1)}, plan {ms(c1, c2)}, handing over records {ms(c2, c3)}, shadow map {ms(c3, c4)}, recording {ms(c4, prepared)}")
     msg0(command, "commit")
     # Kept past the frame's autorelease pool, until `settle`.
-    self.flight = msg0(command, "retain")
-    self.flight_first = if shadows then msg0(first_command, "retain") else 0
+    kept := msg0(command, "retain")
+    kept_first := if shadows then msg0(first_command, "retain") else 0
+    # The frame before, if it is still under way: the GPU goes on to this one
+    # as soon as it has finished that one.
+    mut before := ""
+    self.settle() else err
+        before = err.why
+    self.flight = kept
+    self.flight_first = kept_first
     self.flight_cost = gfx3d.Timings(
         gpu_ms: 0.0,
         shadows_ms: 0.0,
@@ -2842,6 +2863,8 @@ fn Metal.run(
         draws: draws,
         triangles: indices / 3,
     )
+    if before != ""
+        return MetalError(why: before)
     if ahead and target != 0
         # The frame is under way (std.gfx3d.64): whoever shows the surface
         # waits for `under_way()` first.
@@ -2872,6 +2895,27 @@ fn Metal.run(
             timed.copy_ms = (time.mono_ns() - copying).to_float() / 1000000.0
             self.timings = timed
 
+## Takes the other set of the buffers the program writes each frame.
+fn Metal.turn_buffers(mut self)
+    instances := self.instances
+    self.instances = self.spare_instances
+    self.spare_instances = instances
+    instance_bytes := self.instance_bytes
+    self.instance_bytes = self.spare_instance_bytes
+    self.spare_instance_bytes = instance_bytes
+    bones := self.bones
+    self.bones = self.spare_bones
+    self.spare_bones = bones
+    bone_bytes := self.bone_bytes
+    self.bone_bytes = self.spare_bone_bytes
+    self.spare_bone_bytes = bone_bytes
+    flakes := self.flakes
+    self.flakes = self.spare_flakes
+    self.spare_flakes = flakes
+    flake_bytes := self.flake_bytes
+    self.flake_bytes = self.spare_flake_bytes
+    self.spare_flake_bytes = flake_bytes
+
 ## Waits for the frame under way, if there is one, and takes its times
 ## (std.gfx3d.29). An error when the GPU did not complete it.
 fn Metal.settle(mut self) ! MetalError
@@ -2889,9 +2933,10 @@ fn Metal.settle(mut self) ! MetalError
             # The shadow map's command buffer is handed over before the main
             # pass is recorded, so the two are timed apart: the time between
             # them is the program's, not the GPU's.
-            shadow_ms := if first != 0 then (gpu_seconds(first, "GPUEndTime") - gpu_seconds(first, "GPUStartTime"))
-                * 1000.0 else 0.0
-            main_ms := (gpu_seconds(command, "GPUEndTime") - gpu_seconds(command, "GPUStartTime")) * 1000.0
+            shadow_ms := if first
+                != 0 then (gpu_seconds(first, "GPUEndTime") - gpu_seconds(first, "GPUStartTime")) * 1000.0 else 0.0
+            main_ms := (gpu_seconds(command, "GPUEndTime") - gpu_seconds(command, "GPUStartTime"))
+                * 1000.0
             # The passes inside one encoder have no times of their own.
             cost.gpu_ms = shadow_ms + main_ms
             cost.shadows_ms = shadow_ms
