@@ -75,9 +75,21 @@ fn os_pick(x64 int, a64 int, mac int) int
 fn os_open(path int, flags int, mode int) int
     if target() == 3
         return win_open(path, flags, mode)
+    # O_CLOEXEC: no child process gets a file this program has open (std.proc.1).
     if target() == 2
-        return syscall(5, path, flags, mode, 0, 0, 0)
-    syscall(os_pick(257, 56, 0), -100, path, flags, mode, 0, 0)
+        return syscall(5, path, flags.bit_or(16777216), mode, 0, 0, 0)
+    syscall(os_pick(257, 56, 0), -100, path, flags.bit_or(524288), mode, 0, 0)
+
+## Mark descriptor `fd` close-on-exec (`F_SETFD`, `FD_CLOEXEC`), so no child process gets it (std.proc.1):
+## a connection, never a listener or a UDP socket, which stay open in children (std.net.103, std.net.118).
+## On Windows the socket handle `fd` stops being inheritable.
+fn os_cloexec(fd int)
+    if fd < 0
+        return
+    if target() == 3
+        import_call("SetHandleInformation", fd, 1, 0, 0)
+        return
+    syscall(os_pick(72, 25, 92), fd, 2, 1, 0, 0, 0)
 
 fn os_close(fd int) int
     if target() == 3
