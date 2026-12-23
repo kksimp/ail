@@ -42,11 +42,14 @@ fn Lower.overlaps_mut(self, args List[ast.Arg], i int) bool
 
 ## The argument's value, copied first when it may overlap a `mut` argument.
 fn Lower.shield_arg(mut self, args List[ast.Arg], i int, v Val) int
+    self.shield_arg_in(none, args, i, v)
+
+## `shield_arg` for a call with the receiver `rcv`, none for one without.
+fn Lower.shield_arg_in(mut self, rcv Recv?, args List[ast.Arg], i int, v Val) int
     if needs_copy(v.ty) or v.ty.is_coll()
-        if self.overlaps_mut(args, i) or not args[i].mutable and self.aliased_place(
-            args[i].value,
-            v.id,
-        )
+        if self.overlaps_mut(args, i)
+            return copy_value(v)
+        if not args[i].mutable and self.aliased_place(rcv, args, i, v.id)
             return copy_value(v)
         if not args[i].mutable and self.ref_reaches(args, i, [])
             return copy_value(v)
@@ -140,4 +143,4 @@ fn Lower.shield_arg_on(mut self, rcv Recv, args List[ast.Arg], i int, v Val) int
     if not args[i].mutable and (needs_copy(v.ty) or v.ty.is_coll())
         if self.ref_reaches(args, i, rcv.path)
             return copy_value(v)
-    self.shield_arg(args, i, v)
+    self.shield_arg_in(rcv, args, i, v)

@@ -1,0 +1,127 @@
+## A list, map or struct in a field of `self`, given as a read-only argument (#3072, #3149): read in
+## place, unless the call can reach the object `self` is in through a `ref`. A method's `self` may be
+## the contents of a `ref` cell (own.ref.4), so in `f(vals, r)` with `r ref Node` the callee may change
+## `vals` through `r`, and the argument must be a copy then (own.val.1). Constants are never changed
+## and there are no other globals, so only what the call is given can reach the cell.
+use ast
+
+## Whether a value may lead to a `ref` to the object that holds `self`.
+enum Reach
+    No
+    ## A closure, or an expression whose type isn't known here.
+    Unsure
+    Yes
+
+fn Reach.or(self, other Reach) Reach
+    match self
+        Yes => self
+        Unsure => if other == Reach.Yes then other else self
+        No => other
+
+## Whether argument `e`, a place inside `self` kept in place, must be copied for the call: the callee
+## may change it through another argument or the receiver. `self.x` was read in place before when
+## nothing was known, and stays so; a bare `x` was copied, and still is when unsure.
+fn Lower.self_field_open(self, rcv Recv?, args List[ast.Arg], i int) bool
+    e := args[i].value
+    mut found := Reach.No
+    for j in 0..args.len()
+        if j != i
+            found = found.or(self.expr_reach(args[j].value))
+    if r := rcv
+        if x := r.expr
+            found = found.or(self.expr_reach(x))
+        elif r.path.len() > 0
+            found = found.or(self.ty_reach(Ty.Struct(self_ty), false, []))
+        else
+            found = found.or(Reach.Unsure)
+    match found
+        Yes => true
+        No => false
+        Unsure => self.path_ty(e) == none
+
+## Whether the place `e` starts at `self`, spelled or not.
+fn Lower.in_self(self, e ast.Expr) bool
+    p := full_path(e) else return false
+    p[0] == "self"
+
+fn Lower.expr_reach(self, e ast.Expr) Reach
+    match e
+        Str | Bytes | Interp | Int | Float | Char | Bool | NoneLit | Unary | Binary | Range => Reach.No
+        Name | Member | Index =>
+            t := self.loose_ty(e) else return Reach.Unsure
+            self.ty_reach(t, false, [])
+        Method(r, name, _, _) =>
+            # The length of a list, map, set or string is a number.
+            t := self.loose_ty(r) else return Reach.Unsure
+            if name == "len" and (t.is_coll() or t == Ty.Str) then Reach.No else Reach.Unsure
+        Call(callee, _, _) =>
+            match callee
+                Name(n, _) =>
+                    if lookup(n) != none
+                        return Reach.Unsure
+                    sig := sigs.get(n) else return Reach.Unsure
+                    self.ty_reach(sig.ret, false, [])
+                _ => Reach.Unsure
+        _ => Reach.Unsure
+
+## The type of the place `e`, through a `ref` too.
+fn Lower.loose_ty(self, e ast.Expr) Ty?
+    match self.full_place(e)
+        Name(n, _) => var_ty.get(lookup(n)?)
+        Member(r, f, _) =>
+            base := self.loose_ty(r)?
+            t := match base
+                Ref(u) => u
+                _ => base
+            self.field_ty(t, f)
+        Index(r, _, _) =>
+            base := self.loose_ty(r)?
+            match base
+                List(x) => x
+                Map(_, x) => x
+                _ => none
+        _ => none
+
+## Whether a value of type `t` may lead to a `ref` to an object holding a `self_ty`. `shared` says that
+## `t` is itself reached through a `ref`; `on` has the types being looked at further up.
+fn Lower.ty_reach(self, t Ty, shared bool, on List[str]) Reach
+    match t
+        Int | Float | Bool | Str | Bytes | Byte | Char | F32 | Unit | Tensor => Reach.No
+        List(x) => self.ty_reach(x, shared, on)
+        Set(x) => self.ty_reach(x, shared, on)
+        Opt(x) => self.ty_reach(x, shared, on)
+        Map(k, x) => self.ty_reach(k, shared, on).or(self.ty_reach(x, shared, on))
+        Ref(x) => self.ty_reach(x, true, on)
+        Tuple(xs) =>
+            mut found := Reach.No
+            for x in xs
+                found = found.or(self.ty_reach(x, shared, on))
+            found
+        Struct(n) =>
+            if shared and n == self_ty
+                return Reach.Yes
+            seen := "{n}|{shared}"
+            if on.contains(seen)
+                return Reach.No
+            slots := structs.get(n) else return Reach.Unsure
+            mut deeper := on
+            deeper.push(seen)
+            mut found := Reach.No
+            for s in slots
+                found = found.or(self.ty_reach(s.ty, shared, deeper))
+                if found == Reach.Yes
+                    return found
+            found
+        Enum(n) =>
+            seen := "{n}|{shared}"
+            if on.contains(seen)
+                return Reach.No
+            cases := enums.get(n) else return Reach.Unsure
+            mut deeper := on
+            deeper.push(seen)
+            mut found := Reach.No
+            for c in cases
+                for s in c.fields
+                    found = found.or(self.ty_reach(s.ty, shared, deeper))
+            found
+        _ => Reach.Unsure
