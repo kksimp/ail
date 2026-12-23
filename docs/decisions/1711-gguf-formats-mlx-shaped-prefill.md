@@ -1,0 +1,31 @@
+# 1711. Every GGUF format of the prefill in the MLX-shaped product
+
+- Status: Accepted
+- Date: 2026-12-23
+- Decided by: AI (delegated, ADR 0076)
+
+## Context
+
+On Metal a `Prefiller` runs MLX 4-bit weights through `gemm_mx` (ADR 1468, 1476, 1477), which on an M2 made whole prompts about 1.2x
+faster than `gemm_u4f`, with the residual and the SwiGLU added inside the products for another 8.5%. GGUF weights got none of it:
+Q4_K and Q6_K ran on `gemm_k_pipeline`, the older tile, and every other format on `KQuant.block_at`, a scalar loop of 8 tokens
+a threadgroup with no SIMD-group matrices.
+
+## Decision
+
+std.gpu.55 is amended:
+
+- `GemmX.fmt` takes Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, F16, BF16, Q4_0, Q4_1, Q5_0 and Q5_1 beside Q8_0, with `gemm_x_job_k` as the job and
+  `gemm_x_block` naming the formats. Each thread unpacks 16 weights a step into the half-precision tile, so one tile shape
+  rule (`bn * bk` 2048) covers all formats, and the products, stores and epilogues are the ones the MLX weights use.
+- A gated product takes gate and up as two buffers, since a GGUF file holds two tensors: mapped files stay without a copy.
+- A `Prefiller` on Metal runs GGUF products of more than 16 tokens this way by default, the head's too; `AIL_GPU_GEMM_KQ=0` turns it off.
+
+`tools/gpu/test_gemmx.sh` runs each format's kernel as C++ against a separate decoder in double precision (five shapes a format, with
+the epilogues). The M2 timings are pending: `tools/gpu/layer/kxbench.ail`.
+
+## Rejected alternatives
+
+- Copying GGUF weights to one half-precision or 4-bit layout at load: it doubles or more the memory of a mapped model, and ADR 1688
+  measured under 6% for Q8_0 weights already unpacked.
+- SIMD-group matrices added to `block_at` with its tile of 8 tokens: a second product to tune for each format, with no epilogues.

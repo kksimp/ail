@@ -947,7 +947,15 @@ stored from the fragments to `out` as `gemm_f_job_shape`; the tiles must fit 32 
 `gemm_f_pipeline(dev, bt, true, true)`'s (`gemm_f_pipeline(dev, bt, true, false)`'s with `xf` or `xh`). With `g.fmt` 8 (the
 word `q8`; 0, the default, is the MLX matrix) the pipeline multiplies a Q8_0 matrix in the file's blocks, and
 `quant.gemm_x_job_q8(p, g, w, x, bias, out, rows, cols, ntok, hasb, ostride, obase, offs)` is its job, with the arguments and
-results of `gemm_k_job`, within the same error. On Metal (unless
+results of `gemm_k_job`, within the same error. `g.fmt` (the word `fmtN`) also takes the other GGUF formats of `quant.gemm_x_block(fmt)`,
+which gives the weights of a block (256 for 2 to 6, Q2_K to Q6_K; 32 for 8 Q8_0, 16 F16, 17 BF16, 40 Q4_0, 41 Q4_1, 50 Q5_0 and 51 Q5_1;
+0 for a format without a kernel), in the shapes with `bn * bk` 2048 (any other traps; Q8_0 any shape), and
+`quant.gemm_x_job_k(p, g, w, up, x, bias, out, res, rows, cols, ntok, hasb, ostride, obase, offs)` is their job, `cols` whole blocks,
+with the epilogues below; with `g.glu` `w` holds the gate's `rows` rows and `up` the up product's, else `up` is not read. On Metal a
+`Prefiller` whose weights' tile is half precision runs its GGUF products of more than 16 tokens this way, the head's too
+(`AIL_GPU_GEMM_KQ=0` or `AIL_GPU_GEMM_KERNEL=u4f` keep `gemm_k_pipeline` and `KQuant.block_at`), in the shapes and with the
+epilogues of the MLX products below (a knob's shape with another `bn * bk` runs as 32 64 32), the SwiGLU where gate and up have
+one format; tools/gpu/layer/kxbench.ail times each format against the product it replaces. On Metal (unless
 `AIL_GPU_GEMM_KERNEL=u4f`) a `Prefiller` whose weights' tile is half precision runs its MLX products of more than 16 tokens
 this way, the shape from `AIL_GPU_GEMM_MX` ("BM BN BK" then any of hmma, xf, sgl, db, nopf; `quant.gemm_x_knob()`, named
 by `GemmX.name()`; default 32 64 32, the M2's fastest; also wm1, wm4, xh), or per product from `AIL_GPU_MX_QKV`, `AIL_GPU_MX_O`,

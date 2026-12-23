@@ -2246,6 +2246,12 @@ fn Prefiller.kprods(
                 at += k.rows
         return jobs
     for k in m.kparts
+        if self.kx_ok(k.fmt, m, ntok)
+            jobs.push(
+                self.kx_job(k, m, x, out, k.rows, ntok, m.rows, at, [0, 0, 0, 4 * cols * tok0])?,
+            )
+            at += k.rows
+            continue
         if k.fmt != 4 and k.fmt != 6
             mut j := self.dec.kqs[0].block_at(
                 k.fmt,
@@ -2282,6 +2288,56 @@ fn Prefiller.kprods(
         ))
         at += k.rows
     jobs
+
+## Whether a part in the GGUF format `fmt` of `m` by `ntok` tokens takes the MLX-shaped product (`quant.GemmX.fmt`, std.gpu.55): on
+## Metal as `mx_ok`, for the formats `quant.gemm_x_block` names; `AIL_GPU_GEMM_KQ=0` keeps `gemm_k_pipeline` and `block_at`.
+fn Prefiller.kx_ok(self, fmt int, m QMat, ntok int) bool
+    blk := quant.gemm_x_block(fmt)
+    if ntok <= 16 or blk == 0 or self.dec.dev.spirv() or not self.halfw()
+        return false
+    if (env.get("AIL_GPU_GEMM_KERNEL") else "") == "u4f" or (env.get("AIL_GPU_GEMM_KQ") else "") == "0"
+        return false
+    m.cols % blk == 0 and m.cols % self.kx_shape(fmt, m, ntok).bk == 0
+
+## The shape of the MLX-shaped product of a GGUF part: `mx_shape`'s, or 32 64 32 where a knob's has not 16 weights a thread.
+fn Prefiller.kx_shape(self, fmt int, m QMat, ntok int) quant.GemmX
+    mut g := self.mx_shape(m, ntok)
+    if g.bn * g.bk != 2048
+        g = quant.GemmX()
+    g.fmt = fmt
+    g
+
+## The MLX-shaped product of `rows` rows of the GGUF part `k` of `m` (std.gpu.55): row `r` of token `t` at `out[t * ostride + obase + r]`.
+fn Prefiller.kx_job(
+    mut self,
+    k KBuf,
+    m QMat,
+    x gpu.Buffer,
+    out gpu.Buffer,
+    rows int,
+    ntok int,
+    ostride int,
+    obase int,
+    offs List[int],
+) gpu.Job ! gpu.GpuError
+    g := self.kx_shape(k.fmt, m, ntok)
+    quant.gemm_x_job_k(
+        self.mx_pipe(g)?,
+        g,
+        k.w,
+        k.w,
+        x,
+        m.bias,
+        out,
+        out,
+        rows,
+        m.cols,
+        ntok,
+        m.has_bias,
+        ostride,
+        obase,
+        offs,
+    )
 
 ## The most tokens whose K-quant products are the decode step's, once a token (`kprods`): none by default (an RTX 3070 ran
 ## passes of 2 to 8 tokens in 334 to 411 ms with 4 or 8, against 151 to 170 ms with the tile of 8: a job a token and part,
@@ -2376,20 +2432,26 @@ fn Prefiller.mx_warm(mut self) ! gpu.GpuError
         if ntok <= 16
             continue
         plan := self.mx_plan(l, ntok)
-        if self.mx_ok(l.qkv, ntok)
-            _ := self.mx_pipe(self.mx_shape(l.qkv, ntok))?
-        if plan.0
-            _ := self.mx_pipe(mx_with(self.mx_shape(l.o, ntok), false, false, false, true))?
-        elif self.mx_ok(l.o, ntok)
-            _ := self.mx_pipe(self.mx_shape(l.o, ntok))?
-        if plan.1
-            _ := self.mx_pipe(mx_with(self.mx_shape(l.gu, ntok), false, true, plan.2, false))?
-        elif self.mx_ok(l.gu, ntok)
-            _ := self.mx_pipe(self.mx_shape(l.gu, ntok))?
-        if plan.3
-            _ := self.mx_pipe(mx_with(self.mx_shape(l.down, ntok), plan.2, false, false, true))?
-        elif self.mx_ok(l.down, ntok)
-            _ := self.mx_pipe(self.mx_shape(l.down, ntok))?
+        self.mx_warm_mat(l.qkv, ntok, false, false, false, false)?
+        self.mx_warm_mat(l.o, ntok, false, false, false, plan.0)?
+        self.mx_warm_mat(l.gu, ntok, false, plan.1, plan.2, false)?
+        self.mx_warm_mat(l.down, ntok, plan.2, false, false, plan.3)?
+
+## `mx_warm` for one matrix, with its epilogue's options (`mx_with`): a pipeline for each GGUF format of its parts.
+fn Prefiller.mx_warm_mat(
+    mut self,
+    m QMat,
+    ntok int,
+    xh bool,
+    glu bool,
+    oh bool,
+    res bool,
+) ! gpu.GpuError
+    for k in m.kparts
+        if self.kx_ok(k.fmt, m, ntok)
+            _ := self.mx_pipe(mx_with(self.kx_shape(k.fmt, m, ntok), xh, glu, oh, res))?
+    if m.kparts.is_empty() and self.mx_ok(m, ntok)
+        _ := self.mx_pipe(mx_with(self.mx_shape(m, ntok), xh, glu, oh, res))?
 
 ## `g` with the options of an epilogue (`xh`, `glu`, `oh`, `res`).
 fn mx_with(g quant.GemmX, xh bool, glu bool, oh bool, res bool) quant.GemmX
@@ -2415,16 +2477,25 @@ fn Prefiller.mx_kind(self, m QMat) str
     ""
 
 ## Whether `m` (by `ntok` tokens) takes `gemm_mx` with an epilogue (`mx_epi`): `mx_ok`, one buffer of MLX 4-bit weights
-## (no parts) and the float products, not the stream form.
-fn Prefiller.mx_epi_ok(self, m QMat, ntok int) bool
-    if not self.float_products() or m.kparts.len() > 0 or m.mparts.len() > 0
+## (no parts) and the float products, not the stream form; a GGUF matrix as `kx_ok`, of one part, or with `two` (a gated product)
+## also of two halves in one format.
+fn Prefiller.mx_epi_ok(self, m QMat, ntok int, two bool) bool
+    if not self.float_products() or m.mparts.len() > 0
         return false
+    if m.kparts.len() > 0
+        k := m.kparts[0]
+        if not self.kx_ok(k.fmt, m, ntok)
+            return false
+        if m.kparts.len() == 1
+            # the up product's half is bound at its offset, a multiple of 4 bytes on Metal
+            return not two or m.rows / 2 * kquant.row_bytes(k.fmt, m.cols) % 4 == 0
+        return two and m.kparts.len() == 2 and k.rows * 2 == m.rows and m.kparts[1].fmt == k.fmt
     not self.st_ok(m, ntok) and self.mx_ok(m, ntok)
 
 ## Whether the residual is added in the `gemm_mx` epilogue of `m` (std.gpu.55, `GemmX.res`: `Ops32.add`'s bits, one dispatch
 ## and one pass over the output fewer); `AIL_GPU_MX_RES=0` adds it in its own pass.
 fn Prefiller.mx_res_ok(self, m QMat, ntok int) bool
-    (env.get("AIL_GPU_MX_RES") else "") != "0" and self.mx_epi_ok(m, ntok)
+    (env.get("AIL_GPU_MX_RES") else "") != "0" and self.mx_epi_ok(m, ntok, false)
 
 ## Whether the gated feed-forward's SwiGLU is the epilogue of its `gemm_mx` product (std.gpu.55, `GemmX.glu`:
 ## `swiglu_tok_f32`'s bits; no SwiGLU pass, half the product's output written); `AIL_GPU_MX_GLU=0` keeps the pass.
@@ -2434,7 +2505,7 @@ fn Prefiller.mx_glu_ok(self, l TokenLayer, ntok int) bool
         and l.gated
         and c.act == 0
         and l.gu.rows == 2 * c.ffn
-        and self.mx_epi_ok(l.gu, ntok)
+        and self.mx_epi_ok(l.gu, ntok, true)
         and (self.mx_shape(l.gu, ntok).bn * self.mx_shape(l.gu, ntok).wm / 32) % 2 == 0
 
 ## The `gemm_mx` job of `m` by `ntok` tokens of `x` (token-major, `m.cols` numbers each; half precision with `xh`) into `out`
@@ -2453,9 +2524,29 @@ fn Prefiller.mx_epi(
     has_res bool,
 ) gpu.Job ! gpu.GpuError
     c := self.dec.cfg
+    rows := if glu then m.rows / 2 else m.rows
+    if m.kparts.len() > 0
+        k := m.kparts[0]
+        gk := mx_with(self.kx_shape(k.fmt, m, ntok), xh, glu, oh, has_res)
+        return quant.gemm_x_job_k(
+            self.mx_pipe(gk)?,
+            gk,
+            k.w,
+            m.kparts[m.kparts.len() - 1].w,
+            x,
+            m.bias,
+            out,
+            res,
+            rows,
+            m.cols,
+            ntok,
+            m.has_bias,
+            rows,
+            0,
+            if glu and m.kparts.len() == 1 then [0, rows * kquant.row_bytes(k.fmt, m.cols)] else [],
+        )
     g := mx_with(self.mx_shape(m, ntok), xh, glu, oh, has_res)
     p := self.mx_pipe(g)?
-    rows := if glu then m.rows / 2 else m.rows
     quant.gemm_x_job_ex(
         p,
         g,
@@ -2932,6 +3023,11 @@ fn Prefiller.head_jobs_f(mut self, ntok int) List[gpu.Job] ! gpu.GpuError
             assert(m.kparts.len() == 1, "std.gpu.55: a K-quant head of one part")
             k := m.kparts[0]
             rbytes := kquant.row_bytes(k.fmt, m.cols)
+            if self.kx_ok(k.fmt, m, ntok)
+                offs := [r0 * rbytes, 0, 0, 0, (if m.has_bias then 4 * r0 else 0)]
+                jobs.push(self.kx_job(k, m, self.h, self.hsb, rn, ntok, rn, 0, offs)?)
+                jobs.push(self.pf.argmax_part(self.hsb, self.cand, rn, r0, sl, ns, ntok))
+                continue
             if k.fmt != 4 and k.fmt != 6
                 mut j := d.kqs[0].block_at(
                     k.fmt,
