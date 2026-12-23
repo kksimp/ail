@@ -169,7 +169,8 @@ fn CborReader.string_bytes(mut self, major int, ai int) bytes ! CborError
         raw := self.data[self.pos..self.pos + n]
         self.pos += n
         return raw
-    mut acc := b""
+    # collected in a list: joining bytes chunk by chunk copies them all each time
+    mut acc := List[u8]()
     while true
         self.need(1)?
         ib := self.data.u8(self.pos)
@@ -179,8 +180,8 @@ fn CborReader.string_bytes(mut self, major int, ai int) bytes ! CborError
         if ib / 32 != major or ib % 32 == 31
             return self.fail(CborKind.Malformed, "bad chunk in an indefinite-length string")
         self.pos += 1
-        acc = acc.concat(self.string_bytes(major, ib % 32)?)
-    acc
+        acc.push_bytes(self.string_bytes(major, ib % 32)?)
+    bytes.from_list(acc)
 
 ## The text string at the cursor, which must be one (map keys).
 fn CborReader.key(mut self, depth int) str ! CborError
