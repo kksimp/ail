@@ -1,4 +1,4 @@
-# 1699. The std decoders bound what a hostile file can cost
+# 1706. The std decoders bound what a hostile file can cost
 
 - **Status:** Accepted
 - **Date:** 2026-12-22
