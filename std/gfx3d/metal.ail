@@ -173,9 +173,11 @@ SHADERS := """
                            constant Lamp* lamps [[buffer(1)]],
                            texture2d<float> bumps [[texture(2)]],
                            texture2d<float> rough [[texture(3)]],
+                           texture2d<float> glows [[texture(4)]],
                            sampler smooth [[sampler(0)]],
                            sampler smooth_bumps [[sampler(1)]],
-                           sampler smooth_rough [[sampler(2)]]) \{
+                           sampler smooth_rough [[sampler(2)]],
+                           sampler smooth_glows [[sampler(3)]]) \{
         float4 sampled = picture.sample(smooth, in.uv);
         float3 n = normalize(in.n);
         float cut = in.mat.w;
@@ -250,9 +252,11 @@ SHADERS := """
             }
         }
         float3 base = in.color.rgb * sampled.rgb * in.tint;
+        float3 given = glows.sample(smooth_glows, in.uv).rgb;
+        if ((maps & 4) == 0) given = float3(0.0);
         // After every sample: a discarded pixel takes no part in derivatives.
         if (sampled.a < cut) discard_fragment();
-        float3 done = saturate(base * (lit + added) + mirrored);
+        float3 done = saturate(base * (lit + added) + mirrored + given);
         if (f.flags.y > 0.5) done = done.bgr;
         return float4(done, f.flags.w);
     }
@@ -1160,6 +1164,7 @@ fn Metal.run(
             self.bind_texture(enc, item.texture, 1)
             self.bind_texture(enc, item.normals, 2)
             self.bind_texture(enc, item.roughness, 3)
+            self.bind_texture(enc, item.emissive, 4)
             put_floats(f, frame_values(scene, lm, swap, item.alpha.min(1.0)))
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.positions, 0, 0)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.normals, 0, 1)

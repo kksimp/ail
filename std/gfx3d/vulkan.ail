@@ -324,6 +324,8 @@ pub struct Vulkan
     physical int
     name str
     cpu bool
+    ## Whether the device binds the five sets that emissive maps need.
+    glows bool
     command int
     render_pass int
     layout int
@@ -716,6 +718,7 @@ fn make_pipeline(
     shadows bool,
     lit bool = false,
     bends bool = false,
+    glows bool = false,
 ) int ! VulkanError
     clear := kind == Kind.Clear
     depth_only := kind == Kind.Map or kind == Kind.CutMap
@@ -723,7 +726,7 @@ fn make_pipeline(
     mut fs_words := if shadows then spirv.shadow_fragment_words() else spirv.fragment_words()
     if lit
         vs_words = spirv.lit_vertex_words(bends: bends)
-        fs_words = spirv.lit_fragment_words()
+        fs_words = spirv.lit_fragment_words(glows: glows)
     if kind == Kind.CutMap
         fs_words = spirv.cut_fragment_words()
     vs := shader(device, vs_words)?
@@ -1109,6 +1112,7 @@ pub fn open() Vulkan ! VulkanError
         physical: physical,
         name: name,
         cpu: kind == 4,
+        glows: binds_five(physical),
         command: command,
         render_pass: render_pass,
         layout: layout,
@@ -1136,6 +1140,16 @@ pub fn open() Vulkan ! VulkanError
         triangles: 0,
         timings: none,
     )
+
+## Whether `physical` binds at least five descriptor sets at once:
+## VkPhysicalDeviceLimits.maxBoundDescriptorSets, of which four are sure.
+fn binds_five(physical int) bool
+    props := rec(1040)
+    unsafe
+        vkGetPhysicalDeviceProperties(physical, props)
+    sets := read_u32(props, 360)
+    release(props)
+    sets >= 5
 
 ## An image, its memory and its view. `aspect` is 1 for color, 2 for depth.
 fn Vulkan.image(
@@ -1655,14 +1669,16 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     push_range := rec(12)
     u32_at(push_range, 0, 0x11)
     u32_at(push_range, 8, 128)
-    # The color picture, the frame's buffers, then the normal and roughness maps.
-    sets_of := rec(32)
+    # The color picture, the frame's buffers, then the normal, roughness and
+    # emissive maps; a device that binds only four sets has no emissive maps.
+    sets_of := rec(40)
     i64_at(sets_of, 0, self.texture_layout)
     i64_at(sets_of, 8, set_layout)
     i64_at(sets_of, 16, self.texture_layout)
     i64_at(sets_of, 24, self.texture_layout)
+    i64_at(sets_of, 32, self.texture_layout)
     pipeline_layout := info(30, 48)
-    u32_at(pipeline_layout, 20, 4)
+    u32_at(pipeline_layout, 20, if self.glows then 5 else 4)
     i64_at(pipeline_layout, 24, sets_of)
     u32_at(pipeline_layout, 32, 1)
     i64_at(pipeline_layout, 40, push_range)
@@ -1694,6 +1710,7 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
             Kind.Solid,
             true,
             lit: true,
+            glows: self.glows,
         )?,
         lit_clear_pipeline: make_pipeline(
             self.device,
@@ -1702,21 +1719,46 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
             Kind.Clear,
             true,
             lit: true,
+            glows: self.glows,
         )?,
         lamps: lamps,
-        bent: bent_pipelines(self.device, layout, self.render_pass, pass)?,
+        bent: bent_pipelines(self.device, layout, self.render_pass, pass, self.glows)?,
     )
 
 ## For meshes that bend: the shadow map's solid and cut-out pipelines, then
 ## with shadows the solid and see-through ones, then with lamps the same two.
-fn bent_pipelines(device int, layout int, render_pass int, pass int) List[int] ! VulkanError
+fn bent_pipelines(
+    device int,
+    layout int,
+    render_pass int,
+    pass int,
+    glows bool,
+) List[int] ! VulkanError
     [
         make_pipeline(device, layout, pass, Kind.Map, false, bends: true)?,
         make_pipeline(device, layout, pass, Kind.CutMap, false, bends: true)?,
         make_pipeline(device, layout, render_pass, Kind.Solid, true, bends: true)?,
         make_pipeline(device, layout, render_pass, Kind.Clear, true, bends: true)?,
-        make_pipeline(device, layout, render_pass, Kind.Solid, true, lit: true, bends: true)?,
-        make_pipeline(device, layout, render_pass, Kind.Clear, true, lit: true, bends: true)?,
+        make_pipeline(
+            device,
+            layout,
+            render_pass,
+            Kind.Solid,
+            true,
+            lit: true,
+            bends: true,
+            glows: glows,
+        )?,
+        make_pipeline(
+            device,
+            layout,
+            render_pass,
+            Kind.Clear,
+            true,
+            lit: true,
+            bends: true,
+            glows: glows,
+        )?,
     ]
 
 ## The frame block of lamps: the eye, the flags and 32 point lights.
@@ -1921,7 +1963,7 @@ fn Vulkan.record(
         vkCmdBindPipeline(cb, 0, solid)
         if _ := shade
             vkCmdBindDescriptorSets(cb, 0, layout, 1, 1, sets, 0, 0)
-        mut bound := [-1, -1, -1]
+        mut bound := [-1, -1, -1, -1]
         vkCmdSetViewport(cb, 0, 1, viewport)
         vkCmdSetScissor(cb, 0, 1, scissor)
         vkCmdPushConstants(cb, layout, 0x11, 0, 128, push)
@@ -1949,9 +1991,9 @@ fn Vulkan.record(
                 current = chosen
                 vkCmdBindPipeline(cb, 0, current)
             # Set 0 the color picture; with lamps, 2 and 3 the maps.
-            handles := [item.texture, item.normals, item.roughness]
-            for slot, at in [0, 2, 3].enumerate()
-                if slot > 0 and not lamps
+            handles := [item.texture, item.normals, item.roughness, item.emissive]
+            for slot, at in [0, 2, 3, 4].enumerate()
+                if slot > 0 and (not lamps or (at == 4 and not self.glows))
                     continue
                 mut wanted := 0
                 if t := handles[slot]

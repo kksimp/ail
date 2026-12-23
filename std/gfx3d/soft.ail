@@ -471,7 +471,7 @@ fn fill_triangle(
             if light.points.len() > 0 or item.shine > 0.0
                 sum := a.p.times(pa).plus(b.p.times(pb)).plus(c.p.times(pc))
                 at_world = sum.times(1.0 / (pa + pb + pc))
-            r, g, bl := shade(
+            mut r, mut g, mut bl := shade(
                 light,
                 item,
                 normal,
@@ -483,6 +483,11 @@ fn fill_triangle(
                 shine,
                 gloss,
             )
+            if picture := maps.emissive
+                own_light := textured(picture, a, b, c, area, cx, cy)
+                r = byte_of(r.to_float() / 255.0 + own_light.x)
+                g = byte_of(g.to_float() / 255.0 + own_light.y)
+                bl = byte_of(bl.to_float() / 255.0 + own_light.z)
             if item.alpha >= 1.0
                 depth[at] = z
                 px[at * 4] = r
@@ -599,10 +604,18 @@ fn holes(
 struct Maps
     normals gfx3d.Texture?
     roughness gfx3d.Texture?
+    emissive gfx3d.Texture?
     across gfx3d.Vec3
     down gfx3d.Vec3
 
-fn surface(normals gfx3d.Texture?, roughness gfx3d.Texture?, a Corner, b Corner, c Corner) Maps
+fn surface(
+    normals gfx3d.Texture?,
+    roughness gfx3d.Texture?,
+    emissive gfx3d.Texture?,
+    a Corner,
+    b Corner,
+    c Corner,
+) Maps
     ab := b.p.minus(a.p)
     ac := c.p.minus(a.p)
     du := b.u - a.u
@@ -614,6 +627,7 @@ fn surface(normals gfx3d.Texture?, roughness gfx3d.Texture?, a Corner, b Corner,
     Maps(
         normals: normals,
         roughness: roughness,
+        emissive: emissive,
         across: ab.times(ev).minus(ac.times(dv)).times(sign),
         down: ac.times(du).minus(ab.times(eu)).times(sign),
     )
@@ -687,7 +701,14 @@ pub fn draw(
                 corner(mvp, nm, lmm, model, mesh, mesh.indices[t * 3 + 2]),
             ]
             poly := clip_near(tri)
-            maps := surface(normals, roughness, tri[0], tri[1], tri[2])
+            maps := surface(
+                normals,
+                roughness,
+                picture_of(textures, item.emissive),
+                tri[0],
+                tri[1],
+                tri[2],
+            )
             for k in 2..poly.len()
                 fill_triangle(
                     mut px,

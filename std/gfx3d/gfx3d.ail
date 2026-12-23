@@ -313,6 +313,9 @@ pub struct Instance
     ## map (std.gfx3d.24), laid out by the same `Mesh.uvs` as `texture`.
     pub normals int? = none
     pub roughness int? = none
+    ## The handle of a texture whose colors the surface gives off itself, added
+    ## whatever the light does, as lit windows at night (std.gfx3d.33).
+    pub emissive int? = none
     ## Above 0, the pixels whose texture alpha is below it are not drawn, nor
     ## cast a shadow, and the surface is lit from both sides (std.gfx3d.25).
     pub cutoff float = 0.0
@@ -468,13 +471,13 @@ pub fn scene(cam Camera, items List[Instance], background int) Scene
     Scene(camera: cam, items: items, light: default_light(), background: background)
 
 ## Whether drawing the scene needs where each pixel is in the world: it has
-## point lights, a shiny item, or a normal or roughness map (std.gfx3d.21 to .24).
+## point lights, a shiny item, or a normal, roughness or emissive map (std.gfx3d.21 to .24 and .33).
 pub fn Scene.needs_lamps(self) bool
     self.light.points.len() > 0 or self.items.any(|i| i.shine > 0.0 or i.mapped() or i.cutoff > 0.0)
 
-## Whether the item names a normal or a roughness map.
+## Whether the item names a normal, roughness or emissive map.
 pub fn Instance.mapped(self) bool
-    self.normals != none or self.roughness != none
+    self.normals != none or self.roughness != none or self.emissive != none
 
 ## The direction towards the camera from `p`.
 pub fn Camera.towards(self, p Vec3) Vec3
@@ -521,8 +524,8 @@ pub struct Batch
 ## without.
 pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
     mut out := List[Batch]()
-    mut opaque := Map[int, int]()
-    mut last := -1
+    mut opaque := Map[(int, int), int]()
+    mut last := (-1, -1)
     mut last_alpha := 0.0
     for n in order
         item := self.items[n]
@@ -534,16 +537,17 @@ pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
             + ((item.roughness else -1) + 1) * 0x10
             + (if item.cutoff > 0.0 then 1 else 0)
             + (if bends then 2 else 0)
+        both := (key, item.emissive else -1)
         if item.alpha >= 1.0
-            if at := opaque.get(key)
+            if at := opaque.get(both)
                 out[at].items.push(n)
             else
-                opaque[key] = out.len()
+                opaque[both] = out.len()
                 out.push(Batch(item: n, items: [n], bends: bends))
-        elif key == last and item.alpha == last_alpha
+        elif both == last and item.alpha == last_alpha
             out[out.len() - 1].items.push(n)
         else
-            last = key
+            last = both
             last_alpha = item.alpha
             out.push(Batch(item: n, items: [n], bends: bends))
     out
@@ -554,7 +558,7 @@ pub INSTANCE_BYTES := 160
 ## Appends item `n`'s record for a GPU, `INSTANCE_BYTES` of 32-bit floats: the
 ## model matrix; the normal matrix's three columns, each with a part of the
 ## light's direction times its strength; the color with ambient plus glow; and
-## shine, gloss, 1 for a normal map plus 2 for a roughness map, and the cut-off;
+## shine, gloss, 1 for a normal map plus 2 for a roughness map plus 4 for an emissive one, and the cut-off;
 ## and where its joints start, the colors of the lights and its glow.
 pub fn Scene.put_instance(self, n int, mut out List[u8], bones int = 0)
     item := self.items[n]
@@ -573,7 +577,7 @@ pub fn Scene.put_instance(self, n int, mut out List[u8], bones int = 0)
     out.push_f32_le(self.light.ambient + item.glow)
     out.push_f32_le(item.shine.max(0.0))
     out.push_f32_le(item.gloss)
-    out.push_f32_le((if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0))
+    out.push_f32_le((if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0) + (if item.emissive != none then 4.0 else 0.0))
     out.push_f32_le(item.cutoff.max(0.0))
     # Where the item's joint matrices start, for a mesh that bends; the colors
     # of the two lights, 24 bits each, which a float holds exactly; and the glow,

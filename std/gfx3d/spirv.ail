@@ -380,10 +380,10 @@ pub fn shadow_fragment_words() List[int]
 ## The fragment shader of a frame with lamps: the shadowed one, shadows applied
 ## only when the frame's block says so, plus each point light of the block at
 ## set 1, binding 3 and the highlights of a shiny surface.
-pub fn lit_fragment_words() List[int]
-    mesh_fragment(true, true)
+pub fn lit_fragment_words(glows bool = true) List[int]
+    mesh_fragment(true, true, glows: glows)
 
-fn mesh_fragment(shadows bool, lit bool) List[int]
+fn mesh_fragment(shadows bool, lit bool, glows bool = false) List[int]
     mut m := Module(words: [], next: 1)
     entry := m.id()
     in_n := m.id()
@@ -425,6 +425,7 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
     lamps := lamp_ids(mut m)
     bumps := m.id()
     rough := m.id()
+    given_off := m.id()
     in_front := m.id()
     in_color := m.id()
     in_dir := m.id()
@@ -471,6 +472,10 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
         m.op(71, [bumps, 33, 0])
         m.op(71, [rough, 34, 3])
         m.op(71, [rough, 33, 0])
+    if glows
+        # The emissive map: binding 0 of set 4.
+        m.op(71, [given_off, 34, 4])
+        m.op(71, [given_off, 33, 0])
         # BuiltIn FrontFacing is 17.
         m.op(71, [in_front, 11, 17])
     decorate_block(mut m, b)
@@ -493,6 +498,9 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
     if lit
         m.op(59, [sampled_ptr, bumps, 0])
         m.op(59, [sampled_ptr, rough, 0])
+    if glows
+        m.op(59, [sampled_ptr, given_off, 0])
+    if lit
         front_ptr := m.id()
         m.op(32, [front_ptr, 1, d.bool_t])
         m.op(59, [front_ptr, in_front, 1])
@@ -595,6 +603,14 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
             gloss,
             sun,
         )
+    if glows
+        # The emissive map's colors, added when the item names one.
+        uv2 := emit(mut m, 61, v2, [in_uv])
+        own_light := emit(mut m, 87, b.v4, [emit(mut m, 61, sampled_t, [given_off]), uv2])
+        named := has_map(mut m, b, d, lamps, mat, 4)
+        k := emit(mut m, 169, b.float_t, [named, b.one, b.zero])
+        rgb_given := emit(mut m, 79, b.v3, [own_light, own_light, 0, 1, 2])
+        shaded = emit(mut m, 129, b.v3, [shaded, emit(mut m, 142, b.v3, [rgb_given, k])])
     r := emit(mut m, 81, b.float_t, [shaded, 0])
     g := emit(mut m, 81, b.float_t, [shaded, 1])
     bl := emit(mut m, 81, b.float_t, [shaded, 2])
@@ -618,13 +634,14 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
     finish(m)
 
 ## Whether bit `bit` of `mat.z`, a whole number, says the item names that map:
-## 1 a normal map, 2 a roughness map. OpConvertFToS 110, OpBitwiseAnd 199,
+## 1 a normal map, 2 a roughness map, 4 an emissive one. OpConvertFToS 110, OpBitwiseAnd 199,
 ## OpINotEqual 171.
 fn has_map(mut m Module, b Base, d Depth, l Lamps, mat int, bit int) int
     # The number is interpolated, so it may fall just short: round it.
     near := emit(mut m, 129, b.float_t, [emit(mut m, 81, b.float_t, [mat, 2]), b.one])
     flags := emit(mut m, 110, b.int_t, [emit(mut m, 131, b.float_t, [near, l.half])])
-    one_bit := emit(mut m, 199, b.int_t, [flags, if bit == 1 then b.c1 else b.c2])
+    mask := if bit == 1 then b.c1 elif bit == 2 then b.c2 else b.c4
+    one_bit := emit(mut m, 199, b.int_t, [flags, mask])
     emit(mut m, 171, d.bool_t, [one_bit, b.c0])
 
 ## The shadow map's fragment shader for cut-outs: the pixel is left out when the

@@ -236,6 +236,12 @@ a surface: its color times (`ambient` times the ambient color, plus `glow`,
 plus the sun's share times the sun color). The sun's highlight has the sun
 color. `glow` and the point lights are not changed by either.
 
+**std.gfx3d.33** — `Instance.emissive` names a texture, laid out by the mesh's
+`uvs`, whose colors the surface gives off: they are added to what the lights and
+`glow` make of it, neither tinted by the instance's color nor darkened by a
+shadow. A Vulkan device that binds only four descriptor sets at once draws
+without them.
+
 **std.gfx3d.29** — `renderer.timings()` is what the last frame drawn or
 presented cost, or `none` before the first: `gpu_ms`, the passes `shadows_ms`,
 `opaque_ms` and `see_through_ms`, `copy_ms` (getting the picture to the window
@@ -455,6 +461,15 @@ fn main()
     light.sun_color = 0xffe0b0
     light.ambient_color = 0x8090c0
     print(light.sun_color > light.ambient_color)
+```
+
+```ail rules=std.gfx3d.33
+use std.gfx3d
+
+fn main()
+    mut house := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x605040)
+    house.emissive = 3
+    print(house.mapped())
 ```
 
 ```ail rules=std.gfx3d.21,std.gfx3d.22

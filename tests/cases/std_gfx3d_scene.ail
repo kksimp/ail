@@ -86,6 +86,7 @@ fn main() ! render.RenderError
     reach(mut r)?
     tinted(mut r)?
     hued(mut r)?
+    lit_windows(mut r)?
 
 ## A bar stood up by pitch and roll, a camera that circles it, and a mesh
 ## replaced and removed (std.gfx3d.19, .20).
@@ -423,6 +424,26 @@ fn hued(mut r render.Renderer) ! render.RenderError
             64,
         )?
         print(at_pixel(img, 32, 32))
+
+## A window drawn by an emissive map: its colors are added whatever the light
+## does, so they are the same by day and in the dark (std.gfx3d.33).
+fn lit_windows(mut r render.Renderer) ! render.RenderError
+    mesh := r.add_mesh(gfx3d.box(2.0, 2.0, 0.1))
+    pane := image.solid(4, 4, 0x806000ff) else err
+        return render.RenderError(why: err.why)
+    panes := r.add_texture(pane)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    for strength in [0.5, 0.0]
+        light := gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: strength, diffuse: 0.0)
+        mut item := gfx3d.Instance(mesh: mesh, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x404040)
+        item.emissive = panes
+        img := r.render(
+            gfx3d.Scene(camera: cam, items: [item], light: light, background: 0),
+            64,
+            64,
+        )?
+        print(at_pixel(img, 32, 32))
+    r.remove_texture(panes)?
 
 ## The floor under a floating box is lit by the ambient light alone when the
 ## light casts shadows (std.gfx3d.14).
