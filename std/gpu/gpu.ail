@@ -1025,15 +1025,20 @@ fn page_sum(data bytes, off int, n int) int
         s += data[off + i * AHEAD_PAGE].to_int()
     s
 
+## Longer than this for the last `AHEAD_PART` bytes, and the file is still on a slow disk.
+AHEAD_SLOW_NS := 4000000
+
 ## Reads the `n` bytes of `data` from `off` on every core, a byte a page. The first read of a mapped file's page is a
-## fault, and one core takes them slower than the bus to a card moves the bytes.
+## fault, and one core takes them slower than the bus to a card moves the bytes. Bytes that a slow disk has yet to give
+## are left to the copy, which reads them in order: many cores at once would have the disk seek between them.
 fn read_ahead(data bytes, off int, n int) int
     parts := (n + AHEAD_PART - 1) / AHEAD_PART
-    sums := [
-        page_sum(data, off + i * AHEAD_PART, (n - i * AHEAD_PART).min(AHEAD_PART)) par
-        for i in 0..parts
-    ]
-    sums[0]
+    t0 := time.mono_ns()
+    last := page_sum(data, off + (parts - 1) * AHEAD_PART, n - (parts - 1) * AHEAD_PART)
+    if time.mono_ns() - t0 > AHEAD_SLOW_NS
+        return last
+    sums := [page_sum(data, off + i * AHEAD_PART, AHEAD_PART) par for i in 0..parts - 1]
+    last + sums.sum()
 
 ## Copies the `n` bytes of `data` from `off` into the buffer at byte `at`, with one `memmove` (std.gpu.54): the parts of
 ## a stacked matrix from the ranges of a mapped file. A large copy to a card reads the bytes ahead on every core.

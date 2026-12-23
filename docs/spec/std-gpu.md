@@ -811,7 +811,7 @@ fn main() ! gpu.GpuError
 
 **std.gpu.54** — *(experimental)* Weights from a mapped file with no `bytes` copies. `dev.upload(data)` copies `data` into
 the new buffer with one `memmove`; a copy of more than 64 MB to a card's own memory reads each part's pages on every core
-first, so a mapped file's page faults do not hold up the bus (`AIL_GPU_AHEAD=0` leaves that out). `dev.upload_range(data, off, n)` is a buffer holding the `n` bytes of `data` from `off`,
+first, so a mapped file's page faults do not hold up the bus (not a part a slow disk has yet to give: that is read in order; `AIL_GPU_AHEAD=0` leaves it all out). `dev.upload_range(data, off, n)` is a buffer holding the `n` bytes of `data` from `off`,
 copied the same way, and `buf.put_range(at, data, off, n)` copies them into `buf` at byte `at`; a range outside `data` or a
 copy past the end of `buf` traps. `dev.map_range(view, off, n)` is a buffer over the same bytes: where `view` is a whole
 `fs.map` or `fs.map_shared` view (std.fs.36, std.fs.56), the device is Metal and `off` is a multiple of 16, it is the
