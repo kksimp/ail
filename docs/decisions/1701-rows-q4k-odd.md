@@ -1,4 +1,4 @@
-# 1705. `ys.rows_q4_k_odd`: Q4_K rows of odd weights, the minimum exactly 7.5 times the scale
+# 1701. `ys.rows_q4_k_odd`: Q4_K rows of odd weights, the minimum exactly 7.5 times the scale
 
 - **Status:** Accepted (experimental in 0.3)
 - **Date:** 2026-12-23

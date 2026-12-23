@@ -2083,7 +2083,7 @@ order and precision. `sumi = sum(scale * dot)` and `summs = sum(min * xsum)` are
 from 0.0 and adds its super-blocks in order as `acc = acc + (d * sx) * (sumi - 7.5 * summs)`, the difference exact. With equal
 scale and minimum fields a weight is `d / 2 * scale * (2 * q - 15)`, an odd number from -15 to 15 times a scale (what GGUF
 IQ3_S stores), and the results are those of `rows_q6_k_sb` for the same weights. They are the same bits on every target, and a
-token gives the same float alone or in lanes. The traps are those of `rows_q6_k_sb`. *(ADR 1705)*
+token gives the same float alone or in lanes. The traps are those of `rows_q6_k_sb`. *(ADR 1701)*
 
 ```ail rules=type.bytes.104
 fn main()
