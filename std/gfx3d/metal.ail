@@ -615,7 +615,7 @@ SHADERS := """
     struct Glow \{ float4 how; float4 small; float4 weights[4]; };
     // What the 8 by 8 pixels a small texel covers have above the threshold.
     fragment float4 glow_bright_f(float4 pos [[position]], constant Glow& g [[buffer(0)]],
-                                  texture2d_ms<float> frame [[texture(0)]]) \{
+                                  texture2d<float> frame [[texture(0)]]) \{
         int last_x = int(g.how.z) - 1;
         int last_y = int(g.how.w) - 1;
         int left = int(pos.x) * 8;
@@ -624,7 +624,7 @@ SHADERS := """
         for (int j = 0; j < 8; j++) \{
             for (int i = 0; i < 8; i++) \{
                 uint2 at = uint2(clamp(left + i, 0, last_x), clamp(top + j, 0, last_y));
-                float4 p = (frame.read(at, 0) + frame.read(at, 1) + frame.read(at, 2) + frame.read(at, 3)) * 0.25;
+                float4 p = frame.read(at);
                 float most = max(max(p.x, p.y), p.z);
                 float keep = max(most - g.how.x, 0.0) / (1.0 - g.how.x) / max(most, 0.0001);
                 sum += p.xyz * keep;
@@ -1273,7 +1273,8 @@ pub fn Metal.shared(mut self, w int, h int) Shared ! MetalError
         h,
         0,
     )
-    msg1(desc, "setUsage:", 4)
+    # Drawn into (4) and read by bloom (1, std.gfx3d.46).
+    msg1(desc, "setUsage:", 5)
     target := msg3(self.device, "newTextureWithDescriptor:iosurface:plane:", desc, surface, 0)
     if target == 0
         return MetalError(why: "std.gfx3d.9: cannot draw into a shared surface")
@@ -1371,7 +1372,8 @@ fn Metal.resize(mut self, w int, h int) ! MetalError
     self.shares = 0
     self.air = 0
     self.glows = []
-    self.resolved = texture(self.device, PIXEL_FORMAT, w, h, 1)
+    # Read by bloom (std.gfx3d.46).
+    self.resolved = texture(self.device, PIXEL_FORMAT, w, h, 1, read: true)
     self.w = w
     self.h = h
     if self.resolved == 0
@@ -1379,8 +1381,8 @@ fn Metal.resize(mut self, w int, h int) ! MetalError
         return MetalError(why: "std.gfx3d.8: cannot make a {w}x{h} frame")
 
 ## The frame's 4-sample color and depth, made when first asked for. One that a
-## later pass reads or takes up again (`keep_color` for bloom, both for ambient
-## occlusion and shafts of light) is in memory. One that no pass does lives in
+## later pass reads or takes up again (`keep_color`, `keep_depth`: both for
+## ambient occlusion and shafts of light) is in memory. One that no pass does lives in
 ## the tiles alone on a GPU that draws in tiles, which saves its memory, 32 MB
 ## each at 1920 by 1080, and can never be written out by mistake.
 fn Metal.frame_pair(mut self, keep_color bool, keep_depth bool)(int, int) ! MetalError
@@ -2200,8 +2202,8 @@ fn Metal.start_main(self, enc int, scene gfx3d.Scene)
 
 ## The frame's main pass again after ambient occlusion and the shafts of
 ## light, which read the frame's block at `frame`: the color and depth
-## are taken up as they were left, and the color is resolved at the end, or
-## kept for bloom when `resolve` is 0.
+## are taken up as they were left, and the color is resolved into `resolve` at
+## the end.
 fn Metal.resume_main(
     self,
     command int,
@@ -2218,9 +2220,8 @@ fn Metal.resume_main(
         self.encode_air(command, shafts, frame, swap)
     first := msg1(msg0(pass_desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
     msg1(first, "setLoadAction:", 1)
-    if resolve != 0
-        msg1(first, "setResolveTexture:", resolve)
-        msg1(first, "setStoreAction:", 2)
+    msg1(first, "setResolveTexture:", resolve)
+    msg1(first, "setStoreAction:", 2)
     zs := msg0(pass_desc, "depthAttachment")
     msg1(zs, "setLoadAction:", 1)
     msg1(zs, "setStoreAction:", 0)
@@ -2242,7 +2243,7 @@ fn Metal.hold_glow(mut self) ! MetalError
         self.glow_psos = [
             flat_pipeline(self.device, self.library, "glow_bright_f", 115, 1, 0)?,
             flat_pipeline(self.device, self.library, "glow_blur_f", 115, 1, 0)?,
-            flat_pipeline(self.device, self.library, "glow_add_f", PIXEL_FORMAT, 4, 2)?,
+            flat_pipeline(self.device, self.library, "glow_add_f", PIXEL_FORMAT, 1, 2)?,
         ]
     if self.glows.len() == 0
         qw := (self.w + gfx3d.BLOOM_SHRINK - 1) / gfx3d.BLOOM_SHRINK
@@ -2256,15 +2257,17 @@ fn Metal.hold_glow(mut self) ! MetalError
 ## Adds the glow of what is bright in the frame drawn so far (std.gfx3d.46),
 ## after its last encoder: what is bright into the first small picture, blurred
 ## along x into the second and along y back into the first, then added to the
-## frame, which is resolved into `resolve`.
+## frame. It reads and adds to `resolve`, the frame at one sample a pixel, so
+## that a frame with bloom keeps none of its 4 samples in memory: the glow is a
+## mean over 8 by 8 pixels and wants no more than each pixel's own mean.
 fn Metal.encode_glow(self, command int, block List[float], resolve int)
     unsafe
         held := mem.alloc(block.len() * 4, 0.to_u8())
         for i, pso, target, from in [
-            (0, self.glow_psos[0], self.glows[0], self.color),
+            (0, self.glow_psos[0], self.glows[0], resolve),
             (1, self.glow_psos[1], self.glows[1], self.glows[0]),
             (2, self.glow_psos[1], self.glows[0], self.glows[1]),
-            (3, self.glow_psos[2], self.color, self.glows[0]),
+            (3, self.glow_psos[2], resolve, self.glows[0]),
         ]
             mut values := block
             values[6] = if i == 1 then 1.0 else 0.0
@@ -2273,15 +2276,10 @@ fn Metal.encode_glow(self, command int, block List[float], resolve int)
             desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
             first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
             msg1(first, "setTexture:", target)
-            if i == 3
-                # The frame's own color is taken up again (MTLLoadActionLoad is
-                # 1) and resolved (MTLStoreActionMultisampleResolve is 2).
-                msg1(first, "setLoadAction:", 1)
-                msg1(first, "setResolveTexture:", resolve)
-                msg1(first, "setStoreAction:", 2)
-            else
-                msg1(first, "setLoadAction:", 0)
-                msg1(first, "setStoreAction:", 1)
+            # The frame is taken up again (MTLLoadActionLoad is 1); all are
+            # kept (MTLStoreActionStore is 1).
+            msg1(first, "setLoadAction:", if i == 3 then 1 else 0)
+            msg1(first, "setStoreAction:", 1)
             enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
             msg1(enc, "setRenderPipelineState:", pso)
             msg2(enc, "setFragmentTexture:atIndex:", from, 0)
@@ -2368,11 +2366,9 @@ fn Metal.run(
     # are kept (MTLStoreActionStore is 1) for the passes between.
     aired := scene.shaft_pass(w, h) != none
     mut owed := scene.occlusion_block(w, h) != none or aired
-    # With bloom (std.gfx3d.46) the frame's last encoder keeps the color too,
-    # and the glow's last pass resolves it.
+    # Bloom (std.gfx3d.46) works on the resolved frame.
     glow := scene.bloom_block(w, h)
-    last_resolve := if glow != none then 0 else resolve
-    frame_color, frame_depth := self.frame_pair(owed or glow != none, owed)?
+    frame_color, frame_depth := self.frame_pair(owed, owed)?
     msg1(first, "setTexture:", frame_color)
     msg1(zs, "setTexture:", frame_depth)
     if glow != none
@@ -2383,8 +2379,6 @@ fn Metal.run(
         self.hold_creases()?
         msg1(first, "setStoreAction:", 1)
         msg1(zs, "setStoreAction:", 1)
-    elif glow != none
-        msg1(first, "setStoreAction:", 1)
     else
         msg1(first, "setResolveTexture:", resolve)
         # MTLStoreActionMultisampleResolve is 2; the background triangle covers every sample.
@@ -2461,7 +2455,7 @@ fn Metal.run(
                     owed = false
                     msg0(enc, "endEncoding")
                     put_floats(f, frame_values(scene, lm, swap, 1.0, slots, last: last_copy))
-                    enc = self.resume_main(command, pass_desc, last_resolve, scene, ptr, swap)
+                    enc = self.resume_main(command, pass_desc, resolve, scene, ptr, swap)
                     current = 0
                     written = -1.0
                     bound = unbound()
@@ -2524,7 +2518,7 @@ fn Metal.run(
         if owed
             msg0(enc, "endEncoding")
             put_floats(f, frame_values(scene, lm, swap, 1.0, slots, last: last_copy))
-            enc = self.resume_main(command, pass_desc, last_resolve, scene, ptr, swap)
+            enc = self.resume_main(command, pass_desc, resolve, scene, ptr, swap)
         if groups.len() > 0
             right, up := scene.camera.axes()
             facing := mem.alloc(32, 0.to_u8())
