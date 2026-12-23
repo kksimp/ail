@@ -54,6 +54,8 @@ struct Facts
 struct ElemRef
     list int
     index int
+    ## The element's object when assigning the variable copies into it, else -1.
+    obj int
     pos ast.Pos
 
 fn new_facts() Facts
@@ -81,12 +83,16 @@ fn Lower.note_mut_param(mut self, p ast.Param, key str, v int)
 
 ## The value to bind to `key` after `key = v` of type `ty`.
 fn Lower.assign_param(mut self, key str, ty Ty, v int, pos ast.Pos) int
+    mut p := -1
     if r := facts.elem_ref.get("{fname}|{key}")
-        mut set := inst(-1, "set", [r.list, r.index, slot_val(v, ty)])
-        set.site = bounds_site(r.pos)
-        emit_void(set)
-        return v
-    p := facts.mut_ptr.get("{fname}|{key}") else return v
+        if r.obj < 0
+            mut set := inst(-1, "set", [r.list, r.index, slot_val(v, ty)])
+            set.site = bounds_site(r.pos)
+            emit_void(set)
+            return v
+        p = r.obj
+    else
+        p = facts.mut_ptr.get("{fname}|{key}") else return v
     if p == v
         return v
     if xs := tuple_elems(ty)

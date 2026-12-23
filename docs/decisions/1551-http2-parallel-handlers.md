@@ -105,6 +105,26 @@ writes of up to 16 KiB, and `request_of` builds one map unless a header repeats.
 Rejected: tasks kept for the next streams: a handler may wait for long, so a stream must never wait for a free task,
 and idle ones would hold their stacks.
 
+## Amendment 2026-12-23: responses share writes, and a whole response is one call
+
+With many requests open, the connection's task ran as soon as one handler had answered, so nearly every response still
+left in a write of its own (0.9 `sendto` a request). It now counts the handlers it has spawned that have not begun.
+When there are two or more it waits, for at most 1 ms and once per write, until half of them have begun. A lone request
+never waits. The number of calls taken before a write (`PAR_BATCH`) is 256.
+
+A short response was four messages to the connection's task (`respond`, `write`, `finish`, the handler's end) and two
+maps. `Stream.reply(status, fields, data)` sends it in one, and `ServeOpts.fields_only` leaves out the `headers` and
+`query` maps for a handler that reads `fields`. `respond_fields` and `reply` take a list because a `Map` can't hold two
+`set-cookie` fields, which every proxy needs to pass on; Allium answered `500` to such a response over HTTP/2.
+
+Allium's HTTP/2 bench row (1 KB file, 2 cloud cores, two alternating runs): about 47,500 requests/s before, 54,000 with
+the shared writes, 80,000 with `reply` and `fields_only`; server CPU per request 40, 34 and 24 µs.
+
+Rejected: waiting for every fresh handler (a client with 20 streams open on one connection waited up to 80% longer for
+its first answers), and for a fixed count of them (8, 16, 32: less throughput, or the same delay). A `Map[str,
+List[str]]` for repeated names: another map per response, and it loses the order. Making `headers` and `query` lazy: a
+`pub` field can't be computed on use, so every handler that reads them would change.
+
 ## Rejected alternatives
 
 - **Parallel by default.** Handlers that share state without a `Mutex` would start to race; a server opts in.

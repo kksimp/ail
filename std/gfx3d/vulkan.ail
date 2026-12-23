@@ -396,6 +396,9 @@ pub struct Vulkan
     bone_bytes int
     ## What the last frame cost (std.gfx3d.29).
     pub timings gfx3d.Timings?
+    ## Each shader's pipelines (std.gfx3d.41): solid, see-through, then the
+    ## same two for meshes that bend.
+    painted List[List[int]] = []
 
 # ---- Records: zeroed memory for the structures the loader reads ----
 
@@ -750,6 +753,7 @@ fn make_pipeline(
     bends bool = false,
     glows bool = false,
     layered bool = false,
+    paint List[int] = [],
 ) int ! VulkanError
     clear := kind == Kind.Clear
     depth_only := kind == Kind.Map or kind == Kind.CutMap
@@ -757,7 +761,7 @@ fn make_pipeline(
     mut fs_words := if shadows then spirv.shadow_fragment_words() else spirv.fragment_words()
     if lit
         vs_words = spirv.lit_vertex_words(bends: bends)
-        fs_words = spirv.lit_fragment_words(glows: glows, layered: layered)
+        fs_words = spirv.lit_fragment_words(glows: glows, layered: layered, code: paint)
     elif glows
         fs_words = spirv.glow_fragment_words()
     if kind == Kind.CutMap
@@ -2004,13 +2008,34 @@ fn bent_pipelines(
 
 ## The frame block of lamps: the eye, the flags, 32 point lights and the fog's
 ## color and start, density and falloff.
-LAMP_BYTES := 1088
+LAMP_BYTES := 1120
 
 ## What shadows and lamps share.
 fn Vulkan.shading(mut self) Shade ! VulkanError
     made := self.shade else self.make_shade()?
     self.shade = made
     made
+
+## Builds the pipelines of the shader with `code` (std.gfx3d.41).
+pub fn Vulkan.add_shader(mut self, code List[int]) ! VulkanError
+    made := self.shading()?
+    mut four := List[int]()
+    for bends in [false, true]
+        for kind in [Kind.Solid, Kind.Clear]
+            four.push(
+                make_pipeline(
+                    self.device,
+                    made.layout,
+                    self.render_pass,
+                    kind,
+                    true,
+                    lit: true,
+                    bends: bends,
+                    glows: self.glows,
+                    paint: code,
+                )?,
+            )
+    self.painted.push(four)
 
 ## Writes the frame's block.
 fn Vulkan.set_lamps(mut self, scene gfx3d.Scene) ! VulkanError
@@ -2041,6 +2066,8 @@ fn Vulkan.set_lamps(mut self, scene gfx3d.Scene) ! VulkanError
     haze[7] = tone
     for k, value in haze.enumerate()
         f32_at(at, 1056 + k * 4, value)
+    for k, value in scene.knobs().enumerate()
+        f32_at(at, 1088 + k * 4, value)
     for i in 0..count
         lamp := scene.light.points[i]
         o := at + 32 + i * 32
@@ -2270,6 +2297,9 @@ fn Vulkan.record(
                     chosen = if item.alpha < 1.0 then made.clear_pipeline else made.pipeline
                     if item.emissive != none and made.glow_pipeline != 0
                         chosen = made.glow_pipeline
+            if at := item.shader
+                if at < self.painted.len()
+                    chosen = self.painted[at][(if run.bends then 2 else 0) + (if item.alpha < 1.0 then 1 else 0)]
             if chosen != current
                 current = chosen
                 vkCmdBindPipeline(cb, 0, current)
