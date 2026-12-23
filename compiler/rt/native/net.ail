@@ -71,7 +71,9 @@ NET_DEFAULT_MS := 30000
 
 # ---- statistics (std.net.78) ----
 
-# Global slot 74: the counters of `net.stats()`, eight words in a block with no pointers.
+# Global slot 74: the counters of `net.stats()`, eight words in a block with no pointers. They count
+# what the main thread did before there were workers; from then on each thread counts in its slot
+# of the pool block (`P_NET`), and `net_stats` adds them up.
 NET_STATS := 74
 NS_OPENED := 0
 NS_REUSED := 1
@@ -92,11 +94,22 @@ fn net_stats_block() int
 
 ## Count `n` more of the counter `i`.
 fn net_count(i int, n int)
+    if load64(global(MULTI)) != 0
+        atomic_add(load64(global(TASKS)) + P_NET + SLOT_SZ * thread_slot() + 8 * i, n)
+        return
     atomic_add(net_stats_block() + 8 * i, n)
+
+## The counter `i` over all threads.
+fn net_counted(i int) int
+    mut n := atomic_load(net_stats_block() + 8 * i)
+    p := load64(global(TASKS))
+    if p != 0
+        for t in 0..MAXW + 1
+            n += atomic_load(p + P_NET + SLOT_SZ * t + 8 * i)
+    n
 
 ## `net.stats()` (std.net.78): the counters as a `Map[str, int]`.
 fn net_stats() int
-    b := net_stats_block()
     m := map_new(1, 0, 0)
     names := [
         "connections_opened",
@@ -110,7 +123,7 @@ fn net_stats() int
     ]
     mut i := 0
     for nm in names
-        map_set(m, str_addr(nm), atomic_load(b + 8 * i))
+        map_set(m, str_addr(nm), net_counted(i))
         i += 1
     m
 
