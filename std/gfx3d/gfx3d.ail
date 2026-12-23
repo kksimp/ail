@@ -1069,6 +1069,17 @@ fn Scene.put_record(self, n int, x Vec3, y Vec3, z Vec3, mut out List[u8], bones
     out.push_f32_le(z.y * iz)
     out.push_f32_le(z.z * iz)
     out.push_f32_le(dir.z)
+    self.put_look(n, mut out, bones)
+
+## The bytes of a record that hold where the item is and how it is turned, with
+## the light's direction: all before its look. They stay as they are while the
+## item and the light's direction do, unless it sways.
+pub TURNED_BYTES := 112
+
+## The rest of item `n`'s record, after its `TURNED_BYTES`: its color and the
+## other numbers of its look.
+fn Scene.put_look(self, n int, mut out List[u8], bones int)
+    item := self.items[n]
     out.push_f32_le((item.color / 65536 % 256).to_float() / 255.0)
     out.push_f32_le((item.color / 256 % 256).to_float() / 255.0)
     out.push_f32_le((item.color % 256).to_float() / 255.0)
@@ -1136,6 +1147,93 @@ pub fn Scene.plan(
     for batch in self.batches(seen, joints: joints)
         main.push(self.run_of(batch, joints, mut records, mut bones, mut starts, placed))
     Plan(map: map, main: main, records: records, joints: bones)
+
+## `plan` for a renderer that keeps `held` from frame to frame, after
+## `Scene.place` filled it for this one: the same plan, with the start of the
+## record of every item that stands where it stood taken from `held` instead of
+## worked out. Most of a large world stands still.
+pub fn Scene.plan_kept(
+    self,
+    mut held Places,
+    order List[int],
+    seen List[int],
+    joints List[int],
+    casters List[int],
+) Plan
+    count := self.items.len()
+    if held.known.len() != count or held.turned.len() != count * TURNED_BYTES / 8
+        held.known.clear()
+        held.known.reserve(count)
+        for _ in 0..count
+            held.known.push(0)
+        held.turned.clear()
+        held.turned.reserve(count * TURNED_BYTES / 8)
+        for _ in 0..count * TURNED_BYTES / 8
+            held.turned.push(0)
+    # Every record holds the light's direction.
+    dir := self.light.dir.times(self.light.diffuse)
+    if held.shone.len() != 3
+        or held.shone[0] != dir.x
+        or held.shone[1] != dir.y
+        or held.shone[2] != dir.z
+        held.shone = [dir.x, dir.y, dir.z]
+        for n in 0..count
+            if held.known[n] == 2
+                held.known[n] = 1
+    mut records := List[u8]()
+    mut bones := List[u8]()
+    mut starts := Map[int, int]()
+    mut map := List[Run]()
+    if self.light.shadows
+        records.reserve((casters.len() + seen.len()) * INSTANCE_BYTES)
+        for batch in self.batches(casters, joints: joints)
+            map.push(self.run_kept(batch, joints, mut records, mut bones, mut starts, mut held))
+    else
+        records.reserve(seen.len() * INSTANCE_BYTES)
+    mut main := List[Run]()
+    for batch in self.batches(seen, joints: joints)
+        main.push(self.run_kept(batch, joints, mut records, mut bones, mut starts, mut held))
+    Plan(map: map, main: main, records: records, joints: bones)
+
+fn Scene.run_kept(
+    self,
+    batch Batch,
+    joints List[int],
+    mut records List[u8],
+    mut bones List[u8],
+    mut starts Map[int, int],
+    mut held Places,
+) Run
+    if batch.bends
+        return self.run_of(batch, joints, mut records, mut bones, mut starts, none)
+    first := records.len() / INSTANCE_BYTES
+    for n in batch.items
+        state := held.known[n]
+        from := n * TURNED_BYTES / 8
+        if state == 2
+            for q in 0..TURNED_BYTES / 8
+                records.push_i64_le(held.turned[from + q])
+            self.put_look(n, mut records, 0)
+            continue
+        at := records.len()
+        k := n * PLACE_FLOATS
+        self.put_record(
+            n,
+            v3(held.at[k], held.at[k + 1], held.at[k + 2]),
+            v3(held.at[k + 3], held.at[k + 4], held.at[k + 5]),
+            v3(held.at[k + 6], held.at[k + 7], held.at[k + 8]),
+            mut records,
+            0,
+        )
+        if state == 0
+            # It moved: held only once it has stood for a frame, so a world
+            # where everything moves pays nothing for this.
+            held.known[n] = 1
+        elif self.items[n].sway == 0.0 or self.wind == none
+            for q in 0..TURNED_BYTES / 8
+                held.turned[from + q] = records.i64_le(at + q * 8)
+            held.known[n] = 2
+    Run(item: batch.item, first: first, count: batch.items.len(), bends: false)
 
 fn Scene.run_of(
     self,
@@ -1617,6 +1715,15 @@ pub struct Places
     pub reach List[float] = []
     pub lit List[float] = []
     pub stale List[bool] = []
+    ## For `Scene.plan_kept`: the `TURNED_BYTES` of each item's record, eight to
+    ## a number (a list of bytes in this struct makes every call that changes
+    ## it slow); what is
+    ## known of them, 0 for an item placed anew, 1 for one that has stood since
+    ## and 2 for one whose bytes are held; and the light's direction times its
+    ## strength that they hold.
+    pub turned List[int] = []
+    pub known List[int] = []
+    pub shone List[float] = []
 
 ## The numbers `Places.at` holds for one item.
 pub PLACE_FLOATS := 21
@@ -1719,6 +1826,8 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
             and out.from[f + 9] == item.roll
             continue
         out.stale[next - 1] = true
+        if next <= out.known.len()
+            out.known[next - 1] = 0
         out.from[f] = if moving then -1.0e30 else item.mesh.to_float()
         out.from[f + 1] = item.at.x
         out.from[f + 2] = item.at.y

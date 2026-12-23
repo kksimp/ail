@@ -134,6 +134,21 @@ fn main()
     print("kept, the light turned: {agrees(scene, mut held, meshes, low, high)}")
     scene.camera = gfx3d.camera(gfx3d.v3(4.0, 6.0, -9.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.5)
     print("kept, the camera moved: {agrees(scene, mut held, meshes, low, high)}")
+    # The records of a frame (`plan_kept`) hold what stood still from before.
+    scene.items[30].color = 0x3366cc
+    scene.items[31].glow = 0.5
+    scene.light.diffuse = 0.4
+    print("kept, colors and the light's strength: {agrees(scene, mut held, meshes, low, high)}")
+    scene.items[40].sway = 0.6
+    scene.wind = gfx3d.v3(0.3, 0.0, 0.1)
+    scene.time = 2.5
+    print("kept, an item sways: {agrees(scene, mut held, meshes, low, high)}")
+    scene.time = 3.5
+    print("kept, a moment later: {agrees(scene, mut held, meshes, low, high)}")
+    scene.wind = none
+    print("kept, the wind dropped: {agrees(scene, mut held, meshes, low, high)}")
+    print("kept, and stays down: {agrees(scene, mut held, meshes, low, high)}")
+    print("kept, record starts held: {held.known.count(|k| k == 2)} of {scene.items.len()}")
 
 ## Whether `held`, placed and reached again for `scene` as it is now, gives the
 ## places, the casters, the light's matrix and the shadow squares that working
@@ -157,6 +172,18 @@ fn agrees(
     lm := scene.light_matrix(meshes, placed: fresh)
     if scene.light_matrix(meshes, placed: held, spans: held.reach).m != lm.m
         return false
+    # Every item is drawn, so every record is compared.
+    want := scene.plan(order, order, casters: plain, placed: fresh)
+    got := scene.plan_kept(mut held, order, order, [0], plain)
+    if got.records != want.records or got.joints != want.joints
+        return false
+    if got.main.len() != want.main.len() or got.map.len() != want.map.len()
+        return false
+    for i in 0..got.main.len()
+        if got.main[i].item != want.main[i].item
+            or got.main[i].first != want.main[i].first
+            or got.main[i].count != want.main[i].count
+            return false
     squares := scene.shadow_squares(lm, meshes, placed: fresh)
     quick := scene.shadow_squares(lm, meshes, placed: held, spans: held.reach)
     if squares.len() != quick.len()
