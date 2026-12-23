@@ -330,14 +330,17 @@ fn tv_constraints(path List[List[int]], root List[List[int]], mut best List[int]
                 return false
     true
 
-## "" if `ca` may issue the next certificate of `path`, else the message.
-fn tv_usable_ca(ca List[int], path List[List[int]], now int) str
+## "" if `ca` may issue the next certificate of `path`, a client's chain when `client`, else the
+## message. A CA with an extended key usage must allow the leaf's purpose (std.net.102).
+fn tv_usable_ca(ca List[int], path List[List[int]], now int, client bool) str
     name := x_name(ca)
     if ca[X_CA] == 0
         return "`{name}` issued a certificate but isn't a certificate authority"
     if ca[X_KU] >= 0 and ca[X_KU].bit_and(TV_KEY_CERT_SIGN) == 0
         return "`{name}` isn't allowed to sign certificates (key usage)"
-    if not tv_eku_ok(ca)
+    if client and not tsm_eku_ok(ca)
+        return "`{name}` isn't allowed to issue client certificates (extended key usage)"
+    if not client and not tv_eku_ok(ca)
         return "`{name}` isn't allowed to issue server certificates (extended key usage)"
     d := tv_dates(ca, now)
     if d != ""
@@ -357,6 +360,7 @@ fn tv_extend(
     now int,
     mut used List[int],
     mut best List[int],
+    client bool,
 ) bool
     c := path[path.len() - 1]
     nobody := List[List[int]]()
@@ -395,7 +399,7 @@ fn tv_extend(
                 seen = true
         if seen
             continue
-        u := tv_usable_ca(cand, path, now)
+        u := tv_usable_ca(cand, path, now, client)
         if u != ""
             tv_note(mut best, u)
             continue
@@ -407,7 +411,7 @@ fn tv_extend(
             continue
         used[i] = 1
         path.push(cand)
-        if tv_extend(mut path, pool, roots, now, mut used, mut best)
+        if tv_extend(mut path, pool, roots, now, mut used, mut best, client)
             return true
         path.pop()
         used[i] = 0
@@ -444,7 +448,7 @@ fn tv_chain(chain List[List[int]], roots List[List[int]], host str, now int) str
         used.push(0)
     mut path := [leaf]
     mut best := [0, 0]
-    if tv_extend(mut path, pool, roots, now, mut used, mut best)
+    if tv_extend(mut path, pool, roots, now, mut used, mut best, false)
         return ""
     if best[0] != 0
         return str_at(best[0])
