@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-23
-- **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); number to be given by the integrator
+- **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md))
 - **Topic:** 04 — Types
 - **Spec rules:** `type.bytes.98`, `type.bytes.80`, `type.bytes.69` ([04-types.md](../spec/04-types.md)); no result changes
 

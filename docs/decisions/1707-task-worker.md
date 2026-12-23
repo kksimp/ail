@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-23
-- **Decided by:** AI (delegated, ADR 0076); number to be given by the integrator
+- **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** 11 — Concurrency
 - **Spec rules:** `conc.par.32` ([11-concurrency.md](../spec/11-concurrency.md))
 
