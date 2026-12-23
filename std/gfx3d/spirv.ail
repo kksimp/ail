@@ -618,6 +618,7 @@ fn mesh_fragment(
         m.op(59, [lamps.f_v3, lamps.added, 7])
         m.op(59, [lamps.f_v3, lamps.mirrored, 7])
         m.op(59, [lamps.f_v3, lamps.glow, 7])
+        m.op(59, [lamps.f_v3, lamps.bounced, 7])
         m.op(59, [lamps.f_int, lamps.i, 7])
         for id in lamps.cast
             m.op(59, [lamps.f_float, id, 7])
@@ -1157,6 +1158,9 @@ struct Lamps
     ## the function, and gfx3d.HALO_FAR, HALO_CORE, 1 / pi and -1.5.
     glow int
     haloc List[int]
+    ## What the surroundings light a surface by (std.gfx3d.60), a variable of
+    ## the function.
+    bounced int
 
 fn lamp_ids(mut m Module) Lamps
     Lamps(
@@ -1203,6 +1207,7 @@ fn lamp_ids(mut m Module) Lamps
         cast: [m.id() for _ in 0..4],
         lampc: [m.id() for _ in 0..6],
         glow: m.id(),
+        bounced: m.id(),
         haloc: [m.id() for _ in 0..4],
     )
 
@@ -1307,7 +1312,8 @@ fn lamps_seen(mut m Module, b Base, d Depth, l Lamps, glsl int, world int, unit 
     around := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, l.nth[8]])])
     casting := emit(mut m, 81, b.float_t, [around, 1])
     side := emit(mut m, 81, b.float_t, [around, 2])
-    across := emit(mut m, 81, b.float_t, [around, 3])
+    # How many squares lie in a row: 1024 / side, whole. Floor is 8.
+    across := emit(mut m, 12, b.float_t, [glsl, 8, emit(mut m, 136, b.float_t, [d.half, side])])
     last := emit(mut m, 131, b.float_t, [side, b.one])
     two := l.sky[5]
     near_k := l.lampc[4]
@@ -1796,7 +1802,32 @@ fn lamp_light(
         fresnel,
     ])
     whole := emit(mut m, 129, b.v3, [mirror, emit(mut m, 142, b.v3, [seen_sky, amount])])
-    lit := emit(mut m, 129, b.v3, [emit(mut m, 129, b.v3, [shaded, extra]), whole])
+    # The surroundings' light from where the surface faces (std.gfx3d.60):
+    # their blurriest copy towards the normal, times the block's ninth
+    # vector's w, when that is above 0 and there are surroundings.
+    m.op(62, [l.bounced, nothing])
+    bounce := emit(mut m, 81, b.float_t, [around, 3])
+    lighting := emit(mut m, 167, d.bool_t, [emit(mut m, 186, d.bool_t, [bounce, b.zero]), there])
+    bounce_work := m.id()
+    bounce_done := m.id()
+    m.op(247, [bounce_done, 0])
+    m.op(250, [lighting, bounce_work, bounce_done])
+    m.op(248, [bounce_work])
+    soft := emit(mut m, 88, b.v4, [
+        emit(mut m, 61, l.cube[1], [l.cube[3]]),
+        unit,
+        2,
+        emit(mut m, 12, b.float_t, [glsl, 40, last, b.zero]),
+    ])
+    soft_rgb := decoded(mut m, b, d, l, glsl, emit(mut m, 79, b.v3, [soft, soft, 0, 1, 2]))
+    m.op(62, [l.bounced, emit(mut m, 142, b.v3, [soft_rgb, bounce])])
+    m.op(249, [bounce_done])
+    m.op(248, [bounce_done])
+    from_around := emit(mut m, 133, b.v3, [rgb, emit(mut m, 61, b.v3, [l.bounced])])
+    lit := emit(mut m, 129, b.v3, [
+        emit(mut m, 129, b.v3, [emit(mut m, 129, b.v3, [shaded, extra]), from_around]),
+        whole,
+    ])
     emit(mut m, 12, b.v3, [glsl, 46, lit, cube_rgb, behind])
 
 ## The normal `n` turned by the normal map (std.gfx3d.23), when `mat.z` says

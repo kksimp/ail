@@ -828,7 +828,36 @@ fn reflected(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderEr
         # The box's right and left faces, and the sky through the open side.
         for x, y in [(150, 150), (105, 150), (128, 100)]
             print("  at {x},{y}: gpu {c.pixel(x, y).to_hex()} cpu {e.pixel(x, y).to_hex()} {near(c.pixel(x, y), e.pixel(x, y))}")
+    # The walls' colors light what faces them (std.gfx3d.60), alone and under
+    # a grade: a grey floor and the box's sides.
     scene.reflections = mirror
+    scene.items.push(gfx3d.Instance(
+        mesh: cube,
+        at: gfx3d.v3(0.0, -1.0, 0.0),
+        color: 0xc0c0c0,
+        scale: gfx3d.v3(6.0, 0.2, 6.0),
+    ))
+    scene.light.ambient = 0.2
+    for graded in [false, true]
+        scene.grade = if graded then gfx3d.Grade(exposure: 1.1) else none
+        mut plain := 0
+        for bounce in [0.0, 0.8]
+            scene.light.bounce = bounce
+            c := gpu.render(scene, 256, 256)?
+            e := cpu.render(scene, 256, 256)?
+            mut off := 0
+            for y in 0..256
+                for x in 0..256
+                    if not near(c.pixel(x, y), e.pixel(x, y))
+                        off += 1
+            print("bounced light {bounce} (grade {graded}): {off} of 65536 pixels differ {off < 1500}")
+            print("  the floor: gpu {c.pixel(128, 230).to_hex()} cpu {e.pixel(128, 230).to_hex()} {near(c.pixel(128, 230), e.pixel(128, 230))}")
+            if bounce == 0.0
+                plain = c.pixel(128, 230)
+            else
+                print("  bluer than without, under the blue wall {((c.pixel(128, 230) >> 8) & 255) > ((plain >> 8) & 255) + 10}")
+    scene.light.bounce = 0.0
+    scene.grade = none
     gpu.update_environment(mirror, faces)?
     cpu.update_environment(mirror, faces)?
     c := gpu.render(scene, 256, 256)?

@@ -60,7 +60,7 @@ pub error struct MetalError "{self.why}"
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; };
+    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; };
     struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
     struct Skin \{ float4 joints; float4 weights; };
     struct Bent \{ float4 at; float3 n; };
@@ -334,6 +334,13 @@ SHADERS := """
         }
         // A sky's light: less of it from below (std.gfx3d.44).
         float3 lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share);
+        // The surroundings' light from where the surface faces
+        // (std.gfx3d.60): extra.x is how much, sky.z their blurriest copy.
+        if (f.extra.x > 0.0 && f.sky.z >= 0.0) \{
+            float3 soft = around.sample(smooth, n, level(f.sky.z)).rgb;
+            if (f.haze.w > 0.5) soft = pow(soft, float3(2.2));
+            lit += soft * f.extra.x;
+        }
         float3 added = float3(0.0);
         float3 mirrored = float3(0.0);
         float shine = in.mat.x;
@@ -650,7 +657,7 @@ SHADERS := """
     }
     """
 
-FRAME_FLOATS := 108
+FRAME_FLOATS := 112
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
@@ -1510,6 +1517,8 @@ fn frame_values(
         last,
         scene.lamp_shadows().to_float(),
     ])
+    # How much the surroundings light surfaces (std.gfx3d.60).
+    block.extend([scene.light.bounce.max(0.0), 0.0, 0.0, 0.0])
     block
 
 ## Copies the frame's instance records to a buffer the GPU reads.

@@ -377,7 +377,11 @@ fn shade(
         r = r.pow(2.2)
         g = g.pow(2.2)
         b = b.pow(2.2)
-    if grade == none and light.points.len() == 0 and item.shine <= 0.0 and wetness <= 0.0
+    if grade == none
+        and light.points.len() == 0
+        and item.shine <= 0.0
+        and wetness <= 0.0
+        and light.bounce <= 0.0
         return (byte_of(r * lit.x), byte_of(g * lit.y), byte_of(b * lit.z))
     unit := n.unit()
     sight := camera.towards(at)
@@ -421,9 +425,18 @@ fn shade(
         toward := gfx3d.v3(0.0 - light.dir.x, 0.0 - light.dir.y, 0.0 - light.dir.z)
         k := glint * lambert / facing * highlight(unit, toward, sight, polish)
         mirrored = mirrored.plus(sun.times(k))
-    x := r * (lit.x + added.x) + mirrored.x
-    y := g * (lit.y + added.y) + mirrored.y
-    z := b * (lit.z + added.z) + mirrored.z
+    # The surroundings' light from where the surface faces (std.gfx3d.60), in
+    # linear light under a grade.
+    mut bounced := gfx3d.v3(0.0, 0.0, 0.0)
+    if light.bounce > 0.0
+        if cube := around
+            mut soft := surroundings(cube, unit, 0.0)
+            if grade != none
+                soft = gfx3d.v3(soft.x.pow(2.2), soft.y.pow(2.2), soft.z.pow(2.2))
+            bounced = soft.times(light.bounce)
+    x := r * (lit.x + added.x + bounced.x) + mirrored.x
+    y := g * (lit.y + added.y + bounced.y) + mirrored.y
+    z := b * (lit.z + added.z + bounced.z) + mirrored.z
     how := grade else return (byte_of(x), byte_of(y), byte_of(z))
     (toned(x + given.x.pow(2.2), how), toned(y + given.y.pow(2.2), how), toned(z + given.z.pow(2.2), how))
 

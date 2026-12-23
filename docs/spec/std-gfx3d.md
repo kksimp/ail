@@ -573,6 +573,17 @@ the scene as seen from `at`, wherever the surface is: right for a thing at
 `at` and for what is far away, and shifted for a surface far from `at` that
 mirrors something near. *(ADR 1724)*
 
+**std.gfx3d.60** — `Light.bounce`, 0 by default, lets the scene's surroundings
+light its surfaces: a surface gains, as ambient light, `bounce` times the
+color of the blurriest copy (std.gfx3d.50) of `scene.mirrored()`
+(std.gfx3d.57) towards its normal, taken as linear light under a grade
+(std.gfx3d.39). So a surface takes the color of what it faces: the sky's from
+supplied surroundings, and with pictures from `renderer.capture` the light
+that the scene's own lit surfaces give back. Without surroundings, or at 0 or
+below, nothing is added. The light is as seen from where the surroundings
+were drawn, the same for every surface that faces the same way, and nothing
+shades it but ambient occlusion (std.gfx3d.45). *(ADR 1730)*
+
 ## Examples
 
 ```ail rules=std.gfx3d.1,std.gfx3d.2,std.gfx3d.3,std.gfx3d.4,std.gfx3d.6,std.gfx3d.7
@@ -1228,4 +1239,32 @@ fn main() ! render.RenderError
     img := r.render(scene, 64, 64)?
     print(img.pixel(38, 32) != img.pixel(25, 32))
     r.update_environment(around, r.capture(scene, origin, size: 32, near: 1.0)?)?
+```
+
+```ail rules=std.gfx3d.60
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    wall := gfx3d.Instance(
+        mesh: box,
+        at: gfx3d.v3(4.0, 0.0, 0.0),
+        color: 0xff2000,
+        scale: gfx3d.v3(0.2, 6.0, 6.0),
+    )
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(2.0, 2.0, 4.0), origin, 50.0, 1.0),
+        [wall],
+        0x101018,
+    )
+    # The scene as seen from the middle lights what stands there: the red
+    # wall reddens the side of the white box that faces it.
+    scene.reflections = r.add_environment(r.capture(scene, origin, size: 32)?)
+    scene.light.bounce = 0.6
+    scene.items.push(gfx3d.Instance(mesh: box, at: origin, color: 0xffffff))
+    img := r.render(scene, 64, 64)?
+    print(img.width)
 ```
