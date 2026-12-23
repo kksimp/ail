@@ -1689,6 +1689,60 @@ fn add_quad(mut mesh Mesh, a Vec3, b Vec3, c Vec3, d Vec3, n Vec3, u0 float, u1 
 pub fn empty_mesh() Mesh
     Mesh(positions: [], normals: [], indices: [])
 
+## A tree's crown (std.gfx3d.67): `cards` squares `leaf` on a side, each with a
+## texture's whole picture on it and both sides showing, spread through a ball
+## `wide` across and `tall` high centred on the origin, more of them near its
+## outside. Every normal points out from the middle, so light shades the crown
+## as one round body and not card by card. The same `seed` gives the same
+## crown. For a tree far away, ask for fewer and larger cards.
+pub fn crown(wide float, tall float, cards int, leaf float, seed int = 1) Mesh
+    mut mesh := empty_mesh()
+    mut state := (seed * 2654435761 + 12345) & 0x7fffffff
+    mut draws := List[float]()
+    for _ in 0..cards.max(0) * 5
+        state = (state * 1103515245 + 12345) & 0x7fffffff
+        draws.push(((state >> 8) & 0xffff).to_float() / 65536.0)
+    half := leaf / 2.0
+    for n in 0..cards.max(0)
+        # A place: any direction, 0.45 to 1 of the way out.
+        high := draws[n * 5] * 2.0 - 1.0
+        round := (1.0 - high * high).max(0.0).sqrt()
+        about := draws[n * 5 + 1] * 6.2831853
+        out := 0.45 + 0.55 * draws[n * 5 + 2].sqrt()
+        way := v3(round * about.cos(), high, round * about.sin())
+        mid := v3(way.x * out * wide / 2.0, way.y * out * tall / 2.0, way.z * out * wide / 2.0)
+        # The card faces any direction of its own.
+        tip := draws[n * 5 + 3] * 2.0 - 1.0
+        flat := (1.0 - tip * tip).max(0.0).sqrt()
+        spin := draws[n * 5 + 4] * 6.2831853
+        face := v3(flat * spin.cos(), tip, flat * spin.sin())
+        aside := (if flat < 0.05 then v3(1.0, 0.0, 0.0) else v3(face.z, 0.0, 0.0 - face.x).unit())
+        up := face.cross(aside)
+        right := aside.times(half)
+        top := up.times(half)
+        corners := [
+            mid.minus(right).minus(top),
+            mid.plus(right).minus(top),
+            mid.plus(right).plus(top),
+            mid.minus(right).plus(top),
+        ]
+        us := [0.0, 1.0, 1.0, 0.0]
+        vs := [1.0, 1.0, 0.0, 0.0]
+        mut first := 0
+        for c in 0..4
+            at := corners[c]
+            # Out from the middle of the ball, as if the ball were round.
+            lean := v3(at.x / wide.max(1.0e-6), at.y / tall.max(1.0e-6), at.z / wide.max(1.0e-6))
+            normal := (if lean.length() < 1.0e-6 then way else lean.unit())
+            made := add_vertex(mut mesh, at, normal, us[c], vs[c])
+            if c == 0
+                first = made
+        add_triangle(mut mesh, first, first + 1, first + 2)
+        add_triangle(mut mesh, first, first + 2, first + 3)
+        add_triangle(mut mesh, first, first + 2, first + 1)
+        add_triangle(mut mesh, first, first + 3, first + 2)
+    mesh
+
 ## A box `sx` by `sy` by `sz` centred on the origin.
 pub fn box(sx float, sy float, sz float) Mesh
     x := sx / 2.0

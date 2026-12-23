@@ -37,6 +37,7 @@ struct Kit
     blade int
     bulb int
     leaves int
+    crowns List[int]
     grass int
     windows int
     white int
@@ -275,6 +276,11 @@ fn kit(mut r render.Renderer) Kit ! image.ImageError
         blade: r.add_mesh(gfx3d.box(1.2, 0.7, 0.01)),
         bulb: r.add_mesh(gfx3d.box(0.28, 0.2, 0.28)),
         leaves: r.add_texture(leafy(7, 420)?, anisotropy: 8),
+        crowns: [
+            r.add_mesh(gfx3d.crown(3.4, 2.6, 110, 0.75, seed: 1)),
+            r.add_mesh(gfx3d.crown(3.0, 2.9, 100, 0.75, seed: 2)),
+            r.add_mesh(gfx3d.crown(3.7, 2.4, 120, 0.7, seed: 3)),
+        ],
         grass: r.add_texture(blades(11)?),
         windows: r.add_texture(lit_windows(3)?),
         white: r.add_texture(image.solid(2, 2, 0xffffffff)?),
@@ -338,7 +344,7 @@ fn street(k Kit, on bool, aspect float) gfx3d.Scene
             casts: false,
         ))
         lamps.push(gfx3d.PointLight(at: head, color: 0xffc070, strength: 2.2, reach: 9.0))
-    # The forest's edge: trunks, crowns of crossed leaf cards, grass at their feet.
+    # The forest's edge: trunks, crowns (std.gfx3d.67), grass at their feet.
     mut rng := Rng(state: 5)
     for n in 0..11
         x := 2.0 + (n % 4).to_float() * 2.6 + rng.below(100).to_float() / 80.0
@@ -349,19 +355,17 @@ fn street(k Kit, on bool, aspect float) gfx3d.Scene
             color: 0x4a3626,
             normals: bark_bumps,
         ))
-        for c in 0..7
-            high := 2.4 + (c % 4).to_float() * 0.55
-            green := [0x8fd060, 0x6fb848, 0xa8dc70][(n + c) % 3]
-            items.push(gfx3d.Instance(
-                mesh: k.card,
-                at: gfx3d.v3(x + (c % 3 - 1).to_float() * 0.5, high, z + (c % 2).to_float() * 0.4),
-                color: green,
-                texture: k.leaves,
-                turn: c.to_float() * 0.9 + n.to_float(),
-                cutoff: 0.5,
-                sway: 0.12,
-                through: through,
-            ))
+        green := [0x8fd060, 0x6fb848, 0xa8dc70][n % 3]
+        items.push(gfx3d.Instance(
+            mesh: k.crowns[n % 3],
+            at: gfx3d.v3(x, 3.3, z),
+            color: green,
+            texture: k.leaves,
+            turn: n.to_float(),
+            cutoff: 0.5,
+            sway: 0.12,
+            through: through,
+        ))
     for n in 0..60
         x := 1.0 + rng.below(1100).to_float() / 100.0
         z := -1.6 - rng.below(500).to_float() / 100.0

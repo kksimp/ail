@@ -648,6 +648,16 @@ less than 1 / 255. The renderers take `patches` in 255 steps
 (`Instance.patched`). An item with no `texture`, or with `layers`
 (std.gfx3d.34), has none. *(ADR 1738)*
 
+**std.gfx3d.67** — `crown(wide, tall, cards, leaf, seed = 1)` is the mesh of a
+tree's crown: `cards` squares `leaf` on a side, each showing on both sides and
+carrying a texture's whole picture, with their middles spread through a ball
+`wide` across and `tall` high centred on the origin, from 0.45 of the way out
+to its surface, each facing a direction of its own. The normal at a corner
+points from the origin out through that corner, as on a round ball, so the
+crown is lit as one body: bright towards the light and dark away from it,
+whichever way a card faces. The same arguments give the same mesh on every
+machine. *(ADR 1739)*
+
 Each pixel then gains the sun's color times `diffuse`, `shafts` and the mean
 of the 5 by 5 texels around it. Along each axis the pixel lies `u = (x + 0.5)
 / 4 - 1` texels in; the five start one before `floor(u)` and count `1 - f`, 1,
@@ -1458,4 +1468,13 @@ fn main() ! render.RenderError
     scene.items[0].patches = 1.0
     patchy := r.render(scene, 128, 128)?
     print(patchy.pixel(28, 64) == patchy.pixel(108, 64))
+```
+
+```ail rules=std.gfx3d.67
+use std.gfx3d
+
+fn main()
+    near := gfx3d.crown(4.0, 3.0, 120, 0.8, seed: 3)
+    far := gfx3d.crown(4.0, 3.0, 12, 2.4, seed: 3)
+    print("{near.triangle_count()} {far.triangle_count()}")
 ```
