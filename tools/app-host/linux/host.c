@@ -1292,21 +1292,6 @@ static double sans_line_height(PangoContext *pc) {
 
 static void canvas_alloc(GtkWidget *w, GdkRectangle *a, gpointer d);
 
-/* std.app.31: the window went to a monitor with another scale, so every canvas reports again. */
-static void scale_changed(GObject *o, GParamSpec *p, gpointer d) {
-    (void)o; (void)p; (void)d;
-    g_hash_table_remove_all(reported);
-    GHashTableIter it;
-    gpointer v;
-    g_hash_table_iter_init(&it, by_id);
-    while (g_hash_table_iter_next(&it, NULL, &v)) {
-        if (!GTK_IS_DRAWING_AREA(v)) continue;
-        GtkAllocation a;
-        gtk_widget_get_allocation(v, &a);
-        canvas_alloc(v, &a, NULL);
-    }
-}
-
 static void gpu_set_aside(void);
 static void gpu_put_back(void);
 
@@ -1344,6 +1329,22 @@ static GtkWidget *window, *content = NULL;
 static void edge_round_clip(GtkWidget *w, cairo_t *cr);
 static Node *current = NULL;
 static GHashTable *by_id; /* id -> GtkWidget* for the focus */
+
+/* std.app.31: the window went to a monitor with another scale, so every canvas reports again. */
+static void scale_changed(GObject *o, GParamSpec *p, gpointer d) {
+    (void)o; (void)p; (void)d;
+    g_hash_table_remove_all(reported);
+    GHashTableIter it;
+    gpointer v;
+    g_hash_table_iter_init(&it, by_id);
+    while (g_hash_table_iter_next(&it, NULL, &v)) {
+        if (!GTK_IS_DRAWING_AREA(v)) continue;
+        GtkAllocation a;
+        gtk_widget_get_allocation(v, &a);
+        canvas_alloc(v, &a, NULL);
+    }
+}
+
 
 /* The texts of the edits sent for a field since the program last answered with a value it chose
  * itself (as in the Windows host). A view that echoes an edit sent before the newest one is out of
