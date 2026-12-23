@@ -460,6 +460,16 @@ stays sharp into the distance. `n` is 1 (the default: off) to 16; the GPU rounds
 it down to a power of two and holds it to what the device allows. The renderers
 agree closely but not to the bit. *(ADR 1692)*
 
+**std.gfx3d.64** — Where a `Viewport` presents into a window of its own on
+Linux or Windows (std.gfx3d.10), `show` returns once the frame is given to the
+GPU, not once it is drawn, so the program builds the next frame while the GPU
+draws this one. At most one frame is under way: the next `show` waits for it,
+as does anything that changes or frees what it reads (a mesh or texture being
+replaced or removed, another `render`, a resize, `close`). `renderer.timings()`
+there is the last frame the GPU finished, one behind, and `none` after the first
+`show`. `render`, `render_to`, copied frames and macOS still wait for their own
+frame. *(ADR 1692)*
+
 **std.gfx3d.35** — `view.resize(w, h)` makes the view `w` by `h` points from the
 next `show`. That `show` first lets go of everything made for the old size (the
 shared surfaces or mapping, on a Mac its IOSurfaces, the swapchain and overlay),
