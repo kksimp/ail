@@ -719,6 +719,9 @@ an error. A value of a `unique` type can't be copied in (`own.uniq.1`). To
 share state the literal can change, capture a `ref` cell (`own.ref.1`): the
 copy is the same cell. *(ADR 1067)*
 
+Note: where no program can tell, there is no copy: a literal passed to a function that only calls it reads
+the locals in place, when the call has no `mut` or moved argument or receiver and no later argument makes a call.
+
 ```ail rules=type.fn.5
 struct Counter
     n int
