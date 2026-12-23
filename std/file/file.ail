@@ -64,8 +64,7 @@ pub unique struct Writer
     fd int
     appending bool
     pos int
-    parts List[bytes]
-    held int
+    held List[u8]
 
 ## Opens `path` for reading at its start (std.file.1). Fails like
 ## `fs.read_range`: `not_found`, `permission` or `is_dir`.
@@ -281,14 +280,14 @@ impl Drop for Reader
 ## (std.file.6).
 pub fn create(path str) Writer ! fs.IoError
     fd := fs.fd_open(path, 1)?
-    Writer(path: path, fd: fd, appending: false, pos: 0, parts: List[bytes](), held: 0)
+    Writer(path: path, fd: fd, appending: false, pos: 0, held: List[u8]())
 
 ## Opens the file for adding at its end, creating it when missing (std.file.6).
 ## Each flush is one append, so several writers may add to one file.
 pub fn append(path str) Writer ! fs.IoError
     fd := fs.fd_open(path, 3)?
     # A failure of `metadata` drops `w`, which closes the descriptor.
-    mut w := Writer(path: path, fd: fd, appending: true, pos: 0, parts: List[bytes](), held: 0)
+    mut w := Writer(path: path, fd: fd, appending: true, pos: 0, held: List[u8]())
     m := fs.metadata(path)?
     w.pos = m.size
     w
@@ -297,22 +296,27 @@ pub fn append(path str) Writer ! fs.IoError
 ## missing: `seek` then patches it in place (std.file.6).
 pub fn update(path str) Writer ! fs.IoError
     fd := fs.fd_open(path, 2)?
-    Writer(path: path, fd: fd, appending: false, pos: 0, parts: List[bytes](), held: 0)
+    Writer(path: path, fd: fd, appending: false, pos: 0, held: List[u8]())
 
 ## Adds `data` to the buffer; at 64 KiB held, the buffer is written (std.file.7).
 pub fn Writer.write_bytes(mut self, data bytes) ! fs.IoError
     if data.len() >= CHUNK
         # A part of a chunk or more goes out as it is, after what is buffered,
-        # with no join; on a failure it stays buffered like the rest.
+        # with no copy; on a failure it stays buffered like the rest.
         self.flush()?
-        self.parts.push(data)
-        self.held += data.len()
-        self.flush()?
+        self.put(data) else err
+            self.held.push_bytes(data)
+            return err
         return
-    self.parts.push(data)
-    self.held += data.len()
-    if self.held >= CHUNK
+    self.held.push_bytes(data)
+    if self.held.len() >= CHUNK
         self.flush()?
+
+## Writes `data` at the position (at the end for a writer made by `append`).
+fn Writer.put(mut self, data bytes) ! fs.IoError
+    off := if self.appending then -1 else self.pos
+    fs.fd_write(self.fd, self.path, off, data)?
+    self.pos += data.len()
 
 ## `write_bytes` of the text's UTF-8 bytes (std.file.7).
 pub fn Writer.write(mut self, text str) ! fs.IoError
@@ -320,21 +324,23 @@ pub fn Writer.write(mut self, text str) ! fs.IoError
 
 ## `write` of the text and a `\n` (std.file.7).
 pub fn Writer.write_line(mut self, text str) ! fs.IoError
-    self.write_bytes("{text}\n".to_bytes())?
+    data := text.to_bytes()
+    if data.len() >= CHUNK - 1
+        # The line and its end go out as one part.
+        self.write_bytes("{text}\n".to_bytes())?
+        return
+    self.held.push_bytes(data)
+    self.held.push(10)
+    if self.held.len() >= CHUNK
+        self.flush()?
 
 ## Writes everything buffered to the file (std.file.7). On a failure the bytes
 ## stay buffered, so a later `flush` tries again.
 pub fn Writer.flush(mut self) ! fs.IoError
-    if self.held == 0
+    if self.held.len() == 0
         return
-    data := if self.parts.len() == 1 then self.parts[0] else join(self.parts)
-    if self.appending
-        fs.fd_write(self.fd, self.path, -1, data)?
-    else
-        fs.fd_write(self.fd, self.path, self.pos, data)?
-    self.pos += data.len()
-    self.parts = List[bytes]()
-    self.held = 0
+    self.put(bytes.from_list(self.held))?
+    self.held.clear()
 
 ## Flushes, then asks the operating system to put the file on the disk, so the
 ## data survives a power failure (std.file.10).
@@ -345,7 +351,7 @@ pub fn Writer.sync(mut self) ! fs.IoError
 ## The offset the next written byte will have, counting what is buffered
 ## (std.file.8).
 pub fn Writer.tell(self) int
-    self.pos + self.held
+    self.pos + self.held.len()
 
 ## Flushes, then moves the write position to byte `pos`; a position past the
 ## end leaves zero bytes between. A negative position, or any `seek` on a writer
