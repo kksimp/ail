@@ -385,10 +385,16 @@ pub fn glow_fragment_words() List[int]
 ## The fragment shader of a frame with lamps: the shadowed one, shadows applied
 ## only when the frame's block says so, plus each point light of the block at
 ## set 1, binding 3 and the highlights of a shiny surface.
-pub fn lit_fragment_words(glows bool = true, layered bool = false) List[int]
-    mesh_fragment(true, true, glows: glows, layered: layered)
+pub fn lit_fragment_words(glows bool = true, layered bool = false, code List[int] = []) List[int]
+    mesh_fragment(true, true, glows: glows, layered: layered, code: code)
 
-fn mesh_fragment(shadows bool, lit bool, glows bool = false, layered bool = false) List[int]
+fn mesh_fragment(
+    shadows bool,
+    lit bool,
+    glows bool = false,
+    layered bool = false,
+    code List[int] = [],
+) List[int]
     mut m := Module(words: [], next: 1)
     entry := m.id()
     in_n := m.id()
@@ -501,6 +507,7 @@ fn mesh_fragment(shadows bool, lit bool, glows bool = false, layered bool = fals
         m.op(59, [d.in_v4, in_s, 1])
     if lit
         declare_lamps(mut m, b, d, lamps)
+    painter := declare_paint(mut m, b, d, code)
     m.op(32, [out_v4_t, 3, b.v4])
     # OpTypeImage 25 (2D, sampled), OpTypeSampledImage 27. Storage class
     # UniformConstant is 0.
@@ -627,8 +634,11 @@ fn mesh_fragment(shadows bool, lit bool, glows bool = false, layered bool = fals
     own := emit(mut m, 61, b.v3, [in_tint])
     rgb := emit(mut m, 133, b.v3, [emit(mut m, 133, b.v3, [plain, seen]), own])
     mut albedo := rgb
+    if code.len() > 0
+        # A shader's color stands in for the surface's own (std.gfx3d.41).
+        albedo = painted(mut m, b, lamps, d, painter, code, glsl, uv, unit, rgb)
     if lit
-        albedo = decoded(mut m, b, d, lamps, glsl, rgb)
+        albedo = decoded(mut m, b, d, lamps, glsl, albedo)
     mut shaded := emit(mut m, 133, b.v3, [albedo, total])
     if lit
         shaded = lamp_light(
@@ -967,6 +977,8 @@ fn decorate_lamps(mut m Module, l Lamps)
     m.op(72, [l.frame_t, 2, 35, 32])
     m.op(72, [l.frame_t, 3, 35, 1056])
     m.op(72, [l.frame_t, 4, 35, 1072])
+    m.op(72, [l.frame_t, 5, 35, 1088])
+    m.op(72, [l.frame_t, 6, 35, 1104])
     m.op(71, [l.frame, 34, 1])
     m.op(71, [l.frame, 33, 3])
 
@@ -975,7 +987,7 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps)
     m.op(43, [b.int_t, l.count, 32])
     m.op(30, [l.lamp_t, b.v4, b.v4])
     m.op(28, [l.lamps_t, l.lamp_t, l.count])
-    m.op(30, [l.frame_t, b.v4, b.v4, l.lamps_t, b.v4, b.v4])
+    m.op(30, [l.frame_t, b.v4, b.v4, l.lamps_t, b.v4, b.v4, b.v4, b.v4])
     m.op(32, [l.frame_ptr, 2, l.frame_t])
     m.op(59, [l.frame_ptr, l.frame, 2])
     m.op(32, [l.u_v4, 2, b.v4])
@@ -1618,3 +1630,118 @@ pub fn particle_fragment_words() List[int]
     m.op(253, [])
     m.op(56, [])
     finish(m)
+
+# ---- A shader's operations (std.gfx3d.41) ----
+
+## The constants of a shader's code, which SPIR-V declares before the function:
+## each operation's constant id (0 where it is not one), and the member numbers
+## of the frame's two vectors of `time` and `params`.
+struct Paint
+    fixed List[int]
+    five int
+    six int
+
+fn declare_paint(mut m Module, b Base, d Depth, code List[int]) Paint
+    if code.len() == 0
+        return Paint(fixed: [], five: 0, six: 0)
+    mut fixed := List[int]()
+    for n in 0..code[0]
+        op := code[1 + n * 4]
+        a := code[2 + n * 4]
+        mut id := 0
+        if op == 0
+            # OpConstant of a float's bits.
+            id = m.id()
+            m.op(43, [b.float_t, id, a])
+        elif op == 30
+            # OpConstantTrue 41, OpConstantFalse 42.
+            id = m.id()
+            m.op(if a == 1 then 41 else 42, [d.bool_t, id])
+        fixed.push(id)
+    five := m.id()
+    m.op(43, [b.int_t, five, 5])
+    six := m.id()
+    m.op(43, [b.int_t, six, 6])
+    Paint(fixed: fixed, five: five, six: six)
+
+## Where each shader operation is in GLSL.std.450, and in SPIR-V itself.
+EXTENDED := {
+    7: 37,
+    8: 40,
+    9: 13,
+    10: 14,
+    11: 31,
+    12: 4,
+    13: 8,
+    14: 26,
+    15: 27,
+    16: 28,
+    17: 25,
+    18: 15,
+    19: 9,
+    20: 30,
+}
+
+PLAIN := {2: 129, 3: 131, 4: 133, 5: 136, 6: 127}
+TESTS := {21: 184, 22: 188, 23: 180, 24: 183}
+LOGIC := {25: 167, 26: 166, 27: 168}
+
+## The color the shader of `code` gives a pixel whose own is `rgb`, no part
+## below 0.
+fn painted(
+    mut m Module,
+    b Base,
+    l Lamps,
+    d Depth,
+    p Paint,
+    code List[int],
+    glsl int,
+    uv int,
+    unit int,
+    rgb int,
+) int
+    world := emit(mut m, 61, b.v3, [l.in_world])
+    first := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, p.five])])
+    second := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, p.six])])
+    mut inputs := List[int]()
+    for from, parts in [(uv, 2), (world, 3), (unit, 3), (rgb, 3), (first, 4), (second, 1)]
+        for k in 0..parts
+            inputs.push(emit(mut m, 81, b.float_t, [from, k]))
+    mut ids := List[int]()
+    for n in 0..code[0]
+        op := code[1 + n * 4]
+        a := code[2 + n * 4]
+        x := code[3 + n * 4]
+        y := code[4 + n * 4]
+        mut id := 0
+        if op == 0 or op == 30
+            id = p.fixed[n]
+        elif op == 1
+            id = inputs[a]
+        elif ext := EXTENDED.get(op)
+            # OpExtInst 12, with one or two operands.
+            mut args := [glsl, ext, ids[a]]
+            if op == 7 or op == 8 or op == 14 or op == 17
+                args.push(ids[x])
+            id = emit(mut m, 12, b.float_t, args)
+        elif code_of := PLAIN.get(op)
+            mut args := [ids[a]]
+            if op != 6
+                args.push(ids[x])
+            id = emit(mut m, code_of, b.float_t, args)
+        elif test := TESTS.get(op)
+            id = emit(mut m, test, d.bool_t, [ids[a], ids[x]])
+        elif logic := LOGIC.get(op)
+            mut args := [ids[a]]
+            if op != 27
+                args.push(ids[x])
+            id = emit(mut m, logic, d.bool_t, args)
+        else
+            # OpSelect of floats (28) or of bools (31).
+            kind := if op == 28 then b.float_t else d.bool_t
+            id = emit(mut m, 169, kind, [ids[a], ids[x], ids[y]])
+        ids.push(id)
+    at := 1 + code[0] * 4
+    out := emit(mut m, 80, b.v3, [ids[code[at]], ids[code[at + 1]], ids[code[at + 2]]])
+    zero := thrice(mut m, b, b.zero)
+    emit(mut m, 12, b.v3, [glsl, 40, out, zero])
