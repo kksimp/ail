@@ -151,7 +151,12 @@ pub fn Renderer.add_environment(mut self, faces List[image.Image]) int
     self.textures.push(gfx3d.environment(faces))
     if self.sky_square == none
         # On every backend, so that mesh handles are the same on all.
-        self.sky_square = self.add_mesh(gfx3d.sky_square())
+        square := self.add_mesh(gfx3d.sky_square())
+        self.sky_square = square
+        if found := self.vk
+            mut other := found
+            other.set_sky(square)
+            self.vk = other
     self.textures.len() - 1
 
 ## Makes now what the first `w` by `h` frame of `scene` would make on a GPU:
@@ -376,7 +381,8 @@ fn Renderer.changes(mut self, scene gfx3d.Scene) bool
     if self.details.len() > 0
         return true
     if t := scene.environment
-        if not self.surrounds(t) or scene.sky
+        # Vulkan draws the sky beside the scene; Metal as an item more.
+        if not self.surrounds(t) or (scene.sky and self.gpu != none)
             return true
     if t := scene.reflections
         if not self.surrounds(t)
@@ -444,8 +450,9 @@ fn Renderer.live(self, scene gfx3d.Scene) gfx3d.Scene
     mut shown := scene
     self.detail(mut shown)
     self.clean(mut shown)
-    # A GPU draws the sky as one item more; the CPU paints it (std.gfx3d.56).
-    if shown.sky and self.backend() != "software"
+    # Metal draws the sky as one item more; Vulkan as a draw beside the scene
+    # (`Scene.sky_run`), and the CPU paints it (std.gfx3d.56).
+    if shown.sky and self.gpu != none
         if square := self.sky_square
             if item := shown.sky_item(square)
                 shown.items.push(item)

@@ -538,6 +538,11 @@ pub struct Vulkan
     ## Which of `lit_sets` the frame being drawn uses; -1 for the pipelines
     ## with none of the effects.
     lit_now int = -1
+    ## The mesh of the sky's square (`gfx3d.sky_square`), -1 before a renderer
+    ## has one, and the sky of the frame being drawn: the item of the run
+    ## whose `item` is -1.
+    sky_mesh int = -1
+    sky gfx3d.Instance? = none
     ## The render passes of frames in parts: what `part` keys them by, then the pass.
     parts List[int] = []
 
@@ -1836,6 +1841,11 @@ fn Vulkan.load_textures(mut self, textures List[gfx3d.Texture]) ! VulkanError
 
 ## Frees the uploaded texture of `handle` and uploads `tex` in its place; one not
 ## yet uploaded is left for the next frame.
+## Names the mesh of the sky's square, which a scene with `sky` and
+## surroundings is drawn on behind everything (std.gfx3d.56).
+pub fn Vulkan.set_sky(mut self, mesh int)
+    self.sky_mesh = mesh
+
 pub fn Vulkan.replace_texture(mut self, handle int, tex gfx3d.Texture) ! VulkanError
     at := handle + 1
     if at <= 0 or at >= self.textures.len()
@@ -2029,7 +2039,7 @@ fn Vulkan.plan(mut self, scene gfx3d.Scene) gfx3d.Plan ! VulkanError
         placed: self.places,
         spans: if scene.light.shadows then self.places.reach else none,
     )
-    plan := scene.plan_kept(
+    mut plan := scene.plan_kept(
         mut self.places,
         order,
         seen,
@@ -2037,6 +2047,12 @@ fn Vulkan.plan(mut self, scene gfx3d.Scene) gfx3d.Plan ! VulkanError
         casters,
         ordered: self.lamps_now,
     )
+    # The sky is a draw of its own, not an item of the scene (std.gfx3d.56).
+    self.sky = none
+    if self.sky_mesh >= 0
+        and self.sky_mesh < self.loaded.len()
+        and self.loaded[self.sky_mesh].count > 0
+        self.sky = scene.sky_run(self.sky_mesh, mut plan)
     if plan.joints.len() > 0
         made := self.shading()?
         if plan.joints.len() > self.bone_bytes
@@ -2810,7 +2826,7 @@ fn Vulkan.record(
         vkCmdSetScissor(cb, 0, 1, scissor)
         vkCmdPushConstants(cb, layout, 0x11, 0, 128, push)
         for run in plan.main
-            item := scene.items[run.item]
+            item := if run.item < 0 then (self.sky else gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0)) else scene.items[run.item]
             mesh := self.loaded[item.mesh]
             if item.clear()
                 if not blending
