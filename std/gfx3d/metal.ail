@@ -7,6 +7,7 @@
 use std.env
 use std.gfx3d
 use std.image
+use std.io
 use std.mem
 use std.time
 
@@ -895,6 +896,9 @@ pub struct Metal
     ## Where the items were and what their records held, kept between frames
     ## (`Scene.place`, `Scene.plan_kept`).
     places gfx3d.Places
+    ## `AIL_3D_CLOCKS=1`: a line a frame on standard error with the time of
+    ## each step, as the Vulkan renderer prints.
+    clocks bool
     ## What bloom needs (std.gfx3d.46): the pipelines of what is bright, of the
     ## blur and of the adding, and the two small pictures, of the frame's size
     ## over `gfx3d.BLOOM_SHRINK`.
@@ -1247,6 +1251,7 @@ pub fn open() Metal ! MetalError
         timings: none,
         hot: hot(),
         places: gfx3d.Places(),
+        clocks: (env.get("AIL_3D_CLOCKS") else "") != "",
         tiles: tile_memory(device),
     )
 
@@ -2497,6 +2502,7 @@ fn Metal.run(
         # MTLStoreActionMultisampleResolve is 2; the background triangle covers every sample.
         msg1(first, "setStoreAction:", 2)
     command := msg0(self.queue, "commandBuffer")
+    c0 := time.mono_ns()
     drawable := [
         n
         for n in scene.draw_order() if scene.items[n].mesh >= 0
@@ -2514,6 +2520,7 @@ fn Metal.run(
     if shadows
         scene.reach(mut self.places, meshes)
     spans := if shadows then self.places.reach else none
+    c1 := time.mono_ns()
     mut seen := List[int]()
     sight := scene.camera.sight()
     for n in drawable
@@ -2529,10 +2536,12 @@ fn Metal.run(
         casters,
         ordered: self.lamps_now,
     )
+    c2 := time.mono_ns()
     self.hold_records(plan.records)?
     self.hold_bones(plan.joints)?
     records, groups := scene.sparks()
     self.hold_sparks(records)?
+    c3 := time.mono_ns()
     lm := if shadows then scene.light_matrix(
         meshes,
         boxes: boxes,
@@ -2547,6 +2556,7 @@ fn Metal.run(
         first_command = msg0(self.queue, "commandBuffer")
         self.encode_map(first_command, scene, squares, slots, plan)?
         msg0(first_command, "commit")
+    c4 := time.mono_ns()
     mut enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
     mut draws := 0
     mut indices := 0
@@ -2707,14 +2717,19 @@ fn Metal.run(
             mem.free(region)
     if status != 4
         return MetalError(why: "std.gfx3d.8: the frame did not complete (status {status})")
-    ended := gpu_seconds(command, "GPUEndTime")
-    began := gpu_seconds(first_command, "GPUStartTime")
-    shadow_ms := if shadows then (gpu_seconds(first_command, "GPUEndTime") - began)
+    # The shadow map's command buffer is handed over before the main pass is
+    # recorded, so the two are timed apart: the time between them is the
+    # program's, not the GPU's.
+    shadow_ms := if shadows then (gpu_seconds(first_command, "GPUEndTime") - gpu_seconds(first_command, "GPUStartTime"))
         * 1000.0 else 0.0
+    main_ms := (gpu_seconds(command, "GPUEndTime") - gpu_seconds(command, "GPUStartTime")) * 1000.0
+    if self.clocks
+        ms := |a int, b int| "{(b - a).to_float() / 1000000.0:.2}"
+        io.eprint("std.gfx3d clocks, ms: sizing and passes {ms(start, c0)}, places and light {ms(c0, c1)}, plan {ms(c1, c2)}, handing over records {ms(c2, c3)}, shadow map {ms(c3, c4)}, recording {ms(c4, prepared)}, handed over until done {ms(prepared, copying)}, gpu {shadow_ms + main_ms:.2} of it the shadow map {shadow_ms:.2}")
     copy_ms := if swap then (time.mono_ns() - copying).to_float() / 1000000.0 else 0.0
     # The passes inside one encoder have no times of their own.
     self.timings = gfx3d.Timings(
-        gpu_ms: (ended - began) * 1000.0,
+        gpu_ms: shadow_ms + main_ms,
         shadows_ms: shadow_ms,
         opaque_ms: none,
         see_through_ms: none,
