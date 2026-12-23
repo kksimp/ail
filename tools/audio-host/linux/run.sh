@@ -35,8 +35,8 @@ case "${1:-}" in
     # Streaming on the silent clock (`--null`): 4 frames, then the status lines.
     out="$(printf 'open_stream 8000 1\nwrite AAAAAAAAAAA=\nflush\nclose_stream\nclock\n' | "$exe" --null)"
     [ "$(printf '%s\n' "$out" | sed -n 2p)" = ok ] || { echo "audio-host: open_stream failed" >&2; exit 1; }
-    printf '%s\n' "$out" | sed -n 3p | grep -q '^played [0-9]* buffered [0-9]*$' || { echo "audio-host: bad write reply" >&2; exit 1; }
-    [ "$(printf '%s\n' "$out" | sed -n 4p)" = "played 0 buffered 0" ] || { echo "audio-host: flush did not zero the clock" >&2; exit 1; }
+    printf '%s\n' "$out" | sed -n 3p | grep -q '^played [0-9]* buffered [0-9]* routes 0 delay 0$' || { echo "audio-host: bad write reply" >&2; exit 1; }
+    [ "$(printf '%s\n' "$out" | sed -n 4p)" = "played 0 buffered 0 routes 0 delay 0" ] || { echo "audio-host: flush did not zero the clock" >&2; exit 1; }
     [ "$(printf '%s\n' "$out" | sed -n 5p)" = ok ] || { echo "audio-host: close_stream failed" >&2; exit 1; }
     echo "audio-host: protocol ok"
     ;;

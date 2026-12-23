@@ -196,7 +196,7 @@ fn Lower.store(mut self, obj int, k int, v int)
     if l := self.packed_of(obj)
         if k >= 0 and k < l.word.len()
             if l.inl[k] > 0
-                self.put_inline(obj, l, k, v)
+                self.put_inline(obj, l, k, v, true)
                 return
             if l.bit[k] < 0
                 self.store_word(obj, l.word[k], v)
@@ -221,7 +221,7 @@ fn Lower.init_struct(mut self, n str, t Ty, vs List[int]) int
     mut acc := [-1 for _ in l.tys]
     for k in 0..vs.len()
         if l.inl[k] > 0
-            self.put_inline(obj, l, k, vs[k])
+            self.put_inline(obj, l, k, vs[k], true)
             continue
         if l.bit[k] < 0
             self.store_word(obj, l.word[k], vs[k])
@@ -244,7 +244,7 @@ fn Lower.copy_fields_into(mut self, n str, x int, obj int)
             mut at := self.inline_addr(x, l.word[k], slots[k].ty)
             if l.inner[k] == ""
                 at = self.copy_value(Val(id: at, ty: slots[k].ty))
-            self.put_inline(obj, l, k, at)
+            self.put_inline(obj, l, k, at, true)
             continue
         if l.bit[k] >= 0
             continue
@@ -404,15 +404,14 @@ fn Lower.kept_in_place(self, n str, k int) bool
 
 ## The address of the struct kept in place at word `w` of `obj`, as a value of type `t`.
 fn Lower.inline_addr(mut self, obj int, w int, t Ty) int
-    base := op("copy", [obj], Ty.Int)
+    base := self.addr_copy(obj, Ty.Int)
     at := if w == 0 then base else op("add", [base, konst(8 * w, Ty.Int)], Ty.Int)
-    op("copy", [at], t)
+    self.addr_copy(at, t)
 
 ## `op("copy", [v], t)` for the address of a table block (`FLAT_ADDR`): the
 ## words there are read as the layout of their own type, so `flat_scan` need
-## not box the lists they hold. Not for the address of a struct kept in place
-## inside another (`inline_addr`): a list in that struct is read as the layout
-## of its own element type, and boxing it must still follow the retype (#2831).
+## not box the lists they hold. The address of a field kept in place is one too
+## (`inline_addr`).
 fn Lower.addr_copy(mut self, v int, t Ty) int
     mut i := inst(-1, "copy", [v])
     i.name = FLAT_ADDR
@@ -420,7 +419,7 @@ fn Lower.addr_copy(mut self, v int, t Ty) int
 
 ## Copy the struct at `v` into field `k` of `obj`, kept in place: word by word
 ## through the field's address.
-fn Lower.put_inline(mut self, obj int, l Layout, k int, v int)
+fn Lower.put_inline(mut self, obj int, l Layout, k int, v int, own bool)
     pn := l.inner[k]
     if pn == ""
         # A list header kept in place (mem.layout.7): `v` is a list nobody else holds.
@@ -429,6 +428,11 @@ fn Lower.put_inline(mut self, obj int, l Layout, k int, v int)
             # Word 2 is the elements block: typed as an address, so a low-pause build's store barrier
             # hands the block it overwrites to a running mark (mem.gc.11; kksimp/ail#2454).
             self.store_word(dst, i, self.load_word(v, i, header_word_ty(i == 2)))
+        # The header `v` is dead now, but a stale word can still lead the collector to it, and it would
+        # mark the block for the length `v` had: elements pushed since through `obj` would be lost
+        # (#2831). So it gives up the block, unless it is itself a field of a struct (`own` false).
+        if own and not lay.places.contains("{fname}|{v}")
+            self.store_word(v, 2, konst(0, header_word_ty(true)))
         return
     dst := self.inline_addr(obj, l.word[k], Ty.Struct(pn))
     ps := structs[pn]
@@ -446,7 +450,7 @@ fn Lower.copy_struct_words(mut self, n str, src int, dst int)
     slots := structs[n]
     for k in 0..slots.len()
         if l.inl[k] > 0
-            self.put_inline(dst, l, k, self.inline_addr(src, l.word[k], slots[k].ty))
+            self.put_inline(dst, l, k, self.inline_addr(src, l.word[k], slots[k].ty), false)
         else
             self.store_word(dst, l.word[k], self.load_word(src, l.word[k], slots[k].ty))
 

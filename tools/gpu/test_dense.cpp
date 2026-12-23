@@ -43,7 +43,7 @@ static int product(const Case &cs, std::mt19937 &rng, double &worst, bool one = 
     else run_groups(groups, [&](uint tg, uint tid, uint sg, uint lane) {
         dense_gemm(w.data(), x.data(), bias.data(), out.data(), cs.rows, cs.cols, cs.ntok, cs.wat, hb, cs.ostride, cs.obase,
                    cs.add ? 1 : 0, tg, tid, sg, lane);
-    });
+    }, DN_NT);
     double rel = DN_HALF ? 2.0e-3 : 2.0e-6;
     int bad = 0;
     for (int t = 0; t < cs.ntok; t++)
@@ -126,7 +126,7 @@ int main() {
     const Case cases[] = {
         {70, 128, 37, 0, 70, 0, true}, {64, 96, 32, 1, 64, 0, false}, {130, 77, 5, 3, 200, 40, true},
         {33, 30, 70, 5, 40, 3, true},  {1, 1, 1, 0, 1, 0, true},      {200, 66, 9, 2, 200, 0, true},
-        {70, 40, 37, 1, 75, 3, true, true}, {130, 33, 6, 0, 130, 0, false, true},
+        {70, 40, 37, 1, 75, 3, true, true}, {130, 33, 6, 0, 130, 0, false, true}, {270, 21, 131, 1, 271, 1, true},
     };
     double worst = 0.0;
     int bad = 0;

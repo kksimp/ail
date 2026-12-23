@@ -87,8 +87,8 @@ fn kinds() List[conv.Kind2]
 
 fn translate()
     for kind in kinds()
-        for narrow in [false, true]
-            lib := msl.compile(conv.source2(kind, narrow, true)) else e
+        for rows in [32, 64, 128, 192, 256]
+            lib := msl.compile(conv.source2(kind, rows, true)) else e
                 assert(false, "{e.why}")
                 return
             for mode in [0, 1]
@@ -96,8 +96,10 @@ fn translate()
                     assert(false, "{e.why}")
                     return
                 assert(
-                    k.nbufs == 5 and k.nconsts == 22 and k.simd,
-                    "conv2d: 5 buffers, 22 constants, SIMD-group operations",
+                    k.nbufs == 5
+                        and k.nconsts == 22
+                        and k.simd == (kind.half and (rows == 32 or rows == 128)),
+                    "conv2d: 5 buffers, 22 constants, SIMD-group operations only with `half` for 32 and 65 to 128 rows",
                 )
                 _ := ptx.from_spirv(k.words) else e
                     assert(false, "{e.why}")

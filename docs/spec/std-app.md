@@ -65,10 +65,12 @@ know; `kind_of(name str) EventKind` and `kind_name(kind EventKind) str`
 convert (ADR 1068). The kinds are: `start` (the host is ready); `press` (a
 button, `id`); `edit` (a field changed: `id`, `text`); `submit` (Return in a
 field, `id`); `toggle` (`id`, `text` is `on` or `off`); `click` (in a canvas:
-`id`, `x`, `y`, `text` is `left`, `right` or `other`); `scroll` (`id`, `dx`,
-`dy` in points, positive `dy` when the content should move up); `key` (in a
+`id`, `x`, `y`, `text` is `left`, `right` or `other`); `scroll` (`id`, the
+pointer's `x`, `y` in the canvas, as `click`, and `dx`, `dy` in points,
+positive `dy` when the content should move up); `key` (in a
 canvas: `id`, `text` is a name or character as in `std.ui.7`, with `meta`
-for Command); `resize` (a canvas's size: `id`, `dx` wide, `dy` high, and
+for Command; the Mac's Help key is `insert`, and a key with neither a name
+nor a character, such as F13, sends nothing); `resize` (a canvas's size: `id`, `dx` wide, `dy` high, and
 `cell_w`, `cell_h`, the size of one character of `mono` at 13 points); and
 `close` (the window closed). `event(kind EventKind)` makes an event with
 every other field empty; `press(id)`, `edit(id, value)` and `key(name)` fill in one.
@@ -154,7 +156,7 @@ with `HostExited`. Headless `script` has no inbox. *(ADR 0861)*
 
 **std.app.17** — `Event` has `clicks int`: 1, 2 or 3 for a `click`, `0` for other kinds, from the platform's multi-click timing. *(ADR 0932)*
 
-**std.app.18** — `trait App` has `popup(self) Popup?` (default `none`); `struct Popup` is `id`, `x`, `y` and `items List[str]`. When it differs from the last one sent, `run` sends `{"v":1,"t":"popup","id":I,"x":X,"y":Y,"items":[...]}`; the host shows its native menu there and answers `{"kind":"popup","id":I,"text":LABEL}`, `text` empty if dismissed. A host with no menu answers dismissed. `Popup` also has `entries List[MenuEntry]` (default empty): when it is not empty, the line carries `"entries":[{"kind":K,"id":I,"label":L,"checked":C,"enabled":E},...]` with `K` one of `item`, `separator` and `heading`, and the host shows the entries in place of `items`: a separator line, a heading the user can't choose, a check mark on a `checked` item, a dimmed item that can't be chosen when `enabled` is false; the answer's `text` is the chosen item's `id`. `menu_item(id, label)`, `menu_separator()` and `menu_heading(label)` build entries, and `popup_line(p) str` is the line `run` sends. An entry whose `key` is a shortcut (std.app.50) also carries `"key":S`, shown beside its label. *(ADR 0932, ADR 1621, ADR 1665)*
+**std.app.18** — `trait App` has `popup(self) Popup?` (default `none`); `struct Popup` is `id` (the canvas the menu opens over, as in `click`; the answer carries it back), `x`, `y` and `items List[str]`. When it differs from the last one sent, `run` sends `{"v":1,"t":"popup","id":I,"x":X,"y":Y,"items":[...]}`; the host shows its native menu there and answers `{"kind":"popup","id":I,"text":LABEL}`, `text` empty if dismissed. A host with no menu, or no canvas `id`, answers dismissed. `Popup` also has `entries List[MenuEntry]` (default empty): when it is not empty, the line carries `"entries":[{"kind":K,"id":I,"label":L,"checked":C,"enabled":E},...]` with `K` one of `item`, `separator` and `heading`, and the host shows the entries in place of `items`: a separator line, a heading the user can't choose, a check mark on a `checked` item, a dimmed item that can't be chosen when `enabled` is false; the answer's `text` is the chosen item's `id`. `menu_item(id, label)`, `menu_separator()` and `menu_heading(label)` build entries, and `popup_line(p) str` is the line `run` sends. An entry whose `key` is a shortcut (std.app.50) also carries `"key":S`, shown beside its label. *(ADR 0932, ADR 1621, ADR 1665)*
 
 **std.app.19** — `Op.Shade(x, y, w, h, color, alpha float)` fills a rectangle with opacity `alpha` (0 to 1, clamped) over what is drawn. A host skips an op it doesn't know. *(ADR 0933)*
 

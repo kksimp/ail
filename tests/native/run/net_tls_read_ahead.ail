@@ -1,0 +1,146 @@
+# A server's TLS connection takes several records from its socket in one read (tls_ahead.ail). Records
+# still unread there count as readable for `net.wait_readable` (std.net.119) and `net.relay`, a record
+# longer than one such read is put together, and the end of the stream comes after the last one.
+use std.env
+use std.fs
+use std.net
+use std.proc
+
+BIG := 40000
+
+## Reads two records sent close together: the second must not need the socket to say it is readable.
+fn two_records(c net.Conn) !
+    time.sleep_ms(200)
+    a := c.read_bytes(1)?
+    print("first {a.text()}")
+    i := net.wait_readable([c], 3000)?
+    b := c.read_bytes(1)?
+    print("ready {i}, second {b.text()}")
+    c.write("next\n")?
+
+fn big_record(c net.Conn) !
+    mut n := 0
+    mut sum := 0
+    while n < BIG
+        got := c.read_bytes(BIG - n)?
+        if got.len() == 0
+            break
+        n += got.len()
+        for x in got
+            sum += x.to_int()
+    print("big {n} bytes, sum {sum}")
+    c.write("next\n")?
+
+## Three records wait when the relay starts; each must reach the other end.
+fn relayed(c net.Conn, back net.Listener) !
+    time.sleep_ms(200)
+    b := net.connect("127.0.0.1", back.addr().split(":")[1].to_int() else 0)?
+    up, down := net.relay(c, b, 3000)?
+    print("relayed {up} up, {down} down")
+    b.close()
+
+fn backend(l net.Listener) !
+    c := l.accept()?
+    mut seen := List[str]()
+    for _ in 0..3
+        line := c.read_line()?
+        seen.push(line else "none")
+    c.write("got {seen}\n")?
+    c.close()
+
+fn serve(l net.Listener, back net.Listener) !
+    c := l.accept()?
+    two_records(c)?
+    big_record(c)?
+    c.close()
+    d := l.accept()?
+    relayed(d, back)?
+    d.close()
+
+fn client(port int) !
+    c := net.connect("127.0.0.1", port)?
+    c.start_tls("a.test")?
+    c.write("A")?
+    c.write("B")?
+    c.read_line()?
+    c.write_bytes(bytes.from_list([(i % 251).to_u8() for i in 0..BIG]))?
+    c.read_line()?
+    end := c.read_line()?
+    print("client end {end == none}")
+    c.close()
+    d := net.connect("127.0.0.1", port)?
+    d.start_tls("a.test")?
+    for w in ["one", "two", "three"]
+        d.write("{w}\n")?
+    line := d.read_line()?
+    print(line else "none")
+    d.close()
+
+fn main() !
+    args := env.args()
+    if args.len() == 2 and args[0] == "client"
+        client(args[1].to_int() else 0)?
+        return
+    dir := fs.make_temp_dir("ail-ahead-")?
+    fs.write_text("{dir}/ca.pem", ca_pem())?
+    l := net.listen_tls_certs("127.0.0.1:0", [net.TlsCert(cert: a_pem(), key: a_key())], [])?
+    back := net.listen("127.0.0.1:0")?
+    t := spawn serve(l, back)
+    b := spawn backend(back)
+    mut opts := proc.options()
+    opts.env = {"SSL_CERT_FILE": "{dir}/ca.pem"}
+    opts.timeout_ms = 60000
+    out := proc.run_with(env.program(), ["client", l.addr().split(":")[1]], opts)?
+    t.wait()?
+    b.wait()?
+    print(out.out.trim())
+    l.close()
+    back.close()
+    fs.remove("{dir}/ca.pem")?
+    fs.remove(dir)?
+
+## The test CA (ECDSA P-256, valid to 2126); never trusted outside this test.
+fn ca_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBmjCCAUGgAwIBAgIUcd5EJACTmbXtQ2xd++iTC8tDz7cwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjAaMRgwFgYDVQQDDA9BSUwgU05JIFRlc3QgQ0EwWTATBgcq",
+        "hkjOPQIBBggqhkjOPQMBBwNCAAT/vno0N73tWxGIepVLdmtS9dszlI+IZAc6Ck5X",
+        "ooV2CHkbuFx2mmkvEOdhjCDzThTUeswWqO27EPlKITzl5ynRo2MwYTAdBgNVHQ4E",
+        "FgQUDhhyiS5nCWLj7lvDiEKWI3LdGCQwHwYDVR0jBBgwFoAUDhhyiS5nCWLj7lvD",
+        "iEKWI3LdGCQwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZI",
+        "zj0EAwIDRwAwRAIgPi2Ba+EOJJKW0WoJk5yzNjRlrEn8T07lDW8c3PL5mVkCICDr",
+        "yLDhHUh7/ENuyyFXML14JsJATcMivu0PB8JA7Snr",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## A leaf for `a.test`, issued by the test CA.
+fn a_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBszCCAVmgAwIBAgIUIhutvET7iPfL6bsUT2ahH+R22UYwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjARMQ8wDQYDVQQDDAZhLnRlc3QwWTATBgcqhkjOPQIBBggq",
+        "hkjOPQMBBwNCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/7Oh9LRHJthKfS5RJBN7/",
+        "hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtfo4GDMIGAMBEGA1UdEQQKMAiCBmEu",
+        "dGVzdDATBgNVHSUEDDAKBggrBgEFBQcDATALBgNVHQ8EBAMCB4AwCQYDVR0TBAIw",
+        "ADAdBgNVHQ4EFgQUOdgBVZOuNQgdcWZSJVNXuIbNeqgwHwYDVR0jBBgwFoAUDhhy",
+        "iS5nCWLj7lvDiEKWI3LdGCQwCgYIKoZIzj0EAwIDSAAwRQIgBCjWJVjtzIsa4tFv",
+        "mVdKEBwa/L1ZNsQZhvrjGWm3h6YCIQCDoWEq3ZjSsRghGV1Vbgbh+DQOxigsc2Zz",
+        "83Eg8CAiNQ==",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## Its key, PKCS#8.
+fn a_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgB6fGd3kxIQ+FS7qa",
+        "GKjKh7zqwT1BzC5z6yowqj39dJuhRANCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/",
+        "7Oh9LRHJthKfS5RJBN7/hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtf",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")
