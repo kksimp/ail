@@ -11,6 +11,16 @@ MAX_DEPTH := 32
 ## inside as plain.
 LINK_DEPTH := 6
 
+## The most missing table cells a document has filled with empty ones (std.markdown.8).
+MAX_PAD := 65536
+
+## The longest label of a reference link (std.markdown.11).
+MAX_LABEL := 999
+
+## The fewest characters of destinations and titles that reference links may
+## copy into a document (std.markdown.11); a longer text may copy its own length.
+MIN_EXPANSION := 100000
+
 ## Link schemes that `render` writes as links (std.markdown.10).
 SAFE_SCHEMES := ["http", "https", "mailto", "tel", "ftp", "sms"]
 
@@ -118,6 +128,13 @@ struct Marker
     width int
     empty bool
 
+## What is left of a document's limits (std.markdown.8, std.markdown.11).
+struct Limits
+    ## Characters that reference links may still copy.
+    refs int
+    ## Empty table cells that may still be added.
+    pad int
+
 struct Tok
     kind int
     node Inline
@@ -126,6 +143,8 @@ struct Tok
     orig int
     open bool
     close bool
+    ## How deep the spans inside `node` nest.
+    deep int
 
 struct LinkRes
     ok bool
@@ -383,14 +402,24 @@ fn align_of(c str) str
     ""
 
 ## The cells of one row, padded or cut to `cols` and read as inline text.
-fn table_cells(line str, cols int, depth int, defs Map[str, str]) List[List[Inline]]
+fn table_cells(
+    line str,
+    cols int,
+    depth int,
+    defs Map[str, str],
+    mut limits Limits,
+) List[List[Inline]]
     cells := split_row(line)
     mut out := List[List[Inline]]()
     for i in 0..cols
         mut text := ""
         if i < cells.len()
             text = cells[i]
-        out.push(parse_inline(text, depth, true, defs))
+        elif limits.pad > 0
+            limits.pad -= 1
+        else
+            break
+        out.push(parse_inline(text, depth, true, defs, mut limits))
     out
 
 ## ---------------------------------------------------------------- blocks
@@ -580,7 +609,7 @@ fn Tree.table(mut self, line str, at int) bool
     id := self.top()
     n := self.nodes[id].lines.len()
     head := self.nodes[id].lines[n - 1]
-    if def_count(self.nodes[id].lines) == n or not table_start(head, line)
+    if not table_start(head, line) or def_count(self.nodes[id].lines) == n
         return false
     mut t := id
     if n > 1
@@ -722,25 +751,27 @@ fn has_gap(nodes List[Node], ids List[int]) bool
             return true
     false
 
-fn build_all(nodes List[Node], ids List[int], defs Map[str, str]) List[Block]
+fn build_all(nodes List[Node], ids List[int], defs Map[str, str], mut limits Limits) List[Block]
     mut out := List[Block]()
     for id in ids
-        build(nodes, id, defs, mut out)
+        build(nodes, id, defs, mut out, mut limits)
     out
 
 ## Adds the block of node `id` to `out`; a paragraph of definitions alone gives none.
-fn build(nodes List[Node], id int, defs Map[str, str], mut out List[Block])
+fn build(nodes List[Node], id int, defs Map[str, str], mut out List[Block], mut limits Limits)
     kids := nodes[id].kids
     lines := nodes[id].lines
     kind := nodes[id].kind
     if kind == QUOTE
-        out.push(Block.Quote(kids: build_all(nodes, kids, defs)))
+        out.push(Block.Quote(kids: build_all(nodes, kids, defs, mut limits)))
     elif kind == LIST
         m := nodes[id].marker
         mut loose := has_gap(nodes, kids)
         for k in kids
             loose = loose or has_gap(nodes, nodes[k].kids)
-        items := [build_all(nodes, nodes[k].kids, defs) for k in kids]
+        mut items := List[List[Block]]()
+        for k in kids
+            items.push(build_all(nodes, nodes[k].kids, defs, mut limits))
         list := Block.ListBlock(ordered: m.ordered, start: m.start, tight: not loose, items: items)
         out.push(list)
     elif kind == RULE
@@ -756,22 +787,24 @@ fn build(nodes List[Node], id int, defs Map[str, str], mut out List[Block])
     elif kind == TABLE
         aligns := [align_of(c) for c in split_row(lines[1])]
         cols := aligns.len()
-        head := table_cells(lines[0], cols, 0, defs)
-        rows := [table_cells(l, cols, 0, defs) for l in lines[2..lines.len()]]
+        head := table_cells(lines[0], cols, 0, defs, mut limits)
+        mut rows := List[List[List[Inline]]]()
+        for l in lines[2..lines.len()]
+            rows.push(table_cells(l, cols, 0, defs, mut limits))
         out.push(Block.Table(aligns: aligns, head: head, rows: rows))
     else
         first := if nodes[id].last > nodes[id].first or kind == PARA then def_count(lines) else 0
         if first == lines.len()
             return
         text := trim_ws(lines[first..lines.len()].join("\n"), true)
-        inl := parse_inline(text, 0, true, defs)
+        inl := parse_inline(text, 0, true, defs, mut limits)
         if kind == HEAD
             out.push(Block.Heading(level: nodes[id].level, kids: inl))
         else
             out.push(Block.Para(kids: inl))
 
 ## The blocks of `lines`.
-fn parse_blocks(lines List[str]) List[Block]
+fn parse_blocks(lines List[str], mut limits Limits) List[Block]
     mut tree := Tree(nodes: [node_of(DOC, 0)], open: [0])
     for i in 0..lines.len()
         tree.line(lines[i], i)
@@ -782,15 +815,24 @@ fn parse_blocks(lines List[str]) List[Block]
                 d := parse_def(l)
                 if not defs.contains(d[0])
                     defs[d[0]] = "{d[1]}\n{d[2]}"
-    build_all(tree.nodes, tree.nodes[0].kids, defs)
+    build_all(tree.nodes, tree.nodes[0].kids, defs, mut limits)
 
 ## ---------------------------------------------------------------- inline
 
 fn node_tok(x Inline) Tok
-    Tok(kind: 0, node: x, ch: ' ', n: 0, orig: 0, open: false, close: false)
+    Tok(kind: 0, node: x, ch: ' ', n: 0, orig: 0, open: false, close: false, deep: 0)
 
 fn delim_tok(ch char, n int, orig int, open bool, close bool) Tok
-    Tok(kind: 1, node: Inline.Text(content: ""), ch: ch, n: n, orig: orig, open: open, close: close)
+    Tok(
+        kind: 1,
+        node: Inline.Text(content: ""),
+        ch: ch,
+        n: n,
+        orig: orig,
+        open: open,
+        close: close,
+        deep: 0,
+    )
 
 ## The inlines of a token list; delimiters left over are text.
 fn to_inlines(toks List[Tok]) List[Inline]
@@ -818,47 +860,106 @@ fn pairs_ok(o Tok, t Tok) bool
             return false
     true
 
-## Pairs the delimiter runs of `input` into `Emph`, `Strong` and `Strike`.
+## The delimiter runs of the tokens read so far that may still open a span.
+## `at` holds their places in the token list and `deep` how deep the spans
+## after each one (up to the next) nest.
+struct Openers
+    at List[int]
+    deep List[int]
+
+## Notes that a span nesting `deep` deep now ends the token list.
+fn Openers.holds(mut self, deep int)
+    if self.at.len() > 0
+        last := self.at.len() - 1
+        if deep > self.deep[last]
+            self.deep[last] = deep
+
+## Drops the runs from index `i` on, passing the depth of what follows them to
+## the run before, and returns that depth.
+fn Openers.drop_from(mut self, i int) int
+    mut deep := 0
+    while self.at.len() > i
+        d := self.deep.pop() else 0
+        if d > deep
+            deep = d
+        _ := self.at.pop()
+    self.holds(deep)
+    deep
+
+## Pairs the delimiter runs of `input` into `Emph`, `Strong` and `Strike`. The
+## work is linear: a run that found no opener is not searched for again below
+## that point (`bottom`), and spans stop at `MAX_DEPTH` (std.markdown.11).
 fn process_emphasis(input List[Tok]) List[Tok]
-    mut toks := input
-    mut j := 0
-    while j < toks.len()
-        t := toks[j]
-        if t.kind == 1 and t.close and t.n > 0
-            mut i := j - 1
-            mut found := -1
-            while i >= 0 and found < 0
-                o := toks[i]
-                if o.kind == 1 and o.open and o.n > 0 and o.ch == t.ch and pairs_ok(o, t)
-                    if t.ch != '~' or (o.n >= 2 and t.n >= 2)
-                        found = i
-                i -= 1
-            if found >= 0
-                o := toks[found]
+    mut out := List[Tok]()
+    mut open := Openers(at: List[int](), deep: List[int]())
+    # One floor for each kind of closer: character, flanking and length mod 3.
+    mut bottom := [0 for _ in 0..18]
+    for tok in input
+        mut t := tok
+        if t.kind == 1 and t.close
+            mut key := t.orig % 3
+            if t.open
+                key += 3
+            if t.ch == '_'
+                key += 6
+            elif t.ch == '~'
+                key += 12
+            while t.n > 0
+                mut i := open.at.len() - 1
+                mut found := -1
+                while i >= bottom[key] and found < 0
+                    o := out[open.at[i]]
+                    if o.ch == t.ch and pairs_ok(o, t)
+                        if t.ch != '~' or (o.n >= 2 and t.n >= 2)
+                            found = i
+                    i -= 1
+                if found < 0
+                    bottom[key] = open.at.len()
+                    break
+                place := open.at[found]
+                o := out[place]
+                mut deep := 0
+                for k in found..open.at.len()
+                    if open.deep[k] > deep
+                        deep = open.deep[k]
+                if deep >= MAX_DEPTH
+                    # std.markdown.11: too deep, so these runs stay text.
+                    _ := open.drop_from(found)
+                    for k in 0..18
+                        if bottom[k] > open.at.len()
+                            bottom[k] = open.at.len()
+                    continue
                 mut take := 1
                 if o.n >= 2 and t.n >= 2
                     take = 2
-                inner := to_inlines(toks[found + 1..j])
+                inner := to_inlines(out[place + 1..out.len()])
                 mut node := Inline.Emph(kids: inner)
                 if t.ch == '~'
                     node = Inline.Strike(kids: inner)
                 elif take == 2
                     node = Inline.Strong(kids: inner)
-                mut rebuilt := toks[0..found]
+                _ := open.drop_from(found)
+                for k in 0..18
+                    if bottom[k] > open.at.len()
+                        bottom[k] = open.at.len()
+                while out.len() > place
+                    _ := out.pop()
                 if o.n - take > 0
-                    rebuilt.push(delim_tok(o.ch, o.n - take, o.orig, o.open, o.close))
-                rebuilt.push(node_tok(node))
-                slot := rebuilt.len()
-                if t.n - take > 0
-                    rebuilt.push(delim_tok(t.ch, t.n - take, t.orig, t.open, t.close))
-                rebuilt.extend(toks[j + 1..toks.len()])
-                toks = rebuilt
-                j = slot
-            else
-                j += 1
-        else
-            j += 1
-    toks
+                    open.at.push(out.len())
+                    open.deep.push(0)
+                    out.push(delim_tok(o.ch, o.n - take, o.orig, o.open, o.close))
+                mut made := node_tok(node)
+                made.deep = deep + 1
+                out.push(made)
+                open.holds(deep + 1)
+                t.n -= take
+        if t.kind == 1 and t.n <= 0
+            continue
+        if t.kind == 1 and t.open
+            open.at.push(out.len())
+            open.deep.push(0)
+        out.push(t)
+    out
 
 ## The table of `ENTITY_LIST`: name, code point, name, code point, ...
 fn entity_table(src str) Map[str, int]
@@ -954,11 +1055,21 @@ fn code_span_end(cs List[char], p int) int
             i += 1
     p
 
-## The index of the `]` that closes the `[` before `first`, or -1.
-fn bracket_end(cs List[char], first int) int
-    mut depth := 1
-    mut i := first
-    while i < cs.len()
+## Where the `[`s of one text close, worked out as they are asked for, so each
+## part of the text is read once.
+struct Brackets
+    ## `[` index to its `]`, or -1 when none closes it or the two hold brackets
+    ## nested more than `MAX_DEPTH` deep (std.markdown.11).
+    close Map[int, int]
+
+## The index of the `]` that closes the `[` at `p`, or -1.
+fn Brackets.end(mut self, cs List[char], p int) int
+    if known := self.close.get(p)
+        return known
+    mut open := [p]
+    mut tall := [0]
+    mut i := p + 1
+    while i < cs.len() and open.len() > 0
         c := cs[i]
         if c == '\\'
             i += 2
@@ -970,16 +1081,21 @@ fn bracket_end(cs List[char], first int) int
                 while i < cs.len() and cs[i] == '`'
                     i += 1
         elif c == '['
-            depth += 1
+            open.push(i)
+            tall.push(0)
             i += 1
         elif c == ']'
-            depth -= 1
-            if depth == 0
-                return i
+            at := open.pop() else 0
+            height := (tall.pop() else 0) + 1
+            self.close[at] = if height > MAX_DEPTH then -1 else i
+            if tall.len() > 0 and height > tall[tall.len() - 1]
+                tall[tall.len() - 1] = height
             i += 1
         else
             i += 1
-    -1
+    for at in open
+        self.close[at] = -1
+    self.close.get(p) else -1
 
 fn skip_ws(cs List[char], first int) int
     mut i := first
@@ -1023,6 +1139,9 @@ fn parse_dest(cs List[char], p int) Dest
                 buf.push(cs[i])
                 i += 1
             elif c == '('
+                # std.markdown.11: parentheses nest at most this deep.
+                if depth >= MAX_DEPTH
+                    return dest_fail()
                 depth += 1
                 buf.push(c)
                 i += 1
@@ -1096,25 +1215,33 @@ fn inline_plain(kids List[Inline]) str
     out.join("")
 
 ## A link or image whose `[` is at `p` (the `!` is at `p - 1` for an image).
-fn try_link(cs List[char], p int, image bool, depth int, defs Map[str, str]) LinkRes
+fn try_link(
+    cs List[char],
+    p int,
+    image bool,
+    depth int,
+    defs Map[str, str],
+    mut pairs Brackets,
+    mut limits Limits,
+) LinkRes
     bad := LinkRes(ok: false, stop: p, node: Inline.SoftBreak)
-    close := bracket_end(cs, p + 1)
+    close := pairs.end(cs, p)
     if close < 0
         return bad
-    inner := cs[p + 1..close].join("")
     mut d := dest_fail()
     if close + 1 < cs.len() and cs[close + 1] == '('
         d = parse_dest(cs, close + 1)
-    if d.stop < 0
-        d = ref_dest(cs, close, inner, defs)
+    if d.stop < 0 and defs.len() > 0
+        d = ref_dest(cs, p, close, defs, mut limits)
     if d.stop < 0
         return bad
+    inner := cs[p + 1..close].join("")
     deep := depth < LINK_DEPTH
     if image
-        alt := inline_plain(parse_inline_x(inner, depth + 1, deep, false, defs))
+        alt := inline_plain(parse_inline_x(inner, depth + 1, deep, false, defs, mut limits))
         img := Inline.Image(src: d.href, title: d.title, alt: alt)
         return LinkRes(ok: true, stop: d.stop, node: img)
-    kids := parse_inline_x(inner, depth + 1, deep, false, defs)
+    kids := parse_inline_x(inner, depth + 1, deep, false, defs, mut limits)
     if has_link(kids)
         return bad
     LinkRes(ok: true, stop: d.stop, node: Inline.Link(href: d.href, title: d.title, kids: kids))
@@ -1138,20 +1265,30 @@ fn label_end(cs List[char], first int) int
             i += 1
     -1
 
-## The destination of the reference that follows the `]` at `close`: `[x][label]`, `[x][]` or `[x]`.
-fn ref_dest(cs List[char], close int, inner str, defs Map[str, str]) Dest
-    mut key := label_key(inner)
+## The destination of the reference that follows the `]` at `close` of the `[`
+## at `p`: `[x][label]`, `[x][]` or `[x]`.
+fn ref_dest(cs List[char], p int, close int, defs Map[str, str], mut limits Limits) Dest
+    mut from := p + 1
+    mut upto := close
     mut stop := close + 1
     if close + 1 < cs.len() and cs[close + 1] == '['
         # A `[` that starts no label leaves `[x]` a reference by itself.
         e := label_end(cs, close + 2)
         if e > close + 2
-            key = label_key(cs[close + 2..e].join(""))
+            from = close + 2
+            upto = e
         if e >= 0
             stop = e + 1
+    if upto - from > MAX_LABEL
+        return dest_fail()
+    key := label_key(cs[from..upto].join(""))
     if key == ""
         return dest_fail()
     entry := defs.get(key) else return dest_fail()
+    # std.markdown.11: references copy their definition, so their sum has a limit.
+    if entry.len() > limits.refs
+        return dest_fail()
+    limits.refs -= entry.len()
     parts := entry.split("\n")
     mut title := ""
     if parts.len() > 1
@@ -1171,7 +1308,7 @@ fn parse_def(line str) List[str]
     if cs.len() == 0 or cs[0] != '['
         return nope
     e := label_end(cs, 1)
-    if e < 0 or e + 1 >= cs.len() or cs[e + 1] != ':'
+    if e < 0 or e - 1 > MAX_LABEL or e + 1 >= cs.len() or cs[e + 1] != ':'
         return nope
     label := label_key(cs[1..e].join(""))
     rest := trim_all(cs[e + 2..cs.len()].join(""))
@@ -1216,19 +1353,20 @@ fn bare_url_end(cs List[char], p int) int
     while q < cs.len() and not cs[q].is_space() and cs[q] != '<'
         q += 1
     mut stop := q
+    mut opens := 0
+    mut closes := 0
+    for x in cs[p..q]
+        if x == '('
+            opens += 1
+        if x == ')'
+            closes += 1
     while stop > p + head
         c := cs[stop - 1]
         if "?!.,:*_~\"'".contains(c.to_str())
             stop -= 1
         elif c == ')'
-            mut opens := 0
-            mut closes := 0
-            for x in cs[p..stop]
-                if x == '('
-                    opens += 1
-                if x == ')'
-                    closes += 1
             if closes > opens
+                closes -= 1
                 stop -= 1
             else
                 break
@@ -1278,12 +1416,20 @@ fn url_boundary(cs List[char], p int) bool
     "(*_~".contains(cs[p - 1].to_str())
 
 ## The inline content of `text`. `links` is false inside a link text.
-fn parse_inline(text str, depth int, links bool, defs Map[str, str]) List[Inline]
-    parse_inline_x(text, depth, links, links, defs)
+fn parse_inline(text str, depth int, links bool, defs Map[str, str], mut limits Limits) List[Inline]
+    parse_inline_x(text, depth, links, links, defs, mut limits)
 
 ## `parse_inline` with `bare` apart from `links`: a bare `http://` link needs both.
-fn parse_inline_x(text str, depth int, links bool, bare bool, defs Map[str, str]) List[Inline]
+fn parse_inline_x(
+    text str,
+    depth int,
+    links bool,
+    bare bool,
+    defs Map[str, str],
+    mut limits Limits,
+) List[Inline]
     cs := text.chars()
+    mut pairs := Brackets(close: Map[int, int]())
     mut toks := List[Tok]()
     mut buf := List[char]()
     mut p := 0
@@ -1366,7 +1512,7 @@ fn parse_inline_x(text str, depth int, links bool, bare bool, defs Map[str, str]
         elif is_link_start(cs, p, links) and depth < MAX_DEPTH
             image := c == '!'
             start := if image then p + 1 else p
-            r := try_link(cs, start, image, depth, defs)
+            r := try_link(cs, start, image, depth, defs, mut pairs, mut limits)
             if r.ok
                 flush_text(mut toks, mut buf)
                 toks.push(node_tok(r.node))
@@ -1490,7 +1636,7 @@ fn render_cells(tag str, aligns List[str], cells List[List[Inline]], mut out Lis
     for i in 0..cells.len()
         mut attr := ""
         if aligns[i] != ""
-            attr = " align=\"{aligns[i]}\""
+            attr = " align=\"{esc(aligns[i])}\""
         out.push("<{tag}{attr}>")
         render_inlines(cells[i], mut out)
         out.push("</{tag}>\n")
@@ -1604,7 +1750,9 @@ pub fn parse(text str) List[Block]
     mut parts := norm.split("\n")
     if parts.len() > 1 and parts[parts.len() - 1] == ""
         parts = parts[0..parts.len() - 1]
-    parse_blocks(parts)
+    budget := text.len().max(MIN_EXPANSION)
+    mut limits := Limits(refs: budget, pad: MAX_PAD)
+    parse_blocks(parts, mut limits)
 
 ## `blocks` as HTML (std.markdown.9).
 pub fn render(blocks List[Block]) str

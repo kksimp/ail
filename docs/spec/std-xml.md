@@ -317,7 +317,8 @@ fn main() !
 character of the expression where the reader stopped (0 for a fault found in a value). `XPathKind` is
 `BadPath` (not valid XPath 1.0, or a wrong argument count), `Unsupported` (`std.xml.20`), `BadPrefix`
 (`std.xml.21`) and `BadType` (a step, `|`, `count` or `sum` on a value that is not a node-set; `select`
-on an expression that is not one). *(ADR 1300)*
+on an expression that is not one). An expression of more than 10 000 tokens, or with `(` and `[` nested
+more than 100 deep, is `BadPath`: reading and running it would exhaust the stack. *(ADR 1300)*
 
 ```ail rules=std.xml.22
 fn main() !

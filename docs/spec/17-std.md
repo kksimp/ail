@@ -4462,7 +4462,9 @@ which reads one YAML 1.2 document, in the subset these rules list, into the
 `Json` value ([std-json](std-json.md)): maps are `Obj` (members in document
 order, keys always `Str`), lists are `Arr`. An empty document, or one that is
 only comments, is `Null`. A leading byte order mark and `\r\n` line ends are
-accepted. *(ADR 1090)*
+accepted. Maps and lists, block and flow together, nest at most 512 deep;
+beyond that `parse` fails. `write` quotes a string that holds a byte order
+mark. *(ADR 1090)*
 
 **std.yaml.2** — A block map is `key: value` lines at one indentation; a block
 list is `- item` lines. A nested block is indented deeper than its parent; a
@@ -6675,7 +6677,7 @@ A `Num` that is whole and below 1e15 in size is an integer (`8000`), any other i
 
 #### More on std.toml.13
 
-Integers have no leading zeros (`01`), and a `_` sits only between two digits (`1__0`, `_1`, `1_`); an integer that does not fit 64 bits fails. A float has digits on both sides of its point (`1.`, `.5`) and after its exponent. `inf` and `nan` (with an optional sign) read as `Num`. A date, time or date-time has two-digit fields in range (a day that exists in its month and year, an hour below 24, a minute below 60, a second up to 60) and one `T`, `t` or space between date and time; a time needs seconds, and a date alone takes no offset. A control character other than a tab, in a string or a comment, fails, as does a carriage return that is not part of a line break and a backslash before a space in a `"""` string unless it ends the line. A multi-line string may end in one or two quotes before the closing three. A bare key is ASCII letters, digits, `_` and `-`. An inline table has no trailing comma.
+Integers have no leading zeros (`01`), and a `_` sits only between two digits (`1__0`, `_1`, `1_`); an integer that does not fit 64 bits fails. A float has digits on both sides of its point (`1.`, `.5`) and after its exponent. `inf` and `nan` (with an optional sign) read as `Num`. A date, time or date-time has two-digit fields in range (a day that exists in its month and year, an hour below 24, a minute below 60, a second up to 60) and one `T`, `t` or space between date and time; a time needs seconds, and a date alone takes no offset. A control character other than a tab, in a string or a comment, fails, as does a carriage return that is not part of a line break and a backslash before a space in a `"""` string unless it ends the line. A multi-line string may end in one or two quotes before the closing three. A bare key is ASCII letters, digits, `_` and `-`. An inline table has no trailing comma. A key or header of more than 512 parts fails, and so do arrays and inline tables nested more than 512 deep, so no text makes `parse` recurse without bound.
 
 #### More on std.toml.14
 

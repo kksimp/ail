@@ -1,0 +1,180 @@
+# The limits std's text parsers put on hostile input: nesting, repeated
+# expansion and work that grew with the square of the input.
+use std.csv
+use std.env
+use std.fs
+use std.graphql
+use std.ini
+use std.markdown
+use std.regex
+use std.toml
+use std.xml
+use std.yaml
+
+fn toml_of(text str) str
+    v := toml.parse(text) else e
+        return "{e}"
+    "ok {v.to_text().len()}"
+
+fn yaml_of(text str) str
+    v := yaml.parse(text) else e
+        return "{e}"
+    "ok {v.to_text().len()}"
+
+fn env_of(text str) str
+    v := ini.parse_env(text) else e
+        return "{e}"
+    "ok {v.len()}"
+
+fn regex_of(pattern str) str
+    _ := regex.compile(pattern) else e
+        return e.message
+    "ok"
+
+fn numbered(n int, f fn(int) str) str
+    mut out := List[str]()
+    for i in 0..n
+        out.push(f(i))
+    out.join("")
+
+fn deep_and_wide()
+    print(toml_of("a = {"[".repeat(512)}{"]".repeat(512)}"))
+    print(toml_of("a = {"[".repeat(200000)}"))
+    print(toml_of("{"a.".repeat(100000)}a = 1"))
+    print(toml_of(numbered(30000, |i| "k{i} = \{a.b = 1}\n")))
+    print(toml_of("[[a]]\n".repeat(30000)))
+    print(yaml_of("{"[".repeat(512)}{"]".repeat(512)}"))
+    print(yaml_of("[".repeat(200000)))
+    print(yaml_of("{"- ".repeat(512)}x"))
+    print(yaml_of("{"- ".repeat(5000)}x"))
+    print(yaml_of(numbered(50000, |i| "k{i}: 1\n")))
+    print(yaml_of("[\n{" 1,\n".repeat(30000)} 1]\n"))
+
+fn expansion()
+    mut bomb := "A0=xxxxxxxxxx\n"
+    for i in 1..10
+        one := "$\{A{i - 1}}"
+        bomb = "{bomb}A{i}={one.repeat(10)}\n"
+    print(env_of(bomb))
+    print(env_of("A=\"{"\n".repeat(30000)}"))
+    print(env_of("A=1\nB=\"x\n$\{A}\n\\\"\ny\" # end\n"))
+    print(env_of("A=\"$\{}\nB=1\n"))
+    print(
+        ini
+            .write(Json.Obj([
+                JsonMember("a\n[x]", Json.Str("1")),
+                JsonMember("[y] ;", Json.Str("2")),
+                JsonMember("s]\n[t", Json.Obj([JsonMember("k", Json.Str("\u{feff}'v'"))])),
+            ]))
+            .trim_end(),
+    )
+    print((yaml.parse(yaml.write(Json.Str("\u{feff}x"))) else Json.Null).as_str() == "\u{feff}x")
+
+fn markup()
+    stars := "*".repeat(400000)
+    print(markdown.html("{stars}a{stars}").count("<strong>"))
+    print(markdown.html("*a* ".repeat(50000)).count("<em>"))
+    print(markdown.html("{"*a **a ".repeat(20000)}b{" a** a*".repeat(20000)}").len() > 0)
+    print(markdown.html("[".repeat(100000)).len())
+    print(markdown.html("[a](".repeat(50000)).len())
+    print(markdown.html("[a](b (\\)".repeat(20000)).len())
+    print(markdown.html("{"[".repeat(5000)}x{"](u)".repeat(5000)}").count("<a "))
+    print(markdown.html("[{"(".repeat(40)}](u) [x]({"(".repeat(33)}{")".repeat(33)})").count("<a "))
+    print(markdown.html("http://a.b{")".repeat(100000)}").count("<a "))
+    wide := "{"|a".repeat(3000)}|\n{"|-".repeat(3000)}|\n{"a\n".repeat(3000)}"
+    print(markdown.html(wide).count("<td"))
+    refs := "[x]: http://e/{"u".repeat(20000)}\n\n{"[x] ".repeat(20000)}"
+    print(markdown.html(refs).count("<a "))
+    print(markdown.html("[{"k".repeat(1000)}]: /u\n\n[{"k".repeat(1000)}]").count("<a "))
+
+fn xpath_of(expr str) str
+    doc := xml.parse("<a/>") else e
+        return "{e}"
+    v := doc.xpath(expr) else e
+        return e.why
+    v.string()
+
+fn xml_of(text str) str
+    _ := xml.parse(text) else e
+        return "{e}"
+    "ok"
+
+fn gql_of(text str) str
+    _ := graphql.parse(text) else e
+        return "{e}"
+    "ok"
+
+fn trees()
+    attrs := numbered(100000, |i| "k{i}='1' ")
+    n := xml.parse("<a {attrs}/>") else e
+        print(e)
+        return
+    print(n.attrs().len())
+    print(xml_of("<a x='1' y='' x='2'/>"))
+    print(xpath_of("{"(".repeat(100)}1{")".repeat(100)}"))
+    print(xpath_of("{"(".repeat(100000)}1"))
+    print(xpath_of("{"1+".repeat(4999)}1"))
+    print(xpath_of("{"1+".repeat(100000)}1"))
+    print(xpath_of("{"-".repeat(9999)}1"))
+    print(gql_of("\{ a(x: 1e999) }"))
+
+fn patterns()
+    print(regex_of("(?:(?:(?:(?:)\{1000})\{1000})\{1000})\{1000}"))
+    print(regex_of("()".repeat(1000)))
+    print(regex_of("()".repeat(1001)))
+    print(regex_of("{"(a)".repeat(500)}a\{1000}a\{1000}"))
+    print(regex_of("[{"[:".repeat(100000)}]").len() > 2)
+    print(regex_of("[{"[:".repeat(100000)}").len() > 2)
+
+## The streaming reader and `parse` give the same rows for quoted fields that
+## span lines.
+fn streams() ! fs.IoError
+    path := "{env.get("TMPDIR") else "/tmp"}/std_text_limits.csv"
+    pieces := ["a", ",", "\"", "\n", "\"\"", "x y"]
+    mut x := 7
+    mut differ := 0
+    for _ in 0..400
+        mut text := List[str]()
+        x = (x * 48271 + 11) % 2147483647
+        for _ in 0..x % 14
+            x = (x * 48271 + 11) % 2147483647
+            text.push(pieces[x % 6])
+        s := text.join("")
+        fs.write_text(path, s)?
+        whole := csv.parse(s) else
+            continue
+        mut got := List[List[str]]()
+        mut rd := csv.open(path) else
+            continue
+        while true
+            row := rd.next() else
+                break
+            got.push(row else break)
+        if got != whole
+            differ += 1
+    print("stream differences: {differ}")
+    fs.write_text(path, "a,\"{"\n".repeat(300000)}")?
+    print(first_row(path))
+    fs.remove(path)?
+
+fn first_row(path str) str
+    mut rd := csv.open(path) else e
+        return "{e}"
+    _ := rd.next() else e
+        return "{e}"
+    "a row"
+
+fn wide_csv()
+    rows := csv.parse("{",".repeat(200000)}\n{"\n".repeat(200000)}") else e
+        print(e)
+        return
+    print(rows.len())
+
+fn main() !
+    deep_and_wide()
+    expansion()
+    markup()
+    trees()
+    patterns()
+    wide_csv()
+    streams()?
