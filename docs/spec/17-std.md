@@ -2243,9 +2243,11 @@ loop over `accept`, usually in tasks. *(ADR 0419)*
 requests and answers the rest itself, with a plain-text body, without
 showing them to the program: `400` for a malformed request line or header
 (including whitespace before a colon, a folded line, a missing `Host` in
-HTTP/1.1, a non-numeric or repeated `Content-Length`, both `Content-Length`
-and `Transfer-Encoding`, or a bad chunk), `413` for a body over 16 MiB,
-`431` for a head over 64 KiB, `408` when a connection takes more than 10
+HTTP/1.1, a second `Host`, a non-numeric or repeated `Content-Length`, both `Content-Length`
+and `Transfer-Encoding`, `Transfer-Encoding` in HTTP/1.0, or a bad chunk: a chunk-size line over
+4 KiB, space before the size, or a bare CR, LF or other control character but tab in a
+chunk-size line or a trailer), `413` for a body over 16 MiB or over 16 MiB of chunk framing,
+`431` for a head or a chunked body's trailers over 64 KiB, `408` when a connection takes more than 10
 seconds to send a whole request, `501` for a transfer coding other than
 `chunked`, and `505` for another HTTP version. `Expect: 100-continue` is
 answered with `100 Continue`. `Request.path` is the target before `?`, as

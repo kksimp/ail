@@ -15,6 +15,10 @@
 ## in `NET_ADDR`.
 
 SERVE_MAX_BODY := 16777216
+# std.net.10: the longest chunk-size line (with its extensions), and the most of a chunked
+# body that may be framing and not data.
+SERVE_CHUNK_LINE := 4096
+SERVE_MAX_FRAMING := 16777216
 SERVE_REQUEST_MS := 10000
 SERVE_EXCHANGE := 2
 # A connection that kept alive waits this long for its next request (std.net.22).
@@ -372,32 +376,51 @@ fn serve_head(p int, end int, req int, st int) int
     store64(req + 24, headers)
     0
 
+## Whether the bytes `from` to `to` of `p` have a control character other than a tab: a
+## bare CR or LF in a chunk-size line or a trailer is a line break to some proxies (std.net.10).
+fn serve_ctl(p int, from int, to int) bool
+    for i in from..to
+        c := load8(p + i)
+        if c == 127 or (c < 32 and c != 9)
+            return true
+    false
+
 ## The chunked body in the `n` bytes at `p` into `body`: 1 when complete (its
 ## length in `used`), 0 when more must arrive, or a status (message in `st`).
+## What is waited for is bounded: a size line, the trailers and all the framing together.
 fn serve_chunks(p int, n int, body int, used int, st int) int
     store64(body + 8, 0)
     mut at := 0
     while true
+        if at - load64(body + 8) > SERVE_MAX_FRAMING
+            return serve_bad(st, 413, "the request body's chunk framing is too large")
         i := serve_crlf(p, at, n)
+        if (if i < 0 then n else i) - at > SERVE_CHUNK_LINE
+            return serve_bad(st, 400, "a chunk-size line is too long")
         if i < 0
             return 0
+        if serve_ctl(p, at, i)
+            return serve_bad(st, 400, "a bad chunk size")
         mut e := serve_index(p, at, i, 59)
         if e < 0
             e = i
-        mut s := at
-        while s < e and (load8(p + s) == 32 or load8(p + s) == 9)
-            s += 1
-        while e > s and (load8(p + e - 1) == 32 or load8(p + e - 1) == 9)
+        # RFC 9112 7.1: space is allowed before the `;`, not before the size.
+        while e > at and (load8(p + e - 1) == 32 or load8(p + e - 1) == 9)
             e -= 1
-        size := http_number(os_str_from(p + s, e - s), true)
+        size := http_number(os_str_from(p + at, e - at), true)
         if size < 0
             return serve_bad(st, 400, "a bad chunk size")
         at = i + 2
         if size == 0
+            trailers := at
             while true
                 j := serve_crlf(p, at, n)
+                if (if j < 0 then n else j) - trailers > HTTP_MAX_HEAD
+                    return serve_bad(st, 431, "the request trailers are too large")
                 if j < 0
                     return 0
+                if serve_ctl(p, at, j)
+                    return serve_bad(st, 400, "a trailer has a control character")
                 empty := j == at
                 at = j + 2
                 if empty
