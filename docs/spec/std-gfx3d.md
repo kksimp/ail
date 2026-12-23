@@ -172,6 +172,15 @@ the surface's normal and the direction halfway to the light and to the camera,
 in the light's color whatever the surface's. `camera.eye()` is where the camera
 stands, `none` for one that sees along parallel lines. *(ADR 1692)*
 
+**std.gfx3d.29** — `renderer.timings()` is what the last frame drawn or
+presented cost, or `none` before the first: `gpu_ms`, the passes `shadows_ms`,
+`opaque_ms` and `see_through_ms`, `copy_ms` (getting the picture to the window
+or into the program), `cpu_ms` (the program preparing it), and the `draws` and
+`triangles` of the picture without the shadow map's. A time is `none` where the
+device cannot say: Metal gives no `opaque_ms` or `see_through_ms`, and the CPU
+rasteriser gives `cpu_ms` alone, its whole drawing time. A tile-based GPU may
+report a pass's share only roughly. *(ADR 1692)*
+
 ## Examples
 
 ```ail rules=std.gfx3d.1,std.gfx3d.2,std.gfx3d.3,std.gfx3d.4,std.gfx3d.6,std.gfx3d.7
@@ -324,4 +333,19 @@ fn main() ! app.AppError
     cube := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
     mut a := Spin(view: viewport.new("v", 640, 400), renderer: r, cube: cube, angle: 0.0)
     app.run(mut a)?
+```
+
+```ail rules=std.gfx3d.29
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    cube := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 5.0), origin, 60.0, 1.0)
+    item := gfx3d.Instance(mesh: cube, at: origin, color: 0x3070c0)
+    _ := r.render(gfx3d.scene(cam, [item], 0), 64, 64)?
+    if t := r.timings()
+        print("{t.draws} {t.triangles} {t.cpu_ms >= 0.0}")
 ```

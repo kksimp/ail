@@ -167,6 +167,8 @@ pub struct Metal
     loaded List[Loaded]
     ## The textures uploaded, after the plain white one that untextured items use.
     textures List[int]
+    ## What the last frame cost, without its counts (std.gfx3d.29).
+    pub timings gfx3d.Timings?
 
 fn address(p *u8) int
     unsafe
@@ -351,6 +353,7 @@ pub fn open() Metal ! MetalError
         h: 0,
         loaded: [],
         textures: [],
+        timings: none,
     )
 
 ## A texture of `format`: 4 samples and private to the GPU, or one sample that
@@ -468,6 +471,13 @@ pub fn send_surface(name str, s Shared) ! MetalError
         mem.free(ptr_of(message))
         if sent != 0
             return MetalError(why: "std.gfx3d.9: cannot send a surface to the app host ({sent})")
+
+## A time of a finished command buffer in seconds, read through key-value coding
+## as text, so that `objc_msgSend` needs no floating-point return.
+fn gpu_seconds(command int, key str) float
+    text := msg0(msg1(command, "valueForKey:", ns_string(key)), "stringValue")
+    unsafe
+        mem.from_cstr(ptr_of(msg0(text, "UTF8String"))).to_float() else 0.0
 
 fn Metal.resize(mut self, w int, h int) ! MetalError
     if self.w == w and self.h == h
@@ -753,6 +763,7 @@ fn Metal.run(
     dst *u8,
 ) ! MetalError
     swap := target == 0
+    start := time.mono_ns()
     self.resize(w, h)?
     self.load(meshes)
     self.load_textures(textures)?
@@ -769,8 +780,12 @@ fn Metal.run(
     command := msg0(self.queue, "commandBuffer")
     shadows := scene.light.shadows
     lm := if shadows then scene.light_matrix(meshes) else gfx3d.identity()
+    # The shadow map has its own command buffer, so that its GPU time is known.
+    mut first_command := command
     if shadows
-        self.encode_map(command, scene, lm)?
+        first_command = msg0(self.queue, "commandBuffer")
+        self.encode_map(first_command, scene, lm)?
+        msg0(first_command, "commit")
     enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
     unsafe
         u := mem.alloc(UNIFORM_FLOATS * 4, 0.to_u8())
@@ -820,9 +835,11 @@ fn Metal.run(
             msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, mesh.count)
         mem.free(u)
     msg0(enc, "endEncoding")
+    prepared := time.mono_ns()
     msg0(command, "commit")
     msg0(command, "waitUntilCompleted")
     status := msg0(command, "status")
+    copying := time.mono_ns()
     if status == 4 and target == 0
         # An MTLRegion (origin x, y, z, size w, h, d) is passed by reference.
         unsafe
@@ -844,3 +861,19 @@ fn Metal.run(
             mem.free(region)
     if status != 4
         return MetalError(why: "std.gfx3d.8: the frame did not complete (status {status})")
+    ended := gpu_seconds(command, "GPUEndTime")
+    began := gpu_seconds(first_command, "GPUStartTime")
+    shadow_ms := if shadows then (gpu_seconds(first_command, "GPUEndTime") - began)
+        * 1000.0 else 0.0
+    copy_ms := if swap then (time.mono_ns() - copying).to_float() / 1000000.0 else 0.0
+    # The passes inside one encoder have no times of their own.
+    self.timings = gfx3d.Timings(
+        gpu_ms: (ended - began) * 1000.0,
+        shadows_ms: shadow_ms,
+        opaque_ms: none,
+        see_through_ms: none,
+        copy_ms: copy_ms,
+        cpu_ms: (prepared - start).to_float() / 1000000.0,
+        draws: 0,
+        triangles: 0,
+    )

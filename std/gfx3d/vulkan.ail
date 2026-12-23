@@ -8,6 +8,7 @@ use std.gfx3d
 use std.gfx3d.spirv
 use std.image
 use std.mem
+use std.time
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateInstance(info int, alloc int, out int) i32
 
@@ -211,6 +212,38 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkQueueSubmit(
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkQueueWaitIdle(queue int) i32
 
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateQueryPool(
+    dev int,
+    info int,
+    alloc int,
+    out int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdResetQueryPool(
+    cb int,
+    pool int,
+    first int,
+    count int,
+)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdWriteTimestamp(
+    cb int,
+    stage int,
+    pool int,
+    query int,
+)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetQueryPoolResults(
+    dev int,
+    pool int,
+    first int,
+    count int,
+    size int,
+    data int,
+    stride int,
+    flags int,
+) i32
+
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateSampler(dev int, info int, alloc int, out int) i32
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdCopyBufferToImage(
@@ -303,6 +336,13 @@ pub struct Vulkan
     ## Whether the instance and device can present to a window.
     windows bool
     window Window?
+    ## The timestamp queries of a frame (0 where the queue has none), the
+    ## nanoseconds of a tick and the bits of a timestamp that count.
+    stamps int
+    period float
+    mask int
+    ## What the last frame cost, without its counts (std.gfx3d.29).
+    pub timings gfx3d.Timings?
 
 # ---- Records: zeroed memory for the structures the loader reads ----
 
@@ -793,6 +833,85 @@ fn make_overlay_pipeline(device int, layout int, render_pass int) int ! VulkanEr
         check(vkCreateGraphicsPipelines(device, 0, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
     take(cell)
 
+## The timestamps a frame writes: its start, after the shadow map, at the first
+## see-through item, before the overlay and after the copy.
+STAMPS := 5
+
+## A query pool for a frame's timestamps with the tick length and valid bits, or
+## all zero where the queue family has none.
+fn stamp_pool(physical int, device int, family int)(int, float, int) ! VulkanError
+    count := rec(8)
+    u32_at(count, 0, 32)
+    families := rec(32 * 24)
+    props := rec(1040)
+    unsafe
+        vkGetPhysicalDeviceQueueFamilyProperties(physical, count, families)
+        vkGetPhysicalDeviceProperties(physical, props)
+    # VkQueueFamilyProperties.timestampValidBits and VkPhysicalDeviceLimits.timestampPeriod.
+    valid := read_u32(families, family * 24 + 8)
+    mut raw := List[u8]()
+    raw.push_u32_le(read_u32(props, 720))
+    period := bytes.from_list(raw).f32_le(0)
+    for r in [count, families, props]
+        release(r)
+    if valid == 0 or period <= 0.0
+        return (0, 0.0, 0)
+    # VkQueryPoolCreateInfo: VK_QUERY_TYPE_TIMESTAMP is 2.
+    a := info(11, 32)
+    u32_at(a, 20, 2)
+    u32_at(a, 24, STAMPS)
+    cell := rec(8)
+    unsafe
+        check(vkCreateQueryPool(device, a, 0, cell), "vkCreateQueryPool")?
+    release(a)
+    mask := if valid >= 64 then -1 else (1 << valid) - 1
+    (take(cell), period, mask)
+
+## Records timestamp `n`: the time all the commands before it have finished.
+fn Vulkan.stamp(self, n int)
+    if self.stamps != 0
+        unsafe
+            # BOTTOM_OF_PIPE is 0x2000.
+            vkCmdWriteTimestamp(self.command, 0x2000, self.stamps, n)
+
+## Starts a frame's timestamps.
+fn Vulkan.first_stamp(self)
+    if self.stamps != 0
+        unsafe
+            vkCmdResetQueryPool(self.command, self.stamps, 0, STAMPS)
+    self.stamp(0)
+
+## The finished frame's times; `cpu_ms` is what the program spent preparing it.
+fn Vulkan.measured(self, cpu_ms float) gfx3d.Timings ! VulkanError
+    mut times := gfx3d.Timings(
+        gpu_ms: none,
+        shadows_ms: none,
+        opaque_ms: none,
+        see_through_ms: none,
+        copy_ms: none,
+        cpu_ms: cpu_ms,
+        draws: 0,
+        triangles: 0,
+    )
+    if self.stamps == 0
+        return times
+    data := rec(STAMPS * 8)
+    unsafe
+        # VK_QUERY_RESULT_64_BIT is 1, WAIT 2.
+        check(
+            vkGetQueryPoolResults(self.device, self.stamps, 0, STAMPS, STAMPS * 8, data, 8, 3),
+            "vkGetQueryPoolResults",
+        )?
+    at := [read_i64(data, i * 8) for i in 0..STAMPS]
+    release(data)
+    ms := self.period / 1000000.0
+    times.gpu_ms = ((at[4] - at[0]) & self.mask).to_float() * ms
+    times.shadows_ms = ((at[1] - at[0]) & self.mask).to_float() * ms
+    times.opaque_ms = ((at[2] - at[1]) & self.mask).to_float() * ms
+    times.see_through_ms = ((at[3] - at[2]) & self.mask).to_float() * ms
+    times.copy_ms = ((at[4] - at[3]) & self.mask).to_float() * ms
+    times
+
 ## Opens the best Vulkan device that can draw: discrete over integrated over
 ## virtual over other over a CPU one.
 pub fn open() Vulkan ! VulkanError
@@ -888,6 +1007,7 @@ pub fn open() Vulkan ! VulkanError
             "vkAllocateCommandBuffers",
         )?
     command := take(command_cell)
+    stamps, period, mask := stamp_pool(physical, device, family)?
     render_pass := make_render_pass(device)?
     texture_layout := make_texture_layout(device)?
     layout := make_layout(device, texture_layout)?
@@ -914,6 +1034,10 @@ pub fn open() Vulkan ! VulkanError
         family: family,
         windows: windows,
         window: none,
+        stamps: stamps,
+        period: period,
+        mask: mask,
+        timings: none,
     )
 
 ## An image, its memory and its view. `aspect` is 1 for color, 2 for depth.
@@ -1581,6 +1705,7 @@ fn Vulkan.record(mut self, scene gfx3d.Scene, target Target, over bool)
             if item.alpha < 1.0
                 if not blending
                     blending = true
+                    self.stamp(2)
                     vkCmdBindPipeline(cb, 0, glass)
                 f32_at(constants, 12, item.alpha)
                 vkCmdSetBlendConstants(cb, constants)
@@ -1602,6 +1727,9 @@ fn Vulkan.record(mut self, scene gfx3d.Scene, target Target, over bool)
             vkCmdPushConstants(cb, layout, 0x11, 0, 128, push)
             # The instance number picks the light matrix.
             vkCmdDrawIndexed(cb, mesh.count, 1, 0, 0, k)
+        if not blending
+            self.stamp(2)
+        self.stamp(3)
         if over
             self.record_overlay(w)
         vkCmdEndRenderPass(cb)
@@ -1653,6 +1781,7 @@ pub fn Vulkan.draw(
     # Not a `requires`: the native backend can't report one on a function taking a pointer.
     if w <= 0 or h <= 0
         return VulkanError(why: "a picture needs a positive size")
+    start := time.mono_ns()
     target := self.sized(w, h)?
     self.load(meshes)?
     self.load_textures(textures)?
@@ -1668,21 +1797,30 @@ pub fn Vulkan.draw(
     u32_at(barrier, 20, 0x2000)
     cb := self.command
     self.begin()?
+    self.first_stamp()
     if scene.needs_lamps()
         self.set_lamps(scene)?
     if scene.light.shadows
         self.record_map(meshes, scene)?
+    self.stamp(1)
     self.record(scene, target, false)
     unsafe
         vkCmdCopyImageToBuffer(cb, target.images[1], 6, target.readback.buffer, 1, region)
         # Stages: transfer 0x1000, host 0x4000.
         vkCmdPipelineBarrier(cb, 0x1000, 0x4000, 0, 1, barrier, 0, 0, 0, 0)
+        self.stamp(4)
         check(vkEndCommandBuffer(cb), "vkEndCommandBuffer")?
+    prepared := time.mono_ns()
     self.submit()?
+    mut times := self.measured((prepared - start).to_float() / 1000000.0)?
+    copying := time.mono_ns()
     unsafe
         src := ptr_at(target.readback.map)
         for i in 0..w * h * 4
             dst.offset(i).write(src.offset(i).read())
+    if copy := times.copy_ms
+        times.copy_ms = copy + (time.mono_ns() - copying).to_float() / 1000000.0
+    self.timings = times
     release(region)
     release(barrier)
 
@@ -2136,6 +2274,7 @@ pub fn Vulkan.present(
     scene gfx3d.Scene,
 ) ! VulkanError
     mut win := self.window else return VulkanError(why: "std.gfx3d.10: no window is attached")
+    start := time.mono_ns()
     target := self.sized(win.w, win.h)?
     self.load(meshes)?
     self.load_textures(textures)?
@@ -2143,6 +2282,7 @@ pub fn Vulkan.present(
     i64_at(fences, 0, win.fence)
     index := rec(8)
     mut got := 0
+    waiting := time.mono_ns()
     for again in [false, true]
         unsafe
             got = vkAcquireNextImageKHR(
@@ -2172,6 +2312,7 @@ pub fn Vulkan.present(
     unsafe
         check(vkWaitForFences(self.device, 1, fences, 1, 1000000000), "vkWaitForFences")?
         check(vkResetFences(self.device, 1, fences), "vkResetFences")?
+    waited := time.mono_ns() - waiting
     image := win.images[read_u32(index, 0)]
     blit := rec(80)
     u32_at(blit, 0, 1)
@@ -2185,10 +2326,12 @@ pub fn Vulkan.present(
     u32_at(blit, 72, win.ph)
     u32_at(blit, 76, 1)
     self.begin()?
+    self.first_stamp()
     if scene.needs_lamps()
         self.set_lamps(scene)?
     if scene.light.shadows
         self.record_map(meshes, scene)?
+    self.stamp(1)
     self.record(scene, target, true)
     # Layouts: undefined 0, transfer destination 7, present 1000001002.
     self.transition(image, 0, 7, 0, 0x1000, 0x1000, 0x1000)
@@ -2196,9 +2339,12 @@ pub fn Vulkan.present(
         # Linear filter 1: the frame may be scaled to the window's pixels.
         vkCmdBlitImage(self.command, target.images[1], 6, image, 7, 1, blit, 1)
     self.transition(image, 7, 1000001002, 0x1000, 0, 0x1000, 0x2000)
+    self.stamp(4)
     unsafe
         check(vkEndCommandBuffer(self.command), "vkEndCommandBuffer")?
+    prepared := time.mono_ns()
     self.submit()?
+    self.timings = self.measured((prepared - start - waited).to_float() / 1000000.0)?
     chains := rec(8)
     i64_at(chains, 0, win.swapchain)
     a := info(1000001001, 64)

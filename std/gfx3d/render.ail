@@ -12,6 +12,7 @@ use std.gfx3d.soft
 use std.gfx3d.vulkan
 use std.image
 use std.mem
+use std.time
 
 pub error struct RenderError "{self.why}"
     pub why str
@@ -22,6 +23,7 @@ pub struct Renderer
     textures List[gfx3d.Texture]
     gpu metal.Metal?
     vk vulkan.Vulkan?
+    last gfx3d.Timings?
 
 ## The GPU when there is one std.gfx3d supports, else the CPU. `AIL_3D=software`
 ## picks the CPU.
@@ -32,17 +34,17 @@ pub fn open() Renderer
 
 ## The CPU rasteriser.
 pub fn software() Renderer
-    Renderer(meshes: [], textures: [], gpu: none, vk: none)
+    Renderer(meshes: [], textures: [], gpu: none, vk: none, last: none)
 
 ## The GPU, or an error that says why there is none.
 pub fn open_gpu() Renderer ! RenderError
     if fs.exists("/System/Library/CoreServices/SystemVersion.plist")
         made := metal.open() else err
             return RenderError(why: err.why)
-        return Renderer(meshes: [], textures: [], gpu: made, vk: none)
+        return Renderer(meshes: [], textures: [], gpu: made, vk: none, last: none)
     other := vulkan.open() else err
         return RenderError(why: err.why)
-    Renderer(meshes: [], textures: [], gpu: none, vk: other)
+    Renderer(meshes: [], textures: [], gpu: none, vk: other, last: none)
 
 ## `metal`, `vulkan` or `software`.
 pub fn Renderer.backend(self) str
@@ -83,6 +85,44 @@ pub fn Renderer.add_texture(mut self, img image.Image) int
     self.textures.push(gfx3d.texture(img))
     self.textures.len() - 1
 
+## What the last frame drawn or presented cost (std.gfx3d.29), or `none` before
+## the first.
+pub fn Renderer.timings(self) gfx3d.Timings?
+    self.last
+
+## Keeps the device's times of a finished frame of `scene`, with its counts.
+fn Renderer.keep_timings(mut self, measured gfx3d.Timings?, scene gfx3d.Scene)
+    mut times := measured else return
+    for n in scene.draw_order()
+        item := scene.items[n]
+        if item.mesh < 0 or item.mesh >= self.meshes.len()
+            continue
+        triangles := self.meshes[item.mesh].triangle_count()
+        if triangles > 0
+            times.draws += 1
+            times.triangles += triangles
+    self.last = times
+
+## The CPU rasteriser's picture of `scene`, timed.
+fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
+    start := time.mono_ns()
+    px := soft.draw(self.meshes, scene, w, h, textures: self.textures)
+    spent := (time.mono_ns() - start).to_float() / 1000000.0
+    self.keep_timings(
+        gfx3d.Timings(
+            gpu_ms: none,
+            shadows_ms: none,
+            opaque_ms: none,
+            see_through_ms: none,
+            copy_ms: none,
+            cpu_ms: spent,
+            draws: 0,
+            triangles: 0,
+        ),
+        scene,
+    )
+    px
+
 ## Draws `scene` as `w * h` RGBA pixels, rows from the top, at `dst`.
 pub fn Renderer.render_to(mut self, scene gfx3d.Scene, w int, h int, dst *u8) ! RenderError
     # Not a `requires`: the native backend can't report one on a function taking a pointer.
@@ -93,14 +133,16 @@ pub fn Renderer.render_to(mut self, scene gfx3d.Scene, w int, h int, dst *u8) ! 
         device.draw(self.meshes, self.textures, scene, w, h, dst) else err
             return RenderError(why: err.why)
         self.gpu = device
+        self.keep_timings(device.timings, scene)
         return
     if found := self.vk
         mut other := found
         other.draw(self.meshes, self.textures, scene, w, h, dst) else err
             return RenderError(why: err.why)
         self.vk = other
+        self.keep_timings(other.timings, scene)
         return
-    px := soft.draw(self.meshes, scene, w, h, textures: self.textures)
+    px := self.rasterize(scene, w, h)
     unsafe
         for i in 0..px.len()
             dst.offset(i).write(px[i])
@@ -148,6 +190,7 @@ pub fn Renderer.present(mut self, scene gfx3d.Scene) ! RenderError
     device.present(self.meshes, self.textures, scene) else err
         return RenderError(why: err.why)
     self.vk = device
+    self.keep_timings(device.timings, scene)
 
 ## Draws `scene` into `target`, with no copy through the program.
 pub fn Renderer.render_shared(
@@ -161,6 +204,7 @@ pub fn Renderer.render_shared(
     device.draw_shared(self.meshes, self.textures, scene, w, h, target) else err
         return RenderError(why: err.why)
     self.gpu = device
+    self.keep_timings(device.timings, scene)
 
 ## `scene` as a `w` by `h` picture.
 pub fn Renderer.render(mut self, scene gfx3d.Scene, w int, h int) image.Image ! RenderError
@@ -175,7 +219,7 @@ pub fn Renderer.render(mut self, scene gfx3d.Scene, w int, h int) image.Image ! 
             out = [block.offset(i).read() for i in 0..w * h * 4]
             mem.free(block)
     else
-        out = soft.draw(self.meshes, scene, w, h, textures: self.textures)
+        out = self.rasterize(scene, w, h)
     image.image(w, h, bytes.from_list(out)) else err
         return RenderError(why: err.why)
 
