@@ -62,6 +62,6 @@ tests: 15 (`ail test` lists them)
 
 ## watch (5 items)
 
-## x64 (936 items)
+## x64 (995 items)
 
 trimmed to fit 4000 tokens (~318); dropped: private items, doc comments, parameter names, members, contracts and examples (docs past their first sentence), fields, variants and test names, signatures (names only)
