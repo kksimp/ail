@@ -2074,6 +2074,66 @@ fn main()
     print(total)
 ```
 
+**native.stack.7** — native.stack.2 holds for a function that returns a tuple
+too. When a slot of the returned struct or tuple is always filled with an
+object the function builds for that slot and otherwise only reads, writes or
+lends (`(a.unit(), b.unit())`), that object is a part of the result and the
+caller provides it as well: the result and its parts all live in the caller's
+frame when the caller lends the result to no call and only reads, writes or
+lends each part it takes out, and are all allocated as before otherwise. A
+function whose result is handed over at a join, or whose result and parts
+exceed the frame's limit, has no parts. `AIL_OPT_OFF=sretparts` turns the
+parts off. *(ADR 1727)*
+
+```ail rules=native.stack.7
+struct V
+    x float
+    y float
+
+fn ends(a float, n int) (V, V)
+    mut s := 0.0
+    for k in 0..n
+        s += a + k.to_float()
+    (V(x: a, y: s), V(x: s, y: a))
+
+fn main()
+    mut kept := List[V]()
+    mut total := 0.0
+    for i in 0..3
+        low, high := ends(i.to_float(), 4)
+        total += low.y + high.x
+        kept.push(high)
+    print("{total} {kept[2].x}")
+```
+
+**native.stack.8** — native.stack.1 holds for a struct that is handed to a
+block parameter as well (a value picked in a branch, `p := if c then A(..)
+else B(..)`), when the parameter, and every parameter it is handed on to, is
+itself only read, written or lent. The object's place in the frame is fixed,
+so this applies only when the code that builds the object cannot run again
+while such a parameter still holds the object built there before: a value
+carried round a loop and read after the next one is built stays on the heap.
+Tuples that meet at a block parameter are replaced under native.sroa.2 as
+structs are. *(ADR 1727)*
+
+```ail rules=native.stack.8
+struct V
+    x float
+    y float
+
+fn dot(a V, b V) float
+    a.x * b.x + a.y * b.y
+
+fn main()
+    mut prev := V(x: 0.0, y: 0.0)
+    mut total := 0.0
+    for i in 0..5
+        cur := if i % 2 == 0 then V(x: i.to_float(), y: 1.0) else V(x: 1.0, y: i.to_float())
+        total += dot(prev, cur)
+        prev = cur
+    print(total)
+```
+
 **native.alloc.1** — A heap allocation of a small constant size (a struct,
 tuple or enum object of at most 56 bytes, a list made with room for 1 to 29
 elements) may take its block from the running thread's allocation cache in the

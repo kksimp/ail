@@ -10,7 +10,7 @@
 ## Where the object a function returns is built: the constant size of the
 ## `rt.obj_new` behind every `return`, 0 when the function doesn't qualify.
 fn sret_size(f Func) int
-    if not st_is_struct(f.ret)
+    if not sret_object(f.ret)
         return 0
     mut consts := Map[int, int]()
     for blk in f.blocks
@@ -139,7 +139,7 @@ fn sret_scalar(t Ty) bool
         _ => false
 
 ## Give `f` its result parameter: the returned objects become that parameter.
-fn sret_callee(mut f Func)
+fn sret_callee(mut f Func, parts List[int])
     mut consts := Map[int, int]()
     for blk in f.blocks
         for i in blk.insts
@@ -161,6 +161,25 @@ fn sret_callee(mut f Func)
     f.names.push("out")
     f.blocks[0].params.push(out)
     f.params.push(out)
+    # One more parameter for each part (native.stack.7): the object built for that slot of the result.
+    mut part_of := Map[int, int]()
+    if parts.len() > 0
+        mut slot_par := Map[int, int]()
+        for k in 0..parts.len() / 2
+            pv := f.vals.len()
+            f.vals.push(Ty.Int)
+            f.names.push("part")
+            f.blocks[0].params.push(pv)
+            f.params.push(pv)
+            slot_par[parts[k * 2]] = pv
+        for blk in f.blocks
+            for i in blk.insts
+                if i.op == "store"
+                    and i.argc() == 2
+                    and ret.contains(i.arg(0))
+                    and objs.contains(i.arg(1))
+                    if pv := slot_par.get(i.imm)
+                        part_of[i.arg(1)] = pv
     # An object handed to a return join is copied into the result, word by
     # word, at the end of the block that jumps; the join then gets `out`.
     for b in 0..f.blocks.len()
@@ -188,13 +207,19 @@ fn sret_callee(mut f Func)
             i := f.blocks[b].insts[k]
             if i.op == "call" and i.name == "rt.obj_new" and i.dst >= 0 and ret.contains(i.dst)
                 f.blocks[b].insts[k] = inst(i.dst, "copy", [out])
+            elif i.op == "call"
+                and i.name == "rt.obj_new"
+                and i.dst >= 0
+                and part_of.contains(i.dst)
+                f.blocks[b].insts[k] = inst(i.dst, "copy", [part_of[i.dst]])
 
 ## Pass an object for the result at each direct call of a converted function.
-fn sret_calls(mut f Func, conv Map[str, int], sum Map[str, List[bool]])
+fn sret_calls(mut f Func, conv Map[str, int], sum Map[str, List[bool]], parts Map[str, List[int]])
     n := f.vals.len()
     # A result that only field accesses and lent arguments read can live in
     # the frame.
     mut bad := [false for _ in 0..n]
+    mut lends := [false for _ in 0..n]
     for blk in f.blocks
         for i in blk.insts
             for j in 0..i.argc()
@@ -204,8 +229,29 @@ fn sret_calls(mut f Func, conv Map[str, int], sum Map[str, List[bool]])
                 lent := i.op == "call" and st_call_borrows(sum, i.name, j)
                 if not (((i.op == "load" or i.op == "store") and j == 0) or lent)
                     bad[v] = true
+                elif lent
+                    lends[v] = true
         for v in blk.term.uses()
             bad[v] = true
+    # A result with parts lives in the frame only when it is lent to nobody (a callee could hand a part on)
+    # and each part read out of it is itself only read or lent.
+    if parts.len() > 0
+        mut whose := Map[int, List[int]]()
+        for blk in f.blocks
+            for i in blk.insts
+                if i.op == "call" and i.dst >= 0
+                    if ps := parts.get(i.name)
+                        whose[i.dst] = ps
+                        if lends[i.dst]
+                            bad[i.dst] = true
+        if whose.len() > 0
+            for blk in f.blocks
+                for i in blk.insts
+                    if i.op == "load" and i.dst >= 0 and i.argc() >= 1
+                        if ps := whose.get(i.arg(0))
+                            for k in 0..ps.len() / 2
+                                if ps[k * 2] == i.imm and bad[i.dst]
+                                    bad[i.arg(0)] = true
     mut words := 0
     for b in 0..f.blocks.len()
         mut out := List[Inst]()
@@ -214,43 +260,130 @@ fn sret_calls(mut f Func, conv Map[str, int], sum Map[str, List[bool]])
             if i.op != "call" or bytes == 0 or i.dst < 0
                 out.push(i)
                 continue
-            o := f.vals.len()
-            f.vals.push(f.vals[i.dst])
-            f.names.push("")
-            if not bad[i.dst] and words + bytes / 8 + 1 <= STACK_MAX_WORDS
-                words += bytes / 8 + 1
-                h := f.vals.len()
-                f.vals.push(Ty.Int)
-                f.names.push("")
-                mut hdr := inst(h, "const", [])
-                hdr.imm = 4 + bytes * 65536
-                out.push(hdr)
-                mut sa := inst(o, "salloc", [])
-                sa.imm = bytes
-                out.push(sa)
-                mut st := inst(-1, "store", [o, h])
-                st.imm = -8
-                out.push(st)
-            else
-                s := f.vals.len()
-                f.vals.push(Ty.Int)
-                f.names.push("")
-                k := f.vals.len()
-                f.vals.push(Ty.Int)
-                f.names.push("")
-                mut cs := inst(s, "const", [])
-                cs.imm = bytes
-                out.push(cs)
-                mut ck := inst(k, "const", [])
-                ck.imm = 4
-                out.push(ck)
-                mut cn := inst(o, "call", [s, k])
-                cn.name = "rt.obj_new"
-                out.push(cn)
+            # The result first, then its parts: all in the frame, or all on the heap as before.
+            ps := parts.get(i.name) else List[int]()
+            mut need := bytes / 8 + 1
+            for k in 0..ps.len() / 2
+                need += ps[k * 2 + 1] / 8 + 1
+            framed := not bad[i.dst] and words + need <= STACK_MAX_WORDS
+            if framed
+                words += need
             mut args := i.operands()
-            args.push(o)
+            for k in 0..ps.len() / 2 + 1
+                size := if k == 0 then bytes else ps[k * 2 - 1]
+                o := f.vals.len()
+                f.vals.push(if k == 0 then f.vals[i.dst] else Ty.Int)
+                f.names.push("")
+                if framed
+                    h := f.vals.len()
+                    f.vals.push(Ty.Int)
+                    f.names.push("")
+                    mut hdr := inst(h, "const", [])
+                    hdr.imm = 4 + size * 65536
+                    out.push(hdr)
+                    mut sa := inst(o, "salloc", [])
+                    sa.imm = size
+                    out.push(sa)
+                    mut st := inst(-1, "store", [o, h])
+                    st.imm = -8
+                    out.push(st)
+                else
+                    sv := f.vals.len()
+                    f.vals.push(Ty.Int)
+                    f.names.push("")
+                    kv := f.vals.len()
+                    f.vals.push(Ty.Int)
+                    f.names.push("")
+                    mut cs := inst(sv, "const", [])
+                    cs.imm = size
+                    out.push(cs)
+                    mut ck := inst(kv, "const", [])
+                    ck.imm = 4
+                    out.push(ck)
+                    mut cn := inst(o, "call", [sv, kv])
+                    cn.name = "rt.obj_new"
+                    out.push(cn)
+                args.push(o)
             out.push(i.with_args(args))
         f.blocks[b].insts = out
+
+## A struct, an enum or a tuple: a result that is one object.
+fn sret_object(t Ty) bool
+    match t
+        Tuple(_) => true
+        _ => st_is_struct(t)
+
+## The parts of the result of `f` (native.stack.7), as pairs of slot offset and size in bytes: a slot of the
+## returned object that every store fills with an object the function builds for it and does nothing else
+## with but read, write and lend it. `(a.unit(), b.unit())` returns a tuple of two such vectors. The caller
+## then gives the function those objects too. None when a result is handed over at a join, or when the
+## result and its parts are more than one frame may hold.
+fn sret_parts(f Func, sum Map[str, List[bool]]) List[int]
+    none_found := List[int]()
+    mut consts := Map[int, int]()
+    for blk in f.blocks
+        for i in blk.insts
+            if i.op == "const" and i.dst >= 0
+                consts[i.dst] = i.imm
+    mut objs := Map[int, int]()
+    for blk in f.blocks
+        for i in blk.insts
+            if i.op == "call" and i.name == "rt.obj_new" and i.dst >= 0 and i.argc() == 2
+                bytes := consts.get(i.arg(0)) else continue
+                tag := consts.get(i.arg(1)) else continue
+                if tag == 4 and bytes > 0 and bytes % 8 == 0 and bytes <= STACK_MAX_BYTES
+                    objs[i.dst] = bytes
+    mut ret := Set[int]()
+    mut total := 0
+    for blk in f.blocks
+        if blk.term.kind == "return"
+            bytes := objs.get(blk.term.value) else return none_found
+            ret.add(blk.term.value)
+            total = bytes / 8 + 1
+    # slot[off]: the size its objects have, -1 once something else is stored there or it is read back.
+    mut slot := Map[int, int]()
+    mut stored := Map[int, int]()
+    mut spoiled := Set[int]()
+    for blk in f.blocks
+        for i in blk.insts
+            if i.op == "load" and i.argc() >= 1 and ret.contains(i.arg(0))
+                slot[i.imm] = -1
+            elif i.op == "store" and i.argc() == 2 and ret.contains(i.arg(0))
+                v := i.arg(1)
+                size := objs.get(v) else -1
+                seen := slot.get(i.imm) else size
+                if size < 0 or seen != size or ret.contains(v) or stored.contains(v)
+                    slot[i.imm] = -1
+                    if size >= 0
+                        spoiled.add(v)
+                else
+                    slot[i.imm] = size
+                    stored[v] = i.imm
+                continue
+            for j in 0..i.argc()
+                v := i.arg(j)
+                if not objs.contains(v) or ret.contains(v)
+                    continue
+                lent := i.op == "call" and st_call_borrows(sum, i.name, j)
+                if not (((i.op == "load" or i.op == "store") and j == 0) or lent)
+                    spoiled.add(v)
+        for v in blk.term.uses()
+            if objs.contains(v) and not ret.contains(v)
+                spoiled.add(v)
+    for v in stored.keys()
+        if spoiled.contains(v)
+            slot[stored[v]] = -1
+    mut out := List[int]()
+    mut offs := slot.keys()
+    offs.sort()
+    for off in offs
+        if slot[off] > 0
+            out.push(off)
+            out.push(slot[off])
+            total += slot[off] / 8 + 1
+    if total > STACK_MAX_WORDS
+        return none_found
+    out
 
 ## The functions `sret_convert` converts, with their results' sizes. A function of its own: a loop over `m.funcs`
 ## holds the list as it was, so in the frame of the pass it would keep every function the pass replaces alive.
@@ -269,16 +402,30 @@ fn sret_wanted(m Module) Map[str, int]
                 conv[f.name] = size
     conv
 
+## The parts of each converted function's result. Left out with `AIL_OPT_OFF=sretparts`.
+fn sret_parts_wanted(m Module, conv Map[str, int], sum Map[str, List[bool]]) Map[str, List[int]]
+    mut parts := Map[str, List[int]]()
+    if opt_off("sretparts")
+        return parts
+    for f in m.funcs
+        if conv.contains(f.name)
+            ps := sret_parts(f, sum)
+            if ps.len() > 0
+                parts[f.name] = ps
+    parts
+
 pub fn sret_convert(mut m Module)
     conv := sret_wanted(m)
     if conv.len() == 0
         return
     sum := borrow_summaries(m)
+    parts := sret_parts_wanted(m, conv, sum)
+    none_here := List[int]()
     for k in 0..m.funcs.len()
         if m.funcs[k].name.starts_with("rt.")
             continue
         mut f := m.funcs[k]
         if conv.contains(f.name)
-            sret_callee(mut f)
-        sret_calls(mut f, conv, sum)
+            sret_callee(mut f, parts.get(f.name) else none_here)
+        sret_calls(mut f, conv, sum, parts)
         m.funcs[k] = f
