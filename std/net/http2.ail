@@ -400,6 +400,9 @@ struct StreamState
     sent int
     ## The stream is a tunnel's (std.net.http2.18).
     tunnel bool = false
+    ## The request's `content-length` (-1: none) and the body bytes received.
+    declared int = -1
+    got int = 0
     ## Parallel mode: the handler's writes in `waits`. Only the first is sent
     ## from; the others are `behind` it, so the stream's bytes keep their order.
     wq int = 0
@@ -674,7 +677,13 @@ fn Session.on_data(mut self, f Frame) ! H2Error
         st.too_big = true
     elif not st.too_big
         st.data = st.data + body
+    st.got += body.len()
     st.ended = f.flags.bit_and(F_END_STREAM) != 0
+    # std.net.http2.3: the body is as long as `content-length` says, whether the
+    # handler reads it as it arrives or gets it whole.
+    if st.declared >= 0 and (st.got > st.declared or (st.ended and st.got != st.declared))
+        self.reset(f.sid, E_PROTOCOL)?
+        return
     self.streams[f.sid] = st
     if st.ended
         self.complete(f.sid)
@@ -720,6 +729,9 @@ fn Session.block_done(mut self) ! H2Error
         if st.ended or not self.blk_end
             self.reset(sid, E_PROTOCOL)?
             return
+        if st.declared >= 0 and st.got != st.declared
+            self.reset(sid, E_PROTOCOL)?
+            return
         # Trailers end the request; their fields are not kept.
         st.ended = true
         self.streams[sid] = st
@@ -731,7 +743,8 @@ fn Session.block_done(mut self) ! H2Error
     if self.streams.len() >= MAX_STREAMS
         self.reset(sid, E_REFUSED)?
         return
-    if malformed(fields, self.ext)
+    declared := declared_length(fields)
+    if malformed(fields, self.ext) or declared < -1 or (self.blk_end and declared > 0)
         self.reset(sid, E_PROTOCOL)?
         return
     self.streams[sid] = StreamState(
@@ -743,6 +756,7 @@ fn Session.block_done(mut self) ! H2Error
         answering: false,
         out: b"",
         sent: 0,
+        declared: declared,
     )
     if self.streaming
         self.opened.push(sid)
@@ -899,6 +913,21 @@ fn authority_ok(v str) bool
         and not v.contains("/")
         and not v.contains("?")
         and not v.contains("#")
+
+## The `content-length` of a request: -1 when it has none, -2 when it is not
+## one run of digits (a repeated field is refused too, RFC 9110 8.6).
+fn declared_length(fields List[Field]) int
+    mut n := -1
+    for f in fields
+        if f.name != "content-length"
+            continue
+        if n != -1 or f.value == "" or f.value.byte_len() > 18
+            return -2
+        for b in f.value.to_bytes()
+            if b.to_int() < 48 or b.to_int() > 57
+                return -2
+        n = f.value.to_int() else -2
+    n
 
 ## The bit of a request pseudo-header field in `malformed`'s mask: `:method` 1,
 ## `:scheme` 2, `:path` 4, `:authority` 8, `:protocol` 16; 0 for any other name.
