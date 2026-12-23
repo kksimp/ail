@@ -19,9 +19,10 @@ model doubles it, on an 8 GB machine. So Whisper runs on the CPU. Full attention
    computes in f32: weights widen exactly and activations are not rounded. `half` opts into half-precision tiles.
 2. The weights start at any 16-bit number of their buffer (`Shape.wat`). A whole model file can then be one no-copy buffer
    (`map_range` from 0, std.gpu.54) whatever alignment its tensors have; `Job.offs` needs multiples of 256.
-3. The tile is `gemm_mx`'s (std.gpu.55), 32 tokens by 64 rows by 32 columns, with a second one of 8 tokens by 128 rows that
+3. On Metal the tile is `gemm_mx`'s (std.gpu.55), 32 tokens by 64 rows by 32 columns, with a second one of 8 tokens by 128 rows that
    `job` takes for 2 to 8 tokens.
-4. One source, two forms: element loads of the fragments on Metal, `simdgroup_load` for Vulkan and CUDA (std.gpu.61).
+4. One source: element loads of the fragments on Metal, `simdgroup_load` for Vulkan and CUDA (std.gpu.61), and there also the plain tiles
+   of kksimp/ail#2988 (below).
 5. The erf GELU is fused into the product and is a job of its own. It is `max(x, 0) - |x| P(|x|) exp(-x * x / 2)`, one
    formula for every `x`, with a polynomial in `1 / (1 + 0.19 |x|)` fitted for this kernel, good to `1e-7 max(1, |x|)`.
 6. `probs` writes one head's softmax weights. A caller that wants several heads queues one job for each.
@@ -83,6 +84,35 @@ RTX 3070 (CUDA, Windows, driver 621.47), 2026-12-22, `densebench.ail` at 04d847f
 | bf16, `half` | 12.37 | 1.199 | 1.671 | 0.221 |
 | `conv_win_f32`, weights widened to f32, no GELU, 128 x 128 tiles | 13.95 | | | |
 
-So there the tile is the wrong one for f32 sums: it takes 1.8 times as long as the plain 128 x 128 tile, and the 8-token tile takes longer than
-a full 32-token one. Until that is fixed, `half` is the fast form on CUDA where its rounding is acceptable, and `conv_win_f32` where the
-sums must be f32 and the memory for widened weights is there.
+So there the tile was the wrong one for f32 sums: SIMD-group products are shuffles off Metal, and it took 1.8 times as long as the plain
+128 x 128 tile of `conv_win_f32`.
+
+### Plain tiles off Metal (2026-12-22, kksimp/ail#2988)
+
+CUDA and Vulkan now take tiles without SIMD-group matrices: 256 threads as 16 x 16, each summing its share of the tile with f32
+fused multiply-adds from threadgroup memory. The same card, `densebench.ail` with each tile (`AIL_GPU_TILE`), f16 weights, milliseconds a layer:
+
+| CUDA | 8 tokens | 32 | 64 | 128 | 256 | 512 | 1,500 |
+|---|---|---|---|---|---|---|---|
+| SIMD-group 32 x 64, f32 | 1.38 | 1.41 | 1.60 | 2.37 | 4.50 | 7.93 | 22.90 |
+| SIMD-group 32 x 64, `half` | 1.09 | 1.19 | 1.28 | 1.58 | 2.44 | 4.49 | 12.33 |
+| plain 32 x 32 | 0.91 | 0.93 | 1.47 | 2.65 | 4.63 | 8.96 | 25.69 |
+| plain 64 x 64 | 1.52 | 1.51 | 1.57 | 1.81 | 2.85 | 5.28 | 13.98 |
+| plain 128 x 128 | 3.05 | 3.02 | 3.09 | 3.21 | 3.44 | 4.02 | 10.06 |
+
+| Vulkan | 8 tokens | 32 | 64 | 128 | 256 | 512 | 1,500 |
+|---|---|---|---|---|---|---|---|
+| SIMD-group 32 x 64, f32 | 1.24 | 1.26 | 1.43 | 2.28 | 4.18 | 7.34 | 21.01 |
+| SIMD-group 32 x 64, `half` | 1.30 | 1.40 | 1.54 | 2.07 | 3.63 | 6.31 | 18.13 |
+| plain 32 x 32 | 0.97 | 0.99 | 1.50 | 2.74 | 4.71 | 8.96 | 25.87 |
+| plain 64 x 64 | 1.54 | 1.61 | 1.68 | 1.93 | 2.95 | 5.40 | 14.14 |
+| plain 128 x 128 | 2.74 | 2.77 | 2.94 | 3.17 | 3.39 | 3.94 | 9.94 |
+
+A large tile reads each number fewer times; a small one makes enough threadgroups of a few tokens to fill the card. So a product
+takes 32 x 32 up to 64 tokens, 64 x 64 up to 256 and 128 x 128 above. `half` takes its SIMD-group tile, which is tensor cores, only on CUDA and
+for 33 to 256 tokens, and is f32 everywhere else off Metal. Metal keeps its tiles.
+
+- **One plain tile for every product**: rejected, 128 x 128 takes three times as long as 32 x 32 for 8 tokens.
+- **A 16 x 32 tile up to 16 tokens** (0.78 ms on CUDA): left out, one more pipeline to compile for 0.13 ms a layer.
+- **The 64 sums of a thread cleared in one loop**: std.gpu.msl unrolls loops of up to 16 rounds, so the array stayed in memory and the CUDA
+  layer took 282 ms. Two loops of 8 keep it in registers.

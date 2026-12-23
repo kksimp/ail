@@ -1,5 +1,15 @@
     // tile.h: DN_PUT(t, r, s) for every token `t` and row `r` of the tile inside `ntok` and `rows`, `s` its sum
-#if DN_SG
+#if DN_PLAIN
+    for (int i = 0; i < DN_RM; i++) {
+        int t = t0 + ty + 16 * i;
+        for (int j = 0; j < DN_RN; j++) {
+            int r = r0 + tx + 16 * j;
+            if (t < ntok && r < rows) {
+                DN_PUT(t, r, acc[i * DN_RN + j]);
+            }
+        }
+    }
+#elif DN_SG
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int i = 0; i < DN_TM; i++)
         for (int j = 0; j < DN_TN; j++)

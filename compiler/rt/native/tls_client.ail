@@ -197,7 +197,7 @@ fn tc_raw_read(o int, p int, n int) int
     fd := load64(o + NET_FD)
     mut got := tsd_take(o, p, n)
     while got < n
-        r := net_sys_recv(fd, p + got, n - got)
+        r := tra_recv(o, p + got, n - got)
         if r > 0
             got += r
             continue
@@ -207,7 +207,7 @@ fn tc_raw_read(o int, p int, n int) int
             continue
         if r != -11 and r != -35
             return r
-        w := net_wait(fd, 1, load64(o + NET_TIMEOUT))
+        w := net_wait_again(fd, 1, load64(o + NET_TIMEOUT))
         if load64(o + NET_FD) != fd
             return -9
         if w == 0
@@ -370,19 +370,24 @@ fn tc_hex2(v int) str
 ## Write `n` bytes at `p` as records of type `ty`.
 ## Take the write lock of the connection state `st`: a futex mutex that sleeps in slices, so a task
 ## on a deterministic schedule gives the turn away instead of blocking it.
+## The word is 0 free, 1 held, 2 held and someone may wait, as `lock`'s, so a record written with nobody
+## waiting makes no system call for the lock.
 fn tc_wlock(st int)
     w := st + TS_WLK
-    while atomic_cas(w, 0, 1) != 0
+    mut c := atomic_cas(w, 0, 1)
+    while c != 0
         if det_on()
             det_relax()
-        else
-            park_futex_for(w, 1, 20)
+        elif c == 2 or atomic_cas(w, 1, 2) != 0
+            park_futex_for(w, 2, 20)
+        c = atomic_cas(w, 0, 2)
     park_hold(1)
 
 fn tc_wunlock(st int)
     w := st + TS_WLK
-    atomic_store(w, 0)
-    futex_wake(w, 1)
+    if atomic_add(w, -1) != 1
+        atomic_store(w, 0)
+        futex_wake(w, 1)
     park_hold(-1)
 
 fn tc_write_record(o int, ty int, p int, n int) int

@@ -1,0 +1,83 @@
+## Times the attention of a speech encoder's layer (kksimp/ail#2784): every one of 1500 tokens over all 1500, 20 heads of 64
+## numbers, no causal limit. `dit` is std.gpu.dit's plain kernel (f32 keys and values, 32 threads a query head); `flash` is
+## `attn_flash_tok` (std.gpu.55, half keys and values, SIMD-group matrices; Metal, Vulkan and CUDA) with blocks of BK positions and
+## NSG SIMD groups a threadgroup, `pos0` the last position and `span` the positions, as one part. Each line has the best time of
+## a layer, 32 such layers, and the largest difference from `dit`. The numbers are made up.
+## Run: `AIL_GPU=cuda ./ail run tools/gpu/layer/attnbench.ail`.
+use std.gpu
+use std.gpu.decode
+use std.gpu.dit
+use std.gpu.quant
+use std.time
+
+HD := 64
+NH := 20
+NTOK := 1500
+## the caches' positions: the flash kernels read whole blocks of 8
+POS := 1504
+
+## The best of `reps` runs of `job`, in milliseconds, after one run to warm up.
+fn best(dev gpu.Device, job gpu.Job, reps int) float ! gpu.GpuError
+    dev.run_all([job])?
+    mut b := 1.0e30
+    for _ in 0..reps
+        t0 := time.mono_ns()
+        dev.run_all([job])?
+        b = b.min((time.mono_ns() - t0).to_float() / 1.0e6)
+    b
+
+## Numbers in [-1, 1), or zeros past the last token.
+fn noise(seed int, scale float) List[float]
+    w := NH * HD
+    mut s := seed
+    mut xs := List[float]()
+    for i in 0..POS * w
+        s = (s * 1103515245 + 12345) % 2147483648
+        xs.push(if i < NTOK * w then (s / 65536 % 4096 - 2048).to_float() / 2048.0 * scale else 0.0)
+    xs
+
+fn main() ! gpu.GpuError
+    dev := gpu.open()?
+    print("attnbench: {dev.name()}, {NTOK} tokens over {NTOK}, {NH} heads of {HD}")
+    if not dev.msl_simd()
+        print("attnbench: no SIMD groups on this device")
+        return
+    w := NH * HD
+    bytes_f32 := 4 * POS * w
+    q := dev.buffer(bytes_f32)?
+    k := dev.buffer(bytes_f32)?
+    v := dev.buffer(bytes_f32)?
+    q.write_f32(noise(1, 2.0))
+    k.write_f32(noise(2, 2.0))
+    v.write_f32(noise(3, 1.0))
+    kh := dev.buffer(bytes_f32 / 2)?
+    vh := dev.buffer(bytes_f32 / 2)?
+    part := dev.buffer(64)?
+    base := dev.buffer(bytes_f32)?
+    out := dev.buffer(bytes_f32)?
+    d := dit.open(dev)?
+    # 12-bit numbers, so the halves are exact
+    dev.run_all([d.half(k, kh, w, 0, w, POS), d.half(v, vh, w, 0, w, POS)])?
+    t := best(dev, d.attn(q, k, v, base, NTOK, NTOK, NH, 1, HD, 0.125, 0, w, 0, w, 0, w, 0), 3)?
+    print("dit: {t} ms, x32 {32.0 * t} ms")
+    want := base.read_f32(NTOK * w)
+    sb := decode.f32_bits(0.125.to_f32())
+    for bk in [32, 64]
+        for nsg in [1, 2, 4, 8]
+            p := quant.attn_flash_pipeline(dev, HD, bk, nsg) else e
+                print("flash {bk} {nsg}: {e.why}")
+                continue
+            tgs := NH * (((NTOK + 7) / 8 + nsg - 1) / nsg)
+            job := gpu.Job(
+                p: p,
+                bufs: [q, kh, vh, out, part],
+                consts: [NTOK - 1, NTOK, NH, 1, sb, w, 1, NTOK],
+                n: tgs * 32 * nsg,
+                tg: 32 * nsg,
+            )
+            tf := best(dev, job, 5)?
+            got := out.read_f32(NTOK * w)
+            mut diff := 0.0
+            for i in 0..got.len()
+                diff = diff.max((got[i] - want[i]).abs())
+            print("flash {bk} {nsg}: {tf} ms, x32 {32.0 * tf} ms, {t / tf} times dit, diff {diff}")
