@@ -13,6 +13,12 @@
 //   DN_SG 1: fragments moved with `simdgroup_load` and `simdgroup_store` only, the subset std.gpu.msl translates (std.gpu.61);
 //     0 (Metal): element loads and stores through `thread_elements`
 //   DN_PLAIN 1 (with DN_SG 1): tile.h's plain form, 256 threads, tiles of 32 32, 64 64 or 128 128 by the tokens (std/gpu/dense.ail)
+#ifndef DN_COOP
+#define DN_COOP 0
+#endif
+#ifndef DN_SPLIT
+#define DN_SPLIT 0
+#endif
 #include "tile.h"
 
 // Buffers: 0 weights, 1 x, 2 bias, 3 out. Row `r` of token `t` goes to `out[t * ostride + obase + r]`; the weights start at
@@ -71,6 +77,10 @@ kernel void dense_gemm(
     }
 #include "tile_end.h"
 }
+
+#if DN_COOP
+#include "densec.h"
+#endif
 
 // dense_gemm's product for one token, in the stream form of gemvs.h (ADR 1459): the weights are read once and memory sets the pace,
 // so there are no tiles. A threadgroup is 8 SIMD groups that share 2 rows; a lane reads 8 numbers of each at a step, a SIMD group

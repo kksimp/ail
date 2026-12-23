@@ -497,7 +497,7 @@ its fix (`expr.match.3`). *(ADR 1666)*
 
 `trait App` has `every_move(self) bool` (default `false`). While it is `true`, no `move` events
 are joined, so an app that draws along the pointer's path gets every one the host sends, however
-far behind it is. `script` and `step` join nothing. *([ADR 1698](../decisions/1698-std-app-event-backlog.md))*
+far behind it is. `script` and `step` join nothing. *([ADR 1707](../decisions/1707-std-app-event-backlog.md))*
 
 ## Examples
 
