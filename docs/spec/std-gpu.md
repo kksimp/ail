@@ -640,7 +640,9 @@ packing with its correction (std.gpu.44). The CPU reference is `tlayer_cpu` of t
 chunk its own command buffer committed as soon as it is encoded, so the device runs a chunk while the CPU encodes the next. A
 dispatch sees what every earlier one wrote, across chunks, as in one buffer; the call waits for the last chunk and reports the
 first failure. On Vulkan each chunk is its own queue submission, waited before the next is submitted, so a run that takes
-longer than Windows allows one submission (about 2 s, after which it resets the driver) finishes where no chunk does. `Device.run_chunks_with(chunks, opts)` is the same with an encoding of `opts` (bit flags, 0 that of `run_chunks`):
+longer than Windows allows one submission (about 2 s, after which it resets the driver) finishes where no chunk does. A run
+whose last run with the same kernels and thread counts, chunk by chunk, took under 0.2 s is submitted as one, since a
+submission of its own costs about 60 us a chunk; a first run is always split. `Device.run_chunks_with(chunks, opts)` is the same with an encoding of `opts` (bit flags, 0 that of `run_chunks`):
 `gpu.ENC_SPIN` waits for the last chunk by reading its status in a loop, the earlier ones as before; `gpu.ENC_CONCURRENT`,
 `gpu.ENC_NO_BARRIER` and `gpu.ENC_UNRETAINED` are for measuring only (`ENC_NO_BARRIER` leaves the numbers undefined).
 `Decoder.step` (std.gpu.46) runs a token as one chunk for the first layer, then one for every nine (the last also has the head

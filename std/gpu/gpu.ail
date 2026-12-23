@@ -81,6 +81,8 @@ struct LibCache
     ## Vulkan (std.gpu.59): the shapes kept with a recorded command buffer besides the last one (`replay_slots`), least
     ## recently run first, with their buffers; and the shapes run once and not yet recorded, newest last.
     vk_sigs List[List[int]] = []
+    ## Vulkan (std.gpu.50): the runs of several chunks that were quick the last time (`vk_work`), newest last.
+    vk_quick List[List[int]] = []
     vk_cbs List[List[int]] = []
     vk_seen List[List[int]] = []
 
@@ -4597,7 +4599,24 @@ fn Device.vk_msl_pso(self, p Pipeline, width int) int ! GpuError
 fn Device.vk_run(self, jobs List[Job]) ! GpuError
     self.vk_run_chunks([jobs])?
 
-## `vk_run` over `chunks` in order, each its own command buffer and submission, waited before the next (std.gpu.50).
+## The wall time of a run below which the next run of the same kernels and thread counts takes one submission for all its
+## chunks (std.gpu.50): Windows allows one about 2 s, and a submission costs about 60 us on an RTX 3070.
+VK_JOINED_NS := 200000000
+
+## The kernels and thread counts of `live`, chunk by chunk: what `vk_run_chunks` remembers quick runs by.
+fn vk_work(live List[List[Job]]) List[int]
+    mut work := List[int]()
+    for c in live
+        work.push(c.len())
+        for j in c
+            work.push(j.p.pso)
+            work.push(j.p.msl)
+            work.push(j.n)
+            work.push(j.tg)
+    work
+
+## `vk_run` over `chunks` in order (std.gpu.50). Each chunk is its own command buffer and submission, waited before the
+## next, unless the last run of the same kernels and thread counts was quick (`VK_JOINED_NS`): then all go in one.
 fn Device.vk_run_chunks(self, chunks List[List[Job]]) ! GpuError
     mut live := List[List[Job]]()
     mut jobs := 0
@@ -4615,6 +4634,16 @@ fn Device.vk_run_chunks(self, chunks List[List[Job]]) ! GpuError
             live.push(part)
     if jobs == 0
         return
+    mut work := List[int]()
+    mut quick := -1
+    if live.len() > 1
+        work = vk_work(live)
+        for i in 0..self.libs.vk_quick.len()
+            if self.libs.vk_quick[i] == work
+                quick = i
+        if quick >= 0
+            live = [live.flatten()]
+    started := time.mono_ns()
     # `AIL_GPU_VK_TIMING=1` prints how long the CPU took to record and submit the jobs, how long the device ran them
     # (timestamps around them) and the wall time to the end of the wait; `2` adds each job's device time.
     asked := (env.get("AIL_GPU_VK_TIMING") else "0").to_int() else 0
@@ -4636,13 +4665,25 @@ fn Device.vk_run_chunks(self, chunks List[List[Job]]) ! GpuError
     if timing < 2 and self.vk_replay(live, arena_base, arena_addr, timing, arena_bytes)?
         unsafe
             mem.free(shadow)
-        return
-    mut at := 0
-    for c in live
-        at = self.vk_submit(c, arena_base, arena_addr, at, timing, t0)?
-        t0 = time.mono_ns()
-    unsafe
-        mem.free(shadow)
+    else
+        mut at := 0
+        for c in live
+            at = self.vk_submit(c, arena_base, arena_addr, at, timing, t0)?
+            t0 = time.mono_ns()
+        unsafe
+            mem.free(shadow)
+    if work.len() > 0
+        self.vk_note_work(work, quick, time.mono_ns() - started)
+
+## Keeps `work` (`quick` its place in `vk_quick`, -1 for not there) while its runs take less than `VK_JOINED_NS`.
+fn Device.vk_note_work(self, work List[int], quick int, took int)
+    if took >= VK_JOINED_NS
+        if quick >= 0
+            _ := self.libs.vk_quick.remove_at(quick)
+    elif quick < 0
+        self.libs.vk_quick.push(work)
+        if self.libs.vk_quick.len() > 32
+            _ := self.libs.vk_quick.remove_at(0)
 
 ## Records `live` into one command buffer, submits it and waits for the queue. The argument blocks start at byte `from` of
 ## the arena (shadowed in host memory at `arena_base`); returns the next free byte.
