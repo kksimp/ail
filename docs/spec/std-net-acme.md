@@ -36,6 +36,8 @@ fn main() !
     solver := acme.Solver(kind: "http-01", present: write_file, cleanup: remove_file)
     got := c.obtain(["example.com", "www.example.com"], solver, "")?
     fs.write_text("example.com.pem", got.chain)?
+    fs.write_text("example.com.key", "")?
+    fs.set_mode("example.com.key", 384)?           # the owner only (0600)
     fs.write_text("example.com.key", acme.key_pem(got.key)?)?
 ```
 
@@ -65,8 +67,11 @@ one (effect `random`). `thumbprint(key) str` is the RFC 7638 thumbprint of its
 public key, base64url. `key_pem(key) str ! AcmeError` writes it as a SEC 1
 `EC PRIVATE KEY` PEM block, the form `net.serve_tls` loads; `key_from_pem(text)
 bytes ! AcmeError` reads that form or an unencrypted PKCS #8 `PRIVATE KEY`
-block. A key that is not 32 bytes, or a PEM text with no P-256 key, fails with
-`BadArgument`. *(ADR 1539)*
+block. A key that is not 32 bytes, is zero or not below the curve's order, or a
+PEM text with no P-256 key (a key that names another curve is not one), fails
+with `BadArgument`. A key file is a secret: create it empty, restrict it with
+`fs.set_mode(path, 384)` and then write it, as the example above does.
+*(ADR 1539)*
 
 ```ail tool=run,FILE expect=true rules=acme.4
 use std.net.acme

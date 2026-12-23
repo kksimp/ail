@@ -569,7 +569,9 @@ fn main() !
 as one step: `text` goes to a new file in the same directory (`path` + `.tmp-` + 12 hex
 digits), which is then renamed over `path` (std.fs.11). A reader, or a run after a crash,
 finds the old contents or the new ones and never a part. A failure removes the new file,
-leaves `path` as it was and names `path`. It makes no missing directory (`make_dir`,
+leaves `path` as it was and names `path`. Where the system has modes, the new file has the
+permission bits (the low nine) of the one it replaces from the moment it exists, so replacing a
+file only its owner may read keeps it so. It makes no missing directory (`make_dir`,
 std.fs.7) and does not flush to the disk (`sync`, std.fs.38). It needs `fs` or `fs.write`.
 *([ADR 1634](../decisions/1634-fs-write-atomic.md))*
 
@@ -2691,7 +2693,10 @@ and `listen_tls(addr str, cert str, key str) Listener ! NetError` are `serve`
 and `listen` (`std.net.9`, `std.net.12`) over TLS 1.3. `cert` is a PEM file
 of the certificate chain, the server's own certificate first; `key` is a PEM
 file of its unencrypted private key: ECDSA P-256 (`PRIVATE KEY` or `EC PRIVATE
-KEY`) or RSA of 2048 to 8192 bits (`PRIVATE KEY` or `RSA PRIVATE KEY`). Both
+KEY`) or RSA of 2048 to 8192 bits (`PRIVATE KEY` or `RSA PRIVATE KEY`), whose
+numbers fit each other (`p * q = n`, parts no longer than `n`, an odd public
+exponent equal to the certificate's, and a private operation the public key
+undoes; otherwise the key is malformed or not the certificate's). Both
 files are read once, before listening; a file that can't be read, holds no
 certificate or key, holds an encrypted key or another kind of key, or a key
 that is not the first certificate's fails with kind `tls` and a message
