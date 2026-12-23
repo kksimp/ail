@@ -223,6 +223,22 @@ fn tv_dns_within(name0 str, base str) bool
         return name.ends_with(base)
     name == base or name.ends_with(".{base}")
 
+## Whether the wildcard name `name` (`*.x`) can stand for a name of the excluded subtree `base`: one
+## label under `x` (`www.x`), which `tv_dns_within` doesn't see in `*.x` itself.
+fn tv_wildcard_meets(name0 str, base0 str) bool
+    mut name := http_lower(str_addr(name0) + 16, load64(str_addr(name0)))
+    while name.ends_with(".")
+        name = name.slice(0, name.len() - 1)
+    if not name.starts_with("*.")
+        return false
+    mut base := base0
+    while base.ends_with(".")
+        base = base.slice(0, base.len() - 1)
+    sfx := name.slice(1, name.len())
+    if base.len() <= sfx.len() or not base.ends_with(sfx)
+        return false
+    not base.slice(0, base.len() - sfx.len()).contains(".")
+
 ## 1 if the subtree `[ta, ta + tn)` (a GeneralName) covers the name (kind 130
 ## DNS or 135 IP, bytes `na`/`nn`), 0 if it applies and does not, -1 if it is
 ## of another form.
@@ -253,6 +269,10 @@ fn tv_allowed(ca List[int], kind int, na int, nn int) str
             st := der_expect(p, i, end, DER_SEQUENCE)
             base := der_any(p, st[1], st[1] + st[2])
             if tv_subtree(p, base, kind, na, nn) == 1
+                return msg
+            if kind == 130
+                and base[0] == 130
+                and tv_wildcard_meets(net_text(na, nn), http_lower(p + base[1], base[2]))
                 return msg
             i = st[3]
     if ca[X_NCP] >= 0

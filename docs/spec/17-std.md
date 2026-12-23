@@ -3269,7 +3269,7 @@ fn main() !
 
 **std.tls.1** — TLS handshake and record failures: A record that is too long, a Finished message that does not verify, or any other handshake or record error fails with kind `tls` as a `TlsError` of kind `Protocol`, and its message names the defect. *(ADR 0360)*
 
-**std.tls.2** — certificate check failures: A certificate that is malformed, has a bad time, a trailing byte, a non-minimal length or an unexpected element, or that does not match the server, fails with kind `tls` as a `TlsError` of kind `Certificate`. So does a chain whose path to a trusted root is more than eight certificates deep or takes more than 100 signature checks to find, and a signature under an RSA key whose public exponent is longer than 5 bytes, so a peer's certificates cost a bounded amount of work. *(ADR 0360)*
+**std.tls.2** — certificate check failures: A certificate that is malformed, has a bad time, a trailing byte, a non-minimal length or an unexpected element, or that does not match the server, fails with kind `tls` as a `TlsError` of kind `Certificate`. So does a chain whose path to a trusted root is more than eight certificates deep or takes more than 100 signature checks to find, and a signature under an RSA key whose public exponent is longer than 5 bytes, so a peer's certificates cost a bounded amount of work. A CA's excluded DNS subtree also rejects a wildcard name that can stand for a name in it (`*.example.com` under a constraint excluding `www.example.com`). *(ADR 0360)*
 
 **std.tls.3** — protocol and root-store failures: A protocol error that is not a record error, and a root-store error passed through, fail with kind `tls` as a `TlsError` of kind `Protocol`. *(ADR 0360)*
 
