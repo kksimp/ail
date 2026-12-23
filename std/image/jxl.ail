@@ -1213,7 +1213,7 @@ fn ecs_of(
             mut o := chan(ow, oh, 0, 0)
             o.d.reserve(ups[i].len())
             for v in ups[i]
-                o.d.push((v + 0.5).floor().to_int())
+                o.d.push(whole(v + 0.5))
             out.push(o)
         else
             out.push(c)
@@ -3150,7 +3150,7 @@ fn band_mult(v float) float
 fn interp(pos float, mx float, arr List[float]) float
     n := arr.len()
     sp := pos * (n - 1).to_float() / mx
-    idx := sp.floor().to_int()
+    idx := whole(sp)
     if idx >= n - 1
         return arr[n - 1]
     frac := sp - idx.to_float()
@@ -4049,7 +4049,7 @@ fn upsample_chan(c Chan, w int, h int, k int, wt List[float], ow int, oh int) Ch
     mut out := chan(ow, oh, 0, 0)
     out.d.reserve(u.len())
     for v in u
-        out.d.push((v + 0.5).floor().to_int())
+        out.d.push(whole(v + 0.5))
     out
 
 # The upsampling weights for factor k: the header's, or the defaults. The 2x ones are
@@ -4334,8 +4334,19 @@ fn plain_to_rgb(img List[List[float]], maxv int) List[Chan]
         out.push(Chan(w: 0, h: 0, hs: 0, vs: 0, d: d))
     out
 
+# The whole number at or below `x`. Damaged samples can be far past `int`, or not a number:
+# those are held at +-2^31 (and 0), where the callers' clamps take over.
+fn whole(x float) int
+    if x >= -2147483648.0 and x <= 2147483647.0
+        return x.floor().to_int()
+    if x > 0.0
+        return 2147483647
+    if x < 0.0
+        return -2147483648
+    0
+
 fn unit_code(v float, mx float, maxv int) int
-    (v * mx + 0.5).floor().to_int().max(0).min(maxv)
+    whole(v * mx + 0.5).max(0).min(maxv)
 
 # Linear light in [0, 1] to output codes, the same codes as rounding the transfer
 # function per sample: `start[j]` is the code at the start of bin j of `bins` equal
@@ -4396,7 +4407,7 @@ fn tf_decode(tf int, gamma float, e float) float
     e
 
 fn round_code(e float, maxv int) int
-    (e * maxv.to_float() + 0.5).floor().to_int().max(0).min(maxv)
+    whole(e * maxv.to_float() + 0.5).max(0).min(maxv)
 
 fn encoder(maxv int, tf int, gamma float) Encoder
     # Bins narrow enough that a bin holds at most a step or two of codes.
@@ -5238,7 +5249,7 @@ fn add_patches(
             mut d := List[int]()
             d.reserve(pl[c].len())
             for v in pl[c]
-                d.push((v * sc + 0.5).floor().to_int())
+                d.push(whole(v * sc + 0.5))
             ints[c - ioff].d = d
 
 # A reference sample as 0..1: floating-point bits decoded, integers scaled.
@@ -5967,13 +5978,16 @@ fn codestream(data bytes) bytes ! JxlError
         if size == 1
             if pos + 16 > data.len()
                 return bad(JxlKind.Truncated, "the data ends inside a box header")
+            ## a box of 2^62 bytes or more is past any file
+            if data.u32_be(pos + 8) >= (1 << 30)
+                return bad(JxlKind.Truncated, "the data ends inside a box")
             size = data.u32_be(pos + 8) * 4294967296 + data.u32_be(pos + 12)
             hdr = 16
         elif size == 0
             size = data.len() - pos
         if size < hdr
             return bad(JxlKind.BadStream, "a box shorter than its header")
-        if pos + size > data.len()
+        if size > data.len() - pos
             return bad(JxlKind.Truncated, "the data ends inside a box")
         if typ == b"jxlc"
             parts.push((0, pos + hdr, pos + size))
@@ -6104,7 +6118,7 @@ fn float8(v int, bits int, exp int) int
         x = (1.0 + frac) * 2.0.pow((e - bias).to_float())
     if x >= 1.0
         return 255
-    (x * 255.0 + 0.5).floor().to_int()
+    whole(x * 255.0 + 0.5)
 
 fn float_plane8(d List[int], bits int, exp int) List[int]
     mut out := List[int]()
@@ -6267,7 +6281,7 @@ fn from_unit(pl List[float], dp Depth) List[int]
     else
         sc := ((1 << dp.bits) - 1).to_float()
         for v in pl
-            d.push((v * sc + 0.5).floor().to_int())
+            d.push(whole(v * sc + 0.5))
     d
 
 # Integer or floating-point samples as nominal 0..1 floats.
@@ -7012,8 +7026,9 @@ fn add_noise(
         gy := img[1][i]
         sx := (3.0 * (gx + gy)).max(0.0)
         sy := (3.0 * (gy - gx)).max(0.0)
-        xi := sx.floor().to_int().min(7)
-        yi := sy.floor().to_int().min(7)
+        ## damaged samples can be far outside (or not a number)
+        xi := if sx < 7.0 then sx.floor().to_int() else 7
+        yi := if sy < 7.0 then sy.floor().to_int() else 7
         fx := sx - xi.to_float()
         fy := sy - yi.to_float()
         lx := (l[xi + 1] - l[xi]) * fx + l[xi]
@@ -7753,11 +7768,14 @@ pub fn to_jpeg(data bytes) bytes ! JxlError
             if size == 1
                 if pos + 16 > data.len()
                     return bad(JxlKind.Truncated, "the data ends inside a box header")
+                ## a box of 2^62 bytes or more is past any file
+                if data.u32_be(pos + 8) >= (1 << 30)
+                    return bad(JxlKind.Truncated, "the data ends inside a box")
                 size = data.u32_be(pos + 8) * 4294967296 + data.u32_be(pos + 12)
                 hdr = 16
             elif size == 0
                 size = data.len() - pos
-            if size < hdr or pos + size > data.len()
+            if size < hdr or size > data.len() - pos
                 return bad(JxlKind.Truncated, "the data ends inside a box")
             mut body := data[pos + hdr..pos + size]
             mut t := typ

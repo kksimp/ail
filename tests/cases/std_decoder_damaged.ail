@@ -1,0 +1,160 @@
+## Damaged and hostile input to the std decoders gives an error (or what can still be read), never a trap, a hang or
+## a blow-up (std.audio.11, std.audio.38, std.mp4.1, std.jpeg.1, std.webm.7, std.avif.5, std.jxl.3). Each file in
+## tests/data/damaged/ is a shrunk case found by tools/fuzz/decoders/run.py; the rest are built here.
+use std.audio
+use std.audio.aac
+use std.audio.mp3
+use std.gfx3d.model
+use std.image.avif
+use std.image.jpeg
+use std.image.jxl
+use std.media.mp4
+use std.media.webm
+use std.safetensors
+use std.video.vp9
+
+fn file(name str) bytes
+    fs.read_bytes("tests/data/damaged/{name}") else b""
+
+fn flac(name str)
+    c := audio.decode_flac(file(name)) else err
+        print("{name}: {err.why}")
+        return
+    print("{name}: {c.samples.len()} samples")
+
+fn m4a(name str)
+    c := aac.decode_m4a(file(name)) else err
+        print("{name}: {err.why}")
+        return
+    print("{name}: {c.samples.len()} samples")
+
+fn movie(name str)
+    m := mp4.read(file(name)) else err
+        print("{name}: {err.why}")
+        return
+    print("{name}: {m.tracks.len()} tracks")
+
+fn avif_case(name str)
+    img := avif.decode(file(name)) else err
+        print("{name}: {err.kind.name()}: {err.why}")
+        return
+    print("{name}: {img.width}x{img.height}")
+
+fn jxl_case(name str)
+    img := jxl.decode(file(name)) else err
+        print("{name}: {err.kind.name()}: {err.why}")
+        return
+    print("{name}: {img.width}x{img.height}")
+
+fn webm_case(name str)
+    m := webm.read(file(name)) else err
+        print("{name}: {err.why}")
+        return
+    print("{name}: {m.tracks.len()} tracks")
+
+## A glTF file whose node `i` has node `i + 1` as its child twice: 2^40 paths through 41 nodes.
+fn shared_nodes() bytes
+    mut nodes := List[str]()
+    for i in 0..40
+        nodes.push("\{\"children\":[{i + 1},{i + 1}]}")
+    nodes.push("\{}")
+    head := "\{\"asset\":\{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[\{\"nodes\":[0]}],\"nodes\":["
+    mut json := "{head}{nodes.join(",")}]}"
+    while json.len() % 4 != 0
+        json = "{json} "
+    mut b := List[u8]()
+    b.push_u32_le(0x46546C67)
+    b.push_u32_le(2)
+    b.push_u32_le(json.len() + 20)
+    b.push_u32_le(json.len())
+    b.push_u32_le(0x4E4F534A)
+    b.extend(json.to_bytes().to_list())
+    bytes.from_list(b)
+
+## A progressive JPEG with a 16 x 16 gray frame and 1,100 scans.
+fn many_scans() bytes
+    mut b := List[u8]()
+    b.extend([255, 216, 255, 219, 0, 67, 0])
+    for _ in 0..64
+        b.push_u8(1)
+    b.extend([255, 194, 0, 11, 8, 0, 16, 0, 16, 1, 1, 17, 0])
+    b.extend([255, 196, 0, 20, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    for _ in 0..1100
+        b.extend([255, 218, 0, 8, 1, 1, 0, 0, 0, 0])
+    b.extend([255, 217])
+    bytes.from_list(b)
+
+fn adts()
+    c := aac.decode_adts(file("aac-section-end.aac")) else err
+        print("aac-section-end.aac: {err.why}")
+        return
+    print("aac-section-end.aac: {c.samples.len()} samples")
+
+fn others()
+    s := mp3.decode(file("mp3-mixed-block.mp3")) else err
+        print("mp3-mixed-block.mp3: {err.why}")
+        return
+    print("mp3-mixed-block.mp3: {s.samples.len()} samples")
+    safe()
+    small_jpeg()
+
+fn safe()
+    h := safetensors.read(file("safetensors-header-length.safetensors")) else err
+        print("safetensors-header-length.safetensors: {err.why}")
+        return
+    print("safetensors: {h.tensors.len()} tensors")
+
+fn small_jpeg()
+    j := jpeg.decode(file("jpeg-dc-size.jpg")) else err
+        print("jpeg-dc-size.jpg: {err.why}")
+        return
+    print("jpeg-dc-size.jpg: {j.width}x{j.height}")
+
+## Inputs made here: shared glTF nodes, too many JPEG scans, a huge VP9 frame.
+fn nodes()
+    m := model.glb(shared_nodes()) else err
+        print("glb: {err.why}")
+        return
+    print("glb: {m.parts.len()} parts")
+
+fn scans()
+    img := jpeg.decode(many_scans()) else err
+        print("jpeg: {err.why}")
+        return
+    print("jpeg: {img.width}x{img.height}")
+
+fn huge_vp9()
+    ## a VP9 key frame header that asks for 65536 x 65536
+    mut d := vp9.decoder()
+    frames := d.decode(bytes.from_list([
+        130, 73, 131, 66, 32, 255, 255, 255, 255, 0, 0, 0, 0,
+    ])) else err
+        print("vp9: {err.why}")
+        return
+    print("vp9: {frames.len()} frames")
+
+fn main()
+    flac("flac-overflow.flac")
+    flac("flac-shift.flac")
+    flac("flac-short-channel.flac")
+    adts()
+    m4a("m4a-edit-time.m4a")
+    m4a("m4a-sample-count.m4a")
+    movie("mp4-count-past-end.mp4")
+    movie("mp4-offset-overflow.mp4")
+    movie("mp4-run-order.mp4")
+    others()
+    webm_case("webm-duration.webm")
+    webm_case("webm-timecode.webm")
+    avif_case("avif-chroma-size.avif")
+    avif_case("avif-offset.avif")
+    avif_case("avif-grain-points.avif")
+    avif_case("avif-item-past-end.avif")
+    avif_case("avif-box-past-end.avif")
+    jxl_case("jxl-noise.jxl")
+    jxl_case("jxl-nan.jxl")
+    jxl_case("jxl-box-size.jxl")
+
+    nodes()
+    scans()
+    huge_vp9()

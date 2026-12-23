@@ -78,6 +78,9 @@ struct Comp
 
 impl Default for Comp
 
+# The most scans a file may have (std.jpeg.1).
+MAX_SCANS := 1000
+
 # The decoder state.
 struct Dec
     data bytes = b""
@@ -115,6 +118,7 @@ struct Dec
     # progressive: the lowest bit known of each coefficient of each component, -1 before its first scan
     known List[int]
     eobrun int
+    scans int
     adobe int
     orientation int
     # the coefficients of every block, biased by 32768: the scans fill them, then `finish`
@@ -295,6 +299,10 @@ fn Dec.read(mut self, header_only bool) ! JpegError
                 return bad(Corrupt, "a scan before the frame header")
             if header_only
                 return
+            ## a progressive file has about ten; thousands of them would take minutes
+            self.scans += 1
+            if self.scans > MAX_SCANS
+                return bad(Unsupported, "more than {MAX_SCANS} scans")
             self.alloc()
             self.pos = end
             self.scan(seg, end)?
@@ -373,6 +381,9 @@ fn Dec.huffman(mut self, seg int, end int) ! JpegError
         if total > 256 or sp + total > end
             return bad(Corrupt, "bad Huffman table")
         for i in 0..total
+            ## a DC symbol is the count of bits that follow (T.81 F.1.2.1): 15 at most
+            if tc == 0 and d[sp + i].to_int() > 15
+                return bad(Corrupt, "bad Huffman table")
             self.syms[t * 256 + i] = d[sp + i]
         for i in 0..512
             self.fast[t * 512 + i] = (0).to_u16()
@@ -555,7 +566,8 @@ fn Dec.huff(mut self, t int) int
     mut code := self.acc.shr(self.nb - l) & 1023
     while l <= 16 and code > self.maxcode[t * 18 + l]
         l += 1
-        code = self.acc.shr(self.nb - l) & ((1).shl(l) - 1)
+        if l <= 16
+            code = self.acc.shr(self.nb - l) & ((1).shl(l) - 1)
     if l > 16
         self.fail = "bad Huffman code"
         return 0
