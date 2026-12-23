@@ -1,4 +1,4 @@
-# 1706. A GPU program starts on every core: kernels translated together, files read ahead
+# 1705. A GPU program starts on every core: kernels translated together, files read ahead
 
 - **Status:** Accepted
 - **Date:** 2026-12-23
