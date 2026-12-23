@@ -1,0 +1,36 @@
+# fs.walk (std.fs.8): every file below a directory, sorted by the bytes of the whole path, whatever the
+# directory order; a link to a directory is listed, not followed.
+
+fn main() !
+    root := path.join(fs.temp_dir(), "ail-walk-order")
+    dirs := ["a", "a/b", "a/b/c", "empty", "a.d", "zé", "B", "a-", "n"]
+    for d in dirs
+        fs.make_dir(path.join(root, d))?
+    files := [
+        "a.txt", "a/x", "a/b.txt", "a/b/y", "a/b/c/z", "a.d/f", "a0", "a/b0", "zé/ü.txt", "zz",
+        "B/q", "a-/r", "b", "A", "a/.hidden", "..dots", "a-file-with-a-rather-long-name-1", "a-file-with-a-rather-long-name-2",
+    ]
+    for f in files
+        fs.write_text(path.join(root, f), f)?
+    for i in 0..300
+        fs.write_text(path.join(root, "n/f{i * 37 % 300}"), "")?
+    if not fs.exists(path.join(root, "link"))
+        fs.symlink(path.join(root, "a"), path.join(root, "link"))?
+    if not fs.exists(path.join(root, "a/flink"))
+        fs.symlink(path.join(root, "zz"), path.join(root, "a/flink"))?
+    got := fs.walk(root)?
+    print("files {got.len()}")
+    for p in got
+        rel := p.chars()[root.len()..].join("")
+        if not rel.starts_with("/n/") or rel.len() <= 5
+            print(rel)
+    for k in 1..got.len()
+        if got[k - 1] >= got[k]
+            print("out of order at {k}")
+    # The root is kept as written, with or without a trailing separator.
+    print(fs.walk("{root}/")?.len())
+    print(fs.walk(path.join(root, "empty"))?.len())
+    _ := fs.walk(path.join(root, "zz")) else err
+        print("walk of a file fails")
+        return
+    print("unexpected")
