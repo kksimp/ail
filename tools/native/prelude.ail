@@ -450,6 +450,10 @@ fn JsonParser.unicode(mut self, at int) !str
 ## division of exact doubles is the correctly rounded result (the same value `to_float`
 ## gives). Other numbers, and a zero with a sign, are read from their text.
 fn JsonParser.number(mut self) !Json
+    Num(self.number_value()?)
+
+## The number at `pos`, advancing past it.
+fn JsonParser.number_value(mut self) !float
     start := self.pos
     d := self.data
     n := d.len()
@@ -521,20 +525,20 @@ fn JsonParser.number(mut self) !Json
     self.pos = i
     e10 := ex - frac
     if m == 0 and not neg and exact
-        return Num(0.0)
+        return 0.0
     if exact and m != 0 and e10 >= -22 and e10 <= 22
         mut p := 1.0
         for _ in 0..(if e10 < 0 then 0 - e10 else e10)
             p *= 10.0
         v := if e10 < 0 then m.to_float() / p else m.to_float() * p
-        return Num(if neg then 0.0 - v else v)
+        return if neg then 0.0 - v else v
     text := d[start..i].to_str() else ""
     v := text.to_float() else
         return self.fail_at(start, "invalid number")
     ## json.parse.2: an infinite or NaN number fails at its first character.
     if v - v != 0.0
         return self.fail_at(start, "number out of range")
-    Num(v)
+    v
 
 ## Every line of `text` that is one JSON document, in order; other lines are
 ## skipped (json.lines.1).
@@ -1807,3 +1811,360 @@ fn Seq.skip_while(move self, keep fn(T) bool) Seq[T]
 ## declares its own `Fail` uses that one.
 error struct Fail "{self.msg}"
     msg str
+
+## @module jsonview
+## `JsonView` (experimental): a read-only reader of a JSON document that keeps
+## the whole document in a few lists instead of one object for each value, so
+## reading a large document takes about half the time and memory of `Json`
+## (json.view.1). Use `Json` to build or change a document. It is read only when
+## the program names one of its items.
+
+## One value of a parsed document; `get`, `items` and `members` give the values inside it (json.view.1).
+struct JsonView
+    tape ref JsonTape
+    node int
+
+## A member of an object, as `JsonView.members` gives them (json.view.3).
+struct JsonViewMember
+    key str
+    value JsonView
+
+## What `for x in v.items()` walks (json.view.3).
+struct JsonViewItems
+    tape ref JsonTape
+    node int
+    left int
+
+## What `for m in v.members()` walks (json.view.3).
+struct JsonViewMembers
+    tape ref JsonTape
+    node int
+    left int
+
+## Two entries a value: `kind + 16 * count` and a payload. `count` is an array's or
+## object's length and a plain string's byte length. The payload is the string's
+## start in `data`, the index into `nums` or `strs`, or, for an array or object,
+## the node after it. An object's members are a key node and then the value's.
+struct JsonTape
+    data bytes
+    ops List[int]
+    nums List[float]
+    strs List[str]
+
+## Parses one JSON document as `parse_json` does, with the same errors, and
+## gives a read-only view of it (json.view.2).
+fn parse_json_view(text str) JsonView ! JsonError
+    parse_json_view_with(text, 512)
+
+## `parse_json_view` with arrays and objects allowed `max_depth` levels deep (json.view.2).
+fn parse_json_view_with(text str, max_depth int) JsonView ! JsonError
+    mut p := JsonParser(text: text, data: text.to_bytes(), pos: 0, depth: 0, max_depth: max_depth)
+    mut t := JsonTape(
+        data: text.to_bytes(),
+        ops: List[int](),
+        nums: List[float](),
+        strs: List[str](),
+    )
+    p.tape_value(mut t)?
+    p.skip_space()
+    if p.pos < p.data.len()
+        return p.fail("extra data after value")
+    JsonView(tape: ref t, node: 0)
+
+fn JsonParser.tape_value(mut self, mut t JsonTape) !
+    n := self.data.len()
+    if self.pos < n and self.data[self.pos].to_int() <= 32
+        self.skip_space()
+    c := if self.pos < n then self.data[self.pos].to_int() else -1
+    if c < 0
+        return self.unexpected()
+    if c == 34
+        self.tape_string(mut t)?
+    elif c == 45 or (c >= 48 and c <= 57)
+        v := self.number_value()?
+        t.ops.push(3)
+        t.ops.push(t.nums.len())
+        t.nums.push(v)
+    elif c == 123 or c == 91
+        self.descend()?
+        self.tape_container(mut t, c)?
+        self.depth -= 1
+    elif self.word(c, 116, "true")
+        t.ops.push(2)
+        t.ops.push(0)
+    elif self.word(c, 102, "false")
+        t.ops.push(1)
+        t.ops.push(0)
+    elif self.word(c, 110, "null")
+        t.ops.push(0)
+        t.ops.push(0)
+    else
+        return self.unexpected()
+
+## A string with nothing to decode is kept as its place in the text.
+fn JsonParser.tape_string(mut self, mut t JsonTape) !
+    start := self.pos
+    n := self.data.len()
+    mut i := start + 1
+    while i < n
+        code := self.data[i].to_int()
+        if code >= 32 and code != 34 and code != 92
+            i += 1
+            continue
+        if code == 34
+            self.pos = i + 1
+            t.ops.push(4 + 16 * (i - start - 1))
+            t.ops.push(start + 1)
+            return
+        break
+    s := self.string_slow(start, i)?
+    t.ops.push(5)
+    t.ops.push(t.strs.len())
+    t.strs.push(s)
+
+## The array or object whose opening bracket, the byte `open`, is at `pos`.
+fn JsonParser.tape_container(mut self, mut t JsonTape, open int) !
+    n := self.data.len()
+    ## `]` is two bytes after `[`, and `}` two after `{`.
+    close := open + 2
+    at := t.ops.len()
+    t.ops.push(0)
+    t.ops.push(0)
+    mut count := 0
+    self.pos += 1
+    if self.pos < n and self.data[self.pos].to_int() <= 32
+        self.skip_space()
+    if self.pos < n and self.data[self.pos].to_int() == close
+        self.pos += 1
+    else
+        while true
+            if open == 123
+                if self.pos < n and self.data[self.pos].to_int() <= 32
+                    self.skip_space()
+                if self.pos >= n or self.data[self.pos].to_int() != 34
+                    return self.unexpected()
+                self.tape_string(mut t)?
+                if self.pos < n and self.data[self.pos].to_int() <= 32
+                    self.skip_space()
+                if self.pos >= n or self.data[self.pos].to_int() != 58
+                    if self.pos >= n
+                        return self.unexpected()
+                    return self.fail("expected ':' after object key")
+                self.pos += 1
+            self.tape_value(mut t)?
+            count += 1
+            if self.container_end(close)?
+                break
+    t.ops[at] = (if open == 123 then 7 else 6) + 16 * count
+    t.ops[at + 1] = t.ops.len() / 2
+
+## The node after node `k` and everything inside it.
+fn JsonTape.after(self, k int) int
+    if self.ops[2 * k] % 16 >= 6 then self.ops[2 * k + 1] else k + 1
+
+## The text of the string node `k`.
+fn JsonTape.text(self, k int) str
+    head := self.ops[2 * k]
+    at := self.ops[2 * k + 1]
+    if head % 16 == 5
+        return self.strs[at]
+    self.data[at..at + head / 16].to_str() else ""
+
+## Whether the string node `k` is `want`, without building it.
+fn JsonTape.is_text(self, k int, want str) bool
+    head := self.ops[2 * k]
+    at := self.ops[2 * k + 1]
+    if head % 16 == 5
+        return self.strs[at] == want
+    w := want.to_bytes()
+    if head / 16 != w.len()
+        return false
+    for i in 0..w.len()
+        if self.data[at + i] != w[i]
+            return false
+    true
+
+## The value's kind in JSON's words, as `Json.kind` (json.view.3).
+fn JsonView.kind(self) str
+    k := self.tape.ops[2 * self.node] % 16
+    if k == 7
+        return "object"
+    if k == 6
+        return "array"
+    if k >= 4
+        return "string"
+    if k == 3
+        return "number"
+    if k >= 1
+        return "bool"
+    "null"
+
+fn JsonView.is_null(self) bool
+    self.tape.ops[2 * self.node] % 16 == 0
+
+## The number of elements of an array or members of an object, and 0 otherwise (json.view.3).
+fn JsonView.len(self) int
+    head := self.tape.ops[2 * self.node]
+    if head % 16 >= 6 then head / 16 else 0
+
+## The first member named `key`, as `Json.get`; it looks through the members before it (json.view.3).
+fn JsonView.get(self, key str) JsonView?
+    head := self.tape.ops[2 * self.node]
+    if head % 16 != 7
+        return none
+    mut k := self.node + 1
+    for _ in 0..head / 16
+        if self.tape.is_text(k, key)
+            return JsonView(tape: self.tape, node: k + 1)
+        k = self.tape.after(k + 1)
+    none
+
+## Element `i` of an array. It steps over the `i` elements before it, so a loop goes through `as_arr` (json.view.3).
+fn JsonView.at(self, i int) JsonView?
+    head := self.tape.ops[2 * self.node]
+    if head % 16 != 6 or i < 0 or i >= head / 16
+        return none
+    mut k := self.node + 1
+    for _ in 0..i
+        k = self.tape.after(k)
+    JsonView(tape: self.tape, node: k)
+
+## The elements of an array, in order; none for any other value. It allocates no list (json.view.3).
+fn JsonView.items(self) JsonViewItems
+    head := self.tape.ops[2 * self.node]
+    JsonViewItems(
+        tape: self.tape,
+        node: self.node + 1,
+        left: if head % 16 == 6 then head / 16 else 0,
+    )
+
+## The members of an object, in document order; none for any other value (json.view.3).
+fn JsonView.members(self) JsonViewMembers
+    head := self.tape.ops[2 * self.node]
+    JsonViewMembers(
+        tape: self.tape,
+        node: self.node + 1,
+        left: if head % 16 == 7 then head / 16 else 0,
+    )
+
+fn JsonViewItems.next(mut self) JsonView?
+    if self.left == 0
+        return none
+    k := self.node
+    self.node = self.tape.after(k)
+    self.left -= 1
+    JsonView(tape: self.tape, node: k)
+
+fn JsonViewMembers.next(mut self) JsonViewMember?
+    if self.left == 0
+        return none
+    k := self.node
+    self.node = self.tape.after(k + 1)
+    self.left -= 1
+    JsonViewMember(self.tape.text(k), JsonView(tape: self.tape, node: k + 1))
+
+fn JsonView.as_str(self) str?
+    k := self.tape.ops[2 * self.node] % 16
+    if k != 4 and k != 5
+        return none
+    self.tape.text(self.node)
+
+fn JsonView.as_num(self) float?
+    if self.tape.ops[2 * self.node] % 16 != 3
+        return none
+    self.tape.nums[self.tape.ops[2 * self.node + 1]]
+
+fn JsonView.as_int(self) int?
+    n := self.as_num()?
+    Json.Num(n).as_int()
+
+fn JsonView.as_bool(self) bool?
+    k := self.tape.ops[2 * self.node] % 16
+    if k != 1 and k != 2
+        return none
+    k == 2
+
+## `get(key)?.as_str()` and so on, as `Json.str` (json.view.3).
+fn JsonView.str(self, key str) str?
+    self.get(key)?.as_str()
+
+fn JsonView.num(self, key str) float?
+    self.get(key)?.as_num()
+
+fn JsonView.int(self, key str) int?
+    self.get(key)?.as_int()
+
+fn JsonView.bool(self, key str) bool?
+    self.get(key)?.as_bool()
+
+## This value and everything inside it as a `Json`, which can be changed (json.view.4).
+fn JsonView.to_json(self) Json
+    self.tape.json_at(self.node)
+
+fn JsonTape.json_at(self, node int) Json
+    head := self.ops[2 * node]
+    kind := head % 16
+    if kind == 7
+        mut members := List[JsonMember]()
+        mut k := node + 1
+        for _ in 0..head / 16
+            members.push(JsonMember(self.text(k), self.json_at(k + 1)))
+            k = self.after(k + 1)
+        return Json.Obj(members)
+    if kind == 6
+        mut items := List[Json]()
+        mut k := node + 1
+        for _ in 0..head / 16
+            items.push(self.json_at(k))
+            k = self.after(k)
+        return Json.Arr(items)
+    if kind >= 4
+        return Json.Str(self.text(node))
+    if kind == 3
+        return Json.Num(self.nums[self.ops[2 * node + 1]])
+    if kind == 0 then Json.Null else Json.Bool(kind == 2)
+
+## Compact text, the same as `to_json().to_text()` without building the `Json` (json.view.4).
+fn JsonView.to_text(self) str
+    mut out := List[u8]()
+    self.tape.write_at(self.node, mut out)
+    bytes.from_list(out).to_str() else ""
+
+## Appends node `node`'s text to `out` and gives the node after it.
+fn JsonTape.write_at(self, node int, mut out List[u8]) int
+    head := self.ops[2 * node]
+    kind := head % 16
+    if kind >= 6
+        out.push_u8(if kind == 7 then 123 else 91)
+        mut k := node + 1
+        for i in 0..head / 16
+            if i > 0
+                out.push_u8(44)
+            if kind == 7
+                k = self.write_at(k, mut out)
+                out.push_u8(58)
+            k = self.write_at(k, mut out)
+        out.push_u8(if kind == 7 then 125 else 93)
+        return k
+    if kind == 4
+        ## Nothing in a plain string needs an escape.
+        at := self.ops[2 * node + 1]
+        len := head / 16
+        out.push_u8(34)
+        if len <= 16
+            for i in at..at + len
+                out.push_u8(self.data[i].to_int())
+        else
+            out.push_bytes(self.data[at..at + len])
+        out.push_u8(34)
+    elif kind == 5
+        json_quote_into(self.strs[self.ops[2 * node + 1]], mut out)
+    elif kind == 3
+        json_num_into(self.nums[self.ops[2 * node + 1]], mut out)
+    else
+        out.push_bytes((if kind == 0 then "null" elif kind == 1 then "false" else "true").to_bytes())
+    node + 1
+
+impl ToStr for JsonView
+    fn to_str(self) str
+        self.to_text()

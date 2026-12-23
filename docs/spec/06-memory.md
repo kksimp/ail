@@ -175,7 +175,8 @@ holds, and the 32 MiB becomes 32 MiB times those threads, at most 256 MiB. On a
 heap under 48 MiB a widening is a trial: it is undone, and not tried again for
 a while, when the run time per allocated byte rose by more than 1% over the
 next few collections; the
-toolchain's own compiler (`compiler/main.ail`) may widen to five times. A
+toolchain's own compiler (`compiler/main.ail`) may widen to five times, with a goal
+of at most 1 GiB or twice the live bytes, whichever is more (ADR 1697). A
 goal above 256 MiB is held so that the live bytes and the goal fit in
 three quarters of the pages the heap holds plus the memory the system has
 available (Linux: `MemAvailable`; macOS: free, file-backed and purgeable pages;
@@ -190,7 +191,7 @@ growing list leaves no dead copy behind. When the process has
 worker threads, each thread allocates from a cache of its own and takes the
 shared lock only to refill it. When the heap spans 32 MB or more, the threads
 parked for the collection help mark. Neither changes what a program observes.
-*(ADR 0564, ADR 0943, ADR 0944, ADR 1187, ADR 1226, ADR 1311, ADR 1334, ADR 1464, ADR 1686)*
+*(ADR 0564, ADR 0943, ADR 0944, ADR 1187, ADR 1226, ADR 1311, ADR 1334, ADR 1464, ADR 1686, ADR 1697)*
 
 ```ail rules=mem.gc.2,mem.gc.3,mem.gc.4,mem.gc.5
 fn main()
@@ -409,7 +410,8 @@ growth int)` of `std.gc` sets the same two while the program runs; 0 leaves one 
 automatic, and a goal over 1,048,576 megabytes or a growth over 100,000 percent traps. A
 setting replaces the matching part of the adaptive heap goal (`mem.gc.5`): the others keep
 adapting. The least takes effect at once, and so does going back to automatic with 0
-(ADR 1563); the growth takes effect at the next collection. Neither
+(ADR 1563), then with the growth given in the same call; otherwise the growth takes effect at the next
+collection. Neither
 changes what a program prints or returns, and neither needs a capability. *(ADR 1414)*
 
 An opt-in amends mem.gc.5: with `AIL_GC_BOUND=1` in the environment (off by default) and a pool of more than one

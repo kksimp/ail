@@ -151,7 +151,10 @@ pub fn generate(mut m mir.Module) codegen.Image
     img.code = a.code
     for fx in a.fixups
         img.relocs.push(codegen.Reloc(at: fx.at, kind: "rel32", sym: fx.sym, tail: fx.tail))
+    mut late := mir.take_late(mut m)
     for i in 0..m.funcs.len()
+        late.finish(mut m, i)
+        codegen.add_sites(sites, m)
         if is_kernel(m.funcs[i].name)
             gen_kernel(mut img, m.funcs[i].name)
         else
@@ -174,7 +177,8 @@ fn gen_func(mut img codegen.Image, m mir.Module, sites ref codegen.Sites, f0 mir
         for i in blk.insts
             if codegen.is_remat(i) or i.op == "vconst"
                 remat[i.dst] = i
-            for u in i.operands()
+            for op_k in 0..i.argc()
+                u := i.arg(op_k)
                 uses[u] += 1
         for u in blk.term.uses()
             uses[u] += 1
@@ -1677,12 +1681,13 @@ fn Gen.push(mut self, i mir.Inst)
 ## The grow calls of the function's pushes, each returning to its push.
 ## Whether the function has a `Vec2` or `Vec4` value.
 fn Gen.has_vecs(self) bool
-    for t in self.f.vals
-        if t.is_vec()
+    for v in 0..self.f.vals.len()
+        if self.f.vals[v].is_vec()
             return true
     false
 
 fn Gen.gen_colds(mut self)
+    wide := self.has_vecs()
     for c in self.colds
         self.a.bind(c.slow)
         # The runtime may use any caller-saved register: keep ours around it.
@@ -1697,7 +1702,7 @@ fn Gen.gen_colds(mut self)
             self.a.push(r)
         # A function with vector values saves each register whole, 32 bytes (a `Vec4` may sit in a
         # caller-saved register across this call, native.vec.5); otherwise the low 8 bytes, as ever.
-        step := if self.has_vecs() then 32 else 8
+        step := if wide then 32 else 8
         mut size := step * floats.len()
         if (size + 8 * ints.len()) % 16 != 0
             size += 8

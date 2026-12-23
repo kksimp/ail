@@ -1054,7 +1054,7 @@ others at a lower one. Only the time of a region changes: results, traps and eff
 `conc.par.1`. *(ADR 1327, amended)*
 
 
-**conc.par.24** — A block of 232 to 16944 bytes (a list of 30 to 2,116 numbers, a task record) a
+**conc.par.24** — A block of 232 to 16960 bytes (a list of 30 to 2,118 numbers, a task record) a
 task allocates comes from the running thread's own cache, as a small block does (ADR 0943),
 and no lock is taken once a refill has put blocks in it; a refill takes up to 32 KiB of such blocks
 at a time: whole batches of free blocks, at least four, several new pages for a size of a few blocks
