@@ -1,0 +1,19 @@
+## `rt.vec_f32n(dst, src, n)` on x86-64 (definition in compiler/rt/native/rows_q8f.ail): `n` doubles, a multiple of 4 over 0,
+## rounded to singles, four a `vcvtpd2ps`. rdi, rsi and rdx the arguments; ymm0 only.
+use codegen
+
+fn is_f32n_kernel(name str) bool
+    name == "rt.vec_f32n"
+
+fn gen_f32n_kernel(mut a Asm)
+    top := a.label()
+    a.bind(top)
+    a.vmovupd_rm(0, at(RSI, 0))
+    a.vcvtpd2ps(0, 0)
+    a.vmovdqu_mr(0, at(RDI, 0), 0)
+    a.alu_ri("add", RSI, 32)
+    a.alu_ri("add", RDI, 16)
+    a.alu_ri("sub", RDX, 4)
+    a.jcc(CC_NE, top)
+    a.vzeroupper()
+    a.ret()

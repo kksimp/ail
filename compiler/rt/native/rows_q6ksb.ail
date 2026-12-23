@@ -118,7 +118,7 @@ RQ6S_ROWS := 32
 fn rows_q6sb_lanes(ys List[float], wp int, xt str, sx int, nb int, k int, tw int, r0 int, r1 int)
     direct := k == tw
     zmm := tw == 16 and r1 - r0 >= 8 and zmm_on()
-    need := 128 + 8 * tw * nb + 8 * tw * RQ6S_ROWS + (if zmm then RQ6KZ_SCR else 0)
+    need := 128 + 8 * tw * nb + 8 * tw * RQ6S_ROWS + (if zmm then kz_scr(RQ6KZ_SCR) else 0)
     mut base := rows_scratch(need)
     if base == 0
         base = alloc_raw(need, KIND_ATOMIC)
@@ -141,9 +141,9 @@ fn rows_q6sb_lanes(ys List[float], wp int, xt str, sx int, nb int, k int, tw int
     mut a := r0
     while a < r1
         mut b := r1.min(a + RQ6S_ROWS)
-        eights := zmm and b - a >= 8
-        if eights
-            b = a + (b - a) / 8 * 8
+        eights := kz_rows(b - a, zmm)
+        if eights > 0
+            b = a + eights
         yo := load64(yq + 16) + 8 * load64(yq)
         o := if direct then yo else sc
         for i in 0..(b - a) * tw
@@ -153,8 +153,8 @@ fn rows_q6sb_lanes(ys List[float], wp int, xt str, sx int, nb int, k int, tw int
         store64(blk + 48, o)
         if not x64
             vec_rq6s(blk)
-        elif eights
-            vec_rq6sz(blk)
+        elif eights > 0
+            rq6kz_call(blk)
         elif dp_z()
             vec_rq6s_dz(blk)
         elif dp_ok()

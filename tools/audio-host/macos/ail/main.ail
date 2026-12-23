@@ -1,0 +1,306 @@
+## The std.audio host for macOS, written in AIL (std.audio.9-15, ADR 1711). It speaks the same lines as the Swift host
+## in ../Sources, which stays the one in use until this one has matched it on a Mac. With `--null` (or
+## AIL_AUDIO_NULL=1) streams and input use a silent device whose clock runs in real time, on any system.
+## Device sound is in coreaudio.ail.
+use std.audio
+use std.env
+use std.io
+use std.time
+
+## Seconds of input kept when nobody reads.
+MAX_SECONDS := 60
+
+struct Output
+    rate int
+    ch int
+    silent bool
+    paused bool = false
+    ## Frames queued and frames heard (std.audio.12).
+    scheduled int = 0
+    played int = 0
+    ## Output changes so far (std.audio.14).
+    routes int = 0
+    ## The silent clock: frames passed, and when it was last advanced.
+    nplayed float = 0.0
+    last int = 0
+    queue Queue
+
+struct Input
+    rate int
+    ch int
+    silent bool
+    last int = 0
+    queue Queue
+
+fn null_mode() bool
+    if env.args().contains("--null")
+        return true
+    v := env.get("AIL_AUDIO_NULL") else return false
+    v != "" and v != "0"
+
+fn reply(line str)
+    print(line)
+    io.flush()
+
+fn number(parts List[str], i int, other int) int
+    parts[i].to_int() else other
+
+fn payload(parts List[str], i int) bytes
+    if parts.len() <= i
+        return bytes.from_list([])
+    bytes.from_base64(parts[i]) else bytes.from_list([])
+
+## Interleaved samples from 16-bit PCM, or from 32-bit floats when `floats`, cut to whole frames.
+fn samples_of(data bytes, ch int, floats bool) List[f32]
+    width := if floats then 4 else 2
+    n := data.len() / (width * ch) * ch
+    if floats
+        return data.f32s_le(0, n)
+    clip := audio.from_pcm16(data, 1, 1)
+    [clip.samples[i].to_f32() for i in 0..n]
+
+## Advances the silent clock to now.
+fn Output.tick(mut self)
+    now := time.mono_ns()
+    if not self.paused
+        self.nplayed += (now - self.last).to_float() / 1000000000.0 * self.rate.to_float()
+    self.last = now
+    self.nplayed = self.nplayed.min(self.scheduled.to_float())
+
+fn Output.status(mut self) str
+    mut delay := 0
+    if self.silent
+        self.tick()
+        self.played = self.nplayed.to_int()
+    else
+        if self.queue.output_moved()
+            self.queue.reopen_output(self.rate, self.ch, self.paused)
+            self.scheduled = 0
+            self.played = 0
+            self.routes += 1
+        delay = self.queue.delay_frames(self.rate)
+        if not self.paused
+            self.played = self.queue.heard(delay)
+    "played {self.played} buffered {self.scheduled - self.played} routes {self.routes} delay {delay}"
+
+fn Output.write(mut self, data bytes, floats bool)
+    xs := samples_of(data, self.ch, floats)
+    frames := xs.len() / self.ch
+    if frames == 0
+        return
+    self.scheduled += frames
+    if not self.silent
+        self.queue.enqueue(xs, self.ch)
+
+fn Output.pause(mut self)
+    if self.silent
+        self.tick()
+    else
+        _ := self.status()
+        self.queue.pause()
+    self.paused = true
+
+fn Output.resume(mut self)
+    if self.silent
+        self.tick()
+    else
+        self.queue.resume()
+    self.paused = false
+
+fn Output.flush(mut self)
+    if not self.silent
+        self.queue.reset()
+    self.scheduled = 0
+    self.played = 0
+    self.nplayed = 0.0
+
+fn Output.close(mut self)
+    if not self.silent
+        self.queue.close()
+
+fn open_output(rate int, ch int, silent bool) Output?
+    mut out := Output(rate: rate, ch: ch, silent: silent, last: time.mono_ns(), queue: no_queue())
+    if rate <= 0
+        return none
+    if not silent and not out.queue.open_output(rate, ch)
+        return none
+    out
+
+fn open_input(rate int, ch int, silent bool) Input?
+    mut input := Input(rate: rate, ch: ch, silent: silent, last: time.mono_ns(), queue: no_queue())
+    if silent
+        return input
+    if not input.queue.open_input(MAX_SECONDS)
+        return none
+    input.rate = input.queue.rate
+    input.ch = input.queue.ch
+    input
+
+## `input RATE CH BT NAME`
+fn Input.info(self) str
+    if self.silent
+        return "input {self.rate} {self.ch} 0 silent"
+    bt := if self.queue.bluetooth() then 1 else 0
+    "input {self.rate} {self.ch} {bt} {self.queue.input_name()}"
+
+## Everything recorded since the last call, interleaved.
+fn Input.take(mut self) List[f32]
+    if not self.silent
+        if self.queue.input_moved()
+            self.queue.close()
+            if self.queue.open_input(MAX_SECONDS)
+                self.rate = self.queue.rate
+                self.ch = self.queue.ch
+        return self.queue.take()
+    now := time.mono_ns()
+    passed := (now - self.last).to_float() / 1000000000.0 * self.rate.to_float()
+    n := passed.to_int().min(MAX_SECONDS * self.rate)
+    if n <= 0
+        return []
+    self.last = now
+    [0.0.to_f32() for _ in 0..n * self.ch]
+
+fn Input.close(mut self)
+    if not self.silent
+        self.queue.close()
+
+fn data_line(mut input Input) str
+    xs := input.take()
+    head := "dataf {input.rate} {input.ch}"
+    if xs.len() == 0
+        return head
+    mut b := List[u8]()
+    b.reserve(xs.len() * 4)
+    b.push_f32s_le(xs)
+    "{head} {bytes.from_list(b).base64()}"
+
+## The open stream and input, if any.
+struct Host
+    silent bool
+    out Output
+    has_out bool = false
+    input Input
+    has_input bool = false
+
+## Whether a device is running, so the run loop has to be served between requests.
+fn Host.live(self) bool
+    not self.silent and (self.has_out or self.has_input)
+
+fn Host.stream(mut self, cmd str, p List[str])
+    if not self.has_out
+        reply("error no stream open")
+        return
+    match cmd
+        "write" => self.out.write(payload(p, 1), false)
+        "writef" => self.out.write(payload(p, 1), true)
+        "pause" => self.out.pause()
+        "resume" => self.out.resume()
+        "flush" => self.out.flush()
+        "close_stream" =>
+            self.close_stream()
+            reply("ok")
+            return
+        _ =>
+            reply(self.out.status())
+            return
+    reply(self.out.status())
+
+fn Host.close_stream(mut self)
+    if self.has_out
+        self.out.close()
+    self.has_out = false
+
+fn Host.close_input(mut self)
+    if self.has_input
+        self.input.close()
+    self.has_input = false
+
+fn Host.record(mut self, cmd str)
+    if not self.has_input
+        reply("error no input open")
+    elif cmd == "close_input"
+        self.close_input()
+        reply("ok")
+    else
+        reply(data_line(mut self.input))
+
+fn Host.request(mut self, line str)
+    p := [w for w in line.split(" ") if w != ""]
+    cmd := if p.len() > 0 then p[0] else ""
+    match cmd
+        "play" if p.len() >= 3 =>
+            rate := number(p, 1, 44100)
+            ch := number(p, 2, 1).max(1)
+            if rate <= 0
+                reply("error bad format")
+            elif play_once(samples_of(payload(p, 3), ch, false), rate, ch)
+                reply("done")
+            else
+                reply("error cannot play on the default output")
+        "rec" if p.len() >= 4 => reply(record_once(number(p, 1, 0)))
+        "open_stream" if p.len() >= 3 =>
+            self.close_stream()
+            if out := open_output(number(p, 1, 44100), number(p, 2, 1).max(1), self.silent)
+                self.out = out
+                self.has_out = true
+                reply("ok")
+            else
+                reply("error bad format")
+        "open_input" if p.len() >= 3 =>
+            self.close_input()
+            if input := open_input(number(p, 1, 48000), number(p, 2, 1).max(1), self.silent)
+                self.input = input
+                self.has_input = true
+                reply(self.input.info())
+            else
+                reply("error no input device")
+        "read" | "close_input" => self.record(cmd)
+        "write" | "writef" | "clock" | "pause" | "resume" | "flush" | "close_stream" => self.stream(
+            cmd,
+            p,
+        )
+        _ => reply("error unknown request")
+
+## `rec`: `ms` milliseconds from the default input, as `data RATE CH BASE64` in 16 bits (std.audio.10).
+fn record_once(ms int) str
+    mut q := no_queue()
+    if not q.open_input(MAX_SECONDS)
+        return "error no input device"
+    until := time.mono_ns() + ms * 1000000
+    while time.mono_ns() < until
+        pump()
+        time.sleep_ms(5)
+    xs := q.take()
+    rate := q.rate
+    ch := q.ch
+    q.close()
+    clip := audio.Clip(rate: rate, channels: ch, samples: [x.to_float() for x in xs])
+    "data {rate} {ch} {audio.to_pcm16(clip).base64()}"
+
+fn read_requests(lines Channel[str])
+    while true
+        line := io.read_line() else break
+        lines.send(line)
+    lines.close()
+
+fn main()
+    mut host := Host(
+        silent: null_mode(),
+        out: Output(rate: 0, ch: 0, silent: true, queue: no_queue()),
+        input: Input(rate: 0, ch: 0, silent: true, queue: no_queue()),
+    )
+    lines := Channel[str](16)
+    reader := spawn read_requests(lines)
+    reply("ready")
+    while true
+        if host.live()
+            pump()
+            select
+                line := lines.recv() => host.request(line)
+                after 5 => continue
+                closed => break
+        else
+            line := lines.recv() else break
+            host.request(line)
+    reader.wait() else
+        io.eprint("audio host: the input reader failed")
