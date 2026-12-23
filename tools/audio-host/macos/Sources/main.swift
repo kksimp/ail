@@ -63,7 +63,7 @@ func play(rate: Double, ch: Int, data: Data) {
 
 func record(ms: Int, rate: Double, ch: Int) {
     if !nullMode {
-        if let no = inputRefusal() { return reply(no) }
+        if let no = Lid.refusal() ?? inputRefusal() { return reply(no) }
         reply(Mic.allowed)
     }
     let engine = AVAudioEngine()
@@ -206,6 +206,7 @@ final class OutStream {
 signal(SIGPIPE, SIG_IGN)
 if CommandLine.arguments.contains("--about") {
     InStream.about()
+    reply("about lid: \(Lid.isClosed() ? "closed" : "open, or none"); the MacBook's own microphone: \(Lid.ownIsChosen() ? "yes" : "no")")
     exit(0)
 }
 if Mic.isInput { Mic.watchHost() }
