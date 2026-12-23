@@ -137,6 +137,50 @@ pub fn Renderer.add_environment(mut self, faces List[image.Image]) int
         self.sky_square = self.add_mesh(gfx3d.sky_square())
     self.textures.len() - 1
 
+## Six pictures of `scene` as it is seen from `at`, each `size` pixels a side:
+## what `add_environment` and `update_environment` take, so that shiny things
+## mirror the scene itself (std.gfx3d.57). Nothing nearer `at` than `near` is
+## drawn, which leaves out a thing standing there. The scene's camera,
+## ambient occlusion and bloom play no part. Six frames are drawn and read
+## back: for now and then, not for every frame.
+pub fn Renderer.capture(
+    mut self,
+    scene gfx3d.Scene,
+    at gfx3d.Vec3,
+    size int = 128,
+    near float = 0.1,
+) List[image.Image] ! RenderError
+    requires size > 0 and near > 0.0 and near < 1000.0
+    mut seen := scene
+    seen.occlusion = none
+    seen.bloom = none
+    mut faces := List[image.Image]()
+    for side in 0..6
+        seen.camera = gfx3d.cube_camera(at, side, near: near)
+        drawn := self.render(seen, size, size)?
+        # A side of the surroundings is the view turned left to right.
+        mut px := List[u8]()
+        px.reserve(size * size * 4)
+        for y in 0..size
+            for x in 0..size
+                from := (y * size + size - 1 - x) * 4
+                for k in 0..4
+                    px.push(drawn.pixels[from + k])
+        face := image.image(size, size, bytes.from_list(px)) else err
+            return RenderError(why: err.why)
+        faces.push(face)
+    faces
+
+## Replaces the surroundings `handle` by six new pictures, on the GPU too
+## (std.gfx3d.57).
+pub fn Renderer.update_environment(mut self, handle int, faces List[image.Image]) ! RenderError
+    requires handle >= 0 and handle < self.textures.len()
+    requires faces.len() == 6
+    requires faces.all(|f| f.width == faces[0].width and f.height == f.width)
+    if not self.surrounds(handle)
+        return RenderError(why: "std.gfx3d.57: texture {handle} is not surroundings")
+    self.put_texture(handle, gfx3d.environment(faces))?
+
 ## Keeps `img` as the weights of layers and returns the handle an
 ## `Instance.weights` names it by (std.gfx3d.34).
 pub fn Renderer.add_weights(mut self, img image.Image) int
@@ -283,6 +327,9 @@ fn Renderer.changes(mut self, scene gfx3d.Scene) bool
     if t := scene.environment
         if not self.surrounds(t) or scene.sky
             return true
+    if t := scene.reflections
+        if not self.surrounds(t)
+            return true
     if scene.lamp_shadows() > 0
         return true
     if scene.halos()
@@ -323,6 +370,9 @@ fn Renderer.clean(self, mut shown gfx3d.Scene)
     if t := shown.environment
         if not self.surrounds(t)
             shown.environment = none
+    if t := shown.reflections
+        if not self.surrounds(t)
+            shown.reflections = none
     layering := shown.items.any(|i| i.layers != none) or self.textures.any(|t| t.more.len() > 0)
     shading := shown.items.any(|i| i.shader != none)
     if self.gone.len() == 0 and not layering and not shading

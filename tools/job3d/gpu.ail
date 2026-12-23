@@ -762,6 +762,79 @@ fn haloed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         for x, y in [(140, 60), (250, 5), (40, 110)]
             print("  at {x},{y}: gpu {a.pixel(x, y).to_hex()} cpu {b.pixel(x, y).to_hex()} {near(a.pixel(x, y), b.pixel(x, y))}")
 
+## Colored walls around a mirror box (std.gfx3d.57): the six pictures
+## `capture` draws from the middle, then the box mirroring them as
+## `reflections` while the sky shows other surroundings.
+fn reflected(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    cube := gpu.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    _ := cpu.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    mut items := List[gfx3d.Instance]()
+    for k, color in [0xff0000, 0x800000, 0x0000ff, 0x604020, 0x00ff00].enumerate()
+        d := gfx3d.cube_towards(k, 0.5, 0.5)
+        wide := gfx3d.v3(
+            if d.x != 0.0 then 0.2 else 6.0,
+            if d.y != 0.0 then 0.2 else 6.0,
+            if d.z != 0.0 then 0.2 else 6.0,
+        )
+        items.push(gfx3d.Instance(mesh: cube, at: d.times(5.0), color: color, scale: wide))
+    items.push(gfx3d.Instance(mesh: cube, at: gfx3d.v3(4.5, 1.5, 1.5), color: 0xffff00))
+    light := gfx3d.Light(dir: gfx3d.v3(-0.3, -1.0, -0.2).unit(), ambient: 0.8, diffuse: 0.3)
+    mut scene := gfx3d.Scene(
+        camera: gfx3d.camera(gfx3d.v3(0.0, 1.0, 3.5), origin, 70.0, 1.0),
+        items: items,
+        light: light,
+        background: 0x102030,
+    )
+    a := gpu.capture(scene, origin, size: 64)?
+    b := cpu.capture(scene, origin, size: 64)?
+    for side in 0..6
+        mut off := 0
+        for y in 0..64
+            for x in 0..64
+                if not near(a[side].pixel(x, y), b[side].pixel(x, y))
+                    off += 1
+        print("capture, side {side}: {off} of 4096 pixels differ {off < 250}, middle gpu {a[side].pixel(32, 32).to_hex()} cpu {b[side].pixel(32, 32).to_hex()}")
+    mut faces := List[image.Image]()
+    for color in [0x404060ff, 0x406040ff, 0x8090c0ff, 0x302010ff, 0x604040ff, 0x505050ff]
+        face := image.solid(16, 16, color) else err
+            return render.RenderError(why: err.why)
+        faces.push(face)
+    sky := gpu.add_environment(faces)
+    _ := cpu.add_environment(faces)
+    mirror := gpu.add_environment(a)
+    _ := cpu.add_environment(b)
+    scene.items.push(gfx3d.Instance(
+        mesh: cube,
+        at: origin,
+        color: 0x202020,
+        turn: 0.7853982,
+        shine: 1.0,
+        gloss: 64.0,
+    ))
+    scene.light.mirror = 2.0
+    scene.environment = sky
+    scene.sky = true
+    for both in [false, true]
+        scene.reflections = if both then mirror else none
+        c := gpu.render(scene, 256, 256)?
+        e := cpu.render(scene, 256, 256)?
+        mut off := 0
+        for y in 0..256
+            for x in 0..256
+                if not near(c.pixel(x, y), e.pixel(x, y))
+                    off += 1
+        print("mirror box (reflections {both}): {off} of 65536 pixels differ {off < 1500}")
+        # The box's right and left faces, and the sky through the open side.
+        for x, y in [(150, 150), (105, 150), (128, 100)]
+            print("  at {x},{y}: gpu {c.pixel(x, y).to_hex()} cpu {e.pixel(x, y).to_hex()} {near(c.pixel(x, y), e.pixel(x, y))}")
+    scene.reflections = mirror
+    gpu.update_environment(mirror, faces)?
+    cpu.update_environment(mirror, faces)?
+    c := gpu.render(scene, 256, 256)?
+    e := cpu.render(scene, 256, 256)?
+    print("after update_environment: gpu {c.pixel(150, 150).to_hex()} cpu {e.pixel(150, 150).to_hex()} {near(c.pixel(150, 150), e.pixel(150, 150))}")
+
 ## A floor and a turned box with a normal map of round bumps and a roughness map
 ## of stripes, under a lamp and a slanted sun (std.gfx3d.23, .24).
 fn mapped(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
@@ -1629,6 +1702,7 @@ fn main() ! render.RenderError
     lamplit(mut gpu, mut cpu)?
     lamp_shadowed(mut gpu, mut cpu)?
     haloed(mut gpu, mut cpu)?
+    reflected(mut gpu, mut cpu)?
     low_floor(mut gpu, mut cpu)?
     mapped(mut gpu, mut cpu)?
     cut(mut gpu, mut cpu)?
