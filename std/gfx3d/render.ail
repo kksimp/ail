@@ -27,6 +27,8 @@ pub struct Renderer
     gpu metal.Metal?
     vk vulkan.Vulkan?
     last gfx3d.Timings?
+    ## For each mesh handle, what stands in for it from which distance on.
+    details List[List[gfx3d.Detail]] = []
 
 ## The GPU when there is one std.gfx3d supports, else the CPU. `AIL_3D=software`
 ## picks the CPU.
@@ -218,8 +220,52 @@ fn Renderer.fit_layers(self, mut item gfx3d.Instance) bool
 fn Renderer.holds_layers(self, handle int) bool
     handle >= 0 and handle < self.textures.len() and self.textures[handle].more.len() > 0
 
-## `scene` with no item naming a removed texture.
+## From each distance of `levels` on, measured from the camera's eye to an
+## item's `at`, items that name `mesh` are drawn, shadowed and picked with that
+## level's mesh instead, or not at all where it is `none`: a far tree as a few
+## triangles, a pebble not at all (std.gfx3d.52). The distances rise; an empty
+## list takes the levels away. A camera that sees along parallel lines has no
+## eye, and changes nothing.
+pub fn Renderer.set_detail(mut self, mesh int, levels List[gfx3d.Detail]) ! RenderError
+    requires mesh >= 0 and mesh < self.meshes.len()
+    mut last := 0.0
+    for level in levels
+        if level.from <= last
+            return RenderError(why: "std.gfx3d.52: the distances of a mesh's levels rise from above 0")
+        last = level.from
+        if other := level.mesh
+            if other < 0 or other >= self.meshes.len()
+                return RenderError(why: "std.gfx3d.52: mesh {other} was not added")
+    while self.details.len() <= mesh
+        self.details.push([])
+    self.details[mesh] = levels
+
+## `scene` with each item naming the mesh its distance asks for (std.gfx3d.52).
+fn Renderer.detailed(self, scene gfx3d.Scene) gfx3d.Scene
+    if self.details.len() == 0
+        return scene
+    eye := scene.camera.eye() else return scene
+    mut shown := scene
+    for i in 0..shown.items.len()
+        mesh := shown.items[i].mesh
+        if mesh < 0 or mesh >= self.details.len() or self.details[mesh].len() == 0
+            continue
+        far := shown.items[i].at.minus(eye).length()
+        mut wanted := mesh
+        for level in self.details[mesh]
+            if far >= level.from
+                wanted = level.mesh else -1
+        if wanted != mesh
+            shown.items[i].mesh = wanted
+    shown
+
+## `scene` as it is drawn: each item with the mesh its distance asks for, and
+## none naming a removed texture.
 fn Renderer.live(self, scene gfx3d.Scene) gfx3d.Scene
+    self.cleaned(self.detailed(scene))
+
+## `scene` with no item naming a removed texture.
+fn Renderer.cleaned(self, scene gfx3d.Scene) gfx3d.Scene
     layering := scene.items.any(|i| i.layers != none) or self.textures.any(|t| t.more.len() > 0)
     shading := scene.items.any(|i| i.shader != none)
     if self.gone.len() == 0 and not layering and not shading
@@ -415,4 +461,4 @@ pub fn Renderer.render(mut self, scene gfx3d.Scene, w int, h int) image.Image ! 
 ## The number in `scene.items` of the nearest instance under the pixel `x`,
 ## `y` of a `w` by `h` view, or `none` (std.gfx3d.6).
 pub fn Renderer.pick(self, scene gfx3d.Scene, x float, y float, w int, h int) int?
-    soft.pick(self.meshes, scene, x, y, w, h)
+    soft.pick(self.meshes, self.detailed(scene), x, y, w, h)
