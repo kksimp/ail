@@ -34,3 +34,20 @@ pages instead of heap").
 
 Nothing measured on macOS (the cloud container is Linux). `MAP_SHARED` and `write_at` coherence on macOS is the
 documented behaviour of its unified buffer cache; a Mac check is queued through the coordinator.
+
+## Amendment (2026-12-23): `fs.map_all`
+
+- **Decided by:** AI (delegated, ADR 0076). **Criterion:** speed and memory; the language gets no new type.
+
+`fs.map_all(paths)` maps several files into one `bytes`, each from the next multiple of 65536. Language models over
+a host's file-size limit come in parts (`NAME-00001-of-00005.gguf`), and a reader that takes offsets into one `bytes`
+had to copy them into one file first, a second copy of tens of gigabytes on the disk. The files are mapped with
+`MAP_FIXED` over one reserved block, so the view is laid out as `fs.map`'s and `fs.unmap`, `fs.will_need` and
+`fs.drop` work on it unchanged.
+
+- **65536 on every system**, not each system's page: the offsets a program computes are then the same everywhere.
+- **Windows copies for now.** Its views start on 65536-byte boundaries and nothing can be placed between the last page
+  of one and the next boundary, so a read there would fault. A view needs the gap filled another way first.
+
+Rejected: a list of views (`List[bytes]`): every kernel that takes a `bytes` and an offset would need to know which
+view an offset is in. A rope type over several views: a second `bytes` layout (ADR 1016 rejects it).
