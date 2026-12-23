@@ -196,10 +196,15 @@ connection's send window is shut and handling the client's frames
 meanwhile (`std.net.http2.7`); `s.window() int` is how many bytes it can send
 without waiting. `s.finish(trailers Map[str, str])` ends the response with the
 trailers as a last HEADERS frame, or an empty DATA frame when there are none.
-`s.reset(code int)` sends RST_STREAM with `code`. Each fails with kind `Usage`
+`s.reset(code int)` sends RST_STREAM with `code`.
+`s.respond_fields(status int, fields List[Field])` is `respond` with the
+headers in a list, sent in its order, where a name may repeat (two
+`set-cookie`). `s.reply(status int, fields List[Field], data bytes)` is a whole
+response in one call: `respond_fields`, `write(data)` and `finish` with no
+trailers. Each fails with kind `Usage`
 when called out of order (`write` or `finish` before `respond`, `respond`
 twice) or given a bad status or header, and with kind `Closed` once the stream
-was reset or finished. *(ADR 1285)*
+was reset or finished. *(ADR 1285; ADR 1551, amendment 2026-12-23)*
 
 **std.net.http2.14** — When `handler` returns, a stream it responded on and
 did not finish is finished with no trailers, and one it never responded on is
@@ -268,13 +273,17 @@ under the write lock, ADR 1342). The `Stream` methods behave as in
 the end arrives, `write` until the send windows have let all of `data` out,
 except that a `write` that leaves no more than 64 KiB of the stream's bytes
 unsent is handed over without waiting, and the connection's task sends them in
-turn. `respond` and `finish` are checked in the handler's task and do not wait;
+turn. `reply` waits only when `data` is over 64 KiB. `respond` and `finish` are checked in the handler's task and do not wait;
 the stream ends after the bytes written before `finish`. A stream the client
 reset meanwhile fails the handler's next call that waits with `Closed`, and
 what calls that did not wait sent to it is dropped.
 The connection's task writes the frames of all the calls that are ready
 together, so a short response's HEADERS, DATA and END_STREAM usually leave in
-one write; it never holds frames back to wait for a later call.
+one write. While two or more of its handlers have not begun, it first gives
+half of them, for at most 1 ms, the time to begin, so that their responses share
+that write; otherwise it never holds frames back to wait for a later call.
+With `ServeOpts.fields_only` (default false; parallel mode only) `s.headers`
+and `s.query` are empty, for a handler that reads `s.fields`.
 A connection's streams take turns frame by frame. When the client goes away
 or breaks the protocol, every waiting and later call fails with kind
 `Closed`, and the call returns once every handler has returned. A handler
@@ -286,7 +295,7 @@ stream's handler waits for one to return. `tunnel` (`std.net.http2.18`) carries 
 the handler's task and a second task of its own, and returns when the tunnel
 ends, after `done`. The connection ends, with GOAWAY, after
 `ServeOpts.idle_ms` (default 30000) with nothing from the client and no
-handler running, instead of the connection's timeout. *(ADR 1551, amendments 2026-12-09, 2026-12-16 and 2026-12-22)*
+handler running, instead of the connection's timeout. *(ADR 1551, amendments 2026-12-09, 2026-12-16, 2026-12-22 and 2026-12-23)*
 
 ```ail norun rules=std.net.http2.17,std.net.http2.18
 use std.net.http2
@@ -345,4 +354,5 @@ an ordinary stream, its end and its idle end, `:protocol` refused without
 `tests/native/run/net_http2_parallel.ail` (a stream that waits for a later
 one, echo with trailers, no response, a reset, a trap),
 `net_http2_parallel_tunnel.ail` (the tunnel run in parallel mode) and
-`net_http2_parallel_window.ail` (a write that waits for WINDOW_UPDATE).
+`net_http2_parallel_window.ail` (a write that waits for WINDOW_UPDATE) and `net_http2_reply.ail` (`reply`,
+`respond_fields`, repeated names and `fields_only` in each mode, 40 streams at once).
