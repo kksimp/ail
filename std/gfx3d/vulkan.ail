@@ -2331,6 +2331,9 @@ fn Vulkan.record_map(
         vkCmdBindPipeline(cb, 0, current)
         if plan.joints.len() > 0
             vkCmdBindDescriptorSets(cb, 0, made.layout, 1, 1, sets, 0, 0)
+        # The mesh whose buffers are bound, and for how many streams.
+        mut on_mesh := -1
+        mut streams := 0
         for square in squares
             # Each square of the map in turn (std.gfx3d.43); its outermost
             # four texels stay empty (std.gfx3d.27).
@@ -2349,15 +2352,19 @@ fn Vulkan.record_map(
             for run in plan.map
                 item := scene.items[run.item]
                 mesh := self.loaded[item.mesh]
-                i64_at(buffers, 0, mesh.positions)
-                i64_at(buffers, 8, mesh.normals)
-                i64_at(buffers, 16, mesh.uvs)
-                i64_at(buffers, 24, instances)
-                i64_at(buffers, 32, mesh.colors)
-                i64_at(buffers, 40, mesh.skin)
-                stream_starts(offsets, mesh.starts)
-                vkCmdBindVertexBuffers(cb, 0, if run.bends then 6 else 5, buffers, offsets)
-                vkCmdBindIndexBuffer(cb, mesh.indices, mesh.starts[4], 1)
+                wanted_streams := if run.bends then 6 else 5
+                if item.mesh != on_mesh or wanted_streams != streams
+                    on_mesh = item.mesh
+                    streams = wanted_streams
+                    i64_at(buffers, 0, mesh.positions)
+                    i64_at(buffers, 8, mesh.normals)
+                    i64_at(buffers, 16, mesh.uvs)
+                    i64_at(buffers, 24, instances)
+                    i64_at(buffers, 32, mesh.colors)
+                    i64_at(buffers, 40, mesh.skin)
+                    stream_starts(offsets, mesh.starts)
+                    vkCmdBindVertexBuffers(cb, 0, streams, buffers, offsets)
+                    vkCmdBindIndexBuffer(cb, mesh.indices, mesh.starts[4], 1)
                 holes := item.cutoff > 0.0
                 mut chosen := if holes then made.map_cut_pipeline else made.map_pipeline
                 if run.bends
@@ -2472,6 +2479,9 @@ fn Vulkan.record(
         if _ := shade
             vkCmdBindDescriptorSets(cb, 0, layout, 1, 1, sets, 0, 0)
         mut bound := [-1, -1, -1, -1]
+        # The mesh whose buffers are bound, and for how many streams.
+        mut on_mesh := -1
+        mut streams := 0
         vkCmdSetViewport(cb, 0, 1, viewport)
         vkCmdSetScissor(cb, 0, 1, scissor)
         vkCmdPushConstants(cb, layout, 0x11, 0, 128, push)
@@ -2488,6 +2498,7 @@ fn Vulkan.record(
                             # The passes between bound their own of all these.
                             current = 0
                             bound = [-1, -1, -1, -1]
+                            on_mesh = -1
                             vkCmdSetViewport(cb, 0, 1, viewport)
                             vkCmdSetScissor(cb, 0, 1, scissor)
                             vkCmdPushConstants(cb, layout, 0x11, 0, 128, push)
@@ -2496,14 +2507,20 @@ fn Vulkan.record(
                     self.stamp(2)
                 f32_at(constants, 12, item.alpha)
                 vkCmdSetBlendConstants(cb, constants)
-            i64_at(buffers, 0, mesh.positions)
-            i64_at(buffers, 8, mesh.normals)
-            i64_at(buffers, 16, mesh.uvs)
-            i64_at(buffers, 24, instances)
-            i64_at(buffers, 32, mesh.colors)
-            i64_at(buffers, 40, mesh.skin)
-            stream_starts(offsets, mesh.starts)
-            vkCmdBindVertexBuffers(cb, 0, if run.bends then 6 else 5, buffers, offsets)
+            wanted_streams := if run.bends then 6 else 5
+            if item.mesh != on_mesh or wanted_streams != streams
+                on_mesh = item.mesh
+                streams = wanted_streams
+                i64_at(buffers, 0, mesh.positions)
+                i64_at(buffers, 8, mesh.normals)
+                i64_at(buffers, 16, mesh.uvs)
+                i64_at(buffers, 24, instances)
+                i64_at(buffers, 32, mesh.colors)
+                i64_at(buffers, 40, mesh.skin)
+                stream_starts(offsets, mesh.starts)
+                vkCmdBindVertexBuffers(cb, 0, streams, buffers, offsets)
+                # VK_INDEX_TYPE_UINT32 is 1.
+                vkCmdBindIndexBuffer(cb, mesh.indices, mesh.starts[4], 1)
             # With shadows and no point lights, only the items that shine or
             # have maps pay for the lamp pipelines.
             # An emissive map alone needs none of them either, for a solid
@@ -2561,8 +2578,6 @@ fn Vulkan.record(
                     bound[slot] = wanted
                     i64_at(picture, 0, self.textures[wanted])
                     vkCmdBindDescriptorSets(cb, 0, layout, at, 1, picture, 0, 0)
-            # VK_INDEX_TYPE_UINT32 is 1.
-            vkCmdBindIndexBuffer(cb, mesh.indices, mesh.starts[4], 1)
             vkCmdDrawIndexed(cb, mesh.count, run.count, 0, 0, run.first)
             draws += 1
             indices += mesh.count * run.count

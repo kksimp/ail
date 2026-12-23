@@ -947,13 +947,17 @@ pub struct Batch
     pub bends bool = false
 
 ## The items of `order`, which is `draw_order` or a part of it, in batches:
-## opaque items that can share a draw go together wherever they are listed;
-## see-through ones only with their neighbours of the same alpha, so that they
-## still blend farthest first. `joints` holds `Mesh.joint_count` of the meshes,
+## opaque items that can share a draw go together wherever they are listed,
+## and their batches come first, by mesh and then by pictures; see-through ones
+## only with their neighbours of the same alpha, so that they still blend
+## farthest first. `joints` holds `Mesh.joint_count` of the meshes,
 ## for a renderer that bends them: items with a pose draw apart from those
 ## without.
 pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
     mut out := List[Batch]()
+    # The opaque batches' keys, and the see-through batches after them.
+    mut keys := List[int]()
+    mut clear := List[Batch]()
     mut opaque := Map[(int, int, int, int, int), int]()
     # Most items have no emissive map, layers or shader: one number tells
     # those apart, and finds their batch faster than five do.
@@ -981,6 +985,7 @@ pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
             else
                 plain[key] = out.len()
                 out.push(Batch(item: n, items: [n], bends: bends))
+                keys.push(key)
             continue
         both := (key, item.emissive else -1, item.layers else -1, item.weights else -1, item.shader else -1)
         if item.alpha >= 1.0
@@ -989,13 +994,24 @@ pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
             else
                 opaque[both] = out.len()
                 out.push(Batch(item: n, items: [n], bends: bends))
+                keys.push(key)
         elif both == last and item.alpha == last_alpha
-            out[out.len() - 1].items.push(n)
+            clear[clear.len() - 1].items.push(n)
         else
             last = both
             last_alpha = item.alpha
-            out.push(Batch(item: n, items: [n], bends: bends))
-    out
+            clear.push(Batch(item: n, items: [n], bends: bends))
+    # Opaque batches may draw in any order: by mesh, then by pictures, so that
+    # a renderer binds each mesh's buffers once and changes pictures least.
+    mut turn := [k for k in 0..out.len()]
+    turn.sort(by: |k| keys[k])
+    mut sorted := List[Batch]()
+    sorted.reserve(out.len() + clear.len())
+    for k in turn
+        sorted.push(out[k])
+    for batch in clear
+        sorted.push(batch)
+    sorted
 
 ## The bytes of one instance's record.
 pub INSTANCE_BYTES := 160
