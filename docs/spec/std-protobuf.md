@@ -134,7 +134,8 @@ fn main()
 ## Schemas
 
 **std.protobuf.11** — `parse_schema(text)` reads `.proto` text into a `Schema`,
-or fails with `ProtoError` and the 1-based line. Details: [below](#more-on-stdprotobuf11). *(ADR 1293)*
+or fails with `ProtoError` and the 1-based line. `message` and `oneof` bodies nested deeper than
+64 are `BadProto`. Details: [below](#more-on-stdprotobuf11). *(ADR 1293)*
 
 **std.protobuf.12** — The text read is: `syntax`, `package`, `message` and `enum`
 (nested to any depth), fields `[repeated|optional|required] TYPE name = N
