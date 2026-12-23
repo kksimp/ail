@@ -4,7 +4,7 @@
 ## the renderer's own timings, the draws and the peak memory, then what a frame
 ## costs that hands over a new large mesh or a new picture.
 ##
-##     ./ail run tools/job3d/world.ail [ITEMS [FRAMES [WIDTH HEIGHT [detail] [unshared] [lit | EFFECT...] [EXTRA...]]]]
+##     ./ail run tools/job3d/world.ail [ITEMS [FRAMES [WIDTH HEIGHT [detail] [unshared] [streaming] [lit | EFFECT...] [EXTRA...]]]]
 ##
 ## With `unshared` (and ITEMS 0 for no props) the land is 324 chunks that each
 ## have their own mesh, about 600,000 triangles in 200 draws in sight: what a game with little
@@ -22,6 +22,8 @@
 ## With `walkers` as well, 300 props spread over the land walk to and fro in
 ## every frame, as figures in a game do: what stands still is then all that a
 ## renderer can keep from the frame before.
+## With `streaming`, a land chunk of 131,072 triangles is added every 10 frames at the end, first
+## with no load limit and then with one (std.gfx3d.73; `AIL_LOAD_LIMIT` milliseconds, 2 if not set).
 ## With `AIL_3D_CLOCKS=1` in the environment each frame prints where its time
 ## went on standard error.
 use std.gc
@@ -454,4 +456,36 @@ fn main() ! render.RenderError
         print("frame with a new mesh of 30,258 triangles: {middle(meshed, 0.5):.2} ms")
         print("frame with a new 1024x1024 picture: {middle(skinned, 0.5):.2} ms, of which making its smaller sizes {middle(sized, 0.5):.2} ms")
         print("frame with a new 1024x1024 picture whose sizes were made before (std.gfx3d.51): {middle(ready, 0.5):.2} ms")
+        if asked.contains("streaming")
+            # A walk: a new land chunk of 131,072 triangles every 10 frames,
+            # first handed over whole in the frame that follows, then under a
+            # load limit (std.gfx3d.73, `AIL_LOAD_LIMIT` milliseconds, 2 if
+            # not set). The worst frame is the stall a player sees.
+            limit := (env.get("AIL_LOAD_LIMIT") else "2").to_float() else 2.0
+            for pass in 0..2
+                r.set_load_limit(if pass == 0 then 0.0 else limit)
+                mut spent := List[float]()
+                mut waits := List[int]()
+                mut asked_at := List[int]()
+                mut coming := List[int]()
+                for f in 0..120
+                    if f % 10 == 0 and f < 100
+                        chunk := r.add_mesh(land(256, across, f.to_float(), pass.to_float() * 7.0))
+                        coming.push(chunk)
+                        asked_at.push(f)
+                        # Behind the camera: the frame pays for the hand-over
+                        # and not for drawing it, on a renderer in software too.
+                        scene.items.push(gfx3d.Instance(
+                            mesh: chunk,
+                            at: gfx3d.v3(side / 2.0, 0.0, 0.0 - across * 3.0),
+                            color: 0xc0d0a0,
+                        ))
+                    spent.push(frame(mut r, scene, w, h, dst)?)
+                    while coming.len() > 0 and r.ready(coming[0])
+                        waits.push(f - asked_at[0])
+                        _ := coming.remove_at(0)
+                        _ := asked_at.remove_at(0)
+                name := if pass == 0 then "no limit" else "limit {limit} ms"
+                print("streaming, {name}: middle {middle(spent, 0.5):.2} ms, 95th in 100 {middle(spent, 0.95):.2}, worst {middle(spent, 1.0):.2}; a chunk is drawn {waits.max() else 0} frames after it was added at most, {coming.len()} not there at the end")
+            r.set_load_limit(0.0)
         mem.free(dst)

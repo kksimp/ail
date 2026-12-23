@@ -102,6 +102,30 @@ pub fn Renderer.update_mesh(mut self, handle int, mesh gfx3d.Mesh) ! RenderError
 pub fn Renderer.remove_mesh(mut self, handle int) ! RenderError
     self.update_mesh(handle, gfx3d.empty_mesh())?
 
+## Most milliseconds of a frame that go to handing new meshes to the GPU; 0,
+## as at the start, hands each over whole in the frame that follows it
+## (std.gfx3d.73). With a limit a large mesh arrives over several frames and
+## is drawn once it is there whole.
+pub fn Renderer.set_load_limit(mut self, ms float)
+    if found := self.vk
+        mut other := found
+        other.set_load_limit((ms * 1000000.0).round().to_int())
+        self.vk = other
+
+## Whether the next frame draws the mesh of `handle`: false while it is still
+## on its way under a load limit (std.gfx3d.73).
+pub fn Renderer.ready(self, handle int) bool
+    requires handle >= 0 and handle < self.meshes.len()
+    if found := self.vk
+        return found.ready(handle)
+    true
+
+## How many meshes are still on their way (std.gfx3d.73).
+pub fn Renderer.loading(self) int
+    if found := self.vk
+        return found.loading(self.meshes.len())
+    0
+
 ## Keeps `shader` and returns the handle an `Instance.shader` names it by,
 ## building its GPU code (std.gfx3d.41).
 pub fn Renderer.add_shader(mut self, shader gfx3d.Shader) int ! RenderError
