@@ -3255,6 +3255,11 @@ fn Gate.native_misc(mut self)
     r := ail_run_for(600, ["test", "compiler/rt/rt.ail"]) else return
     if r.status != 0 or not r.out.contains(" 0 failed")
         self.red("native runtime tests", why_of(r))
+    # conc.par.2: a runtime loop at the position of a parallel loop of the program stays in order.
+    if (env.get("OS") else "") != "Windows_NT"
+        rl := sh_run("bash tools/rt-loops/run.sh 2>&1")
+        if rl.status != 0 or not rl.out.contains("rt-loops: GREEN")
+            self.red("rt-loops", "exit {rl.status}\n{rl.out}")
     mixed := "tests/native_test/mixed.ail"
     # ADR 0900: `test --native` is refused; `ail test` runs the same tests natively.
     n := native_run(["test", "--native", mixed]) else return
