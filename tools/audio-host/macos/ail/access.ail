@@ -1,6 +1,7 @@
 ## Whether macOS lets this app record (std.audio.15), as ../Sources/Access.swift does it for the Swift host. The answer
 ## belongs to the app the host was started from: the bundle the host is in, or the terminal. A blocked microphone can
 ## also look like a silent one, or like none. The question is AVFoundation's, reached through the Objective-C runtime.
+use std.io
 use std.mem
 use std.time
 
@@ -126,6 +127,26 @@ fn input_refusal() str
                 status = objc_msgSend(device, asks, sound, 0)
         CFRelease(sound)
         return refusal(status, asked)
+
+## What macOS says about recording before anything is opened (`--about`), for `run.sh --input`. One line per question,
+## so a call that never returns is the line that is missing.
+fn about()
+    device := capture_class()
+    mut status := -1
+    if device != 0
+        sound := cf_text("soun")
+        unsafe
+            status = objc_msgSend(device, selector("authorizationStatusForMediaType:"), sound, 0)
+            CFRelease(sound)
+    states := ["not asked yet", "restricted by this Mac's settings", "refused", "allowed"]
+    print("about permission: {if status < 0 then "AVFoundation can't be loaded" else states[status]}")
+    io.flush()
+    mut q := no_queue()
+    q.device = default_device(DEFAULT_INPUT)
+    name := if q.device == 0 then "none" else q.input_name()
+    print("about input device: {name}{if q.bluetooth() then ", Bluetooth" else ""}")
+    io.flush()
+    print("about sample rate: {device_rate(q.device)} Hz, {input_channels(q.device)} ch")
 
 ## The reply for the status `status`; `asked` when the person was asked just now.
 fn refusal(status int, asked bool) str

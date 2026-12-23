@@ -204,6 +204,10 @@ final class OutStream {
 }
 
 signal(SIGPIPE, SIG_IGN)
+if CommandLine.arguments.contains("--about") {
+    InStream.about()
+    exit(0)
+}
 if Mic.isInput { Mic.watchHost() }
 reply("ready")
 // The requests are served on a thread of their own, and this one runs the main run loop: the system's audio code may

@@ -27,8 +27,28 @@ if [ "${1:-}" = "--check" ] || [ "${1:-}" = "--input" ]; then
     # Each host on its own: one that fails does not keep the other from its turn.
     for host in "$exe" "$new"; do
         echo "== $(basename "$host")"
-        AIL_AUDIO_HOST="$host" "$root/ail" run "$root/tools/audio-host/check.ail" "$part" || { echo "FAIL the check itself ended with $?"; bad=1; }
+        if [ "$part" = "--input" ]; then
+            # What macOS says first, stopped after 15 seconds: any of these calls can hang too.
+            "$host" --about &
+            about=$!
+            ( sleep 15; kill -9 "$about" ) 2>/dev/null &
+            stop=$!
+            wait "$about" || echo "FAIL about: ended with $?"
+            kill "$stop" 2>/dev/null || true
+        fi
+        AIL_AUDIO_HOST="$host" "$root/ail" run "$root/tools/audio-host/check.ail" "$part" || { bad=1; }
     done
+    if [ "$part" = "--input" ] && [ "$bad" = 1 ]; then
+        echo "== started from"
+        p=$$
+        while [ "$p" -gt 1 ]; do
+            ps -o pid=,comm= -p "$p"
+            p="$(ps -o ppid= -p "$p" | tr -d ' ')"
+            [ -n "$p" ] || break
+        done
+        echo "== what macOS logged about the microphone permission"
+        /usr/bin/log show --last 3m --style compact --predicate 'subsystem == "com.apple.TCC" AND eventMessage CONTAINS "kTCCServiceMicrophone"' 2>/dev/null | tail -n 12 | cut -c1-600 || true
+    fi
     exit "$bad"
 fi
 if [ "${1:-}" = "--mic" ]; then
