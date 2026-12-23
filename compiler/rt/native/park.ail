@@ -71,6 +71,11 @@ PW_WTAGS := 448
 ## readiness set reports into (`park_out`), made once.
 PW_SPARE := 472
 PW_OUT := 480
+## The earliest time one of the tasks parked on a word is due (`time_mono_ns`; 0 none; may be
+## earlier than the truth until the next full look), and how long this worker sleeps between
+## looks at the words, in milliseconds (0: one).
+PW_WDUE := 496
+PW_NAP := 504
 PW_SZ := 512
 ## After the workers' parts (`PW_SZ * MAXW`): how many workers wait in their readiness set.
 PK_IDLE := 32768
@@ -94,8 +99,11 @@ PARK_RING_N := 4096
 ## in nanoseconds; less often when the look takes long (`park_take`). Woken words come
 ## through the ring at once (#2560).
 PARK_WORDS_SCAN_NS := 1000000
-## How often a worker with tasks parked on a word looks at the words, in milliseconds.
-PARK_POLL_MS := 1
+## How long an idle worker with tasks parked on a word sleeps before it looks at the words
+## again, at most, in milliseconds: one at first, then twice as long each time, so an idle
+## program settles (#3208). A wake reaches the worker at once through its ring; the look is
+## for a change no wake reported.
+PARK_POLL_MAX_MS := 100
 ## How long ready descriptors may keep `park_take` from looking at the tasks parked on a
 ## word, in nanoseconds: a scan costs a load per such task, and a task waiting for a mutex
 ## let go waits at most this long behind them (#2495).
@@ -674,6 +682,9 @@ fn park_now(w int, due int, a int, v int, pf int, nfd int) int
             store_wb_put(tail + PB_NEXT, buf)
         store_wb_put(buf + PB_PREV, tail)
         store_wb_put(w + PW_WTAIL, buf)
+        store64(w + PW_NAP, 0)
+        if due != 0 and (load64(w + PW_WDUE) == 0 or due < load64(w + PW_WDUE))
+            store64(w + PW_WDUE, due)
         atomic_add(load64(p + P_PARKB) + PK_WORDS, 1)
         park_bucket_add(buf)
         # A change between the caller's look and the bucket: the wake found no task, so
@@ -822,13 +833,17 @@ fn park_take(w int) int
         and (park_ring_over(w) or now - load64(w + PW_WSEEN) >= PARK_WORDS_SCAN_NS)
         store64(w + PW_WSEEN, now)
         mut at := load64(w + PW_WORDS)
+        mut first := 0
         while at != 0
             due := load64(at + PB_DUE)
             if atomic_load(load64(at + PB_ADDR)).bit_and(4294967295) != load64(at + PB_VAL)
                 or due != 0 and due <= now
                 park_word_out(w, at)
                 return at
+            if due != 0 and (first == 0 or due < first)
+                first = due
             at = load64(at + PB_NEXT)
+        store64(w + PW_WDUE, first)
         # A long list costs a cache miss a task: the next look waits until looking takes at
         # most 1/16 of the time.
         end := time_mono_ns()
@@ -844,6 +859,7 @@ fn park_take(w int) int
 ## Take the task in `buf` off worker part `w`'s word list and its wake table bucket, and
 ## free its tag.
 fn park_word_out(w int, buf int)
+    store64(w + PW_NAP, 0)
     next := load64(buf + PB_NEXT)
     prev := load64(buf + PB_PREV)
     if prev == 0
@@ -968,8 +984,8 @@ fn park_ring_take(w int) int
     0
 
 ## How long worker `idx` may sleep waiting for work, in milliseconds: until its first
-## parked task's time, at most `PARK_POLL_MS` while a task is parked on a word, 0 when one
-## is ready, or -1 (no limit) when it has none of these.
+## parked task's time, at most its nap while a task is parked on a word, 0 when one is
+## ready, or -1 (no limit) when it has none of these.
 fn park_wait_ms(idx int) int
     pb := park_block()
     if pb <= PARK_OFF
@@ -977,7 +993,14 @@ fn park_wait_ms(idx int) int
     w := pb + PW_SZ * idx
     if load64(w + PW_RDY) != 0
         return 0
-    mut ms := if load64(w + PW_WORDS) != 0 then PARK_POLL_MS else -1
+    mut ms := -1
+    if load64(w + PW_WORDS) != 0
+        ms = park_nap(w)
+        wdue := load64(w + PW_WDUE)
+        if wdue != 0
+            left := (wdue - time_mono_ns() + 999999) / 1000000
+            if left < ms
+                ms = if left < 1 then 1 else left
     buf := load64(w + PW_HEAD)
     if buf == 0
         return ms
@@ -989,12 +1012,26 @@ fn park_wait_ms(idx int) int
         ms = due
     ms
 
+## How long worker part `w` naps between looks at its parked words.
+fn park_nap(w int) int
+    nap := load64(w + PW_NAP)
+    if nap < 1 then 1 else nap
+
 ## Sleep while `*a == v`, as `futex_wait`, but no later than worker `idx`'s first parked
 ## task's time; with tasks parked on descriptors, in the worker's readiness set, where a
 ## spawn kicks it (`park_kick`).
 fn park_idle(idx int, a int, v int)
-    ms := park_wait_ms(idx)
+    mut ms := park_wait_ms(idx)
     pb := park_block()
+    if pb > PARK_OFF and load64(pb + PW_SZ * idx + PW_WORDS) != 0
+        # A wake reaches a sleeper on the queue's word or in the readiness set; an efficiency
+        # or a held worker sleeps on another word, so it keeps looking each millisecond.
+        w := pb + PW_SZ * idx
+        if a == load64(global(TASKS)) + P_SEQ
+            twice := 2 * park_nap(w)
+            store64(w + PW_NAP, if twice > PARK_POLL_MAX_MS then PARK_POLL_MAX_MS else twice)
+        elif ms > 1
+            ms = 1
     if pb > PARK_OFF and ms != 0
         w := pb + PW_SZ * idx
         if load64(w + PW_IO) > 0
@@ -1053,6 +1090,9 @@ fn park_words_wake(a int) bool
     if owners == 0
         return false
     if atomic_load(pb + PK_WIDLE) != 0
+        # The word changes too: a worker that has looked at its ring and not yet slept must
+        # not sleep through this (`park_idle`).
+        atomic_add(p + P_SEQ, 1)
         futex_wake(p + P_SEQ, MAXW)
     if atomic_load(pb + PK_IDLE) != 0
         for k in 0..MAXW
