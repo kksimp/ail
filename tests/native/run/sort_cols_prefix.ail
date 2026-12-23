@@ -1,0 +1,98 @@
+# sorted(by:) with a key tuple of numbers and strings (expr.key.4, type.tuple.7): the runtime sorts on the
+# first bytes of a string before it reads the string, so strings that agree in those bytes, hold a NUL, are
+# empty or are not ASCII must still come out in the order the tuples compare, ties in their first order.
+
+struct Rec
+    a str
+    n int
+    b str
+    id int
+
+fn words() List[str]
+    [
+        "",
+        "a",
+        "a\0",
+        "a\0b",
+        "ab",
+        "abcdefg",
+        "abcdefgh",
+        "abcdefgh\0",
+        "abcdefghi",
+        "abcdefghj",
+        "abcdefgi",
+        "b",
+        "é",
+        "éa",
+        "z",
+        "zzzzzzzzzzzzzzzz",
+        "zzzzzzzzzzzzzzza",
+        "~",
+        "日本語テキスト",
+        "日本語テキス",
+    ]
+
+fn check(
+    recs List[Rec],
+    name str,
+    sorted List[Rec],
+    same_key fn(Rec, Rec) bool,
+    less fn(Rec, Rec) bool,
+)
+    mut bad := 0
+    mut sum := 0
+    for i in 1..sorted.len()
+        x := sorted[i - 1]
+        y := sorted[i]
+        if less(y, x) or (same_key(x, y) and y.id < x.id)
+            bad += 1
+    for i, r in sorted.enumerate()
+        sum = (sum * 31 + r.id + i) % 1000000007
+    print("{name}: {sorted.len()} {bad} {sum}")
+
+fn main()
+    ws := words()
+    mut recs := List[Rec]()
+    mut seed := 7
+    for i in 0..3000
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        n := (seed >> 4) % 7 - 3
+        recs.push(Rec(a: ws[(seed >> 8) % ws.len()], n: n, b: ws[(seed >> 16) % ws.len()], id: i))
+    check(
+        recs,
+        "str,int",
+        recs.sorted(by: |r| (r.a, r.n)),
+        |x,
+        y | x.a == y.a and x.n == y.n,
+        |x,
+        y | (x.a, x.n) < (y.a, y.n),
+    )
+    check(
+        recs,
+        "int,str",
+        recs.sorted(by: |r| (r.n, r.a)),
+        |x,
+        y | x.a == y.a and x.n == y.n,
+        |x,
+        y | (x.n, x.a) < (y.n, y.a),
+    )
+    check(
+        recs,
+        "str,str",
+        recs.sorted(by: |r| (r.a, r.b)),
+        |x,
+        y | x.a == y.a and x.b == y.b,
+        |x,
+        y | (x.a, x.b) < (y.a, y.b),
+    )
+    check(
+        recs,
+        "int,str,str",
+        recs.sorted(by: |r| (r.n, r.a, r.b)),
+        |x,
+        y | x.n == y.n and x.a == y.a and x.b == y.b,
+        |x,
+        y | (x.n, x.a, x.b) < (y.n, y.a, y.b),
+    )
+    two := recs[0..2].sorted(by: |r| (r.a, r.n))
+    print("{two.len()} {recs[0..1].sorted(by: |r| (r.a, r.n)).len()} {recs[0..0].sorted(by: |r| (r.a, r.n)).len()}")
