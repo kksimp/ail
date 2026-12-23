@@ -69,8 +69,8 @@ pub struct Viewport
     ## `Shade` of no size.
     answered bool = false
     stamp int = 0
-    ## On macOS with `AIL_3D_FRAMES=ahead`, a frame is shown one answer of the
-    ## host later, so that the GPU draws it while the program is free
+    ## On macOS, unless `AIL_3D_FRAMES=wait` or `set_ahead(false)`, a frame is
+    ## shown one answer of the host later, so that the GPU draws it while the program is free
     ## (std.gfx3d.64): the surface of the frame under way and its command
     ## buffer, and the surface the host shows.
     ahead bool = false
@@ -113,7 +113,7 @@ pub fn new(id str, w int, h int) Viewport
         shared_frames: 0,
         copied_frames: 0,
         failed: "",
-        ahead: (env.get("AIL_3D_FRAMES") else "") == "ahead",
+        ahead: (env.get("AIL_3D_FRAMES") else "") != "wait",
     )
 
 ## Makes the view `w` by `h` points from the next `show`, which lets go of the
@@ -380,6 +380,14 @@ fn direct_window() bool
     if (env.get("OS") else "") == "Windows_NT"
         return (env.get("AIL_3D_PRESENT") else "") == "direct"
     shares()
+
+## Whether, on macOS, a frame is given to the GPU by one `show` and shown at
+## the host's next answer (std.gfx3d.64): on unless `AIL_3D_FRAMES=wait`. Off,
+## each `show` waits for its frame, which is shown one refresh sooner when the
+## program's work and the GPU's fit one refresh together, and at half the rate
+## when they do not.
+pub fn Viewport.set_ahead(mut self, on bool)
+    self.ahead = on
 
 ## Renders `scene` and presents it.
 pub fn Viewport.show(mut self, mut renderer render.Renderer, scene gfx3d.Scene)
