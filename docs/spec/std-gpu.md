@@ -1106,7 +1106,7 @@ the activations and f32 weights to half precision (within 2e-3; beyond 65504 a n
 Metal, and on devices with cooperative matrices (`dev.coop_matrix()`), an NVIDIA card's tensor cores under CUDA and Vulkan; elsewhere it changes nothing.
 `split`, for `f16` weights, takes the tensor cores as in std.gpu.68: activations below 65504 count with 22 of their 24 bits, within 4e-6 of that sum;
 elsewhere, and with f32 weights, it changes nothing. `half` and `split` together are a `GpuError` from `open2`. The tiles, `c.tiles`, are chosen by the number of
-rows (`heads`, times `sh * sw` when transposed), one of 64 by 64 on tensor cores, and `AIL_GPU_TILE` sets them as in std.gpu.68. The
+rows (`heads`, times `sh * sw` when transposed), one of 128 by 64 on tensor cores, and `AIL_GPU_TILE` sets them as in std.gpu.68. The
 numbers are the GPU's, with no bit promise against the CPU. A size below 1, a negative padding or offset, a kernel that fits
 nowhere, a filter of more than 2^20 numbers (`kh * kw * cin`), or a buffer too small for the shape is a `GpuError` starting `std.gpu.69` from `job`; nothing runs. `out` may be `x` only
 where the channels written are not channels read. It needs `dev.msl_simd()`, as std.gpu.68; elsewhere `open2` is a `GpuError`.
