@@ -2,13 +2,13 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-23
-- **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); number to be given by the integrator
+- **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md))
 - **Topic:** 04 — Types
 - **Spec rules:** `type.bytes.98`, `type.bytes.81`, `type.bytes.77` ([04-types.md](../spec/04-types.md)); no result changes
 
 ## Context
 
-[ADR 1708](1708-rows-512-bit-lanes.md) and [ADR 1709](1709-rows-intel-amx.md) left the Q3_K, MXFP4 and IQ4_NL rows and the products of
+[ADR 1708](1708-rows-512-bit-lanes.md) and [ADR 1717](1717-rows-intel-amx.md) left the Q3_K, MXFP4 and IQ4_NL rows and the products of
 F16, BF16 and F32 weights in 256-bit registers. On a CPU with AVX-512 and AMX, llama.cpp was ahead in Q3_K, F16 and BF16 prompts.
 
 ## Decision
@@ -21,7 +21,7 @@ F16, BF16 and F32 weights in 256-bit registers. On a CPU with AVX-512 and AMX, l
   through a table of 16 bytes. MXFP4's `2^(e - 128)` is made in integers for eight rows, its two subnormal exponents too.
 - **F16, BF16 and F32** (`rt.vec_s32x4hz`, `_bz`, `_z`; compiler/x64/kernels_s32z.ail). `rt.vec_s32x4`'s sum has 16 partials, so they are the
   16 lanes of one register: one pass over the numbers does what two did.
-- They run where the kernels of ADR 1708 and ADR 1709 do, and `AIL_ZMM=0` and `AIL_AMX=0` turn them off. Every float has the same bits.
+- They run where the kernels of ADR 1708 and ADR 1717 do, and `AIL_ZMM=0` and `AIL_AMX=0` turn them off. Every float has the same bits.
 
 ## Measured
 
