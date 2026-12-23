@@ -65,6 +65,9 @@ pub struct Regex
     ## The one-pass table that resolves groups between the ends the DFAs
     ## found; `fin` is empty when not built.
     one OnePass
+    ## For a pattern whose every match is one ASCII character: 128 flags for
+    ## the characters that are a match. Empty for every other pattern.
+    single List[int]
 
 pub struct Match
     pub start int
@@ -1371,6 +1374,7 @@ pub fn compile(pattern str) Regex ! RegexError
         prefix: [],
         pre: "",
         one: OnePass(sid: [], next: [], mask: [], fin: []),
+        single: [],
     )
     re.prefix = literal_prefix(c.code)
     mut pcs := List[char]()
@@ -1401,7 +1405,19 @@ pub fn compile(pattern str) Regex ! RegexError
                     re.fwd.skip2 = ranges_of(second_set(re))
             if re.fwd.k > 0 and re.groups > 1
                 re.one = build_one(re)
+    re.single = single_flags(re)
     re
+
+## `Regex.single`: the pattern is save 0, one character or class, save 1,
+## match, and takes no character outside ASCII.
+fn single_flags(re Regex) List[int]
+    code := re.code
+    if code.len() != 16 or re.groups != 1 or free_char(re, code) < 0
+        return []
+    op := code[4]
+    if op != I_CHAR and op != I_FOLD and op != I_CLASS
+        return []
+    [if takes(re, code, re.tab, 1, c) then 1 else 0 for c in 0..128]
 
 # ---- the DFAs ----
 
@@ -1678,7 +1694,7 @@ fn dfa_forward(d Dfa, text bytes, start int, earliest bool) int
             if d.rep < 0
                 return -2
             c = d.rep
-        t := d.trans[s.bit_or(c)]
+        t := tr[s.bit_or(c)]
         s = t.shr(2)
         pos += 1
         if t.bit_and(3) != 0
@@ -2012,15 +2028,17 @@ fn one_run(o OnePass, text bytes, s int, e int, mut res List[int]) bool
         j += 1
     mut q := 0
     mut pos := s
+    next := o.next
+    mask := o.mask
     while pos < e
         c := text.u8(pos)
         if c >= 128
             return false
         i := q * 128 + c
-        nx := o.next[i]
+        nx := next[i]
         if nx < 0
             return false
-        mut m := o.mask[i]
+        mut m := mask[i]
         while m != 0
             res[m.trailing_zeros()] = pos
             m = m.bit_and(m - 1)
@@ -2189,17 +2207,21 @@ fn new_vm(re Regex, slots int) Vm
     n := re.code.len() / 4
     if re.fwd.k == 0
         return full_vm(re, slots)
+    mut res := List[int]()
+    res.reserve(slots)
+    for _ in 0..slots
+        res.push(-1)
     Vm(
         n: n,
         slots: slots,
-        mem: [0],
+        mem: [],
         seen_at: 2 * n,
         cnt_at: 4 * n,
         stamp_at: 4 * n + 2,
-        caps: [0],
+        caps: [],
         work_at: 2 * n * slots,
-        st: [0],
-        res: [-1 for k3 in 0..slots],
+        st: [],
+        res: move res,
         ready: false,
     )
 
@@ -2313,6 +2335,8 @@ fn add(re Regex, mut vm Vm, w int, pc0 int, pos int, text bytes)
 fn exec(re Regex, t Text, start0 int, earliest bool, mut vm Vm) bool
     text := t.b
     mut start := start0
+    if re.single.len() > 0
+        return find_single(re.single, text, start, mut vm)
     if re.prefix.len() > 0 and not re.anchored
         at := find_prefix(re, t, start0)
         if at < 0
@@ -2335,6 +2359,21 @@ fn exec(re Regex, t Text, start0 int, earliest bool, mut vm Vm) bool
                     return true
                 return pike(re, text, s, earliest, mut vm)
     pike(re, text, start, earliest, mut vm)
+
+## `exec` for a pattern of one ASCII character (`Regex.single`): the first
+## byte its flags take. No byte of a longer character is below 128.
+fn find_single(flags List[int], text bytes, start int, mut vm Vm) bool
+    mut pos := start
+    end := text.len()
+    while pos < end
+        c := text.u8(pos)
+        if c < 128 and flags[c] != 0
+            if vm.slots >= 2
+                vm.res[0] = pos
+                vm.res[1] = pos + 1
+            return true
+        pos += 1
+    false
 
 ## The Pike VM search (see `exec`).
 fn pike(re Regex, text bytes, start int, earliest bool, mut vm Vm) bool
@@ -2475,6 +2514,7 @@ fn m_find(re Regex, text str) Match?
 ## The captures whose byte offsets are in `vm.res`, with character offsets.
 fn captures_of(re Regex, t Text, vm Vm) Captures
     mut groups := List[str?]()
+    groups.reserve(re.groups)
     for g in 0..re.groups
         if vm.res[2 * g] >= 0
             groups.push(cut(t, vm.res[2 * g], vm.res[2 * g + 1]))
@@ -2649,23 +2689,38 @@ fn replace_n(re Regex, text str, rep str, limit int) str
     stride := if t.refs.len() == 0 then 2 else 2 * re.groups
     mut vm := new_vm(re, stride)
     sp := spans(re, tx, limit, mut vm)
-    mut out := List[str]()
+    if sp.len() == 0
+        return text
+    lits := [x.to_bytes() for x in t.lits]
+    mut out := List[u8]()
+    out.reserve(tx.b.len())
     mut last := 0
     mut i := 0
     while i < sp.len()
-        out.push(cut(tx, last, sp[i]))
+        put(mut out, tx.b, last, sp[i])
         mut k := 0
         while k < t.refs.len()
-            out.push(t.lits[k])
+            put(mut out, lits[k], 0, lits[k].len())
             g := t.refs[k]
             if sp[i + 2 * g] >= 0
-                out.push(cut(tx, sp[i + 2 * g], sp[i + 2 * g + 1]))
+                put(mut out, tx.b, sp[i + 2 * g], sp[i + 2 * g + 1])
             k += 1
-        out.push(t.lits[t.refs.len()])
+        put(mut out, lits[t.refs.len()], 0, lits[t.refs.len()].len())
         last = sp[i + 1]
         i += stride
-    out.push(cut(tx, last, tx.b.len()))
-    out.join("")
+    put(mut out, tx.b, last, tx.b.len())
+    bytes.from_list(out).text()
+
+## Append bytes `a..z` of `b` to `out`: one by one for a short run, so that a
+## replacement of many short pieces allocates nothing for each.
+fn put(mut out List[u8], b bytes, a int, z int)
+    if z - a > 32
+        out.push_bytes(b[a..z])
+        return
+    mut i := a
+    while i < z
+        out.push(b[i])
+        i += 1
 
 fn m_replace(re Regex, text str, rep str) str
     replace_n(re, text, rep, 1073741824)
