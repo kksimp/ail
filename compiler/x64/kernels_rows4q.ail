@@ -37,7 +37,12 @@ Q4R_M30 := 288
 Q4R_PERM := 320
 Q4R_TBL := 352
 Q4R_SXC := 544
+## 7.5 as a double (`rows_q4_k_odd`, type.bytes.104).
+Q4R_ODD := 552
 Q4R_FRAME := 560
+
+## The bits of 7.5, the minimum of `rows_q4_k_odd` in units of `d` (type.bytes.104).
+ODD_MIN := 4620130267728707584
 
 ## How far ahead each row's weights are fetched (as `R4_PF` of the 4-bit kernels).
 Q4R_PF := 16384
@@ -67,6 +72,8 @@ pub fn is_rows4q_kernel(name str) bool
         or name == "rt.vec_rows4q_3a"
         or name == "rt.vec_rows4q_1s"
         or name == "rt.vec_rows4q_1sa"
+        or name == "rt.vec_rows4q_1o"
+        or name == "rt.vec_rows4q_1oa"
         or is_rows4qt_kernel(name)
         or is_rows4q6st_kernel(name)
 
@@ -84,6 +91,8 @@ pub fn gen_rows4q_kernel(mut a Asm, name str)
         "rt.vec_rows4q_3a" => rows4q_kernel(mut a, 3, false, false)
         "rt.vec_rows4q_1s" => rows4q_kernel(mut a, 1, true, true)
         "rt.vec_rows4q_1sa" => rows4q_kernel(mut a, 1, false, true)
+        "rt.vec_rows4q_1o" => q4r_odd_kernel(mut a, true)
+        "rt.vec_rows4q_1oa" => q4r_odd_kernel(mut a, false)
         _ => rows4_yes(mut a)
 
 ## Row `r` of the quad at `disp` bytes into its super-block.
@@ -223,12 +232,33 @@ fn q4r_halves_s(mut a Asm)
     a.vpermd(2, 4, 2)
     a.vextracti128_hi(3, 2)
 
+## `rt.vec_rows4q_1o` (`_1oa` without VNNI) of `rows_q4_k_odd` (type.bytes.104): the one-plane kernel with the fold
+## `acc = acc + (d * sx) * (sumi - 7.5 * summs)` (`q4r_fold_o`); `dmin` is not read.
+fn q4r_odd_kernel(mut a Asm, vnni bool)
+    a.q4odd = true
+    rows4q_kernel(mut a, 1, vnni, false)
+
+## The term of `q4r_odd_kernel` in ymm0 from the four rows' `sumi` (ymm0) and `summs` (ymm1), doubles.
+fn q4r_fold_o(mut a Asm)
+    q4r_halves_s(mut a)
+    a.vcvtps2pd(2, 2)
+    a.vbroadcastsd_m(3, at(RSP, Q4R_ODD))
+    a.vpd256_rrr("fmul", 1, 1, 3)
+    a.vpd256_rrr("fsub", 0, 0, 1)
+    a.mov_rm(RAX, at(RSP, Q4R_SXC))
+    a.vbroadcastsd_m(1, at(RAX, 0))
+    a.vpd256_rrr("fmul", 1, 2, 1)
+    a.vpd256_rrr("fmul", 0, 1, 0)
+
 ## `sf` (type.bytes.98, one plane): the fold in singles, `acc` four singles in xmm10 (`q4r_fold_s`), widened at the end.
 fn rows4q_kernel(mut a Asm, planes int, vnni bool, sf bool)
     for r in [RBX, F12, F13, F14, F15]
         a.push(r)
     a.alu_ri("sub", RSP, Q4R_FRAME)
     q4r_consts(mut a)
+    if a.q4odd
+        a.mov_ri(RAX, ODD_MIN)
+        a.mov_mr(at(RSP, Q4R_ODD), RAX)
     q4r_xsums(mut a, planes)
     a.mov_rm(R8, at(RDI, 56))
     a.mov_rr(R9, R8)
@@ -317,7 +347,9 @@ fn rows4q_kernel(mut a Asm, planes int, vnni bool, sf bool)
             a.vpaddq_rrr(b, b, b + 8)
             a.vpaddq_m(1, b, b, at(RSP, Q4R_MAGIC))
             a.vpd256_rrm("fsub", b, b, at(RSP, Q4R_MAGIC))
-    if not sf
+    if a.q4odd
+        q4r_fold_o(mut a)
+    elif not sf
         q4r_halves(mut a)
         a.vpd256_rrr("fmul", 0, 2, 0)
         a.vpd256_rrr("fmul", 1, 3, 1)
