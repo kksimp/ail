@@ -255,6 +255,8 @@ fn lamps(
     p gfx3d.Vec3,
     sight gfx3d.Vec3,
     through float = 0.0,
+    map List[float] = [],
+    casting int = 0,
 )(gfx3d.Vec3, gfx3d.Vec3)
     mut lit := gfx3d.v3(0.0, 0.0, 0.0)
     mut mirrored := gfx3d.v3(0.0, 0.0, 0.0)
@@ -269,7 +271,12 @@ fn lamps(
         if facing <= 0.0 and through <= 0.0
             continue
         fade := (1.0 - far / lamp.reach) * (1.0 - far / lamp.reach)
-        k := lamp.strength * fade
+        mut k := lamp.strength * fade
+        if i < casting and map.len() > 0
+            # The first lamps cast shadows (std.gfx3d.58).
+            shift := gfx3d.lamp_shift(far, gfx3d.lamp_face_side(casting))
+            towards := if facing < 0.0 then 0.0 - shift else shift
+            k = k * lamp_seen(map, casting, i, lamp, p.plus(n.times(towards)), facing.abs())
         color := gfx3d.v3(
             (lamp.color / 65536 % 256).to_float() / 255.0 * k,
             (lamp.color / 256 % 256).to_float() / 255.0 * k,
@@ -283,6 +290,38 @@ fn lamps(
         if shine > 0.0
             mirrored = mirrored.plus(color.times(shine * highlight(n, l, sight, gloss)))
     (lit, mirrored)
+
+## The share of lamp `slot`'s light that reaches `p` (std.gfx3d.58): of the 9
+## texels around its place in the lamp's square of the map that faces it, those
+## that hold nothing nearer the lamp. `facing` is the cosine between the
+## surface's normal and the way to the lamp.
+fn lamp_seen(
+    map List[float],
+    casting int,
+    slot int,
+    lamp gfx3d.PointLight,
+    p gfx3d.Vec3,
+    facing float,
+) float
+    d := p.minus(lamp.at)
+    far := d.x.abs().max(d.y.abs()).max(d.z.abs())
+    if far <= gfx3d.LAMP_NEAR or lamp.reach <= gfx3d.LAMP_NEAR
+        return 1.0
+    face, s, t := gfx3d.cube_side(d)
+    side := gfx3d.lamp_face_side(casting)
+    left, top := gfx3d.lamp_face_at(casting, slot, face)
+    x := (s * side.to_float()).to_int()
+    y := (t * side.to_float()).to_int()
+    near := gfx3d.lamp_depth(far - gfx3d.lamp_bias(far, facing, side), lamp.reach)
+    n := gfx3d.SHADOW_SIZE
+    mut seen := 0
+    for j in -1..2
+        for i in -1..2
+            row := top + (y + j).max(0).min(side - 1)
+            col := left + (x + i).max(0).min(side - 1)
+            if near <= map[row * n + col]
+                seen += 1
+    seen.to_float() / 9.0
 
 ## The share of a light from `l` that a surface of that `gloss` mirrors towards
 ## `sight` (Blinn's halfway vector).
@@ -338,7 +377,11 @@ fn shade(
         r = r.pow(2.2)
         g = g.pow(2.2)
         b = b.pow(2.2)
-    if grade == none and light.points.len() == 0 and item.shine <= 0.0 and wetness <= 0.0
+    if grade == none
+        and light.points.len() == 0
+        and item.shine <= 0.0
+        and wetness <= 0.0
+        and light.bounce <= 0.0
         return (byte_of(r * lit.x), byte_of(g * lit.y), byte_of(b * lit.z))
     unit := n.unit()
     sight := camera.towards(at)
@@ -348,7 +391,17 @@ fn shade(
     r = r * left
     g = g * left
     b = b * left
-    added, mut mirrored := lamps(light.points, glint, polish, unit, at, sight, through: through)
+    added, mut mirrored := lamps(
+        light.points,
+        glint,
+        polish,
+        unit,
+        at,
+        sight,
+        through: through,
+        map: map,
+        casting: light.casting(),
+    )
     if light.mirror > 0.0 and glint > 0.0
         # The sky's light, mirrored (std.gfx3d.48).
         share, high := gfx3d.sky_mirror(unit.dot(sight), unit.y, sight.y, polish)
@@ -372,9 +425,18 @@ fn shade(
         toward := gfx3d.v3(0.0 - light.dir.x, 0.0 - light.dir.y, 0.0 - light.dir.z)
         k := glint * lambert / facing * highlight(unit, toward, sight, polish)
         mirrored = mirrored.plus(sun.times(k))
-    x := r * (lit.x + added.x) + mirrored.x
-    y := g * (lit.y + added.y) + mirrored.y
-    z := b * (lit.z + added.z) + mirrored.z
+    # The surroundings' light from where the surface faces (std.gfx3d.60), in
+    # linear light under a grade.
+    mut bounced := gfx3d.v3(0.0, 0.0, 0.0)
+    if light.bounce > 0.0
+        if cube := around
+            mut soft := surroundings(cube, unit, 0.0)
+            if grade != none
+                soft = gfx3d.v3(soft.x.pow(2.2), soft.y.pow(2.2), soft.z.pow(2.2))
+            bounced = soft.times(light.bounce)
+    x := r * (lit.x + added.x + bounced.x) + mirrored.x
+    y := g * (lit.y + added.y + bounced.y) + mirrored.y
+    z := b * (lit.z + added.z + bounced.z) + mirrored.z
     how := grade else return (byte_of(x), byte_of(y), byte_of(z))
     (toned(x + given.x.pow(2.2), how), toned(y + given.y.pow(2.2), how), toned(z + given.z.pow(2.2), how))
 
@@ -619,6 +681,7 @@ fn fill_triangle(
     y0 := pixel(lowest(a.y, b.y, c.y), h)
     x1 := pixel(highest(a.x, b.x, c.x), w)
     y1 := pixel(highest(a.y, b.y, c.y), h)
+    halos := light.points.any(|p| p.halo > 0.0)
     for y in y0..(y1 + 1).min(h)
         cy := y.to_float() + 0.5
         for x in x0..(x1 + 1).min(w)
@@ -736,6 +799,16 @@ fn fill_triangle(
                     r = mix((haze.color / 65536 % 256).to_u8(), r, amount)
                     g = mix((haze.color / 256 % 256).to_u8(), g, amount)
                     bl = mix((haze.color % 256).to_u8(), bl, amount)
+            if halos
+                # What the air around the lamps adds on the way (std.gfx3d.59).
+                if eye := camera.eye()
+                    way := at_world.minus(eye)
+                    far := way.length()
+                    if far > 0.0
+                        air := light.halo_light(eye, way.times(1.0 / far), far)
+                        r = byte_of(r.to_float() / 255.0 + air.x)
+                        g = byte_of(g.to_float() / 255.0 + air.y)
+                        bl = byte_of(bl.to_float() / 255.0 + air.z)
             if item.alpha >= 1.0
                 depth[at] = z
                 px[at * 4] = r
@@ -757,7 +830,150 @@ fn shadow_map(
     mut map := [1.0 for _ in 0..n * n]
     for square in squares
         shadow_square(mut map, meshes, scene, square, textures)
+    casting := scene.lamp_shadows()
+    for slot in 0..casting
+        lamp := scene.light.points[slot]
+        if lamp.reach <= gfx3d.LAMP_NEAR
+            continue
+        for face in 0..6
+            lamp_square(mut map, meshes, scene, textures, lamp, casting, slot, face)
     map
+
+## A corner of a triangle on its way into a lamp's square: clip x, y, z and w,
+## and its place on the texture.
+struct Seen
+    x float
+    y float
+    z float
+    w float
+    u float
+    v float
+
+## The corner between `a` and `b` where w is `gfx3d.LAMP_NEAR`.
+fn cut_near(a Seen, b Seen) Seen
+    k := (gfx3d.LAMP_NEAR - a.w) / (b.w - a.w)
+    Seen(
+        x: a.x + (b.x - a.x) * k,
+        y: a.y + (b.y - a.y) * k,
+        z: a.z + (b.z - a.z) * k,
+        w: gfx3d.LAMP_NEAR,
+        u: a.u + (b.u - a.u) * k,
+        v: a.v + (b.v - a.v) * k,
+    )
+
+## Draws what casts into side `face` of lamp `slot`'s part of the map
+## (std.gfx3d.58): as `shadow_square`, seen from the lamp, so triangles are cut
+## where they come nearer than `gfx3d.LAMP_NEAR`.
+fn lamp_square(
+    mut map List[float],
+    meshes List[gfx3d.Mesh],
+    scene gfx3d.Scene,
+    textures List[gfx3d.Texture],
+    lamp gfx3d.PointLight,
+    casting int,
+    slot int,
+    face int,
+)
+    side := gfx3d.lamp_face_side(casting)
+    left, top := gfx3d.lamp_face_at(casting, slot, face)
+    half := 0.5 * side.to_float()
+    to_face := gfx3d.lamp_face(lamp.at, lamp.reach, face)
+    for item in scene.items
+        if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha < 1.0 or not item.casts
+            continue
+        mesh, model := blown(scene, item, meshes[item.mesh].posed(item.pose))
+        m := to_face.mul(model).m
+        mut at := List[Seen]()
+        for i in 0..mesh.vertex_count()
+            x := mesh.positions[i * 3]
+            y := mesh.positions[i * 3 + 1]
+            z := mesh.positions[i * 3 + 2]
+            at.push(Seen(
+                x: m[0] * x + m[4] * y + m[8] * z + m[12],
+                y: m[1] * x + m[5] * y + m[9] * z + m[13],
+                z: m[2] * x + m[6] * y + m[10] * z + m[14],
+                w: m[3] * x + m[7] * y + m[11] * z + m[15],
+                u: if i * 2 + 1 < mesh.uvs.len() then mesh.uvs[i * 2] else 0.0,
+                v: if i * 2 + 1 < mesh.uvs.len() then mesh.uvs[i * 2 + 1] else 0.0,
+            ))
+        picture := if item.cutoff > 0.0 then picture_of(textures, item.texture) else none
+        for t in 0..mesh.indices.len() / 3
+            corners := [
+                at[mesh.indices[t * 3]],
+                at[mesh.indices[t * 3 + 1]],
+                at[mesh.indices[t * 3 + 2]],
+            ]
+            # What is left of the triangle in front of the near plane.
+            mut kept := List[Seen]()
+            for k in 0..3
+                a := corners[k]
+                b := corners[(k + 1) % 3]
+                if a.w >= gfx3d.LAMP_NEAR
+                    kept.push(a)
+                if (a.w >= gfx3d.LAMP_NEAR) != (b.w >= gfx3d.LAMP_NEAR)
+                    kept.push(cut_near(a, b))
+            for k in 1..kept.len() - 1
+                lamp_triangle(
+                    mut map,
+                    kept[0],
+                    kept[k],
+                    kept[k + 1],
+                    left,
+                    top,
+                    side,
+                    half,
+                    picture,
+                    item.cutoff,
+                )
+
+## One triangle of `lamp_square`, its corners in front of the near plane.
+fn lamp_triangle(
+    mut map List[float],
+    a Seen,
+    b Seen,
+    c Seen,
+    left int,
+    top int,
+    side int,
+    half float,
+    picture gfx3d.Texture?,
+    cutoff float,
+)
+    n := gfx3d.SHADOW_SIZE
+    ax := (a.x / a.w + 1.0) * half + left.to_float()
+    ay := (a.y / a.w + 1.0) * half + top.to_float()
+    bx := (b.x / b.w + 1.0) * half + left.to_float()
+    by := (b.y / b.w + 1.0) * half + top.to_float()
+    cx := (c.x / c.w + 1.0) * half + left.to_float()
+    cy := (c.y / c.w + 1.0) * half + top.to_float()
+    area := (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    if area == 0.0 or area.is_nan()
+        return
+    for y in pixel(
+        lowest(ay, by, cy),
+        n,
+    ).max(top)..(pixel(highest(ay, by, cy), n) + 1).min(top + side)
+        py := y.to_float() + 0.5
+        for x in pixel(
+            lowest(ax, bx, cx),
+            n,
+        ).max(left)..(pixel(highest(ax, bx, cx), n) + 1).min(left + side)
+            px := x.to_float() + 0.5
+            wa := ((cx - bx) * (py - by) - (cy - by) * (px - bx)) / area
+            wb := ((ax - cx) * (py - cy) - (ay - cy) * (px - cx)) / area
+            wc := 1.0 - wa - wb
+            if wa < 0.0 or wb < 0.0 or wc < -1.0e-12
+                continue
+            if tex := picture
+                # Across a triangle seen in depth, u and v over w change evenly.
+                over := wa / a.w + wb / b.w + wc / c.w
+                u := (wa * a.u / a.w + wb * b.u / b.w + wc * c.u / c.w) / over
+                v := (wa * a.v / a.w + wb * b.v / b.w + wc * c.v / c.w) / over
+                if sample_alpha(tex, u, v, 0.0) < cutoff
+                    continue
+            z := wa * a.z / a.w + wb * b.z / b.w + wc * c.z / c.w
+            if z < map[y * n + x]
+                map[y * n + x] = z
 
 ## Draws what casts into one square of the map (std.gfx3d.43).
 fn shadow_square(
@@ -948,6 +1164,22 @@ fn paint_sky(mut px List[u8], cube gfx3d.Texture, scene gfx3d.Scene, w int, h in
                 px[at + 1] = byte_of(seen.y)
                 px[at + 2] = byte_of(seen.z)
 
+## Adds to `px` what the air around the lamps gives each pixel's line of sight
+## when it meets nothing (std.gfx3d.59).
+fn paint_halos(mut px List[u8], scene gfx3d.Scene, w int, h int)
+    eye := scene.camera.eye() else return
+    middle, side, rise := scene.camera.sky_rays() else return
+    for y in 0..h
+        up := 1.0 - (y.to_float() + 0.5) / h.to_float() * 2.0
+        for x in 0..w
+            right := (x.to_float() + 0.5) / w.to_float() * 2.0 - 1.0
+            way := middle.plus(side.times(right)).plus(rise.times(up)).unit()
+            air := scene.light.halo_light(eye, way, gfx3d.HALO_FAR)
+            at := (y * w + x) * 4
+            px[at] = byte_of(px[at].to_float() / 255.0 + air.x)
+            px[at + 1] = byte_of(px[at + 1].to_float() / 255.0 + air.y)
+            px[at + 2] = byte_of(px[at + 2].to_float() / 255.0 + air.z)
+
 ## The pixels of `scene` as `w * h` RGBA bytes, rows from the top. An instance
 ## whose mesh handle names no mesh is left out. An instance's `texture` is a
 ## place in `textures`.
@@ -975,13 +1207,16 @@ pub fn draw(
     slots := gfx3d.shadow_slots(squares)
     map := if shadows then shadow_map(meshes, scene, squares, textures) else List[float]()
     knobs := scene.knobs()
-    mut around := picture_of(textures, scene.environment)
+    # What shiny surfaces mirror (std.gfx3d.50, .57), and what the sky shows.
+    mut around := picture_of(textures, scene.mirrored())
     if cube := around
         if not cube.cube
             around = none
-    if cube := around
-        if scene.sky
+    if cube := picture_of(textures, scene.environment)
+        if scene.sky and cube.cube
             paint_sky(mut px, cube, scene, w, h)
+    if scene.halos()
+        paint_halos(mut px, scene, w, h)
     # Creases are shaded once the solid items are drawn (std.gfx3d.45).
     mut creases := scene.occlusion_block(w, h)
     for n in scene.draw_order()

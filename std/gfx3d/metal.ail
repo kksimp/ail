@@ -60,7 +60,7 @@ pub error struct MetalError "{self.why}"
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; };
+    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; };
     struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
     struct Skin \{ float4 joints; float4 weights; };
     struct Bent \{ float4 at; float3 n; };
@@ -193,6 +193,37 @@ SHADERS := """
         if (picture.sample(smooth, in.uv).a < in.cut) discard_fragment();
     }
     /*SHADE*/
+    // What the air around the lamps gives a sight line from the eye through
+    // `world`, as far as it or without end (std.gfx3d.59, gfx3d.halo_share);
+    // a lamp's color.w is its halo.
+    static float3 halos(constant Frame& f, constant Lamp* lamps, float3 world, bool endless) \{
+        float3 air = float3(0.0);
+        if (f.eye.w <= 0.0) return air;
+        float3 way = world - f.eye.xyz;
+        float reached = length(way);
+        if (reached <= 0.0) return air;
+        float3 line = way / reached;
+        float far = endless ? 1.0e9 : reached;
+        int count = int(f.flags.z);
+        for (int k = 0; k < count; k++) \{
+            float halo = lamps[k].color.w;
+            float reach = lamps[k].at.w;
+            if (halo <= 0.0 || reach <= 0.0) continue;
+            float3 q = lamps[k].at.xyz - f.eye.xyz;
+            float nearest = dot(q, line);
+            float h2 = max(dot(q, q) - nearest * nearest, 0.0);
+            float r2 = reach * reach;
+            float core = 0.05 * reach;
+            float w = sqrt(max(r2 - h2, 0.0));
+            float a = max(-nearest, -w);
+            float b = min(far - nearest, w);
+            if (b <= a) continue;
+            float hh = sqrt(h2 + core * core);
+            float sum = (atan(b / hh) - atan(a / hh)) / hh - (b - a) / (r2 + core * core);
+            air += lamps[k].color.rgb * (halo * max(sum, 0.0) * core * 0.31830988);
+        }
+        return air;
+    }
     fragment float4 mesh_f(V in [[stage_in]], bool front [[front_facing]],
                            constant Frame& f [[buffer(0)]],
                            depth2d<float> map [[texture(0)]],
@@ -224,6 +255,10 @@ SHADERS := """
                     v = v / (v + 1.0);
                 sky = pow(saturate(v), float3(1.0 / 2.2));
             }
+            // With no sky drawn the item's own color, the background's: the
+            // cut-off is -2 then. Halos glow over either (std.gfx3d.59).
+            if (cut < -1.5) sky = in.color.rgb;
+            sky = saturate(sky + halos(f, lamps, in.world, true));
             if (f.flags.y > 0.5) sky = sky.bgr;
             return float4(sky, f.flags.w > 1.5 ? 1.0 : f.flags.w);
         }
@@ -299,6 +334,13 @@ SHADERS := """
         }
         // A sky's light: less of it from below (std.gfx3d.44).
         float3 lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share);
+        // The surroundings' light from where the surface faces
+        // (std.gfx3d.60): extra.x is how much, sky.z their blurriest copy.
+        if (f.extra.x > 0.0 && f.sky.z >= 0.0) \{
+            float3 soft = around.sample(smooth, n, level(f.sky.z)).rgb;
+            if (f.haze.w > 0.5) soft = pow(soft, float3(2.2));
+            lit += soft * f.extra.x;
+        }
         float3 added = float3(0.0);
         float3 mirrored = float3(0.0);
         float shine = in.mat.x;
@@ -312,6 +354,8 @@ SHADERS := """
         shine += max(0.5 - shine, 0.0) * wet;
         gloss += max(48.0 - gloss, 0.0) * wet;
         int count = int(f.flags.z);
+        // How many of the lamps cast shadows (std.gfx3d.58).
+        int casting = int(f.sky.w);
         if (count > 0 || shine > 0.0) \{
             float3 sight = f.eye.w > 0.0 ? normalize(f.eye.xyz - in.world) : f.eye.xyz;
             for (int k = 0; k < count; k++) \{
@@ -323,6 +367,45 @@ SHADERS := """
                 float facing = dot(n, l);
                 if (facing <= 0.0 && through <= 0.0) continue;
                 float fade = (1.0 - far / reach) * (1.0 - far / reach);
+                if (k < casting && reach > 0.05) \{
+                    // The first lamps cast shadows (std.gfx3d.58): the 9 texels
+                    // around the place in the lamp's square that faces it
+                    // (gfx3d.cube_side, lamp_face_at, lamp_depth, lamp_bias).
+                    // Moved two texels along the normal first (gfx3d.lamp_shift).
+                    float shift = 4.0 * far / float(casting <= 2 ? 256 : 170);
+                    float3 d = n * (facing < 0.0 ? -shift : shift) - to;
+                    float3 a = float3(abs(d.x), abs(d.y), abs(d.z));
+                    float deep = max(a.x, max(a.y, a.z));
+                    if (deep > 0.05) \{
+                        int face;
+                        float2 st;
+                        if (a.x >= a.y && a.x >= a.z) \{
+                            face = d.x > 0.0 ? 0 : 1;
+                            st = float2(d.x > 0.0 ? -d.z : d.z, -d.y);
+                        } else if (a.y >= a.z) \{
+                            face = d.y > 0.0 ? 2 : 3;
+                            st = float2(d.x, d.y > 0.0 ? d.z : -d.z);
+                        } else \{
+                            face = d.z > 0.0 ? 4 : 5;
+                            st = float2(d.z > 0.0 ? d.x : -d.x, -d.y);
+                        }
+                        st = 0.5 + 0.5 * st / deep;
+                        int side = casting <= 2 ? 256 : 170;
+                        int across = 1024 / side;
+                        int square = k * 6 + face;
+                        int left = 1024 + (square % across) * side;
+                        int top = 1024 + (square / across) * side;
+                        int x = int(st.x * float(side));
+                        int y = int(st.y * float(side));
+                        float bias = 2.0 * deep / float(side) * (1.0 + 3.0 * (1.0 - saturate(abs(facing)))) + 0.01;
+                        float near = reach / (reach - 0.05) * (1.0 - 0.05 / max(deep - bias, 0.05));
+                        float seen = 0.0;
+                        for (int j = -1; j <= 1; j++)
+                            for (int i = -1; i <= 1; i++)
+                                seen += near <= map.read(uint2(left + clamp(x + i, 0, side - 1), top + clamp(y + j, 0, side - 1))) ? 1.0 : 0.0;
+                        fade *= seen / 9.0;
+                    }
+                }
                 float3 c = lamps[k].color.rgb * fade;
                 if (facing <= 0.0) \{
                     added += c * (-facing * through);
@@ -384,6 +467,8 @@ SHADERS := """
             float thick = f.haze.x * exp(-f.haze.y * max(in.world.y, 0.0));
             done = mix(done, f.fog.rgb, 1.0 - exp(-thick * far));
         }
+        // What the air around the lamps adds on the way (std.gfx3d.59).
+        done = saturate(done + halos(f, lamps, in.world, false));
         if (f.flags.y > 0.5) done = done.bgr;
         return float4(done, solid ? (cut > 0.0 ? inside : 1.0) : f.flags.w);
     }
@@ -572,7 +657,7 @@ SHADERS := """
     }
     """
 
-FRAME_FLOATS := 108
+FRAME_FLOATS := 112
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
@@ -1376,7 +1461,7 @@ fn lamp_values(points List[gfx3d.PointLight]) List[float]
             (lamp.color / 65536 % 256).to_float() / 255.0 * k,
             (lamp.color / 256 % 256).to_float() / 255.0 * k,
             (lamp.color % 256).to_float() / 255.0 * k,
-            0.0,
+            lamp.halo.max(0.0),
         ])
     if out.len() == 0
         out = [0.0 for _ in 0..8]
@@ -1424,8 +1509,16 @@ fn frame_values(
     under := scene.light.under()
     block.extend([knobs[4], under.x, under.y, under.z])
     block.extend(slots)
-    # The sky mirrored and rain (std.gfx3d.48 and .49).
-    block.extend([scene.light.mirror.max(0.0), scene.wetness, last, 0.0])
+    # The sky mirrored and rain (std.gfx3d.48 and .49), and how many lamps cast
+    # shadows (std.gfx3d.58).
+    block.extend([
+        scene.light.mirror.max(0.0),
+        scene.wetness,
+        last,
+        scene.lamp_shadows().to_float(),
+    ])
+    # How much the surroundings light surfaces (std.gfx3d.60).
+    block.extend([scene.light.bounce.max(0.0), 0.0, 0.0, 0.0])
     block
 
 ## Copies the frame's instance records to a buffer the GPU reads.
@@ -1626,25 +1719,25 @@ fn Metal.encode_map(
         # reference.
         inner := mem.alloc(4, 4)
         port := mem.alloc(48, 0.to_u8())
-        for square in squares
-            # Each square of the map in turn (std.gfx3d.43); its outermost four
-            # texels stay empty (std.gfx3d.27).
+        for part in gfx3d.map_parts(scene, squares, plan, flip: true)
+            # Each square of the map in turn (std.gfx3d.43, .58); the outermost
+            # four texels of the sun's stay empty (std.gfx3d.27).
             mut edges := List[u8]()
-            for v in [square.x, square.y, square.side, square.side]
+            for v in [part.x, part.y, part.side, part.side]
                 edges.push_f64_le(v.to_float())
             edges.push_f64_le(0.0)
             edges.push_f64_le(1.0)
             for i in 0..48
                 port.offset(i).write(edges[i])
             msg1(enc, "setViewport:", address(port))
-            inner.offset(0).write(square.x + 4)
-            inner.offset(1).write(square.y + 4)
-            inner.offset(2).write(square.side - 8)
-            inner.offset(3).write(square.side - 8)
+            inner.offset(0).write(part.x + part.inset)
+            inner.offset(1).write(part.y + part.inset)
+            inner.offset(2).write(part.side - 2 * part.inset)
+            inner.offset(3).write(part.side - 2 * part.inset)
             msg1(enc, "setScissorRect:", address(mem.cast(inner, 0.to_u8())))
-            put_floats(f, frame_values(scene, square.matrix, false, 1.0, slots))
+            put_floats(f, frame_values(scene, part.matrix, false, 1.0, slots))
             msg3(enc, "setVertexBytes:length:atIndex:", address(f), FRAME_FLOATS * 4, 3)
-            for run in plan.map
+            for run in (if part.lamp < 0 then plan.map else plan.lamps[part.lamp])
                 item := scene.items[run.item]
                 mesh := self.loaded[item.mesh]
                 holes := item.cutoff > 0.0
@@ -1918,10 +2011,15 @@ fn Metal.run(
     # The surroundings (std.gfx3d.50): the white cube without.
     mut around := self.sky_blank
     mut last_copy := -1.0
-    if t := scene.environment
+    if t := scene.mirrored()
         if t >= 0 and t < textures.len() and textures[t].cube and t + 1 < self.textures.len()
             around = self.textures[t + 1]
             last_copy = textures[t].blurriest().to_float()
+    # What the sky shows stays `environment` (std.gfx3d.57).
+    mut behind := around
+    if t := scene.environment
+        if t >= 0 and t < textures.len() and textures[t].cube and t + 1 < self.textures.len()
+            behind = self.textures[t + 1]
     pass_desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
     first := msg1(msg0(pass_desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
     msg1(first, "setTexture:", self.color)
@@ -2041,7 +2139,7 @@ fn Metal.run(
             self.bind_texture(enc, item.roughness, 3)
             self.bind_texture(enc, item.emissive, 4)
             self.bind_ground(enc, item.layers, item.weights)
-            msg2(enc, "setFragmentTexture:atIndex:", around, 8)
+            msg2(enc, "setFragmentTexture:atIndex:", if item.backdrop then behind else around, 8)
             alpha := if blending then item.alpha.min(1.0) else 2.0
             if alpha != written
                 written = alpha

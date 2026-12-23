@@ -138,6 +138,9 @@ pub struct PointLight
     pub color int = 0xffffff
     pub strength float = 1.0
     pub reach float = 10.0
+    ## How brightly the air around the lamp glows (std.gfx3d.59): the share of
+    ## the lamp's light a sight line straight through it gathers. 0 for none.
+    pub halo float = 0.0
 
 ## The most point lights of a scene; more are left out.
 pub MAX_POINT_LIGHTS := 32
@@ -178,6 +181,10 @@ pub struct Light
     ## smallest square it lies in, so shadows are sharp nearby and still fall
     ## far away (std.gfx3d.43).
     pub shadow_steps int = 1
+    ## How many of `points` cast shadows too, `MAX_LAMP_SHADOWS` at most: those
+    ## nearest the camera. It needs `shadows`, takes a quarter of the shadow
+    ## map, and leaves the sun three `shadow_steps` (std.gfx3d.58).
+    pub lamp_shadows int = 0
     ## `0xRRGGBB`: what the directional light and the ambient light are
     ## multiplied by, as a warm sun and a blue sky (std.gfx3d.32).
     pub sun_color int = 0xffffff
@@ -191,6 +198,10 @@ pub struct Light
     ## ambient light from where the mirrored line of sight points, by the
     ## surface's `shine` and more at a flat angle (std.gfx3d.48).
     pub mirror float = 0.0
+    ## How much the scene's surroundings light surfaces, 0 for none: their
+    ## blurriest copy towards a surface's normal, added to the ambient light,
+    ## so a surface takes the color of what it faces (std.gfx3d.60).
+    pub bounce float = 0.0
 
 pub fn default_light() Light
     Light(dir: v3(-0.4, -0.8, -0.45).unit(), ambient: 0.35, diffuse: 0.65)
@@ -521,6 +532,20 @@ pub fn environment(faces List[image.Image]) Texture
     out.cube = true
     out
 
+## A camera at `at` that sees side `side` of a cube around it, 0 to 5 in the
+## order of `environment`: a square view 90 degrees wide, from `near` to `far`.
+## A picture drawn with it and turned left to right is that side of the
+## surroundings as seen from `at` (std.gfx3d.57).
+pub fn cube_camera(at Vec3, side int, near float = 0.1, far float = 1000.0) Camera
+    requires side >= 0 and side < 6
+    requires near > 0.0 and far > near
+    towards := cube_towards(side, 0.5, 0.5)
+    up := match side
+        2 => v3(0.0, 0.0, -1.0)
+        3 => v3(0.0, 0.0, 1.0)
+        _ => v3(0.0, 1.0, 0.0)
+    Camera(view_proj: perspective(90.0, 1.0, near, far).mul(look_at(at, at.plus(towards), up)))
+
 ## The smallest copy of an environment that is mirrored: the last one at least
 ## four pixels wide, so that its sides blend alike on every renderer.
 pub fn Texture.blurriest(self) int
@@ -804,6 +829,11 @@ pub struct Scene
     ## Whether the surroundings are drawn behind everything, in place of
     ## `background` (std.gfx3d.56).
     pub sky bool = false
+    ## Surroundings that shiny surfaces mirror in place of `environment`,
+    ## which stays what the sky shows: a handle from
+    ## `renderer.add_environment`, usually of pictures from
+    ## `renderer.capture` (std.gfx3d.57).
+    pub reflections int? = none
     ## What shaders read as `Surface.time` and `Surface.p0` to `p3`: at most
     ## four numbers (std.gfx3d.41).
     pub time float = 0.0
@@ -834,6 +864,69 @@ pub fn Camera.sky_rays(self)(Vec3, Vec3, Vec3)?
         return none
     (middle, side, rise)
 
+# ---- Halos around lamps (std.gfx3d.59) ----
+
+## The lamp's own size in a halo, as a share of its reach: a sight line nearer
+## the lamp than this gathers little more.
+pub HALO_CORE := 0.05
+
+## As far as a sight line that meets nothing goes, for a halo.
+pub HALO_FAR := 1.0e9
+
+## The share of a lamp's light that the air gives a sight line (std.gfx3d.59):
+## from `eye` along the unit vector `towards` as far as `far`, past a lamp at
+## `at` with that `reach`. Air a distance `d` from the lamp glows by
+## `1 / (d * d + c * c) - 1 / (reach * reach + c * c)`, where `c` is `HALO_CORE`
+## times `reach`, so nothing at the reach and beyond; the share is that summed
+## along the line, times `c / pi`, which is about 1 for an endless line through
+## the lamp itself.
+pub fn halo_share(eye Vec3, towards Vec3, far float, at Vec3, reach float) float
+    if reach <= 0.0
+        return 0.0
+    q := at.minus(eye)
+    # Where the line is nearest the lamp, and how near, squared.
+    m := q.dot(towards)
+    h2 := (q.dot(q) - m * m).max(0.0)
+    r2 := reach * reach
+    core := HALO_CORE * reach
+    w := (r2 - h2).max(0.0).sqrt()
+    # The line within the reach, measured from where it is nearest.
+    a := (0.0 - m).max(0.0 - w)
+    b := (far - m).min(w)
+    if b <= a
+        return 0.0
+    hh := (h2 + core * core).sqrt()
+    sum := ((b / hh).atan() - (a / hh).atan()) / hh - (b - a) / (r2 + core * core)
+    sum.max(0.0) * core / 3.14159265
+
+## The light the air around the lamps gives a sight line from `eye` along the
+## unit vector `towards` as far as `far` (std.gfx3d.59): for each of the first
+## `MAX_POINT_LIGHTS` lamps with a `halo`, its color and strength times `halo`
+## times `halo_share`.
+pub fn Light.halo_light(self, eye Vec3, towards Vec3, far float) Vec3
+    mut out := v3(0.0, 0.0, 0.0)
+    for i in 0..self.points.len().min(MAX_POINT_LIGHTS)
+        lamp := self.points[i]
+        if lamp.halo <= 0.0
+            continue
+        k := lamp.strength * lamp.halo * halo_share(eye, towards, far, lamp.at, lamp.reach)
+        out = out.plus(v3(
+            (lamp.color / 65536 % 256).to_float() / 255.0 * k,
+            (lamp.color / 256 % 256).to_float() / 255.0 * k,
+            (lamp.color % 256).to_float() / 255.0 * k,
+        ))
+    out
+
+## Whether any lamp of the scene has a halo the camera can show: one that sees
+## along parallel lines shows none.
+pub fn Scene.halos(self) bool
+    if self.camera.eye() == none
+        return false
+    for i in 0..self.light.points.len().min(MAX_POINT_LIGHTS)
+        if self.light.points[i].halo > 0.0 and self.light.points[i].reach > 0.0
+            return true
+    false
+
 ## How near the far end of sight the sky is drawn: its depth, of 1.
 pub SKY_DEPTH := 0.9999
 
@@ -861,16 +954,35 @@ pub fn Camera.sky_place(self)(Vec3, Vec3, Vec3)?
     t := start / by
     (eye.plus(middle.times(t)), side.times(t), rise.times(t))
 
-## The item a renderer adds to draw the sky of a scene with `sky` and
-## surroundings, on the mesh `square` (a handle of `sky_square`), or `none`
-## when the scene has no sky to draw.
+## The surroundings shiny surfaces mirror: `reflections`, else `environment`
+## (std.gfx3d.57).
+pub fn Scene.mirrored(self) int?
+    if t := self.reflections
+        return t
+    self.environment
+
+## The item a renderer adds behind everything, on the mesh `square` (a handle
+## of `sky_square`): the sky of a scene with `sky` and surroundings
+## (std.gfx3d.56), or else, when lamps have halos, the background color for
+## them to glow over (std.gfx3d.59), which its `tile` under 0 says. `none` when
+## the scene needs neither.
 pub fn Scene.sky_item(self, square int) Instance?
-    if not self.sky or self.environment == none
+    drawn := self.sky and self.environment != none
+    if not drawn and not self.halos()
         return none
     middle, side, rise := self.camera.sky_place() else return none
     if side.length() <= 0.0 or rise.length() <= 0.0
         return none
-    Instance(mesh: square, at: middle, color: 0xffffff, casts: false, backdrop: true)
+    if drawn
+        return Instance(mesh: square, at: middle, color: 0xffffff, casts: false, backdrop: true)
+    Instance(
+        mesh: square,
+        at: middle,
+        color: self.background,
+        casts: false,
+        backdrop: true,
+        tile: -1.0,
+    )
 
 pub fn scene(cam Camera, items List[Instance], background int) Scene
     Scene(camera: cam, items: items, light: default_light(), background: background)
@@ -921,6 +1033,7 @@ pub fn sky_mirror(facing float, up float, sight_up float, gloss float)(float, fl
 pub fn Scene.needs_lamps(self) bool
     self.light.points.len() > 0
         or self.light.ground_color != none
+        or self.light.bounce > 0.0
         or self.wetness > 0.0
         or self.shadow_steps() > 1
         or self.fog != none
@@ -1013,13 +1126,17 @@ pub struct Batch
     pub bends bool = false
 
 ## The items of `order`, which is `draw_order` or a part of it, in batches:
-## opaque items that can share a draw go together wherever they are listed;
-## see-through ones only with their neighbours of the same alpha, so that they
-## still blend farthest first. `joints` holds `Mesh.joint_count` of the meshes,
+## opaque items that can share a draw go together wherever they are listed,
+## and their batches come first, by mesh and then by pictures; see-through ones
+## only with their neighbours of the same alpha, so that they still blend
+## farthest first. `joints` holds `Mesh.joint_count` of the meshes,
 ## for a renderer that bends them: items with a pose draw apart from those
 ## without.
 pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
     mut out := List[Batch]()
+    # The opaque batches' keys, and the see-through batches after them.
+    mut keys := List[int]()
+    mut clear := List[Batch]()
     mut opaque := Map[(int, int, int, int, int), int]()
     # Most items have no emissive map, layers or shader: one number tells
     # those apart, and finds their batch faster than five do.
@@ -1047,6 +1164,7 @@ pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
             else
                 plain[key] = out.len()
                 out.push(Batch(item: n, items: [n], bends: bends))
+                keys.push(key)
             continue
         both := (key, item.emissive else -1, item.layers else -1, item.weights else -1, item.shader else -1)
         if item.alpha >= 1.0
@@ -1055,13 +1173,24 @@ pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
             else
                 opaque[both] = out.len()
                 out.push(Batch(item: n, items: [n], bends: bends))
+                keys.push(key)
         elif both == last and item.alpha == last_alpha
-            out[out.len() - 1].items.push(n)
+            clear[clear.len() - 1].items.push(n)
         else
             last = both
             last_alpha = item.alpha
-            out.push(Batch(item: n, items: [n], bends: bends))
-    out
+            clear.push(Batch(item: n, items: [n], bends: bends))
+    # Opaque batches may draw in any order: by mesh, then by pictures, so that
+    # a renderer binds each mesh's buffers once and changes pictures least.
+    mut turn := [k for k in 0..out.len()]
+    turn.sort(by: |k| keys[k])
+    mut sorted := List[Batch]()
+    sorted.reserve(out.len() + clear.len())
+    for k in turn
+        sorted.push(out[k])
+    for batch in clear
+        sorted.push(batch)
+    sorted
 
 ## The bytes of one instance's record.
 pub INSTANCE_BYTES := 160
@@ -1139,7 +1268,7 @@ fn Scene.put_placed(self, n int, x Vec3, y Vec3, z Vec3, mut out List[u8], bones
     # From 16 up, `through` in 255ths (std.gfx3d.55).
     out.push_f32_le((if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0) + (if item.emissive != none then 4.0 else 0.0) + (if item.layers != none then 8.0 else 0.0) + 16.0 * item.let_through() * 255.0)
     # Under 0 for the sky (std.gfx3d.56).
-    out.push_f32_le(if item.backdrop then -1.0 elif item.layers != none then item.tile else item.cutoff.max(0.0))
+    out.push_f32_le(if item.backdrop then (if item.tile < 0.0 then -2.0 else -1.0) elif item.layers != none then item.tile else item.cutoff.max(0.0))
     # Where the item's joint matrices start, for a mesh that bends; the colors
     # of the two lights, 24 bits each, which a float holds exactly; and the glow,
     # which neither color tints.
@@ -1166,6 +1295,9 @@ pub struct Plan
     pub records List[u8]
     ## The joint matrices of the bent items, each 16 32-bit floats.
     pub joints List[u8]
+    ## For each lamp that casts shadows, the draws of its squares of the shadow
+    ## map (std.gfx3d.58).
+    pub lamps List[List[Run]] = []
 
 ## What to draw: for the shadow map the opaque items of `order`, when the light
 ## casts shadows, and for the picture the items of `seen`. `order` is
@@ -1184,6 +1316,7 @@ pub fn Scene.plan(
     mut bones := List[u8]()
     mut starts := Map[int, int]()
     mut map := List[Run]()
+    mut lamps := List[List[Run]]()
     if self.light.shadows
         casting := casters else [
             n
@@ -1192,12 +1325,29 @@ pub fn Scene.plan(
         records.reserve((casting.len() + seen.len()) * INSTANCE_BYTES)
         for batch in self.batches(casting, joints: joints)
             map.push(self.run_of(batch, joints, mut records, mut bones, mut starts, placed))
+        # Each lamp that casts shadows draws what is within its reach
+        # (std.gfx3d.58), also what the sun's map leaves out; without
+        # `placed`, every caster.
+        for slot in 0..self.lamp_shadows()
+            lamp := self.light.points[slot]
+            mut near := List[int]()
+            for n in order
+                if self.items[n].alpha < 1.0 or not self.items[n].casts
+                    continue
+                if places := placed
+                    if n < places.len() and not near_lamp(places.box(n), lamp)
+                        continue
+                near.push(n)
+            mut runs := List[Run]()
+            for batch in self.batches(near, joints: joints)
+                runs.push(self.run_of(batch, joints, mut records, mut bones, mut starts, placed))
+            lamps.push(runs)
     mut main := List[Run]()
     if not self.light.shadows
         records.reserve(seen.len() * INSTANCE_BYTES)
     for batch in self.batches(seen, joints: joints)
         main.push(self.run_of(batch, joints, mut records, mut bones, mut starts, placed))
-    Plan(map: map, main: main, records: records, joints: bones)
+    Plan(map: map, main: main, records: records, joints: bones, lamps: lamps)
 
 fn Scene.run_of(
     self,
@@ -1970,7 +2120,7 @@ pub fn Scene.light_matrix(
     mut high := v3(-1.0e30, -1.0e30, -1.0e30)
     reach := self.light.shadow_reach
     # With steps the square has a quarter of the map (std.gfx3d.43).
-    across := (if self.shadow_steps() > 1 then SHADOW_SIZE / 2 else SHADOW_SIZE).to_float()
+    across := (if self.shadow_quarters() then SHADOW_SIZE / 2 else SHADOW_SIZE).to_float()
     spare := 1.0 + 8.0 / across
     middle := self.map_middle(side, up, along, across)
     turned := Mat4(m: [
@@ -2073,7 +2223,165 @@ pub struct ShadowStep
 pub fn Scene.shadow_steps(self) int
     if not self.light.shadows or self.light.shadow_reach <= 0.0 or self.camera.eye() == none
         return 1
-    self.light.shadow_steps.max(1).min(MAX_SHADOW_STEPS)
+    most := if self.lamp_shadows() > 0 then MAX_SHADOW_STEPS - 1 else MAX_SHADOW_STEPS
+    self.light.shadow_steps.max(1).min(most)
+
+## Whether the sun's squares are quarters of the shadow map: with steps, and
+## with lamps' shadows, which have the last quarter (std.gfx3d.58).
+pub fn Scene.shadow_quarters(self) bool
+    self.shadow_steps() > 1 or self.lamp_shadows() > 0
+
+# ---- Shadows from lamps (std.gfx3d.58) ----
+
+## The most lamps that cast shadows.
+pub MAX_LAMP_SHADOWS := 4
+
+## Nearer a lamp than this nothing casts a shadow from it.
+pub LAMP_NEAR := 0.05
+
+## How many lamps cast shadows: the first that many of `light.points`.
+pub fn Scene.lamp_shadows(self) int
+    self.light.casting()
+
+## How many of the light's lamps cast shadows: the first that many of `points`.
+pub fn Light.casting(self) int
+    if not self.shadows
+        return 0
+    self.lamp_shadows.max(0).min(MAX_LAMP_SHADOWS).min(self.points.len().min(MAX_POINT_LIGHTS))
+
+## The lamps with those that cast shadows first: the `lamp_shadows()` nearest
+## the camera's eye, the nearest first, then the others as they were. A
+## renderer draws a scene whose lamps are in this order.
+pub fn Scene.lamps_in_order(self) List[PointLight]
+    points := self.light.points
+    count := self.lamp_shadows()
+    eye := self.camera.eye() else return points
+    if count == 0
+        return points
+    mut first := List[int]()
+    for _ in 0..count
+        mut best := -1
+        mut least := 1.0e30
+        for i in 0..points.len().min(MAX_POINT_LIGHTS)
+            far := points[i].at.minus(eye).length()
+            if far < least and not first.contains(i)
+                least = far
+                best = i
+        if best >= 0
+            first.push(best)
+    mut out := [points[i] for i in first]
+    for i in 0..points.len()
+        if not first.contains(i)
+            out.push(points[i])
+    out
+
+## The side in texels of one of a lamp's six squares of the shadow map, when
+## `count` lamps cast shadows: the squares share the map's last quarter.
+pub fn lamp_face_side(count int) int
+    if count <= 2 then 256 else 170
+
+## The first texel, x then y, of the square for side `face` (as `cube_side`
+## numbers them) of lamp `slot`.
+pub fn lamp_face_at(count int, slot int, face int)(int, int)
+    side := lamp_face_side(count)
+    across := SHADOW_SIZE / 2 / side
+    n := slot * 6 + face
+    (SHADOW_SIZE / 2 + n % across * side, SHADOW_SIZE / 2 + n / across * side)
+
+## What takes the world to side `face` of the lamp at `at`: a place `d` from
+## the lamp lands where `cube_side(d)` says, x and y from -1 to 1 for its s and
+## t from 0 to 1, at the depth `lamp_depth`. With `flip` y is the other way up,
+## as Metal draws.
+pub fn lamp_face(at Vec3, reach float, face int, flip bool = false) Mat4
+    requires reach > LAMP_NEAR
+    one := if flip then -1.0 else 1.0
+    x, y, w := match face
+        0 => (v3(0.0, 0.0, -1.0), v3(0.0, -1.0, 0.0), v3(1.0, 0.0, 0.0))
+        1 => (v3(0.0, 0.0, 1.0), v3(0.0, -1.0, 0.0), v3(-1.0, 0.0, 0.0))
+        2 => (v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(0.0, 1.0, 0.0))
+        3 => (v3(1.0, 0.0, 0.0), v3(0.0, 0.0, -1.0), v3(0.0, -1.0, 0.0))
+        4 => (v3(1.0, 0.0, 0.0), v3(0.0, -1.0, 0.0), v3(0.0, 0.0, 1.0))
+        _ => (v3(-1.0, 0.0, 0.0), v3(0.0, -1.0, 0.0), v3(0.0, 0.0, -1.0))
+    up := y.times(one)
+    deep := reach / (reach - LAMP_NEAR)
+    Mat4(m: [
+        x.x,
+        up.x,
+        w.x * deep,
+        w.x,
+        x.y,
+        up.y,
+        w.y * deep,
+        w.y,
+        x.z,
+        up.z,
+        w.z * deep,
+        w.z,
+        0.0 - x.dot(at),
+        0.0 - up.dot(at),
+        (0.0 - w.dot(at) - LAMP_NEAR) * deep,
+        0.0 - w.dot(at),
+    ])
+
+## The depth a lamp's square holds for a surface `far` from the lamp along the
+## square's axis, for a lamp of that `reach`: 0 at `LAMP_NEAR`, 1 at `reach`.
+pub fn lamp_depth(far float, reach float) float
+    reach / (reach - LAMP_NEAR) * (1.0 - LAMP_NEAR / far.max(LAMP_NEAR))
+
+## How much nearer the lamp a surface is taken to be when it is looked up,
+## against stripes of its own shadow: more where the light grazes it (`facing`
+## is the cosine between its normal and the way to the lamp) and with distance,
+## as a texel of the square widens.
+pub fn lamp_bias(far float, facing float, side int) float
+    2.0 * far / side.to_float() * (1.0 + 3.0 * (1.0 - facing.max(0.0).min(1.0))) + 0.01
+
+## How far along its normal, towards the lamp's side, a surface `far` from a
+## lamp is moved before it is looked up: two texels of a square of that `side`,
+## so that light that grazes it leaves no stripes of its own shadow.
+pub fn lamp_shift(far float, side int) float
+    4.0 * far / side.to_float()
+
+## One square of the shadow map to draw: what takes the world to it, its first
+## texel and side, how many texels at its edge stay empty, and whose draws fill
+## it: `Plan.lamps[lamp]`, or `Plan.map` for the sun's when `lamp` is -1.
+pub struct MapPart
+    pub matrix Mat4
+    pub x int
+    pub y int
+    pub side int
+    pub inset int
+    pub lamp int
+
+## Every square a GPU draws of the shadow map: the sun's `squares`, then six
+## for each lamp that casts shadows (std.gfx3d.58). With `flip` the lamps' are
+## drawn the other way up, as Metal needs.
+pub fn map_parts(scene Scene, squares List[ShadowStep], plan Plan, flip bool = false) List[MapPart]
+    mut out := [
+        MapPart(matrix: q.matrix, x: q.x, y: q.y, side: q.side, inset: 4, lamp: -1)
+        for q in squares
+    ]
+    casting := scene.lamp_shadows().min(plan.lamps.len())
+    side := lamp_face_side(casting)
+    for slot in 0..casting
+        lamp := scene.light.points[slot]
+        if lamp.reach <= LAMP_NEAR
+            continue
+        for face in 0..6
+            x, y := lamp_face_at(casting, slot, face)
+            out.push(MapPart(
+                matrix: lamp_face(lamp.at, lamp.reach, face, flip: flip),
+                x: x,
+                y: y,
+                side: side,
+                inset: 0,
+                lamp: slot,
+            ))
+    out
+
+## Whether the box `around` an item may have a part within `lamp`'s reach.
+fn near_lamp(around Span, lamp PointLight) bool
+    spare := around.hx.length() + around.hy.length() + around.hz.length()
+    around.mid.minus(lamp.at).length() <= lamp.reach + spare
 
 ## The squares of the shadow map, nearest first, for `lm` from
 ## `Scene.light_matrix`: one that is the whole map, or `Scene.shadow_steps` of
@@ -2091,9 +2399,12 @@ pub fn Scene.shadow_squares(
     count := self.shadow_steps()
     eye := self.camera.eye() else v3(0.0, 0.0, 0.0)
     m := lm.m
-    if count <= 1 or (m[0] == 0.0 and m[4] == 0.0 and m[8] == 0.0)
+    if (count <= 1 and self.lamp_shadows() == 0) or (m[0] == 0.0 and m[4] == 0.0 and m[8] == 0.0)
         return [ShadowStep(matrix: lm, x: 0, y: 0, side: SHADOW_SIZE)]
     side := SHADOW_SIZE / 2
+    if count <= 1
+        # One square, the first quarter: the lamps' squares have the last.
+        return [ShadowStep(matrix: lm, x: 0, y: 0, side: side)]
     # Where the eye is across the light, in the farthest square.
     ex := m[0] * eye.x + m[4] * eye.y + m[8] * eye.z + m[12]
     ey := m[1] * eye.x + m[5] * eye.y + m[9] * eye.z + m[13]

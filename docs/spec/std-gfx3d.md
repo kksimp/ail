@@ -518,6 +518,72 @@ takes one handle of the renderer at the first `add_environment`, on every
 backend. A scene without a sky is drawn as before.
 *(ADR 1723)*
 
+**std.gfx3d.58** — `Light.lamp_shadows`, 0 by default, is how many of the
+light's lamps cast shadows: at most `MAX_LAMP_SHADOWS` (4), at most the lamps
+there are, and none without `Light.shadows`; `scene.lamp_shadows()` gives the
+number. They are the lamps nearest the camera's eye, the nearest first
+(`scene.lamps_in_order()`; without an eye, the first in the list), and the
+other lamps light as before. Such a lamp lights a surface by the share of the
+9 texels around its place that hold nothing nearer the lamp, in the lamp's six
+squares of the shadow map, one for each side of a cube around it
+(`cube_side`): 256 texels a side for one or two lamps and 170 for more, in the
+map's last quarter (`lamp_face_side`, `lamp_face_at`). What casts into them is
+what casts the sun's shadows (std.gfx3d.14, .25), from `LAMP_NEAR` (0.05) to
+the lamp's reach. A surface is looked up two texels along its normal towards
+the lamp's side (`lamp_shift`) and nearer the lamp by `lamp_bias`, against
+stripes of its own shadow. With lamps' shadows the sun's map has the other
+three quarters: `shadow_steps` (std.gfx3d.43) is at most 3, and one step is a
+quarter of the map. The CPU and GPU renderers agree as for the sun's shadows.
+*(ADR 1725)*
+
+**std.gfx3d.59** — `PointLight.halo`, 0 by default, makes the air around a lamp
+glow, for each of the first `MAX_POINT_LIGHTS` lamps and a camera with an eye.
+Air a distance `d` from the lamp glows by
+`1 / (d * d + c * c) - 1 / (reach * reach + c * c)`, where `c` is `HALO_CORE`
+(0.05) times the lamp's reach: nothing at the reach and beyond. A pixel gains
+the lamp's color times its strength times `halo` times
+`halo_share(eye, towards, far, at, reach)`, which is that glow summed along
+the pixel's line of sight from the eye as far as the surface it shows, times
+`c / pi`: about 1 for a line through the lamp that meets nothing. So a halo is
+hidden by what stands in front of the lamp and lies over what is behind it. It
+is added to the pixel's finished color, after a grade (std.gfx3d.39) and fog
+(std.gfx3d.38), and before ambient occlusion and bloom (std.gfx3d.45, .46); a
+see-through item's pixel gains its own before it is laid over what is behind.
+Where no item is drawn the line has no end, and the halo is added to the
+background color or the sky (std.gfx3d.56). `scene.halos()` says whether any
+shows. A GPU draws the background under halos as one item more, as it does
+the sky, on a square whose mesh takes one handle of the renderer at the first
+such frame, on every backend. *(ADR 1729)*
+
+**std.gfx3d.57** — Shiny things can mirror the scene itself.
+`renderer.capture(scene, at, size: 128, near: 0.1)` draws the scene as it is
+seen from `at`, six square pictures `size` pixels a side in the order
+`add_environment` takes (std.gfx3d.50): each is the view of
+`cube_camera(at, side, near)`, 90 degrees wide, turned left to right, with the
+scene's own ambient occlusion and bloom left out. Nothing nearer `at` than
+`near` is drawn, which leaves out a thing that stands there. It draws six
+frames and reads them back, so it is for now and then, not for every frame.
+`Scene.reflections`, a handle of `add_environment`, is what shiny surfaces
+mirror in place of `environment`, at the copy their gloss asks for, while
+`environment` stays what `Scene.sky` shows (std.gfx3d.56);
+`scene.mirrored()` is the one of the two that is mirrored.
+`renderer.update_environment(handle, faces)` replaces surroundings by six new
+pictures and refuses a handle that is not surroundings. What is mirrored is
+the scene as seen from `at`, wherever the surface is: right for a thing at
+`at` and for what is far away, and shifted for a surface far from `at` that
+mirrors something near. *(ADR 1724)*
+
+**std.gfx3d.60** — `Light.bounce`, 0 by default, lets the scene's surroundings
+light its surfaces: a surface gains, as ambient light, `bounce` times the
+color of the blurriest copy (std.gfx3d.50) of `scene.mirrored()`
+(std.gfx3d.57) towards its normal, taken as linear light under a grade
+(std.gfx3d.39). So a surface takes the color of what it faces: the sky's from
+supplied surroundings, and with pictures from `renderer.capture` the light
+that the scene's own lit surfaces give back. Without surroundings, or at 0 or
+below, nothing is added. The light is as seen from where the surroundings
+were drawn, the same for every surface that faces the same way, and nothing
+shades it but ambient occlusion (std.gfx3d.45). *(ADR 1730)*
+
 ## Examples
 
 ```ail rules=std.gfx3d.1,std.gfx3d.2,std.gfx3d.3,std.gfx3d.4,std.gfx3d.6,std.gfx3d.7
@@ -1079,4 +1145,126 @@ fn main() !
     scene.sky = true
     # The camera looks along -z, at the sixth picture: white.
     print(r.render(scene, 32, 32)?.pixel(16, 16).to_hex())
+```
+
+```ail rules=std.gfx3d.58
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    floor := r.add_mesh(gfx3d.box(12.0, 0.2, 12.0))
+    box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    items := [
+        gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0xa0a0a0),
+        gfx3d.Instance(mesh: box, at: gfx3d.v3(1.5, 0.5, 0.0), color: 0xc06040),
+    ]
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 6.0, 6.0), origin, 55.0, 1.0),
+        items,
+        0x101018,
+    )
+    scene.light.shadows = true
+    scene.light.points = [
+        gfx3d.PointLight(at: gfx3d.v3(0.0, 1.0, 0.0), color: 0xffd0a0, reach: 8.0),
+        gfx3d.PointLight(at: gfx3d.v3(-4.0, 2.0, -4.0), color: 0xa0c0ff, reach: 6.0),
+    ]
+    # The lamp nearer the camera casts shadows; the other shines through.
+    scene.light.lamp_shadows = 1
+    img := r.render(scene, 64, 64)?
+    print(scene.lamp_shadows())
+    print(img.width)
+```
+
+```ail rules=std.gfx3d.59
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    post := r.add_mesh(gfx3d.box(0.2, 3.0, 0.2))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    items := [gfx3d.Instance(mesh: post, at: gfx3d.v3(0.0, 1.5, 0.0), color: 0x303030)]
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 2.0, 8.0), origin, 55.0, 1.0),
+        items,
+        0x05070c,
+    )
+    # A street lamp in mist: the air around it glows out to 5 meters.
+    scene.light.points = [gfx3d.PointLight(
+        at: gfx3d.v3(0.0, 3.2, 0.0),
+        color: 0xffc070,
+        reach: 5.0,
+        halo: 0.6,
+    )]
+    img := r.render(scene, 64, 64)?
+    print(scene.halos())
+    print(img.width)
+```
+
+```ail rules=std.gfx3d.57
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    wall := gfx3d.Instance(
+        mesh: box,
+        at: gfx3d.v3(4.0, 0.0, 0.0),
+        color: 0xff0000,
+        scale: gfx3d.v3(0.2, 6.0, 6.0),
+    )
+    mirror := gfx3d.Instance(
+        mesh: box,
+        at: origin,
+        color: 0x202020,
+        turn: 0.7853982,
+        shine: 1.0,
+        gloss: 64.0,
+    )
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 0.0, 3.0), origin, 60.0, 1.0),
+        [wall],
+        0x101018,
+    )
+    # What is seen from the mirror's place, without the mirror, kept as
+    # surroundings; a game draws them again when the scene has changed enough.
+    around := r.add_environment(r.capture(scene, origin, size: 32)?)
+    scene.items.push(mirror)
+    scene.reflections = around
+    scene.light.mirror = 2.0
+    img := r.render(scene, 64, 64)?
+    print(img.pixel(38, 32) != img.pixel(25, 32))
+    r.update_environment(around, r.capture(scene, origin, size: 32, near: 1.0)?)?
+```
+
+```ail rules=std.gfx3d.60
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    wall := gfx3d.Instance(
+        mesh: box,
+        at: gfx3d.v3(4.0, 0.0, 0.0),
+        color: 0xff2000,
+        scale: gfx3d.v3(0.2, 6.0, 6.0),
+    )
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(2.0, 2.0, 4.0), origin, 50.0, 1.0),
+        [wall],
+        0x101018,
+    )
+    # The scene as seen from the middle lights what stands there: the red
+    # wall reddens the side of the white box that faces it.
+    scene.reflections = r.add_environment(r.capture(scene, origin, size: 32)?)
+    scene.light.bounce = 0.6
+    scene.items.push(gfx3d.Instance(mesh: box, at: origin, color: 0xffffff))
+    img := r.render(scene, 64, 64)?
+    print(img.width)
 ```

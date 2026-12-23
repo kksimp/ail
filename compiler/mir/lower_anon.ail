@@ -60,17 +60,24 @@ fn Lower.anon_trait(self, t ast.TypeRef) str
             if args.len() == 0 and traits.impls.contains(trait_key(name)) then name else ""
         _ => ""
 
-## `Shape.area(c)`: a trait's method called through the trait's name, with the receiver first.
+## `Shape.area(c)` or `shapes.Shape.area(c)`: a trait's method called through the trait's name, with the receiver first.
 ## The arguments after the receiver; none when `recv` isn't a program trait.
 fn Lower.trait_call_args(self, recv ast.Expr, args List[ast.Arg]) List[ast.Arg]?
-    name := match recv
-        Name(n, _) => n
-        _ => return none
-    if args.len() == 0 or args[0].label != none or lookup(name) != none
+    name := path_of(recv)?
+    head := name.split(".")[0]
+    if args.len() == 0 or args[0].label != none or lookup(head) != none
         return none
     if not traits.impls.contains(trait_key(name))
         return none
     args[1..]
+
+## `c.area()` for the call `Shape.area(c)`, to ask what it calls; none for any other expression.
+fn Lower.trait_call_on(self, e ast.Expr) ast.Expr?
+    match e
+        Method(recv, name, at, args) =>
+            rest := self.trait_call_args(recv, args)?
+            ast.Expr.Method(recv: args[0].value, name: name, name_pos: at, args: rest)
+        _ => none
 
 ## Whether every implementation of `any T` has a text form.
 fn Lower.any_text_ok(mut self, t str) bool

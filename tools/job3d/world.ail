@@ -4,13 +4,18 @@
 ## the renderer's own timings, the draws and the peak memory, then what a frame
 ## costs that hands over a new large mesh or a new picture.
 ##
-##     ./ail run tools/job3d/world.ail [ITEMS [FRAMES [WIDTH HEIGHT [detail] [lit]]]]
+##     ./ail run tools/job3d/world.ail [ITEMS [FRAMES [WIDTH HEIGHT [detail] [lit | EFFECT...] [EXTRA...]]]]
 ##
 ## With `detail`, far land and props are drawn with coarser meshes and the
 ## smallest props not at all (std.gfx3d.52). With `lit`, every lighting effect
 ## is on, as a game's frame has them: shadows in three steps, sky light, 16
 ## lamps, fog, tone mapping, ambient occlusion, bloom, wet ground and
-## surroundings mirrored on the props that shine.
+## surroundings mirrored on the props that shine. One effect alone: `steps`, `skylight`,
+## `lamps`, `fog`, `tone`, `occlusion`, `bloom` or `mirror` in place of `lit`.
+## After `lit`, each of `sky` (drawn), `lampshadows` (the 4 nearest lamps), `halos`
+## and `bounce` turns one more effect on.
+## With `AIL_3D_CLOCKS=1` in the environment each frame prints where its time
+## went on standard error.
 use std.gc
 use std.gfx3d
 use std.gfx3d.render
@@ -215,11 +220,15 @@ fn main() ! render.RenderError
     # The scene holds the items now. A second list of them would double what
     # the collector walks at every run, about 100 ns an item.
     items = []
-    if args.len() > 4 and args.slice(4).contains("lit")
+    asked := if args.len() > 4 then args.slice(4) else []
+    every := asked.contains("lit")
+    if every or asked.contains("steps")
         scene.light.shadow_steps = 3
+    if every or asked.contains("skylight")
         scene.light.ground_color = 0x4a4030
         scene.light.ambient_color = 0xbcd0ff
         scene.light.sun_color = 0xfff0d8
+    if every or asked.contains("lamps")
         for k in 0..16
             x := side * (0.3 + 0.4 * (k % 4).to_float() / 3.0)
             z := side * (0.3 + 0.4 * (k / 4).to_float() / 3.0)
@@ -229,10 +238,15 @@ fn main() ! render.RenderError
                 strength: 2.0,
                 reach: 25.0,
             ))
+    if every or asked.contains("fog")
         scene.fog = gfx3d.Fog(color: 0x9db8d0, density: 0.004)
+    if every or asked.contains("tone")
         scene.grade = gfx3d.Grade(exposure: 1.25)
+    if every or asked.contains("occlusion")
         scene.occlusion = gfx3d.Occlusion(radius: 0.6)
+    if every or asked.contains("bloom")
         scene.bloom = gfx3d.Bloom(threshold: 0.75, strength: 0.6)
+    if every or asked.contains("mirror")
         scene.light.mirror = 1.0
         scene.wetness = 0.85
         mut faces := List[image.Image]()
@@ -244,6 +258,19 @@ fn main() ! render.RenderError
             if n % 4 == 0
                 scene.items[n].shine = 0.6
                 scene.items[n].gloss = 40.0
+    # The dearer effects one at a time, each a word after `lit`, so that the
+    # cost of each in this world can be told (std.gfx3d.56 to .60).
+    extras := if args.len() > 4 then args.slice(4) else []
+    if extras.contains("sky")
+        scene.sky = true
+    if extras.contains("lampshadows")
+        scene.light.shadows = true
+        scene.light.lamp_shadows = 4
+    if extras.contains("halos")
+        for n in 0..scene.light.points.len()
+            scene.light.points[n].halo = 0.3
+    if extras.contains("bounce")
+        scene.light.bounce = 0.4
     unsafe
         dst := mem.alloc(w * h * 4, 0.to_u8())
         for f in 0..frames + 1

@@ -6,17 +6,22 @@ least of 32 frames per line, with the base scene measured again before every lin
 
 | Turned on | Over the base scene |
 |---|---|
-| Shadow steps (std.gfx3d.43) | +0.02 ms (measured with one step; rerun pending) |
+| Shadow steps, three (std.gfx3d.43) | +0.03 ms |
 | Sky light (.44) | 0.00 |
 | Ambient occlusion (.45) | +0.30 |
-| Bloom (.46) | +0.26 |
+| Bloom (.46) | +0.26 to +0.29 |
 | Sky mirrored and wetness (.48, .49) | 0.00 |
-| Surroundings (.50) | 0.00 |
-| Light through leaves (.55) | 0.00 |
+| Surroundings (.50) | 0.00 to +0.01 |
+| The sky drawn (.56) | +0.05 |
+| Light through leaves (.55) | 0.00 to +0.05 |
 | Normal and roughness maps (.23, .24) | +0.01 |
-| All of them | +0.64 (2.08 ms a frame) |
+| Shadows from two lamps (.58) | +0.25 (the shadow map 0.41 ms of the frame) |
+| All of them without lamps' shadows | +0.64 to +0.83 (2.08 to 2.29 ms a frame) |
+| All of them with | +1.11 (2.59 ms a frame) |
 
-The lines at 0.00 do change the picture (the tool counts the pixels each one changes). They cost nothing to turn on
+Three runs; where they differ both ends are given. Halos (.59) are not measured yet.
+
+The lines near 0.00 do change the picture (the tool counts the pixels each one changes). They cost nothing to turn on
 because the lamps' fragment shader works every term out for every pixel and a setting only scales it: a scene that
 already draws with that shader (it has a point light, fog, a grade, a shiny item, a map or a cut-out) pays for them
 whether or not it uses them. Ambient occlusion and bloom are passes of their own, and their cost grows with the
