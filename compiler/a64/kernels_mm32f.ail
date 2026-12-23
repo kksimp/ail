@@ -16,9 +16,9 @@ use codegen
 fn fmla_elem(mut a Asm, d int, n int, m int, i int)
     a.word(1333792768 + (i % 2) * 2097152 + m * 65536 + (i / 2) * 2048 + n * 32 + d)
 
-## `ld1r {vt.4s}, [xn], #4`.
-fn ld1r4s_post(mut a Asm, t int, n int)
-    a.word(1306511360 + n * 32 + t)
+## `ldr st, [xn], #4`.
+fn ldr_s_post4(mut a Asm, t int, n int)
+    a.word(3158328320 + n * 32 + t)
 
 ## `rt.vec_mm32f` (`near` false) or `rt.vec_mm32c` (type.bytes.103, `near` true: the heads read where they are, `blk` word
 ## 5 bytes apart in x8, head `r` of a tile at `MF_HEADS[r]`, x0 among them once the block is read; compiler/rt/native/nn_mm32c.ail has its definition).
@@ -94,9 +94,10 @@ fn mm32f_tile(mut a Asm, rows int, near bool)
         a.ldr_q(24 + q, 11, 16 * q)
     a.alu_ri("add", 11, 11, 64)
     if near
-        # Each head's number in every lane of a register, one of v28 to v31 in turn.
+        # Each head's number in lane 0 of one of v28 to v31 in turn: a plain load, where `ld1r` also takes a vector unit from
+        # the products for its copy to four lanes.
         for r in 0..rows
-            ld1r4s_post(mut a, 28 + r % 4, MF_HEADS[r])
+            ldr_s_post4(mut a, 28 + r % 4, MF_HEADS[r])
             for q in 0..4
                 fmla_elem(mut a, 4 * r + q, 24 + q, 28 + r % 4, 0)
     else
