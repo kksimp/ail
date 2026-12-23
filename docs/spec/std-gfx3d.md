@@ -703,6 +703,29 @@ four `RIPPLES` (direction `(dx, dz)`, `crests`, `rate`, `part`) of
 being `Scene.time` and `span` at least 0.001. The ripples are meant for a
 surface that lies flat. *(ADR 1741)*
 
+**std.gfx3d.70** — With `Scene.smoothing` set, a renderer keeps the frame it
+shows and the depths of its solid items, and the next frame of the same size
+is smoothed with it after everything else of the frame, before the overlay.
+For a pixel with a solid item's depth `z` (below 1) at its middle `(x, y)`,
+the matrix `to_pixel * before * inverse(view_proj) * to_clip`, of this frame's
+camera and the one `before`, gives its place `(qx, qy)` and depth `qz` in the
+frame before (`smooth_block`, `smooth_from`). The pixel changes only when
+that place lies in the picture, in front of that camera, and one of the four
+pixels around it showed in the frame before a surface whose distance from
+that camera differs from the expected one, of `qz`, by no more than a
+twentieth of it and 0.02 (`smooth_same`): then each of red, green and blue
+becomes `now + (held - now) * keep` (`smooth_mix`), where `held` is the frame
+before read between those four pixels, kept between the least and the most of
+the nine pixels around the pixel in this frame, and `keep` is
+`Smoothing.keep`, at most 0.98. Every other pixel, the first frame, a frame
+of another size and a frame with `cut` set are left as drawn. Nothing follows
+an item's own movement: where a surface comes into view the pixel is this
+frame's, so a moving item leaves no trail, and a surface that moves within
+itself (a patterned item sliding along its own plane) loses contrast at its
+edges of color while it moves, the more the larger `keep`. A view that stands
+still is not changed. Alpha is not changed. A renderer drawing without
+smoothing leaves what it kept alone. *(ADR 1742)*
+
 Each pixel then gains the sun's color times `diffuse`, `shafts` and the mean
 of the 5 by 5 texels around it. Along each axis the pixel lies `u = (x + 0.5)
 / 4 - 1` texels in; the five start one before `floor(u)` and count `1 - f`, 1,
@@ -1571,4 +1594,26 @@ fn main() ! render.RenderError
     frame := r.render(scene, 64, 64)?
     print(frame.pixel(32, 60) != frame.pixel(32, 36))
     print(gfx3d.veil_share(scene.veils[0], 1.5, 5.0) > 0.63)
+```
+
+```ail rules=std.gfx3d.70
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    post := r.add_mesh(gfx3d.box(0.3, 3.0, 0.3))
+    aim := gfx3d.v3(0.0, 1.0, 0.0)
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 1.5, 8.0), aim, 50.0, 1.0),
+        [gfx3d.Instance(mesh: post, at: gfx3d.v3(0.0, 1.5, 0.0), color: 0xffffff)],
+        0x101418,
+    )
+    scene.smoothing = gfx3d.Smoothing(keep: 0.9)
+    first := r.render(scene, 64, 64)?
+    # The camera moves: the post's edges keep some of the frame before.
+    scene.camera = gfx3d.camera(gfx3d.v3(0.05, 1.5, 8.0), aim, 50.0, 1.0)
+    second := r.render(scene, 64, 64)?
+    print(first.pixel(32, 32) == second.pixel(32, 32))
+    print(gfx3d.smooth_mix(0.2, 0.6, 0.0, 1.0, 0.9))
 ```

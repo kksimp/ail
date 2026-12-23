@@ -663,6 +663,64 @@ SHADERS := """
         }
         return sum;
     }
+    // Smoothing over frames (std.gfx3d.70), as std.gfx3d.soft has it in
+    // `settled`: s is gfx3d.Scene.smooth_block, the matrix from a pixel's
+    // middle and depth to its place in the frame before, then (keep, w, h)
+    // and that frame's curve from a depth to a distance.
+    struct Settle \{ float4x4 back; float4 how; float4 more; };
+    fragment float4 settle_f(float4 pos [[position]], constant Settle& s [[buffer(0)]],
+                             texture2d<float> frame [[texture(0)]],
+                             texture2d<float> before [[texture(1)]],
+                             texture2d<float> deep [[texture(2)]],
+                             texture2d<float> deep_before [[texture(3)]]) \{
+        int x = int(pos.x);
+        int y = int(pos.y);
+        int last_x = int(s.how.y) - 1;
+        int last_y = int(s.how.z) - 1;
+        float4 now = frame.read(uint2(x, y));
+        float4 there = s.back * float4(pos.x, pos.y, deep.read(uint2(x, y)).x, 1.0);
+        if (there.w <= 1.0e-6) return now;
+        float qx = there.x / there.w;
+        float qy = there.y / there.w;
+        if (qx < 0.0 || qy < 0.0 || qx > s.how.y || qy > s.how.z) return now;
+        // The least and the most of the nine pixels around.
+        float4 least = now;
+        float4 most = now;
+        for (int j = -1; j <= 1; j++) \{
+            for (int i = -1; i <= 1; i++) \{
+                float4 near = frame.read(uint2(min(max(x + i, 0), last_x), min(max(y + j, 0), last_y)));
+                least = min(least, near);
+                most = max(most, near);
+            }
+        }
+        // The four pixels of the frame before around the place.
+        float fx = min(max(qx - 0.5, 0.0), s.how.y - 1.0);
+        float fy = min(max(qy - 0.5, 0.0), s.how.z - 1.0);
+        int x0 = min(int(fx), last_x);
+        int y0 = min(int(fy), last_y);
+        int x1 = min(x0 + 1, last_x);
+        int y1 = min(y0 + 1, last_y);
+        float tx = fx - float(x0);
+        float ty = fy - float(y0);
+        // Only where the frame before showed this surface there
+        // (gfx3d.smooth_same).
+        float qz = there.z / there.w;
+        float expected = s.more.x * qz / (1.0 + s.more.y * qz);
+        float slack = 0.05 * abs(expected) + 0.02;
+        bool same = false;
+        for (int j = 0; j < 2; j++) \{
+            for (int i = 0; i < 2; i++) \{
+                float found = deep_before.read(uint2(i == 0 ? x0 : x1, j == 0 ? y0 : y1)).x;
+                if (abs(s.more.x * found / (1.0 + s.more.y * found) - expected) <= slack) same = true;
+            }
+        }
+        if (!same) return now;
+        float4 top = before.read(uint2(x0, y0)) * (1.0 - tx) + before.read(uint2(x1, y0)) * tx;
+        float4 bottom = before.read(uint2(x0, y1)) * (1.0 - tx) + before.read(uint2(x1, y1)) * tx;
+        float4 was = top * (1.0 - ty) + bottom * ty;
+        float4 mixed = now + (min(max(was, least), most) - now) * s.how.x;
+        return float4(mixed.rgb, now.a);
+    }
     // The small picture stretched smoothly, times the strength; blending adds
     // it to the frame.
     fragment float4 glow_add_f(float4 pos [[position]], constant Glow& g [[buffer(0)]],
@@ -938,6 +996,15 @@ pub struct Metal
     ## The same for the halos around lamps (std.gfx3d.59).
     haze int = 0
     haze_psos List[int] = []
+    ## Smoothing over frames (std.gfx3d.70): its pipeline, the two pictures
+    ## that take turns holding the last frame, which of them does (-1 for
+    ## none) and that frame's camera matrix.
+    settle_pso int = 0
+    kept List[int] = []
+    ## The depths of the last frame.
+    kept_deep int = 0
+    kept_turn int = -1
+    kept_vp gfx3d.Mat4? = none
     ## `Scene.lamps_in_order` of the frame being drawn (std.gfx3d.58).
     lamps_now List[gfx3d.PointLight] = []
     ## What bloom needs (std.gfx3d.46): the pipelines of what is bright, of the
@@ -1376,9 +1443,16 @@ fn Metal.resize(mut self, w int, h int) ! MetalError
         self.shares,
         self.air,
         self.haze,
-    ].concat(self.glows)
+    ]
+        .concat(self.glows)
+        .concat(self.kept)
+        .concat([self.kept_deep])
         if old != 0
             msg0(old, "release")
+    self.kept = []
+    self.kept_deep = 0
+    self.kept_turn = -1
+    self.kept_vp = none
     self.deep = 0
     self.shares = 0
     self.air = 0
@@ -1386,7 +1460,8 @@ fn Metal.resize(mut self, w int, h int) ! MetalError
     self.glows = []
     # Read by bloom (std.gfx3d.46).
     self.color = texture(self.device, PIXEL_FORMAT, w, h, 4, read: true)
-    self.resolved = texture(self.device, PIXEL_FORMAT, w, h, 1)
+    # Read by smoothing over frames (std.gfx3d.70).
+    self.resolved = texture(self.device, PIXEL_FORMAT, w, h, 1, read: true)
     # Read by ambient occlusion (std.gfx3d.45).
     self.zbuffer = texture(self.device, 252, w, h, 4, read: true)
     self.w = w
@@ -2088,6 +2163,62 @@ fn Metal.hold_haze(mut self) ! MetalError
         if self.haze == 0
             return MetalError(why: "std.gfx3d.8: cannot make a {self.w}x{self.h} frame")
 
+## Makes what smoothing over frames needs and the frame does not have yet.
+fn Metal.hold_settle(mut self) ! MetalError
+    if self.settle_pso == 0
+        self.settle_pso = flat_pipeline(self.device, self.library, "settle_f", PIXEL_FORMAT, 1, 0)?
+    if self.kept.len() == 0
+        one := texture(self.device, PIXEL_FORMAT, self.w, self.h, 1, read: true)
+        two := texture(self.device, PIXEL_FORMAT, self.w, self.h, 1, read: true)
+        # MTLPixelFormatR32Float is 55, as the depths are.
+        deep := texture(self.device, 55, self.w, self.h, 1, read: true)
+        if one == 0 or two == 0 or deep == 0
+            return MetalError(why: "std.gfx3d.8: cannot make a {self.w}x{self.h} frame")
+        self.kept = [one, two]
+        self.kept_deep = deep
+        self.kept_turn = -1
+        self.kept_vp = none
+
+## After the frame's last encoder: mixes the frame, resolved into the Metal's
+## own picture, with the one before (std.gfx3d.70), keeps it for the next and
+## copies it to `target` when there is one.
+fn Metal.encode_settle(mut self, command int, scene gfx3d.Scene, target int)
+    next := if self.kept_turn == 0 then 1 else 0
+    block := if self.kept_turn >= 0 then scene.smooth_block(self.kept_vp, self.w, self.h) else none
+    if values := block
+        unsafe
+            held := mem.alloc(values.len() * 4, 0.to_u8())
+            put_floats(held, values)
+            desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
+            first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+            msg1(first, "setTexture:", self.kept[next])
+            msg1(first, "setLoadAction:", 0)
+            msg1(first, "setStoreAction:", 1)
+            enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
+            msg1(enc, "setRenderPipelineState:", self.settle_pso)
+            msg2(enc, "setFragmentTexture:atIndex:", self.resolved, 0)
+            msg2(enc, "setFragmentTexture:atIndex:", self.kept[self.kept_turn], 1)
+            msg2(enc, "setFragmentTexture:atIndex:", self.deep, 2)
+            msg2(enc, "setFragmentTexture:atIndex:", self.kept_deep, 3)
+            msg3(enc, "setFragmentBytes:length:atIndex:", address(held), values.len() * 4, 0)
+            msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
+            msg0(enc, "endEncoding")
+            mem.free(held)
+    # Whole pictures of one size and format, copied by the GPU.
+    copy := msg0(command, "blitCommandEncoder")
+    if block != none
+        msg2(copy, "copyFromTexture:toTexture:", self.kept[next], self.resolved)
+    else
+        # Nothing to take from: the frame as it is becomes the one before.
+        msg2(copy, "copyFromTexture:toTexture:", self.resolved, self.kept[next])
+    if target != 0
+        msg2(copy, "copyFromTexture:toTexture:", self.resolved, target)
+    # This frame's depths for the next.
+    msg2(copy, "copyFromTexture:toTexture:", self.deep, self.kept_deep)
+    msg0(copy, "endEncoding")
+    self.kept_turn = next
+    self.kept_vp = scene.camera.view_proj
+
 ## Adds the halos around the lamps to the solid items drawn so far
 ## (std.gfx3d.59), as `encode_air` adds the shafts of light. `block` is
 ## `Scene.halo_pass`.
@@ -2367,7 +2498,10 @@ fn Metal.run(
     pass_desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
     first := msg1(msg0(pass_desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
     msg1(first, "setTexture:", self.color)
-    resolve := if target != 0 then target else self.resolved
+    # With smoothing over frames (std.gfx3d.70) the frame is resolved into
+    # the Metal's own picture, mixed there, and copied to `target` at the end.
+    settling := scene.smoothing != none
+    resolve := if target != 0 and not settling then target else self.resolved
     zs := msg0(pass_desc, "depthAttachment")
     msg1(zs, "setTexture:", self.zbuffer)
     # MTLLoadActionClear is 2; the depth clears to 1.
@@ -2378,7 +2512,12 @@ fn Metal.run(
     hazy := scene.halo_pass(w, h) != none
     # The veils that fade where they meet a surface read the depths too
     # (std.gfx3d.68).
-    mut owed := scene.occlusion_block(w, h) != none or aired or hazy or scene.veils_meet()
+    mut owed := scene.occlusion_block(
+        w,
+        h,
+    ) != none or aired or hazy or scene.veils_meet() or settling
+    if settling
+        self.hold_settle()?
     # With bloom (std.gfx3d.46) the frame's last encoder keeps the color too,
     # and the glow's last pass resolves it.
     glow := scene.bloom_block(w, h)
@@ -2577,6 +2716,8 @@ fn Metal.run(
     msg0(enc, "endEncoding")
     if block := glow
         self.encode_glow(command, block, resolve)
+    if settling
+        self.encode_settle(command, scene, target)
     prepared := time.mono_ns()
     msg0(command, "commit")
     msg0(command, "waitUntilCompleted")

@@ -833,6 +833,9 @@ pub struct Scene
     pub occlusion Occlusion? = none
     ## A glow around what is bright, over everything drawn (std.gfx3d.46).
     pub bloom Bloom? = none
+    ## Each frame mixed with the one before, to still what flickers as the
+    ## view moves (std.gfx3d.70).
+    pub smoothing Smoothing? = none
     ## How wet the weather has made things, 0 dry to 1 soaked: surfaces that
     ## face up get darker, shinier and glossier (std.gfx3d.49).
     pub wetness float = 0.0
@@ -1330,7 +1333,11 @@ pub fn Scene.veils_meet(self) bool
 ## distance from the nearest thing drawn, along the camera's direction:
 ## `b * z / (1 + d * z)` (`depth_gap`). Zeros for a camera with no inverse.
 pub fn Camera.depth_curve(self)(float, float)
-    inv := self.view_proj.inverse() else return (0.0, 0.0)
+    curve_of(self.view_proj)
+
+## `Camera.depth_curve` of the camera with the matrix `view_proj`.
+pub fn curve_of(view_proj Mat4)(float, float)
+    inv := view_proj.inverse() else return (0.0, 0.0)
     m := inv.m
     mut far := List[float]()
     for z in [0.0, 0.5, 1.0]
@@ -3137,6 +3144,91 @@ pub struct Bloom
 
 ## The glow is worked out on a picture this many times smaller each way.
 pub BLOOM_SHRINK := 8
+
+## Smoothing over frames (std.gfx3d.70): a pixel keeps `keep` of what the frame
+## before showed at the place it shows now, held between the least and the
+## most of the nine pixels around it in this frame, where the frame before
+## showed a surface at the same distance there.
+pub struct Smoothing
+    pub keep float = 0.9
+    ## A frame that takes nothing from the one before: the first after a cut.
+    pub cut bool = false
+
+## What smoothing over frames needs (std.gfx3d.70), or `none` when it is off
+## or has no frame to take from: the 16 numbers that take a pixel's middle and
+## depth in this frame to its place and depth, times a fourth number, in the
+## frame drawn with the camera matrix `before`, then `keep`, the width and
+## height, and that camera's `curve_of`.
+pub fn Scene.smooth_block(self, before Mat4?, w int, h int) List[float]?
+    how := self.smoothing else return none
+    was := before else return none
+    if how.cut or how.keep <= 0.0
+        return none
+    back := self.camera.view_proj.inverse() else return none
+    fw := w.to_float()
+    fh := h.to_float()
+    to_clip := Mat4(m: [
+        2.0 / fw,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        -2.0 / fh,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        -1.0,
+        1.0,
+        0.0,
+        1.0,
+    ])
+    to_pixel := Mat4(m: [
+        fw / 2.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0 - fh / 2.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        fw / 2.0,
+        fh / 2.0,
+        0.0,
+        1.0,
+    ])
+    mut out := to_pixel.mul(was).mul(back).mul(to_clip).m
+    curve := curve_of(was)
+    out.extend([how.keep.min(0.98), fw, fh, 0.0, curve.0, curve.1, 0.0, 0.0])
+    out
+
+## Where the frame before showed what the pixel with its middle at (`x`, `y`)
+## and depth `z` shows now, and at which depth, by `Scene.smooth_block`;
+## `none` behind that camera.
+pub fn smooth_from(block List[float], x float, y float, z float)(float, float, float)?
+    qw := block[3] * x + block[7] * y + block[11] * z + block[15]
+    if qw <= 1.0e-6
+        return none
+    ((block[0] * x + block[4] * y + block[8] * z + block[12]) / qw, (block[1] * x + block[5] * y + block[9] * z + block[13]) / qw, (block[2] * x + block[6] * y + block[10] * z + block[14]) / qw)
+
+## Whether the depth `found` in the frame before is the surface expected at
+## depth `expected` there (std.gfx3d.70): their distances by that frame's
+## curve differ by no more than a twentieth of the expected one and 0.02.
+pub fn smooth_same(block List[float], found float, expected float) bool
+    a := block[20] * found / (1.0 + block[21] * found)
+    b := block[20] * expected / (1.0 + block[21] * expected)
+    (a - b).abs() <= 0.05 * b.abs() + 0.02
+
+## One color channel smoothed (std.gfx3d.70): `now` with `keep` of `before`
+## held between `low` and `high`, all in 0 to 1.
+pub fn smooth_mix(now float, before float, low float, high float, keep float) float
+    now + (before.max(low).min(high) - now) * keep
 
 ## How many texels of the small picture the blur reaches to each side.
 pub BLOOM_TAPS := 12

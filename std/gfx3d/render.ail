@@ -32,6 +32,12 @@ pub struct Renderer
     ## The mesh the sky is drawn on, taken with the first surroundings
     ## (std.gfx3d.56).
     sky_square int? = none
+    ## The frame the software renderer drew last, its size and its camera
+    ## matrix, for smoothing over frames (std.gfx3d.70).
+    before List[u8] = []
+    before_depth List[float] = []
+    before_w int = 0
+    before_vp gfx3d.Mat4? = none
 
 ## The GPU when there is one std.gfx3d supports, else the CPU. `AIL_3D=software`
 ## picks the CPU.
@@ -188,6 +194,7 @@ pub fn Renderer.capture_side(
     mut seen := scene
     seen.occlusion = none
     seen.bloom = none
+    seen.smoothing = none
     seen.camera = gfx3d.cube_camera(at, side, near: near)
     drawn := self.render(seen, size, size)?
     # A side of the surroundings is the view turned left to right.
@@ -494,7 +501,28 @@ pub fn Renderer.timings(self) gfx3d.Timings?
 ## camera can see.
 fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
     start := time.mono_ns()
-    px := soft.draw(self.meshes, scene, w, h, textures: self.textures, shaders: self.shaders)
+    mut px := List[u8]()
+    if scene.smoothing == none
+        # A frame without smoothing, as `capture` draws, leaves the last one be.
+        px = soft.draw(self.meshes, scene, w, h, textures: self.textures, shaders: self.shaders)
+    else
+        now, depth := soft.draw_deep(
+            self.meshes,
+            scene,
+            w,
+            h,
+            textures: self.textures,
+            shaders: self.shaders,
+        )
+        px = now
+        # Only a frame of the same size is taken from.
+        fits := self.before.len() == w * h * 4 and self.before_w == w
+        if block := scene.smooth_block(if fits then self.before_vp else none, w, h)
+            px = soft.settled(now, depth, self.before, self.before_depth, block, w, h)
+        self.before = px
+        self.before_depth = depth
+        self.before_w = w
+        self.before_vp = scene.camera.view_proj
     spent := (time.mono_ns() - start).to_float() / 1000000.0
     mut draws := 0
     mut triangles := 0

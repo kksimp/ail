@@ -1,0 +1,87 @@
+## Smoothing over frames (std.gfx3d.70): a pixel keeps a share of what the
+## frame before showed where it shows now, held between its neighbours in
+## this frame, and only where that frame showed the same surface.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn differ(a image.Image, b image.Image) int
+    mut n := 0
+    for y in 0..a.height
+        for x in 0..a.width
+            if a.pixel(x, y) != b.pixel(x, y)
+                n += 1
+    n
+
+fn hundredths(v float) float
+    (v * 100.0).round() / 100.0
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    mut plain := render.software()
+    floor := gfx3d.box(30.0, 0.2, 30.0)
+    post := gfx3d.box(0.3, 3.0, 0.3)
+    _ := r.add_mesh(floor)
+    _ := r.add_mesh(post)
+    _ := plain.add_mesh(floor)
+    _ := plain.add_mesh(post)
+    aim := gfx3d.v3(0.0, 1.0, 0.0)
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 1.5, 8.0), aim, 50.0, 1.0),
+        [
+            gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0x304030),
+            gfx3d.Instance(mesh: 1, at: gfx3d.v3(-1.0, 1.5, 0.0), color: 0xffffff),
+            gfx3d.Instance(mesh: 1, at: gfx3d.v3(1.5, 1.5, -2.0), color: 0xffd040),
+        ],
+        0x101418,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(-0.2, -0.6, -0.8).unit(), ambient: 0.5, diffuse: 0.5)
+    sharp := plain.render(scene, 96, 96)?
+    scene.smoothing = gfx3d.Smoothing()
+    # The first frame has none before it, and a still view stays as it is.
+    first := r.render(scene, 96, 96)?
+    again := r.render(scene, 96, 96)?
+    print("the first frame is the plain one: {differ(first, sharp) == 0}")
+    print("a still view does not change: {differ(again, first) == 0}")
+    # The camera moves a little: edges keep some of the frame before.
+    scene.camera = gfx3d.camera(gfx3d.v3(0.07, 1.5, 8.0), aim, 50.0, 1.0)
+    mut bare := scene
+    bare.smoothing = none
+    moved_sharp := plain.render(bare, 96, 96)?
+    moved := r.render(scene, 96, 96)?
+    changed := differ(moved, moved_sharp)
+    print("the view moved: some pixels differ from the plain frame {changed > 20}, not most {changed < 2000}")
+    # `cut` starts afresh, as after a change of scene.
+    scene.smoothing = gfx3d.Smoothing(cut: true)
+    cut := r.render(scene, 96, 96)?
+    print("cut: the plain frame {differ(cut, moved_sharp) == 0}")
+    # An item that moves leaves no trail: where it was shows the ground as
+    # the plain frame does, since the frame before showed another surface there.
+    scene.smoothing = gfx3d.Smoothing()
+    _ := r.render(scene, 96, 96)?
+    scene.items[1].at = gfx3d.v3(1.0, 1.5, 0.0)
+    bare = scene
+    bare.smoothing = none
+    jumped_sharp := plain.render(bare, 96, 96)?
+    jumped := r.render(scene, 96, 96)?
+    mut trail := 0
+    for y in 20..60
+        for x in 30..42
+            if jumped.pixel(x, y) != jumped_sharp.pixel(x, y)
+                trail += 1
+    print("a moved item leaves no trail: under 5 pixels differ where it was {trail < 5}, under 40 in all {differ(jumped, jumped_sharp) < 40}")
+    # The numbers: the share kept, held between the neighbours.
+    print("mix: {hundredths(gfx3d.smooth_mix(0.2, 0.6, 0.0, 1.0, 0.9))} held {hundredths(gfx3d.smooth_mix(0.2, 0.6, 0.1, 0.3, 0.9))}")
+    # A still camera finds a pixel where it is.
+    still := scene.camera.view_proj
+    if block := scene.smooth_block(still, 96, 96)
+        if spot := gfx3d.smooth_from(block, 40.5, 60.5, 0.97)
+            print("from: {hundredths(spot.0)} {hundredths(spot.1)} {hundredths(spot.2)}")
+        print("same surface: {gfx3d.smooth_same(block, 0.97, 0.97)}, another: {gfx3d.smooth_same(block, 0.9, 0.97)}")
+    print("off or cut gives no block: {bare.smooth_block(still, 96, 96) == none} {cut_block(scene, still)}")
+
+fn cut_block(scene gfx3d.Scene, still gfx3d.Mat4) bool
+    mut other := scene
+    other.smoothing = gfx3d.Smoothing(cut: true)
+    other.smooth_block(still, 96, 96) == none

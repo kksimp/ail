@@ -4125,3 +4125,210 @@ fn float_bits32(v float) int
     mut held := List[u8]()
     held.push_f32_le(v)
     bytes.from_list(held).u32_le(0)
+
+## The fragment shader that smooths a frame with the one before
+## (std.gfx3d.70), as `std.gfx3d.soft` has it in `settled`: the frame at set
+## 0, the frame before at set 1, the depths at set 2 and those of the frame
+## before at set 3, each at binding 0, and `gfx3d.Scene.smooth_block` in the
+## push constants.
+pub fn smooth_fragment_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    before := m.id()
+    depths := m.id()
+    depths_before := m.id()
+    c := crease_start(mut m, entry, false, marks: [
+        [71, before, 34, 1],
+        [71, before, 33, 0],
+        [71, depths, 34, 2],
+        [71, depths, 33, 0],
+        [71, depths_before, 34, 3],
+        [71, depths_before, 33, 0],
+    ])
+    m.op(59, [c.sampled_ptr, before, 0])
+    m.op(59, [c.sampled_ptr, depths, 0])
+    m.op(59, [c.sampled_ptr, depths_before, 0])
+    twentieth := crease_float(mut m, c, float_bits32(0.05))
+    fiftieth := crease_float(mut m, c, float_bits32(0.02))
+    minus := crease_int(mut m, c, 0xFFFFFFFF)
+    half := crease_float(mut m, c, 0x3F000000)
+    tiny := crease_float(mut m, c, float_bits32(1.0e-6))
+    m.op(54, [c.void_t, entry, 0, c.fn_t])
+    m.op(248, [m.id()])
+    to_before := emit(mut m, 61, c.mat4, [emit(mut m, 65, c.push_mat4, [c.push, c.c0])])
+    how := crease_row(mut m, c, [c.c0, c.c1], 4)
+    keep := emit(mut m, 81, c.float_t, [how, 0])
+    at := emit(mut m, 61, c.v4, [c.coord])
+    cx := emit(mut m, 81, c.float_t, [at, 0])
+    cy := emit(mut m, 81, c.float_t, [at, 1])
+    x := emit(mut m, 110, c.int_t, [cx])
+    y := emit(mut m, 110, c.int_t, [cy])
+    now := crease_texel(mut m, c, false, x, y)
+    deep := emit(mut m, 81, c.float_t, [
+        emit(mut m, 95, c.v4, [
+            emit(mut m, 100, c.image_t, [emit(mut m, 61, c.sampled_t, [depths])]),
+            emit(mut m, 80, c.iv2, [x, y]),
+            0x2,
+            c.c0,
+        ]),
+        0,
+    ])
+    # OpMatrixTimesVector is 145.
+    there := emit(mut m, 145, c.v4, [to_before, emit(mut m, 80, c.v4, [cx, cy, deep, c.one])])
+    qw := emit(mut m, 81, c.float_t, [there, 3])
+    # OpFOrdGreaterThan 186, OpFOrdGreaterThanEqual 190, OpFOrdLessThanEqual
+    # 188, OpLogicalAnd 167.
+    mut fits := emit(mut m, 186, c.bool_t, [qw, tiny])
+    # For x and for y: the two texels of the frame before around the place,
+    # and how far along; and the texels beside the pixel in this frame.
+    mut low := List[int]()
+    mut high := List[int]()
+    mut along := List[int]()
+    mut beside := List[List[int]]()
+    for axis in 0..2
+        size := emit(mut m, 81, c.float_t, [how, axis + 1])
+        last := emit(mut m, 130, c.int_t, [emit(mut m, 110, c.int_t, [size]), c.c1])
+        q := emit(mut m, 136, c.float_t, [emit(mut m, 81, c.float_t, [there, axis]), qw])
+        fits = emit(mut m, 167, c.bool_t, [fits, emit(mut m, 190, c.bool_t, [q, c.zero])])
+        fits = emit(mut m, 167, c.bool_t, [fits, emit(mut m, 188, c.bool_t, [q, size])])
+        # GLSL.std.450 FClamp 43, SClamp 45, Floor 8.
+        f := emit(mut m, 12, c.float_t, [
+            c.glsl,
+            43,
+            emit(mut m, 131, c.float_t, [q, half]),
+            c.zero,
+            emit(mut m, 131, c.float_t, [size, c.one]),
+        ])
+        first := emit(mut m, 12, c.int_t, [c.glsl, 45, emit(mut m, 110, c.int_t, [f]), c.c0, last])
+        along.push(emit(mut m, 131, c.float_t, [f, emit(mut m, 111, c.float_t, [first])]))
+        low.push(first)
+        high.push(emit(mut m, 12, c.int_t, [
+            c.glsl,
+            45,
+            emit(mut m, 128, c.int_t, [first, c.c1]),
+            c.c0,
+            last,
+        ]))
+        own := if axis == 0 then x else y
+        beside.push([
+            emit(mut m, 12, c.int_t, [
+                c.glsl,
+                45,
+                emit(mut m, 128, c.int_t, [own, minus]),
+                c.c0,
+                last,
+            ]),
+            own,
+            emit(mut m, 12, c.int_t, [
+                c.glsl,
+                45,
+                emit(mut m, 128, c.int_t, [own, c.c1]),
+                c.c0,
+                last,
+            ]),
+        ])
+    rest_x := emit(mut m, 131, c.float_t, [c.one, along[0]])
+    rest_y := emit(mut m, 131, c.float_t, [c.one, along[1]])
+    # Only where the frame before showed this surface there
+    # (gfx3d.smooth_same): the distances by that frame's curve, `more`.
+    more := crease_row(mut m, c, [c.c0, c.c1], 5)
+    bend_b := emit(mut m, 81, c.float_t, [more, 0])
+    bend_d := emit(mut m, 81, c.float_t, [more, 1])
+    qz := emit(mut m, 136, c.float_t, [emit(mut m, 81, c.float_t, [there, 2]), qw])
+    expected := emit(mut m, 136, c.float_t, [emit(mut m, 133, c.float_t, [bend_b, qz]), emit(
+        mut m,
+        129,
+        c.float_t,
+        [c.one, emit(mut m, 133, c.float_t, [bend_d, qz])],
+    )])
+    # GLSL.std.450 FAbs is 4. OpLogicalOr is 166.
+    slack := emit(mut m, 129, c.float_t, [
+        emit(mut m, 133, c.float_t, [twentieth, emit(mut m, 12, c.float_t, [c.glsl, 4, expected])]),
+        fiftieth,
+    ])
+    mut same := 0
+    mut lines := List[int]()
+    for row in [low[1], high[1]]
+        mut pair := List[int]()
+        for column in [low[0], high[0]]
+            found := emit(mut m, 81, c.float_t, [
+                emit(mut m, 95, c.v4, [
+                    emit(mut m, 100, c.image_t, [emit(mut m, 61, c.sampled_t, [depths_before])]),
+                    emit(mut m, 80, c.iv2, [column, row]),
+                    0x2,
+                    c.c0,
+                ]),
+                0,
+            ])
+            far := emit(mut m, 136, c.float_t, [emit(mut m, 133, c.float_t, [bend_b, found]), emit(
+                mut m,
+                129,
+                c.float_t,
+                [c.one, emit(mut m, 133, c.float_t, [bend_d, found])],
+            )])
+            near_enough := emit(mut m, 188, c.bool_t, [
+                emit(mut m, 12, c.float_t, [c.glsl, 4, emit(
+                    mut m,
+                    131,
+                    c.float_t,
+                    [far, expected],
+                )]),
+                slack,
+            ])
+            same = if same == 0 then near_enough else emit(
+                mut m,
+                166,
+                c.bool_t,
+                [same, near_enough],
+            )
+            pair.push(emit(mut m, 95, c.v4, [
+                emit(mut m, 100, c.image_t, [emit(mut m, 61, c.sampled_t, [before])]),
+                emit(mut m, 80, c.iv2, [column, row]),
+                0x2,
+                c.c0,
+            ]))
+        lines.push(emit(mut m, 129, c.v4, [
+            emit(mut m, 142, c.v4, [pair[0], rest_x]),
+            emit(mut m, 142, c.v4, [pair[1], along[0]]),
+        ]))
+    was := emit(mut m, 129, c.v4, [
+        emit(mut m, 142, c.v4, [lines[0], rest_y]),
+        emit(mut m, 142, c.v4, [lines[1], along[1]]),
+    ])
+    fits = emit(mut m, 167, c.bool_t, [fits, same])
+    # The least and the most of the nine pixels around: FMin 37, FMax 40.
+    mut least := now
+    mut most := now
+    for j in 0..3
+        for i in 0..3
+            if i == 1 and j == 1
+                continue
+            near := crease_texel(mut m, c, false, beside[0][i], beside[1][j])
+            least = emit(mut m, 12, c.v4, [c.glsl, 37, least, near])
+            most = emit(mut m, 12, c.v4, [c.glsl, 40, most, near])
+    held := emit(mut m, 12, c.v4, [
+        c.glsl,
+        37,
+        emit(mut m, 12, c.v4, [c.glsl, 40, was, least]),
+        most,
+    ])
+    mixed := emit(mut m, 129, c.v4, [now, emit(mut m, 142, c.v4, [
+        emit(mut m, 131, c.v4, [held, now]),
+        keep,
+    ])])
+    mut parts := List[int]()
+    for k in 0..3
+        parts.push(emit(mut m, 169, c.float_t, [
+            fits,
+            emit(mut m, 81, c.float_t, [mixed, k]),
+            emit(mut m, 81, c.float_t, [now, k]),
+        ]))
+    m.op(62, [c.out_c, emit(mut m, 80, c.v4, [
+        parts[0],
+        parts[1],
+        parts[2],
+        emit(mut m, 81, c.float_t, [now, 3]),
+    ])])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)

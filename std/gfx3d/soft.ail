@@ -1263,6 +1263,84 @@ pub fn draw(
     shaders List[gfx3d.Shader] = [],
 ) List[u8]
     requires w > 0 and h > 0
+    px, _ := draw_deep(meshes, scene, w, h, textures: textures, shaders: shaders)
+    px
+
+## A frame smoothed with the one before (std.gfx3d.70): `px` drawn now with
+## the solid items' depths `depth`, `before` the frame shown last and
+## `before_depth` its depths, of the same size, and `block` from
+## `gfx3d.Scene.smooth_block`.
+pub fn settled(
+    px List[u8],
+    depth List[float],
+    before List[u8],
+    before_depth List[float],
+    block List[float],
+    w int,
+    h int,
+) List[u8]
+    requires before.len() == px.len() and before_depth.len() == depth.len()
+    mut out := px
+    keep := block[16]
+    for y in 0..h
+        for x in 0..w
+            at := y * w + x
+            spot := gfx3d.smooth_from(
+                block,
+                x.to_float() + 0.5,
+                y.to_float() + 0.5,
+                depth[at],
+            ) else continue
+            qx, qy, qz := spot
+            if qx < 0.0 or qy < 0.0 or qx > w.to_float() or qy > h.to_float()
+                continue
+            # The four pixels of the frame before around the place, by how
+            # near each is; past the edge the edge's own.
+            fx := (qx - 0.5).max(0.0).min((w - 1).to_float())
+            fy := (qy - 0.5).max(0.0).min((h - 1).to_float())
+            x0 := fx.to_int().min(w - 1)
+            y0 := fy.to_int().min(h - 1)
+            x1 := (x0 + 1).min(w - 1)
+            y1 := (y0 + 1).min(h - 1)
+            tx := fx - x0.to_float()
+            ty := fy - y0.to_float()
+            # Only where the frame before showed this surface there: not
+            # what has moved away or come into view since.
+            if not (gfx3d.smooth_same(block, before_depth[y0 * w + x0], qz) or gfx3d.smooth_same(block, before_depth[y0 * w + x1], qz) or gfx3d.smooth_same(block, before_depth[y1 * w + x0], qz) or gfx3d.smooth_same(block, before_depth[y1 * w + x1], qz))
+                continue
+            for c in 0..3
+                mut low := 255
+                mut high := 0
+                for j in (y - 1).max(0)..(y + 2).min(h)
+                    for i in (x - 1).max(0)..(x + 2).min(w)
+                        v := px[(j * w + i) * 4 + c].to_int()
+                        low = low.min(v)
+                        high = high.max(v)
+                top := before[(y0 * w + x0) * 4 + c].to_int().to_float() * (1.0 - tx)
+                    + before[(y0 * w + x1) * 4 + c].to_int().to_float() * tx
+                bottom := before[(y1 * w + x0) * 4 + c].to_int().to_float() * (1.0 - tx)
+                    + before[(y1 * w + x1) * 4 + c].to_int().to_float() * tx
+                was := (top * (1.0 - ty) + bottom * ty) / 255.0
+                out[at * 4 + c] = byte_of(gfx3d.smooth_mix(
+                    px[at * 4 + c].to_int().to_float() / 255.0,
+                    was,
+                    low.to_float() / 255.0,
+                    high.to_float() / 255.0,
+                    keep,
+                ))
+    out
+
+## `draw`, and with the picture the depth of the solid item at each pixel, 1
+## where there is none.
+pub fn draw_deep(
+    meshes List[gfx3d.Mesh],
+    scene gfx3d.Scene,
+    w int,
+    h int,
+    textures List[gfx3d.Texture] = [],
+    shaders List[gfx3d.Shader] = [],
+)(List[u8], List[float])
+    requires w > 0 and h > 0
     mut px := [0.to_u8() for _ in 0..w * h * 4]
     back := scene.background
     for at in 0..w * h
@@ -1376,7 +1454,7 @@ pub fn draw(
     sparkle(mut px, depth, scene, textures, w, h)
     if block := scene.bloom_block(w, h)
         glow(mut px, block, w, h)
-    px
+    (px, depth)
 
 fn shader_of(shaders List[gfx3d.Shader], handle int?) gfx3d.Shader?
     at := handle else return none
