@@ -389,6 +389,109 @@ pub fn Scene.draw_order(self) List[int]
         solid.push(i)
     solid
 
+# ---- Many copies in one draw (std.gfx3d.11) ----
+
+## Items a GPU draws with one call: the same mesh, textures and kind, so that
+## only what each instance's record holds differs.
+pub struct Batch
+    ## The number in `scene.items` that stands for them all.
+    pub item int
+    ## Their numbers, in the order to draw.
+    pub items List[int]
+
+## The items of `order`, which is `draw_order` or a part of it, in batches:
+## opaque items that can share a draw go together wherever they are listed;
+## see-through ones only with their neighbours of the same alpha, so that they
+## still blend farthest first.
+pub fn Scene.batches(self, order List[int]) List[Batch]
+    mut out := List[Batch]()
+    mut opaque := Map[int, int]()
+    mut last := -1
+    mut last_alpha := 0.0
+    for n in order
+        item := self.items[n]
+        # Handles are small: twelve bits each tell them apart.
+        key := (item.mesh + 1) * 0x10000000000
+            + ((item.texture else -1) + 1) * 0x10000000
+            + ((item.normals else -1) + 1) * 0x10000
+            + ((item.roughness else -1) + 1) * 0x10
+            + (if item.cutoff > 0.0 then 1 else 0)
+        if item.alpha >= 1.0
+            if at := opaque.get(key)
+                out[at].items.push(n)
+            else
+                opaque[key] = out.len()
+                out.push(Batch(item: n, items: [n]))
+        elif key == last and item.alpha == last_alpha
+            out[out.len() - 1].items.push(n)
+        else
+            last = key
+            last_alpha = item.alpha
+            out.push(Batch(item: n, items: [n]))
+    out
+
+## The bytes of one instance's record.
+pub INSTANCE_BYTES := 144
+
+## Appends item `n`'s record for a GPU, `INSTANCE_BYTES` of 32-bit floats: the
+## model matrix; the normal matrix's three columns, each with a part of the
+## light's direction times its strength; the color with ambient plus glow; and
+## shine, gloss, 1 for a normal map plus 2 for a roughness map, and the cut-off.
+pub fn Scene.put_instance(self, n int, mut out List[u8])
+    item := self.items[n]
+    for v in item.model().m
+        out.push_f32_le(v)
+    nm := item.normal_matrix().m
+    dir := self.light.dir.times(self.light.diffuse)
+    toward := [dir.x, dir.y, dir.z]
+    for col in 0..3
+        for row in 0..3
+            out.push_f32_le(nm[col * 4 + row])
+        out.push_f32_le(toward[col])
+    out.push_f32_le((item.color / 65536 % 256).to_float() / 255.0)
+    out.push_f32_le((item.color / 256 % 256).to_float() / 255.0)
+    out.push_f32_le((item.color % 256).to_float() / 255.0)
+    out.push_f32_le(self.light.ambient + item.glow)
+    out.push_f32_le(item.shine.max(0.0))
+    out.push_f32_le(item.gloss)
+    out.push_f32_le((if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0))
+    out.push_f32_le(item.cutoff.max(0.0))
+
+## One instanced draw: `count` records from number `first` in `Plan.records`,
+## all drawn as the scene's item `item` is.
+pub struct Run
+    pub item int
+    pub first int
+    pub count int
+
+## The draws of one frame and the instance records they read.
+pub struct Plan
+    pub map List[Run]
+    pub main List[Run]
+    pub records List[u8]
+
+## What to draw: for the shadow map the opaque items of `order`, when the light
+## casts shadows, and for the picture the items of `seen`. `order` is
+## `draw_order` without items that have no mesh, `seen` what of it the camera
+## can see.
+pub fn Scene.plan(self, order List[int], seen List[int]) Plan
+    mut records := List[u8]()
+    mut map := List[Run]()
+    if self.light.shadows
+        casters := [n for n in order if self.items[n].alpha >= 1.0]
+        for batch in self.batches(casters)
+            map.push(self.run_of(batch, mut records))
+    mut main := List[Run]()
+    for batch in self.batches(seen)
+        main.push(self.run_of(batch, mut records))
+    Plan(map: map, main: main, records: records)
+
+fn Scene.run_of(self, batch Batch, mut records List[u8]) Run
+    first := records.len() / INSTANCE_BYTES
+    for n in batch.items
+        self.put_instance(n, mut records)
+    Run(item: batch.item, first: first, count: batch.items.len())
+
 # ---- Between the screen and the world (std.gfx3d.12) ----
 
 ## Where the camera stands, or `none` for one that sees along parallel lines:

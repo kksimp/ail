@@ -1,11 +1,13 @@
 ## std.gfx3d.spirv (spec std.gfx3d.10; ADR 1692): the two shaders of the Vulkan
 ## renderer as SPIR-V words. They are the functions `mesh_v` and `mesh_f` of
-## std.gfx3d.metal, with their inputs packed into the 128 bytes of push
-## constants every Vulkan device has:
+## std.gfx3d.metal. The 128 bytes of push constants every Vulkan device has
+## hold two matrices:
 ##
-##     mat4 mvp                          clip from the mesh
-##     vec4 n0, n1, n2                   the normal matrix's columns; w: the light's direction times its strength
-##     vec4 color                        rgb; w: ambient plus glow
+##     mat4 vp                           clip from the world
+##     mat4 lm                           the light's map from the world
+##
+## and each instance's record (`gfx3d.Scene.put_instance`) comes as vertex
+## inputs 3 to 11, one for every instance of a draw.
 
 ## A module being written: the words and the next free id.
 struct Module
@@ -75,8 +77,9 @@ fn decorate_block(mut m Module, b Base)
     m.op(72, [b.block, 0, 5])
     m.op(72, [b.block, 0, 35, 0])
     m.op(72, [b.block, 0, 7, 16])
-    for i in 1..5
-        m.op(72, [b.block, i, 35, 48 + i * 16])
+    m.op(72, [b.block, 1, 5])
+    m.op(72, [b.block, 1, 35, 64])
+    m.op(72, [b.block, 1, 7, 16])
 
 fn declare_types(mut m Module, b Base)
     m.op(19, [b.void_t])
@@ -85,7 +88,7 @@ fn declare_types(mut m Module, b Base)
     m.op(23, [b.v3, b.float_t, 3])
     m.op(23, [b.v4, b.float_t, 4])
     m.op(24, [b.mat4, b.v4, 4])
-    m.op(30, [b.block, b.mat4, b.v4, b.v4, b.v4, b.v4])
+    m.op(30, [b.block, b.mat4, b.mat4])
     # Storage classes: Input 1, Output 3, PushConstant 9.
     m.op(32, [b.push_block, 9, b.block])
     m.op(59, [b.push_block, b.push_var, 9])
@@ -121,19 +124,18 @@ fn finish(m Module) List[int]
     out
 
 ## The vertex shader: location 0 the position, 1 the normal, 2 the place on the
-## texture.
+## texture, 3 to 11 the instance's record. It is the shadow map's too, with the
+## light's matrix first in the push constants.
 pub fn vertex_words() List[int]
     mesh_vertex(false, false)
 
 ## The vertex shader of a frame with shadows (std.gfx3d.14): it also gives the
-## place in the shadow map, by the matrix at the instance's number in the
-## storage buffer at set 1, binding 0.
+## place in the shadow map.
 pub fn shadow_vertex_words() List[int]
     mesh_vertex(true, false)
 
 ## The vertex shader of a frame with lamps (std.gfx3d.21, .22): as with shadows,
-## and it also gives the place in the world, by the model matrix, and the shine
-## and gloss, both from the storage buffer at set 1, binding 2.
+## and it also gives the place in the world.
 pub fn lit_vertex_words() List[int]
     mesh_vertex(true, true)
 
@@ -142,145 +144,116 @@ fn mesh_vertex(shadows bool, lit bool) List[int]
     entry := m.id()
     pos := m.id()
     nrm := m.id()
+    in_uv := m.id()
+    # The record: the model matrix's columns, the normal matrix's, the color and
+    # the material.
+    rows := [m.id() for _ in 0..9]
     out_pos := m.id()
     out_n := m.id()
+    out_uv := m.id()
+    out_s := m.id()
+    out_world := m.id()
+    out_mat := m.id()
+    out_color := m.id()
+    out_dir := m.id()
     b := base_of(mut m)
     in_v3 := m.id()
+    in_v4 := m.id()
     out_v4_t := m.id()
     out_v3_t := m.id()
-    # OpCapability Shader; OpMemoryModel Logical GLSL450; OpEntryPoint Vertex.
-    instance := m.id()
-    out_s := m.id()
-    mats_t := m.id()
-    lights_t := m.id()
-    lights_ptr := m.id()
-    lights := m.id()
-    mat_ptr := m.id()
-    in_int := m.id()
-    in_uv := m.id()
-    out_uv := m.id()
     v2 := m.id()
     in_v2 := m.id()
     out_v2 := m.id()
-    out_world := m.id()
-    out_mat := m.id()
-    model_t := m.id()
-    models_t := m.id()
-    block_t := m.id()
-    block_ptr := m.id()
-    models := m.id()
-    model_ptr := m.id()
-    mat_vec_ptr := m.id()
-    mut seen := [pos, nrm, out_pos, out_n, in_uv, out_uv]
+    mut seen := [pos, nrm, in_uv]
+    seen.extend(rows)
+    seen.extend([out_pos, out_n, out_uv, out_mat, out_color, out_dir])
     if shadows
-        seen.push(instance)
         seen.push(out_s)
     if lit
         seen.push(out_world)
-        seen.push(out_mat)
+    # OpCapability Shader; OpMemoryModel Logical GLSL450; OpEntryPoint Vertex.
     m.op(17, [1])
     m.op(14, [0, 1])
     mut entry_args := [0, entry, MAIN_A, 0]
     entry_args.extend(seen)
     m.op(15, entry_args)
-    # Location is decoration 30, BuiltIn 11 (Position 0).
+    # Location is decoration 30, BuiltIn 11 (Position 0), Flat 14.
     m.op(71, [pos, 30, 0])
     m.op(71, [nrm, 30, 1])
+    m.op(71, [in_uv, 30, 2])
+    for i, row in rows.enumerate()
+        m.op(71, [row, 30, 3 + i])
     m.op(71, [out_pos, 11, 0])
     m.op(71, [out_n, 30, 0])
-    m.op(71, [in_uv, 30, 2])
     m.op(71, [out_uv, 30, 2])
+    m.op(71, [out_mat, 30, 4])
+    m.op(71, [out_color, 30, 5])
+    m.op(71, [out_dir, 30, 6])
+    for flat in [out_mat, out_color, out_dir]
+        m.op(71, [flat, 14])
     if shadows
-        # BuiltIn InstanceIndex is 43; ArrayStride 6, BufferBlock 3.
-        m.op(71, [instance, 11, 43])
         m.op(71, [out_s, 30, 1])
-        m.op(71, [mats_t, 6, 64])
-        m.op(71, [lights_t, 3])
-        m.op(72, [lights_t, 0, 5])
-        m.op(72, [lights_t, 0, 35, 0])
-        m.op(72, [lights_t, 0, 7, 16])
-        m.op(71, [lights, 34, 1])
-        m.op(71, [lights, 33, 0])
     if lit
         m.op(71, [out_world, 30, 3])
-        m.op(71, [out_mat, 30, 4])
-        m.op(72, [model_t, 0, 5])
-        m.op(72, [model_t, 0, 35, 0])
-        m.op(72, [model_t, 0, 7, 16])
-        m.op(72, [model_t, 1, 35, 64])
-        m.op(71, [models_t, 6, 80])
-        m.op(71, [block_t, 3])
-        m.op(72, [block_t, 0, 35, 0])
-        m.op(71, [models, 34, 1])
-        m.op(71, [models, 33, 2])
     decorate_block(mut m, b)
     declare_types(mut m, b)
     m.op(32, [in_v3, 1, b.v3])
+    m.op(32, [in_v4, 1, b.v4])
     m.op(32, [out_v4_t, 3, b.v4])
     m.op(32, [out_v3_t, 3, b.v3])
     m.op(23, [v2, b.float_t, 2])
     m.op(32, [in_v2, 1, v2])
     m.op(32, [out_v2, 3, v2])
-    m.op(59, [in_v2, in_uv, 1])
-    m.op(59, [out_v2, out_uv, 3])
-    if shadows
-        m.op(29, [mats_t, b.mat4])
-        m.op(30, [lights_t, mats_t])
-        m.op(32, [lights_ptr, 2, lights_t])
-        m.op(59, [lights_ptr, lights, 2])
-        m.op(32, [mat_ptr, 2, b.mat4])
-        m.op(32, [in_int, 1, b.int_t])
-        m.op(59, [in_int, instance, 1])
-        m.op(59, [out_v4_t, out_s, 3])
-    if lit
-        m.op(30, [model_t, b.mat4, b.v4])
-        m.op(29, [models_t, model_t])
-        m.op(30, [block_t, models_t])
-        m.op(32, [block_ptr, 2, block_t])
-        m.op(59, [block_ptr, models, 2])
-        m.op(32, [model_ptr, 2, b.mat4])
-        m.op(32, [mat_vec_ptr, 2, b.v4])
-        m.op(59, [out_v3_t, out_world, 3])
-        m.op(59, [out_v4_t, out_mat, 3])
     m.op(59, [in_v3, pos, 1])
     m.op(59, [in_v3, nrm, 1])
+    m.op(59, [in_v2, in_uv, 1])
+    for row in rows
+        m.op(59, [in_v4, row, 1])
     m.op(59, [out_v4_t, out_pos, 3])
     m.op(59, [out_v3_t, out_n, 3])
+    m.op(59, [out_v2, out_uv, 3])
+    m.op(59, [out_v4_t, out_mat, 3])
+    m.op(59, [out_v4_t, out_color, 3])
+    m.op(59, [out_v3_t, out_dir, 3])
+    if shadows
+        m.op(59, [out_v4_t, out_s, 3])
+    if lit
+        m.op(59, [out_v3_t, out_world, 3])
     # OpFunction, OpLabel.
     m.op(54, [b.void_t, entry, 0, b.fn_t])
     m.op(248, [m.id()])
     p := emit(mut m, 61, b.v3, [pos])
     n := emit(mut m, 61, b.v3, [nrm])
-    mvp := load_push(mut m, b, b.c0, b.push_mat4, b.mat4)
+    given := [emit(mut m, 61, b.v4, [row]) for row in rows]
     # OpCompositeExtract 81, OpCompositeConstruct 80, OpMatrixTimesVector 145, OpStore 62.
+    model := emit(mut m, 80, b.mat4, [given[0], given[1], given[2], given[3]])
     px := emit(mut m, 81, b.float_t, [p, 0])
     py := emit(mut m, 81, b.float_t, [p, 1])
     pz := emit(mut m, 81, b.float_t, [p, 2])
     p4 := emit(mut m, 80, b.v4, [px, py, pz, b.one])
-    clip := emit(mut m, 145, b.v4, [mvp, p4])
-    m.op(62, [out_pos, clip])
+    world := emit(mut m, 145, b.v4, [model, p4])
+    vp := load_push(mut m, b, b.c0, b.push_mat4, b.mat4)
+    m.op(62, [out_pos, emit(mut m, 145, b.v4, [vp, world])])
     mut sum := 0
-    for i, member in [b.c1, b.c2, b.c3].enumerate()
-        col := load_push(mut m, b, member, b.push_v4, b.v4)
+    mut toward := List[int]()
+    for i in 0..3
+        col := given[4 + i]
         # OpVectorShuffle 79, OpVectorTimesScalar 142, OpFAdd 129.
         col3 := emit(mut m, 79, b.v3, [col, col, 0, 1, 2])
         along := emit(mut m, 81, b.float_t, [n, i])
         part := emit(mut m, 142, b.v3, [col3, along])
         sum = if i == 0 then part else emit(mut m, 129, b.v3, [sum, part])
+        toward.push(emit(mut m, 81, b.float_t, [col, 3]))
     m.op(62, [out_n, sum])
+    m.op(62, [out_dir, emit(mut m, 80, b.v3, toward)])
+    m.op(62, [out_color, given[7]])
+    m.op(62, [out_mat, given[8]])
     m.op(62, [out_uv, emit(mut m, 61, v2, [in_uv])])
     if shadows
-        which := emit(mut m, 61, b.int_t, [instance])
-        cell := emit(mut m, 65, mat_ptr, [lights, b.c0, which])
-        light := emit(mut m, 61, b.mat4, [cell])
-        m.op(62, [out_s, emit(mut m, 145, b.v4, [light, p4])])
-        if lit
-            own := emit(mut m, 65, model_ptr, [models, b.c0, which, b.c0])
-            model := emit(mut m, 61, b.mat4, [own])
-            world := emit(mut m, 145, b.v4, [model, p4])
-            m.op(62, [out_world, emit(mut m, 79, b.v3, [world, world, 0, 1, 2])])
-            stuff := emit(mut m, 65, mat_vec_ptr, [models, b.c0, which, b.c1])
-            m.op(62, [out_mat, emit(mut m, 61, b.v4, [stuff])])
+        lm := load_push(mut m, b, b.c1, b.push_mat4, b.mat4)
+        m.op(62, [out_s, emit(mut m, 145, b.v4, [lm, world])])
+    if lit
+        m.op(62, [out_world, emit(mut m, 79, b.v3, [world, world, 0, 1, 2])])
     m.op(253, [])
     m.op(56, [])
     finish(m)
@@ -344,7 +317,10 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
     bumps := m.id()
     rough := m.id()
     in_front := m.id()
-    mut entry_args := [4, entry, MAIN_A, 0, in_n, out_c, in_uv]
+    in_color := m.id()
+    in_dir := m.id()
+    flat_v4 := m.id()
+    mut entry_args := [4, entry, MAIN_A, 0, in_n, out_c, in_uv, in_color, in_dir]
     if shadows
         entry_args.push(in_s)
     if lit
@@ -357,6 +333,10 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
     m.op(71, [in_n, 30, 0])
     m.op(71, [out_c, 30, 0])
     m.op(71, [in_uv, 30, 2])
+    m.op(71, [in_color, 30, 5])
+    m.op(71, [in_dir, 30, 6])
+    m.op(71, [in_color, 14])
+    m.op(71, [in_dir, 14])
     m.op(71, [picture, 34, 0])
     m.op(71, [picture, 33, 0])
     if shadows
@@ -400,6 +380,9 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
         m.op(59, [front_ptr, in_front, 1])
     m.op(59, [in_v2, in_uv, 1])
     m.op(59, [in_v3, in_n, 1])
+    m.op(32, [flat_v4, 1, b.v4])
+    m.op(59, [flat_v4, in_color, 1])
+    m.op(59, [in_v3, in_dir, 1])
     m.op(59, [out_v4_t, out_c, 3])
     m.op(54, [b.void_t, entry, 0, b.fn_t])
     m.op(248, [m.id()])
@@ -446,12 +429,8 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
         shine = emit(mut m, 133, b.float_t, [shine, smooth])
         over := emit(mut m, 131, b.float_t, [gloss, b.one])
         gloss = emit(mut m, 129, b.float_t, [b.one, emit(mut m, 133, b.float_t, [over, smooth])])
-    mut parts := List[int]()
-    for member in [b.c1, b.c2, b.c3]
-        col := load_push(mut m, b, member, b.push_v4, b.v4)
-        parts.push(emit(mut m, 81, b.float_t, [col, 3]))
-    color := load_push(mut m, b, b.c4, b.push_v4, b.v4)
-    dir := emit(mut m, 80, b.v3, parts)
+    color := emit(mut m, 61, b.v4, [in_color])
+    dir := emit(mut m, 61, b.v3, [in_dir])
     along := emit(mut m, 148, b.float_t, [unit, dir])
     facing := emit(mut m, 127, b.float_t, [along])
     lambert := emit(mut m, 12, b.float_t, [glsl, 40, facing, b.zero])
@@ -525,7 +504,7 @@ fn has_map(mut m Module, b Base, d Depth, l Lamps, mat int, bit int) int
     emit(mut m, 171, d.bool_t, [one_bit, b.c0])
 
 ## The shadow map's fragment shader for cut-outs: the pixel is left out when the
-## alpha of the picture at set 0 is below the push constants' color.w.
+## alpha of the picture at set 0 is below the instance's cut-off.
 pub fn cut_fragment_words() List[int]
     mut m := Module(words: [], next: 1)
     entry := m.id()
@@ -538,11 +517,15 @@ pub fn cut_fragment_words() List[int]
     sampled_ptr := m.id()
     picture := m.id()
     bool_t := m.id()
+    in_mat := m.id()
+    flat_v4 := m.id()
     m.op(17, [1])
     m.op(14, [0, 1])
-    m.op(15, [4, entry, MAIN_A, 0, in_uv])
+    m.op(15, [4, entry, MAIN_A, 0, in_uv, in_mat])
     m.op(16, [entry, 7])
     m.op(71, [in_uv, 30, 2])
+    m.op(71, [in_mat, 30, 4])
+    m.op(71, [in_mat, 14])
     m.op(71, [picture, 34, 0])
     m.op(71, [picture, 33, 0])
     decorate_block(mut m, b)
@@ -555,13 +538,15 @@ pub fn cut_fragment_words() List[int]
     m.op(32, [sampled_ptr, 0, sampled_t])
     m.op(59, [sampled_ptr, picture, 0])
     m.op(59, [in_v2, in_uv, 1])
+    m.op(32, [flat_v4, 1, b.v4])
+    m.op(59, [flat_v4, in_mat, 1])
     m.op(54, [b.void_t, entry, 0, b.fn_t])
     m.op(248, [m.id()])
     uv := emit(mut m, 61, v2, [in_uv])
     texel := emit(mut m, 87, b.v4, [emit(mut m, 61, sampled_t, [picture]), uv])
     alpha := emit(mut m, 81, b.float_t, [texel, 3])
-    color := load_push(mut m, b, b.c4, b.push_v4, b.v4)
-    hole := emit(mut m, 184, bool_t, [alpha, emit(mut m, 81, b.float_t, [color, 3])])
+    mat := emit(mut m, 61, b.v4, [in_mat])
+    hole := emit(mut m, 184, bool_t, [alpha, emit(mut m, 81, b.float_t, [mat, 3])])
     gone := m.id()
     kept := m.id()
     m.op(247, [kept, 0])
@@ -625,6 +610,7 @@ fn lamp_ids(mut m Module) Lamps
 fn decorate_lamps(mut m Module, l Lamps)
     m.op(71, [l.in_world, 30, 3])
     m.op(71, [l.in_mat, 30, 4])
+    m.op(71, [l.in_mat, 14])
     m.op(72, [l.lamp_t, 0, 35, 0])
     m.op(72, [l.lamp_t, 1, 35, 16])
     m.op(71, [l.lamps_t, 6, 32])

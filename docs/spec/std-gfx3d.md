@@ -93,7 +93,9 @@ ones, the farthest `at` first (`scene.draw_order()`), are hidden by nearer
 opaque surfaces and hide nothing. Of a see-through mesh only the front faces
 show: those whose corners run anticlockwise on screen, as `box` and `extrude`
 build them. Two see-through instances that pass through each other are not
-sorted within. *(ADR 1692)*
+sorted within. Opaque instances may be drawn in any order, so that those of one
+mesh and textures share a draw: where two lie at exactly the same depth, either
+may show. *(ADR 1692)*
 
 **std.gfx3d.12** — `camera.project(p, w, h)` is where the point `p` appears in a
 `w` by `h` view, x and y in pixels from the top left and z its depth, or `none`
