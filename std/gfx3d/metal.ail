@@ -1992,6 +1992,10 @@ fn Metal.run(
         self.start_main(enc, scene)
         mut blending := false
         mut current := self.mesh_pso
+        # The frame's block differs between draws only by the item's alpha, so
+        # it is written and handed over when that changes or a new encoder
+        # starts, not for every draw.
+        mut written := -1.0
         for run in plan.main
             item := scene.items[run.item]
             mesh := self.loaded[item.mesh]
@@ -2002,6 +2006,7 @@ fn Metal.run(
                     msg0(enc, "endEncoding")
                     enc = self.resume_main(command, pass_desc, last_resolve, scene)
                     current = 0
+                    written = -1.0
                 msg1(enc, "setDepthStencilState:", self.clear_depth)
                 # Front faces only: cull back 2.
                 msg1(enc, "setCullMode:", 2)
@@ -2022,18 +2027,15 @@ fn Metal.run(
             self.bind_texture(enc, item.emissive, 4)
             self.bind_ground(enc, item.layers, item.weights)
             msg2(enc, "setFragmentTexture:atIndex:", around, 8)
-            put_floats(f, frame_values(
-                scene,
-                lm,
-                swap,
-                if blending then item.alpha.min(1.0) else 2.0,
-                slots,
-                last: last_copy,
-            ))
+            alpha := if blending then item.alpha.min(1.0) else 2.0
+            if alpha != written
+                written = alpha
+                put_floats(f, frame_values(scene, lm, swap, alpha, slots, last: last_copy))
+                msg3(enc, "setVertexBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 3)
+                msg3(enc, "setFragmentBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 0)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.positions, 0, 0)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.normals, 0, 1)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.indices, 0, 2)
-            msg3(enc, "setVertexBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 3)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.uvs, 0, 4)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.colors, 0, 8)
             msg3(
@@ -2043,7 +2045,6 @@ fn Metal.run(
                 run.first * gfx3d.INSTANCE_BYTES,
                 5,
             )
-            msg3(enc, "setFragmentBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 0)
             msg4(
                 enc,
                 "drawPrimitives:vertexStart:vertexCount:instanceCount:",
