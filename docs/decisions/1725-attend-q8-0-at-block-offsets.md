@@ -27,6 +27,11 @@ The assembled kernels do not change. They read each block's address from a list 
 addresses, moved by `at`, into the call's scratch. Each block's rows are checked against the bytes of its piece as
 before.
 
+## Measured
+
+ail-llm with 31 blocks to a piece, 8,000 tokens in an 8-bit cache, 4 threads on x86-64: Granite 3 1B A400M 1,181 to 1,121 MiB
+at the peak, Qwen2.5 1.5B 1,228 to 1,176 MiB, prompts as fast as before (within 2%), the same text.
+
 ## Rejected alternatives
 
 - **More size classes in the heap.** Classes of 2,112, 4,224 and 8,448 bytes made ail-llm's prompts 6% slower, probably

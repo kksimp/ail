@@ -1465,3 +1465,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1707](1707-task-worker.md) | `task.worker()`: the pool thread a task runs on, to keep apart what every task writes (conc.par.32) *(delegated)* | Accepted | 2026-12-23 |
 | [1711](1711-mac-audio-host-in-ail.md) | The macOS audio host is written in AIL over Audio Queues, speaking the Swift host's lines; Swift stays the default until the AIL one matches it on a Mac *(delegated)* | Accepted | 2026-12-23 |
 | [1718](1718-list-copies-without-a-list-object.md) | Native: a list copied into a struct field kept in place is copied without a list object of its own; a run-time census of what cannot leave its function (native.sroa.4) *(delegated)* | Accepted | 2026-12-23 |
+| [1725](1725-attend-q8-0-at-block-offsets.md) | `attend_q8_0_at` and `attend_q8_0_ml_at`: blocks of an 8-bit cache at offsets of their own, many to a piece of memory (type.bytes.65) *(delegated)* | Accepted | 2026-12-23 |
