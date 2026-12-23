@@ -1210,6 +1210,45 @@ fn main() ! gpu.GpuError
     print(out.read_f32(2))              # [9.0, -1.5]
 ```
 
+**std.gpu.71** — *(experimental)* A product of std.gpu.68 over weights rearranged once, on Metal only.
+`dense.open_packed(dev, dense.Kind(bf16: false, gelu: false))?` compiles it; `half` and `split` change nothing. `dense.packs(dev)` says
+whether it works on `dev`: on Metal, and false with the environment variable `AIL_GPU_PACKED=0`; elsewhere `open_packed` is a
+`GpuError` starting `std.gpu.71`, and the program takes `dense.open`. `p.pack(w, wat, out, at, rows, cols, offs)` is the job that
+writes the packed form of the `rows` x `cols` matrix at 16-bit number `wat` of `w` to `out` from its 16-bit number `at`:
+`dense.packed_len(rows, cols)` numbers, `rows` rounded up to a multiple of 32 times `cols` rounded up to one of 8, the same f16 or
+bf16 patterns in another order and zeros for the rest; `out` must not overlap the matrix. `p.job(w, x, bias, out, s)` is
+`Product.job` with `w` the packed matrix and `s.wat` its first number: the same sums as std.gpu.68 in f32 (within 4e-6 of the sum of the
+terms' magnitudes; the order of a sum's terms is the same, 8 columns a step), bias, GELU, `add`, `ostride` and `obase`, for any
+`ntok` and `cols`. A threadgroup is one SIMD group making 32 tokens by 32 rows, its weights and activations read where
+they are. It costs a second copy of the weights, so it fits a program that uploads or converts them anyway, not one that
+maps a model file. `tools/gpu/test_dense.sh` runs both kernels as C++; tests/cases/std_gpu_packed.ail checks the numbers on
+Metal; `tools/gpu/layer/densebench.ail` times it beside the tiles. *(ADR 1742)*
+
+```ail rules=std.gpu.71 norun
+use std.gpu
+use std.gpu.dense
+
+fn main() ! gpu.GpuError
+    dev := gpu.open()?
+    if not dense.packs(dev)
+        return
+    p := dense.open_packed(dev, dense.Kind())?
+    # a 2 x 3 f16 matrix by one token
+    mut b := List[u8]()
+    for v in [1.0, 2.0, 3.0, 0.5, 0.0, -1.0]
+        b.push_f16_le(v)
+    packed := dev.buffer(2 * dense.packed_len(2, 3))?
+    x := dev.buffer(3 * 4)?
+    x.write_f32([1.0, 1.0, 2.0])
+    out := dev.buffer(2 * 4)?
+    s := dense.Shape(rows: 2, cols: 3, ntok: 1, biased: false)
+    dev.run_all([
+        p.pack(dev.upload(bytes.from_list(b))?, 0, packed, 0, 2, 3, []),
+        p.job(packed, x, x, out, s),
+    ])?
+    print(out.read_f32(2))              # [9.0, -1.5]
+```
+
 ## CUDA (`gpu.open_cuda`, `std.gpu.ptx`)
 
 **std.gpu.58** — *(experimental)* `gpu.open_cuda()` opens an NVIDIA device through the CUDA driver (`libcuda.so.1` on Linux,

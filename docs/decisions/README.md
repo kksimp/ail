@@ -1460,3 +1460,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1704](1704-json-view-read-only-reader.md) | `JsonView`: an experimental read-only JSON reader beside `Json`, for large documents read once (json.view.1-5) *(delegated)* | Accepted | 2026-12-23 |
 | [1707](1707-task-worker.md) | `task.worker()`: the pool thread a task runs on, to keep apart what every task writes (conc.par.32) *(delegated)* | Accepted | 2026-12-23 |
 | [1711](1711-mac-audio-host-in-ail.md) | The macOS audio host is written in AIL over Audio Queues, speaking the Swift host's lines; Swift stays the default until the AIL one matches it on a Mac *(delegated)* | Accepted | 2026-12-23 |
+| [1742](1742-std-gpu-dense-packed.md) | `std.gpu.dense`: a product over weights packed once for Metal, one SIMD group a threadgroup and no shared tile memory (std.gpu.71) *(delegated)* | Accepted | 2026-12-23 |
