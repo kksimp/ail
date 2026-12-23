@@ -13,6 +13,7 @@ use std.gfx3d
 use std.gfx3d.render
 use std.image
 use std.mem
+use std.proc
 use std.time
 
 ## A seeded sequence, the same on every machine.
@@ -67,16 +68,20 @@ fn picture(size int, seed int) image.Image
             out.push(255.to_u8())
     image.Image(width: size, height: size, pixels: bytes.from_list(out))
 
-## The most memory the program has held, in megabytes; 0 where the system does
-## not say (it reads Linux's /proc).
-fn peak_mb() float
-    text := fs.read_text("/proc/self/status") else return 0.0
+## The most memory the program has held, in megabytes: Linux's own figure, and
+## elsewhere `sampled`, the most `held_mb` gave after a frame.
+fn peak_mb(sampled float) float
+    text := fs.read_text("/proc/self/status") else return sampled
     for line in text.lines()
         if line.starts_with("VmHWM:")
             words := line.split(" ").filter(|w| w.len() > 0)
             if words.len() >= 2
                 return (words[1].to_int() else 0).to_float() / 1024.0
-    0.0
+    sampled
+
+## The memory the program holds now, in megabytes, on every system.
+fn held_mb() float
+    (proc.memory(proc.pid()) else 0).to_float() / 1048576.0
 
 fn middle(values List[float], share float) float
     if values.len() == 0
@@ -190,6 +195,7 @@ fn main() ! render.RenderError
     mut draws := 0
     mut triangles := 0
     mut first := 0.0
+    mut most := 0.0
     mut held := gc.stats()
     mut scene := gfx3d.Scene(
         camera: gfx3d.camera(
@@ -215,6 +221,7 @@ fn main() ! render.RenderError
             # As a game does: the scene is kept, and only its camera moves.
             scene.camera = gfx3d.camera(eye, target, 60.0, w.to_float() / h.to_float())
             spent := frame(mut r, scene, w, h, dst)?
+            most = most.max(held_mb())
             if f == 0
                 first = spent
                 held = gc.stats()
@@ -232,7 +239,7 @@ fn main() ! render.RenderError
         runs := (now.get("collections") else 0) - (held.get("collections") else 0)
         paused := ((now.get("pause_us") else 0) - (held.get("pause_us") else 0)).to_float() / 1000.0
         print("collector: {runs.to_float() / frames.to_float():.2} runs and {paused / frames.to_float():.2} ms of pauses a frame")
-        print("peak memory: {peak_mb():.0} MB")
+        print("peak memory: {peak_mb(most):.0} MB")
         # The last frame's pixels as one number: the same before and after a
         # change that only makes frames cheaper, on one machine.
         mut sum := 0
