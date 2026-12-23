@@ -80,11 +80,19 @@ pub fn Renderer.update_mesh(mut self, handle int, mesh gfx3d.Mesh) ! RenderError
         mut device := gpu
         device.replace(handle, mesh)
         self.gpu = device
+    # The device is stored back before an error leaves: after a call that
+    # failed it is as that call left it, which the copy taken out no longer
+    # describes. Written so that the compiler changes it in place.
+    mut why := ""
+    mut failed := false
     if found := self.vk
         mut other := found
         other.replace(handle, mesh) else err
-            return RenderError(why: err.why)
+            failed = true
+            why = err.why
         self.vk = other
+    if failed
+        return RenderError(why: why)
 
 ## Frees the mesh of `handle`; instances that still name it draw nothing
 ## (std.gfx3d.20).
@@ -96,16 +104,25 @@ pub fn Renderer.remove_mesh(mut self, handle int) ! RenderError
 pub fn Renderer.add_shader(mut self, shader gfx3d.Shader) int ! RenderError
     if (self.gpu != none or self.vk != none) and shader.code.len() == 0
         return RenderError(why: "std.gfx3d.41: make the shader with `gfx3d.shader(name_of_a_function)`")
+    code := shader.code
+    mut why := ""
+    mut failed := false
     if gpu := self.gpu
         mut device := gpu
-        device.add_shader(shader.code) else err
-            return RenderError(why: err.why)
+        device.add_shader(code) else err
+            failed = true
+            why = err.why
         self.gpu = device
+    if failed
+        return RenderError(why: why)
     if found := self.vk
         mut other := found
-        other.add_shader(shader.code) else err
-            return RenderError(why: err.why)
+        other.add_shader(code) else err
+            failed = true
+            why = err.why
         self.vk = other
+    if failed
+        return RenderError(why: why)
     self.shaders.push(shader)
     self.shaders.len() - 1
 
@@ -183,11 +200,16 @@ fn Renderer.put_texture(mut self, handle int, tex gfx3d.Texture) ! RenderError
         mut device := gpu
         device.replace_texture(handle, tex)
         self.gpu = device
+    mut why := ""
+    mut failed := false
     if found := self.vk
         mut other := found
         other.replace_texture(handle, tex) else err
-            return RenderError(why: err.why)
+            failed = true
+            why = err.why
         self.vk = other
+    if failed
+        return RenderError(why: why)
 
 ## Leaves `item` naming only textures that are what each field takes: layers
 ## where `layers` points, single pictures elsewhere. A see-through or bent item
@@ -446,19 +468,31 @@ pub fn Renderer.render_to(mut self, scene gfx3d.Scene, w int, h int, dst *u8) ! 
 
 ## Draws `scene_shown`, which is `Renderer.live` of the scene asked for.
 fn Renderer.draw_to(mut self, scene_shown gfx3d.Scene, w int, h int, dst *u8) ! RenderError
+    # The device is stored back before an error leaves: after a call that
+    # failed it is as that call left it, which the copy taken out no longer
+    # describes. Written so that the compiler changes it in place.
+    mut why := ""
+    mut failed := false
+    mut drawn := false
     if gpu := self.gpu
         mut device := gpu
         device.draw(self.meshes, self.textures, scene_shown, w, h, dst) else err
-            return RenderError(why: err.why)
-        self.gpu = device
+            failed = true
+            why = err.why
         self.last = device.timings
-        return
+        self.gpu = device
+        drawn = true
     if found := self.vk
         mut other := found
         other.draw(self.meshes, self.textures, scene_shown, w, h, dst) else err
-            return RenderError(why: err.why)
-        self.vk = other
+            failed = true
+            why = err.why
         self.last = other.timings
+        self.vk = other
+        drawn = true
+    if failed
+        return RenderError(why: why)
+    if drawn
         return
     px := self.rasterize(scene_shown, w, h)
     unsafe
@@ -489,16 +523,25 @@ pub fn Renderer.can_present(self) bool
 
 ## Presents into the native window `handle` from now on, `w` by `h` frames.
 pub fn Renderer.attach(mut self, handle int, display str, w int, h int) ! RenderError
-    mut device := self.vk else return RenderError(why: "std.gfx3d.9: there is no GPU")
-    device.attach(handle, display, w, h) else err
-        return RenderError(why: err.why)
-    self.vk = device
+    if self.vk == none
+        return RenderError(why: "std.gfx3d.9: there is no GPU")
+    mut why := ""
+    mut failed := false
+    if found := self.vk
+        mut other := found
+        other.attach(handle, display, w, h) else err
+            failed = true
+            why = err.why
+        self.vk = other
+    if failed
+        return RenderError(why: why)
 
 ## Lets go of the attached window.
 pub fn Renderer.detach(mut self)
-    mut device := self.vk else return
-    device.detach()
-    self.vk = device
+    if found := self.vk
+        mut other := found
+        other.detach()
+        self.vk = other
 
 ## Replaces what lies over the window's frames with the premultiplied BGRA
 ## pixels at `src`, of the frame's size.
@@ -506,17 +549,27 @@ pub fn Renderer.set_overlay(self, src *u8)
     device := self.vk else return
     device.set_overlay(src)
 
+## Presents `scene_shown`, which is `Renderer.live` of the scene asked for.
+fn Renderer.show(mut self, scene_shown gfx3d.Scene) ! RenderError
+    mut why := ""
+    mut failed := false
+    if found := self.vk
+        mut other := found
+        other.present(self.meshes, self.textures, scene_shown) else err
+            failed = true
+            why = err.why
+        self.last = other.timings
+        self.vk = other
+    if failed
+        return RenderError(why: why)
+
 ## Draws `scene` into the attached window, with no copy through the program.
 pub fn Renderer.present(mut self, scene gfx3d.Scene) ! RenderError
-    mut device := self.vk else return RenderError(why: "std.gfx3d.9: there is no GPU")
+    if self.vk == none
+        return RenderError(why: "std.gfx3d.9: there is no GPU")
     if self.changes(scene)
-        device.present(self.meshes, self.textures, self.live(scene)) else err
-            return RenderError(why: err.why)
-    else
-        device.present(self.meshes, self.textures, scene) else err
-            return RenderError(why: err.why)
-    self.vk = device
-    self.last = device.timings
+        return self.show(self.live(scene))?
+    self.show(scene)?
 
 ## Draws `scene` into `target`, with no copy through the program.
 pub fn Renderer.render_shared(
@@ -526,15 +579,32 @@ pub fn Renderer.render_shared(
     h int,
     target metal.Shared,
 ) ! RenderError
-    mut device := self.gpu else return RenderError(why: "std.gfx3d.9: there is no GPU")
+    if self.gpu == none
+        return RenderError(why: "std.gfx3d.9: there is no GPU")
     if self.changes(scene)
-        device.draw_shared(self.meshes, self.textures, self.live(scene), w, h, target) else err
-            return RenderError(why: err.why)
-    else
-        device.draw_shared(self.meshes, self.textures, scene, w, h, target) else err
-            return RenderError(why: err.why)
-    self.gpu = device
-    self.last = device.timings
+        return self.share(self.live(scene), w, h, target)?
+    self.share(scene, w, h, target)?
+
+## Draws `scene_shown`, which is `Renderer.live` of the scene asked for, into
+## a shared surface.
+fn Renderer.share(
+    mut self,
+    scene_shown gfx3d.Scene,
+    w int,
+    h int,
+    target metal.Shared,
+) ! RenderError
+    mut why := ""
+    mut failed := false
+    if gpu := self.gpu
+        mut device := gpu
+        device.draw_shared(self.meshes, self.textures, scene_shown, w, h, target) else err
+            failed = true
+            why = err.why
+        self.last = device.timings
+        self.gpu = device
+    if failed
+        return RenderError(why: why)
 
 ## `scene` as a `w` by `h` picture.
 pub fn Renderer.render(mut self, scene gfx3d.Scene, w int, h int) image.Image ! RenderError
