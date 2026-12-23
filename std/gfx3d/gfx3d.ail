@@ -181,12 +181,84 @@ pub struct Mesh
     pub normals List[float]
     pub indices List[int]
     pub uvs List[float] = []
+    ## For a mesh that bends (std.gfx3d.26): four joints for each vertex, as
+    ## numbers into `Instance.pose`, and how much each one moves it.
+    pub joints List[int] = []
+    pub weights List[float] = []
 
 pub fn Mesh.vertex_count(self) int
     self.positions.len() / 3
 
 pub fn Mesh.triangle_count(self) int
     self.indices.len() / 3
+
+## Whether every vertex has its four joints and weights.
+pub fn Mesh.skinned(self) bool
+    n := self.vertex_count() * 4
+    n > 0 and self.joints.len() == n and self.weights.len() == n
+
+## The mesh as `pose` bends it (std.gfx3d.26): each vertex moved by the sum of
+## its joints' matrices, each times its weight, and its normal turned by the same
+## sum. A mesh without joints, or an empty pose, stays as it is; a joint the
+## pose does not have moves nothing.
+pub fn Mesh.posed(self, pose List[Mat4]) Mesh
+    if pose.len() == 0 or not self.skinned()
+        return self
+    mut positions := List[float]()
+    mut normals := List[float]()
+    mut m := [0.0 for _ in 0..16]
+    for i in 0..self.vertex_count()
+        for k in 0..16
+            m[k] = 0.0
+        for j in 0..4
+            w := self.weights[i * 4 + j]
+            if w == 0.0
+                continue
+            joint := self.joints[i * 4 + j]
+            if joint >= 0 and joint < pose.len()
+                for k in 0..16
+                    m[k] += w * pose[joint].m[k]
+            else
+                for k in [0, 5, 10, 15]
+                    m[k] += w
+        x := self.positions[i * 3]
+        y := self.positions[i * 3 + 1]
+        z := self.positions[i * 3 + 2]
+        positions.extend([
+            m[0] * x + m[4] * y + m[8] * z + m[12],
+            m[1] * x + m[5] * y + m[9] * z + m[13],
+            m[2] * x + m[6] * y + m[10] * z + m[14],
+        ])
+        a := self.normals[i * 3]
+        b := self.normals[i * 3 + 1]
+        c := self.normals[i * 3 + 2]
+        n := v3(
+            m[0] * a + m[4] * b + m[8] * c,
+            m[1] * a + m[5] * b + m[9] * c,
+            m[2] * a + m[6] * b + m[10] * c,
+        ).unit()
+        normals.extend([n.x, n.y, n.z])
+    Mesh(positions: positions, normals: normals, indices: self.indices, uvs: self.uvs)
+
+## A box around wherever `pose` can take a mesh that lies between `low` and
+## `high`: a blend of joints stays inside what each joint alone reaches.
+pub fn posed_bounds(low Vec3, high Vec3, pose List[Mat4])(Vec3, Vec3)
+    if pose.len() == 0
+        return (low, high)
+    mut a := v3(1.0e30, 1.0e30, 1.0e30)
+    mut b := v3(-1.0e30, -1.0e30, -1.0e30)
+    for joint in pose
+        m := joint.m
+        for corner in 0..8
+            x := if corner % 2 == 0 then low.x else high.x
+            y := if corner / 2 % 2 == 0 then low.y else high.y
+            z := if corner / 4 == 0 then low.z else high.z
+            px := m[0] * x + m[4] * y + m[8] * z + m[12]
+            py := m[1] * x + m[5] * y + m[9] * z + m[13]
+            pz := m[2] * x + m[6] * y + m[10] * z + m[14]
+            a = v3(a.x.min(px), a.y.min(py), a.z.min(pz))
+            b = v3(b.x.max(px), b.y.max(py), b.z.max(pz))
+    (a, b)
 
 ## One drawing of a mesh in a frame: `mesh` is the handle the renderer gave it.
 ## The mesh is scaled by `scale` (1 on each axis when `none`), rolled `roll`
