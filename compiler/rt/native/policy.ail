@@ -385,6 +385,33 @@ fn pol_fs(path str, write bool, what str)
         "{kind} of `{path}` by {what} is not allowed: the path can't be resolved to one plain absolute path (a stream, device or network path, or a link loop); this run allows: {spec}",
     )
 
+## eff.allow.3 for a call that reads the link at `path` and follows nothing: the
+## link lies where its directory is, wherever it points (also in a loop), so a
+## scope that covers that place covers the call. Anything else is checked as
+## `pol_fs` checks a read.
+fn pol_fs_link(path str, what str)
+    spec := pol_spec()
+    if pol_len(spec) == 0
+        return
+    s := if target() == 3 then path.replace("\\", "/") else path
+    mut cut := pol_len(s)
+    while cut > 0 and load8(str_addr(s) + 15 + cut) != 47
+        cut -= 1
+    name := pol_sub(s, cut, pol_len(s))
+    mut plain := name != "" and name != "." and name != ".."
+    if plain and target() == 3
+        plain = not name.ends_with(".")
+            and not name.ends_with(" ")
+            and not pol_win_bad(name.to_lower())
+    if plain
+        dir := pol_canon(if cut == 0 then "." else pol_sub(s, 0, cut))
+        if pol_len(dir) > 0
+            last := if target() == 3 then name.to_lower() else name
+            here := if dir.ends_with("/") then str_cat(dir, last) else str_cat3(dir, "/", last)
+            if pol_covered(spec, "fs", 1, here, 0) or pol_covered(spec, "fs.read", 1, here, 0)
+                return
+    pol_fs(path, false, what)
+
 ## eff.allow.3: a glob `pattern` is read from its first component with a wildcard down; a `..`
 ## after a wildcard could leave the scope, so it is refused.
 fn pol_glob(pattern str)
