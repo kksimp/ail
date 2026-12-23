@@ -562,17 +562,23 @@ Air a distance `d` from the lamp glows by
 (0.05) times the lamp's reach: nothing at the reach and beyond. A pixel gains
 the lamp's color times its strength times `halo` times
 `halo_share(eye, towards, far, at, reach)`, which is that glow summed along
-the pixel's line of sight from the eye as far as the surface it shows, times
-`c / pi`: about 1 for a line through the lamp that meets nothing. So a halo is
-hidden by what stands in front of the lamp and lies over what is behind it. It
-is added to the pixel's finished color, after a grade (std.gfx3d.39) and fog
-(std.gfx3d.38), and before ambient occlusion and bloom (std.gfx3d.45, .46); a
-see-through item's pixel gains its own before it is laid over what is behind.
-Where no item is drawn the line has no end, and the halo is added to the
-background color or the sky (std.gfx3d.56). `scene.halos()` says whether any
-shows. A GPU draws the background under halos as one item more, as it does
-the sky, on a square whose mesh takes one handle of the renderer at the first
-such frame, on every backend. *(ADR 1729)*
+the pixel's line of sight from the eye as far as the solid surface it shows,
+or the far end of sight where it shows none, times `c / pi`: about 1 for a
+line through the lamp that meets nothing. So a halo is hidden by what stands
+in front of the lamp and lies over what is behind it, the background and the
+sky (std.gfx3d.56) too. A lamp whose strength times `halo` is under
+`HALO_LEAST` (0.002) has none. The halos are worked out as the shafts of
+light are (std.gfx3d.62): for one pixel in each `SHAFT_SHRINK` (4) by 4, on
+the line through the middle of the four by four, kept with how far that line
+goes; each pixel of the picture then takes the four of those around it, each
+by how near it lies and by `shaft_fit` of the two distances, so a halo does
+not run over the edge of something nearer. In that sum `c` is at least half
+the width of those four pixels at the lamp's distance (`halo_share`'s
+`spread`), with the share as much less at the lamp's middle: a far halo is as
+bright in all and does not flicker as the camera moves. They are added to the
+picture of the solid items after ambient occlusion (std.gfx3d.45) and before
+the see-through items, which are laid over them, and before bloom
+(std.gfx3d.46). `scene.halos()` says whether any shows. *(ADR 1729)*
 
 **std.gfx3d.57** — Shiny things can mirror the scene itself.
 `renderer.capture(scene, at, size: 128, near: 0.1)` draws the scene as it is
@@ -636,6 +642,30 @@ places reached, times the length asked as a share of the reach, times
 straight towards it; `light.shaft_light` is that times the sun's color,
 `diffuse` and `shafts`. `shaft_reach()` is `shadow_reach`, or `SHAFT_REACH`
 (60) without one.
+
+**std.gfx3d.63** — `renderer.prepare(scene, w, h)` makes at once what the
+first `w` by `h` frame of `scene` would make on a GPU: the frame's target,
+the passes over the frame that its effects need (std.gfx3d.45, .46, .59, .62)
+and the shaders for the set of effects it uses, so that a game makes them
+while it loads and no frame waits for them. Only the scene's settings count,
+not its items; the software renderer has nothing to make. Without it nothing
+is lost but time: a GPU that builds its shaders for each set of effects keeps
+one set with every effect from the first frame with lamps or shadows, draws
+the first frames of a new set with that, the same picture, and makes the
+set's own a shader a frame. *(ADR 1733)*
+
+**std.gfx3d.66** — `Instance.patches`, 0 by default and at most 1, also
+shades the item's `texture` in patches `PATCH_SPAN` (8) times its size, so
+that ground a picture repeats over is not the same everywhere and keeps
+detail where the picture itself has shrunk to one color. Each of the red,
+green and blue the texture gives a pixel is multiplied by
+`1 + patches * (wide / mean - 1)` and kept between 0 and 1
+(`patch_tint`), where `wide` is the same texture read at the pixel's place
+divided by `PATCH_SPAN`, with the copy and the anisotropy that place asks for
+(std.gfx3d.17, .31), and `mean` is the texture's smallest copy, taken as no
+less than 1 / 255. The renderers take `patches` in 255 steps
+(`Instance.patched`). An item with no `texture`, or with `layers`
+(std.gfx3d.34), has none. *(ADR 1738)*
 
 Each pixel then gains the sun's color times `diffuse`, `shafts` and the mean
 of the 5 by 5 texels around it. Along each axis the pixel lies `u = (x + 0.5)
@@ -1403,4 +1433,61 @@ fn main() ! render.RenderError
     img := r.render(scene, 128, 128)?
     # The air under the roof is darker than the air in the sun.
     print(img.pixel(20, 60) != img.pixel(100, 60))
+```
+
+```ail rules=std.gfx3d.63
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 2.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0),
+        [gfx3d.Instance(mesh: box, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xc06040)],
+        0x101018,
+    )
+    # While loading: the night's settings, which the game turns on later.
+    mut night := scene
+    night.light.points = [gfx3d.PointLight(at: gfx3d.v3(1.0, 2.0, 1.0), color: 0xffd0a0, reach: 6.0, halo: 0.3)]
+    night.bloom = gfx3d.Bloom()
+    r.prepare(night, 64, 64)?
+    img := r.render(scene, 64, 64)?
+    print(img.width)
+```
+
+```ail rules=std.gfx3d.66
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    mut px := List[u8]()
+    for _ in 0..16
+        for x in 0..16
+            px.push(40.to_u8())
+            px.push((if x < 8 then 80 else 160).to_u8())
+            px.push(40.to_u8())
+            px.push(255.to_u8())
+    img := image.image(16, 16, bytes.from_list(px)) else err
+        return render.RenderError(why: err.why)
+    skin := r.add_texture(img)
+    # The picture 8 times across the wall: every repeat looks the same.
+    mut wall := gfx3d.box(8.0, 8.0, 0.2)
+    for k in 0..wall.uvs.len()
+        wall.uvs[k] = wall.uvs[k] * 8.0
+    mesh := r.add_mesh(wall)
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 0.0, 8.0), origin, 53.13, 1.0),
+        [gfx3d.Instance(mesh: mesh, at: origin, color: 0xffffff, texture: skin)],
+        0x000000,
+    )
+    plain := r.render(scene, 128, 128)?
+    print(plain.pixel(28, 64) == plain.pixel(108, 64))
+    # In patches the left of the wall is darker than the right.
+    scene.items[0].patches = 1.0
+    patchy := r.render(scene, 128, 128)?
+    print(patchy.pixel(28, 64) == patchy.pixel(108, 64))
 ```
