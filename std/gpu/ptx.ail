@@ -1034,7 +1034,7 @@ fn Tx.load(mut self, at int)
         for k in 0..d.len().min(3)
             self.emit("mov.u32 {d[k]}, {sreg}.{xs[k]};")
     else
-        if self.mem_vec(true, p, ty, d, self.mem_align(at, 3))
+        if self.mem_vec(true, p, ty, d, self.mem_align(at, 3).max(group_align(p)))
             return
         cs := self.comps(ty)
         offs := self.comp_offsets(ty)
@@ -1051,11 +1051,16 @@ fn Tx.store(mut self, at int)
         for k in 0..v.len()
             self.emit("mov.{btype_of(v[k])} {p.regs[k]}, {v[k]};")
     elif p.space == SP_GLOBAL or p.space == SP_SHARED or p.space == SP_LOCAL
-        if self.mem_vec(false, p, p.ty, v, self.mem_align(at, 2))
+        if self.mem_vec(false, p, p.ty, v, self.mem_align(at, 2).max(group_align(p)))
             return
         self.mem_store(p, v)
     else
         self.fail("a store to storage space {p.space}")
+
+## The alignment a workgroup address is known to have (`Ptr.al`): SPIR-V's accesses there promise none, so without it a
+## vector in a `threadgroup` array would be moved a lane at a time. 0 for any other space.
+fn group_align(p Ptr) int
+    if p.space == SP_SHARED then p.al else 0
 
 ## The alignment an `OpLoad` (`k` 3) or `OpStore` (`k` 2) at `at` promises in its memory operands (`Aligned`), or 0.
 fn Tx.mem_align(self, at int, k int) int
