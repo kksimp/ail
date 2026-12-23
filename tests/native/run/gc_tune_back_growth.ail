@@ -1,0 +1,24 @@
+# mem.gc.9: `gc.tune(0, growth)` goes back to an automatic least with the growth it gives. The next goal used the
+# adaptive slack instead, up to three times the live bytes, and one cycle of garbage took that much.
+use std.gc
+
+fn stat(key str) int
+    gc.stats().get(key) else -1
+
+fn churn(rounds int) int
+    mut total := 0
+    for r in 0..rounds
+        row := [r, r + 1, r + 2]
+        total += row.len()
+    total
+
+fn main()
+    # About 64 MB live; the garbage below is about 48 MB.
+    kept := [[i, i + 1, i + 2] for i in 0..1_000_000]
+    gc.tune(1024, 20)
+    _ := gc.hint()
+    gc.tune(0, 20)
+    before := stat("collections")
+    print(churn(700_000))
+    print(stat("collections") > before)
+    print(kept.len())
