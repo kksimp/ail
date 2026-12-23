@@ -397,6 +397,108 @@ pub struct TokenLayer
     ## whose activation is `TokenCfg.act` (0 SiLU, 1 GELU in its tanh form, 2 ReLU squared, 3 GELU in
     ## its erf form, 4 ReLU) (std.gpu.64).
     pub gated bool = true
+    ## The layer's mixture of experts (std.gpu.62), one entry; empty for none. `gu` and `down` are then the shared expert's,
+    ## whose output joins the experts' sum, or `no_mat` where there is none.
+    pub moe List[TokenMoe] = []
+
+## A mixture-of-experts feed-forward (std.gpu.62): the router (`n` rows), and the stacked gate, up and down matrices of the
+## experts, one part each in a format of `upload_kmat` (a fused gate and up: the same matrix twice, with the shape's offsets).
+pub struct TokenMoe
+    pub shape kquant.ExpertShape
+    pub router QMat
+    pub gate QMat
+    pub up QMat
+    pub down QMat
+    ## Added to the experts' scores to pick them, not to weigh them (`n` numbers); empty for none.
+    pub sel_bias List[float] = []
+    ## The shared expert's output is times the sigmoid of these weights' product with the input (`dim`); empty for none.
+    pub sh_gate List[float] = []
+    ## The router reads the layer's input, before the attention, not the feed-forward's.
+    pub raw bool = false
+
+## The matrix of a layer without that product (std.gpu.62): no rows.
+pub fn no_mat(dev gpu.Device) QMat ! gpu.GpuError
+    b := dev.buffer(4)?
+    QMat(rows: 0, cols: 0, w: b, sc: b, bi: b, bias: b, has_bias: false)
+
+## The buffers of the experts of a batch of up to `ntok` tokens: the router's logits, the picked experts and their weights, their
+## activations and their sum.
+struct MoeBufs
+    ks kquant.Experts
+    lg gpu.Buffer
+    ids gpu.Buffer
+    wt gpu.Buffer
+    a gpu.Buffer
+    y gpu.Buffer
+
+## `MoeBufs` for the layers' biggest mixture, one entry; empty where no layer has experts.
+fn moe_bufs(
+    dev gpu.Device,
+    c TokenCfg,
+    layers List[TokenLayer],
+    ntok int,
+) List[MoeBufs] ! gpu.GpuError
+    mut fmts := List[int]()
+    mut n := 0
+    mut used := 0
+    mut wide := 0
+    for l in layers
+        for m in l.moe
+            for q in [m.gate, m.up, m.down]
+                assert(
+                    q.kparts.len() == 1,
+                    "std.gpu.62: the experts' matrices are one part each of a GGUF format",
+                )
+                fmts.push(q.kparts[0].fmt)
+            assert(
+                m.gate.kparts[0].fmt == m.up.kparts[0].fmt
+                    and m.gate.has_bias == m.up.has_bias
+                    and m.shape.dim == c.dim,
+                "std.gpu.62: the gate and up are in one format, both with a bias or none, and shape.dim is the model's",
+            )
+            n = n.max(m.shape.n)
+            used = used.max(m.shape.used)
+            wide = wide.max(m.shape.used * m.shape.ffn)
+    if n == 0
+        return List[MoeBufs]()
+    [MoeBufs(
+        ks: kquant.open_experts(dev, fmts)?,
+        lg: dev.buffer(4 * ntok * n)?,
+        ids: dev.buffer(4 * ntok * used)?,
+        wt: dev.buffer(4 * ntok * used)?,
+        a: dev.buffer(4 * ntok * wide)?,
+        y: dev.buffer(4 * ntok * c.dim)?,
+    )]
+
+## The jobs of the experts `m` for `ntok` tokens' inputs `x` after the router's product (logits in `b.lg`): their sum into `out`.
+fn moe_jobs(
+    b MoeBufs,
+    m TokenMoe,
+    sel gpu.Buffer,
+    x gpu.Buffer,
+    out gpu.Buffer,
+    ntok int,
+) List[gpu.Job]
+    e := m.shape
+    g := m.gate.kparts[0]
+    d := m.down.kparts[0]
+    [
+        b.ks.pick_job(e, b.lg, sel, not m.sel_bias.is_empty(), b.ids, b.wt, ntok),
+        b.ks.gu_job(
+            e,
+            g.fmt,
+            g.w,
+            m.up.kparts[0].w,
+            x,
+            b.ids,
+            b.a,
+            m.gate.bias,
+            m.up.bias,
+            m.gate.has_bias,
+            ntok,
+        ),
+        b.ks.down_job(e, d.fmt, d.w, b.a, b.ids, b.wt, out, m.down.bias, m.down.has_bias, ntok),
+    ]
 
 ## The buffers a packing writes: the digit planes (one buffer for the three, or the first only), the scale of each group,
 ## the sum of its inputs and the correction of one digit.
@@ -484,6 +586,8 @@ struct OptDec
     lnfb gpu.Buffer
     ## The heads' ALiBi slopes (std.gpu.65; one unread number for none).
     slopes gpu.Buffer
+    ## The experts' kernels and buffers (std.gpu.62), one entry; empty where no layer has experts.
+    moe List[MoeBufs]
 
 ## The command buffers `STEP_AHEAD` encoded for the next token, one set for each value of the options it was asked with.
 struct Ahead
@@ -638,6 +742,7 @@ fn plain_of(c TokenCfg, layers List[TokenLayer], head QMat) bool
             and l.ln1b.is_empty()
             and l.ln2b.is_empty()
             and l.gated
+            and l.moe.is_empty()
             and not (l.o.has_bias or l.gu.has_bias or l.down.has_bias)
     ok
 
@@ -650,8 +755,7 @@ fn open_opt(dev gpu.Device, c TokenCfg, layers List[TokenLayer], head QMat) OptD
         kq = kq
             and l.qkv.kparts.len() > 0
             and l.o.kparts.len() > 0
-            and l.gu.kparts.len() > 0
-            and l.down.kparts.len() > 0
+            and (l.gu.rows == 0 and not l.moe.is_empty() or l.gu.kparts.len() > 0 and l.down.kparts.len() > 0)
         assert(
             (l.qn.is_empty() and l.kn.is_empty()) or not l.qkv.has_bias,
             "std.gpu.62: q and k norms come after the qkv bias, which the step adds with RoPE",
@@ -684,6 +788,7 @@ fn open_opt(dev gpu.Device, c TokenCfg, layers List[TokenLayer], head QMat) OptD
         sn2: dev.buffer(2 * c.hd)?,
         lnfb: opt_buf(dev, c.lnf_b)?,
         slopes: opt_buf(dev, c.alibi)?,
+        moe: moe_bufs(dev, c, layers, 1)?,
     )
 
 ## The K-quant product of `m` by the `f32` input `x` into `out`, plus `res` (the residual, or the bias of `m`) where `has_res`
@@ -821,23 +926,43 @@ fn Decoder.opt_jobs(self, pos int) List[List[gpu.Job]]
         fin := if c.parallel then self.x else self.x2
         if l.pre2
             jobs.push(self.opt_norm(fin, l.ln2, lo.ln2b, not l.ln2b.is_empty(), o.h, 1))
-        jobs.extend(self.kjobs(
-            l.gu,
-            if l.pre2 or (c.parallel and l.pre1) then o.h else fin,
-            self.gu,
-            l.gu.bias,
-            l.gu.has_bias,
-        ))
-        if not l.gated
-            jobs.push(gpu.Job(p: o.ps[5], bufs: [self.gu, o.a], consts: [c.ffn, c.act], n: c.ffn))
-        elif c.act == 1
-            jobs.push(gpu.Job(p: o.ps[1], bufs: [self.gu, o.a], consts: [c.ffn], n: c.ffn))
-        else
-            jobs.push(o.pf.swiglu(self.gu, o.a, c.ffn, 1))
-        if l.post2.is_empty() and c.res_scale == 1.0 and not l.down.has_bias
+        fx := if l.pre2 or (c.parallel and l.pre1) then o.h else fin
+        shared := l.gu.rows > 0
+        fw := l.down.cols
+        for m in l.moe
+            b := o.moe[0]
+            jobs.extend(self.kjobs(
+                m.router,
+                if m.raw then self.x else fx,
+                b.lg,
+                m.router.bias,
+                m.router.has_bias,
+            ))
+            jobs.extend(moe_jobs(b, m, lo.sel, fx, if shared then b.y else o.t1, 1))
+        if shared
+            jobs.extend(self.kjobs(l.gu, fx, self.gu, l.gu.bias, l.gu.has_bias))
+            if not l.gated
+                jobs.push(gpu.Job(p: o.ps[5], bufs: [self.gu, o.a], consts: [fw, c.act], n: fw))
+            elif c.act == 1
+                jobs.push(gpu.Job(p: o.ps[1], bufs: [self.gu, o.a], consts: [fw], n: fw))
+            else
+                jobs.push(o.pf.swiglu(self.gu, o.a, fw, 1))
+        if l.post2.is_empty() and c.res_scale == 1.0 and not l.down.has_bias and l.moe.is_empty()
             jobs.extend(self.kjobs(l.down, o.a, self.x, self.x2, true))
         else
-            jobs.extend(self.kjobs(l.down, o.a, o.t1, l.down.bias, l.down.has_bias))
+            if shared
+                jobs.extend(self.kjobs(l.down, o.a, o.t1, l.down.bias, l.down.has_bias))
+                for m in l.moe
+                    b := o.moe[0]
+                    jobs.push(b.ks.shared_job(
+                        fx,
+                        lo.shg,
+                        not m.sh_gate.is_empty(),
+                        b.y,
+                        o.t1,
+                        c.dim,
+                        1,
+                    ))
             if not l.post2.is_empty()
                 jobs.push(self.o32.rms(o.t1, lo.post2, o.t2, c.dim, eps, 1))
             jobs.push(self.add_res(
@@ -904,6 +1029,8 @@ fn kquant_formats(layers List[TokenLayer], head QMat) List[int]
     mut ms := [head]
     for l in layers
         ms.extend([l.qkv, l.o, l.gu, l.down])
+        for m in l.moe
+            ms.push(m.router)
     for m in ms
         for k in m.kparts
             if not out.contains(k.fmt)
@@ -1752,6 +1879,8 @@ pub struct Prefiller
     ## `head_rms_tok_f32`, `geglu_tok_f32`, `attn_scores_opt_tok_f32` and `add_scale_f32`, compiled at open for a model with
     ## options.
     opt_ps List[gpu.Pipeline]
+    ## `OptDec.moe` for `nmax` tokens (std.gpu.62).
+    moe List[MoeBufs]
     # std.gpu.51, `submit`: the second set of a pass's inputs (the residual stream and the rotation tables), so a pass writes
     # one set while the device still runs a submitted pass over the other, and the passes submitted and not yet waited for,
     # oldest first (at most two), with the encoding each was committed with
@@ -1775,6 +1904,9 @@ struct LayerOpts
     post2 gpu.Buffer
     ln1b gpu.Buffer
     ln2b gpu.Buffer
+    ## The experts' `sel_bias` and `sh_gate` (std.gpu.62).
+    sel gpu.Buffer
+    shg gpu.Buffer
 
 ## The option buffers of `l` (std.gpu.62).
 fn layer_opts(dev gpu.Device, l TokenLayer) LayerOpts ! gpu.GpuError
@@ -1785,6 +1917,8 @@ fn layer_opts(dev gpu.Device, l TokenLayer) LayerOpts ! gpu.GpuError
         post2: opt_buf(dev, l.post2)?,
         ln1b: opt_buf(dev, l.ln1b)?,
         ln2b: opt_buf(dev, l.ln2b)?,
+        sel: opt_buf(dev, if l.moe.is_empty() then [] else l.moe[0].sel_bias)?,
+        shg: opt_buf(dev, if l.moe.is_empty() then [] else l.moe[0].sh_gate)?,
     )
 
 ## `xs` on the device, or a buffer of one number for none (std.gpu.62).
@@ -1908,6 +2042,7 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
         sn2: dev.buffer(2 * nmax * c.hd)?,
         opts: opts,
         opt_ps: opt_ps,
+        moe: moe_bufs(dev, c, d.layers, nmax)?,
         x_alt: dev.buffer(4 * nmax * c.dim)?,
         cs_alt: dev.buffer(2 * nmax * c.hd)?,
         sn_alt: dev.buffer(2 * nmax * c.hd)?,
@@ -2232,7 +2367,9 @@ fn Prefiller.mx_plan(self, l TokenLayer, ntok int)(bool, bool, bool, bool)
 ## Makes the `gemm_mx` pipelines a pass of `nmax` tokens and of 64 take (std.gpu.55, `mx_plan`) when the Prefiller opens, so
 ## a prompt does not wait for Metal's compiler; `AIL_GPU_MX_WARM=0` makes each at its first use.
 fn Prefiller.mx_warm(mut self) ! gpu.GpuError
-    if (env.get("AIL_GPU_MX_WARM") else "") == "0" or self.dec.layers.is_empty()
+    if (env.get("AIL_GPU_MX_WARM") else "") == "0"
+        or self.dec.layers.is_empty()
+        or self.moe.len() > 0
         return
     l := self.dec.layers[0]
     for ntok in [self.nmax, self.nmax.min(64)]
@@ -3518,46 +3655,72 @@ fn Prefiller.pass(
             jobs.push(self.opt_norm(fin, l.ln2, li, 2, self.h2, ntok))
             names = tagged(names, jobs.len(), "add+rms+pack")
         gin := if l.pre2 then self.h2 elif c.parallel and l.pre1 then self.h else fin
+        shared := l.gu.rows > 0
+        for m in l.moe
+            b := self.moe[0]
+            jobs.extend(self.apply(m.router, if m.raw then xb else gin, c.dim, b.lg, ntok, 0)?)
+            jobs.extend(moe_jobs(
+                b,
+                m,
+                self.opts[li].sel,
+                gin,
+                if shared then b.y else self.dn,
+                ntok,
+            ))
+            names = tagged(names, jobs.len(), "experts")
         # std.gpu.55: the SwiGLU in gemm_mx's epilogue (as half precision read by down with `xh` if `ah`)
-        plan := self.mx_plan(l, ntok)
+        plan := if l.moe.is_empty() then self.mx_plan(l, ntok) else (false, false, false, false)
         glu := plan.1
         ah := plan.2
         down_res := plan.3
         if glu
             jobs.push(self.mx_epi(l.gu, gin, self.a, self.a, ntok, false, true, ah, false)?)
             names = tagged(names, jobs.len(), "product gu")
-        else
+        elif shared
             jobs.extend(self.apply(l.gu, gin, c.dim, self.gu, ntok, 0)?)
             names = tagged(names, jobs.len(), "product gu")
-        if glu
+        fw := l.down.cols
+        if glu or not shared
             # the SwiGLU is done
             names = tagged(names, jobs.len(), "swiglu+pack")
         elif not l.gated
             jobs.push(gpu.Job(
                 p: self.opt_ps[5],
                 bufs: [self.gu, self.a],
-                consts: [ntok * c.ffn, c.act],
-                n: ntok * c.ffn,
+                consts: [ntok * fw, c.act],
+                n: ntok * fw,
             ))
         elif c.act == 1
             jobs.push(gpu.Job(
                 p: self.opt_ps[1],
                 bufs: [self.gu, self.a],
-                consts: [c.ffn],
-                n: ntok * c.ffn,
+                consts: [fw],
+                n: ntok * fw,
             ))
         else
-            jobs.push(self.pf.swiglu(self.gu, self.a, c.ffn, ntok))
+            jobs.push(self.pf.swiglu(self.gu, self.a, fw, ntok))
         names = tagged(names, jobs.len(), "swiglu+pack")
         # The layer's output goes back to `x`, the next layer's input.
-        if self.st_ok(l.down, ntok) and l.post2.is_empty() and rs1
+        if self.st_ok(l.down, ntok) and l.moe.is_empty() and l.post2.is_empty() and rs1
             jobs.extend(self.st_res(l.down, self.a, self.x, self.x2, ntok)?)
             names = tagged(names, jobs.len(), "product down")
         elif down_res
             jobs.push(self.mx_epi(l.down, self.a, self.x, self.x2, ntok, ah, false, false, true)?)
             names = tagged(names, jobs.len(), "product down")
         else
-            jobs.extend(self.apply(l.down, self.a, c.ffn, self.dn, ntok, 0)?)
+            if shared
+                jobs.extend(self.apply(l.down, self.a, fw, self.dn, ntok, 0)?)
+                for m in l.moe
+                    b := self.moe[0]
+                    jobs.push(b.ks.shared_job(
+                        gin,
+                        self.opts[li].shg,
+                        not m.sh_gate.is_empty(),
+                        b.y,
+                        self.dn,
+                        c.dim,
+                        ntok,
+                    ))
             names = tagged(names, jobs.len(), "product down")
             if not l.post2.is_empty()
                 jobs.push(self.pf.rms(

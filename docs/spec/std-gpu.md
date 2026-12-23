@@ -781,7 +781,7 @@ multiplies with these products, one job a part, in the float modes only (`planes
 The other GGUF formats have plainer products: `kq.with_formats(dev, fmts)?` adds their kernels and `kq.block_at(fmt, w, x,
 half_x, res, has_res, out, rows, cols, obase, ntok, ostride)` multiplies by `ntok` vectors of `cols` activations one after
 another, writing row `r` of vector `t` to `out[t * ostride + obase + r]`; `fmt` is 2 (Q2_K), 3 (Q3_K), 5 (Q5_K), 8 (Q8_0), 16
-(F16), 17 (BF16), 32 (F32), 40 (Q4_0), 41 (Q4_1), 50 (Q5_0) or 51 (Q5_1), and `kquant.row_bytes(fmt, cols)` is a row's bytes, 0
+(F16), 17 (BF16), 32 (F32), 40 (Q4_0), 41 (Q4_1), 48 (MXFP4), 50 (Q5_0) or 51 (Q5_1), and `kquant.row_bytes(fmt, cols)` is a row's bytes, 0
 where `cols` is not whole blocks (256 weights of a K-quant, 32 of the others). One thread makes a row for up to 8 vectors, with
 the same bound on the sums (tests/cases/std_gpu_blocks.ail). A `KPart` takes any of these formats, in `Decoder.step` and in a
 `Prefiller`. tests/cases/std_gpu_token_kq.ail checks a token against the same weights in MLX's format. With half activations the products take
@@ -1018,6 +1018,17 @@ with K-quant matrices only: `Decoder.step` then runs its own plan (the products 
 RoPE, so not with a qkv bias, the attention of std.gpu.32 to std.gpu.35 with the options' scores, the post norms, GeGLU),
 and `Prefiller.run` the same options over a batch with the generic attention (no tree pass, no `STEP_AHEAD`). `Prefiller.read_logits()` is the last token's logits after a run without `all`.
 The numbers are those of the float mode (std.gpu.52), within its error of the CPU's. *(ADR 1677)*
+
+`TokenLayer.moe` (one `TokenMoe`, or none) makes the feed-forward a mixture of experts: the router's product, then for each
+token the `used` best of `n` experts (`kquant.ExpertShape`: `gating` 0 the softmax of the router's logits, 1 their sigmoid, 2
+the best logits with the softmax over the picked ones; `sel_bias` added to pick, not to weigh; `norm` the weights over
+their sum, then times `scale`), their gated products (`act` 0 SiLU, 1 GELU in its tanh form, 4 ReLU, 5 `y * sigmoid(1.702 y)
+* (clamp(u, -7, 7) + 1)` with `y = min(g, 7)`) and the weighted sum. The expert matrices stay stacked as GGUF's `ffn_*_exps`,
+one part each in any format of std.gpu.53, a fused gate and up by `stride`, `goff` and `uoff`. The layer's `gu` and `down` are
+then the shared expert's, times the sigmoid of `sh_gate`'s product with the input where given, or `no_mat(dev)`; their width
+may differ from `TokenCfg.ffn`, the widest. `raw`: the router reads the layer's input. The kernels (`kquant.open_experts`,
+tools/gpu/msl/experts.h) are one thread a number with no SIMD-group operations, for a step and for a batch.
+tests/cases/std_gpu_token_moe.ail checks four such models as std_gpu_token_ln.ail does. *(ADR 1677)*
 
 **std.gpu.63** — *(experimental)* Residual scale and missing pre-norms. `TokenCfg.res_scale` (default 1) multiplies the
 attention's and the feed-forward's outputs, after their post norms, before each is added to the residual;
