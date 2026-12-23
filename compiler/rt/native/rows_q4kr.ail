@@ -116,8 +116,10 @@ fn q4kr_kernel(
     # singles from +0.0 at `sc`, then widened into `ys` (exact).
     # In singles with AVX-512: rows in eights go to `vec_rq4kz` or `vec_rq5kz` (rows_q4kz.ail), whose scratch follows the sums.
     zmm := sf and kr >= 8 and zmm_on()
-    step := if zmm then ((4096 / k) / 8 * 8).max(8) else ((4096 / k) / 2 * 2).max(2)
-    need := 128 + (if sf then 4 * nb * k + 4 * step * k else 0) + (if zmm then RQ4KZ_SCR else 0)
+    step := if zmm then ((4096 / k) / 8 * 8).max(if amx_on() then 16 else 8) else ((4096 / k) / 2 * 2).max(2)
+    need := 128
+        + (if sf then 4 * nb * k + 4 * step * k else 0)
+        + (if zmm then kz_scr(RQ4KZ_SCR) else 0)
     mut blk := rows_scratch(need)
     if blk == 0
         blk = alloc_raw(need, KIND_ATOMIC)
@@ -132,9 +134,9 @@ fn q4kr_kernel(
     mut a := 0
     while a < kr
         mut b := kr.min(a + step)
-        eights := zmm and b - a >= 8
-        if eights
-            b = a + (b - a) / 8 * 8
+        eights := kz_rows(b - a, zmm)
+        if eights > 0
+            b = a + eights
         # Where this chunk's sums go: `ys` itself, or the singles at `sc` (row `r - a` at `4 k (r - a)`).
         out := if sf then sc else yd + 8 * a * k
         for r in a..b
@@ -152,10 +154,8 @@ fn q4kr_kernel(
             store64(blk + 64, n)
             store64(blk + 72, ob * k)
             store64(blk + 80, (sc + 4 * step * k + 63) / 64 * 64)
-            if eights and q5
-                vec_rq5kz(blk)
-            elif eights
-                vec_rq4kz(blk)
+            if eights > 0
+                rq4kz_call(blk, q5)
             elif kind == 68
                 if dp_z()
                     vec_rq5ks_dz(blk)
