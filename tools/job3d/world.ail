@@ -9,7 +9,8 @@
 ## With `detail`, far land and props are drawn with coarser meshes and the
 ## smallest props not at all (std.gfx3d.52). With `lit`, every lighting effect
 ## is on, as a game's frame has them: shadows in three steps, sky light, 16
-## lamps, fog, filmic tone mapping and ambient occlusion.
+## lamps, fog, tone mapping, ambient occlusion, bloom, wet ground and
+## surroundings mirrored on the props that shine.
 use std.gc
 use std.gfx3d
 use std.gfx3d.render
@@ -229,8 +230,20 @@ fn main() ! render.RenderError
                 reach: 25.0,
             ))
         scene.fog = gfx3d.Fog(color: 0x9db8d0, density: 0.004)
-        scene.grade = gfx3d.Grade()
-        scene.occlusion = gfx3d.Occlusion()
+        scene.grade = gfx3d.Grade(exposure: 1.25)
+        scene.occlusion = gfx3d.Occlusion(radius: 0.6)
+        scene.bloom = gfx3d.Bloom(threshold: 0.75, strength: 0.6)
+        scene.light.mirror = 1.0
+        scene.wetness = 0.85
+        mut faces := List[image.Image]()
+        for k in 0..6
+            faces.push(picture(64, k))
+        scene.environment = r.add_environment(faces)
+        # One prop in four shines, so the mirrored surroundings show.
+        for n in 0..scene.items.len()
+            if n % 4 == 0
+                scene.items[n].shine = 0.6
+                scene.items[n].gloss = 40.0
     unsafe
         dst := mem.alloc(w * h * 4, 0.to_u8())
         for f in 0..frames + 1
