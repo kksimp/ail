@@ -1,4 +1,4 @@
-# 1709. Prompt rows on Intel AMX
+# 1717. Prompt rows on Intel AMX
 
 - **Status:** Accepted
 - **Date:** 2026-12-23
