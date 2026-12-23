@@ -1447,3 +1447,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1702](1702-std-net-sntp.md) | `std.net.sntp`: the time from a time server, with a median of several (sntp.1-4) *(delegated)* | Accepted | 2026-12-23 |
 | [1706](1706-decoders-bound-hostile-input.md) | The std decoders bound what a hostile file can cost: JPEG scans, VP9 and AV1 frame sizes, glTF nodes (std.jpeg.1, std.vpx.2, std.avif.10, std.gfx3d.16) *(delegated)* | Accepted | 2026-12-22 |
 | [1703](1703-short-divide-x86.md) | x86-64 divides in 32 bits when both operands are in 0 .. 2^32 - 1, with no test where the value ranges prove it (native.div.1) *(delegated)* | Accepted | 2026-12-23 |
+| [1709](1709-rows-intel-amx.md) | Prompt rows of Q8_0 and Q4_0 run on Intel AMX's tiles on Linux, 16 rows and 16 tokens at a time, the same bits; `AIL_AMX=0` turns it off *(delegated)* | Accepted | 2026-12-23 |

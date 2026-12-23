@@ -1,0 +1,261 @@
+## `rt.vec_rq80ft(blk)` (Q8_0) and `rt.vec_rq84ft` (Q4_0) on x86-64 with Intel AMX (AMX-INT8, `rt.amx_ok`; type.bytes.98):
+## `rt.vec_rq80f`'s sums, fold and bits for 16 tokens, sixteen rows at a time (definition `rq8x_def_s` in
+## compiler/rt/native/rows_q8f.ail, the words of `blk` in compiler/rt/native/rows_q8fz.ail).
+##
+## One `tdpbssd` makes the sums of a block of 32 columns for 16 rows and 16 tokens, signed bytes by signed bytes, so they need no
+## start: tmm1 is 16 rows of 32 weights (Q8_0's as they lie in the file, a row's bytes apart; Q4_0's from the scratch), tmm2 the
+## block's activations as `block_i8` has them (eight column groups of 16 tokens) and tmm0 the sums, which go through the scratch
+## to the fold, `acc = fma(d, fma(sx, v, cx), acc)` in singles, `acc` in zmm16 up.
+##
+## The blocks go in tiles of `ZT_TILE`, and sixteen rows take a tile in passes: Q4_0's weights to the scratch, then every sum, then
+## every fold. A tile store can't be read before it retires, and a tile load can't take bytes still in the store buffer, so a
+## block at a time the three wait for each other (twice the time).
+##
+## rbx the scratch, rdi `cx - sx`, r12 a row's bytes, r15 three of them, rbp 64, r13 and r14 the tile's activations and first row;
+## in a tile r8 the rows left, r11 their `acc`, r10, r9 and rax the blocks of rows 0, 2 and 7, rcx the blocks left, rsi and rdx the
+## pass's other places. zmm0 to zmm5 and zmm16 to zmm31 only, as `rt.vec_rq4kz`.
+use codegen
+
+## The scratch: `sx` of the tile at 8, its blocks at 24, the rows at 32, the first row's place at 40, the blocks left at 48, the
+## tiles' shapes at 64, the rows' `d` as singles at `ZT_D`, Q4_0's bytes 15, shifts and bytes 8 (32 each) at `ZT_C`, `acc` at `ZT_ACC + 64 r`, the sums of a tile at
+## `ZT_V` (1024 bytes a block), Q4_0's weights at `ZT_W` and the tile's activations at `ZT_X` (512 a block each).
+ZT_C := 128
+ZT_D := 224
+ZT_ACC := 320
+ZT_V := 2368
+ZT_W := 10560
+ZT_X := 14656
+ZT_TILE := 8
+
+fn is_rq8kt_kernel(name str) bool
+    name == "rt.vec_rq80ft" or name == "rt.vec_rq84ft" or name == "rt.amx_ok"
+
+fn gen_rq8kt_kernel(mut a Asm, name str)
+    if name == "rt.amx_ok"
+        amx_ok_kernel(mut a)
+        return
+    q4 := name == "rt.vec_rq84ft"
+    sbb := if q4 then 18 else 34
+    saved := [RBX, RBP, F12, F13, F14, F15]
+    for r in saved
+        a.push(r)
+    a.mov_rm(RBX, at(RDI, 80))
+    # Palette 1; tmm0 16 rows of 64 bytes, tmm1 16 of 32, tmm2 8 of 64.
+    a.mov_ri(RAX, 0)
+    for i in 1..8
+        a.mov_mr(at(RBX, 64 + 8 * i), RAX)
+    a.mov_ri(RAX, 1)
+    a.mov_mr(at(RBX, 64), RAX)
+    a.mov_ri(RAX, 64 + 32.shl(16) + 64.shl(32))
+    a.mov_mr(at(RBX, 80), RAX)
+    a.mov_ri(RAX, 16 + 16.shl(8) + 8.shl(16))
+    a.mov_mr(at(RBX, 112), RAX)
+    a.ldtilecfg(at(RBX, 64))
+    a.mov_rm(RAX, at(RDI, 8))
+    a.mov_mr(at(RBX, 48), RAX)
+    a.mov_rm(F13, at(RDI, 24))
+    a.mov_rm(F14, at(RDI, 0))
+    a.mov_rm(F12, at(RDI, 64))
+    a.lea(F15, at_index(F12, F12, 2, 0))
+    a.mov_ri(RBP, 64)
+    a.mov_rm(RAX, at(RDI, 32))
+    a.mov_mr(at(RBX, 8), RAX)
+    a.mov_rm(R8, at(RDI, 16))
+    a.mov_mr(at(RBX, 32), R8)
+    a.push(RDI)
+    a.mov_rm(RDI, at(RDI, 40))
+    a.alu_rr("sub", RDI, RAX)
+    if q4
+        for e in [
+            (0, 1085102592571150095, 1085102592571150095),
+            (32, 0, 17179869188),
+            (64, 578721382704613384, 578721382704613384),
+        ]
+            for i in 0..4
+                a.mov_ri(RAX, if i < 2 then e.1 else e.2)
+                a.mov_mr(at(RBX, ZT_C + e.0 + 8 * i), RAX)
+        a.vmovdqu_rm(1, 3, at(RBX, ZT_C))
+        a.vmovdqu_rm(1, 2, at(RBX, ZT_C + 64))
+    a.zpxord(0, 0, 0)
+    a.lea(R11, at(RBX, ZT_ACC))
+    zero := a.label()
+    a.bind(zero)
+    a.zstore(at(R11, 0), 0)
+    a.alu_ri("add", R11, 64)
+    a.alu_ri("sub", R8, 1)
+    a.jcc(CC_NE, zero)
+    tile := a.label()
+    row := a.label()
+    top := a.label()
+    a.bind(tile)
+    a.mov_rm(RAX, at(RBX, 48))
+    a.mov_ri(RDX, ZT_TILE)
+    a.alu_rr("cmp", RAX, RDX)
+    a.cmov_rr(CC_G, RAX, RDX)
+    a.mov_mr(at(RBX, 24), RAX)
+    # The tile's activations at a multiple of 64: a tile load of rows that cross cache lines takes five times as long.
+    a.mov_rr(RSI, F13)
+    a.lea(RDX, at(RBX, ZT_X))
+    copy := a.label()
+    a.bind(copy)
+    for m in 0..8
+        a.zload(0, at(RSI, 64 * m))
+        a.zstore(at(RDX, 64 * m), 0)
+    a.alu_ri("add", RSI, 512)
+    a.alu_ri("add", RDX, 512)
+    a.alu_ri("sub", RAX, 1)
+    a.jcc(CC_NE, copy)
+    a.mov_rm(R8, at(RBX, 32))
+    a.mov_rr(R10, F14)
+    a.lea(R11, at(RBX, ZT_ACC))
+    a.bind(row)
+    for r in 0..16
+        a.zload(16 + r, at(R11, 64 * r))
+    a.mov_mr(at(RBX, 40), R10)
+    if q4
+        rq8kt_places(mut a)
+        a.lea(RSI, at(RBX, ZT_W))
+        weights := a.label()
+        a.bind(weights)
+        rq8kt_weights(mut a)
+        a.alu_ri("add", RSI, 512)
+        rq8kt_next(mut a, sbb, weights)
+        a.mov_rm(R10, at(RBX, 40))
+        a.lea(RAX, at(RBX, ZT_W))
+        a.mov_ri(R9, 32)
+    a.lea(RSI, at(RBX, ZT_X))
+    a.lea(RDX, at(RBX, ZT_V))
+    a.mov_rm(RCX, at(RBX, 24))
+    a.bind(top)
+    a.tilezero(0)
+    if q4
+        a.tileloadd(1, at_index(RAX, R9, 1, 0))
+        a.alu_ri("add", RAX, 512)
+    else
+        a.tileloadd(1, at_index(R10, F12, 1, 2))
+        a.alu_ri("add", R10, sbb)
+    a.tileloadd(2, at_index(RSI, RBP, 1, 0))
+    a.tdpbssd(0, 1, 2)
+    a.tilestored(at_index(RDX, RBP, 1, 0), 0)
+    a.alu_ri("add", RSI, 512)
+    a.alu_ri("add", RDX, 1024)
+    a.alu_ri("sub", RCX, 1)
+    a.jcc(CC_NE, top)
+    a.mov_rm(R10, at(RBX, 40))
+    rq8kt_places(mut a)
+    a.lea(RSI, at(RBX, ZT_V))
+    a.mov_rm(RDX, at(RBX, 8))
+    fold := a.label()
+    a.bind(fold)
+    rq8kt_fold(mut a)
+    a.alu_ri("add", RSI, 1024)
+    a.alu_ri("add", RDX, 64)
+    rq8kt_next(mut a, sbb, fold)
+    for r in 0..16
+        a.zstore(at(R11, 64 * r), 16 + r)
+    a.mov_rm(R10, at(RBX, 40))
+    a.lea(R10, at_index(R10, F12, 8, 0))
+    a.lea(R10, at_index(R10, F12, 8, 0))
+    a.alu_ri("add", R11, 1024)
+    a.alu_ri("sub", R8, 16)
+    a.jcc(CC_NE, row)
+    a.alu_mi("add", at(RBX, 8), 64 * ZT_TILE)
+    a.alu_ri("add", F13, 512 * ZT_TILE)
+    a.alu_ri("add", F14, sbb * ZT_TILE)
+    a.alu_mi("sub", at(RBX, 48), ZT_TILE)
+    a.jcc(CC_G, tile)
+    # Each row's 16 singles to its doubles out.
+    a.pop(RDI)
+    a.mov_rm(RDX, at(RDI, 48))
+    a.mov_rm(R8, at(RBX, 32))
+    a.lea(R11, at(RBX, ZT_ACC))
+    out := a.label()
+    a.bind(out)
+    for h in 0..2
+        a.zcvtps2pd_m(0, at(R11, 32 * h))
+        a.zstore(at(RDX, 64 * h), 0)
+    a.alu_ri("add", R11, 64)
+    a.alu_ri("add", RDX, 128)
+    a.alu_ri("sub", R8, 1)
+    a.jcc(CC_NE, out)
+    a.tilerelease()
+    a.vzeroupper()
+    for i in 0..saved.len()
+        a.pop(saved[saved.len() - 1 - i])
+    a.ret()
+
+## Byte `o` of row `r`'s block: rows 0, 2 and 7 have registers, the rest are 1, 2, 3, 4, 6, 8 or 12 rows from one.
+fn rq8kt_row(r int, o int) Mem
+    p := match r
+        5 | 14 => (R9, r - 2)
+        7 | 9 | 10 | 11 | 13 | 15 => (RAX, r - 7)
+        _ => (R10, r)
+    if p.1 == 0
+        return at(p.0, o)
+    if p.1 % 3 == 0
+        return at_index(p.0, F15, p.1 / 3, o)
+    at_index(p.0, F12, p.1, o)
+
+## r9 and rax from r10, and the tile's blocks in rcx.
+fn rq8kt_places(mut a Asm)
+    a.lea(R9, at_index(R10, F12, 2, 0))
+    a.lea(RAX, at_index(R9, F12, 4, 0))
+    a.alu_rr("add", RAX, F12)
+    a.mov_rm(RCX, at(RBX, 24))
+
+## The next block of the pass that starts at `top`, `sbb` bytes on.
+fn rq8kt_next(mut a Asm, sbb int, top int)
+    for p in [R10, R9, RAX]
+        a.alu_ri("add", p, sbb)
+    a.alu_ri("sub", RCX, 1)
+    a.jcc(CC_NE, top)
+
+## Q4_0's block of sixteen rows as signed bytes at rsi, 32 a row.
+fn rq8kt_weights(mut a Asm)
+    a.vmovdqu_rm(1, 5, at(RBX, ZT_C + 32))
+    for r in 0..16
+        a.vbroadcasti128_rm(0, rq8kt_row(r, 2))
+        a.vpsrlvd256(0, 0, 5)
+        a.vint_rr(1, 1, 219, 0, 0, 3)
+        a.vint_rr(1, 1, 248, 0, 0, 2)
+        a.vmovdqu_mr(1, at(RSI, 32 * r), 0)
+
+## The fold of a block of sixteen rows, its sums at rsi and `sx` at rdx; the rows' next tile comes into the cache.
+fn rq8kt_fold(mut a Asm)
+    for h in 0..2
+        a.vpxor(0, h, h, h)
+        for r in 0..8
+            a.prefetch(rq8kt_row(8 * h + r, 272), 1)
+            a.q8r_pinsrw(h, rq8kt_row(8 * h + r, 0), r)
+        a.vcvtph2ps_y(h, h)
+        a.vmovdqu_mr(1, at(RBX, ZT_D + 32 * h), h)
+    a.zload(4, at(RDX, 0))
+    a.zload(5, at_index(RDX, RDI, 1, 0))
+    for r in 0..16
+        a.zcvtdq2ps_m(0, at(RSI, 64 * r))
+        a.zfmadd213ps(0, 4, 5)
+        a.zfmadd231ps_b(16 + r, 0, at(RBX, ZT_D + 4 * r))
+
+## 1 when the CPU has AMX-TILE and AMX-INT8 and the system saves the tiles' state, else 0 (call it where `rt.zmm_ok`
+## is 1).
+fn amx_ok_kernel(mut a Asm)
+    done := a.label()
+    a.push(RBX)
+    a.mov_ri(R8, 0)
+    a.mov_ri(RAX, 7)
+    a.mov_ri(RCX, 0)
+    a.cpuid()
+    # Bits 24 and 25 of edx.
+    a.alu_ri("and", RDX, 50331648)
+    a.alu_ri("cmp", RDX, 50331648)
+    a.jcc(CC_NE, done)
+    a.mov_ri(RCX, 0)
+    a.xgetbv()
+    a.alu_ri("and", RAX, 393216)
+    a.alu_ri("cmp", RAX, 393216)
+    a.jcc(CC_NE, done)
+    a.mov_ri(R8, 1)
+    a.bind(done)
+    a.mov_rr(RAX, R8)
+    a.pop(RBX)
+    a.ret()
