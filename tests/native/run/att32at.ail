@@ -1,0 +1,100 @@
+# type.bytes.65: `attend_q8_0_at` and `attend_q8_0_ml_at` give the bits of `attend_q8_0` and `attend_q8_0_ml` over the same
+# blocks, each at its own offset: many blocks to a piece, blocks alone, and both in one call. Keys and values lie at one
+# offset in pieces of different layouts (`kb`, `vb`). `hd` of 32 to 256, 1 to 90 positions, 1 to 13 rows, half with a
+# window, every other with a soft cap, a third with an ALiBi slope. (att32q8.ail checks `attend_q8_0` against its
+# definition.) The digest of every output's bits is the same on every target.
+
+fn step(x int) int
+    x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+
+fn bits(x float) int
+    mut l := List[u8]()
+    l.push_f64_le(x)
+    bytes.from_list(l).i64_le(0)
+
+fn same(a List[float], b List[float]) bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if bits(a[i]) != bits(b[i])
+            return false
+    true
+
+## `n` bytes of Q8_0 rows: weights at random, the scales (every 34 bytes) small halves of either sign.
+fn q8_bytes(n int, seed int) bytes
+    mut x := seed
+    mut out := List[u8]()
+    for _i in 0..n
+        x = step(x)
+        out.push(((x >> 30) & 255).to_u8())
+    mut p := 0
+    while p + 1 < n
+        x = step(x)
+        h := ((x >> 30) & 33791) | ((((x >> 50) & 255) % 5 + 6) << 10)
+        out[p] = (h & 255).to_u8()
+        out[p + 1] = ((h >> 8) & 255).to_u8()
+        p += 34
+    bytes.from_list(out)
+
+## `bs` with the first `packed` blocks joined, `per` to a piece, each `gap` bytes after the last.
+fn joined(bs List[bytes], packed int, per int, gap int) List[bytes]
+    mut out := List[bytes]()
+    for j in 0..bs.len()
+        if j >= packed
+            out.push(bs[j])
+            continue
+        if j % per > 0
+            out.push(out[j - 1])
+            continue
+        mut p := List[u8]()
+        for i in j..packed.min(j + per)
+            p.push_bytes(bs[i])
+            for _g in 0..gap
+                p.push((255).to_u8())
+        out.push(bytes.from_list(p))
+    out
+
+fn main()
+    mut x := 98765
+    mut cases := 0
+    mut good := 0
+    mut digest := 0
+    for hd in [32, 64, 128, 96, 256]
+        for trial in 0..8
+            x = step(x)
+            rows := 1 + ((x >> 33) & 65535) % 13
+            grp := 1 + ((x >> 40) & 65535) % 7
+            n0 := 1 + ((x >> 20) & 65535) % 90
+            rw := hd / 32 * 34
+            # Two heads to a row: the second one's keys and values.
+            kb := rw * (trial % 2)
+            win := if ((x >> 61) & 1) == 0 then 0 else 1 + ((x >> 3) & 65535) % 40
+            nb := (n0 + (rows - 1) / grp + 15) / 16
+            ks := [q8_bytes(32 * rw, x + 7 * j) for j in 0..nb]
+            vs := [q8_bytes(32 * rw, x + 11 * j + 1) for j in 0..nb]
+            packed := if trial % 4 == 3 then 0 else nb - trial % 4 % nb
+            per := 1 + ((x >> 45) & 65535) % 4
+            gap := 34 * (((x >> 50) & 65535) % 3)
+            at := [if j < packed then j % per * (32 * rw + gap) else 0 for j in 0..nb]
+            kp := joined(ks, packed, per, gap)
+            vp := joined(vs, packed, per, gap)
+            q := [(((x + i * 7919) & 4194303) % 2000001 - 1000000).to_float() * 0.0000025 for i in 0..rows * hd]
+            sc := 1.0 / hd.to_float().sqrt()
+            cap := if trial % 2 == 1 then 2.5 else 0.0
+            ali := if trial % 3 == 2 then -0.125 else 0.0
+            mut a := [0.5]
+            a.attend_q8_0(q, 0, rows, hd, n0, grp, win, ks, kb, 2 * rw, vs, kb, 2 * rw, sc, cap, ali)
+            mut b := [0.5]
+            b.attend_q8_0_at(q, 0, rows, hd, n0, grp, win, kp, kb, 2 * rw, vp, kb, 2 * rw, sc, cap, ali, at)
+            mut c := List[float]()
+            c.attend_q8_0_ml(q, 0, rows, hd, n0, grp, win, ks, kb, 2 * rw, vs, kb, 2 * rw, sc, cap, ali)
+            mut d := List[float]()
+            d.attend_q8_0_ml_at(q, 0, rows, hd, n0, grp, win, kp, kb, 2 * rw, vp, kb, 2 * rw, sc, cap, ali, at)
+            cases += 1
+            if same(a, b) and same(c, d) and c.len() == rows * hd + 2 * rows
+                good += 1
+            else
+                print("differs: hd {hd} trial {trial} rows {rows} grp {grp} n0 {n0}")
+            for v in b.concat(d)
+                digest = (digest * 31 + (bits(v) & 1073741823)) % 1000000007
+    print("{good} of {cases} same, digest {digest}")

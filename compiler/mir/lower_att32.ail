@@ -19,6 +19,7 @@ ATT32_NAMES := ["attend_f16", "attend_q8_0", "attend_f32", "attend_f16_t"]
 
 ## `form`: 0 half precision, 1 Q8_0, 2 single precision, 3 half precision with keys by feature (all but the first take
 ## `vstep`).
+## With one argument more (`attend_q8_0_at`, `attend_q8_0_ml_at`) the last is each block's offset, a `List[int]`.
 fn Lower.att32_call(mut self, xs Val, args List[ast.Arg], npos ast.Pos, form int, ml bool) Val?
     q8 := form != 0
     q := self.nn_floats(args[0].value)?
@@ -46,6 +47,12 @@ fn Lower.att32_call(mut self, xs Val, args List[ast.Arg], npos ast.Pos, form int
     alibi := self.lower_value(args[si + 2].value, Ty.Float)?
     if alibi.ty != Ty.Float
         return none
+    mut at := -1
+    if args.len() == si + 4
+        av := deref_use(self.lower_value(args[si + 3].value, Ty.List(Ty.Int))?, expr_pos(args[si + 3].value))
+        if av.ty != Ty.List(Ty.Int)
+            return none
+        at = av.id
     code := call(
         "rt.att32_check",
         [
@@ -73,35 +80,36 @@ fn Lower.att32_call(mut self, xs Val, args List[ast.Arg], npos ast.Pos, form int
     mut name := ATT32_NAMES[form]
     if ml
         name = if q8 then "attend_q8_0_ml" else "attend_f16_ml"
+    if at >= 0
+        name = "{name}_at"
     mlv := if ml then 1 else 0
     call("rt.att32_trap", [code, self.str_value(name), texts[0], texts[1]], Ty.Unit)
     finish(unreachable_term())
     cur = good
     if q8
-        call(
-            "rt.nn_{ATT32_NAMES[form]}",
-            [
-                xs.id,
-                q.id,
-                qb.id,
-                rows.id,
-                hd.id,
-                n0.id,
-                grp.id,
-                win.id,
-                ks.id,
-                kb.id,
-                step.id,
-                vs.id,
-                vb.id,
-                vstep,
-                scale.id,
-                cap.id,
-                alibi.id,
-                konst(mlv, Ty.Int),
-            ],
-            Ty.Unit,
-        )
+        mut ids := [
+            xs.id,
+            q.id,
+            qb.id,
+            rows.id,
+            hd.id,
+            n0.id,
+            grp.id,
+            win.id,
+            ks.id,
+            kb.id,
+            step.id,
+            vs.id,
+            vb.id,
+            vstep,
+            scale.id,
+            cap.id,
+            alibi.id,
+            konst(mlv, Ty.Int),
+        ]
+        if at >= 0
+            ids.push(at)
+        call("rt.nn_{ATT32_NAMES[form]}{if at >= 0 then "_at" else ""}", ids, Ty.Unit)
         return Val(id: -1, ty: Ty.Unit)
     call(
         "rt.nn_attend_f16",
