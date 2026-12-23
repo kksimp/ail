@@ -1130,7 +1130,10 @@ smaller; an empty directory is an entry ending in `/`. The archive is
 deterministic. No zip64: more than 65535 files or any size over 4 GiB fails
 with `too_big`. `unzip` creates `dir`, checks every CRC-32, and fails with
 `unsafe_path`, before writing anything, when any name is absolute, has a
-`..`, `.` or empty component, or contains `\`, `:` or a NUL. Encrypted
+`..`, `.` or empty component, or contains `\`, `:` or a NUL, or when an
+entry's path in `dir`, or a directory on the way to it, is a symbolic link
+already there (on Windows a junction too), so nothing is written where a
+link points. Encrypted
 entries and methods other than store and deflate fail with `unsupported`.
 *(ADR 0446)*
 
@@ -1197,7 +1200,8 @@ fn main()
 **std.compress.11** — Zip failures: `unzip` fails with `corrupt` and `not a
 zip archive`, `truncated zip data`, `bad zip central directory`, `bad zip
 local header` or `zip name is not UTF-8`; with `unsafe_path` and `unsafe
-name in archive: NAME` (`std.compress.5`); with `unsupported` and
+name in archive: NAME` or `a link is on the path of NAME`
+(`std.compress.5`); with `unsupported` and
 `encrypted zip entries are not supported` or `zip method N is not
 supported`; with `checksum` and `zip CRC-32 or size mismatch in NAME`; and
 with `too_big` and `output exceeds the size limit`, `archive expands past
