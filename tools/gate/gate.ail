@@ -2234,7 +2234,21 @@ fn Gate.build_cache(mut self, tmp str)
         self.red("build cache", "an edit in a `path` dependency gave the old executable")
     self.gc_pick(d, bin, backend)
     self.big_tree(d, bin, backend)
+    self.clock_back(d, bin, backend)
     sh_run("rm -rf {d} {backend}")
+
+## native.build.5 (#3197): in a full cache whose entries are all dated later than now, as after the clock stepped back, a
+## build still finds the program it just stored.
+fn Gate.clock_back(mut self, d str, bin str, backend str)
+    c := "{d}/ahead"
+    cache := "{c}/cache"
+    sh_run("mkdir -p {cache}; cd {cache} && for i in $(seq 1 70); do touch -t 203701010000 $(printf %064d $i); done")
+    fs.write_text("{c}/main.ail", "fn main()\n    print(\"kept\")\n") else return
+    b := build_with(bin, backend, cache, "{c}/main.ail", "{c}/out", "")
+    if b.status != 0 or sh_run("{c}/out").out.trim() != "kept"
+        self.red("build cache", "a full cache dated ahead of the clock lost the new entry: {b.err}")
+    if sh_run("ls {cache} | grep -vc ^00000000").out.trim() != "1"
+        self.red("build cache", "the entry just stored was trimmed")
 
 ## native.build.5 (#2502): a program beside large trees builds without hashing them. A directory no module can be
 ## in (`.git`, `not-a-module`) is not part of the key; a tree over 4,000 files builds and is not cached.
