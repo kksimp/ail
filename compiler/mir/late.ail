@@ -26,6 +26,8 @@ pub struct Late
     always bool
     ## Which calls can recurse (recurse.ail).
     rec Recursion
+    ## The pointer-free structs and their object sizes (lower_leafobj.ail), from the lowering.
+    leafs Map[str, int]
 
 ## No work left: the module is as the code generators read it.
 pub fn no_late() Late
@@ -42,12 +44,14 @@ pub fn no_late() Late
         barriers: false,
         always: false,
         rec: no_recursion(),
+        leafs: Map[str, int](),
     )
 
 ## The late work of `m`, read while it still has every function: `drop_unused` may take a body that is copied here.
 fn plan_late(m Module) Late
     mut late := no_late()
     late.on = true
+    late.leafs = m.late.leafs
     late.frees = scope_free_on(m)
     if late.frees
         # A dump of the program's MIR has no runtime functions: the frees stay calls there.
@@ -71,6 +75,8 @@ fn Late.calls(self) Set[str]
     if self.barriers
         out.add(GC_WB)
         out.add(GC_WB_RANGE)
+    if self.leafs.len() > 0
+        out.add(LEAF_OBJ)
     if self.frees and not self.free_copy
         out.add("rt.free_str")
     for blk in self.free_body.blocks
@@ -92,6 +98,8 @@ pub fn Late.finish(mut self, mut m Module, k int)
     if not m.funcs[k].name.starts_with("rt.")
         if self.frees
             sf_func(mut m.funcs[k], self.reads, self.free_copy, self.free_body, mut m.sites)
+        if self.leafs.len() > 0
+            leaf_objs(mut m.funcs[k], self.leafs)
         if self.leaves.len() > 0
             if af_func(mut m.funcs[k], self.leaves, mut self.specs)
                 merge_blocks_in(mut m.funcs[k])
