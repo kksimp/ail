@@ -300,6 +300,10 @@ struct Loaded
     joints int
     skin int
     colors int
+    ## The streams share one buffer: where the normals, the uvs, the colors, the
+    ## joints with their weights, and the indices start in it, after the
+    ## positions at 0.
+    starts List[int]
 
 ## The images of one frame size.
 struct Target
@@ -1474,15 +1478,6 @@ fn Vulkan.sized(mut self, w int, h int) Target ! VulkanError
     self.target = t
     t
 
-fn Vulkan.float_block(self, values List[float]) Block ! VulkanError
-    # VERTEX_BUFFER is 0x80.
-    made := block(self.device, self.physical, values.len().max(1) * 4, 0x80)?
-    mut data := List[u8]()
-    for v in values
-        data.push_f32_le(v)
-    copy_bytes(made.map, data)
-    made
-
 ## Writes the pictures of `tex` and all their sizes into the image `handle`,
 ## which has that shape. `from` is the layout it is in: undefined 0 for a new one,
 ## shader read 5.
@@ -1674,45 +1669,71 @@ fn Vulkan.buffers_of(self, mesh gfx3d.Mesh) Loaded ! VulkanError
     limit := mesh.vertex_count()
     inside := (mesh.indices.min() else 0) >= 0 and (mesh.indices.max() else 0) < limit
     ok := mesh.normals.len() == mesh.positions.len() and (mesh.indices.len() == 0 or inside)
-    positions := self.float_block(mesh.positions)?
-    normals := self.float_block(mesh.normals)?
     mapped := mesh.uvs.len() == limit * 2
-    uvs := self.float_block(if mapped then mesh.uvs else [0.0 for _ in 0..limit * 2])?
-    # INDEX_BUFFER is 0x40.
-    indices := block(self.device, self.physical, mesh.indices.len().max(1) * 4, 0x40)?
-    mut packed := List[u8]()
-    for v in mesh.indices
-        packed.push_u32_le(v)
-    copy_bytes(indices.map, packed)
-    low, high := mesh.bounds()
-    joints := mesh.joint_count()
-    mut skin := 0
     tinted := mesh.colors.len() == mesh.positions.len()
-    colors := self.float_block(if tinted then mesh.colors else [1.0 for _ in 0..limit * 3])?
-    mut memories := [positions.memory, normals.memory, uvs.memory, indices.memory, colors.memory]
+    joints := mesh.joint_count()
+    # One buffer and one allocation for the mesh: a world of thousands of
+    # meshes must stay under the device's limit on allocations, often 4096.
+    mut packed := List[u8]()
+    mut starts := List[int]()
+    for v in mesh.positions
+        packed.push_f32_le(v)
+    starts.push(packed.len())
+    for v in mesh.normals
+        packed.push_f32_le(v)
+    starts.push(packed.len())
+    if mapped
+        for v in mesh.uvs
+            packed.push_f32_le(v)
+    else
+        for _ in 0..limit * 2
+            packed.push_f32_le(0.0)
+    starts.push(packed.len())
+    if tinted
+        for v in mesh.colors
+            packed.push_f32_le(v)
+    else
+        for _ in 0..limit * 3
+            packed.push_f32_le(1.0)
+    starts.push(packed.len())
     if joints > 0
-        mut both := List[float]()
         for i in 0..limit
             for k in 0..4
-                both.push(mesh.joints[i * 4 + k].max(0).min(65535).to_float())
+                packed.push_f32_le(mesh.joints[i * 4 + k].max(0).min(65535).to_float())
             for k in 0..4
-                both.push(mesh.weights[i * 4 + k])
-        held := self.float_block(both)?
-        skin = held.buffer
-        memories.push(held.memory)
+                packed.push_f32_le(mesh.weights[i * 4 + k])
+    starts.push(packed.len())
+    for v in mesh.indices
+        packed.push_u32_le(v)
+    # A stream that is empty still has four bytes behind its start.
+    packed.push_u32_le(0)
+    # VERTEX_BUFFER is 0x80, INDEX_BUFFER 0x40.
+    held := block(self.device, self.physical, packed.len(), 0xc0)?
+    copy_bytes(held.map, packed)
+    low, high := mesh.bounds()
     Loaded(
         low: low,
         high: high,
-        positions: positions.buffer,
-        normals: normals.buffer,
-        uvs: uvs.buffer,
-        indices: indices.buffer,
+        positions: held.buffer,
+        normals: held.buffer,
+        uvs: held.buffer,
+        indices: held.buffer,
         count: if ok then mesh.indices.len() else 0,
-        memories: memories,
+        memories: [held.memory],
         joints: joints,
-        skin: skin,
-        colors: colors.buffer,
+        skin: if joints > 0 then held.buffer else 0,
+        colors: held.buffer,
+        starts: starts,
     )
+
+## Writes where a mesh's streams start in its buffer to `offsets`, the record
+## vkCmdBindVertexBuffers reads: positions, normals, uvs, the instances (their
+## own buffer, from 0), colors, and the joints with their weights.
+fn stream_starts(offsets int, starts List[int])
+    i64_at(offsets, 8, starts[0])
+    i64_at(offsets, 16, starts[1])
+    i64_at(offsets, 32, starts[2])
+    i64_at(offsets, 40, starts[3])
 
 ## Uploads the meshes not yet on the GPU. A mesh's handle is its place in the list.
 fn Vulkan.load(mut self, meshes List[gfx3d.Mesh]) ! VulkanError
@@ -1728,9 +1749,8 @@ pub fn Vulkan.replace(mut self, handle int, mesh gfx3d.Mesh) ! VulkanError
         return
     old := self.loaded[handle]
     unsafe
-        for buffer in [old.positions, old.normals, old.uvs, old.indices, old.skin, old.colors]
-            if buffer != 0
-                vkDestroyBuffer(self.device, buffer, 0)
+        # One buffer holds every stream.
+        vkDestroyBuffer(self.device, old.positions, 0)
         for memory in old.memories
             vkFreeMemory(self.device, memory, 0)
     self.loaded[handle] = self.buffers_of(mesh)?
@@ -2202,8 +2222,9 @@ fn Vulkan.record_map(
                 i64_at(buffers, 24, instances)
                 i64_at(buffers, 32, mesh.colors)
                 i64_at(buffers, 40, mesh.skin)
+                stream_starts(offsets, mesh.starts)
                 vkCmdBindVertexBuffers(cb, 0, if run.bends then 6 else 5, buffers, offsets)
-                vkCmdBindIndexBuffer(cb, mesh.indices, 0, 1)
+                vkCmdBindIndexBuffer(cb, mesh.indices, mesh.starts[4], 1)
                 holes := item.cutoff > 0.0
                 mut chosen := if holes then made.map_cut_pipeline else made.map_pipeline
                 if run.bends
@@ -2347,6 +2368,7 @@ fn Vulkan.record(
             i64_at(buffers, 24, instances)
             i64_at(buffers, 32, mesh.colors)
             i64_at(buffers, 40, mesh.skin)
+            stream_starts(offsets, mesh.starts)
             vkCmdBindVertexBuffers(cb, 0, if run.bends then 6 else 5, buffers, offsets)
             # With shadows and no point lights, only the items that shine or
             # have maps pay for the lamp pipelines.
@@ -2406,7 +2428,7 @@ fn Vulkan.record(
                     i64_at(picture, 0, self.textures[wanted])
                     vkCmdBindDescriptorSets(cb, 0, layout, at, 1, picture, 0, 0)
             # VK_INDEX_TYPE_UINT32 is 1.
-            vkCmdBindIndexBuffer(cb, mesh.indices, 0, 1)
+            vkCmdBindIndexBuffer(cb, mesh.indices, mesh.starts[4], 1)
             vkCmdDrawIndexed(cb, mesh.count, run.count, 0, 0, run.first)
             draws += 1
             indices += mesh.count * run.count
