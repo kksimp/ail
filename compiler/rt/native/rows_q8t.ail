@@ -1,0 +1,216 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `rows_q8_0_s` and `rows_q4_0_s` (type.bytes.98) for a few tokens of one plane (a short pass of the 8-bit mode: drafts,
+## or the last tokens of a prompt): the tokens are copied out of their lanes, block after block, and
+## `rt.vec_rows4q8t_2s` to `_4s` take four weight rows at a time, each block's weights made ready once for every token.
+## The lanes kernel `vec_rq80f` computes all of its 4 or 8 lanes whatever the tokens and gathers four bytes of a row at a
+## time, so two tokens cost four one-token calls there (five with AVX2 only). Each row and token adds its blocks in order
+## as `acc = fma(d, fma(sx, v, cx), acc)`, so it gets the bits of `rows_qs_def`.
+
+## 1 where the kernels are assembled (x86-64, compiler/x64/kernels_rows4q8t.ail); this body (0) is what other targets run.
+fn vec_rows4q8t_ok() int
+    0
+
+## The most tokens the few-token kernels take: from 8 on the full lanes of `vec_rq80f` cost less with AVX-VNNI (4.7 calls
+## of one token against 5.6 for 8, weights in cache). With AVX2 only they never do (12.0 against 11.4 for 16).
+fn rows_q8t_max() int
+    if rows4_a2() and not dp_z() then 16 else 7
+
+## Rows of `kind` (1 Q8_0, 0 Q4_0; `rb` bytes each, from `wa`) against the first `k` of the `tw` token lanes at `xa`
+## (`block_i8`, token `l`'s four bytes of a group `g` at `4 * (g * tw + l)`), `sx` and `cx` at `sd` and `cd` (`k` doubles a
+## block), `rows * k` floats at `y` (room made by the caller), the token the faster index. False (nothing at `y`) where the
+## kernels do not run. Nothing here allocates once `rows_scratch` is taken.
+fn rows_q8t(
+    kind int,
+    wa int,
+    rb int,
+    xa int,
+    sd int,
+    cd int,
+    nb int,
+    k int,
+    tw int,
+    rows int,
+    y int,
+) bool
+    if (kind != 1 and kind != 0)
+        or k < 2
+        or rows < 4
+        or k > rows_q8t_max()
+        or not rows4q8_ok()
+        or vec_rows4q8t_ok() != 1
+        return false
+    a2 := rows4_a2()
+    # The kernel's words, the splitter's, four sums a token of a group, then the activations (on a line's start) and
+    # the blocks' numbers.
+    need := 384 + 44 * nb * k
+    mut base := rows_scratch(need)
+    if base == 0
+        base = alloc_raw(need, KIND_ATOMIC)
+    blk := base
+    pb := base + 128
+    acc := base + 256
+    xs := (base + 320 + 63) / 64 * 64
+    ps := xs + 32 * nb * k
+    # `K` of `K * sum(x)`, in every word.
+    kw := 281479271743489 * (if kind == 0 then 8 else 128)
+    mut t := 0
+    while t < k
+        n := rows_q8t_group(k - t)
+        for j in 0..n
+            store64(pb, xa + 4 * (t + j))
+            store64(pb + 8, 4 * tw)
+            store64(pb + 16, nb)
+            store64(pb + 24, xs + 32 * nb * t + 32 * j)
+            store64(pb + 32, 32 * n)
+            store64(pb + 40, sd + 8 * (t + j))
+            store64(pb + 48, 8 * k)
+            store64(pb + 56, cd + 8 * (t + j))
+            store64(pb + 64, ps + 12 * nb * t + 4 * j)
+            store64(pb + 72, 12 * n)
+            store64(pb + 88, 4 * n)
+            store64(pb + 96, kw)
+            vec_rows4q8t_in(pb)
+            if a2 and kind == 1 and load64(pb + 80) != 0
+                # A byte of -128: `vpsignb` cannot negate it.
+                return false
+        t += n
+    store64(blk + 24, nb)
+    store64(blk + 40, acc)
+    store64(blk + 56, rb)
+    mut r := 0
+    while r < rows
+        # The last one to three rows by one more pass over the last four: the rows it computes again get the same bits.
+        r0 := r.min(rows - 4)
+        store64(blk, wa + r0 * rb)
+        t = 0
+        while t < k
+            n := rows_q8t_group(k - t)
+            store64(blk + 8, xs + 32 * nb * t)
+            store64(blk + 32, ps + 12 * nb * t)
+            rows_q8t_call(kind, n, a2, blk)
+            for j in 0..n
+                for i in 0..4
+                    storef(y + 8 * ((r0 + i) * k + t + j), loadf32(acc + 16 * j + 4 * i))
+            t += n
+        r += 4
+    true
+
+## The tokens of the next kernel call when `left` (2 or more) are left: 2 to 4, never leaving one.
+fn rows_q8t_group(left int) int
+    if left == 5 then 3 else left.min(4)
+
+fn rows_q8t_call(kind int, n int, a2 bool, blk int)
+    if kind == 1
+        if n == 2
+            if a2
+                vec_rows4q8t_2sa(blk)
+            else
+                vec_rows4q8t_2s(blk)
+        elif n == 3
+            if a2
+                vec_rows4q8t_3sa(blk)
+            else
+                vec_rows4q8t_3s(blk)
+        elif a2
+            vec_rows4q8t_4sa(blk)
+        else
+            vec_rows4q8t_4s(blk)
+    elif n == 2
+        if a2
+            vec_rows4q8t_q4_2sa(blk)
+        else
+            vec_rows4q8t_q4_2s(blk)
+    elif n == 3
+        if a2
+            vec_rows4q8t_q4_3sa(blk)
+        else
+            vec_rows4q8t_q4_3s(blk)
+    elif a2
+        vec_rows4q8t_q4_4sa(blk)
+    else
+        vec_rows4q8t_q4_4s(blk)
+
+## The kernels (assembled on x86-64; these bodies are their definitions). `vec_rows4q8t_in(blk)`: token lane `blk[0]`
+## (`blk[8]` bytes between its groups of four) of `blk[16]` blocks: block `b`'s 32 bytes to `blk[24] + blk[32] * b`, and at
+## `blk[64] + blk[72] * b` its `sx` (doubles at `blk[40]`, `blk[48]` bytes apart) as a single, `blk[88]` bytes on its `cx`
+## (`blk[56]`), and as far again `K * sum(x)` in 32 bits, `K` in every word of `blk[96]`. `blk[80]`: not 0 when a byte is
+## -128.
+fn vec_rows4q8t_in(blk int)
+    src := load64(blk)
+    st := load64(blk + 8)
+    d := load64(blk + 88)
+    mut low := 0
+    for b in 0..load64(blk + 16)
+        to := load64(blk + 24) + load64(blk + 32) * b
+        mut s := 0
+        for i in 0..32
+            v := load8(src + st * (8 * b + i / 4) + i % 4)
+            store8(to + i, v)
+            if v == 128
+                low = 1
+            s += if v >= 128 then v - 256 else v
+        p := load64(blk + 64) + load64(blk + 72) * b
+        storef32(p, loadf(load64(blk + 40) + load64(blk + 48) * b))
+        storef32(p + d, loadf(load64(blk + 56) + load64(blk + 48) * b))
+        w := s * load64(blk + 96).bit_and(65535)
+        for i in 0..4
+            store8(p + 2 * d + i, w.shr(8 * i).bit_and(255))
+    store64(blk + 80, low)
+
+## `rows_qs_def` for the four rows of `kind` from `blk[0]` (`blk[56]` bytes a row, `blk[24]` blocks) and `n` tokens as
+## `vec_rows4q8t_in` lays them out (`blk[8]`, `blk[32]`): row `r` of token `t` a single at `blk[40] + 16 * t + 4 * r`.
+fn rows4q8t_def(kind int, n int, blk int)
+    nb := load64(blk + 24)
+    for t in 0..n
+        for r in 0..4
+            rp := load64(blk) + load64(blk + 56) * r
+            mut acc := 0.0
+            for b in 0..nb
+                x := load64(blk + 8) + 32 * (n * b + t)
+                p := load64(blk + 32) + 4 * (3 * n * b + t)
+                mut v := 0
+                for i in 0..32
+                    xi := load8(x + i)
+                    v += rows_qs_w(kind, rp, b, i) * (if xi >= 128 then xi - 256 else xi)
+                d := f32_round(rows_q_scale(kind, rp, b, bq_stride(kind)))
+                acc = fma32(d, fma32(loadf32(p), v.to_float(), loadf32(p + 4 * n)), acc)
+            storef32(load64(blk + 40) + 16 * t + 4 * r, acc)
+
+fn vec_rows4q8t_2s(blk int)
+    rows4q8t_def(1, 2, blk)
+
+fn vec_rows4q8t_3s(blk int)
+    rows4q8t_def(1, 3, blk)
+
+fn vec_rows4q8t_4s(blk int)
+    rows4q8t_def(1, 4, blk)
+
+fn vec_rows4q8t_q4_2s(blk int)
+    rows4q8t_def(0, 2, blk)
+
+fn vec_rows4q8t_q4_3s(blk int)
+    rows4q8t_def(0, 3, blk)
+
+fn vec_rows4q8t_q4_4s(blk int)
+    rows4q8t_def(0, 4, blk)
+
+## The AVX2 forms (x86-64 without AVX-VNNI, `rows4_a2`): the same integers.
+fn vec_rows4q8t_2sa(blk int)
+    vec_rows4q8t_2s(blk)
+
+fn vec_rows4q8t_3sa(blk int)
+    vec_rows4q8t_3s(blk)
+
+fn vec_rows4q8t_4sa(blk int)
+    vec_rows4q8t_4s(blk)
+
+fn vec_rows4q8t_q4_2sa(blk int)
+    vec_rows4q8t_q4_2s(blk)
+
+fn vec_rows4q8t_q4_3sa(blk int)
+    vec_rows4q8t_q4_3s(blk)
+
+fn vec_rows4q8t_q4_4sa(blk int)
+    vec_rows4q8t_q4_4s(blk)
