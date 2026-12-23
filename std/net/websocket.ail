@@ -599,7 +599,9 @@ fn WebSocket.unpack(mut self, data bytes) bytes ! WsError
 pub fn WebSocket.recv(mut self) Message ! WsError
     if not self.open
         return fail(WsKind.Closed, "websocket is closed")
-    mut acc := b""
+    # A list, which grows in place: joining `bytes` would copy the whole message for each
+    # fragment, and a peer chooses how many there are.
+    mut acc := List[u8]()
     mut kind := Kind.Text
     mut partial := false
     mut packed := false
@@ -654,15 +656,16 @@ pub fn WebSocket.recv(mut self) Message ! WsError
             kind = if f.op == 1 then Kind.Text else Kind.Binary
             partial = true
             packed = f.rsv1
-        acc = acc + f.data
+        acc.push_bytes(f.data)
         if acc.len() > self.max_size
             return self.violation(1009, WsKind.TooBig, "message is over the limit")
         if f.fin
+            mut data := bytes.from_list(acc)
             if packed
-                acc = self.unpack(acc)?
-            if kind == Kind.Text and acc.to_str() == none
+                data = self.unpack(data)?
+            if kind == Kind.Text and data.to_str() == none
                 return self.violation(1007, WsKind.BadText, "text message is not valid UTF-8")
-            return Message(kind: kind, data: acc, code: 0, reason: "")
+            return Message(kind: kind, data: data, code: 0, reason: "")
     fail(WsKind.Protocol, "unreachable")
 
 ## std.net.39: starts the closing handshake with `code` (1000 is normal;
