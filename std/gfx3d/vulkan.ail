@@ -344,16 +344,14 @@ struct Shade
     bent List[int]
 
 ## What ambient occlusion needs (std.gfx3d.45), made for the first frame that
-## asks for it. The frame is then drawn in five render passes: the solid items
-## (`first`), the depth at each pixel's middle (`depths`), each pixel's share
-## of light from it (`shares`), the frame times the shares (`mix`), and all the
-## rest (`rest`).
+## asks for it. Between the solid items and the rest of the frame it takes
+## three render passes: the depth at each pixel's middle (`depths`), each
+## pixel's share of light from it (`shares`), and the frame times the shares
+## (`mix`).
 struct Creases
-    first int
     depths int
     shares int
     mix int
-    rest int
     depth_pipeline int
     pipeline int
     mix_pipeline int
@@ -367,6 +365,36 @@ struct Creases
     frames List[int]
     pool int
     sets List[int]
+
+## What bloom needs (std.gfx3d.46), made for the first frame that asks for it.
+## After everything but the overlay it takes four render passes: what is
+## bright, into a small picture (`small`), that blurred along x and along y
+## (`small` again, between two pictures), and the frame plus the result (`add`).
+struct Glow
+    small int
+    add int
+    bright_pipeline int
+    blur_pipeline int
+    add_pipeline int
+    ## For one frame size: the two small pictures, each an image, its memory
+    ## and its view, the framebuffers of both and of `add`, and the pool of the
+    ## three sets that read the frame's color and the two pictures.
+    w int
+    h int
+    pictures List[int]
+    frames List[int]
+    pool int
+    sets List[int]
+
+## A frame drawn in parts (std.gfx3d.45, .46): the render pass of the solid
+## items, of what follows ambient occlusion (0 without it) and of what follows
+## bloom (0 without it), each compatible with the frame's one pass.
+struct Post
+    creases Creases?
+    glow Glow?
+    first int
+    middle int
+    last int
 
 ## The device and what does not depend on the frame size.
 pub struct Vulkan
@@ -432,6 +460,9 @@ pub struct Vulkan
     ## same two for meshes that bend.
     painted List[List[int]] = []
     creases Creases? = none
+    glow Glow? = none
+    ## The render passes of frames in parts: what `part` keys them by, then the pass.
+    parts List[int] = []
 
 # ---- Records: zeroed memory for the structures the loader reads ----
 
@@ -1424,6 +1455,7 @@ fn Vulkan.image(
 
 fn Vulkan.drop_target(mut self)
     self.drop_creases()
+    self.drop_glow()
     t := self.target else return
     unsafe
         vkDestroyFramebuffer(self.device, t.framebuffer, 0)
@@ -1444,7 +1476,8 @@ fn Vulkan.sized(mut self, w int, h int) Target ! VulkanError
             return t
     self.drop_target()
     # Usage: transfer source 1, color attachment 0x10, depth attachment 0x20.
-    c, cm, cv := self.image(w, h, 37, 4, 0x10, 1)?
+    # Sampled 4 too: bloom reads the color (std.gfx3d.46).
+    c, cm, cv := self.image(w, h, 37, 4, 0x14, 1)?
     r, rm, rv := self.image(w, h, 37, 1, 0x11, 1)?
     # Sampled 4 too: ambient occlusion reads the depth (std.gfx3d.45).
     d, dm, dv := self.image(w, h, 126, 4, 0x24, 2)?
@@ -2274,7 +2307,7 @@ fn Vulkan.record(
     plan gfx3d.Plan,
     target Target,
     over bool,
-    creases Creases? = none,
+    post Post? = none,
 )
     w := target.w
     h := target.h
@@ -2328,10 +2361,11 @@ fn Vulkan.record(
     cb := self.command
     mut current := solid
     # The shares of light still to apply, after the solid items (std.gfx3d.45).
+    creases := if parts := post then parts.creases else none
     mut owed := if _ := creases then scene.occlusion_block(w, h) else none
-    if made := creases
-        if _ := owed
-            i64_at(pass_info, 16, made.first)
+    middle := if parts := post then parts.middle else 0
+    if parts := post
+        i64_at(pass_info, 16, parts.first)
     unsafe
         vkCmdBeginRenderPass(cb, pass_info, 0)
         vkCmdBindPipeline(cb, 0, solid)
@@ -2349,7 +2383,7 @@ fn Vulkan.record(
                     blending = true
                     if made := creases
                         if block := owed
-                            self.record_creases(made, block, pass_info)
+                            self.record_creases(made, block, pass_info, middle)
                             owed = none
                             # The passes between bound their own of all these.
                             current = 0
@@ -2434,7 +2468,7 @@ fn Vulkan.record(
             indices += mesh.count * run.count
         if made := creases
             if block := owed
-                self.record_creases(made, block, pass_info)
+                self.record_creases(made, block, pass_info, middle)
                 vkCmdSetViewport(cb, 0, 1, viewport)
                 vkCmdSetScissor(cb, 0, 1, scissor)
         if not blending
@@ -2464,6 +2498,10 @@ fn Vulkan.record(
                 draws += 1
                 indices += 6 * group.count
             release(placed)
+        if parts := post
+            if made := parts.glow
+                if block := scene.bloom_block(w, h)
+                    self.record_glow(made, block, pass_info, parts.last, viewport, scissor)
         self.stamp(3)
         if over
             self.record_overlay(w)
@@ -2533,10 +2571,7 @@ pub fn Vulkan.draw(
     u32_at(barrier, 16, 0x1000)
     u32_at(barrier, 20, 0x2000)
     cb := self.command
-    creases := if scene.occlusion_block(
-        target.w,
-        target.h,
-    ) != none then self.creased(target)? else none
+    post := self.post(scene, target)?
     self.begin()?
     self.first_stamp()
     lm := self.light_of(meshes, scene)
@@ -2547,7 +2582,7 @@ pub fn Vulkan.draw(
     if scene.light.shadows
         self.record_map(squares, plan, scene)?
     self.stamp(1)
-    self.record(scene, lm, plan, target, false, creases: creases)
+    self.record(scene, lm, plan, target, false, post: post)
     unsafe
         vkCmdCopyImageToBuffer(cb, target.images[1], 6, target.readback.buffer, 1, region)
         # Stages: transfer 0x1000, host 0x4000.
@@ -2569,22 +2604,45 @@ pub fn Vulkan.draw(
 
 # ---- Ambient occlusion (std.gfx3d.45) ----
 
-## The frame's render pass in two parts, each compatible with `make_render_pass`
-## so that every pipeline draws in both. The first keeps the color and leaves the
-## depth to be read (layout 4); the second takes both up again and resolves.
-fn make_part_pass(device int, first bool) int ! VulkanError
+## One part of the frame's render pass, compatible with `make_render_pass` so
+## that every pipeline draws in it. The color and the depth are cleared (`from`
+## below 0; the depth is not needed at all at -2) or taken up in the layout
+## they were left in. The color is left in layout `color_after` (2 to draw on,
+## 5 to be read), the depth kept to be read (layout 4) with `keep_depth`, and
+## the last part resolves.
+fn make_part_pass(
+    device int,
+    color_from int,
+    depth_from int,
+    color_after int,
+    keep_depth bool,
+    resolve bool,
+) int ! VulkanError
     attachments := rec(3 * 36)
-    if first
-        attachment(attachments, 0, 37, 4, 1, 0, 2)
-        attachment(attachments, 1, 37, 1, 2, 1, 2)
-        attachment(attachments, 2, 126, 4, 1, 0, 4)
-    else
-        # LOAD is 0. Offset 28 of an attachment is the layout it comes in.
-        attachment(attachments, 0, 37, 4, 0, 1, 2)
-        u32_at(attachments, 28, 2)
-        attachment(attachments, 1, 37, 1, 2, 0, 6)
-        attachment(attachments, 2, 126, 4, 0, 1, 3)
-        u32_at(attachments, 2 * 36 + 28, 4)
+    # Load: LOAD 0, CLEAR 1, DONT_CARE 2. Store: STORE 0, DONT_CARE 1. Offset 28
+    # of an attachment is the layout it comes in.
+    attachment(
+        attachments,
+        0,
+        37,
+        4,
+        if color_from < 0 then 1 else 0,
+        if resolve then 1 else 0,
+        color_after,
+    )
+    u32_at(attachments, 28, color_from.max(0))
+    attachment(attachments, 1, 37, 1, 2, if resolve then 0 else 1, if resolve then 6 else 2)
+    depth_load := if depth_from == -1 then 1 elif depth_from < 0 then 2 else 0
+    attachment(
+        attachments,
+        2,
+        126,
+        4,
+        depth_load,
+        if keep_depth then 0 else 1,
+        if keep_depth then 4 else 3,
+    )
+    u32_at(attachments, 2 * 36 + 28, depth_from.max(0))
     color_ref := rec(8)
     u32_at(color_ref, 4, 2)
     resolve_ref := rec(8)
@@ -2628,13 +2686,13 @@ fn part_deps() int
     u32_at(deps, 48, 0xFA0)
     deps
 
-## A render pass of one color image: the shares (R8 is 9, left to be read,
-## layout 5) or the frame's own color taken up again (`load`, layout 2).
-fn make_flat_pass(device int, format int, samples int, load bool) int ! VulkanError
+## A render pass of one color image, written anew (`from` below 0) or taken up
+## in the layout `from`, and left in the layout `after`: 5 to be read, 2 to be
+## drawn on.
+fn make_flat_pass(device int, format int, samples int, from int, after int) int ! VulkanError
     attachments := rec(36)
-    attachment(attachments, 0, format, samples, if load then 0 else 2, 0, if load then 2 else 5)
-    if load
-        u32_at(attachments, 28, 2)
+    attachment(attachments, 0, format, samples, if from < 0 then 2 else 0, 0, after)
+    u32_at(attachments, 28, from.max(0))
     color_ref := rec(8)
     u32_at(color_ref, 4, 2)
     subpass := rec(72)
@@ -2652,15 +2710,16 @@ fn make_flat_pass(device int, format int, samples int, load bool) int ! VulkanEr
         check(vkCreateRenderPass(device, a, 0, cell), "vkCreateRenderPass")?
     take(cell)
 
-## A pipeline that runs `words` once for each pixel of the picture. `multiply`
-## makes what it writes a factor of the color already there.
+## A pipeline that runs `words` once for each pixel of the picture. What it
+## writes replaces the color already there (`blend_mode` 0), is a factor of it
+## (1) or is added to it (2).
 fn make_flat_pipeline(
     device int,
     layout int,
     render_pass int,
     words List[int],
     samples int,
-    multiply bool,
+    blend_mode int,
 ) int ! VulkanError
     vs := shader(device, spirv.overlay_vertex_words())?
     fs_module := shader(device, words)?
@@ -2686,11 +2745,12 @@ fn make_flat_pipeline(
     u32_at(sampling, 20, samples)
     depth := info(25, 104)
     blend_attachment := rec(32)
-    if multiply
-        # Color: source times the destination (DST_COLOR is 4) plus nothing.
-        # Alpha: the destination's own (ONE is 1).
+    if blend_mode > 0
+        # Color: source times the destination (DST_COLOR is 4) plus nothing, or
+        # the source plus the destination (ONE is 1). Alpha: the destination's own.
         u32_at(blend_attachment, 0, 1)
-        u32_at(blend_attachment, 4, 4)
+        u32_at(blend_attachment, 4, if blend_mode == 1 then 4 else 1)
+        u32_at(blend_attachment, 8, if blend_mode == 1 then 0 else 1)
         u32_at(blend_attachment, 20, 1)
     u32_at(blend_attachment, 28, 15)
     blend := info(26, 56)
@@ -2777,11 +2837,9 @@ fn Vulkan.drop_creases(mut self)
 ## What ambient occlusion needs for `target`, made anew when its size changes.
 fn Vulkan.creased(mut self, target Target) Creases ! VulkanError
     mut made := Creases(
-        first: 0,
         depths: 0,
         shares: 0,
         mix: 0,
-        rest: 0,
         depth_pipeline: 0,
         pipeline: 0,
         mix_pipeline: 0,
@@ -2797,27 +2855,25 @@ fn Vulkan.creased(mut self, target Target) Creases ! VulkanError
             return held
         made = held
     else
-        made.first = make_part_pass(self.device, true)?
-        made.rest = make_part_pass(self.device, false)?
         # R32 float is 100, R8 9.
-        made.depths = make_flat_pass(self.device, 100, 1, false)?
-        made.shares = make_flat_pass(self.device, 9, 1, false)?
+        made.depths = make_flat_pass(self.device, 100, 1, -1, 5)?
+        made.shares = make_flat_pass(self.device, 9, 1, -1, 5)?
         made.depth_pipeline = make_flat_pipeline(
             self.device,
             self.layout,
             made.depths,
             spirv.occlusion_depth_fragment_words(),
             1,
-            false,
+            0,
         )?
-        made.mix = make_flat_pass(self.device, 37, 4, true)?
+        made.mix = make_flat_pass(self.device, 37, 4, 2, 2)?
         made.pipeline = make_flat_pipeline(
             self.device,
             self.layout,
             made.shares,
             spirv.occlusion_fragment_words(),
             1,
-            false,
+            0,
         )?
         made.mix_pipeline = make_flat_pipeline(
             self.device,
@@ -2825,7 +2881,7 @@ fn Vulkan.creased(mut self, target Target) Creases ! VulkanError
             made.mix,
             spirv.occlusion_blend_fragment_words(),
             4,
-            true,
+            1,
         )?
     self.creases = made
     self.drop_creases()
@@ -2894,9 +2950,9 @@ fn Vulkan.creased(mut self, target Target) Creases ! VulkanError
     made
 
 ## Ends the pass of the solid items, darkens the creases of what it drew
-## (std.gfx3d.45) and opens the pass of the rest. `pass_info` is the frame's
-## own, with `rest` as its pass from here on.
-fn Vulkan.record_creases(self, made Creases, block List[float], pass_info int)
+## (std.gfx3d.45) and opens `next`, the pass of what follows. `pass_info` is
+## the frame's own, with `next` as its pass from here on.
+fn Vulkan.record_creases(self, made Creases, block List[float], pass_info int, next int)
     cb := self.command
     push := rec(128)
     for i, v in block.enumerate()
@@ -2923,10 +2979,249 @@ fn Vulkan.record_creases(self, made Creases, block List[float], pass_info int)
             vkCmdPushConstants(cb, self.layout, 0x11, 0, 128, push)
             vkCmdDraw(cb, 3, 1, 0, 0)
             vkCmdEndRenderPass(cb)
-        i64_at(pass_info, 16, made.rest)
+        i64_at(pass_info, 16, next)
         vkCmdBeginRenderPass(cb, pass_info, 0)
     for r in [push, flat, sets]
         release(r)
+
+# ---- Bloom (std.gfx3d.46) ----
+
+## Lets go of what bloom made for the frame's size.
+fn Vulkan.drop_glow(mut self)
+    mut made := self.glow else return
+    if made.w == 0
+        return
+    unsafe
+        for frame in made.frames
+            vkDestroyFramebuffer(self.device, frame, 0)
+        # The sets go with their pool.
+        vkDestroyDescriptorPool(self.device, made.pool, 0)
+        for at in [0, 3]
+            vkDestroyImageView(self.device, made.pictures[at + 2], 0)
+            vkDestroyImage(self.device, made.pictures[at], 0)
+            vkFreeMemory(self.device, made.pictures[at + 1], 0)
+    made.w = 0
+    made.h = 0
+    self.glow = made
+
+## Three sets of one combined image and sampler each, over `views` read in
+## layout 5, and their pool. All are fetched texel by texel, so the sampler
+## does not matter.
+fn Vulkan.reading_sets(self, views List[int])(int, List[int]) ! VulkanError
+    pool_size := rec(8)
+    u32_at(pool_size, 0, 1)
+    u32_at(pool_size, 4, 3)
+    pool_info := info(33, 40)
+    u32_at(pool_info, 20, 3)
+    u32_at(pool_info, 24, 1)
+    i64_at(pool_info, 32, pool_size)
+    pool_cell := rec(8)
+    unsafe
+        check(
+            vkCreateDescriptorPool(self.device, pool_info, 0, pool_cell),
+            "vkCreateDescriptorPool",
+        )?
+    pool := take(pool_cell)
+    layouts := rec(24)
+    for i in 0..3
+        i64_at(layouts, i * 8, self.texture_layout)
+    alloc := info(34, 40)
+    i64_at(alloc, 16, pool)
+    u32_at(alloc, 24, 3)
+    i64_at(alloc, 32, layouts)
+    sets := rec(24)
+    unsafe
+        check(vkAllocateDescriptorSets(self.device, alloc, sets), "vkAllocateDescriptorSets")?
+    out := [read_i64(sets, 0), read_i64(sets, 8), read_i64(sets, 16)]
+    for i, seen in views.enumerate()
+        image_info := rec(24)
+        i64_at(image_info, 0, self.samplers[0])
+        i64_at(image_info, 8, seen)
+        u32_at(image_info, 16, 5)
+        write := info(35, 64)
+        i64_at(write, 16, out[i])
+        u32_at(write, 32, 1)
+        u32_at(write, 36, 1)
+        i64_at(write, 40, image_info)
+        unsafe
+            vkUpdateDescriptorSets(self.device, 1, write, 0, 0)
+        release(image_info)
+        release(write)
+    for r in [pool_size, pool_info, layouts, alloc, sets]
+        release(r)
+    (pool, out)
+
+## What bloom needs for `target`, made anew when its size changes.
+fn Vulkan.glowing(mut self, target Target) Glow ! VulkanError
+    mut made := Glow(
+        small: 0,
+        add: 0,
+        bright_pipeline: 0,
+        blur_pipeline: 0,
+        add_pipeline: 0,
+        w: 0,
+        h: 0,
+        pictures: [],
+        frames: [],
+        pool: 0,
+        sets: [],
+    )
+    if held := self.glow
+        if held.w == target.w and held.h == target.h
+            return held
+        made = held
+    else
+        # RGBA16 float is 97: a faint glow keeps its steps. The frame's color
+        # is read by the first pass (layout 5) and drawn on by the last.
+        made.small = make_flat_pass(self.device, 97, 1, -1, 5)?
+        made.add = make_flat_pass(self.device, 37, 4, 5, 2)?
+        made.bright_pipeline = make_flat_pipeline(
+            self.device,
+            self.layout,
+            made.small,
+            spirv.bloom_bright_fragment_words(),
+            1,
+            0,
+        )?
+        made.blur_pipeline = make_flat_pipeline(
+            self.device,
+            self.layout,
+            made.small,
+            spirv.bloom_blur_fragment_words(),
+            1,
+            0,
+        )?
+        made.add_pipeline = make_flat_pipeline(
+            self.device,
+            self.layout,
+            made.add,
+            spirv.bloom_add_fragment_words(),
+            4,
+            2,
+        )?
+    self.glow = made
+    self.drop_glow()
+    w := target.w
+    h := target.h
+    qw := (w + gfx3d.BLOOM_SHRINK - 1) / gfx3d.BLOOM_SHRINK
+    qh := (h + gfx3d.BLOOM_SHRINK - 1) / gfx3d.BLOOM_SHRINK
+    # Usage: sampled 4, color attachment 0x10.
+    one, one_memory, one_view := self.image(qw, qh, 97, 1, 0x14, 1)?
+    two, two_memory, two_view := self.image(qw, qh, 97, 1, 0x14, 1)?
+    made.pictures = [one, one_memory, one_view, two, two_memory, two_view]
+    made.frames = [
+        self.flat_frame(made.small, one_view, qw, qh)?,
+        self.flat_frame(made.small, two_view, qw, qh)?,
+        self.flat_frame(made.add, target.views[0], w, h)?,
+    ]
+    pool, sets := self.reading_sets([target.views[0], one_view, two_view])?
+    made.pool = pool
+    made.sets = sets
+    made.w = w
+    made.h = h
+    self.glow = made
+    made
+
+## Ends the pass of everything but the overlay, adds the glow of what is
+## bright (std.gfx3d.46) and opens `next`, the pass of the overlay. `viewport`
+## and `scissor` are the frame's, and are the frame's again afterwards.
+fn Vulkan.record_glow(
+    self,
+    made Glow,
+    block List[float],
+    pass_info int,
+    next int,
+    viewport int,
+    scissor int,
+)
+    cb := self.command
+    push := rec(128)
+    for i, v in block.enumerate()
+        f32_at(push, i * 4, v)
+    qw := block[4].to_int()
+    qh := block[5].to_int()
+    flat := info(43, 64)
+    small_view := rec(24)
+    f32_at(small_view, 8, block[4])
+    f32_at(small_view, 12, block[5])
+    f32_at(small_view, 20, 1.0)
+    small_cut := rec(16)
+    u32_at(small_cut, 8, qw)
+    u32_at(small_cut, 12, qh)
+    sets := rec(8)
+    unsafe
+        vkCmdEndRenderPass(cb)
+        vkCmdSetViewport(cb, 0, 1, small_view)
+        vkCmdSetScissor(cb, 0, 1, small_cut)
+        # What is bright into the first picture, blurred along x into the
+        # second and along y back into the first, then added to the frame.
+        for i, pipeline, frame, set in [
+            (0, made.bright_pipeline, 0, 0),
+            (1, made.blur_pipeline, 1, 1),
+            (2, made.blur_pipeline, 0, 2),
+            (3, made.add_pipeline, 2, 1),
+        ]
+            f32_at(push, 24, if i == 1 then 1.0 else 0.0)
+            f32_at(push, 28, if i == 2 then 1.0 else 0.0)
+            if i == 3
+                vkCmdSetViewport(cb, 0, 1, viewport)
+                vkCmdSetScissor(cb, 0, 1, scissor)
+            i64_at(flat, 16, if i == 3 then made.add else made.small)
+            i64_at(flat, 24, made.frames[frame])
+            u32_at(flat, 40, if i == 3 then made.w else qw)
+            u32_at(flat, 44, if i == 3 then made.h else qh)
+            i64_at(sets, 0, made.sets[set])
+            vkCmdBeginRenderPass(cb, flat, 0)
+            vkCmdBindPipeline(cb, 0, pipeline)
+            vkCmdBindDescriptorSets(cb, 0, self.layout, 0, 1, sets, 0, 0)
+            vkCmdPushConstants(cb, self.layout, 0x11, 0, 128, push)
+            vkCmdDraw(cb, 3, 1, 0, 0)
+            vkCmdEndRenderPass(cb)
+        i64_at(pass_info, 16, next)
+        vkCmdBeginRenderPass(cb, pass_info, 0)
+    for r in [push, flat, small_view, small_cut, sets]
+        release(r)
+
+# ---- A frame in parts (std.gfx3d.45, .46) ----
+
+## The part of the frame's render pass that `make_part_pass` makes of these,
+## made once.
+fn Vulkan.part(
+    mut self,
+    color_from int,
+    depth_from int,
+    color_after int,
+    keep_depth bool,
+    resolve bool,
+) int ! VulkanError
+    key := (color_from + 1) * 1000
+        + (depth_from + 2) * 100
+        + color_after * 10
+        + (if keep_depth then 2 else 0)
+        + (if resolve then 1 else 0)
+    for i in 0..self.parts.len() / 2
+        if self.parts[i * 2] == key
+            return self.parts[i * 2 + 1]
+    made := make_part_pass(self.device, color_from, depth_from, color_after, keep_depth, resolve)?
+    self.parts.push(key)
+    self.parts.push(made)
+    made
+
+## What `scene` needs to be drawn in parts into `target`, or `none` when one
+## render pass draws it all.
+fn Vulkan.post(mut self, scene gfx3d.Scene, target Target) Post? ! VulkanError
+    shaded := scene.occlusion_block(target.w, target.h) != none
+    lit := scene.bloom_block(target.w, target.h) != none
+    if not shaded and not lit
+        return none
+    # The solid items' depth is kept for ambient occlusion to read; the color
+    # before bloom is left to be read.
+    first := self.part(-1, -1, if shaded then 2 else 5, shaded, false)?
+    middle := if shaded then self.part(2, 4, if lit then 5 else 2, false, not lit)? else 0
+    last := if lit then self.part(2, -2, 2, false, true)? else 0
+    creases := if shaded then self.creased(target)? else none
+    glow := if lit then self.glowing(target)? else none
+    Post(creases: creases, glow: glow, first: first, middle: middle, last: last)
 
 # ---- Windows: frames presented by a swapchain, with no copy to the CPU ----
 
@@ -3457,10 +3752,7 @@ pub fn Vulkan.present(
     u32_at(blit, 68, win.pw)
     u32_at(blit, 72, win.ph)
     u32_at(blit, 76, 1)
-    creases := if scene.occlusion_block(
-        target.w,
-        target.h,
-    ) != none then self.creased(target)? else none
+    post := self.post(scene, target)?
     self.begin()?
     self.first_stamp()
     lm := self.light_of(meshes, scene)
@@ -3471,7 +3763,7 @@ pub fn Vulkan.present(
     if scene.light.shadows
         self.record_map(squares, plan, scene)?
     self.stamp(1)
-    self.record(scene, lm, plan, target, true, creases: creases)
+    self.record(scene, lm, plan, target, true, post: post)
     # Layouts: undefined 0, transfer destination 7, present 1000001002.
     self.transition(image, 0, 7, 0, 0x1000, 0x1000, 0x1000)
     unsafe

@@ -347,6 +347,19 @@ before. `scene.occlusion_block(w, h)` is the 32 floats a renderer works from.
 The renderers agree closely but not to the bit: a GPU takes the depth at a
 pixel's middle from its four samples. *(ADR 1713)*
 
+**std.gfx3d.46** — `Scene.bloom`, a `Bloom(threshold:, strength:, radius:)`,
+adds a glow around what is bright, after everything the scene draws and before
+a window's overlay. A pixel whose brightest channel `m` is above `threshold`
+gives its color times `(m - threshold) / (1 - threshold) / m`. That is averaged
+over 8 by 8 pixels into a small picture, blurred with a bell curve `radius`
+times the picture's height wide (held to between 4 and 48 pixels), stretched
+back smoothly and added `strength` times. The defaults are 0.8, 0.5 and 0.03.
+With no `bloom` (the default), a `strength` or `radius` of 0 or below, or a
+`threshold` of 1 or more, the frame is drawn as before.
+`scene.bloom_block(w, h)` is the 32 floats a renderer works from. The colors
+are the frame's own, after tone mapping (std.gfx3d.39), so nothing is brighter
+than white. The renderers agree closely but not to the bit. *(ADR 1714)*
+
 **std.gfx3d.29** — `renderer.timings()` is what the last frame drawn or
 presented cost, or `none` before the first: `gpu_ms`, the passes `shadows_ms`,
 `opaque_ms` and `see_through_ms`, `copy_ms` (getting the picture to the window
@@ -845,4 +858,17 @@ fn main()
     scene.occlusion = gfx3d.Occlusion(radius: 0.8, strength: 1.5)
     if block := scene.occlusion_block(640, 360)
         print("{block.len()} {block[16]} {block[17]} {block[18]} {block[19]}")
+```
+
+```ail rules=std.gfx3d.46
+use std.gfx3d
+
+fn main()
+    lamp := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 2.0, 0.0), color: 0xffffff)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 5.0), lamp.at, 60.0, 1.0)
+    mut scene := gfx3d.scene(cam, [lamp], 0x081018)
+    print(scene.bloom_block(1280, 720) == none)
+    scene.bloom = gfx3d.Bloom(threshold: 0.7, strength: 0.8)
+    if block := scene.bloom_block(1280, 720)
+        print("{block[0]} {block[1]} {block[4]} {block[5]}")
 ```
