@@ -469,6 +469,10 @@ pub struct Vulkan
     sky_view int = 0
     ## The view at binding 6: what the sky shows (std.gfx3d.57).
     back_view int = 0
+    ## The picture of depths at binding 7, which a veil reads (std.gfx3d.68),
+    ## and the pipelines of veils: plain, then for a mesh that bends.
+    deep_view int = 0
+    veil_pipes List[int] = []
     texture_layout int
     ## One descriptor set per texture uploaded, after the plain white one that
     ## untextured items use.
@@ -869,6 +873,8 @@ enum Kind
     Clear
     Map
     CutMap
+    ## A veil (std.gfx3d.68): both sides, blended by the alpha it writes.
+    Veil
 
 fn make_pipeline(
     device int,
@@ -884,6 +890,7 @@ fn make_pipeline(
     extras int = 0,
 ) int ! VulkanError
     clear := kind == Kind.Clear
+    veil := kind == Kind.Veil
     depth_only := kind == Kind.Map or kind == Kind.CutMap
     # A solid item's fragment shader says how much of a cut-out's edge pixel is
     # inside (std.gfx3d.47).
@@ -898,6 +905,7 @@ fn make_pipeline(
             code: paint,
             covered: covered,
             extras: extras,
+            veiled: veil,
         )
     elif glows
         fs_words = spirv.glow_fragment_words()
@@ -981,7 +989,7 @@ fn make_pipeline(
     u32_at(samples, 40, if covered then 1 else 0)
     depth := info(25, 104)
     u32_at(depth, 20, 1)
-    u32_at(depth, 24, if clear then 0 else 1)
+    u32_at(depth, 24, if clear or veil then 0 else 1)
     # VK_COMPARE_OP_LESS is 1.
     u32_at(depth, 28, 1)
     blend_attachment := rec(32)
@@ -992,6 +1000,14 @@ fn make_pipeline(
         u32_at(blend_attachment, 4, 12)
         u32_at(blend_attachment, 8, 13)
         u32_at(blend_attachment, 16, 1)
+    if veil
+        # The color comes weighted by its alpha: one (1) of it over one minus
+        # its alpha (7) of what is behind, or with alpha 0 added to it; the
+        # frame's alpha stays.
+        u32_at(blend_attachment, 0, 1)
+        u32_at(blend_attachment, 4, 1)
+        u32_at(blend_attachment, 8, 7)
+        u32_at(blend_attachment, 20, 1)
     # With coverage the alpha written is not the frame's, which stays as cleared.
     u32_at(blend_attachment, 28, if covered then 7 else 15)
     blend := info(26, 56)
@@ -2122,7 +2138,12 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     # 4, the joint matrices, for the vertex stage (1). Binding 5 is the
     # surroundings, a sampled image (type 1), for the fragment stage.
     # Binding 6 is what the sky shows, the same kind (std.gfx3d.57).
-    bindings := rec(5 * 24)
+    # Binding 7 is the frame's depths, for veils (std.gfx3d.68).
+    bindings := rec(6 * 24)
+    u32_at(bindings, 120, 7)
+    u32_at(bindings, 124, 1)
+    u32_at(bindings, 128, 1)
+    u32_at(bindings, 132, 0x10)
     u32_at(bindings, 72, 5)
     u32_at(bindings, 76, 1)
     u32_at(bindings, 80, 1)
@@ -2144,7 +2165,7 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     u32_at(bindings, 56, 1)
     u32_at(bindings, 60, 1)
     set_info := info(32, 32)
-    u32_at(set_info, 20, 5)
+    u32_at(set_info, 20, 6)
     i64_at(set_info, 24, bindings)
     layout_cell := rec(8)
     unsafe
@@ -2157,7 +2178,7 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     u32_at(pool_size, 0, 7)
     u32_at(pool_size, 4, 3)
     u32_at(pool_size, 8, 1)
-    u32_at(pool_size, 12, 2)
+    u32_at(pool_size, 12, 3)
     pool_info := info(33, 40)
     u32_at(pool_info, 20, 1)
     u32_at(pool_info, 24, 2)
@@ -2289,8 +2310,8 @@ fn bent_pipelines(
 
 ## The frame block of lamps: the eye, the flags, 32 point lights and the fog's
 ## color and start, density and falloff, down to the three vectors of the
-## shafts of light.
-LAMP_BYTES := 1408
+## shafts of light and the eight of the veils.
+LAMP_BYTES := 1536
 
 ## What shadows and lamps share.
 fn Vulkan.shading(mut self) Shade ! VulkanError
@@ -2301,6 +2322,20 @@ fn Vulkan.shading(mut self) Shade ! VulkanError
     # With the lamps' first pipelines, those with every effect, so that no
     # later frame waits for them (see `LitSet`).
     _ := self.build_lit(self.lit_set(LIT_FULL), 1000000)?
+    for bends in [false, true]
+        self.veil_pipes.push(
+            make_pipeline(
+                self.device,
+                made.layout,
+                self.render_pass,
+                Kind.Veil,
+                true,
+                lit: true,
+                bends: bends,
+                glows: self.glows,
+                extras: LIT_FULL,
+            )?,
+        )
     made
 
 ## Builds the pipelines of the shader with `code` (std.gfx3d.41).
@@ -2453,6 +2488,29 @@ fn Vulkan.set_lamps(
     # Shafts of light (std.gfx3d.62), for their own shader.
     for i, v in gfx3d.shaft_block(scene, lm).enumerate()
         f32_at(at, 1328 + i * 4, v)
+    for i, v in scene.veil_block().enumerate()
+        f32_at(at, 1408 + i * 4, v)
+    # The frame's depths, which a veil reads; any picture without them.
+    mut deep := if self.held.len() > 0 then self.held[0][2] else 0
+    if kept := self.creases
+        if kept.w > 0
+            deep = kept.pictures[2]
+    if deep != self.deep_view and deep != 0
+        image_info := rec(24)
+        i64_at(image_info, 0, self.samplers[0])
+        i64_at(image_info, 8, deep)
+        u32_at(image_info, 16, 5)
+        write := info(35, 64)
+        i64_at(write, 16, made.set)
+        u32_at(write, 24, 7)
+        u32_at(write, 32, 1)
+        u32_at(write, 36, 1)
+        i64_at(write, 40, image_info)
+        unsafe
+            vkUpdateDescriptorSets(self.device, 1, write, 0, 0)
+        release(write)
+        release(image_info)
+        self.deep_view = deep
     if view != self.sky_view and view != 0
         image_info := rec(24)
         i64_at(image_info, 0, self.samplers[0])
@@ -2734,7 +2792,7 @@ fn Vulkan.record(
         for run in plan.main
             item := scene.items[run.item]
             mesh := self.loaded[item.mesh]
-            if item.alpha < 1.0
+            if item.clear()
                 if not blending
                     blending = true
                     if made := creases
@@ -2820,6 +2878,8 @@ fn Vulkan.record(
                     chosen = self.painted[at][which]
                     if self.lit_now >= 0
                         chosen = self.lit_sets[self.lit_now].pipes[5 + 4 * at + which]
+            if item.veil != none and self.veil_pipes.len() == 2
+                chosen = self.veil_pipes[(if run.bends then 1 else 0)]
             if chosen != current
                 current = chosen
                 vkCmdBindPipeline(cb, 0, current)
@@ -3235,6 +3295,7 @@ fn Vulkan.drop_creases(mut self)
     made.w = 0
     made.h = 0
     self.creases = made
+    self.deep_view = 0
 
 ## What ambient occlusion needs for `target`, made anew when its size changes.
 fn Vulkan.creased(mut self, target Target) Creases ! VulkanError
@@ -3792,9 +3853,12 @@ fn Vulkan.part(
 fn Vulkan.post(mut self, scene gfx3d.Scene, target Target) Post? ! VulkanError
     aired := scene.shaft_pass(target.w, target.h) != none
     hazy := scene.halo_pass(target.w, target.h) != none
-    # The shafts of light and the halos read the depths that ambient
-    # occlusion reads.
-    shaded := scene.occlusion_block(target.w, target.h) != none or aired or hazy
+    # The shafts of light, the halos and the veils that fade where they meet
+    # a surface read the depths that ambient occlusion reads.
+    shaded := scene.occlusion_block(
+        target.w,
+        target.h,
+    ) != none or aired or hazy or scene.veils_meet()
     lit := scene.bloom_block(target.w, target.h) != none
     if not shaded and not lit
         return none
