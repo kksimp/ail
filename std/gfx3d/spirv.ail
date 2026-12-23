@@ -713,6 +713,7 @@ fn mesh_fragment(
     facing := emit(mut m, 127, b.float_t, [along])
     mut lambert := emit(mut m, 12, b.float_t, [glsl, 40, facing, b.zero])
     mut through := b.zero
+    mut patches := b.zero
     # 1 for the item that draws the sky (std.gfx3d.56): mat.w under 0.
     mut backdrop := b.zero
     if lit
@@ -728,7 +729,22 @@ fn mesh_fragment(
             emit(mut m, 81, b.float_t, [mat, 2]),
             lamps.half,
         ])])
-        steps := emit(mut m, 111, b.float_t, [emit(mut m, 195, b.int_t, [whole, b.c4])])
+        # From 4096 up, `patches` in 255ths (std.gfx3d.66): the steps are
+        # `through` plus 256 times it. GLSL.std.450 Floor is 8.
+        both := emit(mut m, 111, b.float_t, [emit(mut m, 195, b.int_t, [whole, b.c4])])
+        upper := emit(mut m, 12, b.float_t, [glsl, 8, emit(
+            mut m,
+            133,
+            b.float_t,
+            [both, lamps.patchc[1]],
+        )])
+        patches = emit(mut m, 133, b.float_t, [upper, lamps.leaf])
+        steps := emit(mut m, 131, b.float_t, [both, emit(
+            mut m,
+            133,
+            b.float_t,
+            [upper, lamps.patchc[0]],
+        )])
         through = emit(mut m, 133, b.float_t, [steps, lamps.leaf])
         far_side := emit(mut m, 12, b.float_t, [glsl, 40, along, b.zero])
         lambert = emit(mut m, 129, b.float_t, [lambert, emit(
@@ -787,7 +803,33 @@ fn mesh_fragment(
     else
         emit(mut m, 87, b.v4, [emit(mut m, 61, sampled_t, [picture]), uv])
     plain := emit(mut m, 79, b.v3, [color, color, 0, 1, 2])
-    seen := emit(mut m, 79, b.v3, [texel, texel, 0, 1, 2])
+    mut seen := emit(mut m, 79, b.v3, [texel, texel, 0, 1, 2])
+    if lit and not layered and (extras & gfx3d.EXTRA_PATCHES) != 0
+        # gfx3d.patch_tint: the picture `PATCH_SPAN` times larger over its
+        # smallest copy (OpImageSampleExplicitLod 88 with a level past the
+        # last), by the item's `patches`. GLSL.std.450 FMax 40, FClamp 43.
+        held := emit(mut m, 61, sampled_t, [picture])
+        wide := emit(mut m, 87, b.v4, [held, emit(mut m, 142, v2, [uv, lamps.patchc[2]])])
+        mean := emit(mut m, 88, b.v4, [held, uv, 2, lamps.patchc[3]])
+        least := emit(mut m, 80, b.v3, [lamps.leaf, lamps.leaf, lamps.leaf])
+        ones := emit(mut m, 80, b.v3, [b.one, b.one, b.one])
+        over := emit(mut m, 136, b.v3, [emit(mut m, 79, b.v3, [wide, wide, 0, 1, 2]), emit(
+            mut m,
+            12,
+            b.v3,
+            [glsl, 40, emit(mut m, 79, b.v3, [mean, mean, 0, 1, 2]), least],
+        )])
+        factor := emit(mut m, 129, b.v3, [ones, emit(mut m, 142, b.v3, [
+            emit(mut m, 131, b.v3, [over, ones]),
+            patches,
+        ])])
+        seen = emit(mut m, 12, b.v3, [
+            glsl,
+            43,
+            emit(mut m, 133, b.v3, [seen, factor]),
+            emit(mut m, 80, b.v3, [b.zero, b.zero, b.zero]),
+            ones,
+        ])
     own := emit(mut m, 61, b.v3, [in_tint])
     rgb := emit(mut m, 133, b.v3, [emit(mut m, 133, b.v3, [plain, seen]), own])
     mut albedo := rgb
@@ -1160,10 +1202,10 @@ struct Lamps
     f_float int
     cast List[int]
     lampc List[int]
-    ## Halos (std.gfx3d.59): what the air around the lamps adds, a variable of
-    ## the function, and gfx3d.HALO_FAR, HALO_CORE, 1 / pi and -1.5.
+    ## A variable of the function, unused, and for a texture in patches
+    ## (std.gfx3d.66): 256, 1 / 256, 1 / PATCH_SPAN and a level past the last.
     glow int
-    haloc List[int]
+    patchc List[int]
     ## What the surroundings light a surface by (std.gfx3d.60), a variable of
     ## the function.
     bounced int
@@ -1215,7 +1257,7 @@ fn lamp_ids(mut m Module) Lamps
         lampc: [m.id() for _ in 0..6],
         glow: m.id(),
         bounced: m.id(),
-        haloc: [m.id() for _ in 0..4],
+        patchc: [m.id() for _ in 0..4],
     )
 
 ## The frame block: the eye, the flags (x: point lights, y: shadows) and 32
@@ -1284,8 +1326,14 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps)
         0x40400000, 0x40800000, 0x40A00000, 0x40C00000, 0x3D4CCCCD, 0x3C23D70A,
     ].enumerate()
         m.op(43, [b.float_t, l.lampc[k], bits])
-    for k, bits in [0x4E6E6B28, 0x3D4CCCCD, 0x3EA2F983, 0xBFC00000].enumerate()
-        m.op(43, [b.float_t, l.haloc[k], bits])
+    # 256, 1 / 256, 1 / PATCH_SPAN and a level past any texture's last.
+    for k, bits in [
+        0x43800000,
+        0x3B800000,
+        float_bits32(1.0 / gfx3d.PATCH_SPAN),
+        0x42C80000,
+    ].enumerate()
+        m.op(43, [b.float_t, l.patchc[k], bits])
     m.op(59, [l.in_v3, l.in_world, 1])
     m.op(59, [l.in_v4, l.in_mat, 1])
     # 1.0e-6 as bits.

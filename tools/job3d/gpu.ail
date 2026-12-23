@@ -568,6 +568,67 @@ fn alike(a int, b int) bool
             ok = false
     ok
 
+## Ground whose texture repeats 12 times each way, also shading it in patches
+## 8 times its size (std.gfx3d.66), with and without a lamp.
+fn patched(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    mut px := List[u8]()
+    for y in 0..64
+        for x in 0..64
+            # Soft blobs in squares of 16, and a slope across the whole.
+            fx := ((x % 16) - 8).abs()
+            fy := ((y % 16) - 8).abs()
+            blob := 8 * (16 - fx - fy) + ((x / 16 + 2 * (y / 16)) % 4) * 14
+            px.push((50 + blob / 2 + x / 2).to_u8())
+            px.push((90 + blob).min(255).to_u8())
+            px.push((40 + blob / 3 + y / 2).to_u8())
+            px.push(255.to_u8())
+    img := image.image(64, 64, bytes.from_list(px)) else err
+        return render.RenderError(why: err.why)
+    mut flat := gfx3d.box(40.0, 0.2, 40.0)
+    for k in 0..flat.uvs.len()
+        flat.uvs[k] = flat.uvs[k] * 12.0
+    ground := gpu.add_mesh(flat)
+    _ := cpu.add_mesh(flat)
+    skin := gpu.add_texture(img)
+    _ := cpu.add_texture(img)
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 6.0, 16.0), origin, 55.0, 1.0)
+    for lamps in [false, true]
+        mut before := List[int]()
+        for patches in [0.0, 0.6]
+            mut scene := gfx3d.scene(
+                cam,
+                [gfx3d.Instance(
+                    mesh: ground,
+                    at: origin,
+                    color: 0xffffff,
+                    texture: skin,
+                    patches: patches,
+                )],
+                0x9db8d0,
+            )
+            if lamps
+                scene.light.points = [gfx3d.PointLight(
+                    at: gfx3d.v3(0.0, 3.0, 6.0),
+                    color: 0xfff0d0,
+                    reach: 14.0,
+                )]
+            a := gpu.render(scene, 256, 256)?
+            b := cpu.render(scene, 256, 256)?
+            mut off := 0
+            mut changed := 0
+            for y in 0..256
+                for x in 0..256
+                    if not alike(a.pixel(x, y), b.pixel(x, y))
+                        off += 1
+                    if patches > 0.0 and not alike(a.pixel(x, y), before[y * 256 + x])
+                        changed += 1
+                    if patches == 0.0
+                        before.push(a.pixel(x, y))
+            print("patches {patches}{if lamps then " with a lamp" else ""}: {off} of 65536 pixels differ {off < 2500}")
+            if patches > 0.0
+                print("  and they change {changed} pixels, many {changed > 8000}")
+
 ## Meshes replaced and removed on the GPU between frames, under an item turned
 ## about all three axes.
 fn moved(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
@@ -1848,6 +1909,7 @@ fn main() ! render.RenderError
     print("glass: gpu {c.pixel(32, 32).to_hex()} cpu {d.pixel(32, 32).to_hex()} {near(c.pixel(32, 32), d.pixel(32, 32))}")
     shadowed(mut gpu, mut cpu)?
     textured(mut gpu, mut cpu)?
+    patched(mut gpu, mut cpu)?
     moved(mut gpu, mut cpu)?
     lamplit(mut gpu, mut cpu)?
     lamp_shadowed(mut gpu, mut cpu)?

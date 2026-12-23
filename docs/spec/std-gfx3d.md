@@ -635,6 +635,19 @@ one set with every effect from the first frame with lamps or shadows, draws
 the first frames of a new set with that, the same picture, and makes the
 set's own a shader a frame. *(ADR 1733)*
 
+**std.gfx3d.66** — `Instance.patches`, 0 by default and at most 1, also
+shades the item's `texture` in patches `PATCH_SPAN` (8) times its size, so
+that ground a picture repeats over is not the same everywhere and keeps
+detail where the picture itself has shrunk to one color. Each of the red,
+green and blue the texture gives a pixel is multiplied by
+`1 + patches * (wide / mean - 1)` and kept between 0 and 1
+(`patch_tint`), where `wide` is the same texture read at the pixel's place
+divided by `PATCH_SPAN`, with the copy and the anisotropy that place asks for
+(std.gfx3d.17, .31), and `mean` is the texture's smallest copy, taken as no
+less than 1 / 255. The renderers take `patches` in 255 steps
+(`Instance.patched`). An item with no `texture`, or with `layers`
+(std.gfx3d.34), has none. *(ADR 1738)*
+
 Each pixel then gains the sun's color times `diffuse`, `shafts` and the mean
 of the 5 by 5 texels around it. Along each axis the pixel lies `u = (x + 0.5)
 / 4 - 1` texels in; the five start one before `floor(u)` and count `1 - f`, 1,
@@ -1409,4 +1422,40 @@ fn main() ! render.RenderError
     r.prepare(night, 64, 64)?
     img := r.render(scene, 64, 64)?
     print(img.width)
+```
+
+```ail rules=std.gfx3d.66
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    mut px := List[u8]()
+    for _ in 0..16
+        for x in 0..16
+            px.push(40.to_u8())
+            px.push((if x < 8 then 80 else 160).to_u8())
+            px.push(40.to_u8())
+            px.push(255.to_u8())
+    img := image.image(16, 16, bytes.from_list(px)) else err
+        return render.RenderError(why: err.why)
+    skin := r.add_texture(img)
+    # The picture 8 times across the wall: every repeat looks the same.
+    mut wall := gfx3d.box(8.0, 8.0, 0.2)
+    for k in 0..wall.uvs.len()
+        wall.uvs[k] = wall.uvs[k] * 8.0
+    mesh := r.add_mesh(wall)
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 0.0, 8.0), origin, 53.13, 1.0),
+        [gfx3d.Instance(mesh: mesh, at: origin, color: 0xffffff, texture: skin)],
+        0x000000,
+    )
+    plain := r.render(scene, 128, 128)?
+    print(plain.pixel(28, 64) == plain.pixel(108, 64))
+    # In patches the left of the wall is darker than the right.
+    scene.items[0].patches = 1.0
+    patchy := r.render(scene, 128, 128)?
+    print(patchy.pixel(28, 64) == patchy.pixel(108, 64))
 ```

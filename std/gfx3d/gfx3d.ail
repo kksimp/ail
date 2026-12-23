@@ -356,6 +356,10 @@ pub struct Instance
     ## Above 0, the pixels whose texture alpha is below it are not drawn, nor
     ## cast a shadow, and the surface is lit from both sides (std.gfx3d.25).
     pub cutoff float = 0.0
+    ## From 0 to 1, how much the `texture` also shades the surface in patches
+    ## `PATCH_SPAN` times its own size, so that ground it repeats over is not
+    ## the same everywhere and keeps its detail far away (std.gfx3d.66).
+    pub patches float = 0.0
     ## The matrix of each joint of a mesh that bends (std.gfx3d.26), from
     ## `model.Model.pose`; empty for the mesh as it is.
     pub pose List[Mat4] = []
@@ -1100,9 +1104,10 @@ pub fn shaft_block(scene Scene, lm Mat4) List[float]
 
 ## The effects of the lamps' shaders that a GPU builds them without when no
 ## scene has asked for them, so that a frame does not pay for what it does not
-## use: shadows from lamps (std.gfx3d.58), a drawn sky (std.gfx3d.56), and
-## bounced light (std.gfx3d.60).
+## use: shadows from lamps (std.gfx3d.58), a drawn sky (std.gfx3d.56),
+## bounced light (std.gfx3d.60), and textures in patches (std.gfx3d.66).
 pub EXTRA_LAMP_SHADOWS := 1
+pub EXTRA_PATCHES := 2
 pub EXTRA_SKY := 4
 pub EXTRA_BOUNCE := 8
 
@@ -1115,6 +1120,8 @@ pub fn Scene.lit_extras(self) int
         out += EXTRA_SKY
     if self.light.bounce > 0.0
         out += EXTRA_BOUNCE
+    if self.items.any(|i| i.patches > 0.0 and i.patched() > 0.0)
+        out += EXTRA_PATCHES
     out
 
 ## How near the far end of sight the sky is drawn: its depth, of 1.
@@ -1216,7 +1223,29 @@ pub fn Scene.needs_lamps(self) bool
         or self.shadow_steps() > 1
         or self.fog != none
         or self.grade != none
-        or self.items.any(|i| i.shine > 0.0 or i.mapped() or i.layers != none or i.cutoff > 0.0 or i.shader != none or i.through > 0.0 or i.backdrop)
+        or self.items.any(|i| i.shine > 0.0 or i.mapped() or i.layers != none or i.cutoff > 0.0 or i.shader != none or i.through > 0.0 or i.backdrop or i.patched() > 0.0)
+
+## How many times larger than the texture its patches are (std.gfx3d.66).
+pub PATCH_SPAN := 8.0
+
+## `patches` as the renderers take it: one of 256 steps from 0 to 1, and 0
+## for an item with no texture of its own to take them from.
+pub fn Instance.patched(self) float
+    if self.texture == none or self.layers != none
+        return 0.0
+    (self.patches.max(0.0).min(1.0) * 255.0 + 0.5).floor() / 255.0
+
+## A texture's color `own` shaded in patches (std.gfx3d.66): times
+## `1 + k * (wide / mean - 1)` in each of red, green and blue, kept between 0
+## and 1, where `wide` is the texture read `PATCH_SPAN` times larger and
+## `mean` its smallest copy, taken as no less than 1 / 255.
+pub fn patch_tint(own Vec3, wide Vec3, mean Vec3, k float) Vec3
+    least := 1.0 / 255.0
+    v3(
+        (own.x * (1.0 + k * (wide.x / mean.x.max(least) - 1.0))).max(0.0).min(1.0),
+        (own.y * (1.0 + k * (wide.y / mean.y.max(least) - 1.0))).max(0.0).min(1.0),
+        (own.z * (1.0 + k * (wide.z / mean.z.max(least) - 1.0))).max(0.0).min(1.0),
+    )
 
 ## `through` as the renderers take it: one of 256 steps from 0 to 1, which is
 ## what an instance's record holds (std.gfx3d.55).
@@ -1443,8 +1472,9 @@ fn Scene.put_placed(self, n int, x Vec3, y Vec3, z Vec3, mut out List[u8], bones
     out.push_f32_le(self.light.ambient + item.glow)
     out.push_f32_le(item.shine.max(0.0))
     out.push_f32_le(item.gloss)
-    # From 16 up, `through` in 255ths (std.gfx3d.55).
-    out.push_f32_le((if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0) + (if item.emissive != none then 4.0 else 0.0) + (if item.layers != none then 8.0 else 0.0) + 16.0 * item.let_through() * 255.0)
+    # From 16 up, `through` in 255ths (std.gfx3d.55); from 4096 up, `patches`
+    # in 255ths (std.gfx3d.66).
+    out.push_f32_le((if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0) + (if item.emissive != none then 4.0 else 0.0) + (if item.layers != none then 8.0 else 0.0) + 16.0 * item.let_through() * 255.0 + 4096.0 * item.patched() * 255.0)
     # Under 0 for the sky (std.gfx3d.56).
     out.push_f32_le(if item.backdrop then (if item.tile < 0.0 then -2.0 else -1.0) elif item.layers != none then item.tile else item.cutoff.max(0.0))
     # Where the item's joint matrices start, for a mesh that bends; the colors

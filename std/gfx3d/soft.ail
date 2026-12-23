@@ -757,12 +757,25 @@ fn fill_triangle(
                 sum := a.s.times(pa).plus(b.s.times(pb)).plus(c.s.times(pc))
                 at_map = sum.times(1.0 / (pa + pb + pc))
             mut tint := gfx3d.v3(1.0, 1.0, 1.0)
+            patches := item.patched()
             if picture := tex
                 if item.cutoff > 0.0
                     u, v, level := placed(picture, a, b, c, area, cx, cy)
                     if sample_alpha(picture, u, v, level) < item.cutoff
                         continue
                 tint = textured(picture, a, b, c, area, cx, cy)
+                if patches > 0.0
+                    # The same picture `PATCH_SPAN` times larger (std.gfx3d.66).
+                    mut wide := [a, b, c]
+                    for k in 0..3
+                        wide[k].u = wide[k].u / gfx3d.PATCH_SPAN
+                        wide[k].v = wide[k].v / gfx3d.PATCH_SPAN
+                    tint = gfx3d.patch_tint(
+                        tint,
+                        textured(picture, wide[0], wide[1], wide[2], area, cx, cy),
+                        texel(picture.levels[picture.levels.len() - 1], 0, 0),
+                        patches,
+                    )
             if ground := maps.layers
                 tint = mixed(ground, maps.weights, maps.tile, a, b, c, area, cx, cy)
             own := a.c.times(pa).plus(b.c.times(pb)).plus(c.c.times(pc)).times(1.0 / (pa + pb + pc))
