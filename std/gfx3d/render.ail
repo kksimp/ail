@@ -21,6 +21,8 @@ pub error struct RenderError "{self.why}"
 pub struct Renderer
     meshes List[gfx3d.Mesh]
     textures List[gfx3d.Texture]
+    ## The texture handles removed: items that name one are drawn without it.
+    gone Map[int, bool]
     gpu metal.Metal?
     vk vulkan.Vulkan?
     last gfx3d.Timings?
@@ -34,17 +36,24 @@ pub fn open() Renderer
 
 ## The CPU rasteriser.
 pub fn software() Renderer
-    Renderer(meshes: [], textures: [], gpu: none, vk: none, last: none)
+    Renderer(meshes: [], textures: [], gone: Map[int, bool](), gpu: none, vk: none, last: none)
 
 ## The GPU, or an error that says why there is none.
 pub fn open_gpu() Renderer ! RenderError
     if fs.exists("/System/Library/CoreServices/SystemVersion.plist")
         made := metal.open() else err
             return RenderError(why: err.why)
-        return Renderer(meshes: [], textures: [], gpu: made, vk: none, last: none)
+        return Renderer(
+            meshes: [],
+            textures: [],
+            gone: Map[int, bool](),
+            gpu: made,
+            vk: none,
+            last: none,
+        )
     other := vulkan.open() else err
         return RenderError(why: err.why)
-    Renderer(meshes: [], textures: [], gpu: none, vk: other, last: none)
+    Renderer(meshes: [], textures: [], gone: Map[int, bool](), gpu: none, vk: other, last: none)
 
 ## `metal`, `vulkan` or `software`.
 pub fn Renderer.backend(self) str
@@ -81,9 +90,61 @@ pub fn Renderer.remove_mesh(mut self, handle int) ! RenderError
 
 ## Keeps `img` and returns the handle an `Instance.texture` names it by
 ## (std.gfx3d.17). It is uploaded to the GPU once.
-pub fn Renderer.add_texture(mut self, img image.Image) int
-    self.textures.push(gfx3d.texture(img))
+pub fn Renderer.add_texture(mut self, img image.Image, anisotropy int = 1) int
+    self.textures.push(gfx3d.texture(img, anisotropy: anisotropy))
     self.textures.len() - 1
+
+## Replaces the picture of the texture `handle`, on the GPU too; its anisotropy
+## stays (std.gfx3d.30).
+pub fn Renderer.update_texture(mut self, handle int, img image.Image) ! RenderError
+    requires handle >= 0 and handle < self.textures.len()
+    if self.gone.contains(handle)
+        return RenderError(why: "std.gfx3d.30: texture {handle} was removed")
+    self.put_texture(handle, gfx3d.texture(img, anisotropy: self.textures[handle].anisotropy))?
+
+## Frees the texture `handle`; instances that still name it are drawn without it
+## (std.gfx3d.30).
+pub fn Renderer.remove_texture(mut self, handle int) ! RenderError
+    requires handle >= 0 and handle < self.textures.len()
+    blank := image.Image(width: 1, height: 1, pixels: bytes.from_list([255.to_u8() for _ in 0..4]))
+    self.put_texture(handle, gfx3d.texture(blank))?
+    self.gone[handle] = true
+
+fn Renderer.put_texture(mut self, handle int, tex gfx3d.Texture) ! RenderError
+    self.textures[handle] = tex
+    if gpu := self.gpu
+        mut device := gpu
+        device.replace_texture(handle, tex)
+        self.gpu = device
+    if found := self.vk
+        mut other := found
+        other.replace_texture(handle, tex) else err
+            return RenderError(why: err.why)
+        self.vk = other
+
+## `scene` with no item naming a removed texture.
+fn Renderer.live(self, scene gfx3d.Scene) gfx3d.Scene
+    if self.gone.len() == 0
+        return scene
+    mut shown := scene
+    for i in 0..shown.items.len()
+        mut item := shown.items[i]
+        mut changed := false
+        if t := item.texture
+            if self.gone.contains(t)
+                item.texture = none
+                changed = true
+        if t := item.normals
+            if self.gone.contains(t)
+                item.normals = none
+                changed = true
+        if t := item.roughness
+            if self.gone.contains(t)
+                item.roughness = none
+                changed = true
+        if changed
+            shown.items[i] = item
+    shown
 
 ## What the last frame drawn or presented cost (std.gfx3d.29), or `none` before
 ## the first.
@@ -124,21 +185,22 @@ pub fn Renderer.render_to(mut self, scene gfx3d.Scene, w int, h int, dst *u8) ! 
     # Not a `requires`: the native backend can't report one on a function taking a pointer.
     if w <= 0 or h <= 0
         return RenderError(why: "a picture needs a positive size")
+    scene_shown := self.live(scene)
     if gpu := self.gpu
         mut device := gpu
-        device.draw(self.meshes, self.textures, scene, w, h, dst) else err
+        device.draw(self.meshes, self.textures, scene_shown, w, h, dst) else err
             return RenderError(why: err.why)
         self.gpu = device
         self.last = device.timings
         return
     if found := self.vk
         mut other := found
-        other.draw(self.meshes, self.textures, scene, w, h, dst) else err
+        other.draw(self.meshes, self.textures, scene_shown, w, h, dst) else err
             return RenderError(why: err.why)
         self.vk = other
         self.last = other.timings
         return
-    px := self.rasterize(scene, w, h)
+    px := self.rasterize(scene_shown, w, h)
     unsafe
         for i in 0..px.len()
             dst.offset(i).write(px[i])
@@ -183,7 +245,7 @@ pub fn Renderer.set_overlay(self, src *u8)
 ## Draws `scene` into the attached window, with no copy through the program.
 pub fn Renderer.present(mut self, scene gfx3d.Scene) ! RenderError
     mut device := self.vk else return RenderError(why: "std.gfx3d.9: there is no GPU")
-    device.present(self.meshes, self.textures, scene) else err
+    device.present(self.meshes, self.textures, self.live(scene)) else err
         return RenderError(why: err.why)
     self.vk = device
     self.last = device.timings
@@ -197,7 +259,7 @@ pub fn Renderer.render_shared(
     target metal.Shared,
 ) ! RenderError
     mut device := self.gpu else return RenderError(why: "std.gfx3d.9: there is no GPU")
-    device.draw_shared(self.meshes, self.textures, scene, w, h, target) else err
+    device.draw_shared(self.meshes, self.textures, self.live(scene), w, h, target) else err
         return RenderError(why: err.why)
     self.gpu = device
     self.last = device.timings
@@ -215,7 +277,7 @@ pub fn Renderer.render(mut self, scene gfx3d.Scene, w int, h int) image.Image ! 
             out = [block.offset(i).read() for i in 0..w * h * 4]
             mem.free(block)
     else
-        out = self.rasterize(scene, w, h)
+        out = self.rasterize(self.live(scene), w, h)
     image.image(w, h, bytes.from_list(out)) else err
         return RenderError(why: err.why)
 
