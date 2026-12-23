@@ -722,11 +722,74 @@ pub enum Tone
 pub struct Grade
     pub exposure float = 1.0
     pub tone Tone = Tone.Filmic
+    ## The exposure follows how bright the frames come out, as an eye does
+    ## (std.gfx3d.77).
+    pub adapt Adapt? = none
+
+## Eye adapting (std.gfx3d.77): a renderer measures each frame it draws
+## (`metered`) and multiplies the exposure of the next by its `eye`, which
+## moves so that frames come out `aim` bright: out of a dark room the view is
+## blown out for a moment, then settles.
+pub struct Adapt
+    ## The brightness frames settle at, 0 to 1 in linear light: 0.2 is a
+    ## middle grey on the screen.
+    pub aim float = 0.2
+    ## The eye stays between these.
+    pub least float = 0.25
+    pub most float = 4.0
+    ## How much of the way the eye moves each frame, 0 to 1.
+    pub speed float = 0.05
+    ## The eye starts again from 1 and goes all the way at once: after a cut.
+    pub cut bool = false
+
+## The side of the square of places a frame is measured at (std.gfx3d.77).
+pub METER := 16
+
+## How bright a frame is (std.gfx3d.77): the mean, over `METER` by `METER`
+## pixels spread evenly, of `0.2126 r + 0.7152 g + 0.0722 b` with each screen
+## value decoded by a gamma of 2.2. The pixel for place `i`, `j` is `((i +
+## 0.5) * w / METER, (j + 0.5) * h / METER)` rounded down. `px` is the frame's
+## bytes, four a pixel.
+pub fn metered(px List[u8], w int, h int) float
+    requires px.len() >= w * h * 4
+    mut sum := 0.0
+    for j in 0..METER
+        y := (((j.to_float() + 0.5) * h.to_float() / METER.to_float()).to_int()).min(h - 1)
+        for i in 0..METER
+            x := (((i.to_float() + 0.5) * w.to_float() / METER.to_float()).to_int()).min(w - 1)
+            at := (y * w + x) * 4
+            sum += 0.2126 * (px[at].to_int().to_float() / 255.0).pow(2.2)
+                + 0.7152 * (px[at + 1].to_int().to_float() / 255.0).pow(2.2)
+                + 0.0722 * (px[at + 2].to_int().to_float() / 255.0).pow(2.2)
+    sum / (METER * METER).to_float()
+
+## The eye for the next frame (std.gfx3d.77), from the `eye` the last frame
+## was drawn with and how bright it came out (`metered`): `eye * (aim /
+## seen)` to the power `speed`, where `seen` is at least 0.001, held between
+## `least` and `most`. With `cut` it is `aim / seen` held so.
+pub fn eye_next(how Adapt, eye float, seen float) float
+    ratio := how.aim / seen.max(0.001)
+    next := if how.cut then ratio else eye * ratio.pow(how.speed.max(0.0).min(1.0))
+    next.max(how.least).min(how.most)
+
+## The scene's `Adapt`, when it has a grade that adapts.
+pub fn Scene.adapting(self) Adapt?
+    g := self.grade else return none
+    g.adapt
+
+## The scene's grade as a renderer whose eye is `eye` draws with it
+## (std.gfx3d.77): the exposure times `eye` when the grade adapts.
+pub fn Scene.eyed(self, eye float) Grade?
+    g := self.grade else return none
+    if g.adapt == none
+        return g
+    Grade(exposure: g.exposure * eye, tone: g.tone, adapt: g.adapt)
 
 ## `exposure` and the number of `tone`, as a GPU's frame block takes them: the
-## number is 0 for no grade.
-pub fn Scene.graded(self)(float, float)
-    g := self.grade else return (1.0, 0.0)
+## number is 0 for no grade. The exposure is times `eye` when the grade adapts
+## (std.gfx3d.77).
+pub fn Scene.graded(self, eye float = 1.0)(float, float)
+    g := self.eyed(eye) else return (1.0, 0.0)
     number := match g.tone
         Tone.Clamp => 1.0
         Tone.Reinhard => 2.0

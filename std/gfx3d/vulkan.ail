@@ -579,6 +579,16 @@ pub struct Vulkan
     glow Glow? = none
     ## Smoothing over frames (std.gfx3d.70), for the size it was last used at.
     settle Settle? = none
+    ## Eye adapting (std.gfx3d.77): what the eye has come to, the eye this
+    ## frame is drawn with, the small picture the frame is sampled into (its
+    ## image, memory and view) with the buffer it is read from, and the
+    ## `Adapt` and eye of a frame whose sample has not been read yet.
+    eye float = 1.0
+    eye_used float = 1.0
+    meter List[int] = []
+    meter_block Block? = none
+    meter_how gfx3d.Adapt? = none
+    meter_eye float = 1.0
     ## Colour grading (std.gfx3d.73), for the size it was last used at.
     looking Looking? = none
     ## How many frames smoothing over frames has drawn since a cut.
@@ -2629,7 +2639,7 @@ fn Vulkan.set_lamps(
             0.0,
             0.0,
         ]
-    exposure, tone := scene.graded()
+    exposure, tone := scene.graded(eye: self.eye_used)
     haze[6] = exposure
     haze[7] = tone
     for k, value in haze.enumerate()
@@ -3101,6 +3111,7 @@ pub fn Vulkan.draw(
     post := self.post(scene, target)?
     self.begin()?
     self.first_stamp()
+    self.eye_step(scene)
     c1 := time.mono_ns()
     self.place(scene)
     lm := self.light_of(meshes, scene, self.places)
@@ -3119,6 +3130,7 @@ pub fn Vulkan.draw(
     self.cut_smoothing(scene)
     self.record(scene, lm, plan, target, false, post: post)
     self.settle_frame(scene, target, post, false)?
+    self.meter_frame(scene, target)?
     self.look_frame(scene, target, false)?
     unsafe
         vkCmdCopyImageToBuffer(cb, target.images[1], 6, target.readback.buffer, 1, region)
@@ -4218,6 +4230,85 @@ fn Vulkan.settle_frame(
     for r in [blit, flat, viewport, scissor]
         release(r)
 
+# ---- Eye adapting (std.gfx3d.77) ----
+
+## Before a frame is recorded: takes the last frame's sample, if one waits,
+## into the eye, and sets the eye this frame is drawn with.
+fn Vulkan.eye_step(mut self, scene gfx3d.Scene)
+    if how := self.meter_how
+        if held := self.meter_block
+            mut px := List[u8]()
+            px.reserve(gfx3d.METER * gfx3d.METER * 4)
+            for n in 0..gfx3d.METER * gfx3d.METER
+                texel := read_u32(held.map, n * 4)
+                px.extend([
+                    (texel & 255).to_u8(),
+                    ((texel >> 8) & 255).to_u8(),
+                    ((texel >> 16) & 255).to_u8(),
+                    255.to_u8(),
+                ])
+            self.eye = gfx3d.eye_next(
+                how,
+                self.meter_eye,
+                gfx3d.metered(px, gfx3d.METER, gfx3d.METER),
+            )
+        self.meter_how = none
+    self.eye_used = 1.0
+    if how := scene.adapting()
+        if not how.cut
+            self.eye_used = self.eye
+
+## After `record` and `settle_frame`: samples the frame at `gfx3d.METER`
+## places each way into the buffer `eye_step` reads before the next frame.
+## The frame stays to be copied from (layout 6).
+fn Vulkan.meter_frame(mut self, scene gfx3d.Scene, target Target) ! VulkanError
+    how := scene.adapting() else return
+    n := gfx3d.METER
+    if self.meter.len() == 0
+        # Usage: transfer source 1 and destination 2, sampled 4 (for the view). Buffer usage: transfer
+        # destination 2.
+        image, memory, view := self.image(n, n, 37, 1, 0x07, 1)?
+        self.meter = [image, memory, view]
+        self.meter_block = block(self.device, self.physical, n * n * 4, 2, read: true)?
+    held := self.meter_block else return
+    cb := self.command
+    small := self.meter[0]
+    blit := rec(80)
+    u32_at(blit, 0, 1)
+    u32_at(blit, 12, 1)
+    u32_at(blit, 28, target.w)
+    u32_at(blit, 32, target.h)
+    u32_at(blit, 36, 1)
+    u32_at(blit, 40, 1)
+    u32_at(blit, 52, 1)
+    u32_at(blit, 68, n)
+    u32_at(blit, 72, n)
+    u32_at(blit, 76, 1)
+    region := rec(56)
+    u32_at(region, 16, 1)
+    u32_at(region, 28, 1)
+    u32_at(region, 44, n)
+    u32_at(region, 48, n)
+    u32_at(region, 52, 1)
+    # Memory barrier: the copy's writes (0x1000) are visible to the host (0x2000).
+    barrier := info(46, 24)
+    u32_at(barrier, 16, 0x1000)
+    u32_at(barrier, 20, 0x2000)
+    # Layouts: undefined 0, transfer source 6 and destination 7.
+    self.transition(small, 0, 7, 0, 0x1000, 0x1000, 0x1000)
+    unsafe
+        # Nearest 0: each place takes the one pixel under its middle.
+        vkCmdBlitImage(cb, target.images[1], 6, small, 7, 1, blit, 0)
+    self.transition(small, 7, 6, 0x1000, 0x800, 0x1000, 0x1000)
+    unsafe
+        vkCmdCopyImageToBuffer(cb, small, 6, held.buffer, 1, region)
+        # Stages: transfer 0x1000, host 0x4000.
+        vkCmdPipelineBarrier(cb, 0x1000, 0x4000, 0, 1, barrier, 0, 0, 0, 0)
+    self.meter_how = how
+    self.meter_eye = self.eye_used
+    for r in [blit, region, barrier]
+        release(r)
+
 # ---- Colour grading (std.gfx3d.73) ----
 
 ## Lets go of what colour grading made for the frame's size.
@@ -4978,6 +5069,7 @@ pub fn Vulkan.present(
     post := self.post(scene, target)?
     self.begin()?
     self.first_stamp()
+    self.eye_step(scene)
     self.place(scene)
     lm := self.light_of(meshes, scene, self.places)
     squares := self.squares_of(meshes, scene, lm, self.places)
@@ -4994,6 +5086,7 @@ pub fn Vulkan.present(
     graded := scene.look_block(target.w, target.h) != none
     self.record(scene, lm, plan, target, scene.smoothing == none and not graded, post: post)
     self.settle_frame(scene, target, post, not graded)?
+    self.meter_frame(scene, target)?
     self.look_frame(scene, target, true)?
     # Layouts: undefined 0, transfer destination 7, present 1000001002.
     self.transition(image, 0, 7, 0, 0x1000, 0x1000, 0x1000)

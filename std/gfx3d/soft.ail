@@ -1234,7 +1234,14 @@ fn picture_of(textures List[gfx3d.Texture], handle int?) gfx3d.Texture?
 ## Fills `px` with the surroundings `cube` as the camera sees them
 ## (std.gfx3d.56): the sharpest copy towards each pixel's line of sight, as
 ## light under a grade and as it stands without one.
-fn paint_sky(mut px List[u8], cube gfx3d.Texture, scene gfx3d.Scene, w int, h int)
+fn paint_sky(
+    mut px List[u8],
+    cube gfx3d.Texture,
+    scene gfx3d.Scene,
+    w int,
+    h int,
+    graded gfx3d.Grade?,
+)
     middle, side, rise := scene.camera.sky_rays() else return
     for y in 0..h
         up := 1.0 - (y.to_float() + 0.5) / h.to_float() * 2.0
@@ -1242,7 +1249,7 @@ fn paint_sky(mut px List[u8], cube gfx3d.Texture, scene gfx3d.Scene, w int, h in
             right := (x.to_float() + 0.5) / w.to_float() * 2.0 - 1.0
             seen := cube_smoothed(cube, 0, middle.plus(side.times(right)).plus(rise.times(up)))
             at := (y * w + x) * 4
-            if grade := scene.grade
+            if grade := graded
                 px[at] = toned(seen.x.pow(2.2), grade)
                 px[at + 1] = toned(seen.y.pow(2.2), grade)
                 px[at + 2] = toned(seen.z.pow(2.2), grade)
@@ -1261,9 +1268,10 @@ pub fn draw(
     h int,
     textures List[gfx3d.Texture] = [],
     shaders List[gfx3d.Shader] = [],
+    eye float = 1.0,
 ) List[u8]
     requires w > 0 and h > 0
-    px, _ := draw_deep(meshes, scene, w, h, textures: textures, shaders: shaders)
+    px, _ := draw_deep(meshes, scene, w, h, textures: textures, shaders: shaders, eye: eye)
     px
 
 ## A frame graded (std.gfx3d.73): every pixel of `px` through `gfx3d.looked`,
@@ -1368,10 +1376,13 @@ pub fn draw_deep(
     textures List[gfx3d.Texture] = [],
     shaders List[gfx3d.Shader] = [],
     count int = 0,
+    eye float = 1.0,
 )(List[u8], List[float])
     requires w > 0 and h > 0
     # The camera's matrix, shaken in frame `count` of smoothing (std.gfx3d.70).
     seen := scene.shaken(count, w, h)
+    # The grade with the exposure the eye has come to (std.gfx3d.77).
+    graded := scene.eyed(eye)
     mut px := [0.to_u8() for _ in 0..w * h * 4]
     back := scene.background
     for at in 0..w * h
@@ -1399,7 +1410,7 @@ pub fn draw_deep(
             around = none
     if cube := picture_of(textures, scene.environment)
         if scene.sky and cube.cube
-            paint_sky(mut px, cube, scene, w, h)
+            paint_sky(mut px, cube, scene, w, h, graded)
     # The air's light is added then too (std.gfx3d.59, .62).
     mut beams := scene.shaft_pass(w, h)
     mut hazes := scene.halo_pass(w, h)
@@ -1468,7 +1479,7 @@ pub fn draw_deep(
                     maps,
                     scene.camera,
                     scene.fog,
-                    scene.grade,
+                    graded,
                     painter,
                     knobs,
                     scene.wetness,

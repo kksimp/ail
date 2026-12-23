@@ -879,6 +879,43 @@ fn graded(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         print("colour grading {n}: {off} channels off the worked-out value {off == 0}")
         print("  {apart} of 24000 pixels differ from the CPU's {apart < 900}, {changed} changed {changed > 12000}")
 
+## Eye adapting (std.gfx3d.77): a dim scene comes up to the brightness aimed
+## at over some frames, by the same steps as on the CPU, and a cut gets there
+## at once.
+fn adapted(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    block := gpu.add_mesh(gfx3d.box(1.5, 1.5, 1.5))
+    _ := cpu.add_mesh(gfx3d.box(1.5, 1.5, 1.5))
+    mut scene := gfx3d.scene(
+        gfx3d.orbit(gfx3d.v3(0.0, 0.5, 0.0), 3.0, 0.5, 0.45, 50.0, 1.0),
+        [gfx3d.Instance(mesh: block, at: gfx3d.v3(0.0, 0.75, 0.0), color: 0xc0c0c0)],
+        0x000000,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(-0.3, -0.7, -0.6).unit(), ambient: 0.1, diffuse: 0.2)
+    scene.grade = gfx3d.Grade()
+    fixed := gpu.render(scene, 160, 160)?
+    scene.grade = gfx3d.Grade(adapt: gfx3d.Adapt(speed: 0.3, most: 16.0, cut: true))
+    first := gpu.render(scene, 160, 160)?
+    _ := cpu.render(scene, 160, 160)?
+    print("eye adapting, the frame at a cut is drawn as without: {first.pixels == fixed.pixels}")
+    scene.grade = gfx3d.Grade(adapt: gfx3d.Adapt(speed: 0.3, most: 16.0))
+    after := gpu.render(scene, 160, 160)?
+    lit := gfx3d.metered(after.pixels.to_list(), 160, 160)
+    print("  and the next comes out as bright as aimed at: {lit:.3} {lit > 0.15 and lit < 0.25}")
+    _ := cpu.render(scene, 160, 160)?
+    scene.light = gfx3d.Light(dir: gfx3d.v3(-0.3, -0.7, -0.6).unit(), ambient: 0.4, diffuse: 0.8)
+    scene.grade = gfx3d.Grade(adapt: gfx3d.Adapt(speed: 0.3))
+    mut worst := 0.0
+    mut seen := List[float]()
+    for _ in 0..8
+        a := gpu.render(scene, 160, 160)?
+        b := cpu.render(scene, 160, 160)?
+        ma := gfx3d.metered(a.pixels.to_list(), 160, 160)
+        mb := gfx3d.metered(b.pixels.to_list(), 160, 160)
+        seen.push(ma)
+        worst = worst.max((ma - mb).abs())
+    print("eye adapting, more light: {seen[0]:.3} comes down to {seen[7]:.3} {seen[0] > seen[3] and seen[3] > seen[7]}")
+    print("  and the GPU's eight frames are as bright as the CPU's within {worst:.4} {worst < 0.01}")
+
 ## Meshes replaced and removed on the GPU between frames, under an item turned
 ## about all three axes.
 fn moved(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
@@ -2163,6 +2200,7 @@ fn main() ! render.RenderError
     veiled(mut gpu, mut cpu)?
     settled(mut gpu, mut cpu)?
     graded(mut gpu, mut cpu)?
+    adapted(mut gpu, mut cpu)?
     moved(mut gpu, mut cpu)?
     lamplit(mut gpu, mut cpu)?
     lamp_shadowed(mut gpu, mut cpu)?

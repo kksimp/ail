@@ -698,6 +698,15 @@ SHADERS := """
         }
         return sum;
     }
+    // Eye adapting (std.gfx3d.77): the frame's pixel under each of the
+    // places gfx3d.metered reads; m is the frame's width and height.
+    struct Meter \{ float4 size; };
+    fragment float4 meter_f(float4 pos [[position]], constant Meter& m [[buffer(0)]],
+                            texture2d<float> frame [[texture(0)]]) \{
+        int x = min(int(pos.x * m.size.x / m.size.z), int(m.size.x) - 1);
+        int y = min(int(pos.y * m.size.y / m.size.z), int(m.size.y) - 1);
+        return frame.read(uint2(x, y));
+    }
     // Colour grading (std.gfx3d.73), as gfx3d.looked has it: l is
     // gfx3d.Scene.look_block, the tint and the saturation, then the
     // contrast, the vignette and the frame's width and height.
@@ -1062,6 +1071,13 @@ pub struct Metal
     ## that take turns holding the last frame, which of them does (-1 for
     ## none) and that frame's camera matrix.
     settle_pso int = 0
+    ## Eye adapting (std.gfx3d.77): what the eye has come to, the eye this
+    ## frame is drawn with, and the pipeline and small picture that sample
+    ## the frame.
+    eye float = 1.0
+    eye_used float = 1.0
+    meter_pso int = 0
+    meter int = 0
     ## Colour grading (std.gfx3d.73): its pipeline and the picture the graded
     ## frame is drawn into.
     look_pso int = 0
@@ -1839,6 +1855,7 @@ fn frame_values(
     slots List[float],
     last float = -1.0,
     vp gfx3d.Mat4? = none,
+    eye float = 1.0,
 ) List[float]
     mut block := List[float]()
     block.extend((vp else scene.camera.view_proj).m)
@@ -1863,7 +1880,7 @@ fn frame_values(
         ])
     else
         block.extend([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-    exposure, tone := scene.graded()
+    exposure, tone := scene.graded(eye: eye)
     block[block.len() - 2] = exposure
     block[block.len() - 1] = tone
     knobs := scene.knobs()
@@ -2247,6 +2264,74 @@ fn Metal.hold_haze(mut self) ! MetalError
         if self.haze == 0
             return MetalError(why: "std.gfx3d.8: cannot make a {self.w}x{self.h} frame")
 
+## Makes what eye adapting needs (std.gfx3d.77).
+fn Metal.hold_meter(mut self) ! MetalError
+    if self.meter_pso == 0
+        self.meter_pso = flat_pipeline(self.device, self.library, "meter_f", PIXEL_FORMAT, 1, 0)?
+    if self.meter == 0
+        self.meter = texture(self.device, PIXEL_FORMAT, gfx3d.METER, gfx3d.METER, 1, read: true)
+        if self.meter == 0
+            return MetalError(why: "std.gfx3d.8: cannot make the eye's picture")
+
+## After the frame's last encoder and smoothing: samples the frame, resolved
+## into the Metal's own picture, at the places `gfx3d.metered` reads
+## (std.gfx3d.77), and copies the frame to `target` when there is one.
+fn Metal.encode_meter(self, command int, target int)
+    unsafe
+        values := [self.w.to_float(), self.h.to_float(), gfx3d.METER.to_float(), 0.0]
+        held := mem.alloc(16, 0.to_u8())
+        put_floats(held, values)
+        desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
+        first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+        msg1(first, "setTexture:", self.meter)
+        msg1(first, "setLoadAction:", 0)
+        msg1(first, "setStoreAction:", 1)
+        enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
+        msg1(enc, "setRenderPipelineState:", self.meter_pso)
+        msg2(enc, "setFragmentTexture:atIndex:", self.resolved, 0)
+        msg3(enc, "setFragmentBytes:length:atIndex:", address(held), 16, 0)
+        msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
+        msg0(enc, "endEncoding")
+        mem.free(held)
+    if target != 0
+        copy := msg0(command, "blitCommandEncoder")
+        msg2(copy, "copyFromTexture:toTexture:", self.resolved, target)
+        msg0(copy, "endEncoding")
+
+## Once the frame is done: reads its sample and moves the eye (std.gfx3d.77).
+fn Metal.read_meter(mut self, how gfx3d.Adapt)
+    n := gfx3d.METER
+    mut px := List[u8]()
+    px.reserve(n * n * 4)
+    unsafe
+        got := mem.alloc(n * n * 4, 0.to_u8())
+        region := mem.alloc(6, 0)
+        region.write(0)
+        region.offset(1).write(0)
+        region.offset(2).write(0)
+        region.offset(3).write(n)
+        region.offset(4).write(n)
+        region.offset(5).write(1)
+        msg4(
+            self.meter,
+            "getBytes:bytesPerRow:fromRegion:mipmapLevel:",
+            address(got),
+            n * 4,
+            address(mem.cast(region, 0.to_u8())),
+            0,
+        )
+        # The picture's bytes are blue, green, red, alpha.
+        for k in 0..n * n
+            px.extend([
+                got.offset(k * 4 + 2).read(),
+                got.offset(k * 4 + 1).read(),
+                got.offset(k * 4).read(),
+                255.to_u8(),
+            ])
+        mem.free(region)
+        mem.free(got)
+    self.eye = gfx3d.eye_next(how, self.eye_used, gfx3d.metered(px, n, n))
+
 ## Makes what colour grading needs and the frame does not have yet.
 fn Metal.hold_look(mut self) ! MetalError
     if self.look_pso == 0
@@ -2626,7 +2711,16 @@ fn Metal.run(
     settling := scene.smoothing != none
     # Colour grading (std.gfx3d.73) is done there too, after smoothing.
     look := scene.look_block(w, h)
-    resolve := if target != 0 and not settling and look == none then target else self.resolved
+    # Eye adapting (std.gfx3d.77) samples the frame there.
+    adapt := scene.adapting()
+    self.eye_used = 1.0
+    if how := adapt
+        if not how.cut
+            self.eye_used = self.eye
+    resolve := if target != 0
+        and not settling
+        and look == none
+        and adapt == none then target else self.resolved
     zs := msg0(pass_desc, "depthAttachment")
     msg1(zs, "setTexture:", self.zbuffer)
     # MTLLoadActionClear is 2; the depth clears to 1.
@@ -2645,6 +2739,8 @@ fn Metal.run(
         self.hold_settle()?
     if look != none
         self.hold_look()?
+    if adapt != none
+        self.hold_meter()?
     # With bloom (std.gfx3d.46) the frame's last encoder keeps the color too,
     # and the glow's last pass resolves it.
     glow := scene.bloom_block(w, h)
@@ -2753,6 +2849,7 @@ fn Metal.run(
                         slots,
                         last: last_copy,
                         vp: shaken,
+                        eye: self.eye_used,
                     ))
                     enc = self.resume_main(command, pass_desc, last_resolve, scene, ptr, swap)
                     current = 0
@@ -2796,6 +2893,7 @@ fn Metal.run(
                     slots,
                     last: last_copy,
                     vp: shaken,
+                    eye: self.eye_used,
                 ))
                 msg3(enc, "setVertexBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 3)
                 msg3(enc, "setFragmentBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 0)
@@ -2823,13 +2921,22 @@ fn Metal.run(
             indices += mesh.count * run.count
         if owed
             msg0(enc, "endEncoding")
-            put_floats(f, frame_values(scene, lm, swap, 1.0, slots, last: last_copy, vp: shaken))
+            put_floats(f, frame_values(
+                scene,
+                lm,
+                swap,
+                1.0,
+                slots,
+                last: last_copy,
+                vp: shaken,
+                eye: self.eye_used,
+            ))
             enc = self.resume_main(command, pass_desc, last_resolve, scene, ptr, swap)
         if groups.len() > 0
             right, up := scene.camera.axes()
             facing := mem.alloc(32, 0.to_u8())
             put_floats(facing, [right.x, right.y, right.z, 0.0, up.x, up.y, up.z, 0.0])
-            put_floats(f, frame_values(scene, lm, swap, 1.0, slots, vp: shaken))
+            put_floats(f, frame_values(scene, lm, swap, 1.0, slots, vp: shaken, eye: self.eye_used))
             msg1(enc, "setDepthStencilState:", self.clear_depth)
             msg1(enc, "setCullMode:", 0)
             msg3(enc, "setVertexBytes:length:atIndex:", address(facing), 32, 1)
@@ -2868,6 +2975,8 @@ fn Metal.run(
         self.encode_glow(command, block, resolve)
     if settling
         self.encode_settle(command, scene, if look == none then target else 0)
+    if adapt != none
+        self.encode_meter(command, if settling or look != none then 0 else target)
     if values := look
         self.encode_look(command, values, target)
     prepared := time.mono_ns()
@@ -2896,6 +3005,8 @@ fn Metal.run(
             mem.free(region)
     if status != 4
         return MetalError(why: "std.gfx3d.8: the frame did not complete (status {status})")
+    if how := adapt
+        self.read_meter(how)
     ended := gpu_seconds(command, "GPUEndTime")
     began := gpu_seconds(first_command, "GPUStartTime")
     shadow_ms := if shadows then (gpu_seconds(first_command, "GPUEndTime") - began)

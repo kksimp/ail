@@ -40,6 +40,8 @@ pub struct Renderer
     ## How many frames smoothing over frames has drawn since a cut.
     before_count int = 0
     before_vp gfx3d.Mat4? = none
+    ## What the software renderer's eye has come to (std.gfx3d.77).
+    eye float = 1.0
 
 ## The GPU when there is one std.gfx3d supports, else the CPU. `AIL_3D=software`
 ## picks the CPU.
@@ -198,6 +200,9 @@ pub fn Renderer.capture_side(
     seen.bloom = none
     seen.smoothing = none
     seen.look = none
+    if g := seen.grade
+        # The eye neither moves nor is used (std.gfx3d.77).
+        seen.grade = gfx3d.Grade(exposure: g.exposure, tone: g.tone)
     seen.camera = gfx3d.cube_camera(at, side, near: near)
     drawn := self.render(seen, size, size)?
     # A side of the surroundings is the view turned left to right.
@@ -505,9 +510,21 @@ pub fn Renderer.timings(self) gfx3d.Timings?
 fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
     start := time.mono_ns()
     mut px := List[u8]()
+    adapt := scene.adapting()
+    mut eye := 1.0
+    if how := adapt
+        eye = if how.cut then 1.0 else self.eye
     if scene.smoothing == none
         # A frame without smoothing, as `capture` draws, leaves the last one be.
-        px = soft.draw(self.meshes, scene, w, h, textures: self.textures, shaders: self.shaders)
+        px = soft.draw(
+            self.meshes,
+            scene,
+            w,
+            h,
+            textures: self.textures,
+            shaders: self.shaders,
+            eye: eye,
+        )
     else
         if how := scene.smoothing
             if how.cut
@@ -520,6 +537,7 @@ fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
             textures: self.textures,
             shaders: self.shaders,
             count: self.before_count,
+            eye: eye,
         )
         self.before_count += 1
         px = now
@@ -531,6 +549,8 @@ fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
         self.before_depth = depth
         self.before_w = w
         self.before_vp = scene.camera.view_proj
+    if how := adapt
+        self.eye = gfx3d.eye_next(how, eye, gfx3d.metered(px, w, h))
     if block := scene.look_block(w, h)
         px = soft.graded(px, block, w, h)
     spent := (time.mono_ns() - start).to_float() / 1000000.0

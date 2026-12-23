@@ -795,6 +795,22 @@ grey) * saturation`, then `(c - 0.5) * contrast + 0.5`, then is multiplied by
 nothing and costs nothing (`Scene.look_block` is `none`); `capture` draws
 without the look. *(ADR 1745)*
 
+**std.gfx3d.77** — `Grade.adapt`, `none` by default, lets the exposure follow
+how bright the frames come out. `Adapt` has `aim` (0.2), `least` (0.25),
+`most` (4), `speed` (0.05) and `cut` (false). A renderer keeps an eye, 1 at
+first. A frame of a scene that adapts is drawn with `Grade.exposure` times
+the eye, or times 1 with `cut`. The frame is then measured, after smoothing
+(std.gfx3d.70) and before the look (std.gfx3d.73): `metered` is the mean
+over `METER`, 16, by 16 pixels, the pixel of place `(i, j)` being `((i + 0.5)
+* w / 16, (j + 0.5) * h / 16)` rounded down, of `0.2126 r + 0.7152 g + 0.0722
+b` with each screen value decoded by a gamma of 2.2. The eye becomes
+`eye_next`: the eye the frame was drawn with times `(aim / seen)` to the
+power `speed`, or `aim / seen` itself with `cut`, where `seen` is the
+measure and at least 0.001, held between `least` and `most`. A frame takes
+the eye left by the frame before it; a window that does not wait for the GPU
+(std.gfx3d.64) may take the one before that. Frames of scenes that do not
+adapt, and `capture`, neither use nor move the eye. *(ADR 1747)*
+
 Each pixel then gains the sun's color times `diffuse`, `shafts` and the mean
 of the 5 by 5 texels around it. Along each axis the pixel lies `u = (x + 0.5)
 / 4 - 1` texels in; the five start one before `floor(u)` and count `1 - f`, 1,
@@ -1734,4 +1750,14 @@ fn main() ! render.RenderError
     print(frame.pixel(4, 4) == 0x4b4b4bff)
     scene.look = gfx3d.Look()
     print(scene.look_block(8, 8) == none)
+```
+
+```ail rules=std.gfx3d.77
+use std.gfx3d
+
+fn main()
+    how := gfx3d.Adapt(speed: 0.5)
+    print(gfx3d.eye_next(how, 1.0, 0.05))
+    print(gfx3d.eye_next(gfx3d.Adapt(cut: true), 1.0, 0.1))
+    print(gfx3d.eye_next(how, 1.0, 0.0))
 ```
