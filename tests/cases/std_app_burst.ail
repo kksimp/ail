@@ -1,0 +1,40 @@
+## std.app.54: events that wait are handled before the view is built again, and
+## a run of `move` or `scroll` events arrives as one, in order with the rest.
+use std.app
+
+struct Pane
+    scrolled float
+    scrolls int
+    seen List[str]
+    views str
+    released bool
+
+impl app.App for Pane
+    fn update(mut self, ev app.Event)
+        if ev.kind == app.EventKind.Paste
+            self.views = ev.text
+            return
+        if ev.kind == app.EventKind.Scroll
+            self.scrolled += ev.dy
+            self.scrolls += 1
+            time.sleep_ms(2)
+        if ev.kind == app.EventKind.Move or ev.kind == app.EventKind.Down or ev.kind == app.EventKind.Up
+            step := "{app.kind_name(ev.kind)} {ev.x}"
+            # Moves that were not joined count as one step: the last of the run.
+            if ev.kind == app.EventKind.Move and not self.seen.is_empty() and self.seen[self.seen.len() - 1].starts_with("move")
+                self.seen[self.seen.len() - 1] = step
+            else
+                self.seen.push(step)
+        if ev.kind == app.EventKind.Up
+            self.released = true
+
+    fn view(self) app.Node
+        app.label(if self.released then "released" else "{self.scrolled}")
+
+fn main() !
+    ail := env.get("AIL") else (env.get("AIL_BINARY") else "ail")
+    mut pane := Pane(scrolled: 0.0, scrolls: 0, seen: List[str](), views: "", released: false)
+    app.run_host(mut pane, ail, ["run", "tests/app/burst_host.ail"])?
+    print("{pane.scrolled} {pane.scrolls < 100}")
+    print(pane.seen.join(", "))
+    print("{(pane.views.to_int() else 1000) < 50}")
