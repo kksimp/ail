@@ -1,0 +1,97 @@
+## std.gfx3d.35 to .37 in a window: resizes a view 60 times, draws it with two
+## pixels a point, closes it, opens it again and closes it. Says how far it got
+## on stderr; `tools/job3d/views.sh` measures the two processes meanwhile.
+use std.app
+use std.gfx3d
+use std.gfx3d.render
+use std.gfx3d.viewport
+
+struct Views
+    view viewport.Viewport
+    renderer render.Renderer
+    cube int
+    frames int
+    open bool
+
+fn Views.scene(self) gfx3d.Scene
+    cam := gfx3d.camera(
+        gfx3d.v3(2.0, 2.0, 3.0),
+        gfx3d.v3(0.0, 0.0, 0.0),
+        45.0,
+        self.view.w.to_float() / self.view.h.to_float(),
+    )
+    gfx3d.scene(
+        cam,
+        [gfx3d.Instance(mesh: self.cube, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x2f6fb0)],
+        0x400000,
+    )
+
+fn Views.draw(mut self)
+    s := self.scene()
+    self.view.show(mut self.renderer, s)
+
+fn Views.note(self, step str)
+    pw, ph := self.view.pixel_size()
+    io.eprint("step {step}: {self.view.w}x{self.view.h} points, {pw}x{ph} pixels, {self.view.shared_frames} shared, {self.view.copied_frames} copied")
+
+impl app.App for Views
+    fn update(mut self, ev app.Event)
+        dt := self.view.tick(ev) else return
+        _ := dt
+        self.frames += 1
+        f := self.frames
+        if f <= 300 and f % 5 == 0
+            if f % 10 == 0
+                self.view.resize(640, 480)
+            else
+                self.view.resize(400, 300)
+            if f == 50
+                self.note("warm")
+            if f == 300
+                self.note("resized")
+        elif f == 320
+            self.view.resize(400, 300)
+            self.view.set_scale(2.0)
+        elif f == 340
+            self.note("dense")
+        elif f == 420
+            self.view.close(mut self.renderer)
+            self.note("reopening")
+        elif f == 440
+            self.view.close(mut self.renderer)
+            self.open = false
+            self.note("closed")
+            return
+        self.draw()
+
+    fn view(self) app.Node
+        if not self.open
+            return app.label("closed")
+        # A square in the bottom right corner, in points: it shows that ops stay
+        # in points over a view with more pixels.
+        corner := app.Op.Fill(
+            x: self.view.w.to_float() - 30.0,
+            y: self.view.h.to_float() - 30.0,
+            w: 30.0,
+            h: 30.0,
+            color: 0x00ff00,
+        )
+        self.view.node([corner])
+
+    fn title(self) str
+        "AIL views"
+
+    fn lines(mut self) List[str]
+        self.view.lines()
+
+fn main() ! app.AppError
+    mut r := render.open()
+    cube := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    mut m := Views(
+        view: viewport.new("v", 640, 480),
+        renderer: r,
+        cube: cube,
+        frames: 0,
+        open: true,
+    )
+    app.run(mut m)?

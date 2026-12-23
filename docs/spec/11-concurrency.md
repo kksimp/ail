@@ -1054,7 +1054,7 @@ others at a lower one. Only the time of a region changes: results, traps and eff
 `conc.par.1`. *(ADR 1327, amended)*
 
 
-**conc.par.24** — A block of 232 to 16944 bytes (a list of 30 to 2,116 numbers, a task record) a
+**conc.par.24** — A block of 232 to 16960 bytes (a list of 30 to 2,118 numbers, a task record) a
 task allocates comes from the running thread's own cache, as a small block does (ADR 0943),
 and no lock is taken once a refill has put blocks in it; a refill takes up to 32 KiB of such blocks
 at a time: whole batches of free blocks, at least four, several new pages for a size of a few blocks
@@ -1062,9 +1062,11 @@ a page, or a whole new span of the larger sizes. A larger block of up to six pag
 list of about 12,700 numbers) is cut from the running thread's own run of 16 pages, taken under one
 lock and counted when taken; a collection hands back the part not yet cut. Each run a thread takes
 doubles its next one, up to 64 pages and a 64th of the heap goal, and a collection halves it; from a
-run of 32 or 64 pages blocks of up to 8 or 16 pages are cut too. On macOS with performance and efficiency cores, and with `AIL_THREADS` unset, the pool
+run of 32 or 64 pages blocks of up to 8 or 16 pages are cut too. A run longer than 16 pages takes
+the lowest free run of 16 pages or more, short of its size or not, so free pages the heap has kept
+are used before higher ones. On macOS with performance and efficiency cores, and with `AIL_THREADS` unset, the pool
 is as large as the performance cores, and its workers ask for the interactive quality of service.
-This changes how long a region takes and nothing else (`conc.par.1`). *(ADR 1348, ADR 1488, amended by issues 2727 and 2640)*
+This changes how long a region takes and nothing else (`conc.par.1`). *(ADR 1348, ADR 1488, amended by issues 2727, 2640 and 3079)*
 
 ```ail rules=conc.par.24
 fn row(i int, n int) float

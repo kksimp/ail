@@ -115,6 +115,10 @@ pub struct Checker
     ## Every name `add_local` has bound in this checker: a name missing here is in no scope, so `local`
     ## answers it without a scan (a function of 100,000 bindings would otherwise take quadratic time).
     pub ever_named Set[str]
+    ## What the program's `use` lines name, worked out once (`std_module`): the standard modules by the name they are
+    ## imported under, and the names the other `use` lines take, those of a loaded package's modules left out.
+    std_uses Map[str, str]
+    other_uses Set[str]
     ## `ail api --locals/--type` facts (api.loc.1, api.type.1): recorded only
     ## by the last pass of `analyze(p, true)`. `anchors` and `bound` are by
     ## local index; locals below `anchored` have an anchor.
@@ -285,6 +289,8 @@ pub fn new_checker(p ast.Program) Checker
         requires_pos: none,
         locals: [],
         ever_named: Set[str](),
+        std_uses: std_uses(p),
+        other_uses: other_uses(p),
         record: false,
         anchored: 0,
         anchors: Map[int, ast.Pos](),
@@ -1554,30 +1560,49 @@ fn Checker.file_of(self, at ast.Pos) str
 ## name, or the standard module called `n` unless the program declares or
 ## imports something else under that name.
 fn Checker.std_module(self, n str) str?
-    for u in self.prog.uses
-        if u.path.len() == 2 and u.path[0].name == "std"
-            alias := u.alias?.name else u.path[1].name
-            if alias == n and STD_MODULES.contains(u.path[1].name)
-                return u.path[1].name
+    if m := self.std_uses.get(n)
+        return m
     if self.types.contains(n)
         or self.traits.contains(n)
         or self.consts.contains(n)
         or self.fns.contains(n)
         return none
-    for u in self.prog.uses
-        alias := u.alias?.name else u.path[u.path.len() - 1].name
-        # A package module's `use` is per file, and the loader has already qualified that file's references
-        # to it (mod.use.1). It must not take the name from other files or the standard types (kksimp/ail#2758).
-        if alias == n and not self.package_module(u)
-            return none
+    if self.other_uses.contains(n)
+        return none
     if STD_MODULES.contains(n) then n else none
 
-## Whether `u` imports a module of the program or of a dependency that was loaded.
-fn Checker.package_module(self, u ast.Use) bool
-    if u.path.len() == 0 or u.path[0].name == "std"
+## The standard modules the program imports, by the name each is used under; the first `use` of a name counts.
+fn std_uses(prog ast.Program) Map[str, str]
+    mut out := Map[str, str]()
+    for u in prog.uses
+        if u.path.len() == 2 and u.path[0].name == "std"
+            alias := u.alias?.name else u.path[1].name
+            if STD_MODULES.contains(u.path[1].name) and not out.contains(alias)
+                out[alias] = u.path[1].name
+    out
+
+## The names the program's other `use` lines take. A package module's `use` is per file, and the loader has already
+## qualified that file's references to it (mod.use.1). It must not take the name from other files or the standard
+## types (kksimp/ail#2758).
+fn other_uses(prog ast.Program) Set[str]
+    mut out := Set[str]()
+    # A module is imported by many files: each path is looked up once.
+    mut packages := Map[str, bool]()
+    for u in prog.uses
+        if u.path.len() == 0
+            continue
+        dotted := [p.name for p in u.path].join(".")
+        if not packages.contains(dotted)
+            packages[dotted] = package_module(prog, u.path[0].name, dotted)
+        if not (packages.get(dotted) else false)
+            out.add(u.alias?.name else u.path[u.path.len() - 1].name)
+    out
+
+## Whether the path `dotted`, whose first part is `head`, is a module of the program or of a loaded dependency.
+fn package_module(prog ast.Program, head str, dotted str) bool
+    if head == "std"
         return false
-    dotted := [p.name for p in u.path].join(".")
-    for f in self.prog.files
+    for f in prog.files
         if f.module == dotted
             or (not f.module.starts_with("std.") and f.module.ends_with(".{dotted}"))
             return true

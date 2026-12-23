@@ -18,11 +18,13 @@ pub fn remat_branch_compares(f Func) Func
     mut uses := [0 for _ in 0..f.vals.len()]
     for blk in f.blocks
         for i in blk.insts
-            for u in i.operands()
+            for op_k in 0..i.argc()
+                u := i.arg(op_k)
                 uses[u] += 1
         for u in blk.term.uses()
             uses[u] += 1
-    mut g := f
+    # Copied at the first compare that needs it: most functions have none.
+    mut g := Func(name: "", params: [], ret: Ty.Unit, blocks: [], vals: [], names: [])
     mut copied := List[int]()
     for b in 0..f.blocks.len()
         blk := f.blocks[b]
@@ -38,6 +40,8 @@ pub fn remat_branch_compares(f Func) Func
         orig := f.blocks[d.block].insts[d.at]
         if not FUSED_COMPARES.contains(orig.op)
             continue
+        if copied.len() == 0
+            g = f
         g.vals.push(f.vals[c])
         g.names.push("")
         nc := g.vals.len() - 1

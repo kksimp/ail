@@ -1,0 +1,113 @@
+## The last passes, one function at a time (#2896). They run after every pass that looks across functions, and each
+## only makes a function longer: frees of strings (scopefree.ail), allocations at their call sites
+## (lower_allocfast.ail), fused loop bounds (boundfuse.ail), stop points in loops (gcpoll.ail) and store barriers
+## (lower_barrier.ail). Over a whole program they add more than half to the module, so a build runs them on a
+## function just before its code is written, and the module is never held in its longest form: `optimize_early`
+## leaves the work in `Module.late`, and the code generators take it (`take_late`) and call `finish` before each
+## function. `optimize` does it for every function at once, for a caller that reads the module.
+
+## What the passes read of the module besides the function they change, and which of them run.
+pub struct Late
+    ## Whether there is anything to do.
+    on bool
+    frees bool
+    ## The body of `rt.free_str`, copied to each free when the module has it.
+    free_copy bool
+    free_body Func
+    ## Which string parameters a call reads and does not keep (`sf_summaries`).
+    reads Map[str, List[bool]]
+    ## The allocation leaves, none when that pass is off, and their copies for constant arguments.
+    leaves Map[str, Func]
+    specs Map[str, Func]
+    fuse bool
+    polls bool
+    barriers bool
+    ## `AIL_GC_BARRIERS=always`.
+    always bool
+    ## Which calls can recurse (recurse.ail).
+    rec Recursion
+
+## No work left: the module is as the code generators read it.
+pub fn no_late() Late
+    Late(
+        on: false,
+        frees: false,
+        free_copy: false,
+        free_body: Func(name: "", params: [], ret: Ty.Unit, blocks: [], vals: [], names: []),
+        reads: Map[str, List[bool]](),
+        leaves: Map[str, Func](),
+        specs: Map[str, Func](),
+        fuse: false,
+        polls: false,
+        barriers: false,
+        always: false,
+        rec: no_recursion(),
+    )
+
+## The late work of `m`, read while it still has every function: `drop_unused` may take a body that is copied here.
+fn plan_late(m Module) Late
+    mut late := no_late()
+    late.on = true
+    late.frees = scope_free_on(m)
+    if late.frees
+        # A dump of the program's MIR has no runtime functions: the frees stay calls there.
+        for k in 0..m.funcs.len()
+            if m.funcs[k].name == "rt.free_str"
+                late.free_copy = true
+                late.free_body = m.funcs[k]
+        late.reads = sf_summaries(m)
+    late.leaves = alloc_leaves(m)
+    late.fuse = not opt_off("fuse")
+    late.polls = gc_polls_on(m)
+    late.barriers = gc_barriers_on(m)
+    late.always = (env.get("AIL_GC_BARRIERS") else "") == "always"
+    late
+
+## The functions the late passes may still call: `drop_unused` keeps them.
+fn Late.calls(self) Set[str]
+    mut out := Set[str]()
+    if self.polls
+        out.add(GC_POLL)
+    if self.barriers
+        out.add(GC_WB)
+        out.add(GC_WB_RANGE)
+    if self.frees and not self.free_copy
+        out.add("rt.free_str")
+    for blk in self.free_body.blocks
+        for i in blk.insts
+            if i.op == "call"
+                out.add(i.name)
+    out
+
+## The late work `m` still has, taken out of it: the caller runs `finish` on every function.
+pub fn take_late(mut m Module) Late
+    late := m.late
+    m.late = no_late()
+    late
+
+## The late passes on function `k` of `m`.
+pub fn Late.finish(mut self, mut m Module, k int)
+    if not self.on
+        return
+    if not m.funcs[k].name.starts_with("rt.")
+        if self.frees
+            sf_func(mut m.funcs[k], self.reads, self.free_copy, self.free_body, mut m.sites)
+        if self.leaves.len() > 0
+            if af_func(mut m.funcs[k], self.leaves, mut self.specs)
+                merge_blocks_in(mut m.funcs[k])
+        if self.fuse
+            fuse_loops(mut m.funcs[k])
+        # Last, after every loop pass (mem.gc.2).
+        if self.polls
+            gc_poll_loops(mut m.funcs[k])
+        if self.barriers
+            wb_func(mut m.funcs[k], self.always)
+        self.rec.mark(mut m.funcs[k], mut m.sites)
+    for err in verify(m.funcs[k])
+        unreachable("native.build.2: invalid MIR after the late passes: {m.funcs[k].name}: {err}")
+
+## The late passes on every function of `m`.
+pub fn finish_all(mut m Module)
+    mut late := take_late(mut m)
+    for k in 0..m.funcs.len()
+        late.finish(mut m, k)

@@ -500,11 +500,28 @@ pub struct Movie
     pub timescale int
     pub tracks List[Track]
 
+## The byte at `at`, or 0 outside the file (a damaged size or count can point anywhere).
+fn byte_at(b bytes, at int) int
+    if at >= 0 and at < b.len() then b[at].to_int() else 0
+
+## The `n`-byte big-endian number at `at`; bytes outside the file count as 0. Capped at 2^48, far
+## past any real offset or time, so that sums and products of them don't overflow.
 fn rd_be(b bytes, at int, n int) int
     mut v := 0
     for i in 0..n
-        v = v * 256 + b[at + i].to_int()
+        v = (v * 256 + byte_at(b, at + i)).min(1.shl(48))
     v
+
+## The 4 bytes at `at` as text, or "" outside the file.
+fn name_at(b bytes, at int) str
+    if at >= 0 and at + 4 <= b.len() then b[at..at + 4].text() else ""
+
+## A table's entry count, checked against the bytes from `at` to the end of the file (`width`
+## bytes an entry).
+fn entries(b bytes, at int, count int, width int) int ! ReadError
+    if count > (b.len() - at).max(0) / width
+        return ReadError(why: "a table of {count} entries runs past the end of the file")
+    count
 
 ## The boxes in `b[a..e]`: (name, start of the contents, end).
 fn boxes_in(b bytes, a int, e int) List[(str, int, int)]
@@ -520,7 +537,7 @@ fn boxes_in(b bytes, a int, e int) List[(str, int, int)]
             head = 16
         elif size == 0
             size = e - pos
-        if size < head or pos + size > e
+        if size < head or size > e - pos
             break
         out.push((b[pos + 4..pos + 8].text(), pos + head, pos + size))
         pos += size
@@ -542,12 +559,18 @@ pub fn read(b bytes) Movie ! ReadError
     mut timescale := 1000
     mh, _ := child(b, ms, me, "mvhd")
     if mh >= 0
-        timescale = if b[mh].to_int() == 1 then rd_be(b, mh + 20, 4) else rd_be(b, mh + 12, 4)
+        timescale = if byte_at(b, mh) == 1 then rd_be(b, mh + 20, 4) else rd_be(b, mh + 12, 4)
     mut tracks := List[Track]()
+    mut samples := 0
     for x in boxes_in(b, ms, me)
         n, ts, te := x
         if n == "trak"
-            tracks.push(track(b, ts, te)?)
+            t := track(b, ts, te)?
+            samples += t.sizes.len()
+            ## tracks of fixed-size samples need no table bytes; together they still fit the file
+            if samples > b.len()
+                return ReadError(why: "more samples than the file has bytes")
+            tracks.push(t)
     Movie(timescale: timescale, tracks: tracks)
 
 fn track(b bytes, ts int, te int) Track ! ReadError
@@ -569,12 +592,12 @@ fn track(b bytes, ts int, te int) Track ! ReadError
     if es >= 0
         ls, _ := child(b, es, ee, "elst")
         if ls >= 0
-            v := b[ls].to_int()
-            count := rd_be(b, ls + 4, 4)
+            v := byte_at(b, ls)
+            count := entries(b, ls + 8, rd_be(b, ls + 4, 4), if v == 1 then 20 else 12)?
             mut at := ls + 8
             for _ in 0..count
                 sat := if v == 1 then at + 8 else at + 4
-                empty := b[sat].to_int() >= 128
+                empty := byte_at(b, sat) >= 128
                 len := if v == 1 then rd_be(b, at, 8) else rd_be(b, at, 4)
                 start := if empty then -1 elif v == 1 then rd_be(b, sat, 8) else rd_be(b, sat, 4)
                 at += if v == 1 then 20 else 12
@@ -589,7 +612,7 @@ fn track(b bytes, ts int, te int) Track ! ReadError
         return ReadError(why: "a track with no mdia box")
     hs, _ := child(b, ds, de, "mdhd")
     if hs >= 0
-        if b[hs].to_int() == 1
+        if byte_at(b, hs) == 1
             t.timescale = rd_be(b, hs + 20, 4)
             t.duration = rd_be(b, hs + 24, 8)
         else
@@ -597,7 +620,7 @@ fn track(b bytes, ts int, te int) Track ! ReadError
             t.duration = rd_be(b, hs + 16, 4)
     hd, _ := child(b, ds, de, "hdlr")
     if hd >= 0
-        t.kind = b[hd + 8..hd + 12].text()
+        t.kind = name_at(b, hd + 8)
     ns, ne := child(b, ds, de, "minf")
     if ns < 0
         return t
@@ -609,7 +632,7 @@ fn track(b bytes, ts int, te int) Track ! ReadError
     if ds2 >= 0 and ds2 + 16 <= de2
         entry := ds2 + 8
         esize := rd_be(b, entry, 4)
-        t.codec = b[entry + 4..entry + 8].text()
+        t.codec = name_at(b, entry + 4)
         if t.kind == "soun" and entry + 36 <= de2
             t.channels = rd_be(b, entry + 24, 2)
             t.rate = rd_be(b, entry + 32, 2)
@@ -628,38 +651,50 @@ fn track(b bytes, ts int, te int) Track ! ReadError
     if zs >= 0
         fixed := rd_be(b, zs + 4, 4)
         count := rd_be(b, zs + 8, 4)
+        if fixed != 0 and count > b.len() / fixed
+            return ReadError(why: "{count} samples of {fixed} bytes don't fit the file")
+        if fixed == 0
+            _ := entries(b, zs + 12, count, 4)?
         for i in 0..count
             sizes.push(if fixed != 0 then fixed else rd_be(b, zs + 12 + 4 * i, 4))
     else
         z2, _ := child(b, ss, se, "stz2")
         if z2 >= 0
-            field := b[z2 + 7].to_int()
+            field := byte_at(b, z2 + 7)
+            if field != 4 and field != 8 and field != 16
+                return ReadError(why: "a stz2 field of {field} bits")
             count := rd_be(b, z2 + 8, 4)
+            if count > (b.len() - z2 - 12).max(0) * 8 / field
+                return ReadError(why: "a table of {count} entries runs past the end of the file")
             for i in 0..count
                 v := if field == 16
                     rd_be(b, z2 + 12 + 2 * i, 2)
                 elif field == 8
-                    b[z2 + 12 + i].to_int()
+                    byte_at(b, z2 + 12 + i)
                 else
-                    b[z2 + 12 + i / 2].to_int().shr(if i % 2 == 0 then 4 else 0).bit_and(15)
+                    byte_at(b, z2 + 12 + i / 2).shr(if i % 2 == 0 then 4 else 0).bit_and(15)
                 sizes.push(v)
     ## chunk offsets
     mut chunks := List[int]()
     cs, _ := child(b, ss, se, "stco")
     if cs >= 0
-        for i in 0..rd_be(b, cs + 4, 4)
+        for i in 0..entries(b, cs + 8, rd_be(b, cs + 4, 4), 4)?
             chunks.push(rd_be(b, cs + 8 + 4 * i, 4))
     else
         c6, _ := child(b, ss, se, "co64")
         if c6 >= 0
-            for i in 0..rd_be(b, c6 + 4, 4)
+            for i in 0..entries(b, c6 + 8, rd_be(b, c6 + 4, 4), 8)?
                 chunks.push(rd_be(b, c6 + 8 + 8 * i, 8))
     ## samples to chunks: runs of (first chunk, samples a chunk)
     sc, _ := child(b, ss, se, "stsc")
     mut runs := List[(int, int)]()
     if sc >= 0
-        for i in 0..rd_be(b, sc + 4, 4)
-            runs.push((rd_be(b, sc + 8 + 12 * i, 4) - 1, rd_be(b, sc + 12 + 12 * i, 4)))
+        for i in 0..entries(b, sc + 8, rd_be(b, sc + 4, 4), 12)?
+            first := rd_be(b, sc + 8 + 12 * i, 4) - 1
+            ## the runs go up through the chunks (ISO/IEC 14496-12, 8.7.4)
+            if first < 0 or (runs.len() > 0 and first <= runs[runs.len() - 1].0)
+                return ReadError(why: "the sample-to-chunk runs are out of order")
+            runs.push((first, rd_be(b, sc + 12 + 12 * i, 4)))
     mut offsets := List[int]()
     mut si := 0
     for r in 0..runs.len()
@@ -698,25 +733,25 @@ fn desc_len(b bytes, at int, e int)(int, int)
 fn esds(b bytes, a int, e int, mut t Track)
     mut pos := a
     while pos + 2 <= e
-        tag := b[pos].to_int()
+        tag := byte_at(b, pos)
         len, n := desc_len(b, pos + 1, e)
         body := pos + 1 + n
         if tag == 3
             ## ES_Descriptor: id, flags, then optional fields and the inner descriptors
-            flags := b[body + 2].to_int()
+            flags := byte_at(b, body + 2)
             mut p := body + 3
             if flags.bit_and(128) != 0
                 p += 2
             if flags.bit_and(64) != 0
-                p += 1 + b[p].to_int()
+                p += 1 + byte_at(b, p)
             if flags.bit_and(32) != 0
                 p += 2
             pos = p
         elif tag == 4
-            t.object_type = b[body].to_int()
+            t.object_type = byte_at(b, body)
             pos = body + 13
         elif tag == 5
-            t.config = b[body..(body + len).min(e)]
+            t.config = b[body.min(e)..(body + len).min(e)]
             return
         else
             pos = body + len

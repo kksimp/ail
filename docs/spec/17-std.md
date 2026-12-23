@@ -229,8 +229,9 @@ missing parents. An existing directory is not a failure. *(ADR 0157)*
 below `dir` at any depth, each as `dir` joined with its path below it
 (`path.join`), sorted by bytes. Directories are not listed, names that start
 with `.` are, and a symbolic link to a directory is listed, not followed.
-Any directory that can't be read fails with that directory's path.
-*(ADR 0281)*
+Any directory that can't be read fails with that directory's path. On Linux
+and macOS a directory below `dir` whose path is longer than the system accepts
+is one of these, with kind `other`. *(ADR 0281)*
 
 **std.fs.9** — `glob(pattern str) List[str]` returns the existing paths
 that match `pattern`, sorted by bytes, without duplicates. The pattern's

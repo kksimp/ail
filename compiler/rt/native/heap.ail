@@ -73,16 +73,22 @@ HE_ATOMIC := 496
 # address (4K aliasing): 30% slower. 9 lines (576 bytes) a page keeps pages
 # up to 6 apart, either way round, at least 512 bytes from each other there.
 PAGE := 16960
+## Where each page starts within a cache line: 8 bytes before its end, so the payload after
+## a page's first header starts a line, and so does that of every block whose size is a
+## multiple of 64 bytes (all classes above 256 bytes, and large spans). A list's elements
+## began 8 bytes into a line before, and half of the 32-byte loads over a large list
+## read two lines (ADR 1158).
+PAGE_AT := 56
 MAX_SMALL := 8192
 ## Blocks above `MAX_SMALL` up to this are mid-size: classes 37-40 (10240,
-## 12288, 14336 and 16944 bytes), packed in spans of several pages (`mid_pages`) so a
+## 12288, 14336 and 16960 bytes), packed in spans of several pages (`mid_pages`) so a
 ## block above half a page does not take a whole page. Larger ones are large
 ## spans. With threads, mid-size blocks come from the running thread's cache as
 ## smaller ones do (conc.par.24): a refill takes a whole span or several free blocks.
-## Class 40 (slot `LEAF`, which no leaf class uses) is a page less 16 bytes, so a list
+## Class 40 (slot `LEAF`, which no leaf class uses) is a whole page, so a list
 ## of 2,048 numbers (16,400 bytes with its header) is mid-size: a large span takes the
 ## shared lock, which threads making such lists at once queued on.
-MID_MAX := 16944
+MID_MAX := 16960
 MIN_THRESH := 33554432
 ## A thread's run of pages for large blocks (#2727, conc.par.24): words of its cache
 ## (`heap_tb`; words 1-7 and 11-31 of a cache are free). `TB_LCUR` to `TB_LEND` is the
@@ -202,13 +208,13 @@ fn heap_init(top int)
     store64(global(HEAP), m)
     store64(global(STACK_TOP), top)
     mut size := 17179869184
-    mut base := heap_reserve_region(size + PAGE)
+    mut base := heap_reserve_region(size + 2 * PAGE)
     while base < 0 and size > 67108864
         size = size / 2
-        base = heap_reserve_region(size + PAGE)
+        base = heap_reserve_region(size + 2 * PAGE)
     if base < 0
         fail(1, 0, 0)
-    aligned := (base + PAGE - 1) / PAGE * PAGE
+    aligned := (base + PAGE - 1) / PAGE * PAGE + PAGE_AT
     hset(H_BASE, aligned)
     hset(H_TOP, aligned)
     hset(H_COMMIT, aligned)
@@ -258,7 +264,7 @@ fn class_size(idx int) int
     base + (j + 1) * (base / 4)
 
 ## Pages in one span of mid-size class `idx`: the blocks per span waste under
-## 4% of it (8 of 10240 in 5 pages, 4 of 12288 in 3, 8 of 14336 in 7, 4 of 16944
+## 4% of it (8 of 10240 in 5 pages, 4 of 12288 in 3, 8 of 14336 in 7, 4 of 16960
 ## in 4).
 fn mid_pages(idx int) int
     if idx == 37
@@ -1162,12 +1168,26 @@ fn tb_large_take() bool
     s := heap_tb(heap_state())
     if load64(s + 8 * TB_LCUR) != 0
         tb_large_retire(s)
-    np := tb_run_grow(s)
+    want := tb_run_grow(s)
     # The count may collect, which hands every run back (`tb_flush`).
-    heap_account(np * PAGE)
+    heap_account(want * PAGE)
     if hs(H_MARKING) != 0
         return false
-    p := heap_pages(np, 0)
+    # A run longer than `LR_PAGES` takes the lowest free run that holds `LR_PAGES`, however
+    # short. Asking for all of it would step over the holes and use higher pages, which the
+    # collection then gives back and the next run faults in again (#3079).
+    mut np := want
+    mut p := 0
+    if want > LR_PAGES and hs(H_SWTOP) == 0 and hr_ready()
+        t := hr_take_upto(LR_PAGES, want)
+        if t >= 0
+            np = t.bit_and(255)
+            p = hs(H_BASE) + t.shr(8) * PAGE
+            hset(H_REUSED, 1)
+            hg_reuse(p, np)
+            hset(H_ALLOCD, hs(H_ALLOCD) - (want - np) * PAGE)
+    if p == 0
+        p = heap_pages(np, 0)
     lr_tag(p, np)
     store64(s + 8 * TB_LDIRTY, hs(H_REUSED))
     store64(s + 8 * TB_LEND, p + np * PAGE)

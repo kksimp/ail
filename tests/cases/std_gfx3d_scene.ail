@@ -52,7 +52,10 @@ fn main() ! render.RenderError
         r.set_overlay(block)
         print(block.offset(3).read())
         mem.free(block)
+    r.detach()
     print(r.can_present())
+    print(r.timings() != none)
+    textures()?
     words := [
         spirv.shadow_vertex_words(),
         spirv.shadow_fragment_words(),
@@ -61,6 +64,7 @@ fn main() ! render.RenderError
         spirv.overlay_vertex_words(),
         spirv.overlay_fragment_words(),
         spirv.cut_fragment_words(),
+        spirv.glow_fragment_words(),
     ]
     print(words.all(|w| w[0] == 0x07230203))
     # The SPIR-V magic number.
@@ -77,9 +81,40 @@ fn main() ! render.RenderError
     lamps(mut r)?
     relief(mut r)?
     leaves(mut r)?
+    sight()
+    batched()
+    bent(mut r)?
+    reach(mut r)?
+    tinted(mut r)?
+    hued(mut r)?
+    lit_windows(mut r)?
+    ground(mut r)?
+    foggy(mut r)?
 
 ## A bar stood up by pitch and roll, a camera that circles it, and a mesh
 ## replaced and removed (std.gfx3d.19, .20).
+## A texture replaced and removed (std.gfx3d.30), and one read with anisotropy
+## (std.gfx3d.31).
+fn textures() ! render.RenderError
+    mut r := render.software()
+    floor := r.add_mesh(gfx3d.box(6.0, 0.2, 6.0))
+    red := image.solid(8, 8, 0xff0000ff) else err
+        return render.RenderError(why: err.why)
+    green := image.solid(8, 8, 0x00ff00ff) else err
+        return render.RenderError(why: err.why)
+    paint := r.add_texture(red, anisotropy: 16)
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 3.0, 5.0), origin, 50.0, 1.0)
+    item := gfx3d.Instance(mesh: floor, at: origin, color: 0xffffff, texture: paint)
+    scene := gfx3d.scene(cam, [item], 0)
+    print(at_pixel(r.render(scene, 64, 64)?, 32, 32))
+    r.update_texture(paint, green)?
+    print(at_pixel(r.render(scene, 64, 64)?, 32, 32))
+    r.remove_texture(paint)?
+    print(at_pixel(r.render(scene, 64, 64)?, 32, 32))
+    r.update_texture(paint, green) else err
+        print(err.why)
+
 fn motion(mut r render.Renderer) ! render.RenderError
     origin := gfx3d.v3(0.0, 0.0, 0.0)
     light := gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 0.25, diffuse: 0.75)
@@ -254,6 +289,212 @@ fn leaves(mut r render.Renderer) ! render.RenderError
         32,
     ))
 
+## What a renderer may leave out: a box in view, one behind the camera, one far
+## to the side, one that only reaches in with a corner, and a mesh with none.
+fn sight()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+    low, high := gfx3d.box(2.0, 2.0, 2.0).bounds()
+    print("{low.x} {high.z}")
+    for x, z in [(0.0, 0.0), (0.0, 20.0), (40.0, 0.0), (3.6, 0.0)]
+        item := gfx3d.Instance(mesh: 0, at: gfx3d.v3(x, 0.0, z), color: 0)
+        print(cam.sees(item.model(), low, high))
+    a, b := gfx3d.empty_mesh().bounds()
+    print("{a.x} {b.y}")
+
+## Instances of one mesh and textures become one draw; see-through ones keep
+## their back-to-front order and join only a neighbour (std.gfx3d.11).
+fn batched()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 9.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+    items := [
+        gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xff0000),
+        gfx3d.Instance(mesh: 1, at: gfx3d.v3(1.0, 0.0, 0.0), color: 0),
+        gfx3d.Instance(mesh: 0, at: gfx3d.v3(2.0, 0.0, 0.0), color: 0),
+        gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 2.0), color: 0, alpha: 0.5),
+        gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 1.0), color: 0, alpha: 0.5),
+    ]
+    scene := gfx3d.scene(cam, items, 0)
+    for batch in scene.batches(scene.draw_order())
+        print("{batch.item}: {batch.items.len()}")
+    mut record := List[u8]()
+    scene.put_instance(2, mut record)
+    # The model matrix's last column starts at byte 48: x is 2.
+    print("{record.len() == gfx3d.INSTANCE_BYTES} {record[50]} {record[51]}")
+    order := scene.draw_order()
+    plan := scene.plan(order, order)
+    print("{plan.map.len()} {plan.main.len()} {plan.main[1].first} {plan.records.len()}")
+
+## A pole whose upper end a joint turns a quarter turn: the picture, what the
+## pointer hits, what a renderer may leave out and the draws all follow the pose
+## (std.gfx3d.26).
+fn bent(mut r render.Renderer) ! render.RenderError
+    mut pole := gfx3d.box(0.4, 2.0, 0.4)
+    for i in 0..pole.vertex_count()
+        pole.joints.extend([(if pole.positions[i * 3 + 1] > 0.0 then 1 else 0), 0, 0, 0])
+        pole.weights.extend([1.0, 0.0, 0.0, 0.0])
+    print("{pole.skinned()} {pole.joint_count()} {gfx3d.box(1.0, 1.0, 1.0).joint_count()}")
+    quarter := gfx3d.Mat4(m: [
+        0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ])
+    pose := [gfx3d.identity(), quarter]
+    now := pole.posed(pose)
+    low, high := now.bounds()
+    print("{(low.x * 10.0).round()} {(high.y * 10.0).round()}")
+    mesh := r.add_mesh(pole)
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 5.0), origin, 50.0, 1.0)
+    for bend in [List[gfx3d.Mat4](), pose]
+        item := gfx3d.Instance(mesh: mesh, at: origin, color: 0x00ff00, pose: bend)
+        scene := gfx3d.scene(cam, [item], 0)
+        img := r.render(scene, 64, 64)?
+        print("{at_pixel(img, 32, 22)} {at_pixel(img, 24, 39)} {r.pick(scene, 24.0, 39.0, 64, 64) else -1}")
+    a, b := pole.bounds()
+    item := gfx3d.Instance(mesh: 0, at: origin, color: 0, pose: pose)
+    wide, tall := item.reach(true, a, b)
+    print("{wide.x < -0.9} {tall.y > 0.9}")
+    scene := gfx3d.scene(cam, [item, gfx3d.Instance(mesh: 0, at: origin, color: 0)], 0)
+    order := scene.draw_order()
+    plan := scene.plan(order, order, joints: [2])
+    print("{plan.main.len()} {plan.main[0].bends} {plan.main[1].bends} {plan.joints.len()}")
+    print(
+        [
+            spirv.vertex_words(bends: true),
+            spirv.shadow_vertex_words(bends: true),
+            spirv.lit_vertex_words(bends: true),
+        ].all(|w| w[0] == 0x07230203),
+    )
+
+## Two blocks over a wide floor: with no reach both cast, with one only the near
+## block is mapped and the far one's floor is lit, and a block that does not
+## cast leaves its floor lit (std.gfx3d.27).
+fn reach(mut r render.Renderer) ! render.RenderError
+    floor := r.add_mesh(gfx3d.box(200.0, 0.2, 200.0))
+    block := r.add_mesh(gfx3d.box(1.0, 0.5, 1.0))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 30.0, 30.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    for far, casts in [(0.0, true), (40.0, true), (0.0, false)]
+        items := [
+            gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0x808080, casts: false),
+            gfx3d.Instance(mesh: block, at: gfx3d.v3(0.0, 2.0, 0.0), color: 0xff0000, casts: casts),
+            gfx3d.Instance(mesh: block, at: gfx3d.v3(-18.0, 2.0, -40.0), color: 0xff0000),
+        ]
+        light := gfx3d.Light(
+            dir: gfx3d.v3(0.0, -1.0, 0.0),
+            ambient: 0.25,
+            diffuse: 0.75,
+            shadows: true,
+            shadow_reach: far,
+        )
+        scene := gfx3d.Scene(camera: cam, items: items, light: light, background: 0)
+        img := r.render(scene, 128, 128)?
+        mut line := ""
+        for x, z in [(0.0, 0.0), (-18.0, -40.0)]
+            if p := cam.project(gfx3d.v3(x, 0.0, z), 128, 128)
+                seen := at_pixel(img, p.x.to_int(), p.y.to_int())
+                line = "{line}{seen} "
+        order := scene.draw_order()
+        mapped := scene.plan(order, order).map.len()
+        print("{line}{mapped}")
+
+## A white box whose top corners are red and bottom corners blue: the colors
+## blend across the face and stay when the mesh is bent (std.gfx3d.28).
+fn tinted(mut r render.Renderer) ! render.RenderError
+    mut card := gfx3d.box(2.0, 2.0, 0.1)
+    for i in 0..card.vertex_count()
+        top := card.positions[i * 3 + 1] > 0.0
+        card.colors.extend([(if top then 1.0 else 0.0), 0.0, (if top then 0.0 else 1.0)])
+        card.joints.extend([0, 0, 0, 0])
+        card.weights.extend([1.0, 0.0, 0.0, 0.0])
+    mesh := r.add_mesh(card)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    light := gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 0.5, diffuse: 0.5)
+    item := gfx3d.Instance(mesh: mesh, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xffffff)
+    img := r.render(gfx3d.Scene(camera: cam, items: [item], light: light, background: 0), 64, 64)?
+    print("{at_pixel(img, 32, 18)} {at_pixel(img, 32, 32)} {at_pixel(img, 32, 46)}")
+    print(card.posed([gfx3d.identity()]).colors.len() == card.colors.len())
+
+## A warm sun and a blue ambient light color what each of them lights
+## (std.gfx3d.32); glow stays the surface's own color.
+fn hued(mut r render.Renderer) ! render.RenderError
+    mesh := r.add_mesh(gfx3d.box(2.0, 2.0, 0.1))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    mut light := gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 0.4, diffuse: 0.6)
+    light.sun_color = 0xff8000
+    light.ambient_color = 0x0000ff
+    for glow in [0.0, 0.2]
+        item := gfx3d.Instance(mesh: mesh, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xffffff, glow: glow)
+        img := r.render(
+            gfx3d.Scene(camera: cam, items: [item], light: light, background: 0),
+            64,
+            64,
+        )?
+        print(at_pixel(img, 32, 32))
+
+## A window drawn by an emissive map: its colors are added whatever the light
+## does, so they are the same by day and in the dark (std.gfx3d.33).
+fn lit_windows(mut r render.Renderer) ! render.RenderError
+    mesh := r.add_mesh(gfx3d.box(2.0, 2.0, 0.1))
+    pane := image.solid(4, 4, 0x806000ff) else err
+        return render.RenderError(why: err.why)
+    panes := r.add_texture(pane)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    for strength in [0.5, 0.0]
+        light := gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: strength, diffuse: 0.0)
+        mut item := gfx3d.Instance(mesh: mesh, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x404040)
+        item.emissive = panes
+        img := r.render(
+            gfx3d.Scene(camera: cam, items: [item], light: light, background: 0),
+            64,
+            64,
+        )?
+        print(at_pixel(img, 32, 32))
+    r.remove_texture(panes)?
+
+## A ground of three layers mixed by a weight picture: red weights the left
+## third, green the middle and blue the right, and the opaque alpha of the
+## picture weighs no fourth layer (std.gfx3d.34).
+fn ground(mut r render.Renderer) ! render.RenderError
+    mesh := r.add_mesh(gfx3d.box(3.0, 2.0, 0.1))
+    mut layers := List[image.Image]()
+    for color in [0xff0000ff, 0x00ff00ff, 0x0000ffff]
+        one := image.solid(4, 4, color) else err
+            return render.RenderError(why: err.why)
+        layers.push(one)
+    mut weights := List[u8]()
+    for x in 0..48
+        for k in 0..4
+            weights.push((if k == x / 16 or k == 3 then 255 else 0).to_u8())
+    picture := image.image(48, 1, bytes.from_list(weights)) else err
+        return render.RenderError(why: err.why)
+    print("{gfx3d.layered(layers).more.len()} {gfx3d.weight_texture(picture).levels.len()}")
+    stack := r.add_layers(layers)
+    splat := r.add_weights(picture)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    light := gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 1.0, diffuse: 0.0)
+    mut item := gfx3d.Instance(mesh: mesh, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xffffff)
+    item.layers = stack
+    item.weights = splat
+    item.tile = 4.0
+    img := r.render(gfx3d.Scene(camera: cam, items: [item], light: light, background: 0), 64, 64)?
+    print("{at_pixel(img, 12, 32)} {at_pixel(img, 32, 32)} {at_pixel(img, 52, 32)}")
+    mut kept := false
+    r.update_texture(stack, layers[0]) else err
+        print(err.why)
+        kept = true
+    print(kept)
+    r.remove_texture(stack)?
+
+## A card 4 away behind fog of density ln 2 that starts 3 away is half fog; a
+## start past it leaves it clear (std.gfx3d.38).
+fn foggy(mut r render.Renderer) ! render.RenderError
+    mesh := r.add_mesh(gfx3d.box(2.0, 2.0, 0.1))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.05), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    light := gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 1.0, diffuse: 0.0)
+    item := gfx3d.Instance(mesh: mesh, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x000000)
+    for start in [3.0, 9.0]
+        mut scene := gfx3d.Scene(camera: cam, items: [item], light: light, background: 0)
+        scene.fog = gfx3d.Fog(color: 0xc8c8c8, density: 2.0.ln(), start: start)
+        img := r.render(scene, 64, 64)?
+        print(at_pixel(img, 32, 32))
+
 ## The floor under a floating box is lit by the ambient light alone when the
 ## light casts shadows (std.gfx3d.14).
 fn shade(mut r render.Renderer) ! render.RenderError
@@ -349,9 +590,20 @@ fn api()
     print(view.lines().len())
     print(view.failed == "")
     _ := view.node([])
+    views(mut view, mut r)
     lines()
     auto := render.open()
     print(auto.backend() != "")
+
+## std.gfx3d.35 to .37, with no window: sizes, the scale and `close`.
+fn views(mut view viewport.Viewport, mut r render.Renderer)
+    view.resize(40, 30)
+    view.set_scale(2.0)
+    pw, ph := view.pixel_size()
+    print("{view.w}x{view.h} points, {pw}x{ph} pixels")
+    view.close(mut r)
+    sent := view.lines()
+    print(sent.len() == 1 and sent[0].contains("\"viewoff\""))
 
 ## The shared mapping the copied frames go through, which needs no window.
 fn lines()
@@ -359,3 +611,4 @@ fn lines()
     print(host.surface_line(made, "map").contains("\"surface\""))
     print(host.present_line(1, "map").contains("\"present\""))
     host.drop_file(made)
+    host.unmap(made)

@@ -126,7 +126,7 @@ reserved 3, BT.601; 7 SMPTE 240M; 9 BT.2020 non-constant luminance), and each ch
 rounded half up. 4:2:2 chroma is upsampled across rows only, by 3:1. Matrix 8 (YCgCo, full range) follows H.273 equations 47 to 50,
 and matrix 12 (chromaticity-derived non-constant luminance) takes KR and KB from the colour primaries by equations 32 and 33, in
 single precision. Monochrome gives grey. `Unsupported`: YCgCo in limited range, matrices 10, 11 and 13 or more, item types other
-than `av01` and `grid`, construction method 2, and what `av1dec.decode` reports as unsupported (its other errors are `BadImage`).
+than `av01` and `grid`, construction method 2, a frame or grid of more than `image.MAX_PIXELS` pixels, and what `av1dec.decode` reports as unsupported (its other errors are `BadImage`).
 The transforms `irot`, `imir` and `clap` are not applied, as `jpeg.decode` leaves EXIF orientation alone; `decode_upright`
 (std.avif.13) applies them. *(ADR 1433)*
 

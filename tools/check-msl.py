@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Type-checks the Metal source of std/gfx3d/metal.ail with clang, so that a clash of
+names or types fails the gate on a machine with no Metal compiler. A stand-in for
+<metal_stdlib> declares just what the shaders use; the Mac's compiler has the last word."""
+
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+STUB = r"""
+#pragma clang diagnostic ignored "-Wunknown-attributes"
+typedef unsigned int uint;
+#define VECTOR(T, N) typedef T T##N __attribute__((ext_vector_type(N)))
+VECTOR(float, 2); VECTOR(float, 3); VECTOR(float, 4);
+VECTOR(uint, 2); VECTOR(uint, 4); VECTOR(int, 2); VECTOR(int, 4);
+struct packed_float2 { float v[2]; operator float2() const; };
+struct packed_float3 { float v[3]; operator float3() const; };
+struct float4x4 { float4 c[4]; };
+// C++ has no `float3(x, y, z)` for a vector type: `shaders` renames such calls to these.
+float2 make_float2(float, float); float2 make_float2(float2); float2 make_float2(packed_float2);
+float3 make_float3(float); float3 make_float3(float, float, float);
+float3 make_float3(float3); float3 make_float3(packed_float3);
+float4 make_float4(float); float4 make_float4(float, float, float, float);
+float4 make_float4(float2, float, float); float4 make_float4(float3, float);
+uint2 make_uint2(int, int);
+float4 operator*(float4x4, float4);
+float4x4 operator*(float4x4, float4x4);
+#define device
+#define constant const
+#define vertex
+#define fragment
+#define kernel
+struct sampler {};
+template <class T> struct texture2d { float4 sample(sampler, float2) const; };
+template <class T> struct depth2d { float read(uint2) const; };
+void discard_fragment();
+float dot(float2, float2); float dot(float3, float3); float dot(float4, float4);
+float length(float2); float length(float3);
+float3 normalize(float3); float3 cross(float3, float3);
+float3 dfdx(float3); float3 dfdy(float3); float2 dfdx(float2); float2 dfdy(float2);
+float max(float, float); float min(float, float); int clamp(int, int, int);
+float sign(float); float pow(float, float); float exp(float);
+float3 saturate(float3);
+float mix(float, float, float); float3 mix(float3, float3, float);
+"""
+
+
+def shaders(path):
+    text = path.read_text()
+    found = re.search(r'^SHADERS := """\n(.*?)\n    """$', text, re.M | re.S)
+    if not found:
+        sys.exit(f"{path}: no SHADERS string found")
+    body = found.group(1).replace("\\{", "{")
+    body = body.replace("#include <metal_stdlib>", "").replace("using namespace metal;", "")
+    body = re.sub(r"\b(float[234]|uint2)\(", r"make_\1(", body)
+    # Line 1 of the result is the string's first line in the .ail file.
+    line = text[: found.start(1)].count("\n") + 1
+    return f'#line {line} "{path.relative_to(ROOT)}"\n{body}\n'
+
+
+def main():
+    clang = shutil.which("clang++")
+    if clang is None:
+        print("check-msl: clang++ not found; skipping")
+        return 0
+    source = STUB + shaders(ROOT / "std/gfx3d/metal.ail")
+    done = subprocess.run(
+        [clang, "-x", "c++", "-std=c++17", "-fsyntax-only", "-"],
+        input=source,
+        text=True,
+        capture_output=True,
+    )
+    if done.returncode != 0:
+        print(done.stderr.strip())
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

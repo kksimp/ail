@@ -506,6 +506,8 @@ doc.set("id", Json.Str("x"))                   # replace or add a member (mut do
 doc.with_opt("bpm", t.bpm)                     # a copy: member set, or left out when none (json.query.7); doc.strs(k) List[str]?
 parse_json_lines("1\nbad\n\"x\"\n")          # List[Json]: every line that parses
 load_json[List[U]](path)?                      # a file decoded as T (FromJson); print_json(v) prints v as JSON (json.load.1-2)
+parse_json_view(text)?                         # JsonView, experimental, read-only: large documents, half the memory (json.view.1-5)
+for x in v.items()                             # also v.members(), v.get(k)?, v.int(k), v.to_json() to change or send it
 ```
 
 Variants: `Null`, `Bool(b)`, `Num(n float)`, `Str(s)`, `Arr(items)`,

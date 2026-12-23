@@ -25,7 +25,8 @@ AIL functions use the platform's C convention (System V AMD64, AAPCS64), so an
 registers go on the stack, 8 bytes each, in order, the first lowest; the
 caller reserves a 16-byte-aligned area below its frame for them and frees it
 after the call, and the callee reads them above its frame record (ADR 0533).
-Float arguments beyond the eighth aren't supported yet. Callee-saved registers are
+Integer and float arguments past their registers share that area in argument
+order (#3013); C calls still take at most eight floats. Callee-saved registers are
 the platform's, plus **xmm8–xmm13 on x86-64** between AIL functions (ADR 0385;
 an `extern` call treats them as clobbered). Variadic C calls follow ADR 1031.
 AIL structs are passed between AIL functions by pointer; to C they pass by
@@ -321,7 +322,8 @@ zeroed payload bytes with the header word before them; `rt.alloc_raw(n, kind)`
 skips the zeroing for blocks the caller fills before reading. `rt.init` reserves up
 to 16 GiB of address space (`mmap`, no-reserve; the size halves until it is
 accepted), cut into 16,960-byte pages with a page table (free, small page of class
-c, first or later page of a large span). Blocks up to 8192 bytes, header
+c, first or later page of a large span). A page starts 56 bytes into a cache line, so the payload of a
+block whose size is a multiple of 64 bytes starts a line (ADR 1158). Blocks up to 8192 bytes, header
 included, come from 36 size classes (16 to 256 in steps of 16, then four per
 doubling) with free lists; larger objects take whole pages. Failure to get
 memory traps `run.limit.2`.

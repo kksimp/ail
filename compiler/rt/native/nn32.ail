@@ -304,6 +304,9 @@ fn nn_scores32(
         return
     # Rows too wide for all the heads to stay in the second level of the cache, or for a group to stay in the first,
     # go in slices (`s32_slices`).
+    if s32_direct(bf, rep, hd)
+        s32_keys(d + 8 * len, qd, rep, kd, step, hd, n, scale, bf, ls)
+        return
     ks := s32_slice(rep, hd)
     if hd % 16 == 0 and ks >= S32_SLICE_MIN and ks < hd
         mut hb := if s32_share(4 * rep * hd) then (S32_SLICE_QS / (4 * hd) / 4 * 4).max(4) else rep
@@ -321,20 +324,89 @@ fn nn_scores32(
             else
                 kb2 := s32_slice(hn, hd)
                 if kb2 < hd
-                    s32_slices(out, q0, hn, kd, step, hd, n, scale, bf, kb2, ls)
+                    s32_slices(out, q0, hn, kd, step, hd, n, scale, bf, kb2, ls, false)
                 else
-                    s32_block(out, q0, hn, kd, step, hd, n, scale, bf, ls)
+                    s32_block(out, q0, hn, kd, step, hd, n, scale, bf, ls, false)
             h0 += hn
         return
-    s32_block(d + 8 * len, qd, rep, kd, step, hd, n, scale, bf, ls)
+    s32_block(d + 8 * len, qd, rep, kd, step, hd, n, scale, bf, ls, false)
+
+## The fewest numbers a row has for `s32_direct`: with 64 heads of 64 numbers the buffer was 7% faster, 256 were level.
+S32_DIRECT_MIN := 256
+
+## The most heads of bfloat16 rows `s32_direct` takes: with 64 heads widening once for all of them was 4% faster (its
+## conversion takes two steps a key, half precision's one).
+S32_DIRECT_BF := 32
+
+## Whether `rep` heads (at least four) go against the keys as they are in memory (`s32_keys`), each widened as it is
+## loaded, rather than against a buffer of widened keys: half precision and bfloat16 rows on x86-64. Four copies at once
+## on a 4-core x86-64 VM, GFLOP/s a core, buffer and as they are: F16 2,048 numbers by 4 heads 23 and 36, by 16 42 and
+## 62, by 64 60 and 69; BF16 by 4 23 and 38, by 16 45 and 56, by 64 60 and 61. A large list's data starts 8 bytes past a
+## 32-byte boundary, so half the loads of a `_singles` call's heads straddle two cache lines; with 6 numbers before the
+## first head they do not, and 64 heads ran 69 and 69 (F16), 69 and 66 (BF16). ARM64 keeps
+## the buffer until the kernels are timed there; `AIL_S32_DIRECT` 1 or 0 turns this on or off on either (found once a
+## thread and kept in its scratch words, `OS_S32` + 32, plus one).
+fn s32_direct(bf int, rep int, hd int) bool
+    if hd % 16 != 0 or hd < S32_DIRECT_MIN or bf == 2 or bf == 1 and rep > S32_DIRECT_BF
+        return false
+    cell := os_scratch(OS_S32)
+    mut v := load64(cell + 32)
+    if v == 0
+        v = if target() == 0 or target() == 3 then 2 else 1
+        e := os_env_get("AIL_S32_DIRECT")
+        if os_ok() and str_addr(e) != 0 and load64(str_addr(e)) > 0
+            v = s32_digits(str_addr(e) + 16, load64(str_addr(e))).min(1) + 1
+        store64(cell + 32, v)
+    v == 2
+
+## Numbers a slice of `s32_keys` holds with more than `S32_KEYS_WHOLE` heads: four heads of 1,024 singles and three keys
+## of 1,024 halves are 22 KiB, in the first level of the cache.
+S32_KEYS_SLICE := 1024
+
+## The most heads whose rows go whole when they fit `s32_heads()`: the partial sums a slice reads and writes again cost
+## more than it saves (2,048 numbers by 8 heads 51 in slices and 55 whole, by 64 69 and 69, 8,192 by 64 65 and 58).
+S32_KEYS_WHOLE := 32
+
+## `rep` heads against `n` keys as they are (`s32_direct`), in blocks of heads whose slices fit `s32_heads()`: a key is
+## widened as it is loaded, so a block more costs no buffer. The same bits as `s32_block` and `s32_slices` otherwise.
+fn s32_keys(out int, qd int, rep int, kd int, step int, hd int, n int, scale float, bf int, ls int)
+    fit := s32_heads() / (4 * rep) / 16 * 16
+    ks := hd.min(if rep <= S32_KEYS_WHOLE then fit.max(S32_KEYS_SLICE) else S32_KEYS_SLICE)
+    hb := (s32_heads() / (4 * ks) / 4 * 4).max(4)
+    mut h0 := 0
+    while h0 < rep
+        hn := (rep - h0).min(hb)
+        o := out + 8 * h0 * n
+        q0 := s32_qsub(qd, ls, h0, hd)
+        if hn <= S32_ONE_MAX
+            s32_one(o, q0, hn, kd, step, hd, n, scale, bf, ls)
+        elif ks < hd
+            s32_slices(o, q0, hn, kd, step, hd, n, scale, bf, ks, ls, true)
+        else
+            s32_block(o, q0, hn, kd, step, hd, n, scale, bf, ls, true)
+        h0 += hn
 
 ## `rep` heads (at least four) against `n` keys whose rows fit `s32_heads()` with four heads or more: blocks of heads
-## rounded to singles, chunks of keys widened, four heads and three keys at a time (`vec_s32x4`). Numbers to `out`,
+## rounded to singles, chunks of keys widened (or read as they are, `direct`), four heads and three keys at a time (`vec_s32x4`). Numbers to `out`,
 ## head-major (`out + 8 (j n + t)`).
-fn s32_block(out int, qd int, rep int, kd int, step int, hd int, n int, scale float, bf int, ls int)
+fn s32_block(
+    out int,
+    qd int,
+    rep int,
+    kd int,
+    step int,
+    hd int,
+    n int,
+    scale float,
+    bf int,
+    ls int,
+    direct bool,
+)
     body := hd / 16 * 16
     rs := 4 * hd
-    mut chunk := (S32_CHUNK / rs / 3 * 3).max(3)
+    # Keys the kernel reads as they are, `step` bytes apart: only a short last group's are widened.
+    kin := bf == 2 or direct
+    mut chunk := (S32_CHUNK / (if direct then 2 * hd else rs) / 3 * 3).max(3)
     chunk = chunk.min((n + 2) / 3 * 3)
     hb := (s32_heads() / rs / 4 * 4).max(4).min(rep)
     # A block of heads rounded to singles (row `j - h0` at `qs + rs * (j - h0)`), the chunk's keys, the block, `tmp`
@@ -360,8 +432,8 @@ fn s32_block(out int, qd int, rep int, kd int, step int, hd int, n int, scale fl
             # The chunk's keys widened; a short last group repeats its last key (its extra sums go to `tmp`). `f32`
             # keys are already singles: the full groups read them where they are, `step` bytes apart (block word 5),
             # and only a short last group's are copied.
-            kw := if bf == 2 then kd + t0 * step else ws
-            if bf == 2
+            kw := if kin then kd + t0 * step else ws
+            if kin
                 for i in 3 * full..(cnt + 2) / 3 * 3
                     s32_widen(kd + (t0 + i.min(cnt - 1)) * step, ws + rs * i, hd, bf)
             else
@@ -375,9 +447,12 @@ fn s32_block(out int, qd int, rep int, kd int, step int, hd int, n int, scale fl
                     store64(blk + 64 + 8 * a, out + 8 * ((h0 + jj) * n + t0))
                 if full > 0
                     store64(blk + 32, kw)
-                    store64(blk + 40, if bf == 2 then step else rs)
+                    store64(blk + 40, if kin then step else rs)
                     store64(blk + 48, full)
-                    s32_run(blk, hd)
+                    if kin
+                        s32_run_keys(blk, hd, bf)
+                    else
+                        s32_run(blk, hd)
                 if cnt > 3 * full
                     store64(blk + 40, rs)
                     s32_short(
@@ -412,9 +487,11 @@ fn s32_slices(
     bf int,
     ks int,
     ls int,
+    direct bool,
 )
     nsl := (hd + ks - 1) / ks
-    mut chunk := (S32_CHUNK / (4 * ks) / 3 * 3).max(3)
+    kb := if bf == 2 then 4 else 2
+    mut chunk := (S32_CHUNK / ((if direct then 2 else 4) * ks) / 3 * 3).max(3)
     chunk = chunk.min((n + 2) / 3 * 3)
     hg := (rep + 3) / 4
     kg := chunk / 3
@@ -441,15 +518,11 @@ fn s32_slices(
             last := s == nsl - 1
             # `f32` keys: the full groups read them where they are (`step` apart), and only the keys of a short
             # last group (all of them but on the last slice, whose short group goes through `s32_short`) are copied.
-            n_run := if last then full else groups
-            kin := bf == 2 and n_run == full
+            # Keys read as they are run their full groups there; a short last group's go on from the same partial sums.
+            n_run := if last or direct then full else groups
+            kin := direct or bf == 2 and n_run == full
             for i in (if kin then 3 * full else 0)..3 * groups
-                s32_widen(
-                    kd + (t0 + i.min(cnt - 1)) * step + (if bf == 2 then 4 else 2) * s0,
-                    ws + 4 * ln * i,
-                    ln,
-                    bf,
-                )
+                s32_widen(kd + (t0 + i.min(cnt - 1)) * step + kb * s0, ws + 4 * ln * i, ln, bf)
             store64(blk + 56, ln)
             store64(blk + 112, (if s > 0 then 1 else 0) + (if last then 0 else 2))
             for g4 in 0..hg
@@ -467,9 +540,18 @@ fn s32_slices(
                     store64(blk + 64 + 8 * a, out + 8 * (jj * n + t0))
                 store64(blk + 104, acc + 768 * kg * g4)
                 if n_run > 0
-                    store64(blk + 32, if kin then kd + t0 * step + 4 * s0 else ws)
+                    store64(blk + 32, if kin then kd + t0 * step + kb * s0 else ws)
                     store64(blk + 40, if kin then step else 4 * ln)
                     store64(blk + 48, n_run)
+                    if kin
+                        s32_run_keys(blk, ln, bf)
+                    else
+                        s32_run(blk, ln)
+                if not last and groups > n_run
+                    store64(blk + 32, ws + 4 * ln * 3 * full)
+                    store64(blk + 40, 4 * ln)
+                    store64(blk + 48, 1)
+                    store64(blk + 104, acc + 768 * (kg * g4 + full))
                     s32_run(blk, ln)
                 if last and cnt > 3 * full
                     store64(blk + 40, 4 * ln)
@@ -498,6 +580,15 @@ fn s32_short(blk int, w int, hd int, o int, n int, hn int, m int)
     for a in 0..hn.min(4)
         for b in 0..m
             storef(o + 8 * (n * a + b), loadf(tmp + 24 * a + 8 * b))
+
+## `vec_s32x4(blk)` for whole groups whose keys are as they are in memory.
+fn s32_run_keys(blk int, hd int, bf int)
+    if bf == 2
+        s32_run(blk, hd)
+    elif bf == 1
+        vec_s32x4b(blk)
+    else
+        vec_s32x4h(blk)
 
 ## `vec_s32x4(blk)` when `hd` is a whole number of 16s. Otherwise `vec_s32x4` keeps the partial sums of the first
 ## `body` numbers (`mode` bit 2) and `s32_tail` adds the numbers after them: the same bits as `s32_def(blk, hd)`, with
@@ -579,6 +670,33 @@ fn s32_widen(src int, dst int, hd int, bf int)
 ## assemble it for `hd` a whole number of 16s (`body == hd`); this body is its definition.
 fn vec_s32x4(blk int)
     s32_def(blk, load64(blk + 56))
+
+## `vec_s32x4` for half precision keys as they are (word 4 the first key's bytes, word 5 the bytes from one to the
+## next): the same numbers as with each key widened first. x86-64 and ARM64 assemble it.
+fn vec_s32x4h(blk int)
+    s32_keys_def(blk, 0)
+
+## `vec_s32x4h` for bfloat16 keys.
+fn vec_s32x4b(blk int)
+    s32_keys_def(blk, 1)
+
+## The definition of `vec_s32x4h` and `vec_s32x4b`: each group's keys widened, then `s32_def`'s group.
+fn s32_keys_def(blk int, bf int)
+    hd := load64(blk + 56)
+    b2 := alloc(12 * hd + 128, KIND_ATOMIC)
+    ws := b2 + 128
+    for g in 0..load64(blk + 48)
+        for k in 0..16
+            store64(b2 + 8 * k, load64(blk + 8 * k))
+        for b in 0..3
+            s32_widen(load64(blk + 32) + load64(blk + 40) * (3 * g + b), ws + 4 * hd * b, hd, bf)
+        store64(b2 + 32, ws)
+        store64(b2 + 40, 4 * hd)
+        store64(b2 + 48, 1)
+        for a in 0..4
+            store64(b2 + 64 + 8 * a, load64(blk + 64 + 8 * a) + 24 * g)
+        store64(b2 + 104, load64(blk + 104) + 768 * g)
+        s32_def(b2, hd)
 
 ## `vec_s32x4`'s definition for rows of `hd` numbers: the numbers after `body` fused in order after the tree.
 fn s32_def(blk int, hd int)

@@ -3,7 +3,8 @@
 ##
 ## Text made straight from bytes, for the fused forms `mir/strbytes.ail` writes:
 ## `b[lo..hi].to_str()` and `bytes.from_list(xs).to_str()` (type.bytes.4, type.bytes.7,
-## type.bytes.11) give the same `str?` with one copy instead of two.
+## type.bytes.11) give the same `str?` with one copy instead of two; `b[lo..hi].text()`
+## (type.bytes.8) does the same.
 
 ## How many characters the `n` bytes at `d` hold, or -1 when they are not UTF-8
 ## (type.bytes.11). `utf8_step` reads `p + 16 + i`, so `p` is `d - 16`. `avail` bytes
@@ -50,6 +51,17 @@ fn bytes_str_slice(b str, lo int, hi int) str
     chars := bytes_str_chars(str_addr(b) + 16 + lo, n, load64(str_addr(b)) - lo)
     if chars < 0
         return str_at(0)
+    s := str_new(n, chars)
+    copy_bytes(s + 16, str_addr(b) + 16 + lo, n)
+    str_at(s)
+
+## `b[lo..hi].text()` (type.bytes.4, type.bytes.8), the bounds already checked: one
+## copy for valid UTF-8; otherwise the slice is made and its invalid bytes replaced.
+fn bytes_text_slice(b str, lo int, hi int) str
+    n := hi - lo
+    chars := bytes_str_chars(str_addr(b) + 16 + lo, n, load64(str_addr(b)) - lo)
+    if chars < 0
+        return bytes_text(bytes_slice(b, lo, hi))
     s := str_new(n, chars)
     copy_bytes(s + 16, str_addr(b) + 16 + lo, n)
     str_at(s)

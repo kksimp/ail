@@ -19,9 +19,11 @@ use ast
 ## Index slots probed inline for a word key before the runtime takes over.
 MAP_INLINE_PROBES := 2
 
-## The entry a lookup found, for the store that follows it: `e` is the entry
-## address of key `k` in table `m` (0 when missing), known at instruction `at`
-## of block `block` of function `fname`.
+## The entry a lookup found, for the lookups and the store that follow it: `e` is
+## the entry address of key `k` in table `m` (0 when missing), known at
+## instruction `at` of block `block` of function `fname`. `write`: a store may
+## go through it (`note_entry`). `present`: `m[k]` has already trapped if the
+## key was missing, so `e` is not 0 (native.map.1).
 struct MapMemo
     fname str
     block int
@@ -29,9 +31,19 @@ struct MapMemo
     m int
     k int
     e int
+    write bool
+    present bool
 
 fn no_map_memo() MapMemo
-    MapMemo(fname: "", block: -1, at: 0, m: -1, k: -1, e: -1)
+    MapMemo(fname: "", block: -1, at: 0, m: -1, k: -1, e: -1, write: false, present: false)
+
+## Whether a key of this type cannot change under the same value, so that an
+## entry found for it stays the entry of it (a `bytes` or composite key can be
+## written in place).
+fn map_key_fixed(t Ty) bool
+    match t
+        Int | Bool | Char | Str | Sized => true
+        _ => false
 
 fn Lower.mapfast_on(self) bool
     not is_rt and not opt_off("mapfast")
@@ -58,9 +70,29 @@ fn Lower.put_word(mut self, base int, off int, v int)
 fn Lower.map_entry(mut self, m int, k int, kt Ty, keep bool) int
     if not self.mapfast_on() or not is_key_ty(kt)
         return call("rt.map_find", [m, k], Ty.Int)
-    if key_kind(kt) == 1
-        return self.map_entry_str(m, k, keep)
-    self.map_entry_word(m, k, keep)
+    if map_key_fixed(kt)
+        # `m.contains(k)`, `m[k].a += 1`, `m[k].b = 2`: one probe while nothing
+        # between them can change the table (`noted_entry`).
+        known := self.noted_entry(m, k)
+        if known >= 0
+            return known
+    e := if key_kind(kt) == 1 then self.map_entry_str(m, k, keep) else self.map_entry_word(
+        m,
+        k,
+        keep,
+    )
+    if map_key_fixed(kt)
+        map_memo = MapMemo(
+            fname: fname,
+            block: cur,
+            at: blocks[cur].insts.len(),
+            m: m,
+            k: k,
+            e: e,
+            write: false,
+            present: false,
+        )
+    e
 
 ## `map_entry` for the table value `m`, whose type gives the key's.
 fn Lower.map_lookup(mut self, m Val, k int, keep bool) int
@@ -82,6 +114,9 @@ fn Lower.map_at_fast(mut self, m Val, k int, vt Ty, texts List[int]) Val?
     if not self.mapfast_on()
         return Val(id: self.word_call("rt.map_at", [m.id, k, texts[0], texts[1]], vt), ty: vt)
     e := self.map_lookup(m, k, true)
+    # An earlier `m[k]` on every way here already trapped on a missing key.
+    if map_memo.present and self.noted_entry(m.id, k) == e
+        return Val(id: self.entry_value(e, vt), ty: vt)
     found := new_block()
     missing := new_block()
     join := new_block()
@@ -96,6 +131,17 @@ fn Lower.map_at_fast(mut self, m Val, k int, vt Ty, texts List[int]) Val?
     jump(join, [self.word_call("rt.map_at", [m.id, k, texts[0], texts[1]], vt)])
     seal(join)
     cur = join
+    if map_memo.e == e and map_memo.m == m.id and map_memo.k == k and map_memo.fname == fname
+        map_memo = MapMemo(
+            fname: fname,
+            block: cur,
+            at: blocks[cur].insts.len(),
+            m: m.id,
+            k: k,
+            e: e,
+            write: false,
+            present: true,
+        )
     Val(id: r, ty: vt)
 
 ## `rt.map_hash_int`, written out.
@@ -252,13 +298,44 @@ fn Lower.note_entry(
         return
     m2 := self.read_var(mkey, cur)
     k2 := self.read_var(kkey, cur)
-    map_memo = MapMemo(fname: fname, block: cur, at: blocks[cur].insts.len(), m: m2, k: k2, e: e)
+    map_memo = MapMemo(
+        fname: fname,
+        block: cur,
+        at: blocks[cur].insts.len(),
+        m: m2,
+        k: k2,
+        e: e,
+        write: true,
+        present: false,
+    )
 
 ## The variable key of `e` when it is a local variable's name.
 fn Lower.plain_var(self, e ast.Expr) str?
     match e
         Name(n, _) => self.lookup(n)
         _ => none
+
+## The value `v` stands for: a variable read after a join is a new parameter of
+## the join block, which is `v` itself when every edge into it passes `v`.
+fn Lower.value_origin(self, v int, depth int) int
+    if depth > 6 or v < 0
+        return v
+    for b in 0..blocks.len()
+        at := blocks[b].params.index_of(v) else continue
+        if not sealed[b]
+            return v
+        mut from := -1
+        for p in preds[b]
+            t := blocks[p].term
+            for e in 0..t.targets.len()
+                if t.targets[e] != b or at >= t.args[e].len() or t.args[e][at] == v
+                    continue
+                w := self.value_origin(t.args[e][at], depth + 1)
+                if from >= 0 and w != from
+                    return v
+                from = w
+        return if from < 0 then v else from
+    v
 
 ## The entry noted for key `k` of table `m`, when it still holds: every way
 ## back from here reaches the lookup's block through sealed blocks, so the
@@ -268,7 +345,11 @@ fn Lower.plain_var(self, e ast.Expr) str?
 ## predecessors is not enough. -1 otherwise.
 fn Lower.noted_entry(self, m int, k int) int
     mm := map_memo
-    if mm.m != m or mm.k != k or mm.fname != fname or mm.e < 0 or mm.e >= vals.len()
+    if mm.fname != fname or mm.e < 0 or mm.e >= vals.len()
+        return -1
+    if self.value_origin(mm.m, 0) != self.value_origin(m, 0)
+        return -1
+    if self.value_origin(mm.k, 0) != self.value_origin(k, 0)
         return -1
     if mm.block >= blocks.len() or mm.at > blocks[mm.block].insts.len()
         return -1
@@ -277,7 +358,7 @@ fn Lower.noted_entry(self, m int, k int) int
     while at < work.len()
         b := work[at]
         at += 1
-        if at > 12
+        if at > 24
             return -1
         start := if b == mm.block then mm.at else 0
         for ix in start..blocks[b].insts.len()
@@ -296,7 +377,7 @@ fn Lower.noted_entry(self, m int, k int) int
 ## `m[k] = word` (`rt.map_set`): through the entry a lookup has just found,
 ## when one is noted; a missing key is added by the runtime.
 fn Lower.map_put(mut self, m int, k int, word int)
-    e := self.noted_entry(m, k)
+    e := if map_memo.write then self.noted_entry(m, k) else -1
     if e < 0
         call("rt.map_set", [m, k, word], Ty.Unit)
         return

@@ -37,6 +37,8 @@ extern c "kernel32" fn CreateFileMappingA(
 extern c "kernel32" fn MapViewOfFile(map int, access i32, hi i32, lo i32, bytes int) *u8
 extern c "kernel32" fn GetCurrentProcessId() i32
 extern c "kernel32" fn GetTickCount64() int
+extern c "kernel32" fn UnmapViewOfFile(address *u8) i32
+extern c "kernel32" fn CloseHandle(handle int) i32
 
 ## Bytes of unused file before the first buffer and after the last: the
 ## runtime's `std.mem` block check (unsafe.ptr.5) treats an access at the end
@@ -59,6 +61,8 @@ pub struct Surface
     pub stride int
     count int
     pub back int
+    ## Windows: the named mapping's handle, 0 elsewhere.
+    handle int
 
 ## On Windows: a named, pagefile-backed file mapping (`Local\ail-gfx-PID-TICK`) of two
 ## buffers of `w` by `h` pixels, held open until the process ends so the host
@@ -93,6 +97,7 @@ fn make_win_surface(w int, h int) Surface ! GfxError
             stride: stride,
             count: 2,
             back: 0,
+            handle: handle,
         )
 
 ## Maps two buffers of `w` by `h` pixels in a private file (mode 0600, random
@@ -131,7 +136,19 @@ pub fn make_surface(w int, h int) Surface ! GfxError
             stride: stride,
             count: 2,
             back: 0,
+            handle: 0,
         )
+
+## Lets go of a surface from `make_surface`: its file or name, and this
+## program's mapping of it. The host's own mapping is its to drop.
+pub fn unmap(s Surface)
+    drop_file(s)
+    unsafe
+        if s.name != ""
+            UnmapViewOfFile(s.base.offset(0 - GUARD))
+            CloseHandle(s.handle)
+        else
+            munmap(s.base.offset(0 - GUARD), s.mapped)
 
 pub fn drop_file(s Surface)
     if s.path == ""
@@ -939,6 +956,7 @@ fn private_surface(w int, h int) Surface
             stride: stride,
             count: 2,
             back: 0,
+            handle: 0,
         )
 
 ## A surface no host sees, for drawing with no window. Windows uses a private

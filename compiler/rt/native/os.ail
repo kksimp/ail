@@ -566,6 +566,13 @@ fn os_sort_names(data int, n int)
 
 ## `fs.list_dir(path)` (std.fs.5): the entry names, sorted by their bytes.
 fn os_fs_list_dir(path str) List[int]
+    os_read_dir(path, false)
+
+## The entries of `path`, sorted by their bytes: names, or, for `walk`, each
+## entry's path below `path`, with a `/` added to a directory's (std.fs.8). No
+## name holds a `/`, so that byte tells the two apart, and it sorts a directory
+## where the paths below it belong.
+fn os_read_dir(path str, walk bool) List[int]
     mut out := List[int]()
     p := os_cstr(OS_PATH_A, path)
     if p == 0
@@ -598,7 +605,20 @@ fn os_fs_list_dir(path str) List[int]
             dots := os_name_is_dots(name, len)
             if not dots
                 s := os_str_from(name, len)
-                out.push(str_addr(s))
+                if walk
+                    # `d_type` (4 a directory, 0 unknown) sits before the name.
+                    full := path_join(path, s)
+                    t := load8(e + (if mac then 20 else 18))
+                    # On Windows a junction reports a directory too.
+                    mut sub := t == 4
+                    if t == 0 or (sub and target() == 3)
+                        sub = os_is_real_dir(full)
+                    if sub
+                        out.push(str_addr(str_cat(full, "/")))
+                    else
+                        out.push(str_addr(full))
+                else
+                    out.push(str_addr(s))
             at += load8(e + 16) + load8(e + 17) * 256
     os_close(fd)
     os_succeed()
@@ -1576,28 +1596,52 @@ fn os_is_real_dir(path str) bool
 
 ## `fs.walk(dir)` (std.fs.8): every file below `dir`, joined with `dir` and
 ## sorted by bytes; a directory that can't be read fails with its own path.
+## Directories are read breadth first, each sorted on its own; `os_walk_emit`
+## then takes them depth first, which is the order of the whole paths.
 fn fs_walk(dir str, at str) List[int]
     pol_fs(dir, false, "fs.walk")
-    mut out := List[int]()
     mut dirs := [dir]
+    # The listing of `dirs[k]`, and the index in `dirs` of its first subdirectory.
+    mut lists := List[List[int]]()
+    mut first := List[int]()
     mut next := 0
     while next < dirs.len()
-        d := dirs[next]
-        next += 1
-        names := os_fs_list_dir(d)
+        mut d := dirs[next]
+        names := os_read_dir(d, true)
         if not os_ok()
-            os_error(d, os_kind(), at)
+            mut kind := os_kind()
+            # A subdirectory is named without the `/` it was kept with. One whose
+            # path is too long is there, so it is `other`, not `not_found`.
+            if next > 0
+                p := str_addr(d)
+                n := load64(p) - 1
+                d = os_str_from(p + 16, n)
+                if n > OS_PATH_MAX
+                    kind = K_OTHER
+            os_error(d, kind, at)
             return List[int]()
+        next += 1
+        first.push(dirs.len())
         for i in 0..names.len()
-            full := path_join(d, str_at(names[i]))
-            if os_is_real_dir(full)
-                dirs.push(full)
-            else
-                out.push(str_addr(full))
+            e := names[i]
+            if load8(e + 15 + load64(e)) == 47
+                dirs.push(str_at(e))
+        lists.push(names)
     os_succeed()
-    q := list_addr(out)
-    os_sort_names(load64(q + 16), load64(q))
+    mut out := List[int]()
+    os_walk_emit(mut out, lists, first, 0)
     out
+
+## The files of directory `k` and of those below it, in order.
+fn os_walk_emit(mut out List[int], lists List[List[int]], first List[int], k int)
+    mut child := first[k]
+    for i in 0..lists[k].len()
+        e := lists[k][i]
+        if load8(e + 15 + load64(e)) == 47
+            os_walk_emit(mut out, lists, first, child)
+            child += 1
+        else
+            out.push(e)
 
 # ---- fs.metadata (std.fs.10) ----
 

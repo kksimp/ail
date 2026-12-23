@@ -790,24 +790,16 @@ fn serve_accept(h int, at str) int
             if now - scan_at >= SERVE_SCAN_MS
                 scan_at = now
                 serve_idle_scan(h)
-            tags := alloc_raw(8 * RDY_MAX, KIND_BYTES)
-            w := rdy_wait(ep, tags, SERVE_SCAN_MS)
+            tag_at := alloc_raw(8, KIND_BYTES)
+            w := rdy_wait(ep, tag_at, SERVE_SCAN_MS)
             if w < 0
                 if net_obj(h) == 0
                     return serve_closed(at)
                 return net_fail("", net_errno_kind(-w), "can't accept a connection", at)
-            for k in 0..w
-                tag := load64(tags + 8 * k)
-                if tag != 0
-                    ex := serve_idle_take(h, tag)
-                    if ex != 0
-                        # The tags not taken were disarmed by being reported: arm them again.
-                        nx := k + 1
-                        for j in nx..w
-                            rj := net_obj(load64(tags + 8 * j))
-                            if rj != 0 and load64(rj + NET_STREAM) == h
-                                serve_arm(h, rj)
-                        return ex
+            if w > 0 and load64(tag_at) != 0
+                ex := serve_idle_take(h, load64(tag_at))
+                if ex != 0
+                    return ex
             continue
         ids := serve_idle_scan(h)
         n := load64(ids)
