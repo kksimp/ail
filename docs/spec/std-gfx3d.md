@@ -242,6 +242,19 @@ color. `glow` and the point lights are not changed by either.
 shadow. A Vulkan device that binds only four descriptor sets at once draws
 without them.
 
+**std.gfx3d.34** — For ground, `Instance.layers` names two to four pictures of
+one size kept by `renderer.add_layers`, and `Instance.weights` a picture kept by
+`renderer.add_weights`, laid over the mesh by its `uvs`, while the layers repeat
+`tile` times across it. A pixel is the mean of the layers, each weighed by its
+channel of the weights (red, green, blue, alpha for the first to the fourth)
+times its own alpha; where nothing weighs, the first layer shows, and without
+`weights` they weigh the same. A channel without a layer is not counted. The
+mean takes the place of `texture`, so `color`, vertex colors, lights and shadows
+apply to it; `texture`, `normals` and `cutoff` are not used, and a see-through or
+bent instance is drawn without layers. The smaller sizes of a weight picture are
+the plain mean of its numbers. A texture of layers cannot be updated, only
+removed. *(ADR 1692)*
+
 **std.gfx3d.29** — `renderer.timings()` is what the last frame drawn or
 presented cost, or `none` before the first: `gpu_ms`, the passes `shadows_ms`,
 `opaque_ms` and `see_through_ms`, `copy_ms` (getting the picture to the window
@@ -470,6 +483,23 @@ fn main()
     mut house := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x605040)
     house.emissive = 3
     print(house.mapped())
+```
+
+```ail rules=std.gfx3d.34
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn main()
+    mut r := render.software()
+    grass := image.solid(8, 8, 0x408030ff) else return
+    path := image.solid(8, 8, 0xa08060ff) else return
+    mut ground := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xffffff)
+    ground.layers = r.add_layers([grass, path])
+    splat := image.solid(2, 2, 0xff000000) else return
+    ground.weights = r.add_weights(splat)
+    ground.tile = 16.0
+    print(ground.layers != none)
 ```
 
 ```ail rules=std.gfx3d.21,std.gfx3d.22

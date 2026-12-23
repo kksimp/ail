@@ -312,6 +312,8 @@ struct Shade
     ## The pipelines of a frame with lamps (std.gfx3d.21), and its frame block.
     lit_pipeline int
     lit_clear_pipeline int
+    ## For a ground of layers (std.gfx3d.34).
+    layered_pipeline int
     lamps Block
     ## The same pipelines for meshes that bend (std.gfx3d.26), in the order
     ## `bent_pipelines` makes them.
@@ -719,6 +721,7 @@ fn make_pipeline(
     lit bool = false,
     bends bool = false,
     glows bool = false,
+    layered bool = false,
 ) int ! VulkanError
     clear := kind == Kind.Clear
     depth_only := kind == Kind.Map or kind == Kind.CutMap
@@ -726,7 +729,7 @@ fn make_pipeline(
     mut fs_words := if shadows then spirv.shadow_fragment_words() else spirv.fragment_words()
     if lit
         vs_words = spirv.lit_vertex_words(bends: bends)
-        fs_words = spirv.lit_fragment_words(glows: glows)
+        fs_words = spirv.lit_fragment_words(glows: glows, layered: layered)
     if kind == Kind.CutMap
         fs_words = spirv.cut_fragment_words()
     vs := shader(device, vs_words)?
@@ -1266,9 +1269,12 @@ fn Vulkan.upload(self, tex gfx3d.Texture)(int, List[int]) ! VulkanError
     count := tex.levels.len()
     w := tex.levels[0].width
     h := tex.levels[0].height
+    mut pictures := [tex.levels]
+    pictures.extend(tex.more)
     mut total := 0
-    for level in tex.levels
-        total += level.pixels.len()
+    for levels in pictures
+        for level in levels
+            total += level.pixels.len()
     # TRANSFER_SRC is 1.
     staging := block(self.device, self.physical, total, 1)?
     a := info(14, 88)
@@ -1278,8 +1284,9 @@ fn Vulkan.upload(self, tex gfx3d.Texture)(int, List[int]) ! VulkanError
     u32_at(a, 28, w)
     u32_at(a, 32, h)
     u32_at(a, 36, 1)
+    slices := 1 + tex.more.len()
     u32_at(a, 40, count)
-    u32_at(a, 44, 1)
+    u32_at(a, 44, slices)
     u32_at(a, 48, 1)
     # Usage: transfer destination 2, sampled 4.
     u32_at(a, 56, 6)
@@ -1302,21 +1309,23 @@ fn Vulkan.upload(self, tex gfx3d.Texture)(int, List[int]) ! VulkanError
     self.begin()?
     # Layouts: undefined 0, transfer destination 7, shader read 5. Transfer
     # write is 0x1000, shader read 0x20; transfer stage 0x1000, fragment 0x80.
-    self.transition(handle, 0, 7, 0, 0x1000, 0x1, 0x1000, levels: count)
+    self.transition(handle, 0, 7, 0, 0x1000, 0x1, 0x1000, levels: count, layers: slices)
     mut offset := 0
-    for i, level in tex.levels.enumerate()
-        unsafe
-            dst := ptr_at(staging.map + offset)
-            for k in 0..level.pixels.len()
-                dst.offset(k).write(level.pixels[k])
-        i64_at(region, 0, offset)
-        u32_at(region, 20, i)
-        u32_at(region, 44, level.width)
-        u32_at(region, 48, level.height)
-        unsafe
-            vkCmdCopyBufferToImage(self.command, staging.buffer, handle, 7, 1, region)
-        offset += level.pixels.len()
-    self.transition(handle, 7, 5, 0x1000, 0x20, 0x1000, 0x80, levels: count)
+    for slice, levels in pictures.enumerate()
+        u32_at(region, 24, slice)
+        for i, level in levels.enumerate()
+            unsafe
+                dst := ptr_at(staging.map + offset)
+                for k in 0..level.pixels.len()
+                    dst.offset(k).write(level.pixels[k])
+            i64_at(region, 0, offset)
+            u32_at(region, 20, i)
+            u32_at(region, 44, level.width)
+            u32_at(region, 48, level.height)
+            unsafe
+                vkCmdCopyBufferToImage(self.command, staging.buffer, handle, 7, 1, region)
+            offset += level.pixels.len()
+    self.transition(handle, 7, 5, 0x1000, 0x20, 0x1000, 0x80, levels: count, layers: slices)
     unsafe
         check(vkEndCommandBuffer(self.command), "vkEndCommandBuffer")?
     self.submit()?
@@ -1326,11 +1335,12 @@ fn Vulkan.upload(self, tex gfx3d.Texture)(int, List[int]) ! VulkanError
         vkFreeMemory(self.device, staging.memory, 0)
     view_info := info(15, 80)
     i64_at(view_info, 24, handle)
-    u32_at(view_info, 32, 1)
+    # VK_IMAGE_VIEW_TYPE_2D is 1, 2D_ARRAY 5.
+    u32_at(view_info, 32, if slices > 1 then 5 else 1)
     u32_at(view_info, 36, 37)
     u32_at(view_info, 56, 1)
     u32_at(view_info, 64, count)
-    u32_at(view_info, 72, 1)
+    u32_at(view_info, 72, slices)
     view_cell := rec(8)
     unsafe
         check(vkCreateImageView(self.device, view_info, 0, view_cell), "vkCreateImageView")?
@@ -1722,6 +1732,16 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
             glows: self.glows,
         )?,
         lamps: lamps,
+        layered_pipeline: make_pipeline(
+            self.device,
+            layout,
+            self.render_pass,
+            Kind.Solid,
+            true,
+            lit: true,
+            glows: self.glows,
+            layered: true,
+        )?,
         bent: bent_pipelines(self.device, layout, self.render_pass, pass, self.glows)?,
     )
 
@@ -1987,18 +2007,28 @@ fn Vulkan.record(
             # have maps pay for the lamp pipelines.
             mut lit := lamps
             if scene.light.shadows and scene.light.points.len() == 0
-                lit = item.shine > 0.0 or item.mapped() or item.cutoff > 0.0
+                lit = item.shine > 0.0 or item.mapped() or item.cutoff > 0.0 or item.layers != none
             mut chosen := if item.alpha < 1.0 then glass else solid
             if made := shade
                 if run.bends
                     chosen = made.bent[(if lit then 4 else 2) + (if item.alpha < 1.0 then 1 else 0)]
+                elif item.layers != none
+                    chosen = made.layered_pipeline
                 elif lamps and not lit
                     chosen = if item.alpha < 1.0 then made.clear_pipeline else made.pipeline
             if chosen != current
                 current = chosen
                 vkCmdBindPipeline(cb, 0, current)
             # Set 0 the color picture; with lamps, 2 and 3 the maps.
-            handles := [item.texture, item.normals, item.roughness, item.emissive]
+            # A ground of layers takes them as its picture, and their weights
+            # where a normal map would be.
+            ground := item.layers != none
+            handles := [
+                if ground then item.layers else item.texture,
+                if ground then item.weights else item.normals,
+                item.roughness,
+                item.emissive,
+            ]
             for slot, at in [0, 2, 3, 4].enumerate()
                 if slot > 0 and (not lamps or (at == 4 and not self.glows))
                     continue
@@ -2500,6 +2530,7 @@ fn Vulkan.transition(
     src_stage int,
     dst_stage int,
     levels int = 1,
+    layers int = 1,
 )
     b := info(45, 72)
     u32_at(b, 16, src_access)
@@ -2511,7 +2542,7 @@ fn Vulkan.transition(
     i64_at(b, 40, image)
     u32_at(b, 48, 1)
     u32_at(b, 56, levels)
-    u32_at(b, 64, 1)
+    u32_at(b, 64, layers)
     unsafe
         vkCmdPipelineBarrier(self.command, src_stage, dst_stage, 0, 0, 0, 0, 0, 1, b)
     release(b)

@@ -380,10 +380,10 @@ pub fn shadow_fragment_words() List[int]
 ## The fragment shader of a frame with lamps: the shadowed one, shadows applied
 ## only when the frame's block says so, plus each point light of the block at
 ## set 1, binding 3 and the highlights of a shiny surface.
-pub fn lit_fragment_words(glows bool = true) List[int]
-    mesh_fragment(true, true, glows: glows)
+pub fn lit_fragment_words(glows bool = true, layered bool = false) List[int]
+    mesh_fragment(true, true, glows: glows, layered: layered)
 
-fn mesh_fragment(shadows bool, lit bool, glows bool = false) List[int]
+fn mesh_fragment(shadows bool, lit bool, glows bool = false, layered bool = false) List[int]
     mut m := Module(words: [], next: 1)
     entry := m.id()
     in_n := m.id()
@@ -426,6 +426,11 @@ fn mesh_fragment(shadows bool, lit bool, glows bool = false) List[int]
     bumps := m.id()
     rough := m.id()
     given_off := m.id()
+    ground := m.id()
+    ground_image := m.id()
+    ground_sampled := m.id()
+    ground_ptr := m.id()
+    least_weight := m.id()
     in_front := m.id()
     in_color := m.id()
     in_dir := m.id()
@@ -456,8 +461,13 @@ fn mesh_fragment(shadows bool, lit bool, glows bool = false) List[int]
     m.op(71, [in_sun, 30, 9])
     m.op(71, [in_ambient, 14])
     m.op(71, [in_sun, 14])
-    m.op(71, [picture, 34, 0])
-    m.op(71, [picture, 33, 0])
+    # A ground of layers reads an array of pictures at set 0 instead.
+    if layered
+        m.op(71, [ground, 34, 0])
+        m.op(71, [ground, 33, 0])
+    else
+        m.op(71, [picture, 34, 0])
+        m.op(71, [picture, 33, 0])
     if shadows
         m.op(71, [in_s, 30, 1])
         m.op(71, [d.floats_t, 6, 4])
@@ -494,7 +504,16 @@ fn mesh_fragment(shadows bool, lit bool, glows bool = false) List[int]
     m.op(25, [image_t, b.float_t, 1, 0, 0, 0, 1, 0])
     m.op(27, [sampled_t, image_t])
     m.op(32, [sampled_ptr, 0, sampled_t])
-    m.op(59, [sampled_ptr, picture, 0])
+    if layered
+        # OpTypeImage, arrayed.
+        m.op(25, [ground_image, b.float_t, 1, 0, 1, 0, 1, 0])
+        m.op(27, [ground_sampled, ground_image])
+        m.op(32, [ground_ptr, 0, ground_sampled])
+        m.op(59, [ground_ptr, ground, 0])
+        # 0.0001 as bits.
+        m.op(43, [b.float_t, least_weight, 0x38D1B717])
+    else
+        m.op(59, [sampled_ptr, picture, 0])
     if lit
         m.op(59, [sampled_ptr, bumps, 0])
         m.op(59, [sampled_ptr, rough, 0])
@@ -531,6 +550,8 @@ fn mesh_fragment(shadows bool, lit bool, glows bool = false) List[int]
         # A cut-out seen from behind is lit on that side. OpLogicalNot 168.
         behind := emit(mut m, 168, d.bool_t, [emit(mut m, 61, d.bool_t, [in_front])])
         holes := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), b.zero])
+        # A ground's mat.w is how often its layers repeat, and back faces of a
+        # solid are not drawn.
         flip := emit(mut m, 167, d.bool_t, [behind, holes])
         way := emit(mut m, 169, b.float_t, [flip, lamps.minus, b.one])
         unit = emit(mut m, 142, b.v3, [unit, way])
@@ -579,8 +600,23 @@ fn mesh_fragment(shadows bool, lit bool, glows bool = false) List[int]
     total := emit(mut m, 129, b.v3, [ambient, emit(mut m, 142, b.v3, [sun, added])])
     # OpImageSampleImplicitLod is 87; OpFMul of vectors 133.
     uv := emit(mut m, 61, v2, [in_uv])
-    which := emit(mut m, 61, sampled_t, [picture])
-    texel := emit(mut m, 87, b.v4, [which, uv])
+    texel := if layered
+        mixed_layers(
+            mut m,
+            b,
+            d,
+            lamps,
+            glsl,
+            ground_sampled,
+            ground,
+            bumps,
+            sampled_t,
+            least_weight,
+            mat,
+            uv,
+        )
+    else
+        emit(mut m, 87, b.v4, [emit(mut m, 61, sampled_t, [picture]), uv])
     plain := emit(mut m, 79, b.v3, [color, color, 0, 1, 2])
     seen := emit(mut m, 79, b.v3, [texel, texel, 0, 1, 2])
     own := emit(mut m, 61, b.v3, [in_tint])
@@ -615,7 +651,7 @@ fn mesh_fragment(shadows bool, lit bool, glows bool = false) List[int]
     g := emit(mut m, 81, b.float_t, [shaded, 1])
     bl := emit(mut m, 81, b.float_t, [shaded, 2])
     out := emit(mut m, 80, b.v4, [r, g, bl, b.one])
-    if lit
+    if lit and not layered
         # After every sample, so that a discarded pixel takes no part in
         # derivatives. OpSelectionMerge 247, OpKill 252; OpFOrdLessThan 184.
         alpha := emit(mut m, 81, b.float_t, [texel, 3])
@@ -632,6 +668,65 @@ fn mesh_fragment(shadows bool, lit bool, glows bool = false) List[int]
     m.op(253, [])
     m.op(56, [])
     finish(m)
+
+## The layers of a ground mixed by the weights at set 2, each weighing its
+## weight times its alpha, the first where nothing weighs (std.gfx3d.34): as
+## `soft.mixed`. The layers repeat `mat.w` times across the weights.
+fn mixed_layers(
+    mut m Module,
+    b Base,
+    d Depth,
+    l Lamps,
+    glsl int,
+    ground_t int,
+    ground int,
+    weights int,
+    plain_t int,
+    least int,
+    mat int,
+    uv int,
+) int
+    share := emit(mut m, 87, b.v4, [emit(mut m, 61, plain_t, [weights]), uv])
+    tile := emit(mut m, 81, b.float_t, [mat, 3])
+    u := emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [uv, 0]), tile])
+    v := emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [uv, 1]), tile])
+    which := emit(mut m, 61, ground_t, [ground])
+    mut sum := 0
+    mut total := 0
+    mut first := 0
+    for k in 0..4
+        # The layer as a float: 0, 1, 2 and 3 by adding ones.
+        mut layer := b.zero
+        for _ in 0..k
+            layer = emit(mut m, 129, b.float_t, [layer, b.one])
+        place := emit(mut m, 80, b.v3, [u, v, layer])
+        texel := emit(mut m, 87, b.v4, [which, place])
+        alpha := emit(mut m, 81, b.float_t, [texel, 3])
+        weigh := emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [share, k]), alpha])
+        rgb := emit(mut m, 79, b.v3, [texel, texel, 0, 1, 2])
+        part := emit(mut m, 142, b.v3, [rgb, weigh])
+        if k == 0
+            first = rgb
+            sum = part
+            total = weigh
+        else
+            sum = emit(mut m, 129, b.v3, [sum, part])
+            total = emit(mut m, 129, b.float_t, [total, weigh])
+    # sum / total where something weighs: OpFDiv 136, FMax 40, OpFOrdGreaterThan
+    # 186, OpSelect 169.
+    safe := emit(mut m, 12, b.float_t, [glsl, 40, total, least])
+    mean := emit(mut m, 142, b.v3, [sum, emit(mut m, 136, b.float_t, [b.one, safe])])
+    some := emit(mut m, 186, d.bool_t, [total, least])
+    keep := emit(mut m, 169, b.float_t, [some, b.one, b.zero])
+    drop := emit(mut m, 131, b.float_t, [b.one, keep])
+    color := emit(mut m, 129, b.v3, [
+        emit(mut m, 142, b.v3, [mean, keep]),
+        emit(mut m, 142, b.v3, [first, drop]),
+    ])
+    r := emit(mut m, 81, b.float_t, [color, 0])
+    g := emit(mut m, 81, b.float_t, [color, 1])
+    bl := emit(mut m, 81, b.float_t, [color, 2])
+    emit(mut m, 80, b.v4, [r, g, bl, b.one])
 
 ## Whether bit `bit` of `mat.z`, a whole number, says the item names that map:
 ## 1 a normal map, 2 a roughness map, 4 an emissive one. OpConvertFToS 110, OpBitwiseAnd 199,

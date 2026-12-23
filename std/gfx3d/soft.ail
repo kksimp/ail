@@ -350,6 +350,49 @@ fn textured(tex gfx3d.Texture, a Dot, b Dot, c Dot, area float, x float, y float
         sum = sum.plus(sample(tex, u + du * t, v + dv * t, level))
     sum.times(1.0 / reads.to_float())
 
+## The layers of `ground` at a pixel, mixed by the red, green, blue and alpha of
+## `weights` (evenly without one): each layer weighs its weight times its alpha,
+## and where nothing weighs the first layer shows (std.gfx3d.34).
+fn mixed(
+    ground gfx3d.Texture,
+    weights gfx3d.Texture?,
+    tile float,
+    a Dot,
+    b Dot,
+    c Dot,
+    area float,
+    x float,
+    y float,
+) gfx3d.Vec3
+    mut share := [1.0, 1.0, 1.0, 1.0]
+    if w := weights
+        u, v, level := placed(w, a, b, c, area, x, y)
+        rgb := sample(w, u, v, level)
+        share = [rgb.x, rgb.y, rgb.z, sample_alpha(w, u, v, level)]
+    mut near := a
+    mut mid := b
+    mut far := c
+    near.u = a.u * tile
+    near.v = a.v * tile
+    mid.u = b.u * tile
+    mid.v = b.v * tile
+    far.u = c.u * tile
+    far.v = c.v * tile
+    mut sum := gfx3d.v3(0.0, 0.0, 0.0)
+    mut total := 0.0
+    mut first := gfx3d.v3(0.0, 0.0, 0.0)
+    for k in 0..gfx3d.LAYERS
+        levels := if k == 0 then ground.levels else ground.more[k - 1]
+        slice := gfx3d.Texture(levels: levels, anisotropy: ground.anisotropy)
+        color := textured(slice, near, mid, far, area, x, y)
+        u, v, level := placed(slice, near, mid, far, area, x, y)
+        weigh := share[k] * sample_alpha(slice, u, v, level)
+        if k == 0
+            first = color
+        sum = sum.plus(color.times(weigh))
+        total += weigh
+    if total > 0.0001 then sum.times(1.0 / total) else first
+
 ## The alpha, 0 to 1, of `img` at `u`, `v`, as `smoothed` weighs the colors.
 fn smoothed_alpha(img image.Image, u float, v float) float
     x := (u - u.floor()) * img.width.to_float() - 0.5
@@ -455,6 +498,8 @@ fn fill_triangle(
                     if sample_alpha(picture, u, v, level) < item.cutoff
                         continue
                 tint = textured(picture, a, b, c, area, cx, cy)
+            if ground := maps.layers
+                tint = mixed(ground, maps.weights, maps.tile, a, b, c, area, cx, cy)
             own := a.c.times(pa).plus(b.c.times(pb)).plus(c.c.times(pc)).times(1.0 / (pa + pb + pc))
             tint = gfx3d.v3(tint.x * own.x, tint.y * own.y, tint.z * own.z)
             # A cut-out seen from behind is lit on that side.
@@ -605,6 +650,10 @@ struct Maps
     normals gfx3d.Texture?
     roughness gfx3d.Texture?
     emissive gfx3d.Texture?
+    ## The layers of a ground, their weights and how often the layers repeat.
+    layers gfx3d.Texture?
+    weights gfx3d.Texture?
+    tile float
     across gfx3d.Vec3
     down gfx3d.Vec3
 
@@ -612,6 +661,9 @@ fn surface(
     normals gfx3d.Texture?,
     roughness gfx3d.Texture?,
     emissive gfx3d.Texture?,
+    layers gfx3d.Texture?,
+    weights gfx3d.Texture?,
+    tile float,
     a Corner,
     b Corner,
     c Corner,
@@ -628,6 +680,9 @@ fn surface(
         normals: normals,
         roughness: roughness,
         emissive: emissive,
+        layers: layers,
+        weights: weights,
+        tile: tile,
         across: ab.times(ev).minus(ac.times(dv)).times(sign),
         down: ac.times(du).minus(ab.times(eu)).times(sign),
     )
@@ -705,6 +760,9 @@ pub fn draw(
                 normals,
                 roughness,
                 picture_of(textures, item.emissive),
+                picture_of(textures, item.layers),
+                picture_of(textures, item.weights),
+                item.tile,
                 tri[0],
                 tri[1],
                 tri[2],

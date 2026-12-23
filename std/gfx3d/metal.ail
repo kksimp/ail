@@ -177,13 +177,32 @@ SHADERS := """
                            sampler smooth [[sampler(0)]],
                            sampler smooth_bumps [[sampler(1)]],
                            sampler smooth_rough [[sampler(2)]],
-                           sampler smooth_glows [[sampler(3)]]) \{
+                           sampler smooth_glows [[sampler(3)]],
+                           texture2d<float> ground1 [[texture(5)]],
+                           texture2d<float> ground2 [[texture(6)]],
+                           texture2d<float> ground3 [[texture(7)]]) \{
         float4 sampled = picture.sample(smooth, in.uv);
         float3 n = normalize(in.n);
         float cut = in.mat.w;
+        int maps = int(in.mat.z + 0.5);
+        // Ground layers (std.gfx3d.34): `picture` is the first, `bumps` the
+        // weights, and mat.w how often the layers repeat.
+        float4 share = bumps.sample(smooth_bumps, in.uv);
+        float2 tiled = in.uv * in.mat.w;
+        float4 g0 = picture.sample(smooth, tiled);
+        float4 g1 = ground1.sample(smooth, tiled);
+        float4 g2 = ground2.sample(smooth, tiled);
+        float4 g3 = ground3.sample(smooth, tiled);
+        if ((maps & 8) != 0) \{
+            float4 w = share * float4(g0.a, g1.a, g2.a, g3.a);
+            float total = w.r + w.g + w.b + w.a;
+            float3 mixed = total > 0.0001
+                ? (g0.rgb * w.r + g1.rgb * w.g + g2.rgb * w.b + g3.rgb * w.a) / total : g0.rgb;
+            sampled = float4(mixed, 1.0);
+            cut = 0.0;
+        }
         // A cut-out seen from behind is lit on that side.
         if (cut > 0.0 && !front) n = -n;
-        int maps = int(in.mat.z + 0.5);
         float3 bump = bumps.sample(smooth_bumps, in.uv).rgb * 2.0 - 1.0;
         float roughness = rough.sample(smooth_rough, in.uv).g;
         float3 px = dfdx(in.world);
@@ -329,6 +348,9 @@ pub struct Metal
     ## The sampler of each of `textures`, one of `samplers` by its anisotropy
     ## 1, 2, 4, 8 or 16 (std.gfx3d.31).
     chosen List[int]
+    ## For a texture of layers, by its place in `textures`, its other three
+    ## (std.gfx3d.34).
+    slices Map[int, List[int]]
     samplers List[int]
     ## What the last frame cost, without its counts (std.gfx3d.29).
     pub timings gfx3d.Timings?
@@ -534,6 +556,7 @@ pub fn open() Metal ! MetalError
         bones: 0,
         bone_bytes: 0,
         chosen: [],
+        slices: Map[int, List[int]](),
         samplers: [sampler(device, n) for n in [1, 2, 4, 8, 16]],
         timings: none,
     )
@@ -802,6 +825,18 @@ fn upload(device int, tex gfx3d.Texture) int
             mem.free(block)
     made
 
+## The other three layers of a ground at slots 5 to 7 (the white one without),
+## the first at slot 1 and the weights where a normal map would be.
+fn Metal.bind_ground(self, enc int, layers int?, weights int?)
+    mut slices := [self.textures[0], self.textures[0], self.textures[0]]
+    if t := layers
+        self.bind_texture(enc, t, 1)
+        self.bind_texture(enc, weights, 2)
+        if held := self.slices.get(t + 1)
+            slices = held
+    for k, slice in slices.enumerate()
+        msg2(enc, "setFragmentTexture:atIndex:", slice, 5 + k)
+
 ## Gives `enc` the texture a handle names (the white one for none) at `slot`,
 ## 1 to 3, with its sampler.
 fn Metal.bind_texture(self, enc int, handle int?, slot int)
@@ -848,6 +883,7 @@ fn Metal.load_textures(mut self, textures List[gfx3d.Texture]) ! MetalError
         tex := textures[self.textures.len() - 1]
         self.textures.push(upload(self.device, tex))
         self.chosen.push(self.sampler_for(tex.anisotropy))
+        self.keep_slices(self.textures.len() - 1, tex)
     if self.textures.contains(0)
         return MetalError(why: "std.gfx3d.17: cannot make a texture")
 
@@ -858,8 +894,21 @@ pub fn Metal.replace_texture(mut self, handle int, tex gfx3d.Texture)
     if at <= 0 or at >= self.textures.len()
         return
     msg0(self.textures[at], "release")
+    if held := self.slices.get(at)
+        for slice in held
+            msg0(slice, "release")
+        self.slices.remove(at)
     self.textures[at] = upload(self.device, tex)
     self.chosen[at] = self.sampler_for(tex.anisotropy)
+    self.keep_slices(at, tex)
+
+## Uploads the other layers of `tex`, the texture at place `at`, if it has them.
+fn Metal.keep_slices(mut self, at int, tex gfx3d.Texture)
+    if tex.more.len() > 0
+        self.slices[at] = [
+            upload(self.device, gfx3d.Texture(levels: levels))
+            for levels in tex.more
+        ]
 
 ## Color `rgb` as four floats, red and blue exchanged when `swap`.
 fn color4(rgb int, swap bool) List[float]
@@ -1165,6 +1214,7 @@ fn Metal.run(
             self.bind_texture(enc, item.normals, 2)
             self.bind_texture(enc, item.roughness, 3)
             self.bind_texture(enc, item.emissive, 4)
+            self.bind_ground(enc, item.layers, item.weights)
             put_floats(f, frame_values(scene, lm, swap, item.alpha.min(1.0)))
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.positions, 0, 0)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.normals, 0, 1)

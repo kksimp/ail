@@ -87,6 +87,7 @@ fn main() ! render.RenderError
     tinted(mut r)?
     hued(mut r)?
     lit_windows(mut r)?
+    ground(mut r)?
 
 ## A bar stood up by pitch and roll, a camera that circles it, and a mesh
 ## replaced and removed (std.gfx3d.19, .20).
@@ -444,6 +445,39 @@ fn lit_windows(mut r render.Renderer) ! render.RenderError
         )?
         print(at_pixel(img, 32, 32))
     r.remove_texture(panes)?
+
+## A ground of three layers mixed by a weight picture: red weights the left
+## third, green the middle and blue the right, and the opaque alpha of the
+## picture weighs no fourth layer (std.gfx3d.34).
+fn ground(mut r render.Renderer) ! render.RenderError
+    mesh := r.add_mesh(gfx3d.box(3.0, 2.0, 0.1))
+    mut layers := List[image.Image]()
+    for color in [0xff0000ff, 0x00ff00ff, 0x0000ffff]
+        one := image.solid(4, 4, color) else err
+            return render.RenderError(why: err.why)
+        layers.push(one)
+    mut weights := List[u8]()
+    for x in 0..48
+        for k in 0..4
+            weights.push((if k == x / 16 or k == 3 then 255 else 0).to_u8())
+    picture := image.image(48, 1, bytes.from_list(weights)) else err
+        return render.RenderError(why: err.why)
+    stack := r.add_layers(layers)
+    splat := r.add_weights(picture)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    light := gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 1.0, diffuse: 0.0)
+    mut item := gfx3d.Instance(mesh: mesh, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xffffff)
+    item.layers = stack
+    item.weights = splat
+    item.tile = 4.0
+    img := r.render(gfx3d.Scene(camera: cam, items: [item], light: light, background: 0), 64, 64)?
+    print("{at_pixel(img, 12, 32)} {at_pixel(img, 32, 32)} {at_pixel(img, 52, 32)}")
+    mut kept := false
+    r.update_texture(stack, layers[0]) else err
+        print(err.why)
+        kept = true
+    print(kept)
+    r.remove_texture(stack)?
 
 ## The floor under a floating box is lit by the ambient light alone when the
 ## light casts shadows (std.gfx3d.14).

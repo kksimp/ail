@@ -94,12 +94,28 @@ pub fn Renderer.add_texture(mut self, img image.Image, anisotropy int = 1) int
     self.textures.push(gfx3d.texture(img, anisotropy: anisotropy))
     self.textures.len() - 1
 
+## Keeps two to four pictures of one size and returns the handle an
+## `Instance.layers` names them by (std.gfx3d.34).
+pub fn Renderer.add_layers(mut self, images List[image.Image], anisotropy int = 1) int
+    requires images.len() >= 2 and images.len() <= gfx3d.LAYERS
+    requires images.all(|i| i.width == images[0].width and i.height == images[0].height)
+    self.textures.push(gfx3d.layered(images, anisotropy: anisotropy))
+    self.textures.len() - 1
+
+## Keeps `img` as the weights of layers and returns the handle an
+## `Instance.weights` names it by (std.gfx3d.34).
+pub fn Renderer.add_weights(mut self, img image.Image) int
+    self.textures.push(gfx3d.weight_texture(img))
+    self.textures.len() - 1
+
 ## Replaces the picture of the texture `handle`, on the GPU too; its anisotropy
 ## stays (std.gfx3d.30).
 pub fn Renderer.update_texture(mut self, handle int, img image.Image) ! RenderError
     requires handle >= 0 and handle < self.textures.len()
     if self.gone.contains(handle)
         return RenderError(why: "std.gfx3d.30: texture {handle} was removed")
+    if self.textures[handle].more.len() > 0
+        return RenderError(why: "std.gfx3d.34: texture {handle} holds layers, which cannot be replaced")
     self.put_texture(handle, gfx3d.texture(img, anisotropy: self.textures[handle].anisotropy))?
 
 ## Frees the texture `handle`; instances that still name it are drawn without it
@@ -122,14 +138,56 @@ fn Renderer.put_texture(mut self, handle int, tex gfx3d.Texture) ! RenderError
             return RenderError(why: err.why)
         self.vk = other
 
+## Leaves `item` naming only textures that are what each field takes: layers
+## where `layers` points, single pictures elsewhere. A see-through or bent item
+## is drawn without layers. Says whether it changed anything (std.gfx3d.34).
+fn Renderer.fit_layers(self, mut item gfx3d.Instance) bool
+    mut changed := false
+    if t := item.layers
+        if not self.holds_layers(t) or item.alpha < 1.0 or item.pose.len() > 0
+            item.layers = none
+            changed = true
+        else
+            item.texture = none
+            item.normals = none
+            item.cutoff = 0.0
+            changed = true
+    if t := item.texture
+        if self.holds_layers(t)
+            item.texture = none
+            changed = true
+    if t := item.normals
+        if self.holds_layers(t)
+            item.normals = none
+            changed = true
+    if t := item.roughness
+        if self.holds_layers(t)
+            item.roughness = none
+            changed = true
+    if t := item.emissive
+        if self.holds_layers(t)
+            item.emissive = none
+            changed = true
+    if t := item.weights
+        if self.holds_layers(t)
+            item.weights = none
+            changed = true
+    changed
+
+fn Renderer.holds_layers(self, handle int) bool
+    handle >= 0 and handle < self.textures.len() and self.textures[handle].more.len() > 0
+
 ## `scene` with no item naming a removed texture.
 fn Renderer.live(self, scene gfx3d.Scene) gfx3d.Scene
-    if self.gone.len() == 0
+    layering := scene.items.any(|i| i.layers != none) or self.textures.any(|t| t.more.len() > 0)
+    if self.gone.len() == 0 and not layering
         return scene
     mut shown := scene
     for i in 0..shown.items.len()
         mut item := shown.items[i]
         mut changed := false
+        if layering and self.fit_layers(mut item)
+            changed = true
         if t := item.texture
             if self.gone.contains(t)
                 item.texture = none
@@ -145,6 +203,14 @@ fn Renderer.live(self, scene gfx3d.Scene) gfx3d.Scene
         if t := item.emissive
             if self.gone.contains(t)
                 item.emissive = none
+                changed = true
+        if t := item.layers
+            if self.gone.contains(t)
+                item.layers = none
+                changed = true
+        if t := item.weights
+            if self.gone.contains(t)
+                item.weights = none
                 changed = true
         if changed
             shown.items[i] = item
