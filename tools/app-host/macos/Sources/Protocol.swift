@@ -375,7 +375,7 @@ enum Edge {
 
     /// The window controls' room in points: their right edge plus a gap, and the title bar's height.
     static func insets(_ w: NSWindow?) -> [String: Any] {
-        var f = screen()
+        var f = screen(own ?? w)
         f["menu_bar"] = true // std.app.50: the screen's menu bar is there in edge mode too
         // Our own window when there is one: a canvas is sized before it joins a window,
         // and one from the closed SwiftUI window has none, so `w` alone can miss it.
@@ -387,10 +387,10 @@ enum Edge {
         return f
     }
 
-    /// The main display: size in points and scale (std.app.31, ADR 1017).
-    static func screen() -> [String: Any] {
+    /// The main display's size in points, and the scale of the display the window is on (std.app.31, ADR 1017).
+    static func screen(_ w: NSWindow? = nil) -> [String: Any] {
         guard let s = NSScreen.main else { return [:] }
-        return ["screen_w": s.frame.width, "screen_h": s.frame.height, "scale": s.backingScaleFactor]
+        return ["screen_w": s.frame.width, "screen_h": s.frame.height, "scale": w?.backingScaleFactor ?? s.backingScaleFactor]
     }
 
     /// The app's window: ours in edge mode, else the one a canvas sits in, the key or first visible one.

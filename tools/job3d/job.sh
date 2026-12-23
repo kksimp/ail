@@ -92,6 +92,15 @@ elif command -v Xvfb >/dev/null 2>&1 && command -v import >/dev/null 2>&1; then
     sleep 2
     capture() { import -window root "$1"; }
     demo
+    step "layout changes around the view (std.gfx3d.10)"
+    ./ail build tools/job3d/rebuild.ail -o /tmp/gfx3d_rebuild || fail=1
+    AIL_ROOT="$PWD" AIL_3D_PRESENT=shared /tmp/gfx3d_rebuild > /tmp/gfx3d_rebuild.out 2>&1 &
+    pid=$!
+    sleep 20
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    grep '^rebuild step' /tmp/gfx3d_rebuild.out | tail -1
+    grep -Eq '^rebuild step 120: [1-9][0-9]* shared, 0 copied$' /tmp/gfx3d_rebuild.out || { echo "FAILED: the view did not stay through layout changes"; fail=1; }
     kill "$screen"
 else
     echo "no window test (apt install xvfb imagemagick libgtk-3-dev)"

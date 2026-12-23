@@ -82,7 +82,9 @@ next `vsync`. A frame the window cannot take just now (it is minimised or being
 resized) is dropped, and the swapchain follows the window's size. Where the host
 cannot make the window (Wayland), the device cannot present to it, or presenting
 fails later, the view copies its frames from then on and says so on stderr; its
-first `surface` line takes the host's window away. Windows copies them too unless
+first `surface` line takes the host's window away. The view and its picture stay through a change of the
+tree around the canvas, and while a tree leaves the canvas out the view waits
+for one that has it. Windows copies them too unless
 `AIL_3D_PRESENT=direct` asks for the window: that route has not run on a Windows
 GPU yet. *(ADR 1692)*
 

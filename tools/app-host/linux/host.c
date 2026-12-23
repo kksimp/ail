@@ -237,7 +237,9 @@ static void ev_send(Ev *e) {
     fflush(stdout);
     g_string_free(e->s, TRUE);
 }
-/* std.app.31: the primary monitor's size in points and its scale. */
+static GtkWidget *window; /* the app's window, defined further down */
+
+/* std.app.31: the primary monitor's size in points, and the scale of the monitor the window is on. */
 static void ev_screen(Ev *e) {
     GdkDisplay *d = gdk_display_get_default();
     GdkMonitor *m = d ? gdk_display_get_primary_monitor(d) : NULL;
@@ -247,7 +249,7 @@ static void ev_screen(Ev *e) {
     gdk_monitor_get_geometry(m, &g);
     ev_num(e, "screen_w", g.width);
     ev_num(e, "screen_h", g.height);
-    ev_num(e, "scale", gdk_monitor_get_scale_factor(m));
+    ev_num(e, "scale", window && gtk_widget_get_realized(window) ? gtk_widget_get_scale_factor(window) : gdk_monitor_get_scale_factor(m));
 }
 /* std.app.25, std.app.33: in edge mode the window has no title bar and the host's own controls sit
    at the top-right, so `start` and `resize` carry what they take. */
@@ -1288,6 +1290,26 @@ static double sans_line_height(PangoContext *pc) {
     return ceil(r.height / (double)PANGO_SCALE);
 }
 
+static void canvas_alloc(GtkWidget *w, GdkRectangle *a, gpointer d);
+
+/* std.app.31: the window went to a monitor with another scale, so every canvas reports again. */
+static void scale_changed(GObject *o, GParamSpec *p, gpointer d) {
+    (void)o; (void)p; (void)d;
+    g_hash_table_remove_all(reported);
+    GHashTableIter it;
+    gpointer v;
+    g_hash_table_iter_init(&it, by_id);
+    while (g_hash_table_iter_next(&it, NULL, &v)) {
+        if (!GTK_IS_DRAWING_AREA(v)) continue;
+        GtkAllocation a;
+        gtk_widget_get_allocation(v, &a);
+        canvas_alloc(v, &a, NULL);
+    }
+}
+
+static void gpu_set_aside(void);
+static void gpu_put_back(void);
+
 static void canvas_alloc(GtkWidget *w, GdkRectangle *a, gpointer d) {
     (void)d;
     const char *id = cid(w);
@@ -1801,6 +1823,7 @@ static void show_view(const char *title, const char *focus, Node *tree, gboolean
         GtkWidget *fw = gtk_window_get_focus(GTK_WINDOW(window));
         char *fid = fw && cid(fw) ? g_strdup(cid(fw)) : NULL;
         int pos = fw && GTK_IS_EDITABLE(fw) ? gtk_editable_get_position(GTK_EDITABLE(fw)) : 0;
+        gpu_set_aside();
         if (content) gtk_widget_destroy(content);
         g_hash_table_remove_all(by_id);
         node_free(current);
@@ -1809,6 +1832,7 @@ static void show_view(const char *title, const char *focus, Node *tree, gboolean
         content = build(tree);
         gtk_container_add(GTK_CONTAINER(overlay), content);
         gtk_widget_show_all(content);
+        gpu_put_back();
         if (fid) {
             GtkWidget *w = g_hash_table_lookup(by_id, fid);
             if (w) {
@@ -2047,6 +2071,8 @@ typedef struct {
     double scale;             /* frame pixels for each point of the canvas (std.gfx3d.36) */
     unsigned gen;
     gboolean stale, told;
+    gboolean owed;            /* a `gpupresented` not yet answered with a `vsync` */
+    guint adopting;           /* the timeout that puts the child back after a rebuild, or 0 */
     GdkWindow *child;
     gint64 last;
 } Gpu;
@@ -2134,6 +2160,7 @@ static gboolean gpu_open(gpointer data) {
 }
 
 static void gpu_free(Gpu *g) {
+    if (g->adopting) g_source_remove(g->adopting);
     if (g->child) gdk_window_destroy(g->child);
     munmap(g->map, g->bytes);
     g_free(g->id);
@@ -2175,6 +2202,7 @@ static gboolean gpu_tick(GtkWidget *cv, GdkFrameClock *clock, gpointer data) {
     (void)clock;
     Gpu *g = gpu_of(data);
     if (!g || !g->child) return G_SOURCE_REMOVE;
+    g->owed = FALSE;
     gpu_place(g, cv);
     if (g->stale) gpu_overlay(g, cv);
     pads_poll();
@@ -2189,7 +2217,56 @@ static gboolean gpu_tick(GtkWidget *cv, GdkFrameClock *clock, gpointer data) {
 static void gpu_presented(const JVal *obj) {
     const char *id = jstr(obj, "id");
     GtkWidget *cv = g_hash_table_lookup(by_id, id);
-    if (gpu_of(id) && cv) gtk_widget_add_tick_callback(cv, gpu_tick, g_strdup(id), g_free);
+    Gpu *g = gpu_of(id);
+    if (!g) return;
+    g->owed = TRUE;
+    if (cv && !g->adopting) gtk_widget_add_tick_callback(cv, gpu_tick, g_strdup(id), g_free);
+}
+
+/* A change of the tree's shape builds the controls anew (std.gfx3d.10). The program draws into the
+ * child window, so it is set aside under the app's window before its canvas goes, and put into the new
+ * canvas once that is on screen. */
+static void gpu_set_aside(void) {
+    if (!gpus) return;
+    GHashTableIter it;
+    gpointer v;
+    g_hash_table_iter_init(&it, gpus);
+    while (g_hash_table_iter_next(&it, NULL, &v)) {
+        Gpu *g = v;
+        if (!g->child) continue;
+        gdk_window_hide(g->child);
+        gdk_window_reparent(g->child, gtk_widget_get_window(window), 0, 0);
+    }
+}
+
+static gboolean gpu_adopt(gpointer data) {
+    Gpu *g = gpu_of(data);
+    if (!g) return G_SOURCE_REMOVE;
+    GtkWidget *cv = g_hash_table_lookup(by_id, g->id);
+    if (cv && !(gtk_widget_get_mapped(cv) && gtk_widget_get_allocated_width(cv) > 1)) return G_SOURCE_CONTINUE;
+    g->adopting = 0;
+    /* Not in this tree: it waits, hidden, for a later one. */
+    if (!cv) return G_SOURCE_REMOVE;
+    GtkAllocation a;
+    gtk_widget_get_allocation(cv, &a);
+    if (gtk_widget_get_has_window(cv)) a.x = a.y = 0;
+    gdk_window_reparent(g->child, gtk_widget_get_window(cv), a.x, a.y);
+    gpu_place(g, cv);
+    gdk_window_show(g->child);
+    gpu_overlay(g, cv);
+    if (g->owed) gtk_widget_add_tick_callback(cv, gpu_tick, g_strdup(g->id), g_free);
+    return G_SOURCE_REMOVE;
+}
+
+static void gpu_put_back(void) {
+    if (!gpus) return;
+    GHashTableIter it;
+    gpointer v;
+    g_hash_table_iter_init(&it, gpus);
+    while (g_hash_table_iter_next(&it, NULL, &v)) {
+        Gpu *g = v;
+        if (g->child && !g->adopting) g->adopting = g_timeout_add_full(G_PRIORITY_DEFAULT, 10, gpu_adopt, g_strdup(g->id), g_free);
+    }
 }
 
 /* `{"t":"viewoff","id":I}` (std.gfx3d.35, std.gfx3d.37): takes away what lies under the canvas's ops. */
@@ -3003,6 +3080,7 @@ int main(int argc, char **argv) {
     GdkGeometry g = { .min_width = 320, .min_height = 200 };
     gtk_window_set_geometry_hints(GTK_WINDOW(window), NULL, &g, GDK_HINT_MIN_SIZE);
     g_signal_connect(window, "delete-event", G_CALLBACK(on_delete), NULL);
+    g_signal_connect(window, "notify::scale-factor", G_CALLBACK(scale_changed), NULL);
     g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
     build_edge_chrome();
     g_signal_connect(window, "key-press-event", G_CALLBACK(on_shortcut), NULL);

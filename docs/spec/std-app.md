@@ -211,9 +211,11 @@ them. *(ADR 0983)*
 
 **std.app.31** — `start` and every `resize` carry `screen_w` and `screen_h`
 (floats, points: the main display's size) and `scale` (float: device pixels
-per point, `2` on a Retina display). A host reports the display it draws on
-by default (macOS `NSScreen.main`, Linux the primary GDK monitor, Windows the
-primary screen with its DPI); a headless event has all three `0`, and
+per point, `2` on a Retina display). The size is that of the display a host
+draws on by default (macOS `NSScreen.main`, Linux the primary GDK monitor,
+Windows the primary screen); `scale` is that of the display the window is on,
+and every canvas sends `resize` again, with the new `scale`, when the window
+goes to a display with another one. A headless event has all three `0`, and
 `app.event_from_json` reads them like any member. A host that cannot tell
 reports `0`, so a program must treat `scale == 0` as `1`. *(ADR 1017)*
 

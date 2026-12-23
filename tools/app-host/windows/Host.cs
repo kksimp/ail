@@ -142,7 +142,6 @@ static class ScreenInfo
 {
     public static double W { get { return Screen.PrimaryScreen.Bounds.Width * 96.0 / Dpi; } }
     public static double H { get { return Screen.PrimaryScreen.Bounds.Height * 96.0 / Dpi; } }
-    public static double Scale { get { return Dpi / 96.0; } }
     static double Dpi
     {
         get
@@ -940,7 +939,7 @@ class CanvasView : Control
             reported = Size;
             double cw, ch;
             CellMetrics(out cw, out ch);
-            Outbox.Send("resize", EdgeMode.Cat(new object[] { "id", CanvasId, "dx", Width / Dpi.Scale, "dy", Height / Dpi.Scale, "cell_w", cw, "cell_h", ch, "screen_w", ScreenInfo.W, "screen_h", ScreenInfo.H, "scale", ScreenInfo.Scale, "sans_line", Fonts.SansLine() }, EdgeMode.Insets()));
+            Outbox.Send("resize", EdgeMode.Cat(new object[] { "id", CanvasId, "dx", Width / Dpi.Scale, "dy", Height / Dpi.Scale, "cell_w", cw, "cell_h", ch, "screen_w", ScreenInfo.W, "screen_h", ScreenInfo.H, "scale", Dpi.Scale, "sans_line", Fonts.SansLine() }, EdgeMode.Insets()));
         }
     }
 
@@ -1470,6 +1469,8 @@ class GpuWindow : Control
     int w, h, stride, buf;
     uint gen;
     public bool Stale;
+    /// A `gpupresented` that came while the canvas was not in the tree, still to be answered.
+    public bool Owed;
     readonly System.Diagnostics.Stopwatch since = System.Diagnostics.Stopwatch.StartNew();
 
     [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
@@ -1542,10 +1543,16 @@ class GpuWindow : Control
     {
         if (v == null || v.Gpu == null) return;
         v.Controls.Remove(v.Gpu);
-        v.Gpu.Dispose();
-        if (v.Gpu.view_ != IntPtr.Zero) UnmapViewOfFile(v.Gpu.view_);
+        v.Gpu.Free();
         v.Gpu = null;
         v.Invalidate();
+    }
+
+    public void Free()
+    {
+        Dispose();
+        if (view_ != IntPtr.Zero) UnmapViewOfFile(view_);
+        view_ = IntPtr.Zero;
     }
 
     /// `{"t":"gpupresented"}`: bring the overlay up to date, wait for the compositor and ask for the next frame.
@@ -2401,7 +2408,7 @@ class HostForm : Form
         if (!started)
         {
             started = true;
-            Outbox.Send("start", EdgeMode.Cat(new object[] { "screen_w", ScreenInfo.W, "screen_h", ScreenInfo.H, "scale", ScreenInfo.Scale, "sans_line", Fonts.SansLine(), "notify", true }, EdgeMode.Insets()));
+            Outbox.Send("start", EdgeMode.Cat(new object[] { "screen_w", ScreenInfo.W, "screen_h", ScreenInfo.H, "scale", Dpi.Scale, "sans_line", Fonts.SansLine(), "notify", true }, EdgeMode.Insets()));
             SendAppearance();
             Microsoft.Win32.SystemEvents.UserPreferenceChanged += delegate { SendAppearance(); };
         }
@@ -2414,6 +2421,15 @@ class HostForm : Form
             BackColor = look.Bg;
             ForeColor = look.Fg;
             Chrome();
+            // std.gfx3d.10: a program draws into a 3D view's child window, so it outlives its canvas.
+            foreach (var pair in byId)
+            {
+                var had = pair.Value as CanvasView;
+                if (had == null || had.Gpu == null) continue;
+                had.Controls.Remove(had.Gpu);
+                aside[pair.Key] = had.Gpu;
+                had.Gpu = null;
+            }
             var old = new Control[Controls.Count];
             Controls.CopyTo(old, 0);
             Controls.Clear();
@@ -2440,6 +2456,17 @@ class HostForm : Form
             }
             ResumeLayout(true);
             shape = s;
+            foreach (string id in new List<string>(aside.Keys))
+            {
+                CanvasView now = CanvasById(id);
+                if (now == null) continue; // hidden until a later tree has it again
+                GpuWindow g = aside[id];
+                aside.Remove(id);
+                now.Gpu = g;
+                now.Controls.Add(g);
+                g.Stale = true;
+                if (g.Owed) { g.Owed = false; GpuWindow.Presented(now, id); }
+            }
         }
         current = tree;
         int idx = 0;
@@ -2451,6 +2478,24 @@ class HostForm : Form
             Control c;
             if (byId.TryGetValue(wantFocus, out c) && !c.Focused) c.Focus();
         }
+    }
+
+    /// The 3D views whose canvas is not in the tree.
+    readonly Dictionary<string, GpuWindow> aside = new Dictionary<string, GpuWindow>();
+
+    /// Frees a 3D view's child window wherever it is.
+    public void DropGpu(string id)
+    {
+        GpuWindow.Remove(CanvasById(id));
+        GpuWindow g;
+        if (aside.TryGetValue(id, out g)) { aside.Remove(id); g.Free(); }
+    }
+
+    public void PresentedGpu(string id)
+    {
+        GpuWindow g;
+        if (aside.TryGetValue(id, out g)) g.Owed = true;
+        else GpuWindow.Presented(CanvasById(id), id);
     }
 
     public CanvasView CanvasFor(string id) { return CanvasById(id); }
@@ -2833,7 +2878,7 @@ static class Program
                     string sid = Json.Text(Json.Get(obj, "id"));
                     int sw = (int)Json.Num(Json.Get(obj, "w")), sh = (int)Json.Num(Json.Get(obj, "h"));
                     bool sfit = !false.Equals(Json.Get(obj, "fit")), sfocus = !false.Equals(Json.Get(obj, "focus"));
-                    if (Surfaces.Attach(obj)) form.BeginInvoke((Action)delegate { GpuWindow.Remove(form.CanvasFor(sid)); form.FitSurface(sid, sw, sh, sfit, sfocus); });
+                    if (Surfaces.Attach(obj)) form.BeginInvoke((Action)delegate { form.DropGpu(sid); form.FitSurface(sid, sw, sh, sfit, sfocus); });
                     else Console.Error.WriteLine("AIL App Host: cannot map the surface");
                     continue;
                 }
@@ -2843,7 +2888,7 @@ static class Program
                     string gid = Json.Text(Json.Get(obj, "id"));
                     int gw = (int)Json.Num(Json.Get(obj, "w")), gh = (int)Json.Num(Json.Get(obj, "h"));
                     bool gfit = !false.Equals(Json.Get(obj, "fit")), gfocus = !false.Equals(Json.Get(obj, "focus"));
-                    form.BeginInvoke((Action)delegate { form.FitSurface(gid, gw, gh, gfit, gfocus); GpuWindow.Attach(form.CanvasFor(gid), win); });
+                    form.BeginInvoke((Action)delegate { form.FitSurface(gid, gw, gh, gfit, gfocus); form.DropGpu(gid); GpuWindow.Attach(form.CanvasFor(gid), win); });
                     continue;
                 }
                 if (kind == "viewoff")
@@ -2853,7 +2898,7 @@ static class Program
                     form.BeginInvoke((Action)delegate
                     {
                         CanvasView c = form.CanvasFor(oid);
-                        GpuWindow.Remove(c);
+                        form.DropGpu(oid);
                         Surfaces.Remove(oid);
                         if (c != null) c.Invalidate();
                     });
@@ -2862,7 +2907,7 @@ static class Program
                 if (kind == "gpupresented")
                 {
                     string pid = Json.Text(Json.Get(obj, "id"));
-                    form.BeginInvoke((Action)delegate { GpuWindow.Presented(form.CanvasFor(pid), pid); });
+                    form.BeginInvoke((Action)delegate { form.PresentedGpu(pid); });
                     continue;
                 }
                 if (kind == "text")
