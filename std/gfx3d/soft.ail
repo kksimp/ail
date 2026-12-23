@@ -715,7 +715,6 @@ fn fill_triangle(
     knobs List[float],
     wetness float,
     around gfx3d.Texture?,
-    shaft_eye gfx3d.Vec3? = none,
 )
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
@@ -788,7 +787,6 @@ fn fill_triangle(
                 or painting
                 or wetness > 0.0
                 or item.through > 0.0
-                or shaft_eye != none
                 sum := a.p.times(pa).plus(b.p.times(pb)).plus(c.p.times(pc))
                 at_world = sum.times(1.0 / (pa + pb + pc))
             # What a graded frame adds in linear light; any other adds it after.
@@ -855,25 +853,6 @@ fn fill_triangle(
                     far := way.length()
                     if far > 0.0
                         air := light.halo_light(eye, way.times(1.0 / far), far)
-                        r = byte_of(r.to_float() / 255.0 + air.x)
-                        g = byte_of(g.to_float() / 255.0 + air.y)
-                        bl = byte_of(bl.to_float() / 255.0 + air.z)
-            if from := shaft_eye
-                # What the air shows of the sun on the way (std.gfx3d.62).
-                if eye := camera.eye()
-                    way := at_world.minus(eye)
-                    far := way.length()
-                    if far > 0.0
-                        seen := sunlit(
-                            map,
-                            slots,
-                            from,
-                            at_map,
-                            far,
-                            light.shaft_reach(),
-                            gfx3d.shaft_start(x, y),
-                        )
-                        air := light.shaft_light(way.times(1.0 / far), far, seen)
                         r = byte_of(r.to_float() / 255.0 + air.x)
                         g = byte_of(g.to_float() / 255.0 + air.y)
                         bl = byte_of(bl.to_float() / 255.0 + air.z)
@@ -1248,42 +1227,6 @@ fn paint_halos(mut px List[u8], scene gfx3d.Scene, w int, h int)
             px[at + 1] = byte_of(px[at + 1].to_float() / 255.0 + air.y)
             px[at + 2] = byte_of(px[at + 2].to_float() / 255.0 + air.z)
 
-## Adds to `px` what the air shows of the sun along each pixel's line of sight
-## when it meets nothing (std.gfx3d.62).
-fn paint_shafts(
-    mut px List[u8],
-    scene gfx3d.Scene,
-    map List[float],
-    slots List[float],
-    lm gfx3d.Mat4,
-    w int,
-    h int,
-)
-    eye := scene.camera.eye() else return
-    middle, side, rise := scene.camera.sky_rays() else return
-    reach := scene.light.shaft_reach()
-    from := moved(lm, eye.x, eye.y, eye.z)
-    for y in 0..h
-        up := 1.0 - (y.to_float() + 0.5) / h.to_float() * 2.0
-        for x in 0..w
-            right := (x.to_float() + 0.5) / w.to_float() * 2.0 - 1.0
-            way := middle.plus(side.times(right)).plus(rise.times(up)).unit()
-            end := eye.plus(way.times(reach))
-            seen := sunlit(
-                map,
-                slots,
-                from,
-                moved(lm, end.x, end.y, end.z),
-                reach,
-                reach,
-                gfx3d.shaft_start(x, y),
-            )
-            air := scene.light.shaft_light(way, reach, seen)
-            at := (y * w + x) * 4
-            px[at] = byte_of(px[at].to_float() / 255.0 + air.x)
-            px[at + 1] = byte_of(px[at + 1].to_float() / 255.0 + air.y)
-            px[at + 2] = byte_of(px[at + 2].to_float() / 255.0 + air.z)
-
 ## The pixels of `scene` as `w * h` RGBA bytes, rows from the top. An instance
 ## whose mesh handle names no mesh is left out. An instance's `texture` is a
 ## place in `textures`.
@@ -1321,11 +1264,8 @@ pub fn draw(
             paint_sky(mut px, cube, scene, w, h)
     if scene.halos()
         paint_halos(mut px, scene, w, h)
-    mut shaft_eye := none
-    if scene.shafts()
-        if eye := scene.camera.eye()
-            shaft_eye = moved(lm, eye.x, eye.y, eye.z)
-            paint_shafts(mut px, scene, map, slots, lm, w, h)
+    # The air's light is added then too (std.gfx3d.62).
+    mut beams := scene.shaft_pass(w, h)
     # Creases are shaded once the solid items are drawn (std.gfx3d.45).
     mut creases := scene.occlusion_block(w, h)
     for n in scene.draw_order()
@@ -1336,6 +1276,9 @@ pub fn draw(
             if block := creases
                 occlude(mut px, depth, block, w, h)
                 creases = none
+            if block := beams
+                shine_air(mut px, depth, block, scene, map, slots, lm, w, h)
+                beams = none
         unposed, far := boxes[item.mesh]
         low, high := item.reach(meshes[item.mesh].skinned(), unposed, far, wind: scene.wind)
         if not scene.camera.sees(item.model(), low, high)
@@ -1388,10 +1331,11 @@ pub fn draw(
                     knobs,
                     scene.wetness,
                     around,
-                    shaft_eye: shaft_eye,
                 )
     if block := creases
         occlude(mut px, depth, block, w, h)
+    if block := beams
+        shine_air(mut px, depth, block, scene, map, slots, lm, w, h)
     sparkle(mut px, depth, scene, textures, w, h)
     if block := scene.bloom_block(w, h)
         glow(mut px, block, w, h)
@@ -1638,6 +1582,86 @@ fn occlude(mut px List[u8], depth List[float], block List[float], w int, h int)
             at := (y * w + x) * 4
             for c in 0..3
                 px[at + c] = byte_of(px[at + c].to_int().to_float() / 255.0 * share)
+
+# ---- Shafts of light (std.gfx3d.62) ----
+
+## Adds to `px` what the air shows of the sun (std.gfx3d.62), from the solid
+## items' `depth`: worked out for a picture `SHAFT_SHRINK` times smaller each
+## way, then spread over the pixels by how well each texel's distance fits.
+## `block` is `Scene.shaft_pass`.
+fn shine_air(
+    mut px List[u8],
+    depth List[float],
+    block List[float],
+    scene gfx3d.Scene,
+    map List[float],
+    slots List[float],
+    lm gfx3d.Mat4,
+    w int,
+    h int,
+)
+    eye := scene.camera.eye() else return
+    shrink := gfx3d.SHAFT_SHRINK
+    qw := (w + shrink - 1) / shrink
+    qh := (h + shrink - 1) / shrink
+    reach := scene.light.shaft_reach()
+    from := moved(lm, eye.x, eye.y, eye.z)
+    # For each texel: the light as a share of the most, and how far its
+    # sight line goes.
+    mut lit := [0.0 for _ in 0..qw * qh]
+    mut fars := [0.0 for _ in 0..qw * qh]
+    for j in 0..qh
+        y := (j * shrink + shrink / 2).min(h - 1)
+        for i in 0..qw
+            x := (i * shrink + shrink / 2).min(w - 1)
+            p := unprojected(block, x, y, depth[y * w + x])
+            way := p.minus(eye)
+            far := way.length()
+            fars[j * qw + i] = far
+            if far <= 0.0
+                continue
+            seen := sunlit(
+                map,
+                slots,
+                from,
+                moved(lm, p.x, p.y, p.z),
+                far,
+                reach,
+                gfx3d.shaft_start(i, j),
+            )
+            lit[j * qw + i] = gfx3d.shaft_glare(
+                way.times(1.0 / far),
+                scene.light.dir,
+            ) * seen * far.min(reach) / reach
+    # Each pixel takes the 5 by 5 texels around it: four texels' worth each
+    # way, so that the sixteen starts even out, the outer two by how far
+    # along the pixel lies.
+    for y in 0..h
+        v := (y.to_float() + 0.5) / shrink.to_float() - 1.0
+        j0 := v.floor().to_int()
+        fy := v - j0.to_float()
+        down := [1.0 - fy, 1.0, 1.0, 1.0, fy]
+        for x in 0..w
+            u := (x.to_float() + 0.5) / shrink.to_float() - 1.0
+            i0 := u.floor().to_int()
+            fx := u - i0.to_float()
+            across := [1.0 - fx, 1.0, 1.0, 1.0, fx]
+            far := unprojected(block, x, y, depth[y * w + x]).minus(eye).length()
+            mut sum := 0.0
+            mut weight := 0.0
+            for b in 0..5
+                row := (j0 - 1 + b).max(0).min(qh - 1) * qw
+                for a in 0..5
+                    at := row + (i0 - 1 + a).max(0).min(qw - 1)
+                    fit := across[a] * down[b] * gfx3d.shaft_fit(far, fars[at])
+                    sum += lit[at] * fit
+                    weight += fit
+            if weight <= 0.0 or sum <= 0.0
+                continue
+            k := sum / weight
+            at := (y * w + x) * 4
+            for c in 0..3
+                px[at + c] = byte_of(px[at + c].to_int().to_float() / 255.0 + block[22 + c] * k)
 
 # ---- Bloom (std.gfx3d.46) ----
 

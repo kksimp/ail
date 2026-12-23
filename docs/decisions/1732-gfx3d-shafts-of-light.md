@@ -15,25 +15,34 @@ of what makes a low sun look like one.
 
 ## Decision
 
-`Light.shafts float = 0.0`. With `shadows`, each pixel's sight line is asked at 12 places whether the sun reaches
-them, by one texel of the shadow map each, and the pixel gains the sun's light by the share that it does. The 12
-places cover the first `shadow_reach` units of the line (60 without one), since the map knows nothing farther. Each
-pixel of a 4 by 4 starts a different sixteenth of a step along (an ordered pattern), so 12 places look like 192 and
-steps do not show as bands. The air shows more of the light towards the sun (`shaft_glare`). No new syntax.
+`Light.shafts float = 0.0`. With `shadows`, a sight line is asked at 12 places whether the sun reaches them, by one
+texel of the shadow map each, and gains the sun's light by the share that it does. The 12 places cover the first
+`shadow_reach` units of the line (60 without one), since the map knows nothing farther. The air shows more of the
+light towards the sun (`shaft_glare`). No new syntax.
 
-It is worked out where halos are: in the lamps' fragment shader, behind a branch, added after the grade and the fog.
-The sight line in the map's space runs straight from the eye's place there (three floats in the frame block) to the
-fragment's own, which the shader has already, so no matrix is needed per fragment. The CPU renderer does the same sum.
+It is a pass of its own, between the solid items and the see-through ones, where ambient occlusion already stops the
+frame and writes each pixel's depth:
+
+1. Into a picture a quarter of the size each way: for each texel, the sum above along the sight line of the pixel at
+   its middle, and how far that line goes. Each texel of a 4 by 4 starts a different sixteenth of a step along (an
+   ordered pattern).
+2. Onto the frame, added: each pixel takes the 5 by 5 texels around it, four texels' worth each way so that the
+   sixteen starts cancel exactly, each weighed by how well its distance fits the pixel's own.
+
+So the shadow map is read 12 times for one pixel in sixteen, and never for a hidden surface. The CPU renderer does
+the same two steps. When off, nothing runs: no branch in any shader that draws items.
 
 ## Alternatives
 
-- **A pass of its own at a quarter of the size**, from the depth picture, blurred up. The usual way and about a
-  sixteenth of the lookups, with nothing paid for hidden surfaces; it needs a pass, a picture and a blur on three
-  renderers, and the blur smears shafts across edges unless it reads depth. The right step if the cost measured on
-  real cards is too high; the spec's sum per pixel would stay, taken at fewer pixels. Left for then.
+- **In the lamps' fragment shader, per fragment** (the first version, PR 3217). No pass and no picture, and it lit
+  see-through items too. 12 scattered reads for every lit fragment, hidden ones included: on a software rasteriser the
+  showcase at 1280x720 went from 101 to 289 ms a frame, against 128 for this pass (shadows included in both).
+  Replaced before it was measured on real cards, where the reads would cost the same sixteen times over.
+- **Spread the small picture with the usual four texels** (bilinear). The 4 by 4 starts then show as a weave. The 5 by
+  5 costs 25 reads of a small picture per pixel, about what ambient occlusion's blur does.
+- **Spread it without regard to distance.** The sky's light runs a few pixels over every near edge. Rejected.
 - **Blur the lit sky outwards from the sun's place on screen** (radial blur). Cheap and no shadow map; nothing when the
-  sun is off screen, wrong through anything but a silhouette, and it cannot agree with the CPU renderer's picture
-  without the same blur there. Rejected.
+  sun is off screen, wrong through anything but a silhouette. Rejected.
 - **Soften each lookup** as surface shadows are (9 texels). Nine times the reads for what the 16 starts already
   smooth. Rejected.
 - **Make fog itself shadowed** rather than add light. Fog here has a color of its own and no notion of where its
@@ -43,13 +52,14 @@ fragment's own, which the shader has already, so no matrix is needed per fragmen
 
 ## Consequences
 
-- 12 shadow-map reads and their square choice per lit fragment, hidden ones too, when on; a branch when off. On a
-  software rasteriser that is far more than every other effect; the cost on real cards is in
-  [gfx3d-lighting-costs.md](../design/gfx3d-lighting-costs.md) once measured.
+- A frame with shafts is drawn in parts as one with ambient occlusion is, and writes the picture of depths even
+  without it. The cost is by pixels, not by items; numbers are in
+  [gfx3d-lighting-costs.md](../design/gfx3d-lighting-costs.md) once measured on real cards.
 - An even haze is added where nothing shadows the air, sky included: a scene lowers its fog or exposure to taste.
-- A faint 4 by 4 grain shows in shafts, without multisampling most.
+- Shafts are soft: detail finer than about 8 pixels is lost, and where a near thing covers under a texel its edge
+  can take a little of the light behind.
+- Glass and particles are drawn over the air's light, not lit by the air before them.
 - Beyond `shaft_reach` the air is not lit, so a far surface gains what one at the reach does.
-- Vulkan's frame block grows by three vectors (1,376 bytes), Metal's by the same; its mesh fragment shaders read
-  the fragment's place on screen.
-- With shafts, or bounce or wetness, and no lamps, Vulkan now draws every item with the lamps' shader; before, only
-  those that shine did and the rest missed the effect.
+- Vulkan's frame block grows by five vectors (1,408 bytes) and Metal's by the same, read only by the shafts' shader.
+- With bounce or wetness and no lamps, Vulkan now draws every item with the lamps' shader; before, only those that
+  shine did and the rest missed the effect.

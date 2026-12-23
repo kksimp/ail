@@ -951,9 +951,13 @@ pub fn Scene.shafts(self) bool
 pub fn Light.shaft_reach(self) float
     if self.shadow_reach > 0.0 then self.shadow_reach else SHAFT_REACH
 
-## Where between two places along its sight line the pixel `x`, `y` asks
-## first, from 0 to 1: sixteen values over any 4 by 4 pixels, so that the steps
-## do not show as bands.
+## The air's light is worked out on a picture this many times smaller each
+## way.
+pub SHAFT_SHRINK := 4
+
+## Where between two places along its sight line the texel `x`, `y` of the
+## small picture asks first, from 0 to 1: sixteen values over any 4 by 4
+## texels, so that the steps do not show as bands.
 pub fn shaft_start(x int, y int) float
     a := x ^ y
     turn := ((a & 1) << 3) | ((y & 1) << 2) | (a & 2) | ((y & 2) >> 1)
@@ -979,31 +983,63 @@ pub fn Light.shaft_light(self, towards Vec3, far float, seen float) Vec3
         (self.sun_color % 256).to_float() / 255.0 * k,
     )
 
-## The 12 floats a GPU's frame block holds for the shafts of light: the eye in
-## the shadow map's space, by the light's matrix `lm`, and `shaft_reach`, 0
-## for no shafts; the light a whole line gives at most, in red, green and
-## blue, and 0; the unit vector the sun's light travels along, and 0.
+## What a renderer needs to add the air's light to a `w` by `h` picture, or
+## `none` when the scene has no shafts: 32 floats, the matrix from the picture
+## back to the world as in `occlusion_block`, two zeros, `w` and `h`, the small
+## picture's width and height, the most a sight line gains in red, green and
+## blue, the eye, then zeros.
+pub fn Scene.shaft_pass(self, w int, h int) List[float]?
+    if not self.shafts()
+        return none
+    back := self.camera.view_proj.inverse() else return none
+    mut out := back.m
+    k := self.light.shafts * self.light.diffuse / 255.0
+    color := self.light.sun_color
+    out.extend([
+        0.0,
+        0.0,
+        w.to_float(),
+        h.to_float(),
+        ((w + SHAFT_SHRINK - 1) / SHAFT_SHRINK).to_float(),
+        ((h + SHAFT_SHRINK - 1) / SHAFT_SHRINK).to_float(),
+        (color / 65536 % 256).to_float() * k,
+        (color / 256 % 256).to_float() * k,
+        (color % 256).to_float() * k,
+    ])
+    eye := self.camera.eye() else return none
+    out.extend([eye.x, eye.y, eye.z, 0.0, 0.0, 0.0, 0.0])
+    out
+
+## How much a texel of the small picture, `near` from the eye, counts for a
+## pixel `far` from it when the air's light is spread back over the picture:
+## less the more the two distances differ, so that the light of the air before
+## the sky does not run over the edge of something near.
+pub fn shaft_fit(far float, near float) float
+    1.0 / (0.02 * far + (far - near).abs())
+
+## The 20 floats a GPU's frame block holds for the shafts of light, five
+## vectors: the eye in the shadow map's space, by the light's matrix `lm`, and
+## `shaft_reach`; the unit vector the sun's light travels along; and the three
+## columns of `lm` that take a step in the world to one in the map's space.
+## All zeros without shafts.
 pub fn shaft_block(scene Scene, lm Mat4) List[float]
-    eye := scene.camera.eye() else return [0.0 for _ in 0..12]
+    eye := scene.camera.eye() else return [0.0 for _ in 0..20]
     if not scene.shafts()
-        return [0.0 for _ in 0..12]
-    light := scene.light
-    k := light.shafts * light.diffuse / 255.0
-    dir := light.dir.unit()
-    [
+        return [0.0 for _ in 0..20]
+    dir := scene.light.dir.unit()
+    mut out := [
         lm.m[0] * eye.x + lm.m[4] * eye.y + lm.m[8] * eye.z + lm.m[12],
         lm.m[1] * eye.x + lm.m[5] * eye.y + lm.m[9] * eye.z + lm.m[13],
         lm.m[2] * eye.x + lm.m[6] * eye.y + lm.m[10] * eye.z + lm.m[14],
-        light.shaft_reach(),
-        (light.sun_color / 65536 % 256).to_float() * k,
-        (light.sun_color / 256 % 256).to_float() * k,
-        (light.sun_color % 256).to_float() * k,
-        0.0,
+        scene.light.shaft_reach(),
         dir.x,
         dir.y,
         dir.z,
         0.0,
     ]
+    for column in 0..3
+        out.extend([lm.m[column * 4], lm.m[column * 4 + 1], lm.m[column * 4 + 2], 0.0])
+    out
 
 ## How near the far end of sight the sky is drawn: its depth, of 1.
 pub SKY_DEPTH := 0.9999
@@ -1046,7 +1082,7 @@ pub fn Scene.mirrored(self) int?
 ## the scene needs neither.
 pub fn Scene.sky_item(self, square int) Instance?
     drawn := self.sky and self.environment != none
-    if not drawn and not self.halos() and not self.shafts()
+    if not drawn and not self.halos()
         return none
     middle, side, rise := self.camera.sky_place() else return none
     if side.length() <= 0.0 or rise.length() <= 0.0
@@ -1112,7 +1148,6 @@ pub fn Scene.needs_lamps(self) bool
     self.light.points.len() > 0
         or self.light.ground_color != none
         or self.light.bounce > 0.0
-        or self.shafts()
         or self.wetness > 0.0
         or self.shadow_steps() > 1
         or self.fog != none

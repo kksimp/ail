@@ -777,9 +777,9 @@ fn haloed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
             print("  at {x},{y}: gpu {a.pixel(x, y).to_hex()} cpu {b.pixel(x, y).to_hex()} {near(a.pixel(x, y), b.pixel(x, y))}")
 
 ## Shafts of light (std.gfx3d.62): posts between the eye and a low sun, over a
-## floor and the bare background, with one shadow map and with three steps,
-## plain and under fog and a grade. The GPU and the CPU agree, and the air
-## shows the sun.
+## floor and the bare background, a pane of glass before them, with one shadow
+## map and with three steps, plain and under fog, a grade, ambient occlusion
+## and bloom. The GPU and the CPU agree, and the air shows the sun.
 fn shafted(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
     box := gpu.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
     _ := cpu.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
@@ -796,6 +796,13 @@ fn shafted(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
             color: 0x403020,
             scale: gfx3d.v3(0.8, 8.0, 0.8),
         ))
+    items.push(gfx3d.Instance(
+        mesh: box,
+        at: gfx3d.v3(2.0, 1.5, 3.0),
+        color: 0x4080ff,
+        alpha: 0.5,
+        scale: gfx3d.v3(2.0, 2.0, 0.1),
+    ))
     cam := gfx3d.camera(gfx3d.v3(0.0, 1.6, 8.0), gfx3d.v3(0.0, 3.0, -6.0), 60.0, 1.0)
     mut scene := gfx3d.scene(cam, items, 0x203040)
     for steps in [1, 3]
@@ -811,6 +818,9 @@ fn shafted(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
                 scene.light.shadow_steps = steps
             scene.fog = if dressed then gfx3d.Fog(color: 0x8090a0, density: 0.01) else none
             scene.grade = if dressed then gfx3d.Grade(exposure: 1.1) else none
+            # With the passes they share a frame with, too.
+            scene.occlusion = if dressed then gfx3d.Occlusion(radius: 0.5) else none
+            scene.bloom = if dressed then gfx3d.Bloom(threshold: 0.7) else none
             plain := gpu.render(scene, 256, 256)?
             flat := cpu.render(scene, 256, 256)?
             scene.light.shafts = 0.4
@@ -827,7 +837,7 @@ fn shafted(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
                         before += 1
                     if not near(a.pixel(x, y), plain.pixel(x, y))
                         brighter += 1
-            print("shafts of light (steps {steps}, fog and grade {dressed}): {off} of 65536 pixels differ, {before} without them {off < before + 800}")
+            print("shafts of light (steps {steps}, fog, grade, occlusion and bloom {dressed}): {off} of 65536 pixels differ, {before} without them {off < before + 800}")
             print("  the air shows in {brighter} pixels {brighter > 30000}")
             # The sky above the posts, and the floor in a post's shadow.
             for x, y in [(128, 20), (128, 240)]

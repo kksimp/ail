@@ -597,19 +597,35 @@ are floats 20 and 21 of `scene.occlusion_block`. *(ADR 1731)*
 **std.gfx3d.62** — `Light.shafts`, 0 by default, lets the air show the sun's
 light: shafts where the sun comes past what casts shadows, and haze in the
 open. It needs `shadows` and a camera with an eye; `scene.shafts()` says
-whether it applies. Each pixel's sight line is asked at `SHAFT_STEPS` (12)
-places, evenly spaced over its first `light.shaft_reach()` world units or as
-far as the surface it meets, whether the sun reaches the place: one texel of
-the shadow map (std.gfx3d.14, .43), with no softening. The first place lies
-`shaft_start(x, y)` of a step along, one of sixteen values over any 4 by 4
-pixels. The pixel then gains `light.shaft_light(towards, far, seen)`: the sun's
-color times `diffuse`, `shafts`, the share of places reached, the length asked
-as a share of the reach, and `shaft_glare`, which is 0.25 across and away from
-the sun and rises to 1 straight towards it. `shaft_reach()` is
-`shadow_reach`, or `SHAFT_REACH` (60) without one. The light is added after
-the grade and the fog, as halos are (std.gfx3d.59), and over the background
-and a drawn sky too. Lamps' shadows take no part. `shaft_block(scene, lm)` is
-the 12 floats a GPU works from. *(ADR 1732)*
+whether it applies. After the solid items and ambient occlusion
+(std.gfx3d.45), and before the see-through items, the particles and bloom, the
+light is worked out from the frame's depth on a picture `SHAFT_SHRINK` (4)
+times smaller each way, rounded up. A texel `i`, `j` stands for the pixel
+`4i + 2`, `4j + 2` (the last, past the edge). That pixel's sight line is asked
+at `SHAFT_STEPS` (12) places, evenly spaced over its first
+`light.shaft_reach()` world units or as far as the surface it meets, whether
+the sun reaches the place: one texel of the shadow map (std.gfx3d.14, .43),
+with no softening. The first place lies `shaft_start(i, j)` of a step along,
+one of sixteen values over any 4 by 4 texels. The texel holds the share of
+places reached, times the length asked as a share of the reach, times
+`shaft_glare`, which is 0.25 across and away from the sun and rises to 1
+straight towards it; `light.shaft_light` is that times the sun's color,
+`diffuse` and `shafts`. `shaft_reach()` is `shadow_reach`, or `SHAFT_REACH`
+(60) without one.
+
+Each pixel then gains the sun's color times `diffuse`, `shafts` and the mean
+of the 5 by 5 texels around it. Along each axis the pixel lies `u = (x + 0.5)
+/ 4 - 1` texels in; the five start one before `floor(u)` and count `1 - f`, 1,
+1, 1 and `f`, where `f` is `u`'s fraction, so every pixel takes four texels'
+worth each way and the sixteen starts even out. Each texel counts besides by
+`shaft_fit(far, near)`, `1 / (0.02 * far + |far - near|)`, of the pixel's own
+distance from the eye and the texel's, so the air's light before the sky does
+not run over the edge of something near. Texels past the picture's edge are
+the edge's. The light is added to what the pixel shows, after its grade and
+fog. Lamps' shadows take no part, and a see-through item is drawn over the
+light, not lit by the air before it. `scene.shaft_pass(w, h)` and
+`shaft_block(scene, lm)` are what a renderer works from. The renderers agree
+as closely as for ambient occlusion. *(ADR 1732)*
 
 ## Examples
 
