@@ -139,10 +139,11 @@ fn glob_push(out int, s str)
 fn glob_in(prefix str, parts List[str], i int, out int)
     if i >= parts.len()
         return
-    # eff.allow.3: a wildcard can go through a link that leaves the scope; the directory is checked.
+    # eff.allow.3: below a wildcard, a link that leaves the scope is not followed.
     for j in 0..i
-        if glob_has_wild(parts[j])
-            pol_fs(prefix, false, "fs.glob")
+        if pol_glob_wild(parts[j])
+            if not pol_fs_within(prefix)
+                return
             break
     part := parts[i]
     last := i + 1 == parts.len()
@@ -200,7 +201,7 @@ fn fs_glob(pattern str) List[int]
     dirs_only := n > 0 and load8(p + n - 1) == 47 and parts.len() > 0
     for i in 0..out.len()
         if i == 0 or os_str_cmp(out[i - 1], out[i]) != 0
-            if not dirs_only or glob_is_dir(str_at(out[i]))
+            if not dirs_only or (glob_is_dir(str_at(out[i])) and pol_fs_within(str_at(out[i])))
                 uniq.push(out[i])
     os_succeed()
     uniq

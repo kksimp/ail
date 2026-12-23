@@ -243,7 +243,10 @@ path equals the scope or lies below it. So `data/../secret` and a link inside
 alternate stream (`name:stream`), a reserved device name and a drive-relative
 path (`C:name`) are refused. On macOS and Windows the comparison ignores
 case, as the default volumes do. A glob is read from its first component with
-a wildcard, and a `..` after a wildcard is refused. An empty path given to
+a wildcard, and a `..` after a wildcard is refused. Below a wildcard, a link
+that leads outside the scope is not followed: what lies behind it is left out.
+On Windows `\` separates too, and a component after a wildcard with a `:` or
+made of dots and spaces is refused. An empty path given to
 `read_text`, `read_bytes`, `exists`, `metadata` or `list_dir` names no file, so
 it is not checked: the call itself answers, with kind `not_found` (`std.fs.15`)
 or `false`.

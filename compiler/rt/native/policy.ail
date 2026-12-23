@@ -385,6 +385,15 @@ fn pol_fs(path str, write bool, what str)
         "{kind} of `{path}` by {what} is not allowed: the path can't be resolved to one plain absolute path (a stream, device or network path, or a link loop); this run allows: {spec}",
     )
 
+## Whether the run may read `path`, links resolved: for a call that leaves out what it may not.
+fn pol_fs_within(path str) bool
+    spec := pol_spec()
+    if pol_len(spec) == 0
+        return true
+    canon := pol_canon(path)
+    pol_len(canon) > 0
+        and (pol_covered(spec, "fs", 1, canon, 0) or pol_covered(spec, "fs.read", 1, canon, 0))
+
 ## eff.allow.3 for a call that reads the link at `path` and follows nothing: the
 ## link lies where its directory is, wherever it points (also in a loop), so a
 ## scope that covers that place covers the call. Anything else is checked as
@@ -423,7 +432,7 @@ fn pol_glob(pattern str)
     mut wild := false
     text := path_norm(pattern)
     for c in text.split("/")
-        if c.contains("*") or c.contains("?") or c.contains("[") or c.contains("\{")
+        if pol_glob_wild(c)
             wild = true
         if wild and (c == ".." or pol_glob_leaves(c))
             os_usage_trap(
@@ -440,6 +449,10 @@ fn pol_glob(pattern str)
     elif target() == 3 and pol_len(root) == 2 and root.ends_with(":")
         root = str_cat(root, "/")
     pol_fs(root, false, "fs.glob")
+
+## Whether the scope check of a glob stops reading the pattern at the component `c`.
+fn pol_glob_wild(c str) bool
+    c.contains("*") or c.contains("?") or c.contains("[") or c.contains("\{")
 
 ## Whether the glob component `c` can name a place outside its directory on Windows, where the
 ## system drops trailing dots and spaces and reads a `:` as a drive or a stream.
