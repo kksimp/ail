@@ -1,0 +1,22 @@
+# conc.task.7, conc.task.12: a task that waits while holding a mutex must not strand the task it waits for.
+fn add(m Mutex[int], n int, ch Channel[int])
+    for i in 1..=n
+        with m as mut x
+            ch.send(i)
+            x += i
+
+fn drain(ch Channel[int], n int)
+    for _ in 0..n
+        if ch.recv() == none
+            return
+
+fn main()
+    m := Mutex(0)
+    ch := Channel[int](1)
+    g := TaskGroup()
+    g.add(spawn add(m, 3, ch))
+    g.add(spawn add(m, 4, ch))
+    g.add(spawn drain(ch, 7))
+    g.wait_all() else
+        print("trapped")
+    print(m.get())

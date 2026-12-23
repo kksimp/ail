@@ -2651,7 +2651,7 @@ fn mutex_fault(text str) int
 ## caller releases it with `mutex_leave`. With `take`, this thread becomes the
 ## holder. Returns 0 if this thread holds it already and `take` is set.
 fn mutex_enter(m int, take bool) int
-    me := thread_id()
+    me := mutex_owner()
     mut node := 0
     mut spare := 0
     while true
@@ -2688,6 +2688,14 @@ fn mutex_enter(m int, take bool) int
         unlock(m + M_LOCK)
         prog_wait(node, 0, "a mutex another task holds", false)
     0
+
+## Who holds a mutex, as `M_OWN` names it: the task's record, or the thread outside a task. Not
+## the thread for a task: one that parks holding a mutex leaves its thread to other tasks.
+fn mutex_owner() int
+    rec := cur_task()
+    if rec != 0
+        return rec
+    thread_id()
 
 ## Puts waiter record `node` (word 0) last in `m`'s queue; `m`'s lock word is held.
 fn mutex_queue(m int, node int)
@@ -2818,7 +2826,7 @@ fn mutex_lend(m int) int
 ## After `mutex_lend`: whether this thread holds `m` (a `with` block or `lock`
 ## that may change the value while the binding lives), so the binding copies.
 fn mutex_mine(m int) bool
-    load64(m + M_OWN) == thread_id()
+    load64(m + M_OWN) == mutex_owner()
 
 ## In a `with` block that holds `m`: whether a binding reads its value in place,
 ## so the block must change a copy; the copy it stores is lent to nobody.
@@ -2883,7 +2891,7 @@ fn mutex_with(m int, msg str) int
 fn mutex_unlock(m int, v int) int
     det_yield()
     lock(m + M_LOCK)
-    if load64(m + M_OWN) != thread_id()
+    if load64(m + M_OWN) != mutex_owner()
         unlock(m + M_LOCK)
         return str_addr("`unlock` without holding the mutex from `lock`")
     task_wb(m + M_VAL)

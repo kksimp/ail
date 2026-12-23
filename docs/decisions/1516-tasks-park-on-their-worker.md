@@ -311,3 +311,16 @@ Rejected: **running the awaited child on the waiting task's stack**, since a tra
 the only fix**, which leaves `AIL_PARK=0` hanging and is a separate choice about speed.
 
 Decided by: AI (delegated, ADR 0076).
+
+## Amendment 2026-12-23: a mutex holder that waits parks
+
+Point 6 kept a mutex holder on its thread. A holder that waited for a task parked on that same worker hung for good,
+reported as a false deadlock (`tests/cases/conc_mutex.ail` under the free schedule, since parking came in).
+
+A holder that waits now parks when its worker has parked tasks, or a queued task has no thread. Its held list goes
+with it, and a mutex's owner is the task, not the thread. A holder that sleeps still keeps its worker.
+
+Rejected: **starting more threads**, since a parked task resumes only on its own worker; **never parking a task on a
+worker while a holder runs there**, which can't be known when the other task parks first.
+
+Decided by: AI (delegated, ADR 0076).
