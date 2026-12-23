@@ -26,8 +26,8 @@ The definition rounds once (`fma32`, the same exact emulation as att32's), so th
 - x86-64: one token, four rows at a time, `rt.vec_rows4q8_1s`, `_q4s`, `_q5s`, `_nls`, `_mxs` (`a` forms with AVX2
   only), `vfmadd213ps` and `vfmadd231ps` on xmm; 2 to 16 tokens `rt.vec_rq80f`, `_rq84f`, `_rq85f`, `_rq8nf`
   (`a` and `_dz` forms), eight tokens a ymm, `acc` carried between k-tile chunks as exact doubles. MXFP4 has a new
-  one-token kernel (its first: before, one token went through the two-step path); several tokens rewrite it as Q8_0
-  blocks with scales, as `rows_qx_lanes` does.
+  one-token kernel (its first: before, one token went through the two-step path); several tokens rewrote it as Q8_0
+  blocks with scales, as `rows_qx_lanes` does, until 2026-12-23 (below).
 - ARM64: the same kernels with `fmla v.4s` over the `sdot` sums.
 
 Each is checked against the definition on both targets (x86-64 AVX-VNNI and AVX2, ARM64 under qemu), and a token
@@ -36,6 +36,13 @@ gives the same float alone or in lanes, so a program's one-token and multi-token
 Separate methods rather than a mode bit: the fold is part of what the call means, and a reader sees it at the call.
 Ail-LLM measured (cloud x86-64, prompt, against the double fold): Qwen2.5 0.5B Q8_0 1 thread 110 to 134 tok/s, 4
 threads 317 to 345; the Q5_0 file 101 to 121 and 320 to 366; nemotron-H MoE Q8_0 537 to 594 and 1373 to 1509.
+
+## MXFP4, several tokens (2026-12-23)
+
+`rt.vec_rqmxf` (`fa`, `_dz`; ARM64 too) reads the MXFP4 blocks in place, as `_rq84f` reads Q4_0's: the nibbles looked up in
+a table, `d` made from the exponent byte. With AVX2 only, the values plus 12 (0 to 24) are unsigned, so eight
+`vpmaddubsw` a block need two `vpmaddwd`, not one each. Same results (`bytes_rows_q8sg`). 16 tokens, 90 blocks a row, one
+thread, cloud x86-64: 24 to 45 billion multiply-adds a second with AVX2, 40 to 54 with AVX-VNNI.
 
 ## K-quants (2026-12-18)
 

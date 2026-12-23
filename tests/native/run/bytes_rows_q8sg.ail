@@ -30,12 +30,14 @@ fn blocks(kind int, n int, seed int) bytes
     for u in 0..n
         mut from := 2
         if kind == 8
-            out.push_u8(118 + (u * 5 + seed) % 20)
+            # Among them 2^-128 and 2^-127, subnormal singles.
+            out.push_u8(if u % 9 == 4 then u / 9 % 3 else 118 + (u * 5 + seed) % 20)
             from = 1
         else
             out.push_f16_le(pool[(u * 5 + seed) % pool.len()])
         for i in from..unit
-            out.push_u8(body.u8(u * unit + i))
+            # Every sixth block the largest weights (MXFP4: 12 or -12), so a block's sum is as large as it gets.
+            out.push_u8(if u % 12 == 5 then 119 elif u % 12 == 11 then 255 else body.u8(u * unit + i))
     bytes.from_list(out)
 
 fn call(
@@ -134,7 +136,13 @@ fn case(kind int, k int, nrows int, nb int) bool
     w := blocks(kind, nrows * nb, 3 + nrows + nb)
     mut acts := noise(0, 1)
     for t in 0..k
-        acts = acts.concat(noise(32 * nb, 100 + t))
+        # The third token's activations all -128.
+        acts = acts.concat(
+            if t == 2 then bytes.from_list([
+                128.to_u8()
+                for _i in 0..32 * nb
+            ]) else noise(32 * nb, 100 + t),
+        )
     sx := fl(nb * k, 2)
     cx := fl(nb * k, 6)
     mut ys := List[float]()
