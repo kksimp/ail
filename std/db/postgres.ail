@@ -554,6 +554,7 @@ pub fn connect_with(cfg Config) Conn ! PgError
     nonce := crypto.random_bytes(18).base64()
     mut server_final := ""
     mut first := ""
+    mut verified := false
     while true
         m := c.next() else err
             link.close()
@@ -563,6 +564,10 @@ pub fn connect_with(cfg Config) Conn ! PgError
             c.open = false
             return auth_failed(m.body)
         if m.kind == 90
+            # std.postgres.7: a SCRAM login ends only after the server has proved it knows the password.
+            if first != "" and not verified
+                link.close()
+                return fail(PgKind.Auth, "SCRAM: the server did not send its signature")
             c.state = m.body[0].to_int()
             break
         if m.kind == 75
@@ -609,9 +614,10 @@ pub fn connect_with(cfg Config) Conn ! PgError
                     return err
             elif code == 12
                 got := m.body[4..m.body.len()].text()
-                if not crypto.ct_eq(got.to_bytes(), server_final.to_bytes())
+                if server_final == "" or not crypto.ct_eq(got.to_bytes(), server_final.to_bytes())
                     link.close()
                     return fail(PgKind.Auth, "SCRAM: the server's signature is wrong")
+                verified = true
             elif code != 0
                 link.close()
                 return fail(

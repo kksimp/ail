@@ -166,8 +166,8 @@ fn main() !
 ```
 
 **attach.wire.9** — `serve.make_token()` is the token of `attach.wire.1`: 48
-lowercase hex digits (24 bytes) from the system's random source, else from the
-program's own generator; two calls give different tokens. `serve.token_path(port)`
+lowercase hex digits (24 bytes) from the system's random source
+(`std.crypto.2`, never the `std.random` generator); two calls give different tokens. `serve.token_path(port)`
 is the discovery file of that port: `ail-attach-PORT.json` in `$TMPDIR`, else in
 `$TEMP`, else in `/tmp`. Both are what `run` uses; a host that publishes its own
 listener (`serve.open`, `attach.wire.1`) may call them. *(ADR 0884, ADR 1045)*

@@ -385,7 +385,9 @@ fn settings_bytes(pairs List[(int, int)]) bytes
 
 struct StreamState
     fields List[Field]
-    data bytes
+    ## The body received and not yet taken. A list, which grows in place: joining
+    ## `bytes` copies everything buffered for every DATA frame.
+    data List[u8]
     ## The client sent END_STREAM.
     ended bool
     ## The body is over `BODY_MAX`: answered 413 without the handler.
@@ -399,6 +401,9 @@ struct StreamState
     sent int
     ## The stream is a tunnel's (std.net.http2.18).
     tunnel bool = false
+    ## The request's `content-length` (-1: none) and the body bytes received.
+    declared int = -1
+    got int = 0
     ## Parallel mode: the handler's writes in `waits`. Only the first is sent
     ## from; the others are `behind` it, so the stream's bytes keep their order.
     wq int = 0
@@ -670,22 +675,31 @@ fn Session.on_data(mut self, f Frame) ! H2Error
             return self.die(E_PROTOCOL, "DATA on an idle stream")
         # A stream the server reset or answered: dropped (RFC 9113 6.1).
         return
-    mut st := self.streams[f.sid]
-    if st.ended
+    if self.streams[f.sid].ended
         self.reset(f.sid, E_STREAM_CLOSED)?
         return
-    if st.tunnel
+    if self.streams[f.sid].tunnel
         self.tunnel_data(f.sid, body, f.flags.bit_and(F_END_STREAM) != 0)?
         if f.data.len() > 0 and self.streams.contains(f.sid) and not self.streams[f.sid].ended
             self.send(frame_bytes(T_WINDOW, 0, f.sid, u32_bytes(f.data.len())))?
         return
-    if st.data.len() + body.len() > BODY_MAX
-        st.too_big = true
-    elif not st.too_big
-        st.data = st.data + body
-    st.ended = f.flags.bit_and(F_END_STREAM) != 0
-    self.streams[f.sid] = st
-    if st.ended
+    # Fields are changed where they are: a copy of the state would copy `data`
+    # at the next push.
+    if self.streams[f.sid].data.len() + body.len() > BODY_MAX
+        self.streams[f.sid].too_big = true
+    elif not self.streams[f.sid].too_big
+        self.streams[f.sid].data.push_bytes(body)
+    self.streams[f.sid].got += body.len()
+    ended := f.flags.bit_and(F_END_STREAM) != 0
+    self.streams[f.sid].ended = ended
+    # std.net.http2.3: the body is as long as `content-length` says, whether the
+    # handler reads it as it arrives or gets it whole.
+    declared := self.streams[f.sid].declared
+    got := self.streams[f.sid].got
+    if declared >= 0 and (got > declared or (ended and got != declared))
+        self.reset(f.sid, E_PROTOCOL)?
+        return
+    if ended
         self.complete(f.sid)
     elif f.data.len() > 0
         self.send(frame_bytes(T_WINDOW, 0, f.sid, u32_bytes(f.data.len())))?
@@ -729,6 +743,9 @@ fn Session.block_done(mut self) ! H2Error
         if st.ended or not self.blk_end
             self.reset(sid, E_PROTOCOL)?
             return
+        if st.declared >= 0 and st.got != st.declared
+            self.reset(sid, E_PROTOCOL)?
+            return
         # Trailers end the request; their fields are not kept.
         st.ended = true
         self.streams[sid] = st
@@ -740,18 +757,20 @@ fn Session.block_done(mut self) ! H2Error
     if self.streams.len() >= MAX_STREAMS
         self.reset(sid, E_REFUSED)?
         return
-    if malformed(fields, self.ext)
+    declared := declared_length(fields)
+    if malformed(fields, self.ext) or declared < -1 or (self.blk_end and declared > 0)
         self.reset(sid, E_PROTOCOL)?
         return
     self.streams[sid] = StreamState(
         fields: fields,
-        data: b"",
+        data: List[u8](),
         ended: self.blk_end,
         too_big: false,
         win: self.init_win,
         answering: false,
         out: b"",
         sent: 0,
+        declared: declared,
     )
     if self.streaming
         self.opened.push(sid)
@@ -828,14 +847,20 @@ HOP := ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "up
 
 ## std.net.http2.3: whether a request's fields break RFC 9113 8.2-8.3; with
 ## extended CONNECT on (`ext`), `:protocol` is allowed on a CONNECT that
-## has `:authority` too (RFC 8441 4, std.net.http2.17).
+## has `:authority` too (RFC 8441 4, std.net.http2.17). Names and values are
+## checked here because a handler may forward them as HTTP/1.1, where CR, LF or
+## a space would start another line or request.
 fn malformed(fields List[Field], ext bool) bool
     mut regular := false
     # The pseudo-header fields seen, one bit each (`pseudo_bit`): no set per request.
     mut seen := 0
     mut method := ""
+    mut path := ""
+    mut authority := ""
+    mut host := ""
+    mut hosts := 0
     for f in fields
-        if f.name == "" or f.name != f.name.to_lower()
+        if f.name == "" or not field_value_ok(f.value)
             return true
         if f.name.starts_with(":")
             mut bit := pseudo_bit(f.name)
@@ -844,15 +869,79 @@ fn malformed(fields List[Field], ext bool) bool
             if regular or bit == 0 or seen.bit_and(bit) != 0
                 return true
             if bit == 1
+                if not is_token(f.value)
+                    return true
                 method = f.value
+            elif bit == 4
+                if not visible(f.value)
+                    return true
+                path = f.value
+            elif bit == 8
+                if not authority_ok(f.value)
+                    return true
+                authority = f.value
+            elif not is_token(f.value)
+                return true
             seen = seen.bit_or(bit)
         else
             regular = true
+            if not is_token(f.name) or f.name != f.name.to_lower()
+                return true
             if HOP.contains(f.name) or (f.name == "te" and f.value != "trailers")
                 return true
+            if f.name == "host"
+                if not authority_ok(f.value)
+                    return true
+                host = f.value
+                hosts += 1
     if seen.bit_and(16) != 0 and (method != "CONNECT" or seen.bit_and(8) == 0)
         return true
-    seen.bit_and(7) != 7
+    if hosts > 1
+        or (hosts == 1 and seen.bit_and(8) != 0 and host.to_lower() != authority.to_lower())
+        return true
+    if seen.bit_and(7) != 7
+        return true
+    not (path.starts_with("/") or (path == "*" and method == "OPTIONS"))
+
+## A field value with no NUL, CR or LF and no space or tab at either end
+## (RFC 9113 8.2.1).
+fn field_value_ok(v str) bool
+    clean_value(v)
+        and not v.starts_with(" ")
+        and not v.starts_with("\t")
+        and not v.ends_with(" ")
+        and not v.ends_with("\t")
+
+## No space, control character or DEL.
+fn visible(v str) bool
+    for b in v.to_bytes()
+        n := b.to_int()
+        if n <= 32 or n == 127
+            return false
+    true
+
+## A `:authority` or `host` value: visible, without userinfo, path or query.
+fn authority_ok(v str) bool
+    visible(v)
+        and not v.contains("@")
+        and not v.contains("/")
+        and not v.contains("?")
+        and not v.contains("#")
+
+## The `content-length` of a request: -1 when it has none, -2 when it is not
+## one run of digits (a repeated field is refused too, RFC 9110 8.6).
+fn declared_length(fields List[Field]) int
+    mut n := -1
+    for f in fields
+        if f.name != "content-length"
+            continue
+        if n != -1 or f.value == "" or f.value.byte_len() > 18
+            return -2
+        for b in f.value.to_bytes()
+            if b.to_int() < 48 or b.to_int() > 57
+                return -2
+        n = f.value.to_int() else -2
+    n
 
 ## The bit of a request pseudo-header field in `malformed`'s mask: `:method` 1,
 ## `:scheme` 2, `:path` 4, `:authority` 8, `:protocol` 16; 0 for any other name.
@@ -946,14 +1035,15 @@ fn request_of(st StreamState, peer str) net.Request
                 continue
             kv := piece.split("=", 2)
             query[unescape(kv[0])] = if kv.len() == 2 then unescape(kv[1]) else ""
+    data := bytes.from_list(st.data)
     net.Request(
         method: method,
         path: path,
         query: query,
         headers: headers,
-        body: st.data.text(),
+        body: data.text(),
         peer: peer,
-        data: st.data,
+        data: data,
         server: -1,
     )
 
@@ -1238,18 +1328,22 @@ fn Session.next_open(mut self) int ! H2Error
         self.handle(f)?
     -1
 
+## The buffered body of stream `sid`, which is then empty.
+fn Session.drain(mut self, sid int) bytes
+    data := bytes.from_list(self.streams[sid].data)
+    self.streams[sid].data = List[u8]()
+    data
+
 fn Session.take_data(mut self, sid int) bytes ! H2Error
     while true
         if not self.streams.contains(sid)
             return fail(H2Kind.Closed, "stream {sid} was reset or has finished")
-        st := self.streams[sid]
-        if st.too_big
+        if self.streams[sid].too_big
             self.reset(sid, E_CALM)?
             return fail(H2Kind.Protocol, "stream {sid} buffered over {BODY_MAX} unread bytes")
-        if st.data.len() > 0
-            self.streams[sid].data = b""
-            return st.data
-        if st.ended
+        if self.streams[sid].data.len() > 0
+            return self.drain(sid)
+        if self.streams[sid].ended
             return b""
         f := self.read_frame()?
         if f.ty < 0
@@ -1692,9 +1786,11 @@ fn Session.c_upgrade(mut self, fields List[Field], body bytes, settings bytes)
 fn Session.upgrade(mut self, fields List[Field], body bytes, settings bytes) ! H2Error
     self.apply_settings(settings)?
     self.start()?
+    mut early := List[u8]()
+    early.push_bytes(body)
     self.streams[1] = StreamState(
         fields: fields,
-        data: body,
+        data: early,
         ended: true,
         too_big: false,
         win: self.init_win,
@@ -1954,7 +2050,7 @@ fn par_call(peer str, sid int, fields List[Field], link Link, fields_only bool, 
         return
     st := StreamState(
         fields: fields,
-        data: b"",
+        data: List[u8](),
         ended: true,
         too_big: false,
         win: 0,
@@ -2172,8 +2268,7 @@ fn Session.par_waits(mut self, mut waits List[Wait]) ! H2Error
                 "stream {w.sid} buffered over {BODY_MAX} unread bytes",
             )))
         elif self.streams[w.sid].data.len() > 0
-            data := self.streams[w.sid].data
-            self.streams[w.sid].data = b""
+            data := self.drain(w.sid)
             w.back.send(Reply(data: data, n: 0, err: none))
         elif self.streams[w.sid].ended
             w.back.send(ok_reply())
@@ -2518,9 +2613,8 @@ fn Session.start_tunnel(mut self, sid int, conn net.Conn, idle_ms int, done fn(i
     self.streams[sid].tunnel = true
     self.tunnels.push(Tunnel(sid: sid, conn: conn, idle_ms: idle_ms, last: mono_ms(), done: done))
     # A body the client sent before the tunnel began goes first.
-    early := self.streams[sid].data
     ended := self.streams[sid].ended
-    self.streams[sid].data = b""
+    early := self.drain(sid)
     if early.len() > 0 or ended
         self.tunnel_data(sid, early, ended)?
 
