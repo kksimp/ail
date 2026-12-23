@@ -385,13 +385,24 @@ fn street(k Kit, on bool, aspect float) gfx3d.Scene
         scene.bloom = gfx3d.Bloom(threshold: 0.75, strength: 0.6)
     scene
 
-## The GPU time of `scene`, the least of twelve frames.
-fn cost(mut r render.Renderer, scene gfx3d.Scene, w int, h int) float ! render.RenderError
+## Draws `scene` twelve times and says what a frame cost: the least and the
+## middle GPU time, the parts of the least frame (shadow map, solid items,
+## see-through items, the rest), and the program's own time. Gives the least.
+fn cost(mut r render.Renderer, name str, scene gfx3d.Scene, w int, h int) float ! render.RenderError
+    mut all := List[float]()
     mut least := 1.0e9
+    mut parts := (0.0, 0.0, 0.0, 0.0)
     for _ in 0..12
         _ := r.render(scene, w, h)?
         if t := r.timings()
-            least = least.min(t.gpu_ms else t.cpu_ms)
+            ms := t.gpu_ms else t.cpu_ms
+            if ms < least
+                least = ms
+                parts = (t.shadows_ms else 0.0, t.opaque_ms else 0.0, t.see_through_ms else 0.0, t.cpu_ms)
+            all.push(ms)
+    all.sort()
+    shadows, solid, clear, program := parts
+    print("{name}: {least:.2} ms (middle {all[all.len() / 2]:.2}; shadow map {shadows:.2}, solid {solid:.2}, see-through {clear:.2}, rest {least - shadows - solid - clear:.2}; program {program:.2})")
     least
 
 fn main() !
@@ -407,27 +418,36 @@ fn main() !
     fs.write_bytes("{folder}/off.png", png.encode(r.render(off, w, h)?)?)?
     fs.write_bytes("{folder}/on.png", png.encode(r.render(on, w, h)?)?)?
     print("{r.backend()}, {w}x{h}, {on.items.len()} items")
-    base := cost(mut r, off, w, h)?
-    print("everything off: {base:.2} ms a frame")
+    base := cost(mut r, "everything off", off, w, h)?
     mut one := off
     one.light.shadow_steps = 3
-    print("shadow steps: +{cost(mut r, one, w, h)? - base:.2} ms")
+    _ := cost(mut r, "shadow steps", one, w, h)?
     one = off
     one.light.ground_color = 0x403428
-    print("sky light: +{cost(mut r, one, w, h)? - base:.2} ms")
+    _ := cost(mut r, "sky light", one, w, h)?
     one = off
     one.occlusion = on.occlusion
-    print("ambient occlusion: +{cost(mut r, one, w, h)? - base:.2} ms")
+    _ := cost(mut r, "ambient occlusion", one, w, h)?
     one = off
     one.bloom = on.bloom
-    print("bloom: +{cost(mut r, one, w, h)? - base:.2} ms")
+    _ := cost(mut r, "bloom", one, w, h)?
     one = off
     one.light.mirror = 1.0
     one.wetness = 0.85
-    print("sky mirrored and wetness: +{cost(mut r, one, w, h)? - base:.2} ms")
+    _ := cost(mut r, "sky mirrored and wetness", one, w, h)?
     one.environment = k.around
-    print("with surroundings: +{cost(mut r, one, w, h)? - base:.2} ms")
+    _ := cost(mut r, "the same with surroundings", one, w, h)?
     one = off
-    one.items = on.items
-    print("light through leaves: +{cost(mut r, one, w, h)? - base:.2} ms")
-    print("everything on: {cost(mut r, on, w, h)?:.2} ms a frame")
+    for n in 0..one.items.len()
+        one.items[n].through = on.items[n].through
+    _ := cost(mut r, "light through leaves", one, w, h)?
+    one = off
+    for n in 0..one.items.len()
+        one.items[n].normals = on.items[n].normals
+        one.items[n].roughness = on.items[n].roughness
+    _ := cost(mut r, "bump and roughness maps", one, w, h)?
+    all := cost(mut r, "everything on", on, w, h)?
+    # The first line once more: a different answer means the order of the lines
+    # matters more than what they turn on.
+    again := cost(mut r, "everything off, again", off, w, h)?
+    print("on costs {all - again.min(base):.2} ms more than off")
