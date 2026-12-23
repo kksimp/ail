@@ -368,6 +368,27 @@ share is 0 is not drawn. So the edge lies where the alpha crosses `cutoff`, as
 on the CPU rasteriser, which draws a pixel or not by its middle. A see-through
 cut-out and the shadow map keep the plain test. *(ADR 1715)*
 
+**std.gfx3d.48** — `Light.mirror`, 0 for none, is how much of the sky's light
+shiny surfaces mirror. A surface with unit normal `n`, seen from the unit
+direction `v`, adds `mirror * shine * f` times the ambient light
+(std.gfx3d.44) at the height `t`, where `f = 0.25 + 0.75 * (1 - max(n.v, 0))^5`,
+so more at a flat angle, and
+`t = 0.5 + (2 * (n.v) * n.y - v.y) * (0.5 + gloss / 8)` held to 0 to 1: 1 is what
+a surface facing up gets, 0 what one facing down gets, and a glossier surface
+has a sharper horizon. `shine` and `gloss` are the pixel's, after a roughness
+map (std.gfx3d.24) and rain (std.gfx3d.49). It is added with the lamps'
+highlights, before a grade. Nothing of the scene's items is mirrored.
+`gfx3d.sky_mirror(n.v, n.y, v.y, gloss)` is `f` and `t`. *(ADR 1719)*
+
+**std.gfx3d.49** — `Scene.wetness`, 0 dry to 1 soaked, is rain on what faces
+up. With `w = wetness * n.y`, both held to 0 to 1 and `n` the pixel's unit
+normal, the surface's color (in linear light under a grade) is multiplied by
+`1 - 0.3 * w`, its shine becomes `shine + max(0.5 - shine, 0) * w` and its gloss
+`gloss + max(48 - gloss, 0) * w`, before any light is counted.
+`gfx3d.soaked(wetness, n.y, shine, gloss)` is the three. Walls and what is
+under a roof by its normal alone are not told apart: a program that wants a dry
+porch draws it in a scene of its own or keeps `wetness` low. *(ADR 1719)*
+
 **std.gfx3d.29** — `renderer.timings()` is what the last frame drawn or
 presented cost, or `none` before the first: `gpu_ms`, the passes `shadows_ms`,
 `opaque_ms` and `see_through_ms`, `copy_ms` (getting the picture to the window
@@ -889,4 +910,22 @@ fn main()
     # four samples.
     leaf := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 1.0, 0.0), color: 0xffffff, texture: 0, cutoff: 0.5)
     print(leaf.cutoff)
+```
+
+```ail rules=std.gfx3d.48,std.gfx3d.49
+use std.gfx3d
+
+fn main()
+    mut light := gfx3d.default_light()
+    light.ambient_color = 0x80b0ff
+    light.ground_color = 0x604020
+    # Puddles and polished floors show the sky.
+    light.mirror = 1.0
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 8.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.Scene(camera: cam, items: [], light: light, background: 0x102030)
+    scene.wetness = 0.8
+    left, shine, gloss := gfx3d.soaked(scene.wetness, 1.0, 0.0, 1.0)
+    print("{left} {shine} {gloss}")
+    share, high := gfx3d.sky_mirror(0.0, 1.0, 0.0, 32.0)
+    print("{share} {high}")
 ```

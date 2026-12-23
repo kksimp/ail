@@ -210,6 +210,62 @@ fn creased(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
         print("  it darkens {darker} pixels {darker > 2000}")
         print("  at 60,200: gpu {a.pixel(60, 200).to_hex()} cpu {b.pixel(60, 200).to_hex()}")
 
+## The sky mirrored and rain (std.gfx3d.48 and .49): a shiny floor and a matte
+## one under a two-color sky, dry and wet, plain and graded. The GPU and the
+## CPU agree, and each addition changes the picture.
+fn mirrored(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    floor := gpu.add_mesh(gfx3d.box(12.0, 0.2, 12.0))
+    _ := cpu.add_mesh(gfx3d.box(12.0, 0.2, 12.0))
+    block := gpu.add_mesh(gfx3d.box(2.0, 2.0, 2.0))
+    _ := cpu.add_mesh(gfx3d.box(2.0, 2.0, 2.0))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    items := [
+        gfx3d.Instance(mesh: floor, at: origin, color: 0x806040),
+        gfx3d.Instance(
+            mesh: block,
+            at: gfx3d.v3(-1.6, 1.1, 0.0),
+            color: 0x303030,
+            turn: 0.5,
+            shine: 0.8,
+            gloss: 40.0,
+        ),
+        gfx3d.Instance(mesh: block, at: gfx3d.v3(1.6, 1.1, 0.0), color: 0xa0a0a0, turn: 1.1),
+    ]
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 8.0), origin, 50.0, 1.0)
+    for graded in [false, true]
+        mut scene := gfx3d.Scene(
+            camera: cam,
+            items: items,
+            light: gfx3d.default_light(),
+            background: 0x102030,
+        )
+        scene.light.ambient_color = 0x80b0ff
+        scene.light.ground_color = 0x604020
+        scene.light.points = [gfx3d.PointLight(
+            at: gfx3d.v3(0.0, 3.0, 3.0),
+            color: 0xffc080,
+            reach: 9.0,
+        )]
+        if graded
+            scene.grade = gfx3d.Grade()
+        plain := cpu.render(scene, 256, 256)?
+        for wet in [false, true]
+            scene.light.mirror = 1.0
+            scene.wetness = if wet then 1.0 else 0.0
+            a := gpu.render(scene, 256, 256)?
+            b := cpu.render(scene, 256, 256)?
+            mut off := 0
+            mut changed := 0
+            for y in 0..256
+                for x in 0..256
+                    if not alike(a.pixel(x, y), b.pixel(x, y))
+                        off += 1
+                    if b.pixel(x, y) != plain.pixel(x, y)
+                        changed += 1
+            what := if wet then "wet" else "sky mirrored"
+            how := if graded then ", graded" else ""
+            print("  {what}{how}: {off} of 65536 pixels differ, {changed} changed {off < 1500 and changed > 2000}")
+
 ## A lit window and a lamp at night: bloom (std.gfx3d.46) adds the same glow
 ## on both, alone and after ambient occlusion.
 fn bloomed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
@@ -1271,6 +1327,7 @@ fn main() ! render.RenderError
     levelled(mut gpu, mut cpu)?
     creased(mut gpu, mut cpu)?
     bloomed(mut gpu, mut cpu)?
+    mirrored(mut gpu, mut cpu)?
     glow_cost(mut gpu)?
     repainted(mut gpu)?
     first := gpu.add_mesh(gfx3d.extrude(region(0), 0.2))

@@ -624,6 +624,7 @@ fn mesh_fragment(
     mut shine := 0
     mut gloss := 0
     mut mat := 0
+    mut wet := 0
     if lit
         mat = emit(mut m, 61, b.v4, [lamps.in_mat])
         # A cut-out seen from behind is lit on that side. OpLogicalNot 168.
@@ -658,6 +659,37 @@ fn mesh_fragment(
         shine = emit(mut m, 133, b.float_t, [shine, smooth])
         over := emit(mut m, 131, b.float_t, [gloss, b.one])
         gloss = emit(mut m, 129, b.float_t, [b.one, emit(mut m, 133, b.float_t, [over, smooth])])
+        # Rain (std.gfx3d.49, gfx3d.soaked): the block's flags.w is the wetness.
+        flags := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [lamps.frame, b.c1])])
+        wetness := emit(mut m, 12, b.float_t, [
+            glsl,
+            43,
+            emit(mut m, 81, b.float_t, [flags, 3]),
+            b.zero,
+            b.one,
+        ])
+        up := emit(mut m, 12, b.float_t, [
+            glsl,
+            43,
+            emit(mut m, 81, b.float_t, [unit, 1]),
+            b.zero,
+            b.one,
+        ])
+        wet = emit(mut m, 133, b.float_t, [wetness, up])
+        short := emit(mut m, 12, b.float_t, [
+            glsl,
+            40,
+            emit(mut m, 131, b.float_t, [lamps.half, shine]),
+            b.zero,
+        ])
+        shine = emit(mut m, 129, b.float_t, [shine, emit(mut m, 133, b.float_t, [short, wet])])
+        dull := emit(mut m, 12, b.float_t, [
+            glsl,
+            40,
+            emit(mut m, 131, b.float_t, [lamps.sky[1], gloss]),
+            b.zero,
+        ])
+        gloss = emit(mut m, 129, b.float_t, [gloss, emit(mut m, 133, b.float_t, [dull, wet])])
     color := emit(mut m, 61, b.v4, [in_color])
     dir := emit(mut m, 61, b.v3, [in_dir])
     along := emit(mut m, 148, b.float_t, [unit, dir])
@@ -722,6 +754,13 @@ fn mesh_fragment(
         albedo = painted(mut m, b, lamps, d, painter, code, glsl, uv, unit, rgb)
     if lit
         albedo = decoded(mut m, b, d, lamps, glsl, albedo)
+        left := emit(mut m, 131, b.float_t, [b.one, emit(
+            mut m,
+            133,
+            b.float_t,
+            [lamps.sky[0], wet],
+        )])
+        albedo = emit(mut m, 142, b.v3, [albedo, left])
     mut shaded := emit(mut m, 133, b.v3, [albedo, total])
     if lit
         shaded = lamp_light(
@@ -739,6 +778,7 @@ fn mesh_fragment(
             shine,
             gloss,
             sun,
+            emit(mut m, 61, b.v3, [in_ambient]),
         )
     if glows
         # The emissive map's colors, added when the item names one.
@@ -1052,6 +1092,9 @@ struct Lamps
     nth List[int]
     eight int
     seven int
+    ## Rain and the mirrored sky (std.gfx3d.48 and .49): gfx3d.WET_DARK,
+    ## WET_SHINE is `half`, WET_GLOSS, then 0.25, 0.75, 0.125 and 2.0.
+    sky List[int]
 
 fn lamp_ids(mut m Module) Lamps
     Lamps(
@@ -1090,6 +1133,7 @@ fn lamp_ids(mut m Module) Lamps
         nth: [m.id() for _ in 0..12],
         eight: m.id(),
         seven: m.id(),
+        sky: [m.id() for _ in 0..6],
     )
 
 ## The frame block: the eye, the flags (x: point lights, y: shadows) and 32
@@ -1144,6 +1188,11 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps)
     m.op(43, [b.float_t, l.least, 0x1E3CE508])
     m.op(43, [b.float_t, l.minus, 0xBF800000])
     m.op(43, [b.float_t, l.half, 0x3F000000])
+    # 0.3, 48.0, 0.25, 0.75, 0.125 and 2.0 as bits.
+    for k, bits in [
+        0x3E99999A, 0x42400000, 0x3E800000, 0x3F400000, 0x3E000000, 0x40000000,
+    ].enumerate()
+        m.op(43, [b.float_t, l.sky[k], bits])
     # 2.2, 1 / 2.2, 2.51, 0.03, 2.43, 0.59, 0.14, 1.5, 2.5 as bits.
     m.op(43, [b.float_t, l.gamma, 0x400CCCCD])
     m.op(43, [b.float_t, l.ungamma, 0x3EE8BA2F])
@@ -1182,6 +1231,7 @@ fn lamp_light(
     shine int,
     gloss int,
     sun_color int,
+    sky int,
 ) int
     world := emit(mut m, 61, b.v3, [l.in_world])
     eye := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c0])])
@@ -1255,7 +1305,46 @@ fn lamp_light(
     glint := emit(mut m, 142, b.v3, [sun_color, k_sun])
     extra := emit(mut m, 133, b.v3, [rgb, emit(mut m, 61, b.v3, [l.added])])
     mirror := emit(mut m, 129, b.v3, [emit(mut m, 61, b.v3, [l.mirrored]), glint])
-    emit(mut m, 129, b.v3, [emit(mut m, 129, b.v3, [shaded, extra]), mirror])
+    # The sky's light, mirrored (std.gfx3d.48, gfx3d.sky_mirror): the block's
+    # flags.z is how much, its sixth vector what the sky loses from below.
+    facing_eye := emit(mut m, 148, b.float_t, [unit, sight])
+    grazing := emit(mut m, 131, b.float_t, [b.one, emit(mut m, 12, b.float_t, [
+        glsl,
+        40,
+        facing_eye,
+        b.zero,
+    ])])
+    twice := emit(mut m, 133, b.float_t, [grazing, grazing])
+    fifth := emit(mut m, 133, b.float_t, [emit(mut m, 133, b.float_t, [twice, twice]), grazing])
+    fresnel := emit(mut m, 129, b.float_t, [l.sky[2], emit(
+        mut m,
+        133,
+        b.float_t,
+        [l.sky[3], fifth],
+    )])
+    both := emit(mut m, 133, b.float_t, [
+        emit(mut m, 133, b.float_t, [l.sky[5], facing_eye]),
+        emit(mut m, 81, b.float_t, [unit, 1]),
+    ])
+    rise := emit(mut m, 131, b.float_t, [both, emit(mut m, 81, b.float_t, [sight, 1])])
+    steep := emit(mut m, 129, b.float_t, [l.half, emit(mut m, 133, b.float_t, [l.sky[4], gloss])])
+    high_up := emit(mut m, 12, b.float_t, [
+        glsl,
+        43,
+        emit(mut m, 129, b.float_t, [l.half, emit(mut m, 133, b.float_t, [rise, steep])]),
+        b.zero,
+        b.one,
+    ])
+    sixth := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, l.nth[6]])])
+    under := emit(mut m, 79, b.v3, [sixth, sixth, 1, 2, 3])
+    low := emit(mut m, 131, b.float_t, [b.one, high_up])
+    seen_sky := emit(mut m, 131, b.v3, [sky, emit(mut m, 142, b.v3, [under, low])])
+    amount := emit(mut m, 133, b.float_t, [
+        emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [flags, 2]), shine]),
+        fresnel,
+    ])
+    whole := emit(mut m, 129, b.v3, [mirror, emit(mut m, 142, b.v3, [seen_sky, amount])])
+    emit(mut m, 129, b.v3, [emit(mut m, 129, b.v3, [shaded, extra]), whole])
 
 ## The normal `n` turned by the normal map (std.gfx3d.23), when `mat.z` says
 ## the item names one. Where u and v grow in the world comes from how the place
