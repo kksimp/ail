@@ -168,6 +168,10 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     eight := m.id()
     mask := m.id()
     per_255 := m.id()
+    tiny := m.id()
+    mostly := m.id()
+    gusts := m.id()
+    waves := m.id()
     in_joints := m.id()
     in_weights := m.id()
     glsl := m.id()
@@ -196,9 +200,8 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
         seen.extend([in_joints, in_weights])
     # OpCapability Shader; OpMemoryModel Logical GLSL450; OpEntryPoint Vertex.
     m.op(17, [1])
-    if bends
-        # OpExtInstImport "GLSL.std.450".
-        m.op(11, [glsl, 0x4C534C47, 0x6474732E, 0x3035342E, 0])
+    # OpExtInstImport "GLSL.std.450".
+    m.op(11, [glsl, 0x4C534C47, 0x6474732E, 0x3035342E, 0])
     m.op(14, [0, 1])
     mut entry_args := [0, entry, MAIN_A, 0]
     entry_args.extend(seen)
@@ -279,6 +282,11 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     m.op(43, [b.int_t, mask, 255])
     # 1 / 255 as bits.
     m.op(43, [b.float_t, per_255, 0x3B808081])
+    # 1e-6, 0.65, 0.35 and 1.5 as bits, for the wind.
+    m.op(43, [b.float_t, tiny, 0x358637BD])
+    m.op(43, [b.float_t, mostly, 0x3F266666])
+    m.op(43, [b.float_t, gusts, 0x3EB33333])
+    m.op(43, [b.float_t, waves, 0x3FC00000])
     if shadows
         m.op(59, [out_v4_t, out_s, 3])
     if lit
@@ -290,7 +298,6 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     mut n := emit(mut m, 61, b.v3, [nrm])
     given := [emit(mut m, 61, b.v4, [row]) for row in rows]
     # OpCompositeExtract 81, OpCompositeConstruct 80, OpMatrixTimesVector 145, OpStore 62.
-    model := emit(mut m, 80, b.mat4, [given[0], given[1], given[2], given[3]])
     px := emit(mut m, 81, b.float_t, [p, 0])
     py := emit(mut m, 81, b.float_t, [p, 1])
     pz := emit(mut m, 81, b.float_t, [p, 2])
@@ -320,7 +327,7 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
         p4 = at
         # GLSL.std.450 Normalize is 69.
         n = emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 79, b.v3, [turned, turned, 0, 1, 2])])
-    world := emit(mut m, 145, b.v4, [model, p4])
+    world := blown(mut m, b, glsl, given, p4, tiny, mostly, gusts, waves)
     vp := load_push(mut m, b, b.c0, b.push_mat4, b.mat4)
     m.op(62, [out_pos, emit(mut m, 145, b.v4, [vp, world])])
     mut sum := 0
@@ -366,6 +373,58 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     m.op(253, [])
     m.op(56, [])
     finish(m)
+
+## Where the point `p4` of an instance is in the world, leaned by the wind as
+## `gfx3d.Scene.swayed` does it (std.gfx3d.42): the lean and its clock are the
+## bottom row of the model matrix, whose columns are `given`.
+fn blown(
+    mut m Module,
+    b Base,
+    glsl int,
+    given List[int],
+    p4 int,
+    tiny int,
+    mostly int,
+    gusts int,
+    waves int,
+) int
+    # OpMatrixTimesVector 145, OpCompositeExtract 81, OpFMul 133, OpFSub 131,
+    # OpFDiv 136; GLSL.std.450 FAbs 4, Sin 13, Sqrt 31, FMax 40.
+    model := emit(mut m, 80, b.mat4, [given[0], given[1], given[2], given[3]])
+    world := emit(mut m, 145, b.v4, [model, p4])
+    x := emit(mut m, 81, b.float_t, [world, 0])
+    y := emit(mut m, 81, b.float_t, [world, 1])
+    z := emit(mut m, 81, b.float_t, [world, 2])
+    wx := emit(mut m, 81, b.float_t, [given[0], 3])
+    wy := emit(mut m, 81, b.float_t, [given[1], 3])
+    wz := emit(mut m, 81, b.float_t, [given[2], 3])
+    square := emit(mut m, 129, b.float_t, [
+        emit(mut m, 133, b.float_t, [wx, wx]),
+        emit(mut m, 133, b.float_t, [wz, wz]),
+    ])
+    across := emit(mut m, 12, b.float_t, [
+        glsl,
+        40,
+        emit(mut m, 12, b.float_t, [glsl, 31, square]),
+        tiny,
+    ])
+    along := emit(mut m, 129, b.float_t, [
+        emit(mut m, 133, b.float_t, [x, wx]),
+        emit(mut m, 133, b.float_t, [z, wz]),
+    ])
+    travelled := emit(mut m, 133, b.float_t, [emit(mut m, 136, b.float_t, [along, across]), waves])
+    phase := emit(mut m, 131, b.float_t, [emit(mut m, 81, b.float_t, [given[3], 3]), travelled])
+    swing := emit(mut m, 12, b.float_t, [glsl, 13, phase])
+    gust := emit(mut m, 129, b.float_t, [mostly, emit(mut m, 133, b.float_t, [gusts, swing])])
+    anchor := emit(mut m, 81, b.float_t, [given[3], 1])
+    height := emit(mut m, 12, b.float_t, [glsl, 4, emit(mut m, 131, b.float_t, [y, anchor])])
+    far := emit(mut m, 133, b.float_t, [height, gust])
+    leaned := emit(mut m, 80, b.v3, [
+        emit(mut m, 129, b.float_t, [x, emit(mut m, 133, b.float_t, [wx, far])]),
+        emit(mut m, 129, b.float_t, [y, emit(mut m, 133, b.float_t, [wy, far])]),
+        emit(mut m, 129, b.float_t, [z, emit(mut m, 133, b.float_t, [wz, far])]),
+    ])
+    emit(mut m, 80, b.v4, [leaned, emit(mut m, 81, b.float_t, [p4, 3])])
 
 ## The fragment shader: the lit color, times the texture of set 0.
 pub fn fragment_words() List[int]

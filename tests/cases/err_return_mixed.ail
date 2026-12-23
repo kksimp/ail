@@ -1,0 +1,48 @@
+# err.else.3, err.decl.3: `return err` leaves with the handled error, also when the call's failures have no single
+# type (a task's `wait` can fail with `Trapped`).
+use std.fs
+
+fn idle() int
+    1
+
+fn open_it() !
+    t := spawn idle()
+    t.wait()?
+    fs.read_text("/no/such")?
+
+fn passed() !
+    open_it() else err
+        return err
+
+## The handled error as the last expression.
+fn last(n int) !
+    if n > 0
+        open_it() else err
+            print("n {n}")
+            return err
+    print("n is {n}")
+
+## In a function with a success value.
+fn size() int ! fs.IoError | Trapped
+    open_it() else err
+        return err
+    7
+
+## A variable named `err` that isn't one is left alone.
+fn text() str
+    err := "fine"
+    if err.len() > 0
+        return err
+    "empty"
+
+fn main() !
+    passed() else e
+        print("passed: {e}")
+    last(1) else e
+        match e
+            fs.IoError => print("io {e}")
+            Trapped => print("other")
+    last(0)?
+    n := size() else -1
+    print(n)
+    print(text())

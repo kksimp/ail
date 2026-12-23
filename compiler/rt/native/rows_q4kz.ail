@@ -9,6 +9,24 @@
 ## The kernels' scratch (`Z4_ROT + 256` bytes there) and room to align it to 64.
 RQ4KZ_SCR := 9728
 
+## The scratch of the AMX kernels (`KT_X + 32768` bytes in kernels_rq4kt.ail) and room to align it to 64.
+RQ4KT_SCR := 46592
+
+## The scratch for whichever of the two run, `z` the 512-bit kernels'.
+fn kz_scr(z int) int
+    if amx_on() then z.max(RQ4KT_SCR) else z
+
+## How many of `n` rows a call takes: sixteens for the AMX kernels, eights for the 512-bit ones, 0 when neither runs (`zmm` false or too
+## few rows).
+fn kz_rows(n int, zmm bool) int
+    if not zmm
+        return 0
+    if n >= 16 and amx_on() then n / 16 * 16 else n / 8 * 8
+
+## Whether the rows of `blk` are for the AMX kernels.
+fn kt_rows(blk int) bool
+    load64(blk + 16) % 16 == 0 and amx_on()
+
 ## Whether the 512-bit kernels run: x86-64 with AVX512F, BW, VL and VNNI, their state saved by the system, and neither
 ## `AIL_VNNI=0`, `AIL_ROWS4=0` nor `AIL_ZMM=0` (a switch for timing them against the 256-bit ones) in the environment. Bits
 ## 20 and 21 of `DOTPROD_OK` (bdp.ail) keep the answer: 0 not asked yet, 1 yes, 2 no.
@@ -66,3 +84,22 @@ fn vec_rq5kz(blk int)
             16,
             load64(blk + 72),
         )
+
+## Both with Intel AMX, the rows a multiple of 16 (compiler/x64/kernels_rq4kt.ail); the kernels' definition.
+fn vec_rq4kt(blk int)
+    vec_rq4kz(blk)
+
+fn vec_rq5kt(blk int)
+    vec_rq5kz(blk)
+
+## The rows `kz_rows` gave.
+fn rq4kz_call(blk int, q5 bool)
+    if kt_rows(blk)
+        if q5
+            vec_rq5kt(blk)
+        else
+            vec_rq4kt(blk)
+    elif q5
+        vec_rq5kz(blk)
+    else
+        vec_rq4kz(blk)

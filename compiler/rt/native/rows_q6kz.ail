@@ -46,10 +46,24 @@ fn vec_rqxkz(blk int)
                             + s * (rows_f16(bp) * rxsk_isum(bp, x, 16, l, b).to_float()),
                     )
 
+## Both with Intel AMX, the rows a multiple of 16 (compiler/x64/kernels_rq4kt.ail); the kernels' definition.
+fn vec_rq6st(blk int)
+    vec_rq6sz(blk)
+
+fn vec_rqxkt(blk int)
+    vec_rqxkz(blk)
+
+## The rows of Q6_K `kz_rows` gave.
+fn rq6kz_call(blk int)
+    if kt_rows(blk)
+        vec_rq6st(blk)
+    else
+        vec_rq6sz(blk)
+
 ## `rows` rows (a multiple of 8) of `rows_iq4_xs_k` from `wq` against `k` tokens in 16 lanes at `x` by `vec_rqxkz`: `rows * k`
 ## floats at the end of `ys` (room made by the caller), the token the faster index. `sd` is `sx`'s data (`k` a super-block).
 fn rows_xskz(ys List[float], wq int, x int, sd int, nb int, k int, rows int)
-    need := 128 + 128 * nb + 128 * RQ6S_ROWS + RQ6KZ_SCR
+    need := 128 + 128 * nb + 128 * RQ6S_ROWS + kz_scr(RQ6KZ_SCR)
     mut blk := rows_scratch(need)
     if blk == 0
         blk = alloc_raw(need, KIND_ATOMIC)
@@ -67,14 +81,17 @@ fn rows_xskz(ys List[float], wq int, x int, sd int, nb int, k int, rows int)
     yq := list_addr(ys)
     mut a := 0
     while a < rows
-        b := rows.min(a + RQ6S_ROWS)
+        b := a + kz_rows((rows - a).min(RQ6S_ROWS), true)
         yo := load64(yq + 16) + 8 * load64(yq)
         o := if direct then yo else sc
         fill(o, 16 * (b - a), 0, 8)
         store64(blk, wq + 136 * nb * a)
         store64(blk + 16, b - a)
         store64(blk + 48, o)
-        vec_rqxkz(blk)
+        if kt_rows(blk)
+            vec_rqxkt(blk)
+        else
+            vec_rqxkz(blk)
         if not direct
             for r in 0..b - a
                 for j in 0..k
