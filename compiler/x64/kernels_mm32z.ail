@@ -1,0 +1,266 @@
+## `rt.vec_mm32z(blk)` and `rt.vec_mm32cz(blk)`: `rt.vec_mm32f` and `rt.vec_mm32c` (kernels_mm32f.ail) on AVX-512, one or
+## two panels of sixteen rows at once; the AIL bodies (compiler/rt/native/nn_mm32z.ail) are the definitions these equal bit
+## for bit. The block's words are theirs, and 10 the panels (1 or 2), 11 the bytes from a panel's run to the next one's.
+## Six heads by thirty-two sums stay in registers across the run: head `r` of panel `q` in zmm(16 + panels r + q), the
+## panels' sixteen numbers in zmm28 and zmm29, `a(i, p)` in zmm30 and zmm31 in turn. Two panels are twelve chains, which
+## keep two fused units of latency four busy; one panel is six. That tile writes only registers 16 to 31,
+## which no other code uses, so it keeps nothing and needs no `vzeroupper`; the fourteen-head tile (`mm32z_tall`) writes
+## the low sixteen too, so it keeps xmm8 to xmm13 and ends with `vzeroupper`. Both run only where `rt.z512_ok` is 1. rdi = blk.
+use codegen
+
+MZ_BLK := 0
+MZ_C := 8
+MZ_A := 16
+MZ_M := 24
+MZ_XMM := 32
+MZ_FRAME := 136
+
+pub fn is_mm32z_kernel(name str) bool
+    name == "rt.vec_mm32z" or name == "rt.vec_mm32cz" or name == "rt.z512_ok"
+
+pub fn gen_mm32z_kernel(mut a Asm, name str)
+    match name
+        "rt.vec_mm32z" => kernel_mm32z(mut a, false)
+        "rt.vec_mm32cz" => kernel_mm32z(mut a, true)
+        _ => z512_ok(mut a)
+
+## `rt.z512_ok() int`: 1 when the CPU has AVX512F (CPUID leaf 7, ebx bit 16) and the system saves its registers (leaf 1
+## ecx bit 27 OSXSAVE, then bits 1, 2, 5, 6 and 7 of XCR0), else 0. rbx is callee-saved, so cpuid's use of it is bracketed.
+fn z512_ok(mut a Asm)
+    done := a.label()
+    a.push(RBX)
+    a.mov_ri(R8, 0)
+    a.mov_ri(RAX, 0)
+    a.cpuid()
+    a.alu_ri("cmp", RAX, 7)
+    a.jcc(CC_B, done)
+    a.mov_ri(RAX, 7)
+    a.mov_ri(RCX, 0)
+    a.cpuid()
+    a.alu_ri("and", RBX, 65536)
+    a.jcc(CC_E, done)
+    a.mov_ri(RAX, 1)
+    a.cpuid()
+    a.alu_ri("and", RCX, 134217728)
+    a.jcc(CC_E, done)
+    a.mov_ri(RCX, 0)
+    a.xgetbv()
+    a.alu_ri("and", RAX, 230)
+    a.alu_ri("cmp", RAX, 230)
+    a.jcc(CC_NE, done)
+    a.mov_ri(R8, 1)
+    a.bind(done)
+    a.mov_rr(RAX, R8)
+    a.pop(RBX)
+    a.ret()
+
+fn kernel_mm32z(mut a Asm, near bool)
+    a.alu_ri("sub", RSP, MZ_FRAME)
+    if near
+        for r in 0..6
+            a.vmovups_mr128(at(RSP, MZ_XMM + 16 * r), 8 + r)
+    a.mov_mr(at(RSP, MZ_BLK), RDI)
+    a.mov_rm(RAX, at(RDI, 0))
+    a.mov_mr(at(RSP, MZ_C), RAX)
+    a.mov_rm(RAX, at(RDI, 8))
+    a.mov_mr(at(RSP, MZ_A), RAX)
+    a.mov_rm(RAX, at(RDI, 24))
+    a.mov_mr(at(RSP, MZ_M), RAX)
+    done := a.label()
+    one := a.label()
+    a.mov_rm(RAX, at(RDI, 80))
+    a.alu_ri("cmp", RAX, 1)
+    a.jcc(CC_E, one)
+    mm32z_heads(mut a, 2, near, done)
+    a.bind(one)
+    mm32z_heads(mut a, 1, near, done)
+    a.bind(done)
+    if near
+        for r in 0..6
+            a.vmovups_rm128(8 + r, at(RSP, MZ_XMM + 16 * r))
+    a.alu_ri("add", RSP, MZ_FRAME)
+    if near
+        a.vzeroupper()
+    a.ret()
+
+## All the heads of `panels` panels: tiles of six while that many are left, then one tile of the rest (1 to 5); then `done`.
+fn mm32z_heads(mut a Asm, panels int, near bool, done int)
+    top := a.label()
+    rest := a.label()
+    if near and panels == 2
+        tall := a.label()
+        a.bind(tall)
+        a.alu_mi("cmp", at(RSP, MZ_M), MZ_TALL)
+        a.jcc(CC_L, top)
+        mm32z_tall(mut a)
+        a.mov_rm(RDI, at(RSP, MZ_BLK))
+        for w in [(56, MZ_C), (40, MZ_A)]
+            a.mov_rm(RAX, at(RDI, w.0))
+            a.imul_rri(RAX, RAX, MZ_TALL)
+            a.alu_mr_add(at(RSP, w.1), RAX)
+        a.alu_mi("sub", at(RSP, MZ_M), MZ_TALL)
+        a.jmp(tall)
+    a.bind(top)
+    a.mov_rm(RAX, at(RSP, MZ_M))
+    a.alu_ri("cmp", RAX, 6)
+    a.jcc(CC_L, rest)
+    mm32z_tile(mut a, 6, panels, near)
+    a.mov_rm(RDI, at(RSP, MZ_BLK))
+    a.mov_rm(RAX, at(RDI, 56))
+    a.imul_rri(RAX, RAX, 6)
+    a.alu_mr_add(at(RSP, MZ_C), RAX)
+    if near
+        a.mov_rm(RAX, at(RDI, 40))
+        a.imul_rri(RAX, RAX, 6)
+    else
+        a.mov_rm(RAX, at(RDI, 32))
+        a.imul_rri(RAX, RAX, 24)
+    a.alu_mr_add(at(RSP, MZ_A), RAX)
+    a.alu_mi("sub", at(RSP, MZ_M), 6)
+    a.jmp(top)
+    a.bind(rest)
+    for r in 1..6
+        next := a.label()
+        a.alu_ri("cmp", RAX, r)
+        a.jcc(CC_NE, next)
+        mm32z_tile(mut a, r, panels, near)
+        a.jmp(done)
+        a.bind(next)
+    a.jmp(done)
+
+## One tile: `rows` heads over the whole run. rdi = c, rsi = c's stride, r8 = c's row 3; rax = the packed tile, or head 0
+## with r11 the heads' stride and r9 head 3; r10 = the first panel's run, rcx = the bytes to the second's; rdx = the steps
+## left. rcx is word 9 again before and after the steps.
+fn mm32z_tile(mut a Asm, rows int, panels int, near bool)
+    a.mov_rm(RDX, at(RSP, MZ_BLK))
+    if near
+        a.mov_rm(R11, at(RDX, 40))
+    a.mov_rm(R10, at(RDX, 16))
+    a.mov_rm(RSI, at(RDX, 56))
+    a.mov_rm(RCX, at(RDX, 72))
+    a.mov_rm(RDI, at(RSP, MZ_C))
+    a.mov_rm(RAX, at(RSP, MZ_A))
+    a.lea(R8, at_index(RDI, RSI, 2, 0))
+    a.alu_rr("add", R8, RSI)
+    if near
+        a.lea(R9, at_index(RAX, R11, 2, 0))
+        a.alu_rr("add", R9, R11)
+    zero := a.label()
+    started := a.label()
+    a.alu_ri("cmp", RCX, 1)
+    a.jcc(CC_NE, zero)
+    for r in 0..rows
+        for q in 0..panels
+            a.z_load(16 + panels * r + q, mt_row(r, RDI, R8, RSI, 64 * q))
+    a.jmp(started)
+    a.bind(zero)
+    for z in 16..16 + panels * rows
+        a.z_xor(z, z, z)
+    a.bind(started)
+    a.mov_rm(RCX, at(RDX, 88))
+    a.mov_rm(RDX, at(RDX, 32))
+    store := a.label()
+    top := a.label()
+    a.alu_ri("cmp", RDX, 0)
+    a.jcc(CC_E, store)
+    a.bind(top)
+    a.z_load(28, at(R10, 0))
+    if panels == 2
+        a.z_load(29, at_index(R10, RCX, 1, 0))
+    a.alu_ri("add", R10, 64)
+    for r in 0..rows
+        bc := 30 + r % 2
+        a.z_bcast(bc, if near then mt_row(r, RAX, R9, R11, 0) else at(RAX, 4 * r))
+        for q in 0..panels
+            a.z_fma(16 + panels * r + q, 28 + q, bc)
+    a.alu_ri("add", RAX, if near then 4 else 4 * rows)
+    if near and rows > 3
+        a.alu_ri("add", R9, 4)
+    a.alu_ri("sub", RDX, 1)
+    a.jcc(CC_NE, top)
+    a.bind(store)
+    a.mov_rm(RCX, at(RSP, MZ_BLK))
+    a.mov_rm(RCX, at(RCX, 72))
+    wide := a.label()
+    end := a.label()
+    a.alu_ri("cmp", RCX, 2)
+    a.jcc(CC_E, wide)
+    for r in 0..rows
+        for q in 0..panels
+            a.z_store(mt_row(r, RDI, R8, RSI, 64 * q), 16 + panels * r + q)
+    a.jmp(end)
+    # Word 9 = 2: each sixteen singles as sixteen doubles (`vcvtps2pd`, exact).
+    a.bind(wide)
+    for r in 0..rows
+        for q in 0..panels
+            acc := 16 + panels * r + q
+            a.z_widen(28, acc)
+            a.z_store(mt_row(r, RDI, R8, RSI, 128 * q), 28)
+            a.z_high(29, acc)
+            a.z_widen(29, 29)
+            a.z_store(mt_row(r, RDI, R8, RSI, 128 * q + 64), 29)
+    a.bind(end)
+
+## Heads of a tall tile (`mm32z_tall`).
+MZ_TALL := 14
+
+## Fourteen heads read where they are over two panels: twenty-eight chains (head `r` of panel `q` in zmm(2r + q)), so a step
+## of the panels' runs, which together overflow the first level of a cache two threads share, feeds 2.3 times the
+## products of a six-head tile. rax, r9, rdi, r8 and rsi are heads 0, 3, 6, 9 and 12, r11 the heads' stride; r10 the first
+## panel's run, rcx the bytes to the second's, rdx the steps left. Word 9 is 0 or 1 here.
+fn mm32z_tall(mut a Asm)
+    a.mov_rm(RDX, at(RSP, MZ_BLK))
+    a.mov_rm(RCX, at(RDX, 72))
+    zero := a.label()
+    started := a.label()
+    a.alu_ri("cmp", RCX, 1)
+    a.jcc(CC_NE, zero)
+    mm32z_sums(mut a, true)
+    a.jmp(started)
+    a.bind(zero)
+    for z in 0..2 * MZ_TALL
+        a.z_xor(z, z, z)
+    a.bind(started)
+    a.mov_rm(RDX, at(RSP, MZ_BLK))
+    a.mov_rm(R11, at(RDX, 40))
+    a.mov_rm(R10, at(RDX, 16))
+    a.mov_rm(RCX, at(RDX, 88))
+    a.mov_rm(RDX, at(RDX, 32))
+    a.mov_rm(RAX, at(RSP, MZ_A))
+    heads := [RAX, R9, RDI, R8, RSI]
+    for i in 1..5
+        a.lea(heads[i], at_index(heads[i - 1], R11, 2, 0))
+        a.alu_rr("add", heads[i], R11)
+    store := a.label()
+    top := a.label()
+    a.alu_ri("cmp", RDX, 0)
+    a.jcc(CC_E, store)
+    a.bind(top)
+    a.z_load(28, at(R10, 0))
+    a.z_load(29, at_index(R10, RCX, 1, 0))
+    a.alu_ri("add", R10, 64)
+    for r in 0..MZ_TALL
+        bc := 30 + r % 2
+        h := heads[r / 3]
+        a.z_bcast(bc, if r % 3 == 0 then at(h, 0) else at_index(h, R11, r % 3, 0))
+        for q in 0..2
+            a.z_fma(2 * r + q, 28 + q, bc)
+    for h in heads
+        a.alu_ri("add", h, 4)
+    a.alu_ri("sub", RDX, 1)
+    a.jcc(CC_NE, top)
+    a.bind(store)
+    mm32z_sums(mut a, false)
+
+## A tall tile's sums from `c`, or to it. rdi and rsi are written.
+fn mm32z_sums(mut a Asm, load bool)
+    a.mov_rm(RSI, at(RSP, MZ_BLK))
+    a.mov_rm(RSI, at(RSI, 56))
+    a.mov_rm(RDI, at(RSP, MZ_C))
+    for r in 0..MZ_TALL
+        for q in 0..2
+            if load
+                a.z_load(2 * r + q, at(RDI, 64 * q))
+            else
+                a.z_store(at(RDI, 64 * q), 2 * r + q)
+        a.alu_rr("add", RDI, RSI)

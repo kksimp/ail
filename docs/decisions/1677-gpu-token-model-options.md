@@ -39,3 +39,16 @@ a GPU.
 
 The pull requests record none. In particular they do not say why models with options are limited to the float modes and
 K-quant matrices.
+
+## Amendment (2026-12-22): mixture-of-experts feed-forwards
+
+Decided by: AI (delegated, ADR 0076). `TokenLayer.moe` (std.gpu.62) runs a layer's experts on the device.
+
+- One job picks the experts of each token from the router's logits, so a token stays one submission. Reading the logits back to
+  pick on the CPU costs a round trip a layer.
+- The products read the expert's index from that job's buffer and find its rows in the stacked matrix. Every expert is on the
+  device; a model larger than its memory is not this path's (Ail-LLM splits those between device and CPU).
+- The shared expert is the layer's `gu` and `down`, so it takes the tuned products and the options a dense layer has.
+- A thread makes one number and dequantises 32 weights at a time, as gemmb.h does, in every format. The speed is not measured.
+- Rejected: a batch sorted by expert, so an expert's weights are read once for all its tokens. It needs a job whose size the CPU
+  does not know when it encodes; worth measuring once a device has shown the batch to be the slow part.
