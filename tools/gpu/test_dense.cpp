@@ -24,7 +24,7 @@ static int product(const Case &cs, std::mt19937 &rng, double &worst, bool one = 
     std::vector<float> x(size_t(cs.ntok) * cs.cols), bias(cs.rows);
     for (auto &v : x) v = 2.0f * un(rng);
     for (auto &v : bias) v = un(rng);
-    if (DN_BF16 && !DN_HALF)  // and activations beyond it
+    if (DN_BF16 && !DN_HALF && !DN_COOP)  // and activations beyond it
         for (int t = 0; t < cs.ntok; t++) x[size_t(t) * cs.cols + t % cs.cols] = 1.0e6f * un(rng);
     std::vector<float> out(size_t(cs.ntok) * cs.ostride, NAN);
     std::vector<double> was(out.size(), 0.0);  // what an adding product finds in its slice
@@ -40,11 +40,18 @@ static int product(const Case &cs, std::mt19937 &rng, double &worst, bool one = 
             dense_gemv(w.data(), x.data(), bias.data(), out.data(), cs.rows, cs.cols, cs.ntok, cs.wat, hb, cs.ostride, cs.obase,
                        cs.add ? 1 : 0, tg, sg, lane);
         }, 256);
+#if DN_COOP
+    else run_groups(groups, [&](uint tg, uint tid, uint sg, uint) {
+        dense_coop(w.data(), x.data(), bias.data(), out.data(), cs.rows, cs.cols, cs.ntok, cs.wat, hb, cs.ostride, cs.obase,
+                   cs.add ? 1 : 0, tg, tid, sg);
+    }, 256);
+#else
     else run_groups(groups, [&](uint tg, uint tid, uint sg, uint lane) {
         dense_gemm(w.data(), x.data(), bias.data(), out.data(), cs.rows, cs.cols, cs.ntok, cs.wat, hb, cs.ostride, cs.obase,
                    cs.add ? 1 : 0, tg, tid, sg, lane);
     }, DN_NT);
-    double rel = DN_HALF ? 2.0e-3 : 2.0e-6;
+#endif
+    double rel = DN_HALF || (DN_COOP && !DN_SPLIT) ? 2.0e-3 : 2.0e-6;
     int bad = 0;
     for (int t = 0; t < cs.ntok; t++)
         for (int c = 0; c < cs.ostride; c++) {
@@ -127,12 +134,13 @@ int main() {
         {70, 128, 37, 0, 70, 0, true}, {64, 96, 32, 1, 64, 0, false}, {130, 77, 5, 3, 200, 40, true},
         {33, 30, 70, 5, 40, 3, true},  {1, 1, 1, 0, 1, 0, true},      {200, 66, 9, 2, 200, 0, true},
         {70, 40, 37, 1, 75, 3, true, true}, {130, 33, 6, 0, 130, 0, false, true}, {270, 21, 131, 1, 271, 1, true},
+        {150, 96, 170, 4, 150, 0, true},    {1100, 20, 70, 0, 1100, 0, true},
     };
     double worst = 0.0;
     int bad = 0;
     for (const Case &cs : cases) bad += product(cs, rng, worst);
-    printf("dense_gemm bf16 %d half %d gelu %d tile %d x %d wm %d sg %d: worst %.3e, %d bad\n", DN_BF16, DN_HALF, DN_GELU, DN_BM, DN_BN,
-           DN_WM, DN_SG, worst, bad);
+    printf("%s bf16 %d half %d split %d gelu %d tile %d x %d wm %d sg %d: worst %.3e, %d bad\n", DN_COOP ? "dense_coop" : "dense_gemm",
+           DN_BF16, DN_HALF, DN_SPLIT, DN_GELU, DN_BM, DN_BN, DN_WM, DN_SG, worst, bad);
     const Case ones[] = {
         {5, 2100, 1, 3, 5, 0, true},  {4, 2048, 1, 0, 9, 4, false}, {7, 4099, 1, 1, 8, 1, true, true}, {1, 1, 1, 5, 1, 0, true},
         {3, 6, 1, 0, 3, 0, false, true}, {2, 261, 1, 2, 2, 0, true},

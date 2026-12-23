@@ -1,0 +1,32 @@
+# mem.gc.13: `gc.reserve(mb)` readies free heap pages: alone, from every task of a pool at once, again, smaller, and
+# while other tasks allocate. Results never change.
+use std.gc
+
+fn churn(seed int, rounds int) int
+    mut keep := List[List[int]]()
+    mut sum := 0
+    for i in 0..rounds
+        keep.push([seed + k for k in 0..3000 + i % 7])
+        if keep.len() == 8
+            sum += keep[i % 8][i % 3000]
+            keep = List[List[int]]()
+    sum
+
+fn mixed(k int) int
+    if k % 2 == 0
+        gc.reserve(24 + k)
+    churn(k, 2000)
+
+fn main()
+    gc.reserve(16)
+    print(churn(1, 800))
+    big := [0 for _ in 0..1_000_000] # a zeroed list on reserved pages
+    print(big.sum())
+    par for _ in 0..8
+        gc.reserve(48)
+    print([mixed(k) par for k in 0..16].sum())
+    gc.reserve(8)
+    gc.reserve(48)
+    print([churn(k, 2000) par for k in 0..16].sum())
+    gc.reserve(0)
+    print(churn(1, 800))
