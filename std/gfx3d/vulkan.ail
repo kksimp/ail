@@ -277,6 +277,9 @@ struct Loaded
     ## `Mesh.bounds`, to leave out what the camera cannot see.
     low gfx3d.Vec3
     high gfx3d.Vec3
+    ## `Mesh.joint_count`; above 0, `skin` holds each vertex's joints and weights.
+    joints int
+    skin int
 
 ## The images of one frame size.
 struct Target
@@ -307,6 +310,9 @@ struct Shade
     lit_pipeline int
     lit_clear_pipeline int
     lamps Block
+    ## The same pipelines for meshes that bend (std.gfx3d.26), in the order
+    ## `bent_pipelines` makes them.
+    bent List[int]
 
 ## The device and what does not depend on the frame size.
 pub struct Vulkan
@@ -347,6 +353,9 @@ pub struct Vulkan
     ## The instance records of a frame, and the bytes their buffer holds.
     instances Block?
     instance_bytes int
+    ## The joint matrices of a frame, and the bytes their buffer holds.
+    bones Block?
+    bone_bytes int
     ## What the last frame cost (std.gfx3d.29).
     pub timings gfx3d.Timings?
 
@@ -689,13 +698,14 @@ fn make_pipeline(
     kind Kind,
     shadows bool,
     lit bool = false,
+    bends bool = false,
 ) int ! VulkanError
     clear := kind == Kind.Clear
     depth_only := kind == Kind.Map or kind == Kind.CutMap
-    mut vs_words := if shadows then spirv.shadow_vertex_words() else spirv.vertex_words()
+    mut vs_words := if shadows then spirv.shadow_vertex_words(bends: bends) else spirv.vertex_words(bends: bends)
     mut fs_words := if shadows then spirv.shadow_fragment_words() else spirv.fragment_words()
     if lit
-        vs_words = spirv.lit_vertex_words()
+        vs_words = spirv.lit_vertex_words(bends: bends)
         fs_words = spirv.lit_fragment_words()
     if kind == Kind.CutMap
         fs_words = spirv.cut_fragment_words()
@@ -712,9 +722,10 @@ fn make_pipeline(
         i64_at(stages, o + 24, code)
         i64_at(stages, o + 32, name)
     # Four bindings: positions and normals of three floats (format 106), places
-    # on the texture of two (103), and, one per instance, the 144 bytes of
-    # `Scene.put_instance` as nine vectors of four (109).
-    bindings := rec(4 * 12)
+    # on the texture of two (103), and, one per instance, the bytes of
+    # `Scene.put_instance` as vectors of four (109). A mesh that bends adds the
+    # record's tenth vector and a binding of joints and weights.
+    bindings := rec(5 * 12)
     u32_at(bindings, 4, 12)
     u32_at(bindings, 12, 1)
     u32_at(bindings, 16, 12)
@@ -723,7 +734,9 @@ fn make_pipeline(
     u32_at(bindings, 36, 3)
     u32_at(bindings, 40, gfx3d.INSTANCE_BYTES)
     u32_at(bindings, 44, 1)
-    attributes := rec(12 * 16)
+    u32_at(bindings, 48, 4)
+    u32_at(bindings, 52, 32)
+    attributes := rec(15 * 16)
     u32_at(attributes, 8, 106)
     u32_at(attributes, 16, 1)
     u32_at(attributes, 20, 1)
@@ -737,10 +750,18 @@ fn make_pipeline(
         u32_at(attributes, o + 4, 3)
         u32_at(attributes, o + 8, 109)
         u32_at(attributes, o + 12, k * 16)
+    # Each (location, binding, offset).
+    extra := [12, 3, 144, 13, 4, 0, 14, 4, 16]
+    for k in 0..3
+        o := 192 + k * 16
+        u32_at(attributes, o, extra[k * 3])
+        u32_at(attributes, o + 4, extra[k * 3 + 1])
+        u32_at(attributes, o + 8, 109)
+        u32_at(attributes, o + 12, extra[k * 3 + 2])
     vertex_input := info(19, 48)
-    u32_at(vertex_input, 20, 4)
+    u32_at(vertex_input, 20, if bends then 5 else 4)
     i64_at(vertex_input, 24, bindings)
-    u32_at(vertex_input, 32, 12)
+    u32_at(vertex_input, 32, if bends then 15 else 12)
     i64_at(vertex_input, 40, attributes)
     assembly := info(20, 32)
     # TRIANGLE_LIST is 3.
@@ -1065,6 +1086,8 @@ pub fn open() Vulkan ! VulkanError
         window: none,
         instances: none,
         instance_bytes: 0,
+        bones: none,
+        bone_bytes: 0,
         stamps: stamps,
         period: period,
         mask: mask,
@@ -1325,6 +1348,19 @@ fn Vulkan.buffers_of(self, mesh gfx3d.Mesh) Loaded ! VulkanError
     for i in 0..mesh.indices.len()
         u32_at(indices.map, i * 4, mesh.indices[i])
     low, high := mesh.bounds()
+    joints := mesh.joint_count()
+    mut skin := 0
+    mut memories := [positions.memory, normals.memory, uvs.memory, indices.memory]
+    if joints > 0
+        mut both := List[float]()
+        for i in 0..limit
+            for k in 0..4
+                both.push(mesh.joints[i * 4 + k].max(0).min(65535).to_float())
+            for k in 0..4
+                both.push(mesh.weights[i * 4 + k])
+        held := self.float_block(both)?
+        skin = held.buffer
+        memories.push(held.memory)
     Loaded(
         low: low,
         high: high,
@@ -1333,7 +1369,9 @@ fn Vulkan.buffers_of(self, mesh gfx3d.Mesh) Loaded ! VulkanError
         uvs: uvs.buffer,
         indices: indices.buffer,
         count: if ok then mesh.indices.len() else 0,
-        memories: [positions.memory, normals.memory, uvs.memory, indices.memory],
+        memories: memories,
+        joints: joints,
+        skin: skin,
     )
 
 ## Uploads the meshes not yet on the GPU. A mesh's handle is its place in the list.
@@ -1350,8 +1388,9 @@ pub fn Vulkan.replace(mut self, handle int, mesh gfx3d.Mesh) ! VulkanError
         return
     old := self.loaded[handle]
     unsafe
-        for buffer in [old.positions, old.normals, old.uvs, old.indices]
-            vkDestroyBuffer(self.device, buffer, 0)
+        for buffer in [old.positions, old.normals, old.uvs, old.indices, old.skin]
+            if buffer != 0
+                vkDestroyBuffer(self.device, buffer, 0)
         for memory in old.memories
             vkFreeMemory(self.device, memory, 0)
     self.loaded[handle] = self.buffers_of(mesh)?
@@ -1375,12 +1414,28 @@ fn Vulkan.light_of(self, meshes List[gfx3d.Mesh], scene gfx3d.Scene) gfx3d.Mat4
 ## map every opaque item, for the picture those the camera can see.
 fn Vulkan.plan(mut self, scene gfx3d.Scene) gfx3d.Plan ! VulkanError
     order := self.drawable(scene, scene.draw_order())
-    seen := [n for n in order if scene.camera.sees(
-        scene.items[n].model(),
-        self.loaded[scene.items[n].mesh].low,
-        self.loaded[scene.items[n].mesh].high,
-    )]
-    plan := scene.plan(order, seen)
+    mut seen := List[int]()
+    for n in order
+        item := scene.items[n]
+        mesh := self.loaded[item.mesh]
+        low, high := item.reach(mesh.joints > 0, mesh.low, mesh.high)
+        if scene.camera.sees(item.model(), low, high)
+            seen.push(n)
+    plan := scene.plan(order, seen, joints: [mesh.joints for mesh in self.loaded])
+    if plan.joints.len() > 0
+        made := self.shading()?
+        if plan.joints.len() > self.bone_bytes
+            if old := self.bones
+                unsafe
+                    vkDestroyBuffer(self.device, old.buffer, 0)
+                    vkFreeMemory(self.device, old.memory, 0)
+            self.bone_bytes = plan.joints.len() * 2
+            # STORAGE_BUFFER is 0x20.
+            held := block(self.device, self.physical, self.bone_bytes, 0x20)?
+            self.bind_storage(made.set, 4, held.buffer, self.bone_bytes)
+            self.bones = held
+        if held := self.bones
+            copy_bytes(held.map, plan.joints)
     if plan.records.len() > self.instance_bytes
         if old := self.instances
             unsafe
@@ -1480,9 +1535,9 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     framebuffer := take(cell)
     # STORAGE_BUFFER 0x20 and TRANSFER_DST 2.
     texels := device_block(self.device, self.physical, size * size * 4, 0x22)?
-    # Two storage buffers (type 7) for the fragment stage (0x10): bindings 1
-    # and 3.
-    bindings := rec(2 * 24)
+    # Storage buffers (type 7): bindings 1 and 3 for the fragment stage (0x10),
+    # 4, the joint matrices, for the vertex stage (1).
+    bindings := rec(3 * 24)
     u32_at(bindings, 0, 1)
     u32_at(bindings, 4, 7)
     u32_at(bindings, 8, 1)
@@ -1491,8 +1546,12 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     u32_at(bindings, 28, 7)
     u32_at(bindings, 32, 1)
     u32_at(bindings, 36, 0x10)
+    u32_at(bindings, 48, 4)
+    u32_at(bindings, 52, 7)
+    u32_at(bindings, 56, 1)
+    u32_at(bindings, 60, 1)
     set_info := info(32, 32)
-    u32_at(set_info, 20, 2)
+    u32_at(set_info, 20, 3)
     i64_at(set_info, 24, bindings)
     layout_cell := rec(8)
     unsafe
@@ -1503,7 +1562,7 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     set_layout := take(layout_cell)
     pool_size := rec(8)
     u32_at(pool_size, 0, 7)
-    u32_at(pool_size, 4, 2)
+    u32_at(pool_size, 4, 3)
     pool_info := info(33, 40)
     u32_at(pool_info, 20, 1)
     u32_at(pool_info, 24, 1)
@@ -1576,7 +1635,20 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
             lit: true,
         )?,
         lamps: lamps,
+        bent: bent_pipelines(self.device, layout, self.render_pass, pass)?,
     )
+
+## For meshes that bend: the shadow map's solid and cut-out pipelines, then
+## with shadows the solid and see-through ones, then with lamps the same two.
+fn bent_pipelines(device int, layout int, render_pass int, pass int) List[int] ! VulkanError
+    [
+        make_pipeline(device, layout, pass, Kind.Map, false, bends: true)?,
+        make_pipeline(device, layout, pass, Kind.CutMap, false, bends: true)?,
+        make_pipeline(device, layout, render_pass, Kind.Solid, true, bends: true)?,
+        make_pipeline(device, layout, render_pass, Kind.Clear, true, bends: true)?,
+        make_pipeline(device, layout, render_pass, Kind.Solid, true, lit: true, bends: true)?,
+        make_pipeline(device, layout, render_pass, Kind.Clear, true, lit: true, bends: true)?,
+    ]
 
 ## The frame block of lamps: the eye, the flags and 32 point lights.
 LAMP_BYTES := 1056
@@ -1631,10 +1703,12 @@ fn Vulkan.record_map(mut self, lm gfx3d.Mat4, plan gfx3d.Plan, scene gfx3d.Scene
     scissor := rec(16)
     u32_at(scissor, 8, size)
     u32_at(scissor, 12, size)
-    buffers := rec(32)
-    offsets := rec(32)
+    buffers := rec(40)
+    offsets := rec(40)
     push := rec(128)
     push_matrices(push, lm, lm)
+    sets := rec(8)
+    i64_at(sets, 0, made.set)
     picture := rec(8)
     instances := if held := self.instances then held.buffer else 0
     # The copy: the depth aspect (2) of the whole map.
@@ -1651,8 +1725,10 @@ fn Vulkan.record_map(mut self, lm gfx3d.Mat4, plan gfx3d.Plan, scene gfx3d.Scene
     cb := self.command
     unsafe
         vkCmdBeginRenderPass(cb, pass_info, 0)
-        vkCmdBindPipeline(cb, 0, made.map_pipeline)
-        mut cutting := false
+        mut current := made.map_pipeline
+        vkCmdBindPipeline(cb, 0, current)
+        if plan.joints.len() > 0
+            vkCmdBindDescriptorSets(cb, 0, made.layout, 1, 1, sets, 0, 0)
         vkCmdSetViewport(cb, 0, 1, viewport)
         vkCmdSetScissor(cb, 0, 1, scissor)
         vkCmdPushConstants(cb, self.layout, 0x11, 0, 128, push)
@@ -1663,12 +1739,16 @@ fn Vulkan.record_map(mut self, lm gfx3d.Mat4, plan gfx3d.Plan, scene gfx3d.Scene
             i64_at(buffers, 8, mesh.normals)
             i64_at(buffers, 16, mesh.uvs)
             i64_at(buffers, 24, instances)
-            vkCmdBindVertexBuffers(cb, 0, 4, buffers, offsets)
+            i64_at(buffers, 32, mesh.skin)
+            vkCmdBindVertexBuffers(cb, 0, if run.bends then 5 else 4, buffers, offsets)
             vkCmdBindIndexBuffer(cb, mesh.indices, 0, 1)
             holes := item.cutoff > 0.0
-            if holes != cutting
-                cutting = holes
-                vkCmdBindPipeline(cb, 0, if holes then made.map_cut_pipeline else made.map_pipeline)
+            mut chosen := if holes then made.map_cut_pipeline else made.map_pipeline
+            if run.bends
+                chosen = made.bent[(if holes then 1 else 0)]
+            if chosen != current
+                current = chosen
+                vkCmdBindPipeline(cb, 0, current)
             if holes
                 mut wanted := 0
                 if t := item.texture
@@ -1689,11 +1769,17 @@ fn Vulkan.record_map(mut self, lm gfx3d.Mat4, plan gfx3d.Plan, scene gfx3d.Scene
         buffers,
         offsets,
         push,
+        sets,
         picture,
         region,
         barrier,
     ]
         release(r)
+
+## Whether the frame needs the lamp pipelines: for its lamps, or to bend a
+## mesh in a frame without shadows.
+fn needs_frame(scene gfx3d.Scene, plan gfx3d.Plan) bool
+    scene.needs_lamps() or (plan.joints.len() > 0 and not scene.light.shadows)
 
 ## Records the render pass that draws `scene` into the current target, with the
 ## window's overlay over it when `over`, after `record_map` when the scene has
@@ -1730,8 +1816,8 @@ fn Vulkan.record(
     scissor := rec(16)
     u32_at(scissor, 8, w)
     u32_at(scissor, 12, h)
-    buffers := rec(32)
-    offsets := rec(32)
+    buffers := rec(40)
+    offsets := rec(40)
     # Vulkan's clip space has y down, so the second row is negated.
     mut to_clip := scene.camera.view_proj.m
     for i in 0..4
@@ -1743,7 +1829,7 @@ fn Vulkan.record(
     mut blending := false
     mut draws := 0
     mut indices := 0
-    lamps := scene.needs_lamps()
+    lamps := needs_frame(scene, plan)
     shade := if scene.light.shadows or lamps then self.shade else none
     mut solid := self.pipeline
     mut glass := self.clear_pipeline
@@ -1756,6 +1842,7 @@ fn Vulkan.record(
         layout = made.layout
         i64_at(sets, 0, made.set)
     cb := self.command
+    mut current := solid
     unsafe
         vkCmdBeginRenderPass(cb, pass_info, 0)
         vkCmdBindPipeline(cb, 0, solid)
@@ -1772,14 +1859,21 @@ fn Vulkan.record(
                 if not blending
                     blending = true
                     self.stamp(2)
-                    vkCmdBindPipeline(cb, 0, glass)
                 f32_at(constants, 12, item.alpha)
                 vkCmdSetBlendConstants(cb, constants)
             i64_at(buffers, 0, mesh.positions)
             i64_at(buffers, 8, mesh.normals)
             i64_at(buffers, 16, mesh.uvs)
             i64_at(buffers, 24, instances)
-            vkCmdBindVertexBuffers(cb, 0, 4, buffers, offsets)
+            i64_at(buffers, 32, mesh.skin)
+            vkCmdBindVertexBuffers(cb, 0, if run.bends then 5 else 4, buffers, offsets)
+            mut chosen := if item.alpha < 1.0 then glass else solid
+            if run.bends
+                if made := shade
+                    chosen = made.bent[(if lamps then 4 else 2) + (if item.alpha < 1.0 then 1 else 0)]
+            if chosen != current
+                current = chosen
+                vkCmdBindPipeline(cb, 0, current)
             # Set 0 the color picture; with lamps, 2 and 3 the maps.
             handles := [item.texture, item.normals, item.roughness]
             for slot, at in [0, 2, 3].enumerate()
@@ -1873,7 +1967,7 @@ pub fn Vulkan.draw(
     self.first_stamp()
     lm := self.light_of(meshes, scene)
     plan := self.plan(scene)?
-    if scene.needs_lamps()
+    if needs_frame(scene, plan)
         self.set_lamps(scene)?
     if scene.light.shadows
         self.record_map(lm, plan, scene)?
@@ -2409,7 +2503,7 @@ pub fn Vulkan.present(
     self.first_stamp()
     lm := self.light_of(meshes, scene)
     plan := self.plan(scene)?
-    if scene.needs_lamps()
+    if needs_frame(scene, plan)
         self.set_lamps(scene)?
     if scene.light.shadows
         self.record_map(lm, plan, scene)?

@@ -201,6 +201,21 @@ scaled so that the share of pixels at least half opaque stays as near the
 picture's as it can. `model.glb` gives a part of a `MASK` material its
 `alphaCutoff`, 0.5 when the file names none, in `Part.cutoff`. *(ADR 1692)*
 
+**std.gfx3d.26** — A `Mesh` with four `joints` (0 to 65535) and four `weights`
+for every vertex bends. `Instance.pose` holds a matrix per joint: each vertex
+and its normal go where the sum of its joints' matrices, each times its weight,
+takes them, before the instance's own placing. A joint the pose does not have
+moves nothing, and an empty pose draws the mesh as it is. `mesh.posed(pose)` is
+the bent mesh. Picking, culling, shadows and every renderer follow the pose.
+`model.glb` reads a file's skins into `Mesh.joints` and `weights` (the first
+four joints of a vertex, their weights scaled to add to 1) and its animations
+into `Model.clips`; a piece without a skin that an animation moves becomes a
+mesh of one joint. `model.pose(clip, seconds)` is the matrices at a time of a
+clip, linear, stepped or cubic as the file says, holding before the first key
+and after the last; a clip the model lacks gives the file's rest pose. One pose
+serves every part. A skinned part is stored as the file binds it, so draw it
+with a pose. Morph targets are not read. *(ADR 1692)*
+
 **std.gfx3d.29** — `renderer.timings()` is what the last frame drawn or
 presented cost, or `none` before the first: `gpu_ms`, the passes `shadows_ms`,
 `opaque_ms` and `see_through_ms`, `copy_ms` (getting the picture to the window
@@ -348,6 +363,31 @@ fn main() ! render.RenderError
     item := gfx3d.Instance(mesh: card, at: origin, color: 0xffffff, texture: r.add_texture(leaf), cutoff: 0.5)
     img := r.render(gfx3d.scene(cam, [item], 0x102030), 64, 64)?
     print(img.pixel(32, 32).to_hex())
+```
+
+```ail rules=std.gfx3d.26
+use std.gfx3d
+use std.gfx3d.model
+use std.gfx3d.render
+
+fn walk(mut r render.Renderer, m model.Model, seconds float) ! render.RenderError
+    mut items := List[gfx3d.Instance]()
+    clip := m.clip("walk") else -1
+    pose := m.pose(clip, seconds)
+    for part in m.parts
+        items.push(gfx3d.Instance(
+            mesh: r.add_mesh(part.mesh),
+            at: gfx3d.v3(0.0, 0.0, 0.0),
+            color: part.color,
+            pose: pose,
+        ))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 1.0, 4.0), gfx3d.v3(0.0, 1.0, 0.0), 50.0, 1.0)
+    print(r.render(gfx3d.scene(cam, items, 0), 64, 64)?.width)
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    m := model.obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n") else return
+    walk(mut r, m, 0.0)?
 ```
 
 ```ail rules=std.gfx3d.21,std.gfx3d.22

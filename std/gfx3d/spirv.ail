@@ -7,7 +7,9 @@
 ##     mat4 lm                           the light's map from the world
 ##
 ## and each instance's record (`gfx3d.Scene.put_instance`) comes as vertex
-## inputs 3 to 11, one for every instance of a draw.
+## inputs 3 to 11, one for every instance of a draw. The shaders of a mesh that
+## bends (std.gfx3d.26) take the record's tenth vector at input 12, the vertex's
+## joints and weights at 13 and 14, and the joint matrices at binding 4 of set 1.
 
 ## A module being written: the words and the next free id.
 struct Module
@@ -126,20 +128,20 @@ fn finish(m Module) List[int]
 ## The vertex shader: location 0 the position, 1 the normal, 2 the place on the
 ## texture, 3 to 11 the instance's record. It is the shadow map's too, with the
 ## light's matrix first in the push constants.
-pub fn vertex_words() List[int]
-    mesh_vertex(false, false)
+pub fn vertex_words(bends bool = false) List[int]
+    mesh_vertex(false, false, bends)
 
 ## The vertex shader of a frame with shadows (std.gfx3d.14): it also gives the
 ## place in the shadow map.
-pub fn shadow_vertex_words() List[int]
-    mesh_vertex(true, false)
+pub fn shadow_vertex_words(bends bool = false) List[int]
+    mesh_vertex(true, false, bends)
 
 ## The vertex shader of a frame with lamps (std.gfx3d.21, .22): as with shadows,
 ## and it also gives the place in the world.
-pub fn lit_vertex_words() List[int]
-    mesh_vertex(true, true)
+pub fn lit_vertex_words(bends bool = false) List[int]
+    mesh_vertex(true, true, bends)
 
-fn mesh_vertex(shadows bool, lit bool) List[int]
+fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     mut m := Module(words: [], next: 1)
     entry := m.id()
     pos := m.id()
@@ -156,6 +158,15 @@ fn mesh_vertex(shadows bool, lit bool) List[int]
     out_mat := m.id()
     out_color := m.id()
     out_dir := m.id()
+    in_base := m.id()
+    in_joints := m.id()
+    in_weights := m.id()
+    glsl := m.id()
+    bone_array := m.id()
+    bone_block := m.id()
+    bone_ptr := m.id()
+    bones := m.id()
+    bone := m.id()
     b := base_of(mut m)
     in_v3 := m.id()
     in_v4 := m.id()
@@ -171,8 +182,13 @@ fn mesh_vertex(shadows bool, lit bool) List[int]
         seen.push(out_s)
     if lit
         seen.push(out_world)
+    if bends
+        seen.extend([in_base, in_joints, in_weights])
     # OpCapability Shader; OpMemoryModel Logical GLSL450; OpEntryPoint Vertex.
     m.op(17, [1])
+    if bends
+        # OpExtInstImport "GLSL.std.450".
+        m.op(11, [glsl, 0x4C534C47, 0x6474732E, 0x3035342E, 0])
     m.op(14, [0, 1])
     mut entry_args := [0, entry, MAIN_A, 0]
     entry_args.extend(seen)
@@ -195,8 +211,28 @@ fn mesh_vertex(shadows bool, lit bool) List[int]
         m.op(71, [out_s, 30, 1])
     if lit
         m.op(71, [out_world, 30, 3])
+    if bends
+        for i, input in [in_base, in_joints, in_weights].enumerate()
+            m.op(71, [input, 30, 12 + i])
+        # ArrayStride 6; BufferBlock 3; NonWritable 24; ColMajor 5; MatrixStride 7;
+        # Offset 35; DescriptorSet 34; Binding 33.
+        m.op(71, [bone_array, 6, 64])
+        m.op(71, [bone_block, 3])
+        m.op(72, [bone_block, 0, 24])
+        m.op(72, [bone_block, 0, 5])
+        m.op(72, [bone_block, 0, 35, 0])
+        m.op(72, [bone_block, 0, 7, 16])
+        m.op(71, [bones, 34, 1])
+        m.op(71, [bones, 33, 4])
     decorate_block(mut m, b)
     declare_types(mut m, b)
+    if bends
+        # A runtime array of matrices in a storage buffer (class Uniform, 2).
+        m.op(29, [bone_array, b.mat4])
+        m.op(30, [bone_block, bone_array])
+        m.op(32, [bone_ptr, 2, bone_block])
+        m.op(59, [bone_ptr, bones, 2])
+        m.op(32, [bone, 2, b.mat4])
     m.op(32, [in_v3, 1, b.v3])
     m.op(32, [in_v4, 1, b.v4])
     m.op(32, [out_v4_t, 3, b.v4])
@@ -209,6 +245,9 @@ fn mesh_vertex(shadows bool, lit bool) List[int]
     m.op(59, [in_v2, in_uv, 1])
     for row in rows
         m.op(59, [in_v4, row, 1])
+    if bends
+        for input in [in_base, in_joints, in_weights]
+            m.op(59, [in_v4, input, 1])
     m.op(59, [out_v4_t, out_pos, 3])
     m.op(59, [out_v3_t, out_n, 3])
     m.op(59, [out_v2, out_uv, 3])
@@ -223,14 +262,39 @@ fn mesh_vertex(shadows bool, lit bool) List[int]
     m.op(54, [b.void_t, entry, 0, b.fn_t])
     m.op(248, [m.id()])
     p := emit(mut m, 61, b.v3, [pos])
-    n := emit(mut m, 61, b.v3, [nrm])
+    mut n := emit(mut m, 61, b.v3, [nrm])
     given := [emit(mut m, 61, b.v4, [row]) for row in rows]
     # OpCompositeExtract 81, OpCompositeConstruct 80, OpMatrixTimesVector 145, OpStore 62.
     model := emit(mut m, 80, b.mat4, [given[0], given[1], given[2], given[3]])
     px := emit(mut m, 81, b.float_t, [p, 0])
     py := emit(mut m, 81, b.float_t, [p, 1])
     pz := emit(mut m, 81, b.float_t, [p, 2])
-    p4 := emit(mut m, 80, b.v4, [px, py, pz, b.one])
+    mut p4 := emit(mut m, 80, b.v4, [px, py, pz, b.one])
+    if bends
+        # The position and normal, each the sum of where the four joints take
+        # them times their weights.
+        nx := emit(mut m, 81, b.float_t, [n, 0])
+        ny := emit(mut m, 81, b.float_t, [n, 1])
+        nz := emit(mut m, 81, b.float_t, [n, 2])
+        n4 := emit(mut m, 80, b.v4, [nx, ny, nz, b.zero])
+        base := emit(mut m, 81, b.float_t, [emit(mut m, 61, b.v4, [in_base]), 0])
+        joints := emit(mut m, 61, b.v4, [in_joints])
+        weights := emit(mut m, 61, b.v4, [in_weights])
+        mut at := 0
+        mut turned := 0
+        for k in 0..4
+            # OpFAdd 129, OpConvertFToS 110, OpAccessChain 65.
+            which := emit(mut m, 129, b.float_t, [base, emit(mut m, 81, b.float_t, [joints, k])])
+            index := emit(mut m, 110, b.int_t, [which])
+            joint := emit(mut m, 61, b.mat4, [emit(mut m, 65, bone, [bones, b.c0, index])])
+            weight := emit(mut m, 81, b.float_t, [weights, k])
+            moved := emit(mut m, 142, b.v4, [emit(mut m, 145, b.v4, [joint, p4]), weight])
+            aimed := emit(mut m, 142, b.v4, [emit(mut m, 145, b.v4, [joint, n4]), weight])
+            at = if k == 0 then moved else emit(mut m, 129, b.v4, [at, moved])
+            turned = if k == 0 then aimed else emit(mut m, 129, b.v4, [turned, aimed])
+        p4 = at
+        # GLSL.std.450 Normalize is 69.
+        n = emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 79, b.v3, [turned, turned, 0, 1, 2])])
     world := emit(mut m, 145, b.v4, [model, p4])
     vp := load_push(mut m, b, b.c0, b.push_mat4, b.mat4)
     m.op(62, [out_pos, emit(mut m, 145, b.v4, [vp, world])])

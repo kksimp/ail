@@ -197,6 +197,15 @@ pub fn Mesh.skinned(self) bool
     n := self.vertex_count() * 4
     n > 0 and self.joints.len() == n and self.weights.len() == n
 
+## One more than the highest joint the mesh names, 0 for one without joints.
+pub fn Mesh.joint_count(self) int
+    if not self.skinned()
+        return 0
+    mut top := 0
+    for j in self.joints
+        top = top.max(j.min(65535))
+    top + 1
+
 ## The mesh as `pose` bends it (std.gfx3d.26): each vertex moved by the sum of
 ## its joints' matrices, each times its weight, and its normal turned by the same
 ## sum. A mesh without joints, or an empty pose, stays as it is; a joint the
@@ -214,8 +223,8 @@ pub fn Mesh.posed(self, pose List[Mat4]) Mesh
             w := self.weights[i * 4 + j]
             if w == 0.0
                 continue
-            joint := self.joints[i * 4 + j]
-            if joint >= 0 and joint < pose.len()
+            joint := self.joints[i * 4 + j].max(0)
+            if joint < pose.len()
                 for k in 0..16
                     m[k] += w * pose[joint].m[k]
             else
@@ -290,6 +299,14 @@ pub struct Instance
     ## Above 0, the pixels whose texture alpha is below it are not drawn, nor
     ## cast a shadow, and the surface is lit from both sides (std.gfx3d.25).
     pub cutoff float = 0.0
+    ## The matrix of each joint of a mesh that bends (std.gfx3d.26), from
+    ## `model.Model.pose`; empty for the mesh as it is.
+    pub pose List[Mat4] = []
+
+## A box around the item's mesh, which lies between `low` and `high` unposed.
+## `bends` says whether the mesh has joints.
+pub fn Instance.reach(self, bends bool, low Vec3, high Vec3)(Vec3, Vec3)
+    if bends then posed_bounds(low, high, self.pose) else (low, high)
 
 fn Instance.size(self) Vec3
     self.scale else v3(1.0, 1.0, 1.0)
@@ -470,46 +487,52 @@ pub struct Batch
     pub item int
     ## Their numbers, in the order to draw.
     pub items List[int]
+    ## Whether the items are bent by joints (std.gfx3d.26).
+    pub bends bool = false
 
 ## The items of `order`, which is `draw_order` or a part of it, in batches:
 ## opaque items that can share a draw go together wherever they are listed;
 ## see-through ones only with their neighbours of the same alpha, so that they
-## still blend farthest first.
-pub fn Scene.batches(self, order List[int]) List[Batch]
+## still blend farthest first. `joints` holds `Mesh.joint_count` of the meshes,
+## for a renderer that bends them: items with a pose draw apart from those
+## without.
+pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
     mut out := List[Batch]()
     mut opaque := Map[int, int]()
     mut last := -1
     mut last_alpha := 0.0
     for n in order
         item := self.items[n]
+        bends := item.pose.len() > 0 and item.mesh < joints.len() and joints[item.mesh] > 0
         # Handles are small: twelve bits each tell them apart.
         key := (item.mesh + 1) * 0x10000000000
             + ((item.texture else -1) + 1) * 0x10000000
             + ((item.normals else -1) + 1) * 0x10000
             + ((item.roughness else -1) + 1) * 0x10
             + (if item.cutoff > 0.0 then 1 else 0)
+            + (if bends then 2 else 0)
         if item.alpha >= 1.0
             if at := opaque.get(key)
                 out[at].items.push(n)
             else
                 opaque[key] = out.len()
-                out.push(Batch(item: n, items: [n]))
+                out.push(Batch(item: n, items: [n], bends: bends))
         elif key == last and item.alpha == last_alpha
             out[out.len() - 1].items.push(n)
         else
             last = key
             last_alpha = item.alpha
-            out.push(Batch(item: n, items: [n]))
+            out.push(Batch(item: n, items: [n], bends: bends))
     out
 
 ## The bytes of one instance's record.
-pub INSTANCE_BYTES := 144
+pub INSTANCE_BYTES := 160
 
 ## Appends item `n`'s record for a GPU, `INSTANCE_BYTES` of 32-bit floats: the
 ## model matrix; the normal matrix's three columns, each with a part of the
 ## light's direction times its strength; the color with ambient plus glow; and
 ## shine, gloss, 1 for a normal map plus 2 for a roughness map, and the cut-off.
-pub fn Scene.put_instance(self, n int, mut out List[u8])
+pub fn Scene.put_instance(self, n int, mut out List[u8], bones int = 0)
     item := self.items[n]
     for v in item.model().m
         out.push_f32_le(v)
@@ -528,6 +551,9 @@ pub fn Scene.put_instance(self, n int, mut out List[u8])
     out.push_f32_le(item.gloss)
     out.push_f32_le((if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0))
     out.push_f32_le(item.cutoff.max(0.0))
+    # Where the item's joint matrices start, for a mesh that bends.
+    for v in [bones.to_float(), 0.0, 0.0, 0.0]
+        out.push_f32_le(v)
 
 ## One instanced draw: `count` records from number `first` in `Plan.records`,
 ## all drawn as the scene's item `item` is.
@@ -535,34 +561,60 @@ pub struct Run
     pub item int
     pub first int
     pub count int
+    ## Whether the draw bends its mesh by the joint matrices.
+    pub bends bool = false
 
 ## The draws of one frame and the instance records they read.
 pub struct Plan
     pub map List[Run]
     pub main List[Run]
     pub records List[u8]
+    ## The joint matrices of the bent items, each 16 32-bit floats.
+    pub joints List[u8]
 
 ## What to draw: for the shadow map the opaque items of `order`, when the light
 ## casts shadows, and for the picture the items of `seen`. `order` is
 ## `draw_order` without items that have no mesh, `seen` what of it the camera
 ## can see.
-pub fn Scene.plan(self, order List[int], seen List[int]) Plan
+pub fn Scene.plan(self, order List[int], seen List[int], joints List[int] = []) Plan
     mut records := List[u8]()
+    mut bones := List[u8]()
+    mut starts := Map[int, int]()
     mut map := List[Run]()
     if self.light.shadows
         casters := [n for n in order if self.items[n].alpha >= 1.0]
-        for batch in self.batches(casters)
-            map.push(self.run_of(batch, mut records))
+        for batch in self.batches(casters, joints: joints)
+            map.push(self.run_of(batch, joints, mut records, mut bones, mut starts))
     mut main := List[Run]()
-    for batch in self.batches(seen)
-        main.push(self.run_of(batch, mut records))
-    Plan(map: map, main: main, records: records)
+    for batch in self.batches(seen, joints: joints)
+        main.push(self.run_of(batch, joints, mut records, mut bones, mut starts))
+    Plan(map: map, main: main, records: records, joints: bones)
 
-fn Scene.run_of(self, batch Batch, mut records List[u8]) Run
+fn Scene.run_of(
+    self,
+    batch Batch,
+    joints List[int],
+    mut records List[u8],
+    mut bones List[u8],
+    mut starts Map[int, int],
+) Run
     first := records.len() / INSTANCE_BYTES
     for n in batch.items
-        self.put_instance(n, mut records)
-    Run(item: batch.item, first: first, count: batch.items.len())
+        mut start := 0
+        if batch.bends
+            if held := starts.get(n)
+                start = held
+            else
+                start = bones.len() / 64
+                starts[n] = start
+                item := self.items[n]
+                # Joints the pose leaves out move nothing.
+                still := identity()
+                for j in 0..item.pose.len().max(joints[item.mesh])
+                    for v in (if j < item.pose.len() then item.pose[j].m else still.m)
+                        bones.push_f32_le(v)
+        self.put_instance(n, mut records, bones: start)
+    Run(item: batch.item, first: first, count: batch.items.len(), bends: batch.bends)
 
 # ---- Between the screen and the world (std.gfx3d.12) ----
 
@@ -974,7 +1026,8 @@ pub fn Scene.light_matrix(self, meshes List[Mesh], boxes List[(Vec3, Vec3)] = []
             continue
         if not seen.contains(item.mesh)
             seen[item.mesh] = if item.mesh < boxes.len() then boxes[item.mesh] else meshes[item.mesh].bounds()
-        a, b := seen[item.mesh]
+        unposed, far := seen[item.mesh]
+        a, b := item.reach(meshes[item.mesh].skinned(), unposed, far)
         m := item.model().m
         for corner in 0..8
             x := if corner % 2 == 0 then a.x else b.x

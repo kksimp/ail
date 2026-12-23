@@ -454,7 +454,7 @@ fn shadow_map(
     for item in scene.items
         if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha < 1.0
             continue
-        mesh := meshes[item.mesh]
+        mesh := meshes[item.mesh].posed(item.pose)
         m := lm.mul(item.model())
         mut at := List[gfx3d.Vec3]()
         for i in 0..mesh.vertex_count()
@@ -611,10 +611,11 @@ pub fn draw(
         item := scene.items[n]
         if item.mesh < 0 or item.mesh >= meshes.len()
             continue
-        mesh := meshes[item.mesh]
-        low, high := boxes[item.mesh]
+        unposed, far := boxes[item.mesh]
+        low, high := item.reach(meshes[item.mesh].skinned(), unposed, far)
         if not scene.camera.sees(item.model(), low, high)
             continue
+        mesh := meshes[item.mesh].posed(item.pose)
         mvp := scene.camera.view_proj.mul(item.model())
         nm := item.normal_matrix()
         lmm := lm.mul(item.model())
@@ -658,7 +659,7 @@ pub fn pick(meshes List[gfx3d.Mesh], scene gfx3d.Scene, x float, y float, w int,
         item := scene.items[n]
         if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha <= 0.0
             continue
-        mesh := meshes[item.mesh]
+        mesh := meshes[item.mesh].posed(item.pose)
         mvp := scene.camera.view_proj.mul(item.model())
         nm := item.normal_matrix()
         for t in 0..mesh.indices.len() / 3

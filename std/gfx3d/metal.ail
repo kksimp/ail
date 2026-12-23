@@ -46,10 +46,40 @@ SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
     struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; };
-    struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; };
+    struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
+    struct Skin \{ float4 joints; float4 weights; };
+    struct Bent \{ float4 at; float3 n; };
     struct Lamp \{ float4 at; float4 color; };
     struct V \{ float4 pos [[position]]; float3 n; float3 s; float2 uv; float3 world;
                float4 mat [[flat]]; float4 color [[flat]]; float3 dir [[flat]]; };
+    static V placed(device const Inst& d, constant Frame& f, float4 p, float3 local, float2 uv) \{
+        float4 world = d.model * p;
+        V o;
+        o.pos = f.vp * world;
+        o.n = d.n0.xyz * local.x + d.n1.xyz * local.y + d.n2.xyz * local.z;
+        o.s = (f.lm * world).xyz;
+        o.uv = uv;
+        o.world = world.xyz;
+        o.mat = d.mat;
+        o.color = d.color;
+        o.dir = float3(d.n0.w, d.n1.w, d.n2.w);
+        return o;
+    }
+    // Where a vertex's four joints take it, each times its weight (std.gfx3d.26).
+    static Bent bend(device const Inst& d, Skin s, device const float4x4* bones, float3 p, float3 n) \{
+        uint base = uint(d.bones.x);
+        float4 at = float4(0.0);
+        float4 turned = float4(0.0);
+        for (int k = 0; k < 4; k++) \{
+            float4x4 joint = bones[base + uint(s.joints[k])];
+            at += (joint * float4(p, 1.0)) * s.weights[k];
+            turned += (joint * float4(n, 0.0)) * s.weights[k];
+        }
+        Bent out;
+        out.at = at;
+        out.n = normalize(turned.xyz);
+        return out;
+    }
     vertex V mesh_v(uint vid [[vertex_id]], uint iid [[instance_id]],
                     device const packed_float3* p [[buffer(0)]],
                     device const packed_float3* n [[buffer(1)]],
@@ -58,19 +88,20 @@ SHADERS := """
                     device const packed_float2* uv [[buffer(4)]],
                     device const Inst* inst [[buffer(5)]]) \{
         uint i = idx[vid];
-        device const Inst& d = inst[iid];
-        float4 world = d.model * float4(float3(p[i]), 1.0);
-        float3 local = float3(n[i]);
-        V o;
-        o.pos = f.vp * world;
-        o.n = d.n0.xyz * local.x + d.n1.xyz * local.y + d.n2.xyz * local.z;
-        o.s = (f.lm * world).xyz;
-        o.uv = float2(uv[i]);
-        o.world = world.xyz;
-        o.mat = d.mat;
-        o.color = d.color;
-        o.dir = float3(d.n0.w, d.n1.w, d.n2.w);
-        return o;
+        return placed(inst[iid], f, float4(float3(p[i]), 1.0), float3(n[i]), float2(uv[i]));
+    }
+    vertex V mesh_bent_v(uint vid [[vertex_id]], uint iid [[instance_id]],
+                         device const packed_float3* p [[buffer(0)]],
+                         device const packed_float3* n [[buffer(1)]],
+                         device const uint* idx [[buffer(2)]],
+                         constant Frame& f [[buffer(3)]],
+                         device const packed_float2* uv [[buffer(4)]],
+                         device const Inst* inst [[buffer(5)]],
+                         device const Skin* skin [[buffer(6)]],
+                         device const float4x4* bones [[buffer(7)]]) \{
+        uint i = idx[vid];
+        Bent b = bend(inst[iid], skin[i], bones, float3(p[i]), float3(n[i]));
+        return placed(inst[iid], f, b.at, b.n, float2(uv[i]));
     }
     vertex float4 map_v(uint vid [[vertex_id]], uint iid [[instance_id]],
                         device const packed_float3* p [[buffer(0)]],
@@ -78,6 +109,17 @@ SHADERS := """
                         constant Frame& f [[buffer(3)]],
                         device const Inst* inst [[buffer(5)]]) \{
         return f.lm * (inst[iid].model * float4(float3(p[idx[vid]]), 1.0));
+    }
+    vertex float4 map_bent_v(uint vid [[vertex_id]], uint iid [[instance_id]],
+                             device const packed_float3* p [[buffer(0)]],
+                             device const uint* idx [[buffer(2)]],
+                             constant Frame& f [[buffer(3)]],
+                             device const Inst* inst [[buffer(5)]],
+                             device const Skin* skin [[buffer(6)]],
+                             device const float4x4* bones [[buffer(7)]]) \{
+        uint i = idx[vid];
+        Bent b = bend(inst[iid], skin[i], bones, float3(p[i]), float3(0.0, 0.0, 1.0));
+        return f.lm * (inst[iid].model * b.at);
     }
     struct C \{ float4 pos [[position]]; float2 uv; float cut [[flat]]; };
     vertex C map_cut_v(uint vid [[vertex_id]], uint iid [[instance_id]],
@@ -89,6 +131,22 @@ SHADERS := """
         C o;
         o.pos = f.lm * (inst[iid].model * float4(float3(p[idx[vid]]), 1.0));
         o.uv = float2(uv[idx[vid]]);
+        o.cut = inst[iid].mat.w;
+        return o;
+    }
+    vertex C map_cut_bent_v(uint vid [[vertex_id]], uint iid [[instance_id]],
+                            device const packed_float3* p [[buffer(0)]],
+                            device const uint* idx [[buffer(2)]],
+                            constant Frame& f [[buffer(3)]],
+                            device const packed_float2* uv [[buffer(4)]],
+                            device const Inst* inst [[buffer(5)]],
+                            device const Skin* skin [[buffer(6)]],
+                            device const float4x4* bones [[buffer(7)]]) \{
+        uint i = idx[vid];
+        Bent b = bend(inst[iid], skin[i], bones, float3(p[i]), float3(0.0, 0.0, 1.0));
+        C o;
+        o.pos = f.lm * (inst[iid].model * b.at);
+        o.uv = float2(uv[i]);
         o.cut = inst[iid].mat.w;
         return o;
     }
@@ -210,6 +268,9 @@ struct Loaded
     ## `Mesh.bounds`, to leave out what the camera cannot see.
     low gfx3d.Vec3
     high gfx3d.Vec3
+    ## `Mesh.joint_count`; above 0, `skin` holds each vertex's joints and weights.
+    joints int
+    skin int
 
 ## The device, the pipelines, the textures of the last size drawn and the
 ## meshes uploaded so far.
@@ -225,6 +286,12 @@ pub struct Metal
     ## The shadow map and its pipeline, made for the first frame with shadows.
     map_pso int
     map_cut_pso int
+    ## The pipelines for meshes that bend (std.gfx3d.26): solid, see-through,
+    ## the shadow map's, and its one for cut-outs; 0 before the first bent frame.
+    bent_pso int
+    bent_clear_pso int
+    bent_map_pso int
+    bent_map_cut_pso int
     map int
     color int
     resolved int
@@ -237,6 +304,9 @@ pub struct Metal
     ## The buffer of the frame's instance records, 0 before the first, and its size.
     instances int
     instance_bytes int
+    ## The joint matrices of a frame's bent items, and the buffer's size.
+    bones int
+    bone_bytes int
     ## What the last frame cost, without its counts (std.gfx3d.29).
     pub timings gfx3d.Timings?
 
@@ -343,11 +413,11 @@ fn pipeline(device int, library int, vertex str, fragment str, blend bool) int !
         pso
 
 ## The pipeline that writes only depth, of one sample, for the shadow map.
-fn depth_pipeline(device int, library int, cut bool) int ! MetalError
+fn depth_pipeline(device int, library int, cut bool, bends bool = false) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
-    mut shader := "map_v"
+    mut shader := if bends then "map_bent_v" else "map_v"
     if cut
-        shader = "map_cut_v"
+        shader = if bends then "map_cut_bent_v" else "map_cut_v"
         ff := msg1(library, "newFunctionWithName:", ns_string("map_cut_f"))
         if ff == 0
             return MetalError(why: "std.gfx3d.25: cannot load the shader `map_cut_f`")
@@ -424,6 +494,10 @@ pub fn open() Metal ! MetalError
         library: library,
         map_pso: 0,
         map_cut_pso: 0,
+        bent_pso: 0,
+        bent_clear_pso: 0,
+        bent_map_pso: 0,
+        bent_map_cut_pso: 0,
         map: 0,
         color: 0,
         resolved: 0,
@@ -434,6 +508,8 @@ pub fn open() Metal ! MetalError
         textures: [],
         instances: 0,
         instance_bytes: 0,
+        bones: 0,
+        bone_bytes: 0,
         timings: none,
     )
 
@@ -620,7 +696,19 @@ fn buffers_of(device int, mesh gfx3d.Mesh) Loaded
     mapped := mesh.uvs.len() == limit * 2
     uvs := if mapped then mesh.uvs else [0.0 for _ in 0..limit * 2]
     low, high := mesh.bounds()
+    joints := mesh.joint_count()
+    mut skin := 0
+    if joints > 0
+        mut both := List[float]()
+        for i in 0..limit
+            for k in 0..4
+                both.push(mesh.joints[i * 4 + k].max(0).min(65535).to_float())
+            for k in 0..4
+                both.push(mesh.weights[i * 4 + k])
+        skin = float_buffer(device, both)
     Loaded(
+        joints: joints,
+        skin: skin,
         low: low,
         high: high,
         positions: float_buffer(device, mesh.positions),
@@ -641,8 +729,9 @@ pub fn Metal.replace(mut self, handle int, mesh gfx3d.Mesh)
     if handle < 0 or handle >= self.loaded.len()
         return
     old := self.loaded[handle]
-    for buffer in [old.positions, old.normals, old.uvs, old.indices]
-        msg0(buffer, "release")
+    for buffer in [old.positions, old.normals, old.uvs, old.indices, old.skin]
+        if buffer != 0
+            msg0(buffer, "release")
     self.loaded[handle] = buffers_of(self.device, mesh)
 
 ## A texture holding `tex` and all its sizes.
@@ -766,6 +855,29 @@ fn Metal.hold_records(mut self, records List[u8]) ! MetalError
         for i in 0..records.len()
             dst.offset(i).write(records[i])
 
+## Makes the pipelines for bent meshes and copies the frame's joint matrices to
+## a buffer the GPU reads.
+fn Metal.hold_bones(mut self, joints List[u8]) ! MetalError
+    if joints.len() == 0
+        return
+    if self.bent_pso == 0
+        self.bent_pso = pipeline(self.device, self.library, "mesh_bent_v", "mesh_f", false)?
+        self.bent_clear_pso = pipeline(self.device, self.library, "mesh_bent_v", "mesh_f", true)?
+        self.bent_map_pso = depth_pipeline(self.device, self.library, false, bends: true)?
+        self.bent_map_cut_pso = depth_pipeline(self.device, self.library, true, bends: true)?
+    if joints.len() > self.bone_bytes
+        if self.bones != 0
+            msg0(self.bones, "release")
+        self.bone_bytes = joints.len() * 2
+        self.bones = msg2(self.device, "newBufferWithLength:options:", self.bone_bytes, 0)
+        if self.bones == 0
+            self.bone_bytes = 0
+            return MetalError(why: "std.gfx3d.26: cannot make the joint buffer")
+    unsafe
+        dst := ptr_of(msg0(self.bones, "contents"))
+        for i in 0..joints.len()
+            dst.offset(i).write(joints[i])
+
 ## Encodes the pass that draws the shadow map of `scene` into `command`.
 fn Metal.encode_map(
     mut self,
@@ -800,7 +912,7 @@ fn Metal.encode_map(
     enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
     msg1(enc, "setRenderPipelineState:", self.map_pso)
     msg1(enc, "setDepthStencilState:", self.depth)
-    mut cutting := false
+    mut current := self.map_pso
     unsafe
         f := mem.alloc(FRAME_FLOATS * 4, 0.to_u8())
         put_floats(f, frame_values(scene, lm, false, 1.0))
@@ -810,13 +922,14 @@ fn Metal.encode_map(
             item := scene.items[run.item]
             mesh := self.loaded[item.mesh]
             holes := item.cutoff > 0.0
-            if holes != cutting
-                cutting = holes
-                msg1(
-                    enc,
-                    "setRenderPipelineState:",
-                    if holes then self.map_cut_pso else self.map_pso,
-                )
+            mut chosen := if holes then self.map_cut_pso else self.map_pso
+            if run.bends
+                chosen = if holes then self.bent_map_cut_pso else self.bent_map_pso
+                msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.skin, 0, 6)
+                msg3(enc, "setVertexBuffer:offset:atIndex:", self.bones, 0, 7)
+            if chosen != current
+                current = chosen
+                msg1(enc, "setRenderPipelineState:", current)
             if holes
                 msg2(enc, "setFragmentTexture:atIndex:", self.uploaded(item.texture), 1)
                 msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.uvs, 0, 4)
@@ -912,13 +1025,16 @@ fn Metal.run(
             and scene.items[n].mesh < self.loaded.len()
             and self.loaded[scene.items[n].mesh].count > 0
     ]
-    seen := [n for n in drawable if scene.camera.sees(
-        scene.items[n].model(),
-        self.loaded[scene.items[n].mesh].low,
-        self.loaded[scene.items[n].mesh].high,
-    )]
-    plan := scene.plan(drawable, seen)
+    mut seen := List[int]()
+    for n in drawable
+        item := scene.items[n]
+        mesh := self.loaded[item.mesh]
+        low, high := item.reach(mesh.joints > 0, mesh.low, mesh.high)
+        if scene.camera.sees(item.model(), low, high)
+            seen.push(n)
+    plan := scene.plan(drawable, seen, joints: [mesh.joints for mesh in self.loaded])
     self.hold_records(plan.records)?
+    self.hold_bones(plan.joints)?
     shadows := scene.light.shadows
     boxes := [(mesh.low, mesh.high) for mesh in self.loaded]
     lm := if shadows then scene.light_matrix(meshes, boxes: boxes) else gfx3d.identity()
@@ -951,15 +1067,23 @@ fn Metal.run(
         msg3(enc, "setFragmentBytes:length:atIndex:", address(lamp_block), values.len() * 4, 1)
         mem.free(lamp_block)
         mut blending := false
+        mut current := self.mesh_pso
         for run in plan.main
             item := scene.items[run.item]
             mesh := self.loaded[item.mesh]
             if item.alpha < 1.0 and not blending
                 blending = true
-                msg1(enc, "setRenderPipelineState:", self.clear_pso)
                 msg1(enc, "setDepthStencilState:", self.clear_depth)
                 # Front faces only: cull back 2.
                 msg1(enc, "setCullMode:", 2)
+            mut chosen := if blending then self.clear_pso else self.mesh_pso
+            if run.bends
+                chosen = if blending then self.bent_clear_pso else self.bent_pso
+                msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.skin, 0, 6)
+                msg3(enc, "setVertexBuffer:offset:atIndex:", self.bones, 0, 7)
+            if chosen != current
+                current = chosen
+                msg1(enc, "setRenderPipelineState:", current)
             msg2(enc, "setFragmentTexture:atIndex:", self.uploaded(item.texture), 1)
             msg2(enc, "setFragmentTexture:atIndex:", self.uploaded(item.normals), 2)
             msg2(enc, "setFragmentTexture:atIndex:", self.uploaded(item.roughness), 3)

@@ -81,6 +81,7 @@ fn main() ! render.RenderError
     leaves(mut r)?
     sight()
     batched()
+    bent(mut r)?
 
 ## A bar stood up by pitch and roll, a camera that circles it, and a mesh
 ## replaced and removed (std.gfx3d.19, .20).
@@ -291,6 +292,46 @@ fn batched()
     order := scene.draw_order()
     plan := scene.plan(order, order)
     print("{plan.map.len()} {plan.main.len()} {plan.main[1].first} {plan.records.len()}")
+
+## A pole whose upper end a joint turns a quarter turn: the picture, what the
+## pointer hits, what a renderer may leave out and the draws all follow the pose
+## (std.gfx3d.26).
+fn bent(mut r render.Renderer) ! render.RenderError
+    mut pole := gfx3d.box(0.4, 2.0, 0.4)
+    for i in 0..pole.vertex_count()
+        pole.joints.extend([(if pole.positions[i * 3 + 1] > 0.0 then 1 else 0), 0, 0, 0])
+        pole.weights.extend([1.0, 0.0, 0.0, 0.0])
+    print("{pole.skinned()} {pole.joint_count()} {gfx3d.box(1.0, 1.0, 1.0).joint_count()}")
+    quarter := gfx3d.Mat4(m: [
+        0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ])
+    pose := [gfx3d.identity(), quarter]
+    now := pole.posed(pose)
+    low, high := now.bounds()
+    print("{(low.x * 10.0).round()} {(high.y * 10.0).round()}")
+    mesh := r.add_mesh(pole)
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 5.0), origin, 50.0, 1.0)
+    for bend in [List[gfx3d.Mat4](), pose]
+        item := gfx3d.Instance(mesh: mesh, at: origin, color: 0x00ff00, pose: bend)
+        scene := gfx3d.scene(cam, [item], 0)
+        img := r.render(scene, 64, 64)?
+        print("{at_pixel(img, 32, 22)} {at_pixel(img, 24, 39)} {r.pick(scene, 24.0, 39.0, 64, 64) else -1}")
+    a, b := pole.bounds()
+    item := gfx3d.Instance(mesh: 0, at: origin, color: 0, pose: pose)
+    wide, tall := item.reach(true, a, b)
+    print("{wide.x < -0.9} {tall.y > 0.9}")
+    scene := gfx3d.scene(cam, [item, gfx3d.Instance(mesh: 0, at: origin, color: 0)], 0)
+    order := scene.draw_order()
+    plan := scene.plan(order, order, joints: [2])
+    print("{plan.main.len()} {plan.main[0].bends} {plan.main[1].bends} {plan.joints.len()}")
+    print(
+        [
+            spirv.vertex_words(bends: true),
+            spirv.shadow_vertex_words(bends: true),
+            spirv.lit_vertex_words(bends: true),
+        ].all(|w| w[0] == 0x07230203),
+    )
 
 ## The floor under a floating box is lit by the ambient light alone when the
 ## light casts shadows (std.gfx3d.14).
