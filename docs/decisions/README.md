@@ -1454,3 +1454,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1710](1710-wide-rows-q3k-moe-half.md) | Prompt rows of Q3_K, MXFP4 and IQ4_NL run in 512-bit registers and on Intel AMX, and the products of F16, BF16 and F32 weights in 512-bit registers, the same bits *(delegated)* | Accepted | 2026-12-23 |
 | [1704](1704-json-view-read-only-reader.md) | `JsonView`: an experimental read-only JSON reader beside `Json`, for large documents read once (json.view.1-5) *(delegated)* | Accepted | 2026-12-23 |
 | [1707](1707-task-worker.md) | `task.worker()`: the pool thread a task runs on, to keep apart what every task writes (conc.par.32) *(delegated)* | Accepted | 2026-12-23 |
+| [1711](1711-mac-audio-host-in-ail.md) | The macOS audio host is written in AIL over Audio Queues, speaking the Swift host's lines; Swift stays the default until the AIL one matches it on a Mac *(delegated)* | Accepted | 2026-12-23 |

@@ -1,6 +1,7 @@
 # 0949. std.audio: sound as data, devices through a host program
 
 - **Status:** Accepted
+- **Amended by:** [ADR 1711](1711-mac-audio-host-in-ail.md) (callbacks may run on the host's own run loop)
 - **Date:** 2026-11-05
 - **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** 17 — Standard library
