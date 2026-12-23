@@ -324,6 +324,14 @@ one square. `scene.shadow_steps()` is the number in use,
 `light_matrix`, and `gfx3d.shadow_slots(squares)` what a shader reads of them.
 *(ADR 1712)*
 
+**std.gfx3d.44** — `Light.ground_color`, `0xRRGGBB`, makes the ambient light a
+sky's: a surface whose normal points up gets `ambient` times `ambient_color`,
+one whose normal points down `ambient` times `ground_color`, and any other the
+mix `0.5 + 0.5 * n.y` of the first, for its unit normal `n` (a normal map's,
+where there is one). Without it the ambient light is the same from every side.
+`light.under()` is what a surface facing down gets less than one facing up.
+*(ADR 1692)*
+
 **std.gfx3d.29** — `renderer.timings()` is what the last frame drawn or
 presented cost, or `none` before the first: `gpu_ms`, the passes `shadows_ms`,
 `opaque_ms` and `see_through_ms`, `copy_ms` (getting the picture to the window
@@ -782,4 +790,14 @@ fn main()
     meshes := [gfx3d.box(500.0, 0.2, 500.0), gfx3d.box(2.0, 2.0, 2.0)]
     squares := scene.shadow_squares(scene.light_matrix(meshes), meshes)
     print("{scene.shadow_steps()} {squares.len()} {squares[0].side} {squares[0].scale}")
+```
+
+```ail rules=std.gfx3d.44
+use std.gfx3d
+
+fn main()
+    mut light := gfx3d.default_light()
+    light.ambient_color = 0x6090ff
+    light.ground_color = 0x805030
+    print(light.under().z > 0.0)
 ```

@@ -267,7 +267,8 @@ SHADERS := """
                     seen += near <= map.read(uint2(clamp(x + i, ends.x, ends.z), clamp(y + j, ends.y, ends.w))) ? 1.0 : 0.0;
             share = seen / 9.0;
         }
-        float3 lit = in.ambient + in.sun * (lambert * share);
+        // A sky's light: less of it from below (std.gfx3d.44).
+        float3 lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share);
         float3 added = float3(0.0);
         float3 mirrored = float3(0.0);
         float shine = in.mat.x;
@@ -1134,7 +1135,8 @@ fn frame_values(
     block[block.len() - 1] = tone
     knobs := scene.knobs()
     block.extend(knobs[0..4])
-    block.extend([knobs[4], 0.0, 0.0, 0.0])
+    under := scene.light.under()
+    block.extend([knobs[4], under.x, under.y, under.z])
     block.extend(slots)
     block
 
