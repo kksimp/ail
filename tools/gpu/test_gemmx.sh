@@ -38,6 +38,12 @@ for cfg in "32 32 32 0 0 0 0 1 0 0 2 0 0 0" "32 64 32 0 0 0 0 1 0 0 2 0 0 0" "64
     build $cfg -DMX_FMT=8
     "$out/gemmx"
 done
+# Q6_K weights (MX_FMT 6): 8 or 16 weights a thread a step
+for cfg in "32 32 32 0 0 0 0 1 0 0 2 0 0 0" "32 64 32 0 1 0 0 0 0 0 2 0 0 0" "64 64 32 1 0 0 0 0 0 0 2 0 0 0" \
+    "64 32 64 0 0 0 0 1 0 4 2 0 0 0" "64 64 32 1 0 0 0 0 0 0 2 0 0 1" "32 64 32 0 0 0 0 1 0 0 2 1 0 0"; do
+    build $cfg -DMX_FMT=6
+    "$out/gemmx"
+done
 # The fused epilogues' bits: the plain kernel's outputs followed by `swiglu_tok_f32` (in f32, no fused multiply-add) and by
 # `add_f32` against the kernels with MX_GLU (f32 and half outputs) and MX_RES, on one case
 build 32 64 32 0 0 0 0 1 0 0 2 0 0 0

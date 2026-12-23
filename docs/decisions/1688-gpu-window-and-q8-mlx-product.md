@@ -34,6 +34,11 @@ nothing is unpacked, gained under 6% with loads ahead, so no repacked layout is 
 With made-up weights, all GPU jobs of the 24 layers in one `run_all` (`tools/gpu/layer/ditstep.ail`) took 475 ms against 873
 before. Ail-LLM's real step was 926 ms before; its time after is not yet measured.
 
+Amended 2026-12-23: `GemmX.fmt` 6 does the same for Q6_K blocks. `gemm_k_pipeline` unpacks them byte by byte, twice the
+loads and three shifts a weight, for a tile of 32 tokens; here four weights come from two words, for a tile of up to 64. A
+4B Q6_K model read a 256-token prompt at about 50 tokens a second on an M2 with `gemm_k_pipeline`. The new form is checked as
+C++ (`tools/gpu/test_gemmx.sh`) and not yet timed on a Mac.
+
 ## Rejected alternatives
 
 - A window constant on every `attn_flash_mx` job: callers that build their own `gpu.Job` would bind one constant too few.

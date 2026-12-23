@@ -32,6 +32,9 @@
 //     and the constants move up by one
 //   MX_FMT 0: MLX 4-bit (above). 8: GGUF Q8_0, rows of `cols / 32` blocks of 34 bytes (d, a half; 32 i8 weights), weight =
 //     d * q, rounded once to half; buffers 1 and 2 and the constants `group` and `sfmt` are unused (kksimp/ail#2901)
+//     6: GGUF Q6_K, rows of `cols / 256` blocks of 210 bytes (gemmf.h has the layout), weight = d * sc * (q - 32), rounded
+//     once to half; a thread unpacks 8 or 16 weights a step, four at a time from two words, under one scale (so
+//     MX_BN * MX_BK is at most 2048); buffers 1 and 2, `group` and `sfmt` unused
 // The step's loops are unrolled in full: on the M2 at 64 64 32 hmma nopf the products of a Q8_0 layer take 18.5 ms instead of
 // 19.6, and a pass of 64 tokens of a 4B MLX 4-bit model about 268 ms instead of 281, with the same outputs.
 #include <metal_stdlib>
@@ -83,8 +86,11 @@ using namespace metal;
 #ifndef MX_FMT
 #define MX_FMT 0
 #endif
-#if MX_FMT != 0 && MX_FMT != 8
-#error "MX_FMT is 0 (MLX 4-bit) or 8 (Q8_0)"
+#if MX_FMT != 0 && MX_FMT != 6 && MX_FMT != 8
+#error "MX_FMT is 0 (MLX 4-bit), 6 (Q6_K) or 8 (Q8_0)"
+#endif
+#if MX_FMT == 6 && MX_BN * MX_BK > 2048
+#error "Q6_K: a thread's weights of a step lie under one scale (16 weights)"
 #endif
 #define MX_WN (4 / MX_WM)
 #if MX_WM != 1 && MX_WM != 2 && MX_WM != 4
@@ -211,6 +217,23 @@ static inline float mx_scale(ushort h, int sfmt) {
         for (int k = 0; k < MX_WV; k++) wv[k] = *(device const packed_char4 *)(blk + 2 + c % 32 + 4 * k);                      \
         s = row_in ? float(*(device const half *)blk) : 0.0f;                                                                  \
     } while (0)
+#elif MX_FMT == 6
+// Four weights' low bits lie in one word of `ql` and their two high bits in one of `qh`, both at multiples of 2 bytes. `kq` is
+// the quarter of the half block, which says where in the bytes the bits are.
+#define MX_WV (MX_WB / 2)
+#define MX_WORD(p) as_type<uint>(ushort2(*(device const packed_ushort2 *)(p)))
+#define MX_WEIGHTS(k0)                                                                                                         \
+    do {                                                                                                                       \
+        int c = (k0) + 2 * lb;                                                                                                 \
+        device const uchar *blk = wp + (c / 256) * 210;                                                                        \
+        int n = c % 256 / 128;                                                                                                 \
+        kq = c % 128 / 32;                                                                                                     \
+        for (int k = 0; k < MX_WV; k++) {                                                                                      \
+            wv[k] = MX_WORD(blk + 64 * n + 32 * (kq % 2) + c % 32 + 4 * k);                                                    \
+            wh[k] = MX_WORD(blk + 128 + 32 * n + c % 32 + 4 * k);                                                              \
+        }                                                                                                                      \
+        s = row_in ? float(*(device const half *)(blk + 208)) * float(as_type<char>(blk[192 + 8 * n + c % 32 / 16 + 2 * kq])) : 0.0f; \
+    } while (0)
 #else
 #define MX_WV (MX_WB / 4)
 #define MX_WEIGHTS(k0)                                                                                                         \
@@ -287,6 +310,8 @@ kernel void gemm_mx(
 #endif
 #if MX_FMT == 8
     device const uchar *wp = w + ulong(row) * ulong(cols / 32 * 34);
+#elif MX_FMT == 6
+    device const uchar *wp = w + ulong(row) * ulong(cols / 256 * 210);
 #else
     device const uchar *wp = w + ulong(row) * ulong(cols / 2) + ulong(lb);
     device const ushort *scp = sc + ulong(row) * ulong(groups);
@@ -305,6 +330,10 @@ kernel void gemm_mx(
     float4 u[MX_NX];
 #if MX_FMT == 8
     char4 wv[MX_WV];
+    float s = 0.0f;
+#elif MX_FMT == 6
+    uint wv[MX_WV], wh[MX_WV];
+    int kq = 0;
     float s = 0.0f;
 #else
     uint wv[MX_WV];
@@ -332,6 +361,12 @@ kernel void gemm_mx(
 #if MX_FMT == 8
         MX_UNROLL
         for (int k = 0; k < MX_WV; k++) *(threadgroup half4 *)(wr + 4 * k) = half4(float4(wv[k]) * s);
+#elif MX_FMT == 6
+        MX_UNROLL
+        for (int k = 0; k < MX_WV; k++) {
+            uint q = ((wv[k] >> (4 * (kq / 2))) & 0x0F0F0F0Fu) | (((wh[k] >> (2 * kq)) & 0x03030303u) << 4);
+            *(threadgroup half4 *)(wr + 4 * k) = half4((float4(as_type<uchar4>(q)) - 32.0f) * s);
+        }
 #else
         // byte j holds column 2j in its low nibble and 2j + 1 in its high one: four bytes are eight columns in order
         for (int k = 0; k < MX_WV; k++) {

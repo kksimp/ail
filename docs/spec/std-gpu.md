@@ -947,7 +947,8 @@ stored from the fragments to `out` as `gemm_f_job_shape`; the tiles must fit 32 
 `gemm_f_pipeline(dev, bt, true, true)`'s (`gemm_f_pipeline(dev, bt, true, false)`'s with `xf` or `xh`). With `g.fmt` 8 (the
 word `q8`; 0, the default, is the MLX matrix) the pipeline multiplies a Q8_0 matrix in the file's blocks, and
 `quant.gemm_x_job_q8(p, g, w, x, bias, out, rows, cols, ntok, hasb, ostride, obase, offs)` is its job, with the arguments and
-results of `gemm_k_job`, within the same error. On Metal (unless
+results of `gemm_k_job`, within the same error. `g.fmt` 6 (the word `q6`) is the same for a Q6_K matrix, with
+`gemm_x_job_q8` as its job; `bn` times `bk` is then at most 2048, else it traps. On Metal (unless
 `AIL_GPU_GEMM_KERNEL=u4f`) a `Prefiller` whose weights' tile is half precision runs its MLX products of more than 16 tokens
 this way, the shape from `AIL_GPU_GEMM_MX` ("BM BN BK" then any of hmma, xf, sgl, db, nopf; `quant.gemm_x_knob()`, named
 by `GemmX.name()`; default 32 64 32, the M2's fastest; also wm1, wm4, xh), or per product from `AIL_GPU_MX_QKV`, `AIL_GPU_MX_O`,

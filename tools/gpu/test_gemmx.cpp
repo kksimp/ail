@@ -45,6 +45,8 @@ typedef V2<float> float2;
 typedef V2<half> half2;
 typedef V4<float> float4;
 typedef V4<half> half4;
+typedef V2<ushort> ushort2;
+typedef V2<ushort> packed_ushort2;
 typedef V4<uchar> uchar4;
 typedef V4<signed char> char4;
 typedef V4<signed char> packed_char4;
@@ -54,6 +56,7 @@ static float4 fma(float4 a, float4 b, float4 c) {
     return float4(std::fma(a.x, b.x, c.x), std::fma(a.y, b.y, c.y), std::fma(a.z, b.z, c.z), std::fma(a.w, b.w, c.w));
 }
 static float4 operator*(float4 a, float s) { return float4(a.x * s, a.y * s, a.z * s, a.w * s); }
+static float4 operator-(float4 a, float s) { return float4(a.x - s, a.y - s, a.z - s, a.w - s); }
 using std::fma;
 struct ulong2 {
     ulong x, y;
@@ -126,6 +129,14 @@ static int run(const Case &cs, std::mt19937 &rng, double &worst, const char *dum
         ushort d = half_bits(0.001f + 0.01f * std::fabs(un(rng)));
         memcpy(&w[at], &d, 2);
     }
+#elif MX_FMT == 6
+    // Q6_K blocks: 128 bytes of low nibbles, 64 of high bits, 16 i8 scales, a half scale
+    std::vector<uchar> w(size_t(wrows) * (cs.cols / 256) * 210);
+    for (auto &v : w) v = uchar(byte(rng));
+    for (size_t at = 0; at < w.size(); at += 210) {
+        ushort d = half_bits(0.0001f + 0.0002f * std::fabs(un(rng)));
+        memcpy(&w[at + 208], &d, 2);
+    }
 #else
     std::vector<uchar> w(size_t(wrows) * cs.cols / 2);
     for (auto &v : w) v = uchar(byte(rng));
@@ -187,6 +198,13 @@ static int run(const Case &cs, std::mt19937 &rng, double &worst, const char *dum
             ushort d;
             memcpy(&d, blk, 2);
             double wv = double(as_type<half>(d)) * double((signed char)blk[2 + k % 32]);
+#elif MX_FMT == 6
+            const uchar *blk = w.data() + (size_t(wr) * (cs.cols / 256) + k / 256) * 210;
+            ushort d;
+            memcpy(&d, blk + 208, 2);
+            int e = k % 256, h = e / 128, qk = e % 128 / 32, l = e % 32;
+            int lo = blk[64 * h + 32 * (qk % 2) + l] >> (qk < 2 ? 0 : 4) & 15, hi = blk[128 + 32 * h + l] >> (2 * qk) & 3;
+            double wv = double(as_type<half>(d)) * double((signed char)blk[192 + e / 16]) * double((lo | hi << 4) - 32);
 #else
             uchar by = w[size_t(wr) * cs.cols / 2 + k / 2];
             int q = k % 2 ? by >> 4 : by & 15;
@@ -243,11 +261,14 @@ int main() {
         {130, 256, 64, 5, 0, 200, 40, true},
         {33, 64, 64, 70, 1, 40, 3, true},
         {200, 128, 32, 130, 0, 200, 0, true},
+#if MX_FMT == 6
+        {70, 512, 256, 70, 0, 75, 2, false},
+#endif
     };
     double worst = 0.0;
     int bad = 0;
     for (const Case &cs : cases) {
-        if (cs.cols % MX_BK) continue;
+        if (cs.cols % (MX_FMT == 6 ? 256 : MX_BK)) continue;
         bad += run(cs, rng, worst);
     }
     printf("gemm_mx BM %d BN %d BK %d hmma %d xf %d sgl %d db %d pf %d xh %d wm %d glu %d oh %d res %d order %d fmt %d: worst %.3e, %d bad\n",
