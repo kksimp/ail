@@ -561,7 +561,13 @@ the lamp's side (`lamp_shift`) and nearer the lamp by `lamp_bias`, against
 stripes of its own shadow. With lamps' shadows the sun's map has the other
 three quarters: `shadow_steps` (std.gfx3d.43) is at most 3, and one step is a
 quarter of the map. The CPU and GPU renderers agree as for the sun's shadows.
-*(ADR 1725)*
+A renderer may keep the lamps' quarter from the frame before instead of drawing
+it again, which gives the same picture: Metal does while `Scene.place` placed
+no item anew (`Places.moved` is 0), no mesh or texture was replaced, the same
+lamps cast in the same order, nothing that casts bends, and every item drawn
+casts, is see-through and has holes as before (`Scene.plan_kept` with
+`lamps_held` then leaves `Plan.lamps` empty); `AIL_3D_LAMP_KEEP=0` draws it
+every frame. *(ADR 1725)*
 
 **std.gfx3d.59** — `PointLight.halo`, 0 by default, makes the air around a lamp
 glow, for each of the first `MAX_POINT_LIGHTS` lamps and a camera with an eye.

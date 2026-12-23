@@ -1583,6 +1583,7 @@ pub fn Scene.plan_kept(
     joints List[int],
     casters List[int],
     ordered List[PointLight]? = none,
+    lamps_held bool = false,
 ) Plan
     count := self.items.len()
     if held.known.len() != count or held.turned.len() != count * TURNED_BYTES / 8
@@ -1614,8 +1615,11 @@ pub fn Scene.plan_kept(
         for batch in self.batches(casters, joints: joints)
             map.push(self.run_kept(batch, joints, mut records, mut bones, mut starts, mut held))
         # Each lamp that casts shadows draws what is within its reach
-        # (std.gfx3d.58), as `plan` does; `ordered` is `lamps_in_order`.
-        if self.lamp_shadows() > 0
+        # (std.gfx3d.58), as `plan` does; `ordered` is `lamps_in_order`. With
+        # `lamps_held` the renderer still has their squares from a frame in
+        # which the same things stood around the same lamps, and `lamps` stays
+        # empty.
+        if self.lamp_shadows() > 0 and not lamps_held
             points := ordered else self.lamps_in_order()
             for slot in 0..self.lamp_shadows()
                 lamp := points[slot]
@@ -2173,6 +2177,8 @@ pub struct Places
     pub turned List[int] = []
     pub known List[int] = []
     pub shone List[float] = []
+    ## How many items the last `Scene.place` placed anew: 0 when nothing moved.
+    pub moved int = 0
 
 ## The numbers `Places.at` holds for one item.
 pub PLACE_FLOATS := 21
@@ -2252,6 +2258,7 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
         out.stale.reserve(count)
         for _ in 0..count
             out.stale.push(true)
+    out.moved = 0
     mut next := 0
     for item in self.items
         k := next * PLACE_FLOATS
@@ -2275,6 +2282,7 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
             and out.from[f + 9] == item.roll
             continue
         out.stale[next - 1] = true
+        out.moved += 1
         if next <= out.known.len()
             out.known[next - 1] = 0
         out.from[f] = if moving then -1.0e30 else item.mesh.to_float()

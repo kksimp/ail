@@ -481,6 +481,12 @@ SHADERS := """
         float2 q = float2((vid << 1) & 2, vid & 2);
         return float4(q * 2.0 - 1.0, 0.0, 1.0);
     }
+    // The same triangle at the farthest depth: it empties a square of the
+    // shadow map whose other squares are kept (std.gfx3d.58).
+    vertex float4 wipe_v(uint vid [[vertex_id]]) \{
+        float2 q = float2((vid << 1) & 2, vid & 2);
+        return float4(q * 2.0 - 1.0, 1.0, 1.0);
+    }
     fragment float4 back_f(constant float4& color [[buffer(0)]]) \{
         return color;
     }
@@ -932,6 +938,13 @@ pub struct Metal
     ## The second set of the buffers the program writes each frame (instance
     ## records, joints, particles): a frame takes the set the frame under way
     ## does not read, so it can be recorded while that one is drawn.
+    ## What the lamps' squares of the shadow map were drawn from, when they can
+    ## be kept (`lamp_state`), else empty; the pipeline and depth state that
+    ## empty the sun's squares beside them; and `AIL_3D_LAMP_KEEP=0`.
+    lamp_key List[float] = []
+    wipe_pso int = 0
+    wipe_depth int = 0
+    keeps_lamps bool = true
     spare_instances int = 0
     spare_instance_bytes int = 0
     spare_bones int = 0
@@ -1169,9 +1182,17 @@ fn Metal.hold_sparks(mut self, records List[u8]) ! MetalError
     copy_bytes(msg0(self.flakes, "contents"), records)
 
 ## The pipeline that writes only depth, of one sample, for the shadow map.
-fn depth_pipeline(device int, library int, cut bool, bends bool = false) int ! MetalError
+fn depth_pipeline(
+    device int,
+    library int,
+    cut bool,
+    bends bool = false,
+    wipe bool = false,
+) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
     mut shader := if bends then "map_bent_v" else "map_v"
+    if wipe
+        shader = "wipe_v"
     if cut
         shader = if bends then "map_cut_bent_v" else "map_cut_v"
         ff := msg1(library, "newFunctionWithName:", ns_string("map_cut_f"))
@@ -1277,6 +1298,7 @@ pub fn open() Metal ! MetalError
         hot: hot(),
         places: gfx3d.Places(),
         clocks: (env.get("AIL_3D_CLOCKS") else "") != "",
+        keeps_lamps: (env.get("AIL_3D_LAMP_KEEP") else "") != "0",
         tiles: tile_memory(device),
         enlarges: metalfx(device),
     )
@@ -1658,6 +1680,7 @@ fn Metal.load(mut self, meshes List[gfx3d.Mesh])
 ## not yet uploaded is left for the next frame.
 pub fn Metal.replace(mut self, handle int, mesh gfx3d.Mesh)
     self.land()
+    self.lamp_key = []
     if handle < 0 or handle >= self.loaded.len()
         return
     old := self.loaded[handle]
@@ -1830,6 +1853,7 @@ fn Metal.load_textures(mut self, textures List[gfx3d.Texture]) ! MetalError
 ## yet uploaded is left for the next frame.
 pub fn Metal.replace_texture(mut self, handle int, tex gfx3d.Texture)
     self.land()
+    self.lamp_key = []
     at := handle + 1
     if at <= 0 or at >= self.textures.len()
         return
@@ -2100,7 +2124,16 @@ fn Metal.encode_map(
     squares List[gfx3d.ShadowStep],
     slots List[float],
     plan gfx3d.Plan,
+    lamps_held bool = false,
 ) ! MetalError
+    if lamps_held and self.wipe_pso == 0
+        self.wipe_pso = depth_pipeline(self.device, self.library, false, wipe: true)?
+        wipe_desc := msg0(class_of("MTLDepthStencilDescriptor"), "new")
+        # MTLCompareFunctionAlways is 7.
+        msg1(wipe_desc, "setDepthCompareFunction:", 7)
+        msg1(wipe_desc, "setDepthWriteEnabled:", 1)
+        self.wipe_depth = msg1(self.device, "newDepthStencilStateWithDescriptor:", wipe_desc)
+        msg0(wipe_desc, "release")
     if self.map == 0
         self.map_pso = depth_pipeline(self.device, self.library, false)?
         self.map_cut_pso = depth_pipeline(self.device, self.library, true)?
@@ -2121,8 +2154,10 @@ fn Metal.encode_map(
     pass_desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
     zs := msg0(pass_desc, "depthAttachment")
     msg1(zs, "setTexture:", self.map)
-    # Clear (2) to the default 1, and keep the result (store is 1).
-    msg1(zs, "setLoadAction:", 2)
+    # Clear (2) to the default 1, and keep the result (store is 1). With the
+    # lamps' squares held the map is loaded (1), and each of the sun's squares
+    # is emptied before it is drawn.
+    msg1(zs, "setLoadAction:", if lamps_held then 1 else 2)
     msg1(zs, "setStoreAction:", 1)
     enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
     msg1(enc, "setRenderPipelineState:", self.map_pso)
@@ -2147,6 +2182,18 @@ fn Metal.encode_map(
             for i in 0..48
                 port.offset(i).write(edges[i])
             msg1(enc, "setViewport:", address(port))
+            if lamps_held
+                inner.offset(0).write(part.x)
+                inner.offset(1).write(part.y)
+                inner.offset(2).write(part.side)
+                inner.offset(3).write(part.side)
+                msg1(enc, "setScissorRect:", address(mem.cast(inner, 0.to_u8())))
+                msg1(enc, "setRenderPipelineState:", self.wipe_pso)
+                msg1(enc, "setDepthStencilState:", self.wipe_depth)
+                # MTLPrimitiveTypeTriangle is 3.
+                msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
+                msg1(enc, "setDepthStencilState:", self.depth)
+                current = 0
             inner.offset(0).write(part.x + part.inset)
             inner.offset(1).write(part.y + part.inset)
             inner.offset(2).write(part.side - 2 * part.inset)
@@ -2666,6 +2713,15 @@ fn Metal.run(
             seen.push(n)
     casters := scene.casters(drawable, boxes, bent, placed: self.places, spans: spans)
     self.lamps_now = scene.lamps_in_order()
+    # The lamps' squares of the shadow map are kept while nothing has moved
+    # and the same lamps cast the same things (std.gfx3d.58).
+    mut lamp_key := List[float]()
+    if shadows and scene.lamp_shadows() > 0 and self.keeps_lamps
+        lamp_key = lamp_state(scene, drawable, self.lamps_now, self.loaded.len())
+    lamps_held := lamp_key.len() > 0 and self.places.moved == 0 and self.map != 0 and same_floats(
+        lamp_key,
+        self.lamp_key,
+    )
     plan := scene.plan_kept(
         mut self.places,
         drawable,
@@ -2673,7 +2729,16 @@ fn Metal.run(
         [mesh.joints for mesh in self.loaded],
         casters,
         ordered: self.lamps_now,
+        lamps_held: lamps_held,
     )
+    if not lamps_held
+        # What bends has other shadows every frame.
+        for runs in plan.lamps
+            for run in runs
+                if run.bends
+                    lamp_key = []
+    if not shadows
+        lamp_key = []
     c2 := time.mono_ns()
     self.hold_records(plan.records)?
     self.hold_bones(plan.joints)?
@@ -2692,7 +2757,8 @@ fn Metal.run(
     mut first_command := command
     if shadows
         first_command = msg0(self.queue, "commandBuffer")
-        self.encode_map(first_command, scene, squares, slots, plan)?
+        self.encode_map(first_command, scene, squares, slots, plan, lamps_held: lamps_held)?
+        self.lamp_key = lamp_key
         msg0(first_command, "commit")
     c4 := time.mono_ns()
     mut enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
@@ -2894,6 +2960,45 @@ fn Metal.run(
             mut timed := found
             timed.copy_ms = (time.mono_ns() - copying).to_float() / 1000000.0
             self.timings = timed
+
+## What the lamps' squares of the shadow map depend on besides where the
+## items stand (`Places.moved` says that): how many meshes there are, the lamps
+## that cast and their order, and for every item drawn whether it casts, is
+## see-through, and its holes. Two sums, so that two different scenes hardly
+## ever give the same numbers.
+fn lamp_state(
+    scene gfx3d.Scene,
+    drawable List[int],
+    lamps List[gfx3d.PointLight],
+    meshes int,
+) List[float]
+    mut a := drawable.len()
+    mut b := meshes
+    for n in drawable
+        mut v := n * 8
+        if scene.items[n].casts
+            v += 1
+        if scene.items[n].alpha < 1.0
+            v += 2
+        if scene.items[n].cutoff > 0.0
+            v += 4
+                + ((scene.items[n].texture else -1) + 2) * 64
+                + (scene.items[n].cutoff * 4096.0).to_int() % 4096 * 8192
+        a = (a * 1000003 + v) % 1000000007
+        b = (b * 999983 + v) % 998244353
+    mut out := [a.to_float(), b.to_float(), scene.lamp_shadows().to_float()]
+    for slot in 0..scene.lamp_shadows().min(lamps.len())
+        for v in [lamps[slot].at.x, lamps[slot].at.y, lamps[slot].at.z, lamps[slot].reach]
+            out.push(v)
+    out
+
+fn same_floats(a List[float], b List[float]) bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if a[i] != b[i]
+            return false
+    true
 
 ## Takes the other set of the buffers the program writes each frame.
 fn Metal.turn_buffers(mut self)
