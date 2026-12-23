@@ -68,6 +68,12 @@ PW_WTAGS := 448
 ## readiness set reports into (`park_out`), made once.
 PW_SPARE := 472
 PW_OUT := 480
+## `PARK_HINTS` tasks of the time list, each the last one put into its middle for some
+## timeout (`park_insert`), 0 none.
+PW_HINTS := 488
+PARK_HINTS := 3
+## A hint this close before a new task's time, in nanoseconds, was left by the same timeout.
+PARK_HINT_NEAR := 1000000000
 PW_SZ := 512
 ## After the workers' parts (`PW_SZ * MAXW`): how many workers wait in their readiness set.
 PK_IDLE := 32768
@@ -659,7 +665,10 @@ fn park_out(w int) int
     made
 
 ## Add a parked task to its worker's time list, which is in order of waking. Most waits end
-## after the ones before them, so the end is tried first.
+## after the ones before them, so the end is tried first. A wait with a shorter timeout than
+## others belongs in the middle, right after the last one with the same timeout: the look
+## starts from the hint nearest before it, not from the first task, which a server with
+## thousands of long waits would pass one by one for every short one.
 fn park_insert(w int, buf int)
     due := load64(buf + PB_DUE)
     tail := load64(w + PW_TAIL)
@@ -672,7 +681,8 @@ fn park_insert(w int, buf int)
         store_wb_put(buf + PB_PREV, tail)
         store_wb_put(w + PW_TAIL, buf)
         return
-    mut at := load64(w + PW_HEAD)
+    at0 := park_hint(w, due, buf)
+    mut at := if at0 != 0 then at0 else load64(w + PW_HEAD)
     while load64(at + PB_DUE) <= due
         at = load64(at + PB_NEXT)
     prev := load64(at + PB_PREV)
@@ -684,10 +694,37 @@ fn park_insert(w int, buf int)
     else
         store_wb_put(prev + PB_NEXT, buf)
 
+## The hint of worker part `w` with the latest time up to `due`, or 0; `buf`, which is about
+## to be put in the list there, becomes a hint. It takes the place of the one found when that
+## is near, else a free place, else that of the earliest, which the first task is nearest to.
+fn park_hint(w int, due int, buf int) int
+    mut best := 0
+    mut best_due := 0
+    mut best_at := 0
+    mut early_at := w + PW_HINTS
+    mut early_due := 0
+    for i in 0..PARK_HINTS
+        slot := w + PW_HINTS + 8 * i
+        h := load64(slot)
+        d := if h == 0 then 0 else load64(h + PB_DUE)
+        if h != 0 and d <= due and d >= best_due
+            best = h
+            best_due = d
+            best_at = slot
+        if i == 0 or d < early_due
+            early_at = slot
+            early_due = d
+    near := best != 0 and due - best_due < PARK_HINT_NEAR
+    store_wb_put(if near then best_at else early_at, buf)
+    best
+
 ## Take `buf` off its worker's time list.
 fn park_unlink(w int, buf int)
     next := load64(buf + PB_NEXT)
     prev := load64(buf + PB_PREV)
+    for i in 0..PARK_HINTS
+        if load64(w + PW_HINTS + 8 * i) == buf
+            store_wb_put(w + PW_HINTS + 8 * i, prev)
     if prev == 0
         store_wb_put(w + PW_HEAD, next)
     else
