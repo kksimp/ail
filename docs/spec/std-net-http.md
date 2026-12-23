@@ -111,8 +111,8 @@ for a file the response it sees has an empty body, and for a `404` or
 `405` the `Req` has no `params`. A later call replaces the hook. Routes
 added after `run` starts are not seen by it (the router is a value).
 A handler's trap does not end the server, in `r.run` or in `http.run`: the
-request is answered `500` (body `internal server error`), the trap is logged
-with `log.err`, another worker takes the trapped one's place, and once the
+request is answered `500` (body `internal server error`), the trap is written
+to standard error, another worker takes the trapped one's place, and once the
 server has closed `run` fails with the first trap.
 *(ADR 1217)*
 
