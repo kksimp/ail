@@ -1160,11 +1160,12 @@ fn std_file(std str, imp str) str
 ## each as a source of its module.
 fn derive_builtin(srcs List[mir.Source]) List[mir.Source]
     mut have := Set[str]()
+    # Two modules may derive for a type of one name (#3009).
     for s in srcs
-        have.add(s.path)
+        have.add("{s.module}|{s.path}")
     mut out := List[mir.Source]()
     for e in derive.expand([s.module for s in srcs], documented(srcs))
-        if have.contains("gen:impl:{e.label}")
+        if have.contains("{e.module}|gen:impl:{e.label}")
             continue
         if e.problem != ""
             io.eprint("{srcs[e.file].path}:{e.pos.line}:{e.pos.col}: error[ct.derive.4]: {derive_failure(e.label)}: {e.problem}")
@@ -1184,11 +1185,12 @@ fn derive_builtin(srcs List[mir.Source]) List[mir.Source]
 ## and run; each generator's text comes back on its standard output.
 fn derive_user(srcs List[mir.Source], rt ast.Program?, std str) List[mir.Source]
     mut have := Set[str]()
+    # Two modules may derive for a type of one name (#3009).
     for s in srcs
-        have.add(s.path)
+        have.add("{s.module}|{s.path}")
     mut jobs := List[derive.Job]()
     for j in derive.user_jobs([s.module for s in srcs], documented(srcs))
-        if not have.contains("gen:impl:{j.label}")
+        if not have.contains("{j.module}|gen:impl:{j.label}")
             jobs.push(j)
     if jobs.len() == 0
         return []
