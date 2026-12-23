@@ -437,6 +437,11 @@ fn memory_type(physical int, allowed int, want int) int ! VulkanError
     release(props)
     return VulkanError(why: "std.gfx3d.10: the device has no memory of the kind needed")
 
+fn has_memory(physical int, allowed int, want int) bool
+    _ := memory_type(physical, allowed, want) else
+        return false
+    true
+
 fn allocate(device int, physical int, requirements int, want int) int ! VulkanError
     kind := memory_type(physical, read_u32(requirements, 16), want)?
     # VkMemoryAllocateInfo.
@@ -449,8 +454,10 @@ fn allocate(device int, physical int, requirements int, want int) int ! VulkanEr
     release(a)
     take(cell)
 
-## A host-visible, coherent buffer of `size` bytes for `usage`, mapped.
-fn block(device int, physical int, size int, usage int) Block ! VulkanError
+## A host-visible, coherent buffer of `size` bytes for `usage`, mapped. One the
+## CPU reads back asks for cached memory: without it a graphics card's memory is
+## write-combined, and reading a frame out of it takes hundreds of milliseconds.
+fn block(device int, physical int, size int, usage int, read bool = false) Block ! VulkanError
     # VkBufferCreateInfo.
     a := info(12, 56)
     i64_at(a, 24, size)
@@ -463,8 +470,11 @@ fn block(device int, physical int, size int, usage int) Block ! VulkanError
     requirements := rec(24)
     unsafe
         vkGetBufferMemoryRequirements(device, buffer, requirements)
-    # HOST_VISIBLE | HOST_COHERENT.
-    memory := allocate(device, physical, requirements, 6)?
+    # HOST_VISIBLE 2 | HOST_COHERENT 4, and HOST_CACHED 8 to read.
+    mut want := 6
+    if read and has_memory(physical, read_u32(requirements, 16), 14)
+        want = 14
+    memory := allocate(device, physical, requirements, want)?
     release(requirements)
     mapped := rec(8)
     unsafe
@@ -1003,7 +1013,7 @@ fn Vulkan.sized(mut self, w int, h int) Target ! VulkanError
     release(a)
     release(views)
     # TRANSFER_DST is 2.
-    readback := block(self.device, self.physical, w * h * 4, 2)?
+    readback := block(self.device, self.physical, w * h * 4, 2, read: true)?
     t := Target(
         images: [c, r, d],
         views: [cv, rv, dv],
@@ -1680,8 +1690,13 @@ pub fn Vulkan.draw(
         check(vkEndCommandBuffer(cb), "vkEndCommandBuffer")?
     self.submit()?
     unsafe
+        # Eight bytes at a time; a frame's size is a multiple of four.
         src := ptr_at(target.readback.map)
-        for i in 0..w * h * 4
+        from := mem.cast(src, 0.to_u64())
+        to := mem.cast(dst, 0.to_u64())
+        for i in 0..w * h / 2
+            to.offset(i).write(from.offset(i).read())
+        for i in (w * h / 2) * 8..w * h * 4
             dst.offset(i).write(src.offset(i).read())
     release(region)
     release(barrier)
