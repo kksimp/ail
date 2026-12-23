@@ -192,6 +192,7 @@ fn main() ! render.RenderError
     mut walls := List[float]()
     mut cpus := List[float]()
     mut gpus := List[float]()
+    mut copies := List[float]()
     mut draws := 0
     mut triangles := 0
     mut first := 0.0
@@ -233,11 +234,17 @@ fn main() ! render.RenderError
             if times := r.timings()
                 cpus.push(times.cpu_ms)
                 gpus.push(times.gpu_ms else 0.0)
+                copies.push(times.copy_ms else 0.0)
                 draws += times.draws
                 triangles += times.triangles
         print("first frame (hands over every mesh and picture): {first:.1} ms")
         print("frame on the clock: middle {middle(walls, 0.5):.2} ms, 95th in 100 {middle(walls, 0.95):.2}, worst {middle(walls, 1.0):.2}")
         print("renderer: cpu {mean(cpus):.2} ms, gpu {mean(gpus):.2} ms, {draws / frames} draws, {triangles / frames} triangles a frame")
+        # What the frame takes that the renderer does not count: the wait for
+        # the GPU beyond its own time, and the renderer's work before it starts
+        # its clock (a copy of the scene for levels of detail is there).
+        rest := mean(walls) - mean(cpus) - mean(gpus) - mean(copies)
+        print("of a mean frame of {mean(walls):.2} ms: copying the picture out {mean(copies):.2} ms, outside the renderer's clocks {rest:.2} ms")
         now := gc.stats()
         runs := (now.get("collections") else 0) - (held.get("collections") else 0)
         paused := ((now.get("pause_us") else 0) - (held.get("pause_us") else 0)).to_float() / 1000.0
