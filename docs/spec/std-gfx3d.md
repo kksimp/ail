@@ -473,16 +473,19 @@ replaced or removed, another `render`, a resize, `close`). `renderer.timings()`
 there is the last frame the GPU finished, one behind, and `none` after the first
 `show`. `render`, `render_to` and copied frames still wait for their own
 frame. On macOS a view's surface must not be shown before its frame is drawn,
-so with `AIL_3D_FRAMES=ahead` a frame is given to the GPU by one `show` and
-shown at the host's next answer, one refresh later, when `tick` has waited for
-it; the first frame, and any frame while no surface is on screen, is waited
-for as before. With `AIL_3D_FRAMES=ahead2` (an experiment) the next `show` does
-not wait first: it records its frame while the GPU draws the one before, into a
-second set of the buffers the program writes, hands it over, and only then
-names the frame before; a frame is then shown two answers after its `show`
-began, and a program whose own work and whose GPU work each fit a refresh keeps
-the refresh rate where their sum does not. Without the variable macOS waits for
-each frame: the default changes once this has run on a Mac. *(ADR 1692)*
+so a frame is given to the GPU by one `show` and shown at the host's next
+answer, one refresh later, when `tick` has waited for it; the first frame, and
+any frame while no surface is on screen, is waited for as before. That is one
+refresh more between a `show` and its picture where the program's work and the
+GPU's would have fitted one refresh together, and twice the frame rate where
+they would not. `Viewport.set_ahead(false)`, or `AIL_3D_FRAMES=wait` in the
+environment, makes every `show` wait for its frame instead. With
+`AIL_3D_FRAMES=ahead2` (an experiment) the next `show` does not wait first: it
+records its frame while the GPU draws the one before, into a second set of the
+buffers the program writes, hands it over, and only then names the frame
+before; a frame is then shown two answers after its `show` began, and a program
+whose own work and whose GPU work each fit a refresh keeps the refresh rate
+where their sum does not. *(ADR 1692)*
 
 **std.gfx3d.35** — `view.resize(w, h)` makes the view `w` by `h` points from the
 next `show`. That `show` first lets go of everything made for the old size (the
