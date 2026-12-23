@@ -1,8 +1,8 @@
 ## Runtime: part of the AIL native runtime; linked into user executables
 ## under the Runtime Exception (see LICENSE).
 ##
-## `rows_q8_0_s` and `rows_q4_0_s` (type.bytes.98) for 16 lanes on x86-64 CPUs with AVX-512 and AVX512-VNNI (`zmm_on`,
-## rows_q4kz.ail): `rt.vec_rq80fz` and `rt.vec_rq84fz` (compiler/x64/kernels_rq8kz.ail) take eight rows at a time in 512-bit
+## `rows_q8_0_s`, `rows_q4_0_s`, `rows_mxfp4_s` and `rows_iq4_nl_s` (type.bytes.98) for 16 lanes on x86-64 CPUs with AVX-512 and AVX512-VNNI (`zmm_on`,
+## rows_q4kz.ail): `rt.vec_rq80fz`, `rt.vec_rq84fz`, `rt.vec_rqmxfz` and `rt.vec_rq8nfz` (compiler/x64/kernels_rq8kz.ail) take eight rows at a time in 512-bit
 ## registers, with `rt.vec_rq80f`'s sums, fold and bits. `rows_q8f` gives them the rows that come in eights and the 256-bit
 ## kernels the rest.
 
@@ -17,9 +17,15 @@ fn vec_rq80fz(blk int)
 fn vec_rq84fz(blk int)
     rq8x_def_s(0, blk)
 
-## Whether `rows_q8f` gives rows in eights to them: `kind` 64 (Q4_0) or 65 (Q8_0), 16 lanes, no scales beside the blocks.
+fn vec_rqmxfz(blk int)
+    rq8x_def_s(8, blk)
+
+fn vec_rq8nfz(blk int)
+    rq8x_def_s(9, blk)
+
+## Whether `rows_q8f` gives rows in eights to them: `kind` 64 (Q4_0), 65 (Q8_0), 72 (MXFP4) or 73 (IQ4_NL), 16 lanes, no scales beside the blocks.
 fn rq8kz_ok(kind int, tw int, sc int) bool
-    (kind == 64 or kind == 65) and tw == 16 and sc == 0 and zmm_on()
+    (kind == 64 or kind == 65 or kind == 72 or kind == 73) and tw == 16 and sc == 0 and zmm_on()
 
 ## The same with Intel AMX (compiler/x64/kernels_rq8kt.ail), the rows a multiple of 16.
 fn vec_rq80ft(blk int)
@@ -27,6 +33,36 @@ fn vec_rq80ft(blk int)
 
 fn vec_rq84ft(blk int)
     rq8x_def_s(0, blk)
+
+fn vec_rqmxft(blk int)
+    rq8x_def_s(8, blk)
+
+fn vec_rq8nft(blk int)
+    rq8x_def_s(9, blk)
+
+## The 512-bit kernel of `kind`, or with `t` the AMX one.
+fn rq8k_run(kind int, blk int, t bool)
+    match kind
+        64 =>
+            if t
+                vec_rq84ft(blk)
+            else
+                vec_rq84fz(blk)
+        72 =>
+            if t
+                vec_rqmxft(blk)
+            else
+                vec_rqmxfz(blk)
+        73 =>
+            if t
+                vec_rq8nft(blk)
+            else
+                vec_rq8nfz(blk)
+        _ =>
+            if t
+                vec_rq80ft(blk)
+            else
+                vec_rq80fz(blk)
 
 ## Whether the AMX kernels run: Linux on x86-64, `zmm_on`, a CPU with AMX-INT8, the system's leave to use the
 ## tiles (asked for once, for every thread) and not `AIL_AMX=0`. Bits 18 and 19 of `DOTPROD_OK` keep the answer: 0 not asked yet, 1
@@ -62,19 +98,13 @@ fn rq8kz_call(kind int, blk int, rows int, scr int)
     if left >= 16 and amx_on()
         n := left / 16 * 16
         store64(blk + 16, n)
-        if kind == 64
-            vec_rq84ft(blk)
-        else
-            vec_rq80ft(blk)
+        rq8k_run(kind, blk, true)
         rq8kz_step(blk, n)
         left -= n
     if left >= 8
         n := left / 8 * 8
         store64(blk + 16, n)
-        if kind == 64
-            vec_rq84fz(blk)
-        else
-            vec_rq80fz(blk)
+        rq8k_run(kind, blk, false)
         rq8kz_step(blk, n)
         left -= n
     store64(blk + 80, keep)

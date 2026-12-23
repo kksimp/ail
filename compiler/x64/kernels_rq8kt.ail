@@ -1,13 +1,13 @@
-## `rt.vec_rq80ft(blk)` (Q8_0) and `rt.vec_rq84ft` (Q4_0) on x86-64 with Intel AMX (AMX-INT8, `rt.amx_ok`; type.bytes.98):
+## `rt.vec_rq80ft(blk)` (Q8_0), `rt.vec_rq84ft` (Q4_0), `rt.vec_rqmxft` (MXFP4) and `rt.vec_rq8nft` (IQ4_NL) on x86-64 with Intel AMX (AMX-INT8, `rt.amx_ok`; type.bytes.98):
 ## `rt.vec_rq80f`'s sums, fold and bits for 16 tokens, sixteen rows at a time (definition `rq8x_def_s` in
 ## compiler/rt/native/rows_q8f.ail, the words of `blk` in compiler/rt/native/rows_q8fz.ail).
 ##
 ## One `tdpbssd` makes the sums of a block of 32 columns for 16 rows and 16 tokens, signed bytes by signed bytes, so they need no
-## start: tmm1 is 16 rows of 32 weights (Q8_0's as they lie in the file, a row's bytes apart; Q4_0's from the scratch), tmm2 the
+## start: tmm1 is 16 rows of 32 weights (Q8_0's as they lie in the file, a row's bytes apart; the others' from the scratch), tmm2 the
 ## block's activations as `block_i8` has them (eight column groups of 16 tokens) and tmm0 the sums, which go through the scratch
 ## to the fold, `acc = fma(d, fma(sx, v, cx), acc)` in singles, `acc` in zmm16 up.
 ##
-## The blocks go in tiles of `ZT_TILE`, and sixteen rows take a tile in passes: Q4_0's weights to the scratch, then every sum, then
+## The blocks go in tiles of `ZT_TILE`, and sixteen rows take a tile in passes: the weights to the scratch (not Q8_0's), then every sum, then
 ## every fold. A tile store can't be read before it retires, and a tile load can't take bytes still in the store buffer, so a
 ## block at a time the three wait for each other (twice the time).
 ##
@@ -17,10 +17,11 @@
 use codegen
 
 ## The scratch: `sx` of the tile at 8, its blocks at 24, the rows at 32, the first row's place at 40, the blocks left at 48, the
-## tiles' shapes at 64, the rows' `d` as singles at `ZT_D`, Q4_0's bytes 15, shifts and bytes 8 (32 each) at `ZT_C`, `acc` at `ZT_ACC + 64 r`, the sums of a tile at
-## `ZT_V` (1024 bytes a block), Q4_0's weights at `ZT_W` and the tile's activations at `ZT_X` (512 a block each).
+## tiles' shapes at 64, the rows' `d` as singles at `ZT_D`, the bytes 15, the shifts of the nibbles' halves and Q4_0's bytes 8 or the nibbles' values (32 each) at `ZT_C`, `rq8k_scales`'s doublewords at `ZT_MX`, `acc` at `ZT_ACC + 64 r`, the sums of a tile at
+## `ZT_V` (1024 bytes a block), the weights at `ZT_W` and the tile's activations at `ZT_X` (512 a block each).
 ZT_C := 128
 ZT_D := 224
+ZT_MX := 288
 ZT_ACC := 320
 ZT_V := 2368
 ZT_W := 10560
@@ -28,14 +29,20 @@ ZT_X := 14656
 ZT_TILE := 8
 
 fn is_rq8kt_kernel(name str) bool
-    name == "rt.vec_rq80ft" or name == "rt.vec_rq84ft" or name == "rt.amx_ok"
+    name == "rt.vec_rq80ft"
+        or name == "rt.vec_rq84ft"
+        or name == "rt.vec_rqmxft"
+        or name == "rt.vec_rq8nft"
+        or name == "rt.amx_ok"
 
 fn gen_rq8kt_kernel(mut a Asm, name str)
     if name == "rt.amx_ok"
         amx_ok_kernel(mut a)
         return
-    q4 := name == "rt.vec_rq84ft"
-    sbb := if q4 then 18 else 34
+    kind := rq8k_kind(name)
+    # Whether the weights are nibbles, made bytes in the scratch.
+    nib := kind != 1
+    sbb := rq8k_block(kind)
     saved := [RBX, RBP, F12, F13, F14, F15]
     for r in saved
         a.push(r)
@@ -65,7 +72,8 @@ fn gen_rq8kt_kernel(mut a Asm, name str)
     a.push(RDI)
     a.mov_rm(RDI, at(RDI, 40))
     a.alu_rr("sub", RDI, RAX)
-    if q4
+    rq8k_mxc(mut a, ZT_MX)
+    if nib
         for e in [
             (0, 1085102592571150095, 1085102592571150095),
             (32, 0, 17179869188),
@@ -75,6 +83,10 @@ fn gen_rq8kt_kernel(mut a Asm, name str)
                 a.mov_ri(RAX, if i < 2 then e.1 else e.2)
                 a.mov_mr(at(RBX, ZT_C + e.0 + 8 * i), RAX)
         a.vmovdqu_rm(1, 3, at(RBX, ZT_C))
+        if kind != 0
+            for i in 0..4
+                a.mov_ri(RAX, rq8k_table(kind, false, i % 2))
+                a.mov_mr(at(RBX, ZT_C + 64 + 8 * i), RAX)
         a.vmovdqu_rm(1, 2, at(RBX, ZT_C + 64))
     a.zpxord(0, 0, 0)
     a.lea(R11, at(RBX, ZT_ACC))
@@ -112,12 +124,12 @@ fn gen_rq8kt_kernel(mut a Asm, name str)
     for r in 0..16
         a.zload(16 + r, at(R11, 64 * r))
     a.mov_mr(at(RBX, 40), R10)
-    if q4
+    if nib
         rq8kt_places(mut a)
         a.lea(RSI, at(RBX, ZT_W))
         weights := a.label()
         a.bind(weights)
-        rq8kt_weights(mut a)
+        rq8kt_weights(mut a, kind)
         a.alu_ri("add", RSI, 512)
         rq8kt_next(mut a, sbb, weights)
         a.mov_rm(R10, at(RBX, 40))
@@ -128,7 +140,7 @@ fn gen_rq8kt_kernel(mut a Asm, name str)
     a.mov_rm(RCX, at(RBX, 24))
     a.bind(top)
     a.tilezero(0)
-    if q4
+    if nib
         a.tileloadd(1, at_index(RAX, R9, 1, 0))
         a.alu_ri("add", RAX, 512)
     else
@@ -147,7 +159,7 @@ fn gen_rq8kt_kernel(mut a Asm, name str)
     a.mov_rm(RDX, at(RBX, 8))
     fold := a.label()
     a.bind(fold)
-    rq8kt_fold(mut a)
+    rq8kt_fold(mut a, kind)
     a.alu_ri("add", RSI, 1024)
     a.alu_ri("add", RDX, 64)
     rq8kt_next(mut a, sbb, fold)
@@ -210,24 +222,27 @@ fn rq8kt_next(mut a Asm, sbb int, top int)
     a.alu_ri("sub", RCX, 1)
     a.jcc(CC_NE, top)
 
-## Q4_0's block of sixteen rows as signed bytes at rsi, 32 a row.
-fn rq8kt_weights(mut a Asm)
+## The block of sixteen rows of nibbles as signed bytes at rsi, 32 a row.
+fn rq8kt_weights(mut a Asm, kind int)
     a.vmovdqu_rm(1, 5, at(RBX, ZT_C + 32))
     for r in 0..16
-        a.vbroadcasti128_rm(0, rq8kt_row(r, 2))
+        a.vbroadcasti128_rm(0, rq8kt_row(r, rq8k_block(kind) - 16))
         a.vpsrlvd256(0, 0, 5)
         a.vint_rr(1, 1, 219, 0, 0, 3)
-        a.vint_rr(1, 1, 248, 0, 0, 2)
+        if kind == 0
+            a.vint_rr(1, 1, 248, 0, 0, 2)
+        else
+            a.vint_rr(1, 2, 0, 0, 2, 0)
         a.vmovdqu_mr(1, at(RSI, 32 * r), 0)
 
 ## The fold of a block of sixteen rows, its sums at rsi and `sx` at rdx; the rows' next tile comes into the cache.
-fn rq8kt_fold(mut a Asm)
+fn rq8kt_fold(mut a Asm, kind int)
     for h in 0..2
         a.vpxor(0, h, h, h)
         for r in 0..8
             a.prefetch(rq8kt_row(8 * h + r, 272), 1)
             a.q8r_pinsrw(h, rq8kt_row(8 * h + r, 0), r)
-        a.vcvtph2ps_y(h, h)
+        rq8k_scales(mut a, h, kind, ZT_MX)
         a.vmovdqu_mr(1, at(RBX, ZT_D + 32 * h), h)
     a.zload(4, at(RDX, 0))
     a.zload(5, at_index(RDX, RDI, 1, 0))
