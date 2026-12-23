@@ -163,6 +163,10 @@ fn word_lt_float(a int, b int) bool
 ## string when bit `j` of `smask` is set. The order is `sort_perm_by`'s with
 ## `lt.T` (type.tuple.7): part by part, the left run winning a tie, but no tuple
 ## is built and no comparer is called through a function value.
+##
+## The merge sort moves three words an element: a sort word for each of the
+## first two parts (`cols_word`) and the index. Most comparisons read only the
+## two runs; `cols_lt` reads the key list and the strings when the words tie.
 fn sort_perm_cols(keys List[int], k int, smask int) List[int]
     kp := list_addr(keys)
     n := load64(kp) / k
@@ -174,11 +178,14 @@ fn sort_perm_cols(keys List[int], k int, smask int) List[int]
         if n == 1
             store64(load64(q + 16), 0)
         return out
-    mut src := load64(q + 16)
-    mut dst := alloc(8 * n, KIND_ATOMIC)
-    for i in 0..n
-        store64(src + 8 * i, i)
+    mut src := alloc(24 * n, KIND_ATOMIC)
+    mut dst := alloc(24 * n, KIND_ATOMIC)
     step := 8 * k
+    for i in 0..n
+        x := kd + step * i
+        store64(src + 24 * i, cols_word(load64(x), smask.bit_and(1)))
+        store64(src + 24 * i + 8, cols_word(load64(x + 8), smask.bit_and(2)))
+        store64(src + 24 * i + 16, i)
     first_int := smask.bit_and(1) == 0
     mut width := 1
     while width < n
@@ -186,42 +193,62 @@ fn sort_perm_cols(keys List[int], k int, smask int) List[int]
         while lo < n
             mid := if lo + width < n then lo + width else n
             hi := if lo + 2 * width < n then lo + 2 * width else n
-            mut a := lo
-            mut b := mid
-            mut o := lo
-            while a < mid and b < hi
-                ia := load64(src + 8 * a)
-                ib := load64(src + 8 * b)
-                px := kd + step * ib
-                py := kd + step * ia
-                # A first part that is a number and differs settles it here.
-                x0 := load64(px)
-                y0 := load64(py)
-                before := if first_int and x0 != y0 then x0 < y0 else cols_lt(px, py, k, smask)
+            mut a := src + 24 * lo
+            mut b := src + 24 * mid
+            mut o := dst + 24 * lo
+            aend := src + 24 * mid
+            bend := src + 24 * hi
+            while a < aend and b < bend
+                x0 := load64(b)
+                y0 := load64(a)
+                mut before := x0 < y0
+                if x0 == y0
+                    x1 := load64(b + 8)
+                    y1 := load64(a + 8)
+                    # A second word decides only under a first part that is the number itself.
+                    before = if first_int and x1 != y1 then x1 < y1 else cols_lt(
+                        kd + step * load64(b + 16),
+                        kd + step * load64(a + 16),
+                        k,
+                        smask,
+                    )
+                from := if before then b else a
+                store64(o, load64(from))
+                store64(o + 8, load64(from + 8))
+                store64(o + 16, load64(from + 16))
                 if before
-                    store64(dst + 8 * o, ib)
-                    b += 1
+                    b += 24
                 else
-                    store64(dst + 8 * o, ia)
-                    a += 1
-                o += 1
-            while a < mid
-                store64(dst + 8 * o, load64(src + 8 * a))
-                a += 1
-                o += 1
-            while b < hi
-                store64(dst + 8 * o, load64(src + 8 * b))
-                b += 1
-                o += 1
+                    a += 24
+                o += 24
+            if a < aend
+                copy_bytes(o, a, aend - a)
+            if b < bend
+                copy_bytes(o, b, bend - b)
             lo += 2 * width
         t := src
         src = dst
         dst = t
         width *= 2
     data := load64(q + 16)
-    if src != data
-        copy_bytes(data, src, 8 * n)
+    for i in 0..n
+        store64(data + 8 * i, load64(src + 24 * i + 16))
     out
+
+## The word `sort_perm_cols` moves for the part `x`: a number as it is; for a
+## string its first 8 bytes, first byte highest and the sign bit flipped, so
+## signed words that differ order as the strings do.
+fn cols_word(x int, is_str int) int
+    if is_str == 0
+        return x
+    n := load64(x)
+    used := if n < 8 then n else 8
+    mut w := 0
+    for i in 0..8
+        w = w.shl(8)
+        if i < used
+            w = w.bit_or(load8(x + 16 + i))
+    w.bit_xor(1.shl(63))
 
 ## Whether the key of `k` words at `x` sorts before the one at `y`
 ## (`sort_perm_cols`): the first part that differs decides.
