@@ -2172,11 +2172,21 @@ fn main()
 ```
 
 ```ail tool=build,FILE status=1 expect=subset rules=native.subset.1
-fn nine(a float, b float, c float, d float, e float, f float, g float, h float, i float) float
-    a + i
+struct Box
+    n int
+
+trait Measured
+    fn size(self) int
+
+fn Box.size(self) int
+    self.n
+
+impl Measured for Box
+    fn size(self) int
+        self.n + 1
 
 fn main()
-    print(nine(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0))
+    print(Box(n: 1).n)
 ```
 
 ```ail norun rules=native.build.2
