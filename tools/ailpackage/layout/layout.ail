@@ -269,36 +269,113 @@ pub fn windows_start(a App) str
 pub fn windows_install(a App) str
     text := r"""
         # Puts the app under this user's Programs folder and in the Start menu, or takes it out with -Remove.
-        # Needs no administrator.
+        # Needs no administrator. The exit status is 0 when it is done and 1 when nothing was changed or a step failed.
         param([switch]$Remove)
         $ErrorActionPreference = 'Stop'
         $name = '@NAME@'
         $from = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-        $to = Join-Path $env:LOCALAPPDATA 'Programs\@ID@'
+        $programs = Join-Path $env:LOCALAPPDATA 'Programs'
+        $to = Join-Path $programs '@ID@'
+        # The new version is copied to $new and the old one kept in $old, so $to is always one whole version.
+        $new = "$to~new"
+        $old = "$to~old"
         $link = Join-Path ([Environment]::GetFolderPath('Programs')) "$name.lnk"
-        if ($Remove) {
-            Set-Location $env:TEMP
-            if (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link }
-            if (Test-Path -LiteralPath $to) { Remove-Item -Recurse -Force -LiteralPath $to }
+
+        function Clear-Folder([string]$path) {
+            if (Test-Path -LiteralPath $path) { Remove-Item -Recurse -Force -LiteralPath $path }
+        }
+
+        # The programs of the installed app that are running.
+        function Get-Running {
+            $inside = "$to\"
+            @(Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($inside, [StringComparison]::OrdinalIgnoreCase) })
+        }
+
+        function Assert-Closed {
+            $open = Get-Running
+            if ($open.Count -gt 0) {
+                $list = ($open | ForEach-Object { "$($_.ProcessName) ($($_.Id))" }) -join ', '
+                throw "$name is running: $list. Close it and try again; nothing was changed."
+            }
+        }
+
+        # Moves the installed version aside. Windows moves the whole folder or, when a file in it is open, nothing.
+        function Move-Aside {
+            Clear-Folder $old
+            try { [IO.Directory]::Move($to, $old) }
+            catch { throw "A file or folder in $to is in use. Close what uses it and try again; nothing was changed." }
+        }
+
+        function Install-App {
+            if ($from -ne $to) {
+                Assert-Closed
+                Clear-Folder $new
+                New-Item -ItemType Directory -Force -Path $new | Out-Null
+                try {
+                    Get-ChildItem -Force -LiteralPath $from | Copy-Item -Recurse -Destination $new
+                    Assert-Closed
+                    $had = Test-Path -LiteralPath $to
+                    if ($had) { Move-Aside }
+                    try { [IO.Directory]::Move($new, $to) }
+                    catch {
+                        if ($had) { [IO.Directory]::Move($old, $to) }
+                        throw
+                    }
+                } catch {
+                    Remove-Item -Recurse -Force -LiteralPath $new -ErrorAction SilentlyContinue
+                    throw
+                }
+                # The new version is in place: what is left of the old one goes at the next run if it can't now.
+                Remove-Item -Recurse -Force -LiteralPath $old -ErrorAction SilentlyContinue
+            }
+            $s = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
+            $s.TargetPath = Join-Path $to "$name.exe"
+            $s.WorkingDirectory = $to
+            $s.Save()
+            "$name is in the Start menu; Remove.cmd in $to takes it out"
+        }
+
+        function Remove-App {
+            Assert-Closed
+            if (Test-Path -LiteralPath $to) { Move-Aside }
+            if (Test-Path -LiteralPath $link) { Remove-Item -Force -LiteralPath $link }
+            Clear-Folder $new
+            Clear-Folder $old
             "$name is removed"
-            exit 0
         }
-        if ($from -ne $to) {
-            if (Test-Path -LiteralPath $to) { Remove-Item -Recurse -Force -LiteralPath $to }
-            New-Item -ItemType Directory -Force -Path $to | Out-Null
-            Get-ChildItem -Force -LiteralPath $from | Copy-Item -Recurse -Destination $to
+
+        # Whether Install.cmd or Remove.cmd was double-clicked: its window closes when it ends.
+        function Test-DoubleClick {
+            try {
+                $me = Get-CimInstance Win32_Process -Filter "ProcessId=$PID"
+                $cmd = Get-CimInstance Win32_Process -Filter "ProcessId=$($me.ParentProcessId)"
+                $by = Get-CimInstance Win32_Process -Filter "ProcessId=$($cmd.ParentProcessId)"
+                $cmd.Name -eq 'cmd.exe' -and $cmd.CommandLine -match '(Install|Remove)\.cmd' -and $by.Name -eq 'explorer.exe'
+            } catch { $false }
         }
-        $s = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
-        $s.TargetPath = Join-Path $to "$name.exe"
-        $s.WorkingDirectory = $to
-        $s.Save()
-        "$name is in the Start menu; Remove.cmd in $to takes it out"
+
+        $status = 0
+        try {
+            # A folder that is some program's current one can't be moved.
+            Set-Location -LiteralPath $env:TEMP
+            [Environment]::CurrentDirectory = $env:TEMP
+            # An earlier run was stopped between its two moves.
+            if (-not (Test-Path -LiteralPath $to) -and (Test-Path -LiteralPath $old)) { [IO.Directory]::Move($old, $to) }
+            if ($Remove) { Remove-App } else { Install-App }
+        } catch {
+            $status = 1
+            [Console]::Error.WriteLine($_.Exception.Message)
+        }
+        if (Test-DoubleClick) { [void](Read-Host 'Press Enter to close') }
+        exit $status
         """
     marked(fill(text, a, a.name.replace("'", "''")))
 
-## A file to double-click that runs `install.ps1`, whose own kind Windows opens in an editor.
+## A file to double-click that runs `install.ps1`, whose own kind Windows opens in an editor. It leaves its own folder,
+## which `Remove.cmd` deletes. Windows opens a `.cmd` again for every line and for `exit /b`, so `(goto)` ends the
+## file first; the rest of its line is already read, and the status of powershell is what the file gives.
 pub fn windows_cmd(option str) str
-    "@powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0app\\install.ps1\"{option}\r\n@pause\r\n"
+    "@if /i \"%CD%\\\"==\"%~dp0\" cd /d \"%TEMP%\"\r\n@(goto) 2>nul & powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0app\\install.ps1\"{option}\r\n"
 
 ## What the person who gets the package needs to know.
 pub fn readme(a App, os str) str
