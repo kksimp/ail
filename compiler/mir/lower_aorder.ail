@@ -275,3 +275,17 @@ fn Lower.arg_want(self, recv ast.Expr, name str, k int) Ty?
             sig := self.sigs.get("{s}.{name}") else return none
             sig.params.get(k + 1)
         _ => none
+
+## The left operand `e` of `a == b`, read as `v`: a value of its own when evaluating `later`, the
+## right one, can change the list, map or struct it was read from (own.val.1): in
+## `xs == grow(mut xs)` the left side is `xs` as it was.
+fn Lower.operand_apart(mut self, e ast.Expr, v Val, later ast.Expr) Val
+    if self.is_rt or self.is_uniq(v.ty) or not (needs_copy(v.ty) or self.opt_object(v.ty))
+        return v
+    p := full_path(e) else ["?"]
+    if not self.moves_place(later, p, self.in_cell(e))
+        return v
+    # Inside a cell: only when this function, or one it calls, writes there (lower_refalias.ail).
+    if self.held_outside(e)
+        return Val(id: self.apart(e, v, true), ty: v.ty)
+    if is_place(e) then self.own_result(v) else v
