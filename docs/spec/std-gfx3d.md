@@ -120,7 +120,9 @@ mesh. Repeated points are skipped; fewer than two give an empty mesh.
 opaque hides from the light gets `ambient + glow` alone. The renderers draw a
 shadow map of `SHADOW_SIZE` (2048) texels a side that
 `scene.light_matrix(meshes)` fits to every drawn item, so shadows are sharpest
-in a small scene, and average 9 texels for soft edges. See-through instances
+in a small scene, and take the share of the 2 by 2 texels around the
+point that see the light, each of the 9 texels those may touch counted by how
+much of it lies within them, so an edge is soft and moves smoothly. See-through instances
 receive shadows and cast none. A lit surface does not shade itself, however
 strong the light: the depth it is compared at is brought nearer the light by
 more the more the light grazes it, and never by less than for a surface that
@@ -365,7 +367,11 @@ With no `bloom` (the default), a `strength` or `radius` of 0 or below, or a
 `threshold` of 1 or more, the frame is drawn as before.
 `scene.bloom_block(w, h)` is the 32 floats a renderer works from. The colors
 are the frame's own, after tone mapping (std.gfx3d.39), so nothing is brighter
-than white. The renderers agree closely but not to the bit. *(ADR 1714)*
+than white. Added means laid over: light `a` on a channel that holds `d`
+(both from 0 to 1) leaves `d + (1 - d) * a`, so light on what is bright
+already does not turn it white, and what is behind still shows. The halos
+(std.gfx3d.59) and the shafts of light (std.gfx3d.62) are added the same way.
+The renderers agree closely but not to the bit. *(ADR 1714, ADR 1753)*
 
 **std.gfx3d.47** — On a GPU the edge of a solid cut-out (std.gfx3d.25) is
 smoothed: of a pixel's four samples, as many are drawn as the share of the
@@ -378,23 +384,27 @@ cut-out and the shadow map keep the plain test. *(ADR 1715)*
 **std.gfx3d.48** — `Light.mirror`, 0 for none, is how much of the sky's light
 shiny surfaces mirror. A surface with unit normal `n`, seen from the unit
 direction `v`, adds `mirror * shine * f` times the ambient light
-(std.gfx3d.44) at the height `t`, where `f = 0.25 + 0.75 * (1 - max(n.v, 0))^5`,
-so more at a flat angle, and
+(std.gfx3d.44) at the height `t`, where `f = 0.25 + 0.75 * (1 - min(|n.v|, 1))^5`,
+so more at a flat angle, and a normal that faces away from the eye (the far
+cards of a crown, std.gfx3d.67) counts as its other side, and
 `t = 0.5 + (2 * (n.v) * n.y - v.y) * (0.5 + gloss / 8)` held to 0 to 1: 1 is what
 a surface facing up gets, 0 what one facing down gets, and a glossier surface
 has a sharper horizon. `shine` and `gloss` are the pixel's, after a roughness
 map (std.gfx3d.24) and rain (std.gfx3d.49). It is added with the lamps'
 highlights, before a grade. Nothing of the scene's items is mirrored.
-`gfx3d.sky_mirror(n.v, n.y, v.y, gloss)` is `f` and `t`. *(ADR 1719)*
+`gfx3d.sky_mirror(n.v, n.y, v.y, gloss)` is `f` and `t`. *(ADR 1719, ADR 1757)*
 
 **std.gfx3d.49** — `Scene.wetness`, 0 dry to 1 soaked, is rain on what faces
 up. With `w = wetness * n.y`, both held to 0 to 1 and `n` the pixel's unit
 normal, the surface's color (in linear light under a grade) is multiplied by
 `1 - 0.3 * w`, its shine becomes `shine + max(0.5 - shine, 0) * w` and its gloss
-`gloss + max(48 - gloss, 0) * w`, before any light is counted.
+`gloss + max(g - gloss, 0) * w` with `g = 48 + (512 - 48) * w⁴`, before any
+light is counted: a film of water at first, and standing water, which is
+nearly a mirror and shows the sun as a small glint and not a wide sheet, as
+`w` nears 1.
 `gfx3d.soaked(wetness, n.y, shine, gloss)` is the three. Walls and what is
 under a roof by its normal alone are not told apart: a program that wants a dry
-porch draws it in a scene of its own or keeps `wetness` low. *(ADR 1719)*
+porch draws it in a scene of its own or keeps `wetness` low. *(ADR 1719, ADR 1756)*
 
 **std.gfx3d.50** — `renderer.add_environment(faces)` keeps six square
 pictures of one size as the surroundings of a scene and returns their handle:
@@ -644,11 +654,18 @@ shades it but ambient occlusion (std.gfx3d.45). *(ADR 1730)*
 a second ring of std.gfx3d.45 of radius `radius * CONTACT_SHARE` (a quarter)
 and strength `contact`, whose shade is added to the first ring's before the
 share of light kept is taken. So the line where a thing meets the ground
-darkens within a quarter of `radius` while the wider shade stays soft. It has
+darkens within a quarter of `radius` while the wider shade stays soft. For
+this ring what a place shows counts as solid for `radius` behind it, along the
+pixel's line from the eye: each place seen is moved back along that line, by
+at most `radius`, to where it is nearest the pixel's own place. So the shade
+reaches the foot of a ball, whose underside the picture does not show. A
+place's part of the sum is at most `1 / (radius * CONTACT_SHARE)` and is
+multiplied once more by its `1 - far / radius²` factor, which keeps one near
+place from making grain. It has
 the first ring's limits: at most 48 pixels wide, fading out under 6. At 0 or
 below the frame is drawn as with `radius` and `strength` alone, at no cost;
 above 0 it doubles the samples of the occlusion pass. The strength and radius
-are floats 20 and 21 of `scene.occlusion_block`. *(ADR 1731)*
+are floats 20 and 21 of `scene.occlusion_block`. *(ADR 1731, ADR 1755)*
 
 **std.gfx3d.62** — `Light.shafts`, 0 by default, lets the air show the sun's
 light: shafts where the sun comes past what casts shadows, and haze in the
@@ -857,6 +874,50 @@ measure and at least 0.001, held between `least` and `most`. A frame takes
 the eye left by the frame before it; a window that does not wait for the GPU
 (std.gfx3d.64) may take the one before that. Frames of scenes that do not
 adapt, and `capture`, neither use nor move the eye. *(ADR 1747)*
+
+**std.gfx3d.79** — `Scene.focus`, `none` by default, blurs what lies behind
+a distance, as a lens set on something near does. `Focus` has `distance`
+(4), `range` (8) and `blur` (0.012). A pixel's share is `focus_share`: `(d -
+distance) / range` held between 0 and 1, where `d` is how far the solid
+surface it shows lies from the camera along its direction, and 1 where it
+shows none (the sky). See-through items have no depth of their own: they
+blur as the solid surface behind them does. A pixel whose share is 0 is not
+changed, to the bit. Any other becomes the weighted mean of itself, counted
+1, and of the 16 pixels at `occlusion_ring()` times `share * R` pixels from
+its middle, each counted by its own share, where `R` is `blur` times the
+frame's height and at most `FOCUS_MOST`, 24; places past the frame's edge
+are the edge's. So what is sharp gives nothing to the blur beside it. Alpha
+is not changed. The blur comes after bloom (std.gfx3d.46) and before
+smoothing (std.gfx3d.70), eye adapting and the look. With `blur` or `range`
+at 0 or less, or a camera with no perspective, there is no blur
+(`Scene.focus_block` is `none`), and a scene without one is drawn as before
+at no cost; `capture` draws without it. The renderers agree as closely as
+their frames do before the blur. *(ADR 1758)*
+
+**std.gfx3d.80** — `Scene.motion`, `none` by default, draws what the
+camera's own move carries across the frame as a short streak. `Motion` has
+`amount` (0.5), `most` (0.03) and `cut` (false). A renderer keeps the camera
+matrix of the last frame it drew with `motion`. A pixel's streak is
+`motion_step`: `amount` times the way from its middle to where that camera
+showed the point it shows now, by its solid surface's depth (the sky's is
+the far plane's), no longer than `most` times the frame's height and at most
+`MOTION_MOST`, 48, pixels, and nothing for a point behind that camera. A
+pixel whose streak is under one pixel long is not changed, to the bit. Any
+other becomes the weighted mean of itself, counted 1, and of `MOTION_TAPS`,
+8, pixels along the streak through its middle, at `(k + 0.5) / 8 - 0.5` of
+it for `k` from 0 to 7, each counted by its own streak's length over this
+one's, at most 1; places past the frame's edge are the edge's. So what
+hardly moves gives next to nothing to the streaks beside it. Alpha is not
+changed. Items that move by themselves are not followed: an item has no
+place of the frame before. The streaks come after smoothing (std.gfx3d.70),
+whose kept frame has none, and before eye adapting and the look. The first
+frame, a frame with `cut`, one with `amount` or `most` at 0 or less and one
+whose camera matrix is the last frame's are drawn as without
+(`Scene.motion_block` is `none`), at no cost but keeping the matrix; a scene
+without `motion` is drawn as before and leaves the matrix kept be, and
+`capture` draws without it. The renderers agree as closely as their frames
+do before the streaks, to one of the 8 pixels falling a pixel aside.
+*(ADR 1759)*
 
 Each pixel then gains the sun's color times `diffuse`, `shafts` and the mean
 of the 5 by 5 texels around it. Along each axis the pixel lies `u = (x + 0.5)
@@ -1819,6 +1880,33 @@ fn main()
     print(gfx3d.eye_next(how, 1.0, 0.05))
     print(gfx3d.eye_next(gfx3d.Adapt(cut: true), 1.0, 0.1))
     print(gfx3d.eye_next(how, 1.0, 0.0))
+```
+
+```ail rules=std.gfx3d.79
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0x000000)
+    print(scene.focus_block(64, 64) == none)
+    scene.focus = gfx3d.Focus(distance: 6.0, range: 4.0)
+    if block := scene.focus_block(64, 64)
+        print(gfx3d.focus_share(block, 0.0))
+        print(gfx3d.focus_share(block, 1.0))
+```
+
+```ail rules=std.gfx3d.80
+use std.gfx3d
+
+fn main()
+    eye := gfx3d.v3(0.0, 0.0, 4.0)
+    ahead := gfx3d.camera(eye, gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    turned := gfx3d.camera(eye, gfx3d.v3(0.2, 0.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(turned, [], 0x000000)
+    scene.motion = gfx3d.Motion()
+    print(scene.motion_block(turned.view_proj, 128, 128) == none)
+    if block := scene.motion_block(ahead.view_proj, 128, 128)
+        print(gfx3d.motion_step(block, 64.5, 64.5, 1.0).0 > 3.0)
 ```
 
 **std.gfx3d.73** — `renderer.set_load_limit(ms)` sets the most milliseconds

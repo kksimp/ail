@@ -86,7 +86,8 @@ fn ball(radius float) gfx3d.Mesh
         profile.push((radius * angle.cos(), radius * angle.sin(), angle.cos(), angle.sin()))
     turned(profile)
 
-## A picture of leaves: green blobs on nothing.
+## A picture of leaves: a round, ragged tuft of green blobs on nothing, so a
+## card of it shows no square edge.
 fn leafy(seed int, dense int) image.Image ! image.ImageError
     mut rng := Rng(state: seed)
     n := 96
@@ -96,6 +97,12 @@ fn leafy(seed int, dense int) image.Image ! image.ImageError
         cy := rng.below(n)
         size := 3 + rng.below(5)
         shade := 90 + rng.below(110)
+        # Only inside a circle, whose edge the blobs themselves make ragged.
+        fx := cx - n / 2
+        fy := cy - n / 2
+        limit := n / 2 - size - 2 - rng.below(8)
+        if fx * fx + fy * fy > limit * limit
+            continue
         for dy in 0 - size..size + 1
             for dx in 0 - size..size + 1
                 if dx * dx + dy * dy * 2 > size * size
@@ -199,12 +206,15 @@ fn road(seed int)(image.Image, image.Image) ! image.ImageError
         for x in 0..n
             hollow := lumps(x, y, 256, 4, seed) * 0.8 + lumps(x, y, 64, 16, seed + 1) * 0.2
             grain := lumps(x, y, 8, 128, seed + 2) * 0.7 + lumps(x, y, 2, 512, seed + 3) * 0.3
-            # Under 0.36 the hollow is full of water: flat and as shiny as it gets.
-            dry := ((hollow - 0.36) * 5.0).max(0.0).min(1.0)
-            high.push(grain * dry * dry)
+            # Under 0.33 the hollow is full of water: as shiny as it gets, and
+            # not quite flat, for the wind ripples it and a mirror with no
+            # ripple reads as a hole in the road.
+            dry := ((hollow - 0.33) * 5.0).max(0.0).min(1.0)
+            ripple := lumps(x, y, 16, 64, seed + 4) * 0.6 + lumps(x, y, 4, 256, seed + 5) * 0.4
+            high.push(grain * dry * dry + ripple * 0.35 * (1.0 - dry))
             r := (dry * 235.0).to_int()
             rough.extend([0.to_u8(), r.to_u8(), 0.to_u8(), 255.to_u8()])
-    (bumps(high, n, 0.3)?, image.image(n, n, bytes.from_list(rough))?)
+    (bumps(high, n, 0.5)?, image.image(n, n, bytes.from_list(rough))?)
 
 ## A wall of bricks with sunk joints, as a normal map.
 fn bricks(seed int) image.Image ! image.ImageError
@@ -269,11 +279,11 @@ fn kit(mut r render.Renderer) Kit ! image.ImageError
         card: r.add_mesh(gfx3d.box(2.8, 2.8, 0.01)),
         blade: r.add_mesh(gfx3d.box(1.2, 0.7, 0.01)),
         bulb: r.add_mesh(gfx3d.box(0.28, 0.2, 0.28)),
-        leaves: r.add_texture(leafy(7, 420)?, anisotropy: 8),
+        leaves: r.add_texture(leafy(7, 620)?, anisotropy: 8),
         crowns: [
-            r.add_mesh(gfx3d.crown(3.4, 2.6, 110, 0.75, seed: 1)),
-            r.add_mesh(gfx3d.crown(3.0, 2.9, 100, 0.75, seed: 2)),
-            r.add_mesh(gfx3d.crown(3.7, 2.4, 120, 0.7, seed: 3)),
+            r.add_mesh(gfx3d.crown(3.4, 2.6, 260, 0.62, seed: 1)),
+            r.add_mesh(gfx3d.crown(3.0, 2.9, 240, 0.7, seed: 2)),
+            r.add_mesh(gfx3d.crown(3.7, 2.4, 300, 0.55, seed: 3)),
         ],
         grass: r.add_texture(blades(11)?),
         windows: r.add_texture(lit_windows(3)?),
@@ -457,14 +467,14 @@ fn smoke(mut scene gfx3d.Scene, k Kit)
                     1.15 + 3.2 * t,
                     2.2 - 0.15 * t,
                 ),
-                color: 0x807c78,
-                alpha: 0.95 - 0.6 * t,
-                scale: gfx3d.v3(0.9 + 1.5 * t, 0.9 + 1.5 * t, 1.0),
+                color: 0x5c5854,
+                alpha: 0.7 - 0.6 * t,
+                scale: gfx3d.v3(0.5 + 0.8 * t, 0.5 + 0.8 * t, 1.0),
                 texture: k.puff,
                 roll: 0.9 * n.to_float(),
                 casts: false,
                 # Light from behind comes through smoke.
-                through: 0.8,
+                through: 0.4,
                 veil: 0,
             ))
     for lamp in scene.light.points
@@ -488,12 +498,18 @@ struct Line
     scene gfx3d.Scene
     least float = 1.0e9
     parts(float, float, float, float) = (0.0, 0.0, 0.0, 0.0)
+    ## A second view that every other frame is drawn from, for what costs
+    ## only while the camera moves.
+    other gfx3d.Camera? = none
 
 ## Draws the line's scene four times into `block`, with no copy back into a
 ## list between frames, so that the GPU has as little rest as this program can
 ## give it, and keeps the least.
 fn Line.draw(mut self, mut r render.Renderer, w int, h int, block *u8) ! render.RenderError
-    for _ in 0..4
+    first := self.scene.camera
+    for turn in 0..4
+        if view := self.other
+            self.scene.camera = if turn % 2 == 0 then view else first
         unsafe
             r.render_to(self.scene, w, h, block)?
         if t := r.timings()
@@ -501,6 +517,7 @@ fn Line.draw(mut self, mut r render.Renderer, w int, h int, block *u8) ! render.
             if ms < self.least
                 self.least = ms
                 self.parts = (t.shadows_ms else 0.0, t.opaque_ms else 0.0, t.see_through_ms else 0.0, t.cpu_ms)
+    self.scene.camera = first
 
 fn Line.say(self)
     shadows, solid, clear, program := self.parts
@@ -606,6 +623,18 @@ fn main() !
     one.look = gfx3d.Look(tint: 0xfff0e0, saturation: 1.15, contrast: 1.1, vignette: 0.3)
     lines.push(Line(name: "colour grading", scene: one))
     one = off
+    one.focus = gfx3d.Focus(distance: 6.0, range: 10.0)
+    lines.push(Line(name: "depth of field", scene: one))
+    one = off
+    one.motion = gfx3d.Motion()
+    lines.push(Line(name: "motion blur, the view standing still", scene: one))
+    # The same with a turn of about a degree and a half between frames.
+    lines.push(Line(
+        name: "motion blur, the view turning",
+        scene: one,
+        other: gfx3d.camera(gfx3d.v3(-1.2, 1.9, 9.5), gfx3d.v3(0.85, 1.5, 0.0), 50.0, aspect),
+    ))
+    one = off
     one.grade = gfx3d.Grade(adapt: gfx3d.Adapt())
     lines.push(Line(name: "tone mapping with eye adapting", scene: one))
     lines.push(Line(name: "everything on", scene: on))
@@ -633,6 +662,11 @@ fn main() !
     for n in 0..lines.len()
         lines[n].say()
         # That a line costs nothing is only worth saying if it shows.
+        # A line with a second view is seen coming from it.
+        if view := lines[n].other
+            mut from := lines[n].scene
+            from.camera = view
+            _ := r.render(from, w, h)?
         shown := r.render(lines[n].scene, w, h)?
         mut changed := 0
         for y in 0..h

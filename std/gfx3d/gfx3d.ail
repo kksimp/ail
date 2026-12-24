@@ -882,6 +882,10 @@ pub WET_DARK := 0.3
 pub WET_SHINE := 0.5
 pub WET_GLOSS := 48.0
 
+## The least gloss of a surface that is soaked and faces straight up: water
+## standing on it, nearly a mirror (std.gfx3d.49).
+pub WET_POOL := 512.0
+
 pub struct Scene
     pub camera Camera
     pub items List[Instance]
@@ -905,6 +909,12 @@ pub struct Scene
     ## The finished frame's colors graded: saturation, contrast, a tint and
     ## darker corners (std.gfx3d.76).
     pub look Look? = none
+    ## What lies behind a distance blurred, as a lens set on something near
+    ## shows it (std.gfx3d.79).
+    pub focus Focus? = none
+    ## What moves across the frame as the camera moves drawn as a short
+    ## streak (std.gfx3d.80).
+    pub motion Motion? = none
     ## How wet the weather has made things, 0 dry to 1 soaked: surfaces that
     ## face up get darker, shinier and glossier (std.gfx3d.49).
     pub wetness float = 0.0
@@ -1344,7 +1354,9 @@ pub fn Light.under(self) Vec3
 ## (std.gfx3d.49).
 pub fn soaked(wetness float, up float, shine float, gloss float)(float, float, float)
     wet := wetness.max(0.0).min(1.0) * up.max(0.0).min(1.0)
-    (1.0 - WET_DARK * wet, shine + (WET_SHINE - shine).max(0.0) * wet, gloss + (WET_GLOSS - gloss).max(0.0) * wet)
+    # A film of water at first, standing water as `wet` nears 1.
+    least := WET_GLOSS + (WET_POOL - WET_GLOSS) * wet * wet * wet * wet
+    (1.0 - WET_DARK * wet, shine + (WET_SHINE - shine).max(0.0) * wet, gloss + (least - gloss).max(0.0) * wet)
 
 ## How much of the sky's light a surface mirrors and from how high up
 ## (std.gfx3d.48): `facing` is its unit normal times the direction to the eye,
@@ -1352,7 +1364,9 @@ pub fn soaked(wetness float, up float, shine float, gloss float)(float, float, f
 ## times `Light.mirror` times the surface's shine is the share, the second is 1
 ## for the sky's color and 0 for the ground's.
 pub fn sky_mirror(facing float, up float, sight_up float, gloss float)(float, float)
-    grazing := 1.0 - facing.max(0.0)
+    # A normal that faces away, as on the far cards of a crown, mirrors as
+    # its other side does, not as a surface seen edge on.
+    grazing := 1.0 - facing.abs().min(1.0)
     twice := grazing * grazing
     high := 0.5 + (2.0 * facing * up - sight_up) * (0.5 + 0.125 * gloss)
     (0.25 + 0.75 * twice * twice * grazing, high.max(0.0).min(1.0))
@@ -4103,6 +4117,99 @@ pub fn looked(block List[float], r float, g float, b float, x int, y int)(float,
     dim := 1.0 - block[5] * (dx * dx + dy * dy) * 0.5
     ((((grey + (tr - grey) * block[3] - 0.5) * block[4] + 0.5) * dim).max(0.0).min(1.0), (((grey + (tg - grey) * block[3] - 0.5) * block[4] + 0.5) * dim).max(0.0).min(1.0), (((grey + (tb - grey) * block[3] - 0.5) * block[4] + 0.5) * dim).max(0.0).min(1.0))
 
+# ---- Depth of field (std.gfx3d.79) ----
+
+## A lens set on something near (std.gfx3d.79): what lies farther from the
+## camera than `distance`, along its direction, is blurred, more the farther,
+## and in full from `distance + range` on. The sky is as far as anything.
+## What is nearer than `distance` is drawn as it is, to the bit.
+pub struct Focus
+    ## How far the nearest blurred thing is, in the world's units.
+    pub distance float = 4.0
+    ## How much farther the blur is at its widest.
+    pub range float = 8.0
+    ## The widest blur's radius, as a share of the picture's height.
+    pub blur float = 0.012
+
+## The widest blur's radius in pixels, whatever the picture's size.
+pub FOCUS_MOST := 24.0
+
+## What depth of field needs (std.gfx3d.79), or `none` when the scene has no
+## `focus`, its `blur` or `range` is 0 or below, or the camera has no
+## `depth_curve`: the curve's two numbers, `distance` and 1 / `range`, then
+## the widest radius in pixels, the width and the height, and 0.
+pub fn Scene.focus_block(self, w int, h int) List[float]?
+    how := self.focus else return none
+    if how.blur <= 0.0 or how.range <= 0.0
+        return none
+    curve := self.camera.depth_curve()
+    if curve.0 == 0.0
+        return none
+    [
+        curve.0,
+        curve.1,
+        how.distance,
+        1.0 / how.range,
+        (how.blur * h.to_float()).min(FOCUS_MOST),
+        w.to_float(),
+        h.to_float(),
+        0.0,
+    ]
+
+## How blurred the depth `z` of the frame is, 0 sharp to 1 in full, with
+## `block` from `Scene.focus_block`: 1 where nothing was drawn.
+pub fn focus_share(block List[float], z float) float
+    if z >= 1.0
+        return 1.0
+    ((block[0] * z / (1.0 + block[1] * z) - block[2]) * block[3]).max(0.0).min(1.0)
+
+# ---- Motion blur (std.gfx3d.80) ----
+
+## A shutter that stays open for part of the time between two frames
+## (std.gfx3d.80): what the camera's own move carries across the frame is
+## drawn as a streak. Items that move by themselves are not followed.
+pub struct Motion
+    ## The share of the way from the frame before that the streak covers.
+    pub amount float = 0.5
+    ## The longest streak, as a share of the picture's height.
+    pub most float = 0.03
+    ## A frame that takes nothing from the one before: the first after a cut.
+    pub cut bool = false
+
+## The longest streak in pixels, whatever the picture's size.
+pub MOTION_MOST := 48.0
+
+## How many pixels along a streak are read.
+pub MOTION_TAPS := 8
+
+## What motion blur needs (std.gfx3d.80), or `none` when the scene has no
+## `motion`, its `amount` or `most` is 0 or below, it is a `cut`, or the
+## camera matrix `before` of the frame before is none or the same as this
+## frame's: the 16 numbers of `smooth_block`, which take a pixel's middle and
+## depth to its place in the frame before, then `amount`, the width and
+## height, and the longest streak in pixels.
+pub fn Scene.motion_block(self, before Mat4?, w int, h int) List[float]?
+    how := self.motion else return none
+    was := before else return none
+    if how.cut or how.amount <= 0.0 or how.most <= 0.0 or was.m == self.camera.view_proj.m
+        return none
+    mut out := self.back_to(was, w, h) else return none
+    out.extend([how.amount, w.to_float(), h.to_float(), (how.most * h.to_float()).min(MOTION_MOST)])
+    out
+
+## The streak of the pixel with its middle at (`x`, `y`) and depth `z`, in
+## pixels right and down, with `block` from `Scene.motion_block`: `amount` of
+## the way to where the frame before showed it, no longer than the longest,
+## and nothing for what was behind that camera.
+pub fn motion_step(block List[float], x float, y float, z float)(float, float)
+    from := smooth_from(block, x, y, z) else return (0.0, 0.0)
+    dx := (from.0 - x) * block[16]
+    dy := (from.1 - y) * block[16]
+    long := (dx * dx + dy * dy).sqrt()
+    if long <= block[19]
+        return (dx, dy)
+    (dx * block[19] / long, dy * block[19] / long)
+
 ## What smoothing over frames needs (std.gfx3d.70), or `none` when it is off
 ## or has no frame to take from: the 16 numbers that take a pixel's middle and
 ## depth in this frame to its place and depth, times a fourth number, in the
@@ -4113,6 +4220,15 @@ pub fn Scene.smooth_block(self, before Mat4?, w int, h int) List[float]?
     was := before else return none
     if how.cut or how.keep <= 0.0
         return none
+    mut out := self.back_to(was, w, h) else return none
+    curve := curve_of(was)
+    out.extend([how.keep.min(0.98), w.to_float(), h.to_float(), 0.0, curve.0, curve.1, 0.0, 0.0])
+    out
+
+## The 16 numbers that take a pixel's middle and depth in this frame to its
+## place and depth, times a fourth number, in the frame drawn with the camera
+## matrix `was`; `none` for a camera matrix that cannot be undone.
+fn Scene.back_to(self, was Mat4, w int, h int) List[float]?
     back := self.camera.view_proj.inverse() else return none
     fw := w.to_float()
     fh := h.to_float()
@@ -4152,10 +4268,7 @@ pub fn Scene.smooth_block(self, before Mat4?, w int, h int) List[float]?
         0.0,
         1.0,
     ])
-    mut out := to_pixel.mul(was).mul(back).mul(to_clip).m
-    curve := curve_of(was)
-    out.extend([how.keep.min(0.98), fw, fh, 0.0, curve.0, curve.1, 0.0, 0.0])
-    out
+    to_pixel.mul(was).mul(back).mul(to_clip).m
 
 ## Where the frame before showed what the pixel with its middle at (`x`, `y`)
 ## and depth `z` shows now, and at which depth (1, no surface, for a `z` of
