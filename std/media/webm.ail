@@ -484,7 +484,7 @@ fn Demuxer.read_block(
             sizes.push(s)
     elif lacing == 3
         first := vint(self.buf, p, false)
-        if first.len <= 0
+        if first.len <= 0 or first.value < 0
             return WebmError(why: "bad EBML lacing at byte {self.consumed}")
         p += first.len
         sizes.push(first.value)
@@ -495,6 +495,8 @@ fn Demuxer.read_block(
                 return WebmError(why: "bad EBML lacing at byte {self.consumed}")
             p += d.len
             prev += d.value - (lsh(1, 7 * d.len - 1) - 1)
+            if prev < 0 or prev > end - p
+                return WebmError(why: "bad EBML lacing at byte {self.consumed}")
             sizes.push(prev)
     else
         each := (end - p) / count
@@ -578,23 +580,11 @@ fn el_uint(id int, v int) bytes
 fn el_text(id int, s str) bytes
     el(id, s.to_bytes())
 
-## An 8-byte float element for the whole number `v` (rates such as 48000).
-fn el_whole_float(id int, v int) bytes
-    mut hi := 0
-    mut lo := 0
-    if v > 0
-        mut e := 0
-        while lsh(1, e + 1) <= v
-            e += 1
-        ## The 52 fraction bits of v / 2^e, split 20 high and 32 low.
-        frac := v - lsh(1, e)
-        mant_hi := if e <= 20 then frac.shl(20 - e) else frac.shr(e - 20)
-        mant_lo := if e <= 20 then 0 else frac.bit_and(lsh(1, e - 20) - 1).shl(52 - e)
-        hi = (e + 1023).shl(20).bit_or(mant_hi)
-        lo = mant_lo
-    mut body := [hi.shr(24 - 8 * i).bit_and(0xFF) for i in 0..4]
-    body.extend([lo.shr(24 - 8 * i).bit_and(0xFF) for i in 0..4])
-    el(id, bytes.from_list([x.to_u8() for x in body]))
+## An 8-byte float element.
+fn el_float(id int, v float) bytes
+    mut body := List[u8]()
+    body.push_f64_be(v)
+    el(id, bytes.from_list(body))
 
 ## A WebM file of `tracks` and `frames` (std.webm.8): the frames go into
 ## clusters in the order given, with millisecond timecodes; a cluster starts at
@@ -632,7 +622,7 @@ pub fn write(tracks List[Track], frames List[Frame]) bytes
         elif t.kind == "audio"
             e = e + el(
                 ID_AUDIO,
-                el_whole_float(ID_RATE, t.rate.to_int()) + el_uint(ID_CHANNELS, t.channels),
+                el_float(ID_RATE, t.rate) + el_uint(ID_CHANNELS, t.channels),
             )
         entries = entries + el(ID_ENTRY, e)
     mut body := info + el(ID_TRACKS, entries)
@@ -641,24 +631,27 @@ pub fn write(tracks List[Track], frames List[Frame]) bytes
         if t.kind == "video"
             video.add(t.number)
     mut cluster := b""
-    mut start_ms := -1
+    mut start_ms := 0
+    mut open := false
     for f in frames
-        ms := f.ns / 1000000
-        fresh := start_ms < 0
+        # a cluster's own time is not negative; a block's offset from it can be
+        ms := (f.ns / 1000000).max(-32768)
+        fresh := not open
             or ms - start_ms > 32767
-            or ms < start_ms
+            or ms < start_ms and start_ms > 0
             or (f.key and video.contains(f.track))
         if fresh
-            if start_ms >= 0
+            if open
                 body = body + el(ID_CLUSTER, cluster)
-            start_ms = ms
-            cluster = el_uint(ID_TIMECODE, ms)
+            open = true
+            start_ms = ms.max(0)
+            cluster = el_uint(ID_TIMECODE, start_ms)
         rel := ms - start_ms
         mut pre := size_bytes(f.track)
         pre.push(rel.shr(8).bit_and(0xFF))
         pre.push(rel.bit_and(0xFF))
         pre.push(if f.key then 0x80 else 0)
         cluster = cluster + el(ID_SIMPLE, bytes.from_list([x.to_u8() for x in pre]) + f.data)
-    if start_ms >= 0
+    if open
         body = body + el(ID_CLUSTER, cluster)
     header + el(ID_SEGMENT, body)
