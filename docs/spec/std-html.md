@@ -231,7 +231,8 @@ fn main()
 
 **std.html.20** — The result of `sanitize_with` is written by `write` (`std.html.16`) from the cleaned
 tree, so every tag is closed, every attribute quoted and every `<` and `&` of text escaped: it holds
-only the elements and attributes the policy allows, and reading it again gives the same tree. Details: [below](#more-on-stdhtml20). *(ADR 1272)*
+only the elements and attributes the policy allows, and reading it again finds no others. It gives the same
+tree unless taking an element out left another where HTML does not allow it, as a link inside a link. Details: [below](#more-on-stdhtml20). *(ADR 1272)*
 
 ```ail rules=std.html.20
 fn main()
@@ -278,7 +279,8 @@ Tags and attribute names are lower case (ASCII only); an element keeps its attri
 
 #### More on std.html.20
 
-Text is never removed except inside a dropped element.
+Text is never removed except inside a dropped element. As HTML has it, reading a `pre` skips a line break right after
+its tag, so text there that starts with one loses it when the result is read.
 
 #### More on std.html.4
 
