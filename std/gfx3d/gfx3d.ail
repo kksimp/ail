@@ -722,11 +722,74 @@ pub enum Tone
 pub struct Grade
     pub exposure float = 1.0
     pub tone Tone = Tone.Filmic
+    ## The exposure follows how bright the frames come out, as an eye does
+    ## (std.gfx3d.77).
+    pub adapt Adapt? = none
+
+## Eye adapting (std.gfx3d.77): a renderer measures each frame it draws
+## (`metered`) and multiplies the exposure of the next by its `eye`, which
+## moves so that frames come out `aim` bright: out of a dark room the view is
+## blown out for a moment, then settles.
+pub struct Adapt
+    ## The brightness frames settle at, 0 to 1 in linear light: 0.2 is a
+    ## middle grey on the screen.
+    pub aim float = 0.2
+    ## The eye stays between these.
+    pub least float = 0.25
+    pub most float = 4.0
+    ## How much of the way the eye moves each frame, 0 to 1.
+    pub speed float = 0.05
+    ## The eye starts again from 1 and goes all the way at once: after a cut.
+    pub cut bool = false
+
+## The side of the square of places a frame is measured at (std.gfx3d.77).
+pub METER := 16
+
+## How bright a frame is (std.gfx3d.77): the mean, over `METER` by `METER`
+## pixels spread evenly, of `0.2126 r + 0.7152 g + 0.0722 b` with each screen
+## value decoded by a gamma of 2.2. The pixel for place `i`, `j` is `((i +
+## 0.5) * w / METER, (j + 0.5) * h / METER)` rounded down. `px` is the frame's
+## bytes, four a pixel.
+pub fn metered(px List[u8], w int, h int) float
+    requires px.len() >= w * h * 4
+    mut sum := 0.0
+    for j in 0..METER
+        y := (((j.to_float() + 0.5) * h.to_float() / METER.to_float()).to_int()).min(h - 1)
+        for i in 0..METER
+            x := (((i.to_float() + 0.5) * w.to_float() / METER.to_float()).to_int()).min(w - 1)
+            at := (y * w + x) * 4
+            sum += 0.2126 * (px[at].to_int().to_float() / 255.0).pow(2.2)
+                + 0.7152 * (px[at + 1].to_int().to_float() / 255.0).pow(2.2)
+                + 0.0722 * (px[at + 2].to_int().to_float() / 255.0).pow(2.2)
+    sum / (METER * METER).to_float()
+
+## The eye for the next frame (std.gfx3d.77), from the `eye` the last frame
+## was drawn with and how bright it came out (`metered`): `eye * (aim /
+## seen)` to the power `speed`, where `seen` is at least 0.001, held between
+## `least` and `most`. With `cut` it is `aim / seen` held so.
+pub fn eye_next(how Adapt, eye float, seen float) float
+    ratio := how.aim / seen.max(0.001)
+    next := if how.cut then ratio else eye * ratio.pow(how.speed.max(0.0).min(1.0))
+    next.max(how.least).min(how.most)
+
+## The scene's `Adapt`, when it has a grade that adapts.
+pub fn Scene.adapting(self) Adapt?
+    g := self.grade else return none
+    g.adapt
+
+## The scene's grade as a renderer whose eye is `eye` draws with it
+## (std.gfx3d.77): the exposure times `eye` when the grade adapts.
+pub fn Scene.eyed(self, eye float) Grade?
+    g := self.grade else return none
+    if g.adapt == none
+        return g
+    Grade(exposure: g.exposure * eye, tone: g.tone, adapt: g.adapt)
 
 ## `exposure` and the number of `tone`, as a GPU's frame block takes them: the
-## number is 0 for no grade.
-pub fn Scene.graded(self)(float, float)
-    g := self.grade else return (1.0, 0.0)
+## number is 0 for no grade. The exposure is times `eye` when the grade adapts
+## (std.gfx3d.77).
+pub fn Scene.graded(self, eye float = 1.0)(float, float)
+    g := self.eyed(eye) else return (1.0, 0.0)
     number := match g.tone
         Tone.Clamp => 1.0
         Tone.Reinhard => 2.0
@@ -833,6 +896,12 @@ pub struct Scene
     pub occlusion Occlusion? = none
     ## A glow around what is bright, over everything drawn (std.gfx3d.46).
     pub bloom Bloom? = none
+    ## Each frame mixed with the one before, to still what flickers as the
+    ## view moves (std.gfx3d.70).
+    pub smoothing Smoothing? = none
+    ## The finished frame's colors graded: saturation, contrast, a tint and
+    ## darker corners (std.gfx3d.76).
+    pub look Look? = none
     ## How wet the weather has made things, 0 dry to 1 soaked: surfaces that
     ## face up get darker, shinier and glossier (std.gfx3d.49).
     pub wetness float = 0.0
@@ -1288,6 +1357,47 @@ pub struct Veil
     ## It is whole up to four fifths of this distance from the eye and gone
     ## from this distance on.
     pub far float = 0.0
+    ## Water (std.gfx3d.69): what lies behind shows less the deeper it lies,
+    ## down to 37 of 100 at this distance behind, and not at all at a glance
+    ## along the surface.
+    pub deep float = 0.0
+    ## How steep the ripples are that turn the light on it, 0 for none.
+    pub waves float = 0.0
+    ## How far the longest ripple reaches from crest to crest.
+    pub span float = 4.0
+    ## How fast the ripples run with `Scene.time`.
+    pub speed float = 1.0
+
+## The four ripples of water (std.gfx3d.69): each a direction over the
+## ground, how many crests it has in a `span`, how fast it runs and its share
+## of the slope.
+pub RIPPLES := [
+    (0.9578, 0.2873, 1.0, 1.0, 0.44),
+    (-0.3714, 0.9285, 2.3, 1.7, 0.27),
+    (0.7071, -0.7071, 3.7, 2.3, 0.18),
+    (-0.9762, -0.2169, 5.9, 3.1, 0.11),
+]
+
+## The slope of rippled water at (`x`, `z`), towards x and towards z, before
+## `Veil.waves` scales it (std.gfx3d.69).
+pub fn ripple(x float, z float, time float, span float, speed float)(float, float)
+    mut sx := 0.0
+    mut sz := 0.0
+    for dx, dz, crests, rate, part in RIPPLES
+        c := ((x * dx + z * dz) * crests * 6.2832 / span.max(0.001) + time * speed * rate).cos()
+        sx += c * part * dx
+        sz += c * part * dz
+    (sx, sz)
+
+## The normal `n` of water with ripples `waves` steep (std.gfx3d.69).
+pub fn rippled(n Vec3, slope (float, float), waves float) Vec3
+    n.minus(v3(slope.0 * waves, 0.0, slope.1 * waves)).unit()
+
+## How much water hides at a glance (std.gfx3d.69): the fifth power of one
+## less how squarely `sight`, towards the eye, meets the normal `n`.
+pub fn glance(n Vec3, sight Vec3) float
+    g := 1.0 - n.dot(sight).max(0.0).min(1.0)
+    g * g * g * g * g
 
 ## How many veils a scene has (std.gfx3d.68).
 pub MAX_VEILS := 6
@@ -1320,11 +1430,11 @@ pub fn Scene.veiled(self) bool
 ## Whether a veil that is drawn fades where it meets a surface, so that the
 ## frame's depths have to be kept to be read.
 pub fn Scene.veils_meet(self) bool
-    if not self.veils.any(|v| v.meet > 0.0)
+    if not self.veils.any(|v| v.meet > 0.0 or v.deep > 0.0)
         return false
     for n in 0..self.items.len()
         if v := self.veil_of(n)
-            if v.meet > 0.0
+            if v.meet > 0.0 or v.deep > 0.0
                 return true
     false
 
@@ -1332,7 +1442,11 @@ pub fn Scene.veils_meet(self) bool
 ## distance from the nearest thing drawn, along the camera's direction:
 ## `b * z / (1 + d * z)` (`depth_gap`). Zeros for a camera with no inverse.
 pub fn Camera.depth_curve(self)(float, float)
-    inv := self.view_proj.inverse() else return (0.0, 0.0)
+    curve_of(self.view_proj)
+
+## `Camera.depth_curve` of the camera with the matrix `view_proj`.
+pub fn curve_of(view_proj Mat4)(float, float)
+    inv := view_proj.inverse() else return (0.0, 0.0)
     m := inv.m
     mut far := List[float]()
     for z in [0.0, 0.5, 1.0]
@@ -1355,8 +1469,10 @@ pub fn depth_gap(curve (float, float), z float, behind float) float
 
 ## The share of itself a veil shows (std.gfx3d.68) with `gap` between it and
 ## the surface behind and `dist` from the eye.
-pub fn veil_share(v Veil, gap float, dist float) float
+pub fn veil_share(v Veil, gap float, dist float, glancing float = 0.0) float
     mut k := 1.0
+    if v.deep > 0.0
+        k = 1.0 - (0.0 - gap.max(0.0) / v.deep).exp() * (1.0 - glancing)
     if v.meet > 0.0
         k = k * (gap / v.meet).max(0.0).min(1.0)
     if v.near > 0.0
@@ -1365,13 +1481,17 @@ pub fn veil_share(v Veil, gap float, dist float) float
         k = k * ((v.far - dist) * 5.0 / v.far).max(0.0).min(1.0)
     k
 
-## The 32 floats a GPU's frame block holds for the veils: the depth curve,
-## then for each slot 1 to 7 the veil's `meet`, `near`, `far` and 1 for `add`.
+## The 64 floats a GPU's frame block holds for the veils: the depth curve and
+## the time, then for each slot 1 to 7 the veil's `meet`, `near`, `far` and 1
+## for `add`; and 32 floats on, its `deep`, `waves`, `span` and `speed`.
 pub fn Scene.veil_block(self) List[float]
-    mut out := [0.0 for _ in 0..32]
+    mut out := [0.0 for _ in 0..64]
     curve := self.camera.depth_curve()
     out[0] = curve.0
     out[1] = curve.1
+    out[2] = self.time
+    for k in 0..8
+        out[34 + k * 4] = 1.0
     for k in 0..self.veils.len().min(MAX_VEILS)
         v := self.veils[k]
         # With no curve nothing is known of the gap.
@@ -1379,6 +1499,10 @@ pub fn Scene.veil_block(self) List[float]
         out[5 + k * 4] = v.near.max(0.0)
         out[6 + k * 4] = v.far.max(0.0)
         out[7 + k * 4] = if v.add then 1.0 else 0.0
+        out[36 + k * 4] = if curve.0 == 0.0 then 0.0 else v.deep.max(0.0)
+        out[37 + k * 4] = v.waves
+        out[38 + k * 4] = v.span.max(0.001)
+        out[39 + k * 4] = v.speed
     out
 
 ## How many times larger than the texture its patches are (std.gfx3d.66).
@@ -3640,6 +3764,10 @@ pub struct Occlusion
     ## `CONTACT_SHARE` of `radius`, which darkens the line where a thing stands
     ## on the floor (std.gfx3d.61).
     pub contact float = 0.0
+    ## Worked out for every second pixel each way and spread over the others
+    ## by how well their distances fit (std.gfx3d.71): about a third of the
+    ## work, a slightly softer shade.
+    pub half bool = false
 
 ## How wide the tighter shade of `Occlusion.contact` is, as a share of `radius`.
 pub CONTACT_SHARE := 0.25
@@ -3782,7 +3910,8 @@ pub fn Mat4.inverse(self) Mat4?
 
 ## What a renderer needs to shade a `w` by `h` picture's creases, or `none`
 ## when the scene asks for none: 32 floats, the matrix from the picture back to
-## the world, then `radius`, `strength`, `w` and `h`, then zeros. The picture's
+## the world, then `radius`, `strength`, `w` and `h`, then what `contact` and
+## `half` need, then zeros. The picture's
 ## x and y run from -1 to 1 with y up, and its depth from 0 to 1.
 pub fn Scene.occlusion_block(self, w int, h int) List[float]?
     how := self.occlusion else return none
@@ -3791,10 +3920,20 @@ pub fn Scene.occlusion_block(self, w int, h int) List[float]?
     back := self.camera.view_proj.inverse() else return none
     mut out := back.m
     out.extend([how.radius, how.strength, w.to_float(), h.to_float()])
-    # The tighter shade (std.gfx3d.61): its strength and its radius.
+    # The tighter shade (std.gfx3d.61): its strength and its radius. Then 1
+    # for `half` (std.gfx3d.71), a zero, and the camera's `depth_curve`.
     out.extend([how.contact.max(0.0), how.radius * CONTACT_SHARE])
-    out.extend([0.0 for _ in 0..10])
+    curve := self.camera.depth_curve()
+    out.extend([if how.half then 1.0 else 0.0, 0.0, curve.0, curve.1])
+    out.extend([0.0 for _ in 0..6])
     out
+
+## Whether the scene's ambient occlusion is worked out at half size
+## (std.gfx3d.71).
+pub fn Scene.occlusion_half(self) bool
+    if how := self.occlusion
+        return how.half
+    false
 
 # ---- Bloom (std.gfx3d.46) ----
 
@@ -3809,6 +3948,183 @@ pub struct Bloom
 
 ## The glow is worked out on a picture this many times smaller each way.
 pub BLOOM_SHRINK := 8
+
+## Smoothing over frames (std.gfx3d.70): a pixel keeps `keep` of what the frame
+## before showed at the place it shows now, held between the least and the
+## most of the nine pixels around it in this frame, where the frame before
+## showed a surface at the same distance there.
+pub struct Smoothing
+    pub keep float = 0.9
+    ## Whether the view is shaken by part of a pixel from frame to frame
+    ## (`shake_at`), so that a view that stands still is smoothed too: an edge
+    ## and a thin line come to what many samples a pixel would give.
+    pub shake bool = true
+    ## A frame that takes nothing from the one before: the first after a cut.
+    pub cut bool = false
+
+## Colour grading (std.gfx3d.76): what is done to every pixel of the finished
+## frame, after bloom and smoothing and before a window's overlay. The values
+## that change nothing are the defaults.
+pub struct Look
+    ## Each channel is multiplied by the tint's: 0xffe8d0 warms the frame.
+    pub tint int = 0xffffff
+    ## 0 is grey, 1 as drawn, more is more colorful.
+    pub saturation float = 1.0
+    ## How far values are pushed from the middle: less than 1 is flatter.
+    pub contrast float = 1.0
+    ## How much darker the corners are, 0 to 1: a corner keeps `1 - vignette`.
+    pub vignette float = 0.0
+
+## What colour grading needs for a frame `w` by `h` (std.gfx3d.76), or `none`
+## when the scene has no look or one that changes nothing: the tint's red,
+## green and blue, the saturation, the contrast, the vignette, `w` and `h`.
+pub fn Scene.look_block(self, w int, h int) List[float]?
+    how := self.look else return none
+    if (how.tint & 0xffffff) == 0xffffff
+        and how.saturation == 1.0
+        and how.contrast == 1.0
+        and how.vignette == 0.0
+        return none
+    [
+        ((how.tint >> 16) & 255).to_float() / 255.0,
+        ((how.tint >> 8) & 255).to_float() / 255.0,
+        (how.tint & 255).to_float() / 255.0,
+        how.saturation,
+        how.contrast,
+        how.vignette,
+        w.to_float(),
+        h.to_float(),
+    ]
+
+## The pixel `x`, `y` graded (std.gfx3d.76): `r`, `g` and `b` are its screen
+## values from 0 to 1 and `block` is from `Scene.look_block`.
+pub fn looked(block List[float], r float, g float, b float, x int, y int)(float, float, float)
+    tr := r * block[0]
+    tg := g * block[1]
+    tb := b * block[2]
+    grey := 0.2126 * tr + 0.7152 * tg + 0.0722 * tb
+    dx := (x.to_float() + 0.5) / block[6] * 2.0 - 1.0
+    dy := (y.to_float() + 0.5) / block[7] * 2.0 - 1.0
+    dim := 1.0 - block[5] * (dx * dx + dy * dy) * 0.5
+    ((((grey + (tr - grey) * block[3] - 0.5) * block[4] + 0.5) * dim).max(0.0).min(1.0), (((grey + (tg - grey) * block[3] - 0.5) * block[4] + 0.5) * dim).max(0.0).min(1.0), (((grey + (tb - grey) * block[3] - 0.5) * block[4] + 0.5) * dim).max(0.0).min(1.0))
+
+## What smoothing over frames needs (std.gfx3d.70), or `none` when it is off
+## or has no frame to take from: the 16 numbers that take a pixel's middle and
+## depth in this frame to its place and depth, times a fourth number, in the
+## frame drawn with the camera matrix `before`, then `keep`, the width and
+## height, and that camera's `curve_of`.
+pub fn Scene.smooth_block(self, before Mat4?, w int, h int) List[float]?
+    how := self.smoothing else return none
+    was := before else return none
+    if how.cut or how.keep <= 0.0
+        return none
+    back := self.camera.view_proj.inverse() else return none
+    fw := w.to_float()
+    fh := h.to_float()
+    to_clip := Mat4(m: [
+        2.0 / fw,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        -2.0 / fh,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        -1.0,
+        1.0,
+        0.0,
+        1.0,
+    ])
+    to_pixel := Mat4(m: [
+        fw / 2.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0 - fh / 2.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        fw / 2.0,
+        fh / 2.0,
+        0.0,
+        1.0,
+    ])
+    mut out := to_pixel.mul(was).mul(back).mul(to_clip).m
+    curve := curve_of(was)
+    out.extend([how.keep.min(0.98), fw, fh, 0.0, curve.0, curve.1, 0.0, 0.0])
+    out
+
+## Where the frame before showed what the pixel with its middle at (`x`, `y`)
+## and depth `z` shows now, and at which depth (1, no surface, for a `z` of
+## 1), by `Scene.smooth_block`; `none` behind that camera.
+pub fn smooth_from(block List[float], x float, y float, z float)(float, float, float)?
+    qw := block[3] * x + block[7] * y + block[11] * z + block[15]
+    if qw <= 1.0e-6
+        return none
+    ((block[0] * x + block[4] * y + block[8] * z + block[12]) / qw, (block[1] * x + block[5] * y + block[9] * z + block[13]) / qw, (if z >= 1.0 then 1.0 else (block[2] * x + block[6] * y + block[10] * z + block[14]) / qw))
+
+## By how much of a pixel, to the right and up, the view is shaken in frame
+## number `count` of smoothing over frames (std.gfx3d.70): eight places in
+## turn, each from -0.5 to under 0.5, that fill a pixel evenly (the sequence
+## that halves, against the one that thirds).
+pub fn shake_at(count int)(float, float)
+    n := count.max(0) % 8 + 1
+    mut x := 0.0
+    mut part := 0.5
+    mut left := n
+    while left > 0
+        if left % 2 == 1
+            x += part
+        part = part / 2.0
+        left = left / 2
+    mut y := 0.0
+    part = 1.0 / 3.0
+    left = n
+    while left > 0
+        y += (left % 3).to_float() * part
+        part = part / 3.0
+        left = left / 3
+    (x - 0.5, y - 0.5)
+
+## The camera's matrix for frame number `count` of a `w` by `h` picture: the
+## camera's own, moved by `shake_at` when the scene smooths over frames with
+## `shake` (std.gfx3d.70).
+pub fn Scene.shaken(self, count int, w int, h int) Mat4
+    how := self.smoothing else return self.camera.view_proj
+    if not how.shake
+        return self.camera.view_proj
+    sx, sy := shake_at(count)
+    kx := 2.0 * sx / w.to_float()
+    ky := 2.0 * sy / h.to_float()
+    mut m := self.camera.view_proj.m
+    for c in 0..4
+        m[c * 4] = m[c * 4] + kx * m[c * 4 + 3]
+        m[c * 4 + 1] = m[c * 4 + 1] + ky * m[c * 4 + 3]
+    Mat4(m: m)
+
+## Whether the depth `found` in the frame before is the surface expected at
+## depth `expected` there (std.gfx3d.70): their distances by that frame's
+## curve differ by no more than a twentieth of the expected one and 0.02, or
+## both are no surface at all (a depth of 1).
+pub fn smooth_same(block List[float], found float, expected float) bool
+    if found >= 1.0 or expected >= 1.0
+        return found >= 1.0 and expected >= 1.0
+    a := block[20] * found / (1.0 + block[21] * found)
+    b := block[20] * expected / (1.0 + block[21] * expected)
+    (a - b).abs() <= 0.05 * b.abs() + 0.02
+
+## One color channel smoothed (std.gfx3d.70): `now` with `keep` of `before`
+## held between `low` and `high`, all in 0 to 1.
+pub fn smooth_mix(now float, before float, low float, high float, keep float) float
+    now + (before.max(low).min(high) - now) * keep
 
 ## How many texels of the small picture the blur reaches to each side.
 pub BLOOM_TAPS := 12
@@ -3847,3 +4163,247 @@ pub fn Scene.bloom_block(self, w int, h int) List[float]?
     out.extend(bloom_weights(sigma))
     out.extend([0.0 for _ in 0..11])
     out
+
+## A sky worked out from the air (std.gfx3d.72): sunlight scattered once by the
+## air and its haze on the way to the eye, with one layer of clouds lit by the
+## sun. `sky_faces` gives its six pictures for `environment`, so the drawn sky,
+## mirrors, sky light and bounced light all take it.
+pub struct Sky
+    ## The direction to the sun; below the horizon gives dusk, then night.
+    pub sun Vec3
+    ## Dust and damp in the air: 1 a clear day, more whitens the sky near the
+    ## horizon and widens the glow around the sun.
+    pub haze float = 1.0
+    ## The share of the sky that clouds cover, 0 to 1.
+    pub clouds float = 0.0
+    ## How many cloud lumps cross the sky overhead.
+    pub lumps float = 3.0
+    ## Which clouds: the same number gives the same sky.
+    pub seed int = 1
+    ## How bright the pictures are: the light of the sky times this, then
+    ## rolled off towards white.
+    pub bright float = 1.0
+
+## The round ground and the top of the air in kilometres, and how fast the
+## air (per colour) and the haze thin out with height.
+SKY_GROUND := 6360.0
+SKY_TOP := 6420.0
+SKY_AIR_HIGH := 8.0
+SKY_HAZE_HIGH := 1.2
+SKY_STEPS := 12
+SKY_SUN_STEPS := 6
+SKY_SUN_LIGHT := 20.0
+SKY_REFILL := 0.4
+
+## How far along `way` from `from` the ball of radius `r` about the origin
+## ends, or a negative number when the line misses it.
+fn sky_reach(from Vec3, way Vec3, r float) float
+    b := from.dot(way)
+    c := from.dot(from) - r * r
+    d := b * b - c
+    if d < 0.0
+        return -1.0
+    d.sqrt() - b
+
+## The air and the haze between `from` and the top of the air along `way`, as
+## thicknesses: (air, haze). The second is negative when the ground is in the
+## way.
+fn sky_depth(from Vec3, way Vec3)(float, float)
+    far := sky_reach(from, way, SKY_TOP)
+    step := far / SKY_SUN_STEPS.to_float()
+    mut air := 0.0
+    mut haze := 0.0
+    for k in 0..SKY_SUN_STEPS
+        p := from.plus(way.times((k.to_float() + 0.5) * step))
+        high := p.length() - SKY_GROUND
+        if high < 0.0
+            return (air, -1.0)
+        air += (0.0 - high / SKY_AIR_HIGH).exp() * step
+        haze += (0.0 - high / SKY_HAZE_HIGH).exp() * step
+    (air, haze)
+
+## What is left of white light after `air` and `haze` thicknesses of
+## std.gfx3d.72, per colour.
+pub fn sky_left(air float, haze float, much float) Vec3
+    h := 0.021 * 1.1 * much * haze
+    v3(
+        (0.0 - 0.0058 * air - h).exp(),
+        (0.0 - 0.0135 * air - h).exp(),
+        (0.0 - 0.0331 * air - h).exp(),
+    )
+
+## The light of the clear sky `sky` towards `towards` (unit length, std.gfx3d.72)
+## in linear light, red, green and blue as x, y and z: twelve steps along the
+## sight line, each lit by the sun through the air above it. A direction below
+## the horizon gives the haze over far ground: the horizon's light under it,
+## turning further down into a quarter of the horizon's light away from the
+## sun.
+pub fn sky_light(sky Sky, towards Vec3) Vec3
+    if towards.y < 0.0
+        flat := v3(towards.x, 0.0, towards.z)
+        level := (if flat.length() < 0.0001 then v3(1.0, 0.0, 0.0) else flat.unit())
+        sunward := v3(sky.sun.x, 0.0, sky.sun.z)
+        away := (if sunward.length() < 0.0001 then v3(1.0, 0.0, 0.0) else sunward.unit().times(-1.0))
+        near := (towards.y * 12.0).exp()
+        return sky_light(sky, level)
+            .times(near)
+            .plus(sky_light(sky, away).times(0.25 * (1.0 - near)))
+    sun := sky.sun.unit()
+    eye := v3(0.0, SKY_GROUND + 0.002, 0.0)
+    far := sky_reach(eye, towards, SKY_TOP)
+    step := far / SKY_STEPS.to_float()
+    mu := towards.dot(sun)
+    air_share := 0.0596831 * (1.0 + mu * mu)
+    g := 0.76
+    base := 1.0 + g * g - 2.0 * g * mu
+    haze_share := 0.1193662 * (1.0 - g * g) * (1.0 + mu * mu) / ((2.0 + g * g) * base * base.sqrt())
+    mut air := 0.0
+    mut haze := 0.0
+    mut by_air := v3(0.0, 0.0, 0.0)
+    mut by_haze := v3(0.0, 0.0, 0.0)
+    for k in 0..SKY_STEPS
+        p := eye.plus(towards.times((k.to_float() + 0.5) * step))
+        high := (p.length() - SKY_GROUND).max(0.0)
+        da := (0.0 - high / SKY_AIR_HIGH).exp() * step
+        dh := (0.0 - high / SKY_HAZE_HIGH).exp() * step
+        air += da
+        haze += dh
+        above := sky_depth(p, sun)
+        if above.1 >= 0.0
+            # Light scattered more than once fills in much of what the air takes
+            # on the way to the eye: count that air at SKY_REFILL of its thickness.
+            left := sky_left(air * SKY_REFILL + above.0, haze + above.1, sky.haze)
+            by_air = by_air.plus(left.times(da))
+            by_haze = by_haze.plus(left.times(dh))
+    m := 0.021 * sky.haze * haze_share
+    v3(
+        (by_air.x * 0.0058 * air_share + by_haze.x * m) * SKY_SUN_LIGHT,
+        (by_air.y * 0.0135 * air_share + by_haze.y * m) * SKY_SUN_LIGHT,
+        (by_air.z * 0.0331 * air_share + by_haze.z * m) * SKY_SUN_LIGHT,
+    )
+
+## The sunlight that reaches the ground under `sky` (std.gfx3d.72), in linear
+## light: white at noon, red at dusk, nothing once the sun is down.
+pub fn sky_sun(sky Sky) Vec3
+    above := sky_depth(v3(0.0, SKY_GROUND + 0.002, 0.0), sky.sun.unit())
+    if above.1 < 0.0
+        return v3(0.0, 0.0, 0.0)
+    sky_left(above.0, above.1, sky.haze).times(SKY_SUN_LIGHT)
+
+## A number from 0 to 1 for the place `x`, `y` of the lattice.
+fn sky_speck(x int, y int, seed int) float
+    mut n := ((x & 0xffff) * 374761393 + (y & 0xffff) * 668265263 + (seed & 0xffff) * 1442695041)
+        % 2147483648
+    n = ((n / 8192) ^ n) * 1274126177 % 2147483648
+    (n / 4096 % 1024).to_float() / 1023.0
+
+## Smooth noise from 0 to 1 at `x`, `y`, one lump a unit.
+fn sky_lump(x float, y float, seed int) float
+    px := x + 4096.0
+    py := y + 4096.0
+    cx := px.to_int()
+    cy := py.to_int()
+    fx := px - cx.to_float()
+    fy := py - cy.to_float()
+    sx := fx * fx * (3.0 - 2.0 * fx)
+    sy := fy * fy * (3.0 - 2.0 * fy)
+    a := sky_speck(cx, cy, seed)
+    b := sky_speck(cx + 1, cy, seed)
+    c := sky_speck(cx, cy + 1, seed)
+    d := sky_speck(cx + 1, cy + 1, seed)
+    (a + (b - a) * sx) * (1.0 - sy) + (c + (d - c) * sx) * sy
+
+## How thick the clouds of `sky` are over the place `x`, `y` of their layer,
+## 0 to 1 (std.gfx3d.72): four sizes of lumps, and the share `sky.clouds` of
+## the layer above nothing.
+pub fn sky_cloud(sky Sky, x float, y float) float
+    sky_heap(sky, x, y).min(1.0)
+
+## `sky_cloud` before it is held to 1: more where the cloud is deeper.
+fn sky_heap(sky Sky, x float, y float) float
+    if sky.clouds <= 0.0
+        return 0.0
+    mut sum := 0.0
+    mut size := 1.0
+    mut weight := 0.5333
+    for k in 0..4
+        sum += sky_lump(x * size, y * size, sky.seed + k * 17) * weight
+        size = size * 2.0
+        weight = weight * 0.5
+    # The noise gathers about a half, so the level that leaves the share
+    # `clouds` above it moves slowly near a half and fast at the ends.
+    t := 0.5 - sky.clouds.min(1.0)
+    least := 0.5 + t * 0.3 + t * t * t * 1.2
+    ((sum - least) / 0.18).max(0.0)
+
+## What `sky_faces` works out once for a sky.
+struct SkyKit
+    sun Vec3
+    sunlight Vec3
+    overhead Vec3
+
+## The light of `sky` towards `towards` with its sun and clouds, in linear
+## light.
+fn sky_seen(sky Sky, kit SkyKit, towards Vec3) Vec3
+    mut out := sky_light(sky, towards)
+    mut open := 1.0
+    if sky.clouds > 0.0 and towards.y > 0.01
+        # The layer is flat, one unit up; far clouds fade into the air.
+        k := sky.lumps / (towards.y + 0.12)
+        x := towards.x * k
+        y := towards.z * k
+        heap := sky_heap(sky, x, y)
+        thick := heap.min(1.0)
+        if thick > 0.0
+            # Less sun where more cloud lies towards it.
+            shade := sky_cloud(sky, x + kit.sun.x * 0.35, y + kit.sun.z * 0.35)
+            lit := (0.0 - 1.6 * shade).exp() * 0.08 + 0.012
+            # A deep cloud is darker underneath.
+            under := (0.0 - 0.3 * (heap - 1.0).max(0.0)).exp()
+            cloud := kit.sunlight.times(lit).plus(kit.overhead.times(0.9)).times(under)
+            share := thick * (0.0 - 0.02 / (towards.y * towards.y + 0.0004)).exp()
+            out = out.times(1.0 - share).plus(cloud.times(share))
+            open = 1.0 - share
+    # The sun: a soft disc, wider than the real one so that a small picture holds it.
+    near := (towards.dot(kit.sun) - 0.9994) / 0.0004
+    if near > 0.0 and towards.y >= 0.0
+        out = out.plus(kit.sunlight.times(near.min(1.0) * 6.0 * open))
+    out
+
+## A light as a screen value, 0 to 255: rolled off towards white, then coded
+## with a gamma of 2.2.
+fn sky_byte(light float, bright float) u8
+    rolled := 1.0 - (0.0 - light.max(0.0) * bright).exp()
+    (rolled.pow(1.0 / 2.2) * 255.0 + 0.5).to_int().min(255).to_u8()
+
+## The six pictures of `sky`, `size` on a side, in the order `environment`
+## takes them (std.gfx3d.72). The work is `size` squared times six sight
+## lines of `sky_light`: about a quarter of a second at 128, so build it when
+## the sun or the clouds change and not every frame.
+pub fn sky_faces(sky Sky, size int = 128) List[image.Image] ! image.ImageError
+    requires size >= 1
+    probe := Sky(sun: sky.sun, haze: sky.haze)
+    kit := SkyKit(
+        sun: sky.sun.unit(),
+        sunlight: sky_sun(sky),
+        overhead: sky_light(probe, v3(0.0, 1.0, 0.0)),
+    )
+    mut faces := List[image.Image]()
+    for side in 0..6
+        mut px := List[u8]()
+        for y in 0..size
+            for x in 0..size
+                d := cube_towards(
+                    side,
+                    (x.to_float() + 0.5) / size.to_float(),
+                    (y.to_float() + 0.5) / size.to_float(),
+                ).unit()
+                c := sky_seen(sky, kit, d)
+                px.extend([
+                    sky_byte(c.x, sky.bright),
+                    sky_byte(c.y, sky.bright),
+                    sky_byte(c.z, sky.bright),
+                    255.to_u8(),
+                ])
+        faces.push(image.image(size, size, bytes.from_list(px))?)
+    faces

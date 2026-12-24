@@ -71,7 +71,12 @@ if [ "${1:-linux}" = linux ]; then
     fi
 fi
 # The GPU's pictures against the CPU's: Vulkan on Linux, Metal on a Mac.
-run ./ail run tools/job3d/gpu.ail
+# A line that ends in `false` is a check that failed, whatever the program returns.
+step "./ail run tools/job3d/gpu.ail"
+./ail run tools/job3d/gpu.ail 2>&1 | tee /tmp/gfx3d_gpu.txt
+[ "${PIPESTATUS[0]}" = 0 ] || { echo "FAILED: ./ail run tools/job3d/gpu.ail"; fail=1; }
+wrong=$(grep -c 'false$' /tmp/gfx3d_gpu.txt)
+[ "$wrong" = 0 ] || { echo "FAILED: gpu.ail has $wrong lines that end in false"; fail=1; }
 # A large world: what a frame costs, and a frame that hands over a mesh or a picture.
 run ./ail run tools/job3d/world.ail
 run ./ail check --no-tests tools/job3d/metal.ail

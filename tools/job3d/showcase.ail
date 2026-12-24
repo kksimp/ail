@@ -227,41 +227,6 @@ fn bark(seed int) image.Image ! image.ImageError
             high.push(lumps(x, y / 6, 4, 32, seed))
     bumps(high, n, 3.0)
 
-## One side of the dusk around the scene: blue above, warm near the horizon
-## and warmest towards the sun, a dim haze below.
-fn dusk(side int) image.Image ! image.ImageError
-    n := 128
-    sun := gfx3d.v3(0.45, 0.0, -0.8).unit()
-    mut px := List[u8]()
-    for y in 0..n
-        for x in 0..n
-            d := gfx3d
-                .cube_towards(
-                    side,
-                    (x.to_float() + 0.5) / n.to_float(),
-                    (y.to_float() + 0.5) / n.to_float(),
-                )
-                .unit()
-            warm := (0.5 + 0.5 * (d.x * sun.x + d.z * sun.z)).max(0.0)
-            low := 1.0 - d.y.abs().min(1.0)
-            near := low * low * low
-            mut r := 0.16 + near * (0.50 + 0.50 * warm * warm - 0.16)
-            mut g := 0.22 + near * (0.40 + 0.28 * warm * warm - 0.22)
-            mut b := 0.42 + near * (0.46 - 0.26 * warm - 0.42)
-            if d.y < 0.0
-                # Below the horizon: the haze over the ground, darker further down.
-                under := (1.0 + d.y * 6.0).max(0.0)
-                r = 0.16 + (r - 0.16) * under
-                g = 0.17 + (g - 0.17) * under
-                b = 0.22 + (b - 0.22) * under
-            px.extend([
-                (r * 255.0).to_int().to_u8(),
-                (g * 255.0).to_int().to_u8(),
-                (b * 255.0).to_int().to_u8(),
-                255.to_u8(),
-            ])
-    image.image(n, n, bytes.from_list(px))
-
 ## A soft round puff: white, clear towards its edge, uneven inside.
 fn puff(seed int) image.Image ! image.ImageError
     n := 64
@@ -291,9 +256,8 @@ fn square() gfx3d.Mesh
     )
 
 fn kit(mut r render.Renderer) Kit ! image.ImageError
-    mut faces := List[image.Image]()
-    for side in 0..6
-        faces.push(dusk(side)?)
+    # The dusk around the scene: a low sun, some haze and broken cloud.
+    faces := gfx3d.sky_faces(gfx3d.Sky(sun: gfx3d.v3(0.45, 0.07, -0.8), clouds: 0.4, bright: 0.3))?
     ground := road(23)?
     Kit(
         slab: r.add_mesh(gfx3d.box(1.0, 1.0, 1.0)),
@@ -443,10 +407,47 @@ fn street(k Kit, on bool, aspect float) gfx3d.Scene
         smoke(mut scene, k)
     scene
 
-## Smoke rising from the first barrel and a glow round each lamp's head
+## Smoke rising from the first barrel, a glow round each lamp's head and a pond
 ## (std.gfx3d.68), after every other item.
 fn smoke(mut scene gfx3d.Scene, k Kit)
-    scene.veils = [gfx3d.Veil(meet: 0.5, near: 2.0), gfx3d.Veil(add: true, meet: 0.4)]
+    scene.veils = [
+        gfx3d.Veil(meet: 0.5, near: 2.0),
+        gfx3d.Veil(add: true, meet: 0.4),
+        gfx3d.Veil(deep: 0.2, waves: 0.18, span: 1.2),
+    ]
+    # A pond (std.gfx3d.69): a stone rim, a bed that rises out of the water at
+    # one end, and the water.
+    mid := gfx3d.v3(4.3, 0.0, 4.4)
+    for dx, dz, sx, sz in [
+        (0.0, -1.2, 4.0, 0.25),
+        (0.0, 1.2, 4.0, 0.25),
+        (-2.0, 0.0, 0.25, 2.65),
+        (2.0, 0.0, 0.25, 2.65),
+    ]
+        scene.items.push(gfx3d.Instance(
+            mesh: k.slab,
+            at: gfx3d.v3(mid.x + dx, 0.15, mid.z + dz),
+            color: 0x7a7670,
+            scale: gfx3d.v3(sx, 0.3, sz),
+        ))
+    scene.items.push(gfx3d.Instance(
+        mesh: k.slab,
+        at: gfx3d.v3(mid.x, 0.1, mid.z),
+        color: 0xa89868,
+        scale: gfx3d.v3(3.8, 0.1, 2.2),
+        roll: 0.09,
+    ))
+    scene.items.push(gfx3d.Instance(
+        mesh: k.square,
+        at: gfx3d.v3(mid.x, 0.2, mid.z),
+        color: 0x0c3038,
+        scale: gfx3d.v3(3.8, 2.2, 1.0),
+        pitch: -1.5708,
+        shine: 0.9,
+        gloss: 64.0,
+        casts: false,
+        veil: 2,
+    ))
     for n in 0..10
         t := n.to_float() / 9.0
         scene.items.push(gfx3d.Instance(
@@ -562,6 +563,8 @@ fn main() !
     lines.push(Line(name: "ambient occlusion", scene: one))
     one.occlusion = on.occlusion
     lines.push(Line(name: "the same with the contact shade", scene: one))
+    one.occlusion = gfx3d.Occlusion(radius: 0.6, contact: 1.5, half: true)
+    lines.push(Line(name: "the same at half size", scene: one))
     one = off
     one.bloom = on.bloom
     lines.push(Line(name: "bloom", scene: one))
@@ -595,7 +598,16 @@ fn main() !
     lines.push(Line(name: "bump and roughness maps", scene: one))
     one = off
     smoke(mut one, k)
-    lines.push(Line(name: "smoke and glows (soft see-through)", scene: one))
+    lines.push(Line(name: "smoke, glows and a pond (soft see-through, water)", scene: one))
+    one = off
+    one.smoothing = gfx3d.Smoothing()
+    lines.push(Line(name: "smoothing over frames", scene: one))
+    one = off
+    one.look = gfx3d.Look(tint: 0xfff0e0, saturation: 1.15, contrast: 1.1, vignette: 0.3)
+    lines.push(Line(name: "colour grading", scene: one))
+    one = off
+    one.grade = gfx3d.Grade(adapt: gfx3d.Adapt())
+    lines.push(Line(name: "tone mapping with eye adapting", scene: one))
     lines.push(Line(name: "everything on", scene: on))
     # A graphics card drops to its idle clock when it has little to do, and
     # then every frame takes several times as long. So the lines are drawn in

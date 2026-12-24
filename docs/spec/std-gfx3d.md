@@ -727,6 +727,132 @@ The depth a GPU compares with is the one at the pixel's middle, and with a
 camera whose matrix cannot be turned back (`Camera.depth_curve` gives zeros)
 `meet` does nothing. *(ADR 1740)*
 
+**std.gfx3d.69** — Water is an item with a veil (std.gfx3d.68) whose `deep` or
+`waves` is set. With `deep` above 0 the veil's share is first
+`1 - exp(-gap / deep) * (1 - glance)`, in place of 1, where `gap` is as for
+`meet`, not below 0, and `glance` is `(1 - c)^5` with `c` the cosine between
+the surface's normal and the direction to the eye, held to 0 to 1
+(`glance`, `veil_share`): what lies behind shows through 37 of 100 at `deep`
+behind the surface seen squarely, less the deeper it lies, and not at all
+along the surface, where water is a mirror. The item's own `color`, `shine`
+and `gloss` are the water's (std.gfx3d.48, .50 and .57 give what it
+mirrors). With `waves` other than 0 the normal is turned by ripples before
+any light is worked out: it becomes the unit vector of
+`n - waves * (sx, 0, sz)` (`rippled`), where `(sx, sz)` is the sum over the
+four `RIPPLES` (direction `(dx, dz)`, `crests`, `rate`, `part`) of
+`cos((x * dx + z * dz) * crests * 6.2832 / span + time * speed * rate) * part
+* (dx, dz)` at the pixel's place `(x, z)` in the world (`ripple`), `time`
+being `Scene.time` and `span` at least 0.001. The ripples are meant for a
+surface that lies flat. *(ADR 1741)*
+
+**std.gfx3d.70** — With `Scene.smoothing` set, a renderer keeps the frame it
+shows and the depths of its solid items, and the next frame of the same size
+is smoothed with it after everything else of the frame, before the overlay.
+With `Smoothing.shake` (the default) the items and particles of frame number
+`n`, counted from 0 at the renderer's first smoothed frame and again from a
+frame with `cut`, are drawn moved by `shake_at(n)` pixels to the right and up
+(`Scene.shaken`): eight places in turn, each from -0.5 to under 0.5 of a
+pixel, the numbers 1 to 8 written in twos and in threes and turned about the
+point. Everything else of the frame (the sky, shadows, what reads the depths)
+is worked out with the camera as given. For a pixel with depth `z` at its
+middle `(x, y)`, the matrix `to_pixel * before * inverse(view_proj) *
+to_clip`, of this frame's camera and the one `before`, both as given, gives
+its place `(qx, qy)` and depth `qz` in the frame before (`smooth_block`,
+`smooth_from`); `qz` is 1, no surface, when `z` is 1. The pixel changes only
+when that place lies in the picture, in front of that camera, and one of the
+nine pixels about it showed in the frame before the same surface
+(`smooth_same`): none when `qz` is 1, otherwise one whose distance from that
+camera differs from the expected one, of `qz`, by no more than a twentieth of
+it and 0.02. Then each of red, green and blue becomes `now + (held - now) *
+keep` (`smooth_mix`), where `held` is the frame before read between the four
+pixels around the place, kept between the least and the most of the nine
+pixels around the pixel in this frame, and `keep` is `Smoothing.keep`, at
+most 0.98. Every other pixel, the first frame, a frame of another size and a
+frame with `cut` set are left as drawn. So a view that stands still comes,
+with the shake, to what many samples a pixel would show, an edge or a line
+thinner than a pixel included, and without it is not changed. Nothing follows
+an item's own movement: where a surface comes into view the pixel is this
+frame's, so a moving item leaves no trail, and a surface that moves within
+itself (a patterned item sliding along its own plane) loses contrast at its
+edges of color while it moves, the more the larger `keep`. Alpha is not
+changed. A renderer drawing without smoothing leaves what it kept, and the
+count of frames, alone. *(ADR 1745)*
+
+**std.gfx3d.71** — With `Occlusion.half` the shade of std.gfx3d.45 and .61 is
+worked out for every second pixel each way and spread over the others. For a
+`w` by `h` picture the shares are `(w + 1) / 2` by `(h + 1) / 2`: share
+`(X, Y)` is that of the pixel `(2X, 2Y)`, with the ring turned by
+`occlusion_turn(X, Y)`. A pixel `(x, y)` with a surface at depth `d` then
+takes the mean of four shares, those at `X0 = max(x - 1, 0) / 2` and
+`min(X0 + 1, (w - 1) / 2)` and the same in y, each counted by
+`shaft_fit(own, far)`, `1 / (0.02 * own + |own - far|)`, of the pixel's own
+distance from the eye and that of the share's pixel (by `Camera.depth_curve`),
+and not at all where that pixel shows no surface; a pixel with no surface, or
+with no share that counts, is left as it is. The frame is multiplied by the
+mean as at full size. The shade is slightly softer than at full size, keeps
+to the surface it belongs to at an edge, and costs about a third of the
+work. *(ADR 1750)*
+
+**std.gfx3d.72** — `sky_faces(sky, size = 128)` is the six pictures of a sky
+worked out from the air, in the order `environment` takes them (std.gfx3d.50),
+so the drawn sky (std.gfx3d.56), mirrors, sky light and bounced light take it
+like any surroundings; a renderer has no part in it. `Sky` has `sun` (the
+direction to the sun), `haze` (1 by default, a clear day), `clouds` (the share
+of the sky covered, 0 by default), `lumps` (3), `seed` (1) and `bright` (1).
+`sky_light(sky, towards)` is the light of the clear sky towards a unit
+direction, in linear light: sunlight scattered once, summed over twelve even
+steps of the sight line from 2 m above a ground of radius 6,360 km to the top
+of the air at 6,420 km. The air scatters 0.0058, 0.0135 and 0.0331 a
+kilometre of red, green and blue at the ground and thins by `e` every 8 km,
+by `3 / (16 pi) * (1 + mu * mu)` of the angle to the sun; the haze scatters
+`0.021 * haze` and takes 1.1 times that, thins every 1.2 km, and scatters
+forwards (Henyey-Greenstein, `g` 0.76). Each step is lit by the sun, 20 units
+of white, through the air above it (six steps) and not at all where the
+ground is in the way; on the way to the eye the air counts at 0.4 of its
+thickness, standing in for light scattered more than once. A direction below
+the horizon gives `n` times the horizon's light under it plus `0.25 * (1 -
+n)` times the horizon's light straight away from the sun, with `n = exp(12 *
+towards.y)`. `sky_sun(sky)` is the sunlight left at the ground: white at
+noon, red when low, nothing once the ground hides the sun. `sky_cloud(sky, x,
+y)`, 0 to 1, is how thick the clouds are over a place of their flat layer:
+four sizes of smooth noise, of which about the share `clouds` is above
+nothing; the same `seed` gives the same clouds. A sight line with `towards.y`
+above 0.01 meets the layer at `towards.x` and `.z` times `lumps / (towards.y
++ 0.12)`; the cloud there is lit by the sun, less where more cloud lies
+towards it, and by the sky overhead, and fades into the air near the horizon.
+The sun is a soft disc about 2 degrees across, hidden by cloud. A picture's
+values are `1 - exp(-light * bright)` coded with a gamma of 2.2. The pictures
+for one `Sky` are the same on every host. *(ADR 1746)*
+
+**std.gfx3d.76** — `Scene.look`, `none` by default, grades the colors of the
+finished frame: after bloom (std.gfx3d.46) and smoothing (std.gfx3d.70), and
+before a window's overlay, which is not graded. `Look` has `tint` (0xffffff),
+`saturation` (1), `contrast` (1) and `vignette` (0). Each pixel's red, green
+and blue, as screen values from 0 to 1, are multiplied by the tint's; with
+`grey = 0.2126 r + 0.7152 g + 0.0722 b` of those, each becomes `grey + (c -
+grey) * saturation`, then `(c - 0.5) * contrast + 0.5`, then is multiplied by
+`1 - vignette * (dx * dx + dy * dy) / 2`, where `dx` and `dy` run from -1 to
+1 across the frame from the pixel's middle, and is held between 0 and 1
+(`looked`). Alpha is not changed. A look with the default values does
+nothing and costs nothing (`Scene.look_block` is `none`); `capture` draws
+without the look. *(ADR 1751)*
+
+**std.gfx3d.77** — `Grade.adapt`, `none` by default, lets the exposure follow
+how bright the frames come out. `Adapt` has `aim` (0.2), `least` (0.25),
+`most` (4), `speed` (0.05) and `cut` (false). A renderer keeps an eye, 1 at
+first. A frame of a scene that adapts is drawn with `Grade.exposure` times
+the eye, or times 1 with `cut`. The frame is then measured, after smoothing
+(std.gfx3d.70) and before the look (std.gfx3d.76): `metered` is the mean
+over `METER`, 16, by 16 pixels, the pixel of place `(i, j)` being `((i + 0.5)
+* w / 16, (j + 0.5) * h / 16)` rounded down, of `0.2126 r + 0.7152 g + 0.0722
+b` with each screen value decoded by a gamma of 2.2. The eye becomes
+`eye_next`: the eye the frame was drawn with times `(aim / seen)` to the
+power `speed`, or `aim / seen` itself with `cut`, where `seen` is the
+measure and at least 0.001, held between `least` and `most`. A frame takes
+the eye left by the frame before it; a window that does not wait for the GPU
+(std.gfx3d.64) may take the one before that. Frames of scenes that do not
+adapt, and `capture`, neither use nor move the eye. *(ADR 1747)*
+
 Each pixel then gains the sun's color times `diffuse`, `shafts` and the mean
 of the 5 by 5 texels around it. Along each axis the pixel lies `u = (x + 0.5)
 / 4 - 1` texels in; the five start one before `floor(u)` and count `1 - f`, 1,
@@ -1585,6 +1711,111 @@ fn main() ! render.RenderError
     print(frame.pixel(32, 20) != 0x101820ff)
     print(gfx3d.veil_share(scene.veils[0], 0.25, 9.0))
 ```
+```ail rules=std.gfx3d.69
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    bed := r.add_mesh(gfx3d.box(20.0, 0.2, 20.0))
+    surface := r.add_mesh(gfx3d.box(20.0, 0.0, 20.0))
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 3.0, 9.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0),
+        [
+            # A bed that slopes down away from the camera, and the water over it.
+            gfx3d.Instance(mesh: bed, at: gfx3d.v3(0.0, -0.5, 0.0), color: 0xb0a070, pitch: 0.1),
+            gfx3d.Instance(mesh: surface, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x104050, shine: 0.8, veil: 0),
+        ],
+        0x90b0d0,
+    )
+    scene.veils = [gfx3d.Veil(deep: 1.5, waves: 0.2, span: 3.0)]
+    scene.time = 2.0
+    frame := r.render(scene, 64, 64)?
+    print(frame.pixel(32, 60) != frame.pixel(32, 36))
+    print(gfx3d.veil_share(scene.veils[0], 1.5, 5.0) > 0.63)
+```
+
+```ail rules=std.gfx3d.70
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    post := r.add_mesh(gfx3d.box(0.3, 3.0, 0.3))
+    aim := gfx3d.v3(0.0, 1.0, 0.0)
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 1.5, 8.0), aim, 50.0, 1.0),
+        [gfx3d.Instance(mesh: post, at: gfx3d.v3(0.0, 1.5, 0.0), color: 0xffffff)],
+        0x101418,
+    )
+    scene.smoothing = gfx3d.Smoothing(keep: 0.9)
+    first := r.render(scene, 64, 64)?
+    # The camera moves: the post's edges keep some of the frame before.
+    scene.camera = gfx3d.camera(gfx3d.v3(0.05, 1.5, 8.0), aim, 50.0, 1.0)
+    second := r.render(scene, 64, 64)?
+    print(first.pixel(32, 32) == second.pixel(32, 32))
+    print(gfx3d.smooth_mix(0.2, 0.6, 0.0, 1.0, 0.9))
+```
+
+```ail rules=std.gfx3d.71
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    floor := r.add_mesh(gfx3d.box(12.0, 0.2, 12.0))
+    block := r.add_mesh(gfx3d.box(1.5, 1.5, 1.5))
+    mut scene := gfx3d.scene(
+        gfx3d.orbit(gfx3d.v3(0.0, 0.5, 0.0), 7.0, 0.5, 0.45, 50.0, 1.0),
+        [
+            gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0xc0c0c0),
+            gfx3d.Instance(mesh: block, at: gfx3d.v3(0.0, 0.75, 0.0), color: 0xc0c0c0),
+        ],
+        0x101418,
+    )
+    scene.occlusion = gfx3d.Occlusion(radius: 0.8, half: true)
+    frame := r.render(scene, 64, 64)?
+    print(frame.pixel(0, 0) == 0x101418ff)
+    print(scene.occlusion_half())
+```
+
+```ail rules=std.gfx3d.72
+use std.gfx3d
+use std.image
+
+fn main() ! image.ImageError
+    sky := gfx3d.Sky(sun: gfx3d.v3(0.3, 0.8, -0.5), clouds: 0.5)
+    over := gfx3d.sky_light(sky, gfx3d.v3(0.0, 1.0, 0.0))
+    print(over.z > over.x)
+    faces := gfx3d.sky_faces(sky, size: 8)?
+    print(faces.len())
+    print(gfx3d.environment(faces).cube)
+```
+
+```ail rules=std.gfx3d.76
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    mut scene := gfx3d.scene(gfx3d.orbit(gfx3d.v3(0.0, 0.0, 0.0), 5.0, 0.5, 0.4, 50.0, 1.0), [], 0x804020)
+    scene.look = gfx3d.Look(saturation: 0.0)
+    frame := r.render(scene, 8, 8)?
+    print(frame.pixel(4, 4) == 0x4b4b4bff)
+    scene.look = gfx3d.Look()
+    print(scene.look_block(8, 8) == none)
+```
+
+```ail rules=std.gfx3d.77
+use std.gfx3d
+
+fn main()
+    how := gfx3d.Adapt(speed: 0.5)
+    print(gfx3d.eye_next(how, 1.0, 0.05))
+    print(gfx3d.eye_next(gfx3d.Adapt(cut: true), 1.0, 0.1))
+    print(gfx3d.eye_next(how, 1.0, 0.0))
+```
+
 **std.gfx3d.73** — `renderer.set_load_limit(ms)` sets the most milliseconds
 of a frame that go to handing new meshes to the GPU. With the limit 0, as at
 the start, a frame first hands over every mesh added since the last one. With a

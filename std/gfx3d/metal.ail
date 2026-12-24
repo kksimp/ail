@@ -63,7 +63,7 @@ pub error struct MetalError "{self.why}"
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[8]; };
+    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; };
     struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
     struct Skin \{ float4 joints; float4 weights; };
     struct Bent \{ float4 at; float3 n; };
@@ -283,6 +283,21 @@ SHADERS := """
                 n = normalize(t * bump.x + up * bump.y + n * bump.z);
             }
         }
+        // Water's ripples turn its normal (std.gfx3d.69, gfx3d.ripple):
+        // veils[8 + slot] is (deep, waves, span, speed), veils[0].z the time.
+        float4 water = f.veils[8 + (veil > 7 ? 7 : veil)];
+        if (veil > 0 && water.y != 0.0) \{
+            const float4 ripples[4] = \{ float4(0.9578, 0.2873, 1.0, 1.0), float4(-0.3714, 0.9285, 2.3, 1.7),
+                                         float4(0.7071, -0.7071, 3.7, 2.3), float4(-0.9762, -0.2169, 5.9, 3.1) };
+            const float parts[4] = \{ 0.44, 0.27, 0.18, 0.11 };
+            float2 slope = float2(0.0);
+            for (int k = 0; k < 4; k++) \{
+                float c = cos(dot(in.world.xz, ripples[k].xy) * ripples[k].z * 6.2832 / water.z
+                              + f.veils[0].z * water.w * ripples[k].w);
+                slope += c * parts[k] * ripples[k].xy;
+            }
+            n = normalize(n - float3(slope.x, 0.0, slope.y) * water.y);
+        }
         // Light on the far side comes through by the item's `through`
         // (std.gfx3d.55): mat.z from 16 up, in 255ths.
         float through = float((maps >> 4) & 255) / 255.0;
@@ -458,11 +473,17 @@ SHADERS := """
             // the curve from a depth to a distance along the sight.
             float4 v = f.veils[veil > 7 ? 7 : veil];
             float share = saturate(sheer) * sampled.a;
-            if (v.x > 0.0) \{
+            if (v.x > 0.0 || water.x > 0.0) \{
                 float back = behind.read(uint2(int(in.pos.x), int(in.pos.y))).x;
                 float gap = f.veils[0].x * back / (1.0 + f.veils[0].y * back)
                             - f.veils[0].x * in.pos.z / (1.0 + f.veils[0].y * in.pos.z);
-                share *= saturate(gap / v.x);
+                if (v.x > 0.0) share *= saturate(gap / v.x);
+                if (water.x > 0.0) \{
+                    // Water hides what is deep, and all of it at a glance.
+                    float3 to_eye = f.eye.w > 0.0 ? normalize(f.eye.xyz - in.world) : f.eye.xyz;
+                    float g = 1.0 - saturate(dot(n, to_eye));
+                    share *= 1.0 - exp(-max(gap, 0.0) / water.x) * (1.0 - g * g * g * g * g);
+                }
             }
             float away = length(f.eye.xyz - in.world);
             if (v.y > 0.0) share *= saturate(away * 2.0 / v.y - 1.0);
@@ -518,7 +539,7 @@ SHADERS := """
     // Ambient occlusion (std.gfx3d.45), as std.gfx3d.soft has it. `Crease` is
     // gfx3d.Scene.occlusion_block: the matrix back to the world, then radius,
     // strength, width and height.
-    struct Crease \{ float4x4 back; float4 how; float4 more; };
+    struct Crease \{ float4x4 back; float4 how; float4 more; float4 curve; float4 rest; };
     static float3 crease_place(constant Crease& c, float2 mid, float d) \{
         float4 q = c.back * float4(mid.x * 2.0 / c.how.z - 1.0, 1.0 - mid.y * 2.0 / c.how.w, d, 1.0);
         return q.xyz / q.w;
@@ -533,7 +554,7 @@ SHADERS := """
         float d = abs(outer - inner) < 1.0e-6 ? (outer + inner) * 0.25 : s0;
         return float4(d, d, d, 1.0);
     }
-    fragment float4 crease_f(float4 pos [[position]], constant Crease& c [[buffer(0)]],
+    fragment float4 crease_f(float4 at [[position]], constant Crease& c [[buffer(0)]],
                              texture2d<float> deep [[texture(0)]]) \{
         // gfx3d.occlusion_ring.
         const float ring[32] = \{
@@ -541,8 +562,13 @@ SHADERS := """
             -0.5222, -0.0924, 0.4947, -0.3147, -0.1655, 0.6155, -0.3156, -0.6076,
             0.6846, 0.2500, -0.7123, 0.2940, 0.3434, -0.7337, 0.2537, 0.8089,
             -0.7647, -0.4432, 0.8971, -0.1972, -0.5475, 0.7788, -0.1265, -0.9761 };
-        int x = int(pos.x);
-        int y = int(pos.y);
+        // The ring's turn goes by the texel written; at half size
+        // (std.gfx3d.71, more.z) that stands for the pixel twice as far along.
+        int turn_x = int(at.x);
+        int turn_y = int(at.y);
+        int x = c.more.z > 0.0 ? turn_x * 2 : turn_x;
+        int y = c.more.z > 0.0 ? turn_y * 2 : turn_y;
+        float2 pos = float2(float(x) + 0.5, float(y) + 0.5);
         int last_x = int(c.how.z) - 1;
         int last_y = int(c.how.w) - 1;
         float radius = c.how.x;
@@ -567,7 +593,7 @@ SHADERS := """
         float size = length(turned);
         if (!(size > 0.0)) return float4(1.0);
         float3 n = turned / size;
-        float turn = float((((x & 3) + (y & 3) * 4) * 7) & 15) * 0.39269908;
+        float turn = float((((turn_x & 3) + (turn_y & 3) * 4) * 7) & 15) * 0.39269908;
         float shade = 0.0;
         // The wide ring, then the tighter one where things touch
         // (std.gfx3d.61): more.x is its strength, more.y its radius.
@@ -601,11 +627,41 @@ SHADERS := """
     // The mean of the 4 by 4 shares around the pixel; blending multiplies the
     // frame by it.
     fragment float4 crease_mix_f(float4 pos [[position]], constant Crease& c [[buffer(0)]],
-                                 texture2d<float> shares [[texture(0)]]) \{
+                                 texture2d<float> shares [[texture(0)]],
+                                 texture2d<float> deep [[texture(1)]]) \{
         int x = int(pos.x);
         int y = int(pos.y);
         int last_x = int(c.how.z) - 1;
         int last_y = int(c.how.w) - 1;
+        if (c.more.z > 0.0) \{
+            // Shares at half size (std.gfx3d.71), as std.gfx3d.soft has it in
+            // occlude_half: the four nearest, each by gfx3d.shaft_fit of the
+            // pixel's distance from the eye and its own; c.curve is the
+            // camera's depth curve.
+            float d = deep.read(uint2(x, y)).x;
+            if (d >= 1.0) return float4(1.0);
+            float own = c.curve.x * d / (1.0 + c.curve.y * d);
+            int x0 = max(x - 1, 0) / 2;
+            int y0 = max(y - 1, 0) / 2;
+            int x1 = min(x0 + 1, last_x / 2);
+            int y1 = min(y0 + 1, last_y / 2);
+            float sum = 0.0;
+            float total = 0.0;
+            for (int j = 0; j < 2; j++) \{
+                for (int i = 0; i < 2; i++) \{
+                    int hx = i == 0 ? x0 : x1;
+                    int hy = j == 0 ? y0 : y1;
+                    float there = deep.read(uint2(hx * 2, hy * 2)).x;
+                    if (there >= 1.0) continue;
+                    float fit = 1.0 / (0.02 * own + abs(own - c.curve.x * there / (1.0 + c.curve.y * there)));
+                    sum += fit * shares.read(uint2(hx, hy)).x;
+                    total += fit;
+                }
+            }
+            if (!(total > 0.0)) return float4(1.0);
+            float share = sum / total;
+            return float4(share, share, share, 1.0);
+        }
         float sum = 0.0;
         for (int j = -2; j < 2; j++)
             for (int i = -2; i < 2; i++)
@@ -650,6 +706,101 @@ SHADERS := """
             sum += from.read(uint2(clamp(x + k * dx, 0, last_x), clamp(y + k * dy, 0, last_y))) * g.weights[n / 4][n % 4];
         }
         return sum;
+    }
+    // Eye adapting (std.gfx3d.77): the frame's pixel under each of the
+    // places gfx3d.metered reads; m is the frame's width and height.
+    struct Meter \{ float4 size; };
+    fragment float4 meter_f(float4 pos [[position]], constant Meter& m [[buffer(0)]],
+                            texture2d<float> frame [[texture(0)]]) \{
+        int x = min(int(pos.x * m.size.x / m.size.z), int(m.size.x) - 1);
+        int y = min(int(pos.y * m.size.y / m.size.z), int(m.size.y) - 1);
+        return frame.read(uint2(x, y));
+    }
+    // Colour grading (std.gfx3d.76), as gfx3d.looked has it: l is
+    // gfx3d.Scene.look_block, the tint and the saturation, then the
+    // contrast, the vignette and the frame's width and height; more.x is 1
+    // when the frame holds blue first, as one read back does.
+    struct Look \{ float4 tint; float4 how; float4 more; };
+    fragment float4 look_f(float4 pos [[position]], constant Look& l [[buffer(0)]],
+                           texture2d<float> frame [[texture(0)]]) \{
+        float4 now = frame.read(uint2(int(pos.x), int(pos.y)));
+        bool swap = l.more.x > 0.5;
+        float3 tinted = (swap ? now.zyx : now.xyz) * l.tint.xyz;
+        float grey = 0.2126 * tinted.x + 0.7152 * tinted.y + 0.0722 * tinted.z;
+        float dx = pos.x / l.how.z * 2.0 - 1.0;
+        float dy = pos.y / l.how.w * 2.0 - 1.0;
+        float dim = 1.0 - l.how.y * (dx * dx + dy * dy) * 0.5;
+        float3 colored = float3(grey) + (tinted - float3(grey)) * l.tint.w;
+        float3 pushed = (colored - float3(0.5)) * l.how.x + float3(0.5);
+        float3 done = clamp(pushed * dim, float3(0.0), float3(1.0));
+        return float4(swap ? done.zyx : done, now.w);
+    }
+    // Smoothing over frames (std.gfx3d.70), as std.gfx3d.soft has it in
+    // `settled`: s is gfx3d.Scene.smooth_block, the matrix from a pixel's
+    // middle and depth to its place in the frame before, then (keep, w, h)
+    // and that frame's curve from a depth to a distance.
+    struct Settle \{ float4x4 back; float4 how; float4 more; };
+    fragment float4 settle_f(float4 pos [[position]], constant Settle& s [[buffer(0)]],
+                             texture2d<float> frame [[texture(0)]],
+                             texture2d<float> before [[texture(1)]],
+                             texture2d<float> deep [[texture(2)]],
+                             texture2d<float> deep_before [[texture(3)]]) \{
+        int x = int(pos.x);
+        int y = int(pos.y);
+        int last_x = int(s.how.y) - 1;
+        int last_y = int(s.how.z) - 1;
+        float4 now = frame.read(uint2(x, y));
+        float own = deep.read(uint2(x, y)).x;
+        float4 there = s.back * float4(pos.x, pos.y, own, 1.0);
+        if (there.w <= 1.0e-6) return now;
+        float qx = there.x / there.w;
+        float qy = there.y / there.w;
+        if (qx < 0.0 || qy < 0.0 || qx > s.how.y || qy > s.how.z) return now;
+        // The least and the most of the nine pixels around.
+        float4 least = now;
+        float4 most = now;
+        for (int j = -1; j <= 1; j++) \{
+            for (int i = -1; i <= 1; i++) \{
+                float4 near = frame.read(uint2(min(max(x + i, 0), last_x), min(max(y + j, 0), last_y)));
+                least = min(least, near);
+                most = max(most, near);
+            }
+        }
+        // The four pixels of the frame before around the place.
+        float fx = min(max(qx - 0.5, 0.0), s.how.y - 1.0);
+        float fy = min(max(qy - 0.5, 0.0), s.how.z - 1.0);
+        int x0 = min(int(fx), last_x);
+        int y0 = min(int(fy), last_y);
+        int x1 = min(x0 + 1, last_x);
+        int y1 = min(y0 + 1, last_y);
+        float tx = fx - float(x0);
+        float ty = fy - float(y0);
+        // Only where the frame before showed this surface there
+        // (gfx3d.smooth_same).
+        float qz = there.z / there.w;
+        float expected = s.more.x * qz / (1.0 + s.more.y * qz);
+        float slack = 0.05 * abs(expected) + 0.02;
+        // One of the nine pixels about the place; a depth of 1 is no
+        // surface, the same only as another such.
+        int mx = min(int(qx), last_x);
+        int my = min(int(qy), last_y);
+        bool same = false;
+        for (int j = -1; j < 2; j++) \{
+            for (int i = -1; i < 2; i++) \{
+                float found = deep_before.read(uint2(clamp(mx + i, 0, last_x), clamp(my + j, 0, last_y))).x;
+                if (found >= 1.0 || own >= 1.0) \{
+                    if (found >= 1.0 && own >= 1.0) same = true;
+                } else if (abs(s.more.x * found / (1.0 + s.more.y * found) - expected) <= slack) \{
+                    same = true;
+                }
+            }
+        }
+        if (!same) return now;
+        float4 top = before.read(uint2(x0, y0)) * (1.0 - tx) + before.read(uint2(x1, y0)) * tx;
+        float4 bottom = before.read(uint2(x0, y1)) * (1.0 - tx) + before.read(uint2(x1, y1)) * tx;
+        float4 was = top * (1.0 - ty) + bottom * ty;
+        float4 mixed = now + (min(max(was, least), most) - now) * s.how.x;
+        return float4(mixed.rgb, now.a);
     }
     // The small picture stretched smoothly, times the strength; blending adds
     // it to the frame.
@@ -834,7 +985,7 @@ SHADERS := """
     }
     """
 
-FRAME_FLOATS := 164
+FRAME_FLOATS := 196
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
@@ -935,6 +1086,8 @@ pub struct Metal
     crease_psos List[int] = []
     deep int = 0
     shares int = 0
+    ## The shares at half size (std.gfx3d.71), made when first asked for.
+    half_shares int = 0
     ## What the shafts of light need (std.gfx3d.62): the small picture and
     ## the two pipelines.
     air int = 0
@@ -942,6 +1095,33 @@ pub struct Metal
     ## The same for the halos around lamps (std.gfx3d.59).
     haze int = 0
     haze_psos List[int] = []
+    ## Smoothing over frames (std.gfx3d.70): its pipeline, the two pictures
+    ## that take turns holding the last frame, which of them does (-1 for
+    ## none) and that frame's camera matrix.
+    settle_pso int = 0
+    ## Eye adapting (std.gfx3d.77): what the eye has come to, the eye this
+    ## frame is drawn with, and the pipeline and small picture that sample
+    ## the frame.
+    eye float = 1.0
+    eye_used float = 1.0
+    meter_pso int = 0
+    meter int = 0
+    ## The `Adapt`, the eye and the order of red and blue of a frame under
+    ## way whose sample `settle` has yet to read.
+    meter_how gfx3d.Adapt? = none
+    meter_eye float = 1.0
+    meter_swap bool = false
+    ## Colour grading (std.gfx3d.76): its pipeline and the picture the graded
+    ## frame is drawn into.
+    look_pso int = 0
+    graded int = 0
+    kept List[int] = []
+    ## The depths of the last frame.
+    kept_deep int = 0
+    ## How many frames smoothing over frames has drawn since a cut.
+    smooth_count int = 0
+    kept_turn int = -1
+    kept_vp gfx3d.Mat4? = none
     ## `Scene.lamps_in_order` of the frame being drawn (std.gfx3d.58).
     lamps_now List[gfx3d.PointLight] = []
     ## Where the items were and what their records held, kept between frames
@@ -1598,17 +1778,27 @@ fn Metal.resize(mut self, w int, h int) ! MetalError
         self.tile_depth,
         self.deep,
         self.shares,
+        self.half_shares,
         self.air,
         self.haze,
-    ].concat(self.glows)
+    ]
+        .concat(self.glows)
+        .concat(self.kept)
+        .concat([self.kept_deep, self.graded])
         if old != 0
             msg0(old, "release")
+    self.kept = []
+    self.kept_deep = 0
+    self.graded = 0
+    self.kept_turn = -1
+    self.kept_vp = none
     self.color = 0
     self.zbuffer = 0
     self.tile_color = 0
     self.tile_depth = 0
     self.deep = 0
     self.shares = 0
+    self.half_shares = 0
     self.air = 0
     self.haze = 0
     self.glows = []
@@ -2087,9 +2277,11 @@ fn frame_values(
     alpha float,
     slots List[float],
     last float = -1.0,
+    vp gfx3d.Mat4? = none,
+    eye float = 1.0,
 ) List[float]
     mut block := List[float]()
-    block.extend(scene.camera.view_proj.m)
+    block.extend((vp else scene.camera.view_proj).m)
     block.extend(lm.m)
     block.extend(sight_of(scene.camera))
     block.extend([
@@ -2111,7 +2303,7 @@ fn frame_values(
         ])
     else
         block.extend([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-    exposure, tone := scene.graded()
+    exposure, tone := scene.graded(eye: eye)
     block[block.len() - 2] = exposure
     block[block.len() - 1] = tone
     knobs := scene.knobs()
@@ -2466,7 +2658,7 @@ fn flat_pipeline(
         pso
 
 ## Makes what ambient occlusion needs and the frame does not have yet.
-fn Metal.hold_creases(mut self) ! MetalError
+fn Metal.hold_creases(mut self, half bool = false) ! MetalError
     if self.crease_psos.len() == 0
         # MTLPixelFormatR32Float is 55, MTLPixelFormatR8Unorm 10.
         self.crease_psos = [
@@ -2486,6 +2678,18 @@ fn Metal.hold_creases(mut self) ! MetalError
         self.deep = texture(self.device, 55, self.w, self.h, 1, read: true)
         self.shares = texture(self.device, 10, self.w, self.h, 1, read: true)
         if self.deep == 0 or self.shares == 0
+            return MetalError(why: "std.gfx3d.8: cannot make a {self.w}x{self.h} frame")
+    if half and self.half_shares == 0
+        # Every second pixel each way (std.gfx3d.71).
+        self.half_shares = texture(
+            self.device,
+            10,
+            (self.w + 1) / 2,
+            (self.h + 1) / 2,
+            1,
+            read: true,
+        )
+        if self.half_shares == 0
             return MetalError(why: "std.gfx3d.8: cannot make a {self.w}x{self.h} frame")
 
 ## Makes what the shafts of light need and the frame does not have yet.
@@ -2516,6 +2720,161 @@ fn Metal.hold_haze(mut self) ! MetalError
         self.haze = texture(self.device, 115, qw, qh, 1, read: true)
         if self.haze == 0
             return MetalError(why: "std.gfx3d.8: cannot make a {self.w}x{self.h} frame")
+
+## Makes what eye adapting needs (std.gfx3d.77).
+fn Metal.hold_meter(mut self) ! MetalError
+    if self.meter_pso == 0
+        self.meter_pso = flat_pipeline(self.device, self.library, "meter_f", PIXEL_FORMAT, 1, 0)?
+    if self.meter == 0
+        self.meter = texture(self.device, PIXEL_FORMAT, gfx3d.METER, gfx3d.METER, 1, read: true)
+        if self.meter == 0
+            return MetalError(why: "std.gfx3d.8: cannot make the eye's picture")
+
+## After the frame's last encoder and smoothing: samples the frame, resolved
+## into the Metal's own picture, at the places `gfx3d.metered` reads
+## (std.gfx3d.77). `frame` is the picture that holds it.
+fn Metal.encode_meter(self, command int, frame int)
+    unsafe
+        values := [self.w.to_float(), self.h.to_float(), gfx3d.METER.to_float(), 0.0]
+        held := mem.alloc(16, 0.to_u8())
+        put_floats(held, values)
+        desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
+        first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+        msg1(first, "setTexture:", self.meter)
+        msg1(first, "setLoadAction:", 0)
+        msg1(first, "setStoreAction:", 1)
+        enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
+        msg1(enc, "setRenderPipelineState:", self.meter_pso)
+        msg2(enc, "setFragmentTexture:atIndex:", frame, 0)
+        msg3(enc, "setFragmentBytes:length:atIndex:", address(held), 16, 0)
+        msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
+        msg0(enc, "endEncoding")
+        mem.free(held)
+
+## Once the frame is done: reads its sample and moves the eye (std.gfx3d.77).
+## The picture's bytes are blue, green, red; a frame drawn to be read back
+## (`swap`) holds blue first itself, so its bytes are red, green, blue.
+fn Metal.read_meter(mut self, how gfx3d.Adapt, swap bool)
+    n := gfx3d.METER
+    mut px := List[u8]()
+    px.reserve(n * n * 4)
+    unsafe
+        got := mem.alloc(n * n * 4, 0.to_u8())
+        region := mem.alloc(6, 0)
+        region.write(0)
+        region.offset(1).write(0)
+        region.offset(2).write(0)
+        region.offset(3).write(n)
+        region.offset(4).write(n)
+        region.offset(5).write(1)
+        msg4(
+            self.meter,
+            "getBytes:bytesPerRow:fromRegion:mipmapLevel:",
+            address(got),
+            n * 4,
+            address(mem.cast(region, 0.to_u8())),
+            0,
+        )
+        for k in 0..n * n
+            px.extend([
+                got.offset(k * 4 + (if swap then 0 else 2)).read(),
+                got.offset(k * 4 + 1).read(),
+                got.offset(k * 4 + (if swap then 2 else 0)).read(),
+                255.to_u8(),
+            ])
+        mem.free(region)
+        mem.free(got)
+    self.eye = gfx3d.eye_next(how, self.meter_eye, gfx3d.metered(px, n, n))
+
+## Makes what colour grading needs and the frame does not have yet.
+fn Metal.hold_look(mut self) ! MetalError
+    if self.look_pso == 0
+        self.look_pso = flat_pipeline(self.device, self.library, "look_f", PIXEL_FORMAT, 1, 0)?
+    if self.graded == 0
+        self.graded = texture(self.device, PIXEL_FORMAT, self.w, self.h, 1, read: true)
+        if self.graded == 0
+            return MetalError(why: "std.gfx3d.8: cannot make a {self.w}x{self.h} frame")
+
+## After the frame's last encoder and smoothing: grades the frame, held by
+## the picture `frame` (std.gfx3d.76), into a picture of its own, which is the
+## answer. `block` is `Scene.look_block`; with `swap` the frame holds blue
+## first.
+fn Metal.encode_look(self, command int, block List[float], frame int, swap bool) int
+    mut values := block
+    values.extend([if swap then 1.0 else 0.0, 0.0, 0.0, 0.0])
+    unsafe
+        held := mem.alloc(values.len() * 4, 0.to_u8())
+        put_floats(held, values)
+        desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
+        first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+        msg1(first, "setTexture:", self.graded)
+        msg1(first, "setLoadAction:", 0)
+        msg1(first, "setStoreAction:", 1)
+        enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
+        msg1(enc, "setRenderPipelineState:", self.look_pso)
+        msg2(enc, "setFragmentTexture:atIndex:", frame, 0)
+        msg3(enc, "setFragmentBytes:length:atIndex:", address(held), values.len() * 4, 0)
+        msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
+        msg0(enc, "endEncoding")
+        mem.free(held)
+    self.graded
+
+## Makes what smoothing over frames needs and the frame does not have yet.
+fn Metal.hold_settle(mut self) ! MetalError
+    if self.settle_pso == 0
+        self.settle_pso = flat_pipeline(self.device, self.library, "settle_f", PIXEL_FORMAT, 1, 0)?
+    if self.kept.len() == 0
+        one := texture(self.device, PIXEL_FORMAT, self.w, self.h, 1, read: true)
+        two := texture(self.device, PIXEL_FORMAT, self.w, self.h, 1, read: true)
+        # MTLPixelFormatR32Float is 55, as the depths are.
+        deep := texture(self.device, 55, self.w, self.h, 1, read: true)
+        if one == 0 or two == 0 or deep == 0
+            return MetalError(why: "std.gfx3d.8: cannot make a {self.w}x{self.h} frame")
+        self.kept = [one, two]
+        self.kept_deep = deep
+        self.kept_turn = -1
+        self.kept_vp = none
+
+## After the frame's last encoder: mixes the frame, resolved into the Metal's
+## own picture, with the one before (std.gfx3d.70) and keeps it for the next.
+## The answer is the picture that now holds the frame. Nothing is copied: the
+## mix is drawn into the picture kept, and the depths change places with
+## those kept.
+fn Metal.encode_settle(mut self, command int, scene gfx3d.Scene) int
+    next := if self.kept_turn == 0 then 1 else 0
+    block := if self.kept_turn >= 0 then scene.smooth_block(self.kept_vp, self.w, self.h) else none
+    if values := block
+        unsafe
+            held := mem.alloc(values.len() * 4, 0.to_u8())
+            put_floats(held, values)
+            desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
+            first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+            msg1(first, "setTexture:", self.kept[next])
+            msg1(first, "setLoadAction:", 0)
+            msg1(first, "setStoreAction:", 1)
+            enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
+            msg1(enc, "setRenderPipelineState:", self.settle_pso)
+            msg2(enc, "setFragmentTexture:atIndex:", self.resolved, 0)
+            msg2(enc, "setFragmentTexture:atIndex:", self.kept[self.kept_turn], 1)
+            msg2(enc, "setFragmentTexture:atIndex:", self.deep, 2)
+            msg2(enc, "setFragmentTexture:atIndex:", self.kept_deep, 3)
+            msg3(enc, "setFragmentBytes:length:atIndex:", address(held), values.len() * 4, 0)
+            msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
+            msg0(enc, "endEncoding")
+            mem.free(held)
+    else
+        # Nothing to take from: the frame as it is becomes the one before.
+        # The two pictures are alike, so they change places.
+        drawn := self.resolved
+        self.resolved = self.kept[next]
+        self.kept[next] = drawn
+    # This frame's depths for the next: alike too.
+    deep := self.deep
+    self.deep = self.kept_deep
+    self.kept_deep = deep
+    self.kept_turn = next
+    self.kept_vp = scene.camera.view_proj
+    self.kept[next]
 
 ## The halos' block as the shader reads it: whether the frame holds blue first.
 fn haze_values(block List[float], swap bool) List[float]
@@ -2612,7 +2971,9 @@ fn Metal.encode_creases(self, command int, block List[float])
     unsafe
         held := mem.alloc(block.len().max(1) * 4, 0.to_u8())
         put_floats(held, block)
-        for i, target, from in [(0, self.deep, self.zbuffer), (1, self.shares, self.deep)]
+        # At half size (std.gfx3d.71) the shares are a smaller picture.
+        shares := if block.len() > 22 and block[22] > 0.0 then self.half_shares else self.shares
+        for i, target, from in [(0, self.deep, self.zbuffer), (1, shares, self.deep)]
             if i > 0 and block.len() == 0
                 continue
             desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
@@ -2683,7 +3044,15 @@ fn Metal.resume_main(
     # The frame times the shares, then the light of the air and the lamps'
     # halos added to it.
     if creases.len() > 0
-        over_frame(enc, self.crease_psos[2], self.shares, self.deep, creases)
+        # At half size (std.gfx3d.71) the shares are a smaller picture.
+        halved := creases.len() > 22 and creases[22] > 0.0
+        over_frame(
+            enc,
+            self.crease_psos[2],
+            if halved then self.half_shares else self.shares,
+            self.deep,
+            creases,
+        )
     if shafts.len() > 0
         over_frame(enc, self.air_psos[1], self.air, self.deep, air_values(shafts, swap))
     if halos.len() > 0
@@ -2825,8 +3194,9 @@ fn Metal.run(
     # At most one frame is under way. A frame that is itself handed over
     # (`ahead`) is recorded while that one is drawn, into the other set of
     # buffers, and waits for it only once it is handed over itself; any other
-    # frame waits first.
-    if not ahead or target == 0
+    # frame waits first. So does one whose exposure follows the frames
+    # (std.gfx3d.77): it starts from what the last one measured.
+    if not ahead or target == 0 or scene.adapting() != none
         self.settle()?
     self.turn_buffers()
     start := time.mono_ns()
@@ -2847,8 +3217,21 @@ fn Metal.run(
             behind = self.textures[t + 1]
     pass_desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
     first := msg1(msg0(pass_desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+    # With smoothing over frames (std.gfx3d.70) the frame is resolved into
+    # the Metal's own picture and mixed there.
+    settling := scene.smoothing != none
+    # Colour grading (std.gfx3d.76) is done there too, after smoothing.
+    look := scene.look_block(w, h)
+    # Eye adapting (std.gfx3d.77) samples the frame there.
+    adapt := scene.adapting()
+    self.eye_used = 1.0
+    if how := adapt
+        if not how.cut
+            self.eye_used = self.eye
+    after := settling or look != none or adapt != none
     # An enlarged frame (std.gfx3d.65) is resolved into the small picture.
-    resolve := if enlarge then self.small elif target != 0 then target else self.resolved
+    resolve := if after then self.resolved elif enlarge then self.small elif target
+        != 0 then target else self.resolved
     zs := msg0(pass_desc, "depthAttachment")
     # MTLLoadActionClear is 2; the depth clears to 1.
     msg1(zs, "setLoadAction:", 2)
@@ -2858,7 +3241,16 @@ fn Metal.run(
     hazy := scene.halo_pass(w, h) != none
     # The veils that fade where they meet a surface read the depths too
     # (std.gfx3d.68).
-    mut owed := scene.occlusion_block(w, h) != none or aired or hazy or scene.veils_meet()
+    mut owed := scene.occlusion_block(
+        w,
+        h,
+    ) != none or aired or hazy or scene.veils_meet() or settling
+    if settling
+        self.hold_settle()?
+    if look != none
+        self.hold_look()?
+    if adapt != none
+        self.hold_meter()?
     # Bloom (std.gfx3d.46) works on the resolved frame.
     glow := scene.bloom_block(w, h)
     frame_color, frame_depth := self.frame_pair(owed, owed)?
@@ -2871,7 +3263,7 @@ fn Metal.run(
     if hazy
         self.hold_haze()?
     if owed
-        self.hold_creases()?
+        self.hold_creases(half: scene.occlusion_half())?
         msg1(first, "setStoreAction:", 1)
         msg1(zs, "setStoreAction:", 1)
     else
@@ -2958,6 +3350,13 @@ fn Metal.run(
     mut enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
     mut draws := 0
     mut indices := 0
+    # The camera's matrix, shaken when frames are smoothed (std.gfx3d.70).
+    if how := scene.smoothing
+        if how.cut
+            self.smooth_count = 0
+    shaken := scene.shaken(self.smooth_count, self.w, self.h)
+    if scene.smoothing != none
+        self.smooth_count += 1
     unsafe
         f := mem.alloc(FRAME_FLOATS * 4, 0.to_u8())
         ptr := address(f)
@@ -2991,7 +3390,16 @@ fn Metal.run(
                 if owed
                     owed = false
                     msg0(enc, "endEncoding")
-                    put_floats(f, frame_values(scene, lm, swap, 1.0, slots, last: last_copy))
+                    put_floats(f, frame_values(
+                        scene,
+                        lm,
+                        swap,
+                        1.0,
+                        slots,
+                        last: last_copy,
+                        vp: shaken,
+                        eye: self.eye_used,
+                    ))
                     enc = self.resume_main(command, pass_desc, resolve, scene, ptr, swap)
                     current = 0
                     written = -1.0
@@ -3046,7 +3454,16 @@ fn Metal.run(
             alpha := if blending then item.alpha.min(1.0) else 2.0
             if alpha != written
                 written = alpha
-                put_floats(f, frame_values(scene, lm, swap, alpha, slots, last: last_copy))
+                put_floats(f, frame_values(
+                    scene,
+                    lm,
+                    swap,
+                    alpha,
+                    slots,
+                    last: last_copy,
+                    vp: shaken,
+                    eye: self.eye_used,
+                ))
                 msg3(enc, "setVertexBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 3)
                 msg3(enc, "setFragmentBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 0)
             if bound.mesh != item.mesh
@@ -3068,13 +3485,22 @@ fn Metal.run(
             indices += mesh.count * run.count
         if owed
             msg0(enc, "endEncoding")
-            put_floats(f, frame_values(scene, lm, swap, 1.0, slots, last: last_copy))
+            put_floats(f, frame_values(
+                scene,
+                lm,
+                swap,
+                1.0,
+                slots,
+                last: last_copy,
+                vp: shaken,
+                eye: self.eye_used,
+            ))
             enc = self.resume_main(command, pass_desc, resolve, scene, ptr, swap)
         if groups.len() > 0
             right, up := scene.camera.axes()
             facing := mem.alloc(32, 0.to_u8())
             put_floats(facing, [right.x, right.y, right.z, 0.0, up.x, up.y, up.z, 0.0])
-            put_floats(f, frame_values(scene, lm, swap, 1.0, slots))
+            put_floats(f, frame_values(scene, lm, swap, 1.0, slots, vp: shaken, eye: self.eye_used))
             msg1(enc, "setDepthStencilState:", self.clear_depth)
             msg1(enc, "setCullMode:", 0)
             msg3(enc, "setVertexBytes:length:atIndex:", address(facing), 32, 1)
@@ -3113,7 +3539,24 @@ fn Metal.run(
     msg0(enc, "endEncoding")
     if block := glow
         self.encode_glow(command, block, resolve)
+    # The picture that holds the finished frame.
+    mut shown := resolve
+    if settling
+        shown = self.encode_settle(command, scene)
+    if how := adapt
+        self.encode_meter(command, shown)
+        # Read once the frame is done, in `settle`.
+        self.meter_how = how
+        self.meter_eye = self.eye_used
+        self.meter_swap = swap
+    if values := look
+        shown = self.encode_look(command, values, shown, swap)
     if enlarge
+        if shown != self.small
+            # A whole picture of one size and format, copied by the GPU.
+            copy := msg0(command, "blitCommandEncoder")
+            msg2(copy, "copyFromTexture:toTexture:", shown, self.small)
+            msg0(copy, "endEncoding")
         out := if self.large != 0 then self.large else target
         msg1(self.scaler, "setColorTexture:", self.small)
         msg1(self.scaler, "setOutputTexture:", out)
@@ -3122,6 +3565,10 @@ fn Metal.run(
             blit := msg0(command, "blitCommandEncoder")
             msg2(blit, "copyFromTexture:toTexture:", self.large, target)
             msg0(blit, "endEncoding")
+    elif target != 0 and shown != target
+        copy := msg0(command, "blitCommandEncoder")
+        msg2(copy, "copyFromTexture:toTexture:", shown, target)
+        msg0(copy, "endEncoding")
     prepared := time.mono_ns()
     if self.clocks
         ms := |a int, b int| "{(b - a).to_float() / 1000000.0:.2}"
@@ -3166,7 +3613,7 @@ fn Metal.run(
             region.offset(4).write(h)
             region.offset(5).write(1)
             msg4(
-                self.resolved,
+                shown,
                 "getBytes:bytesPerRow:fromRegion:mipmapLevel:",
                 address(dst),
                 w * 4,
@@ -3227,6 +3674,10 @@ fn Metal.settle(mut self) ! MetalError
             if self.clocks
                 io.eprint("std.gfx3d clocks, ms: gpu {shadow_ms + main_ms:.2} of it the shadow map {shadow_ms:.2}")
             self.timings = cost
+        # The frame's sample moves the eye (std.gfx3d.77).
+        if how := self.meter_how
+            self.read_meter(how, self.meter_swap)
+    self.meter_how = none
     msg0(command, "release")
     if first != 0
         msg0(first, "release")

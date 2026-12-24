@@ -1,0 +1,36 @@
+## Colour grading (std.gfx3d.76): tint, saturation, contrast and darker
+## corners over the finished frame; the default look does nothing.
+
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    block := r.add_mesh(gfx3d.box(1.5, 1.5, 1.5))
+    mut scene := gfx3d.scene(
+        gfx3d.orbit(gfx3d.v3(0.0, 0.5, 0.0), 5.0, 0.5, 0.45, 50.0, 1.0),
+        [gfx3d.Instance(mesh: block, at: gfx3d.v3(0.0, 0.75, 0.0), color: 0xc04020)],
+        0x405060,
+    )
+    plain := r.render(scene, 64, 64)?
+    scene.look = gfx3d.Look()
+    same := r.render(scene, 64, 64)?
+    print("the default look: no block {scene.look_block(64, 64) == none}, same frame {plain.pixels == same.pixels}")
+    scene.look = gfx3d.Look(saturation: 0.0)
+    grey := r.render(scene, 64, 64)?
+    g := grey.pixel(32, 32)
+    print("no saturation is grey: {((g >> 24) & 255) == ((g >> 16) & 255) and ((g >> 16) & 255) == ((g >> 8) & 255)}")
+    print("  the background 0x405060 becomes {grey.pixel(0, 0)}")
+    scene.look = gfx3d.Look(tint: 0xff8000)
+    warm := r.render(scene, 64, 64)?
+    print("a tint of 0xff8000: {warm.pixel(0, 0)}")
+    scene.look = gfx3d.Look(contrast: 2.0)
+    hard := r.render(scene, 64, 64)?
+    print("twice the contrast: {hard.pixel(0, 0)}")
+    scene.look = gfx3d.Look(vignette: 1.0)
+    dark := r.render(scene, 64, 64)?
+    print("vignette 1: the corner {dark.pixel(0, 0)}, the middle kept {dark.pixel(32, 32) == plain.pixel(32, 32)}")
+    print("alpha kept: {(dark.pixel(0, 0) & 255) == 255}")
+    block8 := scene.look_block(64, 64) else return render.RenderError(why: "no block")
+    r1, g1, b1 := gfx3d.looked(block8, 0.5, 0.5, 0.5, 32, 32)
+    print("looked: {r1} {g1} {b1}")
