@@ -62,6 +62,10 @@ fn ranged_name_of(name str) bool
         or name == "rt.list_sum_int_r"
         or name == "rt.list_extreme_r"
 
+## The bulk pushes of a list's numbers onto `bytes` (type.bytes.27) that have a form reading a window of the list.
+fn bulk_push_name(name str) bool
+    name == "rt.bytes_bulk_push_words" or name == "rt.bytes_bulk_push_f32s"
+
 pub fn slice_views(f Func) Func
     if opt_off("sliceview") or f.name.starts_with("rt.")
         return f
@@ -171,6 +175,13 @@ pub fn slice_views(f Func) Func
                 j.name = "rt.list_extend_r"
                 out.push(j)
                 continue
+            # `out.push_i64s_le(xs[a..b])`: the window's numbers go straight onto `out`, with no list in between.
+            if i.op == "call" and bulk_push_name(i.name) and i.argc() == 2 and ok.contains(i.arg(1))
+                s := slices[i.arg(1)]
+                j = i.with_args([i.arg(0), s.arg(0), s.arg(1), s.arg(2)])
+                j.name = "{i.name}_r"
+                out.push(j)
+                continue
             if i.op == "call"
                 for k in view_lists(i.name)
                     s := slices.get(j.arg(k)) else continue
@@ -261,6 +272,12 @@ fn rewritable(f Func, defs List[Def], ext Map[int, int], i Inst) Set[int]
         return keep
     if i.name == "rt.list_extend"
         and i.argc() == 3
+        and i.arg(0) != i.arg(1)
+        and not opt_off("extendview")
+        keep.add(1)
+        return keep
+    if bulk_push_name(i.name)
+        and i.argc() == 2
         and i.arg(0) != i.arg(1)
         and not opt_off("extendview")
         keep.add(1)
