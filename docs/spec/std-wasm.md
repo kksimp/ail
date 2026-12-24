@@ -88,10 +88,11 @@ fn main() !
 missing header or other version (`BadHeader`); a count or section that runs past the end of its container
 (`Truncated`); an unknown or repeated or out-of-order section id, a section that does not use all its bytes, or
 a different number of function entries and code bodies (`BadSection`); an unknown value type, block type,
-form byte, an element type that is not `funcref` or `externref`, a signed number whose unused bits are not
-copies of its sign, or a name that is not UTF-8 (`BadValue`); a data count that differs from the number of data
+form byte, an element type or a table's element type that is not `funcref` or `externref`, a signed number
+whose unused bits are not copies of its sign, or a name that is not UTF-8 (`BadValue`); a data count that differs from the number of data
 segments, or `memory.init` or `data.drop` without a data count section (`BadSection`); an unknown opcode or an unused SIMD
-opcode (`BadOpcode`); a feature in the lead paragraph's list of refused ones (`Unsupported`). Details: [below](#more-on-stdwasm6). *(ADR 1290)*
+opcode (`BadOpcode`); a feature in the lead paragraph's list of refused ones, which includes an operation that
+names a memory other than 0 (`Unsupported`). Details: [below](#more-on-stdwasm6). *(ADR 1290)*
 
 ```ail tool=run,FILE expect=BadSection rules=std.wasm.6
 fn main()
@@ -119,12 +120,13 @@ fn main() !
 **std.wasm.8** — `validate(m Module) ! WasmError` checks the module as the WebAssembly specification's
 validation algorithm does, and fails with `Invalid` and a text that names the place: every type, function,
 table, memory, global, data and element index is in range (imports count); `funcs` and `code` have the same
-length; a limit's maximum is not below its minimum and a memory has at most 65,536 pages; the module has at most
-one memory; export names are unique and each index is in range; the start function takes and gives nothing;
+length; a limit's maximum is not below its minimum and a memory has at most 65,536 pages; a table holds
+`funcref` or `externref`; the module has at most one memory; export names are unique and each index is in range; the start function takes and gives nothing;
 the data count equals the number of data segments; global initialisers and segment offsets are constant
 expressions of the right type (constants, `global.get` of an earlier immutable global, `ref.null`, `ref.func`
 of a function the module exports or lists, the integer `add`, `sub`, `mul`); an element segment's type is its
-table's. Details: [below](#more-on-stdwasm8). *(ADR 1290)*
+table's. It has the limits engines have (a function type of at most 1,000 parameters and 1,000 results), and it
+answers any `Module` a program builds with an error, never a trap. Details: [below](#more-on-stdwasm8). *(ADR 1290)*
 
 ```ail tool=run,FILE expect=Invalid rules=std.wasm.8
 fn main()
@@ -190,15 +192,17 @@ An `Instr` has `op int` (the opcode; an operation of the 0xFC group is `0xFC0000
 
 #### More on std.wasm.6
 
-The sections are in the order of the format; custom sections may sit anywhere. Numbers are read as the format's LEB128; a number with more bytes than its width allows is `BadValue`; a custom section's `after` is the id of the last non-empty section before it.
+The sections are in the order of the format; custom sections may sit anywhere. Numbers are read as the format's LEB128; a number with more bytes than its width allows is `BadValue`; a custom section's `after` is the id of the last non-empty section before it. `memory.size`, `memory.grow`, `memory.fill`, `memory.copy` and `memory.init` hold memory indexes; one that is not 0 is `Unsupported`, as a second memory is. A count larger than the bytes left in its container is `Truncated` before anything is read for it, so a small file cannot ask for a large list. A `Module` takes about 250 bytes of memory for each instruction in the file (each is an `Instr`, and an instruction can be one byte), so a program that reads files it does not trust limits their size first.
 
 #### More on std.wasm.7
 
-Numbers are written in their shortest form, so `write(parse(b))` has the content of `b` but the same bytes only when `b` used shortest forms and no empty sections. `parse(write(m))` equals `m` for every module `parse` can make. `write` refuses, as `Invalid`, an instruction that is not an operation, one with the wrong number of immediates, an index or count outside 0 to 2^32-1, an `i32.const` outside 32 bits and a `v128.const` without 16 bytes of `data`.
+Numbers are written in their shortest form, so `write(parse(b))` has the content of `b` but the same bytes only when `b` used shortest forms and no empty sections. `parse(write(m))` equals `m` for every module `parse` can make. `write` refuses, as `Invalid`, what `parse` would not read back: an instruction that is not an operation, one with the wrong number of immediates, an index or count outside 0 to 2^32-1 in an instruction or in any field of the module (a type or function index, a limit, a count of locals, `start`, `datacount`), an `i32.const` outside 32 bits, a `v128.const` without 16 bytes of `data`, a block type, value type or reference type that is none, an operation that names a memory other than 0, a table or an element segment of expressions whose type is not `funcref` or `externref`, an element or data segment form that is none, `memory.init` or `data.drop` in a module with no `datacount`, and a body, initialiser or offset whose blocks do not close with its last `end` or that goes on after it. It never traps on a `Module` a program built.
 
 #### More on std.wasm.8
 
-A body is type-checked: every `block`, `loop` and `if` is closed, `else` is inside an `if` and used once, every `br`, `br_if` and `br_table` names an open label, each operation finds operands of the types it needs and leaves what it gives, code after `unreachable`, `br`, `br_table`, `return` or a tail call takes any operands, the body leaves exactly its results, locals, globals (`global.set` only of a mutable one), tables, data and element segments exist and have matching types, a memory operation needs a memory, names no other than memory 0 and has an alignment no larger than its natural size, a lane index is in range, and the body ends with `end`. Block types with type indexes (multi-value), reference types, bulk memory, sign extension, saturating conversion, tail calls and fixed-width SIMD (and the relaxed SIMD operations) are all checked; threads, exceptions, garbage collection, typed references, 64-bit and multiple memories are not supported. The WebAssembly specification test suite's `assert_invalid` modules are refused and its valid ones pass (`tests/cases/std_wasm_spec*.ail`).
+A body is type-checked: every `block`, `loop` and `if` is closed, `else` is inside an `if` and used once, every `br`, `br_if` and `br_table` names an open label, each operation finds operands of the types it needs and leaves what it gives, code after `unreachable`, `br`, `br_table`, `return` or a tail call takes any operands, the body leaves exactly its results, locals, globals (`global.set` only of a mutable one), tables, data and element segments exist and have matching types, a memory operation needs a memory, names no other than memory 0 and has an alignment no larger than its natural size, `memory.init` and `data.drop` need the module's `datacount`, a lane index is in range, and the body ends with `end`. Block types with type indexes (multi-value), reference types, bulk memory, sign extension, saturating conversion, tail calls and fixed-width SIMD (and the relaxed SIMD operations) are all checked; threads, exceptions, garbage collection, typed references, 64-bit and multiple memories are not supported. The WebAssembly specification test suite's `assert_invalid` modules are refused and its valid ones pass (`tests/cases/std_wasm_spec*.ail`).
+
+`validate` has two limits of its own, which the engines of browsers have too, and a module past one is `Invalid`: a function type has at most 1,000 parameters and 1,000 results, and a body holds at most 1,000,000 values on its operand stack at once. With them the time and memory of `validate` grow in step with the size of the module (at most about 1,000 steps for one instruction), whatever the module holds: many local declarations, globals, `ref.func` or calls of a wide type cost no more each than one does. A `Module` a program builds is checked like a parsed one, and the fields `parse` would never fill wrongly are checked too: a limit, a count of locals, a block type, the type of a `select`, a memory index, an alignment or a lane below 0 or out of range, a table or element segment whose type is not a reference type and a segment form that is none are `Invalid` (`tests/cases/std_wasm_hostile.ail`).
 
 #### More on std.wasm.9
 

@@ -251,11 +251,11 @@ Before the body starts, `base`, `link`, `meta`, `noscript`, `script`, `style`, `
 
 #### More on std.html.11
 
-Misnested formatting elements (`a`, `b`, `big`, `code`, `em`, `font`, `i`, `nobr`, `s`, `small`, `strike`, `strong`, `tt`, `u`) follow the WHATWG adoption agency and are reopened after a block closes them, so `<b><i>x</b>y` gives `<b><i>x</i></b><i>y</i>`. Text and elements inside a `table` but outside its cells move before the table, except `style`, `script`, `form` and `input type=hidden`. `svg` and `math` start foreign content: elements inside keep their own case rules (SVG names such as `foreignObject` and attributes such as `viewBox` take their camel case), `/>` closes them, `<![CDATA[...]]>` is text, and an HTML element such as `p`, `div` or `table` ends the foreign content; `foreignObject`, `desc`, `title` and the MathML text elements hold HTML again. `Node` keeps no namespace, so `write` gives the names back as read. `template`, `frameset`, `noscript` in `head` and the customizable `select` (`button`, `div` or `selectedcontent` inside it) are not supported. At most 512 elements are open at once; a deeper start tag adds its element to the deepest open one, so its content becomes that element's. These limits never lose text.
+Misnested formatting elements (`a`, `b`, `big`, `code`, `em`, `font`, `i`, `nobr`, `s`, `small`, `strike`, `strong`, `tt`, `u`) follow the WHATWG adoption agency and are reopened after a block closes them, so `<b><i>x</b>y` gives `<b><i>x</i></b><i>y</i>`. At most 16 of them are kept to be reopened (the earliest is dropped first), so reopening cannot multiply the size of a hostile page. Text and elements inside a `table` but outside its cells move before the table, except `style`, `script`, `form` and `input type=hidden`. `svg` and `math` start foreign content: elements inside keep their own case rules (SVG names such as `foreignObject` and attributes such as `viewBox` take their camel case), `/>` closes them, `<![CDATA[...]]>` is text, and an HTML element such as `p`, `div` or `table` ends the foreign content; `foreignObject`, `desc`, `title` and the MathML text elements hold HTML again. `Node` keeps no namespace, so `write` gives the names back as read. `template`, `frameset`, `noscript` in `head` and the customizable `select` (`button`, `div` or `selectedcontent` inside it) are not supported. At most 512 elements are open at once; a deeper start tag adds its element to the deepest open one, so its content becomes that element's. These limits never lose text.
 
 #### More on std.html.12
 
-`n.select_one(sel) Node? ! SelectorError` is the first of them.
+`n.select_one(sel) Node? ! SelectorError` is the first of them. Matching takes time in proportion to the number of elements times the length of the selector, however deep the tree.
 
 #### More on std.html.13
 
@@ -267,7 +267,7 @@ A compound selector is a type (`p`, any case) or `*`, then any number of `#id`, 
 
 #### More on std.html.16
 
-Text is written with `&`, `<` and `>` as references, and attribute values also `"`; text inside `script`, `style`, `xmp`, `iframe`, `noembed`, `noframes` and `plaintext` is written as it is. `write_all(nodes) str` writes the nodes one after another. No DOCTYPE is written.
+Text is written with `&`, `<` and `>` as references, and attribute values also `"`; text inside `script`, `style`, `xmp`, `iframe`, `noembed`, `noframes` and `plaintext` is written as it is, except where a browser would read it as markup: under `svg` or `math`, and text holding the element's own end tag, are written with references. `write_all(nodes) str` writes the nodes one after another. No DOCTYPE is written.
 
 #### More on std.html.17
 

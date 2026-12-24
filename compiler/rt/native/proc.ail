@@ -83,7 +83,7 @@ fn proc_find(name str) int
         if proc_exec_ok(c)
             return c
         return if os_access(c) == 0 then -1 else 0
-    mut path := os_env_get("PATH")
+    mut path := pol_env_own("PATH")
     if not os_ok()
         path = "/usr/local/bin:/usr/bin:/bin"
     pp := str_addr(path)
@@ -287,6 +287,9 @@ fn proc_launch(cmd str, args List[int], at str, st int, opts int) int
         syscall(os_pick(292, 24, 90), in_r, 0, 0, 0, 0, 0)
         syscall(os_pick(292, 24, 90), out_w, 1, 0, 0, 0)
         syscall(os_pick(292, 24, 90), err_w, 2, 0, 0, 0)
+        # `SIGPIPE` back to the default action, as `pd_child` does: this program ignores it once it has
+        # started a child, and an ignored signal stays ignored across `execve` (std.proc.1).
+        pd_signal_default(13, st + 80)
         # std.proc.12: a `cwd` that can't be entered is reported with bit 32 set.
         if wd != 0
             c := syscall(os_pick(80, 49, 12), wd, 0, 0, 0, 0, 0)
@@ -345,7 +348,7 @@ fn proc_run_bytes(cmd str, args List[int], input int, timeout int, at str) int
 
 ## `run`, `run_bytes` and their `_with` forms: `opts` is a `proc.RunOptions` or 0.
 fn proc_run_core(cmd str, args List[int], input int, timeout int, at str, raw bool, opts int) int
-    pol_proc(cmd, "proc.run")
+    pol_proc(proc_opt_cmd(cmd, opts), "proc.run")
     if target() == 3
         return win_proc_run(cmd, args, input, timeout, at, raw, opts)
     mut limit := -1
@@ -815,7 +818,7 @@ fn proc_start(cmd str, args List[int], timeout int, at str) int
 
 ## `start` and `start_with`: `opts` is a `proc.RunOptions` or 0.
 fn proc_start_core(cmd str, args List[int], timeout int, at str, opts int) int
-    pol_proc(cmd, "proc.start")
+    pol_proc(proc_opt_cmd(cmd, opts), "proc.start")
     limit := proc_start_limit(timeout)
     st := alloc_z(256, KIND_BYTES, 1)
     pid := if target() == 3 then win_launch(

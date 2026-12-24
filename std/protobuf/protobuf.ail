@@ -511,6 +511,8 @@ struct Parser
     msgs Map[str, MsgDef]
     enums Map[str, EnumDef]
     order List[str]
+    # how many `message` and `oneof` bodies are open (std.protobuf.11)
+    depth int
 
 fn join_name(scope str, name str) str
     if scope == ""
@@ -680,6 +682,10 @@ fn Parser.message(mut self, scope str) ! ProtoError
 ## The members of message `full` up to its closing `}`; `in_oneof` marks the
 ## fields of a `oneof`, which have explicit presence.
 fn Parser.members(mut self, full str, mut defs List[FieldDef], in_oneof bool) ! ProtoError
+    # each body is a level of recursion here and a longer full name
+    if self.depth >= 64
+        return bad(BadProto, "declarations nested deeper than 64", self.line())
+    self.depth += 1
     mut done := false
     while not done
         w := self.peek()
@@ -703,6 +709,7 @@ fn Parser.members(mut self, full str, mut defs List[FieldDef], in_oneof bool) ! 
             self.skip_block()?
         else
             self.field(full, mut defs, in_oneof)?
+    self.depth -= 1
 
 fn Parser.field(mut self, full str, mut defs List[FieldDef], in_oneof bool) ! ProtoError
     mut label := ""
@@ -790,6 +797,7 @@ pub fn parse_schema(text str) Schema ! ProtoError
         msgs: Map[str, MsgDef](),
         enums: Map[str, EnumDef](),
         order: List[str](),
+        depth: 0,
     )
     while p.pos < p.toks.len()
         w := p.peek()
@@ -999,7 +1007,7 @@ fn field_json(s Schema, scope str, fd FieldDef, vals List[Value], depth int) Jso
 @allow("expr.match.3") fn key_text(j Json) str
     match j
         Str(t) => t
-        Num(n) => "{n.to_int()}"
+        Num(n) => if n.abs() < 9200000000000000000.0 then "{n.to_int()}" else "{n}"
         Bool(b) => "{b}"
         _ => ""
 

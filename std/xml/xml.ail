@@ -42,6 +42,11 @@ pub enum Node
 ## Elements nest at most this deep (std.xml.6).
 MAX_DEPTH := 200
 
+## The most tokens an XPath expression has, and the deepest its `(` and `[`
+## nest (std.xml.22): both bound the recursion that reads and runs it.
+MAX_XPATH_TOKENS := 10000
+MAX_XPATH_NEST := 100
+
 struct XmlParser
     chars List[char]
     pos int
@@ -247,8 +252,9 @@ fn XmlParser.entity(mut self) !char
         return self.fail(XmlKind.Entity, "invalid character reference &{b};")
     ch
 
-## `name="value"` or `name='value'`; `seen` holds the attributes so far.
-fn XmlParser.attribute(mut self, seen List[Attr]) !Attr
+## `name="value"` or `name='value'`, added to `seen`, the element's attributes
+## so far, whose names `names` holds.
+fn XmlParser.attribute(mut self, mut seen List[Attr], mut names Map[str, bool]) !
     key := self.read_name()?
     self.skip_space()
     if self.peek() != '='
@@ -277,10 +283,11 @@ fn XmlParser.attribute(mut self, seen List[Attr]) !Attr
         else
             buf.push(c)
             self.pos += 1
-    for a in seen
-        if a.name == key
-            return self.fail(XmlKind.Syntax, "duplicate attribute {key}")
-    Attr(name: key, value: buf.join(""))
+    # A map, so that an element with many attributes is read in linear time.
+    if names.contains(key)
+        return self.fail(XmlKind.Syntax, "duplicate attribute {key}")
+    names[key] = true
+    seen.push(Attr(name: key, value: buf.join("")))
 
 ## Is `s` only spaces, tabs and line breaks?
 fn blank_text(s str) bool
@@ -296,6 +303,7 @@ fn XmlParser.element(mut self, depth int) !Node
     self.pos += 1
     tag := self.read_name()?
     mut attrs := List[Attr]()
+    mut names := Map[str, bool]()
     while true
         before := self.pos
         self.skip_space()
@@ -313,7 +321,7 @@ fn XmlParser.element(mut self, depth int) !Node
             break
         if not spaced
             return self.fail(XmlKind.Syntax, "expected a space before the next attribute")
-        attrs.push(self.attribute(attrs)?)
+        self.attribute(mut attrs, mut names)?
     mut kids := List[Node]()
     mut buf := List[char]()
     while true
@@ -863,11 +871,16 @@ fn XParser.mul_expr(mut self) XExpr ! XPathError
     left
 
 fn XParser.unary(mut self) XExpr ! XPathError
-    if self.cur_op() == "-"
+    mut n := 0
+    while self.cur_op() == "-"
         self.pos += 1
-        inner := self.unary()?
-        return XExpr.ENeg(a: [inner])
-    self.union_expr()?
+        n += 1
+    e := self.union_expr()?
+    if n == 0
+        return e
+    # One negation or two say the same as `n` of them, and keep the tree shallow.
+    once := XExpr.ENeg(a: [e])
+    if n % 2 == 1 then once else XExpr.ENeg(a: [once])
 
 fn XParser.union_expr(mut self) XExpr ! XPathError
     mut left := self.path_expr()?
@@ -1028,8 +1041,24 @@ fn XParser.step(mut self) XStep ! XPathError
         self.expect("]")?
     st
 
+## Refuses an expression too long or too deeply nested to run (std.xml.22).
+fn xp_bounded(toks List[XTok]) ! XPathError
+    if toks.len() > MAX_XPATH_TOKENS
+        return xp_bad(toks[MAX_XPATH_TOKENS].pos, "more than 10000 tokens")
+    mut depth := 0
+    for t in toks
+        if t.kind != "punct"
+            continue
+        if t.text == "(" or t.text == "["
+            depth += 1
+            if depth > MAX_XPATH_NEST
+                return xp_bad(t.pos, "nesting deeper than 100")
+        elif t.text == ")" or t.text == "]"
+            depth -= 1
+
 fn xp_parse(src str) XExpr ! XPathError
     toks := xp_tokenize(src)?
+    xp_bounded(toks)?
     mut p := XParser(toks: toks, pos: 0, size: src.len())
     e := p.or_expr()?
     if not p.at_end()
@@ -1379,7 +1408,7 @@ fn xp_eval(e XExpr, cx XCtx, node int, pos int, size int) XV ! XPathError
         XExpr.ENum(n) => XV.VNum(n: n)
         XExpr.ELit(s) => XV.VStr(s: s)
         XExpr.ENeg(a) => XV.VNum(n: -xp_num(cx, xp_eval(a[0], cx, node, pos, size)?))
-        XExpr.EOp(op, a) => xp_op(op, a, cx, node, pos, size)?
+        XExpr.EOp(_, _) => xp_chain(e, cx, node, pos, size)?
         XExpr.ECall(fname, a) => xp_call(fname, a, cx, node, pos, size)?
         XExpr.EPath(rooted, steps) => XV.VSet(
             ids: xp_walk(cx, if rooted then [0] else [node], steps)?,
@@ -1426,17 +1455,35 @@ fn xp_fmod(x float, y float) float
         t = t / 2.0
     if x < 0.0 then -a else a
 
-fn xp_op(op str, a List[XExpr], cx XCtx, node int, pos int, size int) XV ! XPathError
-    l := xp_eval(a[0], cx, node, pos, size)?
+## `a op b op c ...` leans to the left and is as deep as it is long, so its left side is walked
+## in a loop: a long one must not use the stack up (std.xml.22).
+fn xp_chain(e XExpr, cx XCtx, node int, pos int, size int) XV ! XPathError
+    mut chain := List[XExpr]()
+    mut cur := e
+    mut more := true
+    while more
+        match cur
+            XExpr.EOp(_, a) =>
+                chain.push(cur)
+                cur = a[0]
+            _ => more = false
+    mut l := xp_eval(cur, cx, node, pos, size)?
+    for i in 0..chain.len()
+        match chain[chain.len() - 1 - i]
+            XExpr.EOp(op, a) => l = xp_op(op, l, a[1], cx, node, pos, size)?
+            _ => more = false
+    l
+
+fn xp_op(op str, l XV, rhs XExpr, cx XCtx, node int, pos int, size int) XV ! XPathError
     if op == "or"
         if xp_bool(l)
             return XV.VBool(b: true)
-        return XV.VBool(b: xp_bool(xp_eval(a[1], cx, node, pos, size)?))
+        return XV.VBool(b: xp_bool(xp_eval(rhs, cx, node, pos, size)?))
     if op == "and"
         if not xp_bool(l)
             return XV.VBool(b: false)
-        return XV.VBool(b: xp_bool(xp_eval(a[1], cx, node, pos, size)?))
-    r := xp_eval(a[1], cx, node, pos, size)?
+        return XV.VBool(b: xp_bool(xp_eval(rhs, cx, node, pos, size)?))
+    r := xp_eval(rhs, cx, node, pos, size)?
     if op == "|"
         return XV.VSet(ids: xp_norm(xp_as_set(l)?.concat(xp_as_set(r)?)))
     if op == "=" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">="
@@ -1681,6 +1728,7 @@ fn Reader.open_tag(mut self) XmlEvent ! XmlError
     self.p.pos += 1
     tag := self.p.read_name()?
     mut attrs := List[Attr]()
+    mut names := Map[str, bool]()
     mut empty := false
     while true
         before := self.p.pos
@@ -1700,7 +1748,7 @@ fn Reader.open_tag(mut self) XmlEvent ! XmlError
             break
         if not spaced
             return self.p.fail(XmlKind.Syntax, "expected a space before the next attribute")
-        attrs.push(self.p.attribute(attrs)?)
+        self.p.attribute(mut attrs, mut names)?
     self.stack.push(tag)
     self.state = 1
     self.pend = empty
