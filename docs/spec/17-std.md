@@ -2201,6 +2201,30 @@ fn c_length(text str) int
         n
 ```
 
+**std.mem.2** — `mem.copy(dst *u8, src List[u8])` copies the bytes of `src`
+to `dst`, read where the list keeps them: one copy and no new value. It
+copies exactly `src.len()` bytes. That `dst` has room for them is the
+caller's promise; the call is an unsafe operation (`unsafe.op.1`). An empty
+`src` copies nothing and looks at no pointer, so `dst` may then be null or
+the end of a block. Otherwise a null `dst` traps (`unsafe.ptr.4`), and so
+does a copy that would run past the end of a block that `std.mem` allocated
+or into one that was freed (`unsafe.ptr.5-6`); nothing is copied then. The
+list is not changed and need not outlive the call. *(ADR 1769)*
+
+```ail rules=std.mem.2
+use std.mem
+
+fn main()
+    mut record := List[u8]()
+    record.push_u32_le(7)
+    record.push_f32_le(1.5)
+    unsafe
+        block := mem.alloc(8, 0.to_u8())
+        mem.copy(block, record)
+        print(block.read())               # 7
+        mem.free(block)
+```
+
 ## Network: `std.net`
 
 **std.net.1** — Every function of `std.net` has the effects `net` and
