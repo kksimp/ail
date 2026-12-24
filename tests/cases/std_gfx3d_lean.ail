@@ -5,6 +5,7 @@
 ## `Scene.lit_extras`. When a line here changes, a plain scene got slower or
 ## faster; raise a number only for work every such scene needs.
 use std.gfx3d
+use std.gfx3d.metal
 use std.gfx3d.spirv
 
 ## How many instructions of `words` are `op`, and for OpExtInst (12) how many
@@ -37,6 +38,12 @@ fn main()
     print("lamps throw no pixel away: {count(plain, 252) == 0}")
     print("neither with every effect but cut-outs: {count(spirv.lit_fragment_words(extras: 255), 252) == 0}")
     print("cut-outs do: {count(spirv.lit_fragment_words(covered: true, extras: gfx3d.EXTRA_CUTOUTS), 252) == 1}")
+    # Metal's source has the same pair, and every function once.
+    msl := metal.library_source()
+    print("metal: one mesh_f, one mesh_whole_f: {msl.count("fragment float4 mesh_f(") == 1 and msl.count("fragment float4 mesh_whole_f(") == 1}")
+    print("metal: nothing else twice: {msl.count("fragment float4 air_f(") == 1 and msl.count("struct Spark") == 1 and msl.count("vertex V mesh_v(") == 1}")
+    whole := msl.slice(msl.find("mesh_whole_f(") else 0, msl.len())
+    print("metal: mesh_whole_f throws no pixel away: {whole.len() > 2000 and not whole.contains("discard_fragment")}")
     # Each effect's code is in the shader only with its bit.
     names := ["lamp shadows", "patches", "sky", "bounce", "grade", "fog", "steps", "mirror"]
     for k, name in names.enumerate()

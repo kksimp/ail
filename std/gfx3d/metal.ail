@@ -443,6 +443,7 @@ SHADERS := """
         if (f.flags.y > 0.5) done = done.bgr;
         return float4(done, solid ? (cut > 0.0 ? inside : 1.0) : f.flags.w);
     }
+    /*SHADED*/
     // Particles (std.gfx3d.40): a square facing the camera around each record.
     struct Spark \{ float4 place; float4 color; float4 fog; };
     struct Facing \{ float4 right; float4 up; };
@@ -972,22 +973,24 @@ fn error_text(err int) str
     unsafe
         mem.from_cstr(ptr_of(utf))
 
-## The Metal source with one more fragment function, `mesh_whole_f`: `mesh_f`
-## without the line that throws a pixel away. A shader that may do so makes a
-## GPU shade a pixel before it knows whether something nearer hides it, so the
-## solid items with no cut-off (std.gfx3d.25) are drawn by this one.
-fn with_whole(source str) str
-    after := source.split("/*SHADE*/")
-    if after.len() != 2
-        return source
-    body := after[1].split("    // Particles (std.gfx3d.40)")[0]
-    whole := body
+## The Metal source the renderer compiles: `SHADERS` with one more fragment
+## function, `mesh_whole_f`, which is `mesh_f` (the text between the marks
+## `/*SHADE*/` and `/*SHADED*/`) without the line that throws a pixel away. A
+## shader that may do so makes a GPU shade a pixel before it knows whether
+## something nearer hides it, so the solid items with no cut-off
+## (std.gfx3d.25) are drawn by this one.
+pub fn library_source() str
+    from := SHADERS.find("/*SHADE*/") else 0
+    to := SHADERS.find("/*SHADED*/") else 0
+    assert(to > from)
+    whole := SHADERS
+        .slice(from, to)
         .replace("fragment float4 mesh_f(", "fragment float4 mesh_whole_f(")
         .replace(
             "if (solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut)) discard_fragment();",
             "",
         )
-    "{source}\n{whole}"
+    "{SHADERS}\n{whole}"
 
 fn pipeline(
     device int,
@@ -1152,7 +1155,7 @@ pub fn open() Metal ! MetalError
         library = msg3(
             device,
             "newLibraryWithSource:options:error:",
-            ns_string(with_whole(SHADERS)),
+            ns_string(library_source()),
             0,
             address(mem.cast(err, 0.to_u8())),
         )

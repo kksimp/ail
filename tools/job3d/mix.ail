@@ -11,6 +11,7 @@
 use std.gfx3d
 use std.gfx3d.render
 use std.image
+use std.mem
 use std.time
 
 fn middle(values List[float]) float
@@ -43,14 +44,15 @@ fn main() ! render.RenderError
     mut r := render.open()
     leaves := r.add_texture(picture(true)?)
     stone := r.add_texture(picture(false)?)
-    wall := r.add_mesh(gfx3d.box(8.0, 6.0, 0.2))
+    # Every item has its own mesh, as a game's have: one draw each.
+    shape := gfx3d.box(8.0, 6.0, 0.2)
     mut items := List[gfx3d.Instance]()
     # Twenty-five rows of seven, one row behind the other.
     for k in 0..175
         row := k / 7
         col := k % 7
         mut item := gfx3d.Instance(
-            mesh: wall,
+            mesh: r.add_mesh(shape),
             at: gfx3d.v3(
                 (col - 3).to_float() * 7.0 + (row % 3).to_float(),
                 2.0,
@@ -70,7 +72,7 @@ fn main() ! render.RenderError
         items.push(item)
     for k in 0..35
         items.push(gfx3d.Instance(
-            mesh: wall,
+            mesh: r.add_mesh(shape),
             at: gfx3d.v3((k % 7 - 3).to_float() * 7.0, 2.0, 3.0 + (k / 7).to_float()),
             scale: gfx3d.v3(0.5, 0.5, 1.0),
             color: 0x80a0c0 + k,
@@ -100,18 +102,21 @@ fn main() ! render.RenderError
     mut opaques := List[float]()
     mut draws := 0
     mut sum := 0
-    for f in 0..30
-        t := time.mono_ns()
-        shot := r.render(scene, w, h)?
-        if f == 0
-            continue
-        walls.push((time.mono_ns() - t).to_float() / 1000000.0)
-        sum = shot.pixel(w / 2, h / 2) + shot.pixel(w / 5, h * 3 / 4) + shot.pixel(
-            w * 7 / 10,
-            h / 3,
-        )
-        if times := r.timings()
-            gpus.push(times.gpu_ms else 0.0)
-            opaques.push(times.opaque_ms else 0.0)
-            draws = times.draws
+    unsafe
+        # The frame goes into the program's memory, as to a window's.
+        dst := mem.alloc(w * h * 4, 0.to_u8())
+        for f in 0..60
+            t := time.mono_ns()
+            r.render_to(scene, w, h, dst)?
+            if f < 2
+                continue
+            walls.push((time.mono_ns() - t).to_float() / 1000000.0)
+            if times := r.timings()
+                gpus.push(times.gpu_ms else 0.0)
+                opaques.push(times.opaque_ms else 0.0)
+                draws = times.draws
+        # Every 61st byte of the picture.
+        for at in 0..w * h * 4 / 61
+            sum = (sum * 31 + dst.offset(at * 61).read().to_int()) % 1000000007
+        mem.free(dst)
     print("{r.backend()} {w}x{h} {words}: frame middle {middle(walls):.2} ms, gpu {middle(gpus):.2}, solid pass {middle(opaques):.2}, {draws} draws, check {sum}")
