@@ -68,8 +68,20 @@ Eight workers that all allocate over a 300 MB heap (not a quiet mark, so the
 old path): time 4.97-5.29 s against 5.00-5.36 s, pauses 308-328 ms against
 318-385 ms, peak 964-973 MB against 961-970 MB. Unchanged.
 
+M2 (macOS ARM64, 8 cores), 0.9 GB live, one busy thread, three idle workers, 600 frames, five rounds each:
+
+| | median frame | 99th-percentile frame | longest frame | stops in all |
+|---|---|---|---|---|
+| alone, before | 8.23-8.32 ms | 11.76-11.89 ms | 12.90-15.86 ms | 26.6-32.0 ms |
+| alone, after | 8.22-8.34 ms | 11.35-11.98 ms | 12.19-49.93 ms | 26.5-27.7 ms |
+| 4 busy processes, before | 9.03-9.52 ms | 15.32-17.18 ms | 19.07-114.18 ms | 33.5-38.0 ms |
+| 4 busy processes, after | 9.02-10.14 ms | 13.74-16.16 ms | 15.62-19.44 ms | 32.4-38.7 ms |
+
+The 49.93 ms frame had no collection in it, nor had a 75.31 ms one before the change; the 114.18 ms frame was at a mark's start with the program stopped for 0.25 ms of it. So with cores to spare the change is level, with busy processes beside the program it gains a little, and nothing got worse. The large gain is on machines with few or slow cores (the table above).
+
 All eight stress programs, low-pause under `AIL_GC_VERIFY=snapshot`, 12 runs
-each: pass, also with every mark of a threaded program forced quiet.
+each: pass, also with every mark of a threaded program forced quiet. On the
+M2: 5 runs each, pass.
 
 ## Rejected alternatives
 
