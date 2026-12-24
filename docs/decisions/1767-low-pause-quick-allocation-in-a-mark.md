@@ -61,8 +61,22 @@ x86-64 cloud container, instruction counts (callgrind), frame benchmark with
 
 Default collector, fixed heap goal: frame benchmark 9,322.08 M to 9,322.09 M;
 build-a-tree 7,726-7,738 M before, 7,727-7,746 M after (the runs overlap).
-Wall times in the container vary more than the change; the Mac job gives
-them.
+Wall times in the container vary more than the change.
+
+Apple M2, one thread drawing frames with 8 MB of garbage a frame, three idle
+workers, 600 frames, three rounds, frame times in ms (da26c3bf2 against
+3d1ce44d6):
+
+| Heap | | Median | 99th | Longest | CPU s |
+|---|---|---|---|---|---|
+| Mixed 0.9 GB | before | 8.20-8.32 | 10.50-11.04 | 11.48-82.39 | 6.4-6.5 |
+| | after | 8.20-8.21 | 9.94-10.05 | 10.27-10.67 | 6.4 |
+| Objects 0.5 GB | before | 8.27-8.36 | 10.80-10.97 | 11.21-11.88 | 5.7 |
+| | after | 8.27 | 10.09-10.23 | 10.25-10.57 | 5.6 |
+
+The 82 ms frame was in one of the three runs before. Collections and stops
+are unchanged (12 and 5-6; 0.02-0.05 ms each). The stress programs in a loop
+under `AIL_GC_VERIFY=snapshot-poison` for 20 minutes: 1,303 runs, none red.
 
 Planted faults, each built into the stress programs and run 6 times under
 `AIL_GC_VERIFY=snapshot-poison`:
