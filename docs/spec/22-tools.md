@@ -2150,7 +2150,7 @@ what it holds ([own.val.1](07-ownership.md)): the type, what the copy is for (th
 function it is passed to, a store, a push, a return), and the line or the nearest line before it when the
 executable has one. A copy made on every pass of a loop is printed under that loop as `copies:`; one made
 once a call is printed with the function's own lines. Copies inside the functions `FN` calls are reported
-when those are asked about. Nothing is printed for a value that is read in place. *(ADR pending)*
+when those are asked about. Nothing is printed for a value that is read in place. *([ADR 1744](../decisions/1744-hidden-copy-report.md))*
 
 ```ail tool=perf,--explain,frames,FILE expect=copies: rules=tool.perf.7
 struct Scene
@@ -2175,9 +2175,9 @@ or a struct with what it holds ([own.val.1](07-ownership.md)), sorted by file an
 `FILE:LINE: `T` is copied HOW OFTEN in `FN`, WHAT FOR (own.val.1); to avoid it: ADVICE`. `HOW OFTEN` is
 `once a call` or `on every pass of the loop at line N`. `LINE` is the statement where the source names it (the
 binding, the call the copy is passed to), else the nearest line the executable records, else the line of the
-function. Functions of the standard library are left out unless `FILE` is in it, and a copy that came into a
+function. Functions of the standard library are left out unless `FILE` is in it or the option is written `--copies-all`, and a copy that came into a
 function with a call the optimizer put inline is reported in the function it was written in. A program with no
-copy prints `FILE: no copies`. The exit status is 0 either way: a copy is not an error. *(ADR pending)*
+copy prints `FILE: no copies`. The exit status is 0 either way: a copy is not an error. *([ADR 1744](../decisions/1744-hidden-copy-report.md))*
 
 ```ail tool=build,--copies,FILE expect=main.ail:8: rules=tool.perf.8
 struct Scene

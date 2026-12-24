@@ -441,7 +441,7 @@ fn perf_par(r check.ParRow) str
         return "yes, written `par for` ({r.rule})"
     "yes, the iterations are independent; the loop goes to the pool when it is big enough ({r.rule}, conc.par.8)"
 
-BUILD_USAGE := "usage: ail build FILE [-o OUT] [--target x86_64-linux|aarch64-linux|aarch64-macos|x86_64-windows|aarch64-windows (experimental, unverified)] [--no-cache] [--attach] [--copies] [--timeout MS] [--max-memory MB] [--gc low-pause|default]"
+BUILD_USAGE := "usage: ail build FILE [-o OUT] [--target x86_64-linux|aarch64-linux|aarch64-macos|x86_64-windows|aarch64-windows (experimental, unverified)] [--no-cache] [--attach] [--copies|--copies-all] [--timeout MS] [--max-memory MB] [--gc low-pause|default]"
 
 ## A positive whole number (run.limit.4).
 fn positive(v str) bool
@@ -490,6 +490,7 @@ fn build_cli(rest List[str])
     mut cached := true
     mut attach := false
     mut copies := false
+    mut copies_std := false
     mut gc := ""
     mut i := 0
     while i < rest.len()
@@ -514,8 +515,9 @@ fn build_cli(rest List[str])
             cached = false
         elif a == "--attach"
             attach = true
-        elif a == "--copies"
+        elif a == "--copies" or a == "--copies-all"
             copies = true
+            copies_std = a == "--copies-all"
         elif a == "--gc" and has and pkg.GC_VALUES.contains(rest[i + 1])
             # mem.gc.11: overrides the collector the build would choose.
             gc = rest[i + 1]
@@ -530,7 +532,7 @@ fn build_cli(rest List[str])
         io.eprint(BUILD_USAGE)
         io.exit(2)
     if copies
-        io.exit(copies_command(file))
+        io.exit(copies_command(file, copies_std))
     if cached
         compile_to(file, out, target, ms, mb, attach, gc)
     else
@@ -544,9 +546,10 @@ fn build_cli(rest List[str])
             gc,
         )
 
-## `ail build --copies FILE` (tool.perf.8): the program is lowered and optimized as a build does, no executable is
+## `ail build --copies FILE` (tool.perf.8; `all` for `--copies-all`, which keeps the standard library's
+## functions): the program is lowered and optimized as a build does, no executable is
 ## written, and each place that copies a list, a table, a set or a struct with what it holds is one line.
-fn copies_command(file str) int
+fn copies_command(file str, all bool) int
     dir := compiler_dir()
     std := path.join(path.dir(dir), "std")
     rt := runtime_with(path.join(dir, "rt/native"), file, "0", "0") else err
@@ -555,7 +558,7 @@ fn copies_command(file str) int
     m := lower_file(file, rt, std) else err
         io.eprint("error[native.build.3]: {err}")
         return 1
-    skip := if fwd(file).starts_with(fwd(std)) then "" else fwd(std)
+    skip := if all or fwd(file).starts_with(fwd(std)) then "" else fwd(std)
     lines := mir.copy_report(m, skip)
     for l in lines
         print(l)
