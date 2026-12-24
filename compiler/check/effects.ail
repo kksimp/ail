@@ -272,6 +272,8 @@ struct Walked
     calls List[int]
     ## The walk wrote through a `ref` (own.ref.4); `direct` keeps only the first source of `mutates`.
     via_ref bool
+    ## It may write through a `ref` in a way only the parallel analysis counts (conc.par.2).
+    hidden_ref bool
 
 ## The facts about calls that typing recorded.
 struct Facts
@@ -286,6 +288,8 @@ struct Facts
     ## `regex.Regex` method calls (std.regex.25).
     regex_methods Set[int]
     ref_writes Set[int]
+    ref_values Set[int]
+    fn_mentions Set[int]
     handle_calls Set[int]
     atomic_calls Set[int]
     std_any Set[int]
@@ -332,6 +336,8 @@ fn Checker.facts(self) Facts
         net_methods: net_methods,
         regex_methods: regex_methods,
         ref_writes: ref_writes,
+        ref_values: ref_values,
+        fn_mentions: fn_mentions,
         handle_calls: handle_calls,
         atomic_calls: atomic_calls,
         std_any: std_any,
@@ -380,7 +386,7 @@ fn infer_effects(prog ast.Program, fx Facts) Effects
     mut direct := List[Map[str, str]]()
     mut calls := List[List[int]]()
     for f in prog.fns
-        mut w := Walked(direct: signature_effects(f), calls: [], via_ref: false)
+        mut w := Walked(direct: signature_effects(f), calls: [], via_ref: false, hidden_ref: false)
         if starts_host(f)
             w.direct["app"] = "app.run_host"
         if reaches_coreml(f)
@@ -700,7 +706,7 @@ fn Checker.check_contract_effects(self) List[Diag]
     fx := infer_effects(prog, facts_now)
     mut out := List[Diag]()
     for nc in named
-        mut w := Walked(direct: Map[str, str](), calls: [], via_ref: false)
+        mut w := Walked(direct: Map[str, str](), calls: [], via_ref: false, hidden_ref: false)
         w.expr(prog, facts_now, nc.c.cond)
         for o in nc.c.olds
             w.expr(prog, facts_now, o.value)
@@ -738,7 +744,7 @@ fn Checker.check_constants(self) List[Diag]
     mut walked := List[Walked]()
     mut any_call := false
     for c in prog.consts
-        mut w := Walked(direct: Map[str, str](), calls: [], via_ref: false)
+        mut w := Walked(direct: Map[str, str](), calls: [], via_ref: false, hidden_ref: false)
         w.expr(prog, facts_now, c.value)
         if w.calls.len() > 0 or [e for e in w.direct.keys() if impure(e)].len() > 0
             any_call = true
@@ -839,9 +845,17 @@ fn Walked.stmt(mut self, prog ast.Program, fx Facts, s ast.Stmt)
 
 ## eff.infer.2: a write through a `ref` (own.ref.4) gives `mutates`.
 fn Walked.ref_write(mut self, fx Facts, place ast.Expr)
+    if fx.ref_values.contains(pos_key(expr_pos(place)))
+        self.hidden_ref = true
     if fx.ref_writes.contains(pos_key(expr_pos(place)))
         self.via_ref = true
         self.add("mutates", "a write through a `ref`")
+
+## A function value may be anything, one that writes through a `ref` among them.
+fn Walked.fn_mention(mut self, fx Facts, e ast.Expr)
+    if fx.fn_mentions.contains(pos_key(expr_pos(e)))
+        and fx.ref_writes.len() + fx.ref_values.len() > 0
+        self.hidden_ref = true
 
 fn Walked.otherwise(mut self, prog ast.Program, fx Facts, o ast.Else)
     match o
@@ -850,6 +864,7 @@ fn Walked.otherwise(mut self, prog ast.Program, fx Facts, o ast.Else)
         Handler(_, body, _) => self.block(prog, fx, body)
 
 fn Walked.expr(mut self, prog ast.Program, fx Facts, e ast.Expr)
+    self.fn_mention(fx, e)
     match e
         Str | Bytes | Int | Float | Char | Bool | NoneLit | Hole | TypeArgs => return
         # type.fn.2: naming a function as a value counts as calling it, since
@@ -895,6 +910,8 @@ fn Walked.expr(mut self, prog ast.Program, fx Facts, e ast.Expr)
                     self.std_traits(fx)
                 elif i := fx.free.get(n)
                     self.call(i)
+                else
+                    self.fn_mention(fx, callee)
             else
                 self.expr(prog, fx, callee)
             for a in args

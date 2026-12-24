@@ -1,0 +1,126 @@
+# unsafe.ptr.5-6, unsafe.mem.2 (#3317): every thread shares the table of blocks. Threads that take,
+# check and free blocks at once, hand them to each other and keep many alive lose no block and get no
+# false trap, and a freed block still traps on every thread.
+use std.mem
+
+struct Block
+    p *int
+    len int
+    mark int
+
+# Blocks of its own, small and large, some kept while others come and go.
+fn own(seed int, n int) int
+    mut kept := List[Block]()
+    mut bad := 0
+    unsafe
+        for i in 0..n
+            size := if i % 97 == 0 then 70000 else 1 + (i * 7 + seed) % 600
+            b := Block(p: mem.alloc(size, 0), len: size, mark: seed * 1000000 + i)
+            if b.p.read() != 0 or b.p.offset(size - 1).read() != 0
+                bad += 1
+            b.p.write(b.mark)
+            b.p.offset(size - 1).write(b.mark)
+            kept.push(b)
+            if kept.len() > 40
+                old := kept.remove_at((i * 31) % 40)
+                if old.p.read() != old.mark or old.p.offset(old.len - 1).read() != old.mark
+                    bad += 1
+                mem.free(old.p)
+        for b in kept
+            if b.p.read() != b.mark
+                bad += 1
+            mem.free(b.p)
+    bad
+
+# Takes blocks and hands them over; another thread reads and frees them.
+fn give(out Channel[Block], seed int, n int)
+    for i in 0..n
+        unsafe
+            size := 1 + (i + seed) % 300
+            p := mem.alloc(size, 0)
+            p.write(seed + i)
+            p.offset(size - 1).write(seed + i)
+            out.send(Block(p: p, len: size, mark: seed + i))
+
+fn take(blocks Channel[Block]) int
+    mut sum := 0
+    for b in blocks
+        unsafe
+            if b.p.read() == b.mark and b.p.offset(b.len - 1).read() == b.mark
+                sum += 1
+            mem.free(b.p)
+    sum
+
+# Reads one block over and over while the table changes around it.
+fn look(b Block, n int) int
+    mut sum := 0
+    unsafe
+        for i in 0..n
+            sum += b.p.offset(i % b.len).read()
+            if sum < 0
+                break
+    sum
+
+fn stale(b Block) int
+    unsafe
+        b.p.offset(1).read()
+
+fn past(b Block) int
+    unsafe
+        b.p.offset(b.len).read()
+
+fn twice(b Block) int
+    unsafe
+        mem.free(b.p)
+    0
+
+fn rule(t Trapped) str
+    t.rule
+
+fn main() ! Trapped
+    unsafe
+        shared := Block(p: mem.alloc(64, 1), len: 64, mark: 0)
+        for i in 0..64
+            shared.p.offset(i).write(1)
+        owners := TaskGroup[int]()
+        for k in 0..6
+            owners.add(spawn own(k, 8000))
+        readers := TaskGroup[int]()
+        for _ in 0..2
+            readers.add(spawn look(shared, 400000))
+        ch := Channel[Block](64)
+        givers := TaskGroup()
+        for k in 0..3
+            givers.add(spawn give(ch, k * 100000, 6000))
+        takers := TaskGroup[int]()
+        for _ in 0..3
+            takers.add(spawn take(ch))
+        givers.wait_all()?
+        ch.close()
+        print("bad {owners.wait_all()?}")
+        print("read {readers.wait_all()?}")
+        print("handed over {takers.wait_all()?.sum()}")
+
+        # The compiler may split this loop over threads itself.
+        mut sum := 0
+        for i in 0..100000
+            p := mem.alloc(4, 0)
+            p.write(i)
+            sum += p.read()
+            mem.free(p)
+        print(sum)
+
+        # The checks still see every block, from any thread.
+        t1 := spawn past(shared)
+        _ := t1.wait() else err
+            print(rule(err))
+            0
+        mem.free(shared.p)
+        t2 := spawn stale(shared)
+        _ := t2.wait() else err
+            print(rule(err))
+            0
+        t3 := spawn twice(shared)
+        _ := t3.wait() else err
+            print(rule(err))
+            0

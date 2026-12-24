@@ -203,6 +203,7 @@ tools/
   fuzz/                   fuzz and differential harness (ADRs 0269-0271)
   native-net/             the native HTTP client against the interpreter, over a scripted local server (ADR 0830)
   native-brotli/          run.sh: `compress.unbrotli` against the reference Brotli encoder and decoder, 4,600 streams (ADR 1241)
+  native-vexit/           run.sh: the compare sequences of the search-loop vector passes against a scalar count, x86-64 and ARM64, elements ending at a page end; bench.sh: their wall time on this host, on against off (ADR 1716)
   native-tls/             the native TLS primitives against the Rust client's test vectors (ADR 0836)
   native-matrix/          matrix.py: every built-in method x element type that `ail check` accepts, built natively; writes tests/native_matrix/ (ADR 1109)
   native/                 writes compiler/rt/native/unicode.ail, the native runtime's Unicode tables (ADR 0567); gen_brotli.py writes brotli_data.ail (ADR 1241)

@@ -457,6 +457,7 @@ fn lower_unoptimized(
         l.declare_enums(srcs[k].prog)
         l.quiet_lazy(k, before)
     l.inline_fields()
+    l.find_clashes(srcs)
     for k in 0..srcs.len()
         l.enter_file(k)
         before := l.problems.len()
@@ -713,7 +714,8 @@ fn is_test(f ast.FnDecl) bool
 ## A function's name in MIR: `T.m` for a method of `T`.
 fn Lower.fn_key(self, f ast.FnDecl, pre str) str
     if o := f.owner
-        return "{owner_of(o.name, pre)}.{f.name}"
+        key := "{owner_of(o.name, pre)}.{f.name}"
+        return "{key}{self.clash_mark(f, key)}"
     "{pre}{f.name}"
 
 ## The MIR type of a written type, if it is in the subset.
@@ -1025,6 +1027,7 @@ fn Lower.fn_owner(self, f ast.FnDecl) str
 ## method has its own key and owner).
 fn Lower.lower_fn_as(mut self, f ast.FnDecl, name str, key str, owner str)
     sig := self.sigs.get(key) else return
+    self.enter_method(f, name)
     if lower_gen_fn(f, name, key, owner)
         return
     params := self.top_begin(name, sig.ret, sig.params)
@@ -1388,7 +1391,7 @@ fn Lower.lower_stmt(mut self, s ast.Stmt)
 fn Lower.copy_if_place(mut self, e ast.Expr, v Val) int
     if is_uniq(v.ty)
         return uniq_move(e, v)
-    if self.stolen(e) and not self.in_place_header(v.id)
+    if self.stolen(e) and (self.taken_back(e) or not self.in_place_header(v.id))
         return v.id
     if self.of_fresh_call(e, v.ty)
         return v.id
@@ -1982,7 +1985,7 @@ fn Lower.lower_if(
             Test(x) => self.lower_value(x, Ty.Bool)?
             Bind(bname, bpos, x) =>
                 # `if v := f(i)` on a call that can fail binds its value on success.
-                if fallible_call(x)
+                if fallible_call(x) or self.waits_on_task(x)
                     m := lower_maybe(x)?
                     bound = bname
                     bval = m.val
@@ -2145,6 +2148,7 @@ fn Lower.lower_call(mut self, callee ast.Expr, args List[ast.Arg], pos ast.Pos) 
             if self.self_ty != "" and not self.sigs.contains("{self.self_ty}.{name}")
                 instance_method("{self.self_ty}.{name}")
             if self.self_ty != "" and self.owner_has("{self.self_ty}.{name}")
+                set_self_receiver("{self.self_ty}.{name}")
                 return struct_call(
                     "{self.self_ty}.{name}",
                     Val(id: self_value(), ty: owner_ty(self.self_ty)),
@@ -2178,6 +2182,7 @@ fn Lower.lower_call(mut self, callee ast.Expr, args List[ast.Arg], pos ast.Pos) 
                 if t := cell_ty(sig.params[i])
                     vs.push(cell_arg(a, t, mut cells)?)
                     continue
+                note_lent_lit(self.fn_decl.get(key), args, i)
                 v := self.lower_value(a.value, sig.params[i])?
                 retype_arg(a.value, v, sig.params[i])
                 uniq_arg(a)
@@ -2297,7 +2302,7 @@ fn out_fn(t Ty) str
         _ => ""
 
 fn Lower.out(mut self, v Val, pos ast.Pos) Val?
-    if v.ty == Ty.List(Ty.Sized("u64"))
+    if u64_list(v.ty)
         return out_text(v, pos)
     if v.ty.opt_inner() != none
         return out_opt(v, pos)
@@ -2388,7 +2393,7 @@ fn Lower.lower_method(
         return struct_call("{en}.{name}", none, args, expr_pos(recv))
     if a := assoc_owner(recv)
         assoc_instance(recv, name)
-        return struct_call("{a}.{name}", none, args, expr_pos(recv))
+        return struct_call(meant_key(a, name, npos), none, args, expr_pos(recv))
     if n := self.type_name(recv)
         if l := self.lane_static(n, name, args, npos)
             return l
@@ -2459,6 +2464,9 @@ fn Lower.lower_method(
     if v := self.mutex_read_call(recv, name, npos, args, want)
         return v
     mut r := deref_use(self.lower_value(recv, none)?, expr_pos(recv))
+    if k := clash_key(r.ty, name, npos)
+        set_receiver(recv, k)
+        return struct_call(k, r, args, npos)
     if e := atomic_elem(r.ty)
         return lower_atomic_method(r.id, e, name, npos, args)
     if chan_elem(r.ty) != none

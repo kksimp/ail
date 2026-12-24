@@ -156,6 +156,53 @@ fn visible(map List[float], slots List[float], s gfx3d.Vec3, lambert float) floa
                 seen += 1
     seen.to_float() / 9.0
 
+## Whether the sun reaches the place `s` of the shadow map's space: `visible`
+## with one texel, for the air (std.gfx3d.62).
+fn reached(map List[float], slots List[float], s gfx3d.Vec3) bool
+    n := gfx3d.SHADOW_SIZE
+    mut k := gfx3d.MAX_SHADOW_STEPS - 1
+    for slot in 0..gfx3d.MAX_SHADOW_STEPS - 1
+        o := slot * gfx3d.SHADOW_SLOT_FLOATS
+        tx := s.x * slots[o] + slots[o + 2]
+        ty := s.y * slots[o + 1] + slots[o + 3]
+        if tx >= slots[o + 4] + 8.0
+            and tx <= slots[o + 6] - 7.0
+            and ty >= slots[o + 5] + 8.0
+            and ty <= slots[o + 7] - 7.0
+            k = slot
+            break
+    o := k * gfx3d.SHADOW_SLOT_FLOATS
+    x := pixel(s.x * slots[o] + slots[o + 2], n)
+        .max(slots[o + 4].to_int())
+        .min(slots[o + 6].to_int())
+    y := pixel(s.y * slots[o + 1] + slots[o + 3], n)
+        .max(slots[o + 5].to_int())
+        .min(slots[o + 7].to_int())
+    near := (s.z * slots[o + 8] + slots[o + 9]).min(1.0) - 0.0015 * slots[o + 10]
+    near <= map[y * n + x]
+
+## The share of the `SHAFT_STEPS` places along a sight line that the sun
+## reaches (std.gfx3d.62): the line runs from `from` to `to` in the shadow
+## map's space and is `far` long in the world, of which the first
+## `shaft_reach` is asked, starting `start` of a step in.
+fn sunlit(
+    map List[float],
+    slots List[float],
+    from gfx3d.Vec3,
+    to gfx3d.Vec3,
+    far float,
+    reach float,
+    start float,
+) float
+    if far <= 0.0
+        return 0.0
+    along := to.minus(from).times(far.min(reach) / far / gfx3d.SHAFT_STEPS.to_float())
+    mut seen := 0
+    for i in 0..gfx3d.SHAFT_STEPS
+        if reached(map, slots, from.plus(along.times(i.to_float() + start)))
+            seen += 1
+    seen.to_float() / gfx3d.SHAFT_STEPS.to_float()
+
 ## The red, green and blue of the pixel `x`, `y` of `img`, which repeats.
 fn texel(img image.Image, x int, y int) gfx3d.Vec3
     w := img.width
@@ -255,6 +302,8 @@ fn lamps(
     p gfx3d.Vec3,
     sight gfx3d.Vec3,
     through float = 0.0,
+    map List[float] = [],
+    casting int = 0,
 )(gfx3d.Vec3, gfx3d.Vec3)
     mut lit := gfx3d.v3(0.0, 0.0, 0.0)
     mut mirrored := gfx3d.v3(0.0, 0.0, 0.0)
@@ -269,7 +318,12 @@ fn lamps(
         if facing <= 0.0 and through <= 0.0
             continue
         fade := (1.0 - far / lamp.reach) * (1.0 - far / lamp.reach)
-        k := lamp.strength * fade
+        mut k := lamp.strength * fade
+        if i < casting and map.len() > 0
+            # The first lamps cast shadows (std.gfx3d.58).
+            shift := gfx3d.lamp_shift(far, gfx3d.lamp_face_side(casting))
+            towards := if facing < 0.0 then 0.0 - shift else shift
+            k = k * lamp_seen(map, casting, i, lamp, p.plus(n.times(towards)), facing.abs())
         color := gfx3d.v3(
             (lamp.color / 65536 % 256).to_float() / 255.0 * k,
             (lamp.color / 256 % 256).to_float() / 255.0 * k,
@@ -283,6 +337,38 @@ fn lamps(
         if shine > 0.0
             mirrored = mirrored.plus(color.times(shine * highlight(n, l, sight, gloss)))
     (lit, mirrored)
+
+## The share of lamp `slot`'s light that reaches `p` (std.gfx3d.58): of the 9
+## texels around its place in the lamp's square of the map that faces it, those
+## that hold nothing nearer the lamp. `facing` is the cosine between the
+## surface's normal and the way to the lamp.
+fn lamp_seen(
+    map List[float],
+    casting int,
+    slot int,
+    lamp gfx3d.PointLight,
+    p gfx3d.Vec3,
+    facing float,
+) float
+    d := p.minus(lamp.at)
+    far := d.x.abs().max(d.y.abs()).max(d.z.abs())
+    if far <= gfx3d.LAMP_NEAR or lamp.reach <= gfx3d.LAMP_NEAR
+        return 1.0
+    face, s, t := gfx3d.cube_side(d)
+    side := gfx3d.lamp_face_side(casting)
+    left, top := gfx3d.lamp_face_at(casting, slot, face)
+    x := (s * side.to_float()).to_int()
+    y := (t * side.to_float()).to_int()
+    near := gfx3d.lamp_depth(far - gfx3d.lamp_bias(far, facing, side), lamp.reach)
+    n := gfx3d.SHADOW_SIZE
+    mut seen := 0
+    for j in -1..2
+        for i in -1..2
+            row := top + (y + j).max(0).min(side - 1)
+            col := left + (x + i).max(0).min(side - 1)
+            if near <= map[row * n + col]
+                seen += 1
+    seen.to_float() / 9.0
 
 ## The share of a light from `l` that a surface of that `gloss` mirrors towards
 ## `sight` (Blinn's halfway vector).
@@ -338,7 +424,11 @@ fn shade(
         r = r.pow(2.2)
         g = g.pow(2.2)
         b = b.pow(2.2)
-    if grade == none and light.points.len() == 0 and item.shine <= 0.0 and wetness <= 0.0
+    if grade == none
+        and light.points.len() == 0
+        and item.shine <= 0.0
+        and wetness <= 0.0
+        and light.bounce <= 0.0
         return (byte_of(r * lit.x), byte_of(g * lit.y), byte_of(b * lit.z))
     unit := n.unit()
     sight := camera.towards(at)
@@ -348,7 +438,17 @@ fn shade(
     r = r * left
     g = g * left
     b = b * left
-    added, mut mirrored := lamps(light.points, glint, polish, unit, at, sight, through: through)
+    added, mut mirrored := lamps(
+        light.points,
+        glint,
+        polish,
+        unit,
+        at,
+        sight,
+        through: through,
+        map: map,
+        casting: light.casting(),
+    )
     if light.mirror > 0.0 and glint > 0.0
         # The sky's light, mirrored (std.gfx3d.48).
         share, high := gfx3d.sky_mirror(unit.dot(sight), unit.y, sight.y, polish)
@@ -372,9 +472,18 @@ fn shade(
         toward := gfx3d.v3(0.0 - light.dir.x, 0.0 - light.dir.y, 0.0 - light.dir.z)
         k := glint * lambert / facing * highlight(unit, toward, sight, polish)
         mirrored = mirrored.plus(sun.times(k))
-    x := r * (lit.x + added.x) + mirrored.x
-    y := g * (lit.y + added.y) + mirrored.y
-    z := b * (lit.z + added.z) + mirrored.z
+    # The surroundings' light from where the surface faces (std.gfx3d.60), in
+    # linear light under a grade.
+    mut bounced := gfx3d.v3(0.0, 0.0, 0.0)
+    if light.bounce > 0.0
+        if cube := around
+            mut soft := surroundings(cube, unit, 0.0)
+            if grade != none
+                soft = gfx3d.v3(soft.x.pow(2.2), soft.y.pow(2.2), soft.z.pow(2.2))
+            bounced = soft.times(light.bounce)
+    x := r * (lit.x + added.x + bounced.x) + mirrored.x
+    y := g * (lit.y + added.y + bounced.y) + mirrored.y
+    z := b * (lit.z + added.z + bounced.z) + mirrored.z
     how := grade else return (byte_of(x), byte_of(y), byte_of(z))
     (toned(x + given.x.pow(2.2), how), toned(y + given.y.pow(2.2), how), toned(z + given.z.pow(2.2), how))
 
@@ -757,7 +866,150 @@ fn shadow_map(
     mut map := [1.0 for _ in 0..n * n]
     for square in squares
         shadow_square(mut map, meshes, scene, square, textures)
+    casting := scene.lamp_shadows()
+    for slot in 0..casting
+        lamp := scene.light.points[slot]
+        if lamp.reach <= gfx3d.LAMP_NEAR
+            continue
+        for face in 0..6
+            lamp_square(mut map, meshes, scene, textures, lamp, casting, slot, face)
     map
+
+## A corner of a triangle on its way into a lamp's square: clip x, y, z and w,
+## and its place on the texture.
+struct Seen
+    x float
+    y float
+    z float
+    w float
+    u float
+    v float
+
+## The corner between `a` and `b` where w is `gfx3d.LAMP_NEAR`.
+fn cut_near(a Seen, b Seen) Seen
+    k := (gfx3d.LAMP_NEAR - a.w) / (b.w - a.w)
+    Seen(
+        x: a.x + (b.x - a.x) * k,
+        y: a.y + (b.y - a.y) * k,
+        z: a.z + (b.z - a.z) * k,
+        w: gfx3d.LAMP_NEAR,
+        u: a.u + (b.u - a.u) * k,
+        v: a.v + (b.v - a.v) * k,
+    )
+
+## Draws what casts into side `face` of lamp `slot`'s part of the map
+## (std.gfx3d.58): as `shadow_square`, seen from the lamp, so triangles are cut
+## where they come nearer than `gfx3d.LAMP_NEAR`.
+fn lamp_square(
+    mut map List[float],
+    meshes List[gfx3d.Mesh],
+    scene gfx3d.Scene,
+    textures List[gfx3d.Texture],
+    lamp gfx3d.PointLight,
+    casting int,
+    slot int,
+    face int,
+)
+    side := gfx3d.lamp_face_side(casting)
+    left, top := gfx3d.lamp_face_at(casting, slot, face)
+    half := 0.5 * side.to_float()
+    to_face := gfx3d.lamp_face(lamp.at, lamp.reach, face)
+    for item in scene.items
+        if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha < 1.0 or not item.casts
+            continue
+        mesh, model := blown(scene, item, meshes[item.mesh].posed(item.pose))
+        m := to_face.mul(model).m
+        mut at := List[Seen]()
+        for i in 0..mesh.vertex_count()
+            x := mesh.positions[i * 3]
+            y := mesh.positions[i * 3 + 1]
+            z := mesh.positions[i * 3 + 2]
+            at.push(Seen(
+                x: m[0] * x + m[4] * y + m[8] * z + m[12],
+                y: m[1] * x + m[5] * y + m[9] * z + m[13],
+                z: m[2] * x + m[6] * y + m[10] * z + m[14],
+                w: m[3] * x + m[7] * y + m[11] * z + m[15],
+                u: if i * 2 + 1 < mesh.uvs.len() then mesh.uvs[i * 2] else 0.0,
+                v: if i * 2 + 1 < mesh.uvs.len() then mesh.uvs[i * 2 + 1] else 0.0,
+            ))
+        picture := if item.cutoff > 0.0 then picture_of(textures, item.texture) else none
+        for t in 0..mesh.indices.len() / 3
+            corners := [
+                at[mesh.indices[t * 3]],
+                at[mesh.indices[t * 3 + 1]],
+                at[mesh.indices[t * 3 + 2]],
+            ]
+            # What is left of the triangle in front of the near plane.
+            mut kept := List[Seen]()
+            for k in 0..3
+                a := corners[k]
+                b := corners[(k + 1) % 3]
+                if a.w >= gfx3d.LAMP_NEAR
+                    kept.push(a)
+                if (a.w >= gfx3d.LAMP_NEAR) != (b.w >= gfx3d.LAMP_NEAR)
+                    kept.push(cut_near(a, b))
+            for k in 1..kept.len() - 1
+                lamp_triangle(
+                    mut map,
+                    kept[0],
+                    kept[k],
+                    kept[k + 1],
+                    left,
+                    top,
+                    side,
+                    half,
+                    picture,
+                    item.cutoff,
+                )
+
+## One triangle of `lamp_square`, its corners in front of the near plane.
+fn lamp_triangle(
+    mut map List[float],
+    a Seen,
+    b Seen,
+    c Seen,
+    left int,
+    top int,
+    side int,
+    half float,
+    picture gfx3d.Texture?,
+    cutoff float,
+)
+    n := gfx3d.SHADOW_SIZE
+    ax := (a.x / a.w + 1.0) * half + left.to_float()
+    ay := (a.y / a.w + 1.0) * half + top.to_float()
+    bx := (b.x / b.w + 1.0) * half + left.to_float()
+    by := (b.y / b.w + 1.0) * half + top.to_float()
+    cx := (c.x / c.w + 1.0) * half + left.to_float()
+    cy := (c.y / c.w + 1.0) * half + top.to_float()
+    area := (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    if area == 0.0 or area.is_nan()
+        return
+    for y in pixel(
+        lowest(ay, by, cy),
+        n,
+    ).max(top)..(pixel(highest(ay, by, cy), n) + 1).min(top + side)
+        py := y.to_float() + 0.5
+        for x in pixel(
+            lowest(ax, bx, cx),
+            n,
+        ).max(left)..(pixel(highest(ax, bx, cx), n) + 1).min(left + side)
+            px := x.to_float() + 0.5
+            wa := ((cx - bx) * (py - by) - (cy - by) * (px - bx)) / area
+            wb := ((ax - cx) * (py - cy) - (ay - cy) * (px - cx)) / area
+            wc := 1.0 - wa - wb
+            if wa < 0.0 or wb < 0.0 or wc < -1.0e-12
+                continue
+            if tex := picture
+                # Across a triangle seen in depth, u and v over w change evenly.
+                over := wa / a.w + wb / b.w + wc / c.w
+                u := (wa * a.u / a.w + wb * b.u / b.w + wc * c.u / c.w) / over
+                v := (wa * a.v / a.w + wb * b.v / b.w + wc * c.v / c.w) / over
+                if sample_alpha(tex, u, v, 0.0) < cutoff
+                    continue
+            z := wa * a.z / a.w + wb * b.z / b.w + wc * c.z / c.w
+            if z < map[y * n + x]
+                map[y * n + x] = z
 
 ## Draws what casts into one square of the map (std.gfx3d.43).
 fn shadow_square(
@@ -975,13 +1227,17 @@ pub fn draw(
     slots := gfx3d.shadow_slots(squares)
     map := if shadows then shadow_map(meshes, scene, squares, textures) else List[float]()
     knobs := scene.knobs()
-    mut around := picture_of(textures, scene.environment)
+    # What shiny surfaces mirror (std.gfx3d.50, .57), and what the sky shows.
+    mut around := picture_of(textures, scene.mirrored())
     if cube := around
         if not cube.cube
             around = none
-    if cube := around
-        if scene.sky
+    if cube := picture_of(textures, scene.environment)
+        if scene.sky and cube.cube
             paint_sky(mut px, cube, scene, w, h)
+    # The air's light is added then too (std.gfx3d.59, .62).
+    mut beams := scene.shaft_pass(w, h)
+    mut hazes := scene.halo_pass(w, h)
     # Creases are shaded once the solid items are drawn (std.gfx3d.45).
     mut creases := scene.occlusion_block(w, h)
     for n in scene.draw_order()
@@ -992,6 +1248,12 @@ pub fn draw(
             if block := creases
                 occlude(mut px, depth, block, w, h)
                 creases = none
+            if block := beams
+                shine_air(mut px, depth, block, scene, map, slots, lm, w, h)
+                beams = none
+            if block := hazes
+                glow_air(mut px, depth, block, scene, w, h)
+                hazes = none
         unposed, far := boxes[item.mesh]
         low, high := item.reach(meshes[item.mesh].skinned(), unposed, far, wind: scene.wind)
         if not scene.camera.sees(item.model(), low, high)
@@ -1047,6 +1309,10 @@ pub fn draw(
                 )
     if block := creases
         occlude(mut px, depth, block, w, h)
+    if block := beams
+        shine_air(mut px, depth, block, scene, map, slots, lm, w, h)
+    if block := hazes
+        glow_air(mut px, depth, block, scene, w, h)
     sparkle(mut px, depth, scene, textures, w, h)
     if block := scene.bloom_block(w, h)
         glow(mut px, block, w, h)
@@ -1175,9 +1441,9 @@ pub fn pick(meshes List[gfx3d.Mesh], scene gfx3d.Scene, x float, y float, w int,
 
 ## Where the pixel `x`, `y` at depth `d` is in the world, for `block` from
 ## `gfx3d.Scene.occlusion_block`.
-fn unprojected(block List[float], x int, y int, d float) gfx3d.Vec3
-    nx := (x.to_float() + 0.5) / block[18] * 2.0 - 1.0
-    ny := 1.0 - (y.to_float() + 0.5) / block[19] * 2.0
+fn unprojected(block List[float], x int, y int, d float, shift float = 0.5) gfx3d.Vec3
+    nx := (x.to_float() + shift) / block[18] * 2.0 - 1.0
+    ny := 1.0 - (y.to_float() + shift) / block[19] * 2.0
     qx := block[0] * nx + block[4] * ny + block[8] * d + block[12]
     qy := block[1] * nx + block[5] * ny + block[9] * d + block[13]
     qz := block[2] * nx + block[6] * ny + block[10] * d + block[14]
@@ -1226,6 +1492,34 @@ fn open_share(
     if not (size > 0.0)
         return 1.0
     n := turned.times(1.0 / size)
+    mut shade := ring_shade(depth, block, ring, w, h, x, y, p, n, per, radius, block[17])
+    if block[20] > 0.0
+        # The tighter shade where things touch (std.gfx3d.61).
+        shade += ring_shade(depth, block, ring, w, h, x, y, p, n, per, block[21], block[20])
+    1.0 - shade.max(0.0).min(1.0)
+
+## How much of what lies within `radius` of the place `p`, at pixel `x`, `y`
+## with normal `n`, rises in front of it: the shade of one ring of
+## std.gfx3d.45 at that `strength`. `per` is a pixel's width in the world
+## there.
+fn ring_shade(
+    depth List[float],
+    block List[float],
+    ring List[float],
+    w int,
+    h int,
+    x int,
+    y int,
+    p gfx3d.Vec3,
+    n gfx3d.Vec3,
+    per float,
+    radius float,
+    strength float,
+) float
+    reach := (radius / per).min(gfx3d.OCCLUSION_REACH)
+    fade := ((reach - 2.0) / 4.0).max(0.0).min(1.0)
+    if fade <= 0.0
+        return 0.0
     bias := per + 0.02 * radius
     least := 0.0001 * radius * radius
     mut sum := 0.0
@@ -1243,8 +1537,7 @@ fn open_share(
         v := unprojected(block, tx, ty, there).minus(p)
         far := v.dot(v)
         sum += (v.dot(n) - bias).max(0.0) / (far + least) * (1.0 - far / (radius * radius)).max(0.0)
-    shade := sum / gfx3d.OCCLUSION_TAPS.to_float() * radius * 2.0 * block[17] * fade
-    1.0 - shade.max(0.0).min(1.0)
+    sum / gfx3d.OCCLUSION_TAPS.to_float() * radius * 2.0 * strength * fade
 
 ## Darkens the picture's creases (std.gfx3d.45): each pixel's share as a byte,
 ## then the mean of the 4 by 4 shares around it times its color.
@@ -1266,6 +1559,140 @@ fn occlude(mut px List[u8], depth List[float], block List[float], w int, h int)
             at := (y * w + x) * 4
             for c in 0..3
                 px[at + c] = byte_of(px[at + c].to_int().to_float() / 255.0 * share)
+
+# ---- Shafts of light (std.gfx3d.62) ----
+
+## Adds to `px` what the air shows of the sun (std.gfx3d.62), from the solid
+## items' `depth`: worked out for a picture `SHAFT_SHRINK` times smaller each
+## way, then spread over the pixels by how well each texel's distance fits.
+## `block` is `Scene.shaft_pass`.
+fn shine_air(
+    mut px List[u8],
+    depth List[float],
+    block List[float],
+    scene gfx3d.Scene,
+    map List[float],
+    slots List[float],
+    lm gfx3d.Mat4,
+    w int,
+    h int,
+)
+    eye := scene.camera.eye() else return
+    shrink := gfx3d.SHAFT_SHRINK
+    qw := (w + shrink - 1) / shrink
+    qh := (h + shrink - 1) / shrink
+    reach := scene.light.shaft_reach()
+    from := moved(lm, eye.x, eye.y, eye.z)
+    # For each texel: the light as a share of the most, and how far its
+    # sight line goes.
+    mut lit := [0.0 for _ in 0..qw * qh]
+    mut fars := [0.0 for _ in 0..qw * qh]
+    for j in 0..qh
+        y := (j * shrink + shrink / 2).min(h - 1)
+        for i in 0..qw
+            x := (i * shrink + shrink / 2).min(w - 1)
+            p := unprojected(block, x, y, depth[y * w + x])
+            way := p.minus(eye)
+            far := way.length()
+            fars[j * qw + i] = far
+            if far <= 0.0
+                continue
+            seen := sunlit(
+                map,
+                slots,
+                from,
+                moved(lm, p.x, p.y, p.z),
+                far,
+                reach,
+                gfx3d.shaft_start(i, j),
+            )
+            lit[j * qw + i] = gfx3d.shaft_glare(
+                way.times(1.0 / far),
+                scene.light.dir,
+            ) * seen * far.min(reach) / reach
+    # Each pixel takes the 5 by 5 texels around it: four texels' worth each
+    # way, so that the sixteen starts even out, the outer two by how far
+    # along the pixel lies.
+    for y in 0..h
+        v := (y.to_float() + 0.5) / shrink.to_float() - 1.0
+        j0 := v.floor().to_int()
+        fy := v - j0.to_float()
+        down := [1.0 - fy, 1.0, 1.0, 1.0, fy]
+        for x in 0..w
+            u := (x.to_float() + 0.5) / shrink.to_float() - 1.0
+            i0 := u.floor().to_int()
+            fx := u - i0.to_float()
+            across := [1.0 - fx, 1.0, 1.0, 1.0, fx]
+            far := unprojected(block, x, y, depth[y * w + x]).minus(eye).length()
+            mut sum := 0.0
+            mut weight := 0.0
+            for b in 0..5
+                row := (j0 - 1 + b).max(0).min(qh - 1) * qw
+                for a in 0..5
+                    at := row + (i0 - 1 + a).max(0).min(qw - 1)
+                    fit := across[a] * down[b] * gfx3d.shaft_fit(far, fars[at])
+                    sum += lit[at] * fit
+                    weight += fit
+            if weight <= 0.0 or sum <= 0.0
+                continue
+            k := sum / weight
+            at := (y * w + x) * 4
+            for c in 0..3
+                px[at + c] = byte_of(px[at + c].to_int().to_float() / 255.0 + block[22 + c] * k)
+
+## Adds the halos around the lamps to the picture (std.gfx3d.59), for `block`
+## from `gfx3d.Scene.halo_pass`: `Light.halo_light` along the sight line of
+## one pixel in each 4 by 4, as far as what it shows, kept with that distance
+## in a small picture; then each pixel takes the four texels around it, each by
+## how near it lies times `gfx3d.shaft_fit` of the two distances.
+fn glow_air(mut px List[u8], depth List[float], block List[float], scene gfx3d.Scene, w int, h int)
+    eye := scene.camera.eye() else return
+    shrink := gfx3d.SHAFT_SHRINK
+    qw := (w + shrink - 1) / shrink
+    qh := (h + shrink - 1) / shrink
+    mut lit := [gfx3d.v3(0.0, 0.0, 0.0) for _ in 0..qw * qh]
+    mut fars := [0.0 for _ in 0..qw * qh]
+    for j in 0..qh
+        y := (j * shrink + shrink / 2).min(h - 1)
+        for i in 0..qw
+            x := (i * shrink + shrink / 2).min(w - 1)
+            # Through the texel's middle, which is that pixel's corner.
+            way := unprojected(block, x, y, depth[y * w + x], shift: 0.0).minus(eye)
+            far := way.length()
+            fars[j * qw + i] = far
+            if far > 0.0
+                lit[j * qw + i] = scene.light.halo_light(
+                    eye,
+                    way.times(1.0 / far),
+                    far,
+                    spread: block[29],
+                )
+    for y in 0..h
+        v := (y.to_float() + 0.5) / shrink.to_float() - 0.5
+        j0 := v.floor().to_int()
+        fy := v - j0.to_float()
+        down := [1.0 - fy, fy]
+        for x in 0..w
+            u := (x.to_float() + 0.5) / shrink.to_float() - 0.5
+            i0 := u.floor().to_int()
+            fx := u - i0.to_float()
+            across := [1.0 - fx, fx]
+            far := unprojected(block, x, y, depth[y * w + x]).minus(eye).length()
+            mut sum := gfx3d.v3(0.0, 0.0, 0.0)
+            mut weight := 0.0
+            for b in 0..2
+                row := (j0 + b).max(0).min(qh - 1) * qw
+                for a in 0..2
+                    at := row + (i0 + a).max(0).min(qw - 1)
+                    fit := across[a] * down[b] * gfx3d.shaft_fit(far, fars[at])
+                    sum = sum.plus(lit[at].times(fit))
+                    weight += fit
+            if weight <= 0.0
+                continue
+            at := (y * w + x) * 4
+            px[at] = byte_of(px[at].to_int().to_float() / 255.0 + sum.x / weight)
+            px[at + 1] = byte_of(px[at + 1].to_int().to_float() / 255.0 + sum.y / weight)
+            px[at + 2] = byte_of(px[at + 2].to_int().to_float() / 255.0 + sum.z / weight)
 
 # ---- Bloom (std.gfx3d.46) ----
 

@@ -24,5 +24,5 @@ for _ in $(seq 1 50); do
 done
 out="$("$root/ail" run "$root/tools/s3-minio/real.ail" 2>&1)" || { echo "$out"; exit 1; }
 echo "$out"
-if echo "$out" | grep -q ": false"; then echo "s3-minio: FAILED" >&2; exit 1; fi
+if grep -q ": false" <<< "$out"; then echo "s3-minio: FAILED" >&2; exit 1; fi
 echo "s3-minio: all checks passed"

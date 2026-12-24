@@ -1,0 +1,172 @@
+# own.excl.4, trait.method.6: a read-only argument or receiver that a `mut` one of the same call
+# reaches is read as it was before the call, whichever of them leaves out `self.` (native only).
+# ail fmt: off
+# (`ail fmt` would write every `self.` out, and the bare names are the test.)
+
+struct In
+    vals List[int]
+    n int
+
+struct Tt
+    items List[int]
+    other List[int]
+    inner In
+
+fn Tt.poke(mut self, xs List[int]) int
+    self.items[0] += 100
+    xs[0]
+
+fn Tt.poke_in(mut self, s In) int
+    self.inner.vals[0] += 100
+    self.inner.n += 100
+    s.vals[0] + s.n
+
+fn set0(mut a List[int], b List[int]) int
+    a[0] += 100
+    b[0]
+
+fn whole(mut t Tt, b List[int]) int
+    t.items[0] += 100
+    b[0]
+
+fn Tt.a1(mut self) int
+    self.poke(self.items)
+
+fn Tt.a2(mut self) int
+    poke(self.items)
+
+fn Tt.a3(mut self) int
+    poke(items)
+
+fn Tt.a4(mut self) int
+    self.poke(items)
+
+fn Tt.b1(mut self) int
+    set0(mut self.items, self.items)
+
+fn Tt.b2(mut self) int
+    set0(mut self.items, items)
+
+fn Tt.b3(mut self) int
+    set0(mut items, self.items)
+
+fn Tt.b4(mut self) int
+    set0(mut items, items)
+
+fn Tt.b5(mut self) int
+    set0(mut other, items)
+
+fn Tt.c1(mut self) int
+    whole(mut self, self.items)
+
+fn Tt.c2(mut self) int
+    whole(mut self, items)
+
+fn Tt.d1(mut self) int
+    self.poke_in(self.inner)
+
+fn Tt.d2(mut self) int
+    poke_in(self.inner)
+
+fn Tt.d3(mut self) int
+    poke_in(inner)
+
+fn Tt.e1(mut self) int
+    poke(inner.vals)
+
+# A read-only receiver, and a `mut` argument inside it.
+fn Tt.look(self, mut xs List[int]) int
+    xs[0] += 100
+    self.items[0]
+
+fn Tt.f1(mut self) int
+    self.look(mut self.items)
+
+fn Tt.f2(mut self) int
+    look(mut self.items)
+
+fn Tt.f3(mut self) int
+    look(mut items)
+
+# The arguments come before the receiver (ADR 0131).
+fn Tt.fresh(mut self) int
+    self.other = [1, 2, 3]
+    9
+
+fn Tt.g1(mut self) int
+    self.other = [5]
+    self.other.push(self.fresh())
+    self.other.len()
+
+fn Tt.g2(mut self) int
+    other = [5]
+    other.push(fresh())
+    other.len()
+
+fn Tt.g3(mut self) int
+    self.other = [5]
+    self.other.push(fresh())
+    other.len()
+
+struct Grid[A]
+    rows List[List[A]]
+
+fn Grid[A].remake(mut self, x A) A
+    self.rows = [[x, x], [x, x]]
+    x
+
+fn Grid[A].put1(mut self, x A)
+    self.rows[1][0] = self.remake(x)
+
+fn Grid[A].put2(mut self, x A)
+    rows[1][0] = remake(x)
+
+fn Grid[A].swap(mut self, row List[A], x A) A
+    self.rows[0][0] = x
+    row[0]
+
+fn Grid[A].h1(mut self, x A) A
+    self.swap(self.rows[0], x)
+
+fn Grid[A].h2(mut self, x A) A
+    swap(self.rows[0], x)
+
+fn Grid[A].h3(mut self, x A) A
+    swap(rows[0], x)
+
+fn main()
+    mut v := Tt(items: [1, 2], other: [5], inner: In(vals: [7], n: 1))
+    print("{v.f1()} {v.f2()} {v.f3()} {v.items}")
+    print("{v.g1()} {v.g2()} {v.g3()} {v.other}")
+    mut g := Grid(rows: [["a"], ["b"]])
+    g.put1("c")
+    print(g.rows)
+    g.rows = [["a"], ["b"]]
+    g.put2("d")
+    print(g.rows)
+    print("{g.h1("e")} {g.h2("f")} {g.h3("g")} {g.rows}")
+    mut t := Tt(items: [1, 2], other: [5], inner: In(vals: [7], n: 1))
+    mut out := List[int]()
+    out.push(t.a1())
+    out.push(t.a2())
+    out.push(t.a3())
+    out.push(t.a4())
+    print("a {out}")
+    out = []
+    out.push(t.b1())
+    out.push(t.b2())
+    out.push(t.b3())
+    out.push(t.b4())
+    out.push(t.b5())
+    print("b {out}")
+    out = []
+    out.push(t.c1())
+    out.push(t.c2())
+    print("c {out}")
+    out = []
+    out.push(t.d1())
+    out.push(t.d2())
+    out.push(t.d3())
+    out.push(t.e1())
+    print("d {out}")
+    print("{t.items} {t.other} {t.inner}")

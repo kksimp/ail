@@ -1,7 +1,8 @@
-## One scene with the lighting of std.gfx3d.43 to .56 off and on: a wet street
+## One scene with the lighting of std.gfx3d.43 to .62 off and on: a wet street
 ## at a forest's edge at dusk, with lamps, leaves, metal and a polished floor.
 ## Writes `off.png` and `on.png` of the same view into the folder given, and
-## says what each effect costs on this machine's renderer.
+## `night.png`, the lit one after dark; says what each effect costs on this
+## machine's renderer.
 ##   ail run tools/job3d/showcase.ail FOLDER [WIDTH HEIGHT]
 
 use std.env
@@ -11,6 +12,7 @@ use std.gfx3d.render
 use std.image
 use std.image.png
 use std.mem
+use std.time
 
 ## The same numbers on every run.
 struct Rng
@@ -315,20 +317,27 @@ fn street(k Kit, on bool, aspect float) gfx3d.Scene
     mut lamps := List[gfx3d.PointLight]()
     for spot in [gfx3d.v3(-2.6, 0.0, 0.6), gfx3d.v3(4.6, 0.0, 1.4), gfx3d.v3(-11.0, 0.0, 0.2)]
         items.push(gfx3d.Instance(mesh: k.pole, at: spot, color: 0x202428, shine: 0.9, gloss: 48.0))
-        top := gfx3d.v3(spot.x, 3.45, spot.z)
+        # An arm towards the street and the lamp's head under its end, so
+        # that the pole is beside the light and not around it.
+        items.push(gfx3d.Instance(
+            mesh: k.pole,
+            at: gfx3d.v3(spot.x, 3.36, spot.z),
+            color: 0x202428,
+            scale: gfx3d.v3(0.6, 0.16, 0.6),
+            pitch: 1.5708,
+            shine: 0.9,
+            gloss: 48.0,
+        ))
+        head := gfx3d.v3(spot.x, 3.2, spot.z + 0.5)
         items.push(gfx3d.Instance(
             mesh: k.bulb,
-            at: top,
+            at: head,
             color: 0xfff0d0,
             emissive: k.white,
             glow: 1.0,
+            casts: false,
         ))
-        lamps.push(gfx3d.PointLight(
-            at: gfx3d.v3(spot.x, 3.2, spot.z),
-            color: 0xffc070,
-            strength: 2.2,
-            reach: 9.0,
-        ))
+        lamps.push(gfx3d.PointLight(at: head, color: 0xffc070, strength: 2.2, reach: 9.0))
     # The forest's edge: trunks, crowns of crossed leaf cards, grass at their feet.
     mut rng := Rng(state: 5)
     for n in 0..11
@@ -385,12 +394,15 @@ fn street(k Kit, on bool, aspect float) gfx3d.Scene
     if on
         scene.light.shadow_reach = 40.0
         scene.light.shadow_steps = 3
+        scene.light.lamp_shadows = 2
+        for n in 0..scene.light.points.len()
+            scene.light.points[n].halo = 0.12
         scene.light.ground_color = 0x403428
         scene.light.mirror = 1.0
         scene.wetness = 0.85
         scene.environment = k.around
         scene.sky = true
-        scene.occlusion = gfx3d.Occlusion(radius: 0.6)
+        scene.occlusion = gfx3d.Occlusion(radius: 0.6, contact: 1.5)
         scene.bloom = gfx3d.Bloom(threshold: 0.75, strength: 0.6)
     scene
 
@@ -428,9 +440,34 @@ fn main() !
     k := kit(mut r)?
     aspect := w.to_float() / h.to_float()
     off := street(k, false, aspect)
-    on := street(k, true, aspect)
+    mut on := street(k, true, aspect)
+    # What is seen from the steel ball, for shiny things to mirror
+    # (std.gfx3d.57): drawn once, from just outside the ball.
+    place := gfx3d.v3(-3.6, 0.61, 3.2)
+    started := time.mono_ns()
+    seen := r.add_environment(r.capture(on, place, size: 128, near: 0.65)?)
+    print("six pictures of the scene from the ball: {(time.mono_ns() - started) / 1000000} ms, once")
+    on.reflections = seen
+    on.light.bounce = 0.5
+    on.light.shafts = 0.2
     fs.write_bytes("{folder}/off.png", png.encode(r.render(off, w, h)?)?)?
     fs.write_bytes("{folder}/on.png", png.encode(r.render(on, w, h)?)?)?
+    # The same street at night, where the lamps and their shadows show.
+    mut night := on
+    night.light.diffuse = 0.05
+    night.light.ambient = 0.07
+    night.light.ground_color = 0x08080a
+    night.light.mirror = 0.2
+    night.environment = none
+    night.sky = false
+    night.background = 0x05070c
+    night.fog = gfx3d.Fog(color: 0x05070c, density: 0.012)
+    for n in 0..night.light.points.len()
+        night.light.points[n].halo = 0.35
+    night.reflections = none
+    night.reflections = r.add_environment(r.capture(night, place, size: 128, near: 0.65)?)
+    night.light.mirror = 1.0
+    fs.write_bytes("{folder}/night.png", png.encode(r.render(night, w, h)?)?)?
     print("{r.backend()}, {w}x{h}, {on.items.len()} items")
     mut lines := List[Line]()
     mut one := off
@@ -438,11 +475,19 @@ fn main() !
     one.light.shadow_steps = 3
     lines.push(Line(name: "shadow steps", scene: one))
     one = off
+    one.light.lamp_shadows = 2
+    lines.push(Line(name: "shadows from two lamps", scene: one))
+    one = off
+    one.light.points = on.light.points
+    lines.push(Line(name: "halos around the lamps", scene: one))
+    one = off
     one.light.ground_color = 0x403428
     lines.push(Line(name: "sky light", scene: one))
     one = off
-    one.occlusion = on.occlusion
+    one.occlusion = gfx3d.Occlusion(radius: 0.6)
     lines.push(Line(name: "ambient occlusion", scene: one))
+    one.occlusion = on.occlusion
+    lines.push(Line(name: "the same with the contact shade", scene: one))
     one = off
     one.bloom = on.bloom
     lines.push(Line(name: "bloom", scene: one))
@@ -454,6 +499,17 @@ fn main() !
     lines.push(Line(name: "the same with surroundings", scene: one))
     one.sky = true
     lines.push(Line(name: "the same with the sky drawn", scene: one))
+    one.reflections = seen
+    lines.push(Line(name: "the same mirroring the scene", scene: one))
+    one = off
+    one.environment = k.around
+    one.reflections = seen
+    one.light.bounce = 0.5
+    lines.push(Line(name: "bounced light", scene: one))
+    one = off
+    one.light.shadows = true
+    one.light.shafts = 0.2
+    lines.push(Line(name: "shadows and shafts of light", scene: one))
     one = off
     for n in 0..one.items.len()
         one.items[n].through = on.items[n].through

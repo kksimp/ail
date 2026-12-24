@@ -1,0 +1,29 @@
+## Prints the ARM64 `vrun` sequences (compiler/a64/asm_vexit.ail, native.vec.15) as an assembly file of
+## `.byte` lines, one function `vrun_K_L` per kind `K` and element size `1 << L`, in the AAPCS64 convention:
+## `vrun_K_L(a, b_or_value, p)` gives the count. run.sh copies the encoder files next to this one as `a64/asm/`.
+
+use a64.asm
+
+fn main()
+    print(".text")
+    for kind in 0..4
+        for lg in 0..4
+            mut a := asm.new_asm()
+            # x0 = a, x1 = b or the value, x2 = p; the count in x0; x16, x17, x8 and v30, v31 scratch, as the
+            # code generator has them.
+            if kind >= 2
+                a.vrun_splat(lg, 31, 1)
+            a.add_lsl(16, 0, 2, lg)
+            mut pb := -1
+            if kind < 2
+                a.add_lsl(17, 1, 2, lg)
+                pb = 17
+            a.vrun_count(kind, 0, lg, 16, pb, 8, 30, 31)
+            a.ret()
+            print(".p2align 2")
+            print(".globl vrun_{kind}_{lg}")
+            print(".globl _vrun_{kind}_{lg}")
+            print("vrun_{kind}_{lg}:")
+            print("_vrun_{kind}_{lg}:")
+            for b in a.code
+                print(".byte {b}")

@@ -173,8 +173,11 @@ pub fn Date.format(self, pattern str) str
 fn pad2(n int) str
     "{n}".pad_left(2, '0')
 
+## Four digits, after the `-` of a year before 0.
 fn pad4(n int) str
-    "{n}".pad_left(4, '0')
+    if n < 0
+        return "-{pad4(0 - n)}"
+    "{n:04}"
 
 ## The seconds east of UTC of a fixed zone, or `none` for a named one.
 fn fixed_offset(zone str) int?
@@ -184,12 +187,15 @@ fn fixed_offset(zone str) int?
     if first != '+' and first != '-'
         return none
     sign := if first == '-' then -1 else 1
-    rest := zone.slice(1, zone.len()).replace(":", "")
-    h := digits(rest, 0, 2)?
+    # `±HH`, `±HHMM` or `±HH:MM`.
+    n := zone.len()
+    h := digits(zone, 1, 2)?
     mut m := 0
-    if rest.len() == 4
-        m = digits(rest, 2, 2)?
-    elif rest.len() != 2
+    if n == 5
+        m = digits(zone, 3, 2)?
+    elif n == 6 and part(zone, 3, 4) == ":"
+        m = digits(zone, 4, 2)?
+    elif n != 3
         return none
     if h > 23 or m > 59
         return none
@@ -608,6 +614,8 @@ fn parse_with(text str, zone str) DateTime ! DateError
         return build(secs * 1000 + frac, zone)
     # std.date.19: the offset.
     off := fixed_offset(rest) else return bad(text, "expected Z, +HH:MM or -HH:MM after the time")
+    if rest == "UTC"
+        return bad(text, "expected Z, +HH:MM or -HH:MM after the time")
     build((local - off) * 1000 + frac, if off == 0 then "UTC" else fixed_name(off))
 
 ## `Tue, 20 Oct 2026 17:01:52 +0000` (RFC 2822, std.date.24); `parse_rfc2822`
@@ -632,6 +640,9 @@ pub fn parse_rfc3339(text str) DateTime ! DateError
         return bad(text, "expected `T` between the date and the time")
     if part(text, 16, 17) != ":"
         return bad(text, "RFC 3339 needs seconds")
+    n := text.len()
+    if not text.ends_with("Z") and not text.ends_with("z") and part(text, n - 3, n - 2) != ":"
+        return bad(text, "expected Z, +HH:MM or -HH:MM after the time")
     fixed := "{part(text, 0, 10)}T{part(text, 11, text.len()).to_upper()}"
     r := parse_with(fixed, "") else err
         return bad(text, err.why)
@@ -947,13 +958,14 @@ DURATION_NAMES := ["d", "h", "m", "s", "ms"]
 pub fn duration_text(ms int) str
     if ms == 0
         return "0s"
-    mut n := if ms < 0 then 0 - ms else ms
+    # Counted below 0: the smallest int has no positive twin.
+    mut n := if ms < 0 then ms else 0 - ms
     mut out := []
     for i in 0..DURATION_UNITS.len()
-        k := n / DURATION_UNITS[i]
+        k := 0 - n / DURATION_UNITS[i]
         if k > 0
             out.push("{k}{DURATION_NAMES[i]}")
-            n -= k * DURATION_UNITS[i]
+            n += k * DURATION_UNITS[i]
     sign := if ms < 0 then "-" else ""
     "{sign}{out.join(" ")}"
 

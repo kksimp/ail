@@ -8,7 +8,7 @@ tests: 15 (`ail test` lists them)
 
 ## api (346 items)
 
-## ast (204 items)
+## ast (215 items)
 
 ## attachcli (25 items)
 
@@ -16,7 +16,7 @@ tests: 15 (`ail test` lists them)
 
 ## cheader (55 items)
 
-## check (702 items)
+## check (706 items)
 
 ## checktests (30 items)
 
@@ -42,13 +42,13 @@ tests: 15 (`ail test` lists them)
 
 ## load (199 items)
 
-## mir (1661 items)
+## mir (1722 items)
 
 ## msl (55 items)
 
 ## obj (69 items)
 
-## pkg (76 items)
+## pkg (78 items)
 
 ## ptx (81 items)
 

@@ -18,9 +18,11 @@ struct FnLitState
     n int
     ## The functions whose thunk is made.
     thunks Set[str]
+    ## The next literal may hold its captures themselves (lower_fnlend.ail).
+    lend bool
 
 fn new_fn_lit_state() FnLitState
-    FnLitState(n: 0, thunks: Set[str]())
+    FnLitState(n: 0, thunks: Set[str](), lend: false)
 
 ## The state of the function being lowered, put aside while a literal's body
 ## is lowered into a function of its own.
@@ -278,6 +280,8 @@ fn Lower.lower_closure_lit(
     pos ast.Pos,
     want Ty?,
 ) Val?
+    lend := fl.lend
+    fl.lend = false
     mut shape := absent_shape()
     if w := want
         if s := fn_shape(w)
@@ -306,6 +310,7 @@ fn Lower.lower_closure_lit(
     # The values the body copies: the outer locals it names (type.fn.5).
     mut used := Set[str]()
     ast.expr_names(body, mut used)
+    self.note_bare_self(mut used)
     mut caps := List[Cap]()
     mut words := List[Val]()
     for n in used.sorted()
@@ -327,7 +332,8 @@ fn Lower.lower_closure_lit(
             fn_failed = true
             return none
         v := Val(id: id, ty: t)
-        words.push(Val(id: copy_if_place(ast.Expr.Name(n, pos), v), ty: t))
+        kept := if lend and not is_uniq(t) then v.id else copy_if_place(ast.Expr.Name(n, pos), v)
+        words.push(Val(id: kept, ty: t))
         caps.push(Cap(name: n, ty: t))
     name := "fnlit#{fl.n}"
     fl.n += 1
@@ -451,6 +457,15 @@ fn Lower.fn_value_err(self, callee ast.Expr) Ty
     if s.err.is_unit() then Ty.Unknown else s.err
 
 # ---- list methods that take a function (type.coll.21-26) ----
+
+## A bare field or method name in a literal's body is `self`'s (type.method.4), so the body reads `self` too.
+fn Lower.note_bare_self(self, mut used Set[str])
+    if self_ty == "" or lookup("self") == none
+        return
+    for n in used.sorted()
+        if lookup(n) == none and (self_slot(n) >= 0 or owner_has("{self_ty}.{n}"))
+            used.add("self")
+            return
 
 LIST_FNS := ["any", "all", "find", "filter", "map", "group_by"]
 
@@ -620,7 +635,7 @@ fn Lower.lower_group_by(mut self, r Val, e Ty, fe ElemFn, npos ast.Pos) Val?
     mut mt := Ty.Unknown
     if kv := k
         if kv.id >= 0
-            if not is_key_ty(kv.ty) and not needs_copy(kv.ty)
+            if not is_key_ty(kv.ty) and not needs_copy(kv.ty) and not key_ok(kv.ty)
                 problem(
                     npos,
                     "not in the native subset yet: `group_by` with a key of `{kv.ty.name()}`",
@@ -687,6 +702,7 @@ fn Lower.lower_local_fn(mut self, d ast.FnDecl)
     mut used := Set[str]()
     for s in body
         ast.stmt_names(s, mut used)
+    self.note_bare_self(mut used)
     mut caps := List[Cap]()
     mut words := List[Val]()
     for n in used.sorted()

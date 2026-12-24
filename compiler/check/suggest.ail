@@ -89,7 +89,7 @@ fn ail_std_module(n str) bool
     AIL_STD_MODULES.contains("std.{n}")
 
 ## Whether `n` names nothing in scope, so `n.x` or `n.f()` can only be a guess.
-fn Checker.free_head(self, n str) bool
+fn Checker.free_head(self, n str, at ast.Pos) bool
     if n == "self"
         or local(n) != none
         or pending_of(n) != none
@@ -105,7 +105,7 @@ fn Checker.free_head(self, n str) bool
         return false
     if std_module(n) != none or STD_MODULES.contains(n)
         return false
-    if variant_owners(n).len() > 0 or is_const_param(n) or name_word(n) != none
+    if variant_owners(n, at).len() > 0 or is_const_param(n) or name_word(n) != none
         return false
     for s in scope
         if s.name == n
@@ -137,7 +137,7 @@ fn std_name_help(d Diag, n str, at ast.Pos, nargs int?) Diag?
 ## and returns true, or returns false so the caller goes on.
 fn Checker.std_dotted(mut self, head str, n str, head_at ast.Pos, at ast.Pos, nargs int?) bool
     if std_module(head) != none
-        if nargs != none or variant_owners(head).len() > 0 or is_const_param(head)
+        if nargs != none or variant_owners(head, head_at).len() > 0 or is_const_param(head)
             return false
         # `os.args`, `env.args` without `()`: a module has no values (std.use.2).
         mut d := new_diag("std.use.2", at, "module `{head}` has no value `{n}`")
@@ -153,7 +153,7 @@ fn Checker.std_dotted(mut self, head str, n str, head_at ast.Pos, at ast.Pos, na
             d = d.with_help("a module has functions, not values: `std.{head}` provides {list_names(std_functions(head))}")
         diags.push(d)
         return true
-    if not self.free_head(head)
+    if not self.free_head(head, head_at)
         return false
     if ail_std_module(head) and not self.uses_std(head)
         self.std_not_named(head, n, head_at)

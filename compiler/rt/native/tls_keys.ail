@@ -118,6 +118,8 @@ fn tk_from_pem(ct str, kt str, cname str, kname str, alpn int) int
     e := tk_read_key(cfg, kt, key)
     if e != ""
         return tk_fail(cfg, e)
+    if load64(cfg + TK_KT) == TK_RSA and not tk_rsa_consistent(load64(cfg + TK_KEY))
+        return tk_fail(cfg, "the key in {key} is malformed (its RSA numbers don't fit each other)")
     m := tk_matches(cfg, leaf)
     if m != ""
         return tk_fail(cfg, "the key in {key} {m} {cert}")
@@ -271,6 +273,51 @@ fn tk_pkcs1(cfg int, p int, a int, n int) bool
     store64(cfg + TK_KT, TK_RSA)
     true
 
+## Whether the numbers of an RSA private key fit each other (std.net.46): no
+## part longer than the modulus, `p` and `q` odd and above 1 with `p * q = n`,
+## an odd public exponent of 3 or more, and a private operation with the CRT
+## parts that the public exponent undoes. A key that fails these would sign
+## nothing a client accepts, or keep each handshake busy without bound.
+fn tk_rsa_consistent(words int) bool
+    np := load64(words)
+    nn := load64(words + 8)
+    for i in 1..8
+        if load64(words + 16 * i + 8) > nn
+            return false
+    ep := load64(words + 16)
+    en := load64(words + 24)
+    pp := load64(words + 48)
+    pn := load64(words + 56)
+    qp := load64(words + 64)
+    qn := load64(words + 72)
+    if load8(ep + en - 1).bit_and(1) == 0 or tk_bits(ep, en) < 2
+        return false
+    if load8(pp + pn - 1).bit_and(1) == 0 or tk_bits(pp, pn) < 2
+        return false
+    if load8(qp + qn - 1).bit_and(1) == 0 or tk_bits(qp, qn) < 2
+        return false
+    pb := tk_bits(pp, pn)
+    qb := tk_bits(qp, qn)
+    k := tbig_limbs((if pb > qb then pb else qb) / 8 + 1)
+    product := tk_mul_add(tbig_from_be(pp, pn, k), tbig_from_be(qp, qn, k), tbig_zero(k))
+    wide := alloc_raw(2 * k * 4 + 16, KIND_BYTES)
+    width := 2 * k * 4 + 8
+    tbig_to_be(product, wide, width)
+    if not tk_same_num(wide, width, np, nn)
+        return false
+    # One private operation on the number 2, checked with the public key.
+    kb := (tk_bits(np, nn) + 7) / 8
+    em := alloc_raw(kb + 8, KIND_BYTES)
+    for i in 0..kb
+        store8(em + i, 0)
+    store8(em + kb - 1, 2)
+    s := alloc_raw(kb + 8, KIND_BYTES)
+    tk_rsa_private(words, em, kb, s, kb)
+    nk := tbig_limbs(kb)
+    m := tbig_from_be(np, nn, nk)
+    back := tbig_modpow(m, tbig_from_be(s, kb, nk), tbig_from_be(ep, en, tbig_limbs(en)))
+    tbig_cmp(back, tbig_from_be(em, kb, nk)) == 0
+
 ## SEC 1 ECPrivateKey (RFC 5915) at [a, a + n): "" when it is a P-256 key,
 ## "bad" when malformed, else the rest of a sentence about its curve.
 fn tk_sec1(cfg int, p int, a int, n int) str
@@ -335,6 +382,7 @@ fn tk_matches(cfg int, leaf List[int]) str
         if leaf[X_KT] != 1
             return "is RSA, and isn't the kind of key in the first certificate of"
         if not tk_same_num(load64(words), load64(words + 8), lp + leaf[X_K1], leaf[X_K1N])
+            or not tk_same_num(load64(words + 16), load64(words + 24), lp + leaf[X_K2], leaf[X_K2N])
             return "doesn't belong to the first certificate of"
         return ""
     if leaf[X_KT] != 2 or leaf[X_CURVE] != 0

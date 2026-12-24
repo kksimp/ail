@@ -962,6 +962,14 @@ fn Gate.auto_fix_names(mut self, scratch str)
     m := ail_run_fixing(["check", "{root}/make.ail"]) else return
     if m.status == 0 or slurp("{root}/make.ail") != make
         self.red("auto-fix make", "`make(7)` was rewritten\n{m.err}")
+    # `std.ui` has a `Cursor.Block`; a file that doesn't import it means something else.
+    block := "fn main()\n    b := Block(x: 1)\n    c := Block\n    print(c)\n"
+    fs.write_text("{root}/block.ail", block) else return
+    b := ail_run_fixing(["check", "{root}/block.ail"]) else return
+    if b.status == 0
+        or slurp("{root}/block.ail") != block
+        or not b.err.contains("unknown name `Block`")
+        self.red("auto-fix unknown name", "`Block` was taken for a variant of an enum\n{b.err}")
 
 ## fix.auto.2 (#1786): a certain fix of an error in a dependency's file is written to that file, never to the
 ## root's file at the same line and column.
@@ -2996,6 +3004,35 @@ fn Gate.git_deps(mut self, tmp str)
         )
     nu := gd_ail(dir2, "{dir2}/app", "", "pkg update nope")
     self.want("git dep update nope", nu.err, ["error[mod.pkg.9]"])
+    # mod.pkg.7: a pin or URL that `git` would read as an option is refused before `git` runs
+    # (`git rev-list --output=FILE` empties FILE).
+    victim := "{dir2}/victim.txt"
+    fs.write_text(victim, "keep") else return
+    gd_manifest(dir2, url2, "rev \"--output={victim}\"")
+    op := gd_ail(dir2, dir2, "", "check app")
+    self.want("git dep option pin", op.err, [
+        "error[mod.pkg.7]: dependency `geo`: `--output=",
+        "is not a rev",
+    ])
+    if slurp(victim) != "keep"
+        self.red("git dep option pin", "git wrote {victim}")
+    gd_manifest(dir2, "--upload-pack=touch {victim}", "tag v1")
+    ou := gd_ail(dir2, dir2, "", "check app")
+    self.want("git dep option URL", ou.err, [
+        "error[mod.pkg.7]: dependency `geo`",
+        "is not a repository URL",
+    ])
+    # mod.pkg.8: a lock line whose commit is not a commit id is no line, so the pin is resolved again.
+    gd_manifest(dir2, url2, "tag v1 caps fs")
+    fs.write_text(
+        "{dir2}/app/ail.lock",
+        "dep geo git {url2} tag v1 commit --output={victim}\n",
+    ) else return
+    ol := gd_ail(dir2, dir2, "", "run app")
+    if ol.out != "12\nfalse\n"
+        or slurp(victim) != "keep"
+        or slurp("{dir2}/app/ail.lock").contains("--output")
+        self.red("git dep option lock", "{ol.out}{ol.err}\n{slurp("{dir2}/app/ail.lock")}")
     sh_run("chmod -R u+w {dir2}; rm -rf {dir2}")
 
 ## `std.net` end to end (net.rs, ported; std.net.1-5, 13, 14): a loopback HTTP
@@ -3299,7 +3336,6 @@ STD_UNTESTABLE := [
         "it opens a window and runs until it closes; the std-gfx.md norun example covers the types",
     ],
     ["audio/device.ail", "play", "it plays through the sound hardware, which a headless case lacks"],
-    ["audio/device.ail", "record", "it records from the microphone, which a headless case lacks"],
     ["net/http.ail", "serve_dir", "it serves until the program stops, so a case cannot end it"],
     [
         "gpu/kquant.ail",
