@@ -1,0 +1,68 @@
+# Frames in a state where RFC 9113 forbids them, and a dynamic table size
+# update after a field (RFC 7541 4.2): what the server answers, over
+# `serve_conn` (std.net.http2.8, std.net.http2.10). The expected codes are the
+# RFCs' and h2spec's.
+use std.net.http2
+
+fn hello(req net.Request) net.Response
+    net.Response(status: 200, headers: {}, body: "ok")
+
+fn frame(ty int, flags int, sid int, payload bytes) bytes
+    n := payload.len()
+    mut h := List[u8]()
+    h.push_u8((n >> 16).bit_and(255))
+    h.push_u8((n >> 8).bit_and(255))
+    h.push_u8(n.bit_and(255))
+    h.push_u8(ty)
+    h.push_u8(flags)
+    h.push_u32_be(sid)
+    bytes.from_list(h) + payload
+
+## The first RST_STREAM or GOAWAY after `sent`, or the PING answer when neither comes.
+fn verdict(port int, sent bytes) str ! net.NetError
+    conn := net.connect("127.0.0.1", port)?
+    conn.set_timeout(5000)
+    hello_frames := b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(4, 0, 0, b"")
+    conn.write_bytes(hello_frames + sent + frame(6, 0, 0, b"12345678"))?
+    mut buf := b""
+    while true
+        while buf.len() >= 9
+            n := buf[0].to_int() * 65536 + buf[1].to_int() * 256 + buf[2].to_int()
+            if buf.len() < 9 + n
+                break
+            ty := buf[3].to_int()
+            if ty == 3
+                return "stream {buf.u32_be(5)}: error {buf.u32_be(9)}"
+            if ty == 7
+                return "connection: error {buf.u32_be(13)}"
+            if ty == 6
+                return "no error"
+            buf = buf[9 + n..buf.len()]
+        chunk := conn.read_bytes(65536)?
+        if chunk.len() == 0
+            break
+        buf = buf + chunk
+    "closed"
+
+fn main() !
+    l := net.listen("127.0.0.1:0")?
+    port := l.addr().split(":")[1].to_int() else 0
+    server := spawn http2.run(l, hello)
+    get := http2.encode([
+        http2.Field(name: ":method", value: "GET"),
+        http2.Field(name: ":scheme", value: "http"),
+        http2.Field(name: ":path", value: "/"),
+        http2.Field(name: ":authority", value: "a.test"),
+    ])
+    one := b"\0\0\0\x01"
+    print("window update, open stream: {verdict(port, frame(1, 4, 1, get) + frame(8, 0, 1, one))?}")
+    print("window update, idle stream: {verdict(port, frame(8, 0, 1, one))?}")
+    print("window update, even stream: {verdict(port, frame(1, 4, 3, get) + frame(8, 0, 2, one))?}")
+    print("window update, skipped stream: {verdict(port, frame(1, 4, 3, get) + frame(8, 0, 1, one))?}")
+    print("data, even stream: {verdict(port, frame(1, 4, 3, get) + frame(0, 0, 2, one))?}")
+    print("headers after the end: {verdict(port, frame(1, 5, 1, get) + frame(1, 5, 1, get))?}")
+    print("size update first: {verdict(port, frame(1, 4, 1, b"\x20\x3f\xe1\x1f" + get))?}")
+    print("size update last: {verdict(port, frame(1, 4, 1, get + b"\x20"))?}")
+    l.close()
+    server.wait() else
+        return
