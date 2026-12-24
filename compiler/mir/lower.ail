@@ -121,6 +121,8 @@ struct Lower
     tail_key str
     ## The generated `copy.T` functions asked for, by name.
     copy_tys Map[str, Ty]
+    ## The writes through `ref`s, for the arguments read in place (lower_refalias.ail).
+    watch RefWatch
     ## Unique types and their releases (lower_unique.ail).
     uniq UniqState
     unw Unwind
@@ -375,6 +377,7 @@ fn lower_unoptimized(
         tail_local: "",
         tail_key: "",
         copy_tys: {},
+        watch: new_ref_watch(),
         uniq: new_uniq(),
         unw: new_unwind(),
         asks: ask_keys(srcs),
@@ -494,6 +497,7 @@ fn lower_unoptimized(
     l.call_inits()
     l.build_task_fns()
     l.gen_task_dispatch()
+    l.settle_arg_copies()
     l.stamp_problems()
     build_phase("functions lowered")
     if l.flat.grew
@@ -1647,6 +1651,8 @@ fn Lower.lower_for(
                 return
             if mutable and not for_mut_ok(e, fpos)
                 return
+            if mutable
+                self.note_ref_for_mut(iter)
             elem = e
             list = l.id
             copied = l.id != l0.id
@@ -2018,7 +2024,11 @@ fn Lower.lower_if(
         self.cur = yes
         self.scopes.push(Map[str, str]())
         if bound != ""
-            u := if failable then bval else unwrap(self.opt_bound(br.cond, bval, br.body))
+            u := if failable then bval else self.bound_apart(br.cond, unwrap(self.opt_bound(
+                br.cond,
+                bval,
+                br.body,
+            )))
             self.declare(bound, u.ty, u.id)
             self.note_bound_borrowed(bound, br.cond, failable)
         self.tail_want = if value and not rty.is_unknown() then rty else none
@@ -2354,6 +2364,7 @@ fn Lower.lower_method(
     args List[ast.Arg],
     want Ty?,
 ) Val?
+    self.note_ref_method(recv, name, args)
     if rest := trait_call_args(recv, args)
         return self.lower_method(args[0].value, name, npos, rest, want)
     if ta := module_type_args(recv)
