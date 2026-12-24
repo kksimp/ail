@@ -68,8 +68,8 @@ fn main() !
 or `Name <ann@example.com>` (the name may be in quotes) into `Mailbox { name,
 addr }`. Details: [below](#more-on-smtpmsg1). *(ADR 1262)*
 
-**smtp.msg.2** — A header value that is not printable ASCII is written as RFC
-2047 encoded words, `=?UTF-8?B?...?=`, each of at most 36 bytes and never
+**smtp.msg.2** — A header value that is not printable ASCII, or that a reader
+would not give back as it is, is written as RFC 2047 encoded words, `=?UTF-8?B?...?=`, each of at most 36 bytes and never
 splitting a character, folded onto continuation lines. Details: [below](#more-on-smtpmsg2). *(ADR 1262)*
 
 **smtp.msg.3** — `message(sender str, to List[str], subject str) Message` makes
@@ -170,7 +170,7 @@ The base is `boundary` when set, else random, and `build` fails with kind `BadMe
 
 #### More on smtp.msg.2
 
-This covers the subject, the display name of a mailbox, and the values of extra headers. A display name of ASCII text with a special character (`( ) < > [ ] : ; @ \ , . "`) is written as a quoted string. A file name is written in quotes, as encoded words when it is not ASCII.
+This covers the subject, the display name of a mailbox, and the values of extra headers. A reader changes text with a blank at either end or with `=?` in it, and text of more than 900 characters does not fit a line. A display name of ASCII text with a special character (`( ) < > [ ] : ; @ \ , . "`) or two blanks in a row is written as a quoted string. A file name is written in quotes, as encoded words when it is not ASCII or has `=?` in it.
 
 #### More on smtp.msg.3
 
