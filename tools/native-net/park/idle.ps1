@@ -20,12 +20,12 @@ try {
     $env:AIL_PARK = '1'
     foreach ($b in 'old', 'new') {
         Write-Output "== ${b}: idle"
-        $p = Start-Process "$d\idle$b.exe" -PassThru -NoNewWindow -RedirectStandardOutput "$d\idle.txt"
+        $proc = Start-Process "$d\idle$b.exe" -PassThru -NoNewWindow -RedirectStandardOutput "$d\idle.txt"
         Start-Sleep 3
         $c = Get-Counter "\Thread(idle$b*)\Context Switches/sec" -SampleInterval 4
         $sum = ($c.CounterSamples | Where-Object { $_.InstanceName -notlike '_total*' } | Measure-Object CookedValue -Sum).Sum
         Write-Output ("{0:N0} context switches a second" -f $sum)
-        $p.WaitForExit()
+        $proc.WaitForExit()
         Write-Output "== ${b}: wake times"
         & "$d\wake$b.exe"
     }
