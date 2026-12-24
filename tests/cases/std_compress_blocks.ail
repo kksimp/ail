@@ -1,5 +1,55 @@
-## std.compress.12: a Brotli stream of many meta-blocks decodes to what was encoded.
+## std.compress.12, std.compress.5: a Brotli stream of many meta-blocks, and archives whose entries have their own data.
 use std.compress
+use std.hash
+
+fn le(n int, width int) bytes
+    mut b := List[u8]()
+    for i in 0..width
+        b.push_u8(if i < 8 then n.shr(8 * i).bit_and(255) else 0)
+    bytes.from_list(b)
+
+DATA := b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+## A zip of `n` stored entries of `DATA`; `apart` gives each its own local header and data.
+fn archive(n int, apart bool) bytes
+    local := b"PK\x03\x04" + le(20, 2) + le(0, 8) + le(
+        hash.crc32(DATA),
+        4,
+    ) + le(DATA.len(), 4) + le(DATA.len(), 4) + le(1, 2) + le(0, 2) + b"n" + DATA
+    mut head := b""
+    mut list := b""
+    for i in 0..n
+        if apart or i == 0
+            head = head + local
+        at := if apart then i * local.len() else 0
+        list = list
+            + b"PK\x01\x02"
+            + le(20, 2)
+            + le(20, 2)
+            + le(0, 8)
+            + le(hash.crc32(DATA), 4)
+            + le(DATA.len(), 4)
+            + le(DATA.len(), 4)
+            + le(3, 2)
+            + le(0, 12)
+            + le(at, 4)
+            + "f{pad(i)}".to_bytes()
+    head + list + b"PK\x05\x06" + le(0, 4) + le(n, 2) + le(n, 2) + le(
+        list.len(),
+        4,
+    ) + le(head.len(), 4) + le(0, 2)
+
+fn pad(i int) str
+    if i < 10 then "0{i}" else "{i}"
+
+fn unpack(name str, b bytes) !
+    base := "{env.get("TMPDIR") else env.get("TEMP") else "/tmp"}/ail-compress-blocks-case"
+    fs.make_dir(base)?
+    fs.write_bytes("{base}/{name}.zip", b)?
+    compress.unzip("{base}/{name}.zip", "{base}/{name}") else err
+        print("{name}: {err.message}")
+        return
+    print("{name}: {fs.list_dir("{base}/{name}")?.len()} files")
 
 fn main() !
     mut b := List[u8]()
@@ -9,3 +59,6 @@ fn main() !
         b.push((s / 65536 % (if i % 5000 < 2500 then 7 else 90) + 33).to_u8())
     d := bytes.from_list(b)
     print(compress.unbrotli(compress.brotli(d))? == d)
+    unpack("apart", archive(60, true))?
+    # 60 entries of 96 bytes in a small file: more data than the archive holds.
+    unpack("shared", archive(60, false))?

@@ -1,0 +1,35 @@
+## std.webm.3, std.mp4.4: a laced block with the longest frame duration, and sample tables against their own box.
+use std.media.mp4
+use std.media.webm
+
+fn raw(hex str) bytes
+    bytes.from_hex(hex) else b""
+
+fn box(kind str, body bytes) bytes
+    mut b := List[u8]()
+    b.push_u32_be(body.len() + 8)
+    bytes.from_list(b) + kind.to_bytes() + body
+
+## A movie of `n` empty tracks after one whose chunk table lists `count` chunks in 8 bytes.
+fn movie(count int, n int) bytes
+    mut head := List[u8]()
+    head.push_u32_be(0)
+    head.push_u32_be(count)
+    table := bytes.from_list(head) + raw("0000001000000020")
+    one := box("trak", box("mdia", box("minf", box("stbl", box("stco", table)))))
+    mut rest := List[u8]()
+    for _ in 0..n
+        rest.push_bytes(box("trak", box("mdia", b"")))
+    box("moov", one + bytes.from_list(rest))
+
+fn main()
+    m := webm.read(raw("1a45dfa301000000000000001853806701000000000000651654ae6b0100000000000030ae0100000000000027d70100000000000001018301000000000000010123e38301000000000000087fffffffffffffff1f43b675010000000000001de7010000000000000100a3010000000000000a81000082020101616263")) else err
+        print(err.why)
+        return
+    for f in m.frames
+        print("{f.track} {f.ns} {f.data.len()}")
+    for count in [0, 2, 3, 100]
+        v := mp4.read(movie(count, 50)) else err
+            print(err.why)
+            continue
+        print("{v.tracks.len()} tracks")

@@ -1,0 +1,84 @@
+## Depth of field (std.gfx3d.79): what lies behind a distance is blurred, what
+## is nearer is not changed, and what is sharp does not bleed into the blur.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.gfx3d.soft
+use std.gfx3d.spirv
+use std.image
+
+fn red(img image.Image, x int, y int) int
+    (img.pixel(x, y) >> 24) & 255
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    post := r.add_mesh(gfx3d.box(0.6, 3.0, 0.2))
+    wall := r.add_mesh(gfx3d.box(1.0, 6.0, 0.2))
+    mut items := [
+        # A white post near the camera.
+        gfx3d.Instance(mesh: post, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xffffff),
+    ]
+    # Far behind it, black and red stripes.
+    for n in 0..9
+        items.push(gfx3d.Instance(
+            mesh: wall,
+            at: gfx3d.v3((n - 4).to_float(), 0.0, -12.0),
+            color: if n % 2 == 0 then 0xff0000 else 0x000000,
+        ))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, items, 0x0000ff)
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 1.0, diffuse: 0.0)
+    print("off by default {scene.focus == none} {scene.focus_block(128, 128) == none}")
+    sharp := r.render(scene, 128, 128)?
+    scene.focus = gfx3d.Focus(distance: 6.0, range: 4.0, blur: 0.04)
+    block := scene.focus_block(128, 128) else
+        return render.RenderError(why: "no block")
+    print("block {block.len()} distance {block[2]} radius {block[4]} of at most {gfx3d.FOCUS_MOST}")
+    print("near sharp {gfx3d.focus_share(block, 0.0)} sky in full {gfx3d.focus_share(block, 1.0)}")
+    soft_one := r.render(scene, 128, 128)?
+    # The post is nearer than the distance: not one pixel of it changes.
+    mut same := 0
+    mut post_px := 0
+    for y in 40..88
+        for x in 60..68
+            post_px += 1
+            if soft_one.pixel(x, y) == sharp.pixel(x, y)
+                same += 1
+    print("the post as it was {same == post_px}")
+    # A stripe's edge far behind is a ramp now.
+    mut steps_before := 0
+    mut steps_after := 0
+    for x in 4..52
+        if (red(sharp, x, 64) - red(sharp, x + 1, 64)).abs() > 100
+            steps_before += 1
+        if (red(soft_one, x, 64) - red(soft_one, x + 1, 64)).abs() > 100
+            steps_after += 1
+    print("hard edges before {steps_before > 0}, after {steps_after}")
+    # Beside the white post the blurred wall takes none of its white: green
+    # stays what the wall and the sky have, 0.
+    mut bled := 0
+    for y in 40..88
+        for x in [48, 49, 50, 51, 76, 77, 78, 79]
+            if ((soft_one.pixel(x, y) >> 16) & 255) > 0
+                bled += 1
+    print("white bled into the blur at {bled} pixels")
+    # And the wall there is blurred: no longer the sharp frame's.
+    mut changed := 0
+    for y in 40..88
+        for x in [48, 49, 50, 51, 76, 77, 78, 79]
+            if soft_one.pixel(x, y) != sharp.pixel(x, y)
+                changed += 1
+    print("blurred beside the post {changed > 100}")
+    # Blur of 0 and a range of 0 are off.
+    scene.focus = gfx3d.Focus(blur: 0.0)
+    print("no blur is off {scene.focus_block(128, 128) == none}")
+    scene.focus = gfx3d.Focus(range: 0.0)
+    print("no range is off {scene.focus_block(128, 128) == none}")
+    # The function a renderer calls, on a frame of one row: only the far
+    # pixel changes, and it takes nothing from the near one.
+    row := [255, 255, 255, 255, 0, 0, 0, 255, 200, 0, 0, 255].map(|v| v.to_u8())
+    done := soft.focused(row, [0.0, 1.0, 1.0], block, 3, 1)
+    print("{done[0].to_int()} {done[4].to_int()} {done[8].to_int()} {done[5].to_int()}")
+    # The GPU's shader of the same pass is a SPIR-V module.
+    words := spirv.focus_fragment_words()
+    print("shader {words[0] == 0x07230203} {words.len() > 200}")

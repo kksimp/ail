@@ -13,6 +13,7 @@ pub struct App
     pub files List[str]
     pub microphone str
     pub documents List[str]
+    pub category str
 
 ## One file of the package: `text`, or a copy of `from` (a file or a directory).
 pub struct Put
@@ -54,6 +55,7 @@ fn version_of(a App, n int) str
 fn fill(text str, a App, name str) str
     text
         .replace("@ID@", a.id)
+        .replace("@CATEGORY@", a.category)
         .replace("@VERSION@", a.version)
         .replace("@VERSION4@", version_of(a, 4))
         .replace("@PACKAGE@", a.package)
@@ -131,7 +133,23 @@ pub fn linux_start(a App) str
         export AIL_APP_HOST AIL_AUDIO_HOST AIL_APP_NAME
         if [ -d "$here/files" ]; then AIL_APP_FILES="$here/files"; export AIL_APP_FILES; fi
         if [ -f "$here/icon.png" ]; then AIL_APP_ICON="$here/icon.png"; export AIL_APP_ICON; fi
-        exec "$here/lib/@PACKAGE@" "$@"
+        # From a terminal the errors are on screen. From the application menu nobody sees them, so say why.
+        if [ -t 2 ]; then exec "$here/lib/@PACKAGE@" "$@"; fi
+        log="$(mktemp)"
+        status=0
+        "$here/lib/@PACKAGE@" "$@" 2>"$log" || status=$?
+        cat "$log" >&2
+        if [ "$status" != 0 ]; then
+            why="$AIL_APP_NAME stopped with an error (status $status).
+        $(tail -n 8 "$log")"
+            if command -v zenity >/dev/null 2>&1 && zenity --error --no-markup --text="$why" 2>/dev/null; then :
+            elif command -v kdialog >/dev/null 2>&1 && kdialog --error "$why" 2>/dev/null; then :
+            elif command -v notify-send >/dev/null 2>&1 && notify-send "$AIL_APP_NAME" "$why" 2>/dev/null; then :
+            elif command -v xmessage >/dev/null 2>&1; then xmessage "$why" 2>/dev/null || :
+            fi
+        fi
+        rm -f "$log"
+        exit "$status"
         """
     line_ended(fill(text, a, sh_quoted(a.name)))
 
@@ -162,6 +180,8 @@ pub fn linux_install(a App) str
             printf 'Name=%s\nStartupWMClass=%s\n' "$name" "$name"
             printf 'Exec="%s/@SLUG@.sh"\n' "$dest"
             if [ -f "$dest/icon.png" ]; then printf 'Icon=%s/icon.png\n' "$dest"; fi
+            category='@CATEGORY@'
+            if [ -n "$category" ]; then printf 'Categories=%s;\n' "$category"; fi
         } >"$entry"
         printf '%s is in the application menu; %s/install.sh --remove takes it out\n' "$name" "$dest"
         """
