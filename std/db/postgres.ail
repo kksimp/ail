@@ -213,8 +213,13 @@ struct CStr
     s str
     next int
 
+## Fails with kind `Protocol` unless `b` has `n` bytes at `at` (std.postgres.4).
+fn need(b bytes, at int, n int) ! PgError
+    if n < 0 or at > b.len() - n
+        return fail(PgKind.Protocol, "a message from the server is cut short")
+
 fn read_cstr(b bytes, at int) CStr
-    rest := b[at..b.len()]
+    rest := b[at.min(b.len())..b.len()]
     end := rest.find(b"\x00") else rest.len()
     CStr(s: rest[0..end].text(), next: at + end + 1)
 
@@ -247,13 +252,19 @@ pub fn decode_error(body bytes) PgError
         at = got.next
     PgError(kind: PgKind.Server, message: message, code: code, detail: detail)
 
-## std.postgres.4: a RowDescription body as columns.
+## std.postgres.4: a RowDescription body as columns. The body must be whole, as `Conn` checks for its own.
 pub fn decode_columns(body bytes) List[Column]
+    columns_of(body) else err
+        unreachable(err.message)
+
+fn columns_of(body bytes) List[Column] ! PgError
+    need(body, 0, 2)?
     mut cols := List[Column]()
     n := body.u16_be(0)
     mut at := 2
     for i in 0..n
         got := read_cstr(body, at)
+        need(body, got.next, 18)?
         # table oid (4), column number (2), type oid (4), size (2), modifier (4), format (2)
         cols.push(Column(name: got.s, oid: body.u32_be(got.next + 6)))
         at = got.next + 18
@@ -284,27 +295,34 @@ pub fn decode_value(oid int, data bytes) Value
             return Blob(raw)
     Text(s)
 
-## std.postgres.4: a DataRow body as values, typed by `cols`.
+## std.postgres.4: a DataRow body as values, typed by `cols`. The body must be whole, as `Conn` checks for its own.
 pub fn decode_row(cols List[Column], body bytes) List[Value]
+    row_of(cols, body) else err
+        unreachable(err.message)
+
+fn row_of(cols List[Column], body bytes) List[Value] ! PgError
+    need(body, 0, 2)?
     mut out := List[Value]()
     n := body.u16_be(0)
     mut at := 2
     for i in 0..n
+        need(body, at, 4)?
         size := body.i32_be(at)
         at = at + 4
         if size < 0
             out.push(Null)
         else
+            need(body, at, size)?
             oid := if i < cols.len() then cols[i].oid else 0
             out.push(decode_value(oid, body[at..at + size]))
             at = at + size
     out
 
-fn make_row(cols List[Column], body bytes) Row
+fn make_row(cols List[Column], body bytes) Row ! PgError
     mut names := List[str]()
     for c in cols
         names.push(c.name)
-    Row(columns: names, values: decode_row(cols, body))
+    Row(columns: names, values: row_of(cols, body)?)
 
 # ---------------------------------------------------------------- passwords
 
@@ -662,20 +680,32 @@ pub fn connect_with(cfg Config) Conn ! PgError
             if first != "" and not verified
                 link.close()
                 return fail(PgKind.Auth, "SCRAM: the server did not send its signature")
+            need(m.body, 0, 1) else err
+                link.close()
+                return err
             c.state = m.body[0].to_int()
             break
         if m.kind == 75
+            need(m.body, 0, 4) else err
+                link.close()
+                return err
             c.pid = m.body.u32_be(0)
         elif m.kind == 83
             name := read_cstr(m.body, 0)
             c.settings[name.s] = read_cstr(m.body, name.next).s
         elif m.kind == 82
+            need(m.body, 0, 4) else err
+                link.close()
+                return err
             code := m.body.u32_be(0)
             if code == 3
                 c.send(encode_password(cstr(cfg.password))) else err
                     link.close()
                     return err
             elif code == 5
+                need(m.body, 4, 4) else err
+                    link.close()
+                    return err
                 answer := md5_password(cfg.user, cfg.password, m.body[4..8])
                 c.send(encode_password(cstr(answer))) else err
                     link.close()
@@ -726,22 +756,31 @@ struct Outcome
     tag str
 
 ## Sends `wire` and reads to ReadyForQuery. An ErrorResponse still reads on
-## to ReadyForQuery, so the connection stays usable, and is then returned.
+## to ReadyForQuery, so the connection stays usable, and is then returned. A
+## message that breaks the protocol closes the connection.
 fn Conn.run(mut self, wire bytes) Outcome ! PgError
     self.send(wire)?
+    self.answer() else err
+        if err.kind == PgKind.Protocol
+            self.open = false
+            self.link.close()
+        return err
+
+fn Conn.answer(mut self) Outcome ! PgError
     mut out := Outcome(cols: [], rows: [], tag: "")
     mut failed := false
     mut problem := fail(PgKind.Server, "")
     while true
         m := self.next()?
         if m.kind == 90
+            need(m.body, 0, 1)?
             self.state = m.body[0].to_int()
             break
         if m.kind == 84
-            out.cols = decode_columns(m.body)
+            out.cols = columns_of(m.body)?
         elif m.kind == 68
             if not failed
-                out.rows.push(make_row(out.cols, m.body))
+                out.rows.push(make_row(out.cols, m.body)?)
         elif m.kind == 67
             out.tag = read_cstr(m.body, 0).s
         elif m.kind == 69
