@@ -601,8 +601,29 @@ fn Lower.propagate_result(mut self, v Val, context ast.Expr?, pos ast.Pos) Val
 ## `e? "msg"`: evaluated only on the failing path (err.ctx.2).
 fn Lower.add_context(mut self, context ast.Expr?)
     c := context else return
+    # A call in the message may fail or clear a failure of its own: the pending one is set aside.
+    aside := not only_names(c)
+    b := if aside then call("rt.err_box", [], Ty.Int) else 0
     m := lower_value(c, none) else return
+    if aside
+        call("rt.err_restore", [b], Ty.Unit)
     call("rt.err_context", [m.id], Ty.Unit)
+
+## A text whose holes, if any, are names and fields: it calls nothing that can fail.
+@allow("expr.match.3") fn only_names(e ast.Expr) bool
+    match e
+        Str | Name => true
+        Member(r, _, _) => only_names(r)
+        Interp(parts, _) =>
+            for p in parts
+                x := match p
+                    Lit => continue
+                    Hole(v) => v
+                    Fmt(v, _) => v
+                if not only_names(x)
+                    return false
+            true
+        _ => false
 
 ## `e?` (err.prop.1, err.prop.2, err.prop.5, err.prop.6).
 fn Lower.lower_try(mut self, e ast.Expr, context ast.Expr?, pos ast.Pos) Val?
