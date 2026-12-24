@@ -544,19 +544,29 @@ pub fn Renderer.render_to(mut self, scene gfx3d.Scene, w int, h int, dst *u8) ! 
 
 ## Draws `scene_shown`, which is `Renderer.live` of the scene asked for.
 fn Renderer.draw_to(mut self, scene_shown gfx3d.Scene, w int, h int, dst *u8) ! RenderError
-    if gpu := self.gpu
-        mut device := gpu
+    # The device is taken out of the renderer and put back, never copied: it
+    # holds every loaded mesh's record and the places of a large world.
+    if self.gpu != none
+        mut device := self.gpu else return
+        self.gpu = none
+        mut why := ""
         device.draw(self.meshes, self.textures, scene_shown, w, h, dst) else err
-            return RenderError(why: err.why)
-        self.gpu = device
+            why = err.why
         self.last = device.timings
+        self.gpu = device
+        if why != ""
+            return RenderError(why: why)
         return
-    if found := self.vk
-        mut other := found
+    if self.vk != none
+        mut other := self.vk else return
+        self.vk = none
+        mut why := ""
         other.draw(self.meshes, self.textures, scene_shown, w, h, dst) else err
-            return RenderError(why: err.why)
-        self.vk = other
+            why = err.why
         self.last = other.timings
+        self.vk = other
+        if why != ""
+            return RenderError(why: why)
         return
     px := self.rasterize(scene_shown, w, h)
     unsafe
@@ -607,14 +617,18 @@ pub fn Renderer.set_overlay(self, src *u8)
 ## Draws `scene` into the attached window, with no copy through the program.
 pub fn Renderer.present(mut self, scene gfx3d.Scene) ! RenderError
     mut device := self.vk else return RenderError(why: "std.gfx3d.9: there is no GPU")
+    self.vk = none
+    mut why := ""
     if self.changes(scene)
         device.present(self.meshes, self.textures, self.live(scene)) else err
-            return RenderError(why: err.why)
+            why = err.why
     else
         device.present(self.meshes, self.textures, scene) else err
-            return RenderError(why: err.why)
-    self.vk = device
+            why = err.why
     self.last = device.timings
+    self.vk = device
+    if why != ""
+        return RenderError(why: why)
 
 ## Draws `scene` into `target`, with no copy through the program.
 pub fn Renderer.render_shared(
@@ -625,14 +639,18 @@ pub fn Renderer.render_shared(
     target metal.Shared,
 ) ! RenderError
     mut device := self.gpu else return RenderError(why: "std.gfx3d.9: there is no GPU")
+    self.gpu = none
+    mut why := ""
     if self.changes(scene)
         device.draw_shared(self.meshes, self.textures, self.live(scene), w, h, target) else err
-            return RenderError(why: err.why)
+            why = err.why
     else
         device.draw_shared(self.meshes, self.textures, scene, w, h, target) else err
-            return RenderError(why: err.why)
-    self.gpu = device
+            why = err.why
     self.last = device.timings
+    self.gpu = device
+    if why != ""
+        return RenderError(why: why)
 
 ## `scene` as a `w` by `h` picture.
 pub fn Renderer.render(mut self, scene gfx3d.Scene, w int, h int) image.Image ! RenderError
