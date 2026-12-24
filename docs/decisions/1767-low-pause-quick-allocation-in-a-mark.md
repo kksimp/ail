@@ -78,6 +78,11 @@ The 82 ms frame was in one of the three runs before. Collections and stops
 are unchanged (12 and 5-6; 0.02-0.05 ms each). The stress programs in a loop
 under `AIL_GC_VERIFY=snapshot-poison` for 20 minutes: 1,303 runs, none red.
 
+What is left: the 99th frame, which lies inside a mark, is about 1.8-2.0 ms
+over the median (it was 2.3-2.7). That is the most the first rejected
+alternative below could still win, and part of it is the barrier and the
+marking the thread pays, which that plan does not remove.
+
 Planted faults, each built into the stress programs and run 6 times under
 `AIL_GC_VERIFY=snapshot-poison`:
 
