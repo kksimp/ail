@@ -62,7 +62,7 @@ pub error struct MetalError "{self.why}"
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; };
+    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 probes[4]; };
     struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
     struct Skin \{ float4 joints; float4 weights; };
     struct Bent \{ float4 at; float3 n; };
@@ -211,7 +211,8 @@ SHADERS := """
                            texture2d<float> ground2 [[texture(6)]],
                            texture2d<float> ground3 [[texture(7)]],
                            texturecube<float> around [[texture(8)]],
-                           texture2d<float> behind [[texture(9)]]) \{
+                           texture2d<float> behind [[texture(9)]],
+                           texture2d<float> probes [[texture(10)]]) \{
         float4 sampled = picture.sample(smooth, in.uv);
         float3 n = normalize(in.n);
         float cut = in.mat.w;
@@ -330,6 +331,26 @@ SHADERS := """
         }
         // A sky's light: less of it from below (std.gfx3d.44).
         float3 lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share);
+        // The light of this place (std.gfx3d.78, gfx3d.Scene.probe_block): the
+        // probes' picture read a push out along the normal, at the level
+        // below and the one above. Its alpha is the share of the ambient
+        // light that is left, its color light off the ground.
+        float open = 1.0;
+        if (f.probes[2].w > 0.5) \{
+            float3 size = float3(f.probes[2].x, f.probes[0].w, f.probes[2].y);
+            float3 cell = (in.world + n * f.probes[2].z - f.probes[0].xyz) * f.probes[1].xyz;
+            cell = clamp(cell, float3(0.0), size - 1.0);
+            float low = floor(cell.y);
+            float high = min(low + 1.0, size.y - 1.0);
+            float wide = size.x * size.y;
+            float v = (cell.z + 0.5) / size.z;
+            float4 below = probes.sample(smooth, float2((low * size.x + cell.x + 0.5) / wide, v), level(0.0));
+            float4 above = probes.sample(smooth, float2((high * size.x + cell.x + 0.5) / wide, v), level(0.0));
+            float4 both = below + (above - below) * (cell.y - low);
+            open = both.a;
+            float down = 0.5 - 0.5 * n.y;
+            lit += both.rgb * (f.probes[1].w * 2.0 * down) - (f.probes[3].xyz - f.more.yzw * down) * (1.0 - open);
+        }
         // The surroundings' light from where the surface faces
         // (std.gfx3d.60): extra.x is how much, sky.z their blurriest copy.
         if (f.extra.x > 0.0 && f.sky.z >= 0.0) \{
@@ -431,7 +452,7 @@ SHADERS := """
                 if (f.haze.w > 0.5) seen_sky = pow(seen_sky, float3(2.2));
             }
             mirrored += seen_sky
-                        * (f.sky.x * shine * (0.25 + 0.75 * grazing * grazing * grazing * grazing * grazing));
+                        * (f.sky.x * open * shine * (0.25 + 0.75 * grazing * grazing * grazing * grazing * grazing));
         }
         float3 base = in.color.rgb * sampled.rgb * in.tint;
         /*PAINT*/
@@ -978,7 +999,7 @@ SHADERS := """
     }
     """
 
-FRAME_FLOATS := 196
+FRAME_FLOATS := 212
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
@@ -1234,7 +1255,7 @@ struct Bound
     records bool
 
 fn unbound() Bound
-    Bound(pictures: [0 for _ in 0..9], mesh: -1, skin: -1, uvs: -1, records: false)
+    Bound(pictures: [0 for _ in 0..11], mesh: -1, skin: -1, uvs: -1, records: false)
 
 fn ns_string(text str) int
     unsafe
@@ -2095,6 +2116,7 @@ fn frame_values(
     last float = -1.0,
     vp gfx3d.Mat4? = none,
     eye float = 1.0,
+    lit (int, int) = (0, 0),
 ) List[float]
     mut block := List[float]()
     block.extend((vp else scene.camera.view_proj).m)
@@ -2141,6 +2163,8 @@ fn frame_values(
     block.extend(gfx3d.shaft_block(scene, lm))
     # The veils' fades (std.gfx3d.68).
     block.extend(scene.veil_block())
+    # The probes, whose picture is `lit` wide and high (std.gfx3d.78).
+    block.extend(scene.probe_block(lit.0, lit.1))
     block
 
 ## Copies the frame's instance records to a buffer the GPU reads.
@@ -2992,6 +3016,16 @@ fn Metal.run(
         if t >= 0 and t < textures.len() and textures[t].cube and t + 1 < self.textures.len()
             around = self.textures[t + 1]
             last_copy = textures[t].blurriest().to_float()
+    # The light of each place (std.gfx3d.78): the probes' picture and its
+    # size, the white picture without.
+    mut lit_picture := self.textures[0]
+    mut lit := (0, 0)
+    if how := scene.probes
+        t := how.picture
+        if t >= 0 and t < textures.len() and t + 1 < self.textures.len()
+            if not textures[t].cube and textures[t].more.len() == 0
+                lit_picture = self.textures[t + 1]
+                lit = (textures[t].levels[0].width, textures[t].levels[0].height)
     # What the sky shows stays `environment` (std.gfx3d.57).
     mut behind := around
     if t := scene.environment
@@ -3142,6 +3176,7 @@ fn Metal.run(
                         last: last_copy,
                         vp: shaken,
                         eye: self.eye_used,
+                        lit: lit,
                     ))
                     enc = self.resume_main(command, pass_desc, resolve, scene, ptr, swap)
                     current = 0
@@ -3194,6 +3229,7 @@ fn Metal.run(
             self.plain(enc, mut bound, 6, six)
             self.plain(enc, mut bound, 7, seven)
             self.plain(enc, mut bound, 8, if item.backdrop then behind else around)
+            self.plain(enc, mut bound, 10, lit_picture)
             alpha := if blending then item.alpha.min(1.0) else 2.0
             if alpha != written
                 written = alpha
@@ -3206,6 +3242,7 @@ fn Metal.run(
                     last: last_copy,
                     vp: shaken,
                     eye: self.eye_used,
+                    lit: lit,
                 ))
                 msg3(enc, "setVertexBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 3)
                 msg3(enc, "setFragmentBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 0)
@@ -3231,13 +3268,23 @@ fn Metal.run(
                 last: last_copy,
                 vp: shaken,
                 eye: self.eye_used,
+                lit: lit,
             ))
             enc = self.resume_main(command, pass_desc, resolve, scene, ptr, swap)
         if groups.len() > 0
             right, up := scene.camera.axes()
             facing := mem.alloc(32, 0.to_u8())
             put_floats(facing, [right.x, right.y, right.z, 0.0, up.x, up.y, up.z, 0.0])
-            put_floats(f, frame_values(scene, lm, swap, 1.0, slots, vp: shaken, eye: self.eye_used))
+            put_floats(f, frame_values(
+                scene,
+                lm,
+                swap,
+                1.0,
+                slots,
+                vp: shaken,
+                eye: self.eye_used,
+                lit: lit,
+            ))
             msg1(enc, "setDepthStencilState:", self.clear_depth)
             msg1(enc, "setCullMode:", 0)
             msg3(enc, "setVertexBytes:length:atIndex:", address(facing), 32, 1)

@@ -1333,6 +1333,84 @@ fn reflected(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderEr
     e := cpu.render(scene, 256, 256)?
     print("after update_environment: gpu {c.pixel(150, 150).to_hex()} cpu {e.pixel(150, 150).to_hex()} {near(c.pixel(150, 150), e.pixel(150, 150))}")
 
+## A shiny floor, a wall and a box under light probes (std.gfx3d.78): two
+## levels of 4 by 4. On the lower one the left half keeps a quarter of the
+## ambient light and throws red light back; the upper one is open and throws
+## blue. Alone, under a grade, and with the sky mirrored.
+fn probed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    mut px := List[u8]()
+    for _ in 0..4
+        for x in 0..8
+            if x < 2
+                px.extend([200.to_u8(), 40.to_u8(), 40.to_u8(), 64.to_u8()])
+            elif x < 4
+                px.extend([0.to_u8(), 0.to_u8(), 0.to_u8(), 255.to_u8()])
+            else
+                px.extend([0.to_u8(), 0.to_u8(), 200.to_u8(), 255.to_u8()])
+    img := image.image(8, 4, bytes.from_list(px)) else err
+        return render.RenderError(why: err.why)
+    picture := gpu.add_texture(img)
+    _ := cpu.add_texture(img)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 4.0, 8.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    items := [
+        gfx3d.Instance(
+            mesh: 0,
+            at: gfx3d.v3(0.0, -1.0, 0.0),
+            color: 0xc0c0c0,
+            scale: gfx3d.v3(6.0, 0.1, 6.0),
+            shine: 0.6,
+            gloss: 24.0,
+        ),
+        gfx3d.Instance(
+            mesh: 0,
+            at: gfx3d.v3(0.0, 1.0, -4.0),
+            color: 0xd0d0d0,
+            scale: gfx3d.v3(6.0, 2.0, 0.2),
+        ),
+        gfx3d.Instance(mesh: 0, at: gfx3d.v3(-2.0, 0.0, 0.0), color: 0xe0e0e0, turn: 0.5),
+        gfx3d.Instance(mesh: 0, at: gfx3d.v3(2.5, 0.0, 0.5), color: 0xe0e0e0, turn: 0.3),
+    ]
+    mut scene := gfx3d.scene(cam, items, 0x203040)
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(0.3, -0.8, -0.5).unit(),
+        ambient: 0.5,
+        diffuse: 0.6,
+        ambient_color: 0xc0d0ff,
+        ground_color: 0x605040,
+    )
+    how := gfx3d.Probes(
+        picture: picture,
+        from: gfx3d.v3(-4.5, -1.0, -4.5),
+        step: gfx3d.v3(3.0, 3.0, 3.0),
+        layers: 2,
+        bounce: 0.6,
+        push: 0.4,
+    )
+    for round in 0..3
+        scene.grade = if round == 1 then gfx3d.Grade(exposure: 1.1) else none
+        scene.light.mirror = if round == 2 then 1.0 else 0.0
+        scene.probes = none
+        plain := gpu.render(scene, 256, 256)?
+        scene.probes = how
+        c := gpu.render(scene, 256, 256)?
+        e := cpu.render(scene, 256, 256)?
+        mut off := 0
+        for y in 0..256
+            for x in 0..256
+                if not near(c.pixel(x, y), e.pixel(x, y))
+                    off += 1
+        print("light probes (round {round}): {off} of 65536 pixels differ {off < 1500}")
+        # The floor at the left, in the dark half; the left box's side, which
+        # the red light reaches; the floor at the right, in the open.
+        for x, y in [(40, 200), (70, 130), (215, 200)]
+            print("  at {x},{y}: gpu {c.pixel(x, y).to_hex()} cpu {e.pixel(x, y).to_hex()} {near(c.pixel(x, y), e.pixel(x, y))}")
+        print("  darker in the dark half {((c.pixel(40, 200) >> 16) & 255) < ((plain.pixel(40, 200) >> 16) & 255) - 10}")
+        print("  the same in the open {near(c.pixel(215, 200), plain.pixel(215, 200))}")
+    scene.probes = none
+    again := gpu.render(scene, 256, 256)?
+    there := cpu.render(scene, 256, 256)?
+    print("light probes taken away: gpu {again.pixel(40, 200).to_hex()} cpu {there.pixel(40, 200).to_hex()} {near(again.pixel(40, 200), there.pixel(40, 200))}")
+
 ## A floor and a turned box with a normal map of round bumps and a roughness map
 ## of stripes, under a lamp and a slanted sun (std.gfx3d.23, .24).
 fn mapped(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
@@ -2229,6 +2307,7 @@ fn main() ! render.RenderError
     bloomed(mut gpu, mut cpu)?
     mirrored(mut gpu, mut cpu)?
     surrounded(mut gpu, mut cpu)?
+    probed(mut gpu, mut cpu)?
     leafy(mut gpu, mut cpu)?
     glow_cost(mut gpu)?
     repainted(mut gpu)?

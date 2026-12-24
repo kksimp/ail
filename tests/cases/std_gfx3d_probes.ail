@@ -1,0 +1,58 @@
+## Light probes (std.gfx3d.78): with `Scene.probes` a surface takes the share
+## of the ambient light of the probes around it, and the light they throw
+## back, more of it the further down it faces.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    # Two levels of two probes by one. Below: a quarter of the light and red
+    # thrown back at the left, open at the right. Above: open.
+    mut px := List[u8]()
+    for v in [255, 0, 0, 64, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]
+        px.push(v.to_u8())
+    img := image.image(4, 1, bytes.from_list(px)) else err
+        return render.RenderError(why: err.why)
+    picture := r.add_texture(img)
+    how := gfx3d.Probes(
+        picture: picture,
+        from: gfx3d.v3(-1.0, 0.0, 0.0),
+        step: gfx3d.v3(2.0, 2.0, 1.0),
+        layers: 2,
+        bounce: 0.5,
+    )
+    print(how.place(gfx3d.v3(-1.0, 0.0, 0.0), 2, 1))
+    print(how.place(gfx3d.v3(1.0, 1.0, 0.0), 2, 1))
+    print(how.place(gfx3d.v3(9.0, 9.0, 9.0), 2, 1))
+    # A white box left of the left probe and one right of the right one, seen
+    # from the front, the right and above: front sides, tops, and the left
+    # box's side towards the other.
+    cam := gfx3d.camera(gfx3d.v3(3.0, 2.5, 6.0), origin, 40.0, 1.0)
+    mut scene := gfx3d.scene(
+        cam,
+        [
+            gfx3d.Instance(mesh: box, at: gfx3d.v3(-1.5, 0.0, 0.0), color: 0xffffff),
+            gfx3d.Instance(mesh: box, at: gfx3d.v3(1.5, 0.0, 0.0), color: 0xffffff),
+        ],
+        0x000000,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 0.4, diffuse: 0.0)
+    plain := r.render(scene, 64, 64)?
+    print("without: front {plain.pixel(13, 33).to_hex()} top {plain.pixel(16, 24).to_hex()}")
+    scene.probes = how
+    lit := r.render(scene, 64, 64)?
+    print("with: front {lit.pixel(13, 33).to_hex()} top {lit.pixel(16, 24).to_hex()} side {lit.pixel(21, 32).to_hex()}")
+    print("the right box is as it was {lit.pixel(48, 39) == plain.pixel(48, 39) and lit.pixel(50, 29) == plain.pixel(50, 29)}")
+    # Read a step out along the normal, the left box's side towards the other
+    # takes the open probe's light.
+    mut pushed := how
+    pushed.push = 2.5
+    scene.probes = pushed
+    out := r.render(scene, 64, 64)?
+    print("pushed: front {out.pixel(13, 33).to_hex()} side {out.pixel(21, 32).to_hex()}")
+    print(scene.probe_block(4, 1))
+    print(scene.lit_extras() == gfx3d.EXTRA_PROBES)

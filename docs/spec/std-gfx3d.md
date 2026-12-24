@@ -832,6 +832,24 @@ the eye left by the frame before it; a window that does not wait for the GPU
 (std.gfx3d.64) may take the one before that. Frames of scenes that do not
 adapt, and `capture`, neither use nor move the eye. *(ADR 1747)*
 
+**std.gfx3d.78** — `Scene.probes`, `none` by default, gives each place its own
+ambient light. `Probes` names a `picture` (a handle of `add_texture`), where
+the first probe stands (`from`), the `step` to the next along x, up and along
+z, the number of `layers` (1), `bounce` (1) and `push` (0). The picture holds
+the levels side by side, the lowest at the left, each `width / layers` probes
+across (x) and `height` long (z). A surface at `p` with unit normal `n` reads
+at `p + n * push`: in probes from `from`, each coordinate held between 0 and
+the last probe (`Probes.place`), the four pixels around it in the level
+below and in the one above, by their distance and never past an edge, the two
+mixed by the height between them. With that pixel's alpha `a` and color `c`,
+each from 0 to 1, the ambient light and its loss from below (std.gfx3d.44)
+are multiplied by `a`, `c * bounce * (1 - n.y)` is added to them, and the
+sky's mirrored light (std.gfx3d.48, .50) is multiplied by `a`. An item's
+`glow` is not changed. The program fills the picture and replaces it with
+`update_texture`. A picture that is a cube or layers, or narrower than
+`layers`, leaves the scene as without probes. An item with a shader
+(std.gfx3d.41) takes no probes on a GPU.
+
 Each pixel then gains the sun's color times `diffuse`, `shafts` and the mean
 of the 5 by 5 texels around it. Along each axis the pixel lies `u = (x + 0.5)
 / 4 - 1` texels in; the five start one before `floor(u)` and count `1 - f`, 1,
@@ -1794,4 +1812,15 @@ fn main()
     print(gfx3d.eye_next(how, 1.0, 0.05))
     print(gfx3d.eye_next(gfx3d.Adapt(cut: true), 1.0, 0.1))
     print(gfx3d.eye_next(how, 1.0, 0.0))
+```
+
+```ail rules=std.gfx3d.78
+use std.gfx3d
+
+fn main()
+    how := gfx3d.Probes(picture: 0, from: gfx3d.v3(-1.0, 0.0, 0.0), step: gfx3d.v3(2.0, 2.0, 1.0), layers: 2)
+    print(how.place(gfx3d.v3(1.0, 1.0, 0.0), 2, 1))
+    mut scene := gfx3d.scene(gfx3d.orbit(gfx3d.v3(0.0, 0.0, 0.0), 5.0, 0.5, 0.4, 50.0, 1.0), [], 0)
+    scene.probes = how
+    print(scene.lit_extras() == gfx3d.EXTRA_PROBES)
 ```

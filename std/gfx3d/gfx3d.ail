@@ -902,6 +902,9 @@ pub struct Scene
     ## The finished frame's colors graded: saturation, contrast, a tint and
     ## darker corners (std.gfx3d.76).
     pub look Look? = none
+    ## The light of each place, in place of one ambient light everywhere
+    ## (std.gfx3d.78).
+    pub probes Probes? = none
     ## How wet the weather has made things, 0 dry to 1 soaked: surfaces that
     ## face up get darker, shinier and glossier (std.gfx3d.49).
     pub wetness float = 0.0
@@ -1176,14 +1179,88 @@ pub fn shaft_block(scene Scene, lm Mat4) List[float]
 
 # ---- Effects a frame's shaders may leave out ----
 
+## Light probes (std.gfx3d.78): how much of the sky's light each place gets,
+## and the light its surroundings throw back there. The probes stand in rows
+## along x and z, in `layers` levels one above the other; a surface takes the
+## probes around it, each by how near it is, and one outside them the nearest.
+## The program fills them: this module does not look at the scene for them.
+pub struct Probes
+    ## A handle from `renderer.add_texture` for a picture `layers` times as
+    ## wide as one level, the levels side by side from the lowest at the
+    ## left: across a level x grows, down it z. A pixel's alpha is the share
+    ## of the ambient light that reaches the probe, and its red, green and
+    ## blue, times `bounce`, light that comes up off the ground, added to
+    ## that: all of it on a wall, none on a surface that faces up, twice as
+    ## much on one that faces down.
+    pub picture int
+    ## Where the first probe of the lowest level stands.
+    pub from Vec3
+    ## How far the next probe is along x, up to the next level, and along z.
+    pub step Vec3
+    pub layers int = 1
+    ## The light a color of 255 adds.
+    pub bounce float = 1.0
+    ## How far out along its normal a surface reads the probes, which keeps
+    ## the light behind a thin wall or roof off it.
+    pub push float = 0.0
+
+## Where a surface at `p` reads its probes, for levels `across` probes wide and
+## `deep` long: u in the picture for the level below it and for the one above,
+## v for both, and the share of the upper one (std.gfx3d.78).
+pub fn Probes.place(self, p Vec3, across int, deep int)(float, float, float, float)
+    levels := self.layers.max(1)
+    x := ((p.x - self.from.x) / self.step.x).max(0.0).min((across - 1).to_float())
+    y := ((p.y - self.from.y) / self.step.y).max(0.0).min((levels - 1).to_float())
+    z := ((p.z - self.from.z) / self.step.z).max(0.0).min((deep - 1).to_float())
+    low := y.floor()
+    high := (low + 1.0).min((levels - 1).to_float())
+    wide := (across * levels).to_float()
+    ((low * across.to_float() + x + 0.5) / wide, (high * across.to_float() + x + 0.5) / wide, (z + 0.5) / deep.to_float(), y - low)
+
+## What a GPU's shaders read of the probes, whose picture is `w` by `h`
+## (std.gfx3d.78), as four vectors: where the first probe stands and how many
+## levels there are; 1 over each step and `bounce`; how many probes a level
+## is across and long, and `push`; the ambient light in red, green and blue.
+## Without probes, or with a picture too narrow for the levels, the vectors
+## are those of one probe that changes nothing, for a white picture.
+pub fn Scene.probe_block(self, w int, h int) List[float]
+    sky := self.light.ambient_color
+    k := self.light.ambient / 255.0
+    mut out := [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]
+    out.extend([
+        (sky / 65536 % 256).to_float() * k,
+        (sky / 256 % 256).to_float() * k,
+        (sky % 256).to_float() * k,
+        0.0,
+    ])
+    how := self.probes else return out
+    levels := how.layers.max(1)
+    if w < levels or h < 1 or how.step.x == 0.0 or how.step.y == 0.0 or how.step.z == 0.0
+        return out
+    out[0] = how.from.x
+    out[1] = how.from.y
+    out[2] = how.from.z
+    out[3] = levels.to_float()
+    out[4] = 1.0 / how.step.x
+    out[5] = 1.0 / how.step.y
+    out[6] = 1.0 / how.step.z
+    out[7] = how.bounce
+    out[8] = (w / levels).to_float()
+    out[9] = h.to_float()
+    out[10] = how.push
+    out[11] = 1.0
+    out
+
 ## The effects of the lamps' shaders that a GPU builds them without when no
 ## scene has asked for them, so that a frame does not pay for what it does not
 ## use: shadows from lamps (std.gfx3d.58), a drawn sky (std.gfx3d.56),
-## bounced light (std.gfx3d.60), and textures in patches (std.gfx3d.66).
+## bounced light (std.gfx3d.60), textures in patches (std.gfx3d.66), and
+## light probes (std.gfx3d.78).
 pub EXTRA_LAMP_SHADOWS := 1
 pub EXTRA_PATCHES := 2
 pub EXTRA_SKY := 4
 pub EXTRA_BOUNCE := 8
+pub EXTRA_PROBES := 16
 
 ## Which of those `self` uses, added up.
 pub fn Scene.lit_extras(self) int
@@ -1194,6 +1271,8 @@ pub fn Scene.lit_extras(self) int
         out += EXTRA_SKY
     if self.light.bounce > 0.0
         out += EXTRA_BOUNCE
+    if self.probes != none
+        out += EXTRA_PROBES
     if self.items.any(|i| i.patches > 0.0 and i.patched() > 0.0)
         out += EXTRA_PATCHES
     out
@@ -1293,6 +1372,7 @@ pub fn Scene.needs_lamps(self) bool
     self.light.points.len() > 0
         or self.light.ground_color != none
         or self.light.bounce > 0.0
+        or self.probes != none
         or self.wetness > 0.0
         or self.shadow_steps() > 1
         or self.fog != none

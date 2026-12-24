@@ -378,6 +378,48 @@ fn highlight(n gfx3d.Vec3, l gfx3d.Vec3, sight gfx3d.Vec3, gloss float) float
         return 0.0
     facing.pow(gloss)
 
+## A scene's probes with their picture (std.gfx3d.78).
+struct Probed
+    how gfx3d.Probes
+    picture image.Image
+
+## The light the probes add at `p` and the share of the ambient light there.
+fn Probed.light(self, p gfx3d.Vec3)(gfx3d.Vec3, float)
+    levels := self.how.layers.max(1)
+    across := self.picture.width / levels
+    below, above, v, share := self.how.place(p, across, self.picture.height)
+    low, low_open := probe_at(self.picture, below, v)
+    high, high_open := probe_at(self.picture, above, v)
+    (low.times(1.0 - share).plus(high.times(share)).times(self.how.bounce), low_open * (1.0 - share) + high_open * share)
+
+## `img` at `u`, `v` as a probes' picture is read: the four nearest pixels by
+## their distance, none from past an edge, with the alpha.
+fn probe_at(img image.Image, u float, v float)(gfx3d.Vec3, float)
+    x := u * img.width.to_float() - 0.5
+    y := v * img.height.to_float() - 0.5
+    left := x.floor()
+    top := y.floor()
+    fx := x - left
+    fy := y - top
+    mut color := gfx3d.v3(0.0, 0.0, 0.0)
+    mut alpha := 0.0
+    for k in 0..4
+        i := (left.to_int() + k % 2).max(0).min(img.width - 1)
+        j := (top.to_int() + k / 2).max(0).min(img.height - 1)
+        weight := (if k % 2 == 0 then 1.0 - fx else fx) * (if k / 2 == 0 then 1.0 - fy else fy)
+        at := (j * img.width + i) * 4
+        color = color.plus(
+            gfx3d
+                .v3(
+                    img.pixels[at].to_int().to_float(),
+                    img.pixels[at + 1].to_int().to_float(),
+                    img.pixels[at + 2].to_int().to_float(),
+                )
+                .times(weight / 255.0),
+        )
+        alpha += img.pixels[at + 3].to_int().to_float() / 255.0 * weight
+    (color, alpha)
+
 fn shade(
     light gfx3d.Light,
     item gfx3d.Instance,
@@ -395,6 +437,7 @@ fn shade(
     painted gfx3d.Color?,
     wetness float = 0.0,
     around gfx3d.Texture? = none,
+    probes Probed? = none,
 )(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
     # Light on the far side comes through by the item's `through` (std.gfx3d.55).
@@ -407,10 +450,20 @@ fn shade(
     # A sky's light: less of it from below (std.gfx3d.44).
     under := light.under()
     down := 0.5 - 0.5 * n.unit().y
+    # The light of this place (std.gfx3d.78): its share of the ambient light,
+    # and what its surroundings throw back.
+    mut open := 1.0
+    mut thrown := gfx3d.v3(0.0, 0.0, 0.0)
+    if held := probes
+        back, share := held.light(at.plus(n.unit().times(held.how.push)))
+        # It comes off the ground: none of it reaches a surface that faces
+        # up, and one that faces down gets twice what a wall does.
+        thrown = back.times(2.0 * down)
+        open = share
     lit := gfx3d.v3(
-        light.ambient * sky.x - under.x * down + item.glow + lambert * sun.x,
-        light.ambient * sky.y - under.y * down + item.glow + lambert * sun.y,
-        light.ambient * sky.z - under.z * down + item.glow + lambert * sun.z,
+        (light.ambient * sky.x - under.x * down) * open + thrown.x + item.glow + lambert * sun.x,
+        (light.ambient * sky.y - under.y * down) * open + thrown.y + item.glow + lambert * sun.y,
+        (light.ambient * sky.z - under.z * down) * open + thrown.z + item.glow + lambert * sun.z,
     )
     mut r := (item.color / 65536 % 256).to_float() / 255.0 * tint.x
     mut g := (item.color / 256 % 256).to_float() / 255.0 * tint.y
@@ -452,7 +505,7 @@ fn shade(
     if light.mirror > 0.0 and glint > 0.0
         # The sky's light, mirrored (std.gfx3d.48).
         share, high := gfx3d.sky_mirror(unit.dot(sight), unit.y, sight.y, polish)
-        k := light.mirror * glint * share
+        k := light.mirror * glint * share * open
         if cube := around
             # The surroundings stand in for the sky's two colors
             # (std.gfx3d.50), in linear light under a grade.
@@ -717,6 +770,7 @@ fn fill_triangle(
     around gfx3d.Texture?,
     veil gfx3d.Veil? = none,
     curve (float, float) = (0.0, 0.0),
+    probes Probed? = none,
 )
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
@@ -803,6 +857,7 @@ fn fill_triangle(
                 or wetness > 0.0
                 or item.through > 0.0
                 or veil != none
+                or probes != none
                 sum := a.p.times(pa).plus(b.p.times(pb)).plus(c.p.times(pc))
                 at_world = sum.times(1.0 / (pa + pb + pc))
             # Water's ripples turn its normal (std.gfx3d.69).
@@ -854,6 +909,7 @@ fn fill_triangle(
                 painted,
                 wetness: wetness,
                 around: around,
+                probes: probes,
             )
             # A graded frame has added what the surface gives off already.
             if grade == none
@@ -1411,6 +1467,12 @@ pub fn draw_deep(
     if cube := picture_of(textures, scene.environment)
         if scene.sky and cube.cube
             paint_sky(mut px, cube, scene, w, h, graded)
+    # The light of each place (std.gfx3d.78).
+    mut probes := none
+    if how := scene.probes
+        if held := picture_of(textures, how.picture)
+            if not held.cube and held.levels[0].width >= how.layers.max(1)
+                probes = Probed(how: how, picture: held.levels[0])
     # The air's light is added then too (std.gfx3d.59, .62).
     mut beams := scene.shaft_pass(w, h)
     mut hazes := scene.halo_pass(w, h)
@@ -1486,6 +1548,7 @@ pub fn draw_deep(
                     around,
                     veil: soft,
                     curve: curve,
+                    probes: probes,
                 )
     if block := creases
         occlude(mut px, depth, block, w, h)
