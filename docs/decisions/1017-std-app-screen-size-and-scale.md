@@ -25,3 +25,12 @@ An app learns only its canvas size. Garlic reported the window area for `screen.
 ## Consequences
 
 Three more `Event` fields, zero for every other kind. The Mac host's `Edge.insets` now also carries the screen members, so `start` and `resize` have them without a second code path.
+
+## Amendment (2026-12-23)
+
+`scale` is the scale of the display the window is on, and each canvas sends
+`resize` again when that changes; `screen_w` and `screen_h` stay the main
+display's size. With the main display's scale, a 3D view on a second monitor
+could not draw at that monitor's pixels (std.gfx3d.36). Rejected: a new event
+kind, which every host and program would have to add for what `resize` already
+carries.
