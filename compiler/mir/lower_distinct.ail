@@ -39,20 +39,32 @@ struct DistinctErase
     imports Map[str, str]
     ## Top-level functions named like a base (`fn int`), whose calls stay.
     own_fns Set[str]
+    ## Methods named like a base (`fn Buf.u32`), as `Type.method`: in a method of
+    ## that type a bare `u32(x)` calls it (expr.name.1), so it stays too.
+    own_methods Set[str]
+    ## `Trait.method` of every trait method that takes `mut self`.
+    mut_qualified Set[str]
 
-## `input` with its distinct types erased; the same sources when no source
-## declares one.
+## `input` with its distinct types erased and the first argument of a
+## `Trait.method(x)` call that takes `mut self` marked `mut`; the same sources
+## when there is neither.
 fn erase_distinct(input List[Source]) List[Source]
     mut found := Map[str, ast.TypeRef]()
     mut named := Set[str]()
+    mut methods := Set[str]()
     for src in input
         for sd in src.prog.structs
             if sd.is_distinct and sd.fields.len() == 1
                 found["{src.module}|{sd.name}"] = sd.fields[0].ty
         for fd in src.prog.fns
-            if fd.owner == none and DISTINCT_BASES.contains(fd.name)
+            if not DISTINCT_BASES.contains(fd.name)
+                continue
+            if o := fd.owner
+                methods.add("{o.name}.{fd.name}")
+            else
                 named.add(fd.name)
-    if found.len() == 0
+    mut_qualified := qualified_muts(input)
+    if found.len() == 0 and mut_qualified.len() == 0
         return input
     mut erased := List[Source]()
     for src in input
@@ -61,6 +73,8 @@ fn erase_distinct(input List[Source]) List[Source]
             home: src.module,
             imports: distinct_imports(src.prog),
             own_fns: named,
+            own_methods: methods,
+            mut_qualified: mut_qualified,
         )
         erased.push(Source(
             module: src.module,
@@ -144,6 +158,17 @@ fn DistinctErase.const_decl(self, cd ast.ConstDecl) ast.ConstDecl
     d
 
 fn DistinctErase.fn_decl(self, fd ast.FnDecl) ast.FnDecl
+    if self.own_methods.is_empty()
+        return self.fn_rewritten(fd)
+    if o := fd.owner
+        mut inner := self
+        for b in DISTINCT_BASES
+            if self.own_methods.contains("{o.name}.{b}")
+                inner.own_fns.add(b)
+        return inner.fn_rewritten(fd)
+    self.fn_rewritten(fd)
+
+fn DistinctErase.fn_rewritten(self, fd ast.FnDecl) ast.FnDecl
     mut g := fd
     g.params = [self.param(pa) for pa in fd.params]
     if rt := fd.ret
@@ -334,7 +359,7 @@ fn distinct_zero(bn str, at ast.Pos) ast.Expr?
                 return self.expr(v)
             if r := self.assoc(recv, n, name_pos, xs)
                 return r
-            ast.Expr.Method(self.expr(recv), n, name_pos, self.args(xs))
+            ast.Expr.Method(self.expr(recv), n, name_pos, self.marked(recv, n, self.args(xs)))
         TypeArgs(n, targs, pos) => ast.Expr.TypeArgs(n, self.tys(targs), pos)
         Member(recv, n, name_pos) => ast.Expr.Member(self.expr(recv), n, name_pos)
         Interp(parts, pos) =>
@@ -412,3 +437,26 @@ fn distinct_zero(bn str, at ast.Pos) ast.Expr?
         )
         Try(inner, context, pos) => ast.Expr.Try(self.expr(inner), self.opt(context), pos)
         _ => e
+
+## The trait methods that take `mut self`, as `Trait.method`.
+fn qualified_muts(input List[Source]) Set[str]
+    mut out := Set[str]()
+    for src in input
+        for t in src.prog.traits
+            for k in t.methods
+                f := src.prog.fns[k]
+                if takes_mut_self(f)
+                    out.add("{t.name}.{f.name}")
+    out
+
+## `xs`, the arguments of `recv.n(...)`, with the first marked `mut` when the
+## call is `Trait.method(x, ...)` and the method takes `mut self` (trait.res.1):
+## it changes `x`, and every analysis of what a call changes reads the mark.
+fn DistinctErase.marked(self, recv ast.Expr, n str, xs List[ast.Arg]) List[ast.Arg]
+    written := distinct_written(recv) else return xs
+    parts := written.split(".")
+    if xs.len() == 0 or not self.mut_qualified.contains("{parts[parts.len() - 1]}.{n}")
+        return xs
+    mut out := xs
+    out[0].mutable = true
+    out
