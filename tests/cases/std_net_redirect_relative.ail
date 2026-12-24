@@ -1,0 +1,70 @@
+## std.net.7, std.net.21: where a relative `Location` leads, by RFC 3986 section 5.2, for `net.request`
+## and for a cookie jar. The references are those of its section 5.4 and ones with a `://` inside;
+## the expected targets are Python's `urljoin`. `HOST` stands for a second server.
+use std.net
+use std.net.jar
+
+LOCATIONS := [
+    "g",
+    "./g",
+    "g/",
+    "/g",
+    "?y",
+    "?next=http://x.org/a/../b",
+    "g?y",
+    "g;x",
+    ".",
+    "./",
+    "..",
+    "../",
+    "../g",
+    "../..",
+    "../../g",
+    "../../../g",
+    "/./g",
+    "/../g",
+    "g.",
+    "..g",
+    "./../g",
+    "g/./h",
+    "g/../h",
+    "g?y/../x",
+    "login?to=http://x.org/",
+    "//HOST/b/../c",
+    "//HOST",
+    "http://HOST/z",
+    "g#s",
+    "?a#b",
+]
+
+## Answers `/b/c/d;p?q=N` with the redirect `N` and anything else with its own name and the target.
+fn serve(l net.Listener, name str, other str, count int) !
+    for _ in 0..count
+        c := l.accept()?
+        target := (c.read_line()? else "").split(" ")[1]
+        while (c.read_line()? else "") != ""
+            continue
+        if target.starts_with("/b/c/d;p?q=")
+            to := LOCATIONS[(target.split("=")[1].to_int() else 0)].replace("HOST", other)
+            c.write("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+        else
+            text := "{name} {target}"
+            c.write("HTTP/1.1 200 OK\r\nContent-Length: {text.len()}\r\nConnection: close\r\n\r\n{text}")?
+        c.close()
+
+fn main() !
+    a := net.listen("127.0.0.1:0")?
+    b := net.listen("127.0.0.1:0")?
+    away := LOCATIONS.count(|l| l.contains("//HOST"))
+    n := LOCATIONS.len()
+    w1 := spawn serve(a, "first", b.addr(), 2 * (n + n - away))
+    w2 := spawn serve(b, "second", "", 2 * away)
+    mut j := jar.new()
+    for i in 0..n
+        url := "http://{a.addr()}/b/c/d;p?q={i}"
+        plain := net.get(url)?.body
+        print("{LOCATIONS[i]} -> {plain}")
+        if j.get(url)?.body != plain
+            print("the jar went elsewhere: {j.get(url)?.body}")
+    w1.wait()?
+    w2.wait()?

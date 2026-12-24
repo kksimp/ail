@@ -212,16 +212,23 @@ fn on(a Json, key str) bool
 
 ## The `--budget N` pair for a call that gave `budget` as a number or as text, else nothing.
 fn budget_args(a Json) List[str]
-    n := a.int("budget") else
+    n := a.num("budget") else
         t := a.text("budget", "")
         return if t == "" then [] else ["--budget", t]
-    ["--budget", "{n}"]
+    # A number that is no whole number of tokens is passed as text, for `ail` to refuse; it never traps here.
+    if n != n.floor() or n < 0.0 or n > 1.0e15
+        return ["--budget", "{n}"]
+    ["--budget", "{n.to_int()}"]
 
 ## The first argument that would be read as an option, or "" (mcp.call.4).
 fn dashed(a Json, keys List[str]) str
     for k in keys
         if a.text(k, "").starts_with("-")
             return k
+    # `question` is passed word by word, so each of its words is looked at.
+    for w in a.text("question", "").split(" ")
+        if w.starts_with("-")
+            return "question"
     ""
 
 fn command(name str, a Json) Cmd
@@ -250,6 +257,10 @@ fn command(name str, a Json) Cmd
             "ours",
             "theirs",
             "cert",
+            "rev",
+            "since",
+            "bundle",
+            "goal",
         ])
         if bad != ""
             return Cmd(

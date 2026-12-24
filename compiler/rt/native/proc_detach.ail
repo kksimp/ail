@@ -20,7 +20,7 @@ PD_EXEC_MARK := 1099511627776
 ## error slot set when it can't start. Options with `input`, `data` or
 ## `timeout_ms` trap: nothing feeds or waits for the process.
 fn proc_start_detached(cmd str, args List[int], opts int, at str) int
-    pol_proc(cmd, "proc.start_detached")
+    pol_proc(proc_opt_cmd(cmd, opts), "proc.start_detached")
     if load64(opts + PO_INPUT) != 0 or load64(opts + PO_DATA) != 0
         os_usage_trap(
             "std.proc.17",
@@ -166,7 +166,23 @@ fn pd_win_create(cmd str, app int, wline int, wenv int, wcwd int, st int, at str
     proc_flush()
     # CREATE_NEW_PROCESS_GROUP, and CREATE_UNICODE_ENVIRONMENT with a block of our own.
     flags := if wenv != 0 then 512 + 1024 else 512
-    ok := import_call("CreateProcessW", app, wline, 0, 0, 1, flags, wenv, wcwd, si, pi)
+    # CREATE_BREAKAWAY_FROM_JOB: a program that is itself a child is in a job that ends with its parent,
+    # and this process is to outlive both. A job of some other program may refuse it.
+    mut ok := import_call(
+        "CreateProcessW",
+        app,
+        wline,
+        0,
+        0,
+        1,
+        flags + 16777216,
+        wenv,
+        wcwd,
+        si,
+        pi,
+    )
+    if ok == 0 and import_call("GetLastError", 0, 0, 0, 0) == 5
+        ok = import_call("CreateProcessW", app, wline, 0, 0, 1, flags, wenv, wcwd, si, pi)
     if ok == 0
         code := import_call("GetLastError", 0, 0, 0, 0)
         mut kind := "other"

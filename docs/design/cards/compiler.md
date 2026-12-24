@@ -2,7 +2,7 @@
 entry: main in main.ail
 tests: 15 (`ail test` lists them)
 
-## (root) (94 items)
+## (root) (95 items)
 
 ## a64 (550 items)
 
@@ -16,7 +16,7 @@ tests: 15 (`ail test` lists them)
 
 ## cheader (55 items)
 
-## check (706 items)
+## check (708 items)
 
 ## checktests (30 items)
 
@@ -42,13 +42,13 @@ tests: 15 (`ail test` lists them)
 
 ## load (199 items)
 
-## mir (1722 items)
+## mir (1758 items)
 
 ## msl (55 items)
 
 ## obj (69 items)
 
-## pkg (78 items)
+## pkg (79 items)
 
 ## ptx (81 items)
 

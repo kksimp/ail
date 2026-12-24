@@ -15,8 +15,10 @@ UTF-16 big-endian with lone surrogates as U+FFFD), an integer or real a number (
 integers by their low 8 bytes), true and false booleans, a date its seconds since
 2001-01-01 UTC as a number, data its base64 text, a UID its number. A trailer, offset,
 reference or length outside the file, a non-string dictionary key, an unknown object
-type or nesting past 512 levels (a cycle) fails with `PlistError` and its `why`.
-*(ADR 1654)*
+type or nesting past 512 levels (a cycle) fails with `PlistError` and its `why`. An
+object is read once for each reference to it, so a binary list whose shared objects
+expand past 4,000,000 values more than it has bytes (a string or data counts one for
+each 16 bytes of it) fails the same way. *(ADR 1654)*
 
 **std.plist.2** — `parse_xml(text str) Json ! PlistError` reads the XML form, as
 `defaults export` and Xcode write it: the `DOCTYPE` is dropped, the root is `<plist>`

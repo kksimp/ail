@@ -1,0 +1,212 @@
+## A pointer-free object lives in a page the collector never reads
+## (mem.gc.7), so a struct that looks like numbers and still holds a
+## reference must not be taken for one. Each shape below keeps the only
+## reference to something made at run time: a function value with captures,
+## an optional number (a box), an enum with a payload, a generic struct
+## filled in with a reference type and with a number type, a `ref` cell, and
+## tuples of both kinds. Every one is an object of its own (held through an
+## optional or a map), kept through many collections, alone and from several
+## threads, with garbage of the same sizes made around it.
+use std.task
+
+struct V3
+    x float
+    y float
+    z float
+
+struct Cell
+    n int
+    label str
+
+enum Load
+    Num(value int)
+    Text(text str)
+    Point(at V3)
+    Idle
+
+struct WithFn
+    a float
+    b float
+    f fn(int) int
+
+struct WithOpt
+    a float
+    n int?
+    x float?
+    b float
+
+struct WithEnum
+    a float
+    load Load
+    b float
+
+struct Box[T]
+    a float
+    v T
+    b float
+
+struct WithRef
+    a float
+    cell ref Cell
+    b float
+
+struct Shapes
+    fns List[WithFn?]
+    opts List[WithOpt?]
+    enums List[WithEnum?]
+    strs List[Box[str]?]
+    nums List[Box[float]?]
+    lists List[Box[List[int]]?]
+    points List[Box[V3]?]
+    refs List[WithRef?]
+    mixed Map[int, (float, str)]
+    plain Map[int, (float, int)]
+    deep Map[int, (int, int?)]
+
+fn adder(base List[int], i int) fn(int) int
+    |k int| base[i % base.len()] + i + k
+
+fn call(f fn(int) int, k int) int
+    f(k)
+
+fn load(i int) Load
+    match i % 4
+        0 => Load.Num(i)
+        1 => Load.Text("load {i}")
+        2 => Load.Point(V3(x: i.to_float(), y: 1.0, z: 2.0))
+        _ => Load.Idle
+
+fn make(n int, seed int) Shapes
+    mut s := Shapes(
+        fns: [],
+        opts: [],
+        enums: [],
+        strs: [],
+        nums: [],
+        lists: [],
+        points: [],
+        refs: [],
+        mixed: Map[int, (float, str)](),
+        plain: Map[int, (float, int)](),
+        deep: Map[int, (int, int?)](),
+    )
+    for i in 0..n
+        f := i.to_float()
+        base := [seed + k for k in 0..4]
+        s.fns.push(WithFn(a: f, b: f + 1.0, f: adder(base, i)))
+        s.opts.push(WithOpt(
+            a: f,
+            n: if i % 3 == 0 then none else i * 7,
+            x: if i % 2 == 0 then f * 0.5 else none,
+            b: f,
+        ))
+        s.enums.push(WithEnum(a: f, load: load(i), b: f))
+        s.strs.push(Box[str](a: f, v: "box {i}", b: f))
+        s.nums.push(Box[float](a: f, v: f * 3.0, b: f))
+        s.lists.push(Box[List[int]](a: f, v: [i, i + 1, i + 2], b: f))
+        s.points.push(Box[V3](a: f, v: V3(x: f, y: f, z: f + 9.0), b: f))
+        s.refs.push(WithRef(a: f, cell: ref Cell(n: i, label: "cell {i}"), b: f))
+        s.mixed[i] = (f, "pair {i}")
+        s.plain[i] = (f, i * 5)
+        s.deep[i] = (i, if i % 2 == 0 then i * 11 else none)
+    s
+
+fn check(s Shapes, n int, seed int) int
+    mut bad := 0
+    for i in 0..n
+        f := i.to_float()
+        if w := s.fns[i]
+            if w.a != f or w.b != f + 1.0 or call(w.f, 3) != seed + i % 4 + i + 3
+                bad += 1
+        else
+            bad += 1
+        if w := s.opts[i]
+            got := w.n else -1
+            half := w.x else -1.0
+            if got != (if i % 3 == 0 then -1 else i * 7)
+                or half != (if i % 2 == 0 then f * 0.5 else -1.0)
+                bad += 1
+            if w.a != f or w.b != f
+                bad += 1
+        else
+            bad += 1
+        if w := s.enums[i]
+            ok := match w.load
+                Num(v) => i % 4 == 0 and v == i
+                Text(t) => i % 4 == 1 and t == "load {i}"
+                Point(p) => i % 4 == 2 and p.x == f and p.z == 2.0
+                Idle => i % 4 == 3
+            if not ok or w.a != f or w.b != f
+                bad += 1
+        else
+            bad += 1
+        if w := s.strs[i]
+            if w.v != "box {i}" or w.a != f or w.b != f
+                bad += 1
+        else
+            bad += 1
+        if w := s.nums[i]
+            if w.v != f * 3.0 or w.a != f or w.b != f
+                bad += 1
+        else
+            bad += 1
+        if w := s.lists[i]
+            if w.v.len() != 3 or w.v[2] != i + 2 or w.b != f
+                bad += 1
+        else
+            bad += 1
+        if w := s.points[i]
+            if w.v.x != f or w.v.z != f + 9.0 or w.b != f
+                bad += 1
+        else
+            bad += 1
+        if w := s.refs[i]
+            if w.cell.n != i or w.cell.label != "cell {i}" or w.b != f
+                bad += 1
+        else
+            bad += 1
+        m := s.mixed.get(i) else (0.0 - 1.0, "")
+        if m.0 != f or m.1 != "pair {i}"
+            bad += 1
+        p := s.plain.get(i) else (0.0 - 1.0, 0)
+        if p.0 != f or p.1 != i * 5
+            bad += 1
+        d := s.deep.get(i) else (-1, none)
+        inner := d.1 else -1
+        if d.0 != i or inner != (if i % 2 == 0 then i * 11 else -1)
+            bad += 1
+    bad
+
+## Garbage of the same shapes and sizes, and lists large enough to start
+## collections.
+fn churn(rounds int, seed int) int
+    mut total := 0
+    for r in 0..rounds
+        junk := make(150, seed + r)
+        fill := [k + r for k in 0..30000]
+        if w := junk.fns[r % 150]
+            total += call(w.f, r) + fill[r]
+    total
+
+fn share(k int, rounds int) int
+    n := 1500
+    seed := k * 100
+    s := make(n, seed)
+    mut bad := 0
+    for r in 0..rounds
+        _ := churn(8, k * 1000 + r)
+        bad += check(s, n, seed)
+    bad
+
+fn main()
+    gc.tune(1, 20)
+    s0 := gc.stats()
+    print("alone bad {share(0, 8)}")
+    task.set_threads(4)
+    bads := [share(k + 1, 6) par for k in 0..6]
+    mut bad := 0
+    for b in bads
+        bad += b
+    print("threads bad {bad}")
+    s1 := gc.stats()
+    print("collected {s1["collections"] - s0["collections"] > 30}")

@@ -49,8 +49,16 @@ fn he_extend(data int, size int, cap int) int
                 return 0
     if kind != KIND_ATOMIC
         tail_extended(data, load64(data - 8).shr(16), n, fresh)
-    # The mark bit stays: a lazy sweep may not have reached this block yet (ADR 1540).
-    store64(data - 8, kind + n * 65536 + load64(data - 8).bit_and(256))
+    # The mark bit stays: a lazy sweep may not have reached this block yet (ADR 1540). A low-pause
+    # mark may run on other threads beside this one, and a marker sets the bit with a swap of its
+    # own (`gc_inc_mark_cas`): a plain store here could take the mark off a block already scanned,
+    # and the sweep would free a list in use (ADR 1541).
+    mut h := load64(data - 8)
+    while true
+        old := atomic_cas(data - 8, h, kind + n * 65536 + h.bit_and(256))
+        if old == h
+            return 1
+        h = old
     1
 
 ## Take pages `first + np` to `first + np2` for the block starting at page

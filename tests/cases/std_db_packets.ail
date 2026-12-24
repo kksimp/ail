@@ -1,0 +1,107 @@
+## std.mysql.2, std.mysql.6, std.mysql.9, std.postgres.4, std.postgres.9: what a client does with the answers of a
+## server that does not finish its messages: kind `Protocol`, and the connection is closed.
+use std.db.mysql
+use std.db.postgres
+use std.net
+
+fn be(n int, width int) bytes
+    mut h := List[u8]()
+    for i in 0..width
+        h.push_u8(n.shr(8 * (width - 1 - i)).bit_and(255))
+    bytes.from_list(h)
+
+fn le(n int, width int) bytes
+    mut h := List[u8]()
+    for i in 0..width
+        h.push_u8(if i < 8 then n.shr(8 * i).bit_and(255) else 0)
+    bytes.from_list(h)
+
+fn pkt(seq int, body bytes) bytes
+    le(body.len(), 3) + le(seq, 1) + body
+
+fn msg(kind str, body bytes) bytes
+    kind.to_bytes() + be(body.len() + 4, 4) + body
+
+## Answers one client: a login, then `reply` to its query.
+fn serve_mysql(l net.Listener, reply bytes) ! net.NetError
+    c := l.accept()?
+    hello := b"\x0a8.0.test\x00"
+        + le(77, 4)
+        + b"abcdefgh\x00"
+        + le(32768, 2)
+        + b"\x2d"
+        + le(2, 2)
+        + le(8, 2)
+        + b"\x15"
+        + le(0, 10)
+        + b"ijklmnopqrst\x00"
+        + b"mysql_native_password\x00"
+    ok := b"\x00\x00\x00" + le(2, 2) + le(0, 2)
+    c.write_bytes(pkt(0, hello))?
+    _ := c.read_bytes(4096)?
+    c.write_bytes(pkt(2, ok))?
+    _ := c.read_bytes(4096)?
+    c.write_bytes(pkt(1, ok))?
+    _ := c.read_bytes(4096)?
+    c.write_bytes(reply)?
+    c.close()
+
+fn serve_postgres(l net.Listener, reply bytes) ! net.NetError
+    c := l.accept()?
+    _ := c.read_bytes(4096)?
+    c.write_bytes(msg("R", be(0, 4)) + msg("Z", b"I"))?
+    _ := c.read_bytes(4096)?
+    c.write_bytes(reply)?
+    c.close()
+
+fn ask_mysql(name str, reply bytes) !
+    l := net.listen("127.0.0.1:0")?
+    port := l.addr().split(":")[1].to_int() else 0
+    t := spawn serve_mysql(l, reply)
+    mut cfg := mysql.config("ann", "")
+    cfg.host = "127.0.0.1"
+    cfg.port = port
+    cfg.tls = mysql.Tls.Disable
+    mut c := mysql.connect_with(cfg)?
+    if rows := c.query("SELECT 1", [])
+        print("mysql {name}: {rows.len()} rows {rows[0].values}")
+    else err
+        print("mysql {name}: {err.kind} {err.message}, open {c.is_open()}")
+    t.wait()?
+
+fn ask_postgres(name str, reply bytes) !
+    l := net.listen("127.0.0.1:0")?
+    port := l.addr().split(":")[1].to_int() else 0
+    t := spawn serve_postgres(l, reply)
+    mut cfg := postgres.config("ann", "")
+    cfg.host = "127.0.0.1"
+    cfg.port = port
+    cfg.tls = postgres.Tls.Disable
+    mut c := postgres.connect_with(cfg)?
+    if rows := c.query("SELECT 1", [])
+        print("postgres {name}: {rows.len()} rows {rows[0].values}")
+    else err
+        print("postgres {name}: {err.kind} {err.message}, open {c.is_open()}")
+    t.wait()?
+
+fn main() !
+    names := b"\x03def\x00\x00\x00\x01n\x00"
+    column := names + b"\x0c\x2d\x00" + le(20, 4) + b"\x03\x00\x00\x00\x00\x00"
+    eof := b"\xfe\x00\x00\x02\x00"
+    ask_mysql(
+        "whole",
+        pkt(1, b"\x01") + pkt(2, column) + pkt(3, eof) + pkt(4, b"\x0242") + pkt(5, eof),
+    )?
+    ask_mysql("column", pkt(1, b"\x01") + pkt(2, names) + pkt(3, eof))?
+    ask_mysql("row", pkt(1, b"\x01") + pkt(2, column) + pkt(3, eof) + pkt(4, b"\x0942"))?
+    ask_mysql("length", pkt(1, b"\x01") + pkt(2, column) + pkt(3, eof) + pkt(4, b"\xfc\x01"))?
+    ask_mysql("ok", pkt(1, b"\x00\x00"))?
+    ask_mysql("empty", pkt(1, b""))?
+    ask_mysql("error", pkt(1, b"\xff\x01"))?
+    cols := be(1, 2) + b"n\x00" + be(0, 6) + be(23, 4) + be(4, 2) + be(0, 4) + be(0, 2)
+    done := msg("C", b"SELECT 1\x00") + msg("Z", b"I")
+    ask_postgres("whole", msg("T", cols) + msg("D", be(1, 2) + be(2, 4) + b"42") + done)?
+    ask_postgres("columns", msg("T", be(2, 2) + cols[2..cols.len()]) + done)?
+    ask_postgres("row", msg("T", cols) + msg("D", be(1, 2) + be(9, 4) + b"42") + done)?
+    ask_postgres("count", msg("T", cols) + msg("D", b"\x00") + done)?
+    ask_postgres("ready", msg("T", cols) + msg("Z", b""))?

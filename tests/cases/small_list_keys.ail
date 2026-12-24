@@ -1,0 +1,81 @@
+## Lists of small numbers as map keys and set elements, alone and inside tuples, structs, enums,
+## optionals and other lists (type.map.2, type.map.4): their slots take 1, 2 or 4 bytes. The expected
+## output is Python's for the same steps.
+struct Pt
+    x i32
+    y i32
+
+struct Mix
+    a u8
+    s str
+    xs List[u8]
+
+enum E
+    A(xs List[u16])
+    B(n i8, xs List[i32])
+
+fn words(n int, m int) List[u32]
+    mut out := List[u32]()
+    for i in 0..n
+        out.push(((i * 7919 + n) % m + 4294967000 * (i % 2)).to_u32())
+    out
+
+fn bytes_of(n int, m int) List[u8]
+    [((i * 31 + n) % m).to_u8() for i in 0..n]
+
+fn main()
+    # Every length from 0 to 40, each added twice from separate lists.
+    mut a := Set[List[u8]]()
+    mut b := Set[List[u32]]()
+    mut new := 0
+    for round in 0..2
+        for n in 0..41
+            for m in [1, 2, 251]
+                if a.add(bytes_of(n, m))
+                    new += 1
+                if b.add(words(n, m))
+                    new += 1
+    print("{a.len()} {b.len()} {new}")
+    mut c := Map[List[i32], int]()
+    for i in 0..60
+        c[[(i % 3 - 1).to_i32(), (0 - i % 2).to_i32()]] += i
+    print(c)
+    mut d := Map[(int, List[i16]), int]()
+    for i in 0..12
+        d[(i % 2, [(i % 3).to_i16()])] += 1
+    print(d)
+    mut e := Set[List[List[u16]]]()
+    one := [1.to_u16()]
+    print("{e.add([one, List[u16]()])} {e.add([one, List[u16]()])} {e.add([List[u16](), one])}")
+    mut f := Set[E]()
+    print("{f.add(E.A(one))} {f.add(E.A([1.to_u16()]))} {f.add(E.B(1.to_i8(), [(-1).to_i32()]))}")
+    print("{f.contains(E.B(1.to_i8(), [(-1).to_i32()]))} {f.contains(E.B(1.to_i8(), [1.to_i32()]))}")
+    mut g := Map[List[Pt], int]()
+    g[[Pt(x: 1.to_i32(), y: 2.to_i32())]] += 1
+    g[[Pt(x: 1.to_i32(), y: 2.to_i32())]] += 1
+    g[[Pt(x: 2.to_i32(), y: 1.to_i32())]] += 1
+    g[List[Pt]()] += 1
+    print(g)
+    m := Mix(a: 1.to_u8(), s: "q", xs: [7.to_u8(), 8.to_u8()])
+    m2 := Mix(a: 1.to_u8(), s: "q", xs: [7.to_u8(), 9.to_u8()])
+    mut h := Set[Mix]()
+    print("{h.add(m)} {h.add(m)} {h.add(m2)} {h.contains(m)}")
+    print({[true, false], [true, false], [true]}.len())
+    print({['a', 'é'], ['a', 'é'], ['b']}.len())
+    # A key changed after it was put in: the table keeps its own.
+    mut k := [1.to_u32(), 2.to_u32()]
+    mut t := Map[List[u32], int]()
+    t[k] = 1
+    k[0] = 9.to_u32()
+    print("{t.contains(k)} {t}")
+    t[k] = 2
+    k.push(3.to_u32())
+    print("{t.contains(k)} {t}")
+    for x in t.keys()
+        mut z := x
+        z[0] = 0.to_u32()
+    print("{t.contains([1.to_u32(), 2.to_u32()])} {t.remove([9.to_u32(), 2.to_u32()])} {t}")
+    # Set algebra and `==` look keys up too.
+    p := {[1.to_u8()], [2.to_u8(), 3.to_u8()]}
+    q := {[2.to_u8(), 3.to_u8()], [4.to_u8()]}
+    print("{p.union(q).len()} {p.intersect(q)} {p.difference(q)} {p == {[2.to_u8(), 3.to_u8()], [1.to_u8()]}}")

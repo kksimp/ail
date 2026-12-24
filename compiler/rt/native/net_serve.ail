@@ -245,6 +245,21 @@ fn serve_bad(st int, status int, msg str) int
     store64(st, str_addr(msg))
     status
 
+## Where the host starts in a target `http://HOST/PATH`, or 0 for another target.
+fn serve_authority(p int, n int) int
+    if n >= 7 and http_ieq(p, 7, "http://")
+        return 7
+    if n >= 8 and http_ieq(p, 8, "https://")
+        return 8
+    0
+
+## Where the host from `i` ends: at the first `/` or `?`, or at `n`.
+fn serve_authority_end(p int, i int, n int) int
+    mut e := i
+    while e < n and load8(p + e) != 47 and load8(p + e) != 63
+        e += 1
+    e
+
 ## The request line and headers in the `end` bytes at `p`, into `req` (method,
 ## path, query, headers) and `st`: word 1 the framing (0 length, 1 chunked),
 ## word 2 the length, word 3 whether `Expect: 100-continue`. 0, or a status
@@ -275,10 +290,21 @@ fn serve_head(p int, end int, req int, st int) int
     else
         return serve_bad(st, 505, "only HTTP/1.0 and HTTP/1.1 are supported")
     method := os_str_from(p, s1)
-    tn := s2 - s1 - 1
-    tp := p + s1 + 1
+    mut tn := s2 - s1 - 1
+    mut tp := p + s1 + 1
+    hb := serve_authority(tp, tn)
+    mut host := ""
+    if hb > 0
+        # The absolute form (RFC 9112 section 3.2.2): the host is the target's, not the header's.
+        he := serve_authority_end(tp, hb, tn)
+        if he == hb or serve_index(tp, hb, he, 64) >= 0
+            return serve_bad(st, 400, "the request target has no host, or a user name")
+        host = os_str_from(tp + hb, he - hb)
+        tp += he
+        tn -= he
     star := tn == 1 and load8(tp) == 42 and method == "OPTIONS"
-    if tn == 0 or (load8(tp) != 47 and not star)
+    if (tn == 0 and host == "")
+        or (tn > 0 and load8(tp) != 47 and not star and (host == "" or load8(tp) != 63))
         return serve_bad(st, 400, "the request target must be an absolute path")
     for i in 0..tn
         c := load8(tp + i)
@@ -290,6 +316,8 @@ fn serve_head(p int, end int, req int, st int) int
     if q >= 0
         path = os_str_from(tp, q)
         serve_query(tp + q + 1, tn - q - 1, query)
+    if path == ""
+        path = "/"
     headers := map_new(1, 0, 0)
     mut at := line_end + 2
     while line_end < end and at <= end
@@ -324,9 +352,10 @@ fn serve_head(p int, end int, req int, st int) int
         if old == 0
             map_set(headers, str_addr(name), str_addr(value))
         else
+            # Cookies are pieces split at `;`, and a value may hold a comma (std.net.10).
             map_set(headers, str_addr(name), str_addr(str_cat3(
                 str_at(load64(old + 16)),
-                ", ",
+                if name == "cookie" then "; " else ", ",
                 value,
             )))
         at = e + 2
@@ -334,6 +363,8 @@ fn serve_head(p int, end int, req int, st int) int
             break
     if http11 and map_find(headers, str_addr("host")) == 0
         return serve_bad(st, 400, "an HTTP/1.1 request needs a Host header")
+    if host != ""
+        map_set(headers, str_addr("host"), str_addr(host))
     te := map_find(headers, str_addr("transfer-encoding"))
     cl := map_find(headers, str_addr("content-length"))
     mut chunked := false

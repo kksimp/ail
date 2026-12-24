@@ -179,6 +179,20 @@ fn read_attr(am protobuf.Message) Attr ! OnnxError
         8 => Attr.Strs(am.strs(9) else return fail(NotOnnx, "bad string list"))
         _ => Attr.Other(kind)
 
+# The product of `dims`, `none` when one is negative or it passes the largest `int`.
+fn product(dims List[int]) int?
+    mut n := 1
+    for d in dims
+        if d < 0
+            return none
+    if dims.contains(0)
+        return 0
+    for d in dims
+        if n > 9223372036854775807 / d
+            return none
+        n *= d
+    n
+
 # TensorProto: dims 1, data_type 2, float_data 4, int32_data 5, int64_data 7,
 # name 8, raw_data 9, double_data 10, uint64_data 11, data_location 14.
 fn read_tensor(tm protobuf.Message) OnnxTensor ! OnnxError
@@ -188,9 +202,8 @@ fn read_tensor(tm protobuf.Message) OnnxTensor ! OnnxError
     dims := tm.ints(1) else return fail(NotOnnx, "tensor {name}: bad dims")
     dtype := tm.get_int(2) else 0
     w := elem_size(dtype)
-    mut n := 1
-    for d in dims
-        n *= d
+    n := product(dims) else
+        return fail(BadTensor, "tensor {name}: bad dims {dims}")
     mut raw := tm.get_bytes(9) else bytes.from_list(List[u8]())
     if not tm.has(9)
         mut out := List[u8]()
@@ -206,12 +219,13 @@ fn read_tensor(tm protobuf.Message) OnnxTensor ! OnnxError
         elif dtype == 12 or dtype == 13
             for x in tm.ints(11) else []
                 if dtype == 12
-                    out.push_u32_le(x)
+                    out.push_u32_le(x & 0xffffffff)
                 else
-                    out.push_u64_le(x.to_u64())
+                    # A u64 above the largest `int` arrives as its bit pattern.
+                    out.push_i64_le(x)
         elif w == 4
             for x in tm.ints(5) else []
-                out.push_i32_le(x)
+                out.push_u32_le(x & 0xffffffff)
         elif w == 2
             for x in tm.ints(5) else []
                 out.push_u16_le(x & 0xffff)
@@ -219,12 +233,16 @@ fn read_tensor(tm protobuf.Message) OnnxTensor ! OnnxError
             for x in tm.ints(5) else []
                 out.push((x & 0xff).to_u8())
         raw = bytes.from_list(out)
-    if w > 0 and raw.len() != w * n
+    # Divided, since `w * n` could pass the largest `int`.
+    if w > 0 and (raw.len() % w != 0 or raw.len() / w != n)
         return fail(BadTensor, "tensor {name}: {raw.len()} bytes for {n} elements of type {dtype}")
     OnnxTensor(name: name, dims: dims, dtype: dtype, raw: raw)
 
 ## The number of elements: the product of the dims, 1 for a scalar (std.onnx.3).
 pub fn OnnxTensor.count(self) int
+    # The other dims' product may pass the largest `int`.
+    if self.dims.contains(0)
+        return 0
     mut n := 1
     for d in self.dims
         n *= d
@@ -240,6 +258,11 @@ pub fn OnnxTensor.floats(self) List[float] ! OnnxError
         10 => r.f16s_le(0, n)
         16 => r.bf16s_le(0, n)
         11 => r.f64s_le(0, n)
+        # above the largest `int` too; one rounding, in the sum
+        13 => [
+            r.u32_le(8 * i + 4).to_float() * 4294967296.0 + r.u32_le(8 * i).to_float()
+            for i in 0..n
+        ]
         _ => [x.to_float() for x in self.ints()?]
 
 ## The elements of an integer or bool tensor as `int` (std.onnx.6).
