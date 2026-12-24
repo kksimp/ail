@@ -1,0 +1,29 @@
+## std.net.web.11, std.net.20: values a peer chooses don't trap. A content type whose lowercase
+## form is longer than itself gives its boundary, and a huge `Max-Age` is a long life.
+use std.net.http
+use std.net.jar
+use std.net.web
+
+fn parse(ct str) str
+    req := http.Req(
+        method: "POST",
+        path: "/",
+        query: {},
+        headers: {"content-type": ct},
+        body: "",
+        peer: "",
+        data: "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--B--\r\n".to_bytes(),
+        server: -1,
+        params: {},
+    )
+    f := web.multipart(req, web.upload_limits()) else err
+        return "{err.kind}"
+    "ok {f.fields.len()}"
+
+fn main() !
+    print(parse("multipart/form-data; x={"İ".repeat(40)}; boundary=B"))
+    print(parse("multipart/form-data; Boundary=\"B\""))
+    print(parse("multipart/form-data; x={"y".repeat(2000)}; boundary=B"))
+    mut j := jar.new()
+    print(j.set_cookie("http://a.example/", "a=1; Max-Age=9223372036854775807"))
+    print(j.header("http://a.example/"))

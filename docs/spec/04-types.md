@@ -48,7 +48,7 @@ c := 0.0 / 0.0          # nan; c == c is false
 **type.num.7** — The text form of a `float` (`ToStr`, interpolation, and
 inside other values) is Python's `repr`. The digits are the shortest decimal
 that reads back as the same value; if several are equally short, the one
-closest to the exact value. Write the value as d.ddd × 10^e. If
+closest to the exact value, and of two equally close the one with the even last digit. Write the value as d.ddd × 10^e. If
 `-4 <= e < 16`, use fixed notation with at least one digit after the `.`.
 Otherwise use `d[.ddd]e±XX`: the sign is always written, the exponent has at
 least two digits, and the mantissa has no `.0`. The special forms are `inf`,
@@ -718,6 +718,9 @@ assigning one, calling a `mut` method on it, passing it `mut` or moving it is
 an error. A value of a `unique` type can't be copied in (`own.uniq.1`). To
 share state the literal can change, capture a `ref` cell (`own.ref.1`): the
 copy is the same cell. *(ADR 1067)*
+
+Note: where no program can tell, there is no copy: a literal passed to a function that only calls it reads
+the locals in place, when the call has no `mut` or moved argument or receiver and no later argument makes a call.
 
 ```ail rules=type.fn.5
 struct Counter
@@ -1886,7 +1889,7 @@ fn main()
 the raw three planes of `type.bytes.51`) and the lanes of `block_i8_lanes` run in assembled kernels (several tokens): x86-64
 (with AVX-VNNI, or without it in AVX2 forms of the same kernels, kksimp/ail#2370), and ARM64 with the dot product instructions
 (`sdot`); it is `false` elsewhere, and where the environment variable `AIL_ROWS4` is `0` (for timing the two paths against each
-other). `AIL_VNNI=0` makes an x86-64 CPU with AVX-VNNI run the AVX2 forms, for tests and timing, and `AIL_ZMM=0` keeps a CPU with AVX-512 on the 256-bit kernels. On AMD x86-64 CPUs the one-token Q4_K and
+other). `AIL_VNNI=0` makes an x86-64 CPU with AVX-VNNI run the AVX2 forms, for tests and timing, `AIL_ZMM=0` keeps a CPU with AVX-512 on the 256-bit kernels, and `AIL_AMX=0` one with Intel AMX on the 512-bit ones. On AMD x86-64 CPUs the one-token Q4_K and
 Q6_K kernels prefetch weights non-temporally (`prefetchnta`; elsewhere `prefetcht0`); `AIL_PF_NTA=0` or `1` sets it, for timing. It says only which kernels run: every result of
 `type.bytes.32` and `type.bytes.51` has the same bits either way, and a program that ignores it gets the same floats. Where it is
 `false`, `block_i8_lanes` runs in AIL and is much slower than the same tokens as separate one-token calls (about 100 times on

@@ -1,0 +1,79 @@
+## Whether a view's overlay is in step with its 3D frame (std.gfx3d.51). Each
+## frame has a new grey as its background, and a square of the same grey is
+## drawn over it by the canvas's ops: in a picture of the window the square
+## cannot be told from the background when the two are of one frame.
+## `AIL_OVERLAY_FIRST=1` asks for that; without it the square is the frame
+## before's on the window route. With a picture's path as its argument, the
+## program says how far apart the two greys are in it.
+
+use std.app
+use std.env
+use std.fs
+use std.gfx3d
+use std.gfx3d.render
+use std.gfx3d.viewport
+use std.image.png
+use std.io
+
+struct Greys
+    view viewport.Viewport
+    renderer render.Renderer
+    n int
+    first bool
+
+fn Greys.scene(self) gfx3d.Scene
+    grey := self.n * 8 % 256
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    gfx3d.scene(cam, [], grey * 65536 + grey * 256 + grey)
+
+impl app.App for Greys
+    fn update(mut self, ev app.Event)
+        if _ := self.view.tick(ev)
+            self.n += 1
+            self.view.show(mut self.renderer, self.scene())
+        elif self.view.overlay_ready()
+            self.view.show(mut self.renderer, self.scene())
+
+    fn view(self) app.Node
+        grey := self.n * 8 % 256
+        self.view.node([app.Op.Fill(
+            x: 100.0,
+            y: 100.0,
+            w: 200.0,
+            h: 200.0,
+            color: grey * 65536 + grey * 256 + grey,
+        )])
+
+    fn title(self) str
+        "AIL overlay"
+
+    fn lines(mut self) List[str]
+        self.view.lines()
+
+fn judge(path str) !
+    shot := png.decode(fs.read_bytes(path)?)?
+    # The widest step of red along a row through the square's place: 0 when the
+    # square and the background are one grey.
+    mut most := 0
+    mut some_ := false
+    for y in [150, 200, 250]
+        for x in 60..360
+            a := (shot.pixel(x, y) >> 24) & 255
+            b := (shot.pixel(x + 1, y) >> 24) & 255
+            if a > 0
+                some_ = true
+            step := (a - b).abs()
+            # 248 is the grey going round from 248 to 0.
+            if step > most and step != 248
+                most = step
+    print("overlay: the square is {most} away from its frame's grey, a frame showed {some_}")
+
+fn main() !
+    if env.args().len() > 0
+        judge(env.args()[0])?
+        return
+    mut view := viewport.new("v", 400, 400)
+    view.overlay_first = (env.get("AIL_OVERLAY_FIRST") else "") == "1"
+    mut world := Greys(view: view, renderer: render.open(), n: 0, first: view.overlay_first)
+    io.eprint("overlay first: {world.first}, backend {world.renderer.backend()}")
+    app.run(mut world)?

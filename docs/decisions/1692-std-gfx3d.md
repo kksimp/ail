@@ -35,6 +35,18 @@ AIL had GPU compute and 2D drawing, but no meshes, camera, depth buffer, lightin
 5. A soft shadow map: one 2048 map fitted to the scene each frame, 3 by 3 samples, the same formula in the CPU, SPIR-V and MSL versions. In Vulkan the map is copied into a storage buffer, so the shaders need no sampler. Model files: OBJ and binary glTF read in AIL into one mesh per material (std.gfx3d.15, .16). Textures (std.gfx3d.17, .18) are sampled trilinearly from mipmaps the library makes itself, so every renderer reads the same levels; texture alpha is used by cut-outs only (std.gfx3d.25, #3005): an alpha test in every renderer and in the shadow map. Point lights (up to 32, no shadows) and a Blinn highlight per instance (std.gfx3d.21, .22) need the pixel's place in the world, so those scenes use a third shader variant; scenes without either keep the cheaper ones. Normal and roughness maps (std.gfx3d.23, .24, #3011) read the same `uvs`; the frame each triangle's uvs make comes from screen derivatives in the shaders and from the corners in the CPU rasteriser, the same result, so meshes carry no tangents. Scenes with maps use the lamp shader variant. Then metalness and a sky for ambient light.
 6. 3D inside `std.gfx` games; user shaders.
 
+## Amendment, 2026-12-23: a frame under way is the default in a macOS window (kksimp/ail#3056, #3057)
+
+Measured on an M2 (8 GB) at 1920 by 1080, a world of 20,576 items with every lighting effect on, in a window: waiting
+for each frame 33 frames a second (middle 33.33 ms; the program's 9.5 ms and the GPU's 9.0 ms miss one refresh
+together), with a frame under way 60 (middle 16.68 ms, 99th in 100 24.90). The small demo with 10 ms of program work a
+frame: 32 to 56. The cost is one refresh, 16.7 ms at 60 Hz, between a `show` and its picture for a program light enough
+to have fitted anyway; `Viewport.set_ahead(false)` or `AIL_3D_FRAMES=wait` gives that back.
+
+- **Off by default, on by a call**: rejected, a program near the limit halves its frame rate without knowing why, which
+  costs more than one refresh of delay.
+- **Choosing by the last frames' times**: rejected for now, the delay would change while the program runs.
+
 ## Rejected alternatives
 
 - **Render in the host** (Swift, C#, C). Three renderers outside AIL, and every scene change crosses a JSON pipe.

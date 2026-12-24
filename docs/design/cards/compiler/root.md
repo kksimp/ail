@@ -8,15 +8,15 @@ fn main() ! [clock env fail fs io net proc random]
 STANDALONE_HELP := ...
 fn standalone_root() str [env fs io]
 fn standalone(List[str]) [env fs io proc]
-fn lanes_command(List[str]) int [clock env fs io proc]
-fn prove_lanes_command(List[str]) int [clock env fs io proc]
+fn lanes_command(List[str]) int [clock env fs io proc random]
+fn prove_lanes_command(List[str]) int [clock env fs io proc random]
 PERF_USAGE := "usage: ail perf FILE [ARGS...] | ail perf --explain FN FILE"
 struct PerfLine
     path str
     line int
     kind str
     text str
-fn perf_command(List[str]) int [clock env fs io proc]
+fn perf_command(List[str]) int [clock env fs io proc random]
 fn perf_par(check.ParRow) str
 BUILD_USAGE := ...
 fn positive(str) bool
@@ -28,8 +28,8 @@ fn compile_to(str, str, str, str, str, bool, str) [clock env fs io proc random]
 fn cache_store(str, str, str, str, str, bool, str) [clock env fs io proc random]
 fn cached_copy(str, str, str) bool [fs io]
 fn compile_fresh(str, str, str, str, str, bool, str) [clock env fs io proc random]
-fn lower_fresh(str, str, str, bool, str, str) mir.Module [clock env fs io proc]
-fn lower_given(str, str, str, str, str) !mir.Module [clock env fail fs io proc]
+fn lower_fresh(str, str, str, bool, str, str) mir.Module [clock env fs io proc random]
+fn lower_given(str, str, str, str, str) !mir.Module [clock env fail fs io proc random]
     fails with fs.IoError
 fn build_hex(str, ast.Program?, str, str) !str [clock env fail fs io proc random]
     fails with fs.IoError
@@ -55,14 +55,14 @@ fn executable_hex(mut mir.Module, str, str) str [clock env io mutates]
 fn executable_bytes(mut mir.Module, str, str) bytes [clock env io mutates]
 fn executable_list(mut mir.Module, str, str) List[u8] [clock env io mutates]
 fn runtime_syntax(str, str) [io]
-fn lower_file(str, ast.Program?, str) !mir.Module [clock env fail fs io proc]
+fn lower_file(str, ast.Program?, str) !mir.Module [clock env fail fs io proc random]
     fails with fs.IoError
-fn lower_file_with(str, ast.Program?, str, str) !mir.Module [clock env fail fs io proc]
+fn lower_file_with(str, ast.Program?, str, str) !mir.Module [clock env fail fs io proc random]
     fails with fs.IoError
-fn lower_file_mode(str, ast.Program?, str, str, str) !mir.Module [clock env fail fs io proc]
+fn lower_file_mode(str, ast.Program?, str, str, str) !mir.Module [clock env fail fs io proc random]
     fails with fs.IoError
 fn finish_lowering(mut mir.Module, bool) [clock env io mutates]
-fn lower_file_sources(str, ast.Program?, str, str, str) !mir.Module [clock env fail fs io proc]
+fn lower_file_sources(str, ast.Program?, str, str, str) !mir.Module [clock env fail fs io proc random]
     fails with fs.IoError
 PROOF_MAX_BYTES := 1500000
 fn par_keys(str, str, int) Set[str] [clock env fs io proc]
@@ -71,13 +71,13 @@ fn proven_loop_keys(str, str) Set[str] [clock env fs io proc]
 fn mentions_prelude(List[mir.Source]) bool
 fn std_file(str, str) str
 fn derive_builtin(List[mir.Source]) List[mir.Source] [io]
-fn derive_user(List[mir.Source], ast.Program?, str) List[mir.Source] [clock env fs io proc]
-fn run_generators(List[mir.Source], List[derive.Job], ast.Program?, bool) List[str] [clock env fs io proc]
+fn derive_user(List[mir.Source], ast.Program?, str) List[mir.Source] [clock env fs io proc random]
+fn run_generators(List[mir.Source], List[derive.Job], ast.Program?, bool) List[str] [clock env fs io proc random]
 fn documented(List[mir.Source]) List[ast.Program]
 fn derive_failure(str) str
 fn remove_quietly(str) [fs io]
 fn user_main_renamed(mir.Source) mir.Source
-fn user_derive_texts(load.Loaded, str) Map[str, str] [clock env fs io proc]
+fn user_derive_texts(load.Loaded, str) Map[str, str] [clock env fs io proc random]
 fn derived_source(str, str, List[str]) mir.Source [io]
 fn uses_regex(ast.Program) bool
 fn uses_ui(ast.Program) bool
@@ -110,16 +110,16 @@ fn dep_stamp(str) str? [fs io]
 fn cache_key(str, str, str, str, bool, str) str? [env fs io]
 fn own_build() str [env fs io]
 fn cache_touch(str) bool [clock fs io]
-fn cache_trim(str) [fs io]
+fn cache_trim(str, str) [clock fs io]
 fn cli_prepare(str) str [clock env fs io proc random]
 fn cli_prepare_with(str, str, str, bool) str [clock env fs io proc random]
 fn cli_prepare_cmd(List[str]) [clock env fs io proc random]
 fn cli_run(List[str]) [clock env fs io proc random]
 fn chop(str) str
 fn load_dump(List[str]) [clock env fs io proc]
-fn check_cmd(List[str]) [clock env fs io proc]
+fn check_cmd(List[str]) [clock env fs io proc random]
 fn api_syntax(List[str]) [clock env fs io proc]
 fn api_cmd(List[str]) [clock env fs io proc random]
 ```
 
-trimmed to fit 2000 tokens (~1864); dropped: private items, doc comments, parameter names
+trimmed to fit 2000 tokens (~1893); dropped: private items, doc comments, parameter names

@@ -175,19 +175,81 @@ fn ptr_at(a int) *u8
     unsafe
         mem.null().offset(a)
 
-fn sel(name str) int
+## Where the numbers of message and class names are kept for the life of the
+## program (kksimp/ail#3314): the address of `OBJC_SLOTS` words, each 0 or the address of a
+## block of four words, a name's hash, its number, its length and its C string.
+## Looking a name up takes no memory once it is known: a frame sends thousands
+## of messages, and a `mem` block for each name's C string is a mapping of its
+## own, which made 20 of a frame's 33 ms on an M2.
+OBJC_SLOTS := 2048
+OBJC_NAMES := Atomic(0)
+
+## The table's address; the first caller makes it.
+fn objc_table() int
+    at := OBJC_NAMES.load()
+    if at != 0
+        return at
+    unsafe
+        made := mem.alloc(OBJC_SLOTS, 0)
+        if OBJC_NAMES.cas(0, addr_of(mem.cast(made, 0.to_u8())))
+            return OBJC_NAMES.load()
+        mem.free(made)
+    OBJC_NAMES.load()
+
+## The word at address `a`.
+fn objc_word(a int) int
+    unsafe
+        mem.cast(mem.null().offset(a), 0).read()
+
+## The number the system gives `name`: a class when `class`, else a message.
+## Asked once for each name; two threads that meet at a new name both ask and
+## keep the same answer.
+fn objc_named(name str, class bool) int
+    held := name.to_bytes()
+    n := held.len()
+    mut h := if class then 7 else 5
+    for i in 0..n
+        h = ((h * 33) ^ held[i].to_int()) & 4503599627370495
+    names := objc_table()
+    mut at := h & (OBJC_SLOTS - 1)
+    for _ in 0..OBJC_SLOTS
+        entry := objc_word(names + 8 * at)
+        if entry == 0
+            break
+        if objc_word(entry) == h and objc_word(entry + 16) == n
+            text := objc_word(entry + 24)
+            mut same := true
+            unsafe
+                for i in 0..n
+                    if mem.null().offset(text + i).read() != held[i]
+                        same = false
+                        break
+            if same
+                return objc_word(entry + 8)
+        at = (at + 1) & (OBJC_SLOTS - 1)
     unsafe
         c := mem.cstr(name)
-        s := sel_registerName(c)
-        mem.free(c)
-        s
+        found := if class then objc_getClass(c) else sel_registerName(c)
+        if objc_word(names + 8 * at) != 0
+            # The table is full: nothing is kept.
+            mem.free(c)
+            return found
+        entry := mem.alloc(4, 0)
+        entry.write(h)
+        entry.offset(1).write(found)
+        entry.offset(2).write(n)
+        entry.offset(3).write(addr_of(c))
+        # The entry's words are written before its address: an ARM64 processor
+        # may otherwise show another thread the address first.
+        OBJC_NAMES.cas(names, names)
+        mem.cast(mem.null().offset(names + 8 * at), 0).write(addr_of(mem.cast(entry, 0.to_u8())))
+        found
+
+fn sel(name str) int
+    objc_named(name, false)
 
 fn class_of(name str) int
-    unsafe
-        c := mem.cstr(name)
-        k := objc_getClass(c)
-        mem.free(c)
-        k
+    objc_named(name, true)
 
 fn msg0(o int, name str) int
     s := sel(name)

@@ -1,0 +1,34 @@
+## Intel AMX's tile instructions (tmm0 to tmm7), for the kernels that run where `amx_on`
+## says so (compiler/x64/kernels_rq8kt.ail). A tile's memory is its first row's address and a register with the bytes
+## between rows: `m` must have an index register. Checked against objdump by tests/native/asm/x64_amx_encoder.ail.
+
+## The VEX form of map 0F38 every tile instruction has: `pp` 0 none, 1 66, 2 F3, 3 F2.
+fn Asm.tile_rr(mut self, pp int, op int, reg int, rm int, v int)
+    self.vex_prefix_l(pp, 2, 0, reg, 0, rm, v, 0)
+    self.byte(op)
+    self.modrm_reg(reg, rm)
+
+fn Asm.tile_rm(mut self, pp int, op int, reg int, m Mem)
+    self.vex_prefix_l(pp, 2, 0, reg, index_of(m), base_of(m), 0, 0)
+    self.byte(op)
+    self.modrm_mem(reg, m, 0)
+
+## `ldtilecfg [m]`: the tiles' shapes from 64 bytes.
+pub fn Asm.ldtilecfg(mut self, m Mem)
+    self.tile_rm(0, 73, 0, m)
+
+pub fn Asm.tilerelease(mut self)
+    self.tile_rr(0, 73, 0, 0, 0)
+
+pub fn Asm.tilezero(mut self, t int)
+    self.tile_rr(3, 73, t, 0, 0)
+
+pub fn Asm.tileloadd(mut self, t int, m Mem)
+    self.tile_rm(3, 75, t, m)
+
+pub fn Asm.tilestored(mut self, m Mem, t int)
+    self.tile_rm(2, 75, t, m)
+
+## `tdpbssd dst, a, b`: `dst[r][c]` plus the products of the signed bytes of `a`'s row `r` and `b`'s column of doublewords `c`.
+pub fn Asm.tdpbssd(mut self, dst int, a int, b int)
+    self.tile_rr(3, 94, dst, a, b)

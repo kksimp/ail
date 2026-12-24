@@ -31,6 +31,9 @@ pub struct Viewport
     ## Frame pixels for each point, and whether what is on screen was made for
     ## another size.
     pub scale float
+    ## How many times fewer pixels each way the scene is drawn with than the
+    ## view has (std.gfx3d.65).
+    pub upscale float
     stale bool
     resized bool
     ## The GPU surfaces (the main path), empty where frames are copied.
@@ -56,6 +59,24 @@ pub struct Viewport
     attached bool
     overlay_gen str
     overlay_due int
+    ## With it, a frame waits for the host to draw the ops that came with it,
+    ## so that what is drawn over a frame is that frame's and not the one
+    ## before's (std.gfx3d.54): `show` asks, and the program calls `show` again
+    ## when `overlay_ready()`.
+    pub overlay_first bool = false
+    ## Whether the host has answered the frame's question, and the number that
+    ## tells the host which ops are the frame's: `node` adds it as a clear
+    ## `Shade` of no size.
+    answered bool = false
+    stamp int = 0
+    ## On macOS, unless `AIL_3D_FRAMES=wait` or `set_ahead(false)`, a frame is
+    ## shown one answer of the host later, so that the GPU draws it while the program is free
+    ## (std.gfx3d.64): the surface of the frame under way and its command
+    ## buffer, and the surface the host shows.
+    ahead bool = false
+    flying str = ""
+    flight int = 0
+    on_screen str = ""
     ## How many frames went to the window from the GPU, and how many were copied.
     pub shared_frames int
     pub copied_frames int
@@ -70,6 +91,7 @@ pub fn new(id str, w int, h int) Viewport
         w: w,
         h: h,
         scale: 1.0,
+        upscale: 1.0,
         stale: false,
         resized: false,
         targets: [],
@@ -91,6 +113,7 @@ pub fn new(id str, w int, h int) Viewport
         shared_frames: 0,
         copied_frames: 0,
         failed: "",
+        ahead: (env.get("AIL_3D_FRAMES") else "") != "wait",
     )
 
 ## Makes the view `w` by `h` points from the next `show`, which lets go of the
@@ -117,13 +140,32 @@ pub fn Viewport.set_scale(mut self, scale float)
 pub fn Viewport.pixel_size(self)(int, int)
     ((self.w.to_float() * self.scale).round().to_int().max(1), (self.h.to_float() * self.scale).round().to_int().max(1))
 
+## Draws the scene with `factor` times fewer pixels each way from the next
+## `show`, enlarged to the view's size (std.gfx3d.65): 1.5 draws four ninths of
+## the pixels. The canvas's ops stay as sharp as the window.
+pub fn Viewport.set_upscale(mut self, factor float)
+    assert(factor >= 1.0 and factor <= 4.0, "std.gfx3d.65: an upscale factor is from 1 to 4")
+    if factor == self.upscale
+        return
+    self.upscale = factor
+    self.stale = true
+
+## The size in pixels the scene is drawn at: `pixel_size()` over the upscale
+## factor (std.gfx3d.65).
+pub fn Viewport.drawn_size(self)(int, int)
+    pw, ph := self.pixel_size()
+    if self.upscale == 1.0
+        return (pw, ph)
+    ((pw.to_float() / self.upscale).round().to_int().max(1), (ph.to_float() / self.upscale).round().to_int().max(1))
+
 ## A `surface` or `gpuwin` line with what a view adds to it: the scale, and that
 ## the host is to leave the window's size (and, after a resize, the focus) alone.
-fn Viewport.sized_line(self, line str) str
+fn Viewport.sized_line(self, line str, enlarged float = 1.0) str
     mut extra := ""
-    if self.scale != 1.0
-        extra = ",\"scale\":{self.scale}"
-    if self.scale != 1.0 or self.resized
+    scale := self.scale / enlarged
+    if scale != 1.0
+        extra = ",\"scale\":{scale}"
+    if scale != 1.0 or self.resized
         extra = "{extra},\"fit\":false"
     if self.resized
         extra = "{extra},\"focus\":false"
@@ -135,6 +177,11 @@ fn Viewport.sized_line(self, line str) str
 ## Lets go of everything on screen and behind it, and tells the host to take away
 ## what it shows under the canvas.
 fn Viewport.release(mut self, mut renderer render.Renderer)
+    # A frame under way finishes before its surface goes.
+    metal.landed(self.flight)
+    self.flight = 0
+    self.flying = ""
+    self.on_screen = ""
     mut ids := List[str]()
     for t in self.targets
         ids.push("{t.id}")
@@ -167,9 +214,21 @@ fn Viewport.release(mut self, mut renderer render.Renderer)
 pub fn Viewport.close(mut self, mut renderer render.Renderer)
     self.release(mut renderer)
 
+## Whether the frame that waited for its ops can be shown now: call `show`
+## again with the same scene (std.gfx3d.54). Always false without
+## `overlay_first`.
+pub fn Viewport.overlay_ready(self) bool
+    self.answered and not self.waiting
+
 ## The canvas to put in the app's tree, with `ops` drawn over the 3D picture.
 pub fn Viewport.node(self, ops List[app.Op]) app.Node
-    app.canvas(self.id, self.w.to_float(), self.h.to_float(), ops)
+    if not self.overlay_first
+        return app.canvas(self.id, self.w.to_float(), self.h.to_float(), ops)
+    # The frame's number rides with its ops, as the view and the lines reach
+    # the host apart (std.gfx3d.54).
+    mut marked := ops
+    marked.push(app.Op.Shade(x: 0.0, y: 0.0, w: 0.0, h: 0.0, color: self.stamp, alpha: 0.0))
+    app.canvas(self.id, self.w.to_float(), self.h.to_float(), marked)
 
 ## The seconds since the last frame when `ev` asks this view for its next one
 ## (0 for the first, at most 0.1); `none` for every other event.
@@ -185,6 +244,16 @@ pub fn Viewport.tick(mut self, ev app.Event) float?
         self.waiting = false
         return 0.0
     words := ev.text.split(" ")
+    if self.shown == "asked"
+        # The host has drawn the ops of the frame that waits (std.gfx3d.54).
+        if words.len() != 3 or words[0] != "o"
+            return none
+        if words[1] != self.overlay_gen
+            self.overlay_gen = words[1]
+            self.overlay_due = words[2].to_int() else -1
+        self.answered = true
+        self.waiting = false
+        return none
     if self.shown == "window"
         # The window the host made: its kind and number, the overlay buffer it
         # filled, and the display's name.
@@ -212,6 +281,13 @@ pub fn Viewport.tick(mut self, ev app.Event) float?
             host.drop_file(s)
             self.unlinked = true
     self.waiting = false
+    if self.flying != ""
+        # The frame given to the GPU at the last `show` (std.gfx3d.64): it has
+        # had the host's answer's time to be drawn, and is shown now.
+        metal.landed(self.flight)
+        self.flight = 0
+        self.name_surface(self.flying)
+        self.flying = ""
     if ev.dx > 0.1 then 0.1 else ev.dx
 
 ## Whether frames go from the GPU to the window with no copy. `AIL_3D_PRESENT=copy`
@@ -236,6 +312,10 @@ fn offer(renderer render.Renderer, name str, t metal.Shared) str
 fn Viewport.copy_from_now(mut self, why str)
     self.failed = why
     io.eprint("std.gfx3d.9: copying each frame from now on: {why}")
+    metal.landed(self.flight)
+    self.flight = 0
+    self.flying = ""
+    self.on_screen = ""
     self.targets = []
     self.copies = true
 
@@ -266,6 +346,15 @@ fn Viewport.show_window(mut self, mut renderer render.Renderer, scene gfx3d.Scen
             return
         self.attached = true
         self.overlay_due = words[2].to_int() else -1
+    if self.overlay_first and not self.answered
+        # The host draws the ops that carry this frame's number and answers
+        # at once.
+        self.stamp = (self.stamp + 1) % 16000000
+        self.out.push("\{\"v\":1,\"t\":\"gpuask\",\"id\":{Json.Str(self.id).to_text()},\"stamp\":{self.stamp}}")
+        self.shown = "asked"
+        self.waiting = true
+        return
+    self.answered = false
     if self.overlay_due >= 0
         unsafe
             renderer.set_overlay(s.base.offset(self.overlay_due * s.stride * s.h))
@@ -292,6 +381,14 @@ fn direct_window() bool
         return (env.get("AIL_3D_PRESENT") else "") == "direct"
     shares()
 
+## Whether, on macOS, a frame is given to the GPU by one `show` and shown at
+## the host's next answer (std.gfx3d.64): on unless `AIL_3D_FRAMES=wait`. Off,
+## each `show` waits for its frame, which is shown one refresh sooner when the
+## program's work and the GPU's fit one refresh together, and at half the rate
+## when they do not.
+pub fn Viewport.set_ahead(mut self, on bool)
+    self.ahead = on
+
 ## Renders `scene` and presents it.
 pub fn Viewport.show(mut self, mut renderer render.Renderer, scene gfx3d.Scene)
     if not self.started
@@ -302,13 +399,19 @@ pub fn Viewport.show(mut self, mut renderer render.Renderer, scene gfx3d.Scene)
             return
         self.release(mut renderer)
     pw, ph := self.pixel_size()
+    # The scene's own size (std.gfx3d.65). A window of the program's own is
+    # drawn at full size: nothing enlarges its frames.
+    dw, dh := self.drawn_size()
     # Linux and Windows: the GPU presents to a window the host makes inside the canvas.
     if renderer.can_present() and not self.copies and direct_window()
         self.show_window(mut renderer, scene)
         return
     if self.targets.len() == 0 and self.surface == none and not self.copies and shares()
+        # A renderer that enlarges draws into surfaces of the view's size;
+        # otherwise the host stretches the small ones over the canvas.
+        fw, fh := if renderer.can_upscale() then (pw, ph) else (dw, dh)
         for _ in 0..SURFACES
-            made := renderer.shared(pw, ph) else break
+            made := renderer.shared(fw, fh) else break
             self.targets.push(made)
     if self.targets.len() > 0
         # The host starts receiving under our name, and answers "port".
@@ -327,21 +430,36 @@ pub fn Viewport.show(mut self, mut renderer render.Renderer, scene gfx3d.Scene)
                     return
             self.offered = true
         target := self.targets[self.next]
-        renderer.render_shared(scene, pw, ph, target) else err
+        # Once a surface is on screen, a frame can be under way while the
+        # program goes on (std.gfx3d.64): the host's next answer shows it.
+        early := self.ahead and self.on_screen != "" and self.targets.len() >= 3
+        # A frame still under way from a `show` with no answer since is not
+        # shown; the renderer waits for it before it draws.
+        metal.landed(self.flight)
+        self.flight = 0
+        self.flying = ""
+        renderer.render_shared(scene, dw, dh, target, ahead: early) else err
             self.failed = err.why
             return
-        self.out.push("\{\"v\":1,\"t\":\"gpu\",\"id\":{Json.Str(self.id).to_text()},\"surface\":{target.id}}")
-        self.shown = "{target.id}"
         self.shared_frames += 1
         self.next = (self.next + 1) % self.targets.len()
-        self.waiting = true
+        if early
+            self.flight = renderer.under_way()
+            metal.keep_flight(self.flight)
+            self.flying = "{target.id}"
+            # With no answer on its way, the surface on screen is named again
+            # for one.
+            if not self.waiting
+                self.name_surface(self.on_screen)
+            return
+        self.name_surface("{target.id}")
         return
     if self.surface == none
-        made := host.make_surface(pw, ph) else err
+        made := host.make_surface(dw, dh) else err
             self.failed = "{err}"
             return
         self.surface = made
-        self.out.push(self.sized_line(host.surface_line(made, self.id)))
+        self.out.push(self.sized_line(host.surface_line(made, self.id), enlarged: self.upscale))
     mut s := self.surface else return
     unsafe
         dst := s.base.offset(s.back * s.stride * s.h)
@@ -354,6 +472,13 @@ pub fn Viewport.show(mut self, mut renderer render.Renderer, scene gfx3d.Scene)
     self.waiting = true
     s.back = 1 - s.back
     self.surface = s
+
+## Tells the host to show the shared surface `surface`, and waits for its answer.
+fn Viewport.name_surface(mut self, surface str)
+    self.out.push("\{\"v\":1,\"t\":\"gpu\",\"id\":{Json.Str(self.id).to_text()},\"surface\":{surface}}")
+    self.shown = surface
+    self.on_screen = surface
+    self.waiting = true
 
 ## The protocol lines to send (`std.app.21`).
 pub fn Viewport.lines(mut self) List[str]

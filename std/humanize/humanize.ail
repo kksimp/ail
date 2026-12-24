@@ -103,18 +103,52 @@ fn nonfinite(x float) str?
         return "-inf"
     none
 
+## `x` with `d` decimals, 0 to 10: a format's precision is a literal.
+fn fixed(x float, d int) str
+    match d
+        0 => "{x:.0}"
+        1 => "{x:.1}"
+        2 => "{x:.2}"
+        3 => "{x:.3}"
+        4 => "{x:.4}"
+        5 => "{x:.5}"
+        6 => "{x:.6}"
+        7 => "{x:.7}"
+        8 => "{x:.8}"
+        9 => "{x:.9}"
+        _ => "{x:.10}"
+
+## The decimal text `s` plus one in its last place.
+fn plus_one(s str) str
+    mut out := List[char]()
+    mut carry := true
+    for c in s.chars().reversed()
+        if not carry or c == '.'
+            out.push(c)
+        elif c == '9'
+            out.push('0')
+        else
+            out.push(char.from_code(c.code() + 1) else c)
+            carry = false
+    if carry
+        out.push('1')
+    out.reversed().join("")
+
 ## The integer and fraction digits of `ax` (not negative, finite) rounded to
-## `d` decimals, halves away from zero.
+## `d` decimals from its exact value, halves away from zero.
 fn split_fixed(ax float, d int) Parts
-    p := pow10(d)
-    big := ax * p.to_float()
-    if big >= 4.0e18
-        return Parts(ip: "{ax:.0}", fp: "0".repeat(d))
-    scaled := big.round().to_int()
-    ip := (scaled / p).to_str()
-    if d == 0
-        return Parts(ip: ip, fp: "")
-    Parts(ip: ip, fp: (scaled % p).to_str().pad_left(d, '0'))
+    # A value halfway has at most `d + 1` binary places, so `d + 1` decimals write it exactly;
+    # the format would round that half to even.
+    y := ax * 1.shl(d + 1).to_float()
+    mut digits := ""
+    if y == y.floor() and ax != ax.floor()
+        exact := fixed(ax, d + 1)
+        kept := exact.slice(0, exact.len() - (if d == 0 then 2 else 1))
+        digits = if exact.ends_with("5") then plus_one(kept) else kept
+    else
+        digits = fixed(ax, d)
+    cut := digits.find(".") else return Parts(ip: digits, fp: "")
+    Parts(ip: digits.slice(0, cut), fp: digits.slice(cut + 1))
 
 fn trim_zeros(s str) str
     mut t := s
@@ -144,21 +178,41 @@ fn assemble(neg bool, ip str, fp str, loc Locale) str
     out
 
 ## `n` divided by `base` until it is below `base` or `top` steps are taken,
-## rounded to `d` decimals with trailing zeros dropped. A value that rounds up
-## to `base` (999999 to one decimal) moves to the next step.
-fn scale(n int, base float, top int, d int) Scaled
+## rounded to `d` decimals, halves away from zero, with trailing zeros dropped.
+## A value that rounds up to `base` (999999 to one decimal) moves to the next
+## step. All in integers, so 1025 is 1.03 thousand.
+fn scale(n int, base int, top int, d int) Scaled
     neg := n < 0
-    mut v := n.to_float().abs()
+    # The smallest int has no positive twin; one less changes none of the 9 decimals.
+    a := if n == -9223372036854775807 - 1 then 9223372036854775807 else n.abs()
+    mut div := 1
     mut idx := 0
-    while v >= base and idx < top
-        v = v / base
+    while a / div >= base and idx < top
+        div *= base
         idx += 1
-    mut parts := split_fixed(v, d)
-    if idx > 0 and idx < top and (parts.ip.to_int() else 0) >= base.to_int()
-        v = v / base
+    if idx == 0
+        return Scaled(ip: "{a}", fp: "", idx: 0, neg: neg)
+    mut ip := a / div
+    mut rest := a % div
+    mut frac := 0
+    # One decimal at a time: `rest * 10 / div`, halved on both sides to stay in range.
+    for _ in 0..d
+        frac = frac * 10 + rest * 5 / (div / 2)
+        rest = rest * 5 % (div / 2) * 2
+    if rest >= div / 2
+        frac += 1
+    if frac == pow10(d)
+        ip += 1
+        frac = 0
+    if ip >= base and idx < top
+        ip = 1
         idx += 1
-        parts = split_fixed(v, d)
-    Scaled(ip: parts.ip, fp: trim_zeros(parts.fp), idx: idx, neg: neg)
+    Scaled(
+        ip: "{ip}",
+        fp: if d == 0 then "" else trim_zeros("{frac}".pad_left(d, '0')),
+        idx: idx,
+        neg: neg,
+    )
 
 ## A scaled count and its unit: a byte count below the first step stays whole
 ## and ungrouped (`1023 B`).
@@ -201,7 +255,7 @@ pub fn Locale.percent(self, ratio float, decimals int) str
 ## the count of trillions grows. The suffixes are English abbreviations in every
 ## style (std.humanize.7).
 pub fn Locale.compact(self, n int, decimals int) str
-    sc := scale(n, 1000.0, 4, clamp_d(decimals))
+    sc := scale(n, 1000, 4, clamp_d(decimals))
     units := ["", "K", "M", "B", "T"]
     "{assemble(sc.neg, sc.ip, sc.fp, self)}{units[sc.idx]}"
 
@@ -209,14 +263,14 @@ pub fn Locale.compact(self, n int, decimals int) str
 ## most `decimals` decimals, no trailing zeros, one space before the unit
 ## (a count below 1000 is whole and ungrouped): 1500000 is `1.5 MB` (std.humanize.8).
 pub fn Locale.size_si(self, n int, decimals int) str
-    sc := scale(n, 1000.0, 6, clamp_d(decimals))
+    sc := scale(n, 1000, 6, clamp_d(decimals))
     units := ["B", "kB", "MB", "GB", "TB", "PB", "EB"]
     sized(sc, self, units[sc.idx])
 
 ## A byte count in powers of 1024: `B`, `KiB`, `MiB`, `GiB`, `TiB`, `PiB`,
 ## `EiB`, otherwise like `size_si`: 1572864 is `1.5 MiB` (std.humanize.9).
 pub fn Locale.size_iec(self, n int, decimals int) str
-    sc := scale(n, 1024.0, 6, clamp_d(decimals))
+    sc := scale(n, 1024, 6, clamp_d(decimals))
     units := ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
     sized(sc, self, units[sc.idx])
 

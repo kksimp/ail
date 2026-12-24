@@ -31,19 +31,19 @@ run() { timeout 60 "$tmp/venv/bin/python" -I tools/native-tls/quic/harness.py "$
 good() { # name expected-suite server-suites client-suites mode
   local name=$1 want=$2; shift 2
   out=$(run "$@")
-  echo "$out" | grep -q "client state CLIENT_POST_HANDSHAKE" || fail "$name" "$out"
-  echo "$out" | grep -q "^suite $want" || fail "$name" "$out"
+  grep -q "client state CLIENT_POST_HANDSHAKE" <<< "$out" || fail "$name" "$out"
+  grep -q "^suite $want" <<< "$out" || fail "$name" "$out"
   [ "$(echo "$out" | grep -c "^secret .* match$")" = 4 ] || fail "$name" "$out"
-  echo "$out" | grep -q "DIFFER" && fail "$name" "$out"
-  echo "$out" | grep -q "^alpn h3" || fail "$name" "$out"
-  echo "$out" | grep -q "^server params 0104800075300304800005" || fail "$name" "$out"
-  echo "$out" | grep -q "^done .*sni=a.test peer=0f0400010203" || fail "$name" "$out"
+  grep -q "DIFFER" <<< "$out" && fail "$name" "$out"
+  grep -q "^alpn h3" <<< "$out" || fail "$name" "$out"
+  grep -q "^server params 0104800075300304800005" <<< "$out" || fail "$name" "$out"
+  grep -q "^done .*sni=a.test peer=0f0400010203" <<< "$out" || fail "$name" "$out"
   echo "ok   $name"
 }
 bad() { # name pattern server-suites client-suites mode
   local name=$1 pat=$2; shift 2
   out=$(run "$@")
-  echo "$out" | grep -q -- "$pat" || fail "$name" "$out"
+  grep -q -- "$pat" <<< "$out" || fail "$name" "$out"
   echo "ok   $name"
 }
 good "default" TLS_AES_256_GCM_SHA384 "" ""
@@ -59,19 +59,19 @@ crun() { timeout 60 "$tmp/venv/bin/python" -I tools/native-tls/quic/harness_clie
 cgood() { # name expected-suite server-suites mode
   local name=$1 want=$2; shift 2
   out=$(crun "$@")
-  echo "$out" | grep -q "server state SERVER_POST_HANDSHAKE" || fail "client $name" "$out"
-  echo "$out" | grep -q "^suite $want" || fail "client $name" "$out"
+  grep -q "server state SERVER_POST_HANDSHAKE" <<< "$out" || fail "client $name" "$out"
+  grep -q "^suite $want" <<< "$out" || fail "client $name" "$out"
   [ "$(echo "$out" | grep -c "^secret .* match$")" = 4 ] || fail "client $name" "$out"
-  echo "$out" | grep -q "DIFFER" && fail "client $name" "$out"
-  echo "$out" | grep -q "^alpn h3" || fail "client $name" "$out"
-  echo "$out" | grep -q "^client params 0104800075300304800005" || fail "client $name" "$out"
-  echo "$out" | grep -q "^done suite=$want alpn=h3 peer=0f0400010203" || fail "client $name" "$out"
+  grep -q "DIFFER" <<< "$out" && fail "client $name" "$out"
+  grep -q "^alpn h3" <<< "$out" || fail "client $name" "$out"
+  grep -q "^client params 0104800075300304800005" <<< "$out" || fail "client $name" "$out"
+  grep -q "^done suite=$want alpn=h3 peer=0f0400010203" <<< "$out" || fail "client $name" "$out"
   echo "ok   client $name"
 }
 cbad() { # name pattern server-suites mode
   local name=$1 pat=$2; shift 2
   out=$(crun "$@")
-  echo "$out" | grep -q -- "$pat" || fail "client $name" "$out"
+  grep -q -- "$pat" <<< "$out" || fail "client $name" "$out"
   echo "ok   client $name"
 }
 cgood "default (server order)" TLS_AES_256_GCM_SHA384 "" ""
@@ -88,7 +88,7 @@ early() { # name patterns...
   local name=$1; shift
   line=$(echo "$eout" | grep "^$name: ")
   for pat in "$@" "client=CLIENT_POST_HANDSHAKE" "secrets=match" "tickets=1"; do
-    echo "$line" | grep -q -- "$pat" || fail "early $name ($pat)" "$eout"
+    grep -q -- "$pat" <<< "$line" || fail "early $name ($pat)" "$eout"
   done
   echo "ok   early $name"
 }

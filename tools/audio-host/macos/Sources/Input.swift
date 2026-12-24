@@ -87,6 +87,39 @@ final class InStream {
         if !silent { engine.inputNode.removeTap(onBus: 0); engine.stop() }
     }
 
+    /// What macOS says about recording before anything is opened (`--about`), for `run.sh --input`. One line per
+    /// question, so a call that never returns is the line that is missing.
+    static func about() {
+        let state: String
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: state = "allowed"
+        case .notDetermined: state = "not asked yet"
+        case .restricted: state = "restricted by this Mac's settings"
+        case .denied: state = "refused"
+        @unknown default: state = "unknown"
+        }
+        reply("about permission: \(state)")
+        let (name, bt) = defaultInput()
+        reply("about input device: \(name.isEmpty ? "none" : name)\(bt ? ", Bluetooth" : "")")
+        reply("about sample rate: \(Int(defaultInputRate())) Hz")
+    }
+
+    private static func defaultInputRate() -> Double {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var device = AudioObjectID(0)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device) == noErr,
+              device != 0 else { return 0 }
+        var rate = 0.0
+        address.mSelector = kAudioDevicePropertyNominalSampleRate
+        size = UInt32(MemoryLayout<Double>.size)
+        _ = AudioObjectGetPropertyData(device, &address, 0, nil, &size, &rate)
+        return rate
+    }
+
     /// The default input device's name and whether it is Bluetooth.
     static func defaultInput() -> (String, Bool) {
         var address = AudioObjectPropertyAddress(

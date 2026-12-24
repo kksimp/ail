@@ -26,7 +26,7 @@ fails=0
 check() { # name expected-pattern client-args...
   local name=$1 pat=$2; shift 2
   out=$(timeout 30 python3 -I tools/native-tls/proxy/client.py "$port" "$tmp/ca.pem" "$@" 2>&1 || true)
-  if echo "$out" | grep -q -- "$pat"; then echo "ok   $name"; else echo "FAIL $name: $out"; fails=$((fails+1)); fi
+  if grep -q -- "$pat" <<< "$out"; then echo "ok   $name"; else echo "FAIL $name: $out"; fails=$((fails+1)); fi
 }
 for v in v1 v2; do
   check "$v together tls13" "^ok $v rest=[1-9][0-9]* alpn=h2 sni=a.test 1.3 hi | TLSv1.3 h2" "$v" together tls13

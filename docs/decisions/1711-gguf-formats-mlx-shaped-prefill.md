@@ -26,7 +26,12 @@ keys and values are written, as nothing reads that layer's output. On a model of
 MLX weights too, on every device. mlx-lm gets the same from lazy evaluation. (`AIL_GPU_PREFILL_LAST=1` runs the layer, for timing.)
 
 `tools/gpu/test_gemmx.sh` runs each format's kernel as C++ against a separate decoder in double precision (five shapes a format, with
-the epilogues). The M2 timings are pending: `tools/gpu/layer/kxbench.ail`.
+the epilogues).
+
+On an 8 GB M2 (2026-12-24, a 1.5B model, prompt tokens a second): Q4_K_M went from 379 to 430 at 77 tokens; the longer prompts gained
+about 1.3x, on a Mac whose speed drifted, so those are being repeated. MLX 4-bit gained 3% (763 to 788 at 761 tokens, 740 to 765 at
+3,183), steady to 1%. The next tokens are the same. Kernels alone (`tools/gpu/layer/kxbench.ail`): Q4_K 1.19x, Q6_K 1.10x, the other
+ten formats 3.2 to 3.9x.
 
 ## Rejected alternatives
 

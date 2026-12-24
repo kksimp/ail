@@ -85,7 +85,7 @@ functions a loop body calls, makes a `for` loop not proven independent
 may run on the pool (`conc.par.8`): iterations then update the one cell in
 any order. Iterations that already ran can't be undone, so if one traps
 the loop reports that trap instead of running again in order
-(`conc.par.11`). A task that calls atomic methods but has no other
+(`conc.par.11`); in a spawned task it is the task's trap (`conc.task.6`). A task that calls atomic methods but has no other
 ordering effect may still run on its own thread (`conc.par.10`).
 *(ADR 0320)*
 
@@ -362,7 +362,12 @@ queued for the pool, a task that waits on that worker (a channel, `wait`, a mute
 back too, until what it waits for changes. A worker resumes the tasks waiting on it in the order they began to wait,
 and a busy worker looks for them at least every 50 microseconds. A task queued for the pool gets its turn
 although tasks that wait on the worker keep being resumed. A task sleeping with a mutex held (in `with` or after `lock`) keeps its worker, as does every task
-in a deterministic run (conc.sched.3) and on Windows unless `AIL_PARK=1` is in the environment. With `AIL_PARK=0` every task keeps its worker. A task that gave its worker back goes on later on the same
+in a deterministic run (conc.sched.3) and on Windows unless `AIL_PARK=1` is in the environment. With `AIL_PARK=0` every task keeps its worker.
+Where a task would keep its worker by the last two rules, it still gives it back in a wait when a task is queued and
+the pool can start no thread for it, so tasks that wait for their own tasks finish however many there are.
+A task that waits, other than by sleeping, with a mutex held gives its worker back when tasks that left that worker
+are due to go on there, or a queued task has no thread to run on; it keeps the mutex.
+A task that gave its worker back goes on later on the same
 worker, never on another; it waits at least as long as it asked, as before. A program cannot tell the difference
 except by time and threads used. *(ADR 1516, amendments 2026-12-09 and 2026-12-21)*
 
@@ -812,7 +817,11 @@ functions it calls; and
 rooted at names declared in the body (including the loop variable). Calls
 with a `mut` argument and methods with `mut self` write their place. A
 write through a `ref` declared outside the body (`c.n = i`) is shared by every
-iteration and is an error in a `par for`. *(ADR 0236, ADR 0358)*
+iteration and is an error in a `par for`. A body that may write through any
+other `ref` — one held in a struct, optional, enum, list, map or tuple, reached by a
+call or a trait implementation, or through a function value where the program writes
+through a `ref` — is not independent either, since two iterations may reach the same
+cell; `par for` asserts that they don't. *(ADR 0236, ADR 0358)*
 
 **conc.par.3** — In a loop over a range, a write to `r[i]` (optionally
 followed by more fields or indexes), where `r` is declared outside the body,
@@ -1253,6 +1262,32 @@ fn main()
     for n in g
         total += n
     print(total == task.threads())   # true
+```
+
+**conc.par.32** — *(experimental)* `task.worker()` is the pool thread the caller runs on: 0 on the main
+thread, 1 to 64 on a worker. A task stays on one worker for its whole life (`conc.task.12`), and other
+tasks run there while it waits, so the number is not a task's own. It is for keeping apart what every
+task writes: a program with one counter or one `Mutex` for each number, read together when the total is
+needed, does not make its cores wait for one another's memory. Two tasks with the same number can still
+interleave at a wait, so the cells are an `Atomic` or a `Mutex` as before. The number depends on
+scheduling, so `task.worker` has the `io` effect: no independent loop or pure function calls it, and
+results stay the same for every number of threads (`conc.par.1`). *(ADR 1707, provisional)*
+
+```ail rules=conc.par.32
+fn main() ! Trapped
+    print(task.worker())   # 0
+    seen := [Atomic(0) for _ in 0..65]
+    g := TaskGroup()
+    for _ in 0..100
+        g.add(spawn count(seen))
+    g.wait_all()?
+    mut total := 0
+    for c in seen
+        total += c.load()
+    print(total)   # 100
+
+fn count(seen List[Atomic[int]])
+    seen[task.worker()].add(1)
 ```
 
 **conc.par.18** — `task.threads()` returns the pool's cap: at the start

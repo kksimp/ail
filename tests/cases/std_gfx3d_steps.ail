@@ -1,0 +1,62 @@
+## Shadows in steps (std.gfx3d.43): with one square that reaches 200 a small
+## thing by the camera has no shadow; with four it has one, and a far thing
+## keeps its own.
+
+use std.gfx3d
+use std.gfx3d.render
+
+## Whether the ground at `x`, `z` is in shade, as `scene` shows it from `eye`
+## looking there.
+fn shaded(
+    mut r render.Renderer,
+    scene gfx3d.Scene,
+    eye gfx3d.Vec3,
+    x float,
+    z float,
+) bool ! render.RenderError
+    mut seen := scene
+    seen.camera = gfx3d.camera(eye, gfx3d.v3(x, 0.0, z), 1.5, 1.0)
+    img := r.render(seen, 64, 64)?
+    p := seen.camera.project(gfx3d.v3(x, 0.0, z), 64, 64) else return false
+    ((img.pixel(p.x.to_int(), p.y.to_int()) >> 24) & 255) < 60
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    floor := r.add_mesh(gfx3d.box(400.0, 0.2, 400.0))
+    block := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    meshes := [gfx3d.box(400.0, 0.2, 400.0), gfx3d.box(1.0, 1.0, 1.0)]
+    eye := gfx3d.v3(6.0, 2.0, 1.5)
+    items := [
+        gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0x808080, casts: false),
+        # A pebble at the camera's feet, a crate, and a house far off.
+        gfx3d.Instance(mesh: block, at: gfx3d.v3(0.0, 0.1, 0.0), color: 0xff0000, scale: gfx3d.v3(0.2, 0.2, 0.2)),
+        gfx3d.Instance(mesh: block, at: gfx3d.v3(-15.0, 0.5, 0.0), color: 0xff0000),
+        gfx3d.Instance(mesh: block, at: gfx3d.v3(-120.0, 6.0, 0.0), color: 0xff0000, scale: gfx3d.v3(12.0, 12.0, 12.0)),
+    ]
+    for steps in [1, 2, 4, 9]
+        light := gfx3d.Light(
+            dir: gfx3d.v3(0.0, -0.8, -0.6),
+            ambient: 0.25,
+            diffuse: 0.75,
+            shadows: true,
+            shadow_reach: 200.0,
+            shadow_steps: steps,
+        )
+        scene := gfx3d.Scene(
+            camera: gfx3d.camera(eye, gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0),
+            items: items,
+            light: light,
+            background: 0,
+        )
+        squares := scene.shadow_squares(scene.light_matrix(meshes), meshes)
+        pebble := shaded(mut r, scene, eye, 0.0, -0.17)?
+        crate := shaded(mut r, scene, eye, -15.0, -0.9)?
+        house := shaded(mut r, scene, eye, -120.0, -10.0)?
+        open := shaded(mut r, scene, eye, -6.0, 3.0)?
+        print("{scene.shadow_steps()} squares of {squares[0].side}: pebble {pebble} crate {crate} house {house} open ground {open}")
+        print("  slots {gfx3d.shadow_slots(squares).len()}, nearest {squares[0].scale}x")
+    # Without a reach there is one square, whatever `shadow_steps` says.
+    mut plain := gfx3d.scene(gfx3d.camera(eye, gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0), items, 0)
+    plain.light.shadows = true
+    plain.light.shadow_steps = 4
+    print(plain.shadow_steps())

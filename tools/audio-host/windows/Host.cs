@@ -433,6 +433,14 @@ static class Host
 
     static void Reply(string s) { outp.WriteLine(s); outp.Flush(); }
 
+    // std.audio.15: with the microphone turned off for apps in Settings, Windows denies access to it (E_ACCESSDENIED).
+    static void Allowed(int hr, string what, int flow)
+    {
+        if (hr == unchecked((int)0x80070005) && flow != Com.EDataFlowRender)
+            throw new HostError("input not allowed: turn it on in Settings, Privacy & security, Microphone", hr);
+        Check(hr, what);
+    }
+
     public static void Check(int hr, string what)
     {
         if (hr < 0)
@@ -468,10 +476,10 @@ static class Host
         IMMDevice dev;
         Check(en.GetDefaultAudioEndpoint(flow, Com.ERoleConsole, out dev), flow == Com.EDataFlowRender ? "no output device" : "no input device");
         object o;
-        Check(dev.Activate(ref Com.IID_AudioClient, Com.CLSCTX_ALL, IntPtr.Zero, out o), "activate");
+        Allowed(dev.Activate(ref Com.IID_AudioClient, Com.CLSCTX_ALL, IntPtr.Zero, out o), "activate", flow);
         IAudioClient ac = (IAudioClient)o;
         IntPtr fmt = Format(rate, ch, f32);
-        try { Check(ac.Initialize(0, Com.FLAGS_CONVERT, 10000000L, 0, fmt, IntPtr.Zero), "initialize"); }
+        try { Allowed(ac.Initialize(0, Com.FLAGS_CONVERT, 10000000L, 0, fmt, IntPtr.Zero), "initialize", flow); }
         finally { Marshal.FreeHGlobal(fmt); }
         return ac;
     }

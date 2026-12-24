@@ -569,7 +569,9 @@ fn main() !
 as one step: `text` goes to a new file in the same directory (`path` + `.tmp-` + 12 hex
 digits), which is then renamed over `path` (std.fs.11). A reader, or a run after a crash,
 finds the old contents or the new ones and never a part. A failure removes the new file,
-leaves `path` as it was and names `path`. It makes no missing directory (`make_dir`,
+leaves `path` as it was and names `path`. Where the system has modes, the new file has the
+permission bits (the low nine) of the one it replaces from the moment it exists, so replacing a
+file only its owner may read keeps it so. It makes no missing directory (`make_dir`,
 std.fs.7) and does not flush to the disk (`sync`, std.fs.38). It needs `fs` or `fs.write`.
 *([ADR 1634](../decisions/1634-fs-write-atomic.md))*
 
@@ -1116,7 +1118,9 @@ RFC 1952 and several members in a row, and checks every member's CRC-32 and
 size. `gzip` writes no timestamp or name. *(ADR 0445)*
 
 **std.compress.4** — A decompression whose output would pass 2^30 bytes
-fails with kind `too_big` before it allocates more. *(ADR 0445)*
+fails with kind `too_big` before it allocates more.
+`inflate_max(data bytes, max int)` is `inflate` with a limit of `max` bytes in
+place of 2^30 (a `max` below 0 is 0, one above 2^30 is 2^30). *(ADR 0445, ADR 1292)*
 
 **std.compress.5** — `gzip_file(src str, dst str)`,
 `gunzip_file(src str, dst str)`, `zip_dir(dir str, dst str)` and
@@ -1128,7 +1132,10 @@ smaller; an empty directory is an entry ending in `/`. The archive is
 deterministic. No zip64: more than 65535 files or any size over 4 GiB fails
 with `too_big`. `unzip` creates `dir`, checks every CRC-32, and fails with
 `unsafe_path`, before writing anything, when any name is absolute, has a
-`..`, `.` or empty component, or contains `\`, `:` or a NUL. Encrypted
+`..`, `.` or empty component, or contains `\`, `:` or a NUL, or when an
+entry's path in `dir`, or a directory on the way to it, is a symbolic link
+already there (on Windows a junction too), so nothing is written where a
+link points. Encrypted
 entries and methods other than store and deflate fail with `unsupported`.
 *(ADR 0446)*
 
@@ -1195,7 +1202,8 @@ fn main()
 **std.compress.11** — Zip failures: `unzip` fails with `corrupt` and `not a
 zip archive`, `truncated zip data`, `bad zip central directory`, `bad zip
 local header` or `zip name is not UTF-8`; with `unsafe_path` and `unsafe
-name in archive: NAME` (`std.compress.5`); with `unsupported` and
+name in archive: NAME` or `a link is on the path of NAME`
+(`std.compress.5`); with `unsupported` and
 `encrypted zip entries are not supported` or `zip method N is not
 supported`; with `checksum` and `zip CRC-32 or size mismatch in NAME`; and
 with `too_big` and `output exceeds the size limit`, `archive expands past
@@ -1661,11 +1669,19 @@ runs the
 program `cmd` with the arguments `args`, directly and without a shell, and
 waits for it. `cmd` is found on `PATH` unless it contains a path separator.
 On Windows the search also tries each extension of `PATHEXT`, so `"npm"`
-starts `npm.cmd` (ADR 0504). A batch file (`.cmd`, `.bat`) runs through the
-system's command interpreter and fails as a `ProcError` when an argument has
-characters the system won't pass to it. The process inherits the working directory and the environment (`run_with` changes them, std.proc.11-13), reads an
+starts `npm.cmd` (ADR 0504), and it looks in the system directory, in the
+Windows directory and then in the directories of `PATH` in order, so a tool's
+own `tar` on `PATH` never replaces the system's. The current directory is not
+searched: an entry of `PATH` that is not a full path is skipped. A batch file (`.cmd`, `.bat`) runs through the
+system's command interpreter, which reads its command line as a shell does:
+an argument with `&`, `|`, `<`, `>`, `^`, `(` or `)` is passed between quotes,
+and one with `"`, `%` or a line break, which no quoting keeps from being read
+as a command, fails as a `ProcError` of kind `other`, as does an argument
+with a NUL on every system. The process inherits the working directory and the environment (`run_with` changes them, std.proc.11-13), reads an
 empty standard input, and its standard output and standard error are
-captured. The result is `struct Output { status int, out str, err str }`:
+captured. It gets no other file or connection this program has open (a
+listener or a UDP socket stays open in it, `std.net.103`, `std.net.118`), and
+`SIGPIPE` at its default action. The result is `struct Output { status int, out str, err str }`:
 the exit status (128 plus the signal number if a signal ended it, as shells
 report it) and the captured text, with bytes that aren't UTF-8 as U+FFFD. A
 process that runs and fails is a successful `run` with a nonzero
@@ -1693,7 +1709,8 @@ is written before the process starts. *(ADR 0282)*
 that `run(name, ...)` would start, or `none` when there is none: `name`
 itself when it contains a separator and is an executable file, otherwise
 the first executable `DIR/name` for the directories of `PATH` in order
-(on Windows, also with each extension of `PATHEXT`). *(ADR 0282)*
+(on Windows, also with each extension of `PATHEXT`, and in the directories
+`run` looks in, `std.proc.1`). *(ADR 0282)*
 
 ```ail rules=std.proc.2,std.proc.3
 use std.proc
@@ -1908,7 +1925,9 @@ fn main() !
 (`SIGTERM`), so a program that cleans up on that signal (stops its own
 children, removes its temporary files) can. It returns whether the request
 was delivered: `false` for no such process or one this program may not
-signal. On Windows no signal asks a process without a console to end, so it
+signal. An id outside 1 to 2^31 - 1 names no process here and in
+`std.proc.19`-`std.proc.21` (to the system -1 and its 32-bit twin 4294967295
+are every process, and 0 the program's own group): nothing is signalled. On Windows no signal asks a process without a console to end, so it
 ends at once as `kill_pid` does. The process is not waited: a `Child` is
 still waited with `wait`. Needs the `proc` and `io` capabilities. *(ADR 1632)*
 
@@ -2202,7 +2221,8 @@ carry, `std.net.6`), `Tls` (the TLS handshake or connection failed,
 `std.net.5`), `NotFound` (the host has no address), `Refused`, `TimedOut`,
 `Closed` (the connection or server was closed, or the waiting task was
 cancelled, `std.net.9`), `Bind` (the address is in use or not permitted,
-`std.net.9`), `Protocol` (a malformed response, or too many redirects) or
+`std.net.9`), `Protocol` (a malformed response, a response line over 64 KiB, or
+too many redirects) or
 `Other`. *(ADR 0283, ADR 0369, ADR 0418, ADR 0419, ADR 1068)*
 
 **std.net.5** — An `https` URL (default port 443) is fetched over TLS 1.3.
@@ -2274,7 +2294,9 @@ not the network's. *(ADR 0420)*
 is kind `bind`. `srv.addr() str` is the address it listens on, with the real
 port. `srv.accept() Exchange ! NetError` waits for the next complete
 request, from whichever connection finishes sending first, so a slow client
-doesn't hold up others, and any number of tasks may call it on one server (a
+doesn't hold up others (running out of file descriptors or buffers, or a
+client gone before it was taken, does not fail it: it waits for connections
+to end), and any number of tasks may call it on one server (a
 pool of workers). `srv.close()` stops listening: every waiting `accept`
 fails with kind `closed`, connections still sending a request are dropped,
 and an `Exchange` accepted earlier can still be answered (a graceful stop).
@@ -2287,9 +2309,11 @@ loop over `accept`, usually in tasks. *(ADR 0419)*
 requests and answers the rest itself, with a plain-text body, without
 showing them to the program: `400` for a malformed request line or header
 (including whitespace before a colon, a folded line, a missing `Host` in
-HTTP/1.1, a non-numeric or repeated `Content-Length`, both `Content-Length`
-and `Transfer-Encoding`, or a bad chunk), `413` for a body over 16 MiB,
-`431` for a head over 64 KiB, `408` when a connection takes more than 10
+HTTP/1.1, a second `Host`, a non-numeric or repeated `Content-Length`, both `Content-Length`
+and `Transfer-Encoding`, `Transfer-Encoding` in HTTP/1.0, or a bad chunk: a chunk-size line over
+4 KiB, space before the size, or a bare CR, LF or other control character but tab in a
+chunk-size line or a trailer), `413` for a body over 16 MiB or over 16 MiB of chunk framing,
+`431` for a head or a chunked body's trailers over 64 KiB, `408` when a connection takes more than 10
 seconds to send a whole request, `501` for a transfer coding other than
 `chunked`, and `505` for another HTTP version. `Expect: 100-continue` is
 answered with `100 Continue`. `Request.path` is the target before `?`, as
@@ -2330,7 +2354,7 @@ may be read in one task while another writes, `std.net.http2.19`). After
 `close`, every operation fails with kind `closed`. `read_bytes` and
 `write_bytes` are the undecoded forms (`std.net.16`). *(ADR 0421)*
 
-**std.net.103** — `listen_with(addr str, opts ListenOptions) Listener ! NetError` is `listen` with options. `listen_options() ListenOptions` gives the defaults: `reuse_port` false, `backlog` 511, `fd` -1; `backlog` (1 to 65535, else kind `bad_request`) is how many connections the kernel queues before `accept` takes them, capped by the system's own limit; `listen` asks for 4096 ([ADR 1516](../decisions/1516-tasks-park-on-their-worker.md)); `reuse_port` true sets `SO_REUSEPORT`, so listeners of any process of the same user can bind the same address and port, each also asking for it; on Linux the kernel spreads new connections over them. It fails with kind `other` on Windows. `fd` 0 or more adopts an inherited listening socket instead of opening one, and `addr` then only names it in messages (`""` allowed); a descriptor that isn't a listening TCP socket fails with kind `bad_request`, and Windows fails with kind `other`. `l.fd() int` is the listener's descriptor (a socket handle on Windows), or -1 once it is closed. On Linux and macOS a listener's descriptor stays open in child processes (`std.proc`), so a program hands its listeners to a new version of itself by passing `l.fd()` to it, for upgrades with no refused connection. *(ADR 1537)*
+**std.net.103** — `listen_with(addr str, opts ListenOptions) Listener ! NetError` is `listen` with options. `listen_options() ListenOptions` gives the defaults: `reuse_port` false, `backlog` 511, `fd` -1; `backlog` (1 to 65535, else kind `bad_request`) is how many connections the kernel queues before `accept` takes them, capped by the system's own limit; `listen` asks for 4096 ([ADR 1516](../decisions/1516-tasks-park-on-their-worker.md)); `reuse_port` true sets `SO_REUSEPORT`, so listeners of any process of the same user can bind the same address and port, each also asking for it; on Linux the kernel spreads new connections over them. It fails with kind `other` on Windows. `fd` 0 or more adopts an inherited listening socket instead of opening one, and `addr` then only names it in messages (`""` allowed); a descriptor that isn't a listening TCP socket fails with kind `bad_request`, and Windows fails with kind `other`. `l.fd() int` is the listener's descriptor (a socket handle on Windows), or -1 once it is closed. On Linux and macOS a listener's descriptor stays open in child processes (`std.proc`; a connection's does not, `std.proc.1`), so a program hands its listeners to a new version of itself by passing `l.fd()` to it, for upgrades with no refused connection. *(ADR 1537)*
 
 ```ail norun rules=std.net.103
 use std.net
@@ -2442,8 +2466,9 @@ connections and never share a live one. *(ADR 0637)*
 **std.net.20** — `use std.net.jar` gives a cookie jar, `jar.new() Jar`
 (RFC 6265 basics). `j.set_cookie(url, line) bool` stores one `Set-Cookie`
 line received from `url`: the `Domain` must be the host or a parent of it
-(else the line is dropped and the result is `false`; there is no public
-suffix list), no `Domain` makes the cookie host-only, `Path` defaults to the
+and not a public suffix (`std.net.94`) other than the host itself, which
+makes the cookie host-only (else the line is dropped and the result is
+`false`), no `Domain` makes the cookie host-only, `Path` defaults to the
 request path's directory, `Max-Age` wins over `Expires`, a cookie whose time
 has passed (or `Max-Age` 0 or less) removes any cookie of the same name,
 domain and path, and a cookie of the same name, domain and path replaces the
@@ -2453,15 +2478,23 @@ earlier one. `j.store(url, r)` stores every `set-cookie` value of a
 unexpired, the longest path first and then the oldest; `j.matching(url)`
 gives them as `Cookie` values and `j.value(url, name) str?` one value.
 `j.for_script(url)` gives the ones a script may read (not `HttpOnly`) by
-name, and `j.set_from_script(url, line)` is `set_cookie` refusing `HttpOnly`.
+name, and `j.set_from_script(url, line)` is `set_cookie` refusing `HttpOnly`
+and any line that would replace or remove an `HttpOnly` cookie.
+A line is also dropped when it holds a control character other than a tab; when
+its name and value pass 4096 bytes (an attribute value past 1024 is ignored);
+when a URL that is not `https` sets `Secure`, or names a `Secure` cookie of a
+matching domain and path; and when a `__Secure-` name lacks `Secure` or a
+`__Host-` name lacks `Secure`, `Path=/` or sets `Domain`. A jar keeps 180
+cookies for one domain and 3000 in all, dropping the oldest. Only ASCII letters
+of a host are case-folded.
 `j.len()`, `j.clear()` and `j.drop_expired()`. *(ADR 0638)*
 
 **std.net.21** — `j.request(method, url, opts) Response ! NetError` is
 `net.request` with the jar's cookies in the `Cookie` header (added to one the
 program set) and every response's cookies stored, following the redirects of
 `GET` and `HEAD` itself, up to `opts.max_redirects`, so each hop carries and
-stores its own cookies; a redirect leaving the origin takes the program's own
-`Cookie` header along only if the jar has none for it. `j.get(url)` is
+stores its own cookies; a redirect leaving the origin takes neither the
+program's own `Cookie` header nor its `Authorization` header along. `j.get(url)` is
 `j.request("GET", url, net.options())`. *(ADR 0638)*
 
 **std.net.22** — Server keep-alive. After answering a request that is
@@ -2516,7 +2549,7 @@ and decodes nothing. *(ADR 0717)*
 
 **std.net.28** — HTTP shape failures: more than `max_redirects` redirects fails with kind `protocol`, and a body that does not decode under its `Content-Encoding` fails with kind `protocol` (std.net.26). *(ADR 0717)*
 
-**std.net.29** — Request input failures: a URL that is not `http://` or `https://HOST[:PORT][/PATH]` fails with kind `bad_url`; a method that is not an HTTP token, or a header name or value that `std.net.6` forbids, fails with kind `bad_request`. Both fail before any connection is opened. *(ADR 0784)*
+**std.net.29** — Request input failures: a URL that is not `http://` or `https://HOST[:PORT][/PATH]`, or that has a control character (or a space in its host; a space after it is sent as `%20`), fails with kind `bad_url`; a content type with a line break, a method that is not an HTTP token, or a header name or value that `std.net.6` forbids, fails with kind `bad_request`. Both fail before any connection is opened. *(ADR 0784)*
 
 ```ail rules=std.net.29
 use std.net
@@ -2547,7 +2580,7 @@ fn main()
     print(r.status)
 ```
 
-**std.net.31** — HTTP/2: on `https://` a new connection offers ALPN `h2` and `http/1.1` (unless `AIL_HTTP2=0` is set; `net.open` too, `std.net.90`). When the server picks `h2` the request is sent as HTTP/2 with HPACK, the pseudo-headers `:method`, `:authority`, `:scheme`, `:path` first and the other headers in a stable browser-like order, honouring flow control; the result is the same `Response` as over HTTP/1.1. A server that picks `http/1.1` or names no protocol gets HTTP/1.1. A protocol the client did not offer fails with kind `tls`; any other HTTP/2 failure (a malformed frame or header block, GOAWAY before the request is processed, RST_STREAM) fails with kind `protocol`. An idle HTTP/2 connection is kept for the next request to its origin as in std.net.19. Requests to one origin that overlap, from several tasks, are streams of one connection (up to the server's `MAX_CONCURRENT_STREAMS`, 100 until its SETTINGS arrive; tasks that start together at an origin with no connection wait for the first to dial); each response goes to its own request, and a request's timeout (`timeout_ms`, `total_ms`) cancels only its stream (`RST_STREAM`). A server's GOAWAY ends new streams on the connection; a request it did not process, or that was refused (`REFUSED_STREAM`), is sent again once on a new connection. The native client only. *(ADR 0913, ADR 1338, ADR 1377)*
+**std.net.31** — HTTP/2: on `https://` a new connection offers ALPN `h2` and `http/1.1` (unless `AIL_HTTP2=0` is set; `net.open` too, `std.net.90`). When the server picks `h2` the request is sent as HTTP/2 with HPACK, the pseudo-headers `:method`, `:authority`, `:scheme`, `:path` first and the other headers in a stable browser-like order, honouring flow control; the result is the same `Response` as over HTTP/1.1. A server that picks `http/1.1` or names no protocol gets HTTP/1.1. A protocol the client did not offer fails with kind `tls`; any other HTTP/2 failure (a malformed frame or header block, a block that decodes to more than the 262144 bytes of `SETTINGS_MAX_HEADER_LIST_SIZE` it announces, a header name or value with CR, LF or NUL, GOAWAY before the request is processed, RST_STREAM) fails with kind `protocol`. An idle HTTP/2 connection is kept for the next request to its origin as in std.net.19. Requests to one origin that overlap, from several tasks, are streams of one connection (up to the server's `MAX_CONCURRENT_STREAMS`, 100 until its SETTINGS arrive; tasks that start together at an origin with no connection wait for the first to dial); each response goes to its own request, and a request's timeout (`timeout_ms`, `total_ms`) cancels only its stream (`RST_STREAM`). A server's GOAWAY ends new streams on the connection; a request it did not process, or that was refused (`REFUSED_STREAM`), is sent again once on a new connection. The native client only. *(ADR 0913, ADR 1338, ADR 1377)*
 
 ```ail norun rules=std.net.31
 use std.net
@@ -2638,9 +2671,9 @@ fn main() !
     ex.respond(net.Response(status: 200, headers: {}, body: "ok"))?
 ```
 
-**std.net.33** — `use std.net.websocket` gives a WebSocket client and server (RFC 6455) over `net.Conn`, used as `websocket`. `connect(url str) WebSocket ! WsError` opens `ws://HOST[:PORT][/PATH][?QUERY]` (port 80) or `wss://...` (port 443, TLS 1.3 as `std.net.13`). It sends a random `Sec-WebSocket-Key` and succeeds only when the answer is `101` with `Upgrade: websocket`, `Connection: Upgrade` and the right `Sec-WebSocket-Accept` (the SHA-1 of the key and the RFC's GUID, base64); anything else fails with kind `Handshake`, a URL of another form or a port outside 1 to 65535 with `BadUrl`. `ws.path` is the request target and `ws.headers` the response's headers, names in lower case. Every function has the effects `net` and `io`; `listen` and `Server.accept` also `net.serve` (`std.net.14`). *(ADR 1222)*
+**std.net.33** — `use std.net.websocket` gives a WebSocket client and server (RFC 6455) over `net.Conn`, used as `websocket`. `connect(url str) WebSocket ! WsError` opens `ws://HOST[:PORT][/PATH][?QUERY]` (port 80) or `wss://...` (port 443, TLS 1.3 as `std.net.13`). It sends a random `Sec-WebSocket-Key` and succeeds only when the answer is `101` with `Upgrade: websocket`, `Connection: Upgrade` and the right `Sec-WebSocket-Accept` (the SHA-1 of the key and the RFC's GUID, base64); anything else fails with kind `Handshake`, a URL of another form, one with a space or control character, or a port outside 1 to 65535 with `BadUrl`. `ws.path` is the request target and `ws.headers` the response's headers, names in lower case. Every function has the effects `net` and `io`; `listen` and `Server.accept` also `net.serve` (`std.net.14`). *(ADR 1222)*
 
-**std.net.34** — `listen(addr str) Server ! WsError` listens as `net.listen` does (`std.net.12`); `s.addr() str` and `s.close()` match `Listener`. `s.accept() WebSocket ! WsError` waits for a client and answers its handshake: `GET`, HTTP/1.1, `Upgrade: websocket`, a `Connection` that has `upgrade`, `Sec-WebSocket-Version: 13` and a key that is 16 bytes in base64. A request that is not one is answered `400` (`426` for another version) and the call fails with kind `Handshake`; the server is still listening, so call `accept` again. A server is plain `ws`: it does not run over `net.listen_tls` (`std.net.46`). On the accepted socket `ws.path` is the request target and `ws.headers` the request's headers, e.g. `origin`. *(ADR 1222)*
+**std.net.34** — `listen(addr str) Server ! WsError` listens as `net.listen` does (`std.net.12`); `s.addr() str` and `s.close()` match `Listener`. `s.accept() WebSocket ! WsError` waits for a client and answers its handshake: `GET`, HTTP/1.1, `Upgrade: websocket`, a `Connection` that has `upgrade`, `Sec-WebSocket-Version: 13` and a key that is 16 bytes in base64. A request that is not one is answered `400` (`426` for another version) and the call fails with kind `Handshake`; the server is still listening, so call `accept` again. A client has 10 seconds to send its whole request, then `accept` fails with kind `TimedOut`. A server is plain `ws`: it does not run over `net.listen_tls` (`std.net.46`). On the accepted socket `ws.path` is the request target and `ws.headers` the request's headers, e.g. `origin`. *(ADR 1222)*
 
 **std.net.35** — `ws.send_text(text str) ! WsError` and `ws.send_binary(data bytes) ! WsError` send one message in one frame. A client masks every frame with a fresh random 4-byte key; a server never masks. After a close, or once the connection failed, they fail with kind `Closed`. *(ADR 1222)*
 
@@ -2661,12 +2694,18 @@ and `listen_tls(addr str, cert str, key str) Listener ! NetError` are `serve`
 and `listen` (`std.net.9`, `std.net.12`) over TLS 1.3. `cert` is a PEM file
 of the certificate chain, the server's own certificate first; `key` is a PEM
 file of its unencrypted private key: ECDSA P-256 (`PRIVATE KEY` or `EC PRIVATE
-KEY`) or RSA of 2048 to 8192 bits (`PRIVATE KEY` or `RSA PRIVATE KEY`). Both
+KEY`) or RSA of 2048 to 8192 bits (`PRIVATE KEY` or `RSA PRIVATE KEY`), whose
+numbers fit each other (`p * q = n`, parts no longer than `n`, an odd public
+exponent equal to the certificate's, and a private operation the public key
+undoes; otherwise the key is malformed or not the certificate's). Both
 files are read once, before listening; a file that can't be read, holds no
 certificate or key, holds an encrypted key or another kind of key, or a key
 that is not the first certificate's fails with kind `tls` and a message
 naming the file and the cause. On a `Server` the handshake runs inside
-`accept` between other connections' requests, and the requests and answers
+`accept` between other connections' requests: a flight of the client's that is
+still arriving parks its connection, and must be complete within 10 seconds.
+On a `Listener` each flight must be complete within 10 seconds however the
+client splits it. The requests and answers
 are those of `std.net.9-11` and `std.net.22`; on a `Listener`, `accept`
 returns a `Conn` (`std.net.12`) after a finished handshake. A client whose
 handshake fails is told why with an alert and dropped, and `accept` waits for
@@ -2840,7 +2879,7 @@ fn main() !
     c.close()
 ```
 
-**std.net.102** — Client certificates on a TLS listener (mutual TLS). `l.verify_clients(roots str, required bool) ! NetError` makes handshakes that start afterwards ask the client for a certificate (CertificateRequest, RFC 8446 section 4.3.2, RFC 5246 section 7.4.4) and check the one it sends against `roots`, PEM text of the certificates trusted for clients: a chain to one of them, the dates, digital-signature key usage, the client-auth (or any) extended key usage and name constraints as in `std.net.5`, and the client's CertificateVerify signature (ECDSA P-256 or P-384, RSA-PSS, and over TLS 1.2 also RSA PKCS#1 v1.5). A bad certificate ends the handshake with `bad_certificate`; a client that sends none is refused when `required` (`certificate_required`, or `handshake_failure` over TLS 1.2) and let in without one otherwise. Empty `roots` stop asking. It fails with kind `bad_request` when the listener has no TLS or `roots` hold no certificate. On a server's TLS connection `c.client_cert() bytes` is the DER certificate the client presented and `c.client_name() str` the common name of its subject, empty when it presented none. A listener that asks for client certificates issues no session tickets and resumes no sessions (`std.net.98`), so every connection presents its certificate. `set_certs`, `set_ocsp` and `allow_tls12` keep the setting. *(ADR 1536)*
+**std.net.102** — Client certificates on a TLS listener (mutual TLS). `l.verify_clients(roots str, required bool) ! NetError` makes handshakes that start afterwards ask the client for a certificate (CertificateRequest, RFC 8446 section 4.3.2, RFC 5246 section 7.4.4) and check the one it sends against `roots`, PEM text of the certificates trusted for clients: a chain to one of them, the dates, digital-signature key usage, the client-auth (or any) extended key usage (which a CA of the chain that names extended key usages must allow too) and name constraints as in `std.net.5`, and the client's CertificateVerify signature (ECDSA P-256 or P-384, RSA-PSS, and over TLS 1.2 also RSA PKCS#1 v1.5). A bad certificate ends the handshake with `bad_certificate`; a client that sends none is refused when `required` (`certificate_required`, or `handshake_failure` over TLS 1.2) and let in without one otherwise. Empty `roots` stop asking. It fails with kind `bad_request` when the listener has no TLS or `roots` hold no certificate. On a server's TLS connection `c.client_cert() bytes` is the DER certificate the client presented and `c.client_name() str` the common name of its subject, empty when it presented none. A listener that asks for client certificates issues no session tickets and resumes no sessions (`std.net.98`), so every connection presents its certificate. `set_certs`, `set_ocsp` and `allow_tls12` keep the setting. *(ADR 1536)*
 
 ```ail norun rules=std.net.102
 use std.fs
@@ -3268,7 +3307,7 @@ fn main() !
 
 **std.net.112** — `tls_options() TlsOptions` gives the TLS client settings of `connect_tls`: `roots str` (PEM certificates to trust instead of the system's roots; `""` for the system's), `verify bool` (`true`), `server_name str` (the name sent as SNI and checked against the certificate; `""` for the host dialled), `client TlsCert?` (a certificate chain and key to present when the server asks; `none`), and `alpn List[str]` (protocols to offer, in order; empty for none). `verify = false` skips the chain and name checks but still requires the server to prove it holds its certificate's key; it is for tests and closed networks. *(ADR 1510)*
 
-**std.net.113** — `connect_tls_with(host str, port int, ms int, opts TlsOptions) Conn ! NetError` is `connect_tls_within` (std.net.77) with `opts`. It fails with kind `bad_request` before dialling when `roots` holds no PEM certificate, `server_name` is not a host name, or an ALPN name is empty, over 255 bytes, or the names total over 200 bytes; with kind `tls` when `client` does not parse; when the server asks for a certificate, `client` is sent with a CertificateVerify in a scheme the request lists (ECDSA P-256, or RSA-PSS for an RSA key); without one, or with no scheme in common, the client answers with no certificate. `c.alpn()` names the protocol the server chose from `alpn`, or `""`. Session tickets are cached per host and options, so a session is never resumed under different trust settings. `HTTPS_PROXY` applies as for `connect_tls`. *(ADR 1510)*
+**std.net.113** — `connect_tls_with(host str, port int, ms int, opts TlsOptions) Conn ! NetError` is `connect_tls_within` (std.net.77) with `opts`. It fails with kind `bad_request` before dialling when `roots` holds no PEM certificate, `server_name` is not a host name, or an ALPN name is empty, over 255 bytes, or the names total over 200 bytes; with kind `tls` when `client` does not parse; when the server asks for a certificate, `client` is sent with a CertificateVerify in a scheme the request lists (ECDSA P-256, or RSA-PSS for an RSA key); without one, or with no scheme in common, the client answers with no certificate. `c.alpn()` names the protocol the server chose from `alpn`, or `""`. Session tickets are cached per host and options (with or without `alpn`), so a session is never resumed under different trust settings: one made with `verify = false` or other `roots` is offered only by a connection with the same settings. `HTTPS_PROXY` applies as for `connect_tls`. *(ADR 1510)*
 
 ```ail norun rules=std.net.112,std.net.113
 use std.fs
@@ -3332,9 +3371,9 @@ fn main() !
 
 **std.tls.1** — TLS handshake and record failures: A record that is too long, a Finished message that does not verify, or any other handshake or record error fails with kind `tls` as a `TlsError` of kind `Protocol`, and its message names the defect. *(ADR 0360)*
 
-**std.tls.2** — certificate check failures: A certificate that is malformed, has a bad time, a trailing byte, a non-minimal length or an unexpected element, or that does not match the server, fails with kind `tls` as a `TlsError` of kind `Certificate`. *(ADR 0360)*
+**std.tls.2** — certificate check failures: A certificate that is malformed, has a bad time, a trailing byte, a non-minimal length or an unexpected element, or that does not match the server, fails with kind `tls` as a `TlsError` of kind `Certificate`. So does a chain whose path to a trusted root is more than eight certificates deep or takes more than 100 signature checks to find, and a signature under an RSA key whose public exponent is longer than 5 bytes, so a peer's certificates cost a bounded amount of work. A CA's excluded DNS subtree also rejects a wildcard name that can stand for a name in it (`*.example.com` under a constraint excluding `www.example.com`). *(ADR 0360)*
 
-**std.tls.3** — protocol and root-store failures: A protocol error that is not a record error, and a root-store error passed through, fail with kind `tls` as a `TlsError` of kind `Protocol`. *(ADR 0360)*
+**std.tls.3** — protocol and root-store failures: A protocol error that is not a record error, and a root-store error passed through, fail with kind `tls` as a `TlsError` of kind `Protocol`. A server name of more than 255 bytes is such an error, raised before anything is sent. *(ADR 0360)*
 
 **std.tls.4** — crypto primitive failures: a primitive's failure surfaces only as a TLS failure of kind `tls`, never as a separate error of its own. *(ADR 0360)*
 
@@ -4458,8 +4497,9 @@ the trailing blank lines too. *(ADR 1090)*
 what to write instead; it never reads such text another way. Refused: anchors
 (`&a`), aliases (`*a`), tags (`!t`), merge keys (`<<`), complex keys (`?`),
 directives (`%`), explicit block indentation indicators (`|2`), several
-documents in the text, multi-line plain or quoted scalars, and a map that
-starts on its key's line (`a: b: c`). *(ADR 1090)*
+documents in the text, multi-line plain or quoted scalars outside `[...]` and
+`{...}` (inside, a line break folds to a space and a blank line to a line
+break), and a map that starts on its key's line (`a: b: c`). *(ADR 1090)*
 
 **std.yaml.8** — Indentation is spaces. A tab in the indentation fails.
 *(ADR 1090)*
@@ -4517,10 +4557,11 @@ dash's line (`- key: v`). Details: [below](#more-on-stdyaml11). *(ADR 1257)*
 string, and in `"..."` otherwise: empty or with outer blanks, one that
 resolves to another type (`"no"`, `"3"`, `"null"`), one that starts with an
 indicator (`-?:,[]{}#&*!|>'"%@` or `` ` `` or `.`), holds `: ` or ` #`, ends in
-`:`, holds a control character, or, inside `[...]` or `{...}`, holds `,[]{}`.
+`:`, holds a control character (U+0000-U+001F, U+007F-U+009F), U+2028, U+2029,
+U+FEFF, U+FFFE or U+FFFF, or, inside `[...]` or `{...}`, holds `,[]{}`.
 `yes`, `no`, `on` and `off` in any case are quoted too, for readers that take
-them as booleans. Keys follow the same rule. Inside quotes `"`, `\` and the
-control characters are escaped. A string with a line break is written on one
+them as booleans. Keys follow the same rule. Inside quotes `"`, `\` and those
+control and special characters are escaped. A string with a line break is written on one
 line with `\n`. *(ADR 1257)*
 
 **std.yaml.13** — A `Num` that is whole and below 1e15 in size is written
@@ -6697,7 +6738,7 @@ Details moved out of the numbered rules above, so `ail explain` stays short.
 
 #### More on std.net.51
 
-The answer is `permessage-deflate; client_no_context_takeover`, with `server_no_context_takeover` added when the client offered it. `recv` then accepts a data message with RSV1 set, inflates it, and applies `max_size` to the inflated length (kind `TooBig`, code 1009); one that does not inflate closes with 1002 (`Protocol`). RSV1 on a control or continuation frame, or without the extension, is a protocol violation (`std.net.40`). Messages this side sends are compressed (`std.net.52`).
+The answer is `permessage-deflate; client_no_context_takeover`, with `server_no_context_takeover` added when the client offered it. `recv` then accepts a data message with RSV1 set, and inflates it no further than `max_size` bytes (`compress.inflate_max`, `std.compress.4`; kind `TooBig`, code 1009); one that does not inflate closes with 1002 (`Protocol`). RSV1 on a control or continuation frame, or without the extension, is a protocol violation (`std.net.40`). Messages this side sends are compressed (`std.net.52`).
 
 #### More on std.net.52
 
@@ -6741,4 +6782,4 @@ A `Client` runs one call at a time; `start` while a call is unfinished fails wit
 
 #### More on std.net.72
 
-Unary, server-streaming, client-streaming and bidirectional calls are all `start` with `send` and `recv` in the order the method needs. A deadline (`timeout_ms`) is checked with `time.mono_ns()` before every read; when it passes the call sends RST_STREAM CANCEL and fails with `DeadlineExceeded`.
+Unary, server-streaming, client-streaming and bidirectional calls are all `start` with `send` and `recv` in the order the method needs. A deadline (`timeout_ms`) is checked with `time.mono_ns()` before every read; when it passes the call sends RST_STREAM CANCEL and fails with `DeadlineExceeded`. A frame over 16384 bytes, one whose length its type does not allow, a `SETTINGS_MAX_FRAME_SIZE` outside 16384 to 16777215, a header block over 65536 bytes or more than 1000 response fields after the headers fails the call with `Internal`.

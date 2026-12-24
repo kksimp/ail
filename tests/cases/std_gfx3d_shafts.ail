@@ -1,0 +1,70 @@
+## Shafts of light (std.gfx3d.62): with `Light.shafts` the air shows the sun's
+## light, less along a sight line that runs through shadow.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+## The red of the pixel `x`, `y`.
+fn red(img image.Image, x int, y int) int
+    (img.pixel(x, y) >> 24) & 255
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    # A roof over the left half of the view, the sun nearly overhead: sight
+    # lines on that side run through its shadow.
+    wall := gfx3d.Instance(
+        mesh: box,
+        at: gfx3d.v3(6.0, 7.0, 2.0),
+        color: 0x404040,
+        scale: gfx3d.v3(12.0, 0.5, 22.0),
+    )
+    floor := gfx3d.Instance(
+        mesh: box,
+        at: gfx3d.v3(0.0, -0.5, 0.0),
+        color: 0x404040,
+        scale: gfx3d.v3(60.0, 1.0, 60.0),
+    )
+    # A far black board, so that sight lines end at the same distance.
+    board := gfx3d.Instance(
+        mesh: box,
+        at: gfx3d.v3(0.0, 5.0, 14.0),
+        color: 0x000000,
+        scale: gfx3d.v3(40.0, 10.0, 0.5),
+        casts: false,
+    )
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, -12.0), gfx3d.v3(0.0, 2.0, 14.0), 60.0, 1.0)
+    mut scene := gfx3d.scene(cam, [wall, floor, board], 0x000000)
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(0.0, -0.3, 1.0).unit(),
+        ambient: 0.0,
+        diffuse: 1.0,
+        shadows: true,
+    )
+    plain := r.render(scene, 128, 128)?
+    print("asked {scene.shafts()}, block {gfx3d.shaft_block(scene, gfx3d.identity())[3]}")
+    scene.light.shafts = 2.0
+    lit := r.render(scene, 128, 128)?
+    print("asked {scene.shafts()}, reach {gfx3d.shaft_block(scene, gfx3d.identity())[3]}")
+    print("the board in the open: {red(plain, 100, 60)} then lit {red(lit, 100, 60) > red(plain, 100, 60) + 20}")
+    print("under the roof less {red(lit, 20, 60) < red(lit, 100, 60) - 10}")
+    mut steps := List[float]()
+    for y in 0..4
+        for x in 0..4
+            steps.push(gfx3d.shaft_start(x, y))
+    steps.sort()
+    print("starts {steps[0]} {steps[1]} to {steps[15]}, again at 4: {gfx3d.shaft_start(5, 6) == gfx3d.shaft_start(1, 2)}")
+    sun := gfx3d.v3(0.0, 0.0, 1.0)
+    print("glare towards the sun {gfx3d.shaft_glare(gfx3d.v3(0.0, 0.0, -1.0), sun)} across {gfx3d.shaft_glare(gfx3d.v3(1.0, 0.0, 0.0), sun)} away {gfx3d.shaft_glare(sun, sun)}")
+    whole := scene.light.shaft_light(gfx3d.v3(0.0, 0.0, -1.0), 1000.0, 1.0)
+    half := scene.light.shaft_light(gfx3d.v3(0.0, 0.0, -1.0), 30.0, 0.5)
+    print("a whole line {whole.x}, half the reach half seen {half.x}")
+    scene.light.shadow_reach = 20.0
+    print("reach with a shadow reach {scene.light.shaft_reach()}")
+    # Without shadows nothing is known of where the sun reaches: no shafts.
+    scene.light.shadows = false
+    print("without shadows {scene.shafts()}")
+    scene.light.shadows = true
+    scene.light.shafts = 0.0
+    print("at 0 {scene.shafts()}")

@@ -1,0 +1,75 @@
+# Nothing may follow the second ClientHello in its record (std.net.47, RFC 8446
+# section 5.1): after a HelloRetryRequest a client sends it with a Finished
+# behind it in the clear, and the server answers the alert unexpected_message,
+# not its flight.
+use std.fs
+use std.net
+
+fn answer(l net.Listener)
+    # A refused handshake doesn't return from `accept`, which ends when the listener closes.
+    c := l.accept() else err
+        return
+    c.close()
+
+## The first record that arrives: its type, and for an alert its code.
+fn record(c net.Conn) str ! net.NetError
+    mut got := b""
+    while got.len() < 7
+        more := c.read_bytes(4096)?
+        if more.len() == 0
+            break
+        got = got + more
+    if got.len() < 7
+        return "nothing"
+    if got[0] == 21
+        return "alert {got[6]}"
+    "record type {got[0]}"
+
+fn main() !
+    dir := fs.make_temp_dir("ail-retry-")?
+    fs.write_text("{dir}/a.pem", a_pem())?
+    fs.write_text("{dir}/a.key", a_key())?
+    l := net.listen_tls("127.0.0.1:0", "{dir}/a.pem", "{dir}/a.key")?
+    t := spawn answer(l)
+    c := net.connect("127.0.0.1", l.addr().split(":")[1].to_int() else 0)?
+    # A ClientHello that offers X25519 without a key share.
+    c.write_bytes(b"\x16\x03\x03\x00\x4c\x01\x00\x00\x48\x03\x03\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x00\x00\x02\x13\x01\x01\x00\x00\x1d\x00\x2b\x00\x03\x02\x03\x04\x00\x0a\x00\x04\x00\x02\x00\x1d\x00\x0d\x00\x04\x00\x02\x04\x03\x00\x33\x00\x02\x00\x00")?
+    print("first: {record(c)?}")
+    # The second, with the share, then a Finished message in the same record.
+    c.write_bytes(b"\x16\x03\x03\x00\x94\x01\x00\x00\x6c\x03\x03\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x00\x00\x02\x13\x01\x01\x00\x00\x41\x00\x2b\x00\x03\x02\x03\x04\x00\x0a\x00\x04\x00\x02\x00\x1d\x00\x0d\x00\x04\x00\x02\x04\x03\x00\x33\x00\x26\x00\x24\x00\x1d\x00\x20\x09\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x14\x00\x00\x20\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")?
+    print("second: {record(c)?}")
+    c.close()
+    l.close()
+    t.wait()?
+    fs.remove("{dir}/a.pem")?
+    fs.remove("{dir}/a.key")?
+    fs.remove(dir)?
+
+## A leaf for `a.test`, issued by the test CA.
+fn a_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBszCCAVmgAwIBAgIUIhutvET7iPfL6bsUT2ahH+R22UYwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjARMQ8wDQYDVQQDDAZhLnRlc3QwWTATBgcqhkjOPQIBBggq",
+        "hkjOPQMBBwNCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/7Oh9LRHJthKfS5RJBN7/",
+        "hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtfo4GDMIGAMBEGA1UdEQQKMAiCBmEu",
+        "dGVzdDATBgNVHSUEDDAKBggrBgEFBQcDATALBgNVHQ8EBAMCB4AwCQYDVR0TBAIw",
+        "ADAdBgNVHQ4EFgQUOdgBVZOuNQgdcWZSJVNXuIbNeqgwHwYDVR0jBBgwFoAUDhhy",
+        "iS5nCWLj7lvDiEKWI3LdGCQwCgYIKoZIzj0EAwIDSAAwRQIgBCjWJVjtzIsa4tFv",
+        "mVdKEBwa/L1ZNsQZhvrjGWm3h6YCIQCDoWEq3ZjSsRghGV1Vbgbh+DQOxigsc2Zz",
+        "83Eg8CAiNQ==",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## Its key, PKCS#8.
+fn a_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgB6fGd3kxIQ+FS7qa",
+        "GKjKh7zqwT1BzC5z6yowqj39dJuhRANCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/",
+        "7Oh9LRHJthKfS5RJBN7/hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtf",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")

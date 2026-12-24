@@ -296,3 +296,31 @@ poll request of the readiness set is pending on the socket.
 was wrong in 2 of 3 runs, and the fixed one in 0 of 951 (30 minutes). The cost is at most 20 wakes a second for a
 thread blocked on a write. Rejected: **`select` in place of `WSAPoll`**, not shown to behave differently;
 **slicing every wait**, since no read wait has been seen to miss.
+
+## Amendment 2026-12-23: a last-resort park when parking is off
+
+With parking off (Windows without `AIL_PARK=1`, or `AIL_PARK=0`) a nested `TaskGroup` tree hung for good once 64
+tasks waited for their children: every pool thread was kept by a waiting parent, and no thread could start a child.
+
+Tasks now run from the worker's base whether or not parking is on, and with parking off a task parks only when a task
+is queued and the pool can start no thread for it, or while its worker already holds parked tasks. A thread kept in a
+wait looks every 10 ms whether that has come about.
+
+Rejected: **running the awaited child on the waiting task's stack**, since a trap in the child would unwind the parent;
+**more than 64 threads**, which moves the limit and doesn't remove it; **turning parking on by default on Windows as
+the only fix**, which leaves `AIL_PARK=0` hanging and is a separate choice about speed.
+
+Decided by: AI (delegated, ADR 0076).
+
+## Amendment 2026-12-23: a mutex holder that waits parks
+
+Point 6 kept a mutex holder on its thread. A holder that waited for a task parked on that same worker hung for good,
+reported as a false deadlock (`tests/cases/conc_mutex.ail` under the free schedule, since parking came in).
+
+A holder that waits now parks when its worker has parked tasks, or a queued task has no thread. Its held list goes
+with it, and a mutex's owner is the task, not the thread. A holder that sleeps still keeps its worker.
+
+Rejected: **starting more threads**, since a parked task resumes only on its own worker; **never parking a task on a
+worker while a holder runs there**, which can't be known when the other task parks first.
+
+Decided by: AI (delegated, ADR 0076).

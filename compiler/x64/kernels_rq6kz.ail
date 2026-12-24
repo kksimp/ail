@@ -119,7 +119,7 @@ fn gen_rq6kz_kernel(mut a Asm, name str)
         rq6kz_dot(mut a)
     a.mov_rr(RAX, R11)
     for r in 0..8
-        rq6kz_fold(mut a, r, xs)
+        rq6kz_fold(mut a, r, xs, Z6_D + 8 * r)
         a.alu_rr("add", RAX, Z6_OB)
     a.alu_ri("add", R11, 128)
     a.alu_ri("add", RDX, 128)
@@ -184,7 +184,7 @@ fn rq6kz_row(mut a Asm, r int)
     # The super-block eight rows on: rows lie too far apart for the hardware's prefetch.
     for o in [0, 64, 128, 192]
         a.prefetch(at_index(R10, Z6_RB, 8, o), 1)
-    rq6kz_d(mut a, r, 208)
+    rq6kz_d(mut a, Z6_D + 8 * r, 208)
     a.zpmovsxbd_m(0, at(R10, 192))
     a.zstore(at(RBX, Z6_S + 64 * r), 0)
     a.vpmovsxbw_m(1, 0, at(R10, 192))
@@ -212,16 +212,8 @@ fn rq6kz_row(mut a Asm, r int)
 fn rqxkz_row(mut a Asm, r int)
     for o in [0, 64, 128]
         a.prefetch(at_index(R10, Z6_RB, 8, o), 1)
-    rq6kz_d(mut a, r, 0)
-    a.zbcastd_m(0, at(R10, 4))
-    a.zpsrlvd_m(0, 0, at(RBX, Z6_SL))
-    a.zpandd_b(0, 0, at(RBX, 48))
-    a.zbcastd_m(1, at(R10, 0))
-    a.zpsrlvd_m(1, 1, at(RBX, Z6_SR))
-    a.zpandd_b(1, 1, at(RBX, 52))
-    a.zpslld_i(1, 1, 4)
-    a.zpord(0, 0, 1)
-    a.zpsubd_b(0, 0, at(RBX, 56))
+    rq6kz_d(mut a, Z6_D + 8 * r, 0)
+    rqxkz_scales(mut a, Z6_SL, 48)
     a.zstore(at(RBX, Z6_S + 64 * r), 0)
     a.zbcast16_m(3, at(RBX, Z6_N))
     for q in 0..2
@@ -234,18 +226,31 @@ fn rqxkz_row(mut a Asm, r int)
         a.zstore(at(RBX, Z6_W + 256 * r + 128 * q), 1)
         a.zstore(at(RBX, Z6_W + 256 * r + 128 * q + 64), 0)
 
+## The eight `ls - 32` of the IQ4_XS super-block at r10 as doublewords in zmm0: the shifts at `sl` and 64 on, the doublewords 15, 3 and 32
+## at `c` of the scratch.
+fn rqxkz_scales(mut a Asm, sl int, c int)
+    a.zbcastd_m(0, at(R10, 4))
+    a.zpsrlvd_m(0, 0, at(RBX, sl))
+    a.zpandd_b(0, 0, at(RBX, c))
+    a.zbcastd_m(1, at(R10, 0))
+    a.zpsrlvd_m(1, 1, at(RBX, sl + 64))
+    a.zpandd_b(1, 1, at(RBX, c + 4))
+    a.zpslld_i(1, 1, 4)
+    a.zpord(0, 0, 1)
+    a.zpsubd_b(0, 0, at(RBX, c + 8))
+
 ## Where four columns from `4 m` of block `j` are in a row's 256 IQ4_XS weights.
 fn rqxkz_at(j int, m int) int
     128 * (j / 4) + 64 * (m / 4) + 16 * (j % 4) + 4 * (m % 4)
 
-## The half at r10 + `o` as row `r`'s double.
-fn rq6kz_d(mut a Asm, r int, o int)
+## The half at r10 + `o` as a double at `d` of the scratch.
+fn rq6kz_d(mut a Asm, d int, o int)
     a.movzx16_rm(RAX, at(R10, o))
     a.vmovd_xr(0, RAX)
     a.vcvtph2ps_y(0, 0)
     a.vcvtps2pd(0, 0)
     a.vmovq_rx(RAX, 0)
-    a.mov_mr(at(RBX, Z6_D + 8 * r), RAX)
+    a.mov_mr(at(RBX, d), RAX)
 
 ## The eight rows of the scratch against the run at rsi, its groups' `-xs` at rcx: `isum` in zmm24 up.
 fn rq6kz_dot(mut a Asm)
@@ -284,9 +289,9 @@ fn rqxkz_dot(mut a Asm)
             a.zpmulld_b(16 + r, 16 + r, at(RBX, Z6_S + 64 * r + 4 * j))
             a.zpaddd(24 + r, 24 + r, 16 + r)
 
-## Row `r`'s 16 sums folded into its doubles at rax, `sx` at rdx: `acc = acc + (d * sx) * isum`, or for IQ4_XS
+## Row `r`'s 16 sums folded into its doubles at rax, `sx` at rdx and its `d` at `d` of the scratch: `acc = acc + (d * sx) * isum`, or for IQ4_XS
 ## `acc + sx * (d * isum)`.
-fn rq6kz_fold(mut a Asm, r int, xs bool)
+fn rq6kz_fold(mut a Asm, r int, xs bool, d int)
     for h in 0..2
         if h == 0
             a.zcvtdq2pd(0, 24 + r)
@@ -295,9 +300,9 @@ fn rq6kz_fold(mut a Asm, r int, xs bool)
             a.zcvtdq2pd(0, 0)
         a.zload(1, at(RDX, 64 * h))
         if xs
-            a.zmulpd_b(0, 0, at(RBX, Z6_D + 8 * r))
+            a.zmulpd_b(0, 0, at(RBX, d))
         else
-            a.zmulpd_b(1, 1, at(RBX, Z6_D + 8 * r))
+            a.zmulpd_b(1, 1, at(RBX, d))
         a.zmulpd(0, 1, 0)
         a.zaddpd_m(0, 0, at(RAX, 64 * h))
         a.zstore(at(RAX, 64 * h), 0)

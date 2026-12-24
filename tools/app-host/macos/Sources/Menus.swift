@@ -68,26 +68,82 @@ func menuItem(_ e: [String: Any], target: AnyObject, action: Selector) -> NSMenu
 
 /// std.app.50: the screen's menu bar while the app has menus: the application menu, a standard Edit
 /// menu unless the app has its own, the app's menus, and a standard Window menu unless it has one.
-/// SwiftUI owns the menu bar otherwise, and puts its own back at times, so ours is set again then.
+/// SwiftUI owns the menu bar otherwise, and puts its own back at times: it sets another menu, or changes the items of
+/// the one that is there (kksimp/ail#3185). Ours is put back then.
 final class MenuBar: NSObject {
     static let shared = MenuBar()
     private var bar: NSMenu?
+    /// The bar's own items and their menus, to see and undo a change made in place.
+    private var items: [(NSMenuItem, NSMenu?)] = []
     private var watch: NSKeyValueObservation?
+    private var checking = false
+    private var repairs: [Date] = []
 
     func show(_ menus: [[String: Any]]) {
         if menus.isEmpty && bar == nil { return }
-        bar = build(menus)
+        let b = build(menus)
+        bar = b
+        items = b.items.map { ($0, $0.submenu) }
         keep()
-        if watch == nil {
-            watch = NSApp.observe(\.mainMenu) { _, _ in
-                DispatchQueue.main.async { MenuBar.shared.keep() }
+        if watch == nil { begin() }
+        settle()
+    }
+
+    /// Looks at the bar whenever something may have changed it.
+    private func begin() {
+        watch = NSApp.observe(\.mainMenu) { _, _ in MenuBar.shared.check() }
+        let center = NotificationCenter.default
+        for name in [NSMenu.didAddItemNotification, NSMenu.didRemoveItemNotification, NSMenu.didChangeItemNotification] {
+            center.addObserver(forName: name, object: nil, queue: nil) { n in
+                if n.object as? NSMenu === MenuBar.shared.bar { MenuBar.shared.check() }
             }
+        }
+        for name in [NSApplication.didFinishLaunchingNotification, NSApplication.didBecomeActiveNotification,
+                     NSWindow.didBecomeMainNotification] {
+            center.addObserver(forName: name, object: nil, queue: nil) { _ in MenuBar.shared.settle() }
         }
     }
 
-    /// Puts the app's menu bar back when something else replaced it.
+    /// SwiftUI sets up its bar some time after the app starts or comes to the front, not always in a way that is
+    /// announced, so look again for a while.
+    private func settle() {
+        for after in [0.0, 0.1, 0.5, 1.0, 2.0, 5.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + after) { MenuBar.shared.keep() }
+        }
+    }
+
+    /// Looks at the bar once the change under way is over; at most once a second when it is changed again and again.
+    private func check() {
+        if checking { return }
+        checking = true
+        repairs.removeAll { $0.timeIntervalSinceNow < -1 }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (repairs.count < 10 ? 0 : 1)) {
+            self.checking = false
+            self.keep()
+        }
+    }
+
+    /// Puts the app's menu bar back when something else replaced or changed it.
     func keep() {
-        if let b = bar, NSApp.mainMenu !== b { NSApp.mainMenu = b }
+        guard let b = bar else { return }
+        let whole = b.items.count == items.count
+            && zip(b.items, items).allSatisfy { $0 === $1.0 && $0.submenu === $1.1 && !$0.isHidden }
+        if whole && NSApp.mainMenu === b { return }
+        MenuReport.changed(whole ? "another menu" : "changed in place")
+        repairs.append(Date())
+        if !whole {
+            for (item, menu) in items {
+                // AppKit raises an exception for an item, or a menu, that is still in another place.
+                if let other = item.menu, other !== b { other.removeItem(item) }
+                item.isHidden = false
+                if item.submenu !== menu {
+                    if let holder = menu?.supermenu?.items.first(where: { $0.submenu === menu }) { holder.submenu = nil }
+                    item.submenu = menu
+                }
+            }
+            b.items = items.map { $0.0 }
+        }
+        if NSApp.mainMenu !== b { NSApp.mainMenu = b }
     }
 
     /// A shortcut without Command (`f5`, `alt+up`) that AppKit gave the focused view first.
@@ -202,6 +258,43 @@ final class MenuBar: NSObject {
     @objc func settings(_ sender: NSMenuItem) {
         Outbox.shared.send("key", ["id": Model.shared.focus, "text": ",", "meta": true,
                                    "ctrl": false, "alt": false, "shift": false])
+    }
+}
+
+/// For menu-check.sh: `AIL_APP_MENU_REPORT=FILE` appends what the menu bar holds twice a second for 12 seconds, and
+/// each repair, then quits.
+enum MenuReport {
+    static let path = ProcessInfo.processInfo.environment["AIL_APP_MENU_REPORT"] ?? ""
+    private static let start = Date()
+
+    static func titles() -> String {
+        (NSApp.mainMenu?.items ?? []).map { i in
+            let keys = (i.submenu?.items ?? []).filter { !$0.keyEquivalent.isEmpty }.count
+            return "\(i.submenu?.title ?? i.title)(\(keys))"
+        }.joined(separator: " ")
+    }
+
+    static func begin() {
+        if path.isEmpty { return }
+        for i in 0..<24 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) / 2) {
+                line("bar \(NSApp.isActive ? "front" : "back") \(titles())")
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { NSApp.terminate(nil) }
+    }
+
+    static func changed(_ how: String) {
+        if !path.isEmpty { line("repair (\(how)) \(titles())") }
+    }
+
+    private static func line(_ s: String) {
+        let text = String(format: "%5.1f ", Date().timeIntervalSince(start)) + s + "\n"
+        if !FileManager.default.fileExists(atPath: path) { FileManager.default.createFile(atPath: path, contents: nil) }
+        guard let f = FileHandle(forWritingAtPath: path) else { return }
+        f.seekToEndOfFile()
+        f.write(Data(text.utf8))
+        try? f.close()
     }
 }
 

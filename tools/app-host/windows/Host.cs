@@ -1548,6 +1548,33 @@ class GpuWindow : Control
         v.Invalidate();
     }
 
+    /// The stamp of the ops a `gpuask` waits for, -1 for none (std.gfx3d.54).
+    public int Want = -1;
+
+    /// `{"t":"gpuask","id":I,"stamp":N}` (std.gfx3d.54): once the canvas has the ops stamped N, which may
+    /// come after this line, draw them into the overlay and say which buffer holds them, so that the
+    /// program blends them over the frame they belong to.
+    public static void Asked(CanvasView v, string id, int stamp)
+    {
+        if (v == null || v.Gpu == null) return;
+        v.Gpu.Want = stamp;
+        Due(v, id);
+    }
+
+    /// Answers a waiting `gpuask` when the canvas's ops end with its stamp: a clear shade of no size.
+    public static void Due(CanvasView v, string id)
+    {
+        if (v == null || v.Gpu == null || v.Gpu.Want < 0) return;
+        GpuWindow g = v.Gpu;
+        int have = -1;
+        foreach (Op op in v.Ops) { var s = op as ShadeOp; if (s != null && s.W == 0 && s.H == 0) have = s.Color; }
+        if (have != g.Want) return;
+        g.Want = -1;
+        if (g.Stale) g.Overlay(v);
+        uint gen = g.gen; // a local: CS1690 on a field of a Control
+        Reply(id, 0, "o " + gen.ToString(CultureInfo.InvariantCulture) + " " + g.buf);
+    }
+
     /// `{"t":"gpupresented"}`: bring the overlay up to date, wait for the compositor and ask for the next frame.
     public static void Presented(CanvasView v, string id)
     {
@@ -2594,7 +2621,7 @@ class HostForm : Form
             case "Canvas":
                 var cv = (CanvasView)leaves[idx++];
                 cv.Ops = n.Ops;
-                if (cv.Gpu != null) cv.Gpu.Stale = true;
+                if (cv.Gpu != null) { cv.Gpu.Stale = true; GpuWindow.Due(cv, n.Id); }
                 cv.Invalidate();
                 cv.RecheckPointer();
                 cv.PlaceIme();
@@ -2857,6 +2884,13 @@ static class Program
                         Surfaces.Remove(oid);
                         if (c != null) c.Invalidate();
                     });
+                    continue;
+                }
+                if (kind == "gpuask")
+                {
+                    string aid = Json.Text(Json.Get(obj, "id"));
+                    int stamp = (int)Json.Num(Json.Get(obj, "stamp"));
+                    form.BeginInvoke((Action)delegate { GpuWindow.Asked(form.CanvasFor(aid), aid, stamp); });
                     continue;
                 }
                 if (kind == "gpupresented")

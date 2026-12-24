@@ -31,8 +31,8 @@ pub error struct UrlError "bad URL \"{self.text}\": {self.why} (at {self.at})"
     pub at int
 
 ## A URL or a relative reference, split into its parts (std.url.2). A part
-## that is absent is "" (`port` is `none`). `scheme` and `host` are lower
-## case; `host` holds an IPv6 address without its brackets.
+## that is absent is "" (`port` is `none`). The ASCII letters of `scheme`
+## and `host` are lower case; `host` holds an IPv6 address without its brackets.
 pub struct Url
     pub scheme str = ""
     pub user str = ""
@@ -57,7 +57,7 @@ pub fn parse(s str) Url ! UrlError
     mut pos := 0
     mut scheme := ""
     if k := scheme_end(cs)
-        scheme = cut(s, 0, k).to_lower()
+        scheme = lower_ascii(cut(s, 0, k))
         pos = k + 1
     else
         first_stop := part_end(cs, 0, "/?#")
@@ -80,7 +80,7 @@ pub fn parse(s str) Url ! UrlError
         if hp < stop and cs[hp] == '['
             close := find_char(cs, hp, stop, ']') else
                 return UrlError(kind: BadHost, why: WHY_CLOSE, text: s, at: hp)
-            host = cut(s, hp + 1, close).to_lower()
+            host = lower_ascii(cut(s, hp + 1, close))
             if not ipv6_like(host)
                 return UrlError(kind: BadHost, why: WHY_IPV6, text: s, at: hp + 1)
             if close + 1 < stop
@@ -89,7 +89,7 @@ pub fn parse(s str) Url ! UrlError
                 port_at = close + 2
         else
             colon := find_char(cs, hp, stop, ':') else stop
-            host = cut(s, hp, colon).to_lower()
+            host = lower_ascii(cut(s, hp, colon))
             if colon < stop
                 port_at = colon + 1
         if port_at >= 0 and port_at < stop
@@ -163,7 +163,13 @@ pub fn join_path(base str, parts List[str]) str ! UrlError
     for part in parts
         for seg in part.split("/")
             if seg != ""
-                segs.push(escape(seg, MODE_SEGMENT))
+                # std.url.6: `%2e` is a dot to many servers, so a whole dot
+                # segment written that way is applied too, not passed on.
+                plain := seg.replace("%2e", ".").replace("%2E", ".")
+                if plain == "." or plain == ".."
+                    segs.push(plain)
+                else
+                    segs.push(escape(seg, MODE_SEGMENT))
     if segs.len() == 0
         return write_url(u)
     mut head := u.path
@@ -282,6 +288,10 @@ fn write_url(u Url) str
             out.push(":{pn}")
         if u.path != "" and not u.path.starts_with("/")
             out.push("/")
+    elif u.path.starts_with("//")
+        # std.url.4, RFC 3986 section 3.3: without an authority a path starting
+        # `//` would be read back as one, naming a different host.
+        out.push("/.")
     elif u.scheme == "" and first_segment_has_colon(u.path)
         out.push("./")
     out.push(u.path)
@@ -469,38 +479,50 @@ fn merge_paths(base Url, rel str) str
     head := base.path.slice(0, slash + 1)
     "{head}{rel}"
 
-## `p` with its `.` and `..` segments applied (std.url.5).
+## `p` with its `.` and `..` segments applied (std.url.5): RFC 3986 section
+## 5.2.4, a segment at a time, so a long path takes time in proportion to it.
 fn remove_dots(p str) str
     if not p.contains(".")
         return p
-    mut input := p
+    parts := p.split("/")
+    n := parts.len()
+    mut i := 0
+    # Leading `./` and `../` of a relative path are dropped.
+    while i < n - 1 and is_dot(parts[i])
+        i += 1
+    # Each entry of `out` is a segment with the `/` in front of it, if any.
     mut out := List[str]()
-    while input != ""
-        if a := input.strip_prefix("../")
-            input = a
-        elif b := input.strip_prefix("./")
-            input = b
-        elif input.starts_with("/./")
-            input = input.slice(2, input.len())
-        elif input == "/."
-            input = "/"
-        elif input.starts_with("/../")
-            input = input.slice(3, input.len())
-            out = drop_last(out)
-        elif input == "/.."
-            input = "/"
-            out = drop_last(out)
-        elif input == "." or input == ".."
-            input = ""
+    if not is_dot(parts[i]) and parts[i] != ""
+        out.push(parts[i])
+    for j in i + 1..n
+        seg := parts[j]
+        if is_dot(seg)
+            if seg == ".."
+                _ := out.pop()
+            if j == n - 1
+                out.push("/")
         else
-            start := if input.starts_with("/") then 1 else 0
-            rest := input.slice(start, input.len())
-            k := rest.find("/") else rest.len()
-            out.push(input.slice(0, start + k))
-            input = input.slice(start + k, input.len())
+            out.push("/{seg}")
     out.join("")
 
-fn drop_last(xs List[str]) List[str]
-    if xs.len() == 0
-        return xs
-    xs[..xs.len() - 1]
+fn is_dot(seg str) bool
+    seg == "." or seg == ".."
+
+## `s` with `A` to `Z` in lower case and every other character as it is
+## (std.url.3): Unicode case rules would turn some non-ASCII letters into ASCII
+## ones, and so one host name into another.
+fn lower_ascii(s str) str
+    mut upper := false
+    for c in s.chars()
+        if c >= 'A' and c <= 'Z'
+            upper = true
+    if not upper
+        return s
+    mut out := List[char]()
+    for c in s.chars()
+        k := c.code()
+        if k >= 65 and k <= 90
+            out.push(char.from_code(k + 32) else c)
+        else
+            out.push(c)
+    out.join("")

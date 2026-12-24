@@ -1,0 +1,168 @@
+## What a frame leaves out (std.gfx3d.11, .27): `Sight.sees` agrees with
+## `Camera.sees` on turned, scaled boxes all around the camera, and with a
+## shadow reach only the items over the map's square go into the shadow map.
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 4.0, 30.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.5)
+    low, high := gfx3d.box(1.0, 2.0, 3.0).bounds()
+    mut items := List[gfx3d.Instance]()
+    mut seed := 11
+    for n in 0..4000
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        x := (seed / 256 % 2000).to_float() / 10.0 - 100.0
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        z := (seed / 256 % 2000).to_float() / 10.0 - 100.0
+        mut item := gfx3d.Instance(mesh: 0, at: gfx3d.v3(x, 0.0, z), color: 0x808080, turn: x * 0.1)
+        if n % 3 == 0
+            item.pitch = z * 0.05
+            item.roll = x * 0.02
+        if n % 4 == 0
+            item.scale = gfx3d.v3(2.0, 0.5, 1.0 + z.abs() * 0.01)
+        if n % 10 == 0
+            item.casts = false
+        if n % 25 == 0
+            item.alpha = 0.5
+        items.push(item)
+    sight := cam.sight()
+    mut same := 0
+    mut seen := List[int]()
+    for n, item in items.enumerate()
+        a := cam.sees(item.model(), low, high)
+        b := sight.sees(item.span(low, high))
+        if a == b
+            same += 1
+        if b
+            seen.push(n)
+    print("agree on {same} of {items.len()}; {seen.len()} in view")
+    box := items[1].span(low, high)
+    from, to := box.along(gfx3d.v3(0.0, 1.0, 0.0))
+    print("a box 2 tall, unscaled and only turned, spans {to - from:.3} upwards")
+
+    mut scene := gfx3d.scene(cam, items, 0)
+    order := scene.draw_order()
+    print("no shadows: {scene.casters(order, [(low, high)], [false]).len()} casters")
+    scene.light.shadows = true
+    every := scene.casters(order, [(low, high)], [false])
+    print("shadows: {every.len()} casters of {order.len()}")
+    scene.light.shadow_reach = 20.0
+    near := scene.casters(order, [(low, high)], [false])
+    print("with a reach of 20: {near.len() < every.len() / 4} {near.len() > 0}")
+    # The same light matrix whichever way the map's items were chosen, and a
+    # plan that maps only the near ones.
+    whole := scene.plan(order, seen)
+    lean := scene.plan(order, seen, casters: near)
+    mut mapped := 0
+    for run in lean.map
+        mapped += run.count
+    print("mapped {mapped == near.len()} drawn the same {whole.main.len() == lean.main.len()}")
+    print("records {(lean.records.len() / gfx3d.INSTANCE_BYTES) == near.len() + seen.len()}")
+
+    # Where the items are, worked out once for a frame, gives everything that
+    # asks the same answers as working it out each time.
+    placed := scene.placed([(low, high)], [false])
+    mut boxes := 0
+    mut views := 0
+    for n, item in items.enumerate()
+        own := item.span(low, high)
+        held := placed.box(n)
+        if held.mid == own.mid and held.hx == own.hx and held.hy == own.hy and held.hz == own.hz
+            boxes += 1
+        if placed.seen(n, sight) == sight.sees(own)
+            views += 1
+    print("placed: {boxes} of {placed.len()} boxes the same, {views} seen the same")
+    f1, t1 := placed.along(7, gfx3d.v3(0.3, 0.5, -0.2))
+    f2, t2 := items[7].span(low, high).along(gfx3d.v3(0.3, 0.5, -0.2))
+    print("along the same {f1 == f2 and t1 == t2}")
+    mut kept := gfx3d.Places(at: [1.0])
+    scene.place(mut kept, [(low, high)], [false])
+    print("placed into a kept list: {kept.len()}")
+    print("casters the same {scene.casters(order, [(low, high)], [false], placed: placed) == near}")
+    known := scene.plan(order, seen, casters: near, placed: placed)
+    print("records the same {known.records == lean.records}")
+    meshes := [gfx3d.box(1.0, 2.0, 3.0)]
+    lm := scene.light_matrix(meshes)
+    print("light matrix the same {scene.light_matrix(meshes, placed: placed).m == lm.m}")
+    scene.light.shadow_steps = 3
+    far := scene.light_matrix(meshes)
+    plain := scene.shadow_squares(far, meshes)
+    quick := scene.shadow_squares(far, meshes, placed: placed)
+    mut alike := plain.len() == quick.len()
+    for i in 0..plain.len().min(quick.len())
+        if plain[i].matrix.m != quick[i].matrix.m
+            alike = false
+    print("{plain.len()} shadow squares the same {alike}")
+    # The casters' reaches worked out once and handed to both.
+    reaches := scene.light_spans(meshes, placed: placed)
+    print("light matrix from kept reaches the same {scene.light_matrix(meshes, placed: placed, spans: reaches).m == far.m}")
+    kept_squares := scene.shadow_squares(far, meshes, placed: placed, spans: reaches)
+    mut close := plain.len() == kept_squares.len()
+    for i in 0..plain.len().min(kept_squares.len())
+        for k in 0..16
+            if (plain[i].matrix.m[k] - kept_squares[i].matrix.m[k]).abs() > 1.0e-9
+                close = false
+    print("{kept_squares.len()} shadow squares from kept reaches the same {close}")
+
+    # What a renderer keeps between frames (the places, and how far each
+    # caster reaches across the light) answers as working it out afresh does,
+    # whatever changed since the last frame.
+    mut held := gfx3d.Places()
+    print("kept, first frame: {agrees(scene, mut held, meshes, low, high)}")
+    print("kept, nothing changed: {agrees(scene, mut held, meshes, low, high)}")
+    for n in 0..50
+        scene.items[n * 7].at = gfx3d.v3(n.to_float() * 0.5, 1.0, 3.0 - n.to_float())
+        scene.items[n * 7].turn = 0.3 * n.to_float()
+    print("kept, 50 items moved: {agrees(scene, mut held, meshes, low, high)}")
+    scene.items[11].scale = gfx3d.v3(2.0, 0.5, 3.0)
+    scene.items[12].pitch = 0.7
+    scene.items[13].roll = -0.4
+    print("kept, sizes and turns: {agrees(scene, mut held, meshes, low, high)}")
+    _ := scene.items.remove_at(3)
+    print("kept, an item gone: {agrees(scene, mut held, meshes, low, high)}")
+    scene.items.push(gfx3d.Instance(mesh: 0, at: gfx3d.v3(1.0, 2.0, 3.0), color: 0xff0000))
+    print("kept, an item more: {agrees(scene, mut held, meshes, low, high)}")
+    scene.items[20].casts = false
+    scene.items[21].alpha = 0.5
+    scene.items[22].alpha = 0.0
+    scene.items[23].mesh = -1
+    print("kept, some cast nothing: {agrees(scene, mut held, meshes, low, high)}")
+    scene.items[20].casts = true
+    scene.items[22].alpha = 1.0
+    scene.items[23].mesh = 0
+    print("kept, they cast again: {agrees(scene, mut held, meshes, low, high)}")
+    scene.light.dir = gfx3d.v3(0.5, -0.7, 0.2).unit()
+    print("kept, the light turned: {agrees(scene, mut held, meshes, low, high)}")
+    scene.camera = gfx3d.camera(gfx3d.v3(4.0, 6.0, -9.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.5)
+    print("kept, the camera moved: {agrees(scene, mut held, meshes, low, high)}")
+
+## Whether `held`, placed and reached again for `scene` as it is now, gives the
+## places, the casters, the light's matrix and the shadow squares that working
+## them out afresh gives.
+fn agrees(
+    scene gfx3d.Scene,
+    mut held gfx3d.Places,
+    meshes List[gfx3d.Mesh],
+    low gfx3d.Vec3,
+    high gfx3d.Vec3,
+) bool
+    scene.place(mut held, [(low, high)], [false])
+    scene.reach(mut held, meshes)
+    fresh := scene.placed([(low, high)], [false])
+    if held.at != fresh.at
+        return false
+    order := [n for n in scene.draw_order() if scene.items[n].mesh >= 0]
+    plain := scene.casters(order, [(low, high)], [false], placed: fresh)
+    if scene.casters(order, [(low, high)], [false], placed: held, spans: held.reach) != plain
+        return false
+    lm := scene.light_matrix(meshes, placed: fresh)
+    if scene.light_matrix(meshes, placed: held, spans: held.reach).m != lm.m
+        return false
+    squares := scene.shadow_squares(lm, meshes, placed: fresh)
+    quick := scene.shadow_squares(lm, meshes, placed: held, spans: held.reach)
+    if squares.len() != quick.len()
+        return false
+    for i in 0..squares.len()
+        for k in 0..16
+            if (squares[i].matrix.m[k] - quick[i].matrix.m[k]).abs() > 1.0e-9
+                return false
+    true

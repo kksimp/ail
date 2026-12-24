@@ -1,0 +1,27 @@
+## std.sse.8: a server's chunk size is bounded: one near the largest `int` fails with kind
+## `Protocol` and does not trap.
+use std.net
+use std.net.sse
+
+fn hostile(l net.Listener) !
+    c := l.accept()?
+    _ := c.read_bytes(4096)?
+    c.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n7fffffffffffffff\r\nx\r\n")?
+    c.close()
+
+fn read(url str) str ! sse.SseError
+    mut c := sse.connect(url)?
+    c.set_retries(0)
+    _ := c.next()?
+    "event"
+
+fn outcome(url str) str
+    r := read(url) else err
+        return "{err.kind}"
+    r
+
+fn main() !
+    l := net.listen("127.0.0.1:0")?
+    w := spawn hostile(l)
+    print(outcome("http://{l.addr()}/"))
+    w.wait()?
