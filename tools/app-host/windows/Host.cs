@@ -451,17 +451,41 @@ static class Fonts
         try
         {
             byte[] bytes = Convert.FromBase64String(b64);
+            // The family's name is read from a collection that holds this file alone. `web.Families` is in
+            // order of name, so its last entry is not the newest, and a second face of a family already
+            // there adds no entry at all.
+            string name = "";
+            IntPtr alone = Marshal.AllocCoTaskMem(bytes.Length);
+            try
+            {
+                Marshal.Copy(bytes, 0, alone, bytes.Length);
+                using (PrivateFontCollection one = new PrivateFontCollection())
+                {
+                    one.AddMemoryFont(alone, bytes.Length);
+                    FontFamily[] its = one.Families;
+                    if (its.Length > 0) name = its[0].Name;
+                    foreach (FontFamily f in its) f.Dispose();
+                }
+            }
+            finally { Marshal.FreeCoTaskMem(alone); }
+            if (name.Length == 0) return;
             lock (web)
             {
-                int before = web.Families.Length;
                 IntPtr mem = Marshal.AllocCoTaskMem(bytes.Length);
                 Marshal.Copy(bytes, 0, mem, bytes.Length);
                 web.AddMemoryFont(mem, bytes.Length);
-                FontFamily[] all = web.Families;
-                if (all.Length > before) webFamilies[id] = all[all.Length - 1];
+                foreach (FontFamily f in web.Families)
+                    if (f.Name == name) { webFamilies[id] = f; break; }
             }
         }
         catch (Exception) { }
+    }
+
+    /// The family `web:<id>` draws in, "" when no font was stored under `id`. For WindowTest.cs.
+    public static string WebFamily(string id)
+    {
+        FontFamily f;
+        lock (web) { return webFamilies.TryGetValue(id, out f) ? f.Name : ""; }
     }
 
     static Dictionary<string, string> installed;

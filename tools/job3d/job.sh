@@ -8,15 +8,19 @@ run() { step "$*"; "$@" || { echo "FAILED: $*"; fail=1; }; }
 # Runs the demo in a window by each route: its frame rate, how many frames went
 # which way, and a picture of the window. `capture FILE` takes the picture.
 # `post` is the shared route with ambient occlusion and bloom on (std.gfx3d.45, .46).
+# `lost` (Mac only) is the shared route whose host loses the 90th frame's surface: the
+# program copies from then on, and the window must go on moving.
+routes="shared copy post"
 demo() {
     step "demo, 12 seconds each route (frame rates and the window's pixels)"
     ./ail build tools/job3d/demo.ail -o /tmp/gfx3d_demo || fail=1
-    for route in shared copy post; do
+    for route in $routes; do
         echo "route $route"
         rm -f "/tmp/gfx3d_host_$route.log" "/tmp/gfx3d_demo_$route.png"
-        present=$route; post=0
+        present=$route; post=0; lose=0
         [ "$route" = post ] && { present=shared; post=1; }
-        AIL_ROOT="$PWD" AIL_3D_PRESENT=$present AIL_DEMO_POST=$post AIL_3D_TRACE="/tmp/gfx3d_host_$route.log" \
+        [ "$route" = lost ] && { present=shared; lose=90; }
+        AIL_ROOT="$PWD" AIL_3D_PRESENT=$present AIL_DEMO_POST=$post AIL_3D_TEST_LOSE=$lose AIL_3D_TRACE="/tmp/gfx3d_host_$route.log" \
             /tmp/gfx3d_demo > /tmp/gfx3d_demo.out 2>&1 &
         pid=$!
         sleep 6
@@ -25,6 +29,15 @@ demo() {
         else
             echo "FAILED: cannot capture the window (route $route)"
             fail=1
+        fi
+        if [ "$route" = lost ]; then
+            sleep 2
+            if capture /tmp/gfx3d_demo_lost2.png && ! cmp -s /tmp/gfx3d_demo_lost.png /tmp/gfx3d_demo_lost2.png; then
+                echo "the copied frames go on moving"
+            else
+                echo "FAILED: the window stood still after a lost surface"
+                fail=1
+            fi
         fi
         sleep 6
         kill "$pid" 2>/dev/null
@@ -36,6 +49,7 @@ demo() {
         case "$route" in
             shared|post) echo "$counts" | grep -Eq "^[1-9][0-9]* frames shared, 0 copied$" || { echo "FAILED: the shared route copied frames: $counts"; fail=1; } ;;
             copy) echo "$counts" | grep -Eq "^0 frames shared, [1-9][0-9]* copied$" || { echo "FAILED: the copy route did not copy: $counts"; fail=1; } ;;
+            lost) echo "$counts" | grep -Eq "^[1-9][0-9]* frames shared, [1-9][0-9]* copied$" || { echo "FAILED: a lost surface did not turn to copying: $counts"; fail=1; } ;;
         esac
     done
 }
@@ -88,6 +102,7 @@ if [ "${1:-linux}" = mac ]; then
         win=$(swift tools/job3d/winid.swift AILAppHost 2>/dev/null)
         [ -n "$win" ] && screencapture -x -o -l"$win" "$1"
     }
+    routes="shared copy post lost"
     demo
 elif command -v Xvfb >/dev/null 2>&1 && command -v import >/dev/null 2>&1; then
     run tools/app-host/linux/run.sh

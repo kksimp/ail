@@ -221,6 +221,8 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
                 if !Surfaces.attach(obj) {
                     FileHandle.standardError.write("AIL App Host: cannot map the surface\n".data(using: .utf8)!)
                 }
+                // std.gfx3d.9: a view that gave up on the direct route shows its copied frames.
+                GpuSurfaces.copied(text(obj, "id"))
                 return true
             }
             if kind == "text" {

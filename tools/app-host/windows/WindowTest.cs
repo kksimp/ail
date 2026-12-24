@@ -1,5 +1,5 @@
 // Works the Windows host's own window from inside its process: the menu bar (std.app.50), dropped files
-// (std.app.51) and views sent faster than they are drawn (std.app.40). It sends no mouse or keyboard input and reads no screen, so it also runs on a machine where nobody
+// (std.app.51), web fonts (std.app.3) and views sent faster than they are drawn (std.app.40). It sends no mouse or keyboard input and reads no screen, so it also runs on a machine where nobody
 // is signed in, such as an SSH session. window-test.ps1 compiles it together with Host.cs.
 //   WindowTest.exe [PICTURE.png]     the window with its menu bar is drawn into PICTURE.png
 // Prints `window test: GREEN`, or `window test: RED ...` and exits 1.
@@ -262,6 +262,33 @@ static class WindowTest
     }
 
     [STAThread]
+    /// Web fonts (std.app.3): each id draws in the family of its own file, whatever the order of the names.
+    static void WebFonts()
+    {
+        string dir = Environment.GetFolderPath(Environment.SpecialFolder.Fonts);
+        string[][] files = {
+            new[] { "t", "times.ttf", "Times New Roman" },
+            new[] { "a", "arial.ttf", "Arial" },
+            new[] { "c", "cour.ttf", "Courier New" },
+            new[] { "b", "arialbd.ttf", "Arial" },
+        };
+        foreach (string[] one in files)
+        {
+            string file = Path.Combine(dir, one[1]);
+            if (!File.Exists(file)) { Console.WriteLine("skip web fonts: no " + file); return; }
+            Fonts.Store(one[0], Convert.ToBase64String(File.ReadAllBytes(file)));
+        }
+        var saw = new StringBuilder();
+        bool right = true;
+        foreach (string[] one in files)
+        {
+            string got = Fonts.WebFamily(one[0]);
+            saw.Append(one[0] + "=" + got + " ");
+            right = right && got == one[2];
+        }
+        Check("each web font draws in its own family, in any order of names", right, saw.ToString());
+    }
+
     static int Main(string[] args)
     {
         // The host's events come here, not to standard output.
@@ -276,6 +303,7 @@ static class WindowTest
                 form.Show();
                 Application.DoEvents();
                 Steps(form, args.Length > 0 ? args[0] : "");
+                WebFonts();
                 Flood(form);
             }
         }
