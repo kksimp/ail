@@ -841,7 +841,15 @@ pub fn Renderer.render(mut self, scene gfx3d.Scene, w int, h int) image.Image ! 
             self.render_to(scene, w, h, block) else err
                 mem.free(block)
                 return err
-            out = [block.offset(i).read() for i in 0..w * h * 4]
+            # Eight bytes at a time: a byte at a time is 100 ms for a full
+            # HD picture.
+            size := w * h * 4
+            out.reserve(size)
+            words := mem.cast(block, 0)
+            for i in 0..size / 8
+                out.push_i64_le(words.offset(i).read())
+            for i in size / 8 * 8..size
+                out.push(block.offset(i).read())
             mem.free(block)
     else
         out = if self.changes(scene) then self.rasterize(
