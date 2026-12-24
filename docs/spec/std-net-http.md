@@ -388,8 +388,8 @@ and modification time of the file sent), `last-modified` (`Wed, 21 Oct 2015
 07:28:00 GMT`, whole seconds) and `accept-ranges: bytes`. A request with
 `if-none-match` is answered `304` with those headers and no body when it
 lists the tag (weak comparison) or `*`; without `if-none-match`, a valid
-`if-modified-since` at or after the modification time gives `304`; an
-unreadable date is ignored. *(ADR 1287)*
+`if-modified-since` at or after the modification time gives `304`; it is read in
+the three forms of RFC 9110 section 5.6.7, and an unreadable date is ignored. *(ADR 1287)*
 **http.file.4** — With `Options.precompressed` (the default), a file `NAME`
 with a neighbour `NAME.br` or `NAME.gz` is answered with the neighbour's bytes
 and `content-encoding` `br` or `gzip` when `accept-encoding` names that
@@ -450,7 +450,7 @@ A file with a neighbour also gets `vary: accept-encoding`.
 
 #### More on http.file.5
 
-A start at or past the size, or `-0`, is `416` with `content-range: bytes */SIZE`. A range of another unit, one that is malformed, one with `B` before `A`, and a list of ranges are ignored: the answer is `200` with the whole body. `if-range` makes the range count only when it equals `last-modified`; an entity tag never does, as the tag is weak.
+A start at or past the size, or `-0`, is `416` with `content-range: bytes */SIZE`. A range of another unit, one that is malformed, one with `B` before `A`, and a list of ranges are ignored: the answer is `200` with the whole body. `if-range` makes the range count only when it equals `last-modified`; an entity tag never does, as the tag is weak. A number of any length counts, and `HEAD` has no ranges (RFC 9110 section 14.2).
 
 ### `http.mw` reference
 
