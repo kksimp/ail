@@ -385,14 +385,61 @@ fn records(b bytes, i0 int, n int)(List[Record], int) ! DnsError
         if i + len > b.len()
             return dns_fail(-1, "malformed reply")
         mut data := b[i..i + len]
-        # Names inside NS, CNAME and SOA data may point into the message:
-        # write them out whole so the record stands alone.
-        if kind == NS or kind == CNAME
-            nm := read_name(b, i, b) else return dns_fail(-1, "malformed reply")
-            data = wire_name(nm.0)?
+        if shape := name_shape(kind)
+            if len > 0
+                data = whole_names(b, i, i + len, shape) else return dns_fail(-1, "malformed reply")
         out.push(Record(name: got.0, kind: kind, class: class, ttl: ttl, data: data))
         i += len
     (out, i)
+
+## The record types whose data holds names that may point into the message (RFC 3597 section 4, and
+## SRV, which older servers compress): the bytes before the names, and how many names there are.
+fn name_shape(kind int)(int, int)?
+    match kind
+        2 | 5 | 12 | 39 => (0, 1)
+        6 => (0, 2)
+        15 => (2, 1)
+        33 => (6, 1)
+        _ => none
+
+## The record data at `i` up to `end` with its names written out, so the record stands alone.
+fn whole_names(b bytes, i int, end int, shape (int, int)) bytes?
+    mut at := i + shape.0
+    if at > end
+        return none
+    mut out := [b[i..at]]
+    for _ in 0..shape.1
+        name, after := name_bytes(b, at)?
+        out.push(name)
+        at = after
+    if at > end
+        return none
+    out.push(b[at..end])
+    bytes.concat(out)
+
+## The name at `i0` in wire form without pointers, and the offset after it.
+fn name_bytes(b bytes, i0 int)(bytes, int)?
+    mut out := List[bytes]()
+    mut i := i0
+    mut after := -1
+    mut jumps := 0
+    while i < b.len()
+        n := b[i].to_int()
+        if n >= 192
+            if i + 1 >= b.len() or jumps == 32
+                return none
+            if after < 0
+                after = i + 2
+            jumps += 1
+            i = ((n & 63) << 8) | b[i + 1].to_int()
+            continue
+        if i + 1 + n > b.len()
+            return none
+        out.push(b[i..i + 1 + n])
+        i += 1 + n
+        if n == 0
+            return (bytes.concat(out), if after >= 0 then after else i)
+    none
 
 fn udp_exchange(addr str, q bytes, id int, ms int) bytes ! DnsError
     u := net.udp("0.0.0.0:0") else err
