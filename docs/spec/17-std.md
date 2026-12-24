@@ -2303,9 +2303,9 @@ chunk-size line or a trailer), `413` for a body over 16 MiB or over 16 MiB of ch
 seconds to send a whole request, `501` for a transfer coding other than
 `chunked`, and `505` for another HTTP version. `Expect: 100-continue` is
 answered with `100 Continue`. `Request.path` is the target before `?`, as
-sent; `query` is the rest, split at `&` and `=`, with `%XX` and `+`
+sent; a target `http://HOST/PATH` (RFC 9112 section 3.2.2) gives `/PATH`, and `HOST` as the `host` header; `query` is the rest, split at `&` and `=`, with `%XX` and `+`
 decoded (a repeated key keeps its last value); header names are lowercase
-and a repeated header's values are joined with `, `; `body` is the decoded
+and a repeated header's values are joined with `, ` (`Cookie` with `; `); `body` is the decoded
 body as text, bytes that aren't UTF-8 as U+FFFD; `peer` is the client's
 address. *(ADR 0419)*
 
