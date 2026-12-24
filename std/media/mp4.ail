@@ -524,11 +524,11 @@ fn rd_be(b bytes, at int, n int) int
 fn name_at(b bytes, at int) str
     if at >= 0 and at + 4 <= b.len() then b[at..at + 4].text() else ""
 
-## A table's entry count, checked against the bytes from `at` to the end of the file (`width`
+## A table's entry count, checked against the bytes from `at` to `e`, the end of its box (`width`
 ## bytes an entry).
-fn entries(b bytes, at int, count int, width int) int ! ReadError
-    if count > (b.len() - at).max(0) / width
-        return ReadError(why: "a table of {count} entries runs past the end of the file")
+fn entries(at int, e int, count int, width int) int ! ReadError
+    if count > (e - at).max(0) / width
+        return ReadError(why: "a table of {count} entries runs past the end of its box")
     count
 
 ## The boxes in `b[a..e]`: (name, start of the contents, end).
@@ -598,10 +598,11 @@ fn track(b bytes, ts int, te int) Track ! ReadError
     )
     es, ee := child(b, ts, te, "edts")
     if es >= 0
-        ls, _ := child(b, es, ee, "elst")
+        ls, le := child(b, es, ee, "elst")
         if ls >= 0
             v := byte_at(b, ls)
-            count := entries(b, ls + 8, rd_be(b, ls + 4, 4), if v == 1 then 20 else 12)?
+            ## entries the box has no room for are left out, as FFmpeg does, so the file still plays
+            count := rd_be(b, ls + 4, 4).min((le - ls - 8).max(0) / (if v == 1 then 20 else 12))
             mut at := ls + 8
             for _ in 0..count
                 sat := if v == 1 then at + 8 else at + 4
@@ -654,7 +655,7 @@ fn track(b bytes, ts int, te int) Track ! ReadError
             if cb >= 0
                 t.config = b[cb..ce]
     ## sample sizes
-    zs, _ := child(b, ss, se, "stsz")
+    zs, ze := child(b, ss, se, "stsz")
     mut sizes := List[int]()
     if zs >= 0
         fixed := rd_be(b, zs + 4, 4)
@@ -662,18 +663,18 @@ fn track(b bytes, ts int, te int) Track ! ReadError
         if fixed != 0 and count > b.len() / fixed
             return ReadError(why: "{count} samples of {fixed} bytes don't fit the file")
         if fixed == 0
-            _ := entries(b, zs + 12, count, 4)?
+            _ := entries(zs + 12, ze, count, 4)?
         for i in 0..count
             sizes.push(if fixed != 0 then fixed else rd_be(b, zs + 12 + 4 * i, 4))
     else
-        z2, _ := child(b, ss, se, "stz2")
+        z2, z2e := child(b, ss, se, "stz2")
         if z2 >= 0
             field := byte_at(b, z2 + 7)
             if field != 4 and field != 8 and field != 16
                 return ReadError(why: "a stz2 field of {field} bits")
             count := rd_be(b, z2 + 8, 4)
-            if count > (b.len() - z2 - 12).max(0) * 8 / field
-                return ReadError(why: "a table of {count} entries runs past the end of the file")
+            if count > (z2e - z2 - 12).max(0) * 8 / field
+                return ReadError(why: "a table of {count} entries runs past the end of its box")
             for i in 0..count
                 v := if field == 16
                     rd_be(b, z2 + 12 + 2 * i, 2)
@@ -684,20 +685,20 @@ fn track(b bytes, ts int, te int) Track ! ReadError
                 sizes.push(v)
     ## chunk offsets
     mut chunks := List[int]()
-    cs, _ := child(b, ss, se, "stco")
+    cs, ce := child(b, ss, se, "stco")
     if cs >= 0
-        for i in 0..entries(b, cs + 8, rd_be(b, cs + 4, 4), 4)?
+        for i in 0..entries(cs + 8, ce, rd_be(b, cs + 4, 4), 4)?
             chunks.push(rd_be(b, cs + 8 + 4 * i, 4))
     else
-        c6, _ := child(b, ss, se, "co64")
+        c6, c6e := child(b, ss, se, "co64")
         if c6 >= 0
-            for i in 0..entries(b, c6 + 8, rd_be(b, c6 + 4, 4), 8)?
+            for i in 0..entries(c6 + 8, c6e, rd_be(b, c6 + 4, 4), 8)?
                 chunks.push(rd_be(b, c6 + 8 + 8 * i, 8))
     ## samples to chunks: runs of (first chunk, samples a chunk)
-    sc, _ := child(b, ss, se, "stsc")
+    sc, sce := child(b, ss, se, "stsc")
     mut runs := List[(int, int)]()
     if sc >= 0
-        for i in 0..entries(b, sc + 8, rd_be(b, sc + 4, 4), 12)?
+        for i in 0..entries(sc + 8, sce, rd_be(b, sc + 4, 4), 12)?
             first := rd_be(b, sc + 8 + 12 * i, 4) - 1
             ## the runs go up through the chunks (ISO/IEC 14496-12, 8.7.4)
             if first < 0 or (runs.len() > 0 and first <= runs[runs.len() - 1].0)

@@ -283,9 +283,19 @@ fn pty_win_fn(name str) int
 
 ## `win_launch`'s last step for a pseudo console: the process handle, our pipe ends at
 ## `st + 32` and `+ 40`, the console at `st + PTY_ST_CON` and the process id at `+ 56`;
-## 0 with the error slot set when it can't start. A `limited` child joins a job, left at
-## `st`, before it runs.
-fn pty_win_create(cmd str, app int, wline int, wenv int, wcwd int, st int, limited bool, at str) int
+## 0 with the error slot set when it can't start. The child joins a job (`mw_job_new`
+## with `tree` and `limited`), left at `st`, before it runs.
+fn pty_win_create(
+    cmd str,
+    app int,
+    wline int,
+    wenv int,
+    wcwd int,
+    st int,
+    tree bool,
+    limited bool,
+    at str,
+) int
     create := pty_win_fn("CreatePseudoConsole")
     hp := alloc_z(32, KIND_BYTES, 1)
     # No end is inheritable: the console duplicates its own two.
@@ -327,9 +337,8 @@ fn pty_win_create(cmd str, app int, wline int, wenv int, wcwd int, st int, limit
     proc_flush()
     # EXTENDED_STARTUPINFO_PRESENT, and CREATE_UNICODE_ENVIRONMENT with a block of our own.
     mut flags := if wenv != 0 then 524288 + 1024 else 524288
-    # CREATE_SUSPENDED: with a memory limit the child joins its job before it runs (std.proc.22).
-    if limited
-        flags += 4
+    # CREATE_SUSPENDED: the child joins its job before it runs (std.proc.7, std.proc.22).
+    flags += 4
     mut code := 0
     mut ok := import_call("InitializeProcThreadAttributeList", attrs, 1, 0, size)
     if ok != 0
@@ -350,9 +359,8 @@ fn pty_win_create(cmd str, app int, wline int, wenv int, wcwd int, st int, limit
         elif code == 5
             kind = "permission"
         return proc_fail(cmd, kind, at)
-    if limited
-        store64(st, mw_job_new(load64(pi)))
-        import_call("ResumeThread", load64(pi + 8), 0, 0, 0)
+    store64(st, mw_job_new(load64(pi), tree, limited))
+    import_call("ResumeThread", load64(pi + 8), 0, 0, 0)
     win_close_h(load64(pi + 8))
     store64(st + 32, load64(hp + 8))
     store64(st + 40, load64(hp + 16))

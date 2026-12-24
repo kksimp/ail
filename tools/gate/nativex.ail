@@ -477,10 +477,13 @@ fn Run.misc_builds(mut self)
     t := ail("", "build tests/native/run/task_basic.ail --target aarch64-macos -o {mac}")
     if t.status != 0 or sh("grep -aq '_pthread_create' {mac}").status != 0
         self.red("tasks build for macOS", t.err)
+    # A program with no tasks imports nothing of the task runtime. `pthread_create` is there: the mark helpers start with
+    # it (ADR 1761), on the system's own stack; only the task runtime gives its threads one (`pthread_attr_setstack`).
     mac2 := "{self.tmp}/mac-arith"
     a := ail("", "build tests/native/run/arith.ail --target aarch64-macos -o {mac2}")
     if a.status != 0
-        or sh("grep -aq '_pthread_create' {mac2}").status == 0
+        or sh("grep -aq '_pthread_attr_setstack' {mac}").status != 0
+        or sh("grep -aq '_pthread_attr_setstack' {mac2}").status == 0
         or sh("grep -aq 'GetStdHandle' {mac2}").status == 0
         or sh("grep -aq 'ExitProcess' {mac2}").status == 0
         self.red("macOS imports", a.err)
