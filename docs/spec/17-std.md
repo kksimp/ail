@@ -1141,8 +1141,9 @@ with `too_big`. `unzip` creates `dir`, checks every CRC-32, and fails with
 entry's path in `dir`, or a directory on the way to it, is a symbolic link
 already there (on Windows a junction too), so nothing is written where a
 link points. Encrypted
-entries and methods other than store and deflate fail with `unsupported`.
-*(ADR 0446)*
+entries and methods other than store and deflate fail with `unsupported`, and
+entries that hold more data together than the archive has bytes (so some
+share it) with `corrupt` (ADR 1706). *(ADR 0446)*
 
 **std.compress.7** — `zlib(data bytes) bytes` and
 `unzlib(data bytes) bytes ! compress.CompressError` use the zlib wrapper of

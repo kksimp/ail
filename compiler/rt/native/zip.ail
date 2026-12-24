@@ -291,6 +291,7 @@ fn compress_unzip(archive str, dir str, at str)
     names := list_new(16)
     outs := list_new(16)
     mut total := 0
+    mut packed := 0
     for k in 0..count
         if cp + 4 > len
             or load8(d + cp) != 80
@@ -342,6 +343,11 @@ fn compress_unzip(archive str, dir str, at str)
         total += usize
         if total > ZIP_LIMIT
             cz_error_text("too_big", "archive expands past the size limit", at)
+            return
+        # Each entry has its own data, so together they fit the file (std.compress.6).
+        packed += csize
+        if packed > len
+            zip_corrupt("zip entries share data", at)
             return
         mut body := str_new(0, 0)
         if not str_ends_with(name, "/")

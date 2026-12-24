@@ -281,7 +281,7 @@ A `Value` is `Null`, `Bool(b bool)`, `Int(n int)`, `Real(x float)`, `Text(s str)
 
 #### More on std.postgres.4
 
-`decode_error(body bytes) PgError` reads an ErrorResponse (or NoticeResponse): kind `Server`, `message` from field `M`, `code` the SQLSTATE from `C`, `detail` from `D`. `decode_columns(body bytes) List[Column]` reads a RowDescription (name and type OID) and `decode_row(cols, body bytes) List[Value]` a DataRow.
+`decode_error(body bytes) PgError` reads an ErrorResponse (or NoticeResponse): kind `Server`, `message` from field `M`, `code` the SQLSTATE from `C`, `detail` from `D`. `decode_columns(body bytes) List[Column]` reads a RowDescription (name and type OID) and `decode_row(cols, body bytes) List[Value]` a DataRow; both need a whole body. A message that ends before its fields do fails a `Conn`'s call with kind `Protocol` and closes it.
 
 #### More on std.postgres.5
 
