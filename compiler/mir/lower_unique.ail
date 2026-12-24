@@ -29,6 +29,8 @@ struct UniqState
     ## Names bound only to evaluate a `requires` at a call (contract.req.1) own nothing:
     ## they alias the caller's arguments and are never released.
     quiet bool
+    ## Names about to be bound to a part of something that keeps it: the value in `for k, v in m`.
+    lent Set[str]
 
 fn new_uniq() UniqState
     UniqState(
@@ -40,6 +42,7 @@ fn new_uniq() UniqState
         moves_self: Set[str](),
         depths: [],
         quiet: false,
+        lent: Set[str](),
     )
 
 ## A unique struct is declared like any struct, plus its `Drop` impl.
@@ -105,6 +108,10 @@ fn Lower.uniq_declared(mut self, name str)
     key := lookup(name) else return
     ty := var_ty[key]
     if not self.is_uniq(ty)
+        return
+    if uniq.lent.contains(name)
+        uniq.lent.remove(name)
+        borrowed.add(key)
         return
     self.uniq_flag(key)
     # Declared in a scope whose block hasn't begun (`if x := e`): the block
@@ -187,6 +194,12 @@ fn Lower.uniq_clear(mut self, l Val)
     if self.is_uniq(l.ty)
         drop_call(l.id, l.ty)
 
+## `if x := o` moves what `o` holds to `x`, which releases it where the branch ends (own.uniq.7).
+fn Lower.uniq_bound(mut self, c ast.Cond)
+    match c
+        Bind(_, _, e) => self.uniq_take(e)
+        Test => return
+
 ## A unique value read from `e` where a copy would be made moves instead.
 fn Lower.uniq_move(mut self, e ast.Expr, v Val) int
     self.uniq_take(e)
@@ -229,6 +242,11 @@ fn Lower.lend_elem(mut self, name str, ty Ty, v int)
     uniq.quiet = was
     if self.is_uniq(ty)
         borrowed.add(lookup(name) else "")
+
+## `name` is about to be bound to something of type `t` that stays where it is.
+fn Lower.lend_name(mut self, name str, t Ty)
+    if self.is_uniq(t)
+        uniq.lent.add(name)
 
 # ---- release ----
 

@@ -1,0 +1,107 @@
+# own.uniq.3, own.uniq.7, own.uniq.9: `if x := o` gives what `o` holds to `x`; a loop over a map's entries,
+# and one that runs in parallel, reads values that the map or the list keeps.
+unique struct R
+    id int
+
+impl Drop for R
+    fn drop(mut self)
+        print("drop {self.id}")
+
+error enum E
+    Bad
+
+fn mk(n int) R
+    R(id: n)
+
+fn eat(move r R)
+    print("eat {r.id}")
+
+fn opt(n int) R?
+    if n == 0
+        return none
+    mk(n)
+
+fn try_mk(n int) R ! E
+    if n == 0
+        return E.Bad
+    mk(n)
+
+fn a1(n int)
+    o := opt(n)
+    if x := o
+        print("a {x.id}")
+    print("after")
+
+fn a2()
+    o := opt(2)
+    if x := o
+        eat(move x)
+    print("after")
+
+fn a3(n int)
+    r := opt(n)
+    if n == 9
+        print("nine")
+    elif x := r
+        print("elif {x.id}")
+    else
+        print("else")
+    print("after")
+
+fn a4(move o R?)
+    v := if x := o then x.id else 0
+    print(v)
+
+fn a5(n int)
+    if x := try_mk(n)
+        print("try {x.id}")
+    else e
+        print("err {e}")
+
+fn look(r R) int
+    r.id * 3
+
+fn all(n int) List[R]
+    [mk(n + i) for i in 0..3]
+
+fn maps()
+    mut m := {"k": mk(1), "j": mk(2)}
+    print("-- pairs")
+    for _, v in m
+        print(v.id)
+    print("-- comp")
+    print([v.id for _, v in m])
+    print("-- shadow")
+    for _, v in m
+        w := mk(v.id + 20)
+        print(w.id)
+    print("-- change")
+    for k, v in m
+        if v.id == 1
+            m["n"] = mk(9)
+        print("{k} {v.id}")
+    print("-- break")
+    for _, v in m
+        if v.id == 2
+            break
+
+fn main()
+    a1(1)
+    a1(0)
+    a2()
+    a3(3)
+    a3(9)
+    a3(0)
+    a4(move opt(4))
+    a5(5)
+    a5(0)
+    print("-- par")
+    xs := all(10)
+    total := Atomic(0)
+    par for x in xs
+        y := R(id: 100)
+        total.add(y.id + x.id)
+    print(total.load())
+    print([look(x) par for x in xs])
+    maps()
+    print("end")
