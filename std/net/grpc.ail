@@ -832,7 +832,16 @@ pub fn Client.start(mut self, path str, opts CallOptions) ! GrpcError
     self.dec = decoder()
     self.deadline = if opts.timeout_ms > 0 then time.mono_ns() + opts.timeout_ms * 1000000 else 0
     h := request_headers(path, self.authority, false, opts.timeout_ms, opts.metadata)
-    self.put(h2_frame(1, 4, self.cur, http2.encode(fields_of(h))))?
+    # A block over one frame goes on in CONTINUATION frames (RFC 9113 6.10), written
+    # with the HEADERS frame since nothing may come between them.
+    block := http2.encode(fields_of(h))
+    mut at := block.len().min(self.max_frame)
+    mut out := h2_frame(1, if at == block.len() then 4 else 0, self.cur, block[0..at])
+    while at < block.len()
+        end := block.len().min(at + self.max_frame)
+        out = out + h2_frame(9, if end == block.len() then 4 else 0, self.cur, block[at..end])
+        at = end
+    self.put(out)?
 
 ## std.net.71: sends one message of the current call.
 pub fn Client.send(mut self, msg bytes) ! GrpcError
