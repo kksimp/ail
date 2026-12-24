@@ -39,6 +39,10 @@ KEEPS_NOTHING := [
 ## The calls that make a new, empty list.
 MAKERS := ["rt.list_new", "rt.list_new_for"]
 
+## What empties a reused list in a low-pause build (native.reuse.3): it hands
+## the elements it drops to a running mark before it sets the length to 0.
+pub REUSE_CLEAR := "rt.list_clear"
+
 pub fn reuse_lists(mut m Module)
     mut by_name := Map[str, int]()
     for k in 0..m.funcs.len()
@@ -54,10 +58,15 @@ pub fn reuse_lists(mut m Module)
                 if free[k][j] and esc.escapes[esc.root(m.funcs[k].params[j])]
                     free[k][j] = false
                     changed = true
+    # A low-pause build empties through the runtime, which has the store barrier (native.reuse.3);
+    # without that function nothing is reused.
+    barrier := gc_lowpause_module(m)
+    if barrier and not by_name.contains(REUSE_CLEAR)
+        return
     for k in 0..m.funcs.len()
         if not m.funcs[k].name.starts_with("rt.")
             esc := escaping(m.funcs[k], by_name, free)
-            reuse_in(mut m.funcs[k], esc)
+            reuse_in(mut m.funcs[k], esc, barrier)
 
 ## The values of a function grouped into lists that may be the same object,
 ## and whether each group escapes.
@@ -137,7 +146,7 @@ fn keeps_nothing(i Inst, a int, by_name Map[str, int], free List[List[bool]]) bo
 ## The pass on one function: each list made in a loop that no earlier
 ## iteration's list can still be reached through is made once in the
 ## preheader and emptied where it was made.
-fn reuse_in(mut g Func, e Escape)
+fn reuse_in(mut g Func, e Escape, barrier bool)
     loops := find_loops(g)
     mut carried := Set[int]()
     for lp in loops
@@ -173,8 +182,7 @@ fn reuse_in(mut g Func, e Escape)
                     zero := g.vals.len() - 1
                     mut z := inst(zero, "const", [])
                     z.imm = 0
-                    mut wipe := inst(-1, "store", [old, zero])
-                    wipe.imm = 0
+                    wipe := reuse_empty(old, zero, barrier)
                     mut insts := List[Inst]()
                     for x in 0..g.blocks[b].insts.len()
                         if x == k - 1
@@ -208,8 +216,7 @@ fn reuse_in(mut g Func, e Escape)
             zero2 := g.vals.len() - 1
             mut z2 := inst(zero2, "const", [])
             z2.imm = 0
-            mut cleared := inst(-1, "store", [made, zero2])
-            cleared.imm = 0
+            cleared := reuse_empty(made, zero2, barrier)
             at := k - 1
             mut insts := List[Inst]()
             for x in 0..g.blocks[b].insts.len()
@@ -221,6 +228,22 @@ fn reuse_in(mut g Func, e Escape)
                     insts.push(g.blocks[b].insts[x])
             g.blocks[b].insts = insts
             k += 2
+
+## The instruction that empties list `xs` for its next use: its length (the
+## word at +0) set to `zero`. The elements stay in the block, and the pushes
+## that follow overwrite them with no barrier of their own, as stores past
+## the length. A low-pause mark that began while the list held them has yet
+## to visit them and reads only up to the length, so with `barrier` (a
+## low-pause build) the runtime empties the list and hands them to the mark
+## first (native.reuse.3, mem.gc.11).
+fn reuse_empty(xs int, zero int, barrier bool) Inst
+    if barrier
+        mut c := inst(-1, "call", [xs])
+        c.name = REUSE_CLEAR
+        return c
+    mut s := inst(-1, "store", [xs, zero])
+    s.imm = 0
+    s
 
 ## The innermost loop that holds block `b`.
 fn innermost(loops List[LoopInfo], b int) LoopInfo?
