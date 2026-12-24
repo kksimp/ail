@@ -268,7 +268,7 @@ A failure is `error struct ParseError { kind ParseKind, why str, line int, col i
 
 #### More on std.graphql.5
 
-`"""..."""` is a block string: `\"""` is a literal `"""`, the indentation common to every line after the first is removed, and blank lines at the start and end are dropped; no other escape is read.
+`"""..."""` is a block string: `\"""` is a literal `"""`, the indentation common to every line after the first is removed, and blank lines at the start and end are dropped; no other escape is read. A number too large for a float fails with `Literal`.
 
 #### More on std.graphql.7
 

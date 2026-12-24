@@ -36,11 +36,17 @@ fn zip_corrupt(msg str, at str)
     cz_error_text("corrupt", msg, at)
 
 ## Whether `path` is a link: opening it without following links fails with
-## ELOOP.
+## ELOOP. On Windows, a reparse point (link or junction).
 fn zip_is_link(path str) bool
     p := os_cstr(OS_PATH_B, path)
     if p == 0
         return false
+    if target() == 3
+        w := os_scratch(OS_WIN_A)
+        if not win_wide(w, WIN_PATH_UNITS, p)
+            return false
+        a := win_attrs(w)
+        return a >= 0 and a.bit_and(1024) != 0
     fd := os_open(p, os_pick(131072, 32768, 256), 0)
     if fd >= 0
         os_close(fd)
@@ -237,11 +243,29 @@ fn zip_safe(name str) bool
             start = i + 1
     true
 
+## std.compress.5: whether `rel` below `dir`, or a directory on the way to it,
+## is a link already there, so that writing it would land where the link points.
+fn zip_through_link(dir str, rel str) bool
+    p := str_addr(rel)
+    n := load64(p)
+    for i in 1..n + 1
+        if i == n or load8(p + 16 + i) == 47
+            if zip_is_link(path_join(dir, str_sub(p, 0, i)))
+                return true
+    false
+
+## The name of an entry as a path below the directory: without its last `/`.
+fn zip_rel(name str) str
+    if str_ends_with(name, "/")
+        return str_sub(str_addr(name), 0, load64(str_addr(name)) - 1)
+    name
+
 ## `compress.unzip(archive, dir)`: every entry is read and checked first;
 ## then `dir` is created and the entries are written.
 fn compress_unzip(archive str, dir str, at str)
     pol_fs(archive, false, "compress.unzip")
     pol_fs(dir, true, "compress.unzip")
+    pol_fs_made(dir, "compress.unzip")
     data := os_fs_read_bytes(archive)
     if not os_ok()
         cz_io_fail(archive, os_kind(), at)
@@ -267,6 +291,7 @@ fn compress_unzip(archive str, dir str, at str)
     names := list_new(16)
     outs := list_new(16)
     mut total := 0
+    mut packed := 0
     for k in 0..count
         if cp + 4 > len
             or load8(d + cp) != 80
@@ -319,6 +344,11 @@ fn compress_unzip(archive str, dir str, at str)
         if total > ZIP_LIMIT
             cz_error_text("too_big", "archive expands past the size limit", at)
             return
+        # Each entry has its own data, so together they fit the file (std.compress.6).
+        packed += csize
+        if packed > len
+            zip_corrupt("zip entries share data", at)
+            return
         mut body := str_new(0, 0)
         if not str_ends_with(name, "/")
             raw := str_new(csize, csize)
@@ -352,18 +382,18 @@ fn compress_unzip(archive str, dir str, at str)
                 return
         list_push(names, str_addr(name))
         list_push(outs, body)
+    for k in 0..count
+        name := str_at(zip_item(names, k))
+        if zip_through_link(dir, zip_rel(name))
+            cz_error_text("unsafe_path", str_cat("a link is on the path of ", name), at)
+            return
     os_fs_make_dir(dir)
     if not os_ok()
         cz_io_fail(dir, os_kind(), at)
         return
     for k in 0..count
         name := str_at(zip_item(names, k))
-        rel := if str_ends_with(name, "/") then str_sub(
-            str_addr(name),
-            0,
-            load64(str_addr(name)) - 1,
-        ) else name
-        target := path_join(dir, rel)
+        target := path_join(dir, zip_rel(name))
         if str_ends_with(name, "/")
             os_fs_make_dir(target)
         else

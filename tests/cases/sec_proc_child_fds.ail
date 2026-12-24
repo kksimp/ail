@@ -1,0 +1,51 @@
+## std.proc.1: a child process gets its three standard streams and no file or connection this program has
+## open, and `SIGPIPE` at its default action. A file would be the child's to read; a connection a child held
+## would stay open after this program closed it; a child with `SIGPIPE` ignored reports a closed pipe as an error.
+use std.env
+use std.fs
+use std.net
+use std.path
+use std.proc
+
+## What the peer of a closed connection reads within two seconds: `end` at the end of the stream.
+fn peer_reads(c net.Conn) str
+    c.set_timeout(2000)
+    got := c.read(16) else err
+        return "{err.kind}"
+    if got == "" then "end" else got
+
+fn main() !
+    win := (env.get("OS") else "") == "Windows_NT"
+    dir := fs.make_temp_dir("ail-proc-fds-")?
+    secret := path.join(dir, "secret.txt")
+    fs.write_text(secret, "secret\n")?
+    fd := fs.fd_open(secret, 0)?
+    l := net.listen("127.0.0.1:0")?
+    port := (l.addr().split(":").last() else "0").to_int() else 0
+    c1 := net.connect("127.0.0.1", port)?
+    a1 := l.accept()?
+    c2 := net.connect("127.0.0.1", port)?
+    a2 := l.accept()?
+    # A child started now outlives the closes below.
+    mut child := proc.start("sleep", ["5"])?
+    # The file: the child's shell has no descriptor `fd` (a Windows handle is never a child's descriptor).
+    if win
+        print("closed")
+    else
+        r := proc.run("sh", ["-c", "cat <&{fd} 2>/dev/null || echo closed"])?
+        print(r.out.trim())
+    # An accepted connection and a connected one: closed here, each ends for its peer while the child runs.
+    a1.close()
+    print(peer_reads(c1))
+    c2.close()
+    print(peer_reads(a2))
+    # `SIGPIPE`: this program ignores it once it has started a child; `yes` must still end by it, silently.
+    piped := proc.run("sh", ["-c", "yes | head -n 1"])?
+    print("{piped.out.trim()} {piped.err.trim() == ""}")
+    _ := proc.kill(move child)
+    c1.close()
+    a2.close()
+    l.close()
+    fs.fd_close(fd)
+    fs.remove(secret)?
+    fs.remove(dir)?

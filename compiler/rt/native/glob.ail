@@ -139,6 +139,12 @@ fn glob_push(out int, s str)
 fn glob_in(prefix str, parts List[str], i int, out int)
     if i >= parts.len()
         return
+    # eff.allow.3: below a wildcard, a link that leaves the scope is not followed.
+    for j in 0..i
+        if pol_glob_wild(parts[j])
+            if not pol_fs_within(prefix)
+                return
+            break
     part := parts[i]
     last := i + 1 == parts.len()
     if not glob_has_wild(part)
@@ -175,19 +181,44 @@ fn glob_in(prefix str, parts List[str], i int, out int)
     if wild_all and not last
         glob_in(prefix, parts, i + 1, out)
 
+## Windows: the directories before the first wildcard stand in a result as the pattern spells
+## them, `\` included (std.fs.9).
+fn glob_spelled(pattern str, text str, found List[int]) List[int]
+    p := str_addr(text) + 16
+    n := load64(str_addr(text))
+    mut from := 0
+    mut cut := 0
+    for i in 0..n + 1
+        if i == n or load8(p + i) == 47
+            if pol_glob_wild(str_sub(str_addr(text), from, i))
+                break
+            if i < n
+                cut = i
+            from = i + 1
+    if cut <= path_root_len(text)
+        return found
+    lit := str_sub(str_addr(pattern), 0, cut)
+    plain := str_sub(str_addr(text), 0, cut)
+    mut out := List[int]()
+    for k in 0..found.len()
+        s := str_at(found[k])
+        if s == plain or s.starts_with("{plain}/")
+            out.push(str_addr(str_cat(lit, str_sub(str_addr(s), cut, load64(str_addr(s))))))
+        else
+            out.push(found[k])
+    out
+
 ## `fs.glob(pattern)` (std.fs.9).
 fn fs_glob(pattern str) List[int]
     pol_glob(pattern)
-    p := str_addr(pattern) + 16
-    n := load64(str_addr(pattern))
-    mut parts := List[str]()
-    mut start := 0
-    for i in 0..n + 1
-        if i == n or load8(p + i) == 47
-            if i > start
-                parts.push(os_str_from(p + start, i - start))
-            start = i + 1
-    root := if n > 0 and load8(p) == 47 then "/" else ""
+    # On Windows `\` separates too, and a drive root or a share is a root (std.path.6).
+    text := path_norm(pattern)
+    p := str_addr(text) + 16
+    n := load64(str_addr(text))
+    rl := path_root_len(text)
+    rooted := path_rooted(rl)
+    parts := path_comps(text, if rooted then rl else 0)
+    root := if rooted then str_sub(str_addr(text), 0, rl) else ""
     mut out := List[int]()
     glob_in(root, parts, 0, list_addr(out))
     q := list_addr(out)
@@ -197,7 +228,9 @@ fn fs_glob(pattern str) List[int]
     dirs_only := n > 0 and load8(p + n - 1) == 47 and parts.len() > 0
     for i in 0..out.len()
         if i == 0 or os_str_cmp(out[i - 1], out[i]) != 0
-            if not dirs_only or glob_is_dir(str_at(out[i]))
+            if not dirs_only or (glob_is_dir(str_at(out[i])) and pol_fs_within(str_at(out[i])))
                 uniq.push(out[i])
     os_succeed()
+    if target() == 3
+        return glob_spelled(pattern, text, uniq)
     uniq
