@@ -7,6 +7,7 @@
 ## Coordinates are right-handed with y up. Clip space has depth 0 (near) to 1
 ## (far), as Metal and Vulkan do. Matrices are column-major.
 
+use std.env as osenv
 use std.image
 
 ## A point or direction in 3D.
@@ -1738,7 +1739,27 @@ pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
     # cut-outs come after the others: a GPU colors a cut-out's pixel before it
     # knows whether the pixel is hidden, so what can hide it is drawn first.
     mut turn := [k for k in 0..out.len()]
-    turn.sort(by: |k| keys[k] + (keys[k] & 1) * 0x100000000000000)
+    # Measuring only: `AIL_3D_ORDER` is listed, near, nearcut or (the default) mesh.
+    way := osenv.get("AIL_3D_ORDER") else "mesh"
+    if way == "near" or way == "nearcut"
+        mut nearest := List[float]()
+        for k in 0..out.len()
+            mut least := 1.0e30
+            for j in 0..out[k].items.len()
+                d := self.camera.depth_of(self.items[out[k].items[j]].at)
+                if d < least
+                    least = d
+            if way == "nearcut" and (keys[k] & 1) == 1
+                least += 1.0e12
+            nearest.push(least)
+        turn.sort(by: |k| nearest[k])
+    elif way == "meshold"
+        turn.sort(by: |k| keys[k])
+    elif way != "listed"
+        turn.sort(by: |k| keys[k] + (keys[k] & 1) * 0x100000000000000)
+    if (osenv.get("AIL_3D_WITHIN") else "") == "near"
+        for k in 0..out.len()
+            out[k].items.sort(by: |n| self.camera.depth_of(self.items[n].at))
     # In place: batch `turn[i]` goes to place `i` by swaps, so no batch's list of items is copied. A place
     # before `i` has already given its batch away; where it went is where the chain of `turn` ends.
     for i in 0..turn.len()

@@ -240,6 +240,10 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateQueryPool(
     out int,
 ) i32
 
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdBeginQuery(cb int, pool int, query int, flags int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdEndQuery(cb int, pool int, query int)
+
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdResetQueryPool(
     cb int,
     pool int,
@@ -573,6 +577,8 @@ pub struct Vulkan
     ## The timestamp queries of a frame (0 where the queue has none), the
     ## nanoseconds of a tick and the bits of a timestamp that count.
     stamps int
+    pixels int = 0
+    note str = ""
     period float
     mask int
     ## The draw calls and triangles the last recorded picture issued.
@@ -1458,6 +1464,9 @@ fn Vulkan.first_stamp(self)
     if self.stamps != 0
         unsafe
             vkCmdResetQueryPool(self.command, self.stamps, 0, STAMPS)
+    if self.pixels != 0
+        unsafe
+            vkCmdResetQueryPool(self.command, self.pixels, 0, 1)
     self.stamp(0)
 
 ## The milliseconds from `from` to `to`, two readings of `time.mono_ns`, as text.
@@ -1487,6 +1496,15 @@ fn Vulkan.measured(self, cpu_ms float) gfx3d.Timings ! VulkanError
         )?
     at := [read_i64(data, i * 8) for i in 0..STAMPS]
     release(data)
+    if self.pixels != 0
+        cell := rec(8)
+        unsafe
+            check(
+                vkGetQueryPoolResults(self.device, self.pixels, 0, 1, 8, cell, 8, 3),
+                "vkGetQueryPoolResults",
+            )?
+        io.eprint("std.gfx3d solids: pixels colored {read_i64(cell, 0)}, {self.note}")
+        release(cell)
     ms := self.period / 1000000.0
     times.gpu_ms = ((at[4] - at[0]) & self.mask).to_float() * ms
     times.shadows_ms = ((at[1] - at[0]) & self.mask).to_float() * ms
@@ -1576,6 +1594,11 @@ pub fn open() Vulkan ! VulkanError
         aniso = bytes.from_list(raw).f32_le(0)
         u32_at(wanted_features, 76, 1)
         i64_at(device_info, 64, wanted_features)
+    # Measuring only: pipelineStatisticsQuery.
+    counts := read_u32(features, 96) != 0 and (env.get("AIL_3D_CLOCKS") else "") != ""
+    if counts
+        u32_at(wanted_features, 96, 1)
+        i64_at(device_info, 64, wanted_features)
     release(features)
     release(props)
     device_cell := rec(8)
@@ -1607,6 +1630,18 @@ pub fn open() Vulkan ! VulkanError
         )?
     command := take(command_cell)
     stamps, period, mask := stamp_pool(physical, device, family)?
+    mut pixel_pool := 0
+    if counts
+        # VK_QUERY_TYPE_PIPELINE_STATISTICS is 1; FRAGMENT_SHADER_INVOCATIONS is 0x80.
+        qa := info(11, 32)
+        u32_at(qa, 20, 1)
+        u32_at(qa, 24, 1)
+        u32_at(qa, 28, 0x80)
+        qcell := rec(8)
+        unsafe
+            check(vkCreateQueryPool(device, qa, 0, qcell), "vkCreateQueryPool")?
+        release(qa)
+        pixel_pool = take(qcell)
     render_pass := make_render_pass(device)?
     texture_layout := make_texture_layout(device)?
     layout := make_layout(device, texture_layout)?
@@ -1656,6 +1691,7 @@ pub fn open() Vulkan ! VulkanError
         bones: none,
         bone_bytes: 0,
         stamps: stamps,
+        pixels: pixel_pool,
         period: period,
         mask: mask,
         draws: 0,
@@ -3348,6 +3384,13 @@ fn Vulkan.record(
         # The mesh whose buffers are bound, and for how many streams.
         mut on_mesh := -1
         mut streams := 0
+        mut counting := self.pixels != 0
+        mut c_mesh := 0
+        mut c_pipe := 0
+        mut c_pic := 0
+        mut c_draw := 0
+        if counting
+            vkCmdBeginQuery(cb, self.pixels, 0, 0)
         vkCmdSetViewport(cb, 0, 1, viewport)
         vkCmdSetScissor(cb, 0, 1, scissor)
         vkCmdPushConstants(cb, layout, 0x11, 0, 128, push)
@@ -3379,6 +3422,9 @@ fn Vulkan.record(
             item_veiled := if n < 0 then sky_item.veil != none else scene.items[n].veil != none
             if item_alpha < 1.0 or item_veiled
                 if not blending
+                    if counting
+                        counting = false
+                        vkCmdEndQuery(cb, self.pixels, 0)
                     blending = true
                     if made := creases
                         if owed
@@ -3413,6 +3459,8 @@ fn Vulkan.record(
             if item_mesh != on_mesh or wanted_streams != streams
                 on_mesh = item_mesh
                 streams = wanted_streams
+                if counting
+                    c_mesh += 1
                 i64_at(buffers, 0, self.loaded[item_mesh].positions)
                 i64_at(buffers, 8, self.loaded[item_mesh].normals)
                 i64_at(buffers, 16, self.loaded[item_mesh].uvs)
@@ -3480,7 +3528,11 @@ fn Vulkan.record(
                 chosen = self.veil_pipes[(if run.bends then 1 else 0)]
             if chosen != current
                 current = chosen
+                if counting
+                    c_pipe += 1
                 vkCmdBindPipeline(cb, 0, current)
+            if counting
+                c_draw += 1
             # Set 0 the color picture; with lamps, 2 and 3 the maps.
             # A ground of layers takes them as its picture, and their weights
             # where a normal map would be.
@@ -3502,6 +3554,8 @@ fn Vulkan.record(
                     wanted = handle + 1
                 if wanted != bound[slot]
                     bound[slot] = wanted
+                    if counting
+                        c_pic += 1
                     i64_at(picture, 0, self.textures[wanted])
                     vkCmdBindDescriptorSets(cb, 0, layout, at, 1, picture, 0, 0)
             vkCmdDrawIndexed(cb, self.loaded[item_mesh].count, run.count, 0, 0, run.first)
@@ -3522,6 +3576,10 @@ fn Vulkan.record(
                 )
                 vkCmdSetViewport(cb, 0, 1, viewport)
                 vkCmdSetScissor(cb, 0, 1, scissor)
+        if counting
+            counting = false
+            vkCmdEndQuery(cb, self.pixels, 0)
+        self.note = "draws {c_draw}, mesh binds {c_mesh}, pipeline binds {c_pipe}, picture binds {c_pic}"
         if not blending
             self.stamp(2)
         if flakes := self.flakes
