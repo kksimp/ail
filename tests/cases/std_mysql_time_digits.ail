@@ -1,0 +1,19 @@
+# A time from a prepared statement has the digits its column has, zeros
+# included, as the text protocol prints it (std.mysql.6, std.mysql.7). The
+# packets and the printed values were taken from a MariaDB 10.11 server.
+use std.db.mysql
+
+fn main()
+    # decode_column reads the digits: `a` is a DATETIME(3).
+    c := mysql.decode_column(b"\x03def\x00\x00\x00\x01a\x00\x0c\x3f\x00\x17\x00\x00\x00\x0c\x80\x00\x03\x00\x00")
+    print("{c.name} {c.kind} {c.decimals}")
+    whole := b"\x00\x00\x07\xe8\x07\x01\x02\x03\x04\x05"
+    part := b"\x00\x00\x0b\xe8\x07\x01\x02\x03\x04\x05\xc0\xd4\x01\x00"
+    for digits in [0, 1, 3, 6]
+        when := mysql.Column(name: "a", kind: 12, flags: 0, charset: 63, decimals: digits)
+        print(mysql.decode_binary_row([when], whole)[0])
+        if digits > 0
+            print(mysql.decode_binary_row([when], part)[0])
+    midnight := mysql.Column(name: "t", kind: 11, flags: 0, charset: 63, decimals: 2)
+    print(mysql.decode_binary_row([midnight], b"\x00\x00\x00")[0])
+    print(mysql.decode_binary_row([midnight], b"\x00\x00\x08\x01\x01\x00\x00\x00\x02\x03\x04")[0])
