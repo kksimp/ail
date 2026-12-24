@@ -58,6 +58,7 @@ pub struct Font
     metrics int
     cmap_at int
     cmap_fmt int
+    cmap_symbol bool
     kern_lookups List[int]
     kern_table int
     pub axes List[Axis]
@@ -207,7 +208,8 @@ fn parse_sfnt(d bytes, base int) Font ! FontError
         cff: cff,
         metrics: u16_at(d, hhea + 34),
         cmap_at: 0,
-        cmap_fmt: 0,
+        cmap_fmt: -1,
+        cmap_symbol: false,
         kern_lookups: [],
         kern_table: 0,
         axes: [],
@@ -224,13 +226,16 @@ fn parse_sfnt(d bytes, base int) Font ! FontError
             f.x_height = i16_at(d, o + 86)
             f.cap_height = i16_at(d, o + 88)
     f.pick_cmap()
-    if f.cmap_fmt == 0
+    if f.cmap_fmt < 0
         return bad(FontKind.Unsupported, "no cmap subtable of format 0, 4, 6 or 12")
     f.find_kern()
     f.read_axes()
     f
 
 # ---- cmap (std.font.5) ----
+
+## The characters of the Mac Roman codes 128 to 255, for a font with only a Mac `cmap`.
+MAC_ROMAN := "ÄÅÇÉÑÖÜáàâäãåçéèêëíìîïñóòôöõúùûü†°¢£§•¶ß®©™´¨≠ÆØ∞±≤≥¥µ∂∑∏π∫ªºΩæø¿¡¬√ƒ≈∆«»… ÀÃÕŒœ–—“”‘’÷◊ÿŸ⁄€‹›ﬁﬂ‡·‚„‰ÂÊÁËÈÍÎÏÌÓÔÒÚÛÙıˆ˜¯˘˙˚¸˝˛ˇ"
 
 ## The subtable to read: format 12 over 4 over 6 over the Mac format 0, Unicode ones first.
 fn Font.pick_cmap(mut self)
@@ -251,18 +256,25 @@ fn Font.pick_cmap(mut self)
             score = 30
         elif unicode and fmt == 6
             score = 20
+        elif pid == 3 and eid == 0 and fmt == 4
+            # A symbol font (Wingdings): its codes stand at U+F000 to U+F0FF.
+            score = 15
         elif pid == 1 and fmt == 0
             score = 10
         if score > best
             best = score
             self.cmap_at = sub
             self.cmap_fmt = fmt
+            self.cmap_symbol = score == 15
     if best < 0
-        self.cmap_fmt = 0
+        self.cmap_fmt = -1
 
 ## The glyph index of a character, 0 (the missing glyph) when the font has none (std.font.5).
 pub fn Font.glyph(self, ch char) int
-    code := ch.code()
+    g := self.glyph_of(ch.code())
+    if g == 0 and self.cmap_symbol and ch.code() < 256 then self.glyph_of(61440 + ch.code()) else g
+
+fn Font.glyph_of(self, code int) int
     d := self.data
     s := self.cmap_at
     if self.cmap_fmt == 12
@@ -279,9 +291,10 @@ pub fn Font.glyph(self, ch char) int
                 return u32_at(d, g + 8) + code - u32_at(d, g)
         return 0
     if self.cmap_fmt == 0
-        if code > 255
-            return 0
-        return u8_at(d, s + 6 + code)
+        if code < 128
+            return u8_at(d, s + 6 + code)
+        k := MAC_ROMAN.find((char.from_code(code) else return 0).to_str()) else return 0
+        return u8_at(d, s + 6 + 128 + k)
     if self.cmap_fmt == 6
         first := u16_at(d, s + 6)
         count := u16_at(d, s + 8)
@@ -687,7 +700,8 @@ fn Font.region_scalar(self, at int, axes int) float
 # ---- names (std.font.10) ----
 
 ## The text of `name` record `id` (1 family, 2 style, 4 full name, 6 PostScript name), or "".
-## A Windows record in UTF-16 is preferred, then a Mac one read as Latin-1 (std.font.10).
+## A Windows record in UTF-16 is preferred, then a Mac one read as Latin-1, and of either kind
+## one in English, the United States' first (std.font.10).
 pub fn Font.name(self, id int) str
     if not self.tables.contains("name")
         return ""
@@ -703,7 +717,12 @@ pub fn Font.name(self, id int) str
         pid := u16_at(d, r)
         len := u16_at(d, r + 8)
         at := strs + u16_at(d, r + 10)
-        if pid == 3 and rank < 2
+        lang := u16_at(d, r + 4)
+        # 1033 is English of the United States; the low ten bits of 9 are English of any country.
+        mut fit := if lang == 0 then 2 else 1
+        if pid == 3
+            fit = if lang == 1033 then 5 elif lang % 1024 == 9 then 4 else 3
+        if pid == 3 and rank < fit
             mut chars := List[char]()
             mut k := 0
             while k + 2 <= len
@@ -715,13 +734,13 @@ pub fn Font.name(self, id int) str
                     u = 65536 + (u - 55296) * 1024 + (lo - 56320)
                 chars.push(char.from_code(u) else '?')
             best = chars.join("")
-            rank = 2
-        elif pid == 1 and rank < 1
+            rank = fit
+        elif pid == 1 and rank < fit
             mut chars := List[char]()
             for k in 0..len
                 chars.push(char.from_code(u8_at(d, at + k)) else '?')
             best = chars.join("")
-            rank = 1
+            rank = fit
     best
 
 ## The family name, `name` id 1 (std.font.10).
