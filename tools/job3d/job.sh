@@ -107,9 +107,11 @@ elif command -v Xvfb >/dev/null 2>&1 && command -v import >/dev/null 2>&1; then
     ./ail build tools/job3d/overlay.ail -o /tmp/gfx3d_overlay || fail=1
     for route in shared copy; do
         AIL_ROOT="$PWD" AIL_3D_PRESENT=$route AIL_OVERLAY_FIRST=1 timeout 8 /tmp/gfx3d_overlay >/dev/null 2>&1 &
+        shown=$!
         sleep 5
         capture /tmp/gfx3d_overlay.png
-        wait
+        # Only the program: a bare `wait` also waits for the display, which never ends.
+        wait "$shown"
         said=$(/tmp/gfx3d_overlay /tmp/gfx3d_overlay.png)
         echo "route $route: $said"
         [ "$said" = "overlay: the square is 0 away from its frame's grey, a frame showed true" ] || { echo "FAILED: overlay (route $route)"; fail=1; }
