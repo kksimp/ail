@@ -1,0 +1,19 @@
+## std.fs.57: `fs.write_atomic` keeps the permission bits of the file it replaces, so a private file
+## (a key) stays private. Windows has no such bits.
+use std.env
+use std.fs
+
+fn main() !
+    base := fs.make_temp_dir("ail-atomic-mode")?
+    p := "{base}/key.pem"
+    fs.write_text(p, "old")?
+    fs.set_mode(p, 384)?
+    fs.write_atomic(p, "new")?
+    windows := (env.get("OS") else "") == "Windows_NT"
+    print(windows or fs.mode(p)? == 384)
+    print(fs.read_text(p)?)
+    fs.set_mode(p, 493)?
+    fs.write_atomic(p, "newer")?
+    print(windows or fs.mode(p)? == 493)
+    fs.remove(p)?
+    fs.remove(base)?

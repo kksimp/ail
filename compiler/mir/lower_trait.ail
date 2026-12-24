@@ -51,6 +51,8 @@ pub struct Traits
     ref_seen Set[str]
     ## How many of `texts` `gen_texts` has generated.
     texts_done int
+    ## The types with two methods of one name (lower_traitclash.ail).
+    clash Clash
 
 pub fn new_traits() Traits
     Traits(
@@ -70,6 +72,7 @@ pub fn new_traits() Traits
         ref_ok_objs: [],
         ref_seen: Set[str](),
         texts_done: 0,
+        clash: new_clash(),
     )
 
 ## Record the traits of a file and the structs implementing them, in order;
@@ -202,7 +205,8 @@ fn Lower.any_call(mut self, t str, r Val, name str, args List[ast.Arg], pos ast.
         d := traits.decls.get("{t}.{name}") else return unsupported(pos, "`.{name}()` on `any {t}`")
         sig = self.bare_sig(d.f, t) else return unsupported(pos, "`.{name}()` on `any {t}`")
     else
-        sig = sigs.get("{impls[0]}.{name}") else return unsupported(pos, "`.{name}()` on `any {t}`")
+        first := trait_method_key(impls[0], t, name)
+        sig = sigs.get(first) else return unsupported(pos, "`.{name}()` on `any {t}`")
     key := "any.{t}.{name}"
     if not sigs.contains(key)
         mut ps := [Ty.Any(t)]
@@ -225,7 +229,7 @@ fn Lower.gen_dispatch(mut self)
             finish(unreachable_term())
         for k in 0..impls.len()
             s := impls[k]
-            m := "{s}.{name}"
+            m := trait_method_key(s, t, name)
             target := sigs.get(m) else
                 fn_failed = true
                 continue

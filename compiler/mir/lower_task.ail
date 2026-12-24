@@ -271,6 +271,25 @@ pub fn is_wait_call(e ast.Expr) bool
         Method(_, name, _, margs) => name == "wait" and margs.len() == 0
         _ => false
 
+## Whether `e` waits: `t.wait()` on a task variable or `g.wait_all()` on a group.
+## Either can fail although it is no call of a function that can.
+fn Lower.waits_on_task(self, e ast.Expr) bool
+    if not tk.on
+        return false
+    match e
+        Method(recv, name, _, margs) =>
+            if margs.len() != 0
+                return false
+            if name == "wait_all"
+                t := self.recv_ty(recv) else return false
+                return is_group_ty(t)
+            match recv
+                Name(tname, _) =>
+                    key := lookup(tname) else return false
+                    name == "wait" and tk.rets.contains(key)
+                _ => false
+        _ => false
+
 fn Lower.lower_wait(mut self, inner ast.Expr, pos ast.Pos) Val?
     match inner
         Method(recv, name, npos, margs) =>

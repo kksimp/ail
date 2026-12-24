@@ -97,6 +97,27 @@ struct Col
     ity bool
     auto bool
 
+## What one walk of a b-tree has used (std.sqlite.6): the pages it entered and
+## the payload bytes the file has left to give. In a sound file no page is
+## reached twice and the payloads add up to less than the file, so a file that
+## breaks either is refused before it costs more time than its size.
+struct Walk
+    seen Set[int]
+    left int
+
+fn Database.walk(self) Walk
+    Walk(seen: Set[int](), left: self.data.len())
+
+fn Walk.enter(mut self, p int) ! SqliteError
+    if self.seen.contains(p)
+        return corrupt("page {p} is reached twice in a b-tree")
+    self.seen.add(p)
+
+fn Walk.take(mut self, n int) ! SqliteError
+    if n < 0 or n > self.left
+        return corrupt("the cells claim more bytes than the file holds")
+    self.left -= n
+
 fn rowid_less(p int) SqliteError
     SqliteError(kind: SqliteKind.Unsupported, why: "page {p} is an index (WITHOUT ROWID table)")
 
@@ -235,7 +256,8 @@ pub fn open(data bytes) Database ! SqliteError
         npages: pages,
         entries: List[SchemaEntry](),
     )
-    rows := d.walk_table(1, 0)?
+    mut w := d.walk()
+    rows := d.walk_table(1, 0, mut w)?
     mut es := List[SchemaEntry]()
     for r in rows
         k := r.str(0) else ""
@@ -353,15 +375,17 @@ fn Database.payload(self, at int, size int, is_table bool) bytes ! SqliteError
     join_bytes(parts)
 
 ## The rows of the table b-tree rooted at page `p`, in rowid order (std.sqlite.5).
-fn Database.walk_table(self, p int, depth int) List[Row] ! SqliteError
+fn Database.walk_table(self, p int, depth int, mut w Walk) List[Row] ! SqliteError
     if depth > MAX_DEPTH
         return corrupt("b-tree is deeper than {MAX_DEPTH} levels")
+    w.enter(p)?
     pg := self.page(p)?
     mut out := List[Row]()
     if pg.ty == 13
         for i in 0..pg.ncells
             at := self.cell(pg, i)?
             sz := varint(self.data, at)?
+            w.take(sz.0)?
             rid := varint(self.data, at + sz.1)?
             body := self.payload(at + sz.1 + rid.1, sz.0, true)?
             vals := decode(body)?
@@ -370,10 +394,10 @@ fn Database.walk_table(self, p int, depth int) List[Row] ! SqliteError
         for i in 0..pg.ncells
             at := self.cell(pg, i)?
             need(self.data, at, 4)?
-            sub := self.walk_table(self.data.u32_be(at), depth + 1)?
+            sub := self.walk_table(self.data.u32_be(at), depth + 1, mut w)?
             for r in sub
                 out.push(r)
-        last := self.walk_table(pg.right, depth + 1)?
+        last := self.walk_table(pg.right, depth + 1, mut w)?
         for r in last
             out.push(r)
     else
@@ -381,9 +405,10 @@ fn Database.walk_table(self, p int, depth int) List[Row] ! SqliteError
     out
 
 ## How many rows the table b-tree rooted at page `p` holds.
-fn Database.count_table(self, p int, depth int) int ! SqliteError
+fn Database.count_table(self, p int, depth int, mut w Walk) int ! SqliteError
     if depth > MAX_DEPTH
         return corrupt("b-tree is deeper than {MAX_DEPTH} levels")
+    w.enter(p)?
     pg := self.page(p)?
     if pg.ty == 13
         return pg.ncells
@@ -393,8 +418,8 @@ fn Database.count_table(self, p int, depth int) int ! SqliteError
     for i in 0..pg.ncells
         at := self.cell(pg, i)?
         need(self.data, at, 4)?
-        n += self.count_table(self.data.u32_be(at), depth + 1)?
-    n += self.count_table(pg.right, depth + 1)?
+        n += self.count_table(self.data.u32_be(at), depth + 1, mut w)?
+    n += self.count_table(pg.right, depth + 1, mut w)?
     n
 
 ## The row with `rowid` in the table b-tree rooted at page `p`, if it is there.
@@ -439,15 +464,17 @@ fn index_row(vals List[SqlValue]) Row
 
 ## The entries of the index b-tree rooted at page `p`, in key order. An
 ## interior page holds entries of its own between its children (std.sqlite.7).
-fn Database.walk_index(self, p int, depth int) List[Row] ! SqliteError
+fn Database.walk_index(self, p int, depth int, mut w Walk) List[Row] ! SqliteError
     if depth > MAX_DEPTH
         return corrupt("b-tree is deeper than {MAX_DEPTH} levels")
+    w.enter(p)?
     pg := self.page(p)?
     mut out := List[Row]()
     if pg.ty == 10
         for i in 0..pg.ncells
             at := self.cell(pg, i)?
             sz := varint(self.data, at)?
+            w.take(sz.0)?
             body := self.payload(at + sz.1, sz.0, false)?
             vals := decode(body)?
             out.push(index_row(vals))
@@ -455,14 +482,15 @@ fn Database.walk_index(self, p int, depth int) List[Row] ! SqliteError
         for i in 0..pg.ncells
             at := self.cell(pg, i)?
             need(self.data, at, 4)?
-            sub := self.walk_index(self.data.u32_be(at), depth + 1)?
+            sub := self.walk_index(self.data.u32_be(at), depth + 1, mut w)?
             for r in sub
                 out.push(r)
             sz := varint(self.data, at + 4)?
+            w.take(sz.0)?
             body := self.payload(at + 4 + sz.1, sz.0, false)?
             vals := decode(body)?
             out.push(index_row(vals))
-        last := self.walk_index(pg.right, depth + 1)?
+        last := self.walk_index(pg.right, depth + 1, mut w)?
         for r in last
             out.push(r)
     else
@@ -536,12 +564,12 @@ fn real_affinity(words List[str]) bool
 
 ## The declared type of a column: the words before its first constraint.
 fn declared_type(words List[str]) str
-    mut ty := ""
+    mut ty := List[str]()
     for w in words
         if STOP_WORDS.contains(w)
             break
-        ty = "{ty} {w}"
-    ty.trim()
+        ty.push(w)
+    ty.join(" ").trim()
 
 ## SQLite's column affinity for a declared type (std.sqlite.9): 3 INTEGER, 1 TEXT,
 ## 0 BLOB (no type), 4 REAL, 2 NUMERIC, by the rules in order.
@@ -686,7 +714,8 @@ pub fn Database.columns(self, table str) List[str] ! SqliteError
 ## column was added with ALTER TABLE has fewer values than the table has columns.
 pub fn Database.scan(self, table str) List[Row] ! SqliteError
     e := self.find_entry("table", table)?
-    rows := self.walk_table(e.root, 0)?
+    mut w := self.walk()
+    rows := self.walk_table(e.root, 0, mut w)?
     cols := parse_cols(e.sql)
     mut out := List[Row]()
     for r in rows
@@ -704,7 +733,8 @@ pub fn Database.get(self, table str, rowid int) Row? ! SqliteError
 ## How many rows `table` has (std.sqlite.5). It counts cells and decodes no row.
 pub fn Database.count(self, table str) int ! SqliteError
     e := self.find_entry("table", table)?
-    self.count_table(e.root, 0)
+    mut w := self.walk()
+    self.count_table(e.root, 0, mut w)
 
 ## Every entry of the index `name`, in the index's key order (std.sqlite.7).
 ## `cols` holds the indexed columns, `rowid` the row each entry points at. A
@@ -713,7 +743,8 @@ pub fn Database.count(self, table str) int ! SqliteError
 ## have no text, so they give the stored integers.
 pub fn Database.index_entries(self, name str) List[Row] ! SqliteError
     e := self.find_entry("index", name)?
-    rows := self.walk_index(e.root, 0)?
+    mut w := self.walk()
+    rows := self.walk_index(e.root, 0, mut w)?
     tab := self.find_entry("table", e.table) else return rows
     tcols := parse_cols(tab.sql)
     mut flags := List[bool]()
@@ -814,6 +845,9 @@ pub fn Row.line(self, sep str) str
 
 ## The page size of a file this module writes.
 PAGE := 4096
+
+## What `next_id` gives after the largest rowid.
+NO_ROWID := -9223372036854775807 - 1
 
 ## SQLite's version number written in the header (3.53.1).
 VERSION_NUMBER := 3053001
@@ -1615,6 +1649,10 @@ fn Writer.last_rowid(self, ti int) int
         return 0
     self.tabs[ti].rows[n - 1].rowid
 
+## The rowid after `n`, or `NO_ROWID` after the largest.
+fn next_id(n int) int
+    if n == 9223372036854775807 then NO_ROWID else n + 1
+
 fn Writer.seq_of(self, name str) int
     st := self.tab_idx("sqlite_sequence")
     if st < 0
@@ -1630,7 +1668,9 @@ fn Writer.set_seq(mut self, name str, seq int) ! SqliteError
         if self.tabs[st].rows[i].cols[0] == SqlValue.Text(s: name)
             self.tabs[st].rows[i].cols[1] = SqlValue.Int(n: seq)
             return
-    rid := self.last_rowid(st) + 1
+    rid := next_id(self.last_rowid(st))
+    if rid == NO_ROWID
+        return bad(SqliteKind.Constraint, "sqlite_sequence has no rowid left")
     self.put_row(st, rid, [SqlValue.Text(s: name), SqlValue.Int(n: seq)])?
 
 ## Checks the unique indexes and the rowid, then stores the row (cols as stored: alias column NULL).
@@ -1724,7 +1764,10 @@ pub fn Writer.insert(mut self, table str, vals List[SqlValue]) int ! SqliteError
         seq := self.seq_of(tname)
         if seq > base
             base = seq
-    p := self.prepare(ti, vals, base + 1)?
+    p := self.prepare(ti, vals, next_id(base))?
+    al := self.tabs[ti].alias
+    if next_id(base) == NO_ROWID and (al < 0 or vals[al].is_null())
+        return bad(SqliteKind.Constraint, "table {tname} has no rowid left after {base}")
     self.put_row(ti, p.0, p.1)?
     if self.tabs[ti].autoinc and p.0 > self.seq_of(tname)
         self.set_seq(tname, p.0)?
@@ -1895,7 +1938,8 @@ pub fn Database.edit(self) Writer ! SqliteError
     w.app_id = self.data.u32_be(68)
     for e in self.entries
         if e.kind == "table" and e.root > 0 and e.sql != ""
-            raw := self.walk_table(e.root, 0)?
+            mut wk := self.walk()
+            raw := self.walk_table(e.root, 0, mut wk)?
             mut ti := w.tab_idx(e.name)
             if ti < 0
                 ti = w.register_table(e.sql)?

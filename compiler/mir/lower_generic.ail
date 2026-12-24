@@ -88,7 +88,7 @@ fn Lower.declare_generic_fn(mut self, f ast.FnDecl, pre str) bool
             return true
         if o.name == "List" and o.params != none
             # `impl Trait for List[T]`: an instance per element type.
-            gen.fns["List.{f.name}"] = GenFn(decl: f, file: file)
+            gen.fns["List.{f.name}{clash_mark(f, "List.{f.name}")}"] = GenFn(decl: f, file: file)
             return true
         return false
     if f.generics.len() == 0
@@ -535,6 +535,7 @@ fn Lower.instance_method(mut self, key str)
     mut binds := Map[str, Ty]()
     for k in 0..pnames.len()
         binds[pnames[k]] = tys[k]
+    note_mut_self(gf.decl, key)
     self.instance(key, gf.decl, binds, tkey, gf.file)
 
 ## Whether `key` (`Pair[int, str].with_first`) is a method of a generic
@@ -627,8 +628,7 @@ fn Lower.owner_method_call(
     f := gf.decl
     mut on := rcv
     on.mutable = takes_mut_self(f)
-    m := f.name
-    owner := key.slice(0, key.len() - m.len() - 1)
+    owner := key.split("#")[0].strip_suffix(".{f.name}") else key
     mnames := generic_names(f.generics)
     if args.len() != f.params.len()
         return unsupported(
@@ -649,7 +649,7 @@ fn Lower.owner_method_call(
         self.unify(pt, v.ty, mnames, mut binds)
         vs.push(Val(id: shield_arg_on(on, args, k, v), ty: v.ty))
     check_mut_overlap(args, pos)
-    if not self.all_bound(mnames, binds, m, pos)
+    if not self.all_bound(mnames, binds, f.name, pos)
         return none
     full := "{key}[{[binds[n].name() for n in mnames].join(", ")}]"
     sig := self.instance(full, f, binds, owner, gf.file)?
@@ -793,7 +793,7 @@ fn Lower.generic_member(
             pos,
             "`{g}.{name}` on `{first.ty.name()}`",
         )
-        return struct_call("{s}.{name}", first, rest, pos)
+        return struct_call(trait_method_key(s, g, name), first, rest, pos)
     match recv
         TypeArgs(_, targs, _) =>
             gt := gen.types[g]
@@ -985,6 +985,8 @@ fn share_trait_defaults(srcs List[Source]) List[Source]
                             f.params = [qualify_param(p, tys, alias) for p in f.params]
                             if r := f.ret
                                 f.ret = qualify_ty(r, tys, alias)
+                            # Its index is of the trait's file; here it is a method of this `impl`.
+                            f.within = ast.Within.InImpl(ii)
                             fns.push(f)
                             methods.push(fns.len() - 1)
             mut im2 := im

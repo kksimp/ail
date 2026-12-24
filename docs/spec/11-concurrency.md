@@ -817,7 +817,11 @@ functions it calls; and
 rooted at names declared in the body (including the loop variable). Calls
 with a `mut` argument and methods with `mut self` write their place. A
 write through a `ref` declared outside the body (`c.n = i`) is shared by every
-iteration and is an error in a `par for`. *(ADR 0236, ADR 0358)*
+iteration and is an error in a `par for`. A body that may write through any
+other `ref` — one held in a struct, optional, enum, list, map or tuple, reached by a
+call or a trait implementation, or through a function value where the program writes
+through a `ref` — is not independent either, since two iterations may reach the same
+cell; `par for` asserts that they don't. *(ADR 0236, ADR 0358)*
 
 **conc.par.3** — In a loop over a range, a write to `r[i]` (optionally
 followed by more fields or indexes), where `r` is declared outside the body,
