@@ -117,6 +117,26 @@ fn Lower.lower_sorted(mut self, r Val, name str, args List[ast.Arg], npos ast.Po
     self.count_close(c2)
     Val(id: -1, ty: Ty.Unit)
 
+## `r.sort(by: |x| e)` where `e` may change `r` through a cell: `kept`, a copy of `r`, is sorted and its elements
+## go back to `r`, as many as `r` still has room for.
+fn Lower.sort_apart(mut self, r Val, kept Val, args List[ast.Arg], npos ast.Pos) Val?
+    done := self.lower_sorted(kept, "sort", args, npos)?
+    e := r.ty.elem() else return done
+    n := op("len", [kept.id], Ty.Int)
+    room := op("len", [r.id], Ty.Int)
+    c := self.count_open(n)
+    put := new_block()
+    next := new_block()
+    branch(op("lt", [c.i, room], Ty.Bool), put, [], next, [])
+    seal(put)
+    cur = put
+    emit_void(inst(-1, "set", [r.id, c.i, op("get", [kept.id, c.i], e)]))
+    jump(next, [])
+    seal(next)
+    cur = next
+    self.count_close(c)
+    done
+
 ## Whether `name` with these arguments is `min` or `max` with a key function.
 fn is_extreme_by(name str, args List[ast.Arg]) bool
     (name == "min" or name == "max") and args.len() == 1 and args[0].param != none
