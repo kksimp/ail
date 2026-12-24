@@ -324,11 +324,16 @@ SHADERS := """
             int y = int(place.y);
             float deep = in.s.z * f.steps[k + 2].x + f.steps[k + 2].y;
             float near = min(deep, 1.0) - (0.0015 + 0.006 * max(1.0 - lambert, 0.0)) * f.steps[k + 2].z;
+            // The 2 by 2 texels around the place: each of the 9 it may
+            // touch by how much of it lies within them.
+            float2 part = clamp(place - float2(x, y), 0.0, 1.0);
+            float3 across = float3(1.0 - part.x, 1.0, part.x);
+            float3 down = float3(1.0 - part.y, 1.0, part.y);
             float seen = 0.0;
             for (int j = -1; j <= 1; j++)
                 for (int i = -1; i <= 1; i++)
-                    seen += near <= map.read(uint2(clamp(x + i, ends.x, ends.z), clamp(y + j, ends.y, ends.w))) ? 1.0 : 0.0;
-            share = seen / 9.0;
+                    seen += near <= map.read(uint2(clamp(x + i, ends.x, ends.z), clamp(y + j, ends.y, ends.w))) ? across[i + 1] * down[j + 1] : 0.0;
+            share = seen * 0.25;
         }
         // A sky's light: less of it from below (std.gfx3d.44).
         float3 lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share);
@@ -350,7 +355,7 @@ SHADERS := """
         // Rain (std.gfx3d.49, gfx3d.soaked): sky.y is the wetness.
         float wet = min(max(f.sky.y, 0.0), 1.0) * min(max(n.y, 0.0), 1.0);
         shine += max(0.5 - shine, 0.0) * wet;
-        gloss += max(48.0 - gloss, 0.0) * wet;
+        gloss += max(48.0 + 464.0 * wet * wet * wet * wet - gloss, 0.0) * wet;
         int count = int(f.flags.z);
         // How many of the lamps cast shadows (std.gfx3d.58).
         int casting = int(f.sky.w);
@@ -422,7 +427,7 @@ SHADERS := """
             }
             // The sky's light, mirrored (std.gfx3d.48, gfx3d.sky_mirror).
             float facing_eye = dot(n, sight);
-            float grazing = 1.0 - max(facing_eye, 0.0);
+            float grazing = 1.0 - min(abs(facing_eye), 1.0);
             float high_up = min(max(0.5 + (2.0 * facing_eye * n.y - sight.y) * (0.5 + 0.125 * gloss), 0.0), 1.0);
             float3 seen_sky = in.ambient - f.more.yzw * (1.0 - high_up);
             if (f.sky.z >= 0.0) \{
@@ -602,7 +607,11 @@ SHADERS := """
         float turn = float((((turn_x & 3) + (turn_y & 3) * 4) * 7) & 15) * 0.39269908;
         float shade = 0.0;
         // The wide ring, then the tighter one where things touch
-        // (std.gfx3d.61): more.x is its strength, more.y its radius.
+        // (std.gfx3d.61): more.x is its strength, more.y its radius. For
+        // that one what is seen counts as solid for `radius` behind, along
+        // the pixel's line from the eye.
+        float3 from_eye = p - crease_place(c, pos, 0.0);
+        float3 line = from_eye / max(length(from_eye), 1.0e-20);
         for (int pass = 0; pass < 2; pass++) \{
             float strong = pass == 0 ? c.how.y : c.more.x;
             float wide = pass == 0 ? radius : c.more.y;
@@ -622,8 +631,11 @@ SHADERS := """
                 float there = deep.read(uint2(tx, ty)).x;
                 if (there >= 1.0) continue;
                 float3 v = crease_place(c, float2(float(tx) + 0.5, float(ty) + 0.5), there) - p;
+                if (pass == 1) v += line * min(max(-dot(v, line), 0.0), radius);
                 float far = dot(v, v);
-                sum += max(dot(v, n) - bias, 0.0) / (far + least) * max(1.0 - far / (wide * wide), 0.0);
+                float fall = max(1.0 - far / (wide * wide), 0.0);
+                float part = max(dot(v, n) - bias, 0.0) / (far + least) * fall;
+                sum += pass == 1 ? min(part, 1.0 / wide) * fall : part;
             }
             shade += sum / 16.0 * wide * 2.0 * strong * faded;
         }
@@ -2701,8 +2713,9 @@ fn flat_pipeline(
         msg1(desc, "setDepthAttachmentPixelFormat:", 252)
     if blend > 0
         msg1(first, "setBlendingEnabled:", 1)
-        # MTLBlendFactor: zero 0, one 1, destination color 6. The alpha stays.
-        msg1(first, "setSourceRGBBlendFactor:", if blend == 1 then 6 else 1)
+        # MTLBlendFactor: zero 0, one 1, destination color 6, one minus it 7:
+        # added light counts by what the frame lacks of white. The alpha stays.
+        msg1(first, "setSourceRGBBlendFactor:", if blend == 1 then 6 else 7)
         msg1(first, "setDestinationRGBBlendFactor:", if blend == 1 then 0 else 1)
         msg1(first, "setSourceAlphaBlendFactor:", 0)
         msg1(first, "setDestinationAlphaBlendFactor:", 1)

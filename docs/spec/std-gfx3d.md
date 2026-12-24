@@ -120,7 +120,9 @@ mesh. Repeated points are skipped; fewer than two give an empty mesh.
 opaque hides from the light gets `ambient + glow` alone. The renderers draw a
 shadow map of `SHADOW_SIZE` (2048) texels a side that
 `scene.light_matrix(meshes)` fits to every drawn item, so shadows are sharpest
-in a small scene, and average 9 texels for soft edges. See-through instances
+in a small scene, and take the share of the 2 by 2 texels around the
+point that see the light, each of the 9 texels those may touch counted by how
+much of it lies within them, so an edge is soft and moves smoothly. See-through instances
 receive shadows and cast none. A lit surface does not shade itself, however
 strong the light: the depth it is compared at is brought nearer the light by
 more the more the light grazes it, and never by less than for a surface that
@@ -365,7 +367,11 @@ With no `bloom` (the default), a `strength` or `radius` of 0 or below, or a
 `threshold` of 1 or more, the frame is drawn as before.
 `scene.bloom_block(w, h)` is the 32 floats a renderer works from. The colors
 are the frame's own, after tone mapping (std.gfx3d.39), so nothing is brighter
-than white. The renderers agree closely but not to the bit. *(ADR 1714)*
+than white. Added means laid over: light `a` on a channel that holds `d`
+(both from 0 to 1) leaves `d + (1 - d) * a`, so light on what is bright
+already does not turn it white, and what is behind still shows. The halos
+(std.gfx3d.59) and the shafts of light (std.gfx3d.62) are added the same way.
+The renderers agree closely but not to the bit. *(ADR 1714, ADR 1753)*
 
 **std.gfx3d.47** — On a GPU the edge of a solid cut-out (std.gfx3d.25) is
 smoothed: of a pixel's four samples, as many are drawn as the share of the
@@ -378,23 +384,27 @@ cut-out and the shadow map keep the plain test. *(ADR 1715)*
 **std.gfx3d.48** — `Light.mirror`, 0 for none, is how much of the sky's light
 shiny surfaces mirror. A surface with unit normal `n`, seen from the unit
 direction `v`, adds `mirror * shine * f` times the ambient light
-(std.gfx3d.44) at the height `t`, where `f = 0.25 + 0.75 * (1 - max(n.v, 0))^5`,
-so more at a flat angle, and
+(std.gfx3d.44) at the height `t`, where `f = 0.25 + 0.75 * (1 - min(|n.v|, 1))^5`,
+so more at a flat angle, and a normal that faces away from the eye (the far
+cards of a crown, std.gfx3d.67) counts as its other side, and
 `t = 0.5 + (2 * (n.v) * n.y - v.y) * (0.5 + gloss / 8)` held to 0 to 1: 1 is what
 a surface facing up gets, 0 what one facing down gets, and a glossier surface
 has a sharper horizon. `shine` and `gloss` are the pixel's, after a roughness
 map (std.gfx3d.24) and rain (std.gfx3d.49). It is added with the lamps'
 highlights, before a grade. Nothing of the scene's items is mirrored.
-`gfx3d.sky_mirror(n.v, n.y, v.y, gloss)` is `f` and `t`. *(ADR 1719)*
+`gfx3d.sky_mirror(n.v, n.y, v.y, gloss)` is `f` and `t`. *(ADR 1719, ADR 1757)*
 
 **std.gfx3d.49** — `Scene.wetness`, 0 dry to 1 soaked, is rain on what faces
 up. With `w = wetness * n.y`, both held to 0 to 1 and `n` the pixel's unit
 normal, the surface's color (in linear light under a grade) is multiplied by
 `1 - 0.3 * w`, its shine becomes `shine + max(0.5 - shine, 0) * w` and its gloss
-`gloss + max(48 - gloss, 0) * w`, before any light is counted.
+`gloss + max(g - gloss, 0) * w` with `g = 48 + (512 - 48) * w⁴`, before any
+light is counted: a film of water at first, and standing water, which is
+nearly a mirror and shows the sun as a small glint and not a wide sheet, as
+`w` nears 1.
 `gfx3d.soaked(wetness, n.y, shine, gloss)` is the three. Walls and what is
 under a roof by its normal alone are not told apart: a program that wants a dry
-porch draws it in a scene of its own or keeps `wetness` low. *(ADR 1719)*
+porch draws it in a scene of its own or keeps `wetness` low. *(ADR 1719, ADR 1756)*
 
 **std.gfx3d.50** — `renderer.add_environment(faces)` keeps six square
 pictures of one size as the surroundings of a scene and returns their handle:
@@ -644,11 +654,18 @@ shades it but ambient occlusion (std.gfx3d.45). *(ADR 1730)*
 a second ring of std.gfx3d.45 of radius `radius * CONTACT_SHARE` (a quarter)
 and strength `contact`, whose shade is added to the first ring's before the
 share of light kept is taken. So the line where a thing meets the ground
-darkens within a quarter of `radius` while the wider shade stays soft. It has
+darkens within a quarter of `radius` while the wider shade stays soft. For
+this ring what a place shows counts as solid for `radius` behind it, along the
+pixel's line from the eye: each place seen is moved back along that line, by
+at most `radius`, to where it is nearest the pixel's own place. So the shade
+reaches the foot of a ball, whose underside the picture does not show. A
+place's part of the sum is at most `1 / (radius * CONTACT_SHARE)` and is
+multiplied once more by its `1 - far / radius²` factor, which keeps one near
+place from making grain. It has
 the first ring's limits: at most 48 pixels wide, fading out under 6. At 0 or
 below the frame is drawn as with `radius` and `strength` alone, at no cost;
 above 0 it doubles the samples of the occlusion pass. The strength and radius
-are floats 20 and 21 of `scene.occlusion_block`. *(ADR 1731)*
+are floats 20 and 21 of `scene.occlusion_block`. *(ADR 1731, ADR 1755)*
 
 **std.gfx3d.62** — `Light.shafts`, 0 by default, lets the air show the sun's
 light: shafts where the sun comes past what casts shadows, and haze in the

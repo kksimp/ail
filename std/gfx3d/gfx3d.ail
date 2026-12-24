@@ -879,6 +879,10 @@ pub WET_DARK := 0.3
 pub WET_SHINE := 0.5
 pub WET_GLOSS := 48.0
 
+## The least gloss of a surface that is soaked and faces straight up: water
+## standing on it, nearly a mirror (std.gfx3d.49).
+pub WET_POOL := 512.0
+
 pub struct Scene
     pub camera Camera
     pub items List[Instance]
@@ -1341,7 +1345,9 @@ pub fn Light.under(self) Vec3
 ## (std.gfx3d.49).
 pub fn soaked(wetness float, up float, shine float, gloss float)(float, float, float)
     wet := wetness.max(0.0).min(1.0) * up.max(0.0).min(1.0)
-    (1.0 - WET_DARK * wet, shine + (WET_SHINE - shine).max(0.0) * wet, gloss + (WET_GLOSS - gloss).max(0.0) * wet)
+    # A film of water at first, standing water as `wet` nears 1.
+    least := WET_GLOSS + (WET_POOL - WET_GLOSS) * wet * wet * wet * wet
+    (1.0 - WET_DARK * wet, shine + (WET_SHINE - shine).max(0.0) * wet, gloss + (least - gloss).max(0.0) * wet)
 
 ## How much of the sky's light a surface mirrors and from how high up
 ## (std.gfx3d.48): `facing` is its unit normal times the direction to the eye,
@@ -1349,7 +1355,9 @@ pub fn soaked(wetness float, up float, shine float, gloss float)(float, float, f
 ## times `Light.mirror` times the surface's shine is the share, the second is 1
 ## for the sky's color and 0 for the ground's.
 pub fn sky_mirror(facing float, up float, sight_up float, gloss float)(float, float)
-    grazing := 1.0 - facing.max(0.0)
+    # A normal that faces away, as on the far cards of a crown, mirrors as
+    # its other side does, not as a surface seen edge on.
+    grazing := 1.0 - facing.abs().min(1.0)
     twice := grazing * grazing
     high := 0.5 + (2.0 * facing * up - sight_up) * (0.5 + 0.125 * gloss)
     (0.25 + 0.75 * twice * twice * grazing, high.max(0.0).min(1.0))

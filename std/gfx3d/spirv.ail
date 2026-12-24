@@ -506,6 +506,7 @@ fn mesh_fragment(
         side: m.id(),
         half: m.id(),
         ninth: m.id(),
+        quarter: m.id(),
         base: m.id(),
         slope: m.id(),
     )
@@ -774,10 +775,17 @@ fn mesh_fragment(
             b.zero,
         ])
         shine = emit(mut m, 129, b.float_t, [shine, emit(mut m, 133, b.float_t, [short, wet])])
+        # Standing water is nearer a mirror: the least gloss rises from
+        # WET_GLOSS to WET_POOL with the fourth power of `wet`.
+        wet2 := emit(mut m, 133, b.float_t, [wet, wet])
+        pooled := emit(mut m, 129, b.float_t, [lamps.sky[1], emit(mut m, 133, b.float_t, [
+            lamps.sky[6],
+            emit(mut m, 133, b.float_t, [wet2, wet2]),
+        ])])
         dull := emit(mut m, 12, b.float_t, [
             glsl,
             40,
-            emit(mut m, 131, b.float_t, [lamps.sky[1], gloss]),
+            emit(mut m, 131, b.float_t, [pooled, gloss]),
             b.zero,
         ])
         gloss = emit(mut m, 129, b.float_t, [gloss, emit(mut m, 133, b.float_t, [dull, wet])])
@@ -1431,7 +1439,8 @@ struct Lamps
     eight int
     seven int
     ## Rain and the mirrored sky (std.gfx3d.48 and .49): gfx3d.WET_DARK,
-    ## WET_SHINE is `half`, WET_GLOSS, then 0.25, 0.75, 0.125 and 2.0.
+    ## WET_SHINE is `half`, WET_GLOSS, then 0.25, 0.75, 0.125 and 2.0, and
+    ## last WET_POOL less WET_GLOSS.
     sky List[int]
     ## The surroundings (std.gfx3d.50): the cube's image type, its sampled
     ## type, the pointer to one, the variable, and 1 / 64.
@@ -1494,7 +1503,7 @@ fn lamp_ids(mut m Module) Lamps
         nth: [m.id() for _ in 0..12],
         eight: m.id(),
         seven: m.id(),
-        sky: [m.id() for _ in 0..6],
+        sky: [m.id() for _ in 0..7],
         cube: [m.id() for _ in 0..5],
         back_cube: m.id(),
         leaf: m.id(),
@@ -1594,9 +1603,9 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
     m.op(43, [b.float_t, l.least, 0x1E3CE508])
     m.op(43, [b.float_t, l.minus, 0xBF800000])
     m.op(43, [b.float_t, l.half, 0x3F000000])
-    # 0.3, 48.0, 0.25, 0.75, 0.125 and 2.0 as bits.
+    # 0.3, 48.0, 0.25, 0.75, 0.125, 2.0 and 464.0 as bits.
     for k, bits in [
-        0x3E99999A, 0x42400000, 0x3E800000, 0x3F400000, 0x3E000000, 0x40000000,
+        0x3E99999A, 0x42400000, 0x3E800000, 0x3F400000, 0x3E000000, 0x40000000, 0x43E80000,
     ].enumerate()
         m.op(43, [b.float_t, l.sky[k], bits])
     # 2.2, 1 / 2.2, 2.51, 0.03, 2.43, 0.59, 0.14, 1.5, 2.5 as bits.
@@ -1964,11 +1973,12 @@ fn lamp_light(
     # The sky's light, mirrored (std.gfx3d.48, gfx3d.sky_mirror): the block's
     # flags.z is how much, its sixth vector what the sky loses from below.
     facing_eye := emit(mut m, 148, b.float_t, [unit, sight])
+    # FAbs 4, FMin 37: a normal that faces away mirrors as its other side.
     grazing := emit(mut m, 131, b.float_t, [b.one, emit(mut m, 12, b.float_t, [
         glsl,
-        40,
-        facing_eye,
-        b.zero,
+        37,
+        emit(mut m, 12, b.float_t, [glsl, 4, facing_eye]),
+        b.one,
     ])])
     twice := emit(mut m, 133, b.float_t, [grazing, grazing])
     fifth := emit(mut m, 133, b.float_t, [emit(mut m, 133, b.float_t, [twice, twice]), grazing])
@@ -2172,6 +2182,7 @@ struct Depth
     side int
     half int
     ninth int
+    quarter int
     base int
     slope int
 
@@ -2193,19 +2204,89 @@ fn declare_depth(mut m Module, b Base, d Depth)
     # 1024.0, 1 / 9, 0.0015 + 0.006 and 0.006 as bits.
     m.op(43, [b.float_t, d.half, 0x44800000])
     m.op(43, [b.float_t, d.ninth, 0x3DE38E39])
+    m.op(43, [b.float_t, d.quarter, 0x3E800000])
     m.op(43, [b.float_t, d.base, 0x3BF5C28F])
     m.op(43, [b.float_t, d.slope, 0x3BC49BA6])
 
-## The share of the 9 texels around the fragment's place in the map from which
+## The share of the 2 by 2 texels around a place of the map from which the
+## light is seen: the 9 texels it may touch, each counted by how much of it
+## lies within them, so that an edge that moves by part of a texel changes the
+## share by as much. `tx`, `ty` are the place in texels, `at` their whole
+## parts, `ends` the first and last texel each way and `edge` the depth to
+## compare with.
+fn shadow_taps(
+    mut m Module,
+    b Base,
+    d Depth,
+    glsl int,
+    tx int,
+    ty int,
+    at List[int],
+    ends List[int],
+    edge int,
+) int
+    # GLSL.std.450 FClamp is 43, SClamp 45; OpConvertSToF 111, OpFSub 131.
+    mut across := List[int]()
+    mut down := List[int]()
+    for axis in 0..2
+        whole := emit(mut m, 111, b.float_t, [at[axis]])
+        part := emit(mut m, 12, b.float_t, [
+            glsl,
+            43,
+            emit(mut m, 131, b.float_t, [(if axis == 0 then tx else ty), whole]),
+            b.zero,
+            b.one,
+        ])
+        weights := [emit(mut m, 131, b.float_t, [b.one, part]), b.one, part]
+        if axis == 0
+            across = weights
+        else
+            down = weights
+    mut sum := b.zero
+    offsets := [d.near, d.low, d.far]
+    for j in 0..3
+        row := emit(mut m, 12, b.int_t, [
+            glsl,
+            45,
+            emit(mut m, 128, b.int_t, [at[1], offsets[j]]),
+            ends[1],
+            ends[3],
+        ])
+        start := emit(mut m, 132, b.int_t, [row, d.side])
+        for i in 0..3
+            col := emit(mut m, 12, b.int_t, [
+                glsl,
+                45,
+                emit(mut m, 128, b.int_t, [at[0], offsets[i]]),
+                ends[0],
+                ends[2],
+            ])
+            n := emit(mut m, 128, b.int_t, [start, col])
+            cell := emit(mut m, 65, d.float_ptr, [d.buffer, b.c0, n])
+            held := emit(mut m, 61, b.float_t, [cell])
+            # OpFOrdLessThanEqual 188, OpSelect 169.
+            yes := emit(mut m, 188, d.bool_t, [edge, held])
+            weight := emit(mut m, 133, b.float_t, [across[i], down[j]])
+            sum = emit(mut m, 129, b.float_t, [sum, emit(
+                mut m,
+                169,
+                b.float_t,
+                [yes, weight, b.zero],
+            )])
+    emit(mut m, 133, b.float_t, [sum, d.quarter])
+
+## The share of the texels around the fragment's place in the map from which
 ## the light is seen.
 fn visible(mut m Module, b Base, d Depth, glsl int, in_s int, lambert int) int
     s := emit(mut m, 61, b.v4, [in_s])
     mut at := List[int]()
+    mut places := List[int]()
     for axis in 0..2
         v := emit(mut m, 81, b.float_t, [s, axis])
         # (v + 1) * 1024, truncated: OpFAdd 129, OpFMul 133, OpConvertFToS 110.
         up := emit(mut m, 129, b.float_t, [v, b.one])
-        at.push(emit(mut m, 110, b.int_t, [emit(mut m, 133, b.float_t, [up, d.half])]))
+        places.push(emit(mut m, 133, b.float_t, [up, d.half]))
+        at.push(emit(mut m, 110, b.int_t, [places[axis]]))
     # bias = 0.0015 + 0.006 * (1 - lambert); OpFSub is 131, SClamp 45.
     # GLSL.std.450 FMin is 37: past the far end of the casters counts as at it.
     z := emit(mut m, 12, b.float_t, [glsl, 37, emit(mut m, 81, b.float_t, [s, 2]), b.one])
@@ -2213,37 +2294,7 @@ fn visible(mut m Module, b Base, d Depth, glsl int, in_s int, lambert int) int
     slight := emit(mut m, 12, b.float_t, [glsl, 37, lambert, b.one])
     less := emit(mut m, 131, b.float_t, [d.base, emit(mut m, 133, b.float_t, [d.slope, slight])])
     edge := emit(mut m, 131, b.float_t, [z, less])
-    mut sum := b.zero
-    offsets := [d.near, d.low, d.far]
-    for j in offsets
-        row := emit(mut m, 12, b.int_t, [
-            glsl,
-            45,
-            emit(mut m, 128, b.int_t, [at[1], j]),
-            d.low,
-            d.high,
-        ])
-        start := emit(mut m, 132, b.int_t, [row, d.side])
-        for i in offsets
-            col := emit(mut m, 12, b.int_t, [
-                glsl,
-                45,
-                emit(mut m, 128, b.int_t, [at[0], i]),
-                d.low,
-                d.high,
-            ])
-            n := emit(mut m, 128, b.int_t, [start, col])
-            cell := emit(mut m, 65, d.float_ptr, [d.buffer, b.c0, n])
-            depth := emit(mut m, 61, b.float_t, [cell])
-            # OpFOrdLessThanEqual 188, OpSelect 169.
-            yes := emit(mut m, 188, d.bool_t, [edge, depth])
-            sum = emit(mut m, 129, b.float_t, [sum, emit(
-                mut m,
-                169,
-                b.float_t,
-                [yes, b.one, b.zero],
-            )])
-    emit(mut m, 133, b.float_t, [sum, d.ninth])
+    shadow_taps(mut m, b, d, glsl, places[0], places[1], at, [d.low, d.low, d.high, d.high], edge)
 
 ## `visible` for a map shared by squares (std.gfx3d.43): the fragment reads the
 ## first slot of the frame block whose square it lies in, 8 texels from its
@@ -2324,36 +2375,7 @@ fn stepped_at(mut m Module, b Base, d Depth, l Lamps, glsl int, s int, lambert i
             b.one,
             b.zero,
         ])
-    mut sum := b.zero
-    offsets := [d.near, d.low, d.far]
-    for j in offsets
-        row := emit(mut m, 12, b.int_t, [
-            glsl,
-            45,
-            emit(mut m, 128, b.int_t, [at[1], j]),
-            at[3],
-            at[5],
-        ])
-        start := emit(mut m, 132, b.int_t, [row, d.side])
-        for i in offsets
-            col := emit(mut m, 12, b.int_t, [
-                glsl,
-                45,
-                emit(mut m, 128, b.int_t, [at[0], i]),
-                at[2],
-                at[4],
-            ])
-            n := emit(mut m, 128, b.int_t, [start, col])
-            cell := emit(mut m, 65, d.float_ptr, [d.buffer, b.c0, n])
-            held := emit(mut m, 61, b.float_t, [cell])
-            yes := emit(mut m, 188, d.bool_t, [edge, held])
-            sum = emit(mut m, 129, b.float_t, [sum, emit(
-                mut m,
-                169,
-                b.float_t,
-                [yes, b.one, b.zero],
-            )])
-    emit(mut m, 133, b.float_t, [sum, d.ninth])
+    shadow_taps(mut m, b, d, glsl, chosen[0], chosen[1], at, [at[2], at[3], at[4], at[5]], edge)
 
 ## The overlay's vertex shader: one triangle that covers the whole picture.
 pub fn overlay_vertex_words() List[int]
@@ -3044,6 +3066,8 @@ fn crease_ring(
     per int,
     radius int,
     strength int,
+    solid int = 0,
+    line int = 0,
 ) int
     two := k[0]
     half := k[1]
@@ -3118,7 +3142,22 @@ fn crease_ring(
         there := emit(mut m, 169, c.float_t, [inside, held, c.one])
         mid_x := emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [tx]), half])
         mid_y := emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [ty]), half])
-        v := emit(mut m, 131, c.v3, [crease_place(mut m, c, back, sizes, mid_x, mid_y, there), p])
+        seen := emit(mut m, 131, c.v3, [
+            crease_place(mut m, c, back, sizes, mid_x, mid_y, there),
+            p,
+        ])
+        mut v := seen
+        if solid != 0
+            # The nearest place on the `solid` behind what is seen, along
+            # `line` (std.gfx3d.61). OpFNegate 127.
+            behind := emit(mut m, 12, c.float_t, [
+                c.glsl,
+                43,
+                emit(mut m, 127, c.float_t, [emit(mut m, 148, c.float_t, [seen, line])]),
+                c.zero,
+                solid,
+            ])
+            v = emit(mut m, 129, c.v3, [seen, emit(mut m, 142, c.v3, [line, behind])])
         far := emit(mut m, 148, c.float_t, [v, v])
         rise := emit(mut m, 12, c.float_t, [
             c.glsl,
@@ -3132,10 +3171,18 @@ fn crease_ring(
             emit(mut m, 131, c.float_t, [c.one, emit(mut m, 136, c.float_t, [far, square])]),
             c.zero,
         ])
-        term := emit(mut m, 133, c.float_t, [
+        mut term := emit(mut m, 133, c.float_t, [
             emit(mut m, 136, c.float_t, [rise, emit(mut m, 129, c.float_t, [far, least])]),
             within,
         ])
+        if solid != 0
+            # No one place counts for more than its share, and less the
+            # farther it is.
+            most := emit(mut m, 136, c.float_t, [c.one, radius])
+            term = emit(mut m, 133, c.float_t, [
+                emit(mut m, 12, c.float_t, [c.glsl, 37, term, most]),
+                within,
+            ])
         counted := emit(mut m, 184, c.bool_t, [there, c.one])
         sum = emit(mut m, 129, c.float_t, [sum, emit(
             mut m,
@@ -3336,6 +3383,15 @@ pub fn occlusion_fragment_words(coarse bool = false) List[int]
     m.op(247, [tight_done, 0])
     m.op(250, [touching, tight_work, tight_done])
     m.op(248, [tight_work])
+    # What is seen counts as solid for `radius` behind, along the pixel's
+    # line from the eye, so the shade reaches the foot of what casts it.
+    from_eye := emit(mut m, 131, c.v3, [p, crease_place(mut m, c, back, sizes, cx, cy, c.zero)])
+    along_view := emit(mut m, 142, c.v3, [from_eye, emit(mut m, 136, c.float_t, [c.one, emit(
+        mut m,
+        12,
+        c.float_t,
+        [c.glsl, 40, emit(mut m, 12, c.float_t, [c.glsl, 66, from_eye]), tiny],
+    )])])
     tight_shade := crease_ring(
         mut m,
         c,
@@ -3354,6 +3410,8 @@ pub fn occlusion_fragment_words(coarse bool = false) List[int]
         per,
         emit(mut m, 81, c.float_t, [tighter, 1]),
         contact,
+        solid: radius,
+        line: along_view,
     )
     m.op(62, [extra, tight_shade])
     m.op(249, [tight_done])
@@ -3636,6 +3694,7 @@ fn air_fragment_words(halos bool) List[int]
         side: crease_int(mut m, c, 2048),
         half: crease_float(mut m, c, 0x44800000),
         ninth: crease_float(mut m, c, 0x3DE38E39),
+        quarter: crease_float(mut m, c, 0x3E800000),
         base: crease_float(mut m, c, 0x3BF5C28F),
         slope: crease_float(mut m, c, 0x3BC49BA6),
     )

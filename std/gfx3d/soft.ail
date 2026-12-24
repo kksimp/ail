@@ -149,12 +149,18 @@ fn visible(map List[float], slots List[float], s gfx3d.Vec3, lambert float) floa
     # Past the far end of the casters counts as at it.
     near := (s.z * slots[o + 8] + slots[o + 9]).min(1.0) -
         (0.0015 + 0.006 * (1.0 - lambert).max(0.0)) * slots[o + 10]
-    mut seen := 0
+    # The 2 by 2 texels around the place, each texel by its share of them: an
+    # edge that moves by part of a texel changes the share by as much.
+    fx := (s.x * slots[o] + slots[o + 2] - x.to_float()).max(0.0).min(1.0)
+    fy := (s.y * slots[o + 1] + slots[o + 3] - y.to_float()).max(0.0).min(1.0)
+    across := [1.0 - fx, 1.0, fx]
+    down := [1.0 - fy, 1.0, fy]
+    mut seen := 0.0
     for j in -1..2
         for i in -1..2
             if near <= map[(y + j).max(top).min(bottom) * n + (x + i).max(left).min(right)]
-                seen += 1
-    seen.to_float() / 9.0
+                seen += across[i + 1] * down[j + 1]
+    seen * 0.25
 
 ## Whether the sun reaches the place `s` of the shadow map's space: `visible`
 ## with one texel, for the air (std.gfx3d.62).
@@ -1676,10 +1682,46 @@ fn open_share(
         return 1.0
     n := turned.times(1.0 / size)
     turn := gfx3d.occlusion_turn(turn_x, turn_y)
-    mut shade := ring_shade(depth, block, ring, w, h, x, y, p, n, per, radius, block[17], turn)
+    mut shade := ring_shade(
+        depth,
+        block,
+        ring,
+        w,
+        h,
+        x,
+        y,
+        p,
+        n,
+        per,
+        radius,
+        block[17],
+        turn,
+        0.0,
+        n,
+    )
     if block[20] > 0.0
         # The tighter shade where things touch (std.gfx3d.61).
-        shade += ring_shade(depth, block, ring, w, h, x, y, p, n, per, block[21], block[20], turn)
+        # What stands on a floor hides its own underside, so what is seen
+        # of it counts as solid for `radius` behind, along the pixel's line.
+        from := p.minus(unprojected(block, x, y, 0.0))
+        along_view := from.times(1.0 / from.length().max(1.0e-20))
+        shade += ring_shade(
+            depth,
+            block,
+            ring,
+            w,
+            h,
+            x,
+            y,
+            p,
+            n,
+            per,
+            block[21],
+            block[20],
+            turn,
+            radius,
+            along_view,
+        )
     1.0 - shade.max(0.0).min(1.0)
 
 ## How much of what lies within `radius` of the place `p`, at pixel `x`, `y`
@@ -1700,6 +1742,8 @@ fn ring_shade(
     radius float,
     strength float,
     turn float,
+    solid float,
+    line gfx3d.Vec3,
 ) float
     reach := (radius / per).min(gfx3d.OCCLUSION_REACH)
     fade := ((reach - 2.0) / 4.0).max(0.0).min(1.0)
@@ -1718,9 +1762,15 @@ fn ring_shade(
         there := depth[ty * w + tx]
         if there >= 1.0
             continue
-        v := unprojected(block, tx, ty, there).minus(p)
+        seen := unprojected(block, tx, ty, there).minus(p)
+        # The nearest place to `p` on the `solid` behind what is seen.
+        v := seen.plus(line.times((0.0 - seen.dot(line)).max(0.0).min(solid)))
         far := v.dot(v)
-        sum += (v.dot(n) - bias).max(0.0) / (far + least) * (1.0 - far / (radius * radius)).max(0.0)
+        fall := (1.0 - far / (radius * radius)).max(0.0)
+        part := (v.dot(n) - bias).max(0.0) / (far + least) * fall
+        # With `solid` no one place counts for more than its share, and less
+        # the farther it is: no grain where two things all but touch.
+        sum += if solid > 0.0 then part.min(1.0 / radius) * fall else part
     sum / gfx3d.OCCLUSION_TAPS.to_float() * radius * 2.0 * strength * fade
 
 ## Darkens the picture's creases (std.gfx3d.45): each pixel's share as a byte,
@@ -1790,6 +1840,13 @@ fn occlude_half(
             at := (y * w + x) * 4
             for c in 0..3
                 px[at + c] = byte_of(px[at + c].to_int().to_float() / 255.0 * share)
+
+## The byte `under` with the light `added` laid over it (std.gfx3d.46, .59,
+## .62): the light counts by what the byte lacks of white, so that light on
+## light never goes past white and what is behind still shows.
+fn lit_over(under u8, added float) u8
+    d := under.to_int().to_float() / 255.0
+    byte_of(d + (1.0 - d) * added.max(0.0).min(1.0))
 
 # ---- Shafts of light (std.gfx3d.62) ----
 
@@ -1869,7 +1926,7 @@ fn shine_air(
             k := sum / weight
             at := (y * w + x) * 4
             for c in 0..3
-                px[at + c] = byte_of(px[at + c].to_int().to_float() / 255.0 + block[22 + c] * k)
+                px[at + c] = lit_over(px[at + c], block[22 + c] * k)
 
 ## Adds the halos around the lamps to the picture (std.gfx3d.59), for `block`
 ## from `gfx3d.Scene.halo_pass`: `Light.halo_light` along the sight line of
@@ -1921,9 +1978,9 @@ fn glow_air(mut px List[u8], depth List[float], block List[float], scene gfx3d.S
             if weight <= 0.0
                 continue
             at := (y * w + x) * 4
-            px[at] = byte_of(px[at].to_int().to_float() / 255.0 + sum.x / weight)
-            px[at + 1] = byte_of(px[at + 1].to_int().to_float() / 255.0 + sum.y / weight)
-            px[at + 2] = byte_of(px[at + 2].to_int().to_float() / 255.0 + sum.z / weight)
+            px[at] = lit_over(px[at], sum.x / weight)
+            px[at + 1] = lit_over(px[at + 1], sum.y / weight)
+            px[at + 2] = lit_over(px[at + 2], sum.z / weight)
 
 # ---- Bloom (std.gfx3d.46) ----
 
@@ -1988,4 +2045,4 @@ fn glow(mut px List[u8], block List[float], w int, h int)
                     + spread[(bottom + right) * 3 + c] * fx
                 added := (above * (1.0 - fy) + below * fy) * block[1]
                 if added > 0.0
-                    px[at + c] = byte_of(px[at + c].to_int().to_float() / 255.0 + added)
+                    px[at + c] = lit_over(px[at + c], added)
