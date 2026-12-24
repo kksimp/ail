@@ -5304,6 +5304,19 @@ fn Gate.toolfuzz(mut self, tmp str)
     if r.status != 0 or not r.out.contains("TOOLFUZZ GREEN")
         self.red("toolfuzz", "exit {r.status}\n{r.out}")
 
+## The model fuzz in its fast form (fuzz.model.1-3, ADR 1768): 40 random programs from seed 1, each against the lines
+## that a model in Python says it prints. It stops itself after 15 minutes, and a failure names its seed.
+fn Gate.modelfuzz(mut self, tmp str)
+    # Asked to run, not only looked up: Windows has a `python3` that only opens its shop.
+    names := ["python3", "python", "py"]
+    py := names.find(|n| sh_run("{n} -I -c \"print(1)\" 2>&1").status == 0) else ""
+    if py == ""
+        print("SKIPPED modelfuzz: no Python 3 found")
+        return
+    r := sh_run("{py} tools/fuzz/model/run.py 40 1 \"{tmp}/modelfuzz\" --seconds 900 2>&1")
+    if r.status != 0 or not r.out.contains("MODELFUZZ GREEN")
+        self.red("modelfuzz", "exit {r.status}\n{r.out}")
+
 ## ---- apicontract: the semantic API as a contract (ADR 1117; docs/design/semantic-api.md)
 ## Positions (Unicode, tabs, CRLF, EOF, multi-line), fix edits that carry the text they replace and refuse to apply
 ## when it changed, determinism, exit statuses, and the `ail mcp` tool schemas and error replies.
@@ -5939,6 +5952,7 @@ fn main() !
         "native_matrix",
         "checkfuzz",
         "toolfuzz",
+        "modelfuzz",
         "checkbench",
         "golden",
         "apicontract",
@@ -6017,6 +6031,7 @@ fn main() !
             "parity" => g.parity()
             "checkfuzz" => g.checkfuzz(tmp)
             "toolfuzz" => g.toolfuzz(tmp)
+            "modelfuzz" => g.modelfuzz(tmp)
             "checkbench" => g.checkbench()
             "golden" => g.golden()
             "apicontract" => g.apicontract(tmp)

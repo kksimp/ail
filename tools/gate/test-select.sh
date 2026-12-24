@@ -24,6 +24,7 @@ is "a script no suite reads" "$(pick tools/gate/batch.sh tools/gate/win-gate.ps1
 # The packages that build the whole checker are a suite of their own, which goes wherever `cases` goes.
 has compiler/mir/lower.ail guide; has compiler/guide/guide.ail guide; has tests/cases/packages/guide_names/main.ail guide
 has compiler/mir/lower.ail checkfuzz; has compiler/rt/native/core.ail checkfuzz
+for f in compiler/mir/lower.ail compiler/rt/native/core.ail compiler/check/check.ail tools/fuzz/model/run.py; do has "$f" modelfuzz; done
 # Every gate file has a line of its own or is FULL, never the `tools/*` line (misc and docs).
 for f in $(git ls-files tools/gate); do case " $(pick "$f") " in *" misc "*) red "$f falls through to the tools/* line" ;; esac; done
 
