@@ -1,0 +1,60 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `fs.hold(view, at, n)` and `fs.evict(view, at, n)` (std.fs.59, ADR 1709): which pages of a view stay in memory and
+## which leave it, for a file larger than the memory that is free. Names here start with `hold_`.
+
+## Keeps the pages of the range in memory: `mlock`, and where the system refuses that (Linux gives most accounts 8 MB of
+## locked memory) a copy of their own in place (`hold_copy`). Windows fails with `other`, as `fs.lock` does.
+fn fs_hold(b str, at int, n int, where str)
+    if target() != 3
+        first := fs_page_span(b, at, n, 0)
+        if first == 0 or fs_view_base(b) == 0
+            os_succeed()
+            return
+        span := fs_page_span(b, at, n, 1)
+        if syscall(os_pick(149, 228, 203), first, span, 0, 0, 0, 0) >= 0
+            os_succeed()
+            return
+        r := hold_copy(first, span)
+        if r >= 0
+            os_succeed()
+            return
+        os_fail_errno(r)
+        os_error("", os_kind(), where)
+        return
+    os_fail_kind(K_OTHER)
+    os_error("", K_OTHER, where)
+
+## Makes the `span` bytes of pages from `first`, pages of a private read-only mapping, the program's own: a page written to
+## is copied out of the file's cache, at the same address and with the same contents. `madvise` with
+## `MADV_POPULATE_WRITE` (23, Linux 5.14 and later) does that for all of them; elsewhere one byte of each is written back
+## as it was. 0, or the system's error: a shared mapping (`fs.map_shared`) of a file opened to be read refuses.
+fn hold_copy(first int, span int) int
+    protect := os_pick(10, 226, 74)
+    # PROT_READ | PROT_WRITE, and PROT_READ again after.
+    r := syscall(protect, first, span, 3, 0, 0, 0)
+    if r < 0
+        return r
+    if target() == 2 or syscall(os_pick(28, 233, 75), first, span, 23, 0, 0, 0) < 0
+        page := os_pick(4096, 16384, 16384)
+        mut p := first
+        while p < first + span
+            # An atomic add of 0, so the write is not dropped.
+            atomic_add(p, 0)
+            p += page
+    syscall(protect, first, span, 1, 0, 0, 0)
+
+## Takes the pages of the range out of memory now, held (`fs_hold`) and locked ones too. `fs.drop` only takes them from the
+## program: they stay in the system's file cache, on Linux often counted as in use, so that under a memory limit pages read
+## ahead left before them. Linux: `munlock`, then `madvise` with `MADV_PAGEOUT` (21, Linux 5.4 and later), which puts clean
+## file pages out of the cache (of a file this account owns or may write), then `fs.drop`'s `MADV_DONTNEED`, which also
+## gives back a copy `hold_copy` made. macOS and Windows: `munlock` and `fs.drop`.
+fn fs_evict(b str, at int, n int)
+    first := fs_page_span(b, at, n, 0)
+    if first != 0 and fs_view_base(b) != 0
+        span := fs_page_span(b, at, n, 1)
+        syscall(os_pick(150, 229, 204), first, span, 0, 0, 0, 0)
+        if target() != 2
+            syscall(os_pick(28, 233, 75), first, span, 21, 0, 0, 0)
+    fs_drop(b, at, n)
