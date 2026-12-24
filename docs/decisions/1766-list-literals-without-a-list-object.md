@@ -38,9 +38,13 @@ the room; then loads of its length, room and elements; then the store of 0 over 
 
 - the call becomes `rt.obj_new(8 * room, kind)` with the element block's kind (`KIND_LDATA`, or
   `KIND_ATOMIC` for `rt.list_news`), or `rt.empty_data` for a room of 0, which is the block an empty list
-  shares. The block has the header, size class and accounting the list's own block had;
-- push number `k` becomes a store of the element at word `k` of the block;
-- the loads become the constants (pushes made, room) and the block; the last store goes.
+  shares. The block has the header, size class and accounting the list's own block had. Its address is
+  stored in one word of the frame (`salloc`);
+- push number `k` becomes a load of that word and a store of the element at word `k` of the block;
+- the loads of the length and room become constants, the load of the elements a load of the frame word,
+  and the last store clears the frame word.
+
+Up to four literals of a block may be open at a time; a function's literals share those frame words.
 
 Element expressions stay where they were, between the stores, so their order, a trap and a `?` halfway are
 untouched. (A `?` between the elements splits the block; such a literal keeps its list object.)
@@ -49,11 +53,26 @@ Why the block is safe while only the frame holds it:
 
 - It is cleared (`rt.obj_new`), so a collection between two elements scans zeros and the elements stored
   so far. The list's own block was not cleared, and was scanned through the list object up to its length.
-- In a low-pause build a store into it gets its barrier as any store does (none when no call lies between
-  the allocation and the store). The old word is 0. A block made during a mark is born marked; one made
+- In a low-pause build a store into it gets its barrier as any store does. The old word is 0. A block made during a mark is born marked; one made
   before a mark is reached from the frame at the mark's start, and what is stored into it afterwards is
   either new (born marked) or was reachable at the start.
 - No stale pointer to a list object can exist, so #2831's case does not arise.
+
+### Why the address lies in a frame word
+
+The first version kept the block's address as a plain value from the allocation to the stores into the
+field. It passed every test and ran 21.8% fewer instructions on the tree program, but the compiler building a program
+then had 5 to 10% more objects alive at each collection (same number of collections, heap goals of 24, 32
+and 40 MB) and ran 0.5 to 0.8% more instructions, all of it marking. The value lives across the element
+expressions, which are calls, so it is spilled, and the spill slot keeps the address long after the
+statement: the conservative scan then marks the block whole and everything its elements hold, also after
+the list grew into another block or its struct died. The list object never had this cost: it gave up its
+elements with the store that this pass removed, and the elements word was read only after the struct was
+made, into a register.
+
+So the address is held where it can be cleared: a frame word written once, read for an instant at each
+store, and set to 0 where the list object's elements word was. With it the compiler has 1 to 2% fewer
+objects alive at a collection than with the pass off.
 
 ## What is covered
 
@@ -68,7 +87,7 @@ Why the block is safe while only the frame holds it:
 | a list a called function builds (`kids: make_kids(i)`) | no: the callee makes the list object |
 | a map or a text in a field | nothing to remove: the field holds the pointer, there is no second object |
 
-The compiler's own source has 1,779 such literals.
+The compiler's own source has about 1,780 such literals.
 
 ## Measurements
 
@@ -76,12 +95,16 @@ Cloud x86-64, one binary built with the pass and one with `AIL_OPT_OFF=listlit`.
 
 | | off | on | change |
 |---|---:|---:|---:|
-| build-a-tree program, default collector, instructions (callgrind, one thread) | 8,219.5 M | 6,426.4 M | -21.8% |
-| same, wall (3 runs each) | 1,462 to 1,687 ms | 1,221 to 1,319 ms | -15 to -20% |
-| frame benchmark (20,000 structs with a list a frame), default collector, instructions | 4,663.6 M | 4,516.3 M | -3.2% |
-| same, `--gc low-pause`, instructions | 5,301.0 M | 4,848.7 M | -8.5% |
+| build-a-tree program, default collector, instructions (callgrind, one thread) | 8,219.5 M | 6,589.0 M | -19.8% |
+| same, wall (3 runs each, the machine busy) | 1,692 to 1,835 ms | 1,413 to 1,475 ms | -13 to -23% |
+| frame benchmark (20,000 structs with a list a frame), default collector, instructions | 4,663.6 M | 4,533.7 M | -2.8% |
+| same, `--gc low-pause`, instructions | 5,490.9 M | 4,987.7 M | -9.2% |
+| the compiler building the tree program, heap goal 24 MB, instructions | 5,185.6 M | 5,167.4 M | -0.35% |
+| same, heap goal 32 MB | 4,896.9 M | 4,880.8 M | -0.33% |
+| same, heap goal 40 MB | 4,778.9 M | 4,768.0 M | -0.23% |
+| same, heap goal 1,024 MB (no collection) | 3,762.5 M | 3,755.5 M | -0.19% |
 | frame benchmark, 400 MB live, 40,000 structs a frame, 3,000 frames, default collector: collections | 21 | 18 | |
-| same: time paused in all (2 runs each) | 1,035 to 1,083 ms | 598 to 642 ms | -40% |
+| same: time paused in all | 1,076 ms | 674 ms | -37% |
 
 The build-a-tree program makes a node with two list fields per call (`kids: [build(..), build(..)]`,
 `tags: [id, depth]`). Why the pauses fall by more than the collections was not broken down.
@@ -105,8 +128,12 @@ snapshot check.
   pushed element's room, is made after its field values are evaluated, so the literal would need a holding
   place anyway, and the element expressions would have to move past the allocation to avoid one. A pass
   over the lowered code leaves the order alone and also covers literals that arrive by inlining.
-- **Keeping the list object in the frame** (`salloc`): ADR 1558's cost, dead objects kept alive by stale
-  frame words. The three words are plain values here.
+- **Keeping the whole list object in the frame** (`salloc` of three words, with the runtime's pushes):
+  ADR 1558 found frames growing and dead objects kept alive by stale frame words. Here one word is kept,
+  shared by a function's literals, and it is cleared.
+- **The block's address as a plain value:** measured, see above.
+- **Making the block after the last element is evaluated:** then the elements wait in spill slots, with
+  the same stale words, one per element.
 - **An uncleared block**, as the list's own was: a collection halfway would scan stale words of a block
   reached from the frame, and a low-pause barrier would hand them to the mark.
 - **Removing only the low-pause barrier of the emptying store:** it is a real overwrite of a pointer in an

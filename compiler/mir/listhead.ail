@@ -16,6 +16,9 @@
 ## block's kind; the shared empty block for `[]`), each push becomes a store into it, and the length
 ## and room are constants. The elements are still evaluated in their order between those stores, so
 ## a trap or a collection halfway finds what it found before, less the list object.
+## While it is filled the block is held by one word of the frame (`salloc`), which is cleared where
+## the list object gave up its elements: a value kept across the element expressions would lie in a
+## spill slot long after, and the conservative scan would keep the block and all it holds alive.
 ## `AIL_OPT_OFF=listlit` turns this part off.
 
 LH_COPY := "rt.list_copy"
@@ -25,6 +28,9 @@ LH_DEEP := "rt.list_copy_deep"
 LH_LIT_MAX := 29
 
 ## The element block kinds (rt/native/heap.ail `KIND_LDATA`, `KIND_ATOMIC`).
+## The most literals of one block filled at a time: each holds its block in a frame word.
+LH_CELLS := 4
+
 LH_KIND_LDATA := 3
 LH_KIND_ATOMIC := 11
 
@@ -72,6 +78,13 @@ fn lh_const(mut f Func, mut out List[Inst], x int) int
     mut c := inst(v, "const", [])
     c.imm = x
     out.push(c)
+    v
+
+## A new value of `f` of type `t`.
+fn lh_value(mut f Func, t Ty) int
+    v := f.vals.len()
+    f.vals.push(t)
+    f.names.push("")
     v
 
 ## Replace the qualifying copies of `f`, and its literals when `lit`; returns whether any went.
@@ -137,18 +150,35 @@ fn lh_in(mut f Func, lit bool) bool
                 bad[v] = true
     mut repl := [v for v in 0..n]
     mut any_gone := false
+    # The frame words that hold a literal's block while it is filled, shared by the blocks.
+    mut cells := List[int]()
     for b in 0..f.blocks.len()
         mut out := List[Inst]()
         mut len_of := Map[int, int]()
         mut room_of := Map[int, int]()
         mut at := Map[int, int]()
+        mut cell_of := Map[int, int]()
+        mut busy := List[bool]()
         mut changed := false
         for i in f.blocks[b].insts
             taken := i.dst >= 0 and room[i.dst] >= 0 and made[i.dst] == b and not bad[i.dst]
             if taken and data[i.dst]
                 c := room[i.dst]
                 scalar := i.name == "rt.list_news"
+                # The lowest frame word no literal of this block holds now.
+                mut k := 0
+                while k < busy.len() and busy[k]
+                    k += 1
+                if k >= LH_CELLS
+                    out.push(i)
+                    continue
+                if k == busy.len()
+                    busy.push(false)
+                if k == cells.len()
+                    cells.push(lh_value(mut f, Ty.Int))
+                busy[k] = true
                 mut call := i
+                call.dst = lh_value(mut f, Ty.Ptr(Ty.Int))
                 if c == 0
                     which := lh_const(mut f, mut out, if scalar then 1 else 0)
                     call.name = "rt.empty_data"
@@ -163,10 +193,11 @@ fn lh_in(mut f Func, lit bool) bool
                     call.name = "rt.obj_new"
                     call = call.with_args([size, kind])
                 out.push(call)
+                out.push(inst(-1, "store", [cells[k], call.dst]))
                 len_of[i.dst] = lh_const(mut f, mut out, pushes[i.dst])
                 room_of[i.dst] = lh_const(mut f, mut out, c)
                 at[i.dst] = 0
-                f.vals[i.dst] = Ty.Ptr(Ty.Int)
+                cell_of[i.dst] = k
                 changed = true
                 continue
             if lh_maker(i) and not bad[i.dst] and data[i.dst]
@@ -186,6 +217,9 @@ fn lh_in(mut f Func, lit bool) bool
                 continue
             v := if i.argc() > 0 then i.arg(0) else -1
             if v >= 0 and len_of.contains(v)
+                if i.op == "load" and i.imm == 16 and cell_of.contains(v)
+                    out.push(inst(i.dst, "load", [cells[cell_of[v]]]))
+                    continue
                 if i.op == "load"
                     mut word := len_of[v]
                     if i.imm == 16
@@ -195,12 +229,18 @@ fn lh_in(mut f Func, lit bool) bool
                     repl[i.dst] = word
                     continue
                 if i.op == "call" and at.contains(v)
-                    mut put := inst(-1, "store", [v, i.arg(1)])
+                    blk := lh_value(mut f, Ty.Ptr(Ty.Int))
+                    out.push(inst(blk, "load", [cells[cell_of[v]]]))
+                    mut put := inst(-1, "store", [blk, i.arg(1)])
                     put.imm = 8 * at[v]
                     out.push(put)
                     at[v] = at[v] + 1
                     continue
                 if i.op == "store" and i.imm == 16
+                    if cell_of.contains(v)
+                        # The frame word gives up the block, as the list object did (#2831).
+                        out.push(inst(-1, "store", [cells[cell_of[v]], i.arg(1)]))
+                        busy[cell_of[v]] = false
                     continue
             out.push(i)
         if changed
@@ -208,6 +248,14 @@ fn lh_in(mut f Func, lit bool) bool
             any_gone = true
     if not any_gone
         return false
+    if cells.len() > 0
+        mut entry := List[Inst]()
+        for c in cells
+            mut sa := inst(c, "salloc", [])
+            sa.imm = 8
+            entry.push(sa)
+        entry.extend(f.blocks[0].insts)
+        f.blocks[0].insts = entry
     for b in 0..f.blocks.len()
         mut out := List[Inst]()
         for i in f.blocks[b].insts
