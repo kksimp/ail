@@ -1,0 +1,72 @@
+# std.net.72: a server's malformed or oversized frame fails the call with
+# `Internal`; the client neither traps nor buffers without limit.
+use std.net.grpc
+
+fn frame(ty int, flags int, sid int, payload bytes) bytes
+    n := payload.len()
+    mut h := List[u8]()
+    h.push_u8((n >> 16).bit_and(255))
+    h.push_u8((n >> 8).bit_and(255))
+    h.push_u8(n.bit_and(255))
+    h.push_u8(ty)
+    h.push_u8(flags)
+    h.push_u32_be(sid)
+    bytes.from_list(h) + payload
+
+fn zeros(n int) bytes
+    mut out := List[u8]()
+    for _ in 0..n
+        out.push_u8(0)
+    bytes.from_list(out)
+
+## One connection: the frames `reply`, sent once the request has begun.
+fn answer(l net.Listener, reply bytes)
+    conn := l.accept() else err
+        return
+    conn.set_timeout(5000)
+    _ := conn.read_bytes(65536) else err
+        return
+    conn.write_bytes(reply) else err
+        return
+    while true
+        chunk := conn.read_bytes(65536) else err
+            break
+        if chunk.len() == 0
+            break
+    conn.close()
+
+fn call(addr str) str ! grpc.GrpcError
+    mut c := grpc.connect(addr)?
+    _ := c.unary("/t.T/M", b"x", grpc.call_options()) else err
+        c.close()
+        return "{err.status.code.name()}: {err.status.message}"
+    c.close()
+    "answered"
+
+fn main() !
+    names := [
+        "short WINDOW_UPDATE",
+        "short RST_STREAM",
+        "short GOAWAY",
+        "MAX_FRAME_SIZE 0",
+        "frame too large",
+        "endless header block",
+    ]
+    mut endless := frame(1, 0, 1, b"")
+    for _ in 0..5
+        endless = endless + frame(9, 0, 1, zeros(16384))
+    replies := [
+        frame(8, 0, 0, zeros(2)),
+        frame(3, 0, 1, b""),
+        frame(7, 0, 0, zeros(4)),
+        frame(4, 0, 0, b"\x00\x05\x00\x00\x00\x00"),
+        frame(0, 0, 1, zeros(16385)),
+        endless,
+    ]
+    for i in 0..names.len()
+        l := net.listen("127.0.0.1:0")?
+        server := spawn answer(l, replies[i])
+        got := call(l.addr())?
+        print("{names[i]}: {got}")
+        l.close()
+        server.wait()?

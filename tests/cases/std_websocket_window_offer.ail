@@ -1,0 +1,41 @@
+## std.net.51: the answer to an offer of permessage-deflate. RFC 7692 section 7.1.2.1: a taken
+## `server_max_window_bits` is in the answer, or the client fails the connection.
+use std.net
+use std.net.http
+use std.net.websocket
+
+OFFERS := [
+    "permessage-deflate",
+    "permessage-deflate; server_max_window_bits=15",
+    "permessage-deflate; client_max_window_bits; server_max_window_bits=\"15\"; server_no_context_takeover",
+    "permessage-deflate; server_max_window_bits=10, permessage-deflate; client_max_window_bits=9",
+    "permessage-deflate; server_max_window_bits=10",
+]
+
+fn talk(q http.Req, c net.Conn)
+    mut w := websocket.upgrade_deflate(c, q.method, q.path, q.headers) else return
+    w.close(1000, "")
+
+fn serve(srv net.Server, app http.Router) !
+    app.run(srv)?
+
+fn main() !
+    mut app := http.router()
+    app.upgrade("/", talk)
+    srv := net.serve("127.0.0.1:0")?
+    w := spawn serve(srv, app)
+    port := srv.addr().split(":")[1].to_int() else 0
+    for offer in OFFERS
+        c := net.connect("127.0.0.1", port)?
+        c.write("GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Extensions: {offer}\r\n\r\n")?
+        mut answer := "none"
+        while true
+            line := c.read_line()? else break
+            if line == ""
+                break
+            if line.to_lower().starts_with("sec-websocket-extensions:")
+                answer = line.slice(25).trim()
+        print(answer)
+        c.close()
+    srv.close()
+    w.wait()?

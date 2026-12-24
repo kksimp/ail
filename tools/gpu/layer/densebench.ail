@@ -134,6 +134,40 @@ fn cores(dev gpu.Device, w gpu.Buffer, x gpu.Buffer, h gpu.Buffer, b gpu.Buffer)
             line = "{line} {n} tokens {best(dev, layer(up, down, w, x, h, b, n), 5)?:.2}"
         print(line)
 
+## The layer over packed weights (std.gpu.71) beside the tiles, and the time to pack its three matrices.
+fn packed(
+    dev gpu.Device,
+    w gpu.Buffer,
+    x gpu.Buffer,
+    h gpu.Buffer,
+    b gpu.Buffer,
+    nt int,
+) ! gpu.GpuError
+    up := dense.open_packed(dev, dense.Kind(gelu: true))?
+    down := dense.open_packed(dev, dense.Kind())?
+    a := dev.buffer(2 * dense.packed_len(W, W))?
+    c := dev.buffer(2 * dense.packed_len(H, W))?
+    d := dev.buffer(2 * dense.packed_len(W, H))?
+    packs := [
+        down.pack(w, 0, a, 0, W, W, []),
+        down.pack(w, 0, c, 0, H, W, []),
+        down.pack(w, 0, d, 0, W, H, []),
+    ]
+    pt := best(dev, packs, 3)?
+    print("packed: packing a layer's three matrices {pt:.2} ms")
+    for n in [nt, 512, 64, 32, 8]
+        sq := dense.Shape(rows: W, cols: W, ntok: n)
+        jobs := [
+            down.job(a, x, b, h, sq),
+            down.job(a, h, b, x, sq),
+            down.job(a, x, b, h, sq),
+            down.job(a, h, b, x, sq),
+            up.job(c, x, b, h, dense.Shape(rows: H, cols: W, ntok: n)),
+            down.job(d, h, b, x, dense.Shape(rows: W, cols: H, ntok: n)),
+        ]
+        t := best(dev, jobs, if n == nt then 5 else 20)?
+        print("packed f16: layer of {n} tokens {t:.3} ms")
+
 fn main() ! gpu.GpuError
     dev := if env.args().contains("cuda") then gpu.open_cuda()? else gpu.open()?
     print("device {dev.name()}")
@@ -184,5 +218,7 @@ fn main() ! gpu.GpuError
     print("gelu of {nt} x {H}: {g:.3} ms")
     one := best(dev, [o.probs(x, x, pr, 224, nt, 64, 0.125, W, 0, W, 0, [])], 10)?
     print("one head's weights, 224 x {nt}: {one:.3} ms")
+    if dense.packs(dev)
+        packed(dev, w16, x, h, b, nt)?
     if dev.msl_simd() and not dev.spirv()
         window(dev, w16)?

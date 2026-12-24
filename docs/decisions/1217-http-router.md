@@ -50,3 +50,13 @@ wrote that code first, and the std-gap plan (lane 4) ranks a router as the most-
 The router is a value: routes added after `run` starts are not seen by its workers. Files from `r.static` are sent
 as bytes by `run`; `r.handle` gives their text. Tests are loopback only (`tests/cases/std_http_router*.ail`,
 `examples/http_router.ail`).
+
+## Amendment (2026-12-23): a trapped worker is replaced
+
+A trap ended its worker, so four trapping requests left nothing answering and
+their clients waiting. Each worker now has a keeper task that answers the
+request with `500`, starts another worker and reports the first trap from
+`run` after the server closes (`http.route.4`). Decided by: AI (delegated,
+ADR 0076). Rejected: a task per request, which `recover` does (spawn and wait
+cost about 40 us on a loaded 4-core Linux box, paid by every request); leaving
+it to `Router.recover` (opt-in, and `http.run` has no middleware).

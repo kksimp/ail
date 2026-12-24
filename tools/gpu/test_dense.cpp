@@ -77,6 +77,69 @@ static int product(const Case &cs, std::mt19937 &rng, double &worst, bool one = 
     return bad;
 }
 
+#if !DN_SG && !DN_COOP
+// `dense_pack` then `dense_packed` (std.gpu.71): the packed matrix is written from number `pat` of a buffer of NaN patterns that
+// ends with its last number, and the product must be the reference's as `dense_gemm`'s is. The weights are exact in f32
+// whatever DN_HALF says.
+static int packed(const Case &cs, int pat, std::mt19937 &rng, double &worst) {
+    std::uniform_real_distribution<float> un(-1.0f, 1.0f);
+    std::vector<ushort> w(size_t(cs.wat) + size_t(cs.rows) * cs.cols);
+    std::vector<double> wv(w.size());
+    for (size_t i = 0; i < w.size(); i++) {
+        float v = un(rng);
+        if (DN_BF16 && i % 7 == 0) v *= 1.0e-12f;
+        w[i] = DN_BF16 ? ushort(as_type<uint>(v) >> 16) : as_type<ushort>(half(v));
+        wv[i] = DN_BF16 ? double(as_type<float>(uint(w[i]) << 16)) : double(as_type<half>(w[i]));
+    }
+    int n = (cs.rows + 31) / 32 * 32 * ((cs.cols + 7) / 8 * 8);
+    std::vector<ushort> pk(size_t(pat) + n, ushort(0x7e00));
+    // more threads than numbers, as a grid rounded up to whole threadgroups has
+    for (int i = 0; i < n + 37; i++) dense_pack(w.data(), pk.data(), cs.rows, cs.cols, cs.wat, pat, n, uint(i));
+    int bad = 0;
+    for (int i = 0; i < pat; i++)
+        if (pk[i] != 0x7e00) bad++;
+    std::vector<float> x(size_t(cs.ntok) * cs.cols), bias(cs.rows);
+    for (auto &v : x) v = 2.0f * un(rng);
+    for (auto &v : bias) v = un(rng);
+    if (DN_BF16)
+        for (int t = 0; t < cs.ntok; t++) x[size_t(t) * cs.cols + t % cs.cols] = 1.0e6f * un(rng);
+    std::vector<float> out(size_t(cs.ntok) * cs.ostride, NAN);
+    std::vector<double> was(out.size(), 0.0);
+    if (cs.add)
+        for (size_t i = 0; i < out.size(); i++) {
+            int r = int(i % size_t(cs.ostride)) - cs.obase;
+            if (r >= 0 && r < cs.rows) was[i] = out[i] = 4.0f * un(rng);
+        }
+    int groups = (cs.rows + 31) / 32 * ((cs.ntok + 31) / 32);
+    run_groups(groups, [&](uint tg, uint, uint, uint lane) {
+        dense_packed(pk.data(), x.data(), bias.data(), out.data(), cs.rows, cs.cols, cs.ntok, pat, cs.hasb ? 1 : 0, cs.ostride, cs.obase,
+                     cs.add ? 1 : 0, tg, lane);
+    }, 32);
+    for (int t = 0; t < cs.ntok; t++)
+        for (int c = 0; c < cs.ostride; c++) {
+            float got = out[size_t(t) * cs.ostride + c];
+            int r = c - cs.obase;
+            if (r < 0 || r >= cs.rows) {
+                if (!std::isnan(got)) bad++;
+                continue;
+            }
+            double s = cs.hasb ? double(bias[r]) : 0.0, mag = std::fabs(s) + (DN_GELU ? 1.0 : 0.0);
+            for (int k = 0; k < cs.cols; k++) {
+                double term = wv[size_t(cs.wat) + size_t(r) * cs.cols + k] * double(x[size_t(t) * cs.cols + k]);
+                s += term;
+                mag += std::fabs(term);
+            }
+            if (DN_GELU) s = gelu(s);
+            s += was[size_t(t) * cs.ostride + c];
+            mag += std::fabs(was[size_t(t) * cs.ostride + c]);
+            double err = std::fabs(double(got) - s) / (mag + 1e-30);
+            if (!(err <= 2.0e-6)) bad++;
+            if (!(err <= worst)) worst = std::isnan(err) ? INFINITY : err;
+        }
+    return bad;
+}
+#endif
+
 static int gelus() {
     int bad = 0;
     double worst = 0.0;
@@ -141,6 +204,13 @@ int main() {
     for (const Case &cs : cases) bad += product(cs, rng, worst);
     printf("%s bf16 %d half %d split %d gelu %d tile %d x %d wm %d sg %d: worst %.3e, %d bad\n", DN_COOP ? "dense_coop" : "dense_gemm",
            DN_BF16, DN_HALF, DN_SPLIT, DN_GELU, DN_BM, DN_BN, DN_WM, DN_SG, worst, bad);
+#if !DN_SG && !DN_COOP
+    double wp = 0.0;
+    int bp = 0, pat = 0;
+    for (const Case &cs : cases) bp += packed(cs, pat++ * 3, rng, wp);
+    printf("dense_packed bf16 %d gelu %d: worst %.3e, %d bad\n", DN_BF16, DN_GELU, wp, bp);
+    bad += bp;
+#endif
     const Case ones[] = {
         {5, 2100, 1, 3, 5, 0, true},  {4, 2048, 1, 0, 9, 4, false}, {7, 4099, 1, 1, 8, 1, true, true}, {1, 1, 1, 5, 1, 0, true},
         {3, 6, 1, 0, 3, 0, false, true}, {2, 261, 1, 2, 2, 0, true},

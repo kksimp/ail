@@ -1,0 +1,16 @@
+# Blanks at the end of a line inside an open quote, and blanks in the value of
+# a variable, are kept (std.ini.6, std.ini.7); only a leading byte order mark is
+# ignored (std.ini.11).
+use std.ini
+
+fn show(m Map[str, str])
+    for k, v in m
+        print("{k}={Json.Str(v).to_text()}")
+
+fn main() !
+    show(ini.parse_env("A=\"one  \ntwo\t\nthree\"\nexport B='x \ny'  # note\n")?)
+    show(ini.parse_env("PAD='  p  '\nC=$\{PAD}\nD= $\{PAD}.  # note\nE = $\{NO:- q } \n")?)
+    show(ini.parse_env("\u{feff}F=a\u{feff}b\n")?)
+    print(ini.parse("\u{feff}k = a\u{feff}b\n")?.str("k") == "a\u{feff}b")
+    doc := Json.Obj([JsonMember("k", Json.Str("\u{feff}v"))])
+    print(ini.parse(ini.write(doc))? == doc)

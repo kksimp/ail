@@ -1,0 +1,77 @@
+## Water (std.gfx3d.69): a veil with `deep` hides what is behind it the more
+## the deeper that lies, and all of it at a glance along the surface; with
+## `waves` its ripples turn the light on it and run with the scene's time.
+
+use std.gfx3d
+use std.gfx3d.render
+
+fn red(c int) int
+    (c >> 24) & 255
+
+fn blue(c int) int
+    (c >> 8) & 255
+
+fn hundredths(v float) float
+    (v * 100.0).round() / 100.0
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    wall := r.add_mesh(gfx3d.box(20.0, 20.0, 0.2))
+    # One square facing the camera: the front of a box.
+    whole := gfx3d.box(4.0, 4.0, 0.0)
+    sheet := r.add_mesh(gfx3d.Mesh(
+        positions: whole.positions[0..12],
+        normals: whole.normals[0..12],
+        indices: whole.indices[0..6],
+        uvs: whole.uvs[0..8],
+    ))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    # A red bed 10 away and blue water 2 in front of it, seen squarely.
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 0.0, 10.0), origin, 53.13, 1.0),
+        [
+            gfx3d.Instance(mesh: wall, at: gfx3d.v3(0.0, 0.0, -0.1), color: 0xff0000),
+            gfx3d.Instance(mesh: sheet, at: gfx3d.v3(0.0, 0.0, 2.0), color: 0x0000ff, veil: 0),
+        ],
+        0x000000,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 1.0, diffuse: 0.0)
+    # 2 deep with `deep` 2: 1 - 1 / e of the water, the rest the bed.
+    scene.veils = [gfx3d.Veil(deep: 2.0)]
+    two := r.render(scene, 128, 128)?
+    print("2 deep: blue {blue(two.pixel(64, 64))}, red {red(two.pixel(64, 64))}")
+    scene.veils = [gfx3d.Veil(deep: 0.5)]
+    murky := r.render(scene, 128, 128)?
+    print("murkier: blue {blue(murky.pixel(64, 64))}, red {red(murky.pixel(64, 64))}")
+    scene.items[1].at = gfx3d.v3(0.0, 0.0, 0.05)
+    shore := r.render(scene, 128, 128)?
+    print("at the shore: blue {blue(shore.pixel(64, 64))}, red {red(shore.pixel(64, 64))}")
+    # The share by the numbers: squarely, at 60 degrees, and along the surface.
+    v := gfx3d.Veil(deep: 2.0)
+    up := gfx3d.v3(0.0, 1.0, 0.0)
+    print("squarely {hundredths(gfx3d.veil_share(v, 2.0, 5.0, glancing: gfx3d.glance(up, up)))}")
+    print("at 60 degrees {hundredths(gfx3d.veil_share(v, 2.0, 5.0, glancing: gfx3d.glance(up, gfx3d.v3(0.866, 0.5, 0.0))))}")
+    print("along it {hundredths(gfx3d.veil_share(v, 2.0, 5.0, glancing: gfx3d.glance(up, gfx3d.v3(1.0, 0.0, 0.0))))}")
+    # Ripples: a slope that differs from place to place and moves with time,
+    # and repeats nowhere near; none turns the normal without `waves`.
+    here := gfx3d.ripple(1.0, 2.0, 0.0, 4.0, 1.0)
+    there := gfx3d.ripple(3.0, 2.0, 0.0, 4.0, 1.0)
+    later := gfx3d.ripple(1.0, 2.0, 0.5, 4.0, 1.0)
+    print("slopes: {hundredths(here.0)} {hundredths(here.1)}, {hundredths(there.0)} {hundredths(there.1)}, later {hundredths(later.0)} {hundredths(later.1)}")
+    tilted := gfx3d.rippled(up, here, 0.5)
+    print("the normal: {hundredths(tilted.x)} {hundredths(tilted.y)} {hundredths(tilted.z)}")
+    print("without waves: {gfx3d.rippled(up, here, 0.0) == up}")
+    # In the picture: light from the side falls on the ripples unevenly.
+    scene.items[1].at = gfx3d.v3(0.0, 0.0, 2.0)
+    scene.light = gfx3d.Light(dir: gfx3d.v3(-0.6, 0.0, -0.8), ambient: 0.2, diffuse: 0.8)
+    scene.veils = [gfx3d.Veil(deep: 0.1, waves: 0.4, span: 2.0)]
+    rough := r.render(scene, 128, 128)?
+    mut low := 255
+    mut high := 0
+    for x in 40..88
+        low = low.min(blue(rough.pixel(x, 64)))
+        high = high.max(blue(rough.pixel(x, 64)))
+    print("rippled: blue from under 190 {low < 190} to over 230 {high > 230}")
+    scene.time = 1.0
+    moved := r.render(scene, 128, 128)?
+    print("and it moves: {moved.pixel(64, 64) != rough.pixel(64, 64)}")

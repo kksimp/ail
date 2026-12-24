@@ -45,3 +45,11 @@ final block and starts with an empty window.
   hand-derived golden; `tools/native-net/ws-deflate-check.sh` checks the server against the Python `websockets` client
   and `zlib` and must be run on the Mac or ail-linux.
 - The test `std_http_router_upgrade` changed with the answer header and the compressed replies.
+
+## Amendment (2026-12-23): inflate stops at the message limit
+
+`recv` inflated a whole message and only then compared it with `max_size`, so
+388 KB on the wire made 400 MB (about 950 MB resident) before `TooBig`. It now
+inflates with `compress.inflate_max(data, max_size)` (`std.compress.4`), which
+stops at the limit. Decided by: AI (delegated, ADR 0076). Rejected: a lower
+fixed cap (a program that raises `max_size` would still be refused).

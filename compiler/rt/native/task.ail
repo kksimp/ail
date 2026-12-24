@@ -1648,7 +1648,10 @@ fn par_run(rec int, idx int)
 
 ## A chunk ended in `state` (2 done, 3 trapped): publish it, count it, and when it was
 ## the last of the group wake the caller, if it sleeps. A trapped chunk ends its runner,
-## which was counted as a live task.
+## which was counted as a live task, and the chunks no thread has taken yet end with it,
+## unrun: they come after it in order, so neither the loop run again in order nor the report
+## of the first trap needs them, and with every runner ended so and the caller a task, which
+## only waits, no one would take them (#3158).
 fn chunk_end(rec int, state int)
     grp := load64(rec + T_GRP)
     if load64(g_fast(grp)) != 0
@@ -1657,10 +1660,29 @@ fn chunk_end(rec int, state int)
         atomic_xchg(rec + T_STATE, state)
     if state == 3 and worker_index() >= 0
         atomic_add(global(TASKS_LIVE), -1)
-    if atomic_add(g_done(grp), 1) + 1 == load64(grp)
+    ended := if state == 3 then 1 + skip_chunks(grp) else 1
+    if atomic_add(g_done(grp), ended) + ended == load64(grp)
         atomic_xchg(g_fin(grp), 1)
         if atomic_load(g_sleep(grp)) != 0
             futex_wake(g_fin(grp), 2147483647)
+
+## Take every chunk of `grp` left and publish its end without running it; how many. None in a
+## held region, whose threads claim a chunk by its own word and go on after a trap (`hold_run`).
+fn skip_chunks(grp int) int
+    if load64(g_hw(grp)) != 0
+        return 0
+    n := load64(grp)
+    mut k := 0
+    while true
+        c := atomic_add(g_next(grp), 1)
+        if c >= n
+            return k
+        k += 1
+        if load64(g_fast(grp)) != 0
+            atomic_store(grp + 8 + 8 * c, 1)
+        else
+            atomic_xchg(load64(grp + 8 + 8 * c) + T_STATE, 2)
+    k
 
 ## Publish the end of a chunk that ran with this thread's record. A chunk that trapped
 ## or left results gives the record to its group (this thread makes another next time); else its
@@ -2354,11 +2376,20 @@ fn spare_main(idx int)
             unlock(p + P_LOCK)
 
 ## A chunk of a loop that can't be run again trapped: report the first
-## such trap as `trap` does, and end the process (conc.atomic.6).
+## such trap as `trap` does, and end the process, or on a worker the task that runs the loop
+## (conc.atomic.6, conc.task.6).
 fn par_fail(grp int)
     for c in 0..load64(grp)
         rec := chunk_done(grp, c)
         if rec != 0 and atomic_load(rec + T_STATE) == 3
+            on_trap(
+                load64(rec + T_KIND),
+                load64(rec + T_A),
+                load64(rec + T_B),
+                str_at(load64(rec + T_HEAD)),
+                str_at(load64(rec + T_OP)),
+                str_at(load64(rec + T_TAIL)),
+            )
             flush()
             out_str(str_at(load64(rec + T_HEAD)))
             trap_body(

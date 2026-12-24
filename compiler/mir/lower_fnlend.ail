@@ -1,0 +1,178 @@
+## Function literals that read their captures in place (type.fn.5, #3189). A literal copies
+## the outer locals it names when it is made. When it is an argument of a call that only
+## calls it, and nothing can change those locals before the call returns, no program can
+## tell the copy from the local, so the literal's object holds the local itself: a search
+## that takes `|k| self.items[k].id` costs no copy of `self`. In every other case the copy stays.
+use ast
+
+## Note, before argument `i` of a call of `decl` is lowered, whether a literal there may read
+## its captures in place. `lower_closure_lit` takes the note at once, so it reaches no other literal.
+fn Lower.note_lent_lit(mut self, decl ast.FnDecl?, args List[ast.Arg], i int)
+    fl.lend = false
+    if is_rt or not is_fn_lit(args[i].value)
+        return
+    f := decl else return
+    fl.lend = args.len() == f.params.len()
+        and not changes_args(f, args)
+        and not changed_after(args, i)
+        and only_calls(f, f.params[i].name, i)
+
+fn is_fn_lit(e ast.Expr) bool
+    match e
+        Closure => true
+        _ => false
+
+## Whether the call may change or take one of its arguments or its receiver.
+fn changes_args(f ast.FnDecl, args List[ast.Arg]) bool
+    if r := f.receiver
+        if r.mutable or r.moved
+            return true
+    for p in f.params
+        if p.mutable or p.moved
+            return true
+    for a in args
+        if a.mutable or a.moved
+            return true
+    false
+
+## Whether an argument after `i`, evaluated once the literal is made, may change a local it
+## names: any call counts, as it may reach `self` or a `mut` local.
+fn changed_after(args List[ast.Arg], i int) bool
+    mut used := Set[str]()
+    ast.expr_names(args[i].value, mut used)
+    for j in i + 1..args.len()
+        e := args[j].value
+        if is_fn_lit(e)
+            continue
+        if expr_mutates(e, "#call") or expr_mutates(e, "#store")
+            return true
+        for n in used.sorted()
+            if expr_mutates(e, n)
+                return true
+    false
+
+## Whether `f` does nothing with its function parameter `p`, the `at`-th, but call it and hand it to
+## itself in the same place: it can't keep the value past the call. A generator runs after it.
+fn only_calls(f ast.FnDecl, p str, at int) bool
+    body := f.body else return false
+    if ast.has_yield(body)
+        return false
+    lc := LentCall(name: if f.owner == none then f.name else "", p: p, at: at)
+    lc.block(body)
+
+## The parameter `p` looked for, and the function it is the `at`-th parameter of ("" for a method).
+struct LentCall
+    name str
+    p str
+    at int
+
+## Whether `body` only calls `p`. What isn't followed below must not name `p` at all.
+fn LentCall.block(self, body List[ast.Stmt]) bool
+    for s in body
+        if not self.stmt(s)
+            return false
+    true
+
+fn LentCall.stmt(self, s ast.Stmt) bool
+    match s
+        Let(_, _, _, value, other) =>
+            if not self.expr(value)
+                return false
+            o := other else return true
+            self.otherwise(o)
+        Assign(target, _, value, _) => self.expr(target) and self.expr(value)
+        While(cond, body, _) => self.expr(cond) and self.block(body)
+        For(_, _, _, _, it, body, _) => self.expr(it) and self.block(body)
+        Return(v, _) => self.maybe(v)
+        Eval(e) => self.expr(e)
+        Handle(value, other) => self.expr(value) and self.otherwise(other)
+        LetTuple(_, value, _) => self.expr(value)
+        Break | Continue => true
+        _ =>
+            mut used := Set[str]()
+            ast.stmt_names(s, mut used)
+            not used.contains(self.p)
+
+fn LentCall.otherwise(self, o ast.Else) bool
+    match o
+        Fallback(e) => self.expr(e)
+        Leave(s) => self.stmt(s)
+        Handler(_, body, _) => self.block(body)
+
+fn LentCall.maybe(self, e ast.Expr?) bool
+    x := e else return true
+    self.expr(x)
+
+fn LentCall.args(self, args List[ast.Arg]) bool
+    for a in args
+        if not self.expr(a.value)
+            return false
+    true
+
+fn LentCall.expr(self, e ast.Expr) bool
+    match e
+        Name(n, _) => n != self.p
+        Call(callee, args, _) =>
+            n := callee_name(callee)
+            if n == self.p
+                return self.args(args)
+            if n != "" and n == self.name
+                for k in 0..args.len()
+                    a := args[k]
+                    same := k == self.at and a.label == none and names_it(a.value, self.p)
+                    if not same and not self.expr(a.value)
+                        return false
+                return true
+            self.expr(callee) and self.args(args)
+        Method(recv, _, _, args) => self.expr(recv) and self.args(args)
+        Member(recv, _, _) => self.expr(recv)
+        Index(recv, ix, _) => self.expr(recv) and self.expr(ix)
+        Binary(_, a, b, _) => self.expr(a) and self.expr(b)
+        Range(a, b, _, _) => self.maybe(a) and self.maybe(b)
+        Try(x, c, _) => self.expr(x) and self.maybe(c)
+        OrElse(x, o, _) => self.expr(x) and self.otherwise(o)
+        If(branches, els, _, _) =>
+            for b in branches
+                c := match b.cond
+                    Test(x) => x
+                    Bind(_, _, x) => x
+                if not self.expr(c) or not self.block(b.body)
+                    return false
+            body := els else return true
+            self.block(body)
+        Match(x, arms, _) =>
+            if not self.expr(x)
+                return false
+            for a in arms
+                if not self.maybe(a.guard) or not self.block(a.body)
+                    return false
+            true
+        Comp(_, elem, value, clauses, _) =>
+            for c in clauses
+                if not self.expr(c.iter) or not self.maybe(c.cond)
+                    return false
+            self.expr(elem) and self.maybe(value)
+        Unary(op, x, _) => if op == ast.UnOp.Spawn then self.unnamed(e) else self.expr(x)
+        # A literal or another object could keep the value.
+        _ => self.unnamed(e)
+
+## Whether `e` doesn't name `p`.
+fn LentCall.unnamed(self, e ast.Expr) bool
+    mut used := Set[str]()
+    ast.expr_names(e, mut used)
+    not used.contains(self.p)
+
+fn callee_name(e ast.Expr) str
+    match e
+        Name(n, _) => n
+        _ => ""
+
+fn names_it(e ast.Expr, n str) bool
+    callee_name(e) == n
+
+## The declaration a call of `key` reaches, when it is one written in AIL.
+fn Lower.decl_of(self, key str) ast.FnDecl?
+    if f := fn_decl.get(key)
+        return f
+    gf := gen.fns.get(key)?
+    gf.decl

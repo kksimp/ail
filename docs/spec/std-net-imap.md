@@ -117,7 +117,8 @@ its MIME structure in order as `Part`s. Details: [below](#more-on-imapmime1). *(
 
 **imap.mime.2** — `decode_words(s str) str` replaces RFC 2047 encoded words
 (`=?UTF-8?B?...?=`, `=?ISO-8859-1?Q?...?=`) with their text and drops the
-blank between two of them; a `?=` that does not close a well-formed word is
+blank between two of them. Neighbours in one charset are joined before they
+are decoded, so a character may be cut between two words; a `?=` that does not close a well-formed word is
 left as it is. *(ADR 1291)*
 
 **imap.mime.3** — `parse_content_type(v str) ContentType` reads
@@ -207,7 +208,7 @@ Every other argument is checked before anything is sent: a message set must be d
 
 #### More on imap.client.14
 
-`ImapKind` is `BadArg`, `Insecure`, `Auth`, `No` (the server answered `NO`), `Bad` (`BAD`), `Bye` (the server is closing), `Unsupported`, `TooBig`, `Protocol` (the reply is not IMAP), `Closed`, `TimedOut` or `Net`. The message of `No` and `Bad` has the command and the server's text. A protocol error, a `BYE` and `TooBig` close the connection; a `No` or `Bad` leaves the session usable.
+`ImapKind` is `BadArg`, `Insecure`, `Auth`, `No` (the server answered `NO`), `Bad` (`BAD`), `Bye` (the server is closing), `Unsupported`, `TooBig`, `Protocol` (the reply is not IMAP, or a `FETCH` value nests more than 100 deep), `Closed`, `TimedOut` or `Net`. The message of `No` and `Bad` has the command and the server's text. A protocol error, a `BYE` and `TooBig` close the connection; a `No` or `Bad` leaves the session usable.
 
 #### More on imap.client.15
 
@@ -247,11 +248,11 @@ Details moved out of the numbered rules above, so `ail explain` stays short.
 
 #### More on imap.mime.1
 
-Nested `multipart/*` are flattened; `Part.path` is the section number (`1` for a message with one part, `1.1`, `1.2`, `2` in a nested one). A `message/rfc822` part is a leaf whose `data` `parse_mail` can read. Line ends may be CRLF or LF. It never fails: text before the first boundary and after the closing one is dropped, a part with an unknown encoding keeps its bytes, and a missing boundary parameter makes the multipart a single leaf.
+Nested `multipart/*` are flattened; `Part.path` is the section number (`1` for a message with one part, `1.1`, `1.2`, `2` in a nested one). A `message/rfc822` part is a leaf whose `data` `parse_mail` can read. Line ends may be CRLF or LF. It never fails: text before the first boundary and after the closing one is dropped, a part with an unknown encoding keeps its bytes, and a multipart with no boundary parameter, or whose boundary never comes, is a single leaf. Only blanks may follow the boundary on its line, so `--B-1` does not end a part of boundary `B`. A part with no `Content-Type` is `text/plain`, in a `multipart/digest` `message/rfc822`; a type that cannot be read is `text/plain`.
 
 #### More on imap.mime.3
 
-`kind`, `subtype` and the parameter names are in lower case, values are unquoted, and `media()` is `kind/subtype`. RFC 2231 parameters are joined and decoded: `filename*=utf-8''%C3%A9.txt` and `filename*0="a"; filename*1="b"` give `filename`. An empty value is `text/plain`.
+`kind`, `subtype` and the parameter names are in lower case, values are unquoted, and `media()` is `kind/subtype`. RFC 2231 parameters are joined and decoded: `filename*=utf-8''%C3%A9.txt` and `filename*0="a"; filename*1="b"` give `filename`. Of these pieces only those whose name ends in `*` are percent-decoded. A name given twice keeps its first value. An empty value is `text/plain`.
 
 #### More on imap.mime.4
 
@@ -259,7 +260,7 @@ Nested `multipart/*` are flattened; `Part.path` is the section number (`1` for a
 
 #### More on imap.mime.5
 
-Names are decoded; a group and text that is not an address (no `@`) are skipped.
+Names are decoded; the members of a group (`Team: a@x.org, b@x.org;`) are given without its name, comments and a source route (`<@relay:a@x.org>`) are not part of the address, and text that is not an address (no `@`) is skipped.
 
 #### More on imap.mime.8
 
@@ -267,4 +268,4 @@ Names are decoded; a group and text that is not an address (no `@`) are skipped.
 
 #### More on imap.mime.9
 
-A malformed base64 part gives empty data.
+A malformed base64 part gives empty data. In quoted-printable, blanks at the end of a line are dropped, also after the `=` of a soft line break (RFC 2045 section 6.7, rule 3).

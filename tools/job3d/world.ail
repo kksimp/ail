@@ -4,19 +4,32 @@
 ## the renderer's own timings, the draws and the peak memory, then what a frame
 ## costs that hands over a new large mesh or a new picture.
 ##
-##     ./ail run tools/job3d/world.ail [ITEMS [FRAMES [WIDTH HEIGHT [detail] [lit | EFFECT...] [EXTRA...]]]]
+##     ./ail run tools/job3d/world.ail [ITEMS [FRAMES [WIDTH HEIGHT [detail] [unshared] [streaming] [lit | EFFECT...] [EXTRA...]]]]
 ##
-## With `detail`, far land and props are drawn with coarser meshes and the
+## With `unshared` (and ITEMS 0 for no props) the land is 324 chunks that each
+## have their own mesh, about 600,000 triangles in 200 draws in sight: what a game with little
+## repeated geometry hands a graphics card, where it matters that meshes are in
+## the card's own memory. With `detail`, far land and props are drawn with coarser meshes and the
 ## smallest props not at all (std.gfx3d.52). With `lit`, every lighting effect
 ## is on, as a game's frame has them: shadows in three steps, sky light, 16
 ## lamps, fog, tone mapping, ambient occlusion, bloom, wet ground and
 ## surroundings mirrored on the props that shine. One effect alone: `steps`, `skylight`,
 ## `lamps`, `fog`, `tone`, `occlusion`, `bloom` or `mirror` in place of `lit`.
 ## After `lit`, each of `sky` (drawn), `lampshadows` (the 4 nearest lamps), `halos`,
-## `bounce`, `contact`, `shafts` and `patches` (the land's textures also in
-## patches 8 times their size) turns one more effect on.
+## `bounce`, `contact`, `shafts`, `patches` (the land's textures also in
+## patches 8 times their size), `veils` (200 puffs of smoke that fade where
+## they meet the land), `water` (one rippled sheet over the land), `smooth`
+## (each frame smoothed with the one before), `halfocclusion` (ambient
+## occlusion worked out at half size), `look` (the frame's colors graded) and
+## `eye` (the exposure follows how bright the frames come out) turns one more
+## effect on.
+## With `walkers` as well, 300 props spread over the land walk to and fro in
+## every frame, as figures in a game do: what stands still is then all that a
+## renderer can keep from the frame before.
+## With `streaming`, a land chunk of 131,072 triangles is added every 10 frames at the end, first
+## with no load limit and then with one (std.gfx3d.73; `AIL_LOAD_LIMIT` milliseconds, 2 if not set).
 ## With `AIL_3D_CLOCKS=1` in the environment each frame prints where its time
-## went on standard error.
+## went on standard error, and where a hand-over under a load limit spent its.
 use std.gc
 use std.gfx3d
 use std.gfx3d.render
@@ -119,16 +132,28 @@ fn main() ! render.RenderError
     mut r := render.open()
     mut dice := Dice(state: 20261223)
     # The land: 24 by 24 chunks of 32 m, 64 different meshes of 512 triangles.
-    chunks := 24
-    across := 32.0
+    # With `unshared`, 18 by 18 chunks of 43 m, each its own mesh of 3,042
+    # triangles: 985,608 triangles that no two draws share, about 600,000 of
+    # them in sight.
+    unshared := args.len() > 4 and args.slice(4).contains("unshared")
+    chunks := if unshared then 18 else 24
+    across := if unshared then 43.0 else 32.0
     mut ground := List[int]()
-    for k in 0..64
-        ground.push(r.add_mesh(land(
-            16,
-            across,
-            (k % 8).to_float() * across,
-            (k / 8).to_float() * across,
-        )))
+    for k in 0..(if unshared then chunks * chunks else 64)
+        if unshared
+            ground.push(r.add_mesh(land(
+                39,
+                across,
+                (k % chunks).to_float() * across,
+                (k / chunks).to_float() * across,
+            )))
+        else
+            ground.push(r.add_mesh(land(
+                16,
+                across,
+                (k % 8).to_float() * across,
+                (k / 8).to_float() * across,
+            )))
     # 24 prop meshes and 48 pictures.
     mut props := List[int]()
     for k in 0..24
@@ -165,7 +190,7 @@ fn main() ! render.RenderError
     for j in 0..chunks
         for i in 0..chunks
             items.push(gfx3d.Instance(
-                mesh: ground[(j % 8) * 8 + i % 8],
+                mesh: ground[(if unshared then j * chunks + i else (j % 8) * 8 + i % 8)],
                 at: gfx3d.v3(i.to_float() * across, 0.0, j.to_float() * across),
                 color: 0xffffff,
                 texture: skins[(i + j) % 4],
@@ -197,7 +222,7 @@ fn main() ! render.RenderError
         shadows: true,
         shadow_reach: 60.0,
     )
-    print("{r.backend()}: {items.len()} items, 88 meshes, 48 pictures, {w}x{h}, {frames} frames")
+    print("{r.backend()}: {items.len()} items, {ground.len() + props.len()} meshes, 48 pictures, {w}x{h}, {frames} frames")
     mut walls := List[float]()
     mut cpus := List[float]()
     mut gpus := List[float]()
@@ -281,6 +306,52 @@ fn main() ! render.RenderError
         for n in 0..scene.items.len()
             if scene.items[n].texture != none and not scene.items[n].casts
                 scene.items[n].patches = 0.5
+    if extras.contains("water")
+        # One sheet of rippled water over the whole land, a little above its
+        # lowest ground (std.gfx3d.69).
+        sheet := r.add_mesh(gfx3d.box(side, 0.0, side))
+        scene.veils.push(gfx3d.Veil(deep: 1.5, waves: 0.2, span: 3.0))
+        scene.items.push(gfx3d.Instance(
+            mesh: sheet,
+            at: gfx3d.v3(side / 2.0, 0.6, side / 2.0),
+            color: 0x104050,
+            shine: 0.8,
+            gloss: 48.0,
+            casts: false,
+            veil: scene.veils.len() - 1,
+        ))
+    if extras.contains("halfocclusion")
+        # Ambient occlusion at half size (std.gfx3d.71).
+        scene.occlusion = gfx3d.Occlusion(radius: 0.6, half: true)
+    if extras.contains("eye")
+        # The exposure follows the frames' brightness (std.gfx3d.77).
+        if g := scene.grade
+            scene.grade = gfx3d.Grade(exposure: g.exposure, tone: g.tone, adapt: gfx3d.Adapt())
+    if extras.contains("look")
+        # The frame's colors graded (std.gfx3d.76).
+        scene.look = gfx3d.Look(tint: 0xfff0e0, saturation: 1.15, contrast: 1.1, vignette: 0.3)
+    if extras.contains("smooth")
+        # Each frame smoothed with the one before (std.gfx3d.70).
+        scene.smoothing = gfx3d.Smoothing()
+    if extras.contains("veils")
+        # 200 puffs of smoke standing in the land, fading where they meet it
+        # and near the eye (std.gfx3d.68).
+        puff := r.add_mesh(gfx3d.box(4.0, 4.0, 0.0))
+        scene.veils.push(gfx3d.Veil(meet: 1.5, near: 3.0))
+        for k in 0..200
+            scene.items.push(gfx3d.Instance(
+                mesh: puff,
+                at: gfx3d.v3(
+                    side * (0.1 + 0.8 * (k * 37 % 200).to_float() / 200.0),
+                    1.2,
+                    side * (0.1 + 0.8 * (k * 91 % 200).to_float() / 200.0),
+                ),
+                color: 0xc8c8c8,
+                alpha: 0.5,
+                texture: skins[k % skins.len()],
+                casts: false,
+                veil: scene.veils.len() - 1,
+            ))
     unsafe
         dst := mem.alloc(w * h * 4, 0.to_u8())
         for f in 0..frames + 1
@@ -291,6 +362,12 @@ fn main() ! render.RenderError
                 side / 2.0 + side * 0.3 * t.sin(),
             )
             target := gfx3d.v3(side / 2.0, 0.0, side / 2.0)
+            if extras.contains("walkers")
+                for i in 0..300
+                    n := chunks * chunks + i * 67
+                    if n < scene.items.len()
+                        scene.items[n].at.x += 0.05 * (f.to_float() * 0.3 + i.to_float()).sin()
+                        scene.items[n].turn += 0.02
             # As a game does: the scene is kept, and only its camera moves.
             scene.camera = gfx3d.camera(eye, target, 60.0, w.to_float() / h.to_float())
             spent := frame(mut r, scene, w, h, dst)?
@@ -410,4 +487,36 @@ fn main() ! render.RenderError
         print("frame with a new mesh of 30,258 triangles: {middle(meshed, 0.5):.2} ms")
         print("frame with a new 1024x1024 picture: {middle(skinned, 0.5):.2} ms, of which making its smaller sizes {middle(sized, 0.5):.2} ms")
         print("frame with a new 1024x1024 picture whose sizes were made before (std.gfx3d.51): {middle(ready, 0.5):.2} ms")
+        if asked.contains("streaming")
+            # A walk: a new land chunk of 131,072 triangles every 10 frames,
+            # first handed over whole in the frame that follows, then under a
+            # load limit (std.gfx3d.73, `AIL_LOAD_LIMIT` milliseconds, 2 if
+            # not set). The worst frame is the stall a player sees.
+            limit := (env.get("AIL_LOAD_LIMIT") else "2").to_float() else 2.0
+            for pass in 0..2
+                r.set_load_limit(if pass == 0 then 0.0 else limit)
+                mut spent := List[float]()
+                mut waits := List[int]()
+                mut asked_at := List[int]()
+                mut coming := List[int]()
+                for f in 0..120
+                    if f % 10 == 0 and f < 100
+                        chunk := r.add_mesh(land(256, across, f.to_float(), pass.to_float() * 7.0))
+                        coming.push(chunk)
+                        asked_at.push(f)
+                        # Behind the camera: the frame pays for the hand-over
+                        # and not for drawing it, on a renderer in software too.
+                        scene.items.push(gfx3d.Instance(
+                            mesh: chunk,
+                            at: gfx3d.v3(side / 2.0, 0.0, 0.0 - across * 3.0),
+                            color: 0xc0d0a0,
+                        ))
+                    spent.push(frame(mut r, scene, w, h, dst)?)
+                    while coming.len() > 0 and r.ready(coming[0])
+                        waits.push(f - asked_at[0])
+                        _ := coming.remove_at(0)
+                        _ := asked_at.remove_at(0)
+                name := if pass == 0 then "no limit" else "limit {limit} ms"
+                print("streaming, {name}: middle {middle(spent, 0.5):.2} ms, 95th in 100 {middle(spent, 0.95):.2}, worst {middle(spent, 1.0):.2}; a chunk is drawn {waits.max() else 0} frames after it was added at most, {coming.len()} not there at the end")
+            r.set_load_limit(0.0)
         mem.free(dst)

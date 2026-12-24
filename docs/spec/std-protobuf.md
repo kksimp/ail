@@ -160,8 +160,8 @@ field-number order, named as in the `.proto`. Details: [below](#more-on-stdproto
 
 **std.protobuf.15** — A field's JSON form by type: `int32`, `uint32`, `sint32`,
 `fixed32`, `sfixed32` and `bool` are a number or `true` or `false`; `float` and
-`double` are a number (the strings `"NaN"`, `"Infinity"` and `"-Infinity"` are
-read too); the 64-bit integer types are decimal strings, because a `Json`
+`double` are a number, or the strings `"NaN"`, `"Infinity"` and `"-Infinity"`
+(a finite number too large for a `float` is `BadValue`); the 64-bit integer types are decimal strings, because a `Json`
 number is a `float` (a number or a string is read); `string` is a string;
 `bytes` is a base64 string; an enum is the value's name, or the number when
 the enum has no such value; a message is an object. Details: [below](#more-on-stdprotobuf15). *(ADR 1293)*

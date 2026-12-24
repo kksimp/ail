@@ -1,0 +1,73 @@
+## A loop over a map, or over a list a method built from stored lists, keeps the values it started with when the
+## body changes them (expr.loop.4, type.map.5, type.map.8).
+
+struct Cell
+    n int
+
+struct Grid
+    by_row Map[int, List[Cell]]
+    deep List[List[Cell]]
+
+fn Grid.poke(mut self)
+    self.by_row[1][0].n += 10
+    self.deep[0][0].n += 10
+
+struct Log
+    by_day Map[int, List[int]]
+
+fn Log.add(mut self, day int)
+    self.by_day.push(day, 30)
+
+fn Log.walk(mut self)
+    for day, hours in self.by_day
+        self.add(day)
+        print("method {hours}")
+
+fn grow(mut m Map[int, List[int]], k int)
+    m.push(k, 40)
+
+fn main()
+    mut m := Map[int, List[int]]()
+    m.push(1, 10)
+    for key, val in m
+        m.push(key, 20)
+        print("pair {val}")
+    for val in m.values()
+        m.push(1, 30)
+        print("values {val}")
+    for key, val in m
+        grow(mut m, key)
+        print("call {val.len()}")
+
+    mut log := Log(by_day: Map[int, List[int]]())
+    log.by_day.push(1, 10)
+    log.walk()
+
+    mut nested := Map[int, List[List[int]]]()
+    nested[1] = [[1]]
+    for key, val in nested
+        nested[key][0].push(2)
+        nested[key].push([3])
+        print("nested {val}")
+
+    mut rows := [[1], [2]]
+    for row in rows.take(2)
+        rows[1].push(3)
+        print("take {row}")
+    for row in rows.reversed()
+        rows[0].push(4)
+        print("reversed {row}")
+
+    mut g := Grid(by_row: {1: [Cell(n: 1)]}, deep: [[Cell(n: 5)]])
+    for c in g.by_row.get(1) else []
+        g.by_row[1][0].n = 2
+        print("get {c.n}")
+    for c in g.by_row.get_or(1, [])
+        g.poke()
+        print("get_or {c.n}")
+    for c in g.deep.first() else []
+        g.poke()
+        print("first {c.n}")
+    for c in g.deep.find(|d| d.len() > 0) else []
+        g.deep[0][0].n = 0
+        print("find {c.n}")

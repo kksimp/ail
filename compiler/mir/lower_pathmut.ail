@@ -1,0 +1,136 @@
+## Changes to one place inside a value (own.val.1). `xs := self.items` reads the list in place when nothing
+## changes it while `xs` is read (`note_let_rest`, lower_move.ail). `stmt_mutates` (lower.ail) asks whether a
+## statement may change anything inside the root, so `self.marks.push(k)` counted as a change of
+## `self.items` and the binding copied the whole list on every call. Two fields of one value are apart
+## (no step of the bound place reads through a shared object, `path_ty`), so here a change counts only
+## when its place and the bound place overlap: one is a prefix of the other, or they differ only in which
+## element they index. The walk is `stmt_mutates`'s, with the place in the root's stead.
+
+use ast
+
+## Whether a change of the place `e` may change the place with the steps `steps` (`place_steps`).
+fn path_hits(e ast.Expr, steps List[str]) bool
+    es := place_steps(e)
+    if es.len() == 0
+        # Not a plain place (a slice): any place of the same root counts.
+        return root_is(e, steps[0])
+    if es[0] != steps[0]
+        return false
+    n := if es.len() < steps.len() then es.len() else steps.len()
+    for k in 1..n
+        if es[k] != steps[k] and es[k].starts_with(".") and steps[k].starts_with(".")
+            return false
+    true
+
+fn path_block_changes(body List[ast.Stmt], steps List[str]) bool
+    for s in body
+        if path_stmt_changes(s, steps)
+            return true
+    false
+
+## `stmt_mutates` for a place: whether `s` may change the place with the steps `steps`.
+fn path_stmt_changes(s ast.Stmt, steps List[str]) bool
+    match s
+        Let(_, _, _, value, other) =>
+            if path_expr_changes(value, steps)
+                return true
+            o := other else return false
+            path_else_changes(o, steps)
+        Assign(target, _, value, _) => path_hits(target, steps) or path_expr_changes(value, steps)
+        While(cond, body, _) => path_expr_changes(cond, steps) or path_block_changes(body, steps)
+        For(_, _, _, mutable, it, body, _) => mutable and path_hits(it, steps)
+            or path_expr_changes(it, steps)
+            or path_block_changes(body, steps)
+        Return(v, _) =>
+            e := v else return false
+            path_expr_changes(e, steps)
+        Eval(e) => path_expr_changes(e, steps)
+        Break | Continue => false
+        LetTuple(_, value, _) => path_expr_changes(value, steps)
+        Handle(value, other) => path_expr_changes(value, steps) or path_else_changes(other, steps)
+        Defer(st, _) => path_stmt_changes(st, steps)
+        With(m, _, _, body, _) => path_expr_changes(m, steps) or path_block_changes(body, steps)
+        _ => true
+
+fn path_args_change(args List[ast.Arg], steps List[str]) bool
+    for a in args
+        if a.mutable and path_hits(a.value, steps) or path_expr_changes(a.value, steps)
+            return true
+    false
+
+fn path_any_changes(items List[ast.Expr], steps List[str]) bool
+    for x in items
+        if path_expr_changes(x, steps)
+            return true
+    false
+
+fn path_opt_changes(e ast.Expr?, steps List[str]) bool
+    x := e else return false
+    path_expr_changes(x, steps)
+
+fn path_else_changes(o ast.Else, steps List[str]) bool
+    match o
+        Fallback(v) => path_expr_changes(v, steps)
+        Leave(s) => path_stmt_changes(s, steps)
+        Handler(_, body, _) => path_block_changes(body, steps)
+
+## `expr_mutates` for a place: a method call on a place that overlaps it (but `len`), or a `mut` argument
+## that does, counts as a change.
+fn path_expr_changes(e ast.Expr, steps List[str]) bool
+    match e
+        Method(recv, m, _, args) => path_hits(recv, steps) and m != "len"
+            or path_args_change(args, steps)
+            or path_expr_changes(recv, steps)
+        Call(f, args, _) => path_args_change(args, steps) or path_expr_changes(f, steps)
+        Binary(_, a, b, _) => path_expr_changes(a, steps) or path_expr_changes(b, steps)
+        Unary(_, a, _) => path_expr_changes(a, steps)
+        Index(r, i, _) => path_expr_changes(r, steps) or path_expr_changes(i, steps)
+        If(branches, els, _, _) =>
+            for b in branches
+                c := match b.cond
+                    Test(x) => x
+                    Bind(_, _, x) => x
+                if path_expr_changes(c, steps) or path_block_changes(b.body, steps)
+                    return true
+            body := els else return false
+            path_block_changes(body, steps)
+        Interp(parts, _) =>
+            for p in parts
+                x := match p
+                    Hole(x) => x
+                    Fmt(x, _) => x
+                    Lit => continue
+                if path_expr_changes(x, steps)
+                    return true
+            false
+        ListLit(items, _) => path_any_changes(items, steps)
+        Match(scrut, arms, _) =>
+            if path_expr_changes(scrut, steps)
+                return true
+            for a in arms
+                if path_opt_changes(a.guard, steps)
+                    return true
+                if path_block_changes(a.body, steps)
+                    return true
+            false
+        Try(x, cx, _) => path_expr_changes(x, steps) or path_opt_changes(cx, steps)
+        OrElse(x, o, _) => path_expr_changes(x, steps) or path_else_changes(o, steps)
+        Member(r, _, _) => path_expr_changes(r, steps)
+        Range(a, b, _, _) => path_opt_changes(a, steps) or path_opt_changes(b, steps)
+        SetLit(items, _) => path_any_changes(items, steps)
+        TupleLit(items, _) => path_any_changes(items, steps)
+        MapLit(entries, _) =>
+            for me in entries
+                if path_expr_changes(me.key, steps) or path_expr_changes(me.value, steps)
+                    return true
+            false
+        Comp(_, e1, e2, clauses, _) =>
+            if path_expr_changes(e1, steps) or path_opt_changes(e2, steps)
+                return true
+            for c in clauses
+                if path_expr_changes(c.iter, steps) or path_opt_changes(c.cond, steps)
+                    return true
+            false
+        NewRef(x, _) => path_expr_changes(x, steps)
+        Closure(_, body, _) => path_expr_changes(body, steps)
+        _ => false

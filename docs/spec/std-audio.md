@@ -250,6 +250,8 @@ has kind `HostExited`, as every later call on that host has, and `open` starts a
 macOS hosts record in a process of their own, because a call into the system can wait without
 end there: they answer `error` when the input hasn't started 10 seconds after it was allowed,
 stop that process, and then take the next `open_input` as usual, with the output still playing.
+A MacBook's own microphone is off while its lid is closed: opening it then fails at once with
+kind `Device`, and `message` says so and names another connected input; none is chosen for the program.
 
 **std.audio.41** — `StreamStatus` also has `delay`, the frames at the stream's rate
 between the output taking a frame and it being heard: a few milliseconds for

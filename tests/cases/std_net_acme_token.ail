@@ -1,0 +1,38 @@
+## acme.7: a challenge token that is not base64url never reaches a solver,
+## which would name a file by it.
+use std.net
+use std.net.acme
+
+fn answer(srv net.Server)
+    base := "http://{srv.addr()}"
+    while true
+        ex := srv.accept() else break
+        path := ex.request.path
+        body := if path
+            == "/dir" then "\{\"newNonce\":\"{base}/nonce\",\"newAccount\":\"{base}/a\",\"newOrder\":\"{base}/o\"}" elif path
+            == "/good" then authz("Az09-_") elif path
+            == "/bad" then authz("../../../etc/cron.d/x") else ""
+        ex.respond(net.Response(
+            status: 200,
+            headers: {"replay-nonce": "n1"},
+            body: body,
+        )) else continue
+
+fn authz(token str) str
+    "\{\"status\":\"pending\",\"identifier\":\{\"type\":\"dns\",\"value\":\"example.test\"},\"challenges\":[\{\"type\":\"http-01\",\"url\":\"u\",\"token\":\"{token}\",\"status\":\"pending\"}]}"
+
+fn client(base str) ! acme.AcmeError
+    mut c := acme.connect("{base}/dir", acme.new_key(), acme.options())?
+    print(c.authorization("{base}/good")?.challenges[0].token)
+    _ := c.authorization("{base}/bad") else err
+        print("{err.kind.name()}: {err.message}")
+        return
+    print("accepted")
+
+fn main()
+    srv := net.serve("127.0.0.1:0") else return
+    g := TaskGroup()
+    g.add(spawn answer(srv))
+    client("http://{srv.addr()}") else err
+        print("client failed: {err}")
+    srv.close()

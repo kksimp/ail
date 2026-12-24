@@ -38,15 +38,17 @@ or -1 when no usable answer came: a network error, a timeout, a malformed
 reply or a reply to another query. `rcode_name(c)` names a code.
 
 **dns.3** — `Record { name str, kind int, class int = 1, ttl int = 0, data
-bytes }` is one resource record; `data` is its wire data, with any name in
-NS or CNAME data written out uncompressed. `r.text()` joins the strings of a
+bytes }` is one resource record; `data` is its wire data, with the names in
+NS, CNAME, SOA, PTR, MX, SRV and DNAME data written out uncompressed. `r.text()` joins the strings of a
 TXT record; `r.ip()` is an A record's address as text, else "".
 `txt_data(s)` is the wire data of a TXT record holding `s`, cut into strings
 of at most 255 bytes.
 
 **dns.4** — `query(server, name, kind, ms) Answer ! DnsError` asks `server`
 (`host:port`, or `host` for port 53) over UDP with a fresh random id and
-waits up to `ms` milliseconds; datagrams with another id are ignored. A
+waits up to `ms` milliseconds; a datagram with another id, from another port
+(or, for a server given as an IPv4 literal, another address) or repeating
+another question is ignored. A
 truncated answer (TC) is asked again over TCP (RFC 7766). `Answer { rcode,
 authoritative, answers, authority }`; any response code other than NOERROR
 and NXDOMAIN fails. `zone_of(server, name, ms)` is the owner of the SOA
