@@ -82,5 +82,19 @@ foreach ($route in 'direct', 'copy') {
     Write-Output ($lines | Where-Object { $_ -match 'frames shared,' } | Select-Object -Last 1)
     if ($times) { Write-Output $times } else { Bad "route ${route} at 1920x1080: no frame times"; $lines | Select-Object -First 20 }
 }
+# The same with 10 ms of program work a frame: the direct route draws alongside it (std.gfx3d.64).
+Write-Output '== 1920x1080, route direct, 10 ms of program work'
+$env:AIL_3D_PRESENT = 'direct'
+$env:AIL_DEMO_SIZE = '1920x1080'
+$env:AIL_DEMO_BUSY = '10'
+$demo = Start-Process "$out\demo.exe" -PassThru -NoNewWindow -RedirectStandardError "$out\busy.err" -RedirectStandardOutput "$out\busy.log"
+Start-Sleep 20
+Stop-Process -Id $demo.Id -Force -ErrorAction SilentlyContinue
+Start-Sleep 1
+$env:AIL_DEMO_SIZE = $null
+$env:AIL_DEMO_BUSY = $null
+$lines = Get-Content "$out\busy.err" -ErrorAction SilentlyContinue
+$times = $lines | Where-Object { $_ -match '^frame times:' } | Select-Object -Last 1
+if ($times) { Write-Output $times } else { Bad 'the busy run: no frame times'; $lines | Select-Object -First 20 }
 if ($script:fail) { Write-Output 'GFX3D FAILED' } else { Write-Output 'GFX3D OK' }
 exit $script:fail

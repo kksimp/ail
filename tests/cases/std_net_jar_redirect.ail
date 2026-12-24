@@ -1,0 +1,32 @@
+## std.net.21: a redirect that leaves the origin takes neither the program's `Authorization` header
+## nor its `Cookie` header along, as `net.request` does.
+use std.net
+use std.net.jar
+
+fn seen(l net.Listener, what str, reply str) !
+    c := l.accept()?
+    mut names := List[str]()
+    while true
+        line := c.read_line()? else ""
+        if line == ""
+            break
+        if line.starts_with("Authorization:") or line.starts_with("Cookie:")
+            names.push(line)
+    print("{what}: {names.join(", ")}")
+    c.write(reply)?
+    c.close()
+
+fn main() !
+    a := net.listen("127.0.0.1:0")?
+    b := net.listen("127.0.0.1:0")?
+    done := "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    moved := "HTTP/1.1 302 Found\r\nLocation: http://{b.addr()}/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    w1 := spawn seen(a, "first origin", moved)
+    w2 := spawn seen(b, "other origin", done)
+    mut j := jar.new()
+    mut o := net.options()
+    o.headers["Authorization"] = "Bearer SECRET"
+    o.headers["Cookie"] = "mine=1"
+    _ := j.request("GET", "http://{a.addr()}/", o)?
+    w1.wait()?
+    w2.wait()?

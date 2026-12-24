@@ -1,4 +1,4 @@
-# 1743. Ambient occlusion at half size
+# 1750. Ambient occlusion at half size
 
 - **Status:** Accepted
 - **Date:** 2026-12-23

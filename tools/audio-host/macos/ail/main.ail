@@ -264,7 +264,7 @@ fn Host.request(mut self, line str)
                 reply("error bad format")
         "open_input" if p.len() >= 3 =>
             self.close_input()
-            no := if self.silent then "" else input_refusal()
+            no := if self.silent then "" else may_open()
             if no != ""
                 reply(no)
                 return
@@ -283,9 +283,14 @@ fn Host.request(mut self, line str)
         )
         _ => reply("error unknown request")
 
+## "" when the default input can be opened; else the host's reply.
+fn may_open() str
+    no := lid_refusal()
+    if no != "" then no else input_refusal()
+
 ## `rec`: `ms` milliseconds from the default input, as `data RATE CH BASE64` in 16 bits (std.audio.10).
 fn record_once(ms int) str
-    no := input_refusal()
+    no := may_open()
     if no != ""
         return no
     reply(MAY_RECORD)
@@ -342,3 +347,11 @@ fn main()
     host.mic.stop()
     # The watch of an input process has no end of its own.
     io.exit(0)
+
+@test fn closed_lid_says_what_to_do()
+    alone := lid_text([])
+    assert(alone.starts_with("error the MacBook's own microphone is off while the lid is closed"))
+    assert(alone.ends_with("open the lid or connect another microphone"))
+    assert(
+        lid_text(["USB Mic", "AirPods"]).contains("choose USB Mic or AirPods in System Settings"),
+    )

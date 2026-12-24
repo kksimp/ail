@@ -1,4 +1,4 @@
-# ADR 1744: a sky worked out from the air, as pictures
+# ADR 1746: a sky worked out from the air, as pictures
 
 - Status: Accepted
 - Date: 2026-12-23

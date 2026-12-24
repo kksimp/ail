@@ -1,0 +1,42 @@
+# type.fn.5, mem.gc.1: what a literal reads in place stays alive while the call runs, also when the
+# literal is the last to name it, an element of a list, or a field inside its owner (#3189).
+struct Spot
+    x int
+    y int
+
+struct Room
+    name str
+    spots List[Spot]
+    names List[str]
+
+fn room(n int) Room
+    Room(name: "room {n}", spots: [Spot(x: i, y: n) for i in 0..n], names: ["n{i}" for i in 0..n])
+
+# Makes garbage between the calls, enough for collections.
+fn churn(n int, f fn(int) int) int
+    mut sum := 0
+    for i in 0..n
+        waste := [i + j for j in 0..200]
+        texts := ["w{i}{j}" for j in 0..20]
+        sum += f(i) + waste.len() + texts[3].len() - texts[3].len()
+    sum
+
+fn last_use(n int) int
+    r := room(n)
+    churn(4000, |k| r.spots[k % n].x + r.names[k % n].len())
+
+fn of_element(n int) int
+    mut sum := 0
+    for s in room(n).spots
+        sum += churn(300, |k| s.x * 2 + s.y + k)
+    sum
+
+fn of_field(r Room) int
+    spots := r.spots
+    names := r.names
+    churn(3000, |k| spots[k % spots.len()].y + names[k % names.len()].len())
+
+fn main()
+    print(last_use(50))
+    print(of_element(20))
+    print(of_field(room(30)))

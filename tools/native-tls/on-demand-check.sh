@@ -66,7 +66,7 @@ port=$(cat "$tmp/port")
 check() { # name -> "verified" or the verify error, and the server's line
   out=$(echo | "$openssl" s_client -connect "127.0.0.1:$port" -servername "$1" -verify_hostname "$1" \
     -CAfile "$tmp/ca.pem" -quiet 2>&1 || true)
-  if echo "$out" | grep -q "verify error"; then v="refused"; else v="verified"; fi
+  if grep -q "verify error" <<< "$out"; then v="refused"; else v="verified"; fi
   echo "$1: $v $(echo "$out" | grep '^hello' || true)"
 }
 res="$tmp/res"

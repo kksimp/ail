@@ -55,9 +55,9 @@ byte, 8F and two bytes of JIS X 0212, or two bytes of JIS X 0208; `shift_jis` re
 to FE with a trail of 41 to FE. *(ADR 1378)*
 
 **std.encoding.9** — The encoders are the Standard's. `gbk` writes the euro as 80 and has no four-byte forms (`gb18030`
-writes them); `big5` writes only pointers from 5024 on, the last pointer of `U+2550`, `U+255E`, `U+2561`, `U+256A`,
+writes them), and both write the 18 private-use characters of GB 18030-2005 as its two bytes (`U+E78D` as A6 D9); `big5` writes only pointers from 5024 on, the last pointer of `U+2550`, `U+255E`, `U+2561`, `U+256A`,
 `U+5341` and `U+5345` and the first of the others; `euc-jp` and `shift_jis` write `¥` as 5C, `‾` as 7E, the half-width
-katakana as one byte (`euc-jp`: 8E and the byte), `−` (`U+2212`) as the full-width minus, and `shift_jis` writes no
+katakana as one byte (`euc-jp`: 8E and the byte), `−` (`U+2212`) as the full-width minus, and `shift_jis` writes `U+0080` as 80 and no
 pointer from 8272 to 8835; `euc-jp` writes no JIS X 0212. A code point that appears at several pointers is written at
 the first. *(ADR 1378)*
 

@@ -1,4 +1,4 @@
-# 1742. Smoothing over frames: the frame before, found again by depth
+# 1745. Smoothing over frames: the frame before, found again by depth
 
 - **Status:** Accepted
 - **Date:** 2026-12-23

@@ -54,6 +54,10 @@ the near plane is cut off. The CPU draws one sample a pixel.
 **std.gfx3d.8** — On macOS the GPU renderer is a Metal render pipeline with a
 depth buffer and 4 samples a pixel, so edges are smoothed and can differ from
 the CPU's; inside a face the colors agree within 2 in 255. *(ADR 1692)*
+On a GPU that draws in tiles (every Apple chip) the 4 samples of a frame that no
+later pass reads are kept in the tiles' own memory and take none of the
+machine's, 64 MB at 1920 by 1080; the picture is the same. `AIL_3D_TILE_MEMORY=0`
+turns that off, for comparison.
 
 **std.gfx3d.9** — `use std.gfx3d.viewport`: `new(id, w, h)` is a view in a
 `std.app` window. `node(ops)` is the canvas to put in the tree, with `ops` drawn
@@ -460,6 +464,23 @@ stays sharp into the distance. `n` is 1 (the default: off) to 16; the GPU rounds
 it down to a power of two and holds it to what the device allows. The renderers
 agree closely but not to the bit. *(ADR 1692)*
 
+**std.gfx3d.64** — Where a `Viewport` presents into a window of its own on
+Linux or Windows (std.gfx3d.10), `show` returns once the frame is given to the
+GPU, not once it is drawn, so the program builds the next frame while the GPU
+draws this one. At most one frame is under way: the next `show` waits for it,
+as does anything that changes or frees what it reads (a mesh or texture being
+replaced or removed, another `render`, a resize, `close`). `renderer.timings()`
+there is the last frame the GPU finished, one behind, and `none` after the first
+`show`. `render`, `render_to` and copied frames still wait for their own
+frame. On macOS a view's surface must not be shown before its frame is drawn,
+so a frame is given to the GPU by one `show` and shown at the host's next
+answer, one refresh later, when `tick` has waited for it; the first frame, and
+any frame while no surface is on screen, is waited for as before. That is one
+refresh more between a `show` and its picture where the program's work and the
+GPU's would have fitted one refresh together, and twice the frame rate where
+they would not. `Viewport.set_ahead(false)`, or `AIL_3D_FRAMES=wait` in the
+environment, makes every `show` wait for its frame instead. *(ADR 1692)*
+
 **std.gfx3d.35** — `view.resize(w, h)` makes the view `w` by `h` points from the
 next `show`. That `show` first lets go of everything made for the old size (the
 shared surfaces or mapping, on a Mac its IOSurfaces, the swapchain and overlay),
@@ -734,7 +755,7 @@ frame's, so a moving item leaves no trail, and a surface that moves within
 itself (a patterned item sliding along its own plane) loses contrast at its
 edges of color while it moves, the more the larger `keep`. Alpha is not
 changed. A renderer drawing without smoothing leaves what it kept, and the
-count of frames, alone. *(ADR 1742)*
+count of frames, alone. *(ADR 1745)*
 
 **std.gfx3d.71** — With `Occlusion.half` the shade of std.gfx3d.45 and .61 is
 worked out for every second pixel each way and spread over the others. For a
@@ -749,7 +770,7 @@ and not at all where that pixel shows no surface; a pixel with no surface, or
 with no share that counts, is left as it is. The frame is multiplied by the
 mean as at full size. The shade is slightly softer than at full size, keeps
 to the surface it belongs to at an edge, and costs about a third of the
-work. *(ADR 1743)*
+work. *(ADR 1750)*
 
 **std.gfx3d.72** — `sky_faces(sky, size = 128)` is the six pictures of a sky
 worked out from the air, in the order `environment` takes them (std.gfx3d.50),
@@ -780,9 +801,9 @@ above 0.01 meets the layer at `towards.x` and `.z` times `lumps / (towards.y
 towards it, and by the sky overhead, and fades into the air near the horizon.
 The sun is a soft disc about 2 degrees across, hidden by cloud. A picture's
 values are `1 - exp(-light * bright)` coded with a gamma of 2.2. The pictures
-for one `Sky` are the same on every host. *(ADR 1744)*
+for one `Sky` are the same on every host. *(ADR 1746)*
 
-**std.gfx3d.73** — `Scene.look`, `none` by default, grades the colors of the
+**std.gfx3d.76** — `Scene.look`, `none` by default, grades the colors of the
 finished frame: after bloom (std.gfx3d.46) and smoothing (std.gfx3d.70), and
 before a window's overlay, which is not graded. `Look` has `tint` (0xffffff),
 `saturation` (1), `contrast` (1) and `vignette` (0). Each pixel's red, green
@@ -793,14 +814,14 @@ grey) * saturation`, then `(c - 0.5) * contrast + 0.5`, then is multiplied by
 1 across the frame from the pixel's middle, and is held between 0 and 1
 (`looked`). Alpha is not changed. A look with the default values does
 nothing and costs nothing (`Scene.look_block` is `none`); `capture` draws
-without the look. *(ADR 1745)*
+without the look. *(ADR 1751)*
 
 **std.gfx3d.77** — `Grade.adapt`, `none` by default, lets the exposure follow
 how bright the frames come out. `Adapt` has `aim` (0.2), `least` (0.25),
 `most` (4), `speed` (0.05) and `cut` (false). A renderer keeps an eye, 1 at
 first. A frame of a scene that adapts is drawn with `Grade.exposure` times
 the eye, or times 1 with `cut`. The frame is then measured, after smoothing
-(std.gfx3d.70) and before the look (std.gfx3d.73): `metered` is the mean
+(std.gfx3d.70) and before the look (std.gfx3d.76): `metered` is the mean
 over `METER`, 16, by 16 pixels, the pixel of place `(i, j)` being `((i + 0.5)
 * w / 16, (j + 0.5) * h / 16)` rounded down, of `0.2126 r + 0.7152 g + 0.0722
 b` with each screen value decoded by a gamma of 2.2. The eye becomes
@@ -824,6 +845,19 @@ fog. Lamps' shadows take no part, and a see-through item is drawn over the
 light, not lit by the air before it. `scene.shaft_pass(w, h)` and
 `shaft_block(scene, lm)` are what a renderer works from. The renderers agree
 as closely as for ambient occlusion. *(ADR 1732)*
+
+**std.gfx3d.65** — `view.set_upscale(f)`, from 1 to 4 and 1 by default, draws
+the scene with `f` times fewer pixels each way from the next `show` and
+enlarges it to the view's size: `view.drawn_size()` is `pixel_size()` over
+`f`, rounded, at least 1 by 1, and `pixel_size()` does not change. Another
+factor is an error. The canvas's ops are drawn by the host at the window's
+own sharpness whatever the factor. Where `renderer.can_upscale()` (Metal on
+macOS 13 or later with an Apple GPU, by MetalFX's spatial scaler) the GPU
+enlarges the frame, which keeps edges sharper than stretching; elsewhere the
+host stretches the small frame over the canvas. A view the program presents
+to a window of its own (std.gfx3d.9) is drawn at its full size. A picture read
+with `render` or `render_to` has the size asked for and is never enlarged.
+`AIL_3D_METALFX=0` turns the GPU's enlarging off, for comparison. *(ADR 1737)*
 
 ## Examples
 
@@ -1738,7 +1772,7 @@ fn main() ! image.ImageError
     print(gfx3d.environment(faces).cube)
 ```
 
-```ail rules=std.gfx3d.73
+```ail rules=std.gfx3d.76
 use std.gfx3d
 use std.gfx3d.render
 

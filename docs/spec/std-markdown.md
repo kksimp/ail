@@ -174,7 +174,7 @@ Details moved out of the numbered rules above, so `ail explain` stays short.
 
 #### More on std.markdown.1
 
-CRLF and a lone CR read as LF, and tabs in the leading whitespace of a line stand for spaces up to the next multiple of 4. The module is pure (`eff.infer.1`): it has no effects and needs no capability.
+CRLF and a lone CR read as LF, a NUL character reads as U+FFFD, and a tab in the leading white space of a line or after a marker counts as the spaces up to the next column that is a multiple of 4; the text of a code block keeps its tabs. Only spaces and tabs are white space here: a no-break space is text. The module is pure (`eff.infer.1`): it has no effects and needs no capability.
 
 #### More on std.markdown.10
 
@@ -190,7 +190,7 @@ The work is bounded by the input: a long run of `*`, `[` or `>` is read in time 
 
 #### More on std.markdown.15
 
-The interaction of blank lines, lazy lines and nested containers is read by the simple rules of `std.markdown.5`, so a few exotic inputs differ from the CommonMark reference; a difference is a bug to report with its input.
+For every other input the blocks are those of the CommonMark reference; a difference is a bug to report with its input.
 
 #### More on std.markdown.2
 
@@ -202,7 +202,7 @@ A fenced code block opens with three or more backticks or tildes and closes with
 
 #### More on std.markdown.5
 
-A list item starts with `-`, `+` or `*`, or with up to nine digits and `.` or `)`; its content is the lines indented to the text after the marker, and a line without that indent continues a paragraph. Changing the bullet character or the number delimiter starts a new list. A list is loose when a blank line separates two items or two blocks inside an item, and then each item's paragraphs are wrapped in `<p>`; otherwise it is tight. An ordered list keeps its first number as `start`. A number other than 1 cannot interrupt a paragraph.
+A list item starts with `-`, `+` or `*`, or with up to nine digits and `.` or `)`; its content is the lines indented to the text after the marker, and a line without that indent, or without a quote's `>`, goes on only with a paragraph that is still open in the innermost block: after a heading, a code block or a table it is outside. Changing the bullet character or the number delimiter starts a new list. A list is loose when a blank line separates two items or two blocks inside an item, and then each item's paragraphs are wrapped in `<p>`; otherwise it is tight. An ordered list keeps its first number as `start`. A number other than 1 cannot interrupt a paragraph.
 
 #### More on std.markdown.6
 

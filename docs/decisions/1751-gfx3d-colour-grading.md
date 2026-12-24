@@ -1,9 +1,9 @@
-# ADR 1745: colour grading of the finished frame
+# ADR 1751: colour grading of the finished frame
 
 - Status: Accepted
 - Date: 2026-12-23
 - Decided by: AI (delegated, ADR 0076)
-- Spec: std.gfx3d.73
+- Spec: std.gfx3d.76
 
 ## Context
 

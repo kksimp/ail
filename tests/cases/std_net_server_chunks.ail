@@ -1,0 +1,40 @@
+## std.net.10: what a chunked request makes the server wait for is bounded (a chunk-size line,
+## the trailers), a bare CR or LF in either is refused, and so are a second `Host` and
+## `Transfer-Encoding` in HTTP/1.0.
+use std.net
+
+fn worker(srv net.Server) !
+    while true
+        ex := srv.accept() else err
+            return
+        ex.respond(net.Response(status: 200, headers: {}, body: "ok {ex.request.body.len()}"))?
+
+fn send(port int, raw str) str
+    c := net.connect("127.0.0.1", port) else err
+        return "{err.kind}"
+    c.set_timeout(5000)
+    c.write(raw) else err
+        return "{err.kind}"
+    line := c.read_line() else err
+        return "no answer"
+    line else "(closed)"
+
+fn main() !
+    srv := net.serve("127.0.0.1:0")?
+    w := spawn worker(srv)
+    port := srv.addr().split(":")[1].to_int() else 0
+    head := "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+    # Never finished, and never waited for past the limit.
+    print(send(port, "{head}1;{"e".repeat(8000)}"))
+    print(send(port, "{head}0\r\n{"T: v\r\n".repeat(12000)}"))
+    print(send(port, "{head}1;a\nb\r\nZ\r\n0\r\n\r\n"))
+    print(send(port, "{head}0\r\nX: a\nb\r\n\r\n"))
+    print(send(port, "{head} 1\r\nZ\r\n0\r\n\r\n"))
+    print(send(port, "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n"))
+    print(send(port, "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"))
+    # Still accepted: an extension, space before it, and a trailer.
+    print(send(port, "{head}3 ;a=b\r\nabc\r\n0\r\nX-Sum: 1\r\n\r\n"))
+
+    srv.close()
+    w.wait()?
