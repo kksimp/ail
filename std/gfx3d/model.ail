@@ -371,9 +371,10 @@ fn File.item(self, key str, n int) Json ! ModelError
     bad("no `{key}` number {n}")
 
 fn whole(j Json, key str, other int) int
-    if v := j.num(key)
-        return v.to_int()
-    other
+    v := j.get(key) else return other
+    # What is no whole number, or beyond any file's size, is no index, count or offset.
+    n := v.as_int() else return -1
+    if n < 0 or n > 1099511627776 then -1 else n
 
 fn numbers_of(j Json, key str, count int, other List[float]) List[float]
     list := j.arr(key) else return other
@@ -426,7 +427,7 @@ fn File.values(self, n int, width int) List[float] ! ModelError
     count := whole(a, "count", 0)
     stride := whole(view, "byteStride", size * width)
     start := whole(view, "byteOffset", 0) + whole(a, "byteOffset", 0)
-    if count < 0 or start < 0 or stride < size * width
+    if count < 0 or start < 0 or stride < size * width or stride > 65536
         return bad("accessor {n} is malformed")
     if count > 0 and start + (count - 1) * stride + size * width > self.bin.len()
         return bad("accessor {n} reaches past the data")
@@ -777,7 +778,7 @@ fn File.skin(self, n int, nodes int, mut out Gathered) Binding ! ModelError
             return bad("a skin's matrices do not fit its joints")
     first := out.joints.len()
     for i, j in list.enumerate()
-        node := (j.as_num() else -1.0).to_int()
+        node := j.as_int() else -1
         if node < 0 or node >= nodes
             return bad("a skin names no node")
         m := if inverses.len() > 0 then gfx3d.Mat4(m: [
@@ -825,7 +826,7 @@ fn File.walk(
         for prim in mesh.arr("primitives") else []
             out.parts.push(self.part(name, prim, placed, binding, mut found)?)
     for child in node.arr("children") else []
-        c := (child.as_num() else -1.0).to_int()
+        c := child.as_int() else -1
         self.walk(c, world, moves, depth + 1, nodes, mut out, mut found)?
 
 ## Every node's parent and rest transform. A node given by a `matrix` is not
@@ -835,7 +836,7 @@ fn File.nodes(self) List[Node] ! ModelError
     mut parents := [-1 for _ in 0..list.len()]
     for n, node in list.enumerate()
         for child in node.arr("children") else []
-            c := (child.as_num() else -1.0).to_int()
+            c := child.as_int() else -1
             if c < 0 or c >= list.len() or parents[c] >= 0 or c == n
                 return bad("the nodes are not a tree")
             parents[c] = n
@@ -934,6 +935,6 @@ pub fn glb(data bytes) Model ! ModelError
     mut out := Gathered(parts: [], joints: [], skins: {}, moved: moved, walked: Set[int]())
     mut found := Pictures(list: [], numbers: {})
     for node in scene.arr("nodes") else []
-        n := (node.as_num() else -1.0).to_int()
+        n := node.as_int() else -1
         file.walk(n, gfx3d.identity(), false, 0, nodes.len(), mut out, mut found)?
     Model(parts: out.parts, pictures: found.list, clips: clips, nodes: nodes, joints: out.joints)

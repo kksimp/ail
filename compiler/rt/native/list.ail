@@ -183,7 +183,7 @@ fn list_contains(xs List[int], w int, kind int, size int) bool
     false
 
 ## Whether `a` sorts before `b`: `kind` 0 integers, 1 strings (bytes), 2 floats
-## (type.num.11: `nan` last).
+## (type.num.11: `nan` last), 3 `u64` (type.num.14).
 fn list_word_lt(kind int, a int, b int) bool
     if kind >= 8
         return list_cmp(list_at(a), list_at(b), kind - 8) < 0
@@ -205,6 +205,9 @@ fn list_word_lt(kind int, a int, b int) bool
         if y != y
             return true
         return x < y
+    if kind == 3 and (a < 0) != (b < 0)
+        # A `u64` of 2^63 or more is a negative word, and is the greater.
+        return b < 0
     a < b
 
 ## `xs.cmp(ys)` and `xs < ys`: -1, 0 or 1 by the first element that differs
@@ -231,7 +234,7 @@ fn list_cmp(xs List[int], ys List[int], kind int) int
     0
 
 ## `xs.sort()`: a stable sort of the words: from 64 elements radix for
-## integers and floats (sort_radix.ail) and keyed pairs for strings
+## integers, `u64` and floats (sort_radix.ail) and keyed pairs for strings
 ## (sort_str.ail), else a merge sort.
 fn list_sort(xs List[int], kind int)
     p := list_addr(xs)
@@ -241,7 +244,7 @@ fn list_sort(xs List[int], kind int)
     # Strings and lists move in place: the barrier for each first (ADR 1541).
     if kind == 1 or kind >= 8
         store_wb_list(p, 0, n)
-    if n >= 64 and (kind == 0 or kind == 2) and sort_radix(load64(p + 16), n, kind)
+    if n >= 64 and (kind == 0 or kind == 2 or kind == 3) and sort_radix(load64(p + 16), n, kind)
         return
     if n >= 64 and kind == 1
         sort_str(load64(p + 16), n)

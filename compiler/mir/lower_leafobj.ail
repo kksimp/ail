@@ -1,0 +1,91 @@
+## Objects the collector need not read (mem.gc.7). A struct whose every word
+## is a number, a `bool` or a `char` (the fields of native.flat.1, through
+## struct fields kept in place), and a tuple of such values, holds no pointer.
+## Its object comes from `rt.obj_new_leaf` (rt/native/alloc_leaf.ail): a block
+## in a page of the leaf classes, which a collection marks in a table beside
+## the heap and never reads. A kept `Vec3` then costs a collection one byte.
+##
+## Nothing may keep a reference in such an object, since nothing in it is
+## ever followed. A raw pointer (`*T`), an optional, a `ref`, a function value
+## and every collection are not `flat_field` types, so a struct with one is
+## not taken; an `int` never keeps a block alive anywhere else either (a
+## `List[int]` and a list of in-place structs of numbers are not scanned).
+##
+## The lowering only says which structs qualify (`Lower.leaf_late`, read when
+## the module is made). The call is renamed here, one function at a time with
+## the other late passes, after every pass that knows an object by its
+## `rt.obj_new` (`sroa`, `stackify`, `sret`, the escape report): an object
+## those remove or move to the frame never reaches this pass. The call is
+## taken by the type of its result, so one a pass made (`sret`, in the caller)
+## counts too, and only with the struct's own size, so an object some other
+## lowering types as the struct keeps `rt.obj_new`. `AIL_OPT_OFF=leafobj`
+## turns it off.
+
+## The runtime's allocation of a pointer-free object.
+pub LEAF_OBJ := "rt.obj_new_leaf"
+
+## The late work with the pointer-free structs of the program: each one's
+## object size in bytes.
+fn Lower.leaf_late(self) Late
+    mut late := no_late()
+    if opt_off("leafobj")
+        return late
+    for n in structs.keys()
+        if structs[n].len() == 0 or uniq.types.contains(n) or leaf_runtime_made(n)
+            continue
+        # A list header kept in place (mem.layout.7) has its own type as its
+        # first word, so it is no plain word here.
+        mut plain := true
+        for t in self.phys_tys(n)
+            if not flat_field(t)
+                plain = false
+        if plain
+            late.leafs[n] = 8 * self.struct_words(n)
+    late
+
+## Whether struct `n` is one the lowering declares for the runtime to fill
+## (lower_struct.ail: `net.Conn`, `fs.Metadata`, `proc.Child`, ...). Their
+## `int` fields are handles the runtime chose; they are table slots today,
+## but nothing here should rest on that, so they keep scanned objects.
+fn leaf_runtime_made(n str) bool
+    n == TRAPPED
+        or n.starts_with("net.")
+        or n.starts_with("fs.")
+        or n.starts_with("proc.")
+        or n.starts_with("compress.")
+
+## The size of a pointer-free object of type `t`, 0 when `t` is none.
+fn leaf_size(t Ty, leafs Map[str, int]) int
+    match t
+        Struct(n) => leafs.get(n) else 0
+        Tuple(xs) =>
+            for x in xs
+                if not flat_field(x)
+                    return 0
+            8 * xs.len()
+        _ => 0
+
+## Rename the `rt.obj_new` calls of `f` that build a pointer-free object.
+fn leaf_objs(mut f Func, leafs Map[str, int])
+    mut consts := Map[int, int]()
+    mut found := false
+    for blk in f.blocks
+        for i in blk.insts
+            if i.op == "const" and i.dst >= 0
+                consts[i.dst] = i.imm
+            elif i.op == "call" and i.name == "rt.obj_new"
+                found = true
+    if not found
+        return
+    for b in 0..f.blocks.len()
+        for k in 0..f.blocks[b].insts.len()
+            i := f.blocks[b].insts[k]
+            if i.op != "call" or i.name != "rt.obj_new" or i.dst < 0 or i.argc() != 2
+                continue
+            want := leaf_size(f.vals[i.dst], leafs)
+            if want == 0
+                continue
+            size := consts.get(i.arg(0)) else continue
+            kind := consts.get(i.arg(1)) else continue
+            if size == want and kind == OBJ_STRUCT
+                f.blocks[b].insts[k].name = LEAF_OBJ

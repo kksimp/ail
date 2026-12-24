@@ -2050,9 +2050,27 @@ fn Instance.span_of(self, x Vec3, y Vec3, z Vec3, low Vec3, high Vec3) Span
 ## about 100 ns each, and walks no numbers.
 pub struct Places
     pub at List[float] = []
+    ## What each item's numbers were worked out from, `PLACE_KEYS` numbers an
+    ## item, and how many meshes had boxes then: `Scene.place` works out again
+    ## only the items that differ (most of a world stands still). A renderer
+    ## empties `from` when a mesh's box changes.
+    pub from List[float] = []
+    pub meshes int = 0
+    ## How far each item reaches across, up and along the light, six numbers
+    ## an item as `Scene.light_spans` has them, with a least of 1.0e30 for an
+    ## item that casts nothing; the light's three directions they were worked
+    ## out for; and whether each item was placed anew since. `Scene.reach`
+    ## fills them.
+    pub reach List[float] = []
+    pub lit List[float] = []
+    pub stale List[bool] = []
 
 ## The numbers `Places.at` holds for one item.
 pub PLACE_FLOATS := 21
+
+## The numbers `Places.from` holds for one item: its mesh, where it is, its
+## size and its three turns.
+pub PLACE_KEYS := 10
 
 ## How many items it places.
 pub fn Places.len(self) int
@@ -2101,15 +2119,66 @@ pub fn Scene.placed(self, boxes List[(Vec3, Vec3)], bent List[bool]) Places
     self.place(mut out, boxes, bent)
     out
 
-## The same into `out`, whose storage a renderer keeps from frame to frame:
-## a new list for a large scene is megabytes for the collector every frame.
+## The same into `out`, which a renderer keeps from frame to frame: its
+## storage, since a new list for a large scene is megabytes for the collector
+## every frame, and its numbers for every item that is where it was.
 pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[bool])
-    out.at.clear()
-    out.at.reserve(self.items.len() * PLACE_FLOATS)
+    count := self.items.len()
+    if out.at.len() != count * PLACE_FLOATS
+        or out.from.len() != count * PLACE_KEYS
+        or out.meshes != boxes.len()
+        out.at.clear()
+        out.at.reserve(count * PLACE_FLOATS)
+        for _ in 0..count * PLACE_FLOATS
+            out.at.push(0.0)
+        # No item's mesh is this number, so every item is worked out.
+        out.from.clear()
+        out.from.reserve(count * PLACE_KEYS)
+        for _ in 0..count * PLACE_KEYS
+            out.from.push(-1.0e30)
+        out.meshes = boxes.len()
+        out.stale.clear()
+    if out.stale.len() != count
+        out.stale.clear()
+        out.stale.reserve(count)
+        for _ in 0..count
+            out.stale.push(true)
+    mut next := 0
     for item in self.items
+        k := next * PLACE_FLOATS
+        f := next * PLACE_KEYS
+        next += 1
+        sc := item.size()
+        boxed := item.mesh >= 0 and item.mesh < boxes.len()
+        bends := boxed and item.mesh < bent.len() and bent[item.mesh]
+        # What bends or sways has another box every frame.
+        moving := boxed and (bends or (item.sway != 0.0 and self.wind != none))
+        if not moving
+            and out.from[f] == item.mesh.to_float()
+            and out.from[f + 1] == item.at.x
+            and out.from[f + 2] == item.at.y
+            and out.from[f + 3] == item.at.z
+            and out.from[f + 4] == sc.x
+            and out.from[f + 5] == sc.y
+            and out.from[f + 6] == sc.z
+            and out.from[f + 7] == item.turn
+            and out.from[f + 8] == item.pitch
+            and out.from[f + 9] == item.roll
+            continue
+        out.stale[next - 1] = true
+        out.from[f] = if moving then -1.0e30 else item.mesh.to_float()
+        out.from[f + 1] = item.at.x
+        out.from[f + 2] = item.at.y
+        out.from[f + 3] = item.at.z
+        out.from[f + 4] = sc.x
+        out.from[f + 5] = sc.y
+        out.from[f + 6] = sc.z
+        out.from[f + 7] = item.turn
+        out.from[f + 8] = item.pitch
+        out.from[f + 9] = item.roll
         # Written out, as `Instance.axes` and `Instance.span` have it: a struct
         # that a call returns takes memory from the collector, and this runs
-        # for every item of every frame.
+        # for every item that moved.
         ct := if item.turn == 0.0 then 1.0 else item.turn.cos()
         st := if item.turn == 0.0 then 0.0 else item.turn.sin()
         cp := if item.pitch == 0.0 then 1.0 else item.pitch.cos()
@@ -2119,48 +2188,103 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
         x := v3(ct * cr + st * sp * sr, cp * sr, ct * sp * sr - st * cr)
         y := v3(st * sp * cr - ct * sr, cp * cr, st * sr + ct * sp * cr)
         z := v3(st * cp, 0.0 - sp, ct * cp)
-        out.at.push(x.x)
-        out.at.push(x.y)
-        out.at.push(x.z)
-        out.at.push(y.x)
-        out.at.push(y.y)
-        out.at.push(y.z)
-        out.at.push(z.x)
-        out.at.push(z.y)
-        out.at.push(z.z)
-        if item.mesh < 0 or item.mesh >= boxes.len()
-            out.at.push(item.at.x)
-            out.at.push(item.at.y)
-            out.at.push(item.at.z)
-            for _ in 0..9
-                out.at.push(0.0)
+        out.at[k] = x.x
+        out.at[k + 1] = x.y
+        out.at[k + 2] = x.z
+        out.at[k + 3] = y.x
+        out.at[k + 4] = y.y
+        out.at[k + 5] = y.z
+        out.at[k + 6] = z.x
+        out.at[k + 7] = z.y
+        out.at[k + 8] = z.z
+        if not boxed
+            out.at[k + 9] = item.at.x
+            out.at[k + 10] = item.at.y
+            out.at[k + 11] = item.at.z
+            for e in 12..PLACE_FLOATS
+                out.at[k + e] = 0.0
             continue
         mut low, mut high := boxes[item.mesh]
-        bends := item.mesh < bent.len() and bent[item.mesh]
-        # Most items neither bend nor sway, and their mesh's box is theirs.
-        if bends or (item.sway != 0.0 and self.wind != none)
+        if moving
             a, b := item.reach(bends, low, high, wind: self.wind)
             low = a
             high = b
-        sc := item.size()
         cx := (low.x + high.x) * 0.5 * sc.x
         cy := (low.y + high.y) * 0.5 * sc.y
         cz := (low.z + high.z) * 0.5 * sc.z
-        out.at.push(item.at.x + x.x * cx + y.x * cy + z.x * cz)
-        out.at.push(item.at.y + x.y * cx + y.y * cy + z.y * cz)
-        out.at.push(item.at.z + x.z * cx + y.z * cy + z.z * cz)
+        out.at[k + 9] = item.at.x + x.x * cx + y.x * cy + z.x * cz
+        out.at[k + 10] = item.at.y + x.y * cx + y.y * cy + z.y * cz
+        out.at[k + 11] = item.at.z + x.z * cx + y.z * cy + z.z * cz
         wx := (high.x - low.x) * 0.5 * sc.x
         wy := (high.y - low.y) * 0.5 * sc.y
         wz := (high.z - low.z) * 0.5 * sc.z
-        out.at.push(x.x * wx)
-        out.at.push(x.y * wx)
-        out.at.push(x.z * wx)
-        out.at.push(y.x * wy)
-        out.at.push(y.y * wy)
-        out.at.push(y.z * wy)
-        out.at.push(z.x * wz)
-        out.at.push(z.y * wz)
-        out.at.push(z.z * wz)
+        out.at[k + 12] = x.x * wx
+        out.at[k + 13] = x.y * wx
+        out.at[k + 14] = x.z * wx
+        out.at[k + 15] = y.x * wy
+        out.at[k + 16] = y.y * wy
+        out.at[k + 17] = y.z * wy
+        out.at[k + 18] = z.x * wz
+        out.at[k + 19] = z.y * wz
+        out.at[k + 20] = z.z * wz
+
+## Fills `out.reach` for the light as it is now, after `Scene.place` into the
+## same `out`: only for the items placed anew since the last call, or for all
+## when the light has turned. The result is what `light_matrix`,
+## `shadow_squares` and `casters` take as `spans`.
+pub fn Scene.reach(self, mut out Places, meshes List[Mesh])
+    count := self.items.len()
+    side, up, along := self.light.frame()
+    turned := out.lit.len() != 9
+        or out.lit[0] != side.x
+        or out.lit[1] != side.y
+        or out.lit[2] != side.z
+        or out.lit[3] != up.x
+        or out.lit[4] != up.y
+        or out.lit[5] != up.z
+        or out.lit[6] != along.x
+        or out.lit[7] != along.y
+        or out.lit[8] != along.z
+    if turned or out.reach.len() != count * 6
+        out.lit = [side.x, side.y, side.z, up.x, up.y, up.z, along.x, along.y, along.z]
+        out.reach.clear()
+        out.reach.reserve(count * 6)
+        for _ in 0..count * 6
+            out.reach.push(0.0)
+        for n in 0..out.stale.len()
+            out.stale[n] = true
+    mut next := 0
+    for item in self.items
+        n := next
+        r := n * 6
+        next += 1
+        if item.mesh < 0
+            or item.mesh >= meshes.len()
+            or item.alpha <= 0.0
+            or not item.casts
+            or meshes[item.mesh].vertex_count() == 0
+            # Past every square, and no part of what the light must fit.
+            if out.reach[r] != 1.0e30
+                out.reach[r] = 1.0e30
+                out.reach[r + 1] = 1.0e30
+                out.reach[r + 2] = 1.0e30
+                out.reach[r + 3] = -1.0e30
+                out.reach[r + 4] = -1.0e30
+                out.reach[r + 5] = -1.0e30
+                out.stale[n] = true
+            continue
+        if not out.stale[n]
+            continue
+        out.stale[n] = false
+        k := n * PLACE_FLOATS + 9
+        for axis in 0..3
+            d := if axis == 0 then side elif axis == 1 then up else along
+            at := d.x * out.at[k] + d.y * out.at[k + 1] + d.z * out.at[k + 2]
+            wide := (d.x * out.at[k + 3] + d.y * out.at[k + 4] + d.z * out.at[k + 5]).abs()
+                + (d.x * out.at[k + 6] + d.y * out.at[k + 7] + d.z * out.at[k + 8]).abs()
+                + (d.x * out.at[k + 9] + d.y * out.at[k + 10] + d.z * out.at[k + 11]).abs()
+            out.reach[r + axis] = at - wide
+            out.reach[r + 3 + axis] = at + wide
 
 ## The least and the most of `d.dot(p)` over the points `p` of the box.
 pub fn Span.along(self, d Vec3)(float, float)
@@ -2243,6 +2367,7 @@ pub fn Scene.casters(
     boxes List[(Vec3, Vec3)],
     bent List[bool],
     placed Places? = none,
+    spans List[float]? = none,
 ) List[int]
     mut out := List[int]()
     if not self.light.shadows
@@ -2250,9 +2375,12 @@ pub fn Scene.casters(
     side, up, along := self.light.frame()
     # With steps the square has a quarter of the map (std.gfx3d.43), and
     # every nearer square lies inside it.
-    across := (if self.shadow_steps() > 1 then SHADOW_SIZE / 2 else SHADOW_SIZE).to_float()
+    across := (if self.shadow_quarters() then SHADOW_SIZE / 2 else SHADOW_SIZE).to_float()
     middle := self.map_middle(side, up, along, across)
     reach := self.light.shadow_reach
+    # Bound once: a list bound to a name inside the loop is copied there.
+    have := spans != none
+    kept := spans else []
     for n in order
         item := self.items[n]
         if item.alpha < 1.0 or not item.casts
@@ -2260,7 +2388,14 @@ pub fn Scene.casters(
         if mid := middle
             if item.mesh < 0 or item.mesh >= boxes.len()
                 continue
-            if known := placed
+            if have
+                # `Places.reach`: an item's number finds its six.
+                if kept[n * 6] > mid.x + reach
+                    or kept[n * 6 + 3] < mid.x - reach
+                    or kept[n * 6 + 1] > mid.y + reach
+                    or kept[n * 6 + 4] < mid.y - reach
+                    continue
+            elif known := placed
                 fx, tx := known.along(n, side)
                 fy, ty := known.along(n, up)
                 if fx > mid.x + reach
@@ -2339,25 +2474,17 @@ fn Scene.cast_spans(
         out.push(tz + t[14])
     out
 
-## The matrix from world space to the light's: x and y from -1 to 1 across the
-## shadow map and z, the distance along the light, from 0 to 1. It fits every
-## drawn item that casts, closely, or with `Light.shadow_reach` a square around
-## the camera's eye and what casts into it. `boxes` holds `Mesh.bounds` of the
-## meshes, for a caller that keeps them, and `placed` is `Scene.placed` of them.
-pub fn Scene.light_matrix(
+## How far each item that casts reaches across and along the light, six
+## numbers an item: its least across, up and along the light's own directions
+## and then its most, in the world's measure. `light_matrix` and
+## `shadow_squares` take it as `spans`, so that a frame works it out once.
+pub fn Scene.light_spans(
     self,
     meshes List[Mesh],
     boxes List[(Vec3, Vec3)] = [],
     placed Places? = none,
-) Mat4
+) List[float]
     side, up, along := self.light.frame()
-    mut low := v3(1.0e30, 1.0e30, 1.0e30)
-    mut high := v3(-1.0e30, -1.0e30, -1.0e30)
-    reach := self.light.shadow_reach
-    # With steps the square has a quarter of the map (std.gfx3d.43).
-    across := (if self.shadow_quarters() then SHADOW_SIZE / 2 else SHADOW_SIZE).to_float()
-    spare := 1.0 + 8.0 / across
-    middle := self.map_middle(side, up, along, across)
     turned := Mat4(m: [
         side.x,
         up.x,
@@ -2376,10 +2503,32 @@ pub fn Scene.light_matrix(
         0.0,
         1.0,
     ])
-    spans := self.cast_spans(meshes, boxes, turned, placed: placed)
-    for k in 0..spans.len() / 6
-        from := v3(spans[k * 6], spans[k * 6 + 1], spans[k * 6 + 2])
-        to := v3(spans[k * 6 + 3], spans[k * 6 + 4], spans[k * 6 + 5])
+    self.cast_spans(meshes, boxes, turned, placed: placed)
+
+## The matrix from world space to the light's: x and y from -1 to 1 across the
+## shadow map and z, the distance along the light, from 0 to 1. It fits every
+## drawn item that casts, closely, or with `Light.shadow_reach` a square around
+## the camera's eye and what casts into it. `boxes` holds `Mesh.bounds` of the
+## meshes, for a caller that keeps them, and `placed` is `Scene.placed` of them.
+pub fn Scene.light_matrix(
+    self,
+    meshes List[Mesh],
+    boxes List[(Vec3, Vec3)] = [],
+    placed Places? = none,
+    spans List[float]? = none,
+) Mat4
+    side, up, along := self.light.frame()
+    mut low := v3(1.0e30, 1.0e30, 1.0e30)
+    mut high := v3(-1.0e30, -1.0e30, -1.0e30)
+    reach := self.light.shadow_reach
+    # With steps the square has a quarter of the map (std.gfx3d.43).
+    across := (if self.shadow_quarters() then SHADOW_SIZE / 2 else SHADOW_SIZE).to_float()
+    spare := 1.0 + 8.0 / across
+    middle := self.map_middle(side, up, along, across)
+    reaches := spans else self.light_spans(meshes, boxes: boxes, placed: placed)
+    for k in 0..reaches.len() / 6
+        from := v3(reaches[k * 6], reaches[k * 6 + 1], reaches[k * 6 + 2])
+        to := v3(reaches[k * 6 + 3], reaches[k * 6 + 4], reaches[k * 6 + 5])
         # What lies wholly beside the square casts nothing into it.
         if mid := middle
             if from.x > mid.x + reach
@@ -2638,6 +2787,7 @@ pub fn Scene.shadow_squares(
     meshes List[Mesh],
     boxes List[(Vec3, Vec3)] = [],
     placed Places? = none,
+    spans List[float]? = none,
 ) List[ShadowStep]
     count := self.shadow_steps()
     eye := self.camera.eye() else v3(0.0, 0.0, 0.0)
@@ -2651,11 +2801,26 @@ pub fn Scene.shadow_squares(
     # Where the eye is across the light, in the farthest square.
     ex := m[0] * eye.x + m[4] * eye.y + m[8] * eye.z + m[12]
     ey := m[1] * eye.x + m[5] * eye.y + m[9] * eye.z + m[13]
-    spans := self.cast_spans(meshes, boxes, lm, placed: placed)
     # A texel of the farthest square over 0.0015 of its depth, both in the
     # world: `sx` and `sz` are what a meter is across and along the light.
     sx := v3(m[0], m[4], m[8]).length()
     deepness := v3(m[2], m[6], m[10]).length()
+    # The casters' reaches in the farthest square's measure: `spans` are in
+    # the world's, along the same directions, so each is scaled and moved.
+    mut kx := 1.0
+    mut ky := 1.0
+    mut kz := 1.0
+    mut ox := 0.0
+    mut oy := 0.0
+    mut oz := 0.0
+    if spans != none
+        kx = sx
+        ky = v3(m[1], m[5], m[9]).length()
+        kz = deepness
+        ox = m[12]
+        oy = m[13]
+        oz = m[14]
+    reaches := spans else self.cast_spans(meshes, boxes, lm, placed: placed)
     texels := 2.0 / (side.to_float() * sx * 0.0015)
     mut out := List[ShadowStep]()
     mut scale := 1.0
@@ -2679,14 +2844,14 @@ pub fn Scene.shadow_squares(
         my := (ey / texel).floor() * texel
         mut near := 1.0e30
         mut far := -1.0e30
-        for k in 0..spans.len() / 6
-            if spans[k * 6] > mx + half
-                or spans[k * 6 + 3] < mx - half
-                or spans[k * 6 + 1] > my + half
-                or spans[k * 6 + 4] < my - half
+        for k in 0..reaches.len() / 6
+            if reaches[k * 6] * kx + ox > mx + half
+                or reaches[k * 6 + 3] * kx + ox < mx - half
+                or reaches[k * 6 + 1] * ky + oy > my + half
+                or reaches[k * 6 + 4] * ky + oy < my - half
                 continue
-            near = near.min(spans[k * 6 + 2])
-            far = far.max(spans[k * 6 + 5])
+            near = near.min(reaches[k * 6 + 2] * kz + oz)
+            far = far.max(reaches[k * 6 + 5] * kz + oz)
         mut deep := 1.0
         mut shift_z := 0.0
         if near < far

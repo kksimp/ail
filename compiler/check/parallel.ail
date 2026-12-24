@@ -816,7 +816,7 @@ fn judge_for(
     scan.block(body)
     if not mutable
         scan.channel_loop(iter)
-    mut w := Walked(direct: Map[str, str](), calls: [], via_ref: false)
+    mut w := Walked(direct: Map[str, str](), calls: [], via_ref: false, hidden_ref: false)
     w.block(cx.prog, cx.fx, body)
     found := cx.effects.of_walk(cx.prog, w)
     for e in found.keys().sorted()
@@ -962,6 +962,8 @@ fn judge_for(
                     ))
                     break
                 elements.push(place_text(root, sig))
+    if problems.len() == 0 and may_write_ref(cx, w)
+        problems.push(ref_problem(pos))
     if p := first_problem(problems)
         return Verdict(
             pos: pos,
@@ -1003,6 +1005,28 @@ fn judge_for(
         help: none,
     )
 
+## Whether what `w` walked may write through a `ref`, itself or in a function it calls: a `ref`
+## can hide in any value (a field, an optional, a payload, a captured name), so two iterations
+## may reach the same cell however their places look (conc.par.2).
+fn may_write_ref(cx ref ParContext, w Walked) bool
+    if w.via_ref or w.hidden_ref
+        return true
+    for j in w.calls
+        if j < cx.sync.len() and cx.sync[j] / 4 % 2 == 1
+            return true
+    false
+
+fn ref_problem(at ast.Pos) Problem
+    Problem(
+        rule: "conc.par.2",
+        reason: "may write through a `ref`",
+        help: "iterations may reach the same cell in any order; write `par for` if they can't, or keep the loop sequential",
+        at: at,
+        provable: false,
+        handle: false,
+        atomic: false,
+    )
+
 ## conc.par.16: `root` is a list the body builds: its one write is a built-in
 ## `root.push(e)` statement at the top of the body, nothing reads it, and no
 ## `continue` skips the push, so iteration `k` pushes element `k`.
@@ -1032,9 +1056,9 @@ fn Checker.par_context(self) ref ParContext
                     flags += SYNC
                 if p.atomic and flags / 2 % 2 == 0
                     flags += ATOMIC
-            mut w := Walked(direct: Map[str, str](), calls: [], via_ref: false)
+            mut w := Walked(direct: Map[str, str](), calls: [], via_ref: false, hidden_ref: false)
             w.block(prog, fx, body)
-            if w.via_ref
+            if w.via_ref or w.hidden_ref
                 flags += REFW
         direct.push(flags)
     mut sync := direct
@@ -1329,12 +1353,14 @@ fn judge_comp(cx ref ParContext, elem ast.Expr, c ast.CompFor) Verdict
     if x := c.cond
         scan.expr(x)
     scan.expr(elem)
-    mut w := Walked(direct: Map[str, str](), calls: [], via_ref: false)
+    mut w := Walked(direct: Map[str, str](), calls: [], via_ref: false, hidden_ref: false)
     w.expr(cx.prog, cx.fx, elem)
     mut found := cx.effects.of_walk(cx.prog, w)
     if x := c.cond
-        mut wc := Walked(direct: Map[str, str](), calls: [], via_ref: false)
+        mut wc := Walked(direct: Map[str, str](), calls: [], via_ref: false, hidden_ref: false)
         wc.expr(cx.prog, cx.fx, x)
+        if may_write_ref(cx, wc)
+            scan.problems.push(ref_problem(expr_pos(x)))
         more := cx.effects.of_walk(cx.prog, wc)
         for e in more.keys()
             found[e] = more[e]
@@ -1361,6 +1387,8 @@ fn judge_comp(cx ref ParContext, elem ast.Expr, c ast.CompFor) Verdict
             handle: false,
             atomic: false,
         ))
+    if problems.len() == 0 and may_write_ref(cx, w)
+        problems.push(ref_problem(expr_pos(elem)))
     if p := first_problem(problems)
         return Verdict(
             pos: c.var_pos,

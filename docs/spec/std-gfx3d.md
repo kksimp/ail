@@ -54,6 +54,10 @@ the near plane is cut off. The CPU draws one sample a pixel.
 **std.gfx3d.8** — On macOS the GPU renderer is a Metal render pipeline with a
 depth buffer and 4 samples a pixel, so edges are smoothed and can differ from
 the CPU's; inside a face the colors agree within 2 in 255. *(ADR 1692)*
+On a GPU that draws in tiles (every Apple chip) the 4 samples of a frame that no
+later pass reads are kept in the tiles' own memory and take none of the
+machine's, 64 MB at 1920 by 1080; the picture is the same. `AIL_3D_TILE_MEMORY=0`
+turns that off, for comparison.
 
 **std.gfx3d.9** — `use std.gfx3d.viewport`: `new(id, w, h)` is a view in a
 `std.app` window. `node(ops)` is the canvas to put in the tree, with `ops` drawn
@@ -460,6 +464,23 @@ stays sharp into the distance. `n` is 1 (the default: off) to 16; the GPU rounds
 it down to a power of two and holds it to what the device allows. The renderers
 agree closely but not to the bit. *(ADR 1692)*
 
+**std.gfx3d.64** — Where a `Viewport` presents into a window of its own on
+Linux or Windows (std.gfx3d.10), `show` returns once the frame is given to the
+GPU, not once it is drawn, so the program builds the next frame while the GPU
+draws this one. At most one frame is under way: the next `show` waits for it,
+as does anything that changes or frees what it reads (a mesh or texture being
+replaced or removed, another `render`, a resize, `close`). `renderer.timings()`
+there is the last frame the GPU finished, one behind, and `none` after the first
+`show`. `render`, `render_to` and copied frames still wait for their own
+frame. On macOS a view's surface must not be shown before its frame is drawn,
+so a frame is given to the GPU by one `show` and shown at the host's next
+answer, one refresh later, when `tick` has waited for it; the first frame, and
+any frame while no surface is on screen, is waited for as before. That is one
+refresh more between a `show` and its picture where the program's work and the
+GPU's would have fitted one refresh together, and twice the frame rate where
+they would not. `Viewport.set_ahead(false)`, or `AIL_3D_FRAMES=wait` in the
+environment, makes every `show` wait for its frame instead. *(ADR 1692)*
+
 **std.gfx3d.35** — `view.resize(w, h)` makes the view `w` by `h` points from the
 next `show`. That `show` first lets go of everything made for the old size (the
 shared surfaces or mapping, on a Mac its IOSurfaces, the swapchain and overlay),
@@ -661,6 +682,19 @@ fog. Lamps' shadows take no part, and a see-through item is drawn over the
 light, not lit by the air before it. `scene.shaft_pass(w, h)` and
 `shaft_block(scene, lm)` are what a renderer works from. The renderers agree
 as closely as for ambient occlusion. *(ADR 1732)*
+
+**std.gfx3d.65** — `view.set_upscale(f)`, from 1 to 4 and 1 by default, draws
+the scene with `f` times fewer pixels each way from the next `show` and
+enlarges it to the view's size: `view.drawn_size()` is `pixel_size()` over
+`f`, rounded, at least 1 by 1, and `pixel_size()` does not change. Another
+factor is an error. The canvas's ops are drawn by the host at the window's
+own sharpness whatever the factor. Where `renderer.can_upscale()` (Metal on
+macOS 13 or later with an Apple GPU, by MetalFX's spatial scaler) the GPU
+enlarges the frame, which keeps edges sharper than stretching; elsewhere the
+host stretches the small frame over the canvas. A view the program presents
+to a window of its own (std.gfx3d.9) is drawn at its full size. A picture read
+with `render` or `render_to` has the size asked for and is never enlarged.
+`AIL_3D_METALFX=0` turns the GPU's enlarging off, for comparison. *(ADR 1737)*
 
 ## Examples
 

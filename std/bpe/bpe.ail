@@ -120,6 +120,9 @@ fn contraction(cs List[char], i int, fold bool) int
     if fold
         a = a.to_lower()
         b = b.to_lower()
+        # `(?i)s` is also U+017F, the long s, which folds to `s`.
+        if a == 'ſ'
+            a = 's'
     if a == 's' or a == 't' or a == 'm' or a == 'd'
         return i + 2
     if (a == 'r' and b == 'e') or (a == 'v' and b == 'e') or (a == 'l' and b == 'l')
@@ -202,22 +205,54 @@ pub fn pre_tokenize(text str, split Split) List[str]
         i = e
     out
 
+## The pieces of one word as a linked list over `work`: `next[i]` is the piece after `i`
+## (`work.len()` at the end), `prev[i]` the one before (-1 at the start).
+struct Chain
+    work List[str]
+    prev List[int]
+    next List[int]
+
+## The rank of the pair that starts at piece `i`, or -1.
+fn Bpe.pair_rank(self, ch Chain, i int) int
+    if i < 0 or ch.work[i] == "" or ch.next[i] >= ch.work.len()
+        return -1
+    self.ranks.get("{ch.work[i]} {ch.work[ch.next[i]]}") else -1
+
+## Queues the pair at `i` if it merges: lowest rank first, then leftmost.
+fn Bpe.queue(self, ch Chain, i int, mut heap Heap[int])
+    r := self.pair_rank(ch, i)
+    if r >= 0
+        heap.push(r * ch.work.len() + i)
+
 ## One piece's ids: its bytes as characters, merged by rank, lowest first.
+## A queue of pairs, not a search of the whole word after each merge, so a long
+## word costs n log n.
 fn Bpe.piece(self, p str, mut ids List[int])
-    mut work := [self.bytemap[b.to_int()] for b in p.to_bytes()]
-    while work.len() > 1
-        mut best := -1
-        mut at := -1
-        for i in 0..work.len() - 1
-            if r := self.ranks.get("{work[i]} {work[i + 1]}")
-                if best < 0 or r < best
-                    best = r
-                    at = i
-        if at < 0
-            break
-        work[at] = "{work[at]}{work[at + 1]}"
-        work.remove_at(at + 1)
-    for w in work
+    work := [self.bytemap[b.to_int()] for b in p.to_bytes()]
+    n := work.len()
+    mut ch := Chain(work: work, prev: [i - 1 for i in 0..n], next: [i + 1 for i in 0..n])
+    mut heap := Heap[int]()
+    for i in 0..n
+        self.queue(ch, i, mut heap)
+    while true
+        top := heap.pop() else break
+        i := top % n
+        # an entry left behind by an earlier merge is for a pair that is gone
+        if self.pair_rank(ch, i) != top / n
+            continue
+        j := ch.next[i]
+        ch.work[i] = "{ch.work[i]}{ch.work[j]}"
+        ch.work[j] = ""
+        k := ch.next[j]
+        ch.next[i] = k
+        if k < n
+            ch.prev[k] = i
+        self.queue(ch, i, mut heap)
+        self.queue(ch, ch.prev[i], mut heap)
+    mut at := 0
+    while at < n
+        w := ch.work[at]
+        at = ch.next[at]
         if id := self.vocab.get(w)
             ids.push(id)
         else
@@ -234,24 +269,35 @@ fn Bpe.plain(self, text str, mut ids List[int])
 ## merged piece not in the vocabulary gives its characters' ids.
 pub fn Bpe.encode(self, text str) List[int]
     mut ids := List[int]()
-    mut rest := text
-    while rest != ""
-        mut at := -1
+    # one pass over the bytes: searching what is left after each special would take time
+    # squared in the length
+    data := text.to_bytes()
+    marks := [sp.0.to_bytes() for sp in self.specials]
+    mut firsts := Set[u8]()
+    for m in marks
+        if m.len() > 0
+            firsts.add(m[0])
+    mut from := 0
+    mut at := 0
+    while at < data.len()
         mut len := 0
         mut id := 0
-        for sp in self.specials
-            if k := rest.find(sp.0)
-                if at < 0 or k < at or (k == at and sp.0.len() > len)
-                    at = k
-                    len = sp.0.len()
-                    id = sp.1
-        if at < 0
-            self.plain(rest, mut ids)
-            break
-        if at > 0
-            self.plain(rest.slice(0, at), mut ids)
+        if firsts.contains(data[at])
+            for i in 0..marks.len()
+                m := marks[i]
+                if m.len() > len and at + m.len() <= data.len() and data[at..at + m.len()] == m
+                    len = m.len()
+                    id = self.specials[i].1
+        if len == 0
+            at += 1
+            continue
+        if at > from
+            self.plain(data[from..at].text(), mut ids)
         ids.push(id)
-        rest = rest.slice(at + len, rest.len())
+        at += len
+        from = at
+    if from < data.len()
+        self.plain(data[from..data.len()].text(), mut ids)
     ids
 
 ## The text of `ids` (std.bpe.5): each token's characters mapped back to

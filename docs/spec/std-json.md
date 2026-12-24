@@ -221,7 +221,8 @@ fn main()
     print(doc.to_text())       # {"id":"t1","hours":2,"done":true}
 ```
 
-**json.query.4** — `j.as_int()` is the number when it has no fraction, and
+**json.query.4** — `j.as_int()` is the number when it has no fraction and an
+`int` holds it, else `none` (so for `1.5` and `1e30`), and
 `j.int(key)` is `j.get(key)?.as_int()`. `j.kind()` names the variant in
 JSON's words (`null`, `bool`, `number`, `string`, `array`, `object`).
 `j.need(key) Json ! JsonError` is member `key`, failing with the message
@@ -237,6 +238,8 @@ tied to a place in a text. `j.non_null()` is `none` for `null`, else `j`;
 fn main()
     v := parse_json("\{\"n\": 7}") else return
     print(v.int("n") else 0)
+    big := parse_json("\{\"n\": 1e30}") else return
+    print(big.int("n") else 0)
 ```
 
 ## Derives

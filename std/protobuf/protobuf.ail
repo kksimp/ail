@@ -511,6 +511,8 @@ struct Parser
     msgs Map[str, MsgDef]
     enums Map[str, EnumDef]
     order List[str]
+    # how many `message` and `oneof` bodies are open (std.protobuf.11)
+    depth int
 
 fn join_name(scope str, name str) str
     if scope == ""
@@ -680,6 +682,10 @@ fn Parser.message(mut self, scope str) ! ProtoError
 ## The members of message `full` up to its closing `}`; `in_oneof` marks the
 ## fields of a `oneof`, which have explicit presence.
 fn Parser.members(mut self, full str, mut defs List[FieldDef], in_oneof bool) ! ProtoError
+    # each body is a level of recursion here and a longer full name
+    if self.depth >= 64
+        return bad(BadProto, "declarations nested deeper than 64", self.line())
+    self.depth += 1
     mut done := false
     while not done
         w := self.peek()
@@ -703,6 +709,7 @@ fn Parser.members(mut self, full str, mut defs List[FieldDef], in_oneof bool) ! 
             self.skip_block()?
         else
             self.field(full, mut defs, in_oneof)?
+    self.depth -= 1
 
 fn Parser.field(mut self, full str, mut defs List[FieldDef], in_oneof bool) ! ProtoError
     mut label := ""
@@ -790,6 +797,7 @@ pub fn parse_schema(text str) Schema ! ProtoError
         msgs: Map[str, MsgDef](),
         enums: Map[str, EnumDef](),
         order: List[str](),
+        depth: 0,
     )
     while p.pos < p.toks.len()
         w := p.peek()
@@ -906,6 +914,14 @@ fn want_bytes(v Value, ty str) bytes ! ProtoError
     b
 
 ## The wire value `v` of a field of type `ty` as JSON.
+## A float field as JSON: JSON text has no NaN or infinity, so those are strings (std.protobuf.15).
+fn float_json(x float) Json
+    if x != x
+        return Json.Str("NaN")
+    if x.abs() == 1.0 / 0.0
+        return Json.Str(if x > 0.0 then "Infinity" else "-Infinity")
+    Json.Num(x)
+
 fn scalar_json(s Schema, scope str, ty str, v Value, depth int) Json ! ProtoError
     if ty == "string"
         b := want_bytes(v, ty)?
@@ -941,9 +957,9 @@ fn scalar_json(s Schema, scope str, ty str, v Value, depth int) Json ! ProtoErro
         sf64v := want_fixed64(v, ty)?
         return Json.Str("{sf64v}")
     if ty == "float"
-        return Json.Num(float_of_bits(want_fixed32(v, ty)?))
+        return float_json(float_of_bits(want_fixed32(v, ty)?))
     if ty == "double"
-        return Json.Num(double_of_bits(want_fixed64(v, ty)?))
+        return float_json(double_of_bits(want_fixed64(v, ty)?))
     full := s.resolve(scope, ty)
     if full == ""
         return bad(BadProto, "unknown type {ty} in {scope}", 0)
@@ -991,7 +1007,7 @@ fn field_json(s Schema, scope str, fd FieldDef, vals List[Value], depth int) Jso
 @allow("expr.match.3") fn key_text(j Json) str
     match j
         Str(t) => t
-        Num(n) => "{n.to_int()}"
+        Num(n) => if n.abs() < 9200000000000000000.0 then "{n.to_int()}" else "{n}"
         Bool(b) => "{b}"
         _ => ""
 
@@ -1074,7 +1090,8 @@ fn json_float(j Json, ty str) float ! ProtoError
         return x
     t := str_of(j) else return bad(BadValue, "{ty} needs a number", 0)
     if t == "NaN"
-        return 0.0 / 0.0
+        # The standard pattern: `0.0 / 0.0` has the sign bit set on x86-64 and not on ARM64.
+        return double_of_bits(9221120237041090560)
     if t == "Infinity"
         return 1.0 / 0.0
     if t == "-Infinity"
@@ -1114,7 +1131,11 @@ fn scalar_value(s Schema, scope str, ty str, j Json, depth int) Value ! ProtoErr
     if ty == "sfixed64"
         return Value.Fixed64(json_int(j, ty, -9223372036854775807 - 1, 9223372036854775807)?)
     if ty == "float"
-        return Value.Fixed32(bits_of_float(json_float(j, ty)?))
+        x := json_float(j, ty)?
+        bits := bits_of_float(x)
+        if x.abs() < 1.0 / 0.0 and (bits & 2147483647) == 2139095040
+            return bad(BadValue, "{x} does not fit in a float", 0)
+        return Value.Fixed32(bits)
     if ty == "double"
         return Value.Fixed64(bits_of_double(json_float(j, ty)?))
     full := s.resolve(scope, ty)

@@ -1,0 +1,72 @@
+## Operands the code generators read as constants (instruction selection, no spec rule): the slot of `global` and
+## the count of `lsr` and `ror`. A pass that copies a loop's test can turn such a constant into a block parameter
+## that every edge passes the same constant to; this puts the constant back before the instruction, just before
+## code is made. A generator never guesses one that is not a constant.
+
+## `f` with each constant-only operand that is the same constant on every path a constant again.
+pub fn pin_consts(f Func) Func
+    mut g := f
+    mut defs := List[Def]()
+    for b in 0..f.blocks.len()
+        mut done := 0
+        for k in 0..f.blocks[b].insts.len()
+            i := f.blocks[b].insts[k]
+            at := if i.op == "prim" and i.name == "global"
+                0
+            elif i.op == "lsr" or i.op == "ror"
+                1
+            else
+                continue
+            if defs.len() == 0
+                defs = defs_of(f)
+            if const_of(f, defs, i.arg(at)) != none
+                continue
+            mut seen := Set[int]()
+            mut found := Set[int]()
+            if not incoming_consts(f, defs, i.arg(at), mut seen, mut found) or found.len() != 1
+                continue
+            v := g.vals.len()
+            g.vals.push(f.vals[i.arg(at)])
+            g.names.push("")
+            mut c := inst(v, "const", [])
+            for n in found
+                c.imm = n
+            mut args := i.operands()
+            args[at] = v
+            g.blocks[b].insts[k + done] = i.with_args(args)
+            g.blocks[b].insts.insert(k + done, c)
+            done += 1
+    g
+
+## Adds to `found` each constant that may arrive in `v`; false when something else may.
+fn incoming_consts(f Func, defs List[Def], v int, mut seen Set[int], mut found Set[int]) bool
+    if seen.contains(v)
+        return true
+    seen.add(v)
+    if i := inst_of(f, defs, v)
+        if i.op == "const"
+            found.add(i.imm)
+            return true
+        if i.op == "copy"
+            return incoming_consts(f, defs, i.arg(0), mut seen, mut found)
+        return false
+    b := defs[v].block
+    if b <= 0
+        return false
+    mut j := -1
+    for k in 0..f.blocks[b].params.len()
+        if f.blocks[b].params[k] == v
+            j = k
+    for q in f.blocks
+        for e in 0..q.term.targets.len()
+            if q.term.targets[e] != b
+                continue
+            if j >= q.term.args[e].len() or not incoming_consts(
+                f,
+                defs,
+                q.term.args[e][j],
+                mut seen,
+                mut found,
+            )
+                return false
+    true

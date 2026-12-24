@@ -9,17 +9,37 @@ pub error struct TomlError "{self.why} (line {self.line})"
     pub why str
     pub line int
 
+## Tables, arrays and dotted or header paths nest at most this deep (std.toml.13).
+MAX_DEPTH := 512
+
+## One member of the document being read. Members live in `TomlParser.nodes`
+## and are changed where they are, so adding one costs the same however many
+## the table already has.
+struct TomlNode
+    ## How it was defined (std.toml.13): 1 by a `[header]`, 2 by a dotted key,
+    ## 3 an inline table or a fixed array, 4 an array of tables, 5 created on the
+    ## way to a header, 0 a plain value.
+    kind int
+    ## 0 a value, 1 a table, 2 an array of tables.
+    shape int
+    value Json
+    ## The keys of a table, in document order.
+    keys List[str]
+    ## The nodes of a table's members or an array's tables.
+    kids List[int]
+    ## For a table: key to node.
+    index Map[str, int]
+
 struct TomlParser
     chars List[char]
     pos int
-    ## How each table path already read was defined (std.toml.13): 1 by a
-    ## `[header]`, 2 by a dotted key, 3 an inline table or a fixed array, 4 an
-    ## array of tables, 5 created on the way to a header.
-    kinds Map[str, int]
+    nodes List[TomlNode]
+    ## How many arrays and inline tables are open.
+    depth int
 
 ## The TOML document `text` as a `Json` object (std.toml.1).
 pub fn parse(text str) Json ! TomlError
-    mut p := TomlParser(chars: text.chars(), pos: 0, kinds: Map[str, int]())
+    mut p := TomlParser(chars: text.chars(), pos: 0, nodes: List[TomlNode](), depth: 0)
     p.document()?
 
 fn TomlParser.fail(self, why str) TomlError
@@ -93,8 +113,41 @@ fn TomlParser.end_of_line(mut self) !
         return self.fail("expected end of line")
     self.pos += 1
 
+fn TomlParser.node(mut self, kind int, shape int, value Json) int
+    self.nodes.push(TomlNode(
+        kind: kind,
+        shape: shape,
+        value: value,
+        keys: List[str](),
+        kids: List[int](),
+        index: Map[str, int](),
+    ))
+    self.nodes.len() - 1
+
+## Adds node `child` to the table `t` as `key`.
+fn TomlParser.member(mut self, t int, key str, child int)
+    self.nodes[t].keys.push(key)
+    self.nodes[t].kids.push(child)
+    self.nodes[t].index[key] = child
+
+## The `Json` value of node `i`.
+fn TomlParser.to_json(self, i int) Json
+    shape := self.nodes[i].shape
+    if shape == 0
+        return self.nodes[i].value
+    count := self.nodes[i].kids.len()
+    if shape == 2
+        mut items := List[Json]()
+        for k in 0..count
+            items.push(self.to_json(self.nodes[i].kids[k]))
+        return Json.Arr(items)
+    mut members := List[JsonMember]()
+    for k in 0..count
+        members.push(JsonMember(self.nodes[i].keys[k], self.to_json(self.nodes[i].kids[k])))
+    Json.Obj(members)
+
 fn TomlParser.document(mut self) !Json
-    mut root := Json.Obj([])
+    root := self.node(0, 1, Json.Null)
     mut cur := List[str]()
     while true
         self.skip_all()?
@@ -116,7 +169,7 @@ fn TomlParser.document(mut self) !Json
                     return self.fail("expected ']]'")
                 self.pos += 1
             mode := if double then 2 else 1
-            root = self.put(root, cur, 0, "", cur.len(), Json.Null, mode)?
+            self.put(root, cur, cur.len(), Json.Null, mode)?
             self.end_of_line()?
         else
             key := self.key_path()?
@@ -125,9 +178,9 @@ fn TomlParser.document(mut self) !Json
                 return self.fail("expected '=' after key")
             self.pos += 1
             v := self.value()?
-            root = self.put(root, self.joined(cur, key), 0, "", cur.len(), v, 0)?
+            self.put(root, self.joined(cur, key), cur.len(), v, 0)?
             self.end_of_line()?
-    root
+    self.to_json(root)
 
 fn TomlParser.joined(self, a List[str], b List[str]) List[str]
     mut out := List[str]()
@@ -138,81 +191,59 @@ fn TomlParser.joined(self, a List[str], b List[str]) List[str]
     out
 
 ## Sets (mode 0), creates a table (mode 1) or appends a table to an array of
-## tables (mode 2) at `path[at..]` below `node`, whose own path is `prefix`.
-## `base` is where the key of a `key = value` line starts in `path`; the part
-## before it is the current table header. A path through an array of tables
-## goes into the array's last table (std.toml.5). A table is defined once
-## (std.toml.13).
-fn TomlParser.put(
-    mut self,
-    node Json,
-    path List[str],
-    at int,
-    prefix str,
-    base int,
-    val Json,
-    mode int,
-) !Json
-    match node
-        Json.Arr(items) =>
-            if items.len() == 0
-                return self.fail("key path runs through an empty array")
-            if (self.kinds.get(prefix) else 0) != 4
-                return self.fail("key path runs through an array that is not an array of tables")
-            last := items.len() - 1
-            mut copy := items
-            sub := self.put(copy[last], path, at, "{prefix}#{last};", base, val, mode)?
-            copy[last] = sub
-            Json.Arr(copy)
-        Json.Obj(members) =>
-            key := path[at]
-            child := "{prefix}{key.len()}:{key}"
-            kind := self.kinds.get(child) else 0
-            mut idx := -1
-            for i in 0..members.len()
-                if members[i].key == key
-                    idx = i
-            mut ms := members
-            if kind == 3
-                return self.fail("'{key}' is an inline table or a fixed array and cannot be extended")
-            if at < path.len() - 1
-                if idx >= 0
-                    if mode == 0 and at >= base and kind != 2
-                        return self.fail("'{key}' is already defined as a table")
-                    sub := self.put(ms[idx].value, path, at + 1, child, base, val, mode)?
-                    ms[idx] = JsonMember(key, sub)
-                else
-                    self.kinds[child] = if mode == 0 and at >= base then 2 else 5
-                    sub := self.put(Json.Obj([]), path, at + 1, child, base, val, mode)?
-                    ms.push(JsonMember(key, sub))
-            elif mode == 0
-                if idx >= 0
-                    return self.fail("duplicate key '{key}'")
-                ms.push(JsonMember(key, val))
-                sealed := match val
-                    Json.Obj(_) | Json.Arr(_) => true
-                    Json.Null | Json.Bool(_) | Json.Num(_) | Json.Str(_) => false
-                if sealed
-                    self.kinds[child] = 3
-            elif mode == 1
-                if idx >= 0
-                    if kind != 5
-                        return self.fail("table '{key}' is already defined")
-                else
-                    ms.push(JsonMember(key, Json.Obj([])))
-                self.kinds[child] = 1
-            elif idx < 0
-                ms.push(JsonMember(key, Json.Arr([Json.Obj([])])))
-                self.kinds[child] = 4
+## tables (mode 2) at `path` below the table node `root`. `base` is where the
+## key of a `key = value` line starts in `path`; the part before it is the
+## current table header. A path through an array of tables goes into the
+## array's last table (std.toml.5). A table is defined once (std.toml.13).
+fn TomlParser.put(mut self, root int, path List[str], base int, val Json, mode int) !
+    mut t := root
+    last := path.len() - 1
+    for at in 0..path.len()
+        key := path[at]
+        child := self.nodes[t].index.get(key) else -1
+        kind := if child >= 0 then self.nodes[child].kind else 0
+        if kind == 3
+            return self.fail("'{key}' is an inline table or a fixed array and cannot be extended")
+        if at < last
+            if child >= 0
+                if mode == 0 and at >= base and kind != 2
+                    return self.fail("'{key}' is already defined as a table")
+                shape := self.nodes[child].shape
+                if shape == 0
+                    return self.fail("key path runs through a value that is not a table")
+                t = child
+                if shape == 2
+                    t = self.nodes[child].kids[self.nodes[child].kids.len() - 1]
             else
-                if kind != 4
-                    return self.fail("'{key}' is already defined and is not an array of tables")
-                arr := ms[idx].value.as_arr() else return self.fail("'{key}' is already defined and is not an array of tables")
-                mut a := arr
-                a.push(Json.Obj([]))
-                ms[idx] = JsonMember(key, Json.Arr(a))
-            Json.Obj(ms)
-        Json.Null | Json.Bool(_) | Json.Num(_) | Json.Str(_) => return self.fail("key path runs through a value that is not a table")
+                made := self.node(if mode == 0 and at >= base then 2 else 5, 1, Json.Null)
+                self.member(t, key, made)
+                t = made
+        elif mode == 0
+            if child >= 0
+                return self.fail("duplicate key '{key}'")
+            sealed := match val
+                Json.Obj(_) | Json.Arr(_) => true
+                Json.Null | Json.Bool(_) | Json.Num(_) | Json.Str(_) => false
+            made := self.node(if sealed then 3 else 0, 0, val)
+            self.member(t, key, made)
+        elif mode == 1
+            if child >= 0
+                if kind != 5
+                    return self.fail("table '{key}' is already defined")
+                self.nodes[child].kind = 1
+            else
+                made := self.node(1, 1, Json.Null)
+                self.member(t, key, made)
+        elif child < 0
+            list := self.node(4, 2, Json.Null)
+            self.member(t, key, list)
+            made := self.node(0, 1, Json.Null)
+            self.nodes[list].kids.push(made)
+        else
+            if kind != 4
+                return self.fail("'{key}' is already defined and is not an array of tables")
+            made := self.node(0, 1, Json.Null)
+            self.nodes[child].kids.push(made)
 
 ## A key: bare, "quoted" or 'literal', with dots between parts (std.toml.4).
 fn TomlParser.key_path(mut self) !List[str]
@@ -233,6 +264,8 @@ fn TomlParser.key_path(mut self) !List[str]
             parts.push(self.chars[start..self.pos].join(""))
         self.skip_blank()
         if self.peek() == '.'
+            if parts.len() >= MAX_DEPTH
+                return self.fail("a key has more than 512 parts")
             self.pos += 1
         else
             break
@@ -250,9 +283,18 @@ fn TomlParser.value(mut self) !Json
             if self.peek_at(1) == '\'' and self.peek_at(2) == '\''
                 return Json.Str(self.multi_literal()?)
             Json.Str(self.literal_string()?)
-        '[' => self.array()
-        '{' => self.inline_table()
+        '[' => self.nested(true)
+        '{' => self.nested(false)
         _ => self.scalar()
+
+## An array or an inline table, one level deeper (std.toml.13).
+fn TomlParser.nested(mut self, is_array bool) !Json
+    if self.depth >= MAX_DEPTH
+        return self.fail("arrays and inline tables nest more than 512 deep")
+    self.depth += 1
+    v := if is_array then self.array()? else self.inline_table()?
+    self.depth -= 1
+    v
 
 fn TomlParser.array(mut self) !Json
     self.pos += 1
@@ -276,13 +318,11 @@ fn TomlParser.array(mut self) !Json
 ## An inline table keeps its own record of defined keys: it is sealed once read.
 fn TomlParser.inline_table(mut self) !Json
     self.pos += 1
-    mut t := Json.Obj([])
+    t := self.node(0, 1, Json.Null)
     self.skip_blank()
     if self.peek() == '}'
         self.pos += 1
-        return t
-    saved := self.kinds
-    self.kinds = Map[str, int]()
+        return self.to_json(t)
     while true
         key := self.key_path()?
         self.skip_blank()
@@ -290,7 +330,7 @@ fn TomlParser.inline_table(mut self) !Json
             return self.fail("expected '=' after key")
         self.pos += 1
         v := self.value()?
-        t = self.put(t, key, 0, "", 0, v, 0)?
+        self.put(t, key, 0, v, 0)?
         self.skip_blank()
         if self.peek() == ','
             self.pos += 1
@@ -302,8 +342,7 @@ fn TomlParser.inline_table(mut self) !Json
             break
         else
             return self.fail("expected ',' or '}' in inline table")
-    self.kinds = saved
-    t
+    self.to_json(t)
 
 ## A bare word: boolean, number or date-time.
 fn TomlParser.scalar(mut self) !Json
@@ -328,7 +367,8 @@ fn TomlParser.scalar(mut self) !Json
     if body == "inf"
         return Json.Num(if w[0] == '-' then -1.0 / 0.0 else 1.0 / 0.0)
     if body == "nan"
-        return Json.Num(0.0 / 0.0)
+        # Not `0.0 / 0.0`: its sign bit differs between x86-64 and ARM64.
+        return Json.Num(b"\x7f\xf8\x00\x00\x00\x00\x00\x00".f64_be(0))
     shape := number_kind(w)
     if shape == 0
         return self.fail("invalid value '{word}'")

@@ -1,0 +1,60 @@
+## What a renderer is handed for shafts of light and halos (std.gfx3d.59, .62).
+
+use std.gfx3d
+use std.gfx3d.spirv
+
+fn close(a float, b float) bool
+    (a - b).abs() < 1.0e-6
+
+fn main()
+    eye := gfx3d.v3(0.0, 3.0, 8.0)
+    cam := gfx3d.camera(eye, gfx3d.v3(0.0, 0.0, 0.0), 60.0, 2.0)
+    mut scene := gfx3d.scene(cam, [], 0x000000)
+    print("none {scene.shaft_pass(640, 322) == none} {scene.halo_pass(640, 322) == none}")
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(0.0, -1.0, 0.0),
+        ambient: 0.1,
+        diffuse: 0.5,
+        shadows: true,
+        shafts: 0.8,
+        sun_color: 0xff8000,
+    )
+    air := scene.shaft_pass(640, 322) else List[float]()
+    print("shafts {air.len()} at {air[18]} by {air[19]}, small {air[20]} by {air[21]}")
+    # 0.8 of half the sun, by its color.
+    print("color {close(air[22], 0.4)} {close(air[23], 0.4 * 128.0 / 255.0)} {close(air[24], 0.0)}")
+    print("eye {close(air[25], eye.x)} {close(air[26], eye.y)} {close(air[27], eye.z)}")
+    print("near the texel's own distance counts more {gfx3d.shaft_fit(10.0, 10.0) > gfx3d.shaft_fit(10.0, 12.0)}")
+    print("at its own distance {close(gfx3d.shaft_fit(10.0, 10.0), 5.0)}")
+
+    mut lamp := gfx3d.PointLight(
+        at: gfx3d.v3(0.0, 1.0, 0.0),
+        color: 0xffffff,
+        strength: 2.0,
+        reach: 5.0,
+    )
+    lamp.halo = 0.0009
+    print("too faint {lamp.haloed()}")
+    lamp.halo = 0.5
+    print("shows {lamp.haloed()}")
+    scene.light.points = [lamp]
+    around := scene.halo_pass(640, 322) else List[float]()
+    print("halos {around.len()} color {around[22]} {around[23]} {around[24]}")
+    # Four pixels of 322 across a view 60 degrees high, halved, one unit away.
+    wide := 4.0 / 322.0 * (30.0 * 3.14159265358979 / 180.0).tan()
+    print("spread {(around[29] / wide - 1.0).abs() < 0.01}")
+
+    words := [
+        spirv.shaft_fragment_words(),
+        spirv.halo_fragment_words(),
+        spirv.shaft_add_fragment_words(),
+        spirv.halo_add_fragment_words(),
+    ]
+    # The SPIR-V magic number, and four different shaders.
+    print(words.all(|w| w[0] == 0x07230203))
+    mut same := 0
+    for i in 0..4
+        for j in i + 1..4
+            if words[i] == words[j]
+                same += 1
+    print(same)

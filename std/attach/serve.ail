@@ -6,11 +6,10 @@
 
 use std.app
 use std.attach
+use std.crypto
 use std.env
 use std.fs
 use std.net
-use std.proc
-use std.random
 use std.screen
 use std.screen.view
 
@@ -25,44 +24,10 @@ pub struct Hub
 pub fn Hub.new() Hub
     Hub(lock: Mutex(0), replies: Channel[str](1), stop: Mutex(false))
 
-## A token an agent must present: 24 bytes from the system's random source,
-## else from the generator (attach.wire.2).
+## A token an agent must present: 24 bytes from the system's random source
+## (attach.wire.2).
 pub fn make_token() str
-    got := system_token()
-    if got.chars().len() == 48
-        return got
-    fallback_token()
-
-## 48 hex digits from the operating system, or "": `/dev/urandom` through `sh`, and on Windows
-## .NET's random number generator through PowerShell.
-fn system_token() str
-    if (env.get("OS") else "") == "Windows_NT"
-        script := "$b = New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); -join ($b | ForEach-Object \{ $_.ToString('x2') })"
-        out := proc.run("powershell", ["-NoProfile", "-Command", script], none, none) else err
-            return ""
-        if out.ok()
-            return out.text().trim()
-        return ""
-    out := proc.run(
-        "sh",
-        ["-c", "head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n'"],
-        none,
-        none,
-    ) else err
-        return ""
-    if out.ok()
-        return out.text().trim()
-    ""
-
-fn fallback_token() str
-    mut s := ""
-    for k in 0..6
-        h := random.int(0, 4294967295).to_hex()
-        mut pad := ""
-        for i in 0..8 - h.chars().len()
-            pad = "{pad}0"
-        s = "{s}{pad}{h}"
-    s
+    crypto.random_bytes(24).hex()
 
 ## The app `inner` with the attach protocol answered between its events
 ## (attach.wire.6). Its window size is `w` by `h` for the screen model.
@@ -268,6 +233,39 @@ pub fn token_path(port str) str
     dir := env.get("TMPDIR") else (env.get("TEMP") else "/tmp")
     "{dir}/ail-attach-{port}.json"
 
+## Removes `path`; a failure leaves only an empty file or directory behind.
+fn discard(path str)
+    fs.remove(path) else return
+
+## Writes `text` to `path` for its owner only (attach.wire.1). The file is made
+## and restricted inside a new owner-only directory, then renamed over `path`,
+## so no other user of a shared `/tmp` ever holds it open, and a file or link
+## already there is replaced, not written through.
+fn publish(path str, text str) ! app.AppError
+    dir := fs.make_temp_dir("ail-attach-") else err
+        return app.AppError(kind: app.AppKind.Attach, message: "can't write {path}: {err}")
+    tmp := "{dir}/token"
+    failed := stage(tmp, path, text)
+    if failed != none
+        discard(tmp)
+    discard(dir)
+    if e := failed
+        return app.AppError(kind: app.AppKind.Attach, message: e)
+
+## The steps of `publish` in the private directory: the failure, if any.
+fn stage(tmp str, path str, text str) str?
+    fs.write_text(tmp, "") else err
+        return "can't write {path}: {err}"
+    # The owner-only mode is a Unix one; on Windows the file is the user's by its folder (ADR 1045).
+    if (env.get("OS") else "") != "Windows_NT"
+        fs.set_mode(tmp, 384) else err
+            return "can't restrict {path}: {err}"
+    fs.write_text(tmp, text) else err
+        return "can't write {path}: {err}"
+    fs.rename(tmp, path) else err
+        return "can't write {path}: {err}"
+    none
+
 ## A listener on 127.0.0.1 whose address and token are published (attach.wire.1).
 pub struct Served
     pub l net.Listener
@@ -285,18 +283,9 @@ pub fn open() Served ! app.AppError
     port := addr.split(":").last() else addr
     path := token_path(port)
     token := make_token()
-    # Create the file empty, restrict it, then put the token in it.
-    fs.write_text(path, "") else err
+    publish(path, "\{\"addr\":\"{addr}\",\"token\":\"{token}\"}\n") else err
         l.close()
-        return app.AppError(kind: app.AppKind.Attach, message: "can't write {path}: {err}")
-    # The owner-only mode is a Unix one; on Windows the file is the user's by its folder (ADR 1045).
-    if (env.get("OS") else "") != "Windows_NT"
-        chmod := proc.run("chmod", ["600", path], none, none) else err
-            l.close()
-            return app.AppError(kind: app.AppKind.Attach, message: "can't restrict {path}: {err}")
-    fs.write_text(path, "\{\"addr\":\"{addr}\",\"token\":\"{token}\"}\n") else err
-        l.close()
-        return app.AppError(kind: app.AppKind.Attach, message: "can't write {path}: {err}")
+        return err
     Served(l: l, addr: addr, token: token, path: path)
 
 ## The window of `w` until it closes: the failure of `app.run_with`, if any.

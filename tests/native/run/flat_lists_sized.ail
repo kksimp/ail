@@ -1,0 +1,127 @@
+# Lists of structs whose fields are sized numbers and `f32` keep their
+# elements in place like those of `int` and `float` fields (native.flat.1):
+# every value is checked against plain lists kept beside it, and each copy
+# against the value it was taken from (own.val.1, type.coll.4).
+
+use std.gc
+
+struct Vert
+    x f32
+    y f32
+    z f32
+
+struct Pixel
+    r u8
+    g u8
+    b u8
+    a u8
+
+struct Mixed
+    id u32
+    step i16
+    low i8
+    wide u64
+    w f32
+    n int
+    on bool
+    c char
+
+fn vert(i int) Vert
+    Vert(x: i.to_float().to_f32(), y: 0.5.to_f32(), z: (i * 2).to_float().to_f32())
+
+fn mixed(i int) Mixed
+    Mixed(
+        id: (i * 1000003).to_u32(),
+        step: (i * 37 - 20000).to_i16(),
+        low: (i % 200 - 100).to_i8(),
+        wide: (i * 4000000007).to_u64(),
+        w: i.to_float().to_f32() * 0.25.to_f32(),
+        n: 0 - i,
+        on: i % 3 == 0,
+        c: 'a',
+    )
+
+fn stretch(mut vs List[Vert], k f32)
+    for mut v in vs
+        v.x = v.x * k
+        v.z = v.z + v.y
+
+fn total(vs List[Vert]) float
+    mut t := 0.0
+    for v in vs
+        t += v.x.to_float() + v.y.to_float() + v.z.to_float()
+    t
+
+fn bright(ps List[Pixel]) int
+    mut t := 0
+    for p in ps
+        t += p.r.to_int() + p.g.to_int() + p.b.to_int() + p.a.to_int()
+    t
+
+fn main()
+    mut vs := List[Vert]()
+    mut xs := List[float]()
+    for i in 0..50
+        vs.push(vert(i))
+        xs.push(i.to_float())
+    stretch(mut vs, 1.5.to_f32())
+    mut same := true
+    for i in 0..50
+        if vs[i].x.to_float() != xs[i] * 1.5 or vs[i].z.to_float() != xs[i] * 2.0 + 0.5
+            same = false
+    print("verts {same} {total(vs)} {vs.len()}")
+
+    # A copy is its own value (own.val.1).
+    mut copy := vs
+    copy[3].y = 9.0.to_f32()
+    vs[4].y = 7.0.to_f32()
+    print("copy {copy[3].y} {vs[3].y} {copy[4].y} {vs[4].y}")
+    one := vs[5]
+    vs[5].x = 0.0.to_f32()
+    print("element {one.x} {vs[5].x}")
+
+    # Every width keeps its own range and sign.
+    mut ms := List[Mixed]()
+    for i in 0..400
+        ms.push(mixed(i))
+    ms[7].step = -32768
+    ms[7].low = 127
+    ms[8].id = 4294967295
+    ms[9].wide = 9223372036854775807.to_u64() * 2.to_u64()
+    mut ok := true
+    for i in 0..400
+        want := mixed(i)
+        m := ms[i]
+        if i != 7 and (m.step != want.step or m.low != want.low)
+            ok = false
+        if i != 8 and m.id != want.id
+            ok = false
+        if i != 9 and m.wide != want.wide
+            ok = false
+        if m.w != want.w or m.n != want.n or m.on != want.on or m.c != want.c
+            ok = false
+    print("mixed {ok} {ms[7].step} {ms[7].low} {ms[8].id} {ms[9].wide} {ms[399].step} {ms[150].low}")
+
+    # filter, find, extend, concat and a literal.
+    odd := ms.filter(|m| m.n % 2 != 0)
+    hit := ms.find(|m| m.id == 4294967295) else mixed(0)
+    mut more := [mixed(1), mixed(2)]
+    more.extend(odd)
+    both := more.concat(ms)
+    print("built {odd.len()} {hit.n} {more.len()} {both.len()} {both[1].id} {both[601].n}")
+
+    # Pixels: a long list, changed in place, makes no object per element.
+    mut ps := List[Pixel]()
+    for i in 0..1000
+        ps.push(Pixel(r: (i % 256).to_u8(), g: 255, b: 0, a: 128))
+    before := gc.stats()["collections"]
+    mut sum := 0
+    for round in 0..250
+        for mut p in ps
+            p.b = p.b + 1
+        ps[round].g = 0
+        sum += bright(ps)
+        # Storing a new element writes its four fields; an object each would be collected.
+        for i in 500..1000
+            ps[i] = Pixel(r: (round % 256).to_u8(), g: 255, b: ps[i].b, a: 128)
+    print("pixels {sum} {ps[249].g} {ps[250].g} {ps[0].b} collections {gc.stats()["collections"] - before}")

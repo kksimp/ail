@@ -18,6 +18,17 @@ fn proxy_env(a str, b str) str
         return w
     ""
 
+## The proxy setting for `scheme` that the program was started with, as `proxy_find` reads the current one.
+fn proxy_own(scheme str) str
+    a := if scheme == "https" then "https_proxy" else "http_proxy"
+    v := os_env_in(os_envp(), a)
+    if os_ok() and load64(str_addr(v)) > 0
+        return v
+    w := os_env_in(os_envp(), a.to_upper())
+    if os_ok() and load64(str_addr(w)) > 0
+        return w
+    ""
+
 ## Whether `host:port` must be reached directly: a loopback name, or an entry
 ## of `NO_PROXY` (`*`, or a host or domain, with an optional `:port`; a
 ## leading dot is optional).
@@ -80,6 +91,10 @@ fn proxy_find(scheme str, host str, port int, url str, at str) int
     mut authz := ""
     if at_sign := auth.rfind("@")
         authz = "Basic {bytes_base64(str_sub(str_addr(auth), 0, at_sign))}"
+    # eff.allow.4: a proxy the program named itself (`env.set`) is a host it connects to, so a `net` scope must
+    # cover it. The proxy the program was started with stands in for the host, as before (eff.allow.9).
+    if pol_on() and proxy_own(scheme) != v
+        pol_net(str_at(load64(u + 8)), load64(u + 16), "net.request through the proxy it set")
     p := obj_new(24, 4)
     store64(p, load64(u + 8))
     store64(p + 8, load64(u + 16))
@@ -107,7 +122,7 @@ fn proxy_tunnel(h int, host str, port int, px int, url str, at str) bool
     if failed()
         net_close(h)
         return false
-    line := net_read_line(h, at)
+    line := net_read_line_max(h, HTTP_MAX_HEAD, at)
     if failed()
         net_close(h)
         return false
@@ -118,7 +133,7 @@ fn proxy_tunnel(h int, host str, port int, px int, url str, at str) bool
     status := http_status(line)
     # The rest of the answer's headers, up to the blank line.
     while true
-        hl := net_read_line(h, at)
+        hl := net_read_line_max(h, HTTP_MAX_HEAD, at)
         if failed()
             net_close(h)
             return false

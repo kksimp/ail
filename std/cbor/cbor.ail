@@ -169,7 +169,8 @@ fn CborReader.string_bytes(mut self, major int, ai int) bytes ! CborError
         raw := self.data[self.pos..self.pos + n]
         self.pos += n
         return raw
-    mut acc := b""
+    # collected in a list: joining bytes chunk by chunk copies them all each time
+    mut acc := List[u8]()
     while true
         self.need(1)?
         ib := self.data.u8(self.pos)
@@ -179,8 +180,8 @@ fn CborReader.string_bytes(mut self, major int, ai int) bytes ! CborError
         if ib / 32 != major or ib % 32 == 31
             return self.fail(CborKind.Malformed, "bad chunk in an indefinite-length string")
         self.pos += 1
-        acc = acc.concat(self.string_bytes(major, ib % 32)?)
-    acc
+        acc.push_bytes(self.string_bytes(major, ib % 32)?)
+    bytes.from_list(acc)
 
 ## The text string at the cursor, which must be one (map keys).
 fn CborReader.key(mut self, depth int) str ! CborError
@@ -208,7 +209,10 @@ fn CborReader.value(mut self, depth int) Json ! CborError
     ai := ib % 32
     match major
         0 => Json.Num(self.arg_float(ai)?)
-        1 => Json.Num(-1.0 - self.arg_float(ai)?)
+        1 =>
+            # -1 - n, rounded once: `lo + 1` is exact, and so is the high part.
+            self.read_arg(ai)?
+            Json.Num(-(self.hi.to_float() * 4294967296.0) - (self.lo + 1).to_float())
         2 => Json.Str(self.string_bytes(2, ai)?.base64())
         3 =>
             raw := self.string_bytes(3, ai)?
@@ -290,7 +294,8 @@ fn half(h int) float
         if m == 0
             v = 1.0 / 0.0
         else
-            v = 0.0 / 0.0
+            # Not `0.0 / 0.0`: its sign bit differs between x86-64 and ARM64.
+            v = b"\x7f\xf8\x00\x00\x00\x00\x00\x00".f64_be(0)
     else
         v = (1024 + m).to_float() * two.pow((e - 25).to_float())
     if h >= 32768

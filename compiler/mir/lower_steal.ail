@@ -16,13 +16,27 @@
 use ast
 
 ## The names of the fields that a statement of `srcs` may take the value of: `x := s.f` with `s.f = none`
-## or `s.f = []` on the next line. `note_steal` takes from no other field.
+## or `s.f = []` on the next line, and the optional form of a store-back (lower_back.ail). `note_steal` takes from no other field.
 fn taken_fields(srcs List[Source]) Set[str]
     mut out := Set[str]()
     for src in srcs
         mut prev := ""
+        # `if found := s.f`, `mut other := found` on the next line, and later `s.f = other` (lower_back.ail).
+        mut bound := ""
+        mut back := ""
         for line in src.text.split("\n")
             t := line.trim()
+            if prev.starts_with("if ") and prev.contains(" := ") and t.starts_with("mut ")
+                found := prev.slice(3, prev.len()).split(" := ")
+                parts := t.slice(4, t.len()).split(" := ")
+                if found.len() == 2
+                    and parts.len() == 2
+                    and parts[1] == found[0]
+                    and found[1].contains(".")
+                    bound = found[1]
+                    back = "{found[1]} = {parts[0]}"
+            if back != "" and t == back
+                out.add(bound.split(".").last() else "")
             if prev.contains(":=") and (t.ends_with(" = none") or t.ends_with(" = []"))
                 target := t.split(" = ")[0]
                 f := target.split(".").last() else ""
@@ -73,6 +87,7 @@ fn steal_inert(e ast.Expr) bool
 ## path with an inert value, remember the binding's value position in `facts.steal`.
 fn Lower.note_steal(mut self, body List[ast.Stmt], at int)
     facts.steal = ""
+    self.note_back(body, at)
     if at + 1 >= body.len()
         return
     match body[at]
@@ -97,4 +112,11 @@ fn Lower.note_steal(mut self, body List[ast.Stmt], at int)
 ## Whether the binding of `e` takes its object over (see the top of the file).
 fn Lower.stolen(self, e ast.Expr) bool
     p := expr_pos(e)
-    facts.steal != "" and facts.steal == "{fname}|{p.line}:{p.col}"
+    at := "{fname}|{p.line}:{p.col}"
+    facts.steal != "" and facts.steal == at or facts.backs.contains(at)
+
+## Whether the binding of `e` takes over an object that is stored back (lower_back.ail): a list's words
+## kept in its owner may be taken too, since the store-back writes them where they are.
+fn Lower.taken_back(self, e ast.Expr) bool
+    p := expr_pos(e)
+    facts.backs.contains("{fname}|{p.line}:{p.col}")

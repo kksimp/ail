@@ -174,7 +174,7 @@ Details moved out of the numbered rules above, so `ail explain` stays short.
 
 #### More on std.markdown.1
 
-CRLF and a lone CR read as LF, and tabs in the leading whitespace of a line stand for spaces up to the next multiple of 4. The module is pure (`eff.infer.1`): it has no effects and needs no capability.
+CRLF and a lone CR read as LF, a NUL character reads as U+FFFD, and a tab in the leading white space of a line or after a marker counts as the spaces up to the next column that is a multiple of 4; the text of a code block keeps its tabs. Only spaces and tabs are white space here: a no-break space is text. The module is pure (`eff.infer.1`): it has no effects and needs no capability.
 
 #### More on std.markdown.10
 
@@ -182,7 +182,12 @@ In `href` and `src`, every character outside letters, digits and ``-._~:/?#@!$&'
 
 #### More on std.markdown.11
 
-The work is bounded by the input: a long run of `*`, `[` or `>` is read in time quadratic in its length at worst.
+Emphasis and strikethrough also nest at most 32 deep; further delimiters are text. So that no text takes time or memory out of proportion to its length:
+
+- a `[` whose brackets nest more than 32 deep is text;
+- the parentheses of a link destination nest at most 32 deep, and a title written in parentheses holds no unescaped `(`;
+- a reference label is at most 999 characters;
+- reference links copy at most as many characters of destinations and titles as the text has, or 100 000 if that is more; later references are text.
 
 #### More on std.markdown.14
 
@@ -190,7 +195,7 @@ The work is bounded by the input: a long run of `*`, `[` or `>` is read in time 
 
 #### More on std.markdown.15
 
-The interaction of blank lines, lazy lines and nested containers is read by the simple rules of `std.markdown.5`, so a few exotic inputs differ from the CommonMark reference; a difference is a bug to report with its input.
+For every other input the blocks are those of the CommonMark reference; a difference is a bug to report with its input.
 
 #### More on std.markdown.2
 
@@ -202,7 +207,7 @@ A fenced code block opens with three or more backticks or tildes and closes with
 
 #### More on std.markdown.5
 
-A list item starts with `-`, `+` or `*`, or with up to nine digits and `.` or `)`; its content is the lines indented to the text after the marker, and a line without that indent continues a paragraph. Changing the bullet character or the number delimiter starts a new list. A list is loose when a blank line separates two items or two blocks inside an item, and then each item's paragraphs are wrapped in `<p>`; otherwise it is tight. An ordered list keeps its first number as `start`. A number other than 1 cannot interrupt a paragraph.
+A list item starts with `-`, `+` or `*`, or with up to nine digits and `.` or `)`; its content is the lines indented to the text after the marker, and a line without that indent, or without a quote's `>`, goes on only with a paragraph that is still open in the innermost block: after a heading, a code block or a table it is outside. Changing the bullet character or the number delimiter starts a new list. A list is loose when a blank line separates two items or two blocks inside an item, and then each item's paragraphs are wrapped in `<p>`; otherwise it is tight. An ordered list keeps its first number as `start`. A number other than 1 cannot interrupt a paragraph.
 
 #### More on std.markdown.6
 
@@ -214,7 +219,7 @@ A link is `[text](dest "title")`, an image `![alt](src "title")`; the destinatio
 
 #### More on std.markdown.8
 
-A cell is inline text, `\|` is a pipe in a cell, a short row is padded with empty cells and a long one is cut. The delimiter row sets each column's alignment, written `align="left"`, `"center"` or `"right"`. A header and delimiter row that disagree in count are a paragraph.
+A cell is inline text, `\|` is a pipe in a cell, a short row is padded with empty cells and a long one is cut. The delimiter row sets each column's alignment, written `align="left"`, `"center"` or `"right"`. A header and delimiter row that disagree in count are a paragraph. One document has at most 65 536 missing cells filled in; after that a short row stays short, so a wide header over many short rows cannot make output as large as their product.
 
 #### More on std.markdown.9
 

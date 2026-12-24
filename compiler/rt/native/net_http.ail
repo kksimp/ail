@@ -75,6 +75,11 @@ fn http_parse(url str, at str) int
     if i + 2 >= n
         return net_fail(url, "bad_url", "a URL starts with `http://` or `https://`", at)
     scheme := http_lower(p + 16, i)
+    # std.net.29: a control character would end the request line or a header.
+    for k0 in 0..n
+        c0 := load8(p + 16 + k0)
+        if c0 < 32 or c0 == 127
+            return net_fail(url, "bad_url", "the URL has a control character", at)
     if scheme != "http" and scheme != "https"
         return net_fail(
             url,
@@ -93,7 +98,12 @@ fn http_parse(url str, at str) int
     sb_reset()
     if e >= n or load8(p + 16 + e) != 47
         sb_byte(47)
-    sb_bytes(p + 16 + e, fend - e)
+    for t0 in e..fend
+        # A space, as in a redirect's `Location`, would split the request line.
+        if load8(p + 16 + t0) == 32
+            sb_text("%20")
+        else
+            sb_byte(load8(p + 16 + t0))
     target := sb_str()
     # The authority: after the last `@`.
     mut a := start
@@ -103,6 +113,8 @@ fn http_parse(url str, at str) int
             a = k + 1
         k += 1
     auth := str_sub(p, a, e)
+    if net_has(auth, " ")
+        return net_fail(url, "bad_url", "the URL has a space in its host", at)
     ap := str_addr(auth)
     an := load64(ap)
     mut host := auth
@@ -147,42 +159,85 @@ fn http_parse(url str, at str) int
     store64(u + 32, str_addr(auth))
     u
 
-## A redirect's `Location` made absolute against the URL that gave it.
+## A redirect's `Location` made absolute against the URL that gave it (std.net.4), by RFC 3986
+## section 5.2.
 fn http_resolve(base str, location str) str
-    if net_has(location, "://")
+    lp := str_addr(location)
+    ln := load64(lp)
+    if http_scheme_end(lp, ln) > 0
         return location
     bp := str_addr(base)
-    bn := load64(bp)
-    mut i := 0
-    while i + 2 < bn
-        and not (load8(bp + 16 + i) == 58 and load8(bp + 17 + i) == 47 and load8(bp + 18 + i) == 47)
-        i += 1
-    start := if i + 2 < bn then i + 3 else 0
-    mut e := start
-    while e < bn
-        and load8(bp + 16 + e) != 47
-        and load8(bp + 16 + e) != 63
-        and load8(bp + 16 + e) != 35
-        e += 1
+    bn := http_part_end(bp, 0, load64(bp), 35)
+    colon := http_index(bp, 0, bn, 58)
+    if ln >= 2 and load8(lp + 16) == 47 and load8(lp + 17) == 47
+        return str_cat(str_sub(bp, 0, colon + 1), location)
+    e := http_part_end(bp, colon + 3, bn, 47)
+    path_end := http_part_end(bp, e, bn, 63)
+    if ln == 0 or load8(lp + 16) == 35
+        return str_sub(bp, 0, bn)
+    if load8(lp + 16) == 63
+        return str_cat(str_sub(bp, 0, path_end), location)
     head := str_sub(bp, 0, e)
-    if load8(str_addr(location) + 16) == 47
-        return str_cat(head, location)
+    stop := http_part_end(lp, 0, ln, 63)
+    tail := str_sub(lp, stop, ln)
+    if load8(lp + 16) == 47
+        return str_cat(str_cat(head, http_remove_dots(str_sub(lp, 0, stop))), tail)
     # Relative to the directory of the base path.
-    mut pend := bn
-    mut q := e
-    while q < bn
-        if load8(bp + 16 + q) == 63 or load8(bp + 16 + q) == 35
-            pend = q
-            break
-        q += 1
     mut slash := -1
-    mut r := e
-    while r < pend
+    for r in e..path_end
         if load8(bp + 16 + r) == 47
             slash = r
-        r += 1
     dir := if slash < 0 then "/" else str_sub(bp, e, slash + 1)
-    str_cat(str_cat(head, dir), location)
+    str_cat(str_cat(head, http_remove_dots(str_cat(dir, str_sub(lp, 0, stop)))), tail)
+
+## Where the scheme of the URL at `p` ends (its `:`), or -1 when it is a relative reference.
+fn http_scheme_end(p int, n int) int
+    for i in 0..n
+        c := load8(p + 16 + i)
+        low := c | 32
+        letter := low >= 97 and low <= 122
+        if c == 58
+            return if i > 0 then i else -1
+        if not letter and (i == 0 or not (c >= 48 and c <= 57 or c == 43 or c == 45 or c == 46))
+            return -1
+    -1
+
+## The first place from `i` on that holds `stop`, a `?` before a `/` that is asked for, or a `#`; `n`
+## when there is none.
+fn http_part_end(p int, i int, n int, stop int) int
+    mut k := i
+    while k < n
+        c := load8(p + 16 + k)
+        if c == stop or c == 35 or (stop == 47 and c == 63)
+            return k
+        k += 1
+    n
+
+## The path without its `.` and `..` segments (RFC 3986 section 5.2.4).
+fn http_remove_dots(path str) str
+    p := str_addr(path)
+    n := load64(p)
+    mut out := ""
+    mut i := 0
+    while i < n
+        mut k := i + 1
+        while k < n and load8(p + 16 + k) != 47
+            k += 1
+        dots := k - i - 1
+        one := dots == 1 and load8(p + 17 + i) == 46
+        two := dots == 2 and load8(p + 17 + i) == 46 and load8(p + 18 + i) == 46
+        if two
+            o := str_addr(out)
+            mut cut := load64(o) - 1
+            while cut > 0 and load8(o + 16 + cut) != 47
+                cut -= 1
+            out = str_sub(o, 0, if cut < 0 then 0 else cut)
+        if not one and not two
+            out = str_cat(out, str_sub(p, i, k))
+        elif k == n
+            out = str_cat(out, "/")
+        i = k
+    out
 
 ## Whether `s` contains `sub`.
 fn net_has(s str, sub str) bool
@@ -1057,7 +1112,7 @@ fn http_exchange_on(
     mut seen := false
     mut http11 := false
     while true
-        line := net_read_line(h, at)
+        line := net_read_line_max(h, HTTP_MAX_HEAD, at)
         if failed()
             net_close(h)
             # A pooled connection the server closed (reset on the write
@@ -1080,7 +1135,7 @@ fn http_exchange_on(
         # The headers.
         mut size := 0
         while true
-            hl := net_read_line(h, at)
+            hl := net_read_line_max(h, HTTP_MAX_HEAD, at)
             if failed()
                 net_close(h)
                 return 0
@@ -1141,7 +1196,7 @@ fn http_exchange_on(
         err = 0
     elif net_has(http_lower(str_addr(te) + 16, load64(str_addr(te))), "chunked")
         while true
-            sl := net_read_line(h, at)
+            sl := net_read_line_max(h, HTTP_MAX_HEAD, at)
             if failed()
                 net_close(h)
                 return 0
@@ -1153,6 +1208,9 @@ fn http_exchange_on(
             semi := http_index(sp, 0, se, 59)
             if semi >= 0
                 se = semi
+            # RFC 9112 7.1.1: space may stand after the size.
+            while se > 0 and (load8(sp + 16 + se - 1) == 32 or load8(sp + 16 + se - 1) == 9)
+                se -= 1
             szs := str_sub(sp, 0, se)
             sz := http_number(http_lower(str_addr(szs) + 16, load64(str_addr(szs))), true)
             if sz < 0
@@ -1161,7 +1219,7 @@ fn http_exchange_on(
             if sz == 0
                 # Trailers, then the blank line.
                 while true
-                    tl := net_read_line(h, at)
+                    tl := net_read_line_max(h, HTTP_MAX_HEAD, at)
                     if failed()
                         net_close(h)
                         return 0
@@ -1171,7 +1229,7 @@ fn http_exchange_on(
             err = http_take(o, b, sz)
             if err < 0
                 break
-            net_read_line(h, at)
+            net_read_line_max(h, HTTP_MAX_HEAD, at)
             if failed()
                 net_close(h)
                 return 0
@@ -1242,6 +1300,7 @@ fn http_decode(r int, url str, spec int, at str) int
         st = alloc(8 * 19, ZST_KIND_WORDS)
         out = cz_unzstd(raw, st, "")
     elif enc == "br"
+        st = br_refs(9)
         out = cz_unbrotli(raw, st, "")
     elif enc == "deflate"
         out = cz_unzlib(raw, st, "")
@@ -1280,6 +1339,8 @@ fn http_request(method str, url str, body str, ctype str, spec int, redirects in
         stubbed := stub_http(method, url)
         if stubbed != 0
             return stubbed
+    if net_has(ctype, "\r") or net_has(ctype, "\n") or net_has(ctype, "\0")
+        return net_fail(url, "bad_request", "the content type has a line break", at)
     follows := method == "GET" or method == "HEAD"
     next := alloc_raw(8, KIND_BYTES)
     mut cur := url

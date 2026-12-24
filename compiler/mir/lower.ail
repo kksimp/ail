@@ -526,7 +526,7 @@ fn lower_unoptimized(
         files: [src.path for src in srcs],
         file_lines: [src.text.lines() for src in srcs],
         notes: l.tk.notes,
-        late: no_late(),
+        late: l.leaf_late(),
     )
     FlatRound(boxed: l.flat.boxed, why: l.flat.why)
 
@@ -1167,6 +1167,8 @@ fn Lower.convert(mut self, v Val, want Ty, pos ast.Pos) int
         # A type outside the subset, already reported.
         self.fn_failed = true
     elif not self.fits_want(v.ty, want)
+        if id := self.tuple_as(v, want, pos)
+            return id
         # The runtime calls a function address it kept as an `int` (unwind.ail).
         self.problem(pos, "expected `{want.name()}`, found `{v.ty.name()}`")
     v.id
@@ -1346,7 +1348,9 @@ fn Lower.lower_stmt(mut self, s ast.Stmt)
             auto := not is_par
             # A loop the compiler chose may sit inside a loop run in order; there it
             # tests its work inline before it asks the pool (conc.par.14, lower_task.ail).
-            if is_par or self.auto_par.contains("{self.file_paths[self.file]}:{pos.line}:{pos.col}")
+            # `auto_par` names the program's positions; a runtime function's never match them.
+            if is_par
+                or not self.is_rt and self.auto_par.contains("{self.file_paths[self.file]}:{pos.line}:{pos.col}")
                 if mutable
                     self.problem(pos, "`for mut` isn't in the native subset yet")
                     return
@@ -1391,7 +1395,7 @@ fn Lower.lower_stmt(mut self, s ast.Stmt)
 fn Lower.copy_if_place(mut self, e ast.Expr, v Val) int
     if is_uniq(v.ty)
         return uniq_move(e, v)
-    if self.stolen(e) and not self.in_place_header(v.id)
+    if self.stolen(e) and (self.taken_back(e) or not self.in_place_header(v.id))
         return v.id
     if self.of_fresh_call(e, v.ty)
         return v.id
@@ -1646,7 +1650,7 @@ fn Lower.lower_for(
             elem = e
             list = l.id
             copied = l.id != l0.id
-            shared := (mutates(body, iter) or self.header_shared(l.id, body))
+            shared := (changes_places(body, iter) or self.header_shared(l.id, body))
                 and not self.reads_apart(iter, body)
             if shared and l.id == l0.id and not mutable and not self.fixed_place(iter)
                 list = self.loop_list(iter, l, e, body)
@@ -2148,6 +2152,7 @@ fn Lower.lower_call(mut self, callee ast.Expr, args List[ast.Arg], pos ast.Pos) 
             if self.self_ty != "" and not self.sigs.contains("{self.self_ty}.{name}")
                 instance_method("{self.self_ty}.{name}")
             if self.self_ty != "" and self.owner_has("{self.self_ty}.{name}")
+                set_self_receiver("{self.self_ty}.{name}")
                 return struct_call(
                     "{self.self_ty}.{name}",
                     Val(id: self_value(), ty: owner_ty(self.self_ty)),
@@ -2181,6 +2186,7 @@ fn Lower.lower_call(mut self, callee ast.Expr, args List[ast.Arg], pos ast.Pos) 
                 if t := cell_ty(sig.params[i])
                     vs.push(cell_arg(a, t, mut cells)?)
                     continue
+                note_lent_lit(self.fn_decl.get(key), args, i)
                 v := self.lower_value(a.value, sig.params[i])?
                 retype_arg(a.value, v, sig.params[i])
                 uniq_arg(a)
@@ -2300,7 +2306,7 @@ fn out_fn(t Ty) str
         _ => ""
 
 fn Lower.out(mut self, v Val, pos ast.Pos) Val?
-    if v.ty == Ty.List(Ty.Sized("u64"))
+    if u64_list(v.ty)
         return out_text(v, pos)
     if v.ty.opt_inner() != none
         return out_opt(v, pos)
@@ -2540,7 +2546,7 @@ fn Lower.module_name(self, e ast.Expr) str?
 ## Whether `e` names module `m` (not a local or a field of that name).
 fn Lower.is_module(self, e ast.Expr, m str) bool
     match e
-        Name(n, _) => (n == m or std_alias(n) == m) and self.lookup(n) == none and self_slot(n) < 0
+        Name(n, _) => (n == m or std_alias(n) == m) and not self.is_value(n)
         _ => false
 
 ## An empty list typed by its first `push` (type.coll.6): the variable takes

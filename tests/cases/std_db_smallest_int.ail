@@ -1,0 +1,29 @@
+## The smallest INTEGER as a literal, -9223372036854775808, as in SQLite; without its `-`, or one lower, it is
+## too big for an INTEGER (std.db.4, std.db.10). The values are what SQLite gives.
+use std.db
+
+fn main() !
+    mut d := db.memory()
+    d.exec("CREATE TABLE t (a INTEGER)", [])?
+    d.exec(
+        "INSERT INTO t VALUES (-9223372036854775808), (- 9223372036854775808), (9223372036854775807), (0)",
+        [],
+    )?
+    rows := d.query("SELECT a FROM t WHERE a = -9223372036854775808", [])?
+    for r in rows
+        print(r.get("a"))
+    cases := [
+        "-9223372036854775808",
+        "-9223372036854775808 + 1",
+        "0 + -9223372036854775808",
+        "-9223372036854775808 < -9223372036854775807",
+        "CAST(-9223372036854775808 AS TEXT)",
+        "9223372036854775808",
+        "-9223372036854775809",
+        "- -9223372036854775808",
+    ]
+    for c in cases
+        q := d.query("SELECT {c} AS v", []) else err
+            print("{c}: {err.kind} {err.why}")
+            continue
+        print("{c}: {q[0].get("v")}")
