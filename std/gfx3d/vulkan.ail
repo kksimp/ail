@@ -605,6 +605,10 @@ pub struct Vulkan
     planned gfx3d.Plan
     ## What leaves out the items hidden behind solid boxes (std.gfx3d.78).
     pub hider gfx3d.Hider
+    # The frame's items that can be drawn, in drawing order, and those of them in sight: kept, so that a
+    # frame fills them again without growing two lists of a large scene from nothing.
+    order List[int]
+    seen List[int]
     ## Whether each off-screen frame prints where its time went, for finding
     ## what is slow on a machine: set by `AIL_3D_CLOCKS=1`.
     clocks bool
@@ -1673,6 +1677,8 @@ pub fn open() Vulkan ! VulkanError
         jointed: [],
         planned: gfx3d.Plan(map: [], main: [], records: [], joints: []),
         hider: gfx3d.hider(on: (env.get("AIL_3D_HIDE") else "") != "0"),
+        order: [],
+        seen: [],
         clocks: (env.get("AIL_3D_CLOCKS") else "") == "1",
         cut_first: (env.get("AIL_3D_CUT_DEPTH") else "").to_int() else -1,
         flakes: none,
@@ -2431,15 +2437,41 @@ pub fn Vulkan.replace(mut self, handle int, mesh gfx3d.Mesh) ! VulkanError
     # Its box may differ: every item is placed again.
     self.places.from.clear()
 
-## The numbers of `order` whose mesh is there to draw.
-fn Vulkan.drawable(self, scene gfx3d.Scene, order List[int]) List[int]
-    [
-        n
-        for n in order if scene.items[n].mesh >= 0
-            and scene.items[n].mesh < self.loaded.len()
-            and self.loaded[scene.items[n].mesh].count > 0
-            and (not self.pictures_late or scene.items[n].pictured(self.textures.len() - 1))
-    ]
+## Fills `order` with the items of `scene` this device can draw, in
+## `Scene.draw_order`'s order: the solid ones as they come, then the see-through
+## ones from the farthest. Written in place: no new list a frame.
+fn Vulkan.fill_order(mut self, scene gfx3d.Scene)
+    known := self.loaded.len()
+    pictures := self.textures.len() - 1
+    had := self.order.len()
+    mut q := 0
+    mut clear := List[int]()
+    for n in 0..scene.items.len()
+        on := scene.items[n].mesh
+        if on < 0 or on >= known or scene.items[n].alpha <= 0.0
+            continue
+        if self.loaded[on].count <= 0
+            continue
+        if self.pictures_late and not scene.items[n].pictured(pictures)
+            continue
+        if scene.items[n].clear()
+            clear.push(n)
+            continue
+        if q >= had
+            self.order.push(n)
+        else
+            self.order[q] = n
+        q += 1
+    if clear.len() > 0
+        clear.sort(by: |i| 0.0 - scene.camera.depth_of(scene.items[i].at))
+        for w in 0..clear.len()
+            if q >= had
+                self.order.push(clear[w])
+            else
+                self.order[q] = clear[w]
+            q += 1
+    while self.order.len() > q
+        _ := self.order.pop()
 
 ## The light's matrix of a frame, the identity without shadows.
 fn Vulkan.light_of(
@@ -2492,16 +2524,13 @@ fn Vulkan.squares_of(
 ## Writes the instance records of a frame and says what to draw: for the shadow
 ## map every opaque item, for the picture those the camera can see.
 fn Vulkan.plan(mut self, scene gfx3d.Scene, meshes List[gfx3d.Mesh]) ! VulkanError
-    order := self.drawable(scene, scene.draw_order())
-    mut seen := List[int]()
-    sight := scene.camera.sight()
-    for n in order
-        if self.places.seen(n, sight)
-            seen.push(n)
-    # Shadows are planned from `order`: a hidden item still casts one.
-    self.hider.hide(scene, mut seen, self.places, meshes)
+    self.fill_order(scene)
+    self.seen.clear()
+    self.places.seen_into(mut self.seen, self.order, scene.camera.sight())
+    # Shadows are planned from `self.order`: a hidden item still casts one.
+    self.hider.hide(scene, mut self.seen, self.places, meshes)
     casters := scene.casters(
-        order,
+        self.order,
         self.boxes,
         self.bent,
         placed: self.places,
@@ -2510,8 +2539,8 @@ fn Vulkan.plan(mut self, scene gfx3d.Scene, meshes List[gfx3d.Mesh]) ! VulkanErr
     scene.plan_kept_into(
         mut self.planned,
         mut self.places,
-        order,
-        seen,
+        self.order,
+        self.seen,
         self.jointed,
         casters,
         ordered: self.lamps_now,
