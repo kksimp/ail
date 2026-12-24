@@ -20,6 +20,15 @@ if ! LD_LIBRARY_PATH="$tmp" DYLD_LIBRARY_PATH="$tmp" "$tmp/abi" > "$tmp/out" 2>&
   echo "ffi-abi: RED (the program failed)"
   exit 1
 fi
+# A call with arguments past the registers allocates nothing: alloc.ail makes 2,000,000 of them, and
+# AIL_GC_STATS writes a line at every collection, so it must write none.
+./ail build tools/ffi-abi/alloc.ail -o "$tmp/alloc"
+got=$(LD_LIBRARY_PATH="$tmp" DYLD_LIBRARY_PATH="$tmp" AIL_GC_STATS=1 "$tmp/alloc" 2>&1 || true)
+if [ "$got" != 2001297000000 ]; then
+  printf '%s\n' "$got" | tail -5
+  echo "ffi-abi: RED (alloc.ail collected, or gave a wrong sum)"
+  exit 1
+fi
 if diff tools/ffi-abi/abi.out "$tmp/out"; then
   echo "ffi-abi: GREEN"
 else

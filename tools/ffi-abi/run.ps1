@@ -16,6 +16,15 @@ try {
     Push-Location $tmp
     $out = & .\abi.exe 2>&1 | Out-String
     Pop-Location
+    # A call with arguments past the registers allocates nothing: AIL_GC_STATS writes a line at every collection.
+    & powershell -NoProfile -ExecutionPolicy Bypass -File .\ail.ps1 build tools/ffi-abi/alloc.ail -o (Join-Path $tmp 'alloc.exe')
+    if ($LASTEXITCODE -ne 0) { throw 'alloc.ail did not build' }
+    Push-Location $tmp
+    $env:AIL_GC_STATS = '1'
+    $got = (& .\alloc.exe 2>&1 | Out-String).Trim()
+    Remove-Item Env:AIL_GC_STATS
+    Pop-Location
+    if ($got -ne '2001297000000') { Write-Output $got; Write-Output 'ffi-abi: RED (alloc.ail collected, or gave a wrong sum)'; exit 1 }
     $want = Get-Content -Raw tools/ffi-abi/abi.out
     if ($out.Replace("`r`n", "`n") -eq $want.Replace("`r`n", "`n")) { Write-Output 'ffi-abi: GREEN' }
     else { Write-Output $out; Write-Output 'ffi-abi: RED'; exit 1 }
