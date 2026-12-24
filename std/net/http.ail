@@ -286,9 +286,24 @@ fn segments(p str) List[str]
             out.push(seg)
     out
 
+## Whether `pattern` matches the path segments `segs` (http.route.1), with nothing allocated.
+fn route_fits(pattern List[str], segs List[str]) bool
+    for i in 0..pattern.len()
+        p := pattern[i]
+        if p.starts_with("*")
+            return true
+        if i >= segs.len()
+            return false
+        if not p.starts_with(":") and p != segs[i]
+            return false
+    segs.len() == pattern.len()
+
 ## The parameters when `pattern` matches the path segments `segs`, or `none`
 ## (http.route.1).
 fn match_route(pattern List[str], segs List[str]) Map[str, str]?
+    # Most routes do not match a request: they are told apart before a table is made for the parameters.
+    if not route_fits(pattern, segs)
+        return none
     mut params := Map[str, str]()
     for i in 0..pattern.len()
         p := pattern[i]
@@ -550,6 +565,8 @@ pub fn Router.group(mut self, prefix str, sub Router)
 
 ## Runs `h` inside this router's middleware, then the route's own.
 fn Router.dispatch(self, own List[Mw], h fn(Req) net.Response, req Req) net.Response
+    if self.mws.len() == 0 and own.len() == 0
+        return h(req)
     mut all := List[Mw]()
     for m in self.mws
         all.push(m)
@@ -561,18 +578,29 @@ fn Router.dispatch(self, own List[Mw], h fn(Req) net.Response, req Req) net.Resp
 fn Router.reply(self, request net.Request) Reply
     segs := segments(request.path)
     mut allow := List[str]()
-    for rt in self.routes
-        params := match_route(rt.parts, segs) else
+    # The route is picked first and run after the loop: a loop that calls a method of `self` copies the list it walks.
+    mut hit := -1
+    for i in 0..self.routes.len()
+        if not route_fits(self.routes[i].parts, segs)
             continue
-        if rt.method == "*"
-            or rt.method == request.method
-            or (rt.method == "GET" and request.method == "HEAD")
-            req := req_of(request, params)
-            resp := self.dispatch(rt.mws, rt.handler, req)
-            (self.hook)(req, resp)
-            return Reply(resp: resp, data: b"", raw: false)
-        if not allow.contains(rt.method)
-            allow.push(rt.method)
+        method := self.routes[i].method
+        if method == "*"
+            or method == request.method
+            or (method == "GET" and request.method == "HEAD")
+            hit = i
+            break
+        if not allow.contains(method)
+            allow.push(method)
+    if hit >= 0
+        params := match_route(self.routes[hit].parts, segs) else Map[str, str]()
+        req := req_of(request, params)
+        rep := Reply(
+            resp: self.dispatch(self.routes[hit].mws, self.routes[hit].handler, req),
+            data: b"",
+            raw: false,
+        )
+        (self.hook)(req, rep.resp)
+        return rep
     mut rep := Reply(resp: not_found(), data: b"", raw: false)
     mut mounted := false
     if allow.len() > 0
