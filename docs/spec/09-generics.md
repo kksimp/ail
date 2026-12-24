@@ -29,7 +29,7 @@ fn main()
 **gen.decl.2** — A type parameter MUST NOT reuse the name of a type, a trait,
 or another type parameter in scope. Only what the parameter's own module can name counts: a program's
 `struct K` is not in scope in the standard library or in a module the program imports, so their `[K, V]`
-stays a parameter there. *(ADR 0128)*
+stays a parameter there. *(ADR 0128, ADR 1749)*
 
 ```ail error=gen.decl.2
 struct Box[Box]
