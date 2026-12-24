@@ -26,3 +26,5 @@ A mismatch is an error, never a silent rebuild or a skipped shard. The suites ar
 - **Shards in one container with more processes:** the container has four cores; more processes only contend.
 - **Caching the CLI by hash of the sources alone:** a cache for a commit is simpler to verify and cannot reuse a build of different sources.
 - **Skipping the `selfhost1` check in shards:** it is built once in `build`, recorded green in the manifest, and `merge` refuses a cache without it.
+
+- 2026-12-24: a shard that runs `nativex` on x86-64 Linux refuses to start when the ARM64 emulator or its loader is missing. Without them the suite leaves its ARM64 half out and stays green; only `merge` shows the gap, as shards that do not cover their suite.
