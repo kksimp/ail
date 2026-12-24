@@ -775,10 +775,17 @@ fn mesh_fragment(
             b.zero,
         ])
         shine = emit(mut m, 129, b.float_t, [shine, emit(mut m, 133, b.float_t, [short, wet])])
+        # Standing water is nearer a mirror: the least gloss rises from
+        # WET_GLOSS to WET_POOL with the fourth power of `wet`.
+        wet2 := emit(mut m, 133, b.float_t, [wet, wet])
+        pooled := emit(mut m, 129, b.float_t, [lamps.sky[1], emit(mut m, 133, b.float_t, [
+            lamps.sky[6],
+            emit(mut m, 133, b.float_t, [wet2, wet2]),
+        ])])
         dull := emit(mut m, 12, b.float_t, [
             glsl,
             40,
-            emit(mut m, 131, b.float_t, [lamps.sky[1], gloss]),
+            emit(mut m, 131, b.float_t, [pooled, gloss]),
             b.zero,
         ])
         gloss = emit(mut m, 129, b.float_t, [gloss, emit(mut m, 133, b.float_t, [dull, wet])])
@@ -1432,7 +1439,8 @@ struct Lamps
     eight int
     seven int
     ## Rain and the mirrored sky (std.gfx3d.48 and .49): gfx3d.WET_DARK,
-    ## WET_SHINE is `half`, WET_GLOSS, then 0.25, 0.75, 0.125 and 2.0.
+    ## WET_SHINE is `half`, WET_GLOSS, then 0.25, 0.75, 0.125 and 2.0, and
+    ## last WET_POOL less WET_GLOSS.
     sky List[int]
     ## The surroundings (std.gfx3d.50): the cube's image type, its sampled
     ## type, the pointer to one, the variable, and 1 / 64.
@@ -1495,7 +1503,7 @@ fn lamp_ids(mut m Module) Lamps
         nth: [m.id() for _ in 0..12],
         eight: m.id(),
         seven: m.id(),
-        sky: [m.id() for _ in 0..6],
+        sky: [m.id() for _ in 0..7],
         cube: [m.id() for _ in 0..5],
         back_cube: m.id(),
         leaf: m.id(),
@@ -1595,9 +1603,9 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
     m.op(43, [b.float_t, l.least, 0x1E3CE508])
     m.op(43, [b.float_t, l.minus, 0xBF800000])
     m.op(43, [b.float_t, l.half, 0x3F000000])
-    # 0.3, 48.0, 0.25, 0.75, 0.125 and 2.0 as bits.
+    # 0.3, 48.0, 0.25, 0.75, 0.125, 2.0 and 464.0 as bits.
     for k, bits in [
-        0x3E99999A, 0x42400000, 0x3E800000, 0x3F400000, 0x3E000000, 0x40000000,
+        0x3E99999A, 0x42400000, 0x3E800000, 0x3F400000, 0x3E000000, 0x40000000, 0x43E80000,
     ].enumerate()
         m.op(43, [b.float_t, l.sky[k], bits])
     # 2.2, 1 / 2.2, 2.51, 0.03, 2.43, 0.59, 0.14, 1.5, 2.5 as bits.

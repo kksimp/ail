@@ -397,10 +397,13 @@ highlights, before a grade. Nothing of the scene's items is mirrored.
 up. With `w = wetness * n.y`, both held to 0 to 1 and `n` the pixel's unit
 normal, the surface's color (in linear light under a grade) is multiplied by
 `1 - 0.3 * w`, its shine becomes `shine + max(0.5 - shine, 0) * w` and its gloss
-`gloss + max(48 - gloss, 0) * w`, before any light is counted.
+`gloss + max(g - gloss, 0) * w` with `g = 48 + (512 - 48) * w⁴`, before any
+light is counted: a film of water at first, and standing water, which is
+nearly a mirror and shows the sun as a small glint and not a wide sheet, as
+`w` nears 1.
 `gfx3d.soaked(wetness, n.y, shine, gloss)` is the three. Walls and what is
 under a roof by its normal alone are not told apart: a program that wants a dry
-porch draws it in a scene of its own or keeps `wetness` low. *(ADR 1719)*
+porch draws it in a scene of its own or keeps `wetness` low. *(ADR 1719, ADR 1756)*
 
 **std.gfx3d.50** — `renderer.add_environment(faces)` keeps six square
 pictures of one size as the surroundings of a scene and returns their handle:

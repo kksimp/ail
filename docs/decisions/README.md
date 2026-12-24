@@ -1480,6 +1480,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1751](1751-gfx3d-colour-grading.md) | `Scene.look`: tint, saturation, contrast and darker corners over the finished frame in one pass (std.gfx3d.76) *(delegated)* |
 | [1753](1753-gfx3d-light-laid-over.md) | Halos, shafts and bloom are laid over the frame (`d + (1 - d) * a`), so light on light never clips to white (std.gfx3d.46, .59, .62) *(delegated)* |
 | [1755](1755-gfx3d-contact-shade-solid.md) | The contact shade counts what is seen as solid for `radius` behind, so it reaches the foot of what casts it; one place's part is bounded (std.gfx3d.61, amends 1731) *(delegated)* |
+| [1756](1756-gfx3d-standing-water-gloss.md) | Soaked ground that faces up has a gloss of up to 512 (`WET_POOL`), by the fourth power of how wet: the sun is a glint, not a sheet (std.gfx3d.49, amends 1719) *(delegated)* |
 | [1747](1747-gfx3d-eye-adapting.md) | `Grade.adapt`: the exposure follows 256 measured pixels of each finished frame, by the same steps on the CPU, Vulkan and Metal (std.gfx3d.77) *(delegated)* |
 | [1704](1704-json-view-read-only-reader.md) | `JsonView`: an experimental read-only JSON reader beside `Json`, for large documents read once (json.view.1-5) *(delegated)* | Accepted | 2026-12-23 |
 | [1707](1707-task-worker.md) | `task.worker()`: the pool thread a task runs on, to keep apart what every task writes (conc.par.32) *(delegated)* | Accepted | 2026-12-23 |
