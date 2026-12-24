@@ -99,7 +99,35 @@ fn Lower.moves_place(self, e ast.Expr, target List[str], cell bool) bool
             self.tail_moves(els else [], target, cell)
         Match(x, arms, _) =>
             self.moves_place(x, target, cell) or arms.any(|a| self.tail_moves(a.body, target, cell))
+        # An argument of a built-in method, which calls it: `xs.any(|x| f(c))`.
+        Closure(_, body, _) => self.moves_place(body, target, cell)
+        Comp(_, x, y, clauses, _) =>
+            for k in clauses
+                if self.moves_place(k.iter, target, cell) or self.maybe_moves(k.cond, target, cell)
+                    return true
+            self.moves_place(x, target, cell) or self.maybe_moves(y, target, cell)
+        Interp(parts, _) =>
+            for part in parts
+                x := match part
+                    Lit => continue
+                    Hole(x) => x
+                    Fmt(x, _) => x
+                if self.moves_place(x, target, cell)
+                    return true
+            false
+        MapLit(entries, _) =>
+            entries.any(
+                |m| self.moves_place(m.key, target, cell) or self.moves_place(m.value, target, cell),
+            )
+        SetLit(xs, _) => xs.any(|x| self.moves_place(x, target, cell))
+        NewRef(x, _) => self.moves_place(x, target, cell)
+        Range(lo, hi, _, _) =>
+            self.maybe_moves(lo, target, cell) or self.maybe_moves(hi, target, cell)
         _ => false
+
+fn Lower.maybe_moves(self, e ast.Expr?, target List[str], cell bool) bool
+    x := e else return false
+    self.moves_place(x, target, cell)
 
 fn Lower.args_move(self, args List[ast.Arg], target List[str], cell bool) bool
     args.any(|a| self.moves_place(a.value, target, cell))
@@ -209,7 +237,12 @@ fn Lower.hoist_touching_args(
     if p.len() < 2 or in_slice(recv)
         return none
     cell := self.in_cell(recv) and self.changes_recv(recv, name)
-    if not args.any(|a| a.label == none and not a.mutable and self.moves_place(a.value, p, cell))
+    # A function literal given as it is runs only once the method has its receiver.
+    mut moves := false
+    for a in args
+        if a.label == none and not a.mutable and not is_closure(a.value)
+            moves = moves or self.moves_place(a.value, p, cell)
+    if not moves
         return none
     place := self.hoist_place(recv)?
     mut out := List[ast.Arg]()
