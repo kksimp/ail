@@ -4,7 +4,7 @@ Chapter key: `std`
 
 > **Status:** Draft (ADR 0990). Written in AIL in `std/audio/opus.ail` and
 > tested by `tests/cases/std_audio_opus.ail`, `std_audio_opus_celt.ail` and
-> `std_audio_opus_silk.ail`. Every mode decodes; concealment of lost packets
+> `std_audio_opus_silk.ail` and `std_audio_opus_switch.ail`. Every mode decodes; concealment of lost packets
 > and switches without a redundant frame is not written.
 
 **std.opus.1** — `use std.audio.opus` imports a standard module written in AIL

@@ -1094,6 +1094,9 @@ struct BandCtx
     tf_change int
     remaining int
     seed int
+    ## Whether the stream gives one channel: an inverted side is then not
+    ## inverted, or it would cancel the mid (RFC 8251 §10).
+    mono bool
 
 ## A band split: the angle, the mid and side gains in Q15, the bits the
 ## angle took and what is left.
@@ -1190,7 +1193,7 @@ fn decode_theta(
         itheta = itheta * 16384 / qn
     elif stereo
         if b > 16 and ctx.remaining > 16
-            inv = d.bit_logp(2)
+            inv = d.bit_logp(2) and not ctx.mono
         itheta = 0
     qalloc := d.tell_frac() - tell
     mut s := Split(
@@ -1585,6 +1588,7 @@ fn all_bands(
         tf_change: 0,
         remaining: 0,
         seed: st.seed,
+        mono: st.channels == 1,
     )
     mut dual := dual0
     mut balance := balance0
@@ -1965,7 +1969,8 @@ fn end_band(bandwidth int) int
 
 ## One CELT frame of `c` coded channels and 120 << lm samples from band
 ## `start` (std.opus.5), read from `d` to the end of its data: the samples of
-## each channel at the int16 scale.
+## each channel `st` gives, at the int16 scale. A mono frame feeds both channels,
+## a stereo frame is averaged for one.
 fn celt_frame(
     mut st CeltState,
     mut d RangeDecoder,
@@ -2050,18 +2055,28 @@ fn celt_frame(
     blocks := if transient then m else 1
     nb := if transient then 120 else n
     base := HIST - n
-    for ch in 0..c
+    # Synthesis runs once for each channel the stream gives, whatever the frame
+    # codes: each keeps its own overlap and filter history when frames switch
+    # between mono and stereo.
+    gives := st.channels
+    freqs := [denormalise(xs[co], st, co, start, end.min(21), m, silence) for co in 0..c]
+    for ch in 0..gives
         mut h := st.hist[ch]
         for j in 0..HIST - n + OVERLAP
             h[j] = h[j + n]
         for j2 in HIST - n + OVERLAP..HIST + OVERLAP
             h[j2] = 0.0
-        freq := denormalise(xs[ch], st, ch, start, end.min(21), m, silence)
+        freq := if c == gives
+            freqs[ch]
+        elif c == 1
+            freqs[0]
+        else
+            [0.5 * (freqs[0][k4] + freqs[1][k4]) for k4 in 0..freqs[0].len()]
         for bl in 0..blocks
             imdct_add(mut h, base + nb * bl, freq, bl, blocks, plan)
         st.hist[ch] = h
     st.seed = d.rng
-    for ch2 in 0..c
+    for ch2 in 0..gives
         mut hp := st.hist[ch2]
         t0 := st.pf_old_period.max(15)
         t1 := st.pf_period.max(15)
@@ -2106,7 +2121,7 @@ fn celt_frame(
                 st.prev1[k3] = -28.0
                 st.prev2[k3] = -28.0
     mut pcm := List[List[float]]()
-    for ch4 in 0..c
+    for ch4 in 0..gives
         mut mem := st.deemph[ch4]
         mut y := [0.0 for _ in 0..n]
         for i4 in 0..n
@@ -3312,6 +3327,9 @@ fn silk_decode(mut st SilkState, mut d RangeDecoder, internal int, khz int, ms i
         st.pred_prev = [0, 0]
         st.sside = [0, 0]
         st.side.rs = st.mid.rs
+    # The first mono frame after stereo still runs the right channel's
+    # resampler, so its delay line empties into the output (silk_Decode).
+    drain := st.api == 2 and internal == 1 and st.internal == 2 and st.side.khz == khz
     st.internal = internal
     mut vad := izeros(6)
     mut lflags := izeros(6)
@@ -3364,7 +3382,7 @@ fn silk_decode(mut st SilkState, mut d RangeDecoder, internal int, khz int, ms i
                     b1.push(0)
             else
                 mut cond2 := COND
-                if i4 <= 1
+                if i4 == 0
                     cond2 = INDEP
                 elif st.prev_mid_only
                     cond2 = INDEP_NO_LTP
@@ -3381,10 +3399,13 @@ fn silk_decode(mut st SilkState, mut d RangeDecoder, internal int, khz int, ms i
         if st.api == 2 and internal == 2
             for v4 in op_resample(mut st.side.rs, b1[1..fl + 1])
                 right.push(v4)
+        elif drain
+            for v5 in op_resample(mut st.side.rs, b0[1..fl + 1])
+                right.push(v5)
         st.prev_mid_only = mid_only
     if st.api == 1
         return [left]
-    if internal == 1
+    if internal == 1 and not drain
         return [left, left]
     [left, right]
 
@@ -3415,15 +3436,9 @@ SILK_ONLY := 1
 HYBRID := 2
 CELT_ONLY := 3
 
-## A CELT frame for the stream's output channels: a mono frame feeds both
-## channels, a stereo frame is averaged for one.
+## A CELT frame for the stream's output channels.
 fn celt_out(mut st Stream, mut d RangeDecoder, c int, lm int, start int, end int) List[List[float]]
-    pcm := celt_frame(mut st.celt, mut d, c, lm, start, end)
-    if st.channels == c
-        return pcm
-    if st.channels == 2
-        return [pcm[0], pcm[0]]
-    [[0.5 * (pcm[0][i] + pcm[1][i]) for i in 0..pcm[0].len()]]
+    celt_frame(mut st.celt, mut d, c, lm, start, end)
 
 ## One frame of `f` samples at 48 kHz in `mode` (RFC 6716 §4.5, libopus
 ## opus_decode_frame): the SILK layer, the CELT layer from band 17 in a
