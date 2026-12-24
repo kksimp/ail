@@ -1,0 +1,238 @@
+# expr.loop.3, own.ref.4, kksimp/ail#3406: `for x in p.field` in a function without `mut` reads the list in place
+# when no call it makes can change it, however deep the parameter's type is nested, and also when a call is given a
+# channel or an atomic of plain values. Each `no copy` line comes from a task with an allocation budget (run.limit.7)
+# far below one copy of the list. The loops whose calls can reach the caller's cell keep their own copy: through a
+# `ref` 14 structs down, through a `ref` taken from a channel, through a mutex.
+use std.task
+
+struct P0
+    a P1
+
+struct P1
+    a P2
+
+struct P2
+    a P3
+
+struct P3
+    a P4
+
+struct P4
+    a P5
+
+struct P5
+    a P6
+
+struct P6
+    a P7
+
+struct P7
+    a P8
+
+struct P8
+    a P9
+
+struct P9
+    a P10
+
+struct P10
+    a P11
+
+struct P11
+    a P12
+
+struct P12
+    a P13
+
+struct P13
+    a int
+
+struct D0
+    a D1
+
+struct D1
+    a D2
+
+struct D2
+    a D3
+
+struct D3
+    a D4
+
+struct D4
+    a D5
+
+struct D5
+    a D6
+
+struct D6
+    a D7
+
+struct D7
+    a D8
+
+struct D8
+    a D9
+
+struct D9
+    a D10
+
+struct D10
+    a D11
+
+struct D11
+    a D12
+
+struct D12
+    a D13
+
+struct D13
+    a int
+    cell ref Shelf?
+
+struct Home
+    id int
+    bricks List[int]
+
+struct Town
+    homes List[Home]
+    deep P0?
+
+struct Post
+    homes List[Home]
+    jobs Channel[int]
+    hits Atomic[int]
+
+struct Shelf
+    homes List[Home]
+    deep D0?
+
+struct Desk
+    homes List[Home]
+    work Channel[Note]
+
+struct Note
+    desk ref Desk
+
+struct Vault
+    homes List[Home]
+    lock Mutex[int]
+
+fn seen(a int, b int) bool
+    if a < 3 then a < b else seen(a - 3, b)
+
+fn Town.count(self) int
+    mut n := 0
+    for h in self.homes
+        if seen(h.id, 2)
+            n += h.bricks[0]
+    n
+
+fn Town.paint(mut self, k int)
+    self.homes[k % 20].id += 20
+    if k % 7 == 0
+        self.homes.push(self.homes[k % 20])
+
+fn Post.quiet(self) bool
+    self.hits.add(1)
+    if self.homes.len() > 100 then self.count() > 3 else false
+
+fn Post.count(self) int
+    mut n := 0
+    if self.quiet()
+        return 0
+    for h in self.homes
+        if seen(h.id, 2)
+            n += h.bricks[0]
+    n
+
+fn Post.paint(mut self, k int)
+    self.homes[k % 20].id += 20
+    if k % 7 == 0
+        self.homes.push(self.homes[k % 20])
+
+fn town_turns(start Town) int
+    mut t := start
+    task.limit_alloc(1200000)
+    mut n := 0
+    for k in 0..40
+        t.paint(k)
+        n += t.count()
+    n
+
+fn post_turns(start Post) int
+    mut t := start
+    task.limit_alloc(1200000)
+    mut n := 0
+    for k in 0..40
+        t.paint(k)
+        n += t.count()
+    n
+
+fn homes() List[Home]
+    [Home(id: i, bricks: [1 for _ in 0..10000]) for i in 0..20]
+
+# The callee reaches the caller's cell through the `ref` at the bottom of the deep type.
+fn add_home(d D0?) int
+    if deep := d
+        if c := deep.a.a.a.a.a.a.a.a.a.a.a.a.a.cell
+            c.homes.push(Home(id: 99, bricks: [1]))
+    1
+
+fn Shelf.walk(self) int
+    mut n := 0
+    for h in self.homes
+        n += add_home(self.deep)
+    n
+
+# The callee takes a `ref` from the channel and changes its cell.
+fn run_one(work Channel[Note]) int
+    if note := work.try_recv()
+        note.desk.homes.push(Home(id: 7, bricks: [7]))
+        return 10
+    0
+
+fn Desk.walk(self) int
+    mut n := 0
+    for h in self.homes
+        n += 1 + run_one(self.work)
+    n
+
+fn bump(lock Mutex[int]) int
+    with lock as mut v
+        v += 1
+    1
+
+fn Vault.walk(self) int
+    mut n := 0
+    for h in self.homes
+        n += bump(self.lock)
+    n
+
+fn main()
+    a := spawn town_turns(Town(homes: homes(), deep: none))
+    r := a.wait() else err
+        print("deep type: the loop copied its list ({err.rule})")
+        -1
+    if r >= 0
+        print("deep type: no copy, {r}")
+    b := spawn post_turns(Post(homes: homes(), jobs: Channel[int](4), hits: Atomic(0)))
+    q := b.wait() else err
+        print("channel and atomic: the loop copied its list ({err.rule})")
+        -1
+    if q >= 0
+        print("channel and atomic: no copy, {q}")
+    shelf := ref Shelf(homes: [Home(id: 1, bricks: [1]), Home(id: 2, bricks: [2])], deep: none)
+    shelf.deep = D0(a: D1(a: D2(a: D3(a: D4(a: D5(a: D6(a: D7(a: D8(a: D9(a: D10(a: D11(a: D12(
+        a: D13(a: 1, cell: shelf),
+    )))))))))))))
+    print("ref 14 deep: {shelf.walk()} turns, {shelf.homes.len()} homes after")
+    desk := ref Desk(
+        homes: [Home(id: 1, bricks: [1]), Home(id: 2, bricks: [2])],
+        work: Channel[Note](4),
+    )
+    for _ in 0..3
+        desk.work.send(Note(desk: desk))
+    print("ref from a channel: {desk.walk()}, {desk.homes.len()} homes after")
+    vault := Vault(homes: [Home(id: 1, bricks: [1]), Home(id: 2, bricks: [2])], lock: Mutex(0))
+    print("mutex: {vault.walk()} turns")
