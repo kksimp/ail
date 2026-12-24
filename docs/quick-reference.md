@@ -10,6 +10,7 @@
 ./ail run [ARGS...] FILE.ail        # DIR runs a package; words after FILE are env.args()
 ./ail check [--json] FILE|DIR       # clean: `ok FILE: N functions, M warnings`, exit 0, then the tests an edit can affect run (`--no-tests`: check only); errors: exit 2, each ends `next: ail fix FILE` or `next: ail explain RULE`
 ./ail build FILE.ail [-o OUT]       # native executable
+./ail build --copies FILE.ail       # no executable: one line for each hidden copy of a list, table, set or struct
 ./ail test [--json] FILE.ail        # @test functions; also --filter PATTERN, --list, --fuzz NAME, --mutate, --contracts
 ./ail fix [--dry-run] FILE.ail      # apply the fixes diagnostics carry; check/build/run/test write certain ones themselves (`--no-fix` stops)
 ./ail fmt [--check] FILE.ail

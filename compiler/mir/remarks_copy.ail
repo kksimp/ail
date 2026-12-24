@@ -49,7 +49,7 @@ fn rk_copy_use_in(f Func, v int, depth int) str
                 if i.op == "call" and not rk_copy_call(i.name)
                     return "passed to `{i.name}`"
                 if i.op == "load" and j == 0
-                    return "written field by field into a list or a struct"
+                    return "stored in a list or a struct"
                 # The same value under another type.
                 if i.op == "copy" and i.dst >= 0 and depth < 4
                     return rk_copy_use_in(f, i.dst, depth + 1)
@@ -106,3 +106,258 @@ fn rk_copies(fname str, f Func, loops List[LoopInfo], sites List[Site], files Li
             if not out.contains(line)
                 out.push(line)
     out
+
+## One copy of the whole-program report (tool.perf.8).
+struct CopyRow
+    key str
+    text str
+
+## Where a function is in its file: the line of its `fn`, and the last line of its body. 0 when not found.
+struct CopySpan
+    from int
+    to int
+
+## The file of the function `fname`, an index into the module's files, else -1: sites carry it.
+fn rk_copy_file(sites List[Site], fname str) int
+    for s in sites
+        if s.func == fname and s.line > 0
+            return s.file
+    -1
+
+fn rk_word_byte(b u8) bool
+    b >= 97 and b <= 122 or b >= 65 and b <= 90 or b >= 48 and b <= 57 or b == 95
+
+## Where `word` is in `line` as a whole word followed by `then`, else -1.
+fn rk_word_at(line str, word str, then str) int
+    bs := line.to_bytes()
+    want := "{word}{then}".to_bytes()
+    n := want.len()
+    if n == 0 or bs.len() < n
+        return -1
+    for at in 0..bs.len() - n + 1
+        if at > 0 and rk_word_byte(bs[at - 1])
+            continue
+        mut same := true
+        for k in 0..n
+            if bs[at + k] != want[k]
+                same = false
+                break
+        if same and (then != "" or at + n == bs.len() or not rk_word_byte(bs[at + n]))
+            return at
+    -1
+
+## The name a function is declared under: `m.T.f[int]` is written `fn T.f` or `fn f`.
+fn rk_copy_short(fname str, parts int) str
+    plain := fname.split("[")[0]
+    cut := plain.split(".")
+    if cut.len() <= parts
+        return plain
+    cut[cut.len() - parts..].join(".")
+
+## The lines of the function `fname` in `lines`.
+fn rk_copy_span(lines List[str], fname str) CopySpan
+    for parts in [2, 1]
+        short := rk_copy_short(fname, parts)
+        for k in 0..lines.len()
+            l := lines[k]
+            if not l.starts_with("fn {short}(")
+                and not l.starts_with("pub fn {short}(")
+                and not l.starts_with("fn {short}[")
+                and not l.starts_with("pub fn {short}[")
+                continue
+            mut end := lines.len()
+            for j in k + 1..lines.len()
+                if lines[j] != ""
+                    and not lines[j].starts_with(" ")
+                    and not lines[j].starts_with(")")
+                    end = j
+                    break
+            return CopySpan(from: k + 1, to: end)
+    CopySpan(from: 0, to: 0)
+
+## The line of the copy at instruction `j` of block `b`: its own when it has a site in `fname`, else that of the
+## nearest instruction after it in the block that has one, else before it, else 0.
+fn rk_copy_line(f Func, b int, j int, sites List[Site], fname str) int
+    insts := f.blocks[b].insts
+    c := insts[j]
+    if c.site >= 0 and sites[c.site].line > 0 and sites[c.site].func == fname
+        return sites[c.site].line
+    for k in j + 1..insts.len()
+        i := insts[k]
+        if i.site >= 0 and sites[i.site].func == fname and sites[i.site].line > 0
+            return sites[i.site].line
+    mut near := 0
+    for k in 0..j
+        i := insts[k]
+        if i.site >= 0 and sites[i.site].func == fname and sites[i.site].line > 0
+            near = sites[i.site].line
+    near
+
+## Whether the copy at instruction `j` of block `b` came in with an inlined call: the nearest instruction with a
+## site on each side of it, where there is one, is another function's.
+fn rk_copy_foreign(f Func, b int, j int, sites List[Site], fname str) bool
+    insts := f.blocks[b].insts
+    mut seen := 0
+    mut k := j - 1
+    while k >= 0
+        i := insts[k]
+        if i.site >= 0 and sites[i.site].line > 0
+            if sites[i.site].func == fname
+                return false
+            seen += 1
+            break
+        k -= 1
+    for n in j + 1..insts.len()
+        i := insts[n]
+        if i.site >= 0 and sites[i.site].line > 0
+            if sites[i.site].func == fname
+                return false
+            seen += 1
+            break
+    seen > 0
+
+## Whether `line` binds the name `x`: `x := e`, `x = e`, `x T = e`, `for x in e`, `for i, x in e`.
+fn rk_copy_binds(line str, x str) bool
+    if rk_word_at(line, x, " :=") >= 0 or rk_word_at(line, x, " = ") >= 0 or rk_word_at(
+        line,
+        x,
+        " in ",
+    ) >= 0
+        return true
+    rk_word_at(
+        line,
+        x,
+        ", ",
+    ) >= 0 and line.contains(" in ") or rk_word_at(line, x, " ") >= 0 and line.contains(" = ")
+
+## The line in `span`, at or before `from`, for which `hit` holds; else after it; else 0.
+fn rk_copy_find(lines List[str], span CopySpan, from int, word str, then str, binds bool) int
+    if span.from == 0
+        return 0
+    start := if from >= span.from and from <= span.to then from else span.to
+    mut k := start
+    while k >= span.from
+        l := lines[k - 1]
+        if (if binds then rk_copy_binds(l, word) else rk_word_at(l, word, then) >= 0)
+            return k
+        k -= 1
+    for j in start + 1..span.to + 1
+        l := lines[j - 1]
+        if (if binds then rk_copy_binds(l, word) else rk_word_at(l, word, then) >= 0)
+            return j
+    0
+
+fn rk_copy_indent(l str) int
+    l.len() - l.trim_start().len()
+
+## The line of the `for`, `while` or `loop` that holds line `at`, else `at`.
+fn rk_copy_loop(lines List[str], span CopySpan, at int) int
+    if span.from == 0 or at < span.from or at > span.to
+        return at
+    mut depth := rk_copy_indent(lines[at - 1])
+    mut k := at
+    while k >= span.from
+        l := lines[k - 1]
+        t := l.trim_start()
+        if t != "" and rk_copy_indent(l) <= depth
+            if (k < at or rk_copy_indent(l) < depth or k == at)
+                and (t.starts_with("for ") or t.starts_with("while ") or t == "loop")
+                return k
+            if rk_copy_indent(l) < depth
+                depth = rk_copy_indent(l)
+        k -= 1
+    at
+
+## How to avoid a copy, by what it is for.
+fn rk_copy_advice(usage str) str
+    if usage.starts_with("bound to")
+        return "read the original where it is, or change it through a `mut` parameter, instead of binding it to a name that is changed"
+    if usage.starts_with("passed to")
+        return "pass it with `move` when it is not used afterwards (own.move.1), or let the function take it as `mut`"
+    if usage == "returned"
+        return "return a local the function built, or let the caller read the field"
+    if usage == "pushed onto a list" or usage.starts_with("stored in")
+        return "build the value where it is stored, or store an index or a `ref` to the original"
+    "keep one value and read it in place"
+
+## The text between the first pair of backquotes of `usage`, else "".
+fn rk_copy_named(usage str) str
+    cut := usage.split("`")
+    if cut.len() >= 3 then cut[1] else ""
+
+## `ail build --copies FILE` (tool.perf.8): one line for every place where a function of the program copies a
+## list, a table, a set, or a struct with what it holds, sorted by file and line. A function in a file under
+## `skip` (the standard library, unless the program is in it) is left out, and so is a copy that came into a
+## function with a call the optimizer put inline: the function it was written in reports it.
+pub fn copy_report(m Module, skip str) List[str]
+    mut rows := List[CopyRow]()
+    for f in m.funcs
+        if f.name.starts_with("rt.") or f.name.starts_with("copy.")
+            continue
+        mut found := false
+        for blk in f.blocks
+            for i in blk.insts
+                if i.op == "call" and i.dst >= 0 and rk_copy_call(i.name)
+                    found = true
+        if not found
+            continue
+        mut file := rk_copy_file(m.sites, f.name)
+        mut span := CopySpan(from: 0, to: 0)
+        if file >= 0 and file < m.file_lines.len()
+            span = rk_copy_span(m.file_lines[file], f.name)
+        else
+            for k in 0..m.file_lines.len()
+                if skip != "" and m.files[k].starts_with(skip)
+                    continue
+                span = rk_copy_span(m.file_lines[k], f.name)
+                if span.from > 0
+                    file = k
+                    break
+        if file < 0 or file >= m.files.len()
+            continue
+        src := m.files[file]
+        if skip != "" and src.starts_with(skip)
+            continue
+        lines := m.file_lines[file]
+        loops := find_loops(f)
+        for b in 0..f.blocks.len()
+            for j in 0..f.blocks[b].insts.len()
+                i := f.blocks[b].insts[j]
+                if i.op != "call" or i.dst < 0 or not rk_copy_call(i.name)
+                    continue
+                if rk_copy_foreign(f, b, j, m.sites, f.name)
+                    continue
+                usage := rk_copy_use(f, i.dst)
+                mut line := rk_copy_line(f, b, j, m.sites, f.name)
+                # The statement, where the source says which it is; a name the function's text does not have came
+                # in with an inlined call.
+                named := rk_copy_named(usage)
+                if span.from > 0
+                    and named != ""
+                    and (usage.starts_with("bound to") or usage.starts_with("passed to"))
+                    binds := usage.starts_with("bound to")
+                    word := if binds then named else rk_copy_short(named, 1)
+                    at := rk_copy_find(lines, span, line, word, if binds then "" else "(", binds)
+                    if at == 0 and rk_copy_find(lines, span, line, word, "", false) == 0
+                        continue
+                    if at > 0
+                        line = at
+                if line == 0
+                    line = span.from
+                k := rk_loop_of(loops, b)
+                mut often := "once a call"
+                if k >= 0
+                    place := rk_place(
+                        f,
+                        loops[k],
+                        m.sites,
+                        f.name,
+                    ) else RkPlace(rk_file: file, rk_line: 0)
+                    head := rk_copy_loop(lines, span, place.rk_line)
+                    often = if head > 0 then "on every pass of the loop at line {head}" else "on every pass of a loop"
+                what := "`{rk_copy_type(f, i)}` is copied {often} in `{f.name}`, {usage} (own.val.1)"
+                text := "{src}:{line}: {what}; to avoid it: {rk_copy_advice(usage)}"
+                key := "{src}\t{line + 100000000}\t{text}"
+                if not rows.any(|r| r.key == key)
+                    rows.push(CopyRow(key: key, text: text))
+    [r.text for r in rows.sorted(by: |r| r.key)]

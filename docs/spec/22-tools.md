@@ -2169,6 +2169,44 @@ fn main()
     print(frames(Scene(items: [1, 2, 3], frame: 0), 4))
 ```
 
+**tool.perf.8** — `ail build --copies FILE` lowers and optimizes the program as a build does, writes no
+executable, and prints one line for every place where a function of the program copies a list, a table, a set,
+or a struct with what it holds ([own.val.1](07-ownership.md)), sorted by file and line:
+`FILE:LINE: `T` is copied HOW OFTEN in `FN`, WHAT FOR (own.val.1); to avoid it: ADVICE`. `HOW OFTEN` is
+`once a call` or `on every pass of the loop at line N`. `LINE` is the statement where the source names it (the
+binding, the call the copy is passed to), else the nearest line the executable records, else the line of the
+function. Functions of the standard library are left out unless `FILE` is in it, and a copy that came into a
+function with a call the optimizer put inline is reported in the function it was written in. A program with no
+copy prints `FILE: no copies`. The exit status is 0 either way: a copy is not an error. *(ADR pending)*
+
+```ail tool=build,--copies,FILE expect=main.ail:8: rules=tool.perf.8
+struct Scene
+    items List[int]
+    frame int
+
+fn frames(s Scene, k int) int
+    mut t := 0
+    for f in 0..k
+        mut ws := s.items
+        ws.push(f)
+        t += ws.len()
+    t
+
+fn main()
+    print(frames(Scene(items: [1, 2, 3], frame: 0), 4))
+```
+
+```ail tool=build,--copies,FILE expect=main.ail: rules=tool.perf.8
+fn total(xs List[int]) int
+    mut sum := 0
+    for x in xs
+        sum += x
+    sum
+
+fn main()
+    print(total([1, 2, 3]))
+```
+
 ```ail tool=perf,--explain,total,FILE expect=removed rules=tool.perf.1,tool.perf.2
 fn total(xs List[int]) int
     mut sum := 0
