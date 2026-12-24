@@ -784,8 +784,10 @@ count of frames, alone. *(ADR 1745)*
 **std.gfx3d.71** — With `Occlusion.half` the shade of std.gfx3d.45 and .61 is
 worked out for every second pixel each way and spread over the others. For a
 `w` by `h` picture the shares are `(w + 1) / 2` by `(h + 1) / 2`: share
-`(X, Y)` is that of the pixel `(2X, 2Y)`, with the ring turned by
-`occlusion_turn(X, Y)`. A pixel `(x, y)` with a surface at depth `d` then
+`(X, Y)` is that of the pixel `(2X, 2Y)`, with the ring turned as for the
+pixel `occlusion_turn_half(X, Y)`: one of four turns a quarter apart, each
+once in any 2 by 2 shares, so the four shares a pixel takes have them all and
+the shade shows no grain. A pixel `(x, y)` with a surface at depth `d` then
 takes the mean of four shares, those at `X0 = max(x - 1, 0) / 2` and
 `min(X0 + 1, (w - 1) / 2)` and the same in y, each counted by
 `shaft_fit(own, far)`, `1 / (0.02 * own + |own - far|)`, of the pixel's own

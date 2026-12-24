@@ -19,7 +19,9 @@ full size stays worth having.
 ring work) and each pixel takes the four nearest shares, counted by how well their distance from the eye fits its
 own (`shaft_fit`, as the shafts of light spread theirs): 4 shares and 5 depths in place of 16 shares.
 
-- The ring is turned by the share's own place, so the four shares a pixel takes have four different turns.
+- The ring takes one of four turns a quarter apart, each once in any 2 by 2 shares (`occlusion_turn_half`), so the
+  four shares a pixel takes have every turn there is. With the sixteen turns of the full size the four held only a
+  quarter of them and the shade came out grainy (2026-12-23).
 - A share whose pixel shows no surface counts for nothing, and a pixel with no surface is left alone, so the shade
   does not run over an edge onto the sky or from a near thing onto a far one.
 - The three renderers do the same sums; `tools/job3d/gpu.ail` compares them, and the CPU picture stays within 1 of
@@ -34,7 +36,8 @@ own (`shaft_fit`, as the shafts of light spread theirs): 4 shares and 5 depths i
   rings are most of the cost.
 - **Depths at smaller sizes for the far taps.** Cuts cache misses on the wide ring; changes the shade everywhere
   and needs the smaller depth pictures made each frame.
-- **Spreading over 4 by 4 half-size shares**, to keep all sixteen turns. Sixteen shares and sixteen depths a pixel:
+- **Spreading over 4 by 4 half-size shares**, to keep all sixteen turns. Four turns that the four shares cover cure
+  the grain at no cost. Sixteen shares and sixteen depths a pixel:
   the mix would cost more than it does now.
 
 ## Consequences
