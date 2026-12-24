@@ -956,6 +956,9 @@ fn net_accept(h int, at str) int
         w := net_wait_again(fd, 1, 250)
         if load64(o + NET_FD) != fd
             return net_closed("listener", at)
+        # A cancelled task ends its wait, also where it did not park (conc.cancel.2).
+        if task_cancelled()
+            return net_fail("", "closed", "the task was cancelled", at)
         if w < 0
             return net_fail("", net_errno_kind(-w), "can't accept a connection", at)
         fd = load64(o + NET_FD)
