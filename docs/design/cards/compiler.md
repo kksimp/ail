@@ -4,11 +4,11 @@ tests: 15 (`ail test` lists them)
 
 ## (root) (94 items)
 
-## a64 (545 items)
+## a64 (550 items)
 
 ## api (346 items)
 
-## ast (204 items)
+## ast (215 items)
 
 ## attachcli (25 items)
 
@@ -16,11 +16,11 @@ tests: 15 (`ail test` lists them)
 
 ## cheader (55 items)
 
-## check (698 items)
+## check (706 items)
 
 ## checktests (30 items)
 
-## codegen (98 items)
+## codegen (100 items)
 
 ## derive (45 items)
 
@@ -40,19 +40,21 @@ tests: 15 (`ail test` lists them)
 
 ## help (14 items)
 
-## load (198 items)
+## load (199 items)
 
-## mir (1639 items)
+## mir (1697 items)
 
 ## msl (55 items)
 
 ## obj (69 items)
 
-## pkg (76 items)
+## pkg (78 items)
 
 ## ptx (81 items)
 
 ## scaffold (9 items)
+
+## shader (25 items)
 
 ## spirv (16 items)
 
@@ -62,6 +64,6 @@ tests: 15 (`ail test` lists them)
 
 ## watch (5 items)
 
-## x64 (932 items)
+## x64 (1078 items)
 
-trimmed to fit 4000 tokens (~318); dropped: private items, doc comments, parameter names, members, contracts and examples (docs past their first sentence), fields, variants and test names, signatures (names only)
+trimmed to fit 4000 tokens (~328); dropped: private items, doc comments, parameter names, members, contracts and examples (docs past their first sentence), fields, variants and test names, signatures (names only)

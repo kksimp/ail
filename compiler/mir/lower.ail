@@ -281,6 +281,7 @@ pub fn empty_module() Module
         files: [],
         file_lines: [],
         notes: [],
+        late: no_late(),
     )
 
 ## The module passes, on what `lower_sources` left in `m`, and the problems they find (none in a compiler that
@@ -288,9 +289,19 @@ pub fn empty_module() Module
 ## every function). A caller that lets those go first keeps them out of the compiler's peak: they are the frames of
 ## functions that have returned (`compile_fresh`, #2896).
 pub fn optimize(mut m Module) List[Problem]
+    errs := optimize_early(mut m)
+    if errs.len() == 0
+        finish_all(mut m)
+        if (env.get("AIL_ESCAPE_REPORT") else "") != ""
+            m.notes.extend(escape_report(m))
+    errs
+
+## `optimize` without the late passes (late.ail), which the code generators run on each function as they reach it: a
+## build's peak is then the program before those passes, not after them. For a caller that goes on to generate code.
+pub fn optimize_early(mut m Module) List[Problem]
     build_phase("lowered")
     inline_module(mut m)
-    mark_recursion(mut m)
+    m.late.rec = mark_recursion(mut m)
     build_phase("optimized")
     mut errs := List[Problem]()
     for f in m.funcs
@@ -446,6 +457,7 @@ fn lower_unoptimized(
         l.declare_enums(srcs[k].prog)
         l.quiet_lazy(k, before)
     l.inline_fields()
+    l.find_clashes(srcs)
     for k in 0..srcs.len()
         l.enter_file(k)
         before := l.problems.len()
@@ -514,6 +526,7 @@ fn lower_unoptimized(
         files: [src.path for src in srcs],
         file_lines: [src.text.lines() for src in srcs],
         notes: l.tk.notes,
+        late: no_late(),
     )
     FlatRound(boxed: l.flat.boxed, why: l.flat.why)
 
@@ -546,6 +559,7 @@ RT_ROOTS := [
     "rt.gc_poll",
     "rt.alloc_fast_roots",
     "rt.free_roots",
+    "rt.list_copy_deep_data",
 ]
 
 ## Lower the runtime functions the program reaches, and those they reach
@@ -652,7 +666,6 @@ fn Lower.declare_fn(mut self, f ast.FnDecl, pre str)
             and a.name != "needs"
             and a.name != "variadic c"
             self.problem(a.pos, "attribute `@{a.name}` isn't in the native subset yet")
-    mut floats := 0
     for p in f.params
         t := self.type_of(p.ty) else
             self.problem(p.pos, "parameter `{p.name}`: its type isn't in the native subset yet")
@@ -665,13 +678,7 @@ fn Lower.declare_fn(mut self, f ast.FnDecl, pre str)
                 p.pos,
                 "`mut` parameter `{p.name}` of a number type isn't in the native subset yet",
             )
-        if t.is_float()
-            floats += 1
         params.push(t)
-    # Primitives are not called through the ABI. Integer arguments past the
-    # registers go on the stack; float ones don't yet.
-    if floats > 8 and not (pre == "rt." and PRIMS.contains(f.name))
-        self.problem(f.pos, "`{f.name}` has more than 8 float parameters")
     mut rty := Ty.Unit
     mut can_fail := false
     if r := f.ret
@@ -707,7 +714,8 @@ fn is_test(f ast.FnDecl) bool
 ## A function's name in MIR: `T.m` for a method of `T`.
 fn Lower.fn_key(self, f ast.FnDecl, pre str) str
     if o := f.owner
-        return "{owner_of(o.name, pre)}.{f.name}"
+        key := "{owner_of(o.name, pre)}.{f.name}"
+        return "{key}{self.clash_mark(f, key)}"
     "{pre}{f.name}"
 
 ## The MIR type of a written type, if it is in the subset.
@@ -1019,6 +1027,7 @@ fn Lower.fn_owner(self, f ast.FnDecl) str
 ## method has its own key and owner).
 fn Lower.lower_fn_as(mut self, f ast.FnDecl, name str, key str, owner str)
     sig := self.sigs.get(key) else return
+    self.enter_method(f, name)
     if lower_gen_fn(f, name, key, owner)
         return
     params := self.top_begin(name, sig.ret, sig.params)
@@ -1043,7 +1052,12 @@ fn Lower.lower_fn_as(mut self, f ast.FnDecl, name str, key str, owner str)
     body := f.body else
         lower_extern(f, name, params)
         return
-    if lower_ui_intrinsic(f, key, name, params) or lower_rt_flag(key, name, f.pos)
+    if lower_ui_intrinsic(
+        f,
+        key,
+        name,
+        params,
+    ) or lower_csv(f, key, name, params) or lower_rt_flag(key, name, f.pos)
         return
     if not self.unchecked
         enter_contracts(f, key)
@@ -1971,7 +1985,7 @@ fn Lower.lower_if(
             Test(x) => self.lower_value(x, Ty.Bool)?
             Bind(bname, bpos, x) =>
                 # `if v := f(i)` on a call that can fail binds its value on success.
-                if fallible_call(x)
+                if fallible_call(x) or self.waits_on_task(x)
                     m := lower_maybe(x)?
                     bound = bname
                     bval = m.val
@@ -2134,6 +2148,7 @@ fn Lower.lower_call(mut self, callee ast.Expr, args List[ast.Arg], pos ast.Pos) 
             if self.self_ty != "" and not self.sigs.contains("{self.self_ty}.{name}")
                 instance_method("{self.self_ty}.{name}")
             if self.self_ty != "" and self.owner_has("{self.self_ty}.{name}")
+                set_self_receiver("{self.self_ty}.{name}")
                 return struct_call(
                     "{self.self_ty}.{name}",
                     Val(id: self_value(), ty: owner_ty(self.self_ty)),
@@ -2351,6 +2366,8 @@ fn Lower.lower_method(
     if (name == "offload" or name == "offload_int") and self.is_module(recv, "gpu")
         if v := self.try_gpu_offload(args, npos, want, if name == "offload" then "float" else "int")
             return v
+    if name == "shader" and args.len() == 1 and (self.module_name(recv) else "") == "std.gfx3d"
+        return self.try_shader(recv, args, npos, want)
     om := os_module(recv)
     if om != ""
         return lower_os_method(om, name, npos, args)
@@ -2375,7 +2392,7 @@ fn Lower.lower_method(
         return struct_call("{en}.{name}", none, args, expr_pos(recv))
     if a := assoc_owner(recv)
         assoc_instance(recv, name)
-        return struct_call("{a}.{name}", none, args, expr_pos(recv))
+        return struct_call(meant_key(a, name, npos), none, args, expr_pos(recv))
     if n := self.type_name(recv)
         if l := self.lane_static(n, name, args, npos)
             return l
@@ -2446,6 +2463,9 @@ fn Lower.lower_method(
     if v := self.mutex_read_call(recv, name, npos, args, want)
         return v
     mut r := deref_use(self.lower_value(recv, none)?, expr_pos(recv))
+    if k := clash_key(r.ty, name, npos)
+        set_receiver(recv, k)
+        return struct_call(k, r, args, npos)
     if e := atomic_elem(r.ty)
         return lower_atomic_method(r.id, e, name, npos, args)
     if chan_elem(r.ty) != none
@@ -2490,6 +2510,8 @@ fn Lower.lower_method(
         # type.str.3
         text := text_of(r, npos)?
         return Val(id: text, ty: Ty.Str)
+    if self.is_ord_named(r, name, vs)
+        return ord_method(r, name, npos, vs)
     match r.ty
         Bytes | Byte => return bytes_method(r, name, vs, npos)
         Int | Sized(_) => return int_method(r, name, npos, vs)

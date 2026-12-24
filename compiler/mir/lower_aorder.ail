@@ -15,23 +15,21 @@ fn Lower.rhs_touches(self, e ast.Expr, target List[str]) bool
             # `f(..)` inside a method may be a `mut self` method of the same type.
             match callee
                 Name(n, _) =>
-                    if self_ty != ""
-                        and traits.mut_self.contains("{self_ty}.{n}")
-                        and self_slot(target[0]) >= 0
+                    if self_ty != "" and self.may_take_mut(n) and target[0] == "self"
                         return true
-                _ => return mut_arg_overlaps(args, target)
-            mut_arg_overlaps(args, target)
+                _ => return self.mut_arg_overlaps(args, target)
+            self.mut_arg_overlaps(args, target)
         Method(recv, _, _, args) =>
-            if p := place_path(recv)
+            if p := full_path(recv)
                 if paths_overlap(p, target)
                     return true
-            mut_arg_overlaps(args, target)
+            self.mut_arg_overlaps(args, target)
         _ => false
 
-fn mut_arg_overlaps(args List[ast.Arg], target List[str]) bool
+fn Lower.mut_arg_overlaps(self, args List[ast.Arg], target List[str]) bool
     for a in args
         if a.mutable
-            if p := place_path(a.value)
+            if p := full_path(a.value)
                 if paths_overlap(p, target)
                     return true
     false
@@ -72,7 +70,7 @@ fn Lower.assign_after_rhs(
         Index(recv, index, ipos) =>
             if not is_nested(recv)
                 return false
-            tp := place_path(target) else return false
+            tp := full_path(target) else return false
             if not self.rhs_touches(value, tp)
                 return false
             recv2 := self.hoist_place(recv) else return true
@@ -99,7 +97,7 @@ fn Lower.assign_after_rhs(
 ## argument needs it. Indexed receivers are left alone, so an index with
 ## effects is never evaluated twice.
 fn Lower.hoist_touching_args(mut self, recv ast.Expr, args List[ast.Arg]) List[ast.Arg]?
-    p := place_path(recv)?
+    p := full_path(recv)?
     if p.len() < 2 or p.contains("[]")
         return none
     mut out := List[ast.Arg]()

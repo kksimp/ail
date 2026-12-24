@@ -1,0 +1,100 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `rows_q6_k_sb` (type.bytes.80) for full runs of 16 tokens on x86-64 CPUs with AVX-512 and AVX512-VNNI (`zmm_on`,
+## rows_q4kz.ail): `rt.vec_rq6sz` (compiler/x64/kernels_rq6kz.ail) takes eight rows at a time in 512-bit registers, with
+## `rt.vec_rq6s`'s sums, fold and bits. `rows_q6sb_lanes` (16 lanes) and `q6sbr_kernel` (runs) give it the rows that come in
+## eights and the 256-bit kernels the rest.
+
+## The kernel's scratch (`Z6_X + 8 * Z6_RUN` bytes there) and room to align it to 64.
+RQ6KZ_SCR := 7232
+
+## The words of `blk` as `vec_rq6s`'s run mode has them (rows_q6ksbr.ail): 0 the weights of the first row, 8 `nb`, 16 the rows (a
+## multiple of 8), 24 the activations (runs of 16 tokens, `4096 nb` bytes each), 32 `sx` (doubles, run `g`'s of super-block `b`
+## at `b * blk[72] + 128 g`), 48 the sums out (doubles, added to, run `g`'s of row `r` at `r * blk[72] + 128 g`), 64 the runs (up
+## to 8), 72 the bytes of a row's sums, 80 the scratch, aligned to 64. This body is the kernel's definition.
+fn vec_rq6sz(blk int)
+    nb := load64(blk + 8)
+    for g in 0..load64(blk + 64)
+        rows_q6s_run(
+            load64(blk),
+            nb,
+            load64(blk + 16),
+            load64(blk + 24) + 4096 * nb * g,
+            load64(blk + 32) + 128 * g,
+            load64(blk + 48) + 128 * g,
+            16,
+            load64(blk + 72),
+        )
+
+## `vec_rq6sz` for `rows_iq4_xs_k` (type.bytes.69): super-blocks of 136 bytes, the same words of `blk`; the kernel's definition.
+fn vec_rqxkz(blk int)
+    w := load64(blk)
+    nb := load64(blk + 8)
+    stride := load64(blk + 72)
+    for g in 0..load64(blk + 64)
+        x := load64(blk + 24) + 4096 * nb * g
+        for b in 0..nb
+            for r in 0..load64(blk + 16)
+                bp := w + 136 * (nb * r + b)
+                o := load64(blk + 48) + stride * r + 128 * g
+                for l in 0..16
+                    s := loadf(load64(blk + 32) + stride * b + 128 * g + 8 * l)
+                    storef(
+                        o + 8 * l,
+                        loadf(o + 8 * l)
+                            + s * (rows_f16(bp) * rxsk_isum(bp, x, 16, l, b).to_float()),
+                    )
+
+## Both with Intel AMX, the rows a multiple of 16 (compiler/x64/kernels_rq4kt.ail); the kernels' definition.
+fn vec_rq6st(blk int)
+    vec_rq6sz(blk)
+
+fn vec_rqxkt(blk int)
+    vec_rqxkz(blk)
+
+## The rows of Q6_K `kz_rows` gave.
+fn rq6kz_call(blk int)
+    if kt_rows(blk)
+        vec_rq6st(blk)
+    else
+        vec_rq6sz(blk)
+
+## `rows` rows (a multiple of 8) of `rows_iq4_xs_k` from `wq` against `k` tokens in 16 lanes at `x` by `vec_rqxkz`: `rows * k`
+## floats at the end of `ys` (room made by the caller), the token the faster index. `sd` is `sx`'s data (`k` a super-block).
+fn rows_xskz(ys List[float], wq int, x int, sd int, nb int, k int, rows int)
+    need := 128 + 128 * nb + 128 * RQ6S_ROWS + kz_scr(RQ6KZ_SCR)
+    mut blk := rows_scratch(need)
+    if blk == 0
+        blk = alloc_raw(need, KIND_ATOMIC)
+    pp := blk + 128
+    sc := pp + 128 * nb
+    direct := k == 16
+    if not direct
+        rows_pad(sd, pp, nb, k, 16)
+    store64(blk + 8, nb)
+    store64(blk + 24, x)
+    store64(blk + 32, if direct then sd else pp)
+    store64(blk + 64, 1)
+    store64(blk + 72, 128)
+    store64(blk + 80, (sc + 128 * RQ6S_ROWS + 63) / 64 * 64)
+    yq := list_addr(ys)
+    mut a := 0
+    while a < rows
+        b := a + kz_rows((rows - a).min(RQ6S_ROWS), true)
+        yo := load64(yq + 16) + 8 * load64(yq)
+        o := if direct then yo else sc
+        fill(o, 16 * (b - a), 0, 8)
+        store64(blk, wq + 136 * nb * a)
+        store64(blk + 16, b - a)
+        store64(blk + 48, o)
+        if kt_rows(blk)
+            vec_rqxkt(blk)
+        else
+            vec_rqxkz(blk)
+        if not direct
+            for r in 0..b - a
+                for j in 0..k
+                    storef(yo + 8 * (r * k + j), loadf(sc + 8 * (r * 16 + j)))
+        store64(yq, load64(yq) + (b - a) * k)
+        a = b

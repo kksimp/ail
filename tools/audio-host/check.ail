@@ -1,0 +1,124 @@
+## Runs one audio host on the real devices and prints what it measured, one `ok` or `FAIL` line each, so two hosts can
+## be compared (`tools/audio-host/macos/run.sh --check`, ADR 1711). It plays a very quiet tone for a few seconds and
+## records for two. `--output` leaves the input out, and `--input` checks only that, twice, so a second open is tried
+## after a first one that failed. `--null` checks the streaming part on the host's silent device instead.
+use std.audio
+use std.audio.device
+use std.env
+use std.io
+use std.proc
+use std.time
+
+## What was measured, and whether all of it was right; the program ends with status 1 when it wasn't.
+struct Tally
+    failed int = 0
+
+fn Tally.report(mut self, name str, good bool, seen str)
+    if not good
+        self.failed += 1
+    print("{if good then "ok  " else "FAIL"} {name}: {seen}")
+
+fn main()
+    mut t := Tally()
+    run(mut t) else err
+        t.report("host", false, err.message)
+    if t.failed > 0
+        io.exit(1)
+
+fn run(mut t Tally) ! device.DeviceError
+    args := env.args()
+    silent := args.contains("--null")
+    if not args.contains("--input")
+        mut c := if silent then device.open_null()? else device.open()?
+        output(mut t, mut c, silent)?
+        device.close(move c)
+    tries := if args.contains("--input") then 2 else 1
+    if not args.contains("--output")
+        mut c := if silent then device.open_null()? else device.open()?
+        for _ in 0..tries
+            start := time.mono_ns()
+            input(mut t, mut c, silent) else err
+                t.report(
+                    "input",
+                    false,
+                    "{err.kind}: {err.message} (after {time.since_ms(start)} ms)",
+                )
+        device.close(move c)
+
+fn output(mut t Tally, mut c proc.Child, silent bool) ! device.DeviceError
+    rate := 48000
+    device.stream_open(mut c, rate, 2)?
+    mono := audio.tone(440.0, 1000, rate, 0.02)
+    tone := audio.Clip(rate: rate, channels: 2, samples: [
+        mono.samples[i / 2]
+        for i in 0..mono.samples.len() * 2
+    ])
+    device.stream_write(mut c, tone)?
+    st := device.stream_write_f32(mut c, tone)?
+    sent := 2 * rate
+    t.report(
+        "queued",
+        st.played + st.buffered == sent,
+        "played {st.played} buffered {st.buffered} delay {st.delay}",
+    )
+    time.sleep_ms(500)
+    a := device.stream_status(mut c)?
+    t.report("playing", a.played > rate / 5 and a.played < rate, "{a.played} frames after 500 ms")
+    p1 := device.stream_pause(mut c)?
+    time.sleep_ms(300)
+    p2 := device.stream_status(mut c)?
+    t.report("paused", p2.played - p1.played < rate / 50, "{p1.played} then {p2.played}")
+    device.stream_resume(mut c)?
+    time.sleep_ms(2000)
+    e := device.stream_status(mut c)?
+    t.report(
+        "heard all",
+        e.played == sent and e.buffered == 0,
+        "played {e.played} buffered {e.buffered}",
+    )
+    device.stream_write(mut c, tone)?
+    time.sleep_ms(200)
+    again := device.stream_status(mut c)?
+    t.report(
+        "after a gap",
+        again.played > sent and again.played < sent + rate / 2,
+        "{again.played - sent} frames after 200 ms",
+    )
+    f := device.stream_flush(mut c)?
+    t.report(
+        "flushed",
+        f.played == 0 and f.buffered == 0,
+        "played {f.played} buffered {f.buffered}",
+    )
+    device.stream_close(mut c)?
+    if not silent
+        start := time.mono_ns()
+        device.play(mut c, audio.tone(440.0, 500, 44100, 0.02))?
+        ms := time.since_ms(start)
+        t.report("play", ms >= 450 and ms < 2000, "a 500 ms tone returned after {ms} ms")
+
+fn input(mut t Tally, mut c proc.Child, silent bool) ! device.DeviceError
+    rate := 48000
+    info := device.input_open(mut c, rate, 1)?
+    t.report(
+        "input",
+        info.rate > 0 and info.channels > 0,
+        "{info.rate} Hz, {info.channels} ch, bluetooth {info.bluetooth}, {info.name}",
+    )
+    time.sleep_ms(1000)
+    got := device.input_read(mut c)?
+    n := audio.frames(got)
+    t.report(
+        "input read",
+        n > info.rate / 2 and n < info.rate * 2,
+        "{n} frames after 1000 ms, peak {audio.peak(got)}",
+    )
+    device.input_close(mut c)?
+    if not silent
+        take := device.record(mut c, 500, rate, 1)?
+        k := audio.frames(take)
+        t.report(
+            "record",
+            k > take.rate / 4 and k < take.rate,
+            "{k} frames of 500 ms at {take.rate} Hz",
+        )

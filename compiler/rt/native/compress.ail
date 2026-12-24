@@ -1068,6 +1068,19 @@ fn cz_inflate_data(data str, st int, at str) str
 fn compress_inflate(data str, at str) str
     cz_inflate_data(data, cz_words(8), at)
 
+## `compress.inflate_max(data, max)` (std.compress.4): `inflate` that fails with
+## `too_big` as soon as the output would pass `max` bytes.
+fn compress_inflate_max(data str, max int, at str) str
+    limit := if max < 0 then 0 else if max > 1073741824 then 1073741824 else max
+    st := cz_words(8)
+    p := str_addr(data)
+    n := load64(p)
+    if not cz_inflate(p + 16, n, limit, st)
+        return cz_report(st, at)
+    if cz_rd(st, 6) != n
+        return cz_raise(st, 1, "extra bytes after the end of the compressed data", at)
+    str_at(cz_rd(st, 5))
+
 ## `compress.inflate_lenient(data)` (std.compress.18): stops after the final
 ## block and ignores every byte that follows it.
 fn compress_inflate_lenient(data str, at str) str

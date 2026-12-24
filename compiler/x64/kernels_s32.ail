@@ -11,34 +11,88 @@
 ## - the tree is `att32_tree`: the two halves added (`s[l] + s[l + 8]`), the high 128 bits added to the low
 ##   (`+ s[l + 4]`), `vmovhlps` and `vaddps` (`s0 + s2`, `s1 + s3`), `vmovshdup` and `vaddss`.
 ## rdi = blk. r8 to r11 the heads, r12 the group's first key, r13 and r14 its other keys, rcx the bytes from one key to
-## the next, rdx the bytes of `body`, rax the groups left, rsi the group's offset in the outputs, rbp the group's partial
+## the next, rdx the key bytes of `body`, rax the groups left, rsi the group's offset in the outputs, rbp the group's partial
 ## sums (its address also at [rsp + 200]), r15 the position, rbx the chunk's end (and a head's outputs) and [rsp + 192]
-## its start, [rsp + 208] its end less 64. ymm12 to ymm14 the keys' eight singles, ymm15 a head's. The callee-saved ymm8 to ymm13 are kept at [rsp].
+## its start, [rsp + 208] its end less four blocks. ymm12 to ymm14 the keys' eight singles, ymm15 a head's. The callee-saved ymm8 to ymm13 are kept at [rsp].
 use codegen
 
 pub fn is_s32_kernel(name str) bool
-    name == "rt.vec_s32x4" or name == "rt.vec_s32h"
+    name == "rt.vec_s32x4"
+        or name == "rt.vec_s32x4h"
+        or name == "rt.vec_s32x4b"
+        or name == "rt.vec_s32h"
 
-## Bytes of a row of singles a chunk holds: seven rows of it stay in the first level of the cache, and the group's
-## partial sums are loaded and stored once a chunk.
+## `rt.vec_s32x4h` and `rt.vec_s32x4b` are the same routine for keys as they are, half precision and bfloat16: each
+## eight numbers widened exactly as they are loaded (`vcvtph2ps`, or `vpmovzxwd` and `vpslldq` 2), once for the four
+## heads.
+## Their position, `body` bytes and chunk count key bytes (two a number), the heads at twice the position.
+
+## Bytes of a key a chunk holds: seven rows of it stay in the first level of the cache (512 numbers of singles, 1,024 of
+## half precision or bfloat16), and the group's partial sums are loaded and stored once a chunk.
 S32_CHUNK_BYTES := 2048
 
 ## `vfmadd231ps d, x, y`: `d = x * y + d` on eight singles, rounded once.
 fn fma_rrr(mut a Asm, d int, x int, y int)
     a.vex256_rr(1, 2, 184, d, x, y)
 
-## One block of 16 numbers' half at `off` bytes past the position (r15): the three keys' eight singles, then each
+## The eight numbers of ymm`d` from the key at `m`: singles (`kf` 2), half precision (0) or bfloat16 (1). A bfloat16
+## goes to the high half of its single by a shift of two bytes (`vpslldq`): it runs beside the multiply-adds, where
+## `vpslld` 16 takes one of their two ports.
+fn s32_key(mut a Asm, kf int, d int, m Mem)
+    if kf == 2
+        a.vmovups_rm(d, m)
+    elif kf == 1
+        a.vpmovzxwd_m(1, d, m)
+        a.vpslldq_i(1, d, d, 2)
+    else
+        a.vex256_rm(1, 2, 19, d, 0, m)
+
+## Bytes a number of a key of kind `kf` takes.
+fn s32_kw(kf int) int
+    if kf == 2 then 4 else 2
+
+## One block of 16 numbers' half, `n` numbers past the position (r15): the three keys' eight singles, then each
 ## head's, fused into ymm`3 i + b` (head `i`, key `b`).
-fn s32_block(mut a Asm, heads List[int], off int)
-    a.vmovups_rm(12, at_index(12, 15, 1, off))
-    a.vmovups_rm(13, at_index(13, 15, 1, off))
-    a.vmovups_rm(14, at_index(14, 15, 1, off))
+fn s32_block(mut a Asm, heads List[int], n int, kf int)
+    w := s32_kw(kf)
+    for b in 0..3
+        s32_key(mut a, kf, 12 + b, at_index(12 + b, 15, 1, w * n))
     for i in 0..4
-        a.vmovups_rm(15, at_index(heads[i], 15, 1, off))
+        a.vmovups_rm(15, at_index(heads[i], 15, 4 / w, 4 * n))
         for b in 0..3
             fma_rrr(mut a, 3 * i + b, 15, 12 + b)
 
-pub fn gen_s32_kernel(mut a Asm)
+## One pass (`h` 0 or 1) over the numbers from the position (r15) to the end in `end`: four blocks of 16 a turn while
+## four are left ([rsp + 208] is the end less four), then one at a time, each loop's test at its foot. The same fused
+## steps in the same order for each accumulator; with two blocks a turn and the test at the head, F16 and BF16 keys ran
+## 3% slower.
+fn s32_walk(mut a Asm, heads List[int], h int, kf int, end int)
+    w := s32_kw(kf)
+    l_four := a.label()
+    l_rest := a.label()
+    l_one := a.label()
+    l_done := a.label()
+    a.alu_rm("cmp", 15, at(RSP, 208))
+    a.jcc(CC_G, l_rest)
+    a.bind(l_four)
+    for u in 0..4
+        s32_block(mut a, heads, 8 * h + 16 * u, kf)
+    a.alu_ri("add", 15, 64 * w)
+    a.alu_rm("cmp", 15, at(RSP, 208))
+    a.jcc(CC_LE, l_four)
+    a.bind(l_rest)
+    a.alu_rr("cmp", 15, end)
+    a.jcc(CC_GE, l_done)
+    a.bind(l_one)
+    s32_block(mut a, heads, 8 * h, kf)
+    a.alu_ri("add", 15, 16 * w)
+    a.alu_rr("cmp", 15, end)
+    a.jcc(CC_L, l_one)
+    a.bind(l_done)
+
+## The routine for keys of kind `kf` (`s32_key`).
+pub fn gen_s32_kernel(mut a Asm, kf int)
+    w := s32_kw(kf)
     for r in [RBX, RBP, 12, 13, 14, 15]
         a.push(r)
     a.alu_ri("sub", RSP, 216)
@@ -51,7 +105,7 @@ pub fn gen_s32_kernel(mut a Asm)
     a.mov_rm(RCX, at(RDI, 40))
     a.mov_rm(RAX, at(RDI, 48))
     a.mov_rm(RDX, at(RDI, 56))
-    a.shift_ri("shl", RDX, 2)
+    a.shift_ri("shl", RDX, if w == 4 then 2 else 1)
     a.alu_rr("xor", RSI, RSI)
     a.mov_rm(RBP, at(RDI, 104))
     a.mov_mr(at(RSP, 200), RBP)
@@ -69,7 +123,7 @@ pub fn gen_s32_kernel(mut a Asm)
     a.jcc(CC_NE, l_wide)
     a.alu_ri("cmp", RDX, S32_CHUNK_BYTES)
     a.jcc(CC_G, l_wide)
-    s32_short_row(mut a, heads)
+    s32_short_row(mut a, heads, kf)
     a.jmp(l_tree)
     a.bind(l_wide)
     # The group's partial sums start at zero unless `mode` bit 1 says they go on from the buffer.
@@ -88,30 +142,14 @@ pub fn gen_s32_kernel(mut a Asm)
     a.alu_ri("add", RBX, S32_CHUNK_BYTES)
     a.alu_rr("cmp", RBX, RDX)
     a.cmov_rr(CC_G, RBX, RDX)
-    # The chunk's end less one block, for the two-block turns.
-    a.lea(15, at(RBX, -64))
+    # The chunk's end less four blocks, for the four-block turns.
+    a.lea(15, at(RBX, -64 * w))
     a.mov_mr(at(RSP, 208), 15)
     for h in 0..2
         for k in 0..12
             a.vmovups_rm(k, at(RBP, 64 * k + 32 * h))
         a.mov_rm(15, at(RSP, 192))
-        # Two blocks of 16 numbers a turn while two are left, then the last one: the same fused steps in the same
-        # order for each accumulator, half the loop's own instructions.
-        l_in := a.label()
-        l_one := a.label()
-        l_done := a.label()
-        a.bind(l_in)
-        a.alu_rm("cmp", 15, at(RSP, 208))
-        a.jcc(CC_AE, l_one)
-        for u in 0..2
-            s32_block(mut a, heads, 32 * h + 64 * u)
-        a.alu_ri("add", 15, 128)
-        a.jmp(l_in)
-        a.bind(l_one)
-        a.alu_rr("cmp", 15, RBX)
-        a.jcc(CC_AE, l_done)
-        s32_block(mut a, heads, 32 * h)
-        a.bind(l_done)
+        s32_walk(mut a, heads, h, kf, RBX)
         for k in 0..12
             a.vmovups_mr(at(RBP, 64 * k + 32 * h), k)
     a.alu_rr("cmp", RBX, RDX)
@@ -156,28 +194,15 @@ pub fn gen_s32_kernel(mut a Asm)
 ## order as the chunked passes; the first pass's sums stored to the group's buffer for the tree, the second pass's left
 ## in ymm0 to ymm11, where the tree takes them. Saves the 24 zero stores, 24 loads and 12 stores of the chunked form,
 ## which at 64 numbers a row cost as much as the products.
-fn s32_short_row(mut a Asm, heads List[int])
-    a.lea(15, at(RDX, -64))
+fn s32_short_row(mut a Asm, heads List[int], kf int)
+    w := s32_kw(kf)
+    a.lea(15, at(RDX, -64 * w))
     a.mov_mr(at(RSP, 208), 15)
     for h in 0..2
         for k in 0..12
             a.vpd_rrr(87, k, k, k)
         a.alu_rr("xor", 15, 15)
-        l_in := a.label()
-        l_one := a.label()
-        l_done := a.label()
-        a.bind(l_in)
-        a.alu_rm("cmp", 15, at(RSP, 208))
-        a.jcc(CC_AE, l_one)
-        for u in 0..2
-            s32_block(mut a, heads, 32 * h + 64 * u)
-        a.alu_ri("add", 15, 128)
-        a.jmp(l_in)
-        a.bind(l_one)
-        a.alu_rr("cmp", 15, RDX)
-        a.jcc(CC_AE, l_done)
-        s32_block(mut a, heads, 32 * h)
-        a.bind(l_done)
+        s32_walk(mut a, heads, h, kf, RDX)
         if h == 0
             for k in 0..12
                 a.vmovups_mr(at(RBP, 64 * k), k)

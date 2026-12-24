@@ -136,36 +136,30 @@ fn sf_chain(f Func, preds List[int], b int) Map[int, int]
         at = nx
     run
 
-## What the analysis of one candidate shares: the function's uses, the run of blocks, and the
-## summaries.
-struct SfCtx
-    uses Map[int, List[int]]
-    run Map[int, int]
-    sum Map[str, List[bool]]
-
 ## Where a use is in the run (`position.shl(24) + k`), or -1 outside it.
-fn sf_pos(c SfCtx, u int) int
+fn sf_pos(run Map[int, int], u int) int
     if u < 0
         return -1
-    p := c.run.get(u.shr(32)) else return -1
+    p := run.get(u.shr(32)) else return -1
     p.shl(24) + u.shr(8).bit_and(16777215)
 
 fn sf_inst(f Func, u int) Inst
     f.blocks[u.shr(32)].insts[u.shr(8).bit_and(16777215)]
 
 ## The last position that reads through address `d` (of a string, which holds no pointers), or -1 when
-## `d` is used another way or outside the run: loads from it, and sums used the same way.
-fn sf_addr_last(f Func, c SfCtx, d int, depth int) int
+## `d` is used another way or outside the run: loads from it, and sums used the same way. The maps are parameters,
+## never fields of a struct built for each candidate: that copied the whole program's summaries every time (#2896).
+fn sf_addr_last(f Func, uses Map[int, List[int]], run Map[int, int], d int, depth int) int
     mut last := 0
-    for u in c.uses.get(d) else List[int]()
-        pos := sf_pos(c, u)
+    for u in uses.get(d) else List[int]()
+        pos := sf_pos(run, u)
         if pos < 0 or depth > 3
             return -1
         i := sf_inst(f, u)
         if i.op == "prim" and (i.name == "load64" or i.name == "load8") and u.bit_and(255) == 0
             last = last.max(pos)
         elif i.op == "add" and i.dst >= 0
-            l := sf_addr_last(f, c, i.dst, depth + 1)
+            l := sf_addr_last(f, uses, run, i.dst, depth + 1)
             if l < 0
                 return -1
             last = last.max(l.max(pos))
@@ -175,23 +169,29 @@ fn sf_addr_last(f Func, c SfCtx, d int, depth int) int
 
 ## The last position that uses string `v` (or a `copy` of it), when every use only reads it; -1 when
 ## one does not.
-fn sf_str_last(f Func, c SfCtx, v int) int
+fn sf_str_last(
+    f Func,
+    uses Map[int, List[int]],
+    run Map[int, int],
+    sum Map[str, List[bool]],
+    v int,
+) int
     mut grp := [v]
     mut last := 0
     mut g := 0
     while g < grp.len()
-        for u in c.uses.get(grp[g]) else List[int]()
-            pos := sf_pos(c, u)
+        for u in uses.get(grp[g]) else List[int]()
+            pos := sf_pos(run, u)
             if pos < 0
                 return -1
             i := sf_inst(f, u)
             last = last.max(pos)
             if i.op == "copy" and i.dst >= 0
                 grp.push(i.dst)
-            elif i.op == "call" and sf_call_borrows(c.sum, i.name, u.bit_and(255))
+            elif i.op == "call" and sf_call_borrows(sum, i.name, u.bit_and(255))
                 continue
             elif i.op == "prim" and i.name == "str_addr" and i.dst >= 0
-                l := sf_addr_last(f, c, i.dst, 0)
+                l := sf_addr_last(f, uses, run, i.dst, 0)
                 if l < 0
                     return -1
                 last = last.max(l)
@@ -218,8 +218,7 @@ fn sf_func(mut f Func, sum Map[str, List[bool]], copy bool, body Func, mut sites
                 preds = sf_preds(f)
                 have = true
             run := sf_chain(f, preds, b)
-            c := SfCtx(uses: uses, run: run, sum: sum)
-            last0 := sf_str_last(f, c, i.dst)
+            last0 := sf_str_last(f, uses, run, sum, i.dst)
             last := if last0 < 0 then -1 else last0.max(at)
             if last < 0
                 continue
@@ -262,17 +261,6 @@ fn sf_func(mut f Func, sum Map[str, List[bool]], copy bool, body Func, mut sites
         merge_blocks_in(mut f)
 
 ## Runs after inlining and every pass that moves code: a later pass must not move a read of a string past
-## its free or copy the blocks of a run (true of alloc_fast, drop_unused, fuse_bounds, gc_polls, gc_barriers).
-pub fn scope_free(mut m Module)
-    if opt_off("scopefree") or gc_lowpause_module(m) or m.funcs.len() == 0
-        return
-    # A dump of the program's MIR has no runtime functions: the frees stay calls there.
-    mut at := -1
-    for k in 0..m.funcs.len()
-        if m.funcs[k].name == "rt.free_str"
-            at = k
-    body := if at < 0 then m.funcs[0] else m.funcs[at]
-    sum := sf_summaries(m)
-    for k in 0..m.funcs.len()
-        if not m.funcs[k].name.starts_with("rt.")
-            sf_func(mut m.funcs[k], sum, at >= 0, body, mut m.sites)
+## its free or copy the blocks of a run (true of the late passes after it, late.ail).
+fn scope_free_on(m Module) bool
+    not opt_off("scopefree") and not gc_lowpause_module(m) and m.funcs.len() > 0

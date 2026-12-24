@@ -1,0 +1,55 @@
+## The instructions of `prim vrun` on x86-64 (native.vec.15, ADR 1716; gen_vexit.ail, compiler/mir/vecexit.ail):
+## how many of the next 32 bytes of elements pass a test before the first that fails. One 256-bit compare
+## against memory, the byte mask of the result in a general register, and `tzcnt` of the lanes that fail: 32
+## bytes when none does, since the mask is 32 bits. The sequences are run against a scalar count at every
+## stopping place, with the elements ending at the end of a page, by tools/native-vexit/run.sh.
+##
+## `kind` is the test (mir.VRUN_EQ 0, VRUN_NE 1, VRUN_IS 2, VRUN_NOT 3) and `lg` log2 of an element's bytes.
+
+## `tzcnt dst, src` on 32 bits (`F3 0F BC /r`): 32 for a zero `src`; the upper half of `dst` is cleared.
+pub fn Asm.tzcnt32(mut self, dst int, src int)
+    self.byte(243)
+    self.rex(0, dst, 0, src, false)
+    self.byte(15)
+    self.byte(188)
+    self.modrm_reg(dst, src)
+
+## `vpcmpeqq ymm, ymm, [m]`: all ones in each 64-bit lane that is equal.
+pub fn Asm.vpcmpeqq_m(mut self, dst int, a int, m Mem)
+    self.vint_rm(1, 2, 41, dst, a, m)
+
+## The first range of a two-range test: the 32 bytes at `ra + rl * bytes` into ymm `x`.
+pub fn Asm.vrun_first(mut self, lg int, x int, ra int, rl int)
+    self.vmovdqu_rm(1, x, at_index(ra, rl, 1.shl(lg), 0))
+
+## The value of a value test: general register `rc` in every lane of ymm `x`.
+pub fn Asm.vrun_splat(mut self, lg int, x int, rc int)
+    self.vmovq_xr(x, rc)
+    if lg == 0
+        self.vpbroadcastb_r(1, x, x)
+    elif lg == 1
+        self.vpbroadcastw_r(1, x, x)
+    elif lg == 2
+        self.vpbroadcastd_r(1, x, x)
+    else
+        self.vpbroadcastq_r(1, x, x)
+
+## The count into `d`: ymm `xs` (the first range, or the splat) against the 32 bytes at `rb + rl * bytes`; ymm
+## `x0` is scratch (it may be `xs`).
+pub fn Asm.vrun_count(mut self, kind int, lg int, d int, x0 int, xs int, rb int, rl int)
+    m := at_index(rb, rl, 1.shl(lg), 0)
+    if lg == 0
+        self.vpcmpeqb_m(1, x0, xs, m)
+    elif lg == 1
+        self.vpcmpeqw_m(1, x0, xs, m)
+    elif lg == 2
+        self.vpcmpeqd_m(1, x0, xs, m)
+    else
+        self.vpcmpeqq_m(x0, xs, m)
+    self.vpmovmskb(1, d, x0)
+    if kind == 0 or kind == 2
+        # The lanes that pass are the equal ones: count up to the first that is not.
+        self.not_reg(d)
+    self.tzcnt32(d, d)
+    if lg > 0
+        self.shift_ri("shr", d, lg)

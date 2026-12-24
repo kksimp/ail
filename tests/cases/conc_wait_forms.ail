@@ -1,0 +1,54 @@
+# Waiting can fail: `if v :=` and a returned `t.wait()` handle it (conc.task.6, conc.task.8).
+error enum Bad
+    Boom
+
+fn one() int
+    1
+
+fn boom() int ! Bad
+    return Boom
+
+fn nothing()
+    return
+
+fn waited() int ! Trapped
+    t := spawn one()
+    t.wait()
+
+fn returned() int ! Bad | Trapped
+    t := spawn boom()
+    return t.wait()
+
+fn all() List[int] ! Trapped
+    g := TaskGroup[int]()
+    g.add(spawn one())
+    g.wait_all()
+
+fn main() !
+    t := spawn one()
+    if v := t.wait()
+        print(v)
+    else e
+        print(e)
+    u := spawn boom()
+    if v := u.wait()
+        print(v)
+    else e
+        print("failed {e}")
+    g := TaskGroup[int]()
+    g.add(spawn one())
+    if xs := g.wait_all()
+        print(xs)
+    else e
+        print(e)
+    f := TaskGroup[int ! Bad]()
+    f.add(spawn boom())
+    if xs := f.wait_all()
+        print(xs)
+    else
+        print("group failed")
+    print(waited()?)
+    n := returned() else e
+        print("returned {e}")
+        2
+    print("{n} {all()?}")

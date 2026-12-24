@@ -80,17 +80,23 @@ fn q6sbr_kernel(
     kr int,
     y0 int,
 )
-    # The call's words, then each run's activation sums of a super-block (8 KiB, word 80).
-    mut blk := rows_scratch(128 + 8192)
+    # The call's words, then each run's activation sums of a super-block (8 KiB, word 80), or the scratch of `vec_rq6sz`, which
+    # takes rows in eights with AVX-512 (rows_q6kz.ail).
+    zmm := kr >= 8 and zmm_on()
+    need := 192 + (if zmm then kz_scr(RQ6KZ_SCR) else 8192)
+    mut blk := rows_scratch(need)
     if blk == 0
-        blk = alloc_raw(128 + 8192, KIND_ATOMIC)
+        blk = alloc_raw(need, KIND_ATOMIC)
     yd := load64(list_addr(ys) + 16) + 8 * y0
     # Rows in chunks of about 32 KiB of sums, each row's sums of the full runs set to +0.0 just before the chunk's calls
     # (in cache when the kernel adds to them; zeroing every row first cost as much as the decode it saved).
-    step := ((4096 / k) / 2 * 2).max(2)
+    step := if zmm then ((4096 / k) / 8 * 8).max(if amx_on() then 16 else 8) else ((4096 / k) / 2 * 2).max(2)
     mut a := 0
     while a < kr
-        b := kr.min(a + step)
+        mut b := kr.min(a + step)
+        eights := kz_rows(b - a, zmm)
+        if eights > 0
+            b = a + eights
         for r in a..b
             fill(yd + 8 * r * k, 16 * full, 0, 8)
         mut g := 0
@@ -105,8 +111,10 @@ fn q6sbr_kernel(
             store64(blk + 56, 32)
             store64(blk + 64, n)
             store64(blk + 72, 8 * k)
-            store64(blk + 80, blk + 128)
-            if dp_z()
+            store64(blk + 80, (blk + 191) / 64 * 64)
+            if eights > 0
+                rq6kz_call(blk)
+            elif dp_z()
                 vec_rq6s_dz(blk)
             elif dp_ok()
                 vec_rq6s(blk)

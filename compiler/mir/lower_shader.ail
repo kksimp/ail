@@ -1,0 +1,47 @@
+## `gfx3d.shader(f)` (std.gfx3d.41, ADR 1709): the compiler puts the GPU code of `f` next to the function
+## itself, as `gfx3d.shader_code(f, [..])`, and says on the line in `f` what a shader can't do.
+use ast
+use shader
+
+fn Lower.try_shader(mut self, recv ast.Expr, args List[ast.Arg], pos ast.Pos, want Ty?) Val?
+    value := args[0].value
+    key := match value
+        Name(n, _) => "{self.prefix}{n}"
+        Member(r, n, _) =>
+            match r
+                Name(m, _) => "{m}.{n}"
+                _ => ""
+        _ => ""
+    found := if self.fn_decl.contains(key) then key else self.fn_ending(key)
+    if found.is_empty()
+        self.problems.push(Problem(
+            rule: "std.gfx3d.41",
+            pos: pos,
+            message: "`gfx3d.shader` takes a function by its name",
+        ))
+        return none
+    code, why := shader.translate(found, self.fn_decl, self.struct_decls(), self.consts)
+    if w := why
+        name := self.fn_decl[found].name
+        self.problems.push(Problem(
+            rule: "std.gfx3d.41",
+            pos: w.pos,
+            message: "shader `{name}`: {w.text}",
+        ))
+        return none
+    items := [ast.Expr.Int(value: "{c}", pos: pos) for c in code]
+    list := ast.Expr.ListLit(items: items, pos: pos)
+    made := [args[0], ast.Arg(label: none, mutable: false, moved: false, value: list, param: none)]
+    self.lower_expr(
+        ast.Expr.Method(recv: recv, name: "shader_code", name_pos: pos, args: made),
+        want,
+    )
+
+## The key of the one function that ends in `.key`, or "".
+fn Lower.fn_ending(self, key str) str
+    if key.is_empty() or not key.contains(".")
+        return ""
+    for k in self.fn_decl.keys()
+        if k.ends_with(".{key}")
+            return k
+    ""

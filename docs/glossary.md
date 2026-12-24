@@ -38,6 +38,9 @@ diagnostics, and AI interfaces. Entries are alphabetical.
 | **Ad hoc signature** | A code signature with no certificate: SHA-256 hashes of the file's pages in a code directory. Apple Silicon runs only signed executables; `ail build` signs Mach-O files this way itself (ADR 0389). |
 | **Address folding** | Folding a constant offset into a memory access, so `s[bi + 3]` loads directly instead of copying the index, adding, then loading ([ADR 0625](decisions/0625-address-folding.md)). |
 | **Allocation cache** | A thread's own free-list heads and bump page per size class, from which the native allocator serves small objects without a lock once the process has threads; refilled under the allocation lock and emptied at each collection ([ADR 0943](decisions/0943-per-thread-allocation-caches.md)). |
+| **Ambient occlusion** | The shade in creases and under things, where less of the sky's light reaches. `std.gfx3d` finds it from the frame's depth: `Scene.occlusion` (`std.gfx3d.45`, [ADR 1713](decisions/1713-gfx3d-ambient-occlusion.md)). |
+| **Bloom** | The glow around something bright, as a lens or an eye spreads it. `std.gfx3d` adds it from the finished frame: `Scene.bloom` (`std.gfx3d.46`, [ADR 1714](decisions/1714-gfx3d-bloom.md)). |
+| **Surroundings (environment)** | Six square pictures around a 3D scene that shiny surfaces mirror, a cube map: `renderer.add_environment`, `Scene.environment` (`std.gfx3d.50`, [ADR 1720](decisions/1720-gfx3d-environment.md)). |
 | **ADR** | Architecture Decision Record: one file per design decision in `docs/decisions/`. See ADR 0001. |
 | **AEAD** | Authenticated encryption with associated data: a cipher that encrypts and authenticates in one step and refuses to decrypt on a bad tag. TLS 1.3 uses ChaCha20-Poly1305 and AES-GCM (ADR 0366). |
 | **Agent-tool corpus** | The benchmark programs of the kind an AI agent writes when operating a computer (`logscan`, `tasks`, `build`, and since ADR 0280 `snapdiff` and `csvreport`), each with a Python twin, measured for tokens and speed. See ADRs 0217 and 0218. |
@@ -173,6 +176,7 @@ diagnostics, and AI interfaces. Entries are alphabetical.
 | **ISA** | Instruction Set Architecture, e.g. x86-64 or ARM64 (AArch64). |
 | **JSON path** | The place of a failure in a document a derived `from_json` reads, from the root: `items[2].kind`. Messages read `missing PATH` or `PATH: problem` (`json.derive.3`, ADR 0343). |
 | **JSON value (`Json`)** | The standard `enum Json` (`Null`, `Bool`, `Num`, `Str`, `Arr`, `Obj`) that `parse_json` returns and `Json.to_text` prints. Numbers are `float`; objects keep document order (`json.type.1`, ADR 0161). |
+| **JSON view (`JsonView`)** | An experimental read-only view of a parsed document held in a few lists, not one object a value; `parse_json_view` returns it. `Json` is for building and changing (`json.view.1-5`, ADR 1704). |
 | **Key function** | The `by: \|x\| key` argument of `sorted`, `sort`, `min` and `max`: an expression evaluated once per element to order by. It is an argument form, not a value (ADR 0250). |
 | **Keyword** | A reserved word with fixed meaning, such as `fn` or `match`. A keyword is not a name (`lex.kw.1`, ADR 0114), except as a field, after `.`, as a label before `:` and as a method name (`lex.kw.3`, ADR 1085). |
 | **Lazy binary splitting** | Splitting a parallel loop's range in half only when another worker is idle, so small or nested loops cost almost nothing (ADR 0238). |

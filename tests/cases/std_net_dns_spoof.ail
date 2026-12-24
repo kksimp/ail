@@ -1,0 +1,34 @@
+## dns.4: only the server that was asked, answering the question that was asked, is believed. A
+## datagram with the right id from another port, or about another name, is ignored.
+use std.net
+use std.net.dns
+
+fn reply(q bytes, address int) bytes
+    mut out := List[u8]()
+    out.push(q[0])
+    out.push(q[1])
+    out.push_bytes(b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00")
+    out.push_bytes(q[12..q.len()])
+    out.push_bytes(b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x0a\x00\x00")
+    out.push(address.to_u8())
+    bytes.from_list(out)
+
+# The server `a`: an answer from another socket, one about another name, then its own.
+fn fake(a net.Udp, b net.Udp) !
+    d := a.recv(5000)?
+    got := d else return
+    q := got.data
+    b.send_to(got.from, reply(q, 66))?
+    mut other := q.to_list()
+    other[13] = 'z'.code().to_u8()
+    a.send_to(got.from, reply(bytes.from_list(other), 67))?
+    a.send_to(got.from, reply(q, 1))?
+
+fn main() !
+    a := net.udp("127.0.0.1:0")?
+    b := net.udp("127.0.0.1:0")?
+    w := spawn fake(a, b)
+    r := dns.query(a.addr(), "example.test", dns.A, 5000)?
+    for x in r.answers
+        print("{x.name} {x.ip()}")
+    w.wait()?

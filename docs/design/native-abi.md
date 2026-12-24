@@ -25,7 +25,8 @@ AIL functions use the platform's C convention (System V AMD64, AAPCS64), so an
 registers go on the stack, 8 bytes each, in order, the first lowest; the
 caller reserves a 16-byte-aligned area below its frame for them and frees it
 after the call, and the callee reads them above its frame record (ADR 0533).
-Float arguments beyond the eighth aren't supported yet. Callee-saved registers are
+Integer and float arguments past their registers share that area in argument
+order (#3013); C calls still take at most eight floats. Callee-saved registers are
 the platform's, plus **xmm8–xmm13 on x86-64** between AIL functions (ADR 0385;
 an `extern` call treats them as clobbered). Variadic C calls follow ADR 1031.
 AIL structs are passed between AIL functions by pointer; to C they pass by
@@ -109,7 +110,7 @@ an 8-byte box (the value, or its bits for a `float`); the heap lane gives the
 box kind 10. Built by `rt.box`, `rt.boxf`, `rt.box_bool`, read by
 `rt.unbox`, `rt.unboxf`, `rt.unbox_bool`. A box is never written after it is
 made, so `rt.box` and `rt.box_bool` hand out a shared box for the values -1
-to 1023 (global slot 31, pages outside the heap) and allocate only for others.
+to 1023 (global slot 5, pages outside the heap) and allocate only for others.
 
 **Results** (ADRs 0575, 0576). A function that can fail returns its success
 value (zero on failure); failure is the runtime's global slot 8 holding the
@@ -321,7 +322,8 @@ zeroed payload bytes with the header word before them; `rt.alloc_raw(n, kind)`
 skips the zeroing for blocks the caller fills before reading. `rt.init` reserves up
 to 16 GiB of address space (`mmap`, no-reserve; the size halves until it is
 accepted), cut into 16,960-byte pages with a page table (free, small page of class
-c, first or later page of a large span). Blocks up to 8192 bytes, header
+c, first or later page of a large span). A page starts 56 bytes into a cache line, so the payload of a
+block whose size is a multiple of 64 bytes starts a line (ADR 1158). Blocks up to 8192 bytes, header
 included, come from 36 size classes (16 to 256 in steps of 16, then four per
 doubling) with free lists; larger objects take whole pages. Failure to get
 memory traps `run.limit.2`.
@@ -341,7 +343,7 @@ block and the stack top; the runtime's slots are 0-63 and the program's constant
 **Global slots.** The runtime's globals are 64 eight-byte slots (`global(k)`,
 `Image.globals`): 0-15 `core.ail`, 16-31 the heap and collector, 32-39
 `os.ail` (status, scratch area, output descriptor, input buffer, terminal
-flag), 40 `net.ail` (the table of sockets, ADR 0830), 41 `net_http.ail` (the pool of idle HTTP connections, std.net.19), 42 `tls_client.ail` (the cache of trusted roots, ADR 0852), 44 `memtab.ail` (the table of `std.mem` blocks, unsafe.ptr.5-6), 48 `unwind.ail` (cleanups on a trap, own.uniq.3), 45-47, 49, 50 and 55 `limits.ail` (run limits, ADR 0726), 51 `policy.ail` (the `AIL_ALLOW` text, read once, eff.allow.1), 52-54 `fmt.ail` (the byte builder), 56 `instr.ail` (the hit table of an instrumented build, native.instr.2), 31 `err.ail` (the shared boxes of the `int` values -1 to 1023, which every present `int?`, `char?`, `bool?` and fieldless-enum optional of those values points to instead of a new box), the rest free (the concurrency slots of #194 take 16-24, channels 25-30). Each slot is a
+flag), 40 `net.ail` (the table of sockets, ADR 0830), 41 `net_http.ail` (the pool of idle HTTP connections, std.net.19), 42 `tls_client.ail` (the cache of trusted roots, ADR 0852), 44 `memtab.ail` (the table of `std.mem` blocks, unsafe.ptr.5-6), 48 `unwind.ail` (cleanups on a trap, own.uniq.3), 45-47, 49, 50 and 55 `limits.ail` (run limits, ADR 0726), 51 `policy.ail` (the `AIL_ALLOW` text, read once, eff.allow.1), 52-54 `fmt.ail` (the byte builder), 56 `instr.ail` (the hit table of an instrumented build, native.instr.2), 5 `err.ail` (the shared boxes of the `int` values -1 to 1023, which every present `int?`, `char?`, `bool?` and fieldless-enum optional of those values points to instead of a new box), the rest free (the concurrency slots of #194 take 16-24, channels 25-30). Each slot is a
 constant `NAME := N` read as `global(NAME)`; two names may share a slot only
 if the doc comment says it `shares` it (`TRAP_LEN` and `PARSE_OK`).
 `77592931:bootstrap/tests/native_globals.rs` fails on two names in one slot, a slot
@@ -593,9 +595,15 @@ of the runtime of a program whose source mentions `spawn `, `par for` or
   `ldar`, `stlr`, `swpal`, `ldaddal`, `casal` (LSE). Always sequentially
   consistent.
 - **Globals** 16–24: `TASKS` (the pool block), `MULTI` (1 once the pool
-  exists: `alloc` then uses the thread's cache and takes `ALLOC_LOCK` only to refill it), `ALLOC_LOCK`, `OUT_LOCK`,
-  `OUT_OWNER` and `OUT_DEPTH` (the reentrant output lock), `STACKS`. The image
+  exists: `alloc` then uses the thread's cache and takes `ALLOC_LOCK` only to refill it), `ARGC`, `OUT_LOCK`,
+  `OUT_OWNER` and `OUT_DEPTH` (the reentrant output lock), `STACKS`, `GC_REQ`. Slots 16–23 are one
+  cache line that every worker reads all the time, so the words that change often
+  (`ALLOC_LOCK`, 31, and the channel counts) are in 24–31. The image
   has 75 slots (68 to 74 are named in compiler/rt/native: `BR_DICT`, `GPU_ST`, `LANE_ISA`, `TLS_TICKETS`, `DOTPROD_OK`, `XS_SLOT`, `NET_STATS`; 64–67 are unused scratch slots, which `tests/native/driver/mem_write_read` writes).
+- **Thread slots.** What one thread writes all the time (its running task, the
+  mutexes it holds, its text builder, its pending failure and its network
+  counters) is in its own 128 bytes of the pool block (`P_SLOT`, `core.ail`),
+  so no worker's write takes a cache line that another reads.
 - **Task record** (8-byte words): 0 state (0 queued or running, 2 done,
   3 trapped), 1 function id, 2 result, 3 next in the queue, 4–6 the trap's
   kind and operands, 7 its head string, 8 its operator, 9 its source

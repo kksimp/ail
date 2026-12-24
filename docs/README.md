@@ -71,6 +71,8 @@ Design notes:
   on performance for systems and allocation-heavy code.
 - [design/automatic-parallelism.md](design/automatic-parallelism.md): using
   every core, SIMD and NPUs automatically without changing results.
+- [design/gfx3d-lighting-costs.md](design/gfx3d-lighting-costs.md): what each
+  `std.gfx3d` lighting effect costs a frame, and how a GPU's idle clock misleads.
 - [design/toolchain-constraints.md](design/toolchain-constraints.md): hard
   external limits on a fully custom toolchain.
 - [design/ai-author-wishlist.md](design/ai-author-wishlist.md): what would

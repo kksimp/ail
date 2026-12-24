@@ -4,8 +4,8 @@
 ## a URL. `Jar.request` and `Jar.get` do both around `net.request`, following
 ## redirects themselves so that every hop's cookies are sent and kept.
 ##
-## Not here: cookie rejection for public suffixes (a response may set a cookie for `com`),
-## and a size limit per host. A site is `psl.site_of` (std.net.94) for `SameSite`.
+## A site is `psl.site_of` (std.net.94) for `SameSite`. What a server can put
+## in a jar is bounded (std.net.20).
 use std.net
 use std.net.psl
 use std.time
@@ -31,6 +31,13 @@ pub struct Cookie
 pub struct Jar
     pub items List[Cookie]
     pub next_seq int
+
+## The limits of std.net.20: bytes of a name with its value, bytes of an
+## attribute value, cookies kept for one domain and in the whole jar.
+MAX_PAIR := 4096
+MAX_ATTR := 1024
+MAX_PER_DOMAIN := 180
+MAX_COOKIES := 3000
 
 ## An empty jar.
 pub fn new() Jar
@@ -62,7 +69,33 @@ fn parse_target(url str) Target
     mut path := after.split("#")[0].split("?")[0]
     if path == ""
         path = "/"
-    Target(scheme: scheme, host: host.to_lower(), path: path, authority: authority.to_lower())
+    Target(scheme: scheme, host: lower_ascii(host), path: path, authority: lower_ascii(authority))
+
+## `A` to `Z` in lower case and nothing else, as `std.url` does it: Unicode case
+## rules would make `\u{212A}` (Kelvin) the host letter `k`.
+fn lower_ascii(s str) str
+    mut upper := false
+    for c in s.chars()
+        if c >= 'A' and c <= 'Z'
+            upper = true
+    if not upper
+        return s
+    mut out := List[char]()
+    for c in s.chars()
+        k := c.code()
+        if k >= 65 and k <= 90
+            out.push(char.from_code(k + 32) else c)
+        else
+            out.push(c)
+    out.join("")
+
+## Whether `line` holds a control character other than a tab.
+fn has_control(line str) bool
+    for c in line.chars()
+        k := c.code()
+        if (k < 32 and k != 9) or k == 127
+            return true
+    false
 
 ## RFC 6265 5.1.4: the directory of a request path.
 fn default_path(path str) str
@@ -97,6 +130,8 @@ fn path_matches(request_path str, cookie_path str) bool
 
 fn month_number(name str) int
     months := ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+    if name.len() < 3
+        return 0
     short := name.to_lower().slice(0, 3)
     (months.index_of(short) else -2) + 1
 
@@ -158,13 +193,19 @@ fn parse_date(text str) int?
 ## dropped and the result is `false`. An already expired cookie removes the
 ## one it replaces.
 pub fn Jar.set_cookie(mut self, url str, line str) bool
+    self.put(url, line, false)
+
+fn Jar.put(mut self, url str, line str, script bool) bool
+    # std.net.20: a control character would end the `Cookie` header it goes into.
+    if has_control(line)
+        return false
     t := parse_target(url)
     pieces := line.split(";")
     pair := pieces[0]
     eq := pair.find("=") else return false
     name := pair.slice(0, eq).trim()
     value := pair.slice(eq + 1, pair.chars().len()).trim()
-    if name == ""
+    if name == "" or name.len() + value.len() > MAX_PAIR
         return false
     mut domain := t.host
     mut host_only := true
@@ -179,10 +220,20 @@ pub fn Jar.set_cookie(mut self, url str, line str) bool
         key := part.split("=")[0].trim().to_lower()
         at := part.find("=") else -1
         val := if at >= 0 then part.slice(at + 1, part.chars().len()).trim() else ""
+        if val.len() > MAX_ATTR
+            continue
         if key == "domain" and val != ""
-            d := val.to_lower().strip_prefix(".") else val.to_lower()
+            low := lower_ascii(val)
+            d := low.strip_prefix(".") else low
             if not domain_matches(t.host, d)
                 return false
+            # std.net.20, RFC 6265 5.3 step 5: no cookie for a whole public suffix; a
+            # host that is one itself keeps the cookie to itself.
+            # The suffix list drops a final `.`, so compare without it.
+            if psl.public_suffix(d) == (d.strip_suffix(".") else d)
+                if d != t.host
+                    return false
+                continue
             domain = d
             host_only = false
         elif key == "path" and val.starts_with("/")
@@ -204,13 +255,32 @@ pub fn Jar.set_cookie(mut self, url str, line str) bool
     # A cookie sent across sites must be Secure (as browsers require).
     if same_site == "none" and not secure
         return false
+    # std.net.20: what only a secure origin, or only the server, may do.
+    insecure := t.scheme != "https"
+    if (script and http_only) or (insecure and secure)
+        return false
+    lower_name := lower_ascii(name)
+    if lower_name.starts_with("__secure-") and not secure
+        return false
+    if lower_name.starts_with("__host-") and not (secure and host_only and path == "/")
+        return false
+    for c in self.items
+        if c.name != name
+            continue
+        same := c.domain == domain and c.path == path
+        if script and c.http_only and same
+            return false
+        overlaps := domain_matches(c.domain, domain) or domain_matches(domain, c.domain)
+        if insecure and c.secure and overlaps and path_matches(path, c.path)
+            return false
     now := time.now_ms()
     mut gone := false
     if age := max_age
         if age <= 0
             gone = true
         else
-            expires = now + age * 1000
+            # A server chooses the number: a hundred years is as long as it gets.
+            expires = now + age.min(3153600000) * 1000
     elif expires != 0 and expires <= now
         gone = true
     mut kept := List[Cookie]()
@@ -234,8 +304,28 @@ pub fn Jar.set_cookie(mut self, url str, line str) bool
             seq: seq,
         ))
         self.next_seq += 1
+        trim_jar(mut kept, domain)
     self.items = kept
     true
+
+## Drops the oldest cookie of `domain` past `MAX_PER_DOMAIN`, then the oldest
+## of all past `MAX_COOKIES` (std.net.20).
+fn trim_jar(mut kept List[Cookie], domain str)
+    mut same := 0
+    mut first := -1
+    for i in 0..kept.len()
+        if kept[i].domain == domain
+            same += 1
+            if first < 0 or kept[i].seq < kept[first].seq
+                first = i
+    if same > MAX_PER_DOMAIN
+        _ := kept.remove_at(first)
+    if kept.len() > MAX_COOKIES
+        mut oldest := 0
+        for i in 1..kept.len()
+            if kept[i].seq < kept[oldest].seq
+                oldest = i
+        _ := kept.remove_at(oldest)
 
 ## Stores every `Set-Cookie` of a response received from `url`.
 pub fn Jar.store(mut self, url str, r net.Response)
@@ -304,12 +394,10 @@ pub fn Jar.for_script(self, url str) Map[str, str]
     out
 
 ## A `document.cookie = line` assignment from a script at `url`: like
-## `set_cookie`, but a script cannot set `HttpOnly` (spec std.net.20).
+## `set_cookie`, but a script cannot set `HttpOnly`, nor replace or remove a
+## cookie that has it (spec std.net.20).
 pub fn Jar.set_from_script(mut self, url str, line str) bool
-    for attr in line.split(";")[1..]
-        if attr.trim().to_lower() == "httponly"
-            return false
-    self.set_cookie(url, line)
+    self.put(url, line, true)
 
 ## How many cookies are stored.
 pub fn Jar.len(self) int
@@ -320,7 +408,13 @@ pub fn Jar.clear(mut self)
     self.items = []
 
 fn resolve(base str, location str) str
-    if location.contains("://")
+    # Absolute only when a scheme comes first: `/in?next=https://h` is relative.
+    parts := location.split("://")
+    if parts.len() > 1
+        and parts[0] != ""
+        and not parts[0].contains("/")
+        and not parts[0].contains("?")
+        and not parts[0].contains("#")
         return location
     t := parse_target(base)
     if location.starts_with("//")
@@ -336,8 +430,8 @@ fn resolve(base str, location str) str
 ## `Set-Cookie` lines stored (spec std.net.21). Redirects of `GET` and `HEAD`
 ## are followed here, up to `opts.max_redirects`, so each hop sends and
 ## stores its own cookies; a `Cookie` header the program set is kept and the
-## jar's cookies are added to it. The `Cookie` header is not sent to a host
-## other than the first one's unless the jar holds cookies for it.
+## jar's cookies are added to it. A redirect that leaves the first origin takes
+## neither the program's `Cookie` header nor its `Authorization` along.
 pub fn Jar.request(mut self, method str, url str, opts net.Options) net.Response ! net.NetError
     mut o := opts
     o.max_redirects = 0
@@ -346,17 +440,21 @@ pub fn Jar.request(mut self, method str, url str, opts net.Options) net.Response
     mut cur := url
     first := parse_target(url)
     mut hops := 0
+    mut left := false
     while true
         mut hop := o
         hop.headers = {}
+        here := parse_target(cur)
+        # What the program set goes only to the origin it asked for: once a redirect has
+        # left it, `Cookie` and `Authorization` stay behind, as in `net.request`.
+        if here.scheme != first.scheme or here.authority != first.authority
+            left = true
         for k in o.headers.keys()
-            if k.to_lower() != "cookie"
+            name := k.to_lower()
+            if name != "cookie" and not (left and name == "authorization")
                 hop.headers[k] = o.headers[k]
         jar_part := self.header(cur)
-        # What the program set goes only to the origin it asked for.
-        here := parse_target(cur)
-        mine := if here.scheme == first.scheme
-            and here.authority == first.authority then given else ""
+        mine := if left then "" else given
         both := [p for p in [mine, jar_part] if p != ""].join("; ")
         if both != ""
             hop.headers["Cookie"] = both

@@ -83,7 +83,7 @@ fn Checker.split_sites(self) List[SplitSite]
 ## How many leading statements of the body form the head, or 0: the longest
 ## head that splits.
 fn split_point(
-    cx ParContext,
+    cx ref ParContext,
     f ast.FnDecl,
     refs bool,
     var str,
@@ -103,7 +103,7 @@ fn split_point(
 
 ## Whether the first `n` statements of `body` split off as the head (conc.par.20).
 fn split_ok(
-    cx ParContext,
+    cx ref ParContext,
     f ast.FnDecl,
     refs bool,
     var str,
@@ -156,6 +156,11 @@ fn split_ok(
     # A call in the tail may write through a `ref` the head reads.
     if refs and tail_writes.contains("#call")
         return false
+    # So may a write in the tail itself, to a cell reached from a name the head doesn't read.
+    mut w := Walked(direct: Map[str, str](), calls: [], via_ref: false, hidden_ref: false)
+    w.block(cx.prog, cx.fx, tail)
+    if may_write_ref(cx, w)
+        return false
     # The tail may not leave the loop: the head ran ahead for later iterations.
     mut scan := new_scan(cx, var, is_range(iter))
     scan.block(tail)
@@ -165,7 +170,7 @@ fn split_ok(
     true
 
 ## Whether a `#fn:NAME` mark names a free function that is heavy (`heavy_fn`).
-fn heavy_calls(cx ParContext, marks Set[str]) bool
+fn heavy_calls(cx ref ParContext, marks Set[str]) bool
     for m in marks
         if m.starts_with("#fn:")
             if i := cx.fx.free.get(m.slice(4, m.len()))

@@ -1,0 +1,26 @@
+## std.sqlite.6: a file whose b-tree reaches a page twice is refused at once; here
+## 4 KB would otherwise be walked about 101^7 times.
+
+fn main()
+    mut xs := bytes.zeros(512 * 8).to_list()
+    head := "SQLite format 3\u{0}".to_bytes()
+    for i in 0..head.len()
+        xs[i] = head[i]
+    xs[16] = 2
+    # Pages 1 to 7 are interior table pages whose 101 children are all the next page.
+    for p in 1..8
+        start := (p - 1) * 512
+        base := if p == 1 then 100 else start
+        xs[base] = 5
+        xs[base + 4] = 100
+        xs[base + 11] = (p + 1).to_u8()
+        for i in 0..100
+            xs[base + 12 + 2 * i] = 1
+            xs[base + 13 + 2 * i] = 144
+        xs[start + 400 + 3] = (p + 1).to_u8()
+    # Page 8 is an empty leaf.
+    xs[7 * 512] = 13
+    _ := sqlite.open(bytes.from_list(xs)) else err
+        print(err)
+        return
+    print("opened")

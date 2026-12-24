@@ -44,7 +44,7 @@ fn Run.red(mut self, name str, why str)
     print("RED {name}")
     mut n := 0
     for l in why.lines()
-        if n < 4
+        if n < 8
             print(l)
         n += 1
 
@@ -137,7 +137,7 @@ fn Run.mir(mut self)
                 self.red(case, "differs from the expected output; got:\n{problems.join("\n")}")
     # ADR 0722: each `native.subset.1` problem is followed by its `help:` line. Every help
     # form of subset_help.ail is native now (its .mir golden), so this uses a refused program
-    # (a function with more than 8 float parameters, still outside the subset; ADR 1109).
+    # (a type with two methods of one name, still outside the subset; ADR 1109).
     self.checks += 1
     case := "tests/native/subset_ext.ail"
     r := comp("mir {case}")
@@ -193,6 +193,13 @@ fn first_diff(want str, got str, want_status int, got_status int) str
             return "line {i + 1}: golden `{a}`, native `{b}`; exit {want_status} vs {got_status}"
     "same lines, exit {want_status} vs {got_status}"
 
+## The first lines of what a program wrote to standard error, for `Run.red`, which cuts a failure short: a trap's
+## message is there and nowhere else.
+fn stderr_head(err str) str
+    if err.trim().is_empty()
+        return "\nstderr: empty"
+    "\nstderr: {err.trim().lines().take(3).join("\n  ")}"
+
 ## One program of tests/native/run against `ail run`: stdout, exit status, and the trap report.
 fn nx_match(
     case str,
@@ -226,7 +233,7 @@ fn nx_match(
         want_status := status.trim().to_int() else 1
         if want_out == got.out and want_status == got.status
             return none
-        return "{case}: differs from its golden: {first_diff(want_out, got.out, want_status, got.status)}\n--- golden (exit {want_status}):\n{want_out}\n--- native (exit {got.status}):\n{got.out}{got.err}"
+        return "{case}: differs from its golden: {first_diff(want_out, got.out, want_status, got.status)}{stderr_head(got.err)}\n--- golden (exit {want_status}):\n{want_out}\n--- native (exit {got.status}):\n{got.out}{got.err}"
     "{case}: no golden in tests/native/golden: run `ail run tools/gate/goldens.ail freeze {stem}`"
 
 ## ADR 0814: the chunk's programs built in one `build-many` run, so the compiler loads once.

@@ -231,10 +231,10 @@ fn Lower.is_error_expr(self, e ast.Expr) bool
     match e
         Call(callee, _, _) => self.is_error_callee(callee)
         Member(recv, _, _) => self.is_error_type_name(recv)
-        Method(recv, name, _, _) => self.is_error_type_name(recv)
+        Method(recv, name, at, _) => self.is_error_type_name(recv)
             or self.is_module_error(recv, name)
             or self.is_net_error(recv, name)
-            or self.method_returns_error(recv, name)
+            or self.method_returns_error(recv, name, at)
         Name(n, _) => self.is_error_variant(n) or self.local_is_error(n)
         _ => false
 
@@ -326,10 +326,12 @@ fn Lower.fallible_call(self, e ast.Expr) bool
                     _,
                 ) => generic_fails(self.callee_key(n)) or generic_fails("std.{self.callee_key(n)}")
                 _ => fn_value_fails(callee)
-        Method(recv, name, _, _) => os_fails(recv, name)
-            or self.method_fails(recv, name)
-            or self.net_fails(recv, name)
-            or self.generic_member_fails(recv, name)
+        Method(recv, name, at, _) =>
+            if on := self.trait_call_on(e)
+                return self.fallible_call(on)
+            if os_fails(recv, name) or self.method_fails(recv, name, at)
+                return true
+            self.net_fails(recv, name, at) or self.generic_member_fails(recv, name)
         _ => false
 
 ## `G[A].f(...)` of a generic type whose function `f` can fail.
@@ -347,14 +349,14 @@ fn Lower.generic_member_fails(self, recv ast.Expr, name str) bool
             t.elem() != none and generic_fails("List.{name}")
         _ => false
 
-## The signature key of `x.name(...)` when `x` is an imported module or a local
+## The signature key of `x.name(...)` (`name` at `at`) when `x` is an imported module or a local
 ## struct or enum value.
-fn Lower.method_key(self, recv ast.Expr, name str) str?
+fn Lower.method_key(self, recv ast.Expr, name str, at ast.Pos) str?
     if m := module_name(recv)
         return "{m}.{name}"
     # `Type.f(...)`, a function of a type (an associated one such as `from_json`).
     if a := assoc_owner(recv)
-        return "{a}.{name}"
+        return self.meant_key(a, name, at)
     if t := type_name(recv)
         return "{t}.{name}"
     if en := enum_ref(recv)
@@ -363,19 +365,19 @@ fn Lower.method_key(self, recv ast.Expr, name str) str?
     if k := self.ctor_key(recv)
         return "{k}.{name}"
     match self.recv_ty(recv)?
-        Struct(s) => "{s}.{name}"
-        Enum(s) => "{s}.{name}"
+        Struct(s) => self.meant_key(s, name, at)
+        Enum(s) => self.meant_key(s, name, at)
         # `r.m()` on a `ref S`: the method of the struct (own.ref.3).
         Ref(inner) =>
             match inner
-                Struct(s) => "{s}.{name}"
+                Struct(s) => self.meant_key(s, name, at)
                 _ => none
         # `x.m()` on an `any T` (trait.any.1): every implementation has the trait's
         # signature, so the first one says whether the call can fail (ADR 1109).
         Any(t) =>
             owners := traits.impls.get(t)?
             one := owners.first()?
-            "{one}.{name}"
+            self.trait_method_key(one, t, name)
         _ => none
 
 ## The type `S` of a constructor call `S(...)`.
@@ -423,12 +425,14 @@ fn Lower.recv_ty(self, e ast.Expr) Ty?
             t := self.recv_ty(x)?
             # `f()?` of a call that can fail has the call's own type (#2759).
             if self.fallible_call(x) then t else t.opt_inner()
-        Method(r, n, _, _) =>
+        Method(r, n, at, _) =>
+            if on := self.trait_call_on(e)
+                return self.recv_ty(on)
             # `m.S(...)`, a constructor of another module's struct (#2287).
             if m := module_name(r)
                 if k := type_key("{m}.{n}")
                     return Ty.Struct(k)
-            key := self.method_key(r, n)?
+            key := self.method_key(r, n, at)?
             sigs.get(key)?.ret
         # `f(...)`, a call of a function, so `f(...).m() else` finds `m` (#2287).
         Call(c, _, _) =>
@@ -438,29 +442,47 @@ fn Lower.recv_ty(self, e ast.Expr) Ty?
                         return none
                     self.callee_sig(n)?.ret
                 _ => none
+        # `(if c then a else b).m() else`: every branch has the same type (#3025).
+        If(branches, els, _, _) =>
+            for b in branches
+                if t := self.block_ty(b.body)
+                    return t
+            self.block_ty(els?)
+        OrElse(x, _, _) =>
+            t := self.recv_ty(x)?
+            if self.fallible_call(x) then t else t.opt_inner()
         _ => none
 
-fn Lower.method_returns_error(self, recv ast.Expr, name str) bool
-    key := self.method_key(recv, name) else return false
+## The type of a block's value, when `recv_ty` can tell it.
+fn Lower.block_ty(self, body List[ast.Stmt]) Ty?
+    n := body.len()
+    if n == 0
+        return none
+    match body[n - 1]
+        Eval(e) => self.recv_ty(e)
+        _ => none
+
+fn Lower.method_returns_error(self, recv ast.Expr, name str, at ast.Pos) bool
+    key := self.method_key(recv, name, at) else return false
     s := sigs.get(key) else return false
     self.returns_error(s)
 
 ## Whether `x.name(...)` is a method of a `net.Conn` or `net.Listener` that
 ## can fail.
-fn Lower.net_fails(self, recv ast.Expr, name str) bool
-    key := self.method_key(recv, name) else return false
+fn Lower.net_fails(self, recv ast.Expr, name str, at ast.Pos) bool
+    key := self.method_key(recv, name, at) else return false
     net_method_fails(key)
 
-fn Lower.method_fails(self, recv ast.Expr, name str) bool
+fn Lower.method_fails(self, recv ast.Expr, name str, at ast.Pos) bool
     if m := module_name(recv)
         # A generic function of a std module written in AIL is keyed `std.csv.read_as`, written `csv.read_as[T](..)`.
         s := sigs.get("{m}.{name}") else return generic_fails("{m}.{name}")
             or generic_fails("std.{m}.{name}")
         return s.fails
-    key := self.method_key(recv, name) else return false
+    key := self.method_key(recv, name, at) else return false
     s := sigs.get(key) else
         # `T.from_json(x)` with `T` a list: the instance is declared when it is called.
-        return key.starts_with("List[") and generic_fails("List.{name}")
+        return key.starts_with("List[") and generic_fails("List.{key.split("].").last() else name}")
     s.fails
 
 ## Whether the function being lowered can fail and has no success value: its
@@ -478,7 +500,9 @@ fn Lower.tail_error(mut self, e ast.Expr) bool
     start := match e
         Call(callee, _, _) => expr_pos(callee)
         _ => tail_pos
-    fails and self.is_error_expr(e) and self.lower_fail_return(e, start)
+    fails
+        and (self.is_error_expr(e) or self.union_scrutinee(e) != none or is_wait_call(e) and self.waits_on_task(e))
+        and self.lower_fail_return(e, start)
 
 ## `return E(...)` in a function that can fail: build the error, record its
 ## display text and the value, and leave (ADR 0804).
@@ -488,6 +512,14 @@ fn Lower.lower_fail_return(mut self, value ast.Expr?, pos ast.Pos) bool
         return true
     if fails and self.fallible_call(e)
         return self.return_fallible_call(e, pos)
+    if self.rethrow_text_error(e, pos)
+        return true
+    # `return t.wait()`: the task's failure passes on, as with `t.wait()?` (conc.task.6).
+    if fails and is_wait_call(e) and self.waits_on_task(e)
+        v := self.lower_try(e, none, pos) else return true
+        defer_all()
+        finish(return_of(if ret.is_unit() then -1 else convert(v, ret, pos)))
+        return true
     if not self.is_error_expr(e)
         return false
     if not fails
@@ -970,7 +1002,9 @@ fn Lower.error_type_of_call(self, e ast.Expr) Ty
                     k := self.callee_key(n)
                     fn_errs.get(k) else fn_errs.get("std.{k}") else Ty.Unknown
                 _ => fn_value_err(callee)
-        Method(recv, name, _, _) =>
+        Method(recv, name, at, _) =>
+            if on := self.trait_call_on(e)
+                return self.error_type_of_call(on)
             match recv
                 TypeArgs(n, _, _) =>
                     if n == "List"
@@ -993,7 +1027,7 @@ fn Lower.error_type_of_call(self, e ast.Expr) Ty
                 return Ty.Struct(if m == "proc" then PROC_ERROR else IO_ERROR)
             if m := module_name(recv)
                 return fn_errs.get("{m}.{name}") else fn_errs.get("std.{m}.{name}") else Ty.Unknown
-            key := self.method_key(recv, name) else return Ty.Unknown
+            key := self.method_key(recv, name, at) else return Ty.Unknown
             if net_method_fails(key)
                 return Ty.Struct(NET_ERROR)
             fn_errs.get(key) else Ty.Unknown

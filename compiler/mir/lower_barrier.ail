@@ -52,10 +52,10 @@ WB_FRESH := [
     "rt.list_new_fors",
 ]
 
-pub fn gc_barriers(mut m Module)
+## Whether the program's stores get barriers: in a low-pause build.
+fn gc_barriers_on(m Module) bool
     if not gc_lowpause_module(m)
-        return
-    always := (env.get("AIL_GC_BARRIERS") else "") == "always"
+        return false
     mut found := 0
     mut rt := false
     for f in m.funcs
@@ -64,12 +64,10 @@ pub fn gc_barriers(mut m Module)
         rt = rt or f.name.starts_with("rt.")
     # A listing of the MIR without the runtime (`ail run compiler mir`) links nothing.
     if not rt
-        return
+        return false
     if found < 2
         unreachable("native.build.2: a low-pause build without {GC_WB} and {GC_WB_RANGE}")
-    for k in 0..m.funcs.len()
-        if not m.funcs[k].name.starts_with("rt.")
-            wb_func(mut m.funcs[k], always)
+    true
 
 ## A `wbar` before each store of `f` that may overwrite a heap pointer in an
 ## object older than the mark.

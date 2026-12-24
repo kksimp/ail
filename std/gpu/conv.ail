@@ -67,8 +67,11 @@ pub fn open(dev gpu.Device) Conv ! gpu.GpuError
     # Metal leaves a thread's 8 x 8 loops as loops, its sums indexed in memory: 10 times slower
     unroll := if metal then "#define CV_UNROLL _Pragma(\"clang loop unroll(full)\")\n" else ""
     tm := if metal and tile != "128" then 64 else 128
-    narrow := dev.pipeline("#define CV_TM 256\n#define CV_TN 16\n{CONV_MSL}", "conv_win_f32")?
-    wide := dev.pipeline("{unroll}#define CV_TM {tm}\n{CONV_MSL}", "conv_win_f32")?
+    thin := "#define CV_TM 256\n#define CV_TN 16\n{CONV_MSL}"
+    rest := "{unroll}#define CV_TM {tm}\n{CONV_MSL}"
+    dev.translate([(thin, "conv_win_f32"), (rest, "conv_win_f32")])
+    narrow := dev.pipeline(thin, "conv_win_f32")?
+    wide := dev.pipeline(rest, "conv_win_f32")?
     Conv(wide: wide, narrow: narrow, tm: tm, tn: 128)
 
 ## The job of one product (std.gpu.67): weights `w` (`heads * k` f32), activations `x`, bias `b` (`heads`), snake
@@ -247,6 +250,25 @@ pub fn open2(dev gpu.Device, kind Kind2) Conv2 ! gpu.GpuError
     if kind.half and kind.split
         return gpu.GpuError(why: "std.gpu.69: `half` and `split` are two ways to use tensor cores; take one")
     port := dev.spirv()
+    dev.translate(kernels2(dev, kind))
+    mut tiles := List[Tile2]()
+    for c in picks2(dev, kind)
+        tiles.push(Tile2(
+            p: dev.pipeline(text2(kind, c, port), "conv2d")?,
+            bm: c.bm,
+            bn: c.bn,
+            threads: if c.plain or c.ck > 0 then 256 else 128,
+            upto: c.upto,
+        ))
+    Conv2(tiles: tiles, kind: kind)
+
+## The kernels `open2` compiles for `kind`, for `dev.translate` with those of other modules (std.gpu.69).
+pub fn kernels2(dev gpu.Device, kind Kind2) List[(str, str)]
+    [(text2(kind, c, dev.spirv()), "conv2d") for c in picks2(dev, kind)]
+
+## The tiles of `kind` on `dev`, or the one `AIL_GPU_TILE` asks for.
+fn picks2(dev gpu.Device, kind Kind2) List[Cut2]
+    port := dev.spirv()
     knob := (env.get("AIL_GPU_TILE") else "").split("x")
     coop := port and dev.coop_matrix()
     mut cs := cuts2(kind, port, coop, dev.cuda())
@@ -267,16 +289,7 @@ pub fn open2(dev gpu.Device, kind Kind2) Conv2 ! gpu.GpuError
             upto: ANY2,
             ck: knob[2].to_int() else 32,
         )]
-    mut tiles := List[Tile2]()
-    for c in cs
-        tiles.push(Tile2(
-            p: dev.pipeline(text2(kind, c, port), "conv2d")?,
-            bm: c.bm,
-            bn: c.bn,
-            threads: if c.plain or c.ck > 0 then 256 else 128,
-            upto: c.upto,
-        ))
-    Conv2(tiles: tiles, kind: kind)
+    cs
 
 fn bits2(x float) int
     mut l := List[u8]()

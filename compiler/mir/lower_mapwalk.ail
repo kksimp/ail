@@ -1,0 +1,87 @@
+## `for k, v in m` with no key and value lists (type.map.5, type.tuple.5,
+## native.map.1). The general path takes both as lists when the loop starts, so
+## that the body may change `m`: 16 bytes an entry, allocated and copied at
+## every loop. When the body does not change `m` and the names bound are values
+## with no copy of their own (numbers, `bool`, `char`, `str`), the loop walks
+## the entry slots of the table itself, skipping removed ones.
+##
+## The layout read here is the one `compiler/rt/native/map.ail` documents.
+## `AIL_OPT_OFF=mapwalk` keeps the lists.
+use ast
+
+fn map_walk_ty(t Ty) bool
+    match t
+        Int | Bool | Char | Str | Float | Sized => true
+        _ => false
+
+## Lower the loop and say true, or false with nothing emitted.
+fn Lower.map_walk(mut self, iter ast.Expr, m Val, body List[ast.Stmt], fpos ast.Pos) bool
+    if is_rt or opt_off("mapwalk") or body.len() == 0
+        return false
+    name := match iter
+        Name(n, _) => n
+        _ => return false
+    if self.lookup(name) == none or block_mutates(body, name)
+        return false
+    kt := match m.ty
+        Map(k, _) => k
+        _ => return false
+    vt := match m.ty
+        Map(_, v) => v
+        _ => return false
+    pair := match body[0]
+        LetTuple(ns, _, _) => ns
+        _ => return false
+    if pair.len() != 2
+        return false
+    for i in 0..2
+        b := pair[i]
+        if b.name != "_" and (b.mutable or not map_walk_ty(if i == 0 then kt else vt))
+            return false
+    self.scopes.push(Map[str, str]())
+    nvars += 1
+    id := nvars
+    # The table stays held for the whole loop.
+    declare("#fm{id}", m.ty, m.id)
+    ikey := "#i{id}"
+    var_ty[ikey] = Ty.Int
+    write_var(ikey, cur, konst(0, Ty.Int))
+    table := self.addr_copy(m.id, Ty.Int)
+    used := self.word_at(table, 8)
+    head := new_block()
+    jump(head, [])
+    cur = head
+    i := read_var(ikey, head)
+    inner := new_block()
+    live := new_block()
+    latch := new_block()
+    exit := new_block()
+    branch(op("lt", [i, used], Ty.Bool), inner, [], exit, [])
+    seal(inner)
+    cur = inner
+    e := op("add", [self.word_at(table, 40), op("mul", [i, konst(24, Ty.Int)], Ty.Int)], Ty.Int)
+    # A removed entry's hash is -1.
+    branch(op("ge", [self.word_at(e, 0), konst(0, Ty.Int)], Ty.Bool), live, [], latch, [])
+    seal(live)
+    cur = live
+    for k in 0..2
+        b := pair[k]
+        if b.name != "_"
+            t := if k == 0 then kt else vt
+            # The key is the word before the value `entry_value` reads.
+            at := if k == 0 then op("sub", [e, konst(8, Ty.Int)], Ty.Int) else e
+            declare(b.name, t, self.entry_value(at, t))
+            borrowed.add(self.lookup(b.name) else "")
+    loops.push(Loop(cont: latch, exit: exit, at: fpos))
+    lower_block(body[1..], false)
+    loops.pop()
+    jump(latch, [])
+    seal(latch)
+    cur = latch
+    write_var(ikey, cur, op("add", [read_var(ikey, latch), konst(1, Ty.Int)], Ty.Int))
+    jump(head, [])
+    seal(head)
+    seal(exit)
+    cur = exit
+    self.scopes.pop()
+    true

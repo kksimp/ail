@@ -28,6 +28,8 @@ pub fn registers() codegen.Target
     )
 
 INT_ARGS := [7, 6, 2, 1, 8, 9]
+## Float parameters passed in registers, xmm0-xmm7.
+FLOAT_ARGS := 8
 ## The runtime global holding the stack limit (`rt.STACK_LIMIT`, ADR 0535).
 STACK_LIMIT := 15
 
@@ -149,7 +151,10 @@ pub fn generate(mut m mir.Module) codegen.Image
     img.code = a.code
     for fx in a.fixups
         img.relocs.push(codegen.Reloc(at: fx.at, kind: "rel32", sym: fx.sym, tail: fx.tail))
+    mut late := mir.take_late(mut m)
     for i in 0..m.funcs.len()
+        late.finish(mut m, i)
+        codegen.add_sites(sites, m)
         if is_kernel(m.funcs[i].name)
             gen_kernel(mut img, m.funcs[i].name)
         else
@@ -172,7 +177,8 @@ fn gen_func(mut img codegen.Image, m mir.Module, sites ref codegen.Sites, f0 mir
         for i in blk.insts
             if codegen.is_remat(i) or i.op == "vconst"
                 remat[i.dst] = i
-            for u in i.operands()
+            for op_k in 0..i.argc()
+                u := i.arg(op_k)
                 uses[u] += 1
         for u in blk.term.uses()
             uses[u] += 1
@@ -571,14 +577,15 @@ fn Gen.entry_moves(mut self)
     mut nf := 0
     for p in self.f.params
         if self.f.vals[p].is_float()
-            moves.push(Move(
-                dst: self.loc[p],
-                src: codegen.FLOAT_BASE + nf,
-                imm: 0,
-                sym: "",
-                float: true,
-                vec: 0,
-            ))
+            if nf < FLOAT_ARGS
+                moves.push(Move(
+                    dst: self.loc[p],
+                    src: codegen.FLOAT_BASE + nf,
+                    imm: 0,
+                    sym: "",
+                    float: true,
+                    vec: 0,
+                ))
             nf += 1
         elif ni < INT_ARGS.len()
             moves.push(Move(
@@ -591,16 +598,26 @@ fn Gen.entry_moves(mut self)
             ))
             ni += 1
     self.parallel(moves)
-    # Integer parameters after the sixth are on the stack, above the return
-    # address (native-abi.md §1).
+    # Integer parameters after the sixth and float ones after the eighth are on
+    # the stack above the return address, in parameter order (native-abi.md §1).
+    mut ints := 0
+    mut floats := 0
     mut k := 0
     for p in self.f.params
-        if not self.f.vals[p].is_float()
-            if k >= INT_ARGS.len()
+        if self.f.vals[p].is_float()
+            if floats >= FLOAT_ARGS
+                d := self.out_xmm(p, X0)
+                self.a.vmovsd_rm(d, at(RBP, 16 + 8 * k))
+                self.put_xmm(p, d)
+                k += 1
+            floats += 1
+        else
+            if ints >= INT_ARGS.len()
                 d := self.out_gpr(p, S0)
-                self.a.mov_rm(d, at(RBP, 16 + 8 * (k - INT_ARGS.len())))
+                self.a.mov_rm(d, at(RBP, 16 + 8 * k))
                 self.put_gpr(p, d)
-            k += 1
+                k += 1
+            ints += 1
 
 # ---- blocks ----
 
@@ -1335,9 +1352,11 @@ fn Gen.arith(mut self, i mir.Inst)
             return
     if i.op == "sub" and i.site < 0 and is_reg(self.loc[x])
         if k := ky
-            self.a.lea(d, at(self.loc[x], 0 - k))
-            self.put_gpr(i.dst, d)
-            return
+            # The displacement is `-k`, which is past 32 bits for the smallest 32-bit `k`.
+            if fits32(0 - k)
+                self.a.lea(d, at(self.loc[x], 0 - k))
+                self.put_gpr(i.dst, d)
+                return
     # Into the result's register when that leaves `x` and `y` intact.
     mut r := if d != S1 and d != self.loc[x] and d != self.loc[y] then d else S1
     # An unchecked `n * k` writes its result over `n`: `imul d, n, k` allows it.
@@ -1453,6 +1472,13 @@ fn Gen.divide(mut self, i mir.Inst)
         if i.site >= 0
             self.a.test_rr(S0, S0)
             self.a.jcc(CC_E, self.stub(1, x, y, i.site, sym))
+        if i.name == "u32" and not mir.opt_off("div32")
+            # native.div.1, proven by the value ranges: no divisor of -1 either.
+            self.a.mov_rr(RAX, self.gpr(x, RAX))
+            self.a.mov_ri(RDX, 0)
+            self.a.div32(S0)
+            self.put_gpr(i.dst, if i.op == "div" then RAX else RDX)
+            return
         go := self.a.label()
         self.a.alu_ri("cmp", S0, -1)
         self.a.jcc(CC_NE, go)
@@ -1467,10 +1493,28 @@ fn Gen.divide(mut self, i mir.Inst)
             self.a.jmp(done)
         self.a.bind(go)
     self.a.mov_rr(RAX, self.gpr(x, RAX))
-    self.a.cqo()
-    self.a.idiv(S0)
+    if mir.opt_off("div32")
+        self.a.cqo()
+        self.a.idiv(S0)
+    else
+        self.short_divide(done)
     self.a.bind(done)
     self.put_gpr(i.dst, if i.op == "div" then RAX else RDX)
+
+## rax by r10, to rax and rdx (native.div.1). When both are in 0 .. 2^32 the 32-bit `div` gives the same quotient and
+## remainder, and is several times faster than a 64-bit `idiv` on Intel cores before Ice Lake. The test
+## leaves rdx zero, the upper half `div` wants. `AIL_OPT_OFF=div32` keeps the `idiv` alone.
+fn Gen.short_divide(mut self, done int)
+    wide := self.a.label()
+    self.a.mov_rr(RDX, RAX)
+    self.a.alu_rr("or", RDX, S0)
+    self.a.shift_ri("shr", RDX, 32)
+    self.a.jcc(CC_NE, wide)
+    self.a.div32(S0)
+    self.a.jmp(done)
+    self.a.bind(wide)
+    self.a.cqo()
+    self.a.idiv(S0)
 
 ## `a.mul_hi(b)` (type.num.22): the high 64 bits of the unsigned 128-bit product, in rdx. The second
 ## operand is copied to r10 first: either may be in rax or rdx, the instruction's own registers.
@@ -1639,12 +1683,13 @@ fn Gen.push(mut self, i mir.Inst)
 ## The grow calls of the function's pushes, each returning to its push.
 ## Whether the function has a `Vec2` or `Vec4` value.
 fn Gen.has_vecs(self) bool
-    for t in self.f.vals
-        if t.is_vec()
+    for v in 0..self.f.vals.len()
+        if self.f.vals[v].is_vec()
             return true
     false
 
 fn Gen.gen_colds(mut self)
+    wide := self.has_vecs()
     for c in self.colds
         self.a.bind(c.slow)
         # The runtime may use any caller-saved register: keep ours around it.
@@ -1659,7 +1704,7 @@ fn Gen.gen_colds(mut self)
             self.a.push(r)
         # A function with vector values saves each register whole, 32 bytes (a `Vec4` may sit in a
         # caller-saved register across this call, native.vec.5); otherwise the low 8 bytes, as ever.
-        step := if self.has_vecs() then 32 else 8
+        step := if wide then 32 else 8
         mut size := step * floats.len()
         if (size + 8 * ints.len()) % 16 != 0
             size += 8
@@ -1738,16 +1783,17 @@ fn Gen.call_out(mut self, i mir.Inst)
                 moves.push(self.move_of(codegen.FLOAT_BASE + k - 1, v))
             else
                 moves.push(self.move_of(WIN_INT_ARGS[k - 1], v))
-        elif self.f.vals[v].is_float()
+        elif self.f.vals[v].is_float() and nf < FLOAT_ARGS
             moves.push(self.move_of(codegen.FLOAT_BASE + nf, v))
             nf += 1
-        elif ni < INT_ARGS.len()
+        elif not self.f.vals[v].is_float() and ni < INT_ARGS.len()
             moves.push(self.move_of(INT_ARGS[ni], v))
             ni += 1
         else
             extra.push(v)
-    # Integer arguments after the sixth go on the stack, the seventh lowest,
-    # in a 16-byte multiple (native-abi.md §1).
+    # Integer arguments after the sixth and float ones after the eighth go on
+    # the stack in argument order, the first lowest, in a 16-byte multiple
+    # (native-abi.md §1).
     shadow := if winc then 32 else 0
     room := (shadow + 8 * extra.len() + 15) / 16 * 16
     if room > 0
@@ -2034,6 +2080,7 @@ fn Gen.prim(mut self, i mir.Inst)
             if i.name != "bswap64"
                 self.a.shift_ri("shr", d, if i.name == "bswap16" then 48 else 32)
             self.put_gpr(i.dst, d)
+        "vrun" | "vrun_end" => self.vrun(i)
         "clz64" | "ctz64" | "popcnt64" =>
             # The bit counts (type.num.17): one `lzcnt`, `tzcnt` or `popcnt`.
             code := if i.name == "clz64" then 189 else if i.name == "ctz64" then 188 else 184
@@ -2061,12 +2108,14 @@ fn Gen.prim(mut self, i mir.Inst)
 ## holds one byte per element, other lists 8 (native-abi.md §2).
 fn Gen.list_index(mut self, i mir.Inst, size int) Mem
     l := self.gpr(i.arg(0), S0)
+    # A constant index whose byte offset fits the displacement (a list past 2 GB has others).
     if k := self.imm32(i.arg(1))
-        if i.site >= 0
-            self.a.alu_mi("cmp", at(l, 0), k)
-            self.a.jcc(CC_BE, self.stub(3, i.arg(1), i.arg(0), i.site, ""))
-        self.a.mov_rm(S0, at(l, 16))
-        return at(S0, size * k)
+        if fits32(size * k)
+            if i.site >= 0
+                self.a.alu_mi("cmp", at(l, 0), k)
+                self.a.jcc(CC_BE, self.stub(3, i.arg(1), i.arg(0), i.site, ""))
+            self.a.mov_rm(S0, at(l, 16))
+            return at(S0, size * k)
     x := self.gpr(i.arg(1), RAX)
     if i.site >= 0
         self.a.alu_rm("cmp", x, at(l, 0))
@@ -2130,7 +2179,8 @@ fn Gen.list_set(mut self, i mir.Inst)
 fn Gen.indexed_mem(mut self, i mir.Inst) Mem
     b := self.gpr(i.arg(0), S0)
     if k := self.imm32(i.arg(1))
-        return at(b, i.imm * (k + i.elem_off()))
+        if fits32(i.imm * (k + i.elem_off()))
+            return at(b, i.imm * (k + i.elem_off()))
     at_index(b, self.gpr(i.arg(1), S1), i.imm, i.imm * i.elem_off())
 
 fn Gen.indexed_load(mut self, i mir.Inst)
@@ -2203,7 +2253,7 @@ fn Gen.needs_reg(self, v int, w int) bool
         return false
     if w == 1
         return self.imm(v) == none
-    if w == 8
+    if w == 8 or w == 4
         return self.imm32(v) == none
     true
 
@@ -2215,7 +2265,10 @@ fn Gen.store_w(mut self, mem Mem, v int, w int)
     elif w == 2
         self.a.mov16_mr(mem, self.gpr(v, RAX))
     elif w == 4
-        self.a.mov32_mr(mem, self.gpr(v, RAX))
+        if k := self.imm32(v)
+            self.a.mov32_mi(mem, k)
+        else
+            self.a.mov32_mr(mem, self.gpr(v, RAX))
     else
         self.store_word(mem, v)
 

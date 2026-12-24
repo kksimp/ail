@@ -148,6 +148,10 @@ stack. `parse_json_with(text str, max_depth int) Json ! JsonError` is
 `parse_json` with another limit; a scalar document is at depth 0 and always
 passes. *(ADR 1302)*
 
+A raised limit is still bounded by the stack. `to_text` makes one call per
+level and traps (`err.trap.1`) past what the stack holds; Windows has the
+smallest main stack, which takes about 3,600 levels.
+
 ```ail rules=json.parse.3
 fn main()
     deep := ["[".repeat(600), "]".repeat(600)].join("")
@@ -423,10 +427,62 @@ fn main()
     print_json([m.get("get"), m.get("put")])  # [{"count":3},null]
 ```
 
+## Reading without building: `JsonView`
+
+*(experimental)* `Json` builds one object for every value of a document, so it
+can be changed. `JsonView` keeps the whole document in a few lists and builds a
+small view only for the values a program looks at. It is for reading a large
+document once: parsing, walking and writing back a 20 MB one takes about 60% of
+`Json`'s time and half its memory. Use `Json` to build or change a document, to
+send one to another task, and whenever the document is small. *(ADR 1704)*
+
+**json.view.1** — `struct JsonView` is one value of a parsed document, and gives
+the values inside it. A program cannot change a document through it. *(ADR 1704)*
+
+**json.view.2** — `parse_json_view(text str) JsonView ! JsonError` accepts
+exactly the texts `parse_json` accepts and fails with the same `at` and `message`
+(`json.err.1-4`, `json.parse.1-3`). `parse_json_view_with(text, max_depth)`
+matches `parse_json_with`. *(ADR 1704)*
+
+**json.view.3** — `v.kind()`, `v.is_null()`, `v.get(key)`, `v.at(i)`,
+`v.as_str()`, `v.as_num()`, `v.as_int()`, `v.as_bool()`, `v.str(key)`,
+`v.num(key)`, `v.int(key)` and `v.bool(key)` answer as the `Json` method of the
+same name, with `JsonView?` where that gives `Json?`. `v.len()` is the number of
+elements of an array or members of an object, and 0 for another value.
+`for x in v.items()` walks an array's elements (each a `JsonView`) and
+`for m in v.members()` an object's members (`m.key str`, `m.value JsonView`),
+in document order; each walks nothing for a value of another kind. `get` and
+`at(i)` look past the entries before the one asked for, so a loop over every
+element uses `items()`. *(ADR 1704)*
+
+**json.view.4** — `v.to_json() Json` copies this value and everything inside it
+into a `Json`. `v.to_text()`, and `v` inside a string's `{...}`, give the text
+`v.to_json().to_text()` gives, without building the `Json`. *(ADR 1704)*
+
+**json.view.5** — The views of one document share it through a `ref`, so a view
+cannot be passed to a spawned task (`own.ref.2`): parse in the task that reads,
+or send `v.to_json()`. *(ADR 1704)*
+
+```ail rules=json.view.1,json.view.2,json.view.3,json.view.4
+fn main() !
+    v := parse_json_view("\{\"items\": [\{\"name\": \"a\", \"n\": 2}, \{\"name\": \"b\", \"n\": 3}]}")?
+    mut total := 0
+    if list := v.get("items")
+        for item in list.items()
+            total += item.int("n") else 0
+    print(total)                  # 5
+    for m in v.members()
+        print(m.key)              # items
+    mut j := v.to_json()          # a Json, to change it
+    j.set("done", Json.Bool(true))
+    print(j.text("done", "no"))
+```
+
 ## Availability
 
 **json.prelude.1** — The items above are read only when the program mentions
-`Json`, `JsonMember`, `JsonError`, `parse_json`, `ToJson` or `FromJson`, in code or
+`Json`, `JsonMember`, `JsonError`, `parse_json`, `ToJson`, `FromJson`,
+`JsonView` or `parse_json_view`, in code or
 inside a string's `{...}`; `with_opt` (json.query.7) reads the `ToJson` part too. A
 program that declares one of those names itself gets its own and none of the
 module's. The other prelude modules work the same way, one at a time: a

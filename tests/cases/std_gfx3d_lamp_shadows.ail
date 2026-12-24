@@ -1,0 +1,73 @@
+## Shadows from lamps (std.gfx3d.58): with `Light.lamp_shadows` the lamps
+## nearest the camera, at most that many and at most `MAX_LAMP_SHADOWS`, light
+## nothing behind what stands between; the others shine through as before.
+
+use std.gfx3d
+use std.gfx3d.render
+
+fn brightness(c int) int
+    ((c >> 24) & 255) + ((c >> 16) & 255) + ((c >> 8) & 255)
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    floor := r.add_mesh(gfx3d.box(12.0, 0.2, 12.0))
+    box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    items := [
+        gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0xa0a0a0),
+        gfx3d.Instance(mesh: box, at: gfx3d.v3(1.5, 0.5, 0.0), color: 0xc06040),
+        gfx3d.Instance(mesh: box, at: gfx3d.v3(-1.5, 0.5, 0.0), color: 0x4060c0),
+    ]
+    # Straight down from above, so a place on the floor is easy to find.
+    cam := gfx3d.camera(gfx3d.v3(0.0, 10.0, 0.01), origin, 53.13, 1.0)
+    mut scene := gfx3d.scene(cam, items, 0x000000)
+    # No sun to speak of: what is lit is lit by the lamps.
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(0.0, -1.0, 0.0),
+        ambient: 0.05,
+        diffuse: 0.0,
+        shadows: true,
+    )
+    near := gfx3d.PointLight(
+        at: gfx3d.v3(0.0, 1.0, 0.0),
+        color: 0xffffff,
+        strength: 1.5,
+        reach: 8.0,
+    )
+    far := gfx3d.PointLight(
+        at: gfx3d.v3(0.0, 1.0, -3.0),
+        color: 0xffffff,
+        strength: 1.5,
+        reach: 8.0,
+    )
+    scene.light.points = [near]
+    # Right of the right-hand box (x = 2.6) and left of the left-hand one.
+    right := 32 + 17
+    left := 32 - 17
+    open := r.render(scene, 64, 64)?
+    scene.light.lamp_shadows = 1
+    shut := r.render(scene, 64, 64)?
+    print("behind the boxes, lamp_shadows 0: {brightness(open.pixel(right, 32)) > 60} {brightness(open.pixel(left, 32)) > 60}")
+    print("behind the boxes, lamp_shadows 1: {brightness(shut.pixel(right, 32)) < 30} {brightness(shut.pixel(left, 32)) < 30}")
+    print("in front of them the same: {open.pixel(32, 44) == shut.pixel(32, 44)} {open.pixel(32, 20) == shut.pixel(32, 20)}")
+    # Two lamps, one may cast: the one nearer the camera's eye, wherever it is
+    # in the list.
+    scene.light.points = [far, near]
+    scene.camera = gfx3d.camera(gfx3d.v3(0.0, 9.0, 0.5), origin, 60.0, 1.0)
+    order := scene.lamps_in_order()
+    print("casting {scene.lamp_shadows()}, first the lamp at z = {order[0].at.z}, then z = {order[1].at.z}")
+    scene.light.lamp_shadows = 99
+    print("asked for 99 of 2 lamps: {scene.lamp_shadows()}")
+    scene.light.points = [near, far, near, far, near, far]
+    print("asked for 99 of 6 lamps: {scene.lamp_shadows()} of at most {gfx3d.MAX_LAMP_SHADOWS}")
+    scene.light.points = [near]
+    scene.light.shadow_reach = 20.0
+    scene.light.shadow_steps = 4
+    print("steps of the sun's shadows with them: {scene.shadow_steps()} of the 4 asked for")
+    scene.light.shadows = false
+    print("without Light.shadows: {scene.lamp_shadows()}")
+    # Where a lamp's squares are in the map: its last quarter.
+    x0, y0 := gfx3d.lamp_face_at(2, 0, 0)
+    x1, y1 := gfx3d.lamp_face_at(2, 1, 5)
+    x2, y2 := gfx3d.lamp_face_at(4, 3, 5)
+    print("squares of {gfx3d.lamp_face_side(2)} at {x0},{y0} to {x1},{y1}; of {gfx3d.lamp_face_side(4)} to {x2},{y2}")

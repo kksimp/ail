@@ -126,6 +126,7 @@ fn norm(text str) List[str]
             or w == "ptr"
             or w == "xmmword"
             or w == "ymmword"
+            or w == "zmmword"
             or w == "\{vex}"
             continue
         v := parse_num(w) else
@@ -215,7 +216,12 @@ fn simulate_const(lines List[str], d int) Value
 
 ## Runs one x86-64 driver against objdump; `floor` is the fewest cases it must print.
 fn x86_driver(driver str, root str, floor int, tmp str) List[str]
-    driven := run_driver("x64", "compiler/x64/asm.ail compiler/x64/asm_lane.ail", driver, root)
+    driven := run_driver(
+        "x64",
+        "compiler/x64/asm.ail compiler/x64/asm_lane.ail compiler/x64/asm_evex.ail compiler/x64/asm_amx.ail",
+        driver,
+        root,
+    )
     if not driven.err.is_empty()
         return ["x86-64 driver: {driven.err}"]
     cases := driven.items
@@ -242,6 +248,7 @@ fn x86(tmp str) List[str]
         return []
     mut fails := x86_driver("tests/native/asm/x64_encoder.ail", "{tmp}/x64", 300, tmp)
     fails.extend(x86_driver("tests/native/asm/x64_lane_encoder.ail", "{tmp}/x64lane", 1000, tmp))
+    fails.extend(x86_driver("tests/native/asm/x64_evex_encoder.ail", "{tmp}/x64evex", 500, tmp))
     fails
 
 fn a64(tmp str) List[str]

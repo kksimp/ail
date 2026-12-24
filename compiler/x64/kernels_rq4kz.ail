@@ -1,0 +1,306 @@
+## `rt.vec_rq4kz(blk)` on x86-64 with AVX-512 and AVX512-VNNI (`rt.zmm_ok`, type.bytes.98): `rt.vec_rq4ks`'s sums and bits for
+## runs of 16 tokens in 512-bit registers, eight rows at a time (definition `vec_rq4kz` and the words of `blk` in
+## compiler/rt/native/rows_q4kz.ail). A register holds the run's 16 tokens, so one `vpdpbusd` is 64 products where the
+## 256-bit kernels (kernels_rq4k.ail) make 32.
+##
+## Eight rows' super-blocks are decoded into the scratch once (`rq4kz_row`), then every run of tokens reads them: a column
+## group is a `vpbroadcastd` from the scratch against the run's 64 bytes. A sub-block's sum `dot` would need a doubleword product
+## by its scale (`vpmulld`, two operations). It starts at `-7 xs` in place of 0 (`xs` the sub-block's activation sum), which makes it
+## the sum of `(n - 7) x`: between -32768 and 32512 for 32 nibbles `n` and any `i8` `x`, so it is a word, and one `vpdpwssd`
+## by the scale (high word 0) adds the exact product. The rest, `7 scale xs`, is four `vpdpwssd` a row on the joined
+## activation sums, as the mins are. The fold is `rq4k_fold_s`'s, in the same order.
+## `rt.vec_rq5kz(blk)` (`q5`) is the same for Q5_K (`rt.vec_rq5ks`'s sums and bits, 176-byte super-blocks). Its five-bit weights
+## don't fit the word, so a sub-block's sum starts at 0 and takes the `vpmulld`, and there is no `7 scale xs` to add.
+## rbx the scratch, rdi the weights of the first row, rsi the activations, rdx `sx`, r10 the row, r11 the sums out, r12 the
+## bytes of a row, r13 of a row's sums, r14 of a run's activations, r15 and rbp the super-block's rsi and rdx; r8, r9, rax and
+## rcx scratch. zmm0 to zmm5 and zmm16 to zmm31 only: xmm6 to xmm15, which Windows keeps, stay as they are.
+use codegen
+
+## r12 to r15 by their use here.
+Z4_RB := 12
+Z4_OB := 13
+Z4_AB := 14
+Z4_SI := 15
+
+## The scratch: constants (0x0f bytes, one bytes, the low word, 0x3f bytes, 0x30 bytes) at 0, 4, 8, 12 and 16, super-blocks left
+## at 24, rows at 32, the sums at 40, runs at 48, `d` and `dmin` of each row at `Z4_D + 8 r`; at `Z4_S + 64 r` a row's eight scales
+## then its eight mins as doublewords, at `Z4_M + 32 r` the same as words, at `Z4_S7 + 32 r` those times seven; the
+## weights as bytes at `Z4_W + 256 r`, then for each run `-7 xs` of the eight sub-blocks (64 bytes each) and the four
+## joined activation sums, `Z4_RUN` bytes. Q5_K also has 0x10 bytes at 20 and at `Z4_ROT` the four registers of rotations
+## (`rq4kz_rot`).
+Z4_D := 64
+Z4_S := 192
+Z4_S7 := 704
+Z4_M := 960
+Z4_W := 1216
+Z4_X := 3264
+Z4_RUN := 768
+Z4_ROT := 9408
+
+fn is_rq4kz_kernel(name str) bool
+    name == "rt.vec_rq4kz" or name == "rt.vec_rq5kz" or name == "rt.zmm_ok"
+
+fn gen_rq4kz_kernel(mut a Asm, name str)
+    if name == "rt.zmm_ok"
+        zmm_ok_kernel(mut a)
+        return
+    q5 := name == "rt.vec_rq5kz"
+    sbb := if q5 then 176 else 144
+    saved := [RBX, RBP, Z4_RB, Z4_OB, Z4_AB, Z4_SI]
+    for r in saved
+        a.push(r)
+    a.mov_rm(RBX, at(RDI, 80))
+    for e in [
+        (0, 252645135),
+        (4, 16843009),
+        (8, 65535),
+        (12, 1061109567),
+        (16, 808464432),
+        (20, 269488144),
+    ]
+        a.mov_ri(RAX, e.1)
+        a.mov32_mr(at(RBX, e.0), RAX)
+    a.mov_rm(RAX, at(RDI, 8))
+    a.mov_mr(at(RBX, 24), RAX)
+    a.imul_rri(Z4_RB, RAX, sbb)
+    a.imul_rri(Z4_AB, RAX, 4096)
+    a.mov_rm(Z4_OB, at(RDI, 72))
+    a.mov_rm(Z4_SI, at(RDI, 24))
+    a.mov_rm(RBP, at(RDI, 32))
+    for w in [(16, 32), (48, 40), (64, 48)]
+        a.mov_rm(RAX, at(RDI, w.0))
+        a.mov_mr(at(RBX, w.1), RAX)
+    a.mov_rm(RDI, at(RDI, 0))
+    if q5
+        for i in 0..32
+            a.mov_ri(RAX, rq4kz_rot(2 * i) + rq4kz_rot(2 * i + 1).shl(32))
+            a.mov_mr(at(RBX, Z4_ROT + 8 * i), RAX)
+    top := a.label()
+    xtop := a.label()
+    rowtop := a.label()
+    runtop := a.label()
+    a.bind(top)
+    a.mov_rr(RSI, Z4_SI)
+    a.lea(RCX, at(RBX, Z4_X))
+    a.mov_rm(R9, at(RBX, 48))
+    a.bind(xtop)
+    rq4kz_xsums(mut a)
+    a.alu_ri("add", RCX, Z4_RUN)
+    a.alu_rr("add", RSI, Z4_AB)
+    a.alu_ri("sub", R9, 1)
+    a.jcc(CC_NE, xtop)
+    a.mov_rr(R10, RDI)
+    a.mov_rm(R11, at(RBX, 40))
+    a.mov_rm(R8, at(RBX, 32))
+    a.bind(rowtop)
+    a.zbcastd_m(3, at(RBX, 0))
+    for r in [0, 4]
+        rq4kz_scales(mut a, r)
+        for i in 0..4
+            rq4kz_row(mut a, r + i, q5)
+            a.alu_rr("add", R10, Z4_RB)
+    a.mov_rr(RSI, Z4_SI)
+    a.mov_rr(RDX, RBP)
+    a.lea(RCX, at(RBX, Z4_X))
+    a.mov_rm(R9, at(RBX, 48))
+    a.push(R11)
+    a.bind(runtop)
+    rq4kz_dot(mut a, q5)
+    a.mov_rr(RAX, R11)
+    a.zload(3, at(RDX, 0))
+    for r in 0..8
+        rq4kz_fold(mut a, r, Z4_D + 8 * r)
+        a.alu_rr("add", RAX, Z4_OB)
+    a.alu_ri("add", R11, 64)
+    a.alu_ri("add", RDX, 64)
+    a.alu_ri("add", RCX, Z4_RUN)
+    a.alu_rr("add", RSI, Z4_AB)
+    a.alu_ri("sub", R9, 1)
+    a.jcc(CC_NE, runtop)
+    a.pop(R11)
+    a.lea(R11, at_index(R11, Z4_OB, 8, 0))
+    a.alu_ri("sub", R8, 8)
+    a.jcc(CC_NE, rowtop)
+    a.alu_ri("add", RDI, sbb)
+    a.alu_ri("add", Z4_SI, 4096)
+    a.alu_rr("add", RBP, Z4_OB)
+    a.alu_mi("sub", at(RBX, 24), 1)
+    a.jcc(CC_NE, top)
+    a.vzeroupper()
+    for i in 0..saved.len()
+        a.pop(saved[saved.len() - 1 - i])
+    a.ret()
+
+## The sums of the run's activations at rsi over each sub-block, as `-7 xs` and joined two by two as words, at rcx.
+fn rq4kz_xsums(mut a Asm)
+    a.zbcastd_m(4, at(RBX, 4))
+    a.zbcastd_m(5, at(RBX, 8))
+    for p in 0..4
+        for h in 0..2
+            j := 2 * p + h
+            a.zpxord(h, h, h)
+            for m in 0..8
+                a.zpdpbusd_m(h, 4, at(RSI, 64 * (8 * j + m)))
+            a.zpslld_i(2, h, 3)
+            a.zpsubd(2, h, 2)
+            a.zstore(at(RCX, 64 * j), 2)
+        a.zpslld_i(1, 1, 16)
+        a.zpandd(0, 0, 5)
+        a.zpord(0, 0, 1)
+        a.zstore(at(RCX, 512 + 64 * p), 0)
+
+## The scales and mins of the four rows from r10 as bytes of zmm4, eight scales and eight mins in a row's lane (zmm3 0x0f bytes;
+## constants 12 and 16 of the scratch). A super-block's first 16 bytes are `d`,
+## `dmin` and the packed numbers, so four rows fill a register, a row a lane of 16 bytes: doubleword 1 holds scales 0 to 3 in
+## the low six bits of its bytes and the high two bits of scales 4 to 7 above them, doubleword 2 the mins the same way, and
+## doubleword 3 the low four bits of scales 4 to 7 and, above them, of mins 4 to 7.
+fn rq4kz_unpack(mut a Asm)
+    a.vmovdqu_rm(0, 0, at(R10, 0))
+    a.zinsert16_m(0, 0, at_index(R10, Z4_RB, 1, 0), 1)
+    a.zinsert16_m(0, 0, at_index(R10, Z4_RB, 2, 0), 2)
+    a.lea(RAX, at_index(R10, Z4_RB, 2, 0))
+    a.zinsert16_m(0, 0, at_index(RAX, Z4_RB, 1, 0), 3)
+    # zmm1 the low six bits; zmm2 the high two bits in place, zmm4 and zmm5 the four low bits of the scales and the mins.
+    a.zpandd_b(1, 0, at(RBX, 12))
+    a.zpsrlw_i(2, 0, 2)
+    a.zpandd_b(2, 2, at(RBX, 16))
+    a.zpandd(4, 0, 3)
+    a.zpsrlw_i(5, 0, 4)
+    a.zpandd(5, 5, 3)
+    # Doublewords 1 and 2 of zmm2: scales 4 to 7 and mins 4 to 7.
+    a.zpunpckhdq(4, 4, 5)
+    a.zpshufd_i(4, 4, 56)
+    a.zpord(2, 2, 4)
+    # Eight scales then eight mins a lane.
+    a.zpunpckldq(4, 1, 2)
+    a.zpunpckhdq(5, 1, 2)
+    a.zpalignr_i(4, 5, 4, 8)
+
+## Those of the four rows from r10 as rows `r` to `r + 3` of the scratch.
+fn rq4kz_scales(mut a Asm, r int)
+    rq4kz_unpack(mut a)
+    # Kept for a moment where row `r`'s weights go next.
+    a.zstore(at(RBX, Z4_W + 256 * r), 4)
+    for h in 0..2
+        a.zpmovzxbw_m(5, at(RBX, Z4_W + 256 * r + 32 * h))
+        a.zstore(at(RBX, Z4_M + 32 * r + 64 * h), 5)
+        a.zpsllw_i(4, 5, 3)
+        a.zpsubw(4, 4, 5)
+        a.zstore(at(RBX, Z4_S7 + 32 * r + 64 * h), 4)
+    for i in 0..4
+        a.zpmovzxbd_m(4, at(RBX, Z4_W + 256 * r + 16 * i))
+        a.zstore(at(RBX, Z4_S + 64 * (r + i)), 4)
+
+## The super-block at r10 as row `r` of the scratch (zmm3 0x0f bytes): `d`, `dmin` and the weights. Sub-block `j`'s 32 bytes sit
+## where 64 bytes of nibbles put them, the low halves then the high ones (`rq4kz_at`).
+fn rq4kz_row(mut a Asm, r int, q5 bool)
+    # The super-block eight rows on: rows lie too far apart for the hardware's prefetch.
+    for o in [0, 64, 128]
+        a.prefetch(at_index(R10, Z4_RB, 8, o), 1)
+    if q5
+        a.zbcast32_m(2, at(R10, 16))
+        a.zbcastd_m(4, at(RBX, 20))
+    a.vcvtph2ps_rm(0, at(R10, 0))
+    a.vmovups_mr128(at(RBX, Z4_D + 8 * r), 0)
+    for q in 0..2
+        a.zload(0, at(R10, (if q5 then 48 else 16) + 64 * q))
+        a.zpandd(1, 0, 3)
+        a.zpsrlw_i(0, 0, 4)
+        a.zpandd(0, 0, 3)
+        if q5
+            # The fifth bits: each half's bit of the 32 bytes of high bits, rotated to bit 4 (`a | b & c`).
+            a.zprolvd_m(5, 2, at(RBX, Z4_ROT + 128 * q))
+            a.zpternlogd_i(1, 5, 4, 248)
+            a.zprolvd_m(5, 2, at(RBX, Z4_ROT + 128 * q + 64))
+            a.zpternlogd_i(0, 5, 4, 248)
+        a.zstore(at(RBX, Z4_W + 256 * r + 128 * q), 1)
+        a.zstore(at(RBX, Z4_W + 256 * r + 128 * q + 64), 0)
+
+## Doubleword `i` of `Z4_ROT`: the left rotation that takes the high bit of sub-block `j` (bit `j` of the byte of its column) to
+## bit 4. Register `t` holds two halves of eight doublewords, for sub-blocks `4 (t / 2) + t % 2` and two on.
+fn rq4kz_rot(i int) int
+    t := i / 16
+    j := 4 * (t / 2) + t % 2 + 2 * (i % 16 / 8)
+    (36 - j) % 32
+
+## Where sub-block `j` starts in a row's 256 weights.
+fn rq4kz_at(j int) int
+    128 * (j / 4) + 64 * (j % 2) + 32 * (j % 4 / 2)
+
+## The eight rows of the scratch against the run at rsi, its activation sums at rcx: `sumi` in zmm24 up, `summs` in zmm16 up.
+fn rq4kz_dot(mut a Asm, q5 bool)
+    for r in 0..8
+        a.zpxord(24 + r, 24 + r, 24 + r)
+    for j in 0..8
+        if not q5
+            a.zload(0, at(RCX, 64 * j))
+        for r in 0..8
+            if q5
+                a.zpxord(16 + r, 16 + r, 16 + r)
+            else
+                a.zmov(16 + r, 0)
+        for m in 0..8
+            a.zload(1, at(RSI, 64 * (8 * j + m)))
+            for r in 0..8
+                a.zbcastd_m(2, at(RBX, Z4_W + 256 * r + rq4kz_at(j) + 4 * m))
+                a.zpdpbusd(16 + r, 2, 1)
+        for r in 0..8
+            if q5
+                a.zpmulld_b(16 + r, 16 + r, at(RBX, Z4_S + 64 * r + 4 * j))
+                a.zpaddd(24 + r, 24 + r, 16 + r)
+            else
+                a.zpdpwssd_b(24 + r, 16 + r, at(RBX, Z4_S + 64 * r + 4 * j))
+    for r in 0..8
+        a.zpxord(16 + r, 16 + r, 16 + r)
+    for p in 0..4
+        a.zload(1, at(RCX, 512 + 64 * p))
+        for r in 0..8
+            if not q5
+                a.zpdpwssd_b(24 + r, 1, at(RBX, Z4_S7 + 32 * r + 4 * p))
+            a.zpdpwssd_b(16 + r, 1, at(RBX, Z4_M + 32 * r + 16 + 4 * p))
+
+## Row `r`'s 16 sums folded into its singles at rax (`sx` in zmm3, its `d` and `dmin` at `d` of the scratch): `t = fma(d, f32(sumi), -f32(dmin * summs))`, then
+## `acc = fma(sx, t, acc)`.
+fn rq4kz_fold(mut a Asm, r int, d int)
+    a.zcvtdq2ps(24 + r, 24 + r)
+    a.zcvtdq2ps(16 + r, 16 + r)
+    a.zmulps_b(16 + r, 16 + r, at(RBX, d + 4))
+    a.zfmsub132ps_b(24 + r, 16 + r, at(RBX, d))
+    a.zfmadd213ps_m(24 + r, 3, at(RAX, 0))
+    a.zstore(at(RAX, 0), 24 + r)
+
+## `rt.zmm_ok() int`: 1 when the CPU has AVX512F, AVX512BW, AVX512VL and AVX512_VNNI (CPUID leaf 7 sub-leaf 0: ebx bits 16,
+## 30 and 31, ecx bit 11) and the operating system saves the state (leaf 1 ecx bit 27, XCR0 bits 1, 2, 5, 6 and 7), else 0.
+fn zmm_ok_kernel(mut a Asm)
+    done := a.label()
+    a.push(RBX)
+    a.mov_ri(R8, 0)
+    a.mov_ri(RAX, 0)
+    a.cpuid()
+    a.alu_ri("cmp", RAX, 7)
+    a.jcc(CC_B, done)
+    a.mov_ri(RAX, 7)
+    a.mov_ri(RCX, 0)
+    a.cpuid()
+    a.alu_ri("and", RCX, 2048)
+    a.jcc(CC_E, done)
+    a.mov_rr(R9, RBX)
+    a.shift_ri("shr", R9, 30)
+    a.alu_ri("cmp", R9, 3)
+    a.jcc(CC_NE, done)
+    a.alu_ri("and", RBX, 65536)
+    a.jcc(CC_E, done)
+    a.mov_ri(RAX, 1)
+    a.cpuid()
+    a.alu_ri("and", RCX, 134217728)
+    a.jcc(CC_E, done)
+    a.mov_ri(RCX, 0)
+    a.xgetbv()
+    a.alu_ri("and", RAX, 230)
+    a.alu_ri("cmp", RAX, 230)
+    a.jcc(CC_NE, done)
+    a.mov_ri(R8, 1)
+    a.bind(done)
+    a.mov_rr(RAX, R8)
+    a.pop(RBX)
+    a.ret()

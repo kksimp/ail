@@ -1,0 +1,105 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `rows_q4_k_s` (type.bytes.98) for full runs of 16 tokens on x86-64 CPUs with AVX-512 and AVX512-VNNI: `rt.vec_rq4kz`
+## (compiler/x64/kernels_rq4kz.ail) takes eight rows at a time in 512-bit registers, with `rt.vec_rq4ks`'s sums, fold and
+## bits, and `rt.vec_rq5kz` does the same for `rows_q5_k_s`. `rows_q4kfs` and `rows_q5kfs` (16 lanes) and `q4kr_kernel` (runs) give it the rows that come in eights and the 256-bit kernels the
+## rest.
+
+## The kernels' scratch (`Z4_ROT + 256` bytes there) and room to align it to 64.
+RQ4KZ_SCR := 9728
+
+## The scratch of the AMX kernels (`KT_X + 32768` bytes in kernels_rq4kt.ail) and room to align it to 64.
+RQ4KT_SCR := 46592
+
+## The scratch for whichever of the two run, `z` the 512-bit kernels'.
+fn kz_scr(z int) int
+    if amx_on() then z.max(RQ4KT_SCR) else z
+
+## How many of `n` rows a call takes: sixteens for the AMX kernels, eights for the 512-bit ones, 0 when neither runs (`zmm` false or too
+## few rows).
+fn kz_rows(n int, zmm bool) int
+    if not zmm
+        return 0
+    if n >= 16 and amx_on() then n / 16 * 16 else n / 8 * 8
+
+## Whether the rows of `blk` are for the AMX kernels.
+fn kt_rows(blk int) bool
+    load64(blk + 16) % 16 == 0 and amx_on()
+
+## Whether the 512-bit kernels run: x86-64 with AVX512F, BW, VL and VNNI, their state saved by the system, and neither
+## `AIL_VNNI=0`, `AIL_ROWS4=0` nor `AIL_ZMM=0` (a switch for timing them against the 256-bit ones) in the environment. Bits
+## 20 and 21 of `DOTPROD_OK` (bdp.ail) keep the answer: 0 not asked yet, 1 yes, 2 no.
+fn zmm_on() bool
+    p := global(DOTPROD_OK)
+    mut v := load64(p).shr(20).bit_and(3)
+    if v == 0
+        t := target()
+        mut on := (t == 0 or t == 3) and rows4_on() and dp_ok() and zmm_ok() == 1
+        e := env_raw("AIL_ZMM")
+        if str_addr(e) != 0 and load64(str_addr(e)) == 1 and load8(str_addr(e) + 16) == 48
+            on = false
+        v = if on then 1 else 2
+        dp_bits(-3145729, v.shl(20))
+    v == 1
+
+## 1 when the CPU has what `zmm_on` needs, else 0: assembled on x86-64 (compiler/x64/kernels_rq4kz.ail); the other targets do
+## not call it. A loop, as `vnni_ok`, so that the call is not folded to a constant.
+fn zmm_ok() int
+    mut e := os_envp()
+    while load64(e) != 0
+        e += 8
+    0
+
+## The words of `blk` as `vec_rq4k`'s run mode has them (rows_q4kr.ail): 0 the weights of the first row, 8 `nb`, 16 the rows (a
+## multiple of 8), 24 the activations (runs of 16 tokens, `4096 nb` bytes each), 32 `sx` (singles, run `g`'s of super-block `b`
+## at `b * blk[72] + 64 g`), 48 the sums out (singles, added to, run `g`'s of row `r` at `r * blk[72] + 64 g`), 64 the runs (up to
+## 8), 72 the bytes of a row's sums, 80 the scratch, aligned to 64. This body is the kernel's definition.
+fn vec_rq4kz(blk int)
+    nb := load64(blk + 8)
+    ostr := load64(blk + 72)
+    for g in 0..load64(blk + 64)
+        rows_q4ks_run(
+            load64(blk),
+            nb,
+            load64(blk + 16),
+            load64(blk + 24) + 4096 * nb * g,
+            load64(blk + 32) + 64 * g,
+            load64(blk + 48) + 64 * g,
+            16,
+            ostr,
+        )
+
+## `vec_rq4kz` for Q5_K super-blocks (176 bytes), the same words of `blk`; the kernel's definition.
+fn vec_rq5kz(blk int)
+    nb := load64(blk + 8)
+    for g in 0..load64(blk + 64)
+        rows_q5ks_run(
+            load64(blk),
+            nb,
+            load64(blk + 16),
+            load64(blk + 24) + 4096 * nb * g,
+            load64(blk + 32) + 64 * g,
+            load64(blk + 48) + 64 * g,
+            16,
+            load64(blk + 72),
+        )
+
+## Both with Intel AMX, the rows a multiple of 16 (compiler/x64/kernels_rq4kt.ail); the kernels' definition.
+fn vec_rq4kt(blk int)
+    vec_rq4kz(blk)
+
+fn vec_rq5kt(blk int)
+    vec_rq5kz(blk)
+
+## The rows `kz_rows` gave.
+fn rq4kz_call(blk int, q5 bool)
+    if kt_rows(blk)
+        if q5
+            vec_rq5kt(blk)
+        else
+            vec_rq4kt(blk)
+    elif q5
+        vec_rq5kz(blk)
+    else
+        vec_rq4kz(blk)

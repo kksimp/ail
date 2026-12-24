@@ -81,18 +81,27 @@ enum Surfaces {
         // A game reads the keyboard at once: the canvas takes the focus, and the
         // window is sized so the canvas is exactly the surface, one point per pixel
         // (std.gfx.6).
-        DispatchQueue.main.async { settle(id, w, h, tries: 20) }
+        // A 3D view asks with `fit`/`focus` false that the window keep its size
+        // and the keyboard stay where it is (std.gfx3d.35, std.gfx3d.36).
+        let fit = (obj["fit"] as? Bool) ?? true, focus = (obj["focus"] as? Bool) ?? true
+        DispatchQueue.main.async { settle(id, w, h, fit: fit, focus: focus, tries: 20) }
         return true
     }
 
+    /// Drops the mapping of canvas `id` (`Mapped` unmaps as it goes).
+    static func remove(_ id: String) {
+        maps[id] = nil
+        DispatchQueue.main.async { CanvasView.registry[id]?.needsDisplay = true }
+    }
+
     /// The canvas may not be built yet when the surface line arrives, so ask again on the next turn.
-    private static func settle(_ id: String, _ w: Int, _ h: Int, tries: Int) {
+    private static func settle(_ id: String, _ w: Int, _ h: Int, fit: Bool, focus: Bool, tries: Int) {
         guard let v = CanvasView.registry[id], let win = v.window else {
-            if tries > 0 { DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { settle(id, w, h, tries: tries - 1) } }
+            if tries > 0 { DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { settle(id, w, h, fit: fit, focus: focus, tries: tries - 1) } }
             return
         }
-        win.makeFirstResponder(v)
-        fitWindow(win, to: v, width: CGFloat(w), height: CGFloat(h))
+        if focus { win.makeFirstResponder(v) }
+        if fit { fitWindow(win, to: v, width: CGFloat(w), height: CGFloat(h)) }
         report(id, v, w, h)
     }
 

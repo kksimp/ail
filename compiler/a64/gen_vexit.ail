@@ -1,0 +1,23 @@
+## `prim vrun` and `prim vrun_end` on ARM64 (native.vec.15, ADR 1716): the registers for the sequences of
+## asm_vexit.ail. v30 and v31 are scratch, as everywhere; x16, x17 and x8 too.
+use mir
+
+fn Gen.vrun(mut self, i mir.Inst)
+    if i.name == "vrun_end"
+        # After the vector loop: nothing to clear on ARM64.
+        return
+    lg := i.imm % 16
+    kind := i.imm / 16
+    pair := kind == mir.VRUN_EQ or kind == mir.VRUN_NE
+    if not pair
+        self.a.vrun_splat(lg, X1, self.gpr(i.arg(1), S0))
+    ra := self.gpr(i.arg(0), S0)
+    self.a.add_lsl(S0, ra, self.gpr(i.arg(2), S2), lg)
+    mut pb := -1
+    if pair
+        rb := self.gpr(i.arg(1), S1)
+        self.a.add_lsl(S1, rb, self.gpr(i.arg(2), S2), lg)
+        pb = S1
+    d := self.out_gpr(i.dst, S1)
+    self.a.vrun_count(kind, d, lg, S0, pb, S2, X0, X1)
+    self.put_gpr(i.dst, d)

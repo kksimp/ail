@@ -453,8 +453,8 @@ fn Lower.lower_get_else(mut self, value ast.Expr, other ast.Else, pos ast.Pos) V
     Val(id: r, ty: vt)
 
 ## Whether `r.n(...)` calls a method of a struct, enum or module, not a built-in.
-fn Lower.user_method(self, r ast.Expr, n str) bool
-    key := method_key(r, n) else return false
+fn Lower.user_method(self, r ast.Expr, n str, at ast.Pos) bool
+    key := method_key(r, n, at) else return false
     if sigs.contains(key)
         return true
     # A method of an instance `G[A, B]` of a generic type is declared on `G` (gen.method.1).
@@ -463,19 +463,20 @@ fn Lower.user_method(self, r ast.Expr, n str) bool
     false
 
 ## `r.get(k)`, or `r.remove(k)` on a local: a map call that `else` can follow.
-fn Lower.is_table_call(self, r ast.Expr, n str) bool
+fn Lower.is_table_call(self, r ast.Expr, n str, at ast.Pos) bool
     if n == "get"
         return not (self.is_module(r, "env") or self.is_module(r, "net")) and not self.user_method(
             r,
             n,
+            at,
         )
     match r
-        Name(nm, _) => n == "remove" and lookup(nm) != none and not self.user_method(r, n)
+        Name(nm, _) => n == "remove" and lookup(nm) != none and not self.user_method(r, n, at)
         _ => false
 
 fn Lower.is_get_call(self, e ast.Expr) bool
     match e
-        Method(r, n, _, a) => a.len() == 1 and self.is_table_call(r, n)
+        Method(r, n, at, a) => a.len() == 1 and self.is_table_call(r, n, at)
         _ => false
 
 # ---- methods ----
@@ -734,10 +735,13 @@ fn Lower.is_pair_loop(self, var str, m Val, body List[ast.Stmt]) bool
 
 ## `for k, v in m` over the map `m`: the keys and values are taken as two
 ## lists when the loop starts, so the body may change `m`, and the loop runs
-## over their indexes. `for a, b in xs` starts its body with a `LetTuple`
+## over their indexes (lower_mapwalk.ail walks the table itself when the body
+## does not change it). `for a, b in xs` starts its body with a `LetTuple`
 ## over the hidden loop variable `var`. Any other `for a, b in xs` is a loop
 ## over tuples and takes the general path.
 fn Lower.for_pairs(mut self, var str, iter ast.Expr, m Val, body List[ast.Stmt], fpos ast.Pos)
+    if self.map_walk(iter, m, body, fpos)
+        return
     pair := pair_binders(var, body[0])
     pos := expr_pos(iter)
     nvars += 1

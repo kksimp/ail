@@ -25,6 +25,13 @@ and nothing in `std.io` could change that. The same code prints at once in a ter
 - Test: `tests/native/run/io_flush.ail` (a child on a pipe that flushes, sleeps, waits for a child, accepts, and waits
   for a sleeping task).
 
+## Amendment 2026-12-23: `io.eprint` holds the buffer until its line is out
+
+`io.eprint` took the buffer's lock only while it built its line: the switch to standard error before it and the write
+after it were outside. A thread that began to wait in between wrote the same line a second time. The lock now covers
+all of it. Test: `tests/native/run/eprint_tasks.ail` (four tasks that write lines while four others sleep; before, up
+to 3% of the lines came out twice or joined to another).
+
 ## Rejected alternatives
 
 - **Write every line at once on a pipe.** One system call a line; a filter that prints millions of lines would be many

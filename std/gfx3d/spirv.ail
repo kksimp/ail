@@ -1,11 +1,18 @@
 ## std.gfx3d.spirv (spec std.gfx3d.10; ADR 1692): the two shaders of the Vulkan
 ## renderer as SPIR-V words. They are the functions `mesh_v` and `mesh_f` of
-## std.gfx3d.metal, with their inputs packed into the 128 bytes of push
-## constants every Vulkan device has:
+## std.gfx3d.metal. The 128 bytes of push constants every Vulkan device has
+## hold two matrices:
 ##
-##     mat4 mvp                          clip from the mesh
-##     vec4 n0, n1, n2                   the normal matrix's columns; w: the light's direction times its strength
-##     vec4 color                        rgb; w: ambient plus glow
+##     mat4 vp                           clip from the world
+##     mat4 lm                           the light's map from the world
+##
+## and each instance's record (`gfx3d.Scene.put_instance`) comes as vertex
+## inputs 3 to 11, one for every instance of a draw. The shaders of a mesh that
+## bends (std.gfx3d.26) take the record's tenth vector at input 12, the vertex's
+## joints and weights at 13 and 14, and the joint matrices at binding 4 of set 1.
+## Input 15 is the vertex's color.
+
+use std.gfx3d
 
 ## A module being written: the words and the next free id.
 struct Module
@@ -75,8 +82,9 @@ fn decorate_block(mut m Module, b Base)
     m.op(72, [b.block, 0, 5])
     m.op(72, [b.block, 0, 35, 0])
     m.op(72, [b.block, 0, 7, 16])
-    for i in 1..5
-        m.op(72, [b.block, i, 35, 48 + i * 16])
+    m.op(72, [b.block, 1, 5])
+    m.op(72, [b.block, 1, 35, 64])
+    m.op(72, [b.block, 1, 7, 16])
 
 fn declare_types(mut m Module, b Base)
     m.op(19, [b.void_t])
@@ -85,7 +93,7 @@ fn declare_types(mut m Module, b Base)
     m.op(23, [b.v3, b.float_t, 3])
     m.op(23, [b.v4, b.float_t, 4])
     m.op(24, [b.mat4, b.v4, 4])
-    m.op(30, [b.block, b.mat4, b.v4, b.v4, b.v4, b.v4])
+    m.op(30, [b.block, b.mat4, b.mat4])
     # Storage classes: Input 1, Output 3, PushConstant 9.
     m.op(32, [b.push_block, 9, b.block])
     m.op(59, [b.push_block, b.push_var, 9])
@@ -121,169 +129,304 @@ fn finish(m Module) List[int]
     out
 
 ## The vertex shader: location 0 the position, 1 the normal, 2 the place on the
-## texture.
-pub fn vertex_words() List[int]
-    mesh_vertex(false, false)
+## texture, 3 to 11 the instance's record. It is the shadow map's too, with the
+## light's matrix first in the push constants.
+pub fn vertex_words(bends bool = false) List[int]
+    mesh_vertex(false, false, bends)
 
 ## The vertex shader of a frame with shadows (std.gfx3d.14): it also gives the
-## place in the shadow map, by the matrix at the instance's number in the
-## storage buffer at set 1, binding 0.
-pub fn shadow_vertex_words() List[int]
-    mesh_vertex(true, false)
+## place in the shadow map.
+pub fn shadow_vertex_words(bends bool = false) List[int]
+    mesh_vertex(true, false, bends)
 
 ## The vertex shader of a frame with lamps (std.gfx3d.21, .22): as with shadows,
-## and it also gives the place in the world, by the model matrix, and the shine
-## and gloss, both from the storage buffer at set 1, binding 2.
-pub fn lit_vertex_words() List[int]
-    mesh_vertex(true, true)
+## and it also gives the place in the world.
+pub fn lit_vertex_words(bends bool = false) List[int]
+    mesh_vertex(true, true, bends)
 
-fn mesh_vertex(shadows bool, lit bool) List[int]
+fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     mut m := Module(words: [], next: 1)
     entry := m.id()
     pos := m.id()
     nrm := m.id()
+    in_uv := m.id()
+    # The record: the model matrix's columns, the normal matrix's, the color and
+    # the material.
+    rows := [m.id() for _ in 0..9]
     out_pos := m.id()
     out_n := m.id()
+    out_uv := m.id()
+    out_s := m.id()
+    out_world := m.id()
+    out_mat := m.id()
+    out_color := m.id()
+    out_dir := m.id()
+    in_tint := m.id()
+    out_tint := m.id()
+    in_rest := m.id()
+    out_ambient := m.id()
+    out_sun := m.id()
+    sixteen := m.id()
+    eight := m.id()
+    mask := m.id()
+    per_255 := m.id()
+    tiny := m.id()
+    mostly := m.id()
+    gusts := m.id()
+    waves := m.id()
+    in_joints := m.id()
+    in_weights := m.id()
+    glsl := m.id()
+    bone_array := m.id()
+    bone_block := m.id()
+    bone_ptr := m.id()
+    bones := m.id()
+    bone := m.id()
     b := base_of(mut m)
     in_v3 := m.id()
+    in_v4 := m.id()
     out_v4_t := m.id()
     out_v3_t := m.id()
-    # OpCapability Shader; OpMemoryModel Logical GLSL450; OpEntryPoint Vertex.
-    instance := m.id()
-    out_s := m.id()
-    mats_t := m.id()
-    lights_t := m.id()
-    lights_ptr := m.id()
-    lights := m.id()
-    mat_ptr := m.id()
-    in_int := m.id()
-    in_uv := m.id()
-    out_uv := m.id()
     v2 := m.id()
     in_v2 := m.id()
     out_v2 := m.id()
-    out_world := m.id()
-    out_mat := m.id()
-    model_t := m.id()
-    models_t := m.id()
-    block_t := m.id()
-    block_ptr := m.id()
-    models := m.id()
-    model_ptr := m.id()
-    mat_vec_ptr := m.id()
-    mut seen := [pos, nrm, out_pos, out_n, in_uv, out_uv]
+    mut seen := [pos, nrm, in_uv]
+    seen.extend(rows)
+    seen.extend([out_pos, out_n, out_uv, out_mat, out_color, out_dir, in_tint, out_tint])
+    seen.extend([in_rest, out_ambient, out_sun])
     if shadows
-        seen.push(instance)
         seen.push(out_s)
     if lit
         seen.push(out_world)
-        seen.push(out_mat)
+    if bends
+        seen.extend([in_joints, in_weights])
+    # OpCapability Shader; OpMemoryModel Logical GLSL450; OpEntryPoint Vertex.
     m.op(17, [1])
+    # OpExtInstImport "GLSL.std.450".
+    m.op(11, [glsl, 0x4C534C47, 0x6474732E, 0x3035342E, 0])
     m.op(14, [0, 1])
     mut entry_args := [0, entry, MAIN_A, 0]
     entry_args.extend(seen)
     m.op(15, entry_args)
-    # Location is decoration 30, BuiltIn 11 (Position 0).
+    # Location is decoration 30, BuiltIn 11 (Position 0), Flat 14.
     m.op(71, [pos, 30, 0])
     m.op(71, [nrm, 30, 1])
+    m.op(71, [in_uv, 30, 2])
+    for i, row in rows.enumerate()
+        m.op(71, [row, 30, 3 + i])
     m.op(71, [out_pos, 11, 0])
     m.op(71, [out_n, 30, 0])
-    m.op(71, [in_uv, 30, 2])
     m.op(71, [out_uv, 30, 2])
+    m.op(71, [out_mat, 30, 4])
+    m.op(71, [out_color, 30, 5])
+    m.op(71, [out_dir, 30, 6])
+    m.op(71, [in_tint, 30, 15])
+    m.op(71, [out_tint, 30, 7])
+    m.op(71, [in_rest, 30, 12])
+    m.op(71, [out_ambient, 30, 8])
+    m.op(71, [out_sun, 30, 9])
+    for flat in [out_mat, out_color, out_dir, out_ambient, out_sun]
+        m.op(71, [flat, 14])
     if shadows
-        # BuiltIn InstanceIndex is 43; ArrayStride 6, BufferBlock 3.
-        m.op(71, [instance, 11, 43])
         m.op(71, [out_s, 30, 1])
-        m.op(71, [mats_t, 6, 64])
-        m.op(71, [lights_t, 3])
-        m.op(72, [lights_t, 0, 5])
-        m.op(72, [lights_t, 0, 35, 0])
-        m.op(72, [lights_t, 0, 7, 16])
-        m.op(71, [lights, 34, 1])
-        m.op(71, [lights, 33, 0])
     if lit
         m.op(71, [out_world, 30, 3])
-        m.op(71, [out_mat, 30, 4])
-        m.op(72, [model_t, 0, 5])
-        m.op(72, [model_t, 0, 35, 0])
-        m.op(72, [model_t, 0, 7, 16])
-        m.op(72, [model_t, 1, 35, 64])
-        m.op(71, [models_t, 6, 80])
-        m.op(71, [block_t, 3])
-        m.op(72, [block_t, 0, 35, 0])
-        m.op(71, [models, 34, 1])
-        m.op(71, [models, 33, 2])
+    if bends
+        for i, input in [in_joints, in_weights].enumerate()
+            m.op(71, [input, 30, 13 + i])
+        # ArrayStride 6; BufferBlock 3; NonWritable 24; ColMajor 5; MatrixStride 7;
+        # Offset 35; DescriptorSet 34; Binding 33.
+        m.op(71, [bone_array, 6, 64])
+        m.op(71, [bone_block, 3])
+        m.op(72, [bone_block, 0, 24])
+        m.op(72, [bone_block, 0, 5])
+        m.op(72, [bone_block, 0, 35, 0])
+        m.op(72, [bone_block, 0, 7, 16])
+        m.op(71, [bones, 34, 1])
+        m.op(71, [bones, 33, 4])
     decorate_block(mut m, b)
     declare_types(mut m, b)
+    if bends
+        # A runtime array of matrices in a storage buffer (class Uniform, 2).
+        m.op(29, [bone_array, b.mat4])
+        m.op(30, [bone_block, bone_array])
+        m.op(32, [bone_ptr, 2, bone_block])
+        m.op(59, [bone_ptr, bones, 2])
+        m.op(32, [bone, 2, b.mat4])
     m.op(32, [in_v3, 1, b.v3])
+    m.op(32, [in_v4, 1, b.v4])
     m.op(32, [out_v4_t, 3, b.v4])
     m.op(32, [out_v3_t, 3, b.v3])
     m.op(23, [v2, b.float_t, 2])
     m.op(32, [in_v2, 1, v2])
     m.op(32, [out_v2, 3, v2])
-    m.op(59, [in_v2, in_uv, 1])
-    m.op(59, [out_v2, out_uv, 3])
-    if shadows
-        m.op(29, [mats_t, b.mat4])
-        m.op(30, [lights_t, mats_t])
-        m.op(32, [lights_ptr, 2, lights_t])
-        m.op(59, [lights_ptr, lights, 2])
-        m.op(32, [mat_ptr, 2, b.mat4])
-        m.op(32, [in_int, 1, b.int_t])
-        m.op(59, [in_int, instance, 1])
-        m.op(59, [out_v4_t, out_s, 3])
-    if lit
-        m.op(30, [model_t, b.mat4, b.v4])
-        m.op(29, [models_t, model_t])
-        m.op(30, [block_t, models_t])
-        m.op(32, [block_ptr, 2, block_t])
-        m.op(59, [block_ptr, models, 2])
-        m.op(32, [model_ptr, 2, b.mat4])
-        m.op(32, [mat_vec_ptr, 2, b.v4])
-        m.op(59, [out_v3_t, out_world, 3])
-        m.op(59, [out_v4_t, out_mat, 3])
     m.op(59, [in_v3, pos, 1])
     m.op(59, [in_v3, nrm, 1])
+    m.op(59, [in_v2, in_uv, 1])
+    for row in rows
+        m.op(59, [in_v4, row, 1])
+    m.op(59, [in_v4, in_rest, 1])
+    if bends
+        for input in [in_joints, in_weights]
+            m.op(59, [in_v4, input, 1])
     m.op(59, [out_v4_t, out_pos, 3])
     m.op(59, [out_v3_t, out_n, 3])
+    m.op(59, [out_v2, out_uv, 3])
+    m.op(59, [out_v4_t, out_mat, 3])
+    m.op(59, [out_v4_t, out_color, 3])
+    m.op(59, [out_v3_t, out_dir, 3])
+    m.op(59, [in_v3, in_tint, 1])
+    m.op(59, [out_v3_t, out_tint, 3])
+    m.op(59, [out_v3_t, out_ambient, 3])
+    m.op(59, [out_v3_t, out_sun, 3])
+    m.op(43, [b.int_t, sixteen, 16])
+    m.op(43, [b.int_t, eight, 8])
+    m.op(43, [b.int_t, mask, 255])
+    # 1 / 255 as bits.
+    m.op(43, [b.float_t, per_255, 0x3B808081])
+    # 1e-6, 0.65, 0.35 and 1.5 as bits, for the wind.
+    m.op(43, [b.float_t, tiny, 0x358637BD])
+    m.op(43, [b.float_t, mostly, 0x3F266666])
+    m.op(43, [b.float_t, gusts, 0x3EB33333])
+    m.op(43, [b.float_t, waves, 0x3FC00000])
+    if shadows
+        m.op(59, [out_v4_t, out_s, 3])
+    if lit
+        m.op(59, [out_v3_t, out_world, 3])
     # OpFunction, OpLabel.
     m.op(54, [b.void_t, entry, 0, b.fn_t])
     m.op(248, [m.id()])
     p := emit(mut m, 61, b.v3, [pos])
-    n := emit(mut m, 61, b.v3, [nrm])
-    mvp := load_push(mut m, b, b.c0, b.push_mat4, b.mat4)
+    mut n := emit(mut m, 61, b.v3, [nrm])
+    given := [emit(mut m, 61, b.v4, [row]) for row in rows]
     # OpCompositeExtract 81, OpCompositeConstruct 80, OpMatrixTimesVector 145, OpStore 62.
     px := emit(mut m, 81, b.float_t, [p, 0])
     py := emit(mut m, 81, b.float_t, [p, 1])
     pz := emit(mut m, 81, b.float_t, [p, 2])
-    p4 := emit(mut m, 80, b.v4, [px, py, pz, b.one])
-    clip := emit(mut m, 145, b.v4, [mvp, p4])
-    m.op(62, [out_pos, clip])
+    mut p4 := emit(mut m, 80, b.v4, [px, py, pz, b.one])
+    if bends
+        # The position and normal, each the sum of where the four joints take
+        # them times their weights.
+        nx := emit(mut m, 81, b.float_t, [n, 0])
+        ny := emit(mut m, 81, b.float_t, [n, 1])
+        nz := emit(mut m, 81, b.float_t, [n, 2])
+        n4 := emit(mut m, 80, b.v4, [nx, ny, nz, b.zero])
+        base := emit(mut m, 81, b.float_t, [emit(mut m, 61, b.v4, [in_rest]), 0])
+        joints := emit(mut m, 61, b.v4, [in_joints])
+        weights := emit(mut m, 61, b.v4, [in_weights])
+        mut at := 0
+        mut turned := 0
+        for k in 0..4
+            # OpFAdd 129, OpConvertFToS 110, OpAccessChain 65.
+            which := emit(mut m, 129, b.float_t, [base, emit(mut m, 81, b.float_t, [joints, k])])
+            index := emit(mut m, 110, b.int_t, [which])
+            joint := emit(mut m, 61, b.mat4, [emit(mut m, 65, bone, [bones, b.c0, index])])
+            weight := emit(mut m, 81, b.float_t, [weights, k])
+            moved := emit(mut m, 142, b.v4, [emit(mut m, 145, b.v4, [joint, p4]), weight])
+            aimed := emit(mut m, 142, b.v4, [emit(mut m, 145, b.v4, [joint, n4]), weight])
+            at = if k == 0 then moved else emit(mut m, 129, b.v4, [at, moved])
+            turned = if k == 0 then aimed else emit(mut m, 129, b.v4, [turned, aimed])
+        p4 = at
+        # GLSL.std.450 Normalize is 69.
+        n = emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 79, b.v3, [turned, turned, 0, 1, 2])])
+    world := blown(mut m, b, glsl, given, p4, tiny, mostly, gusts, waves)
+    vp := load_push(mut m, b, b.c0, b.push_mat4, b.mat4)
+    m.op(62, [out_pos, emit(mut m, 145, b.v4, [vp, world])])
     mut sum := 0
-    for i, member in [b.c1, b.c2, b.c3].enumerate()
-        col := load_push(mut m, b, member, b.push_v4, b.v4)
+    mut toward := List[int]()
+    for i in 0..3
+        col := given[4 + i]
         # OpVectorShuffle 79, OpVectorTimesScalar 142, OpFAdd 129.
         col3 := emit(mut m, 79, b.v3, [col, col, 0, 1, 2])
         along := emit(mut m, 81, b.float_t, [n, i])
         part := emit(mut m, 142, b.v3, [col3, along])
         sum = if i == 0 then part else emit(mut m, 129, b.v3, [sum, part])
+        toward.push(emit(mut m, 81, b.float_t, [col, 3]))
     m.op(62, [out_n, sum])
+    m.op(62, [out_dir, emit(mut m, 80, b.v3, toward)])
+    m.op(62, [out_color, given[7]])
+    m.op(62, [out_tint, emit(mut m, 61, b.v3, [in_tint])])
+    # The two lights' colors from their 24 bits: OpShiftRightLogical 194,
+    # OpBitwiseAnd 199, OpConvertSToF 111.
+    rest := emit(mut m, 61, b.v4, [in_rest])
+    mut colors := List[int]()
+    for k in [1, 2]
+        word := emit(mut m, 110, b.int_t, [emit(mut m, 81, b.float_t, [rest, k])])
+        mut channels := List[int]()
+        for shift in [sixteen, eight, b.c0]
+            low := emit(mut m, 199, b.int_t, [emit(mut m, 194, b.int_t, [word, shift]), mask])
+            channels.push(emit(mut m, 111, b.float_t, [low]))
+        colors.push(emit(mut m, 142, b.v3, [emit(mut m, 80, b.v3, channels), per_255]))
+    glow := emit(mut m, 81, b.float_t, [rest, 3])
+    plain := emit(mut m, 131, b.float_t, [emit(mut m, 81, b.float_t, [given[7], 3]), glow])
+    all := emit(mut m, 80, b.v3, [glow, glow, glow])
+    m.op(62, [out_sun, colors[0]])
+    m.op(62, [out_ambient, emit(mut m, 129, b.v3, [
+        emit(mut m, 142, b.v3, [colors[1], plain]),
+        all,
+    ])])
+    m.op(62, [out_mat, given[8]])
     m.op(62, [out_uv, emit(mut m, 61, v2, [in_uv])])
     if shadows
-        which := emit(mut m, 61, b.int_t, [instance])
-        cell := emit(mut m, 65, mat_ptr, [lights, b.c0, which])
-        light := emit(mut m, 61, b.mat4, [cell])
-        m.op(62, [out_s, emit(mut m, 145, b.v4, [light, p4])])
-        if lit
-            own := emit(mut m, 65, model_ptr, [models, b.c0, which, b.c0])
-            model := emit(mut m, 61, b.mat4, [own])
-            world := emit(mut m, 145, b.v4, [model, p4])
-            m.op(62, [out_world, emit(mut m, 79, b.v3, [world, world, 0, 1, 2])])
-            stuff := emit(mut m, 65, mat_vec_ptr, [models, b.c0, which, b.c1])
-            m.op(62, [out_mat, emit(mut m, 61, b.v4, [stuff])])
+        lm := load_push(mut m, b, b.c1, b.push_mat4, b.mat4)
+        m.op(62, [out_s, emit(mut m, 145, b.v4, [lm, world])])
+    if lit
+        m.op(62, [out_world, emit(mut m, 79, b.v3, [world, world, 0, 1, 2])])
     m.op(253, [])
     m.op(56, [])
     finish(m)
+
+## Where the point `p4` of an instance is in the world, leaned by the wind as
+## `gfx3d.Scene.swayed` does it (std.gfx3d.42): the lean and its clock are the
+## bottom row of the model matrix, whose columns are `given`.
+fn blown(
+    mut m Module,
+    b Base,
+    glsl int,
+    given List[int],
+    p4 int,
+    tiny int,
+    mostly int,
+    gusts int,
+    waves int,
+) int
+    # OpMatrixTimesVector 145, OpCompositeExtract 81, OpFMul 133, OpFSub 131,
+    # OpFDiv 136; GLSL.std.450 FAbs 4, Sin 13, Sqrt 31, FMax 40.
+    model := emit(mut m, 80, b.mat4, [given[0], given[1], given[2], given[3]])
+    world := emit(mut m, 145, b.v4, [model, p4])
+    x := emit(mut m, 81, b.float_t, [world, 0])
+    y := emit(mut m, 81, b.float_t, [world, 1])
+    z := emit(mut m, 81, b.float_t, [world, 2])
+    wx := emit(mut m, 81, b.float_t, [given[0], 3])
+    wy := emit(mut m, 81, b.float_t, [given[1], 3])
+    wz := emit(mut m, 81, b.float_t, [given[2], 3])
+    square := emit(mut m, 129, b.float_t, [
+        emit(mut m, 133, b.float_t, [wx, wx]),
+        emit(mut m, 133, b.float_t, [wz, wz]),
+    ])
+    across := emit(mut m, 12, b.float_t, [
+        glsl,
+        40,
+        emit(mut m, 12, b.float_t, [glsl, 31, square]),
+        tiny,
+    ])
+    along := emit(mut m, 129, b.float_t, [
+        emit(mut m, 133, b.float_t, [x, wx]),
+        emit(mut m, 133, b.float_t, [z, wz]),
+    ])
+    travelled := emit(mut m, 133, b.float_t, [emit(mut m, 136, b.float_t, [along, across]), waves])
+    phase := emit(mut m, 131, b.float_t, [emit(mut m, 81, b.float_t, [given[3], 3]), travelled])
+    swing := emit(mut m, 12, b.float_t, [glsl, 13, phase])
+    gust := emit(mut m, 129, b.float_t, [mostly, emit(mut m, 133, b.float_t, [gusts, swing])])
+    anchor := emit(mut m, 81, b.float_t, [given[3], 1])
+    height := emit(mut m, 12, b.float_t, [glsl, 4, emit(mut m, 131, b.float_t, [y, anchor])])
+    far := emit(mut m, 133, b.float_t, [height, gust])
+    leaned := emit(mut m, 80, b.v3, [
+        emit(mut m, 129, b.float_t, [x, emit(mut m, 133, b.float_t, [wx, far])]),
+        emit(mut m, 129, b.float_t, [y, emit(mut m, 133, b.float_t, [wy, far])]),
+        emit(mut m, 129, b.float_t, [z, emit(mut m, 133, b.float_t, [wz, far])]),
+    ])
+    emit(mut m, 80, b.v4, [leaned, emit(mut m, 81, b.float_t, [p4, 3])])
 
 ## The fragment shader: the lit color, times the texture of set 0.
 pub fn fragment_words() List[int]
@@ -295,13 +438,43 @@ pub fn fragment_words() List[int]
 pub fn shadow_fragment_words() List[int]
     mesh_fragment(true, false)
 
+## The shadowed fragment shader for an item whose only map is emissive: it
+## pays one texture read and none of the lamps' work (std.gfx3d.33).
+pub fn glow_fragment_words() List[int]
+    mesh_fragment(true, false, glows: true)
+
 ## The fragment shader of a frame with lamps: the shadowed one, shadows applied
 ## only when the frame's block says so, plus each point light of the block at
-## set 1, binding 3 and the highlights of a shiny surface.
-pub fn lit_fragment_words() List[int]
-    mesh_fragment(true, true)
+## set 1, binding 3 and the highlights of a shiny surface. `extras` names the
+## effects whose code the shader holds, so that a frame without them does not
+## pay for them: `gfx3d.EXTRA_LAMP_SHADOWS`, `EXTRA_HALOS`, `EXTRA_SKY` and
+## `EXTRA_BOUNCE` added up, as `Scene.lit_extras` gives them.
+pub fn lit_fragment_words(
+    glows bool = true,
+    layered bool = false,
+    code List[int] = [],
+    covered bool = false,
+    extras int = 0,
+) List[int]
+    mesh_fragment(
+        true,
+        true,
+        glows: glows,
+        layered: layered,
+        code: code,
+        covered: covered,
+        extras: extras,
+    )
 
-fn mesh_fragment(shadows bool, lit bool) List[int]
+fn mesh_fragment(
+    shadows bool,
+    lit bool,
+    glows bool = false,
+    layered bool = false,
+    code List[int] = [],
+    covered bool = false,
+    extras int = 0,
+) List[int]
     mut m := Module(words: [], next: 1)
     entry := m.id()
     in_n := m.id()
@@ -343,8 +516,21 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
     lamps := lamp_ids(mut m)
     bumps := m.id()
     rough := m.id()
+    given_off := m.id()
+    ground := m.id()
+    ground_image := m.id()
+    ground_sampled := m.id()
+    ground_ptr := m.id()
+    least_weight := m.id()
     in_front := m.id()
-    mut entry_args := [4, entry, MAIN_A, 0, in_n, out_c, in_uv]
+    in_color := m.id()
+    in_dir := m.id()
+    in_tint := m.id()
+    in_ambient := m.id()
+    in_sun := m.id()
+    flat_v4 := m.id()
+    mut entry_args := [4, entry, MAIN_A, 0, in_n, out_c, in_uv, in_color, in_dir, in_tint]
+    entry_args.extend([in_ambient, in_sun])
     if shadows
         entry_args.push(in_s)
     if lit
@@ -357,8 +543,22 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
     m.op(71, [in_n, 30, 0])
     m.op(71, [out_c, 30, 0])
     m.op(71, [in_uv, 30, 2])
-    m.op(71, [picture, 34, 0])
-    m.op(71, [picture, 33, 0])
+    m.op(71, [in_color, 30, 5])
+    m.op(71, [in_dir, 30, 6])
+    m.op(71, [in_color, 14])
+    m.op(71, [in_dir, 14])
+    m.op(71, [in_tint, 30, 7])
+    m.op(71, [in_ambient, 30, 8])
+    m.op(71, [in_sun, 30, 9])
+    m.op(71, [in_ambient, 14])
+    m.op(71, [in_sun, 14])
+    # A ground of layers reads an array of pictures at set 0 instead.
+    if layered
+        m.op(71, [ground, 34, 0])
+        m.op(71, [ground, 33, 0])
+    else
+        m.op(71, [picture, 34, 0])
+        m.op(71, [picture, 33, 0])
     if shadows
         m.op(71, [in_s, 30, 1])
         m.op(71, [d.floats_t, 6, 4])
@@ -375,6 +575,10 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
         m.op(71, [rough, 33, 0])
         # BuiltIn FrontFacing is 17.
         m.op(71, [in_front, 11, 17])
+    if glows
+        # The emissive map: binding 0 of set 4.
+        m.op(71, [given_off, 34, 4])
+        m.op(71, [given_off, 33, 0])
     decorate_block(mut m, b)
     declare_types(mut m, b)
     m.op(32, [in_v3, 1, b.v3])
@@ -383,6 +587,7 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
         m.op(59, [d.in_v4, in_s, 1])
     if lit
         declare_lamps(mut m, b, d, lamps)
+    painter := declare_paint(mut m, b, d, code)
     m.op(32, [out_v4_t, 3, b.v4])
     # OpTypeImage 25 (2D, sampled), OpTypeSampledImage 27. Storage class
     # UniformConstant is 0.
@@ -391,15 +596,33 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
     m.op(25, [image_t, b.float_t, 1, 0, 0, 0, 1, 0])
     m.op(27, [sampled_t, image_t])
     m.op(32, [sampled_ptr, 0, sampled_t])
-    m.op(59, [sampled_ptr, picture, 0])
+    if layered
+        # OpTypeImage, arrayed.
+        m.op(25, [ground_image, b.float_t, 1, 0, 1, 0, 1, 0])
+        m.op(27, [ground_sampled, ground_image])
+        m.op(32, [ground_ptr, 0, ground_sampled])
+        m.op(59, [ground_ptr, ground, 0])
+        # 0.0001 as bits.
+        m.op(43, [b.float_t, least_weight, 0x38D1B717])
+    else
+        m.op(59, [sampled_ptr, picture, 0])
     if lit
         m.op(59, [sampled_ptr, bumps, 0])
         m.op(59, [sampled_ptr, rough, 0])
+    if glows
+        m.op(59, [sampled_ptr, given_off, 0])
+    if lit
         front_ptr := m.id()
         m.op(32, [front_ptr, 1, d.bool_t])
         m.op(59, [front_ptr, in_front, 1])
     m.op(59, [in_v2, in_uv, 1])
     m.op(59, [in_v3, in_n, 1])
+    m.op(32, [flat_v4, 1, b.v4])
+    m.op(59, [flat_v4, in_color, 1])
+    m.op(59, [in_v3, in_dir, 1])
+    m.op(59, [in_v3, in_tint, 1])
+    m.op(59, [in_v3, in_ambient, 1])
+    m.op(59, [in_v3, in_sun, 1])
     m.op(59, [out_v4_t, out_c, 3])
     m.op(54, [b.void_t, entry, 0, b.fn_t])
     m.op(248, [m.id()])
@@ -407,18 +630,25 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
         # OpVariable of storage class Function (7) opens the first block.
         m.op(59, [lamps.f_v3, lamps.added, 7])
         m.op(59, [lamps.f_v3, lamps.mirrored, 7])
+        m.op(59, [lamps.f_v3, lamps.glow, 7])
+        m.op(59, [lamps.f_v3, lamps.bounced, 7])
         m.op(59, [lamps.f_int, lamps.i, 7])
+        for id in lamps.cast
+            m.op(59, [lamps.f_float, id, 7])
     n := emit(mut m, 61, b.v3, [in_n])
     # OpExtInst 12: Normalize 69, FMax 40. OpDot 148, OpFNegate 127.
     mut unit := emit(mut m, 12, b.v3, [glsl, 69, n])
     mut shine := 0
     mut gloss := 0
     mut mat := 0
+    mut wet := 0
     if lit
         mat = emit(mut m, 61, b.v4, [lamps.in_mat])
         # A cut-out seen from behind is lit on that side. OpLogicalNot 168.
         behind := emit(mut m, 168, d.bool_t, [emit(mut m, 61, d.bool_t, [in_front])])
         holes := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), b.zero])
+        # A ground's mat.w is how often its layers repeat, and back faces of a
+        # solid are not drawn.
         flip := emit(mut m, 167, d.bool_t, [behind, holes])
         way := emit(mut m, 169, b.float_t, [flip, lamps.minus, b.one])
         unit = emit(mut m, 142, b.v3, [unit, way])
@@ -446,20 +676,79 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
         shine = emit(mut m, 133, b.float_t, [shine, smooth])
         over := emit(mut m, 131, b.float_t, [gloss, b.one])
         gloss = emit(mut m, 129, b.float_t, [b.one, emit(mut m, 133, b.float_t, [over, smooth])])
-    mut parts := List[int]()
-    for member in [b.c1, b.c2, b.c3]
-        col := load_push(mut m, b, member, b.push_v4, b.v4)
-        parts.push(emit(mut m, 81, b.float_t, [col, 3]))
-    color := load_push(mut m, b, b.c4, b.push_v4, b.v4)
-    dir := emit(mut m, 80, b.v3, parts)
+        # Rain (std.gfx3d.49, gfx3d.soaked): the block's flags.w is the wetness.
+        flags := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [lamps.frame, b.c1])])
+        wetness := emit(mut m, 12, b.float_t, [
+            glsl,
+            43,
+            emit(mut m, 81, b.float_t, [flags, 3]),
+            b.zero,
+            b.one,
+        ])
+        up := emit(mut m, 12, b.float_t, [
+            glsl,
+            43,
+            emit(mut m, 81, b.float_t, [unit, 1]),
+            b.zero,
+            b.one,
+        ])
+        wet = emit(mut m, 133, b.float_t, [wetness, up])
+        short := emit(mut m, 12, b.float_t, [
+            glsl,
+            40,
+            emit(mut m, 131, b.float_t, [lamps.half, shine]),
+            b.zero,
+        ])
+        shine = emit(mut m, 129, b.float_t, [shine, emit(mut m, 133, b.float_t, [short, wet])])
+        dull := emit(mut m, 12, b.float_t, [
+            glsl,
+            40,
+            emit(mut m, 131, b.float_t, [lamps.sky[1], gloss]),
+            b.zero,
+        ])
+        gloss = emit(mut m, 129, b.float_t, [gloss, emit(mut m, 133, b.float_t, [dull, wet])])
+    color := emit(mut m, 61, b.v4, [in_color])
+    dir := emit(mut m, 61, b.v3, [in_dir])
     along := emit(mut m, 148, b.float_t, [unit, dir])
     facing := emit(mut m, 127, b.float_t, [along])
-    lambert := emit(mut m, 12, b.float_t, [glsl, 40, facing, b.zero])
-    base := emit(mut m, 81, b.float_t, [color, 3])
+    mut lambert := emit(mut m, 12, b.float_t, [glsl, 40, facing, b.zero])
+    mut through := b.zero
+    # 1 for the item that draws the sky (std.gfx3d.56): mat.w under 0.
+    mut backdrop := b.zero
+    if lit
+        backdrop = emit(mut m, 169, b.float_t, [
+            emit(mut m, 184, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), b.zero]),
+            b.one,
+            b.zero,
+        ])
+        # Light on the far side comes through by the item's `through`
+        # (std.gfx3d.55): mat.z from 16 up, in 255ths. OpShiftRightArithmetic
+        # is 195, OpConvertSToF 111.
+        whole := emit(mut m, 110, b.int_t, [emit(mut m, 129, b.float_t, [
+            emit(mut m, 81, b.float_t, [mat, 2]),
+            lamps.half,
+        ])])
+        steps := emit(mut m, 111, b.float_t, [emit(mut m, 195, b.int_t, [whole, b.c4])])
+        through = emit(mut m, 133, b.float_t, [steps, lamps.leaf])
+        far_side := emit(mut m, 12, b.float_t, [glsl, 40, along, b.zero])
+        lambert = emit(mut m, 129, b.float_t, [lambert, emit(
+            mut m,
+            133,
+            b.float_t,
+            [far_side, through],
+        )])
     mut added := lambert
     mut share := b.one
     if shadows
-        share = visible(mut m, b, d, glsl, in_s, lambert)
+        share = if lit then stepped(
+            mut m,
+            b,
+            d,
+            lamps,
+            glsl,
+            in_s,
+            lambert,
+        ) else visible(mut m, b, d, glsl, in_s, lambert)
         if lit
             # Without shadows the map holds nothing: take no notice of it.
             flags := emit(mut m, 65, lamps.u_v4, [lamps.frame, b.c1])
@@ -467,15 +756,54 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
             on := emit(mut m, 186, d.bool_t, [y, b.zero])
             share = emit(mut m, 169, b.float_t, [on, share, b.one])
         added = emit(mut m, 133, b.float_t, [lambert, share])
-    total := emit(mut m, 129, b.float_t, [base, added])
+    sun := emit(mut m, 61, b.v3, [in_sun])
+    mut ambient := emit(mut m, 61, b.v3, [in_ambient])
+    if lit
+        # A sky's light: less of it from below, by the block's sixth vector
+        # (std.gfx3d.44). ambient - under * (0.5 - 0.5 * n.y).
+        more := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [lamps.frame, lamps.nth[6]])])
+        under := emit(mut m, 79, b.v3, [more, more, 1, 2, 3])
+        up := emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [unit, 1]), lamps.half])
+        down := emit(mut m, 131, b.float_t, [lamps.half, up])
+        ambient = emit(mut m, 131, b.v3, [ambient, emit(mut m, 142, b.v3, [under, down])])
+    total := emit(mut m, 129, b.v3, [ambient, emit(mut m, 142, b.v3, [sun, added])])
     # OpImageSampleImplicitLod is 87; OpFMul of vectors 133.
     uv := emit(mut m, 61, v2, [in_uv])
-    which := emit(mut m, 61, sampled_t, [picture])
-    texel := emit(mut m, 87, b.v4, [which, uv])
+    texel := if layered
+        mixed_layers(
+            mut m,
+            b,
+            d,
+            lamps,
+            glsl,
+            ground_sampled,
+            ground,
+            bumps,
+            sampled_t,
+            least_weight,
+            mat,
+            uv,
+        )
+    else
+        emit(mut m, 87, b.v4, [emit(mut m, 61, sampled_t, [picture]), uv])
     plain := emit(mut m, 79, b.v3, [color, color, 0, 1, 2])
     seen := emit(mut m, 79, b.v3, [texel, texel, 0, 1, 2])
-    rgb := emit(mut m, 133, b.v3, [plain, seen])
-    mut shaded := emit(mut m, 142, b.v3, [rgb, total])
+    own := emit(mut m, 61, b.v3, [in_tint])
+    rgb := emit(mut m, 133, b.v3, [emit(mut m, 133, b.v3, [plain, seen]), own])
+    mut albedo := rgb
+    if code.len() > 0
+        # A shader's color stands in for the surface's own (std.gfx3d.41).
+        albedo = painted(mut m, b, lamps, d, painter, code, glsl, uv, unit, rgb)
+    if lit
+        albedo = decoded(mut m, b, d, lamps, glsl, albedo)
+        left := emit(mut m, 131, b.float_t, [b.one, emit(
+            mut m,
+            133,
+            b.float_t,
+            [lamps.sky[0], wet],
+        )])
+        albedo = emit(mut m, 142, b.v3, [albedo, left])
+    mut shaded := emit(mut m, 133, b.v3, [albedo, total])
     if lit
         shaded = lamp_light(
             mut m,
@@ -487,21 +815,89 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
             dir,
             lambert,
             share,
-            rgb,
+            albedo,
             shaded,
             shine,
             gloss,
+            sun,
+            emit(mut m, 61, b.v3, [in_ambient]),
+            facing,
+            through,
+            backdrop,
+            extras,
         )
+    if glows
+        # The emissive map's colors, added when the item names one.
+        uv2 := emit(mut m, 61, v2, [in_uv])
+        own_light := emit(mut m, 87, b.v4, [emit(mut m, 61, sampled_t, [given_off]), uv2])
+        mut rgb_given := emit(mut m, 79, b.v3, [own_light, own_light, 0, 1, 2])
+        # Without the lamps every item drawn by this shader has the map.
+        if lit
+            named := has_map(mut m, b, d, lamps, mat, 4)
+            k := emit(mut m, 169, b.float_t, [named, b.one, b.zero])
+            rgb_given = emit(mut m, 142, b.v3, [rgb_given, k])
+            rgb_given = decoded(mut m, b, d, lamps, glsl, rgb_given)
+        shaded = emit(mut m, 129, b.v3, [shaded, rgb_given])
+    if lit
+        shaded = toned(mut m, b, d, lamps, glsl, shaded)
+        # Fog leaves the sky as it is (std.gfx3d.56).
+        clear := shaded
+        shaded = fogged(mut m, b, d, lamps, glsl, shaded)
+        shaded = emit(mut m, 12, b.v3, [glsl, 46, shaded, clear, thrice(mut m, b, backdrop)])
+        # Behind everything with no sky drawn, the item's own color, which
+        # is the background's: mat.w is -2 (std.gfx3d.59). Then what the air
+        # around the lamps adds on the way.
+        bare := emit(mut m, 169, b.float_t, [
+            emit(mut m, 184, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), lamps.haloc[3]]),
+            b.one,
+            b.zero,
+        ])
+        back_color := emit(mut m, 79, b.v3, [color, color, 0, 1, 2])
+        shaded = emit(mut m, 12, b.v3, [glsl, 46, shaded, back_color, thrice(mut m, b, bare)])
+        shaded = emit(mut m, 129, b.v3, [shaded, emit(mut m, 61, b.v3, [lamps.glow])])
     r := emit(mut m, 81, b.float_t, [shaded, 0])
     g := emit(mut m, 81, b.float_t, [shaded, 1])
     bl := emit(mut m, 81, b.float_t, [shaded, 2])
-    out := emit(mut m, 80, b.v4, [r, g, bl, b.one])
-    if lit
+    mut out := emit(mut m, 80, b.v4, [r, g, bl, b.one])
+    if lit and not layered
         # After every sample, so that a discarded pixel takes no part in
         # derivatives. OpSelectionMerge 247, OpKill 252; OpFOrdLessThan 184.
         alpha := emit(mut m, 81, b.float_t, [texel, 3])
         cutoff := emit(mut m, 81, b.float_t, [mat, 3])
-        hole := emit(mut m, 184, d.bool_t, [alpha, cutoff])
+        mut hole := emit(mut m, 184, d.bool_t, [alpha, cutoff])
+        if covered
+            # A cut-out's edge (std.gfx3d.47): the alpha written says how much
+            # of the pixel is inside, 0.5 where the texture's alpha crosses the
+            # cutoff and all or none one pixel to either side, and the pipeline
+            # turns it into samples. OpFwidth 209, OpFOrdGreaterThan 186,
+            # OpFOrdLessThanEqual 188.
+            wide := emit(mut m, 12, b.float_t, [
+                glsl,
+                40,
+                emit(mut m, 209, b.float_t, [alpha]),
+                lamps.tiny,
+            ])
+            inside := emit(mut m, 12, b.float_t, [
+                glsl,
+                43,
+                emit(mut m, 129, b.float_t, [
+                    emit(mut m, 136, b.float_t, [
+                        emit(mut m, 131, b.float_t, [alpha, cutoff]),
+                        wide,
+                    ]),
+                    lamps.half,
+                ]),
+                b.zero,
+                b.one,
+            ])
+            cut := emit(mut m, 186, d.bool_t, [cutoff, b.zero])
+            hole = emit(mut m, 167, d.bool_t, [cut, emit(mut m, 188, d.bool_t, [inside, b.zero])])
+            out = emit(mut m, 80, b.v4, [r, g, bl, emit(
+                mut m,
+                169,
+                b.float_t,
+                [cut, inside, b.one],
+            )])
         gone := m.id()
         kept := m.id()
         m.op(247, [kept, 0])
@@ -514,18 +910,155 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
     m.op(56, [])
     finish(m)
 
+## The frame's `haze`: exposure in z, and in w the tone of a graded frame, 0 for
+## none, 1 clamp, 2 Reinhard, 3 filmic (std.gfx3d.39).
+fn haze_of(mut m Module, b Base, l Lamps) int
+    emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c4])])
+
+## 1 where the tone of `haze` is above `level`, else 0.
+fn above(mut m Module, b Base, d Depth, haze int, level int) int
+    on := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [haze, 3]), level])
+    emit(mut m, 169, b.float_t, [on, b.one, b.zero])
+
+fn thrice(mut m Module, b Base, v int) int
+    emit(mut m, 80, b.v3, [v, v, v])
+
+## The linear light of the screen color `color` in a graded frame, `color` itself
+## in any other. GLSL.std.450 Pow 26, FMix 46.
+fn decoded(mut m Module, b Base, d Depth, l Lamps, glsl int, color int) int
+    k := above(mut m, b, d, haze_of(mut m, b, l), l.half)
+    lin := emit(mut m, 12, b.v3, [glsl, 26, color, thrice(mut m, b, l.gamma)])
+    emit(mut m, 12, b.v3, [glsl, 46, color, lin, thrice(mut m, b, k)])
+
+## `shaded` exposed, tone mapped and encoded for the screen in a graded frame,
+## `shaded` itself in any other. GLSL.std.450 FClamp 43; OpFDiv 136.
+fn toned(mut m Module, b Base, d Depth, l Lamps, glsl int, shaded int) int
+    haze := haze_of(mut m, b, l)
+    v := emit(mut m, 142, b.v3, [shaded, emit(mut m, 81, b.float_t, [haze, 2])])
+    ones := thrice(mut m, b, b.one)
+    soft := emit(mut m, 136, b.v3, [v, emit(mut m, 129, b.v3, [v, ones])])
+    top := emit(mut m, 133, b.v3, [v, emit(mut m, 129, b.v3, [
+        emit(mut m, 142, b.v3, [v, l.fa]),
+        thrice(mut m, b, l.fb),
+    ])])
+    under := emit(mut m, 133, b.v3, [v, emit(mut m, 129, b.v3, [
+        emit(mut m, 142, b.v3, [v, l.fc]),
+        thrice(mut m, b, l.fd),
+    ])])
+    film := emit(mut m, 136, b.v3, [top, emit(mut m, 129, b.v3, [under, thrice(mut m, b, l.fe)])])
+    past_mid := thrice(mut m, b, above(mut m, b, d, haze, l.mid))
+    past_high := thrice(mut m, b, above(mut m, b, d, haze, l.high))
+    curved := emit(mut m, 12, b.v3, [glsl, 46, v, soft, past_mid])
+    curved2 := emit(mut m, 12, b.v3, [glsl, 46, curved, film, past_high])
+    zeros := thrice(mut m, b, b.zero)
+    fitted := emit(mut m, 12, b.v3, [glsl, 43, curved2, zeros, ones])
+    seen := emit(mut m, 12, b.v3, [glsl, 26, fitted, thrice(mut m, b, l.ungamma)])
+    graded := above(mut m, b, d, haze, l.half)
+    emit(mut m, 12, b.v3, [glsl, 46, shaded, seen, thrice(mut m, b, graded)])
+
+## `shaded`, clamped to 1, behind the frame's fog (std.gfx3d.38): as
+## `soft.fill_triangle`. A density of 0, or an eye at no place, leaves it be.
+fn fogged(mut m Module, b Base, d Depth, l Lamps, glsl int, shaded int) int
+    world := emit(mut m, 61, b.v3, [l.in_world])
+    eye := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c0])])
+    fog := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c3])])
+    haze := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c4])])
+    at := emit(mut m, 79, b.v3, [eye, eye, 0, 1, 2])
+    # GLSL.std.450 Length 66, FMax 40, FMin 37, Exp 27.
+    length := emit(mut m, 12, b.float_t, [glsl, 66, emit(mut m, 131, b.v3, [at, world])])
+    past := emit(mut m, 131, b.float_t, [length, emit(mut m, 81, b.float_t, [fog, 3])])
+    far := emit(mut m, 12, b.float_t, [glsl, 40, past, b.zero])
+    up := emit(mut m, 12, b.float_t, [glsl, 40, emit(mut m, 81, b.float_t, [world, 1]), b.zero])
+    drop := emit(mut m, 127, b.float_t, [emit(mut m, 133, b.float_t, [
+        emit(mut m, 81, b.float_t, [haze, 1]),
+        up,
+    ])])
+    thick := emit(mut m, 133, b.float_t, [
+        emit(mut m, 81, b.float_t, [haze, 0]),
+        emit(mut m, 12, b.float_t, [glsl, 27, drop]),
+    ])
+    gone := emit(mut m, 127, b.float_t, [emit(mut m, 133, b.float_t, [thick, far])])
+    some := emit(mut m, 131, b.float_t, [b.one, emit(mut m, 12, b.float_t, [glsl, 27, gone])])
+    placed := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [eye, 3]), b.zero])
+    amount := emit(mut m, 169, b.float_t, [placed, some, b.zero])
+    ones := emit(mut m, 80, b.v3, [b.one, b.one, b.one])
+    clamped := emit(mut m, 12, b.v3, [glsl, 37, shaded, ones])
+    color := emit(mut m, 79, b.v3, [fog, fog, 0, 1, 2])
+    mixed := emit(mut m, 142, b.v3, [emit(mut m, 131, b.v3, [color, clamped]), amount])
+    emit(mut m, 129, b.v3, [clamped, mixed])
+
+## The layers of a ground mixed by the weights at set 2, each weighing its
+## weight times its alpha, the first where nothing weighs (std.gfx3d.34): as
+## `soft.mixed`. The layers repeat `mat.w` times across the weights.
+fn mixed_layers(
+    mut m Module,
+    b Base,
+    d Depth,
+    l Lamps,
+    glsl int,
+    ground_t int,
+    ground int,
+    weights int,
+    plain_t int,
+    least int,
+    mat int,
+    uv int,
+) int
+    share := emit(mut m, 87, b.v4, [emit(mut m, 61, plain_t, [weights]), uv])
+    tile := emit(mut m, 81, b.float_t, [mat, 3])
+    u := emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [uv, 0]), tile])
+    v := emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [uv, 1]), tile])
+    which := emit(mut m, 61, ground_t, [ground])
+    mut sum := 0
+    mut total := 0
+    mut first := 0
+    for k in 0..4
+        # The layer as a float: 0, 1, 2 and 3 by adding ones.
+        mut layer := b.zero
+        for _ in 0..k
+            layer = emit(mut m, 129, b.float_t, [layer, b.one])
+        place := emit(mut m, 80, b.v3, [u, v, layer])
+        texel := emit(mut m, 87, b.v4, [which, place])
+        alpha := emit(mut m, 81, b.float_t, [texel, 3])
+        weigh := emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [share, k]), alpha])
+        rgb := emit(mut m, 79, b.v3, [texel, texel, 0, 1, 2])
+        part := emit(mut m, 142, b.v3, [rgb, weigh])
+        if k == 0
+            first = rgb
+            sum = part
+            total = weigh
+        else
+            sum = emit(mut m, 129, b.v3, [sum, part])
+            total = emit(mut m, 129, b.float_t, [total, weigh])
+    # sum / total where something weighs: OpFDiv 136, FMax 40, OpFOrdGreaterThan
+    # 186, OpSelect 169.
+    safe := emit(mut m, 12, b.float_t, [glsl, 40, total, least])
+    mean := emit(mut m, 142, b.v3, [sum, emit(mut m, 136, b.float_t, [b.one, safe])])
+    some := emit(mut m, 186, d.bool_t, [total, least])
+    keep := emit(mut m, 169, b.float_t, [some, b.one, b.zero])
+    drop := emit(mut m, 131, b.float_t, [b.one, keep])
+    color := emit(mut m, 129, b.v3, [
+        emit(mut m, 142, b.v3, [mean, keep]),
+        emit(mut m, 142, b.v3, [first, drop]),
+    ])
+    r := emit(mut m, 81, b.float_t, [color, 0])
+    g := emit(mut m, 81, b.float_t, [color, 1])
+    bl := emit(mut m, 81, b.float_t, [color, 2])
+    emit(mut m, 80, b.v4, [r, g, bl, b.one])
+
 ## Whether bit `bit` of `mat.z`, a whole number, says the item names that map:
-## 1 a normal map, 2 a roughness map. OpConvertFToS 110, OpBitwiseAnd 199,
+## 1 a normal map, 2 a roughness map, 4 an emissive one. OpConvertFToS 110, OpBitwiseAnd 199,
 ## OpINotEqual 171.
 fn has_map(mut m Module, b Base, d Depth, l Lamps, mat int, bit int) int
     # The number is interpolated, so it may fall just short: round it.
     near := emit(mut m, 129, b.float_t, [emit(mut m, 81, b.float_t, [mat, 2]), b.one])
     flags := emit(mut m, 110, b.int_t, [emit(mut m, 131, b.float_t, [near, l.half])])
-    one_bit := emit(mut m, 199, b.int_t, [flags, if bit == 1 then b.c1 else b.c2])
+    mask := if bit == 1 then b.c1 elif bit == 2 then b.c2 else b.c4
+    one_bit := emit(mut m, 199, b.int_t, [flags, mask])
     emit(mut m, 171, d.bool_t, [one_bit, b.c0])
 
 ## The shadow map's fragment shader for cut-outs: the pixel is left out when the
-## alpha of the picture at set 0 is below the push constants' color.w.
+## alpha of the picture at set 0 is below the instance's cut-off.
 pub fn cut_fragment_words() List[int]
     mut m := Module(words: [], next: 1)
     entry := m.id()
@@ -538,11 +1071,15 @@ pub fn cut_fragment_words() List[int]
     sampled_ptr := m.id()
     picture := m.id()
     bool_t := m.id()
+    in_mat := m.id()
+    flat_v4 := m.id()
     m.op(17, [1])
     m.op(14, [0, 1])
-    m.op(15, [4, entry, MAIN_A, 0, in_uv])
+    m.op(15, [4, entry, MAIN_A, 0, in_uv, in_mat])
     m.op(16, [entry, 7])
     m.op(71, [in_uv, 30, 2])
+    m.op(71, [in_mat, 30, 4])
+    m.op(71, [in_mat, 14])
     m.op(71, [picture, 34, 0])
     m.op(71, [picture, 33, 0])
     decorate_block(mut m, b)
@@ -555,13 +1092,15 @@ pub fn cut_fragment_words() List[int]
     m.op(32, [sampled_ptr, 0, sampled_t])
     m.op(59, [sampled_ptr, picture, 0])
     m.op(59, [in_v2, in_uv, 1])
+    m.op(32, [flat_v4, 1, b.v4])
+    m.op(59, [flat_v4, in_mat, 1])
     m.op(54, [b.void_t, entry, 0, b.fn_t])
     m.op(248, [m.id()])
     uv := emit(mut m, 61, v2, [in_uv])
     texel := emit(mut m, 87, b.v4, [emit(mut m, 61, sampled_t, [picture]), uv])
     alpha := emit(mut m, 81, b.float_t, [texel, 3])
-    color := load_push(mut m, b, b.c4, b.push_v4, b.v4)
-    hole := emit(mut m, 184, bool_t, [alpha, emit(mut m, 81, b.float_t, [color, 3])])
+    mat := emit(mut m, 61, b.v4, [in_mat])
+    hole := emit(mut m, 184, bool_t, [alpha, emit(mut m, 81, b.float_t, [mat, 3])])
     gone := m.id()
     kept := m.id()
     m.op(247, [kept, 0])
@@ -595,6 +1134,47 @@ struct Lamps
     least int
     minus int
     half int
+    ## The constants of a graded frame (std.gfx3d.39).
+    gamma int
+    ungamma int
+    fa int
+    fb int
+    fc int
+    fd int
+    fe int
+    mid int
+    high int
+    ## The squares of the shadow map (std.gfx3d.43): their type, its length,
+    ## the block's member, the whole numbers 0 to 11, and 8.0 and 7.0.
+    slots_t int
+    slots_n int
+    slots_at int
+    nth List[int]
+    eight int
+    seven int
+    ## Rain and the mirrored sky (std.gfx3d.48 and .49): gfx3d.WET_DARK,
+    ## WET_SHINE is `half`, WET_GLOSS, then 0.25, 0.75, 0.125 and 2.0.
+    sky List[int]
+    ## The surroundings (std.gfx3d.50): the cube's image type, its sampled
+    ## type, the pointer to one, the variable, and 1 / 64.
+    cube List[int]
+    ## The cube the sky shows (std.gfx3d.57).
+    back_cube int
+    ## 1 / 255, for `through` (std.gfx3d.55).
+    leaf int
+    ## Shadows from lamps (std.gfx3d.58): a pointer to a float of the function,
+    ## the share of light each of the first four lamps is seen by, and 3.0,
+    ## 4.0, 5.0, 6.0, gfx3d.LAMP_NEAR and 0.01.
+    f_float int
+    cast List[int]
+    lampc List[int]
+    ## Halos (std.gfx3d.59): what the air around the lamps adds, a variable of
+    ## the function, and gfx3d.HALO_FAR, HALO_CORE, 1 / pi and -1.5.
+    glow int
+    haloc List[int]
+    ## What the surroundings light a surface by (std.gfx3d.60), a variable of
+    ## the function.
+    bounced int
 
 fn lamp_ids(mut m Module) Lamps
     Lamps(
@@ -618,6 +1198,31 @@ fn lamp_ids(mut m Module) Lamps
         least: m.id(),
         minus: m.id(),
         half: m.id(),
+        gamma: m.id(),
+        ungamma: m.id(),
+        fa: m.id(),
+        fb: m.id(),
+        fc: m.id(),
+        fd: m.id(),
+        fe: m.id(),
+        mid: m.id(),
+        high: m.id(),
+        slots_t: m.id(),
+        slots_n: m.id(),
+        slots_at: m.id(),
+        nth: [m.id() for _ in 0..12],
+        eight: m.id(),
+        seven: m.id(),
+        sky: [m.id() for _ in 0..6],
+        cube: [m.id() for _ in 0..5],
+        back_cube: m.id(),
+        leaf: m.id(),
+        f_float: m.id(),
+        cast: [m.id() for _ in 0..4],
+        lampc: [m.id() for _ in 0..6],
+        glow: m.id(),
+        bounced: m.id(),
+        haloc: [m.id() for _ in 0..4],
     )
 
 ## The frame block: the eye, the flags (x: point lights, y: shadows) and 32
@@ -625,6 +1230,7 @@ fn lamp_ids(mut m Module) Lamps
 fn decorate_lamps(mut m Module, l Lamps)
     m.op(71, [l.in_world, 30, 3])
     m.op(71, [l.in_mat, 30, 4])
+    m.op(71, [l.in_mat, 14])
     m.op(72, [l.lamp_t, 0, 35, 0])
     m.op(72, [l.lamp_t, 1, 35, 16])
     m.op(71, [l.lamps_t, 6, 32])
@@ -632,6 +1238,19 @@ fn decorate_lamps(mut m Module, l Lamps)
     m.op(72, [l.frame_t, 0, 35, 0])
     m.op(72, [l.frame_t, 1, 35, 16])
     m.op(72, [l.frame_t, 2, 35, 32])
+    m.op(72, [l.frame_t, 3, 35, 1056])
+    m.op(72, [l.frame_t, 4, 35, 1072])
+    m.op(72, [l.frame_t, 5, 35, 1088])
+    m.op(72, [l.frame_t, 6, 35, 1104])
+    m.op(71, [l.slots_t, 6, 16])
+    m.op(72, [l.frame_t, 7, 35, 1120])
+    # The surroundings: x is their blurriest copy, under 0 for none; binding 5
+    # of set 1.
+    m.op(72, [l.frame_t, 8, 35, 1312])
+    m.op(71, [l.cube[3], 34, 1])
+    m.op(71, [l.cube[3], 33, 5])
+    m.op(71, [l.back_cube, 34, 1])
+    m.op(71, [l.back_cube, 33, 6])
     m.op(71, [l.frame, 34, 1])
     m.op(71, [l.frame, 33, 3])
 
@@ -640,7 +1259,26 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps)
     m.op(43, [b.int_t, l.count, 32])
     m.op(30, [l.lamp_t, b.v4, b.v4])
     m.op(28, [l.lamps_t, l.lamp_t, l.count])
-    m.op(30, [l.frame_t, b.v4, b.v4, l.lamps_t])
+    # Four slots of three vectors each: gfx3d.shadow_slots.
+    m.op(43, [b.int_t, l.slots_n, 12])
+    m.op(28, [l.slots_t, b.v4, l.slots_n])
+    m.op(43, [b.int_t, l.slots_at, 7])
+    for k, id in l.nth.enumerate()
+        m.op(43, [b.int_t, id, k])
+    # 8.0 and 7.0 as bits.
+    m.op(43, [b.float_t, l.eight, 0x41000000])
+    m.op(43, [b.float_t, l.seven, 0x40E00000])
+    m.op(30, [l.frame_t, b.v4, b.v4, l.lamps_t, b.v4, b.v4, b.v4, b.v4, l.slots_t, b.v4])
+    # OpTypeImage with Dim Cube (3), sampled.
+    m.op(25, [l.cube[0], b.float_t, 3, 0, 0, 0, 1, 0])
+    m.op(27, [l.cube[1], l.cube[0]])
+    m.op(32, [l.cube[2], 0, l.cube[1]])
+    m.op(59, [l.cube[2], l.cube[3], 0])
+    m.op(59, [l.cube[2], l.back_cube, 0])
+    # 1 / 64 as bits.
+    m.op(43, [b.float_t, l.cube[4], 0x3C800000])
+    # 1 / 255 as bits.
+    m.op(43, [b.float_t, l.leaf, 0x3B808081])
     m.op(32, [l.frame_ptr, 2, l.frame_t])
     m.op(59, [l.frame_ptr, l.frame, 2])
     m.op(32, [l.u_v4, 2, b.v4])
@@ -648,6 +1286,13 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps)
     m.op(32, [l.in_v4, 1, b.v4])
     m.op(32, [l.f_v3, 7, b.v3])
     m.op(32, [l.f_int, 7, b.int_t])
+    m.op(32, [l.f_float, 7, b.float_t])
+    for k, bits in [
+        0x40400000, 0x40800000, 0x40A00000, 0x40C00000, 0x3D4CCCCD, 0x3C23D70A,
+    ].enumerate()
+        m.op(43, [b.float_t, l.lampc[k], bits])
+    for k, bits in [0x4E6E6B28, 0x3D4CCCCD, 0x3EA2F983, 0xBFC00000].enumerate()
+        m.op(43, [b.float_t, l.haloc[k], bits])
     m.op(59, [l.in_v3, l.in_world, 1])
     m.op(59, [l.in_v4, l.in_mat, 1])
     # 1.0e-6 as bits.
@@ -656,6 +1301,236 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps)
     m.op(43, [b.float_t, l.least, 0x1E3CE508])
     m.op(43, [b.float_t, l.minus, 0xBF800000])
     m.op(43, [b.float_t, l.half, 0x3F000000])
+    # 0.3, 48.0, 0.25, 0.75, 0.125 and 2.0 as bits.
+    for k, bits in [
+        0x3E99999A, 0x42400000, 0x3E800000, 0x3F400000, 0x3E000000, 0x40000000,
+    ].enumerate()
+        m.op(43, [b.float_t, l.sky[k], bits])
+    # 2.2, 1 / 2.2, 2.51, 0.03, 2.43, 0.59, 0.14, 1.5, 2.5 as bits.
+    m.op(43, [b.float_t, l.gamma, 0x400CCCCD])
+    m.op(43, [b.float_t, l.ungamma, 0x3EE8BA2F])
+    m.op(43, [b.float_t, l.fa, 0x4020A3D7])
+    m.op(43, [b.float_t, l.fb, 0x3CF5C28F])
+    m.op(43, [b.float_t, l.fc, 0x401B851F])
+    m.op(43, [b.float_t, l.fd, 0x3F170A3D])
+    m.op(43, [b.float_t, l.fe, 0x3E0F5C29])
+    m.op(43, [b.float_t, l.mid, 0x3FC00000])
+    m.op(43, [b.float_t, l.high, 0x40200000])
+
+## Stores in `l.cast` the share of each of the first four lamps' light that
+## reaches the fragment (std.gfx3d.58), 1 for a lamp that casts no shadow: as
+## `gfx3d.soft` works it out, from the lamp's six squares in the last quarter
+## of the shadow map. The block's ninth vector holds how many lamps cast, the
+## side of a square in texels and how many squares lie in a row.
+fn lamps_seen(mut m Module, b Base, d Depth, l Lamps, glsl int, world int, unit int)
+    around := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, l.nth[8]])])
+    casting := emit(mut m, 81, b.float_t, [around, 1])
+    side := emit(mut m, 81, b.float_t, [around, 2])
+    # How many squares lie in a row: 1024 / side, whole. Floor is 8.
+    across := emit(mut m, 12, b.float_t, [glsl, 8, emit(mut m, 136, b.float_t, [d.half, side])])
+    last := emit(mut m, 131, b.float_t, [side, b.one])
+    two := l.sky[5]
+    near_k := l.lampc[4]
+    slots := [b.zero, b.one, two, l.lampc[0]]
+    for slot in 0..4
+        m.op(62, [l.cast[slot], b.one])
+        # OpFOrdGreaterThan 186: this lamp casts when `casting` is above its number.
+        on := emit(mut m, 186, d.bool_t, [casting, slots[slot]])
+        work := m.id()
+        done := m.id()
+        m.op(247, [done, 0])
+        m.op(250, [on, work, done])
+        m.op(248, [work])
+        place := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [
+            l.frame,
+            b.c2,
+            l.nth[slot],
+            b.c0,
+        ])])
+        spot := emit(mut m, 79, b.v3, [place, place, 0, 1, 2])
+        reach := emit(mut m, 81, b.float_t, [place, 3])
+        from := emit(mut m, 131, b.v3, [world, spot])
+        # gfx3d.lamp_shift: two texels along the normal, towards the lamp's
+        # side. GLSL.std.450 FSign is 6, Length 66; OpVectorTimesScalar 142.
+        shift := emit(mut m, 133, b.float_t, [
+            emit(mut m, 136, b.float_t, [
+                emit(mut m, 133, b.float_t, [l.lampc[1], emit(
+                    mut m,
+                    12,
+                    b.float_t,
+                    [glsl, 66, from],
+                )]),
+                side,
+            ]),
+            emit(mut m, 12, b.float_t, [glsl, 6, emit(mut m, 127, b.float_t, [emit(
+                mut m,
+                148,
+                b.float_t,
+                [unit, from],
+            )])]),
+        ])
+        v := emit(mut m, 129, b.v3, [from, emit(mut m, 142, b.v3, [unit, shift])])
+        vx := emit(mut m, 81, b.float_t, [v, 0])
+        vy := emit(mut m, 81, b.float_t, [v, 1])
+        vz := emit(mut m, 81, b.float_t, [v, 2])
+        # GLSL.std.450 FAbs 4, FMax 40, FMin 37, Floor 8, Length 66.
+        ax := emit(mut m, 12, b.float_t, [glsl, 4, vx])
+        ay := emit(mut m, 12, b.float_t, [glsl, 4, vy])
+        az := emit(mut m, 12, b.float_t, [glsl, 4, vz])
+        far := emit(mut m, 12, b.float_t, [glsl, 40, ax, emit(
+            mut m,
+            12,
+            b.float_t,
+            [glsl, 40, ay, az],
+        )])
+        safe := emit(mut m, 12, b.float_t, [glsl, 40, far, l.tiny])
+        # gfx3d.cube_side: which side, and where on it. OpLogicalNot is 168.
+        is_x := emit(mut m, 167, d.bool_t, [
+            emit(mut m, 190, d.bool_t, [ax, ay]),
+            emit(mut m, 190, d.bool_t, [ax, az]),
+        ])
+        is_y := emit(mut m, 167, d.bool_t, [
+            emit(mut m, 168, d.bool_t, [is_x]),
+            emit(mut m, 190, d.bool_t, [ay, az]),
+        ])
+        px := emit(mut m, 186, d.bool_t, [vx, b.zero])
+        py := emit(mut m, 186, d.bool_t, [vy, b.zero])
+        pz := emit(mut m, 186, d.bool_t, [vz, b.zero])
+        nx := emit(mut m, 127, b.float_t, [vx])
+        ny := emit(mut m, 127, b.float_t, [vy])
+        nz := emit(mut m, 127, b.float_t, [vz])
+        face := emit(mut m, 169, b.float_t, [
+            is_x,
+            emit(mut m, 169, b.float_t, [px, b.zero, b.one]),
+            emit(mut m, 169, b.float_t, [
+                is_y,
+                emit(mut m, 169, b.float_t, [py, two, l.lampc[0]]),
+                emit(mut m, 169, b.float_t, [pz, l.lampc[1], l.lampc[2]]),
+            ]),
+        ])
+        su := emit(mut m, 169, b.float_t, [is_x, emit(mut m, 169, b.float_t, [px, nz, vz]), emit(
+            mut m,
+            169,
+            b.float_t,
+            [is_y, vx, emit(mut m, 169, b.float_t, [pz, vx, nx])],
+        )])
+        tu := emit(mut m, 169, b.float_t, [is_y, emit(mut m, 169, b.float_t, [py, vz, nz]), ny])
+        mut at := List[int]()
+        for part in [su, tu]
+            # (0.5 + 0.5 * part / far) * side, truncated.
+            share := emit(mut m, 129, b.float_t, [l.half, emit(mut m, 133, b.float_t, [l.half, emit(
+                mut m,
+                136,
+                b.float_t,
+                [part, safe],
+            )])])
+            at.push(emit(mut m, 12, b.float_t, [glsl, 8, emit(
+                mut m,
+                133,
+                b.float_t,
+                [share, side],
+            )]))
+        # The square's first texel: 1024 + (n % across) * side each way.
+        n := emit(mut m, 129, b.float_t, [
+            emit(mut m, 133, b.float_t, [slots[slot], l.lampc[3]]),
+            face,
+        ])
+        row := emit(mut m, 12, b.float_t, [glsl, 8, emit(mut m, 136, b.float_t, [
+            emit(mut m, 129, b.float_t, [n, l.half]),
+            across,
+        ])])
+        col := emit(mut m, 131, b.float_t, [n, emit(mut m, 133, b.float_t, [row, across])])
+        left := emit(mut m, 129, b.float_t, [d.half, emit(mut m, 133, b.float_t, [col, side])])
+        top := emit(mut m, 129, b.float_t, [d.half, emit(mut m, 133, b.float_t, [row, side])])
+        # gfx3d.lamp_bias and lamp_depth.
+        long := emit(mut m, 12, b.float_t, [
+            glsl,
+            40,
+            emit(mut m, 12, b.float_t, [glsl, 66, v]),
+            l.tiny,
+        ])
+        facing := emit(mut m, 12, b.float_t, [
+            glsl,
+            43,
+            emit(mut m, 12, b.float_t, [glsl, 4, emit(mut m, 136, b.float_t, [
+                emit(mut m, 148, b.float_t, [unit, v]),
+                long,
+            ])]),
+            b.zero,
+            b.one,
+        ])
+        slope := emit(mut m, 129, b.float_t, [b.one, emit(mut m, 133, b.float_t, [l.lampc[0], emit(
+            mut m,
+            131,
+            b.float_t,
+            [b.one, facing],
+        )])])
+        bias := emit(mut m, 129, b.float_t, [
+            emit(mut m, 133, b.float_t, [
+                emit(mut m, 136, b.float_t, [emit(mut m, 133, b.float_t, [two, far]), side]),
+                slope,
+            ]),
+            l.lampc[5],
+        ])
+        nearer := emit(mut m, 12, b.float_t, [
+            glsl,
+            40,
+            emit(mut m, 131, b.float_t, [far, bias]),
+            near_k,
+        ])
+        span := emit(mut m, 12, b.float_t, [
+            glsl,
+            40,
+            emit(mut m, 131, b.float_t, [reach, near_k]),
+            l.tiny,
+        ])
+        edge := emit(mut m, 133, b.float_t, [emit(mut m, 136, b.float_t, [reach, span]), emit(
+            mut m,
+            131,
+            b.float_t,
+            [b.one, emit(mut m, 136, b.float_t, [near_k, nearer])],
+        )])
+        mut sum := b.zero
+        offsets := [l.minus, b.zero, b.one]
+        for j in offsets
+            y := emit(mut m, 129, b.float_t, [top, emit(mut m, 12, b.float_t, [
+                glsl,
+                43,
+                emit(mut m, 129, b.float_t, [at[1], j]),
+                b.zero,
+                last,
+            ])])
+            start := emit(mut m, 132, b.int_t, [emit(mut m, 110, b.int_t, [y]), d.side])
+            for i in offsets
+                x := emit(mut m, 129, b.float_t, [left, emit(mut m, 12, b.float_t, [
+                    glsl,
+                    43,
+                    emit(mut m, 129, b.float_t, [at[0], i]),
+                    b.zero,
+                    last,
+                ])])
+                cell := emit(mut m, 65, d.float_ptr, [d.buffer, b.c0, emit(mut m, 128, b.int_t, [
+                    start,
+                    emit(mut m, 110, b.int_t, [x]),
+                ])])
+                held := emit(mut m, 61, b.float_t, [cell])
+                yes := emit(mut m, 188, d.bool_t, [edge, held])
+                sum = emit(mut m, 129, b.float_t, [sum, emit(
+                    mut m,
+                    169,
+                    b.float_t,
+                    [yes, b.one, b.zero],
+                )])
+        # Nearer the lamp than anything casts, all of its light arrives.
+        close := emit(mut m, 188, d.bool_t, [far, near_k])
+        m.op(62, [l.cast[slot], emit(mut m, 169, b.float_t, [close, b.one, emit(
+            mut m,
+            133,
+            b.float_t,
+            [sum, d.ninth],
+        )])])
+        m.op(249, [done])
+        m.op(248, [done])
 
 ## `a . b`, but no less than `tiny`, raised to `gloss`; 0 when it is not above 0.
 fn highlight(mut m Module, b Base, d Depth, l Lamps, glsl int, unit int, halfway int, gloss int) int
@@ -683,6 +1558,12 @@ fn lamp_light(
     shaded int,
     shine int,
     gloss int,
+    sun_color int,
+    sky int,
+    sun_facing int,
+    through int,
+    backdrop int,
+    extras int,
 ) int
     world := emit(mut m, 61, b.v3, [l.in_world])
     eye := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c0])])
@@ -696,7 +1577,17 @@ fn lamp_light(
     nothing := emit(mut m, 80, b.v3, [b.zero, b.zero, b.zero])
     m.op(62, [l.added, nothing])
     m.op(62, [l.mirrored, nothing])
+    m.op(62, [l.glow, nothing])
     m.op(62, [l.i, b.c0])
+    # For halos (std.gfx3d.59): the line of sight from the eye, and how far it
+    # goes: to the surface, or without end for what is behind everything. A
+    # camera that sees along parallel lines (w = 0) shows none.
+    line := emit(mut m, 127, b.v3, [sight])
+    reached := emit(mut m, 12, b.float_t, [glsl, 66, emit(mut m, 131, b.v3, [world, at])])
+    line_far := emit(mut m, 12, b.float_t, [glsl, 46, reached, l.haloc[0], backdrop])
+    has_eye := emit(mut m, 169, b.float_t, [emit(mut m, 186, d.bool_t, [w, b.zero]), b.one, b.zero])
+    if (extras & gfx3d.EXTRA_LAMP_SHADOWS) != 0
+        lamps_seen(mut m, b, d, l, glsl, world, unit)
     header := m.id()
     check := m.id()
     body := m.id()
@@ -723,10 +1614,33 @@ fn lamp_light(
     safe := emit(mut m, 12, b.float_t, [glsl, 40, far, l.tiny])
     toward := emit(mut m, 142, b.v3, [to, emit(mut m, 136, b.float_t, [b.one, safe])])
     facing := emit(mut m, 148, b.float_t, [unit, toward])
-    lit_side := emit(mut m, 12, b.float_t, [glsl, 40, facing, b.zero])
+    near_side := emit(mut m, 12, b.float_t, [glsl, 40, facing, b.zero])
+    other_side := emit(mut m, 12, b.float_t, [
+        glsl,
+        40,
+        emit(mut m, 127, b.float_t, [facing]),
+        b.zero,
+    ])
+    lit_side := emit(mut m, 129, b.float_t, [near_side, emit(
+        mut m,
+        133,
+        b.float_t,
+        [other_side, through],
+    )])
     left := emit(mut m, 131, b.float_t, [b.one, emit(mut m, 136, b.float_t, [far, reach])])
     near := emit(mut m, 12, b.float_t, [glsl, 43, left, b.zero, b.one])
-    fade := emit(mut m, 133, b.float_t, [near, near])
+    # The first four lamps may cast shadows (std.gfx3d.58). OpIEqual is 170.
+    mut seen_by := b.one
+    if (extras & gfx3d.EXTRA_LAMP_SHADOWS) != 0
+        for back in 0..4
+            slot := 3 - back
+            held := emit(mut m, 61, b.float_t, [l.cast[slot]])
+            seen_by = emit(mut m, 169, b.float_t, [
+                emit(mut m, 170, d.bool_t, [i, l.nth[slot]]),
+                held,
+                seen_by,
+            ])
+    fade := emit(mut m, 133, b.float_t, [emit(mut m, 133, b.float_t, [near, near]), seen_by])
     color := emit(mut m, 142, b.v3, [emit(mut m, 79, b.v3, [given, given, 0, 1, 2]), fade])
     sum := emit(mut m, 61, b.v3, [l.added])
     m.op(62, [l.added, emit(mut m, 129, b.v3, [sum, emit(mut m, 142, b.v3, [color, lit_side])])])
@@ -737,6 +1651,72 @@ fn lamp_light(
     k := emit(mut m, 133, b.float_t, [seen, shine])
     was := emit(mut m, 61, b.v3, [l.mirrored])
     m.op(62, [l.mirrored, emit(mut m, 129, b.v3, [was, emit(mut m, 142, b.v3, [color, k])])])
+    if (extras & gfx3d.EXTRA_HALOS) != 0
+        # The lamp's halo: gfx3d.halo_share. GLSL.std.450 Sqrt 31, Atan 18.
+        q := emit(mut m, 131, b.v3, [spot, at])
+        nearest := emit(mut m, 148, b.float_t, [q, line])
+        h2 := emit(mut m, 12, b.float_t, [
+            glsl,
+            40,
+            emit(mut m, 131, b.float_t, [
+                emit(mut m, 148, b.float_t, [q, q]),
+                emit(mut m, 133, b.float_t, [nearest, nearest]),
+            ]),
+            b.zero,
+        ])
+        r2 := emit(mut m, 133, b.float_t, [reach, reach])
+        core := emit(mut m, 133, b.float_t, [l.haloc[1], reach])
+        core2 := emit(mut m, 133, b.float_t, [core, core])
+        half_in := emit(mut m, 12, b.float_t, [glsl, 31, emit(mut m, 12, b.float_t, [
+            glsl,
+            40,
+            emit(mut m, 131, b.float_t, [r2, h2]),
+            b.zero,
+        ])])
+        from_a := emit(mut m, 12, b.float_t, [
+            glsl,
+            40,
+            emit(mut m, 127, b.float_t, [nearest]),
+            emit(mut m, 127, b.float_t, [half_in]),
+        ])
+        to_b := emit(mut m, 12, b.float_t, [
+            glsl,
+            37,
+            emit(mut m, 131, b.float_t, [line_far, nearest]),
+            half_in,
+        ])
+        hh := emit(mut m, 12, b.float_t, [glsl, 31, emit(mut m, 129, b.float_t, [h2, core2])])
+        turned := emit(mut m, 131, b.float_t, [
+            emit(mut m, 12, b.float_t, [glsl, 18, emit(mut m, 136, b.float_t, [to_b, hh])]),
+            emit(mut m, 12, b.float_t, [glsl, 18, emit(mut m, 136, b.float_t, [from_a, hh])]),
+        ])
+        summed := emit(mut m, 131, b.float_t, [emit(mut m, 136, b.float_t, [turned, hh]), emit(
+            mut m,
+            136,
+            b.float_t,
+            [emit(mut m, 131, b.float_t, [to_b, from_a]), emit(mut m, 129, b.float_t, [r2, core2])],
+        )])
+        part := emit(mut m, 133, b.float_t, [
+            emit(mut m, 133, b.float_t, [
+                emit(mut m, 12, b.float_t, [glsl, 40, summed, b.zero]),
+                core,
+            ]),
+            l.haloc[2],
+        ])
+        within := emit(mut m, 169, b.float_t, [
+            emit(mut m, 186, d.bool_t, [to_b, from_a]),
+            part,
+            b.zero,
+        ])
+        halo := emit(mut m, 133, b.float_t, [
+            emit(mut m, 133, b.float_t, [within, has_eye]),
+            emit(mut m, 81, b.float_t, [given, 3]),
+        ])
+        air := emit(mut m, 61, b.v3, [l.glow])
+        m.op(62, [l.glow, emit(mut m, 129, b.v3, [air, emit(mut m, 142, b.v3, [
+            emit(mut m, 79, b.v3, [given, given, 0, 1, 2]),
+            halo,
+        ])])])
     m.op(249, [step])
     m.op(248, [step])
     m.op(62, [l.i, emit(mut m, 128, b.int_t, [i, b.c1])])
@@ -751,12 +1731,131 @@ fn lamp_light(
         emit(mut m, 133, b.float_t, [shine, share]),
         emit(mut m, 133, b.float_t, [strength, high_sun]),
     ])
-    sunny := emit(mut m, 186, d.bool_t, [lambert, b.zero])
+    sunny := emit(mut m, 186, d.bool_t, [sun_facing, b.zero])
     k_sun := emit(mut m, 169, b.float_t, [sunny, product, b.zero])
-    glint := emit(mut m, 80, b.v3, [k_sun, k_sun, k_sun])
+    glint := emit(mut m, 142, b.v3, [sun_color, k_sun])
     extra := emit(mut m, 133, b.v3, [rgb, emit(mut m, 61, b.v3, [l.added])])
     mirror := emit(mut m, 129, b.v3, [emit(mut m, 61, b.v3, [l.mirrored]), glint])
-    emit(mut m, 129, b.v3, [emit(mut m, 129, b.v3, [shaded, extra]), mirror])
+    # The sky's light, mirrored (std.gfx3d.48, gfx3d.sky_mirror): the block's
+    # flags.z is how much, its sixth vector what the sky loses from below.
+    facing_eye := emit(mut m, 148, b.float_t, [unit, sight])
+    grazing := emit(mut m, 131, b.float_t, [b.one, emit(mut m, 12, b.float_t, [
+        glsl,
+        40,
+        facing_eye,
+        b.zero,
+    ])])
+    twice := emit(mut m, 133, b.float_t, [grazing, grazing])
+    fifth := emit(mut m, 133, b.float_t, [emit(mut m, 133, b.float_t, [twice, twice]), grazing])
+    fresnel := emit(mut m, 129, b.float_t, [l.sky[2], emit(
+        mut m,
+        133,
+        b.float_t,
+        [l.sky[3], fifth],
+    )])
+    both := emit(mut m, 133, b.float_t, [
+        emit(mut m, 133, b.float_t, [l.sky[5], facing_eye]),
+        emit(mut m, 81, b.float_t, [unit, 1]),
+    ])
+    rise := emit(mut m, 131, b.float_t, [both, emit(mut m, 81, b.float_t, [sight, 1])])
+    steep := emit(mut m, 129, b.float_t, [l.half, emit(mut m, 133, b.float_t, [l.sky[4], gloss])])
+    high_up := emit(mut m, 12, b.float_t, [
+        glsl,
+        43,
+        emit(mut m, 129, b.float_t, [l.half, emit(mut m, 133, b.float_t, [rise, steep])]),
+        b.zero,
+        b.one,
+    ])
+    sixth := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, l.nth[6]])])
+    under := emit(mut m, 79, b.v3, [sixth, sixth, 1, 2, 3])
+    low := emit(mut m, 131, b.float_t, [b.one, high_up])
+    two := emit(mut m, 131, b.v3, [sky, emit(mut m, 142, b.v3, [under, low])])
+    # Surroundings stand in for the two colors (std.gfx3d.50): the cube towards
+    # the mirrored line of sight, at the copy `gfx3d.mirror_level` names.
+    # OpImageSampleExplicitLod is 88 and its Lod operand 2; OpFOrdGreaterThanEqual 190.
+    back_way := emit(mut m, 131, b.v3, [
+        emit(mut m, 142, b.v3, [unit, emit(mut m, 133, b.float_t, [l.sky[5], facing_eye])]),
+        sight,
+    ])
+    # The sky itself is seen straight along the line of sight, at its
+    # sharpest (std.gfx3d.56). OpFNegate is 127.
+    behind := thrice(mut m, b, backdrop)
+    seen_way := emit(mut m, 12, b.v3, [glsl, 46, back_way, emit(mut m, 127, b.v3, [sight]), behind])
+    around := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, l.nth[8]])])
+    last := emit(mut m, 81, b.float_t, [around, 0])
+    held := emit(mut m, 12, b.float_t, [glsl, 43, gloss, b.zero, emit(
+        mut m,
+        133,
+        b.float_t,
+        [l.eight, l.eight],
+    )])
+    rough := emit(mut m, 131, b.float_t, [b.one, emit(mut m, 133, b.float_t, [held, l.cube[4]])])
+    copy := emit(mut m, 133, b.float_t, [
+        emit(mut m, 133, b.float_t, [rough, rough]),
+        emit(mut m, 12, b.float_t, [glsl, 40, last, b.zero]),
+    ])
+    sharp := emit(mut m, 133, b.float_t, [copy, emit(mut m, 131, b.float_t, [b.one, backdrop])])
+    mirror_shown := emit(mut m, 88, b.v4, [
+        emit(mut m, 61, l.cube[1], [l.cube[3]]),
+        seen_way,
+        2,
+        sharp,
+    ])
+    # The sky's own cube, which `reflections` leaves as it is (std.gfx3d.57).
+    mut shown := mirror_shown
+    if (extras & gfx3d.EXTRA_SKY) != 0
+        sky_shown := emit(mut m, 88, b.v4, [
+            emit(mut m, 61, l.cube[1], [l.back_cube]),
+            seen_way,
+            2,
+            b.zero,
+        ])
+        shown = emit(mut m, 12, b.v4, [glsl, 46, mirror_shown, sky_shown, emit(mut m, 80, b.v4, [
+            backdrop,
+            backdrop,
+            backdrop,
+            backdrop,
+        ])])
+    cube_rgb := decoded(mut m, b, d, l, glsl, emit(mut m, 79, b.v3, [shown, shown, 0, 1, 2]))
+    there := emit(mut m, 190, d.bool_t, [last, b.zero])
+    pick := emit(mut m, 169, b.float_t, [there, b.one, b.zero])
+    seen_sky := emit(mut m, 12, b.v3, [glsl, 46, two, cube_rgb, thrice(mut m, b, pick)])
+    amount := emit(mut m, 133, b.float_t, [
+        emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [flags, 2]), shine]),
+        fresnel,
+    ])
+    whole := emit(mut m, 129, b.v3, [mirror, emit(mut m, 142, b.v3, [seen_sky, amount])])
+    # The surroundings' light from where the surface faces (std.gfx3d.60):
+    # their blurriest copy towards the normal, times the block's ninth
+    # vector's w, when that is above 0 and there are surroundings.
+    m.op(62, [l.bounced, nothing])
+    if (extras & gfx3d.EXTRA_BOUNCE) != 0
+        bounce := emit(mut m, 81, b.float_t, [around, 3])
+        lighting := emit(mut m, 167, d.bool_t, [
+            emit(mut m, 186, d.bool_t, [bounce, b.zero]),
+            there,
+        ])
+        bounce_work := m.id()
+        bounce_done := m.id()
+        m.op(247, [bounce_done, 0])
+        m.op(250, [lighting, bounce_work, bounce_done])
+        m.op(248, [bounce_work])
+        soft := emit(mut m, 88, b.v4, [
+            emit(mut m, 61, l.cube[1], [l.cube[3]]),
+            unit,
+            2,
+            emit(mut m, 12, b.float_t, [glsl, 40, last, b.zero]),
+        ])
+        soft_rgb := decoded(mut m, b, d, l, glsl, emit(mut m, 79, b.v3, [soft, soft, 0, 1, 2]))
+        m.op(62, [l.bounced, emit(mut m, 142, b.v3, [soft_rgb, bounce])])
+        m.op(249, [bounce_done])
+        m.op(248, [bounce_done])
+    from_around := emit(mut m, 133, b.v3, [rgb, emit(mut m, 61, b.v3, [l.bounced])])
+    lit := emit(mut m, 129, b.v3, [
+        emit(mut m, 129, b.v3, [emit(mut m, 129, b.v3, [shaded, extra]), from_around]),
+        whole,
+    ])
+    emit(mut m, 12, b.v3, [glsl, 46, lit, cube_rgb, behind])
 
 ## The normal `n` turned by the normal map (std.gfx3d.23), when `mat.z` says
 ## the item names one. Where u and v grow in the world comes from how the place
@@ -883,7 +1982,8 @@ fn visible(mut m Module, b Base, d Depth, glsl int, in_s int, lambert int) int
         up := emit(mut m, 129, b.float_t, [v, b.one])
         at.push(emit(mut m, 110, b.int_t, [emit(mut m, 133, b.float_t, [up, d.half])]))
     # bias = 0.0015 + 0.006 * (1 - lambert); OpFSub is 131, SClamp 45.
-    z := emit(mut m, 81, b.float_t, [s, 2])
+    # GLSL.std.450 FMin is 37: past the far end of the casters counts as at it.
+    z := emit(mut m, 12, b.float_t, [glsl, 37, emit(mut m, 81, b.float_t, [s, 2]), b.one])
     less := emit(mut m, 131, b.float_t, [d.base, emit(mut m, 133, b.float_t, [d.slope, lambert])])
     edge := emit(mut m, 131, b.float_t, [z, less])
     mut sum := b.zero
@@ -910,6 +2010,98 @@ fn visible(mut m Module, b Base, d Depth, glsl int, in_s int, lambert int) int
             depth := emit(mut m, 61, b.float_t, [cell])
             # OpFOrdLessThanEqual 188, OpSelect 169.
             yes := emit(mut m, 188, d.bool_t, [edge, depth])
+            sum = emit(mut m, 129, b.float_t, [sum, emit(
+                mut m,
+                169,
+                b.float_t,
+                [yes, b.one, b.zero],
+            )])
+    emit(mut m, 133, b.float_t, [sum, d.ninth])
+
+## `visible` for a map shared by squares (std.gfx3d.43): the fragment reads the
+## first slot of the frame block whose square it lies in, 8 texels from its
+## edge, else the last, as `gfx3d.shadow_slots` lays them out.
+fn stepped(mut m Module, b Base, d Depth, l Lamps, glsl int, in_s int, lambert int) int
+    s := emit(mut m, 61, b.v4, [in_s])
+    sx := emit(mut m, 81, b.float_t, [s, 0])
+    sy := emit(mut m, 81, b.float_t, [s, 1])
+    sz := emit(mut m, 81, b.float_t, [s, 2])
+    # The chosen slot's texel, first and last texels, and depth's scale, shift
+    # and bias.
+    mut chosen := List[int]()
+    for back in 0..4
+        slot := 3 - back
+        place := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [
+            l.frame,
+            l.slots_at,
+            l.nth[slot * 3],
+        ])])
+        ends := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [
+            l.frame,
+            l.slots_at,
+            l.nth[slot * 3 + 1],
+        ])])
+        depth := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [
+            l.frame,
+            l.slots_at,
+            l.nth[slot * 3 + 2],
+        ])])
+        tx := emit(mut m, 129, b.float_t, [
+            emit(mut m, 133, b.float_t, [sx, emit(mut m, 81, b.float_t, [place, 0])]),
+            emit(mut m, 81, b.float_t, [place, 2]),
+        ])
+        ty := emit(mut m, 129, b.float_t, [
+            emit(mut m, 133, b.float_t, [sy, emit(mut m, 81, b.float_t, [place, 1])]),
+            emit(mut m, 81, b.float_t, [place, 3]),
+        ])
+        mut here := [tx, ty]
+        for k in 0..4
+            here.push(emit(mut m, 81, b.float_t, [ends, k]))
+        here.push(emit(mut m, 81, b.float_t, [depth, 0]))
+        here.push(emit(mut m, 81, b.float_t, [depth, 1]))
+        here.push(emit(mut m, 81, b.float_t, [depth, 2]))
+        if back == 0
+            chosen = here
+            continue
+        # OpFOrdGreaterThanEqual 190, OpFOrdLessThanEqual 188, OpLogicalAnd 167.
+        right := emit(mut m, 190, d.bool_t, [tx, emit(mut m, 129, b.float_t, [here[2], l.eight])])
+        left := emit(mut m, 188, d.bool_t, [tx, emit(mut m, 131, b.float_t, [here[4], l.seven])])
+        below := emit(mut m, 190, d.bool_t, [ty, emit(mut m, 129, b.float_t, [here[3], l.eight])])
+        above := emit(mut m, 188, d.bool_t, [ty, emit(mut m, 131, b.float_t, [here[5], l.seven])])
+        inside := emit(mut m, 167, d.bool_t, [
+            emit(mut m, 167, d.bool_t, [right, left]),
+            emit(mut m, 167, d.bool_t, [below, above]),
+        ])
+        chosen = [emit(mut m, 169, b.float_t, [inside, here[k], chosen[k]]) for k in 0..9]
+    # OpConvertFToS 110.
+    at := [emit(mut m, 110, b.int_t, [chosen[k]]) for k in 0..6]
+    deep := emit(mut m, 129, b.float_t, [emit(mut m, 133, b.float_t, [sz, chosen[6]]), chosen[7]])
+    z := emit(mut m, 12, b.float_t, [glsl, 37, deep, b.one])
+    less := emit(mut m, 131, b.float_t, [d.base, emit(mut m, 133, b.float_t, [d.slope, lambert])])
+    edge := emit(mut m, 131, b.float_t, [z, emit(mut m, 133, b.float_t, [less, chosen[8]])])
+    mut sum := b.zero
+    offsets := [d.near, d.low, d.far]
+    for j in offsets
+        row := emit(mut m, 12, b.int_t, [
+            glsl,
+            45,
+            emit(mut m, 128, b.int_t, [at[1], j]),
+            at[3],
+            at[5],
+        ])
+        start := emit(mut m, 132, b.int_t, [row, d.side])
+        for i in offsets
+            col := emit(mut m, 12, b.int_t, [
+                glsl,
+                45,
+                emit(mut m, 128, b.int_t, [at[0], i]),
+                at[2],
+                at[4],
+            ])
+            n := emit(mut m, 128, b.int_t, [start, col])
+            cell := emit(mut m, 65, d.float_ptr, [d.buffer, b.c0, n])
+            held := emit(mut m, 61, b.float_t, [cell])
+            yes := emit(mut m, 188, d.bool_t, [edge, held])
             sum = emit(mut m, 129, b.float_t, [sum, emit(
                 mut m,
                 169,
@@ -1060,3 +2252,1137 @@ pub fn overlay_fragment_words() List[int]
     m.op(253, [])
     m.op(56, [])
     finish(m)
+
+## The particles' vertex shader (std.gfx3d.40): six corners of a square facing
+## the camera around each record's center. The push constants are the matrix to
+## clip space, then the camera's right and up directions.
+pub fn particle_vertex_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    index := m.id()
+    out_pos := m.id()
+    in_place := m.id()
+    in_color := m.id()
+    in_fog := m.id()
+    out_uv := m.id()
+    out_color := m.id()
+    out_fog := m.id()
+    void_t := m.id()
+    fn_t := m.id()
+    float_t := m.id()
+    v2 := m.id()
+    v4 := m.id()
+    mat4 := m.id()
+    int_t := m.id()
+    bool_t := m.id()
+    block := m.id()
+    push_ptr := m.id()
+    push := m.id()
+    mat_ptr := m.id()
+    vec_ptr := m.id()
+    in_int := m.id()
+    in_v4 := m.id()
+    out_v2 := m.id()
+    out_v4 := m.id()
+    c0 := m.id()
+    c1 := m.id()
+    c2 := m.id()
+    c4 := m.id()
+    c5 := m.id()
+    one := m.id()
+    minus := m.id()
+    half := m.id()
+    m.op(17, [1])
+    m.op(14, [0, 1])
+    m.op(15, [
+        0,
+        entry,
+        MAIN_A,
+        0,
+        index,
+        out_pos,
+        in_place,
+        in_color,
+        in_fog,
+        out_uv,
+        out_color,
+        out_fog,
+    ])
+    # BuiltIn VertexIndex is 42; Location 30, Flat 14, Block 2, Offset 35.
+    m.op(71, [index, 11, 42])
+    m.op(71, [out_pos, 11, 0])
+    m.op(71, [in_place, 30, 0])
+    m.op(71, [in_color, 30, 1])
+    m.op(71, [in_fog, 30, 2])
+    m.op(71, [out_uv, 30, 0])
+    m.op(71, [out_color, 30, 1])
+    m.op(71, [out_fog, 30, 2])
+    m.op(71, [out_color, 14])
+    m.op(71, [out_fog, 14])
+    m.op(71, [block, 2])
+    m.op(72, [block, 0, 5])
+    m.op(72, [block, 0, 35, 0])
+    m.op(72, [block, 0, 7, 16])
+    m.op(72, [block, 1, 35, 64])
+    m.op(72, [block, 2, 35, 80])
+    m.op(19, [void_t])
+    m.op(33, [fn_t, void_t])
+    m.op(22, [float_t, 32])
+    m.op(23, [v2, float_t, 2])
+    m.op(23, [v4, float_t, 4])
+    m.op(24, [mat4, v4, 4])
+    m.op(21, [int_t, 32, 1])
+    m.op(20, [bool_t])
+    m.op(30, [block, mat4, v4, v4])
+    m.op(32, [push_ptr, 9, block])
+    m.op(59, [push_ptr, push, 9])
+    m.op(32, [mat_ptr, 9, mat4])
+    m.op(32, [vec_ptr, 9, v4])
+    m.op(32, [in_int, 1, int_t])
+    m.op(32, [in_v4, 1, v4])
+    m.op(32, [out_v2, 3, v2])
+    m.op(32, [out_v4, 3, v4])
+    m.op(43, [int_t, c0, 0])
+    m.op(43, [int_t, c1, 1])
+    m.op(43, [int_t, c2, 2])
+    m.op(43, [int_t, c4, 4])
+    m.op(43, [int_t, c5, 5])
+    # 1.0, -1.0 and 0.5 as bits.
+    m.op(43, [float_t, one, 0x3F800000])
+    m.op(43, [float_t, minus, 0xBF800000])
+    m.op(43, [float_t, half, 0x3F000000])
+    m.op(59, [in_int, index, 1])
+    m.op(59, [out_v4, out_pos, 3])
+    m.op(59, [in_v4, in_place, 1])
+    m.op(59, [in_v4, in_color, 1])
+    m.op(59, [in_v4, in_fog, 1])
+    m.op(59, [out_v2, out_uv, 3])
+    m.op(59, [out_v4, out_color, 3])
+    m.op(59, [out_v4, out_fog, 3])
+    m.op(54, [void_t, entry, 0, fn_t])
+    m.op(248, [m.id()])
+    i := emit(mut m, 61, int_t, [index])
+    # The corners (-1,-1) (1,-1) (1,1) (-1,-1) (1,1) (-1,1). OpIEqual 170,
+    # OpLogicalOr 166, OpSelect 169.
+    is1 := emit(mut m, 170, bool_t, [i, c1])
+    is2 := emit(mut m, 170, bool_t, [i, c2])
+    is4 := emit(mut m, 170, bool_t, [i, c4])
+    is5 := emit(mut m, 170, bool_t, [i, c5])
+    at_right := emit(mut m, 166, bool_t, [emit(mut m, 166, bool_t, [is1, is2]), is4])
+    at_top := emit(mut m, 166, bool_t, [emit(mut m, 166, bool_t, [is2, is4]), is5])
+    cx := emit(mut m, 169, float_t, [at_right, one, minus])
+    cy := emit(mut m, 169, float_t, [at_top, one, minus])
+    place := emit(mut m, 61, v4, [in_place])
+    reach := emit(mut m, 133, float_t, [emit(mut m, 81, float_t, [place, 3]), half])
+    right := emit(mut m, 61, v4, [emit(mut m, 65, vec_ptr, [push, c1])])
+    up := emit(mut m, 61, v4, [emit(mut m, 65, vec_ptr, [push, c2])])
+    # OpVectorTimesScalar 142, OpFAdd 129.
+    across := emit(mut m, 142, v4, [right, emit(mut m, 133, float_t, [cx, reach])])
+    rise := emit(mut m, 142, v4, [up, emit(mut m, 133, float_t, [cy, reach])])
+    moved := emit(mut m, 129, v4, [place, emit(mut m, 129, v4, [across, rise])])
+    # OpCompositeInsert 82 sets w to 1.
+    world := emit(mut m, 82, v4, [one, moved, 3])
+    vp := emit(mut m, 61, mat4, [emit(mut m, 65, mat_ptr, [push, c0])])
+    # OpMatrixTimesVector 145.
+    m.op(62, [out_pos, emit(mut m, 145, v4, [vp, world])])
+    u := emit(mut m, 129, float_t, [emit(mut m, 133, float_t, [cx, half]), half])
+    v := emit(mut m, 131, float_t, [half, emit(mut m, 133, float_t, [cy, half])])
+    m.op(62, [out_uv, emit(mut m, 80, v2, [u, v])])
+    m.op(62, [out_color, emit(mut m, 61, v4, [in_color])])
+    m.op(62, [out_fog, emit(mut m, 61, v4, [in_fog])])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)
+
+## The particles' fragment shader: the texture of set 0 times the particle's
+## color and alpha, then what of the fog it takes.
+pub fn particle_fragment_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    in_uv := m.id()
+    in_color := m.id()
+    in_fog := m.id()
+    out_c := m.id()
+    void_t := m.id()
+    fn_t := m.id()
+    float_t := m.id()
+    v2 := m.id()
+    v3 := m.id()
+    v4 := m.id()
+    image_t := m.id()
+    sampled_t := m.id()
+    sampled_ptr := m.id()
+    picture := m.id()
+    in_v2 := m.id()
+    in_v4 := m.id()
+    out_v4 := m.id()
+    m.op(17, [1])
+    m.op(14, [0, 1])
+    m.op(15, [4, entry, MAIN_A, 0, in_uv, in_color, in_fog, out_c])
+    m.op(16, [entry, 7])
+    m.op(71, [in_uv, 30, 0])
+    m.op(71, [in_color, 30, 1])
+    m.op(71, [in_fog, 30, 2])
+    m.op(71, [in_color, 14])
+    m.op(71, [in_fog, 14])
+    m.op(71, [out_c, 30, 0])
+    m.op(71, [picture, 34, 0])
+    m.op(71, [picture, 33, 0])
+    m.op(19, [void_t])
+    m.op(33, [fn_t, void_t])
+    m.op(22, [float_t, 32])
+    m.op(23, [v2, float_t, 2])
+    m.op(23, [v3, float_t, 3])
+    m.op(23, [v4, float_t, 4])
+    m.op(25, [image_t, float_t, 1, 0, 0, 0, 1, 0])
+    m.op(27, [sampled_t, image_t])
+    m.op(32, [sampled_ptr, 0, sampled_t])
+    m.op(59, [sampled_ptr, picture, 0])
+    m.op(32, [in_v2, 1, v2])
+    m.op(32, [in_v4, 1, v4])
+    m.op(32, [out_v4, 3, v4])
+    m.op(59, [in_v2, in_uv, 1])
+    m.op(59, [in_v4, in_color, 1])
+    m.op(59, [in_v4, in_fog, 1])
+    m.op(59, [out_v4, out_c, 3])
+    m.op(54, [void_t, entry, 0, fn_t])
+    m.op(248, [m.id()])
+    uv := emit(mut m, 61, v2, [in_uv])
+    texel := emit(mut m, 87, v4, [emit(mut m, 61, sampled_t, [picture]), uv])
+    color := emit(mut m, 61, v4, [in_color])
+    fog := emit(mut m, 61, v4, [in_fog])
+    # OpFMul 133 of vectors, OpVectorShuffle 79.
+    c := emit(mut m, 133, v4, [texel, color])
+    rgb := emit(mut m, 79, v3, [c, c, 0, 1, 2])
+    kept := emit(mut m, 142, v3, [rgb, emit(mut m, 81, float_t, [fog, 3])])
+    seen := emit(mut m, 129, v3, [kept, emit(mut m, 79, v3, [fog, fog, 0, 1, 2])])
+    r := emit(mut m, 81, float_t, [seen, 0])
+    g := emit(mut m, 81, float_t, [seen, 1])
+    b := emit(mut m, 81, float_t, [seen, 2])
+    m.op(62, [out_c, emit(mut m, 80, v4, [r, g, b, emit(mut m, 81, float_t, [c, 3])])])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)
+
+# ---- A shader's operations (std.gfx3d.41) ----
+
+## The constants of a shader's code, which SPIR-V declares before the function:
+## each operation's constant id (0 where it is not one), and the member numbers
+## of the frame's two vectors of `time` and `params`.
+struct Paint
+    fixed List[int]
+    five int
+    six int
+
+fn declare_paint(mut m Module, b Base, d Depth, code List[int]) Paint
+    if code.len() == 0
+        return Paint(fixed: [], five: 0, six: 0)
+    mut fixed := List[int]()
+    for n in 0..code[0]
+        op := code[1 + n * 4]
+        a := code[2 + n * 4]
+        mut id := 0
+        if op == 0
+            # OpConstant of a float's bits.
+            id = m.id()
+            m.op(43, [b.float_t, id, a])
+        elif op == 30
+            # OpConstantTrue 41, OpConstantFalse 42.
+            id = m.id()
+            m.op(if a == 1 then 41 else 42, [d.bool_t, id])
+        fixed.push(id)
+    five := m.id()
+    m.op(43, [b.int_t, five, 5])
+    six := m.id()
+    m.op(43, [b.int_t, six, 6])
+    Paint(fixed: fixed, five: five, six: six)
+
+## Where each shader operation is in GLSL.std.450, and in SPIR-V itself.
+EXTENDED := {
+    7: 37,
+    8: 40,
+    9: 13,
+    10: 14,
+    11: 31,
+    12: 4,
+    13: 8,
+    14: 26,
+    15: 27,
+    16: 28,
+    17: 25,
+    18: 15,
+    19: 9,
+    20: 30,
+}
+
+PLAIN := {2: 129, 3: 131, 4: 133, 5: 136, 6: 127}
+TESTS := {21: 184, 22: 188, 23: 180, 24: 183}
+LOGIC := {25: 167, 26: 166, 27: 168}
+
+## The color the shader of `code` gives a pixel whose own is `rgb`, no part
+## below 0.
+fn painted(
+    mut m Module,
+    b Base,
+    l Lamps,
+    d Depth,
+    p Paint,
+    code List[int],
+    glsl int,
+    uv int,
+    unit int,
+    rgb int,
+) int
+    world := emit(mut m, 61, b.v3, [l.in_world])
+    first := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, p.five])])
+    second := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, p.six])])
+    mut inputs := List[int]()
+    for from, parts in [(uv, 2), (world, 3), (unit, 3), (rgb, 3), (first, 4), (second, 1)]
+        for k in 0..parts
+            inputs.push(emit(mut m, 81, b.float_t, [from, k]))
+    mut ids := List[int]()
+    for n in 0..code[0]
+        op := code[1 + n * 4]
+        a := code[2 + n * 4]
+        x := code[3 + n * 4]
+        y := code[4 + n * 4]
+        mut id := 0
+        if op == 0 or op == 30
+            id = p.fixed[n]
+        elif op == 1
+            id = inputs[a]
+        elif ext := EXTENDED.get(op)
+            # OpExtInst 12, with one or two operands.
+            mut args := [glsl, ext, ids[a]]
+            if op == 7 or op == 8 or op == 14 or op == 17
+                args.push(ids[x])
+            id = emit(mut m, 12, b.float_t, args)
+        elif code_of := PLAIN.get(op)
+            mut args := [ids[a]]
+            if op != 6
+                args.push(ids[x])
+            id = emit(mut m, code_of, b.float_t, args)
+        elif test := TESTS.get(op)
+            id = emit(mut m, test, d.bool_t, [ids[a], ids[x]])
+        elif logic := LOGIC.get(op)
+            mut args := [ids[a]]
+            if op != 27
+                args.push(ids[x])
+            id = emit(mut m, logic, d.bool_t, args)
+        else
+            # OpSelect of floats (28) or of bools (31).
+            kind := if op == 28 then b.float_t else d.bool_t
+            id = emit(mut m, 169, kind, [ids[a], ids[x], ids[y]])
+        ids.push(id)
+    at := 1 + code[0] * 4
+    out := emit(mut m, 80, b.v3, [ids[code[at]], ids[code[at + 1]], ids[code[at + 2]]])
+    zero := thrice(mut m, b, b.zero)
+    emit(mut m, 12, b.v3, [glsl, 40, out, zero])
+
+# ---- Ambient occlusion (std.gfx3d.45) ----
+
+## The ids the shaders that run once for each pixel share. Their push constants
+## are 32 floats as two matrices: `gfx3d.Scene.occlusion_block` (the matrix
+## back to the world, then `radius`, `strength`, width and height) or
+## `gfx3d.Scene.bloom_block`.
+struct Crease
+    glsl int
+    void_t int
+    fn_t int
+    float_t int
+    v3 int
+    v4 int
+    mat4 int
+    int_t int
+    iv2 int
+    bool_t int
+    block int
+    block_ptr int
+    push int
+    push_mat4 int
+    push_v4 int
+    in_v4 int
+    out_v4 int
+    coord int
+    out_c int
+    image_t int
+    sampled_t int
+    sampled_ptr int
+    picture int
+    c0 int
+    c1 int
+    zero int
+    one int
+
+## Declares what both shaders share and opens `main`. The picture read is of
+## many samples (`many`), the depth of the frame, or of one.
+fn crease_start(mut m Module, entry int, many bool) Crease
+    c := Crease(
+        glsl: m.id(),
+        void_t: m.id(),
+        fn_t: m.id(),
+        float_t: m.id(),
+        v3: m.id(),
+        v4: m.id(),
+        mat4: m.id(),
+        int_t: m.id(),
+        iv2: m.id(),
+        bool_t: m.id(),
+        block: m.id(),
+        block_ptr: m.id(),
+        push: m.id(),
+        push_mat4: m.id(),
+        push_v4: m.id(),
+        in_v4: m.id(),
+        out_v4: m.id(),
+        coord: m.id(),
+        out_c: m.id(),
+        image_t: m.id(),
+        sampled_t: m.id(),
+        sampled_ptr: m.id(),
+        picture: m.id(),
+        c0: m.id(),
+        c1: m.id(),
+        zero: m.id(),
+        one: m.id(),
+    )
+    m.op(17, [1])
+    m.op(11, [c.glsl, 0x4C534C47, 0x6474732E, 0x3035342E, 0])
+    m.op(14, [0, 1])
+    m.op(15, [4, entry, MAIN_A, 0, c.coord, c.out_c])
+    m.op(16, [entry, 7])
+    # BuiltIn FragCoord is 15; Location 30; DescriptorSet 34, Binding 33.
+    m.op(71, [c.coord, 11, 15])
+    m.op(71, [c.out_c, 30, 0])
+    m.op(71, [c.picture, 34, 0])
+    m.op(71, [c.picture, 33, 0])
+    m.op(71, [c.block, 2])
+    m.op(72, [c.block, 0, 5])
+    m.op(72, [c.block, 0, 35, 0])
+    m.op(72, [c.block, 0, 7, 16])
+    m.op(72, [c.block, 1, 5])
+    m.op(72, [c.block, 1, 35, 64])
+    m.op(72, [c.block, 1, 7, 16])
+    m.op(19, [c.void_t])
+    m.op(33, [c.fn_t, c.void_t])
+    m.op(22, [c.float_t, 32])
+    m.op(23, [c.v3, c.float_t, 3])
+    m.op(23, [c.v4, c.float_t, 4])
+    m.op(24, [c.mat4, c.v4, 4])
+    m.op(21, [c.int_t, 32, 1])
+    m.op(23, [c.iv2, c.int_t, 2])
+    m.op(20, [c.bool_t])
+    m.op(30, [c.block, c.mat4, c.mat4])
+    m.op(32, [c.block_ptr, 9, c.block])
+    m.op(59, [c.block_ptr, c.push, 9])
+    m.op(32, [c.push_mat4, 9, c.mat4])
+    m.op(32, [c.push_v4, 9, c.v4])
+    m.op(32, [c.in_v4, 1, c.v4])
+    m.op(32, [c.out_v4, 3, c.v4])
+    m.op(59, [c.in_v4, c.coord, 1])
+    m.op(59, [c.out_v4, c.out_c, 3])
+    # OpTypeImage: 2D, not depth, not arrayed, of many samples or one, sampled.
+    m.op(25, [c.image_t, c.float_t, 1, 0, 0, if many then 1 else 0, 1, 0])
+    m.op(27, [c.sampled_t, c.image_t])
+    m.op(32, [c.sampled_ptr, 0, c.sampled_t])
+    m.op(59, [c.sampled_ptr, c.picture, 0])
+    m.op(43, [c.int_t, c.c0, 0])
+    m.op(43, [c.int_t, c.c1, 1])
+    m.op(43, [c.float_t, c.zero, 0])
+    m.op(43, [c.float_t, c.one, 0x3F800000])
+    c
+
+## A float constant from its bits.
+fn crease_float(mut m Module, c Crease, bits int) int
+    id := m.id()
+    m.op(43, [c.float_t, id, bits])
+    id
+
+fn crease_int(mut m Module, c Crease, value int) int
+    id := m.id()
+    m.op(43, [c.int_t, id, value])
+    id
+
+## The first number of the picture's texel `x`, `y`. OpImage is 100,
+## OpImageFetch 95; the operand 0x40 names a sample, 0x2 a level.
+fn crease_fetch(mut m Module, c Crease, many bool, x int, y int, sample int = 0) int
+    held := emit(mut m, 61, c.sampled_t, [c.picture])
+    image := emit(mut m, 100, c.image_t, [held])
+    at := emit(mut m, 80, c.iv2, [x, y])
+    texel := emit(mut m, 95, c.v4, [
+        image,
+        at,
+        if many then 0x40 else 0x2,
+        if many then sample else c.c0,
+    ])
+    emit(mut m, 81, c.float_t, [texel, 0])
+
+## What `std.gfx3d.soft` calls `unprojected`: where the pixel whose middle is
+## `cx`, `cy` lies in the world at depth `d`. `sizes` are 2 / w and 2 / h.
+fn crease_place(mut m Module, c Crease, back int, sizes List[int], cx int, cy int, d int) int
+    nx := emit(mut m, 131, c.float_t, [emit(mut m, 133, c.float_t, [cx, sizes[0]]), c.one])
+    ny := emit(mut m, 131, c.float_t, [c.one, emit(mut m, 133, c.float_t, [cy, sizes[1]])])
+    q := emit(mut m, 145, c.v4, [back, emit(mut m, 80, c.v4, [nx, ny, d, c.one])])
+    w := emit(mut m, 81, c.float_t, [q, 3])
+    xyz := emit(mut m, 79, c.v3, [q, q, 0, 1, 2])
+    emit(mut m, 142, c.v3, [xyz, emit(mut m, 136, c.float_t, [c.one, w])])
+
+## `a` where `pick`, else `b`, for vectors of three.
+fn crease_pick(mut m Module, c Crease, pick int, a int, b int) int
+    mut parts := List[int]()
+    for k in 0..3
+        parts.push(emit(mut m, 169, c.float_t, [
+            pick,
+            emit(mut m, 81, c.float_t, [a, k]),
+            emit(mut m, 81, c.float_t, [b, k]),
+        ]))
+    emit(mut m, 80, c.v3, parts)
+
+## The fragment shader that writes the depth at each pixel's middle from the
+## frame's depth of four samples at set 0, binding 0 (std.gfx3d.45). The four
+## lie in two pairs about the middle, so where the pixel is all one flat
+## surface the two pairs' sums agree and the mean is the middle's depth, as
+## `std.gfx3d.soft` has it. Elsewhere it is the first sample's.
+pub fn occlusion_depth_fragment_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    c := crease_start(mut m, entry, true)
+    quarter := crease_float(mut m, c, 0x3E800000)
+    # 1.0e-6.
+    close := crease_float(mut m, c, 0x358637BD)
+    c2 := crease_int(mut m, c, 2)
+    c3 := crease_int(mut m, c, 3)
+    m.op(54, [c.void_t, entry, 0, c.fn_t])
+    m.op(248, [m.id()])
+    at := emit(mut m, 61, c.v4, [c.coord])
+    x := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 0])])
+    y := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 1])])
+    s0 := crease_fetch(mut m, c, true, x, y, sample: c.c0)
+    s1 := crease_fetch(mut m, c, true, x, y, sample: c.c1)
+    s2 := crease_fetch(mut m, c, true, x, y, sample: c2)
+    s3 := crease_fetch(mut m, c, true, x, y, sample: c3)
+    outer := emit(mut m, 129, c.float_t, [s0, s3])
+    inner := emit(mut m, 129, c.float_t, [s1, s2])
+    apart := emit(mut m, 12, c.float_t, [c.glsl, 4, emit(mut m, 131, c.float_t, [outer, inner])])
+    flat := emit(mut m, 184, c.bool_t, [apart, close])
+    mean := emit(mut m, 133, c.float_t, [emit(mut m, 129, c.float_t, [outer, inner]), quarter])
+    d := emit(mut m, 169, c.float_t, [flat, mean, s0])
+    m.op(62, [c.out_c, emit(mut m, 80, c.v4, [d, d, d, c.one])])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)
+
+## The shade of one ring of ambient occlusion (std.gfx3d.45) around the pixel
+## `x`, `y` (middle `cx`, `cy`) at the place `p` with normal `n`: of `radius`
+## and that `strength`. `per` is a pixel's width in the world there. `k` holds
+## 2.0, 0.5, 4.0, 48.0, 0.02, 0.0001, 1 / 16, 1.0e-20, a sixteenth of a turn,
+## and the whole numbers 3, 4, 7 and 15.
+fn crease_ring(
+    mut m Module,
+    c Crease,
+    ring List[int],
+    k List[int],
+    back int,
+    sizes List[int],
+    cx int,
+    cy int,
+    x int,
+    y int,
+    last_x int,
+    last_y int,
+    p int,
+    n int,
+    per int,
+    radius int,
+    strength int,
+) int
+    two := k[0]
+    half := k[1]
+    four := k[2]
+    widest := k[3]
+    fiftieth := k[4]
+    small := k[5]
+    sixteenth := k[6]
+    tiny := k[7]
+    step := k[8]
+    c3 := k[9]
+    c4 := k[10]
+    c7 := k[11]
+    c15 := k[12]
+    reach := emit(mut m, 12, c.float_t, [
+        c.glsl,
+        37,
+        emit(mut m, 136, c.float_t, [radius, emit(mut m, 12, c.float_t, [c.glsl, 40, per, tiny])]),
+        widest,
+    ])
+    fade := emit(mut m, 12, c.float_t, [
+        c.glsl,
+        43,
+        emit(mut m, 136, c.float_t, [emit(mut m, 131, c.float_t, [reach, two]), four]),
+        c.zero,
+        c.one,
+    ])
+    bias := emit(mut m, 129, c.float_t, [per, emit(mut m, 133, c.float_t, [fiftieth, radius])])
+    square := emit(mut m, 133, c.float_t, [radius, radius])
+    least := emit(mut m, 133, c.float_t, [small, square])
+    # The ring's turn here: ((x & 3) + (y & 3) * 4) * 7 & 15 sixteenths of a
+    # turn. OpBitwiseAnd 199, OpIMul 132.
+    low_x := emit(mut m, 199, c.int_t, [x, c3])
+    low_y := emit(mut m, 199, c.int_t, [y, c3])
+    cell := emit(mut m, 128, c.int_t, [low_x, emit(mut m, 132, c.int_t, [low_y, c4])])
+    turn_n := emit(mut m, 199, c.int_t, [emit(mut m, 132, c.int_t, [cell, c7]), c15])
+    turn := emit(mut m, 133, c.float_t, [emit(mut m, 111, c.float_t, [turn_n]), step])
+    cos := emit(mut m, 133, c.float_t, [emit(mut m, 12, c.float_t, [c.glsl, 14, turn]), reach])
+    sin := emit(mut m, 133, c.float_t, [emit(mut m, 12, c.float_t, [c.glsl, 13, turn]), reach])
+    mut sum := c.zero
+    for tap in 0..gfx3d.OCCLUSION_TAPS
+        ox := ring[tap * 2]
+        oy := ring[tap * 2 + 1]
+        fx := emit(mut m, 131, c.float_t, [
+            emit(mut m, 129, c.float_t, [cx, emit(mut m, 133, c.float_t, [ox, cos])]),
+            emit(mut m, 133, c.float_t, [oy, sin]),
+        ])
+        fy := emit(mut m, 129, c.float_t, [
+            emit(mut m, 129, c.float_t, [cy, emit(mut m, 133, c.float_t, [ox, sin])]),
+            emit(mut m, 133, c.float_t, [oy, cos]),
+        ])
+        tx := emit(mut m, 110, c.int_t, [emit(mut m, 12, c.float_t, [c.glsl, 8, fx])])
+        ty := emit(mut m, 110, c.int_t, [emit(mut m, 12, c.float_t, [c.glsl, 8, fy])])
+        # OpSGreaterThanEqual 175, OpSLessThanEqual 179.
+        inside := emit(mut m, 167, c.bool_t, [
+            emit(mut m, 167, c.bool_t, [
+                emit(mut m, 175, c.bool_t, [tx, c.c0]),
+                emit(mut m, 175, c.bool_t, [ty, c.c0]),
+            ]),
+            emit(mut m, 167, c.bool_t, [
+                emit(mut m, 179, c.bool_t, [tx, last_x]),
+                emit(mut m, 179, c.bool_t, [ty, last_y]),
+            ]),
+        ])
+        held := crease_fetch(
+            mut m,
+            c,
+            false,
+            emit(mut m, 12, c.int_t, [c.glsl, 45, tx, c.c0, last_x]),
+            emit(mut m, 12, c.int_t, [c.glsl, 45, ty, c.c0, last_y]),
+        )
+        there := emit(mut m, 169, c.float_t, [inside, held, c.one])
+        mid_x := emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [tx]), half])
+        mid_y := emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [ty]), half])
+        v := emit(mut m, 131, c.v3, [crease_place(mut m, c, back, sizes, mid_x, mid_y, there), p])
+        far := emit(mut m, 148, c.float_t, [v, v])
+        rise := emit(mut m, 12, c.float_t, [
+            c.glsl,
+            40,
+            emit(mut m, 131, c.float_t, [emit(mut m, 148, c.float_t, [v, n]), bias]),
+            c.zero,
+        ])
+        within := emit(mut m, 12, c.float_t, [
+            c.glsl,
+            40,
+            emit(mut m, 131, c.float_t, [c.one, emit(mut m, 136, c.float_t, [far, square])]),
+            c.zero,
+        ])
+        term := emit(mut m, 133, c.float_t, [
+            emit(mut m, 136, c.float_t, [rise, emit(mut m, 129, c.float_t, [far, least])]),
+            within,
+        ])
+        counted := emit(mut m, 184, c.bool_t, [there, c.one])
+        sum = emit(mut m, 129, c.float_t, [sum, emit(
+            mut m,
+            169,
+            c.float_t,
+            [counted, term, c.zero],
+        )])
+    # sum / 16 * radius * 2 * strength * fade, in that order.
+    mut shade := emit(mut m, 133, c.float_t, [sum, sixteenth])
+    for factor in [radius, two, strength, fade]
+        shade = emit(mut m, 133, c.float_t, [shade, factor])
+    shade
+
+## The fragment shader that writes each pixel's share of light kept
+## (std.gfx3d.45), as `std.gfx3d.soft` computes `open_share`, from the depths
+## `occlusion_depth_fragment_words` wrote, at set 0, binding 0.
+pub fn occlusion_fragment_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    c := crease_start(mut m, entry, false)
+    float_fn := m.id()
+    m.op(32, [float_fn, 7, c.float_t])
+    two := crease_float(mut m, c, 0x40000000)
+    half := crease_float(mut m, c, 0x3F000000)
+    four := crease_float(mut m, c, 0x40800000)
+    # 48.0 (gfx3d.OCCLUSION_REACH), 0.02, 0.0001, 1 / 16, 1.0e-20, 0.39269908.
+    widest := crease_float(mut m, c, 0x42400000)
+    fiftieth := crease_float(mut m, c, 0x3CA3D70A)
+    small := crease_float(mut m, c, 0x38D1B717)
+    sixteenth := crease_float(mut m, c, 0x3D800000)
+    tiny := crease_float(mut m, c, 0x1E3CE508)
+    step := crease_float(mut m, c, 0x3EC90FDB)
+    c3 := crease_int(mut m, c, 3)
+    c4 := crease_int(mut m, c, 4)
+    c7 := crease_int(mut m, c, 7)
+    c15 := crease_int(mut m, c, 15)
+    ring := [crease_float(mut m, c, float_bits32(v)) for v in gfx3d.occlusion_ring()]
+    m.op(54, [c.void_t, entry, 0, c.fn_t])
+    m.op(248, [m.id()])
+    result := m.id()
+    m.op(59, [float_fn, result, 7])
+    extra := m.id()
+    m.op(59, [float_fn, extra, 7])
+    m.op(62, [result, c.one])
+    m.op(62, [extra, c.zero])
+    back := emit(mut m, 61, c.mat4, [emit(mut m, 65, c.push_mat4, [c.push, c.c0])])
+    how := emit(mut m, 61, c.v4, [emit(mut m, 65, c.push_v4, [c.push, c.c1, c.c0])])
+    radius := emit(mut m, 81, c.float_t, [how, 0])
+    strength := emit(mut m, 81, c.float_t, [how, 1])
+    wide := emit(mut m, 81, c.float_t, [how, 2])
+    tall := emit(mut m, 81, c.float_t, [how, 3])
+    sizes := [emit(mut m, 136, c.float_t, [two, wide]), emit(mut m, 136, c.float_t, [two, tall])]
+    # OpConvertFToS 110, OpConvertSToF 111, OpISub 130, OpIAdd 128.
+    last_x := emit(mut m, 130, c.int_t, [emit(mut m, 110, c.int_t, [wide]), c.c1])
+    last_y := emit(mut m, 130, c.int_t, [emit(mut m, 110, c.int_t, [tall]), c.c1])
+    at := emit(mut m, 61, c.v4, [c.coord])
+    cx := emit(mut m, 81, c.float_t, [at, 0])
+    cy := emit(mut m, 81, c.float_t, [at, 1])
+    x := emit(mut m, 110, c.int_t, [cx])
+    y := emit(mut m, 110, c.int_t, [cy])
+    d := crease_fetch(mut m, c, false, x, y)
+    p := crease_place(mut m, c, back, sizes, cx, cy, d)
+    beside := crease_place(mut m, c, back, sizes, emit(mut m, 129, c.float_t, [cx, c.one]), cy, d)
+    # GLSL.std.450: Length 66, FMin 37, FMax 40, FClamp 43, FAbs 4, Floor 8,
+    # Cos 14, Sin 13, Cross 68, SClamp 45.
+    per := emit(mut m, 12, c.float_t, [c.glsl, 66, emit(mut m, 131, c.v3, [beside, p])])
+    reach := emit(mut m, 12, c.float_t, [
+        c.glsl,
+        37,
+        emit(mut m, 136, c.float_t, [radius, emit(mut m, 12, c.float_t, [c.glsl, 40, per, tiny])]),
+        widest,
+    ])
+    fade := emit(mut m, 12, c.float_t, [
+        c.glsl,
+        43,
+        emit(mut m, 136, c.float_t, [emit(mut m, 131, c.float_t, [reach, two]), four]),
+        c.zero,
+        c.one,
+    ])
+    # OpFOrdLessThan 184, OpFOrdGreaterThan 186, OpLogicalAnd 167.
+    solid := emit(mut m, 184, c.bool_t, [d, c.one])
+    sized := emit(mut m, 186, c.bool_t, [per, c.zero])
+    fading := emit(mut m, 186, c.bool_t, [fade, c.zero])
+    worth := emit(mut m, 167, c.bool_t, [emit(mut m, 167, c.bool_t, [solid, sized]), fading])
+    work := m.id()
+    done := m.id()
+    # OpSelectionMerge 247, OpBranchConditional 250.
+    m.op(247, [done, 0])
+    m.op(250, [worth, work, done])
+    m.op(248, [work])
+    # The neighbors each way; one past the picture's edge counts as far off.
+    # OpSGreaterThan 173, OpSLessThan 177.
+    mut near := List[int]()
+    for dx, dy in [(-1, 0), (1, 0), (0, -1), (0, 1)]
+        nx := if dx < 0
+            emit(mut m, 130, c.int_t, [x, c.c1])
+        elif dx > 0
+            emit(mut m, 128, c.int_t, [x, c.c1])
+        else
+            x
+        ny := if dy < 0
+            emit(mut m, 130, c.int_t, [y, c.c1])
+        elif dy > 0
+            emit(mut m, 128, c.int_t, [y, c.c1])
+        else
+            y
+        inside := if dx < 0
+            emit(mut m, 173, c.bool_t, [x, c.c0])
+        elif dx > 0
+            emit(mut m, 177, c.bool_t, [x, last_x])
+        elif dy < 0
+            emit(mut m, 173, c.bool_t, [y, c.c0])
+        else
+            emit(mut m, 177, c.bool_t, [y, last_y])
+        held := crease_fetch(
+            mut m,
+            c,
+            false,
+            emit(mut m, 12, c.int_t, [c.glsl, 45, nx, c.c0, last_x]),
+            emit(mut m, 12, c.int_t, [c.glsl, 45, ny, c.c0, last_y]),
+        )
+        near.push(emit(mut m, 169, c.float_t, [inside, held, two]))
+    mut sides := List[int]()
+    for k in 0..4
+        gap := emit(mut m, 131, c.float_t, [near[k], d])
+        sides.push(emit(mut m, 12, c.float_t, [c.glsl, 4, gap]))
+    less := emit(mut m, 131, c.float_t, [cx, c.one])
+    more := emit(mut m, 129, c.float_t, [cx, c.one])
+    above := emit(mut m, 131, c.float_t, [cy, c.one])
+    below := emit(mut m, 129, c.float_t, [cy, c.one])
+    across := crease_pick(
+        mut m,
+        c,
+        emit(mut m, 184, c.bool_t, [sides[0], sides[1]]),
+        emit(mut m, 131, c.v3, [p, crease_place(mut m, c, back, sizes, less, cy, near[0])]),
+        emit(mut m, 131, c.v3, [crease_place(mut m, c, back, sizes, more, cy, near[1]), p]),
+    )
+    along := crease_pick(
+        mut m,
+        c,
+        emit(mut m, 184, c.bool_t, [sides[2], sides[3]]),
+        emit(mut m, 131, c.v3, [p, crease_place(mut m, c, back, sizes, cx, above, near[2])]),
+        emit(mut m, 131, c.v3, [crease_place(mut m, c, back, sizes, cx, below, near[3]), p]),
+    )
+    turned := emit(mut m, 12, c.v3, [c.glsl, 68, along, across])
+    size := emit(mut m, 12, c.float_t, [c.glsl, 66, turned])
+    flat := emit(mut m, 186, c.bool_t, [size, c.zero])
+    n := emit(mut m, 142, c.v3, [turned, emit(mut m, 136, c.float_t, [c.one, emit(
+        mut m,
+        12,
+        c.float_t,
+        [c.glsl, 40, size, tiny],
+    )])])
+    consts := [two, half, four, widest, fiftieth, small, sixteenth, tiny, step, c3, c4, c7, c15]
+    wide_shade := crease_ring(
+        mut m,
+        c,
+        ring,
+        consts,
+        back,
+        sizes,
+        cx,
+        cy,
+        x,
+        y,
+        last_x,
+        last_y,
+        p,
+        n,
+        per,
+        radius,
+        strength,
+    )
+    # The tighter shade where things touch (std.gfx3d.61): the block's second
+    # vector after the matrix holds its strength and its radius.
+    tighter := emit(mut m, 61, c.v4, [emit(mut m, 65, c.push_v4, [c.push, c.c1, c.c1])])
+    contact := emit(mut m, 81, c.float_t, [tighter, 0])
+    tight_work := m.id()
+    tight_done := m.id()
+    touching := emit(mut m, 186, c.bool_t, [contact, c.zero])
+    m.op(247, [tight_done, 0])
+    m.op(250, [touching, tight_work, tight_done])
+    m.op(248, [tight_work])
+    tight_shade := crease_ring(
+        mut m,
+        c,
+        ring,
+        consts,
+        back,
+        sizes,
+        cx,
+        cy,
+        x,
+        y,
+        last_x,
+        last_y,
+        p,
+        n,
+        per,
+        emit(mut m, 81, c.float_t, [tighter, 1]),
+        contact,
+    )
+    m.op(62, [extra, tight_shade])
+    m.op(249, [tight_done])
+    m.op(248, [tight_done])
+    shade := emit(mut m, 129, c.float_t, [wide_shade, emit(mut m, 61, c.float_t, [extra])])
+    kept := emit(mut m, 131, c.float_t, [c.one, emit(mut m, 12, c.float_t, [
+        c.glsl,
+        43,
+        shade,
+        c.zero,
+        c.one,
+    ])])
+    m.op(62, [result, emit(mut m, 169, c.float_t, [flat, kept, c.one])])
+    # OpBranch 249.
+    m.op(249, [done])
+    m.op(248, [done])
+    share := emit(mut m, 61, c.float_t, [result])
+    m.op(62, [c.out_c, emit(mut m, 80, c.v4, [share, share, share, c.one])])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)
+
+## The fragment shader that multiplies the frame by the mean of the 4 by 4
+## shares around each pixel (std.gfx3d.45): it writes that mean, and the
+## pipeline's blending multiplies.
+pub fn occlusion_blend_fragment_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    c := crease_start(mut m, entry, false)
+    sixteenth := crease_float(mut m, c, 0x3D800000)
+    offsets := [crease_int(mut m, c, 0xFFFFFFFE), crease_int(mut m, c, 0xFFFFFFFF), c.c0, c.c1]
+    m.op(54, [c.void_t, entry, 0, c.fn_t])
+    m.op(248, [m.id()])
+    how := emit(mut m, 61, c.v4, [emit(mut m, 65, c.push_v4, [c.push, c.c1, c.c0])])
+    last_x := emit(mut m, 130, c.int_t, [
+        emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [how, 2])]),
+        c.c1,
+    ])
+    last_y := emit(mut m, 130, c.int_t, [
+        emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [how, 3])]),
+        c.c1,
+    ])
+    at := emit(mut m, 61, c.v4, [c.coord])
+    x := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 0])])
+    y := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 1])])
+    mut sum := c.zero
+    for j in offsets
+        row := emit(mut m, 12, c.int_t, [
+            c.glsl,
+            45,
+            emit(mut m, 128, c.int_t, [y, j]),
+            c.c0,
+            last_y,
+        ])
+        for i in offsets
+            col := emit(mut m, 12, c.int_t, [
+                c.glsl,
+                45,
+                emit(mut m, 128, c.int_t, [x, i]),
+                c.c0,
+                last_x,
+            ])
+            sum = emit(mut m, 129, c.float_t, [sum, crease_fetch(mut m, c, false, col, row)])
+    mean := emit(mut m, 133, c.float_t, [sum, sixteenth])
+    m.op(62, [c.out_c, emit(mut m, 80, c.v4, [mean, mean, mean, c.one])])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)
+
+# ---- Bloom (std.gfx3d.46) ----
+
+## Vector `n` of the push constants' eight.
+fn crease_row(mut m Module, c Crease, ints List[int], n int) int
+    emit(mut m, 61, c.v4, [emit(mut m, 65, c.push_v4, [c.push, ints[n / 4], ints[n % 4]])])
+
+## All four numbers of the picture's texel `x`, `y`.
+fn crease_texel(mut m Module, c Crease, many bool, x int, y int, sample int = 0) int
+    held := emit(mut m, 61, c.sampled_t, [c.picture])
+    image := emit(mut m, 100, c.image_t, [held])
+    at := emit(mut m, 80, c.iv2, [x, y])
+    emit(mut m, 95, c.v4, [image, at, if many then 0x40 else 0x2, if many then sample else c.c0])
+
+## The fragment shader that writes, for each texel of the small picture, what
+## the 8 by 8 pixels of the frame it covers have above the threshold
+## (std.gfx3d.46), as `std.gfx3d.soft` has it in `glow`. The frame's color, of
+## four samples, is at set 0, binding 0.
+pub fn bloom_bright_fragment_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    c := crease_start(mut m, entry, true)
+    mut ints := [c.c0, c.c1]
+    for n in 2..gfx3d.BLOOM_SHRINK
+        ints.push(crease_int(mut m, c, n))
+    by := crease_int(mut m, c, gfx3d.BLOOM_SHRINK)
+    quarter := crease_float(mut m, c, 0x3E800000)
+    # 0.0001.
+    least := crease_float(mut m, c, 0x38D1B717)
+    share := crease_float(
+        mut m,
+        c,
+        float_bits32(1.0 / (gfx3d.BLOOM_SHRINK * gfx3d.BLOOM_SHRINK).to_float()),
+    )
+    m.op(54, [c.void_t, entry, 0, c.fn_t])
+    m.op(248, [m.id()])
+    how := crease_row(mut m, c, ints, 0)
+    threshold := emit(mut m, 81, c.float_t, [how, 0])
+    last_x := emit(mut m, 130, c.int_t, [
+        emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [how, 2])]),
+        c.c1,
+    ])
+    last_y := emit(mut m, 130, c.int_t, [
+        emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [how, 3])]),
+        c.c1,
+    ])
+    above := emit(mut m, 136, c.float_t, [c.one, emit(mut m, 131, c.float_t, [c.one, threshold])])
+    at := emit(mut m, 61, c.v4, [c.coord])
+    left := emit(mut m, 132, c.int_t, [
+        emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 0])]),
+        by,
+    ])
+    top := emit(mut m, 132, c.int_t, [
+        emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 1])]),
+        by,
+    ])
+    # GLSL.std.450 SMin is 39.
+    xs := [
+        emit(mut m, 12, c.int_t, [c.glsl, 39, emit(mut m, 128, c.int_t, [left, ints[n]]), last_x])
+        for n in 0..gfx3d.BLOOM_SHRINK
+    ]
+    mut sum := emit(mut m, 80, c.v3, [c.zero, c.zero, c.zero])
+    for j in 0..gfx3d.BLOOM_SHRINK
+        y := emit(mut m, 12, c.int_t, [
+            c.glsl,
+            39,
+            emit(mut m, 128, c.int_t, [top, ints[j]]),
+            last_y,
+        ])
+        for x in xs
+            mut all := crease_texel(mut m, c, true, x, y, sample: ints[0])
+            for n in 1..4
+                all = emit(mut m, 129, c.v4, [all, crease_texel(
+                    mut m,
+                    c,
+                    true,
+                    x,
+                    y,
+                    sample: ints[n],
+                )])
+            mean := emit(mut m, 142, c.v4, [all, quarter])
+            rgb := emit(mut m, 79, c.v3, [mean, mean, 0, 1, 2])
+            most := emit(mut m, 12, c.float_t, [
+                c.glsl,
+                40,
+                emit(mut m, 12, c.float_t, [
+                    c.glsl,
+                    40,
+                    emit(mut m, 81, c.float_t, [mean, 0]),
+                    emit(mut m, 81, c.float_t, [mean, 1]),
+                ]),
+                emit(mut m, 81, c.float_t, [mean, 2]),
+            ])
+            over := emit(mut m, 12, c.float_t, [
+                c.glsl,
+                40,
+                emit(mut m, 131, c.float_t, [most, threshold]),
+                c.zero,
+            ])
+            keep := emit(mut m, 136, c.float_t, [
+                emit(mut m, 133, c.float_t, [over, above]),
+                emit(mut m, 12, c.float_t, [c.glsl, 40, most, least]),
+            ])
+            sum = emit(mut m, 129, c.v3, [sum, emit(mut m, 142, c.v3, [rgb, keep])])
+    out := emit(mut m, 142, c.v3, [sum, share])
+    m.op(62, [c.out_c, emit(mut m, 80, c.v4, [out, c.one])])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)
+
+## The fragment shader of one pass of the glow's blur (std.gfx3d.46): along x
+## or y as the second vector of the push constants says, with the weights of
+## vectors 2 to 5, over the small picture at set 0, binding 0.
+pub fn bloom_blur_fragment_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    c := crease_start(mut m, entry, false)
+    ints := [c.c0, c.c1, crease_int(mut m, c, 2), crease_int(mut m, c, 3)]
+    steps := [
+        crease_int(mut m, c, k & 0xFFFFFFFF)
+        for k in 0 - gfx3d.BLOOM_TAPS..gfx3d.BLOOM_TAPS + 1
+    ]
+    m.op(54, [c.void_t, entry, 0, c.fn_t])
+    m.op(248, [m.id()])
+    small := crease_row(mut m, c, ints, 1)
+    last_x := emit(mut m, 130, c.int_t, [
+        emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [small, 0])]),
+        c.c1,
+    ])
+    last_y := emit(mut m, 130, c.int_t, [
+        emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [small, 1])]),
+        c.c1,
+    ])
+    dx := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [small, 2])])
+    dy := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [small, 3])])
+    rows := [crease_row(mut m, c, ints, n) for n in 2..6]
+    weights := [emit(mut m, 81, c.float_t, [rows[k / 4], k % 4]) for k in 0..gfx3d.BLOOM_TAPS + 1]
+    at := emit(mut m, 61, c.v4, [c.coord])
+    x := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 0])])
+    y := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 1])])
+    mut sum := emit(mut m, 80, c.v4, [c.zero, c.zero, c.zero, c.zero])
+    for n, step in steps.enumerate()
+        k := (n - gfx3d.BLOOM_TAPS).abs()
+        tx := emit(mut m, 12, c.int_t, [
+            c.glsl,
+            45,
+            emit(mut m, 128, c.int_t, [x, emit(mut m, 132, c.int_t, [step, dx])]),
+            c.c0,
+            last_x,
+        ])
+        ty := emit(mut m, 12, c.int_t, [
+            c.glsl,
+            45,
+            emit(mut m, 128, c.int_t, [y, emit(mut m, 132, c.int_t, [step, dy])]),
+            c.c0,
+            last_y,
+        ])
+        sum = emit(mut m, 129, c.v4, [sum, emit(mut m, 142, c.v4, [
+            crease_texel(mut m, c, false, tx, ty),
+            weights[k],
+        ])])
+    m.op(62, [c.out_c, sum])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)
+
+## The fragment shader that writes each pixel's glow, the small picture at set
+## 0, binding 0 stretched smoothly, times the strength (std.gfx3d.46). The
+## pipeline's blending adds it to the frame.
+pub fn bloom_add_fragment_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    c := crease_start(mut m, entry, false)
+    ints := [c.c0, c.c1]
+    half := crease_float(mut m, c, 0x3F000000)
+    shrink := crease_float(mut m, c, float_bits32(1.0 / gfx3d.BLOOM_SHRINK.to_float()))
+    m.op(54, [c.void_t, entry, 0, c.fn_t])
+    m.op(248, [m.id()])
+    how := crease_row(mut m, c, ints, 0)
+    small := crease_row(mut m, c, ints, 1)
+    strength := emit(mut m, 81, c.float_t, [how, 1])
+    at := emit(mut m, 61, c.v4, [c.coord])
+    # For x and for y: the two texels the pixel lies between, and how far along.
+    mut low := List[int]()
+    mut high := List[int]()
+    mut along := List[int]()
+    for axis in 0..2
+        last := emit(mut m, 130, c.int_t, [
+            emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [small, axis])]),
+            c.c1,
+        ])
+        u := emit(mut m, 131, c.float_t, [
+            emit(mut m, 133, c.float_t, [emit(mut m, 81, c.float_t, [at, axis]), shrink]),
+            half,
+        ])
+        floor := emit(mut m, 12, c.float_t, [c.glsl, 8, u])
+        first := emit(mut m, 110, c.int_t, [floor])
+        along.push(emit(mut m, 131, c.float_t, [u, floor]))
+        low.push(emit(mut m, 12, c.int_t, [c.glsl, 45, first, c.c0, last]))
+        high.push(emit(mut m, 12, c.int_t, [
+            c.glsl,
+            45,
+            emit(mut m, 128, c.int_t, [first, c.c1]),
+            c.c0,
+            last,
+        ]))
+    rest_x := emit(mut m, 131, c.float_t, [c.one, along[0]])
+    rest_y := emit(mut m, 131, c.float_t, [c.one, along[1]])
+    mut lines := List[int]()
+    for y in [low[1], high[1]]
+        lines.push(emit(mut m, 129, c.v4, [
+            emit(mut m, 142, c.v4, [crease_texel(mut m, c, false, low[0], y), rest_x]),
+            emit(mut m, 142, c.v4, [crease_texel(mut m, c, false, high[0], y), along[0]]),
+        ]))
+    mixed := emit(mut m, 129, c.v4, [
+        emit(mut m, 142, c.v4, [lines[0], rest_y]),
+        emit(mut m, 142, c.v4, [lines[1], along[1]]),
+    ])
+    glow := emit(mut m, 142, c.v4, [mixed, strength])
+    rgb := emit(mut m, 79, c.v3, [glow, glow, 0, 1, 2])
+    m.op(62, [c.out_c, emit(mut m, 80, c.v4, [rgb, c.zero])])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)
+
+## The bits of `v` as a 32-bit float.
+fn float_bits32(v float) int
+    mut held := List[u8]()
+    held.push_f32_le(v)
+    bytes.from_list(held).u32_le(0)

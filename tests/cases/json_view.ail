@@ -1,0 +1,147 @@
+# `JsonView` (json.view.1-4) must read what `Json` reads: the same text back, the same errors at the same
+# places, and the same values inside.
+
+fn of_json(text str, depth int) str
+    j := parse_json_with(text, depth) else e
+        return "error {e.at}: {e.message}"
+    j.to_text()
+
+fn of_view(text str, depth int) str
+    v := parse_json_view_with(text, depth) else e
+        return "error {e.at}: {e.message}"
+    t := v.to_text()
+    if v.to_json().to_text() != t
+        return "to_json differs: {v.to_json().to_text()} / {t}"
+    t
+
+# How many of `texts` the two read differently; each difference is printed.
+fn differ(texts List[str], depth int) int
+    mut n := 0
+    for t in texts
+        a := of_json(t, depth)
+        b := of_view(t, depth)
+        if a != b
+            print("DIFF {t}: {a} | {b}")
+            n += 1
+    n
+
+fn describe(v JsonView) str
+    "{v.kind()} len {v.len()} str {v.as_str() else "-"} num {v.as_num() else -1.0} int {v.as_int() else -1} bool {v.as_bool() else false} null {v.is_null()}"
+
+fn main() !
+    good := [
+        "null",
+        "true",
+        " false ",
+        "0",
+        "-0",
+        "-12.5e-3",
+        "1e22",
+        "1e23",
+        "123456789012345678",
+        "\"\"",
+        "\"plain text of more than sixteen bytes\"",
+        "\"a\\\"b\\\\c\\/d\\n\\t\\u00e9\\ud83d\\ude00\"",
+        "\"café – 日本\"",
+        "[]",
+        "\{}",
+        "[[],[\{}],[1,[2,[3]]]]",
+        "\{\"a\":1,\"a\":2,\"\":3,\"k\\nk\":[true,null]}",
+        "[\{\"id\":1,\"name\":\"x\"},\{\"id\":2,\"name\":\"y\"}]",
+        "\t\r\n [ 1 , 2 ] \n",
+    ]
+    bad := [
+        "",
+        " ",
+        "@",
+        "tru",
+        "nul",
+        "-",
+        "01",
+        "1.",
+        "1e",
+        "1e+",
+        "1e999",
+        "+1",
+        ".5",
+        "NaN",
+        "\"abc",
+        "\"a\\qb\"",
+        "\"a\\u12\"",
+        "\"\\ud800x\"",
+        "\"\\udc00\"",
+        "\"a\nb\"",
+        "\"a\u{1}b\"",
+        "[",
+        "[1",
+        "[1,",
+        "[1,]",
+        "[1 2]",
+        "[1] 2",
+        "]",
+        "\{",
+        "\{\"a\"",
+        "\{\"a\":",
+        "\{\"a\" 1}",
+        "\{a:1}",
+        "\{\"a\":1,}",
+        "\{\"a\":1 \"b\":2}",
+        "\{1:2}",
+        "[\"é\", @]",
+    ]
+    print("good differ {differ(good, 512)}")
+    print("bad differ {differ(bad, 512)}")
+
+    # Every prefix of one document, and the document with one character replaced at each place.
+    doc := "\{\"a\":[1,-2.5e3,\"x\\u0041\\n\",true,false,null],\"é\":\{\"b\":[]}}"
+    chars := doc.chars()
+    mut cuts := List[str]()
+    for i in 0..chars.len()
+        cuts.push(doc.slice(0, i))
+        for c in ["\"", "\\", ",", ":", "[", "]", "\{", "}", "0", " ", "x"]
+            cuts.push("{doc.slice(0, i)}{c}{doc.slice(i + 1, chars.len())}")
+    print("damaged {cuts.len()} differ {differ(cuts, 512)}")
+
+    # Nesting at and past the limit (json.parse.3), and far past the default with a raised limit.
+    for n in [511, 512, 513, 2000]
+        open := "[".repeat(n)
+        close := "]".repeat(n)
+        text := "{open}{close}"
+        print("depth {n} differ {differ([text, open], 512)} {of_view(text, 512).slice(0, 9)}")
+        print("depth {n} raised differ {differ([text], 2500)}")
+    print(of_view("[".repeat(100000), 512))
+
+    v := parse_json_view("\{\"s\":\"é\\n\",\"n\":2.5,\"i\":7,\"b\":true,\"z\":null,\"a\":[10,[20],30],\"o\":\{\"x\":1,\"x\":2},\"k\\u0041\":0}")?
+    print(describe(v))
+    for m in v.members()
+        print("{m.key} = {describe(m.value)} {m.value}")
+    print(v.str("s") else "-")
+    print(v.num("n") else 0.0)
+    print(v.int("i") else 0)
+    print(v.int("n") else -1)
+    print(v.bool("b") else false)
+    print(v.str("n") else "-")
+    print(v.int("kA") else -1)
+    print(v.get("o")?.int("x") else -1)
+    print(v.get("missing") == none)
+    a := v.get("a") else return
+    for i in [-1, 0, 1, 2, 3]
+        if x := a.at(i)
+            print("at {i}: {x}")
+        else
+            print("at {i}: none")
+    mut total := 0
+    for x in a.items()
+        total += x.as_int() else 0
+    print("total {total}")
+    # The other kinds have nothing inside.
+    mut inside := 0
+    for _ in v.items()
+        inside += 1
+    for _ in a.members()
+        inside += 1
+    print("inside {inside} {a.get("x") == none} {v.at(0) == none}")
+    mut j := v.to_json()
+    j.set("s", Json.Str("changed"))
+    print(j.str("s") else "-")
+    print(v.str("s") else "-")

@@ -1,0 +1,29 @@
+## std.net.web.11: every part of a form counts towards the limit, an empty file input and a
+## repeated field name too, so a body cannot hold thousands of them.
+use std.net.http
+use std.net.web
+
+fn kind(part str, n int) str
+    body := "{part.repeat(n)}--B--\r\n"
+    req := http.Req(
+        method: "POST",
+        path: "/",
+        query: {},
+        headers: {"content-type": "multipart/form-data; boundary=B"},
+        body: "",
+        peer: "",
+        data: body.to_bytes(),
+        server: -1,
+        params: {},
+    )
+    f := web.multipart(req, web.upload_limits()) else err
+        return "{err.kind}"
+    "ok {f.fields.len()} {f.files.len()}"
+
+fn main() !
+    empty := "--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"\"\r\n\r\n\r\n"
+    same := "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n"
+    print(kind(empty, 110))
+    print(kind(empty, 111))
+    print(kind(same, 110))
+    print(kind(same, 5000))

@@ -29,9 +29,11 @@ or lists, maps, sets, options or other such values of them, including types
 that hold themselves. Generic types have methods (`Stack[int].new()`,
 `Pair[A, B].with_first[C]`, `Tree[T].Leaf`), `Self` names the implementing
 type in a trait's signatures (trait.res.1), a trait's functions can be called
-through the trait name (`Shape.area(x)`) as long as the type has one method of
-that name: two, its own and a trait's or two traits', are reported where they are
-declared (native.subset.1). A user `impl Eq` or `impl Ord`
+through the trait name (`Shape.area(x)`), and a type may have two methods of one
+name, its own and a trait's or two traits': `Shape.area(x)`, an `any Shape` and a
+value of a type bounded by `Shape` each reach `Shape`'s (trait.res.1). Only a
+type's own method named like one it has from a standard trait (`add` beside
+`impl Add`) is reported where it is declared (native.subset.1). A user `impl Eq` or `impl Ord`
 with its own `eq` or `cmp` is what `==` and `<` use (trait.derive.1, expr.cmp.1).
 *(ADRs 0536, 0616)*
 
@@ -308,6 +310,8 @@ fn main()
 **native.bce.6** — A `push` in a counted loop may skip the test that the
 list is full where, before the loop, the list's spare room is at least the
 number of pushes the loop can make; otherwise the loop with the test runs.
+A loop whose only other ways out are traps, such as a failed `to_i32()`, is a counted loop here: the length it
+keeps in a register goes back to the list before the trap.
 A push counts only where nothing else in the loop can push to the list: no
 call gets the list, a list that holds it, or a struct that keeps its header
 in place (mem.layout.7), and no store writes into such a struct.
@@ -880,7 +884,8 @@ comes from constants, `len()` (below 2^48), masks
 (`bit_and` with a value never negative), shifts, `%`, bytes, the
 comparisons of the branches that lead to the operation, and the index checks
 that passed before it (`0 <= i < len`); a loop's value joins
-what every path brings into the loop. A checked operation that can overflow
+what every path brings into the loop. A `to_i32()` range test (type.num.15) goes the same way where the
+tests in front of a versioned loop bound its operand, as in `xs.push((i % n).to_i32())`. A checked operation that can overflow
 keeps its check, and its result counts as within `int` after it. Where the
 intervals don't rule the trap out, the check stays and traps with the same
 message (native.build.1). *(ADR 1063)*
@@ -1481,6 +1486,48 @@ fn main()
     print(st)
 ```
 
+**native.vec.15** — A loop that only searches or compares may run in vector passes of 32 bytes of elements. The
+loop has one counter `p` that steps by 1, and its loads are unchecked (native.bce.1) or behind a range test on
+`p + a` that the loop keeps; each way out of it is a limit test `p + a < b`, such a range test, or an element test (`==` or `!=` between two integer list elements at `p` plus fixed offsets,
+or between such an element and a value fixed in the loop), and nothing else runs in it: no store, no call, no checked
+operation. In front of the loop go three copies of one turn, then the vector loop. While `p + W - 1` is below every
+limit (`W` elements are 32 bytes), one compare per element test gives how many of the elements `p` to `p + W - 1`
+pass before the first that fails; `p` advances by the smallest of those counts, and the vector loop goes on only
+when that was `W`. The loop as written then runs from that `p`: the element that ends the loop is tested by the
+scalar code, so the result, the exit taken and every later check and trap are the scalar loop's. A pass reads
+elements after the one that stops the loop. Each is an element the scalar loop is free to read: a load is in bounds
+whenever the loop's limits and range tests pass at its `p`, whatever the elements hold; a kept range test
+`0 <= p + a < n` counts as the limit `p + a < n` (the three scalar turns have made it, so `p + a` is not negative);
+and a pass starts only while `p + W - 1` is below every limit. So no read goes past the last element of a list, and
+none leaves its block. A lane passes a
+vector test only when the scalar test passes: an element narrower than 8 bytes is compared with a value only when
+the value has the element's type or is a constant an element can hold, and two elements only when they have one
+type. Lists of `float` are left alone (`==` on floats does not compare bits). A loop whose range test fails
+stops its vector passes before that `p` and traps in the loop as written; an index made with a checked add keeps
+the loop scalar.
+`AIL_OPT_OFF=vexit` keeps the loops scalar. *(ADR 1716)*
+
+```ail rules=native.vec.15
+fn match_len(xs List[u8], a int, b int, limit int) int
+    mut k := 0
+    while k < limit and xs[a + k] == xs[b + k]
+        k += 1
+    k
+
+fn find(xs List[u8], from int, c u8) int
+    mut i := from
+    while i < xs.len() and xs[i] != c
+        i += 1
+    i
+
+fn main()
+    xs := [(k % 50).to_u8() for k in 0..200]
+    print(match_len(xs, 0, 100, 100))
+    print(match_len(xs, 3, 53, 40))
+    print(find(xs, 60, (7).to_u8()))
+    print(find(xs, 180, (9).to_u8()))
+```
+
 **native.vec.10** — A counted loop from 0 with no bounds check left (native.bce.1) whose body reads byte `k` of a
 `bytes` `w` as `u8`, and adds to a carried `int` sum the product of its low nibble (`& 15`) and byte `k` of a `bytes` `x`
 read as `i8`, plus the product of its high nibble (`>> 4`) and byte `h + k` of `x` read as `i8`, with `h` fixed in the
@@ -1862,6 +1909,27 @@ fn main()
     print(go(P(x: 0.0, y: 3.0), 4))
 ```
 
+**native.sroa.4** — A list copied into a struct field that keeps its list in
+place (mem.layout.7) may be copied with no list object of its own: when the
+copy's only uses are the reads of its length, room and elements that fill the
+field, only its element block is made; the length is the source's, read before
+the copy, and the room is the length. Until the field is written the block is
+held by the frame alone, where the collector scans it whole. Nothing a program
+can observe changes, only the allocation. `AIL_OPT_OFF=listhead` turns it off.
+*(ADR 1718)*
+
+```ail rules=native.sroa.4
+struct Row
+    id int
+    xs List[int]
+
+fn main()
+    a := [1, 2, 3]
+    mut r := Row(id: 1, xs: a)
+    r.xs.push(4)
+    print("{a.len()} {r.xs.len()}")
+```
+
 **native.stack.1** — A struct built in a function that nothing but calls and
 field accesses ever sees may live in the function's frame, not the heap: when
 every use is a field read or write, or an argument for a parameter that the
@@ -2108,6 +2176,17 @@ fn main()
     print(scale(0.0))
 ```
 
+**native.div.1** — In x86-64 code an `int` `/` or `%` whose operands are both in 0 .. 2^32 - 1 divides in
+32 bits, which gives the same result sooner. Where the value ranges (native.range.1) do not prove that, the code
+tests both operands first and divides in 64 bits otherwise. ARM64 divides in 64 bits. *(ADR 1703)*
+
+```ail rules=native.div.1
+fn main()
+    mut d := 7
+    d += env.args().len()
+    print("{4294967295 % d} {4294967296 % d}")
+```
+
 ## Checked examples for the native rules
 
 Each block runs `ail test` or `ail build` with the options on its fence. The rules below have no observable output the harness can check (a Windows image, the cache, a backend fault, a package staging run), so their blocks are `norun`: checked, not run (native.build.2, native.build.4, native.build.5, native.test.5).
@@ -2172,11 +2251,18 @@ fn main()
 ```
 
 ```ail tool=build,FILE status=1 expect=subset rules=native.subset.1
-fn nine(a float, b float, c float, d float, e float, f float, g float, h float, i float) float
-    a + i
+struct Box
+    n int
+
+fn Box.add(self, k int) int
+    self.n + k
+
+impl Add for Box
+    fn add(self, other Box) Box
+        Box(n: self.n + other.n)
 
 fn main()
-    print(nine(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0))
+    print(Box(n: 1).n)
 ```
 
 ```ail norun rules=native.build.2

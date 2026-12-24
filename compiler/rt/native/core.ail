@@ -10,8 +10,8 @@
 # Global slots.
 OUT_BUF := 0
 OUT_LEN := 1
-ARGC := 5
 ARGV := 6
+ARGC := 18
 PARSE_OK := 7
 # Windows: the byte count `WriteFile` reports (ADR 0608).
 WIN_WRITTEN := 13
@@ -20,7 +20,9 @@ WIN_WRITTEN := 13
 # reentrant output lock's owner and depth.
 TASKS := 16
 MULTI := 17
-ALLOC_LOCK := 18
+# Among the words that change often (24 to 31), not between `TASKS`, `MULTI`, `STACKS` and `GC_REQ`:
+# every call into the runtime reads those, and a write to their cache line slows every worker.
+ALLOC_LOCK := 31
 OUT_LOCK := 19
 OUT_OWNER := 20
 OUT_DEPTH := 21
@@ -271,15 +273,23 @@ fn stack_left() int
         return here - lim
     here - (load64(global(STACK_TOP)) - stack_use())
 
-## This thread's slot: 0 for the main thread, `k + 1` for worker `k`.
+## This thread's slot: 0 for the main thread, `k + 1` for worker `k`; `task.worker()` (conc.par.32).
 fn thread_slot() int
     worker_index() + 1
 
-## Where each thread's text builder lives in the pool block (fmt.ail).
-P_SB := 9344
-
-## Each worker's pending failure (err.ail): three words per thread slot.
-P_ERR := 10944
+## Each thread slot's own `SLOT_SZ` bytes of the pool block: what a thread writes all the time. The
+## slots are 128 bytes apart, the longest cache line of the targets (Apple's cores), so a write
+## by one worker never takes the line that another worker reads:
+##   +0 the task it runs (`P_CUR`, task.ail)   +8 the mutexes it holds (`P_HELD`, task.ail)
+##   +16 its text builder, three words (`P_SB`, fmt.ail)   +40 its pending failure, three words
+##   (`P_ERR`, err.ail)   +64 its part of the network counters, eight words (`P_NET`, net.ail)
+P_SLOT := 32768
+SLOT_SZ := 128
+## The part of a slot that may hold pointers, for the collector.
+SLOT_PTRS := 64
+P_SB := 32784
+P_ERR := 32808
+P_NET := 32832
 
 ## Each worker's `parse_ok` flag: one word per thread slot, so `to_int` and
 ## `to_float` in a parallel loop (conc.par.8) or a task see their own result.
@@ -643,14 +653,29 @@ fn list_join(xs List[int], sep str) str
         chars += (k - 1) * load64(sp + 8)
     r := str_new(n, chars)
     mut at := r + 16
+    end := at + n
+    m := load64(sp)
     for i in 0..k
         if i > 0
-            copy_bytes(at, sp + 16, load64(sp))
-            at += load64(sp)
+            join_piece(at, sp + 16, m, end)
+            at += m
         e := load64(items + 8 * i)
-        copy_bytes(at, e + 16, load64(e))
+        join_piece(at, e + 16, load64(e), end)
         at += load64(e)
     str_at(r)
+
+## Copy the `m` bytes of a string at `src` to `dst`, in a result ending at `end`
+## that is written front to back. Words are copied whole: a string's block ends on
+## a word (ADR 0766), so reading past `m` is safe, and the bytes written past `m`
+## are written again by the pieces that follow.
+fn join_piece(dst int, src int, m int, end int)
+    if m <= 8 and dst + 8 <= end
+        store64(dst, load64(src))
+    elif m > 8 and m <= 16
+        store64(dst, load64(src))
+        store64(dst + m - 8, load64(src + m - 8))
+    else
+        copy_bytes(dst, src, m)
 
 ## UTF-8 bytes of the scalar value `c`.
 fn char_width(c int) int

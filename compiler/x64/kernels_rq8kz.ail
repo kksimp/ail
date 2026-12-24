@@ -1,0 +1,261 @@
+## `rt.vec_rq80fz(blk)` (Q8_0), `rt.vec_rq84fz` (Q4_0), `rt.vec_rqmxfz` (MXFP4) and `rt.vec_rq8nfz` (IQ4_NL) on x86-64 with AVX-512 and AVX512-VNNI (`rt.zmm_ok`, type.bytes.98):
+## `rt.vec_rq80f`'s sums, fold and bits for 16 tokens in 512-bit registers, eight rows at a time (definition `rq8x_def_s` in
+## compiler/rt/native/rows_q8f.ail, the words of `blk` in compiler/rt/native/rows_q8fz.ail).
+##
+## A block of eight rows is made unsigned bytes in the scratch (Q8_0 plus 128, Q4_0's nibbles as they are, the values of
+## MXFP4's plus 12 and of IQ4_NL's plus 128 from a table), then each four
+## columns are a `vpbroadcastd` a row against the 64 bytes of 16 tokens, into sums started at that much times `-xs`, `xs` a block's
+## sum of activations. The fold is `acc = fma(d, fma(sx, v, cx), acc)` in singles, `acc` in a register a row. The blocks go in
+## tiles of `Z8_TILE`, every row over one tile and then the next, so that a tile's activations stay in the first cache.
+##
+## rbx the scratch, rdi `cx - sx`, r12 a row's bytes, r15 three of them, r13 and r14 the tile's activations and first row, rbp the
+## blocks left; in a tile r8 the rows left, r11 their `acc`, r10 the block of row 0 and rax of row 4, rcx the blocks left, rsi, rdx
+## and r9 the block's activations, `sx` and start. zmm0 to zmm5 and zmm16 to zmm31 only, as `rt.vec_rq4kz`.
+use codegen
+
+## The scratch: the constant byte four times at 0, `sx` and the starts of the tile at 8 and 16, the tile's blocks at 24, the rows at
+## 32, the first row's place at 40, the starts' first at 48, `rq8k_scales`'s doublewords at `Z8_C`, the values of the nibbles at `Z8_TAB`, then row `r`'s `d` as a single at `Z8_D + 4 r`, the byte 15 and the
+## shifts of the nibbles' halves (32 bytes each), row `r`'s weights at `Z8_W + 32 r` and `acc` at `Z8_ACC + 64 r`.
+Z8_C := 64
+Z8_TAB := 80
+Z8_D := 128
+Z8_M := 160
+Z8_SH := 192
+Z8_W := 256
+Z8_ACC := 512
+Z8_TILE := 16
+
+fn is_rq8kz_kernel(name str) bool
+    name == "rt.vec_rq80fz"
+        or name == "rt.vec_rq84fz"
+        or name == "rt.vec_rqmxfz"
+        or name == "rt.vec_rq8nfz"
+
+## The format of a 512-bit or AMX kernel, as `rq8x_def_s`'s `kind`: 1 Q8_0, 0 Q4_0, 8 MXFP4, 9 IQ4_NL.
+fn rq8k_kind(name str) int
+    match name
+        "rt.vec_rq80fz" | "rt.vec_rq80ft" => 1
+        "rt.vec_rq84fz" | "rt.vec_rq84ft" => 0
+        "rt.vec_rqmxfz" | "rt.vec_rqmxft" => 8
+        _ => 9
+
+## The bytes of a block of `kind`: a half (MXFP4: a byte `e`), then the weights.
+fn rq8k_block(kind int) int
+    match kind
+        1 => 34
+        8 => 17
+        _ => 18
+
+## Half `h` of the sixteen values a nibble of MXFP4 or IQ4_NL stands for (`bq_mxv`, `bq_iq4_w`), as signed bytes or, for `vpdpbusd`,
+## unsigned ones: plus 12 and plus 128.
+fn rq8k_table(kind int, unsigned bool, h int) int
+    match kind * 4 + (if unsigned then 2 else 0) + h
+        32 => 866949542568919296
+        33 => -794609369730842880
+        34 => 1735031616625839372
+        35 => 1132531488000780
+        36 => -654466911485192063
+        37 => 8167635493787864321
+        38 => 8532735038950545409
+        39 => -1019566456647873151
+        _ => 0
+
+## The doublewords `rq8k_scales` reads, at `c` of the scratch.
+fn rq8k_mxc(mut a Asm, c int)
+    for e in [(0, 255), (4, 1), (8, 2097152), (12, 8388608)]
+        a.mov_ri(RAX, e.1)
+        a.mov32_mr(at(RBX, c + e.0), RAX)
+
+## Eight rows' scales as singles in ymm`x` from the first two bytes of their blocks in xmm`x`: halves, or MXFP4's `2^(e - 128)` of the low
+## byte `e`, whose bits are `(e - 1) << 23`, and `2^21 << e` for the subnormal ones (`e` 0 and 1). Takes ymm4 and ymm5.
+fn rq8k_scales(mut a Asm, x int, kind int, c int)
+    if kind != 8
+        a.vcvtph2ps_y(x, x)
+        return
+    a.vint_rr(1, 2, 51, x, 0, x)
+    a.vpbroadcastd_m(1, 5, at(RBX, c))
+    a.vint_rr(1, 1, 219, x, x, 5)
+    a.vpbroadcastd_m(1, 4, at(RBX, c + 4))
+    a.vint_rr(1, 2, 59, 4, x, 4)
+    a.vpbroadcastd_m(1, 5, at(RBX, c + 8))
+    a.vint_rr(1, 2, 71, 4, 5, 4)
+    a.vpslld_i(1, x, x, 23)
+    a.vpbroadcastd_m(1, 5, at(RBX, c + 12))
+    a.vint_rr(1, 1, 250, x, x, 5)
+    a.vint_rr(1, 2, 61, x, x, 4)
+
+fn gen_rq8kz_kernel(mut a Asm, name str)
+    kind := rq8k_kind(name)
+    sbb := rq8k_block(kind)
+    saved := [RBX, RBP, 12, 13, 14, 15]
+    for r in saved
+        a.push(r)
+    a.mov_rm(RBX, at(RDI, 80))
+    bias := match kind
+        0 => 8
+        8 => 12
+        _ => 128
+    a.mov_ri(RAX, bias * 16843009)
+    a.mov32_mr(at(RBX, 0), RAX)
+    for h in 0..2
+        a.mov_ri(RAX, rq8k_table(kind, true, h))
+        a.mov_mr(at(RBX, Z8_TAB + 8 * h), RAX)
+    rq8k_mxc(mut a, Z8_C)
+    a.mov_ri(RAX, if kind == 1 then -9187201950435737472 else 1085102592571150095)
+    for i in 0..4
+        a.mov_mr(at(RBX, Z8_M + 8 * i), RAX)
+    a.mov_ri(RAX, 0)
+    a.mov_mr(at(RBX, Z8_SH), RAX)
+    a.mov_mr(at(RBX, Z8_SH + 8), RAX)
+    a.mov_ri(RAX, 17179869188)
+    a.mov_mr(at(RBX, Z8_SH + 16), RAX)
+    a.mov_mr(at(RBX, Z8_SH + 24), RAX)
+    a.mov_rm(RBP, at(RDI, 8))
+    a.mov_rm(F13, at(RDI, 24))
+    a.mov_rm(F14, at(RDI, 0))
+    a.mov_rm(F12, at(RDI, 64))
+    a.lea(F15, at_index(F12, F12, 2, 0))
+    a.mov_rm(R9, at(RDI, 88))
+    a.mov_mr(at(RBX, 16), R9)
+    a.mov_rm(RAX, at(RDI, 32))
+    a.mov_mr(at(RBX, 8), RAX)
+    a.mov_rm(R8, at(RDI, 16))
+    a.mov_mr(at(RBX, 32), R8)
+    a.push(RDI)
+    a.mov_rm(RDI, at(RDI, 40))
+    a.alu_rr("sub", RDI, RAX)
+    rq8kz_starts(mut a)
+    a.zpxord(0, 0, 0)
+    a.lea(R11, at(RBX, Z8_ACC))
+    zero := a.label()
+    a.bind(zero)
+    a.zstore(at(R11, 0), 0)
+    a.alu_ri("add", R11, 64)
+    a.alu_ri("sub", R8, 1)
+    a.jcc(CC_NE, zero)
+    a.vmovdqu_rm(1, 3, at(RBX, Z8_M))
+    tile := a.label()
+    row := a.label()
+    top := a.label()
+    a.bind(tile)
+    a.mov_rr(RAX, RBP)
+    a.mov_ri(RDX, Z8_TILE)
+    a.alu_rr("cmp", RAX, RDX)
+    a.cmov_rr(CC_G, RAX, RDX)
+    a.mov_mr(at(RBX, 24), RAX)
+    a.mov_rm(R8, at(RBX, 32))
+    a.mov_rr(R10, F14)
+    a.lea(R11, at(RBX, Z8_ACC))
+    a.bind(row)
+    for r in 0..8
+        a.zload(24 + r, at(R11, 64 * r))
+    a.mov_mr(at(RBX, 40), R10)
+    a.lea(RAX, at_index(R10, F12, 4, 0))
+    a.mov_rr(RSI, F13)
+    a.mov_rm(RDX, at(RBX, 8))
+    a.mov_rm(R9, at(RBX, 16))
+    a.mov_rm(RCX, at(RBX, 24))
+    a.bind(top)
+    rq8kz_block(mut a, kind)
+    a.alu_ri("add", R10, sbb)
+    a.alu_ri("add", RAX, sbb)
+    a.alu_ri("add", RSI, 512)
+    a.alu_ri("add", RDX, 64)
+    a.alu_ri("add", R9, 64)
+    a.alu_ri("sub", RCX, 1)
+    a.jcc(CC_NE, top)
+    for r in 0..8
+        a.zstore(at(R11, 64 * r), 24 + r)
+    a.mov_rm(R10, at(RBX, 40))
+    a.lea(R10, at_index(R10, F12, 8, 0))
+    a.alu_ri("add", R11, 512)
+    a.alu_ri("sub", R8, 8)
+    a.jcc(CC_NE, row)
+    a.alu_mi("add", at(RBX, 8), 64 * Z8_TILE)
+    a.alu_mi("add", at(RBX, 16), 64 * Z8_TILE)
+    a.alu_ri("add", F13, 512 * Z8_TILE)
+    a.alu_ri("add", F14, sbb * Z8_TILE)
+    a.alu_ri("sub", RBP, Z8_TILE)
+    a.jcc(CC_G, tile)
+    # Each row's 16 singles to its doubles out.
+    a.pop(RDI)
+    a.mov_rm(RDX, at(RDI, 48))
+    a.mov_rm(R8, at(RBX, 32))
+    a.lea(R11, at(RBX, Z8_ACC))
+    out := a.label()
+    a.bind(out)
+    for h in 0..2
+        a.zcvtps2pd_m(0, at(R11, 32 * h))
+        a.zstore(at(RDX, 64 * h), 0)
+    a.alu_ri("add", R11, 64)
+    a.alu_ri("add", RDX, 128)
+    a.alu_ri("sub", R8, 1)
+    a.jcc(CC_NE, out)
+    a.vzeroupper()
+    for i in 0..saved.len()
+        a.pop(saved[saved.len() - 1 - i])
+    a.ret()
+
+## Every block's starts, `-k xs` of its 16 tokens (`k` the byte at 0), at r9 (moved past them).
+fn rq8kz_starts(mut a Asm)
+    a.zbcastd_m(4, at(RBX, 0))
+    a.zpxord(5, 5, 5)
+    a.mov_rr(RSI, F13)
+    a.mov_rr(RCX, RBP)
+    top := a.label()
+    a.bind(top)
+    a.zpxord(2, 2, 2)
+    for m in 0..8
+        a.zpdpbusd_m(2, 4, at(RSI, 64 * m))
+    a.zpsubd(2, 5, 2)
+    a.zstore(at(R9, 0), 2)
+    a.alu_ri("add", RSI, 512)
+    a.alu_ri("add", R9, 64)
+    a.alu_ri("sub", RCX, 1)
+    a.jcc(CC_NE, top)
+
+## Byte `o` of row `r`'s block.
+fn rq8kz_row(r int, o int) Mem
+    b := if r < 4 then R10 else RAX
+    match r % 4
+        0 => at(b, o)
+        1 => at_index(b, F12, 1, o)
+        2 => at_index(b, F12, 2, o)
+        _ => at_index(b, F15, 1, o)
+
+## One block of eight rows: `d`, the unsigned weights, the sums in zmm16 up and the fold into zmm24 up.
+fn rq8kz_block(mut a Asm, kind int)
+    sbb := rq8k_block(kind)
+    # The weights two tiles on: the rows lie too far apart for the hardware's prefetch.
+    if kind != 1
+        a.vmovdqu_rm(1, 5, at(RBX, Z8_SH))
+        a.vbroadcasti128_rm(4, at(RBX, Z8_TAB))
+    a.vpxor(0, 1, 1, 1)
+    for r in 0..8
+        a.prefetch(rq8kz_row(r, 1088), 1)
+        a.q8r_pinsrw(1, rq8kz_row(r, 0), r)
+        if kind != 1
+            a.vbroadcasti128_rm(0, rq8kz_row(r, sbb - 16))
+            a.vpsrlvd256(0, 0, 5)
+            a.vint_rr(1, 1, 219, 0, 0, 3)
+            if kind != 0
+                a.vint_rr(1, 2, 0, 0, 4, 0)
+        else
+            a.vpxor_m(1, 0, 3, rq8kz_row(r, 2))
+        a.vmovdqu_mr(1, at(RBX, Z8_W + 32 * r), 0)
+    rq8k_scales(mut a, 1, kind, Z8_C)
+    a.vmovdqu_mr(1, at(RBX, Z8_D), 1)
+    a.zload(0, at(R9, 0))
+    for r in 0..8
+        a.zmov(16 + r, 0)
+    for m in 0..8
+        a.zload(1, at(RSI, 64 * m))
+        for r in 0..8
+            a.zbcastd_m(2, at(RBX, Z8_W + 32 * r + 4 * m))
+            a.zpdpbusd(16 + r, 2, 1)
+    a.zload(4, at(RDX, 0))
+    a.zload(5, at_index(RDX, RDI, 1, 0))
+    for r in 0..8
+        a.zcvtdq2ps(16 + r, 16 + r)
+        a.zfmadd213ps(16 + r, 4, 5)
+        a.zfmadd231ps_b(24 + r, 16 + r, at(RBX, Z8_D + 4 * r))

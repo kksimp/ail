@@ -42,6 +42,15 @@ pub fn hoist_loads(f Func) Func
 ## The address of a struct or tuple taken as a number is such a name too, whoever holds the object: `l.w[i]` with `l` a
 ## parameter reads the list through it (kksimp/ail#2733).
 fn licm_copies(mut g Func, defs List[Def], lp LoopInfo) bool
+    # Most loops hold nothing to lift: look before the tables of the whole function are made.
+    mut some := false
+    for b in lp.blocks
+        for i in g.blocks[b].insts
+            if i.dst >= 0
+                and (i.op == "add" and i.site < 0 or i.op == "copy" and i.argc() == 1 and licm_name_only(g.vals[i.dst]))
+                some = true
+    if not some
+        return false
     # A value defined more than once (a variable a later pass made) stays where it is.
     mut ndef := [0 for _ in 0..g.vals.len()]
     for blk in g.blocks

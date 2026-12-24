@@ -226,7 +226,7 @@ fn main() !
             mb := if args.len() > 5 then args[5] else "0"
             std := if args.len() > 6 then args[6] else ""
             mut m := lower_given(args[1], args[2], ms, mb, std)?
-            finish_lowering(mut m)
+            finish_lowering(mut m, false)
             target := if args.len() > 3 then args[3] else "x86_64-linux"
             print(executable_hex(mut m, args[1], target))
         "build-many" =>
@@ -564,7 +564,7 @@ fn compile_to(file str, out_arg str, target_arg str, ms str, mb str, attach bool
     fs.make_dir(dir) else err
         io.eprint("error[native.build.5]: can't make {dir}")
     cache_store(file, exe, target, ms, mb, attach, gc)
-    cache_trim(dir)
+    cache_trim(dir, path.base(exe))
     if not cached_copy(exe, out, target)
         io.eprint("error[native.build.5]: can't write {out}")
         io.exit(2)
@@ -599,7 +599,7 @@ fn compile_fresh(file str, out str, target str, ms str, mb str, attach bool, gc 
     # A program lowered for a start-up image (ADR 1191) is first run to write it.
     mode := if image_on(target) then mir.IMAGE_ON else ""
     mut m := lower_fresh(file, ms, mb, attach, gc, mode)
-    finish_lowering(mut m)
+    finish_lowering(mut m, false)
     if not m.notes.contains(IMAGE_NOTE)
         # No constant for an image: `m` is the program as it always was.
         finish_build(mut m, file, out, target)
@@ -935,12 +935,16 @@ fn lower_file_with(path_arg str, rt ast.Program?, std str, over str) !mir.Module
 ## `mir.IMAGE_ON`, or empty.
 fn lower_file_mode(path_arg str, rt ast.Program?, std str, over str, mode str) !mir.Module
     mut m := lower_file_sources(path_arg, rt, std, over, mode)?
-    finish_lowering(mut m)
+    finish_lowering(mut m, true)
     m
 
 ## The module passes on a lowered program, then the notes it leaves for the reader.
-fn finish_lowering(mut m mir.Module)
-    errs := mir.optimize(mut m)
+## `whole` runs the late passes on every function now, for a caller that reads the module; a build leaves them to
+## the code generator, which holds one function at a time in its longest form (mir/late.ail).
+fn finish_lowering(mut m mir.Module, whole bool)
+    # A report of the whole program (`AIL_ESCAPE_REPORT`) needs every pass done.
+    all := whole or (env.get("AIL_ESCAPE_REPORT") else "") != ""
+    errs := if all then mir.optimize(mut m) else mir.optimize_early(mut m)
     if errs.len() > 0
         for p in errs
             io.eprint("{m.path}:{p.pos.line}:{p.pos.col}: error[{p.rule}]: {p.message}")
@@ -1257,7 +1261,8 @@ fn run_generators(
     exe := executable_bytes(mut m, "derive", host_target())
     tmp := env.get("TMPDIR") else "/tmp"
     ext := exe_ext(host_target())
-    file := "{tmp}/ail-derive-{time.now_ms()}{ext}"
+    # A name nobody can have put there first: the file is written, then run.
+    file := "{tmp}/ail-derive-{time.now_ms()}-{crypto.random_bytes(8).hex()}{ext}"
     fs.write_bytes(file, exe) else err
         io.eprint("error[native.build.3]: can't write {file}: {err}")
         io.exit(2)
@@ -1604,9 +1609,11 @@ fn cache_touch(exe str) bool
         return false
     true
 
-## Keep the newest `CACHE_KEEP` executables of `dir` (newest by modification time; ADR 1059 replaced `ls -t`).
-fn cache_trim(dir str)
+## Keep the newest `CACHE_KEEP` executables of `dir` (newest by modification time; ADR 1059 replaced `ls -t`), and
+## always `kept`, the one just stored: a clock that stepped back dates it before all the others (#3197).
+fn cache_trim(dir str, kept str)
     names := fs.list_dir(dir) else return
+    now := time.now_ms()
     # "AGE NAME" lines, where AGE counts down from 10^14 so that byte order is newest first.
     mut keyed := List[str]()
     for name in names
@@ -1614,12 +1621,14 @@ fn cache_trim(dir str)
         if not (name.len() == 64 or (name.len() == 68 and name.ends_with(".exe")))
             continue
         meta := fs.metadata(path.join(dir, name)) else continue
-        keyed.push("{100000000000000 - meta.modified_ms} {name}")
+        # A time that hasn't come yet counts as now.
+        keyed.push("{100000000000000 - meta.modified_ms.min(now)} {name}")
     mut n := 0
     for line in keyed.sorted()
         n += 1
-        if n > CACHE_KEEP
-            fs.remove(path.join(dir, line.split(" ")[1])) else continue
+        name := line.split(" ")[1]
+        if n > CACHE_KEEP and name != kept
+            fs.remove(path.join(dir, name)) else continue
 
 ## The cached executable of `file` for the host, built first when missing.
 fn cli_prepare(file str) str
@@ -1648,7 +1657,7 @@ fn cli_prepare_with(file str, ms str, mb str, attach bool) str
     fs.make_dir(dir) else err
         io.eprint("error[native.build.5]: can't make {dir}")
     cache_store(file, exe, target, ms, mb, attach, "")
-    cache_trim(dir)
+    cache_trim(dir, path.base(exe))
     exe
 
 fn cli_prepare_cmd(rest List[str])

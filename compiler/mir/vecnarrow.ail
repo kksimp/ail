@@ -45,7 +45,7 @@ pub fn vnarrow_chain(g Func, defs List[Def], lp LoopInfo, start int) VChain?
             return VChain(body: Block(params: [], insts: insts, term: t), tested: tested)
         if t.kind != "branch" or not lp.member[t.targets[0]] or lp.member[t.targets[1]]
             return none
-        if t.args[0].len() > 0 or not vnarrow_trap(g.blocks[t.targets[1]])
+        if t.args[0].len() > 0 or not only_traps(g.blocks[t.targets[1]])
             return none
         x := vnarrow_test(g, defs, blk, t.cond) else return none
         tested.push(x)
@@ -78,18 +78,17 @@ fn vnarrow_test(g Func, defs List[Def], blk Block, cond int) int?
         return i.arg(0)
     none
 
-## Whether `blk` only traps: a range test's failure.
-fn vnarrow_trap(blk Block) bool
-    if blk.term.kind != "unreachable"
-        return false
-    for i in blk.insts
-        if i.op == "trap"
-            return true
-    false
-
 ## Whether the constant `n` is in `i32` range.
 pub fn vnarrow_fits(n int) bool
     n >= -2147483648 and n <= 2147483647
+
+## A number no 32-bit lane holds: what stands for "not a constant".
+pub VNARROW_NONE := 4294967296
+
+## The constant `v` from before the loop that `vmap_loop` accepted as an operand. The copy of a pooled loop that
+## stays on one thread shares its `1` with the code that starts the pool, so it is defined outside the loop.
+pub fn vnarrow_const(g Func, v int) int
+    const_of(g, defs_of(g), v) else 0
 
 ## `n` (in `i32` range) in both 32-bit halves of an `int`: a 32-bit lane constant for `vsplat`.
 pub fn vnarrow_pair(n int) int

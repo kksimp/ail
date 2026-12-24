@@ -70,7 +70,8 @@ fn rows_q6sb_one(ys List[float], wp int, xt str, sx List[float], nb int, r0 int,
     rows := r1 - r0
     rb := 210 * nb
     yq := list_addr(ys)
-    blk := alloc_raw(72, KIND_ATOMIC)
+    # Scanned: only it holds the scratch below (mem.gc.2).
+    blk := obj_new(72, 4)
     store64(blk, wp + r0 * rb)
     store64(blk + 64, if pf_nta() then 1 else 0)
     store64(blk + 8, str_addr(xt) + 16)
@@ -84,7 +85,7 @@ fn rows_q6sb_one(ys List[float], wp int, xt str, sx List[float], nb int, r0 int,
     if rows >= 4
         and ((x64 and (dp_ok() or rows4_a2())) or ((t == 1 or t == 2) and rows4_on() and dp_ok()))
         quads := rows / 4
-        store64(blk + 56, alloc_raw(256 * nb + 64, KIND_ATOMIC))
+        store_wb_put(blk + 56, alloc_raw(256 * nb + 64, KIND_ATOMIC))
         store64(blk + 16, quads)
         if not x64
             vec_rows4q6d(blk)
@@ -117,17 +118,22 @@ RQ6S_ROWS := 32
 ## made by the caller). `sx` (a list's data, `k` a super-block) is padded to `tw` when `k` is less.
 fn rows_q6sb_lanes(ys List[float], wp int, xt str, sx int, nb int, k int, tw int, r0 int, r1 int)
     direct := k == tw
-    need := 64 + 8 * tw * nb + 8 * tw * RQ6S_ROWS
+    zmm := tw == 16 and r1 - r0 >= 8 and zmm_on()
+    need := 128 + 8 * tw * nb + 8 * tw * RQ6S_ROWS + (if zmm then kz_scr(RQ6KZ_SCR) else 0)
     mut base := rows_scratch(need)
     if base == 0
         base = alloc_raw(need, KIND_ATOMIC)
     blk := base
-    pp := base + 64
+    pp := base + 128
     sc := pp + 8 * tw * nb
     store64(blk + 8, nb)
     store64(blk + 24, str_addr(xt) + 16)
     store64(blk + 32, sx)
     store64(blk + 56, tw)
+    # The 512-bit kernel's words: one run, its sums' stride, its scratch.
+    store64(blk + 64, 1)
+    store64(blk + 72, 8 * tw)
+    store64(blk + 80, (sc + 8 * tw * RQ6S_ROWS + 63) / 64 * 64)
     if not direct
         rows_pad(sx, pp, nb, k, tw)
         store64(blk + 32, pp)
@@ -135,7 +141,10 @@ fn rows_q6sb_lanes(ys List[float], wp int, xt str, sx int, nb int, k int, tw int
     yq := list_addr(ys)
     mut a := r0
     while a < r1
-        b := r1.min(a + RQ6S_ROWS)
+        mut b := r1.min(a + RQ6S_ROWS)
+        eights := kz_rows(b - a, zmm)
+        if eights > 0
+            b = a + eights
         yo := load64(yq + 16) + 8 * load64(yq)
         o := if direct then yo else sc
         for i in 0..(b - a) * tw
@@ -145,6 +154,8 @@ fn rows_q6sb_lanes(ys List[float], wp int, xt str, sx int, nb int, k int, tw int
         store64(blk + 48, o)
         if not x64
             vec_rq6s(blk)
+        elif eights > 0
+            rq6kz_call(blk)
         elif dp_z()
             vec_rq6s_dz(blk)
         elif dp_ok()
@@ -162,18 +173,26 @@ fn rows_q6sb_lanes(ys List[float], wp int, xt str, sx int, nb int, k int, tw int
 ## `tw` lanes), 32 `sx` (`tw` doubles a super-block, token `j` of super-block `h` at `8 * (h * tw + j)`), 48 the sums out
 ## (`tw` doubles a row, added to), 56 `tw` (4, 8 or 16). Every one of the `tw` lanes is folded.
 fn vec_rq6s(blk int)
-    w := load64(blk)
-    nb := load64(blk + 8)
-    rows := load64(blk + 16)
-    x := load64(blk + 24)
-    sx := load64(blk + 32)
-    out := load64(blk + 48)
     tw := load64(blk + 56)
+    rows_q6s_run(
+        load64(blk),
+        load64(blk + 8),
+        load64(blk + 16),
+        load64(blk + 24),
+        load64(blk + 32),
+        load64(blk + 48),
+        tw,
+        8 * tw,
+    )
+
+## The definition of `vec_rq6s` and of a run of `vec_rq6sz`: `rows` rows of `nb` super-blocks from `w` against the `tw` lanes
+## at `x`, `sx` and the sums (added to) doubles `stride` bytes apart a super-block and a row.
+fn rows_q6s_run(w int, nb int, rows int, x int, sx int, out int, tw int, stride int)
     v := alloc_raw(128, KIND_ATOMIC)
     for b in 0..nb
         for r in 0..rows
             bp := w + 210 * nb * r + 210 * b
-            o := out + 8 * tw * r
+            o := out + stride * r
             for j in 0..tw
                 bk_block(3, bp, x, tw, j, 256 * b, v, 1)
                 mut isum := 0
@@ -182,7 +201,7 @@ fn vec_rq6s(blk int)
                 storef(
                     o + 8 * j,
                     loadf(o + 8 * j)
-                        + rows_f16(bp + 208) * loadf(sx + 8 * (b * tw + j)) * isum.to_float(),
+                        + rows_f16(bp + 208) * loadf(sx + stride * b + 8 * j) * isum.to_float(),
                 )
 
 ## `vec_rq6s` with AVX512-VNNI (x86-64; the kernel is `vec_rq6s`'s with EVEX encodings).

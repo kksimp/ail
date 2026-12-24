@@ -8,6 +8,10 @@ use fix
 ## whether the value is used (expr.if.4).
 @allow("expr.match.3") fn Checker.expr(mut self, e ast.Expr, expect Ty?, need bool) Ty
     t := self.expr_of(e, expect, need)
+    if is_fn_type(t) and not fn_values.contains(pos_key(expr_pos(e)))
+        match e
+            Name | Member | Index | Call | Method => fn_mentions.add(pos_key(expr_pos(e)))
+            _ => 0
     if record
         text := ty_name(t)
         match e
@@ -16,6 +20,11 @@ use fix
             _ => 0
         fact_exprs.push((expr_pos(e), text))
     t
+
+@allow("expr.match.3") fn is_fn_type(t Ty) bool
+    match t
+        FnTy => true
+        _ => false
 
 @allow("expr.match.3") fn Checker.expr_of(mut self, e ast.Expr, expect Ty?, need bool) Ty
     match e
@@ -247,7 +256,7 @@ fn Checker.name(mut self, n str, at ast.Pos, expect Ty?) Ty
             )
             return Ty.Unknown
         return self.enum_value(e, none, expect, at, n)
-    if self.variant_owners(n).len() > 0
+    if self.variant_owners(n, at).len() > 0
         return Ty.Unknown
     if is_const_param(n)
         return Ty.Int
@@ -501,8 +510,8 @@ fn Checker.variant_index(self, e int, n str) int?
     none
 
 ## Resolve `n` as a bare variant (type.enum.3); reports when it needs
-## qualifying. `none` if it isn't one.
-fn Checker.bare_variant(mut self, n str, at ast.Pos, expect Ty?) VariantRef?
+## qualifying. `none` if it isn't one. `nargs`: how many arguments it is called with.
+fn Checker.bare_variant(mut self, n str, at ast.Pos, expect Ty?, nargs int = 0) VariantRef?
     mut found := List[VariantRef]()
     for e in self.expected_enums(expect)
         if v := self.variant_index(e, n)
@@ -514,7 +523,7 @@ fn Checker.bare_variant(mut self, n str, at ast.Pos, expect Ty?) VariantRef?
     if found.len() > 1
         owners = ["{prog.enums[f.enum_index].name}.{n}" for f in found]
     else
-        owners = self.variant_owners(n)
+        owners = self.variant_owners(n, at)
     # Inside the enum's own module it is named without the module (#3008).
     own := module_at(prog, at)
     if own != ""
@@ -525,17 +534,41 @@ fn Checker.bare_variant(mut self, n str, at ast.Pos, expect Ty?) VariantRef?
     if owners.len() > 0
         text := if found.len() > 1 then "`{n}` is a variant of more than one possible enum here" else "the type isn't known here, so the variant `{n}` needs its enum name"
         err_help("type.enum.3", at, text, "write {list_names(owners).replace(" and ", " or ")}")
-        if owners.len() == 1
-            # fix.auto.1: one enum has the variant, so its name is the one qualification.
+        if owners.len() == 1 and (nargs == 0 or self.has_data(n))
+            # fix.auto.1: one enum has the variant, so its name is the one qualification. A call with arguments of a
+            # variant without data means something else, such as a struct not written yet (#3008).
             sure_fix_last("write `{owners[0]}`", [fix.replace(at, n, owners[0])])
     none
 
-fn Checker.variant_owners(self, n str) List[str]
+## Whether an enum has a variant `n` with data.
+fn Checker.has_data(self, n str) bool
+    for e in prog.enums
+        for v in e.variants
+            if v.name == n and v.fields.len() > 0
+                return true
+    false
+
+## Whether the file at `at` could mean `owner`, a variant as `mod.Enum.Variant`: not when `mod` is a standard
+## module and the file has no `use` of it.
+fn Checker.names_enum_of(self, owner str, at ast.Pos) bool
+    parts := owner.split(".")
+    if parts.len() != 3 or not STD_MODULES.contains(parts[0]) or self.types.contains(parts[0])
+        return true
+    here := file_at(prog, at)
+    for u in prog.uses
+        if [p.name for p in u.path] == ["std", parts[0]] and file_at(prog, u.pos) == here
+            return true
+    false
+
+## The variants `n` could mean at `at`, each with its enum's name. A name that only an enum of a standard module the
+## file doesn't import has is an unknown name (#3008).
+fn Checker.variant_owners(self, n str, at ast.Pos) List[str]
     mut out := List[str]()
     for e in prog.enums
         for v in e.variants
             if v.name == n
-                out.push("{e.name}.{n}")
+                if self.names_enum_of("{e.name}.{n}", at)
+                    out.push("{e.name}.{n}")
                 break
     out
 

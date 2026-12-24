@@ -1,0 +1,27 @@
+# A host name too long for a ClientHello is refused before one is built
+# (std.tls.3): `start_tls` takes any string, and a name of 100,000 bytes must
+# not be written past the message's buffer.
+use std.net
+
+## Takes one connection and reads until it ends.
+fn drain(l net.Listener)
+    c := l.accept() else err
+        return
+    while true
+        got := c.read_bytes(65536) else err
+            break
+        if got.len() == 0
+            break
+    c.close()
+
+fn main() !
+    l := net.listen("127.0.0.1:0")?
+    for n in [256, 100000]
+        t := spawn drain(l)
+        c := net.connect("127.0.0.1", l.addr().split(":")[1].to_int() else 0)?
+        c.set_timeout(5000)
+        c.start_tls("a".repeat(n)) else err
+            print("{n}: {err.kind} {err.message}")
+        c.close()
+        t.wait()?
+    l.close()

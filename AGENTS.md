@@ -186,6 +186,7 @@ tools/
   check-doc-links.py      checks that relative links in the Markdown docs resolve
   check-grammar.py        checks docs/spec/grammar.ebnf accepts every .ail file that compiles (ADR 1108)
   guide/                  gen-grammar.py: copies grammar.ebnf into compiler/guide, the stable library a model runner links to ask what may follow (ADR 1472)
+  check-msl.py            type-checks the Metal source of std.gfx3d with clang, for machines with no Metal compiler
   check-doc-snippets.py   runs `ail check` on every `ail` and `ail fragment` block in the docs, outside `docs/spec/`
   card-spec-audit.py      audits the std functions against the spec (ADR 0698)
   card-wording-audit.py   checks the language card's calls against the spec (ADR 0698)
@@ -202,6 +203,7 @@ tools/
   fuzz/                   fuzz and differential harness (ADRs 0269-0271)
   native-net/             the native HTTP client against the interpreter, over a scripted local server (ADR 0830)
   native-brotli/          run.sh: `compress.unbrotli` against the reference Brotli encoder and decoder, 4,600 streams (ADR 1241)
+  native-vexit/           run.sh: the compare sequences of the search-loop vector passes against a scalar count, x86-64 and ARM64, elements ending at a page end; bench.sh: their wall time on this host, on against off (ADR 1716)
   native-tls/             the native TLS primitives against the Rust client's test vectors (ADR 0836)
   native-matrix/          matrix.py: every built-in method x element type that `ail check` accepts, built natively; writes tests/native_matrix/ (ADR 1109)
   native/                 writes compiler/rt/native/unicode.ail, the native runtime's Unicode tables (ADR 0567); gen_brotli.py writes brotli_data.ail (ADR 1241)

@@ -1,0 +1,54 @@
+## The contact shade (std.gfx3d.61): `Occlusion.contact` adds a second, tighter
+## ring, so the line where a thing meets the floor darkens more while the open
+## floor and the wider shade stay as they were.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+## The red of the pixel `x`, `y`.
+fn red(img image.Image, x int, y int) int
+    (img.pixel(x, y) >> 24) & 255
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    floor := r.add_mesh(gfx3d.box(12.0, 0.2, 12.0))
+    wall := r.add_mesh(gfx3d.box(12.0, 4.0, 0.2))
+    items := [
+        gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0xffffff),
+        gfx3d.Instance(mesh: wall, at: gfx3d.v3(0.0, 2.0, -1.0), color: 0xffffff),
+    ]
+    cam := gfx3d.camera(gfx3d.v3(0.0, 1.5, 4.0), gfx3d.v3(0.0, 0.0, -1.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, items, 0x204060)
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 1.0, diffuse: 0.0)
+    scene.occlusion = gfx3d.Occlusion(radius: 2.0)
+    wide := r.render(scene, 128, 128)?
+    block := scene.occlusion_block(128, 128) else
+        return render.RenderError(why: "no block")
+    print("off by default: {block[20]} {block[21]}")
+    scene.occlusion = gfx3d.Occlusion(radius: 2.0, contact: 1.0)
+    both := r.render(scene, 128, 128)?
+    tight := scene.occlusion_block(128, 128) else
+        return render.RenderError(why: "no block")
+    print("strength {tight[20]} radius {tight[21]}")
+    # The crease is the row where the wall meets the floor.
+    mut crease := 0
+    for y in 0..128
+        if red(both, 64, y) < red(both, 64, crease)
+            crease = y
+    print("crease darker {red(both, 64, crease) < red(wide, 64, crease) - 10}")
+    # Far from the crease but inside the wide ring: the wide shade alone.
+    mut same := 0
+    mut shaded := 0
+    for y in crease + 16..crease + 24
+        if both.pixel(64, y) == wide.pixel(64, y)
+            same += 1
+        if red(wide, 64, y) < 250
+            shaded += 1
+    print("beyond the tight ring the same {same == 8}, of them shaded by the wide one {shaded > 0}")
+    scene.occlusion = gfx3d.Occlusion(radius: 2.0, contact: 2.0)
+    more := r.render(scene, 128, 128)?
+    print("stronger darker {red(more, 64, crease + 2) < red(both, 64, crease + 2)}")
+    scene.occlusion = gfx3d.Occlusion(radius: 2.0, contact: -1.0)
+    under := r.render(scene, 128, 128)?
+    print("below 0 is off {under.pixel(64, crease) == wide.pixel(64, crease)}")

@@ -1007,8 +1007,11 @@ class CanvasView : Control
     }
 
     /// The ops alone, on clear pixels and one pixel to a point: what lies over a GPU window.
-    public void PaintOverlay(Graphics g)
+    double overlayScale = 1;
+
+    public void PaintOverlay(Graphics g, double scale)
     {
+        overlayScale = scale;
         originX = 0; originY = 0;
         PaintOps(g, false, true);
     }
@@ -1018,7 +1021,7 @@ class CanvasView : Control
         if (overlay) g.Clear(Color.Transparent);
         else if (originX == 0 && originY == 0) g.Clear(BackColor);
         else using (var bg = new SolidBrush(BackColor)) { g.ResetTransform(); g.FillRectangle(bg, originX, originY, ClientSize.Width, ClientSize.Height); }
-        double s = overlay ? 1.0 : Dpi.Scale;
+        double s = overlay ? overlayScale : Dpi.Scale;
         // Rectangles stay pixel-exact, slanted lines are anti-aliased; text per TextMode (std.app.34).
         TextMode.Apply(g);
         // ClearType needs the colour under the text, which an overlay does not have.
@@ -1450,7 +1453,7 @@ class CanvasView : Control
 /// program made; `count` buffers of `stride` by `h` bytes follow `offset` unused bytes.
 class Mapped
 {
-    public IntPtr Base;
+    public IntPtr Base, View;
     public int W, H, Stride, Count, Current;
     public Stopwatch Since = Stopwatch.StartNew();
     public List<object> Texts = new List<object>();
@@ -1462,7 +1465,8 @@ class Mapped
 /// that grows each time they change. The child is disabled, so the mouse reaches the canvas.
 class GpuWindow : Control
 {
-    IntPtr pixels;
+    IntPtr pixels, view_;
+    double scale = 1; // frame pixels for each point of the canvas (std.gfx3d.36)
     int w, h, stride, buf;
     uint gen;
     public bool Stale;
@@ -1473,6 +1477,7 @@ class GpuWindow : Control
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern IntPtr MapViewOfFile(IntPtr map, uint access, uint hi, uint lo, UIntPtr bytes);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll")] static extern bool UnmapViewOfFile(IntPtr view);
     [DllImport("kernel32.dll")] static extern void RtlMoveMemory(IntPtr to, IntPtr from, UIntPtr bytes);
     [DllImport("dwmapi.dll")] static extern int DwmFlush();
 
@@ -1507,7 +1512,8 @@ class GpuWindow : Control
             }
         }
         if (view == IntPtr.Zero) { Reply(id, 0, "nowindow"); return; }
-        var g = new GpuWindow { pixels = (IntPtr)(view.ToInt64() + offset), w = w, h = h, stride = stride };
+        double sc = Json.Num(Json.Get(obj, "scale"));
+        var g = new GpuWindow { pixels = (IntPtr)(view.ToInt64() + offset), view_ = view, scale = sc > 0 ? sc : 1, w = w, h = h, stride = stride };
         v.Gpu = g;
         v.Controls.Add(g);
         IntPtr hwnd = g.Handle; // makes the window
@@ -1519,7 +1525,7 @@ class GpuWindow : Control
     {
         using (var img = new Bitmap(w, h, PixelFormat.Format32bppPArgb))
         {
-            using (var gr = Graphics.FromImage(img)) v.PaintOverlay(gr);
+            using (var gr = Graphics.FromImage(img)) v.PaintOverlay(gr, scale);
             BitmapData d = img.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
             buf = 1 - buf;
             long to = pixels.ToInt64() + (long)buf * stride * h;
@@ -1529,6 +1535,44 @@ class GpuWindow : Control
         }
         gen++;
         Stale = false;
+    }
+
+    /// std.gfx3d.10: a program that goes over to copied frames sends a `surface` line, which takes the window away.
+    public static void Remove(CanvasView v)
+    {
+        if (v == null || v.Gpu == null) return;
+        v.Controls.Remove(v.Gpu);
+        v.Gpu.Dispose();
+        if (v.Gpu.view_ != IntPtr.Zero) UnmapViewOfFile(v.Gpu.view_);
+        v.Gpu = null;
+        v.Invalidate();
+    }
+
+    /// The stamp of the ops a `gpuask` waits for, -1 for none (std.gfx3d.54).
+    public int Want = -1;
+
+    /// `{"t":"gpuask","id":I,"stamp":N}` (std.gfx3d.54): once the canvas has the ops stamped N, which may
+    /// come after this line, draw them into the overlay and say which buffer holds them, so that the
+    /// program blends them over the frame they belong to.
+    public static void Asked(CanvasView v, string id, int stamp)
+    {
+        if (v == null || v.Gpu == null) return;
+        v.Gpu.Want = stamp;
+        Due(v, id);
+    }
+
+    /// Answers a waiting `gpuask` when the canvas's ops end with its stamp: a clear shade of no size.
+    public static void Due(CanvasView v, string id)
+    {
+        if (v == null || v.Gpu == null || v.Gpu.Want < 0) return;
+        GpuWindow g = v.Gpu;
+        int have = -1;
+        foreach (Op op in v.Ops) { var s = op as ShadeOp; if (s != null && s.W == 0 && s.H == 0) have = s.Color; }
+        if (have != g.Want) return;
+        g.Want = -1;
+        if (g.Stale) g.Overlay(v);
+        uint gen = g.gen; // a local: CS1690 on a field of a Control
+        Reply(id, 0, "o " + gen.ToString(CultureInfo.InvariantCulture) + " " + g.buf);
     }
 
     /// `{"t":"gpupresented"}`: bring the overlay up to date, wait for the compositor and ask for the next frame.
@@ -1577,9 +1621,23 @@ static class Surfaces
         IntPtr view = MapViewOfFile(map, 4, 0, 0, (UIntPtr)(ulong)bytes);
         CloseHandle(map); // the view keeps the section alive
         if (view == IntPtr.Zero) return false;
-        lock (maps) maps[id] = new Mapped { Base = (IntPtr)(view.ToInt64() + offset), W = w, H = h, Stride = stride, Count = count };
+        lock (maps) maps[id] = new Mapped { Base = (IntPtr)(view.ToInt64() + offset), View = view, W = w, H = h, Stride = stride, Count = count };
         return true;
     }
+
+    /// Drops the mapping of canvas `id`. Runs on the form's thread, so no draw is reading it.
+    public static void Remove(string id)
+    {
+        lock (maps)
+        {
+            Mapped m;
+            if (!maps.TryGetValue(id, out m)) return;
+            maps.Remove(id);
+            UnmapViewOfFile(m.View);
+        }
+    }
+
+    [DllImport("kernel32.dll")] static extern bool UnmapViewOfFile(IntPtr view);
 
     /// `{"t":"present","id":I,"buf":K}`: show buffer K at the next draw.
     public static void Present(string id, int buf)
@@ -2503,11 +2561,13 @@ class HostForm : Form
 
     /// std.gfx.6: the canvas of a shared surface takes the keyboard, and the window is sized so the
     /// canvas is exactly the surface, one point per pixel.
-    public void FitSurface(string id, int w, int h)
+    /// A 3D view asks with `fit`/`focus` false that the window keep its size and the keyboard stay (std.gfx3d.35, .36).
+    public void FitSurface(string id, int w, int h, bool fit, bool focus)
     {
         CanvasView v = CanvasById(id);
         if (v == null) return;
-        v.Focus();
+        if (focus) v.Focus();
+        if (!fit) { v.Invalidate(); return; }
         int dx = Dpi.Px(w) - v.Width, dy = Dpi.Px(h) - v.Height;
         // A canvas that is the whole view (a std.gfx program) has a fixed size, so the window is
         // measured by the panel holding it. AIL_APP_SIZE wins.
@@ -2561,7 +2621,7 @@ class HostForm : Form
             case "Canvas":
                 var cv = (CanvasView)leaves[idx++];
                 cv.Ops = n.Ops;
-                if (cv.Gpu != null) cv.Gpu.Stale = true;
+                if (cv.Gpu != null) { cv.Gpu.Stale = true; GpuWindow.Due(cv, n.Id); }
                 cv.Invalidate();
                 cv.RecheckPointer();
                 cv.PlaceIme();
@@ -2799,7 +2859,8 @@ static class Program
                 {
                     string sid = Json.Text(Json.Get(obj, "id"));
                     int sw = (int)Json.Num(Json.Get(obj, "w")), sh = (int)Json.Num(Json.Get(obj, "h"));
-                    if (Surfaces.Attach(obj)) form.BeginInvoke((Action)delegate { form.FitSurface(sid, sw, sh); });
+                    bool sfit = !false.Equals(Json.Get(obj, "fit")), sfocus = !false.Equals(Json.Get(obj, "focus"));
+                    if (Surfaces.Attach(obj)) form.BeginInvoke((Action)delegate { GpuWindow.Remove(form.CanvasFor(sid)); form.FitSurface(sid, sw, sh, sfit, sfocus); });
                     else Console.Error.WriteLine("AIL App Host: cannot map the surface");
                     continue;
                 }
@@ -2808,7 +2869,28 @@ static class Program
                     object win = obj;
                     string gid = Json.Text(Json.Get(obj, "id"));
                     int gw = (int)Json.Num(Json.Get(obj, "w")), gh = (int)Json.Num(Json.Get(obj, "h"));
-                    form.BeginInvoke((Action)delegate { form.FitSurface(gid, gw, gh); GpuWindow.Attach(form.CanvasFor(gid), win); });
+                    bool gfit = !false.Equals(Json.Get(obj, "fit")), gfocus = !false.Equals(Json.Get(obj, "focus"));
+                    form.BeginInvoke((Action)delegate { form.FitSurface(gid, gw, gh, gfit, gfocus); GpuWindow.Attach(form.CanvasFor(gid), win); });
+                    continue;
+                }
+                if (kind == "viewoff")
+                {
+                    // std.gfx3d.35, std.gfx3d.37: take away what lies under the canvas's ops, on the form's thread, where it is drawn.
+                    string oid = Json.Text(Json.Get(obj, "id"));
+                    form.BeginInvoke((Action)delegate
+                    {
+                        CanvasView c = form.CanvasFor(oid);
+                        GpuWindow.Remove(c);
+                        Surfaces.Remove(oid);
+                        if (c != null) c.Invalidate();
+                    });
+                    continue;
+                }
+                if (kind == "gpuask")
+                {
+                    string aid = Json.Text(Json.Get(obj, "id"));
+                    int stamp = (int)Json.Num(Json.Get(obj, "stamp"));
+                    form.BeginInvoke((Action)delegate { GpuWindow.Asked(form.CanvasFor(aid), aid, stamp); });
                     continue;
                 }
                 if (kind == "gpupresented")

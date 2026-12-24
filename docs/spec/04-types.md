@@ -1886,7 +1886,7 @@ fn main()
 the raw three planes of `type.bytes.51`) and the lanes of `block_i8_lanes` run in assembled kernels (several tokens): x86-64
 (with AVX-VNNI, or without it in AVX2 forms of the same kernels, kksimp/ail#2370), and ARM64 with the dot product instructions
 (`sdot`); it is `false` elsewhere, and where the environment variable `AIL_ROWS4` is `0` (for timing the two paths against each
-other). `AIL_VNNI=0` makes an x86-64 CPU with AVX-VNNI run the AVX2 forms, for tests and timing. On AMD x86-64 CPUs the one-token Q4_K and
+other). `AIL_VNNI=0` makes an x86-64 CPU with AVX-VNNI run the AVX2 forms, for tests and timing, `AIL_ZMM=0` keeps a CPU with AVX-512 on the 256-bit kernels, and `AIL_AMX=0` one with Intel AMX on the 512-bit ones. On AMD x86-64 CPUs the one-token Q4_K and
 Q6_K kernels prefetch weights non-temporally (`prefetchnta`; elsewhere `prefetcht0`); `AIL_PF_NTA=0` or `1` sets it, for timing. It says only which kernels run: every result of
 `type.bytes.32` and `type.bytes.51` has the same bits either way, and a program that ignores it gets the same floats. Where it is
 `false`, `block_i8_lanes` runs in AIL and is much slower than the same tokens as separate one-token calls (about 100 times on

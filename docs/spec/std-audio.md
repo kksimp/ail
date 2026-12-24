@@ -178,10 +178,10 @@ host (`AIL_AUDIO_HOST`, else the one built under `AIL_ROOT` by
 `tools/audio-host/windows/run.ps1`) and waits for its `ready` line;
 `play(mut d, clip)` blocks until the clip has played; `close(move d)` stops the
 host. `DeviceError` has `kind` (`enum DeviceKind`: `NoHost`, `Start`, `Version`,
-`HostExited`, `Device`, `Protocol`, ADR 1068) and `message`, which is also its
+`HostExited`, `Device`, `Protocol`, `NotAllowed` (`std.audio.15`), ADR 1068) and `message`, which is also its
 display text. The host speaks one text line per message:
 `play RATE CH BASE64`, `rec MS RATE CH`, then `done`, `data RATE CH BASE64` or
-`error TEXT`. Built: macOS (AVAudioEngine on CoreAudio), Linux (ALSA, `tools/audio-host/linux/host.c`; `AIL_ALSA_DEVICE` picks the device) and Windows (WASAPI in shared mode, with the engine's sample-rate and channel conversion, so any clip format plays). Where no host is built `open` fails with kind `NoHost`
+`error TEXT`. Built: macOS (AVAudioEngine on CoreAudio), Linux (ALSA, `tools/audio-host/linux/host.c`; `AIL_ALSA_DEVICE` picks the device) and Windows (WASAPI in shared mode, with the engine's sample-rate and channel conversion, so any clip format plays). A macOS host in AIL (`tools/audio-host/macos/ail`, Audio Queues) speaks the same lines and is not yet the default (ADR 1711). Where no host is built `open` fails with kind `NoHost`
 and a message naming this rule; it never crashes.
 
 **std.audio.10** — `record(mut d, ms, rate, channels) Clip ! DeviceError` records
@@ -235,6 +235,23 @@ d)` stops it; `input_read` after it fails with kind `Device`. The protocol adds
 `open_input RATE CH` -> `input RATE CH BT NAME`, `read` -> `dataf RATE CH
 [BASE64]` and `close_input` -> `ok`. On the silent device (`open_null`) the
 input is silence, as many frames as real time has passed. *(ADR 1620)*
+`input_open` and `record` fail with kind `NotAllowed` when the system doesn't let
+the app use a microphone, and with kind `Device` when there is none; `message` says
+which setting changes it. On macOS the first of them makes the system ask the person,
+and returns when they have answered, or after 30 seconds with `NotAllowed`; a later call looks again. The answer
+belongs to the app the program was started from: its bundle, which has to say why it
+records (`microphone`, `mod.pkg.14`), or the terminal. On Windows the setting is the one
+for desktop apps; Linux has none. The host's reply is `error input not allowed: TEXT`.
+Every call returns. `input_open(mut d, rate, channels, wait_ms)` and `record(mut d, ms, rate,
+channels, wait_ms)` give the host `wait_ms` milliseconds to answer (50000 when left out; `record`
+adds `ms`), and the other calls 30 seconds (`play` adds the clip's length). A host that says
+nothing for that long is stopped, so that a late answer isn't taken for the next one's: the error
+has kind `HostExited`, as every later call on that host has, and `open` starts another. The
+macOS hosts record in a process of their own, because a call into the system can wait without
+end there: they answer `error` when the input hasn't started 10 seconds after it was allowed,
+stop that process, and then take the next `open_input` as usual, with the output still playing.
+A MacBook's own microphone is off while its lid is closed: opening it then fails at once with
+kind `Device`, and `message` says so and names another connected input; none is chosen for the program.
 
 **std.audio.41** — `StreamStatus` also has `delay`, the frames at the stream's rate
 between the output taking a frame and it being heard: a few milliseconds for
