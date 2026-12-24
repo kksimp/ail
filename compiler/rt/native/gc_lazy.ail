@@ -35,6 +35,12 @@ fn gc_lazy_start(top_i int) bool
     # allocation lock, so every other thread that allocates waits for it (#2727).
     if load64(global(MULTI)) != 0
         return false
+    # With mark helpers the collection sweeps at once too, on all of them: the
+    # allocator alone pays a lazy sweep of a mostly live heap within the frame
+    # or two after the pause, which made that frame longer than the sweep
+    # the helpers do in the pause (ADR 1762).
+    if gch_on()
+        return false
     # Block 0 counts the live and unscanned bytes of the whole sweep.
     r := gc_sweep_block(0)
     store64(r + 8 * 112, 0)

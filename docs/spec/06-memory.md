@@ -191,8 +191,8 @@ growing list leaves no dead copy behind. When the process has
 worker threads, each thread allocates from a cache of its own and takes the
 shared lock only to refill it. When the heap spans 32 MB or more, the threads
 parked for the collection help mark; a process with one thread starts up to
-three threads for that once a collection has paused it 2 ms. Neither changes what a program observes.
-*(ADR 0564, ADR 0943, ADR 0944, ADR 1187, ADR 1226, ADR 1311, ADR 1334, ADR 1464, ADR 1686, ADR 1697, ADR 1761)*
+three threads for that once a collection has paused it 2 ms, and they sweep with it. Neither changes what a program observes.
+*(ADR 0564, ADR 0943, ADR 0944, ADR 1187, ADR 1226, ADR 1311, ADR 1334, ADR 1464, ADR 1686, ADR 1697, ADR 1761, ADR 1762)*
 
 ```ail rules=mem.gc.2,mem.gc.3,mem.gc.4,mem.gc.5
 fn main()
@@ -320,7 +320,10 @@ a `Map[str, int]` with `collections` (since the start), `pause_us` (all pauses),
 `max_pause_us` (the longest), `hinted` (collections a hint started) and `live_bytes`
 (after the last collection). Neither needs a capability. The time of a collection stays
 unspecified (`mem.nospec.1`); a hint changes when, not whether, memory is reclaimed.
-*(ADR 1397)*
+The pauses are not the whole cost of a collection: a sweep left to the allocator is paid
+after the pause. A program that draws frames should time its frames and judge by the
+longest, not by `max_pause_us`.
+*(ADR 1397, ADR 1762)*
 
 ```ail rules=mem.gc.8
 use std.gc
