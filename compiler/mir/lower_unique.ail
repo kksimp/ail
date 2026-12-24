@@ -31,6 +31,12 @@ struct UniqState
     quiet bool
     ## Names about to be bound to a part of something that keeps it: the value in `for k, v in m`.
     lent Set[str]
+    ## The arms' patterns that take a value apart, and which of them bound the name `FUNCTION|KEY`
+    ## (lower_uniqpart.ail).
+    splits List[UniqSplit]
+    parts Map[str, int]
+    ## A `mut` argument is being stored back into its field or element: the callee released what it replaced.
+    back bool
 
 fn new_uniq() UniqState
     UniqState(
@@ -43,6 +49,9 @@ fn new_uniq() UniqState
         depths: [],
         quiet: false,
         lent: Set[str](),
+        splits: [],
+        parts: {},
+        back: false,
     )
 
 ## A unique struct is declared like any struct, plus its `Drop` impl.
@@ -149,6 +158,7 @@ fn Lower.uniq_take(mut self, e ast.Expr)
     match e
         Name(n, _) =>
             key := lookup(n) else return
+            self.part_taken(key)
             fk := uniq.flags.get("{fname}|{key}") else return
             write_var(fk, cur, konst(0, Ty.Bool))
             unwind_disarm(key)
@@ -166,17 +176,17 @@ fn Lower.uniq_recv(mut self, key str, recv ast.Expr?)
 
 ## `xs[i] = v` releases the element it replaces (own.uniq.8).
 fn Lower.uniq_drop_elem(mut self, l int, i int, elem Ty, pos ast.Pos)
-    if self.is_uniq(elem)
+    if self.is_uniq(elem) and not uniq.back
         drop_call(checked("get", [l, i], bounds_site(pos), elem), elem)
 
 ## `x.f = v` releases the value the field held (own.uniq.7).
 fn Lower.uniq_drop_field(mut self, obj int, k int, t Ty)
-    if self.is_uniq(t)
+    if self.is_uniq(t) and not uniq.back
         drop_call(load(obj, k, t), t)
 
 ## `m[k] = v` releases the value it replaces (own.uniq.8).
 fn Lower.uniq_drop_entry(mut self, m int, k int, vt Ty)
-    if not self.is_uniq(vt)
+    if not self.is_uniq(vt) or uniq.back
         return
     e := call("rt.map_find", [m, k], Ty.Int)
     yes := new_block()
@@ -221,7 +231,7 @@ fn Lower.uniq_discard(mut self, e ast.Expr, v Val?)
 ## `key` is assigned a new value of type `ty`: the value it held is released
 ## first, and it owns the new one (own.uniq.7).
 fn Lower.uniq_replace(mut self, key str, ty Ty)
-    if not self.is_uniq(ty)
+    if not self.is_uniq(ty) or uniq.back
         return
     if facts.mut_ptr.contains("{fname}|{key}") or facts.elem_ref.contains("{fname}|{key}")
         # A `mut` parameter, or the variable of a `for mut`: the caller or the list holds the value.
@@ -266,7 +276,7 @@ fn marker_key(st ast.Stmt) str?
 ## Release the local `key` if it still owns its value.
 fn Lower.uniq_release(mut self, key str)
     fk := uniq.flags.get("{fname}|{key}") else return
-    if borrowed.contains(key)
+    if borrowed.contains(key) and not self.is_part(key)
         return
     live := read_var(fk, cur)
     held := read_var(key, cur)

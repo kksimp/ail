@@ -1,0 +1,135 @@
+## A part of a unique value that a `match` arm names and moves away (own.uniq.2, own.uniq.3): the arm then
+## owns the parts of the whole, one by one, and the whole is no longer released. Which parts there are is
+## known from the pattern; whether they were taken apart is known when the program runs, so each part has a
+## hidden `live` flag, false until the first of them moves. The checker lets a part move only out of a value
+## that the function owns and that has no `drop` of its own to run on what is left.
+use ast
+
+struct UniqSplit
+    ## The variable that holds the whole.
+    whole str
+    ## The variables of its parts: the names the pattern binds and hidden ones for the rest.
+    parts List[str]
+
+## Whether `key` is a part of a unique value, bound by a pattern.
+fn Lower.is_part(self, key str) bool
+    uniq.parts.contains("{fname}|{key}")
+
+## The arm with pattern `p` begins on the value `s` of `scrutinee`, which the hidden variable `temp` holds
+## when the expression made it.
+fn Lower.split_parts(mut self, p ast.Pattern, s Val, scrutinee ast.Expr, temp str)
+    if not self.uniq_on() or not self.is_uniq(s.ty) or uniq.quiet or done()
+        return
+    whole := if temp != "" then temp else self.part_owner(scrutinee)
+    if whole == ""
+        return
+    mut keys := List[str]()
+    mut named := false
+    self.collect_parts(p, s, mut keys, mut named)
+    if not named
+        return
+    at := uniq.splits.len()
+    uniq.splits.push(UniqSplit(whole: whole, parts: keys))
+    # `declare` noted the names already.
+    uniq.pending = [k for k in uniq.pending if not keys.contains(k)]
+    uniq.pending.extend(keys)
+    for key in keys
+        nvars += 1
+        fk := "live#{nvars}"
+        var_ty[fk] = Ty.Bool
+        uniq.flags["{fname}|{key}"] = fk
+        write_var(fk, cur, konst(0, Ty.Bool))
+        uniq.parts["{fname}|{key}"] = at
+
+## The local that owns the value of `e`, or `""`: a whole name, also under `?` or `else`.
+fn Lower.part_owner(self, e ast.Expr) str
+    match e
+        Name(n, _) =>
+            key := lookup(n) else return ""
+            if uniq.flags.contains("{fname}|{key}")
+                and (not borrowed.contains(key) or self.is_part(key))
+                return key
+            ""
+        Try(x, _, _) => self.part_owner(x)
+        OrElse(x, _, _) => self.part_owner(x)
+        _ => ""
+
+## The parts of `s` that pattern `p` tells apart, first to last.
+fn Lower.collect_parts(mut self, p ast.Pattern, s Val, mut keys List[str], mut named bool)
+    mut name := ""
+    mut labels := List[str]()
+    mut subs := List[ast.Pattern]()
+    mut by_label := false
+    match p
+        Variant(_, n, binds, _) =>
+            name = n
+            by_label = struct_name(s.ty) != none
+            for b in binds else []
+                if by_label
+                    labels.push(b.name)
+                subs.push(ast.Pattern.BindName(b.name, b.pos))
+        Nested(_, n, fields, _) =>
+            name = n
+            subs = fields
+        StructPat(_, n, ls, fields, _) =>
+            name = n
+            by_label = true
+            labels = ls
+            subs = fields
+        _ => return
+    mut fields := List[Slot]()
+    mut en := ""
+    if sn := struct_name(s.ty)
+        fields = structs[sn]
+    else
+        en = enum_name(s.ty) else return
+        k := case_index(en, name)
+        if k < 0
+            return
+        fields = enums[en][k].fields
+    for j in 0..fields.len()
+        ft := fields[j].ty
+        if not self.is_uniq(ft)
+            continue
+        at := if by_label then (labels.index_of(fields[j].name) else -1) else j
+        mut sub := ast.Pattern.Wildcard(ast.Pos(line: 0, col: 0))
+        if at >= 0 and at < subs.len()
+            sub = subs[at]
+        x := if en == "" then load(s.id, j, ft) else self.enum_field(s.id, en, fields, j)
+        match sub
+            BindName(n, _) if n != "_" =>
+                named = true
+                keys.push(lookup(n) else "")
+            Variant | Nested | StructPat => self.collect_parts(
+                sub,
+                Val(id: x, ty: ft),
+                mut keys,
+                mut named,
+            )
+            _ =>
+                nvars += 1
+                key := "#part{nvars}"
+                var_ty[key] = ft
+                write_var(key, cur, x)
+                keys.push(key)
+
+## The variable `key` moves away: when it is a part, the arm owns the other parts from here on.
+fn Lower.part_taken(mut self, key str)
+    at := uniq.parts.get("{fname}|{key}") else return
+    split := uniq.splits[at]
+    self.part_taken(split.whole)
+    wk := uniq.flags.get("{fname}|{split.whole}") else return
+    whole := read_var(wk, cur)
+    yes := new_block()
+    rest := new_block()
+    branch(whole, yes, [], rest, [])
+    seal(yes)
+    cur = yes
+    for k in split.parts
+        fk := uniq.flags.get("{fname}|{k}") else continue
+        write_var(fk, cur, konst(1, Ty.Bool))
+    write_var(wk, cur, konst(0, Ty.Bool))
+    jump(rest, [])
+    seal(rest)
+    cur = rest
+    unwind_disarm(split.whole)

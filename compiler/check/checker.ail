@@ -151,6 +151,11 @@ pub struct Checker
     pub cur_fn int
     ## Names whose use moves the binding's value out, with the rule (own.uniq.2).
     pub moved List[Moved]
+    ## The names in scope that a pattern bound to a unique part, and whether an arm's guard is being checked.
+    pub parts Map[str, Part]
+    pub in_guard bool
+    ## The loops whose elements are unique, by position (uniqloop.ail).
+    pub lent_at Set[int]
     ## Functions with a construct this checker doesn't type yet (ADR 0377):
     ## their lines are left out of the comparison with `ail check`.
     pub gapped Set[int]
@@ -253,6 +258,17 @@ pub struct Pending
 pub struct Moved
     pub pos ast.Pos
     pub rule str
+    ## The names whose value this is a part of: they move with it.
+    pub wholes List[str]
+
+## A name that a pattern binds to a unique part of the value matched (own.uniq.2).
+pub struct Part
+    ## What is matched, as a message names it.
+    pub root str
+    ## Why the part can't move; empty when it can.
+    pub why str
+    ## The variables that move with it.
+    pub wholes List[str]
 
 pub fn new_checker(p ast.Program) Checker
     Checker(
@@ -315,6 +331,9 @@ pub fn new_checker(p ast.Program) Checker
         caught: 0,
         cur_fn: 0,
         moved: [],
+        parts: {},
+        in_guard: false,
+        lent_at: Set[int](),
         gapped: Set[int](),
         gapped_structs: Set[int](),
         gapped_consts: Set[int](),

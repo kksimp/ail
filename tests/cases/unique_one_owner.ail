@@ -1,0 +1,189 @@
+## own.uniq.2, own.uniq.3, own.uniq.7: one owner releases a value, whichever way it is bound or handed over. Every number
+## made is dropped once.
+use std.task
+
+unique struct R
+    n int
+
+impl Drop for R
+    fn drop(mut self)
+        print("  drop {self.n}")
+
+unique struct Pair
+    a R
+    b R
+
+unique enum U
+    Nil
+    One(r R)
+    Two(a R, b R)
+    Many(xs List[R])
+    Deep(p Pair)
+
+unique struct Shelf
+    o R?
+    u U
+    xs List[R]
+    m Map[int, R]
+
+fn eat(move r R)
+    print("  eat {r.n}")
+
+# ---- a part moves out of a `match`
+
+fn first(move u U) R
+    match u
+        One(r) => r
+        Two(a, _) => a
+        Many(xs) =>
+            mut ys := xs
+            ys.pop() else R(n: 98)
+        Deep(Pair(b: b)) => b
+        Nil => R(n: 99)
+
+fn U.last(move self) R
+    match self
+        One(r) => r
+        Two(_, b) => b
+        _ => R(n: 97)
+
+fn sometimes(k int)
+    u := U.Two(a: R(n: k), b: R(n: k + 1))
+    match u
+        Two(a, b) =>
+            if k == 40
+                eat(move a)
+            print("  still {b.n}")
+        _ => print("  other")
+    print("  after the match")
+
+fn either(move u U, both bool)
+    match u
+        Two(a, b) =>
+            if both
+                eat(move a)
+            eat(move b)
+        _ => print("  other")
+
+fn guarded(k int) int
+    u := U.Two(a: R(n: k), b: R(n: k + 1))
+    r := match u
+        Two(a, _) if a.n > 55 => a
+        Two(_, b) => b
+        _ => R(n: 96)
+    r.n
+
+fn again()
+    mut u := U.One(r: R(n: 70))
+    match u
+        One(r) => eat(move r)
+        _ => print("  other")
+    u = U.One(r: R(n: 71))
+    print("  given again")
+
+# ---- a `mut` argument that is a field or an element
+
+fn set(mut o R?, n int)
+    if n > 0
+        o = R(n: n)
+
+fn set_again(mut o R?, n int)
+    set(mut o, n)
+
+fn turn(mut u U, n int)
+    if n > 0
+        u = U.One(r: R(n: n))
+
+fn U.reset(mut self, n int)
+    if n > 0
+        self = U.One(r: R(n: n))
+
+fn stored_back()
+    mut s := Shelf(o: R(n: 100), u: U.One(r: R(n: 101)), xs: [R(n: 102)], m: {1: R(n: 103)})
+    set(mut s.o, 0)
+    print("  unchanged")
+    set_again(mut s.o, 104)
+    turn(mut s.u, 0)
+    s.u.reset(105)
+    s.u.reset(0)
+    mut os := [s.xs.pop()]
+    set(mut os[0], 106)
+    mut u := U.One(r: R(n: 107))
+    u.reset(108)
+    turn(mut u, 109)
+    print("  end of stored_back")
+
+# ---- taken out of a map
+
+fn removed()
+    mut m := {1: R(n: 120), 2: R(n: 121), 3: R(n: 122)}
+    m.remove(2)
+    m.remove(9)
+    print("  removed")
+    for k, v in m
+        if v.n == 120
+            m.remove(k)
+    print("  left {m.len()}")
+
+# ---- a generator owns its `move` parameters
+
+fn count(move r R, n int) Seq[int]
+    for i in 0..n
+        yield r.n + i
+
+fn walk()
+    for x in count(move R(n: 130), 2)
+        print("  got {x}")
+    print("  walked")
+
+# ---- a trap releases what each owner holds now
+
+fn crash(n int) int
+    mut a := R(n: n)
+    a = R(n: n + 1)
+    mut o := opt(n + 2)
+    set(mut o, n + 3)
+    mut g := count(move R(n: n + 4), 1)
+    x := g.next() else 0
+    b := R(n: n + 5)
+    y := g.next() else 0
+    e := g.next()
+    c := R(n: n + 6)
+    xs := [x, y]
+    xs[b.n + (e else 0)] + c.n
+
+fn opt(n int) R?
+    R(n: n)
+
+fn main()
+    print("parts")
+    w := first(move U.Two(a: R(n: 1), b: R(n: 2)))
+    print("  w {w.n}")
+    x := first(move U.Many(xs: [R(n: 3), R(n: 4)]))
+    print("  x {x.n}")
+    y := first(move U.Deep(p: Pair(a: R(n: 5), b: R(n: 6))))
+    print("  y {y.n}")
+    u := U.Two(a: R(n: 7), b: R(n: 8))
+    z := u.last()
+    print("  z {z.n}")
+    print("sometimes")
+    sometimes(40)
+    sometimes(45)
+    print("either")
+    either(move U.Two(a: R(n: 71), b: R(n: 72)), true)
+    either(move U.Two(a: R(n: 73), b: R(n: 74)), false)
+    print("guarded")
+    print("  = {guarded(50)}")
+    print("  = {guarded(60)}")
+    print("again")
+    again()
+    print("stored back")
+    stored_back()
+    print("removed")
+    removed()
+    print("generator")
+    walk()
+    print("trap")
+    t := spawn crash(200)
+    print("  = {t.wait() else 0}")
+    print("end")

@@ -1,0 +1,96 @@
+## `for x in xs` over a list or map of a unique type, whose body takes out, replaces or releases elements of
+## `xs` (own.uniq.9): `x` is the element in its place, so it can't be read after that, and the loop can't go on
+## to elements that may be gone. Taking the map's entry at the loop's own key, or replacing the list's element
+## at the loop's own index, leaves the others in their places. Pushing and inserting release nothing.
+use ast
+
+## A loop over unique elements that is being walked.
+struct LentLoop
+    iter Place
+    ## The names of the element, and of its key or index when the loop has one.
+    names List[str]
+    key str
+    ## The flow's mark for "the loop may not go on".
+    mark str
+
+@allow("expr.match.3") fn lent_place(iter ast.Expr) Place?
+    match iter
+        Index(xs, i, _) if is_range(i) => place_path(xs)
+        _ => place_path(iter)
+
+@allow("expr.match.3")
+fn lent_loop(var str, iter ast.Expr, body List[ast.Stmt], depth int) LentLoop?
+    p := lent_place(iter)?
+    mut names := [var]
+    mut key := ""
+    if is_hidden(var) and body.len() > 0
+        match body[0]
+            LetTuple(binds, _, _) =>
+                names = [b.name for b in binds]
+                if names.len() == 2
+                    key = names.remove_at(0)
+            _ => key = ""
+    LentLoop(iter: p, names: names, key: key, mark: "#loop {depth}")
+
+## Whether `e` is the loop's own key.
+@allow("expr.match.3") fn LentLoop.is_key(self, e ast.Expr) bool
+    match e
+        Name(n, _) => n == self.key
+        _ => false
+
+fn starts_path(short Place, long Place) bool
+    if short.root != long.root or short.steps.len() > long.steps.len()
+        return false
+    for k in 0..short.steps.len()
+        if not same_step(short.steps[k], long.steps[k], false)
+            return false
+    true
+
+## `target = v` in the body.
+@allow("expr.match.3") fn Mover.lent_assign(mut self, target ast.Expr, at ast.Pos)
+    p := place_path(target) else return
+    for l in self.lent
+        if starts_path(p, l.iter)
+            self.let_go(l, at, false)
+        elif p.steps.len() == l.iter.steps.len() + 1 and starts_path(l.iter, p)
+            match target
+                Index(_, i, _) => self.let_go(l, at, l.is_key(i))
+                _ => return
+
+## `recv.name(args)` in the body.
+fn Mover.lent_call(mut self, recv ast.Expr, name str, args List[ast.Arg], at ast.Pos)
+    if self.lent.len() == 0 or not ["pop", "remove_at", "clear", "remove"].contains(name)
+        return
+    p := place_path(recv) else return
+    for l in self.lent
+        if p.steps.len() == l.iter.steps.len() and starts_path(p, l.iter)
+            own := name == "remove" and args.len() == 1 and l.is_key(args[0].value)
+            self.let_go(l, at, own)
+
+## `f(mut xs)` in the body, for the list or map itself: the callee may take elements out of it.
+fn Mover.lent_args(mut self, args List[ast.Arg], at ast.Pos)
+    if self.lent.len() == 0
+        return
+    for a in args
+        if not a.mutable
+            continue
+        p := place_path(a.value) else continue
+        for l in self.lent
+            if p.steps.len() == l.iter.steps.len() and starts_path(p, l.iter)
+                self.let_go(l, at, false)
+
+## The loop's element may be gone; unless `own`, others may be too.
+fn Mover.let_go(mut self, l LentLoop, at ast.Pos, own bool)
+    if not self.flow.live
+        return
+    for n in l.names
+        if n != "_"
+            self.flow.names[n] = MovedAt(at: at, rule: "own.uniq.9", certain: true)
+    if not own
+        self.flow.names[l.mark] = MovedAt(at: at, rule: "own.uniq.9", certain: true)
+
+## Whether a loop gives unique elements, alone or with a key or an index.
+@allow("expr.match.3") fn Checker.lends(self, elem Ty) bool
+    match elem
+        Tuple(xs) => [x for x in xs if is_unique(x)].len() > 0
+        _ => is_unique(elem)

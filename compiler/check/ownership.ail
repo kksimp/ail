@@ -57,12 +57,16 @@ fn Checker.consume(mut self, e ast.Expr, t Ty)
                 capture_written(n, at, "moved")
                 return
             match l.how
-                Binding => moved.push(Moved(pos: at, rule: rule))
-                MoveParam => moved.push(Moved(pos: at, rule: rule))
+                Binding =>
+                    if p := parts.get(n)
+                        self.take_part(n, p, at, rule)
+                    else
+                        moved.push(Moved(pos: at, rule: rule, wholes: []))
+                MoveParam => moved.push(Moved(pos: at, rule: rule, wholes: []))
                 SelfParam =>
                     # own.move.6: a `move self` method owns its receiver.
                     if (prog.fns[cur_fn].receiver?.moved else false)
-                        moved.push(Moved(pos: at, rule: rule))
+                        moved.push(Moved(pos: at, rule: rule, wholes: []))
                     else
                         err_help(
                             "own.move.3",
