@@ -1639,7 +1639,7 @@ pub fn open() Metal ! MetalError
         library = msg3(
             device,
             "newLibraryWithSource:options:error:",
-            ns_string(SHADERS),
+            ns_string(probe_source()),
             0,
             address(mem.cast(err, 0.to_u8())),
         )
@@ -2987,6 +2987,23 @@ fn Metal.encode_look(self, command int, block List[float], frame int, swap bool)
         msg0(enc, "endEncoding")
         mem.free(held)
     self.graded
+
+## PROBE ONLY, not for merging: the shaders with the parts named in
+## AIL_3D_TRY taken out, to find which one costs a plain frame its time.
+fn probe_source() str
+    tries := env.get("AIL_3D_TRY") else ""
+    mut source := SHADERS
+    if tries.contains("nopatch")
+        source = source.replace("if (patches > 0.0) \{", "if (false) \{")
+    if tries.contains("nowater")
+        source = source.replace("if (veil > 0 && water.y != 0.0) \{", "if (false) \{")
+    if tries.contains("noveil")
+        source = source.replace("if (veil > 0) \{", "if (false) \{")
+    if tries.contains("noweights")
+        source = source.replace("? across[i + 1] * down[j + 1] : 0.0;", "? 1.0 : 0.0;")
+        source = source.replace("share = seen * 0.25;", "share = seen / 9.0;")
+    io.eprint("std.gfx3d probe: {tries} {source.len()} of {SHADERS.len()}")
+    source
 
 ## Makes what depth of field needs and the frame does not have yet.
 fn Metal.hold_focus(mut self) ! MetalError
