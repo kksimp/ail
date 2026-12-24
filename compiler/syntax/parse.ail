@@ -64,6 +64,11 @@ struct Parser
     asks List[ast.Pos]
     ## The operators of unparenthesized `else a OP b` fallbacks (`Program.else_ops`, expr.prec.1).
     else_ops List[ast.Pos]
+    ## The token index just past the last one-line `if` read, so `else_expr` sees an `else` that follows it
+    ## with no parentheses between (expr.if.8).
+    if_end int
+    ## Where that `if` is.
+    if_pos ast.Pos
     generic_names Set[str]
     ## An interpolated part's parser: the enclosing parser's tokens and the index its part came from, so a local
     ## of the function shadows a generic name inside the `{...}` too.
@@ -178,6 +183,8 @@ fn new_parser(tokens List[Token], generic List[str]) Parser
         public: Set[int](),
         asks: [],
         else_ops: [],
+        if_end: -1,
+        if_pos: ast.Pos(line: 0, col: 0),
         generic_names: Set[str](),
         outer: [],
         outer_at: 0,
@@ -2556,6 +2563,7 @@ fn hidden_name(names List[ast.Binder]) str
 fn Parser.otherwise(mut self) ElsePart?
     if not self.at_kw("else")
         return ElsePart(part: none)
+    second := self.i == self.if_end
     pos := self.bump().pos
     if self.at_newline()
         body := self.block("`else`", "err.else.2")?
@@ -2569,6 +2577,9 @@ fn Parser.otherwise(mut self) ElsePart?
                 body: body,
                 pos: pos,
             ))
+    # As in `else_expr`: a second `else` on the line of a one-line `if` (expr.if.8).
+    if second
+        self.else_ops.push(self.if_pos)
     k := self.kw_at(0)
     if k == "return" or k == "break" or k == "continue"
         s := self.statement_inner()?
@@ -2794,7 +2805,11 @@ fn Parser.with_stmt(mut self, pos ast.Pos) ast.Stmt?
 fn Parser.else_expr(mut self, value ast.Expr) ast.Expr?
     if not self.at_kw("else") or self.else_block_follows()
         return value
+    second := self.i == self.if_end
     pos := self.bump().pos
+    # Noted with the operators of `else_ops`, at the `if`, where no operator can stand (expr.if.8).
+    if second
+        self.else_ops.push(self.if_pos)
     k := self.kw_at(0)
     if k == "return" or k == "break" or k == "continue"
         s := self.statement_inner()?
@@ -3706,6 +3721,8 @@ fn Parser.if_then(mut self, cond ast.Cond, pos ast.Pos) ast.Expr?
         self.missing_one_line_else(branches.len())
         return none
     b := self.expression_plain()?
+    self.if_end = self.i
+    self.if_pos = pos
     ast.Expr.If(branches: branches, els: [ast.Stmt.Eval(b)], else_err: none, pos: pos)
 
 ## At the contextual keyword `then` (expr.if.8).

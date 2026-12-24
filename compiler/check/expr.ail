@@ -1142,6 +1142,8 @@ pub struct Agree
     pub construct str
     ## The `none` branches, typed once the other branches are (type.opt.10).
     pub none_at List[ast.Pos]
+    ## Whether a branch so far is optional or can fail (expr.if.8, `second_else`).
+    pub absent bool
 
 fn new_agree(expect Ty?, need bool, part str, construct str) Agree
     Agree(
@@ -1152,17 +1154,22 @@ fn new_agree(expect Ty?, need bool, part str, construct str) Agree
         part: part,
         construct: construct,
         none_at: [],
+        absent: false,
     )
 
 fn Checker.agree_block(mut self, mut a Agree, body List[ast.Stmt], at ast.Pos)
     if a.need and a.expect == none and body.len() == 1
         if p := bare_none(body[0])
             a.none_at.push(p)
+            a.absent = true
             return
     mut hint := a.expect
     if hint == none
         hint = a.first
     t := block(body, hint, a.need)
+    match t
+        Opt(_) | Res(_, _) => a.absent = true
+        _ => 0
     if not a.need
         return
     mut where := at
@@ -1299,6 +1306,9 @@ fn Checker.if_expr(
             "this `if` ignores the failure; an `if` on a result that can fail needs an `else`",
             "add `else err` and handle the error",
         )
+    # The `then` branches only: the last `else` decides nothing about how a second one reads.
+    if agree.absent
+        self.second_else(at)
     if body := els
         mark := locals.len()
         if nm := else_err
