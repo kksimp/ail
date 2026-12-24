@@ -140,6 +140,27 @@ the spread (5.6-6.7 s against 5.4-7.0 s). 4 shared x86-64 cores, 1.6 GB:
 longest frame 21.8-24.9 ms to 15.4-18.1 ms, the stop 14-18 ms to 0.4 ms. One
 worker sweeps 1.6 GB in about 40 ms, four or five frames.
 
+The final code on the same M2, two rounds each, with point 5 and the
+`he_extend` rules:
+
+| Heap | | before | after |
+|---|---|---|---|
+| mixed, 0.9 GB | 99th frame, ms | 11.34-11.48 | 10.53-10.58 |
+| | longest frame, ms | 11.93-12.85 | 12.03-12.55 |
+| | stop per collection, ms | 2.63-2.86 | 0.03-0.05 |
+| | collections | 10 | 12 |
+| | CPU, s | 6.4 | 6.4-6.5 |
+| small objects, 0.5 GB | 99th frame, ms | 10.85-10.88 | 10.58-10.80 |
+| | longest frame, ms | 15.12-15.43 | 11.49-12.27 |
+| | stop per collection, ms | 6.52-6.54 | 0.03-0.05 |
+| | collections | 5 | 6 |
+| | CPU, s | 5.7 | 5.6-5.7 |
+
+The stop is gone; the mixed heap's longest frame does not move, because it is
+a frame inside a mark and not the stop. Then the stress programs ran low-pause
+under `snapshot-poison` for 20 minutes on the M2: 1,291 runs, none failed
+(`gc_lowpause_sweep` 646 of them).
+
 A hard-limit finish in the set-up phase can still stop for 27-29 ms (before
 and after): it marks in the stop, and is not the sweep's.
 
