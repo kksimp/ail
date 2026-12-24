@@ -1254,6 +1254,12 @@ pub struct Metal
     sky_blank int = 0
     ## The selectors of the calls made for every draw.
     hot Hot
+    ## The address of the pool of blocks a frame passes to Metal (`pool_take`).
+    spare int
+    ## The names of a command buffer's two times, kept: a frame reads them up
+    ## to four times, and making a name takes a `mem` block.
+    time_from int
+    time_to int
     ## Whether the GPU draws in tiles and can keep a frame's 4 samples in the
     ## tiles' own memory alone, and such a color and depth, made for the first
     ## frame that no later pass reads; `AIL_3D_TILE_MEMORY=0` turns it off.
@@ -1303,6 +1309,48 @@ pub struct Metal
 fn address(p *u8) int
     unsafe
         memmove(p, p, 0)
+
+## The blocks a frame passes to Metal by address (a block of floats, a region,
+## a list of buffers) are kept from frame to frame: a `mem` block is a mapping
+## of its own, made and given back by the system, and a frame took five to
+## twenty. `POOL_SLOTS` blocks of `POOL_BYTES` bytes at most wait in a
+## renderer's pool, whose first word counts them.
+POOL_BYTES := 4096
+POOL_SLOTS := 31
+
+## A renderer's empty pool: its address.
+fn pool() int
+    unsafe
+        made := mem.alloc(POOL_SLOTS + 1, 0)
+        made.write(0)
+        address(mem.cast(made, 0.to_u8()))
+
+## Writes `v` to the word at address `a`.
+fn put_word(a int, v int)
+    unsafe
+        mem.cast(mem.null().offset(a), 0).write(v)
+
+## A block of `size` bytes at least, from the pool at `pool` when it has one.
+## What it holds is not known. `pool_give` takes it back.
+fn pool_take(pool int, size int) *u8
+    unsafe
+        if size > POOL_BYTES
+            return mem.alloc(size, 0.to_u8())
+        n := objc_word(pool)
+        if n == 0
+            return mem.alloc(POOL_BYTES, 0.to_u8())
+        put_word(pool, n - 1)
+        mem.null().offset(objc_word(pool + 8 * n))
+
+## Gives back the block `p` that `pool_take` gave for `size` bytes.
+fn pool_give(pool int, p *u8, size int)
+    unsafe
+        n := objc_word(pool)
+        if size > POOL_BYTES or n >= POOL_SLOTS
+            mem.free(p)
+            return
+        put_word(pool + 8 * (n + 1), address(p))
+        put_word(pool, n + 1)
 
 ## Where the numbers of message and class names are kept for the life of the
 ## program (kksimp/ail#3314): the address of `OBJC_SLOTS` words, each 0 or the address of a
@@ -1733,6 +1781,9 @@ pub fn open() Metal ! MetalError
         samplers: [sampler(device, n) for n in [1, 2, 4, 8, 16]],
         timings: none,
         hot: hot(),
+        spare: pool(),
+        time_from: msg0(ns_string("GPUStartTime"), "retain"),
+        time_to: msg0(ns_string("GPUEndTime"), "retain"),
         places: gfx3d.Places(),
         lamp_keep: gfx3d.LampKeep(),
         clocks: (env.get("AIL_3D_CLOCKS") else "") != "",
@@ -1964,8 +2015,8 @@ pub fn send_surface(name str, s Shared) ! MetalError
 
 ## A time of a finished command buffer in seconds, read through key-value coding
 ## as text, so that `objc_msgSend` needs no floating-point return.
-fn gpu_seconds(command int, key str) float
-    text := msg0(msg1(command, "valueForKey:", ns_string(key)), "stringValue")
+fn gpu_seconds(command int, key int) float
+    text := msg0(msg1(command, "valueForKey:", key), "stringValue")
     unsafe
         mem.from_cstr(ptr_of(msg0(text, "UTF8String"))).to_float() else 0.0
 
@@ -2357,9 +2408,6 @@ fn upload_cube(device int, tex gfx3d.Texture) int
     for side, levels in sides.enumerate()
         for i, level in levels.enumerate()
             unsafe
-                block := mem.alloc(level.pixels.len(), 0.to_u8())
-                for k in 0..level.pixels.len()
-                    block.offset(k).write(level.pixels[k])
                 region := mem.alloc(6, 0)
                 region.offset(3).write(level.width)
                 region.offset(4).write(level.height)
@@ -2370,12 +2418,11 @@ fn upload_cube(device int, tex gfx3d.Texture) int
                     address(mem.cast(region, 0.to_u8())),
                     i,
                     side,
-                    address(block),
+                    gpu_vec_addr(level.pixels),
                     level.width * 4,
                     level.width * level.height * 4,
                 )
                 mem.free(region)
-                mem.free(block)
     made
 
 ## Gives `enc` the texture a handle names (the white one for none) at `slot`,
@@ -2802,12 +2849,12 @@ fn Metal.encode_map(
     mut current := self.map_pso
     mut bound := unbound()
     unsafe
-        f := mem.alloc(FRAME_FLOATS * 4, 0.to_u8())
+        f := pool_take(self.spare, FRAME_FLOATS * 4)
         # An MTLScissorRect (x, y, width, height) and an MTLViewport (the same
         # as doubles, then the nearest and farthest depth) are passed by
         # reference.
-        inner := mem.alloc(4, 4)
-        port := mem.alloc(48, 0.to_u8())
+        inner := mem.cast(pool_take(self.spare, 4 * 8), 0)
+        port := pool_take(self.spare, 48)
         for part in gfx3d.map_parts(scene, squares, plan, flip: true, lamps: self.lamps_now)
             if part.lamp >= 0
                 and part.lamp < faces.len()
@@ -2867,9 +2914,9 @@ fn Metal.encode_map(
                     send3(enc, self.hot.buffer, mesh.indices, 0, 2)
                 self.recorded(enc, mut bound, run.first)
                 send4(enc, self.hot.draw, 3, 0, mesh.count, run.count)
-        mem.free(inner)
-        mem.free(port)
-        mem.free(f)
+        pool_give(self.spare, mem.cast(inner, 0.to_u8()), 4 * 8)
+        pool_give(self.spare, port, 48)
+        pool_give(self.spare, f, FRAME_FLOATS * 4)
     msg0(enc, "endEncoding")
 
 # ---- Ambient occlusion (std.gfx3d.45) ----
@@ -3004,7 +3051,7 @@ fn Metal.hold_meter(mut self) ! MetalError
 fn Metal.encode_meter(self, command int, frame int)
     unsafe
         values := [self.w.to_float(), self.h.to_float(), gfx3d.METER.to_float(), 0.0]
-        held := mem.alloc(16, 0.to_u8())
+        held := pool_take(self.spare, 16)
         put_floats(held, values)
         desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
         first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
@@ -3017,7 +3064,7 @@ fn Metal.encode_meter(self, command int, frame int)
         msg3(enc, "setFragmentBytes:length:atIndex:", address(held), 16, 0)
         msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
         msg0(enc, "endEncoding")
-        mem.free(held)
+        pool_give(self.spare, held, 16)
 
 ## Once the frame is done: reads its sample and moves the eye (std.gfx3d.77).
 ## The picture's bytes are blue, green, red; a frame drawn to be read back
@@ -3027,8 +3074,8 @@ fn Metal.read_meter(mut self, how gfx3d.Adapt, swap bool)
     mut px := List[u8]()
     px.reserve(n * n * 4)
     unsafe
-        got := mem.alloc(n * n * 4, 0.to_u8())
-        region := mem.alloc(6, 0)
+        got := pool_take(self.spare, n * n * 4)
+        region := mem.cast(pool_take(self.spare, 6 * 8), 0)
         region.write(0)
         region.offset(1).write(0)
         region.offset(2).write(0)
@@ -3050,8 +3097,8 @@ fn Metal.read_meter(mut self, how gfx3d.Adapt, swap bool)
                 got.offset(k * 4 + (if swap then 2 else 0)).read(),
                 255.to_u8(),
             ])
-        mem.free(region)
-        mem.free(got)
+        pool_give(self.spare, mem.cast(region, 0.to_u8()), 6 * 8)
+        pool_give(self.spare, got, n * n * 4)
     self.eye = gfx3d.eye_next(how, self.meter_eye, gfx3d.metered(px, n, n))
 
 ## Makes what colour grading needs and the frame does not have yet.
@@ -3071,7 +3118,7 @@ fn Metal.encode_look(self, command int, block List[float], frame int, swap bool)
     mut values := block
     values.extend([if swap then 1.0 else 0.0, 0.0, 0.0, 0.0])
     unsafe
-        held := mem.alloc(values.len() * 4, 0.to_u8())
+        held := pool_take(self.spare, values.len() * 4)
         put_floats(held, values)
         desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
         first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
@@ -3084,7 +3131,7 @@ fn Metal.encode_look(self, command int, block List[float], frame int, swap bool)
         msg3(enc, "setFragmentBytes:length:atIndex:", address(held), values.len() * 4, 0)
         msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
         msg0(enc, "endEncoding")
-        mem.free(held)
+        pool_give(self.spare, held, values.len() * 4)
     self.graded
 
 ## Makes what depth of field needs and the frame does not have yet.
@@ -3103,7 +3150,7 @@ fn Metal.hold_focus(mut self) ! MetalError
 ## own holds the answer.
 fn Metal.encode_focus(mut self, command int, block List[float])
     unsafe
-        held := mem.alloc(block.len() * 4, 0.to_u8())
+        held := pool_take(self.spare, block.len() * 4)
         put_floats(held, block)
         desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
         first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
@@ -3117,7 +3164,7 @@ fn Metal.encode_focus(mut self, command int, block List[float])
         msg3(enc, "setFragmentBytes:length:atIndex:", address(held), block.len() * 4, 0)
         msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
         msg0(enc, "endEncoding")
-        mem.free(held)
+        pool_give(self.spare, held, block.len() * 4)
     drawn := self.lensed
     self.lensed = self.resolved
     self.resolved = drawn
@@ -3137,7 +3184,7 @@ fn Metal.hold_motion(mut self) ! MetalError
 ## `Scene.motion_block`.
 fn Metal.encode_motion(self, command int, block List[float], frame int, deep int) int
     unsafe
-        held := mem.alloc(block.len() * 4, 0.to_u8())
+        held := pool_take(self.spare, block.len() * 4)
         put_floats(held, block)
         desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
         first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
@@ -3151,7 +3198,7 @@ fn Metal.encode_motion(self, command int, block List[float], frame int, deep int
         msg3(enc, "setFragmentBytes:length:atIndex:", address(held), block.len() * 4, 0)
         msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
         msg0(enc, "endEncoding")
-        mem.free(held)
+        pool_give(self.spare, held, block.len() * 4)
     self.streaks
 
 ## Makes what smoothing over frames needs and the frame does not have yet.
@@ -3180,7 +3227,7 @@ fn Metal.encode_settle(mut self, command int, scene gfx3d.Scene) int
     block := if self.kept_turn >= 0 then scene.smooth_block(self.kept_vp, self.w, self.h) else none
     if values := block
         unsafe
-            held := mem.alloc(values.len() * 4, 0.to_u8())
+            held := pool_take(self.spare, values.len() * 4)
             put_floats(held, values)
             desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
             first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
@@ -3196,7 +3243,7 @@ fn Metal.encode_settle(mut self, command int, scene gfx3d.Scene) int
             msg3(enc, "setFragmentBytes:length:atIndex:", address(held), values.len() * 4, 0)
             msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
             msg0(enc, "endEncoding")
-            mem.free(held)
+            pool_give(self.spare, held, values.len() * 4)
     else
         # Nothing to take from: the frame as it is becomes the one before.
         # The two pictures are alike, so they change places.
@@ -3225,9 +3272,9 @@ fn Metal.encode_haze(self, command int, block List[float], frame int, swap bool,
     values := haze_values(block, swap)
     lamps := lamp_values(self.lamps_now)
     unsafe
-        held := mem.alloc(values.len() * 4, 0.to_u8())
+        held := pool_take(self.spare, values.len() * 4)
         put_floats(held, values)
-        lamp_block := mem.alloc(lamps.len() * 4, 0.to_u8())
+        lamp_block := pool_take(self.spare, lamps.len() * 4)
         put_floats(lamp_block, lamps)
         desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
         first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
@@ -3243,8 +3290,8 @@ fn Metal.encode_haze(self, command int, block List[float], frame int, swap bool,
         msg3(enc, "setFragmentBytes:length:atIndex:", address(lamp_block), lamps.len() * 4, 2)
         msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
         msg0(enc, "endEncoding")
-        mem.free(held)
-        mem.free(lamp_block)
+        pool_give(self.spare, held, values.len() * 4)
+        pool_give(self.spare, lamp_block, lamps.len() * 4)
 
 ## The shafts' block as the shader reads it: with `swap` the frame holds blue
 ## first.
@@ -3262,7 +3309,7 @@ fn air_values(block List[float], swap bool) List[float]
 fn Metal.encode_air(self, command int, block List[float], frame int, swap bool)
     values := air_values(block, swap)
     unsafe
-        held := mem.alloc(values.len() * 4, 0.to_u8())
+        held := pool_take(self.spare, values.len() * 4)
         put_floats(held, values)
         desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
         first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
@@ -3278,16 +3325,16 @@ fn Metal.encode_air(self, command int, block List[float], frame int, swap bool)
         msg3(enc, "setFragmentBytes:length:atIndex:", frame, FRAME_FLOATS * 4, 1)
         msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
         msg0(enc, "endEncoding")
-        mem.free(held)
+        pool_give(self.spare, held, values.len() * 4)
 
 ## One triangle over the whole frame inside the main pass's encoder `enc`,
 ## before it has a depth test: `pso` reads `from` and `deep` and the floats of
 ## `values`. A pass of its own for this would load the frame's 4 samples and
 ## write them out again, 64 MB at 1920 by 1080, which costs a GPU that draws in
 ## tiles more than the triangle does.
-fn over_frame(enc int, pso int, from int, deep int, values List[float])
+fn over_frame(spare int, enc int, pso int, from int, deep int, values List[float])
     unsafe
-        held := mem.alloc(values.len().max(1) * 4, 0.to_u8())
+        held := pool_take(spare, values.len().max(1) * 4)
         put_floats(held, values)
         msg1(enc, "setRenderPipelineState:", pso)
         msg2(enc, "setFragmentTexture:atIndex:", from, 0)
@@ -3295,7 +3342,7 @@ fn over_frame(enc int, pso int, from int, deep int, values List[float])
         # The bytes are copied by the call.
         msg3(enc, "setFragmentBytes:length:atIndex:", address(held), values.len() * 4, 0)
         msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
-        mem.free(held)
+        pool_give(spare, held, values.len().max(1) * 4)
 
 ## Before the frame's main pass is taken up again: the depth at each pixel's
 ## middle and, with a `block`, each pixel's share of light from it, for
@@ -3304,7 +3351,7 @@ fn over_frame(enc int, pso int, from int, deep int, values List[float])
 ## by the shares.
 fn Metal.encode_creases(self, command int, block List[float])
     unsafe
-        held := mem.alloc(block.len().max(1) * 4, 0.to_u8())
+        held := pool_take(self.spare, block.len().max(1) * 4)
         put_floats(held, block)
         # At half size (std.gfx3d.71) the shares are a smaller picture.
         shares := if block.len() > 22 and block[22] > 0.0 then self.half_shares else self.shares
@@ -3323,7 +3370,7 @@ fn Metal.encode_creases(self, command int, block List[float])
             msg3(enc, "setFragmentBytes:length:atIndex:", address(held), block.len() * 4, 0)
             msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
             msg0(enc, "endEncoding")
-        mem.free(held)
+        pool_give(self.spare, held, block.len().max(1) * 4)
 
 ## What every encoder of the frame's main pass starts with.
 fn Metal.start_main(self, enc int, scene gfx3d.Scene)
@@ -3342,10 +3389,10 @@ fn Metal.start_main(self, enc int, scene gfx3d.Scene)
     )
     values := lamp_values(self.lamps_now)
     unsafe
-        lamp_block := mem.alloc(values.len() * 4, 0.to_u8())
+        lamp_block := pool_take(self.spare, values.len() * 4)
         put_floats(lamp_block, values)
         msg3(enc, "setFragmentBytes:length:atIndex:", address(lamp_block), values.len() * 4, 1)
-        mem.free(lamp_block)
+        pool_give(self.spare, lamp_block, values.len() * 4)
 
 ## The frame's main pass again after ambient occlusion and the shafts of
 ## light, which read the frame's block at `frame`: the color and depth
@@ -3382,6 +3429,7 @@ fn Metal.resume_main(
         # At half size (std.gfx3d.71) the shares are a smaller picture.
         halved := creases.len() > 22 and creases[22] > 0.0
         over_frame(
+            self.spare,
             enc,
             self.crease_psos[2],
             if halved then self.half_shares else self.shares,
@@ -3389,9 +3437,16 @@ fn Metal.resume_main(
             creases,
         )
     if shafts.len() > 0
-        over_frame(enc, self.air_psos[1], self.air, self.deep, air_values(shafts, swap))
+        over_frame(self.spare, enc, self.air_psos[1], self.air, self.deep, air_values(shafts, swap))
     if halos.len() > 0
-        over_frame(enc, self.haze_psos[1], self.haze, self.deep, haze_values(halos, swap))
+        over_frame(
+            self.spare,
+            enc,
+            self.haze_psos[1],
+            self.haze,
+            self.deep,
+            haze_values(halos, swap),
+        )
     self.start_main(enc, scene)
     enc
 
@@ -3423,7 +3478,7 @@ fn Metal.hold_glow(mut self) ! MetalError
 ## mean over 8 by 8 pixels and wants no more than each pixel's own mean.
 fn Metal.encode_glow(self, command int, block List[float], resolve int)
     unsafe
-        held := mem.alloc(block.len() * 4, 0.to_u8())
+        held := pool_take(self.spare, block.len() * 4)
         for i, pso, target, from in [
             (0, self.glow_psos[0], self.glows[0], resolve),
             (1, self.glow_psos[1], self.glows[1], self.glows[0]),
@@ -3447,7 +3502,7 @@ fn Metal.encode_glow(self, command int, block List[float], resolve int)
             msg3(enc, "setFragmentBytes:length:atIndex:", address(held), block.len() * 4, 0)
             msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
             msg0(enc, "endEncoding")
-        mem.free(held)
+        pool_give(self.spare, held, block.len() * 4)
 
 ## Writes `scene` as `w * h` RGBA pixels, rows from the top, at `dst`.
 pub fn Metal.draw(
@@ -3704,13 +3759,15 @@ fn Metal.run(
     if scene.smoothing != none
         self.smooth_count += 1
     unsafe
-        f := mem.alloc(FRAME_FLOATS * 4, 0.to_u8())
+        f := pool_take(self.spare, FRAME_FLOATS * 4)
         ptr := address(f)
         # A mesh's positions, normals and indices, slots 0 to 2, and their
         # offsets, all 0, for setVertexBuffers:offsets:withRange: (an NSRange
         # is two words: the first slot and how many).
-        trio := mem.alloc(3, 0)
-        zeros := mem.alloc(3, 0)
+        trio := mem.cast(pool_take(self.spare, 3 * 8), 0)
+        zeros := mem.cast(pool_take(self.spare, 3 * 8), 0)
+        for k in 0..3
+            zeros.offset(k).write(0)
         trio_at := address(mem.cast(trio, 0.to_u8()))
         zeros_at := address(mem.cast(zeros, 0.to_u8()))
         put_floats(f, color4(scene.background, swap))
@@ -3846,7 +3903,7 @@ fn Metal.run(
             enc = self.resume_main(command, pass_desc, resolve, scene, ptr, swap)
         if groups.len() > 0
             right, up := scene.camera.axes()
-            facing := mem.alloc(32, 0.to_u8())
+            facing := pool_take(self.spare, 32)
             put_floats(facing, [right.x, right.y, right.z, 0.0, up.x, up.y, up.z, 0.0])
             put_floats(f, frame_values(scene, lm, swap, 1.0, slots, vp: shaken, eye: self.eye_used))
             msg1(enc, "setDepthStencilState:", self.clear_depth)
@@ -3880,10 +3937,10 @@ fn Metal.run(
                 first_spark += group.count
                 draws += 1
                 indices += 6 * group.count
-            mem.free(facing)
-        mem.free(trio)
-        mem.free(zeros)
-        mem.free(f)
+            pool_give(self.spare, facing, 32)
+        pool_give(self.spare, mem.cast(trio, 0.to_u8()), 3 * 8)
+        pool_give(self.spare, mem.cast(zeros, 0.to_u8()), 3 * 8)
+        pool_give(self.spare, f, FRAME_FLOATS * 4)
     msg0(enc, "endEncoding")
     if block := glow
         self.encode_glow(command, block, resolve)
@@ -3964,7 +4021,7 @@ fn Metal.run(
     if target == 0
         # An MTLRegion (origin x, y, z, size w, h, d) is passed by reference.
         unsafe
-            region := mem.alloc(6, 0)
+            region := mem.cast(pool_take(self.spare, 6 * 8), 0)
             region.write(0)
             region.offset(1).write(0)
             region.offset(2).write(0)
@@ -3979,7 +4036,7 @@ fn Metal.run(
                 address(mem.cast(region, 0.to_u8())),
                 0,
             )
-            mem.free(region)
+            pool_give(self.spare, mem.cast(region, 0.to_u8()), 6 * 8)
         if found := self.timings
             mut timed := found
             timed.copy_ms = (time.mono_ns() - copying).to_float() / 1000000.0
@@ -4024,8 +4081,8 @@ fn Metal.settle(mut self) ! MetalError
             # pass is recorded, so the two are timed apart: the time between
             # them is the program's, not the GPU's.
             shadow_ms := if first
-                != 0 then (gpu_seconds(first, "GPUEndTime") - gpu_seconds(first, "GPUStartTime")) * 1000.0 else 0.0
-            main_ms := (gpu_seconds(command, "GPUEndTime") - gpu_seconds(command, "GPUStartTime"))
+                != 0 then (gpu_seconds(first, self.time_to) - gpu_seconds(first, self.time_from)) * 1000.0 else 0.0
+            main_ms := (gpu_seconds(command, self.time_to) - gpu_seconds(command, self.time_from))
                 * 1000.0
             # The passes inside one encoder have no times of their own.
             cost.gpu_ms = shadow_ms + main_ms

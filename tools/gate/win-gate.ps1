@@ -149,6 +149,7 @@ function Finish-Suite($r) {
     Remove-Item -Recurse -Force $r.Tmp -ErrorAction SilentlyContinue
     # The gate prints `RED name` lines for what failed: a log with one is red whatever the exit status says.
     $redLines = @($lines | Where-Object { $_ -match '^RED ' })
+    $lines | Where-Object { $_ -match '^SKIPPED ' }
     if ($rc -eq 0 -and $redLines.Count -eq 0) { return }
     $script:fails++
     "RED $($r.Name)"

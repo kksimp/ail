@@ -54,16 +54,6 @@ fn Lower.lower_extern_dyn(mut self, f ast.FnDecl, name str, params List[int])
     if cs_needed(sig)
         lower_extern_cs(f, name, params, sig)
         return
-    mut ints := 0
-    mut floats := 0
-    for t in sig.params
-        if t == Ty.Float or t == Ty.F32
-            floats += 1
-        else
-            ints += 1
-    if ints > 6 or floats > 8
-        problem(f.pos, "`extern c fn {f.name}` takes more arguments than the C registers hold")
-        return
     lib := if e := f.ext then e.lib else none
     addr := self.ffi_bound(lib, f.name, f.pos)
     mut args := [addr]
@@ -74,7 +64,7 @@ fn Lower.lower_extern_dyn(mut self, f ast.FnDecl, name str, params List[int])
         else
             args.push(params[k])
     mut i := inst(-1, "icall", args)
-    i.name = "c"
+    i.name = c_call_name(sig)
     if not is_rt
         i.imm = call_pos(file, f.pos.line, f.pos.col)
     if sig.ret.is_unit()
@@ -161,7 +151,7 @@ fn Lower.lower_variadic(
     mut cargs := [addr]
     cargs.extend(vs)
     mut i := inst(-1, "icall", cargs)
-    i.name = if variadic then "cv{nfixed}" else "c"
+    i.name = if variadic then "cv{nfixed}" else c_call_name(sig)
     if not is_rt
         i.imm = call_pos(file, pos.line, pos.col)
     if sig.ret.is_unit()

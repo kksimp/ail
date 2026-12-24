@@ -1,0 +1,143 @@
+# stress.gc: the low-pause collector's sweep beside the program (mem.gc.11, ADR 1765). After a mark that began
+# with a quiet pool, an idle worker sweeps the heap while the threads run. Here the main thread and one task
+# allocate, grow lists in place (`he_extend` writes a large block's header while the worker may be clearing its
+# mark) and drop values, with delays of varying length so the sweeps meet every phase of that work; a child
+# process is started now and then, and the program ends without waiting for a sweep. Every kept record's name
+# is checked against its id and every grown list against its formula, so a block freed while in use or a lost
+# mark fails. The gate builds this program low-pause as well and runs it under `AIL_GC_VERIFY=snapshot-poison`,
+# which reports an unmarked object at the end of a mark and fills freed blocks with a word that is no address.
+
+use std.gc
+use std.io
+use std.proc
+use std.time
+
+struct Rec
+    id int
+    name str
+    kids List[int]
+
+fn make_rec(i int) Rec
+    Rec(id: i, name: "rec{i}", kids: [i, i + 1, i + 2])
+
+## A delay of 0 to about 300 microseconds, now and then a millisecond's sleep: `seed` picks it.
+fn delay(seed int) int
+    x := (seed % 1000003 * 1103515245 + 12345) % 2147483648
+    n := x / 65536 % 4096
+    mut acc := 0
+    for i in 0..n * 16
+        acc += i % 7
+    if n % 97 == 0
+        time.sleep_ms(1)
+    acc.bit_and(1)
+
+fn audit(live List[Rec], grown List[List[str]], names List[str], towers List[List[str]], base int) int
+    mut bad := 0
+    for k in 0..towers.len()
+        for i in 0..towers[k].len()
+            if towers[k][i] != "t{base + k}-{i}"
+                bad += 1
+    for r in live
+        if r.name != "rec{r.id}" or r.kids.len() != 3 or r.kids[2] != r.id + 2
+            if bad < 1
+                print("FAIL record {r.id} holds the name {r.name}")
+            bad += 1
+    for k in 0..grown.len()
+        for i in 0..grown[k].len()
+            if i % 61 == 0 and grown[k][i] != "g{base + k * 7 + i}"
+                bad += 1
+    for i in 0..names.len()
+        if i % 257 == 0 and names[i] != "n{base + i}"
+            bad += 1
+    bad
+
+## Lists of strings that each grow in place past a page several times before they are dropped: a lost
+## header write hides their newest strings from the next mark, a mark left set hides all of them.
+GROWN := 40
+
+## Lists that hold a few strings and double their room every round, from a few pages to `TOWER_MOST` elements,
+## and then start again: most of the in-place growth of this program, at every place in the heap. One that ends
+## where the pages already swept begin, with free pages behind it, could grow while it is not swept itself.
+TOWERS := 24
+TOWER_MOST := 131072
+
+fn tower(base int, k int) List[str]
+    mut t := List[str]()
+    for i in 0..40
+        t.push("t{base + k}-{i}")
+    t.reserve(4096 - 40)
+    t
+
+## Rounds of: a batch of records, some kept; the `GROWN` lists and a list of strings grown in place; the kept data cut back or dropped; a delay.
+fn churn(base int, rounds int, per int) int
+    mut live := List[Rec]()
+    mut grown := List[List[str]]()
+    for _ in 0..GROWN
+        grown.push(List[str]())
+    mut names := List[str]()
+    mut towers := List[List[str]]()
+    mut room := List[int]()
+    for k in 0..TOWERS
+        towers.push(tower(base, k))
+        room.push(4096)
+    mut bad := 0
+    for rd in 0..rounds
+        for i in 0..per
+            r := make_rec(base + rd * per + i)
+            if i % 4 == 0
+                live.push(r)
+        for k in 0..GROWN
+            for _ in 0..200
+                grown[k].push("g{base + k * 7 + grown[k].len()}")
+            if grown[k].len() > 9000 + k * 200
+                grown[k] = List[str]()
+        for k in 0..TOWERS
+            if (rd + k) % 3 == 0
+                if room[k] >= TOWER_MOST
+                    towers[k] = tower(base, k)
+                    room[k] = 4096
+                else
+                    # One more than fits: the list doubles its room, in place where the pages behind it are free.
+                    towers[k].reserve(room[k] - 39)
+                    room[k] = room[k] * 2
+        for _ in 0..600
+            names.push("n{base + names.len()}")
+        bad += delay(base + rd).bit_and(0)
+        # `gc.stats()` ends a sweep at once: it waits for the range a worker has in hand.
+        if rd % 40 == 39 and (gc.stats().get("collections") else 0) < 0
+            bad += 1
+        if live.len() > 160000
+            live = live.take(80000)
+        if names.len() > 60000
+            names = List[str]()
+        if rd % 5 == 4
+            bad += audit(live, grown, names, towers, base)
+    bad + audit(live, grown, names, towers, base)
+
+fn side(base int, rounds int, out Channel[int])
+    out.send(churn(base, rounds, 300))
+
+fn idle()
+    return
+
+fn main() !
+    # Workers that sleep: they mark and sweep beside the two threads that allocate.
+    g := TaskGroup()
+    for _ in 0..3
+        g.add(spawn idle())
+    g.wait_all()?
+    mut bad := 0
+    for k in 0..6
+        out := Channel[int](1)
+        t := TaskGroup()
+        t.add(spawn side(k * 10000000 + 5000000, 250, out))
+        bad += churn(k * 10000000, 250, 500)
+        t.wait_all()?
+        bad += out.recv() else 1
+        # A child while the collector may be between a mark and the end of its sweep. Where the
+        # command does not exist the error is all that happens.
+        _ := proc.run("echo", ["sweep"]) else proc.Output(status: 0, out: "", err: "")
+    if bad > 0
+        print("STRESS RED {bad} values wrong")
+        io.exit(1)
+    print("STRESS GREEN")
