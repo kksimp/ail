@@ -86,6 +86,20 @@ fn Checker.consume(mut self, e ast.Expr, t Ty)
                     )
         # type.enum.3: `E.V` is a new value, not a part of something called `E`.
         Member(_, _, at) if (symbols.get(pos_key(at)) else "").starts_with("variant:") => return
+        # `o?` and `o else y` give what `o` holds, or `y`.
+        Try(x, _, _) => self.take(x, rule)
+        OrElse(x, other, _) =>
+            self.take(x, rule)
+            match other
+                Fallback(y) => self.take(y, rule)
+                _ => return
+        Index(recv, i, at) if is_range(i) and place_root(recv) != none =>
+            err_help(
+                "own.uniq.10",
+                at,
+                "a slice would copy list elements, and they are unique",
+                "read the elements where they are, or take them out with `xs.remove_at(i)`",
+            )
         _ =>
             root := place_root(e) else return
             if rule == "own.move.2" or rule == "own.move.6"

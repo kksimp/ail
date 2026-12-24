@@ -99,7 +99,8 @@ fn Lower.uniq_flag(mut self, key str)
 ## released where its block ends. A borrowed binding (a parameter, a `for`
 ## variable) never is.
 fn Lower.uniq_declared(mut self, name str)
-    if not self.uniq_on() or facts.defers.len() == 0 or uniq.quiet
+    # A hidden name (`#vr3`) holds what something else owns: the list `xs.count(|x| ..)` reads.
+    if not self.uniq_on() or facts.defers.len() == 0 or uniq.quiet or name.starts_with("#")
         return
     key := lookup(name) else return
     ty := var_ty[key]
@@ -144,6 +145,9 @@ fn Lower.uniq_take(mut self, e ast.Expr)
             fk := uniq.flags.get("{fname}|{key}") else return
             write_var(fk, cur, konst(0, Ty.Bool))
             unwind_disarm(key)
+        # `o?` and `o else ..` give what the optional `o` holds.
+        Try(x, _, _) => self.uniq_take(x)
+        OrElse(x, _, _) => self.uniq_take(x)
         _ => return
 
 ## `recv.m(...)` on a `move self` method `key` moves the receiver away
@@ -216,6 +220,15 @@ fn Lower.uniq_replace(mut self, key str, ty Ty)
     # The same flag, not a new one: the release at the block's end is also
     # reached by the ways that went past this assignment.
     write_var(fk, cur, konst(1, Ty.Bool))
+
+## `name` is `v`, an element that its list keeps: the variable of a key function (own.uniq.9).
+fn Lower.lend_elem(mut self, name str, ty Ty, v int)
+    was := uniq.quiet
+    uniq.quiet = true
+    declare(name, ty, v)
+    uniq.quiet = was
+    if self.is_uniq(ty)
+        borrowed.add(lookup(name) else "")
 
 # ---- release ----
 
