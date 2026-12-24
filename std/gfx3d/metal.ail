@@ -72,6 +72,9 @@ SHADERS := """
     struct V \{ float4 pos [[position]]; float3 n; float3 s; float2 uv; float3 world;
                float4 mat [[flat]]; float4 color [[flat]]; float3 dir [[flat]]; float3 tint;
                float3 ambient [[flat]]; float3 sun [[flat]]; };
+    // The effects this copy of the mesh shader is built with, added up as
+    // gfx3d.EXTRA_* (Scene.lit_extras): a scene without one runs no code of it.
+    constant int fx_set [[function_constant(0)]];
     static float3 rgb_of(float packed) \{
         uint c = uint(packed);
         return float3(float((c >> 16) & 255), float((c >> 8) & 255), float(c & 255)) / 255.0;
@@ -222,7 +225,7 @@ SHADERS := """
         int veil = int(in.mat.z + 0.5) >> 20;
         float sheer = cut;
         if (veil > 0) cut = 0.0;
-        if (cut < 0.0) \{
+        if ((fx_set & 4) != 0 && cut < 0.0) \{
             // The sky (std.gfx3d.56): the surroundings at their sharpest along
             // the line of sight, graded as light is and clear of fog.
             float3 sky = around.sample(smooth, in.world - f.eye.xyz, level(0.0)).rgb;
@@ -241,7 +244,7 @@ SHADERS := """
         // The picture in patches 8 times its size (std.gfx3d.66,
         // gfx3d.patch_tint): mat.z from 4096 up, in 255ths.
         float patches = float(maps >> 12) / 255.0;
-        if (patches > 0.0) \{
+        if ((fx_set & 2) != 0 && patches > 0.0) \{
             float3 wide = picture.sample(smooth, in.uv * 0.125, gradient2d(dfdx(in.uv) * 0.125, dfdy(in.uv) * 0.125)).rgb;
             float3 mean = max(picture.sample(smooth, in.uv, level(100.0)).rgb, float3(1.0 / 255.0));
             sampled.rgb = saturate(sampled.rgb * (1.0 + patches * (wide / mean - 1.0)));
@@ -309,13 +312,16 @@ SHADERS := """
             // The first square of the map that the place lies in, 8 texels
             // from its edge, else the last (std.gfx3d.43, gfx3d.shadow_slots).
             // The map's first row is at y = 1.
+            // A map of one square has it in every slot: the last is read.
             int k = 9;
-            for (int slot = 0; slot < 9; slot += 3) \{
-                float2 t = in.s.xy * f.steps[slot].xy + f.steps[slot].zw;
-                float4 ends = f.steps[slot + 1];
-                if (t.x >= ends.x + 8.0 && t.x <= ends.z - 7.0 && t.y >= ends.y + 8.0 && t.y <= ends.w - 7.0) \{
-                    k = slot;
-                    break;
+            if ((fx_set & 64) != 0) \{
+                for (int slot = 0; slot < 9; slot += 3) \{
+                    float2 t = in.s.xy * f.steps[slot].xy + f.steps[slot].zw;
+                    float4 ends = f.steps[slot + 1];
+                    if (t.x >= ends.x + 8.0 && t.x <= ends.z - 7.0 && t.y >= ends.y + 8.0 && t.y <= ends.w - 7.0) \{
+                        k = slot;
+                        break;
+                    }
                 }
             }
             float2 place = in.s.xy * f.steps[k].xy + f.steps[k].zw;
@@ -339,7 +345,7 @@ SHADERS := """
         float3 lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share);
         // The surroundings' light from where the surface faces
         // (std.gfx3d.60): extra.x is how much, sky.z their blurriest copy.
-        if (f.extra.x > 0.0 && f.sky.z >= 0.0) \{
+        if ((fx_set & 8) != 0 && f.extra.x > 0.0 && f.sky.z >= 0.0) \{
             float3 soft = around.sample(smooth, n, level(f.sky.z)).rgb;
             if (f.haze.w > 0.5) soft = pow(soft, float3(2.2));
             lit += soft * f.extra.x;
@@ -353,7 +359,7 @@ SHADERS := """
             gloss = 1.0 + (gloss - 1.0) * (1.0 - roughness);
         }
         // Rain (std.gfx3d.49, gfx3d.soaked): sky.y is the wetness.
-        float wet = min(max(f.sky.y, 0.0), 1.0) * min(max(n.y, 0.0), 1.0);
+        float wet = (fx_set & 512) != 0 ? min(max(f.sky.y, 0.0), 1.0) * min(max(n.y, 0.0), 1.0) : 0.0;
         shine += max(0.5 - shine, 0.0) * wet;
         gloss += max(48.0 + 464.0 * wet * wet * wet * wet - gloss, 0.0) * wet;
         int count = int(f.flags.z);
@@ -370,7 +376,7 @@ SHADERS := """
                 float facing = dot(n, l);
                 if (facing <= 0.0 && through <= 0.0) continue;
                 float fade = (1.0 - far / reach) * (1.0 - far / reach);
-                if (k < casting && reach > 0.05) \{
+                if ((fx_set & 1) != 0 && k < casting && reach > 0.05) \{
                     // The first lamps cast shadows (std.gfx3d.58): the 9 texels
                     // around the place in the lamp's square that faces it
                     // (gfx3d.cube_side, lamp_face_at, lamp_depth, lamp_bias).
@@ -425,20 +431,22 @@ SHADERS := """
                 float h = dot(n, normalize(sight - in.dir / strength));
                 if (h > 0.0) mirrored += in.sun * (shine * share * strength * pow(h, gloss));
             }
-            // The sky's light, mirrored (std.gfx3d.48, gfx3d.sky_mirror).
-            float facing_eye = dot(n, sight);
-            float grazing = 1.0 - min(abs(facing_eye), 1.0);
-            float high_up = min(max(0.5 + (2.0 * facing_eye * n.y - sight.y) * (0.5 + 0.125 * gloss), 0.0), 1.0);
-            float3 seen_sky = in.ambient - f.more.yzw * (1.0 - high_up);
-            if (f.sky.z >= 0.0) \{
-                // Surroundings stand in for the two colors (std.gfx3d.50), at
-                // the copy gfx3d.mirror_level names, in linear light under a grade.
-                float dull = 1.0 - min(max(gloss, 0.0), 64.0) / 64.0;
-                seen_sky = around.sample(smooth, n * (2.0 * facing_eye) - sight, level(dull * dull * f.sky.z)).rgb;
-                if (f.haze.w > 0.5) seen_sky = pow(seen_sky, float3(2.2));
+            if ((fx_set & 128) != 0) \{
+                // The sky's light, mirrored (std.gfx3d.48, gfx3d.sky_mirror).
+                float facing_eye = dot(n, sight);
+                float grazing = 1.0 - min(abs(facing_eye), 1.0);
+                float high_up = min(max(0.5 + (2.0 * facing_eye * n.y - sight.y) * (0.5 + 0.125 * gloss), 0.0), 1.0);
+                float3 seen_sky = in.ambient - f.more.yzw * (1.0 - high_up);
+                if (f.sky.z >= 0.0) \{
+                    // Surroundings stand in for the two colors (std.gfx3d.50), at
+                    // the copy gfx3d.mirror_level names, in linear light under a grade.
+                    float dull = 1.0 - min(max(gloss, 0.0), 64.0) / 64.0;
+                    seen_sky = around.sample(smooth, n * (2.0 * facing_eye) - sight, level(dull * dull * f.sky.z)).rgb;
+                    if (f.haze.w > 0.5) seen_sky = pow(seen_sky, float3(2.2));
+                }
+                mirrored += seen_sky
+                            * (f.sky.x * shine * (0.25 + 0.75 * grazing * grazing * grazing * grazing * grazing));
             }
-            mirrored += seen_sky
-                        * (f.sky.x * shine * (0.25 + 0.75 * grazing * grazing * grazing * grazing * grazing));
         }
         float3 base = in.color.rgb * sampled.rgb * in.tint;
         /*PAINT*/
@@ -455,7 +463,7 @@ SHADERS := """
         float3 done = saturate(base * left * (lit + added) + mirrored + given);
         // Grade (std.gfx3d.39): haze.z is the exposure, haze.w the tone, 0 for
         // none, 1 clamp, 2 Reinhard, 3 filmic.
-        if (f.haze.w > 0.5) \{
+        if ((fx_set & 16) != 0 && f.haze.w > 0.5) \{
             float3 v = (pow(base, float3(2.2)) * left * (lit + added) + mirrored + pow(given, float3(2.2)))
                        * f.haze.z;
             if (f.haze.w > 2.5)
@@ -465,7 +473,7 @@ SHADERS := """
             done = pow(saturate(v), float3(1.0 / 2.2));
         }
         // Fog (std.gfx3d.38): fog is (color, start), haze (density, falloff).
-        if (f.haze.x > 0.0 && f.eye.w > 0.0) \{
+        if ((fx_set & 32) != 0 && f.haze.x > 0.0 && f.eye.w > 0.0) \{
             float far = max(length(f.eye.xyz - in.world) - f.fog.w, 0.0);
             float thick = f.haze.x * exp(-f.haze.y * max(in.world.y, 0.0));
             // A veil that adds its light fades in fog, towards no color.
@@ -1115,6 +1123,25 @@ struct Coming
     skin int
     indices int
 
+## The mesh shader's effects, added up as `gfx3d.EXTRA_*`: all of them, which
+## draws any frame correctly, and those a set of pipelines is told apart by.
+## Cut-outs are not among them: a solid item with no cut-off has its own
+## pipeline already.
+FX_FULL := 1023
+FX_TOLD := 1023 - 256
+
+## The mesh pipelines whose shader has the code of only the effects in `mask`
+## (`gfx3d.Scene.lit_extras`), so that a frame without an effect runs none of
+## its code. `Metal.prepare` makes a set whole; else one pipeline a frame is
+## made from the first frame that asks, and the frame draws with the
+## pipelines of every effect until the set is whole.
+struct LitSet
+    mask int
+    ## Solid with cut-outs, solid whole, see-through, veil; the same four for
+    ## meshes that bend; then four for each shader as `Metal.painted` has
+    ## them. 0 where one is not made yet.
+    pipes List[int]
+
 ## The device, the pipelines, the textures of the last size drawn and the
 ## meshes uploaded so far.
 pub struct Metal
@@ -1186,6 +1213,12 @@ pub struct Metal
     ## Each shader's pipelines (std.gfx3d.41): solid, see-through, then the
     ## same two for meshes that bend.
     painted List[List[int]] = []
+    ## Each shader's library, for the pipelines of other sets of effects.
+    paint_libs List[int] = []
+    ## The mesh pipelines built with fewer effects than all (see `LitSet`),
+    ## and the set this frame draws with, -1 for the pipelines above.
+    lit_sets List[LitSet] = []
+    lit_now int = -1
     ## What ambient occlusion needs (std.gfx3d.45): the pipelines that write
     ## the depths, the shares and the frame times the shares, made for the
     ## first frame that asks, and the two pictures between them, of the
@@ -1298,6 +1331,9 @@ pub struct Metal
     wipe_pso int = 0
     wipe_depth int = 0
     keeps_lamps bool = true
+    ## Whether a frame may draw with the pipelines of its own set of effects
+    ## (`LitSet`); `AIL_3D_SETS=0` keeps the pipelines of every effect.
+    sets bool = true
     ## A mesh's first three buffers go to the encoder in one call
     ## (`AIL_3D_BIND_RANGE=0`: one call each).
     ranged bool = true
@@ -1564,6 +1600,25 @@ pub fn library_source() str
         )
     "{SHADERS}\n{whole}"
 
+## The mesh shader `name` of `library` with the code of `effects` alone: the
+## value of its function constant `fx_set`. MTLDataTypeInt is 29.
+fn mesh_function(library int, name str, effects int) int
+    values := msg0(class_of("MTLFunctionConstantValues"), "new")
+    unsafe
+        held := mem.alloc(1, 0)
+        held.write(effects)
+        msg3(values, "setConstantValue:type:atIndex:", address(mem.cast(held, 0.to_u8())), 29, 0)
+        made := msg3(
+            library,
+            "newFunctionWithName:constantValues:error:",
+            ns_string(name),
+            values,
+            0,
+        )
+        mem.free(held)
+        msg0(values, "release")
+        made
+
 fn pipeline(
     device int,
     library int,
@@ -1573,10 +1628,16 @@ fn pipeline(
     covered bool = false,
     whole bool = false,
     veil bool = false,
+    effects int = 1023,
 ) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
     vf := msg1(library, "newFunctionWithName:", ns_string(vertex))
-    ff := msg1(library, "newFunctionWithName:", ns_string(fragment))
+    ff := if fragment == "mesh_f"
+        or fragment == "mesh_whole_f" then mesh_function(library, fragment, effects) else msg1(
+            library,
+            "newFunctionWithName:",
+            ns_string(fragment),
+        )
     if desc == 0 or vf == 0 or ff == 0
         return MetalError(why: "std.gfx3d.8: cannot load the shader `{vertex}`")
     msg1(desc, "setVertexFunction:", vf)
@@ -1807,6 +1868,7 @@ pub fn open() Metal ! MetalError
         lamp_keep: gfx3d.LampKeep(),
         clocks: (env.get("AIL_3D_CLOCKS") else "") != "",
         keeps_lamps: (env.get("AIL_3D_LAMP_KEEP") else "") != "0",
+        sets: (env.get("AIL_3D_SETS") else "") != "0",
         ranged: (env.get("AIL_3D_BIND_RANGE") else "") != "0",
         tiles: tile_memory(device),
         enlarges: metalfx(device),
@@ -2685,12 +2747,108 @@ pub fn Metal.add_shader(mut self, code List[int]) ! MetalError
         mem.free(err)
         if library == 0
             return MetalError(why: "std.gfx3d.41: {why}")
+    self.paint_libs.push(library)
     self.painted.push([
         pipeline(self.device, library, "mesh_v", "mesh_f", false, covered: true)?,
         pipeline(self.device, library, "mesh_v", "mesh_f", true)?,
         pipeline(self.device, library, "mesh_bent_v", "mesh_f", false, covered: true)?,
         pipeline(self.device, library, "mesh_bent_v", "mesh_f", true)?,
     ])
+
+## Where in `lit_sets` the set of `mask` is, added empty when it is new.
+fn Metal.lit_set(mut self, mask int) int
+    for i in 0..self.lit_sets.len()
+        if self.lit_sets[i].mask == mask
+            return i
+    self.lit_sets.push(LitSet(mask: mask, pipes: []))
+    self.lit_sets.len() - 1
+
+## The pipeline at `slot` of a `LitSet` of `mask`.
+fn Metal.lit_pipe(self, mask int, slot int) int ! MetalError
+    if slot < 8
+        vertex := if slot >= 4 then "mesh_bent_v" else "mesh_v"
+        part := slot % 4
+        if part == 0
+            return pipeline(
+                self.device,
+                self.library,
+                vertex,
+                "mesh_f",
+                false,
+                covered: true,
+                effects: mask,
+            )
+        if part == 1
+            return pipeline(
+                self.device,
+                self.library,
+                vertex,
+                "mesh_whole_f",
+                false,
+                whole: true,
+                effects: mask,
+            )
+        return pipeline(
+            self.device,
+            self.library,
+            vertex,
+            "mesh_f",
+            true,
+            veil: part == 3,
+            effects: mask,
+        )
+    part := (slot - 8) % 4
+    pipeline(
+        self.device,
+        self.paint_libs[(slot - 8) / 4],
+        if part >= 2 then "mesh_bent_v" else "mesh_v",
+        "mesh_f",
+        part % 2 == 1,
+        covered: part % 2 == 0,
+        effects: mask,
+    )
+
+## Makes up to `most` of the pipelines the set `at` still lacks, and says
+## whether it is whole. Those for meshes that bend wait for the first bent
+## frame, as the pipelines of every effect do.
+fn Metal.build_lit(mut self, at int, most int) bool ! MetalError
+    mask := self.lit_sets[at].mask
+    total := 8 + 4 * self.paint_libs.len()
+    while self.lit_sets[at].pipes.len() < total
+        self.lit_sets[at].pipes.push(0)
+    mut left := most
+    for n in 0..total
+        if self.lit_sets[at].pipes[n] != 0 or (n >= 4 and n < 8 and self.bent_pso == 0)
+            continue
+        if left <= 0
+            return false
+        made := self.lit_pipe(mask, n)?
+        self.lit_sets[at].pipes[n] = made
+        left -= 1
+    true
+
+## Chooses the mesh pipelines for `scene`: those with the code of just the
+## effects it uses once they are all made, one a frame; until then those of
+## every effect, which draw the same picture.
+fn Metal.choose_lit(mut self, scene gfx3d.Scene) ! MetalError
+    self.lit_now = -1
+    mask := scene.lit_extras() & FX_TOLD
+    if mask == FX_TOLD or not self.sets
+        return
+    at := self.lit_set(mask)
+    if self.build_lit(at, 1)?
+        self.lit_now = at
+
+## Makes now what the first `w` by `h` frame of `scene` would make: the
+## frame's pictures and the mesh pipelines for the set of effects it uses, so
+## that no frame waits for them (std.gfx3d.63).
+pub fn Metal.prepare(mut self, scene gfx3d.Scene, w int, h int) ! MetalError
+    if w <= 0 or h <= 0
+        return MetalError(why: "a picture needs a positive size")
+    self.resize(w, h)?
+    mask := scene.lit_extras() & FX_TOLD
+    if mask != FX_TOLD
+        _ := self.build_lit(self.lit_set(mask), 1000000)?
 
 ## The source of the mesh shaders in which the shader with `code` gives the
 ## surface its color.
@@ -3785,6 +3943,7 @@ fn Metal.run(
     c2 := time.mono_ns()
     self.hold_records(plan.records)?
     self.hold_bones(plan.joints)?
+    self.choose_lit(scene)?
     records, groups := scene.sparks()
     self.hold_sparks(records)?
     c3 := time.mono_ns()
@@ -3885,6 +4044,20 @@ fn Metal.run(
             veiled := scene.items[run.item].veil != none and at_veil < self.veil_psos.len()
             if veiled
                 chosen = self.veil_psos[at_veil]
+            if self.lit_now >= 0
+                # The same pipeline of the set built for this scene's effects.
+                mut slot := (if run.bends then 4 else 0)
+                    + (if veiled then 3 elif blending then 2 elif whole then 1 else 0)
+                if not veiled
+                    if at := item.shader
+                        if at < self.painted.len()
+                            slot = 8
+                                + 4 * at
+                                + (if run.bends then 2 else 0)
+                                + (if blending then 1 else 0)
+                if slot < self.lit_sets[self.lit_now].pipes.len()
+                    and self.lit_sets[self.lit_now].pipes[slot] != 0
+                    chosen = self.lit_sets[self.lit_now].pipes[slot]
             if blending and veiled != unculled
                 unculled = veiled
                 msg1(enc, "setCullMode:", if veiled then 0 else 2)
