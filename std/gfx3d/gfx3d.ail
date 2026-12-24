@@ -1442,13 +1442,17 @@ pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
     # knows whether the pixel is hidden, so what can hide it is drawn first.
     mut turn := [k for k in 0..out.len()]
     turn.sort(by: |k| keys[k] + (keys[k] & 1) * 0x100000000000000)
-    mut sorted := List[Batch]()
-    sorted.reserve(out.len() + clear.len())
-    for k in turn
-        sorted.push(out[k])
+    # In place: batch `turn[i]` goes to place `i` by swaps, so no batch's list of items is copied. A place
+    # before `i` has already given its batch away; where it went is where the chain of `turn` ends.
+    for i in 0..turn.len()
+        mut from := turn[i]
+        while from < i
+            from = turn[from]
+        out.swap(i, from)
+    out.reserve(out.len() + clear.len())
     for batch in clear
-        sorted.push(batch)
-    sorted
+        out.push(batch)
+    out
 
 ## The bytes of one instance's record.
 pub INSTANCE_BYTES := 160
