@@ -322,6 +322,54 @@ fn gsc_edges()
 ## value until the block is reused.
 GSC_POISON := 7740398493674204011
 
+## `snapshot-poison` also holds a thread for `n` spin-wait hints (some tens of nanoseconds each) between a read and the write that
+## depends on it: when a worker has just taken a range to sweep, and before it says the range is swept
+## (gc_bg.ail). A missing check or wait there loses its race within a few runs of tests/stress/gc_lowpause_sweep.ail instead of once in millions.
+fn gsc_widen(n int)
+    if hs(H_SNAPCHECK) == 3
+        for _ in 0..n
+            cpu_pause()
+
+## `snapshot-poison` holds `he_extend` between reading the header `h` at `at` and writing it for as long as a
+## mark runs that has not reached the block (at most `GSC_HOLD` spin-wait hints), so the marker's write lands
+## in between about ten times a run of tests/stress/gc_lowpause_sweep.ail: a plain store there takes the mark
+## off a reachable block, which the check at the end of the mark reports.
+GSC_HOLD := 30000000
+
+fn gsc_marked(at int, h int)
+    if hs(H_SNAPCHECK) != 3 or h.bit_and(256) != 0
+        return
+    mut n := 0
+    while n < GSC_HOLD and hs(H_MARKING) != 0 and load64(at) == h
+        cpu_pause()
+        n += 1
+
+## `snapshot-poison` holds `he_extend` while the `np`-page block at page `first` lies inside the pages a sweep
+## still owes (at most `GSC_HOLD` hints): it goes on when the sweep, which comes down from the top, has reached
+## the block's end. Only then can the pages behind an owed block be free ones, so only then would a growth in
+## place that must not happen get as far as its writes (`gsc_held`).
+fn gsc_reach(first int, np int)
+    if hs(H_SNAPCHECK) != 3
+        return
+    mut n := 0
+    while n < GSC_HOLD and first >= hs(H_SWCUR) and first + np < hs(H_SWTOP)
+        cpu_pause()
+        n += 1
+
+## Called before `he_extend` writes the page-table entry and the header of the block whose first page is
+## `first`. With threads no one but the sweeper touches those while the block's page is owed (ADR 1765): a
+## worker reads them outside the lock. The race itself needs a write inside a few nanoseconds, so no run
+## would show it; `snapshot-poison` checks the rule instead.
+fn gsc_held(first int)
+    if hs(H_SNAPCHECK) != 3 or load64(global(MULTI)) == 0 or first < hs(H_SWCUR) or first >= hs(H_SWTOP)
+        return
+    flush()
+    out_str("gc verify snapshot: a block in a page not swept yet grew in place: page ")
+    out_int(first)
+    out_str(" (ADR 1765)\n")
+    flush_to(2)
+    sys_exit(70)
+
 fn gsc_fill(from int, to int)
     mut a := from
     while a < to

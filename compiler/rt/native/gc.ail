@@ -504,14 +504,9 @@ fn gc_sweep_range(r int, from int, to int)
             pi += 1
         elif tag == 2
             np := t.shr(8)
-            mut h := load64(pb)
+            h := load64(pb)
             if h.bit_and(256) != 0
-                # `he_extend` may write this header's size now, when a worker sweeps
-                # beside the program (gc_bg.ail): swap, never a plain store.
-                mut seen := atomic_cas(pb, h, h.bit_xor(256))
-                while seen != h
-                    h = seen
-                    seen = atomic_cas(pb, h, h.bit_xor(256))
+                store64(pb, h.bit_xor(256))
                 live += np * PAGE
                 k := h.bit_and(255)
                 if k == KIND_STR or k == KIND_BYTES or k == KIND_ATOMIC

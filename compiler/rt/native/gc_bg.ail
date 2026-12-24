@@ -24,8 +24,8 @@
 ## of a dead large block that starts in it. What else may touch those pages
 ## while it runs, and why it cannot, is listed in ADR 1765: block headers are
 ## written by allocation (never in a page still owed), by the marker (no mark
-## runs while pages are owed) and by `he_extend`, which swaps (`atomic_cas`)
-## as the sweep of a large block does; page-table entries of owed pages are
+## runs while pages are owed) and by `he_extend`, which leaves a block in an
+## owed page as it is (`he_pages`); page-table entries of owed pages are
 ## written by nobody else.
 ##
 ## Handing a range over is always a lock or an atomic word: the worker's
@@ -111,7 +111,11 @@ fn gc_bg_step() bool
     unlock(global(ALLOC_LOCK))
     if from < 0
         return false
+    gsc_widen(8000)
+    t0 := hg_now()
     gc_sweep_range(hs(H_GSBUF) + 8 * GS_W * 2, from, to)
+    took := hg_now() - t0
+    gsc_widen(4000)
     # The release store that hands the range over: every store of the sweep is before it.
     atomic_store(m + 8 * H_SWBG, mine + 1)
     lock(global(ALLOC_LOCK))
@@ -119,6 +123,10 @@ fn gc_bg_step() bool
     # Not when a stop or `gc_bg_take` joined it while this thread waited for the lock.
     if hs(H_SWBG) == mine + 1
         gc_bg_join(mine + 1)
+    # This thread's sweeping is time spent collecting, as the stop it replaces was for every
+    # thread it held (`hg_pause`): the goal follows that share (mem.gc.5).
+    if took > 0
+        hset(HG_GC, hs(HG_GC) + took)
     atomic_store(global(ALLOC_OWNER), 0)
     unlock(global(ALLOC_LOCK))
     true

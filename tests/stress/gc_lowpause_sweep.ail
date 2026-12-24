@@ -7,6 +7,7 @@
 # mark fails. The gate builds this program low-pause as well and runs it under `AIL_GC_VERIFY=snapshot-poison`,
 # which reports an unmarked object at the end of a mark and fills freed blocks with a word that is no address.
 
+use std.gc
 use std.io
 use std.proc
 use std.time
@@ -30,47 +31,88 @@ fn delay(seed int) int
         time.sleep_ms(1)
     acc.bit_and(1)
 
-fn audit(live List[Rec], grown List[int], names List[str], base int) int
+fn audit(live List[Rec], grown List[List[str]], names List[str], towers List[List[str]], base int) int
     mut bad := 0
+    for k in 0..towers.len()
+        for i in 0..towers[k].len()
+            if towers[k][i] != "t{base + k}-{i}"
+                bad += 1
     for r in live
         if r.name != "rec{r.id}" or r.kids.len() != 3 or r.kids[2] != r.id + 2
             if bad < 1
                 print("FAIL record {r.id} holds the name {r.name}")
             bad += 1
-    for i in 0..grown.len()
-        if grown[i] != base + i * 3
-            bad += 1
+    for k in 0..grown.len()
+        for i in 0..grown[k].len()
+            if i % 61 == 0 and grown[k][i] != "g{base + k * 7 + i}"
+                bad += 1
     for i in 0..names.len()
         if i % 257 == 0 and names[i] != "n{base + i}"
             bad += 1
     bad
 
-## Rounds of: a batch of records, some kept; two lists grown in place past a page many times over, one of
-## numbers and one of strings; the kept data cut back or dropped; a delay.
+## Lists of strings that each grow in place past a page several times before they are dropped: a lost
+## header write hides their newest strings from the next mark, a mark left set hides all of them.
+GROWN := 40
+
+## Lists that hold a few strings and double their room every round, from a few pages to `TOWER_MOST` elements,
+## and then start again: most of the in-place growth of this program, at every place in the heap. One that ends
+## where the pages already swept begin, with free pages behind it, could grow while it is not swept itself.
+TOWERS := 24
+TOWER_MOST := 131072
+
+fn tower(base int, k int) List[str]
+    mut t := List[str]()
+    for i in 0..40
+        t.push("t{base + k}-{i}")
+    t.reserve(4096 - 40)
+    t
+
+## Rounds of: a batch of records, some kept; the `GROWN` lists and a list of strings grown in place; the kept data cut back or dropped; a delay.
 fn churn(base int, rounds int, per int) int
     mut live := List[Rec]()
-    mut grown := List[int]()
+    mut grown := List[List[str]]()
+    for _ in 0..GROWN
+        grown.push(List[str]())
     mut names := List[str]()
+    mut towers := List[List[str]]()
+    mut room := List[int]()
+    for k in 0..TOWERS
+        towers.push(tower(base, k))
+        room.push(4096)
     mut bad := 0
     for rd in 0..rounds
         for i in 0..per
             r := make_rec(base + rd * per + i)
             if i % 4 == 0
                 live.push(r)
-        for _ in 0..3000
-            grown.push(base + grown.len() * 3)
+        for k in 0..GROWN
+            for _ in 0..200
+                grown[k].push("g{base + k * 7 + grown[k].len()}")
+            if grown[k].len() > 9000 + k * 200
+                grown[k] = List[str]()
+        for k in 0..TOWERS
+            if (rd + k) % 3 == 0
+                if room[k] >= TOWER_MOST
+                    towers[k] = tower(base, k)
+                    room[k] = 4096
+                else
+                    # One more than fits: the list doubles its room, in place where the pages behind it are free.
+                    towers[k].reserve(room[k] - 39)
+                    room[k] = room[k] * 2
         for _ in 0..600
             names.push("n{base + names.len()}")
         bad += delay(base + rd).bit_and(0)
+        # `gc.stats()` ends a sweep at once: it waits for the range a worker has in hand.
+        if rd % 40 == 39 and (gc.stats().get("collections") else 0) < 0
+            bad += 1
         if live.len() > 160000
             live = live.take(80000)
-        if grown.len() > 400000
-            grown = List[int]()
         if names.len() > 60000
             names = List[str]()
         if rd % 5 == 4
-            bad += audit(live, grown, names, base)
-    bad + audit(live, grown, names, base)
+            bad += audit(live, grown, names, towers, base)
+    bad + audit(live, grown, names, towers, base)
 
 fn side(base int, rounds int, out Channel[int])
     out.send(churn(base, rounds, 300))
