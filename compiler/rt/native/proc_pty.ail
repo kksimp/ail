@@ -284,8 +284,18 @@ fn pty_win_fn(name str) int
 ## `win_launch`'s last step for a pseudo console: the process handle, our pipe ends at
 ## `st + 32` and `+ 40`, the console at `st + PTY_ST_CON` and the process id at `+ 56`;
 ## 0 with the error slot set when it can't start. The child joins a job (`mw_job_new`
-## with `tree`), left at `st`, before it runs.
-fn pty_win_create(cmd str, app int, wline int, wenv int, wcwd int, st int, tree bool, at str) int
+## with `tree` and `limited`), left at `st`, before it runs.
+fn pty_win_create(
+    cmd str,
+    app int,
+    wline int,
+    wenv int,
+    wcwd int,
+    st int,
+    tree bool,
+    limited bool,
+    at str,
+) int
     create := pty_win_fn("CreatePseudoConsole")
     hp := alloc_z(32, KIND_BYTES, 1)
     # No end is inheritable: the console duplicates its own two.
@@ -349,7 +359,7 @@ fn pty_win_create(cmd str, app int, wline int, wenv int, wcwd int, st int, tree 
         elif code == 5
             kind = "permission"
         return proc_fail(cmd, kind, at)
-    store64(st, mw_job_new(load64(pi), tree))
+    store64(st, mw_job_new(load64(pi), tree, limited))
     import_call("ResumeThread", load64(pi + 8), 0, 0, 0)
     win_close_h(load64(pi + 8))
     store64(st + 32, load64(hp + 8))
