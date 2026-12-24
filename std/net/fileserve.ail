@@ -106,18 +106,29 @@ fn side(file str, ext str) Side
 fn http_date(ms int) str
     date.utc(ms).format("%a, %d %b %Y %H:%M:%S GMT")
 
-## The Unix milliseconds of an `IMF-fixdate`, or `none` for any other text.
+## The Unix milliseconds of an HTTP date in any of its three forms (RFC 9110 section 5.6.7), or `none`:
+## `Sun, 06 Nov 1994 08:49:37 GMT`, `Sunday, 06-Nov-94 08:49:37 GMT` and `Sun Nov  6 08:49:37 1994`.
 fn parse_http_date(text str) int?
-    parts := text.trim().split(" ")
-    if parts.len() != 6 or parts[5] != "GMT"
-        return none
-    day := parts[1].to_int() else
-        return none
-    month := MONTHS.index_of(parts[2]) else
-        return none
-    dd := "{day}".pad_left(2, '0')
-    mm := "{month + 1}".pad_left(2, '0')
-    dt := date.parse_iso("{parts[3]}-{mm}-{dd}T{parts[4]}Z") else err
+    parts := text.trim().split(" ").filter(|w| w != "")
+    if parts.len() == 6 and parts[5] == "GMT"
+        return date_ms(parts[3], parts[2], parts[1], parts[4])
+    if parts.len() == 4 and parts[3] == "GMT"
+        d := parts[1].split("-")
+        if d.len() != 3 or d[2].len() != 2
+            return none
+        # Two digits: 70 to 99 are the 1900s.
+        yy := digits(d[2])?
+        year := if yy >= 70 then 1900 + yy else 2000 + yy
+        return date_ms("{year}", d[1], d[0], parts[2])
+    if parts.len() == 5
+        return date_ms(parts[4], parts[1], parts[2], parts[3])
+    none
+
+fn date_ms(year str, month str, day str, clock str) int?
+    m := MONTHS.index_of(month)?
+    dd := "{digits(day)?}".pad_left(2, '0')
+    mm := "{m + 1}".pad_left(2, '0')
+    dt := date.parse_iso("{year}-{mm}-{dd}T{clock}Z") else err
         return none
     dt.unix_ms()
 
@@ -146,7 +157,7 @@ fn accepts(header str, coding str) bool
         if bits[0].trim().to_lower() != coding
             continue
         for q in bits[1..]
-            v := q.trim().strip_prefix("q=") else
+            v := q.trim().to_lower().strip_prefix("q=") else
                 continue
             if v.replace("0", "").replace(".", "") == ""
                 return false
@@ -160,32 +171,34 @@ struct Span
     lo int
     hi int
 
+## A number written with digits only, or `none`. One past any file's size is the largest `int`.
+fn digits(s str) int?
+    if s == "" or not s.chars().all(|c| c >= '0' and c <= '9')
+        return none
+    s.to_int() else 9223372036854775807
+
 fn parse_range(header str, size int) Span
     ignore := Span(kind: 0, lo: 0, hi: 0)
-    spec := header.trim().strip_prefix("bytes=") else
+    eq := header.find("=") else
         return ignore
-    if spec.contains(",")
+    if header.slice(0, eq).trim().to_lower() != "bytes"
         return ignore
+    spec := header.slice(eq + 1)
     cut := spec.find("-") else
         return ignore
     first := spec.slice(0, cut).trim()
     last := spec.slice(cut + 1).trim()
     if first == ""
-        n := last.to_int() else
+        n := digits(last) else
             return ignore
-        if n <= 0 or size == 0
+        if n == 0 or size == 0
             return Span(kind: 2, lo: 0, hi: 0)
-        mut start := size - n
-        if start < 0
-            start = 0
-        return Span(kind: 1, lo: start, hi: size - 1)
-    lo := first.to_int() else
-        return ignore
-    if lo < 0
+        return Span(kind: 1, lo: if n > size then 0 else size - n, hi: size - 1)
+    lo := digits(first) else
         return ignore
     mut hi := size - 1
     if last != ""
-        h := last.to_int() else
+        h := digits(last) else
             return ignore
         if h < lo
             return ignore
@@ -272,12 +285,12 @@ pub fn answer(method str, rel str, root str, headers Map[str, str], opts Options
         return Answer(status: 304, headers: h, data: b"")
     data := fs.read_bytes(src) else err
         return refuse(404, "not found", Map[str, str]())
-    # http.file.5: one byte range, unless `If-Range` no longer matches.
+    # http.file.5: one byte range, unless `If-Range` no longer matches. `HEAD` has no ranges (RFC 9110 14.2).
     if want_range := headers.get("range")
-        mut usable := true
+        mut usable := method == "GET"
         if cond := headers.get("if-range")
             # A weak validator can't make a range (RFC 9110 13.1.5): only the date.
-            usable = cond.trim() == modified
+            usable = usable and cond.trim() == modified
         if usable
             span := parse_range(want_range, data.len())
             if span.kind == 2
