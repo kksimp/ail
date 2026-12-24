@@ -528,7 +528,14 @@ fn Lower.apply_elem(mut self, fe ElemFn, x int, want Ty?) Val?
         v := lower_value(fe.body, want)
         mut out := absent_val()
         if r := v
-            out = Val(id: copy_if_borrowed(fe.body, r), ty: r.ty)
+            # A local of the function around it lives on, so the element is a copy of it (own.val.1).
+            out = Val(
+                id: if self.opt_object(r.ty) then copy_if_borrowed(
+                    fe.body,
+                    r,
+                ) else copy_if_place(fe.body, r),
+                ty: r.ty,
+            )
         scopes.pop()
         return out
     s := fn_shape(fe.f.ty)?
