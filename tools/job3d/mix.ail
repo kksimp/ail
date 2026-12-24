@@ -9,10 +9,14 @@
 ## Words: `solid` gives no item a cut-off, `dry` turns the rain off, `plain`
 ## turns fog, grade, lamp and rain off, `far` lists the items far to near,
 ## `flat` stands the 175 side by side so that none hides another: what the
-## cut-outs' depth pass costs where it has nothing to gain.
+## cut-outs' depth pass costs where it has nothing to gain. `save` writes the
+## last frame to mix-frame.png, and `compare` says how the last frame differs
+## from that file: run once with each to compare two settings pixel by pixel.
+use std.fs
 use std.gfx3d
 use std.gfx3d.render
 use std.image
+use std.image.png
 use std.mem
 use std.time
 
@@ -35,6 +39,54 @@ fn picture(holes bool) image.Image ! render.RenderError
     made := image.image(64, 64, bytes.from_list(px)) else err
         return render.RenderError(why: err.why)
     made
+
+## Writes the frame to mix-frame.png, or says how it differs from the one there: how many pixels, by how
+## much at most, how many by more than 16 of 255 in some channel, how many have a neighbour to the left
+## or above that also differs, and the rows and columns they lie in.
+fn compare(save bool, w int, h int, px bytes) !str
+    if save
+        fs.write_bytes("mix-frame.png", png.encode(image.image(w, h, px)?)?)?
+        return "saved mix-frame.png"
+    was := png.decode(fs.read_bytes("mix-frame.png")?)?
+    if was.width != w or was.height != h
+        return "mix-frame.png is {was.width}x{was.height}"
+    mut differ := 0
+    mut most := 0
+    mut clear := 0
+    mut joined := 0
+    mut left := w
+    mut right := -1
+    mut top := h
+    mut bottom := -1
+    mut above := [false for _ in 0..w]
+    mut first := ""
+    for y in 0..h
+        mut before := false
+        for x in 0..w
+            mut worst := 0
+            for c in 0..4
+                d := (px[(y * w + x) * 4 + c].to_int() - was.pixels[(y * w + x) * 4 + c].to_int()).abs()
+                if d > worst
+                    worst = d
+            now := worst > 0
+            if now
+                if differ < 8
+                    at := (y * w + x) * 4
+                    first = "{first} ({x},{y}: {was.pixels[at].to_int()},{was.pixels[at + 1].to_int()},{was.pixels[at + 2].to_int()} now {px[at].to_int()},{px[at + 1].to_int()},{px[at + 2].to_int()})"
+                differ += 1
+                if worst > most
+                    most = worst
+                if worst > 16
+                    clear += 1
+                if before or above[x]
+                    joined += 1
+                left = left.min(x)
+                right = right.max(x)
+                top = top.min(y)
+                bottom = bottom.max(y)
+            before = now
+            above[x] = now
+    "against mix-frame.png: {differ} of {w * h} pixels differ, at most by {most}, {clear} by more than 16, {joined} beside another, columns {left} to {right}, rows {top} to {bottom}; the first{first}"
 
 fn main() ! render.RenderError
     args := env.args()
@@ -126,8 +178,16 @@ fn main() ! render.RenderError
                 gpus.push(times.gpu_ms else 0.0)
                 opaques.push(times.opaque_ms else 0.0)
                 draws = times.draws
-        # Every 61st byte of the picture.
-        for at in 0..w * h * 4 / 61
-            sum = (sum * 31 + dst.offset(at * 61).read().to_int()) % 1000000007
+        # Every byte of the picture: one in 61 missed a dozen pixels that differed.
+        for at in 0..w * h * 4
+            sum = (sum * 31 + dst.offset(at).read().to_int()) % 1000000007
+        if words.contains("save") or words.contains("compare")
+            mut px := List[u8]()
+            px.reserve(w * h * 4)
+            for at in 0..w * h * 4
+                px.push(dst.offset(at).read())
+            told := compare(words.contains("save"), w, h, bytes.from_list(px)) else err
+                "mix-frame.png: {err}"
+            print(told)
         mem.free(dst)
     print("{r.backend()} {w}x{h} {words}: frame middle {middle(walls):.2} ms, gpu {middle(gpus):.2}, solid pass {middle(opaques):.2}, {draws} draws, check {sum}")

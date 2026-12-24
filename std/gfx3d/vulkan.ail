@@ -646,12 +646,12 @@ pub struct Vulkan
     ## for the pipelines made with the shading.
     lit_bare int = -1
     ## The cut-outs' depth pass (std.gfx3d.25): its pipeline, the pipeline that
-    ## colors where the depth is equal and the effects that one was made for,
+    ## colors after it and the effects that one was made for,
     ## 0 and -1 before a frame needed them. `cut_first` is -1 to choose by the
     ## frame, 0 never and 1 always (`AIL_3D_CUT_DEPTH`).
     cut_depth int = 0
-    cut_equal int = 0
-    cut_equal_mask int = -1
+    cut_color int = 0
+    cut_color_mask int = -1
     cut_first int = -1
     ## The mesh of the sky's square (`gfx3d.sky_square`), -1 before a renderer
     ## has one, and the sky of the frame being drawn: the item of the run
@@ -1009,6 +1009,12 @@ fn make_layout(device int, textures int) int ! VulkanError
         check(vkCreatePipelineLayout(device, a, 0, cell), "vkCreatePipelineLayout")?
     take(cell)
 
+## How much farther the cut-outs' depth pass writes, in the smallest steps the
+## depth can hold. With none the color pass would have to test for an equal
+## depth, and then the last drawn of two cut-outs at one depth shows, where a
+## single pass shows the first: a dozen pixels of a frame differed.
+CUT_DEPTH_BIAS := 4.0
+
 ## What a mesh pipeline draws: solid items, see-through ones, or the depth of
 ## the shadow map.
 enum Kind
@@ -1018,10 +1024,12 @@ enum Kind
     CutMap
     ## A cut-out's depth in the frame itself, before its color (std.gfx3d.25).
     CutDepth
-    ## The color of a cut-out whose depth is written: only where it is equal.
-    ## Its shader still throws the holes' pixels away, so that a cut-out lying
-    ## in the plane of another surface does not color that one through them.
-    Equal
+    ## The color of a cut-out after the depth pass. It is drawn as without that
+    ## pass, depth test and write included, so the picture is the one a single
+    ## pass gives: of two surfaces at exactly one depth the first drawn shows.
+    ## The depth pass wrote a hair farther (`CUT_DEPTH_BIAS`), so the nearest
+    ## cut-out still passes and the ones it hides do not.
+    CutColor
     ## A veil (std.gfx3d.68): both sides, blended by the alpha it writes.
     Veil
 
@@ -1044,7 +1052,7 @@ fn make_pipeline(
     # A solid item's fragment shader says how much of a cut-out's edge pixel is
     # inside (std.gfx3d.47); so does the depth pass of the cut-outs.
     covered := kind == Kind.CutDepth
-        or ((kind == Kind.Solid or kind == Kind.Equal) and lit and not layered and (extras & gfx3d.EXTRA_CUTOUTS) != 0)
+        or ((kind == Kind.Solid or kind == Kind.CutColor) and lit and not layered and (extras & gfx3d.EXTRA_CUTOUTS) != 0)
     mut vs_words := if shadows then spirv.shadow_vertex_words(bends: bends) else spirv.vertex_words(bends: bends)
     mut fs_words := if shadows then spirv.shadow_fragment_words() else spirv.fragment_words()
     if lit
@@ -1134,6 +1142,11 @@ fn make_pipeline(
     if clear
         # Front faces only: cull back 2; front is counter-clockwise (0).
         u32_at(raster, 32, 2)
+    if kind == Kind.CutDepth
+        # depthBiasEnable and depthBiasConstantFactor: a few of the smallest
+        # steps the depth can hold, away from the eye.
+        u32_at(raster, 40, 1)
+        f32_at(raster, 44, CUT_DEPTH_BIAS)
     f32_at(raster, 56, 1.0)
     samples := info(24, 48)
     u32_at(samples, 20, if depth_only then 1 else 4)
@@ -1141,9 +1154,9 @@ fn make_pipeline(
     u32_at(samples, 40, if covered then 1 else 0)
     depth := info(25, 104)
     u32_at(depth, 20, 1)
-    u32_at(depth, 24, if clear or veil or kind == Kind.Equal then 0 else 1)
-    # VK_COMPARE_OP_LESS is 1, EQUAL 2.
-    u32_at(depth, 28, if kind == Kind.Equal then 2 else 1)
+    u32_at(depth, 24, if clear or veil then 0 else 1)
+    # VK_COMPARE_OP_LESS is 1.
+    u32_at(depth, 28, 1)
     blend_attachment := rec(32)
     if clear
         # Color is weighted by the blend constant's alpha (12) and one minus it
@@ -1162,7 +1175,7 @@ fn make_pipeline(
         u32_at(blend_attachment, 20, 1)
     # With coverage the alpha written is not the frame's, which stays as cleared.
     # A depth pass writes no color at all.
-    mut written := if covered or kind == Kind.Equal then 7 else 15
+    mut written := if covered then 7 else 15
     if kind == Kind.CutDepth
         written = 0
     u32_at(blend_attachment, 28, written)
@@ -2918,11 +2931,11 @@ CUT_FIRST_FROM := 16
 ## their colors then only where that depth is. `AIL_3D_CUT_DEPTH` 0 or 1 says
 ## never or always.
 fn Vulkan.cut_ahead(self, scene gfx3d.Scene, plan gfx3d.Plan, lamps bool) bool
-    if self.cut_first == 0 or not lamps or self.cut_depth == 0 or self.cut_equal == 0
+    if self.cut_first == 0 or not lamps or self.cut_depth == 0 or self.cut_color == 0
         return false
     if self.lit_now < 0
         or self.lit_bare < 0
-        or self.lit_sets[self.lit_now].mask != self.cut_equal_mask
+        or self.lit_sets[self.lit_now].mask != self.cut_color_mask
         return false
     mut count := 0
     for run in plan.main
@@ -2952,14 +2965,14 @@ fn Vulkan.choose_lit(mut self, scene gfx3d.Scene) ! VulkanError
     if ready
         self.lit_now = at
         self.lit_bare = bare
-        if bare_mask != mask and mask != self.cut_equal_mask
+        if bare_mask != mask and mask != self.cut_color_mask
             # One more pipeline, in a frame of its own.
             made := self.shading()?
-            if self.cut_equal != 0
+            if self.cut_color != 0
                 unsafe
-                    vkDestroyPipeline(self.device, self.cut_equal, 0)
-            self.cut_equal = 0
-            self.cut_equal_mask = -1
+                    vkDestroyPipeline(self.device, self.cut_color, 0)
+            self.cut_color = 0
+            self.cut_color_mask = -1
             if self.cut_depth == 0
                 self.cut_depth = make_pipeline(
                     self.device,
@@ -2970,17 +2983,17 @@ fn Vulkan.choose_lit(mut self, scene gfx3d.Scene) ! VulkanError
                     lit: true,
                     glows: self.glows,
                 )?
-            self.cut_equal = make_pipeline(
+            self.cut_color = make_pipeline(
                 self.device,
                 made.layout,
                 self.render_pass,
-                Kind.Equal,
+                Kind.CutColor,
                 true,
                 lit: true,
                 glows: self.glows,
                 extras: mask,
             )?
-            self.cut_equal_mask = mask
+            self.cut_color_mask = mask
         return
     full := self.lit_set(LIT_FULL)
     _ := self.build_lit(full, 1000000)?
@@ -3511,7 +3524,7 @@ fn Vulkan.record(
                     if now >= 0
                         chosen = self.lit_sets[now].pipes[5 + 4 * at + which]
             if deepened and cut_plain(item, run)
-                chosen = self.cut_equal
+                chosen = self.cut_color
             if item.veil != none and self.veil_pipes.len() == 2
                 chosen = self.veil_pipes[(if run.bends then 1 else 0)]
             if chosen != current
