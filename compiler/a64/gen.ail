@@ -1638,12 +1638,16 @@ fn Gen.call_out(mut self, i mir.Inst)
     # in 8-byte slots, after the `N` named ones (ffi.var.4, ADR 1031).
     named := (i.name.replace("cv", "").to_int() else 0)
     stack_va := self.os == MACOS and i.name.starts_with("cv")
+    # A C call whose stack arguments Apple arm64 packs by size (`c_call_name`).
+    packed := self.os == MACOS and i.name.starts_with("c:")
+    mut extra_size := List[int]()
     for k in 0..i.argc()
         v := i.arg(k)
         if indirect and k == 0
             moves.push(self.move_of(S2, v))
         elif stack_va and k > named
             extra.push(v)
+            extra_size.push(8)
         elif self.f.vals[v].is_float() and nf < FLOAT_ARGS
             moves.push(self.move_of(FB + nf, v))
             nf += 1
@@ -1652,18 +1656,36 @@ fn Gen.call_out(mut self, i mir.Inst)
             ni += 1
         else
             extra.push(v)
+            # `c:SIZES`: the callee is argument 0, so parameter `k - 1` is at byte `k + 1`.
+            extra_size.push(if packed then (i.name.slice(k + 1, k + 2).to_int() else 8) else 8)
     # Integer and float arguments after the eighth of their kind go on the
     # stack in argument order, the first lowest (native-abi.md §1); spill slots
-    # move with the stack pointer meanwhile.
-    room := (8 * extra.len() + 15) / 16 * 16
+    # move with the stack pointer meanwhile. Apple arm64 aligns each C argument
+    # there to its own size.
+    mut offs := List[int]()
+    mut used := 0
+    for n in extra_size
+        used = (used + n - 1) / n * n
+        offs.push(used)
+        used += n
+    room := (used + 15) / 16 * 16
     if room > 0
         self.adjust_sp("sub", room)
         self.sp_shift = room
         for k in 0..extra.len()
             if self.f.vals[extra[k]].is_float()
-                self.a.str_d(self.fpr(extra[k], X0), SP, 8 * k)
+                if extra_size[k] == 4
+                    self.a.str_s(self.fpr(extra[k], X0), SP, offs[k])
+                else
+                    self.a.str_d(self.fpr(extra[k], X0), SP, offs[k])
+            elif extra_size[k] == 4
+                self.a.str_w_off(self.gpr(extra[k], S0), SP, offs[k] / 4)
+            elif extra_size[k] == 2
+                self.a.strh_off(self.gpr(extra[k], S0), SP, offs[k] / 2)
+            elif extra_size[k] == 1
+                self.a.strb_off(self.gpr(extra[k], S0), SP, offs[k])
             else
-                self.a.str(self.gpr(extra[k], S0), SP, 8 * k)
+                self.a.str(self.gpr(extra[k], S0), SP, offs[k])
     self.parallel(moves)
     if indirect
         self.a.blr(S2)
