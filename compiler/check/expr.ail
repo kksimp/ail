@@ -808,18 +808,20 @@ fn Checker.sized_literal(mut self, v str, neg bool, at ast.Pos, k str)
 fn is_signed(k str) bool
     k == "i8" or k == "i16" or k == "i32"
 
-## The branches of `-(if c then a else b)` say its type themselves (expr.if.4), so `int` isn't asked of them.
-@allow("expr.match.3") fn is_if(e ast.Expr) bool
+## What a `-` asks of its operand: an `int`, but nothing it wasn't asked itself of an `if`, whose
+## branches say their type (expr.if.4).
+@allow("expr.match.3") fn neg_want(e ast.Expr, expect Ty?) Ty?
     match e
-        If => true
-        _ => false
+        If => opt_inner(expect else return none)
+        Unary(op, x, _) => if op == ast.UnOp.Neg then neg_want(x, expect) else Ty.Int
+        _ => Ty.Int
 
 fn Checker.unary(mut self, op ast.UnOp, operand ast.Expr, at ast.Pos, expect Ty?) Ty
     if op == ast.UnOp.Spawn
         return spawn_expr(operand, at)
     neg := op == ast.UnOp.Neg
     want := if neg then Ty.Int else Ty.Bool
-    t := self.expr(operand, if neg and is_if(operand) then expect else want, true)
+    t := self.expr(operand, if neg then neg_want(operand, expect) else want, true)
     if reject_unhandled(t, expr_pos(operand))
         return Ty.Unknown
     # std.tensor.14: `-t` on a tensor is elementwise and keeps its type.
