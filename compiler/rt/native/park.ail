@@ -83,6 +83,9 @@ PARK_HINTS := 3
 ## A hint this close before a new task's time, in nanoseconds, was left by the same timeout.
 PARK_HINT_NEAR := 1000000000
 PW_SZ := 640
+## Set by a cancel of a task that sleeps parked on this worker (conc.cancel.2).
+PW_CANC := 488
+PW_SZ := 640
 ## After the workers' parts (`PW_SZ * MAXW`): how many workers wait in their readiness set.
 PK_IDLE := 40960
 ## How many tasks are parked on a word, on every worker; how many workers sleep on the
@@ -110,6 +113,9 @@ PARK_WORDS_SCAN_NS := 1000000
 ## program settles (#3208). A wake reaches the worker at once through its ring; the look is
 ## for a change no wake reported.
 PARK_POLL_MAX_MS := 100
+## The longest a task keeps its worker's thread in a wait while other tasks sleep parked on it,
+## in milliseconds: how late a cancel of such a sleep can be seen (conc.cancel.2).
+PARK_CANCEL_MS := 10
 ## How long ready descriptors may keep `park_take` from looking at the tasks parked on a
 ## word, in nanoseconds: a scan costs a load per such task, and a task waiting for a mutex
 ## let go waits at most this long behind them (#2495).
@@ -260,7 +266,17 @@ fn park_sleep(ms int) bool
     w := park_here()
     if w == 0
         return false
-    park_now(w, time_mono_ns() + ms * 1000000, 0, 0, 0, 0) != 0
+    rec := load64(w + PW_REC)
+    # A cancel wakes the sleep (conc.cancel.2): it marks the worker, which readies the task
+    # (`park_cancel_sleeps`). The task names the worker first, then looks at its cancel.
+    if rec != 0
+        task_block_on(w + 1)
+    if task_cancelled()
+        park_unblock(rec)
+        return true
+    got := park_now(w, time_mono_ns() + ms * 1000000, 0, 0, 0, 0)
+    park_unblock(rec)
+    got != 0
 
 ## Sleep while `*a == v` in a task blocked in a channel, `wait` or mutex (`prog_wait`).
 ## While its worker holds parked tasks, the task can't keep the thread past the first
@@ -368,13 +384,17 @@ fn park_timed(a int, v int, ms int, count bool)
 fn park_keep_ms(w int) int
     if load64(w + PW_IO) > 0 or load64(w + PW_WORDS) != 0 or load64(w + PW_RDY) != 0
         return 0
+    if atomic_load(w + PW_CANC) != 0
+        return 0
     buf := load64(w + PW_HEAD)
     if buf == 0
         return -1
     left := load64(buf + PB_DUE) - time_mono_ns()
     if left <= 0
         return 0
-    (left + 999999) / 1000000
+    # A cancel of one of the sleepers can't wake a wait on another word: look again soon.
+    ms := (left + 999999) / 1000000
+    if ms < PARK_CANCEL_MS then ms else PARK_CANCEL_MS
 
 ## Whether a wait of the running task would park at once (`park_futex`): its worker
 ## has other tasks to look after, so a wait should not spin first (#2560).
@@ -477,8 +497,29 @@ fn park_unblock(rec int)
 ## Cancel of a task parked on worker part `w` (its `T_BLK` is `w + 1`, see `park_poll`): wake
 ## the worker out of its readiness set so that `park_cancel_scan` readies the task.
 fn park_cancel_wake(w int)
-    if w > 0 and park_block() > PARK_OFF and load64(w + PW_EP) != 0
+    if w <= 0 or park_block() <= PARK_OFF
+        return
+    atomic_store(w + PW_CANC, 1)
+    if load64(w + PW_EP) != 0
         park_poke(w)
+    # An idle worker without a readiness set sleeps on the queue's word.
+    q := load64(global(TASKS)) + P_SEQ
+    atomic_add(q, 1)
+    futex_wake(q, MAXW)
+
+## Ready every sleeping task of worker part `w` whose cancel was asked for (conc.cancel.2).
+## Runs on the worker.
+fn park_cancel_sleeps(w int)
+    mut buf := load64(w + PW_HEAD)
+    while buf != 0
+        next := load64(buf + PB_NEXT)
+        rec := load64(buf + PB_REC)
+        if load64(buf + PB_STATE) == PS_SLEEP and rec != 0 and atomic_load(rec + T_CANC) != 0
+            park_unlink(w, buf)
+            store64(buf + PB_STATE, PS_READY)
+            store_wb_put(buf + PB_NEXT, load64(w + PW_RDY))
+            store_wb_put(w + PW_RDY, buf)
+        buf = next
 
 ## Ready every task parked on a descriptor of worker part `w` whose cancel was asked for;
 ## it sees the cancel when it resumes in `park_poll`.
@@ -848,6 +889,8 @@ fn park_due(p int, idx int) int
 ## overflowed.
 fn park_take(w int) int
     now := time_mono_ns()
+    if atomic_load(w + PW_CANC) != 0 and atomic_xchg(w + PW_CANC, 0) != 0
+        park_cancel_sleeps(w)
     buf := load64(w + PW_HEAD)
     if buf != 0 and load64(buf + PB_DUE) <= now
         park_unlink(w, buf)
@@ -1028,7 +1071,7 @@ fn park_wait_ms(idx int) int
     if pb <= PARK_OFF
         return -1
     w := pb + PW_SZ * idx
-    if load64(w + PW_RDY) != 0
+    if load64(w + PW_RDY) != 0 or atomic_load(w + PW_CANC) != 0
         return 0
     mut ms := -1
     if load64(w + PW_WORDS) != 0
