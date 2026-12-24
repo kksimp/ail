@@ -1399,6 +1399,8 @@ fn Lower.lower_stmt(mut self, s ast.Stmt)
 fn Lower.copy_if_place(mut self, e ast.Expr, v Val) int
     if is_uniq(v.ty)
         return uniq_move(e, v)
+    if is_hoisted(e)
+        return v.id
     if self.stolen(e) and (self.taken_back(e) or not self.in_place_header(v.id))
         return v.id
     if self.of_fresh_call(e, v.ty)
@@ -2441,8 +2443,8 @@ fn Lower.lower_method(
     if name == "matmul_q" and args.len() == 3
         if d := self.matmul_q_slice_call(recv, args, npos)
             return d
-    if hs := self.hoist_touching_args(recv, args)
-        return self.lower_method(recv, name, npos, hs, want)
+    if h := self.hoist_touching_args(recv, name, args)
+        return self.lower_method(h.0, name, npos, h.1, want)
     if is_hdot_name(name) and args.len() == 1
         if d := self.hdot_call(recv, name, args[0], npos)
             return d

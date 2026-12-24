@@ -50,13 +50,80 @@ fn Lower.hoist_value(mut self, e ast.Expr) ast.Expr?
     declare(name, v.ty, v.id)
     Name(name, expr_pos(e))
 
+## Whether `e` is a slice, or inside one: a value of its own, which no argument reaches.
+fn in_slice(e ast.Expr) bool
+    match e
+        Index(r, i, _) => is_range(i) or in_slice(r)
+        Member(r, _, _) => in_slice(r)
+        _ => false
+
 fn is_nested(e ast.Expr) bool
     match e
         Index => true
         Member => true
         _ => false
 
-## `target = value` with the order above, when it applies; whether it did.
+## Whether evaluating `e` can replace a container on the way to the place `target`. `cell` says that the
+## place is inside a `ref` cell, which any call may reach.
+fn Lower.moves_place(self, e ast.Expr, target List[str], cell bool) bool
+    match e
+        Call(_, args, _) => cell or self.rhs_touches(e, target) or self.args_move(
+            args,
+            target,
+            cell,
+        )
+        Method(recv, _, _, args) =>
+            cell and not self.plain_builtin(recv)
+                or self.rhs_touches(e, target)
+                or self.moves_place(recv, target, cell)
+                or self.args_move(args, target, cell)
+        Binary(_, a, b, _) => self.moves_place(a, target, cell) or self.moves_place(b, target, cell)
+        Index(a, b, _) => self.moves_place(a, target, cell) or self.moves_place(b, target, cell)
+        Unary(_, x, _) => self.moves_place(x, target, cell)
+        Member(x, _, _) => self.moves_place(x, target, cell)
+        Try(x, _, _) => self.moves_place(x, target, cell)
+        ListLit(xs, _) => xs.any(|x| self.moves_place(x, target, cell))
+        TupleLit(xs, _) => xs.any(|x| self.moves_place(x, target, cell))
+        OrElse(x, o, _) =>
+            other := match o
+                Fallback(y) => y
+                _ => x
+            self.moves_place(x, target, cell) or self.moves_place(other, target, cell)
+        If(branches, els, _, _) =>
+            for br in branches
+                c := match br.cond
+                    Test(x) => x
+                    Bind(_, _, x) => x
+                if self.moves_place(c, target, cell) or self.tail_moves(br.body, target, cell)
+                    return true
+            self.tail_moves(els else [], target, cell)
+        Match(x, arms, _) =>
+            self.moves_place(x, target, cell) or arms.any(|a| self.tail_moves(a.body, target, cell))
+        _ => false
+
+fn Lower.args_move(self, args List[ast.Arg], target List[str], cell bool) bool
+    args.any(|a| self.moves_place(a.value, target, cell))
+
+## An arm of more than one statement is taken to do it.
+fn Lower.tail_moves(self, body List[ast.Stmt], target List[str], cell bool) bool
+    if body.len() == 0
+        return false
+    x := eval_tail(body) else return true
+    body.len() > 1 or self.moves_place(x, target, cell)
+
+## A method on a collection, text or a number that is a built-in: it changes at most what it is called on.
+fn Lower.plain_builtin(self, recv ast.Expr) bool
+    t := self.recv_ty(recv) else return is_literal(recv)
+    t.is_coll() or t.elem() != none or t == Ty.Str or t == Ty.Int or t == Ty.Float
+
+fn Lower.in_cell(self, e ast.Expr) bool
+    if self.is_rt
+        return false
+    match self.holder_of(e)
+        Cell => true
+        _ => false
+
+## `target = value` and `target op= value` with the order above, when it applies; whether it did.
 fn Lower.assign_after_rhs(
     mut self,
     target ast.Expr,
@@ -64,57 +131,114 @@ fn Lower.assign_after_rhs(
     value ast.Expr,
     pos ast.Pos,
 ) bool
-    if op != none
+    recv := match target
+        Index(r, _, _) => r
+        Member(r, _, _) => r
+        _ => return false
+    # A bare field of `self` is two steps too.
+    if not is_nested(recv) and (full_path(recv) else []).len() < 2
         return false
-    match target
-        Index(recv, index, ipos) =>
-            if not is_nested(recv)
-                return false
-            tp := full_path(target) else return false
-            if not self.rhs_touches(value, tp)
-                return false
-            recv2 := self.hoist_place(recv) else return true
-            index2 := self.hoist_value(index) else return true
-            v := lower_value(value, none) else return true
-            name := "~r{nvars}"
-            declare(name, v.ty, v.id)
-            lower_assign_body(
-                ast.Expr.Index(recv: recv2, index: index2, pos: ipos),
-                none,
-                Name(name, expr_pos(value)),
-                pos,
-            )
-            true
+    tp := full_path(target) else return false
+    if not self.moves_place(value, tp, self.in_cell(target))
+        return false
+    want := self.recv_ty(target)
+    place := self.hoist_place(target) else return true
+    if o := op
+        old := self.old_value(place, want) else return false
+        was := self.hoist_owned(old, want) else return true
+        v := self.hoist_owned(value, want) else return true
+        lower_assign_body(place, none, ast.Expr.Binary(op: o, lhs: was, rhs: v, pos: pos), pos)
+        return true
+    v := self.hoist_owned(value, want) else return true
+    lower_assign_body(place, none, v, pos)
+    true
+
+## What `place op= v` starts from: a missing entry of a map is zero (type.map.7).
+fn Lower.old_value(self, place ast.Expr, want Ty?) ast.Expr?
+    match place
+        Index(r, k, p) =>
+            t := self.recv_ty(r) else return place
+            match t
+                Map(_, v) =>
+                    zero := match v
+                        Float | F32 => ast.Expr.Float(value: 0.0, pos: p)
+                        Int | Sized(_) => ast.Expr.Int(value: "0", pos: p)
+                        _ => return place
+                    key := ast.Arg(label: none, mutable: false, moved: false, value: k, param: none)
+                    ast.Expr.OrElse(Method(r, "get", p, [key]), Fallback(zero), p)
+                _ => place
+        _ => place
+
+## The value of `e` for a place of type `want`, a copy when something else holds it, in a hidden variable
+## that is used once: `copy_if_place` moves it on.
+fn Lower.hoist_owned(mut self, e ast.Expr, want Ty?) ast.Expr?
+    v := lower_value(e, want)?
+    mut own := v
+    if t := want
+        own = Val(id: self.own_as(e, v, t, expr_pos(e)), ty: t)
+    else
+        own = Val(id: self.copy_if_place(e, v), ty: v.ty)
+    name := "{OWNED}{nvars}"
+    declare(name, own.ty, own.id)
+    Name(name, expr_pos(e))
+
+OWNED := "~o"
+
+## Whether `e` is a hidden variable of `hoist_owned`.
+fn is_hoisted(e ast.Expr) bool
+    match e
+        Name(n, _) => n.starts_with(OWNED)
         _ => false
 
 ## Method receiver order (ADR 0131, extended to method calls): in
-## `self.xs.push(self.m())` and `self.s.add(self.m())` the arguments are
+## `self.xs.push(self.m())` and `r.i.xs.push(f(r))` the arguments are
 ## evaluated first and the receiver is reached after them, so a call that
-## rebuilds the field doesn't leave the method acting on the old value. When
-## an argument call may touch the receiver's field path, those arguments are
-## evaluated now, in order, into hidden variables; the call is then lowered
-## with the variables, so the receiver is read after them. None when no
-## argument needs it. Indexed receivers are left alone, so an index with
-## effects is never evaluated twice.
-fn Lower.hoist_touching_args(mut self, recv ast.Expr, args List[ast.Arg]) List[ast.Arg]?
-    p := full_path(recv)?
-    if p.len() < 2 or p.contains("[]")
+## rebuilds a container on the way doesn't leave the method acting on the
+## old value. The receiver's indexes and the arguments are then evaluated
+## now, in order, into hidden variables, and the call is lowered with
+## those. None when no argument needs it.
+fn Lower.hoist_touching_args(
+    mut self,
+    recv ast.Expr,
+    name str,
+    args List[ast.Arg],
+)(ast.Expr, List[ast.Arg])?
+    if args.len() == 0
         return none
+    p := full_path(recv)?
+    if p.len() < 2 or in_slice(recv)
+        return none
+    cell := self.in_cell(recv) and self.changes_recv(recv, name)
+    if not args.any(|a| a.label == none and not a.mutable and self.moves_place(a.value, p, cell))
+        return none
+    place := self.hoist_place(recv)?
     mut out := List[ast.Arg]()
-    mut any_hoisted := false
-    for a in args
-        if a.label == none and not a.mutable and self.rhs_touches(a.value, p)
-            h := self.hoist_value(a.value)?
-            out.push(ast.Arg(
-                label: a.label,
-                mutable: a.mutable,
-                moved: a.moved,
-                value: h,
-                param: a.param,
-            ))
-            any_hoisted = true
-        else
-            out.push(a)
-    if any_hoisted
-        return out
-    none
+    for k in 0..args.len()
+        mut a := args[k]
+        if a.label == none and not a.mutable and not is_literal(a.value) and not is_closure(a.value)
+            a.value = self.hoist_owned(a.value, self.arg_want(recv, name, k))?
+        out.push(a)
+    (place, out)
+
+fn is_closure(e ast.Expr) bool
+    match e
+        Closure => true
+        _ => false
+
+fn Lower.changes_recv(self, recv ast.Expr, name str) bool
+    if ELEM_MUTS.contains(name)
+        return true
+    s := struct_name(self.recv_ty(recv) else Ty.Unknown) else return false
+    f := self.fn_decl.get("{s}.{name}") else return false
+    takes_mut_self(f)
+
+## The type argument `k` of `recv.name(...)` is given to.
+fn Lower.arg_want(self, recv ast.Expr, name str, k int) Ty?
+    t := self.recv_ty(recv) else return none
+    match t
+        List(e) => if name == "push" or name == "insert" and k == 1 then e else none
+        Set(e) => if name == "add" or name == "remove" or name == "contains" then e else none
+        Struct(s) =>
+            sig := self.sigs.get("{s}.{name}") else return none
+            sig.params.get(k + 1)
+        _ => none
