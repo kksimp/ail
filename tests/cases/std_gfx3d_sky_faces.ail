@@ -1,0 +1,51 @@
+## A sky worked out from the air (std.gfx3d.72): blue overhead at noon, red
+## towards a low sun, dark once it is down, clouds over the asked share, and
+## six pictures that are the same for the same seed.
+
+use std.gfx3d
+use std.image
+
+fn covered(sky gfx3d.Sky) float
+    mut sum := 0.0
+    for y in 0..40
+        for x in 0..40
+            if gfx3d.sky_cloud(sky, x.to_float() * 0.37, y.to_float() * 0.37) > 0.0
+                sum += 1.0
+    sum / 1600.0
+
+fn main() ! image.ImageError
+    up := gfx3d.v3(0.0, 1.0, 0.0)
+    noon := gfx3d.Sky(sun: gfx3d.v3(0.3, 0.8, -0.5))
+    over := gfx3d.sky_light(noon, up)
+    print("noon overhead is blue: {over.z > over.y and over.y > over.x}")
+    level := gfx3d.sky_light(noon, gfx3d.v3(-0.6, 0.02, 0.8).unit())
+    print("paler at the horizon: {level.x / level.z > 2.0 * over.x / over.z}")
+    white := gfx3d.sky_sun(noon)
+    print("noon sun near white: {white.z > 0.6 * white.x}")
+    low := gfx3d.Sky(sun: gfx3d.v3(0.45, 0.03, -0.8))
+    red := gfx3d.sky_sun(low)
+    print("low sun is red: {red.x > 4.0 * red.z and red.x > 0.0}")
+    glow := gfx3d.sky_light(low, gfx3d.v3(0.45, 0.05, -0.8).unit())
+    print("and so is the sky towards it: {glow.x > 2.0 * glow.z}")
+    night := gfx3d.Sky(sun: gfx3d.v3(0.3, -0.5, -0.5))
+    gone := gfx3d.sky_sun(night)
+    dark := gfx3d.sky_light(night, up)
+    print("sun down: no sunlight {gone.x == 0.0}, dark sky {dark.z < 0.001 * over.z}")
+    thick := gfx3d.sky_light(gfx3d.Sky(sun: noon.sun, haze: 6.0), gfx3d.v3(-0.6, 0.1, 0.8).unit())
+    thin := gfx3d.sky_light(noon, gfx3d.v3(-0.6, 0.1, 0.8).unit())
+    print("haze whitens: {thick.x / thick.z > thin.x / thin.z}")
+    under := gfx3d.sky_light(noon, gfx3d.v3(-0.6, -0.5, 0.8).unit())
+    flat := gfx3d.sky_light(noon, gfx3d.v3(-0.3, 0.0, 0.5).unit())
+    print("below the horizon dimmer: {under.z < 0.27 * flat.z and under.z > 0.24 * flat.z}")
+    print("no clouds: {covered(noon) == 0.0}")
+    half := covered(gfx3d.Sky(sun: noon.sun, clouds: 0.5))
+    full := covered(gfx3d.Sky(sun: noon.sun, clouds: 1.0))
+    some := covered(gfx3d.Sky(sun: noon.sun, clouds: 0.25))
+    print("a quarter covered: {some > 0.15 and some < 0.35}, half: {half > 0.4 and half < 0.6}, all: {full > 0.97}")
+    a := gfx3d.sky_faces(gfx3d.Sky(sun: noon.sun, clouds: 0.5), size: 16)?
+    b := gfx3d.sky_faces(gfx3d.Sky(sun: noon.sun, clouds: 0.5), size: 16)?
+    c := gfx3d.sky_faces(gfx3d.Sky(sun: noon.sun, clouds: 0.5, seed: 2), size: 16)?
+    print("six pictures of 16: {a.len() == 6 and a.all(|f| f.width == 16 and f.height == 16)}")
+    print("same seed, same sky: {a[2].pixels == b[2].pixels}; another seed, another: {a[2].pixels != c[2].pixels}")
+    cube := gfx3d.environment(a)
+    print("an environment: {cube.cube}")

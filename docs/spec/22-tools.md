@@ -2039,7 +2039,9 @@ administrator. The window host needs the .NET Framework 4, which is part of Wind
 archive is the same with `.tar.gz`. `SLUG.sh` starts it. `install.sh` copies it into the user's data
 directory (`$XDG_DATA_HOME`, or `~/.local/share`) and writes its `.desktop` file, and `install.sh --remove`
 takes both out; neither needs root. It needs GTK 3, and ALSA for sound, from the user's distribution;
-`README.txt` in the package says so. *(ADR 1691)*
+`README.txt` in the package says so. The `.desktop` file has the `app` line's `category`. When the program
+fails and was not started from a terminal, `SLUG.sh` shows the end of its standard error with whichever of
+`zenity`, `kdialog`, `notify-send` or `xmessage` the system has. *(ADR 1691, ADR 1735)*
 
 **tool.package.5** — A packaged program is started with `AIL_APP_HOST` and `AIL_AUDIO_HOST` naming the
 hosts in its package. When the `app` line has `files`, `AIL_APP_FILES` is the directory that holds them, each
@@ -2062,6 +2064,9 @@ the source of `NAME.exe` comes last. It works for any of the three systems on an
 ```
 
 ```ail pkg=package_app tool=package,--dry-run,--target,windows expect=AssemblyFileVersion("1.2.0.0") rules=tool.package.3,tool.package.5
+```
+
+```ail pkg=package_app tool=package,--dry-run,--target,linux expect=category='Game' rules=tool.package.4,mod.pkg.14
 ```
 
 ```ail pkg=package_app tool=package,--dry-run,--target,linux expect=night-garden-1.2-linux rules=tool.package.4,tool.package.1

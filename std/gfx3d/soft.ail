@@ -74,6 +74,7 @@ fn blown(scene gfx3d.Scene, item gfx3d.Instance, mesh gfx3d.Mesh)(gfx3d.Mesh, gf
     if not scene.blows(item)
         return (mesh, model)
     mut out := mesh
+    out.ready = none
     for i in 0..mesh.vertex_count()
         p := moved(
             model,
@@ -148,13 +149,19 @@ fn visible(map List[float], slots List[float], s gfx3d.Vec3, lambert float) floa
     bottom := slots[o + 7].to_int()
     # Past the far end of the casters counts as at it.
     near := (s.z * slots[o + 8] + slots[o + 9]).min(1.0) -
-        (0.0015 + 0.006 * (1.0 - lambert)) * slots[o + 10]
-    mut seen := 0
+        (0.0015 + 0.006 * (1.0 - lambert).max(0.0)) * slots[o + 10]
+    # The 2 by 2 texels around the place, each texel by its share of them: an
+    # edge that moves by part of a texel changes the share by as much.
+    fx := (s.x * slots[o] + slots[o + 2] - x.to_float()).max(0.0).min(1.0)
+    fy := (s.y * slots[o + 1] + slots[o + 3] - y.to_float()).max(0.0).min(1.0)
+    across := [1.0 - fx, 1.0, fx]
+    down := [1.0 - fy, 1.0, fy]
+    mut seen := 0.0
     for j in -1..2
         for i in -1..2
             if near <= map[(y + j).max(top).min(bottom) * n + (x + i).max(left).min(right)]
-                seen += 1
-    seen.to_float() / 9.0
+                seen += across[i + 1] * down[j + 1]
+    seen * 0.25
 
 ## Whether the sun reaches the place `s` of the shadow map's space: `visible`
 ## with one texel, for the air (std.gfx3d.62).
@@ -715,14 +722,16 @@ fn fill_triangle(
     knobs List[float],
     wetness float,
     around gfx3d.Texture?,
+    veil gfx3d.Veil? = none,
+    curve (float, float) = (0.0, 0.0),
 )
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
         return
     # A see-through item shows its front faces only, which run anticlockwise
-    # on screen (std.gfx3d.11).
-    clear := item.alpha < 1.0
-    if clear and area > 0.0
+    # on screen (std.gfx3d.11); a veil shows both (std.gfx3d.68).
+    clear := item.clear()
+    if clear and area > 0.0 and veil == none
         return
     x0 := pixel(lowest(a.x, b.x, c.x), w)
     y0 := pixel(lowest(a.y, b.y, c.y), h)
@@ -757,18 +766,32 @@ fn fill_triangle(
                 sum := a.s.times(pa).plus(b.s.times(pb)).plus(c.s.times(pc))
                 at_map = sum.times(1.0 / (pa + pb + pc))
             mut tint := gfx3d.v3(1.0, 1.0, 1.0)
+            patches := item.patched()
             if picture := tex
-                if item.cutoff > 0.0
+                if item.cutoff > 0.0 and veil == none
                     u, v, level := placed(picture, a, b, c, area, cx, cy)
                     if sample_alpha(picture, u, v, level) < item.cutoff
                         continue
                 tint = textured(picture, a, b, c, area, cx, cy)
+                if patches > 0.0
+                    # The same picture `PATCH_SPAN` times larger (std.gfx3d.66).
+                    mut wide := [a, b, c]
+                    for k in 0..3
+                        wide[k].u = wide[k].u / gfx3d.PATCH_SPAN
+                        wide[k].v = wide[k].v / gfx3d.PATCH_SPAN
+                    tint = gfx3d.patch_tint(
+                        tint,
+                        textured(picture, wide[0], wide[1], wide[2], area, cx, cy),
+                        texel(picture.levels[picture.levels.len() - 1], 0, 0),
+                        patches,
+                    )
             if ground := maps.layers
                 tint = mixed(ground, maps.weights, maps.tile, a, b, c, area, cx, cy)
             own := a.c.times(pa).plus(b.c.times(pb)).plus(c.c.times(pc)).times(1.0 / (pa + pb + pc))
             tint = gfx3d.v3(tint.x * own.x, tint.y * own.y, tint.z * own.z)
-            # A cut-out seen from behind is lit on that side.
-            mut normal := if item.cutoff > 0.0 and area > 0.0 then n.times(-1.0) else n
+            # A cut-out seen from behind is lit on that side, and a veil.
+            mut normal := if (item.cutoff > 0.0 or veil != none)
+                and area > 0.0 then n.times(-1.0) else n
             if bumps := maps.normals
                 normal = bumped(maps, normal.unit(), textured(bumps, a, b, c, area, cx, cy))
             mut shine := item.shine
@@ -786,8 +809,17 @@ fn fill_triangle(
                 or painting
                 or wetness > 0.0
                 or item.through > 0.0
+                or veil != none
                 sum := a.p.times(pa).plus(b.p.times(pb)).plus(c.p.times(pc))
                 at_world = sum.times(1.0 / (pa + pb + pc))
+            # Water's ripples turn its normal (std.gfx3d.69).
+            if wet_one := veil
+                if wet_one.waves != 0.0
+                    normal = gfx3d.rippled(
+                        normal.unit(),
+                        gfx3d.ripple(at_world.x, at_world.z, knobs[0], wet_one.span, wet_one.speed),
+                        wet_one.waves,
+                    )
             # What a graded frame adds in linear light; any other adds it after.
             mut given := gfx3d.v3(0.0, 0.0, 0.0)
             if grade != none
@@ -842,10 +874,35 @@ fn fill_triangle(
                     far := (at_world.minus(eye).length() - haze.start).max(0.0)
                     thick := haze.density * (0.0 - haze.falloff * at_world.y.max(0.0)).exp()
                     amount := 1.0 - (0.0 - thick * far).exp()
-                    r = mix((haze.color / 65536 % 256).to_u8(), r, amount)
-                    g = mix((haze.color / 256 % 256).to_u8(), g, amount)
-                    bl = mix((haze.color % 256).to_u8(), bl, amount)
-            if item.alpha >= 1.0
+                    # A veil that adds its light fades in fog, towards no
+                    # color (std.gfx3d.68).
+                    into := if (if v := veil then v.add else false) then 0 else haze.color
+                    r = mix((into / 65536 % 256).to_u8(), r, amount)
+                    g = mix((into / 256 % 256).to_u8(), g, amount)
+                    bl = mix((into % 256).to_u8(), bl, amount)
+            if soft := veil
+                # Its own alpha, its picture's and its fades (std.gfx3d.68).
+                mut share := item.alpha.max(0.0).min(1.0)
+                if picture := tex
+                    u, v, level := placed(picture, a, b, c, area, cx, cy)
+                    share = share * sample_alpha(picture, u, v, level)
+                far := if eye := camera.eye() then at_world.minus(eye).length() else 0.0
+                share = share
+                    * gfx3d.veil_share(
+                        soft,
+                        gfx3d.depth_gap(curve, z, depth[at]),
+                        far,
+                        glancing: (if soft.deep > 0.0 then gfx3d.glance(normal.unit(), camera.towards(at_world)) else 0.0),
+                    )
+                if soft.add
+                    px[at * 4] = byte_of((px[at * 4].to_float() + r.to_float() * share) / 255.0)
+                    px[at * 4 + 1] = byte_of((px[at * 4 + 1].to_float() + g.to_float() * share) / 255.0)
+                    px[at * 4 + 2] = byte_of((px[at * 4 + 2].to_float() + bl.to_float() * share) / 255.0)
+                else
+                    px[at * 4] = mix(r, px[at * 4], share)
+                    px[at * 4 + 1] = mix(g, px[at * 4 + 1], share)
+                    px[at * 4 + 2] = mix(bl, px[at * 4 + 2], share)
+            elif item.alpha >= 1.0
                 depth[at] = z
                 px[at * 4] = r
                 px[at * 4 + 1] = g
@@ -867,8 +924,9 @@ fn shadow_map(
     for square in squares
         shadow_square(mut map, meshes, scene, square, textures)
     casting := scene.lamp_shadows()
+    points := scene.lamps_in_order()
     for slot in 0..casting
-        lamp := scene.light.points[slot]
+        lamp := points[slot]
         if lamp.reach <= gfx3d.LAMP_NEAR
             continue
         for face in 0..6
@@ -915,7 +973,7 @@ fn lamp_square(
     half := 0.5 * side.to_float()
     to_face := gfx3d.lamp_face(lamp.at, lamp.reach, face)
     for item in scene.items
-        if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha < 1.0 or not item.casts
+        if item.mesh < 0 or item.mesh >= meshes.len() or item.clear() or not item.casts
             continue
         mesh, model := blown(scene, item, meshes[item.mesh].posed(item.pose))
         m := to_face.mul(model).m
@@ -1025,7 +1083,7 @@ fn shadow_square(
     left := square.x.to_float()
     top := square.y.to_float()
     for item in scene.items
-        if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha < 1.0 or not item.casts
+        if item.mesh < 0 or item.mesh >= meshes.len() or item.clear() or not item.casts
             continue
         mesh, model := blown(scene, item, meshes[item.mesh].posed(item.pose))
         m := lm.mul(model)
@@ -1183,7 +1241,14 @@ fn picture_of(textures List[gfx3d.Texture], handle int?) gfx3d.Texture?
 ## Fills `px` with the surroundings `cube` as the camera sees them
 ## (std.gfx3d.56): the sharpest copy towards each pixel's line of sight, as
 ## light under a grade and as it stands without one.
-fn paint_sky(mut px List[u8], cube gfx3d.Texture, scene gfx3d.Scene, w int, h int)
+fn paint_sky(
+    mut px List[u8],
+    cube gfx3d.Texture,
+    scene gfx3d.Scene,
+    w int,
+    h int,
+    graded gfx3d.Grade?,
+)
     middle, side, rise := scene.camera.sky_rays() else return
     for y in 0..h
         up := 1.0 - (y.to_float() + 0.5) / h.to_float() * 2.0
@@ -1191,7 +1256,7 @@ fn paint_sky(mut px List[u8], cube gfx3d.Texture, scene gfx3d.Scene, w int, h in
             right := (x.to_float() + 0.5) / w.to_float() * 2.0 - 1.0
             seen := cube_smoothed(cube, 0, middle.plus(side.times(right)).plus(rise.times(up)))
             at := (y * w + x) * 4
-            if grade := scene.grade
+            if grade := graded
                 px[at] = toned(seen.x.pow(2.2), grade)
                 px[at + 1] = toned(seen.y.pow(2.2), grade)
                 px[at + 2] = toned(seen.z.pow(2.2), grade)
@@ -1210,8 +1275,206 @@ pub fn draw(
     h int,
     textures List[gfx3d.Texture] = [],
     shaders List[gfx3d.Shader] = [],
+    eye float = 1.0,
 ) List[u8]
     requires w > 0 and h > 0
+    px, _ := draw_deep(meshes, scene, w, h, textures: textures, shaders: shaders, eye: eye)
+    px
+
+## A frame graded (std.gfx3d.76): every pixel of `px` through `gfx3d.looked`,
+## with `block` from `gfx3d.Scene.look_block`. Alpha is not changed.
+pub fn graded(px List[u8], block List[float], w int, h int) List[u8]
+    mut out := px
+    for y in 0..h
+        for x in 0..w
+            at := (y * w + x) * 4
+            r, g, b := gfx3d.looked(
+                block,
+                px[at].to_int().to_float() / 255.0,
+                px[at + 1].to_int().to_float() / 255.0,
+                px[at + 2].to_int().to_float() / 255.0,
+                x,
+                y,
+            )
+            out[at] = (r * 255.0 + 0.5).to_int().to_u8()
+            out[at + 1] = (g * 255.0 + 0.5).to_int().to_u8()
+            out[at + 2] = (b * 255.0 + 0.5).to_int().to_u8()
+    out
+
+## A frame with what is far blurred (std.gfx3d.79): `px` with the solid
+## items' depths `depth` and `block` from `gfx3d.Scene.focus_block`. A pixel
+## blurred by the share `s` is the mean of itself and of the 16 pixels of
+## `gfx3d.occlusion_ring` at `s` times the widest radius around it, each
+## counted by its own share: what is sharp gives nothing to the blur beside
+## it. A pixel whose share is 0 is not changed, and no alpha is.
+pub fn focused(px List[u8], depth List[float], block List[float], w int, h int) List[u8]
+    requires depth.len() == w * h and px.len() == w * h * 4
+    ring := gfx3d.occlusion_ring()
+    mut out := px
+    for y in 0..h
+        for x in 0..w
+            own := gfx3d.focus_share(block, depth[y * w + x])
+            if own <= 0.0
+                continue
+            at := (y * w + x) * 4
+            wide := own * block[4]
+            mut sum := [
+                px[at].to_int().to_float(),
+                px[at + 1].to_int().to_float(),
+                px[at + 2].to_int().to_float(),
+            ]
+            mut weight := 1.0
+            for k in 0..gfx3d.OCCLUSION_TAPS
+                tx := (x.to_float() + 0.5 + ring[k * 2] * wide).floor().to_int().max(0).min(w - 1)
+                ty := (y.to_float() + 0.5 + ring[k * 2 + 1] * wide)
+                    .floor()
+                    .to_int()
+                    .max(0)
+                    .min(h - 1)
+                share := gfx3d.focus_share(block, depth[ty * w + tx])
+                there := (ty * w + tx) * 4
+                for c in 0..3
+                    sum[c] = sum[c] + px[there + c].to_int().to_float() * share
+                weight += share
+            for c in 0..3
+                out[at + c] = (sum[c] / weight + 0.5).to_int().max(0).min(255).to_u8()
+    out
+
+## A frame with what the camera's move carries across it streaked
+## (std.gfx3d.80): `px` with the solid items' depths `depth` and `block` from
+## `gfx3d.Scene.motion_block`. A pixel whose streak (`gfx3d.motion_step`) is
+## under a pixel long is not changed. Any other is the mean of itself and of
+## `gfx3d.MOTION_TAPS` pixels spread evenly along its streak, half before it
+## and half after, each counted by how long its own streak is against this
+## one's, at most 1: what hardly moves gives nothing to the streak beside it.
+## No alpha is changed.
+pub fn streaked(px List[u8], depth List[float], block List[float], w int, h int) List[u8]
+    requires depth.len() == w * h and px.len() == w * h * 4
+    mut out := px
+    taps := gfx3d.MOTION_TAPS
+    for y in 0..h
+        for x in 0..w
+            mx := x.to_float() + 0.5
+            my := y.to_float() + 0.5
+            step := gfx3d.motion_step(block, mx, my, depth[y * w + x])
+            long := (step.0 * step.0 + step.1 * step.1).sqrt()
+            if long < 1.0
+                continue
+            at := (y * w + x) * 4
+            mut sum := [
+                px[at].to_int().to_float(),
+                px[at + 1].to_int().to_float(),
+                px[at + 2].to_int().to_float(),
+            ]
+            mut weight := 1.0
+            for k in 0..taps
+                along := (k.to_float() + 0.5) / taps.to_float() - 0.5
+                tx := (mx + step.0 * along).floor().to_int().max(0).min(w - 1)
+                ty := (my + step.1 * along).floor().to_int().max(0).min(h - 1)
+                other := gfx3d.motion_step(
+                    block,
+                    tx.to_float() + 0.5,
+                    ty.to_float() + 0.5,
+                    depth[ty * w + tx],
+                )
+                share := ((other.0 * other.0 + other.1 * other.1).sqrt() / long).min(1.0)
+                there := (ty * w + tx) * 4
+                for c in 0..3
+                    sum[c] = sum[c] + px[there + c].to_int().to_float() * share
+                weight += share
+            for c in 0..3
+                out[at + c] = (sum[c] / weight + 0.5).to_int().max(0).min(255).to_u8()
+    out
+
+## A frame smoothed with the one before (std.gfx3d.70): `px` drawn now with
+## the solid items' depths `depth`, `before` the frame shown last and
+## `before_depth` its depths, of the same size, and `block` from
+## `gfx3d.Scene.smooth_block`.
+pub fn settled(
+    px List[u8],
+    depth List[float],
+    before List[u8],
+    before_depth List[float],
+    block List[float],
+    w int,
+    h int,
+) List[u8]
+    requires before.len() == px.len() and before_depth.len() == depth.len()
+    mut out := px
+    keep := block[16]
+    for y in 0..h
+        for x in 0..w
+            at := y * w + x
+            spot := gfx3d.smooth_from(
+                block,
+                x.to_float() + 0.5,
+                y.to_float() + 0.5,
+                depth[at],
+            ) else continue
+            qx, qy, qz := spot
+            if qx < 0.0 or qy < 0.0 or qx > w.to_float() or qy > h.to_float()
+                continue
+            # The four pixels of the frame before around the place, by how
+            # near each is; past the edge the edge's own.
+            fx := (qx - 0.5).max(0.0).min((w - 1).to_float())
+            fy := (qy - 0.5).max(0.0).min((h - 1).to_float())
+            x0 := fx.to_int().min(w - 1)
+            y0 := fy.to_int().min(h - 1)
+            x1 := (x0 + 1).min(w - 1)
+            y1 := (y0 + 1).min(h - 1)
+            tx := fx - x0.to_float()
+            ty := fy - y0.to_float()
+            # Only where the frame before showed this surface there, in one
+            # of the nine pixels about the place: not what has moved away or
+            # come into view since.
+            mx := qx.to_int().min(w - 1)
+            my := qy.to_int().min(h - 1)
+            mut same := false
+            for j in (my - 1).max(0)..(my + 2).min(h)
+                for i in (mx - 1).max(0)..(mx + 2).min(w)
+                    if gfx3d.smooth_same(block, before_depth[j * w + i], qz)
+                        same = true
+            if not same
+                continue
+            for c in 0..3
+                mut low := 255
+                mut high := 0
+                for j in (y - 1).max(0)..(y + 2).min(h)
+                    for i in (x - 1).max(0)..(x + 2).min(w)
+                        v := px[(j * w + i) * 4 + c].to_int()
+                        low = low.min(v)
+                        high = high.max(v)
+                top := before[(y0 * w + x0) * 4 + c].to_int().to_float() * (1.0 - tx)
+                    + before[(y0 * w + x1) * 4 + c].to_int().to_float() * tx
+                bottom := before[(y1 * w + x0) * 4 + c].to_int().to_float() * (1.0 - tx)
+                    + before[(y1 * w + x1) * 4 + c].to_int().to_float() * tx
+                was := (top * (1.0 - ty) + bottom * ty) / 255.0
+                out[at * 4 + c] = byte_of(gfx3d.smooth_mix(
+                    px[at * 4 + c].to_int().to_float() / 255.0,
+                    was,
+                    low.to_float() / 255.0,
+                    high.to_float() / 255.0,
+                    keep,
+                ))
+    out
+
+## `draw`, and with the picture the depth of the solid item at each pixel, 1
+## where there is none.
+pub fn draw_deep(
+    meshes List[gfx3d.Mesh],
+    scene gfx3d.Scene,
+    w int,
+    h int,
+    textures List[gfx3d.Texture] = [],
+    shaders List[gfx3d.Shader] = [],
+    count int = 0,
+    eye float = 1.0,
+)(List[u8], List[float])
+    requires w > 0 and h > 0
+    # The camera's matrix, shaken in frame `count` of smoothing (std.gfx3d.70).
+    seen := scene.shaken(count, w, h)
+    # The grade with the exposure the eye has come to (std.gfx3d.77).
+    graded := scene.eyed(eye)
     mut px := [0.to_u8() for _ in 0..w * h * 4]
     back := scene.background
     for at in 0..w * h
@@ -1221,12 +1484,17 @@ pub fn draw(
         px[at * 4 + 3] = 255.to_u8()
     mut depth := [1.0 for _ in 0..w * h]
     shadows := scene.light.shadows
+    # The lamps that cast shadows first (std.gfx3d.58): a copy of the light,
+    # not of the scene.
+    mut light := scene.light
+    light.points = scene.lamps_in_order()
     boxes := [mesh.bounds() for mesh in meshes]
     lm := if shadows then scene.light_matrix(meshes, boxes: boxes) else gfx3d.identity()
     squares := scene.shadow_squares(lm, meshes, boxes: boxes)
     slots := gfx3d.shadow_slots(squares)
     map := if shadows then shadow_map(meshes, scene, squares, textures) else List[float]()
     knobs := scene.knobs()
+    curve := scene.camera.depth_curve()
     # What shiny surfaces mirror (std.gfx3d.50, .57), and what the sky shows.
     mut around := picture_of(textures, scene.mirrored())
     if cube := around
@@ -1234,7 +1502,7 @@ pub fn draw(
             around = none
     if cube := picture_of(textures, scene.environment)
         if scene.sky and cube.cube
-            paint_sky(mut px, cube, scene, w, h)
+            paint_sky(mut px, cube, scene, w, h, graded)
     # The air's light is added then too (std.gfx3d.59, .62).
     mut beams := scene.shaft_pass(w, h)
     mut hazes := scene.halo_pass(w, h)
@@ -1244,7 +1512,7 @@ pub fn draw(
         item := scene.items[n]
         if item.mesh < 0 or item.mesh >= meshes.len()
             continue
-        if item.alpha < 1.0
+        if item.clear()
             if block := creases
                 occlude(mut px, depth, block, w, h)
                 creases = none
@@ -1259,11 +1527,13 @@ pub fn draw(
         if not scene.camera.sees(item.model(), low, high)
             continue
         mesh, model := blown(scene, item, meshes[item.mesh].posed(item.pose))
-        mvp := scene.camera.view_proj.mul(model)
+        mvp := seen.mul(model)
         nm := item.normal_matrix()
         lmm := lm.mul(model)
         tex := picture_of(textures, item.texture)
-        painter := shader_of(shaders, item.shader)
+        # A veil takes no shader and no layers (std.gfx3d.68).
+        soft := scene.veil_of(n)
+        painter := if soft == none then shader_of(shaders, item.shader) else none
         normals := picture_of(textures, item.normals)
         roughness := picture_of(textures, item.roughness)
         for t in 0..mesh.indices.len() / 3
@@ -1277,7 +1547,7 @@ pub fn draw(
                 normals,
                 roughness,
                 picture_of(textures, item.emissive),
-                picture_of(textures, item.layers),
+                if soft == none then picture_of(textures, item.layers) else none,
                 picture_of(textures, item.weights),
                 item.tile,
                 tri[0],
@@ -1293,7 +1563,7 @@ pub fn draw(
                     on_screen(poly[0], w, h),
                     on_screen(poly[k - 1], w, h),
                     on_screen(poly[k], w, h),
-                    scene.light,
+                    light,
                     item,
                     map,
                     slots,
@@ -1301,11 +1571,13 @@ pub fn draw(
                     maps,
                     scene.camera,
                     scene.fog,
-                    scene.grade,
+                    graded,
                     painter,
                     knobs,
                     scene.wetness,
                     around,
+                    veil: soft,
+                    curve: curve,
                 )
     if block := creases
         occlude(mut px, depth, block, w, h)
@@ -1313,10 +1585,10 @@ pub fn draw(
         shine_air(mut px, depth, block, scene, map, slots, lm, w, h)
     if block := hazes
         glow_air(mut px, depth, block, scene, w, h)
-    sparkle(mut px, depth, scene, textures, w, h)
+    sparkle(mut px, depth, scene, textures, w, h, seen)
     if block := scene.bloom_block(w, h)
         glow(mut px, block, w, h)
-    px
+    (px, depth)
 
 fn shader_of(shaders List[gfx3d.Shader], handle int?) gfx3d.Shader?
     at := handle else return none
@@ -1333,12 +1605,13 @@ fn sparkle(
     textures List[gfx3d.Texture],
     w int,
     h int,
+    seen gfx3d.Mat4,
 )
     records, groups := scene.sparks()
     if groups.len() == 0
         return
     right, up := scene.camera.axes()
-    m := scene.camera.view_proj.m
+    m := seen.m
     packed := bytes.from_list(records)
     mut n := 0
     for group in groups
@@ -1460,6 +1733,8 @@ fn open_share(
     h int,
     x int,
     y int,
+    turn_x int,
+    turn_y int,
 ) float
     d := depth[y * w + x]
     if d >= 1.0
@@ -1492,16 +1767,53 @@ fn open_share(
     if not (size > 0.0)
         return 1.0
     n := turned.times(1.0 / size)
-    mut shade := ring_shade(depth, block, ring, w, h, x, y, p, n, per, radius, block[17])
+    turn := gfx3d.occlusion_turn(turn_x, turn_y)
+    mut shade := ring_shade(
+        depth,
+        block,
+        ring,
+        w,
+        h,
+        x,
+        y,
+        p,
+        n,
+        per,
+        radius,
+        block[17],
+        turn,
+        0.0,
+        n,
+    )
     if block[20] > 0.0
         # The tighter shade where things touch (std.gfx3d.61).
-        shade += ring_shade(depth, block, ring, w, h, x, y, p, n, per, block[21], block[20])
+        # What stands on a floor hides its own underside, so what is seen
+        # of it counts as solid for `radius` behind, along the pixel's line.
+        from := p.minus(unprojected(block, x, y, 0.0))
+        along_view := from.times(1.0 / from.length().max(1.0e-20))
+        shade += ring_shade(
+            depth,
+            block,
+            ring,
+            w,
+            h,
+            x,
+            y,
+            p,
+            n,
+            per,
+            block[21],
+            block[20],
+            turn,
+            radius,
+            along_view,
+        )
     1.0 - shade.max(0.0).min(1.0)
 
 ## How much of what lies within `radius` of the place `p`, at pixel `x`, `y`
 ## with normal `n`, rises in front of it: the shade of one ring of
-## std.gfx3d.45 at that `strength`. `per` is a pixel's width in the world
-## there.
+## std.gfx3d.45 at that `strength`, turned by `turn`. `per` is a pixel's width
+## in the world there.
 fn ring_shade(
     depth List[float],
     block List[float],
@@ -1515,6 +1827,9 @@ fn ring_shade(
     per float,
     radius float,
     strength float,
+    turn float,
+    solid float,
+    line gfx3d.Vec3,
 ) float
     reach := (radius / per).min(gfx3d.OCCLUSION_REACH)
     fade := ((reach - 2.0) / 4.0).max(0.0).min(1.0)
@@ -1523,7 +1838,6 @@ fn ring_shade(
     bias := per + 0.02 * radius
     least := 0.0001 * radius * radius
     mut sum := 0.0
-    turn := gfx3d.occlusion_turn(x, y)
     c := turn.cos() * reach
     t := turn.sin() * reach
     for k in 0..gfx3d.OCCLUSION_TAPS
@@ -1534,19 +1848,28 @@ fn ring_shade(
         there := depth[ty * w + tx]
         if there >= 1.0
             continue
-        v := unprojected(block, tx, ty, there).minus(p)
+        seen := unprojected(block, tx, ty, there).minus(p)
+        # The nearest place to `p` on the `solid` behind what is seen.
+        v := seen.plus(line.times((0.0 - seen.dot(line)).max(0.0).min(solid)))
         far := v.dot(v)
-        sum += (v.dot(n) - bias).max(0.0) / (far + least) * (1.0 - far / (radius * radius)).max(0.0)
+        fall := (1.0 - far / (radius * radius)).max(0.0)
+        part := (v.dot(n) - bias).max(0.0) / (far + least) * fall
+        # With `solid` no one place counts for more than its share, and less
+        # the farther it is: no grain where two things all but touch.
+        sum += if solid > 0.0 then part.min(1.0 / radius) * fall else part
     sum / gfx3d.OCCLUSION_TAPS.to_float() * radius * 2.0 * strength * fade
 
 ## Darkens the picture's creases (std.gfx3d.45): each pixel's share as a byte,
 ## then the mean of the 4 by 4 shares around it times its color.
 fn occlude(mut px List[u8], depth List[float], block List[float], w int, h int)
     ring := gfx3d.occlusion_ring()
+    if block[22] > 0.0
+        occlude_half(mut px, depth, block, ring, w, h)
+        return
     mut shares := [255.to_u8() for _ in 0..w * h]
     for y in 0..h
         for x in 0..w
-            shares[y * w + x] = byte_of(open_share(depth, block, ring, w, h, x, y))
+            shares[y * w + x] = byte_of(open_share(depth, block, ring, w, h, x, y, x, y))
     for y in 0..h
         for x in 0..w
             mut sum := 0
@@ -1559,6 +1882,57 @@ fn occlude(mut px List[u8], depth List[float], block List[float], w int, h int)
             at := (y * w + x) * 4
             for c in 0..3
                 px[at + c] = byte_of(px[at + c].to_int().to_float() / 255.0 * share)
+
+## `occlude` at half size (std.gfx3d.71): the share of every second pixel each
+## way, its ring turned by its place among those, then for each pixel the mean
+## of the four nearest of them, each counted by `gfx3d.shaft_fit` of the
+## pixel's distance from the eye and its own.
+fn occlude_half(
+    mut px List[u8],
+    depth List[float],
+    block List[float],
+    ring List[float],
+    w int,
+    h int,
+)
+    hw := (w + 1) / 2
+    hh := (h + 1) / 2
+    mut shares := [255.to_u8() for _ in 0..hw * hh]
+    for y in 0..hh
+        for x in 0..hw
+            tx, ty := gfx3d.occlusion_turn_half(x, y)
+            shares[y * hw + x] = byte_of(open_share(depth, block, ring, w, h, x * 2, y * 2, tx, ty))
+    for y in 0..h
+        for x in 0..w
+            d := depth[y * w + x]
+            if d >= 1.0
+                continue
+            own := block[24] * d / (1.0 + block[25] * d)
+            x0 := (x - 1).max(0) / 2
+            y0 := (y - 1).max(0) / 2
+            mut sum := 0.0
+            mut total := 0.0
+            for hy in [y0, (y0 + 1).min(hh - 1)]
+                for hx in [x0, (x0 + 1).min(hw - 1)]
+                    there := depth[hy * 2 * w + hx * 2]
+                    if there >= 1.0
+                        continue
+                    fit := gfx3d.shaft_fit(own, block[24] * there / (1.0 + block[25] * there))
+                    sum += fit * shares[hy * hw + hx].to_int().to_float()
+                    total += fit
+            if not (total > 0.0)
+                continue
+            share := sum / total / 255.0
+            at := (y * w + x) * 4
+            for c in 0..3
+                px[at + c] = byte_of(px[at + c].to_int().to_float() / 255.0 * share)
+
+## The byte `under` with the light `added` laid over it (std.gfx3d.46, .59,
+## .62): the light counts by what the byte lacks of white, so that light on
+## light never goes past white and what is behind still shows.
+fn lit_over(under u8, added float) u8
+    d := under.to_int().to_float() / 255.0
+    byte_of(d + (1.0 - d) * added.max(0.0).min(1.0))
 
 # ---- Shafts of light (std.gfx3d.62) ----
 
@@ -1638,7 +2012,7 @@ fn shine_air(
             k := sum / weight
             at := (y * w + x) * 4
             for c in 0..3
-                px[at + c] = byte_of(px[at + c].to_int().to_float() / 255.0 + block[22 + c] * k)
+                px[at + c] = lit_over(px[at + c], block[22 + c] * k)
 
 ## Adds the halos around the lamps to the picture (std.gfx3d.59), for `block`
 ## from `gfx3d.Scene.halo_pass`: `Light.halo_light` along the sight line of
@@ -1690,9 +2064,9 @@ fn glow_air(mut px List[u8], depth List[float], block List[float], scene gfx3d.S
             if weight <= 0.0
                 continue
             at := (y * w + x) * 4
-            px[at] = byte_of(px[at].to_int().to_float() / 255.0 + sum.x / weight)
-            px[at + 1] = byte_of(px[at + 1].to_int().to_float() / 255.0 + sum.y / weight)
-            px[at + 2] = byte_of(px[at + 2].to_int().to_float() / 255.0 + sum.z / weight)
+            px[at] = lit_over(px[at], sum.x / weight)
+            px[at + 1] = lit_over(px[at + 1], sum.y / weight)
+            px[at + 2] = lit_over(px[at + 2], sum.z / weight)
 
 # ---- Bloom (std.gfx3d.46) ----
 
@@ -1757,4 +2131,4 @@ fn glow(mut px List[u8], block List[float], w int, h int)
                     + spread[(bottom + right) * 3 + c] * fx
                 added := (above * (1.0 - fy) + below * fy) * block[1]
                 if added > 0.0
-                    px[at + c] = byte_of(px[at + c].to_int().to_float() / 255.0 + added)
+                    px[at + c] = lit_over(px[at + c], added)

@@ -134,9 +134,44 @@ fn main()
     print("kept, the light turned: {agrees(scene, mut held, meshes, low, high)}")
     scene.camera = gfx3d.camera(gfx3d.v3(4.0, 6.0, -9.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.5)
     print("kept, the camera moved: {agrees(scene, mut held, meshes, low, high)}")
+    # The records of a frame (`plan_kept`) hold what stood still from before.
+    scene.items[30].color = 0x3366cc
+    scene.items[31].glow = 0.5
+    scene.light.diffuse = 0.4
+    print("kept, colors and the light's strength: {agrees(scene, mut held, meshes, low, high)}")
+    scene.items[40].sway = 0.6
+    scene.wind = gfx3d.v3(0.3, 0.0, 0.1)
+    scene.time = 2.5
+    print("kept, an item sways: {agrees(scene, mut held, meshes, low, high)}")
+    scene.time = 3.5
+    print("kept, a moment later: {agrees(scene, mut held, meshes, low, high)}")
+    scene.wind = none
+    print("kept, the wind dropped: {agrees(scene, mut held, meshes, low, high)}")
+    print("kept, and stays down: {agrees(scene, mut held, meshes, low, high)}")
+    print("kept, record starts held: {held.known.count(|k| k == 2)} of {scene.items.len()}")
+    # A renderer that still has the lamps' squares of the shadow map leaves
+    # their draws out while nothing was placed anew (std.gfx3d.58).
+    scene.light.points = [
+        gfx3d.PointLight(at: gfx3d.v3(0.0, 2.0, 0.0), color: 0xffffff, reach: 6.0),
+        gfx3d.PointLight(at: gfx3d.v3(3.0, 2.0, -4.0), color: 0xffffff, reach: 6.0),
+    ]
+    scene.light.lamp_shadows = 2
+    scene.place(mut held, [(low, high)], [false])
+    all := [n for n in scene.draw_order() if scene.items[n].mesh >= 0]
+    casting := scene.casters(all, [(low, high)], [false], placed: held)
+    drawn := scene.plan_kept(mut held, all, all, [0], casting)
+    left := scene.plan_kept(mut held, all, all, [0], casting, lamps_held: [true, false])
+    print("lamps drawn: {drawn.lamps.len()} with draws {drawn.lamps[0].len() > 0}, placed anew {held.moved}")
+    rest := left.main.len() == drawn.main.len() and left.map.len() == drawn.map.len()
+    print("first lamp held: {left.lamps[0].len()} draws, the second {left.lamps[1].len() == drawn.lamps[1].len()}, the rest as drawn {rest}")
+    was := held.box(5).mid
+    scene.items[5].at = gfx3d.v3(0.5, 1.0, 0.5)
+    scene.place(mut held, [(low, high)], [false])
+    old := held.moved_from
+    print("one item moved: placed anew {held.moved}, item {old[0]}, from where it was {old[1] == was.x and old[2] == was.y and old[3] == was.z}, reach {old[4] > 0.0}")
+    scene.place(mut held, [(low, high)], [false])
+    print("and stands: {held.moved} {held.moved_from.len()} {held.fresh}")
 
-## Whether `held`, placed and reached again for `scene` as it is now, gives the
-## places, the casters, the light's matrix and the shadow squares that working
 ## them out afresh gives.
 fn agrees(
     scene gfx3d.Scene,
@@ -157,6 +192,18 @@ fn agrees(
     lm := scene.light_matrix(meshes, placed: fresh)
     if scene.light_matrix(meshes, placed: held, spans: held.reach).m != lm.m
         return false
+    # Every item is drawn, so every record is compared.
+    want := scene.plan(order, order, casters: plain, placed: fresh)
+    got := scene.plan_kept(mut held, order, order, [0], plain)
+    if got.records != want.records or got.joints != want.joints
+        return false
+    if got.main.len() != want.main.len() or got.map.len() != want.map.len()
+        return false
+    for i in 0..got.main.len()
+        if got.main[i].item != want.main[i].item
+            or got.main[i].first != want.main[i].first
+            or got.main[i].count != want.main[i].count
+            return false
     squares := scene.shadow_squares(lm, meshes, placed: fresh)
     quick := scene.shadow_squares(lm, meshes, placed: held, spans: held.reach)
     if squares.len() != quick.len()
