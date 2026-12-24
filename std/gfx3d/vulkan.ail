@@ -1831,6 +1831,11 @@ FEED_BYTES := 256 * 1024
 
 ## Writes `mesh` whole to the address `at`, where `form.bytes` bytes are free.
 fn write_mesh(mesh gfx3d.Mesh, form gfx3d.MeshShape, at int) Loaded
+    if held := mesh.made_ready()
+        # Written ahead (std.gfx3d.75): one copy.
+        unsafe
+            _ := memmove(at, gpu_vec_addr(held.data), held.data.len())
+        return loaded_of(mesh, form, held.cur)
     mut cur := gfx3d.MeshFeed()
     mut out := List[u8]()
     mut done := false
@@ -2030,16 +2035,32 @@ fn Vulkan.load_some(mut self, meshes List[gfx3d.Mesh]) ! VulkanError
             mut out := List[u8]()
             from := b.fed
             while b.k < b.forms.len() and not over
-                whole := gfx3d.feed(
-                    meshes[b.first + b.k],
-                    b.forms[b.k],
-                    mut b.cur,
-                    mut out,
-                    SLICE_BYTES,
-                )
-                copy_bytes(b.staging.map + b.fed, out)
-                b.fed += out.len()
-                out.clear()
+                mut whole := false
+                if held := meshes[b.first + b.k].made_ready()
+                    # Written ahead (std.gfx3d.75): copied, in larger pieces.
+                    n := (held.data.len() - b.cur.wrote).min(SLICE_BYTES * 16)
+                    unsafe
+                        _ := memmove(
+                            b.staging.map + b.fed,
+                            gpu_vec_addr(held.data) + b.cur.wrote,
+                            n,
+                        )
+                    b.fed += n
+                    b.cur.wrote += n
+                    whole = b.cur.wrote >= held.data.len()
+                    if whole
+                        b.cur = held.cur
+                else
+                    whole = gfx3d.feed(
+                        meshes[b.first + b.k],
+                        b.forms[b.k],
+                        mut b.cur,
+                        mut out,
+                        SLICE_BYTES,
+                    )
+                    copy_bytes(b.staging.map + b.fed, out)
+                    b.fed += out.len()
+                    out.clear()
                 if whole
                     b.made.push(loaded_of(meshes[b.first + b.k], b.forms[b.k], b.cur))
                     b.k += 1

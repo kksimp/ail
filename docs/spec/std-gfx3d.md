@@ -1069,3 +1069,14 @@ whether the next frame draws with a picture, and `renderer.loading()` counts
 the pictures on their way with the meshes. A picture is one piece: a large one
 takes its frame past the limit. Without a limit, and on the CPU's renderer,
 every picture is there at once. *(ADR 1736)*
+
+**std.gfx3d.75** — `gfx3d.prepared(mesh)` is the mesh with the bytes of its
+GPU buffer written, which is most of the work of handing a mesh over; it needs
+no renderer, so a program may call it on a task of its own. `add_mesh` and
+`update_mesh` take the result like any mesh, and the frame that hands it over
+copies the bytes instead of writing them; under a load limit they are copied
+in larger pieces. The picture is the same as for the mesh not prepared. A
+prepared mesh whose lists changed length afterwards is written again by the
+renderer; one changed without that is drawn as it was when prepared, so
+`prepared` is called last. The renderer drops the bytes once the GPU has them,
+and the CPU's renderer at once. *(ADR 1736)*

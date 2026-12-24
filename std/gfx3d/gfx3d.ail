@@ -211,6 +211,9 @@ pub struct Mesh
     ## Red, green and blue per vertex, 0 to 1, which multiply the surface's
     ## color (std.gfx3d.28); empty for white.
     pub colors List[float] = []
+    ## The mesh as a GPU's buffer holds it, made ahead by `prepared`
+    ## (std.gfx3d.75); `none` for a mesh the renderer prepares itself.
+    pub ready Prepared? = none
 
 pub fn Mesh.vertex_count(self) int
     self.positions.len() / 3
@@ -1681,6 +1684,52 @@ pub fn mesh_shape(mesh Mesh) MeshShape
         tinted: mesh.colors.len() == mesh.positions.len(),
         joints: joints,
     )
+
+## A mesh's buffer written whole (std.gfx3d.75): its bytes, their layout, what
+## writing them showed, and how long the mesh's lists were, by which a mesh
+## changed since is told apart.
+pub struct Prepared
+    pub data bytes
+    pub form MeshShape
+    pub cur MeshFeed
+    pub sizes List[int]
+
+fn Mesh.sizes(self) List[int]
+    [
+        self.positions.len(),
+        self.normals.len(),
+        self.indices.len(),
+        self.uvs.len(),
+        self.joints.len(),
+        self.weights.len(),
+        self.colors.len(),
+    ]
+
+## `mesh` with its GPU buffer's bytes written (std.gfx3d.75), which is most of
+## the work of handing a mesh over: a game calls this on a task of its own and
+## gives the result to `add_mesh` or `update_mesh`, whose frame then only
+## copies. Call it last: a mesh whose lists changed length afterwards is
+## prepared again by the renderer, and one changed without that is drawn as it
+## was when prepared.
+pub fn prepared(mesh Mesh) Mesh
+    form := mesh_shape(mesh)
+    mut cur := MeshFeed()
+    mut out := List[u8]()
+    out.reserve(form.bytes)
+    mut bare := mesh
+    bare.ready = none
+    mut whole := false
+    while not whole
+        whole = feed(bare, form, mut cur, mut out, 1 << 20)
+    bare.ready = Prepared(data: bytes.from_list(out), form: form, cur: cur, sizes: mesh.sizes())
+    bare
+
+## The bytes `prepared` wrote, if they are still those of this mesh's lists.
+pub fn Mesh.made_ready(self) Prepared?
+    held := self.ready else return none
+    if held.sizes != self.sizes() or held.data.len() != held.form.bytes
+        return none
+    held
 
 ## How far a mesh has been written, and what its numbers showed so far.
 pub struct MeshFeed

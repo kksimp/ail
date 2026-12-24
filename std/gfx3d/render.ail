@@ -29,6 +29,9 @@ pub struct Renderer
     last gfx3d.Timings?
     ## For each mesh handle, what stands in for it from which distance on.
     details List[List[gfx3d.Detail]] = []
+    ## The handles of meshes that still hold the bytes `gfx3d.prepared` wrote
+    ## (std.gfx3d.75): dropped once the GPU has them.
+    waiting List[int] = []
 
 ## The GPU when there is one std.gfx3d supports, else the CPU. `AIL_3D=software`
 ## picks the CPU.
@@ -70,12 +73,33 @@ pub fn Renderer.backend(self) str
 ## uploaded to the GPU once.
 pub fn Renderer.add_mesh(mut self, mesh gfx3d.Mesh) int
     self.meshes.push(mesh)
+    self.await(self.meshes.len() - 1)
     self.meshes.len() - 1
+
+## Notes that the mesh of `handle` may hold prepared bytes (std.gfx3d.75),
+## which only a GPU's renderer uses: the CPU's drops them at once.
+fn Renderer.await(mut self, handle int)
+    if self.meshes[handle].ready == none
+        return
+    if self.gpu == none and self.vk == none
+        self.meshes[handle].ready = none
+    else
+        self.waiting.push(handle)
+
+## Drops the prepared bytes of the meshes the GPU has by now: they were for
+## the hand-over, and a mesh would otherwise be kept twice.
+fn Renderer.settle(mut self)
+    if self.waiting.len() == 0 or self.loading() > 0
+        return
+    for handle in self.waiting
+        self.meshes[handle].ready = none
+    self.waiting.clear()
 
 ## Replaces the mesh of `handle`, on the GPU too (std.gfx3d.20).
 pub fn Renderer.update_mesh(mut self, handle int, mesh gfx3d.Mesh) ! RenderError
     requires handle >= 0 and handle < self.meshes.len()
     self.meshes[handle] = mesh
+    self.await(handle)
     if gpu := self.gpu
         mut device := gpu
         device.replace(handle, mesh)
@@ -537,6 +561,7 @@ fn Renderer.draw_to(mut self, scene_shown gfx3d.Scene, w int, h int, dst *u8) ! 
     if failed
         return RenderError(why: why)
     if drawn
+        self.settle()
         return
     px := self.rasterize(scene_shown, w, h)
     unsafe
@@ -606,6 +631,7 @@ fn Renderer.show(mut self, scene_shown gfx3d.Scene) ! RenderError
         self.vk = other
     if failed
         return RenderError(why: why)
+    self.settle()
 
 ## Draws `scene` into the attached window, with no copy through the program.
 pub fn Renderer.present(mut self, scene gfx3d.Scene) ! RenderError
@@ -649,6 +675,7 @@ fn Renderer.share(
         self.gpu = device
     if failed
         return RenderError(why: why)
+    self.settle()
 
 ## `scene` as a `w` by `h` picture.
 pub fn Renderer.render(mut self, scene gfx3d.Scene, w int, h int) image.Image ! RenderError

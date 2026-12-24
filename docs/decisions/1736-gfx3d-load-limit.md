@@ -31,7 +31,8 @@ is 6.4 ms (50 ms in one frame without the limit); 2.1 million over 110 frames.
 
 - **Prepare on a worker task inside the renderer.** Tasks are bound to a scope (ADR 0095), so a task cannot outlive
   the call that started it; the renderer would need a thread of its own for good. Rejected for now; a game can
-  prepare on its own task once it can hand over prepared bytes (planned, std.gfx3d.75).
+  prepare on its own task and hand over the prepared bytes (`gfx3d.prepared`, std.gfx3d.75): the bytes ride on the
+  `Mesh` itself, so no call takes a new type and a mesh not prepared works as before.
 - **A limit in bytes.** Simple and exact, but the right number differs by machine and by what else the frame does.
   A time is what the game knows. Rejected.
 - **Draw a mesh that is partly there.** Its indices arrive last, and a hole in the land is worse than a late chunk.

@@ -1206,6 +1206,31 @@ fn Metal.begin_mesh(self, mesh gfx3d.Mesh) Coming
         indices: room_buffer(self.device, mesh.indices.len() * 4),
     )
 
+## The buffers of a mesh written ahead (std.gfx3d.75): each stream copied from
+## its place in the bytes.
+fn Metal.from_ready(self, mesh gfx3d.Mesh, held gfx3d.Prepared) Loaded
+    c := self.begin_mesh(mesh)
+    s := held.form.starts
+    ends := [s[0], s[1], s[2], s[3], s[4], s[4] + mesh.indices.len() * 4]
+    buffers := [c.positions, c.normals, c.uvs, c.colors, c.skin, c.indices]
+    mut begins := 0
+    for k in 0..6
+        if ends[k] > begins and buffers[k] != 0
+            copy_part(msg0(buffers[k], "contents"), held.data, begins, ends[k] - begins)
+        begins = ends[k]
+    Loaded(
+        joints: held.form.joints,
+        skin: c.skin,
+        colors: c.colors,
+        low: gfx3d.v3(held.cur.low[0], held.cur.low[1], held.cur.low[2]),
+        high: gfx3d.v3(held.cur.high[0], held.cur.high[1], held.cur.high[2]),
+        positions: c.positions,
+        normals: c.normals,
+        uvs: c.uvs,
+        indices: c.indices,
+        count: if held.cur.drawable(mesh) then mesh.indices.len() else 0,
+    )
+
 ## Frees the buffers of a mesh that will not arrive.
 fn drop_coming(c Coming)
     for buffer in [c.positions, c.normals, c.uvs, c.colors, c.skin, c.indices]
@@ -1225,6 +1250,11 @@ fn Metal.load_some(mut self, meshes List[gfx3d.Mesh])
     while not over and self.loaded.len() < meshes.len()
         handle := self.loaded.len()
         if self.coming == none
+            if held := meshes[handle].made_ready()
+                # Written ahead: one copy a stream, whole in this frame.
+                self.loaded.push(self.from_ready(meshes[handle], held))
+                over = self.load_ns > 0 and time.mono_ns() - start >= self.load_ns
+                continue
             self.coming = self.begin_mesh(meshes[handle])
         if found := self.coming
             mut c := found
@@ -1302,7 +1332,11 @@ fn Metal.load(mut self, meshes List[gfx3d.Mesh])
         self.load_some(meshes)
         return
     while self.loaded.len() < meshes.len()
-        self.loaded.push(buffers_of(self.device, meshes[self.loaded.len()]))
+        mesh := meshes[self.loaded.len()]
+        if held := mesh.made_ready()
+            self.loaded.push(self.from_ready(mesh, held))
+        else
+            self.loaded.push(buffers_of(self.device, mesh))
 
 ## Frees the buffers of an uploaded mesh and uploads `mesh` in its place; a mesh
 ## not yet uploaded is left for the next frame.
@@ -1317,6 +1351,9 @@ pub fn Metal.replace(mut self, handle int, mesh gfx3d.Mesh)
     for buffer in [old.positions, old.normals, old.uvs, old.indices, old.skin, old.colors]
         if buffer != 0
             msg0(buffer, "release")
+    if held := mesh.made_ready()
+        self.loaded[handle] = self.from_ready(mesh, held)
+        return
     self.loaded[handle] = buffers_of(self.device, mesh)
 
 ## A texture holding `tex` and all its sizes.
