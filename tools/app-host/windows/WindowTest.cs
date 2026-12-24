@@ -1,5 +1,5 @@
-// Works the Windows host's own window from inside its process: the menu bar (std.app.50) and dropped files
-// (std.app.51). It sends no mouse or keyboard input and reads no screen, so it also runs on a machine where nobody
+// Works the Windows host's own window from inside its process: the menu bar (std.app.50), dropped files
+// (std.app.51) and views sent faster than they are drawn (std.app.40). It sends no mouse or keyboard input and reads no screen, so it also runs on a machine where nobody
 // is signed in, such as an SSH session. window-test.ps1 compiles it together with Host.cs.
 //   WindowTest.exe [PICTURE.png]     the window with its menu bar is drawn into PICTURE.png
 // Prints `window test: GREEN`, or `window test: RED ...` and exits 1.
@@ -8,7 +8,9 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Windows.Forms;
 
 static class WindowTest
@@ -71,6 +73,116 @@ static class WindowTest
         int n = 0;
         foreach (Control c in form.Controls) if (c is MenuStrip) n++;
         return n;
+    }
+
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, int msg, IntPtr w, IntPtr l);
+
+    static volatile bool floodStop;
+    static long floodLast;
+
+    static double Now()
+    {
+        return System.Diagnostics.Stopwatch.GetTimestamp() * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+    }
+
+    /// Runs the window's messages until `sent` holds `mark` or `ms` pass; the milliseconds it took, or -1.
+    /// What was sent is added to `all`.
+    static double Until(string mark, double ms, StringBuilder all)
+    {
+        double from = Now();
+        while (Now() - from < ms)
+        {
+            Application.DoEvents();
+            all.Append(Sent());
+            if (all.ToString().Contains(mark)) return Now() - from;
+            Thread.Sleep(1);
+        }
+        return -1;
+    }
+
+    /// std.app.40: views that come faster than they are drawn. Only the newest waiting one is drawn, and a key
+    /// press and closing the window do not wait behind the others. The key and the close are posted to the
+    /// window, as a program without a desktop can; input from a real keyboard is not tried here.
+    static void Flood(HostForm form)
+    {
+        // A canvas that takes a while to draw: 6,000 rectangles.
+        var ops = new StringBuilder();
+        for (int i = 0; i < 6000; i++)
+            ops.Append(i == 0 ? "" : ",").Append("{\"kind\":\"Fill\",\"x\":").Append(i % 300).Append(",\"y\":").Append(i % 200).Append(",\"w\":40,\"h\":30,\"color\":").Append(1000 + i).Append("}");
+        Node heavy = Node.Decode(Json.Parse("{\"kind\":\"Canvas\",\"id\":\"page\",\"w\":0,\"h\":0,\"ops\":[" + ops + "]}"));
+        form.ShowView("flood", "page", heavy, false, false, false);
+        Application.DoEvents();
+        Sent();
+        CanvasView page = Canvas(form);
+        // When the key and the close reach the window, on its own thread.
+        double keyAt = -1, closeAt = -1;
+        KeyEventHandler pressed = delegate { if (keyAt < 0) keyAt = Now(); };
+        FormClosingEventHandler stay = delegate (object o, FormClosingEventArgs e) { if (closeAt < 0) closeAt = Now(); e.Cancel = true; };
+        page.KeyDown += pressed;
+        form.FormClosing += stay;
+        long before = Views.Skipped;
+        floodLast = 0;
+        floodStop = false;
+        var sender = new Thread(delegate ()
+        {
+            long seq = 100;
+            while (!floodStop)
+            {
+                var job = new Views.Job();
+                job.Title = "flood"; job.Focus = "page"; job.Tree = heavy; job.Seq = ++seq;
+                Views.Offer(form, job);
+                Interlocked.Exchange(ref floodLast, seq);
+            }
+        });
+        sender.IsBackground = true;
+        // The key and the close are posted from a thread of their own: while views flood in, the window's
+        // thread never runs out of messages, so it cannot post them itself.
+        IntPtr pageHandle = page.Handle, formHandle = form.Handle;
+        double keyAsked = 0, closeAsked = 0;
+        var poster = new Thread(delegate ()
+        {
+            Thread.Sleep(400);
+            keyAsked = Now();
+            PostMessage(pageHandle, 0x0100, (IntPtr)(int)Keys.Left, IntPtr.Zero);
+            Thread.Sleep(600);
+            closeAsked = Now();
+            PostMessage(formHandle, 0x0010, IntPtr.Zero, IntPtr.Zero);
+            Thread.Sleep(600);
+            floodStop = true;
+        });
+        poster.IsBackground = true;
+        sender.Start();
+        poster.Start();
+        var all = new StringBuilder();
+        while (poster.IsAlive || sender.IsAlive)
+        {
+            Application.DoEvents();
+            all.Append(Sent());
+            Thread.Sleep(1);
+        }
+        long final = Interlocked.Read(ref floodLast);
+        double end = Until("\"frame\":" + final + ",", 5000, all);
+        double key = keyAt < 0 ? -1 : keyAt - keyAsked, close = closeAt < 0 ? -1 : closeAt - closeAsked;
+        bool closing = closeAt >= 0;
+        page.KeyDown -= pressed;
+        form.FormClosing -= stay;
+        long skipped = Views.Skipped - before, sentViews = final - 100;
+        long drawn = 0, prev = 0;
+        bool rising = true;
+        foreach (string line in all.ToString().Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (!line.Contains("\"kind\":\"presented\"")) continue;
+            long f = (long)Json.Num(Json.Get(Json.Parse(line), "frame"));
+            if (f <= prev) rising = false;
+            prev = f;
+            drawn++;
+        }
+        string saw = sentViews + " views sent, " + drawn + " drawn, " + skipped + " skipped, key after " + key.ToString("0") + " ms, close after " + close.ToString("0") + " ms";
+        Console.WriteLine("     " + saw);
+        Check("views came faster than they were drawn, and the waiting ones were skipped", skipped > 0 && drawn > 0 && drawn + skipped <= sentViews, saw);
+        Check("a key press arrives within 500 ms while views flood in", key >= 0 && key < 500, saw);
+        Check("closing the window arrives within 500 ms while views flood in", close >= 0 && close < 500 && closing, saw);
+        Check("presented numbers rise and the last view sent is the last drawn", rising && end >= 0 && prev == final, saw + ", last presented " + prev + " of " + final);
     }
 
     static void Steps(HostForm form, string picture)
@@ -164,6 +276,7 @@ static class WindowTest
                 form.Show();
                 Application.DoEvents();
                 Steps(form, args.Length > 0 ? args[0] : "");
+                Flood(form);
             }
         }
         catch (Exception e) { failed.Add(e.ToString()); }
