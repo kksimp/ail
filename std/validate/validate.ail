@@ -253,23 +253,19 @@ fn label_to_ascii(label str, whole str) str ! ValidateError
                     "label \"{label}\" is not the Punycode of what it decodes to",
                     whole,
                 )
-            mut plain := true
-            for c in u.chars()
-                if c.code() < 128
-                    continue
-                plain = false
-                if not label_cp_ok(c.code())
-                    return bad(
-                        ValidateKind.BadIdna,
-                        "domain name",
-                        "label \"{label}\" decodes to a character a label can't hold",
-                        whole,
-                    )
-            if plain
+            if is_ascii(u.chars())
                 return bad(
                     ValidateKind.BadIdna,
                     "domain name",
                     "label \"{label}\" is Punycode of plain ASCII",
+                    whole,
+                )
+            _ := label_to_ascii(u, whole)? # the rules for the label written out
+            if u.to_lower() != u
+                return bad(
+                    ValidateKind.BadIdna,
+                    "domain name",
+                    "label \"{label}\" decodes to a capital letter",
                     whole,
                 )
         elif cs.len() >= 4 and label.slice(2, 4) == "--"
@@ -320,7 +316,7 @@ pub fn to_ascii(domain str) str ! ValidateError
     dot := domain.ends_with(".")
     body := if dot then domain.slice(0, domain.len() - 1) else domain
     mut labels := List[str]()
-    for l in body.to_lower().split(".")
+    for l in body.replace("Σ", "σ").to_lower().split(".")
         a := label_to_ascii(l, domain)?
         if a.len() > 63
             return bad(

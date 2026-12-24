@@ -186,10 +186,16 @@ fn seven_bit(s str) bool
             return false
     true
 
-## smtp.msg.2: ASCII text stays; other text becomes RFC 2047 encoded words
+## Whether a header can hold `s` as it is and a reader gets the same text back: no `=?`, which
+## starts an encoded word, no blank at an end, which readers drop, and short enough for a line
+## (RFC 5322 section 2.1.1 allows 998 characters).
+fn plain_header(s str) bool
+    printable(s) and not s.contains("=?") and s.trim() == s and s.len() <= 900
+
+## smtp.msg.2: text a header can hold stays; other text becomes RFC 2047 encoded words
 ## of at most 36 bytes (never splitting a character), joined by `sep`.
 fn encode_words(s str, sep str) str
-    if printable(s)
+    if plain_header(s)
         return s
     b := s.to_bytes()
     mut words := List[str]()
@@ -212,8 +218,10 @@ fn escape_quoted(s str) str
 fn name_part(name str) str
     if name == ""
         return ""
-    if not printable(name)
+    if not plain_header(name)
         return encode_words(name, "\r\n ")
+    if name.contains("  ")
+        return "\"{escape_quoted(name)}\""
     for c in name.chars()
         if SPECIALS.contains(c.to_str())
             return "\"{escape_quoted(name)}\""
@@ -233,7 +241,7 @@ fn list_text(ms List[Mailbox]) str
 
 ## A parameter value inside quotes (a file name).
 fn param_value(s str) str
-    if printable(s)
+    if printable(s) and not s.contains("=?")
         return escape_quoted(s)
     encode_words(s, " ")
 

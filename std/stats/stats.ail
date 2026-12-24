@@ -134,6 +134,21 @@ pub fn histogram(xs List[float], buckets int) List[int]?
         counts[i] += 1
     counts
 
+## The distance of each value from the mean, for `correlation`. Only the proportions matter there, so
+## very large or very small distances are divided by the largest one: their squares would leave the
+## range of `float`. `none` when every value is the same.
+fn distances(xs List[float]) List[float]?
+    if xs.min()? == xs.max()?
+        return none
+    m := xs.sum() / xs.len().to_float()
+    ds := [x - m for x in xs]
+    mut top := 0.0
+    for d in ds
+        top = top.max(d.abs())
+    if top > 1e-70 and top < 1e70
+        return ds
+    [d / top for d in ds]
+
 ## Pearson's correlation coefficient, from -1 to 1. `none` when the lists
 ## differ in length, hold fewer than two values, or one of them has no spread
 ## (std.stats.10).
@@ -141,20 +156,21 @@ pub fn correlation(xs List[float], ys List[float]) float?
     n := xs.len()
     if n != ys.len() or n < 2
         return none
-    mx := xs.sum() / n.to_float()
-    my := ys.sum() / n.to_float()
+    dxs := distances(xs)?
+    dys := distances(ys)?
     mut sxy := 0.0
     mut sxx := 0.0
     mut syy := 0.0
     for i in 0..n
-        dx := xs[i] - mx
-        dy := ys[i] - my
+        dx := dxs[i]
+        dy := dys[i]
         sxy += dx * dy
         sxx += dx * dx
         syy += dy * dy
     if sxx == 0.0 or syy == 0.0
         return none
-    sxy / (sxx * syy).sqrt()
+    # Rounding can put a perfect match just past 1.
+    (sxy / (sxx * syy).sqrt()).max(-1.0).min(1.0)
 
 ## The mean of every run of `n` neighbouring values: `xs.len() - n + 1` of
 ## them, in order. `none` for an empty list, `n` below 1 or `n` above the length

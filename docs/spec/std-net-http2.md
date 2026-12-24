@@ -121,9 +121,11 @@ client's GOAWAY lets the requests already complete be answered and ends the
 connection. PRIORITY is ignored. RST_STREAM drops the stream and any of its
 response not yet sent. A frame over 16384 bytes, PUSH_PROMISE, a frame other
 than CONTINUATION inside a header block, DATA or HEADERS on stream 0 or on a
-stream the client never opened, HEADERS on an even or closed stream, and
+stream the client never opened, HEADERS on an even or closed stream,
+WINDOW_UPDATE on a stream never opened, and
 RST_STREAM of the wrong length, on stream 0 or on a stream never opened, or
-PRIORITY on stream 0 are connection errors; PRIORITY of the wrong length
+PRIORITY on stream 0 are connection errors; HEADERS on a stream the client has
+ended resets it with `STREAM_CLOSED`; PRIORITY of the wrong length
 resets its stream with `FRAME_SIZE_ERROR`, and DATA on a stream that was
 reset or answered is dropped. Frames of
 unknown types are ignored (RFC 9113 4.1). The server never sends
@@ -146,7 +148,7 @@ List[Field] ! H2Error`, on a `mut` decoder, decodes one header block as RFC
 indexed, Huffman-coded strings, dynamic table size updates up to 4096) and
 keeps the table for the next block of the same connection. `Field` has `name
 str` and `value str`. A bad index, integer, string or Huffman code (padding
-over 7 bits, or the EOS symbol) fails with kind `Protocol`, whose message
+over 7 bits, or the EOS symbol), or a table size update after a field, fails with kind `Protocol`, whose message
 starts `HPACK: `. So does a block whose fields decode to more than 65536 bytes,
 counting each field's name and value and 32 more (RFC 7541 4.1): the
 SETTINGS_MAX_HEADER_LIST_SIZE the server announces, without which a small

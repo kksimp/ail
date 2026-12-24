@@ -1,0 +1,46 @@
+## http.file.3-6: request headers read as RFC 9110 writes them. A range past any number is still a range, a
+## sign or a second `-` is not, a unit and a `q` have no case, `HEAD` has no ranges, and a date comes in
+## three forms.
+use std.fs
+use std.net.fileserve
+
+ROOT := "std_http_files_headers.tmp"
+
+fn ask(method str, name str, value str) fileserve.Answer
+    fileserve.answer(method, "a.txt", ROOT, {name: value}, fileserve.options())
+
+fn main() !
+    fs.make_dir(ROOT)?
+    fs.write_text("{ROOT}/a.txt", "0123456789")?
+    fs.write_text("{ROOT}/a.txt.gz", "GZ")?
+    for r in [
+        "0-99999999999999999999",
+        "-99999999999999999999",
+        "99999999999999999999-",
+        "--5",
+        "-+5",
+        "+1-2",
+        "8-",
+        "-0",
+    ]
+        a := ask("GET", "range", "bytes={r}")
+        print("{r}: {a.status} {a.data.text()}")
+    a := ask("GET", "range", "Bytes=0-1")
+    print("Bytes: {a.status} {a.data.text()}")
+    h := ask("HEAD", "range", "bytes=0-1")
+    print("HEAD: {h.status} {h.headers.get("content-range") else "-"}")
+    for q in ["gzip;Q=0", "gzip;Q=0.5"]
+        print("{q}: {ask("GET", "accept-encoding", q).data.text()}")
+    for d in [
+        "Sun, 06 Nov 2094 08:49:37 GMT",
+        "Saturday, 06-Nov-60 08:49:37 GMT",
+        "Sunday, 06-Nov-94 08:49:37 GMT",
+        "Sat Nov  6 08:49:37 2094",
+        "Sat Nov 16 08:49:37 2094",
+        "Sun Nov  6 08:49:37 1994",
+        "Sat Nov +6 08:49:37 2094",
+    ]
+        print("{d}: {ask("GET", "if-modified-since", d).status}")
+    fs.remove("{ROOT}/a.txt.gz")?
+    fs.remove("{ROOT}/a.txt")?
+    fs.remove(ROOT)?

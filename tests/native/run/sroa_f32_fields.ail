@@ -1,0 +1,62 @@
+# A struct of `f32` fields chosen on two paths is taken apart like one of
+# `float` fields (native.sroa.1): a field stored as the rounded `float` and read
+# as an `f32` is one kind of slot, so no object is made per call. Values are
+# checked against the same sums in `float`.
+
+use std.gc
+
+struct Rgb
+    r f32
+    g f32
+    b f32
+
+struct Lit
+    at Rgb
+    gain f32
+    n int
+
+fn pick(i int) Rgb
+    mut col := Rgb(r: 0.25.to_f32(), g: 0.5.to_f32(), b: 0.75.to_f32())
+    if i % 2 == 0
+        col = Rgb(r: 1.5.to_f32(), g: 2.5.to_f32(), b: 3.5.to_f32())
+    col
+
+fn scale(c Rgb, k f32) Rgb
+    if k > 1.0.to_f32()
+        return Rgb(r: c.r * k, g: c.g * k, b: c.b * k)
+    Rgb(r: c.r, g: c.g + k, b: c.b)
+
+fn lit(i int) Lit
+    mut out := Lit(at: pick(i), gain: 2.0.to_f32(), n: i)
+    if i % 3 == 0
+        out = Lit(at: scale(pick(i + 1), 0.5.to_f32()), gain: 0.125.to_f32(), n: 0 - i)
+    out
+
+fn main()
+    n := 2000000
+    before := gc.stats()["collections"]
+    mut t := 0.0
+    mut want := 0.0
+    mut m := 0
+    for i in 0..n
+        c := scale(pick(i), if i % 5 == 0 then 2.0.to_f32() else 0.5.to_f32())
+        t += c.r.to_float() + c.g.to_float() + c.b.to_float()
+        base_r := if i % 2 == 0 then 1.5 else 0.25
+        base_g := if i % 2 == 0 then 2.5 else 0.5
+        base_b := if i % 2 == 0 then 3.5 else 0.75
+        if i % 5 == 0
+            want += (base_r + base_g + base_b) * 2.0
+        else
+            want += base_r + base_g + 0.5 + base_b
+        l := lit(i)
+        t += l.at.g.to_float() * l.gain.to_float()
+        m += l.n
+        if i % 3 == 0
+            other_g := if (i + 1) % 2 == 0 then 2.5 else 0.5
+            want += (other_g + 0.5) * 0.125
+        else
+            want += base_g * 2.0
+    # A third is not exact in `f32`: the rounding of each store is kept.
+    third := Rgb(r: 1.0.to_f32() / 3.0.to_f32(), g: 0.1.to_f32(), b: 0.0.to_f32())
+    kept := scale(third, 3.0.to_f32())
+    print("{t == want} {t} {m} {kept.r} {kept.g.to_float() == 0.1} collections {gc.stats()["collections"] - before}")

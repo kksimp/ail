@@ -946,7 +946,9 @@ file system, so its functions have no effects (`eff.infer.4`), except `abs` and
 **std.path.2** — A separator is `/`, and also `\` on Windows.
 `dir(p str) str` is the text before the last separator: `.` when there is
 none, and the separator itself for a path in the root (`dir("/x")` is `/`).
-On Windows a drive's root keeps its separator (`dir("C:\x")` is `C:\`).
+On Windows a drive's root keeps its separator (`dir("C:\x")` is `C:\`), and so
+does a network share, `\\server\share\`, which is a root like a drive
+(`dir("\\s\h\x")` is `\\s\h\`).
 `base(p str) str` is the text after the last separator. *(ADR 0253, ADR 0504)*
 
 **std.path.3** — `ext(p str) str` is the text after the last `.` of
@@ -975,15 +977,15 @@ fn main()
 ```
 
 **std.path.6** — `is_abs(p str) bool` is true when `p` starts with a separator;
-on Windows also when it starts with a drive and a separator (`C:\`). `""` and
-`C:x` are not absolute. *(ADR 1216)*
+on Windows also when it starts with a drive and a separator (`C:\`), and a
+network share (`\\server\share`) is one. `""` and `C:x` are not absolute. *(ADR 1216)*
 
 **std.path.7** — `clean(p str) str` is `p` read lexically: empty components and
 `.` are dropped, and each `..` removes the component before it. A `..` with
 nothing to remove is dropped in an absolute path and kept in a relative one;
 the result is `.` for an empty relative path and the root for a bare root. The
 text is rebuilt with `/` on every target (`join` does the same), after a root
-`/` or, on Windows, `X:` or `X:/`. `clean` never looks at the file system, so
+`/` or, on Windows, `X:`, `X:/` or `//server/share/`. `clean` never looks at the file system, so
 it doesn't resolve links. *(ADR 1216)*
 
 **std.path.8** — `abs(p str) str` is `clean(p)` when `p` is absolute, else
@@ -992,8 +994,8 @@ it doesn't resolve links. *(ADR 1216)*
 with a drive and no separator (`C:x`) is cleaned but not made absolute.
 *(ADR 1216)*
 
-**std.path.9** — `parts(p str) List[str]` is the root (`/`, or `C:/` and `C:`
-on Windows) when there is one, then each non-empty component as written (`.`
+**std.path.9** — `parts(p str) List[str]` is the root (`/`, or `C:/`, `C:`
+and `//server/share/` on Windows) when there is one, then each non-empty component as written (`.`
 and `..` stay). `parts("")` is empty. *(ADR 1216)*
 
 **std.path.10** — `join_all(xs List[str]) str` is `join` over the elements
@@ -1002,7 +1004,7 @@ that are not empty, from the first; `join_all([])` is `""`. *(ADR 1216)*
 **std.path.11** — `rel(base str, target str) str?` is the relative path that
 leads from `base` to `target`, with both cleaned first (`.` when they are the
 same). It is `none` when one is absolute and the other not, when the roots
-differ (a Windows drive, compared without regard to case), and when `base`
+differ (a Windows drive or share, compared without regard to case), and when `base`
 needs a `..` it can't resolve (`rel("../a", "b")`). Components compare by
 bytes. *(ADR 1216)*
 
@@ -1022,7 +1024,7 @@ one ASCII byte from or outside the class (`]` first is a member; a `[` with no
 closing `]` is an ordinary character); a name that starts with `.` matches only
 a pattern component that starts with `.`. A component `**` stands for any number of
 directories, and never crosses a name that starts with `.`; at the end of the
-pattern it needs at least one name. Both texts need the same root. `fs.glob`
+pattern it needs at least one name. Both texts need the same root (std.path.11). `fs.glob`
 has no classes: a `[` there is an ordinary character. *(ADR 1216)*
 
 **std.path.14** — `expand_home(p str) str` is `p` with a leading `~` or `~/`
@@ -2273,7 +2275,8 @@ program traps). `get(url)` and `post(url, body, content_type)` are
 **std.net.7** — Redirects (`std.net.2`) are followed only for `GET` and
 `HEAD`, at most `max_redirects` times; with `max_redirects` 0 the redirect
 response itself is returned, and one more redirect than allowed fails with
-kind `protocol`. When a redirect leaves the scheme, host or port it started
+kind `protocol`. A relative `Location` is resolved against the URL that
+gave it, by RFC 3986 section 5.2. When a redirect leaves the scheme, host or port it started
 at, the headers `Authorization` and `Cookie` are dropped from the requests
 that follow. Response bodies are read whole and returned as `str`: streaming
 bodies are deferred until `bytes` (lane 123) and incremental reads can be
@@ -2317,9 +2320,9 @@ chunk-size line or a trailer), `413` for a body over 16 MiB or over 16 MiB of ch
 seconds to send a whole request, `501` for a transfer coding other than
 `chunked`, and `505` for another HTTP version. `Expect: 100-continue` is
 answered with `100 Continue`. `Request.path` is the target before `?`, as
-sent; `query` is the rest, split at `&` and `=`, with `%XX` and `+`
+sent; a target `http://HOST/PATH` (RFC 9112 section 3.2.2) gives `/PATH`, and `HOST` as the `host` header; `query` is the rest, split at `&` and `=`, with `%XX` and `+`
 decoded (a repeated key keeps its last value); header names are lowercase
-and a repeated header's values are joined with `, `; `body` is the decoded
+and a repeated header's values are joined with `, ` (`Cookie` with `; `); `body` is the decoded
 body as text, bytes that aren't UTF-8 as U+FFFD; `peer` is the client's
 address. *(ADR 0419)*
 
@@ -2679,13 +2682,13 @@ fn main() !
 
 **std.net.36** — Fragmentation (RFC 6455 5.4): `ws.send_text_parts(parts List[str])` and `ws.send_binary_parts(parts List[bytes])` send one message as one frame per part, the first with the message's opcode and the last with FIN; a part may be empty and the list must not be. `recv` joins the fragments of a message before it returns it. *(ADR 1222)*
 
-**std.net.37** — `ws.ping(data bytes)` and `ws.pong(data bytes)` send a ping or an unsolicited pong of at most 125 bytes (more is kind `Protocol`). `recv` answers every ping it reads with a pong of the same data, and still returns it, so a program may count heartbeats. A control frame may arrive between the fragments of a message. *(ADR 1222)*
+**std.net.37** — `ws.ping(data bytes)` and `ws.pong(data bytes)` send a ping or an unsolicited pong of at most 125 bytes (more is kind `Protocol`). `recv` answers every ping it reads with a pong of the same data, and still returns it, so a program may count heartbeats. A control frame may arrive between the fragments of a message; `recv` returns it first and the whole message after it. *(ADR 1222)*
 
 **std.net.38** — `ws.recv() Message ! WsError` waits for the next message: `struct Message { kind Kind, data bytes, code int, reason str }`, `kind` one of `Kind.Text`, `Binary`, `Close`, `Ping` and `Pong`. `m.text()` is `data` as text; for `Text` it is valid UTF-8 (anything else closes with 1007 and fails with kind `BadText`). For a `Close`, `code` is the peer's status code (1005 when it sent none) and `reason` its text; `recv` has already sent the answering close and closed the connection, and every later call fails with kind `Closed`. A read that waits longer than `ws.set_timeout(ms)` (default 30000, as `Conn.set_timeout`) fails with kind `TimedOut`. *(ADR 1222)*
 
 **std.net.39** — `ws.close(code int, reason str)` sends a close frame (1000 is a normal close; 1005 sends no code; the reason is at most 123 bytes), waits for the peer's close while discarding what else arrives, until the timeout, and closes the connection. It never fails and may be called again. *(ADR 1222)*
 
-**std.net.40** — A peer that breaks the protocol is answered with a close frame and the call fails. Code 1002, kind `Protocol`: reserved bits set, a reserved opcode, a control frame that is fragmented or has more than 125 bytes, a continuation with no message to continue, a new message inside a fragmented one, a frame from a client that is not masked or from a server that is, a length with the top bit set, a close payload of 1 byte, or a close code outside 1000 to 1003, 1007 to 1011 and 3000 to 4999. Code 1009, kind `TooBig`: a frame or message of more than `max_size` bytes, set with `ws.set_max_size(n)` (default 16 MiB). Code 1007, kind `BadText`: std.net.38. *(ADR 1222)*
+**std.net.40** — A peer that breaks the protocol is answered with a close frame and the call fails. Code 1002, kind `Protocol`: reserved bits set, a reserved opcode, a control frame that is fragmented or has more than 125 bytes, a continuation with no message to continue, a new message inside a fragmented one, a frame from a client that is not masked or from a server that is, a length with the top bit set, a close payload of 1 byte, or a close code outside 1000 to 1003, 1007 to 1014 and 3000 to 4999. Code 1009, kind `TooBig`: a frame or message of more than `max_size` bytes, set with `ws.set_max_size(n)` (default 16 MiB). Code 1007, kind `BadText`: std.net.38. *(ADR 1222)*
 
 **std.net.41** — A failure is `error struct WsError { kind WsKind, message str }`; `WsKind` is `BadUrl`, `Handshake`, `Protocol`, `TooBig`, `BadText`, `Closed` (the connection is closed, the peer went away, or the server was closed), `TimedOut` or `Net` (connecting, TLS, reading or writing failed). A `WebSocket` is used from one task at a time, as a `Conn` is. Not supported: subprotocols, and extensions other than `permessage-deflate` (`std.net.51`, `std.net.52`). *(ADR 1222)*
 
@@ -3004,7 +3007,7 @@ fn main() !
     l.close()
 ```
 
-**std.net.51** — `websocket.upgrade_deflate(conn, method, path, headers)` is `upgrade` that also agrees `permessage-deflate` (RFC 7692) when the client offers it with parameters among `server_no_context_takeover`, `client_no_context_takeover`, `client_max_window_bits` and `server_max_window_bits`; an offer of `server_max_window_bits` other than 15 is passed over (`std.net.52`). Details: [below](#more-on-stdnet51). *(ADR 1292)*
+**std.net.51** — `websocket.upgrade_deflate(conn, method, path, headers)` is `upgrade` that also agrees `permessage-deflate` (RFC 7692) when the client offers it with parameters among `server_no_context_takeover`, `client_no_context_takeover`, `client_max_window_bits` and `server_max_window_bits`; an offer of `server_max_window_bits` other than 15 is passed over (`std.net.52`), and one of 15 is repeated in the answer. Details: [below](#more-on-stdnet51). *(ADR 1292)*
 
 **std.net.52** — On a socket that agreed `permessage-deflate` (`std.net.51`), `send_text` and `send_binary` send each message compressed: one frame with RSV1 set whose payload is `compress.deflate_flush` (`std.compress.17`) of the message with the last four bytes (`00 00 ff ff`) cut (RFC 7692 7.2.1). Details: [below](#more-on-stdnet52). *(ADR 1292)*
 

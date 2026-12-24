@@ -25,7 +25,7 @@ pub fn parse(text str) Json ! IniError
     mut used := Map[str, bool]()
     mut keys := Map[str, bool]()
     mut n := 0
-    for raw in without_bom(text).replace("\r\n", "\n").split("\n")
+    for raw in text_lines(text)
         n += 1
         line := raw.trim()
         if line == "" or line.starts_with(";") or line.starts_with("#")
@@ -72,9 +72,10 @@ pub fn parse(text str) Json ! IniError
         out.push(JsonMember(section, Json.Obj(cur)))
     Json.Obj(out)
 
-## `text` without a leading byte order mark (std.ini.11).
-fn without_bom(text str) str
-    if text.starts_with("\u{feff}") then text.slice(1) else text
+## The lines of `text`, without a leading byte order mark (std.ini.11).
+fn text_lines(text str) List[str]
+    body := text.strip_prefix("\u{feff}") else text
+    body.replace("\r\n", "\n").split("\n")
 
 ## The index of the first `c` in `cs` at or after `begin`, or -1.
 fn find_char(cs List[char], c char, begin int) int
@@ -231,18 +232,18 @@ struct Piece
 ## per line; an optional `export ` before the key; `#` comment lines.
 pub fn parse_env(text str) Map[str, str] ! IniError
     mut out := Map[str, str]()
-    lines := without_bom(text).replace("\r\n", "\n").split("\n")
+    lines := text_lines(text)
     mut grown := 0
     mut i := 0
     while i < lines.len()
         n := i + 1
         i += 1
-        line := lines[n - 1].trim()
+        line := lines[n - 1].trim_start() # blanks at the end may belong to an open quote
         if line == "" or line.starts_with("#")
             continue
         mut cs := line.chars()
         if line.starts_with("export ") or line.starts_with("export\t")
-            cs = cs[7..cs.len()].join("").trim().chars()
+            cs = cs[7..cs.len()].join("").trim_start().chars()
         mut p := 0
         while p < cs.len() and is_key_char(cs[p], p == 0)
             p += 1
@@ -355,7 +356,7 @@ fn scan_quoted(cs List[char], start int, q char, vars Map[str, str], n int, mut 
     Piece(text: "", next: -1)
 
 ## An unquoted value from `start`: ends at a `#` that follows a blank, trimmed,
-## with `${VAR}` expanded.
+## then with `${VAR}` expanded, so blanks in the value of VAR stay.
 fn bare_env(cs List[char], start int, vars Map[str, str], n int, mut grown int) !str
     mut stop := cs.len()
     mut k := start
@@ -364,6 +365,8 @@ fn bare_env(cs List[char], start int, vars Map[str, str], n int, mut grown int) 
             stop = k
             break
         k += 1
+    while stop > start and cs[stop - 1].is_space()
+        stop -= 1
     mut buf := List[str]()
     mut j := start
     head := cs[0..stop]
@@ -375,7 +378,7 @@ fn bare_env(cs List[char], start int, vars Map[str, str], n int, mut grown int) 
         else
             buf.push(cs[j].to_str())
             j += 1
-    buf.join("").trim()
+    buf.join("")
 
 ## The `${NAME}` or `${NAME:-default}` at `at` (the `$`), replaced by the
 ## value of NAME among the file's earlier keys; the default, or empty, when it

@@ -676,10 +676,11 @@ fn os_fs_make_dir(path str)
         return
     n := os_c_len(p)
     for i in 1..n
-        if load8(p + i) == 47
+        if path_sep(load8(p + i))
+            sep := load8(p + i)
             store8(p + i, 0)
             os_mkdir(p)
-            store8(p + i, 47)
+            store8(p + i, sep)
     r := os_mkdir(p)
     if r == -17 and os_is_dir_at(p)
         os_succeed()
@@ -1754,36 +1755,13 @@ fn os_copy_file(src str, dst str)
         return
     os_succeed()
 
-## `p` as an absolute path with `.` and `..` resolved by text.
+## `p` as an absolute path with `.` and `..` resolved by text, to compare two
+## places: on Windows both separators are `/` and case is folded.
 fn os_abs_norm(p str) str
-    full := if load64(str_addr(p)) > 0 and load8(str_addr(p) + 16) == 47 then p else path_join(
-        env_cwd(),
-        p,
-    )
-    q := str_addr(full) + 16
-    n := load64(str_addr(full))
-    mut parts := List[str]()
-    mut start := 0
-    for i in 0..n + 1
-        if i == n or load8(q + i) == 47
-            if i > start
-                c := os_str_from(q + start, i - start)
-                if c == "."
-                    start = i + 1
-                    continue
-                if c == ".."
-                    if parts.len() > 0
-                        parts.pop()
-                    start = i + 1
-                    continue
-                parts.push(c)
-            start = i + 1
-    mut out := ""
-    for c in parts
-        out = str_cat(str_cat(out, "/"), c)
-    if out == ""
-        return "/"
-    out
+    full := path_abs(p)
+    if target() == 3
+        return full.to_lower()
+    full
 
 ## Copy the tree `from` to `to`; "" when done, else the path that failed
 ## (its kind in `os_kind()`).

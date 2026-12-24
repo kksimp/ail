@@ -56,7 +56,8 @@ fn main() ! font.FontError
 
 **std.font.5** — `f.glyph(ch)` is the glyph index of a character, 0 (the missing glyph) when
 the font has none. The `cmap` subtable is the Unicode one of format 12, else 4, else 6, else the
-Mac format 0. *(ADR 1434)*
+symbol one of format 4 (a code under 256 is also looked up at U+F000 above it), else the Mac format 0
+(Mac Roman). *(ADR 1434)*
 
 ```ail norun rules=std.font.5
 fn main() ! font.FontError
@@ -124,7 +125,7 @@ fn main() ! font.FontError
 
 **std.font.10** — `f.name(id)` is the text of `name` record `id` (1 family, 2 style, 4 full name,
 6 PostScript name), or `""`. A Windows record (UTF-16BE, surrogates joined) is preferred to a
-Mac one (read as Latin-1). `f.family()` is `name(1)` and `f.axis_label(axis)` is the record named
+Mac one (read as Latin-1), and among either the English one, the United States' first. `f.family()` is `name(1)` and `f.axis_label(axis)` is the record named
 by the axis. *(ADR 1434)*
 
 ```ail norun rules=std.font.10

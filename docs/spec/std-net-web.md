@@ -181,7 +181,8 @@ fn main()
 **std.net.web.10** — `multipart(req http.Req, limits UploadLimits) Form ! FormError` reads a `multipart/form-data` body
 (RFC 7578) from `req.data`. A `Form` has `fields Map[str, str]` (a repeated name keeps its last value) and `files
 List[Part]` in the order sent; `form.file(name) Part?` and `form.files_named(name)`. A `Part` has `name`, `filename`,
-`is_file`, `content_type` (`text/plain` when absent) and `data bytes`, and `text()`. A part with a `filename` is a file,
+`is_file`, `content_type` (`text/plain` when absent) and `data bytes`, and `text()`. In `name` and `filename` `%22`
+is read as `"`, as browsers and `http.multipart` write it. A part with a `filename` is a file,
 except one with an empty `filename` and no bytes (an empty file input), which is skipped. The `filename` is what the
 client sent and must not be trusted: use `safe_filename`. The server holds the whole body and refuses one over 16 MiB
 before the handler runs (`std.net.10`); there is no streaming to disk. *(ADR 1269)*

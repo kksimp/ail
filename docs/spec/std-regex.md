@@ -86,8 +86,9 @@ whole match and element `i` is group `i` counted by its opening parenthesis
 (`none` when it took no part), and `named`, a `Map[str, str]` of the named
 groups that took part. *(ADR 0440)*
 
-**std.regex.10** — Flags: `i` ignores case by simple case mapping (one
-character to one character); `s` lets `.` match `\n`; `m` makes `^` and `$`
+**std.regex.10** — Flags: `i` ignores case by Unicode's simple case folding
+(one character to one character, so `σ`, `ς` and `Σ` match each other, and `ß`
+does not match `ss`); `s` lets `.` match `\n`; `m` makes `^` and `$`
 match at lines. `\d`, `\w`, `\s`, `\b` and the `[[:name:]]` classes are
 ASCII, as in RE2. `\p{Name}` and `\P{Name}` (also `\pL`, `\p{^L}`) take a
 Unicode class from this list: `L Lu Ll N Nd P S Z Zs Cc`, the long names

@@ -499,8 +499,8 @@ fn hands_out(name str) bool
         or name == "min"
         or name == "max"
 
-## Whether `e` is an element of the result of a function call in the same expression (`f(x)[0]`, `f(x)[i][j]`;
-## #2487). A call's result is a value of its own (`copy_if_borrowed`), and nothing else can hold it, so its
+## Whether `e` is an element or a field of the result of a function call in the same expression (`f(x)[0]`,
+## `f(x)[i][j]`, `f(x).items`; #2487). A call's result is a value of its own (`copy_if_borrowed`), and nothing else can hold it, so its
 ## element moves out instead of being copied. Only a list, map or set element `t`, a block of its own: a struct
 ## element can be a place inside the list's data.
 fn Lower.of_fresh_call(self, e ast.Expr, t Ty) bool
@@ -519,6 +519,24 @@ fn Lower.of_fresh_call(self, e ast.Expr, t Ty) bool
                         Name(n, _) => self.lookup(n) == none
                         _ => false
                 Index => self.of_fresh_call(r, Ty.List(t))
+                _ => false
+        # `f(x).items`, `a.mul(b).m`: a field of the struct a function or a method of the program returned. The
+        # struct is the call's own and is dropped with the expression, so its list moves out. Not through a `ref`
+        # (own.ref.3: the cell's struct is shared) and not from a built-in method, which may hand out a stored
+        # element (`hands_out`).
+        Member(r, _, _) =>
+            mine := match r
+                Call(callee, _, _) =>
+                    match callee
+                        Name(n, _) => self.lookup(n) == none
+                        _ => false
+                Method(recv, n, at, _) => self.user_method(recv, n, at)
+                _ => false
+            if not mine
+                return false
+            owner := self.recv_ty(r) else return false
+            match owner
+                Struct(_) => true
                 _ => false
         _ => false
 
