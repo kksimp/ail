@@ -71,7 +71,12 @@ if [ "${1:-linux}" = linux ]; then
     fi
 fi
 # The GPU's pictures against the CPU's: Vulkan on Linux, Metal on a Mac.
-run ./ail run tools/job3d/gpu.ail
+# A line that ends in `false` is a check that failed, whatever the program returns.
+step "./ail run tools/job3d/gpu.ail"
+./ail run tools/job3d/gpu.ail 2>&1 | tee /tmp/gfx3d_gpu.txt
+[ "${PIPESTATUS[0]}" = 0 ] || { echo "FAILED: ./ail run tools/job3d/gpu.ail"; fail=1; }
+wrong=$(grep -c 'false$' /tmp/gfx3d_gpu.txt)
+[ "$wrong" = 0 ] || { echo "FAILED: gpu.ail has $wrong lines that end in false"; fail=1; }
 # A large world: what a frame costs, and a frame that hands over a mesh or a picture.
 run ./ail run tools/job3d/world.ail
 run ./ail check --no-tests tools/job3d/metal.ail
@@ -109,6 +114,15 @@ elif command -v Xvfb >/dev/null 2>&1 && command -v import >/dev/null 2>&1; then
         echo "route $route: $said"
         [ "$said" = "overlay: the square is 0 away from its frame's grey, a frame showed true" ] || { echo "FAILED: overlay (route $route)"; fail=1; }
     done
+    step "layout changes around the view (std.gfx3d.10)"
+    ./ail build tools/job3d/rebuild.ail -o /tmp/gfx3d_rebuild || fail=1
+    AIL_ROOT="$PWD" AIL_3D_PRESENT=shared /tmp/gfx3d_rebuild > /tmp/gfx3d_rebuild.out 2>&1 &
+    pid=$!
+    sleep 20
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    grep '^rebuild step' /tmp/gfx3d_rebuild.out | tail -1
+    grep -Eq '^rebuild step 120: [1-9][0-9]* shared, 0 copied$' /tmp/gfx3d_rebuild.out || { echo "FAILED: the view did not stay through layout changes"; fail=1; }
     kill "$screen"
 else
     echo "no window test (apt install xvfb imagemagick libgtk-3-dev)"

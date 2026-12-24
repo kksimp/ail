@@ -349,6 +349,8 @@ and stays inside the package. The keys, all optional:
 - `microphone` is why the app records sound; macOS shows it when it asks the user.
 - `documents` is a comma-separated list of file extensions without the dot that Finder may open with the
   app (std.app.46).
+- `category` is where the application menu files the app: `AudioVideo`, `Audio`, `Video`, `Development`,
+  `Education`, `Game`, `Graphics`, `Network`, `Office`, `Science`, `Settings`, `System` or `Utility`.
 
 An unknown or repeated key, or a value that is not of its form, is a compile-time error. `ail pkg app`
 prints the line of the package in the current directory as one JSON object, with the defaults filled in.

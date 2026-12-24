@@ -1,0 +1,56 @@
+# ADR 1761: a program with no tasks whose collections grow long gets threads
+# that help mark. What they mark must be what one thread marks: every object
+# is checked after every round, through lists, maps, structs and strings.
+struct Leaf
+    id int
+    name str
+    tags List[int]
+
+struct Node
+    leaf Leaf
+    under List[Leaf]
+    more Map[int, str]
+
+fn chain(n int, seed int) List[Node]
+    mut out := List[Node]()
+    for i in 0..n
+        mut m := Map[int, str]()
+        m[i] = "v{i + seed}"
+        id := i + seed
+        out.push(Node(
+            leaf: Leaf(id: id, name: "n{id}", tags: [i, seed, id]),
+            under: [Leaf(id: id + 1, name: "u{id}", tags: [id])],
+            more: m,
+        ))
+    out
+
+fn sum(nodes List[Node], seed int) int
+    mut total := 0
+    for n in nodes
+        id := n.leaf.id
+        if n.leaf.name != "n{id}" or n.leaf.tags[2] != id or n.more[id - seed] != "v{id}"
+            return -1
+        if n.under[0].id != id + 1 or n.under[0].name != "u{id}" or n.under[0].tags[0] != id
+            return -2
+        total += id
+    total
+
+fn main()
+    mut kept := List[List[Node]]()
+    for k in 0..12
+        kept.push(chain(20000, k * 1000000))
+    mut ok := true
+    for round in 0..12
+        # Garbage between the rounds, and one chain replaced, so each
+        # collection has live objects of every age.
+        mut junk := List[List[int]]()
+        for i in 0..200000
+            junk.push([i, round])
+        kept[round] = chain(20000, round * 1000000 + 7)
+        for k in 0..12
+            seed := if k <= round then k * 1000000 + 7 else k * 1000000
+            want := 20000 * seed + 199990000
+            if sum(kept[k], seed) != want
+                ok = false
+    print(ok)
+    print(kept.len())
