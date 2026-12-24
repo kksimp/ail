@@ -152,8 +152,29 @@ fn Lower.note_inline_write(mut self, target ast.Expr)
             if self.field_in_place(r, f)
                 self.note_write_of(target, t, true)
         Index(r, _, _) =>
-            if self.flat_elems(r) != none
+            if x := self.flat_elems(r)
                 self.note_write_of(target, t, false)
+                self.note_elem_fields(target, x)
+        _ => return
+
+## An element of type `t`, kept in place in the list `place`, is overwritten: so is every field that
+## lies in the element.
+fn Lower.note_elem_fields(mut self, place ast.Expr, t Ty)
+    if self.is_rt
+        return
+    shared := match self.holder_of(place)
+        Cell => true
+        Caller => false
+        Nobody => return
+    match t
+        Struct(n) =>
+            l := lay.by.get(n) else return
+            slots := structs.get(n) else return
+            for k in 0..slots.len()
+                if k < l.inl.len() and l.inl[k] > 0
+                    at := "{n}.{slots[k].name}"
+                    _ := watch.add(fname, shared, RefWrite(field: at, ty: slots[k].ty, whole: true))
+                    self.note_elem_fields(place, slots[k].ty)
         _ => return
 
 ## Whether field `f` of the struct `r` lies in the struct itself.
@@ -185,6 +206,7 @@ fn Lower.note_ref_method(mut self, recv ast.Expr, name str, args List[ast.Arg])
         if name != "push" and name != "extend"
             if x := self.flat_elems(recv)
                 self.note_write_of(recv, x, false)
+                self.note_elem_fields(recv, x)
     for a in args
         if a.mutable and is_place(a.value)
             self.note_ref_write(a.value)
