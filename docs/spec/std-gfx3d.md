@@ -121,7 +121,10 @@ opaque hides from the light gets `ambient + glow` alone. The renderers draw a
 shadow map of `SHADOW_SIZE` (2048) texels a side that
 `scene.light_matrix(meshes)` fits to every drawn item, so shadows are sharpest
 in a small scene, and average 9 texels for soft edges. See-through instances
-receive shadows and cast none. *(ADR 1692)*
+receive shadows and cast none. A lit surface does not shade itself, however
+strong the light: the depth it is compared at is brought nearer the light by
+more the more the light grazes it, and never by less than for a surface that
+faces the light. *(ADR 1692)*
 
 **std.gfx3d.15** — `use std.gfx3d.model`: `model.obj(text, materials: mtl)` is
 the `Model` in a Wavefront OBJ file: one `Part` (`name`, `mesh`, `color`,
