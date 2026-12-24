@@ -1417,7 +1417,6 @@ struct Hot
     pipeline int
     buffer int
     buffers int
-    offset int
     picture int
     sampler int
     draw int
@@ -1427,13 +1426,12 @@ fn hot() Hot
         pipeline: sel("setRenderPipelineState:"),
         buffer: sel("setVertexBuffer:offset:atIndex:"),
         buffers: sel("setVertexBuffers:offsets:withRange:"),
-        offset: sel("setVertexBufferOffset:atIndex:"),
         picture: sel("setFragmentTexture:atIndex:"),
         sampler: sel("setFragmentSamplerState:atIndex:"),
-        draw: sel("drawPrimitives:vertexStart:vertexCount:instanceCount:"),
+        draw: sel("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:"),
     )
 
-## Calls by a selector already looked up, with one to four arguments.
+## Calls by a selector already looked up, with one to five arguments.
 fn send1(o int, s int, a int) int
     unsafe
         objc_msgSend(o, s, a, 0, 0, 0, 0, 0)
@@ -1450,19 +1448,31 @@ fn send4(o int, s int, a int, b int, c int, d int) int
     unsafe
         objc_msgSend(o, s, a, b, c, d, 0, 0)
 
+fn send5(o int, s int, a int, b int, c int, d int, e int) int
+    unsafe
+        objc_msgSend(o, s, a, b, c, d, e, 0)
+
 ## What an encoder already holds, so that a draw hands over only what differs
-## from the draw before it: the texture of each slot (0 for none yet), the mesh
+## from the draw before it: the texture and the sampler of each slot (0 for none yet), the mesh
 ## whose buffers are bound, the mesh whose joints are, and whether the frame's
 ## records are. Draws come sorted by mesh, then pictures.
 struct Bound
     pictures List[int]
+    samplers List[int]
     mesh int
     skin int
     uvs int
     records bool
 
 fn unbound() Bound
-    Bound(pictures: [0 for _ in 0..9], mesh: -1, skin: -1, uvs: -1, records: false)
+    Bound(
+        pictures: [0 for _ in 0..9],
+        samplers: [0 for _ in 0..9],
+        mesh: -1,
+        skin: -1,
+        uvs: -1,
+        records: false,
+    )
 
 fn ns_string(text str) int
     unsafe
@@ -2402,7 +2412,11 @@ fn Metal.pictured(self, enc int, mut bound Bound, slot int, at int)
     if bound.pictures[slot] != tex
         bound.pictures[slot] = tex
         send2(enc, self.hot.picture, tex, slot)
-        send2(enc, self.hot.sampler, self.chosen[at], slot - 1)
+    # Most pictures share one sampler: it stays where the draw before put it.
+    how := self.chosen[at]
+    if bound.samplers[slot] != how
+        bound.samplers[slot] = how
+        send2(enc, self.hot.sampler, how, slot - 1)
 
 ## Gives `enc` the texture `tex` at `slot`, which has no sampler of its own.
 fn Metal.plain(self, enc int, mut bound Bound, slot int, tex int)
@@ -2410,14 +2424,12 @@ fn Metal.plain(self, enc int, mut bound Bound, slot int, tex int)
         bound.pictures[slot] = tex
         send2(enc, self.hot.picture, tex, slot)
 
-## Gives `enc` the frame's records from `first` on: the buffer once, then only
-## where in it.
-fn Metal.recorded(self, enc int, mut bound Bound, first int)
-    if bound.records
-        send2(enc, self.hot.offset, first * gfx3d.INSTANCE_BYTES, 5)
-    else
+## Gives `enc` the frame's records, once. A draw says where its own start
+## with its base instance, which the shaders' instance number includes.
+fn Metal.recorded(self, enc int, mut bound Bound)
+    if not bound.records
         bound.records = true
-        send3(enc, self.hot.buffer, self.instances, first * gfx3d.INSTANCE_BYTES, 5)
+        send3(enc, self.hot.buffer, self.instances, 0, 5)
 
 ## The sampler of a texture of `anisotropy`.
 fn Metal.sampler_for(self, anisotropy int) int
@@ -2872,8 +2884,8 @@ fn Metal.encode_map(
                     bound.mesh = on
                     send3(enc, self.hot.buffer, self.loaded[on].positions, 0, 0)
                     send3(enc, self.hot.buffer, self.loaded[on].indices, 0, 2)
-                self.recorded(enc, mut bound, run.first)
-                send4(enc, self.hot.draw, 3, 0, self.loaded[on].count, run.count)
+                self.recorded(enc, mut bound)
+                send5(enc, self.hot.draw, 3, 0, self.loaded[on].count, run.count, run.first)
         mem.free(inner)
         mem.free(port)
         mem.free(f)
@@ -3837,8 +3849,8 @@ fn Metal.run(
                     send3(enc, self.hot.buffer, self.loaded[on].indices, 0, 2)
                 send3(enc, self.hot.buffer, self.loaded[on].uvs, 0, 4)
                 send3(enc, self.hot.buffer, self.loaded[on].colors, 0, 8)
-            self.recorded(enc, mut bound, run.first)
-            send4(enc, self.hot.draw, 3, 0, self.loaded[on].count, run.count)
+            self.recorded(enc, mut bound)
+            send5(enc, self.hot.draw, 3, 0, self.loaded[on].count, run.count, run.first)
             draws += 1
             indices += self.loaded[on].count * run.count
         if owed
