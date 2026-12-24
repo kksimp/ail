@@ -875,6 +875,25 @@ the eye left by the frame before it; a window that does not wait for the GPU
 (std.gfx3d.64) may take the one before that. Frames of scenes that do not
 adapt, and `capture`, neither use nor move the eye. *(ADR 1747)*
 
+**std.gfx3d.79** — `Scene.focus`, `none` by default, blurs what lies behind
+a distance, as a lens set on something near does. `Focus` has `distance`
+(4), `range` (8) and `blur` (0.012). A pixel's share is `focus_share`: `(d -
+distance) / range` held between 0 and 1, where `d` is how far the solid
+surface it shows lies from the camera along its direction, and 1 where it
+shows none (the sky). See-through items have no depth of their own: they
+blur as the solid surface behind them does. A pixel whose share is 0 is not
+changed, to the bit. Any other becomes the weighted mean of itself, counted
+1, and of the 16 pixels at `occlusion_ring()` times `share * R` pixels from
+its middle, each counted by its own share, where `R` is `blur` times the
+frame's height and at most `FOCUS_MOST`, 24; places past the frame's edge
+are the edge's. So what is sharp gives nothing to the blur beside it. Alpha
+is not changed. The blur comes after bloom (std.gfx3d.46) and before
+smoothing (std.gfx3d.70), eye adapting and the look. With `blur` or `range`
+at 0 or less, or a camera with no perspective, there is no blur
+(`Scene.focus_block` is `none`), and a scene without one is drawn as before
+at no cost; `capture` draws without it. The renderers agree as closely as
+their frames do before the blur. *(ADR 1758)*
+
 Each pixel then gains the sun's color times `diffuse`, `shafts` and the mean
 of the 5 by 5 texels around it. Along each axis the pixel lies `u = (x + 0.5)
 / 4 - 1` texels in; the five start one before `floor(u)` and count `1 - f`, 1,
@@ -1836,6 +1855,19 @@ fn main()
     print(gfx3d.eye_next(how, 1.0, 0.05))
     print(gfx3d.eye_next(gfx3d.Adapt(cut: true), 1.0, 0.1))
     print(gfx3d.eye_next(how, 1.0, 0.0))
+```
+
+```ail rules=std.gfx3d.79
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0x000000)
+    print(scene.focus_block(64, 64) == none)
+    scene.focus = gfx3d.Focus(distance: 6.0, range: 4.0)
+    if block := scene.focus_block(64, 64)
+        print(gfx3d.focus_share(block, 0.0))
+        print(gfx3d.focus_share(block, 1.0))
 ```
 
 **std.gfx3d.73** — `renderer.set_load_limit(ms)` sets the most milliseconds

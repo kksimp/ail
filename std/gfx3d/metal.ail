@@ -753,6 +753,45 @@ SHADERS := """
         float3 done = clamp(pushed * dim, float3(0.0), float3(1.0));
         return float4(swap ? done.zyx : done, now.w);
     }
+    // Depth of field (std.gfx3d.79), as std.gfx3d.soft has it in `focused`:
+    // l is gfx3d.Scene.focus_block, the curve from a depth to a distance,
+    // the distance all is sharp up to and 1 over the range, then the widest
+    // radius in pixels and the frame's width and height. What is sharp
+    // counts for nothing in the blur beside it.
+    struct Lens \{ float4 how; float4 more; };
+    static float lens_share(constant Lens& l, float z) \{
+        if (z >= 1.0) return 1.0;
+        return min(max((l.how.x * z / (1.0 + l.how.y * z) - l.how.z) * l.how.w, 0.0), 1.0);
+    }
+    fragment float4 focus_f(float4 pos [[position]], constant Lens& l [[buffer(0)]],
+                            texture2d<float> frame [[texture(0)]],
+                            texture2d<float> deep [[texture(1)]]) \{
+        // gfx3d.occlusion_ring.
+        const float ring[32] = \{
+            0.1768, 0.0000, -0.2258, 0.2068, 0.0346, -0.3938, 0.2846, 0.3712,
+            -0.5222, -0.0924, 0.4947, -0.3147, -0.1655, 0.6155, -0.3156, -0.6076,
+            0.6846, 0.2500, -0.7123, 0.2940, 0.3434, -0.7337, 0.2537, 0.8089,
+            -0.7647, -0.4432, 0.8971, -0.1972, -0.5475, 0.7788, -0.1265, -0.9761,
+        };
+        int x = int(pos.x);
+        int y = int(pos.y);
+        float4 now = frame.read(uint2(x, y));
+        float own = lens_share(l, deep.read(uint2(x, y)).x);
+        if (own <= 0.0) return now;
+        int last_x = int(l.more.y) - 1;
+        int last_y = int(l.more.z) - 1;
+        float wide = own * l.more.x;
+        float3 sum = now.xyz;
+        float weight = 1.0;
+        for (int k = 0; k < 16; k++) \{
+            int tx = min(max(int(floor(pos.x + ring[k * 2] * wide)), 0), last_x);
+            int ty = min(max(int(floor(pos.y + ring[k * 2 + 1] * wide)), 0), last_y);
+            float share = lens_share(l, deep.read(uint2(tx, ty)).x);
+            sum += frame.read(uint2(tx, ty)).xyz * share;
+            weight += share;
+        }
+        return float4(sum / weight, now.w);
+    }
     // Smoothing over frames (std.gfx3d.70), as std.gfx3d.soft has it in
     // `settled`: s is gfx3d.Scene.smooth_block, the matrix from a pixel's
     // middle and depth to its place in the frame before, then (keep, w, h)
@@ -1133,6 +1172,10 @@ pub struct Metal
     ## frame is drawn into.
     look_pso int = 0
     graded int = 0
+    ## Depth of field (std.gfx3d.79): its pipeline and the picture the frame
+    ## is drawn into with what is far blurred.
+    focus_pso int = 0
+    lensed int = 0
     kept List[int] = []
     ## The depths of the last frame.
     kept_deep int = 0
@@ -1863,12 +1906,13 @@ fn Metal.resize(mut self, w int, h int) ! MetalError
     ]
         .concat(self.glows)
         .concat(self.kept)
-        .concat([self.kept_deep, self.graded])
+        .concat([self.kept_deep, self.graded, self.lensed])
         if old != 0
             msg0(old, "release")
     self.kept = []
     self.kept_deep = 0
     self.graded = 0
+    self.lensed = 0
     self.kept_turn = -1
     self.kept_vp = none
     self.color = 0
@@ -2899,6 +2943,41 @@ fn Metal.encode_look(self, command int, block List[float], frame int, swap bool)
         mem.free(held)
     self.graded
 
+## Makes what depth of field needs and the frame does not have yet.
+fn Metal.hold_focus(mut self) ! MetalError
+    if self.focus_pso == 0
+        self.focus_pso = flat_pipeline(self.device, self.library, "focus_f", PIXEL_FORMAT, 1, 0)?
+    if self.lensed == 0
+        self.lensed = texture(self.device, PIXEL_FORMAT, self.w, self.h, 1, read: true)
+        if self.lensed == 0
+            return MetalError(why: "std.gfx3d.8: cannot make a {self.w}x{self.h} frame")
+
+## After the frame's last encoder and bloom, before smoothing: blurs what is
+## far in the frame (std.gfx3d.79), resolved into the Metal's own picture.
+## `block` is `Scene.focus_block`. Nothing is copied: the frame is drawn into
+## a picture like the Metal's own and the two change places, so the Metal's
+## own holds the answer.
+fn Metal.encode_focus(mut self, command int, block List[float])
+    unsafe
+        held := mem.alloc(block.len() * 4, 0.to_u8())
+        put_floats(held, block)
+        desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
+        first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+        msg1(first, "setTexture:", self.lensed)
+        msg1(first, "setLoadAction:", 0)
+        msg1(first, "setStoreAction:", 1)
+        enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
+        msg1(enc, "setRenderPipelineState:", self.focus_pso)
+        msg2(enc, "setFragmentTexture:atIndex:", self.resolved, 0)
+        msg2(enc, "setFragmentTexture:atIndex:", self.deep, 1)
+        msg3(enc, "setFragmentBytes:length:atIndex:", address(held), block.len() * 4, 0)
+        msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
+        msg0(enc, "endEncoding")
+        mem.free(held)
+    drawn := self.lensed
+    self.lensed = self.resolved
+    self.resolved = drawn
+
 ## Makes what smoothing over frames needs and the frame does not have yet.
 fn Metal.hold_settle(mut self) ! MetalError
     if self.settle_pso == 0
@@ -3308,7 +3387,9 @@ fn Metal.run(
     if how := adapt
         if not how.cut
             self.eye_used = self.eye
-    after := settling or look != none or adapt != none
+    # Depth of field (std.gfx3d.79) is done there first of all.
+    lens := scene.focus_block(w, h)
+    after := settling or look != none or adapt != none or lens != none
     # An enlarged frame (std.gfx3d.65) is resolved into the small picture.
     resolve := if after then self.resolved elif enlarge then self.small elif target
         != 0 then target else self.resolved
@@ -3324,7 +3405,9 @@ fn Metal.run(
     mut owed := scene.occlusion_block(
         w,
         h,
-    ) != none or aired or hazy or scene.veils_meet() or settling
+    ) != none or aired or hazy or scene.veils_meet() or settling or lens != none
+    if lens != none
+        self.hold_focus()?
     if settling
         self.hold_settle()?
     if look != none
@@ -3621,6 +3704,9 @@ fn Metal.run(
         self.encode_glow(command, block, resolve)
     # The picture that holds the finished frame.
     mut shown := resolve
+    if values := lens
+        self.encode_focus(command, values)
+        shown = self.resolved
     if settling
         shown = self.encode_settle(command, scene)
     if how := adapt

@@ -4442,6 +4442,128 @@ pub fn look_fragment_words() List[int]
     m.op(56, [])
     finish(m)
 
+## The fragment shader of depth of field (std.gfx3d.79), as `std.gfx3d.soft`
+## has it in `focused`: the frame at set 0 and the solid items' depths at set
+## 1, each at binding 0, and `gfx3d.Scene.focus_block` as floats 16 to 23 of
+## the push constants.
+pub fn focus_fragment_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    depths := m.id()
+    c := crease_start(mut m, entry, false, marks: [[71, depths, 34, 1], [71, depths, 33, 0]])
+    m.op(59, [c.sampled_ptr, depths, 0])
+    v4_fn := m.id()
+    m.op(32, [v4_fn, 7, c.v4])
+    half := crease_float(mut m, c, 0x3F000000)
+    ring := [crease_float(mut m, c, float_bits32(v)) for v in gfx3d.occlusion_ring()]
+    m.op(54, [c.void_t, entry, 0, c.fn_t])
+    m.op(248, [m.id()])
+    result := m.id()
+    m.op(59, [v4_fn, result, 7])
+    how := crease_row(mut m, c, [c.c0, c.c1], 4)
+    more := crease_row(mut m, c, [c.c0, c.c1], 5)
+    most := emit(mut m, 81, c.float_t, [more, 0])
+    last_x := emit(mut m, 130, c.int_t, [
+        emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [more, 1])]),
+        c.c1,
+    ])
+    last_y := emit(mut m, 130, c.int_t, [
+        emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [more, 2])]),
+        c.c1,
+    ])
+    at := emit(mut m, 61, c.v4, [c.coord])
+    x := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 0])])
+    y := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 1])])
+    cx := emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [x]), half])
+    cy := emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [y]), half])
+    now := crease_texel(mut m, c, false, x, y)
+    m.op(62, [result, now])
+    own := focus_share(mut m, c, how, depths, x, y)
+    work := m.id()
+    done := m.id()
+    # OpFOrdGreaterThan 186, OpSelectionMerge 247, OpBranchConditional 250.
+    blurred := emit(mut m, 186, c.bool_t, [own, c.zero])
+    m.op(247, [done, 0])
+    m.op(250, [blurred, work, done])
+    m.op(248, [work])
+    wide := emit(mut m, 133, c.float_t, [own, most])
+    mut sum := now
+    mut weight := c.one
+    for k in 0..gfx3d.OCCLUSION_TAPS
+        # GLSL.std.450 Floor 8, SClamp 45.
+        fx := emit(mut m, 129, c.float_t, [cx, emit(mut m, 133, c.float_t, [ring[k * 2], wide])])
+        fy := emit(mut m, 129, c.float_t, [cy, emit(
+            mut m,
+            133,
+            c.float_t,
+            [ring[k * 2 + 1], wide],
+        )])
+        tx := emit(mut m, 12, c.int_t, [
+            c.glsl,
+            45,
+            emit(mut m, 110, c.int_t, [emit(mut m, 12, c.float_t, [c.glsl, 8, fx])]),
+            c.c0,
+            last_x,
+        ])
+        ty := emit(mut m, 12, c.int_t, [
+            c.glsl,
+            45,
+            emit(mut m, 110, c.int_t, [emit(mut m, 12, c.float_t, [c.glsl, 8, fy])]),
+            c.c0,
+            last_y,
+        ])
+        share := focus_share(mut m, c, how, depths, tx, ty)
+        sum = emit(mut m, 129, c.v4, [sum, emit(mut m, 142, c.v4, [
+            crease_texel(mut m, c, false, tx, ty),
+            share,
+        ])])
+        weight = emit(mut m, 129, c.float_t, [weight, share])
+    mean := emit(mut m, 142, c.v4, [sum, emit(mut m, 136, c.float_t, [c.one, weight])])
+    m.op(62, [result, emit(mut m, 80, c.v4, [
+        emit(mut m, 81, c.float_t, [mean, 0]),
+        emit(mut m, 81, c.float_t, [mean, 1]),
+        emit(mut m, 81, c.float_t, [mean, 2]),
+        emit(mut m, 81, c.float_t, [now, 3]),
+    ])])
+    m.op(249, [done])
+    m.op(248, [done])
+    m.op(62, [c.out_c, emit(mut m, 61, c.v4, [result])])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)
+
+## `gfx3d.focus_share` of the depth at `x`, `y` of the picture `depths`, with
+## the block's first four floats `how`.
+fn focus_share(mut m Module, c Crease, how int, depths int, x int, y int) int
+    z := emit(mut m, 81, c.float_t, [
+        emit(mut m, 95, c.v4, [
+            emit(mut m, 100, c.image_t, [emit(mut m, 61, c.sampled_t, [depths])]),
+            emit(mut m, 80, c.iv2, [x, y]),
+            0x2,
+            c.c0,
+        ]),
+        0,
+    ])
+    far := emit(mut m, 136, c.float_t, [
+        emit(mut m, 133, c.float_t, [emit(mut m, 81, c.float_t, [how, 0]), z]),
+        emit(mut m, 129, c.float_t, [c.one, emit(mut m, 133, c.float_t, [
+            emit(mut m, 81, c.float_t, [how, 1]),
+            z,
+        ])]),
+    ])
+    # GLSL.std.450 FClamp 43. OpFOrdGreaterThanEqual 190, OpSelect 169.
+    near := emit(mut m, 12, c.float_t, [
+        c.glsl,
+        43,
+        emit(mut m, 133, c.float_t, [
+            emit(mut m, 131, c.float_t, [far, emit(mut m, 81, c.float_t, [how, 2])]),
+            emit(mut m, 81, c.float_t, [how, 3]),
+        ]),
+        c.zero,
+        c.one,
+    ])
+    emit(mut m, 169, c.float_t, [emit(mut m, 190, c.bool_t, [z, c.one]), c.one, near])
+
 ## The fragment shader that smooths a frame with the one before
 ## (std.gfx3d.70), as `std.gfx3d.soft` has it in `settled`: the frame at set
 ## 0, the frame before at set 1, the depths at set 2 and those of the frame

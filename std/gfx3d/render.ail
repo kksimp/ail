@@ -254,6 +254,7 @@ pub fn Renderer.capture_side(
     seen.bloom = none
     seen.smoothing = none
     seen.look = none
+    seen.focus = none
     if g := seen.grade
         # The eye neither moves nor is used (std.gfx3d.77).
         seen.grade = gfx3d.Grade(exposure: g.exposure, tone: g.tone)
@@ -589,7 +590,8 @@ fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
     mut eye := 1.0
     if how := adapt
         eye = if how.cut then 1.0 else self.eye
-    if scene.smoothing == none
+    focus := scene.focus_block(w, h)
+    if scene.smoothing == none and focus == none
         # A frame without smoothing, as `capture` draws, leaves the last one be.
         px = soft.draw(
             self.meshes,
@@ -614,16 +616,21 @@ fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
             count: self.before_count,
             eye: eye,
         )
-        self.before_count += 1
-        px = now
-        # Only a frame of the same size is taken from.
-        fits := self.before.len() == w * h * 4 and self.before_w == w
-        if block := scene.smooth_block(if fits then self.before_vp else none, w, h)
-            px = soft.settled(now, depth, self.before, self.before_depth, block, w, h)
-        self.before = px
-        self.before_depth = depth
-        self.before_w = w
-        self.before_vp = scene.camera.view_proj
+        # What is far blurred (std.gfx3d.79), before the frames are mixed.
+        mut lensed := now
+        if block := focus
+            lensed = soft.focused(now, depth, block, w, h)
+        px = lensed
+        if scene.smoothing != none
+            self.before_count += 1
+            # Only a frame of the same size is taken from.
+            fits := self.before.len() == w * h * 4 and self.before_w == w
+            if block := scene.smooth_block(if fits then self.before_vp else none, w, h)
+                px = soft.settled(lensed, depth, self.before, self.before_depth, block, w, h)
+            self.before = px
+            self.before_depth = depth
+            self.before_w = w
+            self.before_vp = scene.camera.view_proj
     if how := adapt
         self.eye = gfx3d.eye_next(how, eye, gfx3d.metered(px, w, h))
     if block := scene.look_block(w, h)

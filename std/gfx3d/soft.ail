@@ -1300,6 +1300,45 @@ pub fn graded(px List[u8], block List[float], w int, h int) List[u8]
             out[at + 2] = (b * 255.0 + 0.5).to_int().to_u8()
     out
 
+## A frame with what is far blurred (std.gfx3d.79): `px` with the solid
+## items' depths `depth` and `block` from `gfx3d.Scene.focus_block`. A pixel
+## blurred by the share `s` is the mean of itself and of the 16 pixels of
+## `gfx3d.occlusion_ring` at `s` times the widest radius around it, each
+## counted by its own share: what is sharp gives nothing to the blur beside
+## it. A pixel whose share is 0 is not changed, and no alpha is.
+pub fn focused(px List[u8], depth List[float], block List[float], w int, h int) List[u8]
+    requires depth.len() == w * h and px.len() == w * h * 4
+    ring := gfx3d.occlusion_ring()
+    mut out := px
+    for y in 0..h
+        for x in 0..w
+            own := gfx3d.focus_share(block, depth[y * w + x])
+            if own <= 0.0
+                continue
+            at := (y * w + x) * 4
+            wide := own * block[4]
+            mut sum := [
+                px[at].to_int().to_float(),
+                px[at + 1].to_int().to_float(),
+                px[at + 2].to_int().to_float(),
+            ]
+            mut weight := 1.0
+            for k in 0..gfx3d.OCCLUSION_TAPS
+                tx := (x.to_float() + 0.5 + ring[k * 2] * wide).floor().to_int().max(0).min(w - 1)
+                ty := (y.to_float() + 0.5 + ring[k * 2 + 1] * wide)
+                    .floor()
+                    .to_int()
+                    .max(0)
+                    .min(h - 1)
+                share := gfx3d.focus_share(block, depth[ty * w + tx])
+                there := (ty * w + tx) * 4
+                for c in 0..3
+                    sum[c] = sum[c] + px[there + c].to_int().to_float() * share
+                weight += share
+            for c in 0..3
+                out[at + c] = (sum[c] / weight + 0.5).to_int().max(0).min(255).to_u8()
+    out
+
 ## A frame smoothed with the one before (std.gfx3d.70): `px` drawn now with
 ## the solid items' depths `depth`, `before` the frame shown last and
 ## `before_depth` its depths, of the same size, and `block` from

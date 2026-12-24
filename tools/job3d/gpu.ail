@@ -894,6 +894,83 @@ fn graded(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         print("colour grading {n}: {off} channels off the worked-out value {off == 0}")
         print("  {apart} of 24000 pixels differ from the CPU's {apart < 900}, {changed} changed {changed > 12000}")
 
+## Depth of field (std.gfx3d.79): what is nearer than the distance is the
+## plain frame's to the bit, what is far is blurred as the CPU blurs it, and
+## a white post gives none of its white to the blur beside it.
+fn lensed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    post := gpu.add_mesh(gfx3d.box(0.6, 3.0, 0.2))
+    wall := gpu.add_mesh(gfx3d.box(1.0, 6.0, 0.2))
+    _ := cpu.add_mesh(gfx3d.box(0.6, 3.0, 0.2))
+    _ := cpu.add_mesh(gfx3d.box(1.0, 6.0, 0.2))
+    mut items := [gfx3d.Instance(mesh: post, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xffffff)]
+    for n in 0..9
+        items.push(gfx3d.Instance(
+            mesh: wall,
+            at: gfx3d.v3((n - 4).to_float(), 0.0, -12.0),
+            color: if n % 2 == 0 then 0xff0000 else 0x000000,
+        ))
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0),
+        items,
+        0x0000ff,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 1.0, diffuse: 0.0)
+    plain := gpu.render(scene, 256, 256)?
+    # Everything is nearer than this distance: the pass changes no pixel.
+    scene.focus = gfx3d.Focus(distance: 500.0, range: 4.0, blur: 0.04)
+    far_set := gpu.render(scene, 256, 256)?
+    mut other := 0
+    for y in 0..256
+        for x in 0..256
+            # Only the sky, which is as far as anything, and the pixels of
+            # an edge whose middle shows it may change: none two pixels in.
+            if far_set.pixel(x, y) != plain.pixel(x, y)
+                mut inside := true
+                for dy in [-2, 0, 2]
+                    for dx in [-2, 0, 2]
+                        there := plain.pixel((x + dx).max(0).min(255), (y + dy).max(0).min(255))
+                        if there == 0x0000ffff
+                            inside = false
+                if inside
+                    other += 1
+    print("depth of field, all of it near: {other} pixels inside the items changed {other == 0}")
+    scene.focus = gfx3d.Focus(distance: 6.0, range: 4.0, blur: 0.04)
+    a := gpu.render(scene, 256, 256)?
+    b := cpu.render(scene, 256, 256)?
+    mut apart := 0
+    mut kept := 0
+    mut bled := 0
+    mut changed := 0
+    for y in 0..256
+        for x in 0..256
+            # The GPU's edges are smoothed and a blur spreads them.
+            if not alike(a.pixel(x, y), b.pixel(x, y))
+                apart += 1
+            if a.pixel(x, y) != plain.pixel(x, y)
+                changed += 1
+            # Inside the post, clear of its edge.
+            if x > 112 and x < 144 and y > 84 and y < 172
+                if a.pixel(x, y) == plain.pixel(x, y)
+                    kept += 1
+            # Beside the post, where the wall is red or black and the sky blue.
+            if (x > 92 and x < 104 or x > 152 and x < 164) and y > 84 and y < 172
+                if ((a.pixel(x, y) >> 16) & 255) > 2
+                    bled += 1
+    print("depth of field: {apart} of 65536 pixels differ from the CPU's {apart < 400}")
+    print("  the post as it was at {kept} of 2697 pixels {kept == 2697}, {changed} changed {changed > 10000}")
+    print("  white bled into the blur at {bled} pixels {bled == 0}")
+    # With smoothing over frames, which reads the same depths, it still runs.
+    scene.smoothing = gfx3d.Smoothing(shake: false, cut: true)
+    _ := gpu.render(scene, 256, 256)?
+    scene.smoothing = gfx3d.Smoothing(shake: false)
+    both := gpu.render(scene, 256, 256)?
+    mut moved := 0
+    for y in 0..256
+        for x in 0..256
+            if not near(both.pixel(x, y), a.pixel(x, y))
+                moved += 1
+    print("  with smoothing, a still view: {moved} pixels differ {moved == 0}")
+
 ## Eye adapting (std.gfx3d.77): a dim scene comes up to the brightness aimed
 ## at over some frames, by the same steps as on the CPU, and a cut gets there
 ## at once.
@@ -2220,6 +2297,7 @@ fn main() ! render.RenderError
     veiled(mut gpu, mut cpu)?
     settled(mut gpu, mut cpu)?
     graded(mut gpu, mut cpu)?
+    lensed(mut gpu, mut cpu)?
     adapted(mut gpu, mut cpu)?
     moved(mut gpu, mut cpu)?
     lamplit(mut gpu, mut cpu)?

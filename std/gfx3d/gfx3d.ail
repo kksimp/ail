@@ -906,6 +906,9 @@ pub struct Scene
     ## The finished frame's colors graded: saturation, contrast, a tint and
     ## darker corners (std.gfx3d.76).
     pub look Look? = none
+    ## What lies behind a distance blurred, as a lens set on something near
+    ## shows it (std.gfx3d.79).
+    pub focus Focus? = none
     ## How wet the weather has made things, 0 dry to 1 soaked: surfaces that
     ## face up get darker, shinier and glossier (std.gfx3d.49).
     pub wetness float = 0.0
@@ -4049,6 +4052,52 @@ pub fn looked(block List[float], r float, g float, b float, x int, y int)(float,
     dy := (y.to_float() + 0.5) / block[7] * 2.0 - 1.0
     dim := 1.0 - block[5] * (dx * dx + dy * dy) * 0.5
     ((((grey + (tr - grey) * block[3] - 0.5) * block[4] + 0.5) * dim).max(0.0).min(1.0), (((grey + (tg - grey) * block[3] - 0.5) * block[4] + 0.5) * dim).max(0.0).min(1.0), (((grey + (tb - grey) * block[3] - 0.5) * block[4] + 0.5) * dim).max(0.0).min(1.0))
+
+# ---- Depth of field (std.gfx3d.79) ----
+
+## A lens set on something near (std.gfx3d.79): what lies farther from the
+## camera than `distance`, along its direction, is blurred, more the farther,
+## and in full from `distance + range` on. The sky is as far as anything.
+## What is nearer than `distance` is drawn as it is, to the bit.
+pub struct Focus
+    ## How far the nearest blurred thing is, in the world's units.
+    pub distance float = 4.0
+    ## How much farther the blur is at its widest.
+    pub range float = 8.0
+    ## The widest blur's radius, as a share of the picture's height.
+    pub blur float = 0.012
+
+## The widest blur's radius in pixels, whatever the picture's size.
+pub FOCUS_MOST := 24.0
+
+## What depth of field needs (std.gfx3d.79), or `none` when the scene has no
+## `focus`, its `blur` or `range` is 0 or below, or the camera has no
+## `depth_curve`: the curve's two numbers, `distance` and 1 / `range`, then
+## the widest radius in pixels, the width and the height, and 0.
+pub fn Scene.focus_block(self, w int, h int) List[float]?
+    how := self.focus else return none
+    if how.blur <= 0.0 or how.range <= 0.0
+        return none
+    curve := self.camera.depth_curve()
+    if curve.0 == 0.0
+        return none
+    [
+        curve.0,
+        curve.1,
+        how.distance,
+        1.0 / how.range,
+        (how.blur * h.to_float()).min(FOCUS_MOST),
+        w.to_float(),
+        h.to_float(),
+        0.0,
+    ]
+
+## How blurred the depth `z` of the frame is, 0 sharp to 1 in full, with
+## `block` from `Scene.focus_block`: 1 where nothing was drawn.
+pub fn focus_share(block List[float], z float) float
+    if z >= 1.0
+        return 1.0
+    ((block[0] * z / (1.0 + block[1] * z) - block[2]) * block[3]).max(0.0).min(1.0)
 
 ## What smoothing over frames needs (std.gfx3d.70), or `none` when it is off
 ## or has no frame to take from: the 16 numbers that take a pixel's middle and
