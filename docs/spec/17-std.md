@@ -1141,8 +1141,9 @@ with `too_big`. `unzip` creates `dir`, checks every CRC-32, and fails with
 entry's path in `dir`, or a directory on the way to it, is a symbolic link
 already there (on Windows a junction too), so nothing is written where a
 link points. Encrypted
-entries and methods other than store and deflate fail with `unsupported`.
-*(ADR 0446)*
+entries and methods other than store and deflate fail with `unsupported`, and
+entries that hold more data together than the archive has bytes (so some
+share it) with `corrupt` (ADR 1706). *(ADR 0446)*
 
 **std.compress.7** — `zlib(data bytes) bytes` and
 `unzlib(data bytes) bytes ! compress.CompressError` use the zlib wrapper of
@@ -1762,7 +1763,13 @@ copied, and `wait` and `kill` take it with `move` (`own.move.2`), so a child
 is waited or killed once. `kill(move c Child) int` ends the child at once
 (with `SIGKILL`; `TerminateProcess` on Windows), waits for it and returns its
 status (137 on Unix). A child that is neither waited nor killed when the
-program ends is killed then, so no program leaves a process running. *(ADR 0425)*
+program ends is killed then, so no program leaves a process running. macOS has no
+parent-death signal: there this holds when the program ends by returning from
+`main`, by `io.exit` or by a trap, and a program ended by a signal (`SIGKILL`
+among them) leaves its children running. Ending a child
+ends the process started, not what that process started in turn; for a `.cmd` or
+`.bat` file on Windows, which `cmd.exe` runs, it ends what the file started too.
+`start_detached` (`std.proc.17`) is not a child. *(ADR 0425)*
 
 **std.proc.8** — `run_bytes(cmd str, args List[str], input bytes?, timeout_ms
 int?) RawOutput ! ProcError` is `run` with `bytes` in and out: `input` is
@@ -1980,7 +1987,7 @@ its own children) can. The call then fails with `ProcError` of kind
 `out` and `err`. On Linux and macOS only the child itself is measured, not
 processes it starts. On Windows the child and every process it starts are
 measured together and ended together, at once, and a time limit or `kill` ends
-them all too: Git's `bin\sh.exe` is a launcher that starts the real `sh`, and `exec`
+them all too, also one it starts detached (`std.proc.17`): Git's `bin\sh.exe` is a launcher that starts the real `sh`, and `exec`
 in a Windows `sh` starts a second process, so the child alone
 is not the program that grows. A limit of 0 or less traps. Needs the `proc` and
 `io` capabilities. *(ADR 1640, ADR 1694)*

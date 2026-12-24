@@ -1,0 +1,50 @@
+## std.proc.22, std.proc.17: on Windows a process that a child with a memory limit starts detached is
+## measured and ended with it, though it asks to leave the job (Git's `sh` does so for every program).
+## On Linux and macOS a detached process is no child: it is not measured, and goes on.
+use std.proc
+use std.time
+
+# Grows to 128 MB, says so and ends by itself: if the limit fails, the test fails and the machine keeps its memory.
+fn grow(done str) !
+    mut held := List[str]()
+    for _ in 0..128
+        held.push("0123456789abcdef".repeat(65536))
+    time.sleep_ms(3000)
+    fs.write_text(done, "{held.len()}")?
+
+fn main() !
+    args := env.args()
+    if args.len() == 2
+        if args[0] == "grow"
+            grow(args[1])?
+            return
+        pid := proc.start_detached(args[0], ["grow", args[1]], proc.options())?
+        while proc.alive(pid) and not fs.exists(args[1])
+            time.sleep_ms(50)
+        return
+    windows := (env.get("OS") else "") == "Windows_NT"
+    dir := fs.make_temp_dir("ail-limit-leave-")?
+    done := path.join(dir, "done")
+    # Its own program, built: under `ail run`, `env.program()` is the source file (std.env.4).
+    ail := env.get("AIL") else (env.get("AIL_BINARY") else "ail")
+    me := path.join(dir, "me.exe")
+    built := proc.run(ail, ["build", "tests/cases/std_proc_limit_leave.ail", "-o", me])?
+    if built.status != 0
+        print("not built: {built.err}")
+    mut opts := proc.options()
+    opts.memory_limit = 50000000
+    mut stopped := false
+    r := proc.run_with(me, [me, done], opts) else err
+        stopped = err.kind == proc.ProcKind.OverMemory
+        if not stopped
+            print("not run: {err.kind}")
+        proc.Output(status: 0, out: "", err: "")
+    if r.status != 0
+        print("the middle program failed: {r.status} {r.err}")
+    print("stopped as this system does: {stopped == windows}")
+    time.sleep_ms(4000)
+    print("the detached one ended as this system does: {fs.exists(done) != windows}")
+    if fs.exists(done)
+        fs.remove(done)?
+    fs.remove(me)?
+    fs.remove(dir)?
