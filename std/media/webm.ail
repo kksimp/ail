@@ -4,6 +4,7 @@
 ## track with their times. Nothing is decoded here: a VP9 frame or an Opus
 ## packet comes out as the bytes the codec reads. `write` builds a WebM file
 ## from tracks and frames, for tests and for programs that make media.
+use std.compress
 
 ## Why the bytes could not be read (std.webm.1).
 pub error struct WebmError "webm: {self.why}"
@@ -50,6 +51,15 @@ pub struct Media
     pub cues List[Cue]
     pub frames List[Frame]
 
+## One way the frames of `track` were made smaller (ContentCompression): `algorithm` 0 is zlib, 3 is
+## `settings` left out of the front of each. `scope` has bit 0 for the frames and bit 1 for the CodecPrivate.
+struct Packing
+    track int
+    order int
+    scope int
+    algorithm int
+    settings bytes
+
 ## The demuxer's state (std.webm.4). `ready` turns true once the Tracks
 ## element is read: for Media Source Extensions that ends the init segment.
 pub struct Demuxer
@@ -67,6 +77,8 @@ pub struct Demuxer
     skip int
     cluster_ns int
     seen_header bool
+    ## In the order to undo them.
+    packings List[Packing]
 
 ID_EBML := 0x1A45DFA3
 ID_DOCTYPE := 0x4282
@@ -92,6 +104,11 @@ ID_CHANNELS := 0x9F
 ID_ENCODINGS := 0x6D80
 ID_ENCODING := 0x6240
 ID_ENCRYPTION := 0x5035
+ID_ENCODING_ORDER := 0x5031
+ID_ENCODING_SCOPE := 0x5032
+ID_COMPRESSION := 0x5034
+ID_ALGORITHM := 0x4254
+ID_SETTINGS := 0x4255
 ID_CUES := 0x1C53BB6B
 ID_CUEPOINT := 0xBB
 ID_CUETIME := 0xB3
@@ -256,6 +273,7 @@ pub fn new() Demuxer
         skip: 0,
         cluster_ns: 0,
         seen_header: false,
+        packings: [],
     )
 
 ## The track with number `n`.
@@ -383,6 +401,7 @@ fn Demuxer.read_tracks(mut self, at int, end int) ! WebmError
         if e.id != ID_ENTRY
             continue
         mut t := blank_track()
+        mut packings := List[Packing]()
         for k in children(self.buf, e.at, e.at + e.size)?
             if k.id == ID_NUMBER
                 t.number = be_uint(self.buf, k.at, k.size)
@@ -415,6 +434,14 @@ fn Demuxer.read_tracks(mut self, at int, end int) ! WebmError
                         t.channels = be_uint(self.buf, a.at, a.size)
             elif k.id == ID_ENCODINGS
                 t.encrypted = has_encryption(self.buf, k.at, k.at + k.size)?
+                packings = read_packings(self.buf, k.at, k.at + k.size)?
+        if not t.encrypted
+            for p in packings.sorted(by: |p| 0 - p.order)
+                if p.scope.bit_and(2) != 0
+                    t.private = unpack(p, t.private)?
+                mut mine := p
+                mine.track = t.number
+                self.packings.push(mine)
         self.tracks.push(t)
 
 ## Whether a ContentEncodings element holds a ContentEncryption.
@@ -425,6 +452,52 @@ fn has_encryption(b bytes, at int, end int) bool ! WebmError
         if k.id == ID_ENCODING and has_encryption(b, k.at, k.at + k.size)?
             return true
     false
+
+## The compressions in a ContentEncodings element (std.webm.3).
+fn read_packings(b bytes, at int, end int) List[Packing] ! WebmError
+    mut out := List[Packing]()
+    for e in children(b, at, end)?
+        if e.id != ID_ENCODING
+            continue
+        mut p := Packing(track: 0, order: 0, scope: 1, algorithm: 0, settings: b"")
+        mut found := false
+        for k in children(b, e.at, e.at + e.size)?
+            if k.id == ID_ENCODING_ORDER
+                p.order = be_uint(b, k.at, k.size)
+            elif k.id == ID_ENCODING_SCOPE
+                p.scope = be_uint(b, k.at, k.size)
+            elif k.id == ID_COMPRESSION
+                found = true
+                for c in children(b, k.at, k.at + k.size)?
+                    if c.id == ID_ALGORITHM
+                        p.algorithm = be_uint(b, c.at, c.size)
+                    elif c.id == ID_SETTINGS
+                        p.settings = b[c.at..c.at + c.size]
+        if found
+            out.push(p)
+    out
+
+## The largest frame `unpack` makes, 64 MiB: past any coded frame.
+MAX_UNPACKED := 67108864
+
+## `data` as it was before `p` made it smaller.
+fn unpack(p Packing, data bytes) bytes ! WebmError
+    if p.algorithm == 3
+        return p.settings + data
+    if p.algorithm != 0
+        return WebmError(why: "unsupported frame compression {p.algorithm}")
+    # RFC 1950: two header bytes, deflate, then a checksum of four bytes
+    if data.len() < 6 or data[0].to_int().bit_and(15) != 8
+        return WebmError(why: "a compressed frame is not zlib")
+    compress.inflate_max(data[2..data.len() - 4], MAX_UNPACKED) else err
+        return WebmError(why: "a compressed frame is damaged: {err}")
+
+fn Demuxer.unpacked(self, track int, data bytes) bytes ! WebmError
+    mut d := data
+    for p in self.packings
+        if p.track == track and p.scope.bit_and(1) != 0
+            d = unpack(p, d)?
+    d
 
 fn Demuxer.read_cues(mut self, at int, end int) ! WebmError
     for pt in children(self.buf, at, end)?
@@ -465,7 +538,12 @@ fn Demuxer.read_block(
     lacing := flags.shr(1).bit_and(3)
     lace_ns := (self.track(tn.value) else blank_track()).default_ns
     if lacing == 0
-        out.push(Frame(track: tn.value, ns: ns, key: key, data: self.buf[p..end]))
+        out.push(Frame(
+            track: tn.value,
+            ns: ns,
+            key: key,
+            data: self.unpacked(tn.value, self.buf[p..end])?,
+        ))
         return
     if p >= end
         return WebmError(why: "bad lacing at byte {self.consumed}")
@@ -511,7 +589,12 @@ fn Demuxer.read_block(
         return WebmError(why: "lace sizes overrun the block at byte {self.consumed}")
     sizes.push(end - p - used)
     for i, s in sizes.enumerate()
-        out.push(Frame(track: tn.value, ns: ns + i * lace_ns, key: key, data: self.buf[p..p + s]))
+        out.push(Frame(
+            track: tn.value,
+            ns: ns + i * lace_ns,
+            key: key,
+            data: self.unpacked(tn.value, self.buf[p..p + s])?,
+        ))
         p += s
 
 ## A whole file at once: its tracks, duration, cues and frames (std.webm.6).

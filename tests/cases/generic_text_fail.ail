@@ -1,0 +1,120 @@
+# A generic function or method that fails with text, and a function with a contract that does
+# (err.str.1, err.fail.3, err.prop.6, err.ret.1): a returned text is the failure, for every `T`.
+struct Box[T]
+    xs List[T]
+
+fn Box.at(self, i int) T ! str
+    if i >= self.xs.len()
+        return "past {self.xs.len()}"
+    self.xs[i]
+
+fn Box.or_fail(self, i int) T ! Fail
+    self.at(i)?
+
+error enum Lost
+    Gone(n int) "lost {n}"
+
+error enum Taken
+    Gone(n int) "taken {n}"
+
+fn try_at[T](xs List[T], i int) T ! str
+    if i >= xs.len()
+        return "past {xs.len()}"
+    xs[i]
+
+fn need[T](v T?, what str) T ! str
+    v? "no {what}"
+
+fn first[T](xs List[T]) T ! Fail
+    xs.first()? "empty"
+
+fn pick[T](x T?, n int) T ! Taken
+    v := x else return Gone(n)
+    v
+
+fn half(n int) int ! str
+    requires n >= 0
+    if n % 2 == 1
+        return "odd {n}"
+    n / 2
+
+fn half_fail(n int) int ! Fail
+    requires n >= 0
+    half(n)?
+
+fn show[T](what str, r fn() T ! str)
+    v := r() else e
+        print("{what}: failed: {e}")
+        return
+    print("{what}: {v}")
+
+fn main()
+    ints := [1, 2]
+    strs := ["a", "b"]
+    print(try_at(ints, 1) else 0)
+    print(try_at(ints, 5) else 0)
+    # `T` is `str` here: the failure isn't a result.
+    print(try_at(strs, 1) else "none")
+    print(try_at(strs, 5) else "none")
+    print(try_at([[1.5]], 3) else [])
+    print(try_at([(1, 'c')], 1) else (0, 'z'))
+    show("list", || try_at(strs, 2)?)
+    show("box", || Box(xs: [3, 4]).at(7)?)
+    show("box of text", || Box(xs: strs).at(0)?)
+    show("need", || need("x".to_int(), "number")?)
+    _ := Box(xs: strs).or_fail(9) else e
+        print(e.msg)
+        ""
+    _ := first(List[int]()) else e
+        print(e.msg)
+        0
+    _ := pick("x".to_int(), 3) else e
+        print("{e}")
+        0
+    print(half(8) else 0)
+    show("half", || half(3)?)
+    _ := half_fail(5) else e
+        print(e.msg)
+        0
+    print(chains() else 77)
+
+# The same on a value no name holds: each of these calls is known to fail before its receiver is built.
+enum Opt[T]
+    Has(v T)
+    No
+
+fn Opt.get(self) T ! str
+    match self
+        Has(v) => v
+        No => return "nothing"
+
+fn mk[T](x T) Box[T]
+    Box(xs: [x])
+
+fn wrap[T](x T) Opt[T]
+    Opt.Has(x)
+
+struct Holder
+    b Box[str]
+    o Opt[int]
+
+fn Holder.box(self) Box[str]
+    self.b
+
+fn chains() int ! str
+    h := Holder(b: mk("q"), o: Opt.No)
+    print(h.b.at(0)?)
+    print(h.box().at(0)?)
+    print(h.box().at(3) else "none")
+    print(h.o.get() else 9)
+    a := mk(3).at(0)?
+    print(a)
+    print(wrap(4).get()?)
+    print([mk(1), mk(2)][1].at(0)?)
+    print((if a > 2 then mk(5) else mk(6)).at(0)?)
+    print(Opt.Has("s").get()?)
+    print(Box[int](xs: [7]).at(0)?)
+    m := {"a": mk(1.5)}
+    print(m["a"].at(0)?)
+    show("tail", || mk(2).at(4))
+    mk(2).at(4)
