@@ -327,12 +327,19 @@ SHADERS := """
             // The 2 by 2 texels around the place: each of the 9 it may
             // touch by how much of it lies within them.
             float2 part = clamp(place - float2(x, y), 0.0, 1.0);
+            // A row at a time, with no weight looked up by a number that
+            // changes: the three texels as one vector against `near`.
             float3 across = float3(1.0 - part.x, 1.0, part.x);
-            float3 down = float3(1.0 - part.y, 1.0, part.y);
-            float seen = 0.0;
-            for (int j = -1; j <= 1; j++)
-                for (int i = -1; i <= 1; i++)
-                    seen += near <= map.read(uint2(clamp(x + i, ends.x, ends.z), clamp(y + j, ends.y, ends.w))) ? across[i + 1] * down[j + 1] : 0.0;
+            int x0 = clamp(x - 1, ends.x, ends.z);
+            int x1 = clamp(x, ends.x, ends.z);
+            int x2 = clamp(x + 1, ends.x, ends.z);
+            int y0 = clamp(y - 1, ends.y, ends.w);
+            int y1 = clamp(y, ends.y, ends.w);
+            int y2 = clamp(y + 1, ends.y, ends.w);
+            float3 r0 = float3(near <= map.read(uint2(x0, y0)) ? 1.0 : 0.0, near <= map.read(uint2(x1, y0)) ? 1.0 : 0.0, near <= map.read(uint2(x2, y0)) ? 1.0 : 0.0);
+            float3 r1 = float3(near <= map.read(uint2(x0, y1)) ? 1.0 : 0.0, near <= map.read(uint2(x1, y1)) ? 1.0 : 0.0, near <= map.read(uint2(x2, y1)) ? 1.0 : 0.0);
+            float3 r2 = float3(near <= map.read(uint2(x0, y2)) ? 1.0 : 0.0, near <= map.read(uint2(x1, y2)) ? 1.0 : 0.0, near <= map.read(uint2(x2, y2)) ? 1.0 : 0.0);
+            float seen = dot(r0, across) * (1.0 - part.y) + dot(r1, across) + dot(r2, across) * part.y;
             share = seen * 0.25;
         }
         // A sky's light: less of it from below (std.gfx3d.44).
