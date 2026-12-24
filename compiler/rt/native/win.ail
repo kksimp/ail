@@ -891,6 +891,7 @@ fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
             wenv,
             wcwd,
             st,
+            script,
             mw_wanted(opts),
             at,
         )
@@ -930,10 +931,8 @@ fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
     app := if script then 0 else wexe
     # CREATE_NO_WINDOW and EXTENDED_STARTUPINFO_PRESENT, and CREATE_UNICODE_ENVIRONMENT with a block of our own.
     mut flags := if wenv != 0 then 134742016 + 1024 else 134742016
-    # CREATE_SUSPENDED: with a memory limit the child joins its job before it runs (std.proc.22).
-    limited := mw_wanted(opts)
-    if limited
-        flags += 4
+    # CREATE_SUSPENDED: the child joins its job before it runs (std.proc.7, std.proc.22).
+    flags += 4
     size := alloc_z(8, KIND_BYTES, 1)
     import_call("InitializeProcThreadAttributeList", 0, 1, 0, size)
     attrs := alloc_z(load64(size) + 16, KIND_BYTES, 1)
@@ -965,9 +964,8 @@ fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
         elif code == 5
             kind = "permission"
         return proc_fail(cmd, kind, at)
-    if limited
-        store64(st, mw_job_new(load64(pi)))
-        import_call("ResumeThread", load64(pi + 8), 0, 0, 0)
+    store64(st, mw_job_new(load64(pi), script, mw_wanted(opts)))
+    import_call("ResumeThread", load64(pi + 8), 0, 0, 0)
     win_close_h(load64(pi + 8))
     win_close_h(in_r)
     win_close_h(out_w)

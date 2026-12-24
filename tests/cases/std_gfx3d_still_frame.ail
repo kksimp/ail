@@ -1,0 +1,59 @@
+## A still frame makes no copy of its scene (std.gfx3d.41, std.gfx3d.52): items
+## that name a shader that is there, and levels of detail no item is far enough
+## for, cost the collector nothing more than a plain scene does.
+use std.gc
+use std.gfx3d
+use std.gfx3d.render
+
+fn flat(_s gfx3d.Surface) gfx3d.Color
+    gfx3d.Color(r: 1.0, g: 0.0, b: 0.0)
+
+## How often the collector ran over 40 frames of `scene`.
+fn runs(mut r render.Renderer, scene gfx3d.Scene) int ! render.RenderError
+    before := gc.stats()["collections"]
+    for _ in 0..40
+        _ := r.render(scene, 8, 8)?
+    gc.stats()["collections"] - before
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    box := r.add_mesh(gfx3d.box(1.5, 1.5, 1.5))
+    slab := r.add_mesh(gfx3d.box(0.1, 0.2, 0.1))
+    # Items of a mesh with no triangles, each carrying a long pose: drawing them
+    # allocates next to nothing, and one copy of the scene is tens of megabytes.
+    hollow := r.add_mesh(gfx3d.empty_mesh())
+    paint := r.add_shader(gfx3d.shader(flat))?
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.0), origin, 50.0, 1.0)
+    mut plain := [gfx3d.Instance(mesh: box, at: origin, color: 0xff0000)]
+    mut painted := [gfx3d.Instance(mesh: box, at: origin, color: 0xff0000, shader: paint)]
+    pose := [gfx3d.identity() for _ in 0..4000]
+    for n in 0..40
+        at := gfx3d.v3(n.to_float() * 0.3 - 6.0, 0.0, 10.0)
+        plain.push(gfx3d.Instance(mesh: hollow, at: at, color: 0x00ff00, pose: pose))
+        painted.push(gfx3d.Instance(
+            mesh: hollow,
+            at: at,
+            color: 0x00ff00,
+            pose: pose,
+            shader: paint,
+        ))
+    still := gfx3d.scene(cam, plain, 0)
+    shaded := gfx3d.scene(cam, painted, 0)
+    base := runs(mut r, still)?
+    with_shader := runs(mut r, shaded)?
+    # Levels nothing is far enough for: the farthest item is under 80 away.
+    r.set_detail(box, [gfx3d.Detail(from: 500.0, mesh: slab)])?
+    r.set_detail(hollow, [gfx3d.Detail(from: 500.0, mesh: slab)])?
+    with_levels := runs(mut r, still)?
+    both := runs(mut r, shaded)?
+    print("a shader that is there costs no copy: {with_shader <= base + 1}")
+    print("levels nothing reaches cost no copy: {with_levels <= base + 1}")
+    print("both: {both <= base + 1}")
+    # A level that is reached does change the scene, and the frame shows it.
+    near := r.render(still, 8, 8)?
+    r.set_detail(box, [gfx3d.Detail(from: 1.0)])?
+    gone := r.render(still, 8, 8)?
+    print("a level that is reached still counts: {near.pixels != gone.pixels}")
+    if with_shader > base + 1 or with_levels > base + 1 or both > base + 1
+        print("collector runs: plain {base}, shader {with_shader}, levels {with_levels}, both {both}")

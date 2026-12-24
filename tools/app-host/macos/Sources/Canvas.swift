@@ -229,6 +229,12 @@ final class CanvasView: NSView {
         return true
     }
 
+    /// std.app.31: the window went to a display with another scale.
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        if window != nil && reported != .zero { reportSize() }
+    }
+
     /// `resize` (std.app.5) with the edge-mode insets (std.app.25).
     func reportSize() {
         let size = reported

@@ -676,6 +676,25 @@ fn ps_reap(ps int) bool
         ps_drain(ps)
     done
 
+## macOS has no parent-death signal (std.proc.7): as the program ends, end the processes it started that
+## were neither waited for nor killed. A detached process is not a child of this one (`pd_launch`), and
+## one that was waited for is gone. Takes no memory from the heap, which may be full at a trap.
+fn proc_end_children()
+    if target() != 2
+        return
+    size := 16384
+    buf := sys_mmap(size)
+    if buf < 0
+        return
+    # The pages are zeroed, so whatever the call leaves unwritten reads as no process.
+    import_call("_proc_listchildpids", proc_pid(), buf, size, 0)
+    for i in 0..size / 4
+        at := buf + 4 * i
+        pid := load8(at) + load8(at + 1).shl(8) + load8(at + 2).shl(16) + load8(at + 3).shl(24)
+        # Never 0 or a negative id, which would name a whole group.
+        if pid > 1 and pid < 2147483648
+            proc_kill9(pid)
+
 ## End the child `id` (a process id; on Windows a process handle) at once.
 fn proc_kill9(id int)
     if target() == 3

@@ -81,6 +81,9 @@ impl Default for Comp
 # The most scans a file may have (std.jpeg.1).
 MAX_SCANS := 1000
 
+# The most blocks of 64 samples a file's scans may code in all, 32 times the largest picture's (std.jpeg.1).
+MAX_WORK := image.MAX_PIXELS / 2
+
 # The decoder state.
 struct Dec
     data bytes = b""
@@ -119,6 +122,7 @@ struct Dec
     known List[int]
     eobrun int
     scans int
+    work int
     adobe int
     orientation int
     # the coefficients of every block, biased by 32768: the scans fill them, then `finish`
@@ -593,7 +597,7 @@ fn Dec.reset_bits(mut self)
 ## Decodes one scan (T.81 Annex G for progressive scans).
 fn Dec.scan(mut self, seg int, end int) ! JpegError
     d := self.data
-    ns := d[seg].to_int()
+    ns := if seg < end then d[seg].to_int() else 0
     if ns < 1 or ns > 4 or seg + 1 + 2 * ns + 3 > end
         return bad(Corrupt, "bad scan header")
     mut sc := List[int]()
@@ -639,6 +643,11 @@ fn Dec.scan(mut self, seg int, end int) ! JpegError
     nx := (c0.cw + 7) / 8
     ny := (c0.ch + 7) / 8
     units := if single then nx * ny else self.mcux * self.mcuy
+    self.work += if single then units else units * sc
+        .map(|ci| self.comps[ci].hs * self.comps[ci].vs)
+        .sum()
+    if self.work > MAX_WORK
+        return bad(Unsupported, "the scans code more than {MAX_WORK} blocks")
     mut left := if self.restart > 0 then self.restart else units + 1
     for u in 0..units
         if left == 0

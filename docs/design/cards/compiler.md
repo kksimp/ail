@@ -48,7 +48,7 @@ tests: 15 (`ail test` lists them)
 
 ## obj (69 items)
 
-## pkg (78 items)
+## pkg (79 items)
 
 ## ptx (81 items)
 
