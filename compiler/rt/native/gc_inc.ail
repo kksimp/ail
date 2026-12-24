@@ -385,6 +385,7 @@ fn gc_inc_black(p int, zero int)
         # block the sweep frees. The words that can hold pointers are cleared.
         if zero == 0 and gc_inc_stale_kind(h.bit_and(255))
             zero_words(p, (h.shr(16) + 7) / 8 * 8)
+        gsc_born(p, h.shr(16), h.bit_and(255))
 
 ## With threads, while a low-pause mark runs: a block of at most `MID_MAX`
 ## bytes from this thread's black cache, born marked, with no lock; 0 when the
@@ -441,6 +442,7 @@ fn gc_inc_alloc(n int, kind int, zero int, leaf int) int
         e := load64(hs(H_PAGES) + 8 * pi)
         first := if e.bit_and(255) == 5 then e.shr(8) else pi
         store8(hs(H_PMARK) + first, 1)
+        gsc_born(b + 8, n, kind)
     b + 8
 
 ## `gc_inc_alloc` for the case that needs nothing else (ADR 1767): an ordinary
@@ -481,6 +483,7 @@ fn gc_inc_quick(n int, kind int, zero int) int
     store64(b, kind + n * 65536 + 256)
     pi := ((b - load64(m + 8 * H_BASE)).shr(6) * PAGE_RECIP).shr(38)
     store8(load64(m + 8 * H_PMARK) + pi, 1)
+    gsc_born(b + 8, n, kind)
     b + 8
 
 ## `obj_new` when its fast path had no block: during a low-pause mark that is

@@ -74,10 +74,20 @@ Planted faults, each built into the stress programs and run 6 times under
 | The caches not emptied when a mark starts | gc_lowpause_sweep, gc_churn, conc_gc 6/6 each |
 | The caches not emptied when a mark finishes | gc_lowpause_sweep 6/6 |
 
-A fifth, a block of a kind the collector scans handed out uncleared, is
-caught by no program, in `gc_inc_alloc` before this change either: the
-runtime's own callers of uncleared blocks fill them before the next
-allocation. The clearing is kept as it was.
+| A scanned block handed out uncleared, by `gc_inc_quick` | gc_lowpause_sweep 6/6, gc_lowpause_nested 6/6 |
+| The same, by `gc_inc_alloc` | gc_lowpause_sweep 6/6, gc_lowpause_nested 6/6, gc_churn 5/6 |
+| The same, by `gc_inc_black` | gc_lowpause_reuse 6/6, gc_lowpause_nested 4/6 |
+
+The last three needed a new check. A block born marked is never scanned, so
+it is cleared even when its caller asked for uncleared words; a missing
+clearing showed only when the mark ended before the caller filled the block:
+once in ten runs of two programs for `gc_inc_alloc` under
+`AIL_GC_VERIFY=snapshot`, never for `gc_inc_quick`, which cannot end a mark.
+Under `snapshot-poison`, which writes a fixed word over every freed block,
+`gsc_born` (gc_snapcheck.ail) now reads each block of a scanned kind as it is
+born marked and reports that word. Looking for the word when the mark ends
+was tried first and rejected: a block made outside a mark may keep old words
+(ADR 0564; a parked task's block does), and the check fired on those.
 
 Checks: every tests/stress program low-pause under snapshot-poison three
 times and default once (32 runs), the gc, task, chan and par native run
