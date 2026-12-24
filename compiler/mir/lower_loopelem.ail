@@ -103,6 +103,42 @@ fn Lower.elems_change(self, iter ast.Expr, elem Ty, body List[ast.Stmt], built b
         t = t.elem() else Ty.Unknown
     if self.is_rt or is_uniq(t) or not (needs_copy(t) or built and elem.elem() != none)
         return false
+    for place in stored_places(iter)
+        if self.place_elems_change(place, body)
+            return true
+    false
+
+## The places whose stored list `e` may give (expr.loop.4): `e` itself when it is a place, else the collections that
+## `get`, `first`, `find` and the like hand an element of, and both sides of an `else`.
+fn stored_places(e ast.Expr) List[ast.Expr]
+    match e
+        Name | Member | Index => [e]
+        Try(x, _, _) => stored_places(x)
+        OrElse(x, o, _) =>
+            mut out := stored_places(x)
+            match o
+                Fallback(v) => out.extend(stored_places(v))
+                _ => 0
+            out
+        Method(recv, name, _, args) =>
+            if not hands_out(name)
+                return []
+            mut out := stored_places(recv)
+            if name == "get_or" and args.len() == 2
+                out.extend(stored_places(args[1].value))
+            out
+        _ => []
+
+## Whether the body may change the loop's place, or one of the places its list may come from.
+fn changes_places(body List[ast.Stmt], iter ast.Expr) bool
+    if mutates(body, iter)
+        return true
+    for place in stored_places(iter)
+        if mutates(body, place)
+            return true
+    false
+
+fn Lower.place_elems_change(self, iter ast.Expr, body List[ast.Stmt]) bool
     key := elem_key(iter)
     if key == "" or key.starts_with("#")
         return false
@@ -192,7 +228,7 @@ fn Lower.built_change(self, iter ast.Expr, elem Ty, body List[ast.Stmt]) bool
     match iter
         Method(from, name, _, _) => shares_name(name)
             and needs_copy(elem)
-            and mutates(body, from)
+            and changes_places(body, from)
             and self.elems_change(from, elem, body, true)
         _ => false
 
@@ -201,7 +237,7 @@ fn Lower.own_pair_values(mut self, name str, iter ast.Expr, body List[ast.Stmt])
     key := self.lookup(name) else return
     t := self.var_ty[key]
     e := t.elem() else return
-    if mutates(body, iter) and self.elems_change(iter, e, body, true)
+    if changes_places(body, iter) and self.elems_change(iter, e, body, true)
         own := self.copy_value(Val(id: self.read_var(key, self.cur), ty: t))
         self.write_var(key, self.cur, own)
 
