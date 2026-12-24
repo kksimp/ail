@@ -169,7 +169,7 @@ fn Checker.unary_expr(mut self, op ast.UnOp, operand ast.Expr, at ast.Pos, expec
                 Int(v, p) => self.sized_literal(v, true, p, k)
                 _ => return Ty.Num(k)
             return Ty.Num(k)
-    self.unary(op, operand, at)
+    self.unary(op, operand, at, expect)
 
 ## `{x:spec}` (lex.str.7, type.str.11): `.N`, `e` and `g` need a float, `x` and `b` an int;
 ## `+`, `0` and `,` need a number.
@@ -808,12 +808,18 @@ fn Checker.sized_literal(mut self, v str, neg bool, at ast.Pos, k str)
 fn is_signed(k str) bool
     k == "i8" or k == "i16" or k == "i32"
 
-fn Checker.unary(mut self, op ast.UnOp, operand ast.Expr, at ast.Pos) Ty
+## The branches of `-(if c then a else b)` say its type themselves (expr.if.4), so `int` isn't asked of them.
+@allow("expr.match.3") fn is_if(e ast.Expr) bool
+    match e
+        If => true
+        _ => false
+
+fn Checker.unary(mut self, op ast.UnOp, operand ast.Expr, at ast.Pos, expect Ty?) Ty
     if op == ast.UnOp.Spawn
         return spawn_expr(operand, at)
     neg := op == ast.UnOp.Neg
     want := if neg then Ty.Int else Ty.Bool
-    t := self.expr(operand, want, true)
+    t := self.expr(operand, if neg and is_if(operand) then expect else want, true)
     if reject_unhandled(t, expr_pos(operand))
         return Ty.Unknown
     # std.tensor.14: `-t` on a tensor is elementwise and keeps its type.
