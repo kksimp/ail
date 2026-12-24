@@ -2,15 +2,19 @@
 ## `xs` (own.uniq.9): `x` is the element in its place, so it can't be read after that, and the loop can't go on
 ## to elements that may be gone. Taking the map's entry at the loop's own key, or replacing the list's element
 ## at the loop's own index, leaves the others in their places. Pushing and inserting release nothing.
+##
+## The names a `match` arm binds to unique parts of a place are the parts in their places too (own.uniq.2):
+## they can't be read after the body replaces, takes out or moves the value matched.
 use ast
 
-## A loop over unique elements that is being walked.
+## A loop over unique elements, or an arm's name for a unique part, that is being walked.
 struct LentLoop
+    ## The list or map, or the place of the part as far as fields and indexes lead.
     iter Place
-    ## The names of the element, and of its key or index when the loop has one.
+    ## The names of the element, and of its key or index when the loop has one; or the part's name.
     names List[str]
     key str
-    ## The flow's mark for "the loop may not go on".
+    ## The flow's mark for "the loop may not go on"; empty for a part.
     mark str
 
 @allow("expr.match.3") fn lent_place(iter ast.Expr) Place?
@@ -52,10 +56,10 @@ fn starts_path(short Place, long Place) bool
     for l in self.lent
         if starts_path(p, l.iter)
             self.let_go(l, at, false)
-        elif p.steps.len() == l.iter.steps.len() + 1 and starts_path(l.iter, p)
+        elif l.mark != "" and p.steps.len() == l.iter.steps.len() + 1 and starts_path(l.iter, p)
             match target
                 Index(_, i, _) => self.let_go(l, at, l.is_key(i))
-                _ => return
+                _ => continue
 
 ## `recv.name(args)` in the body.
 fn Mover.lent_call(mut self, recv ast.Expr, name str, args List[ast.Arg], at ast.Pos)
@@ -63,31 +67,140 @@ fn Mover.lent_call(mut self, recv ast.Expr, name str, args List[ast.Arg], at ast
         return
     p := place_path(recv) else return
     for l in self.lent
-        if p.steps.len() == l.iter.steps.len() and starts_path(p, l.iter)
+        if l.mark == ""
+            if l.is_inside(p, name, args)
+                self.let_go(l, at, true)
+        elif p.steps.len() == l.iter.steps.len() and starts_path(p, l.iter)
             own := name == "remove" and args.len() == 1 and l.is_key(args[0].value)
             self.let_go(l, at, own)
 
-## `f(mut xs)` in the body, for the list or map itself: the callee may take elements out of it.
+## Whether the list or map at `p`, from which the method `name` takes elements, holds the matched value.
+@allow("expr.match.3") fn LentLoop.is_inside(self, p Place, name str, args List[ast.Arg]) bool
+    at := p.steps.len()
+    if at >= self.iter.steps.len() or not starts_path(p, self.iter)
+        return false
+    match self.iter.steps[at]
+        SIndex => name != "remove" or args.len() != 1 or same_step(
+            Step.SIndex(args[0].value),
+            self.iter.steps[at],
+            false,
+        )
+        _ => false
+
+## Whether the steps of `long` after `short` are indexes only: a change of the list at `short` may replace it.
+@allow("expr.match.3") fn holds_place(short Place, long Place) bool
+    if not starts_path(short, long)
+        return false
+    for s in long.steps[short.steps.len()..]
+        match s
+            SField => return false
+            _ => continue
+    true
+
+## `f(mut xs)` in the body, for the list, map or matched value itself: the callee may replace it.
 fn Mover.lent_args(mut self, args List[ast.Arg], at ast.Pos)
     if self.lent.len() == 0
         return
     for a in args
-        if not a.mutable
-            continue
-        p := place_path(a.value) else continue
-        for l in self.lent
-            if p.steps.len() == l.iter.steps.len() and starts_path(p, l.iter)
-                self.let_go(l, at, false)
+        if a.mutable
+            self.lent_place(a.value, at)
 
-## The loop's element may be gone; unless `own`, others may be too.
+## `x.f()` for a `mut self` method of a unique type, which may replace `x`.
+fn Mover.lent_self(mut self, recv ast.Expr, at ast.Pos)
+    if self.lent.len() > 0 and self.lent_at.contains(pos_key(at))
+        self.lent_place(recv, at)
+
+fn Mover.lent_place(mut self, e ast.Expr, at ast.Pos)
+    p := place_path(e) else return
+    for l in self.lent
+        if holds_place(p, l.iter) and (l.mark == "" or p.steps.len() == l.iter.steps.len())
+            self.let_go(l, at, false)
+
+## The whole of `n` goes away in the body, and its parts and elements with it; `own` as in `let_go`.
+fn Mover.lent_moved(mut self, n str, at ast.Pos, own bool)
+    for l in self.lent
+        if l.iter.root == n
+            self.let_go(l, at, own)
+
+## The names of an arm for unique parts of the value `e`; gives the number of `lent` before them.
+fn Mover.lend_parts(mut self, e ast.Expr, pat ast.Pattern) int
+    before := self.lent.len()
+    if self.lent_at.len() > 0
+        if p := lent_subject(e)
+            self.lend_pattern(p, pat)
+    before
+
+@allow("expr.match.3") fn lent_subject(e ast.Expr) Place?
+    match e
+        Try(x, _, _) => lent_subject(x)
+        OrElse(x, _, _) => lent_subject(x)
+        _ => place_path(e)
+
+@allow("expr.match.3") fn Mover.lend_pattern(mut self, p Place, pat ast.Pattern)
+    match pat
+        Variant(_, _, names, _) =>
+            for b in names else []
+                self.lend_name(p, b.name, b.pos)
+        BindName(n, at) => self.lend_name(p, n, at)
+        Nested(_, _, fields, _) =>
+            for f in fields
+                self.lend_pattern(p, f)
+        StructPat(_, _, labels, fields, _) =>
+            for k in 0..fields.len()
+                mut q := p
+                if k < labels.len()
+                    q.steps.push(Step.SField(labels[k]))
+                self.lend_pattern(q, fields[k])
+        _ => return
+
+fn Mover.lend_name(mut self, p Place, n str, at ast.Pos)
+    if n != "_" and self.lent_at.contains(pos_key(at))
+        self.lent.push(LentLoop(iter: p, names: [n], key: "", mark: ""))
+
+fn Mover.end_lent(mut self, before int)
+    while self.lent.len() > before
+        self.lent.pop()
+
+## A loop's body let go of `a`, a part or an element from outside the loop: only a read in the next round is wrong.
+fn Mover.next_round(
+    mut self,
+    body List[ast.Stmt],
+    cond ast.Expr?,
+    var str?,
+    a Again,
+    entry Flow,
+    round LoopFlow,
+)
+    before := self.found
+    self.flow = if entry.live then entry else fresh()
+    self.flow.names[a.name] = a.at
+    if c := cond
+        self.expr(c)
+    if v := var
+        self.declare(v)
+    self.loops.push(round)
+    self.block(body)
+    self.loops.pop()
+    self.names_in = self.names_in[..round.outer]
+    self.flow = dead()
+    after := self.found
+    self.found = before
+    for d in after[before.len()..]
+        if [b for b in before if b.rule == d.rule and b.pos == d.pos].len() == 0
+            self.found.push(d)
+
+## The loop's element or the part may be gone; unless `own`, the loop's other elements may be too.
 fn Mover.let_go(mut self, l LentLoop, at ast.Pos, own bool)
     if not self.flow.live
         return
+    rule := if l.mark == "" then "own.uniq.2" else "own.uniq.9"
     for n in l.names
-        if n != "_"
-            self.flow.names[n] = MovedAt(at: at, rule: "own.uniq.9", certain: true)
-    if not own
-        self.flow.names[l.mark] = MovedAt(at: at, rule: "own.uniq.9", certain: true)
+        if n != "_" and not self.flow.names.contains(n)
+            self.flow.names[n] = MovedAt(at: at, rule: rule, certain: true, lent: true)
+        # What the body has bound to parts or elements of `n` goes with it.
+        self.lent_moved(n, at, own)
+    if not own and l.mark != ""
+        self.flow.names[l.mark] = MovedAt(at: at, rule: rule, certain: true, lent: true)
 
 ## Whether a loop gives unique elements, alone or with a key or an index.
 @allow("expr.match.3") fn Checker.lends(self, elem Ty) bool

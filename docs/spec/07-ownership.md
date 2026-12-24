@@ -297,7 +297,8 @@ binds to a unique part of the value borrows it. Moving that name moves the
 whole value with it, and the other parts are released when the arm ends. This
 needs a value that the function owns, a new one or a whole variable, whose
 types taken apart by the pattern have no `drop`; otherwise it is an error
-(`own.uniq.1`). A guard can't move such a name (`own.move.3`). An argument of
+(`own.uniq.1`). Such a name can't be read after the arm has replaced, taken
+out or moved the value matched, or given it to a `mut` parameter. A guard can't move such a name (`own.move.3`). An argument of
 `spawn` is moved: its parameter MUST be `move` (`own.uniq.1`,
 `conc.share.1`).
 
