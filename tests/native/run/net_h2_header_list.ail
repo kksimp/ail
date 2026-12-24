@@ -1,0 +1,151 @@
+# std.net.31: a response whose header list decodes to more than the 256 KiB
+# the client announces (SETTINGS_MAX_HEADER_LIST_SIZE) fails the request: a few
+# kilobytes of references to one long table entry would otherwise name many
+# megabytes. The program is the server (a test CA, `h2` by ALPN) and runs
+# itself as the client. A field with CR or LF, which would start another line
+# in an HTTP/1.1 message built from it, fails the request too (RFC 9113 8.2.1).
+use std.env
+use std.fs
+use std.net
+use std.net.http2
+use std.proc
+
+fn frame(ty int, flags int, sid int, payload bytes) bytes
+    n := payload.len()
+    mut h := List[u8]()
+    h.push_u8((n >> 16).bit_and(255))
+    h.push_u8((n >> 8).bit_and(255))
+    h.push_u8(n.bit_and(255))
+    h.push_u8(ty)
+    h.push_u8(flags)
+    h.push_u32_be(sid)
+    bytes.from_list(h) + payload
+
+## HEADERS of stream 1 with status 200, a 4000-byte field added to the table
+## and then referred to `n` times, a byte each.
+fn bomb(n int) bytes
+    mut b := List[u8]()
+    b.push_u8(136)
+    # A literal with incremental indexing: name `x-a`, a value of 4000 bytes.
+    b.push_bytes(b"\x40\x03x-a\x7f\xa1\x1e")
+    for _ in 0..4000
+        b.push_u8(97)
+    for _ in 0..n
+        b.push_u8(190)
+    bytes.from_list(b)
+
+## HEADERS with status 200 and one field, literal and not indexed.
+fn field(name str, value str) bytes
+    http2.encode([
+        http2.Field(name: ":status", value: "200"),
+        http2.Field(name: name, value: value),
+    ])
+
+## One connection: the client's preface and request are read, `block` is the
+## response's header block, and the server waits for the client to leave.
+fn answer(l net.Listener, block bytes)
+    conn := l.accept() else err
+        return
+    conn.set_timeout(3000)
+    mut seen := b""
+    mut asked := false
+    while not asked
+        chunk := conn.read_bytes(65536) else err
+            conn.close()
+            return
+        if chunk.len() == 0
+            conn.close()
+            return
+        seen = seen + chunk
+        mut at := 24
+        while at + 9 <= seen.len()
+            n := seen[at].to_int() * 65536 + seen[at + 1].to_int() * 256 + seen[at + 2].to_int()
+            if seen[at + 3].to_int() == 1
+                asked = true
+            at += 9 + n
+    conn.write_bytes(frame(4, 0, 0, b"") + frame(1, 5, 1, block)) else err
+        conn.close()
+        return
+    while true
+        chunk := conn.read_bytes(65536) else err
+            break
+        if chunk.len() == 0
+            break
+    conn.close()
+
+fn client(port str)
+    r := net.get("https://127.0.0.1:{port}/") else err
+        print("{err.kind}: {err.message.contains("header")}")
+        return
+    print("{r.status} with {(r.headers.get("x-a") else "").byte_len()} bytes of x-a")
+
+fn main() !
+    args := env.args()
+    if args.len() == 2 and args[0] == "client"
+        client(args[1])
+        return
+    dir := fs.make_temp_dir("ail-h2hdr-")?
+    fs.write_text("{dir}/ca.pem", ca_pem())?
+    fs.write_text("{dir}/ec.pem", ec_pem())?
+    fs.write_text("{dir}/ec.key", ec_key())?
+    names := ["within the limit", "over the limit", "CR LF in a value", "CR LF in a name"]
+    blocks := [bomb(3), bomb(1000), field("x-a", "1\r\nset-cookie: a=b"), field("x\r\ny", "1")]
+    for i in 0..names.len()
+        l := net.listen_tls_alpn("127.0.0.1:0", "{dir}/ec.pem", "{dir}/ec.key", ["h2"])?
+        server := spawn answer(l, blocks[i])
+        mut opts := proc.options()
+        opts.env = {"SSL_CERT_FILE": "{dir}/ca.pem"}
+        opts.timeout_ms = 60000
+        out := proc.run_with(env.program(), ["client", l.addr().split(":")[1]], opts)?
+        print("{names[i]}: {out.out.trim()}")
+        l.close()
+        server.wait()?
+    for f in ["ca.pem", "ec.pem", "ec.key"]
+        fs.remove("{dir}/{f}")?
+    fs.remove(dir)?
+
+## The test CA (ECDSA P-256, valid to 2126); never trusted outside this test.
+fn ca_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBkzCCATmgAwIBAgIUEC8xXZV0aV5xNmeNjyuo1jlEQ1AwCgYIKoZIzj0EAwIw",
+        "FjEUMBIGA1UEAwwLQUlMIFRlc3QgQ0EwIBcNMjYxMTI3MDcxMjU5WhgPMjEyNjEx",
+        "MDMwNzEyNTlaMBYxFDASBgNVBAMMC0FJTCBUZXN0IENBMFkwEwYHKoZIzj0CAQYI",
+        "KoZIzj0DAQcDQgAEdNl0skkDyBKVCm8pnh9DLMDADAU+umzzKHys8nBWRCOO9iVR",
+        "cxLGUtQh59/R/SCubRqstSrRNJEebPkGsqjLQqNjMGEwHQYDVR0OBBYEFFCNBRwA",
+        "s7FV9WICae8aH6nljlTBMB8GA1UdIwQYMBaAFFCNBRwAs7FV9WICae8aH6nljlTB",
+        "MA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMCA0gA",
+        "MEUCIQCGwlEd0fZVMp+1p4MFGkYcIgCpNYCz4QmVI8IYPDUG6gIgWhyxlxuLeZ78",
+        "idTGyViByLTqc1NR2OIK1ZuiK+WaZM4=",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## A leaf for `localhost` and 127.0.0.1 with an ECDSA P-256 key, issued by the test CA.
+fn ec_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBuzCCAWGgAwIBAgIUJMCwBl7k/XXETkWoS2SZEcKrMF8wCgYIKoZIzj0EAwIw",
+        "FjEUMBIGA1UEAwwLQUlMIFRlc3QgQ0EwIBcNMjYxMTI3MDcxMjU5WhgPMjEyNjEx",
+        "MDMwNzEyNTlaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqG",
+        "SM49AwEHA0IABAD9Qq25hOzk+f571w06OGb3OXQWyqwYnC37lD1rB/U6pidGjZ3L",
+        "3qNZYJGItcOFY3gX0pL73I8whmJT7rsR41ajgYwwgYkwGgYDVR0RBBMwEYIJbG9j",
+        "YWxob3N0hwR/AAABMBMGA1UdJQQMMAoGCCsGAQUFBwMBMAsGA1UdDwQEAwIHgDAJ",
+        "BgNVHRMEAjAAMB0GA1UdDgQWBBS7DjTOoe2cfczmGqn+oFaVTTJ5SDAfBgNVHSME",
+        "GDAWgBRQjQUcALOxVfViAmnvGh+p5Y5UwTAKBggqhkjOPQQDAgNIADBFAiEAnocv",
+        "jlbv2JmRaCFhsXk+7RTcA0Ig+2vCWxv+kcIL+eECIGTf6ErR9utI5iYsdrYdZZiM",
+        "rjOIIgIF4qWTbeYvCkxG",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## Its key, PKCS#8.
+fn ec_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgSIOlhzTazaO6J4i/",
+        "iImaA/PkWTS6M/Su4n6wBWMhH0ahRANCAAQA/UKtuYTs5Pn+e9cNOjhm9zl0Fsqs",
+        "GJwt+5Q9awf1OqYnRo2dy96jWWCRiLXDhWN4F9KS+9yPMIZiU+67EeNW",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")

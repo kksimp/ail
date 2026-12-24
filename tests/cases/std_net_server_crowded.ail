@@ -1,0 +1,40 @@
+## std.net.9: clients that use up the file descriptors don't end the server. `accept` waits for
+## connections to end and takes the next ones. The program runs itself again under `ulimit -n`,
+## which Windows ignores for sockets.
+use std.net
+use std.env
+use std.proc
+use std.time
+
+fn worker(srv net.Server) !
+    while true
+        ex := srv.accept() else err
+            if err.kind != net.NetKind.Closed
+                print("accept failed: {err.kind}")
+            return
+        ex.respond(net.Response(status: 200, headers: {}, body: "ok"))?
+
+fn crowded() !
+    srv := net.serve("127.0.0.1:0")?
+    w := spawn worker(srv)
+    port := srv.addr().split(":")[1].to_int() else 0
+    mut idle := List[net.Conn]()
+    while idle.len() < 200
+        c := net.connect("127.0.0.1", port) else
+            break
+        idle.push(c)
+    time.sleep_ms(300)
+    for c in idle
+        c.close()
+    time.sleep_ms(300)
+    r := net.get("http://127.0.0.1:{port}/")?
+    print("after: {r.body}")
+    srv.close()
+    w.wait()?
+
+fn main() !
+    if env.args().contains("crowded")
+        crowded()?
+        return
+    r := proc.run("sh", ["-c", "ulimit -n 48 && exec \"$0\" crowded", env.executable() else ""])?
+    print(r.out.trim())

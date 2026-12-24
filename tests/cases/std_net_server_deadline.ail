@@ -1,0 +1,32 @@
+## std.net.10: a connection has 10 seconds to send a whole request. A client that keeps sending a
+## byte at a time gets `408` when they are up; the deadline does not move with each byte.
+use std.net
+use std.time
+
+fn worker(srv net.Server) !
+    while true
+        ex := srv.accept() else err
+            return
+        ex.respond(net.Response(status: 200, headers: {}, body: "ok"))?
+
+## Sends a byte every half second until the server answers, for at most 25 seconds.
+fn trickle(port int, head str) str ! net.NetError
+    c := net.connect("127.0.0.1", port)?
+    c.write(head)?
+    c.set_timeout(500)
+    start := time.mono_ns()
+    while time.since_ms(start) < 25000
+        c.write("a") else err
+            return "write failed"
+        line := c.read_line() else err
+            continue
+        return line else "(closed)"
+    "still open after 25 seconds"
+
+fn main() !
+    srv := net.serve("127.0.0.1:0")?
+    w := spawn worker(srv)
+    port := srv.addr().split(":")[1].to_int() else 0
+    print(trickle(port, "GET / HTTP/1.1\r\nHost: x\r\nX: ")?)
+    srv.close()
+    w.wait()?

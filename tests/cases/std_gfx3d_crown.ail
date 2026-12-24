@@ -1,0 +1,53 @@
+## A tree's crown (std.gfx3d.67): leaf cards through a ball, all with normals
+## that point out from its middle, so light from above brightens the top of
+## the crown and leaves its underside dark, whichever way each card faces.
+
+use std.gfx3d
+use std.gfx3d.render
+
+fn green(c int) int
+    (c >> 16) & 255
+
+fn main() ! render.RenderError
+    crown := gfx3d.crown(4.0, 3.0, 60, 0.9, seed: 7)
+    print("{crown.vertex_count()} corners, {crown.triangle_count()} triangles")
+    mut inside := true
+    mut outward := true
+    mut unit := true
+    for n in 0..crown.vertex_count()
+        p := gfx3d.v3(
+            crown.positions[n * 3],
+            crown.positions[n * 3 + 1],
+            crown.positions[n * 3 + 2],
+        )
+        normal := gfx3d.v3(crown.normals[n * 3], crown.normals[n * 3 + 1], crown.normals[n * 3 + 2])
+        # No further out than the ball and one card's half diagonal.
+        if p.x.abs() > 2.64 or p.z.abs() > 2.64 or p.y.abs() > 2.14
+            inside = false
+        if normal.dot(p) < 0.0
+            outward = false
+        if (normal.length() - 1.0).abs() > 0.0001
+            unit = false
+    print("inside the ball: {inside}; normals point out: {outward}, of length 1: {unit}")
+    again := gfx3d.crown(4.0, 3.0, 60, 0.9, seed: 7)
+    other := gfx3d.crown(4.0, 3.0, 60, 0.9, seed: 8)
+    print("the same seed again: {again.positions == crown.positions}; another seed: {other.positions == crown.positions}")
+    print("no cards: {gfx3d.crown(4.0, 3.0, 0, 0.9).vertex_count()}")
+    # Lit straight down, seen from the side.
+    mut r := render.software()
+    mesh := r.add_mesh(gfx3d.crown(4.0, 3.0, 400, 0.9, seed: 7))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 0.0, 8.0), origin, 40.0, 1.0),
+        [gfx3d.Instance(mesh: mesh, at: origin, color: 0xffffff)],
+        0x000000,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 0.2, diffuse: 0.8)
+    img := r.render(scene, 64, 64)?
+    mut top := 0
+    mut bottom := 0
+    for x in 24..40
+        top += green(img.pixel(x, 19))
+        bottom += green(img.pixel(x, 42))
+    print("the top is more than three times as bright as the underside: {top > bottom * 3}")
+    print("the underside has the light of the surroundings alone: {bottom / 16}")

@@ -59,6 +59,50 @@ fn alloc_fast_obj(size int, kind int) int
     store64(b, kind + size.shl(16))
     b + 8
 
+## `obj_new_leaf(size, kind)` (alloc_leaf.ail) for an object of at most 56
+## bytes, or 0: `alloc_fast_obj` on the leaf classes, which Windows has none of.
+fn alloc_fast_leaf(size int, kind int) int
+    if size > 56 or load64(global(LIM_TICK)) != 0 or target() == 3
+        return 0
+    idx := (size + 23).shr(4)
+    csz := idx.shl(4)
+    m := load64(global(HEAP))
+    mut s := m
+    mut a := 0
+    if load64(global(MULTI)) != 0
+        d := sp() - load64(global(STACKS))
+        mut k := 0
+        if d >= 0 and d < MAXW * STACK_SZ
+            k = d.shr(23) + 1
+        s = load64(m + 8 * H_TBLK) + k * TB_SIZE
+    else
+        a = load64(m + 8 * H_ALLOCD) + csz
+        if a > load64(m + 8 * H_FASTLIM)
+            return 0
+    s = s + (idx + LEAF).shl(3)
+    mut b := load64(s + 8 * H_HEADS)
+    if b != 0
+        store64(s + 8 * H_HEADS, load64(b + 8))
+    else
+        b = load64(s + 8 * H_BUMP)
+        if b == 0 or b + csz > load64(s + 8 * H_BEND)
+            return 0
+        store64(s + 8 * H_BUMP, b + csz)
+    if a != 0
+        store64(m + 8 * H_ALLOCD, a)
+    store64(b + 8, 0)
+    if csz > 16
+        store64(b + 16, 0)
+        store64(b + 24, 0)
+        if csz > 32
+            store64(b + 32, 0)
+            store64(b + 40, 0)
+            if csz > 48
+                store64(b + 48, 0)
+                store64(b + 56, 0)
+    store64(b, kind + size.shl(16))
+    b + 8
+
 ## `list_alloc(cap, 8)` with element blocks of kind `kind` (`KIND_LDATA` for
 ## `list_new`, `KIND_ATOMIC` for `list_news`), for `cap` of 1 to 29, or 0.
 ## The element block is taken first: when the header's class (2, 32 bytes)
@@ -119,3 +163,5 @@ fn alloc_fast_list(cap int, kind int) int
 fn alloc_fast_roots()
     _ := alloc_fast_obj(0, 0)
     _ := alloc_fast_list(0, 0)
+    _ := alloc_fast_leaf(0, 0)
+    _ := obj_new_leaf(0, 0)

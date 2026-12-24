@@ -1,0 +1,60 @@
+## std.gfx3d: meshes handed over together, one at a time, or replaced give the
+## same picture. On Vulkan they reach the GPU's own memory through one copy
+## command for all that are new in a frame.
+use std.gfx3d
+use std.gfx3d.render
+
+## A box whose corners carry colors, or a tube, by `k`.
+fn shape(k int) gfx3d.Mesh
+    size := 0.4 + (k % 5).to_float() * 0.15
+    if k % 3 == 1
+        return gfx3d.tube(
+            gfx3d.arc(gfx3d.v3(-size, 0.0, 0.0), gfx3d.v3(size, 0.0, 0.0), size, 6 + k),
+            0.1,
+        )
+    mut made := gfx3d.box(size, size * 1.5, size)
+    if k % 3 == 2
+        made.colors = [((i + k) % 4).to_float() / 3.0 for i in 0..made.positions.len()]
+    made
+
+fn view(handles List[int]) gfx3d.Scene
+    mut items := List[gfx3d.Instance]()
+    for k, mesh in handles.enumerate()
+        at := gfx3d.v3((k % 6).to_float() * 1.6 - 4.0, 0.0, (k / 6).to_float() * 1.6 - 3.0)
+        items.push(gfx3d.Instance(mesh: mesh, at: at, color: 0xc0a080 + k * 0x000305))
+    gfx3d.Scene(
+        camera: gfx3d.camera(gfx3d.v3(0.0, 7.0, 9.0), gfx3d.v3(0.0, 0.0, 0.0), 55.0, 1.5),
+        items: items,
+        light: gfx3d.Light(
+            dir: gfx3d.v3(-0.4, -0.8, -0.4),
+            ambient: 0.3,
+            diffuse: 0.7,
+            shadows: true,
+        ),
+        background: 0x203040,
+    )
+
+fn main() ! render.RenderError
+    # Every mesh before the first frame.
+    mut together := render.open()
+    mut handles := List[int]()
+    for k in 0..30
+        handles.push(together.add_mesh(shape(k)))
+    all := together.render(view(handles), 96, 64)?
+    # One more mesh before each frame.
+    mut apart := render.open()
+    mut some := List[int]()
+    mut last := all
+    for k in 0..30
+        some.push(apart.add_mesh(shape(k)))
+        last = apart.render(view(some), 96, 64)?
+    print("one at a time gives the same picture: {last.pixels == all.pixels}")
+    # Replaced by a longer and by a shorter mesh, then by itself.
+    together.update_mesh(handles[4], shape(1))?
+    changed := together.render(view(handles), 96, 64)?
+    together.update_mesh(handles[4], gfx3d.box(0.1, 0.1, 0.1))?
+    _ := together.render(view(handles), 96, 64)?
+    together.update_mesh(handles[4], shape(4))?
+    again := together.render(view(handles), 96, 64)?
+    print("a replaced mesh changes it: {changed.pixels != all.pixels}")
+    print("and put back gives the first picture: {again.pixels == all.pixels}")

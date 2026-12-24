@@ -1,0 +1,45 @@
+## std.net.web.10, http.client.3: a quote in a field name or file name. Browsers and `http.multipart`
+## write it as `%22`, others as `\"`; the expected names are those Werkzeug's form parser gives.
+use std.net.http
+use std.net.web
+
+fn show(ctype str, body bytes) !
+    r := net.Request(
+        method: "POST",
+        path: "/",
+        query: {},
+        headers: {"content-type": ctype},
+        body: "",
+        peer: "",
+        data: body,
+        server: 0,
+    )
+    mut app := http.router()
+    app.post("/", |q| http.text(200, names(q)))
+    print(app.handle(r).body)
+
+fn names(q http.Req) str
+    form := web.multipart(q, web.upload_limits()) else e
+        return e.message
+    "{form.fields} {[(f.name, f.filename) for f in form.files]}"
+
+fn main() !
+    parts := [
+        http.field("say \"hi\"", "1"),
+        http.file_part("a", "my \"best\" photo.png", "image/png", b"x"),
+    ]
+    body, ctype := http.multipart(parts, boundary: "b")
+    show(ctype, body)?
+    raw := [
+        "--b",
+        "Content-Disposition: form-data; name=\"q\\\"r\"",
+        "",
+        "2",
+        "--b",
+        "Content-Disposition: form-data; name=\"f\"; filename=\"100%.txt\"",
+        "",
+        "y",
+        "--b--",
+        "",
+    ]
+    show("multipart/form-data; boundary=b", raw.join("\r\n").to_bytes())?

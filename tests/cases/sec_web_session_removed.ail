@@ -1,0 +1,53 @@
+## std.net.web.7: a request that was handling a session while another destroyed it (a logout) or gave it a new
+## id does not save it back when it returns.
+use std.net
+use std.net.http
+use std.net.web
+
+ID := "0000000000000000000000000000000000000000000000000000000000000001"
+
+fn req() http.Req
+    http.Req(
+        method: "GET",
+        path: "/",
+        query: {},
+        headers: {"cookie": "sid={ID}"},
+        body: "",
+        peer: "",
+        data: b"",
+        server: -1,
+        params: {},
+    )
+
+fn logout(r http.Req, s web.Session) net.Response
+    s.destroy()
+    http.text(200, "bye")
+
+fn login(r http.Req, s web.Session) net.Response
+    s.regenerate()
+    http.text(200, "hi")
+
+## The slow request: another request runs `other` on the same session while this one is in its handler.
+fn slow(
+    r http.Req,
+    s web.Session,
+    store web.MemoryStore,
+    other fn(http.Req, web.Session) net.Response,
+    change bool,
+) net.Response
+    _ := web.with_session(store, web.session_opts(), other)(r)
+    if change
+        s.set("seen", "yes")
+    http.text(200, "done")
+
+fn run(other fn(http.Req, web.Session) net.Response, change bool)
+    store := web.memory_store(64)
+    store.save(ID, {"user": "ann"}, 9000000000000)
+    h := web.with_session(store, web.session_opts(), |r, s| slow(r, s, store, other, change))
+    resp := h(req())
+    print("{resp.all_headers.get("set-cookie") != none} {store.load(ID) != none} {store.len()}")
+
+fn main()
+    run(logout, false)
+    run(logout, true)
+    run(login, false)

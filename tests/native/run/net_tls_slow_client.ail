@@ -1,0 +1,104 @@
+# A client that sends part of a TLS record and stops doesn't hold up the
+# server's other connections (std.net.10, std.net.46): sixteen connections each
+# send the first bytes of a ClientHello, then an ordinary HTTPS request is
+# answered at once. The client child trusts the test CA.
+use std.env
+use std.fs
+use std.net
+use std.proc
+use std.time
+
+fn answer(s net.Server)
+    while true
+        x := s.accept() else err
+            if err.kind == net.NetKind.Closed
+                return
+            continue
+        r := x.request
+        x.respond(net.Response(status: 200, headers: {}, body: "hello {r.path}")) else err
+            continue
+
+fn ask(url str)
+    start := time.mono_ns()
+    r := net.get(url) else err
+        print("request: {err.kind} {err.message}")
+        return
+    print("{r.status} {r.body} quickly={time.mono_ns() - start < 4000000000}")
+
+fn main() !
+    args := env.args()
+    if args.len() == 2 and args[0] == "client"
+        ask(args[1])
+        return
+    serve() else err
+        print("failed: {err}")
+        return err
+
+fn serve() !
+    dir := fs.make_temp_dir("ail-slow-")?
+    fs.write_text("{dir}/ca.pem", ca_pem())?
+    fs.write_text("{dir}/a.pem", a_pem())?
+    fs.write_text("{dir}/a.key", a_key())?
+    s := net.serve_tls("127.0.0.1:0", "{dir}/a.pem", "{dir}/a.key")?
+    t := spawn answer(s)
+    port := s.addr().split(":")[1]
+    mut slow := List[net.Conn]()
+    for i in 0..16
+        c := net.connect("127.0.0.1", port.to_int() else 0)?
+        # A handshake record of 512 bytes of which only the header arrives.
+        c.write_bytes(b"\x16\x03\x01\x02\x00\x01")?
+        slow.push(c)
+    time.sleep_ms(200)
+    mut opts := proc.options()
+    opts.env = {"SSL_CERT_FILE": "{dir}/ca.pem"}
+    opts.timeout_ms = 60000
+    out := proc.run_with(env.program(), ["client", "https://127.0.0.1:{port}/x"], opts)?
+    print(out.out.trim())
+    for c in slow
+        c.close()
+    s.close()
+    t.wait()?
+    for f in ["ca.pem", "a.pem", "a.key"]
+        fs.remove("{dir}/{f}")?
+    fs.remove(dir)?
+
+## Valid to 2126; never trusted outside this test.
+fn ca_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBYTCCAQegAwIBAgIUZn7H2JEEQrb+QrGwdSlxlyZTLqkwCgYIKoZIzj0EAwIw",
+        "HTEbMBkGA1UEAwwSQUlMIFNsb3cgVGVzdCBSb290MCAXDTI2MTIyMjAxNTgzNFoY",
+        "DzIxMjYxMTI5MDE1ODM0WjAdMRswGQYDVQQDDBJBSUwgU2xvdyBUZXN0IFJvb3Qw",
+        "WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAReUNj8sWk6NOOdbY5zAqWutXop/plV",
+        "4jbWqaOHjST2ktEf/84BQgFH3yRtdjrsqU4NjV52EvwzzPyGwlbEaJe9oyMwITAP",
+        "BgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAKBggqhkjOPQQDAgNIADBF",
+        "AiBI0fsms7KvOWRKUle37Tj2HlWg9JTWL/j06uvtKeV0MgIhAL7fQjhbcQ5CXkji",
+        "SARDKLl2L520DubWz9DGaT6P6JZy",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## For 127.0.0.1.
+fn a_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBNTCB26ADAgECAgEHMAoGCCqGSM49BAMCMB0xGzAZBgNVBAMMEkFJTCBTbG93",
+        "IFRlc3QgUm9vdDAgFw0yNjEyMjIwMTU4MzRaGA8yMTI2MTEyOTAxNTgzNFowFDES",
+        "MBAGA1UEAwwJMTI3LjAuMC4xMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEoBpx",
+        "ZDcxu9RJ8U3bwNuagBOQRg6PRoW860cE4fwWWvPnuW2aiPTtVFItpZ9vd4vTfO++",
+        "uPHGRenRUQlBvt2BGKMTMBEwDwYDVR0RBAgwBocEfwAAATAKBggqhkjOPQQDAgNJ",
+        "ADBGAiEA08iW7kO+izddRhEXFkK3yt/gZt5wWZv5QRsaVUewPoICIQCQ6qso2FVg",
+        "+I0k6AKgm/jfq2OL2oPpzkmjo7qLU+8rXA==",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+fn a_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgjq0fBWdJdFnUIlSt",
+        "GRyqN7GvRAda6vrxVkDB1o9YY1ahRANCAASgGnFkNzG71EnxTdvA25qAE5BGDo9G",
+        "hbzrRwTh/BZa8+e5bZqI9O1UUi2ln293i9N877648cZF6dFRCUG+3YEY",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")

@@ -45,7 +45,11 @@ TSS_QUIC := 512
 TSS_PRE := 520
 TSS_PREPOS := 528
 # 536: TS_TRH, the transcript's running hash (tls_client.ail).
-TSS_BYTES := 576
+# The capacity of the `TSS_PRE` string when `serve_tls` gathers a flight into it (tls_ahead.ail), and
+# the monotonic time the reads of the step in hand must end by, or 0 (std.net.10).
+TSS_PRECAP := 576
+TSS_DEADLINE := 584
+TSS_BYTES := 592
 # Bytes read ahead (tls_ahead.ail): their block or 0, the next one, how many came, and 1 when the
 # read that brought them emptied the socket.
 TSS_AHEAD := 544
@@ -161,16 +165,6 @@ fn ts_handshaking(o int) bool
     st := load64(o + NET_TLS)
     st != 0 and load64(st + TS_ROLE) == 1 and load64(st + TSS_STAGE) != TSS_DONE
 
-## Whether the handshake on `o` is done and a record or decrypted bytes are
-## waiting to be read.
-fn ts_ready(o int) bool
-    st := load64(o + NET_TLS)
-    if load64(st + TSS_STAGE) != TSS_DONE
-        return false
-    if load64(st + TS_PPOS) < load64(st + TS_PLEN) and load64(st + TS_TYPE) == 23
-        return true
-    tsd_held(o) or net_wait(load64(o + NET_FD), 1, 0) > 0
-
 fn ts_tr_add(st int, p int, n int) int
     t := load64(st + TS_TRN)
     if t + n > load64(st + TSS_TRCAP)
@@ -193,8 +187,17 @@ fn ts_tr_add(st int, p int, n int) int
 
 ## One step of the handshake on `o`: 0 when it waits for the client's next
 ## flight, 1 when it is done, or an error (tc_err's codes, or a negative errno).
+## The whole flight must arrive within the connection's timeout, however the
+## client splits it (std.net.10).
 fn ts_step(o int) int
     st := load64(o + NET_TLS)
+    if qt_of(st) == 0
+        store64(st + TSS_DEADLINE, time_mono_ms() + load64(o + NET_TIMEOUT))
+    r := ts_step_flight(o, st)
+    store64(st + TSS_DEADLINE, 0)
+    r
+
+fn ts_step_flight(o int, st int) int
     stage := load64(st + TSS_STAGE)
     if stage == TSS_FINISH
         return ts_client_finished(o, st)
@@ -217,11 +220,12 @@ fn ts_step(o int) int
             50,
             "the client's ClientHello is {m} bytes; AIL's TLS server takes up to {TSS_HELLO_MAX}",
         )
-    if load64(st + TSS_STAGE) == TSS_HELLO and load64(st + TS_HSN) != m
+    # Either ClientHello ends its record: more would be handshake bytes in the clear that are still
+    # here when the keys change (RFC 8446 section 5.1).
+    if load64(st + TS_HSN) != m
         return ts_fail(st, 10, "the client sent more after its ClientHello (unexpected_message)")
-    info := alloc_raw(TSH_BYTES, KIND_BYTES)
-    for i in 0..TSH_BYTES / 8
-        store64(info + 8 * i, 0)
+    # A scanned block: until the handshake copies them, only it holds the strings `ts_client_hello` makes.
+    info := obj_new(TSH_BYTES, 4)
     r := ts_client_hello(st, hs + 4, m - 4, info)
     if r < 0
         return r

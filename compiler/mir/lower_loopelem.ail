@@ -95,12 +95,50 @@ fn elem_writes(srcs List[Source]) ElemWrites
     w
 
 ## Whether the loop over `iter`, whose body may change the list, must copy the elements of type `elem` too.
-fn Lower.elems_change(self, iter ast.Expr, elem Ty, body List[ast.Stmt]) bool
+## With `built` the walked list is one a method or a pair loop made, which holds the stored inner lists
+## themselves; otherwise `copy_list` has already copied every level that is a list.
+fn Lower.elems_change(self, iter ast.Expr, elem Ty, body List[ast.Stmt], built bool) bool
     mut t := elem
     while t.elem() != none
         t = t.elem() else Ty.Unknown
-    if self.is_rt or not needs_copy(t) or is_uniq(t)
+    if self.is_rt or is_uniq(t) or not (needs_copy(t) or built and elem.elem() != none)
         return false
+    for place in stored_places(iter)
+        if self.place_elems_change(place, body)
+            return true
+    false
+
+## The places whose stored list `e` may give (expr.loop.4): `e` itself when it is a place, else the collections that
+## `get`, `first`, `find` and the like hand an element of, and both sides of an `else`.
+fn stored_places(e ast.Expr) List[ast.Expr]
+    match e
+        Name | Member | Index => [e]
+        Try(x, _, _) => stored_places(x)
+        OrElse(x, o, _) =>
+            mut out := stored_places(x)
+            match o
+                Fallback(v) => out.extend(stored_places(v))
+                _ => 0
+            out
+        Method(recv, name, _, args) =>
+            if not hands_out(name)
+                return []
+            mut out := stored_places(recv)
+            if name == "get_or" and args.len() == 2
+                out.extend(stored_places(args[1].value))
+            out
+        _ => []
+
+## Whether the body may change the loop's place, or one of the places its list may come from.
+fn changes_places(body List[ast.Stmt], iter ast.Expr) bool
+    if mutates(body, iter)
+        return true
+    for place in stored_places(iter)
+        if mutates(body, place)
+            return true
+    false
+
+fn Lower.place_elems_change(self, iter ast.Expr, body List[ast.Stmt]) bool
     key := elem_key(iter)
     if key == "" or key.starts_with("#")
         return false
@@ -180,7 +218,7 @@ fn Lower.bare_field(self, iter ast.Expr) ast.Expr?
 
 ## The list a loop over `l` walks: a copy of it, and of its elements when the body may change one.
 fn Lower.loop_list(mut self, iter ast.Expr, l Val, elem Ty, body List[ast.Stmt]) int
-    if self.elems_change(iter, elem, body)
+    if self.elems_change(iter, elem, body, false)
         return self.copy_value(l)
     self.copy_list(l)
 
@@ -190,8 +228,8 @@ fn Lower.built_change(self, iter ast.Expr, elem Ty, body List[ast.Stmt]) bool
     match iter
         Method(from, name, _, _) => shares_name(name)
             and needs_copy(elem)
-            and mutates(body, from)
-            and self.elems_change(from, elem, body)
+            and changes_places(body, from)
+            and self.elems_change(from, elem, body, true)
         _ => false
 
 ## `for k, v in m`: the values list `name` gets copies when the body may change a value of `m`.
@@ -199,7 +237,7 @@ fn Lower.own_pair_values(mut self, name str, iter ast.Expr, body List[ast.Stmt])
     key := self.lookup(name) else return
     t := self.var_ty[key]
     e := t.elem() else return
-    if mutates(body, iter) and self.elems_change(iter, e, body)
+    if changes_places(body, iter) and self.elems_change(iter, e, body, true)
         own := self.copy_value(Val(id: self.read_var(key, self.cur), ty: t))
         self.write_var(key, self.cur, own)
 
@@ -307,6 +345,9 @@ fn ElemWrites.expr(mut self, e ast.Expr)
             if self.in_loop
                 self.fns.add(m)
             if self.muts.contains(m)
+                # `m.push(k, x)` changes the list stored at `k` (type.map.8).
+                if m == "push" and args.len() == 2
+                    self.keys.add(elem_key(recv))
                 self.inside(recv)
                 self.give(recv)
                 if ELEM_TAKES.contains(m)

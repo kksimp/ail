@@ -15,6 +15,10 @@
 ## in `NET_ADDR`.
 
 SERVE_MAX_BODY := 16777216
+# std.net.10: the longest chunk-size line (with its extensions), and the most of a chunked
+# body that may be framing and not data.
+SERVE_CHUNK_LINE := 4096
+SERVE_MAX_FRAMING := 16777216
 SERVE_REQUEST_MS := 10000
 SERVE_EXCHANGE := 2
 # A connection that kept alive waits this long for its next request (std.net.22).
@@ -241,6 +245,21 @@ fn serve_bad(st int, status int, msg str) int
     store64(st, str_addr(msg))
     status
 
+## Where the host starts in a target `http://HOST/PATH`, or 0 for another target.
+fn serve_authority(p int, n int) int
+    if n >= 7 and http_ieq(p, 7, "http://")
+        return 7
+    if n >= 8 and http_ieq(p, 8, "https://")
+        return 8
+    0
+
+## Where the host from `i` ends: at the first `/` or `?`, or at `n`.
+fn serve_authority_end(p int, i int, n int) int
+    mut e := i
+    while e < n and load8(p + e) != 47 and load8(p + e) != 63
+        e += 1
+    e
+
 ## The request line and headers in the `end` bytes at `p`, into `req` (method,
 ## path, query, headers) and `st`: word 1 the framing (0 length, 1 chunked),
 ## word 2 the length, word 3 whether `Expect: 100-continue`. 0, or a status
@@ -271,10 +290,21 @@ fn serve_head(p int, end int, req int, st int) int
     else
         return serve_bad(st, 505, "only HTTP/1.0 and HTTP/1.1 are supported")
     method := os_str_from(p, s1)
-    tn := s2 - s1 - 1
-    tp := p + s1 + 1
+    mut tn := s2 - s1 - 1
+    mut tp := p + s1 + 1
+    hb := serve_authority(tp, tn)
+    mut host := ""
+    if hb > 0
+        # The absolute form (RFC 9112 section 3.2.2): the host is the target's, not the header's.
+        he := serve_authority_end(tp, hb, tn)
+        if he == hb or serve_index(tp, hb, he, 64) >= 0
+            return serve_bad(st, 400, "the request target has no host, or a user name")
+        host = os_str_from(tp + hb, he - hb)
+        tp += he
+        tn -= he
     star := tn == 1 and load8(tp) == 42 and method == "OPTIONS"
-    if tn == 0 or (load8(tp) != 47 and not star)
+    if (tn == 0 and host == "")
+        or (tn > 0 and load8(tp) != 47 and not star and (host == "" or load8(tp) != 63))
         return serve_bad(st, 400, "the request target must be an absolute path")
     for i in 0..tn
         c := load8(tp + i)
@@ -286,6 +316,8 @@ fn serve_head(p int, end int, req int, st int) int
     if q >= 0
         path = os_str_from(tp, q)
         serve_query(tp + q + 1, tn - q - 1, query)
+    if path == ""
+        path = "/"
     headers := map_new(1, 0, 0)
     mut at := line_end + 2
     while line_end < end and at <= end
@@ -315,12 +347,15 @@ fn serve_head(p int, end int, req int, st int) int
         name := http_lower(p + at, colon - at)
         value := os_str_from(p + vs, ve - vs)
         old := map_find(headers, str_addr(name))
+        if old != 0 and name == "host"
+            return serve_bad(st, 400, "a request has one Host header")
         if old == 0
             map_set(headers, str_addr(name), str_addr(value))
         else
+            # Cookies are pieces split at `;`, and a value may hold a comma (std.net.10).
             map_set(headers, str_addr(name), str_addr(str_cat3(
                 str_at(load64(old + 16)),
-                ", ",
+                if name == "cookie" then "; " else ", ",
                 value,
             )))
         at = e + 2
@@ -328,9 +363,13 @@ fn serve_head(p int, end int, req int, st int) int
             break
     if http11 and map_find(headers, str_addr("host")) == 0
         return serve_bad(st, 400, "an HTTP/1.1 request needs a Host header")
+    if host != ""
+        map_set(headers, str_addr("host"), str_addr(host))
     te := map_find(headers, str_addr("transfer-encoding"))
     cl := map_find(headers, str_addr("content-length"))
     mut chunked := false
+    if te != 0 and not http11
+        return serve_bad(st, 400, "an HTTP/1.0 request has no Transfer-Encoding")
     if te != 0
         tv := str_addr(str_at(load64(te + 16)))
         if http_ieq(tv + 16, load64(tv), "chunked")
@@ -372,32 +411,51 @@ fn serve_head(p int, end int, req int, st int) int
     store64(req + 24, headers)
     0
 
+## Whether the bytes `from` to `to` of `p` have a control character other than a tab: a
+## bare CR or LF in a chunk-size line or a trailer is a line break to some proxies (std.net.10).
+fn serve_ctl(p int, from int, to int) bool
+    for i in from..to
+        c := load8(p + i)
+        if c == 127 or (c < 32 and c != 9)
+            return true
+    false
+
 ## The chunked body in the `n` bytes at `p` into `body`: 1 when complete (its
 ## length in `used`), 0 when more must arrive, or a status (message in `st`).
+## What is waited for is bounded: a size line, the trailers and all the framing together.
 fn serve_chunks(p int, n int, body int, used int, st int) int
     store64(body + 8, 0)
     mut at := 0
     while true
+        if at - load64(body + 8) > SERVE_MAX_FRAMING
+            return serve_bad(st, 413, "the request body's chunk framing is too large")
         i := serve_crlf(p, at, n)
+        if (if i < 0 then n else i) - at > SERVE_CHUNK_LINE
+            return serve_bad(st, 400, "a chunk-size line is too long")
         if i < 0
             return 0
+        if serve_ctl(p, at, i)
+            return serve_bad(st, 400, "a bad chunk size")
         mut e := serve_index(p, at, i, 59)
         if e < 0
             e = i
-        mut s := at
-        while s < e and (load8(p + s) == 32 or load8(p + s) == 9)
-            s += 1
-        while e > s and (load8(p + e - 1) == 32 or load8(p + e - 1) == 9)
+        # RFC 9112 7.1: space is allowed before the `;`, not before the size.
+        while e > at and (load8(p + e - 1) == 32 or load8(p + e - 1) == 9)
             e -= 1
-        size := http_number(os_str_from(p + s, e - s), true)
+        size := http_number(os_str_from(p + at, e - at), true)
         if size < 0
             return serve_bad(st, 400, "a bad chunk size")
         at = i + 2
         if size == 0
+            trailers := at
             while true
                 j := serve_crlf(p, at, n)
+                if (if j < 0 then n else j) - trailers > HTTP_MAX_HEAD
+                    return serve_bad(st, 431, "the request trailers are too large")
                 if j < 0
                     return 0
+                if serve_ctl(p, at, j)
+                    return serve_bad(st, 400, "a trailer has a control character")
                 empty := j == at
                 at = j + 2
                 if empty
@@ -594,8 +652,12 @@ fn serve_poll_raw(pf int, n int, ms int) int
 
 ## Park connection `c` of server `h` until `ms` from now.
 fn serve_park(h int, o int, ms int)
+    serve_park_until(h, o, time_mono_ms() + ms)
+
+## `serve_park` with the deadline itself (a `time_mono_ms` value).
+fn serve_park_until(h int, o int, deadline int)
     store64(o + NET_KIND, NET_CONN)
-    store64(o + NET_TIMEOUT, time_mono_ms() + ms)
+    store64(o + NET_TIMEOUT, deadline)
     atomic_store(o + NET_STREAM, h)
     serve_arm(h, o)
 
@@ -645,30 +707,60 @@ fn serve_idle_take(h int, c int) int
         serve_arm(h, o)
         return 0
     deadline := load64(o + NET_TIMEOUT)
+    # std.net.10: a new connection has until this deadline for its whole request, and so
+    # has a request whose first bytes are in: more bytes never move it.
+    begun := load64(o + NET_FLAGS).bit_and(SERVE_PENDING.bit_or(SERVE_FRESH)) != 0
     store64(o + NET_TIMEOUT, 5000)
-    # std.net.46: a TLS handshake moves one flight per wake-up.
-    if ts_handshaking(o)
+    # std.net.46: a TLS handshake moves one flight per wake-up. std.net.10: a flight or record is
+    # gathered without waiting (`tsg_ready`), so one that arrives in pieces parks the connection.
+    mut ready := tsg_ready(o)
+    if ready == 1 and ts_handshaking(o)
         if not ts_serve_step(o)
             return 0
-        if not ts_ready(o)
-            serve_park(h, o, SERVE_REQUEST_MS)
-            return 0
+        ready = if ts_handshaking(o) then 0 else tsg_ready(o)
+    if ready < 0
+        serve_end(o)
+        return 0
+    if ready == 0
+        # A connection that waited idle starts its 10 seconds with the request's first bytes.
+        if not begun
+            store64(o + NET_FLAGS, load64(o + NET_FLAGS).bit_or(SERVE_PENDING))
+        serve_park_until(h, o, if begun then deadline else time_mono_ms() + SERVE_REQUEST_MS)
+        return 0
+    st := load64(o + NET_TLS)
+    if st != 0
+        store64(st + TSS_DEADLINE, time_mono_ms() + 5000)
     if net_fill(o) < 0
         serve_end(o)
         return 0
+    if st != 0
+        store64(st + TSS_DEADLINE, 0)
     flags := load64(o + NET_FLAGS).bit_and(-33)
     store64(o + NET_FLAGS, flags.bit_or(SERVE_PENDING))
     req := serve_try(c, o, h)
     if req == 0
         return 0
     if req < 0
-        # Progress: the client has another SERVE_REQUEST_MS from now.
-        serve_park(h, o, SERVE_REQUEST_MS)
+        # A connection that waited idle starts its 10 seconds with the request's first bytes.
+        serve_park_until(h, o, if begun then deadline else time_mono_ms() + SERVE_REQUEST_MS)
         return 0
     ex := obj_new(16, 4)
     store64(ex, req)
     store64(ex + 8, c)
     ex
+
+## Whether a failed `accept` says nothing about the server: ENOMEM, ENFILE, EMFILE, EPROTO,
+## ECONNABORTED and ENOBUFS (the last three as Linux and macOS number them).
+fn serve_passing(e int) bool
+    e == 12
+        or e == 23
+        or e == 24
+        or e == 71
+        or e == 100
+        or e == 103
+        or e == 53
+        or e == 105
+        or e == 55
 
 ## Fail `accept` with `closed`.
 fn serve_closed(at str) int
@@ -712,7 +804,11 @@ fn serve_accept(h int, at str) int
             # A server closed by another task under the accept (Windows reports the socket, not the server) is `closed`.
             if net_obj(h) == 0
                 return serve_closed(at)
-            return net_fail("", net_errno_kind(-r), "can't accept a connection", at)
+            if not serve_passing(0 - r)
+                return net_fail("", net_errno_kind(-r), "can't accept a connection", at)
+            # std.net.9: out of descriptors or buffers, or a client gone before it was taken.
+            # Wait a moment and serve the connections there are: they end and free theirs.
+            time_sleep_ms(10)
         # A cancelled task ends its wait (std.net.9).
         if task_cancelled()
             return serve_closed(at)

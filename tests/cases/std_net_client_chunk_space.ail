@@ -1,0 +1,23 @@
+## std.net.2, RFC 9112 section 7.1.1: a reply's chunk size may be followed by space, before a `;` or the
+## line's end. A size with no digits, or space before them, is still refused.
+use std.net
+
+LINES := ["5", "5 ", "5\t  ", "5 ;a=b", "005 ; a", " 5", " ", "5 5"]
+
+fn answer(l net.Listener) !
+    for size in LINES
+        c := l.accept()?
+        while c.read_line()? != ""
+            continue
+        c.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{size}\r\nhello\r\n0 \r\n\r\n")?
+        c.close()
+
+fn main() !
+    l := net.listen("127.0.0.1:0")?
+    w := spawn answer(l)
+    for size in LINES
+        r := net.get("http://{l.addr()}/") else e
+            print("[{size}]: {e.kind}")
+            continue
+        print("[{size}]: {r.body}")
+    w.wait()?

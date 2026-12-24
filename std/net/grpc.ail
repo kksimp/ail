@@ -173,6 +173,24 @@ pub fn frame(body bytes) bytes
 
 DEFAULT_MAX := 4194304
 
+## std.net.72: the largest frame the client takes (it announces no larger
+## SETTINGS_MAX_FRAME_SIZE), header block, and count of response fields.
+MAX_FRAME := 16384
+MAX_BLOCK := 65536
+MAX_FIELDS := 1000
+
+fn bad_frame(why str) GrpcError
+    status_error(Code.Internal, "the server sent {why}")
+
+## Whether a frame's payload has a length its type allows (RFC 9113 6).
+fn sized(ty int, n int) bool
+    match ty
+        3 => n == 4
+        6 => n == 8
+        7 => n >= 8
+        8 => n == 4
+        _ => true
+
 ## Reassembles messages from the data of a call, which arrives in chunks that
 ## need not line up with message boundaries.
 pub struct Decoder
@@ -588,6 +606,8 @@ fn Client.read_frame(mut self) Fr ! GrpcError
     while true
         if self.buf.len() >= 9
             n := self.buf[0].to_int() * 65536 + self.buf[1].to_int() * 256 + self.buf[2].to_int()
+            if n > MAX_FRAME
+                return bad_frame("a frame of {n} bytes, over {MAX_FRAME}")
             if self.buf.len() >= 9 + n
                 g := Fr(
                     ty: self.buf[3].to_int(),
@@ -626,6 +646,8 @@ fn Client.block_done(mut self, ends bool) ! GrpcError
     if self.nhdr == 0
         self.hdr = fields
     else
+        if self.tr.len() + fields.len() > MAX_FIELDS
+            return bad_frame("over {MAX_FIELDS} fields after the response headers")
         for f in fields
             self.tr.push(f)
     self.nhdr += 1
@@ -635,6 +657,8 @@ fn Client.block_done(mut self, ends bool) ! GrpcError
 ## Reads and handles one frame (RFC 9113).
 fn Client.pump(mut self) ! GrpcError
     g := self.read_frame()?
+    if not sized(g.ty, g.data.len())
+        return bad_frame("a frame of type {g.ty} with {g.data.len()} bytes")
     if g.ty == 4
         if g.flags.bit_and(1) == 0
             mut at := 0
@@ -645,6 +669,8 @@ fn Client.pump(mut self) ! GrpcError
                     self.stream_win += v - self.init_win
                     self.init_win = v
                 elif id == 5
+                    if v < MAX_FRAME or v > 16777215
+                        return bad_frame("a MAX_FRAME_SIZE of {v}")
                     self.max_frame = v
                 at += 6
             self.put(h2_frame(4, 1, 0, b""))?
@@ -677,6 +703,8 @@ fn Client.pump(mut self) ! GrpcError
             self.in_blk = true
     elif g.ty == 9 and g.sid == self.cur and self.in_blk
         self.blk = self.blk + g.data
+        if self.blk.len() > MAX_BLOCK
+            return bad_frame("a header block over {MAX_BLOCK} bytes")
         if g.flags.bit_and(4) != 0
             self.block_done(self.blk_end)?
     elif g.ty == 0 and g.sid == self.cur
@@ -804,7 +832,16 @@ pub fn Client.start(mut self, path str, opts CallOptions) ! GrpcError
     self.dec = decoder()
     self.deadline = if opts.timeout_ms > 0 then time.mono_ns() + opts.timeout_ms * 1000000 else 0
     h := request_headers(path, self.authority, false, opts.timeout_ms, opts.metadata)
-    self.put(h2_frame(1, 4, self.cur, http2.encode(fields_of(h))))?
+    # A block over one frame goes on in CONTINUATION frames (RFC 9113 6.10), written
+    # with the HEADERS frame since nothing may come between them.
+    block := http2.encode(fields_of(h))
+    mut at := block.len().min(self.max_frame)
+    mut out := h2_frame(1, if at == block.len() then 4 else 0, self.cur, block[0..at])
+    while at < block.len()
+        end := block.len().min(at + self.max_frame)
+        out = out + h2_frame(9, if end == block.len() then 4 else 0, self.cur, block[at..end])
+        at = end
+    self.put(out)?
 
 ## std.net.71: sends one message of the current call.
 pub fn Client.send(mut self, msg bytes) ! GrpcError

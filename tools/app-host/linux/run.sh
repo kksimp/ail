@@ -26,7 +26,9 @@ if [ ! -x "$exe" ] || [ "$here/host.c" -nt "$exe" ] || [ "$here/run.sh" -nt "$ex
 fi
 
 # Fonts the host prefers for text (Inter) and for colour emoji; a missing one only costs looks.
-if ! fc-list : family 2>/dev/null | grep -qi '^Inter\b' || ! fc-list : family 2>/dev/null | grep -qi 'Noto Color Emoji'; then
+# Read whole first: `fc-list | grep -q` under pipefail fails when grep finds a font and stops reading.
+fonts="$(fc-list : family 2>/dev/null || true)"
+if ! grep -qi '^Inter\b' <<< "$fonts" || ! grep -qi 'Noto Color Emoji' <<< "$fonts"; then
     echo "app-host: installing fonts-inter fonts-noto-core fonts-noto-color-emoji (sudo)" >&2
     sudo apt-get install -y fonts-inter fonts-noto-core fonts-noto-color-emoji >&2 || echo "app-host: font install failed; continuing with the fonts present" >&2
 fi

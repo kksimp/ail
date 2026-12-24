@@ -22,6 +22,22 @@ enum WindowSize {
     /// The size for a window the host opens itself.
     static var initial: (Int, Int) { env ?? (1000, 720) }
 
+    /// The window last given the app's wish for full screen.
+    static weak var shaped: NSWindow?
+    static var full = false
+
+    /// std.app.55 and std.app.56. Full screen is acted on when the app's wish changes, or the window does.
+    static func shape(_ least: (Int, Int)?, _ on: Bool) {
+        guard let win = Edge.window(nil) else { return }
+        if let (w, h) = least { win.contentMinSize = NSSize(width: w, height: h) }
+        if on == full && win === shaped { return }
+        let asked = on != full || on
+        full = on
+        shaped = win
+        win.collectionBehavior.insert(.fullScreenPrimary)
+        if asked && win.styleMask.contains(.fullScreen) != on { win.toggleFullScreen(nil) }
+    }
+
     /// Called once the first view has arrived: size the window by AIL_APP_SIZE, else the app's request.
     /// While AIL_APP_SHOT is set the default is set too, so a screenshot never depends on a frame macOS saved.
     static func applyRequest() {

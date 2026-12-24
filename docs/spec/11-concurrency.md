@@ -85,7 +85,7 @@ functions a loop body calls, makes a `for` loop not proven independent
 may run on the pool (`conc.par.8`): iterations then update the one cell in
 any order. Iterations that already ran can't be undone, so if one traps
 the loop reports that trap instead of running again in order
-(`conc.par.11`). A task that calls atomic methods but has no other
+(`conc.par.11`); in a spawned task it is the task's trap (`conc.task.6`). A task that calls atomic methods but has no other
 ordering effect may still run on its own thread (`conc.par.10`).
 *(ADR 0320)*
 
@@ -817,7 +817,11 @@ functions it calls; and
 rooted at names declared in the body (including the loop variable). Calls
 with a `mut` argument and methods with `mut self` write their place. A
 write through a `ref` declared outside the body (`c.n = i`) is shared by every
-iteration and is an error in a `par for`. *(ADR 0236, ADR 0358)*
+iteration and is an error in a `par for`. A body that may write through any
+other `ref` — one held in a struct, optional, enum, list, map or tuple, reached by a
+call or a trait implementation, or through a function value where the program writes
+through a `ref` — is not independent either, since two iterations may reach the same
+cell; `par for` asserts that they don't. *(ADR 0236, ADR 0358)*
 
 **conc.par.3** — In a loop over a range, a write to `r[i]` (optionally
 followed by more fields or indexes), where `r` is declared outside the body,
