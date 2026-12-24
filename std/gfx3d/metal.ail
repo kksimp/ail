@@ -3684,13 +3684,16 @@ fn Metal.run(
     command := msg0(self.queue, "commandBuffer")
     c0 := time.mono_ns()
     same := self.fill_order(scene)
+    p0 := time.mono_ns()
     # Where the frame's items are, worked out once for its shadow map, its
     # culling and its records.
     boxes := [(mesh.low, mesh.high) for mesh in self.loaded]
     bent := [mesh.joints > 0 for mesh in self.loaded]
     # Kept from frame to frame: only what moved is placed again, and the
     # records of what stood still are copied (`Scene.plan_kept`).
+    p1 := time.mono_ns()
     scene.place(mut self.places, boxes, bent)
+    p2 := time.mono_ns()
     shadows := scene.light.shadows
     if shadows
         scene.reach(mut self.places, meshes)
@@ -3702,7 +3705,9 @@ fn Metal.run(
     if not (same and view_kept and self.keeps_seen and self.places.moved == 0 and not self.places.fresh)
         self.seen.clear()
         self.places.seen_into(mut self.seen, self.order, sight)
+    p3 := time.mono_ns()
     casters := scene.casters(self.order, boxes, bent, placed: self.places, spans: spans)
+    p4 := time.mono_ns()
     self.lamps_now = scene.lamps_in_order()
     if shadows and self.keeps_lamps
         # A lamp that still casts keeps its squares of the map.
@@ -3724,6 +3729,7 @@ fn Metal.run(
         self.lamp_keep.forget()
         self.lamp_keep.faces = []
     self.lamps_kept = lamps_held.count(|h| h)
+    p5 := time.mono_ns()
     plan := scene.plan_kept(
         mut self.places,
         self.order,
@@ -3992,6 +3998,9 @@ fn Metal.run(
     prepared := time.mono_ns()
     if self.clocks
         ms := |a int, b int| "{(b - a).to_float() / 1000000.0:.2}"
+        pp := self.places.parts
+        us := |v int| "{v.to_float() / 1000.0:.0}"
+        io.eprint("std.gfx3d plan parts, us: what can be drawn {us(p0 - c0)}, mesh boxes {us(p1 - p0)}, places {us(p2 - p1)}, reach {us(c1 - p2)}, in sight {us(p3 - c1)}, casters {us(p4 - p3)}, lamps {us(p5 - p4)}, plan setup {us(pp[0])}, caster batches {us(pp[1])}, caster records {us(pp[2])}, lamp maps {us(pp[3])}, seen batches {us(pp[4])}, seen records {us(pp[5])}, rest of plan {us(c2 - p5 - pp[0] - pp[1] - pp[2] - pp[3] - pp[4] - pp[5])}")
         io.eprint("std.gfx3d clocks, ms: sizing and passes {ms(start, c0)}, places and light {ms(c0, c1)}, plan {ms(c1, c2)}, handing over records {ms(c2, c3)}, shadow map {ms(c3, c4)}, recording {ms(c4, prepared)}, lamps kept {self.lamps_kept} of {lamps_held.len()} {self.lamp_keep.why}, their sides drawn {self.lamp_keep.faces}")
     msg0(command, "commit")
     # Kept past the frame's autorelease pool, until `settle`.

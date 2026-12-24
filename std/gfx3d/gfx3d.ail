@@ -8,6 +8,7 @@
 ## (far), as Metal and Vulkan do. Matrices are column-major.
 
 use std.image
+use std.time as clock
 
 ## A point or direction in 3D.
 pub struct Vec3
@@ -1973,6 +1974,7 @@ pub fn Scene.plan_kept_into(
     ordered List[PointLight]? = none,
     lamps_held List[bool] = [],
 )
+    tin := clock.mono_ns()
     count := self.items.len()
     if held.known.len() != count or held.turned.len() != count * TURNED_BYTES / 8
         held.known.clear()
@@ -1999,9 +2001,14 @@ pub fn Scene.plan_kept_into(
     plan.main.clear()
     plan.lamps.clear()
     mut starts := Map[int, int]()
+    t0 := clock.mono_ns()
+    mut t1 := t0
+    mut t2 := t0
     if self.light.shadows
         plan.records.reserve((casters.len() + seen.len()) * INSTANCE_BYTES)
-        for batch in self.batches(casters, joints: joints)
+        cast := self.batches(casters, joints: joints)
+        t1 = clock.mono_ns()
+        for batch in cast
             plan.map.push(self.run_kept(
                 batch,
                 joints,
@@ -2010,6 +2017,7 @@ pub fn Scene.plan_kept_into(
                 mut starts,
                 mut held,
             ))
+        t2 = clock.mono_ns()
         # Each lamp that casts shadows draws what is within its reach
         # (std.gfx3d.58), as `plan` does; `ordered` is `lamps_in_order`. Of a
         # lamp in `lamps_held` the renderer still has the squares, from a
@@ -2041,7 +2049,10 @@ pub fn Scene.plan_kept_into(
                 plan.lamps.push(runs)
     else
         plan.records.reserve(seen.len() * INSTANCE_BYTES)
-    for batch in self.batches(seen, joints: joints)
+    t3 := clock.mono_ns()
+    shown := self.batches(seen, joints: joints)
+    t4 := clock.mono_ns()
+    for batch in shown
         plan.main.push(self.run_kept(
             batch,
             joints,
@@ -2050,6 +2061,8 @@ pub fn Scene.plan_kept_into(
             mut starts,
             mut held,
         ))
+    t5 := clock.mono_ns()
+    held.parts = [t0 - tin, t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4]
 
 fn Scene.run_kept(
     self,
@@ -2811,6 +2824,8 @@ fn Instance.span_of(self, x Vec3, y Vec3, z Vec3, low Vec3, high Vec3) Span
 ## structs: the collector walks every struct of a list at each of its runs,
 ## about 100 ns each, and walks no numbers.
 pub struct Places
+    ## Measuring only: the nanoseconds of the parts of the last `plan_kept_into`.
+    pub parts List[int] = []
     pub at List[float] = []
     ## What each item's numbers were worked out from, `PLACE_KEYS` numbers an
     ## item, and how many meshes had boxes then: `Scene.place` works out again
