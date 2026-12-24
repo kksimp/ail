@@ -2602,6 +2602,11 @@ fn os_fs_trash(path str)
         top = path_join(data, "Trash")
         files = path_join(top, "files")
         info = path_join(top, "info")
+    # eff.allow.3: a trash directory that is a link would move the file to wherever it points.
+    if pol_on()
+        and (pol_is_link(top) or pol_is_link(files) or (info.len() > 0 and pol_is_link(info)))
+        os_fail_kind(K_OTHER)
+        return
     os_fs_make_dir(files)
     if not os_ok()
         return
@@ -2609,11 +2614,6 @@ fn os_fs_trash(path str)
         os_fs_make_dir(info)
         if not os_ok()
             return
-    # eff.allow.3: a trash directory that is a link would move the file to wherever it points.
-    if pol_on()
-        and (pol_is_link(top) or pol_is_link(files) or (info.len() > 0 and pol_is_link(info)))
-        os_fail_kind(K_OTHER)
-        return
     leaf := os_trash_name(files, info, path_base(path))
     dest := path_join(files, leaf)
     if info.len() == 0

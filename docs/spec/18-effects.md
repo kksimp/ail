@@ -238,10 +238,13 @@ covered when, after the program's path and the scope are both made absolute
 (a relative one against the working directory), have every symbolic link
 resolved and `.` and `..` applied as the operating system applies them, the
 path equals the scope or lies below it. So `data/../secret` and a link inside
-`data` that points outside are refused. On Windows the system names the path
-(links, junctions and short names resolved) and a UNC or device path, an
-alternate stream (`name:stream`), a reserved device name and a drive-relative
-path (`C:name`) are refused. On macOS and Windows the comparison ignores
+`data` that points outside are refused. A scope is resolved once, before the
+first checked call acts: a link the program later puts in the place of the
+scope's own directory leads outside the scope like any other. On Windows the
+system names the path (links, junctions and short names resolved) and a UNC or
+device path, an alternate stream (`name:stream`), a reserved device name, a
+drive-relative path (`C:name`) and a link whose target is missing or on a
+network share are refused. On macOS and Windows the comparison ignores
 case, as the default volumes do. A path the system can't resolve this way (a
 component it can't read, or a name longer than it takes, which a shorter
 relative name could still reach) is refused. `remove`, both ends of `rename`,
@@ -251,7 +254,8 @@ link inside the scope is the program's to remove or replace wherever it
 points, and a link outside that points in is not. `copy` of a directory
 checks every entry it reads and every entry it writes, `make_dir` every
 missing directory it makes on the way (as do `copy` and `compress.unzip` for
-the directory they make), and `make_temp_dir` the directory it makes, prefix
+the directory they make; one that a scope lies below, as `out` for `./out/logs`,
+comes with that scope), and `make_temp_dir` the directory it makes, prefix
 included. The certificate and key files of
 `net.listen_tls` and `net.serve_tls` are read under `fs` or `fs.read` like any
 file. Under a policy `trash` uses the trash of the environment the program
@@ -364,8 +368,8 @@ between the check and the use, by another process or task that can change a
 link; hard links, bind mounts and other names for the same file that the
 operating system makes; a case-sensitive volume on macOS or Windows, where
 names that differ only in case are one scope; the name a host resolves to
-(DNS rebinding) and a proxy named by `HTTP_PROXY`, which is connected to in
-place of the host; names that glob lists through a link inside a scope; the
+(DNS rebinding) and a proxy named by `HTTP_PROXY` in the environment the
+program started with, which is connected to in place of the host; names that glob lists through a link inside a scope; the
 working directory and program path, which `env` shows; resource use (time,
 memory, disk and network volume; see `--timeout` and `--max-memory`); and the
 capabilities `ui`, `app`, `clock` and `random`, which are allowed or denied but

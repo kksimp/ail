@@ -1,6 +1,6 @@
 ## eff.allow.3-6: the checks that go by the name a call really uses. The gate (`agent_tools`) runs it
-## in a directory with `box` (the scope) and `out` (outside it), once per case, under
-## `--allow fs=./box,env,proc=./tool.sh,proc=sh,net=allowed.example,net.serve=0`.
+## in a directory with `box` and `swap` (scopes, as is `way/in`) and `out` (outside them), once per case, under
+## `--allow fs=./box,fs=./swap,fs=./way/in,env,proc=./tool.sh,proc=sh,net=allowed.example,net.serve=0`.
 use std.env
 use std.fs
 use std.net
@@ -19,10 +19,15 @@ fn main() !
         "rename_from" => fs.rename("out/in3", "box/moved")?
         # Each missing directory the path spells is made, also one outside the scope.
         "parents" => fs.make_dir("box/../made/sub/../../box/new")?
-        "parents_in" => fs.make_dir("box/p/../q/r")?
+        "parents_in" =>
+            fs.make_dir("box/p/../q/r")?
+            # `way` is made on the way to the scope `./way/in`.
+            fs.make_dir("way/in/sub")?
         # The prefix is part of the path made.
         "temp" => print(fs.make_temp_dir("../../../../../../../../../../../../../../../../ail-no-such/x-")?)
         "long" => long()?
+        "scope" => scope()?
+        "watch" => watch()?
         "cwd" => cwd()?
         "path" => path()?
         "proxy" => proxy()?
@@ -43,6 +48,23 @@ fn long() !
     fs.make_dir(p)?
     fs.symlink("{here}/out", "{p}/l")?
     print(fs.read_text("{p}/l/secret.txt")?)
+
+## A link put where a scope's directory was does not move the scope.
+fn scope() !
+    fs.remove("swap")?
+    fs.symlink("out", "swap")?
+    print(fs.read_text("swap/secret.txt")?)
+
+## A new directory below a watched one is listed by its name, which a link may lead elsewhere by then.
+fn watch() !
+    w := fs.watch("box/w")?
+    fs.make_dir("box/w/b/n")?
+    fs.rename("box/w/b", "box/moved")?
+    fs.symlink("../../out", "box/w/b")?
+    mut seen := List[str]()
+    for _ in 0..5
+        seen.push(w.recv_for(100) else continue)
+    print("n {seen.contains("box/w/b/n")}, inside {seen.contains("box/w/b/n/inside")}")
 
 ## `proc=./tool.sh` names the file in the working directory, not one of that name elsewhere.
 fn cwd() !

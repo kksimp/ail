@@ -14,9 +14,10 @@
 ## (variable names, a trailing `*` makes a prefix). With no `AIL_ALLOW` (or an empty
 ## one) nothing is checked. An entry that names nothing known matches nothing, so the
 ## program fails closed. The list is read from the environment once, at the first check,
-## and kept in global slot 51 (the native runtime has no `setenv`, so the environment
-## can't change during a run; a list fixed at start also can't be loosened by the
-## program it limits). Before, every check scanned the whole environment (#1769).
+## with every path scope resolved then, and kept in global slot 51: a list fixed at the
+## start can't be loosened by the program it limits, neither through the environment
+## (`env.set` asks first) nor by a link put where a scope's directory was. Before, every
+## check scanned the whole environment (#1769).
 
 fn pol_len(s str) int
     load64(str_addr(s))
@@ -24,20 +25,46 @@ fn pol_len(s str) int
 fn pol_sub(s str, a int, b int) str
     str_sub(str_addr(s), a, b)
 
-## The policy text, read once: 0 until the first check, then the text's address.
+## The policy, read once: 0 until the first check, then an object of two words: the text's
+## address, and the list of the scopes' canonical paths (`pol_roots`).
 POL_SPEC := 51
 
-## The policy text, "" when there is none. Threads that race on the first check
-## store the same text; the collector keeps it alive from the slot.
+## The policy text, "" when there is none.
 fn pol_spec() str
+    str_at(load64(pol_state()))
+
+## The policy object. The first thread to store it wins, before any checked call acts, so no
+## later look at the file system decides what a scope is; the collector keeps it from the slot.
+fn pol_state() int
     at := atomic_load(global(POL_SPEC))
     if at != 0
-        return str_at(at)
+        return at
     mut s := os_env_get("AIL_ALLOW")
     if not os_ok()
         s = ""
-    atomic_store(global(POL_SPEC), str_addr(s))
-    s
+    roots := pol_roots(s)
+    p := obj_new(16, 4)
+    store64(p, str_addr(s))
+    store64(p + 8, list_addr(roots))
+    atomic_cas(global(POL_SPEC), 0, p)
+    atomic_load(global(POL_SPEC))
+
+## The canonical form (eff.allow.3) of the path scope of each entry of `spec`, in order: "" for an
+## entry that is no path scope, or whose path can't be named (it allows nothing).
+fn pol_roots(spec str) List[int]
+    # `list_new`: the strings stay reachable through its block, as an ordinary `List[int]`'s would not.
+    out := list_new(8)
+    if pol_len(spec) == 0
+        return out
+    for raw in spec.split(",")
+        e := raw.trim()
+        mut root := ""
+        for kind in ["fs", "fs.read", "fs.write"]
+            s := pol_scope(e, kind)
+            if pol_len(s) > 1
+                root = pol_canon(pol_sub(s, 1, pol_len(s)))
+        list_push(out, str_addr(root))
+    out
 
 ## `kind` given by entry `e`: "" for another capability, "u" for no limit, else "s" and the scope.
 fn pol_scope(e str, kind str) str
@@ -186,7 +213,9 @@ fn pol_win_bad(c str) bool
         return true
     if c.contains(">") or c.contains("|") or c.contains("\"")
         return true
-    stem := c.split(".")[0].to_upper()
+    mut stem := c.split(".")[0].to_upper()
+    while stem.ends_with(" ")
+        stem = pol_sub(stem, 0, pol_len(stem) - 1)
     if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(stem)
         return true
     if pol_len(stem) == 4 and (stem.starts_with("COM") or stem.starts_with("LPT"))
@@ -199,6 +228,9 @@ fn pol_win_bad(c str) bool
             or stem.ends_with("7")
             or stem.ends_with("8")
             or stem.ends_with("9")
+    # The superscript digits name ports too (`COM¹`), two bytes each.
+    if pol_len(stem) == 5 and (stem.starts_with("COM") or stem.starts_with("LPT"))
+        return stem.ends_with("¹") or stem.ends_with("²") or stem.ends_with("³")
     false
 
 ## Windows: `path` as an absolute `c:/dir/file` in lower case with links resolved, "" when it
@@ -250,8 +282,21 @@ fn pol_canon_win(path str) str
                 tail := pol_join(parts, n, parts.len()).to_lower()
                 out = if fin.ends_with("/") then str_cat(fin, tail) else str_cat3(fin, "/", tail)
             return out
+        # There, but the system gives it no plain name: a link whose target is missing or on a network
+        # share, or a name it can't take. Opening it may lead anywhere, so it is no plain new name.
+        if pol_win_there(pre)
+            return ""
         n -= 1
     ""
+
+## Windows: whether something may be at `path` itself (a link is not followed): it is there, or the
+## system can't say because access is refused or the name is too long.
+fn pol_win_there(path str) bool
+    p := os_cstr(OS_PATH_A, path)
+    if p == 0
+        return true
+    r := win_access(p)
+    r == 0 or r == -13 or r == -36
 
 ## `parts[lo..hi]` joined with `/`, without a slice: runtime code has no trap
 ## sites, so a slice's bounds trap can't be built here (native.subset.1).
@@ -269,9 +314,13 @@ fn pol_canon(path str) str
         return pol_canon_win(path)
     pol_canon_posix(path)
 
-## Whether canonical `canon` is the canonical form of `scope` or lies below it.
-fn pol_path_in(canon str, scope str) bool
-    sc := pol_canon(scope)
+## The canonical path of entry `k`'s scope (`pol_roots`).
+fn pol_root(k int) str
+    str_at(load64(load64(load64(pol_state() + 8) + 16) + 8 * k))
+
+## Whether canonical `canon` is the path of entry `k`'s scope (`pol_roots`) or lies below it.
+fn pol_path_in(canon str, k int) bool
+    sc := pol_root(k)
     if pol_len(sc) == 0
         return false
     if canon == sc
@@ -357,7 +406,9 @@ fn pol_name_ok(scope str, name str, prefix bool) bool
 ## Whether some entry for `kind` covers a use. `how`: 1 canonical path `a`, 2 host `a` and
 ## `port`, 3 program name `a`, 4 listening on host `a` and `port`, 5 variable name `a`.
 fn pol_covered(spec str, kind str, how int, a str, port int) bool
+    mut k := -1
     for raw in spec.split(",")
+        k += 1
         s := pol_scope(raw.trim(), kind)
         n := pol_len(s)
         if n == 0
@@ -365,7 +416,7 @@ fn pol_covered(spec str, kind str, how int, a str, port int) bool
         if load8(str_addr(s) + 16) == 117
             return true
         rest := pol_sub(s, 1, n)
-        if how == 1 and pol_path_in(a, rest)
+        if how == 1 and pol_path_in(a, k)
             return true
         if how == 2 and pol_host_ok(rest, a, port)
             return true
@@ -479,7 +530,8 @@ fn pol_fs_name(path str, what str)
 
 ## eff.allow.3 for a call that makes `path` and every missing directory on the way to it, as the
 ## path spells them: `box/../new/../box/x` spells `new`, outside a scope `box`, though the path
-## itself ends inside. Each directory that would be made is checked as a write.
+## itself ends inside. Each directory that would be made is checked as a write (`x/..` makes none);
+## one on the way to a scope (`out` for `fs=./out/logs`) comes with the scope.
 fn pol_fs_made(path str, what str)
     if pol_len(pol_spec()) == 0
         return
@@ -488,8 +540,23 @@ fn pol_fs_made(path str, what str)
         if load8(q + 16 + i) == 47
             pre := str_sub(q, 0, i)
             c := os_cstr(OS_PATH_A, pre)
-            if c != 0 and os_access(c) < 0
-                pol_fs(pre, true, what)
+            if c != 0 and os_access(c) < 0 and not pre.ends_with("/..") and not pre.ends_with("/.")
+                if not pol_above(pre)
+                    pol_fs(pre, true, what)
+
+## Whether `path` is a directory that a scope for writing lies below.
+fn pol_above(path str) bool
+    canon := pol_canon(path)
+    if pol_len(canon) == 0
+        return false
+    mut k := -1
+    for raw in pol_spec().split(",")
+        k += 1
+        e := raw.trim()
+        if pol_len(pol_scope(e, "fs")) > 1 or pol_len(pol_scope(e, "fs.write")) > 1
+            if pol_root(k).starts_with(str_cat(canon, "/"))
+                return true
+    false
 
 ## A variable the runtime itself acts on (`PATH` for a program's name, `HOME` and
 ## `XDG_DATA_HOME` for the trash, `SSL_CERT_FILE`): under a policy, its value when the

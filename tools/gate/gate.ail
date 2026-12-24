@@ -4606,8 +4606,8 @@ fn Gate.agent_tools(mut self, tmp str)
     # directory, variables the program set). Links need no privilege off Windows.
     if (env.get("OS") else "") != "Windows_NT"
         an := "{base}/allow_names"
-        sh_run("mkdir -p {an}/box/src {an}/box/dst {an}/box/bin {an}/out && cp tests/effects/allow_names.ail {an}/ && cd {an} && echo hidden > out/secret.txt && echo kept > out/kept.txt && touch box/a box/b box/c out/cert.pem out/key.pem && echo x > box/src/over && ln -s ../../out/secret.txt box/src/leak && ln -s ../../out/kept.txt box/dst/over && ln -s ../box/a out/in1 && ln -s ../box/b out/in2 && ln -s ../box/c out/in3 && printf '#!/bin/sh\necho honest\n' > tool.sh && printf '#!/bin/sh\necho planted\n' > box/tool.sh && printf '#!/bin/sh\necho planted\n' > box/bin/sh && chmod +x tool.sh box/tool.sh box/bin/sh")
-        scope := "fs=./box,env,proc=./tool.sh,proc=sh,net=allowed.example,net.serve=0"
+        sh_run("mkdir -p {an}/box/src {an}/box/dst {an}/box/bin {an}/box/w/b {an}/swap {an}/out/n && cp tests/effects/allow_names.ail {an}/ && cd {an} && echo hidden > out/secret.txt && echo kept > out/kept.txt && touch out/n/inside && touch box/a box/b box/c out/cert.pem out/key.pem && echo x > box/src/over && ln -s ../../out/secret.txt box/src/leak && ln -s ../../out/kept.txt box/dst/over && ln -s ../box/a out/in1 && ln -s ../box/b out/in2 && ln -s ../box/c out/in3 && printf '#!/bin/sh\necho honest\n' > tool.sh && printf '#!/bin/sh\necho planted\n' > box/tool.sh && printf '#!/bin/sh\necho planted\n' > box/bin/sh && chmod +x tool.sh box/tool.sh box/bin/sh")
+        scope := "fs=./box,fs=./swap,fs=./way/in,env,proc=./tool.sh,proc=sh,net=allowed.example,net.serve=0"
         for c in [
             ["copy", "trap[eff.allow.3]", "by fs.copy"],
             ["remove", "trap[eff.allow.3]", "out/in1` by fs.remove"],
@@ -4642,6 +4642,15 @@ fn Gate.agent_tools(mut self, tmp str)
             0,
             ["done parents_in"],
         )
+        # Linux: inotify watches each directory by itself; the other systems report names only.
+        if fs.exists("/proc/self")
+            self.tool(
+                "allow names: watch",
+                an,
+                ["run", "--allow", scope, "allow_names.ail", "watch"],
+                0,
+                ["n true, inside false\ndone watch"],
+            )
         self.tool(
             "allow names: own links",
             an,
@@ -4649,8 +4658,16 @@ fn Gate.agent_tools(mut self, tmp str)
             0,
             ["mine\nfalse\ndone own"],
         )
+        # The last one: it leaves a link to `out` where the scope `swap` was.
+        self.tool(
+            "allow names: scope",
+            an,
+            ["run", "--allow", scope, "allow_names.ail", "scope"],
+            1,
+            ["trap[eff.allow.3]", "out/secret.txt` by fs.read_text"],
+        )
         left := sh_run("cd {an} && cat out/kept.txt && ls out | tr '\\n' ' '")
-        if left.out != "kept\ncert.pem in1 in2 in3 kept.txt key.pem secret.txt "
+        if left.out != "kept\ncert.pem in1 in2 in3 kept.txt key.pem n secret.txt "
             self.red("allow names: nothing outside the scope changed", left.out)
         if fs.exists("{an}/made")
             self.red("allow names: no directory made outside the scope", "made")
