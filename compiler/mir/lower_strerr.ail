@@ -5,11 +5,27 @@
 ## failure is decided by its type, after it is lowered once.
 use ast
 
+## The declaration of the function being lowered: also for an instance of a generic function or
+## method, whose key adds `[T, ...]`, and for the `.nc` copy, which checks no contracts (contract.run.2).
+fn Lower.decl_here(self) ast.FnDecl?
+    if f := fn_decl.get(fname)
+        return f
+    mut k := fname
+    for tail in [".seq", ".nc"]
+        if k.ends_with(tail)
+            k = k.slice(0, k.len() - tail.len())
+    if f := fn_decl.get(k)
+        return f
+    base := plain_name(k)
+    if g := gen.fns.get(base)
+        return g.decl
+    fn_decl.get(base)
+
 ## Whether the function being lowered is declared `T ! str`.
 @allow("expr.match.3") fn Lower.str_error_fn(self) bool
     if not fails
         return false
-    f := fn_decl.get(fname) else return false
+    f := self.decl_here() else return false
     r := f.ret else return false
     match r.shape
         Fallible(ok, errors) =>

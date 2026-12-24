@@ -324,7 +324,11 @@ fn Lower.fallible_call(self, e ast.Expr) bool
                 return self.fallible_call(on)
             if os_fails(recv, name) or self.method_fails(recv, name, at)
                 return true
-            self.net_fails(recv, name, at) or self.generic_member_fails(recv, name)
+            self.net_fails(
+                recv,
+                name,
+                at,
+            ) or self.generic_member_fails(recv, name) or self.gen_recv_fails(recv, name)
         _ => false
 
 ## `G[A].f(...)` of a generic type whose function `f` can fail.
@@ -1018,7 +1022,11 @@ fn Lower.error_type_of_call(self, e ast.Expr) Ty
                 return Ty.Struct(if m == "proc" then PROC_ERROR else IO_ERROR)
             if m := module_name(recv)
                 return fn_errs.get("{m}.{name}") else fn_errs.get("std.{m}.{name}") else Ty.Unknown
-            key := self.method_key(recv, name, at) else return Ty.Unknown
+            key := self.method_key(
+                recv,
+                name,
+                at,
+            ) else self.gen_recv_key(recv, name) else return Ty.Unknown
             if net_method_fails(key)
                 return Ty.Struct(NET_ERROR)
             fn_errs.get(key) else Ty.Unknown
