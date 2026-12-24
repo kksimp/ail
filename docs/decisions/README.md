@@ -1478,6 +1478,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1750](1750-gfx3d-half-occlusion.md) | `Occlusion.half`: the shade worked out for every second pixel each way and spread by how well distances fit, about a third of the work, for integrated GPUs (std.gfx3d.71) *(delegated)* |
 | [1746](1746-gfx3d-worked-out-sky.md) | `gfx3d.sky_faces(Sky)`: the surroundings worked out from the sun, the air, the haze and a layer of clouds, as six pictures, with no renderer change (std.gfx3d.72) *(delegated)* |
 | [1751](1751-gfx3d-colour-grading.md) | `Scene.look`: tint, saturation, contrast and darker corners over the finished frame in one pass (std.gfx3d.76) *(delegated)* |
+| [1753](1753-gfx3d-light-laid-over.md) | Halos, shafts and bloom are laid over the frame (`d + (1 - d) * a`), so light on light never clips to white (std.gfx3d.46, .59, .62) *(delegated)* |
 | [1747](1747-gfx3d-eye-adapting.md) | `Grade.adapt`: the exposure follows 256 measured pixels of each finished frame, by the same steps on the CPU, Vulkan and Metal (std.gfx3d.77) *(delegated)* |
 | [1704](1704-json-view-read-only-reader.md) | `JsonView`: an experimental read-only JSON reader beside `Json`, for large documents read once (json.view.1-5) *(delegated)* | Accepted | 2026-12-23 |
 | [1707](1707-task-worker.md) | `task.worker()`: the pool thread a task runs on, to keep apart what every task writes (conc.par.32) *(delegated)* | Accepted | 2026-12-23 |

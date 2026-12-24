@@ -367,7 +367,11 @@ With no `bloom` (the default), a `strength` or `radius` of 0 or below, or a
 `threshold` of 1 or more, the frame is drawn as before.
 `scene.bloom_block(w, h)` is the 32 floats a renderer works from. The colors
 are the frame's own, after tone mapping (std.gfx3d.39), so nothing is brighter
-than white. The renderers agree closely but not to the bit. *(ADR 1714)*
+than white. Added means laid over: light `a` on a channel that holds `d`
+(both from 0 to 1) leaves `d + (1 - d) * a`, so light on what is bright
+already does not turn it white, and what is behind still shows. The halos
+(std.gfx3d.59) and the shafts of light (std.gfx3d.62) are added the same way.
+The renderers agree closely but not to the bit. *(ADR 1714, ADR 1753)*
 
 **std.gfx3d.47** — On a GPU the edge of a solid cut-out (std.gfx3d.25) is
 smoothed: of a pixel's four samples, as many are drawn as the share of the
