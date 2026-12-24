@@ -184,6 +184,13 @@ GCM_SCAN := 0
 GCM_ALONE := 1
 GCM_HELP := 2
 
+## Whether a list whose data word is `d` has an element block of its own: not
+## one of the two shared empty ones (`e0`, `e1`), which are marked already.
+## An empty list kept in every element of a long list (a field with the
+## default `[]`) then costs its header's mark and no more.
+fn gc_list_holds(d int, e0 int, e1 int) bool
+    d != e0 and d != e1
+
 ## The marking loop (#1974): scan the words from `from` to `to`, then, with
 ## `mode` not `GCM_SCAN`, pop the queued objects and scan each until the stack is empty.
 ## One loop for both, with the state block's words read once, so an object
@@ -200,6 +207,10 @@ fn gc_mark_loop(c int, from int, to int, mode int)
     base := load64(h + 8 * H_BASE)
     top := load64(h + 8 * H_TOP)
     pages := load64(h + 8 * H_PAGES)
+    # The shared blocks of lists with no room (`empty_init`), marked at every
+    # collection: a list that points at one has nothing to scan.
+    e0 := load64(h + 8 * HE_DATA)
+    e1 := load64(h + 8 * HE_ATOMIC)
     mut p := from
     mut end := to
     while true
@@ -229,7 +240,10 @@ fn gc_mark_loop(c int, from int, to int, mode int)
                             kind := hd.bit_and(255)
                             if kind != 0 and hd.bit_and(256) == 0
                                 store64(bs, hd.bit_or(256))
-                                if kind != KIND_STR and kind != KIND_BYTES and kind != KIND_ATOMIC
+                                if kind != KIND_STR
+                                    and kind != KIND_BYTES
+                                    and kind != KIND_ATOMIC
+                                    and (kind != KIND_LIST or gc_list_holds(load64(bs + 24), e0, e1))
                                     mut n := load64(c + 16)
                                     if n >= load64(c + 8)
                                         gc_stack_full(c)
