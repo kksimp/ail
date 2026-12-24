@@ -1,0 +1,166 @@
+## What leaving out hidden items is worth (std.gfx3d.78): a village of
+## `PLOTS` by `PLOTS` plots (14 without an argument; 55 is 20,000 items) and
+## the walls of mix.ail, each from eye height and from above, drawn 40 times
+## with hiding off and then on at 1920 by 1080. Every item has its own color
+## and the two pictures are compared byte for byte.
+##
+##     ail run tools/job3d/hide.ail [PLOTS]
+use std.env
+use std.gfx3d
+use std.gfx3d.render
+use std.mem
+use std.time
+
+fn middle(xs List[float]) float
+    mut s := xs
+    s.sort()
+    if s.len() == 0 then 0.0 else s[s.len() / 2]
+
+fn run(mut r render.Renderer, scene gfx3d.Scene, name str) ! render.RenderError
+    w := 1920
+    h := 1080
+    mut sums := List[int]()
+    for pass in 0..2
+        r.set_hiding(pass == 1)
+        mut walls := List[float]()
+        mut cpus := List[float]()
+        mut gpus := List[float]()
+        mut draws := 0
+        mut tris := 0
+        mut sum := 0
+        mut hid := 0
+        mut of := 0
+        unsafe
+            dst := mem.alloc(w * h * 4, 0.to_u8())
+            for f in 0..40
+                t := time.mono_ns()
+                r.render_to(scene, w, h, dst)?
+                if f == 1
+                    a, b := r.hidden()
+                    hid = a
+                    of = b
+                if f < 2
+                    continue
+                walls.push((time.mono_ns() - t).to_float() / 1000000.0)
+                if times := r.timings()
+                    gpus.push(times.gpu_ms else 0.0)
+                    cpus.push(times.cpu_ms)
+                    draws = times.draws
+                    tris = times.triangles
+            for at in 0..w * h * 4
+                sum = (sum * 31 + dst.offset(at).read().to_int()) % 1000000007
+            mem.free(dst)
+        sums.push(sum)
+        print("{name} hiding {pass == 1}: frame {middle(walls):.2} ms, cpu {middle(cpus):.2}, gpu {middle(gpus):.2}, {draws} draws, {tris} triangles, hidden {hid} of {of}")
+    print("{name}: same picture {sums[0] == sums[1]}")
+
+fn main() ! render.RenderError
+    args := env.args()
+    plots := if args.len() > 0 then args[0].to_int() else 14 else 14
+    mut r := render.open()
+    mut shapes := List[gfx3d.Mesh]()
+    shapes.push(gfx3d.box(8.0, 6.0, 0.2).hiding_all())
+    shapes.push(gfx3d.box(8.0, 7.0, 8.0).hiding(
+        gfx3d.v3(-3.8, -3.5, -3.8),
+        gfx3d.v3(3.8, 2.5, 3.8),
+    ))
+    shapes.push(gfx3d.box(1.0, 1.0, 1.0))
+    shapes.push(gfx3d.box(0.2, 3.0, 0.2))
+    shapes.push(gfx3d.box(16.0, 0.2, 16.0))
+    shapes.push(gfx3d.tube(
+        [gfx3d.v3(0.0, 0.0, 0.0), gfx3d.v3(0.0, 1.5, 0.0), gfx3d.v3(0.0, 3.0, 0.0)],
+        1.5,
+    ))
+    shapes.push(gfx3d.tube(
+        [gfx3d.v3(0.0, -4.0, 0.0), gfx3d.v3(0.0, 4.0, 0.0), gfx3d.v3(0.0, 9.0, 0.0)],
+        22.0,
+    ))
+    for shape in shapes
+        _ := r.add_mesh(shape)
+    mut mix := List[gfx3d.Instance]()
+    for k in 0..175
+        row := k / 7
+        col := k % 7
+        mut item := gfx3d.Instance(
+            mesh: r.add_mesh(shapes[0]),
+            at: gfx3d.v3(
+                (col - 3).to_float() * 7.0 + (row % 3).to_float(),
+                2.0,
+                0.0 - row.to_float() * 1.5 - col.to_float() * 0.05,
+            ),
+            color: 0x707070 + k * 0x000101,
+        )
+        if k >= 4 and k % 3 != 0
+            item.alpha = 1.0
+            item.color = 0x507050
+        mix.push(item)
+    light := gfx3d.Light(
+        dir: gfx3d.v3(-0.4, -1.0, -0.3),
+        ambient: 0.3,
+        diffuse: 0.7,
+        shadows: true,
+        shadow_reach: 120.0,
+    )
+    mut town := List[gfx3d.Instance]()
+    mut seed := 7
+    for j in 0..plots
+        for i in 0..plots
+            x := i.to_float() * 16.0
+            z := j.to_float() * 16.0
+            town.push(gfx3d.Instance(
+                mesh: 4,
+                at: gfx3d.v3(x, -0.1, z),
+                color: 0x557755,
+                casts: false,
+            ))
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            pick := seed / 65536 % 10
+            if pick < 7
+                town.push(gfx3d.Instance(
+                    mesh: 1,
+                    at: gfx3d.v3(x, 3.5, z),
+                    color: 0xb0a090,
+                    turn: (pick % 4).to_float() * 0.4,
+                ))
+            for p in 0..5
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                dx := (seed / 65536 % 140).to_float() / 10.0 - 7.0
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                dz := (seed / 65536 % 140).to_float() / 10.0 - 7.0
+                edge := if p % 2 == 0 then gfx3d.v3(
+                    x + dx,
+                    0.0,
+                    z + 7.0,
+                ) else gfx3d.v3(x + 7.0, 0.0, z + dz)
+                kind := [2, 3, 5, 2, 5][p]
+                town.push(gfx3d.Instance(
+                    mesh: kind,
+                    at: gfx3d.v3(
+                        edge.x,
+                        if kind == 2 then 0.5 elif kind == 3 then 1.5 else 1.0,
+                        edge.z,
+                    ),
+                    color: 0x886644,
+                ))
+    print("{r.backend()}, {town.len()} items in the village")
+    far := plots.to_float() * 16.0
+    views := [
+        ("village along a street", gfx3d.v3(8.0, 1.7, 8.0), gfx3d.v3(8.0, 1.7, far)),
+        ("village across the plots", gfx3d.v3(8.0, 1.7, 8.0), gfx3d.v3(far, 1.7, far)),
+        ("village from a roof", gfx3d.v3(far / 2.0, 9.0, far / 2.0), gfx3d.v3(far, 2.0, far * 0.75)),
+        ("village from 40 m up", gfx3d.v3(8.0, 40.0, 8.0), gfx3d.v3(120.0, 0.0, 120.0)),
+    ]
+    for v in views
+        mut scene := gfx3d.scene(gfx3d.camera(v.1, v.2, 60.0, 16.0 / 9.0), town, 0x88aacc)
+        scene.light = light
+        for n in 0..scene.items.len()
+            scene.items[n].color = 0x101010 + n * 7919 % 0xe0e0e0
+        run(mut r, scene, v.0)?
+    if plots <= 14
+        for v in [
+            ("mix at eye height", gfx3d.v3(0.0, 3.0, 16.0), gfx3d.v3(0.0, 2.0, 0.0)),
+            ("mix from 40 m up", gfx3d.v3(0.0, 40.0, 16.0), gfx3d.v3(0.0, 0.0, -18.0)),
+        ]
+            mut scene := gfx3d.scene(gfx3d.camera(v.1, v.2, 60.0, 16.0 / 9.0), mix, 0x203040)
+            scene.light = light
+            run(mut r, scene, v.0)?

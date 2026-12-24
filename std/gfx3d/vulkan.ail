@@ -501,6 +501,8 @@ pub struct Vulkan
     ## Where the last frame's items were: kept for its storage, which the next
     ## frame fills again.
     places gfx3d.Places
+    ## What leaves out the items hidden behind solid boxes (std.gfx3d.78).
+    pub hider gfx3d.Hider
     ## Whether each off-screen frame prints where its time went, for finding
     ## what is slow on a machine: set by `AIL_3D_CLOCKS=1`.
     clocks bool
@@ -1475,6 +1477,7 @@ pub fn open() Vulkan ! VulkanError
         instances: none,
         instance_bytes: 0,
         places: gfx3d.Places(),
+        hider: gfx3d.hider(on: (env.get("AIL_3D_HIDE") else "") != "0"),
         clocks: (env.get("AIL_3D_CLOCKS") else "") == "1",
         flakes: none,
         groups: [],
@@ -1994,13 +1997,15 @@ fn Vulkan.squares_of(
 
 ## Writes the instance records of a frame and says what to draw: for the shadow
 ## map every opaque item, for the picture those the camera can see.
-fn Vulkan.plan(mut self, scene gfx3d.Scene) gfx3d.Plan ! VulkanError
+fn Vulkan.plan(mut self, scene gfx3d.Scene, meshes List[gfx3d.Mesh]) gfx3d.Plan ! VulkanError
     order := self.drawable(scene, scene.draw_order())
     mut seen := List[int]()
     sight := scene.camera.sight()
     for n in order
         if self.places.seen(n, sight)
             seen.push(n)
+    # Shadows are planned from `order`: a hidden item still casts one.
+    self.hider.hide(scene, mut seen, self.places, meshes)
     casters := scene.casters(
         order,
         [(mesh.low, mesh.high) for mesh in self.loaded],
@@ -3027,7 +3032,7 @@ pub fn Vulkan.draw(
     squares := self.squares_of(meshes, scene, lm, self.places)
     c2 := time.mono_ns()
     self.lamps_now = scene.lamps_in_order()
-    plan := self.plan(scene)?
+    plan := self.plan(scene, meshes)?
     c3 := time.mono_ns()
     self.choose_lit(scene)?
     if needs_frame(scene, plan) or scene.shafts()
@@ -4408,7 +4413,7 @@ pub fn Vulkan.present(
     lm := self.light_of(meshes, scene, self.places)
     squares := self.squares_of(meshes, scene, lm, self.places)
     self.lamps_now = scene.lamps_in_order()
-    plan := self.plan(scene)?
+    plan := self.plan(scene, meshes)?
     self.choose_lit(scene)?
     if needs_frame(scene, plan) or scene.shafts()
         self.set_lamps(scene, squares, lm)?
