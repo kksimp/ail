@@ -52,13 +52,11 @@ fn he_extend(data int, size int, cap int) int
         tail_extended(data, load64(data - 8).shr(16), n, fresh)
     # The mark bit stays: a lazy sweep may not have reached this block yet (ADR 1540).
     mut h := load64(data - 8)
-    if load64(global(MULTI)) == 0
-        store64(data - 8, kind + n * 65536 + h.bit_and(256))
-        return 1
-    # With threads a mark may run beside this one (it may have begun inside `he_pages`), and
-    # a marker sets the bit with a swap of its own (`gc_mark_in`): a plain store here could
-    # take the mark off a block already scanned. No sweep meets this write: `he_pages` refused
-    # a block in a page still owed, and pages come to be owed only in a stop.
+    # A mark may run on other threads beside this one (pool workers, or the helpers of a program
+    # with no tasks, ADR 1761; it may have begun inside `he_pages`), and a marker sets the bit
+    # with a swap of its own (`gc_inc_mark_cas`): a plain store here could take the mark off a
+    # block already scanned. No sweep on another thread meets this write: `he_pages` refused a
+    # block in a page still owed, and pages come to be owed only in a stop.
     gsc_held(first)
     while true
         gsc_marked(data - 8, h)

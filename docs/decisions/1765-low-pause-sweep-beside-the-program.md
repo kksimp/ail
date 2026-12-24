@@ -119,7 +119,7 @@ under `snapshot-poison`. Each fault below was planted in turn (cloud, x86-64,
 | The allocator's sweep may enter the range in hand | 8 of 8 |
 | `gc_bg_take` joins without waiting for "swept" | 3 of 3 (hangs or dies) |
 | `he_extend` stores the header plainly | 8 of 8 |
-| `he_pages` does not refuse a block in an owed page | 5 of 8 |
+| `he_pages` does not refuse a block in an owed page | 7 of 14 |
 
 ## Measurements
 
