@@ -1142,7 +1142,7 @@ fn make_pipeline(
     if clear
         # Front faces only: cull back 2; front is counter-clockwise (0).
         u32_at(raster, 32, 2)
-    if kind == Kind.CutDepth
+    if kind == Kind.CutDepth or kind == Kind.CutColor
         # depthBiasEnable and depthBiasConstantFactor: a few of the smallest
         # steps the depth can hold, away from the eye.
         u32_at(raster, 40, 1)
@@ -1154,9 +1154,9 @@ fn make_pipeline(
     u32_at(samples, 40, if covered then 1 else 0)
     depth := info(25, 104)
     u32_at(depth, 20, 1)
-    u32_at(depth, 24, if clear or veil then 0 else 1)
+    u32_at(depth, 24, if clear or veil or kind == Kind.CutColor then 0 else 1)
     # VK_COMPARE_OP_LESS is 1.
-    u32_at(depth, 28, 1)
+    u32_at(depth, 28, if kind == Kind.CutColor then 2 else 1)
     blend_attachment := rec(32)
     if clear
         # Color is weighted by the blend constant's alpha (12) and one minus it
@@ -3379,18 +3379,34 @@ fn Vulkan.record(
         vkCmdPushConstants(cb, layout, 0x11, 0, 128, push)
         # Whether the cut-outs' depth goes first, and whether it has.
         deep := self.cut_ahead(scene, plan, lamps)
-        mut deepened := false
+        # The cut-outs whose depth goes first: the first unbroken row of them,
+        # `near` up to `far`. Their colors are drawn last to first, one item
+        # a draw: with no depth written the last drawn of two at one depth
+        # shows, and a single pass shows the first.
+        mut near := plan.main.len()
+        mut far := plan.main.len()
+        if deep
+            for k, run in plan.main.enumerate()
+                plain := run.item >= 0 and cut_plain(scene.items[run.item], run)
+                if plain and near == plan.main.len()
+                    near = k
+                if not plain and near < plan.main.len()
+                    far = k
+                    break
         # The sky's item is not in the scene: made once, not for every run.
         sky_item := self.sky else gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0)
-        for k, run in plan.main.enumerate()
+        for step in 0..plan.main.len()
+            rowed := step >= near and step < far
+            # MEASURING ONLY: first to last and one draw a run, so ties show the last drawn.
+            k := step
+            run := plan.main[k]
             item := if run.item < 0 then sky_item else scene.items[run.item]
-            if deep and not deepened and cut_plain(item, run)
+            if step == near and near < far
                 # The depth of every cut-out from here on, with a shader that
                 # only reads the picture's alpha: their colors are then worked
                 # out for the pixels in sight alone.
-                deepened = true
                 vkCmdBindPipeline(cb, 0, self.cut_depth)
-                for ahead in plan.main.slice(k, plan.main.len())
+                for ahead in plan.main.slice(near, far)
                     if ahead.item < 0
                         continue
                     other := scene.items[ahead.item]
@@ -3523,7 +3539,7 @@ fn Vulkan.record(
                     chosen = self.painted[at][which]
                     if now >= 0
                         chosen = self.lit_sets[now].pipes[5 + 4 * at + which]
-            if deepened and cut_plain(item, run)
+            if rowed
                 chosen = self.cut_color
             if item.veil != none and self.veil_pipes.len() == 2
                 chosen = self.veil_pipes[(if run.bends then 1 else 0)]
