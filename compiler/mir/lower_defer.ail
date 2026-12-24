@@ -25,8 +25,17 @@ fn Lower.defer_note(mut self, st ast.Stmt)
 
 ## The block ends: its deferred statements run unless the block already left.
 fn Lower.defer_exit(mut self)
+    passes := facts.passes_error
+    facts.passes_error = false
     if not done()
-        self.defer_run_from(facts.defers.len() - 1)
+        last := facts.defers.len() - 1
+        if passes and facts.defers[last].len() > 0
+            # The block ended with a call that can fail: its failure outlives the deferred statements.
+            b := call("rt.err_box", [], Ty.Int)
+            self.defer_run_from(last)
+            call("rt.err_restore", [b], Ty.Unit)
+        else
+            self.defer_run_from(last)
     facts.defers.pop()
     facts.defer_loops.pop()
     uniq.depths.pop()
