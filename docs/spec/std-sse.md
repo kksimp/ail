@@ -50,7 +50,8 @@ fn main()
 which is returned unanswered as `struct Request { method, path, headers,
 last_event_id }`: `path` has the query, `headers` has names in lower case,
 `last_event_id` is the `Last-Event-ID` header or `""`. Bytes that are not an
-HTTP/1.x request line are answered `400` and fail with kind `Protocol`; the
+HTTP/1.x request line are answered `400` and fail with kind `Protocol`; a request
+not all there after 10 seconds fails with kind `TimedOut`; the
 server still listens, so call `accept` again. A server is plain `http`: there
 is no TLS server (`std.net.13`). `sse` does not route: a program looks at
 `path` itself, or runs one `Server` for each address.
@@ -172,9 +173,9 @@ fn main()
 sends `GET` with `Accept: text/event-stream`, `Cache-Control: no-cache` and
 `Accept-Encoding: identity`. It succeeds only when the answer is `200` with a
 `Content-Type` that starts with `text/event-stream`; any other status or type
-fails with kind `Status`, a URL of another form or a port outside 1 to 65535 with
-`BadUrl`. The body is read as it comes, plain (until the connection closes) or
-`Transfer-Encoding: chunked`. `c.headers` is the response's headers, names in lower
+fails with kind `Status`, a URL of another form, one with a space or control
+character, or a port outside 1 to 65535 with `BadUrl`. The body is read as it comes, plain (until the connection closes) or
+`Transfer-Encoding: chunked` (a chunk over 16 MiB fails with kind `Protocol`). `c.headers` is the response's headers, names in lower
 case. `c.set_retries(n int)` is how many times in a row `next` reconnects (default
 5; 0 turns it off), `c.set_retry(ms int)` the wait before a reconnect until the
 server sends `retry:` (default 3000), `c.set_timeout(ms int)` how long a read may

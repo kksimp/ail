@@ -339,10 +339,16 @@ fn Scan.nstr(mut self) str
     self.skip_sp()
     self.string().text()
 
-fn Scan.skip_value(mut self)
+## The deepest a value of a reply may nest: past it the reply is not one, and reading on would
+## run out of stack.
+MAX_NESTING := 100
+
+fn Scan.skip_value(mut self, depth int = 0)
     self.skip_sp()
     c := self.peek()
     if c < 0
+        self.bad = true
+    elif c == 40 and depth >= MAX_NESTING
         self.bad = true
     elif c == 40
         self.at += 1
@@ -355,7 +361,7 @@ fn Scan.skip_value(mut self)
             if d == 41
                 self.at += 1
                 break
-            self.skip_value()
+            self.skip_value(depth: depth + 1)
             if self.bad
                 break
     elif c == 34 or c == 123

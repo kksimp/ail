@@ -1,0 +1,40 @@
+use std.net
+use std.net.http
+
+# std.net.9: a trap in a handler answers 500 and the server goes on serving.
+fn handler(req net.Request) net.Response
+    if req.path == "/trap"
+        xs := [1, 2]
+        print(xs[req.path.len()])
+    http.text(200, "ok {req.path}")
+
+fn client(srv net.Server, base str) !
+    for i in 0..10
+        r := net.get("{base}/trap")?
+        if i == 0
+            print("trap: {r.status} {r.body}")
+    for i in 0..3
+        print(net.get("{base}/fine{i}")?.body)
+    srv.close()
+
+fn main() !
+    srv := net.serve("127.0.0.1:0")?
+    c := spawn client(srv, "http://{srv.addr()}")
+    http.run(srv, handler) else err
+        print("run: a handler trapped")
+    c.wait()?
+
+    # A router replaces its trapped workers too.
+    mut r := http.router()
+    r.get("/:n", route)
+    s2 := net.serve("127.0.0.1:0")?
+    c2 := spawn client(s2, "http://{s2.addr()}")
+    r.run(s2) else err
+        print("router: a handler trapped")
+    c2.wait()?
+
+fn route(req http.Req) net.Response
+    if req.path == "/trap"
+        xs := [1, 2]
+        print(xs[req.path.len()])
+    http.text(200, "ok {req.path}")

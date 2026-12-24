@@ -62,6 +62,10 @@ TLS_ROOTS := 42
 
 TC_ERR := -1000000
 TC_REC_MAX := 16640
+# The longest server name a ClientHello takes (RFC 1035: 253, and a final dot or brackets).
+TC_HOST_MAX := 255
+# The most change_cipher_spec records skipped while waiting for a handshake message.
+TC_CCS_MAX := 32
 TC_HS_MAX := 140000
 TC_TR_MAX := 262144
 
@@ -207,7 +211,7 @@ fn tc_raw_read(o int, p int, n int) int
             continue
         if r != -11 and r != -35
             return r
-        w := net_wait_again(fd, 1, load64(o + NET_TIMEOUT))
+        w := net_wait_again(fd, 1, tc_read_wait(o))
         if load64(o + NET_FD) != fd
             return -9
         if w == 0
@@ -215,6 +219,18 @@ fn tc_raw_read(o int, p int, n int) int
         if w < 0
             return w
     0
+
+## How long `tc_raw_read` may wait: the connection's timeout, cut to what is left of a server
+## step's deadline (`TSS_DEADLINE`), so a client can't hold the reader with a byte at a time.
+fn tc_read_wait(o int) int
+    t := load64(o + NET_TIMEOUT)
+    st := load64(o + NET_TLS)
+    if st == 0 or load64(st + TS_ROLE) != 1 or load64(st + TSS_DEADLINE) == 0
+        return t
+    left := load64(st + TSS_DEADLINE) - time_mono_ms()
+    if left < 1
+        return 1
+    if left < t then left else t
 
 fn tc_raw_write(o int, p int, n int) int
     fd := load64(o + NET_FD)
@@ -504,6 +520,7 @@ fn tc_record(st int, ty int, p int, k int, out int) int
 fn tc_msg(o int, ccs bool) int
     st := load64(o + NET_TLS)
     mut hs := load64(st + TS_HS)
+    mut skipped := 0
     while true
         n := load64(st + TS_HSN)
         if n >= 4
@@ -529,7 +546,9 @@ fn tc_msg(o int, ccs bool) int
                 return tc_err(st, 0, "{tc_peer(st)} sent too much handshake data")
             copy_bytes(hs + n, pp, pl)
             store64(st + TS_HSN, n + pl)
-        elif ty == 20 and ccs and pl == 1 and load8(pp) == 1
+        elif ty == 20 and ccs and pl == 1 and load8(pp) == 1 and skipped < TC_CCS_MAX
+            # A client sends one; a stream of them must not keep the handshake going.
+            skipped += 1
             continue
         elif ty == 21
             return tc_alert(st, pp, pl)
@@ -1063,6 +1082,13 @@ fn tc_connect_full(o int, host str, alpn int, copt int) int
     store_wb_put(o + NET_TLS, st)
     store64(st + TS_ALPNO, alpn)
     store64(st + TS_COPT, copt)
+    # The ClientHello's buffer is sized for a DNS name; `start_tls` takes any string (std.tls.3).
+    if load64(str_addr(host)) > TC_HOST_MAX
+        return tc_err(
+            st,
+            0,
+            "the server name is longer than {TC_HOST_MAX} bytes, so it is not a host name (illegal_parameter)",
+        )
     store64(st + TS_REC, alloc_raw(TC_REC_MAX + 32, KIND_BYTES))
     store64(st + TS_PBUF, alloc_raw(TC_REC_MAX + 32, KIND_BYTES))
     store64(st + TS_HS, tc_hs_new(TC_HS_MAX))
@@ -1071,7 +1097,9 @@ fn tc_connect_full(o int, host str, alpn int, copt int) int
     for i in 0..4096
         store64(anchor + 8 * i, 0)
     store64(st + TS_ANCHOR, anchor)
-    ckey := "{host}|{str_at(load64(o + NET_PEER))}|{tco_alpn_key(alpn)}"
+    # std.net.113: options are part of the key even when they name no ALPN (`alpn` is then 0), or a
+    # session made with `verify = false` or other roots would be resumed by a checking connection.
+    ckey := "{host}|{str_at(load64(o + NET_PEER))}|{tco_alpn_key(if copt != 0 then copt else alpn)}"
     store64(st + TS_KEY, str_addr(ckey))
     mut psk := 0
     # Kind 4, scanned: the entry holds pointers to the ticket and the key, which a bytes block would
@@ -1113,9 +1141,8 @@ fn tc_connect_full(o int, host str, alpn int, copt int) int
     if e != 0
         return e
     peer := alloc_raw(72, KIND_BYTES)
-    ck := alloc_raw(48, KIND_BYTES)
-    for i in 0..6
-        store64(ck + 8 * i, 0)
+    # A scanned block: only it holds a HelloRetryRequest's cookie until the second ClientHello is written.
+    ck := obj_new(48, 4)
     # ck + 32: 1 once a ticket was offered, 2 when the server chose it; ck + 40: its hash length.
     if psk != 0
         store64(ck + 32, 1)
