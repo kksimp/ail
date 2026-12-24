@@ -49,8 +49,13 @@ fn he_extend(data int, size int, cap int) int
                 return 0
     if kind != KIND_ATOMIC
         tail_extended(data, load64(data - 8).shr(16), n, fresh)
-    # The mark bit stays: a lazy sweep may not have reached this block yet (ADR 1540).
-    store64(data - 8, kind + n * 65536 + load64(data - 8).bit_and(256))
+    # The mark bit stays: a lazy sweep may not have reached this block yet (ADR 1540). A worker
+    # may be clearing it now, outside the lock (gc_bg.ail, ADR 1765): swap, never a plain store.
+    mut h := atomic_load(data - 8)
+    mut seen := atomic_cas(data - 8, h, kind + n * 65536 + h.bit_and(256))
+    while seen != h
+        h = seen
+        seen = atomic_cas(data - 8, h, kind + n * 65536 + h.bit_and(256))
     1
 
 ## Take pages `first + np` to `first + np2` for the block starting at page

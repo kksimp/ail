@@ -26,7 +26,7 @@
 ## first, so a run must fail: the check's own test.
 
 # Words of the heap state block (ADR 1541; heap.ail lists 281-296).
-## 1 with `AIL_GC_VERIFY=snapshot`, 2 with `snapshot-drop`.
+## 1 with `AIL_GC_VERIFY=snapshot`, 2 with `snapshot-drop`, 3 with `snapshot-poison`.
 H_SNAPCHECK := 294
 ## The saved marks: one bit per 16 bytes of the heap, mapped at the first check
 ## and mapped again larger when the heap has grown past it.
@@ -40,6 +40,9 @@ fn gsc_setup(v str) bool
         return true
     if v == "snapshot-drop"
         hset(H_SNAPCHECK, 2)
+        return true
+    if v == "snapshot-poison"
+        hset(H_SNAPCHECK, 3)
         return true
     false
 
@@ -311,5 +314,58 @@ fn gsc_edges()
             if load64(pb).bit_and(256) != 0
                 gsc_object(pb)
             pi += t.shr(8)
+        else
+            pi += 1
+
+## The word `AIL_GC_VERIFY=snapshot-poison` writes over what a sweep frees: odd and no address, so a
+## program that still reads a freed block computes nonsense or faults at once instead of seeing the old
+## value until the block is reused.
+GSC_POISON := 7740398493674204011
+
+fn gsc_fill(from int, to int)
+    mut a := from
+    while a < to
+        store64(a, GSC_POISON)
+        a += 8
+
+## `snapshot-poison`: before pages `from` to `to` are swept (`gc_sweep_range`), fill every block the sweep
+## is about to free, past the two words the free lists use, and every page it gives back unread. Walks the
+## pages as the sweep does.
+fn gsc_poison(from int, to int)
+    base := hs(H_BASE)
+    pt := hs(H_PAGES)
+    pm := hs(H_PMARK)
+    mut pi := from
+    while pi < to
+        t := load64(pt + 8 * pi)
+        tag := t.bit_and(255)
+        pb := base + pi * PAGE
+        idx := t.shr(8).bit_and(255)
+        csz := t.shr(16).bit_and(65535)
+        if tag == 1 or tag == 6
+            if load8(pm + pi) == 0
+                gsc_fill(pb, pb + PAGE)
+            else
+                for k in 0..PAGE / csz
+                    bs := pb + k * csz
+                    kept := if tag == 6 then load8(hs(H_LMAP) + pi * LMAP_STRIDE + k) != 0 else load64(bs).bit_and(256) != 0
+                    if not kept or bs >= hs(W_BUMP + idx) and bs < hs(W_BEND + idx)
+                        gsc_fill(bs + 16, bs + csz)
+            pi += 1
+        elif tag == 2
+            np := t.shr(8)
+            if load64(pb).bit_and(256) == 0
+                gsc_fill(pb + 16, pb + np * PAGE)
+            pi += np
+        elif tag == 4
+            np := t.shr(32).bit_and(255)
+            if load8(pm + pi) == 0
+                gsc_fill(pb, pb + np * PAGE)
+            else
+                for k in 0..np * PAGE / csz
+                    bs := pb + k * csz
+                    if load64(bs).bit_and(256) == 0 or bs >= hs(W_BUMP + idx) and bs < hs(W_BEND + idx)
+                        gsc_fill(bs + 16, bs + csz)
+            pi += np
         else
             pi += 1

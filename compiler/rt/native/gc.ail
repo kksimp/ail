@@ -452,6 +452,8 @@ fn gc_sweep_from(k int, top_i int) int
 ## large block or a span (tag 3 or 5): those pages are skipped, and the range
 ## that holds the block's first page sweeps it whole, past its own end.
 fn gc_sweep_range(r int, from int, to int)
+    if hs(H_SNAPCHECK) == 3
+        gsc_poison(from, to)
     base := hs(H_BASE)
     pt := hs(H_PAGES)
     pm := hs(H_PMARK)
@@ -502,9 +504,14 @@ fn gc_sweep_range(r int, from int, to int)
             pi += 1
         elif tag == 2
             np := t.shr(8)
-            h := load64(pb)
+            mut h := load64(pb)
             if h.bit_and(256) != 0
-                store64(pb, h.bit_xor(256))
+                # `he_extend` may write this header's size now, when a worker sweeps
+                # beside the program (gc_bg.ail): swap, never a plain store.
+                mut seen := atomic_cas(pb, h, h.bit_xor(256))
+                while seen != h
+                    h = seen
+                    seen = atomic_cas(pb, h, h.bit_xor(256))
                 live += np * PAGE
                 k := h.bit_and(255)
                 if k == KIND_STR or k == KIND_BYTES or k == KIND_ATOMIC
