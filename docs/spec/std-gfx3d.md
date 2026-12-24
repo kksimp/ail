@@ -120,7 +120,9 @@ mesh. Repeated points are skipped; fewer than two give an empty mesh.
 opaque hides from the light gets `ambient + glow` alone. The renderers draw a
 shadow map of `SHADOW_SIZE` (2048) texels a side that
 `scene.light_matrix(meshes)` fits to every drawn item, so shadows are sharpest
-in a small scene, and average 9 texels for soft edges. See-through instances
+in a small scene, and take the share of the 2 by 2 texels around the
+point that see the light, each of the 9 texels those may touch counted by how
+much of it lies within them, so an edge is soft and moves smoothly. See-through instances
 receive shadows and cast none. A lit surface does not shade itself, however
 strong the light: the depth it is compared at is brought nearer the light by
 more the more the light grazes it, and never by less than for a surface that

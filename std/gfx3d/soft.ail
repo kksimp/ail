@@ -149,12 +149,18 @@ fn visible(map List[float], slots List[float], s gfx3d.Vec3, lambert float) floa
     # Past the far end of the casters counts as at it.
     near := (s.z * slots[o + 8] + slots[o + 9]).min(1.0) -
         (0.0015 + 0.006 * (1.0 - lambert).max(0.0)) * slots[o + 10]
-    mut seen := 0
+    # The 2 by 2 texels around the place, each texel by its share of them: an
+    # edge that moves by part of a texel changes the share by as much.
+    fx := (s.x * slots[o] + slots[o + 2] - x.to_float()).max(0.0).min(1.0)
+    fy := (s.y * slots[o + 1] + slots[o + 3] - y.to_float()).max(0.0).min(1.0)
+    across := [1.0 - fx, 1.0, fx]
+    down := [1.0 - fy, 1.0, fy]
+    mut seen := 0.0
     for j in -1..2
         for i in -1..2
             if near <= map[(y + j).max(top).min(bottom) * n + (x + i).max(left).min(right)]
-                seen += 1
-    seen.to_float() / 9.0
+                seen += across[i + 1] * down[j + 1]
+    seen * 0.25
 
 ## Whether the sun reaches the place `s` of the shadow map's space: `visible`
 ## with one texel, for the air (std.gfx3d.62).
