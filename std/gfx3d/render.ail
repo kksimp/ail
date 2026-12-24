@@ -14,6 +14,8 @@ use std.image
 use std.mem
 use std.time
 
+extern c "ail:rt" fn gpu_vec_addr(b bytes) int
+
 pub error struct RenderError "{self.why}"
     pub why str
 
@@ -891,31 +893,22 @@ fn Renderer.share(
 ## `scene` as a `w` by `h` picture.
 pub fn Renderer.render(mut self, scene gfx3d.Scene, w int, h int) image.Image ! RenderError
     requires w > 0 and h > 0
-    mut out := List[u8]()
-    if self.backend() != "software"
-        unsafe
-            block := mem.alloc(w * h * 4, 0.to_u8())
-            self.render_to(scene, w, h, block) else err
-                mem.free(block)
-                return err
-            # Eight bytes at a time: a byte at a time is 100 ms for a full
-            # HD picture.
-            size := w * h * 4
-            out.reserve(size)
-            words := mem.cast(block, 0)
-            for i in 0..size / 8
-                out.push_i64_le(words.offset(i).read())
-            for i in size / 8 * 8..size
-                out.push(block.offset(i).read())
-            mem.free(block)
-    else
-        out = if self.changes(scene) then self.rasterize(
-            self.live(scene),
-            w,
-            h,
-        ) else self.rasterize(scene, w, h)
-    image.image(w, h, bytes.from_list(out)) else err
+    px := if self.backend()
+        != "software" then self.read_back(scene, w, h)? elif self.changes(scene) then bytes.from_list(
+            self.rasterize(self.live(scene), w, h),
+        ) else bytes.from_list(self.rasterize(scene, w, h))
+    image.image(w, h, px) else err
         return RenderError(why: err.why)
+
+## The GPU's picture of `scene`, copied once, straight into new bytes: a block
+## of its own, a list and the bytes were three passes over a full HD picture's
+## 8 MB and a mapping made and given back for each frame. Each picture has
+## bytes of its own, so one the program still holds never changes.
+fn Renderer.read_back(mut self, scene gfx3d.Scene, w int, h int) bytes ! RenderError
+    held := bytes.zeros(w * h * 4)
+    unsafe
+        self.render_to(scene, w, h, mem.null().offset(gpu_vec_addr(held)))?
+    held
 
 ## The number in `scene.items` of the nearest instance under the pixel `x`,
 ## `y` of a `w` by `h` view, or `none` (std.gfx3d.6).
