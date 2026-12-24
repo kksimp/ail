@@ -39,15 +39,33 @@ fn mw_init(w int, opts int)
 fn mw_wanted(opts int) bool
     opts != 0 and load64(opts + PO_MEM) != 0
 
-## A new job object that holds process `proc` (a handle to a process that has not run
-## yet, so everything it starts is in the job too), or 0 when the system refuses one.
-fn mw_job_new(proc int) int
+## Set the limits of `job`: a process may always leave it (`start_detached`, std.proc.17); with `ends`
+## the system ends what is in it when its last handle closes, as it does when this program ends. Without
+## `tree` what the child starts is not in the job, so only the child ends, as on Linux.
+fn mw_job_limits(job int, ends bool, tree bool)
+    # JOBOBJECT_EXTENDED_LIMIT_INFORMATION: 144 bytes, `LimitFlags` at 16. BREAKAWAY_OK is 2048,
+    # SILENT_BREAKAWAY_OK 4096, KILL_ON_JOB_CLOSE 8192.
+    mut flags := 2048
+    if ends
+        flags += 8192
+    if not tree
+        flags += 4096
+    buf := alloc_z(144, KIND_BYTES, 1)
+    store64(buf + 16, flags)
+    import_call("SetInformationJobObject", job, 9, buf, 144, 0)
+
+## A new job object that holds process `proc` (a handle to a process that has not run yet), or 0 when the
+## system refuses one. Every child is in one: Windows ends no child with its parent (std.proc.7). `tree`
+## has what the child starts in the job too: for a `.cmd` or `.bat` file, which `cmd.exe` runs, so the
+## program that does the work lies below the process started, and for a memory limit (std.proc.22).
+fn mw_job_new(proc int, tree bool) int
     job := import_call("CreateJobObjectW", 0, 0, 0, 0)
     if job == 0
         return 0
     if import_call("AssignProcessToJobObject", job, proc, 0, 0) == 0
         win_close_h(job)
         return 0
+    mw_job_limits(job, true, tree)
     job
 
 ## Have the watch at `w` measure and end `job` (Windows).
@@ -60,10 +78,11 @@ fn mw_job_end(w int)
     if target() == 3 and load64(w + 24) != 0
         import_call("TerminateJobObject", load64(w + 24), 137, 0, 0)
 
-## Let go of the watch's job (Windows). What still runs in it goes on, unwatched.
+## Let go of the job of a child that was waited for (Windows). What it left running goes on.
 fn mw_job_close(w int)
     job := load64(w + 24)
     if job != 0
+        mw_job_limits(job, false, true)
         win_close_h(job)
         store64(w + 24, 0)
 

@@ -1760,7 +1760,10 @@ copied, and `wait` and `kill` take it with `move` (`own.move.2`), so a child
 is waited or killed once. `kill(move c Child) int` ends the child at once
 (with `SIGKILL`; `TerminateProcess` on Windows), waits for it and returns its
 status (137 on Unix). A child that is neither waited nor killed when the
-program ends is killed then, so no program leaves a process running. *(ADR 0425)*
+program ends is killed then, so no program leaves a process running. Ending a child
+ends the process started, not what that process started in turn; for a `.cmd` or
+`.bat` file on Windows, which `cmd.exe` runs, it ends what the file started too.
+`start_detached` (`std.proc.17`) is not a child. *(ADR 0425)*
 
 **std.proc.8** — `run_bytes(cmd str, args List[str], input bytes?, timeout_ms
 int?) RawOutput ! ProcError` is `run` with `bytes` in and out: `input` is
