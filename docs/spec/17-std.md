@@ -6626,8 +6626,8 @@ server wrote to its standard error joined with ` | `, when there are any.
 *(ADR 1091)*
 
 **std.mcp.8** — `c.close()` takes the client with `move` and closes the server's
-standard input; a server that does not end then is killed when the program
-ends (`std.proc.7`), not before. *(ADR 1091)*
+standard input, waits up to 2 seconds for the server to end, and then kills it
+(`std.proc.7`), so no server is left after `close`. *(ADR 1091)*
 
 ```ail norun rules=std.mcp.1,std.mcp.2,std.mcp.3,std.mcp.4,std.mcp.5,std.mcp.6,std.mcp.7,std.mcp.8
 use std.mcp

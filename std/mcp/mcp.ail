@@ -13,6 +13,9 @@ MCP_PROTOCOL := "2025-03-26"
 ## that always names a next page must not keep the client busy for ever.
 MAX_TOOL_PAGES := 1000
 
+## How long `close` waits for the server to leave by itself (std.mcp.8).
+CLOSE_WAIT_MS := 2000
+
 ## What failed (std.mcp.7, ADR 1068): the server did not start, it answered
 ## with a JSON-RPC error, a tool reported an error, or no reply came in time.
 pub enum McpKind
@@ -35,7 +38,8 @@ pub struct Tool
 
 ## A connected server (std.mcp.1). Unique: it owns the server process.
 pub unique struct Client
-    child proc.Child
+    # The one process, in a list so that `close` can take it out.
+    child List[proc.Child]
     seq int
     wait_ms int
 
@@ -49,7 +53,9 @@ fn fail(kind McpKind, message str) McpError
 pub fn connect(cmd str, args List[str]) Client ! McpError
     mut ch := proc.start(cmd, args) else e
         return fail(McpKind.Start, "{e}")
-    mut c := Client(child: move ch, seq: 1, wait_ms: 30000)
+    mut held := List[proc.Child]()
+    held.push(move ch)
+    mut c := Client(child: move held, seq: 1, wait_ms: 30000)
     info := Json.Obj([jm("name", Json.Str("ail")), jm("version", Json.Str("0.1"))])
     params := Json.Obj([
         jm("protocolVersion", Json.Str(MCP_PROTOCOL)),
@@ -58,7 +64,7 @@ pub fn connect(cmd str, args List[str]) Client ! McpError
     ])
     _ := c.request("initialize", params)?
     done := notification("notifications/initialized").to_text()
-    c.child.stdin.send("{done}\n")
+    c.child[0].stdin.send("{done}\n")
     c
 
 fn notification(method str) Json
@@ -89,11 +95,11 @@ fn Client.request(mut self, method str, params Json) Json ! McpError
         jm("method", Json.Str(method)),
         jm("params", params),
     ])
-    self.child.stdin.send("{msg.to_text()}\n")
+    self.child[0].stdin.send("{msg.to_text()}\n")
     start := time.mono_ns()
     while true
         left := self.wait_ms - time.since_ms(start)
-        line := self.child.out.recv_for(if left > 0 then left else 0) else
+        line := self.child[0].out.recv_for(if left > 0 then left else 0) else
             note := self.stderr_note()
             return fail(
                 McpKind.Timeout,
@@ -117,7 +123,7 @@ fn Client.request(mut self, method str, params Json) Json ! McpError
 fn Client.stderr_note(mut self) str
     mut lines := List[str]()
     while lines.len() < 10
-        line := self.child.err.recv_for(200) else break
+        line := self.child[0].err.recv_for(200) else break
         lines.push(line)
     if lines.len() == 0
         return ""
@@ -169,6 +175,18 @@ pub fn text(result Json) str
             parts.push(b.text("text", ""))
     parts.join("\n")
 
-## Ends the server (std.mcp.8).
+## Ends the server (std.mcp.8): its input ends, and one that is still there after
+## `CLOSE_WAIT_MS` is killed. Its streams close when it exits, so a server that
+## leaves by itself costs only the time it takes.
 pub fn Client.close(move self)
-    self.child.stdin.close()
+    mut client := self
+    ch := client.child.pop() else return
+    ch.stdin.close()
+    start := time.mono_ns()
+    for stream in [ch.out, ch.err]
+        while true
+            left := CLOSE_WAIT_MS - time.since_ms(start)
+            if left <= 0
+                break
+            _ := stream.recv_for(left) else break
+    _ := proc.kill(move ch)
