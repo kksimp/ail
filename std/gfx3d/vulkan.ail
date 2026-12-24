@@ -622,6 +622,8 @@ pub struct Vulkan
     other_hazes Beams? = none
     ## `Scene.lamps_in_order` of the frame being drawn (std.gfx3d.58).
     lamps_now List[gfx3d.PointLight] = []
+    ## `Scene.item_uses` of the frame being drawn.
+    uses_now int = 0
     ## Each shader's code, for the pipelines of `lit_sets`.
     codes List[List[int]] = []
     lit_sets List[LitSet] = []
@@ -2796,7 +2798,7 @@ fn Vulkan.build_lit(mut self, at int, most int) bool ! VulkanError
 ## effects it uses once they are all made, one a frame; until then those of
 ## the full set, which draw the same picture.
 fn Vulkan.choose_lit(mut self, scene gfx3d.Scene) ! VulkanError
-    mask := scene.lit_extras()
+    mask := scene.lit_extras(uses: self.uses_now)
     self.lit_now = -1
     if mask == 0
         return
@@ -3079,8 +3081,8 @@ fn Vulkan.record_map(
 
 ## Whether the frame needs the lamp pipelines: for its lamps, or to bend a
 ## mesh in a frame without shadows.
-fn needs_frame(scene gfx3d.Scene, plan gfx3d.Plan) bool
-    scene.needs_lamps() or (plan.joints.len() > 0 and not scene.light.shadows)
+fn needs_frame(scene gfx3d.Scene, plan gfx3d.Plan, uses int) bool
+    scene.needs_lamps(uses: uses) or (plan.joints.len() > 0 and not scene.light.shadows)
 
 ## Records the render pass that draws `scene` into the current target, with the
 ## window's overlay over it when `over`, after `record_map` when the scene has
@@ -3132,7 +3134,7 @@ fn Vulkan.record(
     mut blending := false
     mut draws := 0
     mut indices := 0
-    lamps := needs_frame(scene, plan)
+    lamps := needs_frame(scene, plan, self.uses_now)
     shade := if scene.light.shadows or lamps then self.shade else none
     mut solid := self.pipeline
     mut glass := self.clear_pipeline
@@ -3450,10 +3452,11 @@ pub fn Vulkan.draw(
     squares := self.squares_of(meshes, scene, lm, self.places, self.places.reach)
     c2 := time.mono_ns()
     self.lamps_now = scene.lamps_in_order()
+    self.uses_now = scene.item_uses()
     plan := self.plan(scene)?
     c3 := time.mono_ns()
     self.choose_lit(scene)?
-    if needs_frame(scene, plan) or scene.shafts()
+    if needs_frame(scene, plan, self.uses_now) or scene.shafts()
         self.set_lamps(scene, squares, lm)?
     if scene.light.shadows
         self.record_map(squares, plan, scene)?
@@ -5439,9 +5442,10 @@ pub fn Vulkan.present(
     lm := self.light_of(meshes, scene, self.places, self.places.reach)
     squares := self.squares_of(meshes, scene, lm, self.places, self.places.reach)
     self.lamps_now = scene.lamps_in_order()
+    self.uses_now = scene.item_uses()
     plan := self.plan(scene)?
     self.choose_lit(scene)?
-    if needs_frame(scene, plan) or scene.shafts()
+    if needs_frame(scene, plan, self.uses_now) or scene.shafts()
         self.set_lamps(scene, squares, lm)?
     if scene.light.shadows
         self.record_map(squares, plan, scene)?

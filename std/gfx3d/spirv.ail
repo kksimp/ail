@@ -3199,9 +3199,16 @@ pub fn occlusion_fragment_words(coarse bool = false) List[int]
     mut y := emit(mut m, 110, c.int_t, [cy])
     # The ring's turn goes by the texel written; at half size (std.gfx3d.71)
     # that stands for the pixel twice as far along. OpIMul is 132.
-    turn_x := x
-    turn_y := y
+    mut turn_x := x
+    mut turn_y := y
     if coarse
+        # Four turns a quarter apart, each once in 2 by 2 texels
+        # (`gfx3d.occlusion_turn_half`): OpBitwiseAnd 199, OpIAdd 128, OpISub 130.
+        low_x := emit(mut m, 199, c.int_t, [x, c.c1])
+        low_y := emit(mut m, 199, c.int_t, [y, c.c1])
+        which := emit(mut m, 128, c.int_t, [low_x, emit(mut m, 132, c.int_t, [low_y, c2])])
+        turn_x = c.c0
+        turn_y = emit(mut m, 199, c.int_t, [emit(mut m, 130, c.int_t, [c4, which]), c3])
         x = emit(mut m, 132, c.int_t, [x, c2])
         y = emit(mut m, 132, c.int_t, [y, c2])
         cx = emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [x]), half])
