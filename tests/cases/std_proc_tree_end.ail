@@ -6,27 +6,37 @@ use std.time
 
 BEAT := "use std.fs\nuse std.time\nfn main() !\n    file := env.args()[0]\n    mut n := 0\n    while n < 600\n        n += 1\n        fs.write_text(file, \"\{n}\")?\n        time.sleep_ms(100)\n"
 
-MIDDLE := "use std.proc\nuse std.fs\nuse std.time\nfn main() !\n    args := env.args()\n    mut c := proc.start(args[0], [\"run\", args[1], args[2]])?\n    while not fs.exists(args[2])\n        time.sleep_ms(100)\n    if args[3] == \"kill\"\n        print(proc.kill(move c) > 0)\n    else\n        print(c.pid > 0)\n"
+MIDDLE := "use std.proc\nuse std.fs\nuse std.time\nfn main() !\n    args := env.args()\n    mut c := proc.start(args[0], args[1..args.len() - 2])?\n    while not fs.exists(args[args.len() - 2])\n        time.sleep_ms(100)\n    if args[args.len() - 1] == \"kill\"\n        print(proc.kill(move c) > 0)\n    elif args[args.len() - 1] == \"exit\"\n        print(true)\n        io.exit(0)\n    elif args[args.len() - 1] == \"trap\"\n        print(true)\n        xs := [1]\n        print(xs[args.len()])\n    else\n        print(c.pid > 0)\n"
 
 fn beats(file str) bool ! fs.IoError
     first := fs.read_text(file)?
     time.sleep_ms(1500)
     fs.read_text(file)? != first
 
+## What `middle` starts for `how`, and how it is to end.
+fn middle(ail str, dir str, how str, command List[str]) str ! proc.ProcError | fs.IoError
+    mut args := ["run", "{dir}/middle.ail"]
+    args.extend(command)
+    args.push("{dir}/{how}.txt")
+    args.push(how)
+    r := proc.run(ail, args)?
+    r.out.trim()
+
 fn main() !
     ail := env.get("AIL") else (env.get("AIL_BINARY") else "ail")
     dir := fs.make_temp_dir("ail-tree-end-")?
     fs.write_text("{dir}/beat.ail", BEAT)?
     fs.write_text("{dir}/middle.ail", MIDDLE)?
-    for how in ["leave", "kill"]
-        r := proc.run(ail, [
-            "run",
-            "{dir}/middle.ail",
-            ail,
-            "{dir}/beat.ail",
-            "{dir}/{how}.txt",
-            how,
-        ])?
-        print(r.out.trim())
+    # The program itself is the child: `ail run` would be one in between, which macOS can't end with.
+    beat := "{dir}/beat.exe"
+    print(proc.run(ail, ["build", "{dir}/beat.ail", "-o", beat])?.status)
+    for how in ["leave", "kill", "exit", "trap"]
+        print(middle(ail, dir, how, [beat, "{dir}/{how}.txt"])?)
         time.sleep_ms(500)
         print("{how}: beats after its parent ended: {beats("{dir}/{how}.txt")?}")
+    # On Windows `ail` is a `.cmd` file, whose whole tree ends (std.proc.7).
+    if (env.get("OS") else "") == "Windows_NT"
+        _ := middle(ail, dir, "script", [ail, "run", "{dir}/beat.ail", "{dir}/script.txt"])?
+        time.sleep_ms(500)
+        if beats("{dir}/script.txt")?
+            print("script: what the script file started goes on")
