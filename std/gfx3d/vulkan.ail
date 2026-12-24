@@ -556,6 +556,11 @@ pub struct Vulkan
     copy_cost int = 0
     ## How far past the limit loading went lately, taken off the next frame's.
     load_over int = 0
+    ## What this frame has spent on handing meshes over, which its pictures
+    ## take off the limit (std.gfx3d.74), and whether some picture is still on
+    ## its way after it.
+    load_spent int = 0
+    pictures_late bool = false
     instance int
     family int
     ## Whether the instance and device can present to a window.
@@ -1967,10 +1972,26 @@ fn Vulkan.load_textures(mut self, textures List[gfx3d.Texture]) ! VulkanError
         # The surroundings of a scene that names none: six white pixels.
         _, blank := self.upload(gfx3d.environment([white_pixel() for _ in 0..6]))?
         self.sky_blank = blank[2]
+    # With a load limit the pictures take what the meshes left of it, whole
+    # pictures in the order they were added and one in every frame at least
+    # (std.gfx3d.74).
+    start := time.mono_ns()
+    mut some := false
     while self.textures.len() <= textures.len()
+        if some and self.load_ns > 0 and self.load_spent + time.mono_ns() - start >= self.load_ns
+            break
         set, held := self.upload(textures[self.textures.len() - 1])?
         self.textures.push(set)
         self.held.push(held)
+        some = true
+    self.pictures_late = self.textures.len() <= textures.len()
+
+## How many of `count` pictures the next frame does not draw with yet
+## (std.gfx3d.74): none without a limit, as a frame hands them all over first.
+pub fn Vulkan.pictures_loading(self, count int) int
+    if self.load_ns == 0
+        return 0
+    (count + 1 - self.textures.len().max(1)).max(0)
 
 ## Frees the uploaded texture of `handle` and uploads `tex` in its place; one not
 ## yet uploaded is left for the next frame.
@@ -2097,6 +2118,7 @@ fn stream_starts(offsets int, starts List[int])
 
 ## Uploads the meshes not yet on the GPU. A mesh's handle is its place in the list.
 fn Vulkan.load(mut self, meshes List[gfx3d.Mesh]) ! VulkanError
+    self.load_spent = 0
     if self.load_ns > 0 or self.batch != none
         return self.load_some(meshes)
     while self.loaded.len() < meshes.len()
@@ -2271,6 +2293,7 @@ fn Vulkan.load_some(mut self, meshes List[gfx3d.Mesh]) ! VulkanError
     # A frame that went past its limit leaves the next one less: half of what
     # it was over, so that one slow frame does not hold loading up for long.
     all := time.mono_ns() - start
+    self.load_spent = all
     past := all - self.load_ns
     self.load_over = (self.load_over + past / 2).max(0).min(self.load_ns * 3 / 4)
     if self.clocks
@@ -2326,6 +2349,7 @@ fn Vulkan.drawable(self, scene gfx3d.Scene, order List[int]) List[int]
         for n in order if scene.items[n].mesh >= 0
             and scene.items[n].mesh < self.loaded.len()
             and self.loaded[scene.items[n].mesh].count > 0
+            and (not self.pictures_late or scene.items[n].pictured(self.textures.len() - 1))
     ]
 
 ## The light's matrix of a frame, the identity without shadows.

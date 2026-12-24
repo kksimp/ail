@@ -44,5 +44,6 @@ is 6.4 ms (50 ms in one frame without the limit); 2.1 million over 110 frames.
 
 ## Consequences
 
-Pictures follow the same way (std.gfx3d.74). On Metal a mesh's buffers are shared with the GPU, so the pieces are
+Pictures follow (std.gfx3d.74): whole ones, as their bytes go to the GPU in one copy already and a picture in
+parts would need its sizes shown one at a time; that is left until a game's pictures are measured to stall a frame. On Metal a mesh's buffers are shared with the GPU, so the pieces are
 written straight into them and no copy follows. The writer (`gfx3d.mesh_shape`, `gfx3d.feed`) is shared by the two.

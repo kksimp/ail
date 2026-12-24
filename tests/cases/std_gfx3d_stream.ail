@@ -4,6 +4,7 @@
 ## mesh is ready at once there, and the lines are the same.
 use std.gfx3d
 use std.gfx3d.render
+use std.image
 
 ## A square of hills, `n` by `n` squares, lifted by `k`.
 fn land(n int, k int) gfx3d.Mesh
@@ -121,3 +122,28 @@ fn main() ! render.RenderError
     slow.set_load_limit(0.0)
     _ := slow.render(view(using), 96, 64)?
     print("without the limit the rest arrives at once: {slow.loading() == 0 and slow.ready(more)}")
+    # Pictures (std.gfx3d.74): with a limit one a frame at least, in the order
+    # added, and an item is drawn once its picture is there.
+    mut plain := List[u8]()
+    for k in 0..16 * 16
+        plain.extend([(k * 3 % 256).to_u8(), 200.to_u8(), 90.to_u8(), 255.to_u8()])
+    skin := image.image(16, 16, bytes.from_list(plain)) else err
+        return render.RenderError(why: err.why)
+    mut with_skin := view(using)
+    mut expect_skin := view(same)
+    wanted := once.add_texture(skin)
+    for k in 0..3
+        expect_skin.items[k].texture = wanted
+    done := once.render(expect_skin, 96, 64)?
+    print("without a limit a picture is there at once: {once.texture_ready(wanted)}")
+    slow.set_load_limit(0.001)
+    skins := [slow.add_texture(skin) for _ in 0..3]
+    for k in 0..3
+        with_skin.items[k].texture = skins[k]
+    early := slow.render(with_skin, 96, 64)?
+    print("the first frame has one picture of three: {not limited or (slow.texture_ready(skins[0]) and not slow.texture_ready(skins[1]) and slow.loading() == 2)}")
+    print("and leaves out the items that wait for theirs: {not limited or early.pixels != done.pixels}")
+    _ := slow.render(with_skin, 96, 64)?
+    full_skin := slow.render(with_skin, 96, 64)?
+    print("after three frames all are there: {slow.loading() == 0 and skins.all(|t| slow.texture_ready(t))}")
+    print("and the picture is the one of pictures handed over at once: {full_skin.pixels == done.pixels}")
