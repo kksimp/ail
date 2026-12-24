@@ -1,4 +1,4 @@
-# 1737. The attention kernels run in 512-bit registers
+# 1772. The attention kernels run in 512-bit registers
 
 - **Status:** Accepted
 - **Date:** 2026-12-23

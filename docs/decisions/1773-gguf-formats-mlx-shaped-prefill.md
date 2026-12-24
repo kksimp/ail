@@ -1,4 +1,4 @@
-# 1741. Every GGUF format of the prefill in the MLX-shaped product
+# 1773. Every GGUF format of the prefill in the MLX-shaped product
 
 - Status: Accepted
 - Date: 2026-12-23

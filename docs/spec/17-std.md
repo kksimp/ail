@@ -494,7 +494,7 @@ leaves them in the system's file cache: Linux (`madvise` with `MADV_PAGEOUT`, 5.
 when this account owns the file or may write it and no other program has it mapped; otherwise, and on macOS and Windows,
 it is `fs.unlock` and `fs.drop`. The range is clipped and widened to whole pages as in `std.fs.42`, so `evict` of a range
 that ends inside a held page evicts that page. A page used again is read from the file again. Neither changes what the
-view holds; an empty range, and bytes that are not a view, do nothing. *(ADR 1709, provisional)*
+view holds; an empty range, and bytes that are not a view, do nothing. *(ADR 1763, provisional)*
 
 ```ail norun rules=std.fs.59
 use std.fs
@@ -2195,7 +2195,7 @@ still take without anything being swapped, as the system reports it: free memory
 the file pages it can let go (`MemAvailable` on Linux; free, file-backed and purgeable
 pages on macOS; `ullAvailPhys` on Windows), or 0 when it gives none. It changes from
 call to call, and as `memory` it is the machine's, not what a limit on the process
-leaves. Needs the `env` capability. *(ADR 1709)*
+leaves. Needs the `env` capability. *(ADR 1763)*
 
 ```ail rules=std.os.10
 use std.os

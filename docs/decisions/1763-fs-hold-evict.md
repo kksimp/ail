@@ -1,4 +1,4 @@
-# 1709. `fs.hold`, `fs.evict` and `os.memory_available()`: files larger than free memory
+# 1763. `fs.hold`, `fs.evict` and `os.memory_available()`: files larger than free memory
 
 - **Status:** Accepted
 - **Date:** 2026-12-23
