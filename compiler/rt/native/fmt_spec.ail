@@ -209,7 +209,14 @@ fn fmt_gen(x float, prec0 int) str
         e = all[all.len() - 1] - 1
         # The exact digits: rounded in place when the value has at most `prec` digits before the point, cut from
         # its whole expansion (at most 60 decimals above 10) otherwise.
-        dec := prec - 1 - e
+        mut dec := prec - 1 - e
+        # A value just under a power of ten can have that power as its shortest digits (1e23 is 9.99...e22): its
+        # exponent is one less, which shows as `prec` digits with no carry when one more decimal is kept.
+        if dec >= 0 and all.len() == 2 and all[0] == 1 and fmt_sig_count(
+            fmt_float_fixed(m, dec + 1),
+        ) == prec
+            dec += 1
+            e -= 1
         mut text := ""
         if dec >= 0
             text = fmt_float_fixed(m, dec)
@@ -292,3 +299,13 @@ fn fmt_gen(x float, prec0 int) str
                 for i in e + 1..last + 1
                     sb_byte(48 + ds[i])
     sb_str()
+
+## The digits of the number text `s` from its first one that is not 0.
+fn fmt_sig_count(s str) int
+    p := str_addr(s)
+    mut n := 0
+    for i in 0..load64(p)
+        c := load8(p + 16 + i)
+        if is_dec(c) and (n > 0 or c != 48)
+            n += 1
+    n

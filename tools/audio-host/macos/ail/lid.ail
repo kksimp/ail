@@ -1,0 +1,90 @@
+## A MacBook with its lid closed (std.audio.15, #3169), as ../Sources/Lid.swift has it: the hardware cuts the built-in
+## microphone off, and opening it then waits without end. The host looks first, says so, and names another input that is
+## connected.
+use std.mem
+
+extern c "/System/Library/Frameworks/IOKit.framework/IOKit" fn IOServiceMatching(name *u8) int
+
+extern c "/System/Library/Frameworks/IOKit.framework/IOKit" fn IOServiceGetMatchingService(
+    port u32,
+    matching int,
+) u32
+
+extern c "/System/Library/Frameworks/IOKit.framework/IOKit" fn IORegistryEntryCreateCFProperty(
+    entry u32,
+    key int,
+    alloc int,
+    options u32,
+) int
+
+extern c "/System/Library/Frameworks/IOKit.framework/IOKit" fn IOObjectRelease(object u32) i32
+extern c "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation" fn CFBooleanGetValue(value int) u8
+
+DEVICES := 0x64657623
+BUILT_IN := 0x626C746E
+DEVICE_UID := 0x75696420
+DATA_SOURCE := 0x73737263
+INTERNAL_MICROPHONE := 0x696D6963
+## Transports of devices that aren't microphones: virtual ones, and those made of others.
+VIRTUAL := 0x76697274
+AGGREGATE := 0x67727570
+AUTO_AGGREGATE := 0x66677270
+
+## The host's reply when the default input is the MacBook's own microphone and the lid is closed; else "".
+fn lid_refusal() str
+    d := default_device(DEFAULT_INPUT)
+    if d == 0 or not own_microphone(d) or not lid_closed()
+        return ""
+    lid_text(other_inputs(d))
+
+## Whether `d` is the microphone in the MacBook itself. A headset on the audio jack is a built-in device too, and works
+## with the lid closed.
+fn own_microphone(d int) bool
+    if word(d, TRANSPORT, SCOPE_GLOBAL) != BUILT_IN
+        return false
+    device_text(d, DEVICE_UID) == "BuiltInMicrophoneDevice" or word(
+        d,
+        DATA_SOURCE,
+        SCOPE_INPUT,
+    ) == INTERNAL_MICROPHONE
+
+fn lid_text(others List[str]) str
+    off := "error the MacBook's own microphone is off while the lid is closed"
+    if others.len() == 0
+        return "{off}; open the lid or connect another microphone"
+    "{off}; open the lid, or choose {others.join(" or ")} in System Settings, Sound, Input"
+
+## Whether this is a laptop with its lid closed.
+fn lid_closed() bool
+    mut closed := false
+    unsafe
+        name := mem.cstr("IOPMrootDomain")
+        # The match is released by the call that takes it.
+        power := IOServiceGetMatchingService(0.to_u32(), IOServiceMatching(name))
+        mem.free(name)
+        if power.to_int() == 0
+            return false
+        key := cf_text("AppleClamshellState")
+        state := IORegistryEntryCreateCFProperty(power, key, 0, 0.to_u32())
+        if state != 0
+            closed = CFBooleanGetValue(state).to_int() != 0
+            CFRelease(state)
+        CFRelease(key)
+        _ := IOObjectRelease(power)
+    closed
+
+## The names of the microphones other than the device `chosen`.
+fn other_inputs(chosen int) List[str]
+    made := [VIRTUAL, AGGREGATE, AUTO_AGGREGATE]
+    mut out := List[str]()
+    for d in property(SYSTEM_OBJECT, DEVICES, SCOPE_GLOBAL, 128)
+        if d == 0 or d == chosen or own_microphone(d) or made.contains(word(
+            d,
+            TRANSPORT,
+            SCOPE_GLOBAL,
+        )) or input_channels(d) == 0
+            continue
+        name := device_text(d, NAME)
+        if name != ""
+            out.push(name)
+    out

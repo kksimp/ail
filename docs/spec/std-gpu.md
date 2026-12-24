@@ -639,7 +639,10 @@ packing with its correction (std.gpu.44). The CPU reference is `tlayer_cpu` of t
 **std.gpu.50** — *(experimental)* `Device.run_chunks(chunks)` is `Device.run_all` over `chunks` (a list of job lists) in order, each
 chunk its own command buffer committed as soon as it is encoded, so the device runs a chunk while the CPU encodes the next. A
 dispatch sees what every earlier one wrote, across chunks, as in one buffer; the call waits for the last chunk and reports the
-first failure. `Device.run_chunks_with(chunks, opts)` is the same with an encoding of `opts` (bit flags, 0 that of `run_chunks`):
+first failure. On Vulkan each chunk is its own queue submission, waited before the next is submitted, so a run that takes
+longer than Windows allows one submission (about 2 s, after which it resets the driver) finishes where no chunk does. A run
+whose last run with the same kernels and thread counts, chunk by chunk, took under 0.2 s is submitted as one, since a
+submission of its own costs about 60 us a chunk; a first run is always split. `Device.run_chunks_with(chunks, opts)` is the same with an encoding of `opts` (bit flags, 0 that of `run_chunks`):
 `gpu.ENC_SPIN` waits for the last chunk by reading its status in a loop, the earlier ones as before; `gpu.ENC_CONCURRENT`,
 `gpu.ENC_NO_BARRIER` and `gpu.ENC_UNRETAINED` are for measuring only (`ENC_NO_BARRIER` leaves the numbers undefined).
 `Decoder.step` (std.gpu.46) runs a token as one chunk for the first layer, then one for every nine (the last also has the head
@@ -652,7 +655,7 @@ the next call with the same options writes its inputs and commits that buffer at
 chunks without committing them (a `Prepared`), `Device.commit_prepared(p)` commits them and `Device.wait_prepared(p, opts)` waits
 as `run_chunks_with` does (`Device.submit_chunks(chunks, opts)` commits each chunk as it is encoded, as `run_chunks_with`, and
 returns the `Prepared` without waiting; on CUDA it launches the jobs and returns, and `wait_prepared` waits for them; on Vulkan
-it waits before returning; until `wait_prepared` the program writes no buffer the jobs read and runs nothing else on the device); after it `Device.prepared_ns(p)` is their device time in nanoseconds, the last buffer's end minus
+it runs them as `run_chunks_with` does and waits before returning; until `wait_prepared` the program writes no buffer the jobs read and runs nothing else on the device); after it `Device.prepared_ns(p)` is their device time in nanoseconds, the last buffer's end minus
 the first's start (0 when the device reports none). `Decoder.step_with(x, pos, opts)` takes the options of `token.STEP_*` and `gpu.ENC_*`,
 0 for two layers a chunk waited as before, and every option but `ENC_NO_BARRIER` gives the bits of every other. On the M2 a
 token of 28 layers took 33.0 ms in chunks of 12 to 24 dispatches and 38.5 ms in one buffer, one digit, the same bits; with half
@@ -1088,7 +1091,8 @@ place modulo `ch`; then `bias` adds `b[h]` and `res` adds `res` at the output's 
 channel `o` at head `r * oc + o`) over keys of two input rows with `pw = oc`, `om = s`, `oa = -s / 2`. Every element read
 must lie inside `x` (pad with zero rows; the snake of 0 is 0). Threadgroups of 256 threads make tiles of 128 keys by 128
 heads (8 x 8 f32 sums a thread, 8 numbers a step), on Metal of 64 keys by 128 heads (4 x 8) with the sums' loops unrolled
-in full, and convs of at most 16 heads tiles of 256 keys by 16 heads; `AIL_GPU_CONV_TILE=64` takes 64 x 64 tiles (4 x 4
+in full, but 64 by 64 where 128-head tiles would leave more heads empty than 64-head ones (17 to 64, 129 to 192 and so
+on), and convs of at most 16 heads tiles of 256 keys by 16 heads; `AIL_GPU_CONV_TILE=64` takes 64 x 64 tiles (4 x 4
 a thread) for every conv and `128` the 128 x 128 ones on Metal too. Sums are fused multiply-adds in the order of the `k` numbers, the same in every tile; no bit promise against the CPU. It runs on Metal, and where
 `dev.msl()` on Vulkan and CUDA through `std.gpu.msl`. `tools/gpu/test_convwin.sh` runs the kernel as C++ against convs in
 double; tests/cases/std_gpu_conv.ail checks its translation on every host and, where a device runs it, plain, strided,
@@ -1173,8 +1177,9 @@ on devices with cooperative matrices (`dev.coop_matrix()`, std.gpu.61), an NVIDI
 `split` also takes the tensor cores, with nearly all of f32's digits: an activation is multiplied as two halves, its first 11 bits and the
 rest rounded to half precision, so 22 of its 24 bits (at best to 2^-25), sums are f32 and f16 weights exact, within 4e-6 of that sum; bf16 weights are rounded
 to half, and activations must stay within 65504 (one beyond it may give a sum that is not finite). Elsewhere, Metal included, `split` changes nothing. `half` and `split` together are not a kind (a trap). With `gelu` the result is
-`gelu(sum + bias)`. A product makes tiles, `p.tiles`, of a size chosen by `ntok`: on Metal 8 tokens by 128 rows up to 8 tokens and
-32 by 64 above, on CUDA and Vulkan 32 by 32 up to 64 tokens, 64 by 64 up to 256
+`gelu(sum + bias)`. A product makes tiles, `p.tiles`, of a size chosen by `ntok`: on Metal 8 tokens by 128 rows up to 8 tokens, 32 by 64 up to 64
+and 64 by 64 above (32 by 64 where the larger tile would make 32 tokens more and those are over a sixteenth of `ntok`;
+`AIL_GPU_TILE=32x64` takes 32 by 64 for all of them, to compare), on CUDA and Vulkan 32 by 32 up to 64 tokens, 64 by 64 up to 256
 and 128 by 128 above, and on tensor cores 64 by 64 up to 256 tokens and 64 by 128 above. There the environment variable `AIL_GPU_TILE=64x128` makes every tile 64 tokens by 128 rows, both multiples of
 16, and `AIL_GPU_TILE=simd` takes the SIMD-group tiles, to compare them; `AIL_GPU_TILE=64x128x16` is `half`'s and `split`'s tile on tensor cores,
 tokens a multiple of 32, rows of 64, with 16 or 32 columns a step.
@@ -1206,6 +1211,45 @@ fn main() ! gpu.GpuError
     out := dev.buffer(2 * 4)?
     s := dense.Shape(rows: 2, cols: 3, ntok: 1, biased: false)
     dev.run_all([p.job(dev.upload(bytes.from_list(b))?, x, x, out, s)])?
+    print(out.read_f32(2))              # [9.0, -1.5]
+```
+
+**std.gpu.71** — *(experimental)* A product of std.gpu.68 over weights rearranged once, on Metal only.
+`dense.open_packed(dev, dense.Kind(bf16: false, gelu: false))?` compiles it; `half` and `split` change nothing. `dense.packs(dev)` says
+whether it works on `dev`: on Metal, and false with the environment variable `AIL_GPU_PACKED=0`; elsewhere `open_packed` is a
+`GpuError` starting `std.gpu.71`, and the program takes `dense.open`. `p.pack(w, wat, out, at, rows, cols, offs)` is the job that
+writes the packed form of the `rows` x `cols` matrix at 16-bit number `wat` of `w` to `out` from its 16-bit number `at`:
+`dense.packed_len(rows, cols)` numbers, `rows` rounded up to a multiple of 32 times `cols` rounded up to one of 8, the same f16 or
+bf16 patterns in another order and zeros for the rest; `out` must not overlap the matrix. `p.job(w, x, bias, out, s)` is
+`Product.job` with `w` the packed matrix and `s.wat` its first number: the same sums as std.gpu.68 in f32 (within 4e-6 of the sum of the
+terms' magnitudes; the order of a sum's terms is the same, 8 columns a step), bias, GELU, `add`, `ostride` and `obase`, for any
+`ntok` and `cols`. A threadgroup is one SIMD group making 32 tokens by 32 rows, its weights and activations read where
+they are. It costs a second copy of the weights, so it fits a program that uploads or converts them anyway, not one that
+maps a model file. `tools/gpu/test_dense.sh` runs both kernels as C++; tests/cases/std_gpu_packed.ail checks the numbers on
+Metal; `tools/gpu/layer/densebench.ail` times it beside the tiles. *(ADR 1742)*
+
+```ail rules=std.gpu.71 norun
+use std.gpu
+use std.gpu.dense
+
+fn main() ! gpu.GpuError
+    dev := gpu.open()?
+    if not dense.packs(dev)
+        return
+    p := dense.open_packed(dev, dense.Kind())?
+    # a 2 x 3 f16 matrix by one token
+    mut b := List[u8]()
+    for v in [1.0, 2.0, 3.0, 0.5, 0.0, -1.0]
+        b.push_f16_le(v)
+    packed := dev.buffer(2 * dense.packed_len(2, 3))?
+    x := dev.buffer(3 * 4)?
+    x.write_f32([1.0, 1.0, 2.0])
+    out := dev.buffer(2 * 4)?
+    s := dense.Shape(rows: 2, cols: 3, ntok: 1, biased: false)
+    dev.run_all([
+        p.pack(dev.upload(bytes.from_list(b))?, 0, packed, 0, 2, 3, []),
+        p.job(packed, x, x, out, s),
+    ])?
     print(out.read_f32(2))              # [9.0, -1.5]
 ```
 
@@ -1260,8 +1304,8 @@ device memory the CPU does not cache (a discrete GPU's mapped window), `Buffer.t
 the device into host memory the CPU caches and read that copy, kept and grown between reads. A translated kernel's
 argument blocks (std.gpu.61) go in one mapped buffer kept and grown between submits. A `run_all` whose jobs are all
 translated kernels and whose kernels, thread counts, threadgroup widths and argument block sizes match the previous
-such run (in the same order, with the same argument buffer) writes its argument blocks and submits the command buffer
-recorded for that run again; `AIL_VK_REPLAY=0` records every run. The command buffers of the last N shapes run twice
+such run (in the same order and chunks, with the same argument buffer) writes its argument blocks and submits the command buffers
+recorded for that run again (one a chunk, std.gpu.50); `AIL_VK_REPLAY=0` records every run. The command buffers of the last N shapes run twice
 are kept, as CUDA's graphs (`AIL_GPU_REPLAY_SLOTS`, std.gpu.58; default 1 here). `AIL_GPU_VK_TIMING=1` prints, for each run, the host's
 record and submit times, the device time between timestamps around the jobs and the wall time; `2` also prints each
 job's device time and records every run. Neither changes a result. `dev.force_local()` makes any

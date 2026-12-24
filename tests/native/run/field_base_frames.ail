@@ -1,0 +1,123 @@
+# A struct whose fields are structs is read and written through its own address (native.sroa.5), so a
+# result made of vectors is built in the caller's frame, and a local one goes away, as one of plain
+# numbers does. Each value must stay its own: a copy changed afterwards never shows in its source,
+# a result kept in a list outlives the call that made it, and the collections `noise` forces in
+# between find the text a frame object holds.
+struct V3
+    x float
+    y float
+    z float
+
+struct Span
+    mid V3
+    hx V3
+    hy V3
+    hz V3
+
+struct Tag
+    name str
+    at V3
+    n int
+
+struct Deep
+    tag Tag
+    box Span
+    k int
+
+fn v3(x float, y float, z float) V3
+    V3(x: x, y: y, z: z)
+
+# Too long to go inline: the result is built where the caller says.
+fn span(a float, turns int) Span
+    mut s := 0.0
+    for k in 0..turns
+        s += (a + k.to_float()) * 0.5
+    Span(
+        mid: v3(a, s, 1.0),
+        hx: v3(s, 0.0, 0.0),
+        hy: v3(0.0, s + 1.0, 0.0),
+        hz: v3(0.0, 0.0, s + 2.0),
+    )
+
+fn tag(i int, turns int) Tag
+    mut n := 0
+    for k in 0..turns
+        n += k * i
+    Tag(name: "tag {i}", at: v3(i.to_float(), 0.0, n.to_float()), n: n)
+
+fn deep(i int, turns int) Deep
+    mut n := 0
+    for k in 0..turns
+        n += k
+    Deep(tag: tag(i, turns), box: span(i.to_float(), turns), k: n)
+
+fn weight(s Span) float
+    s.mid.x + s.hx.x + s.hy.y + s.hz.z
+
+fn noise(i int) int
+    mut junk := List[str]()
+    for k in 0..2000
+        junk.push("junk {i} {k}")
+    junk.len()
+
+fn main()
+    # Read only: the result lives in the frame.
+    mut sum := 0.0
+    for i in 0..1000
+        s := span(i.to_float(), 3)
+        sum += s.mid.y + s.hz.z + weight(s)
+    print("sum {sum}")
+    # Kept: each result is its own object after the call.
+    mut kept := List[Span]()
+    for i in 0..300
+        s := span(i.to_float(), 2)
+        if i % 50 == 0
+            _ := noise(i)
+        kept.push(s)
+    mut bad := 0
+    for i in 0..300
+        if kept[i].mid.x != i.to_float() or kept[i].hz.z != kept[i].hx.x + 2.0
+            bad += 1
+    print("kept {kept.len()} bad {bad}")
+    # A copy changed afterwards leaves its source alone, and the other way round.
+    a := span(7.0, 2)
+    mut b := a
+    b.hx.x = 100.0
+    b.mid = v3(9.0, 9.0, 9.0)
+    print("a {a.hx.x} {a.mid.x} b {b.hx.x} {b.mid.x}")
+    mut c := span(1.0, 1)
+    d := c
+    c.hy.y = -5.0
+    c.hz = v3(4.0, 5.0, 6.0)
+    print("c {c.hy.y} {c.hz.y} d {d.hy.y} {d.hz.y}")
+    # A field taken out and changed is a copy too.
+    mut m := a.hz
+    m.z = 77.0
+    print("a.hz.z {a.hz.z} m.z {m.z}")
+    # Text held by a frame object survives collections.
+    mut names := 0
+    for i in 0..200
+        t := tag(i, 4)
+        _ := noise(i)
+        if t.name == "tag {i}" and t.at.x == i.to_float()
+            names += 1
+    print("names {names}")
+    mut deeps := 0
+    for i in 0..200
+        x := deep(i, 3)
+        if i % 20 == 0
+            _ := noise(i)
+        if x.tag.name == "tag {i}"
+            and x.box.mid.x == i.to_float()
+            and x.k == 3
+            and x.tag.at.x == i.to_float()
+            deeps += 1
+    print("deeps {deeps}")
+    # A local struct of structs, written field by field in a loop.
+    mut acc := span(0.0, 1)
+    for i in 0..100
+        acc.mid.x += i.to_float()
+        acc.hx = v3(acc.hx.x + 1.0, 0.0, 0.0)
+        if i % 30 == 0
+            _ := noise(i)
+    print("acc {acc.mid.x} {acc.hx.x}")

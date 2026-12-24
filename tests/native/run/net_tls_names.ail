@@ -1,0 +1,152 @@
+# The name a client asks for lasts through its whole ClientHello (std.net.97, mem.gc.1): each hello
+# has thousands of unknown extensions after the name, and other tasks allocate all the while, so
+# collections start between the name and the choice of a certificate. The hellos are TLS 1.2, whose
+# Certificate message is in the clear, so the answer shows which certificate was picked.
+use std.net
+use std.time
+
+## Allocates until `done` has a value.
+fn churn(done Channel[int])
+    mut kept := List[List[str]]()
+    while done.try_recv() == none
+        mut row := List[str]()
+        for i in 0..100
+            row.push("z.tes{i % 10}")
+        kept.push(row)
+        if kept.len() > 200
+            kept = []
+            # A turn for the task that serves, when it shares this one's thread.
+            time.sleep_ms(1)
+
+fn answer(l net.Listener)
+    # A handshake the client drops doesn't return from `accept`, which ends when the listener closes.
+    c := l.accept() else err
+        return
+    c.close()
+
+## A TLS 1.2 ClientHello for `a.test`, in one record, with `extra` unknown extensions after the name.
+fn hello(extra int) bytes
+    mut e := List[u8]()
+    e.push_bytes(b"\x00\x00\x00\x0b\x00\x09\x00\x00\x06a.test")
+    for i in 0..extra
+        e.push_u16_be(20000 + i)
+        e.push_u16_be(0)
+    # supported_groups (secp256r1), signature_algorithms (ecdsa_secp256r1_sha256), extended_master_secret
+    e.push_bytes(b"\x00\x0a\x00\x04\x00\x02\x00\x17\x00\x0d\x00\x04\x00\x02\x04\x03\x00\x17\x00\x00")
+    mut b := List[u8]()
+    b.push_u16_be(771)
+    for i in 0..32
+        b.push(i.to_u8())
+    b.push(0)
+    b.push_u16_be(2)
+    b.push_u16_be(49195)
+    b.push(1)
+    b.push(0)
+    b.push_u16_be(e.len())
+    b.extend(e)
+    mut r := List[u8]()
+    r.push(22)
+    r.push_u16_be(771)
+    r.push_u16_be(b.len() + 4)
+    r.push(1)
+    r.push(0)
+    r.push_u16_be(b.len())
+    r.extend(b)
+    bytes.from_list(r)
+
+## Whether the server's flight holds the certificate for `a.test`.
+fn picked(port int, hi bytes) str ! net.NetError
+    c := net.connect("127.0.0.1", port)?
+    c.write_bytes(hi)?
+    mut got := b""
+    # The flight ends with ServerHelloDone.
+    while not got.ends_with(b"\x0e\x00\x00\x00")
+        more := c.read_bytes(4096)?
+        if more.len() == 0
+            break
+        got = got + more
+        if got[0] == 21
+            break
+    c.close()
+    if got.find(b"a.test") != none then "a.test" else "another certificate"
+
+fn main() !
+    wild := net.TlsCert(cert: wild_pem(), key: wild_key())
+    a := net.TlsCert(cert: a_pem(), key: a_key())
+    l := net.listen_tls_certs("127.0.0.1:0", [wild, a], [])?
+    l.allow_tls12(true)?
+    port := l.addr().split(":")[1].to_int() else 0
+    done := Channel[int](4)
+    t := spawn answer(l)
+    c1 := spawn churn(done)
+    c2 := spawn churn(done)
+    hi := hello(4000)
+    mut good := 0
+    for _ in 0..600
+        if picked(port, hi)? == "a.test"
+            good += 1
+    print("the right certificate {good} of 600 times")
+    done.send(1)
+    done.send(1)
+    c1.wait()?
+    c2.wait()?
+    l.close()
+    t.wait()?
+
+## A leaf for `a.test`, issued by the test CA.
+fn a_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBszCCAVmgAwIBAgIUIhutvET7iPfL6bsUT2ahH+R22UYwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjARMQ8wDQYDVQQDDAZhLnRlc3QwWTATBgcqhkjOPQIBBggq",
+        "hkjOPQMBBwNCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/7Oh9LRHJthKfS5RJBN7/",
+        "hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtfo4GDMIGAMBEGA1UdEQQKMAiCBmEu",
+        "dGVzdDATBgNVHSUEDDAKBggrBgEFBQcDATALBgNVHQ8EBAMCB4AwCQYDVR0TBAIw",
+        "ADAdBgNVHQ4EFgQUOdgBVZOuNQgdcWZSJVNXuIbNeqgwHwYDVR0jBBgwFoAUDhhy",
+        "iS5nCWLj7lvDiEKWI3LdGCQwCgYIKoZIzj0EAwIDSAAwRQIgBCjWJVjtzIsa4tFv",
+        "mVdKEBwa/L1ZNsQZhvrjGWm3h6YCIQCDoWEq3ZjSsRghGV1Vbgbh+DQOxigsc2Zz",
+        "83Eg8CAiNQ==",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## Its key, PKCS#8.
+fn a_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgB6fGd3kxIQ+FS7qa",
+        "GKjKh7zqwT1BzC5z6yowqj39dJuhRANCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/",
+        "7Oh9LRHJthKfS5RJBN7/hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtf",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")
+
+## A leaf for `*.b.test` and `b.test`, issued by the test CA.
+fn wild_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBwDCCAWWgAwIBAgIUIhutvET7iPfL6bsUT2ahH+R22UcwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjATMREwDwYDVQQDDAgqLmIudGVzdDBZMBMGByqGSM49AgEG",
+        "CCqGSM49AwEHA0IABDJcgv38VhhZrNWUzoaxKDNKT+aiZ2fv6Ox59ZfGFKfmHRZh",
+        "qMmzU0yM9d2ireczwZAZz8RpM4sygkh6+7lNO2WjgY0wgYowGwYDVR0RBBQwEoII",
+        "Ki5iLnRlc3SCBmIudGVzdDATBgNVHSUEDDAKBggrBgEFBQcDATALBgNVHQ8EBAMC",
+        "B4AwCQYDVR0TBAIwADAdBgNVHQ4EFgQUaNahpDt5EBPChgz/leGO2Is0cUIwHwYD",
+        "VR0jBBgwFoAUDhhyiS5nCWLj7lvDiEKWI3LdGCQwCgYIKoZIzj0EAwIDSQAwRgIh",
+        "AIYsbjSC6Hi0PMTsP3kn+thtbuMCKLmgW0aKmu99oqq4AiEAk8UVa0j5cm0Ul+bn",
+        "v+VKAWvyr5CuOmwYq6F6kxIcNlk=",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## Its key, PKCS#8.
+fn wild_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg3Bsxjhv66MAiUdxx",
+        "lt3ofmzx6Z5j3Xr6FWE382khwwyhRANCAAQyXIL9/FYYWazVlM6GsSgzSk/momdn",
+        "7+jsefWXxhSn5h0WYajJs1NMjPXdoq3nM8GQGc/EaTOLMoJIevu5TTtl",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")

@@ -1,0 +1,92 @@
+## The shared parts of veils, smoothing, half-size occlusion, the sky, colour
+## grading and eye adapting, as the renderers call them (std.gfx3d.68, .70,
+## .71, .72, .76, .77).
+
+use std.gfx3d
+use std.gfx3d.soft
+use std.gfx3d.spirv
+
+fn close(a float, b float) bool
+    (a - b).abs() < 1.0e-6
+
+fn main()
+    eye := gfx3d.v3(0.0, 1.0, 4.0)
+    cam := gfx3d.camera(eye, gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+    meshes := [gfx3d.box(1.0, 1.0, 1.0)]
+    mut scene := gfx3d.scene(
+        cam,
+        [gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x808080)],
+        0x000000,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, -1.0), ambient: 0.3, diffuse: 0.7)
+
+    # Eye adapting (std.gfx3d.77).
+    print("no grade {scene.adapting() == none} {scene.eyed(2.0) == none}")
+    scene.grade = gfx3d.Grade(exposure: 1.5)
+    fixed := scene.eyed(2.0) else gfx3d.Grade()
+    print("fixed {scene.adapting() == none} {close(fixed.exposure, 1.5)}")
+    scene.grade = gfx3d.Grade(exposure: 1.5, adapt: gfx3d.Adapt())
+    led := scene.eyed(2.0) else gfx3d.Grade()
+    print("adapts {scene.adapting() != none} {close(led.exposure, 3.0)}")
+    scene.grade = none
+
+    # What the items ask of the lighting, and veils (std.gfx3d.68).
+    print("plain items {scene.item_uses()} veiled {scene.veiled()} meet {scene.veils_meet()} slot {scene.veil_slot(0)}")
+    scene.veils = [gfx3d.Veil(meet: 0.5, near: 1.0, far: 9.0)]
+    scene.items[0].veil = 0
+    scene.items[0].cutoff = 0.5
+    print("cut out {scene.item_uses() == (gfx3d.ITEMS_CUT | gfx3d.ITEMS_LIT)}")
+    print("veiled {scene.veiled()} meet {scene.veils_meet()} slot {scene.veil_slot(0)}")
+    scene.items[0].veil = 9
+    print("no such veil: slot {scene.veil_slot(0)}")
+    scene.items[0].veil = 0
+    held := scene.veil_block()
+    curve := gfx3d.curve_of(cam.view_proj)
+    print("block {held.len()} curve {close(held[0], curve.0)} {close(held[1], curve.1)} meet {held[4]} near {held[5]} far {held[6]}")
+    # The same depth is no gap; a depth behind is a gap in the world's units.
+    print("gap {close(gfx3d.depth_gap(curve, 0.5, 0.5), 0.0)} {gfx3d.depth_gap(curve, 0.5, 0.9) > 0.0}")
+    scene.items[0].veil = none
+    scene.items[0].cutoff = 0.0
+    scene.veils = []
+
+    # Half-size occlusion (std.gfx3d.71): four turns, each once in 2 by 2.
+    mut turns := List[int]()
+    for y in 0..2
+        for x in 0..2
+            turn := gfx3d.occlusion_turn_half(x, y)
+            turns.push(turn.0 * 4 + turn.1)
+    turns.sort()
+    print("turns {turns}")
+
+    # The sky (std.gfx3d.72): more air leaves less light, blue least.
+    thin := gfx3d.sky_left(1.0, 1.0, 1.0)
+    thick := gfx3d.sky_left(30.0, 30.0, 1.0)
+    print("sky {thick.x < thin.x} {thick.z < thick.y and thick.y < thick.x}")
+
+    # Smoothing (std.gfx3d.70): no shake without it, a shake under a pixel with it.
+    print("still {scene.shaken(3, 64, 64).m == cam.view_proj.m}")
+    scene.smoothing = gfx3d.Smoothing()
+    moved := scene.shaken(3, 64, 64).m
+    print("shaken {moved != cam.view_proj.m}")
+    px, depth := soft.draw_deep(meshes, scene, 32, 32)
+    print("drawn {px.len()} depths {depth.len()} some item {depth.any(|d| d < 1.0)} some none {depth.any(|d| d >= 1.0)}")
+    how := scene.smooth_block(cam.view_proj, 32, 32) else List[float]()
+    kept := soft.settled(px, depth, px, depth, how, 32, 32)
+    print("a still view settles to itself {kept == px}")
+
+    # Colour grading (std.gfx3d.76): the default look is no pass; no
+    # saturation makes every pixel gray.
+    print("default look {scene.look_block(32, 32) == none}")
+    scene.look = gfx3d.Look(saturation: 0.0)
+    look := scene.look_block(32, 32) else List[float]()
+    one := [200, 100, 50, 255].map(|v| v.to_u8())
+    gray := soft.graded(one, look, 1, 1)
+    print("gray {gray[0] == gray[1] and gray[1] == gray[2]} alpha {gray[3]}")
+
+    words := [
+        spirv.occlusion_blend_half_fragment_words(),
+        spirv.look_fragment_words(),
+        spirv.smooth_fragment_words(),
+    ]
+    print(words.all(|w| w[0] == 0x07230203))
+    print(words[0] != words[1] and words[1] != words[2] and words[0] != words[2])
