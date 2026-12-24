@@ -97,6 +97,7 @@ fn main() ! render.RenderError
         ] == [k < now for k in 0..4]
         shown = now
     print("it takes more than four frames: {not limited or frames > 4}")
+    frames_first := frames
     print("they arrive in the order they were added: {in_order}")
     print("all are ready at the end: {slow.loading() == 0 and some.all(|h| slow.ready(h))}")
     print("the picture is the one of a world handed over at once: {last.pixels == whole.pixels}")
@@ -147,3 +148,28 @@ fn main() ! render.RenderError
     full_skin := slow.render(with_skin, 96, 64)?
     print("after three frames all are there: {slow.loading() == 0 and skins.all(|t| slow.texture_ready(t))}")
     print("and the picture is the one of pictures handed over at once: {full_skin.pixels == done.pixels}")
+    # Meshes written ahead (std.gfx3d.75): the same bytes, the same picture,
+    # and a frame only copies them.
+    ahead := gfx3d.prepared(odd)
+    mut held_bytes := bytes.from_list([])
+    if held := ahead.made_ready()
+        held_bytes = held.data
+    print("a prepared mesh holds its buffer's bytes: {held_bytes == bytes.from_list(full)}")
+    mut longer := ahead
+    longer.indices.extend([0, 1, 2])
+    print("a mesh changed since is prepared again: {longer.made_ready() == none}")
+    mut quick := render.open()
+    quick.set_load_limit(0.001)
+    mut fast := [quick.add_mesh(gfx3d.prepared(land(64, k))) for k in 0..4]
+    mut q := quick.render(view(fast), 96, 64)?
+    mut turns := 1
+    while quick.loading() > 0 and turns < 10000
+        q = quick.render(view(fast), 96, 64)?
+        turns += 1
+    print("prepared meshes draw the same picture: {q.pixels == whole.pixels}")
+    print("and arrive in fewer frames: {not limited or turns < frames_first}")
+    quick.set_load_limit(0.0)
+    quick.update_mesh(fast[0], gfx3d.prepared(land(64, 7)))?
+    mut other := all
+    other[0] = once.add_mesh(land(64, 7))
+    print("update_mesh takes one too: {quick.render(view(fast), 96, 64)?.pixels == once.render(view(other), 96, 64)?.pixels}")
