@@ -1,6 +1,10 @@
 ## Two methods of one name on a type, its own and a trait's, or two traits'
 ## (trait.res.1). A method's key is `T.name`, so the second would silently take
 ## the first one's place and its types (#2764); it is reported instead.
+##
+## A type's own method and a user trait's of the same name are told apart (trait.res.3):
+## the own one is renamed `name~own` before lowering, and `Type.name(x, ...)` becomes a
+## call of it on `x`. The trait's keeps `T.name`, which generic and `any` calls use.
 use ast
 
 ## Reports `f`, about to be declared, when its type already has a method of that
@@ -29,3 +33,71 @@ fn in_impl(f ast.FnDecl) bool
         # A default method, copied to the type by `program_fns`.
         InTrait => true
         TopLevel => false
+
+## The traits of the prelude, whose methods an own method takes the place of (trait.res.2).
+STD_TRAITS := ["Eq", "Ord", "ToStr", "Hash"]
+
+## The type written `n` in module `home`, as `module|Type`.
+fn type_key(n str, home str, imports Map[str, str]) str
+    cut := n.split(".")
+    if cut.len() < 2
+        return "{home}|{n}"
+    prefix_part := cut[..cut.len() - 1].join(".")
+    "{imports.get(prefix_part) else prefix_part}|{cut[cut.len() - 1]}"
+
+## The own methods that a method of a user trait, implemented by the same type, shares the
+## name of, as `module|Type.method`.
+fn clashing_methods(input List[Source]) Set[str]
+    mut defaults := Map[str, List[str]]()
+    mut own := Set[str]()
+    for src in input
+        for t in src.prog.traits
+            mut names := List[str]()
+            for k in t.methods
+                f := src.prog.fns[k]
+                if f.receiver != none and f.body != none
+                    names.push(f.name)
+            defaults[t.name] = names
+        for f in src.prog.fns
+            if f.within == ast.Within.TopLevel and f.receiver != none
+                if o := f.owner
+                    own.add("{src.module}|{o.name}.{f.name}")
+    mut out := Set[str]()
+    if own.len() == 0
+        return out
+    for src in input
+        imports := distinct_imports(src.prog)
+        for im in src.prog.impls
+            tname := im.trait_name.split(".").last() else im.trait_name
+            if STD_TRAITS.contains(tname)
+                continue
+            key := type_key(im.target.name, src.module, imports)
+            mut names := [src.prog.fns[k].name for k in im.methods if src.prog.fns[k].receiver != none]
+            names.extend(defaults.get_or(tname, []))
+            for n in names
+                if own.contains("{key}.{n}")
+                    out.add("{key}.{n}")
+    out
+
+## `f`, with its name changed when it is an own method that `clashing_methods` found.
+fn DistinctErase.own_renamed(self, f ast.FnDecl) ast.FnDecl
+    if f.within != ast.Within.TopLevel or f.receiver == none
+        return f
+    o := f.owner else return f
+    if not self.own_clashes.contains("{self.home}|{o.name}.{f.name}")
+        return f
+    mut g := f
+    g.name = "{f.name}~own"
+    g
+
+## `Type.n(x, ...)` naming a renamed own method: the call of it on `x`.
+@allow("expr.match.3")
+fn DistinctErase.own_call(self, recv ast.Expr, n str, at ast.Pos, xs List[ast.Arg]) ast.Expr?
+    written := match recv
+        TypeArgs(t, _, _) => t
+        _ => distinct_written(recv) else return none
+    if xs.len() == 0
+        return none
+    if not self.own_clashes.contains("{type_key(written, self.home, self.imports)}.{n}")
+        return none
+    ast.Expr.Method(self.expr(xs[0].value), "{n}~own", at, self.args(xs[1..]))
