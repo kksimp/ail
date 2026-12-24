@@ -2418,15 +2418,17 @@ fn Vulkan.fill_order(mut self, scene gfx3d.Scene) bool
     mut q := 0
     mut same := true
     mut clear := List[int]()
-    for n in 0..scene.items.len()
-        on := scene.items[n].mesh
-        if on < 0 or on >= known or scene.items[n].alpha <= 0.0
+    # From `Places.brief`, which `Scene.place` has just written: no item is read.
+    for n in 0..self.places.brief.len()
+        b := self.places.brief[n]
+        on := gfx3d.brief_mesh(b)
+        if on < 0 or on >= known or (b & gfx3d.BRIEF_SHOWN) == 0
             continue
         if self.loaded[on].count <= 0
             continue
-        if self.pictures_late and not scene.items[n].pictured(pictures)
+        if self.pictures_late and gfx3d.brief_pictures(b) > pictures
             continue
-        if scene.items[n].clear()
+        if (b & gfx3d.BRIEF_CLEAR) != 0
             clear.push(n)
             continue
         if q >= had
@@ -2519,12 +2521,11 @@ fn Vulkan.plan(mut self, scene gfx3d.Scene) ! VulkanError
     if not (same and kept and self.keeps_seen and self.places.moved == 0 and not self.places.fresh)
         self.seen.clear()
         self.places.seen_into(mut self.seen, self.order, sight)
-    casters := scene.casters(
+    casters := scene.casters_brief(
         self.order,
-        self.boxes,
-        self.bent,
-        placed: self.places,
-        spans: if scene.light.shadows then self.places.reach else none,
+        self.boxes.len(),
+        self.places.reach,
+        self.places.brief,
     )
     scene.plan_kept_into(
         mut self.planned,
@@ -3670,7 +3671,7 @@ pub fn Vulkan.draw(
     squares := self.squares_of(meshes, scene, lm, self.places, self.places.reach)
     c2 := time.mono_ns()
     self.lamps_now = scene.lamps_in_order()
-    self.uses_now = scene.item_uses()
+    self.uses_now = self.places.uses
     self.plan(scene)?
     c3 := time.mono_ns()
     self.choose_lit(scene)?
@@ -5889,7 +5890,7 @@ pub fn Vulkan.present(
     lm := self.light_of(meshes, scene, self.places, self.places.reach)
     squares := self.squares_of(meshes, scene, lm, self.places, self.places.reach)
     self.lamps_now = scene.lamps_in_order()
-    self.uses_now = scene.item_uses()
+    self.uses_now = self.places.uses
     self.plan(scene)?
     self.choose_lit(scene)?
     if needs_frame(scene, self.planned, self.uses_now) or scene.shafts()

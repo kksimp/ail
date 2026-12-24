@@ -2843,6 +2843,77 @@ pub struct Places
     pub moved int = 0
     pub moved_from List[float] = []
     pub fresh bool = false
+    ## One number an item, written by every `Scene.place`: what the passes over
+    ## all items ask of an item (`brief_mesh`, `brief_pictures` and the
+    ## `BRIEF_` bits), side by side. An item is some 280 bytes, and a pass that
+    ## reads three of its fields reads most of them from memory; these are
+    ## eight. `uses` is `Scene.item_uses` of the same items.
+    pub brief List[int] = []
+    pub uses int = 0
+
+## In `Places.brief`: the item is drawn at all (its alpha is above 0), is
+## see-through (`Instance.clear`), casts shadows, and names layers or a shader.
+pub BRIEF_SHOWN := 1
+pub BRIEF_CLEAR := 2
+pub BRIEF_CASTS := 4
+pub BRIEF_LAYERED := 8
+
+## The mesh of an item's number in `Places.brief`, -1 for one below 0.
+pub fn brief_mesh(b int) int
+    (b >> 32) - 1
+
+## One more than the largest picture the item names (its texture, maps, layers
+## and weights), 0 for none: `Instance.pictured(count)` is this being at most
+## `count`.
+pub fn brief_pictures(b int) int
+    (b >> 8) & 0xffffff
+
+## The number `Places.brief` holds for `self`.
+pub fn Instance.brief(self) int
+    mut most := -1
+    if t := self.texture
+        most = most.max(t)
+    if t := self.normals
+        most = most.max(t)
+    if t := self.roughness
+        most = most.max(t)
+    if t := self.emissive
+        most = most.max(t)
+    if t := self.layers
+        most = most.max(t)
+    if t := self.weights
+        most = most.max(t)
+    mut out := (most + 1).min(0xffffff) << 8
+    if self.mesh >= 0 and self.mesh < 0x7ffffff
+        out += (self.mesh + 1) << 32
+    if self.alpha > 0.0
+        out += BRIEF_SHOWN
+    if self.alpha < 1.0 or self.veil != none
+        out += BRIEF_CLEAR
+    if self.casts
+        out += BRIEF_CASTS
+    if self.layers != none or self.shader != none
+        out += BRIEF_LAYERED
+    out
+
+## What `self` adds to `Scene.item_uses`.
+pub fn Instance.uses(self) int
+    mut out := 0
+    if self.cutoff > 0.0
+        out = ITEMS_CUT | ITEMS_LIT
+    if self.patches > 0.0 and self.patched() > 0.0
+        out = out | ITEMS_PATCHED | ITEMS_LIT
+    if self.shine > 0.0
+        or self.normals != none
+        or self.roughness != none
+        or self.emissive != none
+        or self.layers != none
+        or self.shader != none
+        or self.through > 0.0
+        or self.backdrop
+        or self.veil != none
+        out = out | ITEMS_LIT
+    out
 
 ## The numbers `Places.at` holds for one item.
 pub PLACE_FLOATS := 21
@@ -3007,10 +3078,20 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
         out.stale.reserve(count)
         for _ in 0..count
             out.stale.push(true)
+    if out.brief.len() != count
+        out.brief.clear()
+        out.brief.reserve(count)
+        for _ in 0..count
+            out.brief.push(0)
+    out.uses = 0
     mut next := 0
     for item in self.items
         k := next * PLACE_FLOATS
         f := next * PLACE_KEYS
+        # Every frame, moved or not: an item's look changes without it moving.
+        out.brief[next] = item.brief()
+        if out.uses != 7
+            out.uses = out.uses | item.uses()
         next += 1
         sc := item.size()
         boxed := item.mesh >= 0 and item.mesh < boxes.len()
@@ -3127,16 +3208,26 @@ pub fn Scene.reach(self, mut out Places, meshes List[Mesh])
             out.reach.push(0.0)
         for n in 0..out.stale.len()
             out.stale[n] = true
-    mut next := 0
-    for item in self.items
-        n := next
+    # From `Places.brief` where `Scene.place` has written it: no item is read.
+    briefed := out.brief.len() == count
+    for n in 0..count
         r := n * 6
-        next += 1
-        if item.mesh < 0
-            or item.mesh >= meshes.len()
-            or item.alpha <= 0.0
-            or not item.casts
-            or meshes[item.mesh].vertex_count() == 0
+        mut casts := false
+        if briefed
+            b := out.brief[n]
+            on := brief_mesh(b)
+            casts = on >= 0
+                and on < meshes.len()
+                and (b & (BRIEF_SHOWN | BRIEF_CASTS)) == (BRIEF_SHOWN | BRIEF_CASTS)
+                and meshes[on].vertex_count() > 0
+        else
+            on := self.items[n].mesh
+            casts = on >= 0
+                and on < meshes.len()
+                and self.items[n].alpha > 0.0
+                and self.items[n].casts
+                and meshes[on].vertex_count() > 0
+        if not casts
             # Past every square, and no part of what the light must fit.
             if out.reach[r] != 1.0e30
                 out.reach[r] = 1.0e30
@@ -3286,6 +3377,47 @@ pub fn Scene.casters(
                     or fy > mid.y + reach
                     or ty < mid.y - reach
                     continue
+        out.push(n)
+    out
+
+## What `casters` gives with `placed` and its `reach` as `spans`, from
+## `Places.reach` and `Places.brief` alone: no item is read. `meshes` is how
+## many meshes have boxes.
+pub fn Scene.casters_brief(
+    self,
+    order List[int],
+    meshes int,
+    spans List[float],
+    brief List[int],
+) List[int]
+    mut out := List[int]()
+    if not self.light.shadows
+        return out
+    side, up, along := self.light.frame()
+    across := (if self.shadow_quarters() then SHADOW_SIZE / 2 else SHADOW_SIZE).to_float()
+    middle := self.map_middle(side, up, along, across)
+    reach := self.light.shadow_reach
+    mut bounded := false
+    mut mx := 0.0
+    mut my := 0.0
+    if mid := middle
+        bounded = true
+        mx = mid.x
+        my = mid.y
+    for q in 0..order.len()
+        n := order[q]
+        b := brief[n]
+        if (b & (BRIEF_CLEAR | BRIEF_CASTS)) != BRIEF_CASTS
+            continue
+        if bounded
+            on := brief_mesh(b)
+            if on < 0 or on >= meshes
+                continue
+            if spans[n * 6] > mx + reach
+                or spans[n * 6 + 3] < mx - reach
+                or spans[n * 6 + 1] > my + reach
+                or spans[n * 6 + 4] < my - reach
+                continue
         out.push(n)
     out
 

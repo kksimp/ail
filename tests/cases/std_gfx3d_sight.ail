@@ -138,6 +138,18 @@ fn main()
     scene.items[22].alpha = 1.0
     scene.items[23].mesh = 0
     print("kept, they cast again: {agrees(scene, mut held, meshes, low, high)}")
+    scene.items[30].texture = 2
+    scene.items[31].normals = 3
+    scene.items[32].cutoff = 0.5
+    scene.items[33].shine = 0.4
+    scene.items[34].shader = 1
+    print("kept, pictures and looks changed: {agrees(scene, mut held, meshes, low, high)}")
+    scene.items[30].texture = none
+    scene.items[31].normals = none
+    scene.items[32].cutoff = 0.0
+    scene.items[33].shine = 0.0
+    scene.items[34].shader = none
+    print("kept, and changed back: {agrees(scene, mut held, meshes, low, high)}")
     scene.light.dir = gfx3d.v3(0.5, -0.7, 0.2).unit()
     print("kept, the light turned: {agrees(scene, mut held, meshes, low, high)}")
     scene.camera = gfx3d.camera(gfx3d.v3(4.0, 6.0, -9.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.5)
@@ -207,6 +219,24 @@ fn agrees(
     plain := scene.casters(order, [(low, high)], [false], placed: fresh)
     if scene.casters(order, [(low, high)], [false], placed: held, spans: held.reach) != plain
         return false
+    # The one number an item `place` writes says of every item what the item says, and the passes that
+    # read only it give what the passes over the items give.
+    if scene.light.shadows and scene.casters_brief(order, 1, held.reach, held.brief) != plain
+        return false
+    if held.uses != scene.item_uses() or held.brief.len() != scene.items.len()
+        return false
+    for n in 0..scene.items.len()
+        b := held.brief[n]
+        item := scene.items[n]
+        if gfx3d.brief_mesh(b) != item.mesh.max(-1)
+            or ((b & gfx3d.BRIEF_SHOWN) != 0) != (item.alpha > 0.0)
+            or ((b & gfx3d.BRIEF_CLEAR) != 0) != item.clear()
+            or ((b & gfx3d.BRIEF_CASTS) != 0) != item.casts
+            or ((b & gfx3d.BRIEF_LAYERED) != 0) != (item.layers != none or item.shader != none)
+            return false
+        for count in 0..5
+            if (gfx3d.brief_pictures(b) <= count) != item.pictured(count)
+                return false
     lm := scene.light_matrix(meshes, placed: fresh)
     if scene.light_matrix(meshes, placed: held, spans: held.reach).m != lm.m
         return false

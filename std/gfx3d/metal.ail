@@ -3534,15 +3534,17 @@ fn Metal.fill_order(mut self, scene gfx3d.Scene) bool
     mut q := 0
     mut same := true
     mut clear := List[int]()
-    for n in 0..scene.items.len()
-        on := scene.items[n].mesh
-        if on < 0 or on >= known or scene.items[n].alpha <= 0.0
+    # From `Places.brief`, which `Scene.place` has just written: no item is read.
+    for n in 0..self.places.brief.len()
+        b := self.places.brief[n]
+        on := gfx3d.brief_mesh(b)
+        if on < 0 or on >= known or (b & gfx3d.BRIEF_SHOWN) == 0
             continue
         if self.loaded[on].count <= 0
             continue
-        if self.pictures_late and not scene.items[n].pictured(pictures)
+        if self.pictures_late and gfx3d.brief_pictures(b) > pictures
             continue
-        if scene.items[n].clear()
+        if (b & gfx3d.BRIEF_CLEAR) != 0
             clear.push(n)
             continue
         if q >= had
@@ -3683,7 +3685,6 @@ fn Metal.run(
         msg1(first, "setStoreAction:", 2)
     command := msg0(self.queue, "commandBuffer")
     c0 := time.mono_ns()
-    same := self.fill_order(scene)
     # Where the frame's items are, worked out once for its shadow map, its
     # culling and its records.
     boxes := [(mesh.low, mesh.high) for mesh in self.loaded]
@@ -3691,6 +3692,7 @@ fn Metal.run(
     # Kept from frame to frame: only what moved is placed again, and the
     # records of what stood still are copied (`Scene.plan_kept`).
     scene.place(mut self.places, boxes, bent)
+    same := self.fill_order(scene)
     shadows := scene.light.shadows
     if shadows
         scene.reach(mut self.places, meshes)
@@ -3702,7 +3704,7 @@ fn Metal.run(
     if not (same and view_kept and self.keeps_seen and self.places.moved == 0 and not self.places.fresh)
         self.seen.clear()
         self.places.seen_into(mut self.seen, self.order, sight)
-    casters := scene.casters(self.order, boxes, bent, placed: self.places, spans: spans)
+    casters := scene.casters_brief(self.order, boxes.len(), self.places.reach, self.places.brief)
     self.lamps_now = scene.lamps_in_order()
     if shadows and self.keeps_lamps
         # A lamp that still casts keeps its squares of the map.
