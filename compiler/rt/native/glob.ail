@@ -181,6 +181,33 @@ fn glob_in(prefix str, parts List[str], i int, out int)
     if wild_all and not last
         glob_in(prefix, parts, i + 1, out)
 
+## Windows: the directories before the first wildcard stand in a result as the pattern spells
+## them, `\` included (std.fs.9).
+fn glob_spelled(pattern str, text str, found List[int]) List[int]
+    p := str_addr(text) + 16
+    n := load64(str_addr(text))
+    mut from := 0
+    mut cut := 0
+    for i in 0..n + 1
+        if i == n or load8(p + i) == 47
+            if pol_glob_wild(str_sub(str_addr(text), from, i))
+                break
+            if i < n
+                cut = i
+            from = i + 1
+    if cut <= path_root_len(text)
+        return found
+    lit := str_sub(str_addr(pattern), 0, cut)
+    plain := str_sub(str_addr(text), 0, cut)
+    mut out := List[int]()
+    for k in 0..found.len()
+        s := str_at(found[k])
+        if s == plain or s.starts_with("{plain}/")
+            out.push(str_addr(str_cat(lit, str_sub(str_addr(s), cut, load64(str_addr(s))))))
+        else
+            out.push(found[k])
+    out
+
 ## `fs.glob(pattern)` (std.fs.9).
 fn fs_glob(pattern str) List[int]
     pol_glob(pattern)
@@ -204,4 +231,6 @@ fn fs_glob(pattern str) List[int]
             if not dirs_only or (glob_is_dir(str_at(out[i])) and pol_fs_within(str_at(out[i])))
                 uniq.push(out[i])
     os_succeed()
+    if target() == 3
+        return glob_spelled(pattern, text, uniq)
     uniq
