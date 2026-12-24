@@ -447,8 +447,8 @@ pub fn glow_fragment_words() List[int]
 ## only when the frame's block says so, plus each point light of the block at
 ## set 1, binding 3 and the highlights of a shiny surface. `extras` names the
 ## effects whose code the shader holds, so that a frame without them does not
-## pay for them: `gfx3d.EXTRA_LAMP_SHADOWS`, `EXTRA_HALOS`, `EXTRA_SKY` and
-## `EXTRA_BOUNCE` added up, as `Scene.lit_extras` gives them.
+## pay for them: `gfx3d.EXTRA_LAMP_SHADOWS`, `EXTRA_SKY` and `EXTRA_BOUNCE`
+## added up, as `Scene.lit_extras` gives them.
 pub fn lit_fragment_words(
     glows bool = true,
     layered bool = false,
@@ -844,17 +844,6 @@ fn mesh_fragment(
         clear := shaded
         shaded = fogged(mut m, b, d, lamps, glsl, shaded)
         shaded = emit(mut m, 12, b.v3, [glsl, 46, shaded, clear, thrice(mut m, b, backdrop)])
-        # Behind everything with no sky drawn, the item's own color, which
-        # is the background's: mat.w is -2 (std.gfx3d.59). Then what the air
-        # around the lamps adds on the way.
-        bare := emit(mut m, 169, b.float_t, [
-            emit(mut m, 184, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), lamps.haloc[3]]),
-            b.one,
-            b.zero,
-        ])
-        back_color := emit(mut m, 79, b.v3, [color, color, 0, 1, 2])
-        shaded = emit(mut m, 12, b.v3, [glsl, 46, shaded, back_color, thrice(mut m, b, bare)])
-        shaded = emit(mut m, 129, b.v3, [shaded, emit(mut m, 61, b.v3, [lamps.glow])])
     r := emit(mut m, 81, b.float_t, [shaded, 0])
     g := emit(mut m, 81, b.float_t, [shaded, 1])
     bl := emit(mut m, 81, b.float_t, [shaded, 2])
@@ -1148,6 +1137,9 @@ struct Lamps
     ## the block's member, the whole numbers 0 to 11, and 8.0 and 7.0.
     slots_t int
     slots_n int
+    ## The type of the five vectors of the shafts of light, in their shader
+    ## alone (std.gfx3d.62).
+    shafts_t int
     slots_at int
     nth List[int]
     eight int
@@ -1209,6 +1201,7 @@ fn lamp_ids(mut m Module) Lamps
         high: m.id(),
         slots_t: m.id(),
         slots_n: m.id(),
+        shafts_t: m.id(),
         slots_at: m.id(),
         nth: [m.id() for _ in 0..12],
         eight: m.id(),
@@ -1579,13 +1572,6 @@ fn lamp_light(
     m.op(62, [l.mirrored, nothing])
     m.op(62, [l.glow, nothing])
     m.op(62, [l.i, b.c0])
-    # For halos (std.gfx3d.59): the line of sight from the eye, and how far it
-    # goes: to the surface, or without end for what is behind everything. A
-    # camera that sees along parallel lines (w = 0) shows none.
-    line := emit(mut m, 127, b.v3, [sight])
-    reached := emit(mut m, 12, b.float_t, [glsl, 66, emit(mut m, 131, b.v3, [world, at])])
-    line_far := emit(mut m, 12, b.float_t, [glsl, 46, reached, l.haloc[0], backdrop])
-    has_eye := emit(mut m, 169, b.float_t, [emit(mut m, 186, d.bool_t, [w, b.zero]), b.one, b.zero])
     if (extras & gfx3d.EXTRA_LAMP_SHADOWS) != 0
         lamps_seen(mut m, b, d, l, glsl, world, unit)
     header := m.id()
@@ -1651,72 +1637,6 @@ fn lamp_light(
     k := emit(mut m, 133, b.float_t, [seen, shine])
     was := emit(mut m, 61, b.v3, [l.mirrored])
     m.op(62, [l.mirrored, emit(mut m, 129, b.v3, [was, emit(mut m, 142, b.v3, [color, k])])])
-    if (extras & gfx3d.EXTRA_HALOS) != 0
-        # The lamp's halo: gfx3d.halo_share. GLSL.std.450 Sqrt 31, Atan 18.
-        q := emit(mut m, 131, b.v3, [spot, at])
-        nearest := emit(mut m, 148, b.float_t, [q, line])
-        h2 := emit(mut m, 12, b.float_t, [
-            glsl,
-            40,
-            emit(mut m, 131, b.float_t, [
-                emit(mut m, 148, b.float_t, [q, q]),
-                emit(mut m, 133, b.float_t, [nearest, nearest]),
-            ]),
-            b.zero,
-        ])
-        r2 := emit(mut m, 133, b.float_t, [reach, reach])
-        core := emit(mut m, 133, b.float_t, [l.haloc[1], reach])
-        core2 := emit(mut m, 133, b.float_t, [core, core])
-        half_in := emit(mut m, 12, b.float_t, [glsl, 31, emit(mut m, 12, b.float_t, [
-            glsl,
-            40,
-            emit(mut m, 131, b.float_t, [r2, h2]),
-            b.zero,
-        ])])
-        from_a := emit(mut m, 12, b.float_t, [
-            glsl,
-            40,
-            emit(mut m, 127, b.float_t, [nearest]),
-            emit(mut m, 127, b.float_t, [half_in]),
-        ])
-        to_b := emit(mut m, 12, b.float_t, [
-            glsl,
-            37,
-            emit(mut m, 131, b.float_t, [line_far, nearest]),
-            half_in,
-        ])
-        hh := emit(mut m, 12, b.float_t, [glsl, 31, emit(mut m, 129, b.float_t, [h2, core2])])
-        turned := emit(mut m, 131, b.float_t, [
-            emit(mut m, 12, b.float_t, [glsl, 18, emit(mut m, 136, b.float_t, [to_b, hh])]),
-            emit(mut m, 12, b.float_t, [glsl, 18, emit(mut m, 136, b.float_t, [from_a, hh])]),
-        ])
-        summed := emit(mut m, 131, b.float_t, [emit(mut m, 136, b.float_t, [turned, hh]), emit(
-            mut m,
-            136,
-            b.float_t,
-            [emit(mut m, 131, b.float_t, [to_b, from_a]), emit(mut m, 129, b.float_t, [r2, core2])],
-        )])
-        part := emit(mut m, 133, b.float_t, [
-            emit(mut m, 133, b.float_t, [
-                emit(mut m, 12, b.float_t, [glsl, 40, summed, b.zero]),
-                core,
-            ]),
-            l.haloc[2],
-        ])
-        within := emit(mut m, 169, b.float_t, [
-            emit(mut m, 186, d.bool_t, [to_b, from_a]),
-            part,
-            b.zero,
-        ])
-        halo := emit(mut m, 133, b.float_t, [
-            emit(mut m, 133, b.float_t, [within, has_eye]),
-            emit(mut m, 81, b.float_t, [given, 3]),
-        ])
-        air := emit(mut m, 61, b.v3, [l.glow])
-        m.op(62, [l.glow, emit(mut m, 129, b.v3, [air, emit(mut m, 142, b.v3, [
-            emit(mut m, 79, b.v3, [given, given, 0, 1, 2]),
-            halo,
-        ])])])
     m.op(249, [step])
     m.op(248, [step])
     m.op(62, [l.i, emit(mut m, 128, b.int_t, [i, b.c1])])
@@ -2022,7 +1942,11 @@ fn visible(mut m Module, b Base, d Depth, glsl int, in_s int, lambert int) int
 ## first slot of the frame block whose square it lies in, 8 texels from its
 ## edge, else the last, as `gfx3d.shadow_slots` lays them out.
 fn stepped(mut m Module, b Base, d Depth, l Lamps, glsl int, in_s int, lambert int) int
-    s := emit(mut m, 61, b.v4, [in_s])
+    stepped_at(mut m, b, d, l, glsl, emit(mut m, 61, b.v4, [in_s]), lambert, false)
+
+## `stepped` for the place `s` of the shadow map's space; with `single`, of the
+## one texel there, for the air (std.gfx3d.62).
+fn stepped_at(mut m Module, b Base, d Depth, l Lamps, glsl int, s int, lambert int, single bool) int
     sx := emit(mut m, 81, b.float_t, [s, 0])
     sy := emit(mut m, 81, b.float_t, [s, 1])
     sz := emit(mut m, 81, b.float_t, [s, 2])
@@ -2079,6 +2003,16 @@ fn stepped(mut m Module, b Base, d Depth, l Lamps, glsl int, in_s int, lambert i
     z := emit(mut m, 12, b.float_t, [glsl, 37, deep, b.one])
     less := emit(mut m, 131, b.float_t, [d.base, emit(mut m, 133, b.float_t, [d.slope, lambert])])
     edge := emit(mut m, 131, b.float_t, [z, emit(mut m, 133, b.float_t, [less, chosen[8]])])
+    if single
+        row := emit(mut m, 12, b.int_t, [glsl, 45, at[1], at[3], at[5]])
+        col := emit(mut m, 12, b.int_t, [glsl, 45, at[0], at[2], at[4]])
+        n := emit(mut m, 128, b.int_t, [emit(mut m, 132, b.int_t, [row, d.side]), col])
+        held := emit(mut m, 61, b.float_t, [emit(mut m, 65, d.float_ptr, [d.buffer, b.c0, n])])
+        return emit(mut m, 169, b.float_t, [
+            emit(mut m, 188, d.bool_t, [edge, held]),
+            b.one,
+            b.zero,
+        ])
     mut sum := b.zero
     offsets := [d.near, d.low, d.far]
     for j in offsets
@@ -2615,8 +2549,9 @@ struct Crease
     one int
 
 ## Declares what both shaders share and opens `main`. The picture read is of
-## many samples (`many`), the depth of the frame, or of one.
-fn crease_start(mut m Module, entry int, many bool) Crease
+## many samples (`many`), the depth of the frame, or of one. `marks` are
+## decorations of what the shader declares itself.
+fn crease_start(mut m Module, entry int, many bool, marks List[List[int]] = []) Crease
     c := Crease(
         glsl: m.id(),
         void_t: m.id(),
@@ -2663,6 +2598,9 @@ fn crease_start(mut m Module, entry int, many bool) Crease
     m.op(72, [c.block, 1, 5])
     m.op(72, [c.block, 1, 35, 64])
     m.op(72, [c.block, 1, 7, 16])
+    # What the shader decorates besides: each an opcode and its operands.
+    for mark in marks
+        m.op(mark[0], mark[1..mark.len()])
     m.op(19, [c.void_t])
     m.op(33, [c.fn_t, c.void_t])
     m.op(22, [c.float_t, 32])
@@ -3153,6 +3091,532 @@ pub fn occlusion_blend_fragment_words() List[int]
             sum = emit(mut m, 129, c.float_t, [sum, crease_fetch(mut m, c, false, col, row)])
     mean := emit(mut m, 133, c.float_t, [sum, sixteenth])
     m.op(62, [c.out_c, emit(mut m, 80, c.v4, [mean, mean, mean, c.one])])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)
+
+# ---- Shafts of light (std.gfx3d.62) ----
+
+## The fragment shader that writes, for each texel of the small picture, what
+## the air shows of the sun along its sight line, as a share of the most, and
+## how far the line goes (std.gfx3d.62), as `std.gfx3d.soft` has it in
+## `shine_air`. The depths of the frame's pixels are at set 0, binding 0; the
+## shadow map and the frame block at set 1, bindings 1 and 3, as the lamps'
+## shaders have them; the push constants are `gfx3d.Scene.shaft_pass`.
+pub fn shaft_fragment_words() List[int]
+    air_fragment_words(false)
+
+## The fragment shader that writes, for each texel of the small picture, what
+## the air around the lamps gives its sight line and how far the line goes
+## (std.gfx3d.59), as `std.gfx3d.soft` has it in `glow_air`: the sum of
+## `gfx3d.halo_share` over the frame block's lamps, each worked out only where
+## the line passes within the lamp's reach. Bound as `shaft_fragment_words`;
+## the push constants are `gfx3d.Scene.halo_pass`.
+pub fn halo_fragment_words() List[int]
+    air_fragment_words(true)
+
+fn air_fragment_words(halos bool) List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    floats_t := m.id()
+    buffer_t := m.id()
+    buffer_ptr := m.id()
+    buffer := m.id()
+    float_ptr := m.id()
+    l := lamp_ids(mut m)
+    c := crease_start(mut m, entry, false, marks: [
+        [71, floats_t, 6, 4],
+        [71, buffer_t, 3],
+        [72, buffer_t, 0, 35, 0],
+        [71, buffer, 34, 1],
+        [71, buffer, 33, 1],
+        [72, l.lamp_t, 0, 35, 0],
+        [72, l.lamp_t, 1, 35, 16],
+        [71, l.lamps_t, 6, 32],
+        [71, l.frame_t, 3],
+        [72, l.frame_t, 0, 35, 0],
+        [72, l.frame_t, 1, 35, 16],
+        [72, l.frame_t, 2, 35, 32],
+        [72, l.frame_t, 3, 35, 1056],
+        [72, l.frame_t, 4, 35, 1072],
+        [72, l.frame_t, 5, 35, 1088],
+        [72, l.frame_t, 6, 35, 1104],
+        [71, l.slots_t, 6, 16],
+        [72, l.frame_t, 7, 35, 1120],
+        [72, l.frame_t, 8, 35, 1312],
+        [71, l.shafts_t, 6, 16],
+        [72, l.frame_t, 9, 35, 1328],
+        [71, l.frame, 34, 1],
+        [71, l.frame, 33, 3],
+    ])
+    c2 := crease_int(mut m, c, 2)
+    c3 := crease_int(mut m, c, 3)
+    c4 := crease_int(mut m, c, 4)
+    b := Base(
+        void_t: c.void_t,
+        fn_t: c.fn_t,
+        float_t: c.float_t,
+        v3: c.v3,
+        v4: c.v4,
+        mat4: c.mat4,
+        block: c.block,
+        push_block: c.block_ptr,
+        push_var: c.push,
+        int_t: c.int_t,
+        push_v4: c.push_v4,
+        push_mat4: c.push_mat4,
+        c0: c.c0,
+        c1: c.c1,
+        c2: c2,
+        c3: c3,
+        c4: c4,
+        one: c.one,
+        zero: c.zero,
+    )
+    d := Depth(
+        bool_t: c.bool_t,
+        floats_t: floats_t,
+        buffer_t: buffer_t,
+        buffer_ptr: buffer_ptr,
+        buffer: buffer,
+        float_ptr: float_ptr,
+        in_v4: c.in_v4,
+        low: c.c0,
+        high: crease_int(mut m, c, 2047),
+        near: crease_int(mut m, c, 0xFFFFFFFF),
+        far: c.c1,
+        side: crease_int(mut m, c, 2048),
+        half: crease_float(mut m, c, 0x44800000),
+        ninth: crease_float(mut m, c, 0x3DE38E39),
+        base: crease_float(mut m, c, 0x3BF5C28F),
+        slope: crease_float(mut m, c, 0x3BC49BA6),
+    )
+    m.op(29, [floats_t, c.float_t])
+    m.op(30, [buffer_t, floats_t])
+    m.op(32, [buffer_ptr, 2, buffer_t])
+    m.op(59, [buffer_ptr, buffer, 2])
+    m.op(32, [float_ptr, 2, c.float_t])
+    # The frame block as `declare_lamps` has it, and the shafts' five vectors.
+    m.op(43, [c.int_t, l.count, 32])
+    m.op(30, [l.lamp_t, c.v4, c.v4])
+    m.op(28, [l.lamps_t, l.lamp_t, l.count])
+    m.op(43, [c.int_t, l.slots_n, 12])
+    m.op(28, [l.slots_t, c.v4, l.slots_n])
+    shafts_n := crease_int(mut m, c, 5)
+    m.op(28, [l.shafts_t, c.v4, shafts_n])
+    m.op(43, [c.int_t, l.slots_at, 7])
+    for k, id in l.nth.enumerate()
+        m.op(43, [c.int_t, id, k])
+    m.op(43, [c.float_t, l.eight, 0x41000000])
+    m.op(43, [c.float_t, l.seven, 0x40E00000])
+    m.op(30, [
+        l.frame_t,
+        c.v4,
+        c.v4,
+        l.lamps_t,
+        c.v4,
+        c.v4,
+        c.v4,
+        c.v4,
+        l.slots_t,
+        c.v4,
+        l.shafts_t,
+    ])
+    m.op(32, [l.frame_ptr, 2, l.frame_t])
+    m.op(59, [l.frame_ptr, l.frame, 2])
+    m.op(32, [l.u_v4, 2, c.v4])
+    two := crease_float(mut m, c, 0x40000000)
+    half := crease_float(mut m, c, 0x3F000000)
+    quarter := crease_float(mut m, c, 0x3E800000)
+    three_quarters := crease_float(mut m, c, 0x3F400000)
+    sixteenth := crease_float(mut m, c, 0x3D800000)
+    steps := crease_float(mut m, c, float_bits32(gfx3d.SHAFT_STEPS.to_float()))
+    tiny := crease_float(mut m, c, 0x1E3CE508)
+    shrink := crease_int(mut m, c, gfx3d.SHAFT_SHRINK)
+    middle := crease_int(mut m, c, gfx3d.SHAFT_SHRINK / 2)
+    core_share := crease_float(mut m, c, float_bits32(gfx3d.HALO_CORE))
+    over_pi := crease_float(mut m, c, 0x3EA2F983)
+    nth := [crease_int(mut m, c, k) for k in 0..gfx3d.MAX_POINT_LIGHTS]
+    m.op(54, [c.void_t, entry, 0, c.fn_t])
+    mut block := m.id()
+    m.op(248, [block])
+    back := emit(mut m, 61, c.mat4, [emit(mut m, 65, c.push_mat4, [c.push, c.c0])])
+    how := emit(mut m, 61, c.v4, [emit(mut m, 65, c.push_v4, [c.push, c.c1, c.c0])])
+    w := emit(mut m, 81, c.float_t, [how, 2])
+    h := emit(mut m, 81, c.float_t, [how, 3])
+    sizes := [emit(mut m, 136, c.float_t, [two, w]), emit(mut m, 136, c.float_t, [two, h])]
+    at := emit(mut m, 61, c.v4, [c.coord])
+    # The texel, and the pixel it stands for: the one at its middle.
+    i := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 0])])
+    j := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 1])])
+    mut pixel := List[int]()
+    for n, size in [(i, w), (j, h)]
+        last := emit(mut m, 130, c.int_t, [emit(mut m, 110, c.int_t, [size]), c.c1])
+        pixel.push(emit(mut m, 12, c.int_t, [
+            c.glsl,
+            39,
+            emit(mut m, 128, c.int_t, [emit(mut m, 132, c.int_t, [n, shrink]), middle]),
+            last,
+        ]))
+    deep := crease_fetch(mut m, c, false, pixel[0], pixel[1])
+    # The shafts look through the pixel's middle, the halos through the
+    # texel's, which is that pixel's corner.
+    shift := if halos then c.zero else half
+    cx := emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [pixel[0]]), shift])
+    cy := emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [pixel[1]]), shift])
+    p := crease_place(mut m, c, back, sizes, cx, cy, deep)
+    eye := emit(mut m, 61, c.v4, [emit(mut m, 65, l.u_v4, [l.frame, c.c0])])
+    way := emit(mut m, 131, c.v3, [p, emit(mut m, 79, c.v3, [eye, eye, 0, 1, 2])])
+    reached := emit(mut m, 12, c.float_t, [c.glsl, 66, way])
+    far := emit(mut m, 12, c.float_t, [c.glsl, 40, reached, tiny])
+    if halos
+        # For each lamp: gfx3d.halo_share, behind a branch that leaves out a
+        # lamp the frame does not have, one with no halo and one whose reach
+        # the line never enters. GLSL.std.450 FMax 40, FMin 37, Sqrt 31, Atan
+        # 18; OpLogicalAnd 167, OpSelectionMerge 247, OpPhi 245.
+        towards := emit(mut m, 142, c.v3, [way, emit(mut m, 136, c.float_t, [c.one, far])])
+        eye3 := emit(mut m, 79, c.v3, [eye, eye, 0, 1, 2])
+        flags := emit(mut m, 61, c.v4, [emit(mut m, 65, l.u_v4, [l.frame, c.c1])])
+        count := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [flags, 0])])
+        mut air := emit(mut m, 80, c.v3, [c.zero, c.zero, c.zero])
+        last := emit(mut m, 61, c.v4, [emit(mut m, 65, c.push_v4, [c.push, c.c1, c3])])
+        spread := emit(mut m, 81, c.float_t, [last, 1])
+        for n in 0..gfx3d.MAX_POINT_LIGHTS
+            place := emit(mut m, 61, c.v4, [emit(mut m, 65, l.u_v4, [l.frame, c2, nth[n], c.c0])])
+            given := emit(mut m, 61, c.v4, [emit(mut m, 65, l.u_v4, [l.frame, c2, nth[n], c.c1])])
+            q := emit(mut m, 131, c.v3, [emit(mut m, 79, c.v3, [place, place, 0, 1, 2]), eye3])
+            nearest := emit(mut m, 148, c.float_t, [q, towards])
+            h2 := emit(mut m, 12, c.float_t, [
+                c.glsl,
+                40,
+                emit(mut m, 131, c.float_t, [
+                    emit(mut m, 148, c.float_t, [q, q]),
+                    emit(mut m, 133, c.float_t, [nearest, nearest]),
+                ]),
+                c.zero,
+            ])
+            reach := emit(mut m, 12, c.float_t, [
+                c.glsl,
+                40,
+                emit(mut m, 81, c.float_t, [place, 3]),
+                tiny,
+            ])
+            r2 := emit(mut m, 133, c.float_t, [reach, reach])
+            strength := emit(mut m, 81, c.float_t, [given, 3])
+            wanted := emit(mut m, 167, c.bool_t, [
+                emit(mut m, 167, c.bool_t, [
+                    emit(mut m, 177, c.bool_t, [nth[n], count]),
+                    emit(mut m, 186, c.bool_t, [strength, c.zero]),
+                ]),
+                emit(mut m, 184, c.bool_t, [h2, r2]),
+            ])
+            inside := m.id()
+            after := m.id()
+            m.op(247, [after, 0])
+            m.op(250, [wanted, inside, after])
+            m.op(248, [inside])
+            core := emit(mut m, 133, c.float_t, [core_share, reach])
+            wide := emit(mut m, 12, c.float_t, [c.glsl, 40, core, emit(mut m, 133, c.float_t, [
+                spread,
+                emit(mut m, 12, c.float_t, [c.glsl, 66, q]),
+            ])])
+            core2 := emit(mut m, 133, c.float_t, [wide, wide])
+            half_in := emit(mut m, 12, c.float_t, [c.glsl, 31, emit(
+                mut m,
+                131,
+                c.float_t,
+                [r2, h2],
+            )])
+            from_a := emit(mut m, 12, c.float_t, [
+                c.glsl,
+                40,
+                emit(mut m, 127, c.float_t, [nearest]),
+                emit(mut m, 127, c.float_t, [half_in]),
+            ])
+            to_b := emit(mut m, 12, c.float_t, [
+                c.glsl,
+                37,
+                emit(mut m, 131, c.float_t, [far, nearest]),
+                half_in,
+            ])
+            hh := emit(mut m, 12, c.float_t, [c.glsl, 31, emit(mut m, 129, c.float_t, [h2, core2])])
+            turned := emit(mut m, 131, c.float_t, [
+                emit(mut m, 12, c.float_t, [c.glsl, 18, emit(mut m, 136, c.float_t, [to_b, hh])]),
+                emit(mut m, 12, c.float_t, [c.glsl, 18, emit(mut m, 136, c.float_t, [from_a, hh])]),
+            ])
+            summed := emit(mut m, 131, c.float_t, [emit(mut m, 136, c.float_t, [turned, hh]), emit(
+                mut m,
+                136,
+                c.float_t,
+                [
+                    emit(mut m, 131, c.float_t, [to_b, from_a]),
+                    emit(mut m, 129, c.float_t, [r2, core2]),
+                ],
+            )])
+            part := emit(mut m, 133, c.float_t, [
+                emit(mut m, 133, c.float_t, [
+                    emit(mut m, 12, c.float_t, [c.glsl, 40, summed, c.zero]),
+                    core,
+                ]),
+                emit(mut m, 133, c.float_t, [over_pi, strength]),
+            ])
+            within := emit(mut m, 169, c.float_t, [
+                emit(mut m, 186, c.bool_t, [to_b, from_a]),
+                part,
+                c.zero,
+            ])
+            more := emit(mut m, 129, c.v3, [air, emit(mut m, 142, c.v3, [
+                emit(mut m, 79, c.v3, [given, given, 0, 1, 2]),
+                within,
+            ])])
+            m.op(249, [after])
+            m.op(248, [after])
+            air = emit(mut m, 245, c.v3, [more, inside, air, block])
+            block = after
+        m.op(62, [c.out_c, emit(mut m, 80, c.v4, [
+            emit(mut m, 81, c.float_t, [air, 0]),
+            emit(mut m, 81, c.float_t, [air, 1]),
+            emit(mut m, 81, c.float_t, [air, 2]),
+            reached,
+        ])])
+        m.op(253, [])
+        m.op(56, [])
+        return finish(m)
+    # gfx3d.shaft_block: the eye in the map's space and the reach, the way
+    # the sun's light travels, and the three columns that take a step in the
+    # world to one in the map's space.
+    mut rows := List[int]()
+    for k in 0..5
+        rows.push(emit(mut m, 61, c.v4, [emit(mut m, 65, l.u_v4, [l.frame, l.nth[9], l.nth[k]])]))
+    from := rows[0]
+    reach := emit(mut m, 81, c.float_t, [from, 3])
+    lit_far := emit(mut m, 12, c.float_t, [c.glsl, 37, far, reach])
+    # Where the texel asks first: gfx3d.shaft_start. OpBitwiseXor 198,
+    # OpBitwiseAnd 199, OpShiftLeftLogical 196, OpShiftRightLogical 194,
+    # OpBitwiseOr 197, OpConvertSToF 111.
+    mixed := emit(mut m, 198, c.int_t, [i, j])
+    turn := emit(mut m, 197, c.int_t, [
+        emit(mut m, 197, c.int_t, [
+            emit(mut m, 196, c.int_t, [emit(mut m, 199, c.int_t, [mixed, c.c1]), c3]),
+            emit(mut m, 196, c.int_t, [emit(mut m, 199, c.int_t, [j, c.c1]), c2]),
+        ]),
+        emit(mut m, 197, c.int_t, [emit(mut m, 199, c.int_t, [mixed, c2]), emit(
+            mut m,
+            194,
+            c.int_t,
+            [emit(mut m, 199, c.int_t, [j, c2]), c.c1],
+        )]),
+    ])
+    start := emit(mut m, 133, c.float_t, [
+        emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [turn]), half]),
+        sixteenth,
+    ])
+    # One step in the map's space: the step in the world through the columns.
+    per := emit(mut m, 136, c.float_t, [emit(mut m, 136, c.float_t, [lit_far, far]), steps])
+    step := emit(mut m, 142, c.v3, [way, per])
+    mut along := emit(mut m, 142, c.v4, [rows[2], emit(mut m, 81, c.float_t, [step, 0])])
+    along = emit(mut m, 129, c.v4, [along, emit(mut m, 142, c.v4, [rows[3], emit(
+        mut m,
+        81,
+        c.float_t,
+        [step, 1],
+    )])])
+    along = emit(mut m, 129, c.v4, [along, emit(mut m, 142, c.v4, [rows[4], emit(
+        mut m,
+        81,
+        c.float_t,
+        [step, 2],
+    )])])
+    mut place := emit(mut m, 129, c.v4, [from, emit(mut m, 142, c.v4, [along, start])])
+    mut seen := c.zero
+    for k in 0..gfx3d.SHAFT_STEPS
+        if k > 0
+            place = emit(mut m, 129, c.v4, [place, along])
+        seen = emit(mut m, 129, c.float_t, [seen, stepped_at(
+            mut m,
+            b,
+            d,
+            l,
+            c.glsl,
+            place,
+            c.one,
+            true,
+        )])
+    # gfx3d.shaft_glare: 0.25 + 0.75 * max(0, -towards . dir) ^ 4.
+    sun := emit(mut m, 79, c.v3, [rows[1], rows[1], 0, 1, 2])
+    facing := emit(mut m, 12, c.float_t, [
+        c.glsl,
+        40,
+        emit(mut m, 127, c.float_t, [emit(mut m, 136, c.float_t, [
+            emit(mut m, 148, c.float_t, [way, sun]),
+            far,
+        ])]),
+        c.zero,
+    ])
+    square := emit(mut m, 133, c.float_t, [facing, facing])
+    glare := emit(mut m, 129, c.float_t, [quarter, emit(mut m, 133, c.float_t, [
+        three_quarters,
+        emit(mut m, 133, c.float_t, [square, square]),
+    ])])
+    k := emit(mut m, 133, c.float_t, [
+        emit(mut m, 133, c.float_t, [glare, emit(mut m, 136, c.float_t, [seen, steps])]),
+        emit(mut m, 136, c.float_t, [lit_far, reach]),
+    ])
+    m.op(62, [c.out_c, emit(mut m, 80, c.v4, [k, reached, c.zero, c.one])])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)
+
+## The fragment shader that adds the air's light to the frame
+## (std.gfx3d.62): each pixel takes the 5 by 5 texels of the small picture
+## around it, each by `gfx3d.shaft_fit` of its distance, as `std.gfx3d.soft`
+## has it in `shine_air`. The small picture is at set 0, binding 0, the depths
+## of the frame's pixels at set 2, binding 0; the push constants are
+## `gfx3d.Scene.shaft_pass` with the eye after the color.
+pub fn shaft_add_fragment_words() List[int]
+    air_add_fragment_words(false)
+
+## The fragment shader that adds the halos to the frame (std.gfx3d.59): each
+## pixel takes the four texels of the small picture around it, each by how
+## near it lies and by `gfx3d.shaft_fit` of its distance, as `std.gfx3d.soft`
+## has it in `glow_air`. Bound as `shaft_add_fragment_words`.
+pub fn halo_add_fragment_words() List[int]
+    air_add_fragment_words(true)
+
+fn air_add_fragment_words(halos bool) List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    depths := m.id()
+    c := crease_start(mut m, entry, false, marks: [[71, depths, 34, 2], [71, depths, 33, 0]])
+    m.op(59, [c.sampled_ptr, depths, 0])
+    c2 := crease_int(mut m, c, 2)
+    minus := crease_int(mut m, c, 0xFFFFFFFF)
+    two := crease_float(mut m, c, 0x40000000)
+    fiftieth := crease_float(mut m, c, 0x3CA3D70A)
+    tiny := crease_float(mut m, c, 0x1E3CE508)
+    shrink := crease_float(mut m, c, float_bits32(1.0 / gfx3d.SHAFT_SHRINK.to_float()))
+    half := crease_float(mut m, c, 0x3F000000)
+    taps := if halos then 2 else 5
+    m.op(54, [c.void_t, entry, 0, c.fn_t])
+    m.op(248, [m.id()])
+    back := emit(mut m, 61, c.mat4, [emit(mut m, 65, c.push_mat4, [c.push, c.c0])])
+    how := emit(mut m, 61, c.v4, [emit(mut m, 65, c.push_v4, [c.push, c.c1, c.c0])])
+    small := emit(mut m, 61, c.v4, [emit(mut m, 65, c.push_v4, [c.push, c.c1, c.c1])])
+    more := emit(mut m, 61, c.v4, [emit(mut m, 65, c.push_v4, [c.push, c.c1, c2])])
+    sizes := [
+        emit(mut m, 136, c.float_t, [two, emit(mut m, 81, c.float_t, [how, 2])]),
+        emit(mut m, 136, c.float_t, [two, emit(mut m, 81, c.float_t, [how, 3])]),
+    ]
+    at := emit(mut m, 61, c.v4, [c.coord])
+    cx := emit(mut m, 81, c.float_t, [at, 0])
+    cy := emit(mut m, 81, c.float_t, [at, 1])
+    x := emit(mut m, 110, c.int_t, [cx])
+    y := emit(mut m, 110, c.int_t, [cy])
+    # The pixel's own distance from the eye, from the depths.
+    held := emit(mut m, 61, c.sampled_t, [depths])
+    texel := emit(mut m, 95, c.v4, [
+        emit(mut m, 100, c.image_t, [held]),
+        emit(mut m, 80, c.iv2, [x, y]),
+        0x2,
+        c.c0,
+    ])
+    p := crease_place(mut m, c, back, sizes, cx, cy, emit(mut m, 81, c.float_t, [texel, 0]))
+    eye := emit(mut m, 79, c.v3, [more, more, 1, 2, 3])
+    far := emit(mut m, 12, c.float_t, [c.glsl, 66, emit(mut m, 131, c.v3, [p, eye])])
+    slack := emit(mut m, 133, c.float_t, [fiftieth, far])
+    # For x and for y: the five texels and what each counts.
+    mut places := List[List[int]]()
+    mut counts := List[List[int]]()
+    for axis in 0..2
+        last := emit(mut m, 130, c.int_t, [
+            emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [small, axis])]),
+            c.c1,
+        ])
+        u := emit(mut m, 131, c.float_t, [
+            emit(mut m, 133, c.float_t, [emit(mut m, 81, c.float_t, [at, axis]), shrink]),
+            if halos then half else c.one,
+        ])
+        floor := emit(mut m, 12, c.float_t, [c.glsl, 8, u])
+        whole := emit(mut m, 110, c.int_t, [floor])
+        first := if halos then whole else emit(mut m, 128, c.int_t, [whole, minus])
+        along := emit(mut m, 131, c.float_t, [u, floor])
+        mut five := List[int]()
+        mut n := first
+        for k in 0..taps
+            if k > 0
+                n = emit(mut m, 128, c.int_t, [n, c.c1])
+            five.push(emit(mut m, 12, c.int_t, [c.glsl, 45, n, c.c0, last]))
+        places.push(five)
+        before := emit(mut m, 131, c.float_t, [c.one, along])
+        counts.push(if halos then [before, along] else [before, c.one, c.one, c.one, along])
+    if halos
+        # The four texels, each by both of its counts; the distance is the
+        # texel's fourth number and the light its first three.
+        mut light := emit(mut m, 80, c.v3, [c.zero, c.zero, c.zero])
+        mut total := c.zero
+        for row in 0..2
+            for col in 0..2
+                seen := crease_texel(mut m, c, false, places[0][col], places[1][row])
+                apart := emit(mut m, 12, c.float_t, [c.glsl, 4, emit(mut m, 131, c.float_t, [
+                    far,
+                    emit(mut m, 81, c.float_t, [seen, 3]),
+                ])])
+                fit := emit(mut m, 136, c.float_t, [
+                    emit(mut m, 133, c.float_t, [counts[0][col], counts[1][row]]),
+                    emit(mut m, 12, c.float_t, [
+                        c.glsl,
+                        40,
+                        emit(mut m, 129, c.float_t, [slack, apart]),
+                        tiny,
+                    ]),
+                ])
+                light = emit(mut m, 129, c.v3, [light, emit(mut m, 142, c.v3, [
+                    emit(mut m, 79, c.v3, [seen, seen, 0, 1, 2]),
+                    fit,
+                ])])
+                total = emit(mut m, 129, c.float_t, [total, fit])
+        shared := emit(mut m, 142, c.v3, [light, emit(mut m, 136, c.float_t, [c.one, emit(
+            mut m,
+            12,
+            c.float_t,
+            [c.glsl, 40, total, tiny],
+        )])])
+        m.op(62, [c.out_c, emit(mut m, 80, c.v4, [shared, c.zero])])
+        m.op(253, [])
+        m.op(56, [])
+        return finish(m)
+    mut sum := c.zero
+    mut weight := c.zero
+    for row in 0..5
+        for col in 0..5
+            seen := crease_texel(mut m, c, false, places[0][col], places[1][row])
+            apart := emit(mut m, 12, c.float_t, [c.glsl, 4, emit(mut m, 131, c.float_t, [far, emit(
+                mut m,
+                81,
+                c.float_t,
+                [seen, 1],
+            )])])
+            mut fit := emit(mut m, 136, c.float_t, [counts[1][row], emit(mut m, 12, c.float_t, [
+                c.glsl,
+                40,
+                emit(mut m, 129, c.float_t, [slack, apart]),
+                tiny,
+            ])])
+            if col == 0 or col == 4
+                fit = emit(mut m, 133, c.float_t, [fit, counts[0][col]])
+            sum = emit(mut m, 129, c.float_t, [sum, emit(mut m, 133, c.float_t, [
+                emit(mut m, 81, c.float_t, [seen, 0]),
+                fit,
+            ])])
+            weight = emit(mut m, 129, c.float_t, [weight, fit])
+    k := emit(mut m, 136, c.float_t, [sum, emit(mut m, 12, c.float_t, [c.glsl, 40, weight, tiny])])
+    color := emit(mut m, 80, c.v3, [
+        emit(mut m, 81, c.float_t, [small, 2]),
+        emit(mut m, 81, c.float_t, [small, 3]),
+        emit(mut m, 81, c.float_t, [more, 0]),
+    ])
+    lit := emit(mut m, 142, c.v3, [color, k])
+    m.op(62, [c.out_c, emit(mut m, 80, c.v4, [lit, c.zero])])
     m.op(253, [])
     m.op(56, [])
     finish(m)

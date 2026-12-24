@@ -1,0 +1,58 @@
+# rules: std.sqlite.7, std.sqlite.8, std.sqlite.9, std.sqlite.16, std.sqlite.17, std.sqlite.18, std.sqlite.21
+## CREATE TABLE texts with comments, quoted names, repeated keys and a descending key, and keys that
+## compare numbers. The file and the expected output are made by SQLite: tests/sqlite/gen_schema.py.
+use std.sqlite
+
+fn table(d sqlite.Database, name str) ! sqlite.SqliteError
+    print("{name}: {d.columns(name)?.join("; ")}")
+    for r in d.scan(name)?
+        print("  {r.rowid}: {r.line(", ")}")
+    mut made := List[str]()
+    for e in d.schema()
+        if e.kind == "index" and e.table == name
+            made.push(e.name)
+    print("  indexes: {made.join(", ")}")
+
+fn put(mut w sqlite.Writer, name str, vals List[sqlite.SqlValue]) str
+    _ := w.insert(name, vals) else err
+        return "{err}"
+    "ok"
+
+fn main() !
+    first := sqlite.open_file("tests/sqlite/schema.db")?
+    # Written again from its rows, the file reads the same.
+    d := first.edit()?.database()?
+    for t in d.tables()
+        table(d, t)?
+        same := d.scan(t)? == first.scan(t)? and d.columns(t)? == first.columns(t)?
+        if not same
+            print("{t} changed")
+
+    mut w := sqlite.create()
+    w.create_table("CREATE TABLE nums(v UNIQUE)")?
+    big := 9007199254740992
+    keys := [
+        sqlite.SqlValue.Int(n: 2),
+        sqlite.SqlValue.Real(x: 2.0),
+        sqlite.SqlValue.Real(x: 0.0),
+        sqlite.SqlValue.Real(x: -0.0),
+        sqlite.SqlValue.Int(n: 0),
+        sqlite.SqlValue.Real(x: big.to_float()),
+        sqlite.SqlValue.Int(n: big + 1),
+        sqlite.SqlValue.Int(n: big),
+        sqlite.SqlValue.Int(n: big - 1),
+    ]
+    for k in keys
+        print("{k.show()}: {put(mut w, "nums", [k])}")
+    entries := w.database()?.index_entries("sqlite_autoindex_nums_1")?
+    print(entries.map(|r| r.line("")).join(", "))
+
+    w.create_table("CREATE TABLE strict_t(a INT, b TEXT) STRICT")?
+    rows := [
+        [sqlite.SqlValue.Text(s: "7"), sqlite.SqlValue.Int(n: 5)],
+        [sqlite.SqlValue.Text(s: "x"), sqlite.SqlValue.Text(s: "y")],
+        [sqlite.SqlValue.Int(n: 1), sqlite.SqlValue.Blob(b: b"\x01")],
+    ]
+    for r in rows
+        said := put(mut w, "strict_t", r)
+        print(if said == "ok" then w.scan("strict_t")?[0].line(", ") else said)

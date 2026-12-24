@@ -14,10 +14,12 @@ mkdir "$t/repo" "$t/app"
 sha="$(git -C "$t/repo" rev-parse HEAD)"
 printf 'package app\ndep geo git file://%s/repo rev %s\n' "$t" "$sha" > "$t/app/ail.pkg"
 printf 'use geo.shapes\nfn main()\n    print(shapes.hi())\n' > "$t/app/main.ail"
-AIL_PKG_FROZEN=1 ./ail run compiler load "$t/app/main.ail" 2>&1 | grep -q 'mod.pkg.8' || { echo "FAIL frozen without a lock"; exit 1; }
+out="$(AIL_PKG_FROZEN=1 ./ail run compiler load "$t/app/main.ail" 2>&1 || true)"
+grep -q 'mod.pkg.8' <<< "$out" || { echo "FAIL frozen without a lock"; exit 1; }
 AIL_PKG_WRITE_LOCK=1 ./ail run compiler load "$t/app/main.ail" >/dev/null
 grep -q "commit $sha" "$t/app/ail.lock" || { echo "FAIL lock not written"; exit 1; }
-AIL_PKG_FROZEN=1 AIL_PKG_OFFLINE=1 ./ail run compiler load "$t/app/main.ail" 2>&1 | grep -q 'mod.pkg' && { echo "FAIL locked cache refused"; exit 1; }
+out="$(AIL_PKG_FROZEN=1 AIL_PKG_OFFLINE=1 ./ail run compiler load "$t/app/main.ail" 2>&1 || true)"
+grep -q 'mod.pkg' <<< "$out" && { echo "FAIL locked cache refused"; exit 1; }
 [ "$(AIL_NATIVE_CLI=1 ./ail run "$t/app/main.ail" 2>&1)" = hi ] || { echo "FAIL native run"; exit 1; }
-cp -r "$t/app" "$t/app2" && rm "$t/app2/ail.lock" && (cd "$t/app2" && AIL_NATIVE_CLI=1 "$root/ail" pkg update | grep -q "locked geo $sha") || { echo "FAIL pkg update"; exit 1; }
+cp -r "$t/app" "$t/app2" && rm "$t/app2/ail.lock" && out="$(cd "$t/app2" && AIL_NATIVE_CLI=1 "$root/ail" pkg update)" && grep -q "locked geo $sha" <<< "$out" || { echo "FAIL pkg update"; exit 1; }
 echo "pkg-git ok"

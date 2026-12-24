@@ -112,7 +112,7 @@ talk() { # port args...
 expect() { # name pattern port args...
   local name=$1 pat=$2; shift 2
   out=$(talk "$@")
-  echo "$out" | grep -q -- "$pat" || fail "$name" "$out"
+  grep -q -- "$pat" <<< "$out" || fail "$name" "$out"
   echo "ok   $name"
 }
 # SNI (std.net.97).
@@ -161,8 +161,8 @@ expect "ocsp stapled" "OCSP Response Status: successful" "$base" -servername a.t
 expect "ocsp stapled 1.2" "OCSP Response Status: successful" "$base" -servername a.test -status -tls1_2
 expect "ocsp only when asked" "subject=CN *= *a$" "$base" -servername a.test
 out=$(talk "$base" -servername x.b.test -status)
-echo "$out" | grep -q "sni=x.b.test" || fail "ocsp not for other pairs" "$out"
-if echo "$out" | grep -q "OCSP Response Status"; then fail "ocsp not for other pairs" "$out"; fi
+grep -q "sni=x.b.test" <<< "$out" || fail "ocsp not for other pairs" "$out"
+if grep -q "OCSP Response Status" <<< "$out"; then fail "ocsp not for other pairs" "$out"; fi
 echo "ok   ocsp not for other pairs"
 # Client certificates (std.net.102), required, over TLS 1.3 and 1.2.
 m=$((base + 3))
@@ -177,7 +177,7 @@ expect "mtls none 1.2" "alert handshake failure" "$m" -servername a.test -tls1_2
 expect "mtls rsa pkcs1 1.2" "client=bob" "$m" -servername a.test -cert "$tmp/bob.pem" -key "$tmp/bob.key" -tls1_2 -client_sigalgs RSA+SHA256
 if command -v curl > /dev/null; then
   out=$(curl -sS --max-time 10 --cacert "$tmp/ca.pem" --tls-max 1.2 "https://localhost:$base/" 2>&1 || true)
-  echo "$out" | grep -q "tls=1.2" || fail "curl --tls-max 1.2" "$out"
+  grep -q "tls=1.2" <<< "$out" || fail "curl --tls-max 1.2" "$out"
   echo "ok   curl --tls-max 1.2"
 fi
 echo "server-more-check: all passed"

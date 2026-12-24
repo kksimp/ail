@@ -53,4 +53,11 @@ the sky's item gets `environment`. The CPU renderer reads the two pictures where
   pixels. Things that move are mirrored where they were at the last capture.
 - The capture draws what the scene draws, the sky, halos and lamps' shadows included, without ambient occlusion and
   bloom.
+- Six frames at once are a visible hitch (166 to 611 ms measured on an RTX 3070, most of it building again what
+  the full-size frames had made, because the renderer kept one size's targets). Amended 2026-12-23:
+  `Renderer.capture_side` draws one side, so a game spreads the six over six frames, and Vulkan keeps the targets,
+  ambient occlusion and bloom of the size drawn before the current one, so two sizes taking turns build nothing.
+  Rejected: a capture that runs itself over later frames inside the renderer (the game could not say which frames
+  may carry it, and the pictures would arrive through a callback or a poll), and drawing the six sides in one pass
+  with layered rendering (a second set of pipelines and not on Metal as written).
 - Vulkan's frame set has five bindings.

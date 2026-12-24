@@ -46,6 +46,7 @@ lzr 12 MB, one thread:
 |---|---:|---:|---|
 | Ryzen 9 5900X (WSL2), medians of 7, three runs | 1.19 s | 1.03 s | 13% faster |
 | cloud Xeon 2.1 GHz | 2.16 s | 1.65 s | 12.82 G -> 15.06 G instructions; gcc -O2 lzr.c 2.09 s |
+| Apple M2 (load 3 to 5 while it ran), medians of 7 | 1.17 s | 1.01 s | 14% faster; gcc -O2 lzr.c 1.11 s |
 
 lzr executes 17% more instructions and is faster: a match of five elements now costs the set-up of a pass
 instead of two scalar turns, and loses the mispredicted exit of a short counted run. Instruction counts are the
@@ -70,7 +71,27 @@ absent) show no slower row in the cloud. Of the other 35 perfbench programs, 34 
 one (regex_scan) differs by 802 instructions in 2.4 G. Outputs are the same everywhere. The compiler built with
 the pass is 0.18% larger and no slower.
 
+The same micro benchmark on the M2 (a pass is two 16-byte halves there), before / after:
+
+| run | find `u8` | match `u8` | find `int` | match `int` | find `i32` | find `char` |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2.3 / 2.2 | 2.5 / 2.7 | 2.2 / 2.2 | 2.6 / 2.7 | 1.7 / 1.9 | 1.8 / 1.9 |
+| 4 | 7.2 / 7.7 | 8.6 / 9.5 | 6.7 / 7.8 | 8.7 / 9.5 | 6.4 / 7.3 | 6.5 / 7.6 |
+| 16 | 9.4 / 7.8 | 10.7 / 8.4 | 8.8 / 12.0 | 10.2 / 13.7 | 8.7 / 9.3 | 9.1 / 10.6 |
+| 64 | 17.5 / 9.6 | 18.6 / 10.4 | 16.1 / 18.0 | 19.0 / 21.0 | 16.1 / 12.5 | 15.6 / 18.5 |
+| 256 | 50.8 / 12.3 | 61.1 / 13.6 | 50.0 / 47.2 | 60.4 / 55.7 | 50.5 / 29.0 | 48.6 / 47.4 |
+| 4096 | 967 / 150 | 1633 / 190 | 1045 / 922 | 1604 / 1110 | 990 / 452 | 980 / 899 |
+
+Bytes gain from 8 elements on, as on x86-64. For 8-byte elements a 16-byte half holds two, and the micro
+benchmark is slower between 4 and 64 elements (up to 3.5 ns a call at 16) and ahead only on long runs; lzr,
+whose match loop compares 8-byte elements in runs of 3 to 10, is still 14% faster on the same machine, so the
+pass stays on for them (see the rejected alternative below).
+
 ## Rejected alternatives
+
+- **No passes over 8-byte elements on ARM64** (two elements a half): removes the micro benchmark's slower rows
+  on the M2 and with them lzr's 14% there, the one whole program measured. Kept on; to look at again with a
+  second program that searches `List[int]`.
 
 - **Exits taken from the vector loop** (compute the result from the mask, skip the scalar re-test): saves one
   scalar turn a loop, and makes every exit value, later check and trap something the vector code must reproduce.
@@ -95,5 +116,5 @@ the pass is 0.18% larger and no slower.
 
 - `bytes` indexing (`b[i]` on `bytes`, a different load) and `or` chains (`c == ' ' or c == '\t'`) stay scalar.
 - An index made with a checked add (`xs[a + k]` where the add can overflow) keeps the loop scalar.
-- ARM64 is tested for results under qemu; its speed, 8-byte elements above all (two elements a compare), is
-  not measured yet.
+- ARM64: short searches over 8-byte elements are slower in the micro benchmark on an M2 (table above) while
+  lzr gains; measured on a loaded machine, once.

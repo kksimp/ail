@@ -49,11 +49,16 @@ fn Lower.opt_text(mut self, inner Ty, x int) int
     cur = join
     result
 
-## A key or value read from the word list `l` (`rt.map_keys` and
-## `rt.map_values` hold every element in 8 bytes, `bool` included).
+## A key or value read from the word list `l`. `rt.map_keys` and `rt.map_values` hold every
+## element in 8 bytes, narrow integers included, and an `f32` as a double, so the read is a
+## whole word whatever `t` is.
 fn Lower.table_word(mut self, l int, i int, t Ty) int
     if t == Ty.Bool
         return op("ne", [op("get", [l, i], Ty.Int), konst(0, Ty.Int)], Ty.Bool)
+    if t == Ty.F32
+        return op("get", [l, i], Ty.Float)
+    if t.is_sized()
+        return op("get", [l, i], Ty.Int)
     op("get", [l, i], t)
 
 ## `{k: v, ...}` of table `m`, or `{k, ...}` when `vt` is none, in entry

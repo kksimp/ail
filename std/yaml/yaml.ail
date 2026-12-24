@@ -65,43 +65,25 @@ fn indent_of(s str) int
             break
     n
 
-## `s` without its trailing comment (`#` at the start or after a blank, outside
-## quotes) and without trailing blanks.
-fn strip_comment(s str) str
-    cs := s.chars()
-    mut quote := ' '
-    mut i := 0
-    mut cut := cs.len()
-    while i < cs.len()
-        c := cs[i]
-        opens := i == 0 or " \t[\{,:".contains(cs[i - 1])
-        if quote == '"'
-            if c == '\\'
-                i += 1
-            elif c == '"'
-                quote = ' '
-        elif quote == '\''
-            if c == '\'' and i + 1 < cs.len() and cs[i + 1] == '\''
-                i += 1
-            elif c == '\''
-                quote = ' '
-        elif (c == '"' or c == '\'') and opens
-            quote = c
-        elif c == '#' and (i == 0 or cs[i - 1] == ' ' or cs[i - 1] == '\t')
-            cut = i
-            break
-        i += 1
-    cs[0..cut].join("").trim_end()
+## Where one line's content stops: `cut` is the index of its comment (or the
+## length), `depth` the `[` and `{` still open, `quote` the quote still open (a
+## space when none is).
+struct LineEnd
+    cut int
+    depth int
+    quote char
 
-## How many `[` and `{` are still open at the end of `s` (outside quotes).
-fn flow_depth(s str) int
-    cs := s.chars()
+## Reads `cs` for quotes, brackets and the comment (`#` at the start or after a
+## blank, outside quotes). A quote or bracket is an indicator only where a value
+## may start: in `x "y # z` the quote is text and the comment is not.
+fn line_end(cs List[char]) LineEnd
     mut quote := ' '
     mut depth := 0
+    mut fresh := true
     mut i := 0
     while i < cs.len()
         c := cs[i]
-        opens := i == 0 or " \t[\{,:".contains(cs[i - 1])
+        blank_next := i + 1 == cs.len() or cs[i + 1] == ' ' or cs[i + 1] == '\t'
         if quote == '"'
             if c == '\\'
                 i += 1
@@ -112,14 +94,32 @@ fn flow_depth(s str) int
                 i += 1
             elif c == '\''
                 quote = ' '
-        elif (c == '"' or c == '\'') and opens
+        elif c == ' ' or c == '\t'
+            _ := 0
+        elif c == '#' and (i == 0 or cs[i - 1] == ' ' or cs[i - 1] == '\t')
+            return LineEnd(cut: i, depth: depth, quote: ' ')
+        elif (c == '"' or c == '\'') and fresh
             quote = c
-        elif c == '[' or c == '{'
+            fresh = false
+        elif (c == '[' or c == '{') and (fresh or depth > 0)
             depth += 1
-        elif c == ']' or c == '}'
+            fresh = true
+        elif (c == ']' or c == '}') and depth > 0
             depth -= 1
+            fresh = false
+        elif c == ',' and depth > 0
+            fresh = true
+        elif c == ':' and (blank_next or i > 0 and (cs[i - 1] == '"' or cs[i - 1] == '\''))
+            fresh = true
+        else
+            fresh = fresh and blank_next and (c == '-' or c == '?')
         i += 1
-    depth
+    LineEnd(cut: cs.len(), depth: depth, quote: quote)
+
+## `s` without its trailing comment and without trailing blanks.
+fn strip_comment(s str) str
+    cs := s.chars()
+    cs[0..line_end(cs).cut].join("").trim_end()
 
 ## The index of the `:` that ends the key of a `key: value` line, or -1 when
 ## `t` is not a mapping line. The colon must be followed by a blank or the end.
@@ -161,8 +161,16 @@ fn is_seq_item(t str) bool
 fn is_complex_key(t str) bool
     t == "?" or t.starts_with("? ") or t.starts_with("?\t")
 
-## The refusal text for a scalar that starts an anchor, alias or tag, or "".
+## The refusal text for a plain scalar or key that starts an anchor, alias, tag
+## or complex key, or with a character no plain text starts with; else "".
 fn refusal(word str) str
+    if word.starts_with("? ") or word.starts_with("?\t")
+        return "complex keys (?) are not supported: use a quoted string key"
+    if word.starts_with("- ") or word.starts_with("-\t")
+        return "a list item cannot start here: put it on its own line, or write [a, b]"
+    if c := word.char_at(0)
+        if ",[]\{}#|>%@`".contains(c)
+            return "a plain value cannot start with '{c}': quote it"
     if word.starts_with("&")
         return "anchors (&name) are not supported: write the value out in full"
     if word.starts_with("*")
@@ -407,20 +415,65 @@ fn YamlParser.inline_value(mut self, text str, start int, parent int, in_map boo
         return Json.Null
     if text.starts_with("|") or text.starts_with(">")
         return self.block_scalar(text, parent, start)
-    mut buf := text
-    if text.starts_with("[") or text.starts_with("\{")
-        while flow_depth(buf) > 0 and not self.at_end()
-            nb := self.body(self.pos)
-            if nb != "" and indent_of(self.lines[self.pos]) <= parent
-                return self.fail("a flow collection must be indented more than its key")
-            if nb == "---" or nb == "..." or nb.starts_with("--- ")
-                return self.fail("document markers cannot sit inside a flow collection")
-            buf = "{buf} {nb}"
-            self.pos += 1
+    buf := if text.starts_with("[") or text.starts_with("\{") then self.flow_lines(
+        text,
+        parent,
+    )? else text
     mut inl := Inline(chars: buf.chars(), pos: 0, line: start, depth: 0)
     v := inl.value()?
     inl.finish()?
     v
+
+## The flow collection that starts with `text` as one line. A line break inside a
+## quoted or plain scalar folds: into a space, or into one `\\n` per blank line.
+fn YamlParser.flow_lines(mut self, text str, parent int) !str
+    mut buf := text
+    mut blanks := 0
+    mut commented := self.body(self.pos - 1).len() < self.lines[self.pos - 1].trim().len()
+    while true
+        e := line_end(buf.chars())
+        if e.quote == ' ' and e.depth == 0 or self.at_end()
+            break
+        raw := self.lines[self.pos]
+        next := raw.trim()
+        if next == ""
+            blanks += 1
+            self.pos += 1
+            continue
+        if indent_of(raw) <= parent and not next.starts_with("#")
+            return self.fail("a flow collection must be indented more than its key")
+        if next == "---" or next == "..." or next.starts_with("--- ")
+            return self.fail("document markers cannot sit inside a flow collection")
+        if e.quote == '"' and ends_escape(buf)
+            return self.fail("a line of a quoted string cannot end with '\\': write the string on one line")
+        if e.quote == ' ' and next.starts_with("#")
+            commented = true
+            self.pos += 1
+            continue
+        inside := e.quote != ' ' or not ends_open(buf) and not ",:]}".contains(next.slice(0, 1))
+        if inside and commented
+            return self.fail("a value cannot continue after a comment")
+        joined := if inside
+            and blanks > 0 then "{buf}{"\n".repeat(blanks)}{next}" else "{buf} {next}"
+        buf = strip_comment(joined)
+        commented = buf.len() < joined.len()
+        blanks = 0
+        self.pos += 1
+    buf
+
+## True when `s` ends with a `\` that escapes the line break after it.
+fn ends_escape(s str) bool
+    mut rest := s
+    mut odd := false
+    while rest.ends_with("\\")
+        rest = rest.slice(0, rest.len() - 1)
+        odd = not odd
+    odd
+
+## True when a flow collection's line `s` ends where a new entry, key or value
+## may follow on the next line.
+fn ends_open(s str) bool
+    s.ends_with(",") or s.ends_with("[") or s.ends_with("\{") or s.ends_with(":")
 
 ## A `|` (literal) or `>` (folded) block (std.yaml.5). The lines after the
 ## header that are indented deeper than `parent` are the content.
@@ -535,9 +588,6 @@ fn Inline.value(mut self) !Json
     m := refusal(word)
     if m != ""
         return self.fail(m)
-    first := word.chars()
-    if first.len() > 0 and "#%@`".contains(first[0])
-        return self.fail("a plain value cannot start with '{first[0]}': quote it")
     if self.depth > 0 and (word == "-" or word == "?" or word == ":")
         return self.fail("a lone '{word}' in a flow collection must be quoted")
     if self.depth == 0 and (word.contains(": ") or word.ends_with(":"))
@@ -674,6 +724,8 @@ fn Inline.flow_map(mut self) !Json
             bad := refusal(key)
             if bad != ""
                 return self.fail(bad)
+            if key == "-" or key == "?"
+                return self.fail("a lone '{key}' in a flow collection must be quoted")
             if key == "<<"
                 return self.fail("merge keys (<<) are not supported: write the merged entries out in full")
         for m in members
@@ -817,14 +869,24 @@ fn is_plain(s str, flow bool) bool
     if s.contains(": ") or s.ends_with(":") or s.contains(" #")
         return false
     for c in s.chars()
-        code := c.code()
-        if code < 32 or code == 127
+        if must_escape(c.code())
             return false
         if flow and (c == ',' or c == '[' or c == ']' or c == '\{' or c == '}')
             return false
     match resolve(s)
         Json.Str(_) => true
         Json.Null | Json.Bool(_) | Json.Num(_) | Json.Arr(_) | Json.Obj(_) => false
+
+## Control characters, and those YAML 1.1 readers take as line breaks, a byte
+## order mark or not printable: written as `\\uXXXX`.
+fn must_escape(code int) bool
+    code < 32
+        or (code >= 127 and code < 160)
+        or code == 8232
+        or code == 8233
+        or code == 65279
+        or code == 65534
+        or code == 65535
 
 ## A double-quoted string with `"`, `\` and control characters escaped.
 fn quoted(s str) str
@@ -841,7 +903,7 @@ fn quoted(s str) str
             buf.push("\\t")
         elif c == '\r'
             buf.push("\\r")
-        elif code < 32 or code == 127
+        elif must_escape(code)
             hex := code.to_hex().pad_left(4, '0')
             buf.push("\\u")
             buf.push(hex)

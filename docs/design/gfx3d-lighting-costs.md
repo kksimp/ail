@@ -32,7 +32,8 @@ picture's size, not with the scene.
 That every term is worked out for every pixel stopped being acceptable with shadows from lamps, halos, a drawn sky and
 bounced light (std.gfx3d.56, .58 to .60): with all four in the one shader, a 20,576-item world at 1920x1080 with 16
 lamps went from 3.86 to 5.82 ms of GPU time on the RTX 3070 while using none of them. Since then Vulkan builds the
-lamps' shaders without the code of the ones a scene does not use (`Scene.lit_extras`, `spirv.lit_fragment_words`'s
+lamps' shaders without the code of the ones a scene does not use (halos have since left that shader for a pass of
+their own, ADR 1729) (`Scene.lit_extras`, `spirv.lit_fragment_words`'s
 `extras`), a set of pipelines for each combination, made when a frame first asks for it; a frame with none runs the
 shader as it was before them. The first frame with a new combination pays for building its pipelines. Metal's one
 shader skips each effect behind a branch.

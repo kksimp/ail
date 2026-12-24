@@ -1,0 +1,120 @@
+# type.fn.5: a literal passed to a function that only calls it may read its captures in place
+# (#3189); what a program sees is a copy made with the literal, whatever the call does.
+# ail fmt: off
+# (`ail fmt` would write out the `self.` of the bare names below.)
+struct Item
+    id int
+    tags List[str]
+
+struct Box
+    items List[Item]
+    base int
+
+fn pick(n int, of fn(int) int) int
+    of(n / 2)
+
+fn first_from(lo int, hi int, at fn(int) int, want int) int
+    if lo >= hi
+        return lo
+    mid := (lo + hi) / 2
+    if at(mid) < want
+        return first_from(mid + 1, hi, at, want)
+    first_from(lo, mid, at, want)
+
+fn keep(f fn(int) int) fn(int) int
+    f
+
+fn keep_later(f fn(int) int) fn(int) int
+    g := f
+    |x| g(x) + 1
+
+fn push_then(mut xs List[int], f fn(int) int) int
+    xs[0] = 99
+    f(0)
+
+fn eat(move xs List[int], f fn(int) int) int
+    mut own := xs
+    own[0] = 77
+    f(0) + own[0]
+
+fn after(f fn(int) int, n int) int
+    f(0) + n
+
+fn grown(mut xs List[int]) int
+    xs[0] += 100
+    xs[0]
+
+fn most[T](xs List[T], key fn(T) int) int
+    mut top := 0
+    for x in xs
+        top = top.max(key(x))
+    top
+
+fn item(n int, make fn(int) Item) Item
+    make(n)
+
+fn Box.id_at(self, k int) int
+    self.items[k].id + self.base
+
+fn Box.by_self(self) int
+    pick(self.items.len(), |k| self.items[k].id)
+
+fn Box.by_field(self) int
+    pick(items.len(), |k| items[k].id + base)
+
+fn Box.by_method(self) int
+    pick(items.len(), |k| id_at(k))
+
+fn Box.find(self, want int) int
+    first_from(0, self.items.len(), |k| self.items[k].id, want)
+
+fn Box.each(self, f fn(Item) int) int
+    mut n := 0
+    for x in self.items
+        n += f(x)
+    n
+
+fn Box.reset(mut self, f fn(int) int) int
+    self.items = []
+    f(1)
+
+fn Box.reset_reading(mut self) int
+    self.reset(|k| self.items[k].id)
+
+fn Box.bare_reset(mut self) int
+    reset(|k| items[k].id)
+
+fn Box.taken(self, k int) Item
+    item(k, |n| self.items[n])
+
+fn Box.with_local(self) int
+    fn at(k int) int
+        items[k].id
+    at(1) + pick(4, at)
+
+fn main()
+    mut b := Box(items: [Item(id: i * 10, tags: ["t{i}"]) for i in 0..8], base: 1)
+    print("{b.by_self()} {b.by_field()} {b.by_method()} {b.find(35)} {b.with_local()}")
+    print(b.each(|x| x.id + b.base))
+    print(most(b.items, |x| x.id - b.items[1].id))
+    # The result is the caller's own.
+    mut got := b.taken(2)
+    got.tags.push("mine")
+    print("{got.tags} {b.items[2].tags}")
+    # The function changes what the literal read: the literal has its copy.
+    mut xs := [1, 2, 3]
+    print("{push_then(mut xs, |k| xs[k])} {xs}")
+    print(after(|k| xs[k], grown(mut xs)))
+    print(xs)
+    ys := [5, 6]
+    print(eat(move ys.map(|y| y), |k| ys[k]))
+    mut c := b
+    print("{c.reset_reading()} {c.items.len()}")
+    c = b
+    print("{c.bare_reset()} {c.items.len()}")
+    # The function keeps the literal: it has its copy.
+    mut zs := [1, 2]
+    f := keep(|k| zs[k])
+    g := keep_later(|k| zs[k])
+    zs[0] = 50
+    print("{f(0)} {g(0)} {zs}")

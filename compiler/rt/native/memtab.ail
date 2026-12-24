@@ -5,9 +5,11 @@
 ## each block the program allocated, live or freed, so an access past a
 ## block's end, an access to a freed block and a second `free` trap. Memory
 ## that didn't come from `std.mem` isn't in the table and isn't checked.
-## The table is its own mapping (global slot `MEM_TAB`): a count, a capacity,
-## the quarantine ring and how many blocks entered it, then three words per
-## block, its start, its end and 1 while it is live.
+## The state is its own mapping, made once and never moved (global slot
+## `MEM_TAB`): a lock, a version, the address of the table, how many blocks
+## entered the quarantine, then its ring. The table is another mapping: a count
+## and a capacity, then three words per block, its start, its end and 1 while it
+## is live.
 ## A freed block's addresses stay reserved while it is among the last
 ## `MEMTAB_QUARANTINE` blocks freed (its pages go back to the system), so no
 ## other mapping can take them while its entry says freed. The oldest leaves
@@ -17,19 +19,70 @@
 ## most one entry's `[start, end]`, found by binary search: a check costs
 ## O(log n) in the blocks the program ever had, not O(n) (a std.gpu decode
 ## token's 6,144 byte writes took 3.9 ms on a table of a few hundred blocks).
+##
+## All threads share the table (#3317). A change holds the lock and makes the
+## version odd meanwhile. `memtab_check`, which runs at every access, takes no
+## lock: it reads the version, searches, and searches again if the version moved.
+## No system call is made with the lock held but the one that grows the table.
 
 # Global slot 44 (integrator item 261).
 MEM_TAB := 44
 # How many freed blocks keep their addresses reserved (unsafe.ptr.6).
 MEMTAB_QUARANTINE := 1024
+# The words of the state, as byte offsets.
+MT_LOCK := 0
+MT_VERSION := 8
+MT_TABLE := 16
+MT_FREED := 24
+MT_RING := 64
+# Searches `memtab_check` repeats before it takes the lock itself.
+MEMTAB_TRIES := 16
 
-## The index of the last entry of `t` (`n` entries) whose start is at most `a`, or -1.
+## The state, made at the first block. Of two threads that make it at once one wins; the other's
+## copy, never touched, is left.
+fn memtab_state() int
+    m := atomic_load(global(MEM_TAB))
+    if m != 0
+        return m
+    fresh := heap_reserve(MT_RING + 16 * MEMTAB_QUARANTINE)
+    table := memtab_grow(0, 64)
+    if fresh < 0 or table < 0
+        fail(1, 0, 0)
+    store64(fresh + MT_TABLE, table)
+    was := atomic_cas(global(MEM_TAB), 0, fresh)
+    if was == 0 then fresh else was
+
+## Take the lock of the state `m`. Held for a few loads and stores, so a waiter looks again.
+fn memtab_lock(m int)
+    mut looks := 0
+    while atomic_cas(m + MT_LOCK, 0, 1) != 0
+        while atomic_load(m + MT_LOCK) != 0
+            cpu_pause()
+            looks += 1
+            if looks % 256 == 0
+                yield_cpu()
+
+## Take the lock and make the version odd. The load after the store keeps the changes that follow
+## behind it on ARM64 too (`stlr`, then `ldar`).
+fn memtab_open(m int)
+    memtab_lock(m)
+    v := m + MT_VERSION
+    atomic_store(v, load64(v) + 1)
+    atomic_load(v)
+
+## The change is made: an even version again, and the lock is free.
+fn memtab_close(m int)
+    atomic_store(m + MT_VERSION, load64(m + MT_VERSION) + 1)
+    atomic_store(m + MT_LOCK, 0)
+
+## The index of the last entry of `t` (`n` entries) whose start is at most `a`, or -1. The loads
+## are atomic so that they stay between the two of the version in `memtab_check`.
 fn memtab_find(t int, n int, a int) int
     mut lo := 0
     mut hi := n
     while lo < hi
         mid := (lo + hi) / 2
-        if load64(t + 32 + 24 * mid) <= a
+        if atomic_load(t + 16 + 24 * mid) <= a
             lo = mid + 1
         else
             hi = mid
@@ -39,67 +92,87 @@ fn memtab_find(t int, n int, a int) int
 ## addresses out again, so that block is gone, whether or not its owner marked it freed (a block the runtime released
 ## with `mem_free` alone used to stay live here, and a later check or `free` at the same address met it first).
 fn memtab_add(p int, bytes int)
-    mut t := load64(global(MEM_TAB))
-    if t == 0
-        t = memtab_grow(0, 64)
+    m := memtab_state()
+    memtab_open(m)
+    mut t := load64(m + MT_TABLE)
     mut n := load64(t)
     # The entries that overlap `[p - 16, p + bytes)` with their headers are a run around the place of `p`: from the
     # last one starting at or below `p` (or the first after it), while they start before `p + bytes + 16`.
     mut i := memtab_find(t, n, p)
-    if i < 0 or load64(t + 32 + 24 * i + 8) <= p - 16
+    if i < 0 or load64(t + 16 + 24 * i + 8) <= p - 16
         i += 1
     mut j := i
-    while j < n and load64(t + 32 + 24 * j) - 16 < p + bytes
+    while j < n and load64(t + 16 + 24 * j) - 16 < p + bytes
         j += 1
     # Entries `i .. j` go; the new one takes their place.
     if j > i
-        copy_bytes(t + 32 + 24 * (i + 1), t + 32 + 24 * j, 24 * (n - j))
+        copy_bytes(t + 16 + 24 * (i + 1), t + 16 + 24 * j, 24 * (n - j))
         n = n - (j - i) + 1
     else
         if n == load64(t + 8)
             t = memtab_grow(t, 2 * n)
+            if t < 0
+                memtab_close(m)
+                fail(1, 0, 0)
+            store64(m + MT_TABLE, t)
         mut k := n
         while k > i
-            e := t + 32 + 24 * k
+            e := t + 16 + 24 * k
             store64(e, load64(e - 24))
             store64(e + 8, load64(e - 16))
             store64(e + 16, load64(e - 8))
             k -= 1
         n += 1
-    e := t + 32 + 24 * i
+    e := t + 16 + 24 * i
     store64(e, p)
     store64(e + 8, p + bytes)
     store64(e + 16, 1)
     store64(t, n)
+    memtab_close(m)
 
-## A table with room for `cap` blocks holding the entries of `old` (0 for none).
+## A table with room for `cap` blocks holding the entries of `old` (0 for none), or -1 when the
+## system has no memory. `old` stays mapped: a check of another thread may be searching it.
 fn memtab_grow(old int, cap int) int
-    base := heap_reserve(32 + 24 * cap)
+    base := heap_reserve(16 + 24 * cap)
     if base < 0
-        fail(1, 0, 0)
+        return -1
     n := if old == 0 then 0 else load64(old)
-    copy_bytes(base + 32, old + 32, 24 * n)
+    copy_bytes(base + 16, old + 16, 24 * n)
     store64(base, n)
     store64(base + 8, cap)
-    if old != 0
-        store64(base + 16, load64(old + 16))
-        store64(base + 24, load64(old + 24))
-    store64(global(MEM_TAB), base)
     base
 
 ## 0 when an access of `w` bytes at `a` is allowed, 1 when it runs past the
 ## end of a live block (unsafe.ptr.5), 2 when the block was freed (unsafe.ptr.6).
 ## An access exactly at a live block's end is past it (no other block starts there).
 fn memtab_check(a int, w int) int
-    t := load64(global(MEM_TAB))
-    if t == 0
+    m := atomic_load(global(MEM_TAB))
+    if m == 0
         return 0
-    i := memtab_find(t, load64(t), a)
+    mut tries := 0
+    while tries < MEMTAB_TRIES
+        v := atomic_load(m + MT_VERSION)
+        if v.bit_and(1) == 0
+            st := memtab_look(m, a, w)
+            if atomic_load(m + MT_VERSION) == v
+                return st
+        cpu_pause()
+        tries += 1
+    memtab_lock(m)
+    st := memtab_look(m, a, w)
+    atomic_store(m + MT_LOCK, 0)
+    st
+
+## The answer of `memtab_check`, right only if no change was made meanwhile. Whatever it reads, it
+## stays inside the table: a table is never unmapped, and its count never passes its capacity.
+fn memtab_look(m int, a int, w int) int
+    t := atomic_load(m + MT_TABLE)
+    i := memtab_find(t, atomic_load(t), a)
     if i < 0
         return 0
-    e := t + 32 + 24 * i
-    hi := load64(e + 8)
-    if load64(e + 16) != 0
+    e := t + 16 + 24 * i
+    hi := atomic_load(e + 8)
+    if atomic_load(e + 16) != 0
         if a < hi
             return if a + w <= hi then 0 else 1
         return if a == hi then 1 else 0
@@ -108,31 +181,38 @@ fn memtab_check(a int, w int) int
 ## Before `mem.free(p)`: 0 for a live block, which is now marked freed; 2 for
 ## one already freed (unsafe.mem.2); 1 for a block that isn't the program's.
 fn memtab_free(p int) int
-    t := load64(global(MEM_TAB))
-    if t == 0
+    m := atomic_load(global(MEM_TAB))
+    if m == 0
         return 1
+    memtab_open(m)
+    t := load64(m + MT_TABLE)
     i := memtab_find(t, load64(t), p)
-    if i < 0
-        return 1
-    e := t + 32 + 24 * i
-    if load64(e) != p
-        return 1
-    if load64(e + 16) != 0
-        store64(e + 16, 0)
-        return 0
-    2
+    mut st := 1
+    if i >= 0
+        e := t + 16 + 24 * i
+        if load64(e) == p
+            st = if load64(e + 16) != 0 then 0 else 2
+            store64(e + 16, 0)
+    memtab_close(m)
+    st
 
 ## Remove the entry of the block that starts at `p`, if there is one: its
 ## addresses go back to the system and nothing of the program points there.
 fn memtab_remove(p int)
-    t := load64(global(MEM_TAB))
-    if t == 0
+    m := atomic_load(global(MEM_TAB))
+    if m == 0
         return
+    memtab_open(m)
+    memtab_cut(load64(m + MT_TABLE), p)
+    memtab_close(m)
+
+## `memtab_remove` on the table `t`, with the lock held.
+fn memtab_cut(t int, p int)
     n := load64(t)
     i := memtab_find(t, n, p)
-    if i < 0 or load64(t + 32 + 24 * i) != p
+    if i < 0 or load64(t + 16 + 24 * i) != p
         return
-    copy_bytes(t + 32 + 24 * i, t + 32 + 24 * (i + 1), 24 * (n - i - 1))
+    copy_bytes(t + 16 + 24 * i, t + 16 + 24 * (i + 1), 24 * (n - i - 1))
     store64(t, n - 1)
 
 ## After `mem.free(p)` marked a block of the program's own freed: its pages go
@@ -140,34 +220,32 @@ fn memtab_remove(p int)
 ## stale pointer still meets the freed entry (unsafe.ptr.6). The block that was
 ## freed `MEMTAB_QUARANTINE` frees ago is unmapped and leaves the table, so no
 ## entry is left for addresses the system can hand out again (#2095).
-## Windows keeps a freed block until the process ends (`mem_free`).
 fn memtab_quarantine(p int)
-    tg := target()
-    if tg == 3
-        return
     base := p - 16
     size := load64(base)
-    # mmap(base, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE)
-    k := if tg == 0 then 9 else if tg == 1 then 222 else 197
-    flags := if tg == 2 then 4178 else 16434
-    syscall(k, base, size, 0, flags, -1, 0)
-    t := load64(global(MEM_TAB))
-    mut ring := load64(t + 16)
-    if ring == 0
-        ring = heap_reserve(16 * MEMTAB_QUARANTINE)
-        if ring < 0
-            fail(1, 0, 0)
-        store64(t + 16, ring)
-    c := load64(t + 24)
-    slot := ring + 16 * (c % MEMTAB_QUARANTINE)
-    if c >= MEMTAB_QUARANTINE
-        old := load64(slot)
-        memtab_remove(old + 16)
-        unmap := if tg == 0 then 11 else if tg == 1 then 215 else 73
-        syscall(unmap, old, load64(slot + 8), 0, 0, 0, 0)
+    tg := target()
+    if tg == 3
+        # MEM_DECOMMIT: the pages go, the addresses stay reserved (#3316).
+        import_call("VirtualFree", base, size, 16384, 0)
+    else
+        # mmap(base, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE)
+        k := if tg == 0 then 9 else if tg == 1 then 222 else 197
+        flags := if tg == 2 then 4178 else 16434
+        syscall(k, base, size, 0, flags, -1, 0)
+    m := memtab_state()
+    memtab_open(m)
+    c := load64(m + MT_FREED)
+    slot := m + MT_RING + 16 * (c % MEMTAB_QUARANTINE)
+    old := load64(slot)
+    old_size := load64(slot + 8)
+    if old != 0
+        memtab_cut(load64(m + MT_TABLE), old + 16)
     store64(slot, base)
     store64(slot + 8, size)
-    store64(t + 24, c + 1)
+    store64(m + MT_FREED, c + 1)
+    memtab_close(m)
+    if old != 0
+        mem_unmap(old, old_size)
 
 ## `mem.free(p)` once `memtab_free` gave `st`: a block of the program's own (0)
 ## goes to the quarantine, any other pointer to `mem_free`.
