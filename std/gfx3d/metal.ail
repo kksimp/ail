@@ -1181,6 +1181,8 @@ pub struct Metal
     samplers List[int]
     ## What the last frame cost, without its counts (std.gfx3d.29).
     pub timings gfx3d.Timings?
+    ## What leaves out the items hidden behind solid boxes (std.gfx3d.78).
+    pub hider gfx3d.Hider
     ## Each shader's pipelines (std.gfx3d.41): solid, see-through, then the
     ## same two for meshes that bend.
     painted List[List[int]] = []
@@ -1790,6 +1792,7 @@ pub fn open() Metal ! MetalError
         slices: Map[int, List[int]](),
         samplers: [sampler(device, n) for n in [1, 2, 4, 8, 16]],
         timings: none,
+        hider: gfx3d.hider(),
         hot: hot(),
         spare: pool(),
         time_from: msg0(ns_string("GPUStartTime"), "retain"),
@@ -3715,6 +3718,8 @@ fn Metal.run(
     for n in drawable
         if self.places.seen(n, sight)
             seen.push(n)
+    # Shadows are planned from `drawable`: a hidden item still casts one.
+    self.hider.hide(scene, mut seen, self.places, meshes)
     casters := scene.casters(drawable, boxes, bent, placed: self.places, spans: spans)
     self.lamps_now = scene.lamps_in_order()
     if shadows and self.keeps_lamps
