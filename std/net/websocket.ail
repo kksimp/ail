@@ -353,6 +353,7 @@ fn deflate_answer(offered str) str
             continue
         mut ok := true
         mut stateless := false
+        mut window := ""
         for i in 1..parts.len()
             kv := parts[i].trim().to_lower().split("=")
             name := kv[0].trim()
@@ -361,12 +362,13 @@ fn deflate_answer(offered str) str
             if name == "server_no_context_takeover"
                 stateless = true
             if name == "server_max_window_bits"
-                and (kv.len() != 2 or not ["15", "\"15\""].contains(kv[1].trim()))
-                ok = false
+                if kv.len() != 2 or not ["15", "\"15\""].contains(kv[1].trim())
+                    ok = false
+                # The answer repeats it, or the client must fail the connection (RFC 7692 7.1.2.1).
+                window = "; server_max_window_bits=15"
         if ok
-            if stateless
-                return "permessage-deflate; server_no_context_takeover; client_no_context_takeover"
-            return "permessage-deflate; client_no_context_takeover"
+            state := if stateless then "; server_no_context_takeover" else ""
+            return "permessage-deflate{state}; client_no_context_takeover{window}"
     ""
 
 ## Checks the upgrade request in `h` and answers it on `conn`; `rest` is what
