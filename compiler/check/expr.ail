@@ -8,6 +8,10 @@ use fix
 ## whether the value is used (expr.if.4).
 @allow("expr.match.3") fn Checker.expr(mut self, e ast.Expr, expect Ty?, need bool) Ty
     t := self.expr_of(e, expect, need)
+    if is_fn_type(t) and not fn_values.contains(pos_key(expr_pos(e)))
+        match e
+            Name | Member | Index | Call | Method => fn_mentions.add(pos_key(expr_pos(e)))
+            _ => 0
     if record
         text := ty_name(t)
         match e
@@ -16,6 +20,11 @@ use fix
             _ => 0
         fact_exprs.push((expr_pos(e), text))
     t
+
+@allow("expr.match.3") fn is_fn_type(t Ty) bool
+    match t
+        FnTy => true
+        _ => false
 
 @allow("expr.match.3") fn Checker.expr_of(mut self, e ast.Expr, expect Ty?, need bool) Ty
     match e
@@ -287,7 +296,7 @@ fn Checker.name(mut self, n str, at ast.Pos, expect Ty?) Ty
                     "expr.name.1",
                     at,
                     "`{n}` is a type, not a value",
-                    "use one of its variants, e.g. `{n}.{prog.enums[e].variants[0].name}`",
+                    if prog.enums[e].variants.is_empty() then "an enum with no variants has no values" else "use one of its variants, e.g. `{n}.{prog.enums[e].variants[0].name}`",
                 )
         return Ty.Unknown
     if traits.contains(n)
@@ -522,6 +531,11 @@ fn Checker.bare_variant(mut self, n str, at ast.Pos, expect Ty?, nargs int = 0) 
             if rest := owners[k].strip_prefix("{own}.")
                 if rest.split(".").len() == 2
                     owners[k] = rest
+    # A library module is named by its last part in code: `bpe.Split.Gpt2`, not `std.bpe.Split.Gpt2` (std.use.4).
+    for k in 0..owners.len()
+        parts := owners[k].split(".")
+        if parts.len() > 3 and parts[0] == "std"
+            owners[k] = parts.slice(parts.len() - 3).join(".")
     if owners.len() > 0
         text := if found.len() > 1 then "`{n}` is a variant of more than one possible enum here" else "the type isn't known here, so the variant `{n}` needs its enum name"
         err_help("type.enum.3", at, text, "write {list_names(owners).replace(" and ", " or ")}")

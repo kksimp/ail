@@ -1,0 +1,53 @@
+## imap.mime.1, 2, 3, 5 and 9: encoded words cut inside a character, groups and comments in address
+## headers, RFC 2231 pieces, a boundary that starts another one, digests and blanks at line ends. The
+## expected output is that of Python's `email` package, and Perl's `MIME::QuotedPrint` for the last part.
+use std.net.imap
+
+fn parts(raw str)
+    for p in imap.parse_mail(raw.to_bytes()).parts
+        print("{p.path} {p.content_type} {p.data.hex()}")
+
+fn main()
+    words := [
+        "=?utf-8?B?w6k=?= =?utf-8?B?w6k=?=",
+        "=?utf-8?Q?=C3?= =?utf-8?Q?=A9?=",
+        "=?utf-8?Q?a_b?=\t=?iso-8859-1?Q?=E9?= c",
+        "x =?utf-8?Q?y?= z",
+    ]
+    for w in words
+        print(imap.decode_words(w))
+    lists := [
+        "Team: a@x.org, \"B, C\" <b@x.org>;, d@x.org",
+        "Ann (work) <a@x.org>",
+        "\"a b\"@x.org, c@x.org",
+        "a@x.org (one)",
+        "<@r1:a@x.org>",
+        "Jo <j@[127.0.0.1]>",
+        "none here, a@x.org",
+        "\"Doe \\\"J\\\" Jo\" <jo@x.org>",
+        "undisclosed-recipients:;",
+    ]
+    for l in lists
+        print(["[{a.name}] {a.addr}" for a in imap.parse_addresses(l)].join(", "))
+    types := [
+        "a/b; f*0*=utf-8''%41%25; f*1=%42; f*2*=%43",
+        "a/b; f=\"x\\\"y;z\"; g=1",
+        "A/B; F=1; f=2",
+        "a/b; f*0*=utf-8''%C3; f*1*=%A9",
+        "a/b; f=\"a\\\\b\"",
+    ]
+    for t in types
+        c := imap.parse_content_type(t)
+        print("{c.media()} {c.params["f"]}")
+    mails := [
+        "Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: multipart/mixed; boundary=\"B-1\"\r\n\r\n--B-1\r\n\r\none\r\n--B-1--\r\n--B\r\n\r\ntwo\r\n--B--\r\n",
+        "Content-Type: multipart/digest; boundary=B\n\n--B\n\nSubject: s\n\nx\n--B\nContent-Type: text/html\n\n<p>\n--B  \n\nSubject: t\n\nq\n--B--",
+        "Content-Type: text\n\nhi",
+        "Content-Type: multipart/mixed; boundary=B\n\nno boundary at all",
+        "Content-Transfer-Encoding: quoted-printable\n\na=3Db=\nc =\nd=20\n=C3=A9",
+    ]
+    for m in mails
+        parts(m)
+    quoted := ["a  \nb\t\nc=20 \nd= \ne", "x \ny"]
+    for x in quoted
+        parts("Content-Transfer-Encoding: quoted-printable\n\n{x}")

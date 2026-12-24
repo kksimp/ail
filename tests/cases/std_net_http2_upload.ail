@@ -1,0 +1,78 @@
+# std.net.http2.2: buffering a request body costs what was received, not what
+# is already buffered. 8 MiB and then 30000 DATA frames of one byte, which
+# took tens of seconds when every frame copied the buffer, are answered in a
+# few; the body arrives whole and in order.
+use std.net.http2
+
+fn size(req net.Request) net.Response
+    n := req.data.len()
+    ends := "{req.data[0]},{req.data[n - 1]}"
+    net.Response(status: 200, headers: {}, body: "{n} {ends}")
+
+fn frame_into(mut out List[u8], ty int, flags int, payload bytes)
+    n := payload.len()
+    out.push_u8((n >> 16).bit_and(255))
+    out.push_u8((n >> 8).bit_and(255))
+    out.push_u8(n.bit_and(255))
+    out.push_u8(ty)
+    out.push_u8(flags)
+    out.push_u32_be(1)
+    out.push_bytes(payload)
+
+fn upload() bytes
+    mut out := List[u8]()
+    out.push_bytes(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+    out.push_bytes(b"\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+    frame_into(mut out, 1, 4, http2.encode([
+        http2.Field(name: ":method", value: "POST"),
+        http2.Field(name: ":scheme", value: "http"),
+        http2.Field(name: ":path", value: "/"),
+        http2.Field(name: ":authority", value: "a.test"),
+    ]))
+    mut piece := List[u8]()
+    for _ in 0..16384
+        piece.push_u8(97)
+    block := bytes.from_list(piece)
+    for _ in 0..512
+        frame_into(mut out, 0, 0, block)
+    for _ in 0..30000
+        frame_into(mut out, 0, 0, b"b")
+    frame_into(mut out, 0, 1, b"z")
+    bytes.from_list(out)
+
+fn send(conn net.Conn, data bytes)
+    conn.write_bytes(data) else err
+        return
+
+fn main() !
+    l := net.listen("127.0.0.1:0")?
+    port := l.addr().split(":")[1].to_int() else 0
+    server := spawn http2.run(l, size)
+    conn := net.connect("127.0.0.1", port)?
+    conn.set_timeout(20000)
+    data := upload()
+    start := time.mono_ns()
+    writer := spawn send(conn, data)
+    mut buf := b""
+    mut body := ""
+    while body == ""
+        while buf.len() >= 9
+            n := buf[0].to_int() * 65536 + buf[1].to_int() * 256 + buf[2].to_int()
+            if buf.len() < 9 + n
+                break
+            if buf[3].to_int() == 0 and n > 0
+                body = buf[9..9 + n].text()
+            buf = buf[9 + n..buf.len()]
+        if body != ""
+            break
+        chunk := conn.read_bytes(65536)?
+        if chunk.len() == 0
+            break
+        buf = buf + chunk
+    ms := (time.mono_ns() - start) / 1000000
+    print(body)
+    print(if ms < 10000 then "in time" else "slow: {ms} ms")
+    writer.wait()?
+    conn.close()
+    l.close()
+    server.wait()?

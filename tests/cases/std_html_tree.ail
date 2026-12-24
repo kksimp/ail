@@ -1,0 +1,67 @@
+# std.html.8, std.html.9, std.html.10 and std.html.7: broken and nested markup gives the tree the WHATWG
+# tree builder gives. The expected trees are parse5's (8.1.1).
+fn show(n html.Node) str
+    match n
+        html.Node.Text(t) => Json.Str(t).to_text()
+        html.Node.Comment(t) => "!{Json.Str(t).to_text()}"
+        html.Node.Elem(tag, attrs, kids) =>
+            named := "{tag}{attrs.map(|a| "[{a.name}={a.value}]").join("")}"
+            if kids.len() == 0 then named else "{named}({kids.map(show).join(" ")})"
+
+fn shown(text str, tree str)
+    print(text.replace("\t", "\\t"))
+    print("    {tree}")
+
+## `text` as the content of a body.
+fn part(text str)
+    shown(text, html.parse_fragment(text).map(show).join(" "))
+
+## `text` as a whole document.
+fn doc(text str)
+    shown(text, show(html.parse(text)))
+
+fn main()
+    part("<select><xmp></a><p>x")
+    part("<select><style><option>a</style>b")
+    part("<select><title><td></title>c")
+    part("<select><iframe><input>d")
+    part("<table>\t<")
+    part("<table></br></table>x")
+    part("<table><a><table>x")
+    part("<table><p><table>x")
+    part("<table><a>1<a>2<tr>3")
+    part("<table><col><b>x")
+    part("<table><col><p>x</p><col>")
+    part("<table><col> <br><link>")
+    part("<table><colgroup> x y")
+    part("<table><col></form>\t<tr>")
+    part("<table><p><form>x")
+    part("<table><u><form><li>x")
+    part("<table><b><input type=hidden>x<input>")
+    part("<table><select><col>x")
+    part("<table><a><select><td>x")
+    part("<applet><select><table>x")
+    part("<object><select><tr><rtc>x")
+    part("<marquee><b>x</marquee>y")
+    part("<td><b>x<table><td><i>y</table>z")
+    part("<table><td><b>x<td>y</table>z")
+    part("<optgroup>a<optgroup>b")
+    part("<select><optgroup>a<optgroup>b<option>c<optgroup>d")
+    part("<svg><colgroup>x y")
+    part("<a><math><form></a>x")
+    part("<em><svg><thead></em>x")
+    part("<mi><svg><iframe></mi>x")
+    part("<svg><title><select><title><tr>x")
+    part("<table><math><tfoot>b")
+    part("<table><svg><tbody><marquee>x")
+    part("<em><svg><marquee></em><math>x")
+    part("<script><!--><script></script>a")
+    part("<script><!--<script></script>a</script>b")
+    doc("<!-- a --><!-- b --><p>x<!-- c -->")
+    doc("</p><!-- a -->x")
+    doc("</body><head><!-- a -->")
+    doc("<html a=1><!-- a --><html a=2 b=3><head id=x>")
+    doc("<head id=x><p>y<head id=z>")
+    doc("<body>x</body><!-- a --> </html><!-- b --> y")
+    doc("<select><body id=a>x</body>y")
+    doc("<math></body><!-- a -->")

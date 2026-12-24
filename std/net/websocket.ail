@@ -21,6 +21,7 @@ use std.net
 use std.crypto
 use std.hash
 use std.compress
+use std.time
 
 ## Why a call failed.
 pub enum WsKind
@@ -88,6 +89,14 @@ pub struct WebSocket
     takeover bool
     ## The last 32 KiB this side sent, the window of the next message.
     hist bytes
+    ## The message whose first fragments have arrived: `recv` returns a ping or a pong that comes
+    ## between them, and goes on with the message in its next call (std.net.37). A list, which
+    ## grows in place: joining `bytes` would copy the whole message for each fragment, and a peer
+    ## chooses how many there are.
+    parts List[u8]
+    parts_kind Kind
+    partial bool
+    packed bool
 
 struct Frame
     fin bool
@@ -121,14 +130,27 @@ struct Head
     text str
     rest bytes
 
-## Reads until a blank line; returns the head as text and keeps the rest.
-fn read_head(conn net.Conn, start bytes) Head ! WsError
+## How long a client has to send its whole handshake to `Server.accept`.
+ACCEPT_MS := 10000
+
+## Reads until a blank line; returns the head as text and keeps the rest. With `limit_ms`
+## over 0 the whole head has that long, however the bytes come, and the connection is left
+## with the default timeout.
+fn read_head(conn net.Conn, start bytes, limit_ms int = 0) Head ! WsError
     mut buf := start
+    began := time.mono_ns()
     while true
         if at := find_end(buf)
+            if limit_ms > 0
+                conn.set_timeout(30000)
             return Head(text: buf[0..at].text(), rest: buf[at + 4..buf.len()])
         if buf.len() > HEAD_MAX
             return fail(WsKind.Handshake, "handshake headers too long")
+        if limit_ms > 0
+            left := limit_ms - time.since_ms(began)
+            if left <= 0
+                return fail(WsKind.TimedOut, "the handshake took too long")
+            conn.set_timeout(left)
         chunk := conn.read_bytes(4096) else err
             return from_net(err)
         if chunk.len() == 0
@@ -165,6 +187,10 @@ struct Target
     path str
 
 fn parse_url(url str) Target ! WsError
+    # std.net.33: the path and host go into the handshake as they are.
+    for c in url.chars()
+        if c.code() <= 32 or c.code() == 127
+            return fail(WsKind.BadUrl, "a space or control character in the URL")
     tls := url.starts_with("wss://")
     if not tls and not url.starts_with("ws://")
         return fail(WsKind.BadUrl, "not a ws:// or wss:// URL: {url}")
@@ -216,6 +242,10 @@ fn new_socket(conn net.Conn, rest bytes, client bool, path str, headers Map[str,
         deflate: false,
         takeover: false,
         hist: b"",
+        parts: [],
+        parts_kind: Kind.Text,
+        partial: false,
+        packed: false,
     )
 
 ## A TCP or TLS connection to the target (std.net.33).
@@ -290,7 +320,7 @@ fn refuse(conn net.Conn, status str, why str)
 pub fn Server.accept(self) WebSocket ! WsError
     conn := self.l.accept() else err
         return from_net(err)
-    hd := read_head(conn, b"") else err
+    hd := read_head(conn, b"", limit_ms: ACCEPT_MS) else err
         conn.close()
         return err
     lines := hd.text.split("\r\n")
@@ -323,6 +353,7 @@ fn deflate_answer(offered str) str
             continue
         mut ok := true
         mut stateless := false
+        mut window := ""
         for i in 1..parts.len()
             kv := parts[i].trim().to_lower().split("=")
             name := kv[0].trim()
@@ -331,12 +362,13 @@ fn deflate_answer(offered str) str
             if name == "server_no_context_takeover"
                 stateless = true
             if name == "server_max_window_bits"
-                and (kv.len() != 2 or not ["15", "\"15\""].contains(kv[1].trim()))
-                ok = false
+                if kv.len() != 2 or not ["15", "\"15\""].contains(kv[1].trim())
+                    ok = false
+                # The answer repeats it, or the client must fail the connection (RFC 7692 7.1.2.1).
+                window = "; server_max_window_bits=15"
         if ok
-            if stateless
-                return "permessage-deflate; server_no_context_takeover; client_no_context_takeover"
-            return "permessage-deflate; client_no_context_takeover"
+            state := if stateless then "; server_no_context_takeover" else ""
+            return "permessage-deflate{state}; client_no_context_takeover{window}"
     ""
 
 ## Checks the upgrade request in `h` and answers it on `conn`; `rest` is what
@@ -504,11 +536,12 @@ fn close_payload(code int, reason str) bytes
         return b""
     bytes.from_list([(code / 256).to_u8(), (code % 256).to_u8()]) + reason.to_bytes()
 
-## A close code a peer may send (RFC 6455 7.4).
+## A close code a peer may send (RFC 6455 7.4 and the codes registered since: 1012 is a server
+## that restarts, 1013 one that is too busy, 1014 a bad gateway).
 fn valid_code(code int) bool
     if code >= 3000 and code <= 4999
         return true
-    code >= 1000 and code <= 1011 and code != 1004 and code != 1005 and code != 1006
+    code >= 1000 and code <= 1014 and code != 1004 and code != 1005 and code != 1006
 
 fn WebSocket.fill(mut self, n int) ! WsError
     while self.buf.len() < n
@@ -582,10 +615,11 @@ fn WebSocket.read_frame(mut self) Frame ! WsError
 ## they are put back and an empty final block closes the stream.
 fn WebSocket.unpack(mut self, data bytes) bytes ! WsError
     tail := bytes.from_hex("0000ffff010000ffff") else b""
-    out := compress.inflate(data + tail) else err
+    # The limit holds while inflating: a small message can name gigabytes.
+    out := compress.inflate_max(data + tail, self.max_size) else err
+        if err.kind == compress.CompressKind.TooBig
+            return self.violation(1009, WsKind.TooBig, "message is over the limit")
         return self.violation(1002, WsKind.Protocol, "bad compressed message")
-    if out.len() > self.max_size
-        return self.violation(1009, WsKind.TooBig, "message is over the limit")
     out
 
 ## std.net.38: waits for the next message. A text or binary message arrives
@@ -595,10 +629,6 @@ fn WebSocket.unpack(mut self, data bytes) bytes ! WsError
 pub fn WebSocket.recv(mut self) Message ! WsError
     if not self.open
         return fail(WsKind.Closed, "websocket is closed")
-    mut acc := b""
-    mut kind := Kind.Text
-    mut partial := false
-    mut packed := false
     while true
         f := self.read_frame()?
         if f.rsv1 and (f.op == 0 or f.op >= 8)
@@ -638,27 +668,31 @@ pub fn WebSocket.recv(mut self) Message ! WsError
         if f.op == 10
             return Message(kind: Kind.Pong, data: f.data, code: 0, reason: "")
         if f.op == 0
-            if not partial
+            if not self.partial
                 return self.violation(
                     1002,
                     WsKind.Protocol,
                     "continuation with no message to continue",
                 )
         else
-            if partial
+            if self.partial
                 return self.violation(1002, WsKind.Protocol, "new message inside a fragmented one")
-            kind = if f.op == 1 then Kind.Text else Kind.Binary
-            partial = true
-            packed = f.rsv1
-        acc = acc + f.data
-        if acc.len() > self.max_size
+            self.parts_kind = if f.op == 1 then Kind.Text else Kind.Binary
+            self.partial = true
+            self.packed = f.rsv1
+        self.parts.push_bytes(f.data)
+        if self.parts.len() > self.max_size
             return self.violation(1009, WsKind.TooBig, "message is over the limit")
         if f.fin
-            if packed
-                acc = self.unpack(acc)?
-            if kind == Kind.Text and acc.to_str() == none
+            mut data := bytes.from_list(self.parts)
+            kind := self.parts_kind
+            self.parts = []
+            self.partial = false
+            if self.packed
+                data = self.unpack(data)?
+            if kind == Kind.Text and data.to_str() == none
                 return self.violation(1007, WsKind.BadText, "text message is not valid UTF-8")
-            return Message(kind: kind, data: acc, code: 0, reason: "")
+            return Message(kind: kind, data: data, code: 0, reason: "")
     fail(WsKind.Protocol, "unreachable")
 
 ## std.net.39: starts the closing handshake with `code` (1000 is normal;

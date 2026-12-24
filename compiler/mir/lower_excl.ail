@@ -29,13 +29,13 @@ fn paths_overlap(a List[str], b List[str]) bool
     true
 
 ## Whether argument `i` is read-only and may overlap a `mut` argument.
-fn overlaps_mut(args List[ast.Arg], i int) bool
+fn Lower.overlaps_mut(self, args List[ast.Arg], i int) bool
     if args[i].mutable
         return false
-    mine := place_path(args[i].value) else return false
+    mine := full_path(args[i].value) else return false
     for j in 0..args.len()
         if j != i and args[j].mutable
-            if theirs := place_path(args[j].value)
+            if theirs := full_path(args[j].value)
                 if paths_overlap(mine, theirs)
                     return true
     false
@@ -43,7 +43,10 @@ fn overlaps_mut(args List[ast.Arg], i int) bool
 ## The argument's value, copied first when it may overlap a `mut` argument.
 fn Lower.shield_arg(mut self, args List[ast.Arg], i int, v Val) int
     if needs_copy(v.ty) or v.ty.is_coll()
-        if overlaps_mut(args, i) or not args[i].mutable and self.aliased_place(args[i].value, v.id)
+        if self.overlaps_mut(args, i) or not args[i].mutable and self.aliased_place(
+            args[i].value,
+            v.id,
+        )
             return copy_value(v)
         if not args[i].mutable and self.ref_reaches(args, i, [])
             return copy_value(v)
@@ -54,14 +57,14 @@ fn Lower.shield_arg(mut self, args List[ast.Arg], i int, v Val) int
 ## passes whole: the callee may write the cell, and the parameter must not see
 ## it (own.val.1, own.ref.8, #2160). Two fields of one `ref` stay uncopied.
 fn Lower.ref_reaches(self, args List[ast.Arg], i int, rcv List[str]) bool
-    mine := place_path(args[i].value) else return false
-    if mine.len() < 2 or self.path_ty(args[i].value) != none
+    mine := full_path(args[i].value) else return false
+    if mine.len() < 2 or self.path_ty(self.full_place(args[i].value)) != none
         return false
     if rcv.len() > 0 and rcv.len() < mine.len() and paths_overlap(mine, rcv)
         return true
     for j in 0..args.len()
         if j != i
-            if theirs := place_path(args[j].value)
+            if theirs := full_path(args[j].value)
                 if theirs.len() < mine.len() and paths_overlap(mine, theirs)
                     return true
     false
@@ -95,8 +98,8 @@ fn Lower.note_mut_self(mut self, f ast.FnDecl, key str)
 
 ## Note the receiver expression of the call of method `key` about to be lowered.
 fn Lower.set_receiver(mut self, recv ast.Expr, key str)
-    traits.recv_path = place_path(recv) else []
-    traits.recv_mut = traits.mut_self.contains(key)
+    traits.recv_path = full_path(recv) else []
+    traits.recv_mut = self.takes_mut(key)
     traits.recv_expr = recv
 
 ## The noted receiver, cleared so a call nested in an argument doesn't see it.
@@ -121,7 +124,7 @@ fn Lower.shield_recv(mut self, rcv Recv, args List[ast.Arg], v Val) int
     if needs_copy(v.ty) or v.ty.is_coll()
         for a in args
             if a.mutable
-                if theirs := place_path(a.value)
+                if theirs := full_path(a.value)
                     if paths_overlap(rcv.path, theirs)
                         return copy_value(v)
     v.id
@@ -131,7 +134,7 @@ fn Lower.shield_recv(mut self, rcv Recv, args List[ast.Arg], v Val) int
 fn Lower.shield_arg_on(mut self, rcv Recv, args List[ast.Arg], i int, v Val) int
     if rcv.mutable and rcv.path.len() > 0 and not args[i].mutable
         if needs_copy(v.ty) or v.ty.is_coll()
-            if mine := place_path(args[i].value)
+            if mine := full_path(args[i].value)
                 if paths_overlap(rcv.path, mine)
                     return copy_value(v)
     if not args[i].mutable and (needs_copy(v.ty) or v.ty.is_coll())

@@ -199,6 +199,10 @@ pub struct Checker
     pub regex_methods Set[int]
     ## Writes through a `ref`, by `pos_key` of the place (own.ref.4).
     pub ref_writes Set[int]
+    ## Writes to a value that is itself a `ref` (`xs[i].push(v)`), and places that name a function
+    ## value: for the parallel analysis (conc.par.2).
+    pub ref_values Set[int]
+    pub fn_mentions Set[int]
     ## For the parallel-loop pass (conc.par.2, conc.atomic.6): calls of a
     ## handle's or an atomic's methods, `with` and channel loops; calls of
     ## any standard function, type or method; integer literals typed as
@@ -335,6 +339,8 @@ pub fn new_checker(p ast.Program) Checker
         net_methods: Map[int, str](),
         regex_methods: Set[int](),
         ref_writes: Set[int](),
+        ref_values: Set[int](),
+        fn_mentions: Set[int](),
         handle_calls: Set[int](),
         atomic_calls: Set[int](),
         std_any: Set[int](),
@@ -603,18 +609,14 @@ fn Checker.declare_generics(mut self, gs List[ast.GenericParam]) List[int]
                 twice = true
         if twice
             self.err("gen.decl.2", g.pos, "the type parameter `{n}` is declared twice")
-        elif self.types.contains(n) and is_prelude_line(g.pos.line)
-            self.prelude_param_clash(n)
-        elif self.traits.contains(n) and is_prelude_line(g.pos.line)
-            self.prelude_trait_clash(n)
-        elif self.types.contains(n) or self.is_builtin_type(n) or n == "Self"
+        elif self.type_in_scope(n, g.pos) or self.is_builtin_type(n) or n == "Self"
             self.err_help(
                 "gen.decl.2",
                 g.pos,
                 "`{n}` is already a type",
-                "choose another name for the type parameter, e.g. `T`",
+                "choose another name for the type parameter, e.g. `{if n == "T" then "U" else "T"}`",
             )
-        elif self.traits.contains(n)
+        elif self.trait_in_scope(n, g.pos)
             self.err_help(
                 "gen.decl.2",
                 g.pos,

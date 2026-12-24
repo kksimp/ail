@@ -38,7 +38,7 @@ enum Server {
                 input?.close()
                 input = nil
                 if !nullMode {
-                    if let no = inputRefusal() { reply(no); break }
+                    if let no = Lid.refusal() ?? inputRefusal() { reply(no); break }
                     reply(Mic.allowed)
                 }
                 input = InStream(rate: Double(p[1]) ?? 48000, ch: max(1, Int(p[2]) ?? 1))

@@ -1,0 +1,144 @@
+## std.gpu.71: the product of std.gpu.dense over weights packed once for Metal (`dense.open_packed`, `tools/gpu/msl/densep.h`).
+## On every host the sizes, the kernels' text and the refusal off Metal; on Metal each kind's packed product matches the sum
+## computed here within 4e-6 of the sum of the terms' magnitudes, with rows and columns that fill no strip and no group of 8,
+## and the buffer around the packed matrix is left alone. Prints `gpu packed ok` on every host.
+use std.gpu
+use std.gpu.dense
+
+## The little-endian bytes of `xs` as f16 or, cut off below, as bf16.
+fn stored(xs List[float], bf16 bool) bytes
+    mut b := List[u8]()
+    for x in xs
+        if bf16
+            mut f := List[u8]()
+            f.push_f32_le(x)
+            b.push(f[2])
+            b.push(f[3])
+        else
+            b.push_f16_le(x)
+    bytes.from_list(b)
+
+fn buf(dev gpu.Device, xs List[float]) gpu.Buffer ! gpu.GpuError
+    b := dev.buffer(4 * xs.len())?
+    b.write_f32(xs)
+    b
+
+fn gelu(x float) float
+    0.5 * x * (1.0 + (x * 0.7071067811865476).erf())
+
+## One packed product of `rows` x `cols` weights from number `wat` of their buffer by `ntok` tokens, the packed matrix
+## written from number `at` of a buffer of 0x4D4D, into columns `obase ..` of rows of `ostride`.
+fn product(
+    dev gpu.Device,
+    kind dense.Kind,
+    rows int,
+    cols int,
+    ntok int,
+    wat int,
+    at int,
+    ostride int,
+    obase int,
+    biased bool,
+    add bool,
+) ! gpu.GpuError
+    mut ws := [0.0 for _ in 0..wat]
+    for i in 0..rows * cols
+        v := ((i * 37 + i / 11) % 201 - 100).to_float() / 128.0
+        ws.push(if kind.bf16 and i % 9 == 0 then v / 1073741824.0 else v)
+    wb := stored(ws, kind.bf16)
+    xs := [((i * 29 + i / 7) % 61 - 30).to_float() / 16.0 * 1.000244140625 for i in 0..ntok * cols]
+    bs := [((r * 5) % 9 - 4).to_float() / 4.0 for r in 0..rows]
+    before := [
+        if i % ostride < obase
+            or i % ostride >= obase + rows then 777.0 else ((i * 3) % 11 - 5).to_float() / 4.0
+        for i in 0..ntok * ostride
+    ]
+    out := buf(dev, before)?
+    x := buf(dev, xs)?
+    xv := x.read_f32(ntok * cols)
+    n := dense.packed_len(rows, cols)
+    pk := dev.upload(bytes.from_list([0x4D.to_u8() for _ in 0..2 * (at + n + 5)]))?
+    p := dense.open_packed(dev, kind)?
+    dev.run_all([p.pack(dev.upload(wb)?, wat, pk, at, rows, cols, []), p.job(
+        pk,
+        x,
+        buf(dev, bs)?,
+        out,
+        dense.Shape(
+            rows: rows,
+            cols: cols,
+            ntok: ntok,
+            wat: at,
+            biased: biased,
+            add: add,
+            ostride: ostride,
+            obase: obase,
+        ),
+    )])?
+    held := pk.take(2 * (at + n + 5))
+    for i in 0..2 * at
+        assert(held[i] == 0x4D.to_u8(), "std.gpu.71: `pack` wrote before `at`, byte {i}")
+    for i in 2 * (at + n)..2 * (at + n + 5)
+        assert(held[i] == 0x4D.to_u8(), "std.gpu.71: `pack` wrote past its numbers, byte {i}")
+    got := out.read_f32(ntok * ostride)
+    w := [if kind.bf16 then wb.bf16_le(2 * i) else wb.f16_le(2 * i) for i in 0..wat + rows * cols]
+    for t in 0..ntok
+        for c in 0..ostride
+            r := c - obase
+            g := got[t * ostride + c]
+            if r < 0 or r >= rows
+                assert(
+                    g == 777.0,
+                    "std.gpu.71: {kind} wrote outside its rows: token {t}, column {c}: {g}",
+                )
+                continue
+            mut s := if biased then bs[r] else 0.0
+            mut mag := 1.0 + s.abs()
+            for k in 0..cols
+                term := w[wat + r * cols + k] * xv[t * cols + k]
+                s += term
+                mag += term.abs()
+            mut want := if kind.gelu then gelu(s) else s
+            if add
+                want += before[t * ostride + c]
+                mag += before[t * ostride + c].abs()
+            assert(
+                (g - want).abs() <= 0.000004 * mag,
+                "std.gpu.71: {kind} {rows} x {cols} by {ntok}: token {t}, row {r}: {g}, want {want}",
+            )
+
+## Why `open_packed` fails on `dev`.
+fn refusal(dev gpu.Device) str
+    _ := dense.open_packed(dev, dense.Kind()) else e
+        return e.why
+    "it opened"
+
+fn main() ! gpu.GpuError
+    assert(
+        dense.packed_len(32, 8) == 256 and dense.packed_len(33, 9) == 1024,
+        "whole strips of 32 rows, groups of 8 columns",
+    )
+    assert(dense.packed_len(6144, 2048) == 6144 * 2048, "nothing added to whole strips and groups")
+    src := dense.source(dense.Kind(), 64, false)
+    assert(
+        src.contains("kernel void dense_pack(") and src.contains("kernel void dense_packed("),
+        "Metal's source holds the two kernels",
+    )
+    dev := gpu.open() else
+        print("gpu packed ok")
+        return
+    if not dense.packs(dev)
+        if dev.spirv() or not dev.msl_simd()
+            assert(refusal(dev).starts_with("std.gpu.71"), refusal(dev))
+        print("gpu packed ok")
+        return
+    for kind in [dense.Kind(bf16: b, gelu: g) for b in [false, true] for g in [false, true]]
+        product(dev, kind, 70, 64, 37, 0, 0, 70, 0, true, false)?
+        product(dev, kind, 130, 77, 5, 3, 7, 140, 6, true, true)?
+        product(dev, kind, 33, 30, 33, 1, 2, 40, 2, true, true)?
+        product(dev, kind, 1, 1, 1, 0, 0, 1, 0, false, false)?
+        product(dev, kind, 71, 2307, 2, 3, 0, 80, 5, true, true)?
+        product(dev, kind, 150, 45, 140, 3, 1, 151, 1, true, false)?
+    # `half` changes nothing: its numbers are f32's
+    product(dev, dense.Kind(half: true), 64, 96, 70, 0, 0, 64, 0, true, false)?
+    print("gpu packed ok")

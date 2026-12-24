@@ -1,0 +1,121 @@
+# std.net.http2.3: a request whose `content-length` is not its body's length
+# is refused with RST_STREAM PROTOCOL_ERROR, also by `serve_streams_with`,
+# whose handler reads the body as it arrives.
+use std.net.http2
+
+fn on_stream(s http2.Stream)
+    body := s.read_all() else err
+        return
+    s.respond(200, Map[str, str]()) else err
+        return
+    s.write("{body.len()}".to_bytes()) else err
+        return
+
+fn frame(ty int, flags int, sid int, payload bytes) bytes
+    n := payload.len()
+    mut h := List[u8]()
+    h.push_u8((n >> 16).bit_and(255))
+    h.push_u8((n >> 8).bit_and(255))
+    h.push_u8(n.bit_and(255))
+    h.push_u8(ty)
+    h.push_u8(flags)
+    h.push_u32_be(sid)
+    bytes.from_list(h) + payload
+
+fn post(lengths List[str]) bytes
+    mut fields := [
+        http2.Field(name: ":method", value: "POST"),
+        http2.Field(name: ":scheme", value: "http"),
+        http2.Field(name: ":path", value: "/"),
+        http2.Field(name: ":authority", value: "a.test"),
+    ]
+    for v in lengths
+        fields.push(http2.Field(name: "content-length", value: v))
+    http2.encode(fields)
+
+## The frames of stream 1: HEADERS, then `body` if not empty, then trailers.
+fn upload(lengths List[str], body bytes, trailers bool) bytes
+    open := if body.len() == 0 and not trailers then 5 else 4
+    mut out := frame(1, open, 1, post(lengths))
+    if body.len() > 0
+        out = out + frame(0, if trailers then 0 else 1, 1, body)
+    if trailers
+        out = out + frame(1, 5, 1, http2.encode([http2.Field(name: "x-end", value: "1")]))
+    out
+
+## The body's length as the handler saw it, or the RST_STREAM code.
+fn verdict(port int, frames bytes) str ! net.NetError
+    conn := net.connect("127.0.0.1", port)?
+    conn.set_timeout(5000)
+    conn.write_bytes(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(4, 0, 0, b"") + frames)?
+    mut buf := b""
+    while true
+        while buf.len() >= 9
+            n := buf[0].to_int() * 65536 + buf[1].to_int() * 256 + buf[2].to_int()
+            if buf.len() < 9 + n
+                break
+            ty := buf[3].to_int()
+            sid := buf.u32_be(5)
+            if sid == 1 and ty == 0 and n > 0
+                got := buf[9..9 + n].text()
+                conn.close()
+                return "body {got}"
+            if sid == 1 and ty == 3
+                code := buf.u32_be(9)
+                conn.close()
+                return "reset {code}"
+            buf = buf[9 + n..buf.len()]
+        chunk := conn.read_bytes(65536)?
+        if chunk.len() == 0
+            return "closed"
+        buf = buf + chunk
+    "closed"
+
+fn serve(conn net.Conn, parallel bool)
+    http2.serve_streams_with(conn, http2.ServeOpts(parallel: parallel), on_stream) else err
+        return
+
+fn accept(l net.Listener, parallel bool)
+    g := TaskGroup()
+    while true
+        conn := l.accept() else err
+            break
+        g.add(spawn serve(conn, parallel))
+    g.wait_all() else err
+        print("trapped")
+
+fn main() !
+    names := [
+        "matching",
+        "matching with trailers",
+        "declared, no body",
+        "body too long",
+        "body too short",
+        "short before trailers",
+        "repeated",
+        "not a number",
+    ]
+    requests := [
+        upload(["5"], b"hello", false),
+        upload(["5"], b"hello", true),
+        upload(["3"], b"", false),
+        upload(["3"], b"hello", false),
+        upload(["9"], b"hello", false),
+        upload(["9"], b"hello", true),
+        upload(["5", "5"], b"hello", false),
+        upload(["+5"], b"hello", false),
+    ]
+    l := net.listen("127.0.0.1:0")?
+    port := l.addr().split(":")[1].to_int() else 0
+    one := spawn accept(l, false)
+    p := net.listen("127.0.0.1:0")?
+    par_port := p.addr().split(":")[1].to_int() else 0
+    parallel_ := spawn accept(p, true)
+    for i in 0..names.len()
+        a := verdict(port, requests[i])?
+        b := verdict(par_port, requests[i])?
+        print("{names[i]}: {a}, {b}")
+    l.close()
+    p.close()
+    one.wait()?
+    parallel_.wait()?

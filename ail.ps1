@@ -277,11 +277,31 @@ if ($route) {
     }
     # AIL_NATIVE_FRESH=1 (win-gate.ps1 sets it after its first build): the caller says the sources have not changed, so
     # skip the scan of every .ail file under compiler\ and std\ that each call would otherwise make.
-    if (-not $stale -and $env:AIL_NATIVE_FRESH -ne '1') {
-        $t = (Get-Item $native).LastWriteTimeUtc
-        $newer = Get-ChildItem -Recurse -File -Filter *.ail -Path (Join-Path $root 'compiler'), (Join-Path $root 'std') -ErrorAction SilentlyContinue |
-            Where-Object { $_.LastWriteTimeUtc -gt $t } | Select-Object -First 1
-        $stale = [bool]$newer
+    # The CLI is stale when those files are not the ones it was built from: `.native\ail.src` holds a hash of every
+    # file's path, length and write time, taken before the build started. Comparing times with the CLI's can't say:
+    # a tree switched while the CLI was building leaves the CLI newer than sources it never read, a deleted file
+    # leaves nothing newer, and a copy that keeps times can be older than the CLI. (`ail` hashes contents; here a
+    # thousand files would cost a second a start, and the time is kept to 100 ns.)
+    $srcFile = Join-Path $nativeDir 'ail.src'
+    $srcNow = ''
+    function Src-Stamp {
+        $lines = Get-ChildItem -Recurse -File -Filter *.ail -Path (Join-Path $root 'compiler'), (Join-Path $root 'std') -ErrorAction SilentlyContinue |
+            Sort-Object FullName | ForEach-Object { "$($_.FullName.Substring($root.Length))|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" }
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes(($lines -join "`n"))
+        ($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') }) -join ''
+    }
+    if ($env:AIL_NATIVE_FRESH -ne '1') {
+        $srcNow = Src-Stamp
+        if (Test-Path $srcFile) {
+            if ($srcNow -ne (Get-Content $srcFile -TotalCount 1)) { $stale = $true }
+        } elseif (Test-Path $native) {
+            # A CLI from before the hash was kept: the file times decide once, and a CLI they pass gets its hash.
+            $t = (Get-Item $native).LastWriteTimeUtc
+            $newer = Get-ChildItem -Recurse -File -Filter *.ail -Path (Join-Path $root 'compiler'), (Join-Path $root 'std') -ErrorAction SilentlyContinue |
+                Where-Object { $_.LastWriteTimeUtc -gt $t } | Select-Object -First 1
+            if ($newer) { $stale = $true } elseif (-not $stale) { Set-Content -NoNewline -Encoding ascii $srcFile $srcNow }
+        }
     }
     if ($stale) {
         # The published seed is stage 0: it builds the native CLI (ADR 0855).
@@ -290,6 +310,7 @@ if ($route) {
         if (-not $env:OS) { $env:OS = 'Windows_NT' }
         if (-not $env:PROCESSOR_ARCHITECTURE) { $env:PROCESSOR_ARCHITECTURE = 'AMD64' }
         New-Item -ItemType Directory -Force -Path $nativeDir | Out-Null
+        if ($srcNow -eq '') { $srcNow = Src-Stamp }
         $seed = Join-Path $nativeDir "seed$exe"
         $tagFile = Join-Path $nativeDir 'seed.tag'
         $wantTag = (Get-Content (Join-Path $root 'tools\release\SEED_TAG') -TotalCount 1 -ErrorAction SilentlyContinue)
@@ -314,6 +335,7 @@ if ($route) {
         if ($LASTEXITCODE -ne 0) { Get-Content $log | ForEach-Object { [Console]::Error.WriteLine($_) }; Fail "the seed couldn't build the native CLI" }
         Remove-Item -Force $log -ErrorAction SilentlyContinue
         Move-Item -Force "$native.new" $native
+        Set-Content -NoNewline -Encoding ascii $srcFile $srcNow
     }
     $env:AIL_COMPILER = Fwd (Join-Path $root 'compiler')
     # `ail test` and tools that start `ail` themselves go through ail.cmd.

@@ -48,7 +48,7 @@ c := 0.0 / 0.0          # nan; c == c is false
 **type.num.7** — The text form of a `float` (`ToStr`, interpolation, and
 inside other values) is Python's `repr`. The digits are the shortest decimal
 that reads back as the same value; if several are equally short, the one
-closest to the exact value. Write the value as d.ddd × 10^e. If
+closest to the exact value, and of two equally close the one with the even last digit. Write the value as d.ddd × 10^e. If
 `-4 <= e < 16`, use fixed notation with at least one digit after the `.`.
 Otherwise use `d[.ddd]e±XX`: the sign is always written, the exponent has at
 least two digits, and the mantissa has no `.0`. The special forms are `inf`,
@@ -718,6 +718,9 @@ assigning one, calling a `mut` method on it, passing it `mut` or moving it is
 an error. A value of a `unique` type can't be copied in (`own.uniq.1`). To
 share state the literal can change, capture a `ref` cell (`own.ref.1`): the
 copy is the same cell. *(ADR 1067)*
+
+Note: where no program can tell, there is no copy: a literal passed to a function that only calls it reads
+the locals in place, when the call has no `mut` or moved argument or receiver and no later argument makes a call.
 
 ```ail rules=type.fn.5
 struct Counter

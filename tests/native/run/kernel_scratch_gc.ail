@@ -1,0 +1,62 @@
+# mem.gc.2: the scratch a row kernel allocates stays while the collector runs beside it.
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 40) & 63)
+    bytes.from_list(xs)
+
+fn same(a List[float], b List[float]) bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if a[i] != b[i] and not (a[i].is_nan() and b[i].is_nan())
+            return false
+    true
+
+fn run(kind int, w bytes, x bytes, sx List[float], nb int, rows int) List[float]
+    mut got := [0.0]
+    if kind == 0
+        got.rows_q4_k(w, x, sx, [], nb, 0, rows)
+    elif kind == 1
+        got.rows_q3_k_sb(w, x, sx, nb, 0, rows)
+    elif kind == 2
+        wide := [0.015625 for _ in 0..16 * nb]
+        got.rows_q6_k(w, x, wide, wide, nb, 0, rows)
+    elif kind == 3
+        got.rows_q6_k_fast(w, x, sx, nb, 0, rows)
+    else
+        got.rows_q6_k_sb(w, x, sx, nb, 0, rows)
+    got
+
+## Blocks of the sizes the kernels' scratch has, so a freed one is soon used again.
+fn churn(n int, nb int) int
+    mut sum := 0
+    for i in 0..n
+        a := [i for _ in 0..(2 * nb + 1)]
+        b := [i for _ in 0..(32 * nb + 8)]
+        sum += a[0] + b[0] - 2 * i
+    sum
+
+fn main()
+    nb := 4
+    rows := 16
+    x := noise(256 * nb, 3).block_i8(256 * nb)
+    sx := [0.015625 for _ in 0..nb]
+    widths := [144, 110, 210, 210, 210]
+    mut ws := List[bytes]()
+    mut want := List[List[float]]()
+    for k in 0..5
+        ws.push(noise(rows * nb * widths[k], 11 + k))
+        want.push(run(k, ws[k], x, sx, nb, rows))
+    mut bad := 0
+    other := spawn churn(20000, nb)
+    for _ in 0..2000
+        for k in 0..5
+            if not same(run(k, ws[k], x, sx, nb, rows), want[k])
+                bad += 1
+        bad += churn(2, nb)
+    bad += other.wait() else 1000000
+    print("{bad} differ")
