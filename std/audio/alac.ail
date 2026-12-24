@@ -317,8 +317,12 @@ fn trimmed(all List[float], cfg Config, movie mp4.Movie, t mp4.Track) List[float
     total := all.len() / cfg.channels
     if t.edit_start < 0 or t.timescale < 1 or movie.timescale < 1
         return all
-    from := (t.edit_start * cfg.rate / t.timescale).min(total)
-    tick := cfg.rate / movie.timescale + 1
-    len := if t.edit_length < 0 then total else t.edit_length * cfg.rate / movie.timescale
+    ## times past 2^40 and rates past 2^22 are damage, and would overflow the product
+    rate := cfg.rate.min(1.shl(22))
+    from := (t.edit_start.min(1.shl(40)) * rate / t.timescale).min(total)
+    tick := rate / movie.timescale + 1
+    len := if t.edit_length < 0 then total else t.edit_length.min(1.shl(40))
+        * rate
+        / movie.timescale
     to := if from + len + tick >= total then total else from + len
     if from == 0 and to == total then all else all.slice(from * cfg.channels, to * cfg.channels)
