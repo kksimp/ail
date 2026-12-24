@@ -596,10 +596,6 @@ pub struct Vulkan
     # frame fills them again without growing two lists of a large scene from nothing.
     order List[int]
     seen List[int]
-    # The sides of the view `seen` was worked out for: with the same sides, the same `order` and no item
-    # placed anew, `seen` is the frame before's.
-    sight_was List[float]
-    keeps_seen bool
     ## Whether each off-screen frame prints where its time went, for finding
     ## what is slow on a machine: set by `AIL_3D_CLOCKS=1`.
     clocks bool
@@ -1648,8 +1644,6 @@ pub fn open() Vulkan ! VulkanError
         planned: gfx3d.Plan(map: [], main: [], records: [], joints: []),
         order: [],
         seen: [],
-        sight_was: [],
-        keeps_seen: (env.get("AIL_3D_SEEN_KEPT") else "") != "0",
         clocks: (env.get("AIL_3D_CLOCKS") else "") == "1",
         flakes: none,
         groups: [],
@@ -2409,14 +2403,12 @@ pub fn Vulkan.replace(mut self, handle int, mesh gfx3d.Mesh) ! VulkanError
 
 ## Fills `order` with the items of `scene` this device can draw, in
 ## `Scene.draw_order`'s order: the solid ones as they come, then the see-through
-## ones from the farthest. Whether it is the list it was: written in place, so
-## that knowing costs one comparison an item.
-fn Vulkan.fill_order(mut self, scene gfx3d.Scene) bool
+## ones from the farthest. Written in place: no new list a frame.
+fn Vulkan.fill_order(mut self, scene gfx3d.Scene)
     known := self.loaded.len()
     pictures := self.textures.len() - 1
     had := self.order.len()
     mut q := 0
-    mut same := true
     mut clear := List[int]()
     for n in 0..scene.items.len()
         on := scene.items[n].mesh
@@ -2431,8 +2423,7 @@ fn Vulkan.fill_order(mut self, scene gfx3d.Scene) bool
             continue
         if q >= had
             self.order.push(n)
-        elif self.order[q] != n
-            same = false
+        else
             self.order[q] = n
         q += 1
     if clear.len() > 0
@@ -2440,26 +2431,11 @@ fn Vulkan.fill_order(mut self, scene gfx3d.Scene) bool
         for w in 0..clear.len()
             if q >= had
                 self.order.push(clear[w])
-            elif self.order[q] != clear[w]
-                same = false
+            else
                 self.order[q] = clear[w]
             q += 1
     while self.order.len() > q
         _ := self.order.pop()
-    same and q == had
-
-## Whether `sight` has the sides `seen` was worked out for, which it has from
-## now on.
-fn Vulkan.sight_kept(mut self, sight gfx3d.Sight) bool
-    if self.sight_was.len() != sight.sides.len()
-        self.sight_was = sight.sides
-        return false
-    mut same := true
-    for k in 0..sight.sides.len()
-        if self.sight_was[k] != sight.sides[k]
-            same = false
-            self.sight_was[k] = sight.sides[k]
-    same
 
 ## The light's matrix of a frame, the identity without shadows.
 fn Vulkan.light_of(
@@ -2512,13 +2488,9 @@ fn Vulkan.squares_of(
 ## Writes the instance records of a frame and says what to draw: for the shadow
 ## map every opaque item, for the picture those the camera can see.
 fn Vulkan.plan(mut self, scene gfx3d.Scene) ! VulkanError
-    same := self.fill_order(scene)
-    sight := scene.camera.sight()
-    kept := self.sight_kept(sight)
-    # A still view of a still world sees what it saw (`AIL_3D_SEEN_KEPT=0` asks every frame).
-    if not (same and kept and self.keeps_seen and self.places.moved == 0 and not self.places.fresh)
-        self.seen.clear()
-        self.places.seen_into(mut self.seen, self.order, sight)
+    self.fill_order(scene)
+    self.seen.clear()
+    self.places.seen_into(mut self.seen, self.order, scene.camera.sight())
     casters := scene.casters(
         self.order,
         self.boxes,

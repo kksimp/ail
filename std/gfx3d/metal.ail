@@ -1243,13 +1243,9 @@ pub struct Metal
     ## (`Scene.place`, `Scene.plan_kept`).
     places gfx3d.Places
     # The frame's items that can be drawn, in drawing order, and those of them in sight: kept, so that a
-    # frame fills them again without growing two lists of a large scene from nothing. `sight_was` holds
-    # the sides of the view `seen` was worked out for: with the same sides, the same `order` and no item
-    # placed anew, `seen` is the frame before's.
+    # frame fills them again without growing two lists of a large scene from nothing.
     order List[int]
     seen List[int]
-    sight_was List[float]
-    keeps_seen bool
     ## `AIL_3D_CLOCKS=1`: a line a frame on standard error with the time of
     ## each step, as the Vulkan renderer prints.
     clocks bool
@@ -1744,8 +1740,6 @@ pub fn open() Metal ! MetalError
         places: gfx3d.Places(),
         order: [],
         seen: [],
-        sight_was: [],
-        keeps_seen: (env.get("AIL_3D_SEEN_KEPT") else "") != "0",
         lamp_keep: gfx3d.LampKeep(),
         clocks: (env.get("AIL_3D_CLOCKS") else "") != "",
         keeps_lamps: (env.get("AIL_3D_LAMP_KEEP") else "") != "0",
@@ -3525,14 +3519,12 @@ pub fn Metal.draw_shared(
 
 ## Fills `order` with the items of `scene` this device can draw, in
 ## `Scene.draw_order`'s order: the solid ones as they come, then the see-through
-## ones from the farthest. Whether it is the list it was: written in place, so
-## that knowing costs one comparison an item.
-fn Metal.fill_order(mut self, scene gfx3d.Scene) bool
+## ones from the farthest. Written in place: no new list a frame.
+fn Metal.fill_order(mut self, scene gfx3d.Scene)
     known := self.loaded.len()
     pictures := self.textures.len() - 1
     had := self.order.len()
     mut q := 0
-    mut same := true
     mut clear := List[int]()
     for n in 0..scene.items.len()
         on := scene.items[n].mesh
@@ -3547,8 +3539,7 @@ fn Metal.fill_order(mut self, scene gfx3d.Scene) bool
             continue
         if q >= had
             self.order.push(n)
-        elif self.order[q] != n
-            same = false
+        else
             self.order[q] = n
         q += 1
     if clear.len() > 0
@@ -3556,26 +3547,11 @@ fn Metal.fill_order(mut self, scene gfx3d.Scene) bool
         for w in 0..clear.len()
             if q >= had
                 self.order.push(clear[w])
-            elif self.order[q] != clear[w]
-                same = false
+            else
                 self.order[q] = clear[w]
             q += 1
     while self.order.len() > q
         _ := self.order.pop()
-    same and q == had
-
-## Whether `sight` has the sides `seen` was worked out for, which it has from
-## now on.
-fn Metal.sight_kept(mut self, sight gfx3d.Sight) bool
-    if self.sight_was.len() != sight.sides.len()
-        self.sight_was = sight.sides
-        return false
-    mut same := true
-    for k in 0..sight.sides.len()
-        if self.sight_was[k] != sight.sides[k]
-            same = false
-            self.sight_was[k] = sight.sides[k]
-    same
 
 ## One frame: resolved into `target`, or, when that is 0, into the Metal's own
 ## texture and read back to `dst`.
@@ -3683,7 +3659,7 @@ fn Metal.run(
         msg1(first, "setStoreAction:", 2)
     command := msg0(self.queue, "commandBuffer")
     c0 := time.mono_ns()
-    same := self.fill_order(scene)
+    self.fill_order(scene)
     # Where the frame's items are, worked out once for its shadow map, its
     # culling and its records.
     boxes := [(mesh.low, mesh.high) for mesh in self.loaded]
@@ -3696,12 +3672,8 @@ fn Metal.run(
         scene.reach(mut self.places, meshes)
     spans := if shadows then self.places.reach else none
     c1 := time.mono_ns()
-    sight := scene.camera.sight()
-    view_kept := self.sight_kept(sight)
-    # A still view of a still world sees what it saw (`AIL_3D_SEEN_KEPT=0` asks every frame).
-    if not (same and view_kept and self.keeps_seen and self.places.moved == 0 and not self.places.fresh)
-        self.seen.clear()
-        self.places.seen_into(mut self.seen, self.order, sight)
+    self.seen.clear()
+    self.places.seen_into(mut self.seen, self.order, scene.camera.sight())
     casters := scene.casters(self.order, boxes, bent, placed: self.places, spans: spans)
     self.lamps_now = scene.lamps_in_order()
     if shadows and self.keeps_lamps
