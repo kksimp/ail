@@ -1,0 +1,114 @@
+# mem.layout.6, own.excl.4, trait.method.6: a list field passed by its bare name is read in place,
+# as `self.big` is, and the callee still sees the value it was given.
+# ail fmt: off
+struct Tab
+    big List[float]
+    w List[f32]
+    names List[str]
+
+struct Holder
+    tab Tab
+    n int
+
+struct Node
+    vals List[int]
+    next ref Node?
+
+fn one(xs List[float], i int) float
+    xs[i] + 1.0
+
+fn first(w List[f32]) float
+    w[0].to_float()
+
+fn joined(names List[str], extra str) str
+    "{names.join(",")}+{extra}"
+
+fn keep(names List[str], mut out List[List[str]])
+    out.push(names)
+
+fn Tab.sum(self, n int) float
+    mut s := 0.0
+    for i in 0..n
+        s += one(big, i)
+    s + first(w)
+
+fn Tab.sum_self(self, n int) float
+    mut s := 0.0
+    for i in 0..n
+        s += one(self.big, i)
+    s + first(self.w)
+
+## The kept list is a value of its own: a later change of the field doesn't reach it.
+fn Tab.keep_then_change(mut self) List[List[str]]
+    mut out := List[List[str]]()
+    keep(names, mut out)
+    names[0] = "changed"
+    names.push("more")
+    keep(names, mut out)
+    out
+
+fn Tab.at(self, xs List[float], i int) float
+    xs[i]
+
+fn Tab.by_method(self, n int) float
+    mut s := 0.0
+    for i in 0..n
+        s += at(big, i) + self.at(big, i)
+    s
+
+struct Log
+    seen List[int]
+
+fn Log.note(mut self, xs List[float])
+    self.seen.push(xs.len())
+
+## A `ref` that can't lead to a `Tab` doesn't make a copy either.
+fn Tab.by_log(self, n int, log ref Log) int
+    for _ in 0..n
+        log.note(big)
+    log.seen.len()
+
+fn Holder.deep(self) str
+    joined(tab.names, "{n}")
+
+fn set_both(before List[int], r ref Node) str
+    r.vals[0] = 99
+    r.vals.push(7)
+    "{before} then {r.vals}"
+
+fn Node.through(self, r ref Node) str
+    set_both(vals, r)
+
+fn Node.through_self(self, r ref Node) str
+    set_both(self.vals, r)
+
+fn Node.link(self) str
+    if r := next
+        first := set_both(vals, r)
+        return "{first}; {set_both(self.vals, r)}"
+    ""
+
+fn main()
+    mut t := Tab(
+        big: [i.to_float() for i in 0..200000],
+        w: [1.5.to_f32() for _ in 0..1000],
+        names: ["a", "b"],
+    )
+    t0 := time.mono_ns()
+    a := t.sum(5000)
+    b := t.by_method(5000)
+    c := t.by_log(5000, ref Log(seen: []))
+    took := time.mono_ns() - t0
+    print("{a} {t.sum_self(5000) == a} {b} {c}")
+    # `ail fmt: off` keeps the bare names. 5,000 copies of the 1.6 MB list take 650 ms; without them it is under 1 ms
+    print("in place {took < 300000000}")
+    print(t.keep_then_change())
+    print(Holder(tab: t, n: 3).deep())
+    r := ref Node(vals: [1, 2], next: none)
+    print(r.through(r))
+    q := ref Node(vals: [1, 2], next: none)
+    print(q.through_self(q))
+    # a node that is its own next
+    o := ref Node(vals: [1, 2], next: none)
+    o.next = o
+    print(o.link())
