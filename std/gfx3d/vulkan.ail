@@ -18,6 +18,9 @@ extern c fn memmove(dst int, src int, n int) int
 ## The address of the first byte of `b`, to copy from in one call.
 extern c "ail:rt" fn gpu_vec_addr(b bytes) int
 
+## The address of the first byte of `xs`, good until the list next grows.
+extern c "ail:rt" fn gpu_vec_list_addr(xs List[u8]) int
+
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateInstance(info int, alloc int, out int) i32
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkEnumeratePhysicalDevices(
@@ -2515,9 +2518,10 @@ fn Vulkan.plan(mut self, scene gfx3d.Scene) ! VulkanError
 fn copy_bytes(at int, data List[u8])
     if data.len() == 0
         return
-    held := bytes.from_list(data)
+    # Straight from the list: as bytes first, it was a second copy of a large
+    # scene's records every frame.
     unsafe
-        _ := memmove(at, gpu_vec_addr(held), held.len())
+        _ := memmove(at, gpu_vec_list_addr(data), data.len())
 
 ## The 128 bytes of push constants (see std.gfx3d.spirv): the matrix to clip
 ## space, then the light's.
