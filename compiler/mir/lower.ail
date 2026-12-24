@@ -121,6 +121,8 @@ struct Lower
     tail_key str
     ## The generated `copy.T` functions asked for, by name.
     copy_tys Map[str, Ty]
+    ## The writes through `ref`s, for the arguments read in place (lower_refalias.ail).
+    watch RefWatch
     ## Unique types and their releases (lower_unique.ail).
     uniq UniqState
     unw Unwind
@@ -375,6 +377,7 @@ fn lower_unoptimized(
         tail_local: "",
         tail_key: "",
         copy_tys: {},
+        watch: new_ref_watch(),
         uniq: new_uniq(),
         unw: new_unwind(),
         asks: ask_keys(srcs),
@@ -494,6 +497,7 @@ fn lower_unoptimized(
     l.call_inits()
     l.build_task_fns()
     l.gen_task_dispatch()
+    l.settle_arg_copies()
     l.stamp_problems()
     build_phase("functions lowered")
     if l.flat.grew
@@ -873,6 +877,7 @@ fn Lower.call(mut self, name str, args List[int], ty Ty) int
 ## nearly exhausted (err.trap.1, ADR 0535). `shown` names the callee.
 fn Lower.user_call(mut self, name str, args List[int], ty Ty, pos ast.Pos, shown str) int
     mut i := inst(-1, "call", args)
+    self.facts.called = name
     i.name = ct_call(name, pos)
     i.site = self.site("err.trap.1", "call", shown, pos)
     # The call position for a trap's stack (trace.frame.1). A constant's
@@ -1208,13 +1213,13 @@ fn Lower.lower_block(mut self, body List[ast.Stmt], want bool) Val?
                 if tail_error(e)
                     continue
                 if want
+                    self.facts.called = ""
                     result = self.lower_tail(e, tail) else Val(id: -2, ty: Ty.Unit)
-                    if not top_unit_fails
-                        and self.scopes.len() > 2
-                        and self.fails
-                        and result.id >= 0
-                        and self.fallible_call(e)
+                    passes := self.fails and self.tail_fails(e)
+                    if passes and not top_unit_fails and self.scopes.len() > 2 and result.id >= 0
                         result = self.arm_pass_error(result)
+                    result = self.before_defers(e, result)
+                    self.facts.passes_error = passes
                     self.note_tail_local(e)
                     uniq_take(e)
                     continue
@@ -1366,11 +1371,21 @@ fn Lower.lower_stmt(mut self, s ast.Stmt)
                 if self.ret.is_unit()
                     # `return f()` of a call that fails, in a function with no result:
                     # the failure travels in the error slot.
+                    self.facts.called = ""
                     self.lower_expr(e, Ty.Unit)
+                    if self.fails and self.tail_fails(e)
+                        defer_all_failing()
+                        self.finish(return_of(-1))
+                        return
                     check_ensures(-1, pos)
                     self.finish(return_of(-1))
                     return
+                self.facts.called = ""
                 v := self.lower_value(e, self.ret) else return
+                if self.fails and self.tail_fails(e)
+                    defer_all_failing()
+                    self.finish(return_of(self.convert(v, self.ret, pos)))
+                    return
                 rv := self.copy_if_borrowed(e, Val(id: self.convert(v, self.ret, pos), ty: v.ty))
                 check_ensures(rv, pos)
                 self.finish(return_of(rv))
@@ -1395,6 +1410,8 @@ fn Lower.lower_stmt(mut self, s ast.Stmt)
 fn Lower.copy_if_place(mut self, e ast.Expr, v Val) int
     if is_uniq(v.ty)
         return uniq_move(e, v)
+    if is_hoisted(e)
+        return v.id
     if self.stolen(e) and (self.taken_back(e) or not self.in_place_header(v.id))
         return v.id
     if self.of_fresh_call(e, v.ty)
@@ -1647,6 +1664,8 @@ fn Lower.lower_for(
                 return
             if mutable and not for_mut_ok(e, fpos)
                 return
+            if mutable
+                self.note_ref_for_mut(iter)
             elem = e
             list = l.id
             copied = l.id != l0.id
@@ -1989,20 +2008,13 @@ fn Lower.lower_if(
             Test(x) => self.lower_value(x, Ty.Bool)?
             Bind(bname, bpos, x) =>
                 # `if v := f(i)` on a call that can fail binds its value on success.
-                if fallible_call(x) or self.waits_on_task(x)
-                    m := lower_maybe(x)?
-                    bound = bname
-                    bval = m.val
+                m := lower_maybe(x)?
+                bound = bname
+                bval = m.val
+                if not m.opt
                     failable = true
                     taken_ty = m.err
-                    Val(id: m.present, ty: Ty.Bool)
-                else
-                    o := self.lower_value(x, none)?
-                    if o.ty.opt_inner() == none
-                        return self.unsupported(bpos, "`if {bname} := e` on a `{o.ty.name()}`")
-                    bound = bname
-                    bval = o
-                    Val(id: self.op("ne", [o.id, self.konst(0, Ty.Int)], Ty.Bool), ty: Ty.Bool)
+                Val(id: m.present, ty: Ty.Bool)
         yes := self.new_block()
         no := self.new_block()
         self.branch(c.id, yes, [], no, [])
@@ -2018,7 +2030,11 @@ fn Lower.lower_if(
         self.cur = yes
         self.scopes.push(Map[str, str]())
         if bound != ""
-            u := if failable then bval else unwrap(self.opt_bound(br.cond, bval, br.body))
+            u := if failable then bval else self.bound_apart(br.cond, unwrap(self.opt_bound(
+                br.cond,
+                bval,
+                br.body,
+            )))
             self.declare(bound, u.ty, u.id)
             self.note_bound_borrowed(bound, br.cond, failable)
         self.tail_want = if value and not rty.is_unknown() then rty else none
@@ -2266,6 +2282,8 @@ fn Lower.lower_print_body(mut self, args List[ast.Arg], pos ast.Pos) Val?
         return self.unsupported(pos, "this `print`")
     match args[0].value
         Interp(parts, ipos) =>
+            if not still_parts(parts)
+                return print_shown(args[0].value, pos)
             for p in parts
                 match p
                     Lit(text) => self.call("rt.out_str", [self.str_value(text)], Ty.Unit)
@@ -2352,6 +2370,7 @@ fn Lower.lower_method(
     args List[ast.Arg],
     want Ty?,
 ) Val?
+    self.note_ref_method(recv, name, args)
     if rest := trait_call_args(recv, args)
         return self.lower_method(args[0].value, name, npos, rest, want)
     if rest := own_call_args(recv, name, args)
@@ -2430,8 +2449,8 @@ fn Lower.lower_method(
     if name == "matmul_q" and args.len() == 3
         if d := self.matmul_q_slice_call(recv, args, npos)
             return d
-    if hs := self.hoist_touching_args(recv, args)
-        return self.lower_method(recv, name, npos, hs, want)
+    if h := self.hoist_touching_args(recv, name, args)
+        return self.lower_method(h.0, name, npos, h.1, want)
     if is_hdot_name(name) and args.len() == 1
         if d := self.hdot_call(recv, name, args[0], npos)
             return d

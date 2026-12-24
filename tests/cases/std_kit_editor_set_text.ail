@@ -1,0 +1,81 @@
+## std.kit.12: text put in from outside is laid out again, and a wrapped line whose first row is scrolled out of
+## view keeps its bar beside the rows that show. A new editor with the same text says what must be drawn.
+use std.app
+use std.kit
+use std.kit.editor
+
+fn sized(text str) editor.Editor
+    mut e := editor.new_editor("ed", text, kit.Palette.light())
+    mut ev := app.event(Resize)
+    ev.id = "ed"
+    ev.dx = 200.0
+    ev.dy = 80.0
+    e.handle(ev)
+    e
+
+@allow("expr.match.3") fn drawn(e editor.Editor) str
+    mut out := List[str]()
+    for op in e.draw_ops()
+        match op
+            Str(x, y, text, _, _, _, _, _, _) => out.push("{text} {x} {y}")
+            _ => continue
+    out.join("|")
+
+fn event(kind app.EventKind, name str) app.Event
+    mut ev := app.event(kind)
+    ev.id = "ed"
+    ev.text = name
+    ev
+
+@allow("expr.match.3") fn main()
+    texts := [
+        "one two\nthree",
+        "one two and a long tail that wraps to more rows\nthree",
+        "o\nthree",
+        "a\nb\nc",
+        "",
+        "words that wrap and wrap again over the edge of the box",
+        "x",
+    ]
+    mut e := sized(texts[0])
+    for t in texts
+        e.set_text(t)
+        fresh := sized(t)
+        print("{e.row_count()} rows, as new: {e.row_count() == fresh.row_count() and drawn(e) == drawn(fresh)}")
+    # The same after each kind of edit, typed text and a menu's cut among them.
+    mut same := 0
+    names := ["k", "enter", "backspace", " ", "left", "word", "up", "delete", "é", "tab", "right"]
+    mut r := 7
+    for _ in 0..600
+        r = (r * 1103 + 12345) % 65536
+        k := r / 7 % 14
+        if k < 11
+            e.handle(event(Key, names[k]))
+        elif k == 11
+            e.set_text(texts[r / 5 % texts.len()])
+        elif k == 12
+            mut all := event(Key, "a")
+            all.meta = true
+            e.handle(all)
+            e.handle(event(Popup, "Cut"))
+        else
+            mut undo := event(Key, "z")
+            undo.meta = true
+            e.handle(undo)
+        if e.row_count() == sized(e.text()).row_count()
+            same += 1
+    print(same)
+    # A bar beside every row of the line, of which the first 2 are scrolled away.
+    mut b := sized("{"word ".repeat(26)}\nnext")
+    b.set_gutter(30.0)
+    b.set_marks([editor.LineMark(label: "1", bar: 0x123456)])
+    mut wheel := event(Scroll, "")
+    wheel.dy = 8.0 + 2.0 * b.row_h()
+    b.handle(wheel)
+    for op in b.draw_ops()
+        match op
+            Fill(x, y, w, h, color) =>
+                if color == 0x123456
+                    print("bar from row {(y / b.row_h()).round().to_int()}, {(h / b.row_h()).round().to_int()} rows")
+            _ => continue
+    print(b.row_count() - 1)

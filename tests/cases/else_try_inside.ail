@@ -1,0 +1,63 @@
+# A `?` inside a larger value goes to the `else` of that value (err.prop.4), and `else e` may hold
+# the absent value of an inferred error set (err.prop.5). Expected output from a Python model.
+error struct Nb "nb {self.k}"
+    k int
+
+fn half(n int) int ! Nb
+    if n % 2 == 1
+        return Nb(k: n)
+    n / 2
+
+fn half_opt(n int) int?
+    if n % 2 == 1
+        return none
+    n / 2
+
+fn yes(b bool) bool?
+    if b then true else none
+
+fn id(n int) int
+    n
+
+fn inferred(xs List[int], n int) !int
+    # The `?` of an optional inside an `if` goes to the `else`, not out of the function.
+    a := (if yes(n > 1)? then 1 else 2) else 50
+    b := id(if yes(n > 1)? then 1 else 2) else 60
+    c := [1, half_opt(n)?] else [70]
+    t := (1, half_opt(n)?) else (0, 80)
+    s := "<{half_opt(n)?}>" else "none"
+    m := {"a": half_opt(n)?} else {"b": 90}
+    # The nearer `else` takes it.
+    d := id((id(half_opt(n)?) else 7)) + half_opt(4)? else 100
+    # A failing call with such a `?` in an argument.
+    f := half(half_opt(n)?) else 110
+    h := xs.get(half_opt(n)?) else 120
+    j := (if yes(n > 3)? then half_opt(n) else half_opt(4)) else 140
+    print("{a} {b} {c} {t} {s} {m} {d} {f} {h} {j}")
+    a
+
+fn word(n int) !str
+    g := match half_opt(n)?
+        1 => "one"
+        _ => "more"
+    else
+        "absent"
+    g
+
+fn pick(xs List[int], n int) !int
+    if n > 5
+        return Nb(k: n)
+    xs.get(n)? "at {n}"
+
+fn main()
+    for n in 0..8
+        r := inferred([10, 20, 30], n) else e
+            print("left {e}")
+            continue
+        print(r)
+    print("{(word(1) else "left")} {(word(2) else "left")} {(word(4) else "left")}")
+    for n in [1, 9, 3]
+        x := pick([7, 8], n) else e
+            print("err {e}")
+            2
+        print(x)

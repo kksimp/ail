@@ -1,0 +1,68 @@
+# A method that can fail, or gives an optional, called on `x else y`, an element, a literal and a
+# generic call (err.else.1, err.prop.1).
+struct S
+    n int
+
+fn S.half(self) int ! str
+    if self.n % 2 != 0
+        return "odd {self.n}"
+    self.n / 2
+
+fn S.maybe(self) int?
+    if self.n > 5 then self.n else none
+
+fn S.up(self) S
+    S(n: self.n + 1)
+
+fn go(xs List[S]) int ! str
+    a := (xs.first() else S(n: 1)).half()?
+    b := (if a > 1 then xs[0] else S(n: 4)).half()?
+    c := (xs.get(9) else S(n: 8)).up().maybe() else 0
+    a + b + c
+
+fn same[T](x T) T
+    x
+
+fn some_of[T](xs List[T], k int) T?
+    xs.get(k)
+
+fn checked[T](x T) T ! Low
+    x
+
+error struct Low "too low"
+    by int
+
+fn S.at(self, k int) S ! Low
+    if k < 0
+        return Low(by: -k)
+    S(n: self.n + k)
+
+fn generic(n int) int ! Low
+    a := checked(S(n: n))?.half() else 9
+    b := (some_of([S(n: 5)], n) else S(n: 2)).half() else 9
+    c := same(S(n: 8)).half() else 9
+    d := same(S(n: n)).at(n - 5)?
+    a * 1000 + b * 100 + c * 10 + d.n
+
+fn main()
+    xs := [S(n: 4), S(n: 3)]
+    v := (xs.last() else S(n: 2)).half() else e
+        print("no: {e}")
+        7
+    print("{v}")
+    w := (xs.first() else S(n: 2)).half() else 9
+    x := (if v > 3 then xs[0] else xs[1]).half() else 9
+    y := (xs.first() else S(n: 2)).maybe() else 5
+    print("{w} {x} {y}")
+    if z := (xs.get(5) else S(n: 6)).maybe()
+        print("{z}")
+    print("{go(xs) else -1}")
+    p := {"a": S(n: 9)}
+    print("{(p.get("a") else S(n: 2)).half() else 1} {(p.get("b") else xs[0]).half() else 1}")
+    print("{([S(n: 6)].first() else S(n: 1)).half() else 0} {(xs.take(1).last() else S(n: 1)).half() else 0}")
+    print("{(xs.sorted(by: |s| s.n).first() else S(n: 1)).half() else 0}")
+    print("{generic(6) else 0} {generic(4) else 0} {generic(7) else 0}")
+    if h := same(S(n: 12)).half()
+        print("{h}")
+    else
+        print("failed")

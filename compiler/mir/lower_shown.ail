@@ -1,0 +1,79 @@
+## What `print` and `io.eprint` write (mod.main.3): the text of their value, which is complete before a byte of it is
+## written. A part that prints, fails, traps or changes an earlier part's value is therefore run first, and an
+## earlier part shows the value it had when it was read, as in a `str` made of the same parts.
+use ast
+
+## One part of an interpolation after its value was read. `done` when the value is already its text.
+struct Shown
+    val Val
+    done bool
+
+## An expression that only reads names and literals: nothing in it prints, fails, traps or writes.
+@allow("expr.match.3") fn still(e ast.Expr) bool
+    match e
+        Int | Float | Bool | Str | Char | Name => true
+        Member(r, _, _) => still(r)
+        _ => false
+
+fn still_part(q ast.InterpPart) bool
+    match q
+        Lit => true
+        Hole(x) => still(x)
+        Fmt(x, _) => still(x)
+
+## Whether `print` can write each part of `parts` as soon as it is read.
+fn still_parts(parts List[ast.InterpPart]) bool
+    parts.all(still_part)
+
+## Whether what `v` shows can change after it was read: a value held in memory.
+fn may_change(t Ty) bool
+    match t
+        Int | Sized(_) | Float | F32 | Bool | Char | Str => false
+        _ => true
+
+## Reads every part of the value of a `print`, in order, and writes nothing.
+fn Lower.read_shown(mut self, value ast.Expr) List[Shown]?
+    mut out := List[Shown]()
+    match value
+        Interp(parts, pos) =>
+            for k in 0..parts.len()
+                later := not still_parts(parts[k + 1..])
+                match parts[k]
+                    Lit => out.push(Shown(val: Val(id: -1, ty: Ty.Unit), done: true))
+                    Hole(x) =>
+                        v := lower_value(x, none)?
+                        if later and may_change(v.ty)
+                            out.push(Shown(val: Val(id: text_of(v, pos)?, ty: Ty.Str), done: true))
+                        else
+                            out.push(Shown(val: v, done: false))
+                    Fmt(x, spec) =>
+                        v := lower_value(x, none)?
+                        if later and may_change(v.ty)
+                            out.push(Shown(val: fmt_text(v, spec, pos)?, done: true))
+                        else
+                            out.push(Shown(val: v, done: false))
+        _ => out.push(Shown(val: lower_value(value, none)?, done: false))
+    out
+
+## Writes the parts `read_shown` read, then the end of the line.
+fn Lower.write_shown(mut self, value ast.Expr, shown List[Shown], pos ast.Pos) Val?
+    match value
+        Interp(parts, at) =>
+            for k in 0..parts.len()
+                s := shown[k]
+                match parts[k]
+                    Lit(text) => call("rt.out_str", [str_value(text)], Ty.Unit)
+                    Hole => self.out(s.val, at)?
+                    Fmt(_, spec) =>
+                        if s.done
+                            call("rt.out_str", [s.val.id], Ty.Unit)
+                        else
+                            lower_fmt_print(s.val, spec, at)?
+        _ => self.out(shown[0].val, pos)?
+    call("rt.out_nl", [], Ty.Unit)
+    Val(id: -1, ty: Ty.Unit)
+
+## `print` of a value whose parts must all be read first, in a program without tasks.
+fn Lower.print_shown(mut self, value ast.Expr, pos ast.Pos) Val?
+    shown := self.read_shown(value)?
+    self.write_shown(value, shown, pos)

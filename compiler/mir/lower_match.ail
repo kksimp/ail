@@ -80,6 +80,11 @@ fn Lower.lower_arm(mut self, body List[ast.Stmt], value bool, rty Ty) Val?
     if not value
         return lower_block(body, false)
     want := if rty.is_unknown() then none else rty
+    if body.len() > 1
+        # A block of its own: what it defers and releases happens at its end, and only when the arm runs
+        # (own.defer.1).
+        tail_want = want
+        return lower_block(body, true)
     scopes.push(Map[str, str]())
     mut result := Val(id: -2, ty: Ty.Unit)
     for i in 0..body.len()
@@ -90,9 +95,10 @@ fn Lower.lower_arm(mut self, body List[ast.Stmt], value bool, rty Ty) Val?
             if e := final_expr(st)
                 if tail_error(e)
                     continue
+                facts.called = ""
                 result = lower_expr(e, want) else Val(id: -2, ty: Ty.Unit)
                 self.note_tail_local(e)
-                if fails and result.id >= 0 and self.fallible_call(e)
+                if fails and result.id >= 0 and self.tail_fails(e)
                     result = self.arm_pass_error(result)
                 continue
         lower_stmt(st)

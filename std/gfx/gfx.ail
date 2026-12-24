@@ -51,9 +51,14 @@ pub struct Input
     pub text str
     pub x float
     pub y float
+    ## The mouse buttons held: left 1, right 2, any other 4.
     pub buttons int
     pub wheel float
     pub pads List[Pad]
+    ## The mouse buttons pressed since the previous frame, held still or not.
+    pub clicked int = 0
+    ## The platform's code for each key in `down`, 0 if the host gave none.
+    codes List[int] = []
 
 ## One gamepad's state (std.gfx.11). `buttons` has a bit per held button (`pad_bit`),
 ## `pressed` and `released` the buttons that changed since the previous frame.
@@ -278,24 +283,39 @@ pub fn pressed(i Input, key ui.KeyCode) bool
 pub fn released(i Input, key ui.KeyCode) bool
     i.released.contains(key)
 
-fn without(keys List[ui.KeyCode], key ui.KeyCode) List[ui.KeyCode]
-    mut out := List[ui.KeyCode]()
-    for k in keys
-        if k != key
-            out.push(k)
-    out
+## Where the physical key of `ev` is in `keys`, or -1: the entry with its code, else
+## the one with its name. A letter is one key in both cases, because Shift can
+## change between its press and its release (std.gfx.3).
+fn held_at(keys List[ui.KeyCode], codes List[int], ev app.Event) int
+    if ev.code != 0
+        for i, c in codes.enumerate()
+            if c == ev.code
+                return i
+    name := ui.key_code(ev.text).name().to_lower()
+    for i, k in keys.enumerate()
+        if k.name().to_lower() == name
+            return i
+    -1
+
+## The bit of the mouse button a host calls `name` (std.gfx.2).
+fn mouse_bit(name str) int
+    if name == "right" then 2 elif name == "other" then 4 else 1
 
 ## The next frame's input from the previous one and the host events since
 ## then: `key` presses a key (not its auto-repeats), `keyup` releases it,
-## `click` and `move` set the pointer, `scroll` adds to the wheel (std.gfx.3).
+## `click`, `down`, `up` and `move` set the pointer, `scroll` adds to the wheel (std.gfx.3).
 pub fn next_input(prev Input, events List[app.Event]) Input
     mut held := prev.down
+    mut codes := prev.codes
+    while codes.len() < held.len()
+        codes.push(0)
     mut went_down := List[ui.KeyCode]()
     mut went_up := List[ui.KeyCode]()
     mut typed := ""
     mut x := prev.x
     mut y := prev.y
     mut buttons := prev.buttons
+    mut clicked := 0
     mut wheel := 0.0
     # A gamepad's changes last one frame: keep the buttons held, clear the rest.
     mut pads := List[Pad]()
@@ -314,21 +334,32 @@ pub fn next_input(prev Input, events List[app.Event]) Input
     for ev in events
         if ev.kind == app.EventKind.Key
             k := ui.key_code(ev.text)
-            if not held.contains(k)
+            if held_at(held, codes, ev) < 0
                 held.push(k)
+                codes.push(ev.code)
                 went_down.push(k)
             if ev.text.chars().len() == 1 and not ev.ctrl and not ev.meta
                 typed = "{typed}{ev.text}"
         elif ev.kind == app.EventKind.KeyUp
-            k := ui.key_code(ev.text)
-            if held.contains(k)
-                held = without(held, k)
-                went_up.push(k)
+            at := held_at(held, codes, ev)
+            if at >= 0
+                went_up.push(held.remove_at(at))
+                codes.remove_at(at)
         elif ev.kind == app.EventKind.Click or ev.kind == app.EventKind.Move
             x = ev.x
             y = ev.y
+            # A host that sends no `down` says a press by the click alone.
             if ev.kind == app.EventKind.Click
-                buttons = 1
+                clicked = clicked | mouse_bit(ev.text)
+        elif ev.kind == app.EventKind.Down
+            x = ev.x
+            y = ev.y
+            buttons = buttons | mouse_bit(ev.text)
+            clicked = clicked | mouse_bit(ev.text)
+        elif ev.kind == app.EventKind.Up
+            x = ev.x
+            y = ev.y
+            buttons = buttons.bit_and(mouse_bit(ev.text).bit_not())
         elif ev.kind == app.EventKind.Scroll
             wheel = wheel + ev.dy
         elif ev.kind == app.EventKind.Pad
@@ -347,6 +378,8 @@ pub fn next_input(prev Input, events List[app.Event]) Input
         buttons: buttons,
         wheel: wheel,
         pads: pads,
+        clicked: clicked,
+        codes: codes,
     )
 
 ## One command as a line of text (std.gfx.4).
