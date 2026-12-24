@@ -355,3 +355,15 @@ checked its ring and not yet slept does not sleep through the wake.
 
 Rejected: **no timed look at all**, since a change that reports no wake would then hang the task for good rather than
 delay it; **a longer cap**, for little gain: at 100 ms a worker wakes ten times a second.
+
+## Amendment 2026-12-23: a worker with network waits leaves new tasks to others
+
+A task parked on a descriptor stayed stranded while its worker ran a queued task that computed without pause, even with
+other threads free: a server answered nothing for as long as the computation took. A worker with such a task now
+leaves a queued task to an idle worker without one, or starts a thread while the pool is below its target.
+
+Not covered, since a parked task resumes only on its own worker (conc.task.12): a computation that is already on the
+worker (one of its own tasks resumed there), and one taken while no other thread was free. Those need either moving a
+parked task to another worker, which changes conc.task.12, or interrupting computing code at its safepoints.
+
+Decided by: AI (delegated, ADR 0076).
