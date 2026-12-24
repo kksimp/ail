@@ -74,34 +74,39 @@ struct Every
     interval int
     next int
 
-## Queue numbers stay below this, so a key is `rank * SEQ + seq` and `seq` is `key % SEQ`.
-SEQ := 1073741824
-
-## Priorities are clamped to this range so a ready key fits an `int`.
+## Priorities are clamped to this range (std.jobs.13).
 PRIO := 1000000
 
-## A binary min-heap of ints. The ready queue holds `(PRIO - priority) * SEQ +
-## seq`, so the highest priority comes first and equal priorities in queue
-## order; the delayed queue holds `due * SEQ + seq`, the soonest due first.
-struct MinHeap
-    items List[int]
+## A place in a queue: the smaller `rank` first, then the smaller queue number.
+struct Key
+    rank int
+    seq int
 
-fn MinHeap.push(mut self, x int)
+fn Key.before(self, o Key) bool
+    self.rank < o.rank or (self.rank == o.rank and self.seq < o.seq)
+
+## A binary min-heap of keys. The ready queue ranks by the priority, negated, so the
+## highest comes first and equal priorities in queue order; the delayed queue ranks by
+## the due time.
+struct MinHeap
+    items List[Key]
+
+fn MinHeap.push(mut self, x Key)
     self.items.push(x)
     mut i := self.items.len() - 1
     while i > 0
         up := (i - 1) / 2
-        if self.items[up] <= self.items[i]
+        if not self.items[i].before(self.items[up])
             break
         self.items.swap(up, i)
         i = up
 
-fn MinHeap.peek(self) int?
+fn MinHeap.peek(self) Key?
     if self.items.is_empty()
         return none
     self.items[0]
 
-fn MinHeap.pop(mut self) int?
+fn MinHeap.pop(mut self) Key?
     n := self.items.len()
     if n == 0
         return none
@@ -115,9 +120,9 @@ fn MinHeap.pop(mut self) int?
         l := 2 * i + 1
         r := l + 1
         mut c := i
-        if l < m and self.items[l] < self.items[c]
+        if l < m and self.items[l].before(self.items[c])
             c = l
-        if r < m and self.items[r] < self.items[c]
+        if r < m and self.items[r].before(self.items[c])
             c = r
         if c == i
             break
@@ -125,8 +130,12 @@ fn MinHeap.pop(mut self) int?
         i = c
     top
 
-fn ready_key(priority int, seq int) int
-    (PRIO - priority.max(0 - PRIO).min(PRIO)) * SEQ + seq
+fn ready_key(priority int, seq int) Key
+    Key(rank: 0 - priority.max(0 - PRIO).min(PRIO), seq: seq)
+
+## The time `wait` ms after `now`, the last one an `int` holds for a wait past it.
+fn after(now int, wait int) int
+    now + wait.min(9223372036854775807 - now)
 
 ## Everything the workers share, behind one `Mutex`. `held` has the jobs that
 ## wait, by queue number; a number in a heap but not in `held` was cancelled.
@@ -178,6 +187,8 @@ fn backoff_ms(base_ms int, cap_ms int, attempt int) int
     for _ in 1..attempt
         if d >= cap_ms
             break
+        if d > cap_ms / 2
+            return cap_ms
         d = d * 2
     d.min(cap_ms)
 
@@ -202,7 +213,7 @@ fn State.make(
         attempt: 0,
         max_attempts: n,
         delay_ms: wait,
-        due: now + wait,
+        due: after(now, wait),
     )
 
 ## Puts `j` in the ready or the delayed queue, by its due time.
@@ -213,18 +224,17 @@ fn State.enqueue(mut self, j Job, now int)
     if j.due <= now
         self.ready.push(ready_key(j.priority, seq))
     else
-        self.delayed.push(j.due.max(0) * SEQ + seq)
+        self.delayed.push(Key(rank: j.due, seq: seq))
 
 ## Moves the delayed jobs that are due into the ready queue.
 fn State.promote(mut self, now int)
     while d := self.delayed.peek()
-        if d / SEQ > now
+        if d.rank > now
             break
         self.delayed.pop()
-        seq := d % SEQ
-        if self.held.contains(seq)
-            j := self.held[seq]
-            self.ready.push(ready_key(j.priority, seq))
+        if self.held.contains(d.seq)
+            j := self.held[d.seq]
+            self.ready.push(ready_key(j.priority, d.seq))
 
 ## Queues a job for each recurring entry that is due. Ticks missed while the
 ## pool was busy are skipped, not caught up (std.jobs.7).
@@ -234,16 +244,14 @@ fn State.fire(mut self, now int)
         if e.next <= now
             j := self.make(e.name, e.payload, e.priority, 0, 0, now)
             self.enqueue(j, now)
-            skipped := (now - e.next) / e.interval + 1
-            self.every[i].next = e.next + skipped * e.interval
+            self.every[i].next = after(now, e.interval - (now - e.next) % e.interval)
 
 ## The best ready job, or none. Cancelled entries are skipped.
 fn State.pop_ready(mut self) Job?
     while k := self.ready.pop()
-        seq := k % SEQ
-        if self.held.contains(seq)
-            j := self.held[seq]
-            self.held.remove(seq)
+        if self.held.contains(k.seq)
+            j := self.held[k.seq]
+            self.held.remove(k.seq)
             return j
     none
 
@@ -251,7 +259,7 @@ fn State.pop_ready(mut self) Job?
 fn State.next_wake(self, now int) int
     mut w := IDLE_MS
     if d := self.delayed.peek()
-        w = w.min((d / SEQ - now).max(1))
+        w = w.min((d.rank - now).max(1))
     for e in self.every
         w = w.min((e.next - now).max(1))
     w
@@ -268,7 +276,7 @@ fn State.again(mut self, j Job, why str)
     self.retried += 1
     now := clock_ms()
     mut later := j
-    later.due = now + backoff_ms(self.base_ms, self.cap_ms, j.attempt)
+    later.due = after(now, backoff_ms(self.base_ms, self.cap_ms, j.attempt))
     self.enqueue(later, now)
 
 ## What a worker found when it looked at the queue.
@@ -336,8 +344,8 @@ pub fn pool(
 ) Pool
     s := State(
         held: Map[int, Job](),
-        ready: MinHeap(items: List[int]()),
-        delayed: MinHeap(items: List[int]()),
+        ready: MinHeap(items: List[Key]()),
+        delayed: MinHeap(items: List[Key]()),
         every: List[Every](),
         dead: List[Dead](),
         running: 0,
@@ -423,7 +431,7 @@ pub fn Pool.every(self, name str, payload str, interval_ms int, priority int = 0
             payload: payload,
             priority: priority,
             interval: gap,
-            next: clock_ms() + first,
+            next: after(clock_ms(), first),
         ))
 
 ## Stops the recurring jobs called `name`; how many there were (std.jobs.7).
