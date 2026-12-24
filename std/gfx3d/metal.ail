@@ -598,6 +598,11 @@ pub struct Metal
     ## (std.gfx3d.73), and the mesh that is on its way.
     load_ns int = 0
     coming Coming? = none
+    ## What this frame has spent on handing meshes over, which its pictures
+    ## take off the limit (std.gfx3d.74), and whether some picture is still on
+    ## its way after it.
+    load_spent int = 0
+    pictures_late bool = false
     device int
     queue int
     mesh_pso int
@@ -1265,6 +1270,7 @@ fn Metal.load_some(mut self, meshes List[gfx3d.Mesh])
                 self.coming = none
             else
                 self.coming = c
+    self.load_spent = time.mono_ns() - start
 
 ## Most nanoseconds of a frame that go to handing meshes over; 0 hands every
 ## new mesh over in the frame that first follows it (std.gfx3d.73).
@@ -1276,6 +1282,13 @@ pub fn Metal.set_load_limit(mut self, ns int)
 pub fn Metal.ready(self, handle int) bool
     (self.load_ns == 0 and self.coming == none) or handle < self.loaded.len()
 
+## How many of `count` pictures the next frame does not draw with yet
+## (std.gfx3d.74): none without a limit, as a frame hands them all over first.
+pub fn Metal.pictures_loading(self, count int) int
+    if self.load_ns == 0
+        return 0
+    (count + 1 - self.textures.len().max(1)).max(0)
+
 ## How many of `count` meshes the next frame does not draw yet.
 pub fn Metal.loading(self, count int) int
     if self.load_ns == 0 and self.coming == none
@@ -1284,6 +1297,7 @@ pub fn Metal.loading(self, count int) int
 
 ## Uploads the meshes not yet on the GPU. A mesh's handle is its place in the list.
 fn Metal.load(mut self, meshes List[gfx3d.Mesh])
+    self.load_spent = 0
     if self.load_ns > 0 or self.coming != none
         self.load_some(meshes)
         return
@@ -1436,11 +1450,20 @@ fn Metal.load_textures(mut self, textures List[gfx3d.Texture]) ! MetalError
         self.chosen.push(self.sampler_for(1))
         # The surroundings of a scene that names none: six white pixels.
         self.sky_blank = upload(self.device, gfx3d.environment([white for _ in 0..6]))
+    # With a load limit the pictures take what the meshes left of it, whole
+    # pictures in the order they were added and one in every frame at least
+    # (std.gfx3d.74).
+    start := time.mono_ns()
+    mut some := false
     while self.textures.len() <= textures.len()
+        if some and self.load_ns > 0 and self.load_spent + time.mono_ns() - start >= self.load_ns
+            break
         tex := textures[self.textures.len() - 1]
         self.textures.push(upload(self.device, tex))
         self.chosen.push(self.sampler_for(tex.anisotropy))
         self.keep_slices(self.textures.len() - 1, tex)
+        some = true
+    self.pictures_late = self.textures.len() <= textures.len()
     if self.textures.contains(0)
         return MetalError(why: "std.gfx3d.17: cannot make a texture")
 
@@ -2071,6 +2094,7 @@ fn Metal.run(
         for n in scene.draw_order() if scene.items[n].mesh >= 0
             and scene.items[n].mesh < self.loaded.len()
             and self.loaded[scene.items[n].mesh].count > 0
+            and (not self.pictures_late or scene.items[n].pictured(self.textures.len() - 1))
     ]
     # Where the frame's items are, worked out once for its shadow map, its
     # culling and its records.

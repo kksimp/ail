@@ -123,13 +123,25 @@ pub fn Renderer.ready(self, handle int) bool
         return found.ready(handle)
     true
 
-## How many meshes are still on their way (std.gfx3d.73).
+## How many meshes and pictures are still on their way (std.gfx3d.73, .74).
 pub fn Renderer.loading(self) int
     if gpu := self.gpu
-        return gpu.loading(self.meshes.len())
+        return gpu.loading(self.meshes.len()) + gpu.pictures_loading(self.textures.len())
     if found := self.vk
-        return found.loading(self.meshes.len())
+        return found.loading(self.meshes.len()) + found.pictures_loading(self.textures.len())
     0
+
+## Whether the next frame draws with the picture of `handle`: false while it
+## is still on its way under a load limit (std.gfx3d.74). Pictures arrive in
+## the order they were added.
+pub fn Renderer.texture_ready(self, handle int) bool
+    requires handle >= 0 and handle < self.textures.len()
+    mut late := 0
+    if gpu := self.gpu
+        late = gpu.pictures_loading(self.textures.len())
+    if found := self.vk
+        late = found.pictures_loading(self.textures.len())
+    handle < self.textures.len() - late
 
 ## Keeps `shader` and returns the handle an `Instance.shader` names it by,
 ## building its GPU code (std.gfx3d.41).

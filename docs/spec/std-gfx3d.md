@@ -1059,3 +1059,13 @@ drawn. `renderer.ready(handle)` says whether the next frame draws a mesh and
 measured on the clock, not a promise: one piece may take longer. The CPU's
 renderer takes no limit and hands every mesh over at once: `ready` is true and
 `loading` 0. *(ADR 1736)*
+
+**std.gfx3d.74** — With a load limit, new pictures are handed to the GPU after
+the frame's meshes, in what those left of the limit: whole pictures, in the
+order they were added, and one in every frame at least. An item that names a
+picture not yet there (its texture, a map, layers or weights) is not drawn;
+surroundings not yet there are as none. `renderer.texture_ready(handle)` says
+whether the next frame draws with a picture, and `renderer.loading()` counts
+the pictures on their way with the meshes. A picture is one piece: a large one
+takes its frame past the limit. Without a limit, and on the CPU's renderer,
+every picture is there at once. *(ADR 1736)*
