@@ -6683,9 +6683,12 @@ with `args` (a `Json` object) as the arguments. It returns the reply's
 **std.mcp.6** — A line from the server that is not JSON, has no `id` or has an
 `id` other than the pending request's is skipped, so notifications and log
 lines don't disturb a call; an `id` that is not a whole number (text, a
-fraction, `1e300`) is another id. A reply with an `error` member fails with kind
-`Rpc`; the message is the server's text and `(code N)`, with `N` 0 when the
-code is not a whole number. Nothing a server sends traps the client. *(ADR 1091)*
+fraction, `1e300`) is another id. A request the server makes while the client
+waits is answered, whatever its `id`: `ping` with an empty result, any other
+with error -32601, since the client offers no capabilities. A reply with an
+`error` member fails with kind `Rpc`; the message is the server's text and
+`(code N)`, with `N` 0 when the code is not a whole number. Nothing a server
+sends traps the client. *(ADR 1091)*
 
 **std.mcp.7** — `McpError` is an error with `kind McpKind` and `message str`
 (ADR 1068). `enum McpKind` has the variants `Start`, `Rpc`, `Tool` and

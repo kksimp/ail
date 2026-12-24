@@ -83,6 +83,21 @@ fn whole(j Json, key str) int?
         return none
     n.to_int()
 
+## Answers a request the server made while the client waited (std.mcp.6): `ping` with
+## an empty result, and any other with JSON-RPC's "method not found", since the client
+## offers the server nothing. A server may wait for this before it replies.
+fn Client.answer(mut self, id Json, method str)
+    mut reply := Json.Obj([jm("jsonrpc", Json.Str("2.0")), jm("id", id)])
+    if method == "ping"
+        reply.set("result", Json.Obj([]))
+    else
+        why := Json.Obj([
+            jm("code", Json.Num(-32601.0)),
+            jm("message", Json.Str("Method not found")),
+        ])
+        reply.set("error", why)
+    self.child[0].stdin.send("{reply.to_text()}\n")
+
 ## Sends one request and returns the `result` of its reply (std.mcp.6). Lines
 ## that are not the reply (notifications, server logs) are skipped; they do not
 ## extend the wait, which is `wait_ms` for the whole request (std.mcp.7).
@@ -106,6 +121,11 @@ fn Client.request(mut self, method str, params Json) Json ! McpError
                 "no reply to {method} within {self.wait_ms} ms, or the server closed{note}",
             )
         reply := parse_json(line) else continue
+        # A request of the server's own, whose ids may be the same numbers as ours.
+        if asked := reply.str("method")
+            if its := reply.get("id")
+                self.answer(its, asked)
+            continue
         rid := whole(reply, "id") else
             continue
         if rid != id
