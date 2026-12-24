@@ -1,0 +1,76 @@
+## A list or table field read from the result of a function or method of the
+## program in the same expression (`a.mul(b).m`) moves out of that result, with no
+## copy: nothing else holds the struct (own.val.1, own.val.2; lower_move.ail).
+## Every value here is still its own: changing what was read changes nothing else,
+## whether the call built the struct, returned its receiver, returned a field of
+## its argument, or was reached through a `ref`.
+
+struct M
+    m List[float]
+    tag int
+
+struct Box
+    kept M
+
+fn M.mul(self, o M) M
+    mut out := [0.0 for _ in 0..16]
+    for i in 0..16
+        out[i] = self.m[i] * o.m[i]
+    M(m: out, tag: self.tag + o.tag)
+
+fn M.same(self) M
+    self
+
+fn pick(b Box) M
+    b.kept
+
+fn ident() M
+    M(m: [1.0 for _ in 0..16], tag: 1)
+
+struct Named
+    m List[float]
+    names Map[str, int]
+
+struct Holder
+    cache List[float]
+    table Map[str, int]
+
+fn Holder.view(self) Named
+    Named(m: self.cache, names: self.table)
+
+fn Holder.one(self) Named
+    out := Named(m: self.cache, names: self.table)
+    out
+
+fn through(m Named) Named
+    m
+
+fn main()
+    a := ident()
+    b := M(m: [2.0 for _ in 0..16], tag: 2)
+    mut m := a.mul(b).m
+    m[0] = 9.0
+    print("{m[0]} {m[1]} {a.m[0]} {b.m[0]}")
+    # A method that returns its receiver, and a function that returns a field: still values of their own.
+    mut s := a.same().m
+    s[0] = 7.0
+    print("{s[0]} {a.m[0]}")
+    box := Box(kept: b)
+    mut p := pick(box).m
+    p[0] = 5.0
+    print("{p[0]} {box.kept.m[0]} {b.m[0]}")
+    mut q := ident().m
+    q.push(3.0)
+    print(q.len())
+    r := ref a
+    mut t := r.same().m
+    t[0] = 4.0
+    print("{t[0]} {r.m[0]} {a.m[0]}")
+    h := Holder(cache: [1.0, 2.0], table: {"a": 1})
+    mut a := h.view().m
+    a[0] = 9.0
+    mut b := h.one().names
+    b["b"] = 2
+    mut c := through(h.view()).m
+    c.push(5.0)
+    print("{a[0]} {h.cache[0]} {b.len()} {h.table.len()} {c.len()} {h.cache.len()}")
