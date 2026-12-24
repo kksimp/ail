@@ -55,6 +55,9 @@ H_IWLAST := 445
 ## may not be queued anywhere yet, so the mark is not idle.
 H_IBUSY := 449
 
+## 1 for a mark that began with a quiet pool: its debt is `gc_inc_due` (ADR 1764).
+H_IQUIET := 509
+
 GI_TIMED := 16
 ## The least and most work of one slice. A pointer followed is mostly a cache
 ## miss, so the most is a few hundred microseconds on a 2020s core; a smaller
@@ -184,7 +187,15 @@ fn gc_inc_start(a int) bool
     mut work := hs(H_IWLAST)
     if work == 0
         work = hs(H_LIVE).max(GI_LIVE_MIN) * 8
-    hset(H_IRATIO, (work * 64 / room).max(16))
+    # The schedule: all of the work by a quarter of the room, so that a mark
+    # the allocating threads pay for alone ends well before the hard limit.
+    # With idle workers to mark beside them (`gc_pool_quiet`), by the whole
+    # room: the workers are then mostly done before any allocating thread
+    # owes a slice (`gc_inc_due`), and when they get no core the allocating
+    # threads still keep the mark on this schedule (ADR 1764).
+    quiet := load64(global(MULTI)) != 0 and gc_pool_quiet()
+    hset(H_IQUIET, if quiet then 1 else 0)
+    hset(H_IRATIO, (work * (if quiet then 16 else 64) / room).max(16))
     hset(H_IOWED, 0)
     hset(H_IWORK, 0)
     hset(H_IHARD, a + 2 * room)
@@ -262,7 +273,10 @@ fn gc_inc_step(bytes int, a int)
     m := heap_state()
     add := bytes * hs(H_IRATIO) / 16
     if load64(global(MULTI)) != 0
-        atomic_add(m + 8 * H_IOWED, add)
+        # A quiet pool's debt is what the schedule asks less what every
+        # thread has marked (`gc_inc_due`).
+        if hs(H_IQUIET) == 0
+            atomic_add(m + 8 * H_IOWED, add)
         return
     owed := hs(H_IOWED) + add
     if owed < GI_SLICE_MIN
@@ -642,16 +656,32 @@ fn gc_inc_idle() bool
             return false
     true
 
+## A mark that began with a quiet pool (`H_IQUIET`): the work it is behind its schedule. The schedule is
+## the bytes allocated since the mark began times `H_IRATIO`/16; what was
+## marked is every thread's work (`H_IWORK`, added at the end of each slice),
+## the idle workers' included. So a thread that allocates pays only for what
+## the others did not mark, and pays all of it when they mark nothing (ADR
+## 1764). Read without the lock: two threads may pay the same shortfall,
+## which only marks sooner.
+fn gc_inc_due() int
+    m := heap_state()
+    since := hs(H_ALLOCD) + hs(HG_BLACK)
+    since * hs(H_IRATIO) / 16 - atomic_load(m + 8 * H_IWORK)
+
 ## With threads, after an allocation let go of the lock (`alloc_slow`): pay a
 ## slice of the debt on this thread's stack, and end the mark when no work is
 ## left anywhere.
 fn gc_inc_pay()
     m := heap_state()
-    owed := atomic_load(m + 8 * H_IOWED)
-    if owed < GI_SLICE_MIN or hs(H_MARKING) == 0
+    if hs(H_MARKING) == 0
+        return
+    quiet := hs(H_IQUIET) != 0
+    owed := if quiet then gc_inc_due() else atomic_load(m + 8 * H_IOWED)
+    if owed < GI_SLICE_MIN
         return
     budget := owed.min(GI_SLICE_MAX)
-    atomic_add(m + 8 * H_IOWED, 0 - budget)
+    if not quiet
+        atomic_add(m + 8 * H_IOWED, 0 - budget)
     c := gc_inc_local()
     if c == 0
         return
