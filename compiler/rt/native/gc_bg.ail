@@ -1,0 +1,132 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## The sweep beside the program (ADR 1765, mem.gc.11). With threads a
+## collection swept inside its stop (#2727), so a low-pause mark still ended
+## in a stop as long as the sweep of the whole heap. After a mark that began
+## with a quiet pool (`H_IQUIET`, ADR 1764) the stop now ends as a one-thread
+## build's does (the lazy sweep, gc_lazy.ail), and one idle worker sweeps:
+##
+## - It takes the top `BG_PAGES` pages still owed under the allocation lock
+##   (`H_SWBG`: the range's first page, state 1), sweeps them outside the lock
+##   into results block 2, marks the range swept (state 2), and joins its free
+##   blocks to the lists under the lock, where `H_SWTOP` drops to the range's
+##   first page. One range at a time, so the pages owed stay one interval.
+## - The allocator steps over every page from `H_SWCUR` to `H_SWTOP`, the
+##   worker's range included, and takes blocks only from the lists, which hold
+##   swept blocks only. The allocating thread's paced sweep (`gc_inc_pace`)
+##   goes up from `H_SWCUR` and stops below the worker's range, so the sweep
+##   ends by four fifths of the goal even when no worker gets a core.
+## - Whoever needs the sweep done (the next collection's start, `gc.stats()`, a
+##   memory limit) waits for the range in hand and joins it (`gc_bg_take`).
+##
+## Outside the lock the worker reads and writes only pages of its range, and
+## of a dead large block that starts in it. What else may touch those pages
+## while it runs, and why it cannot, is listed in ADR 1765: block headers are
+## written by allocation (never in a page still owed), by the marker (no mark
+## runs while pages are owed) and by `he_extend`, which leaves a block in an
+## owed page as it is (`he_pages`); page-table entries of owed pages are
+## written by nobody else.
+##
+## Handing a range over is always a lock or an atomic word: the worker's
+## stores are followed by `atomic_store` of state 2 (a release store), and
+## the joiner reads the state with `atomic_load` or takes the lock first.
+
+# Word of the heap state block.
+## 0 in its low two bits, or a range a worker has in hand: bits 0-1 the state
+## (1 sweeping, 2 swept and not yet joined), bits 2-33 its first page; it
+## ends at `H_SWTOP`. Bits 34 up count the ranges taken, so a worker that
+## finds its range joined by someone else never mistakes a later one for it.
+H_SWBG := 510
+## Pages of one range: a few hundred microseconds of sweeping at most, which
+## is the longest a stop waits for the worker.
+BG_PAGES := 256
+BG_FROM := 17179869180
+
+## Whether this collection's sweep may be left to a worker: a low-pause mark
+## that began with a quiet pool is ending (`gc_inc_finish_stopped`).
+fn gc_bg_may() bool
+    hs(H_GCMODE) == 1 and hs(H_IQUIET) != 0
+
+## The end of the pages the allocating threads' batches may sweep: the first
+## page of the range in hand, else `H_SWTOP`.
+fn gc_bg_low() int
+    w := hs(H_SWBG)
+    if w.bit_and(3) != 0 then w.bit_and(BG_FROM).shr(2) else hs(H_SWTOP)
+
+## Join the swept range whose word is `w` (state 2): its free blocks go in
+## front of the lists, its counts to block 0's, and the pages owed end at its
+## first page. The caller holds the allocation lock, or the world is stopped.
+fn gc_bg_join(w int)
+    from := w.bit_and(BG_FROM).shr(2)
+    r := hs(H_GSBUF) + 8 * GS_W * 2
+    for idx in 0..56
+        head := load64(r + 8 * idx)
+        if head != 0
+            store64(load64(r + 8 * (56 + idx)) + 8, hs(H_HEADS + idx))
+            hset(H_HEADS + idx, head)
+    b0 := hs(H_GSBUF)
+    store64(b0 + 8 * 112, load64(b0 + 8 * 112) + load64(r + 8 * 112))
+    store64(b0 + 8 * 113, load64(b0 + 8 * 113) + load64(r + 8 * 113))
+    atomic_store(heap_state() + 8 * H_SWBG, w - 2)
+    hset(H_NOFIT, 0)
+    if hs(H_SWCUR) >= from
+        gc_lazy_end(true)
+    else
+        hset(H_SWTOP, from)
+
+## Wait for the range a worker has in hand, if any, and join it. The caller
+## holds the allocation lock or stopped the world; the worker needs neither
+## to finish its range (it parks only before it takes one and in `lock`,
+## after state 2), so the wait is one range long at most.
+fn gc_bg_take()
+    m := heap_state()
+    mut w := atomic_load(m + 8 * H_SWBG)
+    if w.bit_and(3) == 0
+        return
+    while w.bit_and(3) != 2
+        cpu_pause()
+        w = atomic_load(m + 8 * H_SWBG)
+    gc_bg_join(w)
+
+## An idle worker (`gc_inc_help`) while pages are owed and no mark runs:
+## sweep one range. False when there is none to take, so the worker sleeps.
+fn gc_bg_step() bool
+    if atomic_load(global(GC_REQ)) != 0
+        gc_park()
+        return true
+    m := heap_state()
+    lock(global(ALLOC_LOCK))
+    atomic_store(global(ALLOC_OWNER), thread_id())
+    to := hs(H_SWTOP)
+    old := hs(H_SWBG)
+    mut from := -1
+    mut mine := 0
+    if to != 0 and old.bit_and(3) == 0 and hs(H_MARKING) == 0 and hs(H_SWCUR) < to
+        from = (to - BG_PAGES).max(hs(H_SWCUR))
+        _ := gc_sweep_block(2)
+        mine = (old.shr(34) + 1).shl(34) + from * 4 + 1
+        atomic_store(m + 8 * H_SWBG, mine)
+    atomic_store(global(ALLOC_OWNER), 0)
+    unlock(global(ALLOC_LOCK))
+    if from < 0
+        return false
+    gsc_widen(8000)
+    t0 := hg_now()
+    gc_sweep_range(hs(H_GSBUF) + 8 * GS_W * 2, from, to)
+    took := hg_now() - t0
+    gsc_widen(4000)
+    # The release store that hands the range over: every store of the sweep is before it.
+    atomic_store(m + 8 * H_SWBG, mine + 1)
+    lock(global(ALLOC_LOCK))
+    atomic_store(global(ALLOC_OWNER), thread_id())
+    # Not when a stop or `gc_bg_take` joined it while this thread waited for the lock.
+    if hs(H_SWBG) == mine + 1
+        gc_bg_join(mine + 1)
+    # This thread's sweeping is time spent collecting, as the stop it replaces was for every
+    # thread it held (`hg_pause`): the goal follows that share (mem.gc.5).
+    if took > 0
+        hset(HG_GC, hs(HG_GC) + took)
+    atomic_store(global(ALLOC_OWNER), 0)
+    unlock(global(ALLOC_LOCK))
+    true

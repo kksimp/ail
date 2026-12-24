@@ -40,6 +40,7 @@ fn he_extend(data int, size int, cap int) int
             if he_pages(first, np, np2) == 0
                 return 0
         else
+            gsc_reach(first, np)
             lock(global(ALLOC_LOCK))
             atomic_store(global(ALLOC_OWNER), thread_id())
             ok := he_pages(first, np, np2)
@@ -49,12 +50,16 @@ fn he_extend(data int, size int, cap int) int
                 return 0
     if kind != KIND_ATOMIC
         tail_extended(data, load64(data - 8).shr(16), n, fresh)
-    # The mark bit stays: a lazy sweep may not have reached this block yet (ADR 1540). A low-pause
-    # mark may run on other threads beside this one, and a marker sets the bit with a swap of its
-    # own (`gc_inc_mark_cas`): a plain store here could take the mark off a block already scanned,
-    # and the sweep would free a list in use (ADR 1541).
+    # The mark bit stays: a lazy sweep may not have reached this block yet (ADR 1540).
     mut h := load64(data - 8)
+    # A mark may run on other threads beside this one (pool workers, or the helpers of a program
+    # with no tasks, ADR 1761; it may have begun inside `he_pages`), and a marker sets the bit
+    # with a swap of its own (`gc_inc_mark_cas`): a plain store here could take the mark off a
+    # block already scanned. No sweep on another thread meets this write: `he_pages` refused a
+    # block in a page still owed, and pages come to be owed only in a stop.
+    gsc_held(first)
     while true
+        gsc_marked(data - 8, h)
         old := atomic_cas(data - 8, h, kind + n * 65536 + h.bit_and(256))
         if old == h
             return 1
@@ -84,12 +89,19 @@ fn he_pages(first int, np int, np2 int) int
     extra := np2 - np
     # A collection may run here; it only frees pages, so the run stays free.
     heap_account(extra * PAGE)
+    # With threads the block does not grow while a sweep still owes its page, whether it did
+    # before this call or a mark ended in the line above: a worker reads the block's table
+    # entry and header outside the lock (gc_bg.ail, ADR 1765). No worker takes a range while
+    # this thread holds the lock, and the caller writes the header before any stop can come.
+    if load64(global(MULTI)) != 0 and first >= hs(H_SWCUR) and first < hs(H_SWTOP)
+        return 0
     limits_pages()
     hg_reuse(base + (first + np) * PAGE, extra)
     heap_commit(end)
     hr_use(first + np, first + np2)
     if end > hs(H_TOP)
         hset(H_TOP, end)
+    gsc_held(first)
     store64(pt + 8 * first, 2 + np2 * 256)
     for k in np..np2
         store64(pt + 8 * (first + k), 3 + first * 256)

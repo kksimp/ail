@@ -33,7 +33,9 @@ fn gc_lazy_start(top_i int) bool
         return false
     # With threads the collection sweeps at once: a lazy batch is paid under the
     # allocation lock, so every other thread that allocates waits for it (#2727).
-    if load64(global(MULTI)) != 0
+    # Not after a low-pause mark that began with a quiet pool: an idle worker
+    # sweeps outside the lock (gc_bg.ail, ADR 1765).
+    if load64(global(MULTI)) != 0 and not gc_bg_may()
         return false
     # Block 0 counts the live and unscanned bytes of the whole sweep.
     r := gc_sweep_block(0)
@@ -58,7 +60,10 @@ fn gc_lazy_pay()
 ## gc_inc.ail, takes a few at a time).
 fn gc_lazy_pay_n(n int)
     cur := hs(H_SWCUR)
-    top := hs(H_SWTOP)
+    # Not the range a worker has in hand (gc_bg.ail): its join ends the sweep.
+    top := gc_bg_low()
+    if cur >= top
+        return
     # A large block or a span counts as one page: it is swept whole from its
     # first page, so its other pages cost nothing.
     pt := hs(H_PAGES)
@@ -72,12 +77,16 @@ fn gc_lazy_pay_n(n int)
     if to > top
         to = top
     gc_lazy_batch(cur, to)
-    if to >= top
+    if to >= hs(H_SWTOP)
         gc_lazy_end(true)
 
 ## Before class `idx` takes a new page: sweep up to `SW_FILL` batches until the
 ## class has a free block. Whether it has one.
 fn gc_lazy_fill(idx int) bool
+    # With threads the allocating thread takes a new page instead: the worker's sweep and
+    # the paced one (`gc_inc_pace`) fill the lists (#2727).
+    if load64(global(MULTI)) != 0
+        return hs(H_HEADS + idx) != 0
     mut k := 0
     while k < SW_FILL and hs(H_SWTOP) != 0 and hs(H_HEADS + idx) == 0
         gc_lazy_pay()
@@ -114,6 +123,10 @@ fn gc_lazy_batch(from int, to int)
 ## Sweep every page still owed, if any. `goal` sets the next goal as the eager
 ## sweep does; a collection about to start passes false.
 fn gc_lazy_finish(goal bool)
+    if hs(H_SWTOP) == 0
+        return
+    # A range a worker has in hand is joined first; that may end the sweep.
+    gc_bg_take()
     if hs(H_SWTOP) == 0
         return
     gc_lazy_batch(hs(H_SWCUR), hs(H_SWTOP))
