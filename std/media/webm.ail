@@ -394,7 +394,9 @@ fn Demuxer.read_tracks(mut self, at int, end int) ! WebmError
             elif k.id == ID_PRIVATE
                 t.private = self.buf[k.at..k.at + k.size]
             elif k.id == ID_DEFAULT
-                t.default_ns = be_uint(self.buf, k.at, k.size)
+                ## a frame of 2^50 ns (13 days) or more is damage, and its laces could overflow the time
+                ns := be_uint(self.buf, k.at, k.size)
+                t.default_ns = if ns >= 0 and ns < 1125899906842624 then ns else 0
             elif k.id == ID_DELAY
                 t.delay_ns = be_uint(self.buf, k.at, k.size)
             elif k.id == ID_PREROLL
@@ -620,10 +622,7 @@ pub fn write(tracks List[Track], frames List[Frame]) bytes
         if t.kind == "video"
             e = e + el(ID_VIDEO, el_uint(ID_WIDTH, t.width) + el_uint(ID_HEIGHT, t.height))
         elif t.kind == "audio"
-            e = e + el(
-                ID_AUDIO,
-                el_float(ID_RATE, t.rate) + el_uint(ID_CHANNELS, t.channels),
-            )
+            e = e + el(ID_AUDIO, el_float(ID_RATE, t.rate) + el_uint(ID_CHANNELS, t.channels))
         entries = entries + el(ID_ENTRY, e)
     mut body := info + el(ID_TRACKS, entries)
     mut video := Set[int]()
