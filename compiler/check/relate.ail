@@ -467,9 +467,17 @@ fn is_bound(binds List[Bind], p int) bool
         Tuple(xs) => Ty.Tuple([subst_unknown(x, binds, vars) for x in xs])
         _ => t
 
-## Whether two declared field types could be the same type (type.struct.7).
+## Whether two declared field types could be the same type (type.struct.7). `T` and a type built from
+## `T`, as `List[T]`, never are.
 fn may_be_same(a Ty, b Ty) bool
-    a == b or (has_param(a) and has_param(b))
+    a == b or (has_param(a) and has_param(b) and not built_from(b, a) and not built_from(a, b))
+
+## Whether `t` is built from the type parameter `p`. `T?` does not count: a `T` fits it too, so
+## swapped values could still pass.
+@allow("expr.match.3") fn built_from(t Ty, p Ty) bool
+    match p
+        Param(k) => not is_opt(t) and t != p and mentions(t, k)
+        _ => false
 
 @allow("expr.match.3") fn has_param(t Ty) bool
     match t
