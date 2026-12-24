@@ -792,6 +792,44 @@ SHADERS := """
         }
         return float4(sum / weight, now.w);
     }
+    // Motion blur (std.gfx3d.80), as std.gfx3d.soft has it in `streaked`: s
+    // is gfx3d.Scene.motion_block, the matrix from a pixel's middle and
+    // depth to its place in the frame before, then the amount, the frame's
+    // width and height and the longest streak in pixels. What hardly moves
+    // counts for next to nothing in the streak beside it.
+    struct Streak \{ float4x4 back; float4 how; };
+    // gfx3d.motion_step: the streak right and down, and its length.
+    static float3 streak_step(constant Streak& s, texture2d<float> deep, int x, int y) \{
+        float2 mid = float2(float(x) + 0.5, float(y) + 0.5);
+        float4 there = s.back * float4(mid.x, mid.y, deep.read(uint2(x, y)).x, 1.0);
+        if (there.w <= 1.0e-6) return float3(0.0);
+        float2 d = (there.xy / there.w - mid) * s.how.x;
+        float len = length(d);
+        float scale = s.how.w / max(len, s.how.w);
+        return float3(d.x * scale, d.y * scale, len * scale);
+    }
+    fragment float4 motion_f(float4 pos [[position]], constant Streak& s [[buffer(0)]],
+                             texture2d<float> frame [[texture(0)]],
+                             texture2d<float> deep [[texture(1)]]) \{
+        int x = int(pos.x);
+        int y = int(pos.y);
+        float4 now = frame.read(uint2(x, y));
+        float3 own = streak_step(s, deep, x, y);
+        if (own.z < 1.0) return now;
+        int last_x = int(s.how.y) - 1;
+        int last_y = int(s.how.z) - 1;
+        float3 sum = now.xyz;
+        float weight = 1.0;
+        for (int k = 0; k < 8; k++) \{
+            float along = (float(k) + 0.5) / 8.0 - 0.5;
+            int tx = min(max(int(floor(float(x) + 0.5 + own.x * along)), 0), last_x);
+            int ty = min(max(int(floor(float(y) + 0.5 + own.y * along)), 0), last_y);
+            float share = min(streak_step(s, deep, tx, ty).z / own.z, 1.0);
+            sum += frame.read(uint2(tx, ty)).xyz * share;
+            weight += share;
+        }
+        return float4(sum / weight, now.w);
+    }
     // Smoothing over frames (std.gfx3d.70), as std.gfx3d.soft has it in
     // `settled`: s is gfx3d.Scene.smooth_block, the matrix from a pixel's
     // middle and depth to its place in the frame before, then (keep, w, h)
@@ -1176,6 +1214,12 @@ pub struct Metal
     ## is drawn into with what is far blurred.
     focus_pso int = 0
     lensed int = 0
+    ## Motion blur (std.gfx3d.80): its pipeline, the picture the streaked
+    ## frame is drawn into and the camera matrix of the last frame drawn
+    ## with it.
+    motion_pso int = 0
+    streaks int = 0
+    moved_vp gfx3d.Mat4? = none
     kept List[int] = []
     ## The depths of the last frame.
     kept_deep int = 0
@@ -1906,13 +1950,14 @@ fn Metal.resize(mut self, w int, h int) ! MetalError
     ]
         .concat(self.glows)
         .concat(self.kept)
-        .concat([self.kept_deep, self.graded, self.lensed])
+        .concat([self.kept_deep, self.graded, self.lensed, self.streaks])
         if old != 0
             msg0(old, "release")
     self.kept = []
     self.kept_deep = 0
     self.graded = 0
     self.lensed = 0
+    self.streaks = 0
     self.kept_turn = -1
     self.kept_vp = none
     self.color = 0
@@ -2978,6 +3023,38 @@ fn Metal.encode_focus(mut self, command int, block List[float])
     self.lensed = self.resolved
     self.resolved = drawn
 
+## Makes what motion blur needs and the frame does not have yet.
+fn Metal.hold_motion(mut self) ! MetalError
+    if self.motion_pso == 0
+        self.motion_pso = flat_pipeline(self.device, self.library, "motion_f", PIXEL_FORMAT, 1, 0)?
+    if self.streaks == 0
+        self.streaks = texture(self.device, PIXEL_FORMAT, self.w, self.h, 1, read: true)
+        if self.streaks == 0
+            return MetalError(why: "std.gfx3d.8: cannot make a {self.w}x{self.h} frame")
+
+## After smoothing: streaks what the camera's move carries across the frame
+## (std.gfx3d.80), held by the picture `frame` with its depths in `deep`,
+## into a picture of its own, which is the answer. `block` is
+## `Scene.motion_block`.
+fn Metal.encode_motion(self, command int, block List[float], frame int, deep int) int
+    unsafe
+        held := mem.alloc(block.len() * 4, 0.to_u8())
+        put_floats(held, block)
+        desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
+        first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+        msg1(first, "setTexture:", self.streaks)
+        msg1(first, "setLoadAction:", 0)
+        msg1(first, "setStoreAction:", 1)
+        enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
+        msg1(enc, "setRenderPipelineState:", self.motion_pso)
+        msg2(enc, "setFragmentTexture:atIndex:", frame, 0)
+        msg2(enc, "setFragmentTexture:atIndex:", deep, 1)
+        msg3(enc, "setFragmentBytes:length:atIndex:", address(held), block.len() * 4, 0)
+        msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
+        msg0(enc, "endEncoding")
+        mem.free(held)
+    self.streaks
+
 ## Makes what smoothing over frames needs and the frame does not have yet.
 fn Metal.hold_settle(mut self) ! MetalError
     if self.settle_pso == 0
@@ -3389,7 +3466,11 @@ fn Metal.run(
             self.eye_used = self.eye
     # Depth of field (std.gfx3d.79) is done there first of all.
     lens := scene.focus_block(w, h)
-    after := settling or look != none or adapt != none or lens != none
+    # Motion blur (std.gfx3d.80) after smoothing.
+    streak := scene.motion_block(self.moved_vp, w, h)
+    if scene.motion != none
+        self.moved_vp = scene.camera.view_proj
+    after := settling or look != none or adapt != none or lens != none or streak != none
     # An enlarged frame (std.gfx3d.65) is resolved into the small picture.
     resolve := if after then self.resolved elif enlarge then self.small elif target
         != 0 then target else self.resolved
@@ -3405,7 +3486,9 @@ fn Metal.run(
     mut owed := scene.occlusion_block(
         w,
         h,
-    ) != none or aired or hazy or scene.veils_meet() or settling or lens != none
+    ) != none or aired or hazy or scene.veils_meet() or settling or lens != none or streak != none
+    if streak != none
+        self.hold_motion()?
     if lens != none
         self.hold_focus()?
     if settling
@@ -3709,6 +3792,14 @@ fn Metal.run(
         shown = self.resolved
     if settling
         shown = self.encode_settle(command, scene)
+    if values := streak
+        # Smoothing has put this frame's depths with those it keeps.
+        shown = self.encode_motion(
+            command,
+            values,
+            shown,
+            if settling then self.kept_deep else self.deep,
+        )
     if how := adapt
         self.encode_meter(command, shown)
         # Read once the frame is done, in `settle`.

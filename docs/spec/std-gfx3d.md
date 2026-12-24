@@ -894,6 +894,31 @@ at 0 or less, or a camera with no perspective, there is no blur
 at no cost; `capture` draws without it. The renderers agree as closely as
 their frames do before the blur. *(ADR 1758)*
 
+**std.gfx3d.80** — `Scene.motion`, `none` by default, draws what the
+camera's own move carries across the frame as a short streak. `Motion` has
+`amount` (0.5), `most` (0.03) and `cut` (false). A renderer keeps the camera
+matrix of the last frame it drew with `motion`. A pixel's streak is
+`motion_step`: `amount` times the way from its middle to where that camera
+showed the point it shows now, by its solid surface's depth (the sky's is
+the far plane's), no longer than `most` times the frame's height and at most
+`MOTION_MOST`, 48, pixels, and nothing for a point behind that camera. A
+pixel whose streak is under one pixel long is not changed, to the bit. Any
+other becomes the weighted mean of itself, counted 1, and of `MOTION_TAPS`,
+8, pixels along the streak through its middle, at `(k + 0.5) / 8 - 0.5` of
+it for `k` from 0 to 7, each counted by its own streak's length over this
+one's, at most 1; places past the frame's edge are the edge's. So what
+hardly moves gives next to nothing to the streaks beside it. Alpha is not
+changed. Items that move by themselves are not followed: an item has no
+place of the frame before. The streaks come after smoothing (std.gfx3d.70),
+whose kept frame has none, and before eye adapting and the look. The first
+frame, a frame with `cut`, one with `amount` or `most` at 0 or less and one
+whose camera matrix is the last frame's are drawn as without
+(`Scene.motion_block` is `none`), at no cost but keeping the matrix; a scene
+without `motion` is drawn as before and leaves the matrix kept be, and
+`capture` draws without it. The renderers agree as closely as their frames
+do before the streaks, to one of the 8 pixels falling a pixel aside.
+*(ADR 1759)*
+
 Each pixel then gains the sun's color times `diffuse`, `shafts` and the mean
 of the 5 by 5 texels around it. Along each axis the pixel lies `u = (x + 0.5)
 / 4 - 1` texels in; the five start one before `floor(u)` and count `1 - f`, 1,
@@ -1868,6 +1893,20 @@ fn main()
     if block := scene.focus_block(64, 64)
         print(gfx3d.focus_share(block, 0.0))
         print(gfx3d.focus_share(block, 1.0))
+```
+
+```ail rules=std.gfx3d.80
+use std.gfx3d
+
+fn main()
+    eye := gfx3d.v3(0.0, 0.0, 4.0)
+    ahead := gfx3d.camera(eye, gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    turned := gfx3d.camera(eye, gfx3d.v3(0.2, 0.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(turned, [], 0x000000)
+    scene.motion = gfx3d.Motion()
+    print(scene.motion_block(turned.view_proj, 128, 128) == none)
+    if block := scene.motion_block(ahead.view_proj, 128, 128)
+        print(gfx3d.motion_step(block, 64.5, 64.5, 1.0).0 > 3.0)
 ```
 
 **std.gfx3d.73** — `renderer.set_load_limit(ms)` sets the most milliseconds

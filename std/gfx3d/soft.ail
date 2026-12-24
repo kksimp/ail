@@ -1339,6 +1339,52 @@ pub fn focused(px List[u8], depth List[float], block List[float], w int, h int) 
                 out[at + c] = (sum[c] / weight + 0.5).to_int().max(0).min(255).to_u8()
     out
 
+## A frame with what the camera's move carries across it streaked
+## (std.gfx3d.80): `px` with the solid items' depths `depth` and `block` from
+## `gfx3d.Scene.motion_block`. A pixel whose streak (`gfx3d.motion_step`) is
+## under a pixel long is not changed. Any other is the mean of itself and of
+## `gfx3d.MOTION_TAPS` pixels spread evenly along its streak, half before it
+## and half after, each counted by how long its own streak is against this
+## one's, at most 1: what hardly moves gives nothing to the streak beside it.
+## No alpha is changed.
+pub fn streaked(px List[u8], depth List[float], block List[float], w int, h int) List[u8]
+    requires depth.len() == w * h and px.len() == w * h * 4
+    mut out := px
+    taps := gfx3d.MOTION_TAPS
+    for y in 0..h
+        for x in 0..w
+            mx := x.to_float() + 0.5
+            my := y.to_float() + 0.5
+            step := gfx3d.motion_step(block, mx, my, depth[y * w + x])
+            long := (step.0 * step.0 + step.1 * step.1).sqrt()
+            if long < 1.0
+                continue
+            at := (y * w + x) * 4
+            mut sum := [
+                px[at].to_int().to_float(),
+                px[at + 1].to_int().to_float(),
+                px[at + 2].to_int().to_float(),
+            ]
+            mut weight := 1.0
+            for k in 0..taps
+                along := (k.to_float() + 0.5) / taps.to_float() - 0.5
+                tx := (mx + step.0 * along).floor().to_int().max(0).min(w - 1)
+                ty := (my + step.1 * along).floor().to_int().max(0).min(h - 1)
+                other := gfx3d.motion_step(
+                    block,
+                    tx.to_float() + 0.5,
+                    ty.to_float() + 0.5,
+                    depth[ty * w + tx],
+                )
+                share := ((other.0 * other.0 + other.1 * other.1).sqrt() / long).min(1.0)
+                there := (ty * w + tx) * 4
+                for c in 0..3
+                    sum[c] = sum[c] + px[there + c].to_int().to_float() * share
+                weight += share
+            for c in 0..3
+                out[at + c] = (sum[c] / weight + 0.5).to_int().max(0).min(255).to_u8()
+    out
+
 ## A frame smoothed with the one before (std.gfx3d.70): `px` drawn now with
 ## the solid items' depths `depth`, `before` the frame shown last and
 ## `before_depth` its depths, of the same size, and `block` from

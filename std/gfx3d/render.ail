@@ -40,6 +40,9 @@ pub struct Renderer
     ## How many frames smoothing over frames has drawn since a cut.
     before_count int = 0
     before_vp gfx3d.Mat4? = none
+    ## The camera matrix of the last frame drawn with motion blur
+    ## (std.gfx3d.80).
+    moved_vp gfx3d.Mat4? = none
     ## What the software renderer's eye has come to (std.gfx3d.77).
     eye float = 1.0
 
@@ -255,6 +258,7 @@ pub fn Renderer.capture_side(
     seen.smoothing = none
     seen.look = none
     seen.focus = none
+    seen.motion = none
     if g := seen.grade
         # The eye neither moves nor is used (std.gfx3d.77).
         seen.grade = gfx3d.Grade(exposure: g.exposure, tone: g.tone)
@@ -591,7 +595,10 @@ fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
     if how := adapt
         eye = if how.cut then 1.0 else self.eye
     focus := scene.focus_block(w, h)
-    if scene.smoothing == none and focus == none
+    streak := scene.motion_block(self.moved_vp, w, h)
+    if scene.motion != none
+        self.moved_vp = scene.camera.view_proj
+    if scene.smoothing == none and focus == none and streak == none
         # A frame without smoothing, as `capture` draws, leaves the last one be.
         px = soft.draw(
             self.meshes,
@@ -631,6 +638,10 @@ fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
             self.before_depth = depth
             self.before_w = w
             self.before_vp = scene.camera.view_proj
+        # The camera's move as streaks (std.gfx3d.80), after the frames are
+        # mixed: the frame kept for the next has none.
+        if block := streak
+            px = soft.streaked(px, depth, block, w, h)
     if how := adapt
         self.eye = gfx3d.eye_next(how, eye, gfx3d.metered(px, w, h))
     if block := scene.look_block(w, h)

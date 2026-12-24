@@ -4564,6 +4564,157 @@ fn focus_share(mut m Module, c Crease, how int, depths int, x int, y int) int
     ])
     emit(mut m, 169, c.float_t, [emit(mut m, 190, c.bool_t, [z, c.one]), c.one, near])
 
+## The fragment shader of motion blur (std.gfx3d.80), as `std.gfx3d.soft` has
+## it in `streaked`: the frame at set 0 and the solid items' depths at set 1,
+## each at binding 0, and `gfx3d.Scene.motion_block` in the push constants.
+pub fn motion_fragment_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    depths := m.id()
+    c := crease_start(mut m, entry, false, marks: [[71, depths, 34, 1], [71, depths, 33, 0]])
+    m.op(59, [c.sampled_ptr, depths, 0])
+    v4_fn := m.id()
+    m.op(32, [v4_fn, 7, c.v4])
+    half := crease_float(mut m, c, 0x3F000000)
+    tiny := crease_float(mut m, c, float_bits32(1.0e-6))
+    taps := gfx3d.MOTION_TAPS
+    along := [
+        crease_float(mut m, c, float_bits32((k.to_float() + 0.5) / taps.to_float() - 0.5))
+        for k in 0..taps
+    ]
+    m.op(54, [c.void_t, entry, 0, c.fn_t])
+    m.op(248, [m.id()])
+    result := m.id()
+    m.op(59, [v4_fn, result, 7])
+    to_before := emit(mut m, 61, c.mat4, [emit(mut m, 65, c.push_mat4, [c.push, c.c0])])
+    how := crease_row(mut m, c, [c.c0, c.c1], 4)
+    last_x := emit(mut m, 130, c.int_t, [
+        emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [how, 1])]),
+        c.c1,
+    ])
+    last_y := emit(mut m, 130, c.int_t, [
+        emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [how, 2])]),
+        c.c1,
+    ])
+    at := emit(mut m, 61, c.v4, [c.coord])
+    x := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 0])])
+    y := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 1])])
+    cx := emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [x]), half])
+    cy := emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [y]), half])
+    now := crease_texel(mut m, c, false, x, y)
+    m.op(62, [result, now])
+    own := motion_step(mut m, c, [to_before, how, depths, half, tiny], x, y)
+    work := m.id()
+    done := m.id()
+    # OpFOrdGreaterThanEqual 190, OpSelectionMerge 247, OpBranchConditional
+    # 250.
+    moves := emit(mut m, 190, c.bool_t, [own[2], c.one])
+    m.op(247, [done, 0])
+    m.op(250, [moves, work, done])
+    m.op(248, [work])
+    mut sum := now
+    mut weight := c.one
+    for k in 0..taps
+        # GLSL.std.450 Floor 8, FMin 37, SClamp 45.
+        fx := emit(mut m, 129, c.float_t, [cx, emit(mut m, 133, c.float_t, [own[0], along[k]])])
+        fy := emit(mut m, 129, c.float_t, [cy, emit(mut m, 133, c.float_t, [own[1], along[k]])])
+        tx := emit(mut m, 12, c.int_t, [
+            c.glsl,
+            45,
+            emit(mut m, 110, c.int_t, [emit(mut m, 12, c.float_t, [c.glsl, 8, fx])]),
+            c.c0,
+            last_x,
+        ])
+        ty := emit(mut m, 12, c.int_t, [
+            c.glsl,
+            45,
+            emit(mut m, 110, c.int_t, [emit(mut m, 12, c.float_t, [c.glsl, 8, fy])]),
+            c.c0,
+            last_y,
+        ])
+        other := motion_step(mut m, c, [to_before, how, depths, half, tiny], tx, ty)
+        share := emit(mut m, 12, c.float_t, [
+            c.glsl,
+            37,
+            emit(mut m, 136, c.float_t, [other[2], own[2]]),
+            c.one,
+        ])
+        sum = emit(mut m, 129, c.v4, [sum, emit(mut m, 142, c.v4, [
+            crease_texel(mut m, c, false, tx, ty),
+            share,
+        ])])
+        weight = emit(mut m, 129, c.float_t, [weight, share])
+    mean := emit(mut m, 142, c.v4, [sum, emit(mut m, 136, c.float_t, [c.one, weight])])
+    m.op(62, [result, emit(mut m, 80, c.v4, [
+        emit(mut m, 81, c.float_t, [mean, 0]),
+        emit(mut m, 81, c.float_t, [mean, 1]),
+        emit(mut m, 81, c.float_t, [mean, 2]),
+        emit(mut m, 81, c.float_t, [now, 3]),
+    ])])
+    m.op(249, [done])
+    m.op(248, [done])
+    m.op(62, [c.out_c, emit(mut m, 61, c.v4, [result])])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)
+
+## `gfx3d.motion_step` of the pixel `x`, `y`: the streak right, down and its
+## length. `parts` holds the matrix to the frame before, the block's fifth
+## four floats, the picture of the depths and the constants a half and
+## 0.000001.
+fn motion_step(mut m Module, c Crease, parts List[int], x int, y int) List[int]
+    to_before := parts[0]
+    how := parts[1]
+    mx := emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [x]), parts[3]])
+    my := emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [y]), parts[3]])
+    z := emit(mut m, 81, c.float_t, [
+        emit(mut m, 95, c.v4, [
+            emit(mut m, 100, c.image_t, [emit(mut m, 61, c.sampled_t, [parts[2]])]),
+            emit(mut m, 80, c.iv2, [x, y]),
+            0x2,
+            c.c0,
+        ]),
+        0,
+    ])
+    # OpMatrixTimesVector is 145.
+    there := emit(mut m, 145, c.v4, [to_before, emit(mut m, 80, c.v4, [mx, my, z, c.one])])
+    qw := emit(mut m, 81, c.float_t, [there, 3])
+    # OpFOrdGreaterThan 186, OpSelect 169. GLSL.std.450 Sqrt 31, FMax 40.
+    fits := emit(mut m, 186, c.bool_t, [qw, parts[4]])
+    safe := emit(mut m, 12, c.float_t, [c.glsl, 40, qw, parts[4]])
+    amount := emit(mut m, 81, c.float_t, [how, 0])
+    most := emit(mut m, 81, c.float_t, [how, 3])
+    dx := emit(mut m, 133, c.float_t, [
+        emit(mut m, 131, c.float_t, [
+            emit(mut m, 136, c.float_t, [emit(mut m, 81, c.float_t, [there, 0]), safe]),
+            mx,
+        ]),
+        amount,
+    ])
+    dy := emit(mut m, 133, c.float_t, [
+        emit(mut m, 131, c.float_t, [
+            emit(mut m, 136, c.float_t, [emit(mut m, 81, c.float_t, [there, 1]), safe]),
+            my,
+        ]),
+        amount,
+    ])
+    long := emit(mut m, 12, c.float_t, [c.glsl, 31, emit(mut m, 129, c.float_t, [
+        emit(mut m, 133, c.float_t, [dx, dx]),
+        emit(mut m, 133, c.float_t, [dy, dy]),
+    ])])
+    # No longer than the longest: times most over the greater of the two.
+    scale := emit(mut m, 136, c.float_t, [most, emit(
+        mut m,
+        12,
+        c.float_t,
+        [c.glsl, 40, long, most],
+    )])
+    [
+        emit(mut m, 169, c.float_t, [fits, emit(mut m, 133, c.float_t, [dx, scale]), c.zero]),
+        emit(mut m, 169, c.float_t, [fits, emit(mut m, 133, c.float_t, [dy, scale]), c.zero]),
+        emit(mut m, 169, c.float_t, [fits, emit(mut m, 133, c.float_t, [long, scale]), c.zero]),
+    ]
+
 ## The fragment shader that smooths a frame with the one before
 ## (std.gfx3d.70), as `std.gfx3d.soft` has it in `settled`: the frame at set
 ## 0, the frame before at set 1, the depths at set 2 and those of the frame

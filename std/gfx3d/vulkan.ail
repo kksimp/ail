@@ -615,6 +615,10 @@ pub struct Vulkan
     looking Looking? = none
     ## What depth of field keeps (std.gfx3d.79), as colour grading does.
     focusing Looking? = none
+    ## What motion blur made (std.gfx3d.80), and the camera matrix of the last
+    ## frame drawn with it.
+    moving Looking? = none
+    moved_vp gfx3d.Mat4? = none
     ## How many frames smoothing over frames has drawn since a cut.
     smooth_count int = 0
     beams Beams? = none
@@ -1693,6 +1697,9 @@ fn Vulkan.drop_target(mut self)
     if held := self.focusing
         if held.seen == t.views[1]
             self.drop_focusing()
+    if held := self.moving
+        if held.seen == t.views[1]
+            self.drop_focusing(moving: true)
     unsafe
         vkDestroyFramebuffer(self.device, t.framebuffer, 0)
         for v in t.views
@@ -3471,6 +3478,7 @@ pub fn Vulkan.draw(
     self.record(scene, lm, plan, target, false, post: post)
     self.focus_frame(scene, target, post, false)?
     self.settle_frame(scene, target, post, false)?
+    self.motion_frame(scene, target, post, false)?
     self.meter_frame(scene, target)?
     self.look_frame(scene, target, false)?
     unsafe
@@ -4819,9 +4827,10 @@ fn Vulkan.look_frame(mut self, scene gfx3d.Scene, target Target, over bool) ! Vu
 
 # ---- Depth of field (std.gfx3d.79) ----
 
-## Lets go of what depth of field made for the frame's size.
-fn Vulkan.drop_focusing(mut self)
-    mut made := self.focusing else return
+## Lets go of what depth of field made for the frame's size, or with `moving`
+## what motion blur made (std.gfx3d.80).
+fn Vulkan.drop_focusing(mut self, moving bool = false)
+    mut made := (if moving then self.moving else self.focusing) else return
     if made.w == 0
         return
     unsafe
@@ -4833,10 +4842,15 @@ fn Vulkan.drop_focusing(mut self)
         vkFreeMemory(self.device, made.picture[1], 0)
     made.w = 0
     made.h = 0
-    self.focusing = made
+    if moving
+        self.moving = made
+    else
+        self.focusing = made
 
-## What depth of field needs for `target`, made anew when its size changes.
-fn Vulkan.focused(mut self, target Target) Looking ! VulkanError
+## What depth of field needs for `target`, made anew when its size changes;
+## with `moving` what motion blur needs (std.gfx3d.80), which is the same but
+## for the shader.
+fn Vulkan.focused(mut self, target Target, moving bool = false) Looking ! VulkanError
     mut made := Looking(
         pass: 0,
         layout: 0,
@@ -4851,7 +4865,7 @@ fn Vulkan.focused(mut self, target Target) Looking ! VulkanError
         over_pass: 0,
         over_frame: 0,
     )
-    if held := self.focusing
+    if held := (if moving then self.moving else self.focusing)
         if held.w == target.w and held.h == target.h and held.seen == target.views[1]
             return held
         made = held
@@ -4883,12 +4897,15 @@ fn Vulkan.focused(mut self, target Target) Looking ! VulkanError
             self.device,
             made.layout,
             made.pass,
-            spirv.focus_fragment_words(),
+            if moving then spirv.motion_fragment_words() else spirv.focus_fragment_words(),
             1,
             0,
         )?
-    self.focusing = made
-    self.drop_focusing()
+    if moving
+        self.moving = made
+    else
+        self.focusing = made
+    self.drop_focusing(moving: moving)
     w := target.w
     h := target.h
     # Usage: transfer source 1 and color attachment 0x10.
@@ -4902,7 +4919,10 @@ fn Vulkan.focused(mut self, target Target) Looking ! VulkanError
     made.seen = target.views[1]
     made.w = w
     made.h = h
-    self.focusing = made
+    if moving
+        self.moving = made
+    else
+        self.focusing = made
     made
 
 ## After `record` and before `settle_frame`: blurs what is far
@@ -4915,10 +4935,44 @@ fn Vulkan.focus_frame(
     post Post?,
     over bool,
 ) ! VulkanError
-    values := scene.focus_block(target.w, target.h) else return
+    self.lens_frame(scene.focus_block(target.w, target.h), false, target, post, over)?
+
+## After `settle_frame`: streaks what the camera's move carries across the
+## frame (std.gfx3d.80), keeps the camera matrix for the next, and with
+## `over` draws the window's overlay.
+fn Vulkan.motion_frame(
+    mut self,
+    scene gfx3d.Scene,
+    target Target,
+    post Post?,
+    over bool,
+) ! VulkanError
+    self.lens_frame(
+        scene.motion_block(self.moved_vp, target.w, target.h),
+        true,
+        target,
+        post,
+        over,
+    )?
+    if scene.motion != none
+        self.moved_vp = scene.camera.view_proj
+
+## One pass over the frame that reads it and the solid items' depths: depth
+## of field, whose `block` is floats 16 on of the push constants, or with
+## `moving` motion blur, whose block starts them. Nothing is done without a
+## block.
+fn Vulkan.lens_frame(
+    mut self,
+    block List[float]?,
+    moving bool,
+    target Target,
+    post Post?,
+    over bool,
+) ! VulkanError
+    values := block else return
     parts := post else return
     creases := parts.creases else return
-    made := self.focused(target)?
+    made := self.focused(target, moving: moving)?
     cb := self.command
     frame := target.images[1]
     w := target.w
@@ -4946,7 +5000,7 @@ fn Vulkan.focus_frame(
     u32_at(scissor, 12, h)
     push := rec(128)
     for i, v in values.enumerate()
-        f32_at(push, 64 + i * 4, v)
+        f32_at(push, (if moving then 0 else 64) + i * 4, v)
     sets := rec(8)
     # Layouts: shader read 5, transfer source 6 and destination 7. Access:
     # shader read 0x20, transfer read 0x800 and write 0x1000. Stages:
@@ -5031,6 +5085,7 @@ fn Vulkan.post(mut self, scene gfx3d.Scene, target Target) Post? ! VulkanError
         or scene.veils_meet()
         or scene.smoothing != none
         or scene.focus_block(target.w, target.h) != none
+        or scene.motion_block(self.moved_vp, target.w, target.h) != none
     lit := scene.bloom_block(target.w, target.h) != none
     if not shaded and not lit
         return none
@@ -5640,16 +5695,18 @@ pub fn Vulkan.present(
     self.cut_smoothing(scene)
     graded := scene.look_block(target.w, target.h) != none
     lensed := scene.focus_block(target.w, target.h) != none
+    streaked := scene.motion_block(self.moved_vp, target.w, target.h) != none
     self.record(
         scene,
         lm,
         plan,
         target,
-        scene.smoothing == none and not graded and not lensed,
+        scene.smoothing == none and not graded and not lensed and not streaked,
         post: post,
     )
-    self.focus_frame(scene, target, post, scene.smoothing == none and not graded)?
-    self.settle_frame(scene, target, post, not graded)?
+    self.focus_frame(scene, target, post, scene.smoothing == none and not graded and not streaked)?
+    self.settle_frame(scene, target, post, not graded and not streaked)?
+    self.motion_frame(scene, target, post, not graded)?
     self.meter_frame(scene, target)?
     self.look_frame(scene, target, true)?
     # Layouts: undefined 0, transfer destination 7, present 1000001002.

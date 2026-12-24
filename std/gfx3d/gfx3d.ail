@@ -909,6 +909,9 @@ pub struct Scene
     ## What lies behind a distance blurred, as a lens set on something near
     ## shows it (std.gfx3d.79).
     pub focus Focus? = none
+    ## What moves across the frame as the camera moves drawn as a short
+    ## streak (std.gfx3d.80).
+    pub motion Motion? = none
     ## How wet the weather has made things, 0 dry to 1 soaked: surfaces that
     ## face up get darker, shinier and glossier (std.gfx3d.49).
     pub wetness float = 0.0
@@ -4099,6 +4102,53 @@ pub fn focus_share(block List[float], z float) float
         return 1.0
     ((block[0] * z / (1.0 + block[1] * z) - block[2]) * block[3]).max(0.0).min(1.0)
 
+# ---- Motion blur (std.gfx3d.80) ----
+
+## A shutter that stays open for part of the time between two frames
+## (std.gfx3d.80): what the camera's own move carries across the frame is
+## drawn as a streak. Items that move by themselves are not followed.
+pub struct Motion
+    ## The share of the way from the frame before that the streak covers.
+    pub amount float = 0.5
+    ## The longest streak, as a share of the picture's height.
+    pub most float = 0.03
+    ## A frame that takes nothing from the one before: the first after a cut.
+    pub cut bool = false
+
+## The longest streak in pixels, whatever the picture's size.
+pub MOTION_MOST := 48.0
+
+## How many pixels along a streak are read.
+pub MOTION_TAPS := 8
+
+## What motion blur needs (std.gfx3d.80), or `none` when the scene has no
+## `motion`, its `amount` or `most` is 0 or below, it is a `cut`, or the
+## camera matrix `before` of the frame before is none or the same as this
+## frame's: the 16 numbers of `smooth_block`, which take a pixel's middle and
+## depth to its place in the frame before, then `amount`, the width and
+## height, and the longest streak in pixels.
+pub fn Scene.motion_block(self, before Mat4?, w int, h int) List[float]?
+    how := self.motion else return none
+    was := before else return none
+    if how.cut or how.amount <= 0.0 or how.most <= 0.0 or was.m == self.camera.view_proj.m
+        return none
+    mut out := self.back_to(was, w, h) else return none
+    out.extend([how.amount, w.to_float(), h.to_float(), (how.most * h.to_float()).min(MOTION_MOST)])
+    out
+
+## The streak of the pixel with its middle at (`x`, `y`) and depth `z`, in
+## pixels right and down, with `block` from `Scene.motion_block`: `amount` of
+## the way to where the frame before showed it, no longer than the longest,
+## and nothing for what was behind that camera.
+pub fn motion_step(block List[float], x float, y float, z float)(float, float)
+    from := smooth_from(block, x, y, z) else return (0.0, 0.0)
+    dx := (from.0 - x) * block[16]
+    dy := (from.1 - y) * block[16]
+    long := (dx * dx + dy * dy).sqrt()
+    if long <= block[19]
+        return (dx, dy)
+    (dx * block[19] / long, dy * block[19] / long)
+
 ## What smoothing over frames needs (std.gfx3d.70), or `none` when it is off
 ## or has no frame to take from: the 16 numbers that take a pixel's middle and
 ## depth in this frame to its place and depth, times a fourth number, in the
@@ -4109,6 +4159,15 @@ pub fn Scene.smooth_block(self, before Mat4?, w int, h int) List[float]?
     was := before else return none
     if how.cut or how.keep <= 0.0
         return none
+    mut out := self.back_to(was, w, h) else return none
+    curve := curve_of(was)
+    out.extend([how.keep.min(0.98), w.to_float(), h.to_float(), 0.0, curve.0, curve.1, 0.0, 0.0])
+    out
+
+## The 16 numbers that take a pixel's middle and depth in this frame to its
+## place and depth, times a fourth number, in the frame drawn with the camera
+## matrix `was`; `none` for a camera matrix that cannot be undone.
+fn Scene.back_to(self, was Mat4, w int, h int) List[float]?
     back := self.camera.view_proj.inverse() else return none
     fw := w.to_float()
     fh := h.to_float()
@@ -4148,10 +4207,7 @@ pub fn Scene.smooth_block(self, before Mat4?, w int, h int) List[float]?
         0.0,
         1.0,
     ])
-    mut out := to_pixel.mul(was).mul(back).mul(to_clip).m
-    curve := curve_of(was)
-    out.extend([how.keep.min(0.98), fw, fh, 0.0, curve.0, curve.1, 0.0, 0.0])
-    out
+    to_pixel.mul(was).mul(back).mul(to_clip).m
 
 ## Where the frame before showed what the pixel with its middle at (`x`, `y`)
 ## and depth `z` shows now, and at which depth (1, no surface, for a `z` of
