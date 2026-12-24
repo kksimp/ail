@@ -822,10 +822,9 @@ fn env_cwd() str
     else
         r = syscall(os_pick(79, 17, 0), buf, 4096, 0, 0, 0, 0)
     if r <= 0
-        flush()
-        out_str("trap[std.env.3]: can't read the working directory\n")
-        flush_to(2)
-        sys_exit(1)
+        trap_begin("trap[std.env.3]: ")
+        out_str("can't read the working directory")
+        trap_end("")
     os_str_from(buf, r - 1)
 
 # ---- std.time ----
@@ -1085,24 +1084,20 @@ fn time_sleep_raw(ms int, ts int)
 
 ## A misuse the interpreter traps on, with its rule; exit 1 (err.trap.3).
 fn os_usage_trap(rule str, what str)
-    flush()
-    out_str("trap[")
+    trap_begin("trap[")
     out_str(rule)
     out_str("]: ")
     out_str(what)
-    out_byte(10)
-    flush_to(2)
-    sys_exit(1)
+    trap_end("")
 
 ## `io.exit(code)` (std.io.4): flush, then end. A status outside 0 to 255 traps.
 fn io_exit(code int)
     if code < 0 or code > 255
-        flush()
-        out_str("trap[std.io.4]: exit status ")
+        trap_begin("trap[std.io.4]: ")
+        out_str("exit status ")
         out_int(code)
-        out_str(" is outside 0 to 255\n")
-        flush_to(2)
-        sys_exit(1)
+        out_str(" is outside 0 to 255")
+        trap_end("")
     exit(code)
 
 ## Whether standard output is a terminal, so each line is written when it is
@@ -1166,12 +1161,10 @@ fn os_in_fill(rule str) bool
             continue
         if r < 0 and r != -9
             # A read error that isn't a closed standard input (EBADF is the end of input): a directory, say.
-            flush()
-            out_str("trap[")
+            trap_begin("trap[")
             out_str(rule)
-            out_str("]: can't read standard input\n")
-            flush_to(2)
-            sys_exit(1)
+            out_str("]: can't read standard input")
+            trap_end("")
         if r <= 0
             store64(global(IN_POS), 0)
             store64(global(IN_LEN), 0)
@@ -1409,10 +1402,9 @@ fn io_read_bytes() str
 ## `io.read_line` and `io.read_bytes`, so the calls mix in order.
 fn io_read_exact(n int) str
     if n < 0 or n > 1073741824
-        flush()
-        out_str("trap[std.io.7]: byte count out of range\n")
-        flush_to(2)
-        sys_exit(1)
+        trap_begin("trap[std.io.7]: ")
+        out_str("byte count out of range")
+        trap_end("")
     r := bytes_new(n)
     mut got := 0
     while got < n
@@ -1993,10 +1985,9 @@ fn fs_volume(path str, at str) int
 fn fs_read_range(path str, off int, len int, at str) str
     pol_fs(path, false, "fs.read_range")
     if off < 0 or len < 0
-        flush()
-        out_str("trap[std.fs.25]: negative offset or length\n")
-        flush_to(2)
-        sys_exit(1)
+        trap_begin("trap[std.fs.25]: ")
+        out_str("negative offset or length")
+        trap_end("")
     p := os_cstr(OS_PATH_A, path)
     if p == 0
         os_fail_kind(K_NOT_FOUND)
