@@ -3057,6 +3057,8 @@ fn crease_ring(
     per int,
     radius int,
     strength int,
+    solid int = 0,
+    line int = 0,
 ) int
     two := k[0]
     half := k[1]
@@ -3131,7 +3133,22 @@ fn crease_ring(
         there := emit(mut m, 169, c.float_t, [inside, held, c.one])
         mid_x := emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [tx]), half])
         mid_y := emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [ty]), half])
-        v := emit(mut m, 131, c.v3, [crease_place(mut m, c, back, sizes, mid_x, mid_y, there), p])
+        seen := emit(mut m, 131, c.v3, [
+            crease_place(mut m, c, back, sizes, mid_x, mid_y, there),
+            p,
+        ])
+        mut v := seen
+        if solid != 0
+            # The nearest place on the `solid` behind what is seen, along
+            # `line` (std.gfx3d.61). OpFNegate 127.
+            behind := emit(mut m, 12, c.float_t, [
+                c.glsl,
+                43,
+                emit(mut m, 127, c.float_t, [emit(mut m, 148, c.float_t, [seen, line])]),
+                c.zero,
+                solid,
+            ])
+            v = emit(mut m, 129, c.v3, [seen, emit(mut m, 142, c.v3, [line, behind])])
         far := emit(mut m, 148, c.float_t, [v, v])
         rise := emit(mut m, 12, c.float_t, [
             c.glsl,
@@ -3145,10 +3162,18 @@ fn crease_ring(
             emit(mut m, 131, c.float_t, [c.one, emit(mut m, 136, c.float_t, [far, square])]),
             c.zero,
         ])
-        term := emit(mut m, 133, c.float_t, [
+        mut term := emit(mut m, 133, c.float_t, [
             emit(mut m, 136, c.float_t, [rise, emit(mut m, 129, c.float_t, [far, least])]),
             within,
         ])
+        if solid != 0
+            # No one place counts for more than its share, and less the
+            # farther it is.
+            most := emit(mut m, 136, c.float_t, [c.one, radius])
+            term = emit(mut m, 133, c.float_t, [
+                emit(mut m, 12, c.float_t, [c.glsl, 37, term, most]),
+                within,
+            ])
         counted := emit(mut m, 184, c.bool_t, [there, c.one])
         sum = emit(mut m, 129, c.float_t, [sum, emit(
             mut m,
@@ -3349,6 +3374,15 @@ pub fn occlusion_fragment_words(coarse bool = false) List[int]
     m.op(247, [tight_done, 0])
     m.op(250, [touching, tight_work, tight_done])
     m.op(248, [tight_work])
+    # What is seen counts as solid for `radius` behind, along the pixel's
+    # line from the eye, so the shade reaches the foot of what casts it.
+    from_eye := emit(mut m, 131, c.v3, [p, crease_place(mut m, c, back, sizes, cx, cy, c.zero)])
+    along_view := emit(mut m, 142, c.v3, [from_eye, emit(mut m, 136, c.float_t, [c.one, emit(
+        mut m,
+        12,
+        c.float_t,
+        [c.glsl, 40, emit(mut m, 12, c.float_t, [c.glsl, 66, from_eye]), tiny],
+    )])])
     tight_shade := crease_ring(
         mut m,
         c,
@@ -3367,6 +3401,8 @@ pub fn occlusion_fragment_words(coarse bool = false) List[int]
         per,
         emit(mut m, 81, c.float_t, [tighter, 1]),
         contact,
+        solid: radius,
+        line: along_view,
     )
     m.op(62, [extra, tight_shade])
     m.op(249, [tight_done])

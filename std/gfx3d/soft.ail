@@ -1682,10 +1682,46 @@ fn open_share(
         return 1.0
     n := turned.times(1.0 / size)
     turn := gfx3d.occlusion_turn(turn_x, turn_y)
-    mut shade := ring_shade(depth, block, ring, w, h, x, y, p, n, per, radius, block[17], turn)
+    mut shade := ring_shade(
+        depth,
+        block,
+        ring,
+        w,
+        h,
+        x,
+        y,
+        p,
+        n,
+        per,
+        radius,
+        block[17],
+        turn,
+        0.0,
+        n,
+    )
     if block[20] > 0.0
         # The tighter shade where things touch (std.gfx3d.61).
-        shade += ring_shade(depth, block, ring, w, h, x, y, p, n, per, block[21], block[20], turn)
+        # What stands on a floor hides its own underside, so what is seen
+        # of it counts as solid for `radius` behind, along the pixel's line.
+        from := p.minus(unprojected(block, x, y, 0.0))
+        along_view := from.times(1.0 / from.length().max(1.0e-20))
+        shade += ring_shade(
+            depth,
+            block,
+            ring,
+            w,
+            h,
+            x,
+            y,
+            p,
+            n,
+            per,
+            block[21],
+            block[20],
+            turn,
+            radius,
+            along_view,
+        )
     1.0 - shade.max(0.0).min(1.0)
 
 ## How much of what lies within `radius` of the place `p`, at pixel `x`, `y`
@@ -1706,6 +1742,8 @@ fn ring_shade(
     radius float,
     strength float,
     turn float,
+    solid float,
+    line gfx3d.Vec3,
 ) float
     reach := (radius / per).min(gfx3d.OCCLUSION_REACH)
     fade := ((reach - 2.0) / 4.0).max(0.0).min(1.0)
@@ -1724,9 +1762,15 @@ fn ring_shade(
         there := depth[ty * w + tx]
         if there >= 1.0
             continue
-        v := unprojected(block, tx, ty, there).minus(p)
+        seen := unprojected(block, tx, ty, there).minus(p)
+        # The nearest place to `p` on the `solid` behind what is seen.
+        v := seen.plus(line.times((0.0 - seen.dot(line)).max(0.0).min(solid)))
         far := v.dot(v)
-        sum += (v.dot(n) - bias).max(0.0) / (far + least) * (1.0 - far / (radius * radius)).max(0.0)
+        fall := (1.0 - far / (radius * radius)).max(0.0)
+        part := (v.dot(n) - bias).max(0.0) / (far + least) * fall
+        # With `solid` no one place counts for more than its share, and less
+        # the farther it is: no grain where two things all but touch.
+        sum += if solid > 0.0 then part.min(1.0 / radius) * fall else part
     sum / gfx3d.OCCLUSION_TAPS.to_float() * radius * 2.0 * strength * fade
 
 ## Darkens the picture's creases (std.gfx3d.45): each pixel's share as a byte,

@@ -650,11 +650,18 @@ shades it but ambient occlusion (std.gfx3d.45). *(ADR 1730)*
 a second ring of std.gfx3d.45 of radius `radius * CONTACT_SHARE` (a quarter)
 and strength `contact`, whose shade is added to the first ring's before the
 share of light kept is taken. So the line where a thing meets the ground
-darkens within a quarter of `radius` while the wider shade stays soft. It has
+darkens within a quarter of `radius` while the wider shade stays soft. For
+this ring what a place shows counts as solid for `radius` behind it, along the
+pixel's line from the eye: each place seen is moved back along that line, by
+at most `radius`, to where it is nearest the pixel's own place. So the shade
+reaches the foot of a ball, whose underside the picture does not show. A
+place's part of the sum is at most `1 / (radius * CONTACT_SHARE)` and is
+multiplied once more by its `1 - far / radius²` factor, which keeps one near
+place from making grain. It has
 the first ring's limits: at most 48 pixels wide, fading out under 6. At 0 or
 below the frame is drawn as with `radius` and `strength` alone, at no cost;
 above 0 it doubles the samples of the occlusion pass. The strength and radius
-are floats 20 and 21 of `scene.occlusion_block`. *(ADR 1731)*
+are floats 20 and 21 of `scene.occlusion_block`. *(ADR 1731, ADR 1755)*
 
 **std.gfx3d.62** — `Light.shafts`, 0 by default, lets the air show the sun's
 light: shafts where the sun comes past what casts shadows, and haze in the

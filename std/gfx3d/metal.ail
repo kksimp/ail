@@ -607,7 +607,11 @@ SHADERS := """
         float turn = float((((turn_x & 3) + (turn_y & 3) * 4) * 7) & 15) * 0.39269908;
         float shade = 0.0;
         // The wide ring, then the tighter one where things touch
-        // (std.gfx3d.61): more.x is its strength, more.y its radius.
+        // (std.gfx3d.61): more.x is its strength, more.y its radius. For
+        // that one what is seen counts as solid for `radius` behind, along
+        // the pixel's line from the eye.
+        float3 from_eye = p - crease_place(c, pos, 0.0);
+        float3 line = from_eye / max(length(from_eye), 1.0e-20);
         for (int pass = 0; pass < 2; pass++) \{
             float strong = pass == 0 ? c.how.y : c.more.x;
             float wide = pass == 0 ? radius : c.more.y;
@@ -627,8 +631,11 @@ SHADERS := """
                 float there = deep.read(uint2(tx, ty)).x;
                 if (there >= 1.0) continue;
                 float3 v = crease_place(c, float2(float(tx) + 0.5, float(ty) + 0.5), there) - p;
+                if (pass == 1) v += line * min(max(-dot(v, line), 0.0), radius);
                 float far = dot(v, v);
-                sum += max(dot(v, n) - bias, 0.0) / (far + least) * max(1.0 - far / (wide * wide), 0.0);
+                float fall = max(1.0 - far / (wide * wide), 0.0);
+                float part = max(dot(v, n) - bias, 0.0) / (far + least) * fall;
+                sum += pass == 1 ? min(part, 1.0 / wide) * fall : part;
             }
             shade += sum / 16.0 * wide * 2.0 * strong * faded;
         }
