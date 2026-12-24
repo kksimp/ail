@@ -1154,8 +1154,10 @@ pub struct Agree
     pub absent bool
 
 fn new_agree(expect Ty?, need bool, part str, construct str) Agree
+    # A type the call hasn't inferred yet asks for nothing (gen.infer.1): the branches give it.
+    known := if expect == Ty.Unknown then none else expect
     Agree(
-        expect: expect,
+        expect: known,
         need: need,
         first: no_ty(),
         failed: false,
@@ -1195,7 +1197,11 @@ fn Checker.agree_block(mut self, mut a Agree, body List[ast.Stmt], at ast.Pos)
                         "this {a.part} is {show(t)}, but {show(want)} is expected",
                     )
             elif t != Ty.Never
-                a.first = want
+                # What the call hasn't inferred yet comes from the branch (gen.infer.1), and the later
+                # branches must fit it.
+                known := filled(want, t)
+                a.expect = known
+                a.first = known
             return
     if t == Ty.Never
         return
