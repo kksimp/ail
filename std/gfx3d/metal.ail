@@ -33,6 +33,7 @@ extern c "/System/Library/Frameworks/IOSurface.framework/IOSurface" fn IOSurface
 extern c "/usr/lib/libSystem.B.dylib" fn getpid() i32
 extern c "/usr/lib/libSystem.B.dylib" fn dlopen(path *u8, mode i32) int
 extern c "/usr/lib/libSystem.B.dylib" fn memcpy(dst int, src int, n int) int
+extern c "/usr/lib/libSystem.B.dylib" fn memmove(dst *u8, src *u8, n int) int
 
 ## The address of the first byte of `b`, to copy from in one call.
 extern c "ail:rt" fn gpu_vec_addr(b bytes) int
@@ -914,13 +915,12 @@ pub struct Metal
     flight_first int = 0
     flight_cost gfx3d.Timings? = none
 
+## The address in `p`. `memmove` returns its first argument, and with no bytes
+## to move touches nothing; reading the address back from a `mem` block took a
+## mapping of its own for each call, several a frame (kksimp/ail#3314).
 fn address(p *u8) int
     unsafe
-        cell := mem.alloc(1, mem.null())
-        cell.write(p)
-        a := mem.cast(cell, 0).read()
-        mem.free(cell)
-        a
+        memmove(p, p, 0)
 
 ## Where the numbers of message and class names are kept for the life of the
 ## program (kksimp/ail#3314): the address of `OBJC_SLOTS` words, each 0 or the address of a
