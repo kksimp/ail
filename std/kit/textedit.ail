@@ -114,15 +114,22 @@ pub fn Doc.pos_at(self, offset int) Pos
 ## Puts `text` in place of `a`..`b` and gives the position after it. The
 ## primitive every edit goes through; it records nothing for undo.
 fn Doc.splice(mut self, a Pos, b Pos, text str) Pos
-    head := self.lines[a.line][..a.col]
-    tail := self.lines[b.line][b.col..]
+    head := line_text(self.lines[a.line][..a.col])
+    tail := line_text(self.lines[b.line][b.col..])
     mut new := split_lines(text)
     last := new.len() - 1
-    end := Pos(line: a.line + last, col: (if last == 0 then a.col else 0) + new[last].len())
-    mut first := head
-    first.extend(new[0])
-    new[0] = first
-    new[last].extend(tail)
+    # What meets at the edges can join into one grapheme (an accent, a skin tone, half a flag), so the first and
+    # the last line are split again.
+    before := if last == 0 then "{head}{line_text(new[0])}" else line_text(new[last])
+    if last > 0
+        new[0] = unicode.graphemes("{head}{line_text(new[0])}")
+    new[last] = unicode.graphemes("{before}{tail}")
+    mut col := 0
+    mut seen := 0
+    while seen < before.len() and col < new[last].len()
+        seen += new[last][col].len()
+        col += 1
+    end := Pos(line: a.line + last, col: col)
     mut lines := self.lines[..a.line]
     lines.extend(new)
     lines.extend(self.lines[b.line + 1..])
@@ -203,7 +210,7 @@ pub fn Doc.delete_forward(mut self, word bool, line bool)
 ## the part that differs, so the caret stays put (LyricTextView.minimalEdit).
 pub fn Doc.set_text(mut self, text str)
     old := unicode.graphemes(self.text())
-    new := unicode.graphemes(text.replace("\r\n", "\n"))
+    new := unicode.graphemes(text.replace("\r\n", "\n").replace("\r", "\n"))
     prefix, suffix := common_ends(old, new)
     if prefix == old.len() and prefix == new.len()
         return
