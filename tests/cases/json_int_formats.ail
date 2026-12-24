@@ -1,0 +1,44 @@
+## A whole number that does not fit in an `int`, read through the formats that decode to `Json`: an error or
+## an absent value, never a stop (json.query.4, type.num.9).
+use std.app
+use std.attach
+use std.cbor
+use std.msgpack
+use std.screen
+use std.toml
+use std.yaml
+
+struct Page
+    n int
+
+impl FromJson for Page
+
+fn read(j Json) str
+    p := Page.from_json(j) else err
+        return "{j.int("n")} {err.message}"
+    "{j.int("n")} {p.n}"
+
+fn main() !
+    print(read(toml.parse("n = 1e300")?))
+    print(read(toml.parse("n = 0x7fffffffffffffff")?))
+    print(read(toml.parse("n = inf")?))
+    print(read(yaml.parse("n: 1e300")?))
+    print(read(yaml.parse("n: -1e19")?))
+    print(read(yaml.parse("n: -.inf")?))
+    # {"n": 2^64 - 1}, {"n": 1e300}, {"n": NaN}, {"n": -2^63}
+    print(read(cbor.decode(b"\xa1an\x1b\xff\xff\xff\xff\xff\xff\xff\xff")?))
+    print(read(cbor.decode(b"\xa1an\xfb\x7e\x37\xe4\x3c\x88\x00\x75\x9c")?))
+    print(read(cbor.decode(b"\xa1an\xf9\x7e\x00")?))
+    print(read(cbor.decode(b"\xa1an\x3b\x7f\xff\xff\xff\xff\xff\xff\xff")?))
+    print(read(msgpack.decode(b"\x81\xa1n\xcf\xff\xff\xff\xff\xff\xff\xff\xff")?))
+    print(read(msgpack.decode(b"\x81\xa1n\xcb\x7e\x37\xe4\x3c\x88\x00\x75\x9c")?))
+    print(read(msgpack.decode(b"\x81\xa1n\xd3\x80\x00\x00\x00\x00\x00\x00\x00")?))
+    e := app.event_from_json(parse_json("\{\"kind\":\"key\",\"clicks\":1e300,\"frame\":-1e19}")?)
+    print("{e.clicks} {e.frame}")
+    f := app.event_from_json(parse_json("\{\"kind\":\"key\",\"clicks\":2,\"frame\":7}")?)
+    print("{f.clicks} {f.frame}")
+    empty := screen.Screen(w: 10.0, h: 10.0, items: [])
+    t := attach.Tracker.new()
+    print(attach.answer("\{\"q\":\"screen\",\"token\":\"t\",\"budget\":1e300}", "t", t, empty, ""))
+    print(attach.answer("\{\"q\":\"observe\",\"token\":\"t\",\"since\":1e300}", "t", t, empty, ""))
+    print(attach.answer("\{\"q\":\"screen\",\"token\":\"t\",\"budget\":50}", "t", t, empty, ""))

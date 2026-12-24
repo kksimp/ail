@@ -1,0 +1,99 @@
+## std.cbor.3, std.plist.1, std.protobuf.11, std.protobuf.13, std.base58.1, std.base58.2, std.bpe.3, std.bpe.4, std.barcode.8, std.cron.2, std.validate.3: readers given data built to cost far more than its size: each answers, in bounded time and memory.
+use std.barcode
+use std.base58
+use std.bpe
+use std.cbor
+use std.compress
+use std.cron
+use std.plist
+use std.protobuf
+use std.validate
+
+# a binary plist of `objs`, 2-byte references, the first object at the top
+fn bplist(objs List[bytes]) bytes
+    mut out := List[u8]()
+    out.push_bytes(b"bplist00")
+    mut offs := List[int]()
+    for x in objs
+        offs.push(out.len())
+        out.push_bytes(x)
+    table := out.len()
+    for o in offs
+        out.push_u32_be(o)
+    out.push_bytes(b"\x00\x00\x00\x00\x00\x00\x04\x02")
+    out.push_i64_be(objs.len())
+    out.push_i64_be(0)
+    out.push_i64_be(table)
+    bytes.from_list(out)
+
+fn pair(a int, b int) bytes
+    mut out := List[u8]()
+    out.push(0xa2)
+    out.push_u16_be(a)
+    out.push_u16_be(b)
+    bytes.from_list(out)
+
+fn plist_says(data bytes) str
+    j := plist.parse(data) else err
+        return err.why
+    "read {j}"
+
+fn main() !
+    # 200,000 one-byte chunks of one CBOR text string
+    mut c := List[u8]()
+    c.push(0x7f)
+    for _ in 0..200000
+        c.push_bytes(b"\x61a")
+    c.push(0xff)
+    j := cbor.decode(bytes.from_list(c))?
+    print((j.as_str() else "").len())
+
+    # 40 arrays, each naming the next twice: 2^40 values from 400 bytes
+    mut objs := [pair(i + 1, i + 1) for i in 0..40]
+    objs.push(b"\x51a")
+    print(plist_says(bplist(objs)))
+    print(plist_says(bplist([pair(1, 1), b"\x51a"])))
+
+    # 2,000 nested `message`s
+    open_ := "message a \{".repeat(2000)
+    shut := "}".repeat(2000)
+    deep := "{open_}{shut}"
+    s := protobuf.parse_schema(deep) else err
+        print(err.why)
+        protobuf.parse_schema("message M \{ map<double, int32> m = 1; }")?
+    nan := b"\x0a\x09\x09\x00\x00\x00\x00\x00\x00\xf8\x7f"
+    print(protobuf.to_json(s, "M", nan)?)
+
+    for v in [b"", b"\x00\x00", b"\x00hello", b"\xff\xff\xff\xff\xff\xff\xff\xff\xff"]
+        t := base58.encode(v)
+        print("{t} {base58.decode(t)? == v}")
+    long := "z".repeat(40000)
+    print(base58.encode(base58.decode(long)?) == long)
+
+    mut toks := bpe.byte_chars()
+    toks.push("aa")
+    toks.push("aaaa")
+    t := bpe
+        .new(toks, ["a a", "aa aa"], bpe.Split.Gpt2)
+        .with_special("<|x|>", 1000)
+        .with_special("<|x|>y", 1001)
+        .with_special("", 1002)
+    print(t.encode("aaaaaaa"))
+    print(t.encode("é<|x|>y<|x|>aa<|x"))
+    print(t.encode("a".repeat(400000)).len())
+    print(t.encode("<|x|>".repeat(100000)).len())
+
+    decoded([9223372036854775807 for _ in 0..59])
+    decoded([1 for _ in 0..200000])
+
+    print(cron.is_valid("* * * */9223372036854775807 *"))
+    print(cron.parse("*/100 * * * *")?.next(0))
+
+    print(validate.is_domain("é".repeat(100000)))
+    print(validate.is_email("a@{"é".repeat(100000)}.com"))
+
+fn decoded(widths List[int])
+    b := barcode.decode(widths) else err
+        print(err.why)
+        return
+    print(b.text)

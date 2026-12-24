@@ -246,7 +246,10 @@ goes through a link to a directory, as a literal one does; `**` does not. A
 pattern that ends in `/` matches directories only (links to one included),
 returned without the `/`. A pattern starting with `/`
 is absolute; otherwise paths are relative to the working directory and are
-returned without a leading `./`. Directories that can't be read are
+returned without a leading `./`. The directories a pattern names before its
+first `*`, `?` or `[` stand in each result as the pattern writes them, so on
+Windows their `\` stays `\`; the names found below are joined with `/`.
+Directories that can't be read are
 skipped, so `glob` never fails. *(ADR 0281, ADR 1362)*
 
 **std.fs.10** — `metadata(path str) Metadata ! IoError` returns
@@ -946,7 +949,9 @@ file system, so its functions have no effects (`eff.infer.4`), except `abs` and
 **std.path.2** — A separator is `/`, and also `\` on Windows.
 `dir(p str) str` is the text before the last separator: `.` when there is
 none, and the separator itself for a path in the root (`dir("/x")` is `/`).
-On Windows a drive's root keeps its separator (`dir("C:\x")` is `C:\`).
+On Windows a drive's root keeps its separator (`dir("C:\x")` is `C:\`), and so
+does a network share, `\\server\share\`, which is a root like a drive
+(`dir("\\s\h\x")` is `\\s\h\`).
 `base(p str) str` is the text after the last separator. *(ADR 0253, ADR 0504)*
 
 **std.path.3** — `ext(p str) str` is the text after the last `.` of
@@ -975,15 +980,15 @@ fn main()
 ```
 
 **std.path.6** — `is_abs(p str) bool` is true when `p` starts with a separator;
-on Windows also when it starts with a drive and a separator (`C:\`). `""` and
-`C:x` are not absolute. *(ADR 1216)*
+on Windows also when it starts with a drive and a separator (`C:\`), and a
+network share (`\\server\share`) is one. `""` and `C:x` are not absolute. *(ADR 1216)*
 
 **std.path.7** — `clean(p str) str` is `p` read lexically: empty components and
 `.` are dropped, and each `..` removes the component before it. A `..` with
 nothing to remove is dropped in an absolute path and kept in a relative one;
 the result is `.` for an empty relative path and the root for a bare root. The
 text is rebuilt with `/` on every target (`join` does the same), after a root
-`/` or, on Windows, `X:` or `X:/`. `clean` never looks at the file system, so
+`/` or, on Windows, `X:`, `X:/` or `//server/share/`. `clean` never looks at the file system, so
 it doesn't resolve links. *(ADR 1216)*
 
 **std.path.8** — `abs(p str) str` is `clean(p)` when `p` is absolute, else
@@ -992,8 +997,8 @@ it doesn't resolve links. *(ADR 1216)*
 with a drive and no separator (`C:x`) is cleaned but not made absolute.
 *(ADR 1216)*
 
-**std.path.9** — `parts(p str) List[str]` is the root (`/`, or `C:/` and `C:`
-on Windows) when there is one, then each non-empty component as written (`.`
+**std.path.9** — `parts(p str) List[str]` is the root (`/`, or `C:/`, `C:`
+and `//server/share/` on Windows) when there is one, then each non-empty component as written (`.`
 and `..` stay). `parts("")` is empty. *(ADR 1216)*
 
 **std.path.10** — `join_all(xs List[str]) str` is `join` over the elements
@@ -1002,7 +1007,7 @@ that are not empty, from the first; `join_all([])` is `""`. *(ADR 1216)*
 **std.path.11** — `rel(base str, target str) str?` is the relative path that
 leads from `base` to `target`, with both cleaned first (`.` when they are the
 same). It is `none` when one is absolute and the other not, when the roots
-differ (a Windows drive, compared without regard to case), and when `base`
+differ (a Windows drive or share, compared without regard to case), and when `base`
 needs a `..` it can't resolve (`rel("../a", "b")`). Components compare by
 bytes. *(ADR 1216)*
 
@@ -1022,7 +1027,7 @@ one ASCII byte from or outside the class (`]` first is a member; a `[` with no
 closing `]` is an ordinary character); a name that starts with `.` matches only
 a pattern component that starts with `.`. A component `**` stands for any number of
 directories, and never crosses a name that starts with `.`; at the end of the
-pattern it needs at least one name. Both texts need the same root. `fs.glob`
+pattern it needs at least one name. Both texts need the same root (std.path.11). `fs.glob`
 has no classes: a `[` there is an ordinary character. *(ADR 1216)*
 
 **std.path.14** — `expand_home(p str) str` is `p` with a leading `~` or `~/`
@@ -2273,7 +2278,8 @@ program traps). `get(url)` and `post(url, body, content_type)` are
 **std.net.7** — Redirects (`std.net.2`) are followed only for `GET` and
 `HEAD`, at most `max_redirects` times; with `max_redirects` 0 the redirect
 response itself is returned, and one more redirect than allowed fails with
-kind `protocol`. When a redirect leaves the scheme, host or port it started
+kind `protocol`. A relative `Location` is resolved against the URL that
+gave it, by RFC 3986 section 5.2. When a redirect leaves the scheme, host or port it started
 at, the headers `Authorization` and `Cookie` are dropped from the requests
 that follow. Response bodies are read whole and returned as `str`: streaming
 bodies are deferred until `bytes` (lane 123) and incremental reads can be
@@ -2317,9 +2323,9 @@ chunk-size line or a trailer), `413` for a body over 16 MiB or over 16 MiB of ch
 seconds to send a whole request, `501` for a transfer coding other than
 `chunked`, and `505` for another HTTP version. `Expect: 100-continue` is
 answered with `100 Continue`. `Request.path` is the target before `?`, as
-sent; `query` is the rest, split at `&` and `=`, with `%XX` and `+`
+sent; a target `http://HOST/PATH` (RFC 9112 section 3.2.2) gives `/PATH`, and `HOST` as the `host` header; `query` is the rest, split at `&` and `=`, with `%XX` and `+`
 decoded (a repeated key keeps its last value); header names are lowercase
-and a repeated header's values are joined with `, `; `body` is the decoded
+and a repeated header's values are joined with `, ` (`Cookie` with `; `); `body` is the decoded
 body as text, bytes that aren't UTF-8 as U+FFFD; `peer` is the client's
 address. *(ADR 0419)*
 
@@ -2679,13 +2685,13 @@ fn main() !
 
 **std.net.36** — Fragmentation (RFC 6455 5.4): `ws.send_text_parts(parts List[str])` and `ws.send_binary_parts(parts List[bytes])` send one message as one frame per part, the first with the message's opcode and the last with FIN; a part may be empty and the list must not be. `recv` joins the fragments of a message before it returns it. *(ADR 1222)*
 
-**std.net.37** — `ws.ping(data bytes)` and `ws.pong(data bytes)` send a ping or an unsolicited pong of at most 125 bytes (more is kind `Protocol`). `recv` answers every ping it reads with a pong of the same data, and still returns it, so a program may count heartbeats. A control frame may arrive between the fragments of a message. *(ADR 1222)*
+**std.net.37** — `ws.ping(data bytes)` and `ws.pong(data bytes)` send a ping or an unsolicited pong of at most 125 bytes (more is kind `Protocol`). `recv` answers every ping it reads with a pong of the same data, and still returns it, so a program may count heartbeats. A control frame may arrive between the fragments of a message; `recv` returns it first and the whole message after it. *(ADR 1222)*
 
 **std.net.38** — `ws.recv() Message ! WsError` waits for the next message: `struct Message { kind Kind, data bytes, code int, reason str }`, `kind` one of `Kind.Text`, `Binary`, `Close`, `Ping` and `Pong`. `m.text()` is `data` as text; for `Text` it is valid UTF-8 (anything else closes with 1007 and fails with kind `BadText`). For a `Close`, `code` is the peer's status code (1005 when it sent none) and `reason` its text; `recv` has already sent the answering close and closed the connection, and every later call fails with kind `Closed`. A read that waits longer than `ws.set_timeout(ms)` (default 30000, as `Conn.set_timeout`) fails with kind `TimedOut`. *(ADR 1222)*
 
 **std.net.39** — `ws.close(code int, reason str)` sends a close frame (1000 is a normal close; 1005 sends no code; the reason is at most 123 bytes), waits for the peer's close while discarding what else arrives, until the timeout, and closes the connection. It never fails and may be called again. *(ADR 1222)*
 
-**std.net.40** — A peer that breaks the protocol is answered with a close frame and the call fails. Code 1002, kind `Protocol`: reserved bits set, a reserved opcode, a control frame that is fragmented or has more than 125 bytes, a continuation with no message to continue, a new message inside a fragmented one, a frame from a client that is not masked or from a server that is, a length with the top bit set, a close payload of 1 byte, or a close code outside 1000 to 1003, 1007 to 1011 and 3000 to 4999. Code 1009, kind `TooBig`: a frame or message of more than `max_size` bytes, set with `ws.set_max_size(n)` (default 16 MiB). Code 1007, kind `BadText`: std.net.38. *(ADR 1222)*
+**std.net.40** — A peer that breaks the protocol is answered with a close frame and the call fails. Code 1002, kind `Protocol`: reserved bits set, a reserved opcode, a control frame that is fragmented or has more than 125 bytes, a continuation with no message to continue, a new message inside a fragmented one, a frame from a client that is not masked or from a server that is, a length with the top bit set, a close payload of 1 byte, or a close code outside 1000 to 1003, 1007 to 1014 and 3000 to 4999. Code 1009, kind `TooBig`: a frame or message of more than `max_size` bytes, set with `ws.set_max_size(n)` (default 16 MiB). Code 1007, kind `BadText`: std.net.38. *(ADR 1222)*
 
 **std.net.41** — A failure is `error struct WsError { kind WsKind, message str }`; `WsKind` is `BadUrl`, `Handshake`, `Protocol`, `TooBig`, `BadText`, `Closed` (the connection is closed, the peer went away, or the server was closed), `TimedOut` or `Net` (connecting, TLS, reading or writing failed). A `WebSocket` is used from one task at a time, as a `Conn` is. Not supported: subprotocols, and extensions other than `permessage-deflate` (`std.net.51`, `std.net.52`). *(ADR 1222)*
 
@@ -3004,7 +3010,7 @@ fn main() !
     l.close()
 ```
 
-**std.net.51** — `websocket.upgrade_deflate(conn, method, path, headers)` is `upgrade` that also agrees `permessage-deflate` (RFC 7692) when the client offers it with parameters among `server_no_context_takeover`, `client_no_context_takeover`, `client_max_window_bits` and `server_max_window_bits`; an offer of `server_max_window_bits` other than 15 is passed over (`std.net.52`). Details: [below](#more-on-stdnet51). *(ADR 1292)*
+**std.net.51** — `websocket.upgrade_deflate(conn, method, path, headers)` is `upgrade` that also agrees `permessage-deflate` (RFC 7692) when the client offers it with parameters among `server_no_context_takeover`, `client_no_context_takeover`, `client_max_window_bits` and `server_max_window_bits`; an offer of `server_max_window_bits` other than 15 is passed over (`std.net.52`), and one of 15 is repeated in the answer. Details: [below](#more-on-stdnet51). *(ADR 1292)*
 
 **std.net.52** — On a socket that agreed `permessage-deflate` (`std.net.51`), `send_text` and `send_binary` send each message compressed: one frame with RSV1 set whose payload is `compress.deflate_flush` (`std.compress.17`) of the message with the last four bytes (`00 00 ff ff`) cut (RFC 7692 7.2.1). Details: [below](#more-on-stdnet52). *(ADR 1292)*
 
@@ -4462,7 +4468,9 @@ which reads one YAML 1.2 document, in the subset these rules list, into the
 `Json` value ([std-json](std-json.md)): maps are `Obj` (members in document
 order, keys always `Str`), lists are `Arr`. An empty document, or one that is
 only comments, is `Null`. A leading byte order mark and `\r\n` line ends are
-accepted. *(ADR 1090)*
+accepted. Maps and lists, block and flow together, nest at most 512 deep;
+beyond that `parse` fails. `write` quotes a string that holds a byte order
+mark. *(ADR 1090)*
 
 **std.yaml.2** — A block map is `key: value` lines at one indentation; a block
 list is `- item` lines. A nested block is indented deeper than its parent; a
@@ -4650,7 +4658,13 @@ file alone. *(ADR 1098)*
 
 **std.kv.7** — `compact(mut self) ! fs.IoError | KvError` rewrites the log
 with one record per key. It writes `PATH.compact` and renames it over the
-file (`std.fs.11`), so a stop leaves the old log or the new one whole. `set` and
+file (`std.fs.11`), so a stop leaves the old log or the new one whole. The new
+file has the store's permission bits (`std.fs.28`); on Windows, where a file
+has no such bits beyond read-only, who may read it is what the access list of
+its folder gives a new file, and an access list set on the old file itself is
+not carried over. What was at `PATH.compact`
+is removed first, and a store opened through a symbolic link rewrites the file
+the link names (`PATH` above is that file). `set` and
 `remove` compact by themselves when the log holds more than 1 MiB of replaced
 or removed records and more of them than live ones. *(ADR 1098)*
 
@@ -6569,8 +6583,8 @@ fn main()
 McpError`. It starts the program as `proc.start` does (`std.proc.4`) and speaks
 MCP (the Model Context Protocol) to it as JSON-RPC 2.0 over its standard input
 and output, one JSON message per line. A `Client` is a unique value
-(`own.uniq.1`) that owns the server process; the program is killed when the
-client is released (`std.proc.7`). Tests need no network: the server is any
+(`own.uniq.1`) that owns the server process; a server still running when
+the program ends is killed then (`std.proc.7`). Tests need no network: the server is any
 program that speaks the protocol. *(ADR 1091)*
 
 **std.mcp.2** — `connect` sends `initialize` with protocol revision
@@ -6578,7 +6592,8 @@ program that speaks the protocol. *(ADR 1091)*
 notification. A server that can't start fails with kind `Start`. *(ADR 1091)*
 
 **std.mcp.3** — `c.tools() List[Tool] ! McpError` is the server's `tools/list`,
-following `nextCursor` until there is none. `struct Tool { name str,
+following `nextCursor` until there is none, for at most 1,000 pages: a server
+that names a next page after that fails with kind `Rpc`. `struct Tool { name str,
 description str, schema Json }`; `description` is `""` and `schema` is `Null`
 when the server gives none. *(ADR 1091)*
 
@@ -6593,21 +6608,26 @@ with `args` (a `Json` object) as the arguments. It returns the reply's
 
 **std.mcp.6** — A line from the server that is not JSON, has no `id` or has an
 `id` other than the pending request's is skipped, so notifications and log
-lines don't disturb a call. A reply with an `error` member fails with kind
-`Rpc`; the message is the server's text and `(code N)`. *(ADR 1091)*
+lines don't disturb a call; an `id` that is not a whole number (text, a
+fraction, `1e300`) is another id. A reply with an `error` member fails with kind
+`Rpc`; the message is the server's text and `(code N)`, with `N` 0 when the
+code is not a whole number. Nothing a server sends traps the client. *(ADR 1091)*
 
 **std.mcp.7** — `McpError` is an error with `kind McpKind` and `message str`
 (ADR 1068). `enum McpKind` has the variants `Start`, `Rpc`, `Tool` and
 `Timeout`; a server that has exited fails with `Timeout`, not a kind of its
 own. A request
-waits at most 30 seconds for its reply (`c.set_timeout(ms int)` changes it);
+waits at most 30 seconds for its reply (`c.set_timeout(ms int)` changes it),
+counted from when it was sent: lines that are skipped (`std.mcp.6`) do not
+extend the wait;
 when the time runs out or the server has exited it fails with kind `Timeout`,
 and the message ends with ` (server stderr: ...)`, the first ten lines the
 server wrote to its standard error joined with ` | `, when there are any.
 *(ADR 1091)*
 
 **std.mcp.8** — `c.close()` takes the client with `move` and closes the server's
-standard input; the server is then killed as in `std.mcp.1`. *(ADR 1091)*
+standard input; a server that does not end then is killed when the program
+ends (`std.proc.7`), not before. *(ADR 1091)*
 
 ```ail norun rules=std.mcp.1,std.mcp.2,std.mcp.3,std.mcp.4,std.mcp.5,std.mcp.6,std.mcp.7,std.mcp.8
 use std.mcp
@@ -6666,7 +6686,7 @@ A `Num` that is whole and below 1e15 in size is an integer (`8000`), any other i
 
 #### More on std.toml.13
 
-Integers have no leading zeros (`01`), and a `_` sits only between two digits (`1__0`, `_1`, `1_`); an integer that does not fit 64 bits fails. A float has digits on both sides of its point (`1.`, `.5`) and after its exponent. `inf` and `nan` (with an optional sign) read as `Num`. A date, time or date-time has two-digit fields in range (a day that exists in its month and year, an hour below 24, a minute below 60, a second up to 60) and one `T`, `t` or space between date and time; a time needs seconds, and a date alone takes no offset. A control character other than a tab, in a string or a comment, fails, as does a carriage return that is not part of a line break and a backslash before a space in a `"""` string unless it ends the line. A multi-line string may end in one or two quotes before the closing three. A bare key is ASCII letters, digits, `_` and `-`. An inline table has no trailing comma.
+Integers have no leading zeros (`01`), and a `_` sits only between two digits (`1__0`, `_1`, `1_`); an integer that does not fit 64 bits fails. A float has digits on both sides of its point (`1.`, `.5`) and after its exponent. `inf` and `nan` (with an optional sign) read as `Num`. A date, time or date-time has two-digit fields in range (a day that exists in its month and year, an hour below 24, a minute below 60, a second up to 60) and one `T`, `t` or space between date and time; a time needs seconds, and a date alone takes no offset. A control character other than a tab, in a string or a comment, fails, as does a carriage return that is not part of a line break and a backslash before a space in a `"""` string unless it ends the line. A multi-line string may end in one or two quotes before the closing three. A bare key is ASCII letters, digits, `_` and `-`. An inline table has no trailing comma. A key or header of more than 512 parts fails, and so do arrays and inline tables nested more than 512 deep, so no text makes `parse` recurse without bound.
 
 #### More on std.toml.14
 

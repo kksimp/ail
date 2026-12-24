@@ -5,6 +5,10 @@
 ## inverse. `parse_env` reads a `.env` file into a `Map[str, str]`, expanding
 ## `${VAR}` from the file's own earlier lines, never from the process.
 
+## The most characters that `${...}` references may add to one `.env` file
+## (std.ini.7): without a limit a few lines can ask for gigabytes.
+MAX_EXPANSION := 16777216
+
 ## Why the text is not INI or `.env` (std.ini.12). `line` is 1-based.
 pub error struct IniError "{self.why} (line {self.line})"
     pub why str
@@ -21,7 +25,7 @@ pub fn parse(text str) Json ! IniError
     mut used := Map[str, bool]()
     mut keys := Map[str, bool]()
     mut n := 0
-    for raw in text.replace("\u{feff}", "").replace("\r\n", "\n").split("\n")
+    for raw in text_lines(text)
         n += 1
         line := raw.trim()
         if line == "" or line.starts_with(";") or line.starts_with("#")
@@ -67,6 +71,11 @@ pub fn parse(text str) Json ! IniError
     if in_section
         out.push(JsonMember(section, Json.Obj(cur)))
     Json.Obj(out)
+
+## The lines of `text`, without a leading byte order mark (std.ini.11).
+fn text_lines(text str) List[str]
+    body := text.strip_prefix("\u{feff}") else text
+    body.replace("\r\n", "\n").split("\n")
 
 ## The index of the first `c` in `cs` at or after `begin`, or -1.
 fn find_char(cs List[char], c char, begin int) int
@@ -151,7 +160,8 @@ pub fn write(j Json) str
         sub := m.value.as_obj() else List[JsonMember]()
         if lines.len() > 0
             lines.push("")
-        lines.push("[{m.key}]")
+        name := one_line(m.key)
+        lines.push("[{name}]")
         for s in sub
             lines.push(pair_text(s.key, s.value))
     if lines.len() == 0
@@ -164,7 +174,15 @@ fn is_obj(v Json) bool
         Json.Obj(_) => true
         Json.Null | Json.Bool(_) | Json.Num(_) | Json.Str(_) | Json.Arr(_) => false
 
-fn pair_text(key str, v Json) str
+## A key or section name with each line break written as a space (std.ini.9).
+fn one_line(s str) str
+    s.replace("\r", " ").replace("\n", " ")
+
+fn pair_text(name str, v Json) str
+    mut key := one_line(name)
+    # A key that starts `[` would read back as a section header (std.ini.9).
+    if key.trim_start().starts_with("[")
+        key = key.replace("[", "(")
     t := scalar_text(v)
     if t == ""
         return "{key} ="
@@ -214,17 +232,18 @@ struct Piece
 ## per line; an optional `export ` before the key; `#` comment lines.
 pub fn parse_env(text str) Map[str, str] ! IniError
     mut out := Map[str, str]()
-    lines := text.replace("\u{feff}", "").replace("\r\n", "\n").split("\n")
+    lines := text_lines(text)
+    mut grown := 0
     mut i := 0
     while i < lines.len()
         n := i + 1
         i += 1
-        line := lines[n - 1].trim()
+        line := lines[n - 1].trim_start() # blanks at the end may belong to an open quote
         if line == "" or line.starts_with("#")
             continue
         mut cs := line.chars()
         if line.starts_with("export ") or line.starts_with("export\t")
-            cs = cs[7..cs.len()].join("").trim().chars()
+            cs = cs[7..cs.len()].join("").trim_start().chars()
         mut p := 0
         while p < cs.len() and is_key_char(cs[p], p == 0)
             p += 1
@@ -244,28 +263,29 @@ pub fn parse_env(text str) Map[str, str] ! IniError
             q := cs[p]
             mut body := cs
             start := p + 1
-            mut done := false
-            mut value := ""
-            mut stop := 0
-            while not done
-                found := scan_quoted(body, start, q, out, n)?
-                if found.next >= 0
-                    value = found.text
-                    stop = found.next
-                    done = true
-                elif i < lines.len()
-                    body.push('\n')
-                    for c in lines[i].chars()
-                        body.push(c)
-                    i += 1
-                else
+            # Lines are added until the quote closes; only the new ones are searched.
+            mut seen := start
+            while true
+                seen = closing_quote(body, seen, q)
+                if seen < 0
+                    break
+                if i >= lines.len()
                     return IniError(why: "unterminated quoted value", line: n)
+                body.push('\n')
+                for c in lines[i].chars()
+                    body.push(c)
+                i += 1
+            found := scan_quoted(body, start, q, out, n, mut grown)?
+            if found.next < 0
+                return IniError(why: "unterminated quoted value", line: n)
+            value := found.text
+            stop := found.next
             tail := body[stop..body.len()].join("").trim()
             if tail != "" and not tail.starts_with("#")
                 return IniError(why: "text after the closing quote", line: n)
             out[key] = value
         else
-            out[key] = bare_env(cs, p, out, n)?
+            out[key] = bare_env(cs, p, out, n, mut grown)?
     out
 
 fn is_key_char(c char, first bool) bool
@@ -275,10 +295,33 @@ fn is_key_char(c char, first bool) bool
         return false
     c.is_digit() or c == '.' or c == '-'
 
+## Searches `cs` from `begin` for the quote that closes a value: -1 once it (or
+## a `${` with no `}`, which `scan_quoted` reports) is there, else the index to
+## search from when more lines have been added.
+fn closing_quote(cs List[char], begin int, q char) int
+    mut j := begin
+    while j < cs.len()
+        c := cs[j]
+        if c == q
+            return -1
+        if q == '"' and c == '\\'
+            if j + 1 >= cs.len()
+                return j
+            j += 2
+        elif q == '"' and c == '$' and j + 1 < cs.len() and cs[j + 1] == '{'
+            close := find_char(cs, '}', j + 2)
+            # A reference that `scan_quoted` refuses ends the search too.
+            if close < 0 or cs[j + 2..close].join("").split(":-")[0].trim() == ""
+                return -1
+            j = close + 1
+        else
+            j += 1
+    j
+
 ## Reads a quoted value that starts at `start` (just after the quote `q`) and
 ## returns its text and the index after the closing quote, or `next` -1 when the
 ## characters run out first. `"` takes escapes and expansion; `'` is literal.
-fn scan_quoted(cs List[char], start int, q char, vars Map[str, str], n int) !Piece
+fn scan_quoted(cs List[char], start int, q char, vars Map[str, str], n int, mut grown int) !Piece
     mut buf := List[str]()
     mut j := start
     while j < cs.len()
@@ -304,7 +347,7 @@ fn scan_quoted(cs List[char], start int, q char, vars Map[str, str], n int) !Pie
                 j += 2
                 continue
             if c == '$' and j + 1 < cs.len() and cs[j + 1] == '{'
-                part := expand(cs, j, vars, n)?
+                part := expand(cs, j, vars, n, mut grown)?
                 buf.push(part.text)
                 j = part.next
                 continue
@@ -313,8 +356,8 @@ fn scan_quoted(cs List[char], start int, q char, vars Map[str, str], n int) !Pie
     Piece(text: "", next: -1)
 
 ## An unquoted value from `start`: ends at a `#` that follows a blank, trimmed,
-## with `${VAR}` expanded.
-fn bare_env(cs List[char], start int, vars Map[str, str], n int) !str
+## then with `${VAR}` expanded, so blanks in the value of VAR stay.
+fn bare_env(cs List[char], start int, vars Map[str, str], n int, mut grown int) !str
     mut stop := cs.len()
     mut k := start
     while k < cs.len()
@@ -322,22 +365,25 @@ fn bare_env(cs List[char], start int, vars Map[str, str], n int) !str
             stop = k
             break
         k += 1
+    while stop > start and cs[stop - 1].is_space()
+        stop -= 1
     mut buf := List[str]()
     mut j := start
+    head := cs[0..stop]
     while j < stop
         if cs[j] == '$' and j + 1 < stop and cs[j + 1] == '{'
-            part := expand(cs[0..stop], j, vars, n)?
+            part := expand(head, j, vars, n, mut grown)?
             buf.push(part.text)
             j = part.next
         else
             buf.push(cs[j].to_str())
             j += 1
-    buf.join("").trim()
+    buf.join("")
 
 ## The `${NAME}` or `${NAME:-default}` at `at` (the `$`), replaced by the
 ## value of NAME among the file's earlier keys; the default, or empty, when it
 ## has none (std.ini.7).
-fn expand(cs List[char], at int, vars Map[str, str], n int) !Piece
+fn expand(cs List[char], at int, vars Map[str, str], n int, mut grown int) !Piece
     close := find_char(cs, '}', at + 2)
     if close < 0
         return IniError(why: "unterminated variable reference", line: n)
@@ -356,4 +402,7 @@ fn expand(cs List[char], at int, vars Map[str, str], n int) !Piece
     got := vars.get(name) else ""
     if got == "" and has_default
         return Piece(text: fallback, next: close + 1)
+    grown += got.len()
+    if grown > MAX_EXPANSION
+        return IniError(why: "variables expand to more than 16 MiB", line: n)
     Piece(text: got, next: close + 1)

@@ -184,7 +184,7 @@ Windows: available physical memory), and never below one times the live bytes; a
 program's own settings (`mem.gc.9`) are left as they are. After a
 collection, free pages the next goal does not need go back to the system
 (Linux and macOS). Blocks the collector never scans (strings, bytes and lists
-of bytes, bools, `int`s or `float`s) count an eighth of their size toward the live bytes the goal
+of bytes, bools, `char`s, `int`s, `float`s or sized numbers) count an eighth of their size toward the live bytes the goal
 is taken from. A list whose element block is larger than a size class grows
 where it stands when the pages after it are free, and otherwise moves, so a
 growing list leaves no dead copy behind. When the process has
@@ -229,9 +229,17 @@ fn main()
 on the native targets other than Windows. The collector records that such a
 string is reachable in a table beside the heap and never reads or writes the
 string, so a collection costs nothing per live string beyond the pointer to it.
+The object of a struct whose every field is a number, a `bool` or a `char`
+(through struct fields kept in place, `mem.layout.6`), and of a tuple of such
+values, comes from the same classes when it fits, and is never read either: no
+field of it can hold a reference. A struct with any other field (a string, a
+collection, an optional, a `ref`, a raw pointer, a function value) keeps an
+ordinary object. A list with no room, which shares one element block with every
+other (`mem.layout.1`), is marked without being scanned.
 Nothing a program observes changes except its run time and memory use; the leak
-report (`mem.tune.1`) and `AIL_GC_VERIFY` allocate strings in the ordinary
-classes. *(ADR 1363)*
+report (`mem.tune.1`) and `AIL_GC_VERIFY` allocate these blocks in the ordinary
+classes. `AIL_OPT_OFF=leafobj` builds a program whose struct objects are all
+ordinary. *(ADR 1363, ADR 1734)*
 
 ```ail rules=mem.gc.7
 fn main()
@@ -243,6 +251,24 @@ fn main()
         if junk.len() > 99
             names.push(junk)
     print("{names.len()} {names[1999]}")   # 2000 name 1999
+```
+
+```ail rules=mem.gc.7
+struct Point
+    x float
+    y float
+    z float
+
+fn main()
+    mut kept := Map[int, Point]()
+    for i in 0..2000
+        kept[i] = Point(x: i.to_float(), y: 1.0, z: 2.0)   # no field holds a reference
+    for i in 0..200000
+        junk := [i, i + 1]                                 # short-lived: collections run
+        if junk.len() > 2
+            kept[0] = Point(x: 0.0, y: 0.0, z: 0.0)
+    p := kept.get(1999) else Point(x: -1.0, y: 0.0, z: 0.0)
+    print("{kept.len()} {p.x}")   # 2000 1999.0
 ```
 
 **mem.layout.1** — [definitional] An empty list that has been given no room (`[]`, `List[T]()`, a

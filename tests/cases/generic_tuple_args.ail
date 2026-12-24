@@ -1,0 +1,61 @@
+# gen.infer.1: a tuple written as an argument gives the type parameters inside it, as a named tuple
+# does, and a plain value gives the `T` of a `T?`. type.struct.7: a field `T` and a field built from
+# `T`, as `List[T]`, have different types, so they may be given by position.
+struct Box[T]
+    item T
+    rest List[T]
+
+enum Tree[T]
+    Leaf
+    Fork(v T, kids List[Tree[T]])
+
+fn swap[A, B](p (A, B))(B, A)
+    (p.1, p.0)
+
+fn first[A](p (A, int)) A
+    p.0
+
+fn deep[A, B](p (A, (B, List[A]))) str
+    "{p.0} {p.1.0} {p.1.1}"
+
+fn some[A](p (A?, str)) A?
+    p.0
+
+fn both[A, B](p (A, B?), ps List[(A, B?)]) str
+    "{p} {ps}"
+
+fn nest[A, B](p (A, (B?, List[B]))) str
+    "{p}"
+
+fn one[A](p A?) A?
+    p
+
+fn keys[K Hash, V](ps List[(K, V)]) List[K]
+    [k for k, _ in ps]
+
+fn size[T](t Tree[T]) int
+    match t
+        Tree.Leaf => 0
+        Tree.Fork(_, kids) =>
+            mut n := 1
+            for k in kids
+                n += size(k)
+            n
+
+fn main()
+    print(swap((1, "a")))
+    print(swap((true, [2.5])))
+    print(first(("x", 2)))
+    print(first(((1, 'c'), 2)))
+    print(deep((7.to_u8(), ("in", [8.to_u8()]))))
+    print(some((3, "three")) else 0)
+    print(some((some((4, "")), "four")) else 0)
+    print(one(5) else 0)
+    print(keys([("a", 1), ("b", 2)]))
+    pair := (1, "a")
+    print(swap(swap(pair)) == pair)
+    print(Box(1, [2, 3]))
+    print(Box("a", ["b"]).rest)
+    print(size(Tree.Fork(1, [Tree.Fork(2, []), Tree.Leaf, Tree.Fork(3, [])])))
+    print(both((1, "a"), [(2, none), (3, "c")]))
+    print(nest((4, (5, [6]))))

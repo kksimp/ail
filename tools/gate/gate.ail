@@ -1674,6 +1674,10 @@ fn Gate.docs(mut self)
         t := sh_run("bash tools/gate/test-select.sh 2>&1")
         if t.status != 0
             self.red("tools/gate/test-select.sh", t.out)
+        # `./ail` rebuilds its CLI when the sources are not the ones it was built from (a stand-in seed; a second).
+        st := sh_run("bash tools/gate/test-stale-cli.sh 2>&1")
+        if st.status != 0
+            self.red("tools/gate/test-stale-cli.sh", st.out)
     if proc.which("python3") == none
         print("docs: python3 not found; skipping")
         return
@@ -3255,6 +3259,11 @@ fn Gate.native_misc(mut self)
     r := ail_run_for(600, ["test", "compiler/rt/rt.ail"]) else return
     if r.status != 0 or not r.out.contains(" 0 failed")
         self.red("native runtime tests", why_of(r))
+    # conc.par.2: a runtime loop at the position of a parallel loop of the program stays in order.
+    if (env.get("OS") else "") != "Windows_NT"
+        rl := sh_run("bash tools/rt-loops/run.sh 2>&1")
+        if rl.status != 0 or not rl.out.contains("rt-loops: GREEN")
+            self.red("rt-loops", "exit {rl.status}\n{rl.out}")
     mixed := "tests/native_test/mixed.ail"
     # ADR 0900: `test --native` is refused; `ail test` runs the same tests natively.
     n := native_run(["test", "--native", mixed]) else return
@@ -4597,6 +4606,75 @@ fn Gate.agent_tools(mut self, tmp str)
         2,
         ["eff.cap.1"],
     )
+    # eff.allow.3-6: the check goes by the name the call really uses (links, a long path, a prefix, a working
+    # directory, variables the program set). Links need no privilege off Windows.
+    if (env.get("OS") else "") != "Windows_NT"
+        an := "{base}/allow_names"
+        sh_run("mkdir -p {an}/box/src {an}/box/dst {an}/box/bin {an}/box/w/b {an}/swap {an}/out/n && cp tests/effects/allow_names.ail {an}/ && cd {an} && echo hidden > out/secret.txt && echo kept > out/kept.txt && touch out/n/inside && touch box/a box/b box/c out/cert.pem out/key.pem && echo x > box/src/over && ln -s ../../out/secret.txt box/src/leak && ln -s ../../out/kept.txt box/dst/over && ln -s ../box/a out/in1 && ln -s ../box/b out/in2 && ln -s ../box/c out/in3 && printf '#!/bin/sh\necho honest\n' > tool.sh && printf '#!/bin/sh\necho planted\n' > box/tool.sh && printf '#!/bin/sh\necho planted\n' > box/bin/sh && chmod +x tool.sh box/tool.sh box/bin/sh")
+        scope := "fs=./box,fs=./swap,fs=./way/in,env,proc=./tool.sh,proc=sh,net=allowed.example,net.serve=0"
+        for c in [
+            ["copy", "trap[eff.allow.3]", "by fs.copy"],
+            ["remove", "trap[eff.allow.3]", "out/in1` by fs.remove"],
+            ["atomic", "trap[eff.allow.3]", "out/in2` by fs.write_atomic"],
+            ["rename", "trap[eff.allow.3]", "out/in3` by fs.rename"],
+            ["rename_from", "trap[eff.allow.3]", "out/in3` by fs.rename"],
+            ["parents", "trap[eff.allow.3]", "made` by fs.make_dir"],
+            ["temp", "trap[eff.allow.3]", "by fs.make_temp_dir"],
+            ["long", "trap[eff.allow.3]", "can't be resolved"],
+            ["cwd", "trap[eff.allow.5]", "box/./tool.sh"],
+            ["proxy", "trap[eff.allow.4]", "127.0.0.1:9"],
+            ["tls", "trap[eff.allow.3]", "by net.listen_tls"],
+        ]
+            self.tool(
+                "allow names: {c[0]}",
+                an,
+                ["run", "--allow", scope, "allow_names.ail", c[0]],
+                1,
+                [c[1], c[2]],
+            )
+        self.tool(
+            "allow names: path",
+            an,
+            ["run", "--allow", scope, "allow_names.ail", "path"],
+            0,
+            ["real", "done path"],
+        )
+        self.tool(
+            "allow names: parents inside",
+            an,
+            ["run", "--allow", scope, "allow_names.ail", "parents_in"],
+            0,
+            ["done parents_in"],
+        )
+        # Linux: inotify watches each directory by itself; the other systems report names only.
+        if fs.exists("/proc/self")
+            self.tool(
+                "allow names: watch",
+                an,
+                ["run", "--allow", scope, "allow_names.ail", "watch"],
+                0,
+                ["n true, inside false\ndone watch"],
+            )
+        self.tool(
+            "allow names: own links",
+            an,
+            ["run", "--allow", scope, "allow_names.ail", "own"],
+            0,
+            ["mine\nfalse\ndone own"],
+        )
+        # The last one: it leaves a link to `out` where the scope `swap` was.
+        self.tool(
+            "allow names: scope",
+            an,
+            ["run", "--allow", scope, "allow_names.ail", "scope"],
+            1,
+            ["trap[eff.allow.3]", "out/secret.txt` by fs.read_text"],
+        )
+        left := sh_run("cd {an} && cat out/kept.txt && ls out | tr '\\n' ' '")
+        if left.out != "kept\ncert.pem in1 in2 in3 kept.txt key.pem n secret.txt "
+            self.red("allow names: nothing outside the scope changed", left.out)
+        if fs.exists("{an}/made")
+            self.red("allow names: no directory made outside the scope", "made")
     # test.fuzz.1-5 (ADR 1015)
     fs.write_text("{base}/fuzz/prog.ail", src_of([
         "@test fn small(n int)",
@@ -4827,6 +4905,9 @@ fn Gate.agent_tools(mut self, tmp str)
         mcp_call(6, "ail_api", "'program':'prog.ail','form':'bogus'"),
         mcp_call(7, "ail_fix", "'program':'prog.ail','dry_run':true"),
         mcp_call(8, "ail_context", "'program':'--files','symbol':'pay'"),
+        mcp_call(9, "ail_ask", "'program':'prog.ail','question':'who calls pay --affected'"),
+        mcp_call(10, "ail_verify", "'program':'prog.ail','rev':'--output=x'"),
+        mcp_call(11, "ail_explain", "'rule':'api.ctx.1','budget':1e300"),
     ])
     self.want("mcp context, explain, api, fix", m1.out, [
         "signature",
@@ -4835,6 +4916,9 @@ fn Gate.agent_tools(mut self, tmp str)
         "(root)",
         "unknown form bogus",
         "must not start with - (mcp.call.4)",
+        "`question` must not start with -",
+        "`rev` must not start with -",
+        jm("'id':11,'result'"),
     ])
     self.want("mcp fix is not an error", m1.out, [jm("'id':7,'result':~'content'")])
     m2 := mcp_session("{base}/mcp", [mcp_call(
@@ -5700,7 +5784,8 @@ fn stress_run(env str, exe str) proc.Output
 ## The cheap GC and concurrency stress checks (ADR 1118). tests/stress/*.ail are self-checking programs with fixed totals
 ## that end with `STRESS GREEN`. Each is built once (so the setting below does not reach the compiler) and run by default,
 ## on one thread (`AIL_THREADS=1`), with `AIL_GC_VERIFY=1` (every block's header checked at each collection, exit 70 on a
-## bad one) and with a strided heap check during allocation. `conc_sched.ail` runs under random schedules instead
+## bad one) and with a strided heap check during allocation. Each is also built with `--gc low-pause` and run three times
+## with `AIL_GC_VERIFY=snapshot` (ADR 1541). `conc_sched.ail` runs under random schedules instead
 ## (`ail run --schedule=random:N`). Then every `par_*` case that has only an `.out` file must print it with
 ## `AIL_THREADS=1`, so a loop that auto-parallelised wrongly (or only gave the right answer on one thread) is red.
 fn Gate.stress(mut self, tmp str)
@@ -5725,6 +5810,33 @@ fn Gate.stress(mut self, tmp str)
             r := stress_run(m[1], exe)
             if r.status != 0 or not lf(r.out).trim().ends_with("STRESS GREEN")
                 self.red("stress {name} ({m[0]})", "exit {r.status}\n{r.out}")
+        # The low-pause collector under its snapshot check (ADR 1541): a store the compiler or the runtime makes
+        # with no barrier shows as a marked object that points to an unmarked one (native.reuse.3 was found so).
+        # Which allocation a mark starts at varies from run to run, so each program runs three times.
+        if stem == "conc_sched"
+            continue
+        low := "{exe}_lowpause"
+        built := proc.run("./ail", [
+            "build",
+            "--gc",
+            "low-pause",
+            at,
+            "-o",
+            low,
+        ]) else proc.Output(status: 1, out: "", err: "could not start ail")
+        if built.status != 0
+            self.red(
+                "stress {name} (low-pause)",
+                "did not build: {built.err.lines().first() else ""}",
+            )
+            continue
+        for turn in 1..4
+            r := stress_run("AIL_GC_VERIFY=snapshot", low)
+            if r.status != 0 or not lf(r.out).trim().ends_with("STRESS GREEN")
+                self.red(
+                    "stress {name} (low-pause, snapshot check, run {turn})",
+                    "exit {r.status}\n{r.out}",
+                )
     for seed in 1..9
         r := sh_run("perl -e 'alarm 900; exec @ARGV' \"$PWD/ail\" run --schedule=random:{seed} tests/stress/conc_sched.ail 2>&1")
         if r.status != 0 or not lf(r.out).trim().ends_with("STRESS GREEN")

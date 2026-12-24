@@ -1,0 +1,48 @@
+# stress.gc: a list the compiler reuses across loop turns (native.reuse.1) under the low-pause collector (mem.gc.11,
+# ADR 1541). `batch` is one object that each turn empties; its records are copied into `live`, and the copies share
+# the records' names. A mark that began while `batch` held a turn's records must still reach those names after the
+# list is emptied (native.reuse.3). Without that the sweep freed them, and a later name took their place: every
+# kept record's name is checked against its id, and `AIL_GC_VERIFY=snapshot` reports the unmarked name at once.
+# The gate builds this program low-pause as well as default (`stress`).
+
+use std.io
+
+struct Rec
+    id int
+    name str
+
+fn make_rec(i int) Rec
+    Rec(id: i, name: "rec{i}")
+
+fn audit(live List[Rec]) int
+    mut bad := 0
+    for r in live
+        if r.name != "rec{r.id}"
+            if bad < 1
+                print("FAIL record {r.id} holds the name {r.name}")
+            bad += 1
+    bad
+
+fn work(base int, per int) int
+    mut live := List[Rec]()
+    mut bad := 0
+    for rd in 0..100
+        mut batch := List[Rec]()
+        for i in 0..per
+            batch.push(make_rec(base + rd * per + i))
+        for r in batch
+            live.push(r)
+        if live.len() > 5000
+            live = live.take(2500)
+        if rd % 3 == 2
+            bad += audit(live)
+    bad
+
+fn main()
+    mut bad := 0
+    for k in 0..40
+        bad += work(k * 1000000, 150 + k % 4 * 50)
+    if bad > 0
+        print("STRESS RED {bad} names wrong")
+        io.exit(1)
+    print("STRESS GREEN")

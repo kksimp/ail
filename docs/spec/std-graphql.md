@@ -81,7 +81,9 @@ fn main() !
 
 **std.graphql.6** — Numbers. `-?(0|[1-9][0-9]*)` is an `Int` (an `int`, so a
 value outside 64 bits fails with `Literal`); with `.digits` or an exponent it
-is a `Float`. A number cannot be followed by a name character or a `.`.
+is a `Float`, and one too large for a `float` fails with `Literal`. A number
+cannot be followed by a name character or a `.`. `write` gives an infinity or
+a NaN built by the program as `null`, as GraphQL has no literal for them.
 *(ADR 1277)*
 
 ```ail rules=std.graphql.6
@@ -266,7 +268,7 @@ A failure is `error struct ParseError { kind ParseKind, why str, line int, col i
 
 #### More on std.graphql.5
 
-`"""..."""` is a block string: `\"""` is a literal `"""`, the indentation common to every line after the first is removed, and blank lines at the start and end are dropped; no other escape is read.
+`"""..."""` is a block string: `\"""` is a literal `"""`, the indentation common to every line after the first is removed, and blank lines at the start and end are dropped; no other escape is read. A number too large for a float fails with `Literal`.
 
 #### More on std.graphql.7
 

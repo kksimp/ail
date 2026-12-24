@@ -1,0 +1,48 @@
+## std.gpu.50 on a real Vulkan device (never CUDA, which `gpu.open` picks on an NVIDIA card): `ail run tools/gpu/tdr/tdr.ail` times 2,000 runs of 4 small chunks (what a chunk's own
+## submission costs), then one `run_chunks` of 12 chunks of about 0.4 s each, which is longer than Windows allows a
+## single submission (issue #3107). `ail run tools/gpu/tdr/tdr.ail small` stops after the first.
+use std.env
+use std.gpu
+use std.time
+
+## Each thread steps `rounds` times and stores the result, so the device does all of them.
+fn kernel_src() str
+    "#include <metal_stdlib>\nusing namespace metal;\nkernel void spin(device uint* a [[buffer(0)]], constant uint& rounds [[buffer(1)]], uint i [[thread_position_in_grid]]) \{ uint x = a[i]; for (uint k = 0; k < rounds; k++) x = x * 1664525u + 1013904223u; a[i] = x; }"
+
+fn seconds(since int) float
+    (time.mono_ns() - since).to_float() / 1000000000.0
+
+fn main() ! gpu.GpuError
+    dev := gpu.open_vulkan() else
+        print("no Vulkan device, nothing measured")
+        return
+    print("Vulkan on {dev.name()}")
+    p := dev.pipeline(kernel_src(), "spin")?
+    n := 65536
+    a := dev.buffer(n * 4)?
+    small := gpu.Job(p: p, bufs: [a], consts: [8], n: 1024)
+    chunks := [[small for _ in 0..10] for _ in 0..4]
+    for _w in 0..5
+        dev.run_chunks(chunks)?
+    t0 := time.mono_ns()
+    for _r in 0..2000
+        dev.run_chunks(chunks)?
+    print("4 chunks of 10 small jobs: {seconds(t0) * 1000000.0 / 2000.0:.1} us a run")
+    args := env.args()
+    if args.len() > 0 and args[args.len() - 1] == "small"
+        return
+    # the rounds of one job of about 0.1 s, so no single job comes near the limit
+    mut rounds := 1000
+    mut took := 0.0
+    while took < 0.1 and rounds < 1000000000
+        rounds *= 2
+        t1 := time.mono_ns()
+        dev.run_all([gpu.Job(p: p, bufs: [a], consts: [rounds], n: n)])?
+        took = seconds(t1)
+    heavy := gpu.Job(p: p, bufs: [a], consts: [rounds], n: n)
+    print("one job: {took:.2} s")
+    long := [[heavy for _ in 0..4] for _ in 0..12]
+    t2 := time.mono_ns()
+    dev.run_chunks(long)?
+    print("12 chunks: {seconds(t2):.2} s")
+    print("run_chunks ok")

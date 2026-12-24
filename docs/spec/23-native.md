@@ -1728,7 +1728,7 @@ fn main()
 
 **native.flat.1** — A `List[S]` keeps its elements in place, not as one
 object each, when `S` is a struct of one to 16 fields that are each an
-`int`, `float`, `bool` or `char`, and every use of a `List[S]` in the program
+`int`, `float`, `bool`, `char`, `f32` or a sized number (`u8` to `u64`, `i8` to `i64`), and every use of a `List[S]` in the program
 is one the in-place layout serves: `xs[i]`, `xs[i] = s`, `xs.push(s)`,
 `xs.len()`, `for` and `for mut`, a list literal, `filter`, `find`, `extend`
 and `concat`, a copy of the list, and passing, returning or storing the list
@@ -2191,6 +2191,32 @@ fn main()
             print(line)
             line = []
     print(line)
+```
+
+**native.reuse.3** — In a low-pause build (mem.gc.11) the list of
+native.reuse.1 and native.reuse.2 is emptied through the store barrier: the
+elements it drops go to a running mark before the length is set to 0. The
+next pushes overwrite them as stores past the length, with no barrier of
+their own, and a mark reads a list only up to its length. Without this a
+value shared with an element copied out of the list was freed while in use
+(kksimp/ail#3367). A default build stores the length in line, as before.
+*(ADR 1541, amendment 2026-12-24)*
+
+```ail rules=native.reuse.3
+struct Rec
+    id int
+    name str
+
+fn main()
+    mut kept := List[Rec]()
+    for turn in 0..3
+        mut batch := List[Rec]()
+        for i in 0..2
+            batch.push(Rec(id: turn * 2 + i, name: "rec{turn * 2 + i}"))
+        for r in batch
+            kept.push(r)
+    for r in kept
+        print(r.name)
 ```
 **native.test.1** — *Retired (ADR 0900).* `ail test --native` compared each native
 verdict with the interpreter's. With the interpreter gone, `ail test` runs every

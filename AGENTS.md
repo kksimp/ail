@@ -180,6 +180,7 @@ tools/
   gate/suites.txt          the suites both gates run, one per line
   gate/parity.ail          the parity probe: one line per feature, the same on the three hosts (suite `parity`)
   gate/test-select.sh      tests which suites the gate picks and its limits, in about a second; builds nothing (ADR 1658)
+  gate/test-stale-cli.sh   tests that `./ail` rebuilds its CLI when the compiler or std sources are not the ones it was built from (`.native/ail.src`); test-stale-cli.ps1 is the Windows twin, on the real tree (two builds)
   gate/ready-check.sh      what a lane runs before READY: fmt, check, bash -n on the files it changed
   app-host/macos/          the std.app host: SwiftUI, built by run.sh (ADR 0838)
   bench/                  before and after tables for tokens and speed (tools/bench/run.sh)

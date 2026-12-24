@@ -33,6 +33,7 @@ Run (quiet host, load below 3; the Mac needs Homebrew python for `>= 3.10`):
 | JSON | `json_big` parse 20 MB, walk, write | `parse_json`, `to_text` | yyjson | `serde_json::Value` | `encoding/json` |
 | | `json_small` one small object a line | `parse_json` | yyjson | `serde_json::Value` | `encoding/json` |
 | | `json_parse` records built, parsed, written, parsed | `parse_json` | yyjson | `serde_json` | `encoding/json` (typed) |
+| | `json_big_view`, `json_small_view`, `json_parse_view`: the three above with the read-only reader, same output | `parse_json_view` (ADR 1704) | read against the rows above | | |
 | regex | `regex_literal` `hello[a-z]*` | `std.regex` | PCRE2 JIT | `regex` | `regexp` |
 | | `regex_alt` `apple\|banana\|cherry` | `std.regex` | PCRE2 JIT | `regex` | `regexp` |
 | | `regex_class` `[A-Z][a-z]+ [0-9]+` | `std.regex` | PCRE2 JIT | `regex` | `regexp` |

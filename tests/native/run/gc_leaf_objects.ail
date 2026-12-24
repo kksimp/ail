@@ -1,0 +1,181 @@
+## Structs and tuples that hold no pointer live in pages the collector never
+## reads (mem.gc.7), and an empty list inside a kept struct is marked without
+## being scanned. Every such object is kept through many collections, alone
+## and from several threads, while garbage of the same sizes is made and
+## dropped around it; a block freed while still in use, handed out twice or
+## left unmarked shows in the sums. Lists that were empty get elements between
+## collections, and optional fields change from `none` to a value and back.
+use std.task
+
+struct V3
+    x float
+    y float
+    z float
+
+## 30 words: larger than the leaf classes hold.
+struct Wide
+    a V3
+    b V3
+    c V3
+    d V3
+    e V3
+    f V3
+    g V3
+    h V3
+    i V3
+    j V3
+
+## More fields than a list keeps in place, so each `Holder` is an object and
+## its `at` and `spin` are objects of their own.
+struct Holder
+    id int
+    at V3
+    f1 float
+    spin V3?
+    f2 float
+    f3 float
+    f4 float
+    name str
+    f5 float
+    f6 float
+    f7 float
+    f8 float
+    f9 float
+    f10 float
+    f11 float
+    tags List[str]
+    f12 float
+    f13 float
+    nums List[float]
+    f14 float
+    pair(float, float)
+    f15 float
+
+fn v3(i int) V3
+    f := i.to_float()
+    V3(x: f, y: f * 2.0, z: f * 3.0)
+
+fn wide(i int) Wide
+    Wide(
+        a: v3(i),
+        b: v3(i + 1),
+        c: v3(i + 2),
+        d: v3(i + 3),
+        e: v3(i + 4),
+        f: v3(i + 5),
+        g: v3(i + 6),
+        h: v3(i + 7),
+        i: v3(i + 8),
+        j: v3(i + 9),
+    )
+
+fn holder(i int) Holder
+    f := i.to_float()
+    Holder(
+        id: i,
+        at: v3(i),
+        f1: f,
+        spin: if i % 3 == 0 then v3(i + 100) else none,
+        f2: f,
+        f3: f,
+        f4: f,
+        name: "h{i}",
+        f5: f,
+        f6: f,
+        f7: f,
+        f8: f,
+        f9: f,
+        f10: f,
+        f11: f,
+        tags: [],
+        f12: f,
+        f13: f,
+        nums: [],
+        f14: f,
+        pair: (f, f + 0.5),
+        f15: f,
+    )
+
+## Garbage of the kept objects' own sizes, and lists large enough to start
+## collections.
+fn churn(rounds int, seed int) float
+    mut total := 0.0
+    for r in 0..rounds
+        mut junk := List[V3?]()
+        for k in 0..2000
+            junk.push(v3(k + r + seed))
+        w := wide(r + seed)
+        fill := [k + r for k in 0..40000]
+        if spot := junk[r % 2000]
+            total += spot.x + w.j.z + fill[r % 40000].to_float()
+    total
+
+fn check(hs List[Holder], grown int) int
+    mut bad := 0
+    for i in 0..hs.len()
+        h := hs[i]
+        f := i.to_float()
+        if h.id != i or h.at.x != f or h.at.y != f * 2.0 or h.at.z != f * 3.0 or h.name != "h{i}"
+            bad += 1
+        if h.pair.0 != f or h.pair.1 != f + 0.5 or h.f1 != f or h.f15 != f
+            bad += 1
+        want := if i % 7 < grown then grown - i % 7 else 0
+        if h.tags.len() != want or h.nums.len() != want
+            bad += 1
+        elif want > 0 and (h.tags[want - 1] != "t{i}" or h.nums[want - 1] != f)
+            bad += 1
+        if s := h.spin
+            if s.x != f + 100.0 and s.x != f + 200.0
+                bad += 1
+    bad
+
+## One thread's share: its own kept objects, checked after each round.
+fn share(k int, rounds int) int
+    mut hs := List[Holder]()
+    for i in 0..3000
+        hs.push(holder(i))
+    mut kept := Map[int, V3]()
+    mut wides := List[Wide]()
+    # List objects of their own, empty at first.
+    mut rows := [List[float]() for _ in 0..3000]
+    mut bad := 0
+    for r in 0..rounds
+        _ := churn(12, k * 1000 + r)
+        # Empty lists get their first elements, a few holders more each round.
+        for i in 0..hs.len()
+            if i % 7 <= r and r < 7
+                hs[i].tags.push("t{i}")
+                hs[i].nums.push(i.to_float())
+                rows[i].push(i.to_float() + 0.25)
+            if i % 5 == r % 5
+                hs[i].spin = if r % 2 == 0 then v3(i + 200) else none
+        for i in 0..200
+            kept[r * 200 + i] = v3(r * 200 + i)
+        wides.push(wide(r))
+        bad += check(hs, (r + 1).min(7))
+        for i in 0..rows.len()
+            want := if i % 7 < (r + 1).min(7) then (r + 1).min(7) - i % 7 else 0
+            if rows[i].len() != want or want > 0 and rows[i][want - 1] != i.to_float() + 0.25
+                bad += 1
+    for key in 0..rounds * 200
+        v := kept.get(key) else V3(x: -1.0, y: 0.0, z: 0.0)
+        if v.x != key.to_float() or v.z != key.to_float() * 3.0
+            bad += 1
+    for r in 0..wides.len()
+        if wides[r].a.x != r.to_float() or wides[r].j.z != (r + 9).to_float() * 3.0
+            bad += 1
+    bad
+
+fn main()
+    # A collection each time a fifth of the live bytes is allocated.
+    gc.tune(1, 20)
+    s0 := gc.stats()
+    print("alone bad {share(0, 10)}")
+    task.set_threads(4)
+    bads := [share(k + 1, 8) par for k in 0..6]
+    mut bad := 0
+    for b in bads
+        bad += b
+    print("threads bad {bad}")
+    s1 := gc.stats()
+    print("collected {s1["collections"] - s0["collections"] > 40}")

@@ -3,8 +3,8 @@
 ##
 ## `std.path` (std.path.1-5, ADR 0253, ADR 0630): text functions on paths,
 ## with no system calls and no global slots. The separator is `/`, and on
-## Windows (`target()` 3) `\` too, with `X:` drive roots; the other Windows
-## rules of std.path.2 and std.path.4 are still to come.
+## Windows (`target()` 3) `\` too, with `X:` drive roots and the
+## `\\server\share` roots of network shares.
 ## A path is a string object (native-abi.md §2): `+0` bytes, `+16` UTF-8.
 ## `/` and `.` are single bytes, so byte offsets are enough.
 
@@ -27,6 +27,9 @@ fn path_rfind(p int, lo int, hi int, c int) int
 ## file in the root.
 fn path_dir(s str) str
     p := str_addr(s)
+    share := path_share_len(p)
+    if share > 0 and path_rfind(p, 0, load64(p), 47) < share
+        return str_sub(p, 0, share)
     i := path_rfind(p, 0, load64(p), 47)
     if i < 0
         return "."
@@ -72,7 +75,7 @@ fn path_join(a str, b str) str
     an := load64(ap)
     if an == 0 or (load64(bp) > 0 and path_sep(load8(bp + 16)))
         return b
-    if target() == 3 and load64(bp) > 1 and load8(bp + 17) == 58
+    if target() == 3 and load64(bp) > 2 and load8(bp + 17) == 58 and path_sep(load8(bp + 18))
         return b
     if path_sep(load8(ap + 16 + an - 1))
         return str_cat(a, b)
@@ -92,10 +95,31 @@ fn path_norm(s str) str
 fn path_len(s str) int
     load64(str_addr(s))
 
-## The bytes of the root of normalized `t`: `/`; on Windows also `X:`, `X:/`.
+## The bytes of the network share root at the start of the string at `p`:
+## `//server/share`, with the separator after it when there is one; 0 for any
+## other path and off Windows.
+fn path_share_len(p int) int
+    n := load64(p)
+    if target() != 3 or n < 3 or not path_sep(load8(p + 16)) or not path_sep(load8(p + 17))
+        return 0
+    if path_sep(load8(p + 18))
+        return 0
+    mut i := 2
+    while i < n and not path_sep(load8(p + 16 + i))
+        i += 1
+    i += 1
+    while i < n and not path_sep(load8(p + 16 + i))
+        i += 1
+    if i < n then i + 1 else n
+
+## The bytes of the root of normalized `t`: `/`; on Windows also `X:`, `X:/`
+## and `//server/share/`.
 fn path_root_len(t str) int
     p := str_addr(t)
     n := load64(p)
+    share := path_share_len(p)
+    if share > 0
+        return share
     if target() == 3 and n >= 2 and load8(p + 17) == 58
         if n >= 3 and load8(p + 18) == 47
             return 3
@@ -104,8 +128,23 @@ fn path_root_len(t str) int
         return 1
     0
 
+## Whether two roots are the same: on Windows without regard to case, and a
+## share is the same with and without the separator after it.
+fn path_same_root(a str, b str) bool
+    if a == b
+        return true
+    if target() != 3
+        return false
+    mut x := a.to_lower()
+    mut y := b.to_lower()
+    if path_share_len(str_addr(x)) > 0 and not x.ends_with("/")
+        x = str_cat(x, "/")
+    if path_share_len(str_addr(y)) > 0 and not y.ends_with("/")
+        y = str_cat(y, "/")
+    x == y
+
 fn path_rooted(rl int) bool
-    rl == 1 or rl == 3
+    rl == 1 or rl >= 3
 
 ## The non-empty components of normalized `t` after its `rl` root bytes.
 fn path_comps(t str, rl int) List[str]
@@ -196,12 +235,9 @@ fn path_rel(src str, dst str) str
     tt := path_norm(dst)
     rb := path_root_len(tb)
     re := path_root_len(tt)
-    mut root_b := str_sub(str_addr(tb), 0, rb)
-    mut root_t := str_sub(str_addr(tt), 0, re)
-    if target() == 3
-        root_b = root_b.to_lower()
-        root_t = root_t.to_lower()
-    if root_b != root_t
+    root_b := str_sub(str_addr(tb), 0, rb)
+    root_t := str_sub(str_addr(tt), 0, re)
+    if not path_same_root(root_b, root_t)
         return str_at(0)
     cb := path_clean_comps(tb, rb)
     ct := path_clean_comps(tt, re)
@@ -304,6 +340,6 @@ fn path_match(pattern str, s str) bool
     ts := path_norm(s)
     rp := path_root_len(tp)
     rs := path_root_len(ts)
-    if str_sub(str_addr(tp), 0, rp) != str_sub(str_addr(ts), 0, rs)
+    if not path_same_root(str_sub(str_addr(tp), 0, rp), str_sub(str_addr(ts), 0, rs))
         return false
     path_match_at(path_comps(tp, rp), 0, path_comps(ts, rs), 0)
