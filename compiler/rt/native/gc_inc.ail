@@ -443,6 +443,56 @@ fn gc_inc_alloc(n int, kind int, zero int, leaf int) int
         store8(hs(H_PMARK) + first, 1)
     b + 8
 
+## `gc_inc_alloc` for the case that needs nothing else (ADR 1767): an ordinary
+## block of at most 232 bytes that this thread's black cache has ready, while
+## no slice of the mark is due. Called first in `alloc_slow`, before anything
+## a refill or a large block needs, so an allocation in a mark costs about
+## half of what it did. It takes no lock and has no safe point. 0 leaves
+## everything to the path that was there: it refills the cache, and it pays
+## the slice (`gc_inc_pay`), which does nothing below `GI_SLICE_MIN`; so the
+## mark is paid by the same allocations, in the same slices, as without this
+## function. A page of a small class is never part of a span, so its own byte
+## of `H_PMARK` is the one the sweep reads.
+fn gc_inc_quick(n int, kind int, zero int) int
+    if n > 232 or load64(global(LIM_TICK)) != 0
+        return 0
+    m := load64(global(HEAP))
+    if load64(m + 8 * 26) != 0
+        return 0
+    owed := if load64(m + 8 * H_IQUIET) != 0 then gc_inc_due() else atomic_load(m + 8 * H_IOWED)
+    if owed >= GI_SLICE_MIN
+        return 0
+    idx := (n + 23).shr(4)
+    csz := idx.shl(4)
+    s := heap_tb(m) + (MAXW + 1) * TB_SIZE + 8 * idx
+    zw := zero != 0 or gc_inc_stale_kind(kind)
+    mut b := load64(s + 8 * H_HEADS)
+    if b != 0
+        store64(s + 8 * H_HEADS, load64(b + 8))
+        if zw
+            zero_words(b + 8, csz - 8)
+    else
+        b = load64(s + 8 * H_BUMP)
+        if b == 0 or b + csz > load64(s + 8 * H_BEND)
+            return 0
+        store64(s + 8 * H_BUMP, b + csz)
+        if zw and load64(s + 8 * H_DIRTY) != 0
+            zero_words(b + 8, csz - 8)
+    store64(b, kind + n * 65536 + 256)
+    pi := ((b - load64(m + 8 * H_BASE)).shr(6) * PAGE_RECIP).shr(38)
+    store8(load64(m + 8 * H_PMARK) + pi, 1)
+    b + 8
+
+## `obj_new` when its fast path had no block: during a low-pause mark that is
+## every object, since the threads' own caches stay empty, so the black cache
+## is asked here and not three calls further down (ADR 1767).
+fn obj_new_miss(size int, kind int) int
+    if load64(global(MULTI)) != 0 and hs(H_MARKING) != 0
+        q := gc_inc_quick(size, kind, 1)
+        if q != 0
+            return q
+    alloc_mid(size, kind, 1)
+
 ## Whether a block of `kind` is scanned word by word, so that a stale word in it
 ## counts: not text, bytes, scalar elements, or a list's elements (scanned only up
 ## to the list's length).
