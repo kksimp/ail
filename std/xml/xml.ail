@@ -595,7 +595,22 @@ fn xp_fmt(x float) str
         return if x > 0.0 then "Infinity" else "-Infinity"
     if x == x.floor() and x.abs() < 1000000000000000.0
         return x.to_int().to_str()
-    "{x}"
+    xp_plain("{x}")
+
+## A `float`'s text without an exponent and without `.0` at its end.
+fn xp_plain(text str) str
+    sign := if text.starts_with("-") then "-" else ""
+    halves := text.slice(sign.len()).split("e")
+    parts := halves[0].split(".")
+    frac := if parts.len() > 1 and parts[1] != "0" then parts[1] else ""
+    exp := if halves.len() > 1 then halves[1].replace("+", "").to_int() else 0 else 0
+    digits := "{parts[0]}{frac}"
+    point := parts[0].len() + exp
+    if point <= 0
+        return "{sign}0.{"0".repeat(-point)}{digits}"
+    if point >= digits.len()
+        return "{sign}{digits}{"0".repeat(point - digits.len())}"
+    "{sign}{digits.slice(0, point)}.{digits.slice(point)}"
 
 ## The number a string stands for: an optional `-`, digits and one optional
 ## point, else NaN.
@@ -1393,11 +1408,23 @@ fn xp_filtered(
         cur = xp_filter(cx, cur, pr)?
     XV.VSet(ids: xp_walk(cx, cur, steps)?)
 
+## The remainder of `x / y` cut toward zero, exact, with the sign of `x`: long
+## division in powers of two of `y`.
 fn xp_fmod(x float, y float) float
-    q := x / y
-    if q != q or not xp_finite(q) or q > 9000000000000000.0 or q < -9000000000000000.0
-        return if xp_finite(x) and not xp_finite(y) and y == y then x else xp_nan()
-    x - y * q.to_int().to_float()
+    if x != x or y != y or not xp_finite(x) or y == 0.0
+        return xp_nan()
+    if x == 0.0 or not xp_finite(y)
+        return x
+    b := y.abs()
+    mut a := x.abs()
+    mut t := b
+    while t <= a / 2.0
+        t = t * 2.0
+    while t >= b
+        if a >= t
+            a -= t
+        t = t / 2.0
+    if x < 0.0 then -a else a
 
 fn xp_op(op str, a List[XExpr], cx XCtx, node int, pos int, size int) XV ! XPathError
     l := xp_eval(a[0], cx, node, pos, size)?
@@ -1429,7 +1456,9 @@ fn xp_op(op str, a List[XExpr], cx XCtx, node int, pos int, size int) XV ! XPath
 fn xp_round(x float) float
     if x != x or not xp_finite(x)
         return x
-    (x + 0.5).floor()
+    whole := x.floor()
+    r := if x - whole >= 0.5 then whole + 1.0 else whole
+    if r == 0.0 and (x < 0.0 or 1.0 / x < 0.0) then -0.0 else r
 
 ## The node `local-name()`, `name()` and `namespace-uri()` speak of.
 fn xp_target(cx XCtx, vs List[XV], node int) int

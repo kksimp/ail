@@ -67,9 +67,11 @@ fn main()
 
 **std.i18n.5** — `i18n.plural_rule(locale)` is a `PluralRule` with `nplurals int` and `expr str`, a gettext
 expression over `n`, chosen by the language part of the locale (`pt_BR` is `pt`). `r.index(n)` is the form
-index, 0 up to `nplurals - 1`. The table covers `ja ko zh vi th id ms my lo km` (one form, `0`), `fr tr hi bh ak ln mg ti`
-(`n > 1`), `ru uk be sr hr bs`, `pl`, `cs sk`, `ar`, `lt`, `lv`, `sl`, `ro`, `ga` and `cy`; every other language has the
-English rule `n != 1`. These are the gettext rules, which can differ from CLDR categories (Turkish has
+index, 0 up to `nplurals - 1`. The table covers `ja ko zh vi th id ms my lo km bm bo dz ig jv nqo sah sg su to wo yo
+yue` (one form, `0`), `fr tr hi bho ak ln mg ti am as bn doi fa ff gu guw hy kab kn nso pa pcm si wa zu` (`n > 1`),
+`ru uk be sr hr bs cnr`, `pl`, `cs sk`, `ar`, `lt`, `lv`, `sl hsb dsb`, `ro`, `ga`, `cy`, `he iu sat se`, `is mk`, `fil`, `mt` and
+`gd`, with the old codes `in iw bh sh mo tl`; every other language has the English rule `n != 1`. The rules are
+gettext's, and CLDR's for a language gettext has no rule for; the two can differ (Turkish has
 `n > 1` here). A negative count is read as its absolute value. *(ADR 1273)*
 
 ```ail rules=std.i18n.5

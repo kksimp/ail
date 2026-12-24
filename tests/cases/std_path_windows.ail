@@ -1,0 +1,67 @@
+use std.path
+
+# std.path on Windows: network shares are roots, `\\` separates. The expected
+# texts are Python's ntpath, written with `/` where std.path rebuilds a path. The
+# checks need Windows' rules, so other hosts only print the last line.
+
+fn call(f str, a str, b str) str
+    match f
+        "clean" => path.clean(a)
+        "dir" => path.dir(a)
+        "parts" => path.parts(a).join("|")
+        "rel" => rel(a, b)
+        "join" => path.join(a, b)
+        _ => "{path.is_abs(a)}"
+
+fn rel(a str, b str) str
+    r := path.rel(a, b) else return "none"
+    r
+
+fn texts()
+    for f, a, b, want in [
+        ("clean", "\\\\srv\\share\\a\\..\\b", "", "//srv/share/b"),
+        ("clean", "\\\\srv\\share\\..\\..\\b", "", "//srv/share/b"),
+        ("clean", "//srv/share", "", "//srv/share"),
+        ("clean", "C:\\a\\..\\..\\b", "", "C:/b"),
+        ("dir", "\\\\srv\\share\\x", "", "\\\\srv\\share\\"),
+        ("dir", "\\\\srv\\share", "", "\\\\srv\\share"),
+        ("dir", "C:\\x", "", "C:\\"),
+        ("parts", "\\\\srv\\share\\a\\b", "", "//srv/share/|a|b"),
+        ("rel", "\\\\srv\\share\\a", "\\\\SRV\\share\\b\\c", "../b/c"),
+        ("rel", "\\\\srv\\share\\a", "\\\\other\\share\\a", "none"),
+        ("rel", "C:\\a", "c:/a/b", "b"),
+        ("join", "a", "C:\\x", "C:\\x"),
+        ("join", "a", "\\\\srv\\share", "\\\\srv\\share"),
+        ("join", "\\\\srv\\share", "a", "\\\\srv\\share/a"),
+        ("abs", "\\\\srv\\share\\a", "", "true"),
+    ]
+        got := call(f, a, b)
+        if got != want
+            print("{f} {a} {b}: {got}, not {want}")
+
+## `\\` in a path makes the missing parents too (std.fs.7), and a directory is
+## not copied into itself however the path is written (std.fs.12).
+fn files() ! IoError
+    fs.make_dir("ail_win_t\\a\\b")?
+    fs.write_text("ail_win_t/a/f.txt", "x")?
+    for to in ["ail_win_t\\a\\b\\c", "AIL_WIN_T/a/c", "ail_win_t\\x\\..\\a"]
+        kind := into_itself("ail_win_t\\a", to)
+        if kind != "Other"
+            print("copy to {to}: {kind}")
+    for f in fs.walk("ail_win_t")?
+        if f != "ail_win_t/a/f.txt"
+            print("left {f}")
+    fs.remove("ail_win_t/a/f.txt")?
+    for d in ["ail_win_t/a/b", "ail_win_t/a", "ail_win_t"]
+        fs.remove(d)?
+
+fn into_itself(from str, to str) str
+    fs.copy(from, to) else err
+        return err.kind.name()
+    "copied"
+
+fn main() ! IoError
+    if path.is_abs("C:\\x")
+        texts()
+        files()?
+    print("done")

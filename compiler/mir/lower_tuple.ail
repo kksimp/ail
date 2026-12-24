@@ -66,6 +66,31 @@ fn Lower.lower_tuple_lit(mut self, items List[ast.Expr], pos ast.Pos, want Ty?) 
         store(obj, k, vs[k])
     Val(id: obj, ty: ty)
 
+## Whether a tuple of type `got` becomes a `want` by making some of its elements optional.
+fn Lower.tuple_fits(self, got Ty, want Ty) bool
+    xs := tuple_elems(got) else return false
+    ws := tuple_elems(want) else return false
+    if xs.len() != ws.len()
+        return false
+    for k in 0..xs.len()
+        inner := ws[k].opt_inner() else ws[k]
+        if not (self.fits_want(xs[k], ws[k]) or self.fits_want(xs[k], inner) or self.tuple_fits(xs[k], inner))
+            return false
+    true
+
+## A tuple literal lowered before the type parameters of the call were known (gen.infer.1), as the
+## type they give: `(3, "a")` for a `(T?, str)` is made again with an optional first element.
+fn Lower.tuple_as(mut self, v Val, want Ty, pos ast.Pos) int?
+    if not self.tuple_fits(v.ty, want)
+        return none
+    xs := tuple_elems(v.ty)?
+    ws := tuple_elems(want)?
+    obj := call("rt.obj_new", [konst(8 * xs.len(), Ty.Int), konst(OBJ_STRUCT, Ty.Int)], want)
+    for k in 0..xs.len()
+        e := Val(id: load(v.id, k, xs[k]), ty: xs[k])
+        store(obj, k, self.convert(e, ws[k], pos))
+    obj
+
 fn is_index_name(n str) bool
     if n.len() == 0
         return false

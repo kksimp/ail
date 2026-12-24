@@ -482,7 +482,13 @@ any frame while no surface is on screen, is waited for as before. That is one
 refresh more between a `show` and its picture where the program's work and the
 GPU's would have fitted one refresh together, and twice the frame rate where
 they would not. `Viewport.set_ahead(false)`, or `AIL_3D_FRAMES=wait` in the
-environment, makes every `show` wait for its frame instead. *(ADR 1692)*
+environment, makes every `show` wait for its frame instead. With
+`AIL_3D_FRAMES=ahead2` (an experiment) the next `show` does not wait first: it
+records its frame while the GPU draws the one before, into a second set of the
+buffers the program writes, hands it over, and only then names the frame
+before; a frame is then shown two answers after its `show` began, and a program
+whose own work and whose GPU work each fit a refresh keeps the refresh rate
+where their sum does not. *(ADR 1692)*
 
 **std.gfx3d.35** — `view.resize(w, h)` makes the view `w` by `h` points from the
 next `show`. That `show` first lets go of everything made for the old size (the
@@ -558,7 +564,22 @@ the lamp's side (`lamp_shift`) and nearer the lamp by `lamp_bias`, against
 stripes of its own shadow. With lamps' shadows the sun's map has the other
 three quarters: `shadow_steps` (std.gfx3d.43) is at most 3, and one step is a
 quarter of the map. The CPU and GPU renderers agree as for the sun's shadows.
-*(ADR 1725)*
+A renderer may keep a lamp's squares from the frame before instead of drawing
+them again, which gives the same picture. `scene.held_lamps(mut keep, placed,
+drawable, lamps, meshes)` says for each casting lamp whether it may: the map
+was drawn with as many meshes, items and casting lamps, the lamp is in the same
+place of `lamps` with the same reach, and no item that casts or did cast was
+placed anew by `Scene.place` (`Places.moved_from` has where each was), or
+changed whether it casts, is see-through or has holes, within the lamp's reach,
+where it was or where it is; `keep.why` names what had a lamp drawn again.
+Of a lamp drawn again only for such items, `keep.faces` has the sides to draw,
+a bit each: the ones a changed item's ball reaches into (`lamp_sides`); the
+other squares are kept.
+Where the camera is and what it sees play no part: `keep.settled(lamps,
+casting)` puts each lamp that still casts where it was among the casting ones,
+whichever is nearest now. `Scene.plan_kept` with `lamps_held` gives a held
+lamp no draws. Metal does this; `AIL_3D_LAMP_KEEP=0` draws every lamp's
+squares every frame. *(ADR 1725)*
 
 **std.gfx3d.59** — `PointLight.halo`, 0 by default, makes the air around a lamp
 glow, for each of the first `MAX_POINT_LIGHTS` lamps and a camera with an eye.
@@ -1693,7 +1714,6 @@ fn main() ! render.RenderError
     print(frame.pixel(32, 20) != 0x101820ff)
     print(gfx3d.veil_share(scene.veils[0], 0.25, 9.0))
 ```
-
 ```ail rules=std.gfx3d.69
 use std.gfx3d
 use std.gfx3d.render
@@ -1798,3 +1818,17 @@ fn main()
     print(gfx3d.eye_next(gfx3d.Adapt(cut: true), 1.0, 0.1))
     print(gfx3d.eye_next(how, 1.0, 0.0))
 ```
+
+**std.gfx3d.73** — `renderer.set_load_limit(ms)` sets the most milliseconds
+of a frame that go to handing new meshes to the GPU. With the limit 0, as at
+the start, a frame first hands over every mesh added since the last one. With a
+limit a frame prepares and copies meshes, in the order they were added and in
+pieces, until the limit is used, and the next frame continues; every frame
+does at least one piece. A mesh is drawn, picked and casts shadows from the
+first frame after it is there whole; until then an item naming it is not
+drawn. `renderer.ready(handle)` says whether the next frame draws a mesh and
+`renderer.loading()` how many are still on their way. A mesh replaced by
+`update_mesh` while on its way arrives as the new one. The limit is a goal
+measured on the clock, not a promise: one piece may take longer. The CPU's
+renderer takes no limit and hands every mesh over at once: `ready` is true and
+`loading` 0. *(ADR 1736)*

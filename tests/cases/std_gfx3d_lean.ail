@@ -1,0 +1,60 @@
+## std.gfx3d: what the fragment shaders of a scene without an effect hold. A
+## scene pays in every pixel for each power, exponential and texture read of
+## its shader, also on a GPU that runs in software, so the shaders of plain
+## scenes must not grow when an effect is added: its code goes behind a bit of
+## `Scene.lit_extras`. When a line here changes, a plain scene got slower or
+## faster; raise a number only for work every such scene needs.
+use std.gfx3d
+use std.gfx3d.spirv
+
+## How many instructions of `words` are `op`, and for OpExtInst (12) how many
+## call the GLSL function `inst`.
+fn count(words List[int], op int, inst int = -1) int
+    mut n := 0
+    mut at := 5
+    while at < words.len()
+        size := words[at] >> 16
+        if size <= 0
+            break
+        if (words[at] & 0xffff) == op and (inst < 0 or words[at + 4] == inst)
+            n += 1
+        at += size
+    n
+
+## Powers, exponentials, texture reads and branches of a shader.
+fn costs(words List[int]) str
+    reads := count(words, 87) + count(words, 88)
+    "{count(words, 12, inst: 26)} powers, {count(words, 12, inst: 27)} exponentials, {reads} texture reads, {count(words, 250)} branches"
+
+fn main()
+    print("no shadows: {costs(spirv.fragment_words())}")
+    print("sun shadows: {costs(spirv.shadow_fragment_words())}")
+    plain := spirv.lit_fragment_words()
+    print("lamps: {costs(plain)}")
+    print("lamps, at most 5200 words: {plain.len() <= 5200}")
+    # Each effect's code is in the shader only with its bit.
+    names := ["lamp shadows", "patches", "sky", "bounce", "grade", "fog", "steps", "mirror"]
+    for k, name in names.enumerate()
+        using := spirv.lit_fragment_words(extras: 1 << k)
+        print("{name} adds code: {using.len() > plain.len()}")
+    cut := spirv.lit_fragment_words(covered: true, extras: gfx3d.EXTRA_CUTOUTS)
+    print("cut-outs add code: {cut.len() > plain.len()}")
+    # A scene asks for an effect's code only when it uses the effect.
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 2.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0),
+        [gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xffffff, shine: 0.5)],
+        0x102030,
+    )
+    scene.light.shadows = true
+    scene.light.points = [gfx3d.PointLight(
+        at: gfx3d.v3(0.0, 3.0, 0.0),
+        color: 0xffffff,
+        reach: 9.0,
+    )]
+    print("a scene with lamps, shadows and shine asks for: {scene.lit_extras()}")
+    scene.grade = gfx3d.Grade()
+    scene.fog = gfx3d.Fog(color: 0x808080, density: 0.02)
+    scene.light.shadow_steps = 3
+    scene.wetness = 0.5
+    scene.items[0].cutoff = 0.5
+    print("with a grade, fog, steps, rain and a cut-out: {scene.lit_extras()}")

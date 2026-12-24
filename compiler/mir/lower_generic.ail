@@ -99,6 +99,9 @@ fn Lower.declare_generic_fn(mut self, f ast.FnDecl, pre str) bool
 
 ## The key of the generic struct or enum a written name means here.
 fn Lower.generic_type_key(self, name str) str?
+    if gen.tsubst.contains(name)
+        # A type parameter here, whatever the program declares under that name (gen.decl.2).
+        return none
     parts := name.split(".")
     if parts.len() > 1
         m := aliases.get(parts[0])?
@@ -245,6 +248,11 @@ fn names_unbound(t ast.TypeRef, binds Map[str, Ty], params List[str]) bool
             if o := ok
                 return names_unbound(o, binds, params)
             false
+        TupleType(xs) =>
+            for x in xs
+                if names_unbound(x, binds, params)
+                    return true
+            false
         _ => false
 
 ## Bind the type parameters `t` names from the type `ty` of a value given
@@ -283,8 +291,8 @@ fn Lower.unify(self, t ast.TypeRef, ty Ty, params List[str], mut binds Map[str, 
             for k in 0..args.len()
                 self.unify(args[k], tys[k], params, mut binds)
         Optional(inner) =>
-            i := ty.opt_inner() else return
-            self.unify(inner, i, params, mut binds)
+            # A plain value fits `T?` too: `one(3)` binds `T` to `int`.
+            self.unify(inner, ty.opt_inner() else ty, params, mut binds)
         FnType(ps, r) =>
             match ty
                 Fn(tps, tr, _) =>
@@ -734,7 +742,9 @@ fn Lower.generic_member_ref(self, e ast.Expr) str?
                 return "#list"
             self.generic_type_key(n)
         Name(n, _) =>
-            if lookup(n) == none and traits.impls.contains(trait_key(n))
+            if lookup(n) == none
+                and not gen.tsubst.contains(n)
+                and traits.impls.contains(trait_key(n))
                 return trait_key(n)
             if lookup(n) == none
                 if t := gen.tsubst.get(n)

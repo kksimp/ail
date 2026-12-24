@@ -1184,6 +1184,15 @@ pub EXTRA_LAMP_SHADOWS := 1
 pub EXTRA_PATCHES := 2
 pub EXTRA_SKY := 4
 pub EXTRA_BOUNCE := 8
+## More of them, which a scene with lamps and none of these does not pay for
+## either: a grade (std.gfx3d.39), fog (.38), a shadow map in steps (.43), the
+## sky mirrored or rain (.48, .49), and cut-outs, whose edges are smoothed
+## (.47).
+pub EXTRA_GRADE := 16
+pub EXTRA_FOG := 32
+pub EXTRA_STEPS := 64
+pub EXTRA_MIRROR := 128
+pub EXTRA_CUTOUTS := 256
 
 ## Which of those `self` uses, added up.
 pub fn Scene.lit_extras(self) int
@@ -1196,6 +1205,16 @@ pub fn Scene.lit_extras(self) int
         out += EXTRA_BOUNCE
     if self.items.any(|i| i.patches > 0.0 and i.patched() > 0.0)
         out += EXTRA_PATCHES
+    if self.grade != none
+        out += EXTRA_GRADE
+    if self.fog != none
+        out += EXTRA_FOG
+    if self.shadow_steps() > 1
+        out += EXTRA_STEPS
+    if self.light.mirror > 0.0 or self.wetness > 0.0
+        out += EXTRA_MIRROR
+    if self.items.any(|i| i.cutoff > 0.0)
+        out += EXTRA_CUTOUTS
     out
 
 ## How near the far end of sight the sky is drawn: its depth, of 1.
@@ -1242,6 +1261,29 @@ pub fn Scene.sky_item(self, square int) Instance?
     if side.length() <= 0.0 or rise.length() <= 0.0
         return none
     Instance(mesh: square, at: middle, color: 0xffffff, casts: false, backdrop: true)
+
+## Adds the sky to `plan` as a draw of its own, for a renderer that does not
+## put `sky_item` among the scene's items (a changed copy of a large scene costs
+## milliseconds a frame): its record at the end of the records, and a run with
+## `item` -1 after the solid runs and before the see-through ones. Gives the
+## item the run draws, `none` when the scene draws no sky.
+pub fn Scene.sky_run(self, square int, mut plan Plan) Instance?
+    item := self.sky_item(square) else return none
+    alone := Scene(
+        camera: self.camera,
+        items: [item],
+        light: self.light,
+        background: self.background,
+    )
+    first := plan.records.len() / INSTANCE_BYTES
+    alone.put_instance(0, mut plan.records)
+    mut at := plan.main.len()
+    for i in 0..plan.main.len()
+        if self.items[plan.main[i].item].alpha < 1.0
+            at = i
+            break
+    plan.main.insert(at, Run(item: -1, first: first, count: 1))
+    item
 
 pub fn scene(cam Camera, items List[Instance], background int) Scene
     Scene(camera: cam, items: items, light: default_light(), background: background)
@@ -1295,6 +1337,7 @@ pub fn Scene.needs_lamps(self) bool
         or self.light.bounce > 0.0
         or self.wetness > 0.0
         or self.shadow_steps() > 1
+        or (self.sky and self.environment != none)
         or self.fog != none
         or self.grade != none
         or self.items.any(|i| i.shine > 0.0 or i.mapped() or i.layers != none or i.cutoff > 0.0 or i.shader != none or i.through > 0.0 or i.backdrop or i.patched() > 0.0 or i.veil != none)
@@ -1707,6 +1750,17 @@ fn Scene.put_placed(self, n int, x Vec3, y Vec3, z Vec3, mut out List[u8], bones
     out.push_f32_le(z.y * iz)
     out.push_f32_le(z.z * iz)
     out.push_f32_le(dir.z)
+    self.put_look(n, mut out, bones)
+
+## The bytes of a record that hold where the item is and how it is turned, with
+## the light's direction: all before its look. They stay as they are while the
+## item and the light's direction do, unless it sways.
+pub TURNED_BYTES := 112
+
+## The rest of item `n`'s record, after its `TURNED_BYTES`: its color and the
+## other numbers of its look.
+fn Scene.put_look(self, n int, mut out List[u8], bones int)
+    item := self.items[n]
     out.push_f32_le((item.color / 65536 % 256).to_float() / 255.0)
     out.push_f32_le((item.color / 256 % 256).to_float() / 255.0)
     out.push_f32_le((item.color % 256).to_float() / 255.0)
@@ -1801,6 +1855,125 @@ pub fn Scene.plan(
     for batch in self.batches(seen, joints: joints)
         main.push(self.run_of(batch, joints, mut records, mut bones, mut starts, placed))
     Plan(map: map, main: main, records: records, joints: bones, lamps: lamps)
+
+## `plan` for a renderer that keeps `held` from frame to frame, after
+## `Scene.place` filled it for this one: the same plan, with the start of the
+## record of every item that stands where it stood taken from `held` instead of
+## worked out. Most of a large world stands still.
+pub fn Scene.plan_kept(
+    self,
+    mut held Places,
+    order List[int],
+    seen List[int],
+    joints List[int],
+    casters List[int],
+    ordered List[PointLight]? = none,
+    lamps_held List[bool] = [],
+) Plan
+    count := self.items.len()
+    if held.known.len() != count or held.turned.len() != count * TURNED_BYTES / 8
+        held.known.clear()
+        held.known.reserve(count)
+        for _ in 0..count
+            held.known.push(0)
+        held.turned.clear()
+        held.turned.reserve(count * TURNED_BYTES / 8)
+        for _ in 0..count * TURNED_BYTES / 8
+            held.turned.push(0)
+    # Every record holds the light's direction.
+    dir := self.light.dir.times(self.light.diffuse)
+    if held.shone.len() != 3
+        or held.shone[0] != dir.x
+        or held.shone[1] != dir.y
+        or held.shone[2] != dir.z
+        held.shone = [dir.x, dir.y, dir.z]
+        for n in 0..count
+            if held.known[n] == 2
+                held.known[n] = 1
+    mut records := List[u8]()
+    mut bones := List[u8]()
+    mut starts := Map[int, int]()
+    mut map := List[Run]()
+    mut lamps := List[List[Run]]()
+    if self.light.shadows
+        records.reserve((casters.len() + seen.len()) * INSTANCE_BYTES)
+        for batch in self.batches(casters, joints: joints)
+            map.push(self.run_kept(batch, joints, mut records, mut bones, mut starts, mut held))
+        # Each lamp that casts shadows draws what is within its reach
+        # (std.gfx3d.58), as `plan` does; `ordered` is `lamps_in_order`. Of a
+        # lamp in `lamps_held` the renderer still has the squares, from a
+        # frame in which the same things stood around it: it gets no draws.
+        if self.lamp_shadows() > 0
+            points := ordered else self.lamps_in_order()
+            for slot in 0..self.lamp_shadows()
+                if slot < lamps_held.len() and lamps_held[slot]
+                    lamps.push([])
+                    continue
+                lamp := points[slot]
+                mut near := List[int]()
+                for n in order
+                    if self.items[n].alpha < 1.0 or not self.items[n].casts
+                        continue
+                    if n < held.len() and not near_lamp(held.box(n), lamp)
+                        continue
+                    near.push(n)
+                mut runs := List[Run]()
+                for batch in self.batches(near, joints: joints)
+                    runs.push(self.run_kept(
+                        batch,
+                        joints,
+                        mut records,
+                        mut bones,
+                        mut starts,
+                        mut held,
+                    ))
+                lamps.push(runs)
+    else
+        records.reserve(seen.len() * INSTANCE_BYTES)
+    mut main := List[Run]()
+    for batch in self.batches(seen, joints: joints)
+        main.push(self.run_kept(batch, joints, mut records, mut bones, mut starts, mut held))
+    Plan(map: map, main: main, records: records, joints: bones, lamps: lamps)
+
+fn Scene.run_kept(
+    self,
+    batch Batch,
+    joints List[int],
+    mut records List[u8],
+    mut bones List[u8],
+    mut starts Map[int, int],
+    mut held Places,
+) Run
+    if batch.bends
+        return self.run_of(batch, joints, mut records, mut bones, mut starts, none)
+    first := records.len() / INSTANCE_BYTES
+    for n in batch.items
+        state := held.known[n]
+        from := n * TURNED_BYTES / 8
+        if state == 2
+            for q in 0..TURNED_BYTES / 8
+                records.push_i64_le(held.turned[from + q])
+            self.put_look(n, mut records, 0)
+            continue
+        at := records.len()
+        k := n * PLACE_FLOATS
+        self.put_record(
+            n,
+            v3(held.at[k], held.at[k + 1], held.at[k + 2]),
+            v3(held.at[k + 3], held.at[k + 4], held.at[k + 5]),
+            v3(held.at[k + 6], held.at[k + 7], held.at[k + 8]),
+            mut records,
+            0,
+        )
+        if state == 0
+            # It moved: held only once it has stood for a frame, so a world
+            # where everything moves pays nothing for this.
+            held.known[n] = 1
+        elif self.items[n].sway == 0.0 or self.wind == none
+            for q in 0..TURNED_BYTES / 8
+                held.turned[from + q] = records.i64_le(at + q * 8)
+            held.known[n] = 2
+    Run(item: batch.item, first: first, count: batch.items.len(), bends: false)
 
 fn Scene.run_of(
     self,
@@ -2254,6 +2427,156 @@ pub fn Mesh.bounds(self)(Vec3, Vec3)
         high = v3(high.x.max(x), high.y.max(y), high.z.max(z))
     (low, high)
 
+## Where the streams of a mesh lie in its one buffer, known before a number of
+## it is written: the positions at 0, then the normals, the uvs, the colors, the
+## joints with their weights, and the indices. One buffer and one allocation
+## for a mesh: a world of thousands of meshes must stay under the device's
+## limit on allocations, often 4096.
+pub struct MeshShape
+    pub starts List[int]
+    ## The buffer's size, a multiple of 16.
+    pub bytes int
+    pub mapped bool
+    pub tinted bool
+    pub joints int
+
+pub fn mesh_shape(mesh Mesh) MeshShape
+    limit := mesh.vertex_count()
+    joints := mesh.joint_count()
+    mut starts := List[int]()
+    mut at := mesh.positions.len() * 4
+    starts.push(at)
+    at += mesh.normals.len() * 4
+    starts.push(at)
+    at += limit * 8
+    starts.push(at)
+    at += if mesh.colors.len() == mesh.positions.len() then mesh.colors.len() * 4 else limit * 12
+    starts.push(at)
+    if joints > 0
+        at += limit * 32
+    starts.push(at)
+    # A stream that is empty still has four bytes behind its start.
+    at += mesh.indices.len() * 4 + 4
+    MeshShape(
+        starts: starts,
+        bytes: (at + 15) / 16 * 16,
+        mapped: mesh.uvs.len() == limit * 2,
+        tinted: mesh.colors.len() == mesh.positions.len(),
+        joints: joints,
+    )
+
+## How far a mesh has been written, and what its numbers showed so far.
+pub struct MeshFeed
+    ## The stream being written, 0 to 5 as in `MeshShape`, 6 for the end, 7 when done.
+    pub stream int = 0
+    ## The next number of that stream.
+    pub at int = 0
+    pub low List[float] = [0.0, 0.0, 0.0]
+    pub high List[float] = [0.0, 0.0, 0.0]
+    ## The lowest and the highest index.
+    pub least int = 0
+    pub most int = 0
+    ## The bytes written so far.
+    pub wrote int = 0
+
+## Most numbers `feed` turns into bytes in one go: they stay in the CPU's cache.
+FEED_RUN := 16384
+
+## Adds the next bytes of `mesh`'s buffer to `out`, about `room` of them, and
+## moves `cur` on. True when the mesh is written whole. In pieces, so that a
+## large mesh need not be prepared within one frame, and by whole runs of
+## numbers: one call for each number took three times as long.
+pub fn feed(mesh Mesh, form MeshShape, mut cur MeshFeed, mut out List[u8], room int) bool
+    limit := mesh.vertex_count()
+    before := out.len()
+    goal := before + room
+    while cur.stream < 7 and out.len() < goal
+        run := FEED_RUN.min((goal - out.len() + 3) / 4)
+        from := cur.at
+        mut total := 0
+        if cur.stream == 0
+            total = mesh.positions.len()
+            to := total.min(from + run)
+            out.push_f32s_le([mesh.positions[i].to_f32() for i in from..to])
+            # `Mesh.bounds`, of whole vertices.
+            for i in from..to.min(limit * 3)
+                v := mesh.positions[i]
+                k := i % 3
+                if i < 3 or v < cur.low[k]
+                    cur.low[k] = v
+                if i < 3 or v > cur.high[k]
+                    cur.high[k] = v
+            cur.at = to
+        elif cur.stream == 1
+            total = mesh.normals.len()
+            to := total.min(from + run)
+            out.push_f32s_le([mesh.normals[i].to_f32() for i in from..to])
+            cur.at = to
+        elif cur.stream == 2
+            total = limit * 2
+            to := total.min(from + run)
+            if form.mapped
+                out.push_f32s_le([mesh.uvs[i].to_f32() for i in from..to])
+            else
+                out.push_f32s_le([0.0.to_f32() for _ in from..to])
+            cur.at = to
+        elif cur.stream == 3
+            total = if form.tinted then mesh.colors.len() else limit * 3
+            to := total.min(from + run)
+            if form.tinted
+                out.push_f32s_le([mesh.colors[i].to_f32() for i in from..to])
+            else
+                out.push_f32s_le([1.0.to_f32() for _ in from..to])
+            cur.at = to
+        elif cur.stream == 4
+            # Four joints and four weights a vertex; `at` counts vertices.
+            total = if form.joints > 0 then limit else 0
+            to := total.min(from + (run / 8).max(1))
+            for i in from..to
+                for k in 0..4
+                    out.push_f32_le(mesh.joints[i * 4 + k].max(0).min(65535).to_float())
+                for k in 0..4
+                    out.push_f32_le(mesh.weights[i * 4 + k])
+            cur.at = to
+        elif cur.stream == 5
+            total = mesh.indices.len()
+            to := total.min(from + run)
+            mut least := cur.least
+            mut most := cur.most
+            if from == 0 and total > 0
+                least = mesh.indices[0]
+                most = least
+            for i in from..to
+                v := mesh.indices[i]
+                # A mesh with an index outside its vertices is not drawn
+                # (`MeshFeed.drawable`), so what is written for it does not matter.
+                out.push_u32_le(v & 4294967295)
+                if v < least
+                    least = v
+                if v > most
+                    most = v
+            cur.least = least
+            cur.most = most
+            cur.at = to
+        else
+            out.push_u32_le(0)
+            # The next mesh starts on a multiple of 16 bytes.
+            while (cur.wrote + out.len() - before) % 16 != 0
+                out.push(0)
+            total = 0
+        if cur.at >= total
+            cur.stream += 1
+            cur.at = 0
+    cur.wrote += out.len() - before
+    cur.stream >= 7
+
+## Whether a mesh that `cur` has written whole can be drawn: its normals fit
+## its positions, and no index is outside its vertices, which would read past
+## the buffer on the GPU.
+pub fn MeshFeed.drawable(self, mesh Mesh) bool
+    inside := self.least >= 0 and self.most < mesh.vertex_count()
+    mesh.normals.len() == mesh.positions.len() and (mesh.indices.len() == 0 or inside)
+
 ## Whether any of the box from `low` to `high`, placed by `model`, may be in the
 ## picture. A renderer leaves out what this says no to; the picture is the same.
 pub fn Camera.sees(self, model Mat4, low Vec3, high Vec3) bool
@@ -2336,6 +2659,23 @@ pub struct Places
     pub reach List[float] = []
     pub lit List[float] = []
     pub stale List[bool] = []
+    ## For `Scene.plan_kept`: the `TURNED_BYTES` of each item's record, eight to
+    ## a number (a list of bytes in this struct makes every call that changes
+    ## it slow); what is
+    ## known of them, 0 for an item placed anew, 1 for one that has stood since
+    ## and 2 for one whose bytes are held; and the light's direction times its
+    ## strength that they hold.
+    pub turned List[int] = []
+    pub known List[int] = []
+    pub shone List[float] = []
+    ## How many items the last `Scene.place` placed anew: 0 when nothing moved.
+    ## For each of them five numbers in `moved_from`: the item, the middle of
+    ## the box it had before, and how far that box reached from its middle.
+    ## `fresh` when that call placed every item with no box before, and
+    ## `moved_from` is empty.
+    pub moved int = 0
+    pub moved_from List[float] = []
+    pub fresh bool = false
 
 ## The numbers `Places.at` holds for one item.
 pub PLACE_FLOATS := 21
@@ -2396,9 +2736,13 @@ pub fn Scene.placed(self, boxes List[(Vec3, Vec3)], bent List[bool]) Places
 ## every frame, and its numbers for every item that is where it was.
 pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[bool])
     count := self.items.len()
+    out.moved = 0
+    out.moved_from.clear()
+    out.fresh = false
     if out.at.len() != count * PLACE_FLOATS
         or out.from.len() != count * PLACE_KEYS
         or out.meshes != boxes.len()
+        out.fresh = true
         out.at.clear()
         out.at.reserve(count * PLACE_FLOATS)
         for _ in 0..count * PLACE_FLOATS
@@ -2438,6 +2782,16 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
             and out.from[f + 9] == item.roll
             continue
         out.stale[next - 1] = true
+        out.moved += 1
+        if not out.fresh
+            b := k + 9
+            out.moved_from.push((next - 1).to_float())
+            out.moved_from.push(out.at[b])
+            out.moved_from.push(out.at[b + 1])
+            out.moved_from.push(out.at[b + 2])
+            out.moved_from.push((out.at[b + 3] * out.at[b + 3] + out.at[b + 4] * out.at[b + 4] + out.at[b + 5] * out.at[b + 5]).sqrt() + (out.at[b + 6] * out.at[b + 6] + out.at[b + 7] * out.at[b + 7] + out.at[b + 8] * out.at[b + 8]).sqrt() + (out.at[b + 9] * out.at[b + 9] + out.at[b + 10] * out.at[b + 10] + out.at[b + 11] * out.at[b + 11]).sqrt())
+        if next <= out.known.len()
+            out.known[next - 1] = 0
         out.from[f] = if moving then -1.0e30 else item.mesh.to_float()
         out.from[f + 1] = item.at.x
         out.from[f + 2] = item.at.y
@@ -3008,6 +3362,9 @@ pub struct MapPart
     pub side int
     pub inset int
     pub lamp int
+    ## Which of a lamp's six sides this is, as `cube_side` numbers them; -1
+    ## for the sun's.
+    pub face int = -1
 
 ## Every square a GPU draws of the shadow map: the sun's `squares`, then six
 ## for each lamp that casts shadows (std.gfx3d.58). With `flip` the lamps' are
@@ -3039,8 +3396,209 @@ pub fn map_parts(
                 side: side,
                 inset: 0,
                 lamp: slot,
+                face: face,
             ))
     out
+
+## What a renderer remembers to keep a lamp's squares of the shadow map from
+## the frame before (std.gfx3d.58, `Scene.held_lamps`): the numbers of meshes,
+## casting lamps and items the map was drawn with, each casting lamp's place
+## and reach, what `lamp_flag` gave for each item (and a second list of them
+## to fill), and for each lamp why the last call had it drawn again, "" for
+## one that was held.
+pub struct LampKeep
+    pub key List[float] = []
+    pub slots List[float] = []
+    pub flags List[int] = []
+    pub spare List[int] = []
+    pub why List[str] = []
+    ## For each lamp of the last call the sides to draw again, bit `face` for
+    ## side `face`: 0 for a lamp that was held, 63 for all six.
+    pub faces List[int] = []
+
+## The sides of a lamp, as bits, that a ball of radius `r` whose middle is
+## (`dx`, `dy`, `dz`) from the lamp may reach into: side +x holds what has
+## x >= |y| and x >= |z|, and so on. Never fewer than the ball touches.
+pub fn lamp_sides(dx float, dy float, dz float, r float) int
+    if dx * dx + dy * dy + dz * dz <= r * r
+        return 63
+    spare := r * 1.4143
+    ax := dx.abs()
+    ay := dy.abs()
+    az := dz.abs()
+    mut sides := 0
+    if dx - ay >= 0.0 - spare and dx - az >= 0.0 - spare
+        sides += 1
+    if 0.0 - dx - ay >= 0.0 - spare and 0.0 - dx - az >= 0.0 - spare
+        sides += 2
+    if dy - ax >= 0.0 - spare and dy - az >= 0.0 - spare
+        sides += 4
+    if 0.0 - dy - ax >= 0.0 - spare and 0.0 - dy - az >= 0.0 - spare
+        sides += 8
+    if dz - ax >= 0.0 - spare and dz - ay >= 0.0 - spare
+        sides += 16
+    if 0.0 - dz - ax >= 0.0 - spare and 0.0 - dz - ay >= 0.0 - spare
+        sides += 32
+    sides
+
+## After this the next `held_lamps` holds no lamp: for a renderer that replaced
+## a mesh or a texture, lost its map, or drew a frame without asking.
+pub fn LampKeep.forget(mut self)
+    self.slots = []
+
+## `lamps` (`Scene.lamps_in_order`) with the first `casting` of them, the ones
+## that cast shadows, in another order: each that cast in the frame before is
+## where it was then, so that its squares of the map can be kept when the
+## camera's moving changes which lamp is nearest. The order among the casting
+## lamps changes nothing else of the picture.
+pub fn LampKeep.settled(self, lamps List[PointLight], casting int) List[PointLight]
+    count := casting.min(lamps.len())
+    if self.slots.len() != count * 4
+        return lamps
+    # Which lamp each place takes: first those that keep theirs.
+    mut taken := [-1 for _ in 0..count]
+    mut placed := [false for _ in 0..count]
+    for i in 0..count
+        for slot in 0..count
+            if taken[slot] < 0
+                and self.slots[slot * 4] == lamps[i].at.x
+                and self.slots[slot * 4 + 1] == lamps[i].at.y
+                and self.slots[slot * 4 + 2] == lamps[i].at.z
+                and self.slots[slot * 4 + 3] == lamps[i].reach
+                taken[slot] = i
+                placed[i] = true
+                break
+    mut next := 0
+    for slot in 0..count
+        if taken[slot] >= 0
+            continue
+        while placed[next]
+            next += 1
+        taken[slot] = next
+        placed[next] = true
+    mut out := [lamps[taken[slot]] for slot in 0..count]
+    for i in count..lamps.len()
+        out.push(lamps[i])
+    out
+
+## What of item `n` decides the shadow it casts, besides where it stands: -1
+## for one that casts none, else its holes (std.gfx3d.25) and their texture.
+fn Scene.lamp_flag(self, n int) int
+    if not self.items[n].casts or self.items[n].alpha < 1.0
+        return -1
+    if self.items[n].cutoff <= 0.0
+        return 0
+    1 + ((self.items[n].texture else -1) + 1) * 4096 + (self.items[n].cutoff * 4095.0)
+        .to_int()
+        .min(4095)
+        .max(0)
+
+## The ball around item `n`'s box in `placed`, six numbers added to `balls`:
+## the item, the ball's middle, how far it reaches, and `kind`.
+fn ball_of(placed Places, n int, kind float, mut balls List[float])
+    box := placed.box(n)
+    balls.push(n.to_float())
+    balls.push(box.mid.x)
+    balls.push(box.mid.y)
+    balls.push(box.mid.z)
+    balls.push(box.hx.length() + box.hy.length() + box.hz.length())
+    balls.push(kind)
+
+## For each lamp that casts shadows, whether its squares of the shadow map
+## still hold this frame's shadows (std.gfx3d.58), so that a renderer need not
+## draw them again: the map was drawn with as many meshes, items and casting
+## lamps, this lamp was in this place of `lamps` (`lamps_in_order`) with this
+## reach, and no item that casts or did cast was placed anew, or casts
+## otherwise, within the lamp's reach, where it was or where it is. Where the
+## camera is and what it sees play no part. Call it once for every frame drawn,
+## after `Scene.place` filled `placed`, with the items drawn in `drawable`
+## (any order), the renderer's number of `meshes`, and whether it still has the
+## map it `drew`.
+pub fn Scene.held_lamps(
+    self,
+    mut keep LampKeep,
+    placed Places,
+    drawable List[int],
+    lamps List[PointLight],
+    meshes int,
+    drew bool = true,
+) List[bool]
+    casting := self.lamp_shadows().min(lamps.len())
+    count := self.items.len()
+    keep.why = []
+    keep.faces = []
+    if casting == 0
+        keep.slots = []
+        return []
+    key := [meshes.to_float(), casting.to_float(), count.to_float()]
+    mut first := ""
+    if not drew or keep.slots.len() == 0
+        first = "no map of them yet"
+    elif placed.fresh
+        first = "every item placed anew"
+    elif keep.key.len() != 3 or keep.key[0] != key[0]
+        first = "other meshes"
+    elif keep.key[1] != key[1] or keep.slots.len() != casting * 4
+        first = "another number of lamps"
+    elif keep.key[2] != key[2] or keep.flags.len() != count
+        first = "another number of items"
+    keep.key = key
+    if keep.spare.len() != count
+        keep.spare = [-1 for _ in 0..count]
+    else
+        for n in 0..count
+            keep.spare[n] = -1
+    for n in drawable
+        keep.spare[n] = self.lamp_flag(n)
+    # What changed, as balls; the kind is 1 for an item that moved and 0 for
+    # one that casts otherwise.
+    mut balls := List[float]()
+    if first == ""
+        moved := placed.moved_from
+        for i in 0..moved.len() / 5
+            n := moved[i * 5].to_int()
+            if n >= count or (keep.spare[n] < 0 and keep.flags[n] < 0)
+                continue
+            for k in 0..5
+                balls.push(moved[i * 5 + k])
+            balls.push(1.0)
+            if n < placed.len()
+                ball_of(placed, n, 1.0, mut balls)
+        for n in 0..count
+            if keep.spare[n] != keep.flags[n] and n < placed.len()
+                ball_of(placed, n, 0.0, mut balls)
+    now := keep.spare
+    keep.spare = keep.flags
+    keep.flags = now
+    mut held := List[bool]()
+    mut slots := List[float]()
+    for slot in 0..casting
+        lamp := lamps[slot]
+        slots.extend([lamp.at.x, lamp.at.y, lamp.at.z, lamp.reach])
+        mut why := first
+        if why == ""
+            for k in 0..4
+                if keep.slots[slot * 4 + k] != slots[slot * 4 + k]
+                    why = "another lamp here"
+        mut sides := if why == "" then 0 else 63
+        if why == ""
+            for i in 0..balls.len() / 6
+                dx := balls[i * 6 + 1] - lamp.at.x
+                dy := balls[i * 6 + 2] - lamp.at.y
+                dz := balls[i * 6 + 3] - lamp.at.z
+                far := lamp.reach + balls[i * 6 + 4]
+                if dx * dx + dy * dy + dz * dz <= far * far
+                    if why == ""
+                        what := if balls[i * 6 + 5] > 0.5 then "moved" else "casts otherwise"
+                        why = "item {balls[i * 6].to_int()} {what}"
+                    sides = sides | lamp_sides(dx, dy, dz, balls[i * 6 + 4])
+                    if sides == 63
+                        break
+        keep.why.push(why)
+        keep.faces.push(sides)
+        held.push(why == "")
+    keep.slots = slots
+    held
 
 ## Whether the box `around` an item may have a part within `lamp`'s reach.
 fn near_lamp(around Span, lamp PointLight) bool

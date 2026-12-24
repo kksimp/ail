@@ -458,6 +458,8 @@ List fields in place (ADR 1482, mem.layout.7, #2069): a struct keeps a `List[T]`
 
 Heap goal and page return (ADR 1187, `heap_goal.ail`): the next collection comes after `live x slack` bytes (slack 1, floor 4 MiB; both widen to the old 3 and 32 MiB only while collecting takes over 6% of recent run time), and after a sweep free runs above what the next cycle needs go back with `madvise` (macOS, Linux; Windows keeps them). Test `gc_give_back`. Lists of `int` and `float` have never-scanned element blocks (ADR 1334, `mir/scalar_lists.ail`); test `gc_scalar_lists`.
 
+Pointer-free objects (ADR 1734, mem.gc.7, `compiler/mir/lower_leafobj.ail`, `rt/native/alloc_leaf.ail`): a struct or tuple of numbers, bools and chars is allocated in the leaf classes and never read by the collector; a list with no room is marked without being queued. Test `gc_leaf_objects` (both collectors, threads). `AIL_OPT_OFF=leafobj`.
+
 Sweep of unreached pages (ADR 1165): the marker sets a byte per page a pointer reached (`H_PMARK`), and `gc_sweep` frees small pages without one unread. Test `gc_dead_pages`. ail-linux (2026-11-18, against main 832e86a1, with the lane's split and read_line changes): `fields` 2.070 s to 1.119 s (C twin 1.113 s), `readline` 0.354 s to 0.187 s (C twin 0.209 s). Not yet gated.
 
 Text fast paths (ADR 1170): `s.to_float() else` calls `rt.str_float_try` (the number, or a marker NaN compared by bits; `compiler/mir/lower_tofloat.ail`), with no box and no `parse_ok`; `str_split1` takes separators from an exact mark word. Tests `str_to_float_else`, `str_split_marks`. Not yet gated.
