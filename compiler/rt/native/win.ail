@@ -20,6 +20,8 @@ OS_WIN_DIRS := 51200
 WIN_DIR_SLOTS := 8
 WIN_DIR_SIZE := 1536
 WIN_PATH_UNITS := 1020
+## Room for the system or the Windows directory, in units.
+WIN_SYS_UNITS := 300
 
 ## The handle behind descriptor `fd`.
 fn win_h(fd int) int
@@ -597,9 +599,59 @@ fn win_wide_raw(w int, p int) int
     win_put16(w, o, 0)
     o
 
+## The end of the search list at unit `o` once the `got` units a directory call wrote there are followed by `;`;
+## `o` when the call failed or had no room.
+fn win_dir_end(dirs int, o int, got int) int
+    if got <= 0 or got >= WIN_SYS_UNITS
+        return o
+    win_put16(dirs, o + got, 59)
+    o + got + 1
+
+## Is the entry of `PATH` in the units `from..to` of `w` a full path (`C:\x`, `C:/x`, `\\server\x`)?
+## Any other one means a directory that depends on the current one.
+fn win_full_dir(w int, from int, to int) bool
+    if to - from < 3
+        return false
+    a := win_unit(w, from)
+    b := win_unit(w, from + 1)
+    c := win_unit(w, from + 2)
+    if (a == 92 or a == 47) and (b == 92 or b == 47)
+        return true
+    b == 58 and (c == 92 or c == 47)
+
+## The directories a bare program name is looked for in, as `SearchPathW` takes them: the system directory,
+## the Windows directory, then those of `PATH` in order that are full paths (std.proc.1). The first two come
+## from Windows, not from the environment, so a `tar.exe` some tool puts on `PATH` does not stand in for the
+## system's. The list is never 0: `SearchPathW` would then look in the current directory too.
+fn win_search_dirs() int
+    path := os_env_get("PATH")
+    mut pc := 0
+    if os_ok()
+        pc = proc_cstr(path)
+    room := if pc != 0 then os_c_len(pc) else 0
+    dirs := alloc(2 * (2 * WIN_SYS_UNITS + room + 4), KIND_BYTES)
+    mut o := win_dir_end(dirs, 0, import_call("GetSystemDirectoryW", dirs, WIN_SYS_UNITS))
+    o = win_dir_end(dirs, o, import_call("GetWindowsDirectoryW", dirs + 2 * o, WIN_SYS_UNITS))
+    if pc != 0
+        w := alloc(2 * (room + 4), KIND_BYTES)
+        n := win_wide_raw(w, pc)
+        mut from := 0
+        for i in 0..n + 1
+            if i < n and win_unit(w, i) != 59
+                continue
+            if win_full_dir(w, from, i)
+                for k in from..i
+                    win_put16(dirs, o, win_unit(w, k))
+                    o += 1
+                win_put16(dirs, o, 59)
+                o += 1
+            from = i + 1
+    win_put16(dirs, o, 0)
+    dirs
+
 ## `name` as the C string of the file `run(name, ...)` would start, or 0:
 ## itself (or with `.exe`) when it names a path, else the first match in the
-## directories of `PATH` that `SearchPathW` finds, trying `.exe` (std.proc.1).
+## directories of `win_search_dirs`, trying `.exe` (std.proc.1).
 fn win_find(name str) int
     np := str_addr(name)
     n := load64(np)
@@ -649,16 +701,9 @@ fn win_find(name str) int
         return 0
     ext := win_tmp() + 64
     b := os_scratch(OS_WIN_B)
-    # The directories of `PATH` and no others (std.proc.1, std.proc.3): with no list of its own `SearchPathW`
-    # looks in the current directory before `PATH`, so a `git.exe` planted in a directory the program works
-    # in would be started. Only a program with no `PATH` at all is left with the system's own order.
-    mut dirs := 0
-    path := os_env_get("PATH")
-    if os_ok()
-        pc := proc_cstr(path)
-        if pc != 0
-            dirs = alloc(2 * (os_c_len(pc) + 4), KIND_BYTES)
-            win_wide_raw(dirs, pc)
+    # With no list of its own `SearchPathW` looks in the current directory before `PATH`, so a `git.exe`
+    # planted in a directory the program works in would be started (std.proc.1, std.proc.3).
+    dirs := win_search_dirs()
     for k in 0..3
         # `.exe`, then the scripts `cmd.exe` starts for the caller (`PATHEXT`).
         win_put16(ext, 0, 46)
