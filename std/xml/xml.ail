@@ -871,11 +871,16 @@ fn XParser.mul_expr(mut self) XExpr ! XPathError
     left
 
 fn XParser.unary(mut self) XExpr ! XPathError
-    if self.cur_op() == "-"
+    mut n := 0
+    while self.cur_op() == "-"
         self.pos += 1
-        inner := self.unary()?
-        return XExpr.ENeg(a: [inner])
-    self.union_expr()?
+        n += 1
+    e := self.union_expr()?
+    if n == 0
+        return e
+    # One negation or two say the same as `n` of them, and keep the tree shallow.
+    once := XExpr.ENeg(a: [e])
+    if n % 2 == 1 then once else XExpr.ENeg(a: [once])
 
 fn XParser.union_expr(mut self) XExpr ! XPathError
     mut left := self.path_expr()?
@@ -1403,7 +1408,7 @@ fn xp_eval(e XExpr, cx XCtx, node int, pos int, size int) XV ! XPathError
         XExpr.ENum(n) => XV.VNum(n: n)
         XExpr.ELit(s) => XV.VStr(s: s)
         XExpr.ENeg(a) => XV.VNum(n: -xp_num(cx, xp_eval(a[0], cx, node, pos, size)?))
-        XExpr.EOp(op, a) => xp_op(op, a, cx, node, pos, size)?
+        XExpr.EOp(_, _) => xp_chain(e, cx, node, pos, size)?
         XExpr.ECall(fname, a) => xp_call(fname, a, cx, node, pos, size)?
         XExpr.EPath(rooted, steps) => XV.VSet(
             ids: xp_walk(cx, if rooted then [0] else [node], steps)?,
@@ -1450,17 +1455,35 @@ fn xp_fmod(x float, y float) float
         t = t / 2.0
     if x < 0.0 then -a else a
 
-fn xp_op(op str, a List[XExpr], cx XCtx, node int, pos int, size int) XV ! XPathError
-    l := xp_eval(a[0], cx, node, pos, size)?
+## `a op b op c ...` leans to the left and is as deep as it is long, so its left side is walked
+## in a loop: a long one must not use the stack up (std.xml.22).
+fn xp_chain(e XExpr, cx XCtx, node int, pos int, size int) XV ! XPathError
+    mut chain := List[XExpr]()
+    mut cur := e
+    mut more := true
+    while more
+        match cur
+            XExpr.EOp(_, a) =>
+                chain.push(cur)
+                cur = a[0]
+            _ => more = false
+    mut l := xp_eval(cur, cx, node, pos, size)?
+    for i in 0..chain.len()
+        match chain[chain.len() - 1 - i]
+            XExpr.EOp(op, a) => l = xp_op(op, l, a[1], cx, node, pos, size)?
+            _ => more = false
+    l
+
+fn xp_op(op str, l XV, rhs XExpr, cx XCtx, node int, pos int, size int) XV ! XPathError
     if op == "or"
         if xp_bool(l)
             return XV.VBool(b: true)
-        return XV.VBool(b: xp_bool(xp_eval(a[1], cx, node, pos, size)?))
+        return XV.VBool(b: xp_bool(xp_eval(rhs, cx, node, pos, size)?))
     if op == "and"
         if not xp_bool(l)
             return XV.VBool(b: false)
-        return XV.VBool(b: xp_bool(xp_eval(a[1], cx, node, pos, size)?))
-    r := xp_eval(a[1], cx, node, pos, size)?
+        return XV.VBool(b: xp_bool(xp_eval(rhs, cx, node, pos, size)?))
+    r := xp_eval(rhs, cx, node, pos, size)?
     if op == "|"
         return XV.VSet(ids: xp_norm(xp_as_set(l)?.concat(xp_as_set(r)?)))
     if op == "=" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">="

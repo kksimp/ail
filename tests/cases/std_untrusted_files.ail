@@ -109,6 +109,8 @@ fn main() !
     mut s := kv.open(real)?
     s.set("k", b"secret")?
     fs.set_mode(real, 384)?
+    # Windows keeps only the read-only bit, so the mode to keep is the one read back.
+    held := fs.mode(real)?
     fs.symlink("real.kv", link)?
     # a link planted where the new log is written is not written through
     other := "{base}/other"
@@ -116,7 +118,7 @@ fn main() !
     fs.symlink(other, "{real}.compact")?
     mut through := kv.open(link)?
     through.compact()?
-    print(fs.mode(real)?)
+    print(fs.mode(real)? == held)
     print(fs.read_link(link)?)
     print(fs.read_text(other)?)
     print((kv.open(real)?.get("k") else b"").text())

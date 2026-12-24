@@ -246,7 +246,10 @@ goes through a link to a directory, as a literal one does; `**` does not. A
 pattern that ends in `/` matches directories only (links to one included),
 returned without the `/`. A pattern starting with `/`
 is absolute; otherwise paths are relative to the working directory and are
-returned without a leading `./`. Directories that can't be read are
+returned without a leading `./`. The directories a pattern names before its
+first `*`, `?` or `[` stand in each result as the pattern writes them, so on
+Windows their `\` stays `\`; the names found below are joined with `/`.
+Directories that can't be read are
 skipped, so `glob` never fails. *(ADR 0281, ADR 1362)*
 
 **std.fs.10** — `metadata(path str) Metadata ! IoError` returns
@@ -4657,7 +4660,10 @@ file alone. *(ADR 1098)*
 **std.kv.7** — `compact(mut self) ! fs.IoError | KvError` rewrites the log
 with one record per key. It writes `PATH.compact` and renames it over the
 file (`std.fs.11`), so a stop leaves the old log or the new one whole. The new
-file has the store's permission bits (`std.fs.28`), what was at `PATH.compact`
+file has the store's permission bits (`std.fs.28`); on Windows, where a file
+has no such bits beyond read-only, who may read it is what the access list of
+its folder gives a new file, and an access list set on the old file itself is
+not carried over. What was at `PATH.compact`
 is removed first, and a store opened through a symbolic link rewrites the file
 the link names (`PATH` above is that file). `set` and
 `remove` compact by themselves when the log holds more than 1 MiB of replaced
