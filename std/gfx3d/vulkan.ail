@@ -1945,11 +1945,11 @@ fn Vulkan.buffers_of(self, mesh gfx3d.Mesh) Loaded ! VulkanError
 ## Writes where a mesh's streams start in its buffer to `offsets`, the record
 ## vkCmdBindVertexBuffers reads: positions, normals, uvs, the instances (their
 ## own buffer, from 0), colors, and the joints with their weights.
-fn stream_starts(offsets int, starts List[int])
-    i64_at(offsets, 8, starts[0])
-    i64_at(offsets, 16, starts[1])
-    i64_at(offsets, 32, starts[2])
-    i64_at(offsets, 40, starts[3])
+fn Vulkan.stream_starts(self, offsets int, mesh int)
+    i64_at(offsets, 8, self.loaded[mesh].starts[0])
+    i64_at(offsets, 16, self.loaded[mesh].starts[1])
+    i64_at(offsets, 32, self.loaded[mesh].starts[2])
+    i64_at(offsets, 40, self.loaded[mesh].starts[3])
 
 ## Uploads the meshes not yet on the GPU. A mesh's handle is its place in the list.
 fn Vulkan.load(mut self, meshes List[gfx3d.Mesh]) ! VulkanError
@@ -2720,20 +2720,24 @@ fn Vulkan.record_map(
             vkCmdPushConstants(cb, self.layout, 0x11, 0, 128, push)
             for run in (if part.lamp < 0 then plan.map else plan.lamps[part.lamp])
                 item := scene.items[run.item]
-                mesh := self.loaded[item.mesh]
                 wanted_streams := if run.bends then 6 else 5
                 if item.mesh != on_mesh or wanted_streams != streams
                     on_mesh = item.mesh
                     streams = wanted_streams
-                    i64_at(buffers, 0, mesh.positions)
-                    i64_at(buffers, 8, mesh.normals)
-                    i64_at(buffers, 16, mesh.uvs)
+                    i64_at(buffers, 0, self.loaded[item.mesh].positions)
+                    i64_at(buffers, 8, self.loaded[item.mesh].normals)
+                    i64_at(buffers, 16, self.loaded[item.mesh].uvs)
                     i64_at(buffers, 24, instances)
-                    i64_at(buffers, 32, mesh.colors)
-                    i64_at(buffers, 40, mesh.skin)
-                    stream_starts(offsets, mesh.starts)
+                    i64_at(buffers, 32, self.loaded[item.mesh].colors)
+                    i64_at(buffers, 40, self.loaded[item.mesh].skin)
+                    self.stream_starts(offsets, item.mesh)
                     vkCmdBindVertexBuffers(cb, 0, streams, buffers, offsets)
-                    vkCmdBindIndexBuffer(cb, mesh.indices, mesh.starts[4], 1)
+                    vkCmdBindIndexBuffer(
+                        cb,
+                        self.loaded[item.mesh].indices,
+                        self.loaded[item.mesh].starts[4],
+                        1,
+                    )
                 holes := item.cutoff > 0.0
                 mut chosen := if holes then made.map_cut_pipeline else made.map_pipeline
                 if run.bends
@@ -2748,7 +2752,7 @@ fn Vulkan.record_map(
                             wanted = t + 1
                     i64_at(picture, 0, self.textures[wanted])
                     vkCmdBindDescriptorSets(cb, 0, self.layout, 0, 1, picture, 0, 0)
-                vkCmdDrawIndexed(cb, mesh.count, run.count, 0, 0, run.first)
+                vkCmdDrawIndexed(cb, self.loaded[item.mesh].count, run.count, 0, 0, run.first)
         vkCmdEndRenderPass(cb)
         vkCmdCopyImageToBuffer(cb, made.image, 6, made.texels, 1, region)
         # Stages: transfer 0x1000, fragment shader 0x80.
@@ -2874,9 +2878,10 @@ fn Vulkan.record(
         # Whether the cut-outs' depth goes first, and whether it has.
         deep := self.cut_ahead(scene, plan, lamps)
         mut deepened := false
+        # The sky's item is not in the scene: made once, not for every run.
+        sky_item := self.sky else gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0)
         for k, run in plan.main.enumerate()
-            item := if run.item < 0 then (self.sky else gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0)) else scene.items[run.item]
-            mesh := self.loaded[item.mesh]
+            item := if run.item < 0 then sky_item else scene.items[run.item]
             if deep and not deepened and cut_plain(item, run)
                 # The depth of every cut-out from here on, with a shader that
                 # only reads the picture's alpha: their colors are then worked
@@ -2889,15 +2894,19 @@ fn Vulkan.record(
                     other := scene.items[ahead.item]
                     if not cut_plain(other, ahead)
                         continue
-                    shape := self.loaded[other.mesh]
-                    i64_at(buffers, 0, shape.positions)
-                    i64_at(buffers, 8, shape.normals)
-                    i64_at(buffers, 16, shape.uvs)
+                    i64_at(buffers, 0, self.loaded[other.mesh].positions)
+                    i64_at(buffers, 8, self.loaded[other.mesh].normals)
+                    i64_at(buffers, 16, self.loaded[other.mesh].uvs)
                     i64_at(buffers, 24, instances)
-                    i64_at(buffers, 32, shape.colors)
-                    stream_starts(offsets, shape.starts)
+                    i64_at(buffers, 32, self.loaded[other.mesh].colors)
+                    self.stream_starts(offsets, other.mesh)
                     vkCmdBindVertexBuffers(cb, 0, 5, buffers, offsets)
-                    vkCmdBindIndexBuffer(cb, shape.indices, shape.starts[4], 1)
+                    vkCmdBindIndexBuffer(
+                        cb,
+                        self.loaded[other.mesh].indices,
+                        self.loaded[other.mesh].starts[4],
+                        1,
+                    )
                     mut wanted := 0
                     if t := other.texture
                         if t >= 0 and t + 1 < self.textures.len()
@@ -2906,7 +2915,14 @@ fn Vulkan.record(
                         bound[0] = wanted
                         i64_at(picture, 0, self.textures[wanted])
                         vkCmdBindDescriptorSets(cb, 0, layout, 0, 1, picture, 0, 0)
-                    vkCmdDrawIndexed(cb, shape.count, ahead.count, 0, 0, ahead.first)
+                    vkCmdDrawIndexed(
+                        cb,
+                        self.loaded[other.mesh].count,
+                        ahead.count,
+                        0,
+                        0,
+                        ahead.first,
+                    )
                     draws += 1
                 current = 0
                 on_mesh = -1
@@ -2943,16 +2959,21 @@ fn Vulkan.record(
             if item.mesh != on_mesh or wanted_streams != streams
                 on_mesh = item.mesh
                 streams = wanted_streams
-                i64_at(buffers, 0, mesh.positions)
-                i64_at(buffers, 8, mesh.normals)
-                i64_at(buffers, 16, mesh.uvs)
+                i64_at(buffers, 0, self.loaded[item.mesh].positions)
+                i64_at(buffers, 8, self.loaded[item.mesh].normals)
+                i64_at(buffers, 16, self.loaded[item.mesh].uvs)
                 i64_at(buffers, 24, instances)
-                i64_at(buffers, 32, mesh.colors)
-                i64_at(buffers, 40, mesh.skin)
-                stream_starts(offsets, mesh.starts)
+                i64_at(buffers, 32, self.loaded[item.mesh].colors)
+                i64_at(buffers, 40, self.loaded[item.mesh].skin)
+                self.stream_starts(offsets, item.mesh)
                 vkCmdBindVertexBuffers(cb, 0, streams, buffers, offsets)
                 # VK_INDEX_TYPE_UINT32 is 1.
-                vkCmdBindIndexBuffer(cb, mesh.indices, mesh.starts[4], 1)
+                vkCmdBindIndexBuffer(
+                    cb,
+                    self.loaded[item.mesh].indices,
+                    self.loaded[item.mesh].starts[4],
+                    1,
+                )
             # With shadows and no point lights, only the items that shine or
             # have maps pay for the lamp pipelines.
             # An emissive map alone needs none of them either, for a solid
@@ -3026,9 +3047,9 @@ fn Vulkan.record(
                     bound[slot] = wanted
                     i64_at(picture, 0, self.textures[wanted])
                     vkCmdBindDescriptorSets(cb, 0, layout, at, 1, picture, 0, 0)
-            vkCmdDrawIndexed(cb, mesh.count, run.count, 0, 0, run.first)
+            vkCmdDrawIndexed(cb, self.loaded[item.mesh].count, run.count, 0, 0, run.first)
             draws += 1
-            indices += mesh.count * run.count
+            indices += self.loaded[item.mesh].count * run.count
         if made := creases
             if owed
                 self.record_creases(
