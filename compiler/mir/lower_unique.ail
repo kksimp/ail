@@ -203,13 +203,19 @@ fn Lower.uniq_discard(mut self, e ast.Expr, v Val?)
 
 ## `key` is assigned a new value of type `ty`: the value it held is released
 ## first, and it owns the new one (own.uniq.7).
-fn Lower.uniq_replace(mut self, key str)
-    if fk := uniq.flags.get("{fname}|{key}")
-        unwind_disarm(key)
-        self.uniq_release(key)
-        # The same flag, not a new one: the release at the block's end is also
-        # reached by the ways that went past this assignment.
-        write_var(fk, cur, konst(1, Ty.Bool))
+fn Lower.uniq_replace(mut self, key str, ty Ty)
+    if not self.is_uniq(ty)
+        return
+    if facts.mut_ptr.contains("{fname}|{key}") or facts.elem_ref.contains("{fname}|{key}")
+        # A `mut` parameter, or the variable of a `for mut`: the caller or the list holds the value.
+        drop_call(read_var(key, cur), ty)
+        return
+    fk := uniq.flags.get("{fname}|{key}") else return
+    unwind_disarm(key)
+    self.uniq_release(key)
+    # The same flag, not a new one: the release at the block's end is also
+    # reached by the ways that went past this assignment.
+    write_var(fk, cur, konst(1, Ty.Bool))
 
 # ---- release ----
 
