@@ -1319,6 +1319,9 @@ pub struct Metal
     wipe_pso int = 0
     wipe_depth int = 0
     keeps_lamps bool = true
+    ## Whether a frame may draw with the pipelines of its own set of effects
+    ## (`LitSet`); `AIL_3D_SETS=0` keeps the pipelines of every effect.
+    sets bool = true
     ## A mesh's first three buffers go to the encoder in one call
     ## (`AIL_3D_BIND_RANGE=0`: one call each).
     ranged bool = true
@@ -1795,6 +1798,7 @@ pub fn open() Metal ! MetalError
         lamp_keep: gfx3d.LampKeep(),
         clocks: (env.get("AIL_3D_CLOCKS") else "") != "",
         keeps_lamps: (env.get("AIL_3D_LAMP_KEEP") else "") != "0",
+        sets: (env.get("AIL_3D_SETS") else "") != "0",
         ranged: (env.get("AIL_3D_BIND_RANGE") else "") != "0",
         tiles: tile_memory(device),
         enlarges: metalfx(device),
@@ -2763,7 +2767,7 @@ fn Metal.build_lit(mut self, at int, most int) bool ! MetalError
 fn Metal.choose_lit(mut self, scene gfx3d.Scene) ! MetalError
     self.lit_now = -1
     mask := scene.lit_extras() & FX_TOLD
-    if mask == FX_TOLD
+    if mask == FX_TOLD or not self.sets
         return
     at := self.lit_set(mask)
     if self.build_lit(at, 1)?
