@@ -221,10 +221,24 @@ annotations. *(ADR 0062)*
 of type `T`. Copies of a `ref` value refer to the same cell, and a mutation
 through any copy is observable through all of them. *(ADR 0063)*
 
-**own.ref.2** — A `ref` value MUST NOT be accessible from more than one task,
-unless it is wrapped in a synchronised type defined by the concurrency
-chapter. A value of type `any Trait` holds a `ref` when any type the program
-implements `Trait` for holds one. *(ADR 0063, ADR 0025)*
+**own.ref.2** — A `ref` value MUST NOT be accessible from more than one task.
+So a value that can hold a `ref` is not an argument of a spawned call, and
+`Channel[T]` and `Mutex[T]` are not formed with a `T` that can hold one: a
+channel would give the cell to its receiver while the sender keeps it, and a
+mutex hands out copies of the `ref` that reach the cell with no lock. State
+shared between tasks is the value itself in a `Mutex` (`conc.share.2`). A
+value can hold a `ref` when its type is `ref T`, or a list, set, map,
+optional, result, tuple, struct or enum with such a part at any depth, or has
+such a type argument. A value of type `any Trait` can hold one when any type
+the program implements `Trait` for can. A function value can hold one when any
+function literal or local function of its type, anywhere in the program,
+copies a local that can (`type.fn.5`): a function's type does not show its
+copies, so the checker goes by the whole program, and reports the function
+that made the copy. A generator counts as a function of type `fn() T?` that
+copies its parameters and `self`, which its `Seq[T]` holds (`expr.iter.2`). A local whose type is a type parameter can hold one when
+any type the program uses for that parameter can; inside a generic function,
+an argument of a spawned call whose type is a type parameter is refused.
+*(ADR 0063, ADR 0025, ADR 1771)*
 
 ```ail fragment
 struct Node

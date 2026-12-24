@@ -49,6 +49,8 @@ fn Checker.conc_constructor(
             return Ty.Unknown
         if n == "Atomic" and not self.atomic_inner(t, expr_pos(v))
             return Ty.Unknown
+        if n == "Mutex" and self.crossing(t, expr_pos(v), REF_MUTEX)
+            return Ty.Unknown
         return Ty.Conc(n, t)
     else
         args_only(args)
@@ -378,14 +380,22 @@ fn Checker.not_mutex(mut self, mutex ast.Expr, t Ty)
         _ => target = targets.get(key) else -1
     if target >= 0 and target < sigs.len()
         for k in 0..args.len()
-            if k < sigs[target].params.len() and holds_ref(sigs[target].params[k].ty, 0)
-                plain := "send the value through a `Channel`, or hold the shared state in a `Mutex`"
-                err_help(
-                    "own.ref.2",
-                    expr_pos(args[k].value),
-                    "a `ref` can't be passed to a spawned task: only one task may reach it",
-                    any_ref_help(sigs[target].params[k].ty, 0) else plain,
-                )
+            if k < sigs[target].params.len()
+                # A generic parameter's type is the argument's.
+                mut pt := sigs[target].params[k].ty
+                if has_param(pt)
+                    pt = self.quiet_type(args[k].value)
+                if has_param(pt)
+                    # Inside a generic function the argument's own type is a parameter: what it stands for
+                    # is known only where the function is called, and it may be a type that holds a `ref`.
+                    err_help(
+                        "own.ref.2",
+                        expr_pos(args[k].value),
+                        "the type of this argument is a type parameter, which may stand for a type that holds a `ref`: only one task may reach a `ref`",
+                        "spawn the call where the type is known, outside the generic function, or give the task a value of a written type",
+                    )
+                else
+                    self.crossing(pt, expr_pos(args[k].value), REF_SPAWN)
     Ty.Conc("Task", if t == Ty.Never then Ty.Unit else t)
 
 fn Checker.not_spawnable(mut self, at ast.Pos) Ty
@@ -497,3 +507,6 @@ fn Checker.group_in_enum(mut self, t Ty, at ast.Pos)
             )
             true
         _ => false
+
+REF_MUTEX := "a `Mutex` can't hold a `ref`: other tasks would reach the cell with no lock, through the copy it hands out"
+REF_CHANNEL := "a `Channel` can't carry a `ref`: the sender and the receiver would both reach the cell"

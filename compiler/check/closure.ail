@@ -22,9 +22,30 @@ pub struct LitState
     ## (`args_after_error`): a parameter with no known type is then unknown
     ## because of that error, so it gets no error of its own (type.fn.4).
     pub after_error int
+    ## The literals and local functions that copy a local holding a `ref`, and
+    ## the values with a function type given to another task (own.ref.2, refreach.ail).
+    pub ref_fns List[RefFn]
+    pub crossings List[FnCrossing]
+    pub lits List[LitNote]
+    ## The types each type parameter is used with, by parameter.
+    pub binds Map[int, List[Ty]]
+    ## The same per generic call or literal: the types its parameters stand for together.
+    pub sets List[List[Bind]]
+    pub set_keys Set[str]
 
 pub fn new_lit_state() LitState
-    LitState(floor: -1, slots: {}, in_local_fn: false, after_error: 0)
+    LitState(
+        floor: -1,
+        slots: {},
+        in_local_fn: false,
+        after_error: 0,
+        ref_fns: [],
+        crossings: [],
+        lits: [],
+        binds: {},
+        sets: [],
+        set_keys: Set[str](),
+    )
 
 ## The arguments of a call that already failed, typed only for their own
 ## errors. A function literal among them gets no context, so the type of an
@@ -180,6 +201,12 @@ fn Checker.closure_expr(
         ret = ret_want
     else
         ret = self.inferred_ret(got, errs_of(Errs.Inferred(slot)))
+    mut copied := Set[str]()
+    ast.expr_names(body, mut copied)
+    self.note_ref_fn(Ty.FnTy(ptys, ret), at, [
+        n
+        for n in copied.sorted() if [q for q in params if q.name == n].len() == 0
+    ])
     Ty.FnTy(ptys, ret)
 
 fn absent_parts() FnParts?
@@ -304,6 +331,7 @@ fn Checker.local_fn(mut self, d ast.FnDecl)
         names.remove(p.name)
     names.remove(d.name)
     self.unique_captures(names, d.pos)
+    self.note_ref_fn(Ty.FnTy(ptys, ret), d.pos, names.sorted())
     # Once the body is checked, an inferred error set is the one it found.
     if slot >= 0
         i := self.local_index(d.name)
