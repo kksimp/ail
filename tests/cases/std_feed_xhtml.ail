@@ -1,0 +1,36 @@
+## std.feed.6 and std.xml.10: an Atom text of type `xhtml` keeps its markup, a link
+## relation may be a full address, and a carriage return survives writing.
+use std.feed
+use std.xml
+
+fn main() !
+    src := """
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <title type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml">A <b>bold</b> title</div></title>
+          <id>x</id>
+          <entry>
+            <id>1</id>
+            <title>Plain &lt;b&gt;</title>
+            <link rel="http://www.iana.org/assignments/relation/alternate" href="http://e.org/1"/>
+            <summary type="xhtml"><h:div xmlns:h="http://www.w3.org/1999/xhtml"><h:i>a</h:i> &lt; b<h:p/></h:div></summary>
+            <content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p>One &amp; <a href="x?a=1&amp;b=2">two</a></p><p>three<br/>four</p></div></content>
+          </entry>
+        </feed>
+        """
+    f := feed.parse(src)?
+    print(f.title)
+    it := f.items[0]
+    print(it.title)
+    print(it.link)
+    print(it.summary)
+    print(it.content)
+    mut g := feed.new_feed("t")
+    mut post := feed.new_item("one\r\ntwo\rthree", "http://e.org/2")
+    post.tags.push("a\rb")
+    g.items.push(post)
+    for text in [feed.write_rss(g), feed.write_atom(g)]
+        back := feed.parse(text)?
+        print(back.items[0].title == post.title and back.items[0].tags == post.tags)
+    tree := xml.parse("<a b='1&#13;2'>x&#13;y&#13;&#10;z</a>")?
+    print(xml.write(tree, 0))
+    print(xml.parse(xml.write(tree, 0))? == tree)
