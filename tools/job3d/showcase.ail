@@ -498,12 +498,18 @@ struct Line
     scene gfx3d.Scene
     least float = 1.0e9
     parts(float, float, float, float) = (0.0, 0.0, 0.0, 0.0)
+    ## A second view that every other frame is drawn from, for what costs
+    ## only while the camera moves.
+    other gfx3d.Camera? = none
 
 ## Draws the line's scene four times into `block`, with no copy back into a
 ## list between frames, so that the GPU has as little rest as this program can
 ## give it, and keeps the least.
 fn Line.draw(mut self, mut r render.Renderer, w int, h int, block *u8) ! render.RenderError
-    for _ in 0..4
+    first := self.scene.camera
+    for turn in 0..4
+        if view := self.other
+            self.scene.camera = if turn % 2 == 0 then view else first
         unsafe
             r.render_to(self.scene, w, h, block)?
         if t := r.timings()
@@ -511,6 +517,7 @@ fn Line.draw(mut self, mut r render.Renderer, w int, h int, block *u8) ! render.
             if ms < self.least
                 self.least = ms
                 self.parts = (t.shadows_ms else 0.0, t.opaque_ms else 0.0, t.see_through_ms else 0.0, t.cpu_ms)
+    self.scene.camera = first
 
 fn Line.say(self)
     shadows, solid, clear, program := self.parts
@@ -620,7 +627,13 @@ fn main() !
     lines.push(Line(name: "depth of field", scene: one))
     one = off
     one.motion = gfx3d.Motion()
-    lines.push(Line(name: "motion blur (a pass only while the camera moves)", scene: one))
+    lines.push(Line(name: "motion blur, the view standing still", scene: one))
+    # The same with a turn of about a degree and a half between frames.
+    lines.push(Line(
+        name: "motion blur, the view turning",
+        scene: one,
+        other: gfx3d.camera(gfx3d.v3(-1.2, 1.9, 9.5), gfx3d.v3(0.85, 1.5, 0.0), 50.0, aspect),
+    ))
     one = off
     one.grade = gfx3d.Grade(adapt: gfx3d.Adapt())
     lines.push(Line(name: "tone mapping with eye adapting", scene: one))
