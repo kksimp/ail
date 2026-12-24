@@ -38,8 +38,8 @@ or -1 when no usable answer came: a network error, a timeout, a malformed
 reply or a reply to another query. `rcode_name(c)` names a code.
 
 **dns.3** — `Record { name str, kind int, class int = 1, ttl int = 0, data
-bytes }` is one resource record; `data` is its wire data, with any name in
-NS or CNAME data written out uncompressed. `r.text()` joins the strings of a
+bytes }` is one resource record; `data` is its wire data, with the names in
+NS, CNAME, SOA, PTR, MX, SRV and DNAME data written out uncompressed. `r.text()` joins the strings of a
 TXT record; `r.ip()` is an A record's address as text, else "".
 `txt_data(s)` is the wire data of a TXT record holding `s`, cut into strings
 of at most 255 bytes.
