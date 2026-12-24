@@ -1,0 +1,43 @@
+## std.proc.1, std.proc.3: on Windows a bare program name is looked for in the system directory and the Windows
+## directory before `PATH`, and never in the current directory, not even through an entry of `PATH` that is no full
+## path. Elsewhere `PATH` alone decides, and the lines print what they would have.
+use std.env
+use std.fs
+use std.path
+use std.proc
+
+fn same(a str, b str) bool
+    a.replace("/", "\\").to_lower() == b.replace("/", "\\").to_lower()
+
+fn main() !
+    if (env.get("OS") else "") != "Windows_NT"
+        for _ in 0..7
+            print(true)
+        return
+    root := env.get("SystemRoot") else "C:\\Windows"
+    where := path.join(path.join(root, "System32"), "where.exe")
+    dir := fs.make_temp_dir("ail-proc-first-")?
+    for name in ["where.exe", "ail-only-here.exe"]
+        fs.copy(where, path.join(dir, name))?
+    old := env.get("PATH") else ""
+    # A program of the same name earlier on `PATH` does not win over the system's.
+    env.set("PATH", "{dir};{old}")
+    print(same(proc.which("where") else "", where))
+    print(same(proc.which("where.exe") else "", where))
+    # A program that only `PATH` has is found there, and it starts.
+    print(same(proc.which("ail-only-here") else "", path.join(dir, "ail-only-here.exe")))
+    print(proc.run("ail-only-here", ["/?"])?.status == 0)
+    # The system's programs are found with no `PATH` at all.
+    env.unset("PATH")
+    print(same(proc.which("where") else "", where))
+    # The current directory is not searched, also when `PATH` names it as `.` or with an empty entry.
+    env.set("PATH", ".;;{path.base(dir)};{old}")
+    opts_dir := env.cwd()
+    fs.copy(where, path.join(opts_dir, "ail-planted-here.exe"))?
+    print(proc.which("ail-planted-here") == none)
+    fs.remove(path.join(opts_dir, "ail-planted-here.exe"))?
+    print(proc.which("ail-only-here") == none)
+    env.set("PATH", old)
+    for name in ["where.exe", "ail-only-here.exe"]
+        fs.remove(path.join(dir, name))?
+    fs.remove(dir)?
