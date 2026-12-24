@@ -2258,7 +2258,8 @@ program traps). `get(url)` and `post(url, body, content_type)` are
 **std.net.7** — Redirects (`std.net.2`) are followed only for `GET` and
 `HEAD`, at most `max_redirects` times; with `max_redirects` 0 the redirect
 response itself is returned, and one more redirect than allowed fails with
-kind `protocol`. When a redirect leaves the scheme, host or port it started
+kind `protocol`. A relative `Location` is resolved against the URL that
+gave it, by RFC 3986 section 5.2. When a redirect leaves the scheme, host or port it started
 at, the headers `Authorization` and `Cookie` are dropped from the requests
 that follow. Response bodies are read whole and returned as `str`: streaming
 bodies are deferred until `bytes` (lane 123) and incremental reads can be
