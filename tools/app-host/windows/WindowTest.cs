@@ -261,7 +261,6 @@ static class WindowTest
         Check("no menus, no shortcut", !took && s == "", s);
     }
 
-    [STAThread]
     /// Web fonts (std.app.3): each id draws in the family of its own file, whatever the order of the names.
     static void WebFonts()
     {
@@ -289,6 +288,7 @@ static class WindowTest
         Check("each web font draws in its own family, in any order of names", right, saw.ToString());
     }
 
+    [STAThread]
     static int Main(string[] args)
     {
         // The host's events come here, not to standard output.
