@@ -16,6 +16,13 @@ use std.time
 extern c fn memmove(dst int, src int, n int) int
 extern c fn memset(dst int, c int, n int) int
 
+## The C library's blocks, for the records (`rec`): a `std.mem` block is a mapping of its own.
+extern c fn calloc(n int, size int) int
+extern c fn free(at int)
+
+## Returns `dst`: with nothing to copy it turns a pointer into its number (`address`).
+extern c fn memcpy(dst *u8, src *u8, n int) int
+
 ## The address of the first byte of `b`, to copy from in one call.
 extern c "ail:rt" fn gpu_vec_addr(b bytes) int
 
@@ -669,13 +676,10 @@ pub struct Vulkan
 
 # ---- Records: zeroed memory for the structures the loader reads ----
 
+## The number of the pointer `p`, with no block taken: a copy of nothing returns where it would have written.
 fn address(p *u8) int
     unsafe
-        cell := mem.alloc(1, mem.null())
-        cell.write(p)
-        a := mem.cast(cell, 0).read()
-        mem.free(cell)
-        a
+        memcpy(p, p, 0)
 
 ## The pointer at address `a`, without a `mem.alloc`: a freed block's addresses stay reserved (unsafe.ptr.6), so a word
 ## allocated and freed for each field of each record costs microseconds.
@@ -684,15 +688,24 @@ fn ptr_at(a int) *u8
         mem.null().offset(a)
 
 ## The address of `n` zeroed bytes. Records live as long as the program except
-## those `release` is given.
+## those `release` is given. A frame takes and gives back about 40 of them, so
+## they are the C library's blocks (#3316): a `std.mem` block costs a mapping
+## made and one removed, and on Windows it was never given back.
 fn rec(n int) int
     unsafe
-        words := mem.alloc((n + 7) / 8, 0)
-        address(mem.cast(words, 0.to_u8()))
+        calloc(1, (n + 7) / 8 * 8)
 
 fn release(a int)
     unsafe
-        mem.free(ptr_at(a))
+        free(a)
+
+## A record holding the bytes of `name` and a zero after them.
+fn c_text(name str) int
+    held := name.to_bytes()
+    a := rec(held.len() + 1)
+    unsafe
+        _ := memmove(a, gpu_vec_addr(held), held.len())
+    a
 
 fn u32_at(a int, off int, v int)
     unsafe
@@ -787,7 +800,7 @@ fn name_list(names List[str]) int
     list := rec(names.len() * 8)
     for i, n in names.enumerate()
         unsafe
-            i64_at(list, i * 8, address(mem.cstr(n)))
+            i64_at(list, i * 8, c_text(n))
     list
 
 fn memory_type(physical int, allowed int, want int) int ! VulkanError
@@ -1063,9 +1076,7 @@ fn make_pipeline(
         fs_words = spirv.cut_fragment_words()
     vs := shader(device, vs_words)?
     fs_module := shader(device, fs_words)?
-    mut name := 0
-    unsafe
-        name = address(mem.cstr("main"))
+    name := c_text("main")
     stages := rec(2 * 48)
     for i, code in [vs, fs_module].enumerate()
         o := i * 48
@@ -1203,9 +1214,7 @@ struct Flakes
 fn make_particle_pipeline(device int, layout int, render_pass int, add bool) int ! VulkanError
     vs := shader(device, spirv.particle_vertex_words())?
     fs_module := shader(device, spirv.particle_fragment_words())?
-    mut name := 0
-    unsafe
-        name = address(mem.cstr("main"))
+    name := c_text("main")
     stages := rec(2 * 48)
     for i, code in [vs, fs_module].enumerate()
         o := i * 48
@@ -1328,9 +1337,7 @@ fn make_overlay_pipeline(
 ) int ! VulkanError
     vs := shader(device, spirv.overlay_vertex_words())?
     fs_module := shader(device, spirv.overlay_fragment_words())?
-    mut name := 0
-    unsafe
-        name = address(mem.cstr("main"))
+    name := c_text("main")
     stages := rec(2 * 48)
     for i, code in [vs, fs_module].enumerate()
         o := i * 48
@@ -3783,9 +3790,7 @@ fn make_flat_pipeline(
 ) int ! VulkanError
     vs := shader(device, spirv.overlay_vertex_words())?
     fs_module := shader(device, words)?
-    mut name := 0
-    unsafe
-        name = address(mem.cstr("main"))
+    name := c_text("main")
     stages := rec(2 * 48)
     for i, code in [vs, fs_module].enumerate()
         o := i * 48
