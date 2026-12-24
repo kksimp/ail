@@ -54,6 +54,21 @@ fn shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
             if not near(a.pixel(x, y), b.pixel(x, y))
                 off += 1
     print("shadows: {off} of 65536 pixels differ {off < 1200}")
+    # A sun stronger than 1 (std.gfx3d.14): the lit ground does not shade
+    # itself, with one square or three.
+    for steps in [1, 3]
+        mut strong := scene
+        strong.light.diffuse = 2.5
+        strong.light.shadow_steps = steps
+        strong.light.shadow_reach = if steps > 1 then 40.0 else 0.0
+        c := gpu.render(strong, 256, 256)?
+        d := cpu.render(strong, 256, 256)?
+        mut apart := 0
+        for y in 0..256
+            for x in 0..256
+                if not near(c.pixel(x, y), d.pixel(x, y))
+                    apart += 1
+        print("shadows, a strong sun, {steps} squares: {apart} of 65536 pixels differ {apart < 1200}")
 
 ## Shadows in steps (std.gfx3d.43): posts on a wide floor near and far, and
 ## small things at the camera's feet, with the map shared by 1 to 4 squares.
