@@ -146,3 +146,43 @@ fn Lower.only_literals(self, e ast.Expr) bool
         ListLit(items, _) => items.all(|x| self.only_literals(x))
         TupleLit(items, _) => items.all(|x| self.only_literals(x))
         _ => false
+
+## The function that `e`, a method call just lowered, called, when it can fail. `fallible_call` answers before
+## the call is lowered, and `recv_ty` has no type for every receiver (`xs.map(f).first()?.save()`); so what
+## handles or passes on a failure asks here as well. `facts.called` is emptied before `e` is lowered.
+fn Lower.called_failing(self, e ast.Expr) str?
+    match e
+        Method(_, n, _, _) =>
+            s := sigs.get(facts.called)?
+            if s.fails and facts.called.ends_with(".{n}") then facts.called else none
+        _ => none
+
+## `v`, the result of `e`, with whether its call failed, when only the call itself told that it can.
+fn Lower.failed_maybe(mut self, e ast.Expr, v Val) Maybe?
+    key := self.called_failing(e)?
+    failure := self.failure_flag()
+    Maybe(
+        val: v,
+        present: op("not", [failure], Ty.Bool),
+        opt: false,
+        err: fn_errs.get(key) else Ty.Unknown,
+    )
+
+## Lower `e`, whose value may be absent, may have failed, or (`present` is -1) is simply there.
+fn Lower.lower_told_after(mut self, e ast.Expr) Maybe?
+    facts.called = ""
+    v := self.lower_expr(e, none)?
+    if m := self.failed_maybe(e, v)
+        return m
+    if v.id < 0
+        problem(expr_pos(e), "this expression has no value")
+        return none
+    Maybe(val: v, present: -1, opt: false, err: Ty.Unknown)
+
+## Whether `e`, just lowered as the value of a block, a `return` or a function literal, is a call that can fail.
+fn Lower.tail_fails(mut self, e ast.Expr) bool
+    if self.fallible_call(e)
+        return true
+    key := self.called_failing(e) else return false
+    self.note_inferred_err(fn_errs.get(key) else Ty.Unknown)
+    true

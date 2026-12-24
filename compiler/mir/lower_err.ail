@@ -640,7 +640,13 @@ fn Lower.lower_try(mut self, e ast.Expr, context ast.Expr?, pos ast.Pos) Val?
         v := lower_expr(e, none)?
         self.note_inferred_err(self.error_type_of_call(e))
         return self.propagate_result(v, context, pos)
-    o := lower_value(e, none)?
+    facts.called = ""
+    o := lower_expr(e, none)?
+    if key := self.called_failing(e)
+        self.note_inferred_err(fn_errs.get(key) else Ty.Unknown)
+        return self.propagate_result(o, context, pos)
+    if o.id < 0
+        return unsupported(pos, "`?` on an expression with no value")
     if o.ty.opt_inner() == none
         return unsupported(pos, "`?` on a `{o.ty.name()}`")
     absent := op("eq", [o.id, konst(0, Ty.Int)], Ty.Bool)
@@ -704,7 +710,13 @@ fn Lower.lower_maybe(mut self, e ast.Expr) Maybe?
             opt: false,
             err: self.error_type_of_call(e),
         )
-    o := lower_value(e, none)?
+    facts.called = ""
+    o := lower_expr(e, none)?
+    if m := self.failed_maybe(e, o)
+        return m
+    if o.id < 0
+        problem(expr_pos(e), "this expression has no value")
+        return none
     if o.ty.opt_inner() == none
         problem(expr_pos(e), "`else` on a `{o.ty.name()}`, which is neither optional nor can fail")
         return none
@@ -820,10 +832,11 @@ fn Lower.lower_else_chain(mut self, e ast.Expr, other ast.Else, pos ast.Pos) Val
     failure := new_block()
     else_targets.push(failure)
     # A call that can fail as well: its failure runs the same `else`.
-    can_fail := self.fallible_call(e) or self.waits(e)
-    got := if can_fail then self.lower_maybe(e) else (if x := lower_value(e, none) then Maybe(val: x, present: -1, opt: false, err: Ty.Unknown) else none)
+    told := self.fallible_call(e) or self.waits(e)
+    got := if told then self.lower_maybe(e) else self.lower_told_after(e)
     else_targets.pop()
     m := got else return none
+    can_fail := m.present >= 0 and not m.opt
     v := m.val
     mut t := v.ty
     opt := not can_fail and v.ty.opt_inner() != none

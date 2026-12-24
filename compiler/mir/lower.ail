@@ -877,6 +877,7 @@ fn Lower.call(mut self, name str, args List[int], ty Ty) int
 ## nearly exhausted (err.trap.1, ADR 0535). `shown` names the callee.
 fn Lower.user_call(mut self, name str, args List[int], ty Ty, pos ast.Pos, shown str) int
     mut i := inst(-1, "call", args)
+    self.facts.called = name
     i.name = ct_call(name, pos)
     i.site = self.site("err.trap.1", "call", shown, pos)
     # The call position for a trap's stack (trace.frame.1). A constant's
@@ -1212,15 +1213,13 @@ fn Lower.lower_block(mut self, body List[ast.Stmt], want bool) Val?
                 if tail_error(e)
                     continue
                 if want
+                    self.facts.called = ""
                     result = self.lower_tail(e, tail) else Val(id: -2, ty: Ty.Unit)
-                    if not top_unit_fails
-                        and self.scopes.len() > 2
-                        and self.fails
-                        and result.id >= 0
-                        and self.fallible_call(e)
+                    passes := self.fails and self.tail_fails(e)
+                    if passes and not top_unit_fails and self.scopes.len() > 2 and result.id >= 0
                         result = self.arm_pass_error(result)
                     result = self.before_defers(e, result)
-                    self.facts.passes_error = self.fails and self.fallible_call(e)
+                    self.facts.passes_error = passes
                     self.note_tail_local(e)
                     uniq_take(e)
                     continue
@@ -1372,11 +1371,21 @@ fn Lower.lower_stmt(mut self, s ast.Stmt)
                 if self.ret.is_unit()
                     # `return f()` of a call that fails, in a function with no result:
                     # the failure travels in the error slot.
+                    self.facts.called = ""
                     self.lower_expr(e, Ty.Unit)
+                    if self.fails and self.tail_fails(e)
+                        defer_all_failing()
+                        self.finish(return_of(-1))
+                        return
                     check_ensures(-1, pos)
                     self.finish(return_of(-1))
                     return
+                self.facts.called = ""
                 v := self.lower_value(e, self.ret) else return
+                if self.fails and self.tail_fails(e)
+                    defer_all_failing()
+                    self.finish(return_of(self.convert(v, self.ret, pos)))
+                    return
                 rv := self.copy_if_borrowed(e, Val(id: self.convert(v, self.ret, pos), ty: v.ty))
                 check_ensures(rv, pos)
                 self.finish(return_of(rv))
@@ -1999,20 +2008,13 @@ fn Lower.lower_if(
             Test(x) => self.lower_value(x, Ty.Bool)?
             Bind(bname, bpos, x) =>
                 # `if v := f(i)` on a call that can fail binds its value on success.
-                if fallible_call(x) or self.waits_on_task(x)
-                    m := lower_maybe(x)?
-                    bound = bname
-                    bval = m.val
+                m := lower_maybe(x)?
+                bound = bname
+                bval = m.val
+                if not m.opt
                     failable = true
                     taken_ty = m.err
-                    Val(id: m.present, ty: Ty.Bool)
-                else
-                    o := self.lower_value(x, none)?
-                    if o.ty.opt_inner() == none
-                        return self.unsupported(bpos, "`if {bname} := e` on a `{o.ty.name()}`")
-                    bound = bname
-                    bval = o
-                    Val(id: self.op("ne", [o.id, self.konst(0, Ty.Int)], Ty.Bool), ty: Ty.Bool)
+                Val(id: m.present, ty: Ty.Bool)
         yes := self.new_block()
         no := self.new_block()
         self.branch(c.id, yes, [], no, [])
