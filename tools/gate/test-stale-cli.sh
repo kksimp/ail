@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests that `./ail` rebuilds its CLI exactly when the compiler or std sources are not the ones it was built from
-# (`.native/ail.src`), with a stand-in seed, so it builds no compiler and takes about a second.
+# (`.native/ail.src`), and from its own compiler folder, with a stand-in seed, so it builds no compiler and takes about a second.
 #   tools/gate/test-stale-cli.sh      from anywhere in the repository. The `docs` suite runs it.
 # Prints one RED line per failure; the last line is `STALE-CLI GREEN` or `STALE-CLI RED (N)`.
 set -u
@@ -15,6 +15,7 @@ cp ail "$t/ail"; echo seed-test > "$t/tools/release/SEED_TAG"; echo seed-test > 
 cat > "$t/.native/seed" <<'SEED'
 #!/bin/sh
 echo x >> "$AIL_ROOT/.native/builds"
+echo "${AIL_COMPILER:-unset} ${AIL_INSTRUMENT:-plain} ${AIL_MAX_MEMORY_MB:-free}" > "$AIL_ROOT/.native/build-env"
 [ -z "${STALE_TEST_DURING:-}" ] || echo "$STALE_TEST_DURING" > "$AIL_ROOT/compiler/mark.ail"
 {
     echo '#!/bin/sh'
@@ -59,5 +60,9 @@ is "no checksum, nothing newer" "$(run)" "built-from E S2"; is "kept" "$(builds)
 [ -s "$t/.native/ail.src" ] || red "a kept CLI gets its checksum"
 rm "$t/.native/ail.src"; sleep 1; echo F > "$t/compiler/mark.ail"
 is "no checksum, a newer file" "$(run)" "built-from F S2"; is "rebuilt" "$(builds)" 11
+# Another checkout's compiler folder in the environment, and settings meant for the program: the CLI's own build sees neither.
+echo G > "$t/compiler/mark.ail"
+is "another checkout's AIL_COMPILER" "$(run AIL_ROOT=/elsewhere AIL_COMPILER=/elsewhere/compiler AIL_INSTRUMENT=trace AIL_MAX_MEMORY_MB=1)" "built-from G S2"
+is "the build's environment" "$(cat "$t/.native/build-env")" "$(cd "$t" && pwd)/compiler plain free"
 if [ "$fails" = 0 ]; then echo "STALE-CLI GREEN"; else echo "STALE-CLI RED ($fails)"; fi
 [ "$fails" = 0 ]
