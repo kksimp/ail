@@ -344,29 +344,11 @@ fn Lower.lower_print(mut self, args List[ast.Arg], pos ast.Pos) Val?
         return lower_print_body(args, pos)
     if args.len() != 1
         return unsupported(pos, "this `print`")
-    mut shown := List[Val]()
-    mut ipos := pos
-    match args[0].value
-        Interp(parts, at) =>
-            ipos = at
-            for p in parts
-                match p
-                    Lit(_) => shown.push(Val(id: -1, ty: Ty.Unit))
-                    Hole(x) => shown.push(lower_value(x, none)?)
-                    Fmt(x, _) => shown.push(lower_value(x, none)?)
-        _ => shown.push(lower_value(args[0].value, none)?)
+    shown := read_shown(args[0].value)?
     call("rt.out_lock", [], Ty.Unit)
-    match args[0].value
-        Interp(parts, _) =>
-            for k in 0..parts.len()
-                match parts[k]
-                    Lit(text) => call("rt.out_str", [str_value(text)], Ty.Unit)
-                    Hole(_) => out(shown[k], ipos)?
-                    Fmt(_, spec) => lower_fmt_print(shown[k], spec, ipos)?
-        _ => out(shown[0], pos)?
-    call("rt.out_nl", [], Ty.Unit)
+    v := write_shown(args[0].value, shown, pos)?
     call("rt.out_unlock", [], Ty.Unit)
-    Val(id: -1, ty: Ty.Unit)
+    v
 
 # ---- the functions that run tasks ----
 
