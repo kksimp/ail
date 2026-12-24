@@ -325,18 +325,44 @@ pub fn Jar.len(self) int
 pub fn Jar.clear(mut self)
     self.items = []
 
+LETTERS := "abcdefghijklmnopqrstuvwxyz"
+
+## Whether `s` starts with a scheme (`https:`), so is no relative reference.
+fn has_scheme(s str) bool
+    head := s.split(":")[0].to_lower()
+    if head == "" or head.len() == s.len() or not LETTERS.contains(head.slice(0, 1))
+        return false
+    head.chars().all(|c| "{LETTERS}0123456789+-.".contains(c.to_str()))
+
+## A redirect's `Location` made absolute against the URL that gave it (RFC 3986 section 5.2).
 fn resolve(base str, location str) str
-    if location.contains("://")
+    if has_scheme(location)
         return location
-    t := parse_target(base)
+    from := base.split("#")[0]
+    t := parse_target(from)
     if location.starts_with("//")
         return "{t.scheme}:{location}"
-    origin := "{t.scheme}://{t.authority}"
-    if location.starts_with("/")
-        return "{origin}{location}"
-    dir := default_path(t.path)
-    sep := if dir.ends_with("/") then "" else "/"
-    "{origin}{dir}{sep}{location}"
+    if location == "" or location.starts_with("#")
+        return from
+    if location.starts_with("?")
+        return "{from.split("?")[0]}{location}"
+    path := location.split("#")[0].split("?")[0]
+    rest := location.slice(path.len(), location.len())
+    full := if path.starts_with("/") then path else "{t.path.slice(0, (t.path.rfind("/") else 0) + 1)}{path}"
+    "{t.scheme}://{t.authority}{remove_dots(full)}{rest}"
+
+## `path` without its `.` and `..` segments (RFC 3986 section 5.2.4).
+fn remove_dots(path str) str
+    mut out := List[str]()
+    segs := path.split("/")
+    for i in 1..segs.len()
+        if segs[i] == ".."
+            out = out.take((out.len() - 1).max(0))
+        elif segs[i] != "."
+            out.push(segs[i])
+        if i == segs.len() - 1 and (segs[i] == "." or segs[i] == "..")
+            out.push("")
+    "/{out.join("/")}"
 
 ## `net.request` with this jar's cookies attached and every response's
 ## `Set-Cookie` lines stored (spec std.net.21). Redirects of `GET` and `HEAD`

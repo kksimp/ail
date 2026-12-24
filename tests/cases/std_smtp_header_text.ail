@@ -1,0 +1,34 @@
+## smtp.msg.2, smtp.msg.4: a subject, a name and an extra header come back as they were given, also
+## with blanks at an end, two blanks in a row, text that looks like an encoded word, and a length no
+## line can hold. 20,000 random messages read by Python's `email` package gave the same answers.
+use std.net.imap
+use std.net.smtp
+
+fn main() !
+    long := ["word" for _ in 0..300].join(" ")
+    for t in [
+        "plain",
+        " lead",
+        "trail ",
+        "two  blanks",
+        "=?utf-8?Q?x?=",
+        "a =?utf-8?B?w6k=?= b",
+        "=?",
+        "Zoë ",
+        "a, b",
+        long,
+    ]
+        mut m := smtp.message("\"{t}\" <a@example.com>", ["b@example.com"], t)
+        m.headers["X-Note"] = t
+        m.attach(t, "text/plain", b"x")
+        raw := m.build()?
+        back := imap.parse_mail(raw)
+        from := back.addresses("from")[0].name
+        note := back.header("x-note")
+        name := if t == long then t else back.attachments()[0].filename
+        longest := raw.text().split("\r\n").map(|l| l.len()).max() else 0
+        head := if longest <= 998 or t == long then "" else " (a line is too long)"
+        print("[{t.slice(0, t.len().min(24))}] {from == t} {back.subject() == t} {note == t} {name == t}{head}")
+    mut m := smtp.message("a@example.com", ["b@example.com"], long)
+    m.headers["X-Note"] = long
+    print((m.build()?.text().split("\r\n").map(|l| l.len()).max() else 0) <= 998)

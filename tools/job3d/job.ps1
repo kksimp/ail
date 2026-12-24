@@ -96,5 +96,16 @@ $env:AIL_DEMO_BUSY = $null
 $lines = Get-Content "$out\busy.err" -ErrorAction SilentlyContinue
 $times = $lines | Where-Object { $_ -match '^frame times:' } | Select-Object -Last 1
 if ($times) { Write-Output $times } else { Bad 'the busy run: no frame times'; $lines | Select-Object -First 20 }
+# std.gfx3d.10: the direct window stays while the tree around its canvas changes shape.
+Write-Output '== layout changes, route direct'
+& .\ail.ps1 build tools\job3d\rebuild.ail -o "$out\rebuild.exe"
+$env:AIL_3D_PRESENT = 'direct'
+$demo = Start-Process "$out\rebuild.exe" -PassThru -NoNewWindow -RedirectStandardError "$out\rebuild.err" -RedirectStandardOutput "$out\rebuild.log"
+Start-Sleep 12
+Stop-Process -Id $demo.Id -Force -ErrorAction SilentlyContinue
+Start-Sleep 1
+$last = Get-Content "$out\rebuild.err" -ErrorAction SilentlyContinue | Where-Object { $_ -match '^rebuild step' } | Select-Object -Last 1
+Write-Output $last
+if (-not ($last -match 'step (\d+): [1-9]\d* shared, 0 copied' -and [int]$Matches[1] -ge 200)) { Bad 'the view did not stay through layout changes' }
 if ($script:fail) { Write-Output 'GFX3D FAILED' } else { Write-Output 'GFX3D OK' }
 exit $script:fail

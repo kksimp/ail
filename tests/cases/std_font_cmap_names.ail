@@ -1,0 +1,71 @@
+## std.font.5, std.font.10: a font with only a Mac `cmap` (Mac Roman above 127), a symbol font (its codes at
+## U+F000), and the English name where a font has several languages. The fonts are the test font with
+## one table replaced; HarfBuzz gives the same glyphs.
+use std.fs
+use std.font
+
+fn w16(mut b List[u8], n int)
+    b.push((n / 256).to_u8())
+    b.push((n % 256).to_u8())
+
+fn w32(mut b List[u8], n int)
+    w16(mut b, n / 65536)
+    w16(mut b, n % 65536)
+
+## `font_data` with the table `tag` replaced by `t`, put at the end.
+fn with_table(font_data bytes, tag str, t List[u8]) bytes
+    mut b := font_data.to_list()
+    while b.len() % 4 != 0
+        b.push(0)
+    mut e := List[u8]()
+    w32(mut e, b.len())
+    w32(mut e, t.len())
+    for i in 0..b[4].to_int() * 256 + b[5].to_int()
+        at := 12 + i * 16
+        if font_data[at..at + 4].text() == tag
+            for k in 0..8
+                b[at + 8 + k] = e[k]
+    b.extend(t)
+    bytes.from_list(b)
+
+## A `cmap` with one subtable of platform `pid`, encoding `eid`.
+fn cmap(pid int, eid int, sub List[u8]) List[u8]
+    mut b := List[u8]()
+    for n in [0, 1, pid, eid]
+        w16(mut b, n)
+    w32(mut b, 12)
+    b.extend(sub)
+    b
+
+fn main() !
+    data := fs.read_bytes("tests/fonts/lora-ascii.ttf")?
+
+    mut mac := List[u8]()
+    for n in [0, 262, 0]
+        w16(mut mac, n)
+    # `A` is glyph 5, and the codes of é, the euro sign and ˇ are glyphs 6, 7 and 8.
+    codes := {65: 5, 142: 6, 219: 7, 255: 8}
+    for i in 0..256
+        mac.push((codes.get(i) else 0).to_u8())
+    m := font.parse(with_table(data, "cmap", cmap(1, 0, mac)))?
+    print(["A", "é", "€", "ˇ", "B", "Û", "中"].map(|s| m.glyph(s.char_at(0) else ' ')))
+
+    mut sym := List[u8]()
+    for n in [4, 32, 0, 4, 4, 1, 0, 61505, 65535, 0, 61505, 65535, 4036, 1, 0, 0]
+        w16(mut sym, n)
+    s := font.parse(with_table(data, "cmap", cmap(3, 0, sym)))?
+    print(["A", "\u{f041}", "B", "\u{f042}"].map(|c| s.glyph(c.char_at(0) else ' ')))
+
+    mut names := List[u8]()
+    for n in [0, 4, 54]
+        w16(mut names, n)
+    # A Mac record, and Windows ones in Bulgarian, English (Britain) and English (United States).
+    for rec in [(1, 0, 0), (3, 1026, 2), (3, 2057, 4), (3, 1033, 6)]
+        for n in [rec.0, if rec.0 == 3 then 1 else 0, rec.1, 2, 2, rec.2]
+            w16(mut names, n)
+    for c in ["M", "ж", "b", "u"]
+        w16(mut names, (c.char_at(0) else ' ').code())
+    print((font.parse(with_table(data, "name", names))?).name(2))
+    names[46] = 4
+    names[47] = 2
+    print((font.parse(with_table(data, "name", names))?).name(2))

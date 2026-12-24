@@ -1,0 +1,49 @@
+## std.net.10, std.net.web.1: a request with several `Cookie` headers has all its cookies: they join
+## with `; `, where any other header's values join with `, `. A target `http://HOST/PATH` gives the path,
+## and its host in place of the `Host` header's.
+use std.net
+use std.net.http
+use std.net.web
+
+fn show(q http.Req) net.Response
+    mut out := [
+        "{q.path} {q.query} at {q.headers.get("host") else ""}",
+        "x-a: {q.headers.get("x-a") else ""}",
+    ]
+    c := web.cookies(q)
+    for k in c.keys()
+        out.push("{k} is {c.get(k) else ""}")
+    http.text(200, out.join("\n"))
+
+fn serve(srv net.Server, app http.Router) !
+    app.run(srv)?
+
+fn ask(port int, head str) !
+    c := net.connect("127.0.0.1", port)?
+    c.write("{head}Connection: close\r\n\r\n")?
+    mut body := false
+    while true
+        line := c.read_line()? else break
+        if body
+            print(line)
+        if line == ""
+            body = true
+    c.close()
+
+fn main() !
+    mut app := http.router()
+    app.any("/*rest", show)
+    srv := net.serve("127.0.0.1:0")?
+    w := spawn serve(srv, app)
+    port := srv.addr().split(":")[1].to_int() else 0
+    ask(
+        port,
+        "GET / HTTP/1.1\r\nHost: x\r\nCookie: a=1; b=\"2\"\r\nX-A: p\r\nCookie: c=3,4\r\nX-A: q\r\ncookie: d=5\r\n",
+    )?
+    ask(port, "GET http://site.test:81/a/b?x=1&y=2 HTTP/1.1\r\nHost: other\r\n")?
+    ask(port, "GET HTTP://site.test?x=3 HTTP/1.1\r\nHost: other\r\n")?
+    ask(port, "GET http://site.test HTTP/1.1\r\nHost: other\r\n")?
+    ask(port, "GET http:///a HTTP/1.1\r\nHost: other\r\n")?
+    ask(port, "GET http://me@site.test/a HTTP/1.1\r\nHost: other\r\n")?
+    srv.close()
+    w.wait()?

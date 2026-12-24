@@ -286,6 +286,9 @@ pub fn Hpack.decode(mut self, block bytes) List[Field] ! H2Error
                 return bad_block("the header list decodes to over {HEAD_MAX} bytes")
             out.push(f)
         elif c.bit_and(224) == 32
+            # RFC 7541 4.2: only before the first field of a block.
+            if out.len() > 0
+                return bad_block("a table size update comes after a field")
             sz := self.int_in(5)?
             if sz > 4096
                 return bad_block("a table size update to {sz} is over 4096")
@@ -664,6 +667,11 @@ fn Session.apply_settings(mut self, data bytes) ! H2Error
                 return self.die(E_PROTOCOL, "MAX_FRAME_SIZE {v} is out of range")
             self.max_frame = v
 
+## Whether stream `sid` was never opened: only the client opens streams, with
+## odd numbers that go up (RFC 9113 5.1.1).
+fn Session.idle(self, sid int) bool
+    sid > self.last_id or sid % 2 == 0
+
 fn Session.on_data(mut self, f Frame) ! H2Error
     if f.sid == 0
         return self.die(E_PROTOCOL, "DATA on stream 0")
@@ -671,7 +679,7 @@ fn Session.on_data(mut self, f Frame) ! H2Error
     if f.data.len() > 0
         self.send(frame_bytes(T_WINDOW, 0, 0, u32_bytes(f.data.len())))?
     if not self.streams.contains(f.sid)
-        if f.sid > self.last_id
+        if self.idle(f.sid)
             return self.die(E_PROTOCOL, "DATA on an idle stream")
         # A stream the server reset or answered: dropped (RFC 9113 6.1).
         return
@@ -740,7 +748,10 @@ fn Session.block_done(mut self) ! H2Error
     self.blk = b""
     if self.streams.contains(sid)
         mut st := self.streams[sid]
-        if st.ended or not self.blk_end
+        if st.ended
+            self.reset(sid, E_STREAM_CLOSED)? # half-closed by the client (RFC 9113 5.1)
+            return
+        if not self.blk_end
             self.reset(sid, E_PROTOCOL)?
             return
         if st.declared >= 0 and st.got != st.declared
@@ -789,6 +800,8 @@ fn Session.on_window(mut self, f Frame) ! H2Error
         if self.win > MAX_WINDOW
             return self.die(E_FLOW, "the connection window is over 2^31-1")
         return
+    if self.idle(f.sid)
+        return self.die(E_PROTOCOL, "WINDOW_UPDATE on an idle stream")
     if not self.streams.contains(f.sid)
         return
     if inc == 0
@@ -814,7 +827,7 @@ fn Session.handle(mut self, f Frame) ! H2Error
             self.reset(f.sid, E_FRAME_SIZE)?
             return
     elif f.ty == T_RST
-        if f.sid == 0 or f.sid > self.last_id
+        if f.sid == 0 or self.idle(f.sid)
             return self.die(E_PROTOCOL, "RST_STREAM on stream {f.sid}")
         if f.data.len() != 4
             return self.die(E_FRAME_SIZE, "RST_STREAM is not 4 bytes")

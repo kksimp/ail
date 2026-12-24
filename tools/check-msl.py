@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -79,13 +80,8 @@ def prepared(body, line, path):
     return f'#line {line} "{path}"\n{body}\n'
 
 
-def main():
-    clang = shutil.which("clang++")
-    if clang is None:
-        print("check-msl: clang++ not found; skipping")
-        return 0
-    given = sys.argv[1] if len(sys.argv) > 1 else ROOT / "std/gfx3d/metal.ail"
-    source = STUB + shaders(pathlib.Path(given))
+def check(clang, path):
+    source = STUB + shaders(pathlib.Path(path))
     done = subprocess.run(
         [clang, "-x", "c++", "-std=c++17", "-fsyntax-only", "-"],
         input=source,
@@ -96,6 +92,36 @@ def main():
         print(done.stderr.strip())
         return 1
     return 0
+
+
+def built(clang):
+    """The sources as the renderer puts them together (`metal.library_source`,
+    `metal.shader_source`): a function pasted twice only shows there."""
+    with tempfile.TemporaryDirectory() as out:
+        done = subprocess.run(
+            [str(ROOT / "ail"), "run", "tools/job3d/spirv.ail", out],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+        )
+        if done.returncode != 0:
+            print(f"check-msl: tools/job3d/spirv.ail failed:\n{done.stdout}{done.stderr}".strip())
+            return 1
+        found = sorted(pathlib.Path(out).glob("*.metal"))
+        if not found:
+            print("check-msl: tools/job3d/spirv.ail wrote no .metal file")
+            return 1
+        return max(check(clang, path) for path in found)
+
+
+def main():
+    clang = shutil.which("clang++")
+    if clang is None:
+        print("check-msl: clang++ not found; skipping")
+        return 0
+    if len(sys.argv) > 1:
+        return check(clang, sys.argv[1])
+    return max(check(clang, ROOT / "std/gfx3d/metal.ail"), built(clang))
 
 
 if __name__ == "__main__":

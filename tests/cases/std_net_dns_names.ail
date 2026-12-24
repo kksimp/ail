@@ -1,0 +1,27 @@
+## dns.3: the names in MX, PTR, SOA, SRV, DNAME and CNAME data are written out whole, also when the
+## server points into its message for them. The reply and the expected data are dnspython's.
+use std.net
+use std.net.dns
+
+REPLY := [
+    "000081000001000700000000046d61696c076578616d706c6503636f6d0000ff0001c00c000f00010000003c0008000a",
+    "036d7831c00cc00c000f00010000003c00040014c0110134013301320131c011000c00010000003c000704686f7374c0",
+    "11c011000600010000003c0021026e73c0110561646d696ec0110000000700000e1000000258000151800000003c055f",
+    "696d6170c011002100010000003c00180001000203e1046d61696c076578616d706c6503636f6d00036f6c64c0110027",
+    "00010000003c0011036e6577076578616d706c6503636f6d000177c011000500010000003c0002c00c",
+]
+
+## Answers one query with REPLY under the query's id.
+fn serve(u net.Udp) !
+    if d := u.recv(5000)?
+        reply := bytes.from_hex(REPLY.join("")) else b""
+        u.send_to(d.from, d.data[0..2] + reply[2..reply.len()])?
+
+fn main() !
+    u := net.udp("127.0.0.1:0")?
+    port := u.addr().split(":")[1]
+    w := spawn serve(u)
+    a := dns.query("127.0.0.1:{port}", "mail.example.com", 255, 3000)?
+    for r in a.answers
+        print("{r.name} {r.kind} {r.data.hex()}")
+    w.wait()?

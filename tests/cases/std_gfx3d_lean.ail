@@ -5,6 +5,7 @@
 ## `Scene.lit_extras`. When a line here changes, a plain scene got slower or
 ## faster; raise a number only for work every such scene needs.
 use std.gfx3d
+use std.gfx3d.metal
 use std.gfx3d.spirv
 
 ## How many instructions of `words` are `op`, and for OpExtInst (12) how many
@@ -32,6 +33,17 @@ fn main()
     plain := spirv.lit_fragment_words()
     print("lamps: {costs(plain)}")
     print("lamps, at most 5200 words: {plain.len() <= 5200}")
+    # A shader that may throw a pixel away (OpKill, 252) makes a GPU shade it
+    # before it knows whether something nearer hides it: only cut-outs get one.
+    print("lamps throw no pixel away: {count(plain, 252) == 0}")
+    print("neither with every effect but cut-outs: {count(spirv.lit_fragment_words(extras: 255), 252) == 0}")
+    print("cut-outs do: {count(spirv.lit_fragment_words(covered: true, extras: gfx3d.EXTRA_CUTOUTS), 252) == 1}")
+    # Metal's source has the same pair, and every function once.
+    msl := metal.library_source()
+    print("metal: one mesh_f, one mesh_whole_f: {msl.count("fragment float4 mesh_f(") == 1 and msl.count("fragment float4 mesh_whole_f(") == 1}")
+    print("metal: nothing else twice: {msl.count("fragment float4 air_f(") == 1 and msl.count("struct Spark") == 1 and msl.count("vertex V mesh_v(") == 1}")
+    whole := msl.slice(msl.find("mesh_whole_f(") else 0, msl.len())
+    print("metal: mesh_whole_f throws no pixel away: {whole.len() > 2000 and not whole.contains("discard_fragment")}")
     # Each effect's code is in the shader only with its bit.
     names := ["lamp shadows", "patches", "sky", "bounce", "grade", "fog", "steps", "mirror"]
     for k, name in names.enumerate()
@@ -39,6 +51,11 @@ fn main()
         print("{name} adds code: {using.len() > plain.len()}")
     cut := spirv.lit_fragment_words(covered: true, extras: gfx3d.EXTRA_CUTOUTS)
     print("cut-outs add code: {cut.len() > plain.len()}")
+    # Rain without a mirrored sky darkens and shines, and reads no surroundings.
+    rain := spirv.lit_fragment_words(extras: gfx3d.EXTRA_WET)
+    print("rain adds code: {rain.len() > plain.len()}")
+    print("rain: {costs(rain)}")
+    print("rain and the mirror: {costs(spirv.lit_fragment_words(extras: gfx3d.EXTRA_WET + gfx3d.EXTRA_MIRROR))}")
     # A scene asks for an effect's code only when it uses the effect.
     mut scene := gfx3d.scene(
         gfx3d.camera(gfx3d.v3(0.0, 2.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0),
@@ -58,3 +75,5 @@ fn main()
     scene.wetness = 0.5
     scene.items[0].cutoff = 0.5
     print("with a grade, fog, steps, rain and a cut-out: {scene.lit_extras()}")
+    scene.light.mirror = 0.5
+    print("and the sky mirrored: {scene.lit_extras()}")

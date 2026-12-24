@@ -226,6 +226,9 @@ pub struct Mesh
     ## Red, green and blue per vertex, 0 to 1, which multiply the surface's
     ## color (std.gfx3d.28); empty for white.
     pub colors List[float] = []
+    ## The mesh as a GPU's buffer holds it, made ahead by `prepared`
+    ## (std.gfx3d.75); `none` for a mesh the renderer prepares itself.
+    pub ready Prepared? = none
 
 pub fn Mesh.vertex_count(self) int
     self.positions.len() / 3
@@ -1203,6 +1206,9 @@ pub EXTRA_FOG := 32
 pub EXTRA_STEPS := 64
 pub EXTRA_MIRROR := 128
 pub EXTRA_CUTOUTS := 256
+## Rain (std.gfx3d.49) apart from the mirrored sky: a wet scene whose light
+## mirrors nothing does not pay for the mirror.
+pub EXTRA_WET := 512
 
 ## What `Scene.item_uses` finds: some item needs the lamps' shaders, some
 ## item's texture is also in patches (std.gfx3d.66), some item is a cut-out.
@@ -1247,8 +1253,10 @@ pub fn Scene.lit_extras(self, uses int? = none) int
         out += EXTRA_FOG
     if self.shadow_steps() > 1
         out += EXTRA_STEPS
-    if self.light.mirror > 0.0 or self.wetness > 0.0
+    if self.light.mirror > 0.0
         out += EXTRA_MIRROR
+    if self.wetness > 0.0
+        out += EXTRA_WET
     if (found & ITEMS_CUT) != 0
         out += EXTRA_CUTOUTS
     out
@@ -1574,6 +1582,17 @@ pub fn patch_tint(own Vec3, wide Vec3, mean Vec3, k float) Vec3
 pub fn Instance.let_through(self) float
     (self.through.max(0.0).min(1.0) * 255.0 + 0.5).floor() / 255.0
 
+## Whether every picture `self` names (its texture, maps, layers and weights)
+## is among the first `count`: a renderer that hands pictures to a GPU over
+## several frames (std.gfx3d.74) draws an item only then.
+pub fn Instance.pictured(self, count int) bool
+    (self.texture else -1) < count
+        and (self.normals else -1) < count
+        and (self.roughness else -1) < count
+        and (self.emissive else -1) < count
+        and (self.layers else -1) < count
+        and (self.weights else -1) < count
+
 ## Whether the item names a normal, roughness or emissive map.
 pub fn Instance.mapped(self) bool
     self.normals != none or self.roughness != none or self.emissive != none
@@ -1658,7 +1677,8 @@ pub struct Batch
 
 ## The items of `order`, which is `draw_order` or a part of it, in batches:
 ## opaque items that can share a draw go together wherever they are listed,
-## and their batches come first, by mesh and then by pictures; see-through ones
+## and their batches come first, those with no cut-off before the cut-outs, by
+## mesh and then by pictures; see-through ones
 ## only with their neighbours of the same alpha, so that they still blend
 ## farthest first. `joints` holds `Mesh.joint_count` of the meshes,
 ## for a renderer that bends them: items with a pose draw apart from those
@@ -1714,9 +1734,11 @@ pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
             last_veil = item.veil
             clear.push(Batch(item: n, items: [n], bends: bends))
     # Opaque batches may draw in any order: by mesh, then by pictures, so that
-    # a renderer binds each mesh's buffers once and changes pictures least.
+    # a renderer binds each mesh's buffers once and changes pictures least. The
+    # cut-outs come after the others: a GPU colors a cut-out's pixel before it
+    # knows whether the pixel is hidden, so what can hide it is drawn first.
     mut turn := [k for k in 0..out.len()]
-    turn.sort(by: |k| keys[k])
+    turn.sort(by: |k| keys[k] + (keys[k] & 1) * 0x100000000000000)
     mut sorted := List[Batch]()
     sorted.reserve(out.len() + clear.len())
     for k in turn
@@ -1993,8 +2015,9 @@ fn Scene.run_kept(
         state := held.known[n]
         from := n * TURNED_BYTES / 8
         if state == 2
-            for q in 0..TURNED_BYTES / 8
-                records.push_i64_le(held.turned[from + q])
+            # In one copy (the slice is read in place): fourteen pushes
+            # took three times as long.
+            records.push_i64s_le(held.turned[from..from + TURNED_BYTES / 8])
             self.put_look(n, mut records, 0)
             continue
         at := records.len()
@@ -2506,6 +2529,52 @@ pub fn mesh_shape(mesh Mesh) MeshShape
         tinted: mesh.colors.len() == mesh.positions.len(),
         joints: joints,
     )
+
+## A mesh's buffer written whole (std.gfx3d.75): its bytes, their layout, what
+## writing them showed, and how long the mesh's lists were, by which a mesh
+## changed since is told apart.
+pub struct Prepared
+    pub data bytes
+    pub form MeshShape
+    pub cur MeshFeed
+    pub sizes List[int]
+
+fn Mesh.sizes(self) List[int]
+    [
+        self.positions.len(),
+        self.normals.len(),
+        self.indices.len(),
+        self.uvs.len(),
+        self.joints.len(),
+        self.weights.len(),
+        self.colors.len(),
+    ]
+
+## `mesh` with its GPU buffer's bytes written (std.gfx3d.75), which is most of
+## the work of handing a mesh over: a game calls this on a task of its own and
+## gives the result to `add_mesh` or `update_mesh`, whose frame then only
+## copies. Call it last: a mesh whose lists changed length afterwards is
+## prepared again by the renderer, and one changed without that is drawn as it
+## was when prepared.
+pub fn prepared(mesh Mesh) Mesh
+    form := mesh_shape(mesh)
+    mut cur := MeshFeed()
+    mut out := List[u8]()
+    out.reserve(form.bytes)
+    mut bare := mesh
+    bare.ready = none
+    mut whole := false
+    while not whole
+        whole = feed(bare, form, mut cur, mut out, 1 << 20)
+    bare.ready = Prepared(data: bytes.from_list(out), form: form, cur: cur, sizes: mesh.sizes())
+    bare
+
+## The bytes `prepared` wrote, if they are still those of this mesh's lists.
+pub fn Mesh.made_ready(self) Prepared?
+    held := self.ready else return none
+    if held.sizes != self.sizes() or held.data.len() != held.form.bytes
+        return none
+    held
 
 ## How far a mesh has been written, and what its numbers showed so far.
 pub struct MeshFeed

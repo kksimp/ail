@@ -86,7 +86,9 @@ next `vsync`. A frame the window cannot take just now (it is minimised or being
 resized) is dropped, and the swapchain follows the window's size. Where the host
 cannot make the window (Wayland), the device cannot present to it, or presenting
 fails later, the view copies its frames from then on and says so on stderr; its
-first `surface` line takes the host's window away. Windows copies them too unless
+first `surface` line takes the host's window away. The view and its picture stay through a change of the
+tree around the canvas, and while a tree leaves the canvas out the view waits
+for one that has it. Windows copies them too unless
 `AIL_3D_PRESENT=direct` asks for the window: that route has not run on a Windows
 GPU yet. *(ADR 1692)*
 
@@ -1922,3 +1924,24 @@ drawn. `renderer.ready(handle)` says whether the next frame draws a mesh and
 measured on the clock, not a promise: one piece may take longer. The CPU's
 renderer takes no limit and hands every mesh over at once: `ready` is true and
 `loading` 0. *(ADR 1736)*
+
+**std.gfx3d.74** — With a load limit, new pictures are handed to the GPU after
+the frame's meshes, in what those left of the limit: whole pictures, in the
+order they were added, and one in every frame at least. An item that names a
+picture not yet there (its texture, a map, layers or weights) is not drawn;
+surroundings not yet there are as none. `renderer.texture_ready(handle)` says
+whether the next frame draws with a picture, and `renderer.loading()` counts
+the pictures on their way with the meshes. A picture is one piece: a large one
+takes its frame past the limit. Without a limit, and on the CPU's renderer,
+every picture is there at once. *(ADR 1736)*
+
+**std.gfx3d.75** — `gfx3d.prepared(mesh)` is the mesh with the bytes of its
+GPU buffer written, which is most of the work of handing a mesh over; it needs
+no renderer, so a program may call it on a task of its own. `add_mesh` and
+`update_mesh` take the result like any mesh, and the frame that hands it over
+copies the bytes instead of writing them; under a load limit they are copied
+in larger pieces. The picture is the same as for the mesh not prepared. A
+prepared mesh whose lists changed length afterwards is written again by the
+renderer; one changed without that is drawn as it was when prepared, so
+`prepared` is called last. The renderer drops the bytes once the GPU has them,
+and the CPU's renderer at once. *(ADR 1736)*

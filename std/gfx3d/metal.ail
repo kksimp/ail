@@ -498,6 +498,7 @@ SHADERS := """
         }
         return float4(done, solid ? (cut > 0.0 ? inside : 1.0) : f.flags.w);
     }
+    /*SHADED*/
     // Particles (std.gfx3d.40): a square facing the camera around each record.
     struct Spark \{ float4 place; float4 color; float4 fog; };
     struct Facing \{ float4 right; float4 up; };
@@ -1121,9 +1122,18 @@ pub struct Metal
     ## (std.gfx3d.73), and the mesh that is on its way.
     load_ns int = 0
     coming Coming? = none
+    ## What this frame has spent on handing meshes over, which its pictures
+    ## take off the limit (std.gfx3d.74), and whether some picture is still on
+    ## its way after it.
+    load_spent int = 0
+    pictures_late bool = false
     device int
     queue int
     mesh_pso int
+    ## The solid items with no cut-off: `mesh_f` without its discard, and its
+    ## pipeline for meshes that bend, 0 before the first bent frame.
+    whole_pso int
+    bent_whole_pso int = 0
     clear_pso int
     back_pso int
     depth int
@@ -1471,6 +1481,25 @@ fn error_text(err int) str
     unsafe
         mem.from_cstr(ptr_of(utf))
 
+## The Metal source the renderer compiles: `SHADERS` with one more fragment
+## function, `mesh_whole_f`, which is `mesh_f` (the text between the marks
+## `/*SHADE*/` and `/*SHADED*/`) without the line that throws a pixel away. A
+## shader that may do so makes a GPU shade a pixel before it knows whether
+## something nearer hides it, so the solid items with no cut-off
+## (std.gfx3d.25) are drawn by this one.
+pub fn library_source() str
+    from := SHADERS.find("/*SHADE*/") else 0
+    to := SHADERS.find("/*SHADED*/") else 0
+    assert(to > from)
+    whole := SHADERS
+        .slice(from, to)
+        .replace("fragment float4 mesh_f(", "fragment float4 mesh_whole_f(")
+        .replace(
+            "if (solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut)) discard_fragment();",
+            "",
+        )
+    "{SHADERS}\n{whole}"
+
 fn pipeline(
     device int,
     library int,
@@ -1478,6 +1507,7 @@ fn pipeline(
     fragment str,
     blend bool,
     covered bool = false,
+    whole bool = false,
     veil bool = false,
 ) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
@@ -1496,6 +1526,10 @@ fn pipeline(
         # The alpha a solid item's shader writes chooses how many samples are
         # drawn (std.gfx3d.47) and is not the frame's: red 8, green 4, blue 2.
         msg1(desc, "setAlphaToCoverageEnabled:", 1)
+        msg1(first, "setWriteMask:", 14)
+    if whole
+        # No samples to choose: every one is drawn, and the alpha is still not
+        # the frame's.
         msg1(first, "setWriteMask:", 14)
     if blend
         msg1(first, "setBlendingEnabled:", 1)
@@ -1639,7 +1673,7 @@ pub fn open() Metal ! MetalError
         library = msg3(
             device,
             "newLibraryWithSource:options:error:",
-            ns_string(SHADERS),
+            ns_string(library_source()),
             0,
             address(mem.cast(err, 0.to_u8())),
         )
@@ -1648,6 +1682,7 @@ pub fn open() Metal ! MetalError
         if library == 0
             return MetalError(why: "std.gfx3d.8: {why}")
     mesh_pso := pipeline(device, library, "mesh_v", "mesh_f", false, covered: true)?
+    whole_pso := pipeline(device, library, "mesh_v", "mesh_whole_f", false, whole: true)?
     clear_pso := pipeline(device, library, "mesh_v", "mesh_f", true)?
     veil_pso := pipeline(device, library, "mesh_v", "mesh_f", true, veil: true)?
     back_pso := pipeline(device, library, "back_v", "back_f", false)?
@@ -1664,6 +1699,7 @@ pub fn open() Metal ! MetalError
         device: device,
         queue: queue,
         mesh_pso: mesh_pso,
+        whole_pso: whole_pso,
         clear_pso: clear_pso,
         back_pso: back_pso,
         depth: depth,
@@ -2113,6 +2149,31 @@ fn Metal.begin_mesh(self, mesh gfx3d.Mesh) Coming
         indices: room_buffer(self.device, mesh.indices.len() * 4),
     )
 
+## The buffers of a mesh written ahead (std.gfx3d.75): each stream copied from
+## its place in the bytes.
+fn Metal.from_ready(self, mesh gfx3d.Mesh, held gfx3d.Prepared) Loaded
+    c := self.begin_mesh(mesh)
+    s := held.form.starts
+    ends := [s[0], s[1], s[2], s[3], s[4], s[4] + mesh.indices.len() * 4]
+    buffers := [c.positions, c.normals, c.uvs, c.colors, c.skin, c.indices]
+    mut begins := 0
+    for k in 0..6
+        if ends[k] > begins and buffers[k] != 0
+            copy_part(msg0(buffers[k], "contents"), held.data, begins, ends[k] - begins)
+        begins = ends[k]
+    Loaded(
+        joints: held.form.joints,
+        skin: c.skin,
+        colors: c.colors,
+        low: gfx3d.v3(held.cur.low[0], held.cur.low[1], held.cur.low[2]),
+        high: gfx3d.v3(held.cur.high[0], held.cur.high[1], held.cur.high[2]),
+        positions: c.positions,
+        normals: c.normals,
+        uvs: c.uvs,
+        indices: c.indices,
+        count: if held.cur.drawable(mesh) then mesh.indices.len() else 0,
+    )
+
 ## Frees the buffers of a mesh that will not arrive.
 fn drop_coming(c Coming)
     for buffer in [c.positions, c.normals, c.uvs, c.colors, c.skin, c.indices]
@@ -2132,6 +2193,11 @@ fn Metal.load_some(mut self, meshes List[gfx3d.Mesh])
     while not over and self.loaded.len() < meshes.len()
         handle := self.loaded.len()
         if self.coming == none
+            if held := meshes[handle].made_ready()
+                # Written ahead: one copy a stream, whole in this frame.
+                self.loaded.push(self.from_ready(meshes[handle], held))
+                over = self.load_ns > 0 and time.mono_ns() - start >= self.load_ns
+                continue
             self.coming = self.begin_mesh(meshes[handle])
         if found := self.coming
             mut c := found
@@ -2177,6 +2243,7 @@ fn Metal.load_some(mut self, meshes List[gfx3d.Mesh])
                 self.coming = none
             else
                 self.coming = c
+    self.load_spent = time.mono_ns() - start
 
 ## Most nanoseconds of a frame that go to handing meshes over; 0 hands every
 ## new mesh over in the frame that first follows it (std.gfx3d.73).
@@ -2188,6 +2255,13 @@ pub fn Metal.set_load_limit(mut self, ns int)
 pub fn Metal.ready(self, handle int) bool
     (self.load_ns == 0 and self.coming == none) or handle < self.loaded.len()
 
+## How many of `count` pictures the next frame does not draw with yet
+## (std.gfx3d.74): none without a limit, as a frame hands them all over first.
+pub fn Metal.pictures_loading(self, count int) int
+    if self.load_ns == 0
+        return 0
+    (count + 1 - self.textures.len().max(1)).max(0)
+
 ## How many of `count` meshes the next frame does not draw yet.
 pub fn Metal.loading(self, count int) int
     if self.load_ns == 0 and self.coming == none
@@ -2196,11 +2270,16 @@ pub fn Metal.loading(self, count int) int
 
 ## Uploads the meshes not yet on the GPU. A mesh's handle is its place in the list.
 fn Metal.load(mut self, meshes List[gfx3d.Mesh])
+    self.load_spent = 0
     if self.load_ns > 0 or self.coming != none
         self.load_some(meshes)
         return
     while self.loaded.len() < meshes.len()
-        self.loaded.push(buffers_of(self.device, meshes[self.loaded.len()]))
+        mesh := meshes[self.loaded.len()]
+        if held := mesh.made_ready()
+            self.loaded.push(self.from_ready(mesh, held))
+        else
+            self.loaded.push(buffers_of(self.device, mesh))
 
 ## Frees the buffers of an uploaded mesh and uploads `mesh` in its place; a mesh
 ## not yet uploaded is left for the next frame.
@@ -2217,6 +2296,9 @@ pub fn Metal.replace(mut self, handle int, mesh gfx3d.Mesh)
     for buffer in [old.positions, old.normals, old.uvs, old.indices, old.skin, old.colors]
         if buffer != 0
             msg0(buffer, "release")
+    if held := mesh.made_ready()
+        self.loaded[handle] = self.from_ready(mesh, held)
+        return
     self.loaded[handle] = buffers_of(self.device, mesh)
     # Its box may differ: every item is placed again.
     self.places.from.clear()
@@ -2371,11 +2453,20 @@ fn Metal.load_textures(mut self, textures List[gfx3d.Texture]) ! MetalError
         self.chosen.push(self.sampler_for(1))
         # The surroundings of a scene that names none: six white pixels.
         self.sky_blank = upload(self.device, gfx3d.environment([white for _ in 0..6]))
+    # With a load limit the pictures take what the meshes left of it, whole
+    # pictures in the order they were added and one in every frame at least
+    # (std.gfx3d.74).
+    start := time.mono_ns()
+    mut some := false
     while self.textures.len() <= textures.len()
+        if some and self.load_ns > 0 and self.load_spent + time.mono_ns() - start >= self.load_ns
+            break
         tex := textures[self.textures.len() - 1]
         self.textures.push(upload(self.device, tex))
         self.chosen.push(self.sampler_for(tex.anisotropy))
         self.keep_slices(self.textures.len() - 1, tex)
+        some = true
+    self.pictures_late = self.textures.len() <= textures.len()
     if self.textures.contains(0)
         return MetalError(why: "std.gfx3d.17: cannot make a texture")
 
@@ -2638,6 +2729,14 @@ fn Metal.hold_bones(mut self, joints List[u8]) ! MetalError
             covered: true,
         )?
         self.bent_clear_pso = pipeline(self.device, self.library, "mesh_bent_v", "mesh_f", true)?
+        self.bent_whole_pso = pipeline(
+            self.device,
+            self.library,
+            "mesh_bent_v",
+            "mesh_whole_f",
+            false,
+            whole: true,
+        )?
         self.veil_psos.push(
             pipeline(self.device, self.library, "mesh_bent_v", "mesh_f", true, veil: true)?,
         )
@@ -3523,6 +3622,7 @@ fn Metal.run(
         for n in scene.draw_order() if scene.items[n].mesh >= 0
             and scene.items[n].mesh < self.loaded.len()
             and self.loaded[scene.items[n].mesh].count > 0
+            and (not self.pictures_late or scene.items[n].pictured(self.textures.len() - 1))
     ]
     # Where the frame's items are, worked out once for its shadow map, its
     # culling and its records.
@@ -3653,9 +3753,11 @@ fn Metal.run(
                 msg1(enc, "setDepthStencilState:", self.clear_depth)
                 # Front faces only: cull back 2.
                 msg1(enc, "setCullMode:", 2)
-            mut chosen := if blending then self.clear_pso else self.mesh_pso
+            # A solid item with no cut-off throws no pixel away.
+            whole := not blending and item.cutoff <= 0.0
+            mut chosen := if blending then self.clear_pso elif whole then self.whole_pso else self.mesh_pso
             if run.bends
-                chosen = if blending then self.bent_clear_pso else self.bent_pso
+                chosen = if blending then self.bent_clear_pso elif whole then self.bent_whole_pso else self.bent_pso
                 if bound.skin != item.mesh
                     bound.skin = item.mesh
                     send3(enc, self.hot.buffer, mesh.skin, 0, 6)

@@ -556,6 +556,11 @@ pub struct Vulkan
     copy_cost int = 0
     ## How far past the limit loading went lately, taken off the next frame's.
     load_over int = 0
+    ## What this frame has spent on handing meshes over, which its pictures
+    ## take off the limit (std.gfx3d.74), and whether some picture is still on
+    ## its way after it.
+    load_spent int = 0
+    pictures_late bool = false
     instance int
     family int
     ## Whether the instance and device can present to a window.
@@ -636,6 +641,10 @@ pub struct Vulkan
     ## Which of `lit_sets` the frame being drawn uses; -1 for the pipelines
     ## with none of the effects.
     lit_now int = -1
+    ## The set for the items with no cut-off (std.gfx3d.25) in a scene that has
+    ## cut-outs: the same effects, and a shader that throws no pixel away. -1
+    ## for the pipelines made with the shading.
+    lit_bare int = -1
     ## The mesh of the sky's square (`gfx3d.sky_square`), -1 before a renderer
     ## has one, and the sky of the frame being drawn: the item of the run
     ## whose `item` is -1.
@@ -1805,10 +1814,10 @@ fn Vulkan.sized(mut self, w int, h int) Target ! VulkanError
     t
 
 ## The buffer that pictures and meshes pass through on their way to the GPU's
-## own memory, with room for `bytes`. One is kept and grown: a new one for every
+## own memory, with `room` bytes. One is kept and grown: a new one for every
 ## picture or mesh costs more than the copy.
-fn Vulkan.staged(mut self, bytes int) Block ! VulkanError
-    if bytes <= self.staging_bytes
+fn Vulkan.staged(mut self, room int) Block ! VulkanError
+    if room <= self.staging_bytes
         if held := self.staging
             return held
     if old := self.staging
@@ -1818,9 +1827,9 @@ fn Vulkan.staged(mut self, bytes int) Block ! VulkanError
     self.staging = none
     self.staging_bytes = 0
     # TRANSFER_SRC is 1.
-    made := block(self.device, self.physical, bytes, 1)?
+    made := block(self.device, self.physical, room, 1)?
     self.staging = made
-    self.staging_bytes = bytes
+    self.staging_bytes = room
     made
 
 ## Writes the pictures of `tex` and all their sizes into the image `handle`,
@@ -1979,10 +1988,26 @@ fn Vulkan.load_textures(mut self, textures List[gfx3d.Texture]) ! VulkanError
         # The surroundings of a scene that names none: six white pixels.
         _, blank := self.upload(gfx3d.environment([white_pixel() for _ in 0..6]))?
         self.sky_blank = blank[2]
+    # With a load limit the pictures take what the meshes left of it, whole
+    # pictures in the order they were added and one in every frame at least
+    # (std.gfx3d.74).
+    start := time.mono_ns()
+    mut some := false
     while self.textures.len() <= textures.len()
+        if some and self.load_ns > 0 and self.load_spent + time.mono_ns() - start >= self.load_ns
+            break
         set, held := self.upload(textures[self.textures.len() - 1])?
         self.textures.push(set)
         self.held.push(held)
+        some = true
+    self.pictures_late = self.textures.len() <= textures.len()
+
+## How many of `count` pictures the next frame does not draw with yet
+## (std.gfx3d.74): none without a limit, as a frame hands them all over first.
+pub fn Vulkan.pictures_loading(self, count int) int
+    if self.load_ns == 0
+        return 0
+    (count + 1 - self.textures.len().max(1)).max(0)
 
 ## Frees the uploaded texture of `handle` and uploads `tex` in its place; one not
 ## yet uploaded is left for the next frame.
@@ -2042,6 +2067,11 @@ FEED_BYTES := 256 * 1024
 
 ## Writes `mesh` whole to the address `at`, where `form.bytes` bytes are free.
 fn write_mesh(mesh gfx3d.Mesh, form gfx3d.MeshShape, at int) Loaded
+    if held := mesh.made_ready()
+        # Written ahead (std.gfx3d.75): one copy.
+        unsafe
+            _ := memmove(at, gpu_vec_addr(held.data), held.data.len())
+        return loaded_of(mesh, form, held.cur)
     mut cur := gfx3d.MeshFeed()
     mut out := List[u8]()
     mut done := false
@@ -2109,6 +2139,7 @@ fn stream_starts(offsets int, starts List[int])
 
 ## Uploads the meshes not yet on the GPU. A mesh's handle is its place in the list.
 fn Vulkan.load(mut self, meshes List[gfx3d.Mesh]) ! VulkanError
+    self.load_spent = 0
     if self.load_ns > 0 or self.batch != none
         return self.load_some(meshes)
     while self.loaded.len() < meshes.len()
@@ -2232,24 +2263,48 @@ fn Vulkan.load_some(mut self, meshes List[gfx3d.Mesh]) ! VulkanError
     start := time.mono_ns()
     mut over := false
     mut why := ""
+    # Where the time went, for `AIL_3D_CLOCKS=1`: making a batch's staging
+    # memory, copying to the GPU's, and freeing.
+    mut making := 0
+    mut passing := 0
+    mut freeing := 0
+    mut wrote := 0
     while not over and why == "" and self.loaded.len() < meshes.len()
         if self.batch == none
+            t := time.mono_ns()
             self.batch = self.open_batch(meshes)?
+            making += time.mono_ns() - t
         if found := self.batch
             mut b := found
             mut out := List[u8]()
             from := b.fed
             while b.k < b.forms.len() and not over
-                whole := gfx3d.feed(
-                    meshes[b.first + b.k],
-                    b.forms[b.k],
-                    mut b.cur,
-                    mut out,
-                    SLICE_BYTES,
-                )
-                copy_bytes(b.staging.map + b.fed, out)
-                b.fed += out.len()
-                out.clear()
+                mut whole := false
+                if held := meshes[b.first + b.k].made_ready()
+                    # Written ahead (std.gfx3d.75): copied, in larger pieces.
+                    n := (held.data.len() - b.cur.wrote).min(SLICE_BYTES * 16)
+                    unsafe
+                        _ := memmove(
+                            b.staging.map + b.fed,
+                            gpu_vec_addr(held.data) + b.cur.wrote,
+                            n,
+                        )
+                    b.fed += n
+                    b.cur.wrote += n
+                    whole = b.cur.wrote >= held.data.len()
+                    if whole
+                        b.cur = held.cur
+                else
+                    whole = gfx3d.feed(
+                        meshes[b.first + b.k],
+                        b.forms[b.k],
+                        mut b.cur,
+                        mut out,
+                        SLICE_BYTES,
+                    )
+                    copy_bytes(b.staging.map + b.fed, out)
+                    b.fed += out.len()
+                    out.clear()
                 if whole
                     b.made.push(loaded_of(meshes[b.first + b.k], b.forms[b.k], b.cur))
                     b.k += 1
@@ -2261,17 +2316,25 @@ fn Vulkan.load_some(mut self, meshes List[gfx3d.Mesh]) ! VulkanError
             copying := time.mono_ns()
             self.pass_on(mut b) else err
                 why = err.why
+            passing += time.mono_ns() - copying
+            wrote += b.fed - from
             if b.fed - from >= 16384
                 self.copy_cost = ((time.mono_ns() - copying) * 1024 / (b.fed - from)).max(1)
             if why == "" and b.passed == b.forms.len()
+                t := time.mono_ns()
                 self.close_batch(b)
+                freeing += time.mono_ns() - t
                 self.batch = none
             else
                 self.batch = b
     # A frame that went past its limit leaves the next one less: half of what
     # it was over, so that one slow frame does not hold loading up for long.
-    past := time.mono_ns() - start - self.load_ns
+    all := time.mono_ns() - start
+    self.load_spent = all
+    past := all - self.load_ns
     self.load_over = (self.load_over + past / 2).max(0).min(self.load_ns * 3 / 4)
+    if self.clocks
+        io.eprint("std.gfx3d loading, ms: {ms(0, all)} for {wrote} bytes: making {ms(0, making)}, writing {ms(0, all - making - passing - freeing)}, copying {ms(0, passing)}, freeing {ms(0, freeing)}")
     if why != ""
         return VulkanError(why: why)
 
@@ -2323,6 +2386,7 @@ fn Vulkan.drawable(self, scene gfx3d.Scene, order List[int]) List[int]
         for n in order if scene.items[n].mesh >= 0
             and scene.items[n].mesh < self.loaded.len()
             and self.loaded[scene.items[n].mesh].count > 0
+            and (not self.pictures_late or scene.items[n].pictured(self.textures.len() - 1))
     ]
 
 ## The light's matrix of a frame, the identity without shadows.
@@ -2756,6 +2820,7 @@ LIT_FULL := gfx3d.EXTRA_LAMP_SHADOWS
     + gfx3d.EXTRA_STEPS
     + gfx3d.EXTRA_MIRROR
     + gfx3d.EXTRA_CUTOUTS
+    + gfx3d.EXTRA_WET
 
 ## Where in `lit_sets` the set of `mask` is, added empty when it is new.
 fn Vulkan.lit_set(mut self, mask int) int
@@ -2812,15 +2877,25 @@ fn Vulkan.build_lit(mut self, at int, most int) bool ! VulkanError
 fn Vulkan.choose_lit(mut self, scene gfx3d.Scene) ! VulkanError
     mask := scene.lit_extras(uses: self.uses_now)
     self.lit_now = -1
+    self.lit_bare = -1
     if mask == 0
         return
     at := self.lit_set(mask)
-    if self.build_lit(at, 1)?
+    mut ready := self.build_lit(at, 1)?
+    # The same without the cut-outs' code, for the items that have no cut-off.
+    bare_mask := mask - (mask & gfx3d.EXTRA_CUTOUTS)
+    mut bare := if bare_mask == mask then at else -1
+    if ready and bare_mask != mask and bare_mask != 0
+        bare = self.lit_set(bare_mask)
+        ready = self.build_lit(bare, 1)?
+    if ready
         self.lit_now = at
+        self.lit_bare = bare
         return
     full := self.lit_set(LIT_FULL)
     _ := self.build_lit(full, 1000000)?
     self.lit_now = full
+    self.lit_bare = full
 
 ## Makes now everything a `w` by `h` frame of `scene` would make at its first
 ## frame: the target, the passes over the frame and the lamps' pipelines for
@@ -3150,6 +3225,9 @@ fn Vulkan.record(
     shade := if scene.light.shadows or lamps then self.shade else none
     mut solid := self.pipeline
     mut glass := self.clear_pipeline
+    # The same two for an item with no cut-off.
+    mut solid_bare := solid
+    mut glass_bare := glass
     mut layout := self.layout
     sets := rec(8)
     picture := rec(8)
@@ -3159,6 +3237,15 @@ fn Vulkan.record(
         if lamps and self.lit_now >= 0
             solid = self.lit_sets[self.lit_now].pipes[0]
             glass = self.lit_sets[self.lit_now].pipes[1]
+        if lamps and self.lit_bare >= 0
+            solid_bare = self.lit_sets[self.lit_bare].pipes[0]
+            glass_bare = self.lit_sets[self.lit_bare].pipes[1]
+        elif lamps
+            solid_bare = made.lit_pipeline
+            glass_bare = made.lit_clear_pipeline
+        else
+            solid_bare = solid
+            glass_bare = glass
         layout = made.layout
         i64_at(sets, 0, made.set)
     cb := self.command
@@ -3252,16 +3339,20 @@ fn Vulkan.record(
                     or item.cutoff > 0.0
                     or item.layers != none
                     or (item.mapped() and not (glow_only and item.emissive != none))
-            mut chosen := if item.alpha < 1.0 then glass else solid
+            # A cut-out is drawn by the shaders that throw pixels away.
+            now := if item.cutoff > 0.0 then self.lit_now else self.lit_bare
+            mut chosen := if item.alpha < 1.0 then glass_bare else solid_bare
+            if item.cutoff > 0.0
+                chosen = if item.alpha < 1.0 then glass else solid
             if made := shade
                 if run.bends
                     chosen = made.bent[(if lit then 4 else 2) + (if item.alpha < 1.0 then 1 else 0)]
-                    if lit and self.lit_now >= 0
-                        chosen = self.lit_sets[self.lit_now].pipes[(if item.alpha < 1.0 then 4 else 3)]
+                    if lit and now >= 0
+                        chosen = self.lit_sets[now].pipes[(if item.alpha < 1.0 then 4 else 3)]
                 elif item.layers != none
                     chosen = made.layered_pipeline
-                    if self.lit_now >= 0
-                        chosen = self.lit_sets[self.lit_now].pipes[2]
+                    if now >= 0
+                        chosen = self.lit_sets[now].pipes[2]
                 elif lamps and not lit
                     chosen = if item.alpha < 1.0 then made.clear_pipeline else made.pipeline
                     if item.emissive != none and made.glow_pipeline != 0
@@ -3270,8 +3361,8 @@ fn Vulkan.record(
                 if at < self.painted.len()
                     which := (if run.bends then 2 else 0) + (if item.alpha < 1.0 then 1 else 0)
                     chosen = self.painted[at][which]
-                    if self.lit_now >= 0
-                        chosen = self.lit_sets[self.lit_now].pipes[5 + 4 * at + which]
+                    if now >= 0
+                        chosen = self.lit_sets[now].pipes[5 + 4 * at + which]
             if item.veil != none and self.veil_pipes.len() == 2
                 chosen = self.veil_pipes[(if run.bends then 1 else 0)]
             if chosen != current

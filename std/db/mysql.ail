@@ -64,12 +64,14 @@ pub struct Row
     pub values List[Value]
 
 ## A column of a result as its definition packet gives it: the name, the type
-## code, the flag bits (32 is UNSIGNED) and the character set (63 is binary).
+## code, the flag bits (32 is UNSIGNED), the character set (63 is binary) and the
+## digits after the point (1 to 6 on a DATETIME, TIMESTAMP or TIME with a fraction).
 pub struct Column
     pub name str
     pub kind int
     pub flags int
     pub charset int
+    pub decimals int = 0
 
 ## Whether to encrypt the connection (std.mysql.15).
 pub enum Tls
@@ -430,6 +432,7 @@ pub fn decode_column(body bytes) Column
         kind: body[at + 7].to_int(),
         flags: body.u16_le(at + 8),
         charset: body.u16_le(at + 1),
+        decimals: body[at + 10].to_int(),
     )
 
 fn signed_byte(v int) int
@@ -503,9 +506,19 @@ pub fn decode_text_row(cols List[Column], body bytes) List[Value]
             at = got.next + got.n
     out
 
-fn binary_date(b bytes, at int, n int, with_time bool) str
+# The fraction as the server prints it: as many digits as the column has. The
+# packet leaves a zero fraction out and always counts in microseconds.
+fn fraction(micros int, decimals int) str
+    if decimals >= 1 and decimals <= 6
+        mut n := micros
+        for _i in decimals..6
+            n = n / 10
+        return ".{pad(n, decimals)}"
+    if micros == 0 then "" else ".{pad(micros, 6)}"
+
+fn binary_date(b bytes, at int, n int, with_time bool, decimals int) str
     if n == 0
-        return if with_time then "0000-00-00 00:00:00" else "0000-00-00"
+        return if with_time then "0000-00-00 00:00:00{fraction(0, decimals)}" else "0000-00-00"
     year := pad(b.u16_le(at), 4)
     month := pad(b[at + 2].to_int(), 2)
     day := pad(b[at + 3].to_int(), 2)
@@ -518,21 +531,17 @@ fn binary_date(b bytes, at int, n int, with_time bool) str
         hour = pad(b[at + 4].to_int(), 2)
         minute = pad(b[at + 5].to_int(), 2)
         second = pad(b[at + 6].to_int(), 2)
-    mut frac := ""
-    if n >= 11
-        frac = ".{pad(b.u32_le(at + 7), 6)}"
+    frac := fraction(if n >= 11 then b.u32_le(at + 7) else 0, decimals)
     "{year}-{month}-{day} {hour}:{minute}:{second}{frac}"
 
-fn binary_time(b bytes, at int, n int) str
+fn binary_time(b bytes, at int, n int, decimals int) str
     if n == 0
-        return "00:00:00"
+        return "00:00:00{fraction(0, decimals)}"
     sign := if b[at].to_int() == 1 then "-" else ""
     hours := pad(b.u32_le(at + 1) * 24 + b[at + 5].to_int(), 2)
     minute := pad(b[at + 6].to_int(), 2)
     second := pad(b[at + 7].to_int(), 2)
-    mut frac := ""
-    if n >= 12
-        frac = ".{pad(b.u32_le(at + 8), 6)}"
+    frac := fraction(if n >= 12 then b.u32_le(at + 8) else 0, decimals)
     "{sign}{hours}:{minute}:{second}{frac}"
 
 ## std.mysql.7: a binary-protocol row packet (a prepared statement's result)
@@ -575,11 +584,11 @@ pub fn decode_binary_row(cols List[Column], body bytes) List[Value]
                 at = at + 8
             elif t == T_DATE or t == T_DATETIME or t == T_TIMESTAMP
                 n := body[at].to_int()
-                out.push(Text(binary_date(body, at + 1, n, t != T_DATE)))
+                out.push(Text(binary_date(body, at + 1, n, t != T_DATE, c.decimals)))
                 at = at + 1 + n
             elif t == T_TIME
                 n := body[at].to_int()
-                out.push(Text(binary_time(body, at + 1, n)))
+                out.push(Text(binary_time(body, at + 1, n, c.decimals)))
                 at = at + 1 + n
             else
                 got := read_lenenc(body, at)
