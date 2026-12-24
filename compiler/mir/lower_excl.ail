@@ -32,24 +32,23 @@ fn paths_overlap(a List[str], b List[str]) bool
 fn Lower.overlaps_mut(self, args List[ast.Arg], i int) bool
     if args[i].mutable
         return false
-    mine := full_path(args[i].value) else return false
     for j in 0..args.len()
         if j != i and args[j].mutable
             if theirs := full_path(args[j].value)
-                if paths_overlap(mine, theirs)
+                if self.leaves_overlap(args[i].value, theirs)
                     return true
     false
 
 ## The argument's value, copied first when it may overlap a `mut` argument.
 fn Lower.shield_arg(mut self, args List[ast.Arg], i int, v Val) int
-    if needs_copy(v.ty) or v.ty.is_coll()
+    if self.held_ty(v.ty)
         if self.overlaps_mut(args, i) or not args[i].mutable and self.aliased_place(
             args[i].value,
             v.id,
         )
-            return copy_value(v)
+            return own_result(v).id
         if not args[i].mutable and self.ref_reaches(args, i, [])
-            return copy_value(v)
+            return own_result(v).id
     if args[i].mutable
         self.note_mut_pass(args[i].value, v.id, v.ty)
         return v.id
@@ -129,12 +128,15 @@ fn Lower.shield_recv(mut self, rcv Recv, args List[ast.Arg], v Val) int
             v.ty,
         )
         return v.id
-    if rcv.path.len() > 0 and (needs_copy(v.ty) or v.ty.is_coll())
+    if self.held_ty(v.ty)
         for a in args
             if a.mutable
                 if theirs := full_path(a.value)
-                    if paths_overlap(rcv.path, theirs)
-                        return copy_value(v)
+                    if rcv.path.len() > 0 and paths_overlap(rcv.path, theirs)
+                        return own_result(v).id
+                    if x := rcv.expr
+                        if rcv.path.len() == 0 and self.leaves_overlap(x, theirs)
+                            return own_result(v).id
     e := rcv.expr else return v.id
     t := self.recv_ty(e) else Ty.Unknown
     if shared_ty(t) then v.id else self.arg_apart(e, v)
@@ -143,11 +145,15 @@ fn Lower.shield_recv(mut self, rcv Recv, args List[ast.Arg], v Val) int
 ## copied when it may overlap a `mut self` receiver.
 fn Lower.shield_arg_on(mut self, rcv Recv, args List[ast.Arg], i int, v Val) int
     if rcv.mutable and rcv.path.len() > 0 and not args[i].mutable
-        if needs_copy(v.ty) or v.ty.is_coll()
-            if mine := full_path(args[i].value)
-                if paths_overlap(rcv.path, mine)
-                    return copy_value(v)
-    if not args[i].mutable and (needs_copy(v.ty) or v.ty.is_coll())
+        if self.held_ty(v.ty)
+            if self.leaves_overlap(args[i].value, rcv.path)
+                return own_result(v).id
+    if not args[i].mutable and self.held_ty(v.ty)
         if self.ref_reaches(args, i, rcv.path)
-            return copy_value(v)
+            return own_result(v).id
     self.shield_arg(args, i, v)
+
+## Whether a value of type `t` is an object that a parameter may share with a place: a list, map, set,
+## struct or tuple, also inside an optional.
+fn Lower.held_ty(self, t Ty) bool
+    needs_copy(t) or t.is_coll() or self.opt_object(t)

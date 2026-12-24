@@ -1,0 +1,227 @@
+# A read-only argument that may be part of a `mut` argument of the same call is a copy (own.excl.4), however the
+# place is written: each function changes everything in its `mut` parameter and prints the other one.
+struct S
+    a int
+    xs List[int]
+
+struct W
+    s S
+    n int
+
+struct Node
+    xs List[int]
+    s S
+    l List[S]
+
+fn one() S
+    S(a: 1, xs: [1, 2])
+
+fn chg(mut q S)
+    q.a += 100
+    q.xs.push(9)
+    q.xs[0] = 77
+
+fn ident(x S) S
+    x
+
+fn ss(p S, mut q S) str
+    chg(mut q)
+    "{[p]}"
+
+fn sl(p S, mut q List[S]) str
+    chg(mut q[0])
+    "{[p]}"
+
+fn ll(p List[S], mut q List[S]) str
+    chg(mut q[0])
+    "{[p]}"
+
+fn ws(p W, mut q S) str
+    chg(mut q)
+    "{[p]}"
+
+fn ts(p (S, int), mut q S) str
+    chg(mut q)
+    "{[p]}"
+
+fn sm(p S, mut q Map[str, S]) str
+    chg(mut q["k"])
+    "{[p]}"
+
+fn sw(p S, mut q W) str
+    chg(mut q.s)
+    "{[p]}"
+
+fn opt_s(p S?, mut q S) str
+    chg(mut q)
+    "{[p]}"
+
+fn opt_l(p S?, mut q List[S]) str
+    chg(mut q[0])
+    "{[p]}"
+
+fn S.show(self, mut q S) str
+    chg(mut q)
+    "{self.a} {self.xs}"
+
+fn S.both(mut self, p S) str
+    chg(mut self)
+    "{p}"
+
+# A list whose length was read before the `mut` one is replaced.
+fn past(p List[int], mut q List[int]) int
+    if p.len() < 5
+        return 0
+    q = [1]
+    p[4]
+
+fn through(p List[int], q ref Node) str
+    q.xs = [1]
+    "{p}"
+
+fn whole(p S, q ref Node) str
+    q.s = S(a: 5, xs: [])
+    q.l[0] = S(a: 5, xs: [])
+    "{p}"
+
+fn part1(yes bool)
+    m0 := if yes then none else one()
+    mut m := one()
+    mut l := [one()]
+    m = one()
+    print(ss(m, mut m))
+    m = one()
+    print(ss((if yes then m else m), mut m))
+    m = one()
+    print(ss((m0 else m), mut m))
+    m = one()
+    print(ss(ident(m), mut m))
+    m = one()
+    print(ss([m][0], mut m))
+    m = one()
+    print(ss(l.get(9) else m, mut m))
+    l = [one(), one()]
+    print(sl(l[0], mut l))
+    l = [one(), one()]
+    print(sl((if yes then l[0] else m), mut l))
+    l = [one(), one()]
+    print(sl(l.get(0) else m, mut l))
+    l = [one(), one()]
+    print(sl(l.first() else m, mut l))
+    l = [one(), one()]
+    print(sl(l.last() else m, mut l))
+    l = [one(), one()]
+    print(sl(l.find(|x| x.a > 0) else m, mut l))
+    l = [one(), one()]
+    print(sl(l[0..1][0], mut l))
+    l = [one(), one()]
+    print(sl(l.take(1)[0], mut l))
+    l = [one(), one()]
+    print(sl(l.reversed()[0], mut l))
+    l = [one(), one()]
+    print(sl([x for x in l][0], mut l))
+    l = [one(), one()]
+    print(sl(ident(l[0]), mut l))
+    l = [one(), one()]
+    print(sl(l.filter(|x| true)[0], mut l))
+    l = [one(), one()]
+    print(sl(l.map(|x| x)[0], mut l))
+    l = [one(), one()]
+    print(sl((l.get(0) else l[0]), mut l))
+    l = [one(), one()]
+    print(sl((l.get(5) else l[0]), mut l))
+    l = [one(), one()]
+    print(sl((l.get(5) else (l.get(6) else l[0])), mut l))
+    l = [one(), one()]
+    print(sl((if yes then (l.get(0) else m) else m), mut l))
+    l = [one(), one()]
+    print(ll(l, mut l))
+    l = [one(), one()]
+    print(ll(l[0..1], mut l))
+    l = [one(), one()]
+    print(ll(l.take(1), mut l))
+    l = [one(), one()]
+    print(ll(l.reversed(), mut l))
+
+fn part2(yes bool)
+    mut m := one()
+    mut l := [one()]
+    ol := if yes then none else [one(), one()]
+    mut mp := {"k": one()}
+    mut w := W(s: one(), n: 1)
+    ow := if yes then none else W(s: one(), n: 1)
+    l = [one(), one()]
+    print(ll(l.filter(|x| x.a > 0), mut l))
+    l = [one(), one()]
+    print(ll(l.map(|x| x), mut l))
+    l = [one(), one()]
+    print(ll([x for x in l], mut l))
+    l = [one(), one()]
+    print(ll([l[0]], mut l))
+    l = [one(), one()]
+    print(ll((if yes then l else l), mut l))
+    l = [one(), one()]
+    print(ll((if yes then l.take(1) else l), mut l))
+    l = [one(), one()]
+    print(ll(l.skip(0), mut l))
+    l = [one(), one()]
+    print(ll((ol else l), mut l))
+    m = one()
+    print(ws(W(s: m, n: 1), mut m))
+    m = one()
+    print(ts((m, 1), mut m))
+    m = one()
+    print(ts((if yes then (m, 1) else (m, 2)), mut m))
+    mp = {"k": one()}
+    print(sm(mp["k"], mut mp))
+    mp = {"k": one()}
+    print(sm(mp.get("k") else m, mut mp))
+    mp = {"k": one()}
+    print(sm(mp.get_or("k", m), mut mp))
+    mp = {"k": one()}
+    print(sm((if yes then mp["k"] else m), mut mp))
+    mp = {"k": one()}
+    print(sm(mp.values()[0], mut mp))
+    mp = {"k": one()}
+    print(sm((mp.get("z") else mp["k"]), mut mp))
+    w = W(s: one(), n: 1)
+    print(sw(w.s, mut w))
+    w = W(s: one(), n: 1)
+    print(sw((if yes then w.s else m), mut w))
+    w = W(s: one(), n: 1)
+    print(sw((ow else w).s, mut w))
+    w = W(s: one(), n: 1)
+    print(sw((if yes then w else w).s, mut w))
+    m = one()
+    print(opt_s(m, mut m))
+    m = one()
+    print(opt_s((if yes then m else none), mut m))
+    l = [one(), one()]
+    print(opt_l(l.get(0), mut l))
+    l = [one(), one()]
+    print(opt_l(l.first(), mut l))
+    l = [one(), one()]
+    print(opt_l((if yes then l.get(0) else none), mut l))
+    l = [one(), one()]
+    print(opt_l(l.find(|x| x.a > 0), mut l))
+    l = [one(), one()]
+    print(opt_l((if yes then l.get(0) else l.first()), mut l))
+
+fn part3(yes bool)
+    mut m := one()
+    print((if yes then m else m).show(mut m))
+    m = one()
+    print(m.both(if yes then m else m))
+    mut k := [1, 2, 3, 4, 5]
+    print(past((if yes then k else [2]), mut k))
+    n := ref Node(xs: [1, 2], s: one(), l: [one()])
+    print(through((if yes then n.xs else [2]), n))
+    print(whole((if yes then n.s else m), n))
+    n.l = [one()]
+    print(whole((if yes then n.l[0] else m), n))
+
+fn main()
+    yes := true
+    part1(yes)
+    part2(yes)
+    part3(yes)
