@@ -38,6 +38,7 @@ help that pointed the wrong way:
   - type.coll.13, first use `xs.extend(ys)` or `xs.insert(i, e)` on a `[]`: the local is declared `List[T]()`.
 - **gen.decl.2:** a program's type named like a type parameter of the standard library (`struct T`) was reported
   at a prelude line the author cannot see; it is reported once, at the program's type, with help to rename it.
+  *(Amended by [ADR 1749](1749-type-parameters-clash-in-their-own-module.md): it is no error at all.)*
 - The operand scanner of the fixes takes a plain character literal (`'a'`) as an operand (`compiler/fix/rewrite.ail`).
 - **Help only:** arithmetic with an optional operand says to take the value first; `char` with `int` names
   `c.code()` and `char.from_code`.

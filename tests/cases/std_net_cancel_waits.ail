@@ -1,0 +1,25 @@
+## std.net.9, std.net.12: cancelling a task that already waits for a server's
+## next request or a listener's next connection ends the wait with `closed`.
+use std.net
+use std.time
+
+fn serves(srv net.Server) str
+    _ := srv.accept() else err
+        return "server: {err.kind}"
+    "answered"
+
+fn listens(l net.Listener) str
+    _ := l.accept() else err
+        return "listener: {err.kind}"
+    "accepted"
+
+fn main() !
+    srv := net.serve("127.0.0.1:0")?
+    l := net.listen("127.0.0.1:0")?
+    a := spawn serves(srv)
+    b := spawn listens(l)
+    time.sleep_ms(100)
+    a.cancel()
+    b.cancel()
+    print(a.wait()?)
+    print(b.wait()?)

@@ -1,0 +1,282 @@
+## std.wasm.6, std.wasm.7, std.wasm.8: a module made to mislead or to stall a program is refused,
+## and `validate` and `write` answer a hand-built module with an error, never a trap.
+use std.wasm
+use std.time
+
+fn verdict(src bytes) str
+    m := wasm.parse(src) else err
+        return "parse {err.kind.name()}: {err}"
+    wasm.validate(m) else err
+        return "validate {err.kind.name()}: {err}"
+    "valid"
+
+fn ins(op int, imm List[int]) wasm.Instr
+    wasm.Instr(op: op, imm: imm, data: b"")
+
+## A module with one function of type `() -> ()`, this body and these locals.
+fn unit_module(code List[wasm.Instr], locals List[wasm.LocalDecl]) wasm.Module
+    mut m := wasm.empty()
+    m.functypes.push(wasm.FuncType(params: [], results: []))
+    m.funcs.push(0)
+    m.code.push(wasm.Body(locals: locals, code: code))
+    m
+
+fn with_memory(code List[wasm.Instr]) wasm.Module
+    mut m := unit_module(code, [])
+    m.mems.push(wasm.Limits(minimum: 1, maximum: none))
+    m
+
+## What `validate` and `write` say of a hand-built module.
+fn built(label str, m wasm.Module)
+    mut v := "valid"
+    wasm.validate(m) else err
+        v = "{err}"
+    mut w := "written"
+    out := wasm.write(m) else err
+        w = "{err}"
+        b""
+    if out.len() > 0
+        _ := wasm.parse(out) else err
+            w = "written, but not read back: {err}"
+            wasm.empty()
+    print("{label}: {v} | {w}")
+
+fn leb(mut out List[u8], v int)
+    out.push_uvarint(v)
+
+fn section(mut out List[u8], id int, body List[u8])
+    out.push_u8(id)
+    leb(mut out, body.len())
+    out.push_bytes(bytes.from_list(body))
+
+fn one_body(mut out List[u8], body List[u8])
+    mut code := List[u8]()
+    leb(mut code, 1)
+    leb(mut code, body.len())
+    code.push_bytes(bytes.from_list(body))
+    section(mut out, 10, code)
+
+## `n` declarations of one local each, then `n` reads of the last local.
+fn many_locals(n int) bytes
+    mut body := List[u8]()
+    leb(mut body, n)
+    for i in 0..n
+        body.push_bytes(b"\x01\x7f")
+    for i in 0..n
+        body.push_u8(0x20)
+        leb(mut body, n - 1)
+        body.push_u8(0x1a)
+    body.push_u8(0x0b)
+    mut out := List[u8]()
+    out.push_bytes(b"\x00asm\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00")
+    one_body(mut out, body)
+    bytes.from_list(out)
+
+## `n` imported functions and `n` globals.
+fn many_globals(n int) bytes
+    mut imp := List[u8]()
+    leb(mut imp, n)
+    for i in 0..n
+        imp.push_bytes(b"\x00\x00\x00\x00")
+    mut gl := List[u8]()
+    leb(mut gl, n)
+    for i in 0..n
+        gl.push_bytes(b"\x7f\x00\x41\x00\x0b")
+    mut out := List[u8]()
+    out.push_bytes(b"\x00asm\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00")
+    section(mut out, 2, imp)
+    section(mut out, 6, gl)
+    bytes.from_list(out)
+
+## `n` functions, each named by a declarative element segment, and `n` `ref.func` of the last.
+fn many_refs(n int) bytes
+    mut fns := List[u8]()
+    leb(mut fns, n)
+    mut el := List[u8]()
+    el.push_bytes(b"\x01\x03\x00")
+    leb(mut el, n)
+    mut code := List[u8]()
+    leb(mut code, n)
+    for i in 0..n
+        fns.push_u8(0)
+        leb(mut el, i)
+        if i > 0
+            code.push_bytes(b"\x02\x00\x0b")
+    mut body := List[u8]()
+    body.push_u8(0)
+    for i in 0..n
+        body.push_u8(0xd2)
+        leb(mut body, n - 1)
+        body.push_u8(0x1a)
+    body.push_u8(0x0b)
+    leb(mut code, body.len())
+    code.push_bytes(bytes.from_list(body))
+    mut out := List[u8]()
+    out.push_bytes(b"\x00asm\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00")
+    section(mut out, 3, fns)
+    section(mut out, 9, el)
+    section(mut out, 10, code)
+    bytes.from_list(out)
+
+## A type with `params` parameters and `results` results, and a function of it whose body is `body`.
+fn wide_type(params int, results int, body List[u8]) bytes
+    mut ty := List[u8]()
+    ty.push_bytes(b"\x01\x60")
+    leb(mut ty, params)
+    for i in 0..params
+        ty.push_u8(0x7f)
+    leb(mut ty, results)
+    for i in 0..results
+        ty.push_u8(0x7f)
+    mut out := List[u8]()
+    out.push_bytes(b"\x00asm\x01\x00\x00\x00")
+    section(mut out, 1, ty)
+    out.push_bytes(b"\x03\x02\x01\x00")
+    one_body(mut out, body)
+    bytes.from_list(out)
+
+## `validate` in time that grows with the file: a check that took many seconds before says SLOW.
+fn quick(label str, src bytes)
+    start := time.mono_ns()
+    v := verdict(src)
+    took := time.since_ms(start)
+    print("{label}: {v}{if took < 4000 then "" else " SLOW: {took} ms"}")
+
+fn main()
+    h := b"\x00asm\x01\x00\x00\x00"
+    one := b"\x01\x05\x01\x60\x00\x01\x7f\x03\x02\x01\x00\x05\x03\x01\x00\x01"
+    none_ := b"\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x05\x03\x01\x00\x01"
+    # std.wasm.6: a table holds references.
+    print(verdict(h + b"\x04\x04\x01\x7f\x00\x01"))
+    print(verdict(h + b"\x02\x09\x01\x01a\x01b\x01\x7e\x00\x01"))
+    print(verdict(h + b"\x04\x04\x01\x6f\x00\x01"))
+    # std.wasm.6: an operation names memory 0 only.
+    print(verdict(h + one + b"\x0a\x06\x01\x04\x00\x3f\x05\x0b"))
+    print(verdict(h + one + b"\x0a\x08\x01\x06\x00\x41\x00\x40\x01\x0b"))
+    print(verdict(h + none_ + b"\x0a\x0d\x01\x0b\x00\x41\x00\x41\x00\x41\x00\xfc\x0b\x07\x0b"))
+    print(verdict(h + none_ + b"\x0a\x0e\x01\x0c\x00\x41\x00\x41\x00\x41\x00\xfc\x0a\x03\x00\x0b"))
+    print(verdict(h + none_ + b"\x0a\x0e\x01\x0c\x00\x41\x00\x41\x00\x41\x00\xfc\x0a\x00\x04\x0b"))
+    print(verdict(h + none_ + b"\x0c\x01\x01\x0a\x0e\x01\x0c\x00\x41\x00\x41\x00\x41\x00\xfc\x08\x00\x09\x0b\x0b\x03\x01\x01\x00"))
+    print(verdict(h + one + b"\x0a\x06\x01\x04\x00\x3f\x00\x0b"))
+    print(verdict(h + none_ + b"\x0a\x0e\x01\x0c\x00\x41\x00\x41\x00\x41\x00\xfc\x0a\x00\x00\x0b"))
+    # std.wasm.8: the limits of `validate`.
+    quick("1000 parameters", wide_type(1000, 0, [0x00, 0x0b]))
+    quick("1001 parameters", wide_type(1001, 0, [0x00, 0x0b]))
+    quick("1001 results", wide_type(0, 1001, [0x00, 0x00, 0x0b]))
+    mut calls := List[u8]()
+    calls.push_u8(0)
+    for i in 0..1100
+        calls.push_bytes(b"\x10\x00")
+    calls.push_bytes(b"\x00\x0b")
+    quick("deep operand stack", wide_type(0, 1000, calls))
+    # std.wasm.8: time in step with the size of the file.
+    quick("many locals", many_locals(100000))
+    quick("many globals", many_globals(100000))
+    quick("many ref.func", many_refs(60000))
+    # std.wasm.7, std.wasm.8: hand-built modules.
+    built("valid", unit_module([ins(0xB, [])], []))
+    built("select type", unit_module(
+        [
+            ins(0x41, [1]),
+            ins(0x43, [0]),
+            ins(0x41, [0]),
+            ins(0x1C, [0]),
+            ins(0x1A, []),
+            ins(0xB, []),
+        ],
+        [],
+    ))
+    built("block type", unit_module(
+        [ins(2, [-128]), ins(0x43, [0]), ins(0xB, []), ins(0x1A, []), ins(0xB, [])],
+        [],
+    ))
+    built("local count", unit_module([ins(0x20, [0]), ins(0x1A, []), ins(0xB, [])], [
+        wasm.LocalDecl(count: -5, ty: wasm.ValType.I32),
+        wasm.LocalDecl(count: 6, ty: wasm.ValType.I64),
+    ]))
+    built("locals", unit_module(
+        [ins(0x20, [4]), ins(0x20, [5]), ins(0x7C, []), ins(0x1A, []), ins(0xB, [])],
+        [
+            wasm.LocalDecl(count: 2, ty: wasm.ValType.I32),
+            wasm.LocalDecl(count: 0, ty: wasm.ValType.F32),
+            wasm.LocalDecl(count: 4, ty: wasm.ValType.I64),
+        ],
+    ))
+    built("memory index", with_memory([ins(0x3F, [5]), ins(0x1A, []), ins(0xB, [])]))
+    built("alignment", with_memory([
+        ins(0x41, [0]),
+        ins(0x28, [-7, 0]),
+        ins(0x1A, []),
+        ins(0xB, []),
+    ]))
+    built("lane", unit_module(
+        [
+            wasm.Instr(op: 0xFD000C, imm: [], data: b"0123456789abcdef"),
+            ins(0xFD0015, [-1]),
+            ins(0x1A, []),
+            ins(0xB, []),
+        ],
+        [],
+    ))
+    mut dropper := with_memory([ins(0xFC0009, [0]), ins(0xB, [])])
+    dropper.datas.push(wasm.DataSegment(flags: 1, memory: 0, offset: [], bytes: b"x"))
+    built("data.drop, no count", dropper)
+    dropper.datacount = 1
+    built("data.drop, counted", dropper)
+    mut m := unit_module([ins(0xB, [])], [])
+    m.imports.push(wasm.Import(
+        module: "a",
+        name: "b",
+        desc: wasm.ImportDesc.ImpFunc(type_index: -1),
+    ))
+    built("import type", m)
+    m = wasm.empty()
+    m.mems.push(wasm.Limits(minimum: -1, maximum: none))
+    built("limits", m)
+    m = wasm.empty()
+    m.start = -1
+    built("start", m)
+    m = unit_module([ins(0xB, [])], [])
+    m.exports.push(wasm.Export(name: "x", kind: wasm.ExternKind.Func, index: 0x100000000))
+    built("export index", m)
+    m = wasm.empty()
+    m.datacount = -3
+    built("data count", m)
+    m = wasm.empty()
+    m.tables.push(wasm.TableType(
+        elem: wasm.ValType.I32,
+        limits: wasm.Limits(minimum: 0, maximum: none),
+    ))
+    built("table type", m)
+    m = wasm.empty()
+    m.elems.push(wasm.ElemSegment(
+        flags: 5,
+        table: 0,
+        offset: [],
+        reftype: wasm.ValType.I32,
+        funcs: [],
+        exprs: [[ins(0x41, [0]), ins(0xB, [])]],
+    ))
+    built("element type", m)
+    m = wasm.empty()
+    m.elems.push(wasm.ElemSegment(
+        flags: 9,
+        table: 0,
+        offset: [],
+        reftype: wasm.ValType.FuncRef,
+        funcs: [],
+        exprs: [],
+    ))
+    built("element form", m)
+    m = wasm.empty()
+    m.datas.push(wasm.DataSegment(flags: 7, memory: 0, offset: [], bytes: b"x"))
+    built("data form", m)
+    built("after the end", unit_module([ins(0xB, []), ins(0x1, []), ins(0xB, [])], []))
+    built("no end", unit_module([ins(0x1, [])], []))
+    built("open block", unit_module([ins(2, [-64]), ins(0xB, [])], []))
+    m = wasm.empty()
+    m.globals.push(wasm.GlobalDef(
+        gtype: wasm.GlobalType(ty: wasm.ValType.I32, mutable: false),
+        init: [ins(0x41, [0]), ins(0xB, []), ins(0x41, [1]), ins(0xB, [])],
+    ))
+    built("two expressions", m)

@@ -51,12 +51,22 @@ fn bytes_bulk_i32_at(p int) int
 ## `out.push_f64s_le(xs)` and `out.push_i64s_le(xs)`: the 8-byte elements of `xs`
 ## at the end of the `List[u8]` `out`.
 fn bytes_bulk_push_words(out List[int], xs List[int])
-    p := list_addr(xs)
-    n := load64(p)
-    if n == 0
+    bytes_bulk_push_words_r(out, xs, 0, load64(list_addr(xs)))
+
+## `out.push_f64s_le(xs[lo..hi])` and `out.push_i64s_le(xs[lo..hi])` with no list in between (sliceview.ail):
+## `lo..hi` is already checked against `xs`.
+fn bytes_bulk_push_words_r(out List[int], xs List[int], lo int, hi int)
+    if hi <= lo
         return
-    d := bytes_conv_room(out, 8 * n)
-    copy_list(d, load64(p + 16), 8 * n)
+    d := bytes_conv_room(out, 8 * (hi - lo))
+    copy_list(d, load64(list_addr(xs) + 16) + 8 * lo, 8 * (hi - lo))
+
+## `out.push_f32s_le(xs[lo..hi])` with no list in between; `lo..hi` is already checked against `xs`.
+fn bytes_bulk_push_f32s_r(out List[int], xs List[int], lo int, hi int)
+    if hi <= lo
+        return
+    d := bytes_conv_room(out, 4 * (hi - lo))
+    copy_list(d, load64(list_addr(xs) + 16) + 4 * lo, 4 * (hi - lo))
 
 ## `out.push_f16s_le(xs)`: the doubles of `xs` as half-precision numbers, 2 bytes an element, each rounded once
 ## to nearest, ties to even (`push_f16_le`'s bits); runs of 8 through `vec_f16n`.
@@ -77,9 +87,4 @@ fn bytes_bulk_push_f16s(out List[int], xs List[int])
 
 ## `out.push_f32s_le(xs)`: the singles of the `List[f32]` `xs`, 4 bytes an element (ADR 1592).
 fn bytes_bulk_push_f32s(out List[int], xs List[int])
-    p := list_addr(xs)
-    n := load64(p)
-    if n == 0
-        return
-    d := bytes_conv_room(out, 4 * n)
-    copy_list(d, load64(p + 16), 4 * n)
+    bytes_bulk_push_f32s_r(out, xs, 0, load64(list_addr(xs)))

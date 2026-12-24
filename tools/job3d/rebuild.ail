@@ -1,0 +1,43 @@
+## A view in a window whose tree changes shape around it: every 40 frames a label
+## comes or goes above the view, which makes the host build its controls again.
+## The frames must go on, by the same route (std.gfx3d.10). Says how far it got
+## on stderr.
+use std.app
+use std.gfx3d
+use std.gfx3d.render
+use std.gfx3d.viewport
+
+struct Rebuild
+    view viewport.Viewport
+    renderer render.Renderer
+    cube int
+    frames int
+
+impl app.App for Rebuild
+    fn update(mut self, ev app.Event)
+        dt := self.view.tick(ev) else return
+        _ := dt
+        self.frames += 1
+        if self.frames % 40 == 0
+            io.eprint("rebuild step {self.frames}: {self.view.shared_frames} shared, {self.view.copied_frames} copied")
+        cam := gfx3d.camera(gfx3d.v3(2.0, 2.0, 3.0), gfx3d.v3(0.0, 0.0, 0.0), 45.0, 4.0 / 3.0)
+        cube := gfx3d.Instance(mesh: self.cube, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x2f6fb0)
+        self.view.show(mut self.renderer, gfx3d.scene(cam, [cube], 0x400000))
+
+    fn view(self) app.Node
+        picture := self.view.node([])
+        if (self.frames / 40) % 2 == 0
+            return app.column([picture])
+        app.column([app.label("panel"), picture])
+
+    fn title(self) str
+        "AIL rebuild"
+
+    fn lines(mut self) List[str]
+        self.view.lines()
+
+fn main() ! app.AppError
+    mut r := render.open()
+    cube := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    mut m := Rebuild(view: viewport.new("v", 640, 480), renderer: r, cube: cube, frames: 0)
+    app.run(mut m)?

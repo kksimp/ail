@@ -624,7 +624,8 @@ fn win_full_dir(w int, from int, to int) bool
 ## from Windows, not from the environment, so a `tar.exe` some tool puts on `PATH` does not stand in for the
 ## system's. The list is never 0: `SearchPathW` would then look in the current directory too.
 fn win_search_dirs() int
-    path := os_env_get("PATH")
+    # Under a policy the `PATH` the program started with (eff.allow.6).
+    path := pol_env_own("PATH")
     mut pc := 0
     if os_ok()
         pc = proc_cstr(path)
@@ -890,6 +891,7 @@ fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
             wenv,
             wcwd,
             st,
+            script,
             mw_wanted(opts),
             at,
         )
@@ -916,8 +918,10 @@ fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
     import_call("SetHandleInformation", in_w, 1, 0, 0)
     import_call("SetHandleInformation", out_r, 1, 0, 0)
     import_call("SetHandleInformation", err_r, 1, 0, 0)
+    # A STARTUPINFOEXW whose attribute list names the only handles the child gets (std.proc.1). Without it the
+    # child also inherits this program's own output, and whoever reads that waits until the child ends.
     si := alloc_z(112, KIND_BYTES, 1)
-    store64(si, 104)
+    store64(si, 112)
     store64(si + 60, 256)
     store64(si + 80, in_r)
     store64(si + 88, out_w)
@@ -925,15 +929,29 @@ fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
     pi := alloc_z(32, KIND_BYTES, 1)
     proc_flush()
     app := if script then 0 else wexe
-    # CREATE_NO_WINDOW, and CREATE_UNICODE_ENVIRONMENT with a block of our own.
-    mut flags := if wenv != 0 then 134217728 + 1024 else 134217728
-    # CREATE_SUSPENDED: with a memory limit the child joins its job before it runs (std.proc.22).
-    limited := mw_wanted(opts)
-    if limited
-        flags += 4
-    ok := import_call("CreateProcessW", app, wline, 0, 0, 1, flags, wenv, wcwd, si, pi)
+    # CREATE_NO_WINDOW and EXTENDED_STARTUPINFO_PRESENT, and CREATE_UNICODE_ENVIRONMENT with a block of our own.
+    mut flags := if wenv != 0 then 134742016 + 1024 else 134742016
+    # CREATE_SUSPENDED: the child joins its job before it runs (std.proc.7, std.proc.22).
+    flags += 4
+    size := alloc_z(8, KIND_BYTES, 1)
+    import_call("InitializeProcThreadAttributeList", 0, 1, 0, size)
+    attrs := alloc_z(load64(size) + 16, KIND_BYTES, 1)
+    store64(si + 104, attrs)
+    # The list is read when the process is made, so it must live until then.
+    own := alloc_z(24, KIND_BYTES, 1)
+    store64(own, in_r)
+    store64(own + 8, out_w)
+    store64(own + 16, err_w)
+    mut code := 0
+    mut ok := import_call("InitializeProcThreadAttributeList", attrs, 1, 0, size)
+    if ok != 0
+        # PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+        ok = import_call("UpdateProcThreadAttribute", attrs, 0, 131074, own, 24, 0, 0)
+        if ok != 0
+            ok = import_call("CreateProcessW", app, wline, 0, 0, 1, flags, wenv, wcwd, si, pi)
+            code = import_call("GetLastError", 0, 0, 0, 0)
+        import_call("DeleteProcThreadAttributeList", attrs, 0, 0, 0)
     if ok == 0
-        code := import_call("GetLastError", 0, 0, 0, 0)
         win_close_h(in_r)
         win_close_h(in_w)
         win_close_h(out_r)
@@ -946,9 +964,8 @@ fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
         elif code == 5
             kind = "permission"
         return proc_fail(cmd, kind, at)
-    if limited
-        store64(st, mw_job_new(load64(pi)))
-        import_call("ResumeThread", load64(pi + 8), 0, 0, 0)
+    store64(st, mw_job_new(load64(pi), script, mw_wanted(opts)))
+    import_call("ResumeThread", load64(pi + 8), 0, 0, 0)
     win_close_h(load64(pi + 8))
     win_close_h(in_r)
     win_close_h(out_w)
@@ -1071,6 +1088,19 @@ fn win_proc_wait(proc int, ms int) bool
         blocked_leave(parked)
     r == 0
 
+## Sleep `ms` milliseconds: the task parks while others need this worker, else the thread is parked for the
+## collector meanwhile (#1711).
+fn win_nap(ms int)
+    if park_turn(ms)
+        return
+    multi := load64(global(MULTI)) != 0
+    mut parked := 0
+    if multi
+        parked = blocked_enter()
+    import_call("Sleep", ms, 0, 0, 0)
+    if multi
+        blocked_leave(parked)
+
 ## `run(cmd, args, input, timeout_ms)` on Windows: the `Output` object, or 0
 ## with the error slot set (see `proc_run_with`).
 fn win_proc_run(cmd str, args List[int], input int, timeout int, at str, raw bool, opts int) int
@@ -1122,6 +1152,7 @@ fn win_proc_run(cmd str, args List[int], input int, timeout int, at str, raw boo
     if limit >= 0
         deadline = time_now_ms() + limit
     mut timed_out := false
+    mut gone := false
     while ofd != 0 or efd != 0
         if deadline >= 0 and time_now_ms() >= deadline
             timed_out = true
@@ -1149,8 +1180,11 @@ fn win_proc_run(cmd str, args List[int], input int, timeout int, at str, raw boo
             elif n > en
                 en = n
                 moved = true
-        if not moved
-            _ := win_proc_wait(proc, 2)
+        if not moved and win_proc_wait(proc, 2)
+            # The child is gone but a process it started still holds a stream: the wait above no longer waits.
+            if gone
+                win_nap(2)
+            gone = true
         mw_check(mw, proc)
     win_close_h(ofd)
     win_close_h(efd)

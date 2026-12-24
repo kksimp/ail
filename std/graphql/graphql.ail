@@ -412,6 +412,9 @@ fn GqlParser.number(mut self) !Value
     text := self.chars[start..self.pos].join("")
     if is_float
         x := text.to_float() else return self.fail(ParseKind.Literal, "invalid number {text}")
+        # std.graphql.5: an infinity would be written back as the enum `inf`.
+        if not x.is_finite()
+            return self.fail(ParseKind.Literal, "number out of range: {text}")
         return Value.Float(x: x)
     n := text.to_int() else return self.fail(ParseKind.Literal, "integer out of range: {text}")
     Value.Int(n: n)
@@ -664,7 +667,8 @@ fn emit_value(v Value, mut out List[str])
             out.push("$")
             out.push(name)
         Value.Int(n) => out.push("{n}")
-        Value.Float(x) => out.push("{x}")
+        # GraphQL has no infinity or NaN: `inf` would read back as an enum value.
+        Value.Float(x) => out.push(if x.is_finite() then "{x}" else "null")
         Value.Str(s) => out.push(quote(s))
         Value.Bool(b) => out.push("{b}")
         Value.Null => out.push("null")

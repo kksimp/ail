@@ -316,13 +316,31 @@ fn Lower.lower_closure_lit(
     for n in used.sorted()
         if [q for q in params if q.name == n].len() > 0
             continue
-        key := lookup(n) else continue
-        t := var_ty[key]
+        mut t := Ty.Unknown
+        mut id := -1
+        if key := lookup(n)
+            t = var_ty[key]
+            id = read_var(key, cur)
+        else
+            # A field of `self` the body names bare is copied as a local is.
+            k := self_slot(n)
+            if k < 0 or self.consts.contains("{self.prefix}{n}")
+                continue
+            t = structs[self_ty][k].ty
+            if self.callee_sig(n) != none or self.generic_fn_key(n) != none
+                # `size(3)` is the function of that name, never the field's value (trait.method.6); the field is
+                # read through the copy of `self`.
+                continue
+            id = load(self_value(), k, t)
         if t.is_unknown()
             fn_failed = true
             return none
-        v := Val(id: read_var(key, cur), ty: t)
-        kept := if lend and not is_uniq(t) then v.id else copy_if_place(ast.Expr.Name(n, pos), v)
+        v := Val(id: id, ty: t)
+        # Only a local is lent; a field of `self` is always copied.
+        kept := if lend and lookup(n) != none and not is_uniq(t) then v.id else copy_if_place(
+            ast.Expr.Name(n, pos),
+            v,
+        )
         words.push(Val(id: kept, ty: t))
         caps.push(Cap(name: n, ty: t))
     name := "fnlit#{fl.n}"

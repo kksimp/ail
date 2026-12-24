@@ -604,6 +604,9 @@ struct Lexer
     ## element opens raw text (`foreign`) and `<![CDATA[` is text (`cdata`) (std.html.11).
     foreign bool = false
     cdata bool = false
+    ## Set too: a `select` is open, where only `script` and `textarea` tags count, so the others open no
+    ## raw text either.
+    in_select bool = false
 
 ## The text as characters, with CRLF and CR as LF (std.html.5). NUL stays: it is dropped from body
 ## text and U+FFFD everywhere else.
@@ -925,6 +928,8 @@ fn Lexer.start_tag(mut self)
     self.toks.push(Tok.Start(name: name, attrs: got.0, closed: got.1))
     if self.foreign and not BREAKOUT.contains(name)
         return
+    if self.in_select and name != "script" and name != "textarea"
+        return
     if RAWTEXT.contains(name)
         self.raw(name, false)
     elif RCDATA.contains(name)
@@ -943,9 +948,10 @@ fn Lexer.raw(mut self, name str, refs bool)
         c := self.cs[self.pos]
         if name == "script"
             if c == '<' and esc == 0 and self.looking_at("<!--")
+                # The dashes are read again: `<!-->` opens the escape and closes it.
                 esc = 1
-                buf.push(self.cs[self.pos..self.pos + 4].join(""))
-                self.pos += 4
+                buf.push("<!")
+                self.pos += 2
                 continue
             if c == '-' and esc > 0 and self.at(1) == '-' and self.at(2) == '>'
                 esc = 0
@@ -1045,6 +1051,7 @@ C_AFTER_HEAD := 3
 C_BODY := 4
 C_AFTER_BODY := 5
 C_AFTER_AFTER := 6
+C_BEFORE_HTML := 7
 
 ## In a document, parts 0, 1 and 2 are `html`, `head` and `body`.
 HTML_PART := 0
@@ -1091,11 +1098,21 @@ fn new_builder(fragment bool) Builder
 fn Builder.top(self) int
     self.stack[self.stack.len() - 1]
 
+## The name of the current element, `""` for one of SVG or MathML: the rules for HTML elements never
+## mean those.
 fn Builder.top_name(self) str
-    self.parts[self.top()].name
+    self.name_at(self.stack.len() - 1)
 
 fn Builder.name_at(self, i int) str
-    self.parts[self.stack[i]].name
+    k := self.stack[i]
+    if self.parts[k].ns == NS_HTML then self.parts[k].name else ""
+
+## Is stack entry `i` an SVG or MathML element that ends a scope, as the HTML ones in `SCOPE` do?
+fn Builder.foreign_scope(self, i int) bool
+    k := self.stack[i]
+    if self.parts[k].ns == NS_HTML
+        return false
+    self.math_text_point(k) or self.html_point(k) or self.parts[k].name == "annotation-xml"
 
 ## Adds `p` as the last child of the current element and gives its index.
 fn Builder.append(mut self, p Part) int
@@ -1135,16 +1152,22 @@ fn last_index(xs List[int], x int) int
         i -= 1
     0
 
+## The element that holds the table at stack index `t`. It may be closed already, as an `<a>` that a
+## later `<a>` ended.
+fn Builder.table_owner(self, t int) int
+    up := self.parts[self.stack[t]].parent
+    if up >= 0 then up else self.stack[t - 1]
+
 ## Puts part `k` in front of the table at stack index `t`.
 fn Builder.foster_insert(mut self, k int, t int)
-    owner := self.stack[t - 1]
+    owner := self.table_owner(t)
     at := last_index(self.parts[owner].kids, self.stack[t])
     self.parts[owner].kids.insert(at, k)
     self.parts[k].parent = owner
 
 ## Puts `s` as text in front of the table at stack index `t`, joining text that is already there.
 fn Builder.foster_text(mut self, s str, t int)
-    owner := self.stack[t - 1]
+    owner := self.table_owner(t)
     at := last_index(self.parts[owner].kids, self.stack[t])
     if at > 0
         prev := self.parts[owner].kids[at - 1]
@@ -1184,26 +1207,23 @@ fn Builder.add_text(mut self, s str)
             return
     _ := self.append(text_part(K_TEXT, s))
 
-## Closes every open element from stack index `i` up. Each marker element closed also clears the
-## active formatting list back to its marker (std.html.8).
+## Closes every open element from stack index `i` up. Closing a cell or a caption also clears the
+## active formatting list back to its last marker (std.html.8).
 fn Builder.pop_to(mut self, i int)
+    gone := self.stack.slice(i)
     self.stack = self.stack.slice(0, i)
     if self.active.len() == 0
         return
-    mut open_markers := 0
-    for k in self.stack
-        if MARKERS.contains(self.parts[k].name)
-            open_markers += 1
-    mut markers := 0
-    for k in self.active
-        if k < 0
-            markers += 1
-    while markers > open_markers
-        while self.active.len() > 0
-            e := self.active.pop() else break
-            if e < 0
-                break
-        markers -= 1
+    for k in gone
+        nm := self.parts[k].name
+        if self.parts[k].ns == NS_HTML and (nm == "td" or nm == "th" or nm == "caption")
+            self.clear_to_marker()
+
+fn Builder.clear_to_marker(mut self)
+    while true
+        e := self.active.pop() else return
+        if e < 0
+            return
 
 ## Takes part `k` out of its parent's children.
 fn Builder.detach(mut self, k int)
@@ -1326,11 +1346,11 @@ fn Builder.adopt(mut self, subject str) bool
             _ := self.active.remove_at(ai)
             return true
         for j in fi + 1..self.stack.len()
-            if SCOPE.contains(self.name_at(j))
+            if SCOPE.contains(self.name_at(j)) or self.foreign_scope(j)
                 return true
         mut fb := -1
         for j in fi + 1..self.stack.len()
-            if SPECIAL.contains(self.name_at(j))
+            if SPECIAL.contains(self.name_at(j)) or self.foreign_scope(j)
                 fb = j
                 break
         if fb < 0
@@ -1367,7 +1387,7 @@ fn Builder.adopt(mut self, subject str) bool
             self.attach(last, k)
             last = k
         self.detach(last)
-        cn := self.parts[common].name
+        cn := if self.parts[common].ns == NS_HTML then self.parts[common].name else ""
         if cn == "table" or SECTIONS.contains(cn) or cn == "tr"
             mut t := self.stack.len() - 1
             while t > 0 and self.name_at(t) != "table"
@@ -1424,11 +1444,7 @@ fn Builder.in_scope(self, want str, mode int) int
             if nm == "html" or nm == "table" or nm == "template"
                 return -1
         else
-            k := self.stack[i]
-            if self.parts[k].ns != NS_HTML
-                if self.math_text_point(k) or self.html_point(k) or nm == "annotation-xml"
-                    return -1
-            elif SCOPE.contains(nm)
+            if SCOPE.contains(nm) or self.foreign_scope(i)
                 return -1
             if mode == IN_BUTTON and nm == "button"
                 return -1
@@ -1454,6 +1470,16 @@ fn Builder.open(mut self, name str, attrs List[Attr], foster bool)
         k = self.append(elem_part(name, attrs))
     if self.stack.len() < MAX_DEPTH
         self.stack.push(k)
+
+## Adds an element that is closed at once, in front of the table at stack index `ft` when that is
+## above 0.
+fn Builder.add_void(mut self, name str, attrs List[Attr], ft int)
+    if ft <= 0
+        _ := self.append(elem_part(name, attrs))
+        return
+    k := self.parts.len()
+    self.parts.push(elem_part(name, attrs))
+    self.foster_insert(k, ft)
 
 ## Is element part `k` an HTML integration point: SVG `foreignObject`, `desc` or `title`, or
 ## MathML `annotation-xml` marked as HTML?
@@ -1533,6 +1559,8 @@ fn Builder.token(mut self, t Tok)
                 return
             if not self.fragment and (self.ctx == C_AFTER_BODY or self.ctx == C_AFTER_AFTER)
                 if all_space(s)
+                    if self.text_reopens(s)
+                        self.reconstruct()
                     self.add_text(s)
                     return
                 self.ctx = C_BODY
@@ -1551,13 +1579,23 @@ fn Builder.token(mut self, t Tok)
                     return
                 self.to_body()
             if self.top_name() == "colgroup" and not all_space(s)
-                self.pop_one()
+                cs := s.chars()
+                mut j := 0
+                while is_space_html(cs[j])
+                    j += 1
+                if j > 0
+                    self.add_text(cs.slice(0, j).join(""))
+                    s = cs.slice(j).join("")
+                self.leave_colgroup()
             if self.text_reopens(s)
                 self.reconstruct()
             self.add_text(s)
         Tok.Note(content) =>
             note := text_part(K_NOTE, content)
-            if self.fragment or self.ctx == C_HEAD or self.ctx == C_BODY
+            if self.fragment
+                or self.ctx == C_HEAD
+                or self.ctx == C_BODY
+                or self.parts[self.top()].ns != NS_HTML
                 _ := self.append(note)
             elif self.ctx == C_BEFORE_HEAD
                 self.html_insert(note, HEAD_PART)
@@ -1577,12 +1615,41 @@ fn Builder.token(mut self, t Tok)
 ## Does text `s` reopen closed formatting elements: in the body, not in raw text, a select or
 ## white space in a table (std.html.8)?
 fn Builder.text_reopens(self, s str) bool
-    if self.active.len() == 0 or (not self.fragment and self.ctx != C_BODY) or not self.html_text()
+    if self.active.len() == 0
+        or (not self.fragment and (self.before_head() or self.in_head_phase()))
+        or not self.html_text()
         return false
     nm := self.top_name()
     if RAWTEXT.contains(nm) or RCDATA.contains(nm) or nm == "plaintext" or self.select_idx() > 0
         return false
-    not (all_space(s) and self.foster_idx() > 0)
+    not (all_space(s) and (self.foster_idx() > 0 or nm == "colgroup"))
+
+fn Builder.before_head(self) bool
+    self.ctx == C_INITIAL or self.ctx == C_BEFORE_HTML or self.ctx == C_BEFORE_HEAD
+
+## Is the reader between the parts of a table, where only the formatting elements put in front of the
+## table may be open below it (std.html.9)?
+fn Builder.in_table(self) bool
+    mut i := self.stack.len() - 1
+    while i > 0
+        nm := self.name_at(i)
+        if nm == "table" or nm == "tr" or nm == "colgroup" or SECTIONS.contains(nm)
+            return true
+        if nm == "td" or nm == "th" or nm == "caption" or nm == "template"
+            return false
+        i -= 1
+    false
+
+## Closes an open `colgroup` before anything but a `col`.
+fn Builder.leave_colgroup(mut self)
+    if self.top_name() == "colgroup"
+        self.pop_one()
+
+fn Builder.table_open(self) bool
+    for i in 0..self.stack.len()
+        if self.name_at(i) == "table"
+            return true
+    false
 
 fn Builder.in_head_phase(self) bool
     self.ctx == C_HEAD or self.ctx == C_AFTER_HEAD
@@ -1610,12 +1677,15 @@ fn Builder.start(mut self, tag str, attrs List[Attr], closed bool)
             return
     if not self.fragment
         if tag == "html"
-            if self.ctx == C_INITIAL
+            if self.ctx == C_INITIAL or self.ctx == C_BEFORE_HTML
                 self.ctx = C_BEFORE_HEAD
         elif tag == "head"
-            if self.ctx == C_INITIAL or self.ctx == C_BEFORE_HEAD
+            if self.before_head()
                 self.ctx = C_HEAD
-        elif self.ctx == C_INITIAL or self.ctx == C_BEFORE_HEAD
+                self.merge_attrs(HEAD_PART, attrs)
+            elif self.ctx == C_AFTER_BODY or self.ctx == C_AFTER_AFTER
+                self.ctx = C_BODY
+        elif self.before_head()
             self.ctx = C_HEAD
         elif self.ctx == C_AFTER_BODY or self.ctx == C_AFTER_AFTER
             self.ctx = C_BODY
@@ -1624,9 +1694,11 @@ fn Builder.start(mut self, tag str, attrs List[Attr], closed bool)
             self.merge_attrs(HTML_PART, attrs)
         return
     if tag == "head"
+        self.leave_colgroup()
         return
     if tag == "body"
-        if not self.fragment
+        self.leave_colgroup()
+        if not self.fragment and self.select_idx() <= 0
             if self.in_head
                 self.to_body()
             self.merge_attrs(BODY_PART, attrs)
@@ -1636,8 +1708,8 @@ fn Builder.start(mut self, tag str, attrs List[Attr], closed bool)
     name := if tag == "image" then "img" else tag
     sel := self.select_idx()
     if sel > 0
-        under := self.name_at(sel - 1)
-        in_table := under == "table" or ROW_OR_SECTION.contains(under) or MARKERS.contains(under)
+        cells := name == "table"
+            or (TABLE_PARTS.contains(name) and name != "col" and name != "colgroup")
         if name == "select"
             self.pop_to(sel)
             return
@@ -1650,22 +1722,23 @@ fn Builder.start(mut self, tag str, attrs List[Attr], closed bool)
             return
         if name == "input" or name == "keygen" or name == "textarea"
             self.pop_to(sel)
-        elif in_table and (TABLE_PARTS.contains(name) or name == "table")
+        elif cells and self.table_open()
             self.pop_to(sel)
         elif name != "option" and name != "optgroup" and name != "script" and name != "template"
             return
+    if name != "col"
+        self.leave_colgroup()
     if name == "form"
         if self.form >= 0
             return
-        if self.foster_idx() > 0
+        if self.in_table()
             self.form = self.append(elem_part(name, attrs))
             return
     if TABLE_PARTS.contains(name)
         self.table_part(name, attrs)
         return
     if name == "table"
-        nm := self.top_name()
-        if nm == "table" or SECTIONS.contains(nm) or nm == "tr" or nm == "colgroup"
+        if self.in_table()
             mut i := self.stack.len() - 1
             while i > 0
                 if self.name_at(i) == "table"
@@ -1711,27 +1784,21 @@ fn Builder.start(mut self, tag str, attrs List[Attr], closed bool)
     elif name == "optgroup"
         if self.top_name() == "option"
             self.pop_one()
-        if self.top_name() == "optgroup"
+        if sel > 0 and self.top_name() == "optgroup"
             self.pop_one()
-    if self.reopens(name)
+    hidden := name == "input" and attr_of(attrs, "type").to_lower() == "hidden" and self.in_table()
+    if self.reopens(name) and not hidden
         self.reconstruct()
     mut ft := self.foster_idx()
     if ft > 0 and (name == "style" or name == "script")
         ft = -1
-    elif ft > 0 and name == "input" and attr_of(attrs, "type").to_lower() == "hidden"
+    elif hidden
         ft = -1
     if name == "svg" or name == "math"
         self.insert_foreign(name, attrs, if name == "svg" then NS_SVG else NS_MATH, closed)
         return
     if VOID.contains(name)
-        k := self.parts.len()
-        self.parts.push(elem_part(name, attrs))
-        if ft > 0
-            self.foster_insert(k, ft)
-        else
-            t := self.top()
-            self.parts[t].kids.push(k)
-            self.parts[k].parent = t
+        self.add_void(name, attrs, ft)
         return
     depth := self.stack.len()
     self.open(name, attrs, ft > 0)
@@ -1772,7 +1839,8 @@ fn Builder.close_item(mut self, a str, b str)
         if nm == a or nm == b
             self.pop_to(i)
             return
-        if SPECIAL.contains(nm) and nm != "address" and nm != "div" and nm != "p"
+        if self.foreign_scope(i)
+            or (SPECIAL.contains(nm) and nm != "address" and nm != "div" and nm != "p")
             return
         i -= 1
 
@@ -1827,15 +1895,20 @@ fn Builder.end(mut self, name str)
                 if self.parts[self.stack[i]].ns == NS_HTML
                     break
     if not self.fragment
-        if self.ctx == C_INITIAL or self.ctx == C_BEFORE_HEAD
+        if self.before_head()
             if name == "head" or name == "body" or name == "html" or name == "br"
                 self.ctx = C_HEAD
             else
-                self.ctx = C_BEFORE_HEAD
+                if self.ctx == C_INITIAL
+                    self.ctx = C_BEFORE_HTML
                 return
         elif self.ctx == C_AFTER_BODY or self.ctx == C_AFTER_AFTER
-            if name != "html" and name != "body"
+            if name != "html"
                 self.ctx = C_BODY
+        if self.ctx == C_BODY
+            and (name == "body" or name == "html")
+            and (self.select_idx() > 0 or self.in_scope("body", IN_PLAIN) < 0)
+            return
         if name == "head" and self.ctx == C_HEAD
             self.ctx = C_AFTER_HEAD
         elif name == "body" and self.ctx == C_BODY
@@ -1851,11 +1924,19 @@ fn Builder.end(mut self, name str)
         if name != "br"
             return
         self.to_body()
-    if self.select_idx() > 0 and not SELECT_END.contains(name)
-        return
+    sel := self.select_idx()
+    if sel > 0 and not SELECT_END.contains(name)
+        cells := name == "table"
+            or (TABLE_PARTS.contains(name) and name != "col" and name != "colgroup")
+        if not cells or self.in_scope(name, IN_TABLE) < 0
+            return
+        self.pop_to(sel)
+    if name != "colgroup" and name != "col"
+        self.leave_colgroup()
     if name == "br"
+        self.leave_colgroup()
         self.reconstruct()
-        _ := self.append(elem_part("br", List[Attr]()))
+        self.add_void("br", List[Attr](), self.foster_idx())
         return
     if FORMATTING.contains(name) and self.adopt(name)
         return
@@ -1874,13 +1955,8 @@ fn Builder.end(mut self, name str)
     if name == "p"
         at_p := self.in_scope("p", IN_BUTTON)
         if at_p < 0
-            ft := self.foster_idx()
-            if ft > 0
-                k := self.parts.len()
-                self.parts.push(elem_part("p", List[Attr]()))
-                self.foster_insert(k, ft)
-            else
-                _ := self.append(elem_part("p", List[Attr]()))
+            self.leave_colgroup()
+            self.add_void("p", List[Attr](), self.foster_idx())
         else
             self.pop_to(at_p)
         return
@@ -1900,11 +1976,13 @@ fn Builder.end(mut self, name str)
             if nm == name
                 i = j
                 break
-            if SPECIAL.contains(nm)
+            if SPECIAL.contains(nm) or self.foreign_scope(j)
                 break
             j -= 1
     if i >= 0
         self.pop_to(i)
+        if name == "applet" or name == "marquee" or name == "object"
+            self.clear_to_marker()
 
 fn Builder.build(self, k int) Node
     p := self.parts[k]
@@ -1920,18 +1998,31 @@ fn Builder.build(self, k int) Node
         kids.push(self.build(j))
     Node.Elem(tag: p.name, attrs: p.attrs, kids: kids)
 
+fn Builder.text_token(mut self, mut held List[str])
+    if held.len() > 0
+        self.token(Tok.Chars(content: held.join("")))
+        held.clear()
+
 ## Reads `src` a token at a time; before each, the tree builder tells the tokenizer whether the
 ## current element is SVG or MathML (std.html.11).
 fn build_tree(src str, fragment bool) Node
     mut b := new_builder(fragment)
     mut lx := Lexer(cs: prepare(src), pos: 0, toks: List[Tok]())
+    # Text the tokenizer gave in parts, as around a lone `<`, is one text for a table (std.html.9).
+    mut held := List[str]()
     while not lx.done()
+        lx.in_select = b.select_idx() > 0
         lx.foreign = not b.html_text()
         lx.cdata = b.parts[b.top()].ns != NS_HTML
         lx.step()
         for t in lx.toks
-            b.token(fix_tok(t))
+            match t
+                Tok.Chars(content) => held.push(content)
+                _ =>
+                    b.text_token(mut held)
+                    b.token(fix_tok(t))
         lx.toks.clear()
+    b.text_token(mut held)
     b.build(0)
 
 ## The `html` element of `text`, which always holds `head` then `body` (std.html.1, std.html.10).

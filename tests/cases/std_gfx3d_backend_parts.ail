@@ -1,0 +1,58 @@
+## What the renderer asks of the scene and of a GPU for the sky and for
+## pictures handed over in slices (std.gfx3d.56, .74): the sky as a draw of its
+## own, which items wait for their pictures, and how many pictures a GPU still
+## owes. The GPU lines read the same where there is none.
+
+use std.fs
+use std.gfx3d
+use std.gfx3d.metal
+use std.gfx3d.vulkan
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 8.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.5)
+    solid := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x808080)
+    glass := gfx3d.Instance(mesh: 0, at: gfx3d.v3(1.0, 0.0, 0.0), color: 0x808080, alpha: 0.5)
+    mut scene := gfx3d.scene(cam, [solid, glass], 0x000000)
+    boxes := [gfx3d.box(1.0, 1.0, 1.0).bounds()]
+    placed := scene.placed(boxes, [false])
+    # No sky: the plan stays as it is.
+    mut plan := scene.plan([0, 1], [0, 1], placed: placed)
+    runs := plan.main.len()
+    before := plan.records.len()
+    print("no sky: {scene.sky_run(7, mut plan) == none}, runs {plan.main.len() == runs}")
+    # With one: a run of its own after the solid runs, before the see-through.
+    scene.sky = true
+    scene.environment = 0
+    item := scene.sky_run(7, mut plan) else solid
+    print("the sky's item: mesh {item.mesh}, backdrop {item.backdrop}, casts {item.casts}")
+    print("runs {plan.main.len() - runs}, records {(plan.records.len() - before) / gfx3d.INSTANCE_BYTES}")
+    mut at := -1
+    for i in 0..plan.main.len()
+        if plan.main[i].item == -1
+            at = i
+    print("after the solid run {at == 1}, before the see-through {scene.items[plan.main[at + 1].item].alpha < 1.0}")
+    print("its record is the last {plan.main[at].first == plan.records.len() / gfx3d.INSTANCE_BYTES - 1}")
+
+    # An item is drawn once every picture it names is among those handed over.
+    mut pictured := solid
+    print("no pictures: {pictured.pictured(0)}")
+    pictured.texture = 2
+    print("texture 2 of 2: {pictured.pictured(2)}, of 3: {pictured.pictured(3)}")
+    pictured.normals = 5
+    print("and normals 5 of 3: {pictured.pictured(3)}, of 6: {pictured.pictured(6)}")
+
+    # A GPU with no load limit owes no pictures, and takes the sky's mesh.
+    mut owed := 0
+    if fs.exists("/System/Library/CoreServices/SystemVersion.plist")
+        if found := metal.open()
+            owed += found.pictures_loading(4)
+        else err
+            owed += err.why.len() * 0
+    else
+        if found := vulkan.open()
+            mut gpu := found
+            gpu.set_sky(3)
+            owed += gpu.pictures_loading(4)
+        else err
+            owed += err.why.len() * 0
+    print("pictures owed with no limit: {owed}")

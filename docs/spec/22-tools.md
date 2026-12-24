@@ -1699,7 +1699,7 @@ different feature of [ADR 0892](../decisions/0892-tool-functions-mcp-server.md).
 
 **mcp.call.3** ([ADR 0918](../decisions/0918-ail-mcp-compiler-tools.md), amended) — When the command ran with `--json` (the always-JSON tools `ail_verify`, `ail_impact` and `task_*`, and the others when `json` is true) and its standard output is one JSON object, the result also carries that object as `structuredContent`. The text content is unchanged.
 
-**mcp.call.4** ([ADR 0918](../decisions/0918-ail-mcp-compiler-tools.md), amended) — A call whose `program`, `symbol`, `rule`, `range`, `path`, `module`, `form`, `topic`, `words`, `sig`, `function`, `base`, `ours`, `theirs` or `cert` starts with `-` is error -32602 and runs nothing, so a value cannot become an option.
+**mcp.call.4** ([ADR 0918](../decisions/0918-ail-mcp-compiler-tools.md), amended) — A call whose `program`, `symbol`, `rule`, `range`, `path`, `module`, `form`, `topic`, `words`, `sig`, `how`, `function`, `base`, `ours`, `theirs`, `cert`, `rev`, `since`, `bundle` or `goal` starts with `-`, or whose `question` has a word that does, is error -32602 and runs nothing, so a value cannot become an option. A `budget` that is not a whole number is passed to `ail` as it is, which refuses it.
 
 ```ail tool=mcp rules=mcp.proto.1,mcp.proto.2,mcp.proto.3,mcp.proto.4,mcp.tools.1,mcp.tools.2,mcp.tools.3,mcp.call.1,mcp.call.2,mcp.call.3,mcp.call.4
 fn main()
@@ -2039,7 +2039,9 @@ administrator. The window host needs the .NET Framework 4, which is part of Wind
 archive is the same with `.tar.gz`. `SLUG.sh` starts it. `install.sh` copies it into the user's data
 directory (`$XDG_DATA_HOME`, or `~/.local/share`) and writes its `.desktop` file, and `install.sh --remove`
 takes both out; neither needs root. It needs GTK 3, and ALSA for sound, from the user's distribution;
-`README.txt` in the package says so. *(ADR 1691)*
+`README.txt` in the package says so. The `.desktop` file has the `app` line's `category`. When the program
+fails and was not started from a terminal, `SLUG.sh` shows the end of its standard error with whichever of
+`zenity`, `kdialog`, `notify-send` or `xmessage` the system has. *(ADR 1691, ADR 1735)*
 
 **tool.package.5** — A packaged program is started with `AIL_APP_HOST` and `AIL_AUDIO_HOST` naming the
 hosts in its package. When the `app` line has `files`, `AIL_APP_FILES` is the directory that holds them, each
@@ -2062,6 +2064,9 @@ the source of `NAME.exe` comes last. It works for any of the three systems on an
 ```
 
 ```ail pkg=package_app tool=package,--dry-run,--target,windows expect=AssemblyFileVersion("1.2.0.0") rules=tool.package.3,tool.package.5
+```
+
+```ail pkg=package_app tool=package,--dry-run,--target,linux expect=category='Game' rules=tool.package.4,mod.pkg.14
 ```
 
 ```ail pkg=package_app tool=package,--dry-run,--target,linux expect=night-garden-1.2-linux rules=tool.package.4,tool.package.1
@@ -2143,6 +2148,68 @@ fn mix(s str, rounds int) int
 
 fn main()
     print(mix("ab", 2))
+```
+
+**tool.perf.7** — The remarks name every place where `FN` copies a list, a table, a set, or a struct with
+what it holds ([own.val.1](07-ownership.md)): the type, what the copy is for (the name it is bound to, the
+function it is passed to, a store, a push, a return), and the line or the nearest line before it when the
+executable has one. A copy made on every pass of a loop is printed under that loop as `copies:`; one made
+once a call is printed with the function's own lines. Copies inside the functions `FN` calls are reported
+when those are asked about. Nothing is printed for a value that is read in place. *([ADR 1744](../decisions/1744-hidden-copy-report.md))*
+
+```ail tool=perf,--explain,frames,FILE expect=copies: rules=tool.perf.7
+struct Scene
+    items List[int]
+    frame int
+
+fn frames(s Scene, k int) int
+    mut t := 0
+    for f in 0..k
+        mut ws := s.items
+        ws.push(f)
+        t += ws.len()
+    t
+
+fn main()
+    print(frames(Scene(items: [1, 2, 3], frame: 0), 4))
+```
+
+**tool.perf.8** — `ail build --copies FILE` lowers and optimizes the program as a build does, writes no
+executable, and prints one line for every place where a function of the program copies a list, a table, a set,
+or a struct with what it holds ([own.val.1](07-ownership.md)), sorted by file and line:
+`FILE:LINE: `T` is copied HOW OFTEN in `FN`, WHAT FOR (own.val.1); to avoid it: ADVICE`. `HOW OFTEN` is
+`once a call` or `on every pass of the loop at line N`. `LINE` is the statement where the source names it (the
+binding, the call the copy is passed to), else the nearest line the executable records, else the line of the
+function. Functions of the standard library are left out unless `FILE` is in it or the option is written `--copies-all`, and a copy that came into a
+function with a call the optimizer put inline is reported in the function it was written in. A program with no
+copy prints `FILE: no copies`. The exit status is 0 either way: a copy is not an error. *([ADR 1744](../decisions/1744-hidden-copy-report.md))*
+
+```ail tool=build,--copies,FILE expect=main.ail:8: rules=tool.perf.8
+struct Scene
+    items List[int]
+    frame int
+
+fn frames(s Scene, k int) int
+    mut t := 0
+    for f in 0..k
+        mut ws := s.items
+        ws.push(f)
+        t += ws.len()
+    t
+
+fn main()
+    print(frames(Scene(items: [1, 2, 3], frame: 0), 4))
+```
+
+```ail tool=build,--copies,FILE expect=main.ail: rules=tool.perf.8
+fn total(xs List[int]) int
+    mut sum := 0
+    for x in xs
+        sum += x
+    sum
+
+fn main()
+    print(total([1, 2, 3]))
 ```
 
 ```ail tool=perf,--explain,total,FILE expect=removed rules=tool.perf.1,tool.perf.2

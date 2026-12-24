@@ -142,7 +142,6 @@ static class ScreenInfo
 {
     public static double W { get { return Screen.PrimaryScreen.Bounds.Width * 96.0 / Dpi; } }
     public static double H { get { return Screen.PrimaryScreen.Bounds.Height * 96.0 / Dpi; } }
-    public static double Scale { get { return Dpi / 96.0; } }
     static double Dpi
     {
         get
@@ -940,7 +939,7 @@ class CanvasView : Control
             reported = Size;
             double cw, ch;
             CellMetrics(out cw, out ch);
-            Outbox.Send("resize", EdgeMode.Cat(new object[] { "id", CanvasId, "dx", Width / Dpi.Scale, "dy", Height / Dpi.Scale, "cell_w", cw, "cell_h", ch, "screen_w", ScreenInfo.W, "screen_h", ScreenInfo.H, "scale", ScreenInfo.Scale, "sans_line", Fonts.SansLine() }, EdgeMode.Insets()));
+            Outbox.Send("resize", EdgeMode.Cat(new object[] { "id", CanvasId, "dx", Width / Dpi.Scale, "dy", Height / Dpi.Scale, "cell_w", cw, "cell_h", ch, "screen_w", ScreenInfo.W, "screen_h", ScreenInfo.H, "scale", Dpi.Scale, "sans_line", Fonts.SansLine() }, EdgeMode.Insets()));
         }
     }
 
@@ -1470,6 +1469,8 @@ class GpuWindow : Control
     int w, h, stride, buf;
     uint gen;
     public bool Stale;
+    /// A `gpupresented` that came while the canvas was not in the tree, still to be answered.
+    public bool Owed;
     readonly System.Diagnostics.Stopwatch since = System.Diagnostics.Stopwatch.StartNew();
 
     [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
@@ -1542,8 +1543,7 @@ class GpuWindow : Control
     {
         if (v == null || v.Gpu == null) return;
         v.Controls.Remove(v.Gpu);
-        v.Gpu.Dispose();
-        if (v.Gpu.view_ != IntPtr.Zero) UnmapViewOfFile(v.Gpu.view_);
+        v.Gpu.Free();
         v.Gpu = null;
         v.Invalidate();
     }
@@ -1573,6 +1573,13 @@ class GpuWindow : Control
         if (g.Stale) g.Overlay(v);
         uint gen = g.gen; // a local: CS1690 on a field of a Control
         Reply(id, 0, "o " + gen.ToString(CultureInfo.InvariantCulture) + " " + g.buf);
+    }
+
+    public void Free()
+    {
+        Dispose();
+        if (view_ != IntPtr.Zero) UnmapViewOfFile(view_);
+        view_ = IntPtr.Zero;
     }
 
     /// `{"t":"gpupresented"}`: bring the overlay up to date, wait for the compositor and ask for the next frame.
@@ -2027,7 +2034,8 @@ static class Views
         public string Title, Focus;
         public bool Hover, Edge, Drops;
         public List<object> Menus; // a `menus` line from before the first view
-        public int W, H;
+        public int W, H, LeastW, LeastH;
+        public bool Full;
         public Node Tree;
         public long Seq;
     }
@@ -2115,6 +2123,7 @@ static class Views
         if (job.Menus != null) form.ShowMenus(job.Menus);
         form.ApplySize(job.W, job.H);
         form.ShowView(job.Title.Length > 0 ? job.Title : HostForm.AppName.Length > 0 ? HostForm.AppName : "AIL", job.Focus, job.Tree, job.Hover, job.Edge, job.Drops);
+        form.SetLeast(job.LeastW, job.LeastH); form.SetFullScreen(job.Full);
         // std.app.40: paint what changed now, then tell the app which view line is on screen.
         form.Update();
         Outbox.Send("presented", "frame", job.Seq, "at", System.Diagnostics.Stopwatch.GetTimestamp() * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
@@ -2317,10 +2326,56 @@ class HostForm : Form
         return p.Length == 2 && int.TryParse(p[0], out w) && int.TryParse(p[1], out h) && w >= 340 && h >= 240 && w <= 16384 && h <= 16384;
     }
 
+    int leastW, leastH;
+    bool full;
+    FormBorderStyle borderWas;
+    Rectangle boundsWas;
+    FormWindowState stateWas;
+
+    /// std.app.55: the smallest the window can be made, never more than the screen has room for.
+    public void SetLeast(int w, int h)
+    {
+        if (w == leastW && h == leastH) return;
+        leastW = w; leastH = h;
+        ApplyLeast();
+    }
+
+    void ApplyLeast()
+    {
+        Size floor = new Size(Dpi.Px(340), Dpi.Px(240));
+        if (leastW <= 0 && leastH <= 0) { MinimumSize = floor; return; }
+        Size outer = SizeFromClientSize(new Size(Dpi.Px(leastW), Dpi.Px(leastH)));
+        Rectangle wa = (IsHandleCreated ? Screen.FromHandle(Handle) : Screen.PrimaryScreen).WorkingArea;
+        MinimumSize = new Size(Math.Max(floor.Width, Math.Min(outer.Width, wa.Width)),
+                               Math.Max(floor.Height, Math.Min(outer.Height, wa.Height)));
+    }
+
+    /// std.app.56: a borderless window over the whole monitor. Acted on when the app's wish changes.
+    public void SetFullScreen(bool on)
+    {
+        if (on == full) return;
+        full = on;
+        if (on)
+        {
+            stateWas = WindowState;
+            WindowState = FormWindowState.Normal;
+            boundsWas = Bounds;
+            borderWas = FormBorderStyle;
+            FormBorderStyle = FormBorderStyle.None;
+            Bounds = Screen.FromHandle(Handle).Bounds;
+        }
+        else
+        {
+            FormBorderStyle = borderWas;
+            Bounds = boundsWas;
+            WindowState = stateWas;
+        }
+    }
+
     /// std.app.35: the size the app asks for on its first `view` line, unless AIL_APP_SIZE was set.
     public void ApplySize(int w, int h)
     {
-        if (sizeSeen) return;
+        if (sizeSeen || full) return;
         sizeSeen = true;
         if (sizeFromEnv || w < 340 || h < 240 || w > 16384 || h > 16384) return;
         startW = w; startH = h;
@@ -2396,7 +2451,7 @@ class HostForm : Form
         {
             // The window is on a monitor with another scale than the primary one.
             ClientSize = new Size(Dpi.Px(startW), Dpi.Px(startH));
-            MinimumSize = new Size(Dpi.Px(340), Dpi.Px(240));
+            ApplyLeast();
             Font = new Font(Fonts.Sans, (float)(14 * Dpi.Scale), FontStyle.Regular, GraphicsUnit.Pixel);
         }
         Chrome();
@@ -2411,7 +2466,7 @@ class HostForm : Form
             Dpi.Refresh(Handle);
             var r = (RECT)Marshal.PtrToStructure(m.LParam, typeof(RECT));
             SetBounds(r.L, r.T, r.R - r.L, r.B - r.T);
-            MinimumSize = new Size(Dpi.Px(340), Dpi.Px(240));
+            ApplyLeast();
             Font = new Font(Fonts.Sans, (float)(14 * Dpi.Scale), FontStyle.Regular, GraphicsUnit.Pixel);
             if (current != null)
             {
@@ -2464,7 +2519,7 @@ class HostForm : Form
             return;
         }
         base.WndProc(ref m);
-        if (EdgeMode.On && m.Msg == WM_NCHITTEST && (int)m.Result == HTCLIENT && WindowState == FormWindowState.Normal)
+        if (EdgeMode.On && m.Msg == WM_NCHITTEST && (int)m.Result == HTCLIENT && WindowState == FormWindowState.Normal && !full)
         {
             long l = m.LParam.ToInt64();
             Point p = PointToClient(new Point((short)(l & 0xffff), (short)((l >> 16) & 0xffff)));
@@ -2555,7 +2610,7 @@ class HostForm : Form
         if (!started)
         {
             started = true;
-            Outbox.Send("start", EdgeMode.Cat(new object[] { "screen_w", ScreenInfo.W, "screen_h", ScreenInfo.H, "scale", ScreenInfo.Scale, "sans_line", Fonts.SansLine(), "notify", true }, EdgeMode.Insets()));
+            Outbox.Send("start", EdgeMode.Cat(new object[] { "screen_w", ScreenInfo.W, "screen_h", ScreenInfo.H, "scale", Dpi.Scale, "sans_line", Fonts.SansLine(), "notify", true }, EdgeMode.Insets()));
             SendAppearance();
             Microsoft.Win32.SystemEvents.UserPreferenceChanged += delegate { SendAppearance(); };
         }
@@ -2568,6 +2623,15 @@ class HostForm : Form
             BackColor = look.Bg;
             ForeColor = look.Fg;
             Chrome();
+            // std.gfx3d.10: a program draws into a 3D view's child window, so it outlives its canvas.
+            foreach (var pair in byId)
+            {
+                var had = pair.Value as CanvasView;
+                if (had == null || had.Gpu == null) continue;
+                had.Controls.Remove(had.Gpu);
+                aside[pair.Key] = had.Gpu;
+                had.Gpu = null;
+            }
             var old = new Control[Controls.Count];
             Controls.CopyTo(old, 0);
             Controls.Clear();
@@ -2594,6 +2658,17 @@ class HostForm : Form
             }
             ResumeLayout(true);
             shape = s;
+            foreach (string id in new List<string>(aside.Keys))
+            {
+                CanvasView now = CanvasById(id);
+                if (now == null) continue; // hidden until a later tree has it again
+                GpuWindow g = aside[id];
+                aside.Remove(id);
+                now.Gpu = g;
+                now.Controls.Add(g);
+                g.Stale = true;
+                if (g.Owed) { g.Owed = false; GpuWindow.Presented(now, id); }
+            }
         }
         current = tree;
         int idx = 0;
@@ -2605,6 +2680,24 @@ class HostForm : Form
             Control c;
             if (byId.TryGetValue(wantFocus, out c) && !c.Focused) c.Focus();
         }
+    }
+
+    /// The 3D views whose canvas is not in the tree.
+    readonly Dictionary<string, GpuWindow> aside = new Dictionary<string, GpuWindow>();
+
+    /// Frees a 3D view's child window wherever it is.
+    public void DropGpu(string id)
+    {
+        GpuWindow.Remove(CanvasById(id));
+        GpuWindow g;
+        if (aside.TryGetValue(id, out g)) { aside.Remove(id); g.Free(); }
+    }
+
+    public void PresentedGpu(string id)
+    {
+        GpuWindow g;
+        if (aside.TryGetValue(id, out g)) g.Owed = true;
+        else GpuWindow.Presented(CanvasById(id), id);
     }
 
     public CanvasView CanvasFor(string id) { return CanvasById(id); }
@@ -2694,7 +2787,7 @@ class HostForm : Form
         CanvasView v = CanvasById(id);
         if (v == null) return;
         if (focus) v.Focus();
-        if (!fit) { v.Invalidate(); return; }
+        if (!fit || full) { v.Invalidate(); return; }
         int dx = Dpi.Px(w) - v.Width, dy = Dpi.Px(h) - v.Height;
         // A canvas that is the whole view (a std.gfx program) has a fixed size, so the window is
         // measured by the panel holding it. AIL_APP_SIZE wins.
@@ -2988,7 +3081,7 @@ static class Program
                     string sid = Json.Text(Json.Get(obj, "id"));
                     int sw = (int)Json.Num(Json.Get(obj, "w")), sh = (int)Json.Num(Json.Get(obj, "h"));
                     bool sfit = !false.Equals(Json.Get(obj, "fit")), sfocus = !false.Equals(Json.Get(obj, "focus"));
-                    if (Surfaces.Attach(obj)) form.BeginInvoke((Action)delegate { Views.Now(form); GpuWindow.Remove(form.CanvasFor(sid)); form.FitSurface(sid, sw, sh, sfit, sfocus); });
+                    if (Surfaces.Attach(obj)) form.BeginInvoke((Action)delegate { Views.Now(form); form.DropGpu(sid); form.FitSurface(sid, sw, sh, sfit, sfocus); });
                     else Console.Error.WriteLine("AIL App Host: cannot map the surface");
                     continue;
                 }
@@ -2998,7 +3091,7 @@ static class Program
                     string gid = Json.Text(Json.Get(obj, "id"));
                     int gw = (int)Json.Num(Json.Get(obj, "w")), gh = (int)Json.Num(Json.Get(obj, "h"));
                     bool gfit = !false.Equals(Json.Get(obj, "fit")), gfocus = !false.Equals(Json.Get(obj, "focus"));
-                    form.BeginInvoke((Action)delegate { Views.Now(form); form.FitSurface(gid, gw, gh, gfit, gfocus); GpuWindow.Attach(form.CanvasFor(gid), win); });
+                    form.BeginInvoke((Action)delegate { Views.Now(form); form.FitSurface(gid, gw, gh, gfit, gfocus); form.DropGpu(gid); GpuWindow.Attach(form.CanvasFor(gid), win); });
                     continue;
                 }
                 if (kind == "viewoff")
@@ -3009,7 +3102,7 @@ static class Program
                     {
                         Views.Now(form);
                         CanvasView c = form.CanvasFor(oid);
-                        GpuWindow.Remove(c);
+                        form.DropGpu(oid);
                         Surfaces.Remove(oid);
                         if (c != null) c.Invalidate();
                     });
@@ -3025,7 +3118,7 @@ static class Program
                 if (kind == "gpupresented")
                 {
                     string pid = Json.Text(Json.Get(obj, "id"));
-                    form.BeginInvoke((Action)delegate { Views.For(form, pid); GpuWindow.Presented(form.CanvasFor(pid), pid); });
+                    form.BeginInvoke((Action)delegate { Views.For(form, pid); form.PresentedGpu(pid); });
                     continue;
                 }
                 if (kind == "text")
@@ -3098,11 +3191,15 @@ static class Program
                 firstMenus = null;
                 object zobj = Json.Get(obj, "size");
                 int zw = (int)Json.Num(Json.Get(zobj, "w")), zh = (int)Json.Num(Json.Get(zobj, "h"));
+                object least = Json.Get(obj, "min");
+                int lw = (int)Json.Num(Json.Get(least, "w")), lh = (int)Json.Num(Json.Get(least, "h"));
+                bool full = Json.Flag(Json.Get(obj, "fullscreen"));
                 Node tree = Node.Decode(Json.Get(obj, "tree"));
                 viewSeq++;
                 var job = new Views.Job();
                 job.Title = title; job.Focus = focus; job.Hover = hover; job.Edge = edge; job.Drops = drops;
                 job.Menus = early; job.W = zw; job.H = zh; job.Tree = tree; job.Seq = viewSeq;
+                job.LeastW = lw; job.LeastH = lh; job.Full = full;
                 // Only the newest waiting view is drawn (std.app.40).
                 Views.Offer(form, job);
             }

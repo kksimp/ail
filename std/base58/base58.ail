@@ -18,29 +18,64 @@ ALPHA := "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 fn u8_of(n int) u8
     n.to_u8()
 
+# The number is held in limbs and fed several digits at a time, so the two loops (each
+# squared in the length) run about twenty times fewer steps than a digit at a time would.
+# `limb * 2^32` and `limb * 58^5` both fit an `int`.
+
+## Five Base58 digits.
+FIVE := 656356768
+
+## One 32-bit limb.
+LIMB := 4294967296
+
+## `limbs` (least first, each below `base`) times `scale` plus `add`, in place.
+fn feed(mut limbs List[int], base int, scale int, add int)
+    mut carry := add
+    for j in 0..limbs.len()
+        carry += limbs[j] * scale
+        limbs[j] = carry % base
+        carry = carry / base
+    while carry > 0
+        limbs.push(carry % base)
+        carry = carry / base
+
+## The `limbs` as `width` digits of `radix` each, least first, without the zeros at the top.
+fn split(limbs List[int], width int, radix int) List[int]
+    mut out := List[int]()
+    for limb in limbs
+        mut v := limb
+        for _ in 0..width
+            out.push(v % radix)
+            v = v / radix
+    while out.len() > 0 and out[out.len() - 1] == 0
+        _ := out.pop()
+    out
+
 ## The Base58 text of `data`: each leading zero byte is a `1`; the rest is the
 ## number the bytes make, in base 58 (std.base58.1).
 pub fn encode(data bytes) str
     mut zeros := 0
     mut started := false
     mut digits := List[int]()
+    mut add := 0
+    mut scale := 1
     for b in data
         if not started and b.to_int() == 0
             zeros += 1
             continue
         started = true
-        mut carry := b.to_int()
-        for j in 0..digits.len()
-            carry += digits[j] * 256
-            digits[j] = carry % 58
-            carry = carry / 58
-        while carry > 0
-            digits.push(carry % 58)
-            carry = carry / 58
+        add = add * 256 + b.to_int()
+        scale *= 256
+        if scale == LIMB
+            feed(mut digits, FIVE, scale, add)
+            add = 0
+            scale = 1
+    if scale > 1
+        feed(mut digits, FIVE, scale, add)
     mut out := List[str]()
     for _ in 0..zeros
         out.push("1")
-    for d in digits.reversed()
+    for d in split(digits, 5, 58).reversed()
         out.push(ALPHA.slice(d, d + 1))
     out.join("")
 
@@ -50,6 +85,8 @@ pub fn decode(text str) bytes ! Base58Error
     mut zeros := 0
     mut started := false
     mut acc := List[int]()
+    mut add := 0
+    mut scale := 1
     for c in text.chars()
         v := ALPHA.find(c.to_str()) else return Base58Error(
             kind: Base58Kind.BadChar,
@@ -59,17 +96,17 @@ pub fn decode(text str) bytes ! Base58Error
             zeros += 1
             continue
         started = true
-        mut carry := v
-        for j in 0..acc.len()
-            carry += acc[j] * 58
-            acc[j] = carry % 256
-            carry = carry / 256
-        while carry > 0
-            acc.push(carry % 256)
-            carry = carry / 256
+        add = add * 58 + v
+        scale *= 58
+        if scale == FIVE
+            feed(mut acc, LIMB, scale, add)
+            add = 0
+            scale = 1
+    if scale > 1
+        feed(mut acc, LIMB, scale, add)
     mut out := List[u8]()
     for _ in 0..zeros
         out.push(u8_of(0))
-    for d in acc.reversed()
+    for d in split(acc, 4, 256).reversed()
         out.push(u8_of(d))
     bytes.from_list(out)

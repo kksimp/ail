@@ -93,7 +93,8 @@ fn main() !
 
 **std.barcode.8** — `decode(widths)` reads a barcode from measured widths:
 alternating bar and space, starting and ending with a bar, in any unit and
-with no quiet zone. Details: [below](#more-on-stdbarcode8). *(ADR 1279)*
+with no quiet zone. A width that is not from 1 to 1000000000000 is
+`NotFound`. Details: [below](#more-on-stdbarcode8). *(ADR 1279)*
 
 ```ail tool=run,FILE expect=Code128,Hello123456 rules=std.barcode.8
 fn main() !

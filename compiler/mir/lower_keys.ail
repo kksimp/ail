@@ -2,7 +2,7 @@
 ## keys. The table's key kind is then a string object, the key's shape, which
 ## `compiler/rt/native/map.ail` walks to hash and compare keys. `i` is a word
 ## (int, char, bool), `f` a float, `s` a string, `L` and the shape of its
-## elements a list (`b` elements are bytes), `S` n `;` and n shapes a struct
+## elements a list (`b` elements are bytes, `h` two bytes, `w` four), `S` n `;` and n shapes a struct
 ## or tuple, `E` n `;` and n variants `V` m `;` and m shapes an enum, `O` and
 ## a shape an optional, `@` n `;` the shape at offset n (a recursive type),
 ## `_` a field that `impl Hash ... uses` leaves out (trait.hash.1).
@@ -26,6 +26,14 @@ fn Lower.shape_from(self, t Ty, outer List[str], offs List[int], base int) str
         Float => "f"
         Str | Bytes => "s"
         List(e) =>
+            # The slots of a list of small numbers are 1, 2 or 4 bytes (native-abi.md §2).
+            size := e.elem_bytes()
+            if size == 1
+                return "Lb"
+            if size == 2
+                return "Lh"
+            if size == 4 and e != Ty.F32
+                return "Lw"
             inner := self.shape_from(e, outer, offs, base + 1)
             if inner == ""
                 return ""

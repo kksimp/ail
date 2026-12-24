@@ -225,7 +225,7 @@ child is `n`, and nothing is above, beside or after `n`. `enum XValue` is `Nodes
 `Str(value str)`, `Num(value float)` or `Bool(value bool)`. A node-set is in document order with no
 repeats; an attribute is a text node holding its value (`std.xml.7`). `n.select(expr) List[Node] !
 XPathError` is the node-set of an expression that has one, and the error kind `BadType` otherwise.
-`v.string()` is the XPath string of a value: the first node's text, a number without a trailing `.0`,
+`v.string()` is the XPath string of a value: the first node's text, a number with no trailing `.0` and no exponent,
 `true` or `false`. *(ADR 1300)*
 
 ```ail rules=std.xml.17
@@ -317,7 +317,8 @@ fn main() !
 character of the expression where the reader stopped (0 for a fault found in a value). `XPathKind` is
 `BadPath` (not valid XPath 1.0, or a wrong argument count), `Unsupported` (`std.xml.20`), `BadPrefix`
 (`std.xml.21`) and `BadType` (a step, `|`, `count` or `sum` on a value that is not a node-set; `select`
-on an expression that is not one). *(ADR 1300)*
+on an expression that is not one). An expression of more than 10 000 tokens, or with `(` and `[` nested
+more than 100 deep, is `BadPath`: reading and running it would exhaust the stack. *(ADR 1300)*
 
 ```ail rules=std.xml.22
 fn main() !

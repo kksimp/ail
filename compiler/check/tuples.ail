@@ -12,6 +12,18 @@ fn is_hidden(n str) bool
         Tuple(xs) => xs
         _ => none
 
+## The expected type `want` of an element with what the call has not inferred yet taken from the
+## element's own type `got`, so that `first((1, "a"))` binds `first`'s type parameters (gen.infer.1).
+@allow("expr.match.3") fn filled(want Ty, got Ty) Ty
+    if not has_unknown(want)
+        return want
+    match want
+        Opt(x) =>
+            match got
+                Opt(y) => Ty.Opt(filled(x, y))
+                _ => Ty.Opt(filled(x, got))
+        _ => got
+
 ## `(a, b, ...)` (type.tuple.2): each element against the expected element
 ## type, so `(1, none)` can be a `(int, str?)`.
 @allow("expr.match.3") fn Checker.tuple_lit(mut self, items List[ast.Expr], expect Ty?) Ty
@@ -40,7 +52,7 @@ fn is_hidden(n str) bool
         no_unique(t, expr_pos(e), "an element of a tuple")
         if wt := w
             if accepts(wt, t)
-                elems.push(wt)
+                elems.push(filled(wt, t))
                 continue
         elems.push(if t == Ty.Never then Ty.Unknown else t)
     Ty.Tuple(elems)

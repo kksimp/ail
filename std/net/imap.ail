@@ -105,9 +105,23 @@ fn first_line(item bytes) str
     item[0..i].text()
 
 fn unquote(s str) str
-    if s.len() >= 2 and s.starts_with("\"") and s.ends_with("\"")
-        return s.slice(1, s.len() - 1).replace("\\\"", "\"").replace("\\\\", "\\")
-    s
+    if s.len() < 2 or not s.starts_with("\"") or not s.ends_with("\"")
+        return s
+    unescape(s.slice(1, s.len() - 1))
+
+## `\x` as `x`, for any character (quoted pairs, RFC 5322 section 3.2.1).
+fn unescape(s str) str
+    if not s.contains("\\")
+        return s
+    mut out := List[str]()
+    mut esc := false
+    for c in s.chars()
+        if c == '\\' and not esc
+            esc = true
+            continue
+        esc = false
+        out.push(c.to_str())
+    out.join("")
 
 # ---- modified UTF-7 mailbox names (RFC 3501 section 5.1.3) ----
 
@@ -1413,67 +1427,81 @@ fn header_raw(hs List[Header], name str) str
 
 ## imap.mime.2: RFC 2047 encoded words (`=?UTF-8?B?...?=`, `=?ISO-8859-1?Q?...?=`)
 ## replaced by their text; the blank between two of them is dropped. Text that
-## has none stays as it is.
+## has none stays as it is. Neighbours in one charset are joined before they are read, as
+## senders cut a character's bytes over two words.
 pub fn decode_words(s str) str
     if not s.contains("=?")
         return s
     mut out := List[str]()
+    mut held := List[bytes]()
+    mut charset := ""
     mut rest := s
-    mut after_word := false
     while true
         at := rest.find("=?") else break
         before := rest.slice(0, at)
         tail := rest.slice(at + 2, rest.len())
-        w := one_word(tail)
-        if w.ok
-            if not (after_word and before.trim() == "")
-                out.push(before)
-            out.push(w.text)
-            rest = w.rest
-            after_word = true
-        else
+        w := one_word(tail) else
+            out.push(charset_text(charset, bytes.concat(held)))
+            held.clear()
             out.push(before)
             out.push("=?")
             rest = tail
-            after_word = false
+            continue
+        blank := held.len() > 0 and before.trim() == ""
+        if not blank or w.charset != charset
+            out.push(charset_text(charset, bytes.concat(held)))
+            held.clear()
+        if not blank
+            out.push(before)
+        held.push(w.data)
+        charset = w.charset
+        rest = w.rest
+    out.push(charset_text(charset, bytes.concat(held)))
     out.push(rest)
     out.join("")
 
 struct Word
-    ok bool
-    text str
+    charset str
+    data bytes
     rest str
 
 ## `charset?enc?text?=` and what follows it.
-fn one_word(t str) Word
-    bad := Word(ok: false, text: "", rest: "")
-    c1 := t.find("?") else -1
+fn one_word(t str) Word?
+    c1 := t.find("?")?
     if c1 < 1
-        return bad
-    mut charset := t.slice(0, c1)
+        return none
+    mut charset := t.slice(0, c1).to_lower()
     star := charset.find("*") else -1
     if star > 0
         charset = charset.slice(0, star)
     rem := t.slice(c1 + 1, t.len())
     if rem.len() < 3 or rem.slice(1, 2) != "?"
-        return bad
+        return none
     enc := rem.slice(0, 1).to_upper()
     body := rem.slice(2, rem.len())
-    stop := body.find("?=") else -1
-    if stop < 0
-        return bad
+    stop := body.find("?=")?
     text := body.slice(0, stop)
     rest := body.slice(stop + 2, body.len())
     if enc == "B"
-        return Word(ok: true, text: charset_text(charset, b64_bytes(text)), rest: rest)
+        return Word(charset: charset, data: b64_bytes(text), rest: rest)
     if enc == "Q"
-        return Word(
-            ok: true,
-            text: charset_text(charset, qp_decode(text.to_bytes(), true)),
-            rest: rest,
-        )
-    bad
+        return Word(charset: charset, data: qp_decode(text.to_bytes(), true), rest: rest)
+    none
 
+## Whether only blanks stand between `i` and the end of the line; the place after that line end, or -1.
+fn blank_to_eol(body bytes, i int) int
+    n := body.len()
+    mut k := i
+    while k < n and (body[k].to_int() == 32 or body[k].to_int() == 9)
+        k += 1
+    if k + 1 < n and body[k].to_int() == 13 and body[k + 1].to_int() == 10
+        return k + 2
+    if k < n and body[k].to_int() == 10
+        return k + 1
+    if k == n then n else -1
+
+## Quoted-printable (RFC 2045 section 6.7): `=XX`, soft line breaks, and no blanks at the end of a
+## line, which a mail server may have added (rule 3). `header` is the Q encoding of RFC 2047.
 fn qp_decode(body bytes, header bool) bytes
     mut out := List[u8]()
     n := body.len()
@@ -1481,11 +1509,9 @@ fn qp_decode(body bytes, header bool) bytes
     while i < n
         c := body[i].to_int()
         if c == 61
-            if i + 1 < n and body[i + 1].to_int() == 10
-                i += 2
-                continue
-            if i + 2 < n and body[i + 1].to_int() == 13 and body[i + 2].to_int() == 10
-                i += 3
+            soft := if header then -1 else blank_to_eol(body, i + 1)
+            if soft >= 0
+                i = soft
                 continue
             if i + 2 < n
                 h := hex_val(body[i + 1].to_int())
@@ -1496,6 +1522,14 @@ fn qp_decode(body bytes, header bool) bytes
                     continue
             out.push(61)
             i += 1
+            continue
+        if not header and (c == 32 or c == 9)
+            mut k := i
+            while k < n and (body[k].to_int() == 32 or body[k].to_int() == 9)
+                k += 1
+            if blank_to_eol(body, k) < 0
+                out.extend(body[i..k].to_list())
+            i = k
             continue
         if header and c == 95
             out.push(32)
@@ -1588,17 +1622,17 @@ fn pct_bytes(s str) bytes
             i += 1
     bytes.from_list(out)
 
+## The charset of `charset'lang'%XX...` and what follows the language.
+fn charset_of(v str)(str, str)?
+    q1 := v.find("'")?
+    rest := v.slice(q1 + 1, v.len())
+    q2 := rest.find("'")?
+    (v.slice(0, q1), rest.slice(q2 + 1, rest.len()))
+
 ## `charset'lang'%XX...` as text.
 fn ext_value(v str) str
-    q1 := v.find("'") else -1
-    if q1 < 0
-        return v
-    charset := v.slice(0, q1)
-    rest := v.slice(q1 + 1, v.len())
-    q2 := rest.find("'") else -1
-    if q2 < 0
-        return v
-    charset_text(charset, pct_bytes(rest.slice(q2 + 1, rest.len())))
+    cut := charset_of(v) else return v
+    charset_text(cut.0, pct_bytes(cut.1))
 
 fn resolve_params(raw Map[str, str]) Map[str, str]
     mut out := Map[str, str]()
@@ -1615,24 +1649,25 @@ fn resolve_params(raw Map[str, str]) Map[str, str]
         if v := raw.get("{base}*")
             out[base] = ext_value(v)
             continue
-        mut pieces := List[str]()
+        # Only the pieces marked with a `*` of their own are percent-encoded (RFC 2231 section 4.1).
+        mut data := List[bytes]()
+        mut charset := "utf-8"
         mut i := 0
         while true
-            a := raw.get("{base}*{i}*") else ""
-            b := raw.get("{base}*{i}") else ""
-            if raw.contains("{base}*{i}*")
-                pieces.push(a)
-            elif raw.contains("{base}*{i}")
-                pieces.push(b)
+            if v := raw.get("{base}*{i}*")
+                mut text := v
+                if i == 0
+                    if cut := charset_of(v)
+                        charset = cut.0
+                        text = cut.1
+                data.push(pct_bytes(text))
+            elif v := raw.get("{base}*{i}")
+                data.push(v.to_bytes())
             else
                 break
             i += 1
-        if pieces.len() > 0
-            joined := pieces.join("")
-            mut text := joined
-            if raw.contains("{base}*0*")
-                text = ext_value(joined)
-            out[base] = text
+        if i > 0
+            out[base] = charset_text(charset, bytes.concat(data))
     out
 
 ## imap.mime.3: parses a header value of the form `type/subtype; name=value`.
@@ -1653,8 +1688,10 @@ pub fn parse_content_type(v str) ContentType
     for i in 1..pieces.len()
         p := pieces[i]
         eq := p.find("=") else -1
-        if eq > 0
-            raw[p.slice(0, eq).trim().to_lower()] = unquote(p.slice(eq + 1, p.len()).trim())
+        name := if eq > 0 then p.slice(0, eq).trim().to_lower() else ""
+        # A name given twice keeps its first value, as in browsers and most mail readers.
+        if name != "" and not raw.contains(name)
+            raw[name] = unquote(p.slice(eq + 1, p.len()).trim())
     ContentType(kind: kind, subtype: sub, params: resolve_params(raw))
 
 # ---- addresses in headers ----
@@ -1662,65 +1699,116 @@ pub fn parse_content_type(v str) ContentType
 fn strip_angle(s str) str
     s.replace("<", "").replace(">", "").trim()
 
-fn one_address(piece str) Address?
-    t := piece.trim()
-    if t.ends_with(">") and t.contains("<")
-        lt := t.rfind("<") else 0
-        addr := t.slice(lt + 1, t.len() - 1).trim()
-        if not addr.contains("@")
-            return none
-        return Address(name: decode_words(unquote(t.slice(0, lt).trim())), addr: addr)
-    mut name := ""
-    mut addr := t
-    open := t.find("(") else -1
-    close := t.rfind(")") else -1
-    if open >= 0 and close > open
-        name = t.slice(open + 1, close).trim()
-        addr = t.slice(0, open).trim()
-    if not addr.contains("@") or addr.contains(" ")
+## An address header read up to the next mailbox: the words outside `<...>`, as written and with the
+## quotes taken off, the last comment, and what stood in `<...>`.
+struct AddressReader
+    cs List[char]
+    pos int
+    bare List[str]
+    phrase List[str]
+    comment str
+    angle str?
+
+## The text from `pos`, which holds `open`, through its `close`, and `pos` after it. A `\` hides the
+## next character. Comments nest.
+fn AddressReader.span(mut self, open char, close char) str
+    start := self.pos
+    mut depth := 0
+    while self.pos < self.cs.len()
+        c := self.cs[self.pos]
+        self.pos += 1
+        if c == '\\'
+            self.pos = (self.pos + 1).min(self.cs.len())
+        elif c == close and (depth == 1 or open == close) and self.pos > start + 1
+            break
+        elif c == close
+            depth -= 1
+        elif c == open
+            depth += 1
+    self.cs[start..self.pos].join("")
+
+## The mailbox read so far, if it is one, and a fresh start.
+fn AddressReader.take(mut self) Address?
+    raw := self.bare.join("").trim()
+    outside := [w for w in self.bare if not w.starts_with("\"")].join("").trim()
+    phrase := self.phrase.join("").trim()
+    comment := self.comment
+    angle := self.angle
+    self.clear()
+    mut addr := raw
+    mut name := comment
+    if a := angle
+        addr = a
+        name = if phrase == "" then comment else phrase
+    elif outside.contains(" ") or outside.contains("\t")
+        return none
+    if not addr.contains("@")
         return none
     Address(name: decode_words(name), addr: addr)
 
+fn AddressReader.clear(mut self)
+    self.bare.clear()
+    self.phrase.clear()
+    self.comment = ""
+    self.angle = none
+
 ## imap.mime.5: the addresses of a header value such as `To` or `Cc`:
 ## `Ann <ann@example.com>, "Doe, Jo" <jo@example.com>, bob@example.com`. Names
-## are decoded (`decode_words`); groups and text that is not an address are
-## skipped.
+## are decoded (`decode_words`); of a group (`Team: a@x, b@x;`) the members are given; text that is not
+## an address is skipped.
 pub fn parse_addresses(s str) List[Address]
     mut out := List[Address]()
-    mut cur := List[str]()
-    mut in_q := false
-    mut esc := false
-    mut angle := false
-    mut paren := 0
-    for c in s.chars()
-        if in_q
-            cur.push(c.to_str())
-            if esc
-                esc = false
-            elif c == '\\'
-                esc = true
-            elif c == '"'
-                in_q = false
-            continue
+    mut r := AddressReader(cs: s.chars(), pos: 0, bare: [], phrase: [], comment: "", angle: none)
+    while r.pos < r.cs.len()
+        c := r.cs[r.pos]
         if c == '"'
-            in_q = true
-        elif c == '<'
-            angle = true
-        elif c == '>'
-            angle = false
+            q := r.span('"', '"')
+            r.bare.push(q)
+            r.phrase.push(unquote(q))
         elif c == '('
-            paren += 1
-        elif c == ')' and paren > 0
-            paren -= 1
-        if c == ',' and not angle and paren == 0
-            if a := one_address(cur.join(""))
+            q := r.span('(', ')')
+            r.comment = unescape(q.strip_prefix("(") else q)
+            r.comment = (r.comment.strip_suffix(")") else r.comment).trim()
+        elif c == '['
+            r.bare.push(r.span('[', ']'))
+        elif c == '<'
+            r.pos += 1
+            r.angle = r.angle_text()
+        elif c == ',' or c == ';'
+            r.pos += 1
+            if a := r.take()
                 out.push(a)
-            cur = List[str]()
-            continue
-        cur.push(c.to_str())
-    if a := one_address(cur.join(""))
+        elif c == ':'
+            # The name of a group.
+            r.pos += 1
+            r.clear()
+        else
+            r.pos += 1
+            r.bare.push(c.to_str())
+            r.phrase.push(c.to_str())
+    if a := r.take()
         out.push(a)
     out
+
+## The address in `<...>`, from after the `<`: no blanks outside quotes, and no source route (`@a,@b:`).
+fn AddressReader.angle_text(mut self) str
+    mut out := List[str]()
+    while self.pos < self.cs.len() and self.cs[self.pos] != '>'
+        c := self.cs[self.pos]
+        if c == '"'
+            out.push(self.span('"', '"'))
+        elif c == '['
+            out.push(self.span('[', ']'))
+        elif c == '('
+            _ := self.span('(', ')')
+        else
+            self.pos += 1
+            if c == ':' and out.len() > 0 and out[0] == "@"
+                out.clear()
+            elif not c.is_space()
+                out.push(c.to_str())
+    self.pos = (self.pos + 1).min(self.cs.len())
+    out.join("")
 
 # ---- messages ----
 
@@ -1764,7 +1852,7 @@ pub struct Mail
 ## imap.mime.6: the first value of the header, decoded (`decode_words`), empty when absent.
 ## The name is matched in any case.
 pub fn Mail.header(self, name str) str
-    decode_words(header_raw(self.headers, name)).trim()
+    decode_words(header_raw(self.headers, name))
 
 ## Every value of the header, in order, decoded.
 pub fn Mail.header_all(self, name str) List[str]
@@ -1772,7 +1860,7 @@ pub fn Mail.header_all(self, name str) List[str]
     mut out := List[str]()
     for h in self.headers
         if h.name.to_lower() == want
-            out.push(decode_words(h.value).trim())
+            out.push(decode_words(h.value))
     out
 
 pub fn Mail.subject(self) str
@@ -1826,9 +1914,12 @@ fn split_multipart(body bytes, boundary str) List[bytes]
         while line_end < n and body[line_end].to_int() != 10
             line_end += 1
         if starts_at(body, pos, delim)
-            after := pos + delim.len()
-            mut c := if after < n then body[after].to_int() else 10
-            if c == 13 or c == 10 or c == 32 or c == 9 or c == 45
+            # Nothing but blanks may follow: `--a-1` is not a boundary of `a`.
+            mut after := pos + delim.len()
+            last := starts_at(body, after, b"--")
+            if last
+                after += 2
+            if blank_to_eol(body, after) >= 0
                 if start >= 0
                     mut e := pos
                     if e > start and body[e - 1].to_int() == 10
@@ -1836,8 +1927,7 @@ fn split_multipart(body bytes, boundary str) List[bytes]
                     if e > start and body[e - 1].to_int() == 13
                         e -= 1
                     pieces.push(body[start..e])
-                if c == 45 and starts_at(body, after, b"--")
-                    closed = true
+                closed = last
                 start = if line_end < n then line_end + 1 else n
         pos = line_end + 1
     if start >= 0 and not closed and start < n
@@ -1864,7 +1954,8 @@ fn make_part(headers List[Header], ct ContentType, body bytes, path str) Part
     Part(
         path: path,
         content_type: ct.media(),
-        charset: ct.params.get("charset") else "",
+        # `us-ascii (Plain text)`: a comment may follow the name.
+        charset: (ct.params.get("charset") else "").split("(")[0].trim(),
         filename: decode_words(filename),
         content_id: strip_angle(header_raw(headers, "content-id")),
         disposition: disposition,
@@ -1872,17 +1963,32 @@ fn make_part(headers List[Header], ct ContentType, body bytes, path str) Part
         data: decode_transfer(enc, body),
     )
 
-fn walk(raw bytes, path str, depth int) List[Part]
+## The leaves of an entity; `kind` is its type when it names none.
+fn walk(raw bytes, path str, depth int, kind str) List[Part]
     sp := split_entity(raw)
     headers := parse_headers(sp.head)
-    ct := parse_content_type(header_raw(headers, "content-type"))
+    mut ct := parse_content_type(header_raw(headers, "content-type"))
+    if header_raw(headers, "content-type") == ""
+        ct = parse_content_type(kind)
+    elif ct.subtype == "" or ct.kind == ""
+        # RFC 2045 section 5.2: what can't be read is plain text.
+        ct.kind = "text"
+        ct.subtype = "plain"
     boundary := ct.params.get("boundary") else ""
     mut out := List[Part]()
     if ct.kind == "multipart" and boundary != "" and depth < 16
         pieces := split_multipart(sp.body, boundary)
+        if pieces.len() == 0
+            and sp.body.find("--{boundary}".to_bytes()) == none
+            and sp.body.text().trim() != ""
+            # The boundary never comes: the text is still given.
+            out.push(make_part(headers, ct, sp.body, if path == "" then "1" else path))
+            return out
         for i in 0..pieces.len()
             child := if path == "" then "{i + 1}" else "{path}.{i + 1}"
-            for p in walk(pieces[i], child, depth + 1)
+            # RFC 2046 section 5.1.5.
+            inner := if ct.subtype == "digest" then "message/rfc822" else "text/plain"
+            for p in walk(pieces[i], child, depth + 1, inner)
                 out.push(p)
         return out
     out.push(make_part(headers, ct, sp.body, if path == "" then "1" else path))
@@ -1897,4 +2003,4 @@ fn walk(raw bytes, path str, depth int) List[Part]
 ## may be CRLF or LF.
 pub fn parse_mail(raw bytes) Mail
     sp := split_entity(raw)
-    Mail(headers: parse_headers(sp.head), parts: walk(raw, "", 0))
+    Mail(headers: parse_headers(sp.head), parts: walk(raw, "", 0, "text/plain"))

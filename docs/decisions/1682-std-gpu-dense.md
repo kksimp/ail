@@ -158,3 +158,19 @@ step (no memory traffic) saves less than a tenth: what is left is work inside th
 - **Splitting the weights too**, for bf16's range: rejected, a third product at least for models whose bf16 weights rarely fall below 2^-14; they are rounded to half.
 - **`split` on Metal**: no tensor cores there, and f32 tiles are as fast as `half`'s.
 - **`split` by default**: a sum loses f32's last digits, and the range ends at 65504.
+
+## Amendment, 2026-12-23: 64 x 64 tiles on Metal (kksimp/ail#3001)
+
+On Metal a product of more than 64 tokens takes tiles of 64 tokens by 64 rows, with the loops of a step unrolled
+(`DN_UNSTEP`). Measured by ail-llm on an M2 (a 17-layer network of width 768, 3,444 tokens, f16 weights; whole pass):
+32 x 64 as it was 704 ms, 32 x 64 unrolled 683 ms, 64 x 64 unrolled 602 to 658 ms, with the same output. Without the
+unrolling 64 x 64 is 3.4 times slower: its four accumulators along the tokens are indexed by a variable.
+
+- **64 x 64 from 33 tokens**: rejected after the M2 run of 2026-12-23 (a layer of width 1,280, old tile to new, ms): 64
+  tokens f16 1.98 to 2.32 and bf16 2.20 to 2.40, slower by 9 to 17%; 512 tokens 12.03 to 11.37; 1,500 tokens f16 34.02 to
+  32.63 and bf16 41.95 to 39.14, faster by 2 to 7%. So 32 x 64 stays up to 64 tokens.
+- **64 x 64 for every product over 64 tokens**: rejected, it makes up to 32 tokens more than 32 x 64 does. `Product.pick` keeps
+  32 x 64 where those are over a sixteenth of `ntok`. The sixteenth is a guess from the table above, not measured.
+- **64 x 128 with 8 SIMD groups** (585 ms): left out, the packed product of std.gpu.71 is faster than both.
+- **The unrolling for `std.gpu.conv`'s 2-D product too**: left off (`DN_UNSTEP` 0 there), nobody measured it.
+- `AIL_GPU_TILE=32x64` on Metal takes the old tile, to compare. `half`, `gelu` and `bf16` kinds were not measured.
