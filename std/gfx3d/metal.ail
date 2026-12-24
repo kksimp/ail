@@ -215,6 +215,7 @@ SHADERS := """
         float4 sampled = picture.sample(smooth, in.uv);
         float3 n = normalize(in.n);
         float cut = in.mat.w;
+    #ifndef LEAN
         if (cut < 0.0) \{
             // The sky (std.gfx3d.56): the surroundings at their sharpest along
             // the line of sight, graded as light is and clear of fog.
@@ -230,6 +231,7 @@ SHADERS := """
             if (f.flags.y > 0.5) sky = sky.bgr;
             return float4(sky, f.flags.w > 1.5 ? 1.0 : f.flags.w);
         }
+    #endif
         int maps = int(in.mat.z + 0.5);
         // Ground layers (std.gfx3d.34): `picture` is the first, `bumps` the
         // weights, and mat.w how often the layers repeat.
@@ -302,6 +304,7 @@ SHADERS := """
         }
         // A sky's light: less of it from below (std.gfx3d.44).
         float3 lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share);
+    #ifndef LEAN
         // The surroundings' light from where the surface faces
         // (std.gfx3d.60): extra.x is how much, sky.z their blurriest copy.
         if (f.extra.x > 0.0 && f.sky.z >= 0.0) \{
@@ -309,6 +312,7 @@ SHADERS := """
             if (f.haze.w > 0.5) soft = pow(soft, float3(2.2));
             lit += soft * f.extra.x;
         }
+    #endif
         float3 added = float3(0.0);
         float3 mirrored = float3(0.0);
         float shine = in.mat.x;
@@ -335,6 +339,7 @@ SHADERS := """
                 float facing = dot(n, l);
                 if (facing <= 0.0 && through <= 0.0) continue;
                 float fade = (1.0 - far / reach) * (1.0 - far / reach);
+    #ifndef LEAN
                 if (k < casting && reach > 0.05) \{
                     // The first lamps cast shadows (std.gfx3d.58): the 9 texels
                     // around the place in the lamp's square that faces it
@@ -374,6 +379,7 @@ SHADERS := """
                         fade *= seen / 9.0;
                     }
                 }
+    #endif
                 float3 c = lamps[k].color.rgb * fade;
                 if (facing <= 0.0) \{
                     added += c * (-facing * through);
@@ -395,6 +401,7 @@ SHADERS := """
             float grazing = 1.0 - max(facing_eye, 0.0);
             float high_up = min(max(0.5 + (2.0 * facing_eye * n.y - sight.y) * (0.5 + 0.125 * gloss), 0.0), 1.0);
             float3 seen_sky = in.ambient - f.more.yzw * (1.0 - high_up);
+    #ifndef LEAN
             if (f.sky.z >= 0.0) \{
                 // Surroundings stand in for the two colors (std.gfx3d.50), at
                 // the copy gfx3d.mirror_level names, in linear light under a grade.
@@ -402,6 +409,7 @@ SHADERS := """
                 seen_sky = around.sample(smooth, n * (2.0 * facing_eye) - sight, level(dull * dull * f.sky.z)).rgb;
                 if (f.haze.w > 0.5) seen_sky = pow(seen_sky, float3(2.2));
             }
+    #endif
             mirrored += seen_sky
                         * (f.sky.x * shine * (0.25 + 0.75 * grazing * grazing * grazing * grazing * grazing));
         }
@@ -1255,7 +1263,7 @@ pub fn open() Metal ! MetalError
         library = msg3(
             device,
             "newLibraryWithSource:options:error:",
-            ns_string(SHADERS),
+            ns_string(lean_or_not(SHADERS)),
             0,
             address(mem.cast(err, 0.to_u8())),
         )
@@ -1994,7 +2002,7 @@ pub fn Metal.add_shader(mut self, code List[int]) ! MetalError
         library = msg3(
             self.device,
             "newLibraryWithSource:options:error:",
-            ns_string(shader_source(code)),
+            ns_string(lean_or_not(shader_source(code))),
             0,
             address(mem.cast(err, 0.to_u8())),
         )
@@ -2011,6 +2019,14 @@ pub fn Metal.add_shader(mut self, code List[int]) ! MetalError
 
 ## The source of the mesh shaders in which the shader with `code` gives the
 ## surface its color.
+## A trial (not for merging): with `AIL_3D_TRY=lean` the mesh shader is built
+## without the code of the sky, the surroundings' light and mirror image and
+## the lamps' shadows, to time what that code costs a frame that uses none.
+fn lean_or_not(source str) str
+    if (env.get("AIL_3D_TRY") else "").contains("lean")
+        return "#define LEAN 1\n{source}"
+    source
+
 pub fn shader_source(code List[int]) str
     head := "static float3 shade(float2 uv, float3 at, float3 normal, float3 color,"
     function := "{head} float4 knobs, float4 more) \{ {shader_body(code)} }"
