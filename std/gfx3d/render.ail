@@ -402,30 +402,44 @@ pub fn Renderer.set_detail(mut self, mesh int, levels List[gfx3d.Detail]) ! Rend
         self.details.push([])
     self.details[mesh] = levels
 
+## The mesh an item of `mesh` at `at` is drawn with when seen from `eye` (std.gfx3d.52).
+fn Renderer.level(self, mesh int, at gfx3d.Vec3, eye gfx3d.Vec3) int
+    if mesh < 0 or mesh >= self.details.len() or self.details[mesh].len() == 0
+        return mesh
+    far := at.minus(eye).length()
+    mut wanted := mesh
+    for level in self.details[mesh]
+        if far >= level.from
+            wanted = level.mesh else -1
+    wanted
+
 ## Gives each item of `shown` the mesh its distance asks for (std.gfx3d.52).
 fn Renderer.detail(self, mut shown gfx3d.Scene)
     if self.details.len() == 0
         return
     eye := shown.camera.eye() else return
     for i in 0..shown.items.len()
-        mesh := shown.items[i].mesh
-        if mesh < 0 or mesh >= self.details.len() or self.details[mesh].len() == 0
-            continue
-        far := shown.items[i].at.minus(eye).length()
-        mut wanted := mesh
-        for level in self.details[mesh]
-            if far >= level.from
-                wanted = level.mesh else -1
-        if wanted != mesh
+        wanted := self.level(shown.items[i].mesh, shown.items[i].at, eye)
+        if wanted != shown.items[i].mesh
             shown.items[i].mesh = wanted
 
-## Whether `scene` is drawn other than as it is given: with levels of detail,
-## with something `clean` would take off it, with a sky. A scene
+## Whether `detail` would change an item of `scene`: one stands far enough for another mesh.
+fn Renderer.swaps(self, scene gfx3d.Scene) bool
+    if self.details.len() == 0
+        return false
+    eye := scene.camera.eye() else return false
+    for i in 0..scene.items.len()
+        if self.level(scene.items[i].mesh, scene.items[i].at, eye) != scene.items[i].mesh
+            return true
+    false
+
+## Whether `scene` is drawn other than as it is given: with an item far enough
+## for another level of detail, with something `clean` would take off it, with a sky. A scene
 ## that is not is drawn with no copy made of it, which for a large one costs milliseconds
-## a frame; that a renderer holds layers, surroundings or shaders does not by itself
-## ask for the copy.
+## a frame; that a renderer holds layers, surroundings, shaders or levels of detail, or that
+## items name a shader or layers that are there, does not by itself ask for the copy.
 fn Renderer.changes(mut self, scene gfx3d.Scene) bool
-    if self.details.len() > 0
+    if self.swaps(scene)
         return true
     if t := scene.environment
         # Vulkan draws the sky beside the scene; Metal as an item more.
@@ -441,7 +455,7 @@ fn Renderer.changes(mut self, scene gfx3d.Scene) bool
     # With nothing removed and no layers or surroundings held, only an item's
     # own layers or shader can be wrong.
     if self.gone.len() == 0 and not self.textures.any(|t| t.more.len() > 0)
-        return scene.items.any(|i| i.layers != none or i.shader != none)
+        return scene.items.any(|i| (i.layers != none or i.shader != none) and self.misfit(i))
     scene.items.any(|i| self.misfit(i))
 
 ## Whether the texture `handle` cannot be a plain picture: removed, or layers
