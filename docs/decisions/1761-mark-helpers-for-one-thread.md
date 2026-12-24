@@ -31,8 +31,9 @@ marking, about 80 ms, while three cores idle.
    the phase over and sleeps again.
 4. A helper runs no program code, allocates nothing, holds no heap pointer
    outside a mark and is not counted as a thread of the program: `MULTI`
-   stays 0, so allocation keeps the single-thread fast path and the sweep
-   stays lazy. Its mark stack is in the helpers' block, 256 bytes from the
+   stays 0, so allocation keeps the single-thread fast path. (The sweep
+   stayed lazy here; [ADR 1762](1762-mark-helpers-sweep.md) gives it to the
+   helpers.) Its mark stack is in the helpers' block, 256 bytes from the
    next (the count is written at every object; at 32 bytes apart four
    threads gained 15% where they now gain 49%).
 5. Once the pool starts, its parked threads help instead (ADR 0944) and the
