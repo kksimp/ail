@@ -45,6 +45,8 @@ pub struct Policy
 
 ## Open elements nest at most this deep; deeper start tags join the deepest one (std.html.11).
 MAX_DEPTH := 512
+## Formatting elements kept to be reopened; the earliest is dropped first (std.html.11).
+MAX_ACTIVE := 16
 
 K_ELEM := 0
 K_TEXT := 1
@@ -889,6 +891,7 @@ fn has_attr(attrs List[Attr], key str) bool
 ## first, which drops the tag (std.html.5). A repeated attribute keeps its first value.
 fn Lexer.attributes(mut self)(List[Attr], bool)?
     mut attrs := List[Attr]()
+    mut names := Set[str]()
     mut closed := false
     while true
         while not self.done() and (is_space_html(self.cs[self.pos]) or self.cs[self.pos] == '/')
@@ -914,7 +917,8 @@ fn Lexer.attributes(mut self)(List[Attr], bool)?
         if self.at(0) == '='
             self.pos += 1
             value = self.attr_value()?
-        if not has_attr(attrs, key)
+        if not names.contains(key)
+            names.add(key)
             attrs.push(Attr(name: key, value: value))
 
 fn Lexer.start_tag(mut self)
@@ -1023,6 +1027,10 @@ struct Part
     data str
     parent int
     ns int = 0
+    ## Text that came after `data`, joined once when the tree is built.
+    more List[str] = []
+    ## For `html` and `body`: the attribute names they hold, once a repeated tag adds more.
+    names Set[str] = {}
 
 struct Builder
     parts List[Part]
@@ -1135,6 +1143,15 @@ fn Builder.foster_idx(self) int
         i -= 1
     -1
 
+## Where `x` is in `xs`, looking from the end, where an open table is; 0 if it is not there.
+fn last_index(xs List[int], x int) int
+    mut i := xs.len() - 1
+    while i > 0
+        if xs[i] == x
+            return i
+        i -= 1
+    0
+
 ## The element that holds the table at stack index `t`. It may be closed already, as an `<a>` that a
 ## later `<a>` ended.
 fn Builder.table_owner(self, t int) int
@@ -1144,18 +1161,18 @@ fn Builder.table_owner(self, t int) int
 ## Puts part `k` in front of the table at stack index `t`.
 fn Builder.foster_insert(mut self, k int, t int)
     owner := self.table_owner(t)
-    at := self.parts[owner].kids.index_of(self.stack[t]) else 0
+    at := last_index(self.parts[owner].kids, self.stack[t])
     self.parts[owner].kids.insert(at, k)
     self.parts[k].parent = owner
 
 ## Puts `s` as text in front of the table at stack index `t`, joining text that is already there.
 fn Builder.foster_text(mut self, s str, t int)
     owner := self.table_owner(t)
-    at := self.parts[owner].kids.index_of(self.stack[t]) else 0
+    at := last_index(self.parts[owner].kids, self.stack[t])
     if at > 0
         prev := self.parts[owner].kids[at - 1]
         if self.parts[prev].kind == K_TEXT
-            self.parts[prev].data = "{self.parts[prev].data}{s}"
+            self.parts[prev].more.push(s)
             return
     k := self.parts.len()
     self.parts.push(text_part(K_TEXT, s))
@@ -1169,7 +1186,7 @@ fn Builder.html_insert(mut self, p Part, before int)
     if p.kind == K_TEXT and at > 0
         prev := kids[at - 1]
         if self.parts[prev].kind == K_TEXT
-            self.parts[prev].data = "{self.parts[prev].data}{p.data}"
+            self.parts[prev].more.push(p.data)
             return
     k := self.parts.len()
     self.parts.push(p)
@@ -1186,7 +1203,7 @@ fn Builder.add_text(mut self, s str)
     if n > 0
         last := self.parts[t].kids[n - 1]
         if self.parts[last].kind == K_TEXT
-            self.parts[last].data = "{self.parts[last].data}{s}"
+            self.parts[last].more.push(s)
             return
     _ := self.append(text_part(K_TEXT, s))
 
@@ -1231,8 +1248,12 @@ fn Builder.clone_part(mut self, k int) int
 fn same_attrs(a List[Attr], b List[Attr]) bool
     if a.len() != b.len()
         return false
+    mut have := Map[str, str]()
+    for y in b
+        have[y.name] = y.value
     for x in a
-        if attr_of(b, x.name) != x.value or not has_attr(b, x.name)
+        v := have.get(x.name) else return false
+        if v != x.value
             return false
     true
 
@@ -1253,6 +1274,17 @@ fn Builder.push_active(mut self, k int)
         i -= 1
     if same >= 3
         _ := self.active.remove_at(first)
+    else
+        # std.html.11: a bounded list, so each block can't reopen hundreds of elements.
+        mut held := 0
+        mut oldest := -1
+        mut j := self.active.len() - 1
+        while j >= 0 and self.active[j] >= 0
+            held += 1
+            oldest = j
+            j -= 1
+        if held >= MAX_ACTIVE
+            _ := self.active.remove_at(oldest)
     self.active.push(k)
 
 ## The index in the active list of the last `name` element after the last marker, or -1.
@@ -1394,8 +1426,11 @@ fn Builder.to_body(mut self)
 
 ## Attributes of a repeated `<html>` or `<body>` that the element lacks (std.html.10).
 fn Builder.merge_attrs(mut self, k int, attrs List[Attr])
+    if attrs.len() == 0
+        return
     for a in attrs
-        if not has_attr(self.parts[k].attrs, a.name)
+        if not self.parts[k].names.contains(a.name)
+            self.parts[k].names.add(a.name)
             self.parts[k].attrs.push(a)
 
 ## Where `want` is open on the stack within scope, or -1. `want` "h*" is any heading.
@@ -1952,7 +1987,10 @@ fn Builder.end(mut self, name str)
 fn Builder.build(self, k int) Node
     p := self.parts[k]
     if p.kind == K_TEXT
-        return Node.Text(content: p.data)
+        if p.more.len() == 0
+            return Node.Text(content: p.data)
+        rest := p.more.join("")
+        return Node.Text(content: "{p.data}{rest}")
     if p.kind == K_NOTE
         return Node.Comment(content: p.data)
     mut kids := List[Node]()
@@ -2259,39 +2297,54 @@ fn compound_matches(part Compound, n Node) bool
             return false
     true
 
-## Does `chain[0..=k]` match with `chain[k]` at `n`, whose ancestors are `anc[0..d]`?
-fn chain_matches(chain List[Step], k int, n Node, anc List[Node], d int) bool
-    if not compound_matches(chain[k].part, n)
-        return false
-    if k == 0
-        return true
-    if chain[k].comb == ">"
-        return d > 0 and chain_matches(chain, k - 1, anc[d - 1], anc, d - 1)
-    mut j := d - 1
-    while j >= 0
-        if chain_matches(chain, k - 1, anc[j], anc, j)
-            return true
-        j -= 1
-    false
+## Which steps of `chain` match ending at `n`: `[k]` is true when `n` matches step `k` and the
+## steps before it match above, as their combinators say. `parent` is this list for the parent,
+## `above` says which steps matched at any ancestor. One pass over the tree (std.html.12): no
+## ancestor is tried twice, however deep the tree.
+fn match_steps(chain List[Step], n Node, parent List[bool], above List[bool]) List[bool]
+    mut here := List[bool]()
+    for k in 0..chain.len()
+        mut reached := k == 0
+        if k > 0
+            reached = if chain[k].comb == ">" then parent[k - 1] else above[k - 1]
+        here.push(reached and compound_matches(chain[k].part, n))
+    here
 
-fn collect(groups List[List[Step]], n Node, mut anc List[Node], mut out List[Node])
+fn either(a List[bool], b List[bool]) List[bool]
+    [a[i] or b[i] for i in 0..a.len()]
+
+fn collect(
+    groups List[List[Step]],
+    n Node,
+    parent List[List[bool]],
+    above List[List[bool]],
+    mut out List[Node],
+)
     for k in n.children()
         if not k.is_elem()
             continue
-        for chain in groups
-            if chain_matches(chain, chain.len() - 1, k, anc, anc.len())
-                out.push(k)
-                break
-        anc.push(k)
-        collect(groups, k, mut anc, mut out)
-        _ := anc.pop()
+        mut here := List[List[bool]]()
+        mut upto := List[List[bool]]()
+        mut hit := false
+        for g in 0..groups.len()
+            m := match_steps(groups[g], k, parent[g], above[g])
+            if m[m.len() - 1]
+                hit = true
+            upto.push(either(above[g], m))
+            here.push(m)
+        if hit
+            out.push(k)
+        collect(groups, k, here, upto, mut out)
 
 ## The elements below this node that match the CSS selector `sel`, in document order (std.html.12).
 pub fn Node.select(self, sel str) List[Node] ! SelectorError
     groups := parse_selector(sel)?
-    mut anc := [self]
+    mut here := List[List[bool]]()
+    for chain in groups
+        none_above := [false for _ in 0..chain.len()]
+        here.push(match_steps(chain, self, none_above, none_above))
     mut out := List[Node]()
-    collect(groups, self, mut anc, mut out)
+    collect(groups, self, here, here, mut out)
     out
 
 ## The first element `select` gives, `none` when there is none (std.html.12).
@@ -2376,9 +2429,15 @@ fn esc_text(s str) str
 fn esc_value(s str) str
     esc_text(s).replace("\"", "&quot;")
 
-fn emit(n Node, raw bool, mut out List[str])
+## `raw` is the tag of the raw text element around `n`, "" outside one; `foreign` is true under
+## `svg` or `math`, where a browser reads `style` and `script` text as markup (std.html.16).
+fn emit(n Node, raw str, foreign bool, mut out List[str])
     match n
-        Node.Text(content) => out.push(if raw then content else esc_text(content))
+        Node.Text(content) =>
+            if raw != "" and not ends_raw(content, raw)
+                out.push(content)
+            else
+                out.push(esc_text(content))
         Node.Comment(content) => out.push("<!--{content}-->")
         Node.Elem(tag, attrs, kids) =>
             out.push("<{tag}")
@@ -2387,23 +2446,31 @@ fn emit(n Node, raw bool, mut out List[str])
             out.push(">")
             if VOID.contains(tag)
                 return
-            inner := RAW_WRITE.contains(tag)
+            out_of_html := foreign or tag == "svg" or tag == "math"
+            inner := if RAW_WRITE.contains(tag) and not out_of_html then tag else ""
             for k in kids
-                emit(k, inner, mut out)
+                emit(k, inner, out_of_html, mut out)
             out.push("</{tag}>")
+
+## Would `s`, written as it is, end the raw text element `tag` around it (std.html.16)?
+## `plaintext` has no end tag.
+fn ends_raw(s str, tag str) bool
+    if tag == "plaintext" or not s.contains("</")
+        return false
+    lower_word(s).contains("</{tag}")
 
 ## `node` as HTML text: void elements with no end tag, every attribute quoted, text escaped
 ## except in `script` and `style` (std.html.16).
 pub fn write(node Node) str
     mut out := List[str]()
-    emit(node, false, mut out)
+    emit(node, "", false, mut out)
     out.join("")
 
 ## The nodes one after another, as `write` gives each (std.html.16).
 pub fn write_all(nodes List[Node]) str
     mut out := List[str]()
     for n in nodes
-        emit(n, false, mut out)
+        emit(n, "", false, mut out)
     out.join("")
 
 ## `s` with `&`, `<`, `>`, `"` and `'` as references, safe in text and in a quoted attribute
@@ -2482,37 +2549,45 @@ fn attr_allowed(tag str, a Attr, p Policy) bool
         return url_allowed(a.value, p.schemes)
     true
 
-fn push_merged(mut out List[Node], k Node)
-    if is_text_node(k) and out.len() > 0
-        prev := out[out.len() - 1]
-        if is_text_node(prev)
-            out[out.len() - 1] = Node.Text(content: "{prev.text()}{k.text()}")
-            return
-    out.push(k)
+## `xs` with each run of text nodes as one, joined once.
+fn merged(xs List[Node]) List[Node]
+    mut out := List[Node]()
+    mut run := List[str]()
+    for k in xs
+        if is_text_node(k)
+            run.push(k.text())
+            continue
+        if run.len() > 0
+            out.push(Node.Text(content: run.join("")))
+            run.clear()
+        out.push(k)
+    if run.len() > 0
+        out.push(Node.Text(content: run.join("")))
+    out
 
 fn clean(n Node, p Policy, mut out List[Node])
     match n
         Node.Comment(_) => return
-        Node.Text(_) => push_merged(mut out, n)
+        Node.Text(_) => out.push(n)
         Node.Elem(tag, attrs, kids) =>
             if p.drop.contains(tag)
+                return
+            if not p.tags.contains(tag)
+                for k in kids
+                    clean(k, p, mut out)
                 return
             mut inner := List[Node]()
             for k in kids
                 clean(k, p, mut inner)
-            if not p.tags.contains(tag)
-                for k in inner
-                    push_merged(mut out, k)
-                return
             kept := attrs.filter(|a| attr_allowed(tag, a, p))
-            out.push(Node.Elem(tag: tag, attrs: kept, kids: inner))
+            out.push(Node.Elem(tag: tag, attrs: kept, kids: merged(inner)))
 
 ## `text` read as a fragment and written back with only what `p` allows (std.html.19-20).
 pub fn sanitize_with(text str, p Policy) str
     mut out := List[Node]()
     for n in parse_fragment(text)
         clean(n, p, mut out)
-    write_all(out)
+    write_all(merged(out))
 
 ## `text` cleaned with `policy()` (std.html.18).
 pub fn sanitize(text str) str

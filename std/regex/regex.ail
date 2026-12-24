@@ -326,6 +326,8 @@ struct P
     cls_at List[int]
     cls_items List[int]
     cls_neg List[int]
+    ## No `:]` lies ahead, so `[:` is not looked into again.
+    no_posix bool
     fl int
     rmin int
     rmax int
@@ -559,6 +561,8 @@ fn P.group(mut self, at int) int
     self.depth += 1
     if self.depth > 200
         return self.fail(at, "too_large", "groups are nested more than 200 deep")
+    if self.groups > MAX_GROUPS
+        return self.fail(at, "too_large", "more than 1000 capture groups")
     mut inner := f
     mut index := -1
     if self.eat('?')
@@ -584,14 +588,12 @@ fn P.group(mut self, at int) int
                     return self.fail(self.pos, "bad_flag", "`(?P` must be followed by `<name>`")
             self.pos += 1
             name_at := self.pos
-            mut name := ""
-            mut ok := true
             while self.more(0) and self.peek(0) != '>'
                 d := self.peek(0)
                 if not is_word(d.code())
                     return self.fail(self.pos, "bad_group_name", "`{d}` can't be in a group name")
-                name = "{name}{d}"
                 self.pos += 1
+            name := self.s[name_at..self.pos].join("")
             if not self.eat('>')
                 return self.fail(name_at, "bad_group_name", "a group name must end with `>`")
             if name == "" or is_digit(self.s[name_at].code())
@@ -698,6 +700,7 @@ fn P.hex(mut self, at int) int
 fn P.prop_name(mut self, at int, neg bool) int
     mut name := ""
     if self.eat('{')
+        from := self.pos
         while true
             if not self.more(0)
                 return self.fail(at, "bad_class", "`\\p\{` is never closed")
@@ -705,7 +708,7 @@ fn P.prop_name(mut self, at int, neg bool) int
             self.pos += 1
             if c == '}'
                 break
-            name = "{name}{c}"
+        name = self.s[from..self.pos - 1].join("")
     else
         if not self.more(0)
             return self.fail(at, "bad_escape", "`\\p` needs a class name")
@@ -884,7 +887,7 @@ fn P.class(mut self, at int) int
             return k
         first = false
         item_at := self.pos
-        if c == '[' and self.peek(1) == ':' and self.more(1)
+        if c == '[' and self.peek(1) == ':' and self.more(1) and not self.no_posix
             mut end := -1
             mut j := self.pos + 2
             while j + 1 < self.s.len()
@@ -892,12 +895,9 @@ fn P.class(mut self, at int) int
                     end = j
                     break
                 j += 1
+            self.no_posix = end < 0
             if end >= 0
-                mut name := ""
-                mut j2 := self.pos + 2
-                while j2 < end
-                    name = "{name}{self.s[j2]}"
-                    j2 += 1
+                mut name := self.s[self.pos + 2..end].join("")
                 mut neg := false
                 if name.starts_with("^")
                     name = name.slice(1, name.chars().len())
@@ -953,6 +953,13 @@ I_MATCH := 9
 
 ## The most instructions a program has (std.regex.3).
 MAX_PROG := 50000
+
+## The most capture groups, the whole match not counted (std.regex.3).
+MAX_GROUPS := 1000
+
+## The most instructions times capture groups (std.regex.3): the matcher keeps
+## two positions per group for every instruction.
+MAX_GROUP_COST := 1000000
 
 struct C
     p P
@@ -1039,7 +1046,13 @@ fn C.emit(mut self, n int)
         greedy := self.p.nd[n] == 1
         mut i := 0
         while i < mn and not self.full
+            before := self.code.len()
             self.emit(body)
+            # A body of no instructions adds nothing however often it repeats;
+            # nested counts of one would otherwise take 1000 to the power of the
+            # nesting.
+            if self.code.len() == before
+                break
             i += 1
         if mx < 0
             l := self.push(I_SPLIT, 0, 0)
@@ -1321,6 +1334,7 @@ pub fn compile(pattern str) Regex ! RegexError
         cls_at: [],
         cls_items: [],
         cls_neg: [],
+        no_posix: false,
         fl: 0,
         rmin: 0,
         rmax: 0,
@@ -1351,6 +1365,14 @@ pub fn compile(pattern str) Regex ! RegexError
             kind: TooLarge,
             rule: "std.regex.22",
             message: "the pattern compiles to more than 50000 instructions; use smaller repetition counts",
+        )
+    if p.groups > 1 and p.groups * (c.code.len() / 4) > MAX_GROUP_COST
+        return RegexError(
+            pattern: pattern,
+            at: 0,
+            kind: TooLarge,
+            rule: "std.regex.22",
+            message: "the pattern's capture groups times its instructions is more than 1000000; use `(?:...)` for groups you do not read",
         )
     anchored := c.code[4] == I_ASSERT and c.code[5] == 0
     mut re := Regex(
@@ -2644,17 +2666,17 @@ fn all_digits(s str) bool
 fn template(re Regex, rep str) Template
     cs := rep.chars()
     mut t := Template(lits: [], refs: [], bad: "")
-    mut lit := ""
+    mut lit := List[char]()
     mut i := 0
     while i < cs.len()
         if cs[i] != '$'
-            lit = "{lit}{cs[i]}"
+            lit.push(cs[i])
             i += 1
             continue
         nxt := if i + 1 < cs.len() then cs[i + 1] else '\0'
         has := i + 1 < cs.len()
         if has and nxt == '$'
-            lit = "{lit}$"
+            lit.push('$')
             i += 2
         elif has and nxt == '{'
             mut end := -1
@@ -2672,8 +2694,8 @@ fn template(re Regex, rep str) Template
             if g < 0
                 t.bad = bad_ref(re, name)
                 return t
-            t.lits.push(lit)
-            lit = ""
+            t.lits.push(lit.join(""))
+            lit.clear()
             t.refs.push(g)
             i = end + 1
         elif has and is_word(nxt.code())
@@ -2685,14 +2707,14 @@ fn template(re Regex, rep str) Template
             if g < 0
                 t.bad = bad_ref(re, name)
                 return t
-            t.lits.push(lit)
-            lit = ""
+            t.lits.push(lit.join(""))
+            lit.clear()
             t.refs.push(g)
             i = j
         else
-            lit = "{lit}$"
+            lit.push('$')
             i += 1
-    t.lits.push(lit)
+    t.lits.push(lit.join(""))
     t
 
 ## Replace the first `limit` matches (std.regex.7).

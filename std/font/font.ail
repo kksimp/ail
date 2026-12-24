@@ -126,9 +126,31 @@ pub fn parse_face(data bytes, index int) Font ! FontError
         return bad(FontKind.NotFont, "a single font has face 0 only")
     parse_sfnt(data, base)?
 
+## The most the tables of a WOFF file may take once unpacked (std.font.4).
+MAX_UNPACKED := 268435456
+
+## A compressed WOFF table: a zlib stream that gives `orig` bytes, the length its directory
+## states. The raw stream is inflated first with that limit, so a stream that expands further
+## stops there; `unzlib` then checks the wrapper.
+fn unpack_table(raw bytes, orig int, room int) bytes ! FontError
+    if orig > room
+        return bad(FontKind.Unsupported, "the WOFF tables unpack to more than {MAX_UNPACKED} bytes")
+    if raw.len() < 6
+        return bad(FontKind.Corrupt, "a WOFF table is not valid zlib: too short")
+    _ := compress.inflate_max(raw[2..raw.len() - 4], orig) else err
+        return bad(FontKind.Corrupt, "a WOFF table is not valid zlib: {err.message}")
+    body := compress.unzlib(raw) else err
+        return bad(FontKind.Corrupt, "a WOFF table is not valid zlib: {err.message}")
+    if body.len() != orig
+        return bad(FontKind.Corrupt, "a WOFF table is not the length its directory states")
+    body
+
 ## The sfnt of a WOFF 1 file: each table inflated, laid out in a new directory.
 fn unwoff(data bytes) bytes ! FontError
     n := u16_at(data, 12)
+    # the directory written below holds `16 * n` in 16 bits
+    if n < 1 or n > 4095
+        return bad(FontKind.Corrupt, "a WOFF file of {n} tables")
     if data.len() < 44 + n * 20
         return bad(FontKind.Truncated, "the WOFF table directory is cut off")
     mut out := List[u8]()
@@ -144,6 +166,7 @@ fn unwoff(data bytes) bytes ! FontError
     out.push_u16_be(n * 16 - sr * 16)
     mut at := 12 + n * 16
     mut bodies := List[bytes]()
+    mut room := MAX_UNPACKED
     for i in 0..n
         r := 44 + i * 20
         off := u32_at(data, r + 4)
@@ -154,8 +177,13 @@ fn unwoff(data bytes) bytes ! FontError
         raw := data[off..off + comp]
         mut body := raw
         if comp < orig
-            body = compress.unzlib(raw) else err
-                return bad(FontKind.Corrupt, "a WOFF table is not valid zlib: {err.message}")
+            body = unpack_table(raw, orig, room)?
+        if body.len() > room
+            return bad(
+                FontKind.Unsupported,
+                "the WOFF tables unpack to more than {MAX_UNPACKED} bytes",
+            )
+        room -= body.len()
         out.push_bytes(data[r..r + 4])
         out.push_u32_be(u32_at(data, r + 16))
         out.push_u32_be(at)
@@ -364,6 +392,12 @@ pub fn Font.line_height(self, size float) float
 
 # ---- kerning (std.font.7) ----
 
+## The most lookup indexes read from the `kern` features, and the most subtables their
+## lookups may hold together (std.font.7).
+MAX_KERN_READS := 65536
+
+MAX_KERN_SUBTABLES := 4096
+
 fn Font.find_kern(mut self)
     d := self.data
     if self.tables.contains("kern")
@@ -379,20 +413,35 @@ fn Font.find_kern(mut self)
     feats := g + u16_at(d, g + 6)
     lookups := g + u16_at(d, g + 8)
     mut seen := Set[int]()
+    mut tables := Set[int]()
     mut found := List[int]()
+    mut reads := MAX_KERN_READS
     for i in 0..u16_at(d, feats)
         r := feats + 2 + i * 6
         if tag_at(d, r) != "kern"
             continue
         ft := feats + u16_at(d, r + 4)
+        # feature records may share one table: it is read once
+        if tables.contains(ft)
+            continue
+        tables.add(ft)
         for j in 0..u16_at(d, ft + 2)
+            if reads == 0
+                break
+            reads -= 1
             li := u16_at(d, ft + 4 + j * 2)
             if not seen.contains(li)
                 seen.add(li)
                 found.push(li)
     found = found.sorted()
+    # every pair walks every subtable of these lookups, so their number is bounded
+    mut subtables := 0
     for li in found
-        self.kern_lookups.push(lookups + u16_at(d, lookups + 2 + li * 2))
+        lk := lookups + u16_at(d, lookups + 2 + li * 2)
+        subtables += u16_at(d, lk + 4).max(1)
+        if subtables > MAX_KERN_SUBTABLES
+            break
+        self.kern_lookups.push(lk)
 
 ## The pair adjustment between glyphs `left` and `right` in font units, negative to bring
 ## them closer (std.font.7). GPOS `kern` pair lookups first, else the legacy `kern` table;
@@ -542,6 +591,11 @@ fn class_of(d bytes, cd int, g int) int
 
 # ---- variable fonts (std.font.9) ----
 
+## The most axes a variable font is read with, and the most variation regions (std.font.9).
+MAX_AXES := 256
+
+MAX_REGIONS := 4096
+
 fn Font.read_axes(mut self)
     if not self.tables.contains("fvar")
         return
@@ -549,8 +603,12 @@ fn Font.read_axes(mut self)
     fv := self.tables["fvar"]
     start := fv + u16_at(d, fv + 4)
     size := u16_at(d, fv + 10)
+    count := u16_at(d, fv + 8)
+    # setting the axes walks `avar` once for each, from the start
+    if count > MAX_AXES
+        return
     mut out := List[Axis]()
-    for i in 0..u16_at(d, fv + 8)
+    for i in 0..count
         r := start + i * size
         out.push(Axis(
             tag: tag_at(d, r),
@@ -648,7 +706,8 @@ fn Font.store_delta(self, store int, outer int, inner int) int
     long := wc >= 32768
     words := wc % 32768
     nreg := u16_at(d, data + 4)
-    if inner >= items
+    # each advance walks the regions and their axes
+    if inner >= items or nreg > MAX_REGIONS or axis_count != self.coords.len()
         return 0
     unit := if long then 4 else 2
     rest := if long then 2 else 1
@@ -784,13 +843,18 @@ pub struct Outline
 ## The deepest a composite glyph may nest: past it, the part is left out.
 MAX_DEPTH := 8
 
+## The most work one outline takes (std.font.12): points read and parts placed. A composite
+## may name itself any number of times at each level, so the depth alone does not bound it.
+MAX_WORK := 262144
+
 ## Glyph `gid`'s outline in font units (std.font.12). Empty for a glyph with no shape (a
 ## space), a glyph id outside the font, a CFF font (no `glyf`), or a damaged glyph.
 pub fn Font.outline(self, gid int) Outline
     mut o := Outline(xs: [], ys: [], on: [], ends: [])
     if self.cff or not self.tables.contains("glyf") or not self.tables.contains("loca")
         return o
-    self.add_glyph(mut o, gid, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0)
+    mut work := MAX_WORK
+    self.add_glyph(mut o, mut work, gid, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0)
     o
 
 ## Where glyph `gid` starts in `glyf`, and its length (0 for no shape).
@@ -810,6 +874,7 @@ fn Font.glyph_span(self, gid int)(int, int)
 fn Font.add_glyph(
     self,
     mut o Outline,
+    mut work int,
     gid int,
     a float,
     b float,
@@ -825,12 +890,13 @@ fn Font.add_glyph(
     data := self.data
     contours := i16_at(data, at)
     if contours >= 0
-        self.add_simple(mut o, at, at + len, contours, a, b, c, d, dx, dy)
+        self.add_simple(mut o, mut work, at, at + len, contours, a, b, c, d, dx, dy)
         return
     # composite: parts until MORE_COMPONENTS (0x20) is clear
     mut p := at + 10
     mut more := true
-    while more and p + 4 <= at + len
+    while more and p + 4 <= at + len and work > 0
+        work -= 1
         flags := u16_at(data, p)
         part := u16_at(data, p + 2)
         p += 4
@@ -869,6 +935,7 @@ fn Font.add_glyph(
         # the part's transform, then this glyph's
         self.add_glyph(
             mut o,
+            mut work,
             part,
             a * pa + c * pb,
             b * pa + d * pb,
@@ -889,6 +956,7 @@ fn f2dot14(v int) float
 fn Font.add_simple(
     self,
     mut o Outline,
+    mut work int,
     at int,
     end int,
     contours int,
@@ -909,6 +977,10 @@ fn Font.add_simple(
     for k in 1..contours
         if ends[k] < ends[k - 1]
             return
+    if n > work
+        work = 0
+        return
+    work -= n
     mut p := at + 10 + contours * 2
     p += 2 + u16_at(data, p)
     # flags, with repeats
@@ -1001,10 +1073,20 @@ pub fn Font.mask_at(self, text str, size float, x float) Mask
         prev = g
     if xs.is_empty()
         return Mask(width: 0, height: 0, left: 0, top: 0, cover: [])
-    x0 := (xs.min() else 0.0).floor().to_int() - 1
-    y0 := (ys.min() else 0.0).floor().to_int() - 1
-    x1 := (xs.max() else 0.0).ceil().to_int() + 1
-    y1 := (ys.max() else 0.0).ceil().to_int() + 1
+    left := (xs.min() else 0.0).floor()
+    top := (ys.min() else 0.0).floor()
+    right := (xs.max() else 0.0).ceil()
+    bottom := (ys.max() else 0.0).ceil()
+    # asked in floats, which no coordinate overflows
+    wide := right - left + 2.0
+    tall := bottom - top + 2.0
+    fits := wide * tall <= MAX_MASK and left.abs() <= MAX_MASK and top.abs() <= MAX_MASK
+    if not fits
+        return Mask(width: 0, height: 0, left: 0, top: 0, cover: [])
+    x0 := left.to_int() - 1
+    y0 := top.to_int() - 1
+    x1 := right.to_int() + 1
+    y1 := bottom.to_int() + 1
     w := x1 - x0
     h := y1 - y0
     mut acc := Acc(w: w, h: h, a: [0.0 for _ in 0..((w + 2) * h)])
@@ -1013,6 +1095,9 @@ pub fn Font.mask_at(self, text str, size float, x float) Mask
         acc.contour(xs, ys, on, start, e, x0.to_float(), y0.to_float())
         start = e + 1
     Mask(width: w, height: h, left: x0, top: y0, cover: acc.coverage())
+
+## The most pixels a mask may have (std.font.13).
+MAX_MASK := 67108864.0
 
 ## `mask_at` with the pen at the start of a pixel (std.font.13).
 pub fn Font.mask(self, text str, size float) Mask

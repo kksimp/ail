@@ -1,0 +1,33 @@
+## std.mcp.3, std.mcp.6, std.mcp.7: a server that never stops paging, one that keeps writing lines
+## that are not the reply, and one whose numbers are no whole numbers each end in an error, in time.
+use std.mcp
+use std.time
+
+fn hostile(mode str) mcp.Client ! mcp.McpError
+    ail := env.get("AIL") else (env.get("AIL_BINARY") else "ail")
+    mcp.connect(ail, ["run", "tests/mcp/hostile_server.ail", mode])
+
+fn main() !
+    mut pages := hostile("pages")?
+    listed := pages.tools() else err
+        print("{err.kind}: {err.message}")
+        []
+    print(listed.len())
+    pages.close()
+    mut noise := hostile("noise")?
+    noise.set_timeout(1500)
+    start := time.mono_ns()
+    heard := noise.tools() else err
+        print("{err.kind}")
+        []
+    took := time.since_ms(start)
+    print("{heard.len()} {if took >= 1400 and took < 20000 then "in time" else "after {took} ms"}")
+    noise.close()
+    mut ids := hostile("ids")?
+    for t in ids.tools()?
+        print(t.name)
+    failed := ids.call("x", Json.Obj([])) else err
+        print("{err.kind}: {err.message}")
+        Json.Null
+    print(failed.kind())
+    ids.close()

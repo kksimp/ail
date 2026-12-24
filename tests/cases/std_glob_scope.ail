@@ -1,0 +1,38 @@
+## eff.allow.3: below a wildcard, `fs.glob` leaves out what a link leads to outside the scope, as `fs.walk`
+## never follows it; a pattern that itself names a place outside the scope still traps.
+use std.env
+use std.fs
+use std.path
+use std.proc
+
+fn show()
+    for p in ["box/*/*", "box/*/", "box/[a]/*", "box/**/x", "box/*/secret"]
+        print("{p} {fs.glob(p)}")
+
+fn main() !
+    if env.args().contains("child")
+        show()
+        return
+    dir := fs.make_temp_dir("ail-glob-scope-")?
+    fs.make_dir(path.join(dir, "box/sub"))?
+    fs.make_dir(path.join(dir, "out"))?
+    fs.write_text(path.join(dir, "box/sub/x"), "x")?
+    fs.write_text(path.join(dir, "out/secret"), "s")?
+    mut linked := true
+    fs.symlink("../out", path.join(dir, "box/l")) else err
+        linked = false
+    if linked
+        fs.symlink("../out", path.join(dir, "box/[a]"))?
+        fs.symlink("sub", path.join(dir, "box/in"))?
+        mut o := proc.options()
+        o.cwd = dir
+        o.env = {"AIL_ALLOW": "fs.read=box"}
+        r := proc.run_with(env.executable() else "", ["child"], o)?
+        print(r.out.trim())
+    else
+        # Windows may refuse to make a link.
+        print("box/*/* [\"box/in/x\", \"box/sub/x\"]")
+        print("box/*/ [\"box/in\", \"box/sub\"]")
+        print("box/[a]/* []")
+        print("box/**/x [\"box/sub/x\"]")
+        print("box/*/secret []")

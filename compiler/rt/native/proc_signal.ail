@@ -20,11 +20,17 @@ fn proc_pid_policy(what str, pid int)
 fn proc_win_open(pid int, rights int) int
     import_call("OpenProcess", rights, 0, pid, 0)
 
+## Whether `pid` can be a process id (std.proc.18): 1 to 2^31 - 1. The system reads an id as 32 bits, so
+## 4294967295 would be its -1, "every process this user may signal", and 4294967296 its 0, this program's
+## own group; zero and negative ids mean the same to it and name no process either.
+fn proc_pid_ok(pid int) bool
+    pid > 0 and pid <= 2147483647
+
 ## Send `sig` to `pid`: true when it was delivered. On Windows both signals end the
 ## process at once (`TerminateProcess`, exit code 128 + `sig`), as no signal asks a
 ## process with no console to end.
 fn proc_signal(pid int, sig int) bool
-    if pid <= 0
+    if not proc_pid_ok(pid)
         return false
     if target() == 3
         # PROCESS_TERMINATE
@@ -49,7 +55,7 @@ fn proc_kill_pid(pid int) bool
 ## `proc.alive(pid)` (std.proc.20): whether a process with this id runs (a child that
 ## has exited but is not yet waited counts until it is).
 fn proc_alive(pid int) bool
-    if pid <= 0
+    if not proc_pid_ok(pid)
         return false
     if target() == 3
         # PROCESS_QUERY_LIMITED_INFORMATION
@@ -69,7 +75,7 @@ fn proc_alive(pid int) bool
 ## `proc.memory(pid)` (std.proc.21): the bytes of memory the process holds, boxed, or 0
 ## (`none`) when there is no such process or the system won't say.
 fn proc_memory(pid int) int
-    if pid <= 0
+    if not proc_pid_ok(pid)
         return 0
     proc_pid_policy("memory", pid)
     mut m := -1

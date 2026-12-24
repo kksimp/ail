@@ -477,7 +477,7 @@ fn read_itf(w List[int]) Barcode ! BarcodeError
     if w[n - 3] * 8 < 3 * unit4 or w[n - 2] * 8 >= 3 * unit4 or w[n - 1] * 8 >= 3 * unit4
         return not_found()
     rows := ITF_DIGITS.split(",")
-    mut digits := ""
+    mut digits := List[str]()
     for g in 0..((n - 7) / 10)
         mut bars := List[int]()
         mut gaps := List[int]()
@@ -488,8 +488,8 @@ fn read_itf(w List[int]) Barcode ! BarcodeError
         b := index_of(rows, wide_narrow(gaps, 2))
         if a < 0 or b < 0
             return not_found()
-        digits = "{digits}{a}{b}"
-    Barcode(kind: Symbology.Itf, text: digits, widths: w)
+        digits.push("{a}{b}")
+    Barcode(kind: Symbology.Itf, text: digits.join(""), widths: w)
 
 ## Reads Code 39 (std.barcode.11).
 fn read39(w List[int]) Barcode ! BarcodeError
@@ -512,12 +512,12 @@ fn read39(w List[int]) Barcode ! BarcodeError
     last := glyphs.len() - 1
     if glyphs[0] != "*" or glyphs[last] != "*"
         return not_found()
-    mut body := ""
+    mut body := List[str]()
     for i in 1..last
         if glyphs[i] == "*"
             return not_found()
-        body = "{body}{glyphs[i]}"
-    Barcode(kind: Symbology.Code39, text: body, widths: w)
+        body.push(glyphs[i])
+    Barcode(kind: Symbology.Code39, text: body.join(""), widths: w)
 
 fn read_as(k int, w List[int]) Barcode ! BarcodeError
     if k == 0
@@ -527,6 +527,9 @@ fn read_as(k int, w List[int]) Barcode ! BarcodeError
     if k == 2
         return read_itf(w)
     read39(w)
+
+## The largest width `decode` reads: sums and scaled widths of it fit an `int`.
+MAX_WIDTH := 1000000000000
 
 ## Reads a barcode from measured bar and space widths: alternating, starting
 ## and ending with a bar, in any unit (pixels will do) and with no quiet
@@ -540,9 +543,9 @@ pub fn decode(widths List[int]) Barcode ! BarcodeError
     for x in widths
         if x <= 0
             return bad(BarcodeKind.NotFound, "a width of {x} is not positive")
-    mut back := List[int]()
-    for x in widths
-        back = [x].concat(back)
+        if x > MAX_WIDTH
+            return bad(BarcodeKind.NotFound, "a width of {x} is too large")
+    back := widths.reversed()
     mut worst := not_found()
     for ws in [widths, back]
         for k in 0..4

@@ -206,7 +206,7 @@ fn add_code(mut img codegen.Image, a Asm, name str)
 fn gen_func(mut img codegen.Image, m mir.Module, sites ref codegen.Sites, f0 mir.Func, os int)
     ft := mir.fold_target(f0, os)
     f := codegen.split_for_calls(codegen.split_edges(mir.split_vec4(mir.remat_branch_compares(
-        mir.hold_consts(ft, free_masks(ft)),
+        mir.hold_consts(mir.pin_consts(ft), free_masks(ft)),
     ))))
     al := codegen.allocate(f, registers())
     mut remat := [mir.inst(-1, "", []) for _ in 0..f.vals.len()]
@@ -1202,7 +1202,11 @@ fn Gen.gen_inst(mut self, i mir.Inst)
         "lsr" | "ror" =>
             # A logical shift or rotation by a constant (mir/rotate.ail).
             d := self.out_gpr(i.dst, S1)
-            self.a.shift_ri(i.op, d, self.gpr(i.arg(0), S0), self.imm(i.arg(1)) else 0)
+            r := self.gpr(i.arg(0), S0)
+            if n := self.imm(i.arg(1))
+                self.a.shift_ri(i.op, d, r, n)
+            else
+                self.a.shift_rr(i.op, d, r, self.gpr(i.arg(1), S1))
             self.put_gpr(i.dst, d)
         "neg" =>
             r := self.gpr(i.arg(0), S0)
@@ -1864,10 +1868,15 @@ fn Gen.prim(mut self, i mir.Inst)
             self.put_gpr(i.dst, 0)
         "global" =>
             d := self.out_gpr(i.dst, S1)
-            self.a.adr_sym(d, "globals")
-            k := self.imm(i.arg(0)) else 0
-            if k > 0
-                self.a.alu_ri("add", d, d, 8 * k)
+            if k := self.imm(i.arg(0))
+                self.a.adr_sym(d, "globals")
+                if k > 0
+                    self.a.alu_ri("add", d, d, 8 * k)
+            else
+                # The slot from the register, read before `d` is written; never a guess (mir/pinconst.ail).
+                self.a.mov_rr(S0, self.gpr(i.arg(0), S0))
+                self.a.adr_sym(d, "globals")
+                self.a.add_lsl(d, d, S0, 3)
             self.put_gpr(i.dst, d)
         "globals_end" =>
             d := self.out_gpr(i.dst, S1)
