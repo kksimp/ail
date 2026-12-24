@@ -1,0 +1,45 @@
+## std.net.9, std.net.12, std.net.13: cancelling a task that already waits on a
+## server, a listener, a connection or a datagram ends the wait with `closed`.
+use std.net
+use std.time
+
+fn serves(srv net.Server) str
+    _ := srv.accept() else err
+        return "server: {err.kind}"
+    "answered"
+
+fn listens(l net.Listener) str
+    _ := l.accept() else err
+        return "listener: {err.kind}"
+    "accepted"
+
+fn reads(l net.Listener) str
+    c := net.connect("127.0.0.1", l.addr().split(":")[1].to_int() else 0) else err
+        return "connect: {err.kind}"
+    _ := c.read_bytes(1) else err
+        return "connection: {err.kind}"
+    "read"
+
+fn receives(u net.Udp) str
+    _ := u.recv(100) else err
+        return "datagram: {err.kind}"
+    "received"
+
+fn main() !
+    srv := net.serve("127.0.0.1:0")?
+    l := net.listen("127.0.0.1:0")?
+    quiet := net.listen("127.0.0.1:0")?
+    u := net.udp("127.0.0.1:0")?
+    a := spawn serves(srv)
+    b := spawn listens(l)
+    c := spawn reads(quiet)
+    d := spawn receives(u)
+    time.sleep_ms(100)
+    a.cancel()
+    b.cancel()
+    c.cancel()
+    d.cancel()
+    print(a.wait()?)
+    print(b.wait()?)
+    print(c.wait()?)
+    print(d.wait()?)
