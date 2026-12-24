@@ -440,8 +440,8 @@ fn br_blocks(st int, t int, bt int) bool
             cz_wr(bt, b + 2, ch)
             cz_wr(bt, b + 5, br_count(st, t, ch))
         else
-            # One type: the block never ends inside a meta-block (MLEN < 2^24).
-            cz_wr(bt, b + 5, 1.shl(28))
+            # One type: the block never ends. A command may add no output, so MLEN does not bound their number.
+            cz_wr(bt, b + 5, 1.shl(62))
     true
 
 ## Use one item of category `c`, switching to its next block type first when
@@ -768,9 +768,10 @@ fn br_meta(st int, rs int, mlen int, olen0 int, window int, ri0 int) bool
 
 ## `compress.unbrotli(data)` (std.compress.12-13).
 fn compress_unbrotli(data str, at str) str
-    cz_unbrotli(data, cz_words(9), at)
+    cz_unbrotli(data, br_refs(9), at)
 
-## The decoder of `compress.unbrotli` over the scratch block `st` (9 words);
+## The decoder of `compress.unbrotli` over the scratch block `st`: 9 words from `br_refs`, since word 7
+## alone holds the output object while a meta-block allocates its tables;
 ## with an empty `at` the failure is left in `st` (std.net.26 reads it).
 fn cz_unbrotli(data str, st int, at str) str
     p := str_addr(data)
