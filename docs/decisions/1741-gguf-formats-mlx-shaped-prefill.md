@@ -28,8 +28,8 @@ MLX weights too, on every device. mlx-lm gets the same from lazy evaluation. (`A
 `tools/gpu/test_gemmx.sh` runs each format's kernel as C++ against a separate decoder in double precision (five shapes a format, with
 the epilogues).
 
-On an 8 GB M2 (2026-12-24, a 1.5B model, prompt tokens a second): Q4_K_M went from 379 to 430 at 77 tokens; the longer prompts gained
-about 1.3x, on a Mac whose speed drifted, so those are being repeated. MLX 4-bit gained 3% (763 to 788 at 761 tokens, 740 to 765 at
+On an 8 GB M2 (2026-12-24, a 1.5B model, prompt tokens a second): Q4_K_M went from 379 to 430 at 77 tokens, 539
+to 650 at 761 and 538 to 651 at 3,183 (llama.cpp 660, 868 and 793). MLX 4-bit gained 3% (763 to 788 at 761 tokens, 740 to 765 at
 3,183), steady to 1%. The next tokens are the same. Kernels alone (`tools/gpu/layer/kxbench.ail`): Q4_K 1.19x, Q6_K 1.10x, the other
 ten formats 3.2 to 3.9x.
 
