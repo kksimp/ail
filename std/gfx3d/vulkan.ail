@@ -535,6 +535,14 @@ pub struct Vulkan
     ## cut-outs: the same effects, and a shader that throws no pixel away. -1
     ## for the pipelines made with the shading.
     lit_bare int = -1
+    ## The cut-outs' depth pass (std.gfx3d.25): its pipeline, the pipeline that
+    ## colors where the depth is equal and the effects that one was made for,
+    ## 0 and -1 before a frame needed them. `cut_first` is -1 to choose by the
+    ## frame, 0 never and 1 always (`AIL_3D_CUT_DEPTH`).
+    cut_depth int = 0
+    cut_equal int = 0
+    cut_equal_mask int = -1
+    cut_first int = -1
     ## The mesh of the sky's square (`gfx3d.sky_square`), -1 before a renderer
     ## has one, and the sky of the frame being drawn: the item of the run
     ## whose `item` is -1.
@@ -878,6 +886,12 @@ enum Kind
     Clear
     Map
     CutMap
+    ## A cut-out's depth in the frame itself, before its color (std.gfx3d.25).
+    CutDepth
+    ## The color of a cut-out whose depth is written: only where it is equal.
+    ## Its shader still throws the holes' pixels away, so that a cut-out lying
+    ## in the plane of another surface does not color that one through them.
+    Equal
 
 fn make_pipeline(
     device int,
@@ -895,8 +909,9 @@ fn make_pipeline(
     clear := kind == Kind.Clear
     depth_only := kind == Kind.Map or kind == Kind.CutMap
     # A solid item's fragment shader says how much of a cut-out's edge pixel is
-    # inside (std.gfx3d.47).
-    covered := kind == Kind.Solid and lit and not layered and (extras & gfx3d.EXTRA_CUTOUTS) != 0
+    # inside (std.gfx3d.47); so does the depth pass of the cut-outs.
+    covered := kind == Kind.CutDepth
+        or ((kind == Kind.Solid or kind == Kind.Equal) and lit and not layered and (extras & gfx3d.EXTRA_CUTOUTS) != 0)
     mut vs_words := if shadows then spirv.shadow_vertex_words(bends: bends) else spirv.vertex_words(bends: bends)
     mut fs_words := if shadows then spirv.shadow_fragment_words() else spirv.fragment_words()
     if lit
@@ -912,6 +927,8 @@ fn make_pipeline(
         fs_words = spirv.glow_fragment_words()
     if kind == Kind.CutMap
         fs_words = spirv.cut_fragment_words()
+    if kind == Kind.CutDepth
+        fs_words = spirv.cut_fragment_words(covered: true)
     vs := shader(device, vs_words)?
     fs_module := shader(device, fs_words)?
     mut name := 0
@@ -990,9 +1007,9 @@ fn make_pipeline(
     u32_at(samples, 40, if covered then 1 else 0)
     depth := info(25, 104)
     u32_at(depth, 20, 1)
-    u32_at(depth, 24, if clear then 0 else 1)
-    # VK_COMPARE_OP_LESS is 1.
-    u32_at(depth, 28, 1)
+    u32_at(depth, 24, if clear or kind == Kind.Equal then 0 else 1)
+    # VK_COMPARE_OP_LESS is 1, EQUAL 2.
+    u32_at(depth, 28, if kind == Kind.Equal then 2 else 1)
     blend_attachment := rec(32)
     if clear
         # Color is weighted by the blend constant's alpha (12) and one minus it
@@ -1002,7 +1019,11 @@ fn make_pipeline(
         u32_at(blend_attachment, 8, 13)
         u32_at(blend_attachment, 16, 1)
     # With coverage the alpha written is not the frame's, which stays as cleared.
-    u32_at(blend_attachment, 28, if covered then 7 else 15)
+    # A depth pass writes no color at all.
+    mut written := if covered or kind == Kind.Equal then 7 else 15
+    if kind == Kind.CutDepth
+        written = 0
+    u32_at(blend_attachment, 28, written)
     blend := info(26, 56)
     u32_at(blend, 28, if depth_only then 0 else 1)
     i64_at(blend, 32, blend_attachment)
@@ -1476,6 +1497,7 @@ pub fn open() Vulkan ! VulkanError
         instance_bytes: 0,
         places: gfx3d.Places(),
         clocks: (env.get("AIL_3D_CLOCKS") else "") == "1",
+        cut_first: (env.get("AIL_3D_CUT_DEPTH") else "").to_int() else -1,
         flakes: none,
         groups: [],
         bones: none,
@@ -2407,6 +2429,44 @@ fn Vulkan.build_lit(mut self, at int, most int) bool ! VulkanError
         left -= 1
     self.lit_sets[at].pipes.len() >= wanted
 
+## Whether `item` is a cut-out the depth pass can draw: solid, of one picture,
+## not bent, with no shader, patches or layers of its own.
+fn cut_plain(item gfx3d.Instance, run gfx3d.Run) bool
+    item.cutoff > 0.0
+        and item.alpha >= 1.0
+        and not run.bends
+        and run.item >= 0
+        and item.layers == none
+        and item.shader == none
+        and item.patched() <= 0.0
+        and item.through <= 0.0
+        and not item.backdrop
+
+## The fewest cut-outs in a frame whose depth is drawn first: with few, little
+## of one hides another, and each would only be drawn twice.
+CUT_FIRST_FROM := 16
+
+## Whether this frame draws the depth of its cut-outs before their colors
+## (std.gfx3d.25): a shader that may throw a pixel away is run for every pixel
+## of every cut-out, hidden or not, so a frame of many is cheaper with their
+## depth drawn first by a shader that only reads the picture's alpha, and
+## their colors then only where that depth is. `AIL_3D_CUT_DEPTH` 0 or 1 says
+## never or always.
+fn Vulkan.cut_ahead(self, scene gfx3d.Scene, plan gfx3d.Plan, lamps bool) bool
+    if self.cut_first == 0 or not lamps or self.cut_depth == 0 or self.cut_equal == 0
+        return false
+    if self.lit_now < 0
+        or self.lit_bare < 0
+        or self.lit_sets[self.lit_now].mask != self.cut_equal_mask
+        return false
+    mut count := 0
+    for run in plan.main
+        if run.item >= 0 and cut_plain(scene.items[run.item], run)
+            count += run.count
+            if count >= CUT_FIRST_FROM
+                return true
+    self.cut_first == 1 and count > 0
+
 ## Chooses the lamps' pipelines for `scene`: those with the code of just the
 ## effects it uses once they are all made, one a frame; until then those of
 ## the full set, which draw the same picture.
@@ -2427,6 +2487,35 @@ fn Vulkan.choose_lit(mut self, scene gfx3d.Scene) ! VulkanError
     if ready
         self.lit_now = at
         self.lit_bare = bare
+        if bare_mask != mask and mask != self.cut_equal_mask
+            # One more pipeline, in a frame of its own.
+            made := self.shading()?
+            if self.cut_equal != 0
+                unsafe
+                    vkDestroyPipeline(self.device, self.cut_equal, 0)
+            self.cut_equal = 0
+            self.cut_equal_mask = -1
+            if self.cut_depth == 0
+                self.cut_depth = make_pipeline(
+                    self.device,
+                    made.layout,
+                    self.render_pass,
+                    Kind.CutDepth,
+                    true,
+                    lit: true,
+                    glows: self.glows,
+                )?
+            self.cut_equal = make_pipeline(
+                self.device,
+                made.layout,
+                self.render_pass,
+                Kind.Equal,
+                true,
+                lit: true,
+                glows: self.glows,
+                extras: mask,
+            )?
+            self.cut_equal_mask = mask
         return
     full := self.lit_set(LIT_FULL)
     _ := self.build_lit(full, 1000000)?
@@ -2782,9 +2871,45 @@ fn Vulkan.record(
         vkCmdSetViewport(cb, 0, 1, viewport)
         vkCmdSetScissor(cb, 0, 1, scissor)
         vkCmdPushConstants(cb, layout, 0x11, 0, 128, push)
-        for run in plan.main
+        # Whether the cut-outs' depth goes first, and whether it has.
+        deep := self.cut_ahead(scene, plan, lamps)
+        mut deepened := false
+        for k, run in plan.main.enumerate()
             item := if run.item < 0 then (self.sky else gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0)) else scene.items[run.item]
             mesh := self.loaded[item.mesh]
+            if deep and not deepened and cut_plain(item, run)
+                # The depth of every cut-out from here on, with a shader that
+                # only reads the picture's alpha: their colors are then worked
+                # out for the pixels in sight alone.
+                deepened = true
+                vkCmdBindPipeline(cb, 0, self.cut_depth)
+                for ahead in plan.main.slice(k, plan.main.len())
+                    if ahead.item < 0
+                        continue
+                    other := scene.items[ahead.item]
+                    if not cut_plain(other, ahead)
+                        continue
+                    shape := self.loaded[other.mesh]
+                    i64_at(buffers, 0, shape.positions)
+                    i64_at(buffers, 8, shape.normals)
+                    i64_at(buffers, 16, shape.uvs)
+                    i64_at(buffers, 24, instances)
+                    i64_at(buffers, 32, shape.colors)
+                    stream_starts(offsets, shape.starts)
+                    vkCmdBindVertexBuffers(cb, 0, 5, buffers, offsets)
+                    vkCmdBindIndexBuffer(cb, shape.indices, shape.starts[4], 1)
+                    mut wanted := 0
+                    if t := other.texture
+                        if t >= 0 and t + 1 < self.textures.len()
+                            wanted = t + 1
+                    if wanted != bound[0]
+                        bound[0] = wanted
+                        i64_at(picture, 0, self.textures[wanted])
+                        vkCmdBindDescriptorSets(cb, 0, layout, 0, 1, picture, 0, 0)
+                    vkCmdDrawIndexed(cb, shape.count, ahead.count, 0, 0, ahead.first)
+                    draws += 1
+                current = 0
+                on_mesh = -1
             if item.alpha < 1.0
                 if not blending
                     blending = true
@@ -2875,6 +3000,8 @@ fn Vulkan.record(
                     chosen = self.painted[at][which]
                     if now >= 0
                         chosen = self.lit_sets[now].pipes[5 + 4 * at + which]
+            if deepened and cut_plain(item, run)
+                chosen = self.cut_equal
             if chosen != current
                 current = chosen
                 vkCmdBindPipeline(cb, 0, current)
