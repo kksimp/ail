@@ -361,7 +361,10 @@ fn gsc_reach(first int, np int)
 ## worker reads them outside the lock. The race itself needs a write inside a few nanoseconds, so no run
 ## would show it; `snapshot-poison` checks the rule instead.
 fn gsc_held(first int)
-    if hs(H_SNAPCHECK) != 3 or load64(global(MULTI)) == 0 or first < hs(H_SWCUR) or first >= hs(H_SWTOP)
+    if hs(H_SNAPCHECK) != 3
+        or load64(global(MULTI)) == 0
+        or first < hs(H_SWCUR)
+        or first >= hs(H_SWTOP)
         return
     flush()
     out_str("gc verify snapshot: a block in a page not swept yet grew in place: page ")
@@ -396,7 +399,9 @@ fn gsc_poison(from int, to int)
             else
                 for k in 0..PAGE / csz
                     bs := pb + k * csz
-                    kept := if tag == 6 then load8(hs(H_LMAP) + pi * LMAP_STRIDE + k) != 0 else load64(bs).bit_and(256) != 0
+                    mut kept := load64(bs).bit_and(256) != 0
+                    if tag == 6
+                        kept = load8(hs(H_LMAP) + pi * LMAP_STRIDE + k) != 0
                     if not kept or bs >= hs(W_BUMP + idx) and bs < hs(W_BEND + idx)
                         gsc_fill(bs + 16, bs + csz)
             pi += 1
@@ -412,7 +417,8 @@ fn gsc_poison(from int, to int)
             else
                 for k in 0..np * PAGE / csz
                     bs := pb + k * csz
-                    if load64(bs).bit_and(256) == 0 or bs >= hs(W_BUMP + idx) and bs < hs(W_BEND + idx)
+                    if load64(bs).bit_and(256) == 0
+                        or bs >= hs(W_BUMP + idx) and bs < hs(W_BEND + idx)
                         gsc_fill(bs + 16, bs + csz)
             pi += np
         else
