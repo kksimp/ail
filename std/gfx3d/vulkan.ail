@@ -2000,9 +2000,17 @@ fn Vulkan.load_some(mut self, meshes List[gfx3d.Mesh]) ! VulkanError
     start := time.mono_ns()
     mut over := false
     mut why := ""
+    # Where the time went, for `AIL_3D_CLOCKS=1`: making a batch's staging
+    # memory, copying to the GPU's, and freeing.
+    mut making := 0
+    mut passing := 0
+    mut freeing := 0
+    mut wrote := 0
     while not over and why == "" and self.loaded.len() < meshes.len()
         if self.batch == none
+            t := time.mono_ns()
             self.batch = self.open_batch(meshes)?
+            making += time.mono_ns() - t
         if found := self.batch
             mut b := found
             mut out := List[u8]()
@@ -2029,17 +2037,24 @@ fn Vulkan.load_some(mut self, meshes List[gfx3d.Mesh]) ! VulkanError
             copying := time.mono_ns()
             self.pass_on(mut b) else err
                 why = err.why
+            passing += time.mono_ns() - copying
+            wrote += b.fed - from
             if b.fed - from >= 16384
                 self.copy_cost = ((time.mono_ns() - copying) * 1024 / (b.fed - from)).max(1)
             if why == "" and b.passed == b.forms.len()
+                t := time.mono_ns()
                 self.close_batch(b)
+                freeing += time.mono_ns() - t
                 self.batch = none
             else
                 self.batch = b
     # A frame that went past its limit leaves the next one less: half of what
     # it was over, so that one slow frame does not hold loading up for long.
-    past := time.mono_ns() - start - self.load_ns
+    all := time.mono_ns() - start
+    past := all - self.load_ns
     self.load_over = (self.load_over + past / 2).max(0).min(self.load_ns * 3 / 4)
+    if self.clocks
+        io.eprint("std.gfx3d loading, ms: {ms(0, all)} for {wrote} bytes: making {ms(0, making)}, writing {ms(0, all - making - passing - freeing)}, copying {ms(0, passing)}, freeing {ms(0, freeing)}")
     if why != ""
         return VulkanError(why: why)
 
