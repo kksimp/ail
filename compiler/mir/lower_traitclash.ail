@@ -138,6 +138,10 @@ fn Lower.note_calls(mut self, f ast.FnDecl, p ast.Program, names Set[str])
         if traits.decls.contains("{said}.{c.name}")
             self.note_call(c.pos, [said])
             continue
+        # `Type.name(x)` names the type's own method (trait.res.3): no trait is meant.
+        if names_type(c.recv, f)
+            self.note_call(c.pos, [OWN])
+            continue
         about := param_of(c.recv, f)
         if of_self != "" and (about == "" or about == "Self")
             self.add_meant(of_self, c.name, mut can)
@@ -242,6 +246,8 @@ fn Lower.clash_key(mut self, t Ty, name str, at ast.Pos) str?
     if self.clash_of(s, name).len() == 0
         return none
     key := self.meant_key(s, name, at)
+    if (traits.clash.calls.get(self.call_place(at)) else []).contains(OWN)
+        return key
     if not key.contains("#") or key.ends_with("#")
         problem(
             at,
@@ -284,3 +290,33 @@ fn in_impl(f ast.FnDecl) bool
         # A default method, copied to the type by `program_fns`.
         InTrait => true
         TopLevel => false
+
+## In `Clash.calls`: the call means the type's own method.
+OWN := ""
+
+## Whether `e` is the name of a type, not a value or a type parameter: `Box` or `shapes.Box`.
+fn names_type(e ast.Expr, f ast.FnDecl) bool
+    p := path_of(e) else return false
+    last := p.split(".").last() else return false
+    is_upper_first(last) and last != "Self" and param_of(e, f) == ""
+
+## `Type.name(x, ...)`, a type's own method called past a trait's of the same name (trait.res.3):
+## the arguments of the call `x.name(...)`; none when `recv.name` is not one.
+fn Lower.own_call_args(self, recv ast.Expr, name str, args List[ast.Arg]) List[ast.Arg]?
+    p := match recv
+        TypeArgs(t, _, _) => t
+        _ => path_of(recv) else return none
+    if args.len() == 0 or args[0].label != none or lookup(p.split(".")[0]) != none
+        return none
+    owner := self.trait_key(p)
+    if self.clash_of(owner, name).len() == 0
+        return none
+    key := "{owner}.{name}"
+    if g := gen.fns.get(key)
+        if g.decl.receiver == none
+            return none
+    else
+        d := fn_decl.get(key) else return none
+        if d.receiver == none
+            return none
+    args[1..]
