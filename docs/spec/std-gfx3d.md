@@ -384,14 +384,15 @@ cut-out and the shadow map keep the plain test. *(ADR 1715)*
 **std.gfx3d.48** — `Light.mirror`, 0 for none, is how much of the sky's light
 shiny surfaces mirror. A surface with unit normal `n`, seen from the unit
 direction `v`, adds `mirror * shine * f` times the ambient light
-(std.gfx3d.44) at the height `t`, where `f = 0.25 + 0.75 * (1 - max(n.v, 0))^5`,
-so more at a flat angle, and
+(std.gfx3d.44) at the height `t`, where `f = 0.25 + 0.75 * (1 - min(|n.v|, 1))^5`,
+so more at a flat angle, and a normal that faces away from the eye (the far
+cards of a crown, std.gfx3d.67) counts as its other side, and
 `t = 0.5 + (2 * (n.v) * n.y - v.y) * (0.5 + gloss / 8)` held to 0 to 1: 1 is what
 a surface facing up gets, 0 what one facing down gets, and a glossier surface
 has a sharper horizon. `shine` and `gloss` are the pixel's, after a roughness
 map (std.gfx3d.24) and rain (std.gfx3d.49). It is added with the lamps'
 highlights, before a grade. Nothing of the scene's items is mirrored.
-`gfx3d.sky_mirror(n.v, n.y, v.y, gloss)` is `f` and `t`. *(ADR 1719)*
+`gfx3d.sky_mirror(n.v, n.y, v.y, gloss)` is `f` and `t`. *(ADR 1719, ADR 1757)*
 
 **std.gfx3d.49** — `Scene.wetness`, 0 dry to 1 soaked, is rain on what faces
 up. With `w = wetness * n.y`, both held to 0 to 1 and `n` the pixel's unit
