@@ -566,7 +566,7 @@ fn is_branchy(e ast.Expr) bool
 ## its own (`fixed_place`).
 fn Lower.note_mut_roots(mut self, f ast.FnDecl, params List[Ty])
     for t in params
-        if not self.ref_free(t)
+        if not self.ref_free(t, 0)
             self.note_open_params(f, params)
             return
     if f.owner != none
@@ -586,10 +586,49 @@ fn Facts.add_root(mut self, fname str, key str, mutable bool)
         self.fixed.add("{fname}|{key}")
 
 ## Whether a value of type `t` holds no `ref`, pointer, closure or other
-## shared object, however deep (`holds_no_cell`, lower_forcopy.ail).
-fn Lower.ref_free(self, t Ty) bool
-    mut seen := Set[str]()
-    self.holds_no_cell(t, CELL_STRICT, mut seen)
+## shared object, however deep.
+fn Lower.ref_free(self, t Ty, depth int) bool
+    self.ref_free_on(t, depth, [])
+
+## `ref_free` with `on` the structs and enums being looked at further up: a type that holds
+## itself again (a tree's children) adds nothing new there, so it counts as free, and its
+## other fields decide.
+fn Lower.ref_free_on(self, t Ty, depth int, on List[str]) bool
+    if depth > 12
+        return false
+    match t
+        Int | Float | Bool | Str | Bytes | Byte | Char | F32 | Unit | Sized(_) | Vec2 | Vec4 | Tensor(_) => true
+        List(e) => self.ref_free_on(e, depth + 1, on)
+        Set(e) => self.ref_free_on(e, depth + 1, on)
+        Opt(e) => self.ref_free_on(e, depth + 1, on)
+        Map(a, b) => self.ref_free_on(a, depth + 1, on) and self.ref_free_on(b, depth + 1, on)
+        Tuple(es) =>
+            for e in es
+                if not self.ref_free_on(e, depth + 1, on)
+                    return false
+            true
+        Struct(n) =>
+            if on.contains(n)
+                return true
+            slots := structs.get(n) else return false
+            mut deeper := on
+            deeper.push(n)
+            for s in slots
+                if not self.ref_free_on(s.ty, depth + 1, deeper)
+                    return false
+            true
+        Enum(n) =>
+            if on.contains(n)
+                return true
+            cases := enums.get(n) else return false
+            mut deeper := on
+            deeper.push(n)
+            for c in cases
+                for s in c.fields
+                    if not self.ref_free_on(s.ty, depth + 1, deeper)
+                        return false
+            true
+        _ => false
 
 ## Whether statement `s` may read the local `n`: yes for anything the walk
 ## doesn't follow.

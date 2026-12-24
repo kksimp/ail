@@ -6,7 +6,7 @@
 ## A function whose parameters hold no `ref` or pointer, however deep, can reach such a cell
 ## only through a closure that one of them holds (`ref_free_fn`). When the finished
 ## function calls no closure and passes nothing to a call that could hold a `ref`, a pointer,
-## a closure or a mutex (`call_free`), no call it makes can reach the caller's
+## a closure or a synchronised object (`ref_free`), no call it makes can reach the caller's
 ## cell: the copies taken only for the calls are dropped, and the loops read the list in
 ## place (`settle_call_copies`). A function whose parameters hold no closure either needs no
 ## look at its calls: its parameters are fixed from the start (`note_mut_roots`).
@@ -17,7 +17,7 @@ use ast
 ## however deep (a closure or a synchronised object may be among them: `ref_free` failed for one).
 fn Lower.note_open_params(mut self, f ast.FnDecl, params List[Ty])
     for t in params
-        if not self.ref_free_fn(t)
+        if not self.ref_free_fn(t, 0)
             return
     if f.owner != none
         if recv := f.receiver
@@ -31,68 +31,50 @@ fn Lower.note_open_params(mut self, f ast.FnDecl, params List[Ty])
 
 ## `ref_free`, with a closure and a synchronised object of `ref`-free contents allowed: a
 ## closure can reach a `ref` only when it is called.
-fn Lower.ref_free_fn(self, t Ty) bool
-    mut seen := Set[str]()
-    self.holds_no_cell(t, CELL_FN, mut seen)
+fn Lower.ref_free_fn(self, t Ty, depth int) bool
+    self.ref_free_fn_on(t, depth, [])
 
-## What a call may be given while the loops of the function read their lists in place
-## (`settle_call_copies`): `ref_free`, and also an atomic or a channel of such values. Neither
-## gives its holder a place: an atomic holds a number, and a channel hands each value over, so
-## the function that gets one reaches no cell a list may lie in. A mutex does: the callee may
-## hold it and change its contents, which the parameter may be (`with m as mut x`).
-fn Lower.call_free(self, t Ty) bool
-    mut seen := Set[str]()
-    self.holds_no_cell(t, CELL_CALL, mut seen)
-
-## The three questions `holds_no_cell` answers.
-CELL_STRICT := 0
-CELL_FN := 1
-CELL_CALL := 2
-
-## Whether a value of type `t` holds no `ref`, pointer or other shared object, however deep:
-## none at all (`CELL_STRICT`, `ref_free`), none but closures and synchronised objects of
-## such contents (`CELL_FN`), or none but atomics and channels (`CELL_CALL`). `seen` holds
-## the structs and enums already looked at or being looked at. One that comes again adds
-## nothing new: either it holds itself (a tree's children), and its other fields decide,
-## or it was free the first time. So the walk reads each type once, ends for types that
-## hold themselves, and needs no limit on depth (kksimp/ail#3406: a limit of 12 answered
-## "may hold a ref" for a deep type that held none, and its loops copied their lists).
-fn Lower.holds_no_cell(self, t Ty, mode int, mut seen Set[str]) bool
+## `ref_free_fn` with `on` the structs and enums further up (`ref_free_on`).
+fn Lower.ref_free_fn_on(self, t Ty, depth int, on List[str]) bool
+    if depth > 12
+        return false
     match t
-        Int | Float | Bool | Str | Bytes | Byte | Char | F32 | Unit | Sized(_) | Vec2 | Vec4 | Tensor(_) => true
-        Fn => mode == CELL_FN
-        Mutex(e) => mode == CELL_FN and self.holds_no_cell(e, mode, mut seen)
-        Atomic(e) => mode != CELL_STRICT and self.holds_no_cell(e, mode, mut seen)
-        Chan(e) => mode != CELL_STRICT and self.holds_no_cell(e, mode, mut seen)
-        List(e) => self.holds_no_cell(e, mode, mut seen)
-        Set(e) => self.holds_no_cell(e, mode, mut seen)
-        Opt(e) => self.holds_no_cell(e, mode, mut seen)
-        Map(a, b) => self.holds_no_cell(a, mode, mut seen) and self.holds_no_cell(b, mode, mut seen)
+        Fn => true
+        # A synchronised object's contents hold no `ref` either when its element type holds none.
+        Mutex(e) => self.ref_free_fn_on(e, depth + 1, on)
+        Atomic(e) => self.ref_free_fn_on(e, depth + 1, on)
+        Chan(e) => self.ref_free_fn_on(e, depth + 1, on)
+        List(e) => self.ref_free_fn_on(e, depth + 1, on)
+        Set(e) => self.ref_free_fn_on(e, depth + 1, on)
+        Opt(e) => self.ref_free_fn_on(e, depth + 1, on)
+        Map(a, b) => self.ref_free_fn_on(a, depth + 1, on) and self.ref_free_fn_on(b, depth + 1, on)
         Tuple(es) =>
             for e in es
-                if not self.holds_no_cell(e, mode, mut seen)
+                if not self.ref_free_fn_on(e, depth + 1, on)
                     return false
             true
         Struct(n) =>
-            if seen.contains(n)
+            if on.contains(n)
                 return true
             slots := structs.get(n) else return false
-            seen.add(n)
+            mut deeper := on
+            deeper.push(n)
             for s in slots
-                if not self.holds_no_cell(s.ty, mode, mut seen)
+                if not self.ref_free_fn_on(s.ty, depth + 1, deeper)
                     return false
             true
         Enum(n) =>
-            if seen.contains(n)
+            if on.contains(n)
                 return true
             cases := enums.get(n) else return false
-            seen.add(n)
+            mut deeper := on
+            deeper.push(n)
             for c in cases
                 for s in c.fields
-                    if not self.holds_no_cell(s.ty, mode, mut seen)
+                    if not self.ref_free_fn_on(s.ty, depth + 1, deeper)
                         return false
             true
-        _ => false
+        _ => self.ref_free_on(t, depth, on)
 
 ## The loop over `iter` just took the copy `list` of `l`: note it when the only reason was a
 ## call in `body` and `iter` lies in an open parameter, along no `ref` (`rooted_in`).
@@ -109,7 +91,7 @@ fn Lower.note_call_copy(mut self, iter ast.Expr, l int, list int, body List[ast.
     facts.spec.push(list)
 
 ## At the end of a function: when it calls no closure and gives every call only values that
-## hold no `ref`, pointer, closure or mutex (`call_free`), the copies noted by
+## hold no `ref`, pointer, closure or synchronised object, the copies noted by
 ## `note_call_copy` become the lists themselves.
 fn Lower.settle_call_copies(mut self)
     if facts.spec.len() == 0
@@ -125,7 +107,7 @@ fn Lower.settle_call_copies(mut self)
             if i.op == "call" and not spec.contains(i.dst)
                 for k in 0..i.n
                     v := i.arg(k)
-                    if v >= 0 and not self.call_free(self.vals[v])
+                    if v >= 0 and not self.ref_free(self.vals[v], 0)
                         return
     for bi in 0..self.blocks.len()
         for ii in 0..self.blocks[bi].insts.len()
