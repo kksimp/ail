@@ -112,6 +112,12 @@ cmd_shard() {
   case "$i" in '' | *[!0-9]*) die "usage: fanout.sh shard I [N]" ;; esac
   suites=$(shard_suites "$i" "$n")
   [ -n "$suites" ] || die "shard $i of $n has no suites (plan $n prints the shards)"
+  # nativex leaves its ARM64 half out, and stays green, when the emulator is missing: a shard must not do that unseen.
+  case "$(uname -s)-$(uname -m) $suites" in
+    Linux-x86_64*nativex*)
+      { command -v qemu-aarch64-static || command -v qemu-aarch64; } >/dev/null 2>&1 && [ -e /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1 ] ||
+        die "shard $i runs nativex, whose ARM64 half needs an emulator: apt-get install -y qemu-user-static libc6-arm64-cross" ;;
+  esac
   clean_tree
   verify_cache || die "no verified cache for $sha in $dir: run \`tools/gate/fanout.sh build\` first (or wait for it)"
   t0=$(now)
