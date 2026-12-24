@@ -1747,8 +1747,16 @@ pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
             from = turn[from]
         out.swap(i, from)
     out.reserve(out.len() + clear.len())
-    for batch in clear
+    # Moved, not copied: taken off the end one by one, then turned round.
+    start := out.len()
+    while batch := clear.pop()
         out.push(batch)
+    mut low := start
+    mut high := out.len() - 1
+    while low < high
+        out.swap(low, high)
+        low += 1
+        high -= 1
     out
 
 ## The bytes of one instance's record.
@@ -1776,14 +1784,19 @@ fn Scene.put_record(self, n int, x Vec3, y Vec3, z Vec3, mut out List[u8], bones
 ## `put_record` for an item whose directions, as long as it is, are `x`, `y`
 ## and `z` times its size.
 fn Scene.put_placed(self, n int, x Vec3, y Vec3, z Vec3, mut out List[u8], bones int)
-    item := self.items[n]
+    # The item's fields are read in place: `item := self.items[n]` was a copy
+    # of it for every item that moved.
     # The model matrix, whose bottom row is 0 0 0 1 for every item: the shaders
     # take that for granted, and get the lean of the wind and its clock there.
     # Written out, with the item's directions worked out once: this runs for
     # every item of every frame.
-    blows := self.blows(item)
-    lean := if blows then (self.wind else v3(0.0, 0.0, 0.0)).times(item.sway) else v3(0.0, 0.0, 0.0)
-    sc := item.size()
+    blows := self.items[n].sway != 0.0 and (self.wind else v3(0.0, 0.0, 0.0)).length() > 0.0
+    lean := if blows then (self.wind else v3(0.0, 0.0, 0.0)).times(self.items[n].sway) else v3(
+        0.0,
+        0.0,
+        0.0,
+    )
+    sc := self.items[n].scale else v3(1.0, 1.0, 1.0)
     out.push_f32_le(x.x * sc.x)
     out.push_f32_le(x.y * sc.x)
     out.push_f32_le(x.z * sc.x)
@@ -1796,9 +1809,9 @@ fn Scene.put_placed(self, n int, x Vec3, y Vec3, z Vec3, mut out List[u8], bones
     out.push_f32_le(z.y * sc.z)
     out.push_f32_le(z.z * sc.z)
     out.push_f32_le(lean.z)
-    out.push_f32_le(item.at.x)
-    out.push_f32_le(item.at.y)
-    out.push_f32_le(item.at.z)
+    out.push_f32_le(self.items[n].at.x)
+    out.push_f32_le(self.items[n].at.y)
+    out.push_f32_le(self.items[n].at.z)
     out.push_f32_le(if blows then self.time * SWAY_RATE else 1.0)
     # The normal matrix's columns (the rotation after the inverse of the
     # scale), each with a part of the light's direction times its strength.
@@ -1828,19 +1841,19 @@ pub TURNED_BYTES := 112
 ## The rest of item `n`'s record, after its `TURNED_BYTES`: its color and the
 ## other numbers of its look.
 fn Scene.put_look(self, n int, mut out List[u8], bones int)
-    item := self.items[n]
-    out.push_f32_le((item.color / 65536 % 256).to_float() / 255.0)
-    out.push_f32_le((item.color / 256 % 256).to_float() / 255.0)
-    out.push_f32_le((item.color % 256).to_float() / 255.0)
-    out.push_f32_le(self.light.ambient + item.glow)
-    out.push_f32_le(item.shine.max(0.0))
-    out.push_f32_le(item.gloss)
+    # Read in place, as in `put_placed`: this runs for every item drawn.
+    out.push_f32_le((self.items[n].color / 65536 % 256).to_float() / 255.0)
+    out.push_f32_le((self.items[n].color / 256 % 256).to_float() / 255.0)
+    out.push_f32_le((self.items[n].color % 256).to_float() / 255.0)
+    out.push_f32_le(self.light.ambient + self.items[n].glow)
+    out.push_f32_le(self.items[n].shine.max(0.0))
+    out.push_f32_le(self.items[n].gloss)
     # From 16 up, `through` in 255ths (std.gfx3d.55); from 4096 up, `patches`
     # in 255ths (std.gfx3d.66); from 1,048,576 up, the veil's slot.
-    slot := if item.veil == none then 0 else self.veil_slot(n)
-    out.push_f32_le((if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0) + (if item.emissive != none then 4.0 else 0.0) + (if item.layers != none and slot == 0 then 8.0 else 0.0) + 16.0 * item.let_through() * 255.0 + 4096.0 * (if item.patches > 0.0 then item.patched() else 0.0) * 255.0 + 1048576.0 * slot.to_float())
+    slot := if self.items[n].veil == none then 0 else self.veil_slot(n)
+    out.push_f32_le((if self.items[n].normals != none then 1.0 else 0.0) + (if self.items[n].roughness != none then 2.0 else 0.0) + (if self.items[n].emissive != none then 4.0 else 0.0) + (if self.items[n].layers != none and slot == 0 then 8.0 else 0.0) + 16.0 * self.items[n].let_through() * 255.0 + 4096.0 * (if self.items[n].patches > 0.0 then self.items[n].patched() else 0.0) * 255.0 + 1048576.0 * slot.to_float())
     # Under 0 for the sky (std.gfx3d.56). A veil's own `alpha` (std.gfx3d.68).
-    out.push_f32_le(if slot > 0 then item.alpha.max(0.0).min(1.0) elif item.backdrop then (if item.tile < 0.0 then -2.0 else -1.0) elif item.layers != none then item.tile else item.cutoff.max(0.0))
+    out.push_f32_le(if slot > 0 then self.items[n].alpha.max(0.0).min(1.0) elif self.items[n].backdrop then (if self.items[n].tile < 0.0 then -2.0 else -1.0) elif self.items[n].layers != none then self.items[n].tile else self.items[n].cutoff.max(0.0))
     # Where the item's joint matrices start, for a mesh that bends; the colors
     # of the two lights, 24 bits each, which a float holds exactly; and the glow,
     # which neither color tints.
@@ -1849,7 +1862,7 @@ fn Scene.put_look(self, n int, mut out List[u8], bones int)
     out.push_f32_le(bones.to_float())
     out.push_f32_le(sun)
     out.push_f32_le(sky)
-    out.push_f32_le(item.glow)
+    out.push_f32_le(self.items[n].glow)
 
 ## One instanced draw: `count` records from number `first` in `Plan.records`,
 ## all drawn as the scene's item `item` is.
@@ -1938,6 +1951,33 @@ pub fn Scene.plan_kept(
     ordered List[PointLight]? = none,
     lamps_held List[bool] = [],
 ) Plan
+    mut plan := Plan(map: [], main: [], records: [], joints: [])
+    self.plan_kept_into(
+        mut plan,
+        mut held,
+        order,
+        seen,
+        joints,
+        casters,
+        ordered: ordered,
+        lamps_held: lamps_held,
+    )
+    plan
+
+## `plan_kept` into `plan`, whose lists a renderer keeps from frame to frame
+## too: the records of a large scene are megabytes, and a new list for them
+## every frame is what the collector then has to clear away.
+pub fn Scene.plan_kept_into(
+    self,
+    mut plan Plan,
+    mut held Places,
+    order List[int],
+    seen List[int],
+    joints List[int],
+    casters List[int],
+    ordered List[PointLight]? = none,
+    lamps_held List[bool] = [],
+)
     count := self.items.len()
     if held.known.len() != count or held.turned.len() != count * TURNED_BYTES / 8
         held.known.clear()
@@ -1958,15 +1998,23 @@ pub fn Scene.plan_kept(
         for n in 0..count
             if held.known[n] == 2
                 held.known[n] = 1
-    mut records := List[u8]()
-    mut bones := List[u8]()
+    plan.records.clear()
+    plan.joints.clear()
+    plan.map.clear()
+    plan.main.clear()
+    plan.lamps.clear()
     mut starts := Map[int, int]()
-    mut map := List[Run]()
-    mut lamps := List[List[Run]]()
     if self.light.shadows
-        records.reserve((casters.len() + seen.len()) * INSTANCE_BYTES)
+        plan.records.reserve((casters.len() + seen.len()) * INSTANCE_BYTES)
         for batch in self.batches(casters, joints: joints)
-            map.push(self.run_kept(batch, joints, mut records, mut bones, mut starts, mut held))
+            plan.map.push(self.run_kept(
+                batch,
+                joints,
+                mut plan.records,
+                mut plan.joints,
+                mut starts,
+                mut held,
+            ))
         # Each lamp that casts shadows draws what is within its reach
         # (std.gfx3d.58), as `plan` does; `ordered` is `lamps_in_order`. Of a
         # lamp in `lamps_held` the renderer still has the squares, from a
@@ -1975,7 +2023,7 @@ pub fn Scene.plan_kept(
             points := ordered else self.lamps_in_order()
             for slot in 0..self.lamp_shadows()
                 if slot < lamps_held.len() and lamps_held[slot]
-                    lamps.push([])
+                    plan.lamps.push([])
                     continue
                 lamp := points[slot]
                 mut near := List[int]()
@@ -1990,18 +2038,23 @@ pub fn Scene.plan_kept(
                     runs.push(self.run_kept(
                         batch,
                         joints,
-                        mut records,
-                        mut bones,
+                        mut plan.records,
+                        mut plan.joints,
                         mut starts,
                         mut held,
                     ))
-                lamps.push(runs)
+                plan.lamps.push(runs)
     else
-        records.reserve(seen.len() * INSTANCE_BYTES)
-    mut main := List[Run]()
+        plan.records.reserve(seen.len() * INSTANCE_BYTES)
     for batch in self.batches(seen, joints: joints)
-        main.push(self.run_kept(batch, joints, mut records, mut bones, mut starts, mut held))
-    Plan(map: map, main: main, records: records, joints: bones, lamps: lamps)
+        plan.main.push(self.run_kept(
+            batch,
+            joints,
+            mut plan.records,
+            mut plan.joints,
+            mut starts,
+            mut held,
+        ))
 
 fn Scene.run_kept(
     self,
@@ -2015,7 +2068,9 @@ fn Scene.run_kept(
     if batch.bends
         return self.run_of(batch, joints, mut records, mut bones, mut starts, none)
     first := records.len() / INSTANCE_BYTES
-    for n in batch.items
+    # By number: `for n in batch.items` copied the list for every batch.
+    for w in 0..batch.items.len()
+        n := batch.items[w]
         state := held.known[n]
         from := n * TURNED_BYTES / 8
         if state == 2
@@ -2054,7 +2109,9 @@ fn Scene.run_of(
     placed Places?,
 ) Run
     first := records.len() / INSTANCE_BYTES
-    for n in batch.items
+    # By number: `for n in batch.items` copied the list for every batch.
+    for q in 0..batch.items.len()
+        n := batch.items[q]
         mut start := 0
         if batch.bends
             if held := starts.get(n)
