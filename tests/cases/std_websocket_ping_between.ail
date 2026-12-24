@@ -1,0 +1,31 @@
+## std.net.36, std.net.37, std.net.40: a ping and a pong between the fragments of a message are
+## returned first and the message whole after them, and 1012 (the server restarts) is a close code.
+use std.net
+use std.net.websocket
+
+## Answers the handshake, then sends the frames as RFC 6455 section 5.2 lays them out.
+fn serve(l net.Listener) !
+    c := l.accept()?
+    mut key := ""
+    while true
+        line := c.read_line()? else ""
+        if line == ""
+            break
+        if line.to_lower().starts_with("sec-websocket-key:")
+            key = line.split(":")[1].trim()
+    sum := bytes.from_hex(hash.sha1_legacy("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")) else b""
+    c.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {sum.base64()}\r\n\r\n")?
+    # Text "one " + ping "p" + "two " + pong + "three", then the text "next", then close 1012.
+    c.write_bytes(b"\x01\x04one \x89\x01p\x00\x04two \x8a\x00\x80\x05three")?
+    c.write_bytes(b"\x81\x04next\x88\x06\x03\xf4back")?
+    while (c.read_bytes(4096) else b"").len() > 0
+        continue
+
+fn main() !
+    l := net.listen("127.0.0.1:0")?
+    w := spawn serve(l)
+    mut ws := websocket.connect("ws://{l.addr()}/")?
+    for _ in 0..5
+        m := ws.recv()?
+        print("{m.kind.name()} {m.code} \"{m.text()}\" {m.reason}")
+    w.wait()?
