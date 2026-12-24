@@ -18,12 +18,18 @@ fn frame(ty int, flags int, sid int, payload bytes) bytes
     h.push_u32_be(sid)
     bytes.from_list(h) + payload
 
-## The first RST_STREAM or GOAWAY after `sent`, or the PING answer when neither comes.
+## The answer to `sent` on a connection of its own, closed after it.
 fn verdict(port int, sent bytes) str ! net.NetError
     conn := net.connect("127.0.0.1", port)?
     conn.set_timeout(5000)
     hello_frames := b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(4, 0, 0, b"")
     conn.write_bytes(hello_frames + sent + frame(6, 0, 0, b"12345678"))?
+    answer := first_answer(conn)?
+    conn.close()
+    answer
+
+## The first RST_STREAM or GOAWAY, or the PING answer when neither comes.
+fn first_answer(conn net.Conn) str ! net.NetError
     mut buf := b""
     while true
         while buf.len() >= 9
