@@ -1,0 +1,173 @@
+# `attend_f16`, `attend_f16_ml`, `attend_q8_0`, `attend_f32` and `attend_f16_t` (type.bytes.65, type.bytes.99) on made-up calls of
+# every shape: a digest of the outputs' bits, the same on every CPU. On x86-64 with AVX-512 the calls run in 512-bit registers
+# (compiler/x64/kernels_att32z.ail, ADR 1737); with AIL_ZMM=0 there, on AVX2 and on ARM64 in the other kernels.
+
+fn nx(x int) int
+    x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+
+fn rnd(x int, n int) int
+    ((x >> 33) & 1073741823) % n
+
+fn num(x int) float
+    (rnd(x, 20001) - 10000).to_float() / 4000.0
+
+fn f16s(n int, seed int, odd bool) bytes
+    mut s := seed
+    mut l := List[u8]()
+    l.reserve(2 * n)
+    for _i in 0..n
+        s = nx(s)
+        # Now and then a zero, a subnormal, a negative zero or a big number.
+        mut v := 13000 + rnd(s, 3500) + 32768 * rnd(s >> 5, 2)
+        if odd and rnd(s, 37) == 0
+            v = [0, 32768, 1, 33000, 30000, 62000][rnd(s >> 3, 6)]
+        l.push((v & 255).to_u8())
+        l.push((v >> 8).to_u8())
+    bytes.from_list(l)
+
+fn f32s(n int, seed int) bytes
+    mut s := seed
+    mut l := List[u8]()
+    l.reserve(4 * n)
+    for _i in 0..n
+        s = nx(s)
+        l.push_f32_le(num(s))
+    bytes.from_list(l)
+
+fn q8s(n int, seed int) bytes
+    mut s := seed
+    mut l := List[u8]()
+    l.reserve(34 * n)
+    for _i in 0..n
+        s = nx(s)
+        l.push((rnd(s, 256)).to_u8())
+        l.push((28 + rnd(s >> 4, 8)).to_u8())
+        for _k in 0..32
+            s = nx(s)
+            l.push(rnd(s, 256).to_u8())
+    bytes.from_list(l)
+
+fn main()
+    cases := 240
+    mut s := 1711
+    mut dg := 7
+    for c in 0..cases
+        s = nx(s)
+        form := c % 4
+        hd := if form == 1 then 32 * (1 + rnd(s, 8)) else 16 * (1 + rnd(s, 17))
+        s = nx(s)
+        rows := 1 + rnd(s, if c % 5 == 0 then 70 else 15)
+        s = nx(s)
+        grp := [1, 1, 2, 3, 6, 100][rnd(s, 6)]
+        s = nx(s)
+        n0 := 1 + rnd(s, if c % 3 == 0 then 200 else 40)
+        s = nx(s)
+        win := if rnd(s, 3) == 0 then 1 + rnd(s >> 7, 60) else 0
+        s = nx(s)
+        cap := if rnd(s, 4) == 0 then 3.0 else 0.0
+        s = nx(s)
+        alibi := if rnd(s, 4) == 0 then -0.0625 else 0.0
+        # Large scales leave most weights 0 and move m often.
+        s = nx(s)
+        scale := [0.125, 0.02, 3.0, 0.5][rnd(s, 4)]
+        last := n0 + (rows - 1) / grp
+        nb := (last + 15) / 16
+        mut q := List[float]()
+        for _i in 0..rows * hd + 3
+            s = nx(s)
+            q.push(num(s))
+        mut out := List[float]()
+        s = nx(s)
+        odd := rnd(s, 2) == 0
+        if form == 0
+            ks := [f16s(16 * hd + 5, s + 2 * j, odd) for j in 0..nb]
+            vs := [f16s(16 * hd + 5, s + 2 * j + 1, odd) for j in 0..nb]
+            if c % 8 < 4
+                out.attend_f16(
+                    q,
+                    3,
+                    rows,
+                    hd,
+                    n0,
+                    grp,
+                    win,
+                    ks,
+                    6,
+                    2 * hd,
+                    vs,
+                    2,
+                    scale,
+                    cap,
+                    alibi,
+                )
+            else
+                out.attend_f16_ml(
+                    q,
+                    3,
+                    rows,
+                    hd,
+                    n0,
+                    grp,
+                    win,
+                    ks,
+                    6,
+                    2 * hd,
+                    vs,
+                    2,
+                    scale,
+                    cap,
+                    alibi,
+                )
+        elif form == 1
+            ks := [q8s(16 * hd / 32, s + 2 * j) for j in 0..nb]
+            vs := [q8s(16 * hd / 32, s + 2 * j + 1) for j in 0..nb]
+            st := hd / 32 * 34
+            out.attend_q8_0(q, 3, rows, hd, n0, grp, win, ks, 0, st, vs, 0, st, scale, cap, alibi)
+        elif form == 2
+            ks := [f32s(16 * hd + 16 * 16, s + 2 * j) for j in 0..nb]
+            vs := [f32s(16 * hd + 16 * 16, s + 2 * j + 1) for j in 0..nb]
+            out.attend_f32(
+                q,
+                3,
+                rows,
+                hd,
+                n0,
+                grp,
+                win,
+                ks,
+                8,
+                4 * hd + 16,
+                vs,
+                4,
+                4 * hd + 32,
+                scale,
+                cap,
+                alibi,
+            )
+        else
+            ks := [f16s(16 * hd + 5, s + 2 * j, odd) for j in 0..nb]
+            vs := [f16s(16 * hd + 5, s + 2 * j + 1, odd) for j in 0..nb]
+            out.attend_f16_t(
+                q,
+                3,
+                rows,
+                hd,
+                n0,
+                grp,
+                win,
+                ks,
+                4,
+                32,
+                vs,
+                2,
+                2 * hd,
+                scale,
+                cap,
+                alibi,
+            )
+        mut l := List[u8]()
+        l.push_f64s_le(out)
+        b := bytes.from_list(l)
+        for i in 0..out.len()
+            dg = dg.wrapping_mul(1000003) ^ b.i64_le(8 * i)
+    print("{cases} calls, digest {dg}")
