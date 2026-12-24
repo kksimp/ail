@@ -2842,31 +2842,38 @@ fn Metal.encode_map(
             msg1(enc, "setScissorRect:", address(mem.cast(inner, 0.to_u8())))
             put_floats(f, frame_values(scene, part.matrix, false, 1.0, slots))
             msg3(enc, "setVertexBytes:length:atIndex:", address(f), FRAME_FLOATS * 4, 3)
-            for run in (if part.lamp < 0 then plan.map else plan.lamps[part.lamp])
-                item := scene.items[run.item]
-                mesh := self.loaded[item.mesh]
-                holes := item.cutoff > 0.0
+            # By number and in place, as in `run`: a list picked by `if` was
+            # a copy of the part's runs.
+            runs := if part.lamp < 0 then plan.map.len() else plan.lamps[part.lamp].len()
+            for q in 0..runs
+                mut run := gfx3d.Run(item: 0, first: 0, count: 0)
+                if part.lamp < 0
+                    run = plan.map[q]
+                else
+                    run = plan.lamps[part.lamp][q]
+                on := scene.items[run.item].mesh
+                holes := scene.items[run.item].cutoff > 0.0
                 mut chosen := if holes then self.map_cut_pso else self.map_pso
                 if run.bends
                     chosen = if holes then self.bent_map_cut_pso else self.bent_map_pso
-                    if bound.skin != item.mesh
-                        bound.skin = item.mesh
-                        send3(enc, self.hot.buffer, mesh.skin, 0, 6)
+                    if bound.skin != on
+                        bound.skin = on
+                        send3(enc, self.hot.buffer, self.loaded[on].skin, 0, 6)
                         send3(enc, self.hot.buffer, self.bones, 0, 7)
                 if chosen != current
                     current = chosen
                     send1(enc, self.hot.pipeline, current)
                 if holes
-                    self.pictured(enc, mut bound, 1, self.place_of(item.texture))
-                    if bound.uvs != item.mesh
-                        bound.uvs = item.mesh
-                        send3(enc, self.hot.buffer, mesh.uvs, 0, 4)
-                if bound.mesh != item.mesh
-                    bound.mesh = item.mesh
-                    send3(enc, self.hot.buffer, mesh.positions, 0, 0)
-                    send3(enc, self.hot.buffer, mesh.indices, 0, 2)
+                    self.pictured(enc, mut bound, 1, self.place_of(scene.items[run.item].texture))
+                    if bound.uvs != on
+                        bound.uvs = on
+                        send3(enc, self.hot.buffer, self.loaded[on].uvs, 0, 4)
+                if bound.mesh != on
+                    bound.mesh = on
+                    send3(enc, self.hot.buffer, self.loaded[on].positions, 0, 0)
+                    send3(enc, self.hot.buffer, self.loaded[on].indices, 0, 2)
                 self.recorded(enc, mut bound, run.first)
-                send4(enc, self.hot.draw, 3, 0, mesh.count, run.count)
+                send4(enc, self.hot.draw, 3, 0, self.loaded[on].count, run.count)
         mem.free(inner)
         mem.free(port)
         mem.free(f)
@@ -3728,10 +3735,13 @@ fn Metal.run(
         # starts, not for every draw.
         mut written := -1.0
         mut bound := unbound()
-        for run in plan.main
-            item := scene.items[run.item]
-            mesh := self.loaded[item.mesh]
-            if item.clear() and not blending
+        # By number, and the item's and the mesh's fields read in place: a
+        # copy of the item, with its pose, and of the mesh's record for every
+        # draw were two blocks each for the collector.
+        for q in 0..plan.main.len()
+            run := plan.main[q]
+            on := scene.items[run.item].mesh
+            if scene.items[run.item].clear() and not blending
                 blending = true
                 if owed
                     owed = false
@@ -3754,20 +3764,20 @@ fn Metal.run(
                 # Front faces only: cull back 2.
                 msg1(enc, "setCullMode:", 2)
             # A solid item with no cut-off throws no pixel away.
-            whole := not blending and item.cutoff <= 0.0
+            whole := not blending and scene.items[run.item].cutoff <= 0.0
             mut chosen := if blending then self.clear_pso elif whole then self.whole_pso else self.mesh_pso
             if run.bends
                 chosen = if blending then self.bent_clear_pso elif whole then self.bent_whole_pso else self.bent_pso
-                if bound.skin != item.mesh
-                    bound.skin = item.mesh
-                    send3(enc, self.hot.buffer, mesh.skin, 0, 6)
+                if bound.skin != on
+                    bound.skin = on
+                    send3(enc, self.hot.buffer, self.loaded[on].skin, 0, 6)
                     send3(enc, self.hot.buffer, self.bones, 0, 7)
-            if at := item.shader
+            if at := scene.items[run.item].shader
                 if at < self.painted.len()
                     chosen = self.painted[at][(if run.bends then 2 else 0) + (if blending then 1 else 0)]
             # A veil shows both sides (std.gfx3d.68): cull none is 0.
             at_veil := if run.bends then 1 else 0
-            veiled := item.veil != none and at_veil < self.veil_psos.len()
+            veiled := scene.items[run.item].veil != none and at_veil < self.veil_psos.len()
             if veiled
                 chosen = self.veil_psos[at_veil]
             if blending and veiled != unculled
@@ -3779,27 +3789,27 @@ fn Metal.run(
             # A ground of layers (std.gfx3d.34) has them and their weights in
             # the first two slots and its other three in slots 5 to 7, which
             # hold the white picture otherwise.
-            mut one := self.place_of(item.texture)
-            mut two := self.place_of(item.normals)
+            mut one := self.place_of(scene.items[run.item].texture)
+            mut two := self.place_of(scene.items[run.item].normals)
             mut five := self.textures[0]
             mut six := five
             mut seven := five
-            if t := item.layers
+            if t := scene.items[run.item].layers
                 one = self.place_of(t)
-                two = self.place_of(item.weights)
+                two = self.place_of(scene.items[run.item].weights)
                 if held := self.slices.get(t + 1)
                     five = held[0]
                     six = held[1]
                     seven = held[2]
             self.pictured(enc, mut bound, 1, one)
             self.pictured(enc, mut bound, 2, two)
-            self.pictured(enc, mut bound, 3, self.place_of(item.roughness))
-            self.pictured(enc, mut bound, 4, self.place_of(item.emissive))
+            self.pictured(enc, mut bound, 3, self.place_of(scene.items[run.item].roughness))
+            self.pictured(enc, mut bound, 4, self.place_of(scene.items[run.item].emissive))
             self.plain(enc, mut bound, 5, five)
             self.plain(enc, mut bound, 6, six)
             self.plain(enc, mut bound, 7, seven)
-            self.plain(enc, mut bound, 8, if item.backdrop then behind else around)
-            alpha := if blending then item.alpha.min(1.0) else 2.0
+            self.plain(enc, mut bound, 8, if scene.items[run.item].backdrop then behind else around)
+            alpha := if blending then scene.items[run.item].alpha.min(1.0) else 2.0
             if alpha != written
                 written = alpha
                 put_floats(f, frame_values(
@@ -3814,23 +3824,23 @@ fn Metal.run(
                 ))
                 msg3(enc, "setVertexBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 3)
                 msg3(enc, "setFragmentBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 0)
-            if bound.mesh != item.mesh
-                bound.mesh = item.mesh
+            if bound.mesh != on
+                bound.mesh = on
                 if self.ranged
-                    trio.offset(0).write(mesh.positions)
-                    trio.offset(1).write(mesh.normals)
-                    trio.offset(2).write(mesh.indices)
+                    trio.offset(0).write(self.loaded[on].positions)
+                    trio.offset(1).write(self.loaded[on].normals)
+                    trio.offset(2).write(self.loaded[on].indices)
                     send4(enc, self.hot.buffers, trio_at, zeros_at, 0, 3)
                 else
-                    send3(enc, self.hot.buffer, mesh.positions, 0, 0)
-                    send3(enc, self.hot.buffer, mesh.normals, 0, 1)
-                    send3(enc, self.hot.buffer, mesh.indices, 0, 2)
-                send3(enc, self.hot.buffer, mesh.uvs, 0, 4)
-                send3(enc, self.hot.buffer, mesh.colors, 0, 8)
+                    send3(enc, self.hot.buffer, self.loaded[on].positions, 0, 0)
+                    send3(enc, self.hot.buffer, self.loaded[on].normals, 0, 1)
+                    send3(enc, self.hot.buffer, self.loaded[on].indices, 0, 2)
+                send3(enc, self.hot.buffer, self.loaded[on].uvs, 0, 4)
+                send3(enc, self.hot.buffer, self.loaded[on].colors, 0, 8)
             self.recorded(enc, mut bound, run.first)
-            send4(enc, self.hot.draw, 3, 0, mesh.count, run.count)
+            send4(enc, self.hot.draw, 3, 0, self.loaded[on].count, run.count)
             draws += 1
-            indices += mesh.count * run.count
+            indices += self.loaded[on].count * run.count
         if owed
             msg0(enc, "endEncoding")
             put_floats(f, frame_values(
