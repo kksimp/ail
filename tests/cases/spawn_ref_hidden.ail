@@ -1,0 +1,111 @@
+# own.ref.2: a `ref` hidden in a tuple, deep in a struct, in a type argument, in what a channel
+# carries or a mutex holds, or in a function value's copies, can't reach another task either.
+struct Box
+    names List[int]
+
+struct A1
+    b ref Box
+
+struct A2
+    a A1
+
+struct A3
+    a A2
+
+struct A4
+    a A3
+
+struct A5
+    a A4
+
+struct A6
+    a A5
+
+struct A7
+    a A6
+
+struct A8
+    a A7
+
+struct Wrap[T]
+    v T
+
+struct Note
+    b ref Box
+
+## A type that holds itself, and a `ref`.
+struct Tree
+    kids List[Tree]
+    leaf ref Box?
+
+fn on_tuple(t (int, ref Box)) int
+    t.1.names.len()
+
+fn on_deep(x A8) int
+    x.a.a.a.a.a.a.a.b.names.len()
+
+fn on_wrap(x Wrap[ref Box]) int
+    x.v.names.len()
+
+fn on_tree(t Tree) int
+    t.kids.len()
+
+fn on_fn(f fn() int) int
+    f()
+
+fn on_fn_list(fs List[fn(int) int]) int
+    fs.len()
+
+fn main()
+    c := ref Box(names: [])
+    a := spawn on_tuple((1, c))
+    b := spawn on_deep(A8(a: A7(a: A6(a: A5(a: A4(a: A3(a: A2(a: A1(b: c)))))))))
+    d := spawn on_wrap(Wrap(v: c))
+    e := spawn on_tree(Tree(kids: [], leaf: c))
+    ch := Channel[ref Box](1)
+    notes := Channel[Note](1)
+    m := Mutex(c)
+    count := || c.names.len()
+    f := spawn on_fn(count)
+    fn add(n int) int
+        c.names.len() + n
+    g := spawn on_fn_list([add])
+    print(a.wait() else 0)
+    print(b.wait() else 0)
+    print(d.wait() else 0)
+    print(e.wait() else 0)
+    print(f.wait() else 0)
+    print(g.wait() else 0)
+    ch.close()
+    notes.close()
+    print(m.lock().names.len())
+
+fn poke[T](x T) int
+    1
+
+fn work[T](x T) int
+    poke(x)
+
+## Inside a generic function the argument's type is a parameter, which may stand for a `ref`.
+fn go[T](x T) int
+    w := spawn work(x)
+    w.wait() else -1
+
+## A generic function spawned with a value of a known type is judged by that type.
+fn known() int
+    c := ref Box(names: [])
+    plain := spawn work(3)
+    cell := spawn work(c)
+    (plain.wait() else -1) + (cell.wait() else -1) + go(4)
+
+## A type that nests itself in its own argument, holding a `ref`.
+struct Nest[T]
+    v T
+    next List[Nest[List[T]]]
+
+fn nested(n Nest[ref Box]) int
+    1
+
+fn nest() int
+    w := spawn nested(Nest(v: ref Box(names: []), next: []))
+    w.wait() else -1

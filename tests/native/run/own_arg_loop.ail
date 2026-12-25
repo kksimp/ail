@@ -1,0 +1,67 @@
+# A list parameter copied in a loop is copied every time round, also when the caller's list was built
+# for the call (own.val.1): the lists made from it stay independent.
+struct W
+    xs List[int]
+
+struct State
+    table List[int]
+    acc int
+
+fn pushed(xs List[int], k int) List[List[int]]
+    mut out := List[List[int]]()
+    for _i in 0..k
+        out.push(xs)
+    out
+
+fn in_fields(xs List[int], k int) List[W]
+    mut out := List[W]()
+    for _i in 0..k
+        out.push(W(xs: xs))
+    out
+
+fn wrap(xs List[int]) W
+    W(xs: xs)
+
+fn handed_on(xs List[int], k int) List[W]
+    mut out := List[W]()
+    for _i in 0..k
+        out.push(wrap(xs))
+    out
+
+fn in_a_ref(table List[int], k int) int
+    mut t := 0
+    for i in 0..k
+        st := ref State(table: table, acc: 0)
+        st.acc += st.table[i % st.table.len()]
+        t += st.acc
+    t
+
+fn grown(xs List[int], k int) int
+    mut t := 0
+    mut i := 0
+    while i < k
+        mut ys := xs
+        ys.push(i)
+        t += ys.len()
+        i += 1
+    t
+
+fn once(xs List[int]) W
+    W(xs: xs)
+
+fn main()
+    mut a := pushed([1, 2, 3], 3)
+    a[0][0] = 99
+    print(a)
+    mut b := in_fields([1, 2, 3], 3)
+    b[0].xs[0] = 99
+    b[0].xs.push(7)
+    print("{b[0].xs} {b[1].xs} {b[2].xs}")
+    mut c := handed_on([4, 5], 3)
+    c[2].xs[1] = 0
+    print("{c[0].xs} {c[1].xs} {c[2].xs}")
+    print(in_a_ref([1, 2, 3], 4))
+    print(grown([1, 2, 3], 3))
+    mut d := once([6, 7])
+    d.xs.push(8)
+    print(d.xs)
