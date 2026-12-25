@@ -5095,7 +5095,7 @@ pub fn Mat4.inverse(self) Mat4?
 
 ## What a renderer needs to shade a `w` by `h` picture's creases, or `none`
 ## when the scene asks for none: 32 floats, the matrix from the picture back to
-## the world, then `radius`, `strength`, `w` and `h`, then what `contact` and
+## the world with the eye as its origin, then `radius`, `strength`, `w` and `h`, then what `contact` and
 ## `half` need, then zeros. The picture's
 ## x and y run from -1 to 1 with y up, and its depth from 0 to 1.
 pub fn Scene.occlusion_block(self, w int, h int) List[float]?
@@ -5104,6 +5104,15 @@ pub fn Scene.occlusion_block(self, w int, h int) List[float]?
         return none
     back := self.camera.view_proj.inverse() else return none
     mut out := back.m
+    # Places are counted from the eye, not from the world's origin: the shade
+    # only compares places with one another, and far from the origin a 32-bit
+    # float is too coarse to tell a close surface's pixels apart, which showed
+    # as stripes and grain on flat faces near the camera.
+    if eye := self.camera.eye()
+        from := [eye.x, eye.y, eye.z]
+        for c in 0..4
+            for r in 0..3
+                out[c * 4 + r] -= from[r] * back.m[c * 4 + 3]
     out.extend([how.radius, how.strength, w.to_float(), h.to_float()])
     # The tighter shade (std.gfx3d.61): its strength and its radius. Then 1
     # for `half` (std.gfx3d.71), a zero, and the camera's `depth_curve`.

@@ -178,6 +178,48 @@ fn skylit(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         print("sky light (shadows {shadows}): {off} of 65536 pixels differ {off < 1200}")
         print("  at 128,150: gpu {a.pixel(128, 150).to_hex()} cpu {b.pixel(128, 150).to_hex()}")
 
+## A wall seen from close by, 400 units from the world's origin each way:
+## ambient occlusion (std.gfx3d.45) leaves its flat face even, as the
+## processor does. Places are counted from the eye; counted from the origin, a
+## GPU's floats striped such a face.
+fn creased_far(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    floor := gpu.add_mesh(gfx3d.box(20.0, 0.2, 20.0))
+    _ := cpu.add_mesh(gfx3d.box(20.0, 0.2, 20.0))
+    wall := gpu.add_mesh(gfx3d.box(6.0, 6.0, 0.3))
+    _ := cpu.add_mesh(gfx3d.box(6.0, 6.0, 0.3))
+    for far in [0.0, 400.0]
+        items := [
+            gfx3d.Instance(mesh: floor, at: gfx3d.v3(far, -0.1, far), color: 0xd0d0c8),
+            gfx3d.Instance(
+                mesh: wall,
+                at: gfx3d.v3(far, 3.0, far - 2.0),
+                color: 0x8040c0,
+                turn: 0.3,
+            ),
+        ]
+        cam := gfx3d.camera(
+            gfx3d.v3(far + 1.2, 2.2, far - 0.9),
+            gfx3d.v3(far - 2.0, 2.4, far - 2.4),
+            60.0,
+            1.0,
+        )
+        light := gfx3d.Light(dir: gfx3d.v3(-0.4, -0.8, -0.45).unit(), ambient: 0.55, diffuse: 0.45)
+        mut scene := gfx3d.Scene(camera: cam, items: items, light: light, background: 0x8090a0)
+        plain := gpu.render(scene, 256, 256)?
+        scene.occlusion = gfx3d.Occlusion(radius: 0.5, strength: 1.0)
+        a := gpu.render(scene, 256, 256)?
+        b := cpu.render(scene, 256, 256)?
+        mut off := 0
+        mut shaded := 0
+        # The upper half of the picture is the wall's face alone.
+        for y in 0..128
+            for x in 0..256
+                if not near(a.pixel(x, y), b.pixel(x, y))
+                    off += 1
+                if a.pixel(x, y) != plain.pixel(x, y)
+                    shaded += 1
+        print("ambient occlusion on a close flat face, {far} from the origin: {off} of 32768 pixels differ from the processor's {off < 300}, {shaded} are shaded {shaded < 300}")
+
 ## A corner of two walls with crates in it, one of glass: ambient occlusion
 ## (std.gfx3d.45) darkens the creases the same on both, before the glass.
 fn creased(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
@@ -2704,6 +2746,7 @@ fn main() ! render.RenderError
     levelled(mut gpu, mut cpu)?
     skylit(mut gpu, mut cpu)?
     creased(mut gpu, mut cpu)?
+    creased_far(mut gpu, mut cpu)?
     bloomed(mut gpu, mut cpu)?
     mirrored(mut gpu, mut cpu)?
     surrounded(mut gpu, mut cpu)?
