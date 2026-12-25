@@ -45,11 +45,13 @@ NET_TLS := 80
 NET_STREAM := 88
 NET_DEADLINE := 96
 NET_H2 := 128
-NET_BYTES := 144
+NET_BYTES := 152
 ## The connection's read lock: a read moves the buffer and its two offsets, and under TLS the state of the
 ## records received, so one task reads at a time (std.net.12). 0 free, 1 held, 2 held and someone may wait.
 ## Writes and `close` do not take it.
-NET_RLK := 120
+## The server, client and pool code that fills the buffer itself (`http_take`, `http_exchange_on`, `serve_idle_take`)
+## does not take it either: it reads connections that the server or client owns, one exchange at a time.
+NET_RLK := 144
 # The handle of the object itself, and (a listener's) its readiness set
 # (ready.ail, std.net.32): 0 none, negative unavailable.
 NET_HANDLE := 104
@@ -447,6 +449,7 @@ fn net_add(fd int, kind int, peer str, addr str) int
     store64(o + NET_TLS_CFG, 0)
     store64(o + NET_H2, 0)
     store64(o + NET_OPOS, -1)
+    store64(o + NET_RLK, 0)
     # The table is shared by every thread: entry 0 holds the lock word that
     # serialises additions, then the list of open handles (`NET_OPEN`).
     mut t := load64(global(NET_TAB))

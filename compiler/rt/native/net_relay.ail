@@ -15,10 +15,12 @@ NR_PART := 65536
 fn net_relay(ca int, cb int, idle int, at str) int
     a := net_obj(load64(ca))
     b := net_obj(load64(cb))
+    # One connection given twice is locked once; `net_relay_held` then refuses it.
+    second := if a == b then 0 else a.max(b)
     net_rlock(a.min(b))
-    net_rlock(a.max(b))
+    net_rlock(second)
     r := net_relay_held(ca, cb, idle, at)
-    net_runlock(a.max(b))
+    net_runlock(second)
     net_runlock(a.min(b))
     r
 
