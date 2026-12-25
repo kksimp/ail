@@ -81,6 +81,48 @@ store while a marker on another thread sets the mark bit with a swap
 | Joiner to allocators: free lists, `H_SWTOP` | Written and read under the allocation lock. |
 | `he_extend` and the marker: one header | `atomic_cas` on both sides. |
 
+### Header bits in pages still owed
+
+Added after the change landed in a batch: the table above lists writers that
+meet a worker's range. A live block's header is also written by the program
+while its page is only owed, and there the sweep's write (the mark bit off) and
+the program's read-modify-write of other bits raced, under the worker and under
+another thread's paced batch. Either write could be lost: a `ref` cell stayed in
+use after its `mut self` method returned (`trap[own.ref.7]` in `std.net.http2`,
+about one gRPC exchange in a thousand under load), or a block kept its mark bit,
+so the next collection did not look into it and freed what it held.
+
+Every pair that can meet on one live header:
+
+| Writers | What makes them safe |
+|---|---|
+| The sweep (a worker or a paced batch) and the program | The sweep takes only the mark bit off, atomically, while pages are owed and there are threads (`gc_sweep_unmark`). `refcell_enter`, `refcell_leave`, the shown bit and a list block's kind (`flat.ail`) compare-and-swap while a mark runs or pages are owed (`hdr_shared`). |
+| A marker beside the program (a pool worker, a paying thread or a mark helper, ADRs 1541 and 1761) and the program | The marker sets the bit by compare-and-swap (`gc_inc_mark_cas`, `gc_inc_work`); the program does too while `H_MARKING` is set. Plain mark stores (`gc_mark_in`, `gc_inc_drain`) run with one thread or a stopped world. |
+| A marker and the sweep | Never at once: a mark starts only after every owed page is swept (`gc_bg_take`). |
+| A mark helper in a stopped collection (ADR 1761, kksimp/ail#3410) and the program | The program is stopped, and a helper works only inside the collection that asked for it. |
+| `he_extend` and the sweep | `he_pages` refuses a block in an owed page. |
+| The allocator's born-marked header (`gc_inc_black`) and anyone | The block is not published yet. |
+
+**The fast path.** `refcell_enter` and `refcell_leave` test one word,
+`H_HDRSLOW` (`hdr_slow`), which `gc_hdr_flag` sets again after every write of
+`H_MARKING`, `H_SWTOP` or `H_SNAPCHECK`: where a mark starts and ends
+(`gc_inc.ail`), where a sweep becomes owed and ends (`gc_lazy.ail`), where a
+worker gives back the rest of its range (`gc_bg.ail`) and at start-up
+(`gc_snapcheck.ail`). It goes on only inside a stop or before the program's
+code runs, and `refcell` code has no safe point between its test and its plain
+store, so no thread can be between the two when it goes on. It goes off when
+the last owed page is swept, by a release store after the headers are written,
+and is read with an atomic load. The default build's code is unchanged.
+
+Cost in a low-pause build, x86-64, 100 million empty `mut self` calls on 64
+cells: with nothing owed, two more instructions for each enter and leave pair
+than before (3.8% of the loop's instructions), and 320-346 ms against 250-268
+ms. A build of the change with exactly the old instruction count still took
+289-316 ms, so most of that difference is where the code landed. ARM64 under
+qemu: level. While pages are owed each call pays a compare-and-swap, about
+2,150 ms. Rejected: the sweep's marks in a word of their own (no atomics, but
+every block would cost memory and every marker would change).
+
 ### A program that stops, starts a child or ends in the middle of a sweep
 
 - A stop for any reason waits for the range in hand (above); the rest stays

@@ -16,11 +16,13 @@
 ## `store_wb_put(a, v)` gets that right by its order of evaluation (`v` is
 ## computed before the call).
 ##
-## Header words are not ordinary stores: the marker sets the mark bit (bit 8)
-## while the program runs, so a read-modify-write of a header (a `ref` cell's
-## bits, a list block's kind) during a mark must not write back a header read
-## before the marker set its bit. `store_wb_hdr` changes such bits with a
-## compare-and-swap while a mark runs.
+## Header words are not ordinary stores: another thread changes the mark bit (bit 8)
+## while the program runs, the marker setting it during a mark and a sweep beside
+## the program (gc_bg.ail, ADR 1765) clearing it while pages are owed. So a
+## read-modify-write of a header (a `ref` cell's bits, a list block's kind) then
+## must not write back a header read before that change, and the sweep's own
+## change must not write back bits the program has since put back.
+## `store_wb_hdr` changes such bits with a compare-and-swap at those times.
 
 ## Whether a mark runs now. In a default build it is false and the barriers
 ## under it fold away. In a low-pause build the lowering gives it the body of
@@ -87,14 +89,28 @@ fn store_wb_list(p int, i int, j int)
         w := kind - KIND_FDATA
         store_wb_words(data + 8 * w * i, w * (j - i))
 
+## Whether another thread may be changing header words now: a mark runs, or pages
+## are still owed a sweep. Lowered as false, like `store_wb_on`, since only a
+## low-pause build marks or sweeps beside the program; such a build gets the body of
+## `gc_hdr_shared_lowpause` (gc_select.ail) in its place.
+fn hdr_shared() bool
+    false
+
+## Whether a header change takes `store_wb_hdr` rather than a plain load and store in place: `hdr_shared`, or
+## the stress mode that holds writers (gc_snapcheck.ail). One predicate, so the plain path stays short; a
+## low-pause build gets the body of `gc_hdr_slow_lowpause`.
+fn hdr_slow() bool
+    false
+
 ## Change the bits of the header word at `a` (an object's pointer minus 8):
 ## clear the bits of `clear`, then set those of `set`. The header as it was
-## is the result. Outside a mark a plain load and store do it; during one the
-## marker may set the mark bit at any time, so the change is a
-## compare-and-swap that keeps it.
+## is the result. A plain load and store do it unless the header is shared
+## (`hdr_shared`), when the change is a compare-and-swap that keeps what the
+## marker or the sweep wrote.
 fn store_wb_hdr(a int, clear int, set int) int
-    if not store_wb_on()
+    if not hdr_shared()
         h := load64(a)
+        gsc_hold_writer(a, h)
         store64(a, h.bit_and(-1 - clear).bit_or(set))
         return h
     mut h := atomic_load(a)
