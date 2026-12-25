@@ -8,14 +8,31 @@ $tmp = Join-Path ([IO.Path]::GetTempPath()) ("ffi-abi-" + [Guid]::NewGuid())
 New-Item -ItemType Directory $tmp | Out-Null
 try {
     $cc = (Get-Command clang, gcc -ErrorAction SilentlyContinue | Select-Object -First 1)
-    if (-not $cc) { Write-Output 'ffi-abi: SKIPPED (no clang or gcc)'; exit 0 }
-    & $cc.Source -O2 -shared tools/ffi-abi/abi.c -o (Join-Path $tmp 'ailabi.dll')
-    if ($LASTEXITCODE -ne 0) { throw 'the C library did not build' }
+    $prebuilt = Join-Path $PSScriptRoot 'prebuilt\ailabi.dll'
+    if ($cc) {
+        & $cc.Source -O2 -shared tools/ffi-abi/abi.c -o (Join-Path $tmp 'ailabi.dll')
+        if ($LASTEXITCODE -ne 0) { throw 'the C library did not build' }
+    } elseif (Test-Path $prebuilt) {
+        # Built on another machine (tools/ffi-abi/package-win.sh).
+        Copy-Item $prebuilt (Join-Path $tmp 'ailabi.dll')
+    } else {
+        Write-Output 'ffi-abi: SKIPPED (no clang or gcc, and no tools\ffi-abi\prebuilt\ailabi.dll: see tools/ffi-abi/package-win.sh)'
+        exit 0
+    }
     & powershell -NoProfile -ExecutionPolicy Bypass -File .\ail.ps1 build tools/ffi-abi/abi.ail -o (Join-Path $tmp 'abi.exe')
     if ($LASTEXITCODE -ne 0) { throw 'abi.ail did not build' }
     Push-Location $tmp
     $out = & .\abi.exe 2>&1 | Out-String
     Pop-Location
+    # A call with arguments past the registers allocates nothing: AIL_GC_STATS writes a line at every collection.
+    & powershell -NoProfile -ExecutionPolicy Bypass -File .\ail.ps1 build tools/ffi-abi/alloc.ail -o (Join-Path $tmp 'alloc.exe')
+    if ($LASTEXITCODE -ne 0) { throw 'alloc.ail did not build' }
+    Push-Location $tmp
+    $env:AIL_GC_STATS = '1'
+    $got = (& .\alloc.exe 2>&1 | Out-String).Trim()
+    Remove-Item Env:AIL_GC_STATS
+    Pop-Location
+    if ($got -ne '2001297000000') { Write-Output $got; Write-Output 'ffi-abi: RED (alloc.ail collected, or gave a wrong sum)'; exit 1 }
     $want = Get-Content -Raw tools/ffi-abi/abi.out
     if ($out.Replace("`r`n", "`n") -eq $want.Replace("`r`n", "`n")) { Write-Output 'ffi-abi: GREEN' }
     else { Write-Output $out; Write-Output 'ffi-abi: RED'; exit 1 }

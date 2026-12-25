@@ -1,0 +1,84 @@
+## Which `?` inside the value of `e else ...` goes to that `else` (err.prop.4): one on an
+## optional, anywhere in `e` that is evaluated as part of it, except inside the value of
+## another `else`, which is nearer, and inside a function literal.
+use ast
+
+## Whether an optional's `?` in `e` can send it to the `else`.
+@allow("expr.match.3") fn Lower.chain_try(self, e ast.Expr) bool
+    match e
+        Try(x, _, _) => not self.fallible_call(x) and not self.waits(x) or self.chain_try(x)
+        Member(r, _, _) => self.chain_try(r)
+        Method(r, _, _, args) => self.chain_try(r) or args.any(|a| self.chain_try(a.value))
+        Index(r, i, _) => self.chain_try(r) or self.chain_try(i)
+        Call(c, args, _) => self.chain_try(c) or args.any(|a| self.chain_try(a.value))
+        Binary(_, l, r, _) => self.chain_try(l) or self.chain_try(r)
+        Unary(_, x, _) => self.chain_try(x)
+        NewRef(x, _) => self.chain_try(x)
+        Range(lo, hi, _, _) => self.opt_chain_try(lo) or self.opt_chain_try(hi)
+        ListLit(xs, _) => xs.any(|x| self.chain_try(x))
+        SetLit(xs, _) => xs.any(|x| self.chain_try(x))
+        TupleLit(xs, _) => xs.any(|x| self.chain_try(x))
+        MapLit(es, _) => es.any(|m| self.chain_try(m.key) or self.chain_try(m.value))
+        Interp(parts, _) =>
+            for p in parts
+                x := match p
+                    Lit => continue
+                    Hole(v) => v
+                    Fmt(v, _) => v
+                if self.chain_try(x)
+                    return true
+            false
+        If(branches, els, _, _) =>
+            for b in branches
+                c := match b.cond
+                    Test(x) => x
+                    Bind(_, _, x) => x
+                if self.chain_try(c) or self.body_try(b.body)
+                    return true
+            self.body_try(els else [])
+        Match(x, arms, _) =>
+            if self.chain_try(x)
+                return true
+            for a in arms
+                if self.opt_chain_try(a.guard) or self.body_try(a.body)
+                    return true
+            false
+        Comp(_, x, v, clauses, _) =>
+            self.chain_try(x)
+                or self.opt_chain_try(v)
+                or clauses.any(|c| self.chain_try(c.iter) or self.opt_chain_try(c.cond))
+        OrElse(_, o, _) => self.other_try(o)
+        _ => false
+
+fn Lower.opt_chain_try(self, e ast.Expr?) bool
+    x := e else return false
+    self.chain_try(x)
+
+fn Lower.waits(self, e ast.Expr) bool
+    tk.on and (is_wait_call(e) or is_wait_all(e))
+
+@allow("expr.match.3") fn Lower.other_try(self, o ast.Else) bool
+    match o
+        Fallback(x) => self.chain_try(x)
+        Handler(_, body, _) => self.body_try(body)
+        _ => false
+
+@allow("expr.match.3") fn Lower.body_try(self, body List[ast.Stmt]) bool
+    for s in body
+        found := match s
+            Eval(x) => self.chain_try(x)
+            Let(_, _, _, x, o) =>
+                if b := o
+                    self.other_try(b)
+                else
+                    self.chain_try(x)
+            Assign(t, _, x, _) => self.chain_try(t) or self.chain_try(x)
+            LetTuple(_, x, _) => self.chain_try(x)
+            Return(x, _) => self.opt_chain_try(x)
+            Handle(_, o) => self.other_try(o)
+            While(c, b, _) => self.chain_try(c) or self.body_try(b)
+            For(_, _, _, _, it, b, _) => self.chain_try(it) or self.body_try(b)
+            _ => false
+        if found
+            return true
+    false

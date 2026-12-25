@@ -56,6 +56,7 @@ fn Lower.declare_param(mut self, p ast.Param, ty Ty, v int)
             problem(at, "this `mut` argument isn't a variable, field or element")
             return none
         place = a.value
+        self.note_ref_assign(a.value)
     v := lower_value(a.value, t)?
     cell := self.new_cell(convert(v, t, at), t)
     cells.push(Cell(key: key, place: place, cell: cell, ty: t, pos: at))
@@ -73,9 +74,13 @@ fn Lower.cells_back(mut self, cells List[Cell])
             nvars += 1
             tmp := "#cell{nvars}"
             declare(tmp, c.ty, back)
+            # What the callee replaced, it released (own.uniq.7).
+            uniq.back = true
             lower_assign_body(p, none, ast.Expr.Name(tmp, c.pos), c.pos)
+            uniq.back = false
         else
             write_var(c.key, cur, assign_param(c.key, c.ty, back, c.pos))
+            unwind_renew(c.key)
 
 ## A cell of one word holding `v`, of type `t`. The collector reads a cell that may hold an object: while the call
 ## runs, it can be all that keeps the value alive (mem.gc.1, #2993).
@@ -129,6 +134,7 @@ fn Lower.recv_arg(
     e := self.recv_place(rcv, r, pos) else
         problem(pos, "this `mut self` receiver isn't a variable, field or element")
         return none
+    self.note_ref_assign(e)
     cell := self.new_cell(r.id, ct)
     cells.push(Cell(key: "", place: e, cell: cell, ty: ct, pos: pos))
     cell

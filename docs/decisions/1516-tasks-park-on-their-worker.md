@@ -324,3 +324,18 @@ Rejected: **starting more threads**, since a parked task resumes only on its own
 worker while a holder runs there**, which can't be known when the other task parks first.
 
 Decided by: AI (delegated, ADR 0076).
+
+## Amendment 2026-12-24: an idle worker's look at its words backs off (kksimp/ail#3208)
+
+Decided by: AI (delegated, ADR 0076).
+
+An idle worker with tasks parked on words woke every millisecond for as long as they waited, so a program doing
+nothing never slept (2,375 futex calls in 3 seconds with four tasks on one empty channel). Since a wake reaches the
+worker through its ring at once, the look is only for a change no wake reported: the sleep now doubles from 1 ms to
+100 ms (`PARK_POLL_MAX_MS`), starts again at 1 ms when a task parks or leaves the word list, and never passes the
+time of the earliest timed wait (`PW_WDUE`). An efficiency or held worker sleeps on a word a wake does not change, so
+it keeps the 1 ms look. `park_words_wake` also advances the queue's word before `futex_wake`, so a worker that has
+checked its ring and not yet slept does not sleep through the wake.
+
+Rejected: **no timed look at all**, since a change that reports no wake would then hang the task for good rather than
+delay it; **a longer cap**, for little gain: at 100 ms a worker wakes ten times a second.

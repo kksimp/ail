@@ -1259,6 +1259,8 @@ fn Checker.if_expr(
             Test(c) => condition(c)
             Bind(n, npos, value) =>
                 vt := self.expr(value, none, true)
+                # own.uniq.7: the binding owns the value, so `value` gives it away.
+                self.consume(value, vt)
                 mut ty := vt
                 have_errors = false
                 match vt
@@ -1436,6 +1438,7 @@ fn Checker.match_expr(
     nested := is_record(st) or (enum_index >= 0 and [a for a in arms if nests(a.pat)].len() > 0)
     mut nrows := NestRows(rows: [], named: [false for _ in 0..nvariants], broken: false)
     mut agree := new_agree(expect, need, "arm", "`match`")
+    src := self.parts_of(scrutinee, st)
     for arm in arms
         # expr.match.11: a guarded arm covers nothing, so what the pattern
         # marks as covered is undone once it's checked.
@@ -1478,9 +1481,15 @@ fn Checker.match_expr(
                     how: LocalKind.Binding,
                     decl: none,
                 ))
+        if s := src
+            self.bind_parts(s, st, arm.pat, bindings)
         if g := arm.guard
+            outer := in_guard
+            in_guard = true
             condition(g)
+            in_guard = outer
         self.agree_block(mut agree, arm.body, at)
+        self.end_parts(bindings)
         end_scope(mark)
     if nested
         nest_missing(st, nrows, arms, at)
