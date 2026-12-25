@@ -121,14 +121,24 @@ fn Lower.note_ref_write(mut self, place ast.Expr)
 ## An assignment to `target`: the object that holds the field or element changes.
 fn Lower.note_ref_assign(mut self, target ast.Expr)
     match target
-        Member(r, _, _) => self.note_ref_write(r)
+        Member(r, _, _) =>
+            self.note_ref_write(r)
+            self.note_field_write(target)
         Index(r, _, _) => self.note_ref_write(r)
         Name(n, p) =>
             if lookup(n) == none and self_slot(n) >= 0
                 self.note_ref_write(ast.Expr.Name("self", p))
+                self.note_field_write(target)
             elif self.is_param(n)
                 self.note_ref_write(target)
         _ => return
+
+## A list, map or struct assigned to a field may be written over the one the field keeps in place
+## (mem.layout.6), so what reads that field in place sees it.
+fn Lower.note_field_write(mut self, field ast.Expr)
+    t := self.recv_ty(field) else Ty.Unknown
+    if t.is_unknown() or needs_copy(t) or t.is_coll()
+        self.note_ref_write(field)
 
 ## `recv.name(args)`: a built-in method that changes `recv`, and any `mut` argument that isn't passed
 ## to a function of the program, which `note_mut_pass` follows.
