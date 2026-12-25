@@ -3384,7 +3384,10 @@ fn Mesh.sizes(self) List[int]
 ## prepared again by the renderer, and one changed without that is drawn as it
 ## was when prepared. With `reversed` the bytes also hold the triangles last to
 ## first, which a renderer needs for a mesh drawn with a cut-off and otherwise
-## makes in the frame that first draws it so (std.gfx3d.75).
+## makes in the frame that first draws it so (std.gfx3d.75). They cost 12
+## bytes a triangle on the GPU, and as much again in the program's memory for
+## as long as it keeps the mesh this returns: a renderer drops its own copy of
+## the bytes once the GPU has them, so hand the mesh over and let it go.
 pub fn prepared(mesh Mesh, reversed bool = false) Mesh
     form := shape_of(mesh, reversed)
     mut cur := MeshFeed()
@@ -5095,7 +5098,7 @@ pub fn Mat4.inverse(self) Mat4?
 
 ## What a renderer needs to shade a `w` by `h` picture's creases, or `none`
 ## when the scene asks for none: 32 floats, the matrix from the picture back to
-## the world, then `radius`, `strength`, `w` and `h`, then what `contact` and
+## the world with the eye as its origin, then `radius`, `strength`, `w` and `h`, then what `contact` and
 ## `half` need, then zeros. The picture's
 ## x and y run from -1 to 1 with y up, and its depth from 0 to 1.
 pub fn Scene.occlusion_block(self, w int, h int) List[float]?
@@ -5104,6 +5107,15 @@ pub fn Scene.occlusion_block(self, w int, h int) List[float]?
         return none
     back := self.camera.view_proj.inverse() else return none
     mut out := back.m
+    # Places are counted from the eye, not from the world's origin: the shade
+    # only compares places with one another, and far from the origin a 32-bit
+    # float is too coarse to tell a close surface's pixels apart, which showed
+    # as stripes and grain on flat faces near the camera.
+    if eye := self.camera.eye()
+        from := [eye.x, eye.y, eye.z]
+        for c in 0..4
+            for r in 0..3
+                out[c * 4 + r] -= from[r] * back.m[c * 4 + 3]
     out.extend([how.radius, how.strength, w.to_float(), h.to_float()])
     # The tighter shade (std.gfx3d.61): its strength and its radius. Then 1
     # for `half` (std.gfx3d.71), a zero, and the camera's `depth_curve`.

@@ -364,7 +364,9 @@ over the 4 by 4 pixels around. The ring is at most 48 pixels wide, and the shade
 fades out where `radius` covers under 6 pixels. The background is not darkened.
 `radius` defaults to 0.5 and `strength`, which scales the shade, to 1; at 0 or
 below for either, or with no `occlusion` (the default), the frame is drawn as
-before. `scene.occlusion_block(w, h)` is the 32 floats a renderer works from.
+before. `scene.occlusion_block(w, h)` is the 32 floats a renderer works from;
+its matrix gives a pixel's place counted from the eye, so that the shade is the
+same wherever in the world the view is *(ADR 1792)*.
 The renderers agree closely but not to the bit: a GPU takes the depth at a
 pixel's middle from its four samples. *(ADR 1713)*
 

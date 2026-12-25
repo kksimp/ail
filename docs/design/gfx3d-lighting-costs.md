@@ -67,6 +67,11 @@ on the RTX 3070, most of it the driver's. A game that knows a mesh will be drawn
 frame with `gfx3d.prepared(mesh, reversed: true)` on a task of its own (std.gfx3d.75): the list is then part of the
 mesh's bytes, 12 bytes a triangle more, and the frame makes nothing.
 
+A list made ahead costs memory for every mesh prepared so, drawn or not: 12 bytes a triangle on the GPU, and the
+same again in the program for as long as it keeps the prepared mesh (measured 2026-12-25 with 200 meshes of 4
+million triangles in all: 46 MB more, 90 MB when the program kept them). The renderer drops its own copy once
+the GPU has the mesh, so a game should not keep the prepared one.
+
 ## A GPU's idle clock
 
 A desktop graphics card with little to do drops to an idle clock. In the first run of this tool the RTX 3070 went

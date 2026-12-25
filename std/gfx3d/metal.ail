@@ -414,11 +414,21 @@ SHADERS := """
             sampled = float4(mixed, 1.0);
             cut = 0.0;
         }
+        // A cut-out's edge (std.gfx3d.47): how much of the pixel is inside, 0.5
+        // where the alpha crosses the cutoff and all or none a pixel to either
+        // side. A solid item's pipeline turns it into samples; flags.w is 2 there.
+        float inside = saturate((sampled.a - cut) / max(fwidth(sampled.a), 1.0e-6) + 0.5);
+        bool solid = f.flags.w > 1.5;
+        // A hole is thrown away at the end, after every sample that asks its
+        // neighbours. What lights it is not worked out: the lamps, the
+        // shadows and the mirrored sky ask no neighbour.
+        bool hole = solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut);
         // A cut-out seen from behind is lit on that side, and a veil.
         if ((cut > 0.0 || veil > 0) && !front) n = -n;
         float lies = n.y;
         float3 bump = bumps.sample(smooth_bumps, in.uv).rgb * 2.0 - 1.0;
-        float roughness = rough.sample(smooth_rough, in.uv).g;
+        float4 rough_held = rough.sample(smooth_rough, in.uv);
+        float roughness = rough_held.g;
         float3 px = dfdx(in.world);
         float3 py = dfdy(in.world);
         float2 tx = dfdx(in.uv);
@@ -509,6 +519,18 @@ SHADERS := """
                 n = normalize(n - float3(drops.x, 0.0, drops.y) * (f.veils[0].w * ringed * keeps));
             }
         }
+        float3 lit = float3(0.0);
+        float3 added = float3(0.0);
+        float3 mirrored = float3(0.0);
+        float3 around_light = float3(0.0);
+        float around_at = 1.0;
+        // A material (std.gfx3d.81): mat.y is its roughness as -1 - rough.
+        bool material = (fx_set & 1024) != 0 && in.mat.y < 0.0;
+        float metal = 0.0;
+        float coarse = 0.0;
+        float3 tinted = float3(0.0);
+        float wet = 0.0;
+        if (!hole) \{
         // Light on the far side comes through by the item's `through`
         // (std.gfx3d.55): mat.z from 16 up, in 255ths.
         float through = float((maps >> 4) & 255) / 255.0;
@@ -549,7 +571,7 @@ SHADERS := """
             share = seen * 0.25;
         }
         // A sky's light: less of it from below (std.gfx3d.44).
-        float3 lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share);
+        lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share);
         // The surroundings' light from where the surface faces
         // (std.gfx3d.60): extra.x is how much, sky.z their blurriest copy.
         if ((fx_set & 8) != 0 && f.extra.x > 0.0 && f.sky.z >= 0.0) \{
@@ -557,24 +579,16 @@ SHADERS := """
             if (f.haze.w > 0.5) soft = pow(soft, float3(2.2));
             lit += soft * f.extra.x;
         }
-        float3 added = float3(0.0);
-        float3 mirrored = float3(0.0);
-        float3 around_light = float3(0.0);
-        float around_at = 1.0;
         float shine = in.mat.x;
         float gloss = in.mat.y;
         // A material (std.gfx3d.81): mat.x is its metal and mat.y its
         // roughness as -1 - rough. The map's green scales the roughness, its
         // blue the metal.
-        bool material = (fx_set & 1024) != 0 && gloss < 0.0;
-        float metal = 0.0;
-        float coarse = 0.0;
-        float3 tinted = float3(0.0);
         if (material) \{
             metal = shine;
             coarse = -1.0 - gloss;
             if ((maps & 2) != 0) \{
-                float4 held = rough.sample(smooth_rough, in.uv);
+                float4 held = rough_held;
                 coarse *= held.g;
                 metal = saturate(metal * held.b);
             }
@@ -583,7 +597,7 @@ SHADERS := """
             gloss = 1.0 + (gloss - 1.0) * (1.0 - roughness);
         }
         // Rain (std.gfx3d.49, gfx3d.soaked): sky.y is the wetness.
-        float wet = (fx_set & 512) != 0 ? min(max(f.sky.y, 0.0), 1.0) * open * min(max(n.y, 0.0), 1.0) : 0.0;
+        wet = (fx_set & 512) != 0 ? min(max(f.sky.y, 0.0), 1.0) * open * min(max(n.y, 0.0), 1.0) : 0.0;
         shine += max(0.5 - shine, 0.0) * wet;
         gloss += max(48.0 + 464.0 * wet * wet * wet * wet * pool - gloss, 0.0) * wet;
         // Standing water's shine and gloss (std.gfx3d.82).
@@ -757,18 +771,14 @@ SHADERS := """
                 }
             }
         }
+        }
         float3 base = in.color.rgb * sampled.rgb * in.tint;
-        /*PAINT*/
+        if (!hole) \{ /*PAINT*/ }
         float left = (1.0 - 0.3 * wet) * (1.0 - 0.1 * puddle);
         float3 given = glows.sample(smooth_glows, in.uv).rgb;
         if ((maps & 4) == 0) given = float3(0.0);
         // After every sample: a discarded pixel takes no part in derivatives.
-        // A cut-out's edge (std.gfx3d.47): how much of the pixel is inside, 0.5
-        // where the alpha crosses the cutoff and all or none a pixel to either
-        // side. A solid item's pipeline turns it into samples; flags.w is 2 there.
-        float inside = saturate((sampled.a - cut) / max(fwidth(sampled.a), 1.0e-6) + 0.5);
-        bool solid = f.flags.w > 1.5;
-        if (solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut)) discard_fragment();
+        if (hole) discard_fragment();
         float3 lead = base;
         if (material) \{
             // What it mirrors head on: 0.04 of the light, its own color as a
@@ -2032,9 +2042,10 @@ pub fn library_source() str
     whole := SHADERS
         .slice(from, to)
         .replace("fragment float4 mesh_f(", "fragment float4 mesh_whole_f(")
+        .replace("if (hole) discard_fragment();", "")
         .replace(
-            "if (solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut)) discard_fragment();",
-            "",
+            "bool hole = solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut);",
+            "bool hole = false;",
         )
     "{SHADERS}\n{whole}"
 
@@ -4076,16 +4087,23 @@ fn Metal.start_main(self, enc int, scene gfx3d.Scene)
 ## the lamps it has (std.gfx3d.87).
 fn Metal.hold_many(mut self, most int)
     # The lamps that count: a scene's first `most` (`Scene.lamp_limit`).
-    mut counted := self.lamps_now
-    if counted.len() > most
-        counted = counted.slice(0, most)
-    if self.many != 0 and self.many_for == counted
-        return
+    # Compared where they are: the list is copied only when the block is
+    # made again, not in every frame.
+    count := if self.lamps_now.len() > most then most else self.lamps_now.len()
+    if self.many != 0 and self.many_for.len() == count
+        mut same := true
+        for i in 0..count
+            if self.many_for[i] != self.lamps_now[i]
+                same = false
+                break
+        if same
+            return
     if self.many == 0
         # MTLResourceStorageModeShared is 0.
         self.many = msg2(self.device, "newBufferWithLength:options:", gfx3d.MANY_FOURS * 16, 0)
         if self.many == 0
             return
+    counted := self.lamps_now.slice(0, count)
     # One push of the whole block: a lamp that moves makes it every frame.
     mut packed := List[u8]()
     packed.push_f32s_le([v.to_f32() for v in gfx3d.many_block(counted)])
