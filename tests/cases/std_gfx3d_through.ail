@@ -1,0 +1,47 @@
+## Light through leaves (std.gfx3d.55): a card with the sun behind it is dark
+## but for the ambient light, brighter with `through`, and with all of it as
+## bright as from the sunny side. A lamp behind it comes through the same way,
+## and the sunny side does not change.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn green(img image.Image) int
+    (img.pixel(32, 32) >> 16) & 255
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    card := r.add_mesh(gfx3d.box(4.0, 4.0, 0.02))
+    mut leaf := gfx3d.Instance(mesh: card, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x40c040)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 6.0), leaf.at, 40.0, 1.0)
+    mut scene := gfx3d.scene(cam, [leaf], 0x000000)
+    # The sun shines towards the camera: onto the card's far side.
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, 1.0), ambient: 0.2, diffuse: 0.8)
+    dark := green(r.render(scene, 64, 64)?)
+    leaf.through = 0.5
+    scene.items = [leaf]
+    half := green(r.render(scene, 64, 64)?)
+    leaf.through = 1.0
+    scene.items = [leaf]
+    all := green(r.render(scene, 64, 64)?)
+    print("from behind: {dark} then {half} then {all}")
+    # From the sunny side `through` changes nothing.
+    scene.light.dir = gfx3d.v3(0.0, 0.0, -1.0)
+    sunny := green(r.render(scene, 64, 64)?)
+    leaf.through = 0.0
+    scene.items = [leaf]
+    print("sunny side the same {green(r.render(scene, 64, 64)?) == sunny}, as bright as all of it {sunny == all}")
+    # A lamp behind the card.
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 0.2, diffuse: 0.0)
+    scene.light.points = [gfx3d.PointLight(
+        at: gfx3d.v3(0.0, 0.0, -2.0),
+        color: 0xffffff,
+        reach: 8.0,
+    )]
+    unlit := green(r.render(scene, 64, 64)?)
+    leaf.through = 0.5
+    scene.items = [leaf]
+    print("lamp behind: {unlit} then brighter {green(r.render(scene, 64, 64)?) > unlit + 10}")
+    leaf.through = 0.3
+    print("{leaf.let_through():.4}")

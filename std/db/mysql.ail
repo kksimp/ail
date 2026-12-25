@@ -64,12 +64,14 @@ pub struct Row
     pub values List[Value]
 
 ## A column of a result as its definition packet gives it: the name, the type
-## code, the flag bits (32 is UNSIGNED) and the character set (63 is binary).
+## code, the flag bits (32 is UNSIGNED), the character set (63 is binary) and the
+## digits after the point (1 to 6 on a DATETIME, TIMESTAMP or TIME with a fraction).
 pub struct Column
     pub name str
     pub kind int
     pub flags int
     pub charset int
+    pub decimals int = 0
 
 ## Whether to encrypt the connection (std.mysql.15).
 pub enum Tls
@@ -310,8 +312,13 @@ struct CStr
     s str
     next int
 
+## Fails with kind `Protocol` unless `b` has `n` bytes at `at` (std.mysql.2).
+fn need(b bytes, at int, n int) ! MyError
+    if n < 0 or at > b.len() - n
+        return fail(MyKind.Protocol, "a packet from the server is cut short")
+
 fn read_cstr(b bytes, at int) CStr
-    rest := b[at..b.len()]
+    rest := b[at.min(b.len())..b.len()]
     end := rest.find(b"\x00") else rest.len()
     CStr(s: rest[0..end].text(), next: at + end + 1)
 
@@ -320,18 +327,26 @@ struct LenInt
     next int
     missing bool
 
-fn read_lenenc(b bytes, at int) LenInt
+fn read_lenenc(b bytes, at int) LenInt ! MyError
+    need(b, at, 1)?
     first := b[at].to_int()
     if first < 251
         return LenInt(n: first, next: at + 1, missing: false)
     if first == 251
         return LenInt(n: 0, next: at + 1, missing: true)
+    need(b, at, if first == 252 then 3 elif first == 253 then 4 else 9)?
     if first == 252
         return LenInt(n: b.u16_le(at + 1), next: at + 3, missing: false)
     if first == 253
         n := b[at + 1].to_int() | (b[at + 2].to_int() << 8) | (b[at + 3].to_int() << 16)
         return LenInt(n: n, next: at + 4, missing: false)
     LenInt(n: b.i64_le(at + 1), next: at + 9, missing: false)
+
+## The length-prefixed bytes at `at`: (their start, their end).
+fn lenstr(b bytes, at int)(int, int) ! MyError
+    got := read_lenenc(b, at)?
+    need(b, got.next, got.n)?
+    (got.next, got.next + got.n)
 
 ## std.mysql.2: the first whole packet of `buf`, or `none` when more bytes are
 ## needed. The packet took `4 + p.body.len()` bytes of `buf`. A packet of
@@ -356,6 +371,8 @@ pub fn decode_handshake(body bytes) Handshake ! MyError
         return fail(MyKind.Protocol, "the server does not speak protocol 10")
     ver := read_cstr(body, 1)
     mut at := ver.next
+    # thread id (4), salt (8), 0, capabilities (2), charset (1), status (2), capabilities (2), salt length (1), 10 zeros
+    need(body, at, 31)?
     thread := body.u32_le(at)
     at = at + 4
     part1 := body[at..at + 8]
@@ -394,6 +411,8 @@ pub fn decode_handshake(body bytes) Handshake ! MyError
 ## std.mysql.5: an ERR packet body as a `MyError` of kind `Server`: the error
 ## number, the SQLSTATE after `#` and the message.
 pub fn decode_error(body bytes) MyError
+    if body.len() < 3
+        return fail(MyKind.Protocol, "an error packet cut short")
     errno := body.u16_le(1)
     if body.len() > 9 and body[3].to_int() == 35
         return MyError(
@@ -405,10 +424,15 @@ pub fn decode_error(body bytes) MyError
     MyError(kind: MyKind.Server, message: body[3..body.len()].text(), errno: errno, code: "")
 
 ## std.mysql.5: an OK packet body: rows changed, the last AUTO_INCREMENT id,
-## the status flags and the warning count.
+## the status flags and the warning count. The body must be whole, as `Conn` checks for its own.
 pub fn decode_ok(body bytes) OkPacket
-    aff := read_lenenc(body, 1)
-    last := read_lenenc(body, aff.next)
+    ok_of(body) else err
+        unreachable(err.message)
+
+fn ok_of(body bytes) OkPacket ! MyError
+    aff := read_lenenc(body, 1)?
+    last := read_lenenc(body, aff.next)?
+    need(body, last.next, 4)?
     OkPacket(
         affected: aff.n,
         last_id: last.n,
@@ -416,20 +440,26 @@ pub fn decode_ok(body bytes) OkPacket
         warnings: body.u16_le(last.next + 2),
     )
 
-## std.mysql.6: a column definition packet (protocol 41) as a `Column`.
+## std.mysql.6: a column definition packet (protocol 41) as a `Column`. The body must be whole, as `Conn` checks for its own.
 pub fn decode_column(body bytes) Column
+    column_of(body) else err
+        unreachable(err.message)
+
+fn column_of(body bytes) Column ! MyError
     mut at := 0
     mut names := List[str]()
     for i in 0..6
-        got := read_lenenc(body, at)
-        names.push(body[got.next..got.next + got.n].text())
-        at = got.next + got.n
+        a, e := lenstr(body, at)?
+        names.push(body[a..e].text())
+        at = e
+    need(body, at, 11)?
     # the 0x0c length, charset (2), column length (4), type (1), flags (2), decimals (1)
     Column(
         name: names[4],
         kind: body[at + 7].to_int(),
         flags: body.u16_le(at + 8),
         charset: body.u16_le(at + 1),
+        decimals: body[at + 10].to_int(),
     )
 
 fn signed_byte(v int) int
@@ -489,12 +519,17 @@ pub fn decode_value(col Column, data bytes) Value
     Text(s)
 
 ## std.mysql.6: a text-protocol row packet as values, typed by `cols`: each
-## value is a length-prefixed string, or the byte 0xFB for NULL.
+## value is a length-prefixed string, or the byte 0xFB for NULL. The body must be whole, as `Conn` checks for its own.
 pub fn decode_text_row(cols List[Column], body bytes) List[Value]
+    text_row_of(cols, body) else err
+        unreachable(err.message)
+
+fn text_row_of(cols List[Column], body bytes) List[Value] ! MyError
     mut out := List[Value]()
     mut at := 0
     for c in cols
-        got := read_lenenc(body, at)
+        got := read_lenenc(body, at)?
+        need(body, got.next, got.n)?
         if got.missing
             out.push(Null)
             at = got.next
@@ -503,9 +538,19 @@ pub fn decode_text_row(cols List[Column], body bytes) List[Value]
             at = got.next + got.n
     out
 
-fn binary_date(b bytes, at int, n int, with_time bool) str
+# The fraction as the server prints it: as many digits as the column has. The
+# packet leaves a zero fraction out and always counts in microseconds.
+fn fraction(micros int, decimals int) str
+    if decimals >= 1 and decimals <= 6
+        mut n := micros
+        for _i in decimals..6
+            n = n / 10
+        return ".{pad(n, decimals)}"
+    if micros == 0 then "" else ".{pad(micros, 6)}"
+
+fn binary_date(b bytes, at int, n int, with_time bool, decimals int) str
     if n == 0
-        return if with_time then "0000-00-00 00:00:00" else "0000-00-00"
+        return if with_time then "0000-00-00 00:00:00{fraction(0, decimals)}" else "0000-00-00"
     year := pad(b.u16_le(at), 4)
     month := pad(b[at + 2].to_int(), 2)
     day := pad(b[at + 3].to_int(), 2)
@@ -518,31 +563,33 @@ fn binary_date(b bytes, at int, n int, with_time bool) str
         hour = pad(b[at + 4].to_int(), 2)
         minute = pad(b[at + 5].to_int(), 2)
         second = pad(b[at + 6].to_int(), 2)
-    mut frac := ""
-    if n >= 11
-        frac = ".{pad(b.u32_le(at + 7), 6)}"
+    frac := fraction(if n >= 11 then b.u32_le(at + 7) else 0, decimals)
     "{year}-{month}-{day} {hour}:{minute}:{second}{frac}"
 
-fn binary_time(b bytes, at int, n int) str
+fn binary_time(b bytes, at int, n int, decimals int) str
     if n == 0
-        return "00:00:00"
+        return "00:00:00{fraction(0, decimals)}"
     sign := if b[at].to_int() == 1 then "-" else ""
     hours := pad(b.u32_le(at + 1) * 24 + b[at + 5].to_int(), 2)
     minute := pad(b[at + 6].to_int(), 2)
     second := pad(b[at + 7].to_int(), 2)
-    mut frac := ""
-    if n >= 12
-        frac = ".{pad(b.u32_le(at + 8), 6)}"
+    frac := fraction(if n >= 12 then b.u32_le(at + 8) else 0, decimals)
     "{sign}{hours}:{minute}:{second}{frac}"
 
 ## std.mysql.7: a binary-protocol row packet (a prepared statement's result)
 ## as values: the header byte 0, a NULL bitmap with an offset of two bits, then
 ## each value in its type's fixed or length-prefixed form. The values are the
-## ones `decode_value` gives; dates and times become the text MySQL prints.
+## ones `decode_value` gives; dates and times become the text MySQL prints. The body must be whole, as `Conn` checks
+## for its own.
 pub fn decode_binary_row(cols List[Column], body bytes) List[Value]
+    binary_row_of(cols, body) else err
+        unreachable(err.message)
+
+fn binary_row_of(cols List[Column], body bytes) List[Value] ! MyError
     mut out := List[Value]()
     nbytes := (cols.len() + 9) / 8
     mut at := 1 + nbytes
+    need(body, 0, at)?
     for i in 0..cols.len()
         bit := i + 2
         if ((body[1 + bit / 8].to_int() >> (bit % 8)) & 1) == 1
@@ -550,6 +597,7 @@ pub fn decode_binary_row(cols List[Column], body bytes) List[Value]
         else
             c := cols[i]
             t := c.kind
+            need(body, at, fixed_size(t))?
             unsigned := (c.flags & FLAG_UNSIGNED) != 0
             if t == T_TINY
                 out.push(Int(if unsigned then body[at].to_int() else signed_byte(body[at].to_int())))
@@ -575,17 +623,31 @@ pub fn decode_binary_row(cols List[Column], body bytes) List[Value]
                 at = at + 8
             elif t == T_DATE or t == T_DATETIME or t == T_TIMESTAMP
                 n := body[at].to_int()
-                out.push(Text(binary_date(body, at + 1, n, t != T_DATE)))
+                need(body, at + 1, n)?
+                if n != 0 and n != 4 and n != 7 and n != 11
+                    return fail(MyKind.Protocol, "a date of {n} bytes")
+                out.push(Text(binary_date(body, at + 1, n, t != T_DATE, c.decimals)))
                 at = at + 1 + n
             elif t == T_TIME
                 n := body[at].to_int()
-                out.push(Text(binary_time(body, at + 1, n)))
+                need(body, at + 1, n)?
+                if n != 0 and n != 8 and n != 12
+                    return fail(MyKind.Protocol, "a time of {n} bytes")
+                out.push(Text(binary_time(body, at + 1, n, c.decimals)))
                 at = at + 1 + n
             else
-                got := read_lenenc(body, at)
-                out.push(decode_value(c, body[got.next..got.next + got.n]))
-                at = got.next + got.n
+                a, e := lenstr(body, at)?
+                out.push(decode_value(c, body[a..e]))
+                at = e
     out
+
+## The bytes a binary value of type `t` takes at least: its fixed size, or 1 for a length.
+fn fixed_size(t int) int
+    if t == T_SHORT or t == T_YEAR
+        return 2
+    if t == T_LONG or t == T_INT24 or t == T_FLOAT
+        return 4
+    if t == T_LONGLONG or t == T_DOUBLE then 8 else 1
 
 fn make_row(cols List[Column], values List[Value]) Row
     mut names := List[str]()
@@ -806,6 +868,10 @@ fn Conn.next(mut self) Packet ! MyError
         self.buf = self.buf[n + 4..self.buf.len()]
         if n < MAX_PACKET
             break
+    if joined.len() == 0
+        self.open = false
+        self.link.close()
+        return fail(MyKind.Protocol, "an empty packet")
     self.seq = (seq + 1) & 255
     Packet(seq: seq, body: joined)
 
@@ -903,7 +969,10 @@ pub fn connect_with(cfg Config) Conn ! MyError
             return err
         head := p.body[0].to_int()
         if head == 0
-            c.status = decode_ok(p.body).status
+            ok := ok_of(p.body) else err
+                link.close()
+                return err
+            c.status = ok.status
             break
         if head == 255
             link.close()
@@ -911,7 +980,7 @@ pub fn connect_with(cfg Config) Conn ! MyError
             return auth_failed(p.body)
         if head == 254
             named := read_cstr(p.body, 1)
-            mut data := p.body[named.next..p.body.len()]
+            mut data := p.body[named.next.min(p.body.len())..p.body.len()]
             if data.len() > 0 and data[data.len() - 1].to_int() == 0
                 data = data[0..data.len() - 1]
             plugin = named.s
@@ -959,7 +1028,7 @@ fn Conn.read_one(mut self, binary bool) Outcome ! MyError
     if head == 255
         return decode_error(p.body)
     if head == 0
-        ok := decode_ok(p.body)
+        ok := ok_of(p.body)?
         self.status = ok.status
         return Outcome(
             cols: [],
@@ -970,11 +1039,11 @@ fn Conn.read_one(mut self, binary bool) Outcome ! MyError
         )
     if head == 251
         return fail(MyKind.Protocol, "the server asked for a local file")
-    count := read_lenenc(p.body, 0).n
+    count := read_lenenc(p.body, 0)?.n
     mut cols := List[Column]()
     for i in 0..count
         d := self.next()?
-        cols.push(decode_column(d.body))
+        cols.push(column_of(d.body)?)
     _ := self.next()?
     mut rows := List[Row]()
     mut status := 0
@@ -986,19 +1055,26 @@ fn Conn.read_one(mut self, binary bool) Outcome ! MyError
         if lead == 254 and r.body.len() < 9
             status = if r.body.len() >= 5 then r.body.u16_le(3) else 0
             break
-        values := if binary then decode_binary_row(cols, r.body) else decode_text_row(cols, r.body)
+        values := if binary then binary_row_of(cols, r.body)? else text_row_of(cols, r.body)?
         rows.push(make_row(cols, values))
     self.status = status
     Outcome(cols: cols, rows: rows, affected: 0, last_id: 0, status: status)
 
 ## Reads results to the last of a multi-result answer. The first result set is
-## kept, the rows changed are summed.
+## kept, the rows changed are summed. A packet that breaks the protocol closes the connection.
 fn Conn.read_all(mut self, binary bool) Outcome ! MyError
+    self.answers(binary) else err
+        if err.kind == MyKind.Protocol
+            self.open = false
+            self.link.close()
+        return err
+
+fn Conn.answers(mut self, binary bool) Outcome ! MyError
     mut out := self.read_one(binary)?
     mut more := (out.status & STATUS_MORE_RESULTS) != 0
     while more
         extra := self.read_one(binary)?
-        out.affected = out.affected + extra.affected
+        out.affected = out.affected.wrapping_add(extra.affected)
         if extra.last_id != 0
             out.last_id = extra.last_id
         if out.cols.len() == 0

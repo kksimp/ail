@@ -532,3 +532,41 @@ cores nothing changes. `tools/stress/gc_lowpause.sh` now also runs at twice the 
 
 Rejected: handing the unpaid budget back to the debt as well: 5 to 10 MB less, but the debt then grows while there is
 no work at all and every later slice is the largest.
+
+## Amendment 2026-12-24: a reused list is emptied through the barrier (kksimp/ail#3367)
+
+- **Decided by:** AI (delegated, ADR 0076)
+- **Spec rules:** [native.reuse.3](../spec/23-native.md)
+
+The list-reuse pass (ADRs [0824](0824-native-loop-list-reuse.md) and
+[0826](0826-native-reset-in-place.md)) emptied a list by storing 0 into its
+length in line. That drops the elements with no barrier, and the pushes that
+refill the block are stores past the length, which have none either. A mark
+that began while the list held a turn's elements reads it only up to its
+length, so it never reached them. A value they shared with a copy kept
+elsewhere (a record's name, copied with the record into a longer-lived list)
+stayed unmarked and the sweep freed it in use: records held other records'
+names. Every low-pause build since this ADR had the fault; the default
+collector has no barrier to miss.
+
+In a low-pause build the pass now emits a call of `rt.list_clear`, which
+hands the dropped elements to the mark (`store_wb_list`) and then sets the
+length; `gc_mode_pick` links it. A default build keeps the in-line store and
+its code is byte-identical.
+
+`tests/stress/gc_lowpause_reuse.ail` checks every kept record's name. The
+gate's `stress` suite now also builds each stress program with
+`--gc low-pause` and runs it three times with `AIL_GC_VERIFY=snapshot`:
+`conc_gc.ail` failed that check in one run of four, and nothing ran the pair.
+
+Rejected:
+
+- **A barrier at each push that refills the block.** It costs every push of
+  every reused list for the whole run; the reset happens once a turn.
+- **No reuse in low-pause builds.** Correct, and the stopgap
+  (`AIL_OPT_OFF=reuse`), but it gives up the pass's gain (fannkuch 252M to
+  160M instructions) where one call a turn keeps it.
+- **A test of the marking word in line before the call.** It would need a
+  new MIR form in both code generators to save one call a turn of the loop
+  that owns the list, which also fills it.
+

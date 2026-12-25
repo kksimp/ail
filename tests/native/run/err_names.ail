@@ -1,0 +1,70 @@
+# A returned name is an error only when it names one here: a struct, enum or variant
+# that shares its name with another module's error is a plain value (err.ret.1, type.enum.3, #3204).
+use err_names_mod as legs
+
+error enum Refused
+    Hurt "a hurt leg"
+    Sore "a sore leg"
+    Trip "tripped"
+    Slip(far int) "slipped {far}"
+
+error struct Lost "lost for {self.days}"
+    days int
+
+error enum State
+    Ready "not ready"
+    Late(by int) "late by {by}"
+
+fn refuse(n int) int ! Refused | Lost | State
+    if n == 0
+        return Hurt
+    if n == 1
+        return Lost(days: 2)
+    if n == 2
+        return State.Ready
+    if n == 3
+        return Late(by: 4)
+    if n == 4
+        return Slip(far: 1)
+    n
+
+fn main()
+    h := legs.hurt(5) else e
+        print("h: {e}")
+        return
+    print("{h.until}")
+    doc := parse_json("\{\"until\": 6}") else return
+    j := legs.Hurt.from_json(doc) else e
+        print("j: {e}")
+        return
+    print("{j.until}")
+    l := legs.lost(7) else e
+        print("l: {e}")
+        return
+    print("{l.steps}")
+    for n in 0..2
+        s := legs.state(n) else e
+            print("s: {e}")
+            return
+        print("{s}")
+        k := legs.kind(n) else e
+            print("k: {e}")
+            return
+        print("{k}")
+    print("{legs.made(8).until}")
+    if v := legs.hurt(-1)
+        print("{v.until}")
+    else err
+        print("{err}")
+    for n in 0..6
+        if v := refuse(n)
+            print("{v}")
+        else err
+            print("{err}")
+    for n in 0..3
+        legs.fall(n) else err
+            print("{err}")
+    if v := legs.io_code(9)
+        print("{v.code}")
+    else err
+        print("io: {err}")

@@ -1,0 +1,117 @@
+## Which lamps' squares of the shadow map a renderer may keep from the frame
+## before (std.gfx3d.58, `Scene.held_lamps`): all of them while the camera
+## moves over a still scene, and only the lamps within whose reach an item
+## moved, came, went or changed how it casts.
+use std.gfx3d
+
+## One frame: places the items, and counts the lamps to draw again into `again`.
+fn frame(
+    scene gfx3d.Scene,
+    mut placed gfx3d.Places,
+    mut keep gfx3d.LampKeep,
+    low gfx3d.Vec3,
+    high gfx3d.Vec3,
+) int
+    scene.place(mut placed, [(low, high)], [false])
+    drawable := [n for n in scene.draw_order() if scene.items[n].mesh >= 0]
+    lamps := keep.settled(scene.lamps_in_order(), scene.lamp_shadows())
+    held := scene.held_lamps(mut keep, placed, drawable, lamps, 1)
+    held.count(|h| not h)
+
+fn main()
+    low, high := gfx3d.box(1.0, 2.0, 3.0).bounds()
+    mut items := List[gfx3d.Instance]()
+    mut seed := 7
+    for n in 0..3000
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        x := (seed / 256 % 2000).to_float() / 10.0 - 100.0
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        z := (seed / 256 % 2000).to_float() / 10.0 - 100.0
+        mut item := gfx3d.Instance(mesh: 0, at: gfx3d.v3(x, 0.0, z), color: 0x808080, turn: x * 0.1)
+        # Some are see-through: their order in a frame follows the camera.
+        if n % 7 == 0
+            item.alpha = 0.5
+        items.push(item)
+    # Three items with known places, far from every other change below.
+    items[0].at = gfx3d.v3(-60.0, 0.0, -60.0)
+    items[0].alpha = 1.0
+    items[1].at = gfx3d.v3(60.0, 0.0, 60.0)
+    items[1].alpha = 1.0
+    items[2].at = gfx3d.v3(-60.0, 0.0, 60.0)
+    items[2].alpha = 0.5
+    items[10].at = gfx3d.v3(5.0, 0.0, -8.0)
+    items[10].alpha = 1.0
+    items[11].at = gfx3d.v3(-7.0, 0.0, 4.0)
+    items[11].alpha = 1.0
+    cam := gfx3d.camera(gfx3d.v3(0.0, 30.0, 10.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.5)
+    mut scene := gfx3d.scene(cam, items, 0)
+    scene.light.shadows = true
+    scene.light.points = [
+        gfx3d.PointLight(at: gfx3d.v3(-60.0, 3.0, -60.0), color: 0xffffff, reach: 10.0),
+        gfx3d.PointLight(at: gfx3d.v3(60.0, 3.0, 60.0), color: 0xffffff, reach: 10.0),
+        gfx3d.PointLight(at: gfx3d.v3(-60.0, 3.0, 60.0), color: 0xffffff, reach: 10.0),
+        gfx3d.PointLight(at: gfx3d.v3(60.0, 3.0, -60.0), color: 0xffffff, reach: 10.0),
+    ]
+    scene.light.lamp_shadows = 4
+    mut placed := gfx3d.Places()
+    mut keep := gfx3d.LampKeep()
+    print("first frame: {frame(scene, mut placed, mut keep, low, high)} lamps drawn, {keep.why[0]}")
+    # The camera flies a circle near the middle: the four lamps keep their
+    # order by distance, and nothing is drawn again.
+    mut again := 0
+    for f in 0..40
+        t := f.to_float() * 0.157
+        eye := gfx3d.v3(3.0 * t.cos(), 30.0 + t.sin(), 10.0 + 3.0 * t.sin())
+        scene.camera = gfx3d.camera(eye, gfx3d.v3(20.0 * t.cos(), 0.0, 20.0 * t.sin()), 60.0, 1.5)
+        again += frame(scene, mut placed, mut keep, low, high)
+    print("40 frames of a moving camera over a still scene: {again} lamps drawn again")
+    # Far from every lamp, things move, come and change: nothing again.
+    scene.items[10].at = gfx3d.v3(0.0, 0.0, 0.0)
+    scene.items[11].at = gfx3d.v3(1.0, 0.0, 2.0)
+    scene.items[11].casts = false
+    print("items moved far from the lamps: {frame(scene, mut placed, mut keep, low, high)}")
+    scene.items[10].turn += 0.5
+    scene.items[10].at = gfx3d.v3(0.5, 0.0, 0.0)
+    print("and again: {frame(scene, mut placed, mut keep, low, high)}")
+    # At one lamp: only that one, the frame it moves and never after.
+    scene.items[0].turn += 0.3
+    print("an item turned at the first lamp: {frame(scene, mut placed, mut keep, low, high)}, {keep.why}")
+    print("  its sides to draw, a bit each: {keep.faces}")
+    print("the frame after: {frame(scene, mut placed, mut keep, low, high)}, sides {keep.faces}")
+    # The sides a ball reaches into: far along +x only that one, between +x
+    # and +z both, around the lamp all six.
+    print("sides: {gfx3d.lamp_sides(5.0, 0.0, 0.0, 1.0)} {gfx3d.lamp_sides(-5.0, 1.0, 0.0, 1.0)} {gfx3d.lamp_sides(4.0, 0.0, 4.0, 0.5)} {gfx3d.lamp_sides(0.0, -6.0, 0.2, 0.1)} {gfx3d.lamp_sides(0.3, 0.0, 0.0, 1.0)}")
+    # Walking away from a lamp redraws it for where the item was.
+    scene.items[1].at = gfx3d.v3(0.0, 0.0, 30.0)
+    print("an item left the second lamp: {frame(scene, mut placed, mut keep, low, high)}, {keep.why}")
+    scene.items[1].at = gfx3d.v3(59.0, 0.0, 61.0)
+    print("and came back: {frame(scene, mut placed, mut keep, low, high)}, {keep.why}, sides {keep.faces}")
+    # Beside the lamp it reaches into some of the six sides only: the ones
+    # away from it are kept.
+    scene.items[1].at = gfx3d.v3(67.0, 3.0, 60.0)
+    frame(scene, mut placed, mut keep, low, high)
+    scene.items[1].at = gfx3d.v3(67.5, 3.0, 60.0)
+    print("moving beside it: {frame(scene, mut placed, mut keep, low, high)}, sides {keep.faces}")
+    scene.items[1].at = gfx3d.v3(59.0, 0.0, 61.0)
+    frame(scene, mut placed, mut keep, low, high)
+    # A see-through item casts nothing: moving it draws nothing again, making
+    # it solid does.
+    scene.items[2].at = gfx3d.v3(-59.0, 0.0, 59.0)
+    print("a see-through item moved at the third lamp: {frame(scene, mut placed, mut keep, low, high)}")
+    scene.items[2].alpha = 1.0
+    print("it turned solid: {frame(scene, mut placed, mut keep, low, high)}, {keep.why}")
+    scene.items[2].casts = false
+    print("it casts no more: {frame(scene, mut placed, mut keep, low, high)}, {keep.why}")
+    # A lamp that moves is drawn again, the others not.
+    scene.light.points[3].at = gfx3d.v3(61.0, 3.0, -60.0)
+    print("the fourth lamp moved: {frame(scene, mut placed, mut keep, low, high)}, {keep.why}")
+    # The camera goes to another corner: the lamps' order by distance changes.
+    scene.camera = gfx3d.camera(gfx3d.v3(70.0, 30.0, 70.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.5)
+    print("the camera at another corner: {frame(scene, mut placed, mut keep, low, high)}")
+    print("the frame after: {frame(scene, mut placed, mut keep, low, high)}")
+    # One item more or less renumbers them: every lamp once.
+    _ := scene.items.remove_at(500)
+    print("an item gone: {frame(scene, mut placed, mut keep, low, high)}, {keep.why[0]}")
+    print("the frame after: {frame(scene, mut placed, mut keep, low, high)}")
+    keep.forget()
+    print("after forget: {frame(scene, mut placed, mut keep, low, high)}, {keep.why[0]}")

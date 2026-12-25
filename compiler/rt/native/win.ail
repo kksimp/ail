@@ -20,6 +20,8 @@ OS_WIN_DIRS := 51200
 WIN_DIR_SLOTS := 8
 WIN_DIR_SIZE := 1536
 WIN_PATH_UNITS := 1020
+## Room for the system or the Windows directory, in units.
+WIN_SYS_UNITS := 300
 
 ## The handle behind descriptor `fd`.
 fn win_h(fd int) int
@@ -597,9 +599,60 @@ fn win_wide_raw(w int, p int) int
     win_put16(w, o, 0)
     o
 
+## The end of the search list at unit `o` once the `got` units a directory call wrote there are followed by `;`;
+## `o` when the call failed or had no room.
+fn win_dir_end(dirs int, o int, got int) int
+    if got <= 0 or got >= WIN_SYS_UNITS
+        return o
+    win_put16(dirs, o + got, 59)
+    o + got + 1
+
+## Is the entry of `PATH` in the units `from..to` of `w` a full path (`C:\x`, `C:/x`, `\\server\x`)?
+## Any other one means a directory that depends on the current one.
+fn win_full_dir(w int, from int, to int) bool
+    if to - from < 3
+        return false
+    a := win_unit(w, from)
+    b := win_unit(w, from + 1)
+    c := win_unit(w, from + 2)
+    if (a == 92 or a == 47) and (b == 92 or b == 47)
+        return true
+    b == 58 and (c == 92 or c == 47)
+
+## The directories a bare program name is looked for in, as `SearchPathW` takes them: the system directory,
+## the Windows directory, then those of `PATH` in order that are full paths (std.proc.1). The first two come
+## from Windows, not from the environment, so a `tar.exe` some tool puts on `PATH` does not stand in for the
+## system's. The list is never 0: `SearchPathW` would then look in the current directory too.
+fn win_search_dirs() int
+    # Under a policy the `PATH` the program started with (eff.allow.6).
+    path := pol_env_own("PATH")
+    mut pc := 0
+    if os_ok()
+        pc = proc_cstr(path)
+    room := if pc != 0 then os_c_len(pc) else 0
+    dirs := alloc(2 * (2 * WIN_SYS_UNITS + room + 4), KIND_BYTES)
+    mut o := win_dir_end(dirs, 0, import_call("GetSystemDirectoryW", dirs, WIN_SYS_UNITS))
+    o = win_dir_end(dirs, o, import_call("GetWindowsDirectoryW", dirs + 2 * o, WIN_SYS_UNITS))
+    if pc != 0
+        w := alloc(2 * (room + 4), KIND_BYTES)
+        n := win_wide_raw(w, pc)
+        mut from := 0
+        for i in 0..n + 1
+            if i < n and win_unit(w, i) != 59
+                continue
+            if win_full_dir(w, from, i)
+                for k in from..i
+                    win_put16(dirs, o, win_unit(w, k))
+                    o += 1
+                win_put16(dirs, o, 59)
+                o += 1
+            from = i + 1
+    win_put16(dirs, o, 0)
+    dirs
+
 ## `name` as the C string of the file `run(name, ...)` would start, or 0:
-## itself (or with `.exe`) when it names a path, else the first match on `PATH`
-## that `SearchPathW` finds, trying `.exe`.
+## itself (or with `.exe`) when it names a path, else the first match in the
+## directories of `win_search_dirs`, trying `.exe` (std.proc.1).
 fn win_find(name str) int
     np := str_addr(name)
     n := load64(np)
@@ -649,6 +702,9 @@ fn win_find(name str) int
         return 0
     ext := win_tmp() + 64
     b := os_scratch(OS_WIN_B)
+    # With no list of its own `SearchPathW` looks in the current directory before `PATH`, so a `git.exe`
+    # planted in a directory the program works in would be started (std.proc.1, std.proc.3).
+    dirs := win_search_dirs()
     for k in 0..3
         # `.exe`, then the scripts `cmd.exe` starts for the caller (`PATHEXT`).
         win_put16(ext, 0, 46)
@@ -660,16 +716,19 @@ fn win_find(name str) int
             win_put16(ext, 1, 98)
             win_put16(ext, 2, 97)
             win_put16(ext, 3, 116)
-        got := import_call("SearchPathW", 0, a, ext, 1000, b, 0)
+        got := import_call("SearchPathW", dirs, a, ext, 1000, b, 0)
         if got > 0 and got <= 1000
             out := alloc(3 * got + 4, KIND_BYTES)
             win_narrow(b, out)
             return out
     0
 
-## Whether the C string `p` ends in `.cmd` or `.bat` (any case).
+## Whether the C string `p` ends in `.cmd` or `.bat` (any case). Windows drops the spaces and dots a file
+## name ends with, so `x.bat.` names the batch file too.
 fn win_is_script(p int) bool
-    n := os_c_len(p)
+    mut n := os_c_len(p)
+    while n > 0 and (load8(p + n - 1) == 32 or load8(p + n - 1) == 46)
+        n -= 1
     if n < 4 or load8(p + n - 4) != 46
         return false
     a := load8(p + n - 3).bit_or(32)
@@ -677,10 +736,28 @@ fn win_is_script(p int) bool
     c := load8(p + n - 1).bit_or(32)
     (a == 99 and b == 109 and c == 100) or (a == 98 and b == 97 and c == 116)
 
+## How cmd.exe, which runs a batch file (`.cmd`, `.bat`), would read the `n` bytes at `p` as one word of the
+## command line (std.proc.1): 0 as they are, 1 only between quotes (`&`, `|`, `<`, `>`, `^`, `(` and `)` are
+## commands to it elsewhere), 2 never: it ends a quoted word at any `"`, expands `%NAME%` inside one, and
+## ends the command at a line break, so such a word could run another command.
+fn win_script_word(p int, n int) int
+    mut r := 0
+    for i in 0..n
+        c := load8(p + i)
+        if c == 34 or c == 37 or c == 10 or c == 13
+            return 2
+        if c == 38 or c == 124 or c == 60 or c == 62 or c == 94 or c == 40 or c == 41
+            r = 1
+    r
+
 ## Append `n` bytes at `p` to `out` as one command-line word, quoted by the
 ## rules `CommandLineToArgvW` reads back; the address after it.
 fn win_quote_arg(out int, p int, n int) int
-    mut need := n == 0
+    win_quote_word(out, p, n, false)
+
+## `win_quote_arg`, always between quotes with `force`.
+fn win_quote_word(out int, p int, n int, force bool) int
+    mut need := n == 0 or force
     for i in 0..n
         c := load8(p + i)
         if c == 32 or c == 9 or c == 34 or c == 10 or c == 11
@@ -780,20 +857,27 @@ fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
         for k in 0..os_c_len(exe)
             if load8(exe + k) == 47
                 store8(exe + k, 92)
-    mut total := load64(str_addr(cmd)) + os_c_len(exe) + 8
+    # std.proc.1: a batch file's own name is a word cmd.exe reads too.
+    if script and win_script_word(exe, os_c_len(exe)) == 2
+        return proc_fail(cmd, "other", at)
+    mut total := 2 * load64(str_addr(cmd)) + 2 * os_c_len(exe) + 8
     for i in 0..nargs
         total += 2 * load64(load64(data + 8 * i)) + 4
     line := alloc(total + 4, KIND_BYTES)
     # A script is started by name (cmd.exe runs it); a program by its path.
     mut o := win_quote_arg(line, str_addr(cmd) + 16, load64(str_addr(cmd)))
     if script
-        o = win_quote_arg(line, exe, os_c_len(exe))
+        o = win_quote_word(line, exe, os_c_len(exe), win_script_word(exe, os_c_len(exe)) == 1)
     for i in 0..nargs
         sp := load64(data + 8 * i)
         if os_has_nul(str_at(sp))
             return proc_fail(cmd, "other", at)
+        # std.proc.1: what cmd.exe would read as a command never reaches a batch file.
+        how := if script then win_script_word(sp + 16, load64(sp)) else 0
+        if how == 2
+            return proc_fail(cmd, "other", at)
         store8(o, 32)
-        o = win_quote_arg(o + 1, sp + 16, load64(sp))
+        o = win_quote_word(o + 1, sp + 16, load64(sp), how == 1)
     store8(o, 0)
     wline := alloc(2 * (total + 4), KIND_BYTES)
     win_wide_raw(wline, line)
@@ -807,6 +891,7 @@ fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
             wenv,
             wcwd,
             st,
+            script,
             mw_wanted(opts),
             at,
         )
@@ -833,8 +918,10 @@ fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
     import_call("SetHandleInformation", in_w, 1, 0, 0)
     import_call("SetHandleInformation", out_r, 1, 0, 0)
     import_call("SetHandleInformation", err_r, 1, 0, 0)
+    # A STARTUPINFOEXW whose attribute list names the only handles the child gets (std.proc.1). Without it the
+    # child also inherits this program's own output, and whoever reads that waits until the child ends.
     si := alloc_z(112, KIND_BYTES, 1)
-    store64(si, 104)
+    store64(si, 112)
     store64(si + 60, 256)
     store64(si + 80, in_r)
     store64(si + 88, out_w)
@@ -842,15 +929,29 @@ fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
     pi := alloc_z(32, KIND_BYTES, 1)
     proc_flush()
     app := if script then 0 else wexe
-    # CREATE_NO_WINDOW, and CREATE_UNICODE_ENVIRONMENT with a block of our own.
-    mut flags := if wenv != 0 then 134217728 + 1024 else 134217728
-    # CREATE_SUSPENDED: with a memory limit the child joins its job before it runs (std.proc.22).
-    limited := mw_wanted(opts)
-    if limited
-        flags += 4
-    ok := import_call("CreateProcessW", app, wline, 0, 0, 1, flags, wenv, wcwd, si, pi)
+    # CREATE_NO_WINDOW and EXTENDED_STARTUPINFO_PRESENT, and CREATE_UNICODE_ENVIRONMENT with a block of our own.
+    mut flags := if wenv != 0 then 134742016 + 1024 else 134742016
+    # CREATE_SUSPENDED: the child joins its job before it runs (std.proc.7, std.proc.22).
+    flags += 4
+    size := alloc_z(8, KIND_BYTES, 1)
+    import_call("InitializeProcThreadAttributeList", 0, 1, 0, size)
+    attrs := alloc_z(load64(size) + 16, KIND_BYTES, 1)
+    store64(si + 104, attrs)
+    # The list is read when the process is made, so it must live until then.
+    own := alloc_z(24, KIND_BYTES, 1)
+    store64(own, in_r)
+    store64(own + 8, out_w)
+    store64(own + 16, err_w)
+    mut code := 0
+    mut ok := import_call("InitializeProcThreadAttributeList", attrs, 1, 0, size)
+    if ok != 0
+        # PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+        ok = import_call("UpdateProcThreadAttribute", attrs, 0, 131074, own, 24, 0, 0)
+        if ok != 0
+            ok = import_call("CreateProcessW", app, wline, 0, 0, 1, flags, wenv, wcwd, si, pi)
+            code = import_call("GetLastError", 0, 0, 0, 0)
+        import_call("DeleteProcThreadAttributeList", attrs, 0, 0, 0)
     if ok == 0
-        code := import_call("GetLastError", 0, 0, 0, 0)
         win_close_h(in_r)
         win_close_h(in_w)
         win_close_h(out_r)
@@ -863,9 +964,8 @@ fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
         elif code == 5
             kind = "permission"
         return proc_fail(cmd, kind, at)
-    if limited
-        store64(st, mw_job_new(load64(pi)))
-        import_call("ResumeThread", load64(pi + 8), 0, 0, 0)
+    store64(st, mw_job_new(load64(pi), script, mw_wanted(opts)))
+    import_call("ResumeThread", load64(pi + 8), 0, 0, 0)
     win_close_h(load64(pi + 8))
     win_close_h(in_r)
     win_close_h(out_w)
@@ -988,6 +1088,19 @@ fn win_proc_wait(proc int, ms int) bool
         blocked_leave(parked)
     r == 0
 
+## Sleep `ms` milliseconds: the task parks while others need this worker, else the thread is parked for the
+## collector meanwhile (#1711).
+fn win_nap(ms int)
+    if park_turn(ms)
+        return
+    multi := load64(global(MULTI)) != 0
+    mut parked := 0
+    if multi
+        parked = blocked_enter()
+    import_call("Sleep", ms, 0, 0, 0)
+    if multi
+        blocked_leave(parked)
+
 ## `run(cmd, args, input, timeout_ms)` on Windows: the `Output` object, or 0
 ## with the error slot set (see `proc_run_with`).
 fn win_proc_run(cmd str, args List[int], input int, timeout int, at str, raw bool, opts int) int
@@ -1039,6 +1152,7 @@ fn win_proc_run(cmd str, args List[int], input int, timeout int, at str, raw boo
     if limit >= 0
         deadline = time_now_ms() + limit
     mut timed_out := false
+    mut gone := false
     while ofd != 0 or efd != 0
         if deadline >= 0 and time_now_ms() >= deadline
             timed_out = true
@@ -1066,8 +1180,11 @@ fn win_proc_run(cmd str, args List[int], input int, timeout int, at str, raw boo
             elif n > en
                 en = n
                 moved = true
-        if not moved
-            _ := win_proc_wait(proc, 2)
+        if not moved and win_proc_wait(proc, 2)
+            # The child is gone but a process it started still holds a stream: the wait above no longer waits.
+            if gone
+                win_nap(2)
+            gone = true
         mw_check(mw, proc)
     win_close_h(ofd)
     win_close_h(efd)

@@ -1,0 +1,55 @@
+## std.audio.15 (#3169): opening the input always returns. The program starts itself as the audio host: one that never
+## answers is stopped, and another one opens; one that answered with an error opens at the second try.
+use std.audio.device
+use std.env
+use std.io
+
+fn main()
+    if kind := env.get("FAKE_AUDIO_HOST")
+        host(kind)
+        return
+    try_twice("silent")
+    try_twice("refuses_once")
+    env.set("FAKE_AUDIO_HOST", "mute")
+    c := device.open_at(env.executable() else "") else err
+        print("{err.kind}: {err}")
+        return
+    device.close(move c)
+
+## Opens the input twice on one host of this `kind`, and records after that.
+fn try_twice(kind str)
+    env.set("FAKE_AUDIO_HOST", kind)
+    mut c := device.open_at(env.executable() else "") else err
+        print("no host: {err}")
+        return
+    for _ in 0..2
+        info := device.input_open(mut c, 48000, 1, wait_ms: 1500) else err
+            print("{err.kind}: {err}")
+            continue
+        print("{info.name} at {info.rate}")
+    clip := device.record(mut c, 10, 48000, 1, wait_ms: 1500) else err
+        print("{err.kind}: {err}")
+        device.close(move c)
+        return
+    print(clip.rate)
+    device.close(move c)
+
+fn host(kind str)
+    if kind == "mute"
+        print("no sound here")
+        return
+    print("ready")
+    io.flush()
+    mut asked := 0
+    while true
+        line := io.read_line() else break
+        if kind == "silent"
+            continue
+        asked += 1
+        if asked == 1
+            print("error input not allowed: nobody has answered yet")
+        elif line.starts_with("rec")
+            print("data 44100 1 AAA=")
+        else
+            print("input 48000 1 0 desk microphone")
+        io.flush()

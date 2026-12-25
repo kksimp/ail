@@ -272,7 +272,9 @@ commit is never fetched or changed again. Under `--deny net` (and so
 `--deterministic`) nothing is fetched: a dependency missing from the cache is
 an error. A missing `git`, an unreachable repository, or a pin the
 repository lacks is a compile-time error at the `dep` line naming the
-dependency. *(ADR 0355)*
+dependency. So is a `URL`, `COMMIT` or `TAG` that is empty or starts with
+`-`: a manifest may be a dependency's, and `git` would read such a word as
+an option. *(ADR 0355)*
 
 **mod.pkg.8** — `ail.lock`, next to the root package's `ail.pkg`, holds one
 line `dep NAME git URL rev|tag PIN commit COMMIT` per git dependency of the
@@ -282,7 +284,9 @@ nothing. The lock is stale when it is absent with git dependencies, misses a
 dependency, has a line that no longer matches, or locks a dependency no
 manifest declares. `ail run` and `ail test` rewrite a stale lock after every
 fetch succeeds; other commands don't write it. With `--deterministic` a stale
-lock is a compile-time error. Dependencies' own `ail.lock` files are
+lock is a compile-time error. A line whose `COMMIT` isn't a full commit id
+(40 or 64 lowercase hexadecimal digits) is no line: the lock is stale.
+Dependencies' own `ail.lock` files are
 ignored, and path dependencies aren't locked. *(ADR 0233, ADR 0356)*
 
 **mod.pkg.9** — `ail pkg update [NAME...]`, run in a package root, resolves
@@ -349,6 +353,8 @@ and stays inside the package. The keys, all optional:
 - `microphone` is why the app records sound; macOS shows it when it asks the user.
 - `documents` is a comma-separated list of file extensions without the dot that Finder may open with the
   app (std.app.46).
+- `category` is where the application menu files the app: `AudioVideo`, `Audio`, `Video`, `Development`,
+  `Education`, `Game`, `Graphics`, `Network`, `Office`, `Science`, `Settings`, `System` or `Utility`.
 
 An unknown or repeated key, or a value that is not of its form, is a compile-time error. `ail pkg app`
 prints the line of the package in the current directory as one JSON object, with the defaults filled in.

@@ -184,14 +184,15 @@ Windows: available physical memory), and never below one times the live bytes; a
 program's own settings (`mem.gc.9`) are left as they are. After a
 collection, free pages the next goal does not need go back to the system
 (Linux and macOS). Blocks the collector never scans (strings, bytes and lists
-of bytes, bools, `int`s or `float`s) count an eighth of their size toward the live bytes the goal
+of bytes, bools, `char`s, `int`s, `float`s or sized numbers) count an eighth of their size toward the live bytes the goal
 is taken from. A list whose element block is larger than a size class grows
 where it stands when the pages after it are free, and otherwise moves, so a
 growing list leaves no dead copy behind. When the process has
 worker threads, each thread allocates from a cache of its own and takes the
 shared lock only to refill it. When the heap spans 32 MB or more, the threads
-parked for the collection help mark. Neither changes what a program observes.
-*(ADR 0564, ADR 0943, ADR 0944, ADR 1187, ADR 1226, ADR 1311, ADR 1334, ADR 1464, ADR 1686, ADR 1697)*
+parked for the collection help mark; a process with one thread starts up to
+three threads for that once a collection has paused it 2 ms. Neither changes what a program observes.
+*(ADR 0564, ADR 0943, ADR 0944, ADR 1187, ADR 1226, ADR 1311, ADR 1334, ADR 1464, ADR 1686, ADR 1697, ADR 1761)*
 
 ```ail rules=mem.gc.2,mem.gc.3,mem.gc.4,mem.gc.5
 fn main()
@@ -229,9 +230,17 @@ fn main()
 on the native targets other than Windows. The collector records that such a
 string is reachable in a table beside the heap and never reads or writes the
 string, so a collection costs nothing per live string beyond the pointer to it.
+The object of a struct whose every field is a number, a `bool` or a `char`
+(through struct fields kept in place, `mem.layout.6`), and of a tuple of such
+values, comes from the same classes when it fits, and is never read either: no
+field of it can hold a reference. A struct with any other field (a string, a
+collection, an optional, a `ref`, a raw pointer, a function value) keeps an
+ordinary object. A list with no room, which shares one element block with every
+other (`mem.layout.1`), is marked without being scanned.
 Nothing a program observes changes except its run time and memory use; the leak
-report (`mem.tune.1`) and `AIL_GC_VERIFY` allocate strings in the ordinary
-classes. *(ADR 1363)*
+report (`mem.tune.1`) and `AIL_GC_VERIFY` allocate these blocks in the ordinary
+classes. `AIL_OPT_OFF=leafobj` builds a program whose struct objects are all
+ordinary. *(ADR 1363, ADR 1734)*
 
 ```ail rules=mem.gc.7
 fn main()
@@ -243,6 +252,24 @@ fn main()
         if junk.len() > 99
             names.push(junk)
     print("{names.len()} {names[1999]}")   # 2000 name 1999
+```
+
+```ail rules=mem.gc.7
+struct Point
+    x float
+    y float
+    z float
+
+fn main()
+    mut kept := Map[int, Point]()
+    for i in 0..2000
+        kept[i] = Point(x: i.to_float(), y: 1.0, z: 2.0)   # no field holds a reference
+    for i in 0..200000
+        junk := [i, i + 1]                                 # short-lived: collections run
+        if junk.len() > 2
+            kept[0] = Point(x: 0.0, y: 0.0, z: 0.0)
+    p := kept.get(1999) else Point(x: -1.0, y: 0.0, z: 0.0)
+    print("{kept.len()} {p.x}")   # 2000 1999.0
 ```
 
 **mem.layout.1** — [definitional] An empty list that has been given no room (`[]`, `List[T]()`, a
@@ -641,6 +668,7 @@ program prints or returns.
 | `AIL_GC_GROWTH` | Heap growth in percent of the live bytes; a positive whole number, else exit 2 | `mem.gc.9`, ADR 1414 |
 | `AIL_GC_BOUND` | `1`: with threads the floor less the live bytes, and at least half of it, is the least goal (`mem.gc.5`). Off by default | `mem.gc.5`, ADR 1560 |
 | `AIL_GC_VERIFY` | `1` checks the heap at each collection; `LO,HI,STRIDE` also checks during allocation, and every allocation takes the counted, shared path | ADR 0943, ADR 0944 |
+| `AIL_GC_HELPERS=0` | A process with one thread starts no threads to help the collector mark | ADR 1761 |
 | `AIL_HUGE_PAGES=1` | On Linux, asks for transparent huge pages over the heap (`MADV_HUGEPAGE`): fewer TLB misses for random access to a large heap, possibly more resident memory. No effect on macOS and Windows | #2079 |
 | `AIL_LEAK` | `1`, `json`, `all` or `all,json`: the leak report | `san.leak.3`, ADR 0969 |
 

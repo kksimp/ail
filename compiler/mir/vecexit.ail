@@ -1,0 +1,612 @@
+## Loops that stop early, 32 bytes of elements a pass (native.vec.15, ADR 1716). A search or a compare such as
+##
+##     while l < limit and data[cand + l] == data[i + l]      # match length
+##         l += 1
+##     while i < xs.len() and xs[i] != c                      # find
+##         i += 1
+##     for i in 0..a.len()                                    # first difference
+##         if a[i] != b[i]
+##             return false
+##
+## reads one element a turn and leaves at the first one that fails its test. Once bounds-check versioning has
+## made the copy without range tests (native.bce.1), the loop is a chain of tests and nothing else: limit tests
+## `p + a < b` and element tests on `ldx` loads at `p + a`, with `p` stepping by 1. In front of that loop go
+##
+##   - `VX_HEAD` copies of one turn (a short run never pays for a vector pass); a copy leaves by the loop's own
+##     exits, or through the loop's header when a block after the loop reads a value of the loop directly;
+##   - a vector loop: while `p + W - 1` is below every limit, one `prim vrun` per element test compares the
+##     next `W` elements at once (`W` = 32 bytes of them) and gives how many pass the test before the first one
+##     that fails; `p` advances by the smallest of those counts, and the loop goes on only while it was `W`.
+##
+## Then the loop as written runs from the `p` the vector loop reached. That is where the program leaves: the
+## vector loop never takes an exit of its own, so the element that stops the loop is tested again by the
+## scalar code, and every exit, value and later check is the scalar loop's. A vector pass only has to be right
+## when it says "these elements all pass": a lane that passes its vector test passes the scalar one
+## (`vx_fits`).
+##
+## Reads. A pass reads the elements `p .. p + W - 1` of every load, including those after the one that stops
+## the loop, which the scalar loop would not have read. They are all elements the scalar loop is free to read:
+## a load of the loop is in bounds whenever the loop reaches it, and what the loop needs to reach it at `p + k`
+## is its limits and range tests passing there (the proofs of bce.ail and vrange.ail are about ranges of the
+## counter, never about what an element holds). A range test `bounds p + a, n` left in the loop is one more
+## limit `p + a < n`: the scalar copies in front have made it once, so `p + a` is not negative. A pass runs
+## only while `p + W - 1` is below every limit, so no read leaves the list's elements (`0 .. len - 1`), let
+## alone its block, and the trap of a range test is raised by the loop as written. A loop with a checked
+## `get`, a checked add, a store or a call is left alone.
+##
+## Limits near the ends of `int`: `p + a < b` is carried as `p < b - a` with the subtraction saturating, and the
+## vector loop is skipped when `min - (W - 1)` wraps. `AIL_OPT_OFF=vexit` turns the pass off.
+
+## Bytes of elements a vector pass compares (one 256-bit register on x86-64, two 128-bit ones on ARM64).
+VX_BYTES := 32
+
+## Scalar turns copied in front of the vector loop. Measured (beat-c-plan/results/S12.md): without them a run
+## of one or two elements costs a vector pass and a second branch miss; three turns keep lzr's gain.
+VX_HEAD := 3
+
+## The most blocks in a loop that is taken.
+VX_BLOCKS := 8
+
+## The kinds of `prim vrun` (`imm / 16`; `imm % 16` is log2 of the element's bytes). Its result is how many of
+## the `W` elements pass before the first that fails, `W` when all pass.
+## Two ranges, operands `(a, b, p)`: elements `a[p + k]` and `b[p + k]`.
+pub VRUN_EQ := 0
+pub VRUN_NE := 1
+## A range and a value, operands `(a, c, p)`: `a[p + k] == c` passes, or `a[p + k] != c` passes.
+pub VRUN_IS := 2
+pub VRUN_NOT := 3
+
+## A value that is fixed while the loop runs: a constant (`k`, made again where it is used), or defined before
+## the loop.
+struct VxFixed
+    v int
+    k bool
+    imm int
+
+## A counter expression `p + a`; `a.v` is -1 (and `a.k` false) for `p` alone.
+struct VxAt
+    a VxFixed
+
+## The limit test `p + a < b`.
+struct VxLimit
+    at VxAt
+    b VxFixed
+
+## An unchecked load `base[p + a + off]` of an element of `w` bytes.
+struct VxLoad
+    base int
+    at VxAt
+    off int
+    w int
+
+## An element test: `x` against `y` (kinds 0 and 1) or against the value `c` (kinds 2 and 3).
+struct VxTest
+    kind int
+    x VxLoad
+    y VxLoad
+    c VxFixed
+
+struct VxPlan
+    p int
+    lg int
+    ## Whether a copy of a turn may leave by the loop's exits; else it leaves through the loop's header.
+    direct bool
+    limits List[VxLimit]
+    tests List[VxTest]
+
+## The vector loops of every loop of `g` that has the shape. `polls`: the program's loops have stop points
+## (mem.gc.2), so the vector loop gets one a pass. Runs after the bounds are fused and the stop points placed
+## (late.ail): the scalar loop keeps what those passes decided for it.
+pub fn vec_exits(mut g Func, polls bool)
+    if opt_off("vexit") or g.name.starts_with("rt.")
+        return
+    # One loop at a time: a change adds blocks and values, so the loops and definitions are found again. The
+    # loop as written matches again once it is behind its vector loop, so each header is looked at once.
+    mut done := Set[int]()
+    mut again := true
+    while again
+        again = false
+        loops := find_loops(g)
+        if loops.len() == 0
+            return
+        defs := defs_of(g)
+        for lp in loops
+            if done.contains(lp.header) or not is_innermost(loops, lp)
+                continue
+            done.add(lp.header)
+            if found := vx_plan(g, defs, lp)
+                mut plan := found
+                if not plan.direct and vx_close(mut g, defs, lp)
+                    plan.direct = true
+                vx_build(mut g, lp, plan, polls)
+                again = true
+                break
+
+fn vx_none() VxFixed
+    VxFixed(v: -1, k: false, imm: 0)
+
+## `v` as a fixed value, when it is one.
+fn vx_fixed(g Func, defs List[Def], lp LoopInfo, v int) VxFixed?
+    d := defs[v]
+    if d.block < 0
+        return none
+    if k := const_of(g, defs, v)
+        return VxFixed(v: v, k: true, imm: k)
+    if not lp.member[d.block]
+        return VxFixed(v: v, k: false, imm: 0)
+    none
+
+## `v` as `p + a`.
+fn vx_at(g Func, defs List[Def], lp LoopInfo, p int, v int) VxAt?
+    if v == p
+        return VxAt(a: vx_none())
+    if not lp.member[defs[v].block]
+        return none
+    i := inst_of(g, defs, v)?
+    if i.op != "add" or i.site >= 0
+        return none
+    if i.arg(0) == p
+        a := vx_fixed(g, defs, lp, i.arg(1))?
+        return VxAt(a: a)
+    if i.arg(1) == p
+        a := vx_fixed(g, defs, lp, i.arg(0))?
+        return VxAt(a: a)
+    none
+
+## `v` as a load of the loop at `p + a`: integer elements of a list whose elements do not move in the loop.
+fn vx_load(g Func, defs List[Def], lp LoopInfo, p int, v int) VxLoad?
+    if not lp.member[defs[v].block]
+        return none
+    i := inst_of(g, defs, v)?
+    if i.op != "ldx" or g.vals[v].is_float() or g.vals[v] == Ty.F32
+        return none
+    if i.imm != 1 and i.imm != 2 and i.imm != 4 and i.imm != 8
+        return none
+    bd := defs[i.arg(0)]
+    if bd.block < 0 or lp.member[bd.block]
+        return none
+    at := vx_at(g, defs, lp, p, i.arg(1))?
+    VxLoad(base: i.arg(0), at: at, off: i.elem_off(), w: i.imm)
+
+## Whether an element of `w` bytes that equals the low `w` bytes of `c` equals `c`: the element is as wide as
+## a register, `c` has the element's type, or `c` is a constant an element can hold. Without it a lane could
+## pass a vector test that the scalar test fails.
+fn vx_fits(g Func, elem int, w int, c VxFixed) bool
+    if w == 8
+        return true
+    if g.vals[c.v] == g.vals[elem] and g.vals[elem] != Ty.Int
+        return true
+    if not c.k
+        return false
+    if g.vals[elem].is_i32()
+        return c.imm >= -2147483648 and c.imm <= 2147483647
+    c.imm >= 0 and c.imm < 1.shl(8 * w)
+
+## The loop `lp` as limits and element tests, when it is nothing else.
+fn vx_plan(g Func, defs List[Def], lp LoopInfo) VxPlan?
+    h := lp.header
+    hb := g.blocks[h]
+    if hb.params.len() != 1 or lp.latches.len() != 1 or lp.blocks.len() > VX_BLOCKS
+        return none
+    p := hb.params[0]
+    if g.vals[p] != Ty.Int
+        return none
+    mut limits := List[VxLimit]()
+    for b in lp.blocks
+        if b != h and g.blocks[b].params.len() != 0
+            return none
+        for i in g.blocks[b].insts
+            if i.op == "bounds"
+                # `0 <= p + a < n`, or a trap. Every copy of a turn makes the test before the vector loop is
+                # reached (`VX_HEAD` is not 0), and `p` only grows, so there it is the limit `p + a < n`.
+                at := vx_at(g, defs, lp, p, i.arg(0)) else return none
+                n := vx_fixed(g, defs, lp, i.arg(1)) else return none
+                limits.push(VxLimit(at: at, b: n))
+            elif not (i.is_pure() or i.op == "ldx" or i.op == "call" and i.name == GC_POLL)
+                return none
+    mut tests := List[VxTest]()
+    mut lg := -1
+    mut cur := h
+    mut seen := 0
+    mut back := -1
+    while back < 0
+        seen += 1
+        if seen > lp.blocks.len()
+            return none
+        t := g.blocks[cur].term
+        mut next := -1
+        mut edge := 0
+        if t.kind == "jump"
+            next = t.targets[0]
+        elif t.kind == "branch"
+            iny := lp.member[t.targets[0]]
+            if iny == lp.member[t.targets[1]]
+                return none
+            edge = if iny then 0 else 1
+            next = t.targets[edge]
+            ci := inst_of(g, defs, t.cond) else return none
+            if not lp.member[defs[t.cond].block]
+                return none
+            if ci.op == "eq" or ci.op == "ne"
+                test := vx_test(g, defs, lp, p, ci, (ci.op == "eq") == iny) else return none
+                w := vx_log2(test.x.w)
+                if lg >= 0 and lg != w
+                    return none
+                lg = w
+                tests.push(test)
+            else
+                lim := vx_limit(g, defs, lp, p, ci, iny) else return none
+                limits.push(lim)
+        else
+            return none
+        if not lp.member[next]
+            return none
+        if next == h
+            if t.args[edge].len() != 1
+                return none
+            back = t.args[edge][0]
+        else
+            cur = next
+    if seen != lp.blocks.len() or limits.len() == 0 or tests.len() == 0 or lg < 0
+        return none
+    # The step: `p + 1`, not checked.
+    si := inst_of(g, defs, back) else return none
+    if si.op != "add" or si.site >= 0 or not lp.member[defs[back].block]
+        return none
+    one := if si.arg(0) == p then si.arg(1) else if si.arg(1) == p then si.arg(0) else -1
+    if one < 0
+        return none
+    k1 := const_of(g, defs, one) else return none
+    if k1 != 1
+        return none
+    # The copies of a turn read the loop's values under new names. When a block outside the loop reads one of
+    # them (not as an argument of an edge that leaves the loop), a copy can't leave by the loop's own exits.
+    mut direct := true
+    for b in 0..g.blocks.len()
+        if lp.member[b]
+            continue
+        for i in g.blocks[b].insts
+            for k in 0..i.argc()
+                if vx_inside(defs, lp, i.arg(k))
+                    direct = false
+        for u in g.blocks[b].term.uses()
+            if vx_inside(defs, lp, u)
+                direct = false
+    VxPlan(p: p, lg: lg, direct: direct, limits: limits, tests: tests)
+
+## Make every value of the loop that a block outside reads directly reach it as a block parameter of the exit it
+## is read behind, so that a copy of a turn can leave by the same exits with its own values (it would
+## otherwise go through the loop's header, which tests the stopping element a second time: 5 instructions on a
+## search that stops at once). False, and nothing changed, when a reader is not behind exactly one exit or an
+## exit has a way in that is not from behind it.
+fn vx_close(mut g Func, defs List[Def], lp LoopInfo) bool
+    n := g.blocks.len()
+    dom := dominators(g)
+    mut exits := List[int]()
+    for b in lp.blocks
+        for t in g.blocks[b].term.targets
+            if not lp.member[t] and not exits.contains(t)
+                exits.push(t)
+    mut owner := [-1 for _ in 0..n]
+    for x in 0..n
+        if lp.member[x]
+            continue
+        for k in 0..exits.len()
+            if dom.has(x, exits[k])
+                owner[x] = if owner[x] == -1 then k else -2
+    mut reads := [List[int]() for _ in exits]
+    for x in 0..n
+        if lp.member[x]
+            continue
+        mut used := List[int]()
+        for i in g.blocks[x].insts
+            used.extend(i.operands())
+        used.extend(g.blocks[x].term.uses())
+        for u in used
+            if vx_inside(defs, lp, u)
+                if owner[x] < 0
+                    return false
+                if not reads[owner[x]].contains(u)
+                    reads[owner[x]].push(u)
+    for b in 0..n
+        if lp.member[b]
+            continue
+        for t in g.blocks[b].term.targets
+            for k in 0..exits.len()
+                if t == exits[k] and reads[k].len() > 0 and owner[b] != k
+                    return false
+    for k in 0..exits.len()
+        us := reads[k]
+        if us.len() == 0
+            continue
+        mut rn := [x for x in 0..g.vals.len()]
+        mut fresh := List[int]()
+        for u in us
+            d := vx_val(mut g, g.vals[u])
+            fresh.push(d)
+            rn[u] = d
+        for x in 0..n
+            if lp.member[x] or owner[x] != k
+                continue
+            mut blk := g.blocks[x]
+            for q in 0..blk.insts.len()
+                blk.insts[q] = blk.insts[q].with_args(vx_renamed(rn, blk.insts[q].operands()))
+            if blk.term.cond >= 0
+                blk.term.cond = rn[blk.term.cond]
+            if blk.term.value >= 0
+                blk.term.value = rn[blk.term.value]
+            for e in 0..blk.term.args.len()
+                blk.term.args[e] = vx_renamed(rn, blk.term.args[e])
+            g.blocks[x] = blk
+        g.blocks[exits[k]].params.extend(fresh)
+        for b in 0..n
+            for e in 0..g.blocks[b].term.targets.len()
+                if g.blocks[b].term.targets[e] == exits[k]
+                    g.blocks[b].term.args[e].extend(if lp.member[b] then us else fresh)
+    true
+
+fn vx_inside(defs List[Def], lp LoopInfo, v int) bool
+    v >= 0 and defs[v].block >= 0 and lp.member[defs[v].block]
+
+fn vx_log2(w int) int
+    if w == 1 then 0 else if w == 2 then 1 else if w == 4 then 2 else 3
+
+## The comparison `ci`, which keeps the loop going when it is `stay`, as `x < y` with `x` a counter expression.
+fn vx_limit(g Func, defs List[Def], lp LoopInfo, p int, ci Inst, stay bool) VxLimit?
+    mut x := -1
+    mut y := -1
+    if stay and ci.op == "lt" or not stay and ci.op == "ge"
+        x = ci.arg(0)
+        y = ci.arg(1)
+    elif stay and ci.op == "gt" or not stay and ci.op == "le"
+        x = ci.arg(1)
+        y = ci.arg(0)
+    else
+        return none
+    at := vx_at(g, defs, lp, p, x)?
+    b := vx_fixed(g, defs, lp, y)?
+    VxLimit(at: at, b: b)
+
+## The `eq` or `ne` `ci` as an element test; `same`: the loop goes on while the two are equal.
+fn vx_test(g Func, defs List[Def], lp LoopInfo, p int, ci Inst, same bool) VxTest?
+    u := ci.arg(0)
+    w := ci.arg(1)
+    lu := vx_load(g, defs, lp, p, u)
+    lw := vx_load(g, defs, lp, p, w)
+    if x := lu
+        if y := lw
+            # Two loads: the same bits are the same value only for elements of one type.
+            iu := inst_of(g, defs, u)?
+            iw := inst_of(g, defs, w)?
+            if iu.imm != iw.imm or g.vals[u] != g.vals[w]
+                return none
+            return VxTest(kind: if same then VRUN_EQ else VRUN_NE, x: x, y: y, c: vx_none())
+        c := vx_fixed(g, defs, lp, w)?
+        iu := inst_of(g, defs, u)?
+        if not vx_fits(g, u, iu.imm, c)
+            return none
+        return VxTest(kind: if same then VRUN_IS else VRUN_NOT, x: x, y: x, c: c)
+    y := lw?
+    c := vx_fixed(g, defs, lp, u)?
+    iw := inst_of(g, defs, w)?
+    if not vx_fits(g, w, iw.imm, c)
+        return none
+    VxTest(kind: if same then VRUN_IS else VRUN_NOT, x: y, y: y, c: c)
+
+fn vx_val(mut g Func, t Ty) int
+    g.vals.push(t)
+    g.names.push("")
+    g.vals.len() - 1
+
+fn vx_const(mut g Func, n int, mut out List[Inst]) int
+    d := vx_val(mut g, Ty.Int)
+    mut k := inst(d, "const", [])
+    k.imm = n
+    out.push(k)
+    d
+
+fn vx_op(mut g Func, op str, a int, b int, t Ty, mut out List[Inst]) int
+    d := vx_val(mut g, t)
+    out.push(inst(d, op, [a, b]))
+    d
+
+## The fixed value `x` for a block the loop's own constants do not reach.
+fn vx_use(mut g Func, x VxFixed, mut out List[Inst]) int
+    if not x.k
+        return x.v
+    d := vx_val(mut g, g.vals[x.v])
+    mut k := inst(d, "const", [])
+    k.imm = x.imm
+    out.push(k)
+    d
+
+## `b - a`, held at the nearest `int` when it overflows.
+fn vx_satsub(mut g Func, b int, a int, mut out List[Inst]) int
+    zero := vx_const(mut g, 0, mut out)
+    most := vx_const(mut g, 9223372036854775807, mut out)
+    least := vx_const(mut g, 0 - 9223372036854775807 - 1, mut out)
+    d := vx_op(mut g, "sub", b, a, Ty.Int, mut out)
+    x1 := vx_op(mut g, "bxor", b, a, Ty.Int, mut out)
+    x2 := vx_op(mut g, "bxor", b, d, Ty.Int, mut out)
+    x3 := vx_op(mut g, "band", x1, x2, Ty.Int, mut out)
+    over := vx_op(mut g, "lt", x3, zero, Ty.Bool, mut out)
+    up := vx_op(mut g, "ge", b, zero, Ty.Bool, mut out)
+    sat := vx_val(mut g, Ty.Int)
+    out.push(inst(sat, "select", [up, most, least]))
+    r := vx_val(mut g, Ty.Int)
+    out.push(inst(r, "select", [over, sat, d]))
+    r
+
+## The address the `vrun` of `ld` indexes with `p`: `base + (a + off) * bytes`.
+fn vx_addr(mut g Func, ld VxLoad, lg int, mut out List[Inst]) int
+    mut addr := ld.base
+    if ld.at.a.v >= 0
+        mut a := vx_use(mut g, ld.at.a, mut out)
+        if lg > 0
+            sh := vx_const(mut g, lg, mut out)
+            a = vx_op(mut g, "shl", a, sh, Ty.Int, mut out)
+        addr = vx_op(mut g, "add", addr, a, Ty.Int, mut out)
+    if ld.off != 0
+        k := vx_const(mut g, ld.off * 1.shl(lg), mut out)
+        addr = vx_op(mut g, "add", addr, k, Ty.Int, mut out)
+    addr
+
+fn vx_renamed(rn List[int], xs List[int]) List[int]
+    [rn[x] for x in xs]
+
+## Put the copies and the vector loop in front of the loop's header.
+fn vx_build(mut g Func, lp LoopInfo, plan VxPlan, polls bool)
+    h := lp.header
+    m := lp.blocks.len()
+    nv0 := g.vals.len()
+    nb0 := g.blocks.len()
+    width := VX_BYTES / 1.shl(plan.lg)
+    mut pos := [-1 for _ in 0..nb0]
+    for q in 0..m
+        pos[lp.blocks[q]] = q
+    vp := nb0 + VX_HEAD * m
+    va := vp + 1
+    vh := vp + 2
+    vb := vp + 3
+    vx := vp + 4
+    # The copies of a turn: block `b` of copy `j` is `nb0 + j * m + pos[b]`; a jump back goes on to the next
+    # copy, the last one's to the vector loop. An edge out of the loop keeps its target.
+    mut added := List[Block]()
+    for j in 0..VX_HEAD
+        mut rn := [x for x in 0..nv0]
+        for b in lp.blocks
+            for pv in g.blocks[b].params
+                rn[pv] = vx_val(mut g, g.vals[pv])
+            for i in g.blocks[b].insts
+                if i.dst >= 0
+                    rn[i.dst] = vx_val(mut g, g.vals[i.dst])
+        base := nb0 + j * m
+        onward := if j + 1 < VX_HEAD then base + m + pos[h] else vp
+        for b in lp.blocks
+            blk := g.blocks[b]
+            mut insts := List[Inst]()
+            for i in blk.insts
+                if i.op == "call"
+                    # A stop point: straight-line code needs none.
+                    continue
+                mut c := i
+                if i.dst >= 0
+                    c.dst = rn[i.dst]
+                insts.push(c.with_args(vx_renamed(rn, i.operands())))
+            mut targets := List[int]()
+            mut args := List[List[int]]()
+            for k in 0..blk.term.targets.len()
+                t := blk.term.targets[k]
+                if lp.member[t] or plan.direct
+                    targets.push(if t == h then onward else if lp.member[t] then base + pos[t] else t)
+                    args.push(vx_renamed(rn, blk.term.args[k]))
+                else
+                    # The loop as written takes this turn again and leaves.
+                    targets.push(h)
+                    args.push([rn[plan.p]])
+            added.push(Block(params: vx_renamed(rn, blk.params), insts: insts, term: Term(
+                kind: blk.term.kind,
+                cond: if blk.term.cond >= 0 then rn[blk.term.cond] else -1,
+                targets: targets,
+                args: args,
+                value: -1,
+            )))
+    # Before the vector loop: the smallest limit on `p` and the last `p` a pass may start at; then the addresses.
+    s := vx_val(mut g, Ty.Int)
+    mut pre := List[Inst]()
+    mut least := -1
+    for lim in plan.limits
+        mut t := vx_use(mut g, lim.b, mut pre)
+        if lim.at.a.v >= 0
+            a := vx_use(mut g, lim.at.a, mut pre)
+            t = vx_satsub(mut g, t, a, mut pre)
+        if least < 0
+            least = t
+        else
+            c := vx_op(mut g, "lt", t, least, Ty.Bool, mut pre)
+            nl := vx_val(mut g, Ty.Int)
+            pre.push(inst(nl, "select", [c, t, least]))
+            least = nl
+    wm1 := vx_const(mut g, width - 1, mut pre)
+    bw := vx_op(mut g, "sub", least, wm1, Ty.Int, mut pre)
+    ok := vx_op(mut g, "lt", bw, least, Ty.Bool, mut pre)
+    # No pass can start (a short list, a stop near its end): straight to the loop as written, before anything
+    # else is worked out.
+    first := vx_op(mut g, "lt", s, bw, Ty.Bool, mut pre)
+    go := vx_val(mut g, Ty.Bool)
+    pre.push(inst(go, "select", [ok, first, ok]))
+    added.push(Block(params: [s], insts: pre, term: Term(
+        kind: "branch",
+        cond: go,
+        targets: [va, h],
+        args: [[], [s]],
+        value: -1,
+    )))
+    mut ai := List[Inst]()
+    mut xs := List[int]()
+    mut ys := List[int]()
+    for t in plan.tests
+        xs.push(vx_addr(mut g, t.x, plan.lg, mut ai))
+        if t.kind == VRUN_EQ or t.kind == VRUN_NE
+            ys.push(vx_addr(mut g, t.y, plan.lg, mut ai))
+        else
+            ys.push(vx_use(mut g, t.c, mut ai))
+    wc := vx_const(mut g, width, mut ai)
+    added.push(Block(params: [], insts: ai, term: jump_to(vh, [s])))
+    # The vector loop's header: a pass starts while `p + W - 1` is below every limit.
+    l := vx_val(mut g, Ty.Int)
+    mut hi := List[Inst]()
+    more := vx_op(mut g, "lt", l, bw, Ty.Bool, mut hi)
+    added.push(Block(params: [l], insts: hi, term: Term(
+        kind: "branch",
+        cond: more,
+        targets: [vb, vx],
+        args: [[], [l]],
+        value: -1,
+    )))
+    # A pass: how many elements pass every test, and on while all `W` do.
+    mut bi := List[Inst]()
+    mut cnt := -1
+    for k in 0..plan.tests.len()
+        d := vx_val(mut g, Ty.Int)
+        mut run := inst(d, "prim", [xs[k], ys[k], l])
+        run.name = "vrun"
+        run.imm = plan.tests[k].kind * 16 + plan.lg
+        bi.push(run)
+        if cnt < 0
+            cnt = d
+        else
+            c := vx_op(mut g, "lt", d, cnt, Ty.Bool, mut bi)
+            nc := vx_val(mut g, Ty.Int)
+            bi.push(inst(nc, "select", [c, d, cnt]))
+            cnt = nc
+    # The next pass starts at `p + W`, not at `p` plus the count: the count comes out of the compare, and
+    # through it each pass's loads would wait for the pass before (16 cycles a pass, measured).
+    l2 := vx_op(mut g, "add", l, cnt, Ty.Int, mut bi)
+    l3 := vx_op(mut g, "add", l, wc, Ty.Int, mut bi)
+    full := vx_op(mut g, "eq", cnt, wc, Ty.Bool, mut bi)
+    if polls
+        mut park := inst(-1, "call", [])
+        park.name = GC_POLL
+        bi.push(park)
+    added.push(Block(params: [], insts: bi, term: Term(
+        kind: "branch",
+        cond: full,
+        targets: [vh, vx],
+        args: [[l3], [l2]],
+        value: -1,
+    )))
+    # Out of the vector loop, into the loop as written.
+    x := vx_val(mut g, Ty.Int)
+    mut vend := inst(-1, "prim", [])
+    vend.name = "vrun_end"
+    added.push(Block(params: [x], insts: [vend], term: jump_to(h, [x])))
+    # Every way into the loop (it may have several, and no block of its own in front) now leads to the copies.
+    entry := if VX_HEAD > 0 then nb0 + pos[h] else vp
+    for b in 0..nb0
+        if lp.member[b]
+            continue
+        for k in 0..g.blocks[b].term.targets.len()
+            if g.blocks[b].term.targets[k] == h
+                g.blocks[b].term.targets[k] = entry
+    g.blocks.extend(added)

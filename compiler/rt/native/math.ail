@@ -1114,8 +1114,95 @@ fn fm_ln_part(x float, part int) float
         return hi
     e + (2.0 * sl + 2.0 * sh * t + dk * LN2LO)
 
-## pow(x, y) (type.num.16): x^y = exp(y ln x), with ln x in double-double,
-## so the product y ln x keeps about 2^-60 relative accuracy.
+## x^y for finite x > 0, x != 1 and finite y != 0 (fdlibm e_pow.c): log2(x) as
+## `t1 + t2` with `t1` of 21 bits, the product with `y` split the same way, then
+## 2 to that power. Within 0.7 units in the last place.
+fn fm_pow_core(x float, y float) float
+    mut t1 := 0.0
+    mut t2 := 0.0
+    if y.abs() > 2147483648.0
+        # Too large for any x but one near 1, where a short series is enough.
+        if x < 0.999999046325684
+            return if y < 0.0 then fm_inf() else 0.0
+        if x > 1.00000095367431640625
+            return if y > 0.0 then fm_inf() else 0.0
+        t := x - 1.0
+        w := (t * t) * (0.5 - t * (0.333333333333333333333 - t * 0.25))
+        u := 1.44269502162933349609 * t
+        # The product `u` is not always exact (e_pow.c takes it to be).
+        v := t * 1.92596299112661746887e-08 - w * INVLN2 + fm_two_prod_err(
+            1.44269502162933349609,
+            t,
+            u,
+        )
+        t1 = fm_head(u + v)
+        t2 = v - (t1 - u)
+    else
+        mut n := 0
+        mut v := x
+        if float_bits(v).shr(52) == 0
+            v = v * 9007199254740992.0
+            n = -53
+        n += fm_exponent(v)
+        v = fm_ldexp(v, -fm_exponent(v))
+        # v is near 1, near 1.5 or, halved, near 1.
+        mut bp := 1.0
+        mut dph := 0.0
+        mut dpl := 0.0
+        if v >= 1.7320508075688772
+            v = v * 0.5
+            n += 1
+        elif v > 1.224744871391589
+            bp = 1.5
+            dph = 5.84962487220764160156e-01
+            dpl = 1.35003920212974897128e-08
+        u := v - bp
+        d := 1.0 / (v + bp)
+        ss := u * d
+        sh := fm_head(ss)
+        dh := fm_head(v + bp)
+        dl := v - (dh - bp)
+        sl := d * ((u - sh * dh) - sh * dl)
+        z := ss * ss
+        mut r := z
+            * z
+            * (5.99999999999994648725e-01 + z * (4.28571428578550184252e-01 + z * (3.33333329818377432918e-01 + z * (2.72728123808534006489e-01 + z * (2.30660745775561754067e-01 + z * 2.06975017800338417784e-01)))))
+        r += sl * (sh + ss)
+        sq := sh * sh
+        th := fm_head(3.0 + sq + r)
+        tl := r - ((th - 3.0) - sq)
+        a := sh * th
+        b := sl * th + tl * ss
+        ph := fm_head(a + b)
+        pl := b - (ph - a)
+        zh := 9.61796700954437255859e-01 * ph
+        zl := -7.02846165095275826516e-09 * ph + pl * 9.61796693925975554329e-01 + dpl
+        e := n.to_float()
+        t1 = fm_head(((zh + zl) + dph) + e)
+        t2 = zl - (((t1 - e) - dph) - zh)
+    yh := fm_head(y)
+    pl := (y - yh) * t1 + y * t2
+    mut ph := yh * t1
+    z := pl + ph
+    if z > 1024.0 or (z == 1024.0 and pl + 8.0085662595372944372e-17 > z - ph)
+        return fm_inf()
+    if z < -1075.0 or (z == -1075.0 and pl <= z - ph)
+        return 0.0
+    k := if z.abs() > 0.5 then z.round() else 0.0
+    ph = ph - k
+    t := fm_head(pl + ph)
+    u := t * 6.93147182464599609375e-01
+    v := (pl - (t - ph)) * 6.93147180559945286227e-01 + t * -1.90465429995776804525e-09
+    s := u + v
+    w := v - (s - u)
+    q := s * s
+    c := s -
+        q
+            * (1.66666666666666019037e-01 + q * (-2.77777777770155933842e-03 + q * (6.61375632143793436117e-05 + q * (-1.65339022054652515390e-06 + q * 4.13813679705723846039e-08))))
+    r := (s * c) / (c - 2.0) - (w + s * w)
+    fm_ldexp(1.0 - (r - s), k.to_int())
+
+## pow(x, y) (type.num.16): the special cases of C99 Annex F, then `fm_pow_core`.
 fn float_pow(x float, y float) float
     if y == 0.0 or x == 1.0
         return 1.0
@@ -1140,15 +1227,7 @@ fn float_pow(x float, y float) float
         return fm_copysign(0.0, if neg then -1.0 else 1.0)
     if x < 0.0 and not fm_is_int(y)
         return fm_nan()
-    lh := fm_ln_part(ax, 0)
-    ll := fm_ln_part(ax, 1)
-    th := y * lh
-    if th > 709.8
-        return if neg then -fm_inf() else fm_inf()
-    if th < -745.2
-        return if neg then -0.0 else 0.0
-    tl := if lh == 0.0 then 0.0 else fm_two_prod_err(y, lh, th) + y * ll
-    r := fm_exp_dd(th, tl)
+    r := if ax == 1.0 then 1.0 else fm_pow_core(ax, y)
     if neg
         return -r
     r
@@ -1165,31 +1244,27 @@ fn int_mul_fits(a int, b int) bool
 
 ## A trap of `b.pow(e)`: `what` after the head, then the excerpt.
 fn int_pow_trap(what str, head str, tail str)
-    flush()
-    out_str(head)
+    trap_begin(head)
     out_str(what)
-    trap_tail(tail)
-    trace_frames(tail)
-    flush_to(2)
-    sys_exit(1)
+    trap_end(tail)
 
 ## `base.pow(exp)` (type.num.12): `base` multiplied `exp` times, by squaring. It traps
 ## (expr.arith.1) when `exp` is negative or the result does not fit an `int`.
 fn int_pow(base int, exp int, head str, tail str) int
     if exp < 0
-        int_pow_trap("`pow` needs an exponent of 0 or more\n", head, tail)
+        int_pow_trap("`pow` needs an exponent of 0 or more", head, tail)
     mut r := 1
     mut b := base
     mut e := exp
     while e > 0
         if e.bit_and(1) == 1
             if not int_mul_fits(r, b)
-                int_pow_trap("`pow` overflows `int`\n", head, tail)
+                int_pow_trap("`pow` overflows `int`", head, tail)
             r = r * b
         e = e.shr(1)
         if e > 0
             if not int_mul_fits(b, b)
-                int_pow_trap("`pow` overflows `int`\n", head, tail)
+                int_pow_trap("`pow` overflows `int`", head, tail)
             b = b * b
     r
 
@@ -1206,7 +1281,7 @@ fn int_gcd(a int, b int, head str, tail str) int
         x = y
         y = t
     if x == -9223372036854775807 - 1
-        int_pow_trap("`gcd` overflows `int`\n", head, tail)
+        int_pow_trap("`gcd` overflows `int`", head, tail)
     0 - x
 
 ## `a.lcm(b)` (type.num.17): the least common multiple, never negative; 0 when either is 0.
@@ -1218,20 +1293,20 @@ fn int_lcm(a int, b int, head str, tail str) int
     x := int_abs_or_trap(a / g, head, tail)
     y := int_abs_or_trap(b, head, tail)
     if not int_mul_fits(x, y)
-        int_pow_trap("`lcm` overflows `int`\n", head, tail)
+        int_pow_trap("`lcm` overflows `int`", head, tail)
     x * y
 
 fn int_abs_or_trap(a int, head str, tail str) int
     if a >= 0
         return a
     if a == -9223372036854775807 - 1
-        int_pow_trap("`lcm` overflows `int`\n", head, tail)
+        int_pow_trap("`lcm` overflows `int`", head, tail)
     0 - a
 
 ## `n.isqrt()` (type.num.17): the largest `r` with `r * r <= n`. Traps (expr.arith.1) for a negative `n`.
 fn int_isqrt(n int, head str, tail str) int
     if n < 0
-        int_pow_trap("`isqrt` needs a value of 0 or more\n", head, tail)
+        int_pow_trap("`isqrt` needs a value of 0 or more", head, tail)
     mut r := n.to_float().sqrt().to_int()
     if r > 3037000499
         r = 3037000499
@@ -1248,7 +1323,7 @@ fn int_is_pow2(n int) bool
 ## `n.log2()` (type.num.17): the floor of the base-2 logarithm. Traps (expr.arith.1) when `n` is 0 or less.
 fn int_log2(n int, head str, tail str) int
     if n <= 0
-        int_pow_trap("`log2` needs a value above 0\n", head, tail)
+        int_pow_trap("`log2` needs a value above 0", head, tail)
     mut v := n
     mut r := 0
     if v.shr(32) > 0

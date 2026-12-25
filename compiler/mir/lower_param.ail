@@ -28,6 +28,10 @@ struct Facts
     ## loops were open when each block began (lower_defer.ail).
     defers List[List[ast.Stmt]]
     defer_loops List[int]
+    ## The block being ended has a call that can fail as its last value (lower_defer.ail).
+    passes_error bool
+    ## The user function called last, which says whether the call just lowered can fail (lower_genrecv.ail).
+    called str
     ## The locals declared by a plain `x := e` (`mut` or not), which hold
     ## their own object, and the stable bindings that share no parameter's
     ## object (lower_move.ail).
@@ -38,6 +42,11 @@ struct Facts
     rest_ok str
     ## The binding whose value the next statement overwrites, as `FUNCTION|LINE:COL`, else "" (lower_steal.ail).
     steal str
+    ## The `mut` bindings that take their place's own object, which a later statement stores back, as
+    ## `FUNCTION|LINE:COL` (lower_back.ail).
+    backs Set[str]
+    ## Whether the statement being lowered is such a store-back, also as `FUNCTION|=LINE:COL` in `backs`.
+    back_now bool
     ## The `mut` parameters (`FUNCTION|KEY`, the receiver included) of the
     ## functions whose parameters hold no `ref`, pointer or closure, so that
     ## nothing a call reaches can change a parameter's object but a `mut`
@@ -54,6 +63,8 @@ struct Facts
 struct ElemRef
     list int
     index int
+    ## The element's object when assigning the variable copies into it, else -1.
+    obj int
     pos ast.Pos
 
 fn new_facts() Facts
@@ -65,10 +76,14 @@ fn new_facts() Facts
         elem_ref: {},
         defers: [],
         defer_loops: [],
+        passes_error: false,
+        called: "",
         locals: Set[str](),
         fixed: Set[str](),
         rest_ok: "",
         steal: "",
+        backs: Set[str](),
+        back_now: false,
         mut_roots: Set[str](),
         open_params: Set[str](),
         spec: [],
@@ -81,12 +96,16 @@ fn Lower.note_mut_param(mut self, p ast.Param, key str, v int)
 
 ## The value to bind to `key` after `key = v` of type `ty`.
 fn Lower.assign_param(mut self, key str, ty Ty, v int, pos ast.Pos) int
+    mut p := -1
     if r := facts.elem_ref.get("{fname}|{key}")
-        mut set := inst(-1, "set", [r.list, r.index, slot_val(v, ty)])
-        set.site = bounds_site(r.pos)
-        emit_void(set)
-        return v
-    p := facts.mut_ptr.get("{fname}|{key}") else return v
+        if r.obj < 0
+            mut set := inst(-1, "set", [r.list, r.index, slot_val(v, ty)])
+            set.site = bounds_site(r.pos)
+            emit_void(set)
+            return v
+        p = r.obj
+    else
+        p = facts.mut_ptr.get("{fname}|{key}") else return v
     if p == v
         return v
     if xs := tuple_elems(ty)

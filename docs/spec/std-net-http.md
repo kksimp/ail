@@ -110,6 +110,10 @@ calls `hook` once for each answer, after the handler and before it is sent;
 for a file the response it sees has an empty body, and for a `404` or
 `405` the `Req` has no `params`. A later call replaces the hook. Routes
 added after `run` starts are not seen by it (the router is a value).
+A handler's trap does not end the server, in `r.run` or in `http.run`: the
+request is answered `500` (body `internal server error`), the trap is written
+to standard error, another worker takes the trapped one's place, and once the
+server has closed `run` fails with the first trap.
 *(ADR 1217)*
 
 **http.route.5** — The response helpers: `text(status, body)` with
@@ -322,7 +326,7 @@ Details moved out of the numbered rules above, so `ail explain` stays short.
 
 #### More on http.client.3
 
-`struct Part { name str, filename str, content_type str, data bytes }`; `field(name, value)` is a text field and `file_part(name, filename, content_type, data)` a file. Each part is `--BOUNDARY`, a `Content-Disposition: form-data; name="..."` header (with `; filename="..."` when `filename` is not ""), a `Content-Type` header when `content_type` is not "", an empty line, the data and CRLF; the body ends with `--BOUNDARY--`. In a name or file name `"`, CR and LF are written `%22`, `%0D` and `%0A`. With no `boundary` a random one is used that occurs in no part's data. `post_multipart(link, parts) net.Response ! net.NetError` sends that body with `POST`.
+`struct Part { name str, filename str, content_type str, data bytes }`; `field(name, value)` is a text field and `file_part(name, filename, content_type, data)` a file. Each part is `--BOUNDARY`, a `Content-Disposition: form-data; name="..."` header (with `; filename="..."` when `filename` is not ""), a `Content-Type` header when `content_type` is not "", an empty line, the data and CRLF; the body ends with `--BOUNDARY--`. In a name or file name `"`, CR and LF are written `%22`, `%0D` and `%0A`. With no `boundary` a random one from the system's source (`std.crypto.2`, not `std.random`) is used that occurs in no part's data. `post_multipart(link, parts) net.Response ! net.NetError` sends that body with `POST`.
 
 #### More on http.client.4
 
@@ -384,8 +388,8 @@ and modification time of the file sent), `last-modified` (`Wed, 21 Oct 2015
 07:28:00 GMT`, whole seconds) and `accept-ranges: bytes`. A request with
 `if-none-match` is answered `304` with those headers and no body when it
 lists the tag (weak comparison) or `*`; without `if-none-match`, a valid
-`if-modified-since` at or after the modification time gives `304`; an
-unreadable date is ignored. *(ADR 1287)*
+`if-modified-since` at or after the modification time gives `304`; it is read in
+the three forms of RFC 9110 section 5.6.7, and an unreadable date is ignored. *(ADR 1287)*
 **http.file.4** — With `Options.precompressed` (the default), a file `NAME`
 with a neighbour `NAME.br` or `NAME.gz` is answered with the neighbour's bytes
 and `content-encoding` `br` or `gzip` when `accept-encoding` names that
@@ -446,7 +450,7 @@ A file with a neighbour also gets `vary: accept-encoding`.
 
 #### More on http.file.5
 
-A start at or past the size, or `-0`, is `416` with `content-range: bytes */SIZE`. A range of another unit, one that is malformed, one with `B` before `A`, and a list of ranges are ignored: the answer is `200` with the whole body. `if-range` makes the range count only when it equals `last-modified`; an entity tag never does, as the tag is weak.
+A start at or past the size, or `-0`, is `416` with `content-range: bytes */SIZE`. A range of another unit, one that is malformed, one with `B` before `A`, and a list of ranges are ignored: the answer is `200` with the whole body. `if-range` makes the range count only when it equals `last-modified`; an entity tag never does, as the tag is weak. A number of any length counts, and `HEAD` has no ranges (RFC 9110 section 14.2).
 
 ### `http.mw` reference
 

@@ -296,3 +296,46 @@ poll request of the readiness set is pending on the socket.
 was wrong in 2 of 3 runs, and the fixed one in 0 of 951 (30 minutes). The cost is at most 20 wakes a second for a
 thread blocked on a write. Rejected: **`select` in place of `WSAPoll`**, not shown to behave differently;
 **slicing every wait**, since no read wait has been seen to miss.
+
+## Amendment 2026-12-23: a last-resort park when parking is off
+
+With parking off (Windows without `AIL_PARK=1`, or `AIL_PARK=0`) a nested `TaskGroup` tree hung for good once 64
+tasks waited for their children: every pool thread was kept by a waiting parent, and no thread could start a child.
+
+Tasks now run from the worker's base whether or not parking is on, and with parking off a task parks only when a task
+is queued and the pool can start no thread for it, or while its worker already holds parked tasks. A thread kept in a
+wait looks every 10 ms whether that has come about.
+
+Rejected: **running the awaited child on the waiting task's stack**, since a trap in the child would unwind the parent;
+**more than 64 threads**, which moves the limit and doesn't remove it; **turning parking on by default on Windows as
+the only fix**, which leaves `AIL_PARK=0` hanging and is a separate choice about speed.
+
+Decided by: AI (delegated, ADR 0076).
+
+## Amendment 2026-12-23: a mutex holder that waits parks
+
+Point 6 kept a mutex holder on its thread. A holder that waited for a task parked on that same worker hung for good,
+reported as a false deadlock (`tests/cases/conc_mutex.ail` under the free schedule, since parking came in).
+
+A holder that waits now parks when its worker has parked tasks, or a queued task has no thread. Its held list goes
+with it, and a mutex's owner is the task, not the thread. A holder that sleeps still keeps its worker.
+
+Rejected: **starting more threads**, since a parked task resumes only on its own worker; **never parking a task on a
+worker while a holder runs there**, which can't be known when the other task parks first.
+
+Decided by: AI (delegated, ADR 0076).
+
+## Amendment 2026-12-24: an idle worker's look at its words backs off (kksimp/ail#3208)
+
+Decided by: AI (delegated, ADR 0076).
+
+An idle worker with tasks parked on words woke every millisecond for as long as they waited, so a program doing
+nothing never slept (2,375 futex calls in 3 seconds with four tasks on one empty channel). Since a wake reaches the
+worker through its ring at once, the look is only for a change no wake reported: the sleep now doubles from 1 ms to
+100 ms (`PARK_POLL_MAX_MS`), starts again at 1 ms when a task parks or leaves the word list, and never passes the
+time of the earliest timed wait (`PW_WDUE`). An efficiency or held worker sleeps on a word a wake does not change, so
+it keeps the 1 ms look. `park_words_wake` also advances the queue's word before `futex_wake`, so a worker that has
+checked its ring and not yet slept does not sleep through the wake.
+
+Rejected: **no timed look at all**, since a change that reports no wake would then hang the task for good rather than
+delay it; **a longer cap**, for little gain: at 100 ms a worker wakes ten times a second.

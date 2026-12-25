@@ -1,0 +1,132 @@
+# Lists of structs with sized-number and `f32` fields (native.flat.1) under
+# every use that knows a list's layout: a constant, a table's values, a
+# `Mutex`, a channel, a nested struct, growth while elements are held, and the
+# uses that keep the type's lists as objects (sorting, slices, equality, text).
+# The golden is what lists of objects give (AIL_OPT_OFF=flat).
+
+struct Px
+    r u8
+    g u8
+    b u8
+    a u8
+
+struct Vt
+    x f32
+    y f32
+    id u32
+
+struct Mesh
+    verts List[Vt]
+    tint Px
+    name str
+
+# Kept as objects: these two are sorted, sliced, compared and printed.
+struct Tone
+    hz f32
+    vel u8
+
+struct Key
+    code u16
+    down bool
+
+PALETTE := [Px(r: 255, g: 0, b: 0, a: 255), Px(r: 0, g: 255, b: 0, a: 128), Px(r: 0, g: 0, b: 255, a: 0)]
+
+fn px(i int) Px
+    Px(r: (i % 256).to_u8(), g: (i * 7 % 256).to_u8(), b: (255 - i % 256).to_u8(), a: 255)
+
+fn vt(i int) Vt
+    Vt(x: i.to_float().to_f32() * 0.5.to_f32(), y: 0.25.to_f32() - i.to_float().to_f32(), id: (i * 65537).to_u32())
+
+fn show(ps List[Px]) str
+    mut out := ""
+    for p in ps
+        out = "{out}{p.r},{p.g},{p.b},{p.a};"
+    out
+
+fn span(vs List[Vt]) str
+    mut t := 0.0
+    mut ids := 0
+    for v in vs
+        t += v.x.to_float() + v.y.to_float()
+        ids += v.id.to_int()
+    "{vs.len()}:{t}:{ids}"
+
+fn dim(mut ps List[Px])
+    for mut p in ps
+        p.a = p.a / 2
+
+fn main()
+    # A constant list, and a copy of it changed.
+    print(show(PALETTE))
+    mut pal := PALETTE
+    pal[1].g = 7
+    pal.push(px(300))
+    print("{show(pal)} | {show(PALETTE)}")
+
+    # Elements held while the list grows keep their values (own.val.1).
+    mut vs := List[Vt]()
+    for i in 0..3
+        vs.push(vt(i))
+    first := vs[0]
+    second := vs[1]
+    for i in 3..5000
+        vs.push(vt(i))
+    vs[1].x = 99.0.to_f32()
+    print("{first.x} {first.id} {second.x} {vs[1].x} {span(vs)}")
+    # Growing by its own elements, and by itself.
+    for i in 0..2000
+        vs.push(vs[i])
+    vs.extend(vs)
+    print("{span(vs)} {vs[13999].id} {vs[6999].id}")
+
+    # `for mut` over one list while another of the same type grows.
+    mut ps := [px(1), px(2), px(3)]
+    mut grown := List[Px]()
+    for mut p in ps
+        p.r = p.r + 1
+        grown.push(p)
+        grown.push(px(p.r.to_int()))
+    dim(mut grown)
+    print("{show(ps)} | {show(grown)}")
+
+    # Inside a struct, a table's values, a Mutex and a channel.
+    mesh := Mesh(verts: [vt(1), vt(2)], tint: px(9), name: "m")
+    mut tab := Map[str, Mesh]()
+    tab["a"] = mesh
+    mut copy := tab
+    copy["a"].verts.push(vt(40))
+    copy["a"].verts[0].id = 5
+    copy["a"].tint.a = 1
+    if m := tab.get("a")
+        print("{span(m.verts)} {m.tint.a} {m.name}")
+    print("{span(copy["a"].verts)} {copy["a"].tint.a} {span(mesh.verts)}")
+    cell := Mutex(ps)
+    with cell as mut held
+        held.push(px(77))
+        held[0].b = 0
+    print("{show(cell.get())} | {show(ps)}")
+    ch := Channel[List[Vt]](2)
+    ch.send(mesh.verts)
+    ch.send([vt(8)])
+    ch.close()
+    while true
+        select
+            got := ch.recv() => print(span(got))
+            closed => break
+    lit := ps.filter(|p| p.r != 3)
+    hit := ps.find(|p| p.g == 14) else px(0)
+    print("{show(lit)} | {hit.r}")
+
+    # Uses with no in-place form: the same values as objects.
+    mut tones := List[Tone]()
+    for i in 0..40
+        tones.push(Tone(hz: ((i * 37) % 23).to_float().to_f32() * 110.0.to_f32(), vel: ((i * 91) % 128).to_u8()))
+    by_hz := tones.sorted(by: |t| t.hz.to_float())
+    part := tones[5..9]
+    rev := tones.reversed()
+    print("{by_hz[0]} {by_hz[39]} {part} {rev[0]} {tones.len()}")
+    mut keys := [Key(code: 65535, down: true), Key(code: 0, down: false)]
+    same := keys
+    keys.remove_at(0)
+    keys.insert(0, Key(code: 300, down: true))
+    print("{keys} {same} {keys == same} {same == [Key(code: 65535, down: true), Key(code: 0, down: false)]}")

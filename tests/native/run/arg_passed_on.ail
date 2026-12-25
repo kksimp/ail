@@ -1,0 +1,82 @@
+# A method call whose argument calls a method on `self` reads its other arguments where they are
+# (own.val.1): what a drawing function only passes on is not copied again on every call. The runs
+# are under an allocation budget (run.limit.7) below one copy of `stock`.
+struct Mesh
+    points List[float]
+
+struct Stock
+    meshes List[Mesh]
+    names List[str]
+
+struct Sight
+    drawn int
+
+struct Home
+    id int
+    seen List[int]
+
+fn Home.draw(self, mut s Sight, stock Stock, lit bool)
+    s.drawn += stock.meshes.len() + (if lit then 1 else 0)
+
+fn Home.note(mut self, xs List[int], n int)
+    self.seen = xs
+    self.seen.push(n)
+
+struct Town
+    homes List[Home]
+    stocks List[Stock]
+    hour int
+
+fn Town.lit(self) bool
+    self.hour > 18
+
+fn Town.tick(mut self) bool
+    self.hour += 1
+    self.stocks[1].meshes = []
+    true
+
+fn Town.draw(self, mut s Sight, stock Stock)
+    for i in 0..self.homes.len()
+        self.homes[i].draw(mut s, stock, self.lit())
+
+## An element, by an index that is worked out once.
+fn Town.draw_own(self, mut s Sight, mut asked List[int])
+    for i in 0..self.homes.len()
+        self.homes[i].draw(mut s, self.stocks[at(mut asked, 1)], self.lit())
+
+## The later argument empties the element: the call still gets it as it was.
+fn Town.draw_changed(mut self, mut s Sight)
+    self.homes[0].draw(mut s, self.stocks[1], self.tick())
+
+fn at(mut asked List[int], k int) int
+    asked.push(k)
+    k
+
+## One copy of `stock` is over 160,000 bytes, and each loop makes 50 calls.
+fn within_budget(t Town, stock Stock) int
+    mut s := Sight(drawn: 0)
+    mut asked := List[int]()
+    task.limit_alloc(150000)
+    t.draw(mut s, stock)
+    t.draw_own(mut s, mut asked)
+    s.drawn + asked.len()
+
+fn stock_of(n int) Stock
+    Stock(meshes: [Mesh(points: [1.0 for _ in 0..200]) for _ in 0..n], names: ["a", "b"])
+
+fn main()
+    mut t := Town(
+        homes: [Home(id: i, seen: []) for i in 0..50],
+        stocks: [stock_of(3), stock_of(100)],
+        hour: 20,
+    )
+    stock := stock_of(100)
+    mut s := Sight(drawn: 0)
+    w := spawn within_budget(t, stock)
+    print(w.wait() else -1)
+    t.draw_changed(mut s)
+    print("{s.drawn} {t.stocks[1].meshes.len()} {t.hour}")
+    # The argument is part of the receiver, which the method changes.
+    t.homes[0].seen = [7]
+    t.homes[0].note(t.homes[0].seen, if t.lit() then 1 else 0)
+    print(t.homes[0].seen)

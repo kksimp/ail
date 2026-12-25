@@ -22,12 +22,25 @@ struct Bin
     data bytes
     ref_size int
     offsets List[int]
+    # what is left of the expansion budget (std.plist.1): a shared object is read once per
+    # reference, so a small file could otherwise name more values than memory holds
+    budget int
 
+## The values a binary plist may expand to beyond one for each of its bytes.
+EXPAND := 4000000
+
+# Where `uint_be` stops. No length, count or offset of real data gets near it, and a sum or a
+# small multiple of capped values still fits in an `int`.
+UINT_CAP := 18014398509481984
+
+# `n` big-endian bytes; UINT_CAP for anything from there up.
 fn uint_be(b bytes, at int, n int) int
     mut v := 0
     for i in 0..n
+        if v >= UINT_CAP
+            return UINT_CAP
         v = v * 256 + b[at + i].to_int()
-    v
+    if v > UINT_CAP then UINT_CAP else v
 
 ## A binary property list (bplist00, std.plist.1): the trailer's offset table, then the
 ## objects from the top one down. Fails on anything out of range, and on nesting past 512
@@ -52,7 +65,7 @@ pub fn parse_binary(data bytes) Json ! PlistError
         if o < 8 or o >= table
             return bad("object {i} out of range")
         offsets.push(o)
-    b := Bin(data: data, ref_size: ref_size, offsets: offsets)
+    mut b := Bin(data: data, ref_size: ref_size, offsets: offsets, budget: n + EXPAND)
     b.object(top, 0)
 
 # The length in a marker's low nibble, or (0xF) the integer object after it; and where the
@@ -82,9 +95,16 @@ fn Bin.refs(self, at int, k int) List[int] ! PlistError
         out.push(r)
     out
 
-fn Bin.object(self, idx int, depth int) Json ! PlistError
+# Spends `cost` of the expansion budget (std.plist.1).
+fn Bin.spend(mut self, cost int) ! PlistError
+    if cost > self.budget
+        return bad("too many values: shared objects expand past the limit")
+    self.budget -= cost
+
+fn Bin.object(mut self, idx int, depth int) Json ! PlistError
     if depth > 512
         return bad("nested too deep")
+    self.spend(1)?
     at := self.offsets[idx]
     d := self.data
     m := d[at].to_int()
@@ -120,29 +140,37 @@ fn Bin.object(self, idx int, depth int) Json ! PlistError
             k, s := self.length(at)?
             if s + k > d.len()
                 return bad("data out of range")
+            self.spend(k / 16)?
             return Json.Str(d[s..s + k].base64())
         5 =>
             k, s := self.length(at)?
             if s + k > d.len()
                 return bad("string out of range")
+            self.spend(k / 16)?
             return Json.Str(d[s..s + k].text())
         6 =>
             k, s := self.length(at)?
             if s + 2 * k > d.len()
                 return bad("string out of range")
+            self.spend(k / 8)?
             return Json.Str(utf16be(d, s, k))
         8 =>
             if at + 2 + low > d.len()
                 return bad("UID out of range")
-            return Json.Num(uint_be(d, at + 1, low + 1).to_float())
+            uid := uint_be(d, at + 1, low + 1)
+            if uid == UINT_CAP
+                return bad("UID out of range")
+            return Json.Num(uid.to_float())
         10 | 12 =>
             k, s := self.length(at)?
+            self.spend(k)?
             mut items := List[Json]()
             for r in self.refs(s, k)?
                 items.push(self.object(r, depth + 1)?)
             return Json.Arr(items)
         13 =>
             k, s := self.length(at)?
+            self.spend(k)?
             keys := self.refs(s, k)?
             vals := self.refs(s + k * self.ref_size, k)?
             mut members := List[JsonMember]()

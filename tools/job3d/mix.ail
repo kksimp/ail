@@ -1,0 +1,122 @@
+## A scene with the mix of a real game's frame and a lot of overlap, for the
+## cost of shading (std.gfx3d.25, .29): of 175 items, 115 are cut-outs, 60 are
+## solid (49 with a normal map, 4 with no picture) and 35 more are see-through,
+## in rows behind each other so that most pixels are covered many times. Fog,
+## a grade, one lamp, shine and rain on the ground are on.
+##
+##     AIL_NATIVE_FRESH=1 ./ail run tools/job3d/mix.ail [W H [WORDS...]]
+##
+## Words: `solid` gives no item a cut-off, `dry` turns the rain off, `plain`
+## turns fog, grade, lamp and rain off, `far` lists the items far to near.
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+use std.mem
+use std.time
+
+fn middle(values List[float]) float
+    if values.len() == 0
+        return 0.0
+    mut sorted := values
+    sorted.sort()
+    sorted[sorted.len() / 2]
+
+## A 64 by 64 picture whose alpha is a checkerboard when `holes`.
+fn picture(holes bool) image.Image ! render.RenderError
+    mut px := List[u8]()
+    for y in 0..64
+        for x in 0..64
+            px.push((100 + x * 2).to_u8())
+            px.push((100 + y * 2).to_u8())
+            px.push(((x ^ y) * 4).to_u8())
+            px.push((if not holes or (x / 8 + y / 8) % 2 == 0 then 255 else 0).to_u8())
+    made := image.image(64, 64, bytes.from_list(px)) else err
+        return render.RenderError(why: err.why)
+    made
+
+fn main() ! render.RenderError
+    args := env.args()
+    w := if args.len() > 1 then args[0].to_int() else 1920 else 1920
+    h := if args.len() > 1 then args[1].to_int() else 1080 else 1080
+    words := if args.len() > 2 then args.slice(2) else []
+    solid := words.contains("solid")
+    plain := words.contains("plain")
+    mut r := render.open()
+    leaves := r.add_texture(picture(true)?)
+    stone := r.add_texture(picture(false)?)
+    # Every item has its own mesh, as a game's have: one draw each.
+    shape := gfx3d.box(8.0, 6.0, 0.2)
+    mut items := List[gfx3d.Instance]()
+    # Twenty-five rows of seven, one row behind the other.
+    for k in 0..175
+        row := k / 7
+        col := k % 7
+        mut item := gfx3d.Instance(
+            mesh: r.add_mesh(shape),
+            at: gfx3d.v3(
+                (col - 3).to_float() * 7.0 + (row % 3).to_float(),
+                2.0,
+                0.0 - row.to_float() * 1.5,
+            ),
+            color: 0x707070 + k * 0x000101,
+            texture: stone,
+            shine: 0.4,
+        )
+        if k < 4
+            item.texture = none
+        elif k % 3 != 0
+            item.texture = leaves
+            item.cutoff = if solid then 0.0 else 0.5
+        elif k % 12 != 0
+            item.normals = stone
+        items.push(item)
+    for k in 0..35
+        items.push(gfx3d.Instance(
+            mesh: r.add_mesh(shape),
+            at: gfx3d.v3((k % 7 - 3).to_float() * 7.0, 2.0, 3.0 + (k / 7).to_float()),
+            scale: gfx3d.v3(0.5, 0.5, 1.0),
+            color: 0x80a0c0 + k,
+            alpha: 0.4,
+        ))
+    if words.contains("far")
+        items.reverse()
+    cam := gfx3d.camera(
+        gfx3d.v3(0.0, 3.0, 16.0),
+        gfx3d.v3(0.0, 2.0, 0.0),
+        60.0,
+        w.to_float() / h.to_float(),
+    )
+    mut scene := gfx3d.scene(cam, items, 0x203040)
+    if not plain
+        scene.fog = gfx3d.Fog(color: 0x9db8d0, density: 0.004)
+        scene.grade = gfx3d.Grade(exposure: 1.25)
+        scene.light.points = [gfx3d.PointLight(
+            at: gfx3d.v3(-4.0, 3.0, 6.0),
+            color: 0xffd0a0,
+            reach: 30.0,
+        )]
+        if not words.contains("dry")
+            scene.wetness = 0.86
+    mut walls := List[float]()
+    mut gpus := List[float]()
+    mut opaques := List[float]()
+    mut draws := 0
+    mut sum := 0
+    unsafe
+        # The frame goes into the program's memory, as to a window's.
+        dst := mem.alloc(w * h * 4, 0.to_u8())
+        for f in 0..60
+            t := time.mono_ns()
+            r.render_to(scene, w, h, dst)?
+            if f < 2
+                continue
+            walls.push((time.mono_ns() - t).to_float() / 1000000.0)
+            if times := r.timings()
+                gpus.push(times.gpu_ms else 0.0)
+                opaques.push(times.opaque_ms else 0.0)
+                draws = times.draws
+        # Every 61st byte of the picture.
+        for at in 0..w * h * 4 / 61
+            sum = (sum * 31 + dst.offset(at * 61).read().to_int()) % 1000000007
+        mem.free(dst)
+    print("{r.backend()} {w}x{h} {words}: frame middle {middle(walls):.2} ms, gpu {middle(gpus):.2}, solid pass {middle(opaques):.2}, {draws} draws, check {sum}")

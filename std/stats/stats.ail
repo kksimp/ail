@@ -121,15 +121,37 @@ pub fn histogram(xs List[float], buckets int) List[int]?
     lo := xs.min() else 0.0
     hi := xs.max() else 0.0
     width := (hi - lo) / buckets.to_float()
+    # An infinity, or a range wider than a `float` holds, has no equal-width ranges.
+    if width - width != 0.0
+        return none
     mut counts := [0 for _ in 0..buckets]
     for x in xs
         mut i := 0
         if width > 0.0
-            i = ((x - lo) / width).floor().to_int()
+            # The product comes first: a rounded width puts 9.0, halfway from 0.0 to 18.0, below its
+            # boundary. A range near the largest float has no room for the product.
+            span := hi - lo
+            share := if span < 1e280 then (x - lo) * buckets.to_float() / span else (x - lo) / width
+            i = share.floor().to_int()
         if i >= buckets
             i = buckets - 1
         counts[i] += 1
     counts
+
+## The distance of each value from the mean, for `correlation`. Only the proportions matter there, so
+## very large or very small distances are divided by the largest one: their squares would leave the
+## range of `float`. `none` when every value is the same.
+fn distances(xs List[float]) List[float]?
+    if xs.min()? == xs.max()?
+        return none
+    m := xs.sum() / xs.len().to_float()
+    ds := [x - m for x in xs]
+    mut top := 0.0
+    for d in ds
+        top = top.max(d.abs())
+    if top > 1e-70 and top < 1e70
+        return ds
+    [d / top for d in ds]
 
 ## Pearson's correlation coefficient, from -1 to 1. `none` when the lists
 ## differ in length, hold fewer than two values, or one of them has no spread
@@ -138,20 +160,21 @@ pub fn correlation(xs List[float], ys List[float]) float?
     n := xs.len()
     if n != ys.len() or n < 2
         return none
-    mx := xs.sum() / n.to_float()
-    my := ys.sum() / n.to_float()
+    dxs := distances(xs)?
+    dys := distances(ys)?
     mut sxy := 0.0
     mut sxx := 0.0
     mut syy := 0.0
     for i in 0..n
-        dx := xs[i] - mx
-        dy := ys[i] - my
+        dx := dxs[i]
+        dy := dys[i]
         sxy += dx * dy
         sxx += dx * dx
         syy += dy * dy
     if sxx == 0.0 or syy == 0.0
         return none
-    sxy / (sxx * syy).sqrt()
+    # Rounding can put a perfect match just past 1.
+    (sxy / (sxx * syy).sqrt()).max(-1.0).min(1.0)
 
 ## The mean of every run of `n` neighbouring values: `xs.len() - n + 1` of
 ## them, in order. `none` for an empty list, `n` below 1 or `n` above the length
@@ -159,13 +182,20 @@ pub fn correlation(xs List[float], ys List[float]) float?
 pub fn moving_average(xs List[float], n int) List[float]?
     if xs.len() == 0 or n < 1 or n > xs.len()
         return none
+    # Each run is the end of one block of `n` values and the start of the next, so its sum is two
+    # running sums added. Nothing is subtracted: a huge value, `inf` or `nan` stays in its own runs.
+    mut tails := [0.0 for _ in xs]
+    mut i := xs.len() - 1
+    while i >= 0
+        tails[i] = if (i + 1) % n == 0 or i + 1 == xs.len() then xs[i] else xs[i] + tails[i + 1]
+        i -= 1
     mut out := []
-    mut total := 0.0
-    for i in 0..xs.len()
-        total += xs[i]
-        if i >= n
-            total -= xs[i - n]
-        if i >= n - 1
+    mut head := 0.0
+    for j in 0..xs.len()
+        head = if j % n == 0 then xs[j] else head + xs[j]
+        if j >= n - 1
+            start := j - n + 1
+            total := if start % n == 0 then head else tails[start] + head
             out.push(total / n.to_float())
     out
 
@@ -189,7 +219,8 @@ pub fn interp(xs List[float], xp List[float], fp List[float]) List[float]?
             # xs is usually increasing: walk on from the last place, else search from the start
             if xp[j] > v
                 j = 0
-            while xp[j + 1] < v
+            # a value on a point starts its own line, so it gives exactly that point's value
+            while xp[j + 1] <= v
                 j += 1
             x0 := xp[j]
             x1 := xp[j + 1]

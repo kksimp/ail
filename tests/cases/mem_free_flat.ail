@@ -1,0 +1,35 @@
+# unsafe.mem.2 (#3316): a freed block goes back to the system. A million rounds of taking and
+# freeing small blocks, and a thousand of 4 MB ones, leave the program's memory where it was. On
+# Windows a block used to stay until the process ended, 4 KiB or more of committed memory each.
+use std.mem
+use std.proc
+
+fn held() int
+    proc.memory(proc.pid()) else 0
+
+fn rounds(n int, size int) int
+    mut sum := 0
+    unsafe
+        for i in 0..n
+            p := mem.alloc(size, 0)
+            last := p.offset(size - 1)
+            p.write(i)
+            last.write(last.read() + 1)
+            sum += last.read()
+            mem.free(p)
+            if sum < 0
+                break
+    sum
+
+fn main()
+    # The blocks whose addresses are still kept, and the pool, are there before the first look.
+    print(rounds(5000, 2))
+    before := held()
+    print(before > 0)
+    print(rounds(1000000, 2))
+    print(rounds(1000, 524288))
+    grew := held() - before
+    if grew < 32000000
+        print("flat")
+    else
+        print("grew by {grew} bytes")

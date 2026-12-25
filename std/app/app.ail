@@ -419,6 +419,8 @@ pub struct Event
     ## For `presented`: the host's monotonic clock in milliseconds when the frame was drawn.
     ## For `tick`: the program's, when it fired (std.app.52).
     pub at float = 0.0
+    ## For `key` and `keyup` (std.app.20): the platform's code of the physical key, `0` from a host that gives none.
+    pub code int = 0
     ## For `start` (std.app.45): whether the host can post system notifications.
     pub notify bool = false
     ## For `start` and `resize` (std.app.50): whether the host shows `App.menu_bar` as a
@@ -921,6 +923,12 @@ pub trait App
     ## only, and `AIL_APP_SIZE` overrides it (std.app.35).
     fn size(self) WindowSize?
         none
+    ## The smallest the window can be made, in points (std.app.55).
+    fn min_size(self) WindowSize?
+        none
+    ## Whether the window covers its whole screen (std.app.56).
+    fn fullscreen(self) bool
+        false
     ## A native menu to show; the host answers with a `popup` event (std.app.18).
     fn popup(self) Popup?
         none
@@ -1073,7 +1081,7 @@ pub fn event_from_json(j Json) Event
         alt: j.flag("alt", false),
         shift: j.flag("shift", false),
         meta: j.flag("meta", false),
-        clicks: (j.num("clicks") else 0.0).to_int(),
+        clicks: j.int("clicks") else 0,
         inset_left: j.num("inset_left") else 0.0,
         inset_top: j.num("inset_top") else 0.0,
         screen_w: j.num("screen_w") else 0.0,
@@ -1082,8 +1090,9 @@ pub fn event_from_json(j Json) Event
         fonts: j.text("fonts", ""),
         inset_right: j.num("inset_right") else 0.0,
         sans_line: j.num("sans_line") else 0.0,
-        frame: (j.num("frame") else 0.0).to_int(),
+        frame: j.int("frame") else 0,
         at: j.num("at") else 0.0,
+        code: (j.num("code") else 0.0).to_int(),
         notify: j.flag("notify", false),
         menu_bar: j.flag("menu_bar", false),
     )
@@ -1096,6 +1105,8 @@ struct Screen
     edge bool
     drops bool
     size WindowSize?
+    least WindowSize?
+    full bool
     tree Node
 
 fn screen[T App](a T) Screen
@@ -1106,6 +1117,8 @@ fn screen[T App](a T) Screen
         edge: a.edge(),
         drops: a.drops(),
         size: a.size(),
+        least: a.min_size(),
+        full: a.fullscreen(),
         tree: a.view(),
     )
 
@@ -1122,6 +1135,10 @@ fn frame_of(s Screen) str
     mut size := ""
     if z := s.size
         size = ",\"size\":\{\"w\":{z.w},\"h\":{z.h}}"
+    if z := s.least
+        size = "{size},\"min\":\{\"w\":{z.w},\"h\":{z.h}}"
+    if s.full
+        size = "{size},\"fullscreen\":true"
     "\{\"v\":1,\"t\":\"view\",\"title\":{title},\"focus\":{focus}{hov}{edge}{drops}{size},\"tree\":{s.tree.to_json().to_text()}}"
 
 ## The line that puts `text` on the system clipboard (std.app.26), for

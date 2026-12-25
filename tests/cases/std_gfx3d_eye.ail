@@ -1,0 +1,40 @@
+## Eye adapting (std.gfx3d.77): the exposure follows how bright the frames
+## come out; a cut goes there at once; a grade that does not adapt is left be.
+
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    how := gfx3d.Adapt(speed: 0.5)
+    print("eye_next: {gfx3d.eye_next(how, 1.0, 0.05)} {gfx3d.eye_next(how, 2.0, 0.2)} {gfx3d.eye_next(how, 1.0, 0.0)}")
+    print("  with a cut: {gfx3d.eye_next(gfx3d.Adapt(cut: true), 3.0, 0.1)}, held: {gfx3d.eye_next(gfx3d.Adapt(cut: true), 1.0, 2.0)}")
+    grey := [128.to_u8() for _ in 0..32 * 32 * 4]
+    print("metered, a grey frame: {gfx3d.metered(grey, 32, 32):.4}")
+    mut r := render.software()
+    block := r.add_mesh(gfx3d.box(1.5, 1.5, 1.5))
+    mut scene := gfx3d.scene(
+        gfx3d.orbit(gfx3d.v3(0.0, 0.5, 0.0), 3.0, 0.5, 0.45, 50.0, 1.0),
+        [gfx3d.Instance(mesh: block, at: gfx3d.v3(0.0, 0.75, 0.0), color: 0xc0c0c0)],
+        0x000000,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(-0.3, -0.7, -0.6).unit(), ambient: 0.1, diffuse: 0.2)
+    scene.grade = gfx3d.Grade()
+    fixed := r.render(scene, 64, 64)?
+    scene.grade = gfx3d.Grade(adapt: gfx3d.Adapt(speed: 0.3, most: 16.0))
+    mut seen := List[float]()
+    for _ in 0..24
+        f := r.render(scene, 64, 64)?
+        seen.push(gfx3d.metered(f.pixels.to_list(), 64, 64))
+    print("the first frame is as without: {seen[0] == gfx3d.metered(fixed.pixels.to_list(), 64, 64)}")
+    print("a dim scene comes up: {seen[0]:.3}, {seen[4]:.3}, {seen[23]:.3} {seen[0] < seen[4] and seen[4] < seen[23]}")
+    print("  to what is aimed at: {(seen[23] - 0.2).abs() < 0.02}")
+    scene.grade = gfx3d.Grade()
+    again := r.render(scene, 64, 64)?
+    print("without adapt the eye is not used: {again.pixels == fixed.pixels}")
+    scene.grade = gfx3d.Grade(adapt: gfx3d.Adapt(most: 16.0, cut: true))
+    cut := r.render(scene, 64, 64)?
+    print("a cut is drawn as without: {cut.pixels == fixed.pixels}")
+    scene.grade = gfx3d.Grade(adapt: gfx3d.Adapt(most: 16.0))
+    next := r.render(scene, 64, 64)?
+    lit := gfx3d.metered(next.pixels.to_list(), 64, 64)
+    print("  and the next frame is there: {(lit - 0.2).abs() < 0.04}")

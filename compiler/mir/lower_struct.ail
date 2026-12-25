@@ -366,6 +366,8 @@ fn Lower.assign_member(
     pos ast.Pos,
     at ast.Pos,
 )
+    if self.assign_after_rhs(ast.Expr.Member(recv, name, pos), op, value, at)
+        return
     held := lower_value(recv, none) else return
     r := deref_use(held, pos)
     if xs := tuple_elems(r.ty)
@@ -396,6 +398,11 @@ fn Lower.self_slot(self, name str) int
     if self_ty == ""
         return -1
     self.slot_of(self_ty, name)
+
+## Whether `name` is a local here, or a field of `self` in a method: it hides a module of that name
+## (expr.bind.5). A function of the type with no `self` has no fields to read.
+fn Lower.is_value(self, name str) bool
+    lookup(name) != none or (self.self_slot(name) >= 0 and lookup("self") != none)
 
 fn Lower.self_value(mut self) int
     key := lookup("self") else return -1
@@ -458,6 +465,7 @@ fn Lower.struct_call(mut self, key str, recv Val?, args List[ast.Arg], pos ast.P
         if ct := cell_ty(t)
             vs.push(cell_arg(a, ct, mut cells)?)
             continue
+        note_lent_lit(decl_of(key), args, i)
         v := lower_value(a.value, t)?
         vs.push(shield_arg_on(rcv, args, i, Val(id: convert(v, t, expr_pos(a.value)), ty: v.ty)))
     check_requires(key, vs, pos)
@@ -522,7 +530,10 @@ fn Lower.gen_copies(mut self)
                 continue
             done.add(name)
             more = true
-            self.gen_copy(name, copy_tys[name])
+            if name.starts_with("copy.arg.")
+                self.gen_arg_copy(name, copy_tys[name])
+            else
+                self.gen_copy(name, copy_tys[name])
 
 fn Lower.gen_copy(mut self, name str, t Ty)
     x := begin_fn(name, t, [t])[0]

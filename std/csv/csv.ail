@@ -296,10 +296,17 @@ pub fn Rows.next(mut self) List[str]? ! fs.IoError | CsvError
             return none
         mut text := line
         mut sc := first_record(text, self.d)
-        while sc.open
-            more := self.src.read_line()? else
-                return CsvError(why: "unterminated quote", row: self.row + 1)
-            text = "{text}\n{more}"
+        if sc.open
+            # Each added line is read alone, as the rest of a quoted field, so a
+            # field of many lines costs its length once.
+            mut parts := [line]
+            mut open := true
+            while open
+                more := self.src.read_line()? else
+                    return CsvError(why: "unterminated quote", row: self.row + 1)
+                parts.push(more)
+                open = first_record("{self.d.quote}{more}", self.d).open
+            text = parts.join("\n")
             sc = first_record(text, self.d)
         if text != ""
             self.row += 1

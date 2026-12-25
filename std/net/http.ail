@@ -17,6 +17,7 @@
 ## The client helpers (http.client.1-5): `get_json`, `post_json`, `post_form`,
 ## `multipart` and `post_multipart`, and `retry` with backoff, over `net.request`.
 use std.net
+use std.io
 use std.log
 use std.crypto
 use std.fs
@@ -30,13 +31,41 @@ use std.net.fileserve
 ## Workers that answer requests at once. Each handles one request at a time.
 WORKERS := 4
 
-fn worker(srv net.Server, handler fn(net.Request) net.Response)
+## `busy` holds the exchange being answered, so a trap still gets it a reply.
+fn worker(srv net.Server, handler fn(net.Request) net.Response, busy Channel[net.Exchange])
     while true
         ex := srv.accept() else err
             return
+        busy.send(ex)
         # A client that has gone away is not the server's failure.
         ex.respond(handler(ex.request)) else err
+            _ := busy.try_recv()
             continue
+        _ := busy.try_recv()
+
+## http.route.4: answers the request a trapped worker was on with `500`.
+fn answer_trapped(busy Channel[net.Exchange], why str)
+    io.eprint("a request handler trapped: {why}")
+    ex := busy.try_recv() else
+        return
+    ex.respond(text(500, "internal server error")) else err
+        return
+
+## http.route.4: a worker that traps is replaced, so no request can end the server. Fails with
+## the first trap once the server has closed.
+fn keep_worker(srv net.Server, handler fn(net.Request) net.Response) ! Trapped
+    busy := Channel[net.Exchange](1)
+    mut first := none
+    while true
+        t := spawn worker(srv, handler, busy)
+        t.wait() else err
+            answer_trapped(busy, "{err}")
+            if first == none
+                first = err
+            continue
+        break
+    if why := first
+        return why
 
 ## The content type of plain text answers.
 PLAIN := "text/plain; charset=utf-8"
@@ -100,9 +129,9 @@ pub fn serve_dir_with(addr str, root str, opts fileserve.Options) ! net.NetError
 
 ## Answers every request on `srv` with `handler` until `srv.close()`.
 pub fn run(srv net.Server, handler fn(net.Request) net.Response) ! Trapped
-    g := TaskGroup()
+    g := TaskGroup[! Trapped]()
     for _ in 0..WORKERS
-        g.add(spawn worker(srv, handler))
+        g.add(spawn keep_worker(srv, handler))
     g.wait_all()?
 
 ## Listens on `addr` and answers every request with `handler`.
@@ -257,9 +286,24 @@ fn segments(p str) List[str]
             out.push(seg)
     out
 
+## Whether `pattern` matches the path segments `segs` (http.route.1), with nothing allocated.
+fn route_fits(pattern List[str], segs List[str]) bool
+    for i in 0..pattern.len()
+        p := pattern[i]
+        if p.starts_with("*")
+            return true
+        if i >= segs.len()
+            return false
+        if not p.starts_with(":") and p != segs[i]
+            return false
+    segs.len() == pattern.len()
+
 ## The parameters when `pattern` matches the path segments `segs`, or `none`
 ## (http.route.1).
 fn match_route(pattern List[str], segs List[str]) Map[str, str]?
+    # Most routes do not match a request: they are told apart before a table is made for the parameters.
+    if not route_fits(pattern, segs)
+        return none
     mut params := Map[str, str]()
     for i in 0..pattern.len()
         p := pattern[i]
@@ -521,6 +565,8 @@ pub fn Router.group(mut self, prefix str, sub Router)
 
 ## Runs `h` inside this router's middleware, then the route's own.
 fn Router.dispatch(self, own List[Mw], h fn(Req) net.Response, req Req) net.Response
+    if self.mws.len() == 0 and own.len() == 0
+        return h(req)
     mut all := List[Mw]()
     for m in self.mws
         all.push(m)
@@ -532,18 +578,29 @@ fn Router.dispatch(self, own List[Mw], h fn(Req) net.Response, req Req) net.Resp
 fn Router.reply(self, request net.Request) Reply
     segs := segments(request.path)
     mut allow := List[str]()
-    for rt in self.routes
-        params := match_route(rt.parts, segs) else
+    # The route is picked first and run after the loop: a loop that calls a method of `self` copies the list it walks.
+    mut hit := -1
+    for i in 0..self.routes.len()
+        if not route_fits(self.routes[i].parts, segs)
             continue
-        if rt.method == "*"
-            or rt.method == request.method
-            or (rt.method == "GET" and request.method == "HEAD")
-            req := req_of(request, params)
-            resp := self.dispatch(rt.mws, rt.handler, req)
-            (self.hook)(req, resp)
-            return Reply(resp: resp, data: b"", raw: false)
-        if not allow.contains(rt.method)
-            allow.push(rt.method)
+        method := self.routes[i].method
+        if method == "*"
+            or method == request.method
+            or (method == "GET" and request.method == "HEAD")
+            hit = i
+            break
+        if not allow.contains(method)
+            allow.push(method)
+    if hit >= 0
+        params := match_route(self.routes[hit].parts, segs) else Map[str, str]()
+        req := req_of(request, params)
+        rep := Reply(
+            resp: self.dispatch(self.routes[hit].mws, self.routes[hit].handler, req),
+            data: b"",
+            raw: false,
+        )
+        (self.hook)(req, rep.resp)
+        return rep
     mut rep := Reply(resp: not_found(), data: b"", raw: false)
     mut mounted := false
     if allow.len() > 0
@@ -611,7 +668,7 @@ fn serve_hijacked(h Hijacked)
     (h.up)(h.req, c)
     c.close()
 
-fn route_worker(r Router, srv net.Server, hijacked Channel[Hijacked])
+fn route_worker(r Router, srv net.Server, hijacked Channel[Hijacked], busy Channel[net.Exchange])
     while true
         ex := srv.accept() else err
             break
@@ -620,12 +677,29 @@ fn route_worker(r Router, srv net.Server, hijacked Channel[Hijacked])
                 continue
             hijacked.send(Hijacked(req: u.req, up: u.up, conn: conn))
             continue
+        busy.send(ex)
         mut rep := r.reply(ex.request)
         if r.gzip_on
             rep = gzip_reply(ex.request.headers.get("accept-encoding") else "", rep)
         send(ex, rep)
+        _ := busy.try_recv()
     ended := Hijacked(req: req_of(no_request(), Map[str, str]()), up: no_upgrade, conn: none)
     hijacked.send(ended)
+
+## http.route.4: `keep_worker` for a router; only a worker that ends by itself says so.
+fn keep_route_worker(r Router, srv net.Server, hijacked Channel[Hijacked]) ! Trapped
+    busy := Channel[net.Exchange](1)
+    mut first := none
+    while true
+        t := spawn route_worker(r, srv, hijacked, busy)
+        t.wait() else err
+            answer_trapped(busy, "{err}")
+            if first == none
+                first = err
+            continue
+        break
+    if why := first
+        return why
 
 fn no_request() net.Request
     net.Request(
@@ -644,10 +718,10 @@ fn no_request() net.Request
 ## upgrade route runs in its own task; `run` returns once the workers have
 ## ended and those handlers have returned.
 pub fn Router.run(self, srv net.Server) ! Trapped
-    g := TaskGroup()
+    g := TaskGroup[! Trapped]()
     hijacked := Channel[Hijacked](16)
     for _ in 0..WORKERS
-        g.add(spawn route_worker(self, srv, hijacked))
+        g.add(spawn keep_route_worker(self, srv, hijacked))
     mut live := WORKERS
     while live > 0
         h := hijacked.recv() else
@@ -722,7 +796,7 @@ pub fn file_part(name str, filename str, content_type str, data bytes) Part
     Part(name: name, filename: filename, content_type: content_type, data: data)
 
 fn random_boundary() str
-    "ail{random.int(0, 4294967295).to_hex()}{random.int(0, 4294967295).to_hex()}"
+    "ail{crypto.random_bytes(8).hex()}"
 
 fn boundary_free(parts List[Part], b str) bool
     needle := b.to_bytes()

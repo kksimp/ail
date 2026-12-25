@@ -1,0 +1,72 @@
+use ast
+
+## `a.eq(b)`, `a.min(b)`, `a.max(b)` and `a.cmp(b)` called by name on the built-in `Eq` and `Ord` types
+## (trait.std.1, trait.std.2, trait.std.4), in generic code too. `int` and the sized integers have
+## their own `min` and `max` (lower_ops.ail, lower_sized.ail), as `float` has.
+
+## Whether the call is one of these.
+fn Lower.is_ord_named(self, r Val, name str, vs List[Val]) bool
+    if vs.len() != 1 or not same_ty(vs[0].ty, r.ty)
+        return false
+    if name == "eq"
+        return true
+    if name == "cmp"
+        # `float`, `str`, `char` and lists have their own `cmp`.
+        match r.ty
+            F32 | Tuple(_) => return enums.contains("Ordering")
+            _ => return false
+    if name != "min" and name != "max"
+        return false
+    match r.ty
+        Str | Char | F32 | Tuple(_) | List(_) => true
+        _ => false
+
+## `eq` is `==`. `min` is `b` if `b < a`, else `a`; `max` is `b` if `b > a`, else `a`. A `float`, and
+## so an `f32`, goes by `cmp`, where NaN is the greatest value.
+fn Lower.ord_method(mut self, r Val, name str, npos ast.Pos, vs List[Val]) Val?
+    b := vs[0]
+    if name == "eq"
+        return Val(id: self.binary(ast.BinOp.Eq, r, b, npos).id, ty: Ty.Bool)
+    if name == "cmp"
+        if r.ty == Ty.F32
+            return self.ordering(call("rt.float_cmp", [r.id, b.id], Ty.Int))
+        # `Less` 0, `Equal` 1, `Greater` 2.
+        lt := self.binary(ast.BinOp.Lt, r, b, npos)
+        join := new_block()
+        k := new_value(Ty.Int, "")
+        blocks[join].params.push(k)
+        other := new_block()
+        low := new_block()
+        branch(lt.id, low, [], other, [])
+        seal(low)
+        cur = low
+        jump(join, [konst(0, Ty.Int)])
+        seal(other)
+        cur = other
+        gt := self.binary(ast.BinOp.Gt, r, b, npos)
+        high := new_block()
+        same := new_block()
+        branch(gt.id, high, [], same, [])
+        seal(high)
+        cur = high
+        jump(join, [konst(2, Ty.Int)])
+        seal(same)
+        cur = same
+        jump(join, [konst(1, Ty.Int)])
+        seal(join)
+        cur = join
+        return self.ordering(k)
+    if r.ty == Ty.F32
+        return Val(id: call("rt.float_{name}", [r.id, b.id], Ty.Float), ty: Ty.F32)
+    better := self.binary(if name == "min" then ast.BinOp.Lt else ast.BinOp.Gt, b, r, npos)
+    join := new_block()
+    res := new_value(r.ty, "")
+    blocks[join].params.push(res)
+    other := new_block()
+    branch(better.id, join, [b.id], other, [])
+    seal(other)
+    cur = other
+    jump(join, [r.id])
+    seal(join)
+    cur = join
+    Val(id: res, ty: r.ty)

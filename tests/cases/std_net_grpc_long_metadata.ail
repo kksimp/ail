@@ -1,0 +1,31 @@
+# Metadata longer than one HTTP/2 frame goes on in CONTINUATION frames, both
+# ways (RFC 9113 6.10, std.net.68, std.net.71).
+use std.net.grpc
+
+fn size(call grpc.Call) ! grpc.GrpcError
+    big := call.metadata.get("big") else ""
+    call.set_header("back", big)?
+    call.set_trailer("tail", big)
+    call.send("{big.len()} {call.metadata.get("last") else "none"}".to_bytes())?
+
+fn serve(s grpc.Server, l net.Listener)
+    s.run(l) else
+        return
+
+fn main() !
+    mut s := grpc.server()
+    s.handle("/t.S/Size", size)
+    l := net.listen("127.0.0.1:0")?
+    server := spawn serve(s, l)
+    mut ch := grpc.connect(l.addr())?
+    for n in [3, 16200, 16384, 40000]
+        mut o := grpc.call_options()
+        o.metadata.add("big", "z".repeat(n))
+        o.metadata.add("last", "end")
+        answer := ch.unary("/t.S/Size", b"", o)?
+        back := ch.header("back") else ""
+        tail := ch.trailer("tail") else ""
+        print("{answer.text()}, back {back.len()}, tail {tail.len()}")
+    ch.close()
+    l.close()
+    server.wait()?

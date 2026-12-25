@@ -108,3 +108,13 @@ and it builds tensors from lists. PyTorch's AVX2 `f32` GEMM reaches about 100 GF
   112, 105, 96 with fourteen.
 - **Rejected:** a tall tile for the packed forms (a pack's layout is six heads on every target, and callers keep packs);
   shorter runs (128 numbers reach the same rate alone, but the sums are then stored and loaded four times as often).
+
+## Amendment 2026-12-23: `mm32_conv` on ARM64 loads its heads with `ldr`
+
+- **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); a program moved from `mm32_panels_packed` to
+  `mm32_conv` got 11-12% slower on the Mac.
+- `rt.vec_mm32c` loaded each head's number with `ld1r`, a copy to all four lanes, though its `fmla` by element reads lane 0
+  only. The rate fits a copy that takes a vector unit from the products: six copies beside twenty-four products a step. A
+  plain `ldr` of the single does the same work. The bits are the same.
+- **Measured** (M2, 96 heads by 256 rows, heads of 512 to 3,072 numbers, two rounds in turn, GMAC/s): one thread about 41
+  before, 53 after; four threads about 154 before, 200 after. `mm32_panels_packed` gives 53 and 198.

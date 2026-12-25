@@ -1,0 +1,21 @@
+## std.proc.1: a child gets its own three streams and no other handle of the program. So what the child leaves
+## running does not hold the output of the program that started the child, and `run` returns when the child ends.
+use std.env
+use std.proc
+use std.time
+
+fn main() !
+    exe := env.executable() else "/"
+    mode := env.args().first() else ""
+    if mode == "leaf"
+        time.sleep_ms(9000)
+        return
+    if mode == "middle"
+        # Not waited for: it outlives this process.
+        leaf := proc.start(exe, ["leaf"])?
+        print("middle {leaf.pid > 0}")
+        return
+    start := time.mono_ns()
+    r := proc.run(exe, ["middle"], none, 60000)?
+    print("{r.status} {r.out.trim()}")
+    print("back before the leaf ended: {time.mono_ns() - start < 6000000000}")

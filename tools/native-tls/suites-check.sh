@@ -76,7 +76,7 @@ talk() { # port args...
 expect() { # name pattern port args...
   local name=$1 pat=$2; shift 2
   out=$(talk "$@")
-  echo "$out" | grep -q -- "$pat" || fail "$name" "$out"
+  grep -q -- "$pat" <<< "$out" || fail "$name" "$out"
   echo "ok   $name"
 }
 all13=TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_256_GCM_SHA384

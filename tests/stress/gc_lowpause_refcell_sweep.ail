@@ -1,0 +1,51 @@
+# stress.gc, own.ref.7: a `mut self` method on a struct behind a `ref` writes two bits of its header, and the low-pause
+# sweep beside the program (ADR 1765) writes the mark bit of the same word. Neither write may undo the other: one order
+# leaves the cell in use for good (the next call traps), the other leaves it marked, so the next mark does not look into
+# it and frees its names. The gate builds this program low-pause and runs it under `AIL_GC_VERIFY=snapshot-poison`,
+# which holds the thread that would lose its write.
+
+use std.io
+
+struct Book
+    id int
+    names List[str]
+
+## Garbage enough to bring collections and their sweeps while the cell is in use.
+fn Book.add(mut self, k int, garbage int)
+    mut kept := List[str]()
+    for i in 0..garbage
+        kept.push("g{k}x{i}".repeat(4))
+    self.names.push("n{self.id}-{self.names.len()}")
+
+fn idle()
+    return
+
+fn main() !
+    # Workers that sleep: one of them sweeps beside the main thread.
+    g := TaskGroup()
+    for _ in 0..3
+        g.add(spawn idle())
+    g.wait_all()?
+    # A heap large enough that the next collection is far off while a sweep is held.
+    mut ballast := List[str]()
+    for i in 0..600000
+        ballast.push("b{i}".repeat(8))
+    mut books := List[ref Book]()
+    for i in 0..4000
+        books.push(ref Book(id: i, names: []))
+    for k in 0..3000
+        books[k * 7 % 4000].add(k, 2000)
+        for j in 0..40
+            books[(k * 41 + j) % 4000].add(j, 0)
+    mut total := 0
+    mut bad := 0
+    for b in books
+        for i in 0..b.names.len()
+            if b.names[i] != "n{b.id}-{i}"
+                bad += 1
+        total += b.names.len()
+    if bad == 0 and total == 3000 * 41 and ballast.len() == 600000
+        print("STRESS GREEN")
+    else
+        print("STRESS RED {bad} names wrong of {total}")
+        io.exit(1)

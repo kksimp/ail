@@ -1,0 +1,38 @@
+## std.audio.15 (#3169): a program can tell a microphone the system keeps from it from a missing one. The program starts
+## itself as the audio host, which answers as a real one does in each case.
+use std.audio.device
+use std.env
+use std.io
+
+fn main()
+    if env.get("FAKE_AUDIO_HOST") != none
+        host()
+        return
+    me := env.executable() else ""
+    env.set("FAKE_AUDIO_HOST", "1")
+    ask(me) else err
+        print("no host: {err}")
+
+fn ask(me str) ! device.DeviceError
+    mut c := device.open_at(me)?
+    a := device.input_open(mut c, 48000, 1) else err
+        print("{err.kind}: {err}")
+        device.InputInfo(rate: 0, channels: 0, bluetooth: false, name: "")
+    print(a.rate)
+    b := device.record(mut c, 10, 48000, 1) else err
+        print("{err.kind}: {err}")
+        device.close(move c)
+        return
+    print(b.rate)
+    device.close(move c)
+
+fn host()
+    print("ready")
+    io.flush()
+    while true
+        line := io.read_line() else break
+        if line.starts_with("open_input")
+            print("error input not allowed: turn it on in the settings")
+        else
+            print("error no input device")
+        io.flush()

@@ -91,11 +91,34 @@ struct Col
     alias bool
     real bool
     aff int
+    ## The declared type in upper case.
+    ty str
     notnull bool
-    uniq bool
-    pk bool
-    ity bool
-    auto bool
+    ## Is its collation other than BINARY?
+    coll bool
+    ## Is it a generated column that the file does not hold?
+    virt bool
+
+## What one walk of a b-tree has used (std.sqlite.6): the pages it entered and
+## the payload bytes the file has left to give. In a sound file no page is
+## reached twice and the payloads add up to less than the file, so a file that
+## breaks either is refused before it costs more time than its size.
+struct Walk
+    seen Set[int]
+    left int
+
+fn Database.walk(self) Walk
+    Walk(seen: Set[int](), left: self.data.len())
+
+fn Walk.enter(mut self, p int) ! SqliteError
+    if self.seen.contains(p)
+        return corrupt("page {p} is reached twice in a b-tree")
+    self.seen.add(p)
+
+fn Walk.take(mut self, n int) ! SqliteError
+    if n < 0 or n > self.left
+        return corrupt("the cells claim more bytes than the file holds")
+    self.left -= n
 
 fn rowid_less(p int) SqliteError
     SqliteError(kind: SqliteKind.Unsupported, why: "page {p} is an index (WITHOUT ROWID table)")
@@ -235,7 +258,8 @@ pub fn open(data bytes) Database ! SqliteError
         npages: pages,
         entries: List[SchemaEntry](),
     )
-    rows := d.walk_table(1, 0)?
+    mut w := d.walk()
+    rows := d.walk_table(1, 0, mut w)?
     mut es := List[SchemaEntry]()
     for r in rows
         k := r.str(0) else ""
@@ -353,15 +377,17 @@ fn Database.payload(self, at int, size int, is_table bool) bytes ! SqliteError
     join_bytes(parts)
 
 ## The rows of the table b-tree rooted at page `p`, in rowid order (std.sqlite.5).
-fn Database.walk_table(self, p int, depth int) List[Row] ! SqliteError
+fn Database.walk_table(self, p int, depth int, mut w Walk) List[Row] ! SqliteError
     if depth > MAX_DEPTH
         return corrupt("b-tree is deeper than {MAX_DEPTH} levels")
+    w.enter(p)?
     pg := self.page(p)?
     mut out := List[Row]()
     if pg.ty == 13
         for i in 0..pg.ncells
             at := self.cell(pg, i)?
             sz := varint(self.data, at)?
+            w.take(sz.0)?
             rid := varint(self.data, at + sz.1)?
             body := self.payload(at + sz.1 + rid.1, sz.0, true)?
             vals := decode(body)?
@@ -370,10 +396,10 @@ fn Database.walk_table(self, p int, depth int) List[Row] ! SqliteError
         for i in 0..pg.ncells
             at := self.cell(pg, i)?
             need(self.data, at, 4)?
-            sub := self.walk_table(self.data.u32_be(at), depth + 1)?
+            sub := self.walk_table(self.data.u32_be(at), depth + 1, mut w)?
             for r in sub
                 out.push(r)
-        last := self.walk_table(pg.right, depth + 1)?
+        last := self.walk_table(pg.right, depth + 1, mut w)?
         for r in last
             out.push(r)
     else
@@ -381,9 +407,10 @@ fn Database.walk_table(self, p int, depth int) List[Row] ! SqliteError
     out
 
 ## How many rows the table b-tree rooted at page `p` holds.
-fn Database.count_table(self, p int, depth int) int ! SqliteError
+fn Database.count_table(self, p int, depth int, mut w Walk) int ! SqliteError
     if depth > MAX_DEPTH
         return corrupt("b-tree is deeper than {MAX_DEPTH} levels")
+    w.enter(p)?
     pg := self.page(p)?
     if pg.ty == 13
         return pg.ncells
@@ -393,8 +420,8 @@ fn Database.count_table(self, p int, depth int) int ! SqliteError
     for i in 0..pg.ncells
         at := self.cell(pg, i)?
         need(self.data, at, 4)?
-        n += self.count_table(self.data.u32_be(at), depth + 1)?
-    n += self.count_table(pg.right, depth + 1)?
+        n += self.count_table(self.data.u32_be(at), depth + 1, mut w)?
+    n += self.count_table(pg.right, depth + 1, mut w)?
     n
 
 ## The row with `rowid` in the table b-tree rooted at page `p`, if it is there.
@@ -439,15 +466,17 @@ fn index_row(vals List[SqlValue]) Row
 
 ## The entries of the index b-tree rooted at page `p`, in key order. An
 ## interior page holds entries of its own between its children (std.sqlite.7).
-fn Database.walk_index(self, p int, depth int) List[Row] ! SqliteError
+fn Database.walk_index(self, p int, depth int, mut w Walk) List[Row] ! SqliteError
     if depth > MAX_DEPTH
         return corrupt("b-tree is deeper than {MAX_DEPTH} levels")
+    w.enter(p)?
     pg := self.page(p)?
     mut out := List[Row]()
     if pg.ty == 10
         for i in 0..pg.ncells
             at := self.cell(pg, i)?
             sz := varint(self.data, at)?
+            w.take(sz.0)?
             body := self.payload(at + sz.1, sz.0, false)?
             vals := decode(body)?
             out.push(index_row(vals))
@@ -455,65 +484,181 @@ fn Database.walk_index(self, p int, depth int) List[Row] ! SqliteError
         for i in 0..pg.ncells
             at := self.cell(pg, i)?
             need(self.data, at, 4)?
-            sub := self.walk_index(self.data.u32_be(at), depth + 1)?
+            sub := self.walk_index(self.data.u32_be(at), depth + 1, mut w)?
             for r in sub
                 out.push(r)
             sz := varint(self.data, at + 4)?
+            w.take(sz.0)?
             body := self.payload(at + 4 + sz.1, sz.0, false)?
             vals := decode(body)?
             out.push(index_row(vals))
-        last := self.walk_index(pg.right, depth + 1)?
+        last := self.walk_index(pg.right, depth + 1, mut w)?
         for r in last
             out.push(r)
     else
         return corrupt("page {p} is a table page in an index")
     out
 
-## The column definitions inside the outer parentheses of a CREATE TABLE,
-## split at the commas that are not inside parentheses or quotes.
-fn split_defs(sql str) List[str]
-    mut defs := List[str]()
-    mut cur := List[char]()
+## One word, name, literal or sign of an SQL text. `quoted` is a name or text written in quotes,
+## which is never a keyword.
+struct Tk
+    text str
+    quoted bool
+
+fn Tk.is(self, word str) bool
+    not self.quoted and self.text.to_upper() == word
+
+## The tokens of `sql`, without its white space and comments.
+fn tokens(sql str) List[Tk]
+    cs := sql.chars()
+    n := cs.len()
+    mut out := List[Tk]()
+    mut i := 0
+    while i < n
+        c := cs[i]
+        next := if i + 1 < n then cs[i + 1] else ' '
+        if c.is_space()
+            i += 1
+        elif c == '-' and next == '-'
+            while i < n and cs[i] != '\n'
+                i += 1
+        elif c == '/' and next == '*'
+            i += 2
+            while i < n and not (cs[i] == '*' and i + 1 < n and cs[i + 1] == '/')
+                i += 1
+            i += 2
+        elif c == '"' or c == '\'' or c == '`' or c == '['
+            close := if c == '[' then ']' else c
+            mut buf := List[char]()
+            i += 1
+            while i < n
+                if cs[i] == close
+                    # A doubled quote is one quote of the name.
+                    if c == '[' or i + 1 >= n or cs[i + 1] != close
+                        break
+                    i += 1
+                buf.push(cs[i])
+                i += 1
+            i += 1
+            out.push(Tk(text: buf.join(""), quoted: true))
+        elif is_word(c)
+            start := i
+            while i < n and is_word(cs[i])
+                i += 1
+            out.push(Tk(text: cs[start..i].join(""), quoted: false))
+        else
+            out.push(Tk(text: c.to_str(), quoted: false))
+            i += 1
+    out
+
+fn is_word(c char) bool
+    c.is_digit() or c.is_alpha() or c == '_' or c == '$' or c.code() >= 128
+
+## Is token `i` the word or sign `word`?
+fn at_word(ts List[Tk], i int, word str) bool
+    i < ts.len() and ts[i].is(word)
+
+## The index after the group whose `(` is token `i`; `i` itself when it is no `(`.
+fn skip_group(ts List[Tk], i int) int
+    if not at_word(ts, i, "(")
+        return i
     mut depth := 0
-    mut quote := ' '
-    for c in sql.chars()
-        if quote != ' '
-            if depth > 0
-                cur.push(c)
-            if c == quote
-                quote = ' '
-        elif c == '"' or c == '\'' or c == '`'
-            quote = c
-            if depth > 0
-                cur.push(c)
-        elif c == '['
-            quote = ']'
-            if depth > 0
-                cur.push(c)
-        elif c == '('
+    for k in i..ts.len()
+        if ts[k].is("(")
             depth += 1
-            if depth > 1
-                cur.push(c)
-        elif c == ')'
+        elif ts[k].is(")")
             depth -= 1
             if depth == 0
-                defs.push(cur.join(""))
-                return defs
-            cur.push(c)
-        elif c == ',' and depth == 1
-            defs.push(cur.join(""))
-            cur = List[char]()
-        elif depth > 0
-            cur.push(c)
-    defs
+                return k + 1
+    ts.len()
 
-## Is `word` the start of a table constraint rather than a column?
-fn constraint_word(word str) bool
-    w := word.to_upper()
-    w == "CONSTRAINT" or w == "PRIMARY" or w == "UNIQUE" or w == "CHECK" or w == "FOREIGN"
+## The parts between the commas of the group whose `(` is token `i`.
+fn group_parts(ts List[Tk], i int) List[List[Tk]]
+    mut out := List[List[Tk]]()
+    if not at_word(ts, i, "(")
+        return out
+    end := skip_group(ts, i) - 1
+    mut from := i + 1
+    mut k := i + 1
+    while k <= end
+        if k == end or ts[k].is(",")
+            if k > from
+                out.push(ts[from..k])
+            from = k + 1
+            k += 1
+        elif ts[k].is("(")
+            k = skip_group(ts, k)
+        else
+            k += 1
+    out
+
+## The index after a name and its `schema.` prefix that start at token `i`, and the name.
+fn name_at(ts List[Tk], i int)(str, int)
+    mut at := i
+    if at_word(ts, i + 1, ".")
+        at = i + 2
+    if at >= ts.len() or (not ts[at].quoted and ts[at].text == "(")
+        return ("", at)
+    (ts[at].text, at + 1)
+
+## The index after `IF NOT EXISTS` when it starts at token `i`, else `i`.
+fn after_exists(ts List[Tk], i int) int
+    if at_word(ts, i, "IF") and at_word(ts, i + 1, "NOT") and at_word(ts, i + 2, "EXISTS")
+        return i + 3
+    i
+
+## One column of a key: its name, and whether it is a plain name in the BINARY collation.
+struct KeyCol
+    name str
+    desc bool
+    plain bool
+    coll str
+
+fn key_col(part List[Tk]) KeyCol
+    mut out := KeyCol(name: part[0].text, desc: false, plain: true, coll: "")
+    mut i := 1
+    while i < part.len()
+        if part[i].is("DESC")
+            out.desc = true
+        elif part[i].is("COLLATE") and i + 1 < part.len()
+            out.coll = part[i + 1].text.to_upper()
+            i += 1
+        elif not part[i].is("ASC") and not part[i].is("AUTOINCREMENT")
+            out.plain = false
+        i += 1
+    out
+
+## A UNIQUE or PRIMARY KEY constraint, in the order SQLite makes their automatic indexes.
+struct Key
+    cols List[int]
+    desc List[bool]
+    ## Does it compare a column by a collation other than BINARY?
+    other bool
+
+## What a CREATE TABLE text says (std.sqlite.8, std.sqlite.9, std.sqlite.16).
+struct Shape
+    name str
+    cols List[Col]
+    keys List[Key]
+    ## The INTEGER PRIMARY KEY column, which is the rowid, or -1.
+    alias int
+    autoinc bool
+    strict bool
+    ## Is it a table with rowids of its own: not WITHOUT ROWID, virtual or AS SELECT?
+    plain bool
+    temp bool
+    ## Is the text a CREATE TABLE at all?
+    ok bool
+
+fn col_named(cols List[Col], name str) int
+    want := name.to_lower()
+    for i in 0..cols.len()
+        if cols[i].name.to_lower() == want
+            return i
+    -1
 
 ## The words that end a column's declared type.
-STOP_WORDS := {
+STOP_WORDS := [
     "PRIMARY",
     "NOT",
     "NULL",
@@ -525,133 +670,178 @@ STOP_WORDS := {
     "GENERATED",
     "AS",
     "CONSTRAINT",
-}
+]
 
-## Does a column whose definition has these upper-case `words` have REAL
-## affinity? Its declared type is the words before the first constraint, and the
-## rules are SQLite's, in order: INT, then CHAR, CLOB or TEXT, then BLOB or no
-## type, then REAL, FLOA or DOUB (std.sqlite.9).
-fn real_affinity(words List[str]) bool
-    affinity(words) == 4
-
-## The declared type of a column: the words before its first constraint.
-fn declared_type(words List[str]) str
-    mut ty := ""
-    for w in words
-        if STOP_WORDS.contains(w)
-            break
-        ty = "{ty} {w}"
-    ty.trim()
-
-## SQLite's column affinity for a declared type (std.sqlite.9): 3 INTEGER, 1 TEXT,
+## SQLite's column affinity for a declared type in upper case (std.sqlite.9): 3 INTEGER, 1 TEXT,
 ## 0 BLOB (no type), 4 REAL, 2 NUMERIC, by the rules in order.
-fn affinity(words List[str]) int
-    ty := declared_type(words)
+fn affinity(ty str, strict bool) int
     if ty.contains("INT")
         return 3
     if ty.contains("CHAR") or ty.contains("CLOB") or ty.contains("TEXT")
         return 1
-    if ty.contains("BLOB") or ty == ""
+    if ty.contains("BLOB") or ty == "" or (strict and ty == "ANY")
         return 0
     if ty.contains("REAL") or ty.contains("FLOA") or ty.contains("DOUB")
         return 4
     2
 
-## The column one definition makes, or `none` for a table constraint. A column
-## is a rowid alias when its type is INTEGER and it is PRIMARY KEY (std.sqlite.8).
-fn parse_col(one str) Col?
-    cs := one.trim().chars()
-    if cs.len() == 0
-        return none
-    mut name := ""
-    mut rest := ""
-    first := cs[0]
-    if first == '"' or first == '`' or first == '[' or first == '\''
-        close := if first == '[' then ']' else first
-        mut j := 1
-        while j < cs.len() and cs[j] != close
-            j += 1
-        name = cs[1..j].join("")
-        after := if j < cs.len() then j + 1 else j
-        rest = cs[after..cs.len()].join("")
-    else
-        mut j := 0
-        while j < cs.len() and not cs[j].is_space() and cs[j] != '('
-            j += 1
-        name = cs[0..j].join("")
-        if constraint_word(name)
-            return none
-        rest = cs[j..cs.len()].join("")
-    words := rest.to_upper().words()
-    mut alias := false
-    if words.len() > 2 and words[0] == "INTEGER"
-        for i in 1..words.len() - 1
-            if words[i] == "PRIMARY" and words[i + 1] == "KEY"
-                alias = true
-    mut pk := false
-    mut notnull := false
-    mut auto := false
-    for i in 0..words.len()
-        if words[i] == "PRIMARY" and i + 1 < words.len() and words[i + 1] == "KEY"
-            pk = true
-        if words[i] == "NOT" and i + 1 < words.len() and words[i + 1] == "NULL"
-            notnull = true
-        if words[i] == "AUTOINCREMENT"
-            auto = true
-    Col(
-        name: name,
-        alias: alias,
-        real: real_affinity(words),
-        aff: affinity(words),
-        notnull: notnull,
-        uniq: words.contains("UNIQUE"),
-        pk: pk and not alias,
-        ity: declared_type(words) == "INTEGER",
-        auto: auto and alias,
+## Reads a CREATE TABLE text.
+fn shape_of(sql str) Shape
+    ts := tokens(sql)
+    mut sh := Shape(
+        name: "",
+        cols: List[Col](),
+        keys: List[Key](),
+        alias: -1,
+        autoinc: false,
+        strict: false,
+        plain: true,
+        temp: false,
+        ok: false,
     )
+    if not at_word(ts, 0, "CREATE")
+        return sh
+    mut i := 1
+    if at_word(ts, i, "TEMP") or at_word(ts, i, "TEMPORARY")
+        sh.temp = true
+        i += 1
+    if at_word(ts, i, "VIRTUAL")
+        sh.plain = false
+        i += 1
+    if not at_word(ts, i, "TABLE")
+        return sh
+    nm := name_at(ts, after_exists(ts, i + 1))
+    sh.name = nm.0
+    sh.ok = nm.0 != ""
+    if not at_word(ts, nm.1, "(")
+        sh.plain = false
+        return sh
+    for k in skip_group(ts, nm.1)..ts.len()
+        if ts[k].is("STRICT")
+            sh.strict = true
+        if ts[k].is("WITHOUT")
+            sh.plain = false
+    if not sh.plain and at_word(ts, 1, "VIRTUAL")
+        return sh
+    parts := group_parts(ts, nm.1)
+    mut defs := List[List[Tk]]()
+    # Table constraints name columns, and come after them.
+    for p in parts
+        if constraint_start(p[0])
+            defs.push(p)
+        else
+            sh.column(p)
+    for p in defs
+        sh.constraint(p)
+    sh
 
-## The columns of the CREATE TABLE text `sql`.
-fn parse_cols(sql str) List[Col]
-    mut out := List[Col]()
-    mut pks := List[str]()
-    for one in split_defs(sql)
-        c := parse_col(one) else
-            names := constraint_cols(one, "PRIMARY")
-            if names.len() == 1
-                pks.push(names[0])
+## Does this token start a table constraint rather than a column?
+fn constraint_start(t Tk) bool
+    t.is("CONSTRAINT") or t.is("PRIMARY") or t.is("UNIQUE") or t.is("CHECK") or t.is("FOREIGN")
+
+## Adds the column that one definition makes, with the keys of its own constraints.
+fn Shape.column(mut self, p List[Tk])
+    mut i := 1
+    mut words := List[str]()
+    while i < p.len()
+        word := p[i].text.to_upper()
+        if not p[i].quoted and STOP_WORDS.contains(word)
+            break
+        words.push(word)
+        i += 1
+    ty := words.join(" ")
+    at := self.cols.len()
+    aff := affinity(ty, self.strict)
+    mut col := Col(
+        name: p[0].text,
+        alias: false,
+        real: aff == 4,
+        aff: aff,
+        ty: ty,
+        notnull: false,
+        coll: false,
+        virt: false,
+    )
+    mut keys := List[bool]()
+    while i < p.len()
+        if p[i].is("PRIMARY")
+            i += 1
+            mut desc := false
+            if at_word(p, i + 1, "DESC")
+                desc = true
+            if ty == "INTEGER" and not desc
+                col.alias = true
+                self.alias = at
+            else
+                keys.push(desc)
+                col.notnull = col.notnull or self.strict
+        elif p[i].is("AUTOINCREMENT")
+            self.autoinc = true
+        elif p[i].is("UNIQUE")
+            keys.push(false)
+        elif p[i].is("NOT")
+            if at_word(p, i + 1, "NULL")
+                col.notnull = true
+        elif p[i].is("COLLATE")
+            i += 1
+            if not at_word(p, i, "BINARY") and i < p.len()
+                col.coll = p[i].text.to_upper() != "BINARY"
+        elif p[i].is("CONSTRAINT") or p[i].is("DEFAULT") or p[i].is("SET") or p[i].is("REFERENCES")
+            # The next token is a name or a value, whatever it says.
+            if not at_word(p, i + 1, "(")
+                i += 1
+        elif p[i].is("AS")
+            i = skip_group(p, i + 1)
+            col.virt = not at_word(p, i, "STORED")
             continue
-        out.push(c)
-    for i in 0..out.len()
-        if pks.len() == 1 and out[i].ity and out[i].name.to_lower() == pks[0].to_lower()
-            out[i].alias = true
-            out[i].pk = false
-    out
+        elif p[i].is("(")
+            i = skip_group(p, i)
+            continue
+        i += 1
+    self.cols.push(col)
+    for desc in keys
+        self.key(Key(cols: [at], desc: [desc], other: col.coll))
 
-## The unquoted first words of the column list of a table constraint `one` that
-## starts (after an optional CONSTRAINT name) with `kw` (UNIQUE or PRIMARY); empty
-## for any other definition.
-fn constraint_cols(one str, kw str) List[str]
-    words := one.split("(")[0].to_upper().words()
-    mut hit := false
-    for i in 0..words.len()
-        if words[i] == kw and i < 3
-            hit = true
-    mut out := List[str]()
-    if not hit
-        return out
-    for item in split_defs(one)
-        ws := item.trim().words()
-        if ws.len() > 0
-            out.push(unquote(ws[0]))
-    out
+## Reads a table constraint: only UNIQUE and PRIMARY KEY make something here.
+fn Shape.constraint(mut self, p List[Tk])
+    mut i := 0
+    if p[0].is("CONSTRAINT")
+        i = 2
+    mut open := 0
+    if at_word(p, i, "UNIQUE")
+        open = i + 1
+    elif at_word(p, i, "PRIMARY")
+        open = i + 2
+    else
+        return
+    mut k := Key(cols: List[int](), desc: List[bool](), other: false)
+    for part in group_parts(p, open)
+        kc := key_col(part)
+        c := col_named(self.cols, kc.name)
+        if c < 0
+            return
+        k.cols.push(c)
+        k.desc.push(kc.desc)
+        if (if kc.coll == "" then self.cols[c].coll else kc.coll != "BINARY")
+            k.other = true
+        for t in part
+            if t.is("AUTOINCREMENT")
+                self.autoinc = true
+    if at_word(p, i, "PRIMARY") and k.cols.len() == 1 and self.cols[k.cols[0]].ty == "INTEGER"
+        self.alias = k.cols[0]
+        self.cols[self.alias].alias = true
+        return
+    if at_word(p, i, "PRIMARY") and self.strict
+        for c in k.cols
+            self.cols[c].notnull = true
+    self.key(k)
 
-## `s` without the quotes of a quoted identifier.
-fn unquote(s str) str
-    t := s.trim()
-    cs := t.chars()
-    if cs.len() >= 2 and (cs[0] == '"' or cs[0] == '`' or cs[0] == '[' or cs[0] == '\'')
-        return cs[1..cs.len() - 1].join("")
-    t
+## Adds a key, unless an earlier one is over the same columns: SQLite makes one index for both.
+fn Shape.key(mut self, k Key)
+    for old in self.keys
+        if old.cols == k.cols and old.other == k.other
+            return
+    self.keys.push(k)
 
 ## An INTEGER as the REAL it was stored from; any other value as it is.
 fn to_real(v SqlValue) SqlValue
@@ -663,14 +853,23 @@ fn to_real(v SqlValue) SqlValue
 ## rowid (the file stores NULL there), and an integral value of a REAL column,
 ## which the file stores as an integer, is a `Real` again (std.sqlite.9).
 fn fix_row(r Row, cols List[Col]) Row
-    mut cs := r.cols
-    for i in 0..cs.len()
-        if i >= cols.len()
+    mut cs := List[SqlValue]()
+    mut i := 0
+    for c in cols
+        if i >= r.cols.len()
             break
-        if cols[i].alias and cs[i].is_null()
-            cs[i] = SqlValue.Int(n: r.rowid)
-        elif cols[i].real
-            cs[i] = to_real(cs[i])
+        # The file leaves a VIRTUAL generated column out, so the values after it are one place early.
+        if c.virt
+            cs.push(SqlValue.Null)
+            continue
+        if c.alias and r.cols[i].is_null()
+            cs.push(SqlValue.Int(n: r.rowid))
+        elif c.real
+            cs.push(to_real(r.cols[i]))
+        else
+            cs.push(r.cols[i])
+        i += 1
+    cs.extend(r.cols[i..r.cols.len()])
     Row(rowid: r.rowid, cols: cs)
 
 ## The column names of `table`, in declaration order (std.sqlite.8). A column
@@ -678,7 +877,7 @@ fn fix_row(r Row, cols List[Col]) Row
 pub fn Database.columns(self, table str) List[str] ! SqliteError
     e := self.find_entry("table", table)?
     mut out := List[str]()
-    for c in parse_cols(e.sql)
+    for c in shape_of(e.sql).cols
         out.push(c.name)
     out
 
@@ -686,8 +885,9 @@ pub fn Database.columns(self, table str) List[str] ! SqliteError
 ## column was added with ALTER TABLE has fewer values than the table has columns.
 pub fn Database.scan(self, table str) List[Row] ! SqliteError
     e := self.find_entry("table", table)?
-    rows := self.walk_table(e.root, 0)?
-    cols := parse_cols(e.sql)
+    mut w := self.walk()
+    rows := self.walk_table(e.root, 0, mut w)?
+    cols := shape_of(e.sql).cols
     mut out := List[Row]()
     for r in rows
         out.push(fix_row(r, cols))
@@ -699,12 +899,13 @@ pub fn Database.get(self, table str, rowid int) Row? ! SqliteError
     e := self.find_entry("table", table)?
     found := self.find_row(e.root, rowid, 0)?
     r := found else return none
-    fix_row(r, parse_cols(e.sql))
+    fix_row(r, shape_of(e.sql).cols)
 
 ## How many rows `table` has (std.sqlite.5). It counts cells and decodes no row.
 pub fn Database.count(self, table str) int ! SqliteError
     e := self.find_entry("table", table)?
-    self.count_table(e.root, 0)
+    mut w := self.walk()
+    self.count_table(e.root, 0, mut w)
 
 ## Every entry of the index `name`, in the index's key order (std.sqlite.7).
 ## `cols` holds the indexed columns, `rowid` the row each entry points at. A
@@ -713,19 +914,18 @@ pub fn Database.count(self, table str) int ! SqliteError
 ## have no text, so they give the stored integers.
 pub fn Database.index_entries(self, name str) List[Row] ! SqliteError
     e := self.find_entry("index", name)?
-    rows := self.walk_index(e.root, 0)?
+    mut w := self.walk()
+    rows := self.walk_index(e.root, 0, mut w)?
     tab := self.find_entry("table", e.table) else return rows
-    tcols := parse_cols(tab.sql)
+    tcols := shape_of(tab.sql).cols
     mut flags := List[bool]()
-    for one in split_defs(e.sql)
-        c := parse_col(one) else
-            flags.push(false)
-            continue
-        mut real := false
-        for tc in tcols
-            if tc.real and tc.name.to_lower() == c.name.to_lower()
-                real = true
-        flags.push(real)
+    ts := tokens(e.sql)
+    mut open := 0
+    while open < ts.len() and not ts[open].is("(")
+        open += 1
+    for part in group_parts(ts, open)
+        c := col_named(tcols, part[0].text)
+        flags.push(c >= 0 and tcols[c].real and key_col(part).plain)
     mut out := List[Row]()
     for r in rows
         mut cs := r.cols
@@ -815,6 +1015,9 @@ pub fn Row.line(self, sep str) str
 ## The page size of a file this module writes.
 PAGE := 4096
 
+## What `next_id` gives after the largest rowid.
+NO_ROWID := -9223372036854775807 - 1
+
 ## SQLite's version number written in the header (3.53.1).
 VERSION_NUMBER := 3053001
 
@@ -839,6 +1042,7 @@ struct Tbl
     rows List[Row]
     alias int
     autoinc bool
+    strict bool
 
 ## A database being built or changed in memory (std.sqlite.15).
 pub struct Writer
@@ -959,11 +1163,21 @@ fn cmp_float(a float, b float) int
         return 1
     0
 
-fn num_of(v SqlValue) float
-    match v
-        SqlValue.Int(n) => n.to_float()
-        SqlValue.Real(x) => x
-        SqlValue.Null | SqlValue.Text(_) | SqlValue.Blob(_) => 0.0
+## The integer a REAL is equal to, when there is one: 2.0 and 2 are one key, and so are -0.0 and 0.
+fn whole(x float) int?
+    if x >= -9223372036854775808.0 and x < 9223372036854775808.0 and x == x.floor()
+        return x.to_int()
+    none
+
+## An integer against a REAL, exactly: above 2 to the 53rd power a float cannot hold every integer.
+fn cmp_mixed(n int, x float) int
+    if x >= 9223372036854775808.0
+        return -1
+    if x < -9223372036854775808.0
+        return 1
+    low := x.floor()
+    c := cmp_int(n, low.to_int())
+    if c == 0 and x > low then -1 else c
 
 ## NULL, then numbers, then text, then blobs; numbers by value, text and blobs by their bytes.
 fn cmp_val(a SqlValue, b SqlValue) int
@@ -976,11 +1190,13 @@ fn cmp_val(a SqlValue, b SqlValue) int
         SqlValue.Int(x) =>
             match b
                 SqlValue.Int(y) => cmp_int(x, y)
-                SqlValue.Null | SqlValue.Real(_) | SqlValue.Text(_) | SqlValue.Blob(_) => cmp_float(
-                    x.to_float(),
-                    num_of(b),
-                )
-        SqlValue.Real(x) => cmp_float(x, num_of(b))
+                SqlValue.Real(y) => cmp_mixed(x, y)
+                SqlValue.Null | SqlValue.Text(_) | SqlValue.Blob(_) => 0
+        SqlValue.Real(x) =>
+            match b
+                SqlValue.Int(y) => -cmp_mixed(y, x)
+                SqlValue.Real(y) => cmp_float(x, y)
+                SqlValue.Null | SqlValue.Text(_) | SqlValue.Blob(_) => 0
         SqlValue.Text(s) =>
             t := b.text_of()
             if s < t
@@ -1270,59 +1486,6 @@ fn zeros_page() bytes
         xs.push_u8(0)
     bytes.from_list(xs)
 
-## `s` without the keyword `kw` at its start (case does not matter), or `none`.
-fn strip_kw(s str, kw str) str?
-    t := s.trim_start()
-    if not t.to_upper().starts_with(kw)
-        return none
-    rest := t.slice(kw.len())
-    if rest != "" and rest.chars()[0].is_alnum()
-        return none
-    rest
-
-## The identifier at the start of `s`, quoted or bare, and the text after it.
-fn read_ident(s str)(str, str)
-    cs := s.trim_start().chars()
-    if cs.len() == 0
-        return ("", "")
-    first := cs[0]
-    mut j := 1
-    if first == '"' or first == '`' or first == '[' or first == '\''
-        close := if first == '[' then ']' else first
-        while j < cs.len() and cs[j] != close
-            j += 1
-        after := if j < cs.len() then j + 1 else j
-        return (cs[1..j].join(""), cs[after..cs.len()].join(""))
-    j = 0
-    while j < cs.len() and not cs[j].is_space() and cs[j] != '(' and cs[j] != '.'
-        j += 1
-    (cs[0..j].join(""), cs[j..cs.len()].join(""))
-
-## Like `read_ident`, dropping a `schema.` prefix.
-fn read_qualified(s str)(str, str)
-    first := read_ident(s)
-    if first.1.starts_with(".")
-        return read_ident(first.1.slice(1))
-    first
-
-## `s` without `IF NOT EXISTS` at its start, when it has it.
-fn skip_if_not_exists(s str) str
-    a := strip_kw(s, "IF") else return s
-    b := strip_kw(a, "NOT") else return s
-    c := strip_kw(b, "EXISTS") else return s
-    c
-
-## The name of the table a CREATE TABLE text makes (std.sqlite.16).
-fn table_name(sql str) str ! SqliteError
-    c := strip_kw(sql, "CREATE") else return bad(SqliteKind.Misuse, "not a CREATE TABLE statement")
-    if strip_kw(c, "TEMP") != none or strip_kw(c, "TEMPORARY") != none
-        return bad(SqliteKind.Unsupported, "temporary tables are not written")
-    t := strip_kw(c, "TABLE") else return bad(SqliteKind.Misuse, "not a CREATE TABLE statement")
-    name := read_qualified(skip_if_not_exists(t))
-    if name.0 == ""
-        return bad(SqliteKind.Misuse, "the table has no name")
-    name.0
-
 fn Writer.tab_idx(self, name str) int
     want := name.to_lower()
     for i in 0..self.tabs.len()
@@ -1361,77 +1524,69 @@ pub fn create() Writer
         app_id: 0,
     )
 
-## The key of an entry for a unique index: the indexed values as a record in hex, or
-## "" when one of them is NULL (NULLs are never equal, so such a row never conflicts).
+fn key_val(v SqlValue) SqlValue
+    match v
+        SqlValue.Real(x) =>
+            n := whole(x) else return v
+            SqlValue.Int(n: n)
+        SqlValue.Null | SqlValue.Int(_) | SqlValue.Text(_) | SqlValue.Blob(_) => v
+
+## The key of an entry for a unique index: the indexed values as a record in hex, a whole REAL as
+## the integer it equals, or "" when one of them is NULL (NULLs are never equal, so such a row never conflicts).
 fn unique_key(cols List[SqlValue], at List[int]) str
     mut sel := List[SqlValue]()
     for c in at
         if cols[c].is_null()
             return ""
-        sel.push(cols[c])
+        sel.push(key_val(cols[c]))
     encode_record(sel).hex()
 
 ## Registers the table of a CREATE TABLE text with the automatic indexes of its
 ## UNIQUE and PRIMARY KEY constraints and, for AUTOINCREMENT, `sqlite_sequence`.
 fn Writer.register_table(mut self, sql str) int ! SqliteError
-    up := sql.to_upper()
-    if up.contains("WITHOUT ROWID") or up.contains("VIRTUAL") or up.contains(" AS SELECT")
+    sh := shape_of(sql)
+    if sh.temp
+        return bad(SqliteKind.Unsupported, "temporary tables are not written")
+    if not sh.ok
+        return bad(SqliteKind.Misuse, "not a CREATE TABLE statement")
+    if not sh.plain
         return bad(SqliteKind.Unsupported, "only plain rowid tables are written")
-    name := table_name(sql)?
+    name := sh.name
     if self.tab_idx(name) >= 0
         return bad(SqliteKind.Misuse, "table {name} already exists")
-    cols := parse_cols(sql)
-    if cols.len() == 0
+    if sh.cols.len() == 0
         return bad(SqliteKind.Misuse, "table {name} has no columns")
-    mut alias := -1
-    mut autoinc := false
-    for i in 0..cols.len()
-        if cols[i].alias
-            alias = i
-            autoinc = cols[i].auto
+    for c in sh.cols
+        if c.virt
+            return bad(SqliteKind.Unsupported, "{name}.{c.name} is a VIRTUAL generated column")
+    for k in sh.keys
+        if k.other
+            return bad(
+                SqliteKind.Unsupported,
+                "a key of table {name} has a collation other than BINARY",
+            )
     self.tabs.push(Tbl(
         name: name,
         sql: sql,
-        cols: cols,
+        cols: sh.cols,
         rows: List[Row](),
-        alias: alias,
-        autoinc: autoinc,
+        alias: sh.alias,
+        autoinc: sh.autoinc,
+        strict: sh.strict,
     ))
     ti := self.tabs.len() - 1
-    mut n := 0
-    for one in split_defs(sql)
-        mut at := List[int]()
-        if col := parse_col(one)
-            if col.alias
-                continue
-            if col.pk or col.uniq
-                at.push(self.col_idx(ti, col.name))
-        else
-            for kw in ["PRIMARY", "UNIQUE"]
-                names := constraint_cols(one, kw)
-                if names.len() > 0
-                    for nm in names
-                        at.push(self.col_idx(ti, nm))
-                    if kw == "PRIMARY" and at.len() == 1 and at[0] == alias
-                        at = List[int]()
-                    break
-        if at.len() == 0 or at.contains(-1)
-            continue
-        n += 1
-        mut flags := List[bool]()
-        for c in at
-            flags.push(false)
+    for n in 0..sh.keys.len()
         self.idxs.push(Idx(
-            name: "sqlite_autoindex_{name}_{n}",
+            name: "sqlite_autoindex_{name}_{n + 1}",
             tbl: name,
-            cols: at,
-            desc: flags,
+            cols: sh.keys[n].cols,
+            desc: sh.keys[n].desc,
             unique: true,
             auto: true,
             sql: "",
             seen: Map[str, int](),
         ))
-    if autoinc and self.tab_idx("sqlite_sequence") < 0
+    if sh.autoinc and self.tab_idx("sqlite_sequence") < 0
         self.register_table("CREATE TABLE sqlite_sequence(name,seq)")?
     ti
 
@@ -1440,8 +1595,7 @@ fn Writer.register_table(mut self, sql str) int ! SqliteError
 ## `Unsupported`; a name in use, or starting `sqlite_`, is `Misuse`.
 pub fn Writer.create_table(mut self, sql str) ! SqliteError
     text := sql.trim()
-    name := table_name(text)?
-    if name.to_lower().starts_with("sqlite_")
+    if shape_of(text).name.to_lower().starts_with("sqlite_")
         return bad(SqliteKind.Misuse, "table names starting with sqlite_ are reserved")
     self.register_table(text)?
 
@@ -1450,20 +1604,17 @@ pub fn Writer.create_table(mut self, sql str) ! SqliteError
 ## expression is `Unsupported`. A UNIQUE index over rows that repeat a key is `Constraint`.
 pub fn Writer.create_index(mut self, sql str) ! SqliteError
     text := sql.trim()
-    up := text.to_upper()
-    if up.contains("WHERE")
+    ts := tokens(text)
+    distinct := at_word(ts, 1, "UNIQUE")
+    kw := if distinct then 2 else 1
+    if not at_word(ts, 0, "CREATE") or not at_word(ts, kw, "INDEX")
+        return bad(SqliteKind.Misuse, "not a CREATE INDEX statement")
+    id := name_at(ts, after_exists(ts, kw + 1))
+    if not at_word(ts, id.1, "ON")
+        return bad(SqliteKind.Misuse, "not a CREATE INDEX statement")
+    tb := name_at(ts, id.1 + 1)
+    if at_word(ts, skip_group(ts, tb.1), "WHERE")
         return bad(SqliteKind.Unsupported, "partial indexes are not written")
-    head := strip_kw(text, "CREATE") else return bad(
-        SqliteKind.Misuse,
-        "not a CREATE INDEX statement",
-    )
-    uq := strip_kw(head, "UNIQUE")
-    distinct := uq != none
-    kw := (uq else head)
-    i1 := strip_kw(kw, "INDEX") else return bad(SqliteKind.Misuse, "not a CREATE INDEX statement")
-    id := read_qualified(skip_if_not_exists(i1))
-    on := strip_kw(id.1, "ON") else return bad(SqliteKind.Misuse, "not a CREATE INDEX statement")
-    tb := read_qualified(on)
     name := id.0
     tbl := tb.0
     if name == "" or tbl == ""
@@ -1475,25 +1626,18 @@ pub fn Writer.create_index(mut self, sql str) ! SqliteError
     ti := self.need_tab(tbl)?
     mut cols := List[int]()
     mut desc := List[bool]()
-    for item in split_defs(text)
-        ws := item.trim().words()
-        if ws.len() == 0
-            continue
-        c := self.col_idx(ti, unquote(ws[0]))
-        if c < 0
+    for part in group_parts(ts, tb.1)
+        kc := key_col(part)
+        c := self.col_idx(ti, kc.name)
+        if c < 0 or not kc.plain
             return bad(
                 SqliteKind.Unsupported,
-                "index {name}: {ws[0]} is not a column (expression indexes are not written)",
+                "index {name}: {kc.name} is not a column (expression indexes are not written)",
             )
-        mut d := false
-        for k in 1..ws.len()
-            w := ws[k].to_upper()
-            if w == "DESC"
-                d = true
-            if w == "COLLATE" and k + 1 < ws.len() and ws[k + 1].to_upper() != "BINARY"
-                return bad(SqliteKind.Unsupported, "index {name}: only BINARY collation is written")
+        if (if kc.coll == "" then self.tabs[ti].cols[c].coll else kc.coll != "BINARY")
+            return bad(SqliteKind.Unsupported, "index {name}: only BINARY collation is written")
         cols.push(c)
-        desc.push(d)
+        desc.push(kc.desc)
     if cols.len() == 0
         return bad(SqliteKind.Misuse, "index {name} has no columns")
     mut seen := Map[str, int]()
@@ -1577,10 +1721,10 @@ fn apply_aff(v SqlValue, aff int) SqlValue
             else
                 v
         SqlValue.Real(x) =>
-            if (aff == 3 or aff == 2) and x == x.floor() and x > -9.0e18 and x < 9.0e18
-                SqlValue.Int(n: x.to_int())
-            else
-                v
+            # SQLite keeps -0.0, whose sign an integer has no place for, and -(2 to the 63rd power).
+            n := whole(x) else return v
+            keep := (n == 0 and 1.0 / x < 0.0) or x == -9223372036854775808.0
+            if (aff == 3 or aff == 2) and not keep then SqlValue.Int(n: n) else v
         SqlValue.Text(s) =>
             if aff == 3 or aff == 2 or aff == 4
                 num := text_number(s) else return v
@@ -1615,6 +1759,10 @@ fn Writer.last_rowid(self, ti int) int
         return 0
     self.tabs[ti].rows[n - 1].rowid
 
+## The rowid after `n`, or `NO_ROWID` after the largest.
+fn next_id(n int) int
+    if n == 9223372036854775807 then NO_ROWID else n + 1
+
 fn Writer.seq_of(self, name str) int
     st := self.tab_idx("sqlite_sequence")
     if st < 0
@@ -1630,19 +1778,22 @@ fn Writer.set_seq(mut self, name str, seq int) ! SqliteError
         if self.tabs[st].rows[i].cols[0] == SqlValue.Text(s: name)
             self.tabs[st].rows[i].cols[1] = SqlValue.Int(n: seq)
             return
-    rid := self.last_rowid(st) + 1
+    rid := next_id(self.last_rowid(st))
+    if rid == NO_ROWID
+        return bad(SqliteKind.Constraint, "sqlite_sequence has no rowid left")
     self.put_row(st, rid, [SqlValue.Text(s: name), SqlValue.Int(n: seq)])?
 
 ## Checks the unique indexes and the rowid, then stores the row (cols as stored: alias column NULL).
 fn Writer.put_row(mut self, ti int, rid int, cols List[SqlValue]) ! SqliteError
     tname := self.tabs[ti].name
     pos := self.row_pos(ti, rid)
+    a := self.tabs[ti].alias
     if pos < self.tabs[ti].rows.len() and self.tabs[ti].rows[pos].rowid == rid
-        return bad(SqliteKind.Constraint, "UNIQUE constraint failed: {tname}.rowid")
+        col := if a >= 0 then self.tabs[ti].cols[a].name else "rowid"
+        return bad(SqliteKind.Constraint, "UNIQUE constraint failed: {tname}.{col}")
     mut keys := List[str]()
     let_vals := cols
     mut full := let_vals
-    a := self.tabs[ti].alias
     if a >= 0
         full[a] = SqlValue.Int(n: rid)
     for k in 0..self.idxs.len()
@@ -1676,6 +1827,18 @@ fn Writer.drop_at(mut self, ti int, pos int)
                 self.idxs[k].seen.remove(key)
     self.tabs[ti].rows.remove_at(pos)
 
+fn type_word(v SqlValue) str
+    match v
+        SqlValue.Null => "NULL"
+        SqlValue.Int(_) => "INT"
+        SqlValue.Real(_) => "REAL"
+        SqlValue.Text(_) => "TEXT"
+        SqlValue.Blob(_) => "BLOB"
+
+## May a column of a STRICT table whose type is `ty` hold `v`?
+fn fits_strict(v SqlValue, ty str) bool
+    ty == "ANY" or type_word(v) == (if ty == "INTEGER" then "INT" else ty)
+
 ## Applies affinity to `vals` and returns the rowid the row gets (the alias column's
 ## value, else `dflt`) and the values as stored (std.sqlite.18).
 fn Writer.prepare(self, ti int, vals List[SqlValue], dflt int)(int, List[SqlValue]) ! SqliteError
@@ -1698,7 +1861,8 @@ fn Writer.prepare(self, ti int, vals List[SqlValue], dflt int)(int, List[SqlValu
             )
         if i == a
             if not v.is_null()
-                rid = rowid_of(v) else return bad(
+                whole_num := if rank_of(vals[i]) == 1 then key_val(vals[i]) else v
+                rid = rowid_of(whole_num) else return bad(
                     SqliteKind.Misuse,
                     "datatype mismatch: {tname}.{self.tabs[ti].cols[i].name} is an integer primary key",
                 )
@@ -1709,6 +1873,10 @@ fn Writer.prepare(self, ti int, vals List[SqlValue], dflt int)(int, List[SqlValu
                 SqliteKind.Constraint,
                 "NOT NULL constraint failed: {tname}.{self.tabs[ti].cols[i].name}",
             )
+        c := self.tabs[ti].cols[i]
+        if self.tabs[ti].strict and not v.is_null() and not fits_strict(v, c.ty)
+            why := "cannot store {type_word(v)} value in {c.ty} column {tname}.{c.name}"
+            return bad(SqliteKind.Constraint, why)
         stored.push(v)
     (rid, stored)
 
@@ -1724,7 +1892,10 @@ pub fn Writer.insert(mut self, table str, vals List[SqlValue]) int ! SqliteError
         seq := self.seq_of(tname)
         if seq > base
             base = seq
-    p := self.prepare(ti, vals, base + 1)?
+    p := self.prepare(ti, vals, next_id(base))?
+    al := self.tabs[ti].alias
+    if next_id(base) == NO_ROWID and (al < 0 or vals[al].is_null())
+        return bad(SqliteKind.Constraint, "table {tname} has no rowid left after {base}")
     self.put_row(ti, p.0, p.1)?
     if self.tabs[ti].autoinc and p.0 > self.seq_of(tname)
         self.set_seq(tname, p.0)?
@@ -1890,12 +2061,13 @@ pub fn Writer.database(self) Database ! SqliteError
 ## index is `Unsupported`.
 pub fn Database.edit(self) Writer ! SqliteError
     mut w := create()
-    w.cookie = self.data.u32_be(40) + 1
+    w.cookie = (self.data.u32_be(40) + 1) & 4294967295
     w.user_version = self.data.i32_be(60)
     w.app_id = self.data.u32_be(68)
     for e in self.entries
         if e.kind == "table" and e.root > 0 and e.sql != ""
-            raw := self.walk_table(e.root, 0)?
+            mut wk := self.walk()
+            raw := self.walk_table(e.root, 0, mut wk)?
             mut ti := w.tab_idx(e.name)
             if ti < 0
                 ti = w.register_table(e.sql)?

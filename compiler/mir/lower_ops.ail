@@ -267,7 +267,7 @@ fn Lower.lower_binary_plain(
     # type.opt.9: a local still waiting for its type takes it from the other operand.
     if self.open_opt_name(lhs)
         return self.open_left_binary(o, lhs, rhs, pos, want)
-    a := lower_value(lhs, operand_want(o, want))?
+    a := operand_apart(lhs, lower_value(lhs, operand_want(o, want))?, rhs)
     self.settle_operand(rhs, a.ty)
     b := lower_value(rhs, a.ty)?
     self.binary(o, a, b, pos)
@@ -290,12 +290,13 @@ fn Lower.int_method(mut self, r Val, name str, npos ast.Pos, vs List[Val]) Val?
         if vs.len() == 0
             f := if r.ty == Ty.Sized("u64") then "rt.fmt_u64" else "rt.fmt_int"
             return Val(id: call(f, [r.id], Ty.Str), ty: Ty.Str)
-        k := int_arg(vs[0], name, npos)?
+        # A literal radix was typed by the receiver; a sized value holds the number as an `int` does.
+        k := if vs[0].ty.is_sized() then vs[0].id else int_arg(vs[0], name, npos)?
         check_radix(k, npos)
         f := if r.ty == Ty.Sized("u64") then "rt.fmt_radix_u" else "rt.fmt_radix"
         return Val(id: call(f, [r.id, k], Ty.Str), ty: Ty.Str)
-    # type.num.14: the digits of an unsigned value are the `int` ones.
-    if name == "to_hex" and vs.len() == 0 and r.ty.is_sized() and sized_lo(sized_kind(r.ty)) == 0
+    # type.num.14: the digits are the `int` ones (a signed value is sign-extended, so `-` and magnitude).
+    if name == "to_hex" and vs.len() == 0 and r.ty.is_sized()
         return Val(id: call("rt.fmt_hex", [r.id], Ty.Str), ty: Ty.Str)
     if r.ty != Ty.Int
         return unsupported(npos, "`.{name}()` on `{r.ty.name()}`")

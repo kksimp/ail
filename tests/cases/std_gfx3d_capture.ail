@@ -1,0 +1,89 @@
+## The scene as surroundings (std.gfx3d.57): `Renderer.capture` draws what is
+## seen from a place as the six pictures `add_environment` takes, so a shiny
+## thing there mirrors the scene, and `update_environment` replaces them.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    # A wall on each side of the middle: +x red, -x dark red, +y blue, -y
+    # brown, +z green, -z white. A yellow block on the +x wall, up and
+    # towards +z.
+    mut items := List[gfx3d.Instance]()
+    for k, color in [0xff0000, 0x800000, 0x0000ff, 0x604020, 0x00ff00, 0xffffff].enumerate()
+        d := gfx3d.cube_towards(k, 0.5, 0.5)
+        wide := gfx3d.v3(
+            if d.x != 0.0 then 0.2 else 12.0,
+            if d.y != 0.0 then 0.2 else 12.0,
+            if d.z != 0.0 then 0.2 else 12.0,
+        )
+        items.push(gfx3d.Instance(mesh: box, at: d.times(5.0), color: color, scale: wide))
+    items.push(gfx3d.Instance(mesh: box, at: gfx3d.v3(4.5, 1.5, 1.5), color: 0xffff00))
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 0.0, 3.0), origin, 60.0, 1.0),
+        items,
+        0x000000,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 1.0, diffuse: 0.0)
+    faces := r.capture(scene, origin, size: 32)?
+    for k, face in faces.enumerate()
+        print("side {k}: {face.width} wide, its middle {face.pixel(16, 16).to_hex()}")
+    # One side a frame, for a game that spreads them, is the same six.
+    mut same := true
+    for k in 0..6
+        one := r.capture_side(scene, origin, k, size: 32)?
+        if one.pixels != faces[k].pixels
+            same = false
+    print("a side at a time: {same}")
+    # The block is where `cube_side` says its direction lands.
+    side, s, t := gfx3d.cube_side(gfx3d.v3(4.0, 1.5, 1.5))
+    print("the block: side {side} at {(s * 32.0).to_int()},{(t * 32.0).to_int()} is {faces[side].pixel((s * 32.0).to_int(), (t * 32.0).to_int()).to_hex()}")
+    # A mirror box in the middle, turned an eighth, seen from +z: its right
+    # face shows the +x wall and its left face the -x wall.
+    around := r.add_environment(faces)
+    mut mirror := scene
+    mirror.items.push(gfx3d.Instance(
+        mesh: box,
+        at: origin,
+        color: 0x000000,
+        turn: 0.7853982,
+        shine: 1.0,
+        gloss: 64.0,
+    ))
+    mirror.environment = around
+    mirror.light.mirror = 4.0
+    seen := r.render(mirror, 64, 64)?
+    print("the mirror: right {seen.pixel(38, 32).to_hex()} left {seen.pixel(25, 32).to_hex()}")
+    # As `reflections` they leave the sky to `environment`: the mirror shows
+    # the walls, and past the walls' corners the sky is its own picture.
+    mut skies := List[image.Image]()
+    for _ in 0..6
+        sky := image.solid(4, 4, 0x204060ff) else err
+            return render.RenderError(why: err.why)
+        skies.push(sky)
+    mut both := mirror
+    both.environment = r.add_environment(skies)
+    both.sky = true
+    both.reflections = around
+    both.items = [mirror.items[0], mirror.items[1], mirror.items[7]]
+    split := r.render(both, 64, 64)?
+    print("with reflections: the mirror {split.pixel(38, 32).to_hex()}, the sky {split.pixel(32, 2).to_hex()}")
+    # The walls change color and the surroundings are drawn again.
+    for k in 0..6
+        scene.items[k].color = 0x00ffff
+    r.update_environment(around, r.capture(scene, origin, size: 32)?)?
+    again := r.render(mirror, 64, 64)?
+    print("after update_environment: right {again.pixel(38, 32).to_hex()}")
+    # Nearer than `near` nothing is drawn: a box around the place is left out.
+    scene.items.push(gfx3d.Instance(mesh: box, at: origin, color: 0xff00ff))
+    hidden := r.capture(scene, origin, size: 8, near: 1.0)?
+    print("from inside a box, near 1: {hidden[0].pixel(4, 4).to_hex()}")
+    white := image.solid(2, 2, 0xffffffff) else err
+        return render.RenderError(why: err.why)
+    flat := r.add_texture(white)
+    r.update_environment(flat, faces) else err
+        print(err.why)

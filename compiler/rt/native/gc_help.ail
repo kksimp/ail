@@ -1,0 +1,151 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## Mark helpers (ADR 1761). A program with one thread (it starts
+## no tasks, or has not started one yet) marked alone: 50 ms and more for a
+## few million small objects. Once a pause has passed `GCH_MIN_PAUSE` on a
+## heap of `GCP_MIN_HEAP` bytes, up to `GCH_MAX` threads are started that do
+## nothing but help mark (gc_par.ail): they sleep on a word between
+## collections, hold no heap pointer outside a mark, allocate nothing and run
+## no program code. The program stays single-threaded for every other purpose
+## (`MULTI` is 0), so its allocation and its lazy sweep are as before. Once
+## the program has threads of its own, those help instead (`gc_par_mark`,
+## task.ail).
+
+## What a helper's thread is started with, so that `worker_main` tells it
+## from a pool worker (task.ail): `GCH_IDX` plus its number.
+GCH_IDX := 1048576
+
+## The most helpers: the collector marks too, and a game leaves cores for its card's driver.
+GCH_MAX := 3
+## A helper's stack on Linux; the mark loop does not recurse.
+GCH_STACK := 262144
+## The helpers' block: how many run, the word they sleep on (it counts the
+## marks), the Windows start handshake, a scratch buffer, the mark stacks
+## (the collector's first; `G_STEP` apart, so that no two share a cache line:
+## each thread writes its count at every object).
+G_N := 0
+G_SEQ := 8
+G_NEW := 16
+G_NEWI := 24
+G_BUF := 64
+G_ST := 256
+G_STEP := 256
+GCH_BLOCK := 4096
+
+## The cores this process may run on.
+fn gch_cores(b int) int
+    if target() == 3
+        return import_call("GetActiveProcessorCount", 65535, 0, 0, 0)
+    if target() == 2
+        return import_call("_sysconf", 58, 0, 0, 0)
+    r := syscall(if target() == 0 then 204 else 123, 0, 128, b + G_BUF, 0, 0, 0)
+    mut n := 0
+    if r > 0
+        for i in 0..r
+            mut bits := load8(b + G_BUF + i)
+            while bits != 0
+                n += bits.bit_and(1)
+                bits = bits.shr(1)
+            store8(b + G_BUF + i, 0)
+    n
+
+## Start helper `idx`; false when the system refuses.
+fn gch_thread(b int, idx int) bool
+    if target() == 3
+        store64(b + G_NEWI, idx)
+        atomic_store(b + G_NEW, 1)
+        h := import_call("CreateThread", 0, GCH_STACK, fn_addr("rt.gch_win_entry"), 0, 65536, 0)
+        if h == 0
+            atomic_store(b + G_NEW, 0)
+            return false
+        import_call("CloseHandle", h, 0, 0, 0)
+        while atomic_load(b + G_NEW) != 0
+            import_call("SwitchToThread", 0, 0, 0, 0)
+        return true
+    if target() == 2
+        return import_call("_pthread_create", b + G_BUF, 0, fn_addr("rt.gch_entry"), idx) == 0
+    stack := sys_mmap(GCH_STACK)
+    if stack < 0
+        return false
+    clone(stack + GCH_STACK - 64, GCH_IDX + idx) >= 0
+
+## The start routine of a helper on macOS, at the class of the thread it helps.
+fn gch_entry(idx int) int
+    import_call("_pthread_set_qos_class_self_np", 33, 0, 0, 0)
+    gch_main(idx)
+    0
+
+## The same on Windows, which hands the routine nothing this reads: the index
+## comes from the block, and `gch_thread` waits until it was read.
+fn gch_win_entry() int
+    b := hs(H_GCH)
+    idx := load64(b + G_NEWI)
+    atomic_store(b + G_NEW, 0)
+    gch_main(idx)
+    0
+
+## Helper `idx`: sleep until a mark starts, help until it is done. The collector waits for `H_MIN`
+## to reach 0 before it goes on, so a helper that wakes late finds the phase
+## over and sleeps again.
+fn gch_main(idx int)
+    b := hs(H_GCH)
+    m := heap_state()
+    mut seen := 0
+    while true
+        s := atomic_load(b + G_SEQ)
+        if s == seen
+            futex_wait_raw(b + G_SEQ, s)
+            continue
+        seen = s
+        atomic_add(m + 8 * H_MIN, 1)
+        if atomic_load(global(GC_REQ)) == 2 and atomic_load(m + 8 * H_MDONE) == 0
+            gc_par_work_on(b + G_ST + G_STEP * idx)
+        atomic_add(m + 8 * H_MIN, -1)
+
+## The helpers' block, starting them when the program has earned them; 0 for none.
+fn gch_block() int
+    b := hs(H_GCH)
+    if b != 0
+        return if b < 0 then 0 else b
+    if hs(HG_PMAX) < GCH_MIN_PAUSE
+        return 0
+    made := sys_mmap(GCH_BLOCK)
+    if made < 0
+        hset(H_GCH, -1)
+        return 0
+    mut want := gch_cores(made) - 1
+    if want > GCH_MAX
+        want = GCH_MAX
+    hset(H_GCH, made)
+    mut n := 0
+    while n < want and gch_thread(made, n + 1)
+        n += 1
+    store64(made + G_N, n)
+    if n == 0
+        hset(H_GCH, -1)
+        return 0
+    made
+
+## Mark from the queued roots with the helpers (gc_par.ail); false leaves the
+## marking to `gc_drain`. For a program with one thread and the stop-the-world
+## collector only: the low-pause one marks in steps of its own.
+fn gch_mark() bool
+    if hs(26) != 0 or hs(H_GCMODE) != 0 or hs(H_TOP) - hs(H_BASE) < GCP_MIN_HEAP
+        return false
+    b := gch_block()
+    if b == 0
+        return false
+    gc_par_cut_roots()
+    m := heap_state()
+    was := atomic_load(global(GC_REQ))
+    atomic_store(m + 8 * H_MDONE, 0)
+    atomic_store(m + 8 * H_MBUSY, 0)
+    atomic_store(global(GC_REQ), 2)
+    atomic_add(b + G_SEQ, 1)
+    futex_wake_raw(b + G_SEQ, 2147483647)
+    gc_par_work_on(b + G_ST)
+    atomic_store(global(GC_REQ), was)
+    while atomic_load(m + 8 * H_MIN) != 0
+        gcp_yield()
+    true

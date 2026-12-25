@@ -69,7 +69,7 @@ fn main()
 ```
 
 **std.mysql.6** — `decode_column(body bytes) Column` reads a column definition: `name`, the type code `kind`,
-the `flags` (32 is UNSIGNED) and the `charset` (63 is binary). `decode_value(col Column, data bytes) Value` types
+the `flags` (32 is UNSIGNED), the `charset` (63 is binary) and the `decimals` after the point. `decode_value(col Column, data bytes) Value` types
 a column from its text form: the integer types and YEAR (1, 2, 3, 8, 9, 13) are `Int` (an unsigned BIGINT above
 the largest `int` stays `Text`); FLOAT and DOUBLE are `Real`; a string or BLOB type with the binary character set,
 BIT and GEOMETRY are `Blob`; every other type (DECIMAL, dates and times, JSON, ENUM, SET, text) is `Text` exactly
@@ -236,7 +236,7 @@ When the server answers the scrambled password with "perform full authentication
 
 #### More on std.mysql.2
 
-`frame(seq int, body bytes) bytes` is the 3-byte little-endian length of the body, the sequence number (one byte), then the body; a `Conn` splits a body of 16777215 bytes or more and joins such packets on reading. `split_packet(buf bytes) Packet?` is the first whole packet of `buf`, or `none` when more bytes are needed; it took `4 + p.body.len()` bytes. Command bodies: `encode_query(sql)` (COM_QUERY), `encode_prepare(sql)` (COM_STMT_PREPARE), `encode_stmt_close(id)`, `encode_ping()` and `encode_quit()`.
+`frame(seq int, body bytes) bytes` is the 3-byte little-endian length of the body, the sequence number (one byte), then the body; a `Conn` splits a body of 16777215 bytes or more and joins such packets on reading. `split_packet(buf bytes) Packet?` is the first whole packet of `buf`, or `none` when more bytes are needed; it took `4 + p.body.len()` bytes. Command bodies: `encode_query(sql)` (COM_QUERY), `encode_prepare(sql)` (COM_STMT_PREPARE), `encode_stmt_close(id)`, `encode_ping()` and `encode_quit()`. A packet from the server that ends before its fields do fails the call with kind `Protocol` and closes the `Conn`; the `decode_*` functions that return no error need a whole packet.
 
 #### More on std.mysql.3
 
@@ -252,7 +252,7 @@ An ERR packet there fails with kind `Server` and another protocol version with k
 
 #### More on std.mysql.7
 
-`decode_prepare_ok(body bytes) Stmt` reads the first packet of a prepare answer: `id`, `params` and `columns`. `encode_execute(id int, params List[Value]) bytes` is a COM_STMT_EXECUTE body for one run: the NULL bitmap, the types (`Null` NULL, `Bool` TINY, `Int` LONGLONG, `Real` DOUBLE, `Text` VAR_STRING, `Blob` BLOB), then the values. `decode_binary_row(cols, body bytes) List[Value]` reads a binary row: header byte 0, a NULL bitmap with an offset of two bits, then each value by its type: signed or unsigned TINY, SHORT, YEAR, LONG, INT24 and LONGLONG as `Int` (an unsigned BIGINT above the largest `int` as `Text`), FLOAT and DOUBLE as `Real`, dates, datetimes, timestamps and times as the `Text` MySQL prints (`2024-01-02 03:04:05.000250`, `-26:03:04`), any other type as `decode_value` gives.
+`decode_prepare_ok(body bytes) Stmt` reads the first packet of a prepare answer: `id`, `params` and `columns`. `encode_execute(id int, params List[Value]) bytes` is a COM_STMT_EXECUTE body for one run: the NULL bitmap, the types (`Null` NULL, `Bool` TINY, `Int` LONGLONG, `Real` DOUBLE, `Text` VAR_STRING, `Blob` BLOB), then the values. `decode_binary_row(cols, body bytes) List[Value]` reads a binary row: header byte 0, a NULL bitmap with an offset of two bits, then each value by its type: signed or unsigned TINY, SHORT, YEAR, LONG, INT24 and LONGLONG as `Int` (an unsigned BIGINT above the largest `int` as `Text`), FLOAT and DOUBLE as `Real`, dates, datetimes, timestamps and times as the `Text` MySQL prints (`2024-01-02 03:04:05.000250`, `-26:03:04`, with the column's `decimals` digits: a DATETIME(3) gives `03:04:05.120`), any other type as `decode_value` gives.
 
 #### More on std.mysql.8
 

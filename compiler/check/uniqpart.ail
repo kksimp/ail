@@ -1,0 +1,159 @@
+## The names a `match` arm binds to unique parts of the value matched (own.uniq.1-2). Such a name reads the
+## part where it is. The part can move away when the function owns the whole, a new value or a variable, and
+## no `drop` still needs it; the whole then moves with it.
+use ast
+
+## What the parts of the matched value `e` may do; none when `st` isn't unique.
+@allow("expr.match.3") fn Checker.parts_of(mut self, e ast.Expr, st Ty) Part?
+    if not is_unique(st)
+        return none
+    match e
+        Try(x, _, _) => self.parts_of(x, st)
+        OrElse(x, _, _) => self.parts_of(x, st)
+        Name(n, _) =>
+            kept := Part(root: n, why: "belongs to `{n}`", wholes: [])
+            l := local(n) else return kept
+            if is_capture(n)
+                return kept
+            if p := parts.get(n)
+                mut q := p
+                q.wholes.push(n)
+                return q
+            free := match l.how
+                Binding => true
+                MoveParam => true
+                SelfParam => prog.fns[cur_fn].receiver?.moved else false
+                _ => false
+            if free
+                return Part(root: n, why: "", wholes: [n])
+            kept
+        # `E.V` is a new value (type.enum.3).
+        Member(_, _, at) if (symbols.get(pos_key(at)) else "").starts_with("variant:") => Part(
+            root: "",
+            why: "",
+            wholes: [],
+        )
+        _ =>
+            root := place_root(e) else return Part(root: "", why: "", wholes: [])
+            Part(root: root, why: "belongs to `{root}`", wholes: [])
+
+## The arm's names begin: those of `names` bound to a unique part of the value `src` describes.
+fn Checker.bind_parts(mut self, src Part, st Ty, pat ast.Pattern, names List[Binding])
+    mut p := src
+    if p.why == ""
+        if t := self.part_dropped(st, pat)
+            p.why = "is part of a value with a cleanup of its own, `drop` of {show(t)}, which needs it"
+    for b in names
+        if b.name != "_" and is_unique(b.ty)
+            parts[b.name] = p
+            lent_at.add(pos_key(b.pos))
+
+fn Checker.end_parts(mut self, names List[Binding])
+    for b in names
+        parts.remove(b.name)
+
+## The first type that `pat` takes apart and that implements `Drop`.
+@allow("expr.match.3") fn Checker.part_dropped(self, t Ty, pat ast.Pattern) Ty?
+    mut subs := List[ast.Pattern]()
+    mut labels := List[str]()
+    mut name := ""
+    match pat
+        Variant(_, n, _, _) => name = n
+        Nested(_, n, fields, _) =>
+            name = n
+            subs = fields
+        StructPat(_, n, ls, fields, _) =>
+            name = n
+            labels = ls
+            subs = fields
+        _ => return none
+    if self.has_cleanup(t)
+        return t
+    mut fields := List[ast.Field]()
+    mut tys := List[Ty]()
+    match t
+        Struct(i, _) =>
+            fields = prog.structs[i].fields
+            tys = field_types[i]
+        Enum(i, _) =>
+            v := variant_index(i, name) else return none
+            fields = prog.enums[i].variants[v].fields
+            tys = variant_types[i][v]
+        _ => return none
+    for k in 0..subs.len()
+        at := if k < labels.len() then field_index(fields, labels[k]) else k
+        if at >= 0 and at < tys.len()
+            if d := self.part_dropped(tys[at], subs[k])
+                return d
+    none
+
+## Whether `t` implements `Drop` itself.
+@allow("expr.match.3") fn Checker.has_cleanup(self, t Ty) bool
+    d := std_drop else return false
+    for i in 0..prog.impls.len()
+        if impl_info[i].tr == d
+            same := match impl_info[i].target
+                Struct(a, _) =>
+                    match t
+                        Struct(b, _) => a == b
+                        _ => false
+                Enum(a, _) =>
+                    match t
+                        Enum(b, _) => a == b
+                        _ => false
+                _ => false
+            if same
+                return true
+    false
+
+## The part `n` moves away (own.uniq.2), or can't.
+fn Checker.take_part(mut self, n str, p Part, at ast.Pos, rule str)
+    if in_guard
+        err_help(
+            "own.move.3",
+            at,
+            "a guard can't move `{n}`: when the guard is false, the next arms still match the value",
+            "read `{n}` in the guard, and move it in the arm",
+        )
+        return
+    if p.why != ""
+        err_help(
+            "own.uniq.1",
+            at,
+            "`{n}` {p.why}, so it can't be moved out of it",
+            "read `{n}` where it is, or match a new value or a variable this function owns",
+        )
+        return
+    moved.push(Moved(pos: at, rule: rule, wholes: p.wholes))
+
+## `spawn f(a)`: a unique argument for a parameter that isn't `move` would be shared with the task, which
+## gets its own copy of every argument (conc.share.1, own.uniq.1).
+@allow("expr.match.3")
+fn Checker.spawned_unique(mut self, operand ast.Expr, args List[ast.Arg], key int)
+    f := match operand
+        Call(c, _, _) =>
+            match c
+                Name(n, _) => fns.get(n) else -1
+                TypeArgs(n, _, _) => fns.get(n) else -1
+                _ => -1
+        _ => targets.get(key) else -1
+    if f < 0 or f >= sigs.len()
+        return
+    sig := sigs[f]
+    for k in 0..args.len()
+        at := self.arg_slot(args[k], sig, k)
+        if at < 0 or at >= sig.params.len() or (at < sig.moves.len() and sig.moves[at])
+            continue
+        t := sig.params[at].ty
+        if is_unique(t)
+            name := if at < sig.names.len() then sig.names[at] else "x"
+            err_help(
+                "own.uniq.1",
+                expr_pos(args[k].value),
+                "a task works on its own copies of its arguments, and {show(t)} is unique, so it can't be copied",
+                "declare the parameter `move {name}` and write `move` before the argument: the task then owns the value",
+            )
+
+fn Checker.arg_slot(self, a ast.Arg, sig Sig, k int) int
+    l := a.label else return k
+    sig.names.index_of(l.name) else k

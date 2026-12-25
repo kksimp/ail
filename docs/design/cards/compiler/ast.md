@@ -51,6 +51,8 @@ pub enum ast.Literal
 pub fn ast.tail_else(ast.Expr, ast.Else) ast.Expr?  ## err.else.7 (ADR 1095): `e else return ...`, `else break` or `else continue`
 pub fn ast.expr_start(ast.Expr) ast.Pos  ## Where an expression starts, for the position of a tail `else` (err.else.7).
 pub fn ast.key_body(ast.Arg) ast.Expr  ## The body `e` of a key function `|x| e` written as an argument (expr.key.1):
+pub struct ast.MethodCall  ## A call `recv.name(...)`; `pos` is the name's position.
+pub fn ast.method_calls(ast.FnDecl) List[ast.MethodCall]  ## The method calls in `f`'s body and contracts, in source order of each part.
 pub fn ast.expr_names(ast.Expr, mut Set[str]) [mutates]  ## Add each name `e` reads to `out`.
 pub fn ast.stmt_names(ast.Stmt, mut Set[str]) [mutates]
 pub ast.NARROW_VALUE := 1  ## The use is an operand of arithmetic, an ordering or unary `-`, a range
@@ -75,4 +77,4 @@ pub fn ast.yield_value(ast.Stmt) ast.Expr?  ## The operand of `s` when it is `yi
 pub fn ast.has_yield(List[ast.Stmt]) bool  ## Whether a function body contains a `yield`, at any depth of its blocks:
 ```
 
-trimmed to fit 2000 tokens (~1830); dropped: private items, doc comments, parameter names, members, contracts and examples (docs past their first sentence)
+trimmed to fit 2000 tokens (~1910); dropped: private items, doc comments, parameter names, members, contracts and examples (docs past their first sentence)

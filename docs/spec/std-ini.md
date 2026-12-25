@@ -75,7 +75,9 @@ quote. *(ADR 1220)*
 `NAME` among the keys read earlier in the same file, or by the empty text when
 there is none. `${NAME:-text}` gives `text` when `NAME` is missing or empty.
 `$NAME` without braces and anything in a `'` value stay as written. An open
-`${` fails with `IniError`. *(ADR 1220)*
+`${` fails with `IniError`, and so does a file whose references add more than
+16 MiB (16 777 216 characters) in all, since a few lines that each repeat the
+one before can ask for gigabytes. *(ADR 1220)*
 
 ```ail rules=std.ini.5,std.ini.6,std.ini.7
 use std.ini
@@ -97,9 +99,10 @@ line break. Anything but an `Obj`, and an empty `Obj`, gives `""`. *(ADR 1220)*
 `std.ini.4` when reading it back bare would change it (it has outer blanks, or
 holds `"`, `\`, `;`, `#`, a line break or a tab, or starts with `'`). `Null` is
 an empty value. A `Bool`, `Num`, `Arr` or `Obj` inside a section, or an `Arr`
-at the top, is written as its JSON text, which reads back as a `Str`. Keys are
-written as given, so a key with `=`, `:` or a line break does not read back.
-*(ADR 1220)*
+at the top, is written as its JSON text, which reads back as a `Str`. A key
+with `=` or `:` does not read back. So that no key or section name can forge a
+line or a header, each line break in one is written as a space, and a key that
+starts with `[` has its `[`s written as `(`. *(ADR 1220)*
 
 ```ail rules=std.ini.8,std.ini.9
 use std.ini
@@ -122,7 +125,7 @@ section (in `parse_env`, anywhere), and a section opened twice, or on the name
 of a top-level key, fail with `IniError`. No later value silently replaces an
 earlier one. *(ADR 1220)*
 
-**std.ini.11** — A leading byte order mark is ignored, and `\r\n` is read as
+**std.ini.11** — A leading byte order mark is ignored (one elsewhere is text), and `\r\n` is read as
 `\n`. A tab or space around a key, a value or a header is dropped. *(ADR 1220)*
 
 **std.ini.12** — `IniError` is an error with `why str` and `line int` (1-based,

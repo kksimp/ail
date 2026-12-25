@@ -160,7 +160,7 @@ with `HostExited`. Headless `script` has no inbox. *(ADR 0861)*
 
 **std.app.19** — `Op.Shade(x, y, w, h, color, alpha float)` fills a rectangle with opacity `alpha` (0 to 1, clamped) over what is drawn. A host skips an op it doesn't know. *(ADR 0933)*
 
-**std.app.20** — A host sends `keyup` (a canvas's `id`, `text`, modifiers) when a key is released, and `key` carries `repeat` (auto-repeat) and `code` (the platform key code). A program that does not read them is unaffected; a host may omit both. *(ADR 0956)*
+**std.app.20** — A host sends `keyup` (a canvas's `id`, `text`, modifiers) when a key is released, and `key` carries `repeat` (auto-repeat) and `code` (the platform key code, `Event.code`). A program that does not read them is unaffected; a host may omit both. *(ADR 0956)*
 
 **std.app.21** — `trait App` has `lines(mut self) List[str]` (default empty).
 After each `update`, `run` sends every returned line to the host unchanged and
@@ -211,9 +211,11 @@ them. *(ADR 0983)*
 
 **std.app.31** — `start` and every `resize` carry `screen_w` and `screen_h`
 (floats, points: the main display's size) and `scale` (float: device pixels
-per point, `2` on a Retina display). A host reports the display it draws on
-by default (macOS `NSScreen.main`, Linux the primary GDK monitor, Windows the
-primary screen with its DPI); a headless event has all three `0`, and
+per point, `2` on a Retina display). The size is that of the display a host
+draws on by default (macOS `NSScreen.main`, Linux the primary GDK monitor,
+Windows the primary screen); `scale` is that of the display the window is on,
+and every canvas sends `resize` again, with the new `scale`, when the window
+goes to a display with another one. A headless event has all three `0`, and
 `app.event_from_json` reads them like any member. A host that cannot tell
 reports `0`, so a program must treat `scale == 0` as `1`. *(ADR 1017)*
 
@@ -278,6 +280,18 @@ constant. `event(kind)` makes it `0`. *(ADR 1034)*
 and to the screen); later lines never resize the window. The environment
 variable `AIL_APP_SIZE=WxH` overrides it. A host that cannot size its window
 ignores the field. *(ADR 1405)*
+
+**std.app.55** — `trait App` has `min_size(self) WindowSize?` (default `none`).
+When it is `some`, the `view` line carries `"min":{"w":W,"h":H}`, and the
+window cannot be made smaller than that many points (held to what the screen
+has room for, and never below the host's own minimum). A window that is smaller
+grows. *(ADR 1735)*
+
+**std.app.56** — `trait App` has `fullscreen(self) bool` (default `false`).
+While it is `true`, `view` lines carry `"fullscreen":true`, and the window
+covers its whole screen, with no title bar. A host acts when the value changes,
+so a player who leaves full screen by the system's own means stays out until
+the app asks again. The app binds its own keys for it. *(ADR 1735)*
 
 **std.app.36** — `Op.StrSpaced(x, y, text, font, size, fg, bold, italic,
 underline, spacing)` is `Str` with `spacing` (float, points, may be negative)

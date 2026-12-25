@@ -1,0 +1,287 @@
+## The large world of `world.ail` in a std.app window (std.gfx3d.9), to time
+## its frames as a game shows them: no copy of the picture back to the program,
+## and with `AIL_3D_FRAMES=ahead` a frame under way while the program goes on
+## (std.gfx3d.64). Each second it prints the frames shown, the frame times and
+## the renderer's own times on standard error.
+##
+##     AIL_WORLD="lit lampshadows" AIL_WORLD_SIZE=1920x1080 tools/app-host/macos/run.sh --native tools/job3d/worldwin.ail
+##
+## `AIL_WORLD` takes `lit` and `lampshadows` as `world.ail` does, and
+## `AIL_WORLD_ITEMS` the number of props (20000).
+use std.app
+use std.gc
+use std.gfx3d
+use std.gfx3d.render
+use std.gfx3d.viewport
+use std.image
+use std.time
+
+## A seeded sequence, the same on every machine.
+struct Dice
+    state int
+
+fn Dice.next(mut self) float
+    self.state = (self.state * 1103515245 + 12345) % 2147483648
+    (self.state / 256 % 65536).to_float() / 65536.0
+
+fn height(x float, z float) float
+    2.5 * (x * 0.031).sin() * (z * 0.027).cos() + 0.8 * (x * 0.11 + z * 0.07).sin()
+
+## A square of land `size` across with `n` by `n` squares, its corner at `x0`, `z0`.
+fn land(n int, size float, x0 float, z0 float) gfx3d.Mesh
+    mut positions := List[float]()
+    mut normals := List[float]()
+    mut uvs := List[float]()
+    mut indices := List[int]()
+    step := size / n.to_float()
+    for j in 0..n + 1
+        for i in 0..n + 1
+            x := i.to_float() * step
+            z := j.to_float() * step
+            positions.push(x)
+            positions.push(height(x0 + x, z0 + z))
+            positions.push(z)
+            dx := height(x0 + x + 0.5, z0 + z) - height(x0 + x - 0.5, z0 + z)
+            dz := height(x0 + x, z0 + z + 0.5) - height(x0 + x, z0 + z - 0.5)
+            up := gfx3d.v3(0.0 - dx, 1.0, 0.0 - dz).unit()
+            normals.push(up.x)
+            normals.push(up.y)
+            normals.push(up.z)
+            uvs.push(i.to_float() / n.to_float())
+            uvs.push(j.to_float() / n.to_float())
+    for j in 0..n
+        for i in 0..n
+            a := j * (n + 1) + i
+            for v in [a, a + n + 1, a + 1, a + 1, a + n + 1, a + n + 2]
+                indices.push(v)
+    gfx3d.Mesh(positions: positions, normals: normals, indices: indices, uvs: uvs)
+
+## A `size` by `size` picture of two colors in squares.
+fn picture(size int, seed int) image.Image
+    mut out := List[u8]()
+    for y in 0..size
+        for x in 0..size
+            dark := (x / 8 + y / 8 + seed) % 2 == 0
+            out.push((if dark then 60 + seed * 7 % 120 else 200).to_u8())
+            out.push((if dark then 90 + seed * 13 % 100 else 210).to_u8())
+            out.push((if dark then 50 + seed * 29 % 150 else 190).to_u8())
+            out.push(255.to_u8())
+    image.Image(width: size, height: size, pixels: bytes.from_list(out))
+
+## The frames at the start that are not counted: loading and the window opening.
+WARMUP := 60
+
+fn middle(values List[float], share float) float
+    if values.len() == 0
+        return 0.0
+    mut sorted := values
+    sorted.sort()
+    sorted[((sorted.len() - 1).to_float() * share).round().to_int()]
+
+struct World
+    view viewport.Viewport
+    renderer render.Renderer
+    scene gfx3d.Scene
+    side float
+    spin float
+    frames int
+    seconds float
+    last int
+    times List[float]
+    cpus List[float]
+    gpus List[float]
+    ## The collector's runs and pauses (microseconds) when the last frame began.
+    runs int
+    paused int
+
+impl app.App for World
+    fn update(mut self, ev app.Event)
+        dt := self.view.tick(ev) else return
+        self.spin += dt
+        now := time.mono_ns()
+        held := gc.stats()
+        runs := held.get("collections") else 0
+        paused := held.get("pause_us") else 0
+        if self.last > 0
+            spent := (now - self.last).to_float() / 1000000.0
+            self.times.push(spent)
+            # A frame that missed two refreshes says what it knows of itself.
+            if spent > 40.0 and self.times.len() > WARMUP
+                io.eprint("long frame {self.times.len()}: {spent:.2} ms; collector {runs - self.runs} runs, {(paused - self.paused).to_float() / 1000.0:.2} ms of pauses; renderer {self.renderer.timings()}")
+        self.last = now
+        self.runs = runs
+        self.paused = paused
+        if t := self.renderer.timings()
+            self.cpus.push(t.cpu_ms)
+            self.gpus.push(t.gpu_ms else 0.0)
+        self.frames += 1
+        self.seconds += dt
+        if self.seconds >= 1.0
+            # On stderr, which is not buffered: the job kills the window.
+            io.eprint("{self.renderer.backend()}: {self.frames} frames a second, {self.view.shared_frames} shared, {self.view.copied_frames} copied")
+            if self.view.failed != ""
+                io.eprint(self.view.failed)
+            if self.times.len() > WARMUP
+                kept := [self.times[i] for i in WARMUP..self.times.len()]
+                io.eprint("frame times: {kept.len()} frames, middle {middle(kept, 0.5):.2} ms, 95th in 100 {middle(kept, 0.95):.2}, 99th {middle(kept, 0.99):.2}, longest {middle(kept, 1.0):.2}")
+                io.eprint("renderer: cpu middle {middle(self.cpus, 0.5):.2} ms, gpu middle {middle(self.gpus, 0.5):.2} ms")
+            self.frames = 0
+            self.seconds = 0.0
+        # As a game does: the scene is kept, and only its camera moves, a
+        # circle in 20 seconds.
+        t := self.spin * 0.31416
+        eye := gfx3d.v3(
+            self.side / 2.0 + self.side * 0.3 * t.cos(),
+            14.0,
+            self.side / 2.0 + self.side * 0.3 * t.sin(),
+        )
+        target := gfx3d.v3(self.side / 2.0, 0.0, self.side / 2.0)
+        self.scene.camera = gfx3d.camera(
+            eye,
+            target,
+            60.0,
+            self.view.w.to_float() / self.view.h.to_float(),
+        )
+        self.view.show(mut self.renderer, self.scene)
+
+    fn view(self) app.Node
+        self.view.node([])
+
+    fn title(self) str
+        "AIL 3D world"
+
+    fn lines(mut self) List[str]
+        self.view.lines()
+
+fn main() ! app.AppError
+    mut r := render.open()
+    count := (env.get("AIL_WORLD_ITEMS") else "").to_int() else 20000
+    asked := (env.get("AIL_WORLD") else "").split(" ")
+    mut dice := Dice(state: 20261223)
+    # The land: 24 by 24 chunks of 32 m, 64 different meshes of 512 triangles.
+    chunks := 24
+    across := 32.0
+    mut ground := List[int]()
+    for k in 0..64
+        ground.push(r.add_mesh(land(
+            16,
+            across,
+            (k % 8).to_float() * across,
+            (k / 8).to_float() * across,
+        )))
+    # 24 prop meshes and 48 pictures.
+    mut props := List[int]()
+    for k in 0..24
+        s := 0.4 + k.to_float() * 0.12
+        if k % 3 == 0
+            props.push(r.add_mesh(gfx3d.tube(
+                [gfx3d.v3(0.0, 0.0, 0.0), gfx3d.v3(0.0, s * 3.0, 0.0), gfx3d.v3(s, s * 5.0, 0.0)],
+                s * 0.3,
+            )))
+        else
+            props.push(r.add_mesh(gfx3d.box(s, s * (1.0 + (k % 4).to_float()), s * 1.3)))
+    mut skins := List[int]()
+    for k in 0..48
+        skins.push(r.add_texture(picture(64, k)))
+    mut items := List[gfx3d.Instance]()
+    for j in 0..chunks
+        for i in 0..chunks
+            items.push(gfx3d.Instance(
+                mesh: ground[(j % 8) * 8 + i % 8],
+                at: gfx3d.v3(i.to_float() * across, 0.0, j.to_float() * across),
+                color: 0xffffff,
+                texture: skins[(i + j) % 4],
+                casts: false,
+            ))
+    side := chunks.to_float() * across
+    for n in 0..count
+        x := dice.next() * side
+        z := dice.next() * side
+        kind := (dice.next() * 24.0).to_int().min(23)
+        s := 0.6 + dice.next() * 1.2
+        mut item := gfx3d.Instance(
+            mesh: props[kind],
+            at: gfx3d.v3(x, height(x, z), z),
+            color: 0x808080 + (dice.next() * 8355711.0).to_int(),
+            scale: gfx3d.v3(s, s, s),
+            turn: dice.next() * 6.28,
+        )
+        # A third wear one of 44 pictures; one in fifty is see-through.
+        if n % 3 == 0
+            item.texture = skins[4 + n / 3 % 44]
+        if n % 50 == 49
+            item.alpha = 0.5
+        items.push(item)
+    mut w := 1280
+    mut h := 720
+    size := (env.get("AIL_WORLD_SIZE") else "").split("x")
+    if size.len() == 2
+        w = size[0].to_int() else w
+        h = size[1].to_int() else h
+    mut scene := gfx3d.Scene(
+        camera: gfx3d.camera(
+            gfx3d.v3(0.0, 14.0, 0.0),
+            gfx3d.v3(side / 2.0, 0.0, side / 2.0),
+            60.0,
+            w.to_float() / h.to_float(),
+        ),
+        items: items,
+        light: gfx3d.Light(
+            dir: gfx3d.v3(-0.4, -0.8, -0.45).unit(),
+            ambient: 0.35,
+            diffuse: 0.65,
+            shadows: true,
+            shadow_reach: 60.0,
+        ),
+        background: 0x9db8d0,
+    )
+    items = []
+    if asked.contains("lit")
+        # Every lighting effect of `world.ail lit`.
+        scene.light.shadow_steps = 3
+        scene.light.ground_color = 0x4a4030
+        scene.light.ambient_color = 0xbcd0ff
+        scene.light.sun_color = 0xfff0d8
+        for k in 0..16
+            x := side * (0.3 + 0.4 * (k % 4).to_float() / 3.0)
+            z := side * (0.3 + 0.4 * (k / 4).to_float() / 3.0)
+            scene.light.points.push(gfx3d.PointLight(
+                at: gfx3d.v3(x, height(x, z) + 3.0, z),
+                color: if k % 2 == 0 then 0xffb060 else 0x60b0ff,
+                strength: 2.0,
+                reach: 25.0,
+            ))
+        scene.fog = gfx3d.Fog(color: 0x9db8d0, density: 0.004)
+        scene.grade = gfx3d.Grade(exposure: 1.25)
+        scene.occlusion = gfx3d.Occlusion(radius: 0.6)
+        scene.bloom = gfx3d.Bloom(threshold: 0.75, strength: 0.6)
+        scene.light.mirror = 1.0
+        scene.wetness = 0.85
+        mut faces := List[image.Image]()
+        for k in 0..6
+            faces.push(picture(64, k))
+        scene.environment = r.add_environment(faces)
+        # One prop in four shines, so the mirrored surroundings show.
+        for n in 0..scene.items.len()
+            if n % 4 == 0
+                scene.items[n].shine = 0.6
+                scene.items[n].gloss = 40.0
+    if asked.contains("lampshadows")
+        scene.light.lamp_shadows = 4
+    io.eprint("{r.backend()}: {scene.items.len()} items, {w}x{h}, world '{env.get("AIL_WORLD") else ""}', frames '{env.get("AIL_3D_FRAMES") else ""}'")
+    mut m := World(
+        view: viewport.new("world", w, h),
+        renderer: r,
+        scene: scene,
+        side: side,
+        spin: 0.0,
+        frames: 0,
+        seconds: 0.0,
+        last: 0,
+        times: [],
+        cpus: [],
+        gpus: [],
+        runs: 0,
+        paused: 0,
+    )
+    app.run(mut m)?

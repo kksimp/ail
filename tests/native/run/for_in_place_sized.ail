@@ -1,0 +1,52 @@
+## A `for` over a list inside a parameter reads it in place when no parameter holds a shared object
+## (`ref_free`, lower_move.ail, own.val.1). A sized number is none: one `List[u8]` field in a `mut`
+## parameter's struct made every such loop copy its list (about 2 ms a call for 20,000 items).
+use std.gc
+
+struct Item
+    mesh int
+    x float
+    y float
+    z float
+    size float
+
+struct Scene
+    items List[Item]
+
+struct Places
+    at List[float] = []
+    stale List[bool] = []
+    tags List[u8] = []
+    small List[i16] = []
+    wide List[u32] = []
+    half List[f32] = []
+
+fn Scene.place(self, mut out Places)
+    if out.at.len() != self.items.len()
+        out.at.clear()
+        out.stale.clear()
+        for _ in 0..self.items.len()
+            out.at.push(0.0)
+            out.stale.push(true)
+    mut next := 0
+    for item in self.items
+        if out.at[next] != item.x * item.size
+            out.at[next] = item.x * item.size
+            out.stale[next] = true
+        next += 1
+
+fn main()
+    mut items := List[Item]()
+    for i in 0..20000
+        items.push(Item(mesh: i % 7, x: i.to_float(), y: 1.0, z: 2.0, size: 1.5))
+    sc := Scene(items: items)
+    mut out := Places()
+    sc.place(mut out)
+    before := gc.stats()["collections"]
+    for _ in 0..400
+        sc.place(mut out)
+    print("collections in 400 calls: {gc.stats()["collections"] - before}")
+    mut total := 0.0
+    for v in out.at
+        total += v
+    print("{total} {out.stale.len()} {out.tags.len()}")

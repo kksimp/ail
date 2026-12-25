@@ -2,7 +2,10 @@
 ## ground, houses loaded from an OBJ file and wooden crates standing on them, a
 ## camera that pans with the arrow keys and zooms with the wheel, a click that
 ## picks a region, and labels drawn over the picture. Prints the frame rate and
-## the frame times. `AIL_DEMO_SIZE=1920x1080` sets the size of the view.
+## the frame times. `AIL_DEMO_SIZE=1920x1080` sets the size of the view, and
+## `AIL_DEMO_BUSY=10` adds 10 ms of program work to each frame, and
+## `AIL_DEMO_UPSCALE=1.5` draws it with that many times fewer pixels each way
+## (std.gfx3d.65).
 ##
 ##     tools/app-host/macos/run.sh --native tools/job3d/demo.ail
 use std.app
@@ -97,6 +100,15 @@ struct World
     last int
     times List[float]
 
+## Spends `AIL_DEMO_BUSY` milliseconds, as a game's own work would, to see
+## whether the GPU's frame is drawn alongside it (std.gfx3d.64).
+fn program_work()
+    ms := (env.get("AIL_DEMO_BUSY") else "0").to_int() else 0
+    start := time.mono_ns()
+    mut turns := 0
+    while time.mono_ns() - start < ms * 1000000
+        turns += 1
+
 ## The frames at the start that are not counted: loading and the window opening.
 WARMUP := 60
 
@@ -182,6 +194,10 @@ fn World.scene(self) gfx3d.Scene
         ),
         gfx3d.PointLight(at: gfx3d.v3(-2.0, 1.6, -1.0), color: 0xff60c0, reach: 3.5),
     ]
+    # `AIL_DEMO_POST=1` turns on the passes over the frame (std.gfx3d.45, .46).
+    if (env.get("AIL_DEMO_POST") else "") == "1"
+        scene.occlusion = gfx3d.Occlusion()
+        scene.bloom = gfx3d.Bloom(threshold: 0.5)
     scene
 
 impl app.App for World
@@ -206,6 +222,7 @@ impl app.App for World
                 self.frames = 0
                 self.seconds = 0.0
             s := self.scene()
+            program_work()
             self.view.show(mut self.renderer, s)
         elif ev.kind == app.EventKind.Click
             self.chosen = self.renderer.pick(
@@ -286,8 +303,14 @@ fn main() ! app.AppError
     if size.len() == 2
         w = size[0].to_int() else w
         h = size[1].to_int() else h
+    mut view := viewport.new("map", w, h)
+    factor := (env.get("AIL_DEMO_UPSCALE") else "").to_float() else 1.0
+    if factor > 1.0 and factor <= 4.0
+        view.set_upscale(factor)
+        dw, dh := view.drawn_size()
+        io.eprint("drawn {dw}x{dh}, enlarged by the GPU {r.can_upscale()}")
     mut m := World(
-        view: viewport.new("map", w, h),
+        view: view,
         renderer: r,
         region: hex,
         ground: ground,

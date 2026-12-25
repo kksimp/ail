@@ -1,0 +1,504 @@
+## The device side of the host: Core Audio's C functions (std.audio.9-10, ADR 1711). Sound goes through Audio Queues
+## whose callbacks are delivered on this program's own run loop (`pump`), so they run on the main thread, never on the
+## audio thread (ffi.cb.4).
+use std.mem
+use std.time
+
+extern c "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation" fn CFRunLoopGetCurrent() int
+
+extern c "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation" fn CFRunLoopRunInMode(
+    mode int,
+    seconds float,
+    once u8,
+) i32
+
+extern c "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation" fn CFStringCreateWithCString(
+    alloc int,
+    s *u8,
+    encoding u32,
+) int
+
+extern c "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation" fn CFStringGetCString(
+    s int,
+    buf *u8,
+    size int,
+    encoding u32,
+) u8
+
+extern c "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation" fn CFRelease(obj int)
+
+extern c "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox" fn AudioQueueNewOutput(
+    fmt *u32,
+    callback *u8,
+    user *u8,
+    run_loop int,
+    mode int,
+    flags u32,
+    queue *int,
+) i32
+
+extern c "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox" fn AudioQueueNewInput(
+    fmt *u32,
+    callback *u8,
+    user *u8,
+    run_loop int,
+    mode int,
+    flags u32,
+    queue *int,
+) i32
+
+extern c "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox" fn AudioQueueAllocateBuffer(
+    queue int,
+    size u32,
+    buffer ***u32,
+) i32
+
+extern c "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox" fn AudioQueueEnqueueBuffer(
+    queue int,
+    buffer **u32,
+    packets u32,
+    descriptions int,
+) i32
+
+extern c "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox" fn AudioQueueFreeBuffer(
+    queue int,
+    buffer **u32,
+) i32
+
+extern c "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox" fn AudioQueueStart(
+    queue int,
+    start int,
+) i32
+
+extern c "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox" fn AudioQueuePause(queue int) i32
+extern c "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox" fn AudioQueueReset(queue int) i32
+
+extern c "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox" fn AudioQueueDispose(
+    queue int,
+    now u8,
+) i32
+
+extern c "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox" fn AudioQueueGetCurrentTime(
+    queue int,
+    timeline int,
+    stamp *float,
+    gap int,
+) i32
+
+extern c "/System/Library/Frameworks/CoreAudio.framework/CoreAudio" fn AudioObjectGetPropertyData(
+    object u32,
+    address *u32,
+    qualifier_size u32,
+    qualifier int,
+    size *u32,
+    data *u32,
+) i32
+
+extern c "/System/Library/Frameworks/CoreAudio.framework/CoreAudio" fn AudioObjectGetPropertyDataSize(
+    object u32,
+    address *u32,
+    qualifier_size u32,
+    qualifier int,
+    size *u32,
+) i32
+
+## Core Audio's four-character codes.
+SYSTEM_OBJECT := 1
+SCOPE_GLOBAL := 0x676C6F62
+SCOPE_INPUT := 0x696E7074
+SCOPE_OUTPUT := 0x6F757470
+DEFAULT_OUTPUT := 0x644F7574
+DEFAULT_INPUT := 0x64496E20
+NAME := 0x6C6E616D
+TRANSPORT := 0x7472616E
+BLUETOOTH := 0x626C7565
+BLUETOOTH_LE := 0x626C6561
+LATENCY := 0x6C746E63
+SAFETY_OFFSET := 0x73616674
+BUFFER_FRAMES := 0x6673697A
+SAMPLE_RATE := 0x6E737274
+STREAM_CONFIGURATION := 0x736C6179
+STREAMS := 0x73746D23
+LINEAR_PCM := 0x6C70636D
+## Float samples, packed.
+PCM_FLAGS := 9
+UTF8 := 0x08000100
+## Frames in one input buffer.
+INPUT_FRAMES := 1024
+
+## One Audio Queue, output or input, and what it has been given. `handle` is 0 while closed.
+struct Queue
+    handle int = 0
+    device int = 0
+    rate int = 0
+    ch int = 0
+    ## Output: where each queued buffer starts on the queue's clock and its frames, oldest first.
+    starts List[float] = []
+    lengths List[int] = []
+    ## Output: frames of the buffers already heard, and where the last queued one ends.
+    done int = 0
+    end float = 0.0
+    ## Input: a ring in C memory the callback fills: its capacity, first sample and count, then the samples.
+    ring *u32
+    has_ring bool = false
+
+## A queue that is not open.
+fn no_queue() Queue
+    unsafe
+        return Queue(ring: mem.cast(mem.null(), 0.to_u32()))
+
+fn mode() int
+    unsafe
+        text := mem.cstr("kCFRunLoopDefaultMode")
+        s := CFStringCreateWithCString(0, text, UTF8.to_u32())
+        mem.free(text)
+        return s
+
+## Delivers the callbacks that are due.
+fn pump()
+    name := mode()
+    unsafe
+        _ := CFRunLoopRunInMode(name, 0.0, 0.to_u8())
+        CFRelease(name)
+
+fn address(selector int, scope int) *u32
+    unsafe
+        a := mem.alloc(3, 0.to_u32())
+        a.write(selector.to_u32())
+        a.offset(1).write(scope.to_u32())
+        return a
+
+## Reads a property of at most `words` 32-bit words; empty when the object does not have it.
+fn property(object int, selector int, scope int, words int) List[int]
+    mut out := List[int]()
+    unsafe
+        a := address(selector, scope)
+        size := mem.alloc(1, (words * 4).to_u32())
+        data := mem.alloc(words, 0.to_u32())
+        if AudioObjectGetPropertyData(object.to_u32(), a, 0.to_u32(), 0, size, data) == 0
+            for i in 0..size.read().to_int() / 4
+                out.push(data.offset(i).read().to_int())
+        mem.free(a)
+        mem.free(size)
+        mem.free(data)
+    out
+
+fn word(object int, selector int, scope int) int
+    w := property(object, selector, scope, 1)
+    if w.len() > 0 then w[0] else 0
+
+fn default_device(selector int) int
+    word(SYSTEM_OBJECT, selector, SCOPE_GLOBAL)
+
+## The device's sample rate (a 64-bit float property).
+fn device_rate(device int) int
+    mut rate := 0
+    unsafe
+        a := address(SAMPLE_RATE, SCOPE_GLOBAL)
+        size := mem.alloc(1, 8.to_u32())
+        data := mem.alloc(1, 0.0)
+        if AudioObjectGetPropertyData(
+            device.to_u32(),
+            a,
+            0.to_u32(),
+            0,
+            size,
+            mem.cast(data, 0.to_u32()),
+        ) == 0
+            rate = data.read().to_int()
+        mem.free(a)
+        mem.free(size)
+        mem.free(data)
+    rate
+
+## Input channels: an AudioBufferList is a count, then 16 bytes a buffer that starts with its channels.
+fn input_channels(device int) int
+    list := property(device, STREAM_CONFIGURATION, SCOPE_INPUT, 64)
+    if list.len() == 0
+        return 0
+    mut n := 0
+    for i in 0..list[0]
+        at := 2 + 4 * i
+        if at < list.len()
+            n += list[at]
+    n
+
+## An AudioStreamBasicDescription of packed 32-bit floats.
+fn format(rate int, ch int) *u32
+    unsafe
+        f := mem.alloc(10, 0.to_u32())
+        mem.cast(f, 0.0).write(rate.to_float())
+        f.offset(2).write(LINEAR_PCM.to_u32())
+        f.offset(3).write(PCM_FLAGS.to_u32())
+        f.offset(4).write((4 * ch).to_u32())
+        f.offset(5).write(1.to_u32())
+        f.offset(6).write((4 * ch).to_u32())
+        f.offset(7).write(ch.to_u32())
+        f.offset(8).write(32.to_u32())
+        return f
+
+## A finished output buffer is given back.
+fn on_output(user *u8, queue int, buffer **u32)
+    unsafe
+        _ := AudioQueueFreeBuffer(queue, buffer)
+
+## A full input buffer goes into the ring (the oldest sound is dropped when it is full) and back to the queue.
+fn on_input(user *u8, queue int, buffer **u32, stamp int, packets u32, descriptions int)
+    unsafe
+        head := mem.cast(user, 0)
+        ring := mem.cast(user, 0.to_u32()).offset(6)
+        cap := head.read()
+        mut first := head.offset(1).read()
+        mut count := head.offset(2).read()
+        data := buffer.offset(1).read()
+        n := mem.cast(buffer, 0.to_u32()).offset(4).read().to_int() / 4
+        for i in 0..n
+            ring.offset((first + count) % cap).write(data.offset(i).read())
+            if count < cap
+                count += 1
+            else
+                first = (first + 1) % cap
+        head.offset(1).write(first)
+        head.offset(2).write(count)
+        _ := AudioQueueEnqueueBuffer(queue, buffer, 0.to_u32(), 0)
+
+fn Queue.open_output(mut self, rate int, ch int) bool
+    name := mode()
+    unsafe
+        fmt := format(rate, ch)
+        handle := mem.alloc(1, 0)
+        status := AudioQueueNewOutput(
+            fmt,
+            mem.c_fn(on_output),
+            mem.null(),
+            CFRunLoopGetCurrent(),
+            name,
+            0.to_u32(),
+            handle,
+        )
+        self.handle = if status == 0 then handle.read() else 0
+        mem.free(fmt)
+        mem.free(handle)
+        CFRelease(name)
+        if self.handle == 0
+            return false
+        self.rate = rate
+        self.ch = ch
+        self.device = default_device(DEFAULT_OUTPUT)
+        return AudioQueueStart(self.handle, 0) == 0
+
+## The queue's clock: frames since it started.
+fn Queue.clock(self) float
+    mut t := 0.0
+    unsafe
+        stamp := mem.alloc(8, 0.0)
+        if AudioQueueGetCurrentTime(self.handle, 0, stamp, 0) == 0
+            t = stamp.read()
+        mem.free(stamp)
+    t.max(0.0)
+
+## Buffers hold floats; they are moved as their 32 bits.
+fn Queue.enqueue(mut self, xs List[f32], ch int)
+    mut raw := List[u8]()
+    raw.reserve(xs.len() * 4)
+    raw.push_f32s_le(xs)
+    words := bytes.from_list(raw)
+    unsafe
+        none_word := mem.cast(mem.null(), 0.to_u32())
+        none_buffer := mem.cast(mem.null(), none_word)
+        slot := mem.alloc(1, none_buffer)
+        if AudioQueueAllocateBuffer(self.handle, (xs.len() * 4).to_u32(), slot) == 0
+            buffer := slot.read()
+            data := buffer.offset(1).read()
+            for i in 0..xs.len()
+                data.offset(i).write(words.u32_le(i * 4).to_u32())
+            mem.cast(buffer, 0.to_u32()).offset(4).write((xs.len() * 4).to_u32())
+            start := self.clock().max(self.end)
+            if AudioQueueEnqueueBuffer(self.handle, buffer, 0.to_u32(), 0) == 0
+                self.starts.push(start)
+                self.lengths.push(xs.len() / ch)
+                self.end = start + (xs.len() / ch).to_float()
+        mem.free(slot)
+
+## Frames heard: those whose place on the clock is at least `delay` frames in the past (std.audio.12, std.audio.41).
+fn Queue.heard(mut self, delay int) int
+    now := self.clock() - delay.to_float()
+    while self.starts.len() > 0 and self.starts[0] + self.lengths[0].to_float() <= now
+        self.done += self.lengths[0]
+        _ := self.starts.remove_at(0)
+        _ := self.lengths.remove_at(0)
+    if self.starts.len() == 0 or now <= self.starts[0]
+        return self.done
+    self.done + (now - self.starts[0]).to_int()
+
+## Frames between the queue taking a frame and it being heard, at the stream's rate (std.audio.41).
+fn Queue.delay_frames(self, rate int) int
+    d := self.device
+    mut frames := word(d, LATENCY, SCOPE_OUTPUT) + word(
+        d,
+        SAFETY_OFFSET,
+        SCOPE_OUTPUT,
+    ) + word(d, BUFFER_FRAMES, SCOPE_OUTPUT)
+    streams := property(d, STREAMS, SCOPE_OUTPUT, 16)
+    if streams.len() > 0
+        frames += word(streams[0], LATENCY, SCOPE_GLOBAL)
+    own := device_rate(d)
+    if own <= 0
+        return 0
+    frames * rate / own
+
+fn Queue.output_moved(self) bool
+    d := default_device(DEFAULT_OUTPUT)
+    d != 0 and d != self.device
+
+fn Queue.input_moved(self) bool
+    d := default_device(DEFAULT_INPUT)
+    d != 0 and d != self.device
+
+## Starts again on the new default output, with nothing queued (std.audio.14).
+fn Queue.reopen_output(mut self, rate int, ch int, paused bool)
+    self.close()
+    if self.open_output(rate, ch) and paused
+        self.pause()
+
+fn Queue.pause(mut self)
+    unsafe
+        _ := AudioQueuePause(self.handle)
+
+fn Queue.resume(mut self)
+    unsafe
+        _ := AudioQueueStart(self.handle, 0)
+
+## Drops everything queued and zeroes the count of frames heard (for a seek).
+fn Queue.reset(mut self)
+    unsafe
+        _ := AudioQueueReset(self.handle)
+    self.forget()
+
+fn Queue.forget(mut self)
+    self.starts.clear()
+    self.lengths.clear()
+    self.done = 0
+    self.end = 0.0
+
+fn Queue.close(mut self)
+    if self.handle != 0
+        unsafe
+            _ := AudioQueueDispose(self.handle, 1.to_u8())
+    self.handle = 0
+    self.forget()
+    if self.has_ring
+        unsafe
+            mem.free(self.ring)
+    self.has_ring = false
+
+## Records from the default input at its own rate and channels, keeping at most `seconds`; false with no input device.
+fn Queue.open_input(mut self, seconds int) bool
+    d := default_device(DEFAULT_INPUT)
+    if d == 0
+        return false
+    rate := device_rate(d)
+    ch := input_channels(d)
+    if rate <= 0 or ch <= 0
+        return false
+    cap := seconds * rate * ch
+    name := mode()
+    unsafe
+        ring := mem.alloc(cap + 6, 0.to_u32())
+        head := mem.cast(ring, 0)
+        head.write(cap)
+        head.offset(1).write(0)
+        head.offset(2).write(0)
+        fmt := format(rate, ch)
+        handle := mem.alloc(1, 0)
+        status := AudioQueueNewInput(
+            fmt,
+            mem.c_fn(on_input),
+            mem.cast(ring, 0.to_u8()),
+            CFRunLoopGetCurrent(),
+            name,
+            0.to_u32(),
+            handle,
+        )
+        self.handle = if status == 0 then handle.read() else 0
+        mem.free(fmt)
+        mem.free(handle)
+        CFRelease(name)
+        if self.handle == 0
+            mem.free(ring)
+            return false
+        self.ring = ring
+        self.has_ring = true
+        self.rate = rate
+        self.ch = ch
+        self.device = d
+        none_word := mem.cast(mem.null(), 0.to_u32())
+        none_buffer := mem.cast(mem.null(), none_word)
+        slot := mem.alloc(1, none_buffer)
+        for _ in 0..3
+            if AudioQueueAllocateBuffer(self.handle, (INPUT_FRAMES * 4 * ch).to_u32(), slot) == 0
+                _ := AudioQueueEnqueueBuffer(self.handle, slot.read(), 0.to_u32(), 0)
+        mem.free(slot)
+        return AudioQueueStart(self.handle, 0) == 0
+
+## Takes what the input callback has gathered.
+fn Queue.take(mut self) List[f32]
+    pump()
+    if not self.has_ring
+        return []
+    mut raw := List[u8]()
+    unsafe
+        ring := self.ring
+        head := mem.cast(ring, 0)
+        cap := head.read()
+        first := head.offset(1).read()
+        count := head.offset(2).read()
+        raw.reserve(count * 4)
+        for i in 0..count
+            word := ring.offset(6 + (first + i) % cap).read().to_int()
+            for k in 0..4
+                raw.push(word.shr(8 * k).bit_and(255).to_u8())
+        head.offset(1).write(0)
+        head.offset(2).write(0)
+    bytes.from_list(raw).f32s_le(0, raw.len() / 4)
+
+fn Queue.bluetooth(self) bool
+    t := word(self.device, TRANSPORT, SCOPE_GLOBAL)
+    t == BLUETOOTH or t == BLUETOOTH_LE
+
+fn Queue.input_name(self) str
+    device_text(self.device, NAME)
+
+## A text the device gives, such as its name; "" when it has none.
+fn device_text(device int, selector int) str
+    words := property(device, selector, SCOPE_GLOBAL, 2)
+    if words.len() < 2
+        return ""
+    cf := words[0] + words[1].shl(32)
+    mut name := ""
+    unsafe
+        buf := mem.alloc(512, 0.to_u8())
+        if CFStringGetCString(cf, buf, 512, UTF8.to_u32()) != 0.to_u8()
+            name = mem.from_cstr(buf)
+        mem.free(buf)
+        CFRelease(cf)
+    name.replace("\n", " ")
+
+## `play`: the whole clip on the default output, returning when it has been heard (std.audio.9).
+fn play_once(xs List[f32], rate int, ch int) bool
+    if xs.len() == 0
+        return true
+    mut q := no_queue()
+    if not q.open_output(rate, ch)
+        return false
+    q.enqueue(xs, ch)
+    frames := xs.len() / ch
+    delay := q.delay_frames(rate)
+    limit := time.mono_ns() + (frames * 1000 / rate + 5000) * 1000000
+    mut finished := false
+    while not finished and time.mono_ns() < limit
+        pump()
+        time.sleep_ms(5)
+        finished = q.heard(delay) >= frames
+    q.close()
+    finished

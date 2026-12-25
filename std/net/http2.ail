@@ -286,6 +286,9 @@ pub fn Hpack.decode(mut self, block bytes) List[Field] ! H2Error
                 return bad_block("the header list decodes to over {HEAD_MAX} bytes")
             out.push(f)
         elif c.bit_and(224) == 32
+            # RFC 7541 4.2: only before the first field of a block.
+            if out.len() > 0
+                return bad_block("a table size update comes after a field")
             sz := self.int_in(5)?
             if sz > 4096
                 return bad_block("a table size update to {sz} is over 4096")
@@ -333,23 +336,22 @@ fn str_out(mut out List[u8], s str)
 pub fn encode(fields List[Field]) bytes
     mut out := List[u8]()
     for f in fields
-        mut name_at := 0
-        mut full := 0
-        for i in 1..62
-            if STATIC_NAMES[i] == f.name
-                if name_at == 0
-                    name_at = i
-                if STATIC_VALUES[i] == f.value
-                    full = i
-                    break
-        if full > 0
-            int_out(mut out, 128, 7, full)
-            continue
-        int_out(mut out, 0, 4, name_at)
-        if name_at == 0
-            str_out(mut out, f.name)
-        str_out(mut out, f.value)
+        field_out(mut out, f.name, f.value)
     bytes.from_list(out)
+
+fn field_out(mut out List[u8], name str, value str)
+    mut name_at := 0
+    for i in 1..62
+        if STATIC_NAMES[i] == name
+            if name_at == 0
+                name_at = i
+            if STATIC_VALUES[i] == value
+                int_out(mut out, 128, 7, i)
+                return
+    int_out(mut out, 0, 4, name_at)
+    if name_at == 0
+        str_out(mut out, name)
+    str_out(mut out, value)
 
 # ---- frames ----
 
@@ -386,7 +388,9 @@ fn settings_bytes(pairs List[(int, int)]) bytes
 
 struct StreamState
     fields List[Field]
-    data bytes
+    ## The body received and not yet taken. A list, which grows in place: joining
+    ## `bytes` copies everything buffered for every DATA frame.
+    data List[u8]
     ## The client sent END_STREAM.
     ended bool
     ## The body is over `BODY_MAX`: answered 413 without the handler.
@@ -400,6 +404,9 @@ struct StreamState
     sent int
     ## The stream is a tunnel's (std.net.http2.18).
     tunnel bool = false
+    ## The request's `content-length` (-1: none) and the body bytes received.
+    declared int = -1
+    got int = 0
     ## Parallel mode: the handler's writes in `waits`. Only the first is sent
     ## from; the others are `behind` it, so the stream's bytes keep their order.
     wq int = 0
@@ -660,6 +667,11 @@ fn Session.apply_settings(mut self, data bytes) ! H2Error
                 return self.die(E_PROTOCOL, "MAX_FRAME_SIZE {v} is out of range")
             self.max_frame = v
 
+## Whether stream `sid` was never opened: only the client opens streams, with
+## odd numbers that go up (RFC 9113 5.1.1).
+fn Session.idle(self, sid int) bool
+    sid > self.last_id or sid % 2 == 0
+
 fn Session.on_data(mut self, f Frame) ! H2Error
     if f.sid == 0
         return self.die(E_PROTOCOL, "DATA on stream 0")
@@ -667,26 +679,35 @@ fn Session.on_data(mut self, f Frame) ! H2Error
     if f.data.len() > 0
         self.send(frame_bytes(T_WINDOW, 0, 0, u32_bytes(f.data.len())))?
     if not self.streams.contains(f.sid)
-        if f.sid > self.last_id
+        if self.idle(f.sid)
             return self.die(E_PROTOCOL, "DATA on an idle stream")
         # A stream the server reset or answered: dropped (RFC 9113 6.1).
         return
-    mut st := self.streams[f.sid]
-    if st.ended
+    if self.streams[f.sid].ended
         self.reset(f.sid, E_STREAM_CLOSED)?
         return
-    if st.tunnel
+    if self.streams[f.sid].tunnel
         self.tunnel_data(f.sid, body, f.flags.bit_and(F_END_STREAM) != 0)?
         if f.data.len() > 0 and self.streams.contains(f.sid) and not self.streams[f.sid].ended
             self.send(frame_bytes(T_WINDOW, 0, f.sid, u32_bytes(f.data.len())))?
         return
-    if st.data.len() + body.len() > BODY_MAX
-        st.too_big = true
-    elif not st.too_big
-        st.data = st.data + body
-    st.ended = f.flags.bit_and(F_END_STREAM) != 0
-    self.streams[f.sid] = st
-    if st.ended
+    # Fields are changed where they are: a copy of the state would copy `data`
+    # at the next push.
+    if self.streams[f.sid].data.len() + body.len() > BODY_MAX
+        self.streams[f.sid].too_big = true
+    elif not self.streams[f.sid].too_big
+        self.streams[f.sid].data.push_bytes(body)
+    self.streams[f.sid].got += body.len()
+    ended := f.flags.bit_and(F_END_STREAM) != 0
+    self.streams[f.sid].ended = ended
+    # std.net.http2.3: the body is as long as `content-length` says, whether the
+    # handler reads it as it arrives or gets it whole.
+    declared := self.streams[f.sid].declared
+    got := self.streams[f.sid].got
+    if declared >= 0 and (got > declared or (ended and got != declared))
+        self.reset(f.sid, E_PROTOCOL)?
+        return
+    if ended
         self.complete(f.sid)
     elif f.data.len() > 0
         self.send(frame_bytes(T_WINDOW, 0, f.sid, u32_bytes(f.data.len())))?
@@ -727,7 +748,13 @@ fn Session.block_done(mut self) ! H2Error
     self.blk = b""
     if self.streams.contains(sid)
         mut st := self.streams[sid]
-        if st.ended or not self.blk_end
+        if st.ended
+            self.reset(sid, E_STREAM_CLOSED)? # half-closed by the client (RFC 9113 5.1)
+            return
+        if not self.blk_end
+            self.reset(sid, E_PROTOCOL)?
+            return
+        if st.declared >= 0 and st.got != st.declared
             self.reset(sid, E_PROTOCOL)?
             return
         # Trailers end the request; their fields are not kept.
@@ -741,18 +768,20 @@ fn Session.block_done(mut self) ! H2Error
     if self.streams.len() >= MAX_STREAMS
         self.reset(sid, E_REFUSED)?
         return
-    if malformed(fields, self.ext)
+    declared := declared_length(fields)
+    if malformed(fields, self.ext) or declared < -1 or (self.blk_end and declared > 0)
         self.reset(sid, E_PROTOCOL)?
         return
     self.streams[sid] = StreamState(
         fields: fields,
-        data: b"",
+        data: List[u8](),
         ended: self.blk_end,
         too_big: false,
         win: self.init_win,
         answering: false,
         out: b"",
         sent: 0,
+        declared: declared,
     )
     if self.streaming
         self.opened.push(sid)
@@ -771,6 +800,8 @@ fn Session.on_window(mut self, f Frame) ! H2Error
         if self.win > MAX_WINDOW
             return self.die(E_FLOW, "the connection window is over 2^31-1")
         return
+    if self.idle(f.sid)
+        return self.die(E_PROTOCOL, "WINDOW_UPDATE on an idle stream")
     if not self.streams.contains(f.sid)
         return
     if inc == 0
@@ -796,7 +827,7 @@ fn Session.handle(mut self, f Frame) ! H2Error
             self.reset(f.sid, E_FRAME_SIZE)?
             return
     elif f.ty == T_RST
-        if f.sid == 0 or f.sid > self.last_id
+        if f.sid == 0 or self.idle(f.sid)
             return self.die(E_PROTOCOL, "RST_STREAM on stream {f.sid}")
         if f.data.len() != 4
             return self.die(E_FRAME_SIZE, "RST_STREAM is not 4 bytes")
@@ -829,14 +860,20 @@ HOP := ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "up
 
 ## std.net.http2.3: whether a request's fields break RFC 9113 8.2-8.3; with
 ## extended CONNECT on (`ext`), `:protocol` is allowed on a CONNECT that
-## has `:authority` too (RFC 8441 4, std.net.http2.17).
+## has `:authority` too (RFC 8441 4, std.net.http2.17). Names and values are
+## checked here because a handler may forward them as HTTP/1.1, where CR, LF or
+## a space would start another line or request.
 fn malformed(fields List[Field], ext bool) bool
     mut regular := false
     # The pseudo-header fields seen, one bit each (`pseudo_bit`): no set per request.
     mut seen := 0
     mut method := ""
+    mut path := ""
+    mut authority := ""
+    mut host := ""
+    mut hosts := 0
     for f in fields
-        if f.name == "" or f.name != f.name.to_lower()
+        if f.name == "" or not field_value_ok(f.value)
             return true
         if f.name.starts_with(":")
             mut bit := pseudo_bit(f.name)
@@ -845,15 +882,79 @@ fn malformed(fields List[Field], ext bool) bool
             if regular or bit == 0 or seen.bit_and(bit) != 0
                 return true
             if bit == 1
+                if not is_token(f.value)
+                    return true
                 method = f.value
+            elif bit == 4
+                if not visible(f.value)
+                    return true
+                path = f.value
+            elif bit == 8
+                if not authority_ok(f.value)
+                    return true
+                authority = f.value
+            elif not is_token(f.value)
+                return true
             seen = seen.bit_or(bit)
         else
             regular = true
+            if not is_token(f.name) or f.name != f.name.to_lower()
+                return true
             if HOP.contains(f.name) or (f.name == "te" and f.value != "trailers")
                 return true
+            if f.name == "host"
+                if not authority_ok(f.value)
+                    return true
+                host = f.value
+                hosts += 1
     if seen.bit_and(16) != 0 and (method != "CONNECT" or seen.bit_and(8) == 0)
         return true
-    seen.bit_and(7) != 7
+    if hosts > 1
+        or (hosts == 1 and seen.bit_and(8) != 0 and host.to_lower() != authority.to_lower())
+        return true
+    if seen.bit_and(7) != 7
+        return true
+    not (path.starts_with("/") or (path == "*" and method == "OPTIONS"))
+
+## A field value with no NUL, CR or LF and no space or tab at either end
+## (RFC 9113 8.2.1).
+fn field_value_ok(v str) bool
+    clean_value(v)
+        and not v.starts_with(" ")
+        and not v.starts_with("\t")
+        and not v.ends_with(" ")
+        and not v.ends_with("\t")
+
+## No space, control character or DEL.
+fn visible(v str) bool
+    for b in v.to_bytes()
+        n := b.to_int()
+        if n <= 32 or n == 127
+            return false
+    true
+
+## A `:authority` or `host` value: visible, without userinfo, path or query.
+fn authority_ok(v str) bool
+    visible(v)
+        and not v.contains("@")
+        and not v.contains("/")
+        and not v.contains("?")
+        and not v.contains("#")
+
+## The `content-length` of a request: -1 when it has none, -2 when it is not
+## one run of digits (a repeated field is refused too, RFC 9110 8.6).
+fn declared_length(fields List[Field]) int
+    mut n := -1
+    for f in fields
+        if f.name != "content-length"
+            continue
+        if n != -1 or f.value == "" or f.value.byte_len() > 18
+            return -2
+        for b in f.value.to_bytes()
+            if b.to_int() < 48 or b.to_int() > 57
+                return -2
+        n = f.value.to_int() else -2
+    n
 
 ## The bit of a request pseudo-header field in `malformed`'s mask: `:method` 1,
 ## `:scheme` 2, `:path` 4, `:authority` 8, `:protocol` 16; 0 for any other name.
@@ -947,14 +1048,15 @@ fn request_of(st StreamState, peer str) net.Request
                 continue
             kv := piece.split("=", 2)
             query[unescape(kv[0])] = if kv.len() == 2 then unescape(kv[1]) else ""
+    data := bytes.from_list(st.data)
     net.Request(
         method: method,
         path: path,
         query: query,
         headers: headers,
-        body: st.data.text(),
+        body: data.text(),
         peer: peer,
-        data: st.data,
+        data: data,
         server: -1,
     )
 
@@ -1176,7 +1278,8 @@ pub fn serve(addr str, handler fn(net.Request) net.Response) ! net.NetError | Tr
 ## `peer` as `std.net.http2.4`); the methods read its body and send its answer
 ## as they go. A `Stream` belongs to the handler call it was given to.
 pub struct Stream
-    sess ref Session
+    ## The connection, in sequential mode.
+    sess ref Session? = none
     pub id int
     pub method str
     pub path str
@@ -1203,6 +1306,21 @@ fn checked_fields(first List[Field], headers Map[str, str]) List[Field]?
         out.push(Field(name: low, value: value))
     out
 
+## The header block of a whole response (`Stream.reply`), by the rules of
+## `checked_fields`; none when a field breaks them.
+fn reply_block(status int, fields List[Field]) bytes?
+    mut out := List[u8]()
+    out.reserve(128)
+    field_out(mut out, ":status", "{status}")
+    for f in fields
+        if not is_token(f.name) or not clean_value(f.value)
+            return none
+        low := f.name.to_lower()
+        if HOP.contains(low) or low == "content-length" or low.starts_with(":")
+            continue
+        field_out(mut out, low, f.value)
+    bytes.from_list(out)
+
 fn usage(why str) H2Error
     fail(H2Kind.Usage, why)
 
@@ -1223,18 +1341,22 @@ fn Session.next_open(mut self) int ! H2Error
         self.handle(f)?
     -1
 
+## The buffered body of stream `sid`, which is then empty.
+fn Session.drain(mut self, sid int) bytes
+    data := bytes.from_list(self.streams[sid].data)
+    self.streams[sid].data = List[u8]()
+    data
+
 fn Session.take_data(mut self, sid int) bytes ! H2Error
     while true
         if not self.streams.contains(sid)
             return fail(H2Kind.Closed, "stream {sid} was reset or has finished")
-        st := self.streams[sid]
-        if st.too_big
+        if self.streams[sid].too_big
             self.reset(sid, E_CALM)?
             return fail(H2Kind.Protocol, "stream {sid} buffered over {BODY_MAX} unread bytes")
-        if st.data.len() > 0
-            self.streams[sid].data = b""
-            return st.data
-        if st.ended
+        if self.streams[sid].data.len() > 0
+            return self.drain(sid)
+        if self.streams[sid].ended
             return b""
         f := self.read_frame()?
         if f.ty < 0
@@ -1292,6 +1414,20 @@ fn Session.finish_stream(mut self, sid int, trailers Map[str, str]) ! H2Error
         self.send_block(sid, encode(fields), true)?
     self.forget(sid)
 
+## The HEADERS of a response whose block is made (`reply_block`).
+fn Session.open_block(mut self, sid int, head bytes) ! H2Error
+    if not self.streams.contains(sid)
+        return fail(H2Kind.Closed, "stream {sid} was reset or has finished")
+    if self.streams[sid].answering
+        return usage("stream {sid} has already responded")
+    self.send_block(sid, head, false)?
+    self.streams[sid].answering = true
+
+fn Session.whole_reply(mut self, sid int, head bytes, data bytes) ! H2Error
+    self.open_block(sid, head)?
+    self.write_data(sid, data)?
+    self.finish_stream(sid, Map[str, str]())?
+
 ## After a handler: a stream it left unanswered gets `500`, one it left open
 ## is finished with no trailers.
 fn Session.after_handler(mut self, sid int) ! H2Error
@@ -1313,6 +1449,18 @@ fn Session.c_take(mut self, sid int) bytes
 
 fn Session.c_open(mut self, sid int, status int, headers Map[str, str])
     self.open_response(sid, status, headers) else err
+        self.err = err
+        return
+    self.c_push()
+
+fn Session.c_block(mut self, sid int, head bytes)
+    self.open_block(sid, head) else err
+        self.err = err
+        return
+    self.c_push()
+
+fn Session.c_reply(mut self, sid int, head bytes, data bytes)
+    self.whole_reply(sid, head, data) else err
         self.err = err
         return
     self.c_push()
@@ -1356,10 +1504,14 @@ fn Session.c_after(mut self, sid int)
         return
     self.c_push()
 
+fn Stream.conn(self) ref Session
+    self.sess else unreachable("a stream without a link has its connection")
+
 ## The failure kept by the last `c_` call, cleared.
 fn Stream.failed(self) H2Error?
-    e := self.sess.err
-    self.sess.err = none
+    s := self.conn()
+    e := s.err
+    s.err = none
     e
 
 ## std.net.http2.12: the next chunk of the request body as it arrives, empty at
@@ -1372,7 +1524,7 @@ pub fn Stream.read(self) bytes ! H2Error
         if e := r.err
             return e
         return r.data
-    out := self.sess.c_take(self.id)
+    out := self.conn().c_take(self.id)
     if e := self.failed()
         return e
     out
@@ -1411,7 +1563,60 @@ pub fn Stream.respond(self, status int, headers Map[str, str]) ! H2Error
         l.cmds.send(c)
         l.state.store(1)
         return
-    self.sess.c_open(self.id, status, headers)
+    self.conn().c_open(self.id, status, headers)
+    if e := self.failed()
+        return e
+
+## std.net.http2.13: `respond` with a list of fields, where a name may repeat (`set-cookie`).
+pub fn Stream.respond_fields(self, status int, fields List[Field]) ! H2Error
+    self.respond_block(self.block_of(status, fields)?)?
+
+fn Stream.block_of(self, status int, fields List[Field]) bytes ! H2Error
+    if status < 200 or status > 599
+        return usage("status {status} is not 200 to 599")
+    reply_block(status, fields) else
+        return usage("a response header is not a token or has CR, LF or NUL")
+
+fn Stream.respond_block(self, head bytes) ! H2Error
+    if l := self.link
+        st := l.state.load()
+        if st == 2
+            return fail(H2Kind.Closed, "stream {self.id} was reset or has finished")
+        if st == 1
+            return usage("stream {self.id} has already responded")
+        mut c := cmd_of(C_RESPOND, self.id, l)
+        c.data = head
+        c.quiet = true
+        l.cmds.send(c)
+        l.state.store(1)
+        return
+    self.conn().c_block(self.id, head)
+    if e := self.failed()
+        return e
+
+## std.net.http2.13: a whole response at once: `respond_fields`, `write` and `finish`
+## with no trailers.
+pub fn Stream.reply(self, status int, fields List[Field], data bytes) ! H2Error
+    head := self.block_of(status, fields)?
+    if l := self.link
+        st := l.state.load()
+        if st == 2
+            return fail(H2Kind.Closed, "stream {self.id} was reset or has finished")
+        if st == 1
+            return usage("stream {self.id} has already responded")
+        if data.len() > QUIET_WRITE
+            self.respond_block(head)?
+            self.write(data)?
+            self.finish(Map[str, str]())?
+            return
+        mut c := cmd_of(C_REPLY, self.id, l)
+        c.head = head
+        c.data = data
+        c.quiet = true
+        l.cmds.send(c)
+        l.state.store(2)
+        return
+    self.conn().c_reply(self.id, head, data)
     if e := self.failed()
         return e
 
@@ -1436,7 +1641,7 @@ pub fn Stream.write(self, data bytes) ! H2Error
             return
         l.check(c)?
         return
-    self.sess.c_write(self.id, data)
+    self.conn().c_write(self.id, data)
     if e := self.failed()
         return e
 
@@ -1458,7 +1663,7 @@ pub fn Stream.finish(self, trailers Map[str, str]) ! H2Error
         l.cmds.send(c)
         l.state.store(2)
         return
-    self.sess.c_finish(self.id, trailers)
+    self.conn().c_finish(self.id, trailers)
     if e := self.failed()
         return e
 
@@ -1471,7 +1676,7 @@ pub fn Stream.reset(self, code int) ! H2Error
         l.check(c)?
         l.state.store(2)
         return
-    self.sess.c_reset(self.id, code)
+    self.conn().c_reset(self.id, code)
     if e := self.failed()
         return e
 
@@ -1481,10 +1686,10 @@ pub fn Stream.reset(self, code int) ! H2Error
 pub fn Stream.window(self) int
     if l := self.link
         return l.call(cmd_of(C_WINDOW, self.id, l)).n
-    if not self.sess.streams.contains(self.id)
+    if not self.conn().streams.contains(self.id)
         return 0
-    w := self.sess.streams[self.id].win
-    if w < self.sess.win then w else self.sess.win
+    w := self.conn().streams[self.id].win
+    if w < self.conn().win then w else self.conn().win
 
 ## std.net.http2.14: serves HTTP/2 on `conn` as `serve_conn` does, but gives
 ## each request stream to `handler` as a `Stream` as soon as its headers
@@ -1521,6 +1726,9 @@ pub struct ServeOpts
     ## Parallel mode: the connection ends after this many milliseconds with
     ## nothing from the client and no handler running.
     pub idle_ms int = 30000
+    ## Parallel mode: leave `Stream.headers` and `Stream.query` empty, for a handler that
+    ## reads `fields`.
+    pub fields_only bool = false
 
 ## std.net.http2.17: `serve_streams_after` with `opts`.
 pub fn serve_streams_with(conn net.Conn, opts ServeOpts, handler fn(Stream)) ! H2Error
@@ -1532,7 +1740,7 @@ pub fn serve_streams_with(conn net.Conn, opts ServeOpts, handler fn(Stream)) ! H
         first.start() else err
             conn.close()
             return err
-        par_serve(first, opts.idle_ms, handler)?
+        par_serve(first, opts, handler)?
         return
     sess := ref first
     sess.c_start()
@@ -1555,7 +1763,7 @@ pub fn serve_streams_upgraded_with(
         first.upgrade(fields, body, settings) else err
             conn.close()
             return err
-        par_serve(first, opts.idle_ms, handler)?
+        par_serve(first, opts, handler)?
         return
     sess := ref first
     sess.c_upgrade(fields, body, settings)
@@ -1591,9 +1799,11 @@ fn Session.c_upgrade(mut self, fields List[Field], body bytes, settings bytes)
 fn Session.upgrade(mut self, fields List[Field], body bytes, settings bytes) ! H2Error
     self.apply_settings(settings)?
     self.start()?
+    mut early := List[u8]()
+    early.push_bytes(body)
     self.streams[1] = StreamState(
         fields: fields,
-        data: body,
+        data: early,
         ended: true,
         too_big: false,
         win: self.init_win,
@@ -1647,6 +1857,7 @@ C_RESET := 5
 C_WINDOW := 6
 C_TUNNEL := 7
 C_DONE := 8
+C_REPLY := 9
 ## How often, in milliseconds, the reader task looks whether to stop.
 PAR_SLICE := 1000
 ## How often a parallel tunnel looks whether the client's side has ended.
@@ -1661,6 +1872,8 @@ struct Cmd
     status int
     data bytes
     code int
+    ## A `reply`'s header block; its body is `data`.
+    head bytes = b""
     ## `respond`, `finish` and a `write` that fits under `QUIET_WRITE`: no `Reply`
     ## comes back. They are checked in the handler's task, and a stream gone
     ## meanwhile fails the handler's next call.
@@ -1684,6 +1897,48 @@ struct Link
     ## The request had no body (END_STREAM on its HEADERS): `read` gives the end
     ## without asking the connection's task.
     bare bool = false
+    turns Turns
+
+## Which of a connection's handlers have had a turn. While some have not begun, the
+## connection's task lets half of them run before it writes, so that their responses
+## share its next write, and a client with many requests open still gets the first
+## responses while the others are made.
+struct Turns
+    ## Handlers spawned that have not begun.
+    fresh Atomic[int]
+    ## The connection's task waits on `go` until no more than this many are left; -1
+    ## when it does not wait.
+    until Atomic[int]
+    go Channel[bool]
+
+fn new_turns() Turns
+    Turns(fresh: Atomic(0), until: Atomic(-1), go: Channel[bool](1))
+
+## A handler begins.
+fn Turns.begin(self)
+    if self.fresh.add(-1) - 1 <= self.until.load()
+        self.wake()
+
+## Ends the wait of the connection's task, if it waits.
+fn Turns.wake(self)
+    if self.until.load() >= 0
+        select
+            self.go.send(true) => return
+            after 0 => return
+
+## The connection's task lets half of the handlers that have not begun have their turn,
+## for at most `TURNS_MS`. A lone one is not waited for: nothing would share its write.
+fn Turns.let_run(self)
+    n := self.fresh.load()
+    if n < 2
+        return
+    self.until.store(n / 2)
+    if self.fresh.load() > n / 2
+        select
+            _ := self.go.recv() => self.until.store(-1)
+            after TURNS_MS => self.until.store(-1)
+            closed => return
+    self.until.store(-1)
 
 ## What the reader task hands the connection's task.
 struct Got
@@ -1716,7 +1971,13 @@ struct Wait
 QUIET_WRITE := 65536
 ## Parallel mode: the most calls whose frames the connection's task gathers before it
 ## writes them and looks for what the client sent.
-PAR_BATCH := 128
+PAR_BATCH := 256
+## Parallel mode: the longest the connection's task holds frames while handlers that
+## have not begun get their turn, in milliseconds.
+TURNS_MS := 1
+## Parallel mode: the calls that may wait for the connection's task: those of a full
+## set of handlers with short responses.
+PAR_CALLS := 512
 
 fn cmd_of_kept(w Wait) Cmd
     Cmd(
@@ -1747,6 +2008,8 @@ fn gone_reply(sid int) Reply
 
 fn Link.call(self, c Cmd) Reply
     self.cmds.send(c)
+    # This handler waits for the answer: the connection's task takes it now.
+    self.turns.wake()
     self.back.recv() else ended_reply()
 
 fn Link.check(self, c Cmd) ! H2Error
@@ -1790,14 +2053,17 @@ fn par_read(conn net.Conn, got Channel[Got], stop Atomic[int], idle_ms int)
 ## A handler call in a task of its own, so that a trap ends the stream, not
 ## the connection. The connection's task hears of its end from the `defer`,
 ## which runs after a trap too (own.defer.1), with `code` still 1.
-fn par_call(conn net.Conn, peer str, sid int, fields List[Field], link Link, handler fn(Stream))
+fn par_call(peer str, sid int, fields List[Field], link Link, fields_only bool, handler fn(Stream))
     mut code := 1
     defer link.cmds.send(done_cmd(sid, link, code))
-    mut solo := new_session(conn)
-    sess := ref solo
+    link.turns.begin()
+    if fields_only
+        handler(bare_stream(peer, sid, fields, link))
+        code = 0
+        return
     st := StreamState(
         fields: fields,
-        data: b"",
+        data: List[u8](),
         ended: true,
         too_big: false,
         win: 0,
@@ -1807,7 +2073,6 @@ fn par_call(conn net.Conn, peer str, sid int, fields List[Field], link Link, han
     )
     req := request_of(st, peer)
     handler(Stream(
-        sess: sess,
         id: sid,
         method: req.method,
         path: req.path,
@@ -1819,6 +2084,34 @@ fn par_call(conn net.Conn, peer str, sid int, fields List[Field], link Link, han
         link: link,
     ))
     code = 0
+
+## `Stream` for `ServeOpts.fields_only`: `headers` and `query` stay empty.
+fn bare_stream(peer str, sid int, fields List[Field], link Link) Stream
+    mut method := ""
+    mut path := ""
+    mut protocol := ""
+    for f in fields
+        if not f.name.starts_with(":")
+            break
+        if f.name == ":method"
+            method = f.value
+        elif f.name == ":path"
+            path = f.value
+        elif f.name == ":protocol"
+            protocol = f.value
+    if q := path.find("?")
+        path = path.slice(0, q)
+    Stream(
+        id: sid,
+        method: method,
+        path: path,
+        query: {},
+        headers: {},
+        peer: peer,
+        fields: fields,
+        protocol: protocol,
+        link: link,
+    )
 
 ## The end of stream `sid`'s handler: `code` 1 when it trapped.
 fn done_cmd(sid int, l Link, code int) Cmd
@@ -1851,6 +2144,9 @@ fn Session.par_cmd(mut self, c Cmd, mut waits List[Wait]) ! H2Error
         if not c.quiet
             c.back.send(gone_reply(c.sid))
         return
+    if c.kind == C_REPLY
+        self.par_reply(c, mut waits)?
+        return
     if c.kind == C_WRITE
         if not self.streams[c.sid].answering
             if not c.quiet
@@ -1881,6 +2177,34 @@ fn Session.par_cmd(mut self, c Cmd, mut waits List[Wait]) ! H2Error
         return
     if not c.quiet
         c.back.send(ok_reply())
+
+## A whole response (`Stream.reply`): its body goes out at once when it fits in a frame
+## and the send windows, else it waits its turn as a write.
+fn Session.par_reply(mut self, c Cmd, mut waits List[Wait]) ! H2Error
+    if self.streams[c.sid].answering
+        return
+    n := c.data.len()
+    self.send_block(c.sid, c.head, n == 0)?
+    if n == 0
+        self.forget(c.sid)
+        return
+    self.streams[c.sid].answering = true
+    if n <= self.max_frame and n <= self.win and n <= self.streams[c.sid].win
+        self.send_frame(T_DATA, F_END_STREAM, c.sid, c.data, 0, n)?
+        self.win -= n
+        self.forget(c.sid)
+        return
+    _ := c.held.add(n)
+    self.par_write(c, mut waits)
+    waits.push(Wait(
+        kind: C_FINISH,
+        sid: c.sid,
+        back: c.back,
+        data: b"",
+        at: 0,
+        quiet: true,
+        held: c.held,
+    ))
 
 ## A write of the handler's into `waits`, behind the stream's earlier one if
 ## that is still there.
@@ -1957,8 +2281,7 @@ fn Session.par_waits(mut self, mut waits List[Wait]) ! H2Error
                 "stream {w.sid} buffered over {BODY_MAX} unread bytes",
             )))
         elif self.streams[w.sid].data.len() > 0
-            data := self.streams[w.sid].data
-            self.streams[w.sid].data = b""
+            data := self.drain(w.sid)
             w.back.send(Reply(data: data, n: 0, err: none))
         elif self.streams[w.sid].ended
             w.back.send(ok_reply())
@@ -2073,19 +2396,23 @@ fn Session.par_take(mut self, c Cmd, mut waits List[Wait], gone bool) H2Error?
 ## Serves a started session with a task per stream (std.net.http2.19). The
 ## connection's task alone reads frames (from the reader task) and writes
 ## them; handlers ask it through `cmds`.
-fn par_serve(first Session, idle_ms int, handler fn(Stream)) ! H2Error
+fn par_serve(first Session, opts ServeOpts, handler fn(Stream)) ! H2Error
     mut s := first
     conn := s.conn
     got := Channel[Got](4)
-    cmds := Channel[Cmd](64)
+    cmds := Channel[Cmd](PAR_CALLS)
+    turns := new_turns()
     stop := Atomic(0)
     g := TaskGroup()
-    g.add(spawn par_read(conn, got, stop, idle_ms))
+    g.add(spawn par_read(conn, got, stop, opts.idle_ms))
+    bare := opts.fields_only
     mut waits := List[Wait]()
     mut failure := no_error()
     mut gone := false
     mut eof := false
     mut batch := 0
+    # The handlers that had not begun were given a turn since the last write.
+    mut turned := false
     while true
         if not gone
             s.par_frames() else err
@@ -2112,9 +2439,11 @@ fn par_serve(first Session, idle_ms int, handler fn(Stream)) ! H2Error
                 state: Atomic(0),
                 queued: Atomic(0),
                 bare: st.ended and st.data.len() == 0,
+                turns: turns,
             )
             s.busy += 1
-            g.add(spawn par_call(conn, s.peer, sid, s.streams[sid].fields, link, handler))
+            turns.fresh.add(1)
+            g.add(spawn par_call(s.peer, sid, s.streams[sid].fields, link, bare, handler))
         # The frames of the calls that are ready go out in one write, not one each
         # (std.net.http2.19): a reply's head, body and end, and those of other streams.
         if batch < PAR_BATCH
@@ -2124,7 +2453,12 @@ fn par_serve(first Session, idle_ms int, handler fn(Stream)) ! H2Error
                     failure = e
                     gone = true
                 continue
+            if not turned and not gone
+                turned = true
+                turns.let_run()
+                continue
         batch = 0
+        turned = false
         if not gone
             s.push_out() else err
                 failure = err
@@ -2177,7 +2511,13 @@ fn par_tunnel(l Link, sid int, conn net.Conn, idle_ms int, done fn(int, int)) ! 
     last := Atomic(mono_ms())
     g := TaskGroup()
     g.add(spawn tunnel_up(
-        Link(cmds: l.cmds, back: Channel[Reply](1), state: Atomic(1), queued: Atomic(0)),
+        Link(
+            cmds: l.cmds,
+            back: Channel[Reply](1),
+            state: Atomic(1),
+            queued: Atomic(0),
+            turns: l.turns,
+        ),
         sid,
         conn,
         flag,
@@ -2286,9 +2626,8 @@ fn Session.start_tunnel(mut self, sid int, conn net.Conn, idle_ms int, done fn(i
     self.streams[sid].tunnel = true
     self.tunnels.push(Tunnel(sid: sid, conn: conn, idle_ms: idle_ms, last: mono_ms(), done: done))
     # A body the client sent before the tunnel began goes first.
-    early := self.streams[sid].data
     ended := self.streams[sid].ended
-    self.streams[sid].data = b""
+    early := self.drain(sid)
     if early.len() > 0 or ended
         self.tunnel_data(sid, early, ended)?
 
@@ -2429,7 +2768,7 @@ pub fn Stream.tunnel(self, conn net.Conn, idle_ms int, done fn(int, int)) ! H2Er
     if l := self.link
         par_tunnel(l, self.id, conn, idle_ms, done)?
         return
-    self.sess.c_tunnel(self.id, conn, idle_ms, done)
+    self.conn().c_tunnel(self.id, conn, idle_ms, done)
     if e := self.failed()
         return e
 

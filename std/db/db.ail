@@ -30,6 +30,8 @@ K_BLOB := 4
 T_ID := 1
 T_QID := 2
 T_INT := 3
+## 9223372036854775808, an INTEGER only after a `-`.
+T_MIN := 10
 T_REAL := 4
 T_STR := 5
 T_BLOB := 6
@@ -247,6 +249,9 @@ fn is_id_start(c char) bool
 fn is_id_char(c char) bool
     c == '_' or c.is_alnum()
 
+fn too_big(text str) DbError
+    dberr(Syntax, "the number {text} is too big for an INTEGER")
+
 fn lex_number(cs List[char], start int) Tok ! DbError
     n := cs.len()
     mut i := start
@@ -279,9 +284,13 @@ fn lex_number(cs List[char], start int) Tok ! DbError
         mut tok := mk_tok(T_REAL, text, start, i)
         tok.fval = x
         return tok
-    v := text.to_int() else return dberr(Syntax, "the number {text} is too big for an INTEGER")
     mut tok := mk_tok(T_INT, text, start, i)
-    tok.ival = v
+    if v := text.to_int()
+        tok.ival = v
+        return tok
+    if "-{text}".to_int() == none
+        return too_big(text)
+    tok.kind = T_MIN
     tok
 
 ## The text between `quote`s from `start` (on the opening quote); a doubled
@@ -1061,6 +1070,9 @@ fn Parser.cat_expr(mut self) Expr ! DbError
 
 fn Parser.unary(mut self) Expr ! DbError
     if self.eat_op("-")
+        if self.peek().kind == T_MIN
+            self.pos += 1
+            return Lit(Int(-9223372036854775807 - 1))
         inner := self.unary()?
         return Op("neg", [inner])
     if self.eat_op("+")
@@ -1072,6 +1084,8 @@ fn Parser.primary(mut self) Expr ! DbError
     if t.kind == T_INT
         self.pos += 1
         return Lit(Int(t.ival))
+    if t.kind == T_MIN
+        return too_big(t.text)
     if t.kind == T_REAL
         self.pos += 1
         return Lit(Real(t.fval))

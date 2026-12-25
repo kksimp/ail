@@ -57,12 +57,16 @@ fn Checker.consume(mut self, e ast.Expr, t Ty)
                 capture_written(n, at, "moved")
                 return
             match l.how
-                Binding => moved.push(Moved(pos: at, rule: rule))
-                MoveParam => moved.push(Moved(pos: at, rule: rule))
+                Binding =>
+                    if p := parts.get(n)
+                        self.take_part(n, p, at, rule)
+                    else
+                        moved.push(Moved(pos: at, rule: rule, wholes: []))
+                MoveParam => moved.push(Moved(pos: at, rule: rule, wholes: []))
                 SelfParam =>
                     # own.move.6: a `move self` method owns its receiver.
                     if (prog.fns[cur_fn].receiver?.moved else false)
-                        moved.push(Moved(pos: at, rule: rule))
+                        moved.push(Moved(pos: at, rule: rule, wholes: []))
                     else
                         err_help(
                             "own.move.3",
@@ -84,6 +88,22 @@ fn Checker.consume(mut self, e ast.Expr, t Ty)
                         "the parameter `{n}` belongs to the caller, so it can't be moved",
                         "declare it `move {n} Type` to take ownership",
                     )
+        # type.enum.3: `E.V` is a new value, not a part of something called `E`.
+        Member(_, _, at) if (symbols.get(pos_key(at)) else "").starts_with("variant:") => return
+        # `o?` and `o else y` give what `o` holds, or `y`.
+        Try(x, _, _) => self.take(x, rule)
+        OrElse(x, other, _) =>
+            self.take(x, rule)
+            match other
+                Fallback(y) => self.take(y, rule)
+                _ => return
+        Index(recv, i, at) if is_range(i) and place_root(recv) != none =>
+            err_help(
+                "own.uniq.10",
+                at,
+                "a slice would copy list elements, and they are unique",
+                "read the elements where they are, or take them out with `xs.remove_at(i)`",
+            )
         _ =>
             root := place_root(e) else return
             if rule == "own.move.2" or rule == "own.move.6"

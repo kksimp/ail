@@ -1,7 +1,17 @@
 ## Writes the Vulkan shaders of std.gfx3d for spirv-val.
 use std.env
 use std.fs
+use std.gfx3d
+use std.gfx3d.metal
 use std.gfx3d.spirv
+
+fn banded(s gfx3d.Surface) gfx3d.Color
+    mut shade := s.time
+    if s.u > s.p0 and s.at.y < 1.0
+        shade = (shade + s.normal.x).sin().max(0.0).pow(2.0)
+    elif not (s.v > 0.5 or s.p1 > 0.0)
+        shade = s.color.r.sqrt().atan2(0.5).floor()
+    gfx3d.Color(r: shade, g: (-shade).abs(), b: (s.at.z.exp() + 1.0).ln())
 
 fn write(path str, words List[int]) ! fs.IoError
     mut out := List[u8]()
@@ -17,8 +27,37 @@ fn main() !
     write("{dir}/gfx3d_sfs.spv", spirv.shadow_fragment_words())?
     write("{dir}/gfx3d_lvs.spv", spirv.lit_vertex_words())?
     write("{dir}/gfx3d_lfs.spv", spirv.lit_fragment_words())?
+    write("{dir}/gfx3d_lcfs.spv", spirv.lit_fragment_words(covered: true))?
+    # With every effect a scene may leave out, and with each alone.
+    for extras in [1, 2, 4, 8, 15, 16, 32, 64, 128, 240, 511, 512, 640, 1023]
+        write("{dir}/gfx3d_lfs{extras}.spv", spirv.lit_fragment_words(extras: extras))?
+    # A veil's (std.gfx3d.68), which reads the frame's depths.
+    write("{dir}/gfx3d_lvfs.spv", spirv.lit_fragment_words(extras: 15, veiled: true))?
     write("{dir}/gfx3d_gfs.spv", spirv.glow_fragment_words())?
+    # A shader in the lit fragment shader (std.gfx3d.41).
+    code := gfx3d.shader(banded).code
+    write("{dir}/gfx3d_shfs.spv", spirv.lit_fragment_words(code: code))?
+    # Its Metal source, for `tools/check-msl.py FILE`.
+    fs.write_text("{dir}/gfx3d_shader.metal", metal.shader_source(code))?
+    # The source the Metal renderer compiles, as it puts it together.
+    fs.write_text("{dir}/gfx3d_library.metal", metal.library_source())?
     write("{dir}/gfx3d_pvs.spv", spirv.particle_vertex_words())?
+    write("{dir}/gfx3d_aofs.spv", spirv.occlusion_fragment_words())?
+    write("{dir}/gfx3d_shaftfs.spv", spirv.shaft_fragment_words())?
+    write("{dir}/gfx3d_shaftaddfs.spv", spirv.shaft_add_fragment_words())?
+    write("{dir}/gfx3d_halofs.spv", spirv.halo_fragment_words())?
+    write("{dir}/gfx3d_haloaddfs.spv", spirv.halo_add_fragment_words())?
+    write("{dir}/gfx3d_aodfs.spv", spirv.occlusion_depth_fragment_words())?
+    write("{dir}/gfx3d_blbfs.spv", spirv.bloom_bright_fragment_words())?
+    write("{dir}/gfx3d_blfs.spv", spirv.bloom_blur_fragment_words())?
+    write("{dir}/gfx3d_blafs.spv", spirv.bloom_add_fragment_words())?
+    write("{dir}/gfx3d_smfs.spv", spirv.smooth_fragment_words())?
+    write("{dir}/gfx3d_fofs.spv", spirv.focus_fragment_words())?
+    write("{dir}/gfx3d_lkfs.spv", spirv.look_fragment_words())?
+    write("{dir}/gfx3d_mbfs.spv", spirv.motion_fragment_words())?
+    write("{dir}/gfx3d_aobfs.spv", spirv.occlusion_blend_fragment_words())?
+    write("{dir}/gfx3d_aohfs.spv", spirv.occlusion_fragment_words(coarse: true))?
+    write("{dir}/gfx3d_aobhfs.spv", spirv.occlusion_blend_half_fragment_words())?
     write("{dir}/gfx3d_pfs.spv", spirv.particle_fragment_words())?
     write("{dir}/gfx3d_ovs.spv", spirv.overlay_vertex_words())?
     write("{dir}/gfx3d_ofs.spv", spirv.overlay_fragment_words())?

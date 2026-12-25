@@ -1,0 +1,28 @@
+## NaN and the infinities in `protobuf.to_json` and back through JSON text, and numbers too large for a
+## `float` field (std.protobuf.15, std.protobuf.16). Expected values from the reference library.
+use std.protobuf
+
+fn back(s protobuf.Schema, text str) str
+    j := parse_json(text) else return "no parse"
+    b := protobuf.from_json(s, "M", j) else err
+        return "{err.kind}: {err.why}"
+    b.hex()
+
+fn main() !
+    s := protobuf.parse_schema("syntax = \"proto3\";\nmessage M \{\n  float f = 1;\n  double d = 2;\n  repeated double r = 3;\n}")?
+    wire := [
+        b"\x0d\x00\x00\xc0\x7f",
+        b"\x0d\x00\x00\x80\x7f",
+        b"\x0d\x00\x00\x80\xff",
+        b"\x11\x00\x00\x00\x00\x00\x00\xf0\x7f",
+        b"\x11\x00\x00\x00\x00\x00\x00\xf0\xff",
+        b"\x11\x00\x00\x00\x00\x00\x00\xf8\x7f",
+        b"\x1a\x10\x00\x00\x00\x00\x00\x00\xf8\x3f\x00\x00\x00\x00\x00\x00\xf0\xff",
+        b"\x0d\xff\xff\x7f\x7f",
+    ]
+    for w in wire
+        text := protobuf.to_json(s, "M", w)?.to_text()
+        print("{text} {back(s, text) == w.hex()}")
+    for n in ["1e300", "-1e300", "3.4028234663852886e38", "3.5e38", "\"1e39\"", "\"Infinity\""]
+        print("{n}: {back(s, "\{\"f\":{n}}")}")
+    print(back(s, "\{\"d\":1e300}"))

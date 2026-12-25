@@ -167,9 +167,9 @@ pub fn generate(mut m mir.Module) codegen.Image
 ## `win` is set for the Windows target: `target()` is then 3 (ADR 0608).
 fn gen_func(mut img codegen.Image, m mir.Module, sites ref codegen.Sites, f0 mir.Func, win bool)
     ft := mir.fold_target(f0, if win then 3 else 0)
-    f := vconsts(codegen.split_for_calls(codegen.split_edges(
-        mir.remat_branch_compares(mir.hold_consts(ft, [])),
-    )))
+    f := vconsts(codegen.split_for_calls(codegen.split_edges(mir.remat_branch_compares(
+        mir.hold_consts(mir.pin_consts(ft), []),
+    ))))
     al := codegen.allocate(f, registers())
     mut remat := [mir.inst(-1, "", []) for _ in 0..f.vals.len()]
     mut uses := [0 for _ in 0..f.vals.len()]
@@ -1102,10 +1102,23 @@ fn Gen.gen_inst(mut self, i mir.Inst)
         "umulh" => self.umulh_inst(i)
         "lsr" | "ror" =>
             # A logical shift or rotation by a constant (mir/rotate.ail).
-            d := self.out_gpr(i.dst, S1)
-            self.a.mov_rr(d, self.gpr(i.arg(0), d))
-            self.a.shift_ri(if i.op == "lsr" then "shr" else "ror", d, self.imm(i.arg(1)) else 0)
-            self.put_gpr(i.dst, d)
+            op := if i.op == "lsr" then "shr" else "ror"
+            if n := self.imm(i.arg(1))
+                d := self.out_gpr(i.dst, S1)
+                self.a.mov_rr(d, self.gpr(i.arg(0), d))
+                self.a.shift_ri(op, d, n)
+                self.put_gpr(i.dst, d)
+            else
+                # By `cl`, keeping what `rcx` holds; never a guessed count.
+                self.a.mov_rr(S1, self.gpr(i.arg(0), S1))
+                self.a.mov_rr(S0, self.gpr(i.arg(1), S0))
+                self.a.push(RCX)
+                self.a.mov_rr(RCX, S0)
+                self.a.shift_cl(op, S1)
+                self.a.pop(RCX)
+                d := self.out_gpr(i.dst, S1)
+                self.a.mov_rr(d, S1)
+                self.put_gpr(i.dst, d)
         "band" | "bor" | "bxor" =>
             alu := match i.op
                 "band" => "and"
@@ -1760,7 +1773,7 @@ fn Gen.call_out(mut self, i mir.Inst)
     indirect := i.op == "icall"
     # A C function (`icall` named "c", ADR 0870) may clobber xmm8-xmm13, which
     # AIL functions keep: save them around the call.
-    c_call := indirect and (i.name == "c" or i.name.starts_with("cv"))
+    c_call := indirect and (i.name == "c" or i.name.starts_with("c:") or i.name.starts_with("cv"))
     # A variadic call (`cv<N>`, ADR 1031).
     variadic := c_call and i.name.starts_with("cv")
     # On Windows the C convention is Win64 (ffi.load.3): the argument's position
@@ -1956,8 +1969,14 @@ fn Gen.prim(mut self, i mir.Inst)
             if self.globs.contains(i.dst)
                 return
             d := self.out_gpr(i.dst, S1)
-            k := self.imm(i.arg(0)) else 0
-            self.a.lea(d, at_sym("globals", 8 * k))
+            if k := self.imm(i.arg(0))
+                self.a.lea(d, at_sym("globals", 8 * k))
+            else
+                # The slot from the register; never a guess (mir/pinconst.ail).
+                r := self.gpr(i.arg(0), S0)
+                self.a.mov_rr(S0, r)
+                self.a.lea(d, at_sym("globals", 0))
+                self.a.lea(d, at_index(d, S0, 8, 0))
             self.put_gpr(i.dst, d)
         # Threads and atomics (ADRs 0599, 0600). The atomic operations are
         # sequentially consistent: x86-64 loads are acquire, stores are `xchg`.
@@ -2080,6 +2099,7 @@ fn Gen.prim(mut self, i mir.Inst)
             if i.name != "bswap64"
                 self.a.shift_ri("shr", d, if i.name == "bswap16" then 48 else 32)
             self.put_gpr(i.dst, d)
+        "vrun" | "vrun_end" => self.vrun(i)
         "clz64" | "ctz64" | "popcnt64" =>
             # The bit counts (type.num.17): one `lzcnt`, `tzcnt` or `popcnt`.
             code := if i.name == "clz64" then 189 else if i.name == "ctz64" then 188 else 184

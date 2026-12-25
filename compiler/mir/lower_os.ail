@@ -128,6 +128,8 @@ fn os_lookup(mod str, name str) OsFn?
         "compress.deflate" => os_fn("rt.compress_deflate", [s], Ty.Bytes, false)
         "compress.deflate_flush" => os_fn("rt.compress_deflate_flush", [s, s], Ty.Bytes, false)
         "compress.inflate" => os_fn("rt.compress_inflate", [Ty.Bytes], Ty.Bytes, true)
+        "compress.inflate_max" =>
+            os_fn("rt.compress_inflate_max", [Ty.Bytes, Ty.Int], Ty.Bytes, true)
         "compress.gunzip" => os_fn("rt.compress_gunzip", [Ty.Bytes], Ty.Bytes, true)
         "compress.inflate_lenient" => os_fn(
             "rt.compress_inflate_lenient",
@@ -202,6 +204,7 @@ fn os_lookup(mod str, name str) OsFn?
         "task.cores_physical" => os_fn("rt.task_cores_physical", [], Ty.Int, false)
         "task.groups" => os_fn("rt.task_groups", [], Ty.List(Ty.Int), false)
         "task.spare_threads" => os_fn("rt.task_spare_threads", [], Ty.Int, false)
+        "task.worker" => os_fn("rt.thread_slot", [], Ty.Int, false)
         "task.whole_rounds" => os_fn("rt.task_whole_rounds", [Ty.Int], Ty.Int, false)
         "task.spare" => os_fn("rt.task_spare", [Ty.Bool], Ty.Unit, false)
         "task.hold" => os_fn("rt.task_hold", [Ty.Bool], Ty.Unit, false)
@@ -424,36 +427,18 @@ fn Lower.lower_eprint(mut self, args List[ast.Arg], pos ast.Pos) Val?
         return unsupported(pos, "this `print`")
     # The text is worked out before standard output is switched to error: an
     # argument that prints (`io.eprint("{report()}")`) writes to standard output.
-    mut shown := List[Val]()
-    mut ipos := pos
-    match args[0].value
-        Interp(parts, at) =>
-            ipos = at
-            for p in parts
-                match p
-                    Lit(_) => shown.push(Val(id: -1, ty: Ty.Unit))
-                    Hole(x) => shown.push(lower_value(x, none)?)
-                    Fmt(x, _) => shown.push(lower_value(x, none)?)
-        _ => shown.push(lower_value(args[0].value, none)?)
+    shown := read_shown(args[0].value)?
     # The lock covers the switch and the write out too: in between, another
     # thread's `io.eprint` or flush before a wait (std.io.11) would write
     # the same text a second time, or send it to the wrong descriptor.
     if tk.on
         call("rt.out_lock", [], Ty.Unit)
     call("rt.err_begin", [], Ty.Unit)
-    match args[0].value
-        Interp(parts, _) =>
-            for k in 0..parts.len()
-                match parts[k]
-                    Lit(text) => call("rt.out_str", [str_value(text)], Ty.Unit)
-                    Hole(_) => out(shown[k], ipos)?
-                    Fmt(_, spec) => self.lower_fmt_print(shown[k], spec, ipos)?
-        _ => out(shown[0], pos)?
-    call("rt.out_nl", [], Ty.Unit)
+    v := write_shown(args[0].value, shown, pos)?
     call("rt.err_end", [], Ty.Unit)
     if tk.on
         call("rt.out_unlock", [], Ty.Unit)
-    Val(id: -1, ty: Ty.Unit)
+    v
 
 # ---- format specifications (lex.str.7, type.str.11) ----
 

@@ -1,0 +1,142 @@
+## Every method call written in a function, for the native lowering of two methods of one
+## name (trait.res.1, #2764): which trait a call means depends on the function around it.
+
+## A call `recv.name(...)`; `pos` is the name's position.
+pub struct MethodCall
+    pub recv Expr
+    pub name str
+    pub pos Pos
+
+## The method calls in `f`'s body and contracts, in source order of each part.
+pub fn method_calls(f FnDecl) List[MethodCall]
+    mut out := List[MethodCall]()
+    block_calls(f.body else [], mut out)
+    for c in f.contracts
+        expr_calls(c.cond, mut out)
+        for o in c.olds
+            expr_calls(o.value, mut out)
+    out
+
+fn block_calls(body List[Stmt], mut out List[MethodCall])
+    for s in body
+        stmt_calls(s, mut out)
+
+fn stmt_calls(s Stmt, mut out List[MethodCall])
+    match s
+        Let(_, _, _, value, o) =>
+            expr_calls(value, mut out)
+            if e := o
+                else_calls(e, mut out)
+        Assign(target, _, value, _) =>
+            expr_calls(target, mut out)
+            expr_calls(value, mut out)
+        While(c, body, _) =>
+            expr_calls(c, mut out)
+            block_calls(body, mut out)
+        For(_, _, _, _, iter, body, _) =>
+            expr_calls(iter, mut out)
+            block_calls(body, mut out)
+        With(mutex, _, _, body, _) =>
+            expr_calls(mutex, mut out)
+            block_calls(body, mut out)
+        Return(v, _) => opt_calls(v, mut out)
+        Eval(e) => expr_calls(e, mut out)
+        LetTuple(_, value, _) => expr_calls(value, mut out)
+        LocalFn(d) => block_calls(d.body else [], mut out)
+        Handle(value, o) =>
+            expr_calls(value, mut out)
+            else_calls(o, mut out)
+        Defer(inner, _) => stmt_calls(inner, mut out)
+        Unsafe(body, _) => block_calls(body, mut out)
+        Select(arms, _) =>
+            for h in select_heads(arms)
+                expr_calls(h, mut out)
+            for body in select_bodies(arms)
+                block_calls(body, mut out)
+        Break => return
+        Continue => return
+
+fn else_calls(o Else, mut out List[MethodCall])
+    match o
+        Fallback(e) => expr_calls(e, mut out)
+        Leave(s) => stmt_calls(s, mut out)
+        Handler(_, body, _) => block_calls(body, mut out)
+
+fn opt_calls(e Expr?, mut out List[MethodCall])
+    if x := e
+        expr_calls(x, mut out)
+
+fn list_calls(xs List[Expr], mut out List[MethodCall])
+    for x in xs
+        expr_calls(x, mut out)
+
+fn arg_calls(args List[Arg], mut out List[MethodCall])
+    for a in args
+        expr_calls(a.value, mut out)
+
+fn cond_calls(c Cond, mut out List[MethodCall])
+    match c
+        Test(x) => expr_calls(x, mut out)
+        Bind(_, _, x) => expr_calls(x, mut out)
+
+fn part_calls(p InterpPart, mut out List[MethodCall])
+    match p
+        Lit => return
+        Hole(x) => expr_calls(x, mut out)
+        Fmt(x, _) => expr_calls(x, mut out)
+
+fn expr_calls(e Expr, mut out List[MethodCall])
+    match e
+        Str | Bytes | Int | Float | Char | Bool | NoneLit | Hole | Name | TypeArgs => return
+        Interp(parts, _) =>
+            for p in parts
+                part_calls(p, mut out)
+        ListLit(xs, _) => list_calls(xs, mut out)
+        SetLit(xs, _) => list_calls(xs, mut out)
+        TupleLit(xs, _) => list_calls(xs, mut out)
+        MapLit(entries, _) =>
+            for en in entries
+                expr_calls(en.key, mut out)
+                expr_calls(en.value, mut out)
+        Call(x, args, _) =>
+            expr_calls(x, mut out)
+            arg_calls(args, mut out)
+        Method(x, n, at, args) =>
+            out.push(MethodCall(recv: x, name: n, pos: at))
+            expr_calls(x, mut out)
+            arg_calls(args, mut out)
+        Member(x, _, _) => expr_calls(x, mut out)
+        Index(a, b, _) =>
+            expr_calls(a, mut out)
+            expr_calls(b, mut out)
+        Binary(_, a, b, _) =>
+            expr_calls(a, mut out)
+            expr_calls(b, mut out)
+        Unary(_, x, _) => expr_calls(x, mut out)
+        Closure(_, x, _) => expr_calls(x, mut out)
+        NewRef(x, _) => expr_calls(x, mut out)
+        Range(lo, hi, _, _) =>
+            opt_calls(lo, mut out)
+            opt_calls(hi, mut out)
+        Try(x, context, _) =>
+            expr_calls(x, mut out)
+            opt_calls(context, mut out)
+        OrElse(x, o, _) =>
+            expr_calls(x, mut out)
+            else_calls(o, mut out)
+        If(branches, els, _, _) =>
+            for br in branches
+                cond_calls(br.cond, mut out)
+                block_calls(br.body, mut out)
+            block_calls(els else [], mut out)
+        Match(x, arms, _) =>
+            expr_calls(x, mut out)
+            for a in arms
+                opt_calls(a.guard, mut out)
+                block_calls(a.body, mut out)
+        Comp(_, elem, value, clauses, _) =>
+            expr_calls(elem, mut out)
+            opt_calls(value, mut out)
+            for c in clauses
+                expr_calls(c.iter, mut out)
+                opt_calls(c.cond, mut out)

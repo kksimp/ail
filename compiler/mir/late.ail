@@ -1,6 +1,7 @@
 ## The last passes, one function at a time (#2896). They run after every pass that looks across functions, and each
 ## only makes a function longer: frees of strings (scopefree.ail), allocations at their call sites
-## (lower_allocfast.ail), fused loop bounds (boundfuse.ail), stop points in loops (gcpoll.ail) and store barriers
+## (lower_allocfast.ail), fused loop bounds (boundfuse.ail), stop points in loops (gcpoll.ail), vector passes for
+## loops that stop early (vecexit.ail) and store barriers
 ## (lower_barrier.ail). Over a whole program they add more than half to the module, so a build runs them on a
 ## function just before its code is written, and the module is never held in its longest form: `optimize_early`
 ## leaves the work in `Module.late`, and the code generators take it (`take_late`) and call `finish` before each
@@ -26,6 +27,8 @@ pub struct Late
     always bool
     ## Which calls can recurse (recurse.ail).
     rec Recursion
+    ## The pointer-free structs and their object sizes (lower_leafobj.ail), from the lowering.
+    leafs Map[str, int]
 
 ## No work left: the module is as the code generators read it.
 pub fn no_late() Late
@@ -42,12 +45,14 @@ pub fn no_late() Late
         barriers: false,
         always: false,
         rec: no_recursion(),
+        leafs: Map[str, int](),
     )
 
 ## The late work of `m`, read while it still has every function: `drop_unused` may take a body that is copied here.
 fn plan_late(m Module) Late
     mut late := no_late()
     late.on = true
+    late.leafs = m.late.leafs
     late.frees = scope_free_on(m)
     if late.frees
         # A dump of the program's MIR has no runtime functions: the frees stay calls there.
@@ -71,6 +76,8 @@ fn Late.calls(self) Set[str]
     if self.barriers
         out.add(GC_WB)
         out.add(GC_WB_RANGE)
+    if self.leafs.len() > 0
+        out.add(LEAF_OBJ)
     if self.frees and not self.free_copy
         out.add("rt.free_str")
     for blk in self.free_body.blocks
@@ -92,6 +99,8 @@ pub fn Late.finish(mut self, mut m Module, k int)
     if not m.funcs[k].name.starts_with("rt.")
         if self.frees
             sf_func(mut m.funcs[k], self.reads, self.free_copy, self.free_body, mut m.sites)
+        if self.leafs.len() > 0
+            leaf_objs(mut m.funcs[k], self.leafs)
         if self.leaves.len() > 0
             if af_func(mut m.funcs[k], self.leaves, mut self.specs)
                 merge_blocks_in(mut m.funcs[k])
@@ -100,6 +109,7 @@ pub fn Late.finish(mut self, mut m Module, k int)
         # Last, after every loop pass (mem.gc.2).
         if self.polls
             gc_poll_loops(mut m.funcs[k])
+        vec_exits(mut m.funcs[k], self.polls)
         if self.barriers
             wb_func(mut m.funcs[k], self.always)
         self.rec.mark(mut m.funcs[k], mut m.sites)

@@ -4,16 +4,14 @@
 ## Float text in 64-bit integers (type.num.7, type.num.8, type.str.11), so
 ## printing and reading a float allocate nothing:
 ## - the shortest digits that read back as the same value, the closest when
-##   several are as short, ties up (Steele and White's choice, which
-##   `fmt.ail` made with big numbers): Giulietti's Schubfach method, three
+##   several are as short, a tie to the even digit: Giulietti's Schubfach method, three
 ##   128-bit products of the scaled bounds with a power of ten, rounded to odd;
 ## - text to float: Clinger's exact fast path, then the Eisel-Lemire method
 ##   for up to 19 significant digits, with `fmt.ail`'s big-number code for
 ##   what they do not settle;
 ## - `{x:.n}` for n up to 18 and a value that fits: x * 10^n in 128 bits,
 ##   rounded half to even on the exact value.
-## Powers of ten: `fmt_pow10.ail`. These are algorithm ports (ADR 0510); the
-## results are byte for byte those of the big-number code.
+## Powers of ten: `fmt_pow10.ail`. These are algorithm ports (ADR 0510).
 
 FLT_M32 := 4294967295
 
@@ -131,8 +129,9 @@ fn flt_core(c int, q int, closer bool, k int) int
         return s * 2
     if w_in and not u_in
         return (s + 1) * 2
-    # Both are as short: the closer, and a tie goes up.
-    (if vb >= 4 * s + 2 then s + 1 else s) * 2
+    # Both are as short: the closer, and a tie goes to the even digit, as Python's `repr`.
+    half := 4 * s + 2
+    (if vb > half or (vb == half and s % 2 == 1) then s + 1 else s) * 2
 
 ## c, q and `closer` of the positive finite `m`, a float or (`single`) an
 ## `f32` held in a float, as x = c * 2^q.

@@ -1,0 +1,24 @@
+# std.graphql.6: a float literal too large for a `float` is refused like an int past 64 bits, and
+# a number that is not finite is written as `null`. `inf` is a name in GraphQL, so it read back as an enum value.
+use std.graphql
+
+fn main()
+    for text in [
+        "1e308",
+        "17976931348623157e292",
+        "17976931348623157e308",
+        "-1e400",
+        "1e-400",
+        "9223372036854775808",
+    ]
+        doc := graphql.parse("\{ a(x: {text}) }") else err
+            print("{text}: {err.kind.name()}, {err}")
+            continue
+        print("{text}: {graphql.write(doc, 0)}")
+    big := float.INF
+    args := [graphql.Arg(name: "x", value: graphql.Value.Arr(
+        [big, -big, float.NAN, 2.5].map(|x| graphql.Value.Float(x)),
+    ))]
+    field := graphql.Selection.Field(alias: "", name: "a", args: args, dirs: [], sub: [])
+    op := graphql.Operation(kind: graphql.OpKind.Query, name: "", vars: [], dirs: [], sel: [field])
+    print(graphql.write(graphql.Document(ops: [op], frags: []), 0))

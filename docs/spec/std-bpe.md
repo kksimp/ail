@@ -47,7 +47,7 @@ texts joined by one space (`"Ġ t"`) whose rank is its index in `merges`.
 
 **std.bpe.4** — `t.with_special(text str, id int) Bpe` is `t` where `text` in
 the input is the token `id`, never split or merged; `id` need not be in
-`tokens`. `t.encode(text str) List[int]` finds the special tokens first (the
+`tokens`, and an empty `text` matches nothing. `t.encode(text str) List[int]` finds the special tokens first (the
 earliest; at the same place, the longest), and splits the text between them
 with `pre_tokenize`. Each piece's UTF-8 bytes become `byte_chars` characters,
 and while two neighbours form a merge, the pair with the lowest rank (the
