@@ -1,6 +1,7 @@
 # The TLS 1.3 server's key exchange groups (std.net.47, ADR 1799), by hand-written ClientHellos:
 # X25519 first, secp256r1 when that is all the client has, a HelloRetryRequest for a group listed
-# without a share, and an alert for a secp256r1 share that is not a point on the curve.
+# without a share (a second ClientHello that ignores it is refused), and an alert for a secp256r1
+# share that is not a point on the curve or is the point at infinity. A QUIC handshake is the same.
 use std.env
 use std.fs
 use std.net
@@ -18,8 +19,8 @@ fn ext(ty int, body bytes) bytes
 fn share(group int, key bytes) bytes
     u16(group) + u16(key.len()) + key
 
-# A ClientHello record offering `groups` with the key shares `shares`.
-fn hello(groups List[int], shares bytes) bytes
+# A ClientHello message offering `groups` with the key shares `shares`; `extra` extensions follow.
+fn hello(groups List[int], shares bytes, extra bytes) bytes
     mut g := b""
     for x in groups
         g = g + u16(x)
@@ -27,6 +28,7 @@ fn hello(groups List[int], shares bytes) bytes
         + ext(10, u16(g.len()) + g)
         + ext(13, b"\x00\x02\x04\x03")
         + ext(51, u16(shares.len()) + shares)
+        + extra
     random := bytes.from_list([7.to_u8() for _ in 0..32])
     body := b"\x03\x03"
         + random
@@ -35,37 +37,68 @@ fn hello(groups List[int], shares bytes) bytes
         + b"\x01\x00"
         + u16(exts.len())
         + exts
-    msg := b"\x01\x00" + u16(body.len()) + body
+    b"\x01\x00" + u16(body.len()) + body
+
+fn record(msg bytes) bytes
     b"\x16\x03\x01" + u16(msg.len()) + msg
 
-# What the server answers: an alert's code, or the key share group of its ServerHello or
-# HelloRetryRequest (with the share's length).
-fn answer(port int, ch bytes) str ! net.NetError
-    c := net.connect("127.0.0.1", port)?
-    c.write_bytes(ch)?
-    mut got := b""
-    while got.len() < 5 or got.len() < 5 + got[3].to_int() * 256 + got[4].to_int()
-        piece := c.read_bytes(4096)?
-        if piece.len() == 0
-            break
-        got = got + piece
-    c.close()
-    if got.len() >= 7 and got[0] == 21
-        return "alert {got[6]}"
-    # Record header 5, message header 4, version 2, random 32, session id 1, suite 2, compression 1.
-    retry := got[11] == 0xcf and got[12] == 0x21
-    mut at := 5 + 4 + 2 + 32 + 1 + 2 + 1 + 2
-    end := 5 + got[3].to_int() * 256 + got[4].to_int()
+# What a ServerHello or HelloRetryRequest message says: the key share group, and the share's length.
+fn server_hello(m bytes) str
+    # Message header 4, version 2, random 32, session id 1, suite 2, compression 1, extensions' length 2.
+    retry := m[6] == 0xcf and m[7] == 0x21
+    mut at := 44
+    end := 4 + m[2].to_int() * 256 + m[3].to_int()
     while at + 4 <= end
-        ty := got[at].to_int() * 256 + got[at + 1].to_int()
-        n := got[at + 2].to_int() * 256 + got[at + 3].to_int()
+        ty := m[at].to_int() * 256 + m[at + 1].to_int()
+        n := m[at + 2].to_int() * 256 + m[at + 3].to_int()
         if ty == 51
-            group := got[at + 4].to_int() * 256 + got[at + 5].to_int()
+            group := m[at + 4].to_int() * 256 + m[at + 5].to_int()
             if retry
                 return "retry with group {group}"
             return "group {group}, share of {n - 4} bytes"
         at += 4 + n
     "no key share"
+
+struct Wire
+    conn net.Conn
+    buf bytes
+
+# The server's next alert or handshake message.
+fn Wire.next(mut self) str ! net.NetError
+    while true
+        if self.buf.len() >= 5
+            n := self.buf[3].to_int() * 256 + self.buf[4].to_int()
+            if self.buf.len() >= 5 + n
+                ty := self.buf[0].to_int()
+                payload := self.buf[5..5 + n]
+                self.buf = self.buf[5 + n..self.buf.len()]
+                if ty == 21
+                    return "alert {payload[1]}"
+                if ty == 22
+                    return server_hello(payload)
+                continue
+        piece := self.conn.read_bytes(4096)?
+        if piece.len() == 0
+            return "closed"
+        self.buf = self.buf + piece
+    "closed"
+
+# The server's answer to `first`, and to `second` when one is given.
+fn answer(port int, first bytes, second bytes) str ! net.NetError
+    mut w := Wire(conn: net.connect("127.0.0.1", port)?, buf: b"")
+    w.conn.write_bytes(record(first))?
+    mut out := w.next()?
+    if second.len() > 0
+        w.conn.write_bytes(record(second))?
+        out = "{out}; then {w.next()?}"
+    w.conn.close()
+    out
+
+fn quic_answer(l net.Listener, shares bytes) str ! net.NetError
+    q := net.quic_tls(l, ["h3"], b"\x01\x02")?
+    extra := ext(16, b"\x00\x03\x02h3") + ext(57, b"\x01\x02")
+    q.feed(0, hello([23], shares, extra))?
+    server_hello(q.take(0))
 
 fn serve(l net.Listener)
     while true
@@ -78,16 +111,30 @@ fn main() !
     port := l.addr().split(":")[1].to_int() else 0
     t := spawn serve(l)
     point := b"\x04" + GX + GY
-    off_curve := b"\x04" + GX + GY[0..31] + b"\x00"
-    x25519 := bytes.from_list([9.to_u8() for _ in 0..32])
-    print("P-256 only: {answer(port, hello([23], share(23, point)))?}")
-    print("both, X25519 share: {answer(port, hello([23, 29], share(29, x25519)))?}")
-    print("both, P-256 share: {answer(port, hello([23, 29], share(23, point)))?}")
-    print("P-256 listed, no share: {answer(port, hello([24, 23], b""))?}")
-    print("neither: {answer(port, hello([24], b""))?}")
-    print("off the curve: {answer(port, hello([23], share(23, off_curve)))?}")
-    print("compressed: {answer(port, hello([23], share(23, b"\x02" + GX + GY)))?}")
-    print("short share: {answer(port, hello([23], share(23, b"\x04" + GX)))?}")
+    p256 := share(23, point)
+    x25519 := share(29, bytes.from_list([9.to_u8() for _ in 0..32]))
+    none_ := b""
+    print("P-256 only: {answer(port, hello([23], p256, none_), none_)?}")
+    print("both, X25519 share: {answer(port, hello([23, 29], x25519, none_), none_)?}")
+    print("both, P-256 share: {answer(port, hello([23, 29], p256, none_), none_)?}")
+    print("neither: {answer(port, hello([24], none_, none_), none_)?}")
+    asked := hello([24, 23], none_, none_)
+    print("no share, then one: {answer(port, asked, hello([24, 23], p256, none_))?}")
+    print("retry ignored: {answer(port, asked, asked)?}")
+    print("retry, then other groups: {answer(port, asked, hello([29], x25519, none_))?}")
+    both := hello([23, 29], p256, none_)
+    print("asked X25519, P-256 again: {answer(port, both, both)?}")
+    off := b"\x04" + GX + GY[0..31] + b"\x00"
+    zero := bytes.from_list([(if i == 0 then 4 else 0).to_u8() for i in 0..65])
+    for name, bad in [
+        ("off the curve", off),
+        ("(0, 0)", zero),
+        ("infinity", b"\x00"),
+        ("compressed", b"\x02" + GX + GY),
+        ("short", b"\x04" + GX),
+    ]
+        print("{name}: {answer(port, hello([23], share(23, bad), none_), none_)?}")
+    print("QUIC: {quic_answer(l, p256)?}")
     t.cancel()
     t.wait()?
     l.close()
