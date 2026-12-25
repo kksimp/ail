@@ -42,6 +42,15 @@ fn tk_reader(name str) bool
         or name == "rt.list_copy"
         or name == "rt.list_copy_deep"
 
+## A copy of a list that shares what its elements point to: `rt.list_copy` copies the list alone (`reversed`,
+## `sorted`, a slice), so its result still reaches the parameter's inner values unless the elements are plain.
+fn tk_shallow(f Func, i Inst) bool
+    if i.name != "rt.list_copy"
+        return false
+    match f.vals[i.dst]
+        List(e) => not tk_plain(e)
+        _ => true
+
 ## A user function, in any of its bodies (`NAME$own0`, `NAME$take1`): its result is the caller's own (own.val.1).
 fn tk_makes(name str) bool
     not name.starts_with("rt.") and not name.starts_with("copy.")
@@ -83,7 +92,7 @@ fn tk_reach(f Func, root int, strict bool) List[bool]
                 if not strict
                     if tk_plain(f.vals[i.dst]) or i.op == "len" or i.op == "cap"
                         continue
-                    if i.op == "call" and tk_reader(i.name)
+                    if i.op == "call" and tk_reader(i.name) and not tk_shallow(f, i)
                         continue
                 held[i.dst] = true
                 grew = true

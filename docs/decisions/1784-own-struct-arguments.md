@@ -43,6 +43,9 @@ A MIR pass `compiler/mir/owntake.ail`, run in `inline_module` after `own_args`:
   `p`. The function gets a second body, `NAME$take<k>`, where the copy is the parameter itself.
 - Reads through `p` after the copy stay allowed as long as they come before the first change of the copy
   (`mut out := mix`, then `parts_of(mix)`, then the changes): until then the two hold the same values.
+- A copy of a list alone (`reversed`, `sorted`, a slice: `rt.list_copy`) still reaches what the parameter's
+  elements point to, so its result counts as read through `p` unless the elements are plain values. A deep copy
+  and a user function's result are the function's own.
 - A call uses the second body when argument `k` is used by nothing else and is the result of a user function (a
   return is the caller's own, `own.val.1`) or one slot of a tuple such a function returned, where the tuple is only
   taken apart and that slot is read once. The value is made earlier in the call's block, or the call's block runs
