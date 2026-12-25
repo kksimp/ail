@@ -72,9 +72,11 @@ fn Lower.moves_place(self, e ast.Expr, target List[str], cell bool) bool
             target,
             cell,
         )
-        Method(recv, _, _, args) =>
+        Method(recv, name, _, args) =>
+            # `xs.contains(v)` only reads what it is called on.
+            reads := self.plain_builtin(recv) and not ELEM_MUTS.contains(name)
             cell and not self.plain_builtin(recv)
-                or self.rhs_touches(e, target)
+                or (if reads then self.mut_arg_overlaps(args, target) else self.rhs_touches(e, target))
                 or self.moves_place(recv, target, cell)
                 or self.args_move(args, target, cell)
         Binary(_, a, b, _) => self.moves_place(a, target, cell) or self.moves_place(b, target, cell)
@@ -249,9 +251,74 @@ fn Lower.hoist_touching_args(
     for k in 0..args.len()
         mut a := args[k]
         if a.label == none and not a.mutable and not is_literal(a.value) and not is_closure(a.value)
-            a.value = self.hoist_owned(a.value, self.arg_want(recv, name, k))?
+            if self.in_fresh_call(a.value)
+                a.value = self.hoist_value(a.value)?
+            elif self.stays_put(a.value, args, k, false)
+                a.value = self.hoist_place(a.value)?
+            elif self.stays_put(a.value, args, k, true) and self.passed_alone(a.value, p, args)
+                a.value = self.hoist_apart(a.value)?
+            else
+                a.value = self.hoist_owned(a.value, self.arg_want(recv, name, k))?
         out.push(a)
     (place, out)
+
+## Whether argument `k`, `e`, is a variable, or a field or an element of one, that no later argument can
+## change: the call reads it where it is, after them, and sees the same value. A copy would be the whole
+## value again on every call, e.g. the pictures and meshes a drawing function only passes on. With `reads`
+## a method that takes `self` read-only doesn't count: it changes what it is called on through a `ref` only.
+fn Lower.stays_put(self, e ast.Expr, args List[ast.Arg], k int, reads bool) bool
+    p := full_path(e) else return false
+    if not is_place(e) or in_slice(e)
+        return false
+    cell := self.in_cell(e)
+    for j in k + 1..args.len()
+        x := args[j].value
+        if self.moves_place(x, p, cell) and not (reads and not cell and self.only_reads(x, p))
+            return false
+    true
+
+## Whether every call in `e` that may reach the place `target` is a read-only method of the program's own
+## struct or enum, given nothing `mut` that overlaps it.
+fn Lower.only_reads(self, e ast.Expr, target List[str]) bool
+    match e
+        Method(recv, name, _, args) =>
+            for a in args
+                if a.mutable or not self.only_reads(a.value, target)
+                    return false
+            if not self.only_reads(recv, target)
+                return false
+            if self.plain_builtin(recv)
+                return not ELEM_MUTS.contains(name)
+            s := struct_name(self.recv_ty(recv) else Ty.Unknown) else return false
+            f := self.fn_decl.get("{s}.{name}") else return false
+            f.receiver != none and not takes_mut_self(f)
+        Binary(_, a, b, _) => self.only_reads(a, target) and self.only_reads(b, target)
+        Unary(_, x, _) => self.only_reads(x, target)
+        Member(x, _, _) => self.only_reads(x, target)
+        Index(a, b, _) => self.only_reads(a, target) and self.only_reads(b, target)
+        # A function changes what it is given with `mut`, and what a `ref` reaches; a bare `f(..)` may be a
+        # `mut self` method.
+        Call(_, args, _) => not self.rhs_touches(e, target) and args.all(
+            |a| self.only_reads(a.value, target),
+        )
+        _ => not self.moves_place(e, target, false)
+
+## Whether the place `e` overlaps neither the receiver at `recv` nor a `mut` argument, which the call may
+## change while it reads `e`.
+fn Lower.passed_alone(self, e ast.Expr, recv List[str], args List[ast.Arg]) bool
+    p := full_path(e) else return false
+    not paths_overlap(p, recv) and not self.mut_arg_overlaps(args, p)
+
+## The place `e` read now, in a hidden variable: the object itself, or a copy when this function or one it
+## calls writes such an object through a `ref` (lower_refalias.ail).
+fn Lower.hoist_apart(mut self, e ast.Expr) ast.Expr?
+    v := lower_value(e, none)?
+    name := "~h{nvars}"
+    declare(name, v.ty, self.apart_if_held(e, v))
+    Name(name, expr_pos(e))
+
+fn Lower.apart_if_held(mut self, e ast.Expr, v Val) int
+    if self.held_outside(e) then self.apart(e, v) else v.id
 
 fn is_closure(e ast.Expr) bool
     match e
@@ -287,5 +354,5 @@ fn Lower.operand_apart(mut self, e ast.Expr, v Val, later ast.Expr) Val
         return v
     # Inside a cell: only when this function, or one it calls, writes there (lower_refalias.ail).
     if self.held_outside(e)
-        return Val(id: self.apart(e, v, true), ty: v.ty)
+        return Val(id: self.apart(e, v), ty: v.ty)
     if is_place(e) then self.own_result(v) else v
