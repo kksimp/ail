@@ -1,0 +1,230 @@
+## Which of the copies that `Lower.apart` noted are needed (own.val.1): those whose source something writes, through
+## a `ref`, while the copy is still in use. The others become plain moves. Every write is known by the type of the
+## object and the field that holds it (lower_refalias.ail); where in a function the value is still used comes
+## from its MIR. A copy of a drawing function's theme, or of a list that `any` only looks through, costs a
+## program far more than the rest of the call, so a copy needs a reason.
+use ast
+
+## What one function does to the source of a copy.
+struct Seen
+    ## A direct write is among its instructions; the writes of a call are looked up at the call.
+    direct bool
+    ## For each value: whether it is the copy or part of it, and whether it reached there through a block
+    ## parameter, so that it may be from an earlier turn of a loop.
+    part List[bool]
+    old List[bool]
+
+## Every function is lowered: follow the writes through the calls, then turn each copy that nobody needs into a move.
+fn Lower.settle_arg_copies(mut self)
+    if watch.copies.len() == 0
+        return
+    mut at := Map[str, int]()
+    for k in 0..self.funcs.len()
+        at[self.funcs[k].name] = k
+    own_refs := watch.refs
+    own_params := watch.params
+    self.follow_ref_writes()
+    celled := self.types_in_cells()
+    for c in watch.copies
+        k := at.get(c.fun) else continue
+        if c.owner == "" or celled.contains(c.owner) or celled.contains("*")
+            mut near := own_refs.get(c.fun) else []
+            mut all := watch.refs.get(c.fun) else []
+            if c.owner == ""
+                near.extend(own_params.get(c.fun) else [])
+                all.extend(watch.params.get(c.fun) else [])
+            if all.any(|w| self.may_hold(c, w))
+                if self.changed_in_use(self.funcs[k], c, near.any(|w| self.may_hold(c, w)))
+                    continue
+        for b in 0..self.funcs[k].blocks.len()
+            for j in 0..self.funcs[k].blocks[b].insts.len()
+                if self.funcs[k].blocks[b].insts[j].dst == c.id
+                    mut i := inst(c.id, "copy", [self.funcs[k].blocks[b].insts[j].a])
+                    self.funcs[k].blocks[b].insts[j] = i
+
+## The structs and enums that some `ref` of the program holds: only there can a read-only `self` change while its
+## method runs. "*" when a `ref` holds something else that has methods.
+fn Lower.types_in_cells(self) Set[str]
+    mut out := Set[str]()
+    for f in self.funcs
+        for t in f.vals
+            match t
+                Ref(x) =>
+                    match x
+                        Struct(n) => out.add(n)
+                        Enum(n) => out.add(n)
+                        List | Map | Set | Tuple | Str | Int | Float | Bool => false
+                        _ => out.add("*")
+                _ => false
+    out
+
+## Whether the copy `c` in `f` may be read, whole or in part, after something wrote its source. `direct`: an
+## instruction of `f` itself may be such a write.
+fn Lower.changed_in_use(self, f Func, c ArgCopy, direct bool) bool
+    seen := self.parts_of(f, c.id, direct) else return true
+    n := f.blocks.len()
+    # At the start of each block: the copy was made; its source was written since; or before it was made again.
+    mut made := [false for _ in 0..n]
+    mut late := [false for _ in 0..n]
+    mut older := [false for _ in 0..n]
+    mut work := List[int]()
+    for b in 0..n
+        if f.blocks[b].insts.any(|i| i.dst == c.id)
+            work.push(b)
+    while b := work.pop()
+        mut m := made[b]
+        mut l := late[b]
+        mut o := older[b]
+        for i in f.blocks[b].insts
+            if i.dst == c.id
+                m = true
+                o = o or l
+                l = false
+                continue
+            if not m
+                continue
+            writes := self.inst_writes(f, i, c, seen.direct)
+            for k in 0..i.argc()
+                if self.is_late(seen, i.arg(k), l or writes, o or writes)
+                    return true
+            l = l or writes
+        if not m
+            continue
+        t := f.blocks[b].term
+        if self.is_late(seen, t.value, l, o)
+            return true
+        for k in 0..t.targets.len()
+            for a in t.args[k]
+                if self.is_late(seen, a, l, o)
+                    return true
+            to := t.targets[k]
+            if not made[to] or l and not late[to] or o and not older[to]
+                made[to] = true
+                late[to] = late[to] or l
+                older[to] = older[to] or o
+                work.push(to)
+    false
+
+fn Lower.is_late(self, seen Seen, v int, late bool, older bool) bool
+    if v < 0 or v >= seen.part.len() or not seen.part[v]
+        return false
+    late or older and seen.old[v]
+
+## The values of `f` that are the copy `id` or an object inside it; none when one is stored where this
+## analysis doesn't follow it.
+fn Lower.parts_of(self, f Func, id int, direct bool) Seen?
+    n := f.vals.len()
+    mut part := [false for _ in 0..n]
+    mut old := [false for _ in 0..n]
+    part[id] = true
+    mut more := true
+    while more
+        more = false
+        for b in f.blocks
+            for i in b.insts
+                if i.dst == id
+                    continue
+                mut from := false
+                mut prev := false
+                for k in 0..i.argc()
+                    a := i.arg(k)
+                    if a >= 0 and a < n and part[a]
+                        if keeps_operand(i, k)
+                            return none
+                        from = true
+                        prev = prev or old[a]
+                d := i.dst
+                if from and d >= 0 and gives_part(
+                    i,
+                    f.vals[d],
+                ) and (not part[d] or prev and not old[d])
+                    part[d] = true
+                    old[d] = old[d] or prev
+                    more = true
+            for k in 0..b.term.targets.len()
+                ps := f.blocks[b.term.targets[k]].params
+                for j in 0..b.term.args[k].len()
+                    a := b.term.args[k][j]
+                    if a >= 0 and a < n and part[a] and j < ps.len() and not old[ps[j]]
+                        part[ps[j]] = true
+                        old[ps[j]] = true
+                        more = true
+    Seen(direct: direct, part: part, old: old)
+
+## Whether `i` puts its operand `k` into memory, where it may be read from later. A function of the program copies
+## what it keeps of an argument.
+fn keeps_operand(i Inst, k int) bool
+    match i.op
+        "store" => k == 1
+        "set" | "stx" => k == 2
+        "prim" => k > 0
+        "call" => k > 0 and i.name.starts_with("rt.")
+        _ => false
+
+## Whether the result of `i`, of type `t`, may be an object inside an operand.
+fn gives_part(i Inst, t Ty) bool
+    match i.op
+        "add" | "data" | "copy" | "select" => return true
+        "call" =>
+            # The result of a function is a value of its own.
+            if not i.name.starts_with("rt.")
+                return false
+        "icall" => return false
+        _ => false
+    match t
+        Int | Float | F32 | Bool | Str | Bytes | Byte | Char | Sized(_) | Unit | Ref(_) | Fn(
+            _,
+            _,
+            _,
+        ) => false
+        _ => true
+
+## Whether the instruction `i` of `f` may write the source of `c`.
+fn Lower.inst_writes(self, f Func, i Inst, c ArgCopy, direct bool) bool
+    match i.op
+        "store" | "set" | "stx" | "vstx" | "lstore" | "prim" => return direct
+        "call" =>
+            if i.name.starts_with("rt.")
+                return direct
+        "icall" => false
+        _ => return false
+    for w in watch.refs.get(if i.op == "icall" then ANY_FN else i.name) else []
+        if self.may_hold(c, w)
+            return true
+    for k in 0..i.argc()
+        p := watch.passes.get("{f.name}|{i.arg(k)}") else continue
+        # What a `mut` parameter names is apart from the read-only `self` (own.excl.4).
+        if not p.shared and c.owner != ""
+            continue
+        for w in watch.params.get(i.name) else []
+            if self.may_hold(c, through(w, p))
+                return true
+    false
+
+## Whether the object that `w` writes may be inside the argument that `c` copies: its type is, and it
+## is kept in the same field, or in a field of the argument's own. A `whole` write is of the list or struct that
+## lies in the field itself.
+fn Lower.may_hold(self, c ArgCopy, w RefWrite) bool
+    if w.whole and c.fields.any(|f| self.same_field(f, w.field) or self.owner_in(f, w.ty))
+        return true
+    mut all := List[Ty]()
+    self.objects_in(c.ty, mut all)
+    if w.ty.is_unknown() or all.contains(Ty.Unknown)
+        return true
+    if not all.contains(w.ty)
+        return false
+    if self.same_field(w.field, c.field)
+        return true
+    cut := w.field.split(".")
+    all.contains(Ty.Struct(cut[..cut.len() - 1].join(".")))
+
+## Whether the fields `a` and `b` (`Node.i`) may be one: they are, or one isn't known.
+fn Lower.same_field(self, a str, b str) bool
+    a == b or not a.contains(".") or not b.contains(".")
+
+## Whether the struct that has field `f` lies in a value of type `t`, which is written over.
+fn Lower.owner_in(self, f str, t Ty) bool
+    mut all := List[Ty]()
+    self.objects_in(t, mut all)
+    cut := f.split(".")
+    all.contains(Ty.Struct(cut[..cut.len() - 1].join(".")))
