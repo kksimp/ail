@@ -1079,25 +1079,11 @@ fn time_sleep_ms(ms int)
     mut parked := 0
     if multi
         parked = blocked_enter()
-    time_sleep_held(ms, ts)
+    time_sleep_raw(ms, ts)
     if multi
         blocked_leave(parked)
     if lend
         wait_leave()
-
-## Sleep `ms` milliseconds (positive) holding the thread. In a task the wait is on the
-## task's cancel word, so a cancel ends it (conc.cancel.2). Nothing here allocates.
-fn time_sleep_held(ms int, ts int)
-    w := cancel_word()
-    if w == 0
-        time_sleep_raw(ms, ts)
-        return
-    due := time_mono_ns() + ms * 1000000
-    while atomic_load(w) == 0
-        left := (due - time_mono_ns() + 999999) / 1000000
-        if left <= 0
-            return
-        futex_wait_timed(w, 0, left)
 
 ## Sleep `ms` milliseconds (positive) with the two words at `ts` as the
 ## timeout's room. Nothing here allocates: the caller may be parked.
