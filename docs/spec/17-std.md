@@ -2363,7 +2363,7 @@ without its `\n` or `\r\n`, or absent at the end of the stream;
 how long a read, write or connect may make no progress before kind
 `timed_out`; `c.peer() str`; and `c.close()`. A `Conn` and a `Server`
 handle are used from one task at a time (`Server.accept` excepted; a `Conn`
-may be read in one task while another writes, `std.net.http2.19`). After
+may be read in one task while another writes, `std.net.http2.19`; a read by a second task waits for the first to return). After
 `close`, every operation fails with kind `closed`. `read_bytes` and
 `write_bytes` are the undecoded forms (`std.net.16`). *(ADR 0421)*
 

@@ -15,6 +15,17 @@ NR_PART := 65536
 fn net_relay(ca int, cb int, idle int, at str) int
     a := net_obj(load64(ca))
     b := net_obj(load64(cb))
+    net_rlock(a.min(b))
+    net_rlock(a.max(b))
+    r := net_relay_held(ca, cb, idle, at)
+    net_runlock(a.max(b))
+    net_runlock(a.min(b))
+    r
+
+## `net_relay`, the connection's read lock held.
+fn net_relay_held(ca int, cb int, idle int, at str) int
+    a := net_obj(load64(ca))
+    b := net_obj(load64(cb))
     if a == 0 or b == 0
         return net_closed("connection", at)
     if a == b
