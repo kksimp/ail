@@ -199,6 +199,32 @@ SHADERS := """
                             sampler smooth [[sampler(0)]]) \{
         if (picture.sample(smooth, in.uv).a < in.cut) discard_fragment();
     }
+    // gfx3d.material_light (std.gfx3d.81): the share of a light from `l` a
+    // material mirrors in its own color, and the share it mirrors as it is.
+    // `a` is its roughness squared, `nl` and `nv` the cosines to the light and
+    // the eye.
+    static float2 material_light(float a, float nl, float nv, float3 n, float3 l, float3 sight) \{
+        if (nl <= 0.0) return float2(0.0);
+        float3 h = normalize(l + sight);
+        float nh = dot(n, h);
+        float lh = saturate(dot(l, h));
+        float a2 = a * a;
+        float k = a / (1.0 - nh * nh + nh * nh * a2);
+        float v = 0.5 / (nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2));
+        float edge = 1.0 - lh;
+        float s = edge * edge * edge * edge * edge;
+        float whole = k * k * v * nl;
+        return float2(whole * (1.0 - s), whole * s);
+    }
+    // gfx3d.material_around and material_share: the share of its surroundings
+    // each channel of a material that rough mirrors, seen at the cosine `nv`.
+    static float3 material_around(float rough, float nv, float3 lead) \{
+        float rx = 1.0 - rough;
+        float q = min(rx * rx, exp2(-9.28 * min(nv, 1.0))) * rx + 0.0425 - 0.0275 * rough;
+        float ka = -1.04 * q + 1.04 - 0.572 * rough;
+        float kb = 1.04 * q - 0.04 + 0.022 * rough;
+        return (lead * ka + kb) * (1.0 + lead * (1.0 / max(ka + kb, 0.01) - 1.0));
+    }
     /*SHADE*/
     fragment float4 mesh_f(V in [[stage_in]], bool front [[front_facing]],
                            constant Frame& f [[buffer(0)]],
@@ -352,9 +378,26 @@ SHADERS := """
         }
         float3 added = float3(0.0);
         float3 mirrored = float3(0.0);
+        float3 around_light = float3(0.0);
+        float around_at = 1.0;
         float shine = in.mat.x;
         float gloss = in.mat.y;
-        if ((maps & 2) != 0) \{
+        // A material (std.gfx3d.81): mat.x is its metal and mat.y its
+        // roughness as -1 - rough. The map's green scales the roughness, its
+        // blue the metal.
+        bool material = (fx_set & 1024) != 0 && gloss < 0.0;
+        float metal = 0.0;
+        float coarse = 0.0;
+        float3 tinted = float3(0.0);
+        if (material) \{
+            metal = shine;
+            coarse = -1.0 - gloss;
+            if ((maps & 2) != 0) \{
+                float4 held = rough.sample(smooth_rough, in.uv);
+                coarse *= held.g;
+                metal = saturate(metal * held.b);
+            }
+        } else if ((maps & 2) != 0) \{
             shine *= 1.0 - roughness;
             gloss = 1.0 + (gloss - 1.0) * (1.0 - roughness);
         }
@@ -362,11 +405,20 @@ SHADERS := """
         float wet = (fx_set & 512) != 0 ? min(max(f.sky.y, 0.0), 1.0) * min(max(n.y, 0.0), 1.0) : 0.0;
         shine += max(0.5 - shine, 0.0) * wet;
         gloss += max(48.0 + 464.0 * wet * wet * wet * wet - gloss, 0.0) * wet;
+        if (material) \{
+            // gfx3d.soaked_rough; no highlight of the older kind.
+            coarse -= max(coarse - 0.1, 0.0) * wet;
+            shine = 0.0;
+            gloss = 1.0;
+        }
+        // gfx3d.material_light without its cosine checks: a = rough squared.
+        float rough_a = max(coarse, 0.089) * max(coarse, 0.089);
         int count = int(f.flags.z);
         // How many of the lamps cast shadows (std.gfx3d.58).
         int casting = int(f.sky.w);
-        if (count > 0 || shine > 0.0) \{
+        if (count > 0 || shine > 0.0 || material) \{
             float3 sight = f.eye.w > 0.0 ? normalize(f.eye.xyz - in.world) : f.eye.xyz;
+            float seen_at = max(abs(dot(n, sight)), 0.0001);
             for (int k = 0; k < count; k++) \{
                 float3 to = lamps[k].at.xyz - in.world;
                 float far = length(to);
@@ -421,16 +473,30 @@ SHADERS := """
                     continue;
                 }
                 added += c * facing;
-                if (shine > 0.0) \{
+                if (material) \{
+                    float2 both = material_light(rough_a, facing, seen_at, n, l, sight);
+                    tinted += c * both.x;
+                    mirrored += c * both.y;
+                } else if (shine > 0.0) \{
                     float h = dot(n, normalize(l + sight));
                     if (h > 0.0) mirrored += c * shine * pow(h, gloss);
                 }
             }
-            if (shine > 0.0 && sun_facing > 0.0) \{
+            if (material && sun_facing > 0.0) \{
+                // The sun's highlight on a material, as shadowed as its light.
+                float strength = length(in.dir);
+                float2 both = material_light(rough_a, sun_facing, seen_at, n, -in.dir / strength, sight)
+                              * (share * strength);
+                tinted += in.sun * both.x;
+                mirrored += in.sun * both.y;
+            } else if (shine > 0.0 && sun_facing > 0.0) \{
                 float strength = length(in.dir);
                 float h = dot(n, normalize(sight - in.dir / strength));
                 if (h > 0.0) mirrored += in.sun * (shine * share * strength * pow(h, gloss));
             }
+            // A material mirrors the sky as the gloss nearest its roughness
+            // does (gfx3d.material_gloss).
+            if (material) gloss = clamp(2.0 / (rough_a * rough_a) - 2.0, 0.0, 64.0);
             if ((fx_set & 128) != 0) \{
                 // The sky's light, mirrored (std.gfx3d.48, gfx3d.sky_mirror).
                 float facing_eye = dot(n, sight);
@@ -444,8 +510,14 @@ SHADERS := """
                     seen_sky = around.sample(smooth, n * (2.0 * facing_eye) - sight, level(dull * dull * f.sky.z)).rgb;
                     if (f.haze.w > 0.5) seen_sky = pow(seen_sky, float3(2.2));
                 }
-                mirrored += seen_sky
-                            * (f.sky.x * shine * (0.25 + 0.75 * grazing * grazing * grazing * grazing * grazing));
+                if (material) \{
+                    // What it mirrors of its surroundings waits for its color.
+                    around_light = seen_sky * (f.sky.x > 0.0 ? f.sky.x : 1.0);
+                    around_at = abs(facing_eye);
+                } else \{
+                    mirrored += seen_sky
+                                * (f.sky.x * shine * (0.25 + 0.75 * grazing * grazing * grazing * grazing * grazing));
+                }
             }
         }
         float3 base = in.color.rgb * sampled.rgb * in.tint;
@@ -460,11 +532,28 @@ SHADERS := """
         float inside = saturate((sampled.a - cut) / max(fwidth(sampled.a), 1.0e-6) + 0.5);
         bool solid = f.flags.w > 1.5;
         if (solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut)) discard_fragment();
+        float3 lead = base;
+        if (material) \{
+            // What it mirrors head on: 0.04 of the light, its own color as a
+            // metal, which has no color of its own under the light.
+            lead = mix(float3(0.04), base, metal);
+            mirrored += lead * tinted + around_light * material_around(coarse, around_at, lead);
+            left *= 1.0 - metal;
+        }
         float3 done = saturate(base * left * (lit + added) + mirrored + given);
         // Grade (std.gfx3d.39): haze.z is the exposure, haze.w the tone, 0 for
         // none, 1 clamp, 2 Reinhard, 3 filmic.
         if ((fx_set & 16) != 0 && f.haze.w > 0.5) \{
-            float3 v = (pow(base, float3(2.2)) * left * (lit + added) + mirrored + pow(given, float3(2.2)))
+            float3 deep_base = pow(base, float3(2.2));
+            float3 mirrors = mirrored;
+            if (material) \{
+                // In linear light what it mirrors head on is worked out again.
+                float3 deep_lead = mix(float3(0.04), deep_base, metal);
+                mirrors += deep_lead * tinted - lead * tinted
+                           + around_light * (material_around(coarse, around_at, deep_lead)
+                                             - material_around(coarse, around_at, lead));
+            }
+            float3 v = (deep_base * left * (lit + added) + mirrors + pow(given, float3(2.2)))
                        * f.haze.z;
             if (f.haze.w > 2.5)
                 v = (v * (v * 2.51 + 0.03)) / (v * (v * 2.43 + 0.59) + 0.14);
@@ -1127,8 +1216,8 @@ struct Coming
 ## draws any frame correctly, and those a set of pipelines is told apart by.
 ## Cut-outs are not among them: a solid item with no cut-off has its own
 ## pipeline already.
-FX_FULL := 1023
-FX_TOLD := 1023 - 256
+FX_FULL := 2047
+FX_TOLD := 2047 - 256
 
 ## The mesh pipelines whose shader has the code of only the effects in `mask`
 ## (`gfx3d.Scene.lit_extras`), so that a frame without an effect runs none of
@@ -1628,7 +1717,7 @@ fn pipeline(
     covered bool = false,
     whole bool = false,
     veil bool = false,
-    effects int = 1023,
+    effects int = 2047,
 ) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
     vf := msg1(library, "newFunctionWithName:", ns_string(vertex))

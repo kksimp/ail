@@ -1933,6 +1933,44 @@ fn main()
         print(gfx3d.motion_step(block, 64.5, 64.5, 1.0).0 > 3.0)
 ```
 
+**std.gfx3d.81** — An `Instance` with `metal` or `rough` set, both `none` by
+default, is a material: `metal` (0 when unset) and `rough` (0.5 when unset),
+each from 0 to 1, stand in for `shine` and `gloss` (std.gfx3d.22). What it
+mirrors head on is `0.04 + (color - 0.04) * metal` of the light a channel,
+its color being the item's times its texture's, or a shader's
+(std.gfx3d.41); under the sun and the lamps its color counts `1 - metal`
+times. The sun and every lamp add `material_light`, as shadowed as their
+light: with `a` the square of `rough`, which counts as no less than
+`MATERIAL_SMOOTHEST` (0.089), and the cosines `nl`, `nv`, `nh` and `lh`
+between normal and light, normal and eye, normal and the direction halfway,
+and light and that direction, `k = a / (1 - nh^2 + (nh a)^2)`,
+`v = 0.5 / (nl sqrt(nv^2 (1 - a^2) + a^2) + nv sqrt(nl^2 (1 - a^2) + a^2))`
+and `s = (1 - lh)^5` give the light times `k^2 v nl`, of which the share
+`1 - s` is tinted by what the surface mirrors head on and the share `s` is
+not. A material also mirrors its surroundings, whatever `Light.mirror` is
+(std.gfx3d.48; a `mirror` of 0 counts as 1): the sky's two colors, or the
+environment (std.gfx3d.50), as a gloss of `material_gloss(rough)` sees
+them, times `material_share` of `material_around(rough, nv)`. A roughness
+map (std.gfx3d.24) scales `rough` by its green and `metal` by its blue. In
+rain (std.gfx3d.49) a material darkens as other surfaces do and its `rough`
+falls towards `MATERIAL_WET` (0.1) where it faces up (`soaked_rough`). An
+item with neither field set is drawn as before, to the bit, and a scene
+with no material is drawn by shaders without this code (`EXTRA_MATERIAL`).
+The renderers agree as closely as on other lit surfaces. *(ADR 1777)*
+
+```ail rules=std.gfx3d.81
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    steel := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xc0c0c8, metal: 1.0, rough: 0.35)
+    scene := gfx3d.scene(cam, [steel], 0x000000)
+    print(steel.material())
+    print((scene.lit_extras() & gfx3d.EXTRA_MATERIAL) != 0)
+    own, plain := gfx3d.material_light(0.35, 1.0, 1.0, 1.0, 1.0)
+    print(own > 10.0 and plain == 0.0)
+```
+
 **std.gfx3d.73** — `renderer.set_load_limit(ms)` sets the most milliseconds
 of a frame that go to handing new meshes to the GPU. With the limit 0, as at
 the start, a frame first hands over every mesh added since the last one. With a

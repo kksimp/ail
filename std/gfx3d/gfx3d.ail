@@ -363,6 +363,14 @@ pub struct Instance
     ## highlight is (std.gfx3d.22).
     pub shine float = 0.0
     pub gloss float = 32.0
+    ## A material (std.gfx3d.81): how much of a metal the surface is, 0 to 1,
+    ## and how rough, 0 to 1. Setting either gives the surface the highlight of
+    ## a real material in place of `shine` and `gloss`: narrow and bright when
+    ## smooth, wide and faint when rough, in the surface's own color on a
+    ## metal, and it mirrors what is around it. The other is then 0 for
+    ## `metal` and 0.5 for `rough`.
+    pub metal float? = none
+    pub rough float? = none
     ## Handles of textures that hold a normal map (std.gfx3d.23) and a roughness
     ## map (std.gfx3d.24), laid out by the same `Mesh.uvs` as `texture`.
     pub normals int? = none
@@ -1230,12 +1238,16 @@ pub EXTRA_CUTOUTS := 256
 ## Rain (std.gfx3d.49) apart from the mirrored sky: a wet scene whose light
 ## mirrors nothing does not pay for the mirror.
 pub EXTRA_WET := 512
+## Materials (std.gfx3d.81): a scene with none does not pay for their
+## highlight.
+pub EXTRA_MATERIAL := 1024
 
 ## What `Scene.item_uses` finds: some item needs the lamps' shaders, some
 ## item's texture is also in patches (std.gfx3d.66), some item is a cut-out.
 pub ITEMS_LIT := 1
 pub ITEMS_PATCHED := 2
 pub ITEMS_CUT := 4
+pub ITEMS_MATERIAL := 8
 
 ## What the items ask of the lighting, added up, found in one pass over them.
 ## A renderer asks once a frame and hands the answer to `needs_lamps` and
@@ -1248,10 +1260,12 @@ pub fn Scene.item_uses(self) int
             out = out | ITEMS_CUT | ITEMS_LIT
         if item.patches > 0.0 and (out & ITEMS_PATCHED) == 0 and item.patched() > 0.0
             out = out | ITEMS_PATCHED | ITEMS_LIT
+        if (out & ITEMS_MATERIAL) == 0 and item.material()
+            out = out | ITEMS_MATERIAL | ITEMS_LIT
         if (out & ITEMS_LIT) == 0
             and (item.shine > 0.0 or item.normals != none or item.roughness != none or item.emissive != none or item.layers != none or item.shader != none or item.through > 0.0 or item.backdrop or item.veil != none)
             out = out | ITEMS_LIT
-        if out == 7
+        if out == 15
             break
     out
 
@@ -1274,8 +1288,11 @@ pub fn Scene.lit_extras(self, uses int? = none) int
         out += EXTRA_FOG
     if self.shadow_steps() > 1
         out += EXTRA_STEPS
-    if self.light.mirror > 0.0
+    # A material mirrors what is around it whatever `Light.mirror` is.
+    if self.light.mirror > 0.0 or (found & ITEMS_MATERIAL) != 0
         out += EXTRA_MIRROR
+    if (found & ITEMS_MATERIAL) != 0
+        out += EXTRA_MATERIAL
     if self.wetness > 0.0
         out += EXTRA_WET
     if (found & ITEMS_CUT) != 0
@@ -1614,6 +1631,79 @@ pub fn Instance.pictured(self, count int) bool
         and (self.layers else -1) < count
         and (self.weights else -1) < count
 
+## Whether the item is a material (std.gfx3d.81): `metal` or `rough` is set.
+pub fn Instance.material(self) bool
+    self.metal != none or self.rough != none
+
+## A material's `metal` and `rough`, each from 0 to 1.
+pub fn Instance.metalled(self) float
+    (self.metal else 0.0).max(0.0).min(1.0)
+
+pub fn Instance.roughed(self) float
+    (self.rough else 0.5).max(0.0).min(1.0)
+
+## The smoothest a material is lit as: under it a highlight is smaller than a
+## pixel and flickers.
+pub MATERIAL_SMOOTHEST := 0.089
+
+## How rough a soaked material is where it faces up (std.gfx3d.49).
+pub MATERIAL_WET := 0.1
+
+## What a material that rough mirrors of a light (std.gfx3d.81), as two
+## shares of the light's color: the first is tinted by what the surface
+## mirrors head on, the second is not. `nl`, `nv`, `nh` and `lh` are the
+## cosines between the normal and the light, the normal and the eye, the
+## normal and the direction halfway between those two, and the light and that
+## direction. The highlight of GGX with Smith's visibility and Schlick's
+## Fresnel, as Filament writes them, times `nl` and pi: AIL's lights carry no
+## 1 / pi.
+pub fn material_light(rough float, nl float, nv float, nh float, lh float)(float, float)
+    if nl <= 0.0
+        return (0.0, 0.0)
+    least := rough.max(MATERIAL_SMOOTHEST)
+    a := least * least
+    seen := nv.abs().max(0.0001)
+    k := a / (1.0 - nh * nh + nh * a * nh * a)
+    v := 0.5
+        / (nl * (seen * seen * (1.0 - a * a) + a * a).sqrt() + seen * (nl * nl * (1.0 - a * a) + a * a).sqrt())
+    edge := 1.0 - lh.max(0.0).min(1.0)
+    twice := edge * edge
+    s := twice * twice * edge
+    whole := k * k * v * nl
+    (whole * (1.0 - s), whole * s)
+
+## What a material that rough mirrors of its surroundings, seen at the cosine
+## `nv` from its normal (std.gfx3d.81): `(a, b)`, for a share of
+## `mirrors * a + b` where `mirrors` is what it mirrors head on. A fit with no
+## table (Karis' for mobile, as Filament and Bevy use it).
+pub fn material_around(rough float, nv float)(float, float)
+    rx := 1.0 - rough
+    ry := 0.0425 - 0.0275 * rough
+    q := (rx * rx).min((2.0).pow(-9.28 * nv.abs().min(1.0))) * rx + ry
+    (-1.04 * q + 1.04 - 0.572 * rough, 1.04 * q - 0.04 + 0.022 * rough)
+
+## The share of its surroundings one channel of a material mirrors: `mirrors`
+## is that channel of what it mirrors head on, `a` and `b` are
+## `material_around`. The second factor gives back the light a rough surface
+## loses between its own bumps, so that a white metal in white surroundings
+## stays white.
+pub fn material_share(mirrors float, a float, b float) float
+    (mirrors * a + b) * (1.0 + mirrors * (1.0 / (a + b).max(0.01) - 1.0))
+
+## The `gloss` (std.gfx3d.22) nearest a material that rough, at most 64: for
+## the copy of the surroundings it mirrors (`mirror_level`) and how sharply
+## the sky's two colors part (`sky_mirror`).
+pub fn material_gloss(rough float) float
+    least := rough.max(MATERIAL_SMOOTHEST)
+    a := least * least
+    (2.0 / (a * a) - 2.0).max(0.0).min(64.0)
+
+## How rough a material is in rain (std.gfx3d.49): towards `MATERIAL_WET`
+## where it faces up, and no rougher than it was.
+pub fn soaked_rough(wetness float, up float, rough float) float
+    wet := wetness.max(0.0).min(1.0) * up.max(0.0).min(1.0)
+    rough - (rough - MATERIAL_WET).max(0.0) * wet
+
 ## Whether the item names a normal, roughness or emissive map.
 pub fn Instance.mapped(self) bool
     self.normals != none or self.roughness != none or self.emissive != none
@@ -1726,7 +1816,7 @@ pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
             + ((item.roughness else -1) + 1) * 0x10
             + (if item.cutoff > 0.0 then 1 else 0)
             + (if bends then 2 else 0)
-            + (if item.shine > 0.0 then 4 else 0)
+            + (if item.shine > 0.0 or item.material() then 4 else 0)
         if not item.clear()
             and item.emissive == none
             and item.layers == none
@@ -1862,8 +1952,14 @@ fn Scene.put_look(self, n int, mut out List[u8], bones int)
     out.push_f32_le((item.color / 256 % 256).to_float() / 255.0)
     out.push_f32_le((item.color % 256).to_float() / 255.0)
     out.push_f32_le(self.light.ambient + item.glow)
-    out.push_f32_le(item.shine.max(0.0))
-    out.push_f32_le(item.gloss)
+    # A material (std.gfx3d.81) has its `metal` and `rough` there, the second
+    # as -1 - rough: a gloss under 0 marks it.
+    if item.material()
+        out.push_f32_le(item.metalled())
+        out.push_f32_le(-1.0 - item.roughed())
+    else
+        out.push_f32_le(item.shine.max(0.0))
+        out.push_f32_le(item.gloss.max(0.0))
     # From 16 up, `through` in 255ths (std.gfx3d.55); from 4096 up, `patches`
     # in 255ths (std.gfx3d.66); from 1,048,576 up, the veil's slot.
     slot := if item.veil == none then 0 else self.veil_slot(n)

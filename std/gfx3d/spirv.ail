@@ -467,7 +467,8 @@ pub fn lit_fragment_words(
         layered: layered,
         code: code,
         covered: covered,
-        extras: extras,
+        # A material mirrors what is around it (std.gfx3d.81).
+        extras: (if (extras & gfx3d.EXTRA_MATERIAL) != 0 then extras | gfx3d.EXTRA_MIRROR else extras),
         veiled: veiled,
     )
 
@@ -525,6 +526,7 @@ fn mesh_fragment(
         lamps.graded = (extras & gfx3d.EXTRA_GRADE) != 0
         lamps.foggy = (extras & gfx3d.EXTRA_FOG) != 0
         lamps.steps = (extras & gfx3d.EXTRA_STEPS) != 0
+        lamps.material = (extras & gfx3d.EXTRA_MATERIAL) != 0
     # The sky's item is drawn by the mirror's code.
     mirrors := (extras & (gfx3d.EXTRA_WET + gfx3d.EXTRA_SKY)) != 0
     bumps := m.id()
@@ -678,6 +680,8 @@ fn mesh_fragment(
         m.op(59, [lamps.f_v3, lamps.mirrored, 7])
         m.op(59, [lamps.f_v3, lamps.glow, 7])
         m.op(59, [lamps.f_v3, lamps.bounced, 7])
+        if lamps.material
+            m.op(59, [lamps.f_v3, lamps.tinted, 7])
         m.op(59, [lamps.f_int, lamps.i, 7])
         for id in lamps.cast
             m.op(59, [lamps.f_float, id, 7])
@@ -730,6 +734,12 @@ fn mesh_fragment(
         unit = emit(mut m, 142, b.v3, [unit, way])
         shine = emit(mut m, 81, b.float_t, [mat, 0])
         gloss = emit(mut m, 81, b.float_t, [mat, 1])
+        if lamps.material
+            # A material (std.gfx3d.81): mat.x is its metal and mat.y its
+            # roughness as -1 - rough. OpFOrdLessThan is 184.
+            lamps.mat_on = emit(mut m, 184, d.bool_t, [gloss, b.zero])
+            lamps.mat_metal = shine
+            lamps.mat_rough = emit(mut m, 131, b.float_t, [lamps.minus, gloss])
         uv := emit(mut m, 61, v2, [in_uv])
         unit = bumped(
             mut m,
@@ -752,6 +762,22 @@ fn mesh_fragment(
         shine = emit(mut m, 133, b.float_t, [shine, smooth])
         over := emit(mut m, 131, b.float_t, [gloss, b.one])
         gloss = emit(mut m, 129, b.float_t, [b.one, emit(mut m, 133, b.float_t, [over, smooth])])
+        if lamps.material
+            # The map's green scales a material's roughness, its blue the metal.
+            by_green := emit(mut m, 169, b.float_t, [has, green, b.one])
+            by_blue := emit(mut m, 169, b.float_t, [
+                has,
+                emit(mut m, 81, b.float_t, [texel, 2]),
+                b.one,
+            ])
+            lamps.mat_rough = emit(mut m, 133, b.float_t, [lamps.mat_rough, by_green])
+            lamps.mat_metal = emit(mut m, 12, b.float_t, [
+                glsl,
+                43,
+                emit(mut m, 133, b.float_t, [lamps.mat_metal, by_blue]),
+                b.zero,
+                b.one,
+            ])
         wet = b.zero
     if lit and mirrors
         # Rain (std.gfx3d.49, gfx3d.soaked): the block's flags.w is the wetness.
@@ -792,6 +818,20 @@ fn mesh_fragment(
             b.zero,
         ])
         gloss = emit(mut m, 129, b.float_t, [gloss, emit(mut m, 133, b.float_t, [dull, wet])])
+        if lamps.material
+            # gfx3d.soaked_rough: towards MATERIAL_WET where it faces up.
+            drier := emit(mut m, 12, b.float_t, [
+                glsl,
+                40,
+                emit(mut m, 131, b.float_t, [lamps.mat_rough, lamps.matc[1]]),
+                b.zero,
+            ])
+            lamps.mat_rough = emit(mut m, 131, b.float_t, [lamps.mat_rough, emit(
+                mut m,
+                133,
+                b.float_t,
+                [drier, wet],
+            )])
         if veiled
             # Water's ripples turn its normal (std.gfx3d.69, gfx3d.ripple).
             # GLSL.std.450 Cos is 14.
@@ -966,6 +1006,27 @@ fn mesh_fragment(
         albedo = painted(mut m, b, lamps, d, painter, code, glsl, uv, unit, rgb)
     if lit
         albedo = decoded(mut m, b, d, lamps, glsl, albedo)
+        if lamps.material
+            # A material has neither the old highlight nor its gloss; what it
+            # mirrors head on is 0.04 of the light, its own color as a metal,
+            # and a metal has no color of its own under the light.
+            shine = emit(mut m, 169, b.float_t, [lamps.mat_on, b.zero, shine])
+            gloss = emit(mut m, 169, b.float_t, [lamps.mat_on, b.one, gloss])
+            lamps.mat_metal = emit(mut m, 169, b.float_t, [lamps.mat_on, lamps.mat_metal, b.zero])
+            dark := thrice(mut m, b, lamps.matc[3])
+            lamps.mat_head = emit(mut m, 12, b.v3, [
+                glsl,
+                46,
+                dark,
+                albedo,
+                thrice(mut m, b, lamps.mat_metal),
+            ])
+            albedo = emit(mut m, 142, b.v3, [albedo, emit(
+                mut m,
+                131,
+                b.float_t,
+                [b.one, lamps.mat_metal],
+            )])
         if mirrors
             left := emit(mut m, 131, b.float_t, [b.one, emit(
                 mut m,
@@ -1445,6 +1506,18 @@ struct Lamps
     graded bool = true
     foggy bool = true
     steps bool = true
+    ## Materials (std.gfx3d.81): whether the shader holds their code; then
+    ## whether the item is one, its metal, its roughness and what it mirrors
+    ## head on, the function's variable for what the lights add in that
+    ## color, and the numbers MATERIAL_SMOOTHEST, MATERIAL_WET, 0.0001, 0.04,
+    ## -9.28, 0.0425, 0.0275, 1.04, 0.572, 0.022, 0.01, 64.0 and 2.0.
+    material bool = false
+    mat_on int = 0
+    mat_metal int = 0
+    mat_rough int = 0
+    mat_head int = 0
+    tinted int = 0
+    matc List[int] = []
     in_world int
     in_mat int
     lamp_t int
@@ -1562,6 +1635,8 @@ fn lamp_ids(mut m Module) Lamps
         bounced: m.id(),
         patchc: [m.id() for _ in 0..4],
         eight_n: m.id(),
+        tinted: m.id(),
+        matc: [m.id() for _ in 0..13],
     )
 
 ## The frame block: the eye, the flags (x: point lights, y: shadows) and 32
@@ -1643,6 +1718,23 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
         0x42C80000,
     ].enumerate()
         m.op(43, [b.float_t, l.patchc[k], bits])
+    if l.material
+        for k, v in [
+            gfx3d.MATERIAL_SMOOTHEST,
+            gfx3d.MATERIAL_WET,
+            0.0001,
+            0.04,
+            -9.28,
+            0.0425,
+            0.0275,
+            1.04,
+            0.572,
+            0.022,
+            0.01,
+            64.0,
+            2.0,
+        ].enumerate()
+            m.op(43, [b.float_t, l.matc[k], float_bits32(v)])
     m.op(59, [l.in_v3, l.in_world, 1])
     m.op(59, [l.in_v4, l.in_mat, 1])
     # 1.0e-6 as bits.
@@ -1892,6 +1984,121 @@ fn highlight(mut m Module, b Base, d Depth, l Lamps, glsl int, unit int, halfway
     above := emit(mut m, 186, d.bool_t, [h, b.zero])
     emit(mut m, 169, b.float_t, [above, raised, b.zero])
 
+## The two shares of a light from the unit direction `toward` that the
+## material mirrors towards `sight` (std.gfx3d.81, gfx3d.material_light): 0
+## for an item that is none. GLSL.std.450 FAbs 4, Sqrt 31, FMax 40, FClamp 43.
+fn material_shares(
+    mut m Module,
+    b Base,
+    l Lamps,
+    glsl int,
+    unit int,
+    toward int,
+    sight int,
+)(int, int)
+    halfway := emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 129, b.v3, [toward, sight])])
+    nl := emit(mut m, 12, b.float_t, [
+        glsl,
+        40,
+        emit(mut m, 148, b.float_t, [unit, toward]),
+        b.zero,
+    ])
+    nv := emit(mut m, 12, b.float_t, [
+        glsl,
+        40,
+        emit(mut m, 12, b.float_t, [glsl, 4, emit(mut m, 148, b.float_t, [unit, sight])]),
+        l.matc[2],
+    ])
+    nh := emit(mut m, 148, b.float_t, [unit, halfway])
+    lh := emit(mut m, 12, b.float_t, [
+        glsl,
+        43,
+        emit(mut m, 148, b.float_t, [toward, halfway]),
+        b.zero,
+        b.one,
+    ])
+    least := emit(mut m, 12, b.float_t, [glsl, 40, l.mat_rough, l.matc[0]])
+    a := emit(mut m, 133, b.float_t, [least, least])
+    a2 := emit(mut m, 133, b.float_t, [a, a])
+    nh2 := emit(mut m, 133, b.float_t, [nh, nh])
+    under := emit(mut m, 129, b.float_t, [
+        emit(mut m, 131, b.float_t, [b.one, nh2]),
+        emit(mut m, 133, b.float_t, [nh2, a2]),
+    ])
+    k := emit(mut m, 136, b.float_t, [a, under])
+    rest := emit(mut m, 131, b.float_t, [b.one, a2])
+    by_eye := emit(mut m, 12, b.float_t, [glsl, 31, emit(mut m, 129, b.float_t, [
+        emit(mut m, 133, b.float_t, [emit(mut m, 133, b.float_t, [nv, nv]), rest]),
+        a2,
+    ])])
+    by_light := emit(mut m, 12, b.float_t, [glsl, 31, emit(mut m, 129, b.float_t, [
+        emit(mut m, 133, b.float_t, [emit(mut m, 133, b.float_t, [nl, nl]), rest]),
+        a2,
+    ])])
+    both := emit(mut m, 129, b.float_t, [
+        emit(mut m, 133, b.float_t, [nl, by_eye]),
+        emit(mut m, 133, b.float_t, [nv, by_light]),
+    ])
+    v := emit(mut m, 136, b.float_t, [l.half, both])
+    edge := emit(mut m, 131, b.float_t, [b.one, lh])
+    twice := emit(mut m, 133, b.float_t, [edge, edge])
+    s := emit(mut m, 133, b.float_t, [emit(mut m, 133, b.float_t, [twice, twice]), edge])
+    lit := emit(mut m, 133, b.float_t, [
+        emit(mut m, 133, b.float_t, [emit(mut m, 133, b.float_t, [k, k]), v]),
+        nl,
+    ])
+    whole := emit(mut m, 169, b.float_t, [l.mat_on, lit, b.zero])
+    plain := emit(mut m, 133, b.float_t, [whole, s])
+    (emit(mut m, 131, b.float_t, [whole, plain]), plain)
+
+## gfx3d.material_gloss of the item's roughness.
+fn material_gloss(mut m Module, b Base, l Lamps, glsl int) int
+    least := emit(mut m, 12, b.float_t, [glsl, 40, l.mat_rough, l.matc[0]])
+    a := emit(mut m, 133, b.float_t, [least, least])
+    over := emit(mut m, 136, b.float_t, [l.matc[12], emit(mut m, 133, b.float_t, [a, a])])
+    emit(mut m, 12, b.float_t, [
+        glsl,
+        43,
+        emit(mut m, 131, b.float_t, [over, l.matc[12]]),
+        b.zero,
+        l.matc[11],
+    ])
+
+## The share of its surroundings each channel of the material mirrors, seen
+## at the cosine `nv` from its normal (gfx3d.material_around and
+## material_share). GLSL.std.450 Exp2 is 29, FMin 37.
+fn material_around(mut m Module, b Base, l Lamps, glsl int, nv int) int
+    rough := l.mat_rough
+    rx := emit(mut m, 131, b.float_t, [b.one, rough])
+    ry := emit(mut m, 131, b.float_t, [l.matc[5], emit(mut m, 133, b.float_t, [l.matc[6], rough])])
+    seen := emit(mut m, 12, b.float_t, [glsl, 37, emit(mut m, 12, b.float_t, [glsl, 4, nv]), b.one])
+    falls := emit(mut m, 12, b.float_t, [glsl, 29, emit(mut m, 133, b.float_t, [l.matc[4], seen])])
+    q := emit(mut m, 129, b.float_t, [
+        emit(mut m, 133, b.float_t, [
+            emit(mut m, 12, b.float_t, [glsl, 37, emit(mut m, 133, b.float_t, [rx, rx]), falls]),
+            rx,
+        ]),
+        ry,
+    ])
+    wide := emit(mut m, 133, b.float_t, [l.matc[7], q])
+    ka := emit(mut m, 131, b.float_t, [
+        emit(mut m, 131, b.float_t, [l.matc[7], wide]),
+        emit(mut m, 133, b.float_t, [l.matc[8], rough]),
+    ])
+    kb := emit(mut m, 129, b.float_t, [
+        emit(mut m, 131, b.float_t, [wide, l.matc[3]]),
+        emit(mut m, 133, b.float_t, [l.matc[9], rough]),
+    ])
+    sum := emit(mut m, 12, b.float_t, [glsl, 40, emit(mut m, 129, b.float_t, [ka, kb]), l.matc[10]])
+    back := emit(mut m, 131, b.float_t, [emit(mut m, 136, b.float_t, [b.one, sum]), b.one])
+    ones := emit(mut m, 80, b.v3, [b.one, b.one, b.one])
+    first := emit(mut m, 129, b.v3, [
+        emit(mut m, 142, b.v3, [l.mat_head, ka]),
+        emit(mut m, 80, b.v3, [kb, kb, kb]),
+    ])
+    second := emit(mut m, 129, b.v3, [ones, emit(mut m, 142, b.v3, [l.mat_head, back])])
+    emit(mut m, 133, b.v3, [first, second])
+
 ## The colour with the lamps' light on it and what it mirrors: `shaded` is the
 ## surface lit by the ambient light and the sun alone.
 fn lamp_light(
@@ -1927,6 +2134,8 @@ fn lamp_light(
     nothing := emit(mut m, 80, b.v3, [b.zero, b.zero, b.zero])
     m.op(62, [l.added, nothing])
     m.op(62, [l.mirrored, nothing])
+    if l.material
+        m.op(62, [l.tinted, nothing])
     m.op(62, [l.glow, nothing])
     m.op(62, [l.i, b.c0])
     if (extras & gfx3d.EXTRA_LAMP_SHADOWS) != 0
@@ -1994,6 +2203,22 @@ fn lamp_light(
     k := emit(mut m, 133, b.float_t, [seen, shine])
     was := emit(mut m, 61, b.v3, [l.mirrored])
     m.op(62, [l.mirrored, emit(mut m, 129, b.v3, [was, emit(mut m, 142, b.v3, [color, k])])])
+    if l.material
+        tint_k, plain_k := material_shares(mut m, b, l, glsl, unit, toward, sight)
+        plain_was := emit(mut m, 61, b.v3, [l.mirrored])
+        m.op(62, [l.mirrored, emit(mut m, 129, b.v3, [plain_was, emit(
+            mut m,
+            142,
+            b.v3,
+            [color, plain_k],
+        )])])
+        tint_was := emit(mut m, 61, b.v3, [l.tinted])
+        m.op(62, [l.tinted, emit(mut m, 129, b.v3, [tint_was, emit(
+            mut m,
+            142,
+            b.v3,
+            [color, tint_k],
+        )])])
     m.op(249, [step])
     m.op(248, [step])
     m.op(62, [l.i, emit(mut m, 128, b.int_t, [i, b.c1])])
@@ -2012,7 +2237,30 @@ fn lamp_light(
     k_sun := emit(mut m, 169, b.float_t, [sunny, product, b.zero])
     glint := emit(mut m, 142, b.v3, [sun_color, k_sun])
     extra := emit(mut m, 133, b.v3, [rgb, emit(mut m, 61, b.v3, [l.added])])
-    mirror := emit(mut m, 129, b.v3, [emit(mut m, 61, b.v3, [l.mirrored]), glint])
+    mut mirror := emit(mut m, 129, b.v3, [emit(mut m, 61, b.v3, [l.mirrored]), glint])
+    if l.material
+        # The sun's highlight on a material, as shadowed as its light.
+        tint_k, plain_k := material_shares(
+            mut m,
+            b,
+            l,
+            glsl,
+            unit,
+            emit(mut m, 127, b.v3, [sun]),
+            sight,
+        )
+        lit_by := emit(mut m, 133, b.float_t, [strength, share])
+        tints := emit(mut m, 129, b.v3, [emit(mut m, 61, b.v3, [l.tinted]), emit(mut m, 142, b.v3, [
+            sun_color,
+            emit(mut m, 133, b.float_t, [lit_by, tint_k]),
+        ])])
+        mirror = emit(mut m, 129, b.v3, [mirror, emit(mut m, 142, b.v3, [sun_color, emit(
+            mut m,
+            133,
+            b.float_t,
+            [lit_by, plain_k],
+        )])])
+        mirror = emit(mut m, 129, b.v3, [mirror, emit(mut m, 133, b.v3, [l.mat_head, tints])])
     if (extras & (gfx3d.EXTRA_MIRROR + gfx3d.EXTRA_SKY + gfx3d.EXTRA_BOUNCE)) == 0
         # Nothing is mirrored and nothing bounces: the lamps and the sun's
         # highlight are all there is to add.
@@ -2041,7 +2289,21 @@ fn lamp_light(
         emit(mut m, 81, b.float_t, [unit, 1]),
     ])
     rise := emit(mut m, 131, b.float_t, [both, emit(mut m, 81, b.float_t, [sight, 1])])
-    steep := emit(mut m, 129, b.float_t, [l.half, emit(mut m, 133, b.float_t, [l.sky[4], gloss])])
+    # A material mirrors the sky as the gloss nearest its roughness does
+    # (gfx3d.material_gloss).
+    mut gloss_seen := gloss
+    if l.material
+        gloss_seen = emit(mut m, 169, b.float_t, [
+            l.mat_on,
+            material_gloss(mut m, b, l, glsl),
+            gloss,
+        ])
+    steep := emit(mut m, 129, b.float_t, [l.half, emit(
+        mut m,
+        133,
+        b.float_t,
+        [l.sky[4], gloss_seen],
+    )])
     high_up := emit(mut m, 12, b.float_t, [
         glsl,
         43,
@@ -2066,7 +2328,7 @@ fn lamp_light(
     seen_way := emit(mut m, 12, b.v3, [glsl, 46, back_way, emit(mut m, 127, b.v3, [sight]), behind])
     around := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, l.nth[8]])])
     last := emit(mut m, 81, b.float_t, [around, 0])
-    held := emit(mut m, 12, b.float_t, [glsl, 43, gloss, b.zero, emit(
+    held := emit(mut m, 12, b.float_t, [glsl, 43, gloss_seen, b.zero, emit(
         mut m,
         133,
         b.float_t,
@@ -2107,7 +2369,24 @@ fn lamp_light(
         emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [flags, 2]), shine]),
         fresnel,
     ])
-    whole := emit(mut m, 129, b.v3, [mirror, emit(mut m, 142, b.v3, [seen_sky, amount])])
+    mut whole := emit(mut m, 129, b.v3, [mirror, emit(mut m, 142, b.v3, [seen_sky, amount])])
+    if l.material
+        # A material mirrors its surroundings whatever `Light.mirror` is, in
+        # full when that is 0 (gfx3d.material_around, material_share).
+        mirror_k := emit(mut m, 81, b.float_t, [flags, 2])
+        much := emit(mut m, 169, b.float_t, [
+            emit(mut m, 186, d.bool_t, [mirror_k, b.zero]),
+            mirror_k,
+            b.one,
+        ])
+        on_k := emit(mut m, 169, b.float_t, [l.mat_on, much, b.zero])
+        part := material_around(mut m, b, l, glsl, facing_eye)
+        whole = emit(mut m, 129, b.v3, [whole, emit(mut m, 133, b.v3, [seen_sky, emit(
+            mut m,
+            142,
+            b.v3,
+            [part, on_k],
+        )])])
     # The surroundings' light from where the surface faces (std.gfx3d.60):
     # their blurriest copy towards the normal, times the block's ninth
     # vector's w, when that is above 0 and there are surroundings.
