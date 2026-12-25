@@ -3661,6 +3661,20 @@ pub struct Places
     pub moved int = 0
     pub moved_from List[float] = []
     pub fresh bool = false
+    ## The items in cells of a grid on the ground, for the questions that are
+    ## asked again each frame (`seen_into`): the cell of each item,
+    ## by the middle of its box; for each cell a box around its items' boxes,
+    ## six numbers, lowest corner then highest; and the grid: where it starts
+    ## on x and z, cells a unit of length, and how many cells across and
+    ## along. One more cell after the grid's holds the items whose numbers are
+    ## not finite. `Scene.place` moves only the items it placed anew, and a
+    ## cell's box only grows until the grid is made again: `cell_drift` counts
+    ## the moves since. No grid (`cell_grid` empty) for a scene most of whose
+    ## items move, which it could not help.
+    pub cell_of List[int] = []
+    pub cell_box List[float] = []
+    pub cell_grid List[float] = []
+    pub cell_drift int = 0
 
 ## The numbers `Places.at` holds for one item.
 pub PLACE_FLOATS := 21
@@ -3715,6 +3729,158 @@ pub fn Places.along(self, n int, d Vec3)(float, float)
         + (d.x * self.at[k + 9] + d.y * self.at[k + 10] + d.z * self.at[k + 11]).abs()
     (at - r, at + r)
 
+## The fewest items a cell of the grid is meant for.
+CELL_ITEMS := 32
+
+## The most cells of the grid across, and along.
+CELL_MOST := 128
+
+## Puts item `n` into the cell its box's middle is in, and that cell's box
+## around its box. The cell it was in before keeps its box.
+fn Places.cell_add(mut self, n int)
+    k := n * PLACE_FLOATS + 9
+    mx := self.at[k]
+    my := self.at[k + 1]
+    mz := self.at[k + 2]
+    ex := self.at[k + 3].abs() + self.at[k + 6].abs() + self.at[k + 9].abs()
+    ey := self.at[k + 4].abs() + self.at[k + 7].abs() + self.at[k + 10].abs()
+    ez := self.at[k + 5].abs() + self.at[k + 8].abs() + self.at[k + 11].abs()
+    across := self.cell_grid[3].to_int()
+    along := self.cell_grid[4].to_int()
+    total := mx + my + mz + ex + ey + ez
+    if not (total - total == 0.0)
+        # Not finite: the cell that is never answered for as a whole.
+        self.cell_of[n] = across * along
+        return
+    cx := ((mx - self.cell_grid[0]) * self.cell_grid[2]).floor().to_int().max(0).min(across - 1)
+    cz := ((mz - self.cell_grid[1]) * self.cell_grid[2]).floor().to_int().max(0).min(along - 1)
+    cell := cz * across + cx
+    self.cell_of[n] = cell
+    b := cell * 6
+    if mx - ex < self.cell_box[b]
+        self.cell_box[b] = mx - ex
+    if my - ey < self.cell_box[b + 1]
+        self.cell_box[b + 1] = my - ey
+    if mz - ez < self.cell_box[b + 2]
+        self.cell_box[b + 2] = mz - ez
+    if mx + ex > self.cell_box[b + 3]
+        self.cell_box[b + 3] = mx + ex
+    if my + ey > self.cell_box[b + 4]
+        self.cell_box[b + 4] = my + ey
+    if mz + ez > self.cell_box[b + 5]
+        self.cell_box[b + 5] = mz + ez
+
+## Makes the grid anew for the items as they are placed: about `CELL_ITEMS`
+## items a cell over the ground their middles cover.
+fn Places.regrid(mut self)
+    count := self.len()
+    self.cell_drift = 0
+    self.cell_grid.clear()
+    if count < CELL_ITEMS * 4
+        # Too few to gain by it.
+        return
+    mut x0 := 1.0e30
+    mut z0 := 1.0e30
+    mut x1 := -1.0e30
+    mut z1 := -1.0e30
+    for n in 0..count
+        k := n * PLACE_FLOATS + 9
+        x := self.at[k]
+        z := self.at[k + 2]
+        if x < x0
+            x0 = x
+        if x > x1
+            x1 = x
+        if z < z0
+            z0 = z
+        if z > z1
+            z1 = z
+    if not (x1 - x0 >= 0.0 and z1 - z0 >= 0.0 and x1 - x0 < 1.0e30 and z1 - z0 < 1.0e30)
+        return
+    # Square cells, as many as give each its share of the items.
+    wanted := (count / CELL_ITEMS).to_float()
+    wide := (x1 - x0).max(1.0e-3)
+    deep := (z1 - z0).max(1.0e-3)
+    side := (wide * deep / wanted)
+        .sqrt()
+        .max(wide / CELL_MOST.to_float())
+        .max(deep / CELL_MOST.to_float())
+    across := ((wide / side).floor().to_int() + 1).min(CELL_MOST)
+    along := ((deep / side).floor().to_int() + 1).min(CELL_MOST)
+    self.cell_grid = [x0, z0, 1.0 / side, across.to_float(), along.to_float()]
+    cells := across * along + 1
+    self.cell_box.clear()
+    self.cell_box.reserve(cells * 6)
+    for _ in 0..cells
+        for _ in 0..3
+            self.cell_box.push(1.0e30)
+        for _ in 0..3
+            self.cell_box.push(-1.0e30)
+    if self.cell_of.len() != count
+        self.cell_of.clear()
+        self.cell_of.reserve(count)
+        for _ in 0..count
+            self.cell_of.push(0)
+    for n in 0..count
+        self.cell_add(n)
+
+## Keeps the grid in step with the items `Scene.place` has just placed.
+fn Places.cells_follow(mut self)
+    count := self.len()
+    if not self.fresh and self.moved * 2 > count
+        # Most items move: asking cells would only add work.
+        self.cell_grid.clear()
+        return
+    if self.fresh
+        or self.cell_grid.len() != 5
+        or self.cell_of.len() != count
+        or self.cell_drift * 2 > count
+        self.regrid()
+        return
+    for i in 0..self.moved
+        self.cell_add(self.moved_from[i * 5].to_int())
+    self.cell_drift += self.moved
+
+## For each cell of the grid what `sight` says of its box: 0 when no item in
+## it can be in the picture, 1 when all are, 2 when each must be asked. A box
+## within a hair of a side is 2, so that rounding cannot make a cell's answer
+## differ from the items' own.
+fn Places.cells_seen(self, sight Sight) List[int]
+    cells := self.cell_box.len() / 6
+    mut out := List[int]()
+    out.reserve(cells)
+    for c in 0..cells - 1
+        b := c * 6
+        if self.cell_box[b] > self.cell_box[b + 3]
+            # No item.
+            out.push(0)
+            continue
+        mx := (self.cell_box[b] + self.cell_box[b + 3]) * 0.5
+        my := (self.cell_box[b + 1] + self.cell_box[b + 4]) * 0.5
+        mz := (self.cell_box[b + 2] + self.cell_box[b + 5]) * 0.5
+        ex := (self.cell_box[b + 3] - self.cell_box[b]) * 0.5
+        ey := (self.cell_box[b + 4] - self.cell_box[b + 1]) * 0.5
+        ez := (self.cell_box[b + 5] - self.cell_box[b + 2]) * 0.5
+        mut state := 1
+        for side in 0..6
+            x := sight.sides[side * 4]
+            y := sight.sides[side * 4 + 1]
+            z := sight.sides[side * 4 + 2]
+            w := sight.sides[side * 4 + 3]
+            at := x * mx + y * my + z * mz + w
+            r := x.abs() * ex + y.abs() * ey + z.abs() * ez
+            hair := 1.0e-6 * ((x * mx).abs() + (y * my).abs() + (z * mz).abs() + w.abs() + r)
+                + 1.0e-9
+            if at + r < 0.0 - hair
+                state = 0
+                break
+            if not (at - r > hair)
+                state = 2
+        out.push(state)
+    # The cell of the items that are not finite.
+    out.push(2)
+    out
+
 ## Whether any of item `n`'s box may be in the picture, as `Sight.sees` says.
 pub fn Places.seen(self, n int, sight Sight) bool
     k := n * PLACE_FLOATS + 9
@@ -3758,8 +3924,19 @@ pub fn Places.seen_into(self, mut out List[int], order List[int], sight Sight)
     fy := sight.sides[21]
     fz := sight.sides[22]
     fw := sight.sides[23]
+    # By cells first, where there is a grid for these items: a cell wholly out
+    # of sight or wholly in it answers for its items.
+    gridded := self.cell_grid.len() == 5 and self.cell_of.len() * PLACE_FLOATS == self.at.len()
+    states := if gridded then self.cells_seen(sight) else []
     for q in 0..order.len()
         n := order[q]
+        if gridded
+            state := states[self.cell_of[n]]
+            if state == 0
+                continue
+            if state == 1
+                out.push(n)
+                continue
         k := n * PLACE_FLOATS + 9
         mx := self.at[k]
         my := self.at[k + 1]
@@ -3941,6 +4118,7 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
         out.at[k + 18] = z.x * wz
         out.at[k + 19] = z.y * wz
         out.at[k + 20] = z.z * wz
+    out.cells_follow()
 
 ## Fills `out.reach` for the light as it is now, after `Scene.place` into the
 ## same `out`: only for the items placed anew since the last call, or for all

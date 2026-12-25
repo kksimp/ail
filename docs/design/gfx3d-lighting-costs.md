@@ -93,3 +93,18 @@ submit, the present call, reading back and the rest), the collector's runs and p
 Off screen, submit lasts until the GPU is done. The parts are the program's time; the GPU's own is in
 `Renderer.timings()`. With the switch on each frame reads `gc.stats()`, which ends a sweep the collector had put off;
 the line gives that cost as "reading it". It prints nothing when unset.
+
+## Many items: which are in sight
+
+A renderer keeps where every item is (`Places`) and works out again only the items that moved. Whether an item is in
+sight depends on the camera, so it is asked every frame, and asking every item was the largest pass over a large
+scene. From 128 items `Places` also keeps them in cells of a grid on the ground, about 32 a cell, each with a box
+around its items' boxes; `Places.seen_into` asks the cells first. A cell wholly beyond one side of the view answers
+"out" for its items and one wholly inside all six "in"; only the cells the view's edge crosses ask their items. A cell
+within a hair of a side counts as crossed, so rounding cannot make the answer differ from the items' own:
+`tests/cases/std_gfx3d_cells.ail` compares the two item by item. Nothing the camera decides is kept from frame to
+frame. Only moved items change cells; a cell's box only grows until the grid is made again (after as many moves as
+half the items), and a frame in which most items move has no grid.
+
+Measured 2026-12-25 on a cloud x86-64 CPU, half the items in sight: 0.49 to 0.26 ms a frame at 20,000 items, 2.95 to
+1.15 ms at 100,000; the same within noise when every item moves, and `Scene.place` the same within noise.
