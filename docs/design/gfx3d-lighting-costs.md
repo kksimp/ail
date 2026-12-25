@@ -113,3 +113,9 @@ Measured 2026-12-25 on a cloud x86-64 CPU, half the items in sight: 0.49 to 0.26
 map's square takes its items out before any is read, with the same hair, and the same test compares it with asking
 each item. Measured the same day on the same CPU, about 470 casters within 60 m: 0.26 to 0.10 ms a frame at 20,000
 items, 1.24 to 0.30 ms at 100,000 (`tools/job3d/sight.ail`).
+
+`Scene.reach` reads only the items `Scene.place` marked: those it placed anew and those that start or stop casting
+(`Places.casting`), and every item when the light turns or a mesh gains or loses its vertices. Before, it read every
+item each frame to see whether it still cast. The same test compares the kept numbers with ones worked out anew over
+48 frames of such changes. Same CPU: 0.16 to 0.04 ms a frame at 20,000 items, 0.8 to 0.1 ms at 100,000, and the same
+when every item moves.

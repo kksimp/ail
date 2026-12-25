@@ -3644,6 +3644,12 @@ pub struct Places
     pub reach List[float] = []
     pub lit List[float] = []
     pub stale List[bool] = []
+    ## For `Scene.reach`, so that it reads only the items that are stale:
+    ## whether each item cast when `Scene.place` last saw it (it casts and is
+    ## not wholly see-through), and which meshes had no vertex when `reach`
+    ## last ran, as one number.
+    pub casting List[bool] = []
+    pub hollow int = -1
     ## For `Scene.plan_kept`: the `TURNED_BYTES` of each item's record, eight to
     ## a number (a list of bytes in this struct makes every call that changes
     ## it slow); what is
@@ -4061,6 +4067,13 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
         out.stale.reserve(count)
         for _ in 0..count
             out.stale.push(true)
+    if out.casting.len() != count
+        out.casting.clear()
+        out.casting.reserve(count)
+        for _ in 0..count
+            out.casting.push(false)
+        for n in 0..count
+            out.stale[n] = true
     mut next := 0
     for item in self.items
         k := next * PLACE_FLOATS
@@ -4071,6 +4084,10 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
         bends := boxed and item.mesh < bent.len() and bent[item.mesh]
         # What bends or sways has another box every frame.
         moving := boxed and (bends or (item.sway != 0.0 and self.wind != none))
+        # `Scene.reach` asks again of an item that starts or stops casting.
+        if out.casting[next - 1] != (item.casts and item.alpha > 0.0)
+            out.casting[next - 1] = not out.casting[next - 1]
+            out.stale[next - 1] = true
         if not moving
             and out.from[f] == item.mesh.to_float()
             and out.from[f + 1] == item.at.x
@@ -4158,8 +4175,9 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
     out.cells_follow()
 
 ## Fills `out.reach` for the light as it is now, after `Scene.place` into the
-## same `out`: only for the items placed anew since the last call, or for all
-## when the light has turned. The result is what `light_matrix`,
+## same `out`: only for the items placed anew since the last call and those
+## that started or stopped casting, or for all when the light has turned or a
+## mesh has gained or lost its vertices. The result is what `light_matrix`,
 ## `shadow_squares` and `casters` take as `spans`.
 pub fn Scene.reach(self, mut out Places, meshes List[Mesh])
     count := self.items.len()
@@ -4182,29 +4200,37 @@ pub fn Scene.reach(self, mut out Places, meshes List[Mesh])
             out.reach.push(0.0)
         for n in 0..out.stale.len()
             out.stale[n] = true
-    mut next := 0
-    for item in self.items
-        n := next
+    # A mesh that gains or loses its vertices changes what its items cast.
+    mut hollow := 0
+    for mesh in meshes
+        hollow = (hollow * 31 + (if mesh.vertex_count() == 0 then 2 else 1)) % 1000000007
+    if hollow != out.hollow
+        out.hollow = hollow
+        for n in 0..out.stale.len()
+            out.stale[n] = true
+    # Only the stale items are read: `Scene.place` marks an item that it
+    # placed anew, or that starts or stops casting, and an item is some
+    # hundreds of bytes, so reading every one each frame was most of this
+    # pass in a large scene that stands still.
+    for n in 0..count
+        if not out.stale[n]
+            continue
+        out.stale[n] = false
         r := n * 6
-        next += 1
+        item := self.items[n]
         if item.mesh < 0
             or item.mesh >= meshes.len()
             or item.alpha <= 0.0
             or not item.casts
             or meshes[item.mesh].vertex_count() == 0
             # Past every square, and no part of what the light must fit.
-            if out.reach[r] != 1.0e30
-                out.reach[r] = 1.0e30
-                out.reach[r + 1] = 1.0e30
-                out.reach[r + 2] = 1.0e30
-                out.reach[r + 3] = -1.0e30
-                out.reach[r + 4] = -1.0e30
-                out.reach[r + 5] = -1.0e30
-                out.stale[n] = true
+            out.reach[r] = 1.0e30
+            out.reach[r + 1] = 1.0e30
+            out.reach[r + 2] = 1.0e30
+            out.reach[r + 3] = -1.0e30
+            out.reach[r + 4] = -1.0e30
+            out.reach[r + 5] = -1.0e30
             continue
-        if not out.stale[n]
-            continue
-        out.stale[n] = false
         k := n * PLACE_FLOATS + 9
         for axis in 0..3
             d := if axis == 0 then side elif axis == 1 then up else along
