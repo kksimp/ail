@@ -489,6 +489,40 @@ fn Checker.spread_sets(mut self) bool
             return false
     false
 
+## A method or an `impl` of a generic type has type parameters of its own, and many calls of it
+## leave no set: a `for` loop's `next`, an operator, a call through a trait. A value of a generic
+## struct or enum is made by a literal, which does leave one; a list or another built-in type
+## reaches an `impl` through a call whose type parameter stands for it. So a function whose
+## receiver is such a type counts as called with every type found in those two ways.
+@allow("expr.match.3") fn Checker.receiver_sets(mut self)
+    known := fn_lits.sets
+    for i in 0..fn_self.len()
+        st := fn_self[i] else continue
+        mut free := List[int]()
+        params_in(st, mut free)
+        if free.len() == 0
+            continue
+        mut own := List[int]()
+        match st
+            Struct(s, _) => own = struct_params[s]
+            Enum(e, _) => own = enum_params[e]
+            _ => own = []
+        for set in known
+            mut given := List[Ty]()
+            for p in own
+                given.push(bound(set, p))
+            mut whole := [b.ty for b in set]
+            if [t for t in given if t != Ty.Unknown].len() > 0
+                match st
+                    Struct(s, _) => whole.push(Ty.Struct(s, given))
+                    Enum(e, _) => whole.push(Ty.Enum(e, given))
+                    _ => 0
+            for t in whole
+                mut mine := List[Bind]()
+                bind(st, t, free, mut mine)
+                if mine.len() > 0
+                    self.note_binds(mine)
+
 ## own.ref.2 where a value of type `t` goes to another task at `at`: `how`
 ## says what happens to it there. An error now when `t` holds a `ref`; when
 ## it holds a function type the answer waits for the end (`settle_ref_fns`).
@@ -519,6 +553,7 @@ fn Checker.settle_ref_fns(mut self)
     # A function inside a generic one is judged once for each type the program uses for a type
     # parameter, with that type put in, so that a `ref` used for the parameter in one place
     # does not count against every other use.
+    self.receiver_sets()
     settled := self.spread_sets()
     by := self.sets_by_param()
     mut forms := List[LitNote]()
