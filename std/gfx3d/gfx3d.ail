@@ -947,6 +947,9 @@ pub struct Scene
     ## How wet the weather has made things, 0 dry to 1 soaked: surfaces that
     ## face up get darker, shinier and glossier (std.gfx3d.49).
     pub wetness float = 0.0
+    ## Water standing in patches on wet ground that lies flat
+    ## (std.gfx3d.82); nothing without `wetness`.
+    pub puddles Puddles? = none
     ## The surroundings that shiny surfaces mirror in place of the sky's two
     ## colors: a handle from `renderer.add_environment` (std.gfx3d.50).
     pub environment int? = none
@@ -1241,6 +1244,8 @@ pub EXTRA_WET := 512
 ## Materials (std.gfx3d.81): a scene with none does not pay for their
 ## highlight.
 pub EXTRA_MATERIAL := 1024
+## Puddles (std.gfx3d.82).
+pub EXTRA_PUDDLES := 2048
 
 ## What `Scene.item_uses` finds: some item needs the lamps' shaders, some
 ## item's texture is also in patches (std.gfx3d.66), some item is a cut-out.
@@ -1295,6 +1300,8 @@ pub fn Scene.lit_extras(self, uses int? = none) int
         out += EXTRA_MATERIAL
     if self.wetness > 0.0
         out += EXTRA_WET
+        if self.puddle_block().0 > 0.0
+            out += EXTRA_PUDDLES
     if (found & ITEMS_CUT) != 0
         out += EXTRA_CUTOUTS
     out
@@ -1392,13 +1399,104 @@ pub fn Light.under(self) Vec3
         (sky % 256 - ground % 256).to_float() * k,
     )
 
+## Puddles (std.gfx3d.82): `amount` is about the share of flat ground under
+## water when the scene is soaked, and `size` how many units across one patch
+## of their pattern is. The pattern is fixed to the world.
+pub struct Puddles
+    pub amount float = 0.35
+    pub size float = 3.0
+
+## How far the pattern rises from a puddle's edge to its water, how flat
+## ground must lie for a puddle to start and to be whole (its normal's
+## height), what a puddle takes of the color besides `WET_DARK`, and the
+## shine it has at least. Its gloss is `WET_POOL`.
+pub PUDDLE_EDGE := 0.15
+pub PUDDLE_FLAT := 0.95
+pub PUDDLE_LEVEL := 0.99
+pub PUDDLE_DARK := 0.1
+pub PUDDLE_SHINE := 0.9
+
+## A number from 0 to 1 for the square `(ix, iz)` of the pattern, the same
+## on every renderer: whole numbers of at most 31 bits, so a GPU's 32-bit
+## `int` and the CPU's give the same. The pattern repeats after 1024 squares.
+pub fn puddle_hash(ix int, iz int) float
+    mut n := (ix & 1023) + (iz & 1023) * 1024
+    n = (n * 1597 + 51749) & 0xFFFFF
+    n = n ^ (n >> 7)
+    n = (n * 1213 + 3571) & 0xFFFFF
+    n = n ^ (n >> 9)
+    n = (n * 1933) & 0xFFFFF
+    n.to_float() / 1048575.0
+
+## The pattern at `(x, z)` in squares, 0 to 1: `puddle_hash` of the four
+## corners around it, mixed smoothly.
+pub fn puddle_wave(x float, z float) float
+    fx := x.floor()
+    fz := z.floor()
+    ix := fx.to_int()
+    iz := fz.to_int()
+    tx := x - fx
+    tz := z - fz
+    ux := tx * tx * (3.0 - 2.0 * tx)
+    uz := tz * tz * (3.0 - 2.0 * tz)
+    near := puddle_hash(ix, iz) + (puddle_hash(ix + 1, iz) - puddle_hash(ix, iz)) * ux
+    far := puddle_hash(ix, iz + 1) + (puddle_hash(ix + 1, iz + 1) - puddle_hash(ix, iz + 1)) * ux
+    near + (far - near) * uz
+
+## What a renderer hands its shaders of the puddles: how much of the pattern
+## is under water, which is `amount` times the wetness, and 1 over `size`.
+## Both 0 when there are none.
+pub fn Scene.puddle_block(self)(float, float)
+    how := self.puddles else return (0.0, 0.0)
+    wet := self.wetness.max(0.0).min(1.0)
+    if wet <= 0.0 or how.amount <= 0.0 or how.size <= 0.0
+        return (0.0, 0.0)
+    (how.amount.min(1.0) * wet, 1.0 / how.size)
+
+## How much of a puddle the place `(x, z)` of the world is, 0 to 1, on a
+## surface whose unit normal has the height `up` (std.gfx3d.82). `under` and
+## `per` are `puddle_block`.
+pub fn puddle_share(under float, per float, x float, z float, up float) float
+    if under <= 0.0
+        return 0.0
+    wave := 0.65 * puddle_wave(x * per, z * per) + 0.35 * puddle_wave(
+        x * per * 2.03 + 17.3,
+        z * per * 2.03 + 5.1,
+    )
+    from := puddle_from(under)
+    in_water := smooth_step(from, from + PUDDLE_EDGE, wave)
+    in_water * smooth_step(PUDDLE_FLAT, PUDDLE_LEVEL, up)
+
+## Where in the pattern a puddle's edge starts for the share `under` of the
+## ground under water: the pattern is mostly near a half, so this follows how
+## much of it lies above each level. 1, which the pattern never passes, for
+## no water.
+pub fn puddle_from(under float) float
+    rest := 1.0 - under.max(0.0).min(1.0)
+    twice := rest * rest
+    four := twice * twice
+    eight := four * four
+    0.165 + 0.52 * rest + 0.315 * eight * eight
+
+## 0 below `low`, 1 above `high`, and a smooth rise between.
+pub fn smooth_step(low float, high float, v float) float
+    t := ((v - low) / (high - low)).max(0.0).min(1.0)
+    t * t * (3.0 - 2.0 * t)
+
 ## What rain does to a surface whose unit normal has the height `up`, with
 ## the scene's `wetness`: how much of its color is left, and its shine and gloss
-## (std.gfx3d.49).
-pub fn soaked(wetness float, up float, shine float, gloss float)(float, float, float)
+## (std.gfx3d.49). In a scene with puddles `pool` is how much of one the place
+## is: water then stands only there (std.gfx3d.82).
+pub fn soaked(
+    wetness float,
+    up float,
+    shine float,
+    gloss float,
+    pool float = 1.0,
+)(float, float, float)
     wet := wetness.max(0.0).min(1.0) * up.max(0.0).min(1.0)
     # A film of water at first, standing water as `wet` nears 1.
-    least := WET_GLOSS + (WET_POOL - WET_GLOSS) * wet * wet * wet * wet
+    least := WET_GLOSS + (WET_POOL - WET_GLOSS) * wet * wet * wet * wet * pool
     (1.0 - WET_DARK * wet, shine + (WET_SHINE - shine).max(0.0) * wet, gloss + (least - gloss).max(0.0) * wet)
 
 ## How much of the sky's light a surface mirrors and from how high up

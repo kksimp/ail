@@ -1971,6 +1971,49 @@ fn main()
     print(own > 10.0 and plain == 0.0)
 ```
 
+**std.gfx3d.82** — `Scene.puddles`, `none` by default, puts standing water
+in patches on wet ground: `Puddles(amount, size)`, with `amount` (0.35)
+about the share of flat ground under water when `wetness` (std.gfx3d.49) is
+1, and `size` (3) the units across one square of the pattern. Without
+wetness, or with an `amount` or `size` of 0 or less, there are none. The
+pattern is fixed to the world and the same on every renderer:
+`puddle_hash(ix, iz)` gives each square a number from 0 to 1 by whole-number
+steps that fit 31 bits, repeating after 1024 squares; `puddle_wave(x, z)`
+mixes the four corners around a place smoothly; and at the world's `(x, z)`
+the pattern is `0.65 * puddle_wave(x / size, z / size) + 0.35 *
+puddle_wave(2.03 x / size + 17.3, 2.03 z / size + 5.1)`. With `under` =
+`amount` (at most 1) times the wetness, a place is a puddle by
+`puddle_share`: a smooth step of the pattern from `puddle_from(under)`,
+which is `0.165 + 0.52 r + 0.315 r^16` with `r = 1 - under` and follows how
+much of the pattern lies above each level, to `PUDDLE_EDGE` (0.15) above
+it, times a smooth step of the height of the surface's
+own unit normal, before its normal map, from `PUDDLE_FLAT` (0.95) to
+`PUDDLE_LEVEL` (0.99). By that share `p` the normal the surface is lit with
+turns straight up, its normal map fading; then rain counts as in
+std.gfx3d.49, but for the rise of its least gloss towards `WET_POOL`, which
+counts `p` times (`soaked`'s `pool`): water stands only in the puddles and
+the ground between them has a film. After it the color keeps `1 - PUDDLE_DARK * p` (0.1), the
+shine rises towards `PUDDLE_SHINE` (0.9) and the gloss towards `WET_POOL`,
+each only if it was less, and a material's `rough` (std.gfx3d.81) falls
+towards `MATERIAL_SMOOTHEST`. Water (std.gfx3d.68) has no puddles. A scene
+without puddles is drawn by shaders without this code (`EXTRA_PUDDLES`),
+as before to the bit. *(ADR 1778)*
+
+```ail rules=std.gfx3d.82
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 6.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    road := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x605850)
+    mut scene := gfx3d.scene(cam, [road], 0x000000)
+    scene.puddles = gfx3d.Puddles(amount: 0.4, size: 2.0)
+    print((scene.lit_extras() & gfx3d.EXTRA_PUDDLES) != 0)
+    scene.wetness = 1.0
+    print((scene.lit_extras() & gfx3d.EXTRA_PUDDLES) != 0)
+    print(scene.puddle_block())
+    print(gfx3d.puddle_share(0.4, 0.5, 3.0, 4.0, 0.5))
+```
+
 **std.gfx3d.73** — `renderer.set_load_limit(ms)` sets the most milliseconds
 of a frame that go to handing new meshes to the GPU. With the limit 0, as at
 the start, a frame first hands over every mesh added since the last one. With a

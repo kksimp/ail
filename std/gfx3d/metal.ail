@@ -225,6 +225,25 @@ SHADERS := """
         float kb = 1.04 * q - 0.04 + 0.022 * rough;
         return (lead * ka + kb) * (1.0 + lead * (1.0 / max(ka + kb, 0.01) - 1.0));
     }
+    // gfx3d.puddle_hash: whole numbers that stay under 31 bits.
+    static float puddle_hash(int ix, int iz) \{
+        int n = (ix & 1023) + (iz & 1023) * 1024;
+        n = (n * 1597 + 51749) & 0xFFFFF;
+        n = n ^ (n >> 7);
+        n = (n * 1213 + 3571) & 0xFFFFF;
+        n = n ^ (n >> 9);
+        n = (n * 1933) & 0xFFFFF;
+        return float(n) / 1048575.0;
+    }
+    // gfx3d.puddle_wave.
+    static float puddle_wave(float2 at) \{
+        float2 low = float2(floor(at.x), floor(at.y));
+        int ix = int(low.x);
+        int iz = int(low.y);
+        float2 u = float2(smoothstep(0.0, 1.0, at.x - low.x), smoothstep(0.0, 1.0, at.y - low.y));
+        return mix(mix(puddle_hash(ix, iz), puddle_hash(ix + 1, iz), u.x),
+                   mix(puddle_hash(ix, iz + 1), puddle_hash(ix + 1, iz + 1), u.x), u.y);
+    }
     /*SHADE*/
     fragment float4 mesh_f(V in [[stage_in]], bool front [[front_facing]],
                            constant Frame& f [[buffer(0)]],
@@ -293,6 +312,7 @@ SHADERS := """
         }
         // A cut-out seen from behind is lit on that side, and a veil.
         if ((cut > 0.0 || veil > 0) && !front) n = -n;
+        float lies = n.y;
         float3 bump = bumps.sample(smooth_bumps, in.uv).rgb * 2.0 - 1.0;
         float roughness = rough.sample(smooth_rough, in.uv).g;
         float3 px = dfdx(in.world);
@@ -327,6 +347,23 @@ SHADERS := """
                 slope += c * parts[k] * ripples[k].xy;
             }
             n = normalize(n - float3(slope.x, 0.0, slope.y) * water.y);
+        }
+        // A puddle's water lies level (std.gfx3d.82, gfx3d.puddle_share), by
+        // the surface's own normal: extra.y is how much of the pattern is
+        // under water, extra.z 1 over its size.
+        float puddle = 0.0;
+        float pool = 1.0;
+        if ((fx_set & 2560) == 2560 && veil == 0) \{
+            float2 spot = in.world.xz * f.extra.z;
+            float wave = 0.65 * puddle_wave(spot) + 0.35 * puddle_wave(spot * 2.03 + float2(17.3, 5.1));
+            // gfx3d.puddle_from.
+            float rest = 1.0 - saturate(f.extra.y);
+            float rest4 = rest * rest * rest * rest;
+            float from = 0.165 + 0.52 * rest + 0.315 * rest4 * rest4 * rest4 * rest4;
+            puddle = smoothstep(from, from + 0.15, wave) * smoothstep(0.95, 0.99, lies);
+            n = normalize(mix(n, float3(0.0, 1.0, 0.0), puddle));
+            // With puddles, water stands only in them.
+            if (f.extra.y > 0.0) pool = puddle;
         }
         // Light on the far side comes through by the item's `through`
         // (std.gfx3d.55): mat.z from 16 up, in 255ths.
@@ -404,10 +441,14 @@ SHADERS := """
         // Rain (std.gfx3d.49, gfx3d.soaked): sky.y is the wetness.
         float wet = (fx_set & 512) != 0 ? min(max(f.sky.y, 0.0), 1.0) * min(max(n.y, 0.0), 1.0) : 0.0;
         shine += max(0.5 - shine, 0.0) * wet;
-        gloss += max(48.0 + 464.0 * wet * wet * wet * wet - gloss, 0.0) * wet;
+        gloss += max(48.0 + 464.0 * wet * wet * wet * wet * pool - gloss, 0.0) * wet;
+        // Standing water's shine and gloss (std.gfx3d.82).
+        shine += max(0.9 - shine, 0.0) * puddle;
+        gloss += max(512.0 - gloss, 0.0) * puddle;
         if (material) \{
             // gfx3d.soaked_rough; no highlight of the older kind.
             coarse -= max(coarse - 0.1, 0.0) * wet;
+            coarse -= max(coarse - 0.089, 0.0) * puddle;
             shine = 0.0;
             gloss = 1.0;
         }
@@ -522,7 +563,7 @@ SHADERS := """
         }
         float3 base = in.color.rgb * sampled.rgb * in.tint;
         /*PAINT*/
-        float left = 1.0 - 0.3 * wet;
+        float left = (1.0 - 0.3 * wet) * (1.0 - 0.1 * puddle);
         float3 given = glows.sample(smooth_glows, in.uv).rgb;
         if ((maps & 4) == 0) given = float3(0.0);
         // After every sample: a discarded pixel takes no part in derivatives.
@@ -1216,8 +1257,8 @@ struct Coming
 ## draws any frame correctly, and those a set of pipelines is told apart by.
 ## Cut-outs are not among them: a solid item with no cut-off has its own
 ## pipeline already.
-FX_FULL := 2047
-FX_TOLD := 2047 - 256
+FX_FULL := 4095
+FX_TOLD := 4095 - 256
 
 ## The mesh pipelines whose shader has the code of only the effects in `mask`
 ## (`gfx3d.Scene.lit_extras`), so that a frame without an effect runs none of
@@ -1717,7 +1758,7 @@ fn pipeline(
     covered bool = false,
     whole bool = false,
     veil bool = false,
-    effects int = 2047,
+    effects int = 4095,
 ) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
     vf := msg1(library, "newFunctionWithName:", ns_string(vertex))
@@ -2795,8 +2836,10 @@ fn frame_values(
         last,
         scene.lamp_shadows().to_float(),
     ])
-    # How much the surroundings light surfaces (std.gfx3d.60).
-    block.extend([scene.light.bounce.max(0.0), 0.0, 0.0, 0.0])
+    # How much the surroundings light surfaces (std.gfx3d.60), and the
+    # puddles (std.gfx3d.82).
+    under_water, per := scene.puddle_block()
+    block.extend([scene.light.bounce.max(0.0), under_water, per, 0.0])
     # Shafts of light (std.gfx3d.62), for their own shader.
     block.extend(gfx3d.shaft_block(scene, lm))
     # The veils' fades (std.gfx3d.68).

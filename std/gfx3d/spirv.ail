@@ -527,6 +527,10 @@ fn mesh_fragment(
         lamps.foggy = (extras & gfx3d.EXTRA_FOG) != 0
         lamps.steps = (extras & gfx3d.EXTRA_STEPS) != 0
         lamps.material = (extras & gfx3d.EXTRA_MATERIAL) != 0
+        # A veil is water already.
+        lamps.puddles = (extras & gfx3d.EXTRA_PUDDLES) != 0
+            and (extras & gfx3d.EXTRA_WET) != 0
+            and not veiled
     # The sky's item is drawn by the mirror's code.
     mirrors := (extras & (gfx3d.EXTRA_WET + gfx3d.EXTRA_SKY)) != 0
     bumps := m.id()
@@ -605,6 +609,8 @@ fn mesh_fragment(
         m.op(71, [deep, 33, 7])
         m.op(71, [veils_t, 6, 16])
         m.op(72, [lamps.frame_t, 9, 35, 1408])
+    if lamps.puddles
+        m.op(72, [lamps.frame_t, 9, 35, 1664])
     if lit
         decorate_lamps(mut m, lamps)
         # The normal and roughness maps: binding 0 of sets 2 and 3.
@@ -740,6 +746,7 @@ fn mesh_fragment(
             lamps.mat_on = emit(mut m, 184, d.bool_t, [gloss, b.zero])
             lamps.mat_metal = shine
             lamps.mat_rough = emit(mut m, 131, b.float_t, [lamps.minus, gloss])
+        level := emit(mut m, 81, b.float_t, [unit, 1])
         uv := emit(mut m, 61, v2, [in_uv])
         unit = bumped(
             mut m,
@@ -779,6 +786,84 @@ fn mesh_fragment(
                 b.one,
             ])
         wet = b.zero
+        if lamps.puddles
+            # A puddle's water lies level (std.gfx3d.82, gfx3d.puddle_share),
+            # by the surface's own normal. GLSL.std.450 SmoothStep is 49.
+            pools := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [
+                lamps.frame,
+                lamps.nth[9],
+            ])])
+            under := emit(mut m, 81, b.float_t, [pools, 0])
+            per := emit(mut m, 81, b.float_t, [pools, 1])
+            spot := emit(mut m, 61, b.v3, [lamps.in_world])
+            sx := emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [spot, 0]), per])
+            sz := emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [spot, 2]), per])
+            wide := puddle_wave(mut m, b, lamps, glsl, sx, sz)
+            fine := puddle_wave(
+                mut m,
+                b,
+                lamps,
+                glsl,
+                emit(mut m, 129, b.float_t, [
+                    emit(mut m, 133, b.float_t, [sx, lamps.pudc[2]]),
+                    lamps.pudc[3],
+                ]),
+                emit(mut m, 129, b.float_t, [
+                    emit(mut m, 133, b.float_t, [sz, lamps.pudc[2]]),
+                    lamps.pudc[4],
+                ]),
+            )
+            wave := emit(mut m, 129, b.float_t, [
+                emit(mut m, 133, b.float_t, [lamps.pudc[0], wide]),
+                emit(mut m, 133, b.float_t, [lamps.pudc[1], fine]),
+            ])
+            # gfx3d.puddle_from. GLSL.std.450 FClamp is 43.
+            rest := emit(mut m, 131, b.float_t, [b.one, emit(mut m, 12, b.float_t, [
+                glsl,
+                43,
+                under,
+                b.zero,
+                b.one,
+            ])])
+            rest2 := emit(mut m, 133, b.float_t, [rest, rest])
+            rest4 := emit(mut m, 133, b.float_t, [rest2, rest2])
+            rest8 := emit(mut m, 133, b.float_t, [rest4, rest4])
+            from := emit(mut m, 129, b.float_t, [
+                emit(mut m, 129, b.float_t, [lamps.pudc[12], emit(
+                    mut m,
+                    133,
+                    b.float_t,
+                    [lamps.pudc[13], rest],
+                )]),
+                emit(mut m, 133, b.float_t, [lamps.pudc[14], emit(
+                    mut m,
+                    133,
+                    b.float_t,
+                    [rest8, rest8],
+                )]),
+            ])
+            in_water := emit(mut m, 12, b.float_t, [
+                glsl,
+                49,
+                from,
+                emit(mut m, 129, b.float_t, [from, lamps.pudc[5]]),
+                wave,
+            ])
+            lamps.puddle = emit(mut m, 133, b.float_t, [in_water, emit(mut m, 12, b.float_t, [
+                glsl,
+                49,
+                lamps.pudc[6],
+                lamps.pudc[7],
+                level,
+            ])])
+            straight := emit(mut m, 80, b.v3, [b.zero, b.one, b.zero])
+            unit = emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 12, b.v3, [
+                glsl,
+                46,
+                unit,
+                straight,
+                thrice(mut m, b, lamps.puddle),
+            ])])
     if lit and mirrors
         # Rain (std.gfx3d.49, gfx3d.soaked): the block's flags.w is the wetness.
         flags := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [lamps.frame, b.c1])])
@@ -807,10 +892,25 @@ fn mesh_fragment(
         # Standing water is nearer a mirror: the least gloss rises from
         # WET_GLOSS to WET_POOL with the fourth power of `wet`.
         wet2 := emit(mut m, 133, b.float_t, [wet, wet])
-        pooled := emit(mut m, 129, b.float_t, [lamps.sky[1], emit(mut m, 133, b.float_t, [
-            lamps.sky[6],
-            emit(mut m, 133, b.float_t, [wet2, wet2]),
-        ])])
+        mut stands := emit(mut m, 133, b.float_t, [wet2, wet2])
+        if lamps.puddles
+            # With puddles, water stands only in them (std.gfx3d.82).
+            pools := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [
+                lamps.frame,
+                lamps.nth[9],
+            ])])
+            some := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [pools, 0]), b.zero])
+            stands = emit(mut m, 133, b.float_t, [stands, emit(mut m, 169, b.float_t, [
+                some,
+                lamps.puddle,
+                b.one,
+            ])])
+        pooled := emit(mut m, 129, b.float_t, [lamps.sky[1], emit(
+            mut m,
+            133,
+            b.float_t,
+            [lamps.sky[6], stands],
+        )])
         dull := emit(mut m, 12, b.float_t, [
             glsl,
             40,
@@ -832,6 +932,46 @@ fn mesh_fragment(
                 b.float_t,
                 [drier, wet],
             )])
+        if lamps.puddles
+            # Standing water's shine and gloss, and a material as smooth as
+            # one gets.
+            lacks := emit(mut m, 12, b.float_t, [
+                glsl,
+                40,
+                emit(mut m, 131, b.float_t, [lamps.pudc[9], shine]),
+                b.zero,
+            ])
+            shine = emit(mut m, 129, b.float_t, [shine, emit(
+                mut m,
+                133,
+                b.float_t,
+                [lacks, lamps.puddle],
+            )])
+            matte := emit(mut m, 12, b.float_t, [
+                glsl,
+                40,
+                emit(mut m, 131, b.float_t, [lamps.pudc[11], gloss]),
+                b.zero,
+            ])
+            gloss = emit(mut m, 129, b.float_t, [gloss, emit(
+                mut m,
+                133,
+                b.float_t,
+                [matte, lamps.puddle],
+            )])
+            if lamps.material
+                coarse := emit(mut m, 12, b.float_t, [
+                    glsl,
+                    40,
+                    emit(mut m, 131, b.float_t, [lamps.mat_rough, lamps.matc[0]]),
+                    b.zero,
+                ])
+                lamps.mat_rough = emit(mut m, 131, b.float_t, [lamps.mat_rough, emit(
+                    mut m,
+                    133,
+                    b.float_t,
+                    [coarse, lamps.puddle],
+                )])
         if veiled
             # Water's ripples turn its normal (std.gfx3d.69, gfx3d.ripple).
             # GLSL.std.450 Cos is 14.
@@ -1035,6 +1175,13 @@ fn mesh_fragment(
                 [lamps.sky[0], wet],
             )])
             albedo = emit(mut m, 142, b.v3, [albedo, left])
+            if lamps.puddles
+                albedo = emit(mut m, 142, b.v3, [albedo, emit(mut m, 131, b.float_t, [b.one, emit(
+                    mut m,
+                    133,
+                    b.float_t,
+                    [lamps.pudc[8], lamps.puddle],
+                )])])
     mut shaded := emit(mut m, 133, b.v3, [albedo, total])
     if lit
         shaded = lamp_light(
@@ -1518,6 +1665,12 @@ struct Lamps
     mat_head int = 0
     tinted int = 0
     matc List[int] = []
+    ## Puddles (std.gfx3d.82): whether the shader has them, how much of one
+    ## this pixel is, and their constants.
+    puddles bool = false
+    puddle int = 0
+    pudc List[int] = []
+    pudi List[int] = []
     in_world int
     in_mat int
     lamp_t int
@@ -1637,6 +1790,8 @@ fn lamp_ids(mut m Module) Lamps
         eight_n: m.id(),
         tinted: m.id(),
         matc: [m.id() for _ in 0..13],
+        pudc: [m.id() for _ in 0..15],
+        pudi: [m.id() for _ in 0..10],
     )
 
 ## The frame block: the eye, the flags (x: point lights, y: shadows) and 32
@@ -1687,6 +1842,29 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
         m.op(43, [b.int_t, l.eight_n, 16])
         m.op(28, [veils, b.v4, l.eight_n])
         members.push(veils)
+    if l.puddles
+        # (how much is under water, 1 over the pattern's size, 0, 0).
+        members.push(b.v4)
+        for k, v in [
+            0.65,
+            0.35,
+            2.03,
+            17.3,
+            5.1,
+            gfx3d.PUDDLE_EDGE,
+            gfx3d.PUDDLE_FLAT,
+            gfx3d.PUDDLE_LEVEL,
+            gfx3d.PUDDLE_DARK,
+            gfx3d.PUDDLE_SHINE,
+            1.0 / 1048575.0,
+            gfx3d.WET_POOL,
+            0.165,
+            0.52,
+            0.315,
+        ].enumerate()
+            m.op(43, [b.float_t, l.pudc[k], float_bits32(v)])
+        for k, v in [1023, 1024, 1597, 51749, 0xFFFFF, 7, 1213, 3571, 9, 1933].enumerate()
+            m.op(43, [b.int_t, l.pudi[k], v])
     m.op(30, members)
     # OpTypeImage with Dim Cube (3), sampled.
     m.op(25, [l.cube[0], b.float_t, 3, 0, 0, 0, 1, 0])
@@ -2063,6 +2241,69 @@ fn material_gloss(mut m Module, b Base, l Lamps, glsl int) int
         b.zero,
         l.matc[11],
     ])
+
+## gfx3d.puddle_hash of the square `(ix, iz)`, whole numbers that stay under
+## 31 bits. OpIAdd 128, OpIMul 132, OpShiftRightLogical 194, OpBitwiseXor 198,
+## OpBitwiseAnd 199, OpConvertSToF 111.
+fn puddle_hash(mut m Module, b Base, l Lamps, ix int, iz int) int
+    c := l.pudi
+    mut n := emit(mut m, 128, b.int_t, [emit(mut m, 199, b.int_t, [ix, c[0]]), emit(
+        mut m,
+        132,
+        b.int_t,
+        [emit(mut m, 199, b.int_t, [iz, c[0]]), c[1]],
+    )])
+    n = emit(mut m, 199, b.int_t, [
+        emit(mut m, 128, b.int_t, [emit(mut m, 132, b.int_t, [n, c[2]]), c[3]]),
+        c[4],
+    ])
+    n = emit(mut m, 198, b.int_t, [n, emit(mut m, 194, b.int_t, [n, c[5]])])
+    n = emit(mut m, 199, b.int_t, [
+        emit(mut m, 128, b.int_t, [emit(mut m, 132, b.int_t, [n, c[6]]), c[7]]),
+        c[4],
+    ])
+    n = emit(mut m, 198, b.int_t, [n, emit(mut m, 194, b.int_t, [n, c[8]])])
+    n = emit(mut m, 199, b.int_t, [emit(mut m, 132, b.int_t, [n, c[9]]), c[4]])
+    emit(mut m, 133, b.float_t, [emit(mut m, 111, b.float_t, [n]), l.pudc[10]])
+
+## gfx3d.puddle_wave at `(x, z)`. GLSL.std.450 Floor is 8, SmoothStep 49,
+## FMix 46; OpConvertFToS 110.
+fn puddle_wave(mut m Module, b Base, l Lamps, glsl int, x int, z int) int
+    fx := emit(mut m, 12, b.float_t, [glsl, 8, x])
+    fz := emit(mut m, 12, b.float_t, [glsl, 8, z])
+    ix := emit(mut m, 110, b.int_t, [fx])
+    iz := emit(mut m, 110, b.int_t, [fz])
+    ix1 := emit(mut m, 128, b.int_t, [ix, b.c1])
+    iz1 := emit(mut m, 128, b.int_t, [iz, b.c1])
+    ux := emit(mut m, 12, b.float_t, [
+        glsl,
+        49,
+        b.zero,
+        b.one,
+        emit(mut m, 131, b.float_t, [x, fx]),
+    ])
+    uz := emit(mut m, 12, b.float_t, [
+        glsl,
+        49,
+        b.zero,
+        b.one,
+        emit(mut m, 131, b.float_t, [z, fz]),
+    ])
+    near := emit(mut m, 12, b.float_t, [
+        glsl,
+        46,
+        puddle_hash(mut m, b, l, ix, iz),
+        puddle_hash(mut m, b, l, ix1, iz),
+        ux,
+    ])
+    far := emit(mut m, 12, b.float_t, [
+        glsl,
+        46,
+        puddle_hash(mut m, b, l, ix, iz1),
+        puddle_hash(mut m, b, l, ix1, iz1),
+        ux,
+    ])
+    emit(mut m, 12, b.float_t, [glsl, 46, near, far, uz])
 
 ## The share of its surroundings each channel of the material mirrors, seen
 ## at the cosine `nv` from its normal (gfx3d.material_around and

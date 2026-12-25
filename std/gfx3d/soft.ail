@@ -414,6 +414,8 @@ fn shade(
     painted gfx3d.Color?,
     wetness float = 0.0,
     around gfx3d.Texture? = none,
+    puddle float = 0.0,
+    pool float = 1.0,
 )(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
     # Light on the far side comes through by the item's `through` (std.gfx3d.55).
@@ -457,10 +459,16 @@ fn shade(
     sight := camera.towards(at)
     # Rain: darker, shinier and glossier where the surface faces up
     # (std.gfx3d.49).
-    left, mut glint, mut polish := gfx3d.soaked(wetness, unit.y, shine, gloss)
+    mut left, mut glint, mut polish := gfx3d.soaked(wetness, unit.y, shine, gloss, pool: pool)
+    # A puddle (std.gfx3d.82): darker again, and standing water's shine and
+    # gloss.
+    left = left * (1.0 - gfx3d.PUDDLE_DARK * puddle)
+    glint = glint + (gfx3d.PUDDLE_SHINE - glint).max(0.0) * puddle
+    polish = polish + (gfx3d.WET_POOL - polish).max(0.0) * puddle
     mut rough := 0.0
     if material
         rough = gfx3d.soaked_rough(wetness, unit.y, -1.0 - gloss)
+        rough = rough - (rough - gfx3d.MATERIAL_SMOOTHEST).max(0.0) * puddle
         glint = shine
         polish = -1.0 - rough
     # What a material mirrors head on: 0.04 of the light, its own color as a
@@ -768,6 +776,7 @@ fn fill_triangle(
     around gfx3d.Texture?,
     veil gfx3d.Veil? = none,
     curve (float, float) = (0.0, 0.0),
+    pools (float, float) = (0.0, 0.0),
 )
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
@@ -836,6 +845,7 @@ fn fill_triangle(
             # A cut-out seen from behind is lit on that side, and a veil.
             mut normal := if (item.cutoff > 0.0 or veil != none)
                 and area > 0.0 then n.times(-1.0) else n
+            lies := normal.unit().y
             if bumps := maps.normals
                 normal = bumped(maps, normal.unit(), textured(bumps, a, b, c, area, cx, cy))
             mut shine := item.shine
@@ -874,6 +884,20 @@ fn fill_triangle(
                         normal.unit(),
                         gfx3d.ripple(at_world.x, at_world.z, knobs[0], wet_one.span, wet_one.speed),
                         wet_one.waves,
+                    )
+            # A puddle's water lies level (std.gfx3d.82): by the surface's own
+            # normal, whatever its normal map says.
+            mut puddle := 0.0
+            mut pool := 1.0
+            if pools.0 > 0.0 and veil == none
+                puddle = gfx3d.puddle_share(pools.0, pools.1, at_world.x, at_world.z, lies)
+                pool = puddle
+                if puddle > 0.0
+                    flat := normal.unit()
+                    normal = gfx3d.v3(
+                        flat.x * (1.0 - puddle),
+                        flat.y + (1.0 - flat.y) * puddle,
+                        flat.z * (1.0 - puddle),
                     )
             # What a graded frame adds in linear light; any other adds it after.
             mut given := gfx3d.v3(0.0, 0.0, 0.0)
@@ -916,6 +940,8 @@ fn fill_triangle(
                 painted,
                 wetness: wetness,
                 around: around,
+                puddle: puddle,
+                pool: pool,
             )
             # A graded frame has added what the surface gives off already.
             if grade == none
@@ -1633,6 +1659,7 @@ pub fn draw_deep(
                     around,
                     veil: soft,
                     curve: curve,
+                    pools: scene.puddle_block(),
                 )
     if block := creases
         occlude(mut px, depth, block, w, h)
