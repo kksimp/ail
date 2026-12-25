@@ -612,8 +612,8 @@ fn park_has_parked(w int) bool
 ## write locks, a child's input lock) is taken (`d` 1) or let go (-1); `d` also gives back
 ## what `park_unhold` set aside. While one is held the task keeps its worker: parked, it could
 ## resume only on this worker, and a task run here meanwhile that waits for the same lock
-## would hold the worker forever. A TLS write's wait for the network and the waits for the
-## TLS and HTTP/2 write locks are the exceptions (`park_unhold`).
+## would hold the worker forever. The waits of a TLS write and of a write to a child's input, and
+## the waits for those locks and HTTP/2's write lock, are the exceptions (`park_unhold`).
 fn park_hold(d int)
     k := worker_index()
     pb := park_block()
@@ -622,8 +622,8 @@ fn park_hold(d int)
         store64(w + PW_HOLD, load64(w + PW_HOLD) + d)
 
 ## Set the running task's runtime locks aside (`park_hold`), and how many there were: for the
-## two waits where their holder parks all the same, a TLS write waiting for the network and a
-## wait for one of those locks. Without this a peer that reads slowly holds the thread, and
+## waits where their holder parks all the same: a TLS write waiting for the network, a write to
+## a child's input that the child doesn't take, and a wait for one of those locks. Without this a peer that reads slowly holds the thread, and
 ## the tasks parked on the worker, such as an accept loop, are never resumed. The caller gives
 ## the count back with `park_hold` when its wait is over; a parked task resumes on the worker
 ## it left, and every task that parked meanwhile with locks had set them aside the same way.
