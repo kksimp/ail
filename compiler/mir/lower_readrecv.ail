@@ -1,0 +1,163 @@
+## The order of a built-in method's receiver and arguments (own.val.1): each is read in turn, as those of a method of
+## the program's own type are. In `xs.concat(grow(mut xs))` the result starts with `xs` as it was, and in
+## `a.dot_rows(c.m, f(c), n)` the rows are those of `c.m` before `f` ran. A method that changes its receiver reaches
+## it after its arguments (`hoist_touching_args`).
+##
+## Most built-in methods read a list where it is: they take its address or its length, and only then the next
+## argument. So a list that a later argument can change is held apart first, by a copy that is made only when
+## something does write the list before the method is done (`settle_arg_copies`).
+use ast
+
+## The built-in methods of a list, a map or a set that only read it. Any other name counts as one that changes it.
+READS := [
+    "len",
+    "is_empty",
+    "get",
+    "get_or",
+    "contains",
+    "keys",
+    "values",
+    "top",
+    "first",
+    "last",
+    "index_of",
+    "join",
+    "sum",
+    "min",
+    "max",
+    "sorted",
+    "reversed",
+    "take",
+    "skip",
+    "slice",
+    "concat",
+    "zip",
+    "union",
+    "intersect",
+    "difference",
+    "is_subset",
+    "chunks",
+    "windows",
+    "counts",
+    "flatten",
+    "enumerate",
+    "any",
+    "all",
+    "find",
+    "filter",
+    "map",
+    "map_values",
+    "group_by",
+    "count",
+    "fold",
+    "flat_map",
+    "take_while",
+    "skip_while",
+    "to_list",
+    "cmp",
+    "dot",
+    "dot_rows",
+    "dot_f16_le",
+    "dot_f32_le",
+    "dot_bf16_le",
+    "rms_norm",
+    "silu_mul",
+    "common_prefix",
+]
+
+## `recv` and `args` of the built-in call `recv.name(..)` with what a later argument can change read into hidden
+## variables; none when there is nothing to do.
+fn Lower.read_in_turn(
+    mut self,
+    recv ast.Expr,
+    name str,
+    args List[ast.Arg],
+)(ast.Expr, List[ast.Arg])?
+    if self.is_rt or args.len() == 0 or args.any(|a| a.mutable or a.label != none)
+        return none
+    t := self.recv_ty(recv) else return none
+    if not is_plain_value(t)
+        return none
+    vals := [a.value for a in args]
+    reads := only_reads_it(t, name)
+    first := reads and self.moved_by(recv, vals)
+    mut last := -1
+    for k in 0..vals.len()
+        if self.moved_by(vals[k], vals[k + 1..])
+            last = k
+    if not first and last < 0
+        return none
+    r := if first then self.hoist_read(recv)? else recv
+    mut out := args
+    # Everything before the last one held is evaluated here too, so the order stays.
+    for k in 0..last + 1
+        if self.moved_by(vals[k], vals[k + 1..])
+            out[k].value = self.hoist_read(vals[k])?
+        elif not is_literal(vals[k]) and not is_closure(vals[k]) and not is_place(vals[k])
+            out[k].value = self.hoist_value(vals[k])?
+    (r, out)
+
+## Whether the built-in method `name` leaves the value of type `t` it is called on as it is.
+fn only_reads_it(t Ty, name str) bool
+    match t
+        List(e) => READS.contains(name) or e == Ty.Sized("u8") and bytesint_kind(name) != none
+        Map | Set => READS.contains(name)
+        # A number or a text never changes.
+        _ => true
+
+## Whether `t` has only built-in methods and is no shared object itself.
+fn is_plain_value(t Ty) bool
+    match t
+        Int | Sized(_) | Float | F32 | Str | Char | Byte | Bytes => true
+        List | Map | Set => true
+        _ => false
+
+## Whether the place `e`, or the one that the slice `e` is of, can change while one of `later` is evaluated: not by
+## a method that takes `self` read-only, unless it is inside a `ref`. A function literal runs only once the method has
+## all it is given.
+fn Lower.moved_by(self, e ast.Expr, later List[ast.Expr]) bool
+    of := sliced_place(e) else e
+    if not is_place(of) or in_slice(of)
+        return false
+    p := full_path(of) else return false
+    cell := self.in_cell(of)
+    later.any(
+        |x| not is_closure(x) and self.moves_place(
+            x,
+            p,
+            cell,
+        ) and (cell or not self.only_reads(x, p)),
+    )
+
+fn sliced_place(e ast.Expr) ast.Expr?
+    match e
+        Index(base, index, _) => if is_range(index) then base else none
+        _ => none
+
+## The place `e` read now, in a hidden variable. Of a slice, its ends and then the list it is of.
+fn Lower.hoist_read(mut self, e ast.Expr) ast.Expr?
+    if base := sliced_place(e)
+        match e
+            Index(_, index, pos) =>
+                match index
+                    Range(lo, hi, inclusive, rpos) =>
+                        mut a := lo
+                        if x := lo
+                            a = self.hoist_end(x)?
+                        mut b := hi
+                        if x := hi
+                            b = self.hoist_end(x)?
+                        kept := self.hoist_read(base)?
+                        ends := ast.Expr.Range(lo: a, hi: b, inclusive: inclusive, pos: rpos)
+                        return ast.Expr.Index(recv: kept, index: ends, pos: pos)
+                    _ => return none
+            _ => return none
+    v := lower_value(e, none)?
+    kept := self.kept_apart(e, v)
+    name := "~h{nvars}"
+    declare(name, kept.ty, kept.id)
+    Name(name, expr_pos(e))
+
+## The end `e` of a range, in a hidden variable unless it is a literal.
+fn Lower.hoist_end(mut self, e ast.Expr) ast.Expr?
+    if is_literal(e) then e else self.hoist_value(e)

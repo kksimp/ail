@@ -12,7 +12,7 @@ use ast
 fn Lower.lower_match(mut self, scrutinee ast.Expr, arms List[ast.Arm], pos ast.Pos, want Ty?) Val?
     if n := union_scrutinee(scrutinee)
         return lower_union_match(n, arms, pos, want)
-    s := lower_value(scrutinee, none)?
+    s := self.matched_apart(scrutinee, lower_value(scrutinee, none)?)
     mut en := ""
     match s.ty
         Int | Sized(_) | Bool | Str | Char | Tuple | Struct => en = ""
@@ -244,3 +244,16 @@ fn Lower.bind_fields(mut self, p ast.Pattern, s Val)
         Nested => nested_bind(p, s)
         StructPat => labeled_bind(p, s)
         _ => return
+
+## `match (if c then t else u)`: `v`, the object of a place that an arm may write, or a copy to decide on.
+fn Lower.matched_apart(mut self, e ast.Expr, v Val) Val
+    if not self.is_matched_place(e, v.ty)
+        return v
+    Val(id: self.copy_from(self.origin_of(e), v), ty: v.ty)
+
+## Whether `e` isn't a place, but may give the object of one from a branch or behind an `else`.
+fn Lower.is_matched_place(self, e ast.Expr, t Ty) bool
+    not self.is_rt and not is_place(e) and not is_uniq(t) and self.held_ty(t) and self.place_tail(
+        e,
+        true,
+    )

@@ -21,27 +21,43 @@ fn Lower.settle_arg_copies(mut self)
     mut at := Map[str, int]()
     for k in 0..self.funcs.len()
         at[self.funcs[k].name] = k
-    own_refs := watch.refs
-    own_params := watch.params
-    own_locals := watch.own
+    before := RefSets(refs: watch.refs, params: watch.params, own: watch.own)
     self.follow_ref_writes()
     celled := self.types_in_cells()
     for c in watch.copies
         k := at.get(c.fun) else continue
         if c.owner == "" or celled.contains(c.owner) or celled.contains("*")
-            mut near := (if c.own then own_locals.get(c.fun) else own_refs.get(c.fun)) else []
-            mut all := (if c.own then watch.own.get(c.fun) else watch.refs.get(c.fun)) else []
-            if c.owner == "" and not c.own
-                near.extend(own_params.get(c.fun) else [])
-                all.extend(watch.params.get(c.fun) else [])
-            if all.any(|w| self.may_hold(c, w))
-                if self.changed_in_use(self.funcs[k], c, near.any(|w| self.may_hold(c, w)))
+            if self.copy_needed(k, c, before)
+                continue
+            if c.either
+                mut other := c
+                other.own = not c.own
+                if self.copy_needed(k, other, before)
                     continue
         for b in 0..self.funcs[k].blocks.len()
             for j in 0..self.funcs[k].blocks[b].insts.len()
                 if self.funcs[k].blocks[b].insts[j].dst == c.id
                     mut i := inst(c.id, "copy", [self.funcs[k].blocks[b].insts[j].a])
                     self.funcs[k].blocks[b].insts[j] = i
+
+## The writes that each function makes itself, before those of its calls are added.
+struct RefSets
+    refs Map[str, List[RefWrite]]
+    params Map[str, List[RefWrite]]
+    own Map[str, List[RefWrite]]
+
+## Whether something writes the source of the copy `c`, made in function `k`, while the copy is in use.
+fn Lower.copy_needed(self, k int, c ArgCopy, before RefSets) bool
+    mut near := (if c.own then before.own.get(c.fun) else before.refs.get(c.fun)) else []
+    mut all := (if c.own then watch.own.get(c.fun) else watch.refs.get(c.fun)) else []
+    if c.owner == "" and not c.own
+        near.extend(before.params.get(c.fun) else [])
+        all.extend(watch.params.get(c.fun) else [])
+    all.any(|w| self.may_hold(c, w)) and self.changed_in_use(
+        self.funcs[k],
+        c,
+        near.any(|w| self.may_hold(c, w)),
+    )
 
 ## The structs and enums that some `ref` of the program holds: only there can a read-only `self` change while its
 ## method runs. "*" when a `ref` holds something else that has methods.
@@ -170,6 +186,9 @@ fn gives_part(i Inst, t Ty) bool
             # The result of a function is a value of its own.
             if not i.name.starts_with("rt.")
                 return false
+            # The address of the bytes themselves.
+            if i.name == "rt.nn_u8s_at"
+                return true
         "icall" => return false
         _ => false
     match t

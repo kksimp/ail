@@ -37,6 +37,8 @@ struct ArgCopy
     owner str
     ## The value lies in an object that only this function holds: a local's.
     own bool
+    ## Of the arms of an `if` or a `match`, one may be a local's object and another one that a cell holds.
+    either bool
     ## That local, "" when it isn't known.
     root str
 
@@ -68,6 +70,8 @@ struct Origin
     brief bool
     fields List[str]
     root str
+    ## An `if` or a `match`, whose arms may give objects of different holders.
+    mixed bool = false
 
 fn new_ref_watch() RefWatch
     RefWatch(refs: {}, params: {}, own: {}, passes: {}, passer: "", copies: [], from: {})
@@ -342,6 +346,7 @@ fn Lower.origin_of(self, e ast.Expr) Origin
         fields: self.fields_of(e),
         brief: self.place_changes(e),
         root: self.owner_local(e),
+        mixed: not is_place(e) and self.place_tail(e, true),
     )
 
 ## `origin_of` the value that `if n := x` binds.
@@ -457,6 +462,7 @@ fn Lower.copy_from(mut self, from Origin, v Val) int
         fields: from.fields,
         owner: if from.mine and self.self_in_cell() then self.self_ty else "",
         own: from.holder == Holder.Nobody and not from.held,
+        either: from.mixed,
         root: from.root,
     ))
     id

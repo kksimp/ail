@@ -1151,6 +1151,13 @@ fn Lower.end_fn(mut self, name str, pos ast.Pos)
         ),
         self.facts.moves,
     )
+    # A variable read where it has no value would become one more parameter, which no caller gives.
+    if func.params != [k for k in 0..func.params.len()]
+        self.problems.push(Problem(
+            rule: "native.build.2",
+            pos: pos,
+            message: "internal error: a variable of `{name}` is read where it has no value",
+        ))
     simplify_in(mut func)
     fold_in(mut func)
     simplify_in(mut func)
@@ -2440,6 +2447,8 @@ fn Lower.lower_method(
         if l := self.lane_module_call(m, name, args, npos)
             return l
         return struct_call("{m}.{name}", none, args, expr_pos(recv))
+    if held := self.read_in_turn(recv, name, args)
+        return self.lower_method(held.0, name, npos, held.1, want)
     if name == "sum" and args.len() == 0
         if ws := tensor_widen_sum(recv)
             return ws
