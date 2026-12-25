@@ -690,6 +690,11 @@ pub struct Vulkan
     cut_color int = 0
     cut_color_mask int = -1
     cut_first int = -1
+    ## Whether the cut-outs' exact depth is drawn again after their colors
+    ## (`Kind.CutAfter`): 1 always, 0 never (`AIL_3D_CUT_EXACT`), -1 when the
+    ## frame needs it, which no frame does yet. It cost a third of a
+    ## millisecond of a village's frame on an RTX 3070.
+    cut_exact int = -1
     ## The mesh of the sky's square (`gfx3d.sky_square`), -1 before a renderer
     ## has one, and the sky of the frame being drawn: the item of the run
     ## whose `item` is -1.
@@ -1711,6 +1716,7 @@ pub fn open() Vulkan ! VulkanError
         seen: [],
         clocks: (env.get("AIL_3D_CLOCKS") else "") == "1",
         cut_first: (env.get("AIL_3D_CUT_DEPTH") else "").to_int() else -1,
+        cut_exact: (env.get("AIL_3D_CUT_EXACT") else "").to_int() else -1,
         flakes: none,
         groups: [],
         bones: none,
@@ -3652,7 +3658,7 @@ fn Vulkan.record(
                     draws += 1
                 current = 0
                 on_mesh = -1
-            if deepened and not settled and rear < 0
+            if deepened and not settled and self.cut_exact == 1 and rear < 0
                 # Their colors are drawn: now their exact depth, for what is
                 # drawn after them and for what reads the frame's depth.
                 settled = true
@@ -3832,7 +3838,7 @@ fn Vulkan.record(
                 vkCmdDrawIndexed(cb, self.loaded[item_mesh].count, run.count, 0, 0, run.first)
             draws += 1
             indices += self.loaded[item_mesh].count * run.count
-        if deepened and not settled
+        if deepened and not settled and self.cut_exact == 1
             settled = true
             vkCmdBindPipeline(cb, 0, self.cut_after)
             for at in self.cut_runs
