@@ -3327,3 +3327,29 @@ printed and the exit status is 2.
 fn main()
     print(1)
 ```
+
+## Counting what makes a program fast
+
+**gate.counts.1** — `ail build --counts FILE` lowers and optimizes the program as a build does, writes no
+executable, and prints three lines and then one line per function that adds to them, sorted by name:
+`par N` (loops that run in parallel), `vec N` (innermost loops that work on several elements at a time, or that became
+one call of a kernel that does) and `copy N` (places that copy a list, a table, a set, or a struct that holds one,
+with what it holds); `fn NAME par N vec N copy N`. The program's own functions and the standard library's count; the
+runtime does not, and neither do the bodies of the copies. A loop that the optimizer put inline in several places
+counts once in `par`. The numbers do not depend on the host. *([ADR 1790](../decisions/1790-counts-suite.md))*
+
+```ail tool=build,--counts,FILE expect=vec rules=gate.counts.1,gate.counts.2,gate.counts.3
+fn squares(n int) List[int]
+    [i * i par for i in 0..n]
+
+fn main()
+    print(squares(1000).sum())
+```
+
+**gate.counts.2** — `tests/counts/expected.txt` holds one line per program and number, `PROGRAM NAME NUMBER`, for a
+fixed set of programs. `./ail run tools/gate/counts.ail --write` writes it again; `--write FILE...` also adds
+programs. *(ADR 1790)*
+
+**gate.counts.3** — The gate suite `counts` is red when a program of that file has fewer `par` or `vec`, or more
+`copy`, than its line says, when it does not build, or when a line is missing. It names the program, both numbers, and
+the loops that run in order or the functions that copy. A better number is a note and not red. *(ADR 1790)*
