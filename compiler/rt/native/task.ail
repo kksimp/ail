@@ -2766,7 +2766,7 @@ fn mutex_new(v int) int
     m
 
 fn mutex_fault(text str) int
-    store64(global(CHAN_FAULT), str_addr(text))
+    store64(os_scratch(OS_FAULT), str_addr(text))
     0
 
 ## Wait until nobody else holds `m`, then run with its lock word taken; the
@@ -2862,17 +2862,17 @@ fn mutex_leave(m int)
     unlock(m + M_LOCK)
 
 ## The trap message of a poisoned mutex (conc.share.6, ADR 1515) left in
-## `CHAN_FAULT`: 0 when it is poisoned, else 1.
+## `OS_FAULT`: 0 when it is poisoned, else 1.
 fn mutex_poison_fault(m int) int
     if load64(m + M_STATE).bit_and(M_POISON) == 0
         return 1
-    store64(global(CHAN_FAULT), load64(m + M_WHERE))
+    store64(os_scratch(OS_FAULT), load64(m + M_WHERE))
     0
 
 ## `m.get()`: hold the mutex while the value is copied, since a `with` block
 ## changes it in place (conc.share.5, ADR 1515). 1 when this call took it, 2
 ## when this thread held it already (after `lock`), 0 with the trap message
-## in `CHAN_FAULT` when it is poisoned. `mutex_val` reads the value and
+## in `OS_FAULT` when it is poisoned. `mutex_val` reads the value and
 ## `mutex_drop` lets it go.
 fn mutex_hold(m int) int
     det_yield()
@@ -2983,7 +2983,7 @@ fn mutex_swap(m int, v int) int
     mutex_leave(m)
     old
 
-## `m.lock()`: the value, or 0 with the trap message left in `CHAN_FAULT`.
+## `m.lock()`: the value, or 0 with the trap message left in `OS_FAULT`.
 fn mutex_lock(m int) int
     det_yield()
     if mutex_enter(m, true) == 0
