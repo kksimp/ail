@@ -902,7 +902,9 @@ fn main()
 declaration's name (`doc:Type.method` for a method, `doc:Enum.Variant` for a
 variant). A second block on the same declaration is `doc:NAME#2`, and so on. A
 failure is reported at the failing line inside the doc comment, or at the
-opening fence for an output mismatch. *(ADR 0200)*
+opening fence for an output mismatch. *(ADR 0200)* When the
+examples of a file can't be collected, `doc examples` fails with the reason; they
+are never skipped, so a run that passes has run them.
 
 ## Failure detail and coverage
 
