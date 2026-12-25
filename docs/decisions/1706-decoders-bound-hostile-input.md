@@ -4,7 +4,7 @@
 - **Date:** 2026-12-22
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md))
 - **Topic:** standard library: file decoders
-- **Spec rules:** std.avif.10, std.jpeg.1, std.gfx3d.16, std.vpx.2
+- **Spec rules:** std.avif.10, std.jpeg.1, std.gfx3d.16, std.vpx.2, std.gif.3, std.compress.5, std.mysql.2, std.postgres.4
 
 ## Context
 
@@ -27,3 +27,16 @@ it:
 - **Leave it to the caller (run the decoder in a task).** A task catches a trap, not a hang or an out-of-memory end.
 - **A limit argument on every decoder.** More surface for a case no real file meets; one can be added without changing
   these defaults.
+
+## Amendment 2026-12-24: limits on the total
+
+A limit on each part does not bound many parts, so three limits are on the sum. *(Decided by: AI, delegated, ADR 0076)*
+
+- JPEG: the scans of a file code at most `image.MAX_PIXELS / 2` blocks, 32 times the largest picture. A progressive
+  file of that size codes about 13 times its blocks; a smaller one may still have 1000 scans.
+- GIF: a frame counts at the larger of its own size and the canvas's in the total of `image.MAX_PIXELS`.
+- `compress.unzip`: the entries' data together fits the archive. No tool that writes one copy per entry makes others.
+
+The rule that a fault in the data is the reader's own error holds for the MySQL and PostgreSQL clients too: a message
+cut short is kind `Protocol`, and the connection is closed. Rejected: filling in zeros for the missing bytes, which
+would return made-up rows.

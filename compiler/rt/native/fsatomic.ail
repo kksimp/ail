@@ -8,9 +8,10 @@
 ## Writes `text` to `path` + ".tmp-" + 12 random hex digits, then renames that
 ## file over `path` (std.fs.11 replaces a file there, on every platform). On a
 ## failure the new file is removed and the error names `path`. It does not
-## flush to the disk: `fs.sync(path)` does that.
+## flush to the disk: `fs.sync(path)` does that. An existing file's permission
+## bits carry over to the new one, so a private file (a key) stays private.
 fn fsatomic_write(path str, text str, at str)
-    pol_fs(path, true, "fs.write_atomic")
+    pol_fs_name(path, "fs.write_atomic")
     buf := os_scratch(OS_TMP)
     mut bits := time_mono_ns() * 2862933555777941757 + proc_pid()
     if tc_random(buf, 8) == 0
@@ -22,7 +23,11 @@ fn fsatomic_write(path str, text str, at str)
         d := bits.shr(4 * i).bit_and(15)
         sb_byte(if d < 10 then 48 + d else 87 + d)
     tmp := sb_str()
-    os_fs_write_text(tmp, text)
+    keep := fsatomic_mode(path)
+    if keep < 0
+        os_fs_write_text(tmp, text)
+    else
+        fsatomic_write_mode(tmp, text, keep)
     if os_ok()
         os_fs_rename(tmp, path)
         if os_ok()
@@ -31,3 +36,38 @@ fn fsatomic_write(path str, text str, at str)
     os_fs_remove(tmp)
     os_fail_kind(k)
     os_error(path, k, at)
+
+## The permission bits of the file at `path`, or -1 when there is none to keep
+## (no such file, or Windows, where a new file takes its folder's access list).
+fn fsatomic_mode(path str) int
+    if target() == 3
+        return -1
+    p := os_cstr(OS_PATH_A, path)
+    if p == 0
+        return -1
+    buf := os_scratch(OS_TMP)
+    if os_stat(p, buf) < 0
+        return -1
+    off := os_pick(24, 16, 8)
+    (load8(buf + off) + load8(buf + off + 1) * 256).bit_and(511)
+
+## `os_fs_write_text` for a new file that has the permission bits `perm` from
+## the start, whatever the umask.
+fn fsatomic_write_mode(path str, text str, perm int)
+    p := os_cstr(OS_PATH_A, path)
+    if p == 0
+        os_fail_kind(K_NOT_FOUND)
+        return
+    fd := os_open(p, os_open_flags(1), perm)
+    if fd < 0
+        os_fail_errno(fd)
+        return
+    mut r := syscall(os_pick(91, 52, 124), fd, perm, 0, 0, 0, 0)
+    if r >= 0
+        t := str_addr(text)
+        r = os_write_all(fd, t + 16, load64(t))
+    os_close(fd)
+    if r < 0
+        os_fail_errno(r)
+        return
+    os_succeed()

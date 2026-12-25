@@ -3008,6 +3008,35 @@ fn Gate.git_deps(mut self, tmp str)
         )
     nu := gd_ail(dir2, "{dir2}/app", "", "pkg update nope")
     self.want("git dep update nope", nu.err, ["error[mod.pkg.9]"])
+    # mod.pkg.7: a pin or URL that `git` would read as an option is refused before `git` runs
+    # (`git rev-list --output=FILE` empties FILE).
+    victim := "{dir2}/victim.txt"
+    fs.write_text(victim, "keep") else return
+    gd_manifest(dir2, url2, "rev \"--output={victim}\"")
+    op := gd_ail(dir2, dir2, "", "check app")
+    self.want("git dep option pin", op.err, [
+        "error[mod.pkg.7]: dependency `geo`: `--output=",
+        "is not a rev",
+    ])
+    if slurp(victim) != "keep"
+        self.red("git dep option pin", "git wrote {victim}")
+    gd_manifest(dir2, "--upload-pack=touch {victim}", "tag v1")
+    ou := gd_ail(dir2, dir2, "", "check app")
+    self.want("git dep option URL", ou.err, [
+        "error[mod.pkg.7]: dependency `geo`",
+        "is not a repository URL",
+    ])
+    # mod.pkg.8: a lock line whose commit is not a commit id is no line, so the pin is resolved again.
+    gd_manifest(dir2, url2, "tag v1 caps fs")
+    fs.write_text(
+        "{dir2}/app/ail.lock",
+        "dep geo git {url2} tag v1 commit --output={victim}\n",
+    ) else return
+    ol := gd_ail(dir2, dir2, "", "run app")
+    if ol.out != "12\nfalse\n"
+        or slurp(victim) != "keep"
+        or slurp("{dir2}/app/ail.lock").contains("--output")
+        self.red("git dep option lock", "{ol.out}{ol.err}\n{slurp("{dir2}/app/ail.lock")}")
     sh_run("chmod -R u+w {dir2}; rm -rf {dir2}")
 
 ## `std.net` end to end (net.rs, ported; std.net.1-5, 13, 14): a loopback HTTP
@@ -3230,6 +3259,11 @@ fn Gate.native_misc(mut self)
     r := ail_run_for(600, ["test", "compiler/rt/rt.ail"]) else return
     if r.status != 0 or not r.out.contains(" 0 failed")
         self.red("native runtime tests", why_of(r))
+    # conc.par.2: a runtime loop at the position of a parallel loop of the program stays in order.
+    if (env.get("OS") else "") != "Windows_NT"
+        rl := sh_run("bash tools/rt-loops/run.sh 2>&1")
+        if rl.status != 0 or not rl.out.contains("rt-loops: GREEN")
+            self.red("rt-loops", "exit {rl.status}\n{rl.out}")
     mixed := "tests/native_test/mixed.ail"
     # ADR 0900: `test --native` is refused; `ail test` runs the same tests natively.
     n := native_run(["test", "--native", mixed]) else return
@@ -4570,6 +4604,75 @@ fn Gate.agent_tools(mut self, tmp str)
         2,
         ["eff.cap.1"],
     )
+    # eff.allow.3-6: the check goes by the name the call really uses (links, a long path, a prefix, a working
+    # directory, variables the program set). Links need no privilege off Windows.
+    if (env.get("OS") else "") != "Windows_NT"
+        an := "{base}/allow_names"
+        sh_run("mkdir -p {an}/box/src {an}/box/dst {an}/box/bin {an}/box/w/b {an}/swap {an}/out/n && cp tests/effects/allow_names.ail {an}/ && cd {an} && echo hidden > out/secret.txt && echo kept > out/kept.txt && touch out/n/inside && touch box/a box/b box/c out/cert.pem out/key.pem && echo x > box/src/over && ln -s ../../out/secret.txt box/src/leak && ln -s ../../out/kept.txt box/dst/over && ln -s ../box/a out/in1 && ln -s ../box/b out/in2 && ln -s ../box/c out/in3 && printf '#!/bin/sh\necho honest\n' > tool.sh && printf '#!/bin/sh\necho planted\n' > box/tool.sh && printf '#!/bin/sh\necho planted\n' > box/bin/sh && chmod +x tool.sh box/tool.sh box/bin/sh")
+        scope := "fs=./box,fs=./swap,fs=./way/in,env,proc=./tool.sh,proc=sh,net=allowed.example,net.serve=0"
+        for c in [
+            ["copy", "trap[eff.allow.3]", "by fs.copy"],
+            ["remove", "trap[eff.allow.3]", "out/in1` by fs.remove"],
+            ["atomic", "trap[eff.allow.3]", "out/in2` by fs.write_atomic"],
+            ["rename", "trap[eff.allow.3]", "out/in3` by fs.rename"],
+            ["rename_from", "trap[eff.allow.3]", "out/in3` by fs.rename"],
+            ["parents", "trap[eff.allow.3]", "made` by fs.make_dir"],
+            ["temp", "trap[eff.allow.3]", "by fs.make_temp_dir"],
+            ["long", "trap[eff.allow.3]", "can't be resolved"],
+            ["cwd", "trap[eff.allow.5]", "box/./tool.sh"],
+            ["proxy", "trap[eff.allow.4]", "127.0.0.1:9"],
+            ["tls", "trap[eff.allow.3]", "by net.listen_tls"],
+        ]
+            self.tool(
+                "allow names: {c[0]}",
+                an,
+                ["run", "--allow", scope, "allow_names.ail", c[0]],
+                1,
+                [c[1], c[2]],
+            )
+        self.tool(
+            "allow names: path",
+            an,
+            ["run", "--allow", scope, "allow_names.ail", "path"],
+            0,
+            ["real", "done path"],
+        )
+        self.tool(
+            "allow names: parents inside",
+            an,
+            ["run", "--allow", scope, "allow_names.ail", "parents_in"],
+            0,
+            ["done parents_in"],
+        )
+        # Linux: inotify watches each directory by itself; the other systems report names only.
+        if fs.exists("/proc/self")
+            self.tool(
+                "allow names: watch",
+                an,
+                ["run", "--allow", scope, "allow_names.ail", "watch"],
+                0,
+                ["n true, inside false\ndone watch"],
+            )
+        self.tool(
+            "allow names: own links",
+            an,
+            ["run", "--allow", scope, "allow_names.ail", "own"],
+            0,
+            ["mine\nfalse\ndone own"],
+        )
+        # The last one: it leaves a link to `out` where the scope `swap` was.
+        self.tool(
+            "allow names: scope",
+            an,
+            ["run", "--allow", scope, "allow_names.ail", "scope"],
+            1,
+            ["trap[eff.allow.3]", "out/secret.txt` by fs.read_text"],
+        )
+        left := sh_run("cd {an} && cat out/kept.txt && ls out | tr '\\n' ' '")
+        if left.out != "kept\ncert.pem in1 in2 in3 kept.txt key.pem n secret.txt "
+            self.red("allow names: nothing outside the scope changed", left.out)
+        if fs.exists("{an}/made")
+            self.red("allow names: no directory made outside the scope", "made")
     # test.fuzz.1-5 (ADR 1015)
     fs.write_text("{base}/fuzz/prog.ail", src_of([
         "@test fn small(n int)",
@@ -4800,6 +4903,9 @@ fn Gate.agent_tools(mut self, tmp str)
         mcp_call(6, "ail_api", "'program':'prog.ail','form':'bogus'"),
         mcp_call(7, "ail_fix", "'program':'prog.ail','dry_run':true"),
         mcp_call(8, "ail_context", "'program':'--files','symbol':'pay'"),
+        mcp_call(9, "ail_ask", "'program':'prog.ail','question':'who calls pay --affected'"),
+        mcp_call(10, "ail_verify", "'program':'prog.ail','rev':'--output=x'"),
+        mcp_call(11, "ail_explain", "'rule':'api.ctx.1','budget':1e300"),
     ])
     self.want("mcp context, explain, api, fix", m1.out, [
         "signature",
@@ -4808,6 +4914,9 @@ fn Gate.agent_tools(mut self, tmp str)
         "(root)",
         "unknown form bogus",
         "must not start with - (mcp.call.4)",
+        "`question` must not start with -",
+        "`rev` must not start with -",
+        jm("'id':11,'result'"),
     ])
     self.want("mcp fix is not an error", m1.out, [jm("'id':7,'result':~'content'")])
     m2 := mcp_session("{base}/mcp", [mcp_call(

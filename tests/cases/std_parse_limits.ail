@@ -1,0 +1,77 @@
+# Numbers past what an `int` holds in parsed text and bytes: a value or an error, never a trap.
+use std.feed
+use std.plist
+use std.semver
+use std.term
+use std.time.date
+use std.yaml
+
+fn rss(text str) str
+    d := feed.parse_date(text) else return "refused"
+    d.iso()
+
+fn yml(text str) str
+    v := yaml.parse(text) else return "refused"
+    "{v}"
+
+fn range(text str) str
+    _ := semver.parse_range(text) else return "refused"
+    "ok"
+
+## A binary plist of one object, with the trailer's three 8-byte numbers.
+fn bin(obj bytes, count bytes, top bytes, table bytes) str
+    v := plist.parse_binary(b"bplist00" + obj + b"\x08" + b"\x00\x00\x00\x00\x00\x00\x01\x01" + count + top + table) else return "refused"
+    "{v}"
+
+fn main()
+    for y in ["2026", "4294967296", "9223372036854775807", "-9223372036854775808", "-5"]
+        print(rss("Tue, 20 Oct {y} 17:01:52 +0000"))
+    for t in [
+        "-9223372036854775808:01:52",
+        "17:-9223372036854775808:52",
+        "17:01:-9223372036854775808",
+        "17:-1:00",
+    ]
+        print(rss("Tue, 20 Oct 2026 {t} GMT"))
+
+    for n in [
+        "0x1f",
+        "0o17",
+        "0xffffffffffffffffffff",
+        "0x8000000000000400000000000001",
+        "0x80000000000004",
+        "0o7777777777777777777777777",
+        "0xfffffffffffffffffffg",
+    ]
+        print(yml("a: {n}"))
+
+    one := b"\x00\x00\x00\x00\x00\x00\x00\x01"
+    zero := b"\x00\x00\x00\x00\x00\x00\x00\x00"
+    max := b"\x7f\xff\xff\xff\xff\xff\xff\xff"
+    neg := b"\xff\xff\xff\xff\xff\xff\xff\xff"
+    at := b"\x00\x00\x00\x00\x00\x00\x00\x0a"
+    print(bin(b"\x10\x07", one, zero, at))
+    for big in [max, neg]
+        print(bin(b"\x10\x07", big, zero, at))
+        print(bin(b"\x10\x07", one, big, at))
+        print(bin(b"\x10\x07", one, zero, big))
+        for kind in [b"\x4f", b"\x5f", b"\x6f", b"\xaf", b"\xdf"]
+            print(bin(kind + b"\x13" + big, one, zero, b"\x00\x00\x00\x00\x00\x00\x00\x12"))
+
+    for r in [
+        "^9223372036854775807.2.3",
+        "~1.9223372036854775807",
+        "9223372036854775807.x",
+        "<=0.0.9223372036854775807",
+        "^9223372036854775806",
+    ]
+        print(range(r))
+
+    for e in term.parse(b"\x1b[<0;-9223372036854775808;5M\x1b[<0;12;-9223372036854775808M")
+        match e
+            term.Event.Mouse(_, _, _, _) => print("mouse")
+            _ => print("other")
+
+    print(date.duration_text(-9223372036854775807 - 1))
+    print(date.duration_text(9223372036854775807))
+    print(date.duration_text(-90061001))

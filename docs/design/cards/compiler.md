@@ -42,13 +42,13 @@ tests: 15 (`ail test` lists them)
 
 ## load (199 items)
 
-## mir (1756 items)
+## mir (1761 items)
 
 ## msl (55 items)
 
 ## obj (69 items)
 
-## pkg (76 items)
+## pkg (79 items)
 
 ## ptx (81 items)
 

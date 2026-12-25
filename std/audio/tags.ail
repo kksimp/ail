@@ -153,7 +153,8 @@ fn utf16(b bytes, a int, e int, big bool) str
         put_utf8(mut out, u)
     bytes.from_list(out).text()
 
-## The end of the string that starts at `a` in encoding `enc`: the terminator, or `e`.
+## The end of the string that starts at `a` in encoding `enc`: the terminator, or `e`. A start past `e`
+## (a description with no terminator) gives an empty string there.
 fn text_end(b bytes, a int, e int, enc int) int
     if enc == 1 or enc == 2
         mut i := a
@@ -176,7 +177,7 @@ fn decode_text(b bytes, a int, e int, enc int) str
     if enc == 1 or enc == 2
         return utf16(b, a, e, true)
     if enc == 3
-        return b[a..e].text()
+        return if a < e then b[a..e].text() else ""
     latin1(b, a, e)
 
 ## The strings of a text frame body `b[a..e]` (ID3v2.4 separates a list by terminators),
@@ -357,12 +358,14 @@ fn genre_name(g str) str
     n := s.to_int() else return s
     if n >= 0 and n < GENRES.len() then GENRES[n] else s
 
-## The number at the start of `s` (`3/12` gives 3), 0 when there is none.
+## The number at the start of `s` (`3/12` gives 3), 0 when there is none or it passes 2^31 - 1.
 fn leading_int(s str) int
     mut v := 0
     for c in s.trim().chars()
         d := c.to_digit(10) else break
         v = v * 10 + d
+        if v > 2147483647
+            return 0
     v
 
 ## The 80 genres of ID3v1 by number.
@@ -528,7 +531,10 @@ pub fn box_size(b bytes, pos int, end int) int
     elif size == 1
         if pos + 16 > end
             return 0
-        size = be(b, pos + 8, 8)
+        # Past 2^48 no file is that long, and the sum below could overflow.
+        if be(b, pos + 8, 2) != 0
+            return 0
+        size = be(b, pos + 10, 6)
     if size < 8 or pos + size > end
         return 0
     size

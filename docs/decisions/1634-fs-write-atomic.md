@@ -20,7 +20,8 @@ needs that other programs would want go to std.
 1. `fs.write_atomic(path str, text str) ! IoError` writes `text` to `path` + `.tmp-` + 12
    random hex digits in the same directory, then renames it over `path` (std.fs.11 replaces a
    file on every platform). On a failure it removes the new file, leaves `path` as it was, and
-   the `IoError` names `path`.
+   the `IoError` names `path`. An existing file's permission bits carry over (added later):
+   otherwise replacing a private file, such as a key, would make it readable by everyone.
 2. It takes `str` only. `bytes` share the string layout in the runtime, but a second name
    (`write_atomic_bytes`) waits for a program that needs it.
 3. It does not create missing directories, as `write_text` does not, and does not flush to the

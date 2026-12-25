@@ -236,7 +236,7 @@ When the server answers the scrambled password with "perform full authentication
 
 #### More on std.mysql.2
 
-`frame(seq int, body bytes) bytes` is the 3-byte little-endian length of the body, the sequence number (one byte), then the body; a `Conn` splits a body of 16777215 bytes or more and joins such packets on reading. `split_packet(buf bytes) Packet?` is the first whole packet of `buf`, or `none` when more bytes are needed; it took `4 + p.body.len()` bytes. Command bodies: `encode_query(sql)` (COM_QUERY), `encode_prepare(sql)` (COM_STMT_PREPARE), `encode_stmt_close(id)`, `encode_ping()` and `encode_quit()`.
+`frame(seq int, body bytes) bytes` is the 3-byte little-endian length of the body, the sequence number (one byte), then the body; a `Conn` splits a body of 16777215 bytes or more and joins such packets on reading. `split_packet(buf bytes) Packet?` is the first whole packet of `buf`, or `none` when more bytes are needed; it took `4 + p.body.len()` bytes. Command bodies: `encode_query(sql)` (COM_QUERY), `encode_prepare(sql)` (COM_STMT_PREPARE), `encode_stmt_close(id)`, `encode_ping()` and `encode_quit()`. A packet from the server that ends before its fields do fails the call with kind `Protocol` and closes the `Conn`; the `decode_*` functions that return no error need a whole packet.
 
 #### More on std.mysql.3
 

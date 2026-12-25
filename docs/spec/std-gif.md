@@ -120,7 +120,7 @@ A canvas side of 0 fails with `BadImage`, and one of more than `image.MAX_PIXELS
 
 #### More on std.gif.3
 
-`Animation` has `width` and `height` (the canvas), `loops` and `frames` (a `List[Frame]`). The canvas starts fully transparent (`0x00000000`). The blocks are read in order up to the trailer: extensions, images, and comment or other extensions are skipped. A file with no image fails with `BadBlock`. The frames of all images, at the canvas size, may hold at most `image.MAX_PIXELS` pixels in all, else `Unsupported`.
+`Animation` has `width` and `height` (the canvas), `loops` and `frames` (a `List[Frame]`). The canvas starts fully transparent (`0x00000000`). The blocks are read in order up to the trailer: extensions, images, and comment or other extensions are skipped. A file with no image fails with `BadBlock`. The frames of all images may hold at most `image.MAX_PIXELS` pixels in all, each counted at the canvas size or its own, whichever is larger, else `Unsupported` (ADR 1706).
 
 #### More on std.gif.6
 
