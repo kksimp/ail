@@ -1292,7 +1292,16 @@ fn list_reserve(xs List[int], lo int, hi int, per int, size int)
     most := list_most(size)
     if want > most
         want = most
-    need := load64(p) + want * per
+    # `per` is a small constant, or the length of an inner loop (bce.ail `reserve_around`): any number.
+    if per < 1
+        return
+    mut each := per
+    if each > most
+        each = most
+    mut more := want * each
+    if more > most * 8
+        more = most * 8
+    need := load64(p) + more
     if need <= load64(p + 8)
         return
     mut cap := need
