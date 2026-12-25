@@ -416,7 +416,9 @@ fn park_poll_with(pf int, n int, ms int, flags int) int
     naps := target() == 3 and not park_win_poll_ok(pf, n)
     if naps and not park_win_sockets(pf, n)
         return PARK_NO
-    w := park_here()
+    # A wait with a program mutex held gives the worker back when tasks are parked on it
+    # (conc.task.12, `park_here_as`): keeping it would strand them for as long as the peer likes.
+    w := park_here_as(true)
     if w == 0 or (naps and park_alone(w)) or not park_set(w)
         return PARK_NO
     # One clock read serves the deadline, the spin window and the first look at the time.
@@ -550,7 +552,7 @@ fn park_poll_one(fd int, events int, ms int) int
 
 ## `park_poll_one` with `park_poll_with`'s flags.
 fn park_wait_one(fd int, events int, ms int, flags int) int
-    if ms == 0 or park_here() == 0
+    if ms == 0 or park_here_as(true) == 0
         return PARK_NO
     pf := alloc_raw(8, KIND_BYTES)
     store64(pf, fd.bit_and(4294967295).bit_or(events.shl(32)))
