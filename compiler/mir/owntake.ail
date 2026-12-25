@@ -13,6 +13,9 @@
 ##      so a read of `p` after `out` was changed would see the change. "Came out of" follows every instruction
 ##      but those whose result can't hold a pointer into `p` (a `float`, a `bool`, a `str`, a length, a call's
 ##      own result).
+##   4. when `p` is declared `mut`, or its declaration isn't known, no function that is given `p`, or a value read
+##      through it, writes it (`old := self`, then `self.step()`): the copy would change with it. A write in the
+##      function's own code is out by rule 2. Nothing changes a parameter without `mut`.
 ## An argument qualifies when it is used once (by the call) and is either the result of a user function, or one
 ## slot of such a result (a tuple that is only taken apart, each slot once, read in the block that made it or in
 ## one that runs at most once). It is made earlier in the call's block, or the call's block runs at most once.
@@ -135,8 +138,100 @@ fn tk_copy_site(f Func, p int) TkSite
         return TkSite(blk: -1, at: -1)
     found
 
-## Why parameter `k` of `f` can't be taken (rules 1 to 3 above); "" when it can.
-fn tk_why(f Func, k int) str
+## What one function does to what its parameter reaches: whether its own code writes it, and the calls that are given
+## it, as `NAME|K` for parameter `K` of `NAME`. The functions of the runtime are looked at in the same way: `xs.push(v)`
+## stores through its list, `xs.sum()` does not.
+struct TkParam
+    writes bool
+    to List[str]
+
+## The functions of the module by name, and what is known of their parameters so far.
+struct TkWrites
+    at Map[str, int]
+    known Map[str, TkParam]
+
+fn tk_param(f Func, k int) TkParam
+    from := tk_reach(f, f.params[k], false)
+    held := if f.name.starts_with("rt.") then from else tk_pointers(f, f.params[k], from)
+    mut out := TkParam(writes: false, to: [])
+    for blk in f.blocks
+        for i in blk.insts
+            if not tk_uses(i, held)
+                continue
+            if i.op != "call"
+                out.writes = out.writes or tk_may_write(f, i, held)
+            elif not i.name.starts_with("copy.")
+                and i.name != "rt.list_copy"
+                and i.name != "rt.list_copy_deep"
+                for a in 0..i.argc()
+                    if held[i.arg(a)]
+                        out.to.push("{i.name}|{a}")
+    out
+
+## The values of `from` that are a pointer into the parameter `root`: a whole number that the program reads out of an
+## object (`xs[i]`, `p.count`) is none. In the runtime's own functions it may be one.
+fn tk_pointers(f Func, root int, from List[bool]) List[bool]
+    mut held := [false for _ in f.vals]
+    held[root] = true
+    mut grew := true
+    while grew
+        grew = false
+        for blk in f.blocks
+            for i in blk.insts
+                if i.dst < 0 or held[i.dst] or not from[i.dst] or not tk_uses(i, held)
+                    continue
+                if f.vals[i.dst] == Ty.Int and (i.op == "load" or i.op == "get" or i.op == "ldx")
+                    continue
+                held[i.dst] = true
+                grew = true
+            for e in 0..blk.term.targets.len()
+                ps := f.blocks[blk.term.targets[e]].params
+                for j in 0..blk.term.args[e].len()
+                    if held[blk.term.args[e][j]] and j < ps.len() and not held[ps[j]]
+                        held[ps[j]] = true
+                        grew = true
+    held
+
+## Whether `i`, no call, may write what `held` reaches, or put a pointer to it where it may be written from later (the
+## box of a `mut` parameter).
+fn tk_may_write(f Func, i Inst, held List[bool]) bool
+    match i.op
+        "shl" | "shr" | "div" | "rem" | "neg" => false
+        "prim" => not pure_prim(i.name) and not i.name.starts_with("load")
+        _ => not tk_reads_only(i.op) and not i.is_pure()
+
+## `Func.reads` of the function being lowered.
+fn Lower.params_read(self) List[bool]
+    f := self.decl_here() else return []
+    mut out := List[bool]()
+    if r := f.receiver
+        out.push(not r.mutable)
+    out.extend([not p.mutable and not p.moved for p in f.params])
+    if out.len() == blocks[0].params.len() then out else []
+
+## Whether the function `name`, or one it hands the value on to, may write what its parameter `k` reaches. A call
+## through a function value, and a function whose body isn't here, count as writes.
+fn tk_writes(m Module, mut w TkWrites, name str, k int) bool
+    mut seen := Set[str]()
+    mut work := ["{name}|{k}"]
+    while node := work.pop()
+        if seen.contains(node)
+            continue
+        seen.add(node)
+        if not w.known.contains(node)
+            cut := node.split("|")
+            q := w.at.get(cut[0]) else return true
+            n := cut[1].to_int() else return true
+            if n >= m.funcs[q].params.len()
+                return true
+            w.known[node] = tk_param(m.funcs[q], n)
+        if w.known[node].writes
+            return true
+        work.extend(w.known[node].to)
+    false
+
+## Why parameter `k` of `f` can't be taken (rules 1 to 4 above); "" when it can.
+fn tk_why(m Module, mut w TkWrites, f Func, k int) str
     p := f.params[k]
     if not tk_struct(f.vals[p])
         return "not a struct"
@@ -155,9 +250,13 @@ fn tk_why(f Func, k int) str
             if not tk_uses(i, from)
                 continue
             if i.op == "call"
-                if tk_reader(i.name)
-                    continue
-                return "kept by a call"
+                if not tk_reader(i.name)
+                    return "kept by a call"
+                if tk_user(i.name) and not (f.reads.get(k) else false)
+                    for a in 0..i.argc()
+                        if from[i.arg(a)] and tk_writes(m, mut w, i.name, a)
+                            return "changed by a call"
+                continue
             if not tk_reads_only(i.op) and not i.is_pure()
                 return "kept"
         if blk.term.value >= 0 and from[blk.term.value]
@@ -268,12 +367,15 @@ pub fn own_takes(mut m Module)
         return
     report := (env.get("AIL_OWNTAKE_REPORT") else "") != ""
     mut takes := Map[str, List[int]]()
+    mut w := TkWrites(at: {}, known: {})
+    for q in 0..m.funcs.len()
+        w.at[m.funcs[q].name] = q
     for f in m.funcs
         if not tk_user(f.name)
             continue
         mut ks := List[int]()
         for k in 0..f.params.len()
-            why := tk_why(f, k)
+            why := tk_why(m, mut w, f, k)
             if why == ""
                 ks.push(k)
             elif report and why != "not a struct"

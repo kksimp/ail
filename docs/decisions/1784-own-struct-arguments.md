@@ -43,6 +43,10 @@ A MIR pass `compiler/mir/owntake.ail`, run in `inline_module` after `own_args`:
   `p`. The function gets a second body, `NAME$take<k>`, where the copy is the parameter itself.
 - Reads through `p` after the copy stay allowed as long as they come before the first change of the copy
   (`mut out := mix`, then `parts_of(mix)`, then the changes): until then the two hold the same values.
+- A parameter declared `mut` may be changed by what the function calls: `old := self`, then `self.step()`. It is not taken
+  when a function that is given it, or a value read through it, may write it, followed through every call to the
+  instructions that store; a call the pass can't follow counts as a write. The same holds when the declaration isn't known.
+  Nothing changes a parameter without `mut`.
 - A copy of a list alone (`reversed`, `sorted`, a slice: `rt.list_copy`) still reaches what the parameter's
   elements point to, so its result counts as read through `p` unless the elements are plain values. A deep copy
   and a user function's result are the function's own.
