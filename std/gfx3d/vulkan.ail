@@ -679,6 +679,7 @@ pub struct Vulkan
     many_for List[gfx3d.PointLight] = []
     many_in int = 0
     many_cells bool = false
+    many_most int = 0
     ## `Scene.item_uses` of the frame being drawn.
     uses_now int = 0
     ## Each shader's code, for the pipelines of `lit_sets`.
@@ -3277,17 +3278,27 @@ fn Vulkan.set_lamps(
     # A scene without them has its lamps listed in the first cell and a cell
     # size without end (`per` 0), for the shader with every effect.
     cells := scene.many()
+    most := scene.lamp_limit()
     if self.many_in != made.lamps.buffer
         or self.many_cells != cells
+        or self.many_most != most
         or self.many_for != self.lamps_now
         if cells
-            many := gfx3d.many_block(self.lamps_now)
+            many := gfx3d.many_block(self.lamps_now, most: scene.lamp_limit())
             end := gfx3d.MANY_LAMPS_AT * 4 - 4
             listed := (many[end] + many[end + 1]).to_int()
-            for k in 0..(gfx3d.MANY_LAMPS_AT + many[3].to_int() * 3) * 4
-                f32_at(at, LAMP_BYTES + k * 4, many[k])
-            for k in gfx3d.MANY_LISTS_AT * 4..gfx3d.MANY_LISTS_AT * 4 + listed
-                f32_at(at, LAMP_BYTES + k * 4, many[k])
+            # In two pieces, each one copy: the cells and the lamps, then
+            # the lists as far as they go. A lamp that moves makes this
+            # every frame.
+            mut head := List[u8]()
+            head.push_f32s_le([
+                many[k].to_f32()
+                for k in 0..(gfx3d.MANY_LAMPS_AT + many[3].to_int() * 3) * 4
+            ])
+            copy_bytes(at + LAMP_BYTES, head)
+            mut lists := List[u8]()
+            lists.push_f32s_le([many[gfx3d.MANY_LISTS_AT * 4 + k].to_f32() for k in 0..listed])
+            copy_bytes(at + LAMP_BYTES + gfx3d.MANY_LISTS_AT * 16, lists)
         else
             for k, v in [0.0, 0.0, 0.0, count.to_float(), 0.0, count.to_float()].enumerate()
                 f32_at(at, LAMP_BYTES + k * 4, v)
@@ -3298,6 +3309,7 @@ fn Vulkan.set_lamps(
         self.many_in = made.lamps.buffer
         self.many_for = self.lamps_now
         self.many_cells = cells
+        self.many_most = most
     # Where the rain's square of the map lies (std.gfx3d.85); zeros without.
     for k, value in gfx3d.rain_slot(scene.rain_square()).enumerate()
         f32_at(at, 1776 + k * 4, value)

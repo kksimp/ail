@@ -191,9 +191,10 @@ pub struct Light
     ## nearest the camera. It needs `shadows`, takes a quarter of the shadow
     ## map, and leaves the sun three `shadow_steps` (std.gfx3d.58).
     pub lamp_shadows int = 0
-    ## Many lamps (std.gfx3d.87): with more than `MANY_FROM` lamps, up to
-    ## `MAX_MANY_LAMPS` of `points` count, and a place looks only at the lamps
-    ## whose reach touches its cell.
+    ## Many lamps (std.gfx3d.87): up to `MAX_MANY_LAMPS` of `points` count
+    ## in place of `MAX_POINT_LIGHTS`. With `MANY_FROM` lamps or more a place
+    ## looks only at the lamps whose reach touches its cell, with this or
+    ## without.
     pub many_lamps bool = false
     ## `0xRRGGBB`: what the directional light and the ambient light are
     ## multiplied by, as a warm sun and a blue sky (std.gfx3d.32).
@@ -1469,9 +1470,10 @@ pub fn Scene.lit_extras(self, uses int? = none) int
 ## The most lamps of a scene with `Light.many_lamps`; more are left out.
 pub MAX_MANY_LAMPS := 256
 
-## With `Light.many_lamps`, a scene with more lamps than this is lit by
-## cells; one with fewer looks at each lamp, as without it.
-pub MANY_FROM := 8
+## A scene with this many lamps or more is lit by cells; one with fewer
+## looks at each lamp. Both give the same picture, and from 4 lamps on the
+## cells are the faster way, also when a lamp moves every frame (ADR 1788).
+pub MANY_FROM := 4
 
 ## The cells are `MANY_GRID` by `MANY_GRID`, over x and z.
 pub MANY_GRID := 64
@@ -1488,12 +1490,12 @@ pub MANY_FOURS := 8961
 
 ## Whether the scene's lamps are found by cells (std.gfx3d.87).
 pub fn Scene.many(self) bool
-    self.light.many_lamps and self.light.points.len() > MANY_FROM
+    self.light.points.len() >= MANY_FROM
 
 ## How many of the scene's lamps count: `MAX_MANY_LAMPS` at most with
-## `Scene.many()`, `MAX_POINT_LIGHTS` at most without.
+## `Light.many_lamps`, `MAX_POINT_LIGHTS` at most without.
 pub fn Scene.lamp_limit(self) int
-    if self.many() then MAX_MANY_LAMPS else MAX_POINT_LIGHTS
+    if self.light.many_lamps then MAX_MANY_LAMPS else MAX_POINT_LIGHTS
 
 ## A lamp's three fours of floats in `many_block`.
 pub fn PointLight.fours(self) List[float]
@@ -1511,7 +1513,8 @@ pub fn PointLight.fours(self) List[float]
     out
 
 ## What the renderers have of many lamps (std.gfx3d.87), `MANY_FOURS` fours
-## of floats, for the first `MAX_MANY_LAMPS` of `lamps` (`lamps_in_order`):
+## of floats, for the first `most` of `lamps` (`lamps_in_order`,
+## `Scene.lamp_limit`), `MAX_MANY_LAMPS` at most:
 ##
 ## - four 0: `x0, z0, per, count`. The cells are squares over x and z,
 ##   `1 / per` a side, `MANY_GRID` each way from `(x0, z0)`; together they hold
@@ -1525,8 +1528,8 @@ pub fn PointLight.fours(self) List[float]
 ##
 ## When the lists would hold more than `MANY_LISTED` numbers the cells are
 ## made twice as wide until they do not.
-pub fn many_block(lamps List[PointLight]) List[float]
-    count := lamps.len().min(MAX_MANY_LAMPS)
+pub fn many_block(lamps List[PointLight], most int = 256) List[float]
+    count := lamps.len().min(most).min(MAX_MANY_LAMPS)
     mut out := [0.0 for _ in 0..MANY_FOURS * 4]
     mut x0 := 1.0e30
     mut z0 := 1.0e30
@@ -1546,16 +1549,21 @@ pub fn many_block(lamps List[PointLight]) List[float]
     mut side := ((x1 - x0).max(z1 - z0) / MANY_GRID.to_float()).max(0.001)
     cells := MANY_GRID * MANY_GRID
     mut counts := [0 for _ in 0..cells]
+    # The cells each lamp touches, kept for the lists below.
+    mut touched := List[List[int]]()
     while true
         mut total := 0
         for i in 0..count
-            for c in many_touched(lamps[i], x0, z0, side)
+            mine := many_touched(lamps[i], x0, z0, side)
+            for c in mine
                 counts[c] += 1
-                total += 1
+            total += mine.len()
+            touched.push(mine)
         if total <= MANY_LISTED
             break
         side = side * 2.0
         counts = [0 for _ in 0..cells]
+        touched.clear()
     out[0] = x0
     out[1] = z0
     out[2] = 1.0 / side
@@ -1570,7 +1578,7 @@ pub fn many_block(lamps List[PointLight]) List[float]
         sum += counts[c]
     # Lamp by lamp, so each cell's numbers rise.
     for i in 0..count
-        for c in many_touched(lamps[i], x0, z0, side)
+        for c in touched[i]
             out[MANY_LISTS_AT * 4 + next[c]] = i.to_float()
             next[c] += 1
     out

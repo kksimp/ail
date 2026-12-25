@@ -4074,19 +4074,23 @@ fn Metal.start_main(self, enc int, scene gfx3d.Scene)
 
 ## Hands the GPU `gfx3d.many_block` of the frame's lamps, when they are not
 ## the lamps it has (std.gfx3d.87).
-fn Metal.hold_many(mut self)
-    if self.many != 0 and self.many_for == self.lamps_now
+fn Metal.hold_many(mut self, most int)
+    # The lamps that count: a scene's first `most` (`Scene.lamp_limit`).
+    mut counted := self.lamps_now
+    if counted.len() > most
+        counted = counted.slice(0, most)
+    if self.many != 0 and self.many_for == counted
         return
     if self.many == 0
         # MTLResourceStorageModeShared is 0.
         self.many = msg2(self.device, "newBufferWithLength:options:", gfx3d.MANY_FOURS * 16, 0)
         if self.many == 0
             return
+    # One push of the whole block: a lamp that moves makes it every frame.
     mut packed := List[u8]()
-    for v in gfx3d.many_block(self.lamps_now)
-        packed.push_f32_le(v)
+    packed.push_f32s_le([v.to_f32() for v in gfx3d.many_block(counted)])
     copy_bytes(msg0(self.many, "contents"), packed)
-    self.many_for = self.lamps_now
+    self.many_for = counted
 
 ## The frame's main pass again after ambient occlusion and the shafts of
 ## light, which read the frame's block at `frame`: the color and depth
@@ -4436,7 +4440,7 @@ fn Metal.run(
         # A lamp that still casts keeps its squares of the map.
         self.lamps_now = self.lamp_keep.settled(self.lamps_now, scene.lamp_shadows())
     if scene.many()
-        self.hold_many()
+        self.hold_many(scene.lamp_limit())
     # A lamp's squares of the shadow map are kept while nothing changes
     # within its reach (std.gfx3d.58).
     mut lamps_held := List[bool]()

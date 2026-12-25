@@ -1482,21 +1482,34 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 more += 1
     print("many lamps: {lots_apart} of 65536 pixels differ from the processor's {lots_apart < 2500}")
     print("many lamps change the picture: {more > 1000}")
-    # The same 24 lamps by cells and one by one.
-    game.light.points = game.light.points.slice(0, 24)
-    mut celled := gpu.render(game, 256, 256)?
-    for _ in 0..12
-        celled = gpu.render(game, 256, 256)?
+    # 3 lamps one by one and by cells: a fourth that gives no light makes
+    # the scene one with cells and leaves the picture as it was.
     game.light.many_lamps = false
+    game.light.points = game.light.points.slice(0, 3)
+    for i in 0..3
+        game.light.points[i].reach = 6.0
     mut each := gpu.render(game, 256, 256)?
     for _ in 0..12
         each = gpu.render(game, 256, 256)?
+    print("many lamps: 3 are looked at one by one {not game.many()}")
+    game.light.points.push(gfx3d.PointLight(
+        at: gfx3d.v3(1.0, 2.0, 1.0),
+        strength: 0.0,
+        reach: 30.0,
+    ))
+    mut celled := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        celled = gpu.render(game, 256, 256)?
     mut cells_apart := 0
+    mut by_lamps := 0
     for y in 0..256
         for x in 0..256
             if celled.pixel(x, y) != each.pixel(x, y)
                 cells_apart += 1
-    print("many lamps: 24 by cells and one by one, {cells_apart} of 65536 pixels differ {cells_apart == 0}")
+            if each.pixel(x, y) != round.pixel(x, y)
+                by_lamps += 1
+    print("many lamps: 3 one by one and by cells, {cells_apart} of 65536 pixels differ {game.many() and cells_apart == 0}")
+    print("many lamps: the 3 light the picture {by_lamps > 1000}")
     game.light.points = held
 
 ## A pillar, a box and a pane of glass around two lamps with halos

@@ -2187,27 +2187,27 @@ fn main()
     print(gfx3d.PointLight(at: gfx3d.v3(0.0, 3.0, 0.0)).cone())
 ```
 
-**std.gfx3d.87** — `Light.many_lamps`, false by default, lets more lamps
-count: in a scene with it and more than `MANY_FROM` (8) lamps,
-`Scene.many()`, the first `MAX_MANY_LAMPS` (256) of the lamps in the
-renderer's order (std.gfx3d.58) light surfaces, `Scene.lamp_limit()`, and a
-surface looks only at the lamps of the cell its place is in. The cells are
-`MANY_GRID` (64) by 64 squares over x and z that together hold every place a
-lamp reaches; a cell lists, in rising order, the lamps whose reach, taken
-0.1 percent and a hundredth of a cell longer, touches it.
-`many_block(lamps)` is what the renderers have, `MANY_FOURS` fours of
-floats: `x0, z0, 1 / side, count`; from four `MANY_CELLS_AT` a four a cell,
-row by row along x, with where its list starts and how many numbers it has;
-from `MANY_LAMPS_AT` three fours a lamp, its place and reach, its color
-times its strength and its halo, and its cone (std.gfx3d.86); from
-`MANY_LISTS_AT` the lists, a float a number. `many_cell(block, x, z)` is a
-place's part of the lists, nothing outside the cells. When the lists would
-hold more than `MANY_LISTED` (16,384) numbers the cells are made twice as
-wide until they do not. The picture is the one that looking at each of
-those lamps gives. Lamps' shadows (std.gfx3d.58) are cast by the first
-lamps as before; halos (std.gfx3d.59) are drawn for the first 32. A scene
-without `many_lamps`, or with 8 lamps or fewer, is drawn by shaders without
-this code (`EXTRA_MANY`), as before to the bit. *(ADR 1785)*
+**std.gfx3d.87** — In a scene with `MANY_FROM` (4) lamps or more,
+`Scene.many()`, a surface looks only at the lamps of the cell its place is
+in. The cells are `MANY_GRID` (64) by 64 squares over x and z that together
+hold every place a lamp reaches; a cell lists, in rising order, the lamps
+whose reach, taken 0.1 percent and a hundredth of a cell longer, touches it.
+The picture is the one that looking at each lamp gives. `Light.many_lamps`,
+false by default, lets more lamps count: `Scene.lamp_limit()` is
+`MAX_MANY_LAMPS` (256) with it and 32 without, the first of the lamps in the
+renderer's order (std.gfx3d.58). `many_block(lamps, most)` is what the
+renderers have of the first `most` lamps, `MANY_FOURS` fours of floats:
+`x0, z0, 1 / side, count`; from four `MANY_CELLS_AT` a four a cell, row by
+row along x, with where its list starts and how many numbers it has; from
+`MANY_LAMPS_AT` three fours a lamp, its place and reach, its color times its
+strength and its halo, and its cone (std.gfx3d.86); from `MANY_LISTS_AT` the
+lists, a float a number. `many_cell(block, x, z)` is a place's part of the
+lists, nothing outside the cells. When the lists would hold more than
+`MANY_LISTED` (16,384) numbers the cells are made twice as wide until they
+do not. Lamps' shadows (std.gfx3d.58) are cast by the first lamps as before;
+halos (std.gfx3d.59) are drawn for the first 32. A scene with fewer than 4
+lamps is drawn by shaders without this code (`EXTRA_MANY`).
+*(ADR 1785, ADR 1788)*
 
 ```ail rules=std.gfx3d.87
 use std.gfx3d

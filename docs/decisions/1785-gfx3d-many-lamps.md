@@ -4,6 +4,7 @@
 - Date: 2026-12-25
 - Decided by: AI (delegated, ADR 0076)
 - Spec: std.gfx3d.87
+- Amended by: [ADR 1788](1788-gfx3d-cells-automatic.md) (cells from 4 lamps on, with the field or without)
 
 ## Context
 
