@@ -14,7 +14,7 @@
 ## every fifth lies exactly where the one before it does, in red (a single
 ## pass shows none of the red), and each see-through item stands 5 mm behind a cut-out's front, from
 ## 16 m to 50 m away. `swap` replaces five meshes before
-## each frame, which a renderer that keeps something for a mesh must follow. `dense` draws each triangle of a mesh twenty times, and `ready` prepares
+## each frame, which a renderer that keeps something for a mesh must follow. `dense` draws each triangle of a mesh twice, the second time in red, and `ready` prepares
 ## the meshes ahead with their triangles last to first (std.gfx3d.75). `save` writes the
 ## last frame to mix-frame.png, and `compare` says how the last frame differs
 ## from that file: run once with each to compare two settings pixel by pixel.
@@ -107,10 +107,17 @@ fn main() ! render.RenderError
     # Every item has its own mesh, as a game's have: one draw each.
     mut shape := gfx3d.box(8.0, 6.0, 0.2)
     if words.contains("dense")
-        # Each triangle twenty times, so every pixel of a mesh is a tie within it.
-        one := shape.indices
-        for _ in 0..19
-            shape.indices.extend(one)
+        # Every triangle twice, the second time in red: each pixel of a mesh is a tie within
+        # it, and a single pass shows none of the red.
+        n := shape.vertex_count()
+        was := shape
+        shape.positions.extend(was.positions)
+        shape.normals.extend(was.normals)
+        shape.uvs.extend(was.uvs)
+        shape.colors = [1.0 for _ in 0..n * 3]
+        for _ in 0..n
+            shape.colors.extend([1.0, 0.1, 0.1])
+        shape.indices.extend([i + n for i in was.indices])
     if words.contains("ready")
         shape = gfx3d.prepared(shape, reversed: true)
     ties := words.contains("ties")
