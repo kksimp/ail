@@ -222,7 +222,7 @@ from the CPU's by `f32` rounding (ADR 0247) and the device's rounding mode and d
 the CPU (overflow, division by zero) is not trapped. A kernel whose function is `let`s, one counted `for` that only adds into a `mut` accumulator (`acc += e`, or `acc = acc.wrapping_add(e)`; other `mut` locals the loop changes only by a fixed step a turn), and then the accumulator, runs as one SIMD group of 32 threads a row: when the row takes at least 16 steps, lane `l` adds the steps `lo + l`, `lo + l + 32`, ... in order, and the 32 lane sums are added as the tree of std.gpu.42; a shorter row is added in order by one lane. An `int` sum is the same either way; a `float` sum has this order. *(ADR 1486)* The loop is offloaded only when its work, `n` times the
 work of one thread (the emitter's count of operations, with each counted loop's trips taken from the arguments where they
 are known and 16 where not), is at least what a dispatch and its wait are worth: 262144 operations (`AIL_GPU_WORK=N` sets
-another amount; `AIL_GPU_MIN=N`, set by hand, decides by `n` alone as before, with the minimum `N`), and `AIL_PAR_LOG` prints the terms; if Metal is missing, the kernel does not compile or the run fails, the
+another amount; `AIL_GPU_MIN=N`, set by hand, decides by `n` alone as before, with the minimum `N`), and `AIL_PAR_LOG` prints the terms and, once a device is open, its kind (`[Metal]`, `[Vulkan]` or `[CUDA]`); if Metal is missing, the kernel does not compile or the run fails, the
 comprehension runs on the CPU as it was written, and no later loop retries a failed
 host. `--deny accel` and `--deterministic` keep every loop on the CPU, whatever `--accel` says.
 Without `--accel` nothing is offloaded. *(ADR 1322, ADR 0247, ADR 0958, ADR 1486, ADR 1493)*
