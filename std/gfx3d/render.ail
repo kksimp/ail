@@ -48,6 +48,12 @@ pub struct Renderer
     ## The camera matrix of the last frame drawn with motion blur
     ## (std.gfx3d.80).
     moved_vp gfx3d.Mat4? = none
+    ## The frame before as it was drawn, its depths and its camera matrix,
+    ## for a scene that mirrors it (std.gfx3d.84).
+    glass List[u8] = []
+    glass_depth List[float] = []
+    glass_w int = 0
+    glass_vp gfx3d.Mat4? = none
     ## What the software renderer's eye has come to (std.gfx3d.77).
     eye float = 1.0
     ## The handles of meshes that still hold the bytes `gfx3d.prepared` wrote
@@ -667,7 +673,12 @@ fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
     streak := scene.motion_block(self.moved_vp, w, h)
     if scene.motion != none
         self.moved_vp = scene.camera.view_proj
-    if scene.smoothing == none and focus == none and streak == none
+    if scene.mirror_frame == none and self.glass.len() > 0
+        # A frame drawn without it is not mirrored later (std.gfx3d.84).
+        self.glass = []
+        self.glass_depth = []
+        self.glass_vp = none
+    if scene.smoothing == none and focus == none and streak == none and scene.mirror_frame == none
         # A frame without smoothing, as `capture` draws, leaves the last one be.
         px = soft.draw(
             self.meshes,
@@ -682,6 +693,9 @@ fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
         if how := scene.smoothing
             if how.cut
                 self.before_count = 0
+        # Only a frame of the same size is mirrored (std.gfx3d.84).
+        same := self.glass.len() == w * h * 4 and self.glass_w == w
+        mirror := scene.mirror_block(if same then self.glass_vp else none, w, h) else []
         now, depth := soft.draw_deep(
             self.meshes,
             scene,
@@ -691,7 +705,15 @@ fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
             shaders: self.shaders,
             count: self.before_count,
             eye: eye,
+            glass: mirror,
+            glass_px: self.glass,
+            glass_depth: self.glass_depth,
         )
+        if scene.mirror_frame != none
+            self.glass = now
+            self.glass_depth = depth
+            self.glass_w = w
+            self.glass_vp = scene.shaken(self.before_count, w, h)
         # What is far blurred (std.gfx3d.79), before the frames are mixed.
         mut lensed := now
         if block := focus

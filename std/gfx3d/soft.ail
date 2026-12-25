@@ -311,10 +311,22 @@ fn lamps(
     through float = 0.0,
     map List[float] = [],
     casting int = 0,
-)(gfx3d.Vec3, gfx3d.Vec3)
+    cones List[float] = [],
+    many List[float] = [],
+)(gfx3d.Vec3, gfx3d.Vec3, gfx3d.Vec3)
     mut lit := gfx3d.v3(0.0, 0.0, 0.0)
     mut mirrored := gfx3d.v3(0.0, 0.0, 0.0)
-    for i in 0..points.len().min(gfx3d.MAX_POINT_LIGHTS)
+    # What a material mirrors in its own color (std.gfx3d.81).
+    mut tinted := gfx3d.v3(0.0, 0.0, 0.0)
+    # With many lamps, only those of the place's cell (std.gfx3d.87).
+    mut first := 0
+    mut last := points.len().min(gfx3d.MAX_POINT_LIGHTS)
+    if many.len() > 0
+        start, listed := gfx3d.many_cell(many, p.x, p.z)
+        first = start
+        last = start + listed
+    for j in first..last
+        i := if many.len() > 0 then many[gfx3d.MANY_LISTS_AT * 4 + j].to_int() else j
         lamp := points[i]
         to := lamp.at.minus(p)
         far := to.length()
@@ -326,6 +338,15 @@ fn lamps(
             continue
         fade := (1.0 - far / lamp.reach) * (1.0 - far / lamp.reach)
         mut k := lamp.strength * fade
+        if i * 4 + 3 < cones.len()
+            # A cone of light (std.gfx3d.86).
+            o := i * 4
+            s := (cones[o + 3] - (l.x * cones[o] + l.y * cones[o + 1] + l.z * cones[o + 2]))
+                .max(0.0)
+                .min(1.0)
+            if s <= 0.0
+                continue
+            k = k * s * s
         if i < casting and map.len() > 0
             # The first lamps cast shadows (std.gfx3d.58).
             shift := gfx3d.lamp_shift(far, gfx3d.lamp_face_side(casting))
@@ -341,9 +362,13 @@ fn lamps(
             lit = lit.plus(color.times((0.0 - facing) * through))
             continue
         lit = lit.plus(color.times(facing))
-        if shine > 0.0
+        if gloss < 0.0
+            own, plain := material_highlight(n, l, sight, -1.0 - gloss)
+            tinted = tinted.plus(color.times(own))
+            mirrored = mirrored.plus(color.times(plain))
+        elif shine > 0.0
             mirrored = mirrored.plus(color.times(shine * highlight(n, l, sight, gloss)))
-    (lit, mirrored)
+    (lit, mirrored, tinted)
 
 ## The share of lamp `slot`'s light that reaches `p` (std.gfx3d.58): of the 9
 ## texels around its place in the lamp's square of the map that faces it, those
@@ -385,6 +410,12 @@ fn highlight(n gfx3d.Vec3, l gfx3d.Vec3, sight gfx3d.Vec3, gloss float) float
         return 0.0
     facing.pow(gloss)
 
+## The two shares of a light from `l` that a material that rough mirrors
+## towards `sight` (std.gfx3d.81, `gfx3d.material_light`).
+fn material_highlight(n gfx3d.Vec3, l gfx3d.Vec3, sight gfx3d.Vec3, rough float)(float, float)
+    h := l.plus(sight).unit()
+    gfx3d.material_light(rough, n.dot(l), n.dot(sight), n.dot(h), l.dot(h))
+
 fn shade(
     light gfx3d.Light,
     item gfx3d.Instance,
@@ -402,6 +433,14 @@ fn shade(
     painted gfx3d.Color?,
     wetness float = 0.0,
     around gfx3d.Texture? = none,
+    puddle float = 0.0,
+    pool float = 1.0,
+    glass List[float] = [],
+    glass_px List[u8] = [],
+    glass_depth List[float] = [],
+    start float = 0.5,
+    cones List[float] = [],
+    many List[float] = [],
 )(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
     # Light on the far side comes through by the item's `through` (std.gfx3d.55).
@@ -431,9 +470,13 @@ fn shade(
         r = r.pow(2.2)
         g = g.pow(2.2)
         b = b.pow(2.2)
+    # A material (std.gfx3d.81): `shine` holds its metal and `gloss` its
+    # roughness as -1 - rough.
+    material := gloss < 0.0
     if grade == none
         and light.points.len() == 0
         and item.shine <= 0.0
+        and not material
         and wetness <= 0.0
         and light.bounce <= 0.0
         return (byte_of(r * lit.x), byte_of(g * lit.y), byte_of(b * lit.z))
@@ -441,11 +484,28 @@ fn shade(
     sight := camera.towards(at)
     # Rain: darker, shinier and glossier where the surface faces up
     # (std.gfx3d.49).
-    left, glint, polish := gfx3d.soaked(wetness, unit.y, shine, gloss)
-    r = r * left
-    g = g * left
-    b = b * left
-    added, mut mirrored := lamps(
+    mut left, mut glint, mut polish := gfx3d.soaked(wetness, unit.y, shine, gloss, pool: pool)
+    # A puddle (std.gfx3d.82): darker again, and standing water's shine and
+    # gloss.
+    left = left * (1.0 - gfx3d.PUDDLE_DARK * puddle)
+    glint = glint + (gfx3d.PUDDLE_SHINE - glint).max(0.0) * puddle
+    polish = polish + (gfx3d.WET_POOL - polish).max(0.0) * puddle
+    mut rough := 0.0
+    if material
+        rough = gfx3d.soaked_rough(wetness, unit.y, -1.0 - gloss)
+        rough = rough - (rough - gfx3d.MATERIAL_SMOOTHEST).max(0.0) * puddle
+        glint = shine
+        polish = -1.0 - rough
+    # What a material mirrors head on: 0.04 of the light, its own color as a
+    # metal.
+    metal := if material then shine.max(0.0).min(1.0) else 0.0
+    head_r := 0.04 + (r - 0.04) * metal
+    head_g := 0.04 + (g - 0.04) * metal
+    head_b := 0.04 + (b - 0.04) * metal
+    r = r * left * (1.0 - metal)
+    g = g * left * (1.0 - metal)
+    b = b * left * (1.0 - metal)
+    added, mut mirrored, mut tinted := lamps(
         light.points,
         glint,
         polish,
@@ -455,30 +515,79 @@ fn shade(
         through: through,
         map: map,
         casting: light.casting(),
+        cones: cones,
+        many: many,
     )
-    if light.mirror > 0.0 and glint > 0.0
-        # The sky's light, mirrored (std.gfx3d.48).
-        share, high := gfx3d.sky_mirror(unit.dot(sight), unit.y, sight.y, polish)
-        k := light.mirror * glint * share
+    if material or (light.mirror > 0.0 and glint > 0.0)
+        # The sky's light, mirrored (std.gfx3d.48). A material mirrors it
+        # whatever `Light.mirror` is, in full when that is 0.
+        as_gloss := if material then gfx3d.material_gloss(rough) else polish
+        share, high := gfx3d.sky_mirror(unit.dot(sight), unit.y, sight.y, as_gloss)
+        mut seen := gfx3d.v3(
+            light.ambient * sky.x - under.x * (1.0 - high),
+            light.ambient * sky.y - under.y * (1.0 - high),
+            light.ambient * sky.z - under.z * (1.0 - high),
+        )
         if cube := around
             # The surroundings stand in for the sky's two colors
             # (std.gfx3d.50), in linear light under a grade.
             back := unit.times(2.0 * unit.dot(sight)).minus(sight)
-            mut seen := surroundings(cube, back, polish)
+            seen = surroundings(cube, back, as_gloss)
             if grade != none
                 seen = gfx3d.v3(seen.x.pow(2.2), seen.y.pow(2.2), seen.z.pow(2.2))
-            mirrored = mirrored.plus(seen.times(k))
-        else
+        if glass.len() > 0 and unit.dot(sight) > 0.0
+            # What the frame before showed where the mirrored line of sight
+            # meets it (std.gfx3d.84), in place of the surroundings.
+            sharp := gfx3d.mirror_sharp(material, polish, rough)
+            if sharp > 0.0
+                back := unit.times(2.0 * unit.dot(sight)).minus(sight)
+                found, much := marched(
+                    glass,
+                    glass_px,
+                    glass_depth,
+                    at,
+                    back,
+                    start,
+                    glass[16] * unit.dot(sight),
+                )
+                if much > 0.0
+                    mut exposure := 1.0
+                    mut tone := 0.0
+                    if how := grade
+                        exposure = how.exposure
+                        tone = match how.tone
+                            gfx3d.Tone.Clamp => 1.0
+                            gfx3d.Tone.Reinhard => 2.0
+                            gfx3d.Tone.Filmic => 3.0
+                    k := much * sharp
+                    seen = gfx3d.v3(
+                        seen.x + (gfx3d.untoned(found.x, exposure, tone) - seen.x) * k,
+                        seen.y + (gfx3d.untoned(found.y, exposure, tone) - seen.y) * k,
+                        seen.z + (gfx3d.untoned(found.z, exposure, tone) - seen.z) * k,
+                    )
+        if material
+            much := if light.mirror > 0.0 then light.mirror else 1.0
+            ka, kb := gfx3d.material_around(rough, unit.dot(sight))
             mirrored = mirrored.plus(gfx3d.v3(
-                k * (light.ambient * sky.x - under.x * (1.0 - high)),
-                k * (light.ambient * sky.y - under.y * (1.0 - high)),
-                k * (light.ambient * sky.z - under.z * (1.0 - high)),
+                seen.x * much * gfx3d.material_share(head_r, ka, kb),
+                seen.y * much * gfx3d.material_share(head_g, ka, kb),
+                seen.z * much * gfx3d.material_share(head_b, ka, kb),
             ))
-    if glint > 0.0 and lambert > 0.0 and facing > 0.0
+        else
+            mirrored = mirrored.plus(seen.times(light.mirror * glint * share))
+    if material and lambert > 0.0 and facing > 0.0
+        # The sun's highlight is as shadowed as its light. `material_light`
+        # holds the cosine already.
+        toward := gfx3d.v3(0.0 - light.dir.x, 0.0 - light.dir.y, 0.0 - light.dir.z)
+        own, plain := material_highlight(unit, toward, sight, rough)
+        tinted = tinted.plus(sun.times(lambert / facing * own))
+        mirrored = mirrored.plus(sun.times(lambert / facing * plain))
+    elif glint > 0.0 and lambert > 0.0 and facing > 0.0
         # The sun's highlight is as shadowed as its light.
         toward := gfx3d.v3(0.0 - light.dir.x, 0.0 - light.dir.y, 0.0 - light.dir.z)
         k := glint * lambert / facing * highlight(unit, toward, sight, polish)
         mirrored = mirrored.plus(sun.times(k))
+    mirrored = mirrored.plus(gfx3d.v3(head_r * tinted.x, head_g * tinted.y, head_b * tinted.z))
     # The surroundings' light from where the surface faces (std.gfx3d.60), in
     # linear light under a grade.
     mut bounced := gfx3d.v3(0.0, 0.0, 0.0)
@@ -493,6 +602,96 @@ fn shade(
     z := b * (lit.z + added.z + bounced.z) + mirrored.z
     how := grade else return (byte_of(x), byte_of(y), byte_of(z))
     (toned(x + given.x.pow(2.2), how), toned(y + given.y.pow(2.2), how), toned(z + given.z.pow(2.2), how))
+
+## A place of the frame before for the mirrored line: its pixel, how far the
+## line is behind what that frame showed there (`depth_gap`), and how far
+## from the eye it is by the same measure. The pixel is under 0 outside the
+## frame. `glass` is `Scene.mirror_block`.
+fn glass_at(
+    glass List[float],
+    deep List[float],
+    a (float, float, float, float),
+    e (float, float, float, float),
+    t float,
+)(int, int, float, float)
+    pw := a.3 + (e.3 - a.3) * t
+    if pw <= 0.0001
+        return (-1, -1, 0.0, 0.0)
+    x := ((a.0 + (e.0 - a.0) * t) / pw * 0.5 + 0.5) * glass[18]
+    y := (0.5 - (a.1 + (e.1 - a.1) * t) / pw * 0.5) * glass[19]
+    z := (a.2 + (e.2 - a.2) * t) / pw
+    w := glass[18].to_int()
+    h := glass[19].to_int()
+    if x < 0.0 or y < 0.0 or x >= glass[18] or y >= glass[19] or z < 0.0 or z > 1.0
+        return (-1, -1, 0.0, 0.0)
+    xi := x.to_int().min(w - 1)
+    yi := y.to_int().min(h - 1)
+    far := glass[20] * z / (1.0 + glass[21] * z)
+    (xi, yi, gfx3d.depth_gap((glass[20], glass[21]), deep[yi * w + xi], z), far)
+
+## What the frame before showed where the line from `from` along `way`
+## meets it, each channel from 0 to 1, and how much of it counts: 0 for a
+## line that meets nothing in that frame (std.gfx3d.84). `start`, from 0 to
+## 1, is where between two places the line asks first. `lift` is how far
+## above the surface it left the line's end is: a place counts only once the
+## line is `MIRROR_CLEAR` pixels above it, or a surface seen at a low angle
+## finds itself.
+fn marched(
+    glass List[float],
+    px List[u8],
+    deep List[float],
+    from gfx3d.Vec3,
+    way gfx3d.Vec3,
+    start float,
+    lift float,
+)(gfx3d.Vec3, float)
+    nothing := gfx3d.v3(0.0, 0.0, 0.0)
+    a := clip_of(glass, from)
+    mut e := clip_of(glass, from.plus(way.times(glass[16])))
+    if a.3 <= 0.05
+        return (nothing, 0.0)
+    if e.3 < 0.05
+        # The line leaves through the camera's own plane: up to there.
+        s := (a.3 - 0.05) / (a.3 - e.3)
+        e = (a.0 + (e.0 - a.0) * s, a.1 + (e.1 - a.1) * s, a.2 + (e.2 - a.2) * s, 0.05)
+    # The first place where the line is behind what the frame showed.
+    mut low := 0.0
+    mut high := 0.0
+    mut met := false
+    mut gone := false
+    mut last := 0.0
+    for i in 0..gfx3d.MIRROR_STEPS
+        part := (i.to_float() + start) / gfx3d.MIRROR_STEPS.to_float()
+        t := part * part
+        x, _, gap, far := glass_at(glass, deep, a, e, t)
+        if not met and not gone
+            if x < 0
+                gone = true
+            elif gap > 0.02 + 0.01 * far and t * lift > far * glass[22]
+                met = true
+                low = last
+                high = t
+        last = t
+    if not met
+        return (nothing, 0.0)
+    for _ in 0..gfx3d.MIRROR_HALVES
+        mid := (low + high) * 0.5
+        x, _, gap, far := glass_at(glass, deep, a, e, mid)
+        if x >= 0 and gap > 0.02 + 0.01 * far and mid * lift > far * glass[22]
+            high = mid
+        else
+            low = mid
+    x, y, gap, far := glass_at(glass, deep, a, e, high)
+    # Past something thin, or behind what faces the camera: nothing known.
+    if x < 0 or gap > glass[17] + 0.03 * far
+        return (nothing, 0.0)
+    w := glass[18].to_int()
+    spot := (y * w + x) * 4
+    u := (x.to_float() + 0.5) / glass[18]
+    v := (y.to_float() + 0.5) / glass[19]
+    edge := gfx3d.smooth_step(0.0, 0.08, u.min(1.0 - u).min(v).min(1.0 - v))
+    much := edge * (1.0 - gfx3d.smooth_step(0.8, 1.0, high))
+    (gfx3d.v3(px[spot].to_int().to_float() / 255.0, px[spot + 1].to_int().to_float() / 255.0, px[spot + 2].to_int().to_float() / 255.0), much)
 
 ## A linear amount of light as the byte a graded frame shows (std.gfx3d.39).
 fn toned(light float, grade gfx3d.Grade) u8
@@ -724,6 +923,14 @@ fn fill_triangle(
     around gfx3d.Texture?,
     veil gfx3d.Veil? = none,
     curve (float, float) = (0.0, 0.0),
+    pools (float, float) = (0.0, 0.0),
+    drops (float, float) = (0.0, 0.0),
+    glass List[float] = [],
+    glass_px List[u8] = [],
+    glass_depth List[float] = [],
+    cover List[float] = [],
+    cones List[float] = [],
+    many List[float] = [],
 )
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
@@ -792,11 +999,22 @@ fn fill_triangle(
             # A cut-out seen from behind is lit on that side, and a veil.
             mut normal := if (item.cutoff > 0.0 or veil != none)
                 and area > 0.0 then n.times(-1.0) else n
+            lies := normal.unit().y
             if bumps := maps.normals
                 normal = bumped(maps, normal.unit(), textured(bumps, a, b, c, area, cx, cy))
             mut shine := item.shine
-            mut gloss := item.gloss
-            if rough := maps.roughness
+            mut gloss := item.gloss.max(0.0)
+            if item.material()
+                # A material (std.gfx3d.81): its metal, and its roughness as
+                # -1 - rough; the map's green scales the roughness and its
+                # blue the metal.
+                shine = item.metalled()
+                gloss = -1.0 - item.roughed()
+                if rough := maps.roughness
+                    held := textured(rough, a, b, c, area, cx, cy)
+                    shine = item.metalled() * held.z
+                    gloss = -1.0 - item.roughed() * held.y
+            elif rough := maps.roughness
                 smooth := 1.0 - textured(rough, a, b, c, area, cx, cy).y
                 shine = item.shine * smooth
                 gloss = 1.0 + (item.gloss - 1.0) * smooth
@@ -804,6 +1022,7 @@ fn fill_triangle(
             painting := if _ := painter then true else false
             if light.points.len() > 0
                 or item.shine > 0.0
+                or item.material()
                 or fog != none
                 or grade != none
                 or painting
@@ -820,6 +1039,44 @@ fn fill_triangle(
                         gfx3d.ripple(at_world.x, at_world.z, knobs[0], wet_one.span, wet_one.speed),
                         wet_one.waves,
                     )
+            # A puddle's water lies level (std.gfx3d.82): by the surface's own
+            # normal, whatever its normal map says.
+            mut puddle := 0.0
+            mut pool := 1.0
+            # Under a cover the rain does not reach (std.gfx3d.85).
+            mut open := 1.0
+            if cover.len() > 0 and veil == none
+                open = gfx3d.rain_open(map, cover, at_world.x, at_world.y, at_world.z)
+            if pools.0 > 0.0 and veil == none
+                puddle = gfx3d.puddle_share(pools.0, pools.1, at_world.x, at_world.z, lies) * open
+                pool = puddle
+                if puddle > 0.0
+                    flat := normal.unit()
+                    normal = gfx3d.v3(
+                        flat.x * (1.0 - puddle),
+                        flat.y + (1.0 - flat.y) * puddle,
+                        flat.z * (1.0 - puddle),
+                    )
+            # Rings where raindrops land (std.gfx3d.83): in puddles, and on
+            # water that ripples.
+            if drops.0 > 0.0
+                mut ringed := puddle
+                if wet_one := veil
+                    ringed = if wet_one.waves != 0.0 then 1.0 else 0.0
+                if ringed > 0.0
+                    mut keeps := 1.0
+                    if eye := camera.eye()
+                        keeps = gfx3d.ring_fade(
+                            at_world.minus(eye).length(),
+                            normal.unit().dot(camera.towards(at_world)),
+                            drops.1,
+                        )
+                    if keeps > 0.0
+                        normal = gfx3d.rippled(
+                            normal.unit(),
+                            gfx3d.ring_slope(at_world.x, at_world.z, knobs[0], drops.1),
+                            drops.0 * ringed * keeps,
+                        )
             # What a graded frame adds in linear light; any other adds it after.
             mut given := gfx3d.v3(0.0, 0.0, 0.0)
             if grade != none
@@ -859,8 +1116,16 @@ fn fill_triangle(
                 grade,
                 given,
                 painted,
-                wetness: wetness,
+                wetness: wetness * open,
                 around: around,
+                puddle: puddle,
+                pool: pool,
+                glass: (if veil == none then glass else []),
+                glass_px: glass_px,
+                glass_depth: glass_depth,
+                start: gfx3d.shaft_start(x, y),
+                cones: cones,
+                many: many,
             )
             # A graded frame has added what the surface gives off already.
             if grade == none
@@ -931,6 +1196,9 @@ fn shadow_map(
             continue
         for face in 0..6
             lamp_square(mut map, meshes, scene, textures, lamp, casting, slot, face)
+    # What keeps the rain off, seen from above (std.gfx3d.85).
+    if q := scene.rain_square()
+        shadow_square(mut map, meshes, scene, q, textures)
     map
 
 ## A corner of a triangle on its way into a lamp's square: clip x, y, z and w,
@@ -1469,6 +1737,9 @@ pub fn draw_deep(
     shaders List[gfx3d.Shader] = [],
     count int = 0,
     eye float = 1.0,
+    glass List[float] = [],
+    glass_px List[u8] = [],
+    glass_depth List[float] = [],
 )(List[u8], List[float])
     requires w > 0 and h > 0
     # The camera's matrix, shaken in frame `count` of smoothing (std.gfx3d.70).
@@ -1495,6 +1766,11 @@ pub fn draw_deep(
     map := if shadows then shadow_map(meshes, scene, squares, textures) else List[float]()
     knobs := scene.knobs()
     curve := scene.camera.depth_curve()
+    cover := if scene.covered() then gfx3d.rain_slot(scene.rain_square()) else List[float]()
+    mut cones := List[float]()
+    if scene.coned()
+        cones = gfx3d.cone_block(light.points, most: scene.lamp_limit())
+    many := if scene.many() then gfx3d.many_block(light.points) else List[float]()
     # What shiny surfaces mirror (std.gfx3d.50, .57), and what the sky shows.
     mut around := picture_of(textures, scene.mirrored())
     if cube := around
@@ -1520,7 +1796,7 @@ pub fn draw_deep(
                 shine_air(mut px, depth, block, scene, map, slots, lm, w, h)
                 beams = none
             if block := hazes
-                glow_air(mut px, depth, block, scene, w, h)
+                glow_air(mut px, depth, block, scene, w, h, light, map)
                 hazes = none
         unposed, far := boxes[item.mesh]
         low, high := item.reach(meshes[item.mesh].skinned(), unposed, far, wind: scene.wind)
@@ -1578,13 +1854,21 @@ pub fn draw_deep(
                     around,
                     veil: soft,
                     curve: curve,
+                    pools: scene.puddle_block(),
+                    drops: scene.ring_block(),
+                    glass: glass,
+                    glass_px: glass_px,
+                    glass_depth: glass_depth,
+                    cover: cover,
+                    cones: cones,
+                    many: many,
                 )
     if block := creases
         occlude(mut px, depth, block, w, h)
     if block := beams
         shine_air(mut px, depth, block, scene, map, slots, lm, w, h)
     if block := hazes
-        glow_air(mut px, depth, block, scene, w, h)
+        glow_air(mut px, depth, block, scene, w, h, light, map)
     sparkle(mut px, depth, scene, textures, w, h, seen)
     if block := scene.bloom_block(w, h)
         glow(mut px, block, w, h)
@@ -2019,7 +2303,19 @@ fn shine_air(
 ## one pixel in each 4 by 4, as far as what it shows, kept with that distance
 ## in a small picture; then each pixel takes the four texels around it, each by
 ## how near it lies times `gfx3d.shaft_fit` of the two distances.
-fn glow_air(mut px List[u8], depth List[float], block List[float], scene gfx3d.Scene, w int, h int)
+##
+## `light` is the scene's with the lamps in the renderer's order and `map`
+## the shadow map, for the halos that are marched (std.gfx3d.88).
+fn glow_air(
+    mut px List[u8],
+    depth List[float],
+    block List[float],
+    scene gfx3d.Scene,
+    w int,
+    h int,
+    light gfx3d.Light,
+    map List[float],
+)
     eye := scene.camera.eye() else return
     shrink := gfx3d.SHAFT_SHRINK
     qw := (w + shrink - 1) / shrink
@@ -2035,11 +2331,14 @@ fn glow_air(mut px List[u8], depth List[float], block List[float], scene gfx3d.S
             far := way.length()
             fars[j * qw + i] = far
             if far > 0.0
-                lit[j * qw + i] = scene.light.halo_light(
+                lit[j * qw + i] = light.halo_light(
                     eye,
                     way.times(1.0 / far),
                     far,
                     spread: block[29],
+                    map: map,
+                    casting: light.casting(),
+                    start: gfx3d.shaft_start(i, j),
                 )
     for y in 0..h
         v := (y.to_float() + 0.5) / shrink.to_float() - 0.5
