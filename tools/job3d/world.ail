@@ -274,6 +274,10 @@ fn main() ! render.RenderError
     # `lamps8`, `lamps32`, `lamps128`, `lamps256`: that many lamps in place of
     # the 16, in rows over the same ground, each reaching 12; `many` finds
     # them by cells (std.gfx3d.87), without it the first 32 count.
+    # With `close` the rows stand over the middle sixth of the ground and the
+    # camera flies low around them, so the lamps fill the picture.
+    from := if asked.contains("close") then 0.42 else 0.3
+    over := if asked.contains("close") then 0.16 else 0.4
     for wanted in [4, 8, 16, 32, 128, 256]
         if asked.contains("lamps{wanted}")
             scene.light.points = []
@@ -281,8 +285,8 @@ fn main() ! render.RenderError
             while rows * rows < wanted
                 rows += 1
             for k in 0..wanted
-                x := side * (0.3 + 0.4 * (k % rows).to_float() / (rows - 1).to_float())
-                z := side * (0.3 + 0.4 * (k / rows).to_float() / (rows - 1).to_float())
+                x := side * (from + over * (k % rows).to_float() / (rows - 1).to_float())
+                z := side * (from + over * (k / rows).to_float() / (rows - 1).to_float())
                 scene.light.points.push(gfx3d.PointLight(
                     at: gfx3d.v3(x, height(x, z) + 3.0, z),
                     color: if k % 2 == 0 then 0xffb060 else 0x60b0ff,
@@ -418,10 +422,11 @@ fn main() ! render.RenderError
         dst := mem.alloc(w * h * 4, 0.to_u8())
         for f in 0..frames + 1
             t := f.to_float() / frames.to_float() * 6.2832
+            around := if extras.contains("close") then 0.12 else 0.3
             eye := gfx3d.v3(
-                side / 2.0 + side * 0.3 * t.cos(),
-                14.0,
-                side / 2.0 + side * 0.3 * t.sin(),
+                side / 2.0 + side * around * t.cos(),
+                (if extras.contains("close") then 9.0 else 14.0),
+                side / 2.0 + side * around * t.sin(),
             )
             target := gfx3d.v3(side / 2.0, 0.0, side / 2.0)
             if extras.contains("walkers")
