@@ -619,7 +619,7 @@ pub struct Vulkan
     clocks bool
     ## For finding one long frame in a window (`AIL_3D_SLOW_MS=N`): each frame
     ## that took over N ms from the end of the one before to its own end prints
-    ## its parts. `marks` are the readings of the clock in `present`, and the
+    ## its parts. `marks` are the readings of the clock in `present` or `draw`, and the
     ## rest is what stood at the end of the frame before.
     slow_ms int = 0
     marks List[int] = []
@@ -1544,12 +1544,13 @@ fn Vulkan.mark(mut self)
     if self.slow_ms > 0
         self.marks.push(time.mono_ns())
 
-## Prints the parts of the window's frame that just ended if it was long
-## (`AIL_3D_SLOW_MS`). `between` is the program's own time since the frame
+## Prints the parts of the frame that just ended, in a window or off screen,
+## if it was long (`AIL_3D_SLOW_MS`). Off screen `submit` lasts until the GPU
+## is done. `between` is the program's own time since the frame
 ## before; the collector's pauses are split into those in it and those in
 ## `present`.
 fn Vulkan.slow_report(mut self, meshes_before int)
-    if self.slow_ms <= 0 or self.marks.len() < 19
+    if self.slow_ms <= 0 or self.marks.len() < 20
         return
     names := [
         "waiting for the frame before",
@@ -1570,6 +1571,7 @@ fn Vulkan.slow_report(mut self, meshes_before int)
         "ending",
         "submit",
         "present call",
+        "reading back",
     ]
     stats := gc.stats()
     read := time.mono_ns()
@@ -1578,7 +1580,7 @@ fn Vulkan.slow_report(mut self, meshes_before int)
     self.slow_frame += 1
     whole := if self.slow_end > 0 then last - self.slow_end else last - first
     if whole >= self.slow_ms * 1000000
-        mut line := "std.gfx3d slow frame {self.slow_frame}, ms: whole {ms(0, whole)}, between frames {ms(0, whole - (last - first))}, of it the renderer's copy of the scene {ms(0, self.slow_live)}, in present {ms(first, last)}"
+        mut line := "std.gfx3d slow frame {self.slow_frame}, ms: whole {ms(0, whole)}, between frames {ms(0, whole - (last - first))}, of it the renderer's copy of the scene {ms(0, self.slow_live)}, in the draw call {ms(first, last)}"
         for k in 0..names.len()
             line = "{line}, {names[k]} {ms(self.marks[k], self.marks[k + 1])}"
         line = "{line}; collector runs {stats["collections"] - self.slow_runs}, pauses {(stats["pause_us"] - self.slow_pause).to_float() / 1000.0:.2}, reading it {ms(last, read)}; new meshes {self.loaded.len() - meshes_before}, reversed triangle lists made {self.slow_backs}"
@@ -4070,11 +4072,19 @@ pub fn Vulkan.draw(
     # Not a `requires`: the native backend can't report one on a function taking a pointer.
     if w <= 0 or h <= 0
         return VulkanError(why: "a picture needs a positive size")
+    self.marks.clear()
+    self.mark()
+    meshes_before := self.loaded.len()
     self.finish()?
+    self.mark()
     start := time.mono_ns()
     target := self.sized(w, h)?
+    self.mark()
     self.load(meshes)?
+    self.mark()
     self.load_textures(textures)?
+    self.mark()
+    self.mark()
     region := rec(56)
     u32_at(region, 16, 1)
     u32_at(region, 28, 1)
@@ -4092,29 +4102,39 @@ pub fn Vulkan.draw(
     self.first_stamp()
     self.eye_step(scene)
     c1 := time.mono_ns()
+    self.mark()
     self.place(meshes, scene)
+    self.mark()
     lm := self.light_of(meshes, scene, self.places, self.places.reach)
     squares := self.squares_of(meshes, scene, lm, self.places, self.places.reach)
     c2 := time.mono_ns()
+    self.mark()
     self.lamps_now = scene.lamps_in_order()
     self.uses_now = scene.item_uses()
+    self.mark()
     self.plan(scene, meshes)?
     c3 := time.mono_ns()
+    self.mark()
     self.choose_lit(scene)?
+    self.mark()
     self.cut_ready(scene)?
+    self.mark()
     if needs_frame(scene, self.planned, self.uses_now) or scene.shafts()
         self.set_lamps(scene, squares, lm)?
     if scene.light.shadows
         self.record_map(squares, scene)?
     self.stamp(1)
     c4 := time.mono_ns()
+    self.mark()
     self.cut_smoothing(scene)
     self.record(scene, lm, target, false, post: post)
+    self.mark()
     self.focus_frame(scene, target, post, false)?
     self.settle_frame(scene, target, post, false)?
     self.motion_frame(scene, target, post, false)?
     self.meter_frame(scene, target)?
     self.look_frame(scene, target, false)?
+    self.mark()
     unsafe
         vkCmdCopyImageToBuffer(cb, target.images[1], 6, target.readback.buffer, 1, region)
         # Stages: transfer 0x1000, host 0x4000.
@@ -4122,8 +4142,11 @@ pub fn Vulkan.draw(
         self.stamp(4)
         check(vkEndCommandBuffer(cb), "vkEndCommandBuffer")?
     prepared := time.mono_ns()
+    self.mark()
     self.submit()?
     c5 := time.mono_ns()
+    self.mark()
+    self.mark()
     mut times := self.measured((prepared - start).to_float() / 1000000.0)?
     copying := time.mono_ns()
     if self.clocks
@@ -4134,6 +4157,8 @@ pub fn Vulkan.draw(
     if copy := times.copy_ms
         times.copy_ms = copy + (time.mono_ns() - copying).to_float() / 1000000.0
     self.timings = times
+    self.mark()
+    self.slow_report(meshes_before)
     release(region)
     release(barrier)
 
@@ -6394,6 +6419,7 @@ pub fn Vulkan.present(
     mut shown := 0
     unsafe
         shown = vkQueuePresentKHR(self.queue, a).to_int()
+    self.mark()
     self.mark()
     self.slow_report(meshes_before)
     for r in [fences, index, blit, chains, a, done, signal, cell, submit]
