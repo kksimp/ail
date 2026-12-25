@@ -2093,7 +2093,11 @@ for the frame after the camera jumps: those frames are as without
 without `mirror_frame` is drawn by shaders without this code
 (`EXTRA_FRAME`) and keeps no frame, as before to the bit; the renderers
 agree as closely as on the mirrored sky, except at the edges of what is
-mirrored, where they may pick neighbouring pixels. *(ADR 1781)*
+mirrored, where they may pick neighbouring pixels. A game that turns this
+on, or rain, puddles or rings (std.gfx3d.49, .82, .83), in the middle of
+play calls `renderer.prepare` (std.gfx3d.63) while it loads with a scene
+that has them set, or the first frames with them wait for their shaders.
+*(ADR 1781)*
 
 ```ail rules=std.gfx3d.84
 use std.gfx3d
