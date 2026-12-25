@@ -12,12 +12,12 @@
 #
 # The cache is $GATE_CACHE/SHA/ (default /mnt/project-files/gate-cache, the project folder every container shares):
 #   manifest        commit, tree, host, seed tag, sha256 of the two artifacts, the seconds the build took, selfhost1 rc
-#   native.tar      .native/ail and .native/ail.stage: the CLI the seed builds from this head's sources (about 2 minutes)
+#   native.tar      .native/ail, ail.stage and ail.src (the checksum of its sources): the CLI the seed builds from this head's sources (about 2 minutes)
 #   native-compiler the stage-1 compiler of `./ail build compiler/main.ail` (the gate's `selfhost1` check, about 90 s)
 #   shard-I/        one result per shard: rc, suites, verdict.txt, times.log, gate_*.log
 # `shard` verifies before it reuses anything: HEAD is the cache's commit, the tree has no change under compiler/, std/ or
 # tools/, the host matches, and both artifacts hash to the manifest. Any mismatch is an error, never a silent rebuild.
-# `build` is idempotent: a verified cache for the sha is a hit. Exit codes: 0 green, 1 red, 2 setup or cache error.
+# `build` is idempotent: a verified cache for the sha is a hit; otherwise it always rebuilds .native/ail. Exit codes: 0 green, 1 red, 2 setup or cache error.
 set -u
 cd "$(git rev-parse --show-toplevel)" || exit 2
 root=$(pwd)
@@ -53,6 +53,11 @@ cmd_build() {
   work=$(mktemp -d "${TMPDIR:-/tmp}/fanout-build.XXXXXX") || die "no scratch directory"
   trap 'rm -rf "$work"' EXIT
   t0=$(now)
+  # Never publish a CLI that was here before: a `.native/ail` put in place by hand, or by `shard` for another head, passes
+  # `./ail`'s staleness test when it is newer than the sources. A checksum that matches nothing makes `./ail` rebuild it.
+  # The caller's environment must not skip that test or name another compiler either.
+  unset AIL_NATIVE_FRESH AIL_NATIVE_COMPILER
+  mkdir -p .native && echo "fanout build" >.native/ail.src || die "can't write .native"
   # Stage 0 to stage 1 CLI: the seed builds .native/ail from this head's sources; the build of arith.ail is also the
   # "native binaries start" check that mac-gate.sh makes.
   ./ail build tests/native/run/arith.ail -o "$work/hello" >"$work/build.log" 2>&1 || { cat "$work/build.log"; die "the CLI does not build from this head"; }
@@ -60,7 +65,7 @@ cmd_build() {
   # The `selfhost1` check: the native compiler builds compiler/main.ail. The gate's other suites and nativex reuse it.
   AIL_NATIVE_FRESH=1 AIL_FIX=0 TMPDIR="$work" ./ail build compiler/main.ail -o "$work/native-compiler" >"$work/selfhost1.log" 2>&1 ||
     { head -8 "$work/selfhost1.log" | cut -c1-200; echo "RED selfhost stage 1: ./ail build compiler/main.ail"; exit 1; }
-  tar -C .native -cf "$work/native.tar" ail ail.stage || die "can't pack .native"
+  tar -C .native -cf "$work/native.tar" ail ail.stage ail.src || die "can't pack .native"
   t1=$(now)
   mkdir -p "$cache_base" || die "can't create $cache_base"
   stage="$cache_base/.build-$sha.$$"; rm -rf "$stage"; mkdir -p "$stage"
