@@ -1,0 +1,246 @@
+## A read-only argument keeps its value while the function writes the same object through another `ref`
+## (own.val.1, own.ref.1). `hit` changes every part of a `Node`; each line prints what was passed.
+struct In
+    a int
+    xs List[int]
+
+enum E
+    No
+    Has(x In)
+
+struct Node
+    i In
+    xs List[int]
+    l List[In]
+    o In?
+    g List[List[int]]
+    m Map[str, In]
+    e E
+    ox List[int]?
+    t(int, List[int])
+
+fn mk() ref Node
+    ref Node(
+        i: In(a: 1, xs: [1]),
+        xs: [1],
+        l: [In(a: 1, xs: [1])],
+        o: In(a: 1, xs: [1]),
+        g: [[1]],
+        m: {"a": In(a: 1, xs: [1])},
+        e: E.Has(In(a: 1, xs: [1])),
+        ox: [1],
+        t: (1, [1]),
+    )
+
+fn hit(n ref Node)
+    n.i.a = 99
+    n.i.xs.push(6)
+    n.xs[0] = 99
+    n.xs.push(6)
+    n.l[0].a = 99
+    n.l.push(In(a: 7, xs: []))
+    n.g[0].push(6)
+    n.g.push([7])
+    n.m["a"].a = 99
+    n.m["b"] = In(a: 7, xs: [])
+    n.o = In(a: 5, xs: [])
+    n.e = E.No
+    n.ox = [55]
+    n.t.1.push(9)
+
+fn f1(n ref Node, x In) str
+    hit(n)
+    "{x}"
+
+fn f2(n ref Node, x List[int]) str
+    hit(n)
+    "{x}"
+
+fn f3(n ref Node, x List[In]) str
+    hit(n)
+    "{x}"
+
+fn f4(n ref Node, x List[List[int]]) str
+    hit(n)
+    "{x}"
+
+fn f5(n ref Node, x Map[str, In]) str
+    hit(n)
+    "{x}"
+
+fn f6(n ref Node, x In?) str
+    hit(n)
+    "{x}"
+
+fn f7(n ref Node, x E) str
+    hit(n)
+    "{x}"
+
+fn f8(n ref Node, x List[int]?) str
+    hit(n)
+    "{x}"
+
+fn f9(n ref Node, x (int, List[int])) str
+    hit(n)
+    "{x}"
+
+fn In.show(self, n ref Node) str
+    hit(n)
+    "{self}"
+
+fn In.first(self, n ref Node, f fn(In) str) str
+    hit(n)
+    f(self)
+
+struct W
+    n ref Node
+
+fn W.go(self, x In) str
+    hit(self.n)
+    "{x}"
+
+trait Hitter
+    fn go(self, x In) str
+
+struct By
+    n ref Node
+
+impl Hitter for By
+    fn go(self, x In) str
+        hit(self.n)
+        "{x}"
+
+# The write is two calls away, through a `mut` argument.
+fn bump(mut x In)
+    x.a = 99
+    x.xs.push(6)
+
+fn far(n ref Node, x In) str
+    near(n)
+    "{x}"
+
+fn near(n ref Node)
+    bump(mut n.i)
+
+fn any_of[T](n ref Node, x T, f fn(ref Node)) str
+    f(n)
+    "{x}"
+
+fn each_up(n ref Node, x List[In]) str
+    for mut v in n.l
+        v.a += 98
+    "{x}"
+
+fn swap_in(n ref Node, x In) str
+    n.i = In(a: 5, xs: [])
+    "{x}"
+
+struct V
+    i In
+
+fn In.beside(self, mut v V) str
+    v.i.a = 99
+    v.i.xs.push(6)
+    "{self}"
+
+fn tell(h any Hitter, x In) str
+    h.go(x)
+
+# Writes only a list of its own: its argument is read in place.
+fn calm(n ref Node, x In) int
+    mut ys := x.xs
+    ys.push(n.xs.len())
+    ys.sum()
+
+fn main()
+    h := W(n: mk())
+    mut a := mk()
+    a = h.n
+    print("In     {f1(a, h.n.i)}")
+    a = mk()
+    b := a
+    print("list   {f2(a, b.xs)}")
+    c := mk()
+    d := c
+    print("structs {f3(c, d.l)}")
+    e := mk()
+    f := e
+    print("lists  {f4(e, f.g)}")
+    g := mk()
+    i := g
+    print("map    {f5(g, i.m)}")
+    j := mk()
+    k := j
+    print("opt    {f6(j, k.o)}")
+    l := mk()
+    m := l
+    print("enum   {f7(l, m.e)}")
+    n := mk()
+    o := n
+    print("optl   {f8(n, o.ox)}")
+    p := mk()
+    q := p
+    print("tuple  {f9(p, q.t)}")
+    r := mk()
+    print("recv   {r.i.show(r)}")
+    s := mk()
+    t := s
+    print("recv2  {t.l[0].show(s)}")
+    u := mk()
+    v := || u.i
+    print("clos   {f1(u, v())}")
+    w := W(n: mk())
+    print("meth   {w.go(w.n.i)}")
+    x := mk()
+    y := |z In| f1(x, z)
+    print("fnval  {y(x.i)}")
+    aa := mk()
+    ab := mk()
+    print("fn2    {ab.i.first(aa, |z| f1(ab, z))}")
+    ac := mk()
+    print("each   {ac.l.map(|z| f1(ac, z))}")
+    ad := mk()
+    for z in ad.l
+        hit(ad)
+        print("for    {z}")
+    ae := mk()
+    if z := ae.m.get("a")
+        hit(ae)
+        print("getif  {z}")
+    af := mk()
+    ag := af
+    match ag.e
+        Has(z) => print("match  {f1(af, z)}")
+        No => print("no")
+    ah := mk()
+    ai := ah
+    if z := ai.o
+        ah.o = none
+        print("ifopt  {f1(ah, z)}")
+    aj := mk()
+    ak := aj
+    print("el     {f2(aj, ak.g[0])}")
+    al := mk()
+    am := al
+    print("mapel  {f1(al, am.m["a"])}")
+    an := mk()
+    print("slice  {f2(an, an.xs[0..])}")
+    ap := mk()
+    aq := ap
+    print("far    {far(ap, aq.i)}")
+    ar := mk()
+    print("gen    {any_of(ar, ar.i, hit)}")
+    at := mk()
+    au := at
+    print("each   {each_up(at, au.l)}")
+    av := mk()
+    aw := av
+    print("whole  {swap_in(av, aw.i)}")
+    ax := mk()
+    ay := ax
+    print("calm   {calm(ax, ay.i)}")
+    az := mk()
+    print("trait  {tell(By(n: az), az.i)}")
+    # A receiver inside a `mut` argument (own.excl.4).
+    mut ba := V(i: In(a: 1, xs: [1]))
+    print("over   {ba.i.beside(mut ba)}")

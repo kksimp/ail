@@ -1,0 +1,19 @@
+## std.gpu.54: the address of a byte list's first byte, read with no copy of the list.
+use std.mem
+
+extern c "ail:rt" fn gpu_vec_list_addr(xs List[u8]) int
+extern c fn memmove(dst *u8, src int, n int) int
+
+fn main()
+    mut xs := List[u8]()
+    for i in 0..1000
+        xs.push_u8(i % 251)
+    unsafe
+        dst := mem.alloc(1000, 0.to_u8())
+        _ := memmove(dst, gpu_vec_list_addr(xs), xs.len())
+        mut sum := 0
+        for i in 0..1000
+            sum += dst.offset(i).read().to_int()
+        print(sum)
+        print(dst.offset(999).read().to_int() == xs[999].to_int())
+        mem.free(dst)

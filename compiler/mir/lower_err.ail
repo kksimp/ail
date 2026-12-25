@@ -324,7 +324,11 @@ fn Lower.fallible_call(self, e ast.Expr) bool
                 return self.fallible_call(on)
             if os_fails(recv, name) or self.method_fails(recv, name, at)
                 return true
-            self.net_fails(recv, name, at) or self.generic_member_fails(recv, name)
+            self.net_fails(
+                recv,
+                name,
+                at,
+            ) or self.generic_member_fails(recv, name) or self.gen_recv_fails(recv, name)
         _ => false
 
 ## `G[A].f(...)` of a generic type whose function `f` can fail.
@@ -413,6 +417,7 @@ fn Lower.recv_ty(self, e ast.Expr) Ty?
                         if slot.name == f
                             return slot.ty
                     none
+                Tuple(xs) => xs.get(f.to_int() else return none)
                 _ => none
         Try(x, _, _) =>
             t := self.recv_ty(x)?
@@ -596,8 +601,29 @@ fn Lower.propagate_result(mut self, v Val, context ast.Expr?, pos ast.Pos) Val
 ## `e? "msg"`: evaluated only on the failing path (err.ctx.2).
 fn Lower.add_context(mut self, context ast.Expr?)
     c := context else return
+    # A call in the message may fail or clear a failure of its own: the pending one is set aside.
+    aside := not only_names(c)
+    b := if aside then call("rt.err_box", [], Ty.Int) else 0
     m := lower_value(c, none) else return
+    if aside
+        call("rt.err_restore", [b], Ty.Unit)
     call("rt.err_context", [m.id], Ty.Unit)
+
+## A text whose holes, if any, are names and fields: it calls nothing that can fail.
+@allow("expr.match.3") fn only_names(e ast.Expr) bool
+    match e
+        Str | Name => true
+        Member(r, _, _) => only_names(r)
+        Interp(parts, _) =>
+            for p in parts
+                x := match p
+                    Lit => continue
+                    Hole(v) => v
+                    Fmt(v, _) => v
+                if not only_names(x)
+                    return false
+            true
+        _ => false
 
 ## `e?` (err.prop.1, err.prop.2, err.prop.5, err.prop.6).
 fn Lower.lower_try(mut self, e ast.Expr, context ast.Expr?, pos ast.Pos) Val?
@@ -614,7 +640,13 @@ fn Lower.lower_try(mut self, e ast.Expr, context ast.Expr?, pos ast.Pos) Val?
         v := lower_expr(e, none)?
         self.note_inferred_err(self.error_type_of_call(e))
         return self.propagate_result(v, context, pos)
-    o := lower_value(e, none)?
+    facts.called = ""
+    o := lower_expr(e, none)?
+    if key := self.called_failing(e)
+        self.note_inferred_err(fn_errs.get(key) else Ty.Unknown)
+        return self.propagate_result(o, context, pos)
+    if o.id < 0
+        return unsupported(pos, "`?` on an expression with no value")
     if o.ty.opt_inner() == none
         return unsupported(pos, "`?` on a `{o.ty.name()}`")
     absent := op("eq", [o.id, konst(0, Ty.Int)], Ty.Bool)
@@ -639,6 +671,8 @@ fn Lower.lower_try(mut self, e ast.Expr, context ast.Expr?, pos ast.Pos) Val?
         return self.unwrap(o)
     elif fails
         call("rt.err_set", [str_value("a value is absent"), self.trace_line(pos)], Ty.Unit)
+        # `Absent` joins the inferred set: `else err` binds the text, not one type's value (err.prop.5).
+        self.note_inferred_err(Ty.Unknown)
         tag_absent()
         self.add_context(context)
         defer_all_failing()
@@ -676,7 +710,13 @@ fn Lower.lower_maybe(mut self, e ast.Expr) Maybe?
             opt: false,
             err: self.error_type_of_call(e),
         )
-    o := lower_value(e, none)?
+    facts.called = ""
+    o := lower_expr(e, none)?
+    if m := self.failed_maybe(e, o)
+        return m
+    if o.id < 0
+        problem(expr_pos(e), "this expression has no value")
+        return none
     if o.ty.opt_inner() == none
         problem(expr_pos(e), "`else` on a `{o.ty.name()}`, which is neither optional nor can fail")
         return none
@@ -785,41 +825,21 @@ fn Lower.else_part(
     cur = join
     Val(id: r, ty: t)
 
-## Whether a `?` on a value inside `e`'s receivers can send `e` to its
-## `else` (err.prop.4): `a?.b`, `a?.m()`, `a?[i]`.
-fn Lower.chain_try(self, e ast.Expr) bool
-    match e
-        Try(x, _, _) => self.receiver_try(x)
-        Member(r, _, _) => self.receiver_try(r)
-        Method(r, _, _, args) => self.receiver_try(r) or self.args_try(args)
-        Index(r, i, _) => self.receiver_try(r) or self.receiver_try(i)
-        Call(_, args, _) => self.args_try(args)
-        Binary(_, l, r, _) => self.receiver_try(l) or self.receiver_try(r)
-        Unary(_, x, _) => self.receiver_try(x)
-        _ => false
-
-fn Lower.receiver_try(self, e ast.Expr) bool
-    match e
-        Try(x, _, _) => not self.fallible_call(x) or self.receiver_try(x)
-        _ => self.chain_try(e)
-
-fn Lower.args_try(self, args List[ast.Arg]) bool
-    for a in args
-        if self.receiver_try(a.value)
-            return true
-    false
-
 ## `e else ...` where a `?` inside `e` meets an absent value: that `?`
 ## jumps to the `else` part, and `e` has type `T?` if it isn't optional
 ## already (err.prop.4).
 fn Lower.lower_else_chain(mut self, e ast.Expr, other ast.Else, pos ast.Pos) Val?
     failure := new_block()
     else_targets.push(failure)
-    got := lower_value(e, none)
+    # A call that can fail as well: its failure runs the same `else`.
+    told := self.fallible_call(e) or self.waits(e)
+    got := if told then self.lower_maybe(e) else self.lower_told_after(e)
     else_targets.pop()
-    v := got else return none
+    m := got else return none
+    can_fail := m.present >= 0 and not m.opt
+    v := m.val
     mut t := v.ty
-    opt := v.ty.opt_inner() != none
+    opt := not can_fail and v.ty.opt_inner() != none
     if opt
         t = v.ty.opt_inner() else Ty.Unknown
     join := new_block()
@@ -828,7 +848,14 @@ fn Lower.lower_else_chain(mut self, e ast.Expr, other ast.Else, pos ast.Pos) Val
         r = new_value(t, "")
         blocks[join].params.push(r)
     good := new_block()
-    if opt
+    if can_fail
+        failed := new_block()
+        branch(m.present, good, [], failed, [])
+        seal(failed)
+        cur = failed
+        call("rt.err_clear", [], Ty.Unit)
+        jump(failure, [])
+    elif opt
         branch(op("ne", [v.id, konst(0, Ty.Int)], Ty.Bool), good, [], failure, [])
     else
         jump(good, [])
@@ -1018,7 +1045,11 @@ fn Lower.error_type_of_call(self, e ast.Expr) Ty
                 return Ty.Struct(if m == "proc" then PROC_ERROR else IO_ERROR)
             if m := module_name(recv)
                 return fn_errs.get("{m}.{name}") else fn_errs.get("std.{m}.{name}") else Ty.Unknown
-            key := self.method_key(recv, name, at) else return Ty.Unknown
+            key := self.method_key(
+                recv,
+                name,
+                at,
+            ) else self.gen_recv_key(recv, name) else return Ty.Unknown
             if net_method_fails(key)
                 return Ty.Struct(NET_ERROR)
             fn_errs.get(key) else Ty.Unknown

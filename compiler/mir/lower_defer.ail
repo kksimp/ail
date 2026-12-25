@@ -14,8 +14,13 @@ fn Lower.defer_enter(mut self)
     # A block releases the `move` parameters and the `if x := e` binding that
     # were declared just before it (lower_unique.ail).
     for key in uniq.pending
+        part := self.is_part(key)
+        if borrowed.contains(key) and not part
+            continue
         facts.defers[facts.defers.len() - 1].push(drop_marker(key))
-        unwind_own(key)
+        # Until a part moves away, a trap releases the whole.
+        if not part
+            unwind_own(key)
     uniq.pending = []
 
 ## `defer st` in the current block.
@@ -25,12 +30,45 @@ fn Lower.defer_note(mut self, st ast.Stmt)
 
 ## The block ends: its deferred statements run unless the block already left.
 fn Lower.defer_exit(mut self)
+    passes := facts.passes_error
+    facts.passes_error = false
     if not done()
-        self.defer_run_from(facts.defers.len() - 1)
+        last := facts.defers.len() - 1
+        if passes and facts.defers[last].len() > 0
+            # The block ended with a call that can fail: its failure outlives the deferred statements.
+            b := call("rt.err_box", [], Ty.Int)
+            self.defer_run_from(last)
+            call("rt.err_restore", [b], Ty.Unit)
+        else
+            self.defer_run_from(last)
     facts.defers.pop()
     facts.defer_loops.pop()
     uniq.depths.pop()
     unwind_exit()
+
+## The value `v` that a block ends with, `e`, copied when a deferred statement of the block may still
+## change it: the value is made before they run, as in `return e` (own.val.1, own.defer.1).
+fn Lower.before_defers(mut self, e ast.Expr, v Val) Val
+    if v.id < 0 or is_uniq(v.ty) or not (needs_copy(v.ty) or v.ty.is_coll())
+        return v
+    mut named := Set[str]()
+    mut some := false
+    for s in facts.defers[facts.defers.len() - 1]
+        if marker_key(s) == none
+            some = true
+            ast.stmt_names(s, mut named)
+    if not some
+        return v
+    match e
+        Name(n, _) =>
+            # A local that no deferred statement names is left alone.
+            key := lookup(n) else return v
+            if not borrowed.contains(key) and not named.contains(n)
+                return v
+        _ =>
+            if not self.place_tail(e, true)
+                return v
+    Val(id: if v.ty.is_coll() then copy_coll(v) else copy_value(v), ty: v.ty)
 
 ## Run the deferred statements of the blocks from index `first` outwards-in,
 ## innermost block first and each block's last `defer` first.

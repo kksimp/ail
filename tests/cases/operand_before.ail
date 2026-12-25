@@ -1,0 +1,71 @@
+# own.val.1: the left side of `==` is the value it was when it was read, also when working out
+# the right side changes the list, map or struct it was read from.
+struct S
+    g List[int]
+    n int
+
+fn S.grow(mut self) List[int]
+    self.g.push(9)
+    [1, 9]
+
+fn S.same(mut self) bool
+    self.g == self.grow()
+
+fn grow(mut xs List[int]) List[int]
+    xs.push(9)
+    [1, 9]
+
+fn bump(mut s S) S
+    s.n += 1
+    s
+
+fn both(mut xs List[int]) bool
+    xs == grow(mut xs)
+
+struct Cell
+    g List[int]
+    m Map[str, int]
+    t(List[int], int)
+    n int
+
+fn write(c ref Cell) int
+    c.g.push(9)
+    c.m["k{c.n}"] = c.n
+    c.t.0.push(9)
+    c.n += 1
+    c.n
+
+fn after(p List[int], f fn() int) List[int]
+    _ := f()
+    p
+
+fn read(c ref Cell) List[int]
+    c.g
+
+fn main()
+    mut xs := [1]
+    print("{xs == grow(mut xs)} {xs}")
+    print("{xs != grow(mut xs)} {xs}")
+    mut s := S(g: [1], n: 0)
+    print("{s.g == s.grow()} {s}")
+    s = S(g: [1], n: 0)
+    print("{s == bump(mut s)} {s}")
+    mut ys := [1]
+    print("{both(mut ys)} {ys}")
+    s = S(g: [1], n: 0)
+    print("{s.same()} {s}")
+    mut m := {"a": [1]}
+    same_map := m == {"a": grow(mut m["a"])}
+    print("{same_map} {m}")
+    mut zs := [[1], [2]]
+    print("{zs[0] == grow(mut zs[0])} {zs}")
+    mut t := ([1], 2)
+    print("{t == (grow(mut t.0), 2)} {t}")
+
+    c := ref Cell(g: [1], m: {}, t: ([1], 2), n: 5)
+    print("{c.g == after(c.g, || write(c))} {c.g}")
+    print("{c.g == after([1, 9, 9], || write(c))} {c.g}")
+    same_map2 := c.m == {"k5": 5, "k6": 6, "k7": write(c) - 1}
+    print("{same_map2} {c.m.len()}")
+    print("{c.t == ([1, 9, 9, 9], write(c) - 7)} {c.t}")
+    print("{c.g == read(c)}")

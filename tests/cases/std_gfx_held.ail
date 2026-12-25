@@ -1,0 +1,39 @@
+## std.gfx.2, std.gfx.3: a mouse button is held from `down` to `up`, a tap inside one frame is seen, and a key
+## released under another name than it was pressed with (Shift let go first) is not left held. The events are the
+## lines the hosts send.
+use std.app
+use std.gfx
+
+fn ev(line str) app.Event
+    app.event_from_json(parse_json(line) else unreachable("json"))
+
+fn step(mut i gfx.Input, lines List[str])
+    i = gfx.next_input(i, [ev(l) for l in lines])
+    held := i.down.map(|k| k.name()).join(",")
+    went := i.released.map(|k| k.name()).join(",")
+    new := i.pressed.map(|k| k.name()).join(",")
+    print("buttons {i.buttons} clicked {i.clicked} at {i.x},{i.y} down [{held}] pressed [{new}] released [{went}]")
+
+fn main()
+    mut i := gfx.idle()
+    step(mut i, [
+        "\{\"kind\":\"down\",\"x\":3,\"y\":4,\"text\":\"left\"}",
+        "\{\"kind\":\"click\",\"x\":3,\"y\":4,\"text\":\"left\"}",
+    ])
+    step(mut i, ["\{\"kind\":\"down\",\"x\":5,\"y\":4,\"text\":\"right\"}"])
+    step(mut i, ["\{\"kind\":\"up\",\"x\":6,\"y\":7,\"text\":\"left\"}"])
+    step(mut i, ["\{\"kind\":\"up\",\"x\":6,\"y\":7,\"text\":\"right\"}"])
+    step(mut i, [
+        "\{\"kind\":\"down\",\"x\":1,\"y\":1,\"text\":\"left\"}",
+        "\{\"kind\":\"up\",\"x\":1,\"y\":1,\"text\":\"left\"}",
+    ])
+    step(mut i, [])
+    # Shift and W, Shift let go first; then a digit whose shifted name differs.
+    step(mut i, ["\{\"kind\":\"key\",\"text\":\"W\",\"shift\":true,\"code\":87}"])
+    step(mut i, ["\{\"kind\":\"key\",\"text\":\"w\",\"repeat\":true,\"code\":87}"])
+    step(mut i, ["\{\"kind\":\"keyup\",\"text\":\"w\",\"code\":87}"])
+    step(mut i, ["\{\"kind\":\"key\",\"text\":\"!\",\"shift\":true,\"code\":49}"])
+    step(mut i, ["\{\"kind\":\"keyup\",\"text\":\"1\",\"code\":49}"])
+    # A host that gives no code.
+    step(mut i, ["\{\"kind\":\"key\",\"text\":\"A\"}", "\{\"kind\":\"key\",\"text\":\"left\"}"])
+    step(mut i, ["\{\"kind\":\"keyup\",\"text\":\"a\"}"])

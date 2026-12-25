@@ -447,6 +447,17 @@ fn qualified_muts(input List[Source]) Set[str]
                 f := src.prog.fns[k]
                 if takes_mut_self(f)
                     out.add("{t.name}.{f.name}")
+    # `Type.name(x)` of an own method that shares a trait's name (trait.res.3).
+    mut shared := Set[str]()
+    for src in input
+        for t in src.prog.traits
+            for k in t.methods
+                shared.add(src.prog.fns[k].name)
+    for src in input
+        for f in src.prog.fns
+            if f.within == ast.Within.TopLevel and shared.contains(f.name) and takes_mut_self(f)
+                if o := f.owner
+                    out.add("{o.name}.{f.name}")
     out
 
 ## `xs`, the arguments of `recv.n(...)`, with the first marked `mut` when the

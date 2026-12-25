@@ -12,12 +12,18 @@ $psi.FileName = $exe
 $psi.RedirectStandardInput = $true
 $psi.RedirectStandardOutput = $true
 $psi.UseShellExecute = $false
+# With a UTF-8 console, Windows PowerShell writes a byte-order mark to the host before the
+# first line; it is no part of the request (#3193). Without a console there is none to set.
+$console = $null
+try { $console = [Console]::InputEncoding; [Console]::InputEncoding = New-Object System.Text.UTF8Encoding $true } catch { }
 $p = [System.Diagnostics.Process]::Start($psi)
+if ($console) { try { [Console]::InputEncoding = $console } catch { } }
 function Expect($want) {
     $got = $p.StandardOutput.ReadLine()
     if ($got -ne $want) { [Console]::Error.WriteLine("audio-host smoke: wanted '$want', got '$got'"); $p.Kill(); exit 1 }
 }
 Expect 'ready'
+$p.StandardInput.WriteLine('clock'); Expect 'error no stream open'
 $p.StandardInput.WriteLine('bogus'); Expect 'error unknown request'
 $p.StandardInput.WriteLine('play 44100 1'); Expect 'done'
 $p.StandardInput.Close()

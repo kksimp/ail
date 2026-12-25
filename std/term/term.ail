@@ -257,6 +257,9 @@ fn mouse_event(ps str, down bool, mut out List[Event])
     if v.len() < 3
         return
     b := v[0]
+    # 128 and up are the buttons past the wheel (back and forward), which have no event.
+    if b >= 128
+        return
     which := b.bit_and(3)
     if b.bit_and(64) != 0
         if which == 0
@@ -343,6 +346,10 @@ fn char_key(d List[int], i int, alt bool, mut out List[Event]) int
         return d.len() - i
     mut cp := c.bit_and(mask)
     for k in 1..n
+        # not UTF-8: the byte alone is skipped, the next one is its own key
+        if d[i + k].bit_and(192) != 128
+            return 1
+    for k in 1..n
         cp = cp.shl(6).bit_or(d[i + k].bit_and(63))
     if cp <= 1114111 and (cp < 55296 or cp > 57343)
         out.push(Key(KeyCode.Text("{chr(cp)}"), ctrl: false, alt: alt, shift: false))
@@ -360,6 +367,12 @@ fn escape_at(d List[int], i int, mut out List[Event]) int
             j += 1
         if j >= d.len()
             return d.len() - i
+        if j == i + 2 and d[j] == 91
+            # The Linux console's F1 to F5: ESC [ [ A to ESC [ [ E.
+            if j + 1 < d.len() and d[j + 1] >= 65 and d[j + 1] <= 69
+                name := "f{d[j + 1] - 64}"
+                out.push(Key(key_code(name), ctrl: false, alt: false, shift: false))
+            return (d.len() - i).min(4)
         mut ps := ""
         start := i + 2
         for k in start..j
@@ -377,6 +390,15 @@ fn escape_at(d List[int], i int, mut out List[Event]) int
             out.push(Key(key_code(name), ctrl: false, alt: false, shift: false))
         return 3
     if n == 27
+        # Alt with a key that is itself a sequence: ESC ESC [ A.
+        if i + 2 < d.len() and (d[i + 2] == 91 or d[i + 2] == 79)
+            mut inner := List[Event]()
+            used := escape_at(d, i + 1, mut inner)
+            for ev in inner
+                match ev
+                    Key(k, ctrl, _, shift) => out.push(Key(k, ctrl: ctrl, alt: true, shift: shift))
+                    _ => out.push(ev)
+            return 1 + used
         out.push(Key(KeyCode.Escape, ctrl: false, alt: true, shift: false))
         return 2
     1 + char_key(d, i + 1, true, mut out)
@@ -390,6 +412,36 @@ fn parse_ints(d List[int]) List[Event]
         else
             i += char_key(d, i, false, mut out)
     out
+
+## Where the last sequence or character of `d` starts when the bytes end inside it, else `d.len()`.
+## `more` says that further bytes were waiting, so an ESC at the end is not the key alone.
+fn cut_at(d List[int], more bool) int
+    mut i := 0
+    while i < d.len()
+        c := d[i]
+        if c != 27
+            n := if c >= 240 then 4 elif c >= 224 then 3 elif c >= 192 then 2 else 1
+            if i + n > d.len()
+                return i
+            i += n
+            continue
+        start := i
+        while i < d.len() and d[i] == 27
+            i += 1
+        if i >= d.len()
+            return if more then start else i
+        if d[i] == 91
+            i += 1
+            if i < d.len() and d[i] == 91
+                i += 1
+            while i < d.len() and (d[i] < 64 or d[i] > 126)
+                i += 1
+            i += 1
+        elif d[i] == 79
+            i += 2
+        if i > d.len()
+            return start
+    i
 
 ## The events the bytes `data` (read from a terminal) stand for, in order
 ## (std.term.2-3). A sequence cut off at the end of `data` is dropped. A lone
@@ -481,18 +533,23 @@ fn wait_input(ms int) bool
         mem.free(fds)
         n > 0
 
+## The most bytes one read takes.
+CHUNK := 256
+## How long the rest of a cut sequence may take to come, in milliseconds.
+REST_MS := 50
+
 fn read_chunk() List[int]
     mut out := List[int]()
     unsafe
-        buf := mem.alloc(256, 0.to_u8())
+        buf := mem.alloc(CHUNK, 0.to_u8())
         mut n := 0
         if is_windows()
             got := mem.alloc(8, 0.to_u8())
-            if ReadFile(win_in(), buf, 256.to_i32(), got, mem.null()) != 0
+            if ReadFile(win_in(), buf, CHUNK.to_i32(), got, mem.null()) != 0
                 n = word_at(got)
             mem.free(got)
         else
-            n = read(0, buf, 256)
+            n = read(0, buf, CHUNK)
         for i in 0..n
             out.push(buf.offset(i).read().to_int())
         mem.free(buf)
@@ -529,6 +586,8 @@ pub struct Term
     queue List[Event]
     asked int
     alt bool
+    ## Bytes read that end inside a sequence or a character.
+    held List[int] = []
 
 ## Puts the terminal in raw mode and on the alternate screen (std.term.5).
 ## `mouse` also asks for mouse events. Raw mode turns off output processing
@@ -662,11 +721,18 @@ pub fn Term.poll(mut self, ms int) Event?
                 return none
             if left > CHECK_MS
                 left = CHECK_MS
+        if not self.held.is_empty() and not wait_input(REST_MS)
+            # Nothing follows: the cut sequence gives no event, as in `parse`.
+            self.held = []
         if wait_input(left)
             chunk := read_chunk()
             if chunk.is_empty()
                 return none
-            for ev in parse_ints(chunk)
+            mut d := self.held
+            d.extend(chunk)
+            cut := cut_at(d, chunk.len() == CHUNK)
+            self.held = d[cut..]
+            for ev in parse_ints(d[..cut])
                 match ev
                     Resize(c, r) => self.note_size(c, r)
                     _ => self.queue.push(ev)
