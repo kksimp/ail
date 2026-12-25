@@ -72,9 +72,11 @@ fn Lower.moves_place(self, e ast.Expr, target List[str], cell bool) bool
             target,
             cell,
         )
-        Method(recv, _, _, args) =>
+        Method(recv, name, _, args) =>
+            # `xs.contains(v)` only reads what it is called on.
+            reads := self.plain_builtin(recv) and not ELEM_MUTS.contains(name)
             cell and not self.plain_builtin(recv)
-                or self.rhs_touches(e, target)
+                or (if reads then self.mut_arg_overlaps(args, target) else self.rhs_touches(e, target))
                 or self.moves_place(recv, target, cell)
                 or self.args_move(args, target, cell)
         Binary(_, a, b, _) => self.moves_place(a, target, cell) or self.moves_place(b, target, cell)
@@ -249,7 +251,9 @@ fn Lower.hoist_touching_args(
     for k in 0..args.len()
         mut a := args[k]
         if a.label == none and not a.mutable and not is_literal(a.value) and not is_closure(a.value)
-            if self.stays_put(a.value, args, k, false)
+            if self.in_fresh_call(a.value)
+                a.value = self.hoist_value(a.value)?
+            elif self.stays_put(a.value, args, k, false)
                 a.value = self.hoist_place(a.value)?
             elif self.stays_put(a.value, args, k, true) and self.passed_alone(a.value, p, args)
                 a.value = self.hoist_apart(a.value)?
@@ -292,6 +296,11 @@ fn Lower.only_reads(self, e ast.Expr, target List[str]) bool
         Unary(_, x, _) => self.only_reads(x, target)
         Member(x, _, _) => self.only_reads(x, target)
         Index(a, b, _) => self.only_reads(a, target) and self.only_reads(b, target)
+        # A function changes what it is given with `mut`, and what a `ref` reaches; a bare `f(..)` may be a
+        # `mut self` method.
+        Call(_, args, _) => not self.rhs_touches(e, target) and args.all(
+            |a| self.only_reads(a.value, target),
+        )
         _ => not self.moves_place(e, target, false)
 
 ## Whether the place `e` overlaps neither the receiver at `recv` nor a `mut` argument, which the call may
@@ -309,7 +318,7 @@ fn Lower.hoist_apart(mut self, e ast.Expr) ast.Expr?
     Name(name, expr_pos(e))
 
 fn Lower.apart_if_held(mut self, e ast.Expr, v Val) int
-    if self.held_outside(e) then self.apart(e, v, true) else v.id
+    if self.held_outside(e) then self.apart(e, v) else v.id
 
 fn is_closure(e ast.Expr) bool
     match e
@@ -345,5 +354,5 @@ fn Lower.operand_apart(mut self, e ast.Expr, v Val, later ast.Expr) Val
         return v
     # Inside a cell: only when this function, or one it calls, writes there (lower_refalias.ail).
     if self.held_outside(e)
-        return Val(id: self.apart(e, v, true), ty: v.ty)
+        return Val(id: self.apart(e, v), ty: v.ty)
     if is_place(e) then self.own_result(v) else v
