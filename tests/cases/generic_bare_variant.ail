@@ -1,0 +1,113 @@
+# A variant with no fields of a generic enum, written bare, takes its type from the other
+# arguments wherever it stands (gen.infer.1).
+enum Tree[T]
+    Leaf
+    Node(left Tree[T], v T, right Tree[T])
+
+enum Chain[T]
+    End
+    Link(a Chain[T], b Chain[T]?, c T)
+
+fn Tree[T Ord].insert(self, x T) Tree[T]
+    match self
+        Leaf => Tree.Node(left: Tree.Leaf, v: x, right: Tree.Leaf)
+        Node(l, v, r) =>
+            if x < v
+                Tree.Node(left: l.insert(x), v: v, right: r)
+            else
+                Tree.Node(left: l, v: v, right: r.insert(x))
+
+fn walk[T](t Tree[T], mut out List[T])
+    match t
+        Leaf => return
+        Node(l, v, r) =>
+            walk(l, mut out)
+            out.push(v)
+            walk(r, mut out)
+
+fn sorted_by_tree[T Ord](xs List[T]) List[T]
+    mut t := Tree[T].Leaf
+    for x in xs
+        t = t.insert(x)
+    mut out := List[T]()
+    walk(t, mut out)
+    out
+
+struct Box[T]
+    tree Tree[T]
+    v T
+
+fn Box.of(tree Tree[T], v T) Box[T]
+    Box(tree: tree, v: v)
+
+struct Host
+    name str
+
+fn Host.show[T](self, t Tree[T], v T) str
+    "{self.name}: {t} {v}"
+
+fn text[T](t Tree[T], v T) str
+    "{t} {v}"
+
+fn texts[T](ts List[Tree[T]], v T) str
+    "{ts} {v}"
+
+fn pair[T](p (Tree[T], T?), v T) str
+    "{p} {v}"
+
+fn said(n int) int
+    print("said {n}")
+    n
+
+fn one() Tree[int]
+    Tree.Node(left: Tree.Leaf, v: 1, right: Tree.Leaf)
+
+# Where an optional of the type is wanted, `T` is told by it too (type.opt.5).
+fn leaf() Tree[int]?
+    Tree.Leaf
+
+struct Bag[T]
+    xs List[T]
+
+fn bag() Bag[int]?
+    Bag(xs: [])
+
+fn shown(t Tree[str]?) str
+    "{t}"
+
+struct Holder
+    t Tree[int]?
+    b Bag[str]?
+
+fn main()
+    print(sorted_by_tree([3, 1, 2]))
+    print(sorted_by_tree(["b", "c", "a"]))
+    print(sorted_by_tree([(2, 'x'), (1, 'y')]))
+    print(one())
+    print(text(Tree.Leaf, said(3)))
+    print(text(Tree.Leaf, "x"))
+    print(texts([Tree.Leaf], 1.5))
+    print(pair((Tree.Leaf, none), true))
+    print(pair((Tree.Leaf, 4), 3))
+    print(Box(tree: Tree.Leaf, v: 7))
+    print(Box.of(Tree.Leaf, "y"))
+    print(Host(name: "h").show(Tree.Leaf, 8))
+    print(Chain.Link(a: Chain.End, b: Chain.End, c: Chain.Link(a: Chain.End, b: none, c: 5)))
+    t := Tree.Node(
+        left: Tree.Node(left: Tree.Leaf, v: 1, right: Tree.Leaf),
+        v: said(2),
+        right: Tree.Leaf,
+    )
+    print(t)
+    print(leaf())
+    print(bag())
+    print(shown(Tree.Leaf))
+    print(Holder(t: Tree.Leaf, b: Bag(xs: [])))
+    mut u := leaf()
+    u = none
+    u = Tree.Leaf
+    print(u)
+    mut us := List[Tree[int]?]()
+    us.push(Tree.Leaf)
+    us.push(none)
+    print(us)

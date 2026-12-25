@@ -964,7 +964,11 @@ cfg := parse(text)? "parsing config file"
 ## Traps
 
 **err.trap.1** — A trap stops the task in which it occurs. Deferred cleanup in
-that task runs. The trap cannot be intercepted within that task. *(ADR 0047)*
+that task runs. The trap cannot be intercepted within that task. A trap raised
+inside the runtime or `std` (an overflowing `sum`, a `slice` out of bounds, a
+`std` call's precondition) is the same trap. What ends the whole program instead,
+from any task: running out of memory or past a run limit (`run.limit.1` to
+`run.limit.3`) and a deadlock (`conc.task.7`). *(ADR 0047)*
 
 ```ail norun rules=err.trap.1
 fn main()

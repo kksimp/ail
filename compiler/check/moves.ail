@@ -10,6 +10,8 @@ struct MovedAt
     at ast.Pos
     rule str
     certain bool
+    ## The name reads a part or an element in its place, which may be gone (uniqloop.ail).
+    lent bool
 
 ## The moved bindings on the current path; `live` is false when no path
 ## reaches here.
@@ -58,22 +60,35 @@ struct LoopFlow
     at ast.Pos
 
 struct Mover
-    moves Map[int, str]
+    moves Map[int, Moved]
     flow Flow
     ## Names in scope, innermost last (statements never shadow: expr.bind.4).
     names_in List[str]
     loops List[LoopFlow]
     ## Inside a deferred statement (own.defer.3).
     deferred bool
+    ## The loops over unique elements, the names for unique parts and the calls of `mut self` methods of unique
+    ## types, by position; and the loops and parts being walked (uniqloop.ail).
+    lent_at Set[int]
+    lent List[LentLoop]
     found List[Diag]
 
-pub fn check_moves(prog ast.Program, moved List[Moved]) List[Diag]
-    if moved.len() == 0
+pub fn check_moves(prog ast.Program, moved List[Moved], lent_at Set[int]) List[Diag]
+    if moved.len() == 0 and lent_at.len() == 0
         return []
-    mut moves := Map[int, str]()
+    mut moves := Map[int, Moved]()
     for m in moved
-        moves[pos_key(m.pos)] = m.rule
-    mut w := Mover(moves: moves, flow: dead(), names_in: [], loops: [], deferred: false, found: [])
+        moves[pos_key(m.pos)] = m
+    mut w := Mover(
+        moves: moves,
+        flow: dead(),
+        names_in: [],
+        loops: [],
+        deferred: false,
+        lent_at: lent_at,
+        lent: [],
+        found: [],
+    )
     for f in prog.fns
         body := f.body else continue
         w.flow = fresh()
@@ -140,7 +155,7 @@ fn Mover.stmt(mut self, s ast.Stmt)
             self.names_in = self.names_in[..mark]
             self.flow = saved_flow
             self.loops = saved_loops
-        Assign(target, op, value, _) =>
+        Assign(target, op, value, apos) =>
             self.expr(value)
             if n := whole_name(target)
                 # A whole binding gets a new value; `x += 1` reads it first.
@@ -149,16 +164,31 @@ fn Mover.stmt(mut self, s ast.Stmt)
                 self.flow = forget(self.flow, n)
             else
                 self.expr(target)
+            if op == none and self.lent.len() > 0
+                self.lent_assign(target, apos)
         While(c, body, wpos) =>
             self.expr(c)
-            self.loop_body(body, none, wpos)
+            self.loop_body(body, none, c, wpos)
         Unsafe(body, _) => self.block(body)
         With(mutex, _, _, body, _) =>
             self.expr(mutex)
             self.block(body)
         For(_, var, _, _, iter, body, fpos) =>
             self.expr(iter)
-            self.loop_body(body, var, fpos)
+            held := if self.lent_at.contains(pos_key(fpos)) then lent_loop(
+                var,
+                iter,
+                body,
+                self.lent.len(),
+            ) else none
+            if l := held
+                self.lent.push(l)
+                self.names_in.push(l.mark)
+            self.loop_body(body, var, none, fpos)
+            if l := held
+                self.lent.pop()
+                self.names_in.pop()
+                self.flow = forget(self.flow, l.mark)
         Break(_, target) =>
             st := self.flow
             self.flow = dead()
@@ -217,7 +247,7 @@ fn Mover.loop_index(self, target ast.Pos?) int
         return -1
     self.loops.len() - 1
 
-fn Mover.loop_body(mut self, body List[ast.Stmt], var str?, at ast.Pos)
+fn Mover.loop_body(mut self, body List[ast.Stmt], var str?, cond ast.Expr?, at ast.Pos)
     entry := self.flow
     mark := self.names_in.len()
     if v := var
@@ -235,6 +265,19 @@ fn Mover.loop_body(mut self, body List[ast.Stmt], var str?, at ast.Pos)
             if outer.contains(n) and not (entry.live and entry.names.contains(n))
                 again.push(Again(name: n, at: back.names[n]))
         for a in again.sorted(by: |a| a.at.at.line * 100000 + a.at.at.col)
+            if a.name.starts_with("#loop")
+                self.found.push(
+                    new_diag(
+                        "own.uniq.9",
+                        a.at.at,
+                        "this may release elements that the loop still goes on to, and they are unique",
+                    ).with_help("`break` or `return` after it, or collect what to take out and do it after the loop"),
+                )
+                continue
+            if a.at.lent
+                round := LoopFlow(breaks: dead(), continues: dead(), outer: mark, at: at)
+                self.next_round(body, cond, var, a, entry, round)
+                continue
             self.found.push(
                 new_diag(
                     "own.move.4",
@@ -282,13 +325,17 @@ fn Mover.use_name(mut self, n str, at ast.Pos)
             text = "`{n}` is used after it was moved"
             note = "moved here"
             rule = m.rule
-        self.found.push(
-            new_diag(rule, at, text)
-                .with_note(m.at, note)
-                .with_help("use `{n}` before the move, or give it a new value with `{n} = ...` first"),
-        )
+        mut help := "use `{n}` before the move, or give it a new value with `{n} = ...` first"
+        if m.lent
+            in_list := m.rule == "own.uniq.9"
+            kind := if in_list then "an element in its place in the list or map" else "a part of the matched value, in its place"
+            text = "`{n}` is {kind}, and may have been released before this use"
+            note = "released, replaced or taken out here"
+            rule = m.rule
+            help = "read what you need from `{n}` into a variable before that line"
+        self.found.push(new_diag(rule, at, text).with_note(m.at, note).with_help(help))
         return
-    if rule := self.moves.get(pos_key(at))
+    if m := self.moves.get(pos_key(at))
         if self.deferred
             self.found.push(
                 new_diag(
@@ -298,7 +345,12 @@ fn Mover.use_name(mut self, n str, at ast.Pos)
                 ).with_help("move it in an ordinary statement at the end of the block"),
             )
             return
-        self.flow.names[n] = MovedAt(at: at, rule: rule, certain: true)
+        self.flow.names[n] = MovedAt(at: at, rule: m.rule, certain: true, lent: false)
+        self.lent_moved(n, at, true)
+        # A part takes the whole with it.
+        for w in m.wholes
+            if not self.flow.names.contains(w)
+                self.flow.names[w] = MovedAt(at: at, rule: m.rule, certain: true, lent: false)
 
 fn Mover.exprs(mut self, es List[ast.Expr])
     for e in es
@@ -329,15 +381,19 @@ fn Mover.expr(mut self, e ast.Expr)
             for en in entries
                 self.expr(en.key)
                 self.expr(en.value)
-        Call(callee, args, _) =>
+        Call(callee, args, cpos) =>
             if whole_name(callee) == none
                 self.expr(callee)
             for a in args
                 self.expr(a.value)
-        Method(recv, _, _, args) =>
+            self.lent_args(args, cpos)
+        Method(recv, name, npos, args) =>
             self.expr(recv)
             for a in args
                 self.expr(a.value)
+            self.lent_call(recv, name, args, npos)
+            self.lent_args(args, npos)
+            self.lent_self(recv, npos)
         Member(recv, _, _) => self.expr(recv)
         Unary(_, operand, _) => self.expr(operand)
         NewRef(value, _) => self.expr(value)
@@ -365,15 +421,19 @@ fn Mover.expr(mut self, e ast.Expr)
         If(branches, els, _, _) => self.if_flow(branches, els)
         Match(scrutinee, arms, _) =>
             self.expr(scrutinee)
-            start := self.flow
+            mut start := self.flow
             mut out := dead()
             for arm in arms
                 self.flow = start
                 mark := self.names_in.len()
                 self.pattern(arm.pat)
+                before := self.lend_parts(scrutinee, arm.pat)
                 if g := arm.guard
                     self.expr(g)
+                    # A guard that is false goes on with the next arm (expr.match.11).
+                    start = join(start, self.flow)
                 self.block(arm.body)
+                self.end_lent(before)
                 self.names_in = self.names_in[..mark]
                 out = join(out, self.flow)
             self.flow = if arms.len() == 0 then start else out

@@ -9,9 +9,10 @@
 ## entry. Code without `defer` or unique values registers nothing.
 ##
 ## Known gaps: a `defer` sees its locals' values as they were when it was
-## reached, a unique local assigned a new value isn't released by a trap, a
-## `defer` that can't be lowered on its own does nothing on a trap, and a chunk
-## of a parallel loop registers nothing.
+## reached, a `defer` that can't be lowered on its own does nothing on a trap, and a
+## chunk of a parallel loop, the body of a generator, a value still on its way into
+## a call or a literal and the other parts of a value that a `match` arm took
+## apart register nothing.
 use ast
 
 struct Unwind
@@ -34,7 +35,9 @@ fn new_unwind() Unwind
     Unwind(counts: [], idx: {}, jobs: [])
 
 fn Lower.unwind_live(self) bool
-    not is_rt
+    # A generator's body stops at each `yield` with its blocks open, and its caller goes on: entries of the two
+    # would be popped in the wrong order.
+    not is_rt and gen_lower.elem == none
 
 ## A block begins.
 fn Lower.unwind_enter(mut self)
@@ -80,6 +83,12 @@ fn Lower.unwind_own(mut self, key str)
 fn Lower.unwind_disarm(mut self, key str)
     vk := unw.idx.get("{fname}|{key}") else return
     call("rt.unwind_disarm", [read_var(vk, cur)], Ty.Unit)
+
+## The owned local `key` holds a new value: a trap releases that one.
+fn Lower.unwind_renew(mut self, key str)
+    vk := unw.idx.get("{fname}|{key}") else return
+    f := self.fn_word("drop.{var_ty[key].name()}")
+    call("rt.unwind_renew", [read_var(vk, cur), f, read_var(key, cur)], Ty.Unit)
 
 ## The address of function `name`, as an `int` for the runtime.
 fn Lower.fn_word(mut self, name str) int

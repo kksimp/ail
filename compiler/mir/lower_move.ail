@@ -70,6 +70,7 @@ fn Lower.bind_let(mut self, name str, mutable bool, value ast.Expr, v Val)
         declare(name, v.ty, v.id)
         key := lookup(name) else return
         borrowed.add(key)
+        self.note_from(name, src)
         facts.stable.add("{fname}|{key}")
         if fixed
             facts.fixed.add("{fname}|{key}")
@@ -187,6 +188,7 @@ fn Lower.note_for_var(mut self, var str, iter ast.Expr, elem Ty, copied bool, bo
         return
     if not copied
         self.lend(iter)
+        self.note_from(var, iter)
     if not copied and not self.fixed_place(iter)
         root := path_root(iter) else return
         rkey := lookup(root) else return
@@ -540,6 +542,27 @@ fn Lower.of_fresh_call(self, e ast.Expr, t Ty) bool
                 _ => false
         _ => false
 
+## Whether `e` is a field or an element, at any depth, of what a function or a method of the program just
+## returned: nothing else holds it, or can change it.
+fn Lower.in_fresh_call(self, e ast.Expr) bool
+    r := match e
+        Member(r, _, _) => r
+        Index(r, ix, _) =>
+            if is_range(ix)
+                return false
+            r
+        _ => return false
+    if shared_ty(self.recv_ty(r) else return false)
+        return false
+    match r
+        Call(callee, _, _) =>
+            match callee
+                Name(n, _) => self.lookup(n) == none
+                _ => false
+        Method(recv, n, at, _) => self.user_method(recv, n, at)
+        Member | Index => self.in_fresh_call(r)
+        _ => false
+
 ## Whether the value of `e` can be an object that something else still holds: a place, or the
 ## stored element a method hands out (`hands_out`), through `?` or `else` (own.val.1).
 fn aliases_place(e ast.Expr) bool
@@ -623,4 +646,5 @@ fn Lower.note_bound_borrowed(mut self, name str, cond ast.Cond, failable bool)
             ty := var_ty.get(key) else return
             if not is_plain_call(x) and not is_uniq(ty)
                 borrowed.add(key)
+                self.note_bound_from(name, x)
         _ => return

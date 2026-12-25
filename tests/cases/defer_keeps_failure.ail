@@ -1,0 +1,140 @@
+# A failure on its way out of a function outlives the calls in its deferred statements (err.prop.1, own.defer.1).
+# `note` calls something that fails and handles it.
+fn half(n int) int ! str
+    if n % 2 == 1
+        return "odd {n}"
+    n / 2
+
+fn note(n int)
+    print("note {half(n) else 7}")
+
+fn a(n int) int ! str
+    defer note(3)
+    if n == 1
+        return "one"
+    n
+
+fn b(n int) int ! str
+    defer note(3)
+    half(n)?
+
+fn c(xs List[int], n int) int ! str
+    defer note(3)
+    xs.get(n)? "no {n}"
+
+fn d(xs List[int], n int) !int
+    defer note(3)
+    xs.get(n)?
+
+fn e(xs List[int], n int) int ! Fail
+    defer note(3)
+    xs.get(n)? "none at {n}"
+
+fn f(n int) int ! Fail
+    defer note(3)
+    if n == 1
+        return Fail(msg: "one")
+    n
+
+fn g(n int) int ! str
+    defer note(4)
+    half(n)
+
+fn h(n int) int ! str
+    if n > 0
+        defer note(3)
+        return "deep {n}"
+    n
+
+fn main()
+    if v := a(1)
+        print("a {v}")
+    else err
+        print("a failed: {err}")
+    if v := a(2)
+        print("a {v}")
+    else err
+        print("a failed: {err}")
+    if v := b(5)
+        print("b {v}")
+    else err
+        print("b failed: {err}")
+    if v := b(4)
+        print("b {v}")
+    else err
+        print("b failed: {err}")
+    if v := c([1], 3)
+        print("c {v}")
+    else err
+        print("c failed: {err}")
+    if v := c([1], 0)
+        print("c {v}")
+    else err
+        print("c failed: {err}")
+    if v := d([1], 3)
+        print("d {v}")
+    else err
+        print("d failed: {err}")
+    if v := d([1], 0)
+        print("d {v}")
+    else err
+        print("d failed: {err}")
+    if v := e([1], 3)
+        print("e {v}")
+    else err
+        print("e failed: {err}")
+    if v := e([1], 0)
+        print("e {v}")
+    else err
+        print("e failed: {err}")
+    if v := f(1)
+        print("f {v}")
+    else err
+        print("f failed: {err}")
+    if v := f(2)
+        print("f {v}")
+    else err
+        print("f failed: {err}")
+    if v := g(5)
+        print("g {v}")
+    else err
+        print("g failed: {err}")
+    if v := g(4)
+        print("g {v}")
+    else err
+        print("g failed: {err}")
+    if v := h(1)
+        print("h {v}")
+    else err
+        print("h failed: {err}")
+    if v := h(0)
+        print("h {v}")
+    else err
+        print("h failed: {err}")
+    print("{unit(5)} {unit(4)} {inner(5)} {inner(4)}")
+
+fn chk(n int) ! Fail
+    if n % 2 == 1
+        return Fail(msg: "chk {n}")
+
+fn u(n int) ! Fail
+    defer note(3)
+    chk(n)?
+
+fn unit(n int) str
+    u(n) else e
+        return "{e}"
+    "fine"
+
+fn w(n int) int ! str
+    y := if n > 1
+        defer note(3)
+        half(n)?
+    else
+        3
+    y
+
+fn inner(n int) str
+    x := w(n) else e
+        return "{e}"
+    "{x}"

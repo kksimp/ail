@@ -44,9 +44,9 @@ of ASCII letters, digits and `-`, or letters and digits of any script, and does 
 `--` in its third and fourth place (except `xn--`). A label that starts with `xn--` must be the Punycode of
 something non-ASCII that `to_ascii` would accept, written back the same. The ASCII form is at most 253 characters,
 and one trailing `.` is kept. A text of more than 254 characters is `TooLong` before its labels are read. Uppercase non-ASCII letters are lower-cased first. Digits, letters of every script
-and combining marks are accepted without the IDNA 2008 tables: controls, spaces, punctuation, symbols, fullwidth
-forms and emoji are rejected (`BadIdna`), and so are ASCII characters other than letters, digits and `-`
-(`BadChar`). The text should be in Unicode normalisation form NFC, and no compatibility mapping (UTS 46 `ǆ` to
+and combining marks are accepted without the IDNA 2008 tables, by their Unicode category: controls, spaces,
+punctuation (but `・`, `͵`, `׳` and `״`), symbols, fullwidth forms, emoji and code points not assigned are rejected
+(`BadIdna`), and so are ASCII characters other than letters, digits and `-` (`BadChar`). The text should be in Unicode normalisation form NFC, and no compatibility mapping (UTS 46 `ǆ` to
 `dž`) is applied. `to_unicode(domain str) str ! ValidateError` checks the name as `to_ascii` does and decodes each
 `xn--` label; `is_domain(domain str) bool` says whether `to_ascii` succeeds. *(ADR 1297)*
 

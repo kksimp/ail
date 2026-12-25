@@ -608,6 +608,9 @@ fn stack_top(p int, k int) int
 ## The loop of worker `idx`: run queued tasks, sleep on `seq` when there are
 ## none. Entered by `clone` and by `restart` after a trap.
 fn worker_main(idx int)
+    if idx >= GCH_IDX
+        gch_main(idx - GCH_IDX)
+        return
     p := load64(global(TASKS))
     # A task whose stack ran out: `on_trap` left its cleanups to run here.
     cut := load64(p + P_CUR + SLOT_SZ * idx)
@@ -719,7 +722,7 @@ fn worker_main(idx int)
             # cap holds back from a queued task: it goes on to sleep counted idle, or the
             # workers would all spin here counted running and none take the task (a parked
             # waiter leaves the pool one thread over its cap, #2517).
-            if hs(H_MARKING) != 0 and rec == 0
+            if (hs(H_MARKING) != 0 or hs(H_SWTOP) != 0) and rec == 0
                 unlock(p + P_LOCK)
                 if gc_inc_help(p + P_HEAD)
                     continue
@@ -2525,6 +2528,18 @@ fn gc_held_threads() int
     n := load64(load64(global(TASKS)) + P_TARGET)
     if n < 1 then 1 else n
 
+## Whether at most one of the pool's workers has a task or a chunk of a region
+## in hand (its `P_CUR` word, read without the pool's lock: a wrong answer only
+## picks the other pace). The others sleep, and mark once a low-pause mark
+## starts (`gc_inc_help`), so the mark may be given more time (gc_inc.ail, ADR 1764).
+fn gc_pool_quiet() bool
+    p := load64(global(TASKS))
+    mut busy := 0
+    for k in 0..load64(p + P_LIVE)
+        if atomic_load(p + P_CUR + SLOT_SZ * k) != 0
+            busy += 1
+    busy <= 1
+
 ## Ask every other thread to park and wait until each has. A thread that
 ## computes without reaching the runtime delays the collection, nothing else.
 fn gc_stop_world()
@@ -2552,7 +2567,10 @@ fn gc_stop_world()
 ## to `gc_drain` on this thread. Idle workers sleep on the pool's `seq`
 ## word, so they are woken too; they see the phase as they leave the wait.
 fn gc_par_mark() bool
-    if load64(global(MULTI)) == 0 or hs(26) != 0 or hs(H_TOP) - hs(H_BASE) < GCP_MIN_HEAP
+    # One thread so far: the mark helpers, if the program has earned them (gc_help.ail).
+    if load64(global(MULTI)) == 0
+        return gch_mark()
+    if hs(26) != 0 or hs(H_TOP) - hs(H_BASE) < GCP_MIN_HEAP
         return false
     p := load64(global(TASKS))
     if load64(p + P_LIVE) == 0 or load64(p + P_DET + D_MODE) != 0

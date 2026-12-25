@@ -27,6 +27,19 @@ pub struct Window
     cell_w float
     mods Modifiers
     queue List[Event]
+    ## The canvas's size in points, as the host last said it.
+    wide float = 0.0
+    high float = 0.0
+    ## Whether the host reports presses and releases (`down`, `up`), so that a
+    ## `click` repeats a press; the button held and the cell it was last in.
+    presses bool = false
+    held MouseButton? = none
+    at_col int = 0
+    at_row int = 0
+    ## Points scrolled that do not make a line yet.
+    part float = 0.0
+    ## Set by a new font size: the next event may be a `Resize`.
+    refits bool = false
     to_host Channel[str]
     from_host Channel[str]
 
@@ -219,6 +232,8 @@ pub fn open(title str, cols int, rows int) Window ! UiError
         ev := app.event_from_json(j)
         if ev.kind == app.EventKind.Resize
             w.cell_w = ev.cell_w
+            w.wide = ev.dx
+            w.high = ev.dy
             seen = true
     if not seen
         return UiError(kind: NoDisplay, message: "the window host exited")
@@ -369,34 +384,69 @@ fn Window.decode(mut self, line str) Event?
             alt: ev.alt,
             shift: ev.shift,
         )
-    if ev.kind == app.EventKind.Click
-        button := if ev.text
-            == "right" then MouseButton.Right else if ev.text
-            == "left" then MouseButton.Left else MouseButton.Middle
-        return Event.Mouse(
-            col: (ev.x / self.cw()).to_int(),
-            row: (ev.y / self.ch()).to_int(),
-            button: button,
-            kind: MouseKind.Down,
-        )
+    if ev.kind == app.EventKind.Down
+        self.presses = true
+        self.held = button_of(ev.text)
+        return self.mouse(ev, button_of(ev.text), MouseKind.Down)
+    if ev.kind == app.EventKind.Up
+        self.held = none
+        return self.mouse(ev, button_of(ev.text), MouseKind.Up)
+    if ev.kind == app.EventKind.Click and not self.presses
+        return self.mouse(ev, button_of(ev.text), MouseKind.Down)
+    if ev.kind == app.EventKind.Move
+        button := self.held else return none
+        if cells(ev.x, self.cw()) == self.at_col and cells(ev.y, self.ch()) == self.at_row
+            return none
+        return self.mouse(ev, button, MouseKind.Drag)
     if ev.kind == app.EventKind.Scroll
-        lines := (ev.dy / self.ch()).round().to_int()
+        mut lines := (ev.dy / self.ch()).round().to_int()
+        if lines != 0
+            self.part = 0.0
+            return Event.Scroll(lines)
+        # A slow trackpad sends less than a line at a time: it adds up.
+        if self.part * ev.dy < 0.0
+            self.part = 0.0
+        self.part += ev.dy
+        lines = (self.part / self.ch()).to_int()
         if lines == 0
             return none
+        self.part -= lines.to_float() * self.ch()
         return Event.Scroll(lines)
     if ev.kind == app.EventKind.Resize
         if ev.cell_w > 0.0
             self.cell_w = ev.cell_w
-        nc := bounded((ev.dx / self.cw()).to_int())
-        nr := bounded((ev.dy / self.ch()).to_int())
-        if nc == self.cols and nr == self.rows
-            return none
-        self.resize_grid(nc, nr)
-        return Event.Resize(cols: nc, rows: nr)
+        self.wide = ev.dx
+        self.high = ev.dy
+        return self.refit()
     if ev.kind == app.EventKind.Close
         self.shut()
         return Event.Close
     none
+
+## `Resize` when another number of cells fits the canvas than the grid has; the
+## grid takes the new size.
+fn Window.refit(mut self) Event?
+    nc := bounded(cells(self.wide, self.cw()))
+    nr := bounded(cells(self.high, self.ch()))
+    if nc == self.cols and nr == self.rows
+        return none
+    self.resize_grid(nc, nr)
+    Event.Resize(cols: nc, rows: nr)
+
+fn Window.mouse(mut self, ev app.Event, button MouseButton, kind MouseKind) Event
+    self.at_col = cells(ev.x, self.cw())
+    self.at_row = cells(ev.y, self.ch())
+    Event.Mouse(col: self.at_col, row: self.at_row, button: button, kind: kind)
+
+fn button_of(name str) MouseButton
+    if name
+        == "right" then MouseButton.Right elif name
+        == "left" then MouseButton.Left else MouseButton.Middle
+
+## The whole cells of `size` points in `points`; a thousandth of a cell is the
+## rounding of the product that made `points`.
+fn cells(points float, size float) int
+    (points / size + 0.001).floor().to_int()
 
 fn bounded(n int) int
     if n < 1
@@ -442,6 +492,10 @@ pub fn Window.next_event(mut self) Event
             ev := self.queue[0]
             self.queue = self.queue[1..]
             return ev
+        if self.live and self.refits
+            self.refits = false
+            if ev := self.refit()
+                return ev
         if not self.live
             return Event.Close
         line := self.from_host.recv() else
@@ -457,6 +511,10 @@ pub fn Window.poll_event(mut self) Event?
             ev := self.queue[0]
             self.queue = self.queue[1..]
             return ev
+        if self.live and self.refits
+            self.refits = false
+            if ev := self.refit()
+                return ev
         if not self.live
             return Event.Close
         if not chan_ready(self.from_host)
@@ -483,11 +541,12 @@ pub fn Window.set_font_size(mut self, px int)
     mut best := 20
     mut gap := 1000
     for n in [10, 12, 13, 14, 15, 18, 20, 24, 26, 28, 30, 36, 40]
-        d := if n > self.px then n - self.px else self.px - n
+        d := (n - px).abs()
         if d < gap
             gap = d
             best = n
     self.px = best
+    self.refits = true
 
 ## std.ui.15: a window opens at 20.
 pub fn Window.font_size(self) int
