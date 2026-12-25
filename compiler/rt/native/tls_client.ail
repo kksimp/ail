@@ -244,7 +244,11 @@ fn tc_raw_write(o int, p int, n int) int
             continue
         if r != -11 and r != -35 and r != 0
             return r
+        # The caller may hold the TLS write lock (and HTTP/2's): the task parks all the
+        # same, so that a peer that reads slowly holds no thread.
+        held := park_unhold()
         w := net_wait(fd, 4, load64(o + NET_TIMEOUT))
+        park_hold(held)
         if load64(o + NET_FD) != fd
             return -9
         if w == 0
@@ -395,7 +399,7 @@ fn tc_wlock(st int)
         if det_on()
             det_relax()
         elif c == 2 or atomic_cas(w, 1, 2) != 0
-            park_futex_for(w, 2, 20)
+            park_lock_wait(w, 2, 20)
         c = atomic_cas(w, 0, 2)
     park_hold(1)
 
