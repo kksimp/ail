@@ -4318,8 +4318,14 @@ fn Metal.settle(mut self) ! MetalError
             # The passes inside one encoder have no times of their own.
             cost.gpu_ms = shadow_ms + main_ms
             cost.shadows_ms = shadow_ms
+            # Measuring only: the span older versions gave, from the shadow
+            # map's start to the main pass's end, with the wait between them.
+            span_ms := (gpu_seconds(command, self.time_to) - gpu_seconds(if first != 0 then first else command, self.time_from))
+                * 1000.0
+            if (env.get("AIL_3D_OLD_CLOCK") else "") == "1"
+                cost.gpu_ms = span_ms
             if self.clocks
-                io.eprint("std.gfx3d clocks, ms: gpu {shadow_ms + main_ms:.2} of it the shadow map {shadow_ms:.2}")
+                io.eprint("std.gfx3d clocks, ms: gpu {shadow_ms + main_ms:.2} of it the shadow map {shadow_ms:.2}, old span {span_ms:.2}")
             self.timings = cost
         # The frame's sample moves the eye (std.gfx3d.77).
         if how := self.meter_how
