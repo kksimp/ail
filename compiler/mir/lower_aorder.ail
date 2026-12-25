@@ -206,9 +206,49 @@ fn Lower.hoist_owned(mut self, e ast.Expr, want Ty?) ast.Expr?
         own = Val(id: self.own_as(e, v, t, expr_pos(e)), ty: t)
     else
         own = Val(id: self.copy_if_place(e, v), ty: v.ty)
+    self.note_arg_copy(e, v, own.id)
     name := "{OWNED}{nvars}"
     declare(name, own.ty, own.id)
     Name(name, expr_pos(e))
+
+## tool.perf.8 (ADR 1779): `made` is the value `hoist_owned` took for the argument `e`. When it
+## is a copy of `v`, the report is told what the copy is for: the hidden variable says nothing.
+fn Lower.note_arg_copy(mut self, e ast.Expr, v Val, made int)
+    if made < 0 or made == v.id
+        return
+    facts.copy_notes.push(CopyNote(
+        val: made,
+        line: expr_pos(e).line,
+        func: "",
+        what: "passed as an argument that is taken before the call",
+        whole: "",
+    ))
+
+## The copy notes of the function `name`, which is complete (tool.perf.8, ADR 1779): for every
+## copy in it, the line and what the copy is for, read now, while each instruction around the copy
+## is the function's own. Once calls are put inline the nearest line belongs to another function
+## and the call the copy was passed to is gone.
+fn Lower.take_copy_notes(mut self, name str) List[CopyNote]
+    mut out := List[CopyNote]()
+    for b in 0..self.blocks.len()
+        insts := self.blocks[b].insts
+        for j in 0..insts.len()
+            c := insts[j]
+            if c.op != "call" or c.dst < 0 or not rk_copy_call(c.name)
+                continue
+            mut line := 0
+            mut what := ""
+            for n in facts.copy_notes
+                if n.val == c.dst
+                    line = n.line
+                    what = n.what
+            if line == 0
+                line = rk_note_line(insts, j, self.sites)
+            if what == ""
+                what = rk_copy_use_of(self.blocks, self.names, c.dst, 0)
+            out.push(CopyNote(val: c.dst, line: line, func: name, what: what, whole: ""))
+    facts.copy_notes = []
+    out
 
 OWNED := "~o"
 
