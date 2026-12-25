@@ -37,12 +37,14 @@ H_SNAPLEN := 296
 fn gsc_setup(v str) bool
     if v == "snapshot"
         hset(H_SNAPCHECK, 1)
+        gc_hdr_flag()
         return true
     if v == "snapshot-drop"
         hset(H_SNAPCHECK, 2)
         return true
     if v == "snapshot-poison"
         hset(H_SNAPCHECK, 3)
+        gc_hdr_flag()
         return true
     false
 
@@ -276,6 +278,7 @@ fn gsc_object(bs int)
         if hs(H_SNAPCHECK) == 2 and len > 0 and r.bit_and(3) == 2
             # `snapshot-drop`: unmark this element block, so the check must fail.
             hset(H_SNAPCHECK, 1)
+            gc_hdr_flag()
             store64(db, load64(db).bit_and(-257))
             r = db + 1
         if r.bit_and(3) == 1
@@ -329,6 +332,28 @@ fn gsc_widen(n int)
     if hs(H_SNAPCHECK) == 3
         for _ in 0..n
             cpu_pause()
+
+## `snapshot-poison` holds a sweep between reading the header `h` of a `ref` cell in use (bit 9) and writing
+## it, until the program lets the cell go: a sweep that writes back what it read then leaves the cell in use for
+## good, and the next use of it traps (tests/stress/gc_lowpause_refcell_sweep.ail).
+fn gsc_hold_sweeper(at int, h int)
+    if hs(H_SNAPCHECK) == 3 and h.bit_and(512) != 0 and load64(global(MULTI)) != 0
+        gsc_until_changed(at, h, GSC_HOLD)
+
+## The other order: a plain write of a header `h` read while its mark was still set, in a sweep, waits for the
+## sweep to take the mark off. No writer comes here while pages are owed (`hdr_shared`); one that did would put
+## the mark back, and the next collection would not look into the block.
+## In the stress mode a header writer on the plain path of `store_wb_hdr` comes here (`hdr_slow`).
+fn gsc_hold_writer(at int, h int)
+    if h.bit_and(256) != 0 and hs(H_SWTOP) != 0 and load64(global(MULTI)) != 0
+        gsc_until_changed(at, h, GSC_HOLD / 1000)
+
+## Spin until the word at `at` is not `h`, at most `n` spin-wait hints.
+fn gsc_until_changed(at int, h int, n int)
+    for _ in 0..n
+        if atomic_load(at) != h
+            return
+        cpu_pause()
 
 ## `snapshot-poison` holds `he_extend` between reading the header `h` at `at` and writing it for as long as a
 ## mark runs that has not reached the block (at most `GSC_HOLD` spin-wait hints), so the marker's write lands
