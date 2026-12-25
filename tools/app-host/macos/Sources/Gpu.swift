@@ -111,18 +111,32 @@ enum GpuSurfaces {
         let id = obj["id"] as? String ?? ""
         let numbers = (obj["surfaces"] as? [NSNumber] ?? []).map { $0.uint32Value }
         DispatchQueue.main.async {
-            receive()
+            // The old ones go first: macOS gives a new surface the number of one that is gone, and the
+            // program has sent its new surfaces before this line, so taking them in first threw them away.
             for n in numbers { surfaces[n] = nil }
-            waiting[id] = nil
-            early[id] = nil
-            last[id] = nil
-            guard let canvas = CanvasView.registry[id], let views = canvas.gpu else { return }
-            views.surface.layer?.contents = nil
-            views.surface.removeFromSuperview()
-            views.ops.removeFromSuperview()
-            canvas.gpu = nil
-            canvas.needsDisplay = true
+            receive()
+            uncover(id)
         }
+    }
+
+    /// A `surface` line for canvas `id` (std.gfx.8): the program copies its frames from now on, as it
+    /// does after "nosurface". The views of the direct route lay over them and the canvas left its
+    /// drawing to them, so the picture stood still. Called on the reader thread.
+    static func copied(_ id: String) {
+        DispatchQueue.main.async { uncover(id) }
+    }
+
+    /// Takes the views of the direct route off canvas `id`, which draws for itself again. Main thread.
+    private static func uncover(_ id: String) {
+        waiting[id] = nil
+        early[id] = nil
+        last[id] = nil
+        guard let canvas = CanvasView.registry[id], let views = canvas.gpu else { return }
+        views.surface.layer?.contents = nil
+        views.surface.removeFromSuperview()
+        views.ops.removeFromSuperview()
+        canvas.gpu = nil
+        canvas.needsDisplay = true
     }
 
     /// Frames whose canvas is not on screen yet: SwiftUI makes the view some time
@@ -139,8 +153,16 @@ enum GpuSurfaces {
         try? f.close()
     }
 
+    /// `AIL_3D_TEST_LOSE=N`: the Nth frame is treated as one whose surface never came, to check that
+    /// the copied frames that follow are shown.
+    private static var lose = Int(ProcessInfo.processInfo.environment["AIL_3D_TEST_LOSE"] ?? "") ?? 0
+
     private static func show(_ id: String, _ number: UInt32) {
         if surfaces[number] == nil { receive() }
+        if lose > 0 {
+            lose -= 1
+            if lose == 0 { surfaces[number] = nil }
+        }
         if surfaces[number] == nil {
             trace("surface \(number): never received")
             // The program then copies its frames instead.

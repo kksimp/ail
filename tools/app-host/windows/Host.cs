@@ -450,17 +450,41 @@ static class Fonts
         try
         {
             byte[] bytes = Convert.FromBase64String(b64);
+            // The family's name is read from a collection that holds this file alone. `web.Families` is in
+            // order of name, so its last entry is not the newest, and a second face of a family already
+            // there adds no entry at all.
+            string name = "";
+            IntPtr alone = Marshal.AllocCoTaskMem(bytes.Length);
+            try
+            {
+                Marshal.Copy(bytes, 0, alone, bytes.Length);
+                using (PrivateFontCollection one = new PrivateFontCollection())
+                {
+                    one.AddMemoryFont(alone, bytes.Length);
+                    FontFamily[] its = one.Families;
+                    if (its.Length > 0) name = its[0].Name;
+                    foreach (FontFamily f in its) f.Dispose();
+                }
+            }
+            finally { Marshal.FreeCoTaskMem(alone); }
+            if (name.Length == 0) return;
             lock (web)
             {
-                int before = web.Families.Length;
                 IntPtr mem = Marshal.AllocCoTaskMem(bytes.Length);
                 Marshal.Copy(bytes, 0, mem, bytes.Length);
                 web.AddMemoryFont(mem, bytes.Length);
-                FontFamily[] all = web.Families;
-                if (all.Length > before) webFamilies[id] = all[all.Length - 1];
+                foreach (FontFamily f in web.Families)
+                    if (f.Name == name) { webFamilies[id] = f; break; }
             }
         }
         catch (Exception) { }
+    }
+
+    /// The family `web:<id>` draws in, "" when no font was stored under `id`. For WindowTest.cs.
+    public static string WebFamily(string id)
+    {
+        FontFamily f;
+        lock (web) { return webFamilies.TryGetValue(id, out f) ? f.Name : ""; }
     }
 
     static Dictionary<string, string> installed;
@@ -2034,9 +2058,8 @@ static class Views
         public string Title, Focus;
         public bool Hover, Edge, Drops;
         public List<object> Menus; // a `menus` line from before the first view
-        public int W, H;
-        public int LeastW, LeastH; // std.app.55
-        public bool Full;          // std.app.56
+        public int W, H, LeastW, LeastH;
+        public bool Full;
         public Node Tree;
         public long Seq;
     }
@@ -2124,8 +2147,7 @@ static class Views
         if (job.Menus != null) form.ShowMenus(job.Menus);
         form.ApplySize(job.W, job.H);
         form.ShowView(job.Title.Length > 0 ? job.Title : HostForm.AppName.Length > 0 ? HostForm.AppName : "AIL", job.Focus, job.Tree, job.Hover, job.Edge, job.Drops);
-        form.SetLeast(job.LeastW, job.LeastH);
-        form.SetFullScreen(job.Full);
+        form.SetLeast(job.LeastW, job.LeastH); form.SetFullScreen(job.Full);
         // std.app.40: paint what changed now, then tell the app which view line is on screen.
         form.Update();
         Outbox.Send("presented", "frame", job.Seq, "at", System.Diagnostics.Stopwatch.GetTimestamp() * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
@@ -3200,7 +3222,8 @@ static class Program
                 viewSeq++;
                 var job = new Views.Job();
                 job.Title = title; job.Focus = focus; job.Hover = hover; job.Edge = edge; job.Drops = drops;
-                job.Menus = early; job.W = zw; job.H = zh; job.LeastW = lw; job.LeastH = lh; job.Full = full; job.Tree = tree; job.Seq = viewSeq;
+                job.Menus = early; job.W = zw; job.H = zh; job.Tree = tree; job.Seq = viewSeq;
+                job.LeastW = lw; job.LeastH = lh; job.Full = full;
                 // Only the newest waiting view is drawn (std.app.40).
                 Views.Offer(form, job);
             }

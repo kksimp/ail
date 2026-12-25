@@ -1,0 +1,33 @@
+## std.ui.10, std.ui.11, std.ui.15: a window over a host that plays the lines a real one sends
+## (tests/app/ui_host.ail): press, drag and release, a slow trackpad, and a new font size.
+use std.fs
+use std.ui
+
+fn main() !
+    ail := env.get("AIL") else (env.get("AIL_BINARY") else "ail")
+    host := "{fs.temp_dir()}/ail-ui-host-{time.mono_ns()}.exe"
+    built := proc.run(ail, ["build", "tests/app/ui_host.ail", "-o", host])?
+    if built.status != 0
+        print(built.err)
+        return
+    env.set("AIL_APP_HOST", host)
+    mut w := ui.open("T", 24, 10) else err
+        print("no window: {err.message}")
+        return
+    print("{w.size().cols}x{w.size().rows}")
+    for step in 0..100
+        ev := w.next_event()
+        match ev
+            Key(k, _, _, _) =>
+                print("key {k.name()}")
+                w.set_font_size(39)
+                print("font {w.font_size()}, still {w.size().cols}x{w.size().rows}")
+            Mouse(c, r, b, k) => print("mouse {c},{r} {b} {k}")
+            Scroll(n) => print("scroll {n}")
+            Resize(c, r) => print("resize {c}x{r}")
+            Close =>
+                print("close")
+                break
+        w.present()
+    # Windows keeps the file while the host still ends.
+    fs.remove(host) else return

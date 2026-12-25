@@ -221,6 +221,8 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
                 if !Surfaces.attach(obj) {
                     FileHandle.standardError.write("AIL App Host: cannot map the surface\n".data(using: .utf8)!)
                 }
+                // std.gfx3d.9: a view that gave up on the direct route shows its copied frames.
+                GpuSurfaces.copied(text(obj, "id"))
                 return true
             }
             if kind == "text" {
@@ -343,7 +345,7 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
             let drops = flag(obj, "drops")
             // Only the newest waiting view is shown (std.app.40): an app that sends views faster than the
             // main thread shows them must not build a queue that key presses and closing wait behind.
-            let job = WaitingView(title: title, focus: focus, tree: tree, drops: drops, least: least, full: full, seq: seq)
+            let job = WaitingView(title: title, focus: focus, tree: tree, drops: drops, seq: seq, least: least, full: full)
             if WaitingViews.shared.offer(job) {
                 // On the main queue like every other line, so the lines keep their order.
                 DispatchQueue.main.async {
@@ -377,9 +379,9 @@ struct WaitingView {
     let focus: String
     let tree: Node
     let drops: Bool
+    let seq: Int
     let least: (Int, Int)?
     let full: Bool
-    let seq: Int
 }
 
 /// The newest `view` line that waits for the main thread (std.app.40). One that was still waiting when a

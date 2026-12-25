@@ -49,18 +49,25 @@ fn Lower.gc_mode_pick(mut self, r ast.Program)
 ## The runtime's barriers test `rt.store_wb_on` (store_wb.ail), lowered as
 ## false so that a default build folds them away; a low-pause build gets the
 ## body of `rt.gc_wb_on_lowpause` (a mark is running) in its place before the inliner runs.
+## The same for the test of a header write and its stress hook.
 fn Lower.gc_barriers_on(mut self, r ast.Program)
+    self.gc_swap(r, "rt.store_wb_on", "rt.gc_wb_on_lowpause")
+    self.gc_swap(r, "rt.hdr_shared", "rt.gc_hdr_shared_lowpause")
+    self.gc_swap(r, "rt.hdr_slow", "rt.gc_hdr_slow_lowpause")
+
+## Give the runtime function `name`, if the program has it, the body of `body`.
+fn Lower.gc_swap(mut self, r ast.Program, name str, body str)
     mut at := -1
     for k in 0..self.funcs.len()
-        if self.funcs[k].name == "rt.store_wb_on"
+        if self.funcs[k].name == name
             at = k
     if at < 0
         return
-    self.gc_lower_rt_more(r, ["rt.gc_wb_on_lowpause"])
+    self.gc_lower_rt_more(r, [body])
     for f in self.funcs
-        if f.name == "rt.gc_wb_on_lowpause"
+        if f.name == body
             mut on := f
-            on.name = "rt.store_wb_on"
+            on.name = name
             self.funcs[at] = on
             return
 
