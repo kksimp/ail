@@ -1,0 +1,309 @@
+## Structs handed to a function that keeps its own copy (own.val.1). `fn apply(mix Audio) Audio` that begins
+## `mut out := mix` copies the whole of `mix`, because the caller may still read it. When the caller's argument
+## is a value made for the call and read by nobody afterwards (`apply(read(path))`, `x.scaled().stereo()`,
+## `a, n := read(path)?` followed by `apply(a)`), the copy is the only reader left of an object nobody else
+## holds. For each such function a second body, `NAME$take<k>`, uses parameter `k` itself where the copy was.
+##
+## A parameter `p` of a struct type qualifies when (all of):
+##   1. exactly one instruction copies it (`copy.T(p)`), and that instruction runs at most once in a call (its
+##      block is in no loop: a copy in a loop makes a new value every time round, and `p` is one object);
+##   2. nothing that came out of `p` is kept: no value read through `p` is stored, returned, or given to a
+##      runtime function, a primitive or a function value (a user function can't keep its argument);
+##   3. no write through the copy can run before a read through `p`. After the change the two are one object,
+##      so a read of `p` after `out` was changed would see the change. "Came out of" follows every instruction
+##      but those whose result can't hold a pointer into `p` (a `float`, a `bool`, a `str`, a length, a call's
+##      own result).
+## An argument qualifies when it is used once (by the call) and is either the result of a user function, or one
+## slot of such a result (a tuple that is only taken apart, each slot once, read in the block that made it or in
+## one that runs at most once). It is made earlier in the call's block, or the call's block runs at most once.
+##
+## `AIL_OPT_OFF=owntake` turns the pass off; `AIL_OWNTAKE_REPORT=1` prints each call it changes.
+
+## A type whose values can't point into an object: reading one out of `p` keeps nothing of `p`.
+fn tk_plain(t Ty) bool
+    match t
+        Float | F32 | Bool | Str | Char | Byte | Unit => true
+        Sized(_) => true
+        _ => false
+
+fn tk_struct(t Ty) bool
+    match t
+        Struct(_) => true
+        _ => false
+
+fn tk_user(name str) bool
+    not name.starts_with("rt.") and not name.starts_with("copy.") and not name.contains("$")
+
+## A call that keeps nothing of its arguments: a user function reads them (its result is its own, own.val.1), and
+## the copies make new values.
+fn tk_reader(name str) bool
+    tk_user(name)
+        or name.starts_with("copy.")
+        or name == "rt.list_copy"
+        or name == "rt.list_copy_deep"
+
+## A copy of a list that shares what its elements point to: `rt.list_copy` copies the list alone (`reversed`,
+## `sorted`, a slice), so its result still reaches the parameter's inner values unless the elements are plain.
+fn tk_shallow(f Func, i Inst) bool
+    if i.name != "rt.list_copy"
+        return false
+    match f.vals[i.dst]
+        List(e) => not tk_plain(e)
+        _ => true
+
+## A user function, in any of its bodies (`NAME$own0`, `NAME$take1`): its result is the caller's own (own.val.1).
+fn tk_makes(name str) bool
+    not name.starts_with("rt.") and not name.starts_with("copy.")
+
+## Whether block `b` of `f` runs at most once in a call: no path leads from it back to itself.
+fn tk_once(f Func, b int) bool
+    mut seen := [false for _ in f.blocks]
+    mut stack := f.blocks[b].term.targets
+    while stack.len() > 0
+        x := stack.pop() else break
+        if x == b
+            return false
+        if seen[x]
+            continue
+        seen[x] = true
+        for t in f.blocks[x].term.targets
+            stack.push(t)
+    true
+
+## The values of `f` that may hold `root` or a pointer read through it. With `strict`, every result of an
+## instruction that reads one is one too (used for the copy, whose writers must all be found); else the results
+## that can't hold such a pointer are left out.
+fn tk_reach(f Func, root int, strict bool) List[bool]
+    mut held := [false for _ in f.vals]
+    held[root] = true
+    mut grew := true
+    while grew
+        grew = false
+        for blk in f.blocks
+            for i in blk.insts
+                if i.dst < 0 or held[i.dst]
+                    continue
+                mut reads := false
+                for k in 0..i.argc()
+                    if held[i.arg(k)]
+                        reads = true
+                if not reads
+                    continue
+                if not strict
+                    if tk_plain(f.vals[i.dst]) or i.op == "len" or i.op == "cap"
+                        continue
+                    if i.op == "call" and tk_reader(i.name) and not tk_shallow(f, i)
+                        continue
+                held[i.dst] = true
+                grew = true
+            for e in 0..blk.term.targets.len()
+                ps := f.blocks[blk.term.targets[e]].params
+                for j in 0..blk.term.args[e].len()
+                    if held[blk.term.args[e][j]] and j < ps.len() and not held[ps[j]]
+                        held[ps[j]] = true
+                        grew = true
+    held
+
+## An instruction that reads the copy without changing anything it holds.
+fn tk_reads_only(op str) bool
+    match op
+        "copy" | "len" | "cap" | "load" | "get" | "ldx" | "data" | "bounds" | "add" | "sub" | "mul" => true
+        "eq" | "ne" | "lt" | "le" | "gt" | "ge" => true
+        _ => false
+
+fn tk_uses(i Inst, held List[bool]) bool
+    for k in 0..i.argc()
+        if held[i.arg(k)]
+            return true
+    false
+
+## The index of the instruction of block `bi` that is the one copy of parameter `p`, else -1 (as is `bi`).
+struct TkSite
+    blk int
+    at int
+
+fn tk_copy_site(f Func, p int) TkSite
+    mut found := TkSite(blk: -1, at: -1)
+    mut count := 0
+    for bi in 0..f.blocks.len()
+        for j in 0..f.blocks[bi].insts.len()
+            i := f.blocks[bi].insts[j]
+            if i.op == "call" and i.name.starts_with("copy.") and i.argc() >= 1 and i.arg(0) == p
+                count += 1
+                found = TkSite(blk: bi, at: j)
+    if count != 1
+        return TkSite(blk: -1, at: -1)
+    found
+
+## Why parameter `k` of `f` can't be taken (rules 1 to 3 above); "" when it can.
+fn tk_why(f Func, k int) str
+    p := f.params[k]
+    if not tk_struct(f.vals[p])
+        return "not a struct"
+    site := tk_copy_site(f, p)
+    if site.blk < 0
+        return "no single copy"
+    cp := f.blocks[site.blk].insts[site.at]
+    if cp.dst < 0 or f.vals[cp.dst].name() != f.vals[p].name() or cp.argc() != 1
+        return "copy shape"
+    if not tk_once(f, site.blk)
+        return "copy in a loop"
+    from := tk_reach(f, p, false)
+    # Rule 2: nothing read through `p` is kept.
+    for blk in f.blocks
+        for i in blk.insts
+            if not tk_uses(i, from)
+                continue
+            if i.op == "call"
+                if tk_reader(i.name)
+                    continue
+                return "kept by a call"
+            if not tk_reads_only(i.op) and not i.is_pure()
+                return "kept"
+        if blk.term.value >= 0 and from[blk.term.value]
+            return "returned"
+    # Rule 3: no write through the copy before a read through `p`.
+    made := tk_reach(f, cp.dst, true)
+    mut after := [false for _ in f.blocks]
+    mut stack := List[int]()
+    for bi in 0..f.blocks.len()
+        mut first := -1
+        for j in 0..f.blocks[bi].insts.len()
+            i := f.blocks[bi].insts[j]
+            if first < 0 and tk_uses(i, made) and not tk_reads_only(i.op)
+                first = j
+            # The write itself may not read through `p` either (`out.add(mix)`).
+            if first >= 0 and tk_uses(i, from)
+                return "read in the write"
+        if first >= 0
+            for u in f.blocks[bi].term.uses()
+                if from[u]
+                    return "read at the end of a writing block"
+            for t in f.blocks[bi].term.targets
+                stack.push(t)
+    while stack.len() > 0
+        x := stack.pop() else break
+        if after[x]
+            continue
+        after[x] = true
+        for t in f.blocks[x].term.targets
+            stack.push(t)
+    for bi in 0..f.blocks.len()
+        if not after[bi]
+            continue
+        for i in f.blocks[bi].insts
+            if tk_uses(i, from)
+                return "read after a write"
+        for u in f.blocks[bi].term.uses()
+            if from[u]
+                return "read after a write (end)"
+    ""
+
+## `f` with the copy of its parameter `k` replaced by the parameter itself.
+fn tk_body(f Func, k int) Func
+    mut g := f
+    p := f.params[k]
+    g.name = "{f.name}$take{k}"
+    site := tk_copy_site(f, p)
+    g.blocks[site.blk].insts[site.at] = inst(f.blocks[site.blk].insts[site.at].dst, "copy", [p])
+    g
+
+## How many times each value of `f` is read, over instructions and terminators.
+fn tk_counts(f Func) List[int]
+    mut n := [0 for _ in f.vals]
+    for b in f.blocks
+        for i in b.insts
+            for k in 0..i.argc()
+                n[i.arg(k)] += 1
+        for u in b.term.uses()
+            n[u] += 1
+    n
+
+## Whether `v`, an argument of the call at `at` in block `b` of `f`, is a value made for the call that nobody
+## else holds.
+fn tk_fresh_arg(f Func, n List[int], b int, at int, v int) bool
+    if n[v] != 1 or not tk_struct(f.vals[v])
+        return false
+    # Where it is made: earlier in the call's block, or in another block when the call runs at most once.
+    mut def_blk := -1
+    mut def := -1
+    for bi in 0..f.blocks.len()
+        for j in 0..f.blocks[bi].insts.len()
+            if f.blocks[bi].insts[j].dst == v and (bi != b or j < at)
+                def_blk = bi
+                def = j
+    if def < 0 or (def_blk != b and not tk_once(f, b))
+        return false
+    d := f.blocks[def_blk].insts[def]
+    if d.op == "call"
+        return tk_makes(d.name)
+    if d.op != "load" or d.argc() != 1
+        return false
+    # One slot of a result that is only taken apart, each slot once.
+    whole := d.arg(0)
+    mut made_in := -1
+    mut same := 0
+    for bi in 0..f.blocks.len()
+        if f.blocks[bi].term.uses().contains(whole)
+            return false
+        for i in f.blocks[bi].insts
+            if i.dst == whole
+                if i.op != "call" or not tk_makes(i.name)
+                    return false
+                made_in = bi
+            for q in 0..i.argc()
+                if i.arg(q) == whole
+                    if i.op != "load"
+                        return false
+                    if i.imm == d.imm
+                        same += 1
+    if made_in < 0 or same != 1
+        return false
+    match f.vals[whole]
+        Tuple(_) => made_in == def_blk or tk_once(f, def_blk)
+        _ => false
+
+pub fn own_takes(mut m Module)
+    if opt_off("owntake")
+        return
+    report := (env.get("AIL_OWNTAKE_REPORT") else "") != ""
+    mut takes := Map[str, List[int]]()
+    for f in m.funcs
+        if not tk_user(f.name)
+            continue
+        mut ks := List[int]()
+        for k in 0..f.params.len()
+            why := tk_why(f, k)
+            if why == ""
+                ks.push(k)
+            elif report and why != "not a struct"
+                io.eprint("owntake: {f.name} parameter {k}: {why}")
+        if ks.len() > 0
+            takes[f.name] = ks
+    if takes.len() == 0
+        return
+    mut used := Set[str]()
+    for q in 0..m.funcs.len()
+        if m.funcs[q].name.contains("$")
+            continue
+        n := tk_counts(m.funcs[q])
+        for b in 0..m.funcs[q].blocks.len()
+            for j in 0..m.funcs[q].blocks[b].insts.len()
+                i := m.funcs[q].blocks[b].insts[j]
+                if i.op != "call" or not takes.contains(i.name)
+                    continue
+                for k in takes[i.name]
+                    if k < i.argc() and tk_fresh_arg(m.funcs[q], n, b, j, i.arg(k))
+                        m.funcs[q].blocks[b].insts[j].name = "{i.name}$take{k}"
+                        used.add("{i.name}$take{k}")
+                        if report
+                            io.eprint("owntake: {m.funcs[q].name} calls {i.name}$take{k}")
+                        break
+    mut bodies := List[Func]()
+    for f in m.funcs
+        if takes.contains(f.name)
+            for k in takes[f.name]
+                if used.contains("{f.name}$take{k}")
+                    bodies.push(tk_body(f, k))
+    for g in bodies
+        m.funcs.push(g)
