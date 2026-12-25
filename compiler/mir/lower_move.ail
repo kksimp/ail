@@ -66,15 +66,23 @@ fn Lower.bind_let(mut self, name str, mutable bool, value ast.Expr, v Val)
         and (v.ty.is_coll() or needs_copy(v.ty))
         and not is_uniq(v.ty)
         and (self.stable_place(src) or self.unchanged_rest(value))
-        fixed := self.fixed_place(src) or self.unchanged_rest(value)
-        declare(name, v.ty, v.id)
+        brief := self.unchanged_rest(value) and not self.stable_place(src)
+        # A place that nothing changes as long as `name` is read, or one that a second look decides on.
+        apart := if brief then v else self.kept_apart(src, v)
+        fixed := self.fixed_place(src) or self.unchanged_rest(value) or apart.id != v.id
+        from := self.origin_of(src)
+        self.lend(src)
+        declare(name, v.ty, apart.id)
         key := lookup(name) else return
         borrowed.add(key)
-        self.note_from(name, src)
+        self.note_from(name, from)
+        if apart.id != v.id
+            self.note_apart(key)
+        elif brief
+            self.note_brief(name)
         facts.stable.add("{fname}|{key}")
         if fixed
             facts.fixed.add("{fname}|{key}")
-        self.lend(src)
         return
     own := copy_if_place(value, v)
     declare(name, v.ty, own)
@@ -182,23 +190,34 @@ fn Lower.bare_self_change(mut self, src ast.Expr, body List[ast.Stmt], from int,
 ## `elem`, not `mut`. When the loop reads its own copy, or a list nothing
 ## changes while it runs (a fixed place, or a local's own object the body
 ## leaves alone), the variable is fixed too, and an uncopied list lends its
-## object.
-fn Lower.note_for_var(mut self, var str, iter ast.Expr, elem Ty, copied bool, body List[ast.Stmt])
+## object. Asked before `var` is declared, which may hide a field that `iter` names; `note_for_var` notes it.
+fn Lower.for_var_from(mut self, iter ast.Expr, elem Ty, copied bool, body List[ast.Stmt]) ForVar
+    # A number or a text is no part of the list, so the list stays its owner's to hand on.
+    if is_uniq(elem) or not (elem.is_coll() or needs_copy(elem))
+        return ForVar(from: none, fixed: false)
+    if copied
+        return ForVar(from: none, fixed: true)
+    self.lend(iter)
+    mut fixed := self.fixed_place(iter)
+    if not fixed and self.path_ty(iter) != none
+        if key := lookup(path_root(iter) else "")
+            fixed = facts.locals.contains("{fname}|{key}") and not mutates(body, iter)
+    ForVar(from: self.origin_of(iter), fixed: fixed)
+
+fn Lower.note_for_var(mut self, var str, elem Ty, v ForVar)
     if is_uniq(elem) or not (elem.is_coll() or needs_copy(elem))
         return
-    if not copied
-        self.lend(iter)
-        self.note_from(var, iter)
-    if not copied and not self.fixed_place(iter)
-        root := path_root(iter) else return
-        rkey := lookup(root) else return
-        if not facts.locals.contains("{fname}|{rkey}") or self.path_ty(iter) == none
-            return
-        if mutates(body, iter)
-            return
-    key := lookup(var) else return
-    facts.stable.add("{fname}|{key}")
-    facts.fixed.add("{fname}|{key}")
+    if o := v.from
+        self.note_from(var, o)
+    if v.fixed
+        key := lookup(var) else return
+        facts.stable.add("{fname}|{key}")
+        facts.fixed.add("{fname}|{key}")
+
+## The object a loop's variable reads, none for the loop's own copy, and whether nothing changes that.
+struct ForVar
+    from Origin?
+    fixed bool
 
 ## The type of the place `e` (a name, field or element path) when no step
 ## of the path reads through a shared object, else none.
@@ -636,7 +655,7 @@ fn stmt_defers(s ast.Stmt) bool
 ## `if v := e`: unless `e` is a call that makes its value, `v` is the value
 ## another holder keeps (a map entry from `get`, an optional local), so
 ## returning or storing it copies (own.val.1, #2233).
-fn Lower.note_bound_borrowed(mut self, name str, cond ast.Cond, failable bool)
+fn Lower.note_bound_borrowed(mut self, name str, cond ast.Cond, failable bool, from Origin?)
     if failable
         return
     match cond
@@ -646,5 +665,6 @@ fn Lower.note_bound_borrowed(mut self, name str, cond ast.Cond, failable bool)
             ty := var_ty.get(key) else return
             if not is_plain_call(x) and not is_uniq(ty)
                 borrowed.add(key)
-                self.note_bound_from(name, x)
+                if o := from
+                    self.note_bound_from(name, x, o)
         _ => return

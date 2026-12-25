@@ -417,6 +417,20 @@ fn win_fstat(fd int, buf int) int
     store64(buf + 96, ft % 10000000 * 100)
     0
 
+## `stat` for `fs.metadata`: `win_fstat` of the NUL-terminated UTF-8 `path`, links followed. The file is opened for
+## no access and shares all, so a file another program holds open for itself still answers.
+fn win_stat(path int, buf int) int
+    w := os_scratch(OS_WIN_A)
+    if not win_wide(w, WIN_PATH_UNITS, path)
+        return -36
+    # FILE_FLAG_BACKUP_SEMANTICS, so a directory opens too.
+    h := import_call("CreateFileW", w, 0, 7, 0, 3, 33554432, 0)
+    if h == -1
+        return win_err_at(w)
+    r := win_fstat(h, buf)
+    import_call("CloseHandle", h, 0, 0, 0)
+    r
+
 ## The facts `fs.scan` needs about the NUL-terminated UTF-8 `path`, links not
 ## followed (a reparse point is opened as itself), as seven words at `out`:
 ## length, allocated bytes (the length rounded up to 4096 bytes, 0 for a

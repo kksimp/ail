@@ -16,11 +16,11 @@ tests: 15 (`ail test` lists them)
 
 ## cheader (55 items)
 
-## check (728 items)
+## check (732 items)
 
 ## checktests (30 items)
 
-## codegen (100 items)
+## codegen (101 items)
 
 ## derive (45 items)
 
@@ -42,7 +42,7 @@ tests: 15 (`ail test` lists them)
 
 ## load (199 items)
 
-## mir (1804 items)
+## mir (1834 items)
 
 ## msl (55 items)
 

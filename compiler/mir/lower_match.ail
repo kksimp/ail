@@ -19,6 +19,10 @@ fn Lower.lower_match(mut self, scrutinee ast.Expr, arms List[ast.Arm], pos ast.P
         Enum(n) => en = n
         _ => return unsupported(pos, "`match` on `{s.ty.name()}`")
     tag := if en == "" then s.id else tag_of(en, s.id)
+    from := self.origin_of(scrutinee)
+    # `match (self.a, b)`: the parts stay as they are.
+    noted := not tuple_items(scrutinee).any(|x| self.held_outside(x))
+    inside := en == "" and is_place(scrutinee) and self.place_changes(scrutinee)
     value := want_value(want)
     join := new_block()
     mut result := -1
@@ -45,7 +49,8 @@ fn Lower.lower_match(mut self, scrutinee ast.Expr, arms List[ast.Arm], pos ast.P
         cur = body
         scopes.push(Map[str, str]())
         self.bind_fields(arm.pat, s)
-        self.note_scope_from(scrutinee)
+        if noted
+            self.note_scope_from(from, inside)
         if g := arm.guard
             c := lower_value(g, Ty.Bool)?
             pass := new_block()

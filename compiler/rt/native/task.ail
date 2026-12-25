@@ -2644,8 +2644,10 @@ fn gc_par_mark() bool
         return false
     gc_par_cut_roots()
     m := heap_state()
-    atomic_store(m + 8 * H_MDONE, 0)
+    # The mark is opened last (`H_MDONE`): a mark helper from before the program had tasks may
+    # still wake (gc_help.ail, ADR 1774).
     atomic_store(m + 8 * H_MBUSY, 0)
+    atomic_store(m + 8 * H_MDONE, 0)
     atomic_store(global(GC_REQ), 2)
     futex_wake(global(GC_REQ), 2147483647)
     futex_wake(p + P_SEQ, 2147483647)
@@ -2671,8 +2673,8 @@ fn gc_par_sweep(top_i int) bool
     m := heap_state()
     for k in 0..GS_CHUNKS
         _ := gc_sweep_block(k)
-    atomic_store(m + 8 * H_GSNEXT, 0)
     atomic_store(m + 8 * H_GSDONE, 0)
+    atomic_store(m + 8 * H_GSNEXT, 0)
     atomic_store(global(GC_REQ), 3)
     futex_wake(global(GC_REQ), 2147483647)
     futex_wake(p + P_SEQ, 2147483647)
@@ -2764,7 +2766,7 @@ fn mutex_new(v int) int
     m
 
 fn mutex_fault(text str) int
-    store64(global(CHAN_FAULT), str_addr(text))
+    store64(os_scratch(OS_FAULT), str_addr(text))
     0
 
 ## Wait until nobody else holds `m`, then run with its lock word taken; the
@@ -2860,17 +2862,17 @@ fn mutex_leave(m int)
     unlock(m + M_LOCK)
 
 ## The trap message of a poisoned mutex (conc.share.6, ADR 1515) left in
-## `CHAN_FAULT`: 0 when it is poisoned, else 1.
+## `OS_FAULT`: 0 when it is poisoned, else 1.
 fn mutex_poison_fault(m int) int
     if load64(m + M_STATE).bit_and(M_POISON) == 0
         return 1
-    store64(global(CHAN_FAULT), load64(m + M_WHERE))
+    store64(os_scratch(OS_FAULT), load64(m + M_WHERE))
     0
 
 ## `m.get()`: hold the mutex while the value is copied, since a `with` block
 ## changes it in place (conc.share.5, ADR 1515). 1 when this call took it, 2
 ## when this thread held it already (after `lock`), 0 with the trap message
-## in `CHAN_FAULT` when it is poisoned. `mutex_val` reads the value and
+## in `OS_FAULT` when it is poisoned. `mutex_val` reads the value and
 ## `mutex_drop` lets it go.
 fn mutex_hold(m int) int
     det_yield()
@@ -2981,7 +2983,7 @@ fn mutex_swap(m int, v int) int
     mutex_leave(m)
     old
 
-## `m.lock()`: the value, or 0 with the trap message left in `CHAN_FAULT`.
+## `m.lock()`: the value, or 0 with the trap message left in `OS_FAULT`.
 fn mutex_lock(m int) int
     det_yield()
     if mutex_enter(m, true) == 0
