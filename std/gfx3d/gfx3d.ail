@@ -359,6 +359,10 @@ pub struct Instance
     ## Above 0, the pixels whose texture alpha is below it are not drawn, nor
     ## cast a shadow, and the surface is lit from both sides (std.gfx3d.25).
     pub cutoff float = 0.0
+    ## A cut-out seen from behind keeps the mesh's normals instead of having
+    ## them turned round: for grass and for leaves whose normals are bent
+    ## outwards (std.gfx3d.25).
+    pub keep_normal bool = false
     ## From 0 to 1, how much the `texture` also shades the surface in patches
     ## `PATCH_SPAN` times its own size, so that ground it repeats over is not
     ## the same everywhere and keeps its detail far away (std.gfx3d.66).
@@ -1834,7 +1838,9 @@ fn Scene.put_look(self, n int, mut out List[u8], bones int)
     out.push_f32_le((item.color % 256).to_float() / 255.0)
     out.push_f32_le(self.light.ambient + item.glow)
     out.push_f32_le(item.shine.max(0.0))
-    out.push_f32_le(item.gloss)
+    # Under 0, -1 less the gloss: the back of a cut-out keeps its normal
+    # (std.gfx3d.25).
+    out.push_f32_le(if item.keep_normal then -1.0 - item.gloss.max(0.0) else item.gloss)
     # From 16 up, `through` in 255ths (std.gfx3d.55); from 4096 up, `patches`
     # in 255ths (std.gfx3d.66); from 1,048,576 up, the veil's slot.
     slot := if item.veil == none then 0 else self.veil_slot(n)

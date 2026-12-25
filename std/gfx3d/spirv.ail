@@ -722,11 +722,20 @@ fn mesh_fragment(
         holes := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), b.zero])
         # A ground's mat.w is how often its layers repeat, and back faces of a
         # solid are not drawn.
-        flip := emit(mut m, 167, d.bool_t, [behind, holes])
+        # A gloss under 0 says the mesh's normals are kept, and holds the
+        # gloss. OpFOrdLessThan 184, OpSelect 169.
+        written := emit(mut m, 81, b.float_t, [mat, 1])
+        kept := emit(mut m, 184, d.bool_t, [written, b.zero])
+        turns := emit(mut m, 167, d.bool_t, [holes, emit(mut m, 168, d.bool_t, [kept])])
+        flip := emit(mut m, 167, d.bool_t, [behind, turns])
         way := emit(mut m, 169, b.float_t, [flip, lamps.minus, b.one])
         unit = emit(mut m, 142, b.v3, [unit, way])
         shine = emit(mut m, 81, b.float_t, [mat, 0])
-        gloss = emit(mut m, 81, b.float_t, [mat, 1])
+        undone := emit(mut m, 131, b.float_t, [
+            emit(mut m, 131, b.float_t, [b.zero, written]),
+            b.one,
+        ])
+        gloss = emit(mut m, 169, b.float_t, [kept, undone, written])
         uv := emit(mut m, 61, v2, [in_uv])
         unit = bumped(
             mut m,

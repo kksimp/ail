@@ -205,7 +205,9 @@ nothing. *(ADR 1692)*
 
 **std.gfx3d.25** — An `Instance` with `cutoff` above 0 is a cut-out: a pixel
 whose texture alpha (std.gfx3d.18) is below `cutoff` is not drawn and casts no
-shadow, and a face seen from behind is lit with its normal reversed. Picking
+shadow, and a face seen from behind is lit with its normal reversed, or, with
+`keep_normal`, with the normal the mesh gives it, as grass and leaves with bent
+normals want. Picking
 still takes the whole triangle. In a texture whose pixels are not all opaque or
 all clear, each smaller copy's colors are weighed by alpha, and its alpha is
 scaled so that the share of pixels at least half opaque stays as near the
