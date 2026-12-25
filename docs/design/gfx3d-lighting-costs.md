@@ -49,10 +49,12 @@ grass went from 4.5 ms of card time to 2.8 ms; a small scene (0.6 ms of card tim
 0.03 ms. `AIL_3D_CUT_DEPTH=0` turns it off, `1` on for any count.
 
 The picture is the single pass's, pixel for pixel: the colors are drawn last to first (runs, items, triangles), because
-of two cut-outs at exactly one depth the equal test shows the last drawn and a single pass the first. One case is left
-open (std.gfx3d.25): a see-through item, or a bent or custom-shaded cut-out, at exactly a plain cut-out's depth may
-show over it. Glass 5 mm behind a cut-out's front, 16 m to 50 m away, shows no difference (`tools/job3d/mix.ail
-1920 1080 ties`, with `save` and `compare`). Metal has no such pass yet.
+of two cut-outs at exactly one depth the equal test shows the last drawn and a single pass the first. The first depth
+pass and the colors are pushed one depth step farther, so that a cut-out in a solid's plane loses to it as in a single
+pass; after the colors the depth is drawn once more, not pushed, so what follows (see-through items, the creases, the
+frame mirrored in the next) finds the depth a single pass leaves. One case is left open (std.gfx3d.25): a plain cut-out
+and a bent or custom-shaded one at exactly one depth. `tools/job3d/mix.ail 1920 1080 ties` with `save` and `compare` is
+the test. Metal has no such pass yet.
 
 ## A GPU's idle clock
 

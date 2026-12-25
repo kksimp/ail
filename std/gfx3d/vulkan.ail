@@ -679,6 +679,9 @@ pub struct Vulkan
     ## 0 and -1 before a frame needed them. `cut_first` is -1 to choose by the
     ## frame, 0 never and 1 always (`AIL_3D_CUT_DEPTH`).
     cut_depth int = 0
+    ## The same pass without the push, drawn after their colors: it leaves the
+    ## depth a single pass leaves.
+    cut_after int = 0
     ## For the frame being drawn, when its cut-outs' depth goes first: the
     ## runs of `Plan.main` that are such cut-outs, and for each the first of
     ## its records written last to first (`cut_ready`).
@@ -1071,6 +1074,10 @@ enum Kind
     ## depth the last drawn shows here and the first in a single pass, so the
     ## colors are drawn last to first (`Vulkan.cut_ready`).
     CutColor
+    ## The cut-outs' depth once more after their colors, not pushed: what is
+    ## drawn later, and what reads the frame's depth (the creases, the frame
+    ## mirrored in the next), then finds the depth of a single pass.
+    CutAfter
     ## A veil (std.gfx3d.68): both sides, blended by the alpha it writes.
     Veil
 
@@ -1093,6 +1100,7 @@ fn make_pipeline(
     # A solid item's fragment shader says how much of a cut-out's edge pixel is
     # inside (std.gfx3d.47); so does the depth pass of the cut-outs.
     covered := kind == Kind.CutDepth
+        or kind == Kind.CutAfter
         or ((kind == Kind.Solid or kind == Kind.CutColor) and lit and not layered and (extras & gfx3d.EXTRA_CUTOUTS) != 0)
     mut vs_words := if shadows then spirv.shadow_vertex_words(bends: bends) else spirv.vertex_words(bends: bends)
     mut fs_words := if shadows then spirv.shadow_fragment_words() else spirv.fragment_words()
@@ -1110,7 +1118,7 @@ fn make_pipeline(
         fs_words = spirv.glow_fragment_words()
     if kind == Kind.CutMap
         fs_words = spirv.cut_fragment_words()
-    if kind == Kind.CutDepth
+    if (kind == Kind.CutDepth or kind == Kind.CutAfter)
         fs_words = spirv.cut_fragment_words(covered: true)
     vs := shader(device, vs_words)?
     fs_module := shader(device, fs_words)?
@@ -1215,7 +1223,7 @@ fn make_pipeline(
     # With coverage the alpha written is not the frame's, which stays as cleared.
     # A depth pass writes no color at all.
     mut written := if covered then 7 else 15
-    if kind == Kind.CutDepth
+    if (kind == Kind.CutDepth or kind == Kind.CutAfter)
         written = 0
     u32_at(blend_attachment, 28, written)
     blend := info(26, 56)
@@ -3003,7 +3011,11 @@ CUT_FIRST_FROM := 16
 ## their colors then only where that depth is. `AIL_3D_CUT_DEPTH` 0 or 1 says
 ## never or always.
 fn Vulkan.cut_ahead(self, scene gfx3d.Scene, lamps bool) bool
-    if self.cut_first == 0 or not lamps or self.cut_depth == 0 or self.cut_color == 0
+    if self.cut_first == 0
+        or not lamps
+        or self.cut_depth == 0
+        or self.cut_after == 0
+        or self.cut_color == 0
         return false
     if self.lit_now < 0
         or self.lit_bare < 0
@@ -3139,6 +3151,16 @@ fn Vulkan.choose_lit(mut self, scene gfx3d.Scene) ! VulkanError
                     made.layout,
                     self.render_pass,
                     Kind.CutDepth,
+                    true,
+                    lit: true,
+                    glows: self.glows,
+                )?
+            if self.cut_after == 0
+                self.cut_after = make_pipeline(
+                    self.device,
+                    made.layout,
+                    self.render_pass,
+                    Kind.CutAfter,
                     true,
                     lit: true,
                     glows: self.glows,
@@ -3559,6 +3581,7 @@ fn Vulkan.record(
                     turn.push(k)
                     backs.push(-1)
         mut deepened := false
+        mut settled := false
         # The sky's item is not in the scene: made once, not for every run.
         sky_item := self.sky else gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0)
         # Asked once, not for every run: it works out where the eye is.
@@ -3594,6 +3617,46 @@ fn Vulkan.record(
                 # out for the pixels in sight alone.
                 deepened = true
                 vkCmdBindPipeline(cb, 0, self.cut_depth)
+                for at in self.cut_runs
+                    ahead := self.planned.main[at]
+                    other_mesh := scene.items[ahead.item].mesh
+                    i64_at(buffers, 0, self.loaded[other_mesh].positions)
+                    i64_at(buffers, 8, self.loaded[other_mesh].normals)
+                    i64_at(buffers, 16, self.loaded[other_mesh].uvs)
+                    i64_at(buffers, 24, instances)
+                    i64_at(buffers, 32, self.loaded[other_mesh].colors)
+                    self.stream_starts(offsets, other_mesh)
+                    vkCmdBindVertexBuffers(cb, 0, 5, buffers, offsets)
+                    vkCmdBindIndexBuffer(
+                        cb,
+                        self.loaded[other_mesh].indices,
+                        self.loaded[other_mesh].starts[4],
+                        1,
+                    )
+                    mut wanted := 0
+                    if t := scene.items[ahead.item].texture
+                        if t >= 0 and t + 1 < self.textures.len()
+                            wanted = t + 1
+                    if wanted != bound[0]
+                        bound[0] = wanted
+                        i64_at(picture, 0, self.textures[wanted])
+                        vkCmdBindDescriptorSets(cb, 0, layout, 0, 1, picture, 0, 0)
+                    vkCmdDrawIndexed(
+                        cb,
+                        self.loaded[other_mesh].count,
+                        ahead.count,
+                        0,
+                        0,
+                        ahead.first,
+                    )
+                    draws += 1
+                current = 0
+                on_mesh = -1
+            if deepened and not settled and rear < 0
+                # Their colors are drawn: now their exact depth, for what is
+                # drawn after them and for what reads the frame's depth.
+                settled = true
+                vkCmdBindPipeline(cb, 0, self.cut_after)
                 for at in self.cut_runs
                     ahead := self.planned.main[at]
                     other_mesh := scene.items[ahead.item].mesh
@@ -3769,6 +3832,37 @@ fn Vulkan.record(
                 vkCmdDrawIndexed(cb, self.loaded[item_mesh].count, run.count, 0, 0, run.first)
             draws += 1
             indices += self.loaded[item_mesh].count * run.count
+        if deepened and not settled
+            settled = true
+            vkCmdBindPipeline(cb, 0, self.cut_after)
+            for at in self.cut_runs
+                ahead := self.planned.main[at]
+                other_mesh := scene.items[ahead.item].mesh
+                i64_at(buffers, 0, self.loaded[other_mesh].positions)
+                i64_at(buffers, 8, self.loaded[other_mesh].normals)
+                i64_at(buffers, 16, self.loaded[other_mesh].uvs)
+                i64_at(buffers, 24, instances)
+                i64_at(buffers, 32, self.loaded[other_mesh].colors)
+                self.stream_starts(offsets, other_mesh)
+                vkCmdBindVertexBuffers(cb, 0, 5, buffers, offsets)
+                vkCmdBindIndexBuffer(
+                    cb,
+                    self.loaded[other_mesh].indices,
+                    self.loaded[other_mesh].starts[4],
+                    1,
+                )
+                mut wanted := 0
+                if t := scene.items[ahead.item].texture
+                    if t >= 0 and t + 1 < self.textures.len()
+                        wanted = t + 1
+                if wanted != bound[0]
+                    bound[0] = wanted
+                    i64_at(picture, 0, self.textures[wanted])
+                    vkCmdBindDescriptorSets(cb, 0, layout, 0, 1, picture, 0, 0)
+                vkCmdDrawIndexed(cb, self.loaded[other_mesh].count, ahead.count, 0, 0, ahead.first)
+                draws += 1
+            current = 0
+            on_mesh = -1
         if made := creases
             if owed
                 self.record_creases(

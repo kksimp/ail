@@ -215,10 +215,9 @@ picture's as it can. `model.glb` gives a part of a `MASK` material its
 A device may draw the depth of a frame's cut-outs before their colors, so that
 a cut-out hidden by another is not shaded (Vulkan does from 16 cut-outs with
 lamps on; `AIL_3D_CUT_DEPTH=0` never, `1` always). The picture is the one
-without it, with one case left open: a see-through item, or a cut-out that is
-bent or has a shader, patches or layers, at exactly the depth of a plain
-cut-out may show over it where otherwise it would not (std.gfx3d.11 leaves
-equal depths open for opaque items). Keep such surfaces a little apart.
+without it, and so is the depth it leaves. One case is left open: of a plain
+cut-out and a cut-out that is bent or has a shader, patches or layers, at
+exactly one depth, either may show (std.gfx3d.11).
 
 **std.gfx3d.26** — A `Mesh` with four `joints` (0 to 65535) and four `weights`
 for every vertex bends. `Instance.pose` holds a matrix per joint: each vertex
