@@ -372,8 +372,16 @@ fn prog_wait(a int, v int, what str, report bool) bool
     task_wait_mark(0, 0)
     dead
 
-## The deadlock message the last blocking operation found, or 0; clears it.
+## The message the last blocking operation of this thread left, or 0; clears it. A mutex's is in this
+## thread's word (`OS_FAULT`), since other tasks may trap on the same mutex at the same moment; it is a
+## literal, so the collector needs no root. A deadlock stops every task, and its message, built in the
+## heap, is in `CHAN_FAULT`.
 fn chan_fault() int
+    w := os_scratch(OS_FAULT)
+    own := load64(w)
+    if own != 0
+        store64(w, 0)
+        return own
     m := load64(global(CHAN_FAULT))
     store64(global(CHAN_FAULT), 0)
     m

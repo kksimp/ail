@@ -12,7 +12,6 @@
 ## until bound.
 FFI_TAB := 57
 ## Why the last bind failed: 0 none, 1 the library, 2 the symbol, 3 Windows.
-FFI_ST := 58
 
 ## `RTLD_NOW`.
 RTLD_NOW := 2
@@ -96,7 +95,7 @@ fn ffi_open_lib(name str) int
         k += 1
     0
 
-## The address bound to extern function `k`, or 0 with `FFI_ST` set.
+## The address bound to extern function `k`, or 0 with the thread's `OS_FFI_ST` set.
 fn ffi_addr(k int, lib str, has_lib bool, name str) int
     tab := load64(global(FFI_TAB))
     if tab == 0
@@ -105,12 +104,12 @@ fn ffi_addr(k int, lib str, has_lib bool, name str) int
     a := load64(tab + 8 * k)
     if a != 0
         return a
-    store64(global(FFI_ST), 0)
+    store64(os_scratch(OS_FFI_ST), 0)
     mut handle := 0
     if has_lib
         handle = ffi_open_alts(lib)
         if handle == 0
-            store64(global(FFI_ST), 1)
+            store64(os_scratch(OS_FFI_ST), 1)
             return 0
     elif target() == 3
         # No library: the C library, which Windows keeps in the Universal CRT.
@@ -126,7 +125,7 @@ fn ffi_addr(k int, lib str, has_lib bool, name str) int
         p = ffi_dlsym(ffi_try("", false, "msvcrt", ".dll"), c)
     ffi_free_name(c)
     if p == 0
-        store64(global(FFI_ST), 2)
+        store64(os_scratch(OS_FFI_ST), 2)
         return 0
     store64(tab + 8 * k, p)
     p
@@ -144,7 +143,7 @@ fn ffi_f32_res(r float) float
     loadf32(p)
 
 fn ffi_status() int
-    load64(global(FFI_ST))
+    load64(os_scratch(OS_FFI_ST))
 
 ## The message of a failed bind (ffi.load.1-2; Windows binds the same way, ffi.load.3).
 fn ffi_load_msg(st int, lib str, has_lib bool, name str) int
