@@ -1,0 +1,53 @@
+# The parts of a variant are read in the order written: a later part that changes the struct an earlier part was read
+# from changes nothing in the variant (own.val.1).
+
+struct Speed
+    v float
+
+struct Car
+    speed Speed
+    n int
+
+enum Move
+    Go(at Speed, k int)
+    Turn(k int, at Speed, m int)
+    Stop
+
+error enum Bad
+    Fast(at Speed, k int) "too fast: {at} {k}"
+
+fn push(c ref Car) int
+    c.speed.v += 1.0
+    c.n += 1
+    c.n
+
+fn push_local(mut c Car) int
+    c.speed.v += 1.0
+    c.n += 1
+    c.n
+
+fn call(f fn() int) int
+    f()
+
+fn risky(c ref Car) int ! Bad
+    return Bad.Fast(at: c.speed, k: push(c))
+
+fn pick(c ref Car, first bool) Move
+    match c.n
+        0 => Move.Stop
+        _ => Move.Go(if first then c.speed else Speed(v: 0.0), call(|| push(c)))
+
+fn main()
+    c := ref Car(speed: Speed(v: 1.0), n: 0)
+    print(Move.Go(at: c.speed, k: push(c)))
+    print(Move.Turn(k: push(c), at: c.speed, m: push(c)))
+    print(pick(c, true))
+    print(pick(c, false))
+    print([Move.Go(c.speed, push(c)), Move.Go(c.speed, 0)])
+    if n := risky(c)
+        print(n)
+    else err
+        print("{err}")
+    mut d := Car(speed: Speed(v: 1.0), n: 0)
+    print(Move.Go(at: d.speed, k: push_local(mut d)))
+    print("{c.speed} {d.speed}")
