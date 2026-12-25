@@ -2185,7 +2185,10 @@ or a struct with what it holds ([own.val.1](07-ownership.md)), sorted by file an
 binding, the call the copy is passed to), else the nearest line the executable records, else the line of the
 function. Functions of the standard library are left out unless `FILE` is in it or the option is written `--copies-all`, and a copy that came into a
 function with a call the optimizer put inline is reported in the function it was written in. A program with no
-copy prints `FILE: no copies`. The exit status is 0 either way: a copy is not an error. *([ADR 1744](../decisions/1744-hidden-copy-report.md))*
+copy prints `FILE: no copies`. The exit status is 0 either way: a copy is not an error. The line and what the
+copy is for are noted before calls are put inline, so a copy stays listed when the function it was passed to is
+no longer a call, and so does the copy of an argument that is taken before its call because a later argument may
+change it (`passed as an argument that is taken before the call`). *([ADR 1744](../decisions/1744-hidden-copy-report.md), [ADR 1779](../decisions/1779-copy-notes-before-inlining.md))*
 
 ```ail tool=build,--copies,FILE expect=main.ail:8: rules=tool.perf.8
 struct Scene
@@ -2202,6 +2205,33 @@ fn frames(s Scene, k int) int
 
 fn main()
     print(frames(Scene(items: [1, 2, 3], frame: 0), 4))
+```
+
+```ail tool=build,--copies,FILE expect=main.ail:20: rules=tool.perf.8
+struct Stock
+    names List[str]
+
+struct Home
+    id int
+
+struct Town
+    homes List[Home]
+    stock Stock
+    hour int
+
+fn Town.tick(mut self) bool
+    hour += 1
+    hour % 2 == 0
+
+fn Home.count(self, stock Stock, lit bool) int
+    stock.names.len() + id + (if lit then 1 else 0)
+
+fn Town.total(mut self) int
+    self.homes[0].count(self.stock, self.tick())      # `self.stock` is copied: `tick` may change it
+
+fn main()
+    mut t := Town(homes: [Home(id: 1)], stock: Stock(names: ["a"]), hour: 0)
+    print(t.total())
 ```
 
 ```ail tool=build,--copies,FILE expect=main.ail: rules=tool.perf.8
