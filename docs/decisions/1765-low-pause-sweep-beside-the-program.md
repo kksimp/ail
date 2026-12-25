@@ -1,6 +1,6 @@
 # 1765. Native low-pause: an idle worker sweeps after the stop, beside the program
 
-- **Status:** Accepted
+- **Status:** Accepted, switched off since 2026-12-25 (see "Switched off")
 - **Date:** 2026-12-24
 - **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** 23 — Compiler architecture
@@ -224,3 +224,11 @@ and after): it marks in the stop, and is not the sweep's.
   batches; the stop's parallel sweep is better there.
 - **Leave the goal's accounting alone:** more collections for the same
   program (M2, above).
+
+## Switched off
+
+`gc_bg_may` answers no since 2026-12-25, before this decision was in a seed. With the header writes made safe
+(above), `tests/stress/gc_lowpause_refcell_sweep.ail` still failed on one of two Linux machines under
+`AIL_GC_VERIFY=snapshot-poison`: a marked block pointed to an unmarked one. Until the cause is known the sweep of
+a process with threads stays in the stop, as before. The code, its table of writers and the tests stay, so the
+change that switches it on again is the one line in `gc_bg.ail` and the fix.
