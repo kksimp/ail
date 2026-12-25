@@ -1,0 +1,241 @@
+## Lists taken out of a struct nobody reads again (own.val.1, ADR 1793). `sp := rfft(x)` followed by
+## `mut re := sp.re` copies the list of `sp.re`, because the field and `re` must stay independent. When `sp` is
+## a value a call has just made and nothing reads that field afterwards, the copy is the last reader of its
+## elements: a new list takes the field's element block as it is and the field is left empty
+## (`rt.listmove_take`, rt/native/listmove.ail), whether the struct keeps the list's words in place
+## (mem.layout.7) or points to a list object. A copy of a list of lists takes the inner lists with it. The new
+## list is one nobody else holds, as the copy was (alias.ail `alias_makes`).
+##
+## A struct `s` qualifies when (all of):
+##   1. it is the result of a user function: the result is the caller's own (own.val.1), so nobody else holds
+##      it or its lists. The pass runs before results are given a place (`sret_convert`), so a result is a
+##      value of its own here; one that reaches a variable assigned again arrives as a jump argument (rule 2);
+##   2. every use of `s`, of the address of one of its fields (`copy`, `add` of a constant) or of the list a
+##      field points to (a `load` that gives a list), is one of:
+##      a `load` or a `store` of a field's word, a list copy, a copy of a struct (`copy.T`), a `len`, `get`,
+##      `set` or `data` of a list field, or an argument of a user function (which reads or changes `s` and
+##      keeps nothing of it, own.val.1). A return, a jump argument, a runtime call or anything else keeps
+##      every copy of `s`.
+## A copy `c` of the list at offset `o` of such an `s` is replaced when (all of):
+##   3. no `load` reads one of the field's three words and no `get`, `set` or `data` works on the field,
+##      anywhere (what they give could be used later);
+##   4. `c` runs at most once for each `s`: no path leads from it back to it without making `s` again. A copy
+##      in a loop over one `s` makes a new list every time round;
+##   5. nothing that can run after `c`, before `s` is made again, uses that field or the whole of `s`: another
+##      copy of the field, its `len`, a struct copy, or a call that receives `s` or the field.
+##
+## `AIL_OPT_OFF=ownfield` turns the pass off; `AIL_OWNFIELD_REPORT=1` prints each copy it replaces and why
+## the others stay.
+
+OF_TAKE := "rt.listmove_take"
+
+## A user function, in any of its bodies: its result is the caller's own (own.val.1).
+fn of_makes(name str) bool
+    not name.starts_with("rt.") and not name.starts_with("copy.")
+
+## Whether `i` copies the list in its first argument.
+fn of_copy(i Inst) bool
+    i.op == "call" and i.dst >= 0
+        and (i.name == "rt.list_copy" and i.argc() == 2 or i.name == "rt.list_copy_deep" and i.argc() == 3)
+
+fn of_is_struct(t Ty) bool
+    match t
+        Struct(_) => true
+        _ => false
+
+## A user function in its plain body: it reads or changes its arguments and keeps nothing of them.
+fn of_reader(name str) bool
+    of_makes(name) and not name.contains("$")
+
+## What a use does: 0 nothing to follow, 1 reads the words `lo` up to `hi` of the struct, 2 may touch all of
+## it, 3 is one this pass does not know, 4 works on the list field at `lo` in place (its elements can be read
+## through the result later, so that field is never taken).
+struct OfUse
+    kind int
+    lo int
+    hi int
+
+## `o` is where in the struct the used value points, or, for a list a field points to (`far`), where that
+## field is; `w` is how many bytes of the struct the list field takes (24 kept in place, mem.layout.7, else 8).
+fn of_use(i Inst, k int, o int, is_list bool, far bool, w int) OfUse
+    if far and k == 0 and i.op == "load"
+        return OfUse(kind: 4, lo: o, hi: o + w)
+    if far and i.op == "store"
+        return OfUse(kind: 3, lo: 0, hi: 0)
+    if i.op == "load" and k == 0
+        return OfUse(kind: 1, lo: o + i.imm, hi: o + i.imm + 8)
+    if i.op == "store" and k == 0
+        return OfUse(kind: 0, lo: 0, hi: 0)
+    if of_copy(i) and k == 0
+        return OfUse(kind: 1, lo: o, hi: o + w)
+    if i.op == "len" and k == 0 and is_list
+        return OfUse(kind: 1, lo: o, hi: o + w)
+    if is_list and k == 0 and (i.op == "get" or i.op == "set" or i.op == "bounds" or i.op == "cap" or i.op == "data")
+        return OfUse(kind: 4, lo: o, hi: o + w)
+    if i.op == "call" and (i.name.starts_with("copy.") or of_reader(i.name))
+        return OfUse(kind: 2, lo: 0, hi: 0)
+    OfUse(kind: 3, lo: 0, hi: 0)
+
+## The blocks that can run after the instruction at `cb` and before block `db`, which makes the struct, runs
+## again; `cb` itself is among them when a path leads back to it. `db` is not: what uses the struct there comes
+## after the instruction that makes it anew.
+fn of_after(f Func, cb int, db int) List[bool]
+    mut seen := [false for _ in f.blocks]
+    mut stack := f.blocks[cb].term.targets
+    while stack.len() > 0
+        x := stack.pop() else break
+        if x == db or seen[x]
+            continue
+        seen[x] = true
+        for t in f.blocks[x].term.targets
+            stack.push(t)
+    seen
+
+fn of_list(t Ty) bool
+    match t
+        List(_) => true
+        _ => false
+
+## Replace the qualifying copies of `f`; returns how many went.
+fn of_in(mut f Func, report bool) int
+    n := f.vals.len()
+    mut consts := Map[int, int]()
+    mut copied := false
+    for blk in f.blocks
+        for i in blk.insts
+            if i.dst >= 0 and i.op == "const"
+                consts[i.dst] = i.imm
+            elif of_copy(i)
+                copied = true
+    if not copied
+        return 0
+    # Rule 1: `owner[v]` is the struct `v` is, or points into; `off[v]` is how far in.
+    mut owner := [-1 for _ in 0..n]
+    mut off := [0 for _ in 0..n]
+    mut at := [-1 for _ in 0..n]                # the block that makes each struct
+    mut far := [false for _ in 0..n]            # a list read from a field that points to it
+    mut found := false
+    for b in 0..f.blocks.len()
+        for i in f.blocks[b].insts
+            if i.op != "call" or i.dst < 0 or not of_makes(i.name) or not of_is_struct(f.vals[i.dst])
+                continue
+            owner[i.dst] = i.dst
+            at[i.dst] = b
+            found = true
+    if not found
+        return 0
+    mut grew := true
+    while grew
+        grew = false
+        for blk in f.blocks
+            for i in blk.insts
+                if i.dst < 0 or owner[i.dst] >= 0
+                    continue
+                if i.argc() < 1 or owner[i.arg(0)] < 0
+                    continue
+                if i.op == "copy" and i.argc() == 1
+                    owner[i.dst] = owner[i.arg(0)]
+                    off[i.dst] = off[i.arg(0)]
+                    far[i.dst] = far[i.arg(0)]
+                    grew = true
+                elif far[i.arg(0)]
+                    continue
+                elif i.op == "add" and i.argc() == 2
+                    c := consts.get(i.arg(1)) else continue
+                    owner[i.dst] = owner[i.arg(0)]
+                    off[i.dst] = off[i.arg(0)] + c
+                    grew = true
+                elif i.op == "load" and i.argc() == 1 and of_list(f.vals[i.dst])
+                    owner[i.dst] = owner[i.arg(0)]
+                    off[i.dst] = off[i.arg(0)] + i.imm
+                    far[i.dst] = true
+                    grew = true
+    # Rule 2, and the words a `load` reads (rule 3).
+    mut bad := [false for _ in 0..n]
+    mut words := Set[int]()                     # struct * 65536 + offset
+    for blk in f.blocks
+        for i in blk.insts
+            for k in 0..i.argc()
+                v := i.arg(k)
+                s := owner[v]
+                if s < 0 or (i.dst >= 0 and owner[i.dst] == s)
+                    continue
+                u := of_use(i, k, off[v], of_list(f.vals[v]), far[v], if far[v] then 8 else 24)
+                if u.kind == 3 or off[v] < 0 or off[v] >= 32768
+                    bad[s] = true
+                elif (i.op == "load" or u.kind == 4) and u.lo >= 0 and u.lo < 65536
+                    words.add(s * 65536 + u.lo)
+        for u in blk.term.uses()
+            if owner[u] >= 0
+                bad[owner[u]] = true
+    mut count := 0
+    for b in 0..f.blocks.len()
+        for j in 0..f.blocks[b].insts.len()
+            i := f.blocks[b].insts[j]
+            if not of_copy(i) or owner[i.arg(0)] < 0
+                continue
+            v := i.arg(0)
+            s := owner[v]
+            o := off[v]
+            mut why := ""
+            if bad[s]
+                why = "the struct has a use the pass does not follow"
+            elif words.contains(s * 65536 + o)
+                or (not far[v] and (words.contains(s * 65536 + o + 8) or words.contains(s * 65536 + o + 16)))
+                why = "a word of the field is read"
+            else
+                after := of_after(f, b, at[s])
+                if after[b]
+                    why = "the copy is in a loop over one struct"
+                else
+                    why = of_later(f, owner, off, far, s, o, b, j, after)
+            if why != ""
+                if report
+                    io.eprint("ownfield: {f.name} keeps the copy of +{o} of v{s}: {why}")
+                continue
+            mut take := inst(i.dst, "call", [v])
+            take.name = OF_TAKE
+            take.site = i.site
+            f.blocks[b].insts[j] = take
+            count += 1
+            if report
+                io.eprint("ownfield: {f.name} takes the list at +{o} of v{s} ({f.vals[i.dst].name()})")
+    count
+
+## Rule 5: why the copy at instruction `cj` of block `cb` can't take the field at `o` of `s`, "" when it can.
+## `after` holds the blocks that can run after it.
+fn of_later(f Func, owner List[int], off List[int], far List[bool], s int, o int, cb int, cj int, after List[bool]) str
+    w := if far[f.blocks[cb].insts[cj].arg(0)] then 8 else 24
+    for b in 0..f.blocks.len()
+        if not after[b] and b != cb
+            continue
+        from := if b == cb then cj + 1 else 0
+        for j in from..f.blocks[b].insts.len()
+            i := f.blocks[b].insts[j]
+            for k in 0..i.argc()
+                v := i.arg(k)
+                if owner[v] != s or (i.dst >= 0 and owner[i.dst] == s)
+                    continue
+                u := of_use(i, k, off[v], of_list(f.vals[v]), far[v], if far[v] then 8 else 24)
+                if u.kind == 2
+                    return "the struct is used afterwards"
+                if u.kind == 1 and u.lo < o + w and u.hi > o
+                    return "the field is read afterwards"
+    ""
+
+pub fn own_fields(mut m Module)
+    if opt_off("ownfield")
+        return
+    mut have := false
+    for f in m.funcs
+        if f.name == OF_TAKE
+            have = true
+    if not have
+        return
+    report := (env.get("AIL_OWNFIELD_REPORT") else "") != ""
+    for k in 0..m.funcs.len()
+        if m.funcs[k].name.starts_with("rt.") or m.funcs[k].name.starts_with("copy.")
+            continue
+        mut f := m.funcs[k]
+        if of_in(mut f, report) > 0
+            m.funcs[k] = f
