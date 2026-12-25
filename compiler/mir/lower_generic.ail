@@ -88,7 +88,7 @@ fn Lower.declare_generic_fn(mut self, f ast.FnDecl, pre str) bool
             return true
         if o.name == "List" and o.params != none
             # `impl Trait for List[T]`: an instance per element type.
-            gen.fns["List.{f.name}"] = GenFn(decl: f, file: file)
+            gen.fns["List.{f.name}{clash_mark(f, "List.{f.name}")}"] = GenFn(decl: f, file: file)
             return true
         return false
     if f.generics.len() == 0
@@ -99,6 +99,9 @@ fn Lower.declare_generic_fn(mut self, f ast.FnDecl, pre str) bool
 
 ## The key of the generic struct or enum a written name means here.
 fn Lower.generic_type_key(self, name str) str?
+    if gen.tsubst.contains(name)
+        # A type parameter here, whatever the program declares under that name (gen.decl.2).
+        return none
     parts := name.split(".")
     if parts.len() > 1
         m := aliases.get(parts[0])?
@@ -245,6 +248,11 @@ fn names_unbound(t ast.TypeRef, binds Map[str, Ty], params List[str]) bool
             if o := ok
                 return names_unbound(o, binds, params)
             false
+        TupleType(xs) =>
+            for x in xs
+                if names_unbound(x, binds, params)
+                    return true
+            false
         _ => false
 
 ## Bind the type parameters `t` names from the type `ty` of a value given
@@ -283,8 +291,8 @@ fn Lower.unify(self, t ast.TypeRef, ty Ty, params List[str], mut binds Map[str, 
             for k in 0..args.len()
                 self.unify(args[k], tys[k], params, mut binds)
         Optional(inner) =>
-            i := ty.opt_inner() else return
-            self.unify(inner, i, params, mut binds)
+            # A plain value fits `T?` too: `one(3)` binds `T` to `int`.
+            self.unify(inner, ty.opt_inner() else ty, params, mut binds)
         FnType(ps, r) =>
             match ty
                 Fn(tps, tr, _) =>
@@ -374,7 +382,10 @@ fn Lower.explicit_binds(
 
 ## Bind from the expected type `want` when it is an instance of `g`.
 fn Lower.binds_from_want(self, g str, params List[str], want Ty?, mut binds Map[str, Ty])
-    w := want else return
+    mut w := want else return
+    # `Tree.Leaf` where a `Tree[int]?` is wanted (type.opt.5).
+    while true
+        w = w.opt_inner() else break
     key := match w
         Struct(k) => k
         Enum(k) => k
@@ -411,8 +422,8 @@ fn Lower.generic_call(
     mut binds := self.explicit_binds(params, targs, pos)?
     if args.len() != f.params.len()
         return unsupported(pos, "this call")
-    mut vs := List[Val]()
-    for k in 0..args.len()
+    mut vs := [Val(id: -1, ty: Ty.Unknown) for _ in args]
+    for k in self.args_order(args)
         a := args[k]
         if a.label != none
             return unsupported(pos, "labelled arguments")
@@ -421,9 +432,10 @@ fn Lower.generic_call(
         if aw == none
             # A function literal before its result type parameter is bound (type.fn.8).
             aw = partial_fn_want(pt, binds, params, gf.file)
+        note_lent_lit(f, args, k)
         v := lower_value(a.value, aw)?
         self.unify(pt, v.ty, params, mut binds)
-        vs.push(Val(id: shield_arg(args, k, v), ty: v.ty))
+        vs[k] = Val(id: shield_arg(args, k, v), ty: v.ty)
     check_mut_overlap(args, pos)
     if r := f.ret
         if w := want
@@ -486,6 +498,9 @@ fn Lower.instance_sig(mut self, key str, f ast.FnDecl, binds Map[str, Ty], owner
         rty = t
         if can_fail
             fn_errs[key] = error_ty_of(r)
+            if owner != ""
+                # Also by the generic type's own name, for a call `recv_ty` can't type (lower_genrecv.ail).
+                fn_errs[plain_name(key)] = fn_errs[key]
         prefix = here
         aliases = here_aliases
     sig := Sig(params: ps, ret: rty, fails: can_fail)
@@ -535,6 +550,7 @@ fn Lower.instance_method(mut self, key str)
     mut binds := Map[str, Ty]()
     for k in 0..pnames.len()
         binds[pnames[k]] = tys[k]
+    note_mut_self(gf.decl, key)
     self.instance(key, gf.decl, binds, tkey, gf.file)
 
 ## Whether `key` (`Pair[int, str].with_first`) is a method of a generic
@@ -587,8 +603,8 @@ fn Lower.generic_method_call(
             pos,
             "calling `{key}` with {args.len()} arguments instead of {f.params.len()}",
         )
-    mut vs := List[Val]()
-    for k in 0..args.len()
+    mut vs := [Val(id: -1, ty: Ty.Unknown) for _ in args]
+    for k in self.args_order(args)
         a := args[k]
         if a.label != none
             return unsupported(pos, "calling `{key}` with a labelled argument")
@@ -596,9 +612,10 @@ fn Lower.generic_method_call(
         mut aw := self.decl_type(pt, binds, mnames, gf.file)
         if aw == none
             aw = partial_fn_want(pt, binds, mnames, gf.file)
+        note_lent_lit(f, args, k)
         v := lower_value(a.value, aw)?
         self.unify(pt, v.ty, mnames, mut binds)
-        vs.push(Val(id: shield_arg_on(on, args, k, v), ty: v.ty))
+        vs[k] = Val(id: shield_arg_on(on, args, k, v), ty: v.ty)
     check_mut_overlap(args, pos)
     if not self.all_bound(mnames, binds, m, pos)
         return none
@@ -627,8 +644,7 @@ fn Lower.owner_method_call(
     f := gf.decl
     mut on := rcv
     on.mutable = takes_mut_self(f)
-    m := f.name
-    owner := key.slice(0, key.len() - m.len() - 1)
+    owner := key.split("#")[0].strip_suffix(".{f.name}") else key
     mnames := generic_names(f.generics)
     if args.len() != f.params.len()
         return unsupported(
@@ -636,8 +652,8 @@ fn Lower.owner_method_call(
             "calling `{key}` with {args.len()} arguments instead of {f.params.len()}",
         )
     mut binds := Map[str, Ty]()
-    mut vs := List[Val]()
-    for k in 0..args.len()
+    mut vs := [Val(id: -1, ty: Ty.Unknown) for _ in args]
+    for k in self.args_order(args)
         a := args[k]
         if a.label != none
             return unsupported(pos, "calling `{key}` with a labelled argument")
@@ -645,11 +661,12 @@ fn Lower.owner_method_call(
         mut aw := self.decl_type(pt, binds, mnames, gf.file)
         if aw == none
             aw = partial_fn_want(pt, binds, mnames, gf.file)
+        note_lent_lit(f, args, k)
         v := lower_value(a.value, aw)?
         self.unify(pt, v.ty, mnames, mut binds)
-        vs.push(Val(id: shield_arg_on(on, args, k, v), ty: v.ty))
+        vs[k] = Val(id: shield_arg_on(on, args, k, v), ty: v.ty)
     check_mut_overlap(args, pos)
-    if not self.all_bound(mnames, binds, m, pos)
+    if not self.all_bound(mnames, binds, f.name, pos)
         return none
     full := "{key}[{[binds[n].name() for n in mnames].join(", ")}]"
     sig := self.instance(full, f, binds, owner, gf.file)?
@@ -677,10 +694,10 @@ fn Lower.generic_struct(
     self.binds_from_want(g, gt.params, want, mut binds)
     if args.len() != s.fields.len() and not has_defaults(g)
         return unsupported(pos, "`{s.name}(...)` without every field")
-    mut at := List[int]()
-    mut vs := List[Val]()
+    mut at := [-1 for _ in args]
+    mut vs := [Val(id: -1, ty: Ty.Unknown) for _ in args]
     ats := arg_fields([f.name for f in s.fields], args)
-    for k in 0..args.len()
+    for k in self.args_order(args)
         a := args[k]
         j := ats[k]
         if j < 0
@@ -690,9 +707,9 @@ fn Lower.generic_struct(
         ft := s.fields[j].ty
         v := lower_value(a.value, self.decl_type(ft, binds, gt.params, gt.file))?
         self.unify(ft, v.ty, gt.params, mut binds)
-        at.push(j)
+        at[k] = j
         kept := self.own_slot(Slot(name: s.fields[j].name, ty: v.ty), a.value, v, expr_pos(a.value))
-        vs.push(Val(id: kept, ty: v.ty))
+        vs[k] = Val(id: kept, ty: v.ty)
     if not self.all_bound(gt.params, binds, s.name, pos)
         return none
     t := self.instance_type(g, [
@@ -731,7 +748,9 @@ fn Lower.generic_member_ref(self, e ast.Expr) str?
                 return "#list"
             self.generic_type_key(n)
         Name(n, _) =>
-            if lookup(n) == none and traits.impls.contains(trait_key(n))
+            if lookup(n) == none
+                and not gen.tsubst.contains(n)
+                and traits.impls.contains(trait_key(n))
                 return trait_key(n)
             if lookup(n) == none
                 if t := gen.tsubst.get(n)
@@ -793,7 +812,7 @@ fn Lower.generic_member(
             pos,
             "`{g}.{name}` on `{first.ty.name()}`",
         )
-        return struct_call("{s}.{name}", first, rest, pos)
+        return struct_call(trait_method_key(s, g, name), first, rest, pos)
     match recv
         TypeArgs(_, targs, _) =>
             gt := gen.types[g]
@@ -826,15 +845,15 @@ fn Lower.generic_static(mut self, g str, name str, args List[ast.Arg]?, pos ast.
     if f.receiver != none or f.generics.len() > 0 or given.len() != f.params.len()
         return unsupported(pos, "`{g}.{name}`")
     mut binds := Map[str, Ty]()
-    mut vs := List[Val]()
-    for k in 0..given.len()
+    mut vs := [Val(id: -1, ty: Ty.Unknown) for _ in given]
+    for k in self.args_order(given)
         a := given[k]
         if a.label != none
             return unsupported(pos, "labelled arguments")
         pt := f.params[k].ty
         v := lower_value(a.value, self.decl_type(pt, binds, gt.params, gf.file))?
         self.unify(pt, v.ty, gt.params, mut binds)
-        vs.push(Val(id: shield_arg(given, k, v), ty: v.ty))
+        vs[k] = Val(id: shield_arg(given, k, v), ty: v.ty)
     check_mut_overlap(given, pos)
     self.binds_from_want(g, gt.params, want, mut binds)
     if not self.all_bound(gt.params, binds, g, pos)
@@ -873,9 +892,9 @@ fn Lower.generic_variant(mut self, g str, name str, args List[ast.Arg]?, pos ast
     given := args else []
     if given.len() != fields.len()
         return unsupported(pos, "`{name}(...)` without every field")
-    mut at := List[int]()
-    mut vs := List[Val]()
-    for i in 0..given.len()
+    mut at := [-1 for _ in given]
+    mut vs := [Val(id: -1, ty: Ty.Unknown) for _ in given]
+    for i in self.args_order(given)
         a := given[i]
         mut j := i
         if l := a.label
@@ -888,8 +907,8 @@ fn Lower.generic_variant(mut self, g str, name str, args List[ast.Arg]?, pos ast
         ft := fields[j].ty
         v := lower_value(a.value, self.decl_type(ft, binds, gt.params, gt.file))?
         self.unify(ft, v.ty, gt.params, mut binds)
-        at.push(j)
-        vs.push(Val(id: copy_if_place(a.value, v), ty: v.ty))
+        at[i] = j
+        vs[i] = Val(id: copy_if_place(a.value, v), ty: v.ty)
     if not self.all_bound(gt.params, binds, e.name, pos)
         return none
     t := self.instance_type(g, [
@@ -985,6 +1004,8 @@ fn share_trait_defaults(srcs List[Source]) List[Source]
                             f.params = [qualify_param(p, tys, alias) for p in f.params]
                             if r := f.ret
                                 f.ret = qualify_ty(r, tys, alias)
+                            # Its index is of the trait's file; here it is a method of this `impl`.
+                            f.within = ast.Within.InImpl(ii)
                             fns.push(f)
                             methods.push(fns.len() - 1)
             mut im2 := im
@@ -1106,9 +1127,13 @@ fn Lower.assoc_instance(mut self, recv ast.Expr, name str)
 ## `m.f(...)` or `m.G(...)` through an import, where `f` or `G` is generic:
 ## the written name as one callee.
 fn Lower.qualified_generic_callee(self, recv ast.Expr, name str, pos ast.Pos) ast.Expr?
-    n := match recv
-        Name(r, _) => "{r}.{name}"
+    owner := match recv
+        Name(r, _) => r
         _ => return none
-    if self.generic_fn_key(n) != none or (lookup(n) == none and self.generic_type_key(n) != none)
+    # `app.run(srv)` of a local `app` is its method, not std.app's `run` (expr.bind.5).
+    if is_value(owner)
+        return none
+    n := "{owner}.{name}"
+    if self.generic_fn_key(n) != none or self.generic_type_key(n) != none
         return ast.Expr.Name(name: n, pos: pos)
     none

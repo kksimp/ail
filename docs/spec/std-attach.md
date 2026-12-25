@@ -118,8 +118,10 @@ fn main()
 
 **attach.wire.1** — `attach.serve.run(mut app)` listens on `127.0.0.1` only,
 on a free port, and publishes `{"addr":"127.0.0.1:PORT","token":"..."}` in
-`ail-attach-PORT.json`, created empty, restricted to mode 0600, then filled.
-The file's directory is `$TMPDIR`; without `TMPDIR` it is `/tmp`, or on Windows
+`ail-attach-PORT.json`, created empty, restricted to mode 0600 and filled in a
+new owner-only directory (`std.fs.37`), then renamed to that name, so no other
+user of a shared directory ever holds it open, and a file or link already there
+is replaced rather than written through. The file's directory is `$TMPDIR`; without `TMPDIR` it is `/tmp`, or on Windows
 `%TEMP%`, the temporary folder inside the user's profile, whose access list
 takes the place of the mode. The token is 24 random bytes in hex. Nothing
 listens until `run` is called. `serve.open()` is the first half of `run` (the
@@ -166,8 +168,8 @@ fn main() !
 ```
 
 **attach.wire.9** — `serve.make_token()` is the token of `attach.wire.1`: 48
-lowercase hex digits (24 bytes) from the system's random source, else from the
-program's own generator; two calls give different tokens. `serve.token_path(port)`
+lowercase hex digits (24 bytes) from the system's random source
+(`std.crypto.2`, never the `std.random` generator); two calls give different tokens. `serve.token_path(port)`
 is the discovery file of that port: `ail-attach-PORT.json` in `$TMPDIR`, else in
 `$TEMP`, else in `/tmp`. Both are what `run` uses; a host that publishes its own
 listener (`serve.open`, `attach.wire.1`) may call them. *(ADR 0884, ADR 1045)*

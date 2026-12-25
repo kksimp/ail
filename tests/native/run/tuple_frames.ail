@@ -1,0 +1,155 @@
+# A tuple of structs that a function returns is built in the caller's frame with its structs
+# (native.stack.7), and structs picked in a branch and then only read or lent live in the frame too
+# (native.stack.8). Every value must still be its own: a part kept in a list, a map or another struct
+# outlives the call, a value carried round a loop is not overwritten by the one made after it, and the
+# collections `noise` forces find the text a frame object holds.
+struct V3
+    x float
+    y float
+    z float
+
+struct Named
+    name str
+    at V3
+
+struct Holder
+    low Named
+    high Named
+    n int
+
+fn v3(x float, y float, z float) V3
+    V3(x: x, y: y, z: z)
+
+fn noise(i int) int
+    mut junk := List[str]()
+    for k in 0..2000
+        junk.push("junk {i} {k}")
+    junk.len()
+
+# Too long to go inline.
+fn axes(a float, turns int)(V3, V3, V3)
+    mut s := 0.0
+    for k in 0..turns
+        s += a * k.to_float()
+    (v3(a, s, 0.0), v3(s, a, 1.0), v3(0.0 - a, 0.0 - s, 2.0))
+
+# Two ways out: the parameters' own values, or new ones.
+fn reach(grow bool, low V3, high V3, turns int)(V3, V3)
+    mut r := 0.0
+    for k in 0..turns
+        r += k.to_float()
+    if not grow
+        return (low, high)
+    (v3(low.x - r, low.y - r, low.z - r), v3(high.x + r, high.y + r, high.z + r))
+
+fn names(i int, turns int)(Named, Named)
+    mut n := 0
+    for k in 0..turns
+        n += k
+    (Named(name: "low {i}", at: v3(i.to_float(), 0.0, 0.0)), Named(name: "high {i + n}", at: v3(0.0, i.to_float(), 0.0)))
+
+fn mixed(i int, turns int)(int, V3, str)
+    mut n := 0
+    for k in 0..turns
+        n += k
+    (n + i, v3(i.to_float(), 1.0, 2.0), "m{i}")
+
+fn dot(a V3, b V3) float
+    a.x * b.x + a.y * b.y + a.z * b.z
+
+fn width(t (V3, V3)) float
+    t.1.x - t.0.x
+
+fn deep(i int, d int)(V3, V3)
+    if d == 0
+        return (v3(i.to_float(), 0.0, 0.0), v3(0.0, i.to_float(), 0.0))
+    a, b := deep(i + 1, d - 1)
+    (v3(a.x + 1.0, b.y, 0.0), v3(b.x, a.y + 1.0, 0.0))
+
+fn main()
+    # Read and lent only.
+    mut sum := 0.0
+    for i in 0..1000
+        x, y, z := axes(i.to_float(), 3)
+        sum += dot(x, y) + z.z + x.x
+    print("axes {sum}")
+    # Parts that are kept: each outlives its call.
+    mut pairs := List[(V3, V3)]()
+    mut firsts := List[V3]()
+    mut by_name := Map[str, Named]()
+    mut holders := List[Holder]()
+    for i in 0..300
+        t := reach(i % 2 == 0, v3(i.to_float(), 0.0, 0.0), v3(i.to_float() + 1.0, 1.0, 1.0), 3)
+        pairs.push(t)
+        a, b := reach(i % 3 == 0, v3(0.0, i.to_float(), 0.0), v3(1.0, 1.0, 1.0), 2)
+        firsts.push(a)
+        sum += b.x
+        lo, hi := names(i, 4)
+        by_name[lo.name] = hi
+        holders.push(Holder(low: lo, high: hi, n: i))
+        if i % 40 == 0
+            _ := noise(i)
+    mut bad := 0
+    for i in 0..300
+        want := if i % 2 == 0 then i.to_float() - 3.0 else i.to_float()
+        if pairs[i].0.x != want
+            or firsts[i].y != (if i % 3 == 0 then i.to_float() - 1.0 else i.to_float())
+            bad += 1
+        hi := by_name.get("low {i}") else Named(name: "", at: v3(0.0, 0.0, 0.0))
+        if hi.name != "high {i + 6}" or hi.at.y != i.to_float()
+            bad += 1
+        if holders[i].low.name != "low {i}"
+            or holders[i].high.at.y != i.to_float()
+            or holders[i].n != i
+            bad += 1
+    print("kept {pairs.len()} bad {bad} sum {sum}")
+    # A whole result lent to a call, and one changed afterwards.
+    mut wide := 0.0
+    for i in 0..100
+        t := reach(true, v3(0.0, 0.0, 0.0), v3(i.to_float(), 0.0, 0.0), 2)
+        wide += width(t)
+    mut m := reach(true, v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0), 2)
+    keep := m
+    m.0.x = 50.0
+    m.1 = v3(7.0, 7.0, 7.0)
+    print("wide {wide} m {m.0.x} {m.1.x} keep {keep.0.x} {keep.1.x}")
+    # The parameters' own values handed back: the result is a copy of them.
+    mut low := v3(1.0, 2.0, 3.0)
+    high := v3(4.0, 5.0, 6.0)
+    a, b := reach(false, low, high, 1)
+    low.x = 99.0
+    print("a {a.x} b {b.z} low {low.x}")
+    # Text in the parts, with collections in between.
+    mut texts := 0
+    for i in 0..200
+        lo, hi := names(i, 3)
+        _ := noise(i)
+        if lo.name == "low {i}" and hi.name == "high {i + 3}" and lo.at.x == hi.at.y
+            texts += 1
+        n, v, s := mixed(i, 3)
+        if n == i + 3 and v.x == i.to_float() and s == "m{i}"
+            texts += 1
+    print("texts {texts}")
+    # Picked in a branch, then lent.
+    mut picked := 0.0
+    for i in 0..1000
+        p := if i % 3 == 0 then v3(1.0, 0.0, 0.0) else v3(0.0, i.to_float(), 0.0)
+        q := if i % 2 == 0 then p else v3(p.y, p.x, 1.0)
+        picked += dot(p, q)
+    print("picked {picked}")
+    # Carried round a loop: the one before must not be overwritten by the one made after it.
+    mut prev := v3(0.0, 0.0, 0.0)
+    mut carried := 0.0
+    for i in 0..1000
+        cur := if i % 2 == 0 then v3(i.to_float(), 1.0, 0.0) else v3(1.0, i.to_float(), 0.0)
+        carried += dot(prev, cur)
+        prev = cur
+    mut before := v3(1.0, 1.0, 1.0)
+    for i in 0..1000
+        cur := if i % 5 == 0 then v3(2.0, 0.0, i.to_float()) else v3(0.0, 2.0, i.to_float())
+        nxt := if i % 7 == 0 then cur else before
+        carried += dot(before, cur) + nxt.z
+        before = nxt
+    print("carried {carried} {prev.y} {before.z}")
+    x, y := deep(1, 30)
+    print("deep {x.x} {y.y}")

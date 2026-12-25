@@ -184,6 +184,13 @@ GCM_SCAN := 0
 GCM_ALONE := 1
 GCM_HELP := 2
 
+## Whether a list whose data word is `d` has an element block of its own: not
+## one of the two shared empty ones (`e0`, `e1`), which are marked already.
+## An empty list kept in every element of a long list (a field with the
+## default `[]`) then costs its header's mark and no more.
+fn gc_list_holds(d int, e0 int, e1 int) bool
+    d != e0 and d != e1
+
 ## The marking loop (#1974): scan the words from `from` to `to`, then, with
 ## `mode` not `GCM_SCAN`, pop the queued objects and scan each until the stack is empty.
 ## One loop for both, with the state block's words read once, so an object
@@ -200,6 +207,10 @@ fn gc_mark_loop(c int, from int, to int, mode int)
     base := load64(h + 8 * H_BASE)
     top := load64(h + 8 * H_TOP)
     pages := load64(h + 8 * H_PAGES)
+    # The shared blocks of lists with no room (`empty_init`), marked at every
+    # collection: a list that points at one has nothing to scan.
+    e0 := load64(h + 8 * HE_DATA)
+    e1 := load64(h + 8 * HE_ATOMIC)
     mut p := from
     mut end := to
     while true
@@ -229,7 +240,10 @@ fn gc_mark_loop(c int, from int, to int, mode int)
                             kind := hd.bit_and(255)
                             if kind != 0 and hd.bit_and(256) == 0
                                 store64(bs, hd.bit_or(256))
-                                if kind != KIND_STR and kind != KIND_BYTES and kind != KIND_ATOMIC
+                                if kind != KIND_STR
+                                    and kind != KIND_BYTES
+                                    and kind != KIND_ATOMIC
+                                    and (kind != KIND_LIST or gc_list_holds(load64(bs + 24), e0, e1))
                                     mut n := load64(c + 16)
                                     if n >= load64(c + 8)
                                         gc_stack_full(c)
@@ -356,6 +370,17 @@ fn gc_sweep_leaf(r int, pb int, pi int, per int, csz int, idx int) int
         gc_sweep_keep(r, idx, head, last)
     marked
 
+## Clear the mark of the live block at `bs`, whose header was read as `h`. While
+## pages are owed and there are threads, the program runs beside this sweep and may
+## have changed other bits of the header since (a `ref` cell's marks, a list block's
+## kind), so only the mark bit is taken off, atomically (ADR 1765).
+fn gc_sweep_unmark(bs int, h int)
+    gsc_hold_sweeper(bs, h)
+    if hs(H_SWTOP) != 0 and load64(global(MULTI)) != 0
+        _ := atomic_add(bs, -256)
+    else
+        store64(bs, h.bit_xor(256))
+
 ## The sweep of one mid-size span at `pb` of `per` blocks of `csz`: as a small
 ## page, chaining the free blocks onto the class's list when any block is
 ## live. Returns the live blocks.
@@ -368,7 +393,7 @@ fn gc_sweep_span(r int, pb int, per int, csz int, idx int) int
         bs := pb + k * csz
         h := load64(bs)
         if h.bit_and(256) != 0 and (bs < hs(W_BUMP + idx) or bs >= hs(W_BEND + idx))
-            store64(bs, h.bit_xor(256))
+            gc_sweep_unmark(bs, h)
             marked += 1
         else
             store64(bs, 0)
@@ -438,6 +463,8 @@ fn gc_sweep_from(k int, top_i int) int
 ## large block or a span (tag 3 or 5): those pages are skipped, and the range
 ## that holds the block's first page sweeps it whole, past its own end.
 fn gc_sweep_range(r int, from int, to int)
+    if hs(H_SNAPCHECK) == 3
+        gsc_poison(from, to)
     base := hs(H_BASE)
     pt := hs(H_PAGES)
     pm := hs(H_PMARK)
@@ -470,7 +497,7 @@ fn gc_sweep_range(r int, from int, to int)
                 bs := pb + k * csz
                 h := load64(bs)
                 if h.bit_and(256) != 0 and (bs < hs(W_BUMP + idx) or bs >= hs(W_BEND + idx))
-                    store64(bs, h.bit_xor(256))
+                    gc_sweep_unmark(bs, h)
                     marked += 1
                 else
                     store64(bs, 0)
@@ -490,7 +517,7 @@ fn gc_sweep_range(r int, from int, to int)
             np := t.shr(8)
             h := load64(pb)
             if h.bit_and(256) != 0
-                store64(pb, h.bit_xor(256))
+                gc_sweep_unmark(pb, h)
                 live += np * PAGE
                 k := h.bit_and(255)
                 if k == KIND_STR or k == KIND_BYTES or k == KIND_ATOMIC

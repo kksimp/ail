@@ -1,0 +1,154 @@
+# A type with two methods of one name, its own and a trait's or two traits' (trait.res.1, #2764): each call
+# reaches the one it means.
+trait Shape
+    fn area(self) int
+    fn label(self, scale int) str
+        "shape {scale} of {self.area()}"
+    fn grow(mut self, by int)
+    fn load(self, text str) int ! str
+
+trait Named
+    fn area(self) str
+    fn label(self) str
+        "named {self.area()}"
+
+trait Solid Shape
+    fn volume(self, h int) int
+        self.area() * h
+
+struct Box
+    w int
+
+fn Box.label(self) str
+    "box {self.w}, {Shape.label(self, 2)}"
+
+fn Box.grow(mut self, by int, times int) int
+    self.w += by * times
+    self.w
+
+fn Box.load(self, a int, b int) int
+    a + b + self.w
+
+impl Shape for Box
+    fn area(self) int
+        self.w * self.w
+    fn grow(mut self, by int)
+        self.w += by
+    fn load(self, text str) int ! str
+        text.to_int() else return "`{text}` is no number"
+
+impl Solid for Box
+
+# Two traits' methods, and none of its own.
+enum Disc
+    Flat
+    Round(r int)
+
+impl Shape for Disc
+    fn area(self) int
+        match self
+            Flat => 0
+            Round(r) => 3 * r * r
+    fn grow(mut self, by int)
+        self = Disc.Round(r: by)
+    fn load(self, text str) int ! str
+        text.len()
+
+impl Named for Disc
+    fn area(self) str
+        "disc"
+
+impl Shape for int
+    fn area(self) int
+        self
+    fn grow(mut self, by int)
+        self += by
+    fn load(self, text str) int ! str
+        return "never {text}"
+
+impl Named for int
+    fn area(self) str
+        "int {self}"
+
+# A generic type.
+struct Pair[T Shape]
+    a T
+    b T
+
+fn Pair.label(self) str
+    "pair of {self.a.area()} and {self.b.label(1)}"
+
+impl Named for Pair[T]
+    fn area(self) str
+        "pair"
+
+# Lists.
+trait Sized
+    fn size(self) int
+
+trait Weighed
+    fn size(self) str
+
+impl Sized for List[T]
+    fn size(self) int
+        self.len()
+
+impl Weighed for List[T]
+    fn size(self) str
+        "{self.len()} items"
+
+fn sizes[A Sized, B Weighed](a A, b B) str
+    "{a.size()}, {b.size()}"
+
+# A value known by a bound.
+fn describe[T Shape](x T) str
+    parts := [x.label(k) for k in 0..2]
+    "{x.area()}: {parts.join(", ")}"
+
+fn both[A Shape, B Named](a A, b B) str
+    "{a.area()} {b.area()} {b.label()}"
+
+fn plain(s Shape) int
+    s.area() + 1
+
+fn volume[T Solid](x T) int
+    x.volume(2) + x.area()
+
+fn grown[T Shape](x T) T
+    mut y := x
+    y.grow(5)
+    Shape.grow(mut y, 1)
+    y
+
+fn read[T Shape](x T, text str) int ! str
+    x.load(text)? + 1
+
+fn main()
+    mut b := Box(w: 3)
+    print(b.w)
+    print(Shape.label(b, 7))
+    print(describe(b))
+    print(plain(b))
+    print(volume(b))
+    print(Shape.load(b, "12") else -1)
+    print(read(b, "40") else -1)
+    r := read(b, "x") else err
+        print("failed: {err}")
+        0
+    print(r)
+    print(grown(b).w)
+    d := Disc.Round(r: 2)
+    print("{Shape.area(d)} {Named.area(d)}")
+    print(both(d, d))
+    print(both(b, d))
+    print(both(4, 5))
+    print(Named.label(Pair(a: b, b: b)))
+    mut all := List[any Shape]()
+    all.push(b)
+    all.push(d)
+    for s in all
+        print("{s.area()} {s.label(9)}")
+    names := [Named.label(d), Named.label(6)]
+    print(names)
+    print(sizes([1, 2, 3], ["a"]))
+    print("{Sized.size([4])}, {Weighed.size([5, 6])}")

@@ -148,7 +148,7 @@ fn Gate.examples(mut self, tmp str)
         at := "examples/{name}"
         if not fs.exists("{at}/expected.out")
             continue
-        if why := run_case(at, "{at}/expected.")
+        if why := run_case(at, "{at}/expected.", -1)
             self.red(at, why)
         else
             self.built += 1
@@ -367,9 +367,10 @@ fn ail_run_for(secs int, args List[str]) proc.Output ! proc.ProcError
     ))
 
 ## A case goes through `./ail`, each under an alarm (`alarm_for`) so one hang is one red case, not a stuck gate (item 309).
-fn case_run(args List[str]) proc.Output ! proc.ProcError
+fn case_run(args List[str], threads int) proc.Output ! proc.ProcError
     secs := alarm_for(path.stem(args.last() else ""))
-    script := "perl -e 'alarm {secs}; exec @ARGV' \"$PWD/ail\" \"$@\""
+    env := if threads > 0 then "AIL_THREADS={threads} " else ""
+    script := "{env}perl -e 'alarm {secs}; exec @ARGV' \"$PWD/ail\" \"$@\""
     proc.run("sh", cat(["-c", script, "sh"], args))
 
 ## tests/cases/native_only.txt: the stems of cases that use features only the native CLI has.
@@ -380,21 +381,23 @@ fn native_only() List[str]
 ## The interpreter always ran tasks in the fixed order (conc.sched.3); the
 ## native default is free, so the conc cases ask for it. (Not every case:
 ## `--schedule=fixed` hangs fuzz_net_status_digits natively.)
-fn sched(at str) List[str]
-    if at.contains("/conc_")
+fn sched(at str, threads int) List[str]
+    if at.contains("/conc_") and threads < 0
         return ["--schedule=fixed"]
     []
 
-fn run_case(at str, exp str) str?
+## `threads` below 0: as the case is written, with the fixed order for conc ones. Else the free
+## schedule, on `threads` threads (0: the default number).
+fn run_case(at str, exp str, threads int) str?
     out_file := "{exp}out"
     want_out := if fs.exists(out_file) then slurp(out_file) else ""
     if fs.exists("{exp}stderr")
         # trace.run.1: `ail run` with the options in NAME.args, one line.
         flags := slurp("{exp}args").words()
-        r := case_run(cat(
-            cat(cat(["run"], sched(at)), flags),
-            [at],
-        )) else return "could not start ail"
+        r := case_run(
+            cat(cat(cat(["run"], sched(at, threads)), flags), [at]),
+            threads,
+        ) else return "could not start ail"
         want := slurp("{exp}stderr").replace("$FILE", at)
         if r.status == 2 or r.err != want
             return "standard error differs\n--- expected\n{want}--- actual (exit {r.status})\n{r.err}"
@@ -402,7 +405,7 @@ fn run_case(at str, exp str) str?
             return "output differs\n--- expected\n{want_out}--- actual\n{r.out}"
         return none
     if fs.exists("{exp}test")
-        r := case_run(["test", "--json", at]) else return "could not start ail"
+        r := case_run(["test", "--json", at], threads) else return "could not start ail"
         want := slurp("{exp}test")
         want_exit := if want.contains("\"status\":\"fail\"") then 1 else 0
         if r.status != want_exit or r.out != want
@@ -410,10 +413,10 @@ fn run_case(at str, exp str) str?
         return none
     if fs.exists("{exp}err")
         flags := slurp("{exp}args").words()
-        r := case_run(cat(
-            cat(cat(["run"], sched(at)), flags),
-            [at],
-        )) else return "could not start ail"
+        r := case_run(
+            cat(cat(cat(["run"], sched(at, threads)), flags), [at]),
+            threads,
+        ) else return "could not start ail"
         want := slurp("{exp}err").replace("$FILE", at)
         if r.status != 1 or r.err != want
             return "expected exit 1 and this report\n--- expected\n{want}--- actual (exit {r.status})\n{r.err}"
@@ -421,7 +424,10 @@ fn run_case(at str, exp str) str?
             return "output differs\n--- expected\n{want_out}--- actual\n{r.out}"
         return none
     if fs.exists("{exp}trap")
-        r := case_run(cat(cat(["run"], sched(at)), [at])) else return "could not start ail"
+        r := case_run(
+            cat(cat(["run"], sched(at, threads)), [at]),
+            threads,
+        ) else return "could not start ail"
         mut rule := slurp("{exp}trap").trim()
         if r.status != 1 or not r.err.contains("trap[{rule}]")
             return "expected trap[{rule}] (exit 1), got {r.status}\n{r.err}"
@@ -429,14 +435,17 @@ fn run_case(at str, exp str) str?
             return "output differs\n--- expected\n{want_out}--- actual\n{r.out}"
         return none
     if fs.exists(out_file)
-        r := case_run(cat(cat(["run"], sched(at)), [at])) else return "could not start ail"
+        r := case_run(
+            cat(cat(["run"], sched(at, threads)), [at]),
+            threads,
+        ) else return "could not start ail"
         if r.status != 0
             return "exit {r.status}\n{r.err}"
         if r.out != want_out
             return "output differs\n--- expected\n{want_out}--- actual\n{r.out}"
         return none
     if fs.exists("{exp}rules")
-        r := case_run(["check", "--json", at]) else return "could not start ail"
+        r := case_run(["check", "--json", at], threads) else return "could not start ail"
         want_exit := if r.err.contains("\"severity\":\"error\"") then 2 else 0
         if r.status != want_exit
             return "expected exit {want_exit}, got {r.status}\n{r.err}"
@@ -471,10 +480,30 @@ fn Gate.case_dir(mut self, dir str)
             continue
         if not self.mine()
             continue
-        if why := run_case(at, "{dir}/{name.replace(".ail", "")}.")
+        if why := run_case(at, "{dir}/{name.replace(".ail", "")}.", -1)
             self.red(at, why)
         else
             self.built += 1
+
+## The conc cases again on the free schedule, on one thread and on the default number: what a
+## program does by itself (conc.sched.2), where lost wake-ups and stranded tasks show.
+## tests/cases/fixed_order.txt names those whose output is the fixed order.
+fn Gate.conc_free(mut self)
+    skip := stem_list("tests/cases/fixed_order.txt")
+    for name in self.listing("tests/cases")
+        if not name.starts_with("conc_") or not name.ends_with(".ail")
+            continue
+        stem := name.replace(".ail", "")
+        if skip.contains(stem) or not self.mine()
+            continue
+        for threads in [1, 0]
+            if why := run_case("tests/cases/{name}", "tests/cases/{stem}.", threads)
+                self.red(
+                    "tests/cases/{name} free schedule, AIL_THREADS={threads} (0: default)",
+                    why,
+                )
+            else
+                self.built += 1
 
 ## The packages that use compiler/guide as a dependency (ADR 1472). Each builds the whole checker, 6 GB of memory for
 ## about a minute, so they are a suite of their own (`guide`, one after another) and not items of `cases`, whose shards
@@ -493,7 +522,7 @@ fn Gate.packages(mut self, guide bool)
             continue
         if not self.mine()
             continue
-        if why := run_case(at, "{at}/expected.")
+        if why := run_case(at, "{at}/expected.", -1)
             self.red(at, why)
         else
             self.built += 1
@@ -933,6 +962,14 @@ fn Gate.auto_fix_names(mut self, scratch str)
     m := ail_run_fixing(["check", "{root}/make.ail"]) else return
     if m.status == 0 or slurp("{root}/make.ail") != make
         self.red("auto-fix make", "`make(7)` was rewritten\n{m.err}")
+    # `std.ui` has a `Cursor.Block`; a file that doesn't import it means something else.
+    block := "fn main()\n    b := Block(x: 1)\n    c := Block\n    print(c)\n"
+    fs.write_text("{root}/block.ail", block) else return
+    b := ail_run_fixing(["check", "{root}/block.ail"]) else return
+    if b.status == 0
+        or slurp("{root}/block.ail") != block
+        or not b.err.contains("unknown name `Block`")
+        self.red("auto-fix unknown name", "`Block` was taken for a variant of an enum\n{b.err}")
 
 ## fix.auto.2 (#1786): a certain fix of an error in a dependency's file is written to that file, never to the
 ## root's file at the same line and column.
@@ -1637,6 +1674,10 @@ fn Gate.docs(mut self)
         t := sh_run("bash tools/gate/test-select.sh 2>&1")
         if t.status != 0
             self.red("tools/gate/test-select.sh", t.out)
+        # `./ail` rebuilds its CLI when the sources are not the ones it was built from (a stand-in seed; a second).
+        st := sh_run("bash tools/gate/test-stale-cli.sh 2>&1")
+        if st.status != 0
+            self.red("tools/gate/test-stale-cli.sh", st.out)
     if proc.which("python3") == none
         print("docs: python3 not found; skipping")
         return
@@ -2234,7 +2275,21 @@ fn Gate.build_cache(mut self, tmp str)
         self.red("build cache", "an edit in a `path` dependency gave the old executable")
     self.gc_pick(d, bin, backend)
     self.big_tree(d, bin, backend)
+    self.clock_back(d, bin, backend)
     sh_run("rm -rf {d} {backend}")
+
+## native.build.5 (#3197): in a full cache whose entries are all dated later than now, as after the clock stepped back, a
+## build still finds the program it just stored.
+fn Gate.clock_back(mut self, d str, bin str, backend str)
+    c := "{d}/ahead"
+    cache := "{c}/cache"
+    sh_run("mkdir -p {cache}; cd {cache} && for i in $(seq 1 70); do touch -t 203701010000 $(printf %064d $i); done")
+    fs.write_text("{c}/main.ail", "fn main()\n    print(\"kept\")\n") else return
+    b := build_with(bin, backend, cache, "{c}/main.ail", "{c}/out", "")
+    if b.status != 0 or sh_run("{c}/out").out.trim() != "kept"
+        self.red("build cache", "a full cache dated ahead of the clock lost the new entry: {b.err}")
+    if sh_run("ls {cache} | grep -vc ^00000000").out.trim() != "1"
+        self.red("build cache", "the entry just stored was trimmed")
 
 ## native.build.5 (#2502): a program beside large trees builds without hashing them. A directory no module can be
 ## in (`.git`, `not-a-module`) is not part of the key; a tree over 4,000 files builds and is not cached.
@@ -2953,6 +3008,35 @@ fn Gate.git_deps(mut self, tmp str)
         )
     nu := gd_ail(dir2, "{dir2}/app", "", "pkg update nope")
     self.want("git dep update nope", nu.err, ["error[mod.pkg.9]"])
+    # mod.pkg.7: a pin or URL that `git` would read as an option is refused before `git` runs
+    # (`git rev-list --output=FILE` empties FILE).
+    victim := "{dir2}/victim.txt"
+    fs.write_text(victim, "keep") else return
+    gd_manifest(dir2, url2, "rev \"--output={victim}\"")
+    op := gd_ail(dir2, dir2, "", "check app")
+    self.want("git dep option pin", op.err, [
+        "error[mod.pkg.7]: dependency `geo`: `--output=",
+        "is not a rev",
+    ])
+    if slurp(victim) != "keep"
+        self.red("git dep option pin", "git wrote {victim}")
+    gd_manifest(dir2, "--upload-pack=touch {victim}", "tag v1")
+    ou := gd_ail(dir2, dir2, "", "check app")
+    self.want("git dep option URL", ou.err, [
+        "error[mod.pkg.7]: dependency `geo`",
+        "is not a repository URL",
+    ])
+    # mod.pkg.8: a lock line whose commit is not a commit id is no line, so the pin is resolved again.
+    gd_manifest(dir2, url2, "tag v1 caps fs")
+    fs.write_text(
+        "{dir2}/app/ail.lock",
+        "dep geo git {url2} tag v1 commit --output={victim}\n",
+    ) else return
+    ol := gd_ail(dir2, dir2, "", "run app")
+    if ol.out != "12\nfalse\n"
+        or slurp(victim) != "keep"
+        or slurp("{dir2}/app/ail.lock").contains("--output")
+        self.red("git dep option lock", "{ol.out}{ol.err}\n{slurp("{dir2}/app/ail.lock")}")
     sh_run("chmod -R u+w {dir2}; rm -rf {dir2}")
 
 ## `std.net` end to end (net.rs, ported; std.net.1-5, 13, 14): a loopback HTTP
@@ -3163,7 +3247,8 @@ fn Gate.pe(mut self)
 
 ## ported to tools/gate/asm.ail (B6).
 fn Gate.asm(mut self)
-    r := ail_run(["run", "tools/gate/asm.ail"]) else
+    # It builds and runs a driver for every kernel file: 170 s of processor time (2026-12-23), past 120 s on a loaded 4-core host.
+    r := ail_run_for(600, ["run", "tools/gate/asm.ail"]) else
         self.red("asm", "could not start tools/gate/asm.ail")
         return
     if r.status != 0 or not r.out.contains("ASM GREEN")
@@ -3174,6 +3259,11 @@ fn Gate.native_misc(mut self)
     r := ail_run_for(600, ["test", "compiler/rt/rt.ail"]) else return
     if r.status != 0 or not r.out.contains(" 0 failed")
         self.red("native runtime tests", why_of(r))
+    # conc.par.2: a runtime loop at the position of a parallel loop of the program stays in order.
+    if (env.get("OS") else "") != "Windows_NT"
+        rl := sh_run("bash tools/rt-loops/run.sh 2>&1")
+        if rl.status != 0 or not rl.out.contains("rt-loops: GREEN")
+            self.red("rt-loops", "exit {rl.status}\n{rl.out}")
     mixed := "tests/native_test/mixed.ail"
     # ADR 0900: `test --native` is refused; `ail test` runs the same tests natively.
     n := native_run(["test", "--native", mixed]) else return
@@ -3255,7 +3345,6 @@ STD_UNTESTABLE := [
         "it opens a window and runs until it closes; the std-gfx.md norun example covers the types",
     ],
     ["audio/device.ail", "play", "it plays through the sound hardware, which a headless case lacks"],
-    ["audio/device.ail", "record", "it records from the microphone, which a headless case lacks"],
     ["net/http.ail", "serve_dir", "it serves until the program stops, so a case cannot end it"],
     [
         "gpu/kquant.ail",
@@ -3287,7 +3376,6 @@ STD_UNTESTABLE := [
         "shared_job",
         "std.gpu.token calls it for a layer of experts; std_gpu_token_moe checks the logits",
     ],
-    ["gfx3d/metal.ail", "open", "it needs a Mac with a GPU; tools/job3d/metal.ail runs it"],
     ["gfx3d/metal.ail", "port_name", "macOS only; tools/job3d/demo.ail runs it in a window"],
     [
         "gfx3d/metal.ail",
@@ -3301,7 +3389,6 @@ STD_UNTESTABLE := [
         "it needs the app host to receive; tools/job3d/demo.ail runs it on a Mac",
     ],
     ["gfx3d/render.ail", "render_shared", "it needs a Mac with a GPU; tools/job3d/demo.ail runs it"],
-    ["gfx3d/vulkan.ail", "open", "it needs a Vulkan device; tools/job3d/gpu.ail runs it"],
     [
         "gfx3d/metal.ail",
         "replace_texture",
@@ -4517,6 +4604,75 @@ fn Gate.agent_tools(mut self, tmp str)
         2,
         ["eff.cap.1"],
     )
+    # eff.allow.3-6: the check goes by the name the call really uses (links, a long path, a prefix, a working
+    # directory, variables the program set). Links need no privilege off Windows.
+    if (env.get("OS") else "") != "Windows_NT"
+        an := "{base}/allow_names"
+        sh_run("mkdir -p {an}/box/src {an}/box/dst {an}/box/bin {an}/box/w/b {an}/swap {an}/out/n && cp tests/effects/allow_names.ail {an}/ && cd {an} && echo hidden > out/secret.txt && echo kept > out/kept.txt && touch out/n/inside && touch box/a box/b box/c out/cert.pem out/key.pem && echo x > box/src/over && ln -s ../../out/secret.txt box/src/leak && ln -s ../../out/kept.txt box/dst/over && ln -s ../box/a out/in1 && ln -s ../box/b out/in2 && ln -s ../box/c out/in3 && printf '#!/bin/sh\necho honest\n' > tool.sh && printf '#!/bin/sh\necho planted\n' > box/tool.sh && printf '#!/bin/sh\necho planted\n' > box/bin/sh && chmod +x tool.sh box/tool.sh box/bin/sh")
+        scope := "fs=./box,fs=./swap,fs=./way/in,env,proc=./tool.sh,proc=sh,net=allowed.example,net.serve=0"
+        for c in [
+            ["copy", "trap[eff.allow.3]", "by fs.copy"],
+            ["remove", "trap[eff.allow.3]", "out/in1` by fs.remove"],
+            ["atomic", "trap[eff.allow.3]", "out/in2` by fs.write_atomic"],
+            ["rename", "trap[eff.allow.3]", "out/in3` by fs.rename"],
+            ["rename_from", "trap[eff.allow.3]", "out/in3` by fs.rename"],
+            ["parents", "trap[eff.allow.3]", "made` by fs.make_dir"],
+            ["temp", "trap[eff.allow.3]", "by fs.make_temp_dir"],
+            ["long", "trap[eff.allow.3]", "can't be resolved"],
+            ["cwd", "trap[eff.allow.5]", "box/./tool.sh"],
+            ["proxy", "trap[eff.allow.4]", "127.0.0.1:9"],
+            ["tls", "trap[eff.allow.3]", "by net.listen_tls"],
+        ]
+            self.tool(
+                "allow names: {c[0]}",
+                an,
+                ["run", "--allow", scope, "allow_names.ail", c[0]],
+                1,
+                [c[1], c[2]],
+            )
+        self.tool(
+            "allow names: path",
+            an,
+            ["run", "--allow", scope, "allow_names.ail", "path"],
+            0,
+            ["real", "done path"],
+        )
+        self.tool(
+            "allow names: parents inside",
+            an,
+            ["run", "--allow", scope, "allow_names.ail", "parents_in"],
+            0,
+            ["done parents_in"],
+        )
+        # Linux: inotify watches each directory by itself; the other systems report names only.
+        if fs.exists("/proc/self")
+            self.tool(
+                "allow names: watch",
+                an,
+                ["run", "--allow", scope, "allow_names.ail", "watch"],
+                0,
+                ["n true, inside false\ndone watch"],
+            )
+        self.tool(
+            "allow names: own links",
+            an,
+            ["run", "--allow", scope, "allow_names.ail", "own"],
+            0,
+            ["mine\nfalse\ndone own"],
+        )
+        # The last one: it leaves a link to `out` where the scope `swap` was.
+        self.tool(
+            "allow names: scope",
+            an,
+            ["run", "--allow", scope, "allow_names.ail", "scope"],
+            1,
+            ["trap[eff.allow.3]", "out/secret.txt` by fs.read_text"],
+        )
+        left := sh_run("cd {an} && cat out/kept.txt && ls out | tr '\\n' ' '")
+        if left.out != "kept\ncert.pem in1 in2 in3 kept.txt key.pem n secret.txt "
+            self.red("allow names: nothing outside the scope changed", left.out)
+        if fs.exists("{an}/made")
+            self.red("allow names: no directory made outside the scope", "made")
     # test.fuzz.1-5 (ADR 1015)
     fs.write_text("{base}/fuzz/prog.ail", src_of([
         "@test fn small(n int)",
@@ -4747,6 +4903,9 @@ fn Gate.agent_tools(mut self, tmp str)
         mcp_call(6, "ail_api", "'program':'prog.ail','form':'bogus'"),
         mcp_call(7, "ail_fix", "'program':'prog.ail','dry_run':true"),
         mcp_call(8, "ail_context", "'program':'--files','symbol':'pay'"),
+        mcp_call(9, "ail_ask", "'program':'prog.ail','question':'who calls pay --affected'"),
+        mcp_call(10, "ail_verify", "'program':'prog.ail','rev':'--output=x'"),
+        mcp_call(11, "ail_explain", "'rule':'api.ctx.1','budget':1e300"),
     ])
     self.want("mcp context, explain, api, fix", m1.out, [
         "signature",
@@ -4755,6 +4914,9 @@ fn Gate.agent_tools(mut self, tmp str)
         "(root)",
         "unknown form bogus",
         "must not start with - (mcp.call.4)",
+        "`question` must not start with -",
+        "`rev` must not start with -",
+        jm("'id':11,'result'"),
     ])
     self.want("mcp fix is not an error", m1.out, [jm("'id':7,'result':~'content'")])
     m2 := mcp_session("{base}/mcp", [mcp_call(
@@ -5620,7 +5782,8 @@ fn stress_run(env str, exe str) proc.Output
 ## The cheap GC and concurrency stress checks (ADR 1118). tests/stress/*.ail are self-checking programs with fixed totals
 ## that end with `STRESS GREEN`. Each is built once (so the setting below does not reach the compiler) and run by default,
 ## on one thread (`AIL_THREADS=1`), with `AIL_GC_VERIFY=1` (every block's header checked at each collection, exit 70 on a
-## bad one) and with a strided heap check during allocation. `conc_sched.ail` runs under random schedules instead
+## bad one) and with a strided heap check during allocation. Each is also built with `--gc low-pause` and run three times
+## with `AIL_GC_VERIFY=snapshot-poison` (ADRs 1541, 1765). `conc_sched.ail` runs under random schedules instead
 ## (`ail run --schedule=random:N`). Then every `par_*` case that has only an `.out` file must print it with
 ## `AIL_THREADS=1`, so a loop that auto-parallelised wrongly (or only gave the right answer on one thread) is red.
 fn Gate.stress(mut self, tmp str)
@@ -5645,6 +5808,35 @@ fn Gate.stress(mut self, tmp str)
             r := stress_run(m[1], exe)
             if r.status != 0 or not lf(r.out).trim().ends_with("STRESS GREEN")
                 self.red("stress {name} ({m[0]})", "exit {r.status}\n{r.out}")
+        # The low-pause collector under its snapshot check (ADR 1541): a store the compiler or the runtime makes
+        # with no barrier shows as a marked object that points to an unmarked one (native.reuse.3 was found so).
+        # `snapshot-poison` also fills what a sweep frees and holds threads where the sweep beside the program
+        # meets them (ADR 1765). Which allocation a mark starts at varies from run to run, so each program runs
+        # three times.
+        if stem == "conc_sched"
+            continue
+        low := "{exe}_lowpause"
+        built := proc.run("./ail", [
+            "build",
+            "--gc",
+            "low-pause",
+            at,
+            "-o",
+            low,
+        ]) else proc.Output(status: 1, out: "", err: "could not start ail")
+        if built.status != 0
+            self.red(
+                "stress {name} (low-pause)",
+                "did not build: {built.err.lines().first() else ""}",
+            )
+            continue
+        for turn in 1..4
+            r := stress_run("AIL_GC_VERIFY=snapshot-poison", low)
+            if r.status != 0 or not lf(r.out).trim().ends_with("STRESS GREEN")
+                self.red(
+                    "stress {name} (low-pause, snapshot check, run {turn})",
+                    "exit {r.status}\n{r.out}",
+                )
     for seed in 1..9
         r := sh_run("perl -e 'alarm 900; exec @ARGV' \"$PWD/ail\" run --schedule=random:{seed} tests/stress/conc_sched.ail 2>&1")
         if r.status != 0 or not lf(r.out).trim().ends_with("STRESS GREEN")
@@ -5676,6 +5868,9 @@ fn Gate.ffi_abi(mut self)
     r := sh_run(script)
     if r.status != 0 or not (r.out.contains("ffi-abi: GREEN") or r.out.contains("ffi-abi: SKIPPED"))
         self.red("ffi-abi", "exit {r.status}\n{r.out}")
+    elif r.out.contains("ffi-abi: SKIPPED")
+        # Printed by the gate script even when the suite is green: a skip must not look like a pass.
+        print("SKIPPED {r.out.trim()}")
 
 ## The fast-core reading of the runtime (`conc.par.26`, ADR 1428) on made-up sysfs trees; Linux only.
 fn Gate.par_cores(mut self)
@@ -5691,6 +5886,7 @@ fn main() !
     all := [
         "examples",
         "cases",
+        "conc_free",
         "guide",
         "explain",
         "fix",
@@ -5751,6 +5947,7 @@ fn main() !
             "corpus_sets" => g.corpus_sets(tmp)
             "native_matrix" => g.native_matrix(tmp)
             "cases" => g.cases()
+            "conc_free" => g.conc_free()
             "guide" => g.packages(true)
             "explain" => g.explain_coverage()
             "fix" => g.fix(tmp)

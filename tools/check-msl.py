@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -19,7 +20,7 @@ VECTOR(float, 2); VECTOR(float, 3); VECTOR(float, 4);
 VECTOR(uint, 2); VECTOR(uint, 4); VECTOR(int, 2); VECTOR(int, 4);
 struct packed_float2 { float v[2]; operator float2() const; };
 struct packed_float3 { float v[3]; operator float3() const; };
-struct float4x4 { float4 c[4]; };
+struct float4x4 { float4 c[4]; float4 operator[](int) const; };
 // C++ has no `float3(x, y, z)` for a vector type: `shaders` renames such calls to these.
 float2 make_float2(float, float); float2 make_float2(float2); float2 make_float2(packed_float2);
 float3 make_float3(float); float3 make_float3(float, float, float);
@@ -35,23 +36,28 @@ float4x4 operator*(float4x4, float4x4);
 #define fragment
 #define kernel
 struct sampler {};
-template <class T> struct texture2d { float4 sample(sampler, float2) const; };
+struct level { level(float); };
+struct gradient2d { gradient2d(float2, float2); };
+template <class T> struct texture2d { float4 sample(sampler, float2) const; float4 sample(sampler, float2, level) const; float4 sample(sampler, float2, gradient2d) const; float4 read(uint2) const; };
 template <class T> struct depth2d { float read(uint2) const; };
+template <class T> struct texturecube { float4 sample(sampler, float3, level) const; };
+template <class T> struct depth2d_ms { float read(uint2, uint) const; };
+template <class T> struct texture2d_ms { float4 read(uint2, uint) const; };
 void discard_fragment();
 float dot(float2, float2); float dot(float3, float3); float dot(float4, float4);
 float length(float2); float length(float3);
 float3 normalize(float3); float3 cross(float3, float3);
 float3 dfdx(float3); float3 dfdy(float3); float2 dfdx(float2); float2 dfdy(float2);
 float max(float, float); float min(float, float); int clamp(int, int, int);
-float sign(float); float pow(float, float); float exp(float);
+float sign(float); float saturate(float); float fwidth(float); float pow(float, float); float exp(float);
 float3 saturate(float3);
 float3 pow(float3, float3);
 float mix(float, float, float); float3 mix(float3, float3, float);
 // What a shader's own function may call (std.gfx3d.41).
 template <class T> T as_type(uint);
-float sin(float); float cos(float); float tan(float); float sqrt(float); float abs(float);
+float sin(float); float cos(float); float tan(float); float atan(float); float sqrt(float); float abs(float);
 float floor(float); float ceil(float); float log(float); float log2(float); float atan2(float, float);
-float3 max(float3, float3);
+float3 max(float3, float3); float4 max(float4, float4); float4 min(float4, float4); float3 clamp(float3, float3, float3); float2 clamp(float2, float, float);
 """
 
 
@@ -74,13 +80,8 @@ def prepared(body, line, path):
     return f'#line {line} "{path}"\n{body}\n'
 
 
-def main():
-    clang = shutil.which("clang++")
-    if clang is None:
-        print("check-msl: clang++ not found; skipping")
-        return 0
-    given = sys.argv[1] if len(sys.argv) > 1 else ROOT / "std/gfx3d/metal.ail"
-    source = STUB + shaders(pathlib.Path(given))
+def check(clang, path):
+    source = STUB + shaders(pathlib.Path(path))
     done = subprocess.run(
         [clang, "-x", "c++", "-std=c++17", "-fsyntax-only", "-"],
         input=source,
@@ -91,6 +92,36 @@ def main():
         print(done.stderr.strip())
         return 1
     return 0
+
+
+def built(clang):
+    """The sources as the renderer puts them together (`metal.library_source`,
+    `metal.shader_source`): a function pasted twice only shows there."""
+    with tempfile.TemporaryDirectory() as out:
+        done = subprocess.run(
+            [str(ROOT / "ail"), "run", "tools/job3d/spirv.ail", out],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+        )
+        if done.returncode != 0:
+            print(f"check-msl: tools/job3d/spirv.ail failed:\n{done.stdout}{done.stderr}".strip())
+            return 1
+        found = sorted(pathlib.Path(out).glob("*.metal"))
+        if not found:
+            print("check-msl: tools/job3d/spirv.ail wrote no .metal file")
+            return 1
+        return max(check(clang, path) for path in found)
+
+
+def main():
+    clang = shutil.which("clang++")
+    if clang is None:
+        print("check-msl: clang++ not found; skipping")
+        return 0
+    if len(sys.argv) > 1:
+        return check(clang, sys.argv[1])
+    return max(check(clang, ROOT / "std/gfx3d/metal.ail"), built(clang))
 
 
 if __name__ == "__main__":

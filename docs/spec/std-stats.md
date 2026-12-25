@@ -51,8 +51,8 @@ value; `none` for an empty list. *(ADR 1224)*
 **std.stats.9** — `histogram(xs, buckets int) List[int]?` counts the values in
 `buckets` equal-width ranges from the smallest value to the largest. A value on
 a boundary goes in the upper bucket, the largest value in the last one; when
-all values are equal they all go in the first. `none` for an empty list or
-`buckets` below 1. *(ADR 1224)*
+all values are equal they all go in the first. `none` for an empty list, a range
+that is not finite, or `buckets` below 1. *(ADR 1224)*
 
 **std.stats.10** — `correlation(xs, ys) float?` is Pearson's coefficient, from
 -1 to 1. `none` when the lists differ in length, hold fewer than two values, or

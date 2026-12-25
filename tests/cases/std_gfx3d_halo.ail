@@ -1,0 +1,52 @@
+## Halos around lamps (std.gfx3d.59): with `PointLight.halo` the air within
+## the lamp's reach glows, most along a line of sight through the lamp, over
+## the background too, and only as far as the first surface.
+
+use std.gfx3d
+use std.gfx3d.render
+
+fn red(c int) int
+    (c >> 24) & 255
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    wall := r.add_mesh(gfx3d.box(1.0, 1.0, 0.1))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    eye := gfx3d.v3(0.0, 0.0, 10.0)
+    cam := gfx3d.camera(eye, origin, 53.13, 1.0)
+    # A small wall in front of the lamp's left half, nearer the eye.
+    items := [gfx3d.Instance(
+        mesh: wall,
+        at: gfx3d.v3(-1.5, 0.0, 3.0),
+        color: 0x000000,
+        scale: gfx3d.v3(2.0, 2.0, 1.0),
+    )]
+    mut scene := gfx3d.scene(cam, items, 0x000000)
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 0.0, diffuse: 0.0)
+    lamp := gfx3d.PointLight(at: origin, color: 0xffffff, reach: 4.0)
+    scene.light.points = [lamp]
+    plain := r.render(scene, 64, 64)?
+    print("no halo: {red(plain.pixel(40, 32))} {red(plain.pixel(34, 32))}")
+    scene.light.points = [gfx3d.PointLight(at: origin, color: 0xffffff, reach: 4.0, halo: 0.5)]
+    lit := r.render(scene, 64, 64)?
+    # Right of the lamp, over the background: brighter the nearer the lamp,
+    # and nothing at its reach (4 of the 5 the view's half is wide).
+    print("towards the lamp: {red(lit.pixel(33, 32))} {red(lit.pixel(35, 32))} {red(lit.pixel(44, 32))} {red(lit.pixel(56, 32))} {red(lit.pixel(60, 32))}")
+    # The halo is worked out for one pixel in each 4 by 4 and spread over the
+    # rest, so it is the same all round only to a few steps.
+    print("the same above it: {red(lit.pixel(32, 28))} and {red(lit.pixel(35, 32))}, within 3 {(red(lit.pixel(32, 28)) - red(lit.pixel(35, 32))).abs() <= 3}")
+    # A sharper picture shows the lamp's own size, and its middle brighter.
+    big := r.render(scene, 256, 256)?
+    print("at 256 pixels, towards the lamp: {red(big.pixel(130, 128))} {red(big.pixel(144, 128))} {red(big.pixel(176, 128))}")
+    # On the wall in front: only the air between the eye and the wall, which is
+    # 3 from the lamp at its nearest.
+    print("on the wall in front: {red(lit.pixel(26, 32))}, less than beside it {red(lit.pixel(26, 32)) < red(lit.pixel(38, 32))}")
+    # The numbers behind it.
+    ahead := gfx3d.v3(0.0, 0.0, -1.0)
+    through := gfx3d.halo_share(eye, ahead, gfx3d.HALO_FAR, origin, 4.0)
+    short := gfx3d.halo_share(eye, ahead, 8.0, origin, 4.0)
+    outside := gfx3d.halo_share(eye, gfx3d.v3(0.6, 0.0, -0.8), gfx3d.HALO_FAR, origin, 4.0)
+    print("a line through the lamp {(through * 1000.0).round()}, stopped 2 before it {(short * 1000.0).round()}, one that misses its reach {outside}")
+    print("the scene has halos: {scene.halos()}")
+    scene.camera = gfx3d.Camera(view_proj: gfx3d.identity())
+    print("and seen along parallel lines: {scene.halos()}")

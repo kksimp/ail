@@ -1,0 +1,70 @@
+# A list copied into a struct field kept in place needs no list object of its own (native.sroa.4, ADR 1718):
+# only its element block is made, and the field's three words come from the source's length and that block.
+# The block is held by the frame alone until the struct is built, so the collections `noise` forces in
+# between must still find every element; an empty source shares the empty block and must stay apart from
+# its copy; `List[bool]`, `List[float]`, `List[str]` and nested lists take the same path.
+struct Row
+    id int
+    xs List[int]
+    names List[str]
+    flags List[bool]
+    ws List[float]
+    grid List[List[int]]
+    tail List[int]
+
+# Garbage enough to make the collector run, and a list the caller keeps.
+fn noise(i int) List[str]
+    mut junk := List[str]()
+    for k in 0..3000
+        junk.push("junk {i} {k}")
+    [junk[0], junk[junk.len() - 1], "n{i}"]
+
+fn check(r Row, i int) int
+    mut bad := 0
+    if r.xs.len() != 5 or r.xs[0] != i or r.xs[4] != i + 4
+        bad += 1
+    if r.names.len() != 3 or r.names[2] != "n{i}" or r.names[0] != "junk {i} 0"
+        bad += 1
+    if r.flags.len() != 3 or r.flags[0] != (i % 2 == 0) or not r.flags[2]
+        bad += 1
+    if r.ws.len() != 2 or r.ws[1] != i.to_float() + 0.5
+        bad += 1
+    if r.grid.len() != 2 or r.grid[1].len() != 3 or r.grid[1][2] != i * 3
+        bad += 1
+    if r.tail.len() != 0
+        bad += 1
+    bad
+
+fn main()
+    mut rows := List[Row]()
+    empty := List[int]()
+    mut srcs := List[List[int]]()
+    for i in 0..400
+        a := [i, i + 1, i + 2, i + 3, i + 4]
+        fl := [i % 2 == 0, false, true]
+        ws := [i.to_float(), i.to_float() + 0.5]
+        g := [[i], [i, i * 2, i * 3]]
+        # Each copy is made where its field is, the struct after the last: `noise` runs in between.
+        rows.push(Row(id: i, xs: a, names: noise(i), flags: fl, ws: ws, grid: g, tail: empty))
+        srcs.push(a)
+    mut bad := 0
+    for i in 0..rows.len()
+        bad += check(rows[i], i)
+    # A copy and its source are apart, the empty one too.
+    mut r := rows[7]
+    r.xs.push(99)
+    r.tail.push(1)
+    r.grid[1].push(5)
+    r.names.push("more")
+    r.flags.push(false)
+    st := gc.stats()
+    print("rows {rows.len()} bad {bad} collected {st["collections"] > 3}")
+    print("copy {r.xs.len()} {r.tail.len()} {r.grid[1].len()} {r.names.len()} {r.flags.len()}")
+    print("kept {rows[7].xs.len()} {rows[7].tail.len()} {rows[7].grid[1].len()} {rows[7].names.len()} {rows[7].flags.len()}")
+    print("source {srcs[7].len()} {empty.len()}")
+    # Assigning a field copies again; so does a struct in a struct.
+    mut q := rows[3]
+    q.xs = srcs[9]
+    q.tail = empty
+    q.xs[0] = -1
+    print("assign {q.xs[0]} {srcs[9][0]} {q.xs.len()} {q.tail.len()} {rows[3].xs[0]}")

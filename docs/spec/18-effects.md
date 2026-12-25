@@ -238,12 +238,32 @@ covered when, after the program's path and the scope are both made absolute
 (a relative one against the working directory), have every symbolic link
 resolved and `.` and `..` applied as the operating system applies them, the
 path equals the scope or lies below it. So `data/../secret` and a link inside
-`data` that points outside are refused. On Windows the system names the path
-(links, junctions and short names resolved) and a UNC or device path, an
-alternate stream (`name:stream`), a reserved device name and a drive-relative
-path (`C:name`) are refused. On macOS and Windows the comparison ignores
-case, as the default volumes do. A glob is read from its first component with
-a wildcard, and a `..` after a wildcard is refused. An empty path given to
+`data` that points outside are refused. A scope is resolved once, before the
+first checked call acts: a link the program later puts in the place of the
+scope's own directory leads outside the scope like any other. On Windows the
+system names the path (links, junctions and short names resolved) and a UNC or
+device path, an alternate stream (`name:stream`), a reserved device name, a
+drive-relative path (`C:name`) and a link whose target is missing or on a
+network share are refused. On macOS and Windows the comparison ignores
+case, as the default volumes do. A path the system can't resolve this way (a
+component it can't read, or a name longer than it takes, which a shorter
+relative name could still reach) is refused. `remove`, both ends of `rename`,
+`write_atomic` and `trash` act on a link itself when the path names one, so
+there the scope must cover the place of the link, not what it points to: a
+link inside the scope is the program's to remove or replace wherever it
+points, and a link outside that points in is not. `copy` of a directory
+checks every entry it reads and every entry it writes, `make_dir` every
+missing directory it makes on the way (as do `copy` and `compress.unzip` for
+the directory they make; one that a scope lies below, as `out` for `./out/logs`,
+comes with that scope), and `make_temp_dir` the directory it makes, prefix
+included. The certificate and key files of
+`net.listen_tls` and `net.serve_tls` are read under `fs` or `fs.read` like any
+file. Under a policy `trash` uses the trash of the environment the program
+started with and fails when that directory is a link. A glob is read from its
+first component with a wildcard, and a `..` after a wildcard is refused. Below
+a wildcard, a link that leads outside the scope is not followed: what lies
+behind it is left out. On Windows `\` separates too, and a component after a
+wildcard with a `:` or made of dots and spaces is refused. An empty path given to
 `read_text`, `read_bytes`, `exists`, `metadata` or `list_dir` names no file, so
 it is not checked: the call itself answers, with kind `not_found` (`std.fs.15`)
 or `false`.
@@ -263,7 +283,9 @@ name is never matched against the address it resolves to, and an address
 written as a number is never matched against a name: to reach `93.184.216.34`
 the scope must say so. Each redirect is a new request and is checked again.
 `net.serve` takes `PORT` or `HOST:PORT` and covers `net.listen` and `net.serve`
-on that address.
+on that address. The proxy of the environment the program started with is
+connected to in place of the host (`eff.allow.9`); a proxy the program sets
+itself (`env.set`) is a host it connects to and needs a scope of its own.
 
 ```ail flags=--allow,net=api.example.com:443 rules=eff.allow.4
 use std.net
@@ -275,7 +297,10 @@ fn main() !
 **eff.allow.5** — A `proc` scope is a program name exactly as the program
 gives it to `proc.run`, `run_bytes`, `start` or `which`: `git` allows `git`
 and not `/usr/bin/git` or `./git`. On Windows case and a trailing `.exe` are
-ignored. A program the policy allows runs with that program's own power, not
+ignored. A bare name is looked up in the `PATH` the program started with,
+whatever `env.set` did since. With the `cwd` option a relative `cmd` is found
+under that directory (`std.proc.12`), and the name matched is the two joined:
+`./tool` with `cwd` `build` needs `proc=build/./tool`. A program the policy allows runs with that program's own power, not
 the policy's (`eff.allow.9`).
 
 ```ail flags=--allow,proc=git rules=eff.allow.5
@@ -288,7 +313,12 @@ fn main() !
 **eff.allow.6** — An `env` scope is a variable name, or a prefix when it ends
 in `*` (`env=AIL_*`). `env.get(name)` and `env.home()` (which reads `HOME`, and
 `USERPROFILE` on Windows) need a scope that covers the variable; `env.vars()`
-returns only the variables a scope covers. Windows ignores case. `env.args`,
+returns only the variables a scope covers; `env.set` and `env.unset` need the
+same scope. Windows ignores case. A change the program makes shows in
+`env.get` and in the processes it starts, but not in what the checked calls
+themselves go by: `PATH` for a program's name (`eff.allow.5`), `HOME` and
+`XDG_DATA_HOME` for the trash (`eff.allow.3`), `SSL_CERT_FILE`, and the proxy
+variables (`eff.allow.4`). `env.args`,
 `env.cwd` and `env.program` are gated at compile time only.
 
 ```ail flags=--allow,env=HOME rules=eff.allow.6
@@ -338,8 +368,8 @@ between the check and the use, by another process or task that can change a
 link; hard links, bind mounts and other names for the same file that the
 operating system makes; a case-sensitive volume on macOS or Windows, where
 names that differ only in case are one scope; the name a host resolves to
-(DNS rebinding) and a proxy named by `HTTP_PROXY`, which is connected to in
-place of the host; names that glob lists through a link inside a scope; the
+(DNS rebinding) and a proxy named by `HTTP_PROXY` in the environment the
+program started with, which is connected to in place of the host; names that glob lists through a link inside a scope; the
 working directory and program path, which `env` shows; resource use (time,
 memory, disk and network volume; see `--timeout` and `--max-memory`); and the
 capabilities `ui`, `app`, `clock` and `random`, which are allowed or denied but

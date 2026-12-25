@@ -1,0 +1,25 @@
+## std.cloud.s3.3: a bucket name with a character that would change the host or path of the request fails with
+## `BadRequest` before anything is signed.
+use std.cloud.s3
+
+fn link(c s3.Client, bucket str) str
+    _ := c.presign_at("GET", bucket, "k", 60, "20260101T000000Z") else err
+        return err.kind.name()
+    "signed"
+
+fn main()
+    mut c := s3.aws("us-east-1", "AKIA", "secret")
+    for virtual in [true, false]
+        c.virtual_host = virtual
+        for bucket in [
+            "my-bucket.1_x",
+            "evil.test/x",
+            "evil.test#",
+            "a@evil.test",
+            "evil.test:80",
+            "a?b",
+            "a b",
+            "a\r\nb",
+            "..",
+        ]
+            print(link(c, bucket))

@@ -1,0 +1,44 @@
+## Places with the implicit `self` written out (trait.method.6). In a method `items[k]` and
+## `self.items[k]` are one place, and a call `poke(x)` of a method of the type has `self` as its
+## receiver. The tests for places that overlap compare paths, so they ask for the full one:
+## (own.excl.4): with the bare name they missed that a `mut` argument or receiver reaches a read-only one.
+use ast
+
+## `e` with `self.` before a bare field name at its root.
+fn Lower.full_place(self, e ast.Expr) ast.Expr
+    match e
+        Name(n, p) =>
+            if lookup(n) == none and self_slot(n) >= 0 and lookup("self") != none
+                return ast.Expr.Member(recv: ast.Expr.Name("self", p), name: n, name_pos: p)
+            e
+        Member(r, f, p) => ast.Expr.Member(recv: self.full_place(r), name: f, name_pos: p)
+        Index(r, i, p) => ast.Expr.Index(recv: self.full_place(r), index: i, pos: p)
+        _ => e
+
+## `place_path` of the full place.
+fn Lower.full_path(self, e ast.Expr) List[str]?
+    mut p := place_path(e)?
+    if lookup(p[0]) == none and self_slot(p[0]) >= 0 and lookup("self") != none
+        p.insert(0, "self")
+    p
+
+## Note `self` as the receiver of the bare call of its method `key` about to be lowered.
+fn Lower.set_self_receiver(mut self, key str)
+    traits.recv_path = ["self"]
+    traits.recv_mut = self.takes_mut(key)
+
+## Whether method `key` takes `mut self`. One of a generic type's instance (`Grid[str].swap`) is
+## declared by its first call, so it is declared here when it isn't yet.
+fn Lower.takes_mut(mut self, key str) bool
+    if not sigs.contains(key)
+        instance_method(key)
+    traits.mut_self.contains(key)
+
+## Whether the bare call `n(...)` may be of a `mut self` method: also true for one of a generic
+## type's instance that isn't declared yet.
+fn Lower.may_take_mut(self, n str) bool
+    key := "{self_ty}.{n}"
+    if traits.mut_self.contains(key)
+        return true
+    base := gen.bases.get(self_ty) else self_ty
+    not sigs.contains(key) and gen.fns.contains("{base}.{n}")

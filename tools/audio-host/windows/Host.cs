@@ -433,6 +433,14 @@ static class Host
 
     static void Reply(string s) { outp.WriteLine(s); outp.Flush(); }
 
+    // std.audio.15: with the microphone turned off for apps in Settings, Windows denies access to it (E_ACCESSDENIED).
+    static void Allowed(int hr, string what, int flow)
+    {
+        if (hr == unchecked((int)0x80070005) && flow != Com.EDataFlowRender)
+            throw new HostError("input not allowed: turn it on in Settings, Privacy & security, Microphone", hr);
+        Check(hr, what);
+    }
+
     public static void Check(int hr, string what)
     {
         if (hr < 0)
@@ -468,10 +476,10 @@ static class Host
         IMMDevice dev;
         Check(en.GetDefaultAudioEndpoint(flow, Com.ERoleConsole, out dev), flow == Com.EDataFlowRender ? "no output device" : "no input device");
         object o;
-        Check(dev.Activate(ref Com.IID_AudioClient, Com.CLSCTX_ALL, IntPtr.Zero, out o), "activate");
+        Allowed(dev.Activate(ref Com.IID_AudioClient, Com.CLSCTX_ALL, IntPtr.Zero, out o), "activate", flow);
         IAudioClient ac = (IAudioClient)o;
         IntPtr fmt = Format(rate, ch, f32);
-        try { Check(ac.Initialize(0, Com.FLAGS_CONVERT, 10000000L, 0, fmt, IntPtr.Zero), "initialize"); }
+        try { Allowed(ac.Initialize(0, Com.FLAGS_CONVERT, 10000000L, 0, fmt, IntPtr.Zero), "initialize", flow); }
         finally { Marshal.FreeHGlobal(fmt); }
         return ac;
     }
@@ -558,7 +566,8 @@ static class Host
         bool silent = !string.IsNullOrEmpty(nv) && nv != "0";
         foreach (string a in args) if (a == "--null") silent = true;
         outp = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false));
-        TextReader inp = new StreamReader(Console.OpenStandardInput(), Encoding.ASCII, false, 1 << 20);
+        // `true` drops a byte-order mark: a .NET parent whose console is UTF-8 writes one first (#3193).
+        TextReader inp = new StreamReader(Console.OpenStandardInput(), Encoding.ASCII, true, 1 << 20);
         Reply("ready");
         string line;
         while ((line = inp.ReadLine()) != null)

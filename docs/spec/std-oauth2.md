@@ -57,7 +57,8 @@ fn main() !
 **std.oauth2.4** — A `Token` has `access_token`, `token_type`, and the optional `refresh_token`, `scope`, `id_token`
 and `expires_at_ms` (Unix milliseconds, 0 when the server named no lifetime). `parse_token(body str, now_ms int) Token
 ! OAuthError` reads a token endpoint's answer, JSON or the form encoding some servers use; `expires_in` may be a
-number or text and makes `expires_at_ms = now_ms + expires_in * 1000`; a missing `token_type` is `Bearer`. An answer
+number or text and makes `expires_at_ms = now_ms + expires_in * 1000` (a lifetime over 10000000000 seconds counts
+as that); a missing `token_type` is `Bearer`. An answer
 with `error` fails with kind `Denied`; one with no `access_token` fails with `BadResponse`. `t.expired_at(now_ms)` is
 true from 30 seconds before `expires_at_ms`, and false for a token with no lifetime; `t.is_expired()` uses
 `time.now_ms()`. `t.header()` is the `Authorization` value (`Bearer abc`); `t.has_scope(name)` tests the
@@ -135,7 +136,7 @@ fn main()
 
 **std.oauth2.9** — `c.device_start() DeviceAuth ! OAuthError` posts the `scope` to `device_url`. A `DeviceAuth` has
 `device_code`, `user_code`, `verification_uri` (`verification_url` is accepted), the optional
-`verification_uri_complete`, `expires_at_ms` (from `expires_in`, default 600 seconds) and `interval_s` (default 5).
+`verification_uri_complete`, `expires_at_ms` (from `expires_in`, default 600 seconds) and `interval_s` (default 5, kept within 0 to 3600).
 Show `user_code` and `verification_uri` to the user, then poll. *(ADR 1267)*
 
 ```ail norun rules=std.oauth2.9

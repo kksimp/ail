@@ -25,7 +25,8 @@ fn rows_q4k_one(ys List[float], w str, wo int, xt str, sx List[float], nb int, r
     planes := if rows_q4k_raw3(xt, nb) then 3 else 1
     rows := r1 - r0
     rb := 144 * nb
-    blk := alloc_raw(80, KIND_ATOMIC)
+    # Scanned: only it holds the scratch below (mem.gc.2).
+    blk := obj_new(80, 4)
     yq := list_addr(ys)
     store64(blk + 72, if pf_nta() then 1 else 0)
     store64(blk, str_addr(w) + 16 + wo + r0 * rb)
@@ -40,7 +41,7 @@ fn rows_q4k_one(ys List[float], w str, wo int, xt str, sx List[float], nb int, r
     if rows >= 4 and (rows4q_ok() or a2)
         quads := rows / 4
         # The kernel's scratch: the activation sums of each plane's sub-blocks (one word each), written by the kernel.
-        store64(blk + 64, alloc_raw(16 * nb * planes + 64, KIND_ATOMIC))
+        store_wb_put(blk + 64, alloc_raw(16 * nb * planes + 64, KIND_ATOMIC))
         store64(blk + 16, quads)
         if a2
             if planes == 3

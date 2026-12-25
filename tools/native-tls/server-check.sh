@@ -55,15 +55,15 @@ talk() {
 served() { # name args...: the request is answered
   local name=$1; shift
   out=$(talk "$@")
-  echo "$out" | grep -q "hello over tls /x" || fail "$name" "$out"
+  grep -q "hello over tls /x" <<< "$out" || fail "$name" "$out"
   # The server says goodbye before it closes (close_notify, RFC 8446 6.1): OpenSSL reports a cut stream otherwise.
-  if echo "$out" | grep -q "unexpected eof"; then fail "$name: no close_notify" "$out"; fi
+  if grep -q "unexpected eof" <<< "$out"; then fail "$name: no close_notify" "$out"; fi
   echo "ok $name"
 }
 refused() { # name args...: the handshake fails
   local name=$1; shift
   out=$(talk "$@")
-  if echo "$out" | grep -q "hello over tls"; then fail "$name" "$out"; fi
+  if grep -q "hello over tls" <<< "$out"; then fail "$name" "$out"; fi
   echo "ok $name"
 }
 start "$tmp/ec-chain.pem" "$tmp/ec.key"
@@ -77,7 +77,7 @@ out=$(curl -sS --cacert "$tmp/ca.pem" "https://localhost:$port/curl" 2>&1 || tru
 [ "$out" = "hello over tls /curl" ] || fail "curl" "$out"
 echo "ok curl: $out"
 out=$(curl -sS "http://127.0.0.1:$port/" 2>&1 || true)
-echo "$out" | grep -q "speaks HTTPS" || fail "plain http answered" "$out"
+grep -q "speaks HTTPS" <<< "$out" || fail "plain http answered" "$out"
 echo "ok plain http answered with 400"
 stop
 start "$tmp/rsa.pem" "$tmp/rsa.key"

@@ -18,9 +18,10 @@
 ## The pool block (mmap'd, 8-byte words):
 ##   +0 lock   +8 head   +16 tail   +24 seq (idle workers sleep on it)
 ##   +32 live workers   +40 workers blocked in `wait`   +48 idle workers
-##   +56 target workers   +128 the task each worker runs, by worker index
+##   +56 target workers
 ##   +1024 macOS restart stack pointers   +2048 each thread's published stack
 ##   pointer (0 while it runs), +4096 each thread's saved registers (10 words)
+##   +32768 each thread's own words, 128 bytes a slot (`P_SLOT`, core.ail)
 ## Thread slot 0 is the main thread, worker `k` is slot `k + 1`.
 
 P_LOCK := 0
@@ -54,7 +55,8 @@ P_LASTREG := 104
 # learned (64 bytes a site), else 0; and the performance cores the system reports, else 0.
 P_CLASSES := 112
 P_PCORES := 120
-P_CUR := 128
+# The task each worker runs, by worker index: in the slot of thread `k + 1` (`P_SLOT`, core.ail).
+P_CUR := 32896
 # The main stack's real limit when `STACK_LIMIT` was raised past the worker stacks, else 0 (macOS; a64 `P_MAINLIM`).
 P_MAINLIM := 768
 # Wide regions (conc.par.27): the table of what each site learned about running on the efficiency
@@ -119,11 +121,10 @@ P_TOP := 1024
 P_PARK := 2048
 # 80 bytes per thread slot, 65 slots (`MAXW` workers and the main thread), to 9296.
 P_REGS := 4096
-# The mutexes each thread holds from `lock` (a list through the mutex records).
-# The text builders (`P_SB`, 9344) and failures (`P_ERR`, 10944) of core.ail lie
-# between; each holds 24 bytes per slot (ADR 0946: the layout fits 64 workers).
-P_HELD := 12544
-POOL_SZ := 32768
+# The mutexes each thread holds from `lock` (a list through the mutex records),
+# in the thread's slot (`P_SLOT`, core.ail; ADR 0946: the layout fits 64 workers).
+P_HELD := 32776
+POOL_SZ := 49152
 # Heap kinds of the blocks tasks use: every word may be a pointer, except an
 # atomic cell, which is `KIND_ATOMIC` (heap.ail).
 KIND_TASK := 12
@@ -607,9 +608,12 @@ fn stack_top(p int, k int) int
 ## The loop of worker `idx`: run queued tasks, sleep on `seq` when there are
 ## none. Entered by `clone` and by `restart` after a trap.
 fn worker_main(idx int)
+    if idx >= GCH_IDX
+        gch_main(idx - GCH_IDX)
+        return
     p := load64(global(TASKS))
     # A task whose stack ran out: `on_trap` left its cleanups to run here.
-    cut := load64(p + P_CUR + 8 * idx)
+    cut := load64(p + P_CUR + SLOT_SZ * idx)
     if cut != 0 and load64(cut + T_TRAPPED) != 0
         unwind_run()
         trapped_end(p, idx, cut)
@@ -679,7 +683,7 @@ fn worker_main(idx int)
                 store64(p + P_TAIL, 0)
             unlock(p + P_LOCK)
             spun = false
-            store64(p + P_CUR + 8 * idx, rec)
+            store64(p + P_CUR + SLOT_SZ * idx, rec)
             # `task.spare(true)` belongs to the task that set it (conc.par.28).
             if atomic_load(p + P_SON) != 0
                 spare_clear(p, idx + 1)
@@ -718,7 +722,7 @@ fn worker_main(idx int)
             # cap holds back from a queued task: it goes on to sleep counted idle, or the
             # workers would all spin here counted running and none take the task (a parked
             # waiter leaves the pool one thread over its cap, #2517).
-            if hs(H_MARKING) != 0 and rec == 0
+            if (hs(H_MARKING) != 0 or hs(H_SWTOP) != 0) and rec == 0
                 unlock(p + P_LOCK)
                 if gc_inc_help(p + P_HEAD)
                     continue
@@ -737,7 +741,7 @@ fn worker_main(idx int)
 
 ## Task `rec` ran to its end on worker `idx`: release its locks and publish its result.
 fn task_ran(p int, idx int, rec int)
-    store64(p + P_CUR + 8 * idx, 0)
+    store64(p + P_CUR + SLOT_SZ * idx, 0)
     held_release(idx + 1)
     if failed()
         # The task's own error (conc.task.6) waits for `wait`.
@@ -774,7 +778,7 @@ fn unwind_at() int
     k := worker_index()
     if k < 0
         return global(UNWIND)
-    rec := load64(load64(global(TASKS)) + P_CUR + 8 * k)
+    rec := load64(load64(global(TASKS)) + P_CUR + SLOT_SZ * k)
     if rec == 0 or load64(rec + T_GRP) != 0
         return 0
     rec + T_UNW
@@ -790,7 +794,7 @@ fn on_trap(kind int, a int, b int, head str, op str, tail str)
             main_chunk_trap(p, kind, a, b, head, op, tail)
         return
     p := load64(global(TASKS))
-    rec := load64(p + P_CUR + 8 * k)
+    rec := load64(p + P_CUR + SLOT_SZ * k)
     # A trap in a cleanup ends that cleanup: the task's own trap is the one reported.
     if load64(rec + T_TRAPPED) == 0
         store64(rec + T_KIND, kind)
@@ -825,7 +829,7 @@ fn on_trap(kind int, a int, b int, head str, op str, tail str)
 ## Task `rec` of worker `k`, trapped, is done with its cleanups: publish its end and go
 ## on with the next task on a fresh stack.
 fn trapped_end(p int, k int, rec int)
-    store64(p + P_CUR + 8 * k, 0)
+    store64(p + P_CUR + SLOT_SZ * k, 0)
     finish_task(rec, 3)
     if load64(p + P_DET + D_MODE) != 0
         det_end(p + P_DET, k + 1)
@@ -1102,7 +1106,7 @@ fn par_worth(lo int, hi int, work int, auto int, slow int) bool
 fn in_busy_chunk() bool
     p := pool()
     k := worker_index()
-    rec := if k < 0 then load64(p + P_MCHUNK) else load64(p + P_CUR + 8 * k)
+    rec := if k < 0 then load64(p + P_MCHUNK) else load64(p + P_CUR + SLOT_SZ * k)
     if rec == 0
         return false
     grp := load64(rec + T_GRP)
@@ -1640,14 +1644,17 @@ fn par_run(rec int, idx int)
         if atomic_load(global(GC_REQ)) != 0
             gc_park()
         crec := chunk_rec(p, grp, c, idx)
-        store64(p + P_CUR + 8 * idx, crec)
+        store64(p + P_CUR + SLOT_SZ * idx, crec)
         par_chunk(grp, crec)
-        store64(p + P_CUR + 8 * idx, rec)
+        store64(p + P_CUR + SLOT_SZ * idx, rec)
         chunk_end(crec, 2)
 
 ## A chunk ended in `state` (2 done, 3 trapped): publish it, count it, and when it was
 ## the last of the group wake the caller, if it sleeps. A trapped chunk ends its runner,
-## which was counted as a live task.
+## which was counted as a live task, and the chunks no thread has taken yet end with it,
+## unrun: they come after it in order, so neither the loop run again in order nor the report
+## of the first trap needs them, and with every runner ended so and the caller a task, which
+## only waits, no one would take them (#3158).
 fn chunk_end(rec int, state int)
     grp := load64(rec + T_GRP)
     if load64(g_fast(grp)) != 0
@@ -1656,10 +1663,29 @@ fn chunk_end(rec int, state int)
         atomic_xchg(rec + T_STATE, state)
     if state == 3 and worker_index() >= 0
         atomic_add(global(TASKS_LIVE), -1)
-    if atomic_add(g_done(grp), 1) + 1 == load64(grp)
+    ended := if state == 3 then 1 + skip_chunks(grp) else 1
+    if atomic_add(g_done(grp), ended) + ended == load64(grp)
         atomic_xchg(g_fin(grp), 1)
         if atomic_load(g_sleep(grp)) != 0
             futex_wake(g_fin(grp), 2147483647)
+
+## Take every chunk of `grp` left and publish its end without running it; how many. None in a
+## held region, whose threads claim a chunk by its own word and go on after a trap (`hold_run`).
+fn skip_chunks(grp int) int
+    if load64(g_hw(grp)) != 0
+        return 0
+    n := load64(grp)
+    mut k := 0
+    while true
+        c := atomic_add(g_next(grp), 1)
+        if c >= n
+            return k
+        k += 1
+        if load64(g_fast(grp)) != 0
+            atomic_store(grp + 8 + 8 * c, 1)
+        else
+            atomic_xchg(load64(grp + 8 + 8 * c) + T_STATE, 2)
+    k
 
 ## Publish the end of a chunk that ran with this thread's record. A chunk that trapped
 ## or left results gives the record to its group (this thread makes another next time); else its
@@ -1782,9 +1808,9 @@ fn par_join(p int, idx int, grp int) bool
         if atomic_load(global(GC_REQ)) != 0
             gc_park()
         crec := chunk_rec(p, grp, c, idx)
-        store64(p + P_CUR + 8 * idx, crec)
+        store64(p + P_CUR + SLOT_SZ * idx, crec)
         par_chunk(grp, crec)
-        store64(p + P_CUR + 8 * idx, 0)
+        store64(p + P_CUR + SLOT_SZ * idx, 0)
         chunk_end(crec, 2)
     held_release(idx + 1)
     # A failure a chunk left (conc.task.6) is a runner's result, which nothing reads.
@@ -1909,9 +1935,9 @@ fn hold_run(p int, grp int, c int, idx int)
         chunk_end(crec, 2)
         return
     atomic_add(global(TASKS_LIVE), 1)
-    store64(p + P_CUR + 8 * idx, crec)
+    store64(p + P_CUR + SLOT_SZ * idx, crec)
     dispatch(load64(crec + T_ID), crec)
-    store64(p + P_CUR + 8 * idx, 0)
+    store64(p + P_CUR + SLOT_SZ * idx, 0)
     chunk_end(crec, 2)
     held_release(idx + 1)
     if failed()
@@ -2330,12 +2356,12 @@ fn spare_main(idx int)
             if next == 0
                 store64(p + P_STAIL, 0)
             unlock(p + P_LOCK)
-            store64(p + P_CUR + 8 * idx, rec)
+            store64(p + P_CUR + SLOT_SZ * idx, rec)
             if load64(rec + T_ID) == PAR_RUNNER
                 par_run(rec, idx)
             else
                 dispatch(load64(rec + T_ID), rec)
-            store64(p + P_CUR + 8 * idx, 0)
+            store64(p + P_CUR + SLOT_SZ * idx, 0)
             held_release(idx + 1)
             if failed()
                 task_wb(rec + T_RESULT)
@@ -2353,11 +2379,20 @@ fn spare_main(idx int)
             unlock(p + P_LOCK)
 
 ## A chunk of a loop that can't be run again trapped: report the first
-## such trap as `trap` does, and end the process (conc.atomic.6).
+## such trap as `trap` does, and end the process, or on a worker the task that runs the loop
+## (conc.atomic.6, conc.task.6).
 fn par_fail(grp int)
     for c in 0..load64(grp)
         rec := chunk_done(grp, c)
         if rec != 0 and atomic_load(rec + T_STATE) == 3
+            on_trap(
+                load64(rec + T_KIND),
+                load64(rec + T_A),
+                load64(rec + T_B),
+                str_at(load64(rec + T_HEAD)),
+                str_at(load64(rec + T_OP)),
+                str_at(load64(rec + T_TAIL)),
+            )
             flush()
             out_str(str_at(load64(rec + T_HEAD)))
             trap_body(
@@ -2493,6 +2528,18 @@ fn gc_held_threads() int
     n := load64(load64(global(TASKS)) + P_TARGET)
     if n < 1 then 1 else n
 
+## Whether at most one of the pool's workers has a task or a chunk of a region
+## in hand (its `P_CUR` word, read without the pool's lock: a wrong answer only
+## picks the other pace). The others sleep, and mark once a low-pause mark
+## starts (`gc_inc_help`), so the mark may be given more time (gc_inc.ail, ADR 1764).
+fn gc_pool_quiet() bool
+    p := load64(global(TASKS))
+    mut busy := 0
+    for k in 0..load64(p + P_LIVE)
+        if atomic_load(p + P_CUR + SLOT_SZ * k) != 0
+            busy += 1
+    busy <= 1
+
 ## Ask every other thread to park and wait until each has. A thread that
 ## computes without reaching the runtime delays the collection, nothing else.
 fn gc_stop_world()
@@ -2520,7 +2567,10 @@ fn gc_stop_world()
 ## to `gc_drain` on this thread. Idle workers sleep on the pool's `seq`
 ## word, so they are woken too; they see the phase as they leave the wait.
 fn gc_par_mark() bool
-    if load64(global(MULTI)) == 0 or hs(26) != 0 or hs(H_TOP) - hs(H_BASE) < GCP_MIN_HEAP
+    # One thread so far: the mark helpers, if the program has earned them (gc_help.ail).
+    if load64(global(MULTI)) == 0
+        return gch_mark()
+    if hs(26) != 0 or hs(H_TOP) - hs(H_BASE) < GCP_MIN_HEAP
         return false
     p := load64(global(TASKS))
     if load64(p + P_LIVE) == 0 or load64(p + P_DET + D_MODE) != 0
@@ -2600,9 +2650,9 @@ fn gc_scan_threads()
     me := thread_slot()
     n := 1 + load64(p + P_LIVE)
     gc_scan_range(p, p + P_PARK)
-    # Each thread's text builder (fmt.ail) points at a heap buffer.
-    gc_scan_range(p + P_SB, p + P_SB + 24 * (n + 1))
-    gc_scan_range(p + P_ERR, p + P_ERR + 24 * (n + 1))
+    # Each thread's running task, held mutexes, text builder and pending failure.
+    for t in 0..MAXW + 1
+        gc_scan_range(p + P_SLOT + SLOT_SZ * t, p + P_SLOT + SLOT_SZ * t + SLOT_PTRS)
     for t in 0..n
         if t != me
             s := load64(p + P_PARK + 8 * t)
@@ -2651,7 +2701,7 @@ fn mutex_fault(text str) int
 ## caller releases it with `mutex_leave`. With `take`, this thread becomes the
 ## holder. Returns 0 if this thread holds it already and `take` is set.
 fn mutex_enter(m int, take bool) int
-    me := thread_id()
+    me := mutex_owner()
     mut node := 0
     mut spare := 0
     while true
@@ -2666,7 +2716,7 @@ fn mutex_enter(m int, take bool) int
         if o == 0 or o == me
             if take
                 store64(m + M_OWN, me)
-                slot := pool() + P_HELD + 8 * (worker_index() + 1)
+                slot := pool() + P_HELD + SLOT_SZ * (worker_index() + 1)
                 task_wb(m + M_NEXT)
                 store64(m + M_NEXT, load64(slot))
                 store64(slot, m)
@@ -2688,6 +2738,14 @@ fn mutex_enter(m int, take bool) int
         unlock(m + M_LOCK)
         prog_wait(node, 0, "a mutex another task holds", false)
     0
+
+## Who holds a mutex, as `M_OWN` names it: the task's record, or the thread outside a task. Not
+## the thread for a task: one that parks holding a mutex leaves its thread to other tasks.
+fn mutex_owner() int
+    rec := cur_task()
+    if rec != 0
+        return rec
+    thread_id()
 
 ## Puts waiter record `node` (word 0) last in `m`'s queue; `m`'s lock word is held.
 fn mutex_queue(m int, node int)
@@ -2788,7 +2846,9 @@ fn mutex_wake(m int)
         atomic_store(node, 1)
         futex_wake_one(node)
         det_wake(node)
-    atomic_add(global(CHAN_EPOCH), 1)
+        # Progress, for the deadlock check. With no waiter there is nothing to tell it, and every
+        # unlock would write a word that all workers share.
+        atomic_add(global(CHAN_EPOCH), 1)
 
 ## `m.get()` of a value that needs no copy.
 fn mutex_get(m int) int
@@ -2818,7 +2878,7 @@ fn mutex_lend(m int) int
 ## After `mutex_lend`: whether this thread holds `m` (a `with` block or `lock`
 ## that may change the value while the binding lives), so the binding copies.
 fn mutex_mine(m int) bool
-    load64(m + M_OWN) == thread_id()
+    load64(m + M_OWN) == mutex_owner()
 
 ## In a `with` block that holds `m`: whether a binding reads its value in place,
 ## so the block must change a copy; the copy it stores is lent to nobody.
@@ -2883,7 +2943,7 @@ fn mutex_with(m int, msg str) int
 fn mutex_unlock(m int, v int) int
     det_yield()
     lock(m + M_LOCK)
-    if load64(m + M_OWN) != thread_id()
+    if load64(m + M_OWN) != mutex_owner()
         unlock(m + M_LOCK)
         return str_addr("`unlock` without holding the mutex from `lock`")
     task_wb(m + M_VAL)
@@ -3053,7 +3113,7 @@ fn group_trap(rec int)
 
 ## `m` is no longer held by this thread: take it off the thread's list.
 fn held_drop(m int)
-    slot := pool() + P_HELD + 8 * (worker_index() + 1)
+    slot := pool() + P_HELD + SLOT_SZ * (worker_index() + 1)
     mut at := slot
     while load64(at) != 0 and load64(at) != m
         at = load64(at) + M_NEXT
@@ -3065,7 +3125,7 @@ fn held_drop(m int)
 ## from `lock` stays as it was (conc.share.5); one a `with` block was
 ## changing in place is poisoned (conc.share.6, ADR 1515).
 fn held_release(slot int)
-    at := pool() + P_HELD + 8 * slot
+    at := pool() + P_HELD + SLOT_SZ * slot
     while load64(at) != 0
         m := load64(at)
         task_wb(at)
@@ -3091,7 +3151,7 @@ fn cur_task() int
     k := worker_index()
     if k < 0
         return 0
-    load64(pool() + P_CUR + 8 * k)
+    load64(pool() + P_CUR + SLOT_SZ * k)
 
 ## `task.limit_alloc(bytes)` (run.limit.7, ADR 1401): the running task may take `bytes` more from the allocator;
 ## 0 or less lifts the limit. The main task has no limit of this kind (`--max-memory` is its limit).
@@ -3198,7 +3258,7 @@ fn woken_waiters() bool
         return false
     n := atomic_load(p + P_LIVE)
     for k in 0..n
-        rec := atomic_load(p + P_CUR + 8 * k)
+        rec := atomic_load(p + P_CUR + SLOT_SZ * k)
         if rec != 0
             a := atomic_load(rec + T_WADDR)
             if a != 0 and atomic_load(a).bit_and(4294967295) != atomic_load(rec + T_WVAL)

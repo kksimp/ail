@@ -1,0 +1,142 @@
+# A session is never resumed under other trust settings (std.net.113,
+# std.tls.5): after a connection with `verify = false`, a checking connection
+# to the same host and peer runs the whole handshake and refuses the server,
+# and so does one whose `roots` don't include the server's issuer. The client
+# child trusts another CA than the server's. Ports and the directory vary, so
+# they are not printed.
+use std.env
+use std.fs
+use std.net
+use std.proc
+
+## Answers one line per connection, until the listener closes.
+fn answer(l net.Listener)
+    while true
+        c := l.accept() else err
+            return
+        got := c.read_line() else err
+            c.close()
+            continue
+        line := got else "none"
+        c.write("{line} resumed={c.resumed()}\n") else err
+            c.close()
+            continue
+        c.close()
+
+fn ask(port int, label str, opts net.TlsOptions)
+    c := net.connect_tls_with("127.0.0.1", port, 20000, opts) else err
+        print("{label}: {err.kind}")
+        return
+    c.write("hello\n") else err
+        print("{label}: write {err.kind}")
+        return
+    got := c.read_line() else err
+        print("{label}: read {err.kind}")
+        return
+    c.close()
+    print("{label}: {got else "none"}")
+
+fn client(port int)
+    mut off := net.tls_options()
+    off.server_name = "a.test"
+    off.verify = false
+    mut on := net.tls_options()
+    on.server_name = "a.test"
+    mut pinned := on
+    pinned.roots = other_ca_pem()
+    mut good := on
+    good.roots = ca_pem()
+    ask(port, "verify off", off)
+    ask(port, "verify on", on)
+    ask(port, "other roots", pinned)
+    ask(port, "verify off again", off)
+    ask(port, "right roots", good)
+    ask(port, "right roots again", good)
+
+fn main() !
+    args := env.args()
+    if args.len() == 2 and args[0] == "client"
+        client(args[1].to_int() else 0)
+        return
+    serve() else err
+        print("failed: {err}")
+        return err
+
+fn serve() !
+    dir := fs.make_temp_dir("ail-trust-")?
+    fs.write_text("{dir}/other.pem", other_ca_pem())?
+    l := net.listen_tls_certs("127.0.0.1:0", [net.TlsCert(cert: a_pem(), key: a_key())], [])?
+    t := spawn answer(l)
+    mut opts := proc.options()
+    opts.env = {"SSL_CERT_FILE": "{dir}/other.pem"}
+    opts.timeout_ms = 60000
+    out := proc.run_with(env.program(), ["client", l.addr().split(":")[1]], opts)?
+    print(out.out.trim())
+    if out.status != 0
+        print("client exit {out.status}: {out.err.trim()}")
+    l.close()
+    t.wait()?
+    fs.remove("{dir}/other.pem")?
+    fs.remove(dir)?
+
+fn other_ca_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBnTCCAUOgAwIBAgIUf9nRaoMqWqUvvT1Vogz8bBA+9YUwCgYIKoZIzj0EAwIw",
+        "GzEZMBcGA1UEAwwQQUlMIE9DU1AgVGVzdCBDQTAgFw0yNjEyMDQwNzA4NDRaGA8y",
+        "MTI2MTExMDA3MDg0NFowGzEZMBcGA1UEAwwQQUlMIE9DU1AgVGVzdCBDQTBZMBMG",
+        "ByqGSM49AgEGCCqGSM49AwEHA0IABCAwa1Qb+K35ONdowMIZDPlTlN2W8FfPzG44",
+        "T/oUljyeC+bQJ5ERcBAM903GzazOrFLV4q75OiSvXPRS+pYXUAKjYzBhMB0GA1Ud",
+        "DgQWBBS81ohWnUS7b8742JW1eh/TmufdSDAfBgNVHSMEGDAWgBS81ohWnUS7b874",
+        "2JW1eh/TmufdSDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAKBggq",
+        "hkjOPQQDAgNIADBFAiEAzLdDlhvcirjOGzg/vduQcXchZz5VlqMRE/aGQpyIlIkC",
+        "IH8fRHuO1S9Od5pofkMxzBMl1wH+waNREWtb0ruOdiB1",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## The test CA (ECDSA P-256, valid to 2126); never trusted outside this test.
+fn ca_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBmjCCAUGgAwIBAgIUcd5EJACTmbXtQ2xd++iTC8tDz7cwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjAaMRgwFgYDVQQDDA9BSUwgU05JIFRlc3QgQ0EwWTATBgcq",
+        "hkjOPQIBBggqhkjOPQMBBwNCAAT/vno0N73tWxGIepVLdmtS9dszlI+IZAc6Ck5X",
+        "ooV2CHkbuFx2mmkvEOdhjCDzThTUeswWqO27EPlKITzl5ynRo2MwYTAdBgNVHQ4E",
+        "FgQUDhhyiS5nCWLj7lvDiEKWI3LdGCQwHwYDVR0jBBgwFoAUDhhyiS5nCWLj7lvD",
+        "iEKWI3LdGCQwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZI",
+        "zj0EAwIDRwAwRAIgPi2Ba+EOJJKW0WoJk5yzNjRlrEn8T07lDW8c3PL5mVkCICDr",
+        "yLDhHUh7/ENuyyFXML14JsJATcMivu0PB8JA7Snr",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## A leaf for `a.test`, issued by the test CA.
+fn a_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBszCCAVmgAwIBAgIUIhutvET7iPfL6bsUT2ahH+R22UYwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjARMQ8wDQYDVQQDDAZhLnRlc3QwWTATBgcqhkjOPQIBBggq",
+        "hkjOPQMBBwNCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/7Oh9LRHJthKfS5RJBN7/",
+        "hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtfo4GDMIGAMBEGA1UdEQQKMAiCBmEu",
+        "dGVzdDATBgNVHSUEDDAKBggrBgEFBQcDATALBgNVHQ8EBAMCB4AwCQYDVR0TBAIw",
+        "ADAdBgNVHQ4EFgQUOdgBVZOuNQgdcWZSJVNXuIbNeqgwHwYDVR0jBBgwFoAUDhhy",
+        "iS5nCWLj7lvDiEKWI3LdGCQwCgYIKoZIzj0EAwIDSAAwRQIgBCjWJVjtzIsa4tFv",
+        "mVdKEBwa/L1ZNsQZhvrjGWm3h6YCIQCDoWEq3ZjSsRghGV1Vbgbh+DQOxigsc2Zz",
+        "83Eg8CAiNQ==",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## Its key, PKCS#8.
+fn a_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgB6fGd3kxIQ+FS7qa",
+        "GKjKh7zqwT1BzC5z6yowqj39dJuhRANCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/",
+        "7Oh9LRHJthKfS5RJBN7/hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtf",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")

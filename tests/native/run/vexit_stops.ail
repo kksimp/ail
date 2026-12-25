@@ -1,0 +1,222 @@
+# Loops that stop early run 32 bytes of elements a pass (native.vec.15): every stopping place from the first
+# element to past the last, for lists shorter and longer than a pass, with each element width and each kind of
+# test, must give what the loop as written gives. Each line is `name checks failures`.
+fn find_u8(xs List[u8], from int, c u8) int
+    mut i := from
+    while i < xs.len() and xs[i] != c
+        i += 1
+    i
+
+fn find_u16(xs List[u16], from int, c u16) int
+    mut i := from
+    while i < xs.len() and xs[i] != c
+        i += 1
+    i
+
+fn find_i32(xs List[i32], from int, c i32) int
+    mut i := from
+    while i < xs.len() and xs[i] != c
+        i += 1
+    i
+
+fn find_u32(xs List[u32], from int, c u32) int
+    mut i := from
+    while i < xs.len() and xs[i] != c
+        i += 1
+    i
+
+fn find_int(xs List[int], c int) int
+    for i in 0..xs.len()
+        if xs[i] == c
+            return i
+    -1
+
+fn find_char(cs List[char], from int) int
+    mut i := from
+    while i < cs.len() and cs[i] != '"'
+        i += 1
+    i
+
+# Two stops: the first of two values.
+fn find_two(xs List[u8], from int) int
+    mut i := from
+    while i < xs.len() and xs[i] != 58 and xs[i] != 125
+        i += 1
+    i
+
+fn skip_u8(xs List[u8], from int, c u8) int
+    mut i := from
+    while i < xs.len() and xs[i] == c
+        i += 1
+    i
+
+fn skip_int(xs List[int], from int, c int) int
+    mut i := from
+    while i < xs.len() and xs[i] == c
+        i += 1
+    i
+
+fn mlen_u8(xs List[u8], a int, b int, limit int) int
+    mut k := 0
+    while k < limit and xs[a + k] == xs[b + k]
+        k += 1
+    k
+
+# The match loop of an LZ compressor: two limits.
+fn mlen_int(data List[int], cand int, i int, n int) int
+    mut l := 0
+    while l < 66 and i + l < n and data[cand + l] == data[i + l]
+        l += 1
+    l
+
+fn mlen_i32(xs List[i32], ys List[i32]) int
+    mut k := 0
+    while k < xs.len() and k < ys.len() and xs[k] == ys[k]
+        k += 1
+    k
+
+fn same(a List[int], b List[int]) bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if a[i] != b[i]
+            return false
+    true
+
+fn differ_run(a List[u8], b List[u8]) int
+    mut i := 0
+    while i < a.len() and i < b.len() and a[i] != b[i]
+        i += 1
+    i
+
+fn sizes() List[int]
+    mut out := [n for n in 0..76]
+    out.extend([95, 96, 97, 127, 128, 129, 255, 256, 257, 1000])
+    out
+
+fn stops(n int) List[int]
+    if n <= 80
+        return [k for k in 0..n + 1]
+    mut out := [k for k in 0..40]
+    out.extend([k for k in n - 40..n + 1])
+    out
+
+fn report(name str, checks int, bad int)
+    print("{name} {checks} {bad}")
+
+fn main()
+    mut checks := 0
+    mut bad := 0
+    # Find: the value at `k` (`k == n`: nowhere), from 0 and from 3.
+    for n in sizes()
+        for k in stops(n)
+            mut b8 := [(1).to_u8() for _ in 0..n]
+            mut b16 := [(1).to_u16() for _ in 0..n]
+            mut s32 := [(0 - 1).to_i32() for _ in 0..n]
+            mut w32 := [(4000000000).to_u32() for _ in 0..n]
+            mut w64 := [7 for _ in 0..n]
+            mut cs := ['a' for _ in 0..n]
+            if k < n
+                b8[k] = (200).to_u8()
+                b16[k] = (60000).to_u16()
+                s32[k] = (0 - 2147483648).to_i32()
+                w32[k] = (4294967295).to_u32()
+                w64[k] = 0 - 7
+                cs[k] = '"'
+            for from in [0, 3]
+                want := if k < from then (if from < n then n else from) else k
+                checks += 6
+                if find_u8(b8, from, (200).to_u8()) != want
+                    bad += 1
+                if find_u16(b16, from, (60000).to_u16()) != want
+                    bad += 1
+                if find_i32(s32, from, (0 - 2147483648).to_i32()) != want
+                    bad += 1
+                if find_u32(w32, from, (4294967295).to_u32()) != want
+                    bad += 1
+                if find_char(cs, from) != want
+                    bad += 1
+                # A run of equal values ends at the same place.
+                if skip_u8(b8, from, (1).to_u8()) != want
+                    bad += 1
+            checks += 2
+            if find_int(w64, 0 - 7) != (if k < n then k else 0 - 1)
+                bad += 1
+            if skip_int(w64, 0, 7) != k
+                bad += 1
+    report("find", checks, bad)
+    # The first of two values, each in turn at `k`, the other one later.
+    checks = 0
+    bad = 0
+    for n in sizes()
+        for k in stops(n)
+            for first in [58, 125]
+                mut xs := [(32).to_u8() for _ in 0..n]
+                if k < n
+                    xs[k] = first.to_u8()
+                if k + 5 < n
+                    xs[k + 5] = (183 - first).to_u8()
+                checks += 1
+                if find_two(xs, 0) != k
+                    bad += 1
+    report("find_two", checks, bad)
+    # Match lengths: the ranges differ first at `k`; a second difference after it must not matter, and what
+    # lies past the limit must not either.
+    checks = 0
+    bad = 0
+    for n in sizes()
+        for k in stops(n)
+            for gap in [1, 37]
+                mut xs := List[u8]()
+                mut ws := List[int]()
+                for j in 0..n
+                    xs.push((j * 7 % 13).to_u8())
+                    ws.push(j * 1000003 % 977 - 400)
+                for _ in 0..gap
+                    xs.push((255).to_u8())
+                    ws.push(0 - 1)
+                for j in 0..n
+                    xs.push((j * 7 % 13).to_u8())
+                    ws.push(j * 1000003 % 977 - 400)
+                b := n + gap
+                if k < n
+                    xs[b + k] = (99).to_u8()
+                    ws[b + k] = 5000
+                if k + 2 < n
+                    xs[k + 2] = (98).to_u8()
+                    ws[k + 2] = 6000
+                checks += 3
+                if mlen_u8(xs, 0, b, n) != k
+                    bad += 1
+                if mlen_int(ws, 0, b, ws.len()) != k.min(66)
+                    bad += 1
+                # A limit below the stop: the loop ends at the limit.
+                lim := n / 2
+                if mlen_u8(xs, 0, b, lim) != k.min(lim)
+                    bad += 1
+    report("match", checks, bad)
+    # Two lists: the first difference at `k`, lists of unequal lengths.
+    checks = 0
+    bad = 0
+    for n in sizes()
+        for k in stops(n)
+            mut a32 := [(j * 37 - 1000).to_i32() for j in 0..n]
+            mut b32 := [(j * 37 - 1000).to_i32() for j in 0..n + 9]
+            mut a64 := [j * 37 - 1000 for j in 0..n]
+            mut b64 := [j * 37 - 1000 for j in 0..n]
+            mut p := [(j % 5).to_u8() for j in 0..n]
+            mut q := [(j % 5 + 1).to_u8() for j in 0..n + 3]
+            if k < n
+                b32[k] = (2147483647).to_i32()
+                b64[k] = 9223372036854775807
+                q[k] = p[k]
+            checks += 4
+            if mlen_i32(a32, b32) != k
+                bad += 1
+            if mlen_i32(b32, a32) != k
+                bad += 1
+            if same(a64, b64) != (k == n)
+                bad += 1
+            if differ_run(p, q) != k
+                bad += 1
+    report("lists", checks, bad)

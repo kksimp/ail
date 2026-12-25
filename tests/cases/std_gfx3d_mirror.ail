@@ -1,0 +1,89 @@
+## The sky mirrored and rain (std.gfx3d.48 and .49): a shiny floor takes the
+## sky's color, more of it at a flat angle and the ground's color from a wall
+## that mirrors downwards; a wet floor is darker, a wet wall is not, and a wet
+## floor mirrors the sky though it has no shine of its own.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn part(img image.Image, x int, y int, shift int) int
+    (img.pixel(x, y) >> shift) & 255
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    floor := r.add_mesh(gfx3d.box(40.0, 0.2, 40.0))
+    wall := r.add_mesh(gfx3d.box(4.0, 4.0, 0.2))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    mut ground := gfx3d.Instance(mesh: floor, at: origin, color: 0x202020, shine: 0.8, gloss: 32.0)
+    mut side := gfx3d.Instance(
+        mesh: wall,
+        at: gfx3d.v3(0.0, 2.1, -3.0),
+        color: 0x202020,
+        shine: 0.8,
+        gloss: 32.0,
+    )
+    cam := gfx3d.camera(gfx3d.v3(0.0, 1.5, 8.0), gfx3d.v3(0.0, 1.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, [ground, side], 0x000000)
+    # No sun and no lamps: only the sky's light.
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(0.0, -1.0, 0.0),
+        ambient: 1.0,
+        diffuse: 0.0,
+        ambient_color: 0x4080ff,
+        ground_color: 0x804020,
+    )
+    plain := r.render(scene, 128, 128)?
+    scene.light.mirror = 1.0
+    seen := r.render(scene, 128, 128)?
+    # The floor near the camera (bottom row) and far from it (just under the wall).
+    print("floor bluer {part(seen, 64, 120, 8) > part(plain, 64, 120, 8) + 8}")
+    near := part(seen, 64, 124, 8) - part(plain, 64, 124, 8)
+    far := part(seen, 20, 80, 8) - part(plain, 20, 80, 8)
+    print("more at a flat angle {far > near}")
+    # The wall faces the camera. Below the camera's height it mirrors the
+    # ground, above it the sky.
+    red := part(seen, 64, 72, 24) - part(plain, 64, 72, 24)
+    blue := part(seen, 64, 72, 8) - part(plain, 64, 72, 8)
+    print("low on the wall the ground {red > blue}")
+    red_high := part(seen, 64, 30, 24) - part(plain, 64, 30, 24)
+    blue_high := part(seen, 64, 30, 8) - part(plain, 64, 30, 8)
+    print("high on the wall the sky {blue_high > red_high}")
+    scene.light.mirror = 0.5
+    half := r.render(scene, 128, 128)?
+    print("half as much {part(half, 20, 80, 8) < part(seen, 20, 80, 8)}")
+    # A matte surface mirrors nothing.
+    ground.shine = 0.0
+    side.shine = 0.0
+    ground.color = 0x808080
+    side.color = 0x808080
+    scene.items = [ground, side]
+    scene.light.mirror = 0.0
+    dry := r.render(scene, 128, 128)?
+    scene.light.mirror = 1.0
+    matte := r.render(scene, 128, 128)?
+    mut same := true
+    for y in 0..128
+        for x in 0..128
+            if matte.pixel(x, y) != dry.pixel(x, y)
+                same = false
+    print("matte the same {same}")
+    # Rain.
+    scene.light.mirror = 0.0
+    scene.wetness = 1.0
+    wet := r.render(scene, 128, 128)?
+    print("wet floor darker {part(wet, 64, 120, 8) < part(dry, 64, 120, 8)}")
+    print("wet wall the same {wet.pixel(64, 40) == dry.pixel(64, 40)}")
+    scene.light.mirror = 1.0
+    rain := r.render(scene, 128, 128)?
+    print("wet floor mirrors {part(rain, 20, 80, 8) > part(wet, 20, 80, 8)}")
+    left, shine, gloss := gfx3d.soaked(1.0, 1.0, 0.0, 1.0)
+    print("{left} {shine} {gloss}")
+    # Half as wet is a film, far from standing water: 1 + (77 - 1) / 2.
+    _, _, film := gfx3d.soaked(0.5, 1.0, 0.0, 1.0)
+    print("a film {film}")
+    share, high := gfx3d.sky_mirror(1.0, 1.0, 1.0, 32.0)
+    print("{share} {high}")
+    # A normal that faces away from the eye mirrors as its other side.
+    far_side, _ := gfx3d.sky_mirror(-1.0, 1.0, 1.0, 32.0)
+    print("the far side the same {far_side == share}")

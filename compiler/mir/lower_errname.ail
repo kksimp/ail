@@ -1,0 +1,74 @@
+## Which error a written name builds where a function returns it (err.ret.1). A name is
+## resolved as the checker resolves it, never by its last part alone: another module's
+## error type or error variant of the same name has no say (#3204).
+use ast
+
+## The variant a bare `V` or `V(...)` returned here builds (type.enum.3): of the enum
+## the function gives, else of an error enum it declares, else of the only error enum with it.
+fn Lower.returned_variant(self, name str) VariantRef?
+    if n := want_enum(ret)
+        k := self.case_index(n, name)
+        if k >= 0
+            return VariantRef(en: n, k: k)
+    for n in self.declared_errors()
+        k := self.case_index(n, name)
+        if k >= 0
+            return VariantRef(en: n, k: k)
+    mut found := List[VariantRef]()
+    for n in enums.keys()
+        if err_msgs.contains(n)
+            k := self.case_index(n, name)
+            if k >= 0
+                found.push(VariantRef(en: n, k: k))
+    if found.len() == 1 then found[0] else none
+
+## The keys of the error types the function being lowered names after `!`.
+@allow("expr.match.3") fn Lower.declared_errors(self) List[str]
+    f := self.decl_here() else return []
+    r := f.ret else return []
+    match r.shape
+        Fallible(ok, errors) =>
+            mut out := List[str]()
+            # `! E` with no result parses as `Fallible(E, none)`.
+            for t in errors else if o := ok then [o] else []
+                n := written_name(t) else continue
+                k := self.error_key(n) else continue
+                out.push(k)
+            out
+        _ => []
+
+## Whether the bare call `n(...)` builds an error: a variant of the enum expected here
+## first (so `Fail(...)` is a variant where the result has one, err.fail.1), then a type of the name, then an error enum's variant when no function has it.
+fn Lower.is_error_ctor(self, n str) bool
+    if lookup(n) != none
+        return false
+    if e := want_enum(ret)
+        if self.case_index(e, n) >= 0
+            return err_msgs.contains(e)
+    if k := type_key(n)
+        return err_msgs.contains(k)
+    if self.names_error(n)
+        return true
+    if sigs.contains(self.callee_key(n)) or bad.contains("{prefix}{n}")
+        return false
+    v := self.returned_variant(n) else return false
+    err_msgs.contains(v.en)
+
+## A bare variant name that builds an error where it is returned.
+fn Lower.is_error_variant(self, name str) bool
+    v := self.returned_variant(name) else return false
+    err_msgs.contains(v.en)
+
+## The type a returned error expression is lowered for: the enum of a bare variant.
+@allow("expr.match.3") fn Lower.returned_error_ty(self, e ast.Expr) Ty?
+    name := match e
+        Name(n, _) => n
+        Call(callee, _, _) =>
+            match callee
+                Name(n, _) => n
+                _ => return none
+        _ => return none
+    if lookup(name) != none or type_key(name) != none or sigs.contains(self.callee_key(name))
+        return none
+    v := self.returned_variant(name)?
+    if err_msgs.contains(v.en) then Ty.Enum(v.en) else none

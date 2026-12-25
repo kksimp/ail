@@ -84,7 +84,9 @@ session renews its expiry. *(ADR 1269)*
 `regenerate`, or `csrf_token`); a visitor who stored nothing leaves no entry in the store. `s.destroy()` deletes the
 session and sends a cookie that clears it. `s.regenerate()` keeps the data under a new random id (the old id is
 removed), which is what to call at a login so an id planted before it is worthless. Both take effect when the
-handler returns. *(ADR 1269)*
+handler returns. A request whose session was removed from the store while its handler ran (by `destroy` or
+`regenerate` in another request) neither saves it nor sets its cookie, so a logout is not undone by a request that
+overlaps it. *(ADR 1269)*
 
 ```ail rules=std.net.web.5,std.net.web.6,std.net.web.7
 use std.net
@@ -179,16 +181,18 @@ fn main()
 **std.net.web.10** — `multipart(req http.Req, limits UploadLimits) Form ! FormError` reads a `multipart/form-data` body
 (RFC 7578) from `req.data`. A `Form` has `fields Map[str, str]` (a repeated name keeps its last value) and `files
 List[Part]` in the order sent; `form.file(name) Part?` and `form.files_named(name)`. A `Part` has `name`, `filename`,
-`is_file`, `content_type` (`text/plain` when absent) and `data bytes`, and `text()`. A part with a `filename` is a file,
+`is_file`, `content_type` (`text/plain` when absent) and `data bytes`, and `text()`. In `name` and `filename` `%22`
+is read as `"`, as browsers and `http.multipart` write it. A part with a `filename` is a file,
 except one with an empty `filename` and no bytes (an empty file input), which is skipped. The `filename` is what the
 client sent and must not be trusted: use `safe_filename`. The server holds the whole body and refuses one over 16 MiB
 before the handler runs (`std.net.10`); there is no streaming to disk. *(ADR 1269)*
 
 **std.net.web.11** — `UploadLimits` (made by `upload_limits(...)`) has `max_body` (10 MiB), `max_file` (8 MiB), `max_field` (64 KiB), `max_files`
 (10) and `max_fields` (100). `multipart` fails with a `FormError` whose `kind` is `NotMultipart`, `NoBoundary` (no
-`boundary` of 1 to 70 characters, quoted or not, in any case), `Malformed` (no opening boundary, a part without
+`boundary` of 1 to 70 characters, quoted or not, in any case, in a content type of at most 1 KiB), `Malformed` (no opening boundary, a part without
 header end, name or closing boundary, a part that is not `form-data`, headers over 8 KiB), `TooLarge`,
-`TooManyParts`, `FieldTooLarge` or `FileTooLarge`. *(ADR 1269)*
+`TooManyParts` (also more than `max_files + max_fields` parts of any sort, empty file inputs and repeated names
+included), `FieldTooLarge` or `FileTooLarge`. *(ADR 1269)*
 
 **std.net.web.12** — `safe_filename(name str) str` keeps the last component after `/` or `\`, drops control
 characters and `<>:"|?*`, strips leading dots and cuts to 255 characters; it gives `upload` when nothing is left.

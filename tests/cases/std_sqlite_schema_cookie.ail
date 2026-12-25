@@ -1,0 +1,13 @@
+## std.sqlite.21: the schema cookie is 32 bits, and the one after the last is 0.
+use std.sqlite
+
+fn main() !
+    mut w := sqlite.create()
+    w.create_table("CREATE TABLE t(a)")?
+    _ := w.insert("t", [sqlite.SqlValue.Int(7)])?
+    b := w.bytes()
+    for cookie in [b"\x00\x00\x00\x09", b"\xff\xff\xff\xff"]
+        mut e := sqlite.open(b[0..40] + cookie + b[44..b.len()])?.edit()?
+        _ := e.insert("t", [sqlite.SqlValue.Int(8)])?
+        out := e.bytes()
+        print("{out.u32_be(40)} {sqlite.open(out)?.count("t")?}")

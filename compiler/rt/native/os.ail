@@ -75,9 +75,21 @@ fn os_pick(x64 int, a64 int, mac int) int
 fn os_open(path int, flags int, mode int) int
     if target() == 3
         return win_open(path, flags, mode)
+    # O_CLOEXEC: no child process gets a file this program has open (std.proc.1).
     if target() == 2
-        return syscall(5, path, flags, mode, 0, 0, 0)
-    syscall(os_pick(257, 56, 0), -100, path, flags, mode, 0, 0)
+        return syscall(5, path, flags.bit_or(16777216), mode, 0, 0, 0)
+    syscall(os_pick(257, 56, 0), -100, path, flags.bit_or(524288), mode, 0, 0)
+
+## Mark descriptor `fd` close-on-exec (`F_SETFD`, `FD_CLOEXEC`), so no child process gets it (std.proc.1):
+## a connection, never a listener or a UDP socket, which stay open in children (std.net.103, std.net.118).
+## On Windows the socket handle `fd` stops being inheritable.
+fn os_cloexec(fd int)
+    if fd < 0
+        return
+    if target() == 3
+        import_call("SetHandleInformation", fd, 1, 0, 0)
+        return
+    syscall(os_pick(72, 25, 92), fd, 2, 1, 0, 0, 0)
 
 fn os_close(fd int) int
     if target() == 3
@@ -664,10 +676,11 @@ fn os_fs_make_dir(path str)
         return
     n := os_c_len(p)
     for i in 1..n
-        if load8(p + i) == 47
+        if path_sep(load8(p + i))
+            sep := load8(p + i)
             store8(p + i, 0)
             os_mkdir(p)
-            store8(p + i, 47)
+            store8(p + i, sep)
     r := os_mkdir(p)
     if r == -17 and os_is_dir_at(p)
         os_succeed()
@@ -706,9 +719,13 @@ fn os_env_fold(b int) int
 
 ## `env.get(name)` (std.env.2): "" with `os_ok()` false when unset or not UTF-8.
 fn os_env_get(name str) str
+    os_env_in(os_env_vec(), name)
+
+## The variable `name` in the environment vector `vec`, as `os_env_get` answers.
+fn os_env_in(vec int, name str) str
     q := str_addr(name)
     n := load64(q)
-    mut e := os_env_vec()
+    mut e := vec
     while load64(e) != 0
         c := load64(e)
         mut same := true
@@ -821,10 +838,9 @@ fn env_cwd() str
     else
         r = syscall(os_pick(79, 17, 0), buf, 4096, 0, 0, 0, 0)
     if r <= 0
-        flush()
-        out_str("trap[std.env.3]: can't read the working directory\n")
-        flush_to(2)
-        sys_exit(1)
+        trap_begin("trap[std.env.3]: ")
+        out_str("can't read the working directory")
+        trap_end("")
     os_str_from(buf, r - 1)
 
 # ---- std.time ----
@@ -1084,24 +1100,20 @@ fn time_sleep_raw(ms int, ts int)
 
 ## A misuse the interpreter traps on, with its rule; exit 1 (err.trap.3).
 fn os_usage_trap(rule str, what str)
-    flush()
-    out_str("trap[")
+    trap_begin("trap[")
     out_str(rule)
     out_str("]: ")
     out_str(what)
-    out_byte(10)
-    flush_to(2)
-    sys_exit(1)
+    trap_end("")
 
 ## `io.exit(code)` (std.io.4): flush, then end. A status outside 0 to 255 traps.
 fn io_exit(code int)
     if code < 0 or code > 255
-        flush()
-        out_str("trap[std.io.4]: exit status ")
+        trap_begin("trap[std.io.4]: ")
+        out_str("exit status ")
         out_int(code)
-        out_str(" is outside 0 to 255\n")
-        flush_to(2)
-        sys_exit(1)
+        out_str(" is outside 0 to 255")
+        trap_end("")
     exit(code)
 
 ## Whether standard output is a terminal, so each line is written when it is
@@ -1165,12 +1177,10 @@ fn os_in_fill(rule str) bool
             continue
         if r < 0 and r != -9
             # A read error that isn't a closed standard input (EBADF is the end of input): a directory, say.
-            flush()
-            out_str("trap[")
+            trap_begin("trap[")
             out_str(rule)
-            out_str("]: can't read standard input\n")
-            flush_to(2)
-            sys_exit(1)
+            out_str("]: can't read standard input")
+            trap_end("")
         if r <= 0
             store64(global(IN_POS), 0)
             store64(global(IN_LEN), 0)
@@ -1408,10 +1418,9 @@ fn io_read_bytes() str
 ## `io.read_line` and `io.read_bytes`, so the calls mix in order.
 fn io_read_exact(n int) str
     if n < 0 or n > 1073741824
-        flush()
-        out_str("trap[std.io.7]: byte count out of range\n")
-        flush_to(2)
-        sys_exit(1)
+        trap_begin("trap[std.io.7]: ")
+        out_str("byte count out of range")
+        trap_end("")
     r := bytes_new(n)
     mut got := 0
     while got < n
@@ -1738,36 +1747,13 @@ fn os_copy_file(src str, dst str)
         return
     os_succeed()
 
-## `p` as an absolute path with `.` and `..` resolved by text.
+## `p` as an absolute path with `.` and `..` resolved by text, to compare two
+## places: on Windows both separators are `/` and case is folded.
 fn os_abs_norm(p str) str
-    full := if load64(str_addr(p)) > 0 and load8(str_addr(p) + 16) == 47 then p else path_join(
-        env_cwd(),
-        p,
-    )
-    q := str_addr(full) + 16
-    n := load64(str_addr(full))
-    mut parts := List[str]()
-    mut start := 0
-    for i in 0..n + 1
-        if i == n or load8(q + i) == 47
-            if i > start
-                c := os_str_from(q + start, i - start)
-                if c == "."
-                    start = i + 1
-                    continue
-                if c == ".."
-                    if parts.len() > 0
-                        parts.pop()
-                    start = i + 1
-                    continue
-                parts.push(c)
-            start = i + 1
-    mut out := ""
-    for c in parts
-        out = str_cat(str_cat(out, "/"), c)
-    if out == ""
-        return "/"
-    out
+    full := path_abs(p)
+    if target() == 3
+        return full.to_lower()
+    full
 
 ## Copy the tree `from` to `to`; "" when done, else the path that failed
 ## (its kind in `os_kind()`).
@@ -1782,6 +1768,10 @@ fn os_copy_dir(from str, to str) str
         name := str_at(names[i])
         src := path_join(from, name)
         dst := path_join(to, name)
+        # eff.allow.3: an entry is opened by its own name, and a link there (in the tree read, or
+        # already in the tree written) leads wherever it points.
+        pol_fs(src, false, "fs.copy")
+        pol_fs(dst, true, "fs.copy")
         if os_is_real_dir(src)
             bad := os_copy_dir(src, dst)
             if bad != ""
@@ -1815,6 +1805,7 @@ fn fs_copy(from str, to str, at str)
         if str_eq(src, dst) or str_starts_with(dst, if src == "/" then "/" else str_cat(src, "/"))
             os_error(to, K_OTHER, at)
             return
+        pol_fs_made(to, "fs.copy")
         bad := os_copy_dir(from, to)
         if bad != ""
             os_error(bad, os_kind(), at)
@@ -1826,13 +1817,14 @@ fn fs_copy(from str, to str, at str)
         os_error(to, os_kind(), at)
 
 fn fs_remove(path str, at str)
-    pol_fs(path, true, "fs.remove")
+    pol_fs_name(path, "fs.remove")
     os_fs_remove(path)
     if not os_ok()
         os_error(path, os_kind(), at)
 
 fn fs_make_dir(path str, at str)
     pol_fs(path, true, "fs.make_dir")
+    pol_fs_made(path, "fs.make_dir")
     os_fs_make_dir(path)
     if not os_ok()
         os_error(path, os_kind(), at)
@@ -1895,6 +1887,8 @@ fn fs_make_temp_dir(prefix str, at str) str
             sb_byte(if d < 10 then 48 + d else 87 + d)
         full := path_join(base, sb_str())
         last = full
+        # eff.allow.3: the prefix is part of the path (`../x`, `sub/x`), so the directory made is checked itself.
+        pol_fs(full, true, "fs.make_temp_dir")
         p := os_cstr(OS_PATH_A, full)
         if p == 0
             os_fail_kind(K_NOT_FOUND)
@@ -1915,8 +1909,8 @@ fn fs_make_temp_dir(prefix str, at str) str
 
 ## A failure's path is `from` when `from` is missing, else `to` (std.fs.12).
 fn fs_rename(from str, to str, at str)
-    pol_fs(from, true, "fs.rename")
-    pol_fs(to, true, "fs.rename")
+    pol_fs_name(from, "fs.rename")
+    pol_fs_name(to, "fs.rename")
     os_fs_rename(from, to)
     if not os_ok()
         k := os_kind()
@@ -2015,10 +2009,9 @@ fn fs_volume(path str, at str) int
 fn fs_read_range(path str, off int, len int, at str) str
     pol_fs(path, false, "fs.read_range")
     if off < 0 or len < 0
-        flush()
-        out_str("trap[std.fs.25]: negative offset or length\n")
-        flush_to(2)
-        sys_exit(1)
+        trap_begin("trap[std.fs.25]: ")
+        out_str("negative offset or length")
+        trap_end("")
     p := os_cstr(OS_PATH_A, path)
     if p == 0
         os_fail_kind(K_NOT_FOUND)
@@ -2561,18 +2554,28 @@ fn os_fs_trash(path str)
         else
             os_succeed()
         return
-    home := os_env_home()
-    if not os_ok()
-        os_fail_kind(K_OTHER)
-        return
+    # Under a policy the trash is the one the program started with (`pol_env_own`).
+    mut home := pol_env_own("HOME")
+    if not os_ok() or home.len() == 0
+        home = pol_env_own("USERPROFILE")
+        if not os_ok() or home.len() == 0
+            os_fail_kind(K_OTHER)
+            return
     mac := target() == 2
     mut files := path_join(home, ".Trash")
     mut info := ""
+    mut top := files
     if not mac
-        xdg := os_env_get("XDG_DATA_HOME")
+        xdg := pol_env_own("XDG_DATA_HOME")
         data := if os_ok() and xdg.len() > 0 then xdg else path_join(home, ".local/share")
-        files = path_join(path_join(data, "Trash"), "files")
-        info = path_join(path_join(data, "Trash"), "info")
+        top = path_join(data, "Trash")
+        files = path_join(top, "files")
+        info = path_join(top, "info")
+    # eff.allow.3: a trash directory that is a link would move the file to wherever it points.
+    if pol_on()
+        and (pol_is_link(top) or pol_is_link(files) or (info.len() > 0 and pol_is_link(info)))
+        os_fail_kind(K_OTHER)
+        return
     os_fs_make_dir(files)
     if not os_ok()
         return
@@ -2600,7 +2603,7 @@ fn os_fs_trash(path str)
         os_fail_kind(k)
 
 fn fs_trash(path str, at str)
-    pol_fs(path, true, "fs.trash")
+    pol_fs_name(path, "fs.trash")
     os_fs_trash(path)
     if not os_ok()
         os_error(path, os_kind(), at)

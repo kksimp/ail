@@ -151,6 +151,12 @@ pub struct Checker
     pub cur_fn int
     ## Names whose use moves the binding's value out, with the rule (own.uniq.2).
     pub moved List[Moved]
+    ## The names in scope that a pattern bound to a unique part, and whether an arm's guard is being checked.
+    pub parts Map[str, Part]
+    pub in_guard bool
+    ## The loops whose elements are unique, the names of unique parts and the calls of `mut self` methods of
+    ## unique types, by position (uniqloop.ail).
+    pub lent_at Set[int]
     ## Functions with a construct this checker doesn't type yet (ADR 0377):
     ## their lines are left out of the comparison with `ail check`.
     pub gapped Set[int]
@@ -199,6 +205,10 @@ pub struct Checker
     pub regex_methods Set[int]
     ## Writes through a `ref`, by `pos_key` of the place (own.ref.4).
     pub ref_writes Set[int]
+    ## Writes to a value that is itself a `ref` (`xs[i].push(v)`), and places that name a function
+    ## value: for the parallel analysis (conc.par.2).
+    pub ref_values Set[int]
+    pub fn_mentions Set[int]
     ## For the parallel-loop pass (conc.par.2, conc.atomic.6): calls of a
     ## handle's or an atomic's methods, `with` and channel loops; calls of
     ## any standard function, type or method; integer literals typed as
@@ -249,6 +259,17 @@ pub struct Pending
 pub struct Moved
     pub pos ast.Pos
     pub rule str
+    ## The names whose value this is a part of: they move with it.
+    pub wholes List[str]
+
+## A name that a pattern binds to a unique part of the value matched (own.uniq.2).
+pub struct Part
+    ## What is matched, as a message names it.
+    pub root str
+    ## Why the part can't move; empty when it can.
+    pub why str
+    ## The variables that move with it.
+    pub wholes List[str]
 
 pub fn new_checker(p ast.Program) Checker
     Checker(
@@ -311,6 +332,9 @@ pub fn new_checker(p ast.Program) Checker
         caught: 0,
         cur_fn: 0,
         moved: [],
+        parts: {},
+        in_guard: false,
+        lent_at: Set[int](),
         gapped: Set[int](),
         gapped_structs: Set[int](),
         gapped_consts: Set[int](),
@@ -335,6 +359,8 @@ pub fn new_checker(p ast.Program) Checker
         net_methods: Map[int, str](),
         regex_methods: Set[int](),
         ref_writes: Set[int](),
+        ref_values: Set[int](),
+        fn_mentions: Set[int](),
         handle_calls: Set[int](),
         atomic_calls: Set[int](),
         std_any: Set[int](),
@@ -603,18 +629,14 @@ fn Checker.declare_generics(mut self, gs List[ast.GenericParam]) List[int]
                 twice = true
         if twice
             self.err("gen.decl.2", g.pos, "the type parameter `{n}` is declared twice")
-        elif self.types.contains(n) and is_prelude_line(g.pos.line)
-            self.prelude_param_clash(n)
-        elif self.traits.contains(n) and is_prelude_line(g.pos.line)
-            self.prelude_trait_clash(n)
-        elif self.types.contains(n) or self.is_builtin_type(n) or n == "Self"
+        elif self.type_in_scope(n, g.pos) or self.is_builtin_type(n) or n == "Self"
             self.err_help(
                 "gen.decl.2",
                 g.pos,
                 "`{n}` is already a type",
-                "choose another name for the type parameter, e.g. `T`",
+                "choose another name for the type parameter, e.g. `{if n == "T" then "U" else "T"}`",
             )
-        elif self.traits.contains(n)
+        elif self.trait_in_scope(n, g.pos)
             self.err_help(
                 "gen.decl.2",
                 g.pos,

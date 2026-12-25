@@ -1,0 +1,60 @@
+## Ambient occlusion at half size (std.gfx3d.71): the shade is worked out for
+## every second pixel each way and spread over the rest by how well their
+## distances fit; it stays close to the shade at full size and does not run
+## over an edge.
+
+use std.gfx3d
+use std.gfx3d.render
+
+fn red(c int) int
+    (c >> 24) & 255
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    floor := r.add_mesh(gfx3d.box(12.0, 0.2, 12.0))
+    block := r.add_mesh(gfx3d.box(1.5, 1.5, 1.5))
+    mut scene := gfx3d.scene(
+        gfx3d.orbit(gfx3d.v3(0.0, 0.5, 0.0), 7.0, 0.5, 0.45, 50.0, 1.0),
+        [
+            gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0xc0c0c0),
+            gfx3d.Instance(mesh: block, at: gfx3d.v3(0.0, 0.75, 0.0), color: 0xc0c0c0),
+            gfx3d.Instance(mesh: block, at: gfx3d.v3(1.6, 0.75, 0.3), color: 0xc0c0c0),
+        ],
+        0x101418,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(-0.3, -0.7, -0.6).unit(), ambient: 0.6, diffuse: 0.4)
+    plain := r.render(scene, 256, 256)?
+    scene.occlusion = gfx3d.Occlusion(radius: 0.8, contact: 0.5)
+    full := r.render(scene, 256, 256)?
+    scene.occlusion = gfx3d.Occlusion(radius: 0.8, contact: 0.5, half: true)
+    half := r.render(scene, 256, 256)?
+    mut shaded := 0
+    mut shaded_half := 0
+    mut off := 0
+    mut sum := 0
+    mut spilled := 0
+    for y in 0..256
+        for x in 0..256
+            a := red(full.pixel(x, y))
+            b := red(half.pixel(x, y))
+            p := red(plain.pixel(x, y))
+            if a != p
+                shaded += 1
+            if b != p
+                shaded_half += 1
+            # The background takes no shade.
+            if plain.pixel(x, y) == 0x101418ff and half.pixel(x, y) != 0x101418ff
+                spilled += 1
+            sum += (a - b).abs()
+            if (a - b).abs() > 8
+                off += 1
+    print("full size shades over 8000 pixels: {shaded > 8000}")
+    print("half size shades about as many: {shaded_half * 10 > shaded * 8 and shaded_half * 8 < shaded * 10}")
+    print("they differ by more than 8 of 255 in under 1000 pixels: {off < 1000}")
+    print("and by under 1 of 255 in the mean: {sum < 65536}")
+    print("nothing on the background: {spilled == 0}")
+    # The block says so, and carries the camera's curve from depth to distance.
+    if numbers := scene.occlusion_block(256, 256)
+        curve := scene.camera.depth_curve()
+        print("block: half {numbers[22]}, curve {numbers[24] == curve.0 and numbers[25] == curve.1}")
+    print(scene.occlusion_half())

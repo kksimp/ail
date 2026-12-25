@@ -30,14 +30,14 @@ rows)`. `key` is a `term.KeyCode`, with the variants, methods and
 and `F(1)` to `F(12)`. A control byte is its letter with `ctrl` (byte 3 is `Text("c")`
 with Ctrl); Shift-Tab is `Tab` with `shift`; a modifier parameter in a
 sequence (`ESC [ 1 ; 5 C`) sets `ctrl`, `alt` and `shift`; ESC before a key
-sets `alt`; a lone ESC is `Escape`. A sequence cut off at the end of the
+sets `alt`, also before a sequence (`ESC ESC [ A` is Alt-Up); a lone ESC is `Escape`. A sequence cut off at the end of the
 data, or one `parse` doesn't know, gives no event. *(ADR 1012, ADR 1068)*
 
 **std.term.3** — A mouse report in the SGR form (`ESC [ < b ; x ; y M` or
 `m`, which `open(true)` asks for) is `Mouse(col, row, button, kind)` with
 `col` and `row` counted from 0, `button` a `term.MouseButton` (`Left`,
 `Middle`, `Right`) and `kind` a `term.MouseKind` (`Down`, `Up`, or `Drag` for
-movement with a button held). Movement with no button gives no event. The
+movement with a button held). Movement with no button, and the buttons past the wheel (back, forward), give no event. The
 wheel is `Scroll(-3)` upwards and `Scroll(3)` downwards, as `std.ui.11`.
 *(ADR 1012, ADR 1068)*
 

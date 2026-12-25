@@ -13,6 +13,7 @@
 ## before it in the record.
 use std.fs
 use std.hash
+use std.path as path_mod
 
 MAGIC := b"AILKV1\n"
 
@@ -304,6 +305,20 @@ fn Store.tidy(mut self) ! fs.IoError | KvError
     if waste > SLACK and waste > self.live
         self.compact()?
 
+## The file `path` names: a symbolic link is followed, so compacting a store opened
+## through one rewrites the file it points to and leaves the link (std.kv.7).
+fn followed(path str) str
+    mut at := path
+    for _ in 0..40
+        link := fs.read_link(at) else break
+        at = if path_mod.is_abs(link) then link else path_mod.join(path_mod.dir(at), link)
+    at
+
+## Removes what is at `path`, if anything is.
+fn clear(path str)
+    fs.remove(path) else err
+        return
+
 ## Rewrites the file with one record per key, dropping the waste of replaced
 ## and removed values (std.kv.7). The new log is written beside the file and
 ## renamed over it, so a stop leaves the old or the new log whole.
@@ -312,10 +327,23 @@ pub fn Store.compact(mut self) ! fs.IoError | KvError
     for k in self.items.keys()
         parts.push(set_record(k, self.items[k]))
     data := join(parts)
-    temp := "{self.path}.compact"
+    file := followed(self.path)
+    # a store whose file was taken away gets the usual permissions again
+    keep := fs.exists(file)
+    mode := if keep then fs.mode(file)? else 0
+    temp := "{file}.compact"
+    # not written through: a file or link already at that name is taken away first
+    clear(temp)
+    # the store's permissions (and the owner's, to write) are on the new file before
+    # anything is in it
+    fs.write_bytes(temp, b"")?
+    if keep
+        fs.set_mode(temp, mode.bit_or(128))?
     fs.write_bytes(temp, data)?
     fs.sync(temp)?
-    fs.rename(temp, self.path)?
+    if keep
+        fs.set_mode(temp, mode)?
+    fs.rename(temp, file)?
     self.size = data.len()
 
 ## Asks the operating system to put the file on the disk, so every change made

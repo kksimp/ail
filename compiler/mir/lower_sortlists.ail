@@ -4,9 +4,9 @@
 
 ## Whether `xs.NAME()` on a list of `e` sorts or picks through `lt.T`: a list
 ## element the runtime's kinds don't cover (`List[List[(int, str)]]`,
-## `List[List[List[int]]]`, lists of `u8`).
+## `List[List[List[int]]]`, lists of `u8`), or an enum with no fields.
 fn Lower.deep_list_order(self, e Ty, name str) bool
-    if e.elem() == none or ord_kind(e) >= 0 or not can_order(e)
+    if (e.elem() == none and enum_name(e) == none) or ord_kind(e) >= 0 or not can_order(e)
         return false
     name == "sort" or name == "sorted" or name == "min" or name == "max"
 
@@ -16,4 +16,15 @@ fn Lower.deep_list_order(self, e Ty, name str) bool
 fn Lower.orderable_key(self, t Ty) bool
     if t == Ty.Int or t == Ty.Float or t == Ty.Str
         return true
-    orderable_record(t) or (t.elem() != none and can_order(t))
+    orderable_record(t) or ((t.elem() != none or enum_name(t) != none) and can_order(t))
+
+## A sort key as a type the runtime's sorts take, in the same order: an `f32`
+## is the `float` it equals, a `u64` its bits with the top one flipped as an
+## `int` (expr.key.3: every `Ord` type is a key).
+fn Lower.plain_key(mut self, k Val) Val
+    if k.ty == Ty.F32
+        return Val(id: k.id, ty: Ty.Float)
+    if k.ty == Ty.Sized("u64")
+        high := konst(-9223372036854775807 - 1, Ty.Int)
+        return Val(id: op("bxor", [op("copy", [k.id], Ty.Int), high], Ty.Int), ty: Ty.Int)
+    k

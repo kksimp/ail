@@ -385,13 +385,31 @@ if { [ -n "$help_route" ] || [ -n "$native_errors" ] || [ -n "$native_api" ] || 
     # AIL_SEED is the random seed of `--seed`, so it isn't the switch).
     want_stage=2; [ -z "${AIL_USE_SEED:-}" ] || want_stage=1
     have_stage="$(cat "$root/.native/ail.stage" 2>/dev/null || true)"
-    # AIL_NATIVE_FRESH=1 (the gate sets it after its first build): the caller says the sources have not changed, so skip the scan.
+    # AIL_NATIVE_FRESH=1 (the gate sets it after its first build): the caller says the sources have not changed, so skip the
+    # checksum. It never forces a rebuild.
     # A changed seed pin, or a seed newer than the CLI, always rebuilds: FRESH says nothing about the seed.
     seed_moved=
     if [ "$(cat "$root/.native/seed.tag" 2>/dev/null)" != "$(head -n 1 "$root/tools/release/SEED_TAG" 2>/dev/null)" ] ||
         { [ -e "$root/.native/seed" ] && [ "$root/.native/seed" -nt "$native" ]; }; then seed_moved=1; fi
-    if [ ! -x "$native" ] || [ -n "$seed_moved" ] || [ "$have_stage" != "$want_stage" ] || { [ "${AIL_NATIVE_FRESH:-}" != 1 ] && [ -n "$(find "$root/compiler" "$root/std" -name '*.ail' -newer "$native" 2>/dev/null | head -n 1)" ]; }; then
+    # The CLI is stale when the compiler or std sources are not the ones it was built from: `.native/ail.src` holds a
+    # checksum of every `.ail` file's contents and path, taken before the build started. File times can't say: a tree
+    # switched while the CLI was building leaves the new CLI newer than sources it never read, a deleted file leaves
+    # nothing newer, and a copy that keeps times can be older than the CLI.
+    src_stamp() { (cd "$root" && find compiler std -name '*.ail' -type f -exec cksum {} + 2>/dev/null | LC_ALL=C sort -k 3 | cksum); }
+    src_now=; src_stale=
+    if [ "${AIL_NATIVE_FRESH:-}" != 1 ]; then
+        src_now="$(src_stamp)"
+        if [ -f "$root/.native/ail.src" ]; then
+            [ "$src_now" = "$(cat "$root/.native/ail.src" 2>/dev/null)" ] || src_stale=1
+        elif [ -x "$native" ]; then
+            # A CLI from before the checksum was kept: the file times decide once, and a CLI they pass gets its checksum.
+            if [ -n "$(find "$root/compiler" "$root/std" -name '*.ail' -newer "$native" 2>/dev/null | head -n 1)" ]; then src_stale=1
+            elif [ -z "$seed_moved" ] && [ "$have_stage" = "$want_stage" ]; then echo "$src_now" > "$root/.native/ail.src"; fi
+        fi
+    fi
+    if [ ! -x "$native" ] || [ -n "$seed_moved" ] || [ "$have_stage" != "$want_stage" ] || [ -n "$src_stale" ]; then
         mkdir -p "$root/.native"
+        [ -n "$src_now" ] || src_now="$(src_stamp)"
         log="$native.log"
         stage1="$native.1.$$"
         # Stage 0, the published seed, builds stage 1 (ADR 0855).
@@ -422,6 +440,7 @@ if { [ -n "$help_route" ] || [ -n "$native_errors" ] || [ -n "$native_api" ] || 
         rm -f "$log"
         mv "$native.new" "$native"
         echo "$want_stage" > "$root/.native/ail.stage"
+        echo "$src_now" > "$root/.native/ail.src"
     fi
     if [ -n "$help_route" ]; then
         case "${1:-}" in

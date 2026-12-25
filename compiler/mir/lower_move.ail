@@ -70,6 +70,7 @@ fn Lower.bind_let(mut self, name str, mutable bool, value ast.Expr, v Val)
         declare(name, v.ty, v.id)
         key := lookup(name) else return
         borrowed.add(key)
+        self.note_from(name, src)
         facts.stable.add("{fname}|{key}")
         if fixed
             facts.fixed.add("{fname}|{key}")
@@ -143,12 +144,39 @@ fn Lower.note_let_rest(mut self, body List[ast.Stmt], at int)
                 return
             if self.path_ty(src) == none
                 return
+            # Only a change that overlaps the place counts: another field of the root is apart (lower_pathmut.ail).
+            mut steps := place_steps(src)
+            if steps.len() == 0
+                steps = [root]
             for k in at + 1..last + 1
-                if stmt_mutates(body[k], root)
+                if path_stmt_changes(body[k], steps)
                     return
+            if root == "self" and self.bare_self_change(src, body, at + 1, last + 1)
+                return
             p := expr_pos(value)
             facts.rest_ok = "{fname}|{p.line}:{p.col}"
         _ => return
+
+## Whether statements `from` to `to` of `body`, in a method, may change the place `src` inside `self` without
+## writing `self`: a field may be named bare (`items.push(5)`, `pos.x = 9`, `items = []`), and a bare call
+## may be one of `self`'s `mut self` methods, which is given `self` and may change it (own.val.1). `stmt_mutates` looks
+## for a root's name, so it sees neither. Yes for a place with no field to look for.
+fn Lower.bare_self_change(mut self, src ast.Expr, body List[ast.Stmt], from int, to int) bool
+    place := place_steps(src)
+    if place.len() < 2 or place[1] == "[]"
+        return true
+    field := place[1].slice(1, place[1].len())
+    mut names := Set[str]()
+    for k in from..to
+        if stmt_mutates(body[k], field)
+            return true
+        ast.stmt_names(body[k], mut names)
+    for n in names.sorted()
+        # A method known not to take `mut self` changes nothing.
+        key := "{self_ty}.{n}"
+        if self.names_method(n) and not (sigs.contains(key) and not traits.mut_self.contains(key))
+            return true
+    false
 
 ## The loop variable `var` of `for var in iter` over elements of type
 ## `elem`, not `mut`. When the loop reads its own copy, or a list nothing
@@ -160,6 +188,7 @@ fn Lower.note_for_var(mut self, var str, iter ast.Expr, elem Ty, copied bool, bo
         return
     if not copied
         self.lend(iter)
+        self.note_from(var, iter)
     if not copied and not self.fixed_place(iter)
         root := path_root(iter) else return
         rkey := lookup(root) else return
@@ -472,8 +501,8 @@ fn hands_out(name str) bool
         or name == "min"
         or name == "max"
 
-## Whether `e` is an element of the result of a function call in the same expression (`f(x)[0]`, `f(x)[i][j]`;
-## #2487). A call's result is a value of its own (`copy_if_borrowed`), and nothing else can hold it, so its
+## Whether `e` is an element or a field of the result of a function call in the same expression (`f(x)[0]`,
+## `f(x)[i][j]`, `f(x).items`; #2487). A call's result is a value of its own (`copy_if_borrowed`), and nothing else can hold it, so its
 ## element moves out instead of being copied. Only a list, map or set element `t`, a block of its own: a struct
 ## element can be a place inside the list's data.
 fn Lower.of_fresh_call(self, e ast.Expr, t Ty) bool
@@ -493,6 +522,45 @@ fn Lower.of_fresh_call(self, e ast.Expr, t Ty) bool
                         _ => false
                 Index => self.of_fresh_call(r, Ty.List(t))
                 _ => false
+        # `f(x).items`, `a.mul(b).m`: a field of the struct a function or a method of the program returned. The
+        # struct is the call's own and is dropped with the expression, so its list moves out. Not through a `ref`
+        # (own.ref.3: the cell's struct is shared) and not from a built-in method, which may hand out a stored
+        # element (`hands_out`).
+        Member(r, _, _) =>
+            mine := match r
+                Call(callee, _, _) =>
+                    match callee
+                        Name(n, _) => self.lookup(n) == none
+                        _ => false
+                Method(recv, n, at, _) => self.user_method(recv, n, at)
+                _ => false
+            if not mine
+                return false
+            owner := self.recv_ty(r) else return false
+            match owner
+                Struct(_) => true
+                _ => false
+        _ => false
+
+## Whether `e` is a field or an element, at any depth, of what a function or a method of the program just
+## returned: nothing else holds it, or can change it.
+fn Lower.in_fresh_call(self, e ast.Expr) bool
+    r := match e
+        Member(r, _, _) => r
+        Index(r, ix, _) =>
+            if is_range(ix)
+                return false
+            r
+        _ => return false
+    if shared_ty(self.recv_ty(r) else return false)
+        return false
+    match r
+        Call(callee, _, _) =>
+            match callee
+                Name(n, _) => self.lookup(n) == none
+                _ => false
+        Method(recv, n, at, _) => self.user_method(recv, n, at)
+        Member | Index => self.in_fresh_call(r)
         _ => false
 
 ## Whether the value of `e` can be an object that something else still holds: a place, or the
@@ -552,7 +620,7 @@ fn Lower.ref_free_on(self, t Ty, depth int, on List[str]) bool
     if depth > 12
         return false
     match t
-        Int | Float | Bool | Str | Bytes | Byte | Char | F32 | Unit => true
+        Int | Float | Bool | Str | Bytes | Byte | Char | F32 | Unit | Sized(_) | Vec2 | Vec4 | Tensor(_) => true
         List(e) => self.ref_free_on(e, depth + 1, on)
         Set(e) => self.ref_free_on(e, depth + 1, on)
         Opt(e) => self.ref_free_on(e, depth + 1, on)
@@ -617,4 +685,5 @@ fn Lower.note_bound_borrowed(mut self, name str, cond ast.Cond, failable bool)
             ty := var_ty.get(key) else return
             if not is_plain_call(x) and not is_uniq(ty)
                 borrowed.add(key)
+                self.note_bound_from(name, x)
         _ => return

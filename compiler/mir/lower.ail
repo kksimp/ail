@@ -121,6 +121,8 @@ struct Lower
     tail_key str
     ## The generated `copy.T` functions asked for, by name.
     copy_tys Map[str, Ty]
+    ## The writes through `ref`s, for the arguments read in place (lower_refalias.ail).
+    watch RefWatch
     ## Unique types and their releases (lower_unique.ail).
     uniq UniqState
     unw Unwind
@@ -375,6 +377,7 @@ fn lower_unoptimized(
         tail_local: "",
         tail_key: "",
         copy_tys: {},
+        watch: new_ref_watch(),
         uniq: new_uniq(),
         unw: new_unwind(),
         asks: ask_keys(srcs),
@@ -457,6 +460,7 @@ fn lower_unoptimized(
         l.declare_enums(srcs[k].prog)
         l.quiet_lazy(k, before)
     l.inline_fields()
+    l.find_clashes(srcs)
     for k in 0..srcs.len()
         l.enter_file(k)
         before := l.problems.len()
@@ -493,6 +497,7 @@ fn lower_unoptimized(
     l.call_inits()
     l.build_task_fns()
     l.gen_task_dispatch()
+    l.settle_arg_copies()
     l.stamp_problems()
     build_phase("functions lowered")
     if l.flat.grew
@@ -525,7 +530,7 @@ fn lower_unoptimized(
         files: [src.path for src in srcs],
         file_lines: [src.text.lines() for src in srcs],
         notes: l.tk.notes,
-        late: no_late(),
+        late: l.leaf_late(),
     )
     FlatRound(boxed: l.flat.boxed, why: l.flat.why)
 
@@ -558,6 +563,7 @@ RT_ROOTS := [
     "rt.gc_poll",
     "rt.alloc_fast_roots",
     "rt.free_roots",
+    "rt.list_copy_deep_data",
 ]
 
 ## Lower the runtime functions the program reaches, and those they reach
@@ -712,7 +718,8 @@ fn is_test(f ast.FnDecl) bool
 ## A function's name in MIR: `T.m` for a method of `T`.
 fn Lower.fn_key(self, f ast.FnDecl, pre str) str
     if o := f.owner
-        return "{owner_of(o.name, pre)}.{f.name}"
+        key := "{owner_of(o.name, pre)}.{f.name}"
+        return "{key}{self.clash_mark(f, key)}"
     "{pre}{f.name}"
 
 ## The MIR type of a written type, if it is in the subset.
@@ -870,6 +877,7 @@ fn Lower.call(mut self, name str, args List[int], ty Ty) int
 ## nearly exhausted (err.trap.1, ADR 0535). `shown` names the callee.
 fn Lower.user_call(mut self, name str, args List[int], ty Ty, pos ast.Pos, shown str) int
     mut i := inst(-1, "call", args)
+    self.facts.called = name
     i.name = ct_call(name, pos)
     i.site = self.site("err.trap.1", "call", shown, pos)
     # The call position for a trap's stack (trace.frame.1). A constant's
@@ -1024,6 +1032,7 @@ fn Lower.fn_owner(self, f ast.FnDecl) str
 ## method has its own key and owner).
 fn Lower.lower_fn_as(mut self, f ast.FnDecl, name str, key str, owner str)
     sig := self.sigs.get(key) else return
+    self.enter_method(f, name)
     if lower_gen_fn(f, name, key, owner)
         return
     params := self.top_begin(name, sig.ret, sig.params)
@@ -1163,6 +1172,8 @@ fn Lower.convert(mut self, v Val, want Ty, pos ast.Pos) int
         # A type outside the subset, already reported.
         self.fn_failed = true
     elif not self.fits_want(v.ty, want)
+        if id := self.tuple_as(v, want, pos)
+            return id
         # The runtime calls a function address it kept as an `int` (unwind.ail).
         self.problem(pos, "expected `{want.name()}`, found `{v.ty.name()}`")
     v.id
@@ -1202,13 +1213,13 @@ fn Lower.lower_block(mut self, body List[ast.Stmt], want bool) Val?
                 if tail_error(e)
                     continue
                 if want
+                    self.facts.called = ""
                     result = self.lower_tail(e, tail) else Val(id: -2, ty: Ty.Unit)
-                    if not top_unit_fails
-                        and self.scopes.len() > 2
-                        and self.fails
-                        and result.id >= 0
-                        and self.fallible_call(e)
+                    passes := self.fails and self.tail_fails(e)
+                    if passes and not top_unit_fails and self.scopes.len() > 2 and result.id >= 0
                         result = self.arm_pass_error(result)
+                    result = self.before_defers(e, result)
+                    self.facts.passes_error = passes
                     self.note_tail_local(e)
                     uniq_take(e)
                     continue
@@ -1342,7 +1353,9 @@ fn Lower.lower_stmt(mut self, s ast.Stmt)
             auto := not is_par
             # A loop the compiler chose may sit inside a loop run in order; there it
             # tests its work inline before it asks the pool (conc.par.14, lower_task.ail).
-            if is_par or self.auto_par.contains("{self.file_paths[self.file]}:{pos.line}:{pos.col}")
+            # `auto_par` names the program's positions; a runtime function's never match them.
+            if is_par
+                or not self.is_rt and self.auto_par.contains("{self.file_paths[self.file]}:{pos.line}:{pos.col}")
                 if mutable
                     self.problem(pos, "`for mut` isn't in the native subset yet")
                     return
@@ -1358,11 +1371,21 @@ fn Lower.lower_stmt(mut self, s ast.Stmt)
                 if self.ret.is_unit()
                     # `return f()` of a call that fails, in a function with no result:
                     # the failure travels in the error slot.
+                    self.facts.called = ""
                     self.lower_expr(e, Ty.Unit)
+                    if self.fails and self.tail_fails(e)
+                        defer_all_failing()
+                        self.finish(return_of(-1))
+                        return
                     check_ensures(-1, pos)
                     self.finish(return_of(-1))
                     return
+                self.facts.called = ""
                 v := self.lower_value(e, self.ret) else return
+                if self.fails and self.tail_fails(e)
+                    defer_all_failing()
+                    self.finish(return_of(self.convert(v, self.ret, pos)))
+                    return
                 rv := self.copy_if_borrowed(e, Val(id: self.convert(v, self.ret, pos), ty: v.ty))
                 check_ensures(rv, pos)
                 self.finish(return_of(rv))
@@ -1387,7 +1410,9 @@ fn Lower.lower_stmt(mut self, s ast.Stmt)
 fn Lower.copy_if_place(mut self, e ast.Expr, v Val) int
     if is_uniq(v.ty)
         return uniq_move(e, v)
-    if self.stolen(e) and not self.in_place_header(v.id)
+    if is_hoisted(e)
+        return v.id
+    if self.stolen(e) and (self.taken_back(e) or not self.in_place_header(v.id))
         return v.id
     if self.of_fresh_call(e, v.ty)
         return v.id
@@ -1488,8 +1513,9 @@ fn Lower.lower_assign_body(mut self, target ast.Expr, op ast.BinOp?, value ast.E
                 v = self.own_as(value, r, ty2, pos)
                 self.note_opt_local(key, value, r, v)
             note_assigned(key, value)
-            uniq_replace(key)
+            uniq_replace(key, ty)
             self.write_var(key, self.cur, assign_param(key, ty, v, pos))
+            unwind_renew(key)
         Index(recv, index, ipos) =>
             if g := grid_place(recv, index, ipos)
                 self.lower_assign_body(g, op, value, pos)
@@ -1639,11 +1665,14 @@ fn Lower.lower_for(
                 return
             if mutable and not for_mut_ok(e, fpos)
                 return
+            if mutable
+                self.note_ref_for_mut(iter)
             elem = e
             list = l.id
             copied = l.id != l0.id
-            shared := (mutates(body, iter) or self.header_shared(l.id, body))
+            shared := (changes_places(body, iter) or self.header_shared(l.id, body))
                 and not self.reads_apart(iter, body)
+                and not self.in_fresh_call(iter)
             if shared and l.id == l0.id and not mutable and not self.fixed_place(iter)
                 list = self.loop_list(iter, l, e, body)
                 copied = true
@@ -1707,7 +1736,9 @@ fn mutates(body List[ast.Stmt], iter ast.Expr) bool
     match iter
         Name(n, _) => block_mutates(body, n)
         Index(_, _, _) | Member(_, _, _) =>
-            root := path_root(iter) else return false
+            # A field of what a call or `x else y` gives may be inside a cell another name reaches.
+            root := path_root(iter) else
+                return block_mutates(body, "#call") or block_mutates(body, "#store")
             block_mutates(body, root) or block_mutates(body, "#call")
         _ => false
 
@@ -1981,20 +2012,13 @@ fn Lower.lower_if(
             Test(x) => self.lower_value(x, Ty.Bool)?
             Bind(bname, bpos, x) =>
                 # `if v := f(i)` on a call that can fail binds its value on success.
-                if fallible_call(x)
-                    m := lower_maybe(x)?
-                    bound = bname
-                    bval = m.val
+                m := lower_maybe(x)?
+                bound = bname
+                bval = m.val
+                if not m.opt
                     failable = true
                     taken_ty = m.err
-                    Val(id: m.present, ty: Ty.Bool)
-                else
-                    o := self.lower_value(x, none)?
-                    if o.ty.opt_inner() == none
-                        return self.unsupported(bpos, "`if {bname} := e` on a `{o.ty.name()}`")
-                    bound = bname
-                    bval = o
-                    Val(id: self.op("ne", [o.id, self.konst(0, Ty.Int)], Ty.Bool), ty: Ty.Bool)
+                Val(id: m.present, ty: Ty.Bool)
         yes := self.new_block()
         no := self.new_block()
         self.branch(c.id, yes, [], no, [])
@@ -2010,9 +2034,14 @@ fn Lower.lower_if(
         self.cur = yes
         self.scopes.push(Map[str, str]())
         if bound != ""
-            u := if failable then bval else unwrap(self.opt_bound(br.cond, bval, br.body))
+            u := if failable then bval else self.bound_apart(br.cond, unwrap(self.opt_bound(
+                br.cond,
+                bval,
+                br.body,
+            )))
             self.declare(bound, u.ty, u.id)
             self.note_bound_borrowed(bound, br.cond, failable)
+            uniq_bound(br.cond)
         self.tail_want = if value and not rty.is_unknown() then rty else none
         v := self.lower_block(br.body, value)
         rty = self.arm_end(join, value, v, pos, rty, br.body)
@@ -2144,6 +2173,7 @@ fn Lower.lower_call(mut self, callee ast.Expr, args List[ast.Arg], pos ast.Pos) 
             if self.self_ty != "" and not self.sigs.contains("{self.self_ty}.{name}")
                 instance_method("{self.self_ty}.{name}")
             if self.self_ty != "" and self.owner_has("{self.self_ty}.{name}")
+                set_self_receiver("{self.self_ty}.{name}")
                 return struct_call(
                     "{self.self_ty}.{name}",
                     Val(id: self_value(), ty: owner_ty(self.self_ty)),
@@ -2177,9 +2207,9 @@ fn Lower.lower_call(mut self, callee ast.Expr, args List[ast.Arg], pos ast.Pos) 
                 if t := cell_ty(sig.params[i])
                     vs.push(cell_arg(a, t, mut cells)?)
                     continue
+                note_lent_lit(self.fn_decl.get(key), args, i)
                 v := self.lower_value(a.value, sig.params[i])?
                 retype_arg(a.value, v, sig.params[i])
-                uniq_arg(a)
                 vs.push(shield_arg(args, i, Val(
                     id: self.convert(v, sig.params[i], expr_pos(a.value)),
                     ty: v.ty,
@@ -2256,6 +2286,8 @@ fn Lower.lower_print_body(mut self, args List[ast.Arg], pos ast.Pos) Val?
         return self.unsupported(pos, "this `print`")
     match args[0].value
         Interp(parts, ipos) =>
+            if not still_parts(parts)
+                return print_shown(args[0].value, pos)
             for p in parts
                 match p
                     Lit(text) => self.call("rt.out_str", [self.str_value(text)], Ty.Unit)
@@ -2296,7 +2328,7 @@ fn out_fn(t Ty) str
         _ => ""
 
 fn Lower.out(mut self, v Val, pos ast.Pos) Val?
-    if v.ty == Ty.List(Ty.Sized("u64"))
+    if u64_list(v.ty)
         return out_text(v, pos)
     if v.ty.opt_inner() != none
         return out_opt(v, pos)
@@ -2342,7 +2374,10 @@ fn Lower.lower_method(
     args List[ast.Arg],
     want Ty?,
 ) Val?
+    self.note_ref_method(recv, name, args)
     if rest := trait_call_args(recv, args)
+        return self.lower_method(args[0].value, name, npos, rest, want)
+    if rest := own_call_args(recv, name, args)
         return self.lower_method(args[0].value, name, npos, rest, want)
     if ta := module_type_args(recv)
         return self.lower_method(ta, name, npos, args, want)
@@ -2387,7 +2422,7 @@ fn Lower.lower_method(
         return struct_call("{en}.{name}", none, args, expr_pos(recv))
     if a := assoc_owner(recv)
         assoc_instance(recv, name)
-        return struct_call("{a}.{name}", none, args, expr_pos(recv))
+        return struct_call(meant_key(a, name, npos), none, args, expr_pos(recv))
     if n := self.type_name(recv)
         if l := self.lane_static(n, name, args, npos)
             return l
@@ -2418,8 +2453,8 @@ fn Lower.lower_method(
     if name == "matmul_q" and args.len() == 3
         if d := self.matmul_q_slice_call(recv, args, npos)
             return d
-    if hs := self.hoist_touching_args(recv, args)
-        return self.lower_method(recv, name, npos, hs, want)
+    if h := self.hoist_touching_args(recv, name, args)
+        return self.lower_method(h.0, name, npos, h.1, want)
     if is_hdot_name(name) and args.len() == 1
         if d := self.hdot_call(recv, name, args[0], npos)
             return d
@@ -2458,6 +2493,16 @@ fn Lower.lower_method(
     if v := self.mutex_read_call(recv, name, npos, args, want)
         return v
     mut r := deref_use(self.lower_value(recv, none)?, expr_pos(recv))
+    if k := clash_key(r.ty, name, npos)
+        set_receiver(recv, k)
+        return struct_call(k, r, args, npos)
+    if args.len() > 0
+        and (is_vocab_call(r.ty, name) or is_sorting(name, args) and r.ty.elem() != none)
+        # The function it is given may change the list through a cell.
+        kept := Val(id: self.arg_apart(recv, r), ty: r.ty)
+        if name == "sort" and kept.id != r.id
+            return self.sort_apart(r, kept, args, npos)
+        r = kept
     if e := atomic_elem(r.ty)
         return lower_atomic_method(r.id, e, name, npos, args)
     if chan_elem(r.ty) != none
@@ -2533,7 +2578,7 @@ fn Lower.module_name(self, e ast.Expr) str?
 ## Whether `e` names module `m` (not a local or a field of that name).
 fn Lower.is_module(self, e ast.Expr, m str) bool
     match e
-        Name(n, _) => (n == m or std_alias(n) == m) and self.lookup(n) == none and self_slot(n) < 0
+        Name(n, _) => (n == m or std_alias(n) == m) and not self.is_value(n)
         _ => false
 
 ## An empty list typed by its first `push` (type.coll.6): the variable takes

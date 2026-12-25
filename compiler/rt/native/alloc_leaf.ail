@@ -1,0 +1,92 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## Objects that hold no pointer, in the leaf classes (mem.gc.7): a struct or
+## tuple whose every field is a number, a `bool` or a `char`
+## (mir/lower_leafobj.ail picks them). The collector records that such an
+## object is reachable in the side map of its page and never reads it, so a
+## kept `Vec3` costs a collection one byte, not a header and three words.
+## The block has an ordinary header and is cleared, as `obj_new` leaves it.
+
+## `obj_new(size, kind)` for an object the collector need not read. Up to 232
+## bytes it comes from the leaf classes; larger ones, Windows, the leak report
+## and the heap checks take `obj_new`'s blocks.
+fn obj_new_leaf(size int, kind int) int
+    if size > 232 or target() == 3
+        return obj_new(size, kind)
+    if load64(global(LIM_TICK)) == 0
+        idx := (size + 23).shr(4)
+        csz := idx.shl(4)
+        m := load64(global(HEAP))
+        a := load64(m + 8 * H_ALLOCD) + csz
+        if a <= load64(m + 8 * H_FASTLIM)
+            s := m + (idx + LEAF).shl(3)
+            b := load64(s + 8 * H_HEADS)
+            if b != 0
+                store64(s + 8 * H_HEADS, load64(b + 8))
+                store64(m + 8 * H_ALLOCD, a)
+                zero_words(b + 8, csz - 8)
+                store64(b, kind + size.shl(16))
+                return b + 8
+            c := load64(s + 8 * H_BUMP)
+            if c != 0 and c + csz <= load64(s + 8 * H_BEND)
+                store64(s + 8 * H_BUMP, c + csz)
+                store64(m + 8 * H_ALLOCD, a)
+                if load64(s + 8 * H_DIRTY) != 0
+                    zero_words(c + 8, csz - 8)
+                store64(c, kind + size.shl(16))
+                return c + 8
+        elif load64(global(MULTI)) != 0
+            d := sp() - load64(global(STACKS))
+            mut k := 0
+            if d >= 0 and d < MAXW * STACK_SZ
+                k = d.shr(23) + 1
+            t := load64(m + 8 * H_TBLK) + k * TB_SIZE + (idx + LEAF).shl(3)
+            b := load64(t + 8 * H_HEADS)
+            if b != 0
+                store64(t + 8 * H_HEADS, load64(b + 8))
+                zero_words(b + 8, csz - 8)
+                store64(b, kind + size.shl(16))
+                return b + 8
+            c := load64(t + 8 * H_BUMP)
+            if c != 0 and c + csz <= load64(t + 8 * H_BEND)
+                store64(t + 8 * H_BUMP, c + csz)
+                if load64(t + 8 * H_DIRTY) != 0
+                    zero_words(c + 8, csz - 8)
+                store64(c, kind + size.shl(16))
+                return c + 8
+        if load64(global(LIM_TICK)) == 0
+            return alloc_leaf_slow(size, kind)
+    obj_new(size, kind)
+
+## `alloc_slow_leaf` for an object of kind `kind`, cleared.
+fn alloc_leaf_slow(n int, kind int) int
+    budget_check()
+    if hs(26) != 0 or hs(LK_STATE) != 0
+        return alloc_slow(n, kind, 1)
+    if load64(global(MULTI)) == 0
+        p := alloc_locked_in(n, kind, 1, LEAF)
+        if hs(H_MARKING) != 0
+            gc_inc_black(p, 1)
+        return p
+    if hs(H_MARKING) != 0
+        b := gc_inc_alloc(n, kind, 1, LEAF)
+        if b != 0
+            gc_inc_pay()
+            return b
+    lock(global(ALLOC_LOCK))
+    atomic_store(global(ALLOC_OWNER), thread_id())
+    p := if hs(H_MARKING) != 0 then alloc_locked_in(
+        n,
+        kind,
+        1,
+        LEAF,
+    ) else tb_alloc_in(n, kind, 1, LEAF)
+    if hs(H_MARKING) != 0
+        gc_inc_black(p, 1)
+    atomic_store(global(ALLOC_OWNER), 0)
+    unlock(global(ALLOC_LOCK))
+    # A low-pause mark is paid for outside the lock (gc_inc.ail).
+    if hs(H_MARKING) != 0
+        gc_inc_pay()
+    p

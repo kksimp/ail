@@ -37,8 +37,10 @@ The native algorithms follow Sun's fdlibm (permissive licence, credited in
   with three-part π/2; larger ones use Payne–Hanek reduction with 2/π to 1200
   bits, generated with mpmath and stored as 40 limbs of 30 bits.
 - `atan`, `atan2`: fdlibm's `s_atan` and `e_atan2`.
-- `pow`: `exp(y·ln x)`, with `ln x` in double-double (about 2^-60) so that the
-  product keeps its accuracy. The special cases follow C99 Annex F.
+- `pow`: fdlibm's `e_pow`. It was `exp(y·ln x)` with `ln x` in double-double
+  until 2026-12-24; the low part was too large for the exponential's tail, so
+  some large powers were wrong from the fifth digit. The special cases follow
+  C99 Annex F.
 - `hypot`: an exact sum of squares (Dekker products) and a corrected square root.
 - `cbrt`: `exp(ln(x)/3)` and two Newton steps.
 - `log10`: the double-double `ln` divided by ln 10, split in two parts.

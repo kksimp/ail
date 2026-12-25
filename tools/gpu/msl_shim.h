@@ -21,6 +21,7 @@ template <class T> struct V2 {
     T x, y;
     V2() {}
     V2(T a, T b) : x(a), y(b) {}
+    template <class U> explicit V2(V2<U> o) : x(T(o.x)), y(T(o.y)) {}
 };
 template <class T> struct V4 {
     T x, y, z, w;
@@ -34,10 +35,16 @@ typedef V4<float> float4;
 typedef V4<half> half4;
 typedef V4<uint> uint4;
 typedef V4<ushort> ushort4;
+typedef V2<half> half2;
+typedef V2<uint> uint2;
+typedef V2<ushort> ushort2;
+typedef float2 packed_float2;
+typedef ushort2 packed_ushort2;
 typedef float4 packed_float4;
 typedef ushort4 packed_ushort4;
 [[maybe_unused]] static float4 operator-(float4 a, float4 b) { return float4(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w); }
 [[maybe_unused]] static uint4 operator&(uint4 a, uint4 b) { return uint4(a.x & b.x, a.y & b.y, a.z & b.z, a.w & b.w); }
+[[maybe_unused]] static uint2 operator<<(uint2 a, uint b) { return uint2(a.x << b, a.y << b); }
 static uint4 operator<<(uint4 a, uint b) { return uint4(a.x << b, a.y << b, a.z << b, a.w << b); }
 struct ulong2 {
     unsigned long x, y;

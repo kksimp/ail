@@ -1,0 +1,135 @@
+# std.net.http2.3: a request whose field names or values could split an
+# HTTP/1.1 line, whose `:path` is not a path, or whose `host` disagrees with
+# `:authority` is refused with RST_STREAM PROTOCOL_ERROR; an ordinary one is
+# answered. Over `serve_conn` and `serve_streams_with` (parallel).
+use std.net.http2
+
+fn hello(req net.Request) net.Response
+    net.Response(status: 200, headers: {}, body: "ok")
+
+fn on_stream(s http2.Stream)
+    s.respond(200, Map[str, str]()) else err
+        return
+
+fn frame(ty int, flags int, sid int, payload bytes) bytes
+    n := payload.len()
+    mut h := List[u8]()
+    h.push_u8((n >> 16).bit_and(255))
+    h.push_u8((n >> 8).bit_and(255))
+    h.push_u8(n.bit_and(255))
+    h.push_u8(ty)
+    h.push_u8(flags)
+    h.push_u32_be(sid)
+    bytes.from_list(h) + payload
+
+fn request(method str, path str, authority str, extra List[http2.Field]) bytes
+    mut fields := [
+        http2.Field(name: ":method", value: method),
+        http2.Field(name: ":scheme", value: "http"),
+        http2.Field(name: ":path", value: path),
+        http2.Field(name: ":authority", value: authority),
+    ]
+    for f in extra
+        fields.push(f)
+    http2.encode(fields)
+
+fn one(name str, value str) bytes
+    request("GET", "/", "a.test", [http2.Field(name: name, value: value)])
+
+## What the server does with stream 1: "answered", or the RST_STREAM code.
+fn verdict(port int, block bytes) str ! net.NetError
+    conn := net.connect("127.0.0.1", port)?
+    conn.set_timeout(5000)
+    conn.write_bytes(
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(4, 0, 0, b"") + frame(1, 5, 1, block),
+    )?
+    mut buf := b""
+    while true
+        while buf.len() >= 9
+            n := buf[0].to_int() * 65536 + buf[1].to_int() * 256 + buf[2].to_int()
+            if buf.len() < 9 + n
+                break
+            ty := buf[3].to_int()
+            sid := buf.u32_be(5)
+            if sid == 1 and ty == 1
+                conn.close()
+                return "answered"
+            if sid == 1 and ty == 3
+                code := buf.u32_be(9)
+                conn.close()
+                return "reset {code}"
+            buf = buf[9 + n..buf.len()]
+        chunk := conn.read_bytes(65536)?
+        if chunk.len() == 0
+            return "closed"
+        buf = buf + chunk
+    "closed"
+
+fn serve_par(conn net.Conn)
+    http2.serve_streams_with(conn, http2.ServeOpts(parallel: true), on_stream) else err
+        return
+
+fn run_par(l net.Listener)
+    g := TaskGroup()
+    while true
+        conn := l.accept() else err
+            break
+        g.add(spawn serve_par(conn))
+    g.wait_all() else err
+        print("trapped")
+
+fn main() !
+    names := [
+        "plain",
+        "te trailers",
+        "host same",
+        "options star",
+        "value CR LF",
+        "value NUL",
+        "value leading space",
+        "name CR LF",
+        "name space",
+        "name colon",
+        "path CR LF",
+        "path space",
+        "path empty",
+        "path relative",
+        "method space",
+        "authority CR LF",
+        "authority path",
+        "host differs",
+    ]
+    blocks := [
+        request("GET", "/a?b=1", "a.test", List[http2.Field]()),
+        one("te", "trailers"),
+        one("host", "A.TEST"),
+        request("OPTIONS", "*", "a.test", List[http2.Field]()),
+        one("x-a", "1\r\nx-b: 2"),
+        one("x-a", "1\u{0}2"),
+        one("x-a", " 1"),
+        one("x-a: 1\r\nx-b", "2"),
+        one("content length", "2"),
+        one("x:a", "2"),
+        request("GET", "/ HTTP/1.1\r\nHost: b\r\n\r\nGET /admin", "a.test", List[http2.Field]()),
+        request("GET", "/a b", "a.test", List[http2.Field]()),
+        request("GET", "", "a.test", List[http2.Field]()),
+        request("GET", "admin", "a.test", List[http2.Field]()),
+        request("GET /x", "/", "a.test", List[http2.Field]()),
+        request("GET", "/", "a.test\r\nx: 1", List[http2.Field]()),
+        request("GET", "/", "a.test/x", List[http2.Field]()),
+        one("host", "b.test"),
+    ]
+    l := net.listen("127.0.0.1:0")?
+    port := l.addr().split(":")[1].to_int() else 0
+    server := spawn http2.run(l, hello)
+    p := net.listen("127.0.0.1:0")?
+    par_port := p.addr().split(":")[1].to_int() else 0
+    par_server := spawn run_par(p)
+    for i in 0..names.len()
+        a := verdict(port, blocks[i])?
+        b := verdict(par_port, blocks[i])?
+        print("{names[i]}: {a}, {b}")
+    l.close()
+    p.close()
+    server.wait()?
+    par_server.wait()?

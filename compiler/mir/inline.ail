@@ -104,6 +104,7 @@ pub fn inline_module(mut out Module)
         reuse_lists(mut out)
     vec4_late(mut out)
     scalar_lists(mut out)
+    list_heads(mut out)
     build_phase("allocations")
     # The passes that are left change one function at a time (late.ail).
     out.late = plan_late(out)
@@ -145,7 +146,11 @@ fn inline_calls(mut out Module) Map[str, int]
             # The join blocks of inlined calls first: a value that crosses a
             # jump's argument counts as escaping.
             merge_blocks_in(mut f)
+            field_bases(mut f)
             scalar = sroa_in(mut f)
+            # The objects a replaced tuple held are no longer stored anywhere: a second look takes them.
+            if scalar
+                sroa_in(mut f)
         if budget < INLINE_BUDGET or unrolled or scalar
             simplify_in(mut f)
             fold_in(mut f)
@@ -272,6 +277,7 @@ fn late_inline(mut out Module)
             changed = true
         if changed
             merge_blocks_in(mut f)
+            field_bases(mut f)
             changed = sroa_in(mut f)
             simplify_in(mut f)
             fold_in(mut f)

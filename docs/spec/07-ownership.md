@@ -292,7 +292,15 @@ a unique type. A unique type cannot be copied. Its values can only be moved.
 
 **own.uniq.2** — Assigning, returning, or passing a unique value to a
 parameter that takes ownership moves it. Any later use of the moved-from
-binding is a compile-time error. *(ADR 0066)*
+binding is a compile-time error. *(ADR 0066)* A name that a `match` pattern
+binds to a unique part of the value borrows it. Moving that name moves the
+whole value with it, and the other parts are released when the arm ends. This
+needs a value that the function owns, a new one or a whole variable, whose
+types taken apart by the pattern have no `drop`; otherwise it is an error
+(`own.uniq.1`). Such a name can't be read after the arm has replaced, taken
+out or moved the value matched, or given it to a `mut` parameter. A guard can't move such a name (`own.move.3`). An argument of
+`spawn` is moved: its parameter MUST be `move` (`own.uniq.1`,
+`conc.share.1`).
 
 **own.uniq.3** — A unique type MAY define a cleanup operation. It MUST run
 exactly once, when the scope that owns the value exits by any path
@@ -363,6 +371,9 @@ Indexing (`xs[i]`, `m[k]`) and iteration (`for x in xs`) borrow an element in
 place: it can be read, passed to a parameter without `move`, and changed
 through `mut` (`xs[i].f = v`, `for mut x in xs`), but binding, returning or
 moving it is a compile-time error (`own.uniq.1`, `own.move.3`). *(ADR 0318)*
+When the body of a loop over `xs` takes out or replaces elements of `xs`, the
+loop variable can't be read after that, and the loop must be left; taking out
+or replacing a map's entry at the loop's own key leaves the loop free to go on.
 
 **own.uniq.10** — A built-in method that would copy an element of a list or
 map of a unique type is a compile-time error: `first`, `last`, `min`, `max`,

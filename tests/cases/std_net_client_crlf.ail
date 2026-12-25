@@ -1,0 +1,46 @@
+## std.net.29, std.net.33, std.sse.8: a line break in a URL or a content type would add lines to
+## the request, so the call fails before anything is sent; a space in a path goes as `%20`.
+use std.net
+use std.net.sse
+use std.net.websocket
+
+fn get(url str) str
+    _ := net.get(url) else err
+        return "{err.kind}"
+    "sent"
+
+fn post(url str, ctype str) str
+    _ := net.post(url, "b", ctype) else err
+        return "{err.kind}"
+    "sent"
+
+fn ws(url str) str
+    c := websocket.connect(url) else err
+        return "{err.kind}"
+    c.peer()
+
+fn events(url str) str
+    c := sse.connect(url) else err
+        return "{err.kind}"
+    c.last_event_id()
+
+fn show(l net.Listener) !
+    c := l.accept()?
+    line := c.read_line()?
+    print(line else "")
+    while (c.read_line()? else "") != ""
+        continue
+    c.write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+    c.close()
+
+fn main() !
+    l := net.listen("127.0.0.1:0")?
+    base := l.addr()
+    print(get("http://{base}/a HTTP/1.1\r\nX-Injected: 1\r\n\r\nGET /admin"))
+    print(get("http://{base}\n/a"))
+    print(post("http://{base}/p", "text/plain\r\nX-Injected: 1"))
+    print(ws("ws://{base}/a\r\nX-Injected: 1"))
+    print(events("http://{base}/a\r\nX-Injected: 1"))
+    w := spawn show(l)
+    print(get("http://{base}/a b?q=c d"))
+    w.wait()?

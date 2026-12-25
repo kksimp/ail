@@ -93,6 +93,8 @@ export AIL_NATIVE_FRESH=1
 export AIL_FIX=0
 # check.tests.6 (ADR 1190): a suite's `ail check` checks only.
 export AIL_CHECK_TESTS=0
+# The ARM64 programs that need a dynamic loader run under qemu-user, which looks for it here (package libc6-arm64-cross).
+if [ -z "${QEMU_LD_PREFIX:-}" ] && [ -d /usr/aarch64-linux-gnu ]; then export QEMU_LD_PREFIX=/usr/aarch64-linux-gnu; fi
 # GATE_JOBS=N fixes the width. Otherwise it is dynamic (tools/gate/gate-width.sh): from free memory, the swap trend and the
 # load, between 1 and a ceiling of one per core, at most GATE_JOBS_MAX (8 on macOS, else 6). The MLX training job is never touched.
 # shellcheck source=tools/gate/gate-width.sh

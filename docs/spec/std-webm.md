@@ -19,7 +19,8 @@ that reads WebM and Matroska (RFC 8794 EBML). Malformed input fails with
 nanoseconds: the cluster's timecode plus the block's, times the timecode
 scale), `key` and `data` (the coded bytes). A SimpleBlock's key flag is its
 own; a BlockGroup's frame is key when it has no ReferenceBlock. Xiph, EBML
-and fixed lacing are split into one frame each; frame `i` of a lace is at the
+and fixed lacing are split into one frame each. A track's ContentCompression is undone (zlib, or bytes left out
+of the front of each frame; another algorithm fails), unless the track is also encrypted; frame `i` of a lace is at the
 block's time plus `i` times the track's `default_ns`.
 
 **std.webm.4** — `new()` makes a `Demuxer`; `d.push(bytes) List[Frame] !

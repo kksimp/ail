@@ -18,8 +18,8 @@ fn refcell_busy(o List[int]) bool
 ## Mark `o` in use; the old mark, for `refcell_leave`.
 fn refcell_enter(o List[int]) int
     a := list_addr(o) - 8
-    # A compare-and-swap while a mark runs, which keeps the mark bit (ADR 1541).
-    if store_wb_on()
+    # A compare-and-swap while another thread may write the header (ADRs 1541, 1765).
+    if hdr_slow()
         return store_wb_hdr(a, 0, REFCELL_BUSY).bit_and(REFCELL_BUSY)
     h := load64(a)
     store64(a, h.bit_or(REFCELL_BUSY))
@@ -28,10 +28,11 @@ fn refcell_enter(o List[int]) int
 ## Put back the mark `refcell_enter` returned.
 fn refcell_leave(o List[int], old int)
     a := list_addr(o) - 8
-    if store_wb_on()
+    if hdr_slow()
         store_wb_hdr(a, REFCELL_BUSY, old)
         return
-    store64(a, load64(a).bit_and(-1 - REFCELL_BUSY).bit_or(old))
+    h := load64(a)
+    store64(a, h.bit_and(-1 - REFCELL_BUSY).bit_or(old))
 
 ## The text of a `ref` (own.ref.6): while its cell's text is being built,
 ## bit 10 is set, so a cycle back to it shows `ref ...`.

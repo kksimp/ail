@@ -28,6 +28,10 @@ struct Facts
     ## loops were open when each block began (lower_defer.ail).
     defers List[List[ast.Stmt]]
     defer_loops List[int]
+    ## The block being ended has a call that can fail as its last value (lower_defer.ail).
+    passes_error bool
+    ## The user function called last, which says whether the call just lowered can fail (lower_genrecv.ail).
+    called str
     ## The locals declared by a plain `x := e` (`mut` or not), which hold
     ## their own object, and the stable bindings that share no parameter's
     ## object (lower_move.ail).
@@ -38,6 +42,11 @@ struct Facts
     rest_ok str
     ## The binding whose value the next statement overwrites, as `FUNCTION|LINE:COL`, else "" (lower_steal.ail).
     steal str
+    ## The `mut` bindings that take their place's own object, which a later statement stores back, as
+    ## `FUNCTION|LINE:COL` (lower_back.ail).
+    backs Set[str]
+    ## Whether the statement being lowered is such a store-back, also as `FUNCTION|=LINE:COL` in `backs`.
+    back_now bool
     ## The `mut` parameters (`FUNCTION|KEY`, the receiver included) of the
     ## functions whose parameters hold no `ref`, pointer or closure, so that
     ## nothing a call reaches can change a parameter's object but a `mut`
@@ -67,10 +76,14 @@ fn new_facts() Facts
         elem_ref: {},
         defers: [],
         defer_loops: [],
+        passes_error: false,
+        called: "",
         locals: Set[str](),
         fixed: Set[str](),
         rest_ok: "",
         steal: "",
+        backs: Set[str](),
+        back_now: false,
         mut_roots: Set[str](),
         open_params: Set[str](),
         spec: [],

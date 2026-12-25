@@ -1,10 +1,271 @@
-## Two methods of one name on a type, its own and a trait's, or two traits'
-## (trait.res.1). A method's key is `T.name`, so the second would silently take
-## the first one's place and its types (#2764); it is reported instead.
+## Two methods of one name on a type, its own and a trait's, or two traits' (trait.res.1, #2764).
+## A method's key is `T.name`. When a type has more than one method `name`, each one that comes from a
+## trait of the program has the key `T.name#Trait` instead, and the plain key is left to the type's own.
+##
+## The checker accepts a call of such a method only where it says which one it means:
+## `Trait.name(x)`, a value of `any Trait`, or a value known by a trait bound (`x T` in `fn f[T Shape]`, or
+## `self` in a trait's default method). `calls` holds the traits the first and the last can mean, by the call's
+## place in the source, so that every instance, task, `defer` and contract lowered from it finds the same one.
+##
+## The compiler calls the methods of the prelude's traits (`ToStr`, `Ord`, `Drop`) by their plain key, so those
+## keep it, and one that clashes with the type's own method is reported.
 use ast
 
-## Reports `f`, about to be declared, when its type already has a method of that
-## name and one of the two comes from an `impl`.
+struct Clash
+    ## The traits whose method `T.name` has a key of its own, by `T.name`.
+    split Map[str, List[str]]
+    ## The traits a call `Trait.name(x)`, or `x.name()` of a value known by a bound, can mean, by `FILE|LINE:COL`.
+    calls Map[str, List[str]]
+    ## The trait of each `impl` block and of each trait declaration, by file: its key.
+    impl_traits List[List[str]]
+    own_traits List[List[str]]
+    ## The trait a generated source's methods are for, by file: its key, or "" for a source nobody generated.
+    made_for List[str]
+    ## The traits each trait requires.
+    supers Map[str, List[str]]
+    ## The function being lowered, and the trait that gives it to its type or "".
+    here_fn str
+    here str
+
+fn new_clash() Clash
+    Clash(
+        split: {},
+        calls: {},
+        impl_traits: [],
+        own_traits: [],
+        made_for: [],
+        supers: {},
+        here_fn: "",
+        here: "",
+    )
+
+## Find the types with two methods of one name, before any method is declared.
+fn Lower.find_clashes(mut self, srcs List[Source])
+    mut sources := Map[str, List[str]]()
+    mut mine := Set[str]()
+    for k in 0..srcs.len()
+        enter_file(k)
+        p := srcs[k].prog
+        traits.clash.impl_traits.push([trait_key(im.trait_name) for im in p.impls])
+        traits.clash.own_traits.push([trait_key(t.name) for t in p.traits])
+        for t in p.traits
+            # The prelude's own modules are quiet sources of the root module (lower_prelude.ail).
+            if k < lazy.from or srcs[k].module != ""
+                mine.add(trait_key(t.name))
+            traits.clash.supers[trait_key(t.name)] = [trait_key(s.name) for s in t.supers]
+    made := self.derived_impls(srcs)
+    for k in 0..srcs.len()
+        label := srcs[k].path.strip_prefix("gen:impl:") else ""
+        traits.clash.made_for.push(made.get("{srcs[k].module}|{label}") else "")
+    for k in 0..srcs.len()
+        enter_file(k)
+        self.note_sources(srcs[k].prog, k, mine, mut sources)
+    for key in sources.keys()
+        from := sources[key]
+        if from.len() < 2
+            continue
+        named := [t for t in from if mine.contains(t)]
+        if named.len() > 0
+            traits.clash.split[key] = named
+    if traits.clash.split.len() == 0
+        return
+    mut names := Set[str]()
+    for key in traits.clash.split.keys()
+        names.add(key.split(".").last() else key)
+    for k in 0..srcs.len()
+        enter_file(k)
+        for f in program_fns(srcs[k].prog)
+            self.note_calls(anon_generic(f), srcs[k].prog, names)
+    enter_file(0)
+
+## Add where each method of `p` comes from to `sources`: "" for a type's own, else the trait's key.
+fn Lower.note_sources(self, p ast.Program, k int, mine Set[str], mut sources Map[str, List[str]])
+    for f in p.fns
+        if f.within == ast.Within.TopLevel
+            if o := f.owner
+                add_source(
+                    "{owner_of(o.name, prefix)}.{f.name}",
+                    traits.clash.made_for[k],
+                    mut sources,
+                )
+    for i in 0..p.impls.len()
+        im := p.impls[i]
+        t := traits.clash.impl_traits[k][i]
+        owner := owner_of(im.target.name, prefix)
+        for m in im.methods
+            add_source("{owner}.{p.fns[m].name}", t, mut sources)
+        for tr in p.traits
+            if tr.name != im.trait_name
+                continue
+            for m in tr.methods
+                if p.fns[m].body != none
+                    add_source("{owner}.{p.fns[m].name}", t, mut sources)
+
+## The trait of each `impl` a generator can write the methods of, by `MODULE|TYPE.TRAIT` as its source is labelled.
+fn Lower.derived_impls(self, srcs List[Source]) Map[str, str]
+    mut out := Map[str, str]()
+    for k in 0..srcs.len()
+        for i in 0..srcs[k].prog.impls.len()
+            im := srcs[k].prog.impls[i]
+            t := im.trait_name.split(".").last() else ""
+            out["{srcs[k].module}|{im.target.name}.{t}"] = traits.clash.impl_traits[k][i]
+    out
+
+fn add_source(key str, from str, mut sources Map[str, List[str]])
+    mut all := sources.get(key) else []
+    if not all.contains(from)
+        all.push(from)
+        sources[key] = all
+
+## Note which traits the calls in `f` can mean: the trait `Trait.name(x)` names; for a value known by a bound, the
+## bounds of `f`'s type parameters and of its type's, and in a trait's default method the trait itself (`self`).
+fn Lower.note_calls(mut self, f ast.FnDecl, p ast.Program, names Set[str])
+    mut bounds := f.generics
+    if o := f.owner
+        bounds.extend(o.params else [])
+        for s in p.structs
+            if s.name == o.name
+                bounds.extend(s.generics)
+        for e in p.enums
+            if e.name == o.name
+                bounds.extend(e.generics)
+    of_self := self.method_trait(f)
+    for c in ast.method_calls(f)
+        if not names.contains(c.name)
+            continue
+        mut can := List[str]()
+        said := trait_key(path_of(c.recv) else "")
+        if traits.decls.contains("{said}.{c.name}")
+            self.note_call(c.pos, [said])
+            continue
+        # `Type.name(x)` names the type's own method (trait.res.3): no trait is meant.
+        if names_type(c.recv, f)
+            self.note_call(c.pos, [OWN])
+            continue
+        about := param_of(c.recv, f)
+        if of_self != "" and (about == "" or about == "Self")
+            self.add_meant(of_self, c.name, mut can)
+        for b in bounds
+            if about == "" or about == b.name
+                for t in b.bounds
+                    self.add_meant(trait_key(t.name), c.name, mut can)
+        self.note_call(c.pos, can)
+
+## The call at `pos` can mean a method of one of `from`. A default method of another file's trait is lowered in the
+## file of its `impl`, so two calls can have one place: both are kept, and a type tells them apart.
+fn Lower.note_call(mut self, pos ast.Pos, from List[str])
+    if from.len() == 0
+        return
+    at := self.call_place(pos)
+    mut all := traits.clash.calls.get(at) else []
+    for t in from
+        if not all.contains(t)
+            all.push(t)
+    traits.clash.calls[at] = all
+
+## The type parameter (or `Self`) that `e` is a value or the name of, when the function's header says it: a
+## parameter `x T`, `self`, or `T` in `T.make()`; else "".
+fn param_of(e ast.Expr, f ast.FnDecl) str
+    n := match e
+        Name(n, _) => n
+        _ => return ""
+    if n == "self" or n == "Self"
+        return "Self"
+    for p in f.params
+        if p.name == n
+            return match p.ty.shape
+                Named(t, _) => t
+                _ => ""
+    if [g.name for g in f.generics].contains(n) then n else ""
+
+## Add to `can` the trait that declares `name`: `t`, or one that `t` requires.
+fn Lower.add_meant(self, t str, name str, mut can List[str])
+    if traits.decls.contains("{t}.{name}")
+        if not can.contains(t)
+            can.push(t)
+        return
+    for s in traits.clash.supers.get(t) else []
+        self.add_meant(s, name, mut can)
+
+fn Lower.call_place(self, at ast.Pos) str
+    "{file}|{at.line}:{at.col}"
+
+## The trait that gives `f`, a method of the current file, to its type; "" for a type's own.
+fn Lower.method_trait(self, f ast.FnDecl) str
+    match f.within
+        InImpl(i) => traits.clash.impl_traits[file].get(i) else ""
+        # A default method, given to the type by `program_fns`.
+        InTrait(i) => traits.clash.own_traits[file].get(i) else ""
+        # A generated method is written as the type's own.
+        TopLevel => traits.clash.made_for.get(file) else ""
+
+## The part of a method's key after `T.name`: `#Trait` when the type has another method of that name.
+fn Lower.clash_mark(self, f ast.FnDecl, key str) str
+    if traits.clash.split.len() == 0 or is_rt
+        return ""
+    from := traits.clash.split.get(key) else return ""
+    t := self.method_trait(f)
+    if from.contains(t) then trait_mark(t) else ""
+
+## A key is cut at its last `.`, so the trait's own dots are written `/`.
+fn trait_mark(t str) str
+    "#{t.replace(".", "/")}"
+
+## The traits with a key of their own for method `name` of `s`, a type or an instance of a generic one.
+fn Lower.clash_of(self, s str, name str) List[str]
+    if traits.clash.split.len() == 0
+        return []
+    base := if s.starts_with("List[") then "List" else gen.bases.get(s) else s
+    traits.clash.split.get("{base}.{name}") else []
+
+## The key of the method `name` that trait `t` gives type `s`.
+fn Lower.trait_method_key(self, s str, t str, name str) str
+    if self.clash_of(s, name).contains(t) then "{s}.{name}{trait_mark(t)}" else "{s}.{name}"
+
+## The key of the method of `s` that the call of `name` at `at` means: the trait's that the value is known by
+## there, else the type's own. When two are possible, a key that no method has.
+fn Lower.meant_key(self, s str, name str, at ast.Pos) str
+    from := self.clash_of(s, name)
+    if from.len() == 0
+        return "{s}.{name}"
+    noted := traits.clash.calls.get(self.call_place(at)) else []
+    can := [t for t in noted if from.contains(t)]
+    if can.len() == 0
+        return "{s}.{name}"
+    if can.len() == 1
+        return self.trait_method_key(s, can[0], name)
+    # Default methods of two files at one place: the trait of the method being lowered is the one.
+    if fname == traits.clash.here_fn and not unchecked and can.contains(traits.clash.here)
+        return self.trait_method_key(s, traits.clash.here, name)
+    "{s}.{name}#"
+
+## The key `x.name(...)` calls when `x`'s type `t` has two methods `name`; `none` when it has not.
+fn Lower.clash_key(mut self, t Ty, name str, at ast.Pos) str?
+    listed := if t.elem() != none then t.name() else ""
+    s := struct_name(t) else enum_name(t) else prim_impl(t.name()) else listed
+    if self.clash_of(s, name).len() == 0
+        return none
+    key := self.meant_key(s, name, at)
+    if (traits.clash.calls.get(self.call_place(at)) else []).contains(OWN)
+        return key
+    if not key.contains("#") or key.ends_with("#")
+        problem(
+            at,
+            "`{s}` has more than one method named `{name}`, and the native build can't tell which one this calls; write `Trait.{name}(x, ...)`",
+        )
+    elif t.elem() != none
+        # A list's method is made for its element type here.
+        builtin_method(t, key.slice(s.len() + 1, key.len()))
+    key
+
+## `f`, a method of the current file, is about to be lowered as `name`.
+fn Lower.enter_method(mut self, f ast.FnDecl, name str)
+    if traits.clash.split.len() > 0
+        traits.clash.here = self.method_trait(f)
+        traits.clash.here_fn = name
+
+## Reports `f`, about to be declared, when its type already has a method with the same key and one of the
+## two comes from an `impl` of a prelude trait.
 fn Lower.trait_clash(mut self, f ast.FnDecl, pre str)
     o := f.owner else return
     key := fn_key(f, pre)
@@ -29,3 +290,33 @@ fn in_impl(f ast.FnDecl) bool
         # A default method, copied to the type by `program_fns`.
         InTrait => true
         TopLevel => false
+
+## In `Clash.calls`: the call means the type's own method.
+OWN := ""
+
+## Whether `e` is the name of a type, not a value or a type parameter: `Box` or `shapes.Box`.
+fn names_type(e ast.Expr, f ast.FnDecl) bool
+    p := path_of(e) else return false
+    last := p.split(".").last() else return false
+    is_upper_first(last) and last != "Self" and param_of(e, f) == ""
+
+## `Type.name(x, ...)`, a type's own method called past a trait's of the same name (trait.res.3):
+## the arguments of the call `x.name(...)`; none when `recv.name` is not one.
+fn Lower.own_call_args(self, recv ast.Expr, name str, args List[ast.Arg]) List[ast.Arg]?
+    p := match recv
+        TypeArgs(t, _, _) => t
+        _ => path_of(recv) else return none
+    if args.len() == 0 or args[0].label != none or lookup(p.split(".")[0]) != none
+        return none
+    owner := self.trait_key(p)
+    if self.clash_of(owner, name).len() == 0
+        return none
+    key := "{owner}.{name}"
+    if g := gen.fns.get(key)
+        if g.decl.receiver == none
+            return none
+    else
+        d := fn_decl.get(key) else return none
+        if d.receiver == none
+            return none
+    args[1..]
