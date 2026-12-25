@@ -1,0 +1,53 @@
+# `b.f32_le(a + i * s)` in a counted loop with `a` and `s` fixed: the bounds of the first and last read are
+# tested once in front of the loop (ADR 1795, native.bce.21). The results are the same with
+# `AIL_OPT_OFF=bytesaffine`; every shape the guard turns down runs the loop with its tests.
+
+fn floats(b bytes, at int, stride int, n int) float
+    mut t := 0.0
+    for i in 0..n
+        t += b.f32_le(at + i * stride)
+    t
+
+fn shorts(b bytes, at int, stride int, n int) int
+    mut t := 0
+    for i in 0..n
+        t += b.i16_le(i * stride + at)
+    t
+
+fn words(xs List[u8], at int, stride int, lo int, hi int) int
+    mut t := 0
+    for i in lo..hi
+        t += xs.u32_le(stride * i + at) % 1000
+    t
+
+fn longs(b bytes, at int, stride int, n int) int
+    mut t := 0
+    for i in 0..n
+        t += b.i64_le(at + i * stride) % 1000
+    t
+
+fn main()
+    mut raw := List[u8]()
+    for i in 0..4000
+        raw.push((i * 7 % 251).to_u8())
+    for i in 0..125
+        raw.push_f32_le(i.to_float() * 0.5)
+    b := bytes.from_list(raw)
+    # the whole run, and one that ends on the last four bytes
+    print(floats(b, 4000, 4, 125))
+    print(floats(b, 4004, 8, 62))
+    print(floats(b, 4496, 4, 1))
+    # backwards (a step below 0), a step of 0, no pass at all with a start past the end or below 0
+    print(floats(b, 4496, -4, 125))
+    print(floats(b, 4100, 0, 9))
+    print(floats(b, 999999, 4, 0))
+    print(floats(b, -8, 4, 0))
+    print(shorts(b, 0, 2, 2250))
+    print(shorts(b, 4498, 0, 3))
+    print(shorts(b, 1, 9, 500))
+    print(words(raw, 0, 4, 0, 1125))
+    print(words(raw, 3, 5, 10, 899))
+    print(words(raw, 4496, 1, 0, 1))
+    print(longs(b, 4, 8, 562))
+    print(longs(b, 4492, 8, 1))
+    print(longs(b, 0, 4492, 2))

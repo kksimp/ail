@@ -1275,6 +1275,15 @@ fn version(
                 ad := inst_of(f, defs, at) else continue
                 if ad.op != "add" or not inl[defs[at].block]
                     continue
+                # `b.f32_le(a + i * s)` with `a` and `s` fixed: the samples of one channel, the fields of one
+                # column (ADR 1795, native.bce.21). The guard tests the first and the last read.
+                if not opt_off("bytesaffine") and c.step < 0
+                    if af := affine_of(f, defs, inl, hidx, c.p, ad)
+                        needs.push(Need(kind: "affine", x: x, arg: af.a, off: w - 1, mul: af.s))
+                        relax.add(k_of(defs[at].block, defs[at].at))
+                        relax.add(k_of(defs[af.m].block, defs[af.m].at))
+                        byte_drop.add(b)
+                        continue
                 mut a := -1
                 for s in 0..2
                     o := ad.arg(s)
@@ -1536,6 +1545,25 @@ fn version(
             span1 := gd.emit("sub", [span, gd.konst(1)], Ty.Int)
             top := gd.emit("mul", [span1, gd.konst(nd.mul)], Ty.Int)
             r1 := gd.emit("sub", [l, m0], Ty.Int)
+            room := gd.emit("sub", [r1, gd.konst(nd.off + 1)], Ty.Int)
+            gd.check(gd.emit("le", [top, room], Ty.Bool))
+            continue
+        if nd.kind == "affine"
+            # `a >= 0`, `s >= 0` and `s * (hi - 1) <= len - a - off - 1`: the counter starts at a constant that
+            # is not negative, so the first read is at `a` or above, and with `hi`, `a` and `s` within +-2^30
+            # nothing wraps (ADR 1795).
+            hv := fresh_of(hoists, hidx, c.bound)
+            gd.within(hv)
+            a0 := fresh_of(hoists, hidx, nd.arg)
+            s0 := fresh_of(hoists, hidx, nd.mul)
+            gd.within(a0)
+            gd.within(s0)
+            gd.non_negative(a0)
+            gd.non_negative(s0)
+            l := gd.len_of(fresh_of(hoists, hidx, nd.x))
+            last := gd.emit("sub", [hv, gd.konst(1)], Ty.Int)
+            top := gd.emit("mul", [last, s0], Ty.Int)
+            r1 := gd.emit("sub", [l, a0], Ty.Int)
             room := gd.emit("sub", [r1, gd.konst(nd.off + 1)], Ty.Int)
             gd.check(gd.emit("le", [top, room], Ty.Bool))
             continue
@@ -1899,6 +1927,29 @@ fn stride_of(f Func, defs List[Def], lp LoopInfo, m int) int
 
 ## The block a failed `bytes` read goes to: it notes the length and traps
 ## with kind 13 (type.bytes.15; `Lower.bytesint_addr`).
+## `a + i * s` in a loop with counter `p`: the fixed start `a`, the fixed step `s` and the product `m`.
+struct Affine
+    a int
+    s int
+    m int
+
+## The parts of the sum `ad` when it is `a + p * s` (in either order) with `a` and `s` values that don't
+## change in the loop and the product computed in it, else none (ADR 1795).
+fn affine_of(f Func, defs List[Def], inl List[bool], hidx Map[int, int], p int, ad Inst) Affine?
+    for k in 0..2
+        a := ad.arg(k)
+        m := ad.arg(1 - k)
+        if not fixed(defs, inl, hidx, a) or f.vals[a] != Ty.Int
+            continue
+        mu := inst_of(f, defs, m) else continue
+        if mu.op != "mul" or not inl[defs[m].block] or f.vals[m] != Ty.Int
+            continue
+        for j in 0..2
+            st := mu.arg(1 - j)
+            if mu.arg(j) == p and fixed(defs, inl, hidx, st) and f.vals[st] == Ty.Int
+                return Affine(a: a, s: st, m: m)
+    none
+
 fn bytes_fail(b Block) bool
     n := b.insts.len()
     b.term.kind == "unreachable"
