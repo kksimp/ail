@@ -78,3 +78,13 @@ which looked like every later effect costing 7.8 ms.
 - For a game: `Timings.gpu_ms` (std.gfx3d.29) is the time at the clock of the moment. A game that finishes each frame
   early and waits for the next can be at the idle clock, so a `gpu_ms` of 9 ms there does not mean the frame would
   miss 16 ms under load; the card speeds up when it has more to do. Budget from frames drawn back to back.
+
+## One long frame
+
+`AIL_3D_SLOW_MS=10` (Vulkan, a window or off screen) prints one line on stderr for each frame that took 10 ms or more
+from the end of the frame before to its own end: the program's own time between the frames, the renderer's copy of the
+scene, the draw call in 19 parts (waiting for the frame before, loading meshes and pictures, the plan, recording,
+submit, the present call, reading back and the rest), the collector's runs and pauses, and how many meshes were new.
+Off screen, submit lasts until the GPU is done. The parts are the program's time; the GPU's own is in
+`Renderer.timings()`. With the switch on each frame reads `gc.stats()`, which ends a sweep the collector had put off;
+the line gives that cost as "reading it". It prints nothing when unset.
