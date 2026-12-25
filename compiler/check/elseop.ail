@@ -20,6 +20,20 @@ use fix
         Str | Interp => true
         _ => false
 
+## expr.if.8: `if c then a else b else d` is `(if c then a else b) else d`, and the line reads just as well as
+## `if c then a else (b else d)`. The two differ only when `a` can be absent or fail, so only then does it warn.
+## The parser notes such a second `else` in `else_ops`, at the `if`.
+fn Checker.second_else(mut self, at ast.Pos)
+    ops := prog.else_ops else return
+    if not ops.contains(at)
+        return
+    self.warn(
+        "expr.if.8",
+        at,
+        "this `else` applies to the whole one-line `if`: it reads as `(if c then a else b) else d`",
+        "to keep that, write `(if c then a else b) else d`; for a fallback inside a branch, bracket the branch: `if c then (a else d) else (b else d)`",
+    )
+
 ## The warning for the fallback `d` of `value else d`, when the parser noted `d` as an unparenthesized `a OP b`.
 @allow("expr.match.3") fn Checker.else_operator(mut self, value ast.Expr, d ast.Expr)
     ops := prog.else_ops else return

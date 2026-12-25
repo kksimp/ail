@@ -55,6 +55,9 @@ H_IWLAST := 445
 ## may not be queued anywhere yet, so the mark is not idle.
 H_IBUSY := 449
 
+## 1 for a mark that began with a quiet pool: its debt is `gc_inc_due` (ADR 1764).
+H_IQUIET := 509
+
 GI_TIMED := 16
 ## The least and most work of one slice. A pointer followed is mostly a cache
 ## miss, so the most is a few hundred microseconds on a 2020s core; a smaller
@@ -120,9 +123,13 @@ fn gc_inc_pace(a int)
     # The bytes since the last step: with threads they come a cache refill at a
     # time, often more than `GI_PACE` at once.
     paid := a - (hs(H_IPACE) - GI_PACE)
-    want := hs(H_SWTOP) * paid * 5 / (goal * 4) + 1
-    stop := hs(H_SWCUR) + want
-    while hs(H_SWTOP) != 0 and hs(H_SWCUR) < stop
+    # The pages still owed below a worker's range (gc_bg.ail), over the bytes
+    # left to four fifths of the goal: a worker that sweeps from the top takes
+    # pages off this thread's share, and one that gets no core leaves it all.
+    low := gc_bg_low()
+    left := (goal / 5 * 4 - (a - paid)).max(paid)
+    stop := hs(H_SWCUR) + (low - hs(H_SWCUR)).max(0) * paid / left + 1
+    while hs(H_SWTOP) != 0 and hs(H_SWCUR) < stop and hs(H_SWCUR) < low
         gc_lazy_pay_n((stop - hs(H_SWCUR)).min(SW_BATCH))
     hset(H_IPACE, a + GI_PACE)
     hset(H_FASTLIM, gc_inc_fastlim())
@@ -184,7 +191,15 @@ fn gc_inc_start(a int) bool
     mut work := hs(H_IWLAST)
     if work == 0
         work = hs(H_LIVE).max(GI_LIVE_MIN) * 8
-    hset(H_IRATIO, (work * 64 / room).max(16))
+    # The schedule: all of the work by a quarter of the room, so that a mark
+    # the allocating threads pay for alone ends well before the hard limit.
+    # With idle workers to mark beside them (`gc_pool_quiet`), by the whole
+    # room: the workers are then mostly done before any allocating thread
+    # owes a slice (`gc_inc_due`), and when they get no core the allocating
+    # threads still keep the mark on this schedule (ADR 1764).
+    quiet := load64(global(MULTI)) != 0 and gc_pool_quiet()
+    hset(H_IQUIET, if quiet then 1 else 0)
+    hset(H_IRATIO, (work * (if quiet then 16 else 64) / room).max(16))
     hset(H_IOWED, 0)
     hset(H_IWORK, 0)
     hset(H_IHARD, a + 2 * room)
@@ -245,8 +260,13 @@ fn gc_inc_finish_stopped()
     if hs(25) != 0
         gc_census()
     gc_sweep()
+    # Only the sweep of a quiet mark is left to the workers (`gc_bg_may`).
+    hset(H_IQUIET, 0)
     gc_inc_after_sweep()
     gc_start_world()
+    # The idle workers sweep what a quiet mark left owed (gc_bg.ail).
+    if hs(H_SWTOP) != 0
+        gc_inc_wake_helpers()
 
 # ---- one thread ----
 
@@ -262,7 +282,10 @@ fn gc_inc_step(bytes int, a int)
     m := heap_state()
     add := bytes * hs(H_IRATIO) / 16
     if load64(global(MULTI)) != 0
-        atomic_add(m + 8 * H_IOWED, add)
+        # A quiet pool's debt is what the schedule asks less what every
+        # thread has marked (`gc_inc_due`).
+        if hs(H_IQUIET) == 0
+            atomic_add(m + 8 * H_IOWED, add)
         return
     owed := hs(H_IOWED) + add
     if owed < GI_SLICE_MIN
@@ -362,6 +385,7 @@ fn gc_inc_black(p int, zero int)
         # block the sweep frees. The words that can hold pointers are cleared.
         if zero == 0 and gc_inc_stale_kind(h.bit_and(255))
             zero_words(p, (h.shr(16) + 7) / 8 * 8)
+        gsc_born(p, h.shr(16), h.bit_and(255))
 
 ## With threads, while a low-pause mark runs: a block of at most `MID_MAX`
 ## bytes from this thread's black cache, born marked, with no lock; 0 when the
@@ -418,7 +442,59 @@ fn gc_inc_alloc(n int, kind int, zero int, leaf int) int
         e := load64(hs(H_PAGES) + 8 * pi)
         first := if e.bit_and(255) == 5 then e.shr(8) else pi
         store8(hs(H_PMARK) + first, 1)
+        gsc_born(b + 8, n, kind)
     b + 8
+
+## `gc_inc_alloc` for the case that needs nothing else (ADR 1767): an ordinary
+## block of at most 232 bytes that this thread's black cache has ready, while
+## no slice of the mark is due. Called first in `alloc_slow`, before anything
+## a refill or a large block needs, so an allocation in a mark costs about
+## half of what it did. It takes no lock and has no safe point. 0 leaves
+## everything to the path that was there: it refills the cache, and it pays
+## the slice (`gc_inc_pay`), which does nothing below `GI_SLICE_MIN`; so the
+## mark is paid by the same allocations, in the same slices, as without this
+## function. A page of a small class is never part of a span, so its own byte
+## of `H_PMARK` is the one the sweep reads.
+fn gc_inc_quick(n int, kind int, zero int) int
+    if n > 232 or load64(global(LIM_TICK)) != 0
+        return 0
+    m := load64(global(HEAP))
+    if load64(m + 8 * 26) != 0
+        return 0
+    owed := if load64(m + 8 * H_IQUIET) != 0 then gc_inc_due() else atomic_load(m + 8 * H_IOWED)
+    if owed >= GI_SLICE_MIN
+        return 0
+    idx := (n + 23).shr(4)
+    csz := idx.shl(4)
+    s := heap_tb(m) + (MAXW + 1) * TB_SIZE + 8 * idx
+    zw := zero != 0 or gc_inc_stale_kind(kind)
+    mut b := load64(s + 8 * H_HEADS)
+    if b != 0
+        store64(s + 8 * H_HEADS, load64(b + 8))
+        if zw
+            zero_words(b + 8, csz - 8)
+    else
+        b = load64(s + 8 * H_BUMP)
+        if b == 0 or b + csz > load64(s + 8 * H_BEND)
+            return 0
+        store64(s + 8 * H_BUMP, b + csz)
+        if zw and load64(s + 8 * H_DIRTY) != 0
+            zero_words(b + 8, csz - 8)
+    store64(b, kind + n * 65536 + 256)
+    pi := ((b - load64(m + 8 * H_BASE)).shr(6) * PAGE_RECIP).shr(38)
+    store8(load64(m + 8 * H_PMARK) + pi, 1)
+    gsc_born(b + 8, n, kind)
+    b + 8
+
+## `obj_new` when its fast path had no block: during a low-pause mark that is
+## every object, since the threads' own caches stay empty, so the black cache
+## is asked here and not three calls further down (ADR 1767).
+fn obj_new_miss(size int, kind int) int
+    if load64(global(MULTI)) != 0 and hs(H_MARKING) != 0
+        q := gc_inc_quick(size, kind, 1)
+        if q != 0
+            return q
+    alloc_mid(size, kind, 1)
 
 ## Whether a block of `kind` is scanned word by word, so that a stale word in it
 ## counts: not text, bytes, scalar elements, or a list's elements (scanned only up
@@ -642,16 +718,32 @@ fn gc_inc_idle() bool
             return false
     true
 
+## A mark that began with a quiet pool (`H_IQUIET`): the work it is behind its schedule. The schedule is
+## the bytes allocated since the mark began times `H_IRATIO`/16; what was
+## marked is every thread's work (`H_IWORK`, added at the end of each slice),
+## the idle workers' included. So a thread that allocates pays only for what
+## the others did not mark, and pays all of it when they mark nothing (ADR
+## 1764). Read without the lock: two threads may pay the same shortfall,
+## which only marks sooner.
+fn gc_inc_due() int
+    m := heap_state()
+    since := hs(H_ALLOCD) + hs(HG_BLACK)
+    since * hs(H_IRATIO) / 16 - atomic_load(m + 8 * H_IWORK)
+
 ## With threads, after an allocation let go of the lock (`alloc_slow`): pay a
 ## slice of the debt on this thread's stack, and end the mark when no work is
 ## left anywhere.
 fn gc_inc_pay()
     m := heap_state()
-    owed := atomic_load(m + 8 * H_IOWED)
-    if owed < GI_SLICE_MIN or hs(H_MARKING) == 0
+    if hs(H_MARKING) == 0
+        return
+    quiet := hs(H_IQUIET) != 0
+    owed := if quiet then gc_inc_due() else atomic_load(m + 8 * H_IOWED)
+    if owed < GI_SLICE_MIN
         return
     budget := owed.min(GI_SLICE_MAX)
-    atomic_add(m + 8 * H_IOWED, 0 - budget)
+    if not quiet
+        atomic_add(m + 8 * H_IOWED, 0 - budget)
     c := gc_inc_local()
     if c == 0
         return
@@ -715,6 +807,8 @@ fn gc_inc_take_all()
 ## that may go on (park.ail), which a mark no allocation pays for must not
 ## hold up. True when it took a step.
 fn gc_inc_help(head int) bool
+    if hs(H_MARKING) == 0 and hs(H_SWTOP) != 0 and load64(head) == 0
+        return gc_bg_step()
     if hs(H_MARKING) == 0 or hs(H_TBLK) == 0 or load64(head) != 0
         return false
     c := gc_inc_local()

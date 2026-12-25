@@ -1,0 +1,89 @@
+## kksimp/ail#3208: how long each kind of wake takes when the waiter has been idle. Run by idle.sh and idle.ps1.
+use std.time
+
+fn us(t0 int) int
+    (time.mono_ns() - t0) / 1000
+
+fn waiter(c Channel[int], out Channel[int])
+    for t0 in c
+        out.send(us(t0))
+
+fn closer(c Channel[int], out Channel[int])
+    for _ in c
+        out.send(0)
+    out.send(1)
+
+fn full(c Channel[int], out Channel[int])
+    c.send(1)
+    c.send(2)
+    out.send(3)
+
+fn timed(c Channel[int], out Channel[int])
+    t0 := time.mono_ns()
+    _ := c.recv_for(350)
+    out.send(us(t0) / 1000)
+
+fn hold(m Mutex[int], out Channel[int], go Channel[int])
+    t0 := go.recv() else return
+    with m as mut v
+        v += 1
+        out.send(us(t0))
+
+fn joiner(go Channel[int], out Channel[int])
+    t := spawn slow(go)
+    out.send(t.wait() else 0)
+
+fn slow(go Channel[int]) int
+    go.recv() else 0
+
+fn main()
+    out := Channel[int](64)
+    g := TaskGroup()
+    cs := [Channel[int](1) for _ in 0..6]
+    for c in cs
+        g.add(spawn waiter(c, out))
+    mut worst := 0
+    for r in 0..12
+        time.sleep_ms(40 + r * 37)
+        t0 := time.mono_ns()
+        cs[r % 6].send(t0)
+        worst = worst.max(out.recv() else 0)
+    print("recv worst_ms {worst / 1000}")
+    cc := Channel[int](1)
+    g.add(spawn closer(cc, out))
+    time.sleep_ms(300)
+    t1 := time.mono_ns()
+    cc.close()
+    _ := out.recv() else 0
+    print("close ms {us(t1) / 1000}")
+    fc := Channel[int](1)
+    g.add(spawn full(fc, out))
+    time.sleep_ms(300)
+    t2 := time.mono_ns()
+    _ := fc.recv()
+    _ := out.recv() else 0
+    print("send-unblock ms {us(t2) / 1000}")
+    tc := Channel[int](1)
+    g.add(spawn timed(tc, out))
+    print("recv_for(350) took {out.recv() else 0}")
+    m := Mutex(0)
+    go := Channel[int](1)
+    g.add(spawn hold(m, out, go))
+    time.sleep_ms(50)
+    with m as mut v
+        t3 := time.mono_ns()
+        go.send(t3)
+        time.sleep_ms(300)
+    t4 := time.mono_ns()
+    _ := out.recv() else 0
+    print("mutex ms {us(t4) / 1000}")
+    gc := Channel[int](1)
+    g.add(spawn joiner(gc, out))
+    time.sleep_ms(300)
+    t5 := time.mono_ns()
+    gc.send(7)
+    _ := out.recv() else 0
+    print("join ms {us(t5) / 1000}")
+    for c in cs
+        c.close()
+    g.wait_all() else return

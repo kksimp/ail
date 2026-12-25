@@ -181,6 +181,7 @@ tools/
   gate/parity.ail          the parity probe: one line per feature, the same on the three hosts (suite `parity`)
   gate/test-select.sh      tests which suites the gate picks and its limits, in about a second; builds nothing (ADR 1658)
   gate/test-stale-cli.sh   tests that `./ail` rebuilds its CLI when the compiler or std sources are not the ones it was built from (`.native/ail.src`); test-stale-cli.ps1 is the Windows twin, on the real tree (two builds)
+  gate/test-two-checkouts.ps1  tests that two checkouts in one PowerShell session each build with their own compiler folder and leave the caller's AIL variables alone (stand-in seed; win-gate.ps1 runs it)
   gate/ready-check.sh      what a lane runs before READY: fmt, check, bash -n on the files it changed
   app-host/macos/          the std.app host: SwiftUI, built by run.sh (ADR 0838)
   bench/                  before and after tables for tokens and speed (tools/bench/run.sh)
@@ -197,7 +198,7 @@ tools/
   corpus/                 corpus.py: checks every corpus file, imports a set, exports the JSONL forms (ADR 1174)
   check-doc-dupes.py      checks the ADR index, glossary and quick-reference std rows, and the cards' examples, for exact repeats
   coverage/               rule coverage report
-  ailpackage/             `ail package`: installable apps for the three systems (ADR 1691); smoke.sh and smoke.ps1 make and check a real one
+  ailpackage/             `ail package`: installable apps for the three systems (ADR 1691); smoke.sh and smoke.ps1 make and check a real one; install-check.ps1 checks installing and removing on Windows
   fmt/                    parity.sh: the AIL formatter (compiler/fmt/) against its frozen goldens; reformat.py: rewrites number tables after a layout change and proves the tokens are the same (ADR 1673)
   golden/                 golden.py: explain, fmt, fix, api and edit against outputs frozen from the Rust binary (tests/golden/), so they check with no Rust binary (D0)
   explain/                parity.sh: `ail explain` in AIL (compiler/explain/) against its frozen goldens

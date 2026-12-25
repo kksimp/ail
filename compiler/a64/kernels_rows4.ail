@@ -5,7 +5,7 @@
 ## `rows4_ok()` says so: the CPU has `sdot` (ARMv8.2-A dot product, `dp_ok`). Each multiply and add of the fold is one `fmul`
 ## or `fadd` on `v.2d` (never fused), in the order of the definition, so each lane is the scalar chain.
 ##
-## One token (`rows4_kernel`): per group of `g` bytes (a multiple of 32) and 32-byte step, the four rows' weights are loaded
+## One token (`rows4_kernel`): per group of `g` bytes (a multiple of 32; one of 16 is a single step of 16, `rows4_half`) and 32-byte step, the four rows' weights are loaded
 ## (`ldp`) and split once (`and`, `ushr`, twice) and dotted (`sdot`) against the activations of each plane (four `q` a plane,
 ## loaded once for the four rows), into one word accumulator a row and plane; `addp` three times makes a plane's four row sums
 ## one register, lane `r` row `r`. Three planes are widened and joined as `s0 + (s1 << 8) + (s2 << 16)` (`sxtl`, `sshll #8`,
@@ -177,6 +177,19 @@ fn r4_rows(mut a Asm)
     a.alu_rr("add", 3, 2, 11)
     a.alu_rr("add", 4, 3, 11)
 
+## A group of 16 bytes in `rows4_kernel`: its one step.
+fn rows4_half(mut a Asm, planes int)
+    for p in 0..planes
+        a.ldr_q_post(20 + 4 * p, 5 + 2 * p)
+        a.ldr_q_post(22 + 4 * p, 6 + 2 * p)
+    for r in 0..4
+        a.ldr_q_post(16, 1 + r)
+        a.vand(18, 16, 15)
+        a.vushr16b(16, 16, 4)
+        for p in 0..planes
+            a.lsdot(4 * p + r, 18, 20 + 4 * p)
+            a.lsdot(4 * p + r, 16, 22 + 4 * p)
+
 fn rows4_kernel(mut a Asm, brain bool, planes int)
     a.alu_ri("sub", SP, SP, 320)
     a.vmovi_0f(15)
@@ -211,7 +224,11 @@ fn rows4_kernel(mut a Asm, brain bool, planes int)
     a.bind(group)
     for q in 0..4 * planes
         a.vzero(q)
+    half := a.label()
+    summed := a.label()
     a.ldr(11, 0, 32)
+    a.cmp_ri(11, 16)
+    a.b_cond(EQ, half)
     a.shift_ri("lsr", 11, 11, 5)
     a.bind(step)
     for p in 0..planes
@@ -231,6 +248,10 @@ fn rows4_kernel(mut a Asm, brain bool, planes int)
             a.lsdot(acc, 17, 23 + 4 * p)
     a.alu_ri("subs", 11, 11, 1)
     a.b_cond(NE, step)
+    a.b(summed)
+    a.bind(half)
+    rows4_half(mut a, planes)
+    a.bind(summed)
     # The high columns of the group are behind; the next group's low ones follow them.
     a.ldr(11, 0, 32)
     for p in 0..planes
@@ -393,27 +414,19 @@ fn rows4k_passes(mut a Asm, nq int, sq int)
     for pass in 0..4 / per
         rows4k_pass(mut a, nq, sq, pass * per, per, pass > 0)
 
-## One pass of a group over the rows `r0` to `r0 + per - 1`: the accumulators zeroed, the chunks of the group, the sums stored
-## at `K_D + 128 r`. `again`: the lanes start over from the group's (x6).
-fn rows4k_pass(mut a Asm, nq int, sq int, r0 int, per int, again bool)
-    if again
-        a.alu_ri("add", 5, 6, 0)
-    for q in 0..per * nq
-        a.vzero(q)
-    a.ldr(7, 0, 32)
-    a.shift_ri("lsr", 7, 7, 5)
-    chunk := a.label()
-    a.bind(chunk)
-    for half in 0..2
+## A chunk of a group for the rows `r0` to `r0 + per - 1`: `4 * hs` bytes of weights a row (32, or 16: a group of 16 bytes),
+## `hs` steps of lanes for their low nibbles and `hs` for the high ones.
+fn rows4k_chunk(mut a Asm, nq int, sq int, r0 int, per int, hs int)
+    for half in 0..hs / 4
         for i in 0..per
             lo := 22 + 2 * i
             a.ldr_q_post(lo, 1 + r0 + i)
             a.vushr16b(lo + 1, lo, 4)
             a.vand(lo, lo, 31)
-        # Steps `4 half + e` (low nibbles, word `e` of this half) and `8 + 4 half + e` (high nibbles).
+        # Steps `4 half + e` (low nibbles, word `e` of this half) and `hs + 4 half + e` (high nibbles).
         for hi in 0..2
             for e in 0..4
-                st := 8 * hi + 4 * half + e
+                st := hs * hi + 4 * half + e
                 for k in 0..nq / 2
                     r4_ldq2(mut a, 16 + 2 * k, 5, st * 16 * sq + 32 * k)
                 if nq % 2 == 1
@@ -421,9 +434,30 @@ fn rows4k_pass(mut a Asm, nq int, sq int, r0 int, per int, again bool)
                 for i in 0..per
                     for u in 0..nq
                         a.vsdot_elem(i * nq + u, 16 + u, 22 + 2 * i + hi, e)
-    a.alu_ri("add", 5, 5, 256 * sq)
+    a.alu_ri("add", 5, 5, 32 * hs * sq)
+
+## One pass of a group over the rows `r0` to `r0 + per - 1`: the accumulators zeroed, the chunks of the group, the sums stored
+## at `K_D + 128 r`. `again`: the lanes start over from the group's (x6).
+fn rows4k_pass(mut a Asm, nq int, sq int, r0 int, per int, again bool)
+    if again
+        a.alu_ri("add", 5, 6, 0)
+    for q in 0..per * nq
+        a.vzero(q)
+    chunk := a.label()
+    small := a.label()
+    summed := a.label()
+    a.ldr(7, 0, 32)
+    a.cmp_ri(7, 16)
+    a.b_cond(EQ, small)
+    a.shift_ri("lsr", 7, 7, 5)
+    a.bind(chunk)
+    rows4k_chunk(mut a, nq, sq, r0, per, 8)
     a.alu_ri("subs", 7, 7, 1)
     a.b_cond(NE, chunk)
+    a.b(summed)
+    a.bind(small)
+    rows4k_chunk(mut a, nq, sq, r0, per, 4)
+    a.bind(summed)
     a.alu_ri("add", 11, SP, K_D)
     for i in 0..per
         for u in 0..nq

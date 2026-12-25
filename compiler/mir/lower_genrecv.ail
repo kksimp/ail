@@ -1,0 +1,188 @@
+## Whether `x.m(...)` can fail when `x` is a value of a generic type that no name holds yet:
+## `Box(xs: ys).at(7)`, `mk(3).at(0)`, `Opt.Some(4).get()` (err.use.1, #2287). The instance isn't known
+## before `x` is lowered; its declaration is, and that says whether the method fails.
+use ast
+
+## The method `name` of the generic type `recv` gives, as its key `Box.at`.
+fn Lower.gen_recv_key(self, recv ast.Expr, name str) str?
+    # An instance whose methods aren't declared yet, as a field's, is known by its type alone.
+    base := self.gen_recv(recv) else self.gen_place(recv)?
+    "{base}.{name}"
+
+## Whether `recv.name(...)` is a method that can fail, of a value `recv_ty` has no type for.
+fn Lower.gen_recv_fails(self, recv ast.Expr, name str) bool
+    key := self.gen_recv_key(recv, name) else return false
+    if s := sigs.get(key)
+        return s.fails
+    generic_fails(key)
+
+## The key of the type `e` gives, `Box` for each `Box[T]`, when `e` calls a generic function,
+## a method of a generic type or a constructor of one.
+fn Lower.gen_recv(self, e ast.Expr) str?
+    match e
+        Call(c, _, _) =>
+            n := match c
+                Name(n, _) => n
+                TypeArgs(n, _, _) => n
+                _ => return none
+            if lookup(n) != none
+                return none
+            if g := self.generic_type_key(n)
+                return g
+            self.gen_result(self.generic_fn_key(n)?, "")
+        Method(r, n, _, _) =>
+            if m := module_name(r)
+                if g := self.generic_type_key("{m}.{n}")
+                    return g
+                if gen.fns.contains("{m}.{n}")
+                    return self.gen_result("{m}.{n}", "")
+                return none
+            if g := self.gen_enum(r)
+                # `Opt.Some(4)`, unless the type has a function of that name.
+                return if gen.fns.contains("{g}.{n}") then self.gen_result("{g}.{n}", g) else g
+            base := self.gen_recv(r) else self.gen_place(r)?
+            self.gen_result("{base}.{n}", base)
+        Member(r, _, _) => self.gen_enum(r)
+        Index(r, _, _) =>
+            match r
+                ListLit(items, _) => self.gen_recv(items.first()?)
+                _ => none
+        If(branches, els, _, _) =>
+            for b in branches
+                if g := self.gen_tail(b.body)
+                    return g
+            self.gen_tail(els?)
+        Try(x, _, _) => self.gen_recv(x)
+        OrElse(x, _, _) => self.gen_recv(x)
+        _ => none
+
+fn Lower.gen_tail(self, body List[ast.Stmt]) str?
+    match body.last()?
+        Eval(e) => self.gen_recv(e)
+        _ => none
+
+## The generic type of a value with a known type: a local, a field, an element.
+fn Lower.gen_place(self, e ast.Expr) str?
+    match self.recv_ty(e)?
+        Struct(k) => gen.bases.get(k)
+        Enum(k) => gen.bases.get(k)
+        _ => none
+
+## The generic enum or struct `e` names.
+@allow("expr.match.3") fn Lower.gen_enum(self, e ast.Expr) str?
+    match e
+        Name(n, _) => if lookup(n) != none then none else self.generic_type_key(n)
+        TypeArgs(n, _, _) => self.generic_type_key(n)
+        Member(r, n, _) => self.generic_type_key("{module_name(r)?}.{n}")
+        _ => none
+
+## The type the generic function or method `key` gives, by its declaration; `owner` is what `Self` means.
+fn Lower.gen_result(self, key str, owner str) str?
+    g := gen.fns.get(key)?
+    mut t := g.decl.ret?
+    match t.shape
+        Fallible(ok, _) => t = ok?
+        _ => 0
+    match t.shape
+        Optional(inner) => t = inner
+        _ => 0
+    n := written_name(t)?
+    if n == "Self"
+        return if owner == "" then none else owner
+    if generic_names(g.decl.generics).contains(n)
+        return none
+    parts := n.split(".")
+    k := if parts.len() > 1
+        "{file_aliases[g.file].get(parts[0])?}.{parts[1..].join(".")}"
+    else
+        "{file_prefix[g.file]}{n}"
+    if gen.types.contains(k) or structs.contains(k) or enums.contains(k) then k else none
+
+## The order to lower the arguments of a call that binds type parameters in: as written, but an
+## argument with a bare `Tree.Leaf` in it, whose type only the others give (gen.infer.1), comes last;
+## of those, one with a literal, which may give a type itself, comes first. Such an argument is made
+## of literals alone, so building it later shows nowhere.
+fn Lower.args_order(self, args List[ast.Arg]) List[int]
+    mut out := List[int]()
+    mut late := List[int]()
+    mut last := List[int]()
+    for i, a in args.enumerate()
+        if not (self.untold_variant(a.value) and self.only_literals(a.value))
+            out.push(i)
+        elif has_literal(a.value)
+            late.push(i)
+        else
+            last.push(i)
+    out.extend(late)
+    out.extend(last)
+    out
+
+## Whether a literal with a type of its own stands in `e`, made of literals alone.
+@allow("expr.match.3") fn has_literal(e ast.Expr) bool
+    match e
+        Int | Float | Bool | Char | Str => true
+        Method(_, _, _, args) => args.any(|a| has_literal(a.value))
+        ListLit(items, _) => items.any(|x| has_literal(x))
+        TupleLit(items, _) => items.any(|x| has_literal(x))
+        _ => false
+
+## Whether a variant of a generic enum with no fields stands in `e`, written with no type arguments.
+fn Lower.untold_variant(self, e ast.Expr) bool
+    match e
+        Member(r, _, _) => self.generic_enum_ref(r) != none
+        Method(_, _, _, args) => args.any(|a| self.untold_variant(a.value))
+        ListLit(items, _) => items.any(|x| self.untold_variant(x))
+        TupleLit(items, _) => items.any(|x| self.untold_variant(x))
+        _ => false
+
+## Whether `e` is a literal, or lists, tuples and generic variants of literals.
+fn Lower.only_literals(self, e ast.Expr) bool
+    match e
+        Int | Float | Bool | Char | Str | NoneLit => true
+        Member(r, _, _) => self.generic_enum_ref(r) != none
+        Method(r, n, _, args) =>
+            g := self.generic_enum_ref(r) else return false
+            not gen.fns.contains("{g}.{n}") and args.all(|a| self.only_literals(a.value))
+        ListLit(items, _) => items.all(|x| self.only_literals(x))
+        TupleLit(items, _) => items.all(|x| self.only_literals(x))
+        _ => false
+
+## The function that `e`, a method call just lowered, called, when it can fail. `fallible_call` answers before
+## the call is lowered, and `recv_ty` has no type for every receiver (`xs.map(f).first()?.save()`); so what
+## handles or passes on a failure asks here as well. `facts.called` is emptied before `e` is lowered.
+fn Lower.called_failing(self, e ast.Expr) str?
+    match e
+        Method(_, n, _, _) =>
+            s := sigs.get(facts.called)?
+            if s.fails and facts.called.ends_with(".{n}") then facts.called else none
+        _ => none
+
+## `v`, the result of `e`, with whether its call failed, when only the call itself told that it can.
+fn Lower.failed_maybe(mut self, e ast.Expr, v Val) Maybe?
+    key := self.called_failing(e)?
+    failure := self.failure_flag()
+    Maybe(
+        val: v,
+        present: op("not", [failure], Ty.Bool),
+        opt: false,
+        err: fn_errs.get(key) else Ty.Unknown,
+    )
+
+## Lower `e`, whose value may be absent, may have failed, or (`present` is -1) is simply there.
+fn Lower.lower_told_after(mut self, e ast.Expr) Maybe?
+    facts.called = ""
+    v := self.lower_expr(e, none)?
+    if m := self.failed_maybe(e, v)
+        return m
+    if v.id < 0
+        problem(expr_pos(e), "this expression has no value")
+        return none
+    Maybe(val: v, present: -1, opt: false, err: Ty.Unknown)
+
+## Whether `e`, just lowered as the value of a block, a `return` or a function literal, is a call that can fail.
+fn Lower.tail_fails(mut self, e ast.Expr) bool
+    if self.fallible_call(e)
+        return true
+    key := self.called_failing(e) else return false
+    self.note_inferred_err(fn_errs.get(key) else Ty.Unknown)
+    true

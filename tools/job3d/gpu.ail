@@ -1265,6 +1265,62 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
             print("  behind box {k}: gpu {a.pixel(x, y).to_hex()} cpu {b.pixel(x, y).to_hex()}, darker than with none {darker}")
         if count == 0
             plain = [a.pixel(104, 152), a.pixel(200, 120)]
+    # A game's set of effects together (what `tools/job3d/world.ail lit` turns
+    # on in the lamps' shaders): the first frame is drawn by the shaders that
+    # hold every effect, the later ones by the set's own.
+    mut faces := List[image.Image]()
+    for color in [0x404060ff, 0x406040ff, 0x8090c0ff, 0x302010ff, 0x604040ff, 0x505050ff]
+        face := image.solid(16, 16, color) else err
+            return render.RenderError(why: err.why)
+        faces.push(face)
+    around := gpu.add_environment(faces)
+    _ := cpu.add_environment(faces)
+    mut shiny := items
+    shiny[1].shine = 0.6
+    shiny[1].gloss = 40.0
+    mut game := gfx3d.Scene(
+        camera: cam,
+        items: shiny,
+        light: gfx3d.Light(
+            dir: gfx3d.v3(-0.3, -1.0, -0.2).unit(),
+            ambient: 0.2,
+            diffuse: 0.7,
+            shadows: true,
+            points: points,
+            shadow_reach: 20.0,
+            shadow_steps: 3,
+            mirror: 1.0,
+        ),
+        background: 0x102030,
+    )
+    game.light.ambient_color = 0x80b0ff
+    game.light.ground_color = 0x604020
+    game.wetness = 0.85
+    game.fog = gfx3d.Fog(color: 0x9db8d0, density: 0.02)
+    game.grade = gfx3d.Grade(exposure: 1.25)
+    game.environment = around
+    first := gpu.render(game, 256, 256)?
+    mut later := first
+    for _ in 0..12
+        later = gpu.render(game, 256, 256)?
+    mut moved := 0
+    mut most := 0
+    for y in 0..256
+        for x in 0..256
+            p := first.pixel(x, y)
+            q := later.pixel(x, y)
+            if p != q
+                moved += 1
+            for shift in [24, 16, 8, 0]
+                most = most.max((((p >> shift) & 255) - ((q >> shift) & 255)).abs())
+    there := cpu.render(game, 256, 256)?
+    mut apart := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(later.pixel(x, y), there.pixel(x, y))
+                apart += 1
+    print("a game's effects, every shader against the set's own: {moved} of 65536 pixels differ, by at most {most} {most <= 2}")
+    print("a game's effects: {apart} of 65536 pixels differ from the processor's {apart < 2500}")
 
 ## A pillar, a box and a pane of glass around two lamps with halos
 ## (std.gfx3d.59), over the background, with fog and a grade, and with the

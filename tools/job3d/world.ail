@@ -30,6 +30,9 @@
 ## with no load limit and then with one (std.gfx3d.73; `AIL_LOAD_LIMIT` milliseconds, 2 if not set).
 ## With `AIL_3D_CLOCKS=1` in the environment each frame prints where its time
 ## went on standard error, and where a hand-over under a load limit spent its.
+## `AIL_3D_KEEP=FILE` writes the last frame's bytes to FILE; `tools/job3d/apart.py`
+## tells two such files apart. `AIL_3D_SETS=0` has Metal draw every frame with
+## the shaders of every effect.
 use std.gc
 use std.gfx3d
 use std.gfx3d.render
@@ -402,6 +405,15 @@ fn main() ! render.RenderError
         for at in 0..w * h * 4
             sum = (sum * 31 + dst.offset(at).read().to_int()) % 1000000007
         print("last frame's pixels: {sum}")
+        # `AIL_3D_KEEP=FILE` writes that frame's bytes there, four a pixel, so
+        # that two runs can be told apart pixel by pixel.
+        if keep := env.get("AIL_3D_KEEP")
+            mut raw := List[u8]()
+            raw.reserve(w * h * 4)
+            for at in 0..w * h * 4
+                raw.push(dst.offset(at).read())
+            fs.write_bytes(keep, bytes.from_list(raw)) else err
+                print("cannot write {keep}: {err}")
         # What a game adds, on the same view: things that move, things that
         # come and go, and a camera that turns fast. The worst frame is what
         # a player feels.

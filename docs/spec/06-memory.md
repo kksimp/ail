@@ -190,8 +190,9 @@ where it stands when the pages after it are free, and otherwise moves, so a
 growing list leaves no dead copy behind. When the process has
 worker threads, each thread allocates from a cache of its own and takes the
 shared lock only to refill it. When the heap spans 32 MB or more, the threads
-parked for the collection help mark. Neither changes what a program observes.
-*(ADR 0564, ADR 0943, ADR 0944, ADR 1187, ADR 1226, ADR 1311, ADR 1334, ADR 1464, ADR 1686, ADR 1697)*
+parked for the collection help mark; a process with one thread starts up to
+three threads for that once a collection has paused it 2 ms, and they sweep with it. Neither changes what a program observes.
+*(ADR 0564, ADR 0943, ADR 0944, ADR 1187, ADR 1226, ADR 1311, ADR 1334, ADR 1464, ADR 1686, ADR 1697, ADR 1761, ADR 1762)*
 
 ```ail rules=mem.gc.2,mem.gc.3,mem.gc.4,mem.gc.5
 fn main()
@@ -345,7 +346,10 @@ a `Map[str, int]` with `collections` (since the start), `pause_us` (all pauses),
 `max_pause_us` (the longest), `hinted` (collections a hint started) and `live_bytes`
 (after the last collection). Neither needs a capability. The time of a collection stays
 unspecified (`mem.nospec.1`); a hint changes when, not whether, memory is reclaimed.
-*(ADR 1397)*
+The pauses are not the whole cost of a collection: a sweep left to the allocator is paid
+after the pause. A program that draws frames should time its frames and judge by the
+longest, not by `max_pause_us`.
+*(ADR 1397, ADR 1762)*
 
 ```ail rules=mem.gc.8
 use std.gc
@@ -667,6 +671,7 @@ program prints or returns.
 | `AIL_GC_GROWTH` | Heap growth in percent of the live bytes; a positive whole number, else exit 2 | `mem.gc.9`, ADR 1414 |
 | `AIL_GC_BOUND` | `1`: with threads the floor less the live bytes, and at least half of it, is the least goal (`mem.gc.5`). Off by default | `mem.gc.5`, ADR 1560 |
 | `AIL_GC_VERIFY` | `1` checks the heap at each collection; `LO,HI,STRIDE` also checks during allocation, and every allocation takes the counted, shared path | ADR 0943, ADR 0944 |
+| `AIL_GC_HELPERS=0` | A process with one thread starts no threads to help the collector mark | ADR 1761 |
 | `AIL_HUGE_PAGES=1` | On Linux, asks for transparent huge pages over the heap (`MADV_HUGEPAGE`): fewer TLB misses for random access to a large heap, possibly more resident memory. No effect on macOS and Windows | #2079 |
 | `AIL_LEAK` | `1`, `json`, `all` or `all,json`: the leak report | `san.leak.3`, ADR 0969 |
 

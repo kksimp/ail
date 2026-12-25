@@ -1,0 +1,43 @@
+## A picture the program still holds does not change when the next frame is
+## drawn (std.gfx3d.9): each `render` gives a picture with bytes of its own,
+## on the GPU as on the CPU.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn same(a image.Image, b image.Image) bool
+    a.width == b.width and a.height == b.height and a.pixels == b.pixels
+
+fn kept(mut r render.Renderer) bool ! render.RenderError
+    box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(
+        cam,
+        [gfx3d.Instance(mesh: box, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xff0000)],
+        0x0000ff,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 1.0, diffuse: 0.0)
+    first := r.render(scene, 96, 64)?
+    centre := first.pixel(48, 32)
+    corner := first.pixel(2, 2)
+    # The same picture again, drawn before anything else is.
+    again := r.render(scene, 96, 64)?
+    # Then another one: green on black, and a different size after it.
+    scene.items[0].color = 0x00ff00
+    scene.background = 0x000000
+    second := r.render(scene, 96, 64)?
+    third := r.render(scene, 40, 40)?
+    print("  frames one and two differ {not same(first, second)}, the repeat matches {same(first, again)}")
+    print("  frame one after the others: centre {first.pixel(48, 32) == centre} corner {first.pixel(2, 2) == corner} whole {same(first, again)}")
+    print("  red box on blue {((centre >> 24) & 255) > 200} {((corner >> 8) & 255) > 200}, then green on black {((second.pixel(48, 32) >> 16) & 255) > 200} {(second.pixel(2, 2) >> 8) == 0}")
+    third.width == 40 and same(first, again)
+
+fn main() ! render.RenderError
+    print("the renderer of this machine")
+    mut r := render.open()
+    a := kept(mut r)?
+    print("the CPU's")
+    mut s := render.software()
+    b := kept(mut s)?
+    print("kept {a} {b}")

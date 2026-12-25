@@ -33,6 +33,14 @@ GCP_LONG_HD := 1073741824
 ## cost more than it saves.
 GCP_MIN_HEAP := 33554432
 
+## The mark helpers of a program with no tasks (notask.ail, ADR 1761): the
+## address of their block, 0 before the first long pause, -1 when there are
+## none to have (one core, `AIL_GC_HELPERS=0`, or a thread that did not start).
+H_GCH := 508
+## The longest pause so far, in nanoseconds, from which helpers are started:
+## a program whose collections are short never gets a second thread.
+GCH_MIN_PAUSE := 2000000
+
 ## The shared stack's lock: a spin, since `lock` would park for the
 ## collection that is running.
 fn gcp_lock(m int)
@@ -74,9 +82,14 @@ fn gc_par_spill(c int)
 
 ## Mark until the phase is done, on any thread taking part.
 fn gc_par_work()
+    gc_par_work_on(heap_tb(heap_state()) + 8 * H_MARKS)
+
+## The same with the thread's own mark stack at `c` (three words: its address,
+## its entries, how many are used): a mark helper of a program with no tasks
+## has no allocation cache to keep one in (notask.ail, ADR 1761).
+fn gc_par_work_on(c int)
     m := heap_state()
     g := gc_stack()
-    c := heap_tb(m) + 8 * H_MARKS
     if load64(c) == 0
         st := sys_mmap(8 * GCP_LCAP)
         if st < 0

@@ -14,6 +14,11 @@ use std.image
 use std.mem
 use std.time
 
+extern c fn memmove(dst *u8, src int, n int) int
+
+## The address of the first byte of `b`.
+extern c "ail:rt" fn gpu_vec_addr(b bytes) int
+
 pub error struct RenderError "{self.why}"
     pub why str
 
@@ -76,6 +81,29 @@ pub fn open_gpu() Renderer ! RenderError
     other := vulkan.open() else err
         return RenderError(why: err.why)
     Renderer(meshes: [], textures: [], gone: Map[int, bool](), gpu: none, vk: other, last: none)
+
+## Whether items in view that stand wholly behind a solid box
+## (`Mesh.solid`) are left out of the picture (std.gfx3d.78): on at first, and
+## `AIL_3D_HIDE=0` turns it off. The picture is the same either way.
+pub fn Renderer.set_hiding(mut self, on bool)
+    if gpu := self.gpu
+        mut device := gpu
+        device.hider.turn(on)
+        self.gpu = device
+    if found := self.vk
+        mut other := found
+        other.hider.turn(on)
+        self.vk = other
+
+## How many items in view the last frame left out as hidden, and how many it
+## looked at (std.gfx3d.78): 0 and 0 for a frame that tested nothing, and on
+## the CPU.
+pub fn Renderer.hidden(self)(int, int)
+    if gpu := self.gpu
+        return (gpu.hider.hidden, gpu.hider.tested)
+    if found := self.vk
+        return (found.hider.hidden, found.hider.tested)
+    (0, 0)
 
 ## `metal`, `vulkan` or `software`.
 pub fn Renderer.backend(self) str
@@ -252,6 +280,11 @@ pub fn Renderer.prepare(mut self, scene gfx3d.Scene, w int, h int) ! RenderError
         other.prepare(scene, w, h) else err
             return RenderError(why: err.why)
         self.vk = other
+    if gpu := self.gpu
+        mut device := gpu
+        device.prepare(scene, w, h) else err
+            return RenderError(why: err.why)
+        self.gpu = device
 
 ## Six pictures of `scene` as it is seen from `at`, each `size` pixels a side:
 ## what `add_environment` and `update_environment` take, so that shiny things
@@ -748,10 +781,10 @@ fn Renderer.draw_to(mut self, scene_shown gfx3d.Scene, w int, h int, dst *u8) ! 
     if drawn
         self.settle()
         return
-    px := self.rasterize(scene_shown, w, h)
+    # In two blocks: a byte at a time was 8 MB of checked reads for a full HD picture.
+    held := bytes.from_list(self.rasterize(scene_shown, w, h))
     unsafe
-        for i in 0..px.len()
-            dst.offset(i).write(px[i])
+        _ := memmove(dst, gpu_vec_addr(held), held.len())
 
 ## A surface the GPU can draw into and the window can show, or `none` without a
 ## GPU (std.gfx3d.9).
@@ -891,31 +924,22 @@ fn Renderer.share(
 ## `scene` as a `w` by `h` picture.
 pub fn Renderer.render(mut self, scene gfx3d.Scene, w int, h int) image.Image ! RenderError
     requires w > 0 and h > 0
-    mut out := List[u8]()
-    if self.backend() != "software"
-        unsafe
-            block := mem.alloc(w * h * 4, 0.to_u8())
-            self.render_to(scene, w, h, block) else err
-                mem.free(block)
-                return err
-            # Eight bytes at a time: a byte at a time is 100 ms for a full
-            # HD picture.
-            size := w * h * 4
-            out.reserve(size)
-            words := mem.cast(block, 0)
-            for i in 0..size / 8
-                out.push_i64_le(words.offset(i).read())
-            for i in size / 8 * 8..size
-                out.push(block.offset(i).read())
-            mem.free(block)
-    else
-        out = if self.changes(scene) then self.rasterize(
-            self.live(scene),
-            w,
-            h,
-        ) else self.rasterize(scene, w, h)
-    image.image(w, h, bytes.from_list(out)) else err
+    px := if self.backend()
+        != "software" then self.read_back(scene, w, h)? elif self.changes(scene) then bytes.from_list(
+            self.rasterize(self.live(scene), w, h),
+        ) else bytes.from_list(self.rasterize(scene, w, h))
+    image.image(w, h, px) else err
         return RenderError(why: err.why)
+
+## The GPU's picture of `scene`, copied once, straight into new bytes: a block
+## of its own, a list and the bytes were three passes over a full HD picture's
+## 8 MB and a mapping made and given back for each frame. Each picture has
+## bytes of its own, so one the program still holds never changes.
+fn Renderer.read_back(mut self, scene gfx3d.Scene, w int, h int) bytes ! RenderError
+    held := bytes.zeros(w * h * 4)
+    unsafe
+        self.render_to(scene, w, h, mem.null().offset(gpu_vec_addr(held)))?
+    held
 
 ## The number in `scene.items` of the nearest instance under the pixel `x`,
 ## `y` of a `w` by `h` view, or `none` (std.gfx3d.6).

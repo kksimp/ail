@@ -56,7 +56,8 @@ Associated functions see no members by bare name. *(ADR 0141, ADR 1081)*
 **trait.method.7** — A parameter or local of a method may have the name of a
 field of its receiver: from its declaration to the end of its block the bare
 name means the local, and `self.x` the field. It may share a method's name,
-since a method is only reached through a call. A bare call whose name is both
+since a method is only reached through a call; a local that holds a function is
+called the same way (`type.fn.3`), so it hides the method too. A bare call whose name is both
 a method of the receiver and a top-level or prelude function is a
 compile-time error; the help suggests `self.f()` or renaming.
 *(ADR 0141, ADR 0044, ADR 1121)*
@@ -305,6 +306,32 @@ default method with the same name of a standard (prelude) trait, so
 (`type.coll.11`) therefore hides `Ord`'s `min(other)`, and a user type's own
 `min` keeps working when the type implements `Ord`. Methods of user traits
 stay ambiguous under `trait.res.1`. *(ADR 0137)*
+
+**trait.res.3** — When a type has a method `f` of its own and a trait it
+implements, other than the standard ones, has a method `f` too, `x.f()` stays
+ambiguous (`trait.res.1`), `Trait.f(x, ...)` calls the trait's method and
+`Type.f(x, ...)` calls the type's own. `x` MUST be a `Type`; a `mut self`
+method changes it, as `x.f()` would. Where no trait's method has the name,
+`Type.f` names no method (`trait.method.4`). *(ADR 1760)*
+
+```ail rules=trait.res.3
+trait Shape
+    fn area(self) int
+
+struct Box
+    w int
+
+fn Box.area(self) int
+    self.w * self.w
+
+impl Shape for Box
+    fn area(self) int
+        -1
+
+fn main()
+    b := Box(w: 3)
+    print("{Box.area(b)} {Shape.area(b)}")
+```
 
 ```ail rules=trait.res.2
 fn main()

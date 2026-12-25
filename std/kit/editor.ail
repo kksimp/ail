@@ -69,6 +69,8 @@ pub struct Editor
     rows List[textedit.Row] = []
     ## For each line, the index of its first row.
     first_row List[int] = []
+    ## The version of `doc` that `rows` is for.
+    laid int = -1
     ## Lines for the host (the clipboard), taken by the app's `lines()`.
     out List[str] = []
     menu_at app.Popup? = none
@@ -108,6 +110,9 @@ pub fn Editor.set_text(mut self, text str)
     if text == self.doc.text()
         return
     self.doc.set_text(text)
+    self.goal_x = -1.0
+    self.relayout()
+    self.clamp_scroll()
     self.render()
 
 pub fn Editor.set_palette(mut self, p kit.Palette)
@@ -231,6 +236,7 @@ fn Editor.relayout(mut self)
             rows.push(textedit.Row(line: i, start: a, end: b, xs: textedit.edges(adv, a, b)))
     self.rows = rows
     self.first_row = first
+    self.laid = self.doc.version
 
 ## The row the caret at `p` is drawn on: at a wrapped row's end it sits at the
 ## start of the next row, as AppKit draws it.
@@ -552,7 +558,7 @@ fn number_measure(label str) app.Measure
 
 ## Rebuilds the display list.
 pub fn Editor.render(mut self)
-    if self.rows.is_empty() or self.first_row.len() != self.doc.lines.len()
+    if self.rows.is_empty() or self.laid != self.doc.version
         self.relayout()
     c := textedit.colors_for(self.palette)
     rh := self.row_h()
@@ -671,7 +677,9 @@ pub fn Editor.render(mut self)
     # The gutter (LineNumberRuler.drawHashMarksAndLabels): each line's bar and label.
     if self.gutter > 0.0
         ops.push(app.Op.Fill(x: 0.0, y: 0.0, w: self.gutter, h: self.h, color: c.background))
-        for r in first_visible..=last_visible
+        # From the first row of the line at the top, whose bar may reach into view.
+        top := if first_visible < self.rows.len() then self.first_row[self.rows[first_visible].line] else 0
+        for r in top..=last_visible
             row := self.rows[r]
             if row.start != 0
                 continue

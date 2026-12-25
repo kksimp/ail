@@ -1843,12 +1843,19 @@ fn Gate.fmt(mut self, tmp str)
         "fn Pt.copy(self) Pt",
         "    Pt(x, y)",
         "",
+        # trait.method.7: a local function hides the method, so its call stays bare.
+        "fn Pt.own(self) int",
+        "    fn sum() int",
+        "        7",
+        "    sum()",
+        "",
         "fn main()",
         "    mut p := Pt(x: 1, y: 2)",
         "    p.shift(3)",
         "    print(p.scaled(2).sum())",
         "    print(p.copy().sum())",
         "    print(p.hello())",
+        "    print(p.own())",
         "",
     ].join("\n")
     explicit := bare
@@ -1870,7 +1877,7 @@ fn Gate.fmt(mut self, tmp str)
     if again.status != 0
         self.red("fmt.self --check", "exit {again.status}\n{again.out}{again.err}")
     run_explicit := ail_run(["run", members]) else return
-    if run_bare.out != "now 4 6\n12\n6\nhi pt\n" or run_explicit.out != run_bare.out
+    if run_bare.out != "now 4 6\n12\n6\nhi pt\n7\n" or run_explicit.out != run_bare.out
         self.red("fmt.self meaning", "{run_bare.out}{run_bare.err}---\n{run_explicit.out}")
     # The staging switch `--self` is gone (ADR 1081): one layout, no option.
     gone := ail_run(["fmt", "--self", "--stdout", members]) else return
@@ -5783,7 +5790,7 @@ fn stress_run(env str, exe str) proc.Output
 ## that end with `STRESS GREEN`. Each is built once (so the setting below does not reach the compiler) and run by default,
 ## on one thread (`AIL_THREADS=1`), with `AIL_GC_VERIFY=1` (every block's header checked at each collection, exit 70 on a
 ## bad one) and with a strided heap check during allocation. Each is also built with `--gc low-pause` and run three times
-## with `AIL_GC_VERIFY=snapshot` (ADR 1541). `conc_sched.ail` runs under random schedules instead
+## with `AIL_GC_VERIFY=snapshot-poison` (ADRs 1541, 1765). `conc_sched.ail` runs under random schedules instead
 ## (`ail run --schedule=random:N`). Then every `par_*` case that has only an `.out` file must print it with
 ## `AIL_THREADS=1`, so a loop that auto-parallelised wrongly (or only gave the right answer on one thread) is red.
 fn Gate.stress(mut self, tmp str)
@@ -5810,7 +5817,9 @@ fn Gate.stress(mut self, tmp str)
                 self.red("stress {name} ({m[0]})", "exit {r.status}\n{r.out}")
         # The low-pause collector under its snapshot check (ADR 1541): a store the compiler or the runtime makes
         # with no barrier shows as a marked object that points to an unmarked one (native.reuse.3 was found so).
-        # Which allocation a mark starts at varies from run to run, so each program runs three times.
+        # `snapshot-poison` also fills what a sweep frees and holds threads where the sweep beside the program
+        # meets them (ADR 1765). Which allocation a mark starts at varies from run to run, so each program runs
+        # three times.
         if stem == "conc_sched"
             continue
         low := "{exe}_lowpause"
@@ -5829,7 +5838,7 @@ fn Gate.stress(mut self, tmp str)
             )
             continue
         for turn in 1..4
-            r := stress_run("AIL_GC_VERIFY=snapshot", low)
+            r := stress_run("AIL_GC_VERIFY=snapshot-poison", low)
             if r.status != 0 or not lf(r.out).trim().ends_with("STRESS GREEN")
                 self.red(
                     "stress {name} (low-pause, snapshot check, run {turn})",
@@ -5866,6 +5875,9 @@ fn Gate.ffi_abi(mut self)
     r := sh_run(script)
     if r.status != 0 or not (r.out.contains("ffi-abi: GREEN") or r.out.contains("ffi-abi: SKIPPED"))
         self.red("ffi-abi", "exit {r.status}\n{r.out}")
+    elif r.out.contains("ffi-abi: SKIPPED")
+        # Printed by the gate script even when the suite is green: a skip must not look like a pass.
+        print("SKIPPED {r.out.trim()}")
 
 ## The fast-core reading of the runtime (`conc.par.26`, ADR 1428) on made-up sysfs trees; Linux only.
 fn Gate.par_cores(mut self)

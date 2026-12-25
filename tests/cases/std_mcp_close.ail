@@ -1,0 +1,35 @@
+## std.mcp.8: after `close` no server is left, also one that never reads its input again, and one
+## that leaves by itself is not waited for longer than that takes.
+use std.mcp
+use std.proc
+use std.time
+
+fn gone(pid int) bool
+    # The program may be a child of the launcher that was started: it can end a moment later.
+    start := time.mono_ns()
+    while proc.alive(pid)
+        if time.since_ms(start) > 10000
+            return false
+        time.sleep_ms(20)
+    true
+
+fn try_one(dir str, mode str) !
+    ail := env.get("AIL") else (env.get("AIL_BINARY") else "ail")
+    at := path.join(dir, mode)
+    mut c := mcp.connect(ail, ["run", "tests/mcp/hostile_server.ail", mode, at])?
+    c.set_timeout(500)
+    _ := c.tools() else []
+    pid := fs.read_text(at)?.trim().to_int() else 0
+    print("{mode}: running {pid > 0 and proc.alive(pid)}")
+    start := time.mono_ns()
+    c.close()
+    took := time.since_ms(start)
+    print("{mode}: left {gone(pid)}, in time {took < 10000}")
+
+fn main() !
+    dir := fs.make_temp_dir("ail-mcp-close-")?
+    try_one(dir, "ids")?
+    try_one(dir, "noise")?
+    for mode in ["ids", "noise"]
+        fs.remove(path.join(dir, mode))?
+    fs.remove(dir)?

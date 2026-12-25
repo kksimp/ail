@@ -579,6 +579,14 @@ struct CeltState
     pf_old_period int
     pf_old_gain float
     pf_old_tapset int
+    ## What concealing a lost frame needs: the noise floor of each band, how
+    ## long the stream has been lost in 2.5 ms units, whether the last good
+    ## frame followed a lost one, and the pitch and filters of the first loss.
+    floor List[float]
+    lost int
+    noisy bool
+    lost_pitch int
+    lost_lpc List[List[float]]
 
 fn zeros(n int) List[float]
     [0.0 for _ in 0..n]
@@ -603,6 +611,11 @@ fn celt_state(channels int) CeltState
         pf_old_period: 0,
         pf_old_gain: 0.0,
         pf_old_tapset: 0,
+        floor: zeros(2 * NB_BANDS),
+        lost: 0,
+        noisy: true,
+        lost_pitch: 0,
+        lost_lpc: [zeros(CELT_LPC), zeros(CELT_LPC)],
     )
 
 ## Coarse band energies (RFC 6716 §4.3.2.1): a Laplace-coded residual on a
@@ -1094,6 +1107,9 @@ struct BandCtx
     tf_change int
     remaining int
     seed int
+    ## Whether the stream gives one channel: an inverted side is then not
+    ## inverted, or it would cancel the mid (RFC 8251 §10).
+    mono bool
 
 ## A band split: the angle, the mid and side gains in Q15, the bits the
 ## angle took and what is left.
@@ -1190,7 +1206,7 @@ fn decode_theta(
         itheta = itheta * 16384 / qn
     elif stereo
         if b > 16 and ctx.remaining > 16
-            inv = d.bit_logp(2)
+            inv = d.bit_logp(2) and not ctx.mono
         itheta = 0
     qalloc := d.tell_frac() - tell
     mut s := Split(
@@ -1585,6 +1601,7 @@ fn all_bands(
         tf_change: 0,
         remaining: 0,
         seed: st.seed,
+        mono: st.channels == 1,
     )
     mut dual := dual0
     mut balance := balance0
@@ -1965,7 +1982,8 @@ fn end_band(bandwidth int) int
 
 ## One CELT frame of `c` coded channels and 120 << lm samples from band
 ## `start` (std.opus.5), read from `d` to the end of its data: the samples of
-## each channel at the int16 scale.
+## each channel `st` gives, at the int16 scale. A mono frame feeds both channels,
+## a stereo frame is averaged for one.
 fn celt_frame(
     mut st CeltState,
     mut d RangeDecoder,
@@ -1977,6 +1995,7 @@ fn celt_frame(
     m := op_lsh(1, lm)
     n := 120 * m
     total := d.data.len() * 8
+    st.noisy = st.lost != 0
     if c == 1
         for i in 0..NB_BANDS
             st.energy[i] = st.energy[i].max(st.energy[NB_BANDS + i])
@@ -2050,18 +2069,24 @@ fn celt_frame(
     blocks := if transient then m else 1
     nb := if transient then 120 else n
     base := HIST - n
-    for ch in 0..c
-        mut h := st.hist[ch]
-        for j in 0..HIST - n + OVERLAP
-            h[j] = h[j + n]
-        for j2 in HIST - n + OVERLAP..HIST + OVERLAP
-            h[j2] = 0.0
-        freq := denormalise(xs[ch], st, ch, start, end.min(21), m, silence)
+    # Synthesis runs once for each channel the stream gives, whatever the frame
+    # codes: each keeps its own overlap and filter history when frames switch
+    # between mono and stereo.
+    gives := st.channels
+    freqs := [denormalise(xs[co], st, co, start, end.min(21), m, silence) for co in 0..c]
+    for ch in 0..gives
+        mut h := shifted(st.hist[ch], n)
+        freq := if c == gives
+            freqs[ch]
+        elif c == 1
+            freqs[0]
+        else
+            [0.5 * (freqs[0][k4] + freqs[1][k4]) for k4 in 0..freqs[0].len()]
         for bl in 0..blocks
             imdct_add(mut h, base + nb * bl, freq, bl, blocks, plan)
         st.hist[ch] = h
     st.seed = d.rng
-    for ch2 in 0..c
+    for ch2 in 0..gives
         mut hp := st.hist[ch2]
         t0 := st.pf_old_period.max(15)
         t1 := st.pf_period.max(15)
@@ -2098,6 +2123,10 @@ fn celt_frame(
         else
             st.prev2[k2] = st.prev1[k2]
             st.prev1[k2] = st.energy[k2]
+    rise := 0.001 * (st.lost + m).min(160).to_float()
+    for k4 in 0..2 * NB_BANDS
+        st.floor[k4] = (st.floor[k4] + rise).min(st.energy[k4])
+    st.lost = 0
     for ch3 in 0..2
         for i3 in 0..NB_BANDS
             if i3 < start or i3 >= end
@@ -2105,17 +2134,280 @@ fn celt_frame(
                 st.energy[k3] = 0.0
                 st.prev1[k3] = -28.0
                 st.prev2[k3] = -28.0
+    deemphasis(mut st, n)
+
+## A channel's history moved on by `n` samples, with room for the next frame.
+fn shifted(h List[float], n int) List[float]
+    mut out := zeros(HIST + OVERLAP)
+    for j in 0..HIST - n + OVERLAP
+        out[j] = h[j + n]
+    out
+
+## The last `n` samples of each channel's history with the pre-emphasis undone.
+fn deemphasis(mut st CeltState, n int) List[List[float]]
     mut pcm := List[List[float]]()
-    for ch4 in 0..c
-        mut mem := st.deemph[ch4]
-        mut y := [0.0 for _ in 0..n]
-        for i4 in 0..n
-            v := st.hist[ch4][base + i4] + mem
+    for ch in 0..st.channels
+        mut mem := st.deemph[ch]
+        mut y := zeros(n)
+        for i in 0..n
+            v := st.hist[ch][HIST - n + i] + mem
             mem = PREEMPH * v
-            y[i4] = v
-        st.deemph[ch4] = mem
+            y[i] = v
+        st.deemph[ch] = mem
         pcm.push(y)
     pcm
+
+## Lost CELT frames (libopus celt_decode_lost). RFC 6716 leaves this to the
+## decoder; this follows libopus 1.4 so that what comes after a gap, which is
+## predicted from it, comes out as the encoder expects.
+
+CELT_LPC := 24
+PLC_PERIOD := 1024
+PLC_LAG_MIN := 100
+PLC_LAG_MAX := 720
+
+## One lost frame of 120 << lm samples: a repeated pitch period for the first
+## 100 ms, then noise at the background level of each band from `start`.
+fn celt_lost(mut st CeltState, lm int, start int, end int) List[List[float]]
+    n := op_lsh(120, lm)
+    if st.lost >= 40 or start != 0 or st.noisy
+        lost_noise(mut st, n, lm, start, end)
+    else
+        lost_pitch(mut st, n)
+    st.lost = (st.lost + op_lsh(1, lm)).min(10000)
+    deemphasis(mut st, n)
+
+fn lost_noise(mut st CeltState, n int, lm int, start int, end int)
+    decay := if st.lost == 0 then 1.5 else 0.5
+    m := op_lsh(1, lm)
+    for ch in 0..st.channels
+        for i in start..end
+            k := ch * NB_BANDS + i
+            st.energy[k] = st.floor[k].max(st.energy[k] - decay)
+    mut rows := List[List[float]]()
+    for _ in 0..st.channels
+        mut x := zeros(n)
+        for i2 in start..end
+            lo := m * EBANDS[i2]
+            hi := m * EBANDS[i2 + 1]
+            mut band := List[float]()
+            for _ in lo..hi
+                st.seed = lcg(st.seed)
+                band.push(w32(st.seed).shr(20).to_float())
+            unit := renormalise(band, 1.0)
+            for j in 0..hi - lo
+                x[lo + j] = unit[j]
+        rows.push(x)
+    for ch2 in 0..st.channels
+        freq := denormalise(rows[ch2], st, ch2, start, end, m, false)
+        mut h := shifted(st.hist[ch2], n)
+        imdct_add(mut h, HIST - n, freq, 0, 1, PLANS[lm])
+        st.hist[ch2] = h
+
+## The autocorrelation of `x` at lags 0..=lags, with a noise floor of -40 dB and
+## the lag window both users of it want.
+fn plc_autocorr(x List[float], lags int) List[float]
+    mut ac := List[float]()
+    for k in 0..lags + 1
+        mut sum := 0.0
+        for i in k..x.len()
+            sum += x[i] * x[i - k]
+        w := 0.008 * k.to_float()
+        ac.push(if k == 0 then sum * 1.0001 else sum - sum * w * w)
+    ac
+
+## Linear prediction by Levinson-Durbin, stopping at 30 dB (_celt_lpc).
+fn plc_lpc(ac List[float]) List[float]
+    p := ac.len() - 1
+    mut lpc := zeros(p)
+    mut left := ac[0]
+    if ac[0] <= 1e-10
+        return lpc
+    for i in 0..p
+        mut rr := ac[i + 1]
+        for j in 0..i
+            rr += lpc[j] * ac[i - j]
+        r := 0.0 - rr / left
+        lpc[i] = r
+        for j2 in 0..(i + 1).shr(1)
+            a := lpc[j2]
+            b := lpc[i - 1 - j2]
+            lpc[j2] = a + r * b
+            lpc[i - 1 - j2] = b + r * a
+        left -= r * r * left
+        if left <= 0.001 * ac[0]
+            break
+    lpc
+
+## The two lags with the best normalised correlation (find_best_pitch).
+fn best_lags(xcorr List[float], y List[float], step int, n int)(int, int)
+    mut syy := 1.0
+    for j in 0..n
+        syy += y[j * step] * y[j * step]
+    mut num := [-1.0, -1.0]
+    mut den := [0.0, 0.0]
+    mut at := [0, 1]
+    for i in 0..xcorr.len()
+        if xcorr[i] > 0.0
+            # libopus scales by 1e-12 to keep the square inside a 32-bit float.
+            v := xcorr[i] * 1e-12
+            sq := v * v
+            if sq * den[1] > num[1] * syy
+                if sq * den[0] > num[0] * syy
+                    num[1] = num[0]
+                    den[1] = den[0]
+                    at[1] = at[0]
+                    num[0] = sq
+                    den[0] = syy
+                    at[0] = i
+                else
+                    num[1] = sq
+                    den[1] = syy
+                    at[1] = i
+        syy += y[(i + n) * step] * y[(i + n) * step] - y[i * step] * y[i * step]
+        syy = syy.max(1.0)
+    (at[0], at[1])
+
+## The pitch period of what was decoded last (celt_plc_pitch_search).
+fn plc_pitch(st CeltState) int
+    half := HIST / 2
+    mut lp := zeros(half)
+    for ch in 0..st.channels
+        h := st.hist[ch]
+        lp[0] += 0.25 * h[1] + 0.5 * h[0]
+        for i in 1..half
+            lp[i] += 0.25 * h[2 * i - 1] + 0.25 * h[2 * i + 1] + 0.5 * h[2 * i]
+    mut lpc := plc_lpc(plc_autocorr(lp, 4))
+    mut g := 1.0
+    for i2 in 0..4
+        g *= 0.9
+        lpc[i2] = lpc[i2] * g
+    fir := [
+        lpc[0] + 0.8,
+        lpc[1] + 0.8 * lpc[0],
+        lpc[2] + 0.8 * lpc[1],
+        lpc[3] + 0.8 * lpc[2],
+        0.8 * lpc[3],
+    ]
+    mut y := zeros(half)
+    for i3 in 0..half
+        mut sum := lp[i3]
+        for j in 0..5
+            if i3 - 1 - j >= 0
+                sum += fir[j] * lp[i3 - 1 - j]
+        y[i3] = sum
+    x0 := PLC_LAG_MAX / 2
+    len := HIST - PLC_LAG_MAX
+    span := PLC_LAG_MAX - PLC_LAG_MIN
+    mut coarse := List[float]()
+    for i4 in 0..span / 4
+        mut sum2 := 0.0
+        for j2 in 0..len / 4
+            sum2 += y[x0 + 2 * j2] * y[2 * (i4 + j2)]
+        coarse.push(sum2)
+    c0, c1 := best_lags(coarse, y, 2, len / 4)
+    mut fine := List[float]()
+    for i5 in 0..span / 2
+        if (i5 - 2 * c0).abs() > 2 and (i5 - 2 * c1).abs() > 2
+            fine.push(0.0)
+            continue
+        mut sum3 := 0.0
+        for j3 in 0..len / 2
+            sum3 += y[x0 + j3] * y[i5 + j3]
+        fine.push(sum3.max(-1.0))
+    best, _ := best_lags(fine, y, 1, len / 2)
+    mut nudge := 0
+    if best > 0 and best < span / 2 - 1
+        a := fine[best - 1]
+        b := fine[best]
+        c := fine[best + 1]
+        if c - a > 0.7 * (b - a)
+            nudge = 1
+        elif a - c > 0.7 * (b - c)
+            nudge = -1
+    PLC_LAG_MAX - (2 * best - nudge)
+
+fn lost_pitch(mut st CeltState, n int)
+    first := st.lost == 0
+    if first
+        st.lost_pitch = plc_pitch(st)
+    pitch := st.lost_pitch
+    fade := if first then 1.0 else 0.8
+    exc_len := (2 * pitch).min(PLC_PERIOD)
+    span := n + OVERLAP
+    base := HIST - n
+    for ch in 0..st.channels
+        old := st.hist[ch]
+        if first
+            mut wx := old[HIST - PLC_PERIOD..HIST]
+            for i in 0..OVERLAP
+                wx[i] = wx[i] * WINDOW[i]
+                wx[PLC_PERIOD - 1 - i] = wx[PLC_PERIOD - 1 - i] * WINDOW[i]
+            st.lost_lpc[ch] = plc_lpc(plc_autocorr(wx, CELT_LPC))
+        lpc := st.lost_lpc[ch]
+        # The excitation of the last samples, period by period.
+        mut exc := zeros(exc_len)
+        for i2 in 0..exc_len
+            p := HIST - exc_len + i2
+            mut sum := old[p]
+            for j in 0..CELT_LPC
+                sum += lpc[j] * old[p - 1 - j]
+            exc[i2] = sum
+        # A decaying signal keeps decaying.
+        mut e1 := 1.0
+        mut e2 := 1.0
+        half := exc_len / 2
+        for i3 in 0..half
+            a := exc[exc_len - half + i3]
+            b := exc[exc_len - 2 * half + i3]
+            e1 += a * a
+            e2 += b * b
+        decay := (e1.min(e2) / e2).sqrt()
+        mut h := shifted(old, n)
+        mut gain := fade * decay
+        mut s1 := 0.0
+        mut j2 := 0
+        for i4 in 0..span
+            if j2 >= pitch
+                j2 -= pitch
+                gain *= decay
+            h[base + i4] = gain * exc[exc_len - pitch + j2]
+            t := old[HIST - pitch + j2]
+            s1 += t * t
+            j2 += 1
+        mut s2 := 0.0
+        for i5 in 0..span
+            mut sum2 := h[base + i5]
+            for j3 in 0..CELT_LPC
+                sum2 -= lpc[j3] * h[base + i5 - 1 - j3]
+            h[base + i5] = sum2
+            s2 += sum2 * sum2
+        if not (s1 > 0.2 * s2)
+            for i6 in 0..span
+                h[base + i6] = 0.0
+        elif s1 < s2
+            ratio := ((s1 + 1.0) / (s2 + 1.0)).sqrt()
+            for i7 in 0..span
+                w := if i7 < OVERLAP then 1.0 - WINDOW[i7] * (1.0 - ratio) else ratio
+                h[base + i7] = h[base + i7] * w
+        # The next frame's post-filter runs over the overlap again, so it is
+        # undone here, and the overlap is folded as the next MDCT expects it.
+        t0 := st.pf_period.max(15)
+        a0 := st.pf_gain * TAPS[st.pf_tapset * 3]
+        a1 := st.pf_gain * TAPS[st.pf_tapset * 3 + 1]
+        a2 := st.pf_gain * TAPS[st.pf_tapset * 3 + 2]
+        mut tail := zeros(OVERLAP)
+        for i8 in 0..OVERLAP
+            r := HIST + i8 - t0
+            tail[i8] = h[HIST + i8] -
+                a0 * h[r] -
+                a1 * (h[r + 1] + h[r - 1]) -
+                a2 * (h[r + 2] + h[r - 2])
+        for i9 in 0..OVERLAP
+            k := i9.min(OVERLAP - 1 - i9)
+            fold := WINDOW[k] * tail[OVERLAP - 1 - k] + WINDOW[OVERLAP - 1 - k] * tail[k]
+            h[HIST + i9] = fold * WINDOW[OVERLAP - 1 - i9]
+        st.hist[ch] = h
 
 ## SILK (RFC 6716 §4.2), in the fixed point of libopus's decoder so the
 ## output is bit-exact: 32-bit products wrap and shifts floor as in C.
@@ -2745,6 +3037,8 @@ struct SilkChan
     ec_prev_type int
     ec_prev_lag int
     rs Resampler
+    exc List[int]
+    plc SilkLoss
 
 fn silk_chan() SilkChan
     SilkChan(
@@ -2768,6 +3062,8 @@ fn silk_chan() SilkChan
         ec_prev_type: 0,
         ec_prev_lag: 0,
         rs: resampler(16),
+        exc: izeros(320),
+        plc: silk_loss(),
     )
 
 ## Clears what a channel predicts from (silk_decoder_set_fs on a rate change,
@@ -2984,6 +3280,10 @@ fn decode_parameters(mut ch SilkChan, mut ind Indices, cond int) Ctrl
         n0 := [old[i] + (ind.interp * (nlsf[i] - old[i])).shr(2) for i in 0..ch.order]
         a0 = nlsf2a(n0, ch.order)
     ch.prev_nlsf = nlsf
+    # After a lost frame the filters are damped (BWE_AFTER_LOSS_Q16).
+    b1 := if ch.plc.lost > 0 then bwexpander(a1, 63570) else a1
+    if ch.plc.lost > 0
+        a0 = bwexpander(a0, 63570)
     mut pitch := izeros(ch.nb_subfr)
     mut b := izeros(5 * ch.nb_subfr)
     mut scale := 0
@@ -3008,7 +3308,7 @@ fn decode_parameters(mut ch SilkChan, mut ind Indices, cond int) Ctrl
             for i2 in 0..5
                 b[k2 * 5 + i2] = vq[ind.ltp[k2] * 5 + i2].shl(7)
         scale = LTP_SCALES_Q14[ind.ltp_scale]
-    Ctrl(gains: gains, a0: a0, a1: a1, pitch: pitch, b: b, ltp_scale: scale)
+    Ctrl(gains: gains, a0: a0, a1: b1, pitch: pitch, b: b, ltp_scale: scale)
 
 ## The LPC residual of `inp[at..at + n]` (silk_LPC_analysis_filter).
 fn lpc_analysis(inp List[int], at int, coef List[int], n int, order int) List[int]
@@ -3024,7 +3324,7 @@ fn lpc_analysis(inp List[int], at int, coef List[int], n int, order int) List[in
 OFFSETS_Q10 := [100, 240, 32, 100]
 
 ## Excitation through the long- and short-term predictors (silk_decode_core).
-fn decode_core(mut ch SilkChan, ind Indices, ctrl Ctrl, pulses List[int]) List[int]
+fn decode_core(mut ch SilkChan, ind Indices, mut ctrl Ctrl, pulses List[int]) List[int]
     fl := ch.frame_length
     sl := ch.subfr_length
     mem := ch.ltp_mem
@@ -3043,6 +3343,7 @@ fn decode_core(mut ch SilkChan, ind Indices, ctrl Ctrl, pulses List[int]) List[i
         if seed < 0
             e = 0 - e
         exc[i] = e
+        ch.exc[i] = e
         seed = w32(seed + pulses[i])
     mut slpc := ch.slpc
     for _ in 0..sl
@@ -3063,7 +3364,15 @@ fn decode_core(mut ch SilkChan, ind Indices, ctrl Ctrl, pulses List[int]) List[i
             for i2 in 0..16
                 slpc[i2] = smulww(adj, slpc[i2])
         ch.prev_gain = g
-        if ind.sig == 2
+        # An unvoiced frame after voiced ones that were lost starts from the
+        # concealed pitch, to avoid a jump.
+        bridge := ch.plc.lost > 0 and ch.prev_type == 2 and ind.sig != 2 and k < 2
+        if bridge
+            for b5 in 0..5
+                ctrl.b[k * 5 + b5] = if b5 == 2 then 4096 else 0
+            ctrl.pitch[k] = ch.lag_prev
+        voiced := ind.sig == 2 or bridge
+        if voiced
             lag = ctrl.pitch[k]
             if k == 0 or (k == 2 and interp_flag)
                 first := mem - lag - ch.order - 2
@@ -3082,7 +3391,7 @@ fn decode_core(mut ch SilkChan, ind Indices, ctrl Ctrl, pulses List[int]) List[i
                 for i6 in 0..lag + 2
                     sltp_q15[buf_idx - i6 - 1] = smulww(adj, sltp_q15[buf_idx - i6 - 1])
         mut res := izeros(sl)
-        if ind.sig == 2
+        if voiced
             mut p := buf_idx - lag + 2
             for i7 in 0..sl
                 mut acc := 2
@@ -3110,8 +3419,21 @@ fn decode_core(mut ch SilkChan, ind Indices, ctrl Ctrl, pulses List[int]) List[i
 fn silk_frame(mut ch SilkChan, mut d RangeDecoder, vad bool, cond int) List[int]
     mut ind := decode_indices(mut ch, mut d, vad, cond)
     pulses := silk_pulses(mut d, ind.sig, ind.qoff, ch.frame_length)
-    ctrl := decode_parameters(mut ch, mut ind, cond)
-    xq := decode_core(mut ch, ind, ctrl, pulses)
+    mut ctrl := decode_parameters(mut ch, mut ind, cond)
+    xq := decode_core(mut ch, ind, mut ctrl, pulses)
+    loss_update(mut ch, ind.sig, ctrl)
+    ch.plc.lost = 0
+    ch.prev_type = ind.sig
+    ch.first = false
+    keep_out(mut ch, xq)
+    mut out := xq
+    comfort_noise(mut ch, ctrl.gains, mut out)
+    glue(mut ch, mut out)
+    ch.lag_prev = ctrl.pitch[ch.nb_subfr - 1]
+    out
+
+## Moves a frame into the history long-term prediction reads.
+fn keep_out(mut ch SilkChan, xq List[int])
     mem := ch.ltp_mem
     fl := ch.frame_length
     mut kept := List[int]()
@@ -3124,10 +3446,318 @@ fn silk_frame(mut ch SilkChan, mut d RangeDecoder, vad bool, cond int) List[int]
         for i2 in fl - mem..fl
             kept.push(xq[i2])
     ch.out = kept
-    ch.prev_type = ind.sig
-    ch.first = false
-    ch.lag_prev = ctrl.pitch[ch.nb_subfr - 1]
-    xq
+
+## Lost SILK frames (libopus silk/PLC.c and CNG.c 1.4, fixed point like the rest of
+## SILK here): the last pitch period and noise through the last filter, plus
+## comfort noise shaped like the background between words.
+
+## What a channel keeps to stand in for a lost frame (silk_PLC_struct and
+## silk_CNG_struct).
+struct SilkLoss
+    lost int
+    khz int
+    pitch int
+    ltp List[int]
+    lpc List[int]
+    last_lost bool
+    seed int
+    rand_scale int
+    energy int
+    energy_shift int
+    ltp_scale int
+    gains List[int]
+    subfr_length int
+    nb_subfr int
+    noise_khz int
+    noise_exc List[int]
+    noise_nlsf List[int]
+    noise_state List[int]
+    noise_gain int
+    noise_seed int
+
+fn silk_loss() SilkLoss
+    SilkLoss(
+        lost: 0,
+        khz: 0,
+        pitch: 0,
+        ltp: izeros(5),
+        lpc: izeros(16),
+        last_lost: false,
+        seed: 0,
+        rand_scale: 0,
+        energy: 0,
+        energy_shift: 0,
+        ltp_scale: 0,
+        gains: [65536, 65536],
+        subfr_length: 20,
+        nb_subfr: 2,
+        noise_khz: 0,
+        noise_exc: izeros(320),
+        noise_nlsf: izeros(16),
+        noise_state: izeros(16),
+        noise_gain: 0,
+        noise_seed: 3176576,
+    )
+
+## `a` with its bandwidth widened by `chirp0` in Q16 (silk_bwexpander).
+fn bwexpander(a List[int], chirp0 int) List[int]
+    mut out := a
+    mut chirp := chirp0
+    for i in 0..a.len()
+        out[i] = w16(rround(chirp * a[i], 16))
+        chirp += rround(chirp * (chirp0 - 65536), 16)
+    out
+
+## The energy of `x` and the right shift that fits it in 32 bits
+## (silk_sum_sqr_shift).
+fn sum_sqr_shift(x List[int])(int, int)
+    n := x.len()
+    mut shift := 31 - clz32(n)
+    mut e := n
+    for pass in 0..2
+        if pass == 1
+            shift = (shift + 3 - clz32(e)).max(0)
+            e = 0
+        mut i := 0
+        while i < n - 1
+            e += (x[i] * x[i] + x[i + 1] * x[i + 1]).shr(shift)
+            i += 2
+        if i < n
+            e += (x[i] * x[i]).shr(shift)
+    (e, shift)
+
+## About the square root of `x` (silk_SQRT_APPROX).
+fn sqrt_approx(x int) int
+    if x <= 0
+        return 0
+    lz := clz32(x)
+    frac := (if lz <= 24 then x.shr(24 - lz) else x.shl(lz - 24)).bit_and(127)
+    y := (if lz.bit_and(1) == 1 then 32768 else 46214).shr(lz.shr(1))
+    smlawb(y, y, smulbb(213, frac))
+
+fn loss_rate(mut ch SilkChan)
+    if ch.khz != ch.plc.khz
+        ch.plc.pitch = ch.frame_length.shl(7)
+        ch.plc.gains = [65536, 65536]
+        ch.plc.subfr_length = 20
+        ch.plc.nb_subfr = 2
+        ch.plc.khz = ch.khz
+
+## Keeps what a loss after this good frame needs (silk_PLC_update).
+fn loss_update(mut ch SilkChan, sig int, ctrl Ctrl)
+    loss_rate(mut ch)
+    nb := ch.nb_subfr
+    mut ltp := izeros(5)
+    if sig == 2
+        mut best := 0
+        mut j := 0
+        while j < nb and j * ch.subfr_length < ctrl.pitch[nb - 1]
+            mut g := 0
+            for i in 0..5
+                g += ctrl.b[(nb - 1 - j) * 5 + i]
+            if g > best
+                best = g
+                ch.plc.pitch = ctrl.pitch[nb - 1 - j].shl(8)
+            j += 1
+        ltp[2] = best
+        if best < 11469
+            ltp[2] = smulbb(best, 11469.shl(10) / best.max(1)).shr(10)
+        elif best > 15565
+            ltp[2] = smulbb(best, 15565.shl(14) / best).shr(14)
+    else
+        ch.plc.pitch = (ch.khz * 18).shl(8)
+    ch.plc.ltp = ltp
+    for i2 in 0..ch.order
+        ch.plc.lpc[i2] = ctrl.a1[i2]
+    ch.plc.ltp_scale = ctrl.ltp_scale
+    ch.plc.gains = [ctrl.gains[nb - 2], ctrl.gains[nb - 1]]
+    ch.plc.subfr_length = ch.subfr_length
+    ch.plc.nb_subfr = nb
+
+## `res` through the short-term filter `coef` from `state` (its last 16
+## samples), scaled by `gain` in Q10: the samples; `state` moves on.
+fn loss_filter(mut state List[int], res List[int], coef List[int], order int, gain int) List[int]
+    n := res.len()
+    mut s := izeros(16 + n)
+    for k in 0..16
+        s[k] = state[k]
+    mut out := izeros(n)
+    for i in 0..n
+        mut acc := order.shr(1)
+        for j in 0..order
+            acc = smlawb(acc, s[15 + i - j], coef[j])
+        s[16 + i] = sat32(res[i] + lshift_sat32(acc, 4))
+        out[i] = sat16(rround(smulww(s[16 + i], gain), 8))
+    for k2 in 0..16
+        state[k2] = s[n + k2]
+    out
+
+## A frame in the place of a lost one (silk_PLC_conceal).
+fn loss_conceal(mut ch SilkChan) List[int]
+    loss_rate(mut ch)
+    sl := ch.subfr_length
+    nb := ch.nb_subfr
+    mem := ch.ltp_mem
+    order := ch.order
+    g0 := ch.plc.gains[0].shr(6)
+    g1 := ch.plc.gains[1].shr(6)
+    if ch.first
+        ch.plc.lpc = izeros(16)
+    e0, s0 := sum_sqr_shift([sat16(smulww(ch.exc[(nb - 2) * sl + i], g0).shr(8)) for i in 0..sl])
+    e1, s1 := sum_sqr_shift([sat16(smulww(ch.exc[(nb - 1) * sl + i], g1).shr(8)) for i in 0..sl])
+    # The quieter of the last two subframes is the noise.
+    ahead := if e0.shr(s1) < e1.shr(s0) then ch.plc.nb_subfr - 1 else ch.plc.nb_subfr
+    noise_at := (ahead * ch.plc.subfr_length - 128).max(0)
+    mut b := ch.plc.ltp
+    mut scale := ch.plc.rand_scale
+    again := ch.plc.lost > 0
+    harm := if again then 31130 else 32440
+    mut fade := if ch.prev_type == 2
+        (if again then 26214 else 31130)
+    else
+        (if again then 29491 else 32440)
+    coef := bwexpander(ch.plc.lpc[0..order], 64881)
+    for i2 in 0..order
+        ch.plc.lpc[i2] = coef[i2]
+    if not again
+        scale = 16384
+        if ch.prev_type == 2
+            for v in b
+                scale -= v
+            scale = smulbb(scale.max(3277), ch.plc.ltp_scale).shr(14)
+        else
+            inv := inv_pred_gain(coef, order).min(134217728).max(4194304)
+            fade = smulwb(inv.shl(3), fade).shr(14)
+    mut seed := ch.plc.seed
+    mut lag := rround(ch.plc.pitch, 8)
+    first := mem - lag - order - 2
+    white := lpc_analysis(ch.out, first, coef, mem - first, order)
+    inv_gain := inverse32_varq(ch.plc.gains[1], 46).min(1073741823)
+    mut ltp := izeros(mem + ch.frame_length)
+    for i3 in order..mem - first
+        ltp[first + i3] = smulwb(inv_gain, white[i3])
+    mut at := mem
+    for _ in 0..nb
+        for _ in 0..sl
+            mut acc := 2
+            for j in 0..5
+                acc = smlawb(acc, ltp[at - lag + 2 - j], b[j])
+            seed = w32(907633515 + seed * 196314165)
+            pick := seed.shr(25).bit_and(127)
+            ltp[at] = w32(smlawb(acc, ch.exc[noise_at + pick], scale).shl(2))
+            at += 1
+        for j2 in 0..5
+            b[j2] = smulbb(harm, b[j2]).shr(15)
+        scale = smulbb(scale, fade).shr(15)
+        ch.plc.pitch = smlawb(ch.plc.pitch, ch.plc.pitch, 655).min((18 * ch.khz).shl(8))
+        lag = rround(ch.plc.pitch, 8)
+    out := loss_filter(mut ch.slpc, ltp[mem..mem + ch.frame_length], coef, order, g1)
+    ch.plc.ltp = b
+    ch.plc.seed = seed
+    ch.plc.rand_scale = scale
+    ch.lag_prev = lag
+    out
+
+## Follows the background noise in good frames without speech, and adds it to
+## a lost frame (silk_CNG).
+fn comfort_noise(mut ch SilkChan, gains List[int], mut frame List[int])
+    order := ch.order
+    if ch.khz != ch.plc.noise_khz
+        step := 32767 / (order + 1)
+        for i in 0..order
+            ch.plc.noise_nlsf[i] = step * (i + 1)
+        ch.plc.noise_gain = 0
+        ch.plc.noise_seed = 3176576
+        ch.plc.noise_khz = ch.khz
+    if ch.plc.lost == 0
+        if ch.prev_type == 0
+            for i2 in 0..order
+                was := ch.plc.noise_nlsf[i2]
+                ch.plc.noise_nlsf[i2] = was + smulwb(ch.prev_nlsf[i2] - was, 16348)
+            sl := ch.subfr_length
+            mut top := 0
+            mut at := 0
+            for k in 0..ch.nb_subfr
+                if gains[k] > top
+                    top = gains[k]
+                    at = k
+            old := ch.plc.noise_exc
+            for i3 in 0..(ch.nb_subfr - 1) * sl
+                ch.plc.noise_exc[sl + i3] = old[i3]
+            for i4 in 0..sl
+                ch.plc.noise_exc[i4] = ch.exc[at * sl + i4]
+            for g in gains
+                ch.plc.noise_gain += smulwb(g - ch.plc.noise_gain, 4634)
+                if smulww(ch.plc.noise_gain, 46396) > g
+                    ch.plc.noise_gain = g
+        for i5 in 0..order
+            ch.plc.noise_state[i5] = 0
+        return
+    level := ch.plc.noise_gain
+    mut gain := smulww(ch.plc.rand_scale, ch.plc.gains[1])
+    if gain >= 2097152 or level > 8388608
+        gain = gain.shr(16) * gain.shr(16)
+        gain = w32(level.shr(16) * level.shr(16) - gain.shl(5))
+        gain = w32(sqrt_approx(gain).shl(16))
+    else
+        gain = smulww(gain, gain)
+        gain = w32(smulww(level, level) - gain.shl(5))
+        gain = w32(sqrt_approx(gain).shl(8))
+    n := frame.len()
+    mut mask := 255
+    while mask > n
+        mask = mask.shr(1)
+    mut res := izeros(n)
+    for i6 in 0..n
+        ch.plc.noise_seed = w32(907633515 + ch.plc.noise_seed * 196314165)
+        res[i6] = ch.plc.noise_exc[ch.plc.noise_seed.shr(24).bit_and(mask)]
+    coef := nlsf2a(ch.plc.noise_nlsf, order)
+    add := loss_filter(mut ch.plc.noise_state, res, coef, order, gain.shr(6))
+    for i7 in 0..n
+        frame[i7] = sat16(frame[i7] + add[i7])
+
+## Fades in the first good frame after a loss when it is louder than what
+## stood in for the lost one (silk_PLC_glue_frames).
+fn glue(mut ch SilkChan, mut frame List[int])
+    if ch.plc.lost > 0
+        e, s := sum_sqr_shift(frame)
+        ch.plc.energy = e
+        ch.plc.energy_shift = s
+        ch.plc.last_lost = true
+        return
+    if not ch.plc.last_lost
+        return
+    ch.plc.last_lost = false
+    now, shift := sum_sqr_shift(frame)
+    mut energy := now
+    mut was := ch.plc.energy
+    if shift > ch.plc.energy_shift
+        was = was.shr(shift - ch.plc.energy_shift)
+    else
+        energy = energy.shr(ch.plc.energy_shift - shift)
+    ch.plc.energy = was
+    if energy <= was
+        return
+    lz := clz32(was) - 1
+    was = was.shl(lz)
+    ch.plc.energy = was
+    energy = energy.shr((24 - lz).max(0))
+    mut gain := sqrt_approx(was / energy.max(1)).shl(4)
+    slope := ((65536 - gain) / frame.len()).shl(2)
+    for i in 0..frame.len()
+        frame[i] = smulwb(gain, frame[i])
+        gain += slope
+        if gain > 65536
+            break
+
+## One lost SILK frame of one channel (silk_decode_frame with FLAG_PACKET_LOST).
+fn silk_lost_frame(mut ch SilkChan) List[int]
+    mut out := loss_conceal(mut ch)
+    ch.plc.lost += 1
+    keep_out(mut ch, out)
+    comfort_noise(mut ch, [], mut out)
+    glue(mut ch, mut out)
+    out
 
 ## The resampler to 48 kHz (silk_resampler_private_IIR_FIR): 2x up by an
 ## all-pass pair, then a 12-phase FIR.
@@ -3312,6 +3942,9 @@ fn silk_decode(mut st SilkState, mut d RangeDecoder, internal int, khz int, ms i
         st.pred_prev = [0, 0]
         st.sside = [0, 0]
         st.side.rs = st.mid.rs
+    # The first mono frame after stereo still runs the right channel's
+    # resampler, so its delay line empties into the output (silk_Decode).
+    drain := st.api == 2 and internal == 1 and st.internal == 2 and st.side.khz == khz
     st.internal = internal
     mut vad := izeros(6)
     mut lflags := izeros(6)
@@ -3364,7 +3997,7 @@ fn silk_decode(mut st SilkState, mut d RangeDecoder, internal int, khz int, ms i
                     b1.push(0)
             else
                 mut cond2 := COND
-                if i4 <= 1
+                if i4 == 0
                     cond2 = INDEP
                 elif st.prev_mid_only
                     cond2 = INDEP_NO_LTP
@@ -3381,23 +4014,62 @@ fn silk_decode(mut st SilkState, mut d RangeDecoder, internal int, khz int, ms i
         if st.api == 2 and internal == 2
             for v4 in op_resample(mut st.side.rs, b1[1..fl + 1])
                 right.push(v4)
+        elif drain
+            for v5 in op_resample(mut st.side.rs, b0[1..fl + 1])
+                right.push(v5)
         st.prev_mid_only = mid_only
     if st.api == 1
         return [left]
-    if internal == 1
+    if internal == 1 and not drain
         return [left, left]
     [left, right]
+
+## A lost SILK frame of `ms` (10 or 20) milliseconds at 48 kHz.
+fn silk_lost(mut st SilkState, ms int) List[List[int]]
+    khz := st.mid.khz
+    subfr := if ms == 10 then 2 else 4
+    both := st.internal == 2
+    set_fs(mut st.mid, khz, subfr)
+    if both
+        set_fs(mut st.side, khz, subfr)
+        if st.prev_mid_only
+            chan_reset(mut st.side)
+    fl := st.mid.frame_length
+    mut b0 := [0, 0]
+    b0.extend(silk_lost_frame(mut st.mid))
+    mut b1 := [0, 0]
+    if both and not st.prev_mid_only
+        b1.extend(silk_lost_frame(mut st.side))
+    else
+        b1.extend(izeros(fl))
+    split := st.api == 2 and both
+    if split
+        ms_to_lr(mut st, mut b0, mut b1, st.pred_prev, khz, fl)
+    else
+        b0[0] = st.smid[0]
+        b0[1] = st.smid[1]
+        st.smid = [b0[fl], b0[fl + 1]]
+    left := op_resample(mut st.mid.rs, b0[1..fl + 1])
+    st.mid.last_gain = 10
+    if both
+        st.side.last_gain = 10
+    if st.api == 1
+        return [left]
+    if not split
+        return [left, left]
+    [left, op_resample(mut st.side.rs, b1[1..fl + 1])]
 
 ## The Opus layer (RFC 6716 §4.5)
 
 ## An Opus decoder for `channels` output channels (std.opus.5): the CELT and
-## SILK states and what the last frame was, for the crossinges between modes.
+## SILK states and what the last frame was, for the crossings between modes.
 pub struct Stream
     channels int
     celt CeltState
     silk SilkState
     prev_mode int
     prev_redundancy bool
+    end int
 
 ## A decoder for one stream (std.opus.5), giving 1 or 2 channels.
 pub fn stream(channels int) Stream
@@ -3408,31 +4080,64 @@ pub fn stream(channels int) Stream
         silk: silk_state(channels),
         prev_mode: 0,
         prev_redundancy: false,
+        end: 21,
     )
 
-## Modes as the crossinges compare them; 0 is "no frame yet".
+## Modes as the crossings compare them; 0 is "no frame yet".
 SILK_ONLY := 1
 HYBRID := 2
 CELT_ONLY := 3
 
-## A CELT frame for the stream's output channels: a mono frame feeds both
-## channels, a stereo frame is averaged for one.
+## A CELT frame for the stream's output channels.
 fn celt_out(mut st Stream, mut d RangeDecoder, c int, lm int, start int, end int) List[List[float]]
-    pcm := celt_frame(mut st.celt, mut d, c, lm, start, end)
-    if st.channels == c
-        return pcm
-    if st.channels == 2
-        return [pcm[0], pcm[0]]
-    [[0.5 * (pcm[0][i] + pcm[1][i]) for i in 0..pcm[0].len()]]
+    celt_frame(mut st.celt, mut d, c, lm, start, end)
+
+## `f` samples in the place of a lost frame (opus_decode_frame without data):
+## the last mode's layers go on from what they decoded.
+fn conceal(mut st Stream, f int) List[List[float]]
+    if st.prev_mode == 0
+        return [zeros(f) for _ in 0..st.channels]
+    if f > 960
+        mut all := [List[float]() for _ in 0..st.channels]
+        mut done := 0
+        while done < f
+            part := conceal(mut st, 960)
+            for ch in 0..st.channels
+                all[ch].extend(part[ch])
+            done += 960
+        return all
+    mode := if st.prev_redundancy then CELT_ONLY else st.prev_mode
+    mut pcm := [zeros(f) for _ in 0..st.channels]
+    if mode != SILK_ONLY
+        lm := match f
+            120 => 0
+            240 => 1
+            480 => 2
+            _ => 3
+        pcm = celt_lost(mut st.celt, lm, if mode == HYBRID then 17 else 0, st.end)
+    if mode != CELT_ONLY
+        silk := silk_lost(mut st.silk, if f <= 480 then 10 else 20)
+        for ch2 in 0..st.channels
+            for i in 0..f
+                pcm[ch2][i] += silk[ch2][i].to_float()
+    st.prev_mode = mode
+    st.prev_redundancy = false
+    pcm
 
 ## One frame of `f` samples at 48 kHz in `mode` (RFC 6716 §4.5, libopus
 ## opus_decode_frame): the SILK layer, the CELT layer from band 17 in a
 ## hybrid frame, and the 5 ms redundant CELT frame that smooths a crossing.
 fn opus_frame(mut st Stream, data bytes, mode int, pk Packet, c int) List[List[float]] ! OpusError
     f := pk.samples
+    # No data: the encoder left the frame out (DTX), or it was lost.
+    if data.len() <= 1
+        return conceal(mut st, f)
     was := st.prev_mode
     from_silk := mode == CELT_ONLY and was != CELT_ONLY and not st.prev_redundancy
     crossing := was != 0 and (from_silk or (mode != CELT_ONLY and was == CELT_ONLY))
+    mut bridge := List[List[float]]()
+    if crossing and mode == CELT_ONLY
+        bridge = conceal(mut st, f.min(240))
     mut d := decoder(data)
     mut ln := data.len()
     mut silk_pcm := List[List[int]]()
@@ -3454,9 +4159,10 @@ fn opus_frame(mut st Stream, data bytes, mode int, pk Packet, c int) List[List[f
             if ln * 8 < d.tell()
                 return OpusError(why: "a redundant frame longer than its packet")
             d.shorten(red)
-    if crossing and not redundancy
-        return OpusError(why: "a crossing between CELT and SILK without a redundant frame")
+    if crossing and mode != CELT_ONLY and not redundancy
+        bridge = conceal(mut st, 240)
     end := end_band(pk.bandwidth)
+    st.end = end
     mut red_audio := List[List[float]]()
     if redundancy and celt_to_silk
         mut rd := decoder(data[ln..ln + red])
@@ -3508,14 +4214,24 @@ fn opus_frame(mut st Stream, data bytes, mode int, pk Packet, c int) List[List[f
                 w2 := WINDOW[i4] * WINDOW[i4]
                 row4[120 + i4] = w2 * row4[120 + i4] + (1.0 - w2) * red_audio[ch4][120 + i4]
             pcm[ch4] = row4
+    if bridge.len() > 0
+        # 5 ms made up from the old mode, faded into the new one over 2.5 ms.
+        from := if f >= 240 then 120 else 0
+        for ch5 in 0..st.channels
+            for i5 in 0..from
+                pcm[ch5][i5] = bridge[ch5][i5]
+            for i6 in 0..120
+                w3 := WINDOW[i6] * WINDOW[i6]
+                k := from + i6
+                pcm[ch5][k] = w3 * pcm[ch5][k] + (1.0 - w3) * bridge[ch5][k]
     st.prev_mode = mode
     st.prev_redundancy = redundancy and not celt_to_silk
     pcm
 
 ## Decodes one Opus packet with `st` (std.opus.5): interleaved samples at
-## 48 kHz in -1..1, `st.channels` per frame. CELT, SILK and hybrid frames
-## all decode; a crossing between CELT and SILK fails unless the encoder sent
-## the redundant frame that bridges it.
+## 48 kHz in -1..1, `st.channels` per frame. A frame of 0 or 1 bytes, which an
+## encoder sends in silence (DTX), is made up from what came before; so is a
+## lost packet when its TOC byte alone is passed.
 pub fn decode(mut st Stream, b bytes) audio.Clip ! OpusError
     pk := parse_packet(b) else e
         return e

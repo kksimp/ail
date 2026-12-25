@@ -21,10 +21,9 @@ fn net_send_file(h int, fd int, off int, count int, at str) int
         net_closed("connection", at)
         return 0
     if off < 0 or count < 0
-        flush()
-        out_str("trap[std.net.96]: negative offset or count\n")
-        flush_to(2)
-        sys_exit(1)
+        trap_begin("trap[std.net.96]: ")
+        out_str("negative offset or count")
+        trap_end("")
     if count == 0
         return 0
     if load64(o + NET_TLS) != 0
@@ -93,7 +92,12 @@ fn nsf_no_sigpipe()
 
 ## Send `count` bytes of `fd` from `off` by reading them: the bytes sent.
 fn nsf_copy(o int, fd int, off int, count int, at str) int
-    buf := alloc_raw(NSF_PART, KIND_BYTES)
+    buf := nbuf_take()
+    done := nsf_copy_by(o, fd, off, count, at, buf)
+    nbuf_give(buf)
+    done
+
+fn nsf_copy_by(o int, fd int, off int, count int, at str, buf int) int
     mut done := 0
     while done < count
         want := if count - done > NSF_PART then NSF_PART else count - done

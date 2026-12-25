@@ -221,6 +221,8 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
                 if !Surfaces.attach(obj) {
                     FileHandle.standardError.write("AIL App Host: cannot map the surface\n".data(using: .utf8)!)
                 }
+                // std.gfx3d.9: a view that gave up on the direct route shows its copied frames.
+                GpuSurfaces.copied(text(obj, "id"))
                 return true
             }
             if kind == "text" {
@@ -341,16 +343,24 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
             viewSeq += 1
             let seq = viewSeq
             let drops = flag(obj, "drops")
-            DispatchQueue.main.async {
-                Drops.set(drops)
-                onView(title, focus, tree)
-                WindowSize.shape(least, full)
-                // std.app.40: tell the app when the frame of this view line has been committed to the screen.
-                CATransaction.begin()
-                CATransaction.setCompletionBlock {
-                    Outbox.shared.send("presented", ["frame": seq, "at": ProcessInfo.processInfo.systemUptime * 1000])
+            // Only the newest waiting view is shown (std.app.40): an app that sends views faster than the
+            // main thread shows them must not build a queue that key presses and closing wait behind.
+            let job = WaitingView(title: title, focus: focus, tree: tree, drops: drops, seq: seq, least: least, full: full)
+            if WaitingViews.shared.offer(job) {
+                // On the main queue like every other line, so the lines keep their order.
+                DispatchQueue.main.async {
+                    guard let job = WaitingViews.shared.take() else { return }
+                    Drops.set(job.drops)
+                    onView(job.title, job.focus, job.tree)
+                    WindowSize.shape(job.least, job.full)
+                    // std.app.40: tell the app when the frame of this view line has been committed to the screen.
+                    let shown = job.seq
+                    CATransaction.begin()
+                    CATransaction.setCompletionBlock {
+                        Outbox.shared.send("presented", ["frame": shown, "at": ProcessInfo.processInfo.systemUptime * 1000])
+                    }
+                    CATransaction.commit()
                 }
-                CATransaction.commit()
             }
             return true
         }
@@ -360,6 +370,47 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
             if !autoreleasepool(invoking: { take(line) }) { break }
         }
         DispatchQueue.main.async { onEnd() }
+    }
+}
+
+/// A `view` line that has been read and not yet shown.
+struct WaitingView {
+    let title: String
+    let focus: String
+    let tree: Node
+    let drops: Bool
+    let seq: Int
+    let least: (Int, Int)?
+    let full: Bool
+}
+
+/// The newest `view` line that waits for the main thread (std.app.40). One that was still waiting when a
+/// newer one came is skipped; the two share the newer one's `presented` event.
+final class WaitingViews {
+    static let shared = WaitingViews()
+    private let lock = NSLock()
+    private var newest: WaitingView?
+    private var asked = false
+
+    /// From the reader's thread. True when the main thread has to be asked to show it; false when it
+    /// has been asked already and will take this one instead of the one before.
+    func offer(_ job: WaitingView) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        newest = job
+        if asked { return false }
+        asked = true
+        return true
+    }
+
+    /// On the main thread: the view to show, if one waits.
+    func take() -> WaitingView? {
+        lock.lock()
+        defer { lock.unlock() }
+        asked = false
+        let job = newest
+        newest = nil
+        return job
     }
 }
 

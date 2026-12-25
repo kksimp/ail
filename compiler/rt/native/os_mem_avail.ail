@@ -1,0 +1,29 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+
+## `os.memory_available()` (std.os.10, ADR 1763): the memory the system can hand out without swapping, in bytes, 0 when it
+## does not say. The collector asks the same (`ha_avail`, heap_avail.ail), but in a page of its own, which a collection on
+## another thread may be filling, so this reads into a buffer of its own.
+fn os_memory_available() int
+    buf := alloc_raw(4096, KIND_BYTES)
+    if target() == 3
+        return ha_avail_win(buf).max(0)
+    if target() == 2
+        # The host's port is asked for once a program and kept in the collector's page: each ask adds a reference.
+        mut kept := hs(HA_BUF)
+        if kept == 0
+            kept = sys_mmap(HA_BUF_SIZE)
+            if kept <= 0
+                return 0
+            hset(HA_BUF, kept)
+        store64(buf + 2048, load64(kept + 2048))
+        n := ha_avail_mac(buf)
+        store64(kept + 2048, load64(buf + 2048))
+        return n.max(0)
+    # O_RDONLY | O_CLOEXEC.
+    fd := os_open(os_cstr(OS_PATH_A, "/proc/meminfo"), 524288, 0)
+    if fd < 0
+        return 0
+    got := os_read(fd, buf, 4095)
+    os_close(fd)
+    if got <= 0 then 0 else ha_field(buf, got, str_addr("MemAvailable:")).max(0)
