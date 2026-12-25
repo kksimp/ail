@@ -2306,4 +2306,8 @@ in larger pieces. The picture is the same as for the mesh not prepared. A
 prepared mesh whose lists changed length afterwards is written again by the
 renderer; one changed without that is drawn as it was when prepared, so
 `prepared` is called last. The renderer drops the bytes once the GPU has them,
-and the CPU's renderer at once. *(ADR 1736)*
+and the CPU's renderer at once. `gfx3d.prepared(mesh, reversed: true)` also
+writes the triangles last to first behind the indices, 4 bytes an index more:
+a device that draws cut-outs' depth first (std.gfx3d.25) needs them for a mesh
+drawn with a cut-off, and for a mesh without them makes them in the frame that
+first draws it so. The picture is the same either way. *(ADR 1736, ADR 1791)*

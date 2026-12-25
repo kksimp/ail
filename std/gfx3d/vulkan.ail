@@ -2365,6 +2365,8 @@ fn loaded_of(mesh gfx3d.Mesh, form gfx3d.MeshShape, cur gfx3d.MeshFeed) Loaded
         colors: 0,
         starts: form.starts,
         bytes: form.bytes,
+        # Prepared with its triangles last to first: `back` is set with the buffer.
+        back_at: form.back,
     )
 
 ## Most bytes of a mesh that pass from its lists to the staging buffer at once.
@@ -2414,6 +2416,8 @@ fn Vulkan.own(mut self, mut made List[Loaded], staging Block) ! VulkanError
         made[k].normals = buffer
         made[k].uvs = buffer
         made[k].indices = buffer
+        if made[k].back_at > 0
+            made[k].back = buffer
         made[k].colors = buffer
         if made[k].joints > 0
             made[k].skin = buffer
@@ -2531,6 +2535,8 @@ fn Vulkan.pass_on(mut self, mut b Batch) ! VulkanError
         b.made[j].normals = b.buffer
         b.made[j].uvs = b.buffer
         b.made[j].indices = b.buffer
+        if b.made[j].back_at > 0
+            b.made[j].back = b.buffer
         b.made[j].colors = b.buffer
         if b.made[j].joints > 0
             b.made[j].skin = b.buffer
@@ -3364,10 +3370,13 @@ fn Vulkan.back_triangles(mut self, handle int) ! VulkanError
     regions := self.back_regions
     to := self.backs[chunk].used
     last := self.loaded[handle].starts[4] + 12 * (triangles - 1)
-    for t in 0..triangles
-        i64_at(regions, 24 * t, last - 12 * t)
-        i64_at(regions, 24 * t + 8, to + 12 * t)
-        i64_at(regions, 24 * t + 16, 12)
+    unsafe
+        # Written through one pointer: a call for each number took 20 ns a triangle.
+        cell := mem.cast(ptr_at(regions), 0)
+        for t in 0..triangles
+            cell.offset(3 * t).write(last - 12 * t)
+            cell.offset(3 * t + 1).write(to + 12 * t)
+            cell.offset(3 * t + 2).write(12)
     unsafe
         vkCmdCopyBuffer(
             self.command,
