@@ -1,0 +1,31 @@
+## std.kit.10: a line stays a list of grapheme clusters when an edit joins two of them: an accent typed after its
+## letter, a skin tone, the second half of a flag, a delete that brings them together.
+use std.kit.textedit
+
+fn show(d textedit.Doc)
+    print("{d.lines} {d.caret.line}:{d.caret.col}")
+
+fn main()
+    mut d := textedit.from_text("")
+    for t in ["e", "\u{301}", "👍", "🏽", "🇺", "🇸"]
+        d.insert(t)
+        show(d)
+    d.backspace(false, false)
+    show(d)
+    d.set_text("e\u{301}👍🏽!")
+    show(d)
+    d = textedit.from_text("a-\u{301}b")
+    d.move_to(textedit.Pos(line: 0, col: 1), false)
+    d.insert("\n")
+    show(d)
+    d.backspace(false, false)
+    show(d)
+    d = textedit.from_text("ex\u{200d}\n\u{301}z")
+    d.move_to(textedit.Pos(line: 1, col: 0), false)
+    d.backspace(false, false)
+    show(d)
+    # A lone carriage return is a line end, so the same text again changes nothing.
+    d.set_text("a\rb")
+    v := d.version
+    d.set_text("a\rb")
+    print("{d.lines} {d.version == v}")

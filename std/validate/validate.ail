@@ -10,6 +10,7 @@
 ##     net := validate.cidr("10.0.0.0/8")?
 ##     net.contains(validate.ip("10.9.8.7")?)         # true
 ##     validate.luhn("4111111111111111")              # true
+use std.unicode
 
 ## What was wrong (std.validate.18).
 pub enum ValidateKind
@@ -190,27 +191,23 @@ pub fn punycode_decode(s str) str ! ValidateError
 
 # ---- IDNA (RFC 5891, a table-free subset) ----
 
-## Whether the non-ASCII code point `k` may be in a label. This follows
-## IDNA 2008 for letters and digits of every script without its tables:
-## controls, spaces, punctuation, symbols, fullwidth forms and emoji are out.
-fn label_cp_ok(k int) bool
-    if k < 192 or k == 215 or k == 247
+## Whether the non-ASCII character `c` may be in a label. This follows IDNA 2008 for the letters, digits and
+## combining marks of every script without its own tables: controls, spaces, punctuation, symbols, fullwidth
+## forms, emoji and code points not assigned are out.
+fn label_cp_ok(c char) bool
+    k := c.code()
+    # Letterlike and enclosed forms, variation selectors, fullwidth forms and mathematical letters stand for
+    # other characters.
+    if k < 192 or k >= 8192 and k <= 11263 or k >= 65024 and k <= 65039 or k >= 65280 and k <= 65519
         return false
-    if k >= 8192 and k <= 11263
+    if k >= 119808 and k <= 120831 or k >= 917504
         return false
-    if k >= 55296 and k <= 63743
-        return false
-    if k >= 65024 and k <= 65039
-        return false
-    if k >= 12288 and k <= 12292
-        return false
-    if k >= 12296 and k <= 12320
-        return false
-    if k >= 12336 and k <= 12351
-        return false
-    if k >= 65280 or k >= 126976 and k <= 131071 or k >= 917504
-        return false
-    true
+    # Punctuation and a number that IDNA allows: the Greek keraia, geresh, gershayim, the katakana middle dot
+    # and the ideographic zero.
+    if k == 0x375 or k == 0x5F3 or k == 0x5F4 or k == 0x30FB or k == 0x3007
+        return true
+    kind := unicode.category(c)
+    kind.starts_with("L") or kind == "Mn" or kind == "Mc" or kind == "Nd"
 
 fn ldh(c char) bool
     k := c.code()
@@ -285,7 +282,7 @@ fn label_to_ascii(label str, whole str) str ! ValidateError
                     "label \"{label}\" holds a character that is not a letter, digit or `-`",
                     whole,
                 )
-        elif c.is_upper() or not label_cp_ok(c.code())
+        elif c.is_upper() or not label_cp_ok(c)
             return bad(
                 ValidateKind.BadIdna,
                 "domain name",
@@ -310,6 +307,9 @@ fn label_to_ascii(label str, whole str) str ! ValidateError
 pub fn to_ascii(domain str) str ! ValidateError
     if domain == ""
         return bad(ValidateKind.Empty, "domain name", "it is empty", domain)
+    # no character makes the ASCII form shorter, and Punycode takes time squared in a label
+    if domain.len() > 254
+        return bad(ValidateKind.TooLong, "domain name", "it is over 253 characters", domain)
     dot := domain.ends_with(".")
     body := if dot then domain.slice(0, domain.len() - 1) else domain
     mut labels := List[str]()

@@ -182,7 +182,12 @@ In `href` and `src`, every character outside letters, digits and ``-._~:/?#@!$&'
 
 #### More on std.markdown.11
 
-The work is bounded by the input: a long run of `*`, `[` or `>` is read in time quadratic in its length at worst.
+Emphasis and strikethrough also nest at most 32 deep; further delimiters are text. So that no text takes time or memory out of proportion to its length:
+
+- a `[` whose brackets nest more than 32 deep is text;
+- the parentheses of a link destination nest at most 32 deep, and a title written in parentheses holds no unescaped `(`;
+- a reference label is at most 999 characters;
+- reference links copy at most as many characters of destinations and titles as the text has, or 100 000 if that is more; later references are text.
 
 #### More on std.markdown.14
 
@@ -214,7 +219,7 @@ A link is `[text](dest "title")`, an image `![alt](src "title")`; the destinatio
 
 #### More on std.markdown.8
 
-A cell is inline text, `\|` is a pipe in a cell, a short row is padded with empty cells and a long one is cut. The delimiter row sets each column's alignment, written `align="left"`, `"center"` or `"right"`. A header and delimiter row that disagree in count are a paragraph.
+A cell is inline text, `\|` is a pipe in a cell, a short row is padded with empty cells and a long one is cut. The delimiter row sets each column's alignment, written `align="left"`, `"center"` or `"right"`. A header and delimiter row that disagree in count are a paragraph. One document has at most 65 536 missing cells filled in; after that a short row stays short, so a wide header over many short rows cannot make output as large as their product.
 
 #### More on std.markdown.9
 

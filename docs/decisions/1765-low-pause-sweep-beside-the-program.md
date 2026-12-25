@@ -1,6 +1,6 @@
 # 1765. Native low-pause: an idle worker sweeps after the stop, beside the program
 
-- **Status:** Accepted
+- **Status:** Accepted, switched off since 2026-12-25 (see "Switched off")
 - **Date:** 2026-12-24
 - **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** 23 — Compiler architecture
@@ -81,6 +81,48 @@ store while a marker on another thread sets the mark bit with a swap
 | Joiner to allocators: free lists, `H_SWTOP` | Written and read under the allocation lock. |
 | `he_extend` and the marker: one header | `atomic_cas` on both sides. |
 
+### Header bits in pages still owed
+
+Added after the change landed in a batch: the table above lists writers that
+meet a worker's range. A live block's header is also written by the program
+while its page is only owed, and there the sweep's write (the mark bit off) and
+the program's read-modify-write of other bits raced, under the worker and under
+another thread's paced batch. Either write could be lost: a `ref` cell stayed in
+use after its `mut self` method returned (`trap[own.ref.7]` in `std.net.http2`,
+about one gRPC exchange in a thousand under load), or a block kept its mark bit,
+so the next collection did not look into it and freed what it held.
+
+Every pair that can meet on one live header:
+
+| Writers | What makes them safe |
+|---|---|
+| The sweep (a worker or a paced batch) and the program | The sweep takes only the mark bit off, atomically, while pages are owed and there are threads (`gc_sweep_unmark`). `refcell_enter`, `refcell_leave`, the shown bit and a list block's kind (`flat.ail`) compare-and-swap while a mark runs or pages are owed (`hdr_shared`). |
+| A marker beside the program (a pool worker, a paying thread or a mark helper, ADRs 1541 and 1761) and the program | The marker sets the bit by compare-and-swap (`gc_inc_mark_cas`, `gc_inc_work`); the program does too while `H_MARKING` is set. Plain mark stores (`gc_mark_in`, `gc_inc_drain`) run with one thread or a stopped world. |
+| A marker and the sweep | Never at once: a mark starts only after every owed page is swept (`gc_bg_take`). |
+| A mark helper in a stopped collection (ADR 1761, kksimp/ail#3410) and the program | The program is stopped, and a helper works only inside the collection that asked for it. |
+| `he_extend` and the sweep | `he_pages` refuses a block in an owed page. |
+| The allocator's born-marked header (`gc_inc_black`) and anyone | The block is not published yet. |
+
+**The fast path.** `refcell_enter` and `refcell_leave` test one word,
+`H_HDRSLOW` (`hdr_slow`), which `gc_hdr_flag` sets again after every write of
+`H_MARKING`, `H_SWTOP` or `H_SNAPCHECK`: where a mark starts and ends
+(`gc_inc.ail`), where a sweep becomes owed and ends (`gc_lazy.ail`), where a
+worker gives back the rest of its range (`gc_bg.ail`) and at start-up
+(`gc_snapcheck.ail`). It goes on only inside a stop or before the program's
+code runs, and `refcell` code has no safe point between its test and its plain
+store, so no thread can be between the two when it goes on. It goes off when
+the last owed page is swept, by a release store after the headers are written,
+and is read with an atomic load. The default build's code is unchanged.
+
+Cost in a low-pause build, x86-64, 100 million empty `mut self` calls on 64
+cells: with nothing owed, two more instructions for each enter and leave pair
+than before (3.8% of the loop's instructions), and 320-346 ms against 250-268
+ms. A build of the change with exactly the old instruction count still took
+289-316 ms, so most of that difference is where the code landed. ARM64 under
+qemu: level. While pages are owed each call pays a compare-and-swap, about
+2,150 ms. Rejected: the sweep's marks in a word of their own (no atomics, but
+every block would cost memory and every marker would change).
+
 ### A program that stops, starts a child or ends in the middle of a sweep
 
 - A stop for any reason waits for the range in hand (above); the rest stays
@@ -140,6 +182,27 @@ the spread (5.6-6.7 s against 5.4-7.0 s). 4 shared x86-64 cores, 1.6 GB:
 longest frame 21.8-24.9 ms to 15.4-18.1 ms, the stop 14-18 ms to 0.4 ms. One
 worker sweeps 1.6 GB in about 40 ms, four or five frames.
 
+The final code on the same M2, two rounds each, with point 5 and the
+`he_extend` rules:
+
+| Heap | | before | after |
+|---|---|---|---|
+| mixed, 0.9 GB | 99th frame, ms | 11.34-11.48 | 10.53-10.58 |
+| | longest frame, ms | 11.93-12.85 | 12.03-12.55 |
+| | stop per collection, ms | 2.63-2.86 | 0.03-0.05 |
+| | collections | 10 | 12 |
+| | CPU, s | 6.4 | 6.4-6.5 |
+| small objects, 0.5 GB | 99th frame, ms | 10.85-10.88 | 10.58-10.80 |
+| | longest frame, ms | 15.12-15.43 | 11.49-12.27 |
+| | stop per collection, ms | 6.52-6.54 | 0.03-0.05 |
+| | collections | 5 | 6 |
+| | CPU, s | 5.7 | 5.6-5.7 |
+
+The stop is gone; the mixed heap's longest frame does not move, because it is
+a frame inside a mark and not the stop. Then the stress programs ran low-pause
+under `snapshot-poison` for 20 minutes on the M2: 1,291 runs, none failed
+(`gc_lowpause_sweep` 646 of them).
+
 A hard-limit finish in the set-up phase can still stop for 27-29 ms (before
 and after): it marks in the stop, and is not the sweep's.
 
@@ -161,3 +224,11 @@ and after): it marks in the stop, and is not the sweep's.
   batches; the stop's parallel sweep is better there.
 - **Leave the goal's accounting alone:** more collections for the same
   program (M2, above).
+
+## Switched off
+
+`gc_bg_may` answers no since 2026-12-25, before this decision was in a seed. With the header writes made safe
+(above), `tests/stress/gc_lowpause_refcell_sweep.ail` still failed on one of two Linux machines under
+`AIL_GC_VERIFY=snapshot-poison`: a marked block pointed to an unmarked one. Until the cause is known the sweep of
+a process with threads stays in the stop, as before. The code, its table of writers and the tests stay, so the
+change that switches it on again is the one line in `gc_bg.ail` and the fix.

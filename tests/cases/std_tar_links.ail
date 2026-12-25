@@ -1,0 +1,79 @@
+## std.tar.10, std.tar.11: extract does not write or read through a link that is already in the directory, a file
+## replaces a link of its name, and a huge pax time does not trap. A link may be refused on Windows, and then each
+## line prints what it would have.
+fn is_link(p str) bool
+    _ := fs.read_link(p) else return false
+    true
+
+fn wipe(p str) ! fs.IoError
+    if not is_link(p) and fs.metadata(p)?.is_dir
+        for name in fs.list_dir(p)?
+            wipe(path.join(p, name))?
+    fs.remove(p)?
+
+fn hard(name str, target str) tar.Entry
+    tar.Entry(
+        name: name,
+        kind: tar.EntryKind.Hardlink,
+        mode: 420,
+        mtime: 0,
+        data: b"",
+        link: target,
+    )
+
+## The first header of `raw` with its type changed to `flag` and the checksum made right again.
+fn retype(raw bytes, flag int) bytes
+    mut h := raw[0..512].to_list()
+    h[156] = flag.to_u8()
+    for i in 148..156
+        h[i] = 32.to_u8()
+    mut total := 0
+    for x in h
+        total += x.to_int()
+    chk := total.to_str(8).pad_left(6, '0').to_bytes()
+    bytes.from_list(h[0..148]) + chk + b"\x00 " + bytes.from_list(h[156..512]) + raw[512..]
+
+## What extracting `es` into `dst` says.
+fn attempt(base str, dst str, es List[tar.Entry]) str ! fs.IoError | tar.TarError
+    arch := "{base}/t.tar"
+    fs.write_bytes(arch, tar.write(es)?)?
+    tar.extract(arch, dst) else err
+        return "{err}"
+    "extracted"
+
+fn main() !
+    base := fs.make_temp_dir("ail-tar-links-")?
+    dst := "{base}/dst"
+    fs.make_dir(dst)?
+    fs.make_dir("{base}/out")?
+    fs.write_text("{base}/out/secret.txt", "secret")?
+    fs.write_text("{base}/out/keep.txt", "kept")?
+    mut linked := true
+    fs.symlink("../out", "{dst}/l") else err
+        linked = false
+    if linked
+        fs.symlink("../out/keep.txt", "{dst}/f")?
+        print(attempt(base, dst, [tar.new_file("l/new.txt", b"x")])?)
+        print(fs.exists("{base}/out/new.txt"))
+        print(attempt(base, dst, [hard("h", "l/secret.txt")])?)
+        print(attempt(base, dst, [tar.new_symlink("x", "l/secret.txt")])?)
+        print(fs.exists("{dst}/h") or fs.exists("{dst}/x"))
+        print(attempt(base, dst, [tar.new_file("f", b"new")])?)
+        print("{fs.read_text("{dst}/f")?} {fs.read_text("{base}/out/keep.txt")?}")
+    else
+        print("\"l/new.txt\" lies below a symbolic link")
+        print("false")
+        print("the hard link \"h\" to \"l/secret.txt\" runs through a symbolic link")
+        print("the link \"x\" to \"l/secret.txt\" runs through a symbolic link")
+        print("false")
+        print("extracted")
+        print("new kept")
+    # A pax time too large to hold in milliseconds.
+    px := retype(
+        tar.write([tar.new_file("pax", "29 mtime=9000000000000000000\n".to_bytes())])?,
+        120,
+    )
+    fs.write_bytes("{base}/p.tar", px[0..1024] + tar.write([tar.new_file("late.txt", b"hi")])?)?
+    tar.extract("{base}/p.tar", "{base}/late")?
+    print(fs.metadata("{base}/late/late.txt")?.modified_ms)
+    wipe(base)?

@@ -1,0 +1,41 @@
+## An MCP server that misbehaves (std.mcp.3, std.mcp.6, std.mcp.7), for tests/cases/std_mcp_hostile.ail.
+## The first argument picks how: `pages` always names a next page of tools, `noise` answers
+## `tools/list` with log lines for ever, `ids` sends replies whose id or error code is no whole number.
+use std.time
+
+fn jm(key str, value Json) JsonMember
+    JsonMember(key: key, value: value)
+
+fn reply(id Json, result Json)
+    print(Json.Obj([jm("jsonrpc", Json.Str("2.0")), jm("id", id), jm("result", result)]).to_text())
+
+fn tools(name str) Json
+    Json.Arr([Json.Obj([jm("name", Json.Str(name))])])
+
+fn main()
+    mode := env.args().first() else ""
+    mut page := 0
+    while true
+        line := io.read_line() else break
+        msg := parse_json(line) else continue
+        id := msg.get("id") else continue
+        method := msg.text("method", "")
+        if method == "initialize"
+            reply(id, Json.Obj([]))
+        elif mode == "pages"
+            page += 1
+            reply(id, Json.Obj([
+                jm("tools", tools("t{page}")),
+                jm("nextCursor", Json.Str("c{page}")),
+            ]))
+        elif mode == "noise"
+            while true
+                print("still working")
+                time.sleep_ms(50)
+        elif method == "tools/list"
+            reply(Json.Num(1.0e300), Json.Obj([jm("tools", tools("huge id"))]))
+            reply(Json.Num(2.5), Json.Obj([jm("tools", tools("half id"))]))
+            reply(Json.Str("2"), Json.Obj([jm("tools", tools("text id"))]))
+            reply(id, Json.Obj([jm("tools", tools("right id"))]))
+        else
+            print("\{\"jsonrpc\":\"2.0\",\"id\":{id.to_text()},\"error\":\{\"code\":1e300,\"message\":\"no\"}}")

@@ -6,7 +6,7 @@
 ##         print("{e.name} {e.data.len()}")
 ##
 ## `tar.extract(archive, dir)` and `tar.create(dir, out)` work on files and
-## refuse any path that would leave `dir` (std.tar.9). Written in AIL over
+## refuse any path that would leave `dir` (std.tar.9, std.tar.10). Written in AIL over
 ## `std.fs`, `std.path` and `std.compress`, so it behaves the same on macOS,
 ## Linux and Windows.
 ##
@@ -439,8 +439,53 @@ fn safe_link(rel str, target str) ! TarError
     if c == ".." or c.starts_with("../")
         return bad(TarKind.UnsafePath, "the link \"{rel}\" points outside the directory")
 
-## Fails unless the entry may be extracted as `rel`, noting links in `links`.
-fn check_entry(e Entry, rel str, mut links Set[str]) ! TarError
+## Whether `rel` below `dir` is a symbolic link: one the archive makes
+## (`links`) or, when `disk`, one that is already there (std.tar.10).
+fn is_link(dir str, rel str, links Set[str], disk bool) bool
+    if links.contains(rel)
+        return true
+    if not disk
+        return false
+    _ := fs.read_link(path.join(dir, rel)) else return false
+    true
+
+## Whether a directory on the way to `rel` is a symbolic link; with `whole`,
+## `rel` itself counts too (std.tar.10).
+fn through_link(dir str, rel str, links Set[str], disk bool, whole bool) bool
+    parts := rel.split("/")
+    n := if whole then parts.len() else parts.len() - 1
+    mut front := ""
+    for j in 0..n
+        front = if front == "" then parts[j] else "{front}/{parts[j]}"
+        if is_link(dir, front, links, disk)
+            return true
+    false
+
+## Whether the target of the link at `rel` names something through another
+## symbolic link, where the text of the path no longer says where it leads
+## (std.tar.10). `safe_link` has passed, so the path never climbs out.
+fn link_through_link(dir str, rel str, target str, links Set[str], disk bool) bool
+    mut at := rel.split("/")
+    at.pop()
+    mut entered := false
+    for part in target.split("/")
+        if part == "" or part == "."
+            continue
+        if entered and is_link(dir, at.join("/"), links, disk)
+            return true
+        if part == ".."
+            if at.len() == 0
+                return true
+            at.pop()
+            entered = false
+        else
+            at.push(part)
+            entered = true
+    false
+
+## Fails unless the entry may be extracted as `rel` below `dir`, given every
+## link the archive makes (std.tar.9, std.tar.10).
+fn check_entry(e Entry, rel str, dir str, links Set[str], disk bool) ! TarError
     if e.kind == EntryKind.Special
         return bad(
             TarKind.Unsupported,
@@ -448,29 +493,42 @@ fn check_entry(e Entry, rel str, mut links Set[str]) ! TarError
         )
     if rel == ""
         return
-    parts := rel.split("/")
-    mut front := ""
-    for j in 0..(parts.len() - 1)
-        front = if front == "" then parts[j] else "{front}/{parts[j]}"
-        if links.contains(front)
-            return bad(TarKind.UnsafePath, "\"{e.name}\" lies below a symbolic link")
+    if through_link(dir, rel, links, disk, false)
+        return bad(TarKind.UnsafePath, "\"{e.name}\" lies below a symbolic link")
     if e.kind == EntryKind.Symlink
         safe_link(rel, e.link)?
-        links.add(rel)
+        if link_through_link(dir, rel, e.link, links, disk)
+            return bad(
+                TarKind.UnsafePath,
+                "the link \"{rel}\" to \"{e.link}\" runs through a symbolic link",
+            )
     if e.kind == EntryKind.Hardlink
         target := safe_rel(e.link)?
         if target == ""
             return bad(TarKind.UnsafePath, "unsafe link \"{e.name}\" to \"{e.link}\"")
+        if through_link(dir, target, links, disk, true)
+            return bad(
+                TarKind.UnsafePath,
+                "the hard link \"{e.name}\" to \"{e.link}\" runs through a symbolic link",
+            )
+
+## Removes `dest` when it is a symbolic link, so that what is written next
+## replaces the link and does not go where it points (std.tar.11).
+fn drop_link(dest str) ! fs.IoError
+    _ := fs.read_link(dest) else return
+    fs.remove(dest)?
 
 fn put_file(dest str, e Entry) ! fs.IoError
     fs.make_dir(path.dir(dest))?
+    drop_link(dest)?
     fs.write_bytes(dest, e.data)?
     fs.set_mode(dest, e.mode & 511)?
     if e.mtime > 0
-        fs.set_modified(dest, e.mtime * 1000)?
+        fs.set_modified(dest, e.mtime.min(MAX_OCTAL) * 1000)?
 
 fn put_symlink(dest str, target str) ! fs.IoError
     fs.make_dir(path.dir(dest))?
+    drop_link(dest)?
     if fs.exists(dest)
         fs.remove(dest)?
     fs.symlink(target, dest)?
@@ -478,6 +536,7 @@ fn put_symlink(dest str, target str) ! fs.IoError
 fn put_hardlink(dir str, dest str, target str) ! fs.IoError | TarError
     src := path.join(dir, safe_rel(target)?)
     fs.make_dir(path.dir(dest))?
+    drop_link(dest)?
     fs.copy(src, dest)?
 
 ## The names in the archive file (std.tar.8).
@@ -494,8 +553,13 @@ pub fn extract(archive str, dir str) ! TarError | fs.IoError
     mut links := Set[str]()
     for e in entries
         rel := safe_rel(e.name)?
-        check_entry(e, rel, mut links)?
+        if e.kind == EntryKind.Symlink and rel != ""
+            links.add(rel)
         rels.push(rel)
+    # A link that is already in `dir` counts as one of the archive's (std.tar.10).
+    disk := fs.exists(dir)
+    for n in 0..entries.len()
+        check_entry(entries[n], rels[n], dir, links, disk)?
     fs.make_dir(dir)?
     for n in 0..entries.len()
         ent := entries[n]

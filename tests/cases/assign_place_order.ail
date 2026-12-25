@@ -1,0 +1,200 @@
+## The containers on the way to a place are reached after the right-hand side and the arguments
+## (type.map.3, ADR 0131): one that replaces them doesn't leave the write in the old value.
+
+struct In
+    a int
+    xs List[int]
+
+struct Node
+    i In
+    xs List[int]
+    l List[In]
+    m Map[str, In]
+    k In?
+    t(In, int)
+    c Map[str, Map[str, int]]
+
+fn mk() Node
+    Node(
+        i: In(a: 1, xs: [1]),
+        xs: [1],
+        l: [In(a: 1, xs: [1])],
+        m: {"a": In(a: 1, xs: [1])},
+        k: none,
+        t: (In(a: 1, xs: [1]), 1),
+        c: {"a": {"x": 1}},
+    )
+
+fn mr() ref Node
+    ref Node(
+        i: In(a: 1, xs: [1]),
+        xs: [1],
+        l: [In(a: 1, xs: [1])],
+        m: {"a": In(a: 1, xs: [1])},
+        k: none,
+        t: (In(a: 1, xs: [1]), 1),
+        c: {"a": {"x": 1}},
+    )
+
+fn Node.wipe(mut self) int
+    self.i = In(a: 0, xs: [])
+    self.xs = [0]
+    self.l = [In(a: 0, xs: [])]
+    self.m = {"a": In(a: 0, xs: [])}
+    self.t = (In(a: 0, xs: []), 0)
+    self.c = {"a": {"y": 2}}
+    6
+
+fn wipe(mut n Node) int
+    n.wipe()
+
+fn wiper(n ref Node) int
+    n.wipe()
+
+fn five(n ref Node) List[int]
+    _ := wiper(n)
+    [5, 5]
+
+fn Node.grow(mut self) int
+    self.i = In(a: 0, xs: [])
+    8
+
+fn Node.set(mut self)
+    self.i.a = self.grow()
+    print("set {self.i}")
+    self.i.xs.push(self.grow())
+    print("push {self.i}")
+
+fn In.join(mut self, k int, ys List[int])
+    self.a = k
+    for y in ys
+        self.xs.push(y)
+
+## Elements of a tuple: the value takes the element's own type (type.tuple.3).
+struct Small
+    t(u8, List[u8], (str, u8))
+    u u8
+
+fn Small.reset(mut self) u8
+    self.t = (1, [1], ("r", 1))
+    self.u = 2
+    9
+
+fn reset_ref(s ref Small) u8
+    s.t = (1, [1], ("r", 1))
+    s.u = 2
+    9
+
+fn eight() List[u8]
+    [8]
+
+fn small()
+    mut a := Small(t: (4, [5], ("a", 6)), u: 7)
+    a.t.0 = if a.u == 7 then 6 else a.reset()
+    print(a.t)
+    a.t.1 = [3, a.reset()]
+    print(a.t)
+    mut b := Small(t: (4, [5], ("a", 6)), u: 7)
+    b.t.2.1 += b.reset()
+    print(b.t)
+    mut q := eight()
+    b.t.1 = if b.reset() == 9 then q else []
+    q.push(1)
+    print(b.t)
+    c := ref Small(t: (4, [5], ("a", 6)), u: 7)
+    c.t.0 = if c.u == 7 then 6 else reset_ref(c)
+    print(c.t)
+    c.t.1 = [3, reset_ref(c)]
+    print(c.t)
+    d := ref Small(t: (4, [5], ("a", 6)), u: 7)
+    d.t.2.1 += reset_ref(d)
+    print(d.t)
+    d.t.1 = if reset_ref(d) == 9 then q else []
+    q.push(1)
+    print(d.t)
+
+fn main()
+    small()
+    mut v0 := mk()
+    v0.xs.push(wipe(mut v0))
+    print("xs {v0.xs}")
+    mut v1 := mk()
+    v1.i.xs.push(wipe(mut v1))
+    print("i {v1.i}")
+    mut v2 := mk()
+    v2.l[0].xs.push(wipe(mut v2))
+    print("l {v2.l}")
+    mut v3 := mk()
+    v3.i.a = wipe(mut v3)
+    print("i {v3.i}")
+    mut v4 := mk()
+    v4.l[0].a = 1 + wipe(mut v4)
+    print("l {v4.l}")
+    mut v5 := mk()
+    v5.i.a += wipe(mut v5)
+    print("i {v5.i}")
+    mut v6 := mk()
+    v6.xs[0] = wipe(mut v6)
+    print("xs {v6.xs}")
+    mut v7 := mk()
+    v7.m["a"].a = if v7.xs.len() > 0 then wipe(mut v7) else 0
+    print("m {v7.m}")
+    mut v8 := mk()
+    v8.t.0.a -= wipe(mut v8)
+    print("t {v8.t}")
+    mut v9 := mk()
+    v9.c["a"]["x"] += wipe(mut v9)
+    print("c {v9.c}")
+    mut v10 := mk()
+    v10.c["a"]["z"] += wipe(mut v10)
+    print("c {v10.c}")
+    mut v11 := mk()
+    v11.i.xs = [wipe(mut v11), 2]
+    print("i {v11.i}")
+    mut v12 := mk()
+    v12.m["a"].xs.insert(0, wipe(mut v12))
+    print("m {v12.m}")
+    v13 := mr()
+    v13.xs.push(wiper(v13))
+    print("xs {v13.xs}")
+    v14 := mr()
+    v14.i.xs.push(wiper(v14))
+    print("i {v14.i}")
+    v15 := mr()
+    v15.l[0].xs.push(wiper(v15))
+    print("l {v15.l}")
+    v16 := mr()
+    v16.i.a = wiper(v16)
+    print("i {v16.i}")
+    v17 := mr()
+    v17.l[0].a = 1 + wiper(v17)
+    print("l {v17.l}")
+    v18 := mr()
+    v18.i.a += wiper(v18)
+    print("i {v18.i}")
+    v19 := mr()
+    v19.xs[0] = wiper(v19)
+    print("xs {v19.xs}")
+    v20 := mr()
+    v20.m["a"].a = if v20.xs.len() > 0 then wiper(v20) else 0
+    print("m {v20.m}")
+    v21 := mr()
+    v21.t.0.a -= wiper(v21)
+    print("t {v21.t}")
+    v22 := mr()
+    v22.c["a"]["x"] += wiper(v22)
+    print("c {v22.c}")
+    v23 := mr()
+    v23.c["a"]["z"] += wiper(v23)
+    print("c {v23.c}")
+    v24 := mr()
+    v24.i.xs = [wiper(v24), 2]
+    print("i {v24.i}")
+    v25 := mr()
+    v25.m["a"].xs.insert(0, wiper(v25))
+    print("m {v25.m}")
+    v26 := mr()
+    v26.i.join(v26.i.a + 1, five(v26))
+    print("i {v26.i}")
+    mut w := mk()
+    w.set()

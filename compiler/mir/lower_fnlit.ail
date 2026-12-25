@@ -327,6 +327,10 @@ fn Lower.lower_closure_lit(
             if k < 0 or self.consts.contains("{self.prefix}{n}")
                 continue
             t = structs[self_ty][k].ty
+            if self.callee_sig(n) != none or self.generic_fn_key(n) != none
+                # `size(3)` is the function of that name, never the field's value (trait.method.6); the field is
+                # read through the copy of `self`.
+                continue
             id = load(self_value(), k, t)
         if t.is_unknown()
             fn_failed = true
@@ -362,7 +366,9 @@ fn Lower.lower_closure_lit(
     mut body_want := absent_ty()
     if not inferring and not want_ret.is_unit()
         body_want = want_ret
+    facts.called = ""
     v := lower_expr(body, body_want)
+    can_fail := self.tail_fails(body)
     mut rt := want_ret
     if inferring
         rt = Ty.Unit
@@ -370,7 +376,7 @@ fn Lower.lower_closure_lit(
             if x.id >= 0
                 rt = x.ty
         ret = rt
-        if fallible_call(body) or raises(blocks)
+        if can_fail or raises(blocks)
             err = Ty.Unknown
             if fallible_call(body)
                 note_inferred_err(error_type_of_call(body))
@@ -524,7 +530,14 @@ fn Lower.apply_elem(mut self, fe ElemFn, x int, want Ty?) Val?
         v := lower_value(fe.body, want)
         mut out := absent_val()
         if r := v
-            out = Val(id: copy_if_borrowed(fe.body, r), ty: r.ty)
+            # A local of the function around it lives on, so the element is a copy of it (own.val.1).
+            out = Val(
+                id: if self.opt_object(r.ty) then copy_if_borrowed(
+                    fe.body,
+                    r,
+                ) else copy_if_place(fe.body, r),
+                ty: r.ty,
+            )
         scopes.pop()
         return out
     s := fn_shape(fe.f.ty)?

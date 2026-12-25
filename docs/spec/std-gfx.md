@@ -16,7 +16,9 @@ of draw commands (`Cmd`: `Clear`, `Rect`, `Line`, `Text`, and those of
 
 **std.gfx.2** — `Input` is a value: `down` (every key held), `pressed` and
 `released` (keys that changed since the previous frame), `text` typed, the
-pointer (`x`, `y`, `buttons`) and `wheel`. `down(i, key)`, `pressed(i, key)`
+pointer (`x`, `y`), the mouse buttons held (`buttons`: left 1, right 2, any
+other 4) and those pressed since the previous frame (`clicked`, the same bits,
+so a quick tap is not missed), and `wheel`. `down(i, key)`, `pressed(i, key)`
 and `released(i, key)` ask about one key; `idle()` is an input with nothing
 held. A key is a `ui.KeyCode` (`std.ui.7`): `gfx.down(i, Right)`,
 `gfx.pressed(i, Text("a"))`. Pure data, so tests build it by hand.
@@ -25,7 +27,9 @@ held. A key is a `ui.KeyCode` (`std.ui.7`): `gfx.down(i, Right)`,
 **std.gfx.3** — `next_input(prev, events)` makes the next frame's `Input`
 from the previous one and the `std.app` events since: `key` presses a key
 (its auto-repeats do not press again), `keyup` releases it (`key_up(key)`
-makes that event for a `ui.KeyCode`), `click` and `move` set the pointer, `scroll` adds to the
+makes that event for a `ui.KeyCode`) under the name it was pressed with, also
+when Shift changed in between (Shift+W held, then `w` let go, releases `W`), `click`, `down`, `up` and `move` set the pointer, `down` holds a
+mouse button until its `up`, `click` and `down` set `clicked`, `scroll` adds to the
 wheel. *(ADR 0956)*
 
 **std.gfx.4** — `script(mut g T, w, h, dt, steps)` runs `update` and `draw`

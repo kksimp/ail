@@ -4,9 +4,14 @@
 ## does the handshake; `tools` lists what the server offers and `call` runs one
 ## tool. No network is used by the client itself.
 use std.proc
+use std.time
 
 ## The protocol revision the client asks for (std.mcp.1).
 MCP_PROTOCOL := "2025-03-26"
+
+## The most pages of `tools/list` that `tools` follows (std.mcp.3): a server
+## that always names a next page must not keep the client busy for ever.
+MAX_TOOL_PAGES := 1000
 
 ## What failed (std.mcp.7, ADR 1068): the server did not start, it answered
 ## with a JSON-RPC error, a tool reported an error, or no reply came in time.
@@ -63,8 +68,18 @@ fn notification(method str) Json
 pub fn Client.set_timeout(mut self, ms int)
     self.wait_ms = ms
 
+## The whole number in member `key`, or `none`: a number with a fraction or one
+## too large to be a request id or an error code is not one, so no number a
+## server sends can trap (std.mcp.6).
+fn whole(j Json, key str) int?
+    n := j.num(key)?
+    if n != n.floor() or n < -9.0e15 or n > 9.0e15
+        return none
+    n.to_int()
+
 ## Sends one request and returns the `result` of its reply (std.mcp.6). Lines
-## that are not the reply (notifications, server logs) are skipped.
+## that are not the reply (notifications, server logs) are skipped; they do not
+## extend the wait, which is `wait_ms` for the whole request (std.mcp.7).
 fn Client.request(mut self, method str, params Json) Json ! McpError
     id := self.seq
     self.seq += 1
@@ -75,20 +90,22 @@ fn Client.request(mut self, method str, params Json) Json ! McpError
         jm("params", params),
     ])
     self.child.stdin.send("{msg.to_text()}\n")
+    start := time.mono_ns()
     while true
-        line := self.child.out.recv_for(self.wait_ms) else
+        left := self.wait_ms - time.since_ms(start)
+        line := self.child.out.recv_for(if left > 0 then left else 0) else
             note := self.stderr_note()
             return fail(
                 McpKind.Timeout,
                 "no reply to {method} within {self.wait_ms} ms, or the server closed{note}",
             )
         reply := parse_json(line) else continue
-        rid := reply.int("id") else
+        rid := whole(reply, "id") else
             continue
         if rid != id
             continue
         if er := reply.get("error")
-            code := er.int("code") else 0
+            code := whole(er, "code") else 0
             why := er.text("message", "error")
             return fail(McpKind.Rpc, "{why} (code {code})")
         return reply.get("result") else Json.Null
@@ -111,7 +128,11 @@ fn Client.stderr_note(mut self) str
 pub fn Client.tools(mut self) List[Tool] ! McpError
     mut out := List[Tool]()
     mut cursor := ""
+    mut pages := 0
     while true
+        pages += 1
+        if pages > MAX_TOOL_PAGES
+            return fail(McpKind.Rpc, "the server gave more than {MAX_TOOL_PAGES} pages of tools")
         mut params := Json.Obj([])
         if cursor != ""
             params.set("cursor", Json.Str(cursor))

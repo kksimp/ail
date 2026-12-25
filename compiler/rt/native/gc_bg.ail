@@ -43,10 +43,12 @@ H_SWBG := 510
 BG_PAGES := 256
 BG_FROM := 17179869180
 
-## Whether this collection's sweep may be left to a worker: a low-pause mark
-## that began with a quiet pool is ending (`gc_inc_finish_stopped`).
+## Whether this collection's sweep may be left to a worker. Off: a mark was still found lost under the stress
+## check (ADR 1765, "Switched off"), so every sweep with threads runs inside its stop. Once that is found, the
+## answer is `hs(H_GCMODE) == 1 and hs(H_IQUIET) != 0`: a low-pause mark that began with a quiet pool is ending
+## (`gc_inc_finish_stopped`).
 fn gc_bg_may() bool
-    hs(H_GCMODE) == 1 and hs(H_IQUIET) != 0
+    false
 
 ## The end of the pages the allocating threads' batches may sweep: the first
 ## page of the range in hand, else `H_SWTOP`.
@@ -74,6 +76,7 @@ fn gc_bg_join(w int)
         gc_lazy_end(true)
     else
         hset(H_SWTOP, from)
+        gc_hdr_flag()
 
 ## Wait for the range a worker has in hand, if any, and join it. The caller
 ## holds the allocation lock or stopped the world; the worker needs neither

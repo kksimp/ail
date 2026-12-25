@@ -246,7 +246,10 @@ goes through a link to a directory, as a literal one does; `**` does not. A
 pattern that ends in `/` matches directories only (links to one included),
 returned without the `/`. A pattern starting with `/`
 is absolute; otherwise paths are relative to the working directory and are
-returned without a leading `./`. Directories that can't be read are
+returned without a leading `./`. The directories a pattern names before its
+first `*`, `?` or `[` stand in each result as the pattern writes them, so on
+Windows their `\` stays `\`; the names found below are joined with `/`.
+Directories that can't be read are
 skipped, so `glob` never fails. *(ADR 0281, ADR 1362)*
 
 **std.fs.10** — `metadata(path str) Metadata ! IoError` returns
@@ -569,7 +572,9 @@ fn main() !
 as one step: `text` goes to a new file in the same directory (`path` + `.tmp-` + 12 hex
 digits), which is then renamed over `path` (std.fs.11). A reader, or a run after a crash,
 finds the old contents or the new ones and never a part. A failure removes the new file,
-leaves `path` as it was and names `path`. It makes no missing directory (`make_dir`,
+leaves `path` as it was and names `path`. Where the system has modes, the new file has the
+permission bits (the low nine) of the one it replaces from the moment it exists, so replacing a
+file only its owner may read keeps it so. It makes no missing directory (`make_dir`,
 std.fs.7) and does not flush to the disk (`sync`, std.fs.38). It needs `fs` or `fs.write`.
 *([ADR 1634](../decisions/1634-fs-write-atomic.md))*
 
@@ -1132,9 +1137,13 @@ smaller; an empty directory is an entry ending in `/`. The archive is
 deterministic. No zip64: more than 65535 files or any size over 4 GiB fails
 with `too_big`. `unzip` creates `dir`, checks every CRC-32, and fails with
 `unsafe_path`, before writing anything, when any name is absolute, has a
-`..`, `.` or empty component, or contains `\`, `:` or a NUL. Encrypted
-entries and methods other than store and deflate fail with `unsupported`.
-*(ADR 0446)*
+`..`, `.` or empty component, or contains `\`, `:` or a NUL, or when an
+entry's path in `dir`, or a directory on the way to it, is a symbolic link
+already there (on Windows a junction too), so nothing is written where a
+link points. Encrypted
+entries and methods other than store and deflate fail with `unsupported`, and
+entries that hold more data together than the archive has bytes (so some
+share it) with `corrupt` (ADR 1706). *(ADR 0446)*
 
 **std.compress.7** — `zlib(data bytes) bytes` and
 `unzlib(data bytes) bytes ! compress.CompressError` use the zlib wrapper of
@@ -1199,7 +1208,8 @@ fn main()
 **std.compress.11** — Zip failures: `unzip` fails with `corrupt` and `not a
 zip archive`, `truncated zip data`, `bad zip central directory`, `bad zip
 local header` or `zip name is not UTF-8`; with `unsafe_path` and `unsafe
-name in archive: NAME` (`std.compress.5`); with `unsupported` and
+name in archive: NAME` or `a link is on the path of NAME`
+(`std.compress.5`); with `unsupported` and
 `encrypted zip entries are not supported` or `zip method N is not
 supported`; with `checksum` and `zip CRC-32 or size mismatch in NAME`; and
 with `too_big` and `output exceeds the size limit`, `archive expands past
@@ -1665,11 +1675,19 @@ runs the
 program `cmd` with the arguments `args`, directly and without a shell, and
 waits for it. `cmd` is found on `PATH` unless it contains a path separator.
 On Windows the search also tries each extension of `PATHEXT`, so `"npm"`
-starts `npm.cmd` (ADR 0504). A batch file (`.cmd`, `.bat`) runs through the
-system's command interpreter and fails as a `ProcError` when an argument has
-characters the system won't pass to it. The process inherits the working directory and the environment (`run_with` changes them, std.proc.11-13), reads an
+starts `npm.cmd` (ADR 0504), and it looks in the system directory, in the
+Windows directory and then in the directories of `PATH` in order, so a tool's
+own `tar` on `PATH` never replaces the system's. The current directory is not
+searched: an entry of `PATH` that is not a full path is skipped. A batch file (`.cmd`, `.bat`) runs through the
+system's command interpreter, which reads its command line as a shell does:
+an argument with `&`, `|`, `<`, `>`, `^`, `(` or `)` is passed between quotes,
+and one with `"`, `%` or a line break, which no quoting keeps from being read
+as a command, fails as a `ProcError` of kind `other`, as does an argument
+with a NUL on every system. The process inherits the working directory and the environment (`run_with` changes them, std.proc.11-13), reads an
 empty standard input, and its standard output and standard error are
-captured. The result is `struct Output { status int, out str, err str }`:
+captured. It gets no other file or connection this program has open (a
+listener or a UDP socket stays open in it, `std.net.103`, `std.net.118`), and
+`SIGPIPE` at its default action. The result is `struct Output { status int, out str, err str }`:
 the exit status (128 plus the signal number if a signal ended it, as shells
 report it) and the captured text, with bytes that aren't UTF-8 as U+FFFD. A
 process that runs and fails is a successful `run` with a nonzero
@@ -1697,7 +1715,8 @@ is written before the process starts. *(ADR 0282)*
 that `run(name, ...)` would start, or `none` when there is none: `name`
 itself when it contains a separator and is an executable file, otherwise
 the first executable `DIR/name` for the directories of `PATH` in order
-(on Windows, also with each extension of `PATHEXT`). *(ADR 0282)*
+(on Windows, also with each extension of `PATHEXT`, and in the directories
+`run` looks in, `std.proc.1`). *(ADR 0282)*
 
 ```ail rules=std.proc.2,std.proc.3
 use std.proc
@@ -1744,7 +1763,13 @@ copied, and `wait` and `kill` take it with `move` (`own.move.2`), so a child
 is waited or killed once. `kill(move c Child) int` ends the child at once
 (with `SIGKILL`; `TerminateProcess` on Windows), waits for it and returns its
 status (137 on Unix). A child that is neither waited nor killed when the
-program ends is killed then, so no program leaves a process running. *(ADR 0425)*
+program ends is killed then, so no program leaves a process running. macOS has no
+parent-death signal: there this holds when the program ends by returning from
+`main`, by `io.exit` or by a trap, and a program ended by a signal (`SIGKILL`
+among them) leaves its children running. Ending a child
+ends the process started, not what that process started in turn; for a `.cmd` or
+`.bat` file on Windows, which `cmd.exe` runs, it ends what the file started too.
+`start_detached` (`std.proc.17`) is not a child. *(ADR 0425)*
 
 **std.proc.8** — `run_bytes(cmd str, args List[str], input bytes?, timeout_ms
 int?) RawOutput ! ProcError` is `run` with `bytes` in and out: `input` is
@@ -1912,7 +1937,9 @@ fn main() !
 (`SIGTERM`), so a program that cleans up on that signal (stops its own
 children, removes its temporary files) can. It returns whether the request
 was delivered: `false` for no such process or one this program may not
-signal. On Windows no signal asks a process without a console to end, so it
+signal. An id outside 1 to 2^31 - 1 names no process here and in
+`std.proc.19`-`std.proc.21` (to the system -1 and its 32-bit twin 4294967295
+are every process, and 0 the program's own group): nothing is signalled. On Windows no signal asks a process without a console to end, so it
 ends at once as `kill_pid` does. The process is not waited: a `Child` is
 still waited with `wait`. Needs the `proc` and `io` capabilities. *(ADR 1632)*
 
@@ -1960,7 +1987,7 @@ its own children) can. The call then fails with `ProcError` of kind
 `out` and `err`. On Linux and macOS only the child itself is measured, not
 processes it starts. On Windows the child and every process it starts are
 measured together and ended together, at once, and a time limit or `kill` ends
-them all too: Git's `bin\sh.exe` is a launcher that starts the real `sh`, and `exec`
+them all too, also one it starts detached (`std.proc.17`): Git's `bin\sh.exe` is a launcher that starts the real `sh`, and `exec`
 in a Windows `sh` starts a second process, so the child alone
 is not the program that grows. A limit of 0 or less traps. Needs the `proc` and
 `io` capabilities. *(ADR 1640, ADR 1694)*
@@ -2340,7 +2367,7 @@ may be read in one task while another writes, `std.net.http2.19`). After
 `close`, every operation fails with kind `closed`. `read_bytes` and
 `write_bytes` are the undecoded forms (`std.net.16`). *(ADR 0421)*
 
-**std.net.103** — `listen_with(addr str, opts ListenOptions) Listener ! NetError` is `listen` with options. `listen_options() ListenOptions` gives the defaults: `reuse_port` false, `backlog` 511, `fd` -1; `backlog` (1 to 65535, else kind `bad_request`) is how many connections the kernel queues before `accept` takes them, capped by the system's own limit; `listen` asks for 4096 ([ADR 1516](../decisions/1516-tasks-park-on-their-worker.md)); `reuse_port` true sets `SO_REUSEPORT`, so listeners of any process of the same user can bind the same address and port, each also asking for it; on Linux the kernel spreads new connections over them. It fails with kind `other` on Windows. `fd` 0 or more adopts an inherited listening socket instead of opening one, and `addr` then only names it in messages (`""` allowed); a descriptor that isn't a listening TCP socket fails with kind `bad_request`, and Windows fails with kind `other`. `l.fd() int` is the listener's descriptor (a socket handle on Windows), or -1 once it is closed. On Linux and macOS a listener's descriptor stays open in child processes (`std.proc`), so a program hands its listeners to a new version of itself by passing `l.fd()` to it, for upgrades with no refused connection. *(ADR 1537)*
+**std.net.103** — `listen_with(addr str, opts ListenOptions) Listener ! NetError` is `listen` with options. `listen_options() ListenOptions` gives the defaults: `reuse_port` false, `backlog` 511, `fd` -1; `backlog` (1 to 65535, else kind `bad_request`) is how many connections the kernel queues before `accept` takes them, capped by the system's own limit; `listen` asks for 4096 ([ADR 1516](../decisions/1516-tasks-park-on-their-worker.md)); `reuse_port` true sets `SO_REUSEPORT`, so listeners of any process of the same user can bind the same address and port, each also asking for it; on Linux the kernel spreads new connections over them. It fails with kind `other` on Windows. `fd` 0 or more adopts an inherited listening socket instead of opening one, and `addr` then only names it in messages (`""` allowed); a descriptor that isn't a listening TCP socket fails with kind `bad_request`, and Windows fails with kind `other`. `l.fd() int` is the listener's descriptor (a socket handle on Windows), or -1 once it is closed. On Linux and macOS a listener's descriptor stays open in child processes (`std.proc`; a connection's does not, `std.proc.1`), so a program hands its listeners to a new version of itself by passing `l.fd()` to it, for upgrades with no refused connection. *(ADR 1537)*
 
 ```ail norun rules=std.net.103
 use std.net
@@ -2464,7 +2491,15 @@ earlier one. `j.store(url, r)` stores every `set-cookie` value of a
 unexpired, the longest path first and then the oldest; `j.matching(url)`
 gives them as `Cookie` values and `j.value(url, name) str?` one value.
 `j.for_script(url)` gives the ones a script may read (not `HttpOnly`) by
-name, and `j.set_from_script(url, line)` is `set_cookie` refusing `HttpOnly`.
+name, and `j.set_from_script(url, line)` is `set_cookie` refusing `HttpOnly`
+and any line that would replace or remove an `HttpOnly` cookie.
+A line is also dropped when it holds a control character other than a tab; when
+its name and value pass 4096 bytes (an attribute value past 1024 is ignored);
+when a URL that is not `https` sets `Secure`, or names a `Secure` cookie of a
+matching domain and path; and when a `__Secure-` name lacks `Secure` or a
+`__Host-` name lacks `Secure`, `Path=/` or sets `Domain`. A jar keeps 180
+cookies for one domain and 3000 in all, dropping the oldest. Only ASCII letters
+of a host are case-folded.
 `j.len()`, `j.clear()` and `j.drop_expired()`. *(ADR 0638)*
 
 **std.net.21** — `j.request(method, url, opts) Response ! NetError` is
@@ -2672,7 +2707,10 @@ and `listen_tls(addr str, cert str, key str) Listener ! NetError` are `serve`
 and `listen` (`std.net.9`, `std.net.12`) over TLS 1.3. `cert` is a PEM file
 of the certificate chain, the server's own certificate first; `key` is a PEM
 file of its unencrypted private key: ECDSA P-256 (`PRIVATE KEY` or `EC PRIVATE
-KEY`) or RSA of 2048 to 8192 bits (`PRIVATE KEY` or `RSA PRIVATE KEY`). Both
+KEY`) or RSA of 2048 to 8192 bits (`PRIVATE KEY` or `RSA PRIVATE KEY`), whose
+numbers fit each other (`p * q = n`, parts no longer than `n`, an odd public
+exponent equal to the certificate's, and a private operation the public key
+undoes; otherwise the key is malformed or not the certificate's). Both
 files are read once, before listening; a file that can't be read, holds no
 certificate or key, holds an encrypted key or another kind of key, or a key
 that is not the first certificate's fails with kind `tls` and a message
@@ -4437,7 +4475,9 @@ which reads one YAML 1.2 document, in the subset these rules list, into the
 `Json` value ([std-json](std-json.md)): maps are `Obj` (members in document
 order, keys always `Str`), lists are `Arr`. An empty document, or one that is
 only comments, is `Null`. A leading byte order mark and `\r\n` line ends are
-accepted. *(ADR 1090)*
+accepted. Maps and lists, block and flow together, nest at most 512 deep;
+beyond that `parse` fails. `write` quotes a string that holds a byte order
+mark. *(ADR 1090)*
 
 **std.yaml.2** — A block map is `key: value` lines at one indentation; a block
 list is `- item` lines. A nested block is indented deeper than its parent; a
@@ -4625,7 +4665,13 @@ file alone. *(ADR 1098)*
 
 **std.kv.7** — `compact(mut self) ! fs.IoError | KvError` rewrites the log
 with one record per key. It writes `PATH.compact` and renames it over the
-file (`std.fs.11`), so a stop leaves the old log or the new one whole. `set` and
+file (`std.fs.11`), so a stop leaves the old log or the new one whole. The new
+file has the store's permission bits (`std.fs.28`); on Windows, where a file
+has no such bits beyond read-only, who may read it is what the access list of
+its folder gives a new file, and an access list set on the old file itself is
+not carried over. What was at `PATH.compact`
+is removed first, and a store opened through a symbolic link rewrites the file
+the link names (`PATH` above is that file). `set` and
 `remove` compact by themselves when the log holds more than 1 MiB of replaced
 or removed records and more of them than live ones. *(ADR 1098)*
 
@@ -6544,8 +6590,8 @@ fn main()
 McpError`. It starts the program as `proc.start` does (`std.proc.4`) and speaks
 MCP (the Model Context Protocol) to it as JSON-RPC 2.0 over its standard input
 and output, one JSON message per line. A `Client` is a unique value
-(`own.uniq.1`) that owns the server process; the program is killed when the
-client is released (`std.proc.7`). Tests need no network: the server is any
+(`own.uniq.1`) that owns the server process; a server still running when
+the program ends is killed then (`std.proc.7`). Tests need no network: the server is any
 program that speaks the protocol. *(ADR 1091)*
 
 **std.mcp.2** — `connect` sends `initialize` with protocol revision
@@ -6553,7 +6599,8 @@ program that speaks the protocol. *(ADR 1091)*
 notification. A server that can't start fails with kind `Start`. *(ADR 1091)*
 
 **std.mcp.3** — `c.tools() List[Tool] ! McpError` is the server's `tools/list`,
-following `nextCursor` until there is none. `struct Tool { name str,
+following `nextCursor` until there is none, for at most 1,000 pages: a server
+that names a next page after that fails with kind `Rpc`. `struct Tool { name str,
 description str, schema Json }`; `description` is `""` and `schema` is `Null`
 when the server gives none. *(ADR 1091)*
 
@@ -6568,21 +6615,26 @@ with `args` (a `Json` object) as the arguments. It returns the reply's
 
 **std.mcp.6** — A line from the server that is not JSON, has no `id` or has an
 `id` other than the pending request's is skipped, so notifications and log
-lines don't disturb a call. A reply with an `error` member fails with kind
-`Rpc`; the message is the server's text and `(code N)`. *(ADR 1091)*
+lines don't disturb a call; an `id` that is not a whole number (text, a
+fraction, `1e300`) is another id. A reply with an `error` member fails with kind
+`Rpc`; the message is the server's text and `(code N)`, with `N` 0 when the
+code is not a whole number. Nothing a server sends traps the client. *(ADR 1091)*
 
 **std.mcp.7** — `McpError` is an error with `kind McpKind` and `message str`
 (ADR 1068). `enum McpKind` has the variants `Start`, `Rpc`, `Tool` and
 `Timeout`; a server that has exited fails with `Timeout`, not a kind of its
 own. A request
-waits at most 30 seconds for its reply (`c.set_timeout(ms int)` changes it);
+waits at most 30 seconds for its reply (`c.set_timeout(ms int)` changes it),
+counted from when it was sent: lines that are skipped (`std.mcp.6`) do not
+extend the wait;
 when the time runs out or the server has exited it fails with kind `Timeout`,
 and the message ends with ` (server stderr: ...)`, the first ten lines the
 server wrote to its standard error joined with ` | `, when there are any.
 *(ADR 1091)*
 
 **std.mcp.8** — `c.close()` takes the client with `move` and closes the server's
-standard input; the server is then killed as in `std.mcp.1`. *(ADR 1091)*
+standard input; a server that does not end then is killed when the program
+ends (`std.proc.7`), not before. *(ADR 1091)*
 
 ```ail norun rules=std.mcp.1,std.mcp.2,std.mcp.3,std.mcp.4,std.mcp.5,std.mcp.6,std.mcp.7,std.mcp.8
 use std.mcp
@@ -6641,7 +6693,7 @@ A `Num` that is whole and below 1e15 in size is an integer (`8000`), any other i
 
 #### More on std.toml.13
 
-Integers have no leading zeros (`01`), and a `_` sits only between two digits (`1__0`, `_1`, `1_`); an integer that does not fit 64 bits fails. A float has digits on both sides of its point (`1.`, `.5`) and after its exponent. `inf` and `nan` (with an optional sign) read as `Num`. A date, time or date-time has two-digit fields in range (a day that exists in its month and year, an hour below 24, a minute below 60, a second up to 60) and one `T`, `t` or space between date and time; a time needs seconds, and a date alone takes no offset. A control character other than a tab, in a string or a comment, fails, as does a carriage return that is not part of a line break and a backslash before a space in a `"""` string unless it ends the line. A multi-line string may end in one or two quotes before the closing three. A bare key is ASCII letters, digits, `_` and `-`. An inline table has no trailing comma.
+Integers have no leading zeros (`01`), and a `_` sits only between two digits (`1__0`, `_1`, `1_`); an integer that does not fit 64 bits fails. A float has digits on both sides of its point (`1.`, `.5`) and after its exponent. `inf` and `nan` (with an optional sign) read as `Num`. A date, time or date-time has two-digit fields in range (a day that exists in its month and year, an hour below 24, a minute below 60, a second up to 60) and one `T`, `t` or space between date and time; a time needs seconds, and a date alone takes no offset. A control character other than a tab, in a string or a comment, fails, as does a carriage return that is not part of a line break and a backslash before a space in a `"""` string unless it ends the line. A multi-line string may end in one or two quotes before the closing three. A bare key is ASCII letters, digits, `_` and `-`. An inline table has no trailing comma. A key or header of more than 512 parts fails, and so do arrays and inline tables nested more than 512 deep, so no text makes `parse` recurse without bound.
 
 #### More on std.toml.14
 

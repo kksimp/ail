@@ -1,0 +1,126 @@
+# The value a function or block ends with is made before its deferred statements run, as in `return x`
+# (own.val.1, own.defer.1): a `defer` that changes the place does not change the result.
+struct S
+    a int
+    xs List[int]
+
+fn a1(mut p List[int]) List[int]
+    defer p.push(9)
+    p
+
+fn a2(mut p List[int]) List[int]
+    defer p.push(9)
+    return p
+
+fn a3(mut p List[int], c bool) List[int]
+    defer p.push(9)
+    if c then p else [1]
+
+fn a4() List[int]
+    mut p := [1]
+    defer p.push(9)
+    p
+
+fn a5() List[int]
+    mut p := [1]
+    defer p[0] = 9
+    if p.len() > 0 then p else []
+
+fn a6(mut s S) S
+    defer s.a = 5
+    s
+
+fn a7(mut s S) List[int]
+    defer s.xs.push(5)
+    s.xs
+
+fn a8() S
+    mut s := S(a: 1, xs: [1])
+    defer s.xs.push(5)
+    defer s.a = 5
+    s
+
+fn a9() S?
+    mut s := S(a: 1, xs: [1])
+    defer s.xs.push(5)
+    defer s.a = 5
+    s
+
+fn b1(mut s S) S ! str
+    defer s.xs.push(5)
+    defer s.a = 5
+    s
+
+fn b2(mut m Map[str, List[int]]) List[int]
+    defer m["a"].push(9)
+    m["a"]
+
+fn b3(mut m Map[str, List[int]]) List[int]
+    defer m["a"].push(9)
+    m.get("a") else [7]
+
+fn b4(mut l List[S]) S
+    defer l[0].a = 9
+    l[0]
+
+fn b5(mut p List[int])(List[int], int)
+    defer p.push(9)
+    (p, 1)
+
+fn b6() int
+    mut n := 1
+    defer n = 5
+    n
+
+fn b7(mut p List[int]) int
+    defer p.clear()
+    p.len()
+
+fn b8(n ref S) List[int]
+    defer n.xs.push(9)
+    n.xs
+
+fn b9(mut p List[int]) List[int]
+    if p.len() > 0
+        defer p.push(9)
+        return p
+    []
+
+fn main()
+    mut l := [1]
+    print("{a1(mut l)} {l}")
+    l = [1]
+    print("{a2(mut l)} {l}")
+    l = [1]
+    print("{a3(mut l, true)} {l}")
+    print("{a4()} {a5()}")
+    mut s := S(a: 1, xs: [1])
+    print("{a6(mut s)} {s}")
+    s = S(a: 1, xs: [1])
+    print("{a7(mut s)} {s}")
+    print("{a8()} {a9() else s}")
+    s = S(a: 1, xs: [1])
+    print("{b1(mut s) else S(a: 0, xs: [])} {s}")
+    mut m := {"a": [1]}
+    print("{b2(mut m)} {m}")
+    m = {"a": [1]}
+    print("{b3(mut m)} {m}")
+    mut z := [S(a: 1, xs: [1])]
+    print("{b4(mut z)} {z}")
+    l = [1]
+    print("{b5(mut l)} {l}")
+    print(b6())
+    l = [1]
+    print("{b7(mut l)} {l}")
+    n := ref S(a: 1, xs: [1])
+    print("{b8(n)} {n.xs}")
+    l = [1]
+    print("{b9(mut l)} {l}")
+    # A block inside a function, and a value nobody else holds.
+    l = [1]
+    k := if l.len() == 1
+        defer l.push(7)
+        l
+    else
+        []
+    print("{k} {l}")

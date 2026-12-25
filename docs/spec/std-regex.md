@@ -40,8 +40,9 @@ that ends in `?`. A `{` that does not start a valid count is a literal.
 Alternation `|`; groups `(...)`, `(?:...)`, `(?P<name>...)` and
 `(?<name>...)`; flags `(?i)`, `(?s)`, `(?m)`, `(?l)` and their negations, alone
 (until the end of the group) or as `(?i:...)`. A pattern that compiles to
-more than 50 000 instructions, or nests groups more than 200 deep, is too
-large. *(ADR 0439)*
+more than 50 000 instructions, nests groups more than 200 deep, has more than
+1000 capture groups, or has two or more groups whose count (with group 0) times
+the instructions is more than 1 000 000, is too large. *(ADR 0439)*
 
 **std.regex.4** — A match is the leftmost one. Among matches that start at
 the same place, the one the pattern prefers wins: alternatives left to right,
