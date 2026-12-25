@@ -1544,7 +1544,7 @@ fn main()
 
 **std.io.1** — `read_line() str?` reads one line from standard input,
 without its line ending (`\n` or `\r\n`), or returns `none` at the end of
-input. Bytes that aren't UTF-8 become U+FFFD. *(ADR 0157)*
+input. Bytes that aren't UTF-8 become U+FFFD. Tasks that read standard input at once each get whole lines, and each line goes to one of them. *(ADR 0157)*
 
 ```ail rules=std.io.1
 use std.io
@@ -4064,7 +4064,7 @@ hi`. `float() float` returns a uniformly distributed float with `0 <= x <
 **std.random.3** — The functions draw from one generator. `seed(s int)`, or
 `ail run --seed S`, sets its state from `s`: the draws that follow are then a
 function of `s` and of the calls made, so a run repeats. Without a seed the
-generator starts from the clock. The sequence for a given seed is not
+generator starts from the clock. Tasks share the generator: no two draws use the same state of it. The sequence for a given seed is not
 specified across releases. `--seed` needs an integer (exit status 2
 otherwise). *(ADR 0206, ADR 0207)*
 

@@ -1166,7 +1166,36 @@ fn err_end()
     flush_to(2)
     store64(global(OUT_FD), 1)
 
-## Refill the standard-input buffer; false at the end of input.
+# Global slot 70: held while a task reads standard input, so that a line, a count of bytes or the rest
+# goes to one task whole: the buffer and its two offsets are the program's.
+IN_LOCK := 70
+
+## Hold standard input for one read; nothing to do with one thread. The word is 0 free, 1 held, 2 held and
+## someone may wait, as `tc_wlock`'s: a task that waits parks, and the holder keeps its thread.
+fn in_lock()
+    if load64(global(MULTI)) == 0
+        return
+    w := global(IN_LOCK)
+    mut c := atomic_cas(w, 0, 1)
+    while c != 0
+        if det_on()
+            det_relax()
+        elif c == 2 or atomic_cas(w, 1, 2) != 0
+            park_futex_for(w, 2, 20)
+        c = atomic_cas(w, 0, 2)
+    park_hold(1)
+
+fn in_unlock()
+    if load64(global(MULTI)) == 0
+        return
+    w := global(IN_LOCK)
+    if atomic_add(w, -1) != 1
+        atomic_store(w, 0)
+        futex_wake(w, 1)
+    park_hold(-1)
+
+## Refill the standard-input buffer; false at the end of input. The caller holds standard input
+## (`in_lock`).
 fn os_in_fill(rule str) bool
     proc_flush()
     mut b := load64(global(IN_BUF))
@@ -1193,6 +1222,8 @@ fn os_in_fill(rule str) bool
             continue
         if r < 0 and r != -9
             # A read error that isn't a closed standard input (EBADF is the end of input): a directory, say.
+            # Given back first: a trap ends only this task.
+            in_unlock()
             trap_begin("trap[")
             out_str(rule)
             out_str("]: can't read standard input")
@@ -1380,6 +1411,12 @@ fn os_line_buffered() int
 ## `io.read_line()` (std.io.1): the next line without `\n` or `\r\n`;
 ## `os_ok()` is false at the end of input.
 fn os_io_read_line() str
+    in_lock()
+    s := os_read_line_held()
+    in_unlock()
+    s
+
+fn os_read_line_held() str
     r := os_line_buffered()
     if r != 0
         os_succeed()
@@ -1405,6 +1442,7 @@ fn io_write_bytes(b str)
 
 ## `io.read_bytes()`: the rest of standard input, undecoded (std.io.1).
 fn io_read_bytes() str
+    in_lock()
     mut cap := 4096
     mut s := str_new(cap, 0)
     mut n := 0
@@ -1424,6 +1462,7 @@ fn io_read_bytes() str
         copy_bytes(s + 16 + n, b + pos, take)
         n += take
         store64(global(IN_POS), pos + take)
+    in_unlock()
     store64(s, n)
     os_succeed()
     str_at(s)
@@ -1438,10 +1477,12 @@ fn io_read_exact(n int) str
         out_str("byte count out of range")
         trap_end("")
     r := bytes_new(n)
+    in_lock()
     mut got := 0
     while got < n
         if load64(global(IN_POS)) >= load64(global(IN_LEN))
             if not os_in_fill("std.io.7")
+                in_unlock()
                 return str_at(0)
         b := load64(global(IN_BUF))
         pos := load64(global(IN_POS))
@@ -1450,6 +1491,7 @@ fn io_read_exact(n int) str
         copy_bytes(r + 16 + got, b + pos, take)
         got += take
         store64(global(IN_POS), pos + take)
+    in_unlock()
     str_at(r)
 
 ## `io.input_ready(ms)` (std.io.8): whether a read of standard input would not wait: input is
@@ -1943,10 +1985,13 @@ fn env_home() str
     str_at(0)
 
 fn io_read_line() str
+    in_lock()
     r := os_line_buffered()
     if r != 0
+        in_unlock()
         return str_at(r)
-    s := os_io_read_line()
+    s := os_read_line_held()
+    in_unlock()
     if os_ok()
         return s
     str_at(0)
