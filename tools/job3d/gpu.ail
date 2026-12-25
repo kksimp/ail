@@ -1967,6 +1967,44 @@ fn cut(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
             if not alike(a.pixel(x, y), b.pixel(x, y))
                 off += 1
     print("cut-outs: {off} of 65536 pixels differ {off < 3000}")
+    # The same seen from behind with the mesh's normals kept (std.gfx3d.25).
+    mut kept := scene
+    kept.light.dir = gfx3d.v3(0.3, -0.8, 0.5).unit()
+    for i in 1..kept.items.len()
+        kept.items[i].keep_normal = true
+    k := gpu.render(kept, 256, 256)?
+    l := cpu.render(kept, 256, 256)?
+    mut wrong := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(k.pixel(x, y), l.pixel(x, y))
+                wrong += 1
+    print("cut-outs, normals kept: {wrong} of 65536 pixels differ {wrong < 3000}")
+    # And as materials (std.gfx3d.81): kept normals and turned ones, each as
+    # the processor has it, and not the same picture.
+    mut stuff := kept
+    for i in 1..stuff.items.len()
+        stuff.items[i].rough = 0.6
+    mk := gpu.render(stuff, 256, 256)?
+    ml := cpu.render(stuff, 256, 256)?
+    for i in 1..stuff.items.len()
+        stuff.items[i].keep_normal = false
+    mt := gpu.render(stuff, 256, 256)?
+    mu := cpu.render(stuff, 256, 256)?
+    mut wrong_kept := 0
+    mut wrong_turned := 0
+    mut told := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(mk.pixel(x, y), ml.pixel(x, y))
+                wrong_kept += 1
+            if not alike(mt.pixel(x, y), mu.pixel(x, y))
+                wrong_turned += 1
+            if not alike(mk.pixel(x, y), mt.pixel(x, y))
+                told += 1
+    print("cut-out materials, normals kept: {wrong_kept} of 65536 pixels differ {wrong_kept < 3000}")
+    print("cut-out materials, normals turned: {wrong_turned} of 65536 pixels differ {wrong_turned < 3000}")
+    print("  keeping the normals changes {told} pixels {told > 300}")
     # The holes' edges are smoothed on the GPU (std.gfx3d.47), so it shows
     # many more colors between the cards' and what is behind them.
     # Counted without shadows, whose soft edges add colors of their own.

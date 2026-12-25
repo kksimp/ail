@@ -424,7 +424,8 @@ SHADERS := """
         // shadows and the mirrored sky ask no neighbour.
         bool hole = solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut);
         // A cut-out seen from behind is lit on that side, and a veil.
-        if ((cut > 0.0 || veil > 0) && !front) n = -n;
+        // gfx3d.look_code: under -2.25 the mesh's normals are kept.
+        if ((cut > 0.0 || veil > 0) && !front && in.mat.y >= -2.25) n = -n;
         float lies = n.y;
         float3 bump = bumps.sample(smooth_bumps, in.uv).rgb * 2.0 - 1.0;
         float4 rough_held = rough.sample(smooth_rough, in.uv);
@@ -525,7 +526,8 @@ SHADERS := """
         float3 around_light = float3(0.0);
         float around_at = 1.0;
         // A material (std.gfx3d.81): mat.y is its roughness as -1 - rough.
-        bool material = (fx_set & 1024) != 0 && in.mat.y < 0.0;
+        // Under -3.75 it is the gloss of an item with kept normals.
+        bool material = (fx_set & 1024) != 0 && in.mat.y < 0.0 && in.mat.y >= -3.75;
         float metal = 0.0;
         float coarse = 0.0;
         float3 tinted = float3(0.0);
@@ -580,13 +582,14 @@ SHADERS := """
             lit += soft * f.extra.x;
         }
         float shine = in.mat.x;
-        float gloss = in.mat.y;
+        // gfx3d.look_code: a gloss, or -4 - gloss with kept normals.
+        float gloss = in.mat.y < -3.75 ? -4.0 - in.mat.y : in.mat.y;
         // A material (std.gfx3d.81): mat.x is its metal and mat.y its
-        // roughness as -1 - rough. The map's green scales the roughness, its
-        // blue the metal.
+        // roughness as -1 - rough, or -2.5 - rough with kept normals. The
+        // map's green scales the roughness, its blue the metal.
         if (material) \{
             metal = shine;
-            coarse = -1.0 - gloss;
+            coarse = (in.mat.y < -2.25 ? -2.5 : -1.0) - in.mat.y;
             if ((maps & 2) != 0) \{
                 float4 held = rough_held;
                 coarse *= held.g;

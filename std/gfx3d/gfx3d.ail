@@ -399,6 +399,10 @@ pub struct Instance
     ## Above 0, the pixels whose texture alpha is below it are not drawn, nor
     ## cast a shadow, and the surface is lit from both sides (std.gfx3d.25).
     pub cutoff float = 0.0
+    ## A cut-out seen from behind keeps the mesh's normals instead of having
+    ## them turned round: for grass and for leaves whose normals are bent
+    ## outwards (std.gfx3d.25).
+    pub keep_normal bool = false
     ## From 0 to 1, how much the `texture` also shades the surface in patches
     ## `PATCH_SPAN` times its own size, so that ground it repeats over is not
     ## the same everywhere and keeps its detail far away (std.gfx3d.66).
@@ -2224,6 +2228,34 @@ pub fn Instance.pictured(self, count int) bool
 pub fn Instance.material(self) bool
     self.metal != none or self.rough != none
 
+## The number an item's record holds for its gloss or roughness, in four
+## ranges that do not meet, so that a shader tells them apart:
+##
+## - 0 and up: the `gloss` of an item that is no material.
+## - from -2 to -1: a material's roughness, as `-1 - rough` (std.gfx3d.81).
+## - from -3.5 to -2.5: a material with `keep_normal`, as `-2.5 - rough`.
+## - -4 and down: `keep_normal` on an item that is no material, as
+##   `-4 - gloss` (std.gfx3d.25).
+pub fn Instance.look_code(self) float
+    if self.material()
+        return (if self.keep_normal then -2.5 else -1.0) - self.roughed()
+    if self.keep_normal then -4.0 - self.gloss.max(0.0) else self.gloss.max(0.0)
+
+## What `look_code` says: whether the normal is kept, whether the item is a
+## material, and its gloss or its roughness.
+pub fn look_of(code float)(bool, bool, float)
+    kept := code < LOOK_KEPT
+    if code < LOOK_PLAIN_KEPT
+        return (true, false, -4.0 - code)
+    if code < 0.0
+        return (kept, true, (if kept then -2.5 else -1.0) - code)
+    (false, false, code)
+
+## Under this a `look_code` says the normal is kept, and under
+## `LOOK_PLAIN_KEPT` that the item is no material.
+pub LOOK_KEPT := -2.25
+pub LOOK_PLAIN_KEPT := -3.75
+
 ## A material's `metal` and `rough`, each from 0 to 1.
 pub fn Instance.metalled(self) float
     (self.metal else 0.0).max(0.0).min(1.0)
@@ -2546,14 +2578,14 @@ fn Scene.put_look(self, n int, mut out List[u8], bones int)
     out.push_f32_le((item.color / 256 % 256).to_float() / 255.0)
     out.push_f32_le((item.color % 256).to_float() / 255.0)
     out.push_f32_le(self.light.ambient + item.glow)
-    # A material (std.gfx3d.81) has its `metal` and `rough` there, the second
-    # as -1 - rough: a gloss under 0 marks it.
+    # The fourth and fifth floats (std.gfx3d.25, .81): `shine` and `gloss`,
+    # or a material's `metal` and `rough`. The fifth says which, and whether
+    # the back of a cut-out keeps its normal: `look_code`.
     if item.material()
         out.push_f32_le(item.metalled())
-        out.push_f32_le(-1.0 - item.roughed())
     else
         out.push_f32_le(item.shine.max(0.0))
-        out.push_f32_le(item.gloss.max(0.0))
+    out.push_f32_le(item.look_code())
     # From 16 up, `through` in 255ths (std.gfx3d.55); from 4096 up, `patches`
     # in 255ths (std.gfx3d.66); from 1,048,576 up, the veil's slot.
     slot := if item.veil == none then 0 else self.veil_slot(n)
