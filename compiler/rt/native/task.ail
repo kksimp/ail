@@ -2644,8 +2644,10 @@ fn gc_par_mark() bool
         return false
     gc_par_cut_roots()
     m := heap_state()
-    atomic_store(m + 8 * H_MDONE, 0)
+    # The mark is opened last (`H_MDONE`): a mark helper from before the program had tasks may
+    # still wake (gc_help.ail, ADR 1774).
     atomic_store(m + 8 * H_MBUSY, 0)
+    atomic_store(m + 8 * H_MDONE, 0)
     atomic_store(global(GC_REQ), 2)
     futex_wake(global(GC_REQ), 2147483647)
     futex_wake(p + P_SEQ, 2147483647)
@@ -2671,8 +2673,8 @@ fn gc_par_sweep(top_i int) bool
     m := heap_state()
     for k in 0..GS_CHUNKS
         _ := gc_sweep_block(k)
-    atomic_store(m + 8 * H_GSNEXT, 0)
     atomic_store(m + 8 * H_GSDONE, 0)
+    atomic_store(m + 8 * H_GSNEXT, 0)
     atomic_store(global(GC_REQ), 3)
     futex_wake(global(GC_REQ), 2147483647)
     futex_wake(p + P_SEQ, 2147483647)
