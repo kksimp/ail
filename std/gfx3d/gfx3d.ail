@@ -2577,6 +2577,67 @@ pub struct Plan
     ## map (std.gfx3d.58).
     pub lamps List[List[Run]] = []
 
+## For each lamp that casts shadows, the first `lamp_shadows()` of `points`,
+## the items of `order` that cast and may reach within its reach, in `order`'s
+## order: every caster without `placed`. One walk over the items for all the
+## lamps, and an item far from every lamp is left out by where it is, before
+## anything else of it is read.
+##
+## With `veils` an item with a veil casts as any other does, as `plan_kept`
+## has it. A lamp in `skip` gets no items.
+fn Scene.near_lamps(
+    self,
+    order List[int],
+    points List[PointLight],
+    placed Places?,
+    veils bool = false,
+    skip List[bool] = [],
+) List[List[int]]
+    count := self.lamp_shadows()
+    mut out := [List[int]() for _ in 0..count]
+    mut wanted := 0
+    for slot in 0..count
+        if not (slot < skip.len() and skip[slot])
+            wanted = wanted | (1 << slot)
+    if wanted == 0
+        return out
+    for n in order
+        # Bit `slot` for a lamp the item may reach: all without its place.
+        mut hits := wanted
+        if places := placed
+            if n < places.len()
+                k := n * PLACE_FLOATS + 9
+                x := places.at[k]
+                y := places.at[k + 1]
+                z := places.at[k + 2]
+                # The box's three half edges added as if they pointed the
+                # same way: never less than `near_lamp` allows.
+                mut edges := 0.0
+                for j in 3..12
+                    edges += places.at[k + j].abs()
+                hits = 0
+                for slot in 0..count
+                    lamp := points[slot]
+                    dx := x - lamp.at.x
+                    dy := y - lamp.at.y
+                    dz := z - lamp.at.z
+                    # A little more, for the rounding of the exact test.
+                    far := (lamp.reach + edges) * 1.0001
+                    if (wanted & (1 << slot)) != 0
+                        and dx * dx + dy * dy + dz * dz <= far * far
+                        and places.near(n, lamp.at, lamp.reach)
+                        hits = hits | (1 << slot)
+                if hits == 0
+                    continue
+        if self.items[n].alpha < 1.0 or not self.items[n].casts
+            continue
+        if not veils and self.items[n].veil != none
+            continue
+        for slot in 0..count
+            if (hits & (1 << slot)) != 0
+                out[slot].push(n)
+    out
+
 ## What to draw: for the shadow map the opaque items of `order`, when the light
 ## casts shadows, and for the picture the items of `seen`. `order` is
 ## `draw_order` without items that have no mesh, `seen` what of it the camera
@@ -2609,16 +2670,7 @@ pub fn Scene.plan(
         # `placed`, every caster.
         # `ordered` is `lamps_in_order`, when the caller has worked it out.
         points := ordered else self.lamps_in_order()
-        for slot in 0..self.lamp_shadows()
-            lamp := points[slot]
-            mut near := List[int]()
-            for n in order
-                if self.items[n].clear() or not self.items[n].casts
-                    continue
-                if places := placed
-                    if n < places.len() and not near_lamp(places.box(n), lamp)
-                        continue
-                near.push(n)
+        for near in self.near_lamps(order, points, placed)
             mut runs := List[Run]()
             for batch in self.batches(near, joints: joints)
                 runs.push(self.run_of(batch, joints, mut records, mut bones, mut starts, placed))
@@ -2714,18 +2766,12 @@ pub fn Scene.plan_kept_into(
         # frame in which the same things stood around it: it gets no draws.
         if self.lamp_shadows() > 0
             points := ordered else self.lamps_in_order()
+            nears := self.near_lamps(order, points, held, veils: true, skip: lamps_held)
             for slot in 0..self.lamp_shadows()
                 if slot < lamps_held.len() and lamps_held[slot]
                     plan.lamps.push([])
                     continue
-                lamp := points[slot]
-                mut near := List[int]()
-                for n in order
-                    if self.items[n].alpha < 1.0 or not self.items[n].casts
-                        continue
-                    if n < held.len() and not near_lamp(held.box(n), lamp)
-                        continue
-                    near.push(n)
+                near := nears[slot]
                 mut runs := List[Run]()
                 for batch in self.batches(near, joints: joints)
                     runs.push(self.run_kept(
@@ -3562,6 +3608,28 @@ pub fn Places.box(self, n int) Span
         hy: v3(self.at[k + 6], self.at[k + 7], self.at[k + 8]),
         hz: v3(self.at[k + 9], self.at[k + 10], self.at[k + 11]),
     )
+
+## Whether item `n`'s box may reach within `reach` of `p`: its middle is no
+## farther than `reach` and the lengths of its three half edges together, as
+## `near_lamp` says of `Places.box(n)`.
+pub fn Places.near(self, n int, p Vec3, reach float) bool
+    k := n * PLACE_FLOATS + 9
+    dx := self.at[k] - p.x
+    dy := self.at[k + 1] - p.y
+    dz := self.at[k + 2] - p.z
+    d2 := dx * dx + dy * dy + dz * dz
+    # Most items are farther than the reach and the box's three half edges
+    # added as if they pointed the same way, which needs no square roots.
+    mut edges := 0.0
+    for j in 3..12
+        edges += self.at[k + j].abs()
+    far := (reach + edges) * 1.0001
+    if d2 > far * far
+        return false
+    spare := (self.at[k + 3] * self.at[k + 3] + self.at[k + 4] * self.at[k + 4] + self.at[k + 5] * self.at[k + 5]).sqrt()
+        + (self.at[k + 6] * self.at[k + 6] + self.at[k + 7] * self.at[k + 7] + self.at[k + 8] * self.at[k + 8]).sqrt()
+        + (self.at[k + 9] * self.at[k + 9] + self.at[k + 10] * self.at[k + 10] + self.at[k + 11] * self.at[k + 11]).sqrt()
+    d2.sqrt() <= reach + spare
 
 ## The least and the most of `d.dot(p)` over the points `p` of item `n`'s box,
 ## as `Span.along` gives.
