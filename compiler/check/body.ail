@@ -128,7 +128,7 @@ pub fn analyze_effects(p ast.Program, denied List[str], keep bool) Analysis
 fn analyzed(p ast.Program, full bool, denied List[str], keep_fx bool) Analysis
     mut c := checked_fns(p, full, denied)
     c.check_drop_impls()
-    c.diags.extend(check_moves(p, c.moved))
+    c.diags.extend(check_moves(p, c.moved, c.lent_at))
     c.diags.extend(c.check_pure())
     c.diags.extend(c.check_caps())
     c.diags.extend(c.check_discards())
@@ -569,11 +569,13 @@ fn Checker.stmt(mut self, s ast.Stmt, expect Ty?, need bool) Ty
                     return expr(e, expect, true)
             self.handle(value, otherwise)
             Ty.Unit
-        For(_, var, var_pos, mutable, iter, body, _) =>
+        For(_, var, var_pos, mutable, iter, body, fpos) =>
             elem := if mutable then self.mut_iterable(iter, var, body) else self.iterable(
                 iter,
                 is_hidden(var),
             )
+            if not mutable and self.lends(elem)
+                lent_at.add(pos_key(fpos))
             enum_at := if is_hidden(var) and unpack_count(body) == 2 then enum_iter else none
             first_diag := diags.len()
             mark := locals.len()

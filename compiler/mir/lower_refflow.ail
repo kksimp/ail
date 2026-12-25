@@ -202,8 +202,11 @@ fn Lower.inst_writes(self, f Func, i Inst, c ArgCopy, direct bool) bool
     false
 
 ## Whether the object that `w` writes may be inside the argument that `c` copies: its type is, and it
-## is kept in the same field, or in a field of the argument's own.
+## is kept in the same field, or in a field of the argument's own. A `whole` write is of the list or struct that
+## lies in the field itself.
 fn Lower.may_hold(self, c ArgCopy, w RefWrite) bool
+    if w.whole and c.fields.any(|f| self.same_field(f, w.field) or self.owner_in(f, w.ty))
+        return true
     mut all := List[Ty]()
     self.objects_in(c.ty, mut all)
     if w.ty.is_unknown() or all.contains(Ty.Unknown)
@@ -218,3 +221,10 @@ fn Lower.may_hold(self, c ArgCopy, w RefWrite) bool
 ## Whether the fields `a` and `b` (`Node.i`) may be one: they are, or one isn't known.
 fn Lower.same_field(self, a str, b str) bool
     a == b or not a.contains(".") or not b.contains(".")
+
+## Whether the struct that has field `f` lies in a value of type `t`, which is written over.
+fn Lower.owner_in(self, f str, t Ty) bool
+    mut all := List[Ty]()
+    self.objects_in(t, mut all)
+    cut := f.split(".")
+    all.contains(Ty.Struct(cut[..cut.len() - 1].join(".")))

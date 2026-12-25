@@ -11,6 +11,9 @@ use ast
 struct RefWrite
     field str
     ty Ty
+    ## The write replaces a list or struct that lies in the field itself (mem.layout.6), so only an
+    ## argument that is that very field sees it.
+    whole bool
 
 ## A value passed with `mut` (or as a `mut self` receiver), from the place `field` names; `shared`
 ## when that place is reached through a `ref`, else it is inside a parameter of the function.
@@ -25,6 +28,8 @@ struct ArgCopy
     id int
     field str
     ty Ty
+    ## The fields an `if`, `else` or `match` argument may be, as `Node.i`.
+    fields List[str]
     ## The value lies in a read-only `self` of this type, which may be what a cell holds; "" for a value that
     ## this function reads through a `ref`.
     owner str
@@ -124,42 +129,101 @@ fn Lower.kept_in(self, e ast.Expr) str
 
 ## The object that `place` names is about to change: a field, an element or its whole contents.
 fn Lower.note_ref_write(mut self, place ast.Expr)
+    t := self.recv_ty(place) else Ty.Unknown
+    self.note_write_of(place, ref_target(t) else t, false)
+
+## An object of type `t` in `place` is about to change.
+fn Lower.note_write_of(mut self, place ast.Expr, t Ty, whole bool)
     if self.is_rt
         return
     shared := match self.holder_of(place)
         Cell => true
         Caller => false
         Nobody => return
-    t := self.recv_ty(place) else Ty.Unknown
-    _ := watch.add(fname, shared, RefWrite(field: self.kept_in(place), ty: ref_target(t) else t))
+    _ := watch.add(fname, shared, RefWrite(field: self.kept_in(place), ty: t, whole: whole))
 
 ## An assignment to `target`: the object that holds the field or element changes.
 fn Lower.note_ref_assign(mut self, target ast.Expr)
     match target
         Member(r, _, _) =>
             self.note_ref_write(r)
-            self.note_field_write(target)
-        Index(r, _, _) => self.note_ref_write(r)
+            self.note_inline_write(target)
+        Index(r, _, _) =>
+            self.note_ref_write(r)
+            self.note_inline_write(target)
         Name(n, p) =>
             if lookup(n) == none and self_slot(n) >= 0
-                self.note_ref_write(ast.Expr.Name("self", p))
-                self.note_field_write(target)
+                me := ast.Expr.Name("self", p)
+                self.note_ref_write(me)
+                self.note_inline_write(ast.Expr.Member(recv: me, name: n, name_pos: p))
             elif self.is_param(n)
                 self.note_ref_write(target)
         _ => return
 
-## A list, map or struct assigned to a field may be written over the one the field keeps in place
-## (mem.layout.6), so what reads that field in place sees it.
-fn Lower.note_field_write(mut self, field ast.Expr)
-    t := self.recv_ty(field) else Ty.Unknown
-    if t.is_unknown() or needs_copy(t) or t.is_coll()
-        self.note_ref_write(field)
+## A list or struct kept in place in its object (mem.layout.6), or in its list, is itself written by
+## an assignment to that field or element.
+fn Lower.note_inline_write(mut self, target ast.Expr)
+    t := self.recv_ty(target) else return
+    match target
+        Member(r, f, _) =>
+            if self.field_in_place(r, f)
+                self.note_write_of(target, t, true)
+        Index(r, _, _) =>
+            if x := self.flat_elems(r)
+                self.note_write_of(target, t, false)
+                self.note_elem_fields(target, x)
+        _ => return
+
+## An element of type `t`, kept in place in the list `place`, is overwritten: so is every field that
+## lies in the element.
+fn Lower.note_elem_fields(mut self, place ast.Expr, t Ty)
+    if self.is_rt
+        return
+    shared := match self.holder_of(place)
+        Cell => true
+        Caller => false
+        Nobody => return
+    match t
+        Struct(n) =>
+            l := lay.by.get(n) else return
+            slots := structs.get(n) else return
+            for k in 0..slots.len()
+                if k < l.inl.len() and l.inl[k] > 0
+                    at := "{n}.{slots[k].name}"
+                    _ := watch.add(fname, shared, RefWrite(field: at, ty: slots[k].ty, whole: true))
+                    self.note_elem_fields(place, slots[k].ty)
+        _ => return
+
+## Whether field `f` of the struct `r` lies in the struct itself.
+fn Lower.field_in_place(self, r ast.Expr, f str) bool
+    t := self.recv_ty(r) else return false
+    of := ref_target(t) else t
+    match of
+        Struct(n) =>
+            l := lay.by.get(n) else return false
+            slots := structs.get(n) else return false
+            for k in 0..slots.len()
+                if slots[k].name == f
+                    return k < l.inl.len() and l.inl[k] > 0
+            false
+        _ => false
+
+## The element type of the list `e` when the list keeps its elements in place.
+fn Lower.flat_elems(self, e ast.Expr) Ty?
+    t := self.recv_ty(e)?
+    match t
+        List(x) => if self.flat_struct(x) != none then x else none
+        _ => none
 
 ## `recv.name(args)`: a built-in method that changes `recv`, and any `mut` argument that isn't passed
 ## to a function of the program, which `note_mut_pass` follows.
 fn Lower.note_ref_method(mut self, recv ast.Expr, name str, args List[ast.Arg])
     if ELEM_MUTS.contains(name) and is_place(recv)
         self.note_ref_write(recv)
+        if name != "push" and name != "extend"
+            if x := self.flat_elems(recv)
+                self.note_write_of(recv, x, false)
+                self.note_elem_fields(recv, x)
     for a in args
         if a.mutable and is_place(a.value)
             self.note_ref_write(a.value)
@@ -186,7 +250,7 @@ fn Lower.note_ref_for_mut(mut self, place ast.Expr)
     mut all := List[Ty]()
     self.objects_in(ref_target(t) else t, mut all)
     for x in all
-        _ := watch.add(fname, shared, RefWrite(field: "*", ty: x))
+        _ := watch.add(fname, shared, RefWrite(field: "*", ty: x, whole: false))
 
 ## The types of the objects a value of type `t` is made of, `t` included.
 fn Lower.objects_in(self, t Ty, mut out List[Ty])
@@ -255,8 +319,7 @@ fn Lower.note_scope_from(mut self, e ast.Expr)
 fn Lower.note_bound_from(mut self, n str, x ast.Expr)
     self.note_from(n, x)
     key := lookup(n) else return
-    t := var_ty.get(key) else return
-    if self.opt_live(x) and (needs_copy(t) or t.is_coll())
+    if self.opt_live(x) and self.held_ty(var_ty.get(key) else Ty.Unknown)
         self.note_apart(key)
 
 ## Nothing outside this function can change the object that the local `key` reads.
@@ -291,7 +354,7 @@ fn Lower.bound_apart(mut self, c ast.Cond, v Val) Val
         Test => v
 
 fn Lower.apart(mut self, e ast.Expr, v Val) int
-    if self.is_rt or is_uniq(v.ty) or not (needs_copy(v.ty) or v.ty.is_coll())
+    if self.is_rt or is_uniq(v.ty) or not self.held_ty(v.ty)
         return v.id
     if not self.held_outside(e)
         return v.id
@@ -305,9 +368,23 @@ fn Lower.apart(mut self, e ast.Expr, v Val) int
         id: id,
         field: self.kept_in(e),
         ty: v.ty,
+        fields: self.fields_of(e),
         owner: if self.in_self(e) and self.self_in_cell() then self.self_ty else "",
     ))
     id
+
+## The fields that the compound argument `e` may be in place.
+fn Lower.fields_of(self, e ast.Expr) List[str]
+    if place_path(e) != none
+        return [self.kept_in(e)]
+    mut leaves := List[ast.Expr]()
+    self.arg_leaves(e, mut leaves)
+    mut out := List[str]()
+    for x in leaves
+        match x
+            Member => out.push(self.kept_in(x))
+            _ => continue
+    out
 
 ## Whether `e` may give an object that a cell holds.
 fn Lower.held_outside(self, e ast.Expr) bool
@@ -349,7 +426,7 @@ fn Lower.self_in_cell(self) bool
 ## `gen_copy` for a `copy.arg.T`: a copy as a binding makes it.
 fn Lower.gen_arg_copy(mut self, name str, t Ty)
     x := begin_fn(name, t, [t])[0]
-    finish(return_of(self.copy_value(Val(id: x, ty: t))))
+    finish(return_of(self.own_result(Val(id: x, ty: t)).id))
     for b in 0..blocks.len()
         sealed[b] = true
     end_fn(name, ast.Pos(line: 1, col: 1))
@@ -393,4 +470,4 @@ fn Lower.follow_ref_writes(mut self)
 
 ## The callee's write `w` of what it was passed, as a write of the place `p` it was passed from.
 fn through(w RefWrite, p MutPass) RefWrite
-    if w.field == "^" then RefWrite(field: p.field, ty: w.ty) else w
+    if w.field == "^" then RefWrite(field: p.field, ty: w.ty, whole: w.whole) else w
