@@ -1,0 +1,835 @@
+## conc.par.33 (ADR 1775): which calls of a `par for` body may write one `ref` cell from two
+## iterations. A function writes "through a parameter" when a write through a `ref` in it, or
+## in a function it calls, starts at a value that parameter may have brought in. The walk goes
+## by names, not types, and errs to the safe side: a local bound by one plain `x := e` is
+## followed to the names `e` reads and to everything stored into it, and so is a name bound by
+## a loop, a pattern or `if x := e`; any other name (a field of `self` written bare, the
+## parameter of a stored function literal) may hold anything the function was given. A `ref`
+## the function makes itself and never mixes with what it was given is its own, so writing
+## through it is nobody else's business.
+##
+## A parameter of function type is "steady" when the function never rebinds it, and "clean"
+## when every call in the program passes it a function literal that writes through no `ref`,
+## a function that does not, or the caller's own clean parameter. Calling a clean parameter
+## writes nothing. Any other function value counts as writing through everything it is given
+## and everything it copied, as soon as one function value of the program writes at all.
+use ast
+
+## How many `ref`s the place `e` goes through: 0 none, 1 only the cell its root name holds,
+## 2 a `ref` found on the way or more than one.
+@allow("expr.match.3") fn Checker.cell_reach(mut self, e ast.Expr) int
+    recv := match e
+        Member(r, _, _) => r
+        Index(r, _, _) => r
+        _ => return 0
+    inner := self.cell_reach(recv)
+    if not is_ref(quiet_type(recv))
+        return inner
+    if inner > 0
+        return 2
+    match recv
+        Name => 1
+        _ => 2
+
+## One call: the functions it may run, whether it calls a function value, and the names each
+## argument reads (`recv` for the receiver).
+struct CellCall
+    targets List[int]
+    value bool
+    recv List[str]
+    args List[List[str]]
+    labels List[str]
+    name str
+    pos ast.Pos
+    in_lit bool
+    ## The callee when it is a bare name, else "".
+    via str
+    ## Per argument: its index in the walk's `subs` when it is a function literal, else -1.
+    lits List[int]
+    ## Per argument: the name when it is a bare name, "~new" when it is `ref e`, else "".
+    bare List[str]
+    recv_bare str
+
+## What one body does with `ref` cells.
+struct CellWalk
+    ## How often each name is bound by a plain `x := e`.
+    lets Map[str, int]
+    edge_to List[str]
+    edge_from List[List[str]]
+    ## The root of each write through a `ref`, "" when the place has no root name.
+    roots List[str]
+    ## The write changes only the cell the root name holds.
+    shallow List[bool]
+    root_at List[ast.Pos]
+    ## Names bound to a new cell (`c := ref e`), and names assigned or lent whole.
+    fresh Set[str]
+    rebound Set[str]
+    calls List[CellCall]
+    ## A function literal or local function in it writes through a `ref`.
+    lit_writes bool
+    lits int
+    ## Names that may hold anything: parameters of local functions and of stored function literals.
+    wild Set[str]
+    localfns Set[str]
+    ## The function literals passed as arguments, each walked on its own.
+    subs List[CellWalk]
+
+## Per function, by index in `prog.fns`.
+struct CellFacts
+    ## The parameters (`self` for the receiver) the function may write through, by any path.
+    w List[List[str]]
+    ## The parameters of which it may write only the cell they hold.
+    sw List[List[str]]
+    walks List[CellWalk]
+    ## Some function value of the program may write through a `ref`.
+    values_write bool
+    ## Per function: its parameters of function type, and those of them that are not clean.
+    fnparams List[List[str]]
+    dirty List[List[str]]
+    ## Names that hold no `ref`: functions, types, variants and constants (mod.const.2).
+    globals Set[str]
+    ## Each function's index, by the position of its name.
+    index Map[int, int]
+
+fn new_cell_walk() CellWalk
+    CellWalk(
+        lets: Map[str, int](),
+        edge_to: [],
+        edge_from: [],
+        roots: [],
+        shallow: [],
+        root_at: [],
+        fresh: Set[str](),
+        rebound: Set[str](),
+        calls: [],
+        lit_writes: false,
+        lits: 0,
+        wild: Set[str](),
+        localfns: Set[str](),
+        subs: [],
+    )
+
+fn cell_names(e ast.Expr) List[str]
+    mut s := Set[str]()
+    ast.expr_names(e, mut s)
+    [n for n in s].sorted()
+
+fn CellWalk.edge(mut self, to str, from List[str])
+    if from.len() == 0
+        return
+    self.edge_to.push(to)
+    self.edge_from.push(from)
+
+fn CellWalk.rebind(mut self, place ast.Expr)
+    match place
+        Name(n, _) => self.rebound.add(n)
+        _ => return
+
+## `n` holds a cell this body made and nothing else: bound once, by `n := ref e`.
+fn CellWalk.own(self, n str) bool
+    self.fresh.contains(n)
+        and (self.lets.get(n) else 0) == 1
+        and not self.rebound.contains(n)
+        and not self.wild.contains(n)
+
+fn bare_of(e ast.Expr) str
+    match e
+        Name(n, _) => n
+        NewRef => "~new"
+        _ => ""
+
+## `name` is bound to a value read from `from`.
+fn CellWalk.bind(mut self, name str, from List[str])
+    self.lets[name] = (self.lets.get(name) else 0) + 1
+    self.edge(name, from)
+
+fn CellWalk.cond(mut self, c ast.Cond)
+    match c
+        Bind(name, _, value) => self.bind(name, cell_names(value))
+        Test(_) => return
+
+fn iter_names(iter ast.Expr) List[str]
+    if is_range(iter) then [] else cell_names(iter)
+
+## A function literal: its parameters hold what the call it is an argument of was given
+## (`from`), or anything when it is stored.
+fn CellWalk.closure(mut self, prog ast.Program, fx Facts, e ast.Expr, from List[str]?)
+    match e
+        Closure(params, body, _) =>
+            for p in params
+                if f := from
+                    self.bind(p.name, f)
+                else
+                    self.wild.add(p.name)
+            self.lits += 1
+            self.expr(prog, fx, body)
+            self.lits -= 1
+        _ => self.expr(prog, fx, e)
+
+## `place` is written: note its root when the write goes through a `ref` (own.ref.4).
+fn CellWalk.write(mut self, fx Facts, place ast.Expr)
+    key := pos_key(expr_pos(place))
+    if not fx.ref_writes.contains(key) and not fx.ref_values.contains(key)
+        return
+    self.roots.push(place_root(place) else "")
+    named := match place
+        Name => true
+        _ => false
+    self.shallow.push(if fx.ref_values.contains(key) then named else fx.ref_shallow.contains(key))
+    self.root_at.push(expr_pos(place))
+    if self.lits > 0
+        self.lit_writes = true
+
+fn CellWalk.block(mut self, prog ast.Program, fx Facts, b List[ast.Stmt])
+    for s in b
+        self.stmt(prog, fx, s)
+
+fn CellWalk.otherwise(mut self, prog ast.Program, fx Facts, o ast.Else, from List[str])
+    match o
+        Fallback(e) => self.expr(prog, fx, e)
+        Leave(s) => self.stmt(prog, fx, s)
+        Handler(err, body, _) =>
+            if id := err
+                self.bind(id.name, from)
+            self.block(prog, fx, body)
+
+fn else_names(o ast.Else) List[str]
+    match o
+        Fallback(e) => cell_names(e)
+        Leave(_) => []
+        Handler(_, _, _) => []
+
+fn CellWalk.stmt(mut self, prog ast.Program, fx Facts, s ast.Stmt)
+    match s
+        Let(name, _, _, value, o) =>
+            self.bind(name, cell_names(value))
+            if bare_of(value) == "~new"
+                self.fresh.add(name)
+            self.closure(prog, fx, value, none)
+            if e := o
+                self.edge(name, else_names(e))
+                self.otherwise(prog, fx, e, cell_names(value))
+        Assign(target, _, value, _) =>
+            self.rebind(target)
+            self.write(fx, target)
+            if r := place_root(target)
+                self.edge(r, cell_names(value))
+            self.expr(prog, fx, target)
+            self.expr(prog, fx, value)
+        While(c, body, _) =>
+            self.expr(prog, fx, c)
+            self.block(prog, fx, body)
+        For(_, var, _, _, iter, body, _) =>
+            self.bind(var, iter_names(iter))
+            self.expr(prog, fx, iter)
+            self.block(prog, fx, body)
+        With(mutex, var, _, body, _) =>
+            self.bind(var, cell_names(mutex))
+            self.expr(prog, fx, mutex)
+            self.block(prog, fx, body)
+        Break => return
+        Continue => return
+        Return(v, _) =>
+            if e := v
+                self.expr(prog, fx, e)
+        Eval(e) => self.expr(prog, fx, e)
+        Handle(value, o) =>
+            self.expr(prog, fx, value)
+            self.otherwise(prog, fx, o, cell_names(value))
+        Defer(inner, _) => self.stmt(prog, fx, inner)
+        Unsafe(body, _) => self.block(prog, fx, body)
+        LetTuple(names, value, _) =>
+            for b in names
+                self.bind(b.name, cell_names(value))
+            self.expr(prog, fx, value)
+        LocalFn(decl) =>
+            self.localfns.add(decl.name)
+            for p in decl.params
+                self.wild.add(p.name)
+            self.lits += 1
+            if body := decl.body
+                self.block(prog, fx, body)
+            self.lits -= 1
+        Select(arms, _) =>
+            for arm in arms
+                match arm.op
+                    Recv(var, _, chan) => self.bind(var, cell_names(chan))
+                    _ => continue
+            for h in ast.select_heads(arms)
+                self.expr(prog, fx, h)
+            for body in ast.select_bodies(arms)
+                self.block(prog, fx, body)
+
+fn CellWalk.args(mut self, prog ast.Program, fx Facts, args List[ast.Arg], recv List[str])
+    mut all := recv
+    for a in args
+        all.extend(cell_names(a.value))
+    for a in args
+        # expr.key.2: `by: x | key` binds `x` to an element.
+        if p := a.param
+            self.bind(p.name, all)
+        if a.mutable
+            self.rebind(a.value)
+            self.write(fx, a.value)
+            if r := place_root(a.value)
+                self.edge(r, all)
+        self.closure(prog, fx, a.value, all)
+
+fn CellWalk.call(
+    mut self,
+    prog ast.Program,
+    fx Facts,
+    targets List[int],
+    value bool,
+    recv List[str],
+    args List[ast.Arg],
+    name str,
+    pos ast.Pos,
+    via str,
+    recv_bare str,
+)
+    mut labels := List[str]()
+    mut lits := List[int]()
+    mut bare := List[str]()
+    for a in args
+        labels.push(arg_label(a))
+        match a.value
+            Closure(_, body, _) =>
+                mut sub := new_cell_walk()
+                sub.expr(prog, fx, body)
+                lits.push(self.subs.len())
+                self.subs.push(sub)
+                bare.push("")
+            _ =>
+                lits.push(-1)
+                bare.push(bare_of(a.value))
+    self.calls.push(CellCall(
+        targets: targets,
+        value: value,
+        recv: recv,
+        args: [cell_names(a.value) for a in args],
+        labels: labels,
+        name: name,
+        pos: pos,
+        in_lit: self.lits > 0,
+        via: via,
+        lits: lits,
+        bare: bare,
+        recv_bare: recv_bare,
+    ))
+
+fn CellWalk.expr(mut self, prog ast.Program, fx Facts, e ast.Expr)
+    match e
+        Str | Bytes | Int | Float | Char | Bool | NoneLit | Hole | TypeArgs | Name => return
+        Interp(parts, _) =>
+            for p in parts
+                match p
+                    Lit => continue
+                    Hole(x) => self.expr(prog, fx, x)
+                    Fmt(x, _) => self.expr(prog, fx, x)
+        ListLit(items, _) =>
+            for x in items
+                self.expr(prog, fx, x)
+        SetLit(items, _) =>
+            for x in items
+                self.expr(prog, fx, x)
+        TupleLit(items, _) =>
+            for x in items
+                self.expr(prog, fx, x)
+        Comp(_, elem, value, clauses, _) =>
+            for c in clauses
+                self.bind(c.var, iter_names(c.iter))
+                for b in c.unpack
+                    self.bind(b.name, iter_names(c.iter))
+                self.expr(prog, fx, c.iter)
+                if x := c.cond
+                    self.expr(prog, fx, x)
+            self.expr(prog, fx, elem)
+            if v := value
+                self.expr(prog, fx, v)
+        MapLit(entries, _) =>
+            for en in entries
+                self.expr(prog, fx, en.key)
+                self.expr(prog, fx, en.value)
+        Call(callee, args, pos) =>
+            mut targets := List[int]()
+            mut value := false
+            mut name := "a function value"
+            if n := callee_name(callee)
+                name = n
+                if i := fx.free.get(n)
+                    targets.push(i)
+                elif fx.fn_mentions.contains(pos_key(expr_pos(callee)))
+                    or fx.fn_mentions.contains(pos_key(pos))
+                    value = true
+            else
+                value = true
+                self.expr(prog, fx, callee)
+            # A function value brings along what it copied when it was made.
+            held := if value then cell_names(callee) else []
+            via := match callee
+                Name(n, _) => n
+                _ => ""
+            self.call(prog, fx, targets, value, held, args, name, expr_pos(callee), via, "")
+            self.args(prog, fx, args, held)
+        Method(recv, n, name_pos, args) =>
+            key := pos_key(name_pos)
+            mut targets := List[int]()
+            mut value := false
+            if i := fx.targets.get(key)
+                targets.push(i)
+            elif tr := fx.assoc_calls.get(key)
+                targets = implementations(prog, tr, n)
+            elif tr := fx.trait_calls.get(key)
+                targets = implementations(prog, tr, n)
+            elif fx.fn_mentions.contains(key) or fx.fn_mentions.contains(pos_key(expr_pos(e)))
+                value = true
+            names := cell_names(recv)
+            self.call(prog, fx, targets, value, names, args, n, name_pos, "", bare_of(recv))
+            # A built-in that changes its receiver, or a method with `mut self`.
+            self.write(fx, recv)
+            if r := place_root(recv)
+                mut stored := List[str]()
+                for a in args
+                    stored.extend(cell_names(a.value))
+                self.edge(r, stored)
+            self.expr(prog, fx, recv)
+            self.args(prog, fx, args, names)
+        Member(recv, _, _) => self.expr(prog, fx, recv)
+        Index(recv, index, _) =>
+            self.expr(prog, fx, recv)
+            self.expr(prog, fx, index)
+        Unary(_, operand, _) => self.expr(prog, fx, operand)
+        NewRef(value, _) => self.expr(prog, fx, value)
+        Closure(_, _, _) => self.closure(prog, fx, e, none)
+        Binary(_, lhs, rhs, _) =>
+            self.expr(prog, fx, lhs)
+            self.expr(prog, fx, rhs)
+        Range(lo, hi, _, _) =>
+            if x := lo
+                self.expr(prog, fx, x)
+            if x := hi
+                self.expr(prog, fx, x)
+        If(branches, els, _, _) =>
+            for br in branches
+                self.cond(br.cond)
+                self.expr(prog, fx, cond_value(br.cond))
+                self.block(prog, fx, br.body)
+            if b := els
+                self.block(prog, fx, b)
+        Match(scrutinee, arms, _) =>
+            self.expr(prog, fx, scrutinee)
+            for arm in arms
+                for n in pattern_names(arm.pat)
+                    self.bind(n, cell_names(scrutinee))
+                if g := arm.guard
+                    self.expr(prog, fx, g)
+                self.block(prog, fx, arm.body)
+        Try(x, context, _) =>
+            self.expr(prog, fx, x)
+            if c := context
+                self.expr(prog, fx, c)
+        OrElse(value, o, _) =>
+            self.expr(prog, fx, value)
+            self.otherwise(prog, fx, o, cell_names(value))
+
+## Whether a value of the written type `t` can hold a `ref`: not a number, text or a collection of them.
+fn cell_type_holds(t ast.TypeRef) bool
+    match t.shape
+        Named(n, args) =>
+            if args.len() == 0
+                return not CELL_PLAIN.contains(n)
+            if n == "List" or n == "Set" or n == "Map" or n == "Tensor"
+                for a in args
+                    if cell_type_holds(a)
+                        return true
+                return false
+            true
+        Optional(inner) => cell_type_holds(inner)
+        TupleType(elems) =>
+            for x in elems
+                if cell_type_holds(x)
+                    return true
+            false
+        Fallible(_, _) | AnyTrait(_) | RefTo(_) | PtrTo(_) | FnType(_, _) => true
+
+CELL_PLAIN := [
+    "int",
+    "float",
+    "bool",
+    "str",
+    "bytes",
+    "char",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "f32",
+    "f64",
+]
+
+## The parameters of `f` that can bring a `ref` in, `self` first for a method.
+fn cell_params(f ast.FnDecl) List[str]
+    mut out := List[str]()
+    if f.receiver != none
+        out.push("self")
+    for p in f.params
+        if cell_type_holds(p.ty)
+            out.push(p.name)
+    out
+
+## The parameters of `f` of function type.
+fn cell_fn_params(f ast.FnDecl) List[str]
+    mut out := List[str]()
+    for p in f.params
+        match p.ty.shape
+            FnType(_, _) => out.push(p.name)
+            _ => continue
+    out
+
+fn arg_label(a ast.Arg) str
+    if lb := a.label
+        return lb.name
+    ""
+
+## The names outside the walk's own bindings that `name` may have its value from: followed
+## through the bindings and stores, each name once.
+fn CellWalk.sources(self, name str) List[str]
+    mut out := List[str]()
+    mut seen := Set[str]()
+    mut pending := [name]
+    while pending.len() > 0
+        n := pending.pop() else break
+        if seen.contains(n)
+            continue
+        seen.add(n)
+        if self.wild.contains(n) or not self.lets.contains(n)
+            out.push(n)
+        for k in 0..self.edge_to.len()
+            if self.edge_to[k] == n
+                for m in self.edge_from[k]
+                    pending.push(m)
+    out
+
+## The parameters among `caps` that the names `names` may have their value from. A name that
+## is no parameter, no binding and no global may hold any of them.
+fn CellWalk.params_of(
+    self,
+    names List[str],
+    caps List[str],
+    plain List[str],
+    globals Set[str],
+) List[str]
+    mut out := List[str]()
+    for name in names
+        for s in self.sources(name)
+            if caps.contains(s)
+                if not out.contains(s)
+                    out.push(s)
+            elif plain.contains(s) or (globals.contains(s) and not self.wild.contains(s))
+                continue
+            else
+                return caps
+    out
+
+## The function never rebinds its parameter `n`.
+fn CellWalk.steady(self, n str) bool
+    not (self.lets.contains(n) or self.wild.contains(n) or self.localfns.contains(n) or self.rebound.contains(n))
+
+## Which argument of call `c` parameter `p` of function `g` gets: its index, -2 for the
+## receiver, -1 when the call does not show it.
+fn cell_arg_index(prog ast.Program, c CellCall, g int, p str) int
+    if p == "self"
+        return -2
+    for k in 0..c.labels.len()
+        if c.labels[k] == p
+            return k
+    f := prog.fns[g]
+    for k in 0..f.params.len()
+        if f.params[k].name == p and k < c.args.len() and c.labels[k] == ""
+            return k
+    -1
+
+fn cell_all_args(c CellCall) List[str]
+    mut all := c.recv
+    for a in c.args
+        all.extend(a)
+    all
+
+## The names that reach parameter `p` of function `g` in call `c`: every argument when the
+## call does not show which.
+fn cell_arg(prog ast.Program, c CellCall, g int, p str) List[str]
+    k := cell_arg_index(prog, c, g, p)
+    if k == -2
+        return c.recv
+    if k < 0
+        return cell_all_args(c)
+    c.args[k]
+
+## Call `c` in `walk` goes through a function value.
+fn CellWalk.by_value(self, c CellCall, fnparams List[str]) bool
+    if c.value
+        return true
+    c.via != ""
+        and (fnparams.contains(c.via) or self.lets.contains(c.via) or self.wild.contains(c.via) or self.localfns.contains(c.via))
+
+## A function literal that writes through no `ref`, whatever it is given.
+fn cell_clean(sub CellWalk, w List[List[str]], sw List[List[str]]) bool
+    if sub.roots.len() > 0
+        return false
+    for c in sub.calls
+        if c.value or (c.via != "" and c.targets.len() == 0)
+            return false
+        for g in c.targets
+            if w[g].len() + sw[g].len() > 0
+                return false
+    true
+
+## What a write of only the cell held by argument `p` of `g` in call `c` means for the caller
+## `walk`: "" nothing (the cell is the caller's own), "=NAME" the cell of the caller's
+## parameter NAME, "*" a cell reached from the argument's names.
+fn CellWalk.cell_of(self, prog ast.Program, c CellCall, g int, p str, caps List[str]) str
+    k := cell_arg_index(prog, c, g, p)
+    n := if k == -2 then c.recv_bare elif k >= 0 then c.bare[k] else ""
+    if n == "~new" or (n != "" and self.own(n))
+        return ""
+    if n != "" and caps.contains(n) and self.steady(n)
+        return "={n}"
+    "*"
+
+## The parameters each function may write through, to a fixed point over the calls.
+fn cell_facts(prog ast.Program, fx Facts) CellFacts
+    mut globals := Set[str]()
+    for n in fx.free.keys()
+        globals.add(n)
+    for d in prog.structs
+        globals.add(d.name)
+    for d in prog.enums
+        globals.add(d.name)
+        for v in d.variants
+            globals.add(v.name)
+            globals.add("{d.name}.{v.name}")
+    for d in prog.consts
+        globals.add(d.name)
+    mut walks := List[CellWalk]()
+    mut caps := List[List[str]]()
+    mut plain := List[List[str]]()
+    mut fnparams := List[List[str]]()
+    mut dirty := List[List[str]]()
+    mut w := List[List[str]]()
+    mut sw := List[List[str]]()
+    mut lit_writes := false
+    # With no `main` this is a library: its callers are not in sight.
+    whole := fx.free.contains("main")
+    for f in prog.fns
+        mut cw := new_cell_walk()
+        if body := f.body
+            cw.block(prog, fx, body)
+        cp := cell_params(f)
+        pl := [p.name for p in f.params if not cell_type_holds(p.ty)]
+        mut mine := List[str]()
+        mut cell := List[str]()
+        for k in 0..cw.roots.len()
+            r := cw.roots[k]
+            if cw.shallow[k] and cw.own(r)
+                continue
+            if cw.shallow[k] and cp.contains(r) and cw.steady(r)
+                if not cell.contains(r)
+                    cell.push(r)
+                continue
+            for p in (if r == "" then cp else cw.params_of([r], cp, pl, globals))
+                if not mine.contains(p)
+                    mine.push(p)
+        if cw.lit_writes
+            lit_writes = true
+        fp := cell_fn_params(f)
+        walks.push(cw)
+        caps.push(cp)
+        plain.push(pl)
+        fnparams.push(fp)
+        dirty.push(if whole then [] else fp)
+        w.push(mine)
+        sw.push(cell)
+    # A function used as a value is called from places not in sight.
+    for k in fx.fn_values.keys()
+        g := fx.fn_values[k]
+        dirty[g] = fnparams[g]
+    mut values_write := lit_writes
+    mut changed := true
+    while changed
+        changed = false
+        for i in 0..prog.fns.len()
+            for c in walks[i].calls
+                # What the call hands to the function-typed parameters of its targets.
+                for g in c.targets
+                    for p in fnparams[g]
+                        if dirty[g].contains(p)
+                            continue
+                        k := cell_arg_index(prog, c, g, p)
+                        mut ok := false
+                        if k >= 0 and c.lits[k] >= 0
+                            ok = cell_clean(walks[i].subs[c.lits[k]], w, sw)
+                        elif k >= 0 and c.bare[k] != ""
+                            n := c.bare[k]
+                            if fnparams[i].contains(n)
+                                ok = not c.in_lit
+                                    and walks[i].steady(n)
+                                    and not dirty[i].contains(n)
+                            elif walks[i].steady(n)
+                                and not caps[i].contains(n)
+                                and not plain[i].contains(n)
+                                if j := fx.free.get(n)
+                                    ok = w[j].len() + sw[j].len() == 0 and fnparams[j].len() == 0
+                        elif k == -1
+                            and prog.fns[g].params.any(|q| q.name == p and q.default != none)
+                            ok = true
+                        if not ok
+                            dirty[g].push(p)
+                            changed = true
+                mut reach := List[str]()
+                mut wrote := false
+                for g in c.targets
+                    for p in w[g]
+                        reach.extend(cell_arg(prog, c, g, p))
+                    # A function value that writes a cell of the function that made it still writes.
+                    if c.in_lit and sw[g].len() > 0
+                        wrote = true
+                    for p in sw[g]
+                        if w[g].contains(p)
+                            continue
+                        how := walks[i].cell_of(prog, c, g, p, caps[i])
+                        if how == "*"
+                            reach.extend(cell_arg(prog, c, g, p))
+                        elif how != ""
+                            wrote = true
+                            if not sw[i].contains(how.chars()[1..].join(""))
+                                sw[i].push(how.chars()[1..].join(""))
+                                changed = true
+                if walks[i].by_value(c, fnparams[i])
+                    calm := c.via != ""
+                        and not c.in_lit
+                        and fnparams[i].contains(c.via)
+                        and walks[i].steady(c.via)
+                        and not dirty[i].contains(c.via)
+                    if values_write and not calm
+                        reach.extend(cell_all_args(c))
+                if c.in_lit and not values_write and (wrote or reach.len() > 0)
+                    values_write = true
+                    changed = true
+                if reach.len() == 0
+                    continue
+                if c.in_lit and not values_write
+                    values_write = true
+                    changed = true
+                for p in walks[i].params_of(reach, caps[i], plain[i], globals)
+                    if not w[i].contains(p)
+                        w[i].push(p)
+                        changed = true
+        if not values_write
+            for k in fx.fn_values.keys()
+                if w[fx.fn_values[k]].len() + sw[fx.fn_values[k]].len() > 0
+                    values_write = true
+                    changed = true
+    mut index := Map[int, int]()
+    for i in 0..prog.fns.len()
+        index[pos_key(prog.fns[i].pos)] = i
+    CellFacts(
+        w: w,
+        sw: sw,
+        walks: walks,
+        values_write: values_write,
+        fnparams: fnparams,
+        dirty: dirty,
+        globals: globals,
+        index: index,
+    )
+
+## What makes two iterations of a loop able to write one cell.
+struct CellHit
+    at ast.Pos
+    reason str
+
+OUTSIDE := ["~outside"]
+
+## The first call of a `par for` body (`walk`) in function `fi` that may write through a `ref`
+## from outside the iteration. `plain` are the outside names that hold no `ref`: the loop
+## variable of a range, and the enclosing function's parameters of a plain type.
+fn cell_hit(prog ast.Program, cells CellFacts, walk CellWalk, plain List[str], fi int) CellHit?
+    for k in 0..walk.roots.len()
+        r := walk.roots[k]
+        if walk.shallow[k] and walk.own(r)
+            continue
+        if r == "" or walk.params_of([r], OUTSIDE, plain, cells.globals).len() > 0
+            outer := if r == "" then "a value" else cell_outer(walk, [r], plain, cells.globals)
+            return CellHit(
+                at: walk.root_at[k],
+                reason: "writes through a `ref` it reaches from `{outer}`, and `{outer}` comes from outside the loop",
+            )
+    for c in walk.calls
+        for g in c.targets
+            for p in cells.w[g]
+                names := cell_arg(prog, c, g, p)
+                if walk.params_of(names, OUTSIDE, plain, cells.globals).len() > 0
+                    outer := cell_outer(walk, names, plain, cells.globals)
+                    return CellHit(
+                        at: c.pos,
+                        reason: "calls `{c.name}`, which may write through a `ref` it reaches from `{outer}`, and `{outer}` comes from outside the loop",
+                    )
+            for p in cells.sw[g]
+                if cells.w[g].contains(p) or walk.cell_of(prog, c, g, p, []) == ""
+                    continue
+                names := cell_arg(prog, c, g, p)
+                if walk.params_of(names, OUTSIDE, plain, cells.globals).len() > 0
+                    outer := cell_outer(walk, names, plain, cells.globals)
+                    return CellHit(
+                        at: c.pos,
+                        reason: "calls `{c.name}`, which may write through a `ref` it reaches from `{outer}`, and `{outer}` comes from outside the loop",
+                    )
+        if cells.values_write and walk.by_value(c, cells.fnparams[fi])
+            own := cells.walks[fi]
+            calm := c.via != ""
+                and not c.in_lit
+                and cells.fnparams[fi].contains(c.via)
+                and own.steady(c.via)
+                and not cells.dirty[fi].contains(c.via)
+            if not calm and walk.params_of(
+                cell_all_args(c),
+                OUTSIDE,
+                plain,
+                cells.globals,
+            ).len() > 0
+                return CellHit(
+                    at: c.pos,
+                    reason: "calls {if c.via == "" then "a function value" else "the function value `{c.via}`"}, which comes from outside the loop and may write through a `ref`",
+                )
+    none
+
+## The first outside name among the sources of `names`, for the message.
+fn cell_outer(walk CellWalk, names List[str], plain List[str], globals Set[str]) str
+    for n in names
+        for s in walk.sources(n)
+            if not plain.contains(s) and not globals.contains(s)
+                return s
+    "a value"
+
+## The outside names of a loop in `f` that hold no `ref`.
+fn cell_plain(f ast.FnDecl, var str) List[str]
+    mut out := [p.name for p in f.params if not cell_type_holds(p.ty)]
+    if var != ""
+        out.push(var)
+    out
+
+fn cell_problem(h CellHit) Problem
+    Problem(
+        rule: "conc.par.33",
+        reason: h.reason,
+        help: "give each iteration a value of its own: keep the values in a list, take the list as a `mut` parameter, and pass `mut xs[i]` (conc.par.3); or keep the loop sequential (drop `par`)",
+        at: h.at,
+        provable: true,
+        handle: false,
+        atomic: false,
+    )
