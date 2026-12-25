@@ -7,8 +7,8 @@
 
 ## Context
 
-A wet street mirrors the sky and one picture of surroundings (ADRs 1716 and
-1718), not the lit window above the puddle or the lamp post beside it. A
+A wet street mirrors the sky and one picture of surroundings (ADRs 1719 and
+1720), not the lit window above the puddle or the lamp post beside it. A
 game asked for reflections of what is on the screen (issue 3415): the same
 on the three renderers, off by default, free for a scene without them, and
 within the frame's time on a mid-range card at 1080p.
@@ -34,7 +34,7 @@ color in place of the mirrored sky.
 - **Twelve places, four halvings.** The places lie closer together near the
   surface, where contact matters, and each pixel starts at its own offset,
   so too few places show as noise, not bands, which smoothing over frames
-  (ADR 1746) takes away.
+  (ADR 1745) takes away.
 - **A thickness**, `MirrorFrame.thick`: a line that passes well behind what
   the frame showed is taken to pass behind it, not to hit it.
 - **Fades** at the frame's edges and at the end of the reach, so that what
