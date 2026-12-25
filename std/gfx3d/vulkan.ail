@@ -327,10 +327,30 @@ struct Loaded
     starts List[int]
     ## The size of that buffer.
     bytes int
-    ## The triangles last to first, in a buffer of their own, for the colors of
-    ## cut-outs after their depth pass (`Vulkan.cut_ready`); 0 until asked for.
+    ## The triangles last to first, for the colors of cut-outs after their
+    ## depth pass (`Vulkan.cut_ready`): the buffer, which is that of
+    ## `Vulkan.backs[back_chunk]`, and where in it they start. 0 until asked for.
     back int = 0
-    back_memory int = 0
+    back_at int = 0
+    back_chunk int = -1
+
+## A buffer in the GPU's memory that holds the reversed triangle lists of many
+## meshes (`Loaded.back`), one behind the other: a buffer and an allocation for
+## each mesh took a third of a millisecond of the frame that first drew it on
+## an RTX 3070, and a device allows only some thousands of allocations. A
+## replaced mesh's bytes are given out again once every mesh of the buffer is
+## replaced.
+struct BackChunk
+    ## 0 once it is freed.
+    buffer int
+    memory int
+    bytes int
+    ## The bytes given out, and how many meshes still use theirs.
+    used int = 0
+    live int = 0
+
+## The least size of a `BackChunk`: 174,000 triangles.
+BACK_CHUNK_BYTES := 2 * 1024 * 1024
 
 ## The images of one frame size.
 struct Target
@@ -687,6 +707,11 @@ pub struct Vulkan
     ## its records written last to first (`cut_ready`).
     cut_runs List[int] = []
     cut_backs List[int] = []
+    ## The reversed triangle lists (`Loaded.back`), and a record kept for the
+    ## copy regions of the next one with how many bytes it holds.
+    backs List[BackChunk] = []
+    back_regions int = 0
+    back_regions_bytes int = 0
     cut_color int = 0
     cut_color_mask int = -1
     cut_first int = -1
@@ -2465,9 +2490,18 @@ pub fn Vulkan.replace(mut self, handle int, mesh gfx3d.Mesh) ! VulkanError
         vkDestroyBuffer(self.device, old.positions, 0)
         for memory in old.memories
             vkFreeMemory(self.device, memory, 0)
-        if old.back != 0
-            vkDestroyBuffer(self.device, old.back, 0)
-            vkFreeMemory(self.device, old.back_memory, 0)
+    if old.back_chunk >= 0
+        self.backs[old.back_chunk].live -= 1
+        if self.backs[old.back_chunk].live == 0
+            # Nothing reads it: the last one is filled again from its start,
+            # an earlier one is freed.
+            self.backs[old.back_chunk].used = 0
+            if old.back_chunk < self.backs.len() - 1
+                unsafe
+                    vkDestroyBuffer(self.device, self.backs[old.back_chunk].buffer, 0)
+                    vkFreeMemory(self.device, self.backs[old.back_chunk].memory, 0)
+                self.backs[old.back_chunk].buffer = 0
+                self.backs[old.back_chunk].bytes = 0
     form := gfx3d.mesh_shape(mesh)
     staging := self.staged(form.bytes)?
     mut made := [write_mesh(mesh, form, staging.map)]
@@ -3098,30 +3132,53 @@ fn Vulkan.cut_ready(mut self, scene gfx3d.Scene) ! VulkanError
                         size,
                     )
 
-## Puts the triangles of mesh `handle` last to first in a buffer of its own, in
-## the GPU's memory: copied there from the mesh's own buffer, one piece a
-## triangle, since the program's list of them may be let go by now
-## (std.gfx3d.75). Called while the frame's commands are recorded, before any
-## pass of it; the copy is one of those commands.
+## Puts the triangles of mesh `handle` last to first in the GPU's memory, behind
+## those of other meshes in a `BackChunk`: copied there from the mesh's own
+## buffer, one piece a triangle, since the program's list of them may be let go
+## by now (std.gfx3d.75). Called while the frame's commands are recorded, before
+## any pass of it; the copy is one of those commands.
 fn Vulkan.back_triangles(mut self, handle int) ! VulkanError
     count := self.loaded[handle].count
     triangles := count / 3
     if triangles == 0
         return
-    # TRANSFER_DST 2 with INDEX_BUFFER 0x40.
-    buffer, memory := own_block(self.device, self.physical, count * 4, 0x42)?
+    need := triangles * 12
+    mut chunk := -1
+    for k in 0..self.backs.len()
+        if self.backs[k].buffer != 0 and self.backs[k].bytes - self.backs[k].used >= need
+            chunk = k
+    if chunk < 0
+        size := need.max(BACK_CHUNK_BYTES)
+        # TRANSFER_DST 2 with INDEX_BUFFER 0x40.
+        buffer, memory := own_block(self.device, self.physical, size, 0x42)?
+        self.backs.push(BackChunk(buffer: buffer, memory: memory, bytes: size))
+        chunk = self.backs.len() - 1
+    if self.back_regions_bytes < 24 * triangles
+        if self.back_regions != 0
+            release(self.back_regions)
+        self.back_regions_bytes = 24 * triangles * 2
+        self.back_regions = rec(self.back_regions_bytes)
     # VkBufferCopy: where from, where to, how many bytes. An index is 4 bytes.
-    regions := rec(24 * triangles)
-    from := self.loaded[handle].starts[4]
+    regions := self.back_regions
+    to := self.backs[chunk].used
+    last := self.loaded[handle].starts[4] + 12 * (triangles - 1)
     for t in 0..triangles
-        i64_at(regions, 24 * t, from + 12 * (triangles - 1 - t))
-        i64_at(regions, 24 * t + 8, 12 * t)
+        i64_at(regions, 24 * t, last - 12 * t)
+        i64_at(regions, 24 * t + 8, to + 12 * t)
         i64_at(regions, 24 * t + 16, 12)
     unsafe
-        vkCmdCopyBuffer(self.command, self.loaded[handle].indices, buffer, triangles, regions)
-    release(regions)
-    self.loaded[handle].back = buffer
-    self.loaded[handle].back_memory = memory
+        vkCmdCopyBuffer(
+            self.command,
+            self.loaded[handle].indices,
+            self.backs[chunk].buffer,
+            triangles,
+            regions,
+        )
+    self.backs[chunk].used += need
+    self.backs[chunk].live += 1
+    self.loaded[handle].back = self.backs[chunk].buffer
+    self.loaded[handle].back_at = to
+    self.loaded[handle].back_chunk = chunk
 
 ## Chooses the lamps' pipelines for `scene`: those with the code of just the
 ## effects it uses once they are all made, one a frame; until then those of
@@ -3831,7 +3888,12 @@ fn Vulkan.record(
                     i64_at(picture, 0, self.textures[wanted])
                     vkCmdBindDescriptorSets(cb, 0, layout, at, 1, picture, 0, 0)
             if rear >= 0
-                vkCmdBindIndexBuffer(cb, self.loaded[item_mesh].back, 0, 1)
+                vkCmdBindIndexBuffer(
+                    cb,
+                    self.loaded[item_mesh].back,
+                    self.loaded[item_mesh].back_at,
+                    1,
+                )
                 on_mesh = -1
                 vkCmdDrawIndexed(cb, self.loaded[item_mesh].count, run.count, 0, 0, rear)
             else

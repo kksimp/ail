@@ -57,6 +57,11 @@ by default because it cost 0.35 ms of the village's 1.75 ms gain. Also left open
 bent or custom-shaded one at exactly one depth. `tools/job3d/mix.ail 1920 1080 ties` with `save` and `compare` is
 the test. Metal has no such pass yet.
 
+The colors need each cut-out mesh's triangles last to first, copied once on the GPU in the frame that first draws it.
+A buffer and an allocation for each took 0.3 to 0.8 ms of that frame on the RTX 3070 (two meshes in one frame 1.4 ms);
+the lists now lie one behind the other in buffers of 2 MB, so a new list asks the device for nothing and a world of
+many cut-out meshes stays under its limit on allocations.
+
 ## A GPU's idle clock
 
 A desktop graphics card with little to do drops to an idle clock. In the first run of this tool the RTX 3070 went
