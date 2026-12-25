@@ -205,7 +205,12 @@ nothing. *(ADR 1692)*
 
 **std.gfx3d.25** — An `Instance` with `cutoff` above 0 is a cut-out: a pixel
 whose texture alpha (std.gfx3d.18) is below `cutoff` is not drawn and casts no
-shadow, and a face seen from behind is lit with its normal reversed. Picking
+shadow, and a face seen from behind is lit with its normal reversed, or, with
+`keep_normal`, with the normal the mesh gives it, as grass and leaves with bent
+normals want; a material (std.gfx3d.81) keeps it the same way. The number an
+item gives a device for its gloss says so (`Instance.look_code`, read back by
+`look_of`): the gloss itself, 0 or more, or `-4 - gloss` with `keep_normal`,
+and for a material the two ranges of std.gfx3d.81. Picking
 still takes the whole triangle. In a texture whose pixels are not all opaque or
 all clear, each smaller copy's colors are weighed by alpha, and its alpha is
 scaled so that the share of pixels at least half opaque stays as near the
@@ -1968,6 +1973,9 @@ rain (std.gfx3d.49) a material darkens as other surfaces do and its `rough`
 falls towards `MATERIAL_WET` (0.1) where it faces up (`soaked_rough`). An
 item with neither field set is drawn as before, to the bit, and a scene
 with no material is drawn by shaders without this code (`EXTRA_MATERIAL`).
+In an item's `look_code` (std.gfx3d.25) a material is `-1 - rough`, from -2
+to -1, or with `keep_normal` `-2.5 - rough`, from -3.5 to -2.5; neither
+range meets the other or the two of an item that is no material.
 The renderers agree as closely as on other lit surfaces. *(ADR 1777)*
 
 ```ail rules=std.gfx3d.81
