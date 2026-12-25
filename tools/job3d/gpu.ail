@@ -704,6 +704,7 @@ fn veiled(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         ("water", gfx3d.Veil(deep: 0.8)),
         ("water with ripples", gfx3d.Veil(deep: 0.8, waves: 0.35, span: 2.5)),
         ("water with ripples later", gfx3d.Veil(deep: 0.8, waves: 0.35, span: 2.5, speed: 2.0)),
+        ("water with ripples and rings", gfx3d.Veil(deep: 0.8, waves: 0.35, span: 2.5)),
     ]
         mut items := solid
         for k in 0..3
@@ -736,6 +737,10 @@ fn veiled(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
             ))
             scene.light.mirror = 1.0
             scene.time = 3.7
+        if name.ends_with("rings")
+            # Rings of raindrops on the water (std.gfx3d.83).
+            scene.wetness = 1.0
+            scene.puddles = gfx3d.Puddles(amount: 0.0, rings: 0.6)
         if name.ends_with("in fog")
             scene.fog = gfx3d.Fog(color: 0x90a0b0, start: 2.0, density: 0.15)
         scene.light.points = [gfx3d.PointLight(
@@ -1360,6 +1365,23 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 wetter += 1
     print("puddles: {pooled_apart} of 65536 pixels differ from the processor's {pooled_apart < 2500}")
     print("puddles change the picture: {wetter > 500}")
+    # And rings of raindrops in them (std.gfx3d.83).
+    game.puddles = gfx3d.Puddles(amount: 0.5, size: 1.5, rings: 0.6)
+    game.time = 1.7
+    mut ringed := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        ringed = gpu.render(game, 256, 256)?
+    ringed_there := cpu.render(game, 256, 256)?
+    mut ringed_apart := 0
+    mut rippling := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(ringed.pixel(x, y), ringed_there.pixel(x, y))
+                ringed_apart += 1
+            if ringed.pixel(x, y) != pooled.pixel(x, y)
+                rippling += 1
+    print("rings: {ringed_apart} of 65536 pixels differ from the processor's {ringed_apart < 2500}")
+    print("rings change the picture: {rippling > 200}")
 
 ## A pillar, a box and a pane of glass around two lamps with halos
 ## (std.gfx3d.59), over the background, with fog and a grade, and with the

@@ -244,6 +244,26 @@ SHADERS := """
         return mix(mix(puddle_hash(ix, iz), puddle_hash(ix + 1, iz), u.x),
                    mix(puddle_hash(ix, iz + 1), puddle_hash(ix + 1, iz + 1), u.x), u.y);
     }
+    // gfx3d.ring_slope: two layers of squares, one drop at a time in each.
+    static float2 ring_slope(float2 at, float time, float per) \{
+        float2 slope = float2(0.0);
+        for (int layer = 0; layer < 2; layer++) \{
+            float2 q = at * (layer == 0 ? per : per * 0.71) + float2(3.7, 1.3) * float(layer);
+            float2 c = float2(floor(q.x), floor(q.y));
+            int ix = int(c.x) + 64 * layer;
+            int iz = int(c.y);
+            float beat = time * 1.25 + puddle_hash(ix + 37, iz + 91);
+            float cycle = floor(beat);
+            float t = beat - cycle;
+            int jx = ix + (int(cycle) & 1023) * 17;
+            float2 d = q - c - 0.3 - 0.4 * float2(puddle_hash(jx + 5, iz + 11), puddle_hash(jx + 23, iz + 47));
+            float far = length(d);
+            float off = far - t * 0.3;
+            float ring = sin(off * 3.14159265 / 0.08) * max(1.0 - abs(off) / 0.08, 0.0) * (1.0 - t);
+            slope += d * (ring / max(far, 0.0001));
+        }
+        return slope;
+    }
     /*SHADE*/
     fragment float4 mesh_f(V in [[stage_in]], bool front [[front_facing]],
                            constant Frame& f [[buffer(0)]],
@@ -364,6 +384,24 @@ SHADERS := """
             n = normalize(mix(n, float3(0.0, 1.0, 0.0), puddle));
             // With puddles, water stands only in them.
             if (f.extra.y > 0.0) pool = puddle;
+        }
+        // Rings where raindrops land (std.gfx3d.83), in puddles and on water
+        // that ripples: veils[0].w is how steep, veils[8].x 1 over the
+        // square's size, veils[0].z the time.
+        if ((fx_set & 4096) != 0 && f.veils[0].w > 0.0) \{
+            float ringed = veil > 0 ? (water.y != 0.0 ? 1.0 : 0.0) : puddle;
+            if (ringed > 0.0) \{
+                float keeps = 1.0;
+                if (f.eye.w > 0.0) \{
+                    // gfx3d.ring_fade.
+                    float3 to_eye = f.eye.xyz - in.world;
+                    float away = length(to_eye);
+                    float facing_eye = max(abs(dot(n, to_eye / away)), 0.001);
+                    keeps = 1.0 - smoothstep(0.5, 1.0, away * f.veils[8].x / (90.0 * facing_eye));
+                }
+                float2 drops = ring_slope(in.world.xz, f.veils[0].z, f.veils[8].x);
+                n = normalize(n - float3(drops.x, 0.0, drops.y) * (f.veils[0].w * ringed * keeps));
+            }
         }
         // Light on the far side comes through by the item's `through`
         // (std.gfx3d.55): mat.z from 16 up, in 255ths.
@@ -1257,8 +1295,8 @@ struct Coming
 ## draws any frame correctly, and those a set of pipelines is told apart by.
 ## Cut-outs are not among them: a solid item with no cut-off has its own
 ## pipeline already.
-FX_FULL := 4095
-FX_TOLD := 4095 - 256
+FX_FULL := 8191
+FX_TOLD := 8191 - 256
 
 ## The mesh pipelines whose shader has the code of only the effects in `mask`
 ## (`gfx3d.Scene.lit_extras`), so that a frame without an effect runs none of
@@ -1758,7 +1796,7 @@ fn pipeline(
     covered bool = false,
     whole bool = false,
     veil bool = false,
-    effects int = 4095,
+    effects int = 8191,
 ) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
     vf := msg1(library, "newFunctionWithName:", ns_string(vertex))

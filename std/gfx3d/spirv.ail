@@ -531,6 +531,10 @@ fn mesh_fragment(
         lamps.puddles = (extras & gfx3d.EXTRA_PUDDLES) != 0
             and (extras & gfx3d.EXTRA_WET) != 0
             and not veiled
+        # Rings are in puddles and on water.
+        lamps.rings = (extras & gfx3d.EXTRA_RINGS) != 0
+            and (extras & gfx3d.EXTRA_WET) != 0
+            and (veiled or lamps.puddles)
     # The sky's item is drawn by the mirror's code.
     mirrors := (extras & (gfx3d.EXTRA_WET + gfx3d.EXTRA_SKY)) != 0
     bumps := m.id()
@@ -1012,6 +1016,90 @@ fn mesh_fragment(
                 emit(mut m, 133, b.float_t, [slope_z, steep]),
             ])
             unit = emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 131, b.v3, [unit, tilt])])
+    if lit and mirrors and lamps.rings
+        # Rings where raindrops land (std.gfx3d.83, gfx3d.ring_slope and
+        # ring_fade): in puddles, and on water that ripples. OpFOrdNotEqual
+        # is 182; GLSL.std.450 Length is 66.
+        mut steep := b.zero
+        mut per := b.zero
+        mut clock := b.zero
+        mut ringed := lamps.puddle
+        if veiled
+            steep = emit(mut m, 81, b.float_t, [bend, 3])
+            clock = emit(mut m, 81, b.float_t, [bend, 2])
+            per = emit(mut m, 81, b.float_t, [
+                emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [
+                    lamps.frame,
+                    lamps.nth[9],
+                    c8,
+                ])]),
+                0,
+            ])
+            ringed = emit(mut m, 169, b.float_t, [
+                emit(mut m, 182, d.bool_t, [emit(mut m, 81, b.float_t, [water, 1]), b.zero]),
+                b.one,
+                b.zero,
+            ])
+        else
+            pools := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [
+                lamps.frame,
+                lamps.nth[9],
+            ])])
+            steep = emit(mut m, 81, b.float_t, [pools, 2])
+            per = emit(mut m, 81, b.float_t, [pools, 3])
+            clock = emit(mut m, 81, b.float_t, [
+                emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [lamps.frame, lamps.nth[5]])]),
+                0,
+            ])
+        spot := emit(mut m, 61, b.v3, [lamps.in_world])
+        slope_x, slope_z := ring_slope(
+            mut m,
+            b,
+            lamps,
+            glsl,
+            emit(mut m, 81, b.float_t, [spot, 0]),
+            emit(mut m, 81, b.float_t, [spot, 2]),
+            clock,
+            per,
+        )
+        eye := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [lamps.frame, b.c0])])
+        to_eye := emit(mut m, 131, b.v3, [emit(mut m, 79, b.v3, [eye, eye, 0, 1, 2]), spot])
+        away := emit(mut m, 12, b.float_t, [
+            glsl,
+            40,
+            emit(mut m, 12, b.float_t, [glsl, 66, to_eye]),
+            lamps.ringc[8],
+        ])
+        seen := emit(mut m, 12, b.float_t, [
+            glsl,
+            40,
+            emit(mut m, 12, b.float_t, [glsl, 4, emit(mut m, 136, b.float_t, [
+                emit(mut m, 148, b.float_t, [unit, to_eye]),
+                away,
+            ])]),
+            lamps.ringc[9],
+        ])
+        thin := emit(mut m, 12, b.float_t, [glsl, 49, lamps.half, b.one, emit(
+            mut m,
+            136,
+            b.float_t,
+            [
+                emit(mut m, 133, b.float_t, [away, per]),
+                emit(mut m, 133, b.float_t, [lamps.ringc[10], seen]),
+            ],
+        )])
+        keeps := emit(mut m, 169, b.float_t, [
+            emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [eye, 3]), b.zero]),
+            emit(mut m, 131, b.float_t, [b.one, thin]),
+            b.one,
+        ])
+        much := emit(mut m, 133, b.float_t, [emit(mut m, 133, b.float_t, [steep, ringed]), keeps])
+        turn := emit(mut m, 80, b.v3, [
+            emit(mut m, 133, b.float_t, [slope_x, much]),
+            b.zero,
+            emit(mut m, 133, b.float_t, [slope_z, much]),
+        ])
+        unit = emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 131, b.v3, [unit, turn])])
     color := emit(mut m, 61, b.v4, [in_color])
     dir := emit(mut m, 61, b.v3, [in_dir])
     along := emit(mut m, 148, b.float_t, [unit, dir])
@@ -1671,6 +1759,10 @@ struct Lamps
     puddle int = 0
     pudc List[int] = []
     pudi List[int] = []
+    ## Rings of raindrops (std.gfx3d.83) and their constants.
+    rings bool = false
+    ringc List[int] = []
+    ringi List[int] = []
     in_world int
     in_mat int
     lamp_t int
@@ -1792,6 +1884,8 @@ fn lamp_ids(mut m Module) Lamps
         matc: [m.id() for _ in 0..13],
         pudc: [m.id() for _ in 0..15],
         pudi: [m.id() for _ in 0..10],
+        ringc: [m.id() for _ in 0..11],
+        ringi: [m.id() for _ in 0..8],
     )
 
 ## The frame block: the eye, the flags (x: point lights, y: shadows) and 32
@@ -1843,8 +1937,27 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
         m.op(28, [veils, b.v4, l.eight_n])
         members.push(veils)
     if l.puddles
-        # (how much is under water, 1 over the pattern's size, 0, 0).
+        # (how much is under water, 1 over the pattern's size, how steep the
+        # rings are, 1 over their square's size).
         members.push(b.v4)
+    if l.rings
+        for k, v in [
+            3.7,
+            1.3,
+            0.71,
+            gfx3d.RING_RATE,
+            gfx3d.RING_REACH,
+            0.4,
+            3.14159265 / gfx3d.RING_WIDE,
+            1.0 / gfx3d.RING_WIDE,
+            0.0001,
+            0.001,
+            gfx3d.RING_FAR,
+        ].enumerate()
+            m.op(43, [b.float_t, l.ringc[k], float_bits32(v)])
+        for k, v in [64, 37, 91, 17, 5, 11, 23, 47].enumerate()
+            m.op(43, [b.int_t, l.ringi[k], v])
+    if l.puddles or l.rings
         for k, v in [
             0.65,
             0.35,
@@ -2265,6 +2378,87 @@ fn puddle_hash(mut m Module, b Base, l Lamps, ix int, iz int) int
     n = emit(mut m, 198, b.int_t, [n, emit(mut m, 194, b.int_t, [n, c[8]])])
     n = emit(mut m, 199, b.int_t, [emit(mut m, 132, b.int_t, [n, c[9]]), c[4]])
     emit(mut m, 133, b.float_t, [emit(mut m, 111, b.float_t, [n]), l.pudc[10]])
+
+## gfx3d.ring_slope at `(x, z)`: the slope towards x and towards z.
+## GLSL.std.450 Floor is 8, Sin 13, Sqrt 31, FAbs 4, FMax 40.
+fn ring_slope(mut m Module, b Base, l Lamps, glsl int, x int, z int, time int, per int)(int, int)
+    c := l.ringc
+    n := l.ringi
+    mut sx := b.zero
+    mut sz := b.zero
+    for layer in 0..2
+        mut scale := per
+        if layer == 1
+            scale = emit(mut m, 133, b.float_t, [per, c[2]])
+        mut qx := emit(mut m, 133, b.float_t, [x, scale])
+        mut qz := emit(mut m, 133, b.float_t, [z, scale])
+        if layer == 1
+            qx = emit(mut m, 129, b.float_t, [qx, c[0]])
+            qz = emit(mut m, 129, b.float_t, [qz, c[1]])
+        cx := emit(mut m, 12, b.float_t, [glsl, 8, qx])
+        cz := emit(mut m, 12, b.float_t, [glsl, 8, qz])
+        mut ix := emit(mut m, 110, b.int_t, [cx])
+        if layer == 1
+            ix = emit(mut m, 128, b.int_t, [ix, n[0]])
+        iz := emit(mut m, 110, b.int_t, [cz])
+        beat := emit(mut m, 129, b.float_t, [emit(mut m, 133, b.float_t, [time, c[3]]), puddle_hash(
+            mut m,
+            b,
+            l,
+            emit(mut m, 128, b.int_t, [ix, n[1]]),
+            emit(mut m, 128, b.int_t, [iz, n[2]]),
+        )])
+        cycle := emit(mut m, 12, b.float_t, [glsl, 8, beat])
+        t := emit(mut m, 131, b.float_t, [beat, cycle])
+        jx := emit(mut m, 128, b.int_t, [ix, emit(mut m, 132, b.int_t, [
+            emit(mut m, 199, b.int_t, [emit(mut m, 110, b.int_t, [cycle]), l.pudi[0]]),
+            n[3],
+        ])])
+        dx := emit(mut m, 131, b.float_t, [
+            emit(mut m, 131, b.float_t, [emit(mut m, 131, b.float_t, [qx, cx]), c[4]]),
+            emit(mut m, 133, b.float_t, [c[5], puddle_hash(
+                mut m,
+                b,
+                l,
+                emit(mut m, 128, b.int_t, [jx, n[4]]),
+                emit(mut m, 128, b.int_t, [iz, n[5]]),
+            )]),
+        ])
+        dz := emit(mut m, 131, b.float_t, [
+            emit(mut m, 131, b.float_t, [emit(mut m, 131, b.float_t, [qz, cz]), c[4]]),
+            emit(mut m, 133, b.float_t, [c[5], puddle_hash(
+                mut m,
+                b,
+                l,
+                emit(mut m, 128, b.int_t, [jx, n[6]]),
+                emit(mut m, 128, b.int_t, [iz, n[7]]),
+            )]),
+        ])
+        far := emit(mut m, 12, b.float_t, [glsl, 31, emit(mut m, 129, b.float_t, [
+            emit(mut m, 133, b.float_t, [dx, dx]),
+            emit(mut m, 133, b.float_t, [dz, dz]),
+        ])])
+        off := emit(mut m, 131, b.float_t, [far, emit(mut m, 133, b.float_t, [t, c[4]])])
+        window := emit(mut m, 12, b.float_t, [
+            glsl,
+            40,
+            emit(mut m, 131, b.float_t, [b.one, emit(mut m, 133, b.float_t, [
+                emit(mut m, 12, b.float_t, [glsl, 4, off]),
+                c[7],
+            ])]),
+            b.zero,
+        ])
+        ring := emit(mut m, 133, b.float_t, [
+            emit(mut m, 133, b.float_t, [
+                emit(mut m, 12, b.float_t, [glsl, 13, emit(mut m, 133, b.float_t, [off, c[6]])]),
+                window,
+            ]),
+            emit(mut m, 131, b.float_t, [b.one, t]),
+        ])
+        k := emit(mut m, 136, b.float_t, [ring, emit(mut m, 12, b.float_t, [glsl, 40, far, c[8]])])
+        sx = emit(mut m, 129, b.float_t, [sx, emit(mut m, 133, b.float_t, [dx, k])])
+        sz = emit(mut m, 129, b.float_t, [sz, emit(mut m, 133, b.float_t, [dz, k])])
+    (sx, sz)
 
 ## gfx3d.puddle_wave at `(x, z)`. GLSL.std.450 Floor is 8, SmoothStep 49,
 ## FMix 46; OpConvertFToS 110.

@@ -2014,6 +2014,48 @@ fn main()
     print(gfx3d.puddle_share(0.4, 0.5, 3.0, 4.0, 0.5))
 ```
 
+**std.gfx3d.83** — `Puddles.rings`, 0 by default, is how steep the rings
+are that raindrops make where they land: in puddles (std.gfx3d.82), by how
+much of one the place is, and on water whose `Veil.waves` is not 0
+(std.gfx3d.69), in full. Without `Scene.puddles`, without wetness, or with
+`rings` or `ring_size` (0.4) 0 or less there are none; an `amount` of 0
+leaves rings on water only. `ring_slope(x, z, time, 1 / ring_size)` is the
+slope they give the water, added up over two layers of squares, the first
+`ring_size` across and the second `ring_size / 0.71`, moved by (3.7, 1.3)
+squares. A square has one drop at a time. With `(ix, iz)` the square's
+whole-number place, `ix` 64 more in the second layer, `beat = time *
+RING_RATE + puddle_hash(ix + 37, iz + 91)` (`RING_RATE` 1.25 drops a
+second), `t` its part after the point and `jx = ix + 17 * (floor(beat) &
+1023)`, the drop lands at `0.3 + 0.4 * puddle_hash(jx + 5, iz + 11)` and
+`0.3 + 0.4 * puddle_hash(jx + 23, iz + 47)` of the square. At the distance
+`d` from it, in squares, and `off = d - t * RING_REACH` (0.3), the slope
+away from the drop is `sin(pi * off / RING_WIDE) * max(1 - |off| /
+RING_WIDE, 0) * (1 - t)` (`RING_WIDE` 0.08), so a ring never leaves its
+square. The normal, after the puddle has levelled it or the water's ripples
+turned it, loses the slope times `rings`, times the puddle's share, times
+`ring_fade`: with an eye (std.gfx3d.19) at the distance `dist`, seeing the
+surface at the cosine `nv`, 1 less a smooth step from 0.5 to 1 of `dist /
+(RING_FAR * ring_size * |nv|)` (`RING_FAR` 90), which fades rings where
+they would be under about two pixels wide; 1 without an eye. The rings move
+with `Scene.time` alone. A scene without rings is drawn by shaders without
+this code (`EXTRA_RINGS`), as before to the bit; the renderers agree as
+closely as on rippled water. *(ADR 1780)*
+
+```ail rules=std.gfx3d.83
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 6.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    road := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x605850)
+    mut scene := gfx3d.scene(cam, [road], 0x000000)
+    scene.wetness = 1.0
+    scene.puddles = gfx3d.Puddles(rings: 0.5)
+    scene.time = 2.0
+    print((scene.lit_extras() & gfx3d.EXTRA_RINGS) != 0)
+    print(scene.ring_block())
+    print(gfx3d.ring_fade(3.0, 0.5, 2.5))
+```
+
 **std.gfx3d.73** — `renderer.set_load_limit(ms)` sets the most milliseconds
 of a frame that go to handing new meshes to the GPU. With the limit 0, as at
 the start, a frame first hands over every mesh added since the last one. With a

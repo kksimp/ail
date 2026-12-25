@@ -777,6 +777,7 @@ fn fill_triangle(
     veil gfx3d.Veil? = none,
     curve (float, float) = (0.0, 0.0),
     pools (float, float) = (0.0, 0.0),
+    drops (float, float) = (0.0, 0.0),
 )
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
@@ -899,6 +900,26 @@ fn fill_triangle(
                         flat.y + (1.0 - flat.y) * puddle,
                         flat.z * (1.0 - puddle),
                     )
+            # Rings where raindrops land (std.gfx3d.83): in puddles, and on
+            # water that ripples.
+            if drops.0 > 0.0
+                mut ringed := puddle
+                if wet_one := veil
+                    ringed = if wet_one.waves != 0.0 then 1.0 else 0.0
+                if ringed > 0.0
+                    mut keeps := 1.0
+                    if eye := camera.eye()
+                        keeps = gfx3d.ring_fade(
+                            at_world.minus(eye).length(),
+                            normal.unit().dot(camera.towards(at_world)),
+                            drops.1,
+                        )
+                    if keeps > 0.0
+                        normal = gfx3d.rippled(
+                            normal.unit(),
+                            gfx3d.ring_slope(at_world.x, at_world.z, knobs[0], drops.1),
+                            drops.0 * ringed * keeps,
+                        )
             # What a graded frame adds in linear light; any other adds it after.
             mut given := gfx3d.v3(0.0, 0.0, 0.0)
             if grade != none
@@ -1660,6 +1681,7 @@ pub fn draw_deep(
                     veil: soft,
                     curve: curve,
                     pools: scene.puddle_block(),
+                    drops: scene.ring_block(),
                 )
     if block := creases
         occlude(mut px, depth, block, w, h)
