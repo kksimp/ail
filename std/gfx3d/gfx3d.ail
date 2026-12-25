@@ -965,6 +965,9 @@ pub struct Scene
     ## their mirrored line of sight meets it, and `reflections`,
     ## `environment` or the sky elsewhere (std.gfx3d.84).
     pub mirror_frame MirrorFrame? = none
+    ## Ground under a roof stays dry (std.gfx3d.85): what casts shadows also
+    ## keeps the rain off what is below it, within `size` around the camera.
+    pub rain_cover RainCover? = none
     ## What shaders read as `Surface.time` and `Surface.p0` to `p3`: at most
     ## four numbers (std.gfx3d.41).
     pub time float = 0.0
@@ -1254,6 +1257,8 @@ pub EXTRA_PUDDLES := 2048
 pub EXTRA_RINGS := 4096
 ## Mirroring the frame before (std.gfx3d.84).
 pub EXTRA_FRAME := 8192
+## Rain is kept off what lies under a roof (std.gfx3d.85).
+pub EXTRA_COVER := 16384
 
 ## What `Scene.item_uses` finds: some item needs the lamps' shaders, some
 ## item's texture is also in patches (std.gfx3d.66), some item is a cut-out.
@@ -1314,6 +1319,8 @@ pub fn Scene.lit_extras(self, uses int? = none) int
             out += EXTRA_PUDDLES
         if self.ring_block().0 > 0.0
             out += EXTRA_RINGS
+        if self.covered()
+            out += EXTRA_COVER
     if (found & ITEMS_CUT) != 0
         out += EXTRA_CUTOUTS
     out
@@ -3848,13 +3855,134 @@ pub struct ShadowStep
 pub fn Scene.shadow_steps(self) int
     if not self.light.shadows or self.light.shadow_reach <= 0.0 or self.camera.eye() == none
         return 1
-    most := if self.lamp_shadows() > 0 then MAX_SHADOW_STEPS - 1 else MAX_SHADOW_STEPS
+    # The lamps' squares and the rain's have the map's last quarter.
+    most := if self.lamp_shadows() > 0
+        or self.covered() then MAX_SHADOW_STEPS - 1 else MAX_SHADOW_STEPS
     self.light.shadow_steps.max(1).min(most)
 
 ## Whether the sun's squares are quarters of the shadow map: with steps, and
 ## with lamps' shadows, which have the last quarter (std.gfx3d.58).
 pub fn Scene.shadow_quarters(self) bool
-    self.shadow_steps() > 1 or self.lamp_shadows() > 0
+    self.shadow_steps() > 1 or self.lamp_shadows() > 0 or self.covered()
+
+# ---- Rain cover (std.gfx3d.85) ----
+
+## Rain is kept off what lies under something that casts shadows
+## (std.gfx3d.85): a square of the shadow map is drawn from straight above,
+## `size` of the world's units across, around the camera.
+pub struct RainCover
+    pub size float = 64.0
+
+## How far above and below the camera's eye the rain's square of the map
+## reaches, the step by which that height moves, how far under a cover a place
+## must lie to be dry, and how far inside the square's edge it is read.
+pub RAIN_ABOVE := 96.0
+pub RAIN_STEP := 8.0
+pub RAIN_BIAS := 0.2
+pub RAIN_EDGE := 6.0
+
+## Whether the scene keeps rain off what lies under a cover: with
+## `rain_cover`, wetness, shadows and a camera with an eye.
+pub fn Scene.covered(self) bool
+    how := self.rain_cover else return false
+    how.size > 0.0 and self.wetness > 0.0 and self.light.shadows and self.camera.eye() != none
+
+## The rain's square of the shadow map (std.gfx3d.85), `none` without
+## `covered`: seen from straight above, its middle at the camera's eye moved
+## to a whole texel, in the map's last quarter: all of it when no lamp casts
+## shadows, else the 256 texels in its last corner, which the lamps' squares
+## leave free.
+pub fn Scene.rain_square(self) ShadowStep?
+    if not self.covered()
+        return none
+    how := self.rain_cover else return none
+    eye := self.camera.eye() else return none
+    half := SHADOW_SIZE / 2
+    side := if self.lamp_shadows() > 0 then 256 else half
+    texel := how.size / side.to_float()
+    cx := (eye.x / texel).floor() * texel
+    cz := (eye.z / texel).floor() * texel
+    top := (eye.y / RAIN_STEP).floor() * RAIN_STEP + RAIN_ABOVE
+    span := 2.0 * RAIN_ABOVE
+    k := 2.0 / how.size
+    ShadowStep(
+        matrix: Mat4(m: [
+            k,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0 - 1.0 / span,
+            0.0,
+            0.0,
+            k,
+            0.0,
+            0.0,
+            0.0 - cx * k,
+            0.0 - cz * k,
+            top / span,
+            1.0,
+        ]),
+        x: SHADOW_SIZE - side,
+        y: SHADOW_SIZE - side,
+        side: side,
+    )
+
+## What a shader reads to find a place in the rain's square (std.gfx3d.85),
+## 12 floats: `ax, ay, bx, by`, so that the world's `x`, `z` is at texel `x *
+## ax + bx`, `z * ay + by` of the map; the first and last texel of the square
+## each way; and `az, bz, bias, 1`, so that the world's `y` is at the depth `y
+## * az + bz` and a place more than `bias` deeper than the map is under a
+## cover. All 0 without a square. With `flip` the map's first row is at y = 1,
+## as Metal has it.
+pub fn rain_slot(square ShadowStep?, flip bool = false) List[float]
+    q := square else return [0.0 for _ in 0..12]
+    m := q.matrix.m
+    half := q.side.to_float() * 0.5
+    [
+        m[0] * half,
+        if flip then 0.0 - m[9] * half else m[9] * half,
+        (m[12] + 1.0) * half + q.x.to_float(),
+        (if flip then 1.0 - m[13] else m[13] + 1.0) * half + q.y.to_float(),
+        q.x.to_float(),
+        q.y.to_float(),
+        (q.x + q.side - 1).to_float(),
+        (q.y + q.side - 1).to_float(),
+        m[6],
+        m[14],
+        RAIN_BIAS * (0.0 - m[6]),
+        1.0,
+    ]
+
+## How open to the rain the place `x`, `y`, `z` is, from 0 under a cover to 1
+## under the sky (std.gfx3d.85): the share of the 2 by 2 texels around it in
+## `map`, the shadow map, that it is not under, as shadows count theirs
+## (std.gfx3d.14); 1 outside the square, `RAIN_EDGE` texels from its edge, and
+## without a `slot` (`rain_slot`).
+pub fn rain_open(map List[float], slot List[float], x float, y float, z float) float
+    if slot.len() < 12 or slot[11] <= 0.0
+        return 1.0
+    tx := x * slot[0] + slot[2]
+    ty := z * slot[1] + slot[3]
+    if tx < slot[4] + RAIN_EDGE
+        or tx > slot[6] - RAIN_EDGE + 1.0
+        or ty < slot[5] + RAIN_EDGE
+        or ty > slot[7] - RAIN_EDGE + 1.0
+        return 1.0
+    ix := tx.floor().to_int()
+    iy := ty.floor().to_int()
+    fx := tx - ix.to_float()
+    fy := ty - iy.to_float()
+    across := [1.0 - fx, 1.0, fx]
+    down := [1.0 - fy, 1.0, fy]
+    near := (y * slot[8] + slot[9]).min(1.0) - slot[10]
+    mut seen := 0.0
+    for j in -1..2
+        for i in -1..2
+            if near <= map[(iy + j) * SHADOW_SIZE + ix + i]
+                seen += across[i + 1] * down[j + 1]
+    seen * 0.25
 
 # ---- Shadows from lamps (std.gfx3d.58) ----
 
@@ -4013,6 +4141,10 @@ pub fn map_parts(
                 lamp: slot,
                 face: face,
             ))
+    # The rain's square (std.gfx3d.85): what the sun's are drawn with, seen
+    # from above.
+    if q := scene.rain_square()
+        out.push(MapPart(matrix: q.matrix, x: q.x, y: q.y, side: q.side, inset: 4, lamp: -1))
     out
 
 ## What a renderer remembers to keep a lamp's squares of the shadow map from
@@ -4237,7 +4369,8 @@ pub fn Scene.shadow_squares(
     count := self.shadow_steps()
     eye := self.camera.eye() else v3(0.0, 0.0, 0.0)
     m := lm.m
-    if (count <= 1 and self.lamp_shadows() == 0) or (m[0] == 0.0 and m[4] == 0.0 and m[8] == 0.0)
+    if (count <= 1 and self.lamp_shadows() == 0 and not self.covered())
+        or (m[0] == 0.0 and m[4] == 0.0 and m[8] == 0.0)
         return [ShadowStep(matrix: lm, x: 0, y: 0, side: SHADOW_SIZE)]
     side := SHADOW_SIZE / 2
     if count <= 1

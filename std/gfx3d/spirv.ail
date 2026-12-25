@@ -536,6 +536,10 @@ fn mesh_fragment(
         lamps.glassy = (extras & gfx3d.EXTRA_FRAME) != 0
             and (extras & gfx3d.EXTRA_MIRROR) != 0
             and not veiled
+        # A veil is not rained on.
+        lamps.cover = (extras & gfx3d.EXTRA_COVER) != 0
+            and (extras & gfx3d.EXTRA_WET) != 0
+            and not veiled
         # Rings are in puddles and on water.
         lamps.rings = (extras & gfx3d.EXTRA_RINGS) != 0
             and (extras & gfx3d.EXTRA_WET) != 0
@@ -631,6 +635,10 @@ fn mesh_fragment(
         m.op(71, [glass, 33, 8])
         m.op(71, [lamps.glass_t, 6, 16])
         m.op(72, [lamps.frame_t, (if lamps.puddles then 10 else 9), 35, 1680])
+    if lamps.cover
+        # Three vectors of the block: `gfx3d.rain_slot`.
+        m.op(71, [lamps.cover_t, 6, 16])
+        m.op(72, [lamps.frame_t, cover_member(lamps), 35, 1776])
     if lit
         decorate_lamps(mut m, lamps)
         # The normal and roughness maps: binding 0 of sets 2 and 3.
@@ -814,6 +822,8 @@ fn mesh_fragment(
                 b.one,
             ])
         wet = b.zero
+        if lamps.cover
+            lamps.open = rain_open(mut m, b, d, lamps, glsl)
         if lamps.puddles
             # A puddle's water lies level (std.gfx3d.82, gfx3d.puddle_share),
             # by the surface's own normal. GLSL.std.450 SmoothStep is 49.
@@ -884,6 +894,9 @@ fn mesh_fragment(
                 lamps.pudc[7],
                 level,
             ])])
+            if lamps.cover
+                # No puddle where the rain does not reach (std.gfx3d.85).
+                lamps.puddle = emit(mut m, 133, b.float_t, [lamps.puddle, lamps.open])
             straight := emit(mut m, 80, b.v3, [b.zero, b.one, b.zero])
             unit = emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 12, b.v3, [
                 glsl,
@@ -895,13 +908,16 @@ fn mesh_fragment(
     if lit and mirrors
         # Rain (std.gfx3d.49, gfx3d.soaked): the block's flags.w is the wetness.
         flags := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [lamps.frame, b.c1])])
-        wetness := emit(mut m, 12, b.float_t, [
+        mut wetness := emit(mut m, 12, b.float_t, [
             glsl,
             43,
             emit(mut m, 81, b.float_t, [flags, 3]),
             b.zero,
             b.one,
         ])
+        if lamps.cover
+            # Dry where the rain does not reach (std.gfx3d.85).
+            wetness = emit(mut m, 133, b.float_t, [wetness, lamps.open])
         up := emit(mut m, 12, b.float_t, [
             glsl,
             43,
@@ -1807,6 +1823,12 @@ struct Lamps
     glass_t int = 0
     glass_n int = 0
     glassc List[int] = []
+    ## Rain cover (std.gfx3d.85): whether the shader reads it, how open to
+    ## the rain the fragment is, its type and its two constants.
+    cover bool = false
+    open int = 0
+    cover_t int = 0
+    coverc List[int] = []
     ## Rings of raindrops (std.gfx3d.83) and their constants.
     rings bool = false
     ringc List[int] = []
@@ -1938,6 +1960,8 @@ fn lamp_ids(mut m Module) Lamps
         glass_t: m.id(),
         glass_n: m.id(),
         glassc: [m.id() for _ in 0..17],
+        cover_t: m.id(),
+        coverc: [m.id() for _ in 0..2],
         ringi: [m.id() for _ in 0..8],
     )
 
@@ -2019,6 +2043,12 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
     if l.glassy
         # After the puddles' vector: at 1680.
         members.push(l.glass_t)
+    if l.cover
+        # After those: at 1776. Three vectors, and RAIN_EDGE and one less.
+        m.op(28, [l.cover_t, b.v4, l.nth[3]])
+        members.push(l.cover_t)
+        m.op(43, [b.float_t, l.coverc[0], float_bits32(gfx3d.RAIN_EDGE)])
+        m.op(43, [b.float_t, l.coverc[1], float_bits32(gfx3d.RAIN_EDGE - 1.0)])
     if l.rings
         for k, v in [
             3.7,
@@ -2540,6 +2570,74 @@ fn glass_behind(mut m Module, b Base, d Depth, l Lamps, inside int, gap int, far
         [l.glassc[3], far],
     )])
     emit(mut m, 167, d.bool_t, [inside, emit(mut m, 186, d.bool_t, [gap, least])])
+
+## Which member of the frame's block the rain's three vectors are
+## (std.gfx3d.85): after the puddles' and the mirrored frame's.
+fn cover_member(l Lamps) int
+    9 + (if l.puddles then 1 else 0) + (if l.glassy then 1 else 0)
+
+## How open to the rain the fragment is (std.gfx3d.85, gfx3d.rain_open): the
+## share of the texels around its place in the rain's square of the map that
+## it is not under, 1 outside the square.
+fn rain_open(mut m Module, b Base, d Depth, l Lamps, glsl int) int
+    at := l.nth[cover_member(l)]
+    place := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, at, l.nth[0]])])
+    ends := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, at, l.nth[1]])])
+    depth := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, at, l.nth[2]])])
+    spot := emit(mut m, 61, b.v3, [l.in_world])
+    tx := emit(mut m, 129, b.float_t, [
+        emit(mut m, 133, b.float_t, [
+            emit(mut m, 81, b.float_t, [spot, 0]),
+            emit(mut m, 81, b.float_t, [place, 0]),
+        ]),
+        emit(mut m, 81, b.float_t, [place, 2]),
+    ])
+    ty := emit(mut m, 129, b.float_t, [
+        emit(mut m, 133, b.float_t, [
+            emit(mut m, 81, b.float_t, [spot, 2]),
+            emit(mut m, 81, b.float_t, [place, 1]),
+        ]),
+        emit(mut m, 81, b.float_t, [place, 3]),
+    ])
+    e := [emit(mut m, 81, b.float_t, [ends, k]) for k in 0..4]
+    # OpFOrdGreaterThanEqual 190, OpFOrdLessThanEqual 188, OpLogicalAnd 167.
+    mut inside := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [depth, 3]), b.zero])
+    for k, v in [tx, ty].enumerate()
+        inside = emit(mut m, 167, d.bool_t, [inside, emit(mut m, 190, d.bool_t, [v, emit(
+            mut m,
+            129,
+            b.float_t,
+            [e[k], l.coverc[0]],
+        )])])
+        inside = emit(mut m, 167, d.bool_t, [inside, emit(mut m, 188, d.bool_t, [v, emit(
+            mut m,
+            131,
+            b.float_t,
+            [e[k + 2], l.coverc[1]],
+        )])])
+    deep := emit(mut m, 129, b.float_t, [
+        emit(mut m, 133, b.float_t, [
+            emit(mut m, 81, b.float_t, [spot, 1]),
+            emit(mut m, 81, b.float_t, [depth, 0]),
+        ]),
+        emit(mut m, 81, b.float_t, [depth, 1]),
+    ])
+    edge := emit(mut m, 131, b.float_t, [
+        emit(mut m, 12, b.float_t, [glsl, 37, deep, b.one]),
+        emit(mut m, 81, b.float_t, [depth, 2]),
+    ])
+    share := shadow_taps(
+        mut m,
+        b,
+        d,
+        glsl,
+        tx,
+        ty,
+        [emit(mut m, 110, b.int_t, [tx]), emit(mut m, 110, b.int_t, [ty])],
+        [emit(mut m, 110, b.int_t, [v]) for v in e],
+        edge,
+    )
+    emit(mut m, 169, b.float_t, [inside, share, b.one])
 
 ## Follows the mirrored line of sight through the frame before
 ## (std.gfx3d.84, soft.marched) and leaves what it met in `l.glass_rgb` and

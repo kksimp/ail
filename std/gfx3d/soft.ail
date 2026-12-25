@@ -905,6 +905,7 @@ fn fill_triangle(
     glass List[float] = [],
     glass_px List[u8] = [],
     glass_depth List[float] = [],
+    cover List[float] = [],
 )
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
@@ -1017,8 +1018,12 @@ fn fill_triangle(
             # normal, whatever its normal map says.
             mut puddle := 0.0
             mut pool := 1.0
+            # Under a cover the rain does not reach (std.gfx3d.85).
+            mut open := 1.0
+            if cover.len() > 0 and veil == none
+                open = gfx3d.rain_open(map, cover, at_world.x, at_world.y, at_world.z)
             if pools.0 > 0.0 and veil == none
-                puddle = gfx3d.puddle_share(pools.0, pools.1, at_world.x, at_world.z, lies)
+                puddle = gfx3d.puddle_share(pools.0, pools.1, at_world.x, at_world.z, lies) * open
                 pool = puddle
                 if puddle > 0.0
                     flat := normal.unit()
@@ -1086,7 +1091,7 @@ fn fill_triangle(
                 grade,
                 given,
                 painted,
-                wetness: wetness,
+                wetness: wetness * open,
                 around: around,
                 puddle: puddle,
                 pool: pool,
@@ -1164,6 +1169,9 @@ fn shadow_map(
             continue
         for face in 0..6
             lamp_square(mut map, meshes, scene, textures, lamp, casting, slot, face)
+    # What keeps the rain off, seen from above (std.gfx3d.85).
+    if q := scene.rain_square()
+        shadow_square(mut map, meshes, scene, q, textures)
     map
 
 ## A corner of a triangle on its way into a lamp's square: clip x, y, z and w,
@@ -1731,6 +1739,7 @@ pub fn draw_deep(
     map := if shadows then shadow_map(meshes, scene, squares, textures) else List[float]()
     knobs := scene.knobs()
     curve := scene.camera.depth_curve()
+    cover := if scene.covered() then gfx3d.rain_slot(scene.rain_square()) else List[float]()
     # What shiny surfaces mirror (std.gfx3d.50, .57), and what the sky shows.
     mut around := picture_of(textures, scene.mirrored())
     if cube := around
@@ -1819,6 +1828,7 @@ pub fn draw_deep(
                     glass: glass,
                     glass_px: glass_px,
                     glass_depth: glass_depth,
+                    cover: cover,
                 )
     if block := creases
         occlude(mut px, depth, block, w, h)

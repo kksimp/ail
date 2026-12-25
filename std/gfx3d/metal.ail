@@ -64,7 +64,7 @@ pub error struct MetalError "{self.why}"
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; };
+    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; };
     struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
     struct Skin \{ float4 joints; float4 weights; };
     struct Bent \{ float4 at; float3 n; };
@@ -456,6 +456,28 @@ SHADERS := """
         // under water, extra.z 1 over its size.
         float puddle = 0.0;
         float pool = 1.0;
+        // Under a cover the rain does not reach (std.gfx3d.85,
+        // gfx3d.rain_open): rain is gfx3d.rain_slot.
+        float open = 1.0;
+        if ((fx_set & 16896) == 16896 && veil == 0 && f.rain[2].w > 0.0) \{
+            float rx = in.world.x * f.rain[0].x + f.rain[0].z;
+            float rz = in.world.z * f.rain[0].y + f.rain[0].w;
+            if (rx >= f.rain[1].x + 6.0 && rx <= f.rain[1].z - 5.0
+                && rz >= f.rain[1].y + 6.0 && rz <= f.rain[1].w - 5.0) \{
+                int ix = int(rx);
+                int iz = int(rz);
+                float part_x = rx - float(ix);
+                float part_z = rz - float(iz);
+                float3 over = float3(1.0 - part_x, 1.0, part_x);
+                float3 along = float3(1.0 - part_z, 1.0, part_z);
+                float under = min(in.world.y * f.rain[2].x + f.rain[2].y, 1.0) - f.rain[2].z;
+                float clear = 0.0;
+                for (int j = -1; j <= 1; j++)
+                    for (int i = -1; i <= 1; i++)
+                        clear += under <= map.read(uint2(ix + i, iz + j)) ? over[i + 1] * along[j + 1] : 0.0;
+                open = clear * 0.25;
+            }
+        }
         if ((fx_set & 2560) == 2560 && veil == 0) \{
             float2 spot = in.world.xz * f.extra.z;
             float wave = 0.65 * puddle_wave(spot) + 0.35 * puddle_wave(spot * 2.03 + float2(17.3, 5.1));
@@ -463,7 +485,7 @@ SHADERS := """
             float rest = 1.0 - saturate(f.extra.y);
             float rest4 = rest * rest * rest * rest;
             float from = 0.165 + 0.52 * rest + 0.315 * rest4 * rest4 * rest4 * rest4;
-            puddle = smoothstep(from, from + 0.15, wave) * smoothstep(0.95, 0.99, lies);
+            puddle = smoothstep(from, from + 0.15, wave) * smoothstep(0.95, 0.99, lies) * open;
             n = normalize(mix(n, float3(0.0, 1.0, 0.0), puddle));
             // With puddles, water stands only in them.
             if (f.extra.y > 0.0) pool = puddle;
@@ -560,7 +582,7 @@ SHADERS := """
             gloss = 1.0 + (gloss - 1.0) * (1.0 - roughness);
         }
         // Rain (std.gfx3d.49, gfx3d.soaked): sky.y is the wetness.
-        float wet = (fx_set & 512) != 0 ? min(max(f.sky.y, 0.0), 1.0) * min(max(n.y, 0.0), 1.0) : 0.0;
+        float wet = (fx_set & 512) != 0 ? min(max(f.sky.y, 0.0), 1.0) * open * min(max(n.y, 0.0), 1.0) : 0.0;
         shine += max(0.5 - shine, 0.0) * wet;
         gloss += max(48.0 + 464.0 * wet * wet * wet * wet * pool - gloss, 0.0) * wet;
         // Standing water's shine and gloss (std.gfx3d.82).
@@ -1361,7 +1383,7 @@ SHADERS := """
     }
     """
 
-FRAME_FLOATS := 220
+FRAME_FLOATS := 232
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
@@ -1399,8 +1421,8 @@ struct Coming
 ## draws any frame correctly, and those a set of pipelines is told apart by.
 ## Cut-outs are not among them: a solid item with no cut-off has its own
 ## pipeline already.
-FX_FULL := 16383
-FX_TOLD := 16383 - 256
+FX_FULL := 32767
+FX_TOLD := 32767 - 256
 
 ## The mesh pipelines whose shader has the code of only the effects in `mask`
 ## (`gfx3d.Scene.lit_extras`), so that a frame without an effect runs none of
@@ -1905,7 +1927,7 @@ fn pipeline(
     covered bool = false,
     whole bool = false,
     veil bool = false,
-    effects int = 16383,
+    effects int = 32767,
 ) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
     vf := msg1(library, "newFunctionWithName:", ns_string(vertex))
@@ -3008,6 +3030,8 @@ fn frame_values(
         block.extend(glass)
     else
         block.extend([0.0 for _ in 0..24])
+    # Where the rain's square of the shadow map lies (std.gfx3d.85).
+    block.extend(gfx3d.rain_slot(scene.rain_square(), flip: true))
     block
 
 ## Copies the frame's instance records to a buffer the GPU reads.

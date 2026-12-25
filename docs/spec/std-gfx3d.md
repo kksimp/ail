@@ -406,7 +406,7 @@ nearly a mirror and shows the sun as a small glint and not a wide sheet, as
 `w` nears 1.
 `gfx3d.soaked(wetness, n.y, shine, gloss)` is the three. Walls and what is
 under a roof by its normal alone are not told apart: a program that wants a dry
-porch draws it in a scene of its own or keeps `wetness` low. *(ADR 1719, ADR 1756)*
+porch sets `Scene.rain_cover` (std.gfx3d.85). *(ADR 1719, ADR 1756, ADR 1782)*
 
 **std.gfx3d.50** — `renderer.add_environment(faces)` keeps six square
 pictures of one size as the surroundings of a scene and returns their handle:
@@ -2112,6 +2112,45 @@ fn main()
     print(scene.mirror_block(none, 640, 360) == none)
     print(gfx3d.mirror_sharp(false, 400.0, 0.0))
     print(gfx3d.untoned(0.5, 1.0, 0.0))
+```
+
+**std.gfx3d.85** — `Scene.rain_cover`, `none` by default, keeps rain off
+what lies under something: in a scene with wetness (std.gfx3d.49),
+`Light.shadows` and a camera with an eye, `Scene.covered()`, one more square
+of the shadow map (std.gfx3d.43) is drawn from straight above with what the
+sun's squares are drawn with, the items that cast shadows. `rain_square()`
+is that square: `RainCover.size` (64) of the world's units across, its
+middle at the eye's `x` and `z` moved to a whole texel, reaching `RAIN_ABOVE`
+(96) units above and below the eye's height moved to a whole `RAIN_STEP`
+(8). It has the map's last quarter, 1024 texels a side, or with lamps that
+cast shadows (std.gfx3d.58) the 256 texels in its last corner; the sun then
+has at most three squares, each a quarter of the map, as with lamps'
+shadows. `rain_open(map, rain_slot(square), x, y, z)` is how open to the
+rain a place is: the share of the 2 by 2 texels around it, counted as
+shadows count theirs (std.gfx3d.14), in which nothing lies more than
+`RAIN_BIAS` (0.2) above it; 1 outside the square, `RAIN_EDGE` (6) texels
+from its edge. A surface's wetness and its share of a puddle (std.gfx3d.82)
+are multiplied by it, so that covered ground is dry, has no puddle and no
+rings (std.gfx3d.83). Veils (std.gfx3d.68) are not covered. A scene without
+`rain_cover` is drawn by shaders without this code (`EXTRA_COVER`) with the
+map it had, as before to the bit; the renderers agree as closely as on
+shadows. *(ADR 1782)*
+
+```ail rules=std.gfx3d.85
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 6.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    road := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x605850)
+    mut scene := gfx3d.scene(cam, [road], 0x000000)
+    scene.light.shadows = true
+    scene.wetness = 1.0
+    scene.rain_cover = gfx3d.RainCover(size: 48.0)
+    print(scene.covered())
+    print((scene.lit_extras() & gfx3d.EXTRA_COVER) != 0)
+    square := scene.rain_square() else return
+    print(square.side)
+    print(gfx3d.rain_slot(square)[11])
 ```
 
 **std.gfx3d.73** — `renderer.set_load_limit(ms)` sets the most milliseconds
