@@ -9,7 +9,12 @@
 ## Words: `solid` gives no item a cut-off, `dry` turns the rain off, `plain`
 ## turns fog, grade, lamp and rain off, `far` lists the items far to near,
 ## `flat` stands the 175 side by side so that none hides another: what the
-## cut-outs' depth pass costs where it has nothing to gain. `save` writes the
+## cut-outs' depth pass costs where it has nothing to gain. `ties` is the hard
+## case for that pass: the items share one mesh, so that a draw holds many,
+## every fifth lies exactly where the one before it does, in red (a single
+## pass shows none of the red), and each see-through item stands 5 mm behind a cut-out's front, from
+## 16 m to 50 m away. `swap` replaces five meshes before
+## each frame, which a renderer that keeps something for a mesh must follow. `save` writes the
 ## last frame to mix-frame.png, and `compare` says how the last frame differs
 ## from that file: run once with each to compare two settings pixel by pixel.
 use std.fs
@@ -90,8 +95,8 @@ fn compare(save bool, w int, h int, px bytes) !str
 
 fn main() ! render.RenderError
     args := env.args()
-    w := if args.len() > 1 then args[0].to_int() else 1920 else 1920
-    h := if args.len() > 1 then args[1].to_int() else 1080 else 1080
+    w := if args.len() > 1 then (args[0].to_int() else 1920) else 1920
+    h := if args.len() > 1 then (args[1].to_int() else 1080) else 1080
     words := if args.len() > 2 then args.slice(2) else []
     solid := words.contains("solid")
     plain := words.contains("plain")
@@ -100,13 +105,15 @@ fn main() ! render.RenderError
     stone := r.add_texture(picture(false)?)
     # Every item has its own mesh, as a game's have: one draw each.
     shape := gfx3d.box(8.0, 6.0, 0.2)
+    ties := words.contains("ties")
+    shared := r.add_mesh(shape)
     mut items := List[gfx3d.Instance]()
     # Twenty-five rows of seven, one row behind the other.
     for k in 0..175
         row := k / 7
         col := k % 7
         mut item := gfx3d.Instance(
-            mesh: r.add_mesh(shape),
+            mesh: if ties then shared else r.add_mesh(shape),
             at: gfx3d.v3(
                 (col - 3).to_float() * 7.0 + (row % 3).to_float(),
                 2.0,
@@ -132,15 +139,33 @@ fn main() ! render.RenderError
                 0.8 + (k / 25).to_float() * 1.3,
                 0.0 - k.to_float() * 0.001,
             )
+        if ties
+            # Side by side and a fifth the size, each column 1.4 m farther: 16 m to 50 m away.
+            item.scale = gfx3d.v3(0.2, 0.2, 1.0)
+            item.at = gfx3d.v3(
+                (k % 25 - 12).to_float() * 1.75,
+                0.8 + (k / 25).to_float() * 1.3,
+                0.0 - (k % 25).to_float() * 1.4,
+            )
+        if ties and k % 5 == 4
+            # Exactly where the one before is, in red: every pixel of the two is at one depth.
+            item.at = items[k - 1].at
+            item.color = 0xff2020
         items.push(item)
     for k in 0..35
-        items.push(gfx3d.Instance(
+        mut glass := gfx3d.Instance(
             mesh: r.add_mesh(shape),
             at: gfx3d.v3((k % 7 - 3).to_float() * 7.0, 2.0, 3.0 + (k / 7).to_float()),
             scale: gfx3d.v3(0.5, 0.5, 1.0),
             color: 0x80a0c0 + k,
             alpha: 0.4,
-        ))
+        )
+        if ties
+            # A pane 1 cm thick whose front is 5 mm behind the front of item 5k + 1, a cut-out or a solid.
+            under := items[k * 5 + 1].at
+            glass.at = gfx3d.v3(under.x + 0.2, under.y - 0.2, under.z + 0.09)
+            glass.scale = gfx3d.v3(0.1, 0.1, 0.05)
+        items.push(glass)
     if words.contains("far")
         items.reverse()
     cam := gfx3d.camera(
@@ -169,6 +194,10 @@ fn main() ! render.RenderError
         # The frame goes into the program's memory, as to a window's.
         dst := mem.alloc(w * h * 4, 0.to_u8())
         for f in 0..60
+            if words.contains("swap")
+                # Five meshes are replaced before each frame, by the same shape.
+                for j in 0..5
+                    r.update_mesh(scene.items[(f * 5 + j) % 175].mesh, shape)?
             t := time.mono_ns()
             r.render_to(scene, w, h, dst)?
             if f < 2

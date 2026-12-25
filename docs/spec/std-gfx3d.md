@@ -212,6 +212,16 @@ scaled so that the share of pixels at least half opaque stays as near the
 picture's as it can. `model.glb` gives a part of a `MASK` material its
 `alphaCutoff`, 0.5 when the file names none, in `Part.cutoff`. *(ADR 1692)*
 
+A device may draw the depth of a frame's cut-outs before their colors, so that
+a cut-out hidden by another is not shaded (Vulkan does from 16 cut-outs with
+lamps on; `AIL_3D_CUT_DEPTH=0` never, `1` always). The picture is the one
+without it, with two things left open. The depth it leaves for a cut-out is
+one step of the depth buffer farther, so a see-through item at exactly a
+cut-out's depth may show over it; and of a plain cut-out and one that is bent
+or has a shader, patches or layers, at exactly one depth, either may show
+(std.gfx3d.11). `AIL_3D_CUT_EXACT=1` draws the exact depth once more after the
+colors, which closes the first.
+
 **std.gfx3d.26** — A `Mesh` with four `joints` (0 to 65535) and four `weights`
 for every vertex bends. `Instance.pose` holds a matrix per joint: each vertex
 and its normal go where the sum of its joints' matrices, each times its weight,

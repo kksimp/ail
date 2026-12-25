@@ -32,6 +32,8 @@ pub struct Renderer
     gpu metal.Metal?
     vk vulkan.Vulkan?
     last gfx3d.Timings?
+    ## What `present` spent on its own copy of the scene, for `AIL_3D_SLOW_MS`.
+    live_ns int = 0
     ## For each mesh handle, what stands in for it from which distance on.
     details List[List[gfx3d.Detail]] = []
     ## The mesh the sky is drawn on, taken with the first surroundings
@@ -770,8 +772,12 @@ pub fn Renderer.render_to(mut self, scene gfx3d.Scene, w int, h int, dst *u8) ! 
     # Not a `requires`: the native backend can't report one on a function taking a pointer.
     if w <= 0 or h <= 0
         return RenderError(why: "a picture needs a positive size")
+    self.live_ns = 0
     if self.changes(scene)
-        return self.draw_to(self.live(scene), w, h, dst)?
+        from := time.mono_ns()
+        shown := self.live(scene)
+        self.live_ns = time.mono_ns() - from
+        return self.draw_to(shown, w, h, dst)?
     self.draw_to(scene, w, h, dst)?
 
 ## Draws `scene_shown`, which is `Renderer.live` of the scene asked for.
@@ -792,6 +798,7 @@ fn Renderer.draw_to(mut self, scene_shown gfx3d.Scene, w int, h int, dst *u8) ! 
         drawn = true
     if found := self.vk
         mut other := found
+        other.slow_live = self.live_ns
         other.draw(self.meshes, self.textures, scene_shown, w, h, dst) else err
             failed = true
             why = err.why
@@ -864,6 +871,7 @@ fn Renderer.show(mut self, scene_shown gfx3d.Scene) ! RenderError
     mut failed := false
     if found := self.vk
         mut other := found
+        other.slow_live = self.live_ns
         other.present(self.meshes, self.textures, scene_shown) else err
             failed = true
             why = err.why
@@ -877,8 +885,12 @@ fn Renderer.show(mut self, scene_shown gfx3d.Scene) ! RenderError
 pub fn Renderer.present(mut self, scene gfx3d.Scene) ! RenderError
     if self.vk == none
         return RenderError(why: "std.gfx3d.9: there is no GPU")
+    self.live_ns = 0
     if self.changes(scene)
-        return self.show(self.live(scene))?
+        from := time.mono_ns()
+        shown := self.live(scene)
+        self.live_ns = time.mono_ns() - from
+        return self.show(shown)?
     self.show(scene)?
 
 ## Whether `render_shared` can draw a scene smaller than its target and
