@@ -1570,6 +1570,29 @@ fn haloed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         # far from both, and through the glass.
         for x, y in [(140, 60), (250, 5), (40, 110)]
             print("  at {x},{y}: gpu {a.pixel(x, y).to_hex()} cpu {b.pixel(x, y).to_hex()} {near(a.pixel(x, y), b.pixel(x, y))}")
+    # Fog lit by lamps (std.gfx3d.88): the halos of lamps that cast shadows
+    # stop at the boxes, and a cone's halo is a cone.
+    plain := gpu.render(scene, 256, 256)?
+    for what in ["lamps' shadows", "and a cone"]
+        if what == "lamps' shadows"
+            scene.light.lamp_shadows = 2
+        else
+            scene.light.points[1].towards = gfx3d.v3(0.4, -1.0, 0.3)
+            scene.light.points[1].outer = 45.0
+        mut a := gpu.render(scene, 256, 256)?
+        for _ in 0..4
+            a = gpu.render(scene, 256, 256)?
+        b := cpu.render(scene, 256, 256)?
+        mut off := 0
+        mut changed := 0
+        for y in 0..256
+            for x in 0..256
+                if not near(a.pixel(x, y), b.pixel(x, y))
+                    off += 1
+                if a.pixel(x, y) != plain.pixel(x, y)
+                    changed += 1
+        print("fog lit by lamps ({what}): marched {scene.halo_marches()}, {off} of 65536 pixels differ {off < 1500}")
+        print("fog lit by lamps ({what}) changes the picture: {changed > 1000}")
 
 ## Shafts of light (std.gfx3d.62): posts between the eye and a low sun, over a
 ## floor and the bare background, a pane of glass before them, with one shadow

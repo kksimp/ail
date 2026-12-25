@@ -1060,26 +1060,147 @@ pub fn halo_share(eye Vec3, towards Vec3, far float, at Vec3, reach float, sprea
 ## unit vector `towards` as far as `far` (std.gfx3d.59): for each of the first
 ## `MAX_POINT_LIGHTS` lamps with a `halo`, its color and strength times `halo`
 ## times `halo_share`.
-pub fn Light.halo_light(self, eye Vec3, towards Vec3, far float, spread float = 0.0) Vec3
+##
+## The halo of a lamp that is a cone, or that casts shadows into `map` (the
+## shadow map, with `points` in the renderer's order and `casting` of them
+## casting), is `halo_march` from `start` (std.gfx3d.88).
+pub fn Light.halo_light(
+    self,
+    eye Vec3,
+    towards Vec3,
+    far float,
+    spread float = 0.0,
+    map List[float] = [],
+    casting int = 0,
+    start float = 0.5,
+) Vec3
     mut out := v3(0.0, 0.0, 0.0)
     for i in 0..self.points.len().min(MAX_POINT_LIGHTS)
         lamp := self.points[i]
         if lamp.haloed() <= 0.0
             continue
-        k := lamp.strength * lamp.halo * halo_share(
-            eye,
-            towards,
-            far,
-            lamp.at,
-            lamp.reach,
-            spread: spread,
-        )
+        mut share := 0.0
+        if lamp.halo_marched(i, if map.len() > 0 then casting else 0)
+            share = halo_march(
+                eye,
+                towards,
+                far,
+                lamp,
+                spread: spread,
+                start: start,
+                map: map,
+                casting: casting,
+                slot: i,
+            )
+        else
+            share = halo_share(eye, towards, far, lamp.at, lamp.reach, spread: spread)
+        k := lamp.strength * lamp.halo * share
         out = out.plus(v3(
             (lamp.color / 65536 % 256).to_float() / 255.0 * k,
             (lamp.color / 256 % 256).to_float() / 255.0 * k,
             (lamp.color % 256).to_float() / 255.0 * k,
         ))
     out
+
+# ---- Fog lit by lamps (std.gfx3d.88) ----
+
+## How many places along a sight line a marched halo asks at.
+pub HALO_STEPS := 8
+
+## Whether the halo of the lamp, number `i` of the renderer's order with
+## `casting` lamps casting shadows, is marched (std.gfx3d.88): it casts
+## shadows or is a cone.
+pub fn PointLight.halo_marched(self, i int, casting int) bool
+    if i < casting and self.reach > LAMP_NEAR
+        return true
+    cone := self.cone()
+    cone[0] != 0.0 or cone[1] != 0.0 or cone[2] != 0.0
+
+## Whether the scene has a halo that is marched (std.gfx3d.88).
+pub fn Scene.halo_marches(self) bool
+    if not self.halos()
+        return false
+    casting := self.lamp_shadows()
+    if casting == 0 and not self.coned()
+        return false
+    lamps := self.lamps_in_order()
+    for i in 0..lamps.len().min(MAX_POINT_LIGHTS)
+        if lamps[i].haloed() > 0.0 and lamps[i].reach > 0.0 and lamps[i].halo_marched(i, casting)
+            return true
+    false
+
+## Whether the lamp's light reaches `p` (std.gfx3d.88), 1 or 0: one texel of
+## the lamp's square of `map` that faces `p`, where `lamp_seen` in the
+## renderers counts nine, with `lamp_bias` for a surface that faces the lamp.
+pub fn lamp_open(map List[float], casting int, slot int, lamp PointLight, p Vec3) float
+    d := p.minus(lamp.at)
+    far := d.x.abs().max(d.y.abs()).max(d.z.abs())
+    if far <= LAMP_NEAR or lamp.reach <= LAMP_NEAR
+        return 1.0
+    face, s, t := cube_side(d)
+    side := lamp_face_side(casting)
+    left, top := lamp_face_at(casting, slot, face)
+    x := (s * side.to_float()).to_int().max(0).min(side - 1)
+    y := (t * side.to_float()).to_int().max(0).min(side - 1)
+    near := lamp_depth(far - lamp_bias(far, 1.0, side), lamp.reach)
+    if near <= map[(top + y) * SHADOW_SIZE + left + x] then 1.0 else 0.0
+
+## `halo_share` for a lamp whose light walls stop or that is a cone
+## (std.gfx3d.88). The part of the sight line within the lamp's reach is cut
+## into `HALO_STEPS` pieces that each turn the same angle around the lamp, so
+## that they lie close where the air is bright. A piece gives what
+## `halo_share` gives for it, times `lamp_open` and the cone's share
+## (`cone_share`) at one place in it, `start` of the way through its angle.
+## With nothing in the way and no cone the sum is `halo_share`. `slot` is the
+## lamp's number in the renderer's order; it casts shadows when that is
+## under `casting` and `map` is not empty.
+pub fn halo_march(
+    eye Vec3,
+    towards Vec3,
+    far float,
+    lamp PointLight,
+    spread float = 0.0,
+    start float = 0.5,
+    map List[float] = [],
+    casting int = 0,
+    slot int = 0,
+) float
+    reach := lamp.reach
+    if reach <= 0.0
+        return 0.0
+    q := lamp.at.minus(eye)
+    m := q.dot(towards)
+    h2 := (q.dot(q) - m * m).max(0.0)
+    r2 := reach * reach
+    core := HALO_CORE * reach
+    w := (r2 - h2).max(0.0).sqrt()
+    a := (0.0 - m).max(0.0 - w)
+    b := (far - m).min(w)
+    if b <= a
+        return 0.0
+    wide := core.max(spread * q.length())
+    hh := (h2 + wide * wide).sqrt()
+    cone := lamp.cone()
+    coned := cone[0] != 0.0 or cone[1] != 0.0 or cone[2] != 0.0
+    shadowed := slot < casting and map.len() > 0
+    from := (a / hh).atan()
+    turn := ((b / hh).atan() - from) / HALO_STEPS.to_float()
+    mut sum := 0.0
+    mut t0 := a
+    for k in 0..HALO_STEPS
+        t1 := hh * (from + (k + 1).to_float() * turn).tan()
+        mut part := turn / hh - (t1 - t0) / (r2 + wide * wide)
+        p := eye.plus(towards.times(m + hh * (from + (k.to_float() + start) * turn).tan()))
+        if shadowed
+            part = part * lamp_open(map, casting, slot, lamp, p)
+        if coned
+            l := lamp.at.minus(p)
+            long := l.length()
+            if long > 0.0
+                part = part * cone_share(cone, l.x / long, l.y / long, l.z / long)
+        sum += part
+        t0 = t1
+    sum.max(0.0) * core / 3.14159265
 
 ## Whether any lamp of the scene has a halo the camera can show: one that sees
 ## along parallel lines shows none.

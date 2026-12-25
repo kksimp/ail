@@ -1796,7 +1796,7 @@ pub fn draw_deep(
                 shine_air(mut px, depth, block, scene, map, slots, lm, w, h)
                 beams = none
             if block := hazes
-                glow_air(mut px, depth, block, scene, w, h)
+                glow_air(mut px, depth, block, scene, w, h, light, map)
                 hazes = none
         unposed, far := boxes[item.mesh]
         low, high := item.reach(meshes[item.mesh].skinned(), unposed, far, wind: scene.wind)
@@ -1868,7 +1868,7 @@ pub fn draw_deep(
     if block := beams
         shine_air(mut px, depth, block, scene, map, slots, lm, w, h)
     if block := hazes
-        glow_air(mut px, depth, block, scene, w, h)
+        glow_air(mut px, depth, block, scene, w, h, light, map)
     sparkle(mut px, depth, scene, textures, w, h, seen)
     if block := scene.bloom_block(w, h)
         glow(mut px, block, w, h)
@@ -2303,7 +2303,19 @@ fn shine_air(
 ## one pixel in each 4 by 4, as far as what it shows, kept with that distance
 ## in a small picture; then each pixel takes the four texels around it, each by
 ## how near it lies times `gfx3d.shaft_fit` of the two distances.
-fn glow_air(mut px List[u8], depth List[float], block List[float], scene gfx3d.Scene, w int, h int)
+##
+## `light` is the scene's with the lamps in the renderer's order and `map`
+## the shadow map, for the halos that are marched (std.gfx3d.88).
+fn glow_air(
+    mut px List[u8],
+    depth List[float],
+    block List[float],
+    scene gfx3d.Scene,
+    w int,
+    h int,
+    light gfx3d.Light,
+    map List[float],
+)
     eye := scene.camera.eye() else return
     shrink := gfx3d.SHAFT_SHRINK
     qw := (w + shrink - 1) / shrink
@@ -2319,11 +2331,14 @@ fn glow_air(mut px List[u8], depth List[float], block List[float], scene gfx3d.S
             far := way.length()
             fars[j * qw + i] = far
             if far > 0.0
-                lit[j * qw + i] = scene.light.halo_light(
+                lit[j * qw + i] = light.halo_light(
                     eye,
                     way.times(1.0 / far),
                     far,
                     spread: block[29],
+                    map: map,
+                    casting: light.casting(),
+                    start: gfx3d.shaft_start(i, j),
                 )
     for y in 0..h
         v := (y.to_float() + 0.5) / shrink.to_float() - 0.5

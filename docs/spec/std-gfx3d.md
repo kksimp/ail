@@ -2165,9 +2165,9 @@ so that the share is `(b - l.dot(a))` kept from 0 to 1, squared: `a` is the
 unit vector of `towards` times `1 / (cos(inner) - cos(outer))` and `b` is
 `-cos(outer)` times the same; a lamp without `towards`, or with one of no
 length, has `(0, 0, 0, 1)`. The share counts for the lamp's diffuse light,
-its highlight and its mirrored part (std.gfx3d.81) alike. The lamp's shadows
-(std.gfx3d.58), its halo (std.gfx3d.59) and the fog it lights are as for a
-lamp that shines all round. A scene whose lamps have no `towards`,
+its highlight and its mirrored part (std.gfx3d.81) alike, and for its halo
+(std.gfx3d.88). The lamp's shadows (std.gfx3d.58) are as for a lamp that
+shines all round. A scene whose lamps have no `towards`,
 `Scene.coned()` false, is drawn by shaders without this code
 (`EXTRA_CONES`), as before to the bit; the renderers agree on a cone as
 closely as on lamps. *(ADR 1783)*
@@ -2227,6 +2227,40 @@ fn main()
     print(scene.lamp_limit())
     scene.light.many_lamps = true
     print(scene.lamp_limit())
+```
+
+**std.gfx3d.88** — The halo (std.gfx3d.59) of a lamp that casts shadows
+(std.gfx3d.58) or is a cone (std.gfx3d.86), `lamp.halo_marched(i, casting)`
+for lamp `i` of the renderer's order, is marched: `halo_march` in place of
+`halo_share`. The part of the sight line within the lamp's reach is cut
+into `HALO_STEPS` (8) pieces that each turn the same angle around the lamp,
+`atan(t / hh)` with `t` along the line from where it is nearest the lamp
+and `hh` as `halo_share` has it. A piece gives what `halo_share` gives for
+it, times `lamp_open` and the cone's share (`cone_share`) at one place in
+it, the share `shaft_start` of the small picture's texel (std.gfx3d.62)
+through its angle. `lamp_open(map, casting, slot, lamp, p)` is 1 or 0: one
+texel of the lamp's square of the shadow map that faces `p`, looked up as a
+surface that faces the lamp is (`lamp_bias` with 1). So the air behind a
+wall is dark, a cone lamp glows as a cone, and with nothing in the way and
+no cone the sum is `halo_share`. The halos of all other lamps are worked
+out as before; a scene with no marched halo, `Scene.halo_marches()` false,
+is drawn by the shaders it had, as before to the bit. The renderers agree
+as closely as on halos. *(ADR 1786)*
+
+```ail rules=std.gfx3d.88
+use std.gfx3d
+
+fn main()
+    lamp := gfx3d.PointLight(at: gfx3d.v3(0.0, 2.0, 0.0), reach: 8.0, halo: 0.5)
+    eye := gfx3d.v3(0.3, 1.5, 9.0)
+    way := gfx3d.v3(0.0, 0.0, -1.0)
+    exact := gfx3d.halo_share(eye, way, 30.0, lamp.at, lamp.reach)
+    print((gfx3d.halo_march(eye, way, 30.0, lamp) - exact).abs() < 0.000000001)
+    print(lamp.halo_marched(0, 0))
+    print(lamp.halo_marched(0, 1))
+    mut down := lamp
+    down.towards = gfx3d.v3(0.0, -1.0, 0.0)
+    print(gfx3d.halo_march(gfx3d.v3(4.0, 2.0, 9.0), way, 30.0, down))
 ```
 
 **std.gfx3d.73** — `renderer.set_load_limit(ms)` sets the most milliseconds

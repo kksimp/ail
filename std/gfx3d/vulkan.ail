@@ -439,6 +439,9 @@ struct Beams
     add int
     pipeline int
     add_pipeline int
+    ## The halos' pipeline for a scene with a halo that is marched
+    ## (std.gfx3d.88), 0 before the first.
+    march int = 0
     ## For one frame size: the small picture's image, memory and view, the
     ## framebuffers of `small` and `add`, and the pool of the sets of which
     ## the first reads the picture.
@@ -4534,7 +4537,15 @@ fn Vulkan.record_creases(
     if lit := hazes
         if values := scene.halo_pass(lit.w, lit.h)
             if shaded := shade
-                self.record_beams(lit, made, values, shaded, viewport, scissor)
+                self.record_beams(
+                    lit,
+                    made,
+                    values,
+                    shaded,
+                    viewport,
+                    scissor,
+                    march: scene.halo_marches(),
+                )
     unsafe
         i64_at(pass_info, 16, next)
         vkCmdBeginRenderPass(cb, pass_info, 0)
@@ -4552,6 +4563,7 @@ fn Vulkan.record_beams(
     shade Shade,
     viewport int,
     scissor int,
+    march bool = false,
 )
     cb := self.command
     push := rec(128)
@@ -4577,7 +4589,7 @@ fn Vulkan.record_beams(
         u32_at(flat, 40, qw)
         u32_at(flat, 44, qh)
         vkCmdBeginRenderPass(cb, flat, 0)
-        vkCmdBindPipeline(cb, 0, lit.pipeline)
+        vkCmdBindPipeline(cb, 0, if march and lit.march != 0 then lit.march else lit.pipeline)
         i64_at(sets, 0, made.sets[1])
         vkCmdBindDescriptorSets(cb, 0, shade.layout, 0, 1, sets, 0, 0)
         i64_at(sets, 0, shade.set)
@@ -4626,7 +4638,23 @@ fn Vulkan.drop_beams(mut self, halos bool)
 
 ## What the shafts of light need for `target`, made anew when its size
 ## changes.
-fn Vulkan.beaming(mut self, target Target, halos bool) Beams ! VulkanError
+##
+## With `marched`, the halos' pipeline that marches them too (std.gfx3d.88).
+fn Vulkan.beaming(mut self, target Target, halos bool, marched bool = false) Beams ! VulkanError
+    if marched
+        if held := self.hazes
+            if held.march == 0
+                shade := self.shading()?
+                mut fuller := held
+                fuller.march = make_flat_pipeline(
+                    self.device,
+                    shade.layout,
+                    held.small,
+                    spirv.halo_march_fragment_words(),
+                    1,
+                    0,
+                )?
+                self.hazes = fuller
     mut made := Beams(
         small: 0,
         add: 0,
@@ -5653,7 +5681,10 @@ fn Vulkan.post(mut self, scene gfx3d.Scene, target Target) Post? ! VulkanError
     creases := if shaded then self.creased(target, scene.occlusion_half())? else none
     glow := if lit then self.glowing(target)? else none
     beams := if aired then self.beaming(target, false)? else none
-    hazes := if hazy then self.beaming(target, true)? else none
+    mut hazes := if hazy then self.beaming(target, true)? else none
+    if hazy and scene.halo_marches()
+        # Made once the halos' own pass is: the first frame that asks.
+        hazes = self.beaming(target, true, marched: true)?
     Post(
         creases: creases,
         beams: beams,

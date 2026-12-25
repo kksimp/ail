@@ -1380,6 +1380,109 @@ SHADERS := """
         }
         return float4(air, reached);
     }
+    // Whether a lamp's light reaches p (std.gfx3d.88, gfx3d.lamp_open): one
+    // texel of the square of lamp k that faces p.
+    static float lamp_open(depth2d<float> map, int casting, int k, float3 lamp, float reach, float3 p) \{
+        float3 d = p - lamp;
+        float3 a = float3(abs(d.x), abs(d.y), abs(d.z));
+        float deep = max(a.x, max(a.y, a.z));
+        if (deep <= 0.05 || reach <= 0.05) return 1.0;
+        int face;
+        float2 st;
+        if (a.x >= a.y && a.x >= a.z) \{
+            face = d.x > 0.0 ? 0 : 1;
+            st = float2(d.x > 0.0 ? -d.z : d.z, -d.y);
+        } else if (a.y >= a.z) \{
+            face = d.y > 0.0 ? 2 : 3;
+            st = float2(d.x, d.y > 0.0 ? d.z : -d.z);
+        } else \{
+            face = d.z > 0.0 ? 4 : 5;
+            st = float2(d.z > 0.0 ? d.x : -d.x, -d.y);
+        }
+        st = 0.5 + 0.5 * st / deep;
+        int side = casting <= 2 ? 256 : 170;
+        int across = 1024 / side;
+        int square = k * 6 + face;
+        int left = 1024 + (square % across) * side;
+        int top = 1024 + (square / across) * side;
+        int x = clamp(int(st.x * float(side)), 0, side - 1);
+        int y = clamp(int(st.y * float(side)), 0, side - 1);
+        float bias = 2.0 * deep / float(side) + 0.01;
+        float near = reach / (reach - 0.05) * (1.0 - 0.05 / max(deep - bias, 0.05));
+        return near <= map.read(uint2(left + x, top + y)) ? 1.0 : 0.0;
+    }
+    // halo_f for a scene with a lamp whose halo is marched (std.gfx3d.88,
+    // gfx3d.halo_march): one that casts shadows or is a cone. The line within
+    // the lamp's reach is cut into 8 pieces of the same angle around the
+    // lamp; each gives its part of halo_f's sum, times whether the lamp's
+    // light reaches a place in it and the cone's share there.
+    fragment float4 halo_march_f(float4 pos [[position]], constant Air& a [[buffer(0)]],
+                                 constant Frame& f [[buffer(1)]],
+                                 constant Lamp* lamps [[buffer(2)]],
+                                 texture2d<float> deep [[texture(0)]],
+                                 depth2d<float> map [[texture(1)]]) \{
+        int i = int(pos.x);
+        int j = int(pos.y);
+        int x = min(i * 4 + 2, int(a.how.z) - 1);
+        int y = min(j * 4 + 2, int(a.how.w) - 1);
+        float3 p = air_place(a, float2(float(x), float(y)), deep.read(uint2(x, y)).x);
+        float3 way = p - f.eye.xyz;
+        float reached = length(way);
+        float far = max(reached, 1.0e-20);
+        float3 line = way / far;
+        // Where the texel asks first: gfx3d.shaft_start.
+        int m = i ^ j;
+        int order = ((m & 1) << 3) | ((j & 1) << 2) | (m & 2) | ((j & 2) >> 1);
+        float start = (float(order) + 0.5) / 16.0;
+        float3 air = float3(0.0);
+        int count = int(f.flags.z);
+        int casting = int(f.sky.w);
+        for (int k = 0; k < count; k++) \{
+            float halo = lamps[k].color.w;
+            float reach = max(lamps[k].at.w, 1.0e-20);
+            float3 q = lamps[k].at.xyz - f.eye.xyz;
+            float nearest = dot(q, line);
+            float h2 = max(dot(q, q) - nearest * nearest, 0.0);
+            float r2 = reach * reach;
+            if (halo <= 0.0 || h2 >= r2) continue;
+            float core = 0.05 * reach;
+            float w = sqrt(r2 - h2);
+            float from = max(-nearest, -w);
+            float to = min(far - nearest, w);
+            if (to <= from) continue;
+            float wide = max(core, a.last.y * length(q));
+            float hh = sqrt(h2 + wide * wide);
+            float3 cone = lamps[k].cone.xyz;
+            bool coned = dot(cone, cone) > 0.0;
+            bool shadowed = k < casting && reach > 0.05;
+            float sum = 0.0;
+            if (coned || shadowed) \{
+                float first = atan(from / hh);
+                float turn = (atan(to / hh) - first) / 8.0;
+                float t0 = from;
+                for (int s = 0; s < 8; s++) \{
+                    float t1 = hh * tan(first + float(s + 1) * turn);
+                    float part = turn / hh - (t1 - t0) / (r2 + wide * wide);
+                    float3 at = f.eye.xyz + line * (nearest + hh * tan(first + (float(s) + start) * turn));
+                    if (shadowed) part *= lamp_open(map, casting, k, lamps[k].at.xyz, reach, at);
+                    if (coned) \{
+                        float3 l = lamps[k].at.xyz - at;
+                        float len = length(l);
+                        if (len > 0.0) \{
+                            float within = saturate(lamps[k].cone.w - dot(l / len, cone));
+                            part *= within * within;
+                        }
+                    }
+                    sum += part;
+                    t0 = t1;
+                }
+            } else \{
+                sum = (atan(to / hh) - atan(from / hh)) / hh - (to - from) / (r2 + wide * wide);
+            }
+            air += lamps[k].color.rgb * (halo * max(sum, 0.0) * core * 0.31830988);
+        }
+        return float4(air, reached);
+    }
     // Each pixel takes the four texels of the small picture around it, each
     // by how near it lies and how well its distance fits the pixel's own
     // (gfx3d.shaft_fit); blending adds the light to the frame. a.last.x says
@@ -3569,12 +3672,16 @@ fn Metal.hold_air(mut self) ! MetalError
             return MetalError(why: "std.gfx3d.8: cannot make a {self.w}x{self.h} frame")
 
 ## Makes what the halos need and the frame does not have yet.
-fn Metal.hold_haze(mut self) ! MetalError
+## With `marched`, also the pipeline for halos that are marched
+## (std.gfx3d.88).
+fn Metal.hold_haze(mut self, marched bool = false) ! MetalError
     if self.haze_psos.len() == 0
         self.haze_psos = [
             flat_pipeline(self.device, self.library, "halo_f", 115, 1, 0)?,
             flat_pipeline(self.device, self.library, "halo_add_f", PIXEL_FORMAT, 4, 2, main: true)?,
         ]
+    if marched and self.haze_psos.len() == 2
+        self.haze_psos.push(flat_pipeline(self.device, self.library, "halo_march_f", 115, 1, 0)?)
     if self.haze == 0
         qw := (self.w + gfx3d.SHAFT_SHRINK - 1) / gfx3d.SHAFT_SHRINK
         qh := (self.h + gfx3d.SHAFT_SHRINK - 1) / gfx3d.SHAFT_SHRINK
@@ -3829,7 +3936,13 @@ fn Metal.encode_haze(self, command int, block List[float], frame int, swap bool,
         msg1(first, "setLoadAction:", 0)
         msg1(first, "setStoreAction:", 1)
         enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
-        msg1(enc, "setRenderPipelineState:", self.haze_psos[0])
+        # Halos of lamps that cast shadows or are cones are marched, through
+        # the shadow map (std.gfx3d.88).
+        if self.haze_psos.len() > 2 and scene.halo_marches()
+            msg1(enc, "setRenderPipelineState:", self.haze_psos[2])
+            msg2(enc, "setFragmentTexture:atIndex:", self.map, 1)
+        else
+            msg1(enc, "setRenderPipelineState:", self.haze_psos[0])
         msg2(enc, "setFragmentTexture:atIndex:", self.deep, 0)
         msg3(enc, "setFragmentBytes:length:atIndex:", address(held), values.len() * 4, 0)
         msg3(enc, "setFragmentBytes:length:atIndex:", frame, FRAME_FLOATS * 4, 1)
@@ -4289,7 +4402,7 @@ fn Metal.run(
     if aired
         self.hold_air()?
     if hazy
-        self.hold_haze()?
+        self.hold_haze(marched: scene.halo_marches())?
     if owed
         self.hold_creases(half: scene.occlusion_half())?
         msg1(first, "setStoreAction:", 1)
