@@ -1,7 +1,7 @@
-## The order of a built-in method's receiver and arguments (own.val.1): each is read in turn, as those of a method of
-## the program's own type are. In `xs.concat(grow(mut xs))` the result starts with `xs` as it was, and in
-## `a.dot_rows(c.m, f(c), n)` the rows are those of `c.m` before `f` ran. A method that changes its receiver reaches
-## it after its arguments (`hoist_touching_args`).
+## The order of a built-in method's receiver and arguments, and of a function's arguments (expr.call.3, own.val.1, ADR
+## 1796): each is read in turn. In `xs.concat(grow(mut xs))` the result starts with `xs` as it was, and in
+## `a.dot_rows(c.m, f(c), n)` the rows are those of `c.m` before `f` ran. A method that changes its receiver, and
+## a method of the program's own type, reaches it after its arguments (`hoist_touching_args`).
 ##
 ## Most built-in methods read a list where it is: they take its address or its length, and only then the next
 ## argument. So a list that a later argument can change is held apart first, by a copy that is made only when
@@ -161,3 +161,11 @@ fn Lower.hoist_read(mut self, e ast.Expr) ast.Expr?
 ## The end `e` of a range, in a hidden variable unless it is a literal.
 fn Lower.hoist_end(mut self, e ast.Expr) ast.Expr?
     if is_literal(e) then e else self.hoist_value(e)
+
+## Whether a later argument may change the place that the read-only argument `i` is read from: the function gets the
+## value from before (expr.call.3, own.val.1).
+fn Lower.arg_moves(self, args List[ast.Arg], i int) bool
+    not self.is_rt and i + 1 < args.len() and self.moved_by(args[i].value, [
+        a.value
+        for a in args[i + 1..]
+    ])
