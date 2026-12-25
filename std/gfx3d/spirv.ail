@@ -531,6 +531,11 @@ fn mesh_fragment(
         lamps.puddles = (extras & gfx3d.EXTRA_PUDDLES) != 0
             and (extras & gfx3d.EXTRA_WET) != 0
             and not veiled
+        # Mirroring the frame before, where the sky is mirrored; not yet
+        # on water.
+        lamps.glassy = (extras & gfx3d.EXTRA_FRAME) != 0
+            and (extras & gfx3d.EXTRA_MIRROR) != 0
+            and not veiled
         # Rings are in puddles and on water.
         lamps.rings = (extras & gfx3d.EXTRA_RINGS) != 0
             and (extras & gfx3d.EXTRA_WET) != 0
@@ -575,7 +580,8 @@ fn mesh_fragment(
     for dx, dz, crests, rate, part in gfx3d.RIPPLES
         for v in [dx * crests * 6.2832, dz * crests * 6.2832, rate, dx * part, dz * part]
             ripples.push((m.id(), v))
-    if veiled
+    glass := m.id()
+    if veiled or lamps.glassy
         entry_args.push(coord)
     m.op(15, entry_args)
     # OpExecutionMode OriginUpperLeft.
@@ -615,6 +621,16 @@ fn mesh_fragment(
         m.op(72, [lamps.frame_t, 9, 35, 1408])
     if lamps.puddles
         m.op(72, [lamps.frame_t, 9, 35, 1664])
+    if lamps.glassy
+        # The frame before at set 1, binding 8, its depths at binding 7,
+        # and six vectors of the block: `Scene.mirror_block`.
+        m.op(71, [coord, 11, 15])
+        m.op(71, [deep, 34, 1])
+        m.op(71, [deep, 33, 7])
+        m.op(71, [glass, 34, 1])
+        m.op(71, [glass, 33, 8])
+        m.op(71, [lamps.glass_t, 6, 16])
+        m.op(72, [lamps.frame_t, (if lamps.puddles then 10 else 9), 35, 1680])
     if lit
         decorate_lamps(mut m, lamps)
         # The normal and roughness maps: binding 0 of sets 2 and 3.
@@ -673,6 +689,11 @@ fn mesh_fragment(
     m.op(59, [in_v3, in_ambient, 1])
     m.op(59, [in_v3, in_sun, 1])
     m.op(59, [out_v4_t, out_c, 3])
+    if lamps.glassy
+        m.op(59, [flat_v4, coord, 1])
+        m.op(59, [sampled_ptr, deep, 0])
+        m.op(59, [sampled_ptr, glass, 0])
+        m.op(23, [int2, b.int_t, 2])
     if veiled
         m.op(59, [flat_v4, coord, 1])
         m.op(59, [sampled_ptr, deep, 0])
@@ -692,6 +713,9 @@ fn mesh_fragment(
         m.op(59, [lamps.f_v3, lamps.bounced, 7])
         if lamps.material
             m.op(59, [lamps.f_v3, lamps.tinted, 7])
+        if lamps.glassy
+            m.op(59, [lamps.f_v3, lamps.glass_rgb, 7])
+            m.op(59, [lamps.f_float, lamps.glass_much, 7])
         m.op(59, [lamps.f_int, lamps.i, 7])
         for id in lamps.cast
             m.op(59, [lamps.f_float, id, 7])
@@ -1271,6 +1295,22 @@ fn mesh_fragment(
                     [lamps.pudc[8], lamps.puddle],
                 )])])
     mut shaded := emit(mut m, 133, b.v3, [albedo, total])
+    if lit and lamps.glassy
+        glass_found(
+            mut m,
+            b,
+            d,
+            lamps,
+            glsl,
+            unit,
+            gloss,
+            coord,
+            deep,
+            glass,
+            image_t,
+            sampled_t,
+            int2,
+        )
     if lit
         shaded = lamp_light(
             mut m,
@@ -1759,6 +1799,14 @@ struct Lamps
     puddle int = 0
     pudc List[int] = []
     pudi List[int] = []
+    ## Mirroring the frame before (std.gfx3d.84): whether the shader does,
+    ## what it found (two variables), and its types and constants.
+    glassy bool = false
+    glass_rgb int = 0
+    glass_much int = 0
+    glass_t int = 0
+    glass_n int = 0
+    glassc List[int] = []
     ## Rings of raindrops (std.gfx3d.83) and their constants.
     rings bool = false
     ringc List[int] = []
@@ -1885,6 +1933,11 @@ fn lamp_ids(mut m Module) Lamps
         pudc: [m.id() for _ in 0..15],
         pudi: [m.id() for _ in 0..10],
         ringc: [m.id() for _ in 0..11],
+        glass_rgb: m.id(),
+        glass_much: m.id(),
+        glass_t: m.id(),
+        glass_n: m.id(),
+        glassc: [m.id() for _ in 0..17],
         ringi: [m.id() for _ in 0..8],
     )
 
@@ -1936,10 +1989,36 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
         m.op(43, [b.int_t, l.eight_n, 16])
         m.op(28, [veils, b.v4, l.eight_n])
         members.push(veils)
+    if l.glassy
+        m.op(43, [b.int_t, l.glass_n, 6])
+        m.op(28, [l.glass_t, b.v4, l.glass_n])
+        for k, v in [
+            0.05,
+            0.0001,
+            0.02,
+            0.01,
+            0.03,
+            0.08,
+            0.8,
+            1.0 / gfx3d.MIRROR_STEPS.to_float(),
+            gfx3d.MIRROR_DULL,
+            gfx3d.MIRROR_SHARP,
+            gfx3d.MIRROR_SMOOTH,
+            gfx3d.MIRROR_ROUGH,
+            2.2,
+            0.98,
+            16.0,
+            1.5,
+            4.0,
+        ].enumerate()
+            m.op(43, [b.float_t, l.glassc[k], float_bits32(v)])
     if l.puddles
         # (how much is under water, 1 over the pattern's size, how steep the
         # rings are, 1 over their square's size).
         members.push(b.v4)
+    if l.glassy
+        # After the puddles' vector: at 1680.
+        members.push(l.glass_t)
     if l.rings
         for k, v in [
             3.7,
@@ -2379,6 +2458,344 @@ fn puddle_hash(mut m Module, b Base, l Lamps, ix int, iz int) int
     n = emit(mut m, 199, b.int_t, [emit(mut m, 132, b.int_t, [n, c[9]]), c[4]])
     emit(mut m, 133, b.float_t, [emit(mut m, 111, b.float_t, [n]), l.pudc[10]])
 
+## A place of the frame before for the mirrored line (soft.glass_at): `a` and
+## `e` are the line's ends as the frame's camera saw them and `t` how far
+## along. Gives whether the place is inside the frame, the cell to read, how
+## far the line is behind what the frame showed, and how far from the eye.
+## OpImageFetch is 95; GLSL.std.450 SClamp is 45; OpLogicalAnd 167.
+fn glass_at(
+    mut m Module,
+    b Base,
+    d Depth,
+    l Lamps,
+    glsl int,
+    a int,
+    e int,
+    t int,
+    dims int,
+    curve int,
+    deeps int,
+    int2 int,
+)(int, int, int, int)
+    c := l.glassc
+    p := emit(mut m, 12, b.v4, [glsl, 46, a, e, emit(mut m, 80, b.v4, [t, t, t, t])])
+    pw := emit(mut m, 81, b.float_t, [p, 3])
+    inv := emit(mut m, 136, b.float_t, [b.one, emit(mut m, 12, b.float_t, [glsl, 40, pw, c[1]])])
+    wide := emit(mut m, 81, b.float_t, [dims, 2])
+    tall := emit(mut m, 81, b.float_t, [dims, 3])
+    x := emit(mut m, 133, b.float_t, [
+        emit(mut m, 129, b.float_t, [
+            emit(mut m, 133, b.float_t, [
+                emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [p, 0]), inv]),
+                l.half,
+            ]),
+            l.half,
+        ]),
+        wide,
+    ])
+    y := emit(mut m, 133, b.float_t, [
+        emit(mut m, 131, b.float_t, [l.half, emit(mut m, 133, b.float_t, [
+            emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [p, 1]), inv]),
+            l.half,
+        ])]),
+        tall,
+    ])
+    z := emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [p, 2]), inv])
+    mut inside := emit(mut m, 186, d.bool_t, [pw, c[1]])
+    for low, value, high in [(b.zero, x, wide), (b.zero, y, tall)]
+        inside = emit(mut m, 167, d.bool_t, [inside, emit(mut m, 190, d.bool_t, [value, low])])
+        inside = emit(mut m, 167, d.bool_t, [inside, emit(mut m, 184, d.bool_t, [value, high])])
+    inside = emit(mut m, 167, d.bool_t, [inside, emit(mut m, 190, d.bool_t, [z, b.zero])])
+    # OpFOrdLessThanEqual is 188.
+    inside = emit(mut m, 167, d.bool_t, [inside, emit(mut m, 188, d.bool_t, [z, b.one])])
+    mut cells := List[int]()
+    for value, most in [(x, wide), (y, tall)]
+        cells.push(emit(mut m, 12, b.int_t, [
+            glsl,
+            45,
+            emit(mut m, 110, b.int_t, [value]),
+            b.c0,
+            emit(mut m, 130, b.int_t, [emit(mut m, 110, b.int_t, [most]), b.c1]),
+        ]))
+    cell := emit(mut m, 80, int2, [cells[0], cells[1]])
+    shown := emit(mut m, 81, b.float_t, [emit(mut m, 95, b.v4, [deeps, cell, 2, b.c0]), 0])
+    c0 := emit(mut m, 81, b.float_t, [curve, 0])
+    c1 := emit(mut m, 81, b.float_t, [curve, 1])
+    mut along := List[int]()
+    for value in [z, shown]
+        along.push(emit(mut m, 136, b.float_t, [emit(mut m, 133, b.float_t, [c0, value]), emit(
+            mut m,
+            129,
+            b.float_t,
+            [b.one, emit(mut m, 133, b.float_t, [c1, value])],
+        )]))
+    (inside, cell, emit(mut m, 131, b.float_t, [along[0], along[1]]), along[0])
+
+## Whether a place the line reaches is behind what the frame before showed.
+fn glass_behind(mut m Module, b Base, d Depth, l Lamps, inside int, gap int, far int) int
+    least := emit(mut m, 129, b.float_t, [l.glassc[2], emit(
+        mut m,
+        133,
+        b.float_t,
+        [l.glassc[3], far],
+    )])
+    emit(mut m, 167, d.bool_t, [inside, emit(mut m, 186, d.bool_t, [gap, least])])
+
+## Follows the mirrored line of sight through the frame before
+## (std.gfx3d.84, soft.marched) and leaves what it met in `l.glass_rgb` and
+## how much of it counts in `l.glass_much`; 0 where the surface is too dull
+## (gfx3d.mirror_sharp), faces away, or the block has no frame. `gloss` is
+## the surface's gloss after rain.
+fn glass_found(
+    mut m Module,
+    b Base,
+    d Depth,
+    l Lamps,
+    glsl int,
+    unit int,
+    gloss int,
+    coord int,
+    deep int,
+    glass int,
+    image_t int,
+    sampled_t int,
+    int2 int,
+)
+    c := l.glassc
+    m.op(62, [l.glass_rgb, emit(mut m, 80, b.v3, [b.zero, b.zero, b.zero])])
+    m.op(62, [l.glass_much, b.zero])
+    at := l.nth[(if l.puddles then 10 else 9)]
+    dims := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, at, l.nth[4]])])
+    curve := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, at, l.nth[5]])])
+    world := emit(mut m, 61, b.v3, [l.in_world])
+    eye := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c0])])
+    from := emit(mut m, 142, b.v3, [world, emit(mut m, 81, b.float_t, [eye, 3])])
+    sight := emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 131, b.v3, [
+        emit(mut m, 79, b.v3, [eye, eye, 0, 1, 2]),
+        from,
+    ])])
+    facing := emit(mut m, 148, b.float_t, [unit, sight])
+    # gfx3d.mirror_sharp. GLSL.std.450 SmoothStep is 49.
+    mut sharp := emit(mut m, 12, b.float_t, [glsl, 49, c[8], c[9], gloss])
+    if l.material
+        sharp = emit(mut m, 169, b.float_t, [
+            l.mat_on,
+            emit(mut m, 131, b.float_t, [b.one, emit(mut m, 12, b.float_t, [
+                glsl,
+                49,
+                c[10],
+                c[11],
+                l.mat_rough,
+            ])]),
+            sharp,
+        ])
+    reach := emit(mut m, 81, b.float_t, [dims, 0])
+    mut worth := emit(mut m, 186, d.bool_t, [reach, b.zero])
+    worth = emit(mut m, 167, d.bool_t, [worth, emit(mut m, 186, d.bool_t, [sharp, b.zero])])
+    worth = emit(mut m, 167, d.bool_t, [worth, emit(mut m, 186, d.bool_t, [facing, b.zero])])
+    mut cols := List[int]()
+    for k in 0..4
+        cols.push(emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, at, l.nth[k]])]))
+    # Both ends of the line as the frame's camera saw them.
+    back := emit(mut m, 131, b.v3, [
+        emit(mut m, 142, b.v3, [unit, emit(mut m, 129, b.float_t, [facing, facing])]),
+        sight,
+    ])
+    mut ends := List[int]()
+    for place in [world, emit(mut m, 129, b.v3, [world, emit(mut m, 142, b.v3, [back, reach])])]
+        mut sum := cols[3]
+        for k in 0..3
+            sum = emit(mut m, 129, b.v4, [sum, emit(mut m, 142, b.v4, [cols[k], emit(
+                mut m,
+                81,
+                b.float_t,
+                [place, k],
+            )])])
+        ends.push(sum)
+    a := ends[0]
+    aw := emit(mut m, 81, b.float_t, [a, 3])
+    worth = emit(mut m, 167, d.bool_t, [worth, emit(mut m, 186, d.bool_t, [aw, c[0]])])
+    work := m.id()
+    done := m.id()
+    m.op(247, [done, 0])
+    m.op(250, [worth, work, done])
+    m.op(248, [work])
+    # A line that leaves through the camera's own plane: up to there.
+    ew := emit(mut m, 81, b.float_t, [ends[1], 3])
+    cut := emit(mut m, 136, b.float_t, [emit(mut m, 131, b.float_t, [aw, c[0]]), emit(
+        mut m,
+        12,
+        b.float_t,
+        [glsl, 40, emit(mut m, 131, b.float_t, [aw, ew]), c[1]],
+    )])
+    short := emit(mut m, 169, b.float_t, [emit(mut m, 184, d.bool_t, [ew, c[0]]), cut, b.one])
+    e := emit(mut m, 12, b.v4, [glsl, 46, a, ends[1], emit(mut m, 80, b.v4, [
+        short,
+        short,
+        short,
+        short,
+    ])])
+    deeps := emit(mut m, 100, image_t, [emit(mut m, 61, sampled_t, [deep])])
+    # gfx3d.shaft_start of the pixel. OpBitwiseXor 198, OpBitwiseAnd 199,
+    # OpShiftLeftLogical 196, OpShiftRightLogical 194, OpBitwiseOr 197.
+    spot := emit(mut m, 61, b.v4, [coord])
+    px := emit(mut m, 110, b.int_t, [emit(mut m, 81, b.float_t, [spot, 0])])
+    py := emit(mut m, 110, b.int_t, [emit(mut m, 81, b.float_t, [spot, 1])])
+    mixed := emit(mut m, 198, b.int_t, [px, py])
+    c2 := l.nth[2]
+    c3 := l.nth[3]
+    mut turn := emit(mut m, 196, b.int_t, [emit(mut m, 199, b.int_t, [mixed, b.c1]), c3])
+    turn = emit(mut m, 197, b.int_t, [turn, emit(mut m, 196, b.int_t, [
+        emit(mut m, 199, b.int_t, [py, b.c1]),
+        c2,
+    ])])
+    turn = emit(mut m, 197, b.int_t, [turn, emit(mut m, 199, b.int_t, [mixed, c2])])
+    turn = emit(mut m, 197, b.int_t, [turn, emit(mut m, 194, b.int_t, [
+        emit(mut m, 199, b.int_t, [py, c2]),
+        b.c1,
+    ])])
+    start := emit(mut m, 136, b.float_t, [
+        emit(mut m, 129, b.float_t, [emit(mut m, 111, b.float_t, [turn]), l.half]),
+        c[14],
+    ])
+    # A place counts once the line is `MIRROR_CLEAR` pixels above the
+    # surface it left.
+    lift := emit(mut m, 133, b.float_t, [reach, facing])
+    clear := emit(mut m, 81, b.float_t, [curve, 2])
+    # The first place where the line is behind what the frame showed.
+    yes := emit(mut m, 166, d.bool_t, [worth, worth])
+    no := emit(mut m, 168, d.bool_t, [yes])
+    mut met := no
+    mut gone := no
+    mut low := b.zero
+    mut high := b.zero
+    mut last := b.zero
+    for i in 0..gfx3d.MIRROR_STEPS
+        mut part := start
+        for _ in 0..i
+            part = emit(mut m, 129, b.float_t, [part, b.one])
+        part = emit(mut m, 133, b.float_t, [part, c[7]])
+        t := emit(mut m, 133, b.float_t, [part, part])
+        inside, _, gap, far := glass_at(mut m, b, d, l, glsl, a, e, t, dims, curve, deeps, int2)
+        behind := emit(mut m, 167, d.bool_t, [glass_behind(mut m, b, d, l, inside, gap, far), emit(
+            mut m,
+            186,
+            d.bool_t,
+            [emit(mut m, 133, b.float_t, [t, lift]), emit(mut m, 133, b.float_t, [far, clear])],
+        )])
+        fresh := emit(mut m, 168, d.bool_t, [emit(mut m, 166, d.bool_t, [met, gone])])
+        newly := emit(mut m, 167, d.bool_t, [fresh, behind])
+        gone = emit(mut m, 166, d.bool_t, [gone, emit(mut m, 167, d.bool_t, [fresh, emit(
+            mut m,
+            168,
+            d.bool_t,
+            [inside],
+        )])])
+        low = emit(mut m, 169, b.float_t, [newly, last, low])
+        high = emit(mut m, 169, b.float_t, [newly, t, high])
+        met = emit(mut m, 166, d.bool_t, [met, newly])
+        last = t
+    for _ in 0..gfx3d.MIRROR_HALVES
+        mid := emit(mut m, 133, b.float_t, [emit(mut m, 129, b.float_t, [low, high]), l.half])
+        inside, _, gap, far := glass_at(mut m, b, d, l, glsl, a, e, mid, dims, curve, deeps, int2)
+        behind := emit(mut m, 167, d.bool_t, [glass_behind(mut m, b, d, l, inside, gap, far), emit(
+            mut m,
+            186,
+            d.bool_t,
+            [emit(mut m, 133, b.float_t, [mid, lift]), emit(mut m, 133, b.float_t, [far, clear])],
+        )])
+        high = emit(mut m, 169, b.float_t, [behind, mid, high])
+        low = emit(mut m, 169, b.float_t, [behind, low, mid])
+    inside, cell, gap, far := glass_at(mut m, b, d, l, glsl, a, e, high, dims, curve, deeps, int2)
+    # Past something thin, or behind what faces the camera: nothing known.
+    most := emit(mut m, 129, b.float_t, [
+        emit(mut m, 81, b.float_t, [dims, 1]),
+        emit(mut m, 133, b.float_t, [c[4], far]),
+    ])
+    mut hit := emit(mut m, 167, d.bool_t, [met, inside])
+    hit = emit(mut m, 167, d.bool_t, [hit, emit(mut m, 188, d.bool_t, [gap, most])])
+    mut edge := b.one
+    for k, axis in [2, 3].enumerate()
+        u := emit(mut m, 136, b.float_t, [
+            emit(mut m, 129, b.float_t, [
+                emit(mut m, 111, b.float_t, [emit(mut m, 81, b.int_t, [cell, k])]),
+                l.half,
+            ]),
+            emit(mut m, 81, b.float_t, [dims, axis]),
+        ])
+        edge = emit(mut m, 12, b.float_t, [glsl, 37, edge, u])
+        edge = emit(mut m, 12, b.float_t, [glsl, 37, edge, emit(mut m, 131, b.float_t, [b.one, u])])
+    much := emit(mut m, 133, b.float_t, [
+        emit(mut m, 133, b.float_t, [
+            emit(mut m, 12, b.float_t, [glsl, 49, b.zero, c[5], edge]),
+            emit(mut m, 131, b.float_t, [b.one, emit(mut m, 12, b.float_t, [
+                glsl,
+                49,
+                c[6],
+                b.one,
+                high,
+            ])]),
+        ]),
+        sharp,
+    ])
+    shown := emit(mut m, 95, b.v4, [
+        emit(mut m, 100, image_t, [emit(mut m, 61, sampled_t, [glass])]),
+        cell,
+        2,
+        b.c0,
+    ])
+    mut rgb := emit(mut m, 79, b.v3, [shown, shown, 0, 1, 2])
+    if l.graded
+        rgb = untoned(mut m, b, d, l, glsl, rgb)
+    m.op(62, [l.glass_rgb, rgb])
+    m.op(62, [l.glass_much, emit(mut m, 169, b.float_t, [hit, much, b.zero])])
+    m.op(249, [done])
+    m.op(248, [done])
+
+## gfx3d.untoned of a color of the frame before: the light it was before the
+## frame's grade. GLSL.std.450 Pow 26, Sqrt 31, FMin 37, FMax 40.
+fn untoned(mut m Module, b Base, d Depth, l Lamps, glsl int, rgb int) int
+    c := l.glassc
+    haze := haze_of(mut m, b, l)
+    exposure := emit(mut m, 81, b.float_t, [haze, 2])
+    tone := emit(mut m, 81, b.float_t, [haze, 3])
+    mut out := List[int]()
+    for k in 0..3
+        own := emit(mut m, 81, b.float_t, [rgb, k])
+        v := emit(mut m, 12, b.float_t, [
+            glsl,
+            26,
+            emit(mut m, 12, b.float_t, [glsl, 43, own, b.zero, b.one]),
+            c[12],
+        ])
+        held := emit(mut m, 12, b.float_t, [glsl, 37, v, c[13]])
+        soft := emit(mut m, 136, b.float_t, [held, emit(mut m, 131, b.float_t, [b.one, held])])
+        qa := emit(mut m, 131, b.float_t, [emit(mut m, 133, b.float_t, [l.fc, held]), l.fa])
+        qb := emit(mut m, 131, b.float_t, [emit(mut m, 133, b.float_t, [l.fd, held]), l.fb])
+        root := emit(mut m, 12, b.float_t, [glsl, 31, emit(mut m, 12, b.float_t, [
+            glsl,
+            40,
+            emit(mut m, 131, b.float_t, [emit(mut m, 133, b.float_t, [qb, qb]), emit(
+                mut m,
+                133,
+                b.float_t,
+                [
+                    emit(mut m, 133, b.float_t, [emit(mut m, 133, b.float_t, [c[16], qa]), l.fe]),
+                    held,
+                ],
+            )]),
+            b.zero,
+        ])])
+        film := emit(mut m, 136, b.float_t, [
+            emit(mut m, 131, b.float_t, [emit(mut m, 127, b.float_t, [qb]), root]),
+            emit(mut m, 129, b.float_t, [qa, qa]),
+        ])
+        mut e := emit(mut m, 169, b.float_t, [emit(mut m, 186, d.bool_t, [tone, l.mid]), soft, v])
+        e = emit(mut m, 169, b.float_t, [emit(mut m, 186, d.bool_t, [tone, l.high]), film, e])
+        e = emit(mut m, 136, b.float_t, [e, emit(mut m, 12, b.float_t, [glsl, 40, exposure, c[1]])])
+        out.push(emit(mut m, 169, b.float_t, [emit(mut m, 184, d.bool_t, [tone, l.half]), own, e]))
+    emit(mut m, 80, b.v3, [out[0], out[1], out[2]])
+
 ## gfx3d.ring_slope at `(x, z)`: the slope towards x and towards z.
 ## GLSL.std.450 Floor is 8, Sin 13, Sqrt 31, FAbs 4, FMax 40.
 fn ring_slope(mut m Module, b Base, l Lamps, glsl int, x int, z int, time int, per int)(int, int)
@@ -2799,7 +3216,17 @@ fn lamp_light(
     cube_rgb := decoded(mut m, b, d, l, glsl, emit(mut m, 79, b.v3, [shown, shown, 0, 1, 2]))
     there := emit(mut m, 190, d.bool_t, [last, b.zero])
     pick := emit(mut m, 169, b.float_t, [there, b.one, b.zero])
-    seen_sky := emit(mut m, 12, b.v3, [glsl, 46, two, cube_rgb, thrice(mut m, b, pick)])
+    mut seen_sky := emit(mut m, 12, b.v3, [glsl, 46, two, cube_rgb, thrice(mut m, b, pick)])
+    if l.glassy
+        # What the frame before showed there, where the mirrored line met it
+        # (std.gfx3d.84).
+        seen_sky = emit(mut m, 12, b.v3, [
+            glsl,
+            46,
+            seen_sky,
+            emit(mut m, 61, b.v3, [l.glass_rgb]),
+            thrice(mut m, b, emit(mut m, 61, b.float_t, [l.glass_much])),
+        ])
     amount := emit(mut m, 133, b.float_t, [
         emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [flags, 2]), shine]),
         fresnel,

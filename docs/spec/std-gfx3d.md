@@ -2056,6 +2056,60 @@ fn main()
     print(gfx3d.ring_fade(3.0, 0.5, 2.5))
 ```
 
+**std.gfx3d.84** — `Scene.mirror_frame`, `none` by default, makes smooth,
+shiny surfaces mirror what the frame before showed, in a scene whose
+surfaces mirror the sky (std.gfx3d.48). A surface's share of it is
+`mirror_sharp`: for a material (std.gfx3d.81) 1 less a smooth step of its
+roughness from `MIRROR_SMOOTH` (0.1) to `MIRROR_ROUGH` (0.35), after rain
+and puddles have smoothed it; for any other surface a smooth step of its
+gloss, after rain, from `MIRROR_DULL` (48) to `MIRROR_SHARP` (256). A pixel
+with a share above 0 whose surface faces the eye follows the mirrored line
+of sight for `MirrorFrame.reach` (30) units, in the frame before, with the
+camera matrix that frame was drawn with: a line that starts behind that
+camera finds nothing, and one that leaves through its plane is followed up
+to it. It asks at `MIRROR_STEPS` (12) places, at `((i + start) / 12)²` of
+the line, `start` being `shaft_start` of the pixel (std.gfx3d.62), for the
+first that lies more than `0.02 + 0.01 * far` behind what the frame showed
+there, `far` its distance from that camera; a place outside the frame ends
+the search. A place counts only once the line is more than `far *
+MIRROR_CLEAR / h` (2 pixels of a frame `h` high) above the surface it left,
+measured along the surface's normal, or a surface seen at a low angle would
+find itself. `MIRROR_HALVES` (4) halvings between that place and the one
+before close in on where the line went behind. Nothing is found when that
+place is outside the frame or more than `MirrorFrame.thick` (0.4) `+ 0.03 *
+far` behind, which is the far side of something thin or a place the frame
+did not show. What is found is the frame's color at that pixel, turned back
+into light by `untoned` when the scene is graded (std.gfx3d.39), and it
+replaces the mirrored sky or surroundings by the share times a smooth step
+from 0 to 0.08 of the pixel's distance from the frame's nearest edge, as a
+part of the frame's size, times 1 less a smooth step from 0.8 to 1 of the
+place along the line. The frame kept is the one drawn, with bloom
+(std.gfx3d.46) and before depth of field, smoothing, motion blur and the
+grade's look; a window's overlay is not in it. There is no frame before on
+the first frame, after the size changes, after a frame drawn without
+`mirror_frame`, and when `MirrorFrame.cut` is true, which a program sets
+for the frame after the camera jumps: those frames are as without
+`mirror_frame`. Veils (std.gfx3d.68) do not mirror the frame. A scene
+without `mirror_frame` is drawn by shaders without this code
+(`EXTRA_FRAME`) and keeps no frame, as before to the bit; the renderers
+agree as closely as on the mirrored sky, except at the edges of what is
+mirrored, where they may pick neighbouring pixels. *(ADR 1781)*
+
+```ail rules=std.gfx3d.84
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 6.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    floor := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x303030, shine: 0.9, gloss: 400.0)
+    mut scene := gfx3d.scene(cam, [floor], 0x000000)
+    scene.light.mirror = 1.0
+    scene.mirror_frame = gfx3d.MirrorFrame(reach: 20.0)
+    print((scene.lit_extras() & gfx3d.EXTRA_FRAME) != 0)
+    print(scene.mirror_block(none, 640, 360) == none)
+    print(gfx3d.mirror_sharp(false, 400.0, 0.0))
+    print(gfx3d.untoned(0.5, 1.0, 0.0))
+```
+
 **std.gfx3d.73** — `renderer.set_load_limit(ms)` sets the most milliseconds
 of a frame that go to handing new meshes to the GPU. With the limit 0, as at
 the start, a frame first hands over every mesh added since the last one. With a

@@ -961,6 +961,10 @@ pub struct Scene
     ## `renderer.add_environment`, usually of pictures from
     ## `renderer.capture` (std.gfx3d.57).
     pub reflections int? = none
+    ## Smooth, shiny surfaces mirror what the frame before showed where
+    ## their mirrored line of sight meets it, and `reflections`,
+    ## `environment` or the sky elsewhere (std.gfx3d.84).
+    pub mirror_frame MirrorFrame? = none
     ## What shaders read as `Surface.time` and `Surface.p0` to `p3`: at most
     ## four numbers (std.gfx3d.41).
     pub time float = 0.0
@@ -1248,6 +1252,8 @@ pub EXTRA_MATERIAL := 1024
 pub EXTRA_PUDDLES := 2048
 ## Rings from raindrops (std.gfx3d.83).
 pub EXTRA_RINGS := 4096
+## Mirroring the frame before (std.gfx3d.84).
+pub EXTRA_FRAME := 8192
 
 ## What `Scene.item_uses` finds: some item needs the lamps' shaders, some
 ## item's texture is also in patches (std.gfx3d.66), some item is a cut-out.
@@ -1298,6 +1304,8 @@ pub fn Scene.lit_extras(self, uses int? = none) int
     # A material mirrors what is around it whatever `Light.mirror` is.
     if self.light.mirror > 0.0 or (found & ITEMS_MATERIAL) != 0
         out += EXTRA_MIRROR
+        if self.mirror_frame != none
+            out += EXTRA_FRAME
     if (found & ITEMS_MATERIAL) != 0
         out += EXTRA_MATERIAL
     if self.wetness > 0.0
@@ -1336,6 +1344,82 @@ pub fn Camera.sky_place(self)(Vec3, Vec3, Vec3)?
         return none
     t := start / by
     (eye.plus(middle.times(t)), side.times(t), rise.times(t))
+
+## Mirroring the frame before (std.gfx3d.84): a mirrored line of sight is
+## followed `reach` units through that frame's depths, and meets a surface
+## where it passes no more than `thick` units behind it.
+pub struct MirrorFrame
+    pub reach float = 30.0
+    pub thick float = 0.4
+    ## A frame that takes nothing from the one before: the first after a cut.
+    pub cut bool = false
+
+## How many places along a mirrored line are asked, and how many times the
+## stretch where it goes behind a surface is halved (std.gfx3d.84).
+pub MIRROR_STEPS := 12
+pub MIRROR_HALVES := 4
+## A place counts once the line is this many pixels of the frame above the
+## surface it left, a pixel being `1 / h` of the distance.
+pub MIRROR_CLEAR := 2.0
+
+## Between which glosses a surface that is no material goes from mirroring
+## nothing of the frame before to all it mirrors, and between which
+## roughnesses a material goes from all to nothing.
+pub MIRROR_DULL := 48.0
+pub MIRROR_SHARP := 256.0
+pub MIRROR_SMOOTH := 0.1
+pub MIRROR_ROUGH := 0.35
+
+## What mirroring the frame before needs (std.gfx3d.84), or `none` when it is
+## off, cut, or there is no such frame: the 16 numbers of the camera matrix
+## `before` that frame was drawn with, then `reach`, `thick`, the width and
+## height, and that camera's `curve_of` with two zeros.
+pub fn Scene.mirror_block(self, before Mat4?, w int, h int) List[float]?
+    how := self.mirror_frame else return none
+    was := before else return none
+    if how.cut or how.reach <= 0.0
+        return none
+    curve := curve_of(was)
+    if curve.0 == 0.0
+        return none
+    mut out := was.m
+    out.extend([
+        how.reach,
+        how.thick.max(0.0),
+        w.to_float(),
+        h.to_float(),
+        curve.0,
+        curve.1,
+        MIRROR_CLEAR / h.max(1).to_float(),
+        0.0,
+    ])
+    out
+
+## How much of the frame before a surface mirrors, by how sharp its mirror
+## is: `gloss` for a surface that is no material, `rough` for one that is.
+pub fn mirror_sharp(material bool, gloss float, rough float) float
+    if material
+        return 1.0 - smooth_step(MIRROR_SMOOTH, MIRROR_ROUGH, rough)
+    smooth_step(MIRROR_DULL, MIRROR_SHARP, gloss)
+
+## The light that a frame's color `c`, one channel from 0 to 1, was before the
+## grade with this exposure and tone (`Scene.graded`) turned it into that
+## color (std.gfx3d.39); with tone 0, no grade, the color itself.
+pub fn untoned(c float, exposure float, tone float) float
+    if tone < 0.5
+        return c
+    v := c.max(0.0).min(1.0).pow(2.2)
+    mut e := v
+    if tone > 2.5
+        # The filmic curve turned round; its top is left out.
+        k := v.min(0.98)
+        a := 2.43 * k - 2.51
+        b := 0.59 * k - 0.03
+        e = (0.0 - b - (b * b - 4.0 * a * 0.14 * k).max(0.0).sqrt()) / (2.0 * a)
+    elif tone > 1.5
+        k := v.min(0.98)
+        e = k / (1.0 - k)
+    e / exposure.max(0.0001)
 
 ## The surroundings shiny surfaces mirror: `reflections`, else `environment`
 ## (std.gfx3d.57).

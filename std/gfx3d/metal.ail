@@ -64,7 +64,7 @@ pub error struct MetalError "{self.why}"
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; };
+    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; };
     struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
     struct Skin \{ float4 joints; float4 weights; };
     struct Bent \{ float4 at; float3 n; };
@@ -264,6 +264,87 @@ SHADERS := """
         }
         return slope;
     }
+    // gfx3d.untoned: the light a graded frame's color was.
+    static float untoned(float c, float exposure, float tone) \{
+        if (tone < 0.5) return c;
+        float v = pow(clamp(c, 0.0, 1.0), 2.2);
+        float k = min(v, 0.98);
+        float e = v;
+        if (tone > 2.5) \{
+            float a = 2.43 * k - 2.51;
+            float b = 0.59 * k - 0.03;
+            e = (0.0 - b - sqrt(max(b * b - 4.0 * a * 0.14 * k, 0.0))) / (2.0 * a);
+        } else if (tone > 1.5) \{
+            e = k / (1.0 - k);
+        }
+        return e / max(exposure, 0.0001);
+    }
+    // The place `t` of the way from `a` to `e` in the frame before
+    // (std.gfx3d.84): its pixel, x below 0 outside the frame, how far behind
+    // what that frame showed there the place is, and how far it is.
+    static float4 glass_at(constant Frame& f, texture2d<float> deep, float4 a, float4 e, float t) \{
+        float4 p = a + (e - a) * t;
+        if (p.w <= 0.0001) return float4(-1.0, -1.0, 0.0, 0.0);
+        float x = (p.x / p.w * 0.5 + 0.5) * f.glass[4].z;
+        float y = (0.5 - p.y / p.w * 0.5) * f.glass[4].w;
+        float z = p.z / p.w;
+        if (x < 0.0 || y < 0.0 || x >= f.glass[4].z || y >= f.glass[4].w || z < 0.0 || z > 1.0)
+            return float4(-1.0, -1.0, 0.0, 0.0);
+        float xi = min(floor(x), f.glass[4].z - 1.0);
+        float yi = min(floor(y), f.glass[4].w - 1.0);
+        float far = f.glass[5].x * z / (1.0 + f.glass[5].y * z);
+        float was = deep.read(uint2(int(xi), int(yi))).x;
+        return float4(xi, yi, far - f.glass[5].x * was / (1.0 + f.glass[5].y * was), far);
+    }
+    // What the frame before showed where the line from `from` along `way`
+    // meets it, and in w how much of it counts (std.gfx3d.84).
+    static float4 glass_found(constant Frame& f, texture2d<float> was, texture2d<float> deep,
+                              float3 from, float3 way, float start, float lift) \{
+        float3 to = from + way * f.glass[4].x;
+        float4 a = f.glass[0] * from.x + f.glass[1] * from.y + f.glass[2] * from.z + f.glass[3];
+        float4 e = f.glass[0] * to.x + f.glass[1] * to.y + f.glass[2] * to.z + f.glass[3];
+        if (a.w <= 0.05) return float4(0.0);
+        if (e.w < 0.05) \{
+            // The line leaves through the camera's own plane: up to there.
+            float4 cut = a + (e - a) * ((a.w - 0.05) / (a.w - e.w));
+            e = float4(cut.x, cut.y, cut.z, 0.05);
+        }
+        float low = 0.0;
+        float high = 0.0;
+        float last = 0.0;
+        bool met = false;
+        bool gone = false;
+        for (int i = 0; i < 12; i++) \{
+            float part = (float(i) + start) / 12.0;
+            float t = part * part;
+            if (!met && !gone) \{
+                float4 g = glass_at(f, deep, a, e, t);
+                if (g.x < 0.0) \{
+                    gone = true;
+                } else if (g.z > 0.02 + 0.01 * g.w && t * lift > g.w * f.glass[5].z) \{
+                    met = true;
+                    low = last;
+                    high = t;
+                }
+            }
+            last = t;
+        }
+        if (!met) return float4(0.0);
+        for (int i = 0; i < 4; i++) \{
+            float mid = (low + high) * 0.5;
+            float4 g = glass_at(f, deep, a, e, mid);
+            if (g.x >= 0.0 && g.z > 0.02 + 0.01 * g.w && mid * lift > g.w * f.glass[5].z) high = mid; else low = mid;
+        }
+        float4 g = glass_at(f, deep, a, e, high);
+        // Past something thin, or behind what faces the camera: nothing known.
+        if (g.x < 0.0 || g.z > f.glass[4].y + 0.03 * g.w) return float4(0.0);
+        float u = (g.x + 0.5) / f.glass[4].z;
+        float v = (g.y + 0.5) / f.glass[4].w;
+        float edge = smoothstep(0.0, 0.08, min(min(u, 1.0 - u), min(v, 1.0 - v)));
+        float much = edge * (1.0 - smoothstep(0.8, 1.0, high));
+        float4 c = was.read(uint2(int(g.x), int(g.y)));
+        return float4(c.x, c.y, c.z, much);
+    }
     /*SHADE*/
     fragment float4 mesh_f(V in [[stage_in]], bool front [[front_facing]],
                            constant Frame& f [[buffer(0)]],
@@ -281,7 +362,9 @@ SHADERS := """
                            texture2d<float> ground2 [[texture(6)]],
                            texture2d<float> ground3 [[texture(7)]],
                            texturecube<float> around [[texture(8)]],
-                           texture2d<float> behind [[texture(9)]]) \{
+                           texture2d<float> behind [[texture(9)]],
+                           texture2d<float> was [[texture(10)]],
+                           texture2d<float> was_deep [[texture(11)]]) \{
         float4 sampled = picture.sample(smooth, in.uv);
         float3 n = normalize(in.n);
         float cut = in.mat.w;
@@ -588,6 +671,27 @@ SHADERS := """
                     float dull = 1.0 - min(max(gloss, 0.0), 64.0) / 64.0;
                     seen_sky = around.sample(smooth, n * (2.0 * facing_eye) - sight, level(dull * dull * f.sky.z)).rgb;
                     if (f.haze.w > 0.5) seen_sky = pow(seen_sky, float3(2.2));
+                }
+                if ((fx_set & 8192) != 0 && veil == 0 && f.glass[4].x > 0.0 && facing_eye > 0.0) \{
+                    // What the frame before showed where the mirrored line of
+                    // sight meets it (std.gfx3d.84), in place of the surroundings.
+                    float sharp = material ? 1.0 - smoothstep(0.1, 0.35, coarse) : smoothstep(48.0, 256.0, gloss);
+                    if (sharp > 0.0) \{
+                        // Where the pixel asks first: gfx3d.shaft_start.
+                        int gx = int(in.pos.x);
+                        int gy = int(in.pos.y);
+                        int gm = gx ^ gy;
+                        int turn = ((gm & 1) << 3) | ((gy & 1) << 2) | (gm & 2) | ((gy & 2) >> 1);
+                        float4 found = glass_found(f, was, was_deep, in.world, n * (2.0 * facing_eye) - sight,
+                                                   (float(turn) + 0.5) / 16.0, f.glass[4].x * facing_eye);
+                        if (found.w > 0.0) \{
+                            // A frame kept for reading back has red and blue exchanged.
+                            float3 lit = f.flags.y > 0.5 ? found.zyx : found.xyz;
+                            lit = float3(untoned(lit.x, f.haze.z, f.haze.w), untoned(lit.y, f.haze.z, f.haze.w),
+                                         untoned(lit.z, f.haze.z, f.haze.w));
+                            seen_sky = mix(seen_sky, lit, found.w * sharp);
+                        }
+                    }
                 }
                 if (material) \{
                     // What it mirrors of its surroundings waits for its color.
@@ -1257,7 +1361,7 @@ SHADERS := """
     }
     """
 
-FRAME_FLOATS := 196
+FRAME_FLOATS := 220
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
@@ -1295,8 +1399,8 @@ struct Coming
 ## draws any frame correctly, and those a set of pipelines is told apart by.
 ## Cut-outs are not among them: a solid item with no cut-off has its own
 ## pipeline already.
-FX_FULL := 8191
-FX_TOLD := 8191 - 256
+FX_FULL := 16383
+FX_TOLD := 16383 - 256
 
 ## The mesh pipelines whose shader has the code of only the effects in `mask`
 ## (`gfx3d.Scene.lit_extras`), so that a frame without an effect runs none of
@@ -1440,6 +1544,11 @@ pub struct Metal
     smooth_count int = 0
     kept_turn int = -1
     kept_vp gfx3d.Mat4? = none
+    ## The frame before, for a scene that mirrors it (std.gfx3d.84): its
+    ## colors, its depths and the camera matrix it was drawn with.
+    glass int = 0
+    glass_deep int = 0
+    glass_vp gfx3d.Mat4? = none
     ## `Scene.lamps_in_order` of the frame being drawn (std.gfx3d.58).
     lamps_now List[gfx3d.PointLight] = []
     ## Where the items were and what their records held, kept between frames
@@ -1796,7 +1905,7 @@ fn pipeline(
     covered bool = false,
     whole bool = false,
     veil bool = false,
-    effects int = 8191,
+    effects int = 16383,
 ) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
     vf := msg1(library, "newFunctionWithName:", ns_string(vertex))
@@ -2286,9 +2395,19 @@ fn Metal.resize(mut self, w int, h int) ! MetalError
     ]
         .concat(self.glows)
         .concat(self.kept)
-        .concat([self.kept_deep, self.graded, self.lensed, self.streaks])
+        .concat([
+            self.kept_deep,
+            self.graded,
+            self.lensed,
+            self.streaks,
+            self.glass,
+            self.glass_deep,
+        ])
         if old != 0
             msg0(old, "release")
+    self.glass = 0
+    self.glass_deep = 0
+    self.glass_vp = none
     self.kept = []
     self.kept_deep = 0
     self.graded = 0
@@ -2834,6 +2953,7 @@ fn frame_values(
     last float = -1.0,
     vp gfx3d.Mat4? = none,
     eye float = 1.0,
+    glass List[float] = [],
 ) List[float]
     mut block := List[float]()
     block.extend((vp else scene.camera.view_proj).m)
@@ -2882,6 +3002,12 @@ fn frame_values(
     block.extend(gfx3d.shaft_block(scene, lm))
     # The veils' fades (std.gfx3d.68).
     block.extend(scene.veil_block())
+    # Where the frame before is, for mirroring it (std.gfx3d.84); a reach of
+    # 0 without one.
+    if glass.len() == 24
+        block.extend(glass)
+    else
+        block.extend([0.0 for _ in 0..24])
     block
 
 ## Copies the frame's instance records to a buffer the GPU reads.
@@ -3741,6 +3867,19 @@ fn Metal.start_main(self, enc int, scene gfx3d.Scene)
         if self.deep != 0 then self.deep else self.textures[0],
         9,
     )
+    # The frame before and its depths (std.gfx3d.84), or anything.
+    msg2(
+        enc,
+        "setFragmentTexture:atIndex:",
+        if self.glass != 0 then self.glass else self.textures[0],
+        10,
+    )
+    msg2(
+        enc,
+        "setFragmentTexture:atIndex:",
+        if self.glass_deep != 0 then self.glass_deep else self.textures[0],
+        11,
+    )
     values := lamp_values(self.lamps_now)
     unsafe
         lamp_block := pool_take(self.spare, values.len() * 4)
@@ -4014,7 +4153,14 @@ fn Metal.run(
     streak := scene.motion_block(self.moved_vp, w, h)
     if scene.motion != none
         self.moved_vp = scene.camera.view_proj
-    after := settling or look != none or adapt != none or lens != none or streak != none
+    # A frame kept for the next to mirror (std.gfx3d.84) is copied from there.
+    mirroring := scene.mirror_frame != none
+    after := settling
+        or look != none
+        or adapt != none
+        or lens != none
+        or streak != none
+        or mirroring
     # An enlarged frame (std.gfx3d.65) is resolved into the small picture.
     resolve := if after then self.resolved elif enlarge then self.small elif target
         != 0 then target else self.resolved
@@ -4027,10 +4173,14 @@ fn Metal.run(
     hazy := scene.halo_pass(w, h) != none
     # The veils that fade where they meet a surface read the depths too
     # (std.gfx3d.68).
-    mut owed := scene.occlusion_block(
-        w,
-        h,
-    ) != none or aired or hazy or scene.veils_meet() or settling or lens != none or streak != none
+    mut owed := scene.occlusion_block(w, h) != none
+        or aired
+        or hazy
+        or scene.veils_meet()
+        or settling
+        or lens != none
+        or streak != none
+        or mirroring
     if streak != none
         self.hold_motion()?
     if lens != none
@@ -4142,6 +4292,7 @@ fn Metal.run(
     shaken := scene.shaken(self.smooth_count, self.w, self.h)
     if scene.smoothing != none
         self.smooth_count += 1
+    mirror := scene.mirror_block(self.glass_vp, self.w, self.h) else []
     unsafe
         f := pool_take(self.spare, FRAME_FLOATS * 4)
         ptr := address(f)
@@ -4269,6 +4420,7 @@ fn Metal.run(
                     last: last_copy,
                     vp: shaken,
                     eye: self.eye_used,
+                    glass: mirror,
                 ))
                 msg3(enc, "setVertexBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 3)
                 msg3(enc, "setFragmentBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 0)
@@ -4345,6 +4497,20 @@ fn Metal.run(
     msg0(enc, "endEncoding")
     if block := glow
         self.encode_glow(command, block, resolve)
+    if mirroring
+        # This frame for the next to mirror (std.gfx3d.84): its colors and
+        # the depths the passes between wrote, copied by the GPU.
+        if self.glass == 0
+            self.glass = texture(self.device, PIXEL_FORMAT, self.w, self.h, 1, read: true)
+            self.glass_deep = texture(self.device, 55, self.w, self.h, 1, read: true)
+        if self.glass != 0 and self.glass_deep != 0 and self.deep != 0
+            copy := msg0(command, "blitCommandEncoder")
+            msg2(copy, "copyFromTexture:toTexture:", resolve, self.glass)
+            msg2(copy, "copyFromTexture:toTexture:", self.deep, self.glass_deep)
+            msg0(copy, "endEncoding")
+            self.glass_vp = shaken
+    else
+        self.glass_vp = none
     # The picture that holds the finished frame.
     mut shown := resolve
     if values := lens

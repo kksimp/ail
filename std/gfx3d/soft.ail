@@ -416,6 +416,10 @@ fn shade(
     around gfx3d.Texture? = none,
     puddle float = 0.0,
     pool float = 1.0,
+    glass List[float] = [],
+    glass_px List[u8] = [],
+    glass_depth List[float] = [],
+    start float = 0.5,
 )(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
     # Light on the far side comes through by the item's `through` (std.gfx3d.55).
@@ -508,6 +512,36 @@ fn shade(
             seen = surroundings(cube, back, as_gloss)
             if grade != none
                 seen = gfx3d.v3(seen.x.pow(2.2), seen.y.pow(2.2), seen.z.pow(2.2))
+        if glass.len() > 0 and unit.dot(sight) > 0.0
+            # What the frame before showed where the mirrored line of sight
+            # meets it (std.gfx3d.84), in place of the surroundings.
+            sharp := gfx3d.mirror_sharp(material, polish, rough)
+            if sharp > 0.0
+                back := unit.times(2.0 * unit.dot(sight)).minus(sight)
+                found, much := marched(
+                    glass,
+                    glass_px,
+                    glass_depth,
+                    at,
+                    back,
+                    start,
+                    glass[16] * unit.dot(sight),
+                )
+                if much > 0.0
+                    mut exposure := 1.0
+                    mut tone := 0.0
+                    if how := grade
+                        exposure = how.exposure
+                        tone = match how.tone
+                            gfx3d.Tone.Clamp => 1.0
+                            gfx3d.Tone.Reinhard => 2.0
+                            gfx3d.Tone.Filmic => 3.0
+                    k := much * sharp
+                    seen = gfx3d.v3(
+                        seen.x + (gfx3d.untoned(found.x, exposure, tone) - seen.x) * k,
+                        seen.y + (gfx3d.untoned(found.y, exposure, tone) - seen.y) * k,
+                        seen.z + (gfx3d.untoned(found.z, exposure, tone) - seen.z) * k,
+                    )
         if material
             much := if light.mirror > 0.0 then light.mirror else 1.0
             ka, kb := gfx3d.material_around(rough, unit.dot(sight))
@@ -545,6 +579,96 @@ fn shade(
     z := b * (lit.z + added.z + bounced.z) + mirrored.z
     how := grade else return (byte_of(x), byte_of(y), byte_of(z))
     (toned(x + given.x.pow(2.2), how), toned(y + given.y.pow(2.2), how), toned(z + given.z.pow(2.2), how))
+
+## A place of the frame before for the mirrored line: its pixel, how far the
+## line is behind what that frame showed there (`depth_gap`), and how far
+## from the eye it is by the same measure. The pixel is under 0 outside the
+## frame. `glass` is `Scene.mirror_block`.
+fn glass_at(
+    glass List[float],
+    deep List[float],
+    a (float, float, float, float),
+    e (float, float, float, float),
+    t float,
+)(int, int, float, float)
+    pw := a.3 + (e.3 - a.3) * t
+    if pw <= 0.0001
+        return (-1, -1, 0.0, 0.0)
+    x := ((a.0 + (e.0 - a.0) * t) / pw * 0.5 + 0.5) * glass[18]
+    y := (0.5 - (a.1 + (e.1 - a.1) * t) / pw * 0.5) * glass[19]
+    z := (a.2 + (e.2 - a.2) * t) / pw
+    w := glass[18].to_int()
+    h := glass[19].to_int()
+    if x < 0.0 or y < 0.0 or x >= glass[18] or y >= glass[19] or z < 0.0 or z > 1.0
+        return (-1, -1, 0.0, 0.0)
+    xi := x.to_int().min(w - 1)
+    yi := y.to_int().min(h - 1)
+    far := glass[20] * z / (1.0 + glass[21] * z)
+    (xi, yi, gfx3d.depth_gap((glass[20], glass[21]), deep[yi * w + xi], z), far)
+
+## What the frame before showed where the line from `from` along `way`
+## meets it, each channel from 0 to 1, and how much of it counts: 0 for a
+## line that meets nothing in that frame (std.gfx3d.84). `start`, from 0 to
+## 1, is where between two places the line asks first. `lift` is how far
+## above the surface it left the line's end is: a place counts only once the
+## line is `MIRROR_CLEAR` pixels above it, or a surface seen at a low angle
+## finds itself.
+fn marched(
+    glass List[float],
+    px List[u8],
+    deep List[float],
+    from gfx3d.Vec3,
+    way gfx3d.Vec3,
+    start float,
+    lift float,
+)(gfx3d.Vec3, float)
+    nothing := gfx3d.v3(0.0, 0.0, 0.0)
+    a := clip_of(glass, from)
+    mut e := clip_of(glass, from.plus(way.times(glass[16])))
+    if a.3 <= 0.05
+        return (nothing, 0.0)
+    if e.3 < 0.05
+        # The line leaves through the camera's own plane: up to there.
+        s := (a.3 - 0.05) / (a.3 - e.3)
+        e = (a.0 + (e.0 - a.0) * s, a.1 + (e.1 - a.1) * s, a.2 + (e.2 - a.2) * s, 0.05)
+    # The first place where the line is behind what the frame showed.
+    mut low := 0.0
+    mut high := 0.0
+    mut met := false
+    mut gone := false
+    mut last := 0.0
+    for i in 0..gfx3d.MIRROR_STEPS
+        part := (i.to_float() + start) / gfx3d.MIRROR_STEPS.to_float()
+        t := part * part
+        x, _, gap, far := glass_at(glass, deep, a, e, t)
+        if not met and not gone
+            if x < 0
+                gone = true
+            elif gap > 0.02 + 0.01 * far and t * lift > far * glass[22]
+                met = true
+                low = last
+                high = t
+        last = t
+    if not met
+        return (nothing, 0.0)
+    for _ in 0..gfx3d.MIRROR_HALVES
+        mid := (low + high) * 0.5
+        x, _, gap, far := glass_at(glass, deep, a, e, mid)
+        if x >= 0 and gap > 0.02 + 0.01 * far and mid * lift > far * glass[22]
+            high = mid
+        else
+            low = mid
+    x, y, gap, far := glass_at(glass, deep, a, e, high)
+    # Past something thin, or behind what faces the camera: nothing known.
+    if x < 0 or gap > glass[17] + 0.03 * far
+        return (nothing, 0.0)
+    w := glass[18].to_int()
+    spot := (y * w + x) * 4
+    u := (x.to_float() + 0.5) / glass[18]
+    v := (y.to_float() + 0.5) / glass[19]
+    edge := gfx3d.smooth_step(0.0, 0.08, u.min(1.0 - u).min(v).min(1.0 - v))
+    much := edge * (1.0 - gfx3d.smooth_step(0.8, 1.0, high))
+    (gfx3d.v3(px[spot].to_int().to_float() / 255.0, px[spot + 1].to_int().to_float() / 255.0, px[spot + 2].to_int().to_float() / 255.0), much)
 
 ## A linear amount of light as the byte a graded frame shows (std.gfx3d.39).
 fn toned(light float, grade gfx3d.Grade) u8
@@ -778,6 +902,9 @@ fn fill_triangle(
     curve (float, float) = (0.0, 0.0),
     pools (float, float) = (0.0, 0.0),
     drops (float, float) = (0.0, 0.0),
+    glass List[float] = [],
+    glass_px List[u8] = [],
+    glass_depth List[float] = [],
 )
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
@@ -963,6 +1090,10 @@ fn fill_triangle(
                 around: around,
                 puddle: puddle,
                 pool: pool,
+                glass: (if veil == none then glass else []),
+                glass_px: glass_px,
+                glass_depth: glass_depth,
+                start: gfx3d.shaft_start(x, y),
             )
             # A graded frame has added what the surface gives off already.
             if grade == none
@@ -1571,6 +1702,9 @@ pub fn draw_deep(
     shaders List[gfx3d.Shader] = [],
     count int = 0,
     eye float = 1.0,
+    glass List[float] = [],
+    glass_px List[u8] = [],
+    glass_depth List[float] = [],
 )(List[u8], List[float])
     requires w > 0 and h > 0
     # The camera's matrix, shaken in frame `count` of smoothing (std.gfx3d.70).
@@ -1682,6 +1816,9 @@ pub fn draw_deep(
                     curve: curve,
                     pools: scene.puddle_block(),
                     drops: scene.ring_block(),
+                    glass: glass,
+                    glass_px: glass_px,
+                    glass_depth: glass_depth,
                 )
     if block := creases
         occlude(mut px, depth, block, w, h)

@@ -1382,6 +1382,27 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 rippling += 1
     print("rings: {ringed_apart} of 65536 pixels differ from the processor's {ringed_apart < 2500}")
     print("rings change the picture: {rippling > 200}")
+    # And the puddles mirroring the frame before (std.gfx3d.84): still
+    # water, so that only what is mirrored differs.
+    game.puddles = gfx3d.Puddles(amount: 0.5, size: 1.5)
+    game.mirror_frame = gfx3d.MirrorFrame()
+    mut glassy := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        glassy = gpu.render(game, 256, 256)?
+    mut glassy_there := cpu.render(game, 256, 256)?
+    for _ in 0..12
+        glassy_there = cpu.render(game, 256, 256)?
+    mut glassy_apart := 0
+    mut mirrored := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(glassy.pixel(x, y), glassy_there.pixel(x, y))
+                glassy_apart += 1
+            if glassy.pixel(x, y) != pooled.pixel(x, y)
+                mirrored += 1
+    print("reflections: {glassy_apart} of 65536 pixels differ from the processor's {glassy_apart < 2500}")
+    print("reflections change the picture: {mirrored > 200}")
+    game.mirror_frame = none
 
 ## A pillar, a box and a pane of glass around two lamps with halos
 ## (std.gfx3d.59), over the background, with fog and a grade, and with the
