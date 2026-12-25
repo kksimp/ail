@@ -1,0 +1,138 @@
+# std.regex.31 (ADR 1743): `captures_all`, and the searches that start from a
+# character every match holds or from an exact pair of first characters. The
+# expected matches of the generated texts come from how the text is built,
+# not from the regex engine.
+use std.regex
+
+struct Tok
+    text str
+    ## Character offsets in `text` where a match starts, and each match's length.
+    at List[int]
+    len List[int]
+
+fn next(seed int) int
+    (seed * 1103515245 + 12345) % 2147483648
+
+## A text of `n` tokens from `toks` separated by `sep`, with the starts and
+## lengths of the matches in it.
+fn build(toks List[Tok], sep str, n int, seed0 int)(str, List[int], List[int])
+    mut parts := List[str]()
+    mut starts := List[int]()
+    mut lens := List[int]()
+    mut seed := seed0
+    mut pos := 0
+    for _ in 0..n
+        seed = next(seed)
+        t := toks[(seed / 65536) % toks.len()]
+        for k in 0..t.at.len()
+            starts.push(pos + t.at[k])
+            lens.push(t.len[k])
+        parts.push(t.text)
+        pos += t.text.len() + sep.len()
+    (parts.join(sep), starts, lens)
+
+fn check(name str, re regex.Regex, text str, starts List[int], lens List[int])
+    found := re.find_all(text)
+    caps := re.captures_all(text)
+    mut bad := 0
+    if found.len() != starts.len() or caps.len() != starts.len()
+        bad += 1
+    else
+        for k in 0..starts.len()
+            if found[k].start != starts[k] or found[k].end != starts[k] + lens[k]
+                bad += 1
+            if caps[k].start != starts[k] or caps[k].end != starts[k] + lens[k]
+                bad += 1
+            if (caps[k].groups[0] else "") != found[k].text
+                bad += 1
+    print("{name}: {starts.len()} matches, bad {bad}")
+
+fn main() !
+    # The API.
+    re := regex.compile(r"(?P<key>[a-z]+)=(\d+)?")?
+    for c in re.captures_all("a=1, bc=, d=22")
+        print("{c.start} {c.end} {c.named["key"]} {c.groups[2] else "-"} {c.groups.len()}")
+    print(re.captures_all("none here").len())
+    print(regex.captures_all(re, "x=7")[0].groups)
+    # Empty matches, as `find_all` (std.regex.6).
+    for c in regex.compile(r"a*")?.captures_all("baac")
+        print("{c.start}-{c.end}")
+    # Positions count characters.
+    for c in regex.compile(r"(\d)@")?.captures_all("é1@ ñé2@")
+        print("{c.start} {c.end} {c.groups[1] else "?"}")
+    # A pattern made without `compile` is compiled at its first use.
+    lazy := regex.Regex(pat: r"(b)(c)?")
+    print(lazy.captures_all("abcb").len())
+
+    # A required `@` behind letters and digits.
+    mail := regex.compile(r"([a-z]+)([0-9]+)@([a-z]+)\.(com|org)")?
+    mails := [
+        Tok(text: "hello", at: [], len: []),
+        Tok(text: "bob12@site.org", at: [0], len: [14]),
+        Tok(text: "x1@y.com,", at: [0], len: [8]),
+        Tok(text: "12@site.org", at: [], len: []),
+        Tok(text: "bob@site.org", at: [], len: []),
+        Tok(text: "bob12@site.net", at: [], len: []),
+        Tok(text: "Zed9@a.com", at: [1], len: [9]),
+        Tok(text: "a1@b.comc22@d.orgx", at: [0, 8], len: [8, 9]),
+        Tok(text: "@", at: [], len: []),
+        Tok(text: "é7@q.org", at: [], len: []),
+        Tok(text: "éa7@q.org", at: [1], len: [8]),
+        Tok(text: "4096", at: [], len: []),
+        Tok(text: "a1@b.co", at: [], len: []),
+    ]
+    for sep in [" ", "", "\n  ", "@", "é"]
+        text, starts, lens := build(mails, sep, 400, 7 + sep.len())
+        if sep == ""
+            # Tokens that touch make other matches; only the counts of the two calls are compared.
+            print("mail joined: {mail.find_all(text).len() == mail.captures_all(text).len()}")
+        else
+            check("mail", mail, text, starts, lens)
+    ascii := mails.filter(|t| t.text.len() == t.text.byte_len())
+    text1, starts1, lens1 := build(ascii, " ", 400, 99)
+    check("mail ascii", mail, text1, starts1, lens1)
+
+    # Words that start with a, b or c: the pairs ap, ba, ch.
+    fruit := regex.compile(r"apple|banana|cherry")?
+    words := [
+        Tok(text: "apple", at: [0], len: [5]),
+        Tok(text: "banana", at: [0], len: [6]),
+        Tok(text: "cherry", at: [0], len: [6]),
+        Tok(text: "pineapple", at: [4], len: [5]),
+        Tok(text: "apply", at: [], len: []),
+        Tok(text: "bandana", at: [], len: []),
+        Tok(text: "cherr", at: [], len: []),
+        Tok(text: "cab", at: [], len: []),
+        Tok(text: "ah", at: [], len: []),
+        Tok(text: "bananacherry", at: [0, 6], len: [6, 6]),
+        Tok(text: "a", at: [], len: []),
+        Tok(text: "échapple", at: [3], len: [5]),
+        Tok(text: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", at: [], len: []),
+    ]
+    for sep in [" ", ",", "  \t", "é "]
+        text, starts, lens := build(words, sep, 400, 3 + sep.len())
+        check("fruit", fruit, text, starts, lens)
+    plain := words.filter(|t| t.text.len() == t.text.byte_len())
+    text2, starts2, lens2 := build(plain, " ", 400, 5)
+    check("fruit ascii", fruit, text2, starts2, lens2)
+    # Ends of the text: a first character with nothing after it, and a match in the last bytes.
+    for t in [
+        "a",
+        "xa",
+        "apple",
+        "xxxxxxxxxapple",
+        "xxxxxxxa",
+        "xxxxxxxxa",
+        "xxxxxxxxcherr",
+        "bananab",
+    ]
+        print("{t}: {fruit.find_all(t).len()}")
+    for t in [
+        "@",
+        "a1@",
+        "a1@b.com",
+        "xxxxxxxx a1@b.org",
+        "a1@b.orga1@b.org",
+        "aaaaaaaaaaaaaaaaa1@b.com@",
+    ]
+        print("{t}: {mail.captures_all(t).len()}")

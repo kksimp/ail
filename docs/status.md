@@ -336,6 +336,7 @@ All verified on Linux x86-64 and macOS ARM64.
 - `std.unicode`: normalization, case folding, mark stripping, grapheme clusters (ADR 1256), the bidirectional algorithm (UAX #9, ADR 1379), general category and its class predicates (ADR 1497).
 - `toml.write` and `yaml.write`, and `inf`/`nan` in the TOML and YAML readers (ADR 1257).
 - std.regex scans for a literal prefix before the DFA and the Pike VM (ADR 1263).
+- `re.captures_all(text)`: every match with its groups in one pass (std.regex.31, experimental); the search jumps to a character every match must hold (`@` in an address pattern) and tests the first two characters of a word alternation exactly (ADR 1743).
 - `std.kv`: sorted scans and all-or-nothing batches (ADR 1265).
 - `std.textdiff` gains a word diff and a patience line diff (ADR 1268).
 - `std.db.postgres`: a PostgreSQL client in AIL (ADR 1271).

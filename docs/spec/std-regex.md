@@ -403,3 +403,22 @@ fn main()
     print(regex.find(re, "ab abc abccd"))    # regex.Match(start: 7, end: 12, text: "abccd")
     print(regex.is_match(re, "abab"))        # false
 ```
+
+**std.regex.31** — *(experimental)* `re.captures_all(text)` is every match of `find_all` (std.regex.6) with its groups: a
+`List[Captures]`, left to right, none overlapping, each as `captures` gives it for that match, with positions counted
+from the start of `text`. The text is read once, whatever the number of matches; a program that needs the groups
+of every match takes this in place of `find_all` followed by `captures` on each match's text, which reads every
+match twice and loses the positions. It is also a function with the regex first, as `std.regex.25` says. *(ADR 1743)*
+
+```ail rules=std.regex.31
+use std.regex
+
+fn main() !
+    re := regex.compile(r"(?P<key>[a-z]+)=(\d+)?")?
+    for c in re.captures_all("a=1, bc=, d=22")
+        print("{c.start} {c.end} {c.named["key"]} {c.groups[2] else "-"}")
+    # 0 3 a 1
+    # 5 8 bc -
+    # 10 14 d 22
+    print(re.captures_all("none here").len())   # 0
+```
