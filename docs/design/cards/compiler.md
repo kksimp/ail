@@ -16,7 +16,7 @@ tests: 15 (`ail test` lists them)
 
 ## cheader (55 items)
 
-## check (732 items)
+## check (756 items)
 
 ## checktests (30 items)
 
@@ -42,7 +42,7 @@ tests: 15 (`ail test` lists them)
 
 ## load (199 items)
 
-## mir (1834 items)
+## mir (1861 items)
 
 ## msl (55 items)
 
