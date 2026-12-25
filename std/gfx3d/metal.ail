@@ -4449,13 +4449,20 @@ fn Metal.run(
     shadows := scene.light.shadows
     if shadows
         scene.reach(mut self.places, meshes)
-    spans := if shadows then self.places.reach else none
     c1 := time.mono_ns()
     self.seen.clear()
     self.places.seen_into(mut self.seen, self.order, scene.camera.sight())
     # Shadows are planned from `self.order`: a hidden item still casts one.
     self.hider.hide(scene, mut self.seen, self.places, meshes)
-    casters := scene.casters(self.order, boxes, bent, placed: self.places, spans: spans)
+    # `self.places.reach` goes as it is: `spans := if shadows then self.places.reach else none`
+    # made a copy of it, 48 bytes an item, every frame.
+    casters := if shadows then scene.casters(
+        self.order,
+        boxes,
+        bent,
+        placed: self.places,
+        spans: self.places.reach,
+    ) else scene.casters(self.order, boxes, bent, placed: self.places)
     self.lamps_now = scene.lamps_in_order()
     if shadows and self.keeps_lamps
         # A lamp that still casts keeps its squares of the map.
@@ -4499,9 +4506,15 @@ fn Metal.run(
         meshes,
         boxes: boxes,
         placed: self.places,
-        spans: spans,
+        spans: self.places.reach,
     ) else gfx3d.identity()
-    squares := scene.shadow_squares(lm, meshes, boxes: boxes, placed: self.places, spans: spans)
+    squares := if shadows then scene.shadow_squares(
+        lm,
+        meshes,
+        boxes: boxes,
+        placed: self.places,
+        spans: self.places.reach,
+    ) else scene.shadow_squares(lm, meshes, boxes: boxes, placed: self.places)
     slots := gfx3d.shadow_slots(squares, flip: true)
     # The shadow map has its own command buffer, so that its GPU time is known.
     mut first_command := command
