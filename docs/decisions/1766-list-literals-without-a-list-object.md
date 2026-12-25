@@ -15,7 +15,14 @@ A struct keeps a `List[T]` field's length, room and elements in its own slots (m
 literal that fills such a field was still built as a list of its own first:
 
 ```ail fragment
-small.push(Thing(x: 1.0, name: "", kids: [i], tag: f))
+struct Thing
+    x float
+    name str
+    kids List[int]
+    tag int
+
+mut small := List[Thing]()
+small.push(Thing(x: 1.0, name: "", kids: [1], tag: 2))
 ```
 
 became a list object (`rt.list_news`), a push for each element, three loads of its words into the struct,
