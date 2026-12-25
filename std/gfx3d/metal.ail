@@ -4076,16 +4076,23 @@ fn Metal.start_main(self, enc int, scene gfx3d.Scene)
 ## the lamps it has (std.gfx3d.87).
 fn Metal.hold_many(mut self, most int)
     # The lamps that count: a scene's first `most` (`Scene.lamp_limit`).
-    mut counted := self.lamps_now
-    if counted.len() > most
-        counted = counted.slice(0, most)
-    if self.many != 0 and self.many_for == counted
-        return
+    # Compared where they are: the list is copied only when the block is
+    # made again, not in every frame.
+    count := if self.lamps_now.len() > most then most else self.lamps_now.len()
+    if self.many != 0 and self.many_for.len() == count
+        mut same := true
+        for i in 0..count
+            if self.many_for[i] != self.lamps_now[i]
+                same = false
+                break
+        if same
+            return
     if self.many == 0
         # MTLResourceStorageModeShared is 0.
         self.many = msg2(self.device, "newBufferWithLength:options:", gfx3d.MANY_FOURS * 16, 0)
         if self.many == 0
             return
+    counted := self.lamps_now.slice(0, count)
     # One push of the whole block: a lamp that moves makes it every frame.
     mut packed := List[u8]()
     packed.push_f32s_le([v.to_f32() for v in gfx3d.many_block(counted)])
