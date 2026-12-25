@@ -1,0 +1,68 @@
+# own.uniq.7: assigning to a unique variable releases what it held, and the new value is released
+# where the variable's block ends, whichever way that end is reached.
+unique struct Res
+    n int
+
+impl Drop for Res
+    fn drop(mut self)
+        print("  drop {self.n}")
+
+fn res(n int) Res
+    Res(n: n)
+
+fn in_if(z int)
+    print("in_if {z}")
+    mut r := res(z)
+    if z > 10
+        r = res(z + 100)
+        inner := res(3)
+        print("  inner {inner.n}")
+    print("  end")
+
+fn in_else_if(z int)
+    print("in_else_if {z}")
+    mut r := res(z)
+    if z > 10
+        print("  large")
+    else
+        if z > 5
+            r = res(z + 100)
+    print("  end")
+
+fn in_opened(z int)
+    print("in_opened {z}")
+    mut spare := [res(z + 1)]
+    mut r := res(z)
+    if z > 10
+        if p := spare.pop()
+            r = res(p.n + 100)
+    print("  end")
+
+fn in_loop(z int)
+    print("in_loop {z}")
+    mut r := res(z)
+    for i in 0..3
+        if i == z
+            break
+        if i == 1
+            continue
+        r = res(z + 10 * (i + 1))
+    print("  end {r.n}")
+
+fn in_match(z int) int
+    print("in_match {z}")
+    mut r := res(z)
+    match z
+        1 => r = res(100)
+        2 => return r.n
+        _ => print("  other")
+    r.n
+
+fn main()
+    for z in [1, 7, 12]
+        in_if(z)
+        in_else_if(z)
+        in_opened(z)
+    for z in 0..4
+        in_loop(z)
+        print("  gave {in_match(z)}")

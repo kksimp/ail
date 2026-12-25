@@ -68,6 +68,14 @@ API double mix14(int32_t a, double b, uint8_t c, int64_t d, float e, int16_t f, 
                  bool h, int64_t i, int32_t j, double k, int8_t l, uint16_t m, const int64_t *p) {
     return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + (h ? 8 : 0) + i * 9 + j * 10 + k * 11 + l * 12 + m * 13 + p[1] * 14;
 }
+/* Thirteen integer-like and eight floating-point parameters, the last of them narrow. */
+API double both21(int64_t i1, double d1, int64_t i2, double d2, int64_t i3, double d3, int64_t i4, double d4,
+                  int64_t i5, double d5, int64_t i6, double d6, int64_t i7, int64_t i8,
+                  int8_t i9, float f7, uint16_t i10, float f8, int32_t i11, int64_t i12, bool i13) {
+    return i1 + 2 * d1 + 3 * i2 + 4 * d2 + 5 * i3 + 6 * d3 + 7 * i4 + 8 * d4 + 9 * i5 + 10 * d5 + 11 * i6 +
+           12 * d6 + 13 * i7 + 14 * i8 + 15 * i9 + 16 * f7 + 17 * i10 + 18 * f8 + 19 * i11 + 20 * i12 +
+           21 * (i13 ? 1 : 0);
+}
 /* The shape of cblas_sgemm: twelve integer-like and two float parameters. */
 API float sgemm_like(int order, int ta, int tb, int m, int n, int k, float alpha,
                      const int32_t *a, int lda, const int32_t *b, int ldb, float beta, int32_t *c, int ldc) {

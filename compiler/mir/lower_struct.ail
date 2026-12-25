@@ -366,6 +366,8 @@ fn Lower.assign_member(
     pos ast.Pos,
     at ast.Pos,
 )
+    if self.assign_after_rhs(ast.Expr.Member(recv, name, pos), op, value, at)
+        return
     held := lower_value(recv, none) else return
     r := deref_use(held, pos)
     if xs := tuple_elems(r.ty)
@@ -528,7 +530,10 @@ fn Lower.gen_copies(mut self)
                 continue
             done.add(name)
             more = true
-            self.gen_copy(name, copy_tys[name])
+            if name.starts_with("copy.arg.")
+                self.gen_arg_copy(name, copy_tys[name])
+            else
+                self.gen_copy(name, copy_tys[name])
 
 fn Lower.gen_copy(mut self, name str, t Ty)
     x := begin_fn(name, t, [t])[0]

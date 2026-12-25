@@ -1,0 +1,49 @@
+# type.map.3, ADR 0131: the list, map or field that a statement changes is reached after its
+# arguments, also when it is the function given to a built-in method, a comprehension, a text or a
+# literal among them that replaces it.
+struct In
+    xs List[int]
+    ts List[str]
+    ls List[List[int]]
+    ms List[Map[str, int]]
+    n int
+
+struct S
+    of In
+
+fn In.times(mut self, k int, f fn() int)
+    for _ in 0..k
+        self.xs.push(f())
+
+fn reset(c ref S) int
+    c.of = In(xs: [1, 1], ts: ["t"], ls: [], ms: [], n: c.of.n + 1)
+    c.of.n
+
+fn main()
+    c := ref S(of: In(xs: [], ts: [], ls: [], ms: [], n: 0))
+    d := ref S(of: In(xs: [], ts: [], ls: [], ms: [], n: 0))
+    ones := [5]
+    c.of.xs.push(ones.map(|a| a + reset(c)).sum())
+    print(c.of)
+    c.of.xs.push([reset(c) for _ in 0..2].len())
+    print(c.of)
+    c.of.xs.push([a for a in [reset(c), 40]].len())
+    print(c.of)
+    c.of.xs.push([a for a in ones if reset(c) > 0].len())
+    print(c.of)
+    c.of.ts.push("n is {reset(c)}")
+    print(c.of)
+    c.of.ts.push("n is {reset(c):03}")
+    print(c.of)
+    c.of.ls.push([reset(c), 3])
+    print(c.of)
+    c.of.ms.push({"k": reset(c)})
+    print(c.of)
+    c.of.xs[0] = ones.fold(0, |a, b| a + b + reset(c))
+    print(c.of)
+    c.of.xs[1] += ones.fold(0, |a, b| a + b + reset(c))
+    print(c.of)
+    # A function literal that a method of the program calls: the method has its receiver by then.
+    c.of.times(2, || reset(d))
+    print(c.of)
+    print(d.of.n)
