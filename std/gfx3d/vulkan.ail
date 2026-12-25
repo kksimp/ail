@@ -659,8 +659,6 @@ pub struct Vulkan
     ## its records written last to first (`cut_ready`).
     cut_runs List[int] = []
     cut_backs List[int] = []
-    ## What `back_triangles` copied from in the frame before.
-    cut_staged List[Block] = []
     cut_color int = 0
     cut_color_mask int = -1
     cut_first int = -1
@@ -2144,8 +2142,8 @@ fn Vulkan.own(mut self, mut made List[Loaded], staging Block) ! VulkanError
     mut from := 0
     for k in 0..made.len()
         size := made[k].bytes
-        # TRANSFER_DST is 2, VERTEX_BUFFER 0x80, INDEX_BUFFER 0x40.
-        buffer, memory := own_block(self.device, self.physical, size, 0xc2)?
+        # TRANSFER_SRC is 1 (`back_triangles`), TRANSFER_DST 2, VERTEX_BUFFER 0x80, INDEX_BUFFER 0x40.
+        buffer, memory := own_block(self.device, self.physical, size, 0xc3)?
         i64_at(region, 0, from)
         i64_at(region, 8, 0)
         i64_at(region, 16, size)
@@ -2254,8 +2252,8 @@ fn Vulkan.pass_on(mut self, mut b Batch) ! VulkanError
     while b.copied < b.fed and j < b.forms.len()
         size := b.forms[j].bytes
         if b.buffer == 0
-            # TRANSFER_DST is 2, VERTEX_BUFFER 0x80, INDEX_BUFFER 0x40.
-            buffer, memory := own_block(self.device, self.physical, size, 0xc2)?
+            # TRANSFER_SRC is 1 (`back_triangles`), TRANSFER_DST 2, VERTEX_BUFFER 0x80, INDEX_BUFFER 0x40.
+            buffer, memory := own_block(self.device, self.physical, size, 0xc3)?
             b.buffer = buffer
             b.memory = memory
         upto := b.fed.min(b.base + size)
@@ -2965,20 +2963,9 @@ fn Vulkan.cut_ahead(self, scene gfx3d.Scene, plan gfx3d.Plan, lamps bool) bool
 ## is drawn last. The runs are listed in `cut_runs`; a run of several items
 ## gets its records once more behind the frame's, last to first; a mesh gets
 ## its triangles last to first in a buffer of its own, once.
-fn Vulkan.cut_ready(
-    mut self,
-    meshes List[gfx3d.Mesh],
-    scene gfx3d.Scene,
-    plan gfx3d.Plan,
-) ! VulkanError
+fn Vulkan.cut_ready(mut self, scene gfx3d.Scene, plan gfx3d.Plan) ! VulkanError
     self.cut_runs.clear()
     self.cut_backs.clear()
-    # The frame that read them is over (`finish`, as a frame starts).
-    for old in self.cut_staged
-        unsafe
-            vkDestroyBuffer(self.device, old.buffer, 0)
-            vkFreeMemory(self.device, old.memory, 0)
-    self.cut_staged.clear()
     if not self.cut_ahead(scene, plan, true)
         return
     mut again := List[u8]()
@@ -2987,8 +2974,8 @@ fn Vulkan.cut_ready(
         if run.item < 0 or not cut_plain(scene.items[run.item], run)
             continue
         mesh := scene.items[run.item].mesh
-        if self.loaded[mesh].back == 0 and mesh < meshes.len()
-            self.back_triangles(mesh, meshes[mesh])?
+        if self.loaded[mesh].back == 0
+            self.back_triangles(mesh)?
         self.cut_runs.push(k)
         if run.count == 1
             self.cut_backs.push(run.first)
@@ -3014,32 +3001,27 @@ fn Vulkan.cut_ready(
         copy_bytes(held.map + plan.records.len(), again)
 
 ## Puts the triangles of mesh `handle` last to first in a buffer of its own, in
-## the GPU's memory. Called while the frame's commands are recorded.
-fn Vulkan.back_triangles(mut self, handle int, mesh gfx3d.Mesh) ! VulkanError
+## the GPU's memory: copied there from the mesh's own buffer, one piece a
+## triangle, since the program's list of them may be let go by now
+## (std.gfx3d.75). Called while the frame's commands are recorded, before any
+## pass of it; the copy is one of those commands.
+fn Vulkan.back_triangles(mut self, handle int) ! VulkanError
     count := self.loaded[handle].count
-    if count == 0
+    triangles := count / 3
+    if triangles == 0
         return
-    mut data := List[u8]()
-    data.reserve(count * 4)
-    for t in 0..count / 3
-        for corner in 0..3
-            v := mesh.indices[count - 3 - 3 * t + corner]
-            data.push((v & 255).to_u8())
-            data.push(((v >> 8) & 255).to_u8())
-            data.push(((v >> 16) & 255).to_u8())
-            data.push(((v >> 24) & 255).to_u8())
-    # TRANSFER_SRC is 1; TRANSFER_DST 2 with INDEX_BUFFER 0x40.
-    staging := block(self.device, self.physical, data.len(), 1)?
-    copy_bytes(staging.map, data)
-    buffer, memory := own_block(self.device, self.physical, data.len(), 0x42)?
-    region := rec(24)
-    i64_at(region, 16, data.len())
-    # The frame's commands are being recorded, before any pass of it: the copy
-    # is one of them, and its source is let go when the next frame starts.
+    # TRANSFER_DST 2 with INDEX_BUFFER 0x40.
+    buffer, memory := own_block(self.device, self.physical, count * 4, 0x42)?
+    # VkBufferCopy: where from, where to, how many bytes. An index is 4 bytes.
+    regions := rec(24 * triangles)
+    from := self.loaded[handle].starts[4]
+    for t in 0..triangles
+        i64_at(regions, 24 * t, from + 12 * (triangles - 1 - t))
+        i64_at(regions, 24 * t + 8, 12 * t)
+        i64_at(regions, 24 * t + 16, 12)
     unsafe
-        vkCmdCopyBuffer(self.command, staging.buffer, buffer, 1, region)
-    release(region)
-    self.cut_staged.push(staging)
+        vkCmdCopyBuffer(self.command, self.loaded[handle].indices, buffer, triangles, regions)
+    release(regions)
     self.loaded[handle].back = buffer
     self.loaded[handle].back_memory = memory
 
@@ -3844,7 +3826,7 @@ pub fn Vulkan.draw(
     plan := self.plan(scene)?
     c3 := time.mono_ns()
     self.choose_lit(scene)?
-    self.cut_ready(meshes, scene, plan)?
+    self.cut_ready(scene, plan)?
     if needs_frame(scene, plan, self.uses_now) or scene.shafts()
         self.set_lamps(scene, squares, lm)?
     if scene.light.shadows
@@ -6063,7 +6045,7 @@ pub fn Vulkan.present(
     self.uses_now = scene.item_uses()
     plan := self.plan(scene)?
     self.choose_lit(scene)?
-    self.cut_ready(meshes, scene, plan)?
+    self.cut_ready(scene, plan)?
     if needs_frame(scene, plan, self.uses_now) or scene.shafts()
         self.set_lamps(scene, squares, lm)?
     if scene.light.shadows
