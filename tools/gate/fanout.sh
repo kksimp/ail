@@ -55,6 +55,8 @@ cmd_build() {
   t0=$(now)
   # Never publish a CLI that was here before: a `.native/ail` put in place by hand, or by `shard` for another head, passes
   # `./ail`'s staleness test when it is newer than the sources. A checksum that matches nothing makes `./ail` rebuild it.
+  # The caller's environment must not skip that test or name another compiler either.
+  unset AIL_NATIVE_FRESH AIL_NATIVE_COMPILER
   mkdir -p .native && echo "fanout build" >.native/ail.src || die "can't write .native"
   # Stage 0 to stage 1 CLI: the seed builds .native/ail from this head's sources; the build of arith.ail is also the
   # "native binaries start" check that mac-gate.sh makes.
