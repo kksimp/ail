@@ -713,8 +713,9 @@ pub struct Vulkan
     cut_first int = -1
     ## Whether the cut-outs' exact depth is drawn again after their colors
     ## (`Kind.CutAfter`): 1 always, 0 never (`AIL_3D_CUT_EXACT`), -1 when the
-    ## frame needs it, which no frame does yet. It cost a third of a
-    ## millisecond of a village's frame on an RTX 3070.
+    ## frame needs it, which is when it is mirrored in the next
+    ## (`Scene.mirror_frame`). It cost a third of a millisecond of a village's
+    ## frame on an RTX 3070.
     cut_exact int = -1
     ## The mesh of the sky's square (`gfx3d.sky_square`), -1 before a renderer
     ## has one, and the sky of the frame being drawn: the item of the run
@@ -3773,6 +3774,9 @@ fn Vulkan.record(
         vkCmdPushConstants(cb, layout, 0x11, 0, 128, push)
         # Whether the cut-outs' depth goes first, and whether it has.
         deep := self.cut_runs.len() > 0 and self.cut_ahead(scene, lamps)
+        ## The frame mirrored in the next reads this frame's depth, so it gets
+        ## the cut-outs' exact depth after their colors (`cut_exact`).
+        exact := self.cut_exact == 1 or (self.cut_exact < 0 and scene.mirror_frame != none)
         # The order of the runs: as planned, but with those cut-outs' colors
         # together where the first of them stood, last to first.
         mut turn := List[int]()
@@ -3862,7 +3866,7 @@ fn Vulkan.record(
                     draws += 1
                 current = 0
                 on_mesh = -1
-            if deepened and not settled and self.cut_exact == 1 and rear < 0
+            if deepened and not settled and exact and rear < 0
                 # Their colors are drawn: now their exact depth, for what is
                 # drawn after them and for what reads the frame's depth.
                 settled = true
@@ -4042,7 +4046,7 @@ fn Vulkan.record(
                 vkCmdDrawIndexed(cb, self.loaded[item_mesh].count, run.count, 0, 0, run.first)
             draws += 1
             indices += self.loaded[item_mesh].count * run.count
-        if deepened and not settled and self.cut_exact == 1
+        if deepened and not settled and exact
             settled = true
             vkCmdBindPipeline(cb, 0, self.cut_after)
             for at in self.cut_runs
