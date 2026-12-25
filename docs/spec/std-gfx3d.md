@@ -2153,6 +2153,40 @@ fn main()
     print(gfx3d.rain_slot(square)[11])
 ```
 
+**std.gfx3d.86** — A lamp with `PointLight.towards`, `none` by default, is a
+cone of light: `towards` is the way it points, of any length, and its light
+at a place (std.gfx3d.33) is multiplied by `cone_share(lamp.cone(), l)`, with
+`l` the unit vector from the place to the lamp. That is 1 within `inner`
+(20) degrees of `towards`, 0 from `outer` (30) degrees on, and between them
+`t * t` with `t = (cos(angle) - cos(outer)) / (cos(inner) - cos(outer))`;
+the divisor is at least 0.0001, and both angles are kept from 0 to 179.
+`lamp.cone()` is the four floats `ax, ay, az, b` the renderers have for it,
+so that the share is `(b - l.dot(a))` kept from 0 to 1, squared: `a` is the
+unit vector of `towards` times `1 / (cos(inner) - cos(outer))` and `b` is
+`-cos(outer)` times the same; a lamp without `towards`, or with one of no
+length, has `(0, 0, 0, 1)`. The share counts for the lamp's diffuse light,
+its highlight and its mirrored part (std.gfx3d.81) alike. The lamp's shadows
+(std.gfx3d.58), its halo (std.gfx3d.59) and the fog it lights are as for a
+lamp that shines all round. A scene whose lamps have no `towards`,
+`Scene.coned()` false, is drawn by shaders without this code
+(`EXTRA_CONES`), as before to the bit; the renderers agree on a cone as
+closely as on lamps. *(ADR 1783)*
+
+```ail rules=std.gfx3d.86
+use std.gfx3d
+
+fn main()
+    lamp := gfx3d.PointLight(
+        at: gfx3d.v3(0.0, 3.0, 0.0),
+        towards: gfx3d.v3(0.0, -1.0, 0.0),
+        inner: 20.0,
+        outer: 40.0,
+    )
+    print(gfx3d.cone_share(lamp.cone(), 0.0, 1.0, 0.0))
+    print(gfx3d.cone_share(lamp.cone(), 1.0, 0.0, 0.0))
+    print(gfx3d.PointLight(at: gfx3d.v3(0.0, 3.0, 0.0)).cone())
+```
+
 **std.gfx3d.73** — `renderer.set_load_limit(ms)` sets the most milliseconds
 of a frame that go to handing new meshes to the GPU. With the limit 0, as at
 the start, a frame first hands over every mesh added since the last one. With a

@@ -1421,6 +1421,37 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
     print("rain cover: {roofed_apart} of 65536 pixels differ from the processor's {roofed_apart < 2500}")
     print("rain cover changes the picture: {drier > 100}")
     game.rain_cover = none
+    # And lamps that are cones of light (std.gfx3d.86): one straight down,
+    # one aslant, one all round.
+    held := game.light.points
+    game.light.points = [
+        gfx3d.PointLight(at: gfx3d.v3(-1.5, 3.0, 0.5), color: 0xffd0a0, strength: 3.0, reach: 9.0),
+        gfx3d.PointLight(at: gfx3d.v3(1.5, 3.0, 0.5), color: 0xa0d0ff, strength: 3.0, reach: 9.0),
+        gfx3d.PointLight(at: gfx3d.v3(0.0, 1.0, 3.0), color: 0x60ff60, strength: 1.0, reach: 5.0),
+    ]
+    mut round := gpu.render(game, 256, 256)?
+    for _ in 0..3
+        round = gpu.render(game, 256, 256)?
+    game.light.points[0].towards = gfx3d.v3(0.0, -1.0, 0.0)
+    game.light.points[1].towards = gfx3d.v3(-1.0, -1.0, -0.5)
+    game.light.points[1].inner = 10.0
+    game.light.points[1].outer = 45.0
+    print("cones: on {game.coned()}")
+    mut coned := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        coned = gpu.render(game, 256, 256)?
+    coned_there := cpu.render(game, 256, 256)?
+    mut coned_apart := 0
+    mut darker := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(coned.pixel(x, y), coned_there.pixel(x, y))
+                coned_apart += 1
+            if coned.pixel(x, y) != round.pixel(x, y)
+                darker += 1
+    print("cones: {coned_apart} of 65536 pixels differ from the processor's {coned_apart < 2500}")
+    print("cones change the picture: {darker > 1000}")
+    game.light.points = held
 
 ## A pillar, a box and a pane of glass around two lamps with halos
 ## (std.gfx3d.59), over the background, with fog and a grade, and with the

@@ -68,7 +68,7 @@ SHADERS := """
     struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
     struct Skin \{ float4 joints; float4 weights; };
     struct Bent \{ float4 at; float3 n; };
-    struct Lamp \{ float4 at; float4 color; };
+    struct Lamp \{ float4 at; float4 color; float4 cone; };
     struct V \{ float4 pos [[position]]; float3 n; float3 s; float2 uv; float3 world;
                float4 mat [[flat]]; float4 color [[flat]]; float3 dir [[flat]]; float3 tint;
                float3 ambient [[flat]]; float3 sun [[flat]]; };
@@ -612,6 +612,12 @@ SHADERS := """
                 float facing = dot(n, l);
                 if (facing <= 0.0 && through <= 0.0) continue;
                 float fade = (1.0 - far / reach) * (1.0 - far / reach);
+                if ((fx_set & 32768) != 0) \{
+                    // A cone of light (std.gfx3d.86, gfx3d.cone_share).
+                    float within = saturate(lamps[k].cone.w - dot(l, lamps[k].cone.xyz));
+                    if (within <= 0.0) continue;
+                    fade *= within * within;
+                }
                 if ((fx_set & 1) != 0 && k < casting && reach > 0.05) \{
                     // The first lamps cast shadows (std.gfx3d.58): the 9 texels
                     // around the place in the lamp's square that faces it
@@ -1421,8 +1427,8 @@ struct Coming
 ## draws any frame correctly, and those a set of pipelines is told apart by.
 ## Cut-outs are not among them: a solid item with no cut-off has its own
 ## pipeline already.
-FX_FULL := 32767
-FX_TOLD := 32767 - 256
+FX_FULL := 65535
+FX_TOLD := 65535 - 256
 
 ## The mesh pipelines whose shader has the code of only the effects in `mask`
 ## (`gfx3d.Scene.lit_extras`), so that a frame without an effect runs none of
@@ -1927,7 +1933,7 @@ fn pipeline(
     covered bool = false,
     whole bool = false,
     veil bool = false,
-    effects int = 32767,
+    effects int = 65535,
 ) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
     vf := msg1(library, "newFunctionWithName:", ns_string(vertex))
@@ -2959,8 +2965,10 @@ fn lamp_values(points List[gfx3d.PointLight]) List[float]
             (lamp.color % 256).to_float() / 255.0 * k,
             lamp.haloed(),
         ])
+        # Its cone (std.gfx3d.86).
+        out.extend(lamp.cone())
     if out.len() == 0
-        out = [0.0 for _ in 0..8]
+        out = [0.0 for _ in 0..12]
     out
 
 ## The `Frame` of a draw with `alpha`; `lm` is the light's matrix when there are

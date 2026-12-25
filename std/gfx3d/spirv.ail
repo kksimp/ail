@@ -536,10 +536,12 @@ fn mesh_fragment(
         lamps.glassy = (extras & gfx3d.EXTRA_FRAME) != 0
             and (extras & gfx3d.EXTRA_MIRROR) != 0
             and not veiled
+        lamps.cones = (extras & gfx3d.EXTRA_CONES) != 0
         # A veil is not rained on.
         lamps.cover = (extras & gfx3d.EXTRA_COVER) != 0
             and (extras & gfx3d.EXTRA_WET) != 0
             and not veiled
+        lamps.cones_at = cones_member(lamps, veiled)
         # Rings are in puddles and on water.
         lamps.rings = (extras & gfx3d.EXTRA_RINGS) != 0
             and (extras & gfx3d.EXTRA_WET) != 0
@@ -639,6 +641,10 @@ fn mesh_fragment(
         # Three vectors of the block: `gfx3d.rain_slot`.
         m.op(71, [lamps.cover_t, 6, 16])
         m.op(72, [lamps.frame_t, cover_member(lamps), 35, 1776])
+    if lamps.cones
+        # A vector for each lamp: `gfx3d.cone_block`.
+        m.op(71, [lamps.cones_t, 6, 16])
+        m.op(72, [lamps.frame_t, cones_member(lamps, veiled), 35, 1824])
     if lit
         decorate_lamps(mut m, lamps)
         # The normal and roughness maps: binding 0 of sets 2 and 3.
@@ -1825,6 +1831,11 @@ struct Lamps
     glassc List[int] = []
     ## Rain cover (std.gfx3d.85): whether the shader reads it, how open to
     ## the rain the fragment is, its type and its two constants.
+    ## Cones of light (std.gfx3d.86): whether the shader reads them, and
+    ## the type of their part of the block.
+    cones bool = false
+    cones_t int = 0
+    cones_at int = 0
     cover bool = false
     open int = 0
     cover_t int = 0
@@ -1936,7 +1947,7 @@ fn lamp_ids(mut m Module) Lamps
         slots_n: m.id(),
         shafts_t: m.id(),
         slots_at: m.id(),
-        nth: [m.id() for _ in 0..12],
+        nth: [m.id() for _ in 0..14],
         eight: m.id(),
         seven: m.id(),
         sky: [m.id() for _ in 0..7],
@@ -1961,6 +1972,7 @@ fn lamp_ids(mut m Module) Lamps
         glass_n: m.id(),
         glassc: [m.id() for _ in 0..17],
         cover_t: m.id(),
+        cones_t: m.id(),
         coverc: [m.id() for _ in 0..2],
         ringi: [m.id() for _ in 0..8],
     )
@@ -2049,6 +2061,10 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
         members.push(l.cover_t)
         m.op(43, [b.float_t, l.coverc[0], float_bits32(gfx3d.RAIN_EDGE)])
         m.op(43, [b.float_t, l.coverc[1], float_bits32(gfx3d.RAIN_EDGE - 1.0)])
+    if l.cones
+        # After those: at 1824, a vector for each lamp.
+        m.op(28, [l.cones_t, b.v4, l.count])
+        members.push(l.cones_t)
     if l.rings
         for k, v in [
             3.7,
@@ -2575,6 +2591,13 @@ fn glass_behind(mut m Module, b Base, d Depth, l Lamps, inside int, gap int, far
 ## (std.gfx3d.85): after the puddles' and the mirrored frame's.
 fn cover_member(l Lamps) int
     9 + (if l.puddles then 1 else 0) + (if l.glassy then 1 else 0)
+
+## Which member the lamps' cones are (std.gfx3d.86): the last. A veil's
+## shader has the veils' part there and none of the three before.
+fn cones_member(l Lamps, veiled bool) int
+    if veiled
+        return 10
+    cover_member(l) + (if l.cover then 1 else 0)
 
 ## How open to the rain the fragment is (std.gfx3d.85, gfx3d.rain_open): the
 ## share of the texels around its place in the rain's square of the map that
@@ -3142,7 +3165,23 @@ fn lamp_light(
                 held,
                 seen_by,
             ])
-    fade := emit(mut m, 133, b.float_t, [emit(mut m, 133, b.float_t, [near, near]), seen_by])
+    mut fade := emit(mut m, 133, b.float_t, [emit(mut m, 133, b.float_t, [near, near]), seen_by])
+    if l.cones
+        # A cone of light (std.gfx3d.86, gfx3d.cone_share).
+        cone := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, l.nth[l.cones_at], i])])
+        within := emit(mut m, 12, b.float_t, [
+            glsl,
+            43,
+            emit(mut m, 131, b.float_t, [emit(mut m, 81, b.float_t, [cone, 3]), emit(
+                mut m,
+                148,
+                b.float_t,
+                [toward, emit(mut m, 79, b.v3, [cone, cone, 0, 1, 2])],
+            )]),
+            b.zero,
+            b.one,
+        ])
+        fade = emit(mut m, 133, b.float_t, [fade, emit(mut m, 133, b.float_t, [within, within])])
     color := emit(mut m, 142, b.v3, [emit(mut m, 79, b.v3, [given, given, 0, 1, 2]), fade])
     sum := emit(mut m, 61, b.v3, [l.added])
     m.op(62, [l.added, emit(mut m, 129, b.v3, [sum, emit(mut m, 142, b.v3, [color, lit_side])])])

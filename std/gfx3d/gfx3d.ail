@@ -141,6 +141,12 @@ pub struct PointLight
     ## How brightly the air around the lamp glows (std.gfx3d.59): the share of
     ## the lamp's light a sight line straight through it gathers. 0 for none.
     pub halo float = 0.0
+    ## A cone of light (std.gfx3d.86): the way it points, `none` for a lamp
+    ## that shines all round. Within `inner` degrees of that way the light is
+    ## whole, from `outer` degrees on there is none.
+    pub towards Vec3? = none
+    pub inner float = 20.0
+    pub outer float = 30.0
 
 ## The most point lights of a scene; more are left out.
 pub MAX_POINT_LIGHTS := 32
@@ -1259,6 +1265,8 @@ pub EXTRA_RINGS := 4096
 pub EXTRA_FRAME := 8192
 ## Rain is kept off what lies under a roof (std.gfx3d.85).
 pub EXTRA_COVER := 16384
+## A lamp is a cone of light (std.gfx3d.86).
+pub EXTRA_CONES := 32768
 
 ## What `Scene.item_uses` finds: some item needs the lamps' shaders, some
 ## item's texture is also in patches (std.gfx3d.66), some item is a cut-out.
@@ -1323,6 +1331,50 @@ pub fn Scene.lit_extras(self, uses int? = none) int
             out += EXTRA_COVER
     if (found & ITEMS_CUT) != 0
         out += EXTRA_CUTOUTS
+    if self.coned()
+        out += EXTRA_CONES
+    out
+
+# ---- Cones of light (std.gfx3d.86) ----
+
+## The four floats a renderer has for the lamp's cone (std.gfx3d.86): `ax,
+## ay, az, b`, so that the share of the lamp's light at a place is
+## `cone_share`: with `l` the unit vector from the place to the lamp,
+## `(b - l.dot(a))` kept from 0 to 1, squared. `a` is the unit vector of
+## `towards` times `1 / max(cos(inner) - cos(outer), 0.0001)`, and `b` is
+## `-cos(outer)` times the same. A lamp without `towards`, or with one of no
+## length, has (0, 0, 0, 1): its light is whole everywhere.
+pub fn PointLight.cone(self) List[float]
+    way := self.towards else return [0.0, 0.0, 0.0, 1.0]
+    long := way.length()
+    if long <= 0.0
+        return [0.0, 0.0, 0.0, 1.0]
+    wide := self.outer.max(0.0).min(179.0) * 3.14159265358979 / 180.0
+    narrow := self.inner.max(0.0).min(179.0) * 3.14159265358979 / 180.0
+    scale := 1.0 / (narrow.cos() - wide.cos()).max(0.0001)
+    k := scale / long
+    [way.x * k, way.y * k, way.z * k, 0.0 - wide.cos() * scale]
+
+## The share of a lamp's light at a place (std.gfx3d.86): `cone` is
+## `PointLight.cone` and `lx, ly, lz` the unit vector from the place to the
+## lamp.
+pub fn cone_share(cone List[float], lx float, ly float, lz float) float
+    s := (cone[3] - (lx * cone[0] + ly * cone[1] + lz * cone[2])).max(0.0).min(1.0)
+    s * s
+
+## Whether a lamp of the scene that counts is a cone of light.
+pub fn Scene.coned(self) bool
+    for i in 0..self.light.points.len().min(MAX_POINT_LIGHTS)
+        if self.light.points[i].towards != none
+            return true
+    false
+
+## `PointLight.cone` of each of `lamps` that counts, four floats a lamp, in
+## their order.
+pub fn cone_block(lamps List[PointLight]) List[float]
+    mut out := List[float]()
+    for i in 0..lamps.len().min(MAX_POINT_LIGHTS)
+        out.extend(lamps[i].cone())
     out
 
 ## How near the far end of sight the sky is drawn: its depth, of 1.
