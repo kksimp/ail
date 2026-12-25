@@ -2578,11 +2578,21 @@ pub struct MeshShape
     pub starts List[int]
     ## The buffer's size, a multiple of 16.
     pub bytes int
+    ## Where the triangles stand once more, last to first, behind the indices
+    ## (`prepared` with `reversed`); 0 when they do not.
+    pub back int = 0
     pub mapped bool
     pub tinted bool
     pub joints int
 
 pub fn mesh_shape(mesh Mesh) MeshShape
+    if held := mesh.made_ready()
+        return held.form
+    shape_of(mesh, false)
+
+## `mesh_shape` of a mesh not prepared, with room for its triangles last to
+## first when `reversed`.
+fn shape_of(mesh Mesh, reversed bool) MeshShape
     limit := mesh.vertex_count()
     joints := mesh.joint_count()
     mut starts := List[int]()
@@ -2599,9 +2609,13 @@ pub fn mesh_shape(mesh Mesh) MeshShape
     starts.push(at)
     # A stream that is empty still has four bytes behind its start.
     at += mesh.indices.len() * 4 + 4
+    back := if reversed then at else 0
+    if reversed
+        at += mesh.indices.len() * 4
     MeshShape(
         starts: starts,
         bytes: (at + 15) / 16 * 16,
+        back: back,
         mapped: mesh.uvs.len() == limit * 2,
         tinted: mesh.colors.len() == mesh.positions.len(),
         joints: joints,
@@ -2632,9 +2646,11 @@ fn Mesh.sizes(self) List[int]
 ## gives the result to `add_mesh` or `update_mesh`, whose frame then only
 ## copies. Call it last: a mesh whose lists changed length afterwards is
 ## prepared again by the renderer, and one changed without that is drawn as it
-## was when prepared.
-pub fn prepared(mesh Mesh) Mesh
-    form := mesh_shape(mesh)
+## was when prepared. With `reversed` the bytes also hold the triangles last to
+## first, which a renderer needs for a mesh drawn with a cut-off and otherwise
+## makes in the frame that first draws it so (std.gfx3d.75).
+pub fn prepared(mesh Mesh, reversed bool = false) Mesh
+    form := shape_of(mesh, reversed)
     mut cur := MeshFeed()
     mut out := List[u8]()
     out.reserve(form.bytes)
@@ -2748,6 +2764,16 @@ pub fn feed(mesh Mesh, form MeshShape, mut cur MeshFeed, mut out List[u8], room 
             cur.at = to
         else
             out.push_u32_le(0)
+            if form.back > 0
+                # The triangles last to first, each as it was; what is left
+                # of a list that is no whole number of triangles follows.
+                n := mesh.indices.len()
+                for t in 0..n / 3
+                    first := (n / 3 - 1 - t) * 3
+                    for k in first..first + 3
+                        out.push_u32_le(mesh.indices[k] & 4294967295)
+                for k in n / 3 * 3..n
+                    out.push_u32_le(mesh.indices[k] & 4294967295)
             # The next mesh starts on a multiple of 16 bytes.
             while (cur.wrote + out.len() - before) % 16 != 0
                 out.push(0)

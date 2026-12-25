@@ -62,6 +62,11 @@ A buffer and an allocation for each took 0.3 to 0.8 ms of that frame on the RTX 
 the lists now lie one behind the other in buffers of 2 MB, so a new list asks the device for nothing and a world of
 many cut-out meshes stays under its limit on allocations.
 
+What is left in that frame grows with the mesh: one piece of the copy for each triangle, 0.6 ms for 11,000 triangles
+on the RTX 3070, most of it the driver's. A game that knows a mesh will be drawn with a cut-off takes it out of the
+frame with `gfx3d.prepared(mesh, reversed: true)` on a task of its own (std.gfx3d.75): the list is then part of the
+mesh's bytes, 12 bytes a triangle more, and the frame makes nothing.
+
 ## A GPU's idle clock
 
 A desktop graphics card with little to do drops to an idle clock. In the first run of this tool the RTX 3070 went

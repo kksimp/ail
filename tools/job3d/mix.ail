@@ -14,7 +14,8 @@
 ## every fifth lies exactly where the one before it does, in red (a single
 ## pass shows none of the red), and each see-through item stands 5 mm behind a cut-out's front, from
 ## 16 m to 50 m away. `swap` replaces five meshes before
-## each frame, which a renderer that keeps something for a mesh must follow. `save` writes the
+## each frame, which a renderer that keeps something for a mesh must follow. `dense` draws each triangle of a mesh twenty times, and `ready` prepares
+## the meshes ahead with their triangles last to first (std.gfx3d.75). `save` writes the
 ## last frame to mix-frame.png, and `compare` says how the last frame differs
 ## from that file: run once with each to compare two settings pixel by pixel.
 use std.fs
@@ -104,7 +105,14 @@ fn main() ! render.RenderError
     leaves := r.add_texture(picture(true)?)
     stone := r.add_texture(picture(false)?)
     # Every item has its own mesh, as a game's have: one draw each.
-    shape := gfx3d.box(8.0, 6.0, 0.2)
+    mut shape := gfx3d.box(8.0, 6.0, 0.2)
+    if words.contains("dense")
+        # Each triangle twenty times, so every pixel of a mesh is a tie within it.
+        one := shape.indices
+        for _ in 0..19
+            shape.indices.extend(one)
+    if words.contains("ready")
+        shape = gfx3d.prepared(shape, reversed: true)
     ties := words.contains("ties")
     shared := r.add_mesh(shape)
     mut items := List[gfx3d.Instance]()
