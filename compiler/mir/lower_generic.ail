@@ -45,9 +45,20 @@ struct Gen
     tsubst Map[str, Ty]
     ## The types of `List[...]` owners of `impl` instances (`List[int]`).
     owner_tys Map[str, Ty]
+    ## Declarations already reported for gen.decl.3.
+    deep Set[str]
 
 fn new_gen() Gen
-    Gen(fns: {}, types: {}, bases: {}, targs: {}, queue: [], tsubst: {}, owner_tys: {})
+    Gen(
+        fns: {},
+        types: {},
+        bases: {},
+        targs: {},
+        queue: [],
+        tsubst: {},
+        owner_tys: {},
+        deep: Set[str](),
+    )
 
 fn generic_names(ps List[ast.GenericParam]) List[str]
     [p.name for p in ps]
@@ -153,6 +164,14 @@ fn Lower.generic_type(mut self, name str, args List[ast.TypeRef]) Ty?
         tys.push(type_of(a)?)
     self.instance_type(g, tys)
 
+## gen.decl.3 (ADR 1776): no program writes a type with this many brackets, so an instance
+## whose name has them means a declaration that asks for a larger instance of itself on every
+## round.
+INSTANCE_BRACKETS := 200
+
+fn instance_too_deep(key str) bool
+    key.count("[") > INSTANCE_BRACKETS
+
 ## Instance `G[A, B]` of generic type `g`, declared on first use.
 fn Lower.instance_type(mut self, g str, tys List[Ty]) Ty?
     gt := gen.types[g]
@@ -163,6 +182,18 @@ fn Lower.instance_type(mut self, g str, tys List[Ty]) Ty?
         return Ty.Struct(key)
     if enums.contains(key)
         return Ty.Enum(key)
+    if instance_too_deep(key)
+        if not gen.deep.contains(g)
+            gen.deep.add(g)
+            at := if s := gt.sdecl then s.pos elif e := gt.edecl then e.pos else ast.Pos(
+                line: 0,
+                col: 0,
+            )
+            problem(
+                at,
+                "`{g}` uses itself with a larger type argument each time, so it has no end (gen.decl.3)",
+            )
+        return none
     gen.bases[key] = g
     gen.targs[key] = tys
     mut binds := Map[str, Ty]()
@@ -464,6 +495,15 @@ fn Lower.instance(mut self, key str, f ast.FnDecl, binds Map[str, Ty], owner str
 fn Lower.instance_sig(mut self, key str, f ast.FnDecl, binds Map[str, Ty], owner str, k int) Sig?
     if s := sigs.get(key)
         return s
+    if instance_too_deep(key)
+        if not gen.deep.contains(f.name)
+            gen.deep.add(f.name)
+            problem(
+                f.pos,
+                "`{f.name}` calls itself with a larger type argument each time, so it would need a copy for every one (gen.decl.3)",
+            )
+        fn_failed = true
+        return none
     if bad.contains(key)
         fn_failed = true
         return none
