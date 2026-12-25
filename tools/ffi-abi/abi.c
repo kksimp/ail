@@ -4,6 +4,8 @@
    by run.sh; tools/ffi-abi/abi.ail calls it and abi.out is the expected text. */
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 #ifdef _WIN32
 #define API __declspec(dllexport)
@@ -84,3 +86,20 @@ API float sgemm_like(int order, int ta, int tb, int m, int n, int k, float alpha
     c[0] = s;
     return order * 1 + ta * 2 + tb * 3 + m * 4 + n * 5 + k * 6 + lda * 7 + ldb * 8 + ldc * 9 + alpha * s + beta;
 }
+
+/* C functions from several threads at once (ffi.load.4, ADR 1787; threads.ail). */
+/* Per-thread state: its address differs between threads the C library knows. */
+static _Thread_local int64_t thr_cell;
+API int64_t thr_state(void) { thr_cell += 1; return (int64_t)(intptr_t)&thr_cell; }
+/* The allocator keeps a cache per thread. */
+API int64_t thr_churn(int64_t n) {
+    char *p = malloc(24 + (size_t)(n & 63));
+    if (!p) return -1;
+    memset(p, (int)n, 24);
+    int64_t r = p[3] & 1;
+    free(p);
+    return r;
+}
+/* Eight functions for first calls. */
+#define THR_FIRST(k) API int64_t thr_first##k(int64_t n) { return n + k; }
+THR_FIRST(0) THR_FIRST(1) THR_FIRST(2) THR_FIRST(3) THR_FIRST(4) THR_FIRST(5) THR_FIRST(6) THR_FIRST(7)

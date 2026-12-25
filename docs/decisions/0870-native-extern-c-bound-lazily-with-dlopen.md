@@ -1,6 +1,6 @@
 # 0870. A native `extern c fn` outside the libc subset binds lazily with `dlopen` and `dlsym`
 
-- **Status:** Accepted
+- **Status:** Accepted; point 4 amended by [ADR 1787](1787-c-library-threads-for-programs-that-bind-c.md) (the first call may come from any thread)
 - **Date:** 2026-10-24
 - **Decided by:** AI (delegated, ADR 0076), as the integrator specified in item 279
 - **Topic:** 14 — FFI; 23 — Compiler architecture
