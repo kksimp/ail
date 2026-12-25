@@ -1,0 +1,79 @@
+# own.ref.2 for function values: which functions copy a `ref` is settled over the whole program,
+# so it does not depend on the order of the functions; a generic function is judged by the types
+# the program uses for its parameters; function types are compared at every depth.
+struct Box
+    n int
+
+struct H[T]
+    f fn(List[T]) int
+
+struct Q[T]
+    f fn(T?) int
+
+struct Job
+    id int
+    f fn() int
+
+fn call0(f fn() int) int
+    f()
+
+fn on_h(h H[int]) int
+    (h.f)([1])
+
+fn on_q(h Q[int]) int
+    (h.f)(1)
+
+fn drain(jobs Channel[Job]) int
+    mut n := 0
+    for j in jobs
+        n += (j.f)()
+    n
+
+## Checked before `late_make`, whose literal copies the `ref`.
+fn late_wrap(g fn(int) int) fn() int
+    || g(1)
+
+fn main()
+    c := ref Box(n: 3)
+    a := spawn call0(late_wrap(late_make(c)))
+    b := spawn call0(early_wrap(early_make(c)))
+    d := spawn call0(hold(c, |x| x.n))
+    e := spawn call0(hold_list([c]))
+    f := spawn call0(hold_local(c))
+    g := spawn on_h(H[int](f: |xs| c.n + xs.len()))
+    h := spawn on_q(Q[int](f: |x| c.n))
+    jobs := Channel[Job](1)
+    i := spawn drain(jobs)
+    jobs.send(Job(id: 1, f: || c.n))
+    jobs.close()
+    print(a.wait() else 0)
+    print(b.wait() else 0)
+    print(d.wait() else 0)
+    print(e.wait() else 0)
+    print(f.wait() else 0)
+    print(g.wait() else 0)
+    print(h.wait() else 0)
+    print(i.wait() else 0)
+
+fn late_make(c ref Box) fn(int) int
+    |x| c.n + x
+
+fn early_make(c ref Box) fn(str) int
+    |x| c.n + x.len()
+
+## Checked after `early_make`.
+fn early_wrap(g fn(str) int) fn() int
+    || g("a")
+
+## A generic function whose literal copies a value of its type parameter.
+fn hold[T](x T, g fn(T) int) fn() int
+    || g(x)
+
+fn hold_list[T](xs List[T]) fn() int
+    || xs.len()
+
+fn hold_local[T](x T) fn() int
+    fn f() int
+        ys := [x]
+        ys.len()
+    f
