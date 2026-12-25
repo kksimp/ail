@@ -1980,4 +1980,4 @@ and the CPU's renderer at once. `gfx3d.prepared(mesh, reversed: true)` also
 writes the triangles last to first behind the indices, 4 bytes an index more:
 a device that draws cut-outs' depth first (std.gfx3d.25) needs them for a mesh
 drawn with a cut-off, and for a mesh without them makes them in the frame that
-first draws it so. The picture is the same either way. *(ADR 1736)*
+first draws it so. The picture is the same either way. *(ADR 1736, ADR 1791)*
