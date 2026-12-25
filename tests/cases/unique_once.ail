@@ -1,0 +1,120 @@
+# own.uniq.2, own.uniq.3, own.uniq.7: a unique value is released once, by whoever holds it last: a
+# method that takes it with `move`, the optional it was taken out of, the arm of a `match`, a `mut`
+# parameter that is given another one, a list that is read by a function.
+unique struct Res
+    n int
+
+impl Drop for Res
+    fn drop(mut self)
+        print("  drop {self.n}")
+
+unique struct Box
+    r Res
+
+trait Sink
+    fn sink(mut self, move r Res) int
+
+impl Sink for Box
+    fn sink(mut self, move r Res) int
+        r.n
+
+fn res(n int) Res
+    Res(n: n)
+
+fn opt(n int) Res?
+    if n < 0
+        return none
+    res(n)
+
+fn Box.put(mut self, move r Res)
+    self.r = r
+
+fn Box.see(self, move r Res) int
+    r.n
+
+fn Box.of(move r Res) Box
+    Box(r: r)
+
+fn first[T](xs List[T], move r Res) T
+    print("  first {r.n}")
+    xs[0]
+
+fn renew(mut r Res, n int)
+    r = res(n)
+
+fn arm(n int) Res
+    a := res(20)
+    x := match n
+        1 => a
+        2 => res(21)
+        _ => res(22)
+    print("  arm {x.n}")
+    x
+
+fn tail_arm(n int) Res
+    a := res(23)
+    match n
+        1 => a
+        _ => res(24)
+
+fn out_of(n int) Res?
+    o := opt(n)
+    x := o?
+    print("  out of {x.n}")
+    x
+
+fn or_new(n int) Res
+    o := opt(n)
+    o else res(31)
+
+fn or_new_now(n int) Res
+    o := opt(n)
+    return o else res(32)
+
+fn methods()
+    a := res(1)
+    b := res(2)
+    c := res(3)
+    d := res(4)
+    e := res(5)
+    mut x := Box(r: a)
+    x.put(move b)
+    print(x.see(move c))
+    y := Box.of(move d)
+    print(x.sink(move e))
+    f := res(6)
+    print(first(["g"], move f))
+    print("end {y.r.n}")
+
+fn lists()
+    mut xs := [res(42), res(41), res(43)]
+    print(xs.count(|x| x.n > 41))
+    print(xs.fold(0, |sum, x| sum + x.n))
+    xs.sort(by: |x| x.n)
+    for i in 0..2
+        print("turn {i}")
+    xs.pop()
+    for mut x in xs
+        if x.n == 41
+            x = res(44)
+    print([x.n for x in xs])
+
+fn main()
+    methods()
+    lists()
+    print("arms")
+    for n in 1..4
+        a := arm(n)
+        b := tail_arm(n)
+        print("got {a.n} {b.n}")
+    print("optionals")
+    for n in [30, -1]
+        a := out_of(n)
+        b := or_new(n)
+        c := or_new_now(n)
+        print("got {a != none} {b.n} {c.n}")
+    print("mut")
+    mut r := res(50)
+    renew(mut r, 51)
+    renew(mut r, 52)
+    print("end")

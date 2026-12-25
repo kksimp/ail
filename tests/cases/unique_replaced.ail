@@ -1,0 +1,49 @@
+# own.uniq.7: a unique value that a `mut` parameter or the variable of a `for mut` is given another
+# one for, and one that a `pop()` takes out for nothing, is released there.
+unique struct Res
+    n int
+
+impl Drop for Res
+    fn drop(mut self)
+        print("  drop {self.n}")
+
+error struct Bad "bad {self.n}"
+    n int
+
+fn res(n int) Res
+    Res(n: n)
+
+fn try_res(n int) Res ! Bad
+    if n < 0
+        return Bad(n: n)
+    res(n)
+
+fn renew(mut r Res, n int)
+    r = res(n)
+
+fn renew_try(mut r Res, n int) ! Bad
+    r = try_res(n)?
+
+fn renew_all(mut xs List[Res], n int)
+    xs = [res(n), res(n + 1)]
+
+fn main()
+    mut r := res(1)
+    renew(mut r, 2)
+    renew(mut r, 3)
+    renew_try(mut r, 4) else e
+        print(e)
+    renew_try(mut r, -5) else e
+        print(e)
+    print("list")
+    mut xs := [res(10), res(11), res(12)]
+    for mut x in xs
+        if x.n == 11
+            x = res(13)
+    xs.pop()
+    print([x.n for x in xs])
+    renew_all(mut xs, 20)
+    xs.pop()
+    xs.pop()
+    xs.pop()
+    print("end")

@@ -1,0 +1,133 @@
+## The places a read-only argument may give in place (own.excl.4). `m`, `m.f` and `m[i]` are one place;
+## an `if`, a `match`, an `else`, or a method that hands out an element gives one of several. The
+## argument is copied when any of them overlaps a `mut` argument of the same call.
+use ast
+
+## The leaf of a name that is bound inside `e`: it may be part of any place.
+ANY_PLACE := "~any"
+
+fn any_place() ast.Expr
+    Name(ANY_PLACE, ast.Pos(line: 0, col: 0))
+
+## Add the places whose object the value of `e` may be, or may be a part of, to `out`. A call of a
+## function, a literal and an operator give a value of their own.
+@allow("expr.match.3") fn Lower.arg_leaves(self, e ast.Expr, mut out List[ast.Expr])
+    match e
+        Name => out.push(e)
+        Member(r, f, p) =>
+            mut under := List[ast.Expr]()
+            self.arg_leaves(r, mut under)
+            for u in under
+                out.push(
+                    if is_any_place(u) then u else ast.Expr.Member(recv: u, name: f, name_pos: p),
+                )
+        Index(r, i, p) =>
+            mut under := List[ast.Expr]()
+            self.arg_leaves(r, mut under)
+            for u in under
+                out.push(if is_any_place(u) then u else ast.Expr.Index(recv: u, index: i, pos: p))
+        Try(x, _, _) => self.arg_leaves(x, mut out)
+        OrElse(x, other, _) =>
+            self.arg_leaves(x, mut out)
+            match other
+                Fallback(y) => self.arg_leaves(y, mut out)
+                Handler(_, body, _) => self.body_leaves(body, [], none, mut out)
+                Leave => return
+        Method(r, name, _, args) =>
+            # A collection's method may give its elements, or an argument (`get_or`, `concat`).
+            if self.may_give_elems(r, name)
+                self.arg_leaves(r, mut out)
+                for a in args
+                    if not is_closure(a.value)
+                        self.arg_leaves(a.value, mut out)
+        If(branches, els, _, _) =>
+            for b in branches
+                match b.cond
+                    Bind(n, _, x) => self.body_leaves(b.body, [n], x, mut out)
+                    Test => self.body_leaves(b.body, [], none, mut out)
+            if b := els
+                self.body_leaves(b, [], none, mut out)
+        Match(x, arms, _) =>
+            for a in arms
+                mut names := List[str]()
+                pattern_names(a.pat, mut names)
+                self.body_leaves(a.body, names, x, mut out)
+        _ => return
+
+## The leaves of the value of an arm. A name in `bound` is part of `from`; one declared in the arm may
+## be part of anything.
+fn Lower.body_leaves(
+    self,
+    body List[ast.Stmt],
+    bound List[str],
+    from ast.Expr?,
+    mut out List[ast.Expr],
+)
+    x := tail_value(body) else return
+    mut mine := List[ast.Expr]()
+    self.arg_leaves(x, mut mine)
+    for m in mine
+        root := (place_path(m) else [ANY_PLACE])[0]
+        if body.any(|s| declares(s, root))
+            out.push(any_place())
+        elif bound.contains(root)
+            if f := from
+                self.arg_leaves(f, mut out)
+        else
+            out.push(m)
+
+fn is_any_place(e ast.Expr) bool
+    match e
+        Name(n, _) => n == ANY_PLACE
+        _ => false
+
+fn declares(s ast.Stmt, n str) bool
+    match s
+        Let(m, _, _, _, _) => m == n
+        LetTuple(names, _, _) => names.any(|b| b.name == n)
+        _ => false
+
+## The names a pattern binds.
+fn pattern_names(p ast.Pattern, mut out List[str])
+    match p
+        Alt(alts, _) =>
+            for a in alts
+                pattern_names(a, mut out)
+        Variant(_, _, bindings, _) =>
+            for b in bindings else []
+                out.push(b.name)
+        TuplePat(elems, _) =>
+            for x in elems
+                pattern_names(x, mut out)
+        BindName(n, _) => out.push(n)
+        Nested(_, _, fields, _) =>
+            for x in fields
+                pattern_names(x, mut out)
+        StructPat(_, _, _, fields, _) =>
+            for x in fields
+                pattern_names(x, mut out)
+        Wildcard | Literal | Range => return
+
+## Whether method `name` of `r` may give an element of `r` itself: a built-in method of a collection
+## or an optional. A method of the program gives a value of its own.
+fn Lower.may_give_elems(self, r ast.Expr, name str) bool
+    if name == "copy"
+        return false
+    t := self.recv_ty(r) else return true
+    match t
+        Struct | Enum | Int | Float | F32 | Str | Bool | Sized => false
+        _ => true
+
+## Whether the value of `e` may overlap the place `theirs`.
+fn Lower.leaves_overlap(self, e ast.Expr, theirs List[str]) bool
+    if mine := full_path(e)
+        return paths_overlap(mine, theirs)
+    mut leaves := List[ast.Expr]()
+    self.arg_leaves(e, mut leaves)
+    for m in leaves
+        if is_any_place(m)
+            return true
+        if p := full_path(m)
+            if paths_overlap(p, theirs)
+                return true
+    false
