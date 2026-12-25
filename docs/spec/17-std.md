@@ -2729,18 +2729,19 @@ concern. *(ADR 1237)*
 
 **std.net.47** — The server speaks TLS 1.3 only (RFC 8446), with the
 client's choice among TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256 and
-TLS_AES_256_GCM_SHA384, X25519 key exchange (with a HelloRetryRequest when the
-client offered X25519 without a key share), and CertificateVerify by
+TLS_AES_256_GCM_SHA384, key exchange over X25519 when the client lists it and
+else secp256r1 (P-256), with a HelloRetryRequest when the client listed the group
+without a key share, and CertificateVerify by
 ECDSA P-256 with SHA-256 (deterministic nonces, RFC 6979) or RSASSA-PSS with
 SHA-256, SHA-384 or SHA-512. A client that offers only TLS 1.2 or older (on a listener that hasn't allowed
-TLS 1.2), none of these suites, no X25519 or none of these signature schemes gets an alert
+TLS 1.2), none of these suites, neither group or none of these signature schemes gets an alert
 and is dropped. A listener may hold several certificates, picked by the name
 the client asks for (`std.net.97`), and resumes sessions from its own
 tickets (`std.net.98`), may allow TLS 1.2 (`std.net.99`), answers ACME TLS-ALPN-01
 challenges (`std.net.100`), staples OCSP responses (`std.net.101`), and
 may ask clients for certificates (`std.net.102`). There is no
 early data and no client certificate. The signing code is AIL's own and unaudited; its private-key
-operations do not branch on the key. *(ADR 1237)*
+operations do not branch on the key. *(ADR 1237, ADR 1799)*
 
 **std.net.48** — `use std.net.http` gives `http.serve_tls(addr str, cert str,
 key str, handler fn(net.Request) net.Response) ! net.NetError | Trapped` and
