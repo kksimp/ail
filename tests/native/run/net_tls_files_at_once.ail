@@ -1,17 +1,19 @@
 # Files sent over TLS on more connections than there are workers, to a client that takes a little
 # from each in turn, so senders wait in the middle of a write while others run on the same worker:
 # each has buffers of its own for as long as it sends (net_buf.ail), and every file arrives whole.
+# The files are larger than the socket buffers hold, so every sender waits, and the server still
+# takes the next connection: a waiting TLS write parks its task (conc.task.13).
 use std.env
 use std.fs
 use std.net
 use std.proc
 
 FILES := 12
-SIZE := 1500001
+SIZE := 12000001
 
 fn data(k int) bytes
     line := bytes.from_list([((i * 31 + i / 251 + k * 17) % 256).to_u8() for i in 0..50000])
-    bytes.concat([line for _ in 0..31])[0..SIZE]
+    bytes.concat([line for _ in 0..241])[0..SIZE]
 
 fn send(c net.Conn, dir str)
     send_one(c, dir) else err
