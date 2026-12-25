@@ -326,8 +326,8 @@ GK_LAZYL := 6
 GK_LAZYI := 7
 GK_LAZYB := 8
 
-## Two independent hashes of every word of a list's data (a content key; no word is skipped, so a
-## changed list never matches a kept buffer). The first is returned, the second stored at `out`.
+## Two sums of every word of a list's data, for the lists seen once (`GS_SEEN`). They are not what
+## decides that a kept buffer holds a list: `gpu_list_same` is. The first is returned, the second stored at `out`.
 fn gpu_list_hash(data int, n int, out int) int
     mut s := n
     mut t := n + 7
@@ -337,6 +337,41 @@ fn gpu_list_hash(data int, n int, out int) int
         t = (t + w) * 6364136223846793005 + 1442695040888963407
     store64(out, t)
     s
+
+## The host address of a kept argument buffer, to read it: on CUDA the host copy, without marking it changed
+## (`gpu_contents` would send it to the device again).
+fn gpu_peek(st int, buf int) int
+    if target() != 2 and gcu_on(st)
+        return load64(buf + 16)
+    gpu_contents(st, buf)
+
+## Whether the kept buffer `buf` holds exactly the `n` words at `data` as `gpu_list_arg` copies them: the
+## words themselves (`wide`), else each `float` as the `f32` it is sent as, compared bit for bit (ADR 1789).
+fn gpu_list_same(st int, buf int, data int, n int, wide bool) bool
+    kept := gpu_peek(st, buf)
+    if wide
+        for i in 0..n
+            if load64(kept + 8 * i) != load64(data + 8 * i)
+                return false
+        return true
+    tmp := st + 8 * GS_TMP
+    for i in 0..n
+        x := loadf(data + 8 * i)
+        # A number that is an `f32` already (weights read from a file) equals its copy as it stands. The others
+        # are rounded first; the two zeros and a NaN, which `==` does not tell apart or never matches, go by bits.
+        if x != loadf32(kept + 4 * i) or x == 0.0
+            if gpu_f32_differs(tmp, x, kept + 4 * i)
+                return false
+    true
+
+## Whether `x` sent as an `f32` differs from the four bytes at `at`.
+fn gpu_f32_differs(tmp int, x float, at int) bool
+    y := x.to_f32()
+    if y == loadf32(at).to_f32() and y != 0.0.to_f32()
+        return false
+    storef32(tmp, x)
+    # Four bytes of each (the buffer is 8 bytes longer than the list).
+    load64(tmp).bit_and(4294967295) != load64(at).bit_and(4294967295)
 
 ## A list of `float` as an `f32` buffer argument. A long list is looked up by its content, not its
 ## address (an address can be recycled by a different list), and kept only once it has been seen twice
@@ -363,16 +398,22 @@ fn gpu_list_arg(h int, xs List[int], wide bool)
     mut hash := 0
     mut hash2 := 0
     mut keep := false
+    mut sample := 0
     if long
-        hash = gpu_list_hash(data, n, st + 8 * GS_TMP)
-        hash2 = load64(st + 8 * GS_TMP)
+        # A kept buffer is taken only when every word of the list equals the copy in it, so a list is
+        # never mistaken for another (ADR 1789). The sample only saves the full look at most others.
+        sample = gpu_sample(data, 8 * n)
         tab := load64(st + 8 * GS_BUF)
         cnt := load64(st + 8 * GS_NBUF)
         for i in 0..cnt
             e := tab + 32 * i
-            if load64(e + 8) == -n - tag and load64(e + 16) == hash and load64(e) == hash2
-                gpu_push(h, GK_KEEP, load64(e + 24))
-                return
+            if load64(e + 8) == -n - tag and load64(e) == sample
+                if gpu_list_same(st, load64(e + 24), data, n, wide)
+                    gpu_push(h, GK_KEEP, load64(e + 24))
+                    return
+        # Seen before? Two sums of the words: a false yes here only keeps a list one call early.
+        hash = gpu_list_hash(data, n, st + 8 * GS_TMP)
+        hash2 = load64(st + 8 * GS_TMP)
         seen := load64(st + 8 * GS_SEEN)
         for i in 0..GPU_SEEN_MAX
             if load64(seen + 16 * i) == hash and load64(seen + 16 * i + 8) == hash2
@@ -398,7 +439,7 @@ fn gpu_list_arg(h int, xs List[int], wide bool)
         cnt := load64(st + 8 * GS_NBUF)
         if cnt < GPU_BUF_MAX
             e := tab + 32 * cnt
-            store64(e, hash2)
+            store64(e, sample)
             store64(e + 8, -n - tag)
             store64(e + 16, hash)
             store64(e + 24, buf)
@@ -528,6 +569,10 @@ fn gpu_log(h int, what str)
     out_int(load64(h + 8 * GC_WAIT) / 1000)
     out_str(" us waiting) -> ")
     out_str(what)
+    # Which device the offload has open, so a log says what ran the loop.
+    st := load64(global(GPU_ST))
+    if st != 0 and load64(st) == 1
+        out_str(if target() == 2 then " [Metal]" elif gcu_on(st) then " [CUDA]" else " [Vulkan]")
     out_str(" (std.gpu.6)\n")
     flush_to(2)
     out_unlock()

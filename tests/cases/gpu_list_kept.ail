@@ -1,0 +1,57 @@
+## std.gpu.6, ADR 1789: a long list an offloaded loop reads is kept on the device, and a kept buffer is used again
+## only for a list with the same words. The float lists hold small whole numbers and differ by where each sits, which
+## two sums of their words did not tell apart; rounds 64 and later repeat the lists of rounds 0 to 5, which are kept
+## by then. The integer lists come round three times each, one of them with one word changed, and lists of the two zeros take turns. The same lines with or
+## without `--accel`.
+use std.gpu
+
+N := 8192
+M := 140000
+
+fn scale(x List[float], k float, i int) float
+    x[i] * k
+
+fn twice(x List[int], i int) int
+    x[i] * 2 + 1
+
+fn under(x List[float], i int) float
+    1.0 / x[i]
+
+fn main()
+    mut wrong := 0
+    for r in 0..70
+        base := [((i + r) % 64).to_float() for i in 0..N]
+        doubled := gpu.vec([scale(base, 2.0, i) par for i in 0..N])
+        halved := gpu.vec([scale(base, 0.5, i) par for i in 0..N])
+        two := doubled.to_list()
+        half := halved.to_list()
+        for i in 0..N
+            if two[i] != base[i] * 2.0 or half[i] != base[i] * 0.5
+                wrong += 1
+        doubled.free()
+        halved.free()
+    print("floats wrong: {wrong}")
+    # The two zeros are equal numbers with different bits, and a kernel can tell them apart.
+    mut wrong_zero := 0
+    for r in 0..8
+        zeros := [if r % 2 == 0 then 0.0 else -0.0 for _ in 0..N]
+        a := gpu.vec([under(zeros, i) par for i in 0..N])
+        b := gpu.vec([under(zeros, i) par for i in 0..N])
+        got := a.to_list()
+        same := b.to_list()
+        for i in 0..N
+            if (got[i] > 0.0) != (r % 2 == 0) or same[i] != got[i]
+                wrong_zero += 1
+        a.free()
+        b.free()
+    print("zeros wrong: {wrong_zero}")
+    mut wrong_int := 0
+    for r in 0..12
+        mut whole := [(i + r % 3) % 1000 for i in 0..M]
+        if r == 10
+            whole[M - 1] = 7
+        odd := [twice(whole, i) par for i in 0..M]
+        for i in 0..M
+            if odd[i] != whole[i] * 2 + 1
+                wrong_int += 1
+    print("ints wrong: {wrong_int}")

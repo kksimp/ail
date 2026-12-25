@@ -22,7 +22,7 @@ khronos_validation.enables = VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDA
 SETTINGS
 fail=0
 for t in gpu_offload_fallback gpu_offload_int gpu_offload_kept_stale gpu_offload_mapped gpu_offload_marked \
-    gpu_vec_free gpu_vec_read gpu_vec_small; do
+    gpu_list_kept gpu_vec_free gpu_vec_put gpu_vec_read gpu_vec_small; do
     mode=1
     [ "$t" = gpu_offload_marked ] && mode=marked
     if ! AIL_ACCEL=$mode ./ail build "tests/cases/$t.ail" -o "$work/$t" > "$work/$t.build" 2>&1; then
