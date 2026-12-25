@@ -510,7 +510,9 @@ answer, one refresh later, when `tick` has waited for it; the first frame, and
 any frame while no surface is on screen, is waited for as before. That is one
 refresh more between a `show` and its picture where the program's work and the
 GPU's would have fitted one refresh together, and twice the frame rate where
-they would not. `Viewport.set_ahead(false)`, or `AIL_3D_FRAMES=wait` in the
+they would not. The ops drawn over the view are then one frame newer than the
+picture under them; `overlay_first` (std.gfx3d.54) keeps the two together.
+`Viewport.set_ahead(false)`, or `AIL_3D_FRAMES=wait` in the
 environment, makes every `show` wait for its frame instead. With
 `AIL_3D_FRAMES=ahead2` (an experiment) the next `show` does not wait first: it
 records its frame while the GPU draws the one before, into a second set of the
@@ -549,7 +551,9 @@ takes that event and returns `none`, `view.overlay_ready()` is then true, and
 the program calls `show` again with the same scene, which presents. It costs
 one more turn through the program's `update` and `view` for each frame. On the
 other routes `overlay_ready()` stays false and `show` presents at once: there
-the host draws the ops over the frame itself. *(ADR 1721)*
+the host draws the ops over the frame itself. On macOS it also turns off the
+frame given to the GPU ahead (std.gfx3d.64), which the host would draw under the
+ops of the frame after. *(ADR 1721)*
 
 **std.gfx3d.55** — `Instance.through`, 0 to 1 and 0 by default, is how much of
 the light on the far side of a surface comes through it, as through a leaf.
