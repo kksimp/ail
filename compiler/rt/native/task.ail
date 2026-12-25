@@ -2545,9 +2545,25 @@ fn yield_cpu()
         return
     syscall(if t == 0 then 24 else 124, 0, 0, 0, 0, 0, 0)
 
+## `snapshot-poison`: a thread that parks while it is parked already is a fault.
+## The inner `blocked_leave` marks it running, so a collection asked for before
+## the outer one leaves waits for it for ever, and the inner registers replace the
+## outer ones the collector scans.
+fn blocked_check()
+    if hs(H_SNAPCHECK) != 3
+        return
+    if atomic_load(load64(global(TASKS)) + P_PARK + 8 * thread_slot()) == 0
+        return
+    flush()
+    out_str("gc verify snapshot: a thread parked for the collector while it was parked already\n")
+    flush_to(2)
+    sys_exit(70)
+
 ## Publish this thread's stack pointer and callee-saved registers, so the
 ## collector may scan the thread while it sleeps. Gives the stack pointer.
 fn blocked_enter() int
+    # Before anything holds a value: see the note below.
+    blocked_check()
     # No value may live across a call below `thread_slot`: the code generators keep such values in
     # callee-saved registers, which would then hold this function's values, not the caller's, when
     # `gc_regs` records them (the caller's are saved in this frame, which is gone once it returns, so
