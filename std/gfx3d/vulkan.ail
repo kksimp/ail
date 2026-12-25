@@ -2779,13 +2779,11 @@ fn Vulkan.squares_of(
     placed gfx3d.Places,
     spans List[float],
 ) List[gfx3d.ShadowStep]
-    scene.shadow_squares(
-        lm,
-        meshes,
-        boxes: self.boxes,
-        placed: placed,
-        spans: if scene.light.shadows then spans else none,
-    )
+    # The list goes as it is: `if ... then spans else none` made a copy of it,
+    # 48 bytes an item, every frame.
+    if scene.light.shadows
+        return scene.shadow_squares(lm, meshes, boxes: self.boxes, placed: placed, spans: spans)
+    scene.shadow_squares(lm, meshes, boxes: self.boxes, placed: placed)
 
 ## Writes the instance records of a frame and says what to draw: for the shadow
 ## map every opaque item, for the picture those the camera can see.
@@ -2795,13 +2793,14 @@ fn Vulkan.plan(mut self, scene gfx3d.Scene, meshes List[gfx3d.Mesh]) ! VulkanErr
     self.places.seen_into(mut self.seen, self.order, scene.camera.sight())
     # Shadows are planned from `self.order`: a hidden item still casts one.
     self.hider.hide(scene, mut self.seen, self.places, meshes)
-    casters := scene.casters(
+    # `self.places.reach` goes as it is, with no copy (see `squares_of`).
+    casters := if scene.light.shadows then scene.casters(
         self.order,
         self.boxes,
         self.bent,
         placed: self.places,
-        spans: if scene.light.shadows then self.places.reach else none,
-    )
+        spans: self.places.reach,
+    ) else scene.casters(self.order, self.boxes, self.bent, placed: self.places)
     scene.plan_kept_into(
         mut self.planned,
         mut self.places,
