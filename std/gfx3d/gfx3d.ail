@@ -2369,8 +2369,9 @@ pub struct Batch
 
 ## The items of `order`, which is `draw_order` or a part of it, in batches:
 ## opaque items that can share a draw go together wherever they are listed,
-## and their batches come first, those with no cut-off before the cut-outs, by
-## mesh and then by pictures; see-through ones
+## and their batches come first, those with no cut-off before the cut-outs:
+## the first by mesh and then by pictures, the cut-outs in the order of their
+## first items in `order`; see-through ones
 ## only with their neighbours of the same alpha, so that they still blend
 ## farthest first. `joints` holds `Mesh.joint_count` of the meshes,
 ## for a renderer that bends them: items with a pose draw apart from those
@@ -2430,7 +2431,11 @@ pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
     # cut-outs come after the others: a GPU colors a cut-out's pixel before it
     # knows whether the pixel is hidden, so what can hide it is drawn first.
     mut turn := [k for k in 0..out.len()]
-    turn.sort(by: |k| keys[k] + (keys[k] & 1) * 0x100000000000000)
+    # Among themselves the cut-out batches keep the order they were listed in,
+    # by their first item: a game that lists what is near first has few
+    # cut-out pixels colored and then hidden, and where two lie at one depth
+    # the one the game listed first shows, whatever the camera does.
+    turn.sort(by: |k| (if (keys[k] & 1) != 0 then 0x100000000000000 + k else keys[k]))
     # In place: batch `turn[i]` goes to place `i` by swaps, so no batch's list of items is copied. A place
     # before `i` has already given its batch away; where it went is where the chain of `turn` ends.
     for i in 0..turn.len()
