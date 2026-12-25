@@ -35,7 +35,8 @@ fn of_makes(name str) bool
 
 ## Whether `i` copies the list in its first argument.
 fn of_copy(i Inst) bool
-    i.op == "call" and i.dst >= 0
+    i.op == "call"
+        and i.dst >= 0
         and (i.name == "rt.list_copy" and i.argc() == 2 or i.name == "rt.list_copy_deep" and i.argc() == 3)
 
 fn of_is_struct(t Ty) bool
@@ -70,7 +71,9 @@ fn of_use(i Inst, k int, o int, is_list bool, far bool, w int) OfUse
         return OfUse(kind: 1, lo: o, hi: o + w)
     if i.op == "len" and k == 0 and is_list
         return OfUse(kind: 1, lo: o, hi: o + w)
-    if is_list and k == 0 and (i.op == "get" or i.op == "set" or i.op == "bounds" or i.op == "cap" or i.op == "data")
+    if is_list
+        and k == 0
+        and (i.op == "get" or i.op == "set" or i.op == "bounds" or i.op == "cap" or i.op == "data")
         return OfUse(kind: 4, lo: o, hi: o + w)
     if i.op == "call" and (i.name.starts_with("copy.") or of_reader(i.name))
         return OfUse(kind: 2, lo: 0, hi: 0)
@@ -112,12 +115,15 @@ fn of_in(mut f Func, report bool) int
     # Rule 1: `owner[v]` is the struct `v` is, or points into; `off[v]` is how far in.
     mut owner := [-1 for _ in 0..n]
     mut off := [0 for _ in 0..n]
-    mut at := [-1 for _ in 0..n]                # the block that makes each struct
-    mut far := [false for _ in 0..n]            # a list read from a field that points to it
+    mut at := [-1 for _ in 0..n] # the block that makes each struct
+    mut far := [false for _ in 0..n] # a list read from a field that points to it
     mut found := false
     for b in 0..f.blocks.len()
         for i in f.blocks[b].insts
-            if i.op != "call" or i.dst < 0 or not of_makes(i.name) or not of_is_struct(f.vals[i.dst])
+            if i.op != "call"
+                or i.dst < 0
+                or not of_makes(i.name)
+                or not of_is_struct(f.vals[i.dst])
                 continue
             owner[i.dst] = i.dst
             at[i.dst] = b
@@ -152,7 +158,7 @@ fn of_in(mut f Func, report bool) int
                     grew = true
     # Rule 2, and the words a `load` reads (rule 3).
     mut bad := [false for _ in 0..n]
-    mut words := Set[int]()                     # struct * 65536 + offset
+    mut words := Set[int]() # struct * 65536 + offset
     for blk in f.blocks
         for i in blk.insts
             for k in 0..i.argc()
@@ -204,7 +210,17 @@ fn of_in(mut f Func, report bool) int
 
 ## Rule 5: why the copy at instruction `cj` of block `cb` can't take the field at `o` of `s`, "" when it can.
 ## `after` holds the blocks that can run after it.
-fn of_later(f Func, owner List[int], off List[int], far List[bool], s int, o int, cb int, cj int, after List[bool]) str
+fn of_later(
+    f Func,
+    owner List[int],
+    off List[int],
+    far List[bool],
+    s int,
+    o int,
+    cb int,
+    cj int,
+    after List[bool],
+) str
     w := if far[f.blocks[cb].insts[cj].arg(0)] then 8 else 24
     for b in 0..f.blocks.len()
         if not after[b] and b != cb
