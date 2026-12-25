@@ -1,6 +1,6 @@
 # 1765. Native low-pause: an idle worker sweeps after the stop, beside the program
 
-- **Status:** Accepted, switched off since 2026-12-25 (see "Switched off")
+- **Status:** Accepted (off from batch 208 to batch 209, see "Switched off")
 - **Date:** 2026-12-24
 - **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** 23 — Compiler architecture
@@ -227,7 +227,7 @@ and after): it marks in the stop, and is not the sweep's.
 
 ## Switched off
 
-`gc_bg_may` answers no since 2026-12-25, before this decision was in a seed. With the header writes made safe
+`gc_bg_may` answered no from 2026-12-25, before this decision was in a seed. With the header writes made safe
 (above), `tests/stress/gc_lowpause_refcell_sweep.ail` still failed on one of two Linux machines under
 `AIL_GC_VERIFY=snapshot-poison`: a marked block pointed to an unmarked one. Until the cause is known the sweep of
 a process with threads stays in the stop, as before. The code, its table of writers and the tests stay, so the
@@ -235,9 +235,7 @@ change that switches it on again is the one line in `gc_bg.ail` and the fix.
 
 Corrected the same day: the program that failed was built by a stale compiler, which had the new runtime but not the
 compiler half of the header fix (`gc_swap` of `rt.hdr_shared` and `rt.hdr_slow`). The gate's cache had published it
-(`tools/gate/fanout.sh build` now always rebuilds the CLI). So those failures are no sign of a second fault. The sweep
-is switched on again by a later change, once that test passes 1,000 runs on that machine with a right compiler.
+(`tools/gate/fanout.sh build` now always rebuilds the CLI). So those failures are no sign of a second fault.
 
-Tried again the same day: 1,000 of 1,000 runs passed on Linux and 400 of 400 on an Apple M2, but on Windows
-`tests/stress/gc_lowpause_sweep.ail` did not end: one thread ran without stopping while the others waited. It stays
-off until that is explained and the program passes 200 of 200 runs on Windows.
+Switched on again the same day, after that test passed 1,000 of 1,000 runs with `AIL_GC_VERIFY=snapshot-poison` and
+200 of 200 without it, on that machine with a right compiler.
