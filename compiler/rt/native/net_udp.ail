@@ -140,10 +140,15 @@ fn net_udp_recv(h int, ms int, at str) int
         store64(sa, 0)
         store64(sa + 8, 0)
         store64(lenp, 16)
+        # The socket has one buffer: a second task that receives waits until this datagram
+        # is out of it, or it would be given out under this sender's address. Not held over the wait.
+        net_rlock(o)
         r := net_udp_sys_recv(fd, buf, NET_UDP_BUF, sa, lenp)
+        d := if r >= 0 then str_new(r, r) else 0
         if r >= 0
-            d := str_new(r, r)
             copy_bytes(d + 16, buf, r)
+        net_runlock(o)
+        if r >= 0
             g := obj_new(16, 4)
             store64(g, d)
             store64(g + 8, str_addr(net_addr_text(sa)))
