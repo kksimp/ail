@@ -51,3 +51,12 @@ which looked like every later effect costing 7.8 ms.
 - For a game: `Timings.gpu_ms` (std.gfx3d.29) is the time at the clock of the moment. A game that finishes each frame
   early and waits for the next can be at the idle clock, so a `gpu_ms` of 9 ms there does not mean the frame would
   miss 16 ms under load; the card speeds up when it has more to do. Budget from frames drawn back to back.
+
+## Cut-outs on Metal
+
+A cut-out's pixel is thrown away at the end of the lit shader, after every texture sample, so that its neighbours'
+samples stay right. Until 2026-12-25 it was also lit first: every layer of leaves paid for the lamps, the shadows
+and the mirrored sky, holes included, and each lighting feature added cost cut-outs several times what it cost solid
+items, which the chip hides before shading (on an M2, cut-outs were 4.6 to 10.5 ms of a 9 to 17 ms frame of The
+Living Chronicle). A hole now skips that arithmetic; the samples stay where they were, so the picture is the same.
+Hidden layers that are not holes are still lit.
