@@ -108,3 +108,8 @@ half the items), and a frame in which most items move has no grid.
 
 Measured 2026-12-25 on a cloud x86-64 CPU, half the items in sight: 0.49 to 0.26 ms a frame at 20,000 items, 2.95 to
 1.15 ms at 100,000; the same within noise when every item moves, and `Scene.place` the same within noise.
+
+`Scene.casters` asks the same cells which items lie over a shadow map with a `shadow_reach`: a cell wholly beside the
+map's square takes its items out before any is read, with the same hair, and the same test compares it with asking
+each item. Measured the same day on the same CPU, about 470 casters within 60 m: 0.26 to 0.10 ms a frame at 20,000
+items, 1.24 to 0.30 ms at 100,000 (`tools/job3d/sight.ail`).

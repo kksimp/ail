@@ -3,6 +3,9 @@
 ## (`Places.seen`), over frames with a camera that flies, items that move from
 ## cell to cell, items larger than a cell, one whose place is no number, items
 ## removed, and a frame in which most items move, which gives the grid up.
+## The items that cast into a shadow map with a reach are asked of the cells
+## too (std.gfx3d.27, `Scene.casters`): the same as with no grid, under a light
+## that turns, with items that cast nothing or are see-through.
 use std.gfx3d
 
 fn next(mut seed int) int
@@ -10,7 +13,8 @@ fn next(mut seed int) int
     seed / 256
 
 fn main()
-    low, high := gfx3d.box(1.0, 2.0, 3.0).bounds()
+    mesh := gfx3d.box(1.0, 2.0, 3.0)
+    low, high := mesh.bounds()
     mut seed := 7
     mut items := List[gfx3d.Instance]()
     for n in 0..6000
@@ -23,6 +27,10 @@ fn main()
         if n % 500 == 0
             # Far larger than a cell.
             item.scale = gfx3d.v3(90.0, 4.0, 60.0)
+        if n % 7 == 0
+            item.casts = false
+        if n % 11 == 0
+            item.alpha = 0.5
         items.push(item)
     items[77].at = gfx3d.v3(0.0 / 0.0, 0.0, 3.0)
     mut kept := gfx3d.Places()
@@ -31,6 +39,8 @@ fn main()
     mut gridded := 0
     mut seen_all := 0
     mut asked := 0
+    mut cast_same := 0
+    mut cast_all := 0
     for f in 0..48
         if f % 12 == 11
             # A hundred items fewer: every item is placed anew.
@@ -49,7 +59,7 @@ fn main()
                 x := (next(mut seed) % 5000).to_float() / 10.0 - 250.0
                 z := (next(mut seed) % 5000).to_float() / 10.0 - 250.0
                 items[n].at = gfx3d.v3(x, (next(mut seed) % 40).to_float() / 10.0, z)
-        scene := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 1.0, 0.0), gfx3d.v3(0.0, 0.0, -1.0), 60.0, 1.5), items, 0)
+        mut scene := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 1.0, 0.0), gfx3d.v3(0.0, 0.0, -1.0), 60.0, 1.5), items, 0)
         scene.place(mut kept, [(low, high)], [false])
         if kept.cell_grid.len() == 5
             gridded += 1
@@ -73,5 +83,16 @@ fn main()
                 same += 1
             seen_all += at_once.len()
             asked += items.len()
+            scene.camera = cam
+            scene.light.shadows = true
+            scene.light.shadow_reach = 8.0 + v.to_float() * 30.0
+            scene.light.dir = gfx3d.v3(turn.cos(), -0.4 - v.to_float() * 0.3, turn.sin() * 0.7)
+            scene.reach(mut kept, [mesh])
+            by_cell := scene.casters(order, [(low, high)], [false], placed: kept, spans: kept.reach)
+            each := scene.casters(order, [(low, high)], [false], spans: kept.reach)
+            if by_cell == each
+                cast_same += 1
+            cast_all += by_cell.len()
     print("views the same {same} of {frames}, {seen_all} of {asked} items seen")
+    print("casters the same {cast_same} of {frames}, {cast_all} casters")
     print("frames with a grid {gridded} of 48, items left {items.len()}")

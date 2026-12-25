@@ -3881,6 +3881,43 @@ fn Places.cells_seen(self, sight Sight) List[int]
     out.push(2)
     out
 
+## For each cell of the grid whether its box lies wholly beside the square of
+## the shadow map that reaches `reach` around `mid` across `side` and `up`: then
+## no item in it is over the square (`Scene.casters`). A box within a hair of the
+## square's edge is not beside it, so that rounding cannot make a cell's answer
+## differ from the items' own, and neither is the cell of the items that are
+## not finite.
+fn Places.cells_beside(self, side Vec3, up Vec3, mid Vec3, reach float) List[bool]
+    cells := self.cell_box.len() / 6
+    mut out := List[bool]()
+    out.reserve(cells)
+    for c in 0..cells - 1
+        b := c * 6
+        if self.cell_box[b] > self.cell_box[b + 3]
+            # No item.
+            out.push(true)
+            continue
+        mx := (self.cell_box[b] + self.cell_box[b + 3]) * 0.5
+        my := (self.cell_box[b + 1] + self.cell_box[b + 4]) * 0.5
+        mz := (self.cell_box[b + 2] + self.cell_box[b + 5]) * 0.5
+        ex := (self.cell_box[b + 3] - self.cell_box[b]) * 0.5
+        ey := (self.cell_box[b + 4] - self.cell_box[b + 1]) * 0.5
+        ez := (self.cell_box[b + 5] - self.cell_box[b + 2]) * 0.5
+        mut away := false
+        for axis in 0..2
+            d := if axis == 0 then side else up
+            m := if axis == 0 then mid.x else mid.y
+            at := d.x * mx + d.y * my + d.z * mz
+            r := d.x.abs() * ex + d.y.abs() * ey + d.z.abs() * ez
+            hair := 1.0e-6
+                * ((d.x * mx).abs() + (d.y * my).abs() + (d.z * mz).abs() + m.abs() + reach + r)
+                + 1.0e-9
+            if at - r > m + reach + hair or at + r < m - reach - hair
+                away = true
+        out.push(away)
+    out.push(false)
+    out
+
 ## Whether any of item `n`'s box may be in the picture, as `Sight.sees` says.
 pub fn Places.seen(self, n int, sight Sight) bool
     k := n * PLACE_FLOATS + 9
@@ -4273,6 +4310,23 @@ pub fn Scene.casters(
     # Bound once: a list bound to a name inside the loop is copied there.
     have := spans != none
     kept := spans else []
+    # With a grid of the items (`Places.cells_follow`), a cell that lies
+    # wholly beside the square takes its items out before any is read.
+    if mid := middle
+        if have
+            if known := placed
+                if known.cell_grid.len() == 5 and known.cell_of.len() == self.items.len()
+                    # The lists go as arguments: bound to a name here they
+                    # would be copied, 8 bytes an item every frame.
+                    return self.casters_by_cell(
+                        order,
+                        boxes.len(),
+                        kept,
+                        known.cell_of,
+                        known.cells_beside(side, up, mid, reach),
+                        mid,
+                        reach,
+                    )
     for n in order
         item := self.items[n]
         if item.clear() or not item.casts
@@ -4304,6 +4358,37 @@ pub fn Scene.casters(
                     or fy > mid.y + reach
                     or ty < mid.y - reach
                     continue
+        out.push(n)
+    out
+
+## `Scene.casters` for a map with a reach and a grid of the items: `beside`
+## is `Places.cells_beside` and `cell_of` each item's cell.
+fn Scene.casters_by_cell(
+    self,
+    order List[int],
+    meshes int,
+    spans List[float],
+    cell_of List[int],
+    beside List[bool],
+    mid Vec3,
+    reach float,
+) List[int]
+    mut out := List[int]()
+    left := mid.x - reach
+    right := mid.x + reach
+    low := mid.y - reach
+    high := mid.y + reach
+    for n in order
+        if beside[cell_of[n]]
+            continue
+        if spans[n * 6] > right
+            or spans[n * 6 + 3] < left
+            or spans[n * 6 + 1] > high
+            or spans[n * 6 + 4] < low
+            continue
+        item := self.items[n]
+        if item.clear() or not item.casts or item.mesh < 0 or item.mesh >= meshes
+            continue
         out.push(n)
     out
 

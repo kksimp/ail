@@ -1,5 +1,6 @@
-## What finding the items in sight costs a frame (`Places.seen_into`), beside
-## `Scene.place`: ITEMS items spread over ground that grows with them, MOVING
+## What finding the items in sight costs a frame (`Places.seen_into`), and the
+## items that cast into a shadow map that reaches 60 m (`Scene.reach`,
+## `Scene.casters`), beside `Scene.place`: ITEMS items spread over ground that grows with them, MOVING
 ## of them moved each frame, a camera that flies a circle, 200 frames.
 ##
 ##     ./ail run tools/job3d/sight.ail [ITEMS [MOVING]]
@@ -38,6 +39,12 @@ fn main()
         items,
         0,
     )
+    scene.light.shadows = true
+    scene.light.shadow_reach = 60.0
+    meshes := [gfx3d.box(1.0, 2.0, 1.0)]
+    mut reach_ns := 0
+    mut cast_ns := 0
+    mut casting := 0
     for f in 0..frames + 5
         for j in 0..moving
             n := (f * 7919 + j * 31) % count
@@ -59,8 +66,17 @@ fn main()
         seen.clear()
         kept.seen_into(mut seen, order, cam.sight())
         t2 := time.mono_ns()
+        scene.camera = cam
+        scene.reach(mut kept, meshes)
+        t3 := time.mono_ns()
+        casters := scene.casters(order, [(low, high)], [false], placed: kept, spans: kept.reach)
+        t4 := time.mono_ns()
+        if f >= 5
+            reach_ns += t3 - t2
+            cast_ns += t4 - t3
+            casting += casters.len()
         if f >= 5
             place_ns += t1 - t0
             seen_ns += t2 - t1
             total += seen.len()
-    print("{count} items, {moving} moving: place {place_ns / frames / 1000} us, in sight {seen_ns / frames / 1000} us, seen {total / frames} a frame")
+    print("{count} items, {moving} moving: place {place_ns / frames / 1000} us, in sight {seen_ns / frames / 1000} us, seen {total / frames} a frame, reach {reach_ns / frames / 1000} us, casters {cast_ns / frames / 1000} us, casting {casting / frames}")
