@@ -32,6 +32,8 @@ pub struct Renderer
     gpu metal.Metal?
     vk vulkan.Vulkan?
     last gfx3d.Timings?
+    ## What `present` spent on its own copy of the scene, for `AIL_3D_SLOW_MS`.
+    live_ns int = 0
     ## For each mesh handle, what stands in for it from which distance on.
     details List[List[gfx3d.Detail]] = []
     ## The mesh the sky is drawn on, taken with the first surroundings
@@ -842,6 +844,7 @@ fn Renderer.show(mut self, scene_shown gfx3d.Scene) ! RenderError
     mut failed := false
     if found := self.vk
         mut other := found
+        other.slow_live = self.live_ns
         other.present(self.meshes, self.textures, scene_shown) else err
             failed = true
             why = err.why
@@ -855,8 +858,12 @@ fn Renderer.show(mut self, scene_shown gfx3d.Scene) ! RenderError
 pub fn Renderer.present(mut self, scene gfx3d.Scene) ! RenderError
     if self.vk == none
         return RenderError(why: "std.gfx3d.9: there is no GPU")
+    self.live_ns = 0
     if self.changes(scene)
-        return self.show(self.live(scene))?
+        from := time.mono_ns()
+        shown := self.live(scene)
+        self.live_ns = time.mono_ns() - from
+        return self.show(shown)?
     self.show(scene)?
 
 ## Whether `render_shared` can draw a scene smaller than its target and

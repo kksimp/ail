@@ -5,6 +5,7 @@
 ## memory, so the same code serves a window and a test.
 
 use std.env
+use std.gc
 use std.gfx3d
 use std.gfx3d.spirv
 use std.image
@@ -616,6 +617,19 @@ pub struct Vulkan
     ## Whether each off-screen frame prints where its time went, for finding
     ## what is slow on a machine: set by `AIL_3D_CLOCKS=1`.
     clocks bool
+    ## For finding one long frame in a window (`AIL_3D_SLOW_MS=N`): each frame
+    ## that took over N ms from the end of the one before to its own end prints
+    ## its parts. `marks` are the readings of the clock in `present`, and the
+    ## rest is what stood at the end of the frame before.
+    slow_ms int = 0
+    marks List[int] = []
+    slow_frame int = 0
+    slow_end int = 0
+    slow_pause int = 0
+    slow_runs int = 0
+    slow_backs int = 0
+    ## What the renderer spent on its own copy of the scene before `present`.
+    pub slow_live int = 0
     ## The particles' pipelines and records, made for the first frame with any
     ## (std.gfx3d.40), and the groups of the frame being drawn.
     flakes Flakes?
@@ -1525,6 +1539,55 @@ fn Vulkan.first_stamp(self)
             vkCmdResetQueryPool(self.command, self.stamps, 0, STAMPS)
     self.stamp(0)
 
+## One more reading of the clock in a window's frame (`AIL_3D_SLOW_MS`).
+fn Vulkan.mark(mut self)
+    if self.slow_ms > 0
+        self.marks.push(time.mono_ns())
+
+## Prints the parts of the window's frame that just ended if it was long
+## (`AIL_3D_SLOW_MS`). `between` is the program's own time since the frame
+## before; the collector's pauses are split into those in it and those in
+## `present`.
+fn Vulkan.slow_report(mut self, meshes_before int)
+    if self.slow_ms <= 0 or self.marks.len() < 19
+        return
+    names := [
+        "waiting for the frame before",
+        "sizing",
+        "loading meshes",
+        "loading pictures",
+        "getting the window's image",
+        "passes and begin",
+        "places",
+        "light and shadow squares",
+        "lamp and use lists",
+        "plan",
+        "pipelines",
+        "cut-out lists",
+        "lamps and shadow map",
+        "recording",
+        "passes after",
+        "ending",
+        "submit",
+        "present call",
+    ]
+    stats := gc.stats()
+    read := time.mono_ns()
+    first := self.marks[0]
+    last := self.marks[self.marks.len() - 1]
+    self.slow_frame += 1
+    whole := if self.slow_end > 0 then last - self.slow_end else last - first
+    if whole >= self.slow_ms * 1000000
+        mut line := "std.gfx3d slow frame {self.slow_frame}, ms: whole {ms(0, whole)}, between frames {ms(0, whole - (last - first))}, of it the renderer's copy of the scene {ms(0, self.slow_live)}, in present {ms(first, last)}"
+        for k in 0..names.len()
+            line = "{line}, {names[k]} {ms(self.marks[k], self.marks[k + 1])}"
+        line = "{line}; collector runs {stats["collections"] - self.slow_runs}, pauses {(stats["pause_us"] - self.slow_pause).to_float() / 1000.0:.2}, reading it {ms(last, read)}; new meshes {self.loaded.len() - meshes_before}, reversed triangle lists made {self.slow_backs}"
+        io.eprint(line)
+    self.slow_runs = stats["collections"]
+    self.slow_pause = stats["pause_us"]
+    self.slow_backs = 0
+    self.slow_end = time.mono_ns()
+
 ## The milliseconds from `from` to `to`, two readings of `time.mono_ns`, as text.
 fn ms(from int, to int) str
     "{(to - from).to_float() / 1000000.0:.2}"
@@ -1715,6 +1778,7 @@ pub fn open() Vulkan ! VulkanError
         order: [],
         seen: [],
         clocks: (env.get("AIL_3D_CLOCKS") else "") == "1",
+        slow_ms: (env.get("AIL_3D_SLOW_MS") else "").to_int() else 0,
         cut_first: (env.get("AIL_3D_CUT_DEPTH") else "").to_int() else -1,
         cut_exact: (env.get("AIL_3D_CUT_EXACT") else "").to_int() else -1,
         flakes: none,
@@ -3108,6 +3172,7 @@ fn Vulkan.back_triangles(mut self, handle int) ! VulkanError
     triangles := count / 3
     if triangles == 0
         return
+    self.slow_backs += 1
     # TRANSFER_DST 2 with INDEX_BUFFER 0x40.
     buffer, memory := own_block(self.device, self.physical, count * 4, 0x42)?
     # VkBufferCopy: where from, where to, how many bytes. An index is 4 bytes.
@@ -6187,12 +6252,19 @@ pub fn Vulkan.present(
     textures List[gfx3d.Texture],
     scene gfx3d.Scene,
 ) ! VulkanError
+    self.marks.clear()
+    self.mark()
+    meshes_before := self.loaded.len()
     self.finish()?
+    self.mark()
     mut win := self.window else return VulkanError(why: "std.gfx3d.10: no window is attached")
     start := time.mono_ns()
     target := self.sized(win.w, win.h)?
+    self.mark()
     self.load(meshes)?
+    self.mark()
     self.load_textures(textures)?
+    self.mark()
     fences := rec(8)
     i64_at(fences, 0, win.fence)
     index := rec(8)
@@ -6228,6 +6300,7 @@ pub fn Vulkan.present(
         check(vkWaitForFences(self.device, 1, fences, 1, 1000000000), "vkWaitForFences")?
         check(vkResetFences(self.device, 1, fences), "vkResetFences")?
     waited := time.mono_ns() - waiting
+    self.mark()
     image := win.images[read_u32(index, 0)]
     blit := rec(80)
     u32_at(blit, 0, 1)
@@ -6243,19 +6316,27 @@ pub fn Vulkan.present(
     post := self.post(scene, target)?
     self.begin()?
     self.first_stamp()
+    self.mark()
     self.place(meshes, scene)
+    self.mark()
     lm := self.light_of(meshes, scene, self.places, self.places.reach)
     squares := self.squares_of(meshes, scene, lm, self.places, self.places.reach)
+    self.mark()
     self.lamps_now = scene.lamps_in_order()
     self.uses_now = scene.item_uses()
+    self.mark()
     self.plan(scene, meshes)?
+    self.mark()
     self.choose_lit(scene)?
+    self.mark()
     self.cut_ready(scene)?
+    self.mark()
     if needs_frame(scene, self.planned, self.uses_now) or scene.shafts()
         self.set_lamps(scene, squares, lm)?
     if scene.light.shadows
         self.record_map(squares, scene)?
     self.stamp(1)
+    self.mark()
     # With smoothing over frames the overlay is drawn after it (std.gfx3d.70).
     self.cut_smoothing(scene)
     graded := scene.look_block(target.w, target.h) != none
@@ -6268,11 +6349,13 @@ pub fn Vulkan.present(
         scene.smoothing == none and not graded and not lensed and not streaked,
         post: post,
     )
+    self.mark()
     self.focus_frame(scene, target, post, scene.smoothing == none and not graded and not streaked)?
     self.settle_frame(scene, target, post, not graded and not streaked)?
     self.motion_frame(scene, target, post, not graded)?
     self.meter_frame(scene, target)?
     self.look_frame(scene, target, true)?
+    self.mark()
     # Layouts: undefined 0, transfer destination 7, present 1000001002.
     self.transition(image, 0, 7, 0, 0x1000, 0x1000, 0x1000)
     unsafe
@@ -6283,6 +6366,7 @@ pub fn Vulkan.present(
     unsafe
         check(vkEndCommandBuffer(self.command), "vkEndCommandBuffer")?
     prepared := time.mono_ns()
+    self.mark()
     done := rec(8)
     i64_at(done, 0, win.drawn)
     signal := rec(8)
@@ -6298,6 +6382,7 @@ pub fn Vulkan.present(
         check(vkResetFences(self.device, 1, done), "vkResetFences")?
         check(vkQueueSubmit(self.queue, 1, submit, win.drawn), "vkQueueSubmit")?
     self.under_way = (prepared - start - waited).to_float() / 1000000.0
+    self.mark()
     chains := rec(8)
     i64_at(chains, 0, win.swapchain)
     a := info(1000001001, 64)
@@ -6309,6 +6394,8 @@ pub fn Vulkan.present(
     mut shown := 0
     unsafe
         shown = vkQueuePresentKHR(self.queue, a).to_int()
+    self.mark()
+    self.slow_report(meshes_before)
     for r in [fences, index, blit, chains, a, done, signal, cell, submit]
         release(r)
     if shown == -1000001004
