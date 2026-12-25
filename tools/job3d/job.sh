@@ -109,6 +109,19 @@ if [ "${1:-linux}" = mac ]; then
     }
     routes="shared copy post lost"
     demo
+    # The overlay in step with its frame (std.gfx3d.54): without the frame given
+    # to the GPU ahead, a picture of the window holds one frame.
+    step "overlay in step with the frame"
+    ./ail build tools/job3d/overlay.ail -o /tmp/gfx3d_overlay || fail=1
+    AIL_ROOT="$PWD" AIL_3D_PRESENT=shared AIL_OVERLAY_FIRST=1 /tmp/gfx3d_overlay >/dev/null 2>&1 &
+    shown=$!
+    sleep 5
+    capture /tmp/gfx3d_overlay.png
+    kill "$shown" 2>/dev/null
+    wait "$shown" 2>/dev/null
+    said=$(/tmp/gfx3d_overlay /tmp/gfx3d_overlay.png)
+    echo "$said"
+    [ "$said" = "overlay: the square is 0 away from its frame's grey, a frame showed true" ] || { echo "FAILED: overlay (shared route)"; fail=1; }
 elif command -v Xvfb >/dev/null 2>&1 && command -v import >/dev/null 2>&1; then
     run tools/app-host/linux/run.sh
     Xvfb :97 -screen 0 1400x900x24 >/dev/null 2>&1 &
