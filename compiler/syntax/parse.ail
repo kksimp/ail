@@ -3178,35 +3178,12 @@ fn Parser.type_args(mut self) List[ast.TypeRef]?
     args
 
 ## Whether the name just before the `[` at the cursor is a local of the enclosing
-## function: a parameter (`run List[int]`), a `run :=` binding or a `for run in`
-## variable written earlier in it. Such a name is indexed, not given type
-## arguments, although a generic `fn run[T]` exists (gen.infer.2).
+## function (shadow.ail). Such a name is indexed, not given type arguments,
+## although a generic `fn run[T]` exists (gen.infer.2).
 fn Parser.local_shadows(self, name str) bool
     if shadowed_in(self.tokens, self.i - 2, name)
         return true
     self.in_interp and shadowed_in(self.outer, self.outer_at, name)
-
-## Whether `name` is bound by a token at or before `from`, back to the start of the function.
-fn shadowed_in(tokens List[Token], from int, name str) bool
-    mut j := from.min(tokens.len() - 1)
-    while j >= 0
-        t := tokens[j].tok
-        if tok_tag(t) == "kw" and tok_text(t) == "fn"
-            return false
-        if tok_tag(t) == "id" and tok_text(t) == name
-            nxt := if j + 1 < tokens.len() then tokens[j + 1].tok else t
-            prev := if j > 0 then tokens[j - 1].tok else t
-            if tok_tag(nxt) == "sym" and tok_text(nxt) == ":="
-                return true
-            if tok_tag(prev) == "kw" and (tok_text(prev) == "for" or tok_text(prev) == "mut")
-                return true
-            # A parameter: the name, then its type (`run List[int]`), after `(` or `,`.
-            if tok_tag(nxt) == "id"
-                and tok_tag(prev) == "sym"
-                and (tok_text(prev) == "(" or tok_text(prev) == ",")
-                return true
-        j -= 1
-    false
 
 ## Calls, fields, methods and indexing (expr.prec.1 level 1).
 fn Parser.postfix(mut self) ast.Expr?
