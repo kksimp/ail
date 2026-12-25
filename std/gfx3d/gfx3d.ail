@@ -191,6 +191,10 @@ pub struct Light
     ## nearest the camera. It needs `shadows`, takes a quarter of the shadow
     ## map, and leaves the sun three `shadow_steps` (std.gfx3d.58).
     pub lamp_shadows int = 0
+    ## Many lamps (std.gfx3d.87): with more than `MANY_FROM` lamps, up to
+    ## `MAX_MANY_LAMPS` of `points` count, and a place looks only at the lamps
+    ## whose reach touches its cell.
+    pub many_lamps bool = false
     ## `0xRRGGBB`: what the directional light and the ambient light are
     ## multiplied by, as a warm sun and a blue sky (std.gfx3d.32).
     pub sun_color int = 0xffffff
@@ -1267,6 +1271,8 @@ pub EXTRA_FRAME := 8192
 pub EXTRA_COVER := 16384
 ## A lamp is a cone of light (std.gfx3d.86).
 pub EXTRA_CONES := 32768
+## Many lamps, found by the cell a place is in (std.gfx3d.87).
+pub EXTRA_MANY := 65536
 
 ## What `Scene.item_uses` finds: some item needs the lamps' shaders, some
 ## item's texture is also in patches (std.gfx3d.66), some item is a cut-out.
@@ -1333,7 +1339,152 @@ pub fn Scene.lit_extras(self, uses int? = none) int
         out += EXTRA_CUTOUTS
     if self.coned()
         out += EXTRA_CONES
+    if self.many()
+        out += EXTRA_MANY
     out
+
+# ---- Many lamps (std.gfx3d.87) ----
+
+## The most lamps of a scene with `Light.many_lamps`; more are left out.
+pub MAX_MANY_LAMPS := 256
+
+## With `Light.many_lamps`, a scene with more lamps than this is lit by
+## cells; one with fewer looks at each lamp, as without it.
+pub MANY_FROM := 8
+
+## The cells are `MANY_GRID` by `MANY_GRID`, over x and z.
+pub MANY_GRID := 64
+
+## The most numbers of lamps the cells' lists hold together.
+pub MANY_LISTED := 16384
+
+## Where in `many_block`, counted in fours of floats, the cells start, the
+## lamps start and the lists start, and how many fours it has.
+pub MANY_CELLS_AT := 1
+pub MANY_LAMPS_AT := 4097
+pub MANY_LISTS_AT := 4865
+pub MANY_FOURS := 8961
+
+## Whether the scene's lamps are found by cells (std.gfx3d.87).
+pub fn Scene.many(self) bool
+    self.light.many_lamps and self.light.points.len() > MANY_FROM
+
+## How many of the scene's lamps count: `MAX_MANY_LAMPS` at most with
+## `Scene.many()`, `MAX_POINT_LIGHTS` at most without.
+pub fn Scene.lamp_limit(self) int
+    if self.many() then MAX_MANY_LAMPS else MAX_POINT_LIGHTS
+
+## A lamp's three fours of floats in `many_block`.
+pub fn PointLight.fours(self) List[float]
+    mut out := [
+        self.at.x,
+        self.at.y,
+        self.at.z,
+        self.reach,
+        ((self.color >> 16) & 255).to_float() / 255.0 * self.strength,
+        ((self.color >> 8) & 255).to_float() / 255.0 * self.strength,
+        (self.color & 255).to_float() / 255.0 * self.strength,
+        self.haloed(),
+    ]
+    out.extend(self.cone())
+    out
+
+## What the renderers have of many lamps (std.gfx3d.87), `MANY_FOURS` fours
+## of floats, for the first `MAX_MANY_LAMPS` of `lamps` (`lamps_in_order`):
+##
+## - four 0: `x0, z0, per, count`. The cells are squares over x and z,
+##   `1 / per` a side, `MANY_GRID` each way from `(x0, z0)`; together they hold
+##   every place a lamp reaches.
+## - from `MANY_CELLS_AT`, a four a cell, row by row along x: `first,
+##   count, 0, 0`, the cell's part of the lists.
+## - from `MANY_LAMPS_AT`, three fours a lamp: `at.x, at.y, at.z, reach`;
+##   its color times its strength, and `haloed()`; `cone()`.
+## - from `MANY_LISTS_AT`, the lists: a float a number, each cell's numbers
+##   rising. A cell lists the lamps whose reach, a little more, touches it.
+##
+## When the lists would hold more than `MANY_LISTED` numbers the cells are
+## made twice as wide until they do not.
+pub fn many_block(lamps List[PointLight]) List[float]
+    count := lamps.len().min(MAX_MANY_LAMPS)
+    mut out := [0.0 for _ in 0..MANY_FOURS * 4]
+    mut x0 := 1.0e30
+    mut z0 := 1.0e30
+    mut x1 := -1.0e30
+    mut z1 := -1.0e30
+    for i in 0..count
+        lamp := lamps[i]
+        reach := lamp.reach.max(0.0) * 1.001
+        x0 = x0.min(lamp.at.x - reach)
+        z0 = z0.min(lamp.at.z - reach)
+        x1 = x1.max(lamp.at.x + reach)
+        z1 = z1.max(lamp.at.z + reach)
+        for k, v in lamp.fours().enumerate()
+            out[(MANY_LAMPS_AT + i * 3) * 4 + k] = v
+    if count == 0
+        return out
+    mut side := ((x1 - x0).max(z1 - z0) / MANY_GRID.to_float()).max(0.001)
+    cells := MANY_GRID * MANY_GRID
+    mut counts := [0 for _ in 0..cells]
+    while true
+        mut total := 0
+        for i in 0..count
+            for c in many_touched(lamps[i], x0, z0, side)
+                counts[c] += 1
+                total += 1
+        if total <= MANY_LISTED
+            break
+        side = side * 2.0
+        counts = [0 for _ in 0..cells]
+    out[0] = x0
+    out[1] = z0
+    out[2] = 1.0 / side
+    out[3] = count.to_float()
+    mut next := [0 for _ in 0..cells]
+    mut sum := 0
+    for c in 0..cells
+        o := (MANY_CELLS_AT + c) * 4
+        out[o] = sum.to_float()
+        out[o + 1] = counts[c].to_float()
+        next[c] = sum
+        sum += counts[c]
+    # Lamp by lamp, so each cell's numbers rise.
+    for i in 0..count
+        for c in many_touched(lamps[i], x0, z0, side)
+            out[MANY_LISTS_AT * 4 + next[c]] = i.to_float()
+            next[c] += 1
+    out
+
+## The cells, `side` wide from `(x0, z0)`, that `lamp`'s reach touches.
+fn many_touched(lamp PointLight, x0 float, z0 float, side float) List[int]
+    # A little more than its reach, so that a place the renderers' own
+    # arithmetic puts in the next cell is lit.
+    reach := lamp.reach.max(0.0) * 1.001 + side * 0.01
+    most := MANY_GRID - 1
+    cx0 := ((lamp.at.x - reach - x0) / side).floor().to_int().max(0)
+    cx1 := ((lamp.at.x + reach - x0) / side).floor().to_int().min(most)
+    cz0 := ((lamp.at.z - reach - z0) / side).floor().to_int().max(0)
+    cz1 := ((lamp.at.z + reach - z0) / side).floor().to_int().min(most)
+    mut out := List[int]()
+    for cz in cz0..cz1 + 1
+        az := z0 + cz.to_float() * side
+        dz := lamp.at.z - lamp.at.z.max(az).min(az + side)
+        for cx in cx0..cx1 + 1
+            ax := x0 + cx.to_float() * side
+            dx := lamp.at.x - lamp.at.x.max(ax).min(ax + side)
+            if dx * dx + dz * dz <= reach * reach
+                out.push(cz * MANY_GRID + cx)
+    out
+
+## The part of `block`'s lists (`many_block`) for the place `x, z`: where it
+## starts and how many numbers it has, none outside the cells.
+pub fn many_cell(block List[float], x float, z float)(int, int)
+    gx := (x - block[0]) * block[2]
+    gz := (z - block[1]) * block[2]
+    side := MANY_GRID.to_float()
+    if not (gx >= 0.0 and gx < side and gz >= 0.0 and gz < side)
+        return (0, 0)
+    o := (MANY_CELLS_AT + gz.to_int() * MANY_GRID + gx.to_int()) * 4
+    (block[o].to_int(), block[o + 1].to_int())
 
 # ---- Cones of light (std.gfx3d.86) ----
 
@@ -1364,16 +1515,16 @@ pub fn cone_share(cone List[float], lx float, ly float, lz float) float
 
 ## Whether a lamp of the scene that counts is a cone of light.
 pub fn Scene.coned(self) bool
-    for i in 0..self.light.points.len().min(MAX_POINT_LIGHTS)
+    for i in 0..self.light.points.len().min(self.lamp_limit())
         if self.light.points[i].towards != none
             return true
     false
 
-## `PointLight.cone` of each of `lamps` that counts, four floats a lamp, in
-## their order.
-pub fn cone_block(lamps List[PointLight]) List[float]
+## `PointLight.cone` of each of the first `most` of `lamps`, four floats a
+## lamp, in their order.
+pub fn cone_block(lamps List[PointLight], most int = 32) List[float]
     mut out := List[float]()
-    for i in 0..lamps.len().min(MAX_POINT_LIGHTS)
+    for i in 0..lamps.len().min(most)
         out.extend(lamps[i].cone())
     out
 

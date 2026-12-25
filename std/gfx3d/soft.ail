@@ -312,12 +312,21 @@ fn lamps(
     map List[float] = [],
     casting int = 0,
     cones List[float] = [],
+    many List[float] = [],
 )(gfx3d.Vec3, gfx3d.Vec3, gfx3d.Vec3)
     mut lit := gfx3d.v3(0.0, 0.0, 0.0)
     mut mirrored := gfx3d.v3(0.0, 0.0, 0.0)
     # What a material mirrors in its own color (std.gfx3d.81).
     mut tinted := gfx3d.v3(0.0, 0.0, 0.0)
-    for i in 0..points.len().min(gfx3d.MAX_POINT_LIGHTS)
+    # With many lamps, only those of the place's cell (std.gfx3d.87).
+    mut first := 0
+    mut last := points.len().min(gfx3d.MAX_POINT_LIGHTS)
+    if many.len() > 0
+        start, listed := gfx3d.many_cell(many, p.x, p.z)
+        first = start
+        last = start + listed
+    for j in first..last
+        i := if many.len() > 0 then many[gfx3d.MANY_LISTS_AT * 4 + j].to_int() else j
         lamp := points[i]
         to := lamp.at.minus(p)
         far := to.length()
@@ -431,6 +440,7 @@ fn shade(
     glass_depth List[float] = [],
     start float = 0.5,
     cones List[float] = [],
+    many List[float] = [],
 )(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
     # Light on the far side comes through by the item's `through` (std.gfx3d.55).
@@ -506,6 +516,7 @@ fn shade(
         map: map,
         casting: light.casting(),
         cones: cones,
+        many: many,
     )
     if material or (light.mirror > 0.0 and glint > 0.0)
         # The sky's light, mirrored (std.gfx3d.48). A material mirrors it
@@ -919,6 +930,7 @@ fn fill_triangle(
     glass_depth List[float] = [],
     cover List[float] = [],
     cones List[float] = [],
+    many List[float] = [],
 )
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
@@ -1113,6 +1125,7 @@ fn fill_triangle(
                 glass_depth: glass_depth,
                 start: gfx3d.shaft_start(x, y),
                 cones: cones,
+                many: many,
             )
             # A graded frame has added what the surface gives off already.
             if grade == none
@@ -1754,7 +1767,10 @@ pub fn draw_deep(
     knobs := scene.knobs()
     curve := scene.camera.depth_curve()
     cover := if scene.covered() then gfx3d.rain_slot(scene.rain_square()) else List[float]()
-    cones := if scene.coned() then gfx3d.cone_block(light.points) else List[float]()
+    mut cones := List[float]()
+    if scene.coned()
+        cones = gfx3d.cone_block(light.points, most: scene.lamp_limit())
+    many := if scene.many() then gfx3d.many_block(light.points) else List[float]()
     # What shiny surfaces mirror (std.gfx3d.50, .57), and what the sky shows.
     mut around := picture_of(textures, scene.mirrored())
     if cube := around
@@ -1845,6 +1861,7 @@ pub fn draw_deep(
                     glass_depth: glass_depth,
                     cover: cover,
                     cones: cones,
+                    many: many,
                 )
     if block := creases
         occlude(mut px, depth, block, w, h)

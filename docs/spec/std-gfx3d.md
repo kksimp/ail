@@ -2187,6 +2187,48 @@ fn main()
     print(gfx3d.PointLight(at: gfx3d.v3(0.0, 3.0, 0.0)).cone())
 ```
 
+**std.gfx3d.87** — `Light.many_lamps`, false by default, lets more lamps
+count: in a scene with it and more than `MANY_FROM` (8) lamps,
+`Scene.many()`, the first `MAX_MANY_LAMPS` (256) of the lamps in the
+renderer's order (std.gfx3d.58) light surfaces, `Scene.lamp_limit()`, and a
+surface looks only at the lamps of the cell its place is in. The cells are
+`MANY_GRID` (64) by 64 squares over x and z that together hold every place a
+lamp reaches; a cell lists, in rising order, the lamps whose reach, taken
+0.1 percent and a hundredth of a cell longer, touches it.
+`many_block(lamps)` is what the renderers have, `MANY_FOURS` fours of
+floats: `x0, z0, 1 / side, count`; from four `MANY_CELLS_AT` a four a cell,
+row by row along x, with where its list starts and how many numbers it has;
+from `MANY_LAMPS_AT` three fours a lamp, its place and reach, its color
+times its strength and its halo, and its cone (std.gfx3d.86); from
+`MANY_LISTS_AT` the lists, a float a number. `many_cell(block, x, z)` is a
+place's part of the lists, nothing outside the cells. When the lists would
+hold more than `MANY_LISTED` (16,384) numbers the cells are made twice as
+wide until they do not. The picture is the one that looking at each of
+those lamps gives. Lamps' shadows (std.gfx3d.58) are cast by the first
+lamps as before; halos (std.gfx3d.59) are drawn for the first 32. A scene
+without `many_lamps`, or with 8 lamps or fewer, is drawn by shaders without
+this code (`EXTRA_MANY`), as before to the bit. *(ADR 1785)*
+
+```ail rules=std.gfx3d.87
+use std.gfx3d
+
+fn main()
+    mut lamps := List[gfx3d.PointLight]()
+    for k in 0..40
+        lamps.push(gfx3d.PointLight(at: gfx3d.v3(k.to_float() * 4.0, 2.0, 0.0), reach: 5.0))
+    block := gfx3d.many_block(lamps)
+    print(block[3])
+    first, count := gfx3d.many_cell(block, 40.0, 0.0)
+    print(count)
+    print(block[gfx3d.MANY_LISTS_AT * 4 + first])
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 6.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0x000000)
+    scene.light.points = lamps
+    print(scene.lamp_limit())
+    scene.light.many_lamps = true
+    print(scene.lamp_limit())
+```
+
 **std.gfx3d.73** — `renderer.set_load_limit(ms)` sets the most milliseconds
 of a frame that go to handing new meshes to the GPU. With the limit 0, as at
 the start, a frame first hands over every mesh added since the last one. With a

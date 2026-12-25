@@ -671,6 +671,11 @@ pub struct Vulkan
     other_hazes Beams? = none
     ## `Scene.lamps_in_order` of the frame being drawn (std.gfx3d.58).
     lamps_now List[gfx3d.PointLight] = []
+    ## The lamps whose `gfx3d.many_block` is in the buffer `many_in`
+    ## (std.gfx3d.87).
+    many_for List[gfx3d.PointLight] = []
+    many_in int = 0
+    many_cells bool = false
     ## `Scene.item_uses` of the frame being drawn.
     uses_now int = 0
     ## Each shader's code, for the pipelines of `lit_sets`.
@@ -2883,8 +2888,8 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
         )?
     layout := take(out)
     self.bind_storage(set, 1, texels, size * size * 4)
-    lamps := block(self.device, self.physical, LAMP_BYTES, 0x20)?
-    self.bind_storage(set, 3, lamps.buffer, LAMP_BYTES)
+    lamps := block(self.device, self.physical, LAMP_BYTES + MANY_BYTES, 0x20)?
+    self.bind_storage(set, 3, lamps.buffer, LAMP_BYTES + MANY_BYTES)
     mut glow := 0
     if self.glows
         glow = make_pipeline(self.device, layout, self.render_pass, Kind.Solid, true, glows: true)?
@@ -2973,6 +2978,9 @@ fn bent_pipelines(
 ## shafts of light and the eight of the veils.
 LAMP_BYTES := 2336
 
+## After them, `gfx3d.many_block` (std.gfx3d.87).
+MANY_BYTES := gfx3d.MANY_FOURS * 16
+
 ## What shadows and lamps share.
 fn Vulkan.shading(mut self) Shade ! VulkanError
     if held := self.shade
@@ -3038,6 +3046,7 @@ LIT_FULL := gfx3d.EXTRA_LAMP_SHADOWS
     + gfx3d.EXTRA_FRAME
     + gfx3d.EXTRA_COVER
     + gfx3d.EXTRA_CONES
+    + gfx3d.EXTRA_MANY
 
 ## Where in `lit_sets` the set of `mask` is, added empty when it is new.
 fn Vulkan.lit_set(mut self, mask int) int
@@ -3261,6 +3270,31 @@ fn Vulkan.set_lamps(
     # without one, which the shader with every effect may draw.
     for k, value in gfx3d.cone_block(self.lamps_now).enumerate()
         f32_at(at, 1824 + k * 4, value)
+    # Many lamps (std.gfx3d.87): their cells, written when the lamps change.
+    # A scene without them has its lamps listed in the first cell and a cell
+    # size without end (`per` 0), for the shader with every effect.
+    cells := scene.many()
+    if self.many_in != made.lamps.buffer
+        or self.many_cells != cells
+        or self.many_for != self.lamps_now
+        if cells
+            many := gfx3d.many_block(self.lamps_now)
+            end := gfx3d.MANY_LAMPS_AT * 4 - 4
+            listed := (many[end] + many[end + 1]).to_int()
+            for k in 0..(gfx3d.MANY_LAMPS_AT + many[3].to_int() * 3) * 4
+                f32_at(at, LAMP_BYTES + k * 4, many[k])
+            for k in gfx3d.MANY_LISTS_AT * 4..gfx3d.MANY_LISTS_AT * 4 + listed
+                f32_at(at, LAMP_BYTES + k * 4, many[k])
+        else
+            for k, v in [0.0, 0.0, 0.0, count.to_float(), 0.0, count.to_float()].enumerate()
+                f32_at(at, LAMP_BYTES + k * 4, v)
+            for i in 0..count
+                for k, v in self.lamps_now[i].fours().enumerate()
+                    f32_at(at, LAMP_BYTES + (gfx3d.MANY_LAMPS_AT + i * 3) * 16 + k * 4, v)
+                f32_at(at, LAMP_BYTES + gfx3d.MANY_LISTS_AT * 16 + i * 4, i.to_float())
+        self.many_in = made.lamps.buffer
+        self.many_for = self.lamps_now
+        self.many_cells = cells
     # Where the rain's square of the map lies (std.gfx3d.85); zeros without.
     for k, value in gfx3d.rain_slot(scene.rain_square()).enumerate()
         f32_at(at, 1776 + k * 4, value)

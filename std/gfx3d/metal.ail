@@ -64,7 +64,7 @@ pub error struct MetalError "{self.why}"
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; };
+    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; float4 lots; };
     struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
     struct Skin \{ float4 joints; float4 weights; };
     struct Bent \{ float4 at; float3 n; };
@@ -351,6 +351,7 @@ SHADERS := """
                            depth2d<float> map [[texture(0)]],
                            texture2d<float> picture [[texture(1)]],
                            constant Lamp* lamps [[buffer(1)]],
+                           constant float4* many [[buffer(2)]],
                            texture2d<float> bumps [[texture(2)]],
                            texture2d<float> rough [[texture(3)]],
                            texture2d<float> glows [[texture(4)]],
@@ -603,10 +604,35 @@ SHADERS := """
         if (count > 0 || shine > 0.0 || material) \{
             float3 sight = f.eye.w > 0.0 ? normalize(f.eye.xyz - in.world) : f.eye.xyz;
             float seen_at = max(abs(dot(n, sight)), 0.0001);
-            for (int k = 0; k < count; k++) \{
-                float3 to = lamps[k].at.xyz - in.world;
+            // With many lamps, only those of the place's cell
+            // (std.gfx3d.87, gfx3d.many_block and many_cell).
+            bool cells = (fx_set & 65536) != 0 && f.lots.x > 0.5;
+            int first = 0;
+            int last = count;
+            if (cells) \{
+                float gx = (in.world.x - many[0].x) * many[0].z;
+                float gz = (in.world.z - many[0].y) * many[0].z;
+                last = 0;
+                if (gx >= 0.0 && gx < 64.0 && gz >= 0.0 && gz < 64.0) \{
+                    float4 cell = many[1 + int(gz) * 64 + int(gx)];
+                    first = int(cell.x);
+                    last = first + int(cell.y);
+                }
+            }
+            for (int j = first; j < last; j++) \{
+                int k = j;
+                Lamp lamp;
+                if (cells) \{
+                    k = int(many[4865 + (j >> 2)][j & 3]);
+                    lamp.at = many[4097 + k * 3];
+                    lamp.color = many[4098 + k * 3];
+                    lamp.cone = many[4099 + k * 3];
+                } else \{
+                    lamp = lamps[k];
+                }
+                float3 to = lamp.at.xyz - in.world;
                 float far = length(to);
-                float reach = lamps[k].at.w;
+                float reach = lamp.at.w;
                 if (far >= reach || far <= 0.0) continue;
                 float3 l = to / far;
                 float facing = dot(n, l);
@@ -614,7 +640,7 @@ SHADERS := """
                 float fade = (1.0 - far / reach) * (1.0 - far / reach);
                 if ((fx_set & 32768) != 0) \{
                     // A cone of light (std.gfx3d.86, gfx3d.cone_share).
-                    float within = saturate(lamps[k].cone.w - dot(l, lamps[k].cone.xyz));
+                    float within = saturate(lamp.cone.w - dot(l, lamp.cone.xyz));
                     if (within <= 0.0) continue;
                     fade *= within * within;
                 }
@@ -657,7 +683,7 @@ SHADERS := """
                         fade *= seen / 9.0;
                     }
                 }
-                float3 c = lamps[k].color.rgb * fade;
+                float3 c = lamp.color.rgb * fade;
                 if (facing <= 0.0) \{
                     added += c * (-facing * through);
                     continue;
@@ -1389,7 +1415,7 @@ SHADERS := """
     }
     """
 
-FRAME_FLOATS := 232
+FRAME_FLOATS := 236
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
@@ -1427,8 +1453,8 @@ struct Coming
 ## draws any frame correctly, and those a set of pipelines is told apart by.
 ## Cut-outs are not among them: a solid item with no cut-off has its own
 ## pipeline already.
-FX_FULL := 65535
-FX_TOLD := 65535 - 256
+FX_FULL := 131071
+FX_TOLD := 131071 - 256
 
 ## The mesh pipelines whose shader has the code of only the effects in `mask`
 ## (`gfx3d.Scene.lit_extras`), so that a frame without an effect runs none of
@@ -1499,6 +1525,10 @@ pub struct Metal
     ## The joint matrices of a frame's bent items, and the buffer's size.
     bones int
     bone_bytes int
+    ## The buffer of `gfx3d.many_block` (std.gfx3d.87), 0 before the first
+    ## scene with many lamps, and the lamps it was made for.
+    many int
+    many_for List[gfx3d.PointLight]
     ## The sampler of each of `textures`, one of `samplers` by its anisotropy
     ## 1, 2, 4, 8 or 16 (std.gfx3d.31).
     chosen List[int]
@@ -1933,7 +1963,7 @@ fn pipeline(
     covered bool = false,
     whole bool = false,
     veil bool = false,
-    effects int = 65535,
+    effects int = 131071,
 ) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
     vf := msg1(library, "newFunctionWithName:", ns_string(vertex))
@@ -2158,6 +2188,8 @@ pub fn open() Metal ! MetalError
         instance_bytes: 0,
         bones: 0,
         bone_bytes: 0,
+        many: 0,
+        many_for: [],
         chosen: [],
         slices: Map[int, List[int]](),
         samplers: [sampler(device, n) for n in [1, 2, 4, 8, 16]],
@@ -3040,6 +3072,8 @@ fn frame_values(
         block.extend([0.0 for _ in 0..24])
     # Where the rain's square of the shadow map lies (std.gfx3d.85).
     block.extend(gfx3d.rain_slot(scene.rain_square(), flip: true))
+    # Whether the lamps are found by cells (std.gfx3d.87).
+    block.extend([if scene.many() then 1.0 else 0.0, 0.0, 0.0, 0.0])
     block
 
 ## Copies the frame's instance records to a buffer the GPU reads.
@@ -3917,7 +3951,29 @@ fn Metal.start_main(self, enc int, scene gfx3d.Scene)
         lamp_block := pool_take(self.spare, values.len() * 4)
         put_floats(lamp_block, values)
         msg3(enc, "setFragmentBytes:length:atIndex:", address(lamp_block), values.len() * 4, 1)
+        # The cells of many lamps (std.gfx3d.87); without them the shader
+        # does not read what is here.
+        if scene.many() and self.many != 0
+            msg3(enc, "setFragmentBuffer:offset:atIndex:", self.many, 0, 2)
+        else
+            msg3(enc, "setFragmentBytes:length:atIndex:", address(lamp_block), values.len() * 4, 2)
         pool_give(self.spare, lamp_block, values.len() * 4)
+
+## Hands the GPU `gfx3d.many_block` of the frame's lamps, when they are not
+## the lamps it has (std.gfx3d.87).
+fn Metal.hold_many(mut self)
+    if self.many != 0 and self.many_for == self.lamps_now
+        return
+    if self.many == 0
+        # MTLResourceStorageModeShared is 0.
+        self.many = msg2(self.device, "newBufferWithLength:options:", gfx3d.MANY_FOURS * 16, 0)
+        if self.many == 0
+            return
+    mut packed := List[u8]()
+    for v in gfx3d.many_block(self.lamps_now)
+        packed.push_f32_le(v)
+    copy_bytes(msg0(self.many, "contents"), packed)
+    self.many_for = self.lamps_now
 
 ## The frame's main pass again after ambient occlusion and the shafts of
 ## light, which read the frame's block at `frame`: the color and depth
@@ -4266,6 +4322,8 @@ fn Metal.run(
     if shadows and self.keeps_lamps
         # A lamp that still casts keeps its squares of the map.
         self.lamps_now = self.lamp_keep.settled(self.lamps_now, scene.lamp_shadows())
+    if scene.many()
+        self.hold_many()
     # A lamp's squares of the shadow map are kept while nothing changes
     # within its reach (std.gfx3d.58).
     mut lamps_held := List[bool]()

@@ -542,6 +542,8 @@ fn mesh_fragment(
             and (extras & gfx3d.EXTRA_WET) != 0
             and not veiled
         lamps.cones_at = cones_member(lamps, veiled)
+        lamps.many = (extras & gfx3d.EXTRA_MANY) != 0
+        lamps.many_at = lamps.cones_at + (if lamps.cones then 1 else 0)
         # Rings are in puddles and on water.
         lamps.rings = (extras & gfx3d.EXTRA_RINGS) != 0
             and (extras & gfx3d.EXTRA_WET) != 0
@@ -645,6 +647,10 @@ fn mesh_fragment(
         # A vector for each lamp: `gfx3d.cone_block`.
         m.op(71, [lamps.cones_t, 6, 16])
         m.op(72, [lamps.frame_t, cones_member(lamps, veiled), 35, 1824])
+    if lamps.many
+        # The rest of the block, in fours of floats: `gfx3d.many_block`.
+        m.op(71, [lamps.many_t, 6, 16])
+        m.op(72, [lamps.frame_t, lamps.many_at, 35, 2336])
     if lit
         decorate_lamps(mut m, lamps)
         # The normal and roughness maps: binding 0 of sets 2 and 3.
@@ -1836,6 +1842,13 @@ struct Lamps
     cones bool = false
     cones_t int = 0
     cones_at int = 0
+    ## Many lamps (std.gfx3d.87): whether the shader finds them by cells,
+    ## the type of their part of the block, which member it is, and the
+    ## numbers 4097, 4865, 63, 64.0 and 64.
+    many bool = false
+    many_t int = 0
+    many_at int = 0
+    manyc List[int] = []
     cover bool = false
     open int = 0
     cover_t int = 0
@@ -1947,7 +1960,7 @@ fn lamp_ids(mut m Module) Lamps
         slots_n: m.id(),
         shafts_t: m.id(),
         slots_at: m.id(),
-        nth: [m.id() for _ in 0..14],
+        nth: [m.id() for _ in 0..16],
         eight: m.id(),
         seven: m.id(),
         sky: [m.id() for _ in 0..7],
@@ -1973,6 +1986,8 @@ fn lamp_ids(mut m Module) Lamps
         glassc: [m.id() for _ in 0..17],
         cover_t: m.id(),
         cones_t: m.id(),
+        many_t: m.id(),
+        manyc: [m.id() for _ in 0..5],
         coverc: [m.id() for _ in 0..2],
         ringi: [m.id() for _ in 0..8],
     )
@@ -2065,6 +2080,16 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
         # After those: at 1824, a vector for each lamp.
         m.op(28, [l.cones_t, b.v4, l.count])
         members.push(l.cones_t)
+    if l.many
+        # Last: at 2336, as many fours as the buffer holds. OpTypeRuntimeArray
+        # is 29.
+        m.op(29, [l.many_t, b.v4])
+        members.push(l.many_t)
+        m.op(43, [b.int_t, l.manyc[0], gfx3d.MANY_LAMPS_AT])
+        m.op(43, [b.int_t, l.manyc[1], gfx3d.MANY_LISTS_AT])
+        m.op(43, [b.int_t, l.manyc[2], gfx3d.MANY_GRID - 1])
+        m.op(43, [b.float_t, l.manyc[3], float_bits32(gfx3d.MANY_GRID.to_float())])
+        m.op(43, [b.int_t, l.manyc[4], gfx3d.MANY_GRID])
     if l.rings
         for k, v in [
             3.7,
@@ -3113,6 +3138,80 @@ fn lamp_light(
     m.op(62, [l.i, b.c0])
     if (extras & gfx3d.EXTRA_LAMP_SHADOWS) != 0
         lamps_seen(mut m, b, d, l, glsl, world, unit)
+    mut limit := lamps
+    if l.many
+        # Only the lamps of the fragment's cell (std.gfx3d.87,
+        # gfx3d.many_cell). OpLogicalAnd is 167, OpFOrdGreaterThanEqual 190,
+        # OpFOrdLessThan 184.
+        head := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, l.nth[l.many_at], b.c0])])
+        per := emit(mut m, 81, b.float_t, [head, 2])
+        gx := emit(mut m, 133, b.float_t, [
+            emit(mut m, 131, b.float_t, [
+                emit(mut m, 81, b.float_t, [world, 0]),
+                emit(mut m, 81, b.float_t, [head, 0]),
+            ]),
+            per,
+        ])
+        gz := emit(mut m, 133, b.float_t, [
+            emit(mut m, 131, b.float_t, [
+                emit(mut m, 81, b.float_t, [world, 2]),
+                emit(mut m, 81, b.float_t, [head, 1]),
+            ]),
+            per,
+        ])
+        mut inside := emit(mut m, 190, d.bool_t, [gx, b.zero])
+        for test in [
+            emit(mut m, 184, d.bool_t, [gx, l.manyc[3]]),
+            emit(mut m, 190, d.bool_t, [gz, b.zero]),
+            emit(mut m, 184, d.bool_t, [gz, l.manyc[3]]),
+        ]
+            inside = emit(mut m, 167, d.bool_t, [inside, test])
+        # FClamp is 43 and SClamp 45; the float is kept in the cells first,
+        # so that a place far outside does not overflow the conversion.
+        ix := emit(mut m, 12, b.int_t, [
+            glsl,
+            45,
+            emit(mut m, 110, b.int_t, [emit(mut m, 12, b.float_t, [
+                glsl,
+                43,
+                gx,
+                b.zero,
+                l.manyc[3],
+            ])]),
+            b.c0,
+            l.manyc[2],
+        ])
+        iz := emit(mut m, 12, b.int_t, [
+            glsl,
+            45,
+            emit(mut m, 110, b.int_t, [emit(mut m, 12, b.float_t, [
+                glsl,
+                43,
+                gz,
+                b.zero,
+                l.manyc[3],
+            ])]),
+            b.c0,
+            l.manyc[2],
+        ])
+        # The cells start at four 1 (gfx3d.MANY_CELLS_AT), 64 a row.
+        cell := emit(mut m, 128, b.int_t, [
+            emit(mut m, 128, b.int_t, [emit(mut m, 132, b.int_t, [iz, l.manyc[4]]), ix]),
+            b.c1,
+        ])
+        listed := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [
+            l.frame,
+            l.nth[l.many_at],
+            cell,
+        ])])
+        first := emit(mut m, 110, b.int_t, [emit(mut m, 81, b.float_t, [listed, 0])])
+        held := emit(mut m, 169, b.int_t, [
+            inside,
+            emit(mut m, 110, b.int_t, [emit(mut m, 81, b.float_t, [listed, 1])]),
+            b.c0,
+        ])
+        m.op(62, [l.i, first])
+        limit = emit(mut m, 128, b.int_t, [first, held])
     header := m.id()
     check := m.id()
     body := m.id()
@@ -3124,13 +3223,53 @@ fn lamp_light(
     m.op(246, [done, step, 0])
     m.op(249, [check])
     m.op(248, [check])
-    i := emit(mut m, 61, b.int_t, [l.i])
-    more := emit(mut m, 177, d.bool_t, [i, lamps])
+    j := emit(mut m, 61, b.int_t, [l.i])
+    more := emit(mut m, 177, d.bool_t, [j, limit])
     m.op(250, [more, body, done])
     m.op(248, [body])
     # lamps[i].at is member 2, element i, member 0; its color member 1.
-    place := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c2, i, b.c0])])
-    given := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c2, i, b.c1])])
+    mut i := j
+    mut place := 0
+    mut given := 0
+    mut coned := 0
+    if l.many
+        # The list's number `j` is lamp `i`: four numbers a four, from four
+        # 4865. OpShiftRightArithmetic is 195, OpBitwiseAnd 199,
+        # OpVectorExtractDynamic 77. Its three fours start at 4097 + 3 i.
+        four := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, l.nth[l.many_at], emit(
+            mut m,
+            128,
+            b.int_t,
+            [l.manyc[1], emit(mut m, 195, b.int_t, [j, b.c2])],
+        )])])
+        i = emit(mut m, 110, b.int_t, [emit(mut m, 77, b.float_t, [four, emit(
+            mut m,
+            199,
+            b.int_t,
+            [j, l.nth[3]],
+        )])])
+        base := emit(mut m, 128, b.int_t, [l.manyc[0], emit(mut m, 132, b.int_t, [i, l.nth[3]])])
+        place = emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, l.nth[l.many_at], base])])
+        given = emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [
+            l.frame,
+            l.nth[l.many_at],
+            emit(mut m, 128, b.int_t, [base, b.c1]),
+        ])])
+        if l.cones
+            coned = emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [
+                l.frame,
+                l.nth[l.many_at],
+                emit(mut m, 128, b.int_t, [base, b.c2]),
+            ])])
+    else
+        place = emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c2, i, b.c0])])
+        given = emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c2, i, b.c1])])
+        if l.cones
+            coned = emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [
+                l.frame,
+                l.nth[l.cones_at],
+                i,
+            ])])
     spot := emit(mut m, 79, b.v3, [place, place, 0, 1, 2])
     reach := emit(mut m, 12, b.float_t, [glsl, 40, emit(mut m, 81, b.float_t, [place, 3]), l.tiny])
     to := emit(mut m, 131, b.v3, [spot, world])
@@ -3168,7 +3307,7 @@ fn lamp_light(
     mut fade := emit(mut m, 133, b.float_t, [emit(mut m, 133, b.float_t, [near, near]), seen_by])
     if l.cones
         # A cone of light (std.gfx3d.86, gfx3d.cone_share).
-        cone := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, l.nth[l.cones_at], i])])
+        cone := coned
         within := emit(mut m, 12, b.float_t, [
             glsl,
             43,
@@ -3210,7 +3349,7 @@ fn lamp_light(
         )])])
     m.op(249, [step])
     m.op(248, [step])
-    m.op(62, [l.i, emit(mut m, 128, b.int_t, [i, b.c1])])
+    m.op(62, [l.i, emit(mut m, 128, b.int_t, [j, b.c1])])
     m.op(249, [header])
     m.op(248, [done])
     # The sun's highlight: shine times its strength, shadowed, where it shines.

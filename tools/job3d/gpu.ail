@@ -1451,6 +1451,52 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 darker += 1
     print("cones: {coned_apart} of 65536 pixels differ from the processor's {coned_apart < 2500}")
     print("cones change the picture: {darker > 1000}")
+    # And many lamps found by cells (std.gfx3d.87): 60 over the ground, some
+    # of them cones, against the processor and against the first 32 alone.
+    game.light.points = []
+    for k in 0..60
+        game.light.points.push(gfx3d.PointLight(
+            at: gfx3d.v3(((k * 37) % 13).to_float() - 6.0, 1.5, ((k * 53) % 11).to_float() - 5.0),
+            color: 0x4080ff + k * 0x030000 % 0xff0000,
+            strength: 1.5,
+            reach: 2.0 + (k % 3).to_float(),
+            towards: (if k % 4 == 0 then gfx3d.v3(0.3, -1.0, 0.0) else none),
+            outer: 50.0,
+        ))
+    mut first32 := gpu.render(game, 256, 256)?
+    for _ in 0..3
+        first32 = gpu.render(game, 256, 256)?
+    game.light.many_lamps = true
+    print("many lamps: on {game.many()}")
+    mut lots := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        lots = gpu.render(game, 256, 256)?
+    lots_there := cpu.render(game, 256, 256)?
+    mut lots_apart := 0
+    mut more := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(lots.pixel(x, y), lots_there.pixel(x, y))
+                lots_apart += 1
+            if lots.pixel(x, y) != first32.pixel(x, y)
+                more += 1
+    print("many lamps: {lots_apart} of 65536 pixels differ from the processor's {lots_apart < 2500}")
+    print("many lamps change the picture: {more > 1000}")
+    # The same 24 lamps by cells and one by one.
+    game.light.points = game.light.points.slice(0, 24)
+    mut celled := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        celled = gpu.render(game, 256, 256)?
+    game.light.many_lamps = false
+    mut each := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        each = gpu.render(game, 256, 256)?
+    mut cells_apart := 0
+    for y in 0..256
+        for x in 0..256
+            if celled.pixel(x, y) != each.pixel(x, y)
+                cells_apart += 1
+    print("many lamps: 24 by cells and one by one, {cells_apart} of 65536 pixels differ {cells_apart == 0}")
     game.light.points = held
 
 ## A pillar, a box and a pane of glass around two lamps with halos
