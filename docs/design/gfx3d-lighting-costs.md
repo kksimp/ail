@@ -55,7 +55,17 @@ pass. That leaves the cut-outs' depth one step off for what follows (a see-throu
 later reader of the frame's depth). `AIL_3D_CUT_EXACT=1` draws the exact depth once more after the colors; it is off
 by default because it cost 0.35 ms of the village's 1.75 ms gain. Also left open (std.gfx3d.25): a plain cut-out and a
 bent or custom-shaded one at exactly one depth. `tools/job3d/mix.ail 1920 1080 ties` with `save` and `compare` is
-the test. Metal has no such pass yet.
+the test.
+
+Metal draws the same three steps (2026-12-25), from 16 plain cut-outs in any frame. There the cost was larger: a
+cut-out's pixel is thrown away at the end of the lit shader, after every texture sample, so each layer of leaves paid
+for the lamps, the shadows and the mirrored sky (on an M2, with every cut-out of The Living Chronicle's wooded land
+made solid, the card's time fell from 13.7 to 10.4 ms: the most this pass can win there). The colors are drawn with the
+shader that throws nothing away, whose alpha still chooses an edge's samples, under an equal test; a hole is not
+shaded, because the depth pass wrote nothing there. The two passes meet only if a vertex gets the very same position
+in both pipelines, so the position is marked `invariant` and the shaders are compiled with `preserveInvariance`
+(macOS 11); without it the frame is drawn in one pass. The triangles last to first are read from the mesh's index
+buffer by the CPU, which shares it with the GPU. In a single pass a hole now skips the lighting arithmetic too.
 
 The colors need each cut-out mesh's triangles last to first, copied once on the GPU in the frame that first draws it.
 A buffer and an allocation for each took 0.3 to 0.8 ms of that frame on the RTX 3070 (two meshes in one frame 1.4 ms);

@@ -69,7 +69,7 @@ SHADERS := """
     struct Skin \{ float4 joints; float4 weights; };
     struct Bent \{ float4 at; float3 n; };
     struct Lamp \{ float4 at; float4 color; float4 cone; };
-    struct V \{ float4 pos [[position]]; float3 n; float3 s; float2 uv; float3 world;
+    struct V \{ float4 pos [[position, invariant]]; float3 n; float3 s; float2 uv; float3 world;
                float4 mat [[flat]]; float4 color [[flat]]; float3 dir [[flat]]; float3 tint;
                float3 ambient [[flat]]; float3 sun [[flat]]; };
     // The effects this copy of the mesh shader is built with, added up as
@@ -198,6 +198,17 @@ SHADERS := """
     fragment void map_cut_f(C in [[stage_in]], texture2d<float> picture [[texture(1)]],
                             sampler smooth [[sampler(0)]]) \{
         if (picture.sample(smooth, in.uv).a < in.cut) discard_fragment();
+    }
+    // The depth of a plain cut-out before its color (std.gfx3d.25,
+    // Metal.cut_ready): what mesh_f keeps of it, by the same arithmetic. The
+    // alpha chooses the samples (std.gfx3d.47); no color is written.
+    fragment float4 cut_depth_f(V in [[stage_in]], texture2d<float> picture [[texture(1)]],
+                                sampler smooth [[sampler(0)]]) \{
+        float4 sampled = picture.sample(smooth, in.uv);
+        float cut = in.mat.w;
+        float inside = saturate((sampled.a - cut) / max(fwidth(sampled.a), 1.0e-6) + 0.5);
+        if (inside <= 0.0) discard_fragment();
+        return float4(0.0, 0.0, 0.0, inside);
     }
     // gfx3d.material_light (std.gfx3d.81): the share of a light from `l` a
     // material mirrors in its own color, and the share it mirrors as it is.
@@ -1549,6 +1560,9 @@ struct Loaded
     joints int
     skin int
     colors int
+    ## The indices with the triangles last to first, made when a frame first
+    ## draws the mesh as a cut-out whose depth goes first (`Metal.cut_ready`).
+    back int = 0
 
 ## A mesh on its way to the GPU under a load limit (std.gfx3d.73): its buffers,
 ## made at their full size, and how far they are written.
@@ -1785,6 +1799,28 @@ pub struct Metal
     ## A mesh's first three buffers go to the encoder in one call
     ## (`AIL_3D_BIND_RANGE=0`: one call each).
     ranged bool = true
+    ## The cut-outs' depth before their colors (std.gfx3d.25, `cut_ready`).
+    ## `cut_first` is -1 to choose by the frame, 0 never, 1 always
+    ## (`AIL_3D_CUT_DEPTH`); `cut_exact` says the same of their exact depth
+    ## drawn once more after the colors (`AIL_3D_CUT_EXACT`), -1 for a frame
+    ## the next one mirrors. `places_agree` is whether the shaders were compiled
+    ## to give a vertex one position in every pipeline, without which the
+    ## colors would miss the depth. `cut_colors` holds the pipeline of the
+    ## colors for each set of effects, `cut_color` this frame's;
+    ## `cut_runs` the frame's runs of such cut-outs and `cut_backs` where each
+    ## one's records start, last to first. `bias_on` and `bias_off` are calls
+    ## kept ready that set an encoder's depth bias.
+    cut_first int = -1
+    cut_exact int = -1
+    places_agree bool = false
+    cut_depth_pso int = 0
+    cut_colors Map[int, int] = Map[int, int]()
+    cut_color int = 0
+    equal_depth int = 0
+    cut_runs List[int] = []
+    cut_backs List[int] = []
+    bias_on int = 0
+    bias_off int = 0
     spare_instances int = 0
     spare_instance_bytes int = 0
     spare_bones int = 0
@@ -2229,6 +2265,81 @@ fn depth_pipeline(
             return MetalError(why: "std.gfx3d.14: {why}")
         pso
 
+## The options the shaders are compiled with: a position marked `invariant`
+## is then worked out the same way in every pipeline (macOS 11 and later), so
+## that a pass can test for the very depth another wrote. 0 where the system
+## cannot promise that.
+fn compile_options() int
+    made := msg0(class_of("MTLCompileOptions"), "new")
+    if made == 0
+        return 0
+    if (msg1(made, "respondsToSelector:", sel("setPreserveInvariance:")) & 255) == 0
+        msg0(made, "release")
+        return 0
+    msg1(made, "setPreserveInvariance:", 1)
+    made
+
+## The pipeline of the cut-outs' depth (`cut_depth_f`): the frame's color is
+## not written, and the alpha chooses the samples as in their color pass.
+fn cut_pipeline(device int, library int) int ! MetalError
+    desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
+    vf := msg1(library, "newFunctionWithName:", ns_string("mesh_v"))
+    ff := msg1(library, "newFunctionWithName:", ns_string("cut_depth_f"))
+    if desc == 0 or vf == 0 or ff == 0
+        return MetalError(why: "std.gfx3d.25: cannot load the shader `cut_depth_f`")
+    msg1(desc, "setVertexFunction:", vf)
+    msg1(desc, "setFragmentFunction:", ff)
+    msg1(desc, "setRasterSampleCount:", 4)
+    first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+    msg1(first, "setPixelFormat:", PIXEL_FORMAT)
+    msg1(first, "setWriteMask:", 0)
+    msg1(desc, "setAlphaToCoverageEnabled:", 1)
+    # MTLPixelFormatDepth32Float is 252.
+    msg1(desc, "setDepthAttachmentPixelFormat:", 252)
+    unsafe
+        err := mem.alloc(1, 0)
+        err.write(0)
+        pso := msg2(
+            device,
+            "newRenderPipelineStateWithDescriptor:error:",
+            desc,
+            address(mem.cast(err, 0.to_u8())),
+        )
+        why := if pso == 0 then error_text(err.read()) else ""
+        mem.free(err)
+        msg0(desc, "release")
+        msg0(vf, "release")
+        msg0(ff, "release")
+        if pso == 0
+            return MetalError(why: "std.gfx3d.25: {why}")
+        pso
+
+## A call kept ready that sets an encoder's depth bias to `units` of the
+## smallest step its depth holds, with no slope and no limit
+## (`setDepthBias:slopeScale:clamp:`). Its three numbers are floats, which the
+## calls of this file cannot pass, so they are put into an NSInvocation once
+## and that is invoked on the frame's encoder.
+fn bias_call(units float) int
+    unsafe
+        kinds := mem.cstr("v@:fff")
+        shape := msg1(class_of("NSMethodSignature"), "signatureWithObjCTypes:", address(kinds))
+        mem.free(kinds)
+        if shape == 0
+            return 0
+        call := msg1(class_of("NSInvocation"), "invocationWithMethodSignature:", shape)
+        if call == 0
+            return 0
+        msg1(call, "setSelector:", sel("setDepthBias:slopeScale:clamp:"))
+        held := mem.alloc(4, 0.to_u8())
+        # The invocation copies each number.
+        put_floats(held, [units])
+        msg2(call, "setArgument:atIndex:", address(held), 2)
+        put_floats(held, [0.0])
+        msg2(call, "setArgument:atIndex:", address(held), 3)
+        msg2(call, "setArgument:atIndex:", address(held), 4)
+        mem.free(held)
+        msg0(call, "retain")
+
 ## Opens the default GPU and compiles the shaders. Fails on a host with no
 ## Metal device.
 pub fn open() Metal ! MetalError
@@ -2240,6 +2351,7 @@ pub fn open() Metal ! MetalError
     if device == 0
         return MetalError(why: "std.gfx3d.8: no Metal device")
     queue := msg0(device, "newCommandQueue")
+    options := compile_options()
     mut library := 0
     unsafe
         err := mem.alloc(1, 0)
@@ -2248,7 +2360,7 @@ pub fn open() Metal ! MetalError
             device,
             "newLibraryWithSource:options:error:",
             ns_string(library_source()),
-            0,
+            options,
             address(mem.cast(err, 0.to_u8())),
         )
         why := if library == 0 then error_text(err.read()) else ""
@@ -2321,6 +2433,9 @@ pub fn open() Metal ! MetalError
         keeps_lamps: (env.get("AIL_3D_LAMP_KEEP") else "") != "0",
         sets: (env.get("AIL_3D_SETS") else "") != "0",
         ranged: (env.get("AIL_3D_BIND_RANGE") else "") != "0",
+        cut_first: (env.get("AIL_3D_CUT_DEPTH") else "").to_int() else -1,
+        cut_exact: (env.get("AIL_3D_CUT_EXACT") else "").to_int() else -1,
+        places_agree: options != 0,
         tiles: tile_memory(device),
         enlarges: metalfx(device),
     )
@@ -2884,7 +2999,7 @@ pub fn Metal.replace(mut self, handle int, mesh gfx3d.Mesh)
             self.coming = none
         return
     old := self.loaded[handle]
-    for buffer in [old.positions, old.normals, old.uvs, old.indices, old.skin, old.colors]
+    for buffer in [old.positions, old.normals, old.uvs, old.indices, old.skin, old.colors, old.back]
         if buffer != 0
             msg0(buffer, "release")
     if held := mesh.made_ready()
@@ -3216,7 +3331,7 @@ pub fn Metal.add_shader(mut self, code List[int]) ! MetalError
             self.device,
             "newLibraryWithSource:options:error:",
             ns_string(shader_source(code)),
-            0,
+            compile_options(),
             address(mem.cast(err, 0.to_u8())),
         )
         why := if library == 0 then error_text(err.read()) else ""
@@ -3325,6 +3440,10 @@ pub fn Metal.prepare(mut self, scene gfx3d.Scene, w int, h int) ! MetalError
     mask := scene.lit_extras() & FX_TOLD
     if mask != FX_TOLD
         _ := self.build_lit(self.lit_set(mask), 1000000)?
+    # The cut-outs' depth pass too (`cut_ready`), so that its pipelines are
+    # not made in the first frame of many cut-outs.
+    if self.cut_first != 0 and self.cut_tools()?
+        _ := self.cut_color_for(if mask != FX_TOLD and self.sets then mask else FX_FULL)?
 
 ## The source of the mesh shaders in which the shader with `code` gives the
 ## surface its color.
@@ -4275,6 +4394,184 @@ pub fn Metal.draw_shared(
             return err
         objc_autoreleasePoolPop(frame_pool)
 
+## Whether `item` is a cut-out whose depth can be drawn first: solid, of one
+## picture, not bent, with no shader, patches or layers of its own. As in the
+## Vulkan renderer.
+fn cut_plain(item gfx3d.Instance, run gfx3d.Run) bool
+    item.cutoff > 0.0
+        and item.alpha >= 1.0
+        and not run.bends
+        and run.item >= 0
+        and item.layers == none
+        and item.shader == none
+        and item.patched() <= 0.0
+        and item.through <= 0.0
+        and item.veil == none
+        and not item.backdrop
+
+## The fewest cut-outs in a frame whose depth is drawn first: with few, little
+## of one hides another, and each would only be drawn twice.
+CUT_FIRST_FROM := 16
+
+## How much farther the cut-outs' depth pass and their colors put their depth,
+## in the smallest steps the depth can hold: a cut-out in the plane of a solid
+## drawn before it then loses to it in both, as in a single pass.
+CUT_DEPTH_BIAS := 1.0
+
+## What drawing the cut-outs' depth first needs, made once: the depth's
+## pipeline, the test for that very depth, and the two bias calls. False where
+## some of it cannot be made, and the frame is then drawn in one pass.
+fn Metal.cut_tools(mut self) bool ! MetalError
+    if not self.places_agree
+        return false
+    if self.cut_depth_pso == 0
+        self.cut_depth_pso = cut_pipeline(self.device, self.library)?
+    if self.equal_depth == 0
+        desc := msg0(class_of("MTLDepthStencilDescriptor"), "new")
+        # MTLCompareFunctionEqual is 2; nothing is written.
+        msg1(desc, "setDepthCompareFunction:", 2)
+        msg1(desc, "setDepthWriteEnabled:", 0)
+        self.equal_depth = msg1(self.device, "newDepthStencilStateWithDescriptor:", desc)
+        msg0(desc, "release")
+    if self.bias_on == 0
+        self.bias_on = bias_call(CUT_DEPTH_BIAS)
+    if self.bias_off == 0
+        self.bias_off = bias_call(0.0)
+    self.equal_depth != 0 and self.bias_on != 0 and self.bias_off != 0
+
+## The pipeline of the cut-outs' colors after their depth, for the effects in
+## `mask`: the shader that throws no pixel away, whose alpha still chooses the
+## samples of an edge (std.gfx3d.47).
+fn Metal.cut_color_for(mut self, mask int) int ! MetalError
+    if made := self.cut_colors.get(mask)
+        return made
+    made := pipeline(
+        self.device,
+        self.library,
+        "mesh_v",
+        "mesh_whole_f",
+        false,
+        covered: true,
+        effects: mask,
+    )?
+    self.cut_colors[mask] = made
+    made
+
+## The indices of the loaded mesh `on` with its triangles last to first, in a
+## buffer of their own, made once: read from the mesh's own buffer, which the
+## CPU shares with the GPU.
+fn Metal.back_triangles(mut self, on int)
+    count := self.loaded[on].count
+    if self.loaded[on].back != 0 or count < 3 or self.loaded[on].indices == 0
+        return
+    # MTLResourceStorageModeShared is 0.
+    made := msg2(self.device, "newBufferWithLength:options:", count * 4, 0)
+    if made == 0
+        return
+    from := msg0(self.loaded[on].indices, "contents")
+    to := msg0(made, "contents")
+    triangles := count / 3
+    unsafe
+        for t in 0..triangles
+            _ := memcpy(to + t * 12, from + (triangles - 1 - t) * 12, 12)
+        # What is left of a list that is no whole number of triangles.
+        if count > triangles * 3
+            _ := memcpy(to + triangles * 12, from + triangles * 12, (count - triangles * 3) * 4)
+    self.loaded[on].back = made
+
+## Makes ready what this frame needs to draw the depth of its plain cut-outs
+## before their colors (std.gfx3d.25), and leaves `cut_runs` empty when it
+## draws them in one pass. A shader that may throw a pixel away is run for
+## every pixel of every cut-out, hidden or not, and for every lamp; with their
+## depth drawn first by a shader that only reads the picture's alpha, their
+## colors are worked out where that depth is and nowhere else.
+## `AIL_3D_CUT_DEPTH` 0 or 1 says never or always; otherwise a frame of
+## `CUT_FIRST_FROM` such cut-outs does.
+##
+## The colors are drawn last to first, runs, items and triangles, so that of
+## two cut-outs at exactly one depth the one a single pass shows is drawn
+## last: a run of several items gets its records once more behind the frame's,
+## last to first, and a mesh its triangles last to first (`back_triangles`).
+fn Metal.cut_ready(mut self, scene gfx3d.Scene, plan gfx3d.Plan) ! MetalError
+    self.cut_runs.clear()
+    self.cut_backs.clear()
+    if self.cut_first == 0
+        return
+    mut count := 0
+    for q in 0..plan.main.len()
+        run := plan.main[q]
+        if run.item >= 0 and cut_plain(scene.items[run.item], run)
+            count += run.count
+    if count == 0 or (count < CUT_FIRST_FROM and self.cut_first != 1)
+        return
+    if not self.cut_tools()?
+        return
+    self.cut_color = self.cut_color_for(if self.lit_now >= 0 then self.lit_sets[self.lit_now].mask else FX_FULL)?
+    size := gfx3d.INSTANCE_BYTES
+    held := plan.records.len()
+    mut next := held / size
+    for q in 0..plan.main.len()
+        run := plan.main[q]
+        if run.item < 0 or not cut_plain(scene.items[run.item], run)
+            continue
+        mesh := scene.items[run.item].mesh
+        self.back_triangles(mesh)
+        if self.loaded[mesh].back == 0
+            # Not drawn (no triangles), or no room: in one pass with the rest.
+            continue
+        self.cut_runs.push(q)
+        if run.count == 1
+            self.cut_backs.push(run.first)
+            continue
+        self.cut_backs.push(next)
+        next += run.count
+    if next * size == held
+        return
+    if next * size > self.instance_bytes
+        # More room, with the frame's records in it again.
+        if self.instances != 0
+            msg0(self.instances, "release")
+        self.instance_bytes = next * size * 2
+        self.instances = msg2(self.device, "newBufferWithLength:options:", self.instance_bytes, 0)
+        if self.instances == 0
+            self.instance_bytes = 0
+            self.cut_runs.clear()
+            self.cut_backs.clear()
+            return MetalError(why: "std.gfx3d.8: cannot make the instance buffer")
+        copy_bytes(msg0(self.instances, "contents"), plan.records)
+    base := msg0(self.instances, "contents")
+    for at in 0..self.cut_runs.len()
+        run := plan.main[self.cut_runs[at]]
+        if run.count == 1
+            continue
+        for behind in 0..run.count
+            unsafe
+                _ := memcpy(
+                    base + (self.cut_backs[at] + behind) * size,
+                    base + (run.first + run.count - 1 - behind) * size,
+                    size,
+                )
+
+## Draws the depth of the frame's plain cut-outs (`cut_runs`) into `enc`, in
+## the frame's order, and returns how many draws that was. The caller has set
+## the depth's test and bias and the frame's block.
+fn Metal.cut_depths(self, enc int, scene gfx3d.Scene, plan gfx3d.Plan, mut bound Bound) int
+    send1(enc, self.hot.pipeline, self.cut_depth_pso)
+    self.recorded(enc, mut bound)
+    for at in self.cut_runs
+        run := plan.main[at]
+        on := scene.items[run.item].mesh
+        self.pictured(enc, mut bound, 1, self.place_of(scene.items[run.item].texture))
+        send3(enc, self.hot.buffer, self.loaded[on].positions, 0, 0)
+        send3(enc, self.hot.buffer, self.loaded[on].normals, 0, 1)
+        send3(enc, self.hot.buffer, self.loaded[on].indices, 0, 2)
+        send3(enc, self.hot.buffer, self.loaded[on].uvs, 0, 4)
+        send3(enc, self.hot.buffer, self.loaded[on].colors, 0, 8)
+        send5(enc, self.hot.draw, 3, 0, self.loaded[on].count, run.count, run.first)
+    # The next draw hands its mesh's buffers over again.
+    bound.mesh = -1
+    self.cut_runs.len()
+
 ## Fills `order` with the items of `scene` this device can draw, in
 ## `Scene.draw_order`'s order: the solid ones as they come, then the see-through
 ## ones from the farthest. Written in place: no new list a frame.
@@ -4482,6 +4779,7 @@ fn Metal.run(
     self.hold_records(plan.records)?
     self.hold_bones(plan.joints)?
     self.choose_lit(scene)?
+    self.cut_ready(scene, plan)?
     records, groups := scene.sparks()
     self.hold_sparks(records)?
     c3 := time.mono_ns()
@@ -4541,9 +4839,64 @@ fn Metal.run(
         # By number, and the item's and the mesh's fields read in place: a
         # copy of the item, with its pose, and of the mesh's record for every
         # draw were two blocks each for the collector.
-        for q in 0..plan.main.len()
+        # With the cut-outs' depth first (`cut_ready`), their runs stand where
+        # the first of them stood, last to first; `rears` says where each one's
+        # records start then, -1 for any other run.
+        deep := self.cut_runs.len() > 0
+        mut turn := List[int]()
+        mut rears := List[int]()
+        if deep
+            mut cut := 0
+            for k in 0..plan.main.len()
+                if cut < self.cut_runs.len() and self.cut_runs[cut] == k
+                    if cut == 0
+                        for j in 0..self.cut_runs.len()
+                            turn.push(self.cut_runs[self.cut_runs.len() - 1 - j])
+                            rears.push(self.cut_backs[self.cut_runs.len() - 1 - j])
+                    cut += 1
+                else
+                    turn.push(k)
+                    rears.push(-1)
+        exact := self.cut_exact == 1 or (self.cut_exact < 0 and mirroring)
+        mut deepened := false
+        mut settled := false
+        for step in 0..plan.main.len()
+            q := if deep then turn[step] else step
+            rear := if deep then rears[step] else -1
             run := plan.main[q]
             on := scene.items[run.item].mesh
+            if rear >= 0 and not deepened
+                # The depth of every such cut-out, a hair farther, then their
+                # colors where that depth is.
+                deepened = true
+                if written != 2.0
+                    written = 2.0
+                    put_floats(f, frame_values(
+                        scene,
+                        lm,
+                        swap,
+                        2.0,
+                        slots,
+                        last: last_copy,
+                        vp: shaken,
+                        eye: self.eye_used,
+                        glass: mirror,
+                    ))
+                    msg3(enc, "setVertexBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 3)
+                    msg3(enc, "setFragmentBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 0)
+                msg1(self.bias_on, "invokeWithTarget:", enc)
+                draws += self.cut_depths(enc, scene, plan, mut bound)
+                msg1(enc, "setDepthStencilState:", self.equal_depth)
+                current = 0
+            if deepened and not settled and rear < 0
+                # Their colors are drawn. Their exact depth once more for a
+                # frame the next one mirrors, which reads it.
+                settled = true
+                msg1(self.bias_off, "invokeWithTarget:", enc)
+                msg1(enc, "setDepthStencilState:", self.depth)
+                if exact
+                    draws += self.cut_depths(enc, scene, plan, mut bound)
+                current = 0
             if scene.items[run.item].clear() and not blending
                 blending = true
                 if owed
@@ -4600,6 +4953,8 @@ fn Metal.run(
             if blending and veiled != unculled
                 unculled = veiled
                 msg1(enc, "setCullMode:", if veiled then 0 else 2)
+            if rear >= 0
+                chosen = self.cut_color
             if chosen != current
                 current = chosen
                 send1(enc, self.hot.pipeline, current)
@@ -4656,9 +5011,26 @@ fn Metal.run(
                 send3(enc, self.hot.buffer, self.loaded[on].uvs, 0, 4)
                 send3(enc, self.hot.buffer, self.loaded[on].colors, 0, 8)
             self.recorded(enc, mut bound)
-            send5(enc, self.hot.draw, 3, 0, self.loaded[on].count, run.count, run.first)
+            if rear >= 0
+                # Its triangles last to first, and its records.
+                send3(enc, self.hot.buffer, self.loaded[on].back, 0, 2)
+                bound.mesh = -1
+            send5(
+                enc,
+                self.hot.draw,
+                3,
+                0,
+                self.loaded[on].count,
+                run.count,
+                if rear >= 0 then rear else run.first,
+            )
             draws += 1
             indices += self.loaded[on].count * run.count
+        if deepened and not settled
+            msg1(self.bias_off, "invokeWithTarget:", enc)
+            msg1(enc, "setDepthStencilState:", self.depth)
+            if exact
+                draws += self.cut_depths(enc, scene, plan, mut bound)
         if owed
             msg0(enc, "endEncoding")
             put_floats(f, frame_values(
