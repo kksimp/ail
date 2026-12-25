@@ -439,6 +439,9 @@ struct Beams
     add int
     pipeline int
     add_pipeline int
+    ## The halos' pipeline for a scene with a halo that is marched
+    ## (std.gfx3d.88), 0 before the first.
+    march int = 0
     ## For one frame size: the small picture's image, memory and view, the
     ## framebuffers of `small` and `add`, and the pool of the sets of which
     ## the first reads the picture.
@@ -549,6 +552,19 @@ pub struct Vulkan
     ## and the pipelines of veils: plain, then for a mesh that bends.
     deep_view int = 0
     veil_pipes List[int] = []
+    ## The frame before, for a scene that mirrors it (std.gfx3d.84): its
+    ## image, memory and view, its size, the camera matrix it was drawn
+    ## with, and the view at binding 8.
+    glass List[int] = []
+    glass_w int = 0
+    glass_h int = 0
+    glass_vp gfx3d.Mat4? = none
+    glass_view int = 0
+    ## The pass and framebuffer that draw a window's overlay after that copy
+    ## is taken, and the view the framebuffer was made for.
+    glass_pass int = 0
+    glass_over int = 0
+    glass_seen int = 0
     texture_layout int
     ## One descriptor set per texture uploaded, after the plain white one that
     ## untextured items use.
@@ -658,6 +674,12 @@ pub struct Vulkan
     other_hazes Beams? = none
     ## `Scene.lamps_in_order` of the frame being drawn (std.gfx3d.58).
     lamps_now List[gfx3d.PointLight] = []
+    ## The lamps whose `gfx3d.many_block` is in the buffer `many_in`
+    ## (std.gfx3d.87).
+    many_for List[gfx3d.PointLight] = []
+    many_in int = 0
+    many_cells bool = false
+    many_most int = 0
     ## `Scene.item_uses` of the frame being drawn.
     uses_now int = 0
     ## Each shader's code, for the pipelines of `lit_sets`.
@@ -1763,6 +1785,7 @@ fn Vulkan.image(
     (handle, memory, take(view_cell))
 
 fn Vulkan.drop_target(mut self)
+    self.drop_glass()
     self.drop_creases()
     self.drop_glow()
     self.drop_beams(false)
@@ -1791,6 +1814,103 @@ fn Vulkan.drop_target(mut self)
         vkDestroyBuffer(self.device, t.readback.buffer, 0)
         vkFreeMemory(self.device, t.readback.memory, 0)
     self.target = none
+
+## Lets go of the frame kept for mirroring (std.gfx3d.84).
+fn Vulkan.drop_glass(mut self)
+    if self.glass.len() == 3
+        unsafe
+            vkDestroyImageView(self.device, self.glass[2], 0)
+            vkDestroyImage(self.device, self.glass[0], 0)
+            vkFreeMemory(self.device, self.glass[1], 0)
+    if self.glass_over != 0
+        unsafe
+            vkDestroyFramebuffer(self.device, self.glass_over, 0)
+    self.glass_over = 0
+    self.glass_seen = 0
+    self.glass = []
+    self.glass_vp = none
+    self.glass_view = 0
+
+## A window's overlay drawn over the finished frame, after the copy for
+## mirroring was taken, so that the next frame mirrors none of it.
+fn Vulkan.overlay_last(mut self, target Target) ! VulkanError
+    mut shown := self.window else return
+    w := target.w
+    h := target.h
+    if self.glass_pass == 0
+        self.glass_pass = make_flat_pass(self.device, 37, 1, 6, 6)?
+    if self.glass_over == 0 or self.glass_seen != target.views[1]
+        if self.glass_over != 0
+            unsafe
+                vkDestroyFramebuffer(self.device, self.glass_over, 0)
+        self.glass_over = self.flat_frame(self.glass_pass, target.views[1], w, h)?
+        self.glass_seen = target.views[1]
+    if shown.flat_pipeline == 0
+        shown.flat_pipeline = make_overlay_pipeline(
+            self.device,
+            shown.layout,
+            self.glass_pass,
+            one_sample: true,
+        )?
+        self.window = shown
+    cb := self.command
+    flat := info(43, 64)
+    u32_at(flat, 40, w)
+    u32_at(flat, 44, h)
+    viewport := rec(24)
+    f32_at(viewport, 8, w.to_float())
+    f32_at(viewport, 12, h.to_float())
+    f32_at(viewport, 20, 1.0)
+    scissor := rec(16)
+    u32_at(scissor, 8, w)
+    u32_at(scissor, 12, h)
+    unsafe
+        vkCmdSetViewport(cb, 0, 1, viewport)
+        vkCmdSetScissor(cb, 0, 1, scissor)
+        i64_at(flat, 16, self.glass_pass)
+        i64_at(flat, 24, self.glass_over)
+        vkCmdBeginRenderPass(cb, flat, 0)
+    self.record_overlay(w, flat: true)
+    unsafe
+        vkCmdEndRenderPass(cb)
+    for r in [flat, viewport, scissor]
+        release(r)
+
+## Keeps the frame just drawn for the next to mirror (std.gfx3d.84): a copy
+## of its colors, with the camera matrix it was drawn with. Its depths are
+## the picture the passes between its parts made.
+fn Vulkan.glass_frame(mut self, scene gfx3d.Scene, target Target) ! VulkanError
+    if scene.mirror_frame == none
+        # A frame drawn without it is not mirrored later.
+        self.glass_vp = none
+        return
+    w := target.w
+    h := target.h
+    if self.glass.len() != 3 or self.glass_w != w or self.glass_h != h
+        self.drop_glass()
+        # Usage: sampled 4 and transfer destination 2.
+        image, memory, view := self.image(w, h, 37, 1, 0x06, 1)?
+        self.glass = [image, memory, view]
+        self.glass_w = w
+        self.glass_h = h
+    blit := rec(80)
+    u32_at(blit, 0, 1)
+    u32_at(blit, 12, 1)
+    u32_at(blit, 28, w)
+    u32_at(blit, 32, h)
+    u32_at(blit, 36, 1)
+    u32_at(blit, 40, 1)
+    u32_at(blit, 52, 1)
+    u32_at(blit, 68, w)
+    u32_at(blit, 72, h)
+    u32_at(blit, 76, 1)
+    kept := self.glass[0]
+    self.transition(kept, 0, 7, 0, 0x1000, 0x1000, 0x1000)
+    unsafe
+        vkCmdBlitImage(self.command, target.images[1], 6, kept, 7, 1, blit, 0)
+    self.transition(kept, 7, 5, 0x1000, 0x20, 0x1000, 0x80)
+    release(blit)
+    self.glass_vp = scene.shaken(self.smooth_count, w, h)
 
 ## Lets go of the targets of both sizes kept.
 fn Vulkan.drop_targets(mut self)
@@ -2683,7 +2803,12 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     # surroundings, a sampled image (type 1), for the fragment stage.
     # Binding 6 is what the sky shows, the same kind (std.gfx3d.57).
     # Binding 7 is the frame's depths, for veils (std.gfx3d.68).
-    bindings := rec(6 * 24)
+    # Binding 8 is the frame before, for mirroring it (std.gfx3d.84).
+    bindings := rec(7 * 24)
+    u32_at(bindings, 144, 8)
+    u32_at(bindings, 148, 1)
+    u32_at(bindings, 152, 1)
+    u32_at(bindings, 156, 0x10)
     u32_at(bindings, 120, 7)
     u32_at(bindings, 124, 1)
     u32_at(bindings, 128, 1)
@@ -2709,7 +2834,7 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     u32_at(bindings, 56, 1)
     u32_at(bindings, 60, 1)
     set_info := info(32, 32)
-    u32_at(set_info, 20, 6)
+    u32_at(set_info, 20, 7)
     i64_at(set_info, 24, bindings)
     layout_cell := rec(8)
     unsafe
@@ -2722,7 +2847,7 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     u32_at(pool_size, 0, 7)
     u32_at(pool_size, 4, 3)
     u32_at(pool_size, 8, 1)
-    u32_at(pool_size, 12, 3)
+    u32_at(pool_size, 12, 4)
     pool_info := info(33, 40)
     u32_at(pool_info, 20, 1)
     u32_at(pool_info, 24, 2)
@@ -2767,8 +2892,8 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
         )?
     layout := take(out)
     self.bind_storage(set, 1, texels, size * size * 4)
-    lamps := block(self.device, self.physical, LAMP_BYTES, 0x20)?
-    self.bind_storage(set, 3, lamps.buffer, LAMP_BYTES)
+    lamps := block(self.device, self.physical, LAMP_BYTES + MANY_BYTES, 0x20)?
+    self.bind_storage(set, 3, lamps.buffer, LAMP_BYTES + MANY_BYTES)
     mut glow := 0
     if self.glows
         glow = make_pipeline(self.device, layout, self.render_pass, Kind.Solid, true, glows: true)?
@@ -2855,7 +2980,10 @@ fn bent_pipelines(
 ## The frame block of lamps: the eye, the flags, 32 point lights and the fog's
 ## color and start, density and falloff, down to the three vectors of the
 ## shafts of light and the eight of the veils.
-LAMP_BYTES := 1664
+LAMP_BYTES := 2336
+
+## After them, `gfx3d.many_block` (std.gfx3d.87).
+MANY_BYTES := gfx3d.MANY_FOURS * 16
 
 ## What shadows and lamps share.
 fn Vulkan.shading(mut self) Shade ! VulkanError
@@ -2916,6 +3044,13 @@ LIT_FULL := gfx3d.EXTRA_LAMP_SHADOWS
     + gfx3d.EXTRA_MIRROR
     + gfx3d.EXTRA_CUTOUTS
     + gfx3d.EXTRA_WET
+    + gfx3d.EXTRA_MATERIAL
+    + gfx3d.EXTRA_PUDDLES
+    + gfx3d.EXTRA_RINGS
+    + gfx3d.EXTRA_FRAME
+    + gfx3d.EXTRA_COVER
+    + gfx3d.EXTRA_CONES
+    + gfx3d.EXTRA_MANY
 
 ## Where in `lit_sets` the set of `mask` is, added empty when it is new.
 fn Vulkan.lit_set(mut self, mask int) int
@@ -3125,6 +3260,86 @@ fn Vulkan.set_lamps(
         f32_at(at, 1328 + i * 4, v)
     for i, v in scene.veil_block().enumerate()
         f32_at(at, 1408 + i * 4, v)
+    # Puddles (std.gfx3d.82).
+    pooled, per := scene.puddle_block()
+    f32_at(at, 1664, pooled)
+    f32_at(at, 1668, per)
+    # And the rings of raindrops (std.gfx3d.83).
+    steep, per_ring := scene.ring_block()
+    f32_at(at, 1672, steep)
+    f32_at(at, 1676, per_ring)
+    # The frame before and the numbers to find a place in it
+    # (std.gfx3d.84); a reach of 0 without one.
+    # Each lamp's cone (std.gfx3d.86), in the lamps' order: also for a scene
+    # without one, which the shader with every effect may draw.
+    for k, value in gfx3d.cone_block(self.lamps_now).enumerate()
+        f32_at(at, 1824 + k * 4, value)
+    # Many lamps (std.gfx3d.87): their cells, written when the lamps change.
+    # A scene without them has its lamps listed in the first cell and a cell
+    # size without end (`per` 0), for the shader with every effect.
+    cells := scene.many()
+    most := scene.lamp_limit()
+    if self.many_in != made.lamps.buffer
+        or self.many_cells != cells
+        or self.many_most != most
+        or self.many_for != self.lamps_now
+        if cells
+            many := gfx3d.many_block(self.lamps_now, most: scene.lamp_limit())
+            end := gfx3d.MANY_LAMPS_AT * 4 - 4
+            listed := (many[end] + many[end + 1]).to_int()
+            # In two pieces, each one copy: the cells and the lamps, then
+            # the lists as far as they go. A lamp that moves makes this
+            # every frame.
+            mut head := List[u8]()
+            head.push_f32s_le([
+                many[k].to_f32()
+                for k in 0..(gfx3d.MANY_LAMPS_AT + many[3].to_int() * 3) * 4
+            ])
+            copy_bytes(at + LAMP_BYTES, head)
+            mut lists := List[u8]()
+            lists.push_f32s_le([many[gfx3d.MANY_LISTS_AT * 4 + k].to_f32() for k in 0..listed])
+            copy_bytes(at + LAMP_BYTES + gfx3d.MANY_LISTS_AT * 16, lists)
+        else
+            for k, v in [0.0, 0.0, 0.0, count.to_float(), 0.0, count.to_float()].enumerate()
+                f32_at(at, LAMP_BYTES + k * 4, v)
+            for i in 0..count
+                for k, v in self.lamps_now[i].fours().enumerate()
+                    f32_at(at, LAMP_BYTES + (gfx3d.MANY_LAMPS_AT + i * 3) * 16 + k * 4, v)
+                f32_at(at, LAMP_BYTES + gfx3d.MANY_LISTS_AT * 16 + i * 4, i.to_float())
+        self.many_in = made.lamps.buffer
+        self.many_for = self.lamps_now
+        self.many_cells = cells
+        self.many_most = most
+    # Where the rain's square of the map lies (std.gfx3d.85); zeros without.
+    for k, value in gfx3d.rain_slot(scene.rain_square()).enumerate()
+        f32_at(at, 1776 + k * 4, value)
+    # Only a frame of the size being drawn is mirrored.
+    mut before := self.glass_vp
+    if t := self.target
+        if t.w != self.glass_w or t.h != self.glass_h
+            before = none
+    mirror := scene.mirror_block(before, self.glass_w, self.glass_h) else [0.0 for _ in 0..24]
+    for i, v in mirror.enumerate()
+        f32_at(at, 1680 + i * 4, v)
+    mut shown := if self.held.len() > 0 then self.held[0][2] else 0
+    if self.glass.len() == 3
+        shown = self.glass[2]
+    if shown != self.glass_view and shown != 0
+        image_info := rec(24)
+        i64_at(image_info, 0, self.samplers[0])
+        i64_at(image_info, 8, shown)
+        u32_at(image_info, 16, 5)
+        write := info(35, 64)
+        i64_at(write, 16, made.set)
+        u32_at(write, 24, 8)
+        u32_at(write, 32, 1)
+        u32_at(write, 36, 1)
+        i64_at(write, 40, image_info)
+        unsafe
+            vkUpdateDescriptorSets(self.device, 1, write, 0, 0)
+        release(write)
+        release(image_info)
+        self.glass_view = shown
     # The frame's depths, which a veil reads; any picture without them.
     mut deep := if self.held.len() > 0 then self.held[0][2] else 0
     if kept := self.creases
@@ -3469,7 +3684,8 @@ fn Vulkan.record(
             item_normals := if n < 0 then (sky_item.normals else ABSENT) else (scene.items[n].normals else ABSENT)
             item_roughness := if n < 0 then (sky_item.roughness else ABSENT) else (scene.items[n].roughness else ABSENT)
             item_shader := if n < 0 then (sky_item.shader else ABSENT) else (scene.items[n].shader else ABSENT)
-            item_shine := if n < 0 then sky_item.shine else scene.items[n].shine
+            # A material (std.gfx3d.81) is lit as a shiny item is.
+            item_shine := if n < 0 then sky_item.shine elif scene.items[n].material() then 1.0 else scene.items[n].shine
             item_texture := if n < 0 then (sky_item.texture else ABSENT) else (scene.items[n].texture else ABSENT)
             item_weights := if n < 0 then (sky_item.weights else ABSENT) else (scene.items[n].weights else ABSENT)
             item_veiled := if n < 0 then sky_item.veil != none else scene.items[n].veil != none
@@ -3831,6 +4047,7 @@ pub fn Vulkan.draw(
     c4 := time.mono_ns()
     self.cut_smoothing(scene)
     self.record(scene, lm, target, false, post: post)
+    self.glass_frame(scene, target)?
     self.focus_frame(scene, target, post, false)?
     self.settle_frame(scene, target, post, false)?
     self.motion_frame(scene, target, post, false)?
@@ -4332,7 +4549,15 @@ fn Vulkan.record_creases(
     if lit := hazes
         if values := scene.halo_pass(lit.w, lit.h)
             if shaded := shade
-                self.record_beams(lit, made, values, shaded, viewport, scissor)
+                self.record_beams(
+                    lit,
+                    made,
+                    values,
+                    shaded,
+                    viewport,
+                    scissor,
+                    march: scene.halo_marches(),
+                )
     unsafe
         i64_at(pass_info, 16, next)
         vkCmdBeginRenderPass(cb, pass_info, 0)
@@ -4350,6 +4575,7 @@ fn Vulkan.record_beams(
     shade Shade,
     viewport int,
     scissor int,
+    march bool = false,
 )
     cb := self.command
     push := rec(128)
@@ -4375,7 +4601,7 @@ fn Vulkan.record_beams(
         u32_at(flat, 40, qw)
         u32_at(flat, 44, qh)
         vkCmdBeginRenderPass(cb, flat, 0)
-        vkCmdBindPipeline(cb, 0, lit.pipeline)
+        vkCmdBindPipeline(cb, 0, if march and lit.march != 0 then lit.march else lit.pipeline)
         i64_at(sets, 0, made.sets[1])
         vkCmdBindDescriptorSets(cb, 0, shade.layout, 0, 1, sets, 0, 0)
         i64_at(sets, 0, shade.set)
@@ -4424,7 +4650,23 @@ fn Vulkan.drop_beams(mut self, halos bool)
 
 ## What the shafts of light need for `target`, made anew when its size
 ## changes.
-fn Vulkan.beaming(mut self, target Target, halos bool) Beams ! VulkanError
+##
+## With `marched`, the halos' pipeline that marches them too (std.gfx3d.88).
+fn Vulkan.beaming(mut self, target Target, halos bool, marched bool = false) Beams ! VulkanError
+    if marched
+        if held := self.hazes
+            if held.march == 0
+                shade := self.shading()?
+                mut fuller := held
+                fuller.march = make_flat_pipeline(
+                    self.device,
+                    shade.layout,
+                    held.small,
+                    spirv.halo_march_fragment_words(),
+                    1,
+                    0,
+                )?
+                self.hazes = fuller
     mut made := Beams(
         small: 0,
         add: 0,
@@ -5437,6 +5679,7 @@ fn Vulkan.post(mut self, scene gfx3d.Scene, target Target) Post? ! VulkanError
         or hazy
         or scene.veils_meet()
         or scene.smoothing != none
+        or scene.mirror_frame != none
         or scene.focus_block(target.w, target.h) != none
         or scene.motion_block(self.moved_vp, target.w, target.h) != none
     lit := scene.bloom_block(target.w, target.h) != none
@@ -5450,7 +5693,10 @@ fn Vulkan.post(mut self, scene gfx3d.Scene, target Target) Post? ! VulkanError
     creases := if shaded then self.creased(target, scene.occlusion_half())? else none
     glow := if lit then self.glowing(target)? else none
     beams := if aired then self.beaming(target, false)? else none
-    hazes := if hazy then self.beaming(target, true)? else none
+    mut hazes := if hazy then self.beaming(target, true)? else none
+    if hazy and scene.halo_marches()
+        # Made once the halos' own pass is: the first frame that asks.
+        hazes = self.beaming(target, true, marched: true)?
     Post(
         creases: creases,
         beams: beams,
@@ -6046,13 +6292,14 @@ pub fn Vulkan.present(
     graded := scene.look_block(target.w, target.h) != none
     lensed := scene.focus_block(target.w, target.h) != none
     streaked := scene.motion_block(self.moved_vp, target.w, target.h) != none
-    self.record(
-        scene,
-        lm,
-        target,
-        scene.smoothing == none and not graded and not lensed and not streaked,
-        post: post,
-    )
+    # A frame kept for mirroring (std.gfx3d.84) is copied before the
+    # overlay is drawn.
+    glassy := scene.mirror_frame != none
+    over_now := scene.smoothing == none and not graded and not lensed and not streaked
+    self.record(scene, lm, target, over_now and not glassy, post: post)
+    self.glass_frame(scene, target)?
+    if glassy and over_now
+        self.overlay_last(target)?
     self.focus_frame(scene, target, post, scene.smoothing == none and not graded and not streaked)?
     self.settle_frame(scene, target, post, not graded and not streaked)?
     self.motion_frame(scene, target, post, not graded)?

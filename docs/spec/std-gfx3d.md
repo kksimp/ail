@@ -406,7 +406,7 @@ nearly a mirror and shows the sun as a small glint and not a wide sheet, as
 `w` nears 1.
 `gfx3d.soaked(wetness, n.y, shine, gloss)` is the three. Walls and what is
 under a roof by its normal alone are not told apart: a program that wants a dry
-porch draws it in a scene of its own or keeps `wetness` low. *(ADR 1719, ADR 1756)*
+porch sets `Scene.rain_cover` (std.gfx3d.85). *(ADR 1719, ADR 1756, ADR 1782)*
 
 **std.gfx3d.50** — `renderer.add_environment(faces)` keeps six square
 pictures of one size as the surroundings of a scene and returns their handle:
@@ -1931,6 +1931,336 @@ fn main()
     print(scene.motion_block(turned.view_proj, 128, 128) == none)
     if block := scene.motion_block(ahead.view_proj, 128, 128)
         print(gfx3d.motion_step(block, 64.5, 64.5, 1.0).0 > 3.0)
+```
+
+**std.gfx3d.81** — An `Instance` with `metal` or `rough` set, both `none` by
+default, is a material: `metal` (0 when unset) and `rough` (0.5 when unset),
+each from 0 to 1, stand in for `shine` and `gloss` (std.gfx3d.22). What it
+mirrors head on is `0.04 + (color - 0.04) * metal` of the light a channel,
+its color being the item's times its texture's, or a shader's
+(std.gfx3d.41); under the sun and the lamps its color counts `1 - metal`
+times. The sun and every lamp add `material_light`, as shadowed as their
+light: with `a` the square of `rough`, which counts as no less than
+`MATERIAL_SMOOTHEST` (0.089), and the cosines `nl`, `nv`, `nh` and `lh`
+between normal and light, normal and eye, normal and the direction halfway,
+and light and that direction, `k = a / (1 - nh^2 + (nh a)^2)`,
+`v = 0.5 / (nl sqrt(nv^2 (1 - a^2) + a^2) + nv sqrt(nl^2 (1 - a^2) + a^2))`
+and `s = (1 - lh)^5` give the light times `k^2 v nl`, of which the share
+`1 - s` is tinted by what the surface mirrors head on and the share `s` is
+not. A material also mirrors its surroundings, whatever `Light.mirror` is
+(std.gfx3d.48; a `mirror` of 0 counts as 1): the sky's two colors, or the
+environment (std.gfx3d.50), as a gloss of `material_gloss(rough)` sees
+them, times `material_share` of `material_around(rough, nv)`. A roughness
+map (std.gfx3d.24) scales `rough` by its green and `metal` by its blue. In
+rain (std.gfx3d.49) a material darkens as other surfaces do and its `rough`
+falls towards `MATERIAL_WET` (0.1) where it faces up (`soaked_rough`). An
+item with neither field set is drawn as before, to the bit, and a scene
+with no material is drawn by shaders without this code (`EXTRA_MATERIAL`).
+The renderers agree as closely as on other lit surfaces. *(ADR 1777)*
+
+```ail rules=std.gfx3d.81
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    steel := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xc0c0c8, metal: 1.0, rough: 0.35)
+    scene := gfx3d.scene(cam, [steel], 0x000000)
+    print(steel.material())
+    print((scene.lit_extras() & gfx3d.EXTRA_MATERIAL) != 0)
+    own, plain := gfx3d.material_light(0.35, 1.0, 1.0, 1.0, 1.0)
+    print(own > 10.0 and plain == 0.0)
+```
+
+**std.gfx3d.82** — `Scene.puddles`, `none` by default, puts standing water
+in patches on wet ground: `Puddles(amount, size)`, with `amount` (0.35)
+about the share of flat ground under water when `wetness` (std.gfx3d.49) is
+1, and `size` (3) the units across one square of the pattern. Without
+wetness, or with an `amount` or `size` of 0 or less, there are none. The
+pattern is fixed to the world and the same on every renderer:
+`puddle_hash(ix, iz)` gives each square a number from 0 to 1 by whole-number
+steps that fit 31 bits, repeating after 1024 squares; `puddle_wave(x, z)`
+mixes the four corners around a place smoothly; and at the world's `(x, z)`
+the pattern is `0.65 * puddle_wave(x / size, z / size) + 0.35 *
+puddle_wave(2.03 x / size + 17.3, 2.03 z / size + 5.1)`. With `under` =
+`amount` (at most 1) times the wetness, a place is a puddle by
+`puddle_share`: a smooth step of the pattern from `puddle_from(under)`,
+which is `0.165 + 0.52 r + 0.315 r^16` with `r = 1 - under` and follows how
+much of the pattern lies above each level, to `PUDDLE_EDGE` (0.15) above
+it, times a smooth step of the height of the surface's
+own unit normal, before its normal map, from `PUDDLE_FLAT` (0.95) to
+`PUDDLE_LEVEL` (0.99). By that share `p` the normal the surface is lit with
+turns straight up, its normal map fading; then rain counts as in
+std.gfx3d.49, but for the rise of its least gloss towards `WET_POOL`, which
+counts `p` times (`soaked`'s `pool`): water stands only in the puddles and
+the ground between them has a film. After it the color keeps `1 - PUDDLE_DARK * p` (0.1), the
+shine rises towards `PUDDLE_SHINE` (0.9) and the gloss towards `WET_POOL`,
+each only if it was less, and a material's `rough` (std.gfx3d.81) falls
+towards `MATERIAL_SMOOTHEST`. Water (std.gfx3d.68) has no puddles. A scene
+without puddles is drawn by shaders without this code (`EXTRA_PUDDLES`),
+as before to the bit. *(ADR 1778)*
+
+```ail rules=std.gfx3d.82
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 6.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    road := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x605850)
+    mut scene := gfx3d.scene(cam, [road], 0x000000)
+    scene.puddles = gfx3d.Puddles(amount: 0.4, size: 2.0)
+    print((scene.lit_extras() & gfx3d.EXTRA_PUDDLES) != 0)
+    scene.wetness = 1.0
+    print((scene.lit_extras() & gfx3d.EXTRA_PUDDLES) != 0)
+    print(scene.puddle_block())
+    print(gfx3d.puddle_share(0.4, 0.5, 3.0, 4.0, 0.5))
+```
+
+**std.gfx3d.83** — `Puddles.rings`, 0 by default, is how steep the rings
+are that raindrops make where they land: in puddles (std.gfx3d.82), by how
+much of one the place is, and on water whose `Veil.waves` is not 0
+(std.gfx3d.69), in full. Without `Scene.puddles`, without wetness, or with
+`rings` or `ring_size` (0.4) 0 or less there are none; an `amount` of 0
+leaves rings on water only. `ring_slope(x, z, time, 1 / ring_size)` is the
+slope they give the water, added up over two layers of squares, the first
+`ring_size` across and the second `ring_size / 0.71`, moved by (3.7, 1.3)
+squares. A square has one drop at a time. With `(ix, iz)` the square's
+whole-number place, `ix` 64 more in the second layer, `beat = time *
+RING_RATE + puddle_hash(ix + 37, iz + 91)` (`RING_RATE` 1.25 drops a
+second), `t` its part after the point and `jx = ix + 17 * (floor(beat) &
+1023)`, the drop lands at `0.3 + 0.4 * puddle_hash(jx + 5, iz + 11)` and
+`0.3 + 0.4 * puddle_hash(jx + 23, iz + 47)` of the square. At the distance
+`d` from it, in squares, and `off = d - t * RING_REACH` (0.3), the slope
+away from the drop is `sin(pi * off / RING_WIDE) * max(1 - |off| /
+RING_WIDE, 0) * (1 - t)` (`RING_WIDE` 0.08), so a ring never leaves its
+square. The normal, after the puddle has levelled it or the water's ripples
+turned it, loses the slope times `rings`, times the puddle's share, times
+`ring_fade`: with an eye (std.gfx3d.19) at the distance `dist`, seeing the
+surface at the cosine `nv`, 1 less a smooth step from 0.5 to 1 of `dist /
+(RING_FAR * ring_size * |nv|)` (`RING_FAR` 90), which fades rings where
+they would be under about two pixels wide; 1 without an eye. The rings move
+with `Scene.time` alone. A scene without rings is drawn by shaders without
+this code (`EXTRA_RINGS`), as before to the bit; the renderers agree as
+closely as on rippled water. *(ADR 1780)*
+
+```ail rules=std.gfx3d.83
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 6.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    road := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x605850)
+    mut scene := gfx3d.scene(cam, [road], 0x000000)
+    scene.wetness = 1.0
+    scene.puddles = gfx3d.Puddles(rings: 0.5)
+    scene.time = 2.0
+    print((scene.lit_extras() & gfx3d.EXTRA_RINGS) != 0)
+    print(scene.ring_block())
+    print(gfx3d.ring_fade(3.0, 0.5, 2.5))
+```
+
+**std.gfx3d.84** — `Scene.mirror_frame`, `none` by default, makes smooth,
+shiny surfaces mirror what the frame before showed, in a scene whose
+surfaces mirror the sky (std.gfx3d.48). A surface's share of it is
+`mirror_sharp`: for a material (std.gfx3d.81) 1 less a smooth step of its
+roughness from `MIRROR_SMOOTH` (0.1) to `MIRROR_ROUGH` (0.35), after rain
+and puddles have smoothed it; for any other surface a smooth step of its
+gloss, after rain, from `MIRROR_DULL` (48) to `MIRROR_SHARP` (256). A pixel
+with a share above 0 whose surface faces the eye follows the mirrored line
+of sight for `MirrorFrame.reach` (30) units, in the frame before, with the
+camera matrix that frame was drawn with: a line that starts behind that
+camera finds nothing, and one that leaves through its plane is followed up
+to it. It asks at `MIRROR_STEPS` (12) places, at `((i + start) / 12)²` of
+the line, `start` being `shaft_start` of the pixel (std.gfx3d.62), for the
+first that lies more than `0.02 + 0.01 * far` behind what the frame showed
+there, `far` its distance from that camera; a place outside the frame ends
+the search. A place counts only once the line is more than `far *
+MIRROR_CLEAR / h` (2 pixels of a frame `h` high) above the surface it left,
+measured along the surface's normal, or a surface seen at a low angle would
+find itself. `MIRROR_HALVES` (4) halvings between that place and the one
+before close in on where the line went behind. Nothing is found when that
+place is outside the frame or more than `MirrorFrame.thick` (0.4) `+ 0.03 *
+far` behind, which is the far side of something thin or a place the frame
+did not show. What is found is the frame's color at that pixel, turned back
+into light by `untoned` when the scene is graded (std.gfx3d.39), and it
+replaces the mirrored sky or surroundings by the share times a smooth step
+from 0 to 0.08 of the pixel's distance from the frame's nearest edge, as a
+part of the frame's size, times 1 less a smooth step from 0.8 to 1 of the
+place along the line. The frame kept is the one drawn, with bloom
+(std.gfx3d.46) and before depth of field, smoothing, motion blur and the
+grade's look; a window's overlay is not in it. There is no frame before on
+the first frame, after the size changes, after a frame drawn without
+`mirror_frame`, and when `MirrorFrame.cut` is true, which a program sets
+for the frame after the camera jumps: those frames are as without
+`mirror_frame`. Veils (std.gfx3d.68) do not mirror the frame. A scene
+without `mirror_frame` is drawn by shaders without this code
+(`EXTRA_FRAME`) and keeps no frame, as before to the bit; the renderers
+agree as closely as on the mirrored sky, except at the edges of what is
+mirrored, where they may pick neighbouring pixels. A game that turns this
+on, or rain, puddles or rings (std.gfx3d.49, .82, .83), in the middle of
+play calls `renderer.prepare` (std.gfx3d.63) while it loads with a scene
+that has them set, or the first frames with them wait for their shaders.
+*(ADR 1781)*
+
+```ail rules=std.gfx3d.84
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 6.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    floor := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x303030, shine: 0.9, gloss: 400.0)
+    mut scene := gfx3d.scene(cam, [floor], 0x000000)
+    scene.light.mirror = 1.0
+    scene.mirror_frame = gfx3d.MirrorFrame(reach: 20.0)
+    print((scene.lit_extras() & gfx3d.EXTRA_FRAME) != 0)
+    print(scene.mirror_block(none, 640, 360) == none)
+    print(gfx3d.mirror_sharp(false, 400.0, 0.0))
+    print(gfx3d.untoned(0.5, 1.0, 0.0))
+```
+
+**std.gfx3d.85** — `Scene.rain_cover`, `none` by default, keeps rain off
+what lies under something: in a scene with wetness (std.gfx3d.49),
+`Light.shadows` and a camera with an eye, `Scene.covered()`, one more square
+of the shadow map (std.gfx3d.43) is drawn from straight above with what the
+sun's squares are drawn with, the items that cast shadows. `rain_square()`
+is that square: `RainCover.size` (64) of the world's units across, its
+middle at the eye's `x` and `z` moved to a whole texel, reaching `RAIN_ABOVE`
+(96) units above and below the eye's height moved to a whole `RAIN_STEP`
+(8). It has the map's last quarter, 1024 texels a side, or with lamps that
+cast shadows (std.gfx3d.58) the 256 texels in its last corner; the sun then
+has at most three squares, each a quarter of the map, as with lamps'
+shadows. `rain_open(map, rain_slot(square), x, y, z)` is how open to the
+rain a place is: the share of the 2 by 2 texels around it, counted as
+shadows count theirs (std.gfx3d.14), in which nothing lies more than
+`RAIN_BIAS` (0.2) above it; 1 outside the square, `RAIN_EDGE` (6) texels
+from its edge. A surface's wetness and its share of a puddle (std.gfx3d.82)
+are multiplied by it, so that covered ground is dry, has no puddle and no
+rings (std.gfx3d.83). Veils (std.gfx3d.68) are not covered. A scene without
+`rain_cover` is drawn by shaders without this code (`EXTRA_COVER`) with the
+map it had, as before to the bit; the renderers agree as closely as on
+shadows. *(ADR 1782)*
+
+```ail rules=std.gfx3d.85
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 6.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    road := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x605850)
+    mut scene := gfx3d.scene(cam, [road], 0x000000)
+    scene.light.shadows = true
+    scene.wetness = 1.0
+    scene.rain_cover = gfx3d.RainCover(size: 48.0)
+    print(scene.covered())
+    print((scene.lit_extras() & gfx3d.EXTRA_COVER) != 0)
+    square := scene.rain_square() else return
+    print(square.side)
+    print(gfx3d.rain_slot(square)[11])
+```
+
+**std.gfx3d.86** — A lamp with `PointLight.towards`, `none` by default, is a
+cone of light: `towards` is the way it points, of any length, and its light
+at a place (std.gfx3d.33) is multiplied by `cone_share(lamp.cone(), l)`, with
+`l` the unit vector from the place to the lamp. That is 1 within `inner`
+(20) degrees of `towards`, 0 from `outer` (30) degrees on, and between them
+`t * t` with `t = (cos(angle) - cos(outer)) / (cos(inner) - cos(outer))`;
+the divisor is at least 0.0001, and both angles are kept from 0 to 179.
+`lamp.cone()` is the four floats `ax, ay, az, b` the renderers have for it,
+so that the share is `(b - l.dot(a))` kept from 0 to 1, squared: `a` is the
+unit vector of `towards` times `1 / (cos(inner) - cos(outer))` and `b` is
+`-cos(outer)` times the same; a lamp without `towards`, or with one of no
+length, has `(0, 0, 0, 1)`. The share counts for the lamp's diffuse light,
+its highlight and its mirrored part (std.gfx3d.81) alike, and for its halo
+(std.gfx3d.88). The lamp's shadows (std.gfx3d.58) are as for a lamp that
+shines all round. A scene whose lamps have no `towards`,
+`Scene.coned()` false, is drawn by shaders without this code
+(`EXTRA_CONES`), as before to the bit; the renderers agree on a cone as
+closely as on lamps. *(ADR 1783)*
+
+```ail rules=std.gfx3d.86
+use std.gfx3d
+
+fn main()
+    lamp := gfx3d.PointLight(
+        at: gfx3d.v3(0.0, 3.0, 0.0),
+        towards: gfx3d.v3(0.0, -1.0, 0.0),
+        inner: 20.0,
+        outer: 40.0,
+    )
+    print(gfx3d.cone_share(lamp.cone(), 0.0, 1.0, 0.0))
+    print(gfx3d.cone_share(lamp.cone(), 1.0, 0.0, 0.0))
+    print(gfx3d.PointLight(at: gfx3d.v3(0.0, 3.0, 0.0)).cone())
+```
+
+**std.gfx3d.87** — In a scene with `MANY_FROM` (4) lamps or more,
+`Scene.many()`, a surface looks only at the lamps of the cell its place is
+in. The cells are `MANY_GRID` (64) by 64 squares over x and z that together
+hold every place a lamp reaches; a cell lists, in rising order, the lamps
+whose reach, taken 0.1 percent and a hundredth of a cell longer, touches it.
+The picture is the one that looking at each lamp gives. `Light.many_lamps`,
+false by default, lets more lamps count: `Scene.lamp_limit()` is
+`MAX_MANY_LAMPS` (256) with it and 32 without, the first of the lamps in the
+renderer's order (std.gfx3d.58). `many_block(lamps, most)` is what the
+renderers have of the first `most` lamps, `MANY_FOURS` fours of floats:
+`x0, z0, 1 / side, count`; from four `MANY_CELLS_AT` a four a cell, row by
+row along x, with where its list starts and how many numbers it has; from
+`MANY_LAMPS_AT` three fours a lamp, its place and reach, its color times its
+strength and its halo, and its cone (std.gfx3d.86); from `MANY_LISTS_AT` the
+lists, a float a number. `many_cell(block, x, z)` is a place's part of the
+lists, nothing outside the cells. When the lists would hold more than
+`MANY_LISTED` (16,384) numbers the cells are made twice as wide until they
+do not. Lamps' shadows (std.gfx3d.58) are cast by the first lamps as before;
+halos (std.gfx3d.59) are drawn for the first 32. A scene with fewer than 4
+lamps is drawn by shaders without this code (`EXTRA_MANY`).
+*(ADR 1785, ADR 1788)*
+
+```ail rules=std.gfx3d.87
+use std.gfx3d
+
+fn main()
+    mut lamps := List[gfx3d.PointLight]()
+    for k in 0..40
+        lamps.push(gfx3d.PointLight(at: gfx3d.v3(k.to_float() * 4.0, 2.0, 0.0), reach: 5.0))
+    block := gfx3d.many_block(lamps)
+    print(block[3])
+    first, count := gfx3d.many_cell(block, 40.0, 0.0)
+    print(count)
+    print(block[gfx3d.MANY_LISTS_AT * 4 + first])
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 6.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0x000000)
+    scene.light.points = lamps
+    print(scene.lamp_limit())
+    scene.light.many_lamps = true
+    print(scene.lamp_limit())
+```
+
+**std.gfx3d.88** — The halo (std.gfx3d.59) of a lamp that casts shadows
+(std.gfx3d.58) or is a cone (std.gfx3d.86), `lamp.halo_marched(i, casting)`
+for lamp `i` of the renderer's order, is marched: `halo_march` in place of
+`halo_share`. The part of the sight line within the lamp's reach is cut
+into `HALO_STEPS` (8) pieces that each turn the same angle around the lamp,
+`atan(t / hh)` with `t` along the line from where it is nearest the lamp
+and `hh` as `halo_share` has it. A piece gives what `halo_share` gives for
+it, times `lamp_open` and the cone's share (`cone_share`) at one place in
+it, the share `shaft_start` of the small picture's texel (std.gfx3d.62)
+through its angle. `lamp_open(map, casting, slot, lamp, p)` is 1 or 0: one
+texel of the lamp's square of the shadow map that faces `p`, looked up as a
+surface that faces the lamp is (`lamp_bias` with 1). So the air behind a
+wall is dark, a cone lamp glows as a cone, and with nothing in the way and
+no cone the sum is `halo_share`. The halos of all other lamps are worked
+out as before; a scene with no marched halo, `Scene.halo_marches()` false,
+is drawn by the shaders it had, as before to the bit. The renderers agree
+as closely as on halos. *(ADR 1786)*
+
+```ail rules=std.gfx3d.88
+use std.gfx3d
+
+fn main()
+    lamp := gfx3d.PointLight(at: gfx3d.v3(0.0, 2.0, 0.0), reach: 8.0, halo: 0.5)
+    eye := gfx3d.v3(0.3, 1.5, 9.0)
+    way := gfx3d.v3(0.0, 0.0, -1.0)
+    exact := gfx3d.halo_share(eye, way, 30.0, lamp.at, lamp.reach)
+    print((gfx3d.halo_march(eye, way, 30.0, lamp) - exact).abs() < 0.000000001)
+    print(lamp.halo_marched(0, 0))
+    print(lamp.halo_marched(0, 1))
+    mut down := lamp
+    down.towards = gfx3d.v3(0.0, -1.0, 0.0)
+    print(gfx3d.halo_march(gfx3d.v3(4.0, 2.0, 9.0), way, 30.0, down))
 ```
 
 **std.gfx3d.73** — `renderer.set_load_limit(ms)` sets the most milliseconds

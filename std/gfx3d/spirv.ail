@@ -467,7 +467,8 @@ pub fn lit_fragment_words(
         layered: layered,
         code: code,
         covered: covered,
-        extras: extras,
+        # A material mirrors what is around it (std.gfx3d.81).
+        extras: (if (extras & gfx3d.EXTRA_MATERIAL) != 0 then extras | gfx3d.EXTRA_MIRROR else extras),
         veiled: veiled,
     )
 
@@ -525,6 +526,28 @@ fn mesh_fragment(
         lamps.graded = (extras & gfx3d.EXTRA_GRADE) != 0
         lamps.foggy = (extras & gfx3d.EXTRA_FOG) != 0
         lamps.steps = (extras & gfx3d.EXTRA_STEPS) != 0
+        lamps.material = (extras & gfx3d.EXTRA_MATERIAL) != 0
+        # A veil is water already.
+        lamps.puddles = (extras & gfx3d.EXTRA_PUDDLES) != 0
+            and (extras & gfx3d.EXTRA_WET) != 0
+            and not veiled
+        # Mirroring the frame before, where the sky is mirrored; not yet
+        # on water.
+        lamps.glassy = (extras & gfx3d.EXTRA_FRAME) != 0
+            and (extras & gfx3d.EXTRA_MIRROR) != 0
+            and not veiled
+        lamps.cones = (extras & gfx3d.EXTRA_CONES) != 0
+        # A veil is not rained on.
+        lamps.cover = (extras & gfx3d.EXTRA_COVER) != 0
+            and (extras & gfx3d.EXTRA_WET) != 0
+            and not veiled
+        lamps.cones_at = cones_member(lamps, veiled)
+        lamps.many = (extras & gfx3d.EXTRA_MANY) != 0
+        lamps.many_at = lamps.cones_at + (if lamps.cones then 1 else 0)
+        # Rings are in puddles and on water.
+        lamps.rings = (extras & gfx3d.EXTRA_RINGS) != 0
+            and (extras & gfx3d.EXTRA_WET) != 0
+            and (veiled or lamps.puddles)
     # The sky's item is drawn by the mirror's code.
     mirrors := (extras & (gfx3d.EXTRA_WET + gfx3d.EXTRA_SKY)) != 0
     bumps := m.id()
@@ -565,7 +588,8 @@ fn mesh_fragment(
     for dx, dz, crests, rate, part in gfx3d.RIPPLES
         for v in [dx * crests * 6.2832, dz * crests * 6.2832, rate, dx * part, dz * part]
             ripples.push((m.id(), v))
-    if veiled
+    glass := m.id()
+    if veiled or lamps.glassy
         entry_args.push(coord)
     m.op(15, entry_args)
     # OpExecutionMode OriginUpperLeft.
@@ -603,6 +627,30 @@ fn mesh_fragment(
         m.op(71, [deep, 33, 7])
         m.op(71, [veils_t, 6, 16])
         m.op(72, [lamps.frame_t, 9, 35, 1408])
+    if lamps.puddles
+        m.op(72, [lamps.frame_t, 9, 35, 1664])
+    if lamps.glassy
+        # The frame before at set 1, binding 8, its depths at binding 7,
+        # and six vectors of the block: `Scene.mirror_block`.
+        m.op(71, [coord, 11, 15])
+        m.op(71, [deep, 34, 1])
+        m.op(71, [deep, 33, 7])
+        m.op(71, [glass, 34, 1])
+        m.op(71, [glass, 33, 8])
+        m.op(71, [lamps.glass_t, 6, 16])
+        m.op(72, [lamps.frame_t, (if lamps.puddles then 10 else 9), 35, 1680])
+    if lamps.cover
+        # Three vectors of the block: `gfx3d.rain_slot`.
+        m.op(71, [lamps.cover_t, 6, 16])
+        m.op(72, [lamps.frame_t, cover_member(lamps), 35, 1776])
+    if lamps.cones
+        # A vector for each lamp: `gfx3d.cone_block`.
+        m.op(71, [lamps.cones_t, 6, 16])
+        m.op(72, [lamps.frame_t, cones_member(lamps, veiled), 35, 1824])
+    if lamps.many
+        # The rest of the block, in fours of floats: `gfx3d.many_block`.
+        m.op(71, [lamps.many_t, 6, 16])
+        m.op(72, [lamps.frame_t, lamps.many_at, 35, 2336])
     if lit
         decorate_lamps(mut m, lamps)
         # The normal and roughness maps: binding 0 of sets 2 and 3.
@@ -661,6 +709,11 @@ fn mesh_fragment(
     m.op(59, [in_v3, in_ambient, 1])
     m.op(59, [in_v3, in_sun, 1])
     m.op(59, [out_v4_t, out_c, 3])
+    if lamps.glassy
+        m.op(59, [flat_v4, coord, 1])
+        m.op(59, [sampled_ptr, deep, 0])
+        m.op(59, [sampled_ptr, glass, 0])
+        m.op(23, [int2, b.int_t, 2])
     if veiled
         m.op(59, [flat_v4, coord, 1])
         m.op(59, [sampled_ptr, deep, 0])
@@ -678,6 +731,11 @@ fn mesh_fragment(
         m.op(59, [lamps.f_v3, lamps.mirrored, 7])
         m.op(59, [lamps.f_v3, lamps.glow, 7])
         m.op(59, [lamps.f_v3, lamps.bounced, 7])
+        if lamps.material
+            m.op(59, [lamps.f_v3, lamps.tinted, 7])
+        if lamps.glassy
+            m.op(59, [lamps.f_v3, lamps.glass_rgb, 7])
+            m.op(59, [lamps.f_float, lamps.glass_much, 7])
         m.op(59, [lamps.f_int, lamps.i, 7])
         for id in lamps.cast
             m.op(59, [lamps.f_float, id, 7])
@@ -730,6 +788,13 @@ fn mesh_fragment(
         unit = emit(mut m, 142, b.v3, [unit, way])
         shine = emit(mut m, 81, b.float_t, [mat, 0])
         gloss = emit(mut m, 81, b.float_t, [mat, 1])
+        if lamps.material
+            # A material (std.gfx3d.81): mat.x is its metal and mat.y its
+            # roughness as -1 - rough. OpFOrdLessThan is 184.
+            lamps.mat_on = emit(mut m, 184, d.bool_t, [gloss, b.zero])
+            lamps.mat_metal = shine
+            lamps.mat_rough = emit(mut m, 131, b.float_t, [lamps.minus, gloss])
+        level := emit(mut m, 81, b.float_t, [unit, 1])
         uv := emit(mut m, 61, v2, [in_uv])
         unit = bumped(
             mut m,
@@ -752,17 +817,119 @@ fn mesh_fragment(
         shine = emit(mut m, 133, b.float_t, [shine, smooth])
         over := emit(mut m, 131, b.float_t, [gloss, b.one])
         gloss = emit(mut m, 129, b.float_t, [b.one, emit(mut m, 133, b.float_t, [over, smooth])])
+        if lamps.material
+            # The map's green scales a material's roughness, its blue the metal.
+            by_green := emit(mut m, 169, b.float_t, [has, green, b.one])
+            by_blue := emit(mut m, 169, b.float_t, [
+                has,
+                emit(mut m, 81, b.float_t, [texel, 2]),
+                b.one,
+            ])
+            lamps.mat_rough = emit(mut m, 133, b.float_t, [lamps.mat_rough, by_green])
+            lamps.mat_metal = emit(mut m, 12, b.float_t, [
+                glsl,
+                43,
+                emit(mut m, 133, b.float_t, [lamps.mat_metal, by_blue]),
+                b.zero,
+                b.one,
+            ])
         wet = b.zero
+        if lamps.cover
+            lamps.open = rain_open(mut m, b, d, lamps, glsl)
+        if lamps.puddles
+            # A puddle's water lies level (std.gfx3d.82, gfx3d.puddle_share),
+            # by the surface's own normal. GLSL.std.450 SmoothStep is 49.
+            pools := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [
+                lamps.frame,
+                lamps.nth[9],
+            ])])
+            under := emit(mut m, 81, b.float_t, [pools, 0])
+            per := emit(mut m, 81, b.float_t, [pools, 1])
+            spot := emit(mut m, 61, b.v3, [lamps.in_world])
+            sx := emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [spot, 0]), per])
+            sz := emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [spot, 2]), per])
+            wide := puddle_wave(mut m, b, lamps, glsl, sx, sz)
+            fine := puddle_wave(
+                mut m,
+                b,
+                lamps,
+                glsl,
+                emit(mut m, 129, b.float_t, [
+                    emit(mut m, 133, b.float_t, [sx, lamps.pudc[2]]),
+                    lamps.pudc[3],
+                ]),
+                emit(mut m, 129, b.float_t, [
+                    emit(mut m, 133, b.float_t, [sz, lamps.pudc[2]]),
+                    lamps.pudc[4],
+                ]),
+            )
+            wave := emit(mut m, 129, b.float_t, [
+                emit(mut m, 133, b.float_t, [lamps.pudc[0], wide]),
+                emit(mut m, 133, b.float_t, [lamps.pudc[1], fine]),
+            ])
+            # gfx3d.puddle_from. GLSL.std.450 FClamp is 43.
+            rest := emit(mut m, 131, b.float_t, [b.one, emit(mut m, 12, b.float_t, [
+                glsl,
+                43,
+                under,
+                b.zero,
+                b.one,
+            ])])
+            rest2 := emit(mut m, 133, b.float_t, [rest, rest])
+            rest4 := emit(mut m, 133, b.float_t, [rest2, rest2])
+            rest8 := emit(mut m, 133, b.float_t, [rest4, rest4])
+            from := emit(mut m, 129, b.float_t, [
+                emit(mut m, 129, b.float_t, [lamps.pudc[12], emit(
+                    mut m,
+                    133,
+                    b.float_t,
+                    [lamps.pudc[13], rest],
+                )]),
+                emit(mut m, 133, b.float_t, [lamps.pudc[14], emit(
+                    mut m,
+                    133,
+                    b.float_t,
+                    [rest8, rest8],
+                )]),
+            ])
+            in_water := emit(mut m, 12, b.float_t, [
+                glsl,
+                49,
+                from,
+                emit(mut m, 129, b.float_t, [from, lamps.pudc[5]]),
+                wave,
+            ])
+            lamps.puddle = emit(mut m, 133, b.float_t, [in_water, emit(mut m, 12, b.float_t, [
+                glsl,
+                49,
+                lamps.pudc[6],
+                lamps.pudc[7],
+                level,
+            ])])
+            if lamps.cover
+                # No puddle where the rain does not reach (std.gfx3d.85).
+                lamps.puddle = emit(mut m, 133, b.float_t, [lamps.puddle, lamps.open])
+            straight := emit(mut m, 80, b.v3, [b.zero, b.one, b.zero])
+            unit = emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 12, b.v3, [
+                glsl,
+                46,
+                unit,
+                straight,
+                thrice(mut m, b, lamps.puddle),
+            ])])
     if lit and mirrors
         # Rain (std.gfx3d.49, gfx3d.soaked): the block's flags.w is the wetness.
         flags := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [lamps.frame, b.c1])])
-        wetness := emit(mut m, 12, b.float_t, [
+        mut wetness := emit(mut m, 12, b.float_t, [
             glsl,
             43,
             emit(mut m, 81, b.float_t, [flags, 3]),
             b.zero,
             b.one,
         ])
+        if lamps.cover
+            # Dry where the rain does not reach (std.gfx3d.85).
+            wetness = emit(mut m, 133, b.float_t, [wetness, lamps.open])
         up := emit(mut m, 12, b.float_t, [
             glsl,
             43,
@@ -781,10 +948,25 @@ fn mesh_fragment(
         # Standing water is nearer a mirror: the least gloss rises from
         # WET_GLOSS to WET_POOL with the fourth power of `wet`.
         wet2 := emit(mut m, 133, b.float_t, [wet, wet])
-        pooled := emit(mut m, 129, b.float_t, [lamps.sky[1], emit(mut m, 133, b.float_t, [
-            lamps.sky[6],
-            emit(mut m, 133, b.float_t, [wet2, wet2]),
-        ])])
+        mut stands := emit(mut m, 133, b.float_t, [wet2, wet2])
+        if lamps.puddles
+            # With puddles, water stands only in them (std.gfx3d.82).
+            pools := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [
+                lamps.frame,
+                lamps.nth[9],
+            ])])
+            some := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [pools, 0]), b.zero])
+            stands = emit(mut m, 133, b.float_t, [stands, emit(mut m, 169, b.float_t, [
+                some,
+                lamps.puddle,
+                b.one,
+            ])])
+        pooled := emit(mut m, 129, b.float_t, [lamps.sky[1], emit(
+            mut m,
+            133,
+            b.float_t,
+            [lamps.sky[6], stands],
+        )])
         dull := emit(mut m, 12, b.float_t, [
             glsl,
             40,
@@ -792,6 +974,60 @@ fn mesh_fragment(
             b.zero,
         ])
         gloss = emit(mut m, 129, b.float_t, [gloss, emit(mut m, 133, b.float_t, [dull, wet])])
+        if lamps.material
+            # gfx3d.soaked_rough: towards MATERIAL_WET where it faces up.
+            drier := emit(mut m, 12, b.float_t, [
+                glsl,
+                40,
+                emit(mut m, 131, b.float_t, [lamps.mat_rough, lamps.matc[1]]),
+                b.zero,
+            ])
+            lamps.mat_rough = emit(mut m, 131, b.float_t, [lamps.mat_rough, emit(
+                mut m,
+                133,
+                b.float_t,
+                [drier, wet],
+            )])
+        if lamps.puddles
+            # Standing water's shine and gloss, and a material as smooth as
+            # one gets.
+            lacks := emit(mut m, 12, b.float_t, [
+                glsl,
+                40,
+                emit(mut m, 131, b.float_t, [lamps.pudc[9], shine]),
+                b.zero,
+            ])
+            shine = emit(mut m, 129, b.float_t, [shine, emit(
+                mut m,
+                133,
+                b.float_t,
+                [lacks, lamps.puddle],
+            )])
+            matte := emit(mut m, 12, b.float_t, [
+                glsl,
+                40,
+                emit(mut m, 131, b.float_t, [lamps.pudc[11], gloss]),
+                b.zero,
+            ])
+            gloss = emit(mut m, 129, b.float_t, [gloss, emit(
+                mut m,
+                133,
+                b.float_t,
+                [matte, lamps.puddle],
+            )])
+            if lamps.material
+                coarse := emit(mut m, 12, b.float_t, [
+                    glsl,
+                    40,
+                    emit(mut m, 131, b.float_t, [lamps.mat_rough, lamps.matc[0]]),
+                    b.zero,
+                ])
+                lamps.mat_rough = emit(mut m, 131, b.float_t, [lamps.mat_rough, emit(
+                    mut m,
+                    133,
+                    b.float_t,
+                    [coarse, lamps.puddle],
+                )])
         if veiled
             # Water's ripples turn its normal (std.gfx3d.69, gfx3d.ripple).
             # GLSL.std.450 Cos is 14.
@@ -832,6 +1068,90 @@ fn mesh_fragment(
                 emit(mut m, 133, b.float_t, [slope_z, steep]),
             ])
             unit = emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 131, b.v3, [unit, tilt])])
+    if lit and mirrors and lamps.rings
+        # Rings where raindrops land (std.gfx3d.83, gfx3d.ring_slope and
+        # ring_fade): in puddles, and on water that ripples. OpFOrdNotEqual
+        # is 182; GLSL.std.450 Length is 66.
+        mut steep := b.zero
+        mut per := b.zero
+        mut clock := b.zero
+        mut ringed := lamps.puddle
+        if veiled
+            steep = emit(mut m, 81, b.float_t, [bend, 3])
+            clock = emit(mut m, 81, b.float_t, [bend, 2])
+            per = emit(mut m, 81, b.float_t, [
+                emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [
+                    lamps.frame,
+                    lamps.nth[9],
+                    c8,
+                ])]),
+                0,
+            ])
+            ringed = emit(mut m, 169, b.float_t, [
+                emit(mut m, 182, d.bool_t, [emit(mut m, 81, b.float_t, [water, 1]), b.zero]),
+                b.one,
+                b.zero,
+            ])
+        else
+            pools := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [
+                lamps.frame,
+                lamps.nth[9],
+            ])])
+            steep = emit(mut m, 81, b.float_t, [pools, 2])
+            per = emit(mut m, 81, b.float_t, [pools, 3])
+            clock = emit(mut m, 81, b.float_t, [
+                emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [lamps.frame, lamps.nth[5]])]),
+                0,
+            ])
+        spot := emit(mut m, 61, b.v3, [lamps.in_world])
+        slope_x, slope_z := ring_slope(
+            mut m,
+            b,
+            lamps,
+            glsl,
+            emit(mut m, 81, b.float_t, [spot, 0]),
+            emit(mut m, 81, b.float_t, [spot, 2]),
+            clock,
+            per,
+        )
+        eye := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [lamps.frame, b.c0])])
+        to_eye := emit(mut m, 131, b.v3, [emit(mut m, 79, b.v3, [eye, eye, 0, 1, 2]), spot])
+        away := emit(mut m, 12, b.float_t, [
+            glsl,
+            40,
+            emit(mut m, 12, b.float_t, [glsl, 66, to_eye]),
+            lamps.ringc[8],
+        ])
+        seen := emit(mut m, 12, b.float_t, [
+            glsl,
+            40,
+            emit(mut m, 12, b.float_t, [glsl, 4, emit(mut m, 136, b.float_t, [
+                emit(mut m, 148, b.float_t, [unit, to_eye]),
+                away,
+            ])]),
+            lamps.ringc[9],
+        ])
+        thin := emit(mut m, 12, b.float_t, [glsl, 49, lamps.half, b.one, emit(
+            mut m,
+            136,
+            b.float_t,
+            [
+                emit(mut m, 133, b.float_t, [away, per]),
+                emit(mut m, 133, b.float_t, [lamps.ringc[10], seen]),
+            ],
+        )])
+        keeps := emit(mut m, 169, b.float_t, [
+            emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [eye, 3]), b.zero]),
+            emit(mut m, 131, b.float_t, [b.one, thin]),
+            b.one,
+        ])
+        much := emit(mut m, 133, b.float_t, [emit(mut m, 133, b.float_t, [steep, ringed]), keeps])
+        turn := emit(mut m, 80, b.v3, [
+            emit(mut m, 133, b.float_t, [slope_x, much]),
+            b.zero,
+            emit(mut m, 133, b.float_t, [slope_z, much]),
+        ])
+        unit = emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 131, b.v3, [unit, turn])])
     color := emit(mut m, 61, b.v4, [in_color])
     dir := emit(mut m, 61, b.v3, [in_dir])
     along := emit(mut m, 148, b.float_t, [unit, dir])
@@ -966,6 +1286,27 @@ fn mesh_fragment(
         albedo = painted(mut m, b, lamps, d, painter, code, glsl, uv, unit, rgb)
     if lit
         albedo = decoded(mut m, b, d, lamps, glsl, albedo)
+        if lamps.material
+            # A material has neither the old highlight nor its gloss; what it
+            # mirrors head on is 0.04 of the light, its own color as a metal,
+            # and a metal has no color of its own under the light.
+            shine = emit(mut m, 169, b.float_t, [lamps.mat_on, b.zero, shine])
+            gloss = emit(mut m, 169, b.float_t, [lamps.mat_on, b.one, gloss])
+            lamps.mat_metal = emit(mut m, 169, b.float_t, [lamps.mat_on, lamps.mat_metal, b.zero])
+            dark := thrice(mut m, b, lamps.matc[3])
+            lamps.mat_head = emit(mut m, 12, b.v3, [
+                glsl,
+                46,
+                dark,
+                albedo,
+                thrice(mut m, b, lamps.mat_metal),
+            ])
+            albedo = emit(mut m, 142, b.v3, [albedo, emit(
+                mut m,
+                131,
+                b.float_t,
+                [b.one, lamps.mat_metal],
+            )])
         if mirrors
             left := emit(mut m, 131, b.float_t, [b.one, emit(
                 mut m,
@@ -974,7 +1315,30 @@ fn mesh_fragment(
                 [lamps.sky[0], wet],
             )])
             albedo = emit(mut m, 142, b.v3, [albedo, left])
+            if lamps.puddles
+                albedo = emit(mut m, 142, b.v3, [albedo, emit(mut m, 131, b.float_t, [b.one, emit(
+                    mut m,
+                    133,
+                    b.float_t,
+                    [lamps.pudc[8], lamps.puddle],
+                )])])
     mut shaded := emit(mut m, 133, b.v3, [albedo, total])
+    if lit and lamps.glassy
+        glass_found(
+            mut m,
+            b,
+            d,
+            lamps,
+            glsl,
+            unit,
+            gloss,
+            coord,
+            deep,
+            glass,
+            image_t,
+            sampled_t,
+            int2,
+        )
     if lit
         shaded = lamp_light(
             mut m,
@@ -1445,6 +1809,54 @@ struct Lamps
     graded bool = true
     foggy bool = true
     steps bool = true
+    ## Materials (std.gfx3d.81): whether the shader holds their code; then
+    ## whether the item is one, its metal, its roughness and what it mirrors
+    ## head on, the function's variable for what the lights add in that
+    ## color, and the numbers MATERIAL_SMOOTHEST, MATERIAL_WET, 0.0001, 0.04,
+    ## -9.28, 0.0425, 0.0275, 1.04, 0.572, 0.022, 0.01, 64.0 and 2.0.
+    material bool = false
+    mat_on int = 0
+    mat_metal int = 0
+    mat_rough int = 0
+    mat_head int = 0
+    tinted int = 0
+    matc List[int] = []
+    ## Puddles (std.gfx3d.82): whether the shader has them, how much of one
+    ## this pixel is, and their constants.
+    puddles bool = false
+    puddle int = 0
+    pudc List[int] = []
+    pudi List[int] = []
+    ## Mirroring the frame before (std.gfx3d.84): whether the shader does,
+    ## what it found (two variables), and its types and constants.
+    glassy bool = false
+    glass_rgb int = 0
+    glass_much int = 0
+    glass_t int = 0
+    glass_n int = 0
+    glassc List[int] = []
+    ## Rain cover (std.gfx3d.85): whether the shader reads it, how open to
+    ## the rain the fragment is, its type and its two constants.
+    ## Cones of light (std.gfx3d.86): whether the shader reads them, and
+    ## the type of their part of the block.
+    cones bool = false
+    cones_t int = 0
+    cones_at int = 0
+    ## Many lamps (std.gfx3d.87): whether the shader finds them by cells,
+    ## the type of their part of the block, which member it is, and the
+    ## numbers 4097, 4865, 63, 64.0 and 64.
+    many bool = false
+    many_t int = 0
+    many_at int = 0
+    manyc List[int] = []
+    cover bool = false
+    open int = 0
+    cover_t int = 0
+    coverc List[int] = []
+    ## Rings of raindrops (std.gfx3d.83) and their constants.
+    rings bool = false
+    ringc List[int] = []
+    ringi List[int] = []
     in_world int
     in_mat int
     lamp_t int
@@ -1548,7 +1960,7 @@ fn lamp_ids(mut m Module) Lamps
         slots_n: m.id(),
         shafts_t: m.id(),
         slots_at: m.id(),
-        nth: [m.id() for _ in 0..12],
+        nth: [m.id() for _ in 0..16],
         eight: m.id(),
         seven: m.id(),
         sky: [m.id() for _ in 0..7],
@@ -1562,6 +1974,22 @@ fn lamp_ids(mut m Module) Lamps
         bounced: m.id(),
         patchc: [m.id() for _ in 0..4],
         eight_n: m.id(),
+        tinted: m.id(),
+        matc: [m.id() for _ in 0..13],
+        pudc: [m.id() for _ in 0..15],
+        pudi: [m.id() for _ in 0..10],
+        ringc: [m.id() for _ in 0..11],
+        glass_rgb: m.id(),
+        glass_much: m.id(),
+        glass_t: m.id(),
+        glass_n: m.id(),
+        glassc: [m.id() for _ in 0..17],
+        cover_t: m.id(),
+        cones_t: m.id(),
+        many_t: m.id(),
+        manyc: [m.id() for _ in 0..5],
+        coverc: [m.id() for _ in 0..2],
+        ringi: [m.id() for _ in 0..8],
     )
 
 ## The frame block: the eye, the flags (x: point lights, y: shadows) and 32
@@ -1612,6 +2040,94 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
         m.op(43, [b.int_t, l.eight_n, 16])
         m.op(28, [veils, b.v4, l.eight_n])
         members.push(veils)
+    if l.glassy
+        m.op(43, [b.int_t, l.glass_n, 6])
+        m.op(28, [l.glass_t, b.v4, l.glass_n])
+        for k, v in [
+            0.05,
+            0.0001,
+            0.02,
+            0.01,
+            0.03,
+            0.08,
+            0.8,
+            1.0 / gfx3d.MIRROR_STEPS.to_float(),
+            gfx3d.MIRROR_DULL,
+            gfx3d.MIRROR_SHARP,
+            gfx3d.MIRROR_SMOOTH,
+            gfx3d.MIRROR_ROUGH,
+            2.2,
+            0.98,
+            16.0,
+            1.5,
+            4.0,
+        ].enumerate()
+            m.op(43, [b.float_t, l.glassc[k], float_bits32(v)])
+    if l.puddles
+        # (how much is under water, 1 over the pattern's size, how steep the
+        # rings are, 1 over their square's size).
+        members.push(b.v4)
+    if l.glassy
+        # After the puddles' vector: at 1680.
+        members.push(l.glass_t)
+    if l.cover
+        # After those: at 1776. Three vectors, and RAIN_EDGE and one less.
+        m.op(28, [l.cover_t, b.v4, l.nth[3]])
+        members.push(l.cover_t)
+        m.op(43, [b.float_t, l.coverc[0], float_bits32(gfx3d.RAIN_EDGE)])
+        m.op(43, [b.float_t, l.coverc[1], float_bits32(gfx3d.RAIN_EDGE - 1.0)])
+    if l.cones
+        # After those: at 1824, a vector for each lamp.
+        m.op(28, [l.cones_t, b.v4, l.count])
+        members.push(l.cones_t)
+    if l.many
+        # Last: at 2336, as many fours as the buffer holds. OpTypeRuntimeArray
+        # is 29.
+        m.op(29, [l.many_t, b.v4])
+        members.push(l.many_t)
+        m.op(43, [b.int_t, l.manyc[0], gfx3d.MANY_LAMPS_AT])
+        m.op(43, [b.int_t, l.manyc[1], gfx3d.MANY_LISTS_AT])
+        m.op(43, [b.int_t, l.manyc[2], gfx3d.MANY_GRID - 1])
+        m.op(43, [b.float_t, l.manyc[3], float_bits32(gfx3d.MANY_GRID.to_float())])
+        m.op(43, [b.int_t, l.manyc[4], gfx3d.MANY_GRID])
+    if l.rings
+        for k, v in [
+            3.7,
+            1.3,
+            0.71,
+            gfx3d.RING_RATE,
+            gfx3d.RING_REACH,
+            0.4,
+            3.14159265 / gfx3d.RING_WIDE,
+            1.0 / gfx3d.RING_WIDE,
+            0.0001,
+            0.001,
+            gfx3d.RING_FAR,
+        ].enumerate()
+            m.op(43, [b.float_t, l.ringc[k], float_bits32(v)])
+        for k, v in [64, 37, 91, 17, 5, 11, 23, 47].enumerate()
+            m.op(43, [b.int_t, l.ringi[k], v])
+    if l.puddles or l.rings
+        for k, v in [
+            0.65,
+            0.35,
+            2.03,
+            17.3,
+            5.1,
+            gfx3d.PUDDLE_EDGE,
+            gfx3d.PUDDLE_FLAT,
+            gfx3d.PUDDLE_LEVEL,
+            gfx3d.PUDDLE_DARK,
+            gfx3d.PUDDLE_SHINE,
+            1.0 / 1048575.0,
+            gfx3d.WET_POOL,
+            0.165,
+            0.52,
+            0.315,
+        ].enumerate()
+            m.op(43, [b.float_t, l.pudc[k], float_bits32(v)])
+        for k, v in [1023, 1024, 1597, 51749, 0xFFFFF, 7, 1213, 3571, 9, 1933].enumerate()
+            m.op(43, [b.int_t, l.pudi[k], v])
     m.op(30, members)
     # OpTypeImage with Dim Cube (3), sampled.
     m.op(25, [l.cube[0], b.float_t, 3, 0, 0, 0, 1, 0])
@@ -1643,6 +2159,23 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
         0x42C80000,
     ].enumerate()
         m.op(43, [b.float_t, l.patchc[k], bits])
+    if l.material
+        for k, v in [
+            gfx3d.MATERIAL_SMOOTHEST,
+            gfx3d.MATERIAL_WET,
+            0.0001,
+            0.04,
+            -9.28,
+            0.0425,
+            0.0275,
+            1.04,
+            0.572,
+            0.022,
+            0.01,
+            64.0,
+            2.0,
+        ].enumerate()
+            m.op(43, [b.float_t, l.matc[k], float_bits32(v)])
     m.op(59, [l.in_v3, l.in_world, 1])
     m.op(59, [l.in_v4, l.in_mat, 1])
     # 1.0e-6 as bits.
@@ -1892,6 +2425,678 @@ fn highlight(mut m Module, b Base, d Depth, l Lamps, glsl int, unit int, halfway
     above := emit(mut m, 186, d.bool_t, [h, b.zero])
     emit(mut m, 169, b.float_t, [above, raised, b.zero])
 
+## The two shares of a light from the unit direction `toward` that the
+## material mirrors towards `sight` (std.gfx3d.81, gfx3d.material_light): 0
+## for an item that is none. GLSL.std.450 FAbs 4, Sqrt 31, FMax 40, FClamp 43.
+fn material_shares(
+    mut m Module,
+    b Base,
+    l Lamps,
+    glsl int,
+    unit int,
+    toward int,
+    sight int,
+)(int, int)
+    halfway := emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 129, b.v3, [toward, sight])])
+    nl := emit(mut m, 12, b.float_t, [
+        glsl,
+        40,
+        emit(mut m, 148, b.float_t, [unit, toward]),
+        b.zero,
+    ])
+    nv := emit(mut m, 12, b.float_t, [
+        glsl,
+        40,
+        emit(mut m, 12, b.float_t, [glsl, 4, emit(mut m, 148, b.float_t, [unit, sight])]),
+        l.matc[2],
+    ])
+    nh := emit(mut m, 148, b.float_t, [unit, halfway])
+    lh := emit(mut m, 12, b.float_t, [
+        glsl,
+        43,
+        emit(mut m, 148, b.float_t, [toward, halfway]),
+        b.zero,
+        b.one,
+    ])
+    least := emit(mut m, 12, b.float_t, [glsl, 40, l.mat_rough, l.matc[0]])
+    a := emit(mut m, 133, b.float_t, [least, least])
+    a2 := emit(mut m, 133, b.float_t, [a, a])
+    nh2 := emit(mut m, 133, b.float_t, [nh, nh])
+    under := emit(mut m, 129, b.float_t, [
+        emit(mut m, 131, b.float_t, [b.one, nh2]),
+        emit(mut m, 133, b.float_t, [nh2, a2]),
+    ])
+    k := emit(mut m, 136, b.float_t, [a, under])
+    rest := emit(mut m, 131, b.float_t, [b.one, a2])
+    by_eye := emit(mut m, 12, b.float_t, [glsl, 31, emit(mut m, 129, b.float_t, [
+        emit(mut m, 133, b.float_t, [emit(mut m, 133, b.float_t, [nv, nv]), rest]),
+        a2,
+    ])])
+    by_light := emit(mut m, 12, b.float_t, [glsl, 31, emit(mut m, 129, b.float_t, [
+        emit(mut m, 133, b.float_t, [emit(mut m, 133, b.float_t, [nl, nl]), rest]),
+        a2,
+    ])])
+    both := emit(mut m, 129, b.float_t, [
+        emit(mut m, 133, b.float_t, [nl, by_eye]),
+        emit(mut m, 133, b.float_t, [nv, by_light]),
+    ])
+    v := emit(mut m, 136, b.float_t, [l.half, both])
+    edge := emit(mut m, 131, b.float_t, [b.one, lh])
+    twice := emit(mut m, 133, b.float_t, [edge, edge])
+    s := emit(mut m, 133, b.float_t, [emit(mut m, 133, b.float_t, [twice, twice]), edge])
+    lit := emit(mut m, 133, b.float_t, [
+        emit(mut m, 133, b.float_t, [emit(mut m, 133, b.float_t, [k, k]), v]),
+        nl,
+    ])
+    whole := emit(mut m, 169, b.float_t, [l.mat_on, lit, b.zero])
+    plain := emit(mut m, 133, b.float_t, [whole, s])
+    (emit(mut m, 131, b.float_t, [whole, plain]), plain)
+
+## gfx3d.material_gloss of the item's roughness.
+fn material_gloss(mut m Module, b Base, l Lamps, glsl int) int
+    least := emit(mut m, 12, b.float_t, [glsl, 40, l.mat_rough, l.matc[0]])
+    a := emit(mut m, 133, b.float_t, [least, least])
+    over := emit(mut m, 136, b.float_t, [l.matc[12], emit(mut m, 133, b.float_t, [a, a])])
+    emit(mut m, 12, b.float_t, [
+        glsl,
+        43,
+        emit(mut m, 131, b.float_t, [over, l.matc[12]]),
+        b.zero,
+        l.matc[11],
+    ])
+
+## gfx3d.puddle_hash of the square `(ix, iz)`, whole numbers that stay under
+## 31 bits. OpIAdd 128, OpIMul 132, OpShiftRightLogical 194, OpBitwiseXor 198,
+## OpBitwiseAnd 199, OpConvertSToF 111.
+fn puddle_hash(mut m Module, b Base, l Lamps, ix int, iz int) int
+    c := l.pudi
+    mut n := emit(mut m, 128, b.int_t, [emit(mut m, 199, b.int_t, [ix, c[0]]), emit(
+        mut m,
+        132,
+        b.int_t,
+        [emit(mut m, 199, b.int_t, [iz, c[0]]), c[1]],
+    )])
+    n = emit(mut m, 199, b.int_t, [
+        emit(mut m, 128, b.int_t, [emit(mut m, 132, b.int_t, [n, c[2]]), c[3]]),
+        c[4],
+    ])
+    n = emit(mut m, 198, b.int_t, [n, emit(mut m, 194, b.int_t, [n, c[5]])])
+    n = emit(mut m, 199, b.int_t, [
+        emit(mut m, 128, b.int_t, [emit(mut m, 132, b.int_t, [n, c[6]]), c[7]]),
+        c[4],
+    ])
+    n = emit(mut m, 198, b.int_t, [n, emit(mut m, 194, b.int_t, [n, c[8]])])
+    n = emit(mut m, 199, b.int_t, [emit(mut m, 132, b.int_t, [n, c[9]]), c[4]])
+    emit(mut m, 133, b.float_t, [emit(mut m, 111, b.float_t, [n]), l.pudc[10]])
+
+## A place of the frame before for the mirrored line (soft.glass_at): `a` and
+## `e` are the line's ends as the frame's camera saw them and `t` how far
+## along. Gives whether the place is inside the frame, the cell to read, how
+## far the line is behind what the frame showed, and how far from the eye.
+## OpImageFetch is 95; GLSL.std.450 SClamp is 45; OpLogicalAnd 167.
+fn glass_at(
+    mut m Module,
+    b Base,
+    d Depth,
+    l Lamps,
+    glsl int,
+    a int,
+    e int,
+    t int,
+    dims int,
+    curve int,
+    deeps int,
+    int2 int,
+)(int, int, int, int)
+    c := l.glassc
+    p := emit(mut m, 12, b.v4, [glsl, 46, a, e, emit(mut m, 80, b.v4, [t, t, t, t])])
+    pw := emit(mut m, 81, b.float_t, [p, 3])
+    inv := emit(mut m, 136, b.float_t, [b.one, emit(mut m, 12, b.float_t, [glsl, 40, pw, c[1]])])
+    wide := emit(mut m, 81, b.float_t, [dims, 2])
+    tall := emit(mut m, 81, b.float_t, [dims, 3])
+    x := emit(mut m, 133, b.float_t, [
+        emit(mut m, 129, b.float_t, [
+            emit(mut m, 133, b.float_t, [
+                emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [p, 0]), inv]),
+                l.half,
+            ]),
+            l.half,
+        ]),
+        wide,
+    ])
+    y := emit(mut m, 133, b.float_t, [
+        emit(mut m, 131, b.float_t, [l.half, emit(mut m, 133, b.float_t, [
+            emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [p, 1]), inv]),
+            l.half,
+        ])]),
+        tall,
+    ])
+    z := emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [p, 2]), inv])
+    mut inside := emit(mut m, 186, d.bool_t, [pw, c[1]])
+    for low, value, high in [(b.zero, x, wide), (b.zero, y, tall)]
+        inside = emit(mut m, 167, d.bool_t, [inside, emit(mut m, 190, d.bool_t, [value, low])])
+        inside = emit(mut m, 167, d.bool_t, [inside, emit(mut m, 184, d.bool_t, [value, high])])
+    inside = emit(mut m, 167, d.bool_t, [inside, emit(mut m, 190, d.bool_t, [z, b.zero])])
+    # OpFOrdLessThanEqual is 188.
+    inside = emit(mut m, 167, d.bool_t, [inside, emit(mut m, 188, d.bool_t, [z, b.one])])
+    mut cells := List[int]()
+    for value, most in [(x, wide), (y, tall)]
+        cells.push(emit(mut m, 12, b.int_t, [
+            glsl,
+            45,
+            emit(mut m, 110, b.int_t, [value]),
+            b.c0,
+            emit(mut m, 130, b.int_t, [emit(mut m, 110, b.int_t, [most]), b.c1]),
+        ]))
+    cell := emit(mut m, 80, int2, [cells[0], cells[1]])
+    shown := emit(mut m, 81, b.float_t, [emit(mut m, 95, b.v4, [deeps, cell, 2, b.c0]), 0])
+    c0 := emit(mut m, 81, b.float_t, [curve, 0])
+    c1 := emit(mut m, 81, b.float_t, [curve, 1])
+    mut along := List[int]()
+    for value in [z, shown]
+        along.push(emit(mut m, 136, b.float_t, [emit(mut m, 133, b.float_t, [c0, value]), emit(
+            mut m,
+            129,
+            b.float_t,
+            [b.one, emit(mut m, 133, b.float_t, [c1, value])],
+        )]))
+    (inside, cell, emit(mut m, 131, b.float_t, [along[0], along[1]]), along[0])
+
+## Whether a place the line reaches is behind what the frame before showed.
+fn glass_behind(mut m Module, b Base, d Depth, l Lamps, inside int, gap int, far int) int
+    least := emit(mut m, 129, b.float_t, [l.glassc[2], emit(
+        mut m,
+        133,
+        b.float_t,
+        [l.glassc[3], far],
+    )])
+    emit(mut m, 167, d.bool_t, [inside, emit(mut m, 186, d.bool_t, [gap, least])])
+
+## Which member of the frame's block the rain's three vectors are
+## (std.gfx3d.85): after the puddles' and the mirrored frame's.
+fn cover_member(l Lamps) int
+    9 + (if l.puddles then 1 else 0) + (if l.glassy then 1 else 0)
+
+## Which member the lamps' cones are (std.gfx3d.86): the last. A veil's
+## shader has the veils' part there and none of the three before.
+fn cones_member(l Lamps, veiled bool) int
+    if veiled
+        return 10
+    cover_member(l) + (if l.cover then 1 else 0)
+
+## How open to the rain the fragment is (std.gfx3d.85, gfx3d.rain_open): the
+## share of the texels around its place in the rain's square of the map that
+## it is not under, 1 outside the square.
+fn rain_open(mut m Module, b Base, d Depth, l Lamps, glsl int) int
+    at := l.nth[cover_member(l)]
+    place := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, at, l.nth[0]])])
+    ends := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, at, l.nth[1]])])
+    depth := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, at, l.nth[2]])])
+    spot := emit(mut m, 61, b.v3, [l.in_world])
+    tx := emit(mut m, 129, b.float_t, [
+        emit(mut m, 133, b.float_t, [
+            emit(mut m, 81, b.float_t, [spot, 0]),
+            emit(mut m, 81, b.float_t, [place, 0]),
+        ]),
+        emit(mut m, 81, b.float_t, [place, 2]),
+    ])
+    ty := emit(mut m, 129, b.float_t, [
+        emit(mut m, 133, b.float_t, [
+            emit(mut m, 81, b.float_t, [spot, 2]),
+            emit(mut m, 81, b.float_t, [place, 1]),
+        ]),
+        emit(mut m, 81, b.float_t, [place, 3]),
+    ])
+    e := [emit(mut m, 81, b.float_t, [ends, k]) for k in 0..4]
+    # OpFOrdGreaterThanEqual 190, OpFOrdLessThanEqual 188, OpLogicalAnd 167.
+    mut inside := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [depth, 3]), b.zero])
+    for k, v in [tx, ty].enumerate()
+        inside = emit(mut m, 167, d.bool_t, [inside, emit(mut m, 190, d.bool_t, [v, emit(
+            mut m,
+            129,
+            b.float_t,
+            [e[k], l.coverc[0]],
+        )])])
+        inside = emit(mut m, 167, d.bool_t, [inside, emit(mut m, 188, d.bool_t, [v, emit(
+            mut m,
+            131,
+            b.float_t,
+            [e[k + 2], l.coverc[1]],
+        )])])
+    deep := emit(mut m, 129, b.float_t, [
+        emit(mut m, 133, b.float_t, [
+            emit(mut m, 81, b.float_t, [spot, 1]),
+            emit(mut m, 81, b.float_t, [depth, 0]),
+        ]),
+        emit(mut m, 81, b.float_t, [depth, 1]),
+    ])
+    edge := emit(mut m, 131, b.float_t, [
+        emit(mut m, 12, b.float_t, [glsl, 37, deep, b.one]),
+        emit(mut m, 81, b.float_t, [depth, 2]),
+    ])
+    share := shadow_taps(
+        mut m,
+        b,
+        d,
+        glsl,
+        tx,
+        ty,
+        [emit(mut m, 110, b.int_t, [tx]), emit(mut m, 110, b.int_t, [ty])],
+        [emit(mut m, 110, b.int_t, [v]) for v in e],
+        edge,
+    )
+    emit(mut m, 169, b.float_t, [inside, share, b.one])
+
+## Follows the mirrored line of sight through the frame before
+## (std.gfx3d.84, soft.marched) and leaves what it met in `l.glass_rgb` and
+## how much of it counts in `l.glass_much`; 0 where the surface is too dull
+## (gfx3d.mirror_sharp), faces away, or the block has no frame. `gloss` is
+## the surface's gloss after rain.
+fn glass_found(
+    mut m Module,
+    b Base,
+    d Depth,
+    l Lamps,
+    glsl int,
+    unit int,
+    gloss int,
+    coord int,
+    deep int,
+    glass int,
+    image_t int,
+    sampled_t int,
+    int2 int,
+)
+    c := l.glassc
+    m.op(62, [l.glass_rgb, emit(mut m, 80, b.v3, [b.zero, b.zero, b.zero])])
+    m.op(62, [l.glass_much, b.zero])
+    at := l.nth[(if l.puddles then 10 else 9)]
+    dims := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, at, l.nth[4]])])
+    curve := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, at, l.nth[5]])])
+    world := emit(mut m, 61, b.v3, [l.in_world])
+    eye := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c0])])
+    from := emit(mut m, 142, b.v3, [world, emit(mut m, 81, b.float_t, [eye, 3])])
+    sight := emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 131, b.v3, [
+        emit(mut m, 79, b.v3, [eye, eye, 0, 1, 2]),
+        from,
+    ])])
+    facing := emit(mut m, 148, b.float_t, [unit, sight])
+    # gfx3d.mirror_sharp. GLSL.std.450 SmoothStep is 49.
+    mut sharp := emit(mut m, 12, b.float_t, [glsl, 49, c[8], c[9], gloss])
+    if l.material
+        sharp = emit(mut m, 169, b.float_t, [
+            l.mat_on,
+            emit(mut m, 131, b.float_t, [b.one, emit(mut m, 12, b.float_t, [
+                glsl,
+                49,
+                c[10],
+                c[11],
+                l.mat_rough,
+            ])]),
+            sharp,
+        ])
+    reach := emit(mut m, 81, b.float_t, [dims, 0])
+    mut worth := emit(mut m, 186, d.bool_t, [reach, b.zero])
+    worth = emit(mut m, 167, d.bool_t, [worth, emit(mut m, 186, d.bool_t, [sharp, b.zero])])
+    worth = emit(mut m, 167, d.bool_t, [worth, emit(mut m, 186, d.bool_t, [facing, b.zero])])
+    mut cols := List[int]()
+    for k in 0..4
+        cols.push(emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, at, l.nth[k]])]))
+    # Both ends of the line as the frame's camera saw them.
+    back := emit(mut m, 131, b.v3, [
+        emit(mut m, 142, b.v3, [unit, emit(mut m, 129, b.float_t, [facing, facing])]),
+        sight,
+    ])
+    mut ends := List[int]()
+    for place in [world, emit(mut m, 129, b.v3, [world, emit(mut m, 142, b.v3, [back, reach])])]
+        mut sum := cols[3]
+        for k in 0..3
+            sum = emit(mut m, 129, b.v4, [sum, emit(mut m, 142, b.v4, [cols[k], emit(
+                mut m,
+                81,
+                b.float_t,
+                [place, k],
+            )])])
+        ends.push(sum)
+    a := ends[0]
+    aw := emit(mut m, 81, b.float_t, [a, 3])
+    worth = emit(mut m, 167, d.bool_t, [worth, emit(mut m, 186, d.bool_t, [aw, c[0]])])
+    work := m.id()
+    done := m.id()
+    m.op(247, [done, 0])
+    m.op(250, [worth, work, done])
+    m.op(248, [work])
+    # A line that leaves through the camera's own plane: up to there.
+    ew := emit(mut m, 81, b.float_t, [ends[1], 3])
+    cut := emit(mut m, 136, b.float_t, [emit(mut m, 131, b.float_t, [aw, c[0]]), emit(
+        mut m,
+        12,
+        b.float_t,
+        [glsl, 40, emit(mut m, 131, b.float_t, [aw, ew]), c[1]],
+    )])
+    short := emit(mut m, 169, b.float_t, [emit(mut m, 184, d.bool_t, [ew, c[0]]), cut, b.one])
+    e := emit(mut m, 12, b.v4, [glsl, 46, a, ends[1], emit(mut m, 80, b.v4, [
+        short,
+        short,
+        short,
+        short,
+    ])])
+    deeps := emit(mut m, 100, image_t, [emit(mut m, 61, sampled_t, [deep])])
+    # gfx3d.shaft_start of the pixel. OpBitwiseXor 198, OpBitwiseAnd 199,
+    # OpShiftLeftLogical 196, OpShiftRightLogical 194, OpBitwiseOr 197.
+    spot := emit(mut m, 61, b.v4, [coord])
+    px := emit(mut m, 110, b.int_t, [emit(mut m, 81, b.float_t, [spot, 0])])
+    py := emit(mut m, 110, b.int_t, [emit(mut m, 81, b.float_t, [spot, 1])])
+    mixed := emit(mut m, 198, b.int_t, [px, py])
+    c2 := l.nth[2]
+    c3 := l.nth[3]
+    mut turn := emit(mut m, 196, b.int_t, [emit(mut m, 199, b.int_t, [mixed, b.c1]), c3])
+    turn = emit(mut m, 197, b.int_t, [turn, emit(mut m, 196, b.int_t, [
+        emit(mut m, 199, b.int_t, [py, b.c1]),
+        c2,
+    ])])
+    turn = emit(mut m, 197, b.int_t, [turn, emit(mut m, 199, b.int_t, [mixed, c2])])
+    turn = emit(mut m, 197, b.int_t, [turn, emit(mut m, 194, b.int_t, [
+        emit(mut m, 199, b.int_t, [py, c2]),
+        b.c1,
+    ])])
+    start := emit(mut m, 136, b.float_t, [
+        emit(mut m, 129, b.float_t, [emit(mut m, 111, b.float_t, [turn]), l.half]),
+        c[14],
+    ])
+    # A place counts once the line is `MIRROR_CLEAR` pixels above the
+    # surface it left.
+    lift := emit(mut m, 133, b.float_t, [reach, facing])
+    clear := emit(mut m, 81, b.float_t, [curve, 2])
+    # The first place where the line is behind what the frame showed.
+    yes := emit(mut m, 166, d.bool_t, [worth, worth])
+    no := emit(mut m, 168, d.bool_t, [yes])
+    mut met := no
+    mut gone := no
+    mut low := b.zero
+    mut high := b.zero
+    mut last := b.zero
+    for i in 0..gfx3d.MIRROR_STEPS
+        mut part := start
+        for _ in 0..i
+            part = emit(mut m, 129, b.float_t, [part, b.one])
+        part = emit(mut m, 133, b.float_t, [part, c[7]])
+        t := emit(mut m, 133, b.float_t, [part, part])
+        inside, _, gap, far := glass_at(mut m, b, d, l, glsl, a, e, t, dims, curve, deeps, int2)
+        behind := emit(mut m, 167, d.bool_t, [glass_behind(mut m, b, d, l, inside, gap, far), emit(
+            mut m,
+            186,
+            d.bool_t,
+            [emit(mut m, 133, b.float_t, [t, lift]), emit(mut m, 133, b.float_t, [far, clear])],
+        )])
+        fresh := emit(mut m, 168, d.bool_t, [emit(mut m, 166, d.bool_t, [met, gone])])
+        newly := emit(mut m, 167, d.bool_t, [fresh, behind])
+        gone = emit(mut m, 166, d.bool_t, [gone, emit(mut m, 167, d.bool_t, [fresh, emit(
+            mut m,
+            168,
+            d.bool_t,
+            [inside],
+        )])])
+        low = emit(mut m, 169, b.float_t, [newly, last, low])
+        high = emit(mut m, 169, b.float_t, [newly, t, high])
+        met = emit(mut m, 166, d.bool_t, [met, newly])
+        last = t
+    for _ in 0..gfx3d.MIRROR_HALVES
+        mid := emit(mut m, 133, b.float_t, [emit(mut m, 129, b.float_t, [low, high]), l.half])
+        inside, _, gap, far := glass_at(mut m, b, d, l, glsl, a, e, mid, dims, curve, deeps, int2)
+        behind := emit(mut m, 167, d.bool_t, [glass_behind(mut m, b, d, l, inside, gap, far), emit(
+            mut m,
+            186,
+            d.bool_t,
+            [emit(mut m, 133, b.float_t, [mid, lift]), emit(mut m, 133, b.float_t, [far, clear])],
+        )])
+        high = emit(mut m, 169, b.float_t, [behind, mid, high])
+        low = emit(mut m, 169, b.float_t, [behind, low, mid])
+    inside, cell, gap, far := glass_at(mut m, b, d, l, glsl, a, e, high, dims, curve, deeps, int2)
+    # Past something thin, or behind what faces the camera: nothing known.
+    most := emit(mut m, 129, b.float_t, [
+        emit(mut m, 81, b.float_t, [dims, 1]),
+        emit(mut m, 133, b.float_t, [c[4], far]),
+    ])
+    mut hit := emit(mut m, 167, d.bool_t, [met, inside])
+    hit = emit(mut m, 167, d.bool_t, [hit, emit(mut m, 188, d.bool_t, [gap, most])])
+    mut edge := b.one
+    for k, axis in [2, 3].enumerate()
+        u := emit(mut m, 136, b.float_t, [
+            emit(mut m, 129, b.float_t, [
+                emit(mut m, 111, b.float_t, [emit(mut m, 81, b.int_t, [cell, k])]),
+                l.half,
+            ]),
+            emit(mut m, 81, b.float_t, [dims, axis]),
+        ])
+        edge = emit(mut m, 12, b.float_t, [glsl, 37, edge, u])
+        edge = emit(mut m, 12, b.float_t, [glsl, 37, edge, emit(mut m, 131, b.float_t, [b.one, u])])
+    much := emit(mut m, 133, b.float_t, [
+        emit(mut m, 133, b.float_t, [
+            emit(mut m, 12, b.float_t, [glsl, 49, b.zero, c[5], edge]),
+            emit(mut m, 131, b.float_t, [b.one, emit(mut m, 12, b.float_t, [
+                glsl,
+                49,
+                c[6],
+                b.one,
+                high,
+            ])]),
+        ]),
+        sharp,
+    ])
+    shown := emit(mut m, 95, b.v4, [
+        emit(mut m, 100, image_t, [emit(mut m, 61, sampled_t, [glass])]),
+        cell,
+        2,
+        b.c0,
+    ])
+    mut rgb := emit(mut m, 79, b.v3, [shown, shown, 0, 1, 2])
+    if l.graded
+        rgb = untoned(mut m, b, d, l, glsl, rgb)
+    m.op(62, [l.glass_rgb, rgb])
+    m.op(62, [l.glass_much, emit(mut m, 169, b.float_t, [hit, much, b.zero])])
+    m.op(249, [done])
+    m.op(248, [done])
+
+## gfx3d.untoned of a color of the frame before: the light it was before the
+## frame's grade. GLSL.std.450 Pow 26, Sqrt 31, FMin 37, FMax 40.
+fn untoned(mut m Module, b Base, d Depth, l Lamps, glsl int, rgb int) int
+    c := l.glassc
+    haze := haze_of(mut m, b, l)
+    exposure := emit(mut m, 81, b.float_t, [haze, 2])
+    tone := emit(mut m, 81, b.float_t, [haze, 3])
+    mut out := List[int]()
+    for k in 0..3
+        own := emit(mut m, 81, b.float_t, [rgb, k])
+        v := emit(mut m, 12, b.float_t, [
+            glsl,
+            26,
+            emit(mut m, 12, b.float_t, [glsl, 43, own, b.zero, b.one]),
+            c[12],
+        ])
+        held := emit(mut m, 12, b.float_t, [glsl, 37, v, c[13]])
+        soft := emit(mut m, 136, b.float_t, [held, emit(mut m, 131, b.float_t, [b.one, held])])
+        qa := emit(mut m, 131, b.float_t, [emit(mut m, 133, b.float_t, [l.fc, held]), l.fa])
+        qb := emit(mut m, 131, b.float_t, [emit(mut m, 133, b.float_t, [l.fd, held]), l.fb])
+        root := emit(mut m, 12, b.float_t, [glsl, 31, emit(mut m, 12, b.float_t, [
+            glsl,
+            40,
+            emit(mut m, 131, b.float_t, [emit(mut m, 133, b.float_t, [qb, qb]), emit(
+                mut m,
+                133,
+                b.float_t,
+                [
+                    emit(mut m, 133, b.float_t, [emit(mut m, 133, b.float_t, [c[16], qa]), l.fe]),
+                    held,
+                ],
+            )]),
+            b.zero,
+        ])])
+        film := emit(mut m, 136, b.float_t, [
+            emit(mut m, 131, b.float_t, [emit(mut m, 127, b.float_t, [qb]), root]),
+            emit(mut m, 129, b.float_t, [qa, qa]),
+        ])
+        mut e := emit(mut m, 169, b.float_t, [emit(mut m, 186, d.bool_t, [tone, l.mid]), soft, v])
+        e = emit(mut m, 169, b.float_t, [emit(mut m, 186, d.bool_t, [tone, l.high]), film, e])
+        e = emit(mut m, 136, b.float_t, [e, emit(mut m, 12, b.float_t, [glsl, 40, exposure, c[1]])])
+        out.push(emit(mut m, 169, b.float_t, [emit(mut m, 184, d.bool_t, [tone, l.half]), own, e]))
+    emit(mut m, 80, b.v3, [out[0], out[1], out[2]])
+
+## gfx3d.ring_slope at `(x, z)`: the slope towards x and towards z.
+## GLSL.std.450 Floor is 8, Sin 13, Sqrt 31, FAbs 4, FMax 40.
+fn ring_slope(mut m Module, b Base, l Lamps, glsl int, x int, z int, time int, per int)(int, int)
+    c := l.ringc
+    n := l.ringi
+    mut sx := b.zero
+    mut sz := b.zero
+    for layer in 0..2
+        mut scale := per
+        if layer == 1
+            scale = emit(mut m, 133, b.float_t, [per, c[2]])
+        mut qx := emit(mut m, 133, b.float_t, [x, scale])
+        mut qz := emit(mut m, 133, b.float_t, [z, scale])
+        if layer == 1
+            qx = emit(mut m, 129, b.float_t, [qx, c[0]])
+            qz = emit(mut m, 129, b.float_t, [qz, c[1]])
+        cx := emit(mut m, 12, b.float_t, [glsl, 8, qx])
+        cz := emit(mut m, 12, b.float_t, [glsl, 8, qz])
+        mut ix := emit(mut m, 110, b.int_t, [cx])
+        if layer == 1
+            ix = emit(mut m, 128, b.int_t, [ix, n[0]])
+        iz := emit(mut m, 110, b.int_t, [cz])
+        beat := emit(mut m, 129, b.float_t, [emit(mut m, 133, b.float_t, [time, c[3]]), puddle_hash(
+            mut m,
+            b,
+            l,
+            emit(mut m, 128, b.int_t, [ix, n[1]]),
+            emit(mut m, 128, b.int_t, [iz, n[2]]),
+        )])
+        cycle := emit(mut m, 12, b.float_t, [glsl, 8, beat])
+        t := emit(mut m, 131, b.float_t, [beat, cycle])
+        jx := emit(mut m, 128, b.int_t, [ix, emit(mut m, 132, b.int_t, [
+            emit(mut m, 199, b.int_t, [emit(mut m, 110, b.int_t, [cycle]), l.pudi[0]]),
+            n[3],
+        ])])
+        dx := emit(mut m, 131, b.float_t, [
+            emit(mut m, 131, b.float_t, [emit(mut m, 131, b.float_t, [qx, cx]), c[4]]),
+            emit(mut m, 133, b.float_t, [c[5], puddle_hash(
+                mut m,
+                b,
+                l,
+                emit(mut m, 128, b.int_t, [jx, n[4]]),
+                emit(mut m, 128, b.int_t, [iz, n[5]]),
+            )]),
+        ])
+        dz := emit(mut m, 131, b.float_t, [
+            emit(mut m, 131, b.float_t, [emit(mut m, 131, b.float_t, [qz, cz]), c[4]]),
+            emit(mut m, 133, b.float_t, [c[5], puddle_hash(
+                mut m,
+                b,
+                l,
+                emit(mut m, 128, b.int_t, [jx, n[6]]),
+                emit(mut m, 128, b.int_t, [iz, n[7]]),
+            )]),
+        ])
+        far := emit(mut m, 12, b.float_t, [glsl, 31, emit(mut m, 129, b.float_t, [
+            emit(mut m, 133, b.float_t, [dx, dx]),
+            emit(mut m, 133, b.float_t, [dz, dz]),
+        ])])
+        off := emit(mut m, 131, b.float_t, [far, emit(mut m, 133, b.float_t, [t, c[4]])])
+        window := emit(mut m, 12, b.float_t, [
+            glsl,
+            40,
+            emit(mut m, 131, b.float_t, [b.one, emit(mut m, 133, b.float_t, [
+                emit(mut m, 12, b.float_t, [glsl, 4, off]),
+                c[7],
+            ])]),
+            b.zero,
+        ])
+        ring := emit(mut m, 133, b.float_t, [
+            emit(mut m, 133, b.float_t, [
+                emit(mut m, 12, b.float_t, [glsl, 13, emit(mut m, 133, b.float_t, [off, c[6]])]),
+                window,
+            ]),
+            emit(mut m, 131, b.float_t, [b.one, t]),
+        ])
+        k := emit(mut m, 136, b.float_t, [ring, emit(mut m, 12, b.float_t, [glsl, 40, far, c[8]])])
+        sx = emit(mut m, 129, b.float_t, [sx, emit(mut m, 133, b.float_t, [dx, k])])
+        sz = emit(mut m, 129, b.float_t, [sz, emit(mut m, 133, b.float_t, [dz, k])])
+    (sx, sz)
+
+## gfx3d.puddle_wave at `(x, z)`. GLSL.std.450 Floor is 8, SmoothStep 49,
+## FMix 46; OpConvertFToS 110.
+fn puddle_wave(mut m Module, b Base, l Lamps, glsl int, x int, z int) int
+    fx := emit(mut m, 12, b.float_t, [glsl, 8, x])
+    fz := emit(mut m, 12, b.float_t, [glsl, 8, z])
+    ix := emit(mut m, 110, b.int_t, [fx])
+    iz := emit(mut m, 110, b.int_t, [fz])
+    ix1 := emit(mut m, 128, b.int_t, [ix, b.c1])
+    iz1 := emit(mut m, 128, b.int_t, [iz, b.c1])
+    ux := emit(mut m, 12, b.float_t, [
+        glsl,
+        49,
+        b.zero,
+        b.one,
+        emit(mut m, 131, b.float_t, [x, fx]),
+    ])
+    uz := emit(mut m, 12, b.float_t, [
+        glsl,
+        49,
+        b.zero,
+        b.one,
+        emit(mut m, 131, b.float_t, [z, fz]),
+    ])
+    near := emit(mut m, 12, b.float_t, [
+        glsl,
+        46,
+        puddle_hash(mut m, b, l, ix, iz),
+        puddle_hash(mut m, b, l, ix1, iz),
+        ux,
+    ])
+    far := emit(mut m, 12, b.float_t, [
+        glsl,
+        46,
+        puddle_hash(mut m, b, l, ix, iz1),
+        puddle_hash(mut m, b, l, ix1, iz1),
+        ux,
+    ])
+    emit(mut m, 12, b.float_t, [glsl, 46, near, far, uz])
+
+## The share of its surroundings each channel of the material mirrors, seen
+## at the cosine `nv` from its normal (gfx3d.material_around and
+## material_share). GLSL.std.450 Exp2 is 29, FMin 37.
+fn material_around(mut m Module, b Base, l Lamps, glsl int, nv int) int
+    rough := l.mat_rough
+    rx := emit(mut m, 131, b.float_t, [b.one, rough])
+    ry := emit(mut m, 131, b.float_t, [l.matc[5], emit(mut m, 133, b.float_t, [l.matc[6], rough])])
+    seen := emit(mut m, 12, b.float_t, [glsl, 37, emit(mut m, 12, b.float_t, [glsl, 4, nv]), b.one])
+    falls := emit(mut m, 12, b.float_t, [glsl, 29, emit(mut m, 133, b.float_t, [l.matc[4], seen])])
+    q := emit(mut m, 129, b.float_t, [
+        emit(mut m, 133, b.float_t, [
+            emit(mut m, 12, b.float_t, [glsl, 37, emit(mut m, 133, b.float_t, [rx, rx]), falls]),
+            rx,
+        ]),
+        ry,
+    ])
+    wide := emit(mut m, 133, b.float_t, [l.matc[7], q])
+    ka := emit(mut m, 131, b.float_t, [
+        emit(mut m, 131, b.float_t, [l.matc[7], wide]),
+        emit(mut m, 133, b.float_t, [l.matc[8], rough]),
+    ])
+    kb := emit(mut m, 129, b.float_t, [
+        emit(mut m, 131, b.float_t, [wide, l.matc[3]]),
+        emit(mut m, 133, b.float_t, [l.matc[9], rough]),
+    ])
+    sum := emit(mut m, 12, b.float_t, [glsl, 40, emit(mut m, 129, b.float_t, [ka, kb]), l.matc[10]])
+    back := emit(mut m, 131, b.float_t, [emit(mut m, 136, b.float_t, [b.one, sum]), b.one])
+    ones := emit(mut m, 80, b.v3, [b.one, b.one, b.one])
+    first := emit(mut m, 129, b.v3, [
+        emit(mut m, 142, b.v3, [l.mat_head, ka]),
+        emit(mut m, 80, b.v3, [kb, kb, kb]),
+    ])
+    second := emit(mut m, 129, b.v3, [ones, emit(mut m, 142, b.v3, [l.mat_head, back])])
+    emit(mut m, 133, b.v3, [first, second])
+
 ## The colour with the lamps' light on it and what it mirrors: `shaded` is the
 ## surface lit by the ambient light and the sun alone.
 fn lamp_light(
@@ -1927,10 +3132,86 @@ fn lamp_light(
     nothing := emit(mut m, 80, b.v3, [b.zero, b.zero, b.zero])
     m.op(62, [l.added, nothing])
     m.op(62, [l.mirrored, nothing])
+    if l.material
+        m.op(62, [l.tinted, nothing])
     m.op(62, [l.glow, nothing])
     m.op(62, [l.i, b.c0])
     if (extras & gfx3d.EXTRA_LAMP_SHADOWS) != 0
         lamps_seen(mut m, b, d, l, glsl, world, unit)
+    mut limit := lamps
+    if l.many
+        # Only the lamps of the fragment's cell (std.gfx3d.87,
+        # gfx3d.many_cell). OpLogicalAnd is 167, OpFOrdGreaterThanEqual 190,
+        # OpFOrdLessThan 184.
+        head := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, l.nth[l.many_at], b.c0])])
+        per := emit(mut m, 81, b.float_t, [head, 2])
+        gx := emit(mut m, 133, b.float_t, [
+            emit(mut m, 131, b.float_t, [
+                emit(mut m, 81, b.float_t, [world, 0]),
+                emit(mut m, 81, b.float_t, [head, 0]),
+            ]),
+            per,
+        ])
+        gz := emit(mut m, 133, b.float_t, [
+            emit(mut m, 131, b.float_t, [
+                emit(mut m, 81, b.float_t, [world, 2]),
+                emit(mut m, 81, b.float_t, [head, 1]),
+            ]),
+            per,
+        ])
+        mut inside := emit(mut m, 190, d.bool_t, [gx, b.zero])
+        for test in [
+            emit(mut m, 184, d.bool_t, [gx, l.manyc[3]]),
+            emit(mut m, 190, d.bool_t, [gz, b.zero]),
+            emit(mut m, 184, d.bool_t, [gz, l.manyc[3]]),
+        ]
+            inside = emit(mut m, 167, d.bool_t, [inside, test])
+        # FClamp is 43 and SClamp 45; the float is kept in the cells first,
+        # so that a place far outside does not overflow the conversion.
+        ix := emit(mut m, 12, b.int_t, [
+            glsl,
+            45,
+            emit(mut m, 110, b.int_t, [emit(mut m, 12, b.float_t, [
+                glsl,
+                43,
+                gx,
+                b.zero,
+                l.manyc[3],
+            ])]),
+            b.c0,
+            l.manyc[2],
+        ])
+        iz := emit(mut m, 12, b.int_t, [
+            glsl,
+            45,
+            emit(mut m, 110, b.int_t, [emit(mut m, 12, b.float_t, [
+                glsl,
+                43,
+                gz,
+                b.zero,
+                l.manyc[3],
+            ])]),
+            b.c0,
+            l.manyc[2],
+        ])
+        # The cells start at four 1 (gfx3d.MANY_CELLS_AT), 64 a row.
+        cell := emit(mut m, 128, b.int_t, [
+            emit(mut m, 128, b.int_t, [emit(mut m, 132, b.int_t, [iz, l.manyc[4]]), ix]),
+            b.c1,
+        ])
+        listed := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [
+            l.frame,
+            l.nth[l.many_at],
+            cell,
+        ])])
+        first := emit(mut m, 110, b.int_t, [emit(mut m, 81, b.float_t, [listed, 0])])
+        held := emit(mut m, 169, b.int_t, [
+            inside,
+            emit(mut m, 110, b.int_t, [emit(mut m, 81, b.float_t, [listed, 1])]),
+            b.c0,
+        ])
+        m.op(62, [l.i, first])
+        limit = emit(mut m, 128, b.int_t, [first, held])
     header := m.id()
     check := m.id()
     body := m.id()
@@ -1942,13 +3223,53 @@ fn lamp_light(
     m.op(246, [done, step, 0])
     m.op(249, [check])
     m.op(248, [check])
-    i := emit(mut m, 61, b.int_t, [l.i])
-    more := emit(mut m, 177, d.bool_t, [i, lamps])
+    j := emit(mut m, 61, b.int_t, [l.i])
+    more := emit(mut m, 177, d.bool_t, [j, limit])
     m.op(250, [more, body, done])
     m.op(248, [body])
     # lamps[i].at is member 2, element i, member 0; its color member 1.
-    place := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c2, i, b.c0])])
-    given := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c2, i, b.c1])])
+    mut i := j
+    mut place := 0
+    mut given := 0
+    mut coned := 0
+    if l.many
+        # The list's number `j` is lamp `i`: four numbers a four, from four
+        # 4865. OpShiftRightArithmetic is 195, OpBitwiseAnd 199,
+        # OpVectorExtractDynamic 77. Its three fours start at 4097 + 3 i.
+        four := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, l.nth[l.many_at], emit(
+            mut m,
+            128,
+            b.int_t,
+            [l.manyc[1], emit(mut m, 195, b.int_t, [j, b.c2])],
+        )])])
+        i = emit(mut m, 110, b.int_t, [emit(mut m, 77, b.float_t, [four, emit(
+            mut m,
+            199,
+            b.int_t,
+            [j, l.nth[3]],
+        )])])
+        base := emit(mut m, 128, b.int_t, [l.manyc[0], emit(mut m, 132, b.int_t, [i, l.nth[3]])])
+        place = emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, l.nth[l.many_at], base])])
+        given = emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [
+            l.frame,
+            l.nth[l.many_at],
+            emit(mut m, 128, b.int_t, [base, b.c1]),
+        ])])
+        if l.cones
+            coned = emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [
+                l.frame,
+                l.nth[l.many_at],
+                emit(mut m, 128, b.int_t, [base, b.c2]),
+            ])])
+    else
+        place = emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c2, i, b.c0])])
+        given = emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c2, i, b.c1])])
+        if l.cones
+            coned = emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [
+                l.frame,
+                l.nth[l.cones_at],
+                i,
+            ])])
     spot := emit(mut m, 79, b.v3, [place, place, 0, 1, 2])
     reach := emit(mut m, 12, b.float_t, [glsl, 40, emit(mut m, 81, b.float_t, [place, 3]), l.tiny])
     to := emit(mut m, 131, b.v3, [spot, world])
@@ -1983,7 +3304,23 @@ fn lamp_light(
                 held,
                 seen_by,
             ])
-    fade := emit(mut m, 133, b.float_t, [emit(mut m, 133, b.float_t, [near, near]), seen_by])
+    mut fade := emit(mut m, 133, b.float_t, [emit(mut m, 133, b.float_t, [near, near]), seen_by])
+    if l.cones
+        # A cone of light (std.gfx3d.86, gfx3d.cone_share).
+        cone := coned
+        within := emit(mut m, 12, b.float_t, [
+            glsl,
+            43,
+            emit(mut m, 131, b.float_t, [emit(mut m, 81, b.float_t, [cone, 3]), emit(
+                mut m,
+                148,
+                b.float_t,
+                [toward, emit(mut m, 79, b.v3, [cone, cone, 0, 1, 2])],
+            )]),
+            b.zero,
+            b.one,
+        ])
+        fade = emit(mut m, 133, b.float_t, [fade, emit(mut m, 133, b.float_t, [within, within])])
     color := emit(mut m, 142, b.v3, [emit(mut m, 79, b.v3, [given, given, 0, 1, 2]), fade])
     sum := emit(mut m, 61, b.v3, [l.added])
     m.op(62, [l.added, emit(mut m, 129, b.v3, [sum, emit(mut m, 142, b.v3, [color, lit_side])])])
@@ -1994,9 +3331,25 @@ fn lamp_light(
     k := emit(mut m, 133, b.float_t, [seen, shine])
     was := emit(mut m, 61, b.v3, [l.mirrored])
     m.op(62, [l.mirrored, emit(mut m, 129, b.v3, [was, emit(mut m, 142, b.v3, [color, k])])])
+    if l.material
+        tint_k, plain_k := material_shares(mut m, b, l, glsl, unit, toward, sight)
+        plain_was := emit(mut m, 61, b.v3, [l.mirrored])
+        m.op(62, [l.mirrored, emit(mut m, 129, b.v3, [plain_was, emit(
+            mut m,
+            142,
+            b.v3,
+            [color, plain_k],
+        )])])
+        tint_was := emit(mut m, 61, b.v3, [l.tinted])
+        m.op(62, [l.tinted, emit(mut m, 129, b.v3, [tint_was, emit(
+            mut m,
+            142,
+            b.v3,
+            [color, tint_k],
+        )])])
     m.op(249, [step])
     m.op(248, [step])
-    m.op(62, [l.i, emit(mut m, 128, b.int_t, [i, b.c1])])
+    m.op(62, [l.i, emit(mut m, 128, b.int_t, [j, b.c1])])
     m.op(249, [header])
     m.op(248, [done])
     # The sun's highlight: shine times its strength, shadowed, where it shines.
@@ -2012,7 +3365,30 @@ fn lamp_light(
     k_sun := emit(mut m, 169, b.float_t, [sunny, product, b.zero])
     glint := emit(mut m, 142, b.v3, [sun_color, k_sun])
     extra := emit(mut m, 133, b.v3, [rgb, emit(mut m, 61, b.v3, [l.added])])
-    mirror := emit(mut m, 129, b.v3, [emit(mut m, 61, b.v3, [l.mirrored]), glint])
+    mut mirror := emit(mut m, 129, b.v3, [emit(mut m, 61, b.v3, [l.mirrored]), glint])
+    if l.material
+        # The sun's highlight on a material, as shadowed as its light.
+        tint_k, plain_k := material_shares(
+            mut m,
+            b,
+            l,
+            glsl,
+            unit,
+            emit(mut m, 127, b.v3, [sun]),
+            sight,
+        )
+        lit_by := emit(mut m, 133, b.float_t, [strength, share])
+        tints := emit(mut m, 129, b.v3, [emit(mut m, 61, b.v3, [l.tinted]), emit(mut m, 142, b.v3, [
+            sun_color,
+            emit(mut m, 133, b.float_t, [lit_by, tint_k]),
+        ])])
+        mirror = emit(mut m, 129, b.v3, [mirror, emit(mut m, 142, b.v3, [sun_color, emit(
+            mut m,
+            133,
+            b.float_t,
+            [lit_by, plain_k],
+        )])])
+        mirror = emit(mut m, 129, b.v3, [mirror, emit(mut m, 133, b.v3, [l.mat_head, tints])])
     if (extras & (gfx3d.EXTRA_MIRROR + gfx3d.EXTRA_SKY + gfx3d.EXTRA_BOUNCE)) == 0
         # Nothing is mirrored and nothing bounces: the lamps and the sun's
         # highlight are all there is to add.
@@ -2041,7 +3417,21 @@ fn lamp_light(
         emit(mut m, 81, b.float_t, [unit, 1]),
     ])
     rise := emit(mut m, 131, b.float_t, [both, emit(mut m, 81, b.float_t, [sight, 1])])
-    steep := emit(mut m, 129, b.float_t, [l.half, emit(mut m, 133, b.float_t, [l.sky[4], gloss])])
+    # A material mirrors the sky as the gloss nearest its roughness does
+    # (gfx3d.material_gloss).
+    mut gloss_seen := gloss
+    if l.material
+        gloss_seen = emit(mut m, 169, b.float_t, [
+            l.mat_on,
+            material_gloss(mut m, b, l, glsl),
+            gloss,
+        ])
+    steep := emit(mut m, 129, b.float_t, [l.half, emit(
+        mut m,
+        133,
+        b.float_t,
+        [l.sky[4], gloss_seen],
+    )])
     high_up := emit(mut m, 12, b.float_t, [
         glsl,
         43,
@@ -2066,7 +3456,7 @@ fn lamp_light(
     seen_way := emit(mut m, 12, b.v3, [glsl, 46, back_way, emit(mut m, 127, b.v3, [sight]), behind])
     around := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, l.nth[8]])])
     last := emit(mut m, 81, b.float_t, [around, 0])
-    held := emit(mut m, 12, b.float_t, [glsl, 43, gloss, b.zero, emit(
+    held := emit(mut m, 12, b.float_t, [glsl, 43, gloss_seen, b.zero, emit(
         mut m,
         133,
         b.float_t,
@@ -2102,12 +3492,39 @@ fn lamp_light(
     cube_rgb := decoded(mut m, b, d, l, glsl, emit(mut m, 79, b.v3, [shown, shown, 0, 1, 2]))
     there := emit(mut m, 190, d.bool_t, [last, b.zero])
     pick := emit(mut m, 169, b.float_t, [there, b.one, b.zero])
-    seen_sky := emit(mut m, 12, b.v3, [glsl, 46, two, cube_rgb, thrice(mut m, b, pick)])
+    mut seen_sky := emit(mut m, 12, b.v3, [glsl, 46, two, cube_rgb, thrice(mut m, b, pick)])
+    if l.glassy
+        # What the frame before showed there, where the mirrored line met it
+        # (std.gfx3d.84).
+        seen_sky = emit(mut m, 12, b.v3, [
+            glsl,
+            46,
+            seen_sky,
+            emit(mut m, 61, b.v3, [l.glass_rgb]),
+            thrice(mut m, b, emit(mut m, 61, b.float_t, [l.glass_much])),
+        ])
     amount := emit(mut m, 133, b.float_t, [
         emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [flags, 2]), shine]),
         fresnel,
     ])
-    whole := emit(mut m, 129, b.v3, [mirror, emit(mut m, 142, b.v3, [seen_sky, amount])])
+    mut whole := emit(mut m, 129, b.v3, [mirror, emit(mut m, 142, b.v3, [seen_sky, amount])])
+    if l.material
+        # A material mirrors its surroundings whatever `Light.mirror` is, in
+        # full when that is 0 (gfx3d.material_around, material_share).
+        mirror_k := emit(mut m, 81, b.float_t, [flags, 2])
+        much := emit(mut m, 169, b.float_t, [
+            emit(mut m, 186, d.bool_t, [mirror_k, b.zero]),
+            mirror_k,
+            b.one,
+        ])
+        on_k := emit(mut m, 169, b.float_t, [l.mat_on, much, b.zero])
+        part := material_around(mut m, b, l, glsl, facing_eye)
+        whole = emit(mut m, 129, b.v3, [whole, emit(mut m, 133, b.v3, [seen_sky, emit(
+            mut m,
+            142,
+            b.v3,
+            [part, on_k],
+        )])])
     # The surroundings' light from where the surface faces (std.gfx3d.60):
     # their blurriest copy towards the normal, times the block's ninth
     # vector's w, when that is above 0 and there are surroundings.
@@ -3660,6 +5077,125 @@ pub fn occlusion_blend_half_fragment_words() List[int]
 pub fn shaft_fragment_words() List[int]
     air_fragment_words(false)
 
+## Whether a lamp's light reaches a place (std.gfx3d.88, `gfx3d.lamp_open`),
+## 1 or 0: `v` is the place from the lamp, `slot` the lamp's number as a float,
+## `side` and `across` the side of a lamp's square and how many lie in a row.
+## `k` is 0.5, 2, 3, 4, 5, 6, `gfx3d.LAMP_NEAR`, 0.01 and a tiny number.
+fn halo_open(
+    mut m Module,
+    c Crease,
+    d Depth,
+    v int,
+    reach int,
+    side int,
+    across int,
+    slot int,
+    k List[int],
+) int
+    vx := emit(mut m, 81, c.float_t, [v, 0])
+    vy := emit(mut m, 81, c.float_t, [v, 1])
+    vz := emit(mut m, 81, c.float_t, [v, 2])
+    # GLSL.std.450 FAbs 4, FMax 40, Floor 8, FClamp 43.
+    ax := emit(mut m, 12, c.float_t, [c.glsl, 4, vx])
+    ay := emit(mut m, 12, c.float_t, [c.glsl, 4, vy])
+    az := emit(mut m, 12, c.float_t, [c.glsl, 4, vz])
+    far := emit(mut m, 12, c.float_t, [c.glsl, 40, ax, emit(
+        mut m,
+        12,
+        c.float_t,
+        [c.glsl, 40, ay, az],
+    )])
+    safe := emit(mut m, 12, c.float_t, [c.glsl, 40, far, k[8]])
+    # gfx3d.cube_side: which side, and where on it.
+    is_x := emit(mut m, 167, c.bool_t, [
+        emit(mut m, 190, c.bool_t, [ax, ay]),
+        emit(mut m, 190, c.bool_t, [ax, az]),
+    ])
+    is_y := emit(mut m, 167, c.bool_t, [
+        emit(mut m, 168, c.bool_t, [is_x]),
+        emit(mut m, 190, c.bool_t, [ay, az]),
+    ])
+    px := emit(mut m, 186, c.bool_t, [vx, c.zero])
+    py := emit(mut m, 186, c.bool_t, [vy, c.zero])
+    pz := emit(mut m, 186, c.bool_t, [vz, c.zero])
+    nx := emit(mut m, 127, c.float_t, [vx])
+    ny := emit(mut m, 127, c.float_t, [vy])
+    nz := emit(mut m, 127, c.float_t, [vz])
+    face := emit(mut m, 169, c.float_t, [
+        is_x,
+        emit(mut m, 169, c.float_t, [px, c.zero, c.one]),
+        emit(mut m, 169, c.float_t, [
+            is_y,
+            emit(mut m, 169, c.float_t, [py, k[1], k[2]]),
+            emit(mut m, 169, c.float_t, [pz, k[3], k[4]]),
+        ]),
+    ])
+    su := emit(mut m, 169, c.float_t, [is_x, emit(mut m, 169, c.float_t, [px, nz, vz]), emit(
+        mut m,
+        169,
+        c.float_t,
+        [is_y, vx, emit(mut m, 169, c.float_t, [pz, vx, nx])],
+    )])
+    tu := emit(mut m, 169, c.float_t, [is_y, emit(mut m, 169, c.float_t, [py, vz, nz]), ny])
+    last := emit(mut m, 131, c.float_t, [side, c.one])
+    mut at := List[int]()
+    for part in [su, tu]
+        share := emit(mut m, 129, c.float_t, [k[0], emit(mut m, 133, c.float_t, [k[0], emit(
+            mut m,
+            136,
+            c.float_t,
+            [part, safe],
+        )])])
+        at.push(emit(mut m, 12, c.float_t, [
+            c.glsl,
+            43,
+            emit(mut m, 12, c.float_t, [c.glsl, 8, emit(mut m, 133, c.float_t, [share, side])]),
+            c.zero,
+            last,
+        ]))
+    # The square's first texel: 1024 + (n % across) * side each way.
+    n := emit(mut m, 129, c.float_t, [emit(mut m, 133, c.float_t, [slot, k[5]]), face])
+    row := emit(mut m, 12, c.float_t, [c.glsl, 8, emit(mut m, 136, c.float_t, [
+        emit(mut m, 129, c.float_t, [n, k[0]]),
+        across,
+    ])])
+    col := emit(mut m, 131, c.float_t, [n, emit(mut m, 133, c.float_t, [row, across])])
+    left := emit(mut m, 129, c.float_t, [d.half, emit(mut m, 133, c.float_t, [col, side])])
+    top := emit(mut m, 129, c.float_t, [d.half, emit(mut m, 133, c.float_t, [row, side])])
+    # gfx3d.lamp_bias for a surface that faces the lamp, and lamp_depth.
+    bias := emit(mut m, 129, c.float_t, [
+        emit(mut m, 136, c.float_t, [emit(mut m, 133, c.float_t, [k[1], far]), side]),
+        k[7],
+    ])
+    nearer := emit(mut m, 12, c.float_t, [
+        c.glsl,
+        40,
+        emit(mut m, 131, c.float_t, [far, bias]),
+        k[6],
+    ])
+    span := emit(mut m, 12, c.float_t, [
+        c.glsl,
+        40,
+        emit(mut m, 131, c.float_t, [reach, k[6]]),
+        k[8],
+    ])
+    edge := emit(mut m, 133, c.float_t, [emit(mut m, 136, c.float_t, [reach, span]), emit(
+        mut m,
+        131,
+        c.float_t,
+        [c.one, emit(mut m, 136, c.float_t, [k[6], nearer])],
+    )])
+    y := emit(mut m, 110, c.int_t, [emit(mut m, 129, c.float_t, [top, at[1]])])
+    x := emit(mut m, 110, c.int_t, [emit(mut m, 129, c.float_t, [left, at[0]])])
+    cell := emit(mut m, 65, d.float_ptr, [d.buffer, c.c0, emit(mut m, 128, c.int_t, [
+        emit(mut m, 132, c.int_t, [y, d.side]),
+        x,
+    ])])
+    held := emit(mut m, 61, c.float_t, [cell])
+    open := emit(mut m, 169, c.float_t, [emit(mut m, 188, c.bool_t, [edge, held]), c.one, c.zero])
+    # Nearer the lamp than gfx3d.LAMP_NEAR nothing casts a shadow.
+    emit(mut m, 169, c.float_t, [emit(mut m, 186, c.bool_t, [far, k[6]]), open, c.one])
+
 ## The fragment shader that writes, for each texel of the small picture, what
 ## the air around the lamps gives its sight line and how far the line goes
 ## (std.gfx3d.59), as `std.gfx3d.soft` has it in `glow_air`: the sum of
@@ -3669,7 +5205,15 @@ pub fn shaft_fragment_words() List[int]
 pub fn halo_fragment_words() List[int]
     air_fragment_words(true)
 
-fn air_fragment_words(halos bool) List[int]
+## `halo_fragment_words` for a scene with a lamp whose halo is marched
+## (std.gfx3d.88, `gfx3d.halo_march`): one that casts shadows, which only the
+## first four lamps do, or is a cone. Such a lamp's part of the sight line is
+## cut into `gfx3d.HALO_STEPS` pieces, each times `gfx3d.lamp_open` and the
+## cone's share at a place in it.
+pub fn halo_march_fragment_words() List[int]
+    air_fragment_words(true, marched: true)
+
+fn air_fragment_words(halos bool, marched bool = false) List[int]
     mut m := Module(words: [], next: 1)
     entry := m.id()
     floats_t := m.id()
@@ -3678,7 +5222,11 @@ fn air_fragment_words(halos bool) List[int]
     buffer := m.id()
     float_ptr := m.id()
     l := lamp_ids(mut m)
-    c := crease_start(mut m, entry, false, marks: [
+    mut marks := List[List[int]]()
+    if marched
+        # The lamps' cones (std.gfx3d.86), as the lit shaders have them.
+        marks = [[71, l.cones_t, 6, 16], [72, l.frame_t, 10, 35, 1824]]
+    marks.extend([
         [71, floats_t, 6, 4],
         [71, buffer_t, 3],
         [72, buffer_t, 0, 35, 0],
@@ -3703,6 +5251,7 @@ fn air_fragment_words(halos bool) List[int]
         [71, l.frame, 34, 1],
         [71, l.frame, 33, 3],
     ])
+    c := crease_start(mut m, entry, false, marks: marks)
     c2 := crease_int(mut m, c, 2)
     c3 := crease_int(mut m, c, 3)
     c4 := crease_int(mut m, c, 4)
@@ -3764,7 +5313,7 @@ fn air_fragment_words(halos bool) List[int]
         m.op(43, [c.int_t, id, k])
     m.op(43, [c.float_t, l.eight, 0x41000000])
     m.op(43, [c.float_t, l.seven, 0x40E00000])
-    m.op(30, [
+    mut members := [
         l.frame_t,
         c.v4,
         c.v4,
@@ -3776,7 +5325,11 @@ fn air_fragment_words(halos bool) List[int]
         l.slots_t,
         c.v4,
         l.shafts_t,
-    ])
+    ]
+    if marched
+        m.op(28, [l.cones_t, c.v4, l.count])
+        members.push(l.cones_t)
+    m.op(30, members)
     m.op(32, [l.frame_ptr, 2, l.frame_t])
     m.op(59, [l.frame_ptr, l.frame, 2])
     m.op(32, [l.u_v4, 2, c.v4])
@@ -3792,6 +5345,20 @@ fn air_fragment_words(halos bool) List[int]
     core_share := crease_float(mut m, c, float_bits32(gfx3d.HALO_CORE))
     over_pi := crease_float(mut m, c, 0x3EA2F983)
     nth := [crease_int(mut m, c, k) for k in 0..gfx3d.MAX_POINT_LIGHTS]
+    # For the halos that are marched: 0.0 to 8.0, an eighth, 6.0 squares a
+    # lamp, gfx3d.LAMP_NEAR and the 0.01 of gfx3d.lamp_bias.
+    mut whole := List[int]()
+    mut eighth := 0
+    mut near_k := 0
+    mut bias_k := 0
+    if marched
+        whole = [
+            crease_float(mut m, c, float_bits32(k.to_float()))
+            for k in 0..gfx3d.HALO_STEPS + 1
+        ]
+        eighth = crease_float(mut m, c, float_bits32(1.0 / gfx3d.HALO_STEPS.to_float()))
+        near_k = crease_float(mut m, c, float_bits32(gfx3d.LAMP_NEAR))
+        bias_k = crease_float(mut m, c, float_bits32(0.01))
     m.op(54, [c.void_t, entry, 0, c.fn_t])
     mut block := m.id()
     m.op(248, [block])
@@ -3836,6 +5403,40 @@ fn air_fragment_words(halos bool) List[int]
         mut air := emit(mut m, 80, c.v3, [c.zero, c.zero, c.zero])
         last := emit(mut m, 61, c.v4, [emit(mut m, 65, c.push_v4, [c.push, c.c1, c3])])
         spread := emit(mut m, 81, c.float_t, [last, 1])
+        mut start := 0
+        mut casting := 0
+        mut side := 0
+        mut across := 0
+        if marched
+            # gfx3d.shaft_start of the texel, as the shafts have it below.
+            mixed := emit(mut m, 198, c.int_t, [i, j])
+            turn := emit(mut m, 197, c.int_t, [
+                emit(mut m, 197, c.int_t, [
+                    emit(mut m, 196, c.int_t, [emit(mut m, 199, c.int_t, [mixed, c.c1]), c3]),
+                    emit(mut m, 196, c.int_t, [emit(mut m, 199, c.int_t, [j, c.c1]), c2]),
+                ]),
+                emit(mut m, 197, c.int_t, [emit(mut m, 199, c.int_t, [mixed, c2]), emit(
+                    mut m,
+                    194,
+                    c.int_t,
+                    [emit(mut m, 199, c.int_t, [j, c2]), c.c1],
+                )]),
+            ])
+            start = emit(mut m, 133, c.float_t, [
+                emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [turn]), half]),
+                sixteenth,
+            ])
+            # How many lamps cast, the side of a square of theirs, and how
+            # many squares lie in a row, as `lamps_seen` has them.
+            around := emit(mut m, 61, c.v4, [emit(mut m, 65, l.u_v4, [l.frame, l.nth[8]])])
+            casting = emit(mut m, 81, c.float_t, [around, 1])
+            side = emit(mut m, 81, c.float_t, [around, 2])
+            across = emit(mut m, 12, c.float_t, [c.glsl, 8, emit(
+                mut m,
+                136,
+                c.float_t,
+                [d.half, side],
+            )])
         for n in 0..gfx3d.MAX_POINT_LIGHTS
             place := emit(mut m, 61, c.v4, [emit(mut m, 65, l.u_v4, [l.frame, c2, nth[n], c.c0])])
             given := emit(mut m, 61, c.v4, [emit(mut m, 65, l.u_v4, [l.frame, c2, nth[n], c.c1])])
@@ -3908,9 +5509,150 @@ fn air_fragment_words(halos bool) List[int]
                     emit(mut m, 129, c.float_t, [r2, core2]),
                 ],
             )])
+            mut total := summed
+            mut from_block := inside
+            if marched
+                # gfx3d.halo_march, for a lamp that casts shadows or is a
+                # cone; the others keep `summed`. GLSL.std.450 Tan is 15.
+                spot := emit(mut m, 79, c.v3, [place, place, 0, 1, 2])
+                cone := emit(mut m, 61, c.v4, [emit(mut m, 65, l.u_v4, [
+                    l.frame,
+                    l.nth[10],
+                    nth[n],
+                ])])
+                axis := emit(mut m, 79, c.v3, [cone, cone, 0, 1, 2])
+                mut wanted_march := emit(mut m, 186, c.bool_t, [
+                    emit(mut m, 148, c.float_t, [axis, axis]),
+                    c.zero,
+                ])
+                mut shadowed := 0
+                if n < gfx3d.MAX_LAMP_SHADOWS
+                    shadowed = emit(mut m, 167, c.bool_t, [
+                        emit(mut m, 186, c.bool_t, [casting, whole[n]]),
+                        emit(mut m, 186, c.bool_t, [reach, near_k]),
+                    ])
+                    wanted_march = emit(mut m, 166, c.bool_t, [wanted_march, shadowed])
+                marching := m.id()
+                joined := m.id()
+                m.op(247, [joined, 0])
+                m.op(250, [wanted_march, marching, joined])
+                m.op(248, [marching])
+                first := emit(mut m, 12, c.float_t, [c.glsl, 18, emit(
+                    mut m,
+                    136,
+                    c.float_t,
+                    [from_a, hh],
+                )])
+                turn := emit(mut m, 133, c.float_t, [
+                    emit(mut m, 131, c.float_t, [
+                        emit(mut m, 12, c.float_t, [c.glsl, 18, emit(
+                            mut m,
+                            136,
+                            c.float_t,
+                            [to_b, hh],
+                        )]),
+                        first,
+                    ]),
+                    eighth,
+                ])
+                lit_part := emit(mut m, 136, c.float_t, [turn, hh])
+                under := emit(mut m, 129, c.float_t, [r2, core2])
+                mut t0 := from_a
+                mut sum := c.zero
+                for s in 0..gfx3d.HALO_STEPS
+                    t1 := emit(mut m, 133, c.float_t, [hh, emit(mut m, 12, c.float_t, [
+                        c.glsl,
+                        15,
+                        emit(mut m, 129, c.float_t, [first, emit(
+                            mut m,
+                            133,
+                            c.float_t,
+                            [whole[s + 1], turn],
+                        )]),
+                    ])])
+                    mut piece := emit(mut m, 131, c.float_t, [lit_part, emit(
+                        mut m,
+                        136,
+                        c.float_t,
+                        [emit(mut m, 131, c.float_t, [t1, t0]), under],
+                    )])
+                    ts := emit(mut m, 133, c.float_t, [hh, emit(mut m, 12, c.float_t, [
+                        c.glsl,
+                        15,
+                        emit(mut m, 129, c.float_t, [first, emit(mut m, 133, c.float_t, [
+                            emit(mut m, 129, c.float_t, [whole[s], start]),
+                            turn,
+                        ])]),
+                    ])])
+                    there := emit(mut m, 129, c.v3, [eye3, emit(mut m, 142, c.v3, [towards, emit(
+                        mut m,
+                        129,
+                        c.float_t,
+                        [nearest, ts],
+                    )])])
+                    if n < gfx3d.MAX_LAMP_SHADOWS
+                        open := halo_open(
+                            mut m,
+                            c,
+                            d,
+                            emit(mut m, 131, c.v3, [there, spot]),
+                            reach,
+                            side,
+                            across,
+                            whole[n],
+                            [
+                                half,
+                                two,
+                                whole[3],
+                                whole[4],
+                                whole[5],
+                                whole[6],
+                                near_k,
+                                bias_k,
+                                tiny,
+                            ],
+                        )
+                        piece = emit(mut m, 133, c.float_t, [piece, emit(
+                            mut m,
+                            169,
+                            c.float_t,
+                            [shadowed, open, c.one],
+                        )])
+                    # gfx3d.cone_share; a lamp that is no cone has (0, 0, 0, 1).
+                    back_to := emit(mut m, 131, c.v3, [spot, there])
+                    long := emit(mut m, 12, c.float_t, [
+                        c.glsl,
+                        40,
+                        emit(mut m, 12, c.float_t, [c.glsl, 66, back_to]),
+                        tiny,
+                    ])
+                    share := emit(mut m, 12, c.float_t, [
+                        c.glsl,
+                        43,
+                        emit(mut m, 131, c.float_t, [emit(mut m, 81, c.float_t, [cone, 3]), emit(
+                            mut m,
+                            136,
+                            c.float_t,
+                            [emit(mut m, 148, c.float_t, [back_to, axis]), long],
+                        )]),
+                        c.zero,
+                        c.one,
+                    ])
+                    piece = emit(mut m, 133, c.float_t, [piece, emit(
+                        mut m,
+                        133,
+                        c.float_t,
+                        [share, share],
+                    )])
+                    sum = emit(mut m, 129, c.float_t, [sum, piece])
+                    t0 = t1
+                m.op(249, [joined])
+                m.op(248, [joined])
+                total = emit(mut m, 245, c.float_t, [sum, marching, summed, inside])
+                from_block = joined
             part := emit(mut m, 133, c.float_t, [
                 emit(mut m, 133, c.float_t, [
-                    emit(mut m, 12, c.float_t, [c.glsl, 40, summed, c.zero]),
+                    emit(mut m, 12, c.float_t, [c.glsl, 40, total, c.zero]),
                     core,
                 ]),
                 emit(mut m, 133, c.float_t, [over_pi, strength]),
@@ -3926,7 +5668,7 @@ fn air_fragment_words(halos bool) List[int]
             ])])
             m.op(249, [after])
             m.op(248, [after])
-            air = emit(mut m, 245, c.v3, [more, inside, air, block])
+            air = emit(mut m, 245, c.v3, [more, from_block, air, block])
             block = after
         m.op(62, [c.out_c, emit(mut m, 80, c.v4, [
             emit(mut m, 81, c.float_t, [air, 0]),
