@@ -262,6 +262,15 @@ SHADERS := """
             sampled = float4(mixed, 1.0);
             cut = 0.0;
         }
+        // A cut-out's edge (std.gfx3d.47): how much of the pixel is inside, 0.5
+        // where the alpha crosses the cutoff and all or none a pixel to either
+        // side. A solid item's pipeline turns it into samples; flags.w is 2 there.
+        float inside = saturate((sampled.a - cut) / max(fwidth(sampled.a), 1.0e-6) + 0.5);
+        bool solid = f.flags.w > 1.5;
+        // A hole is thrown away at the end, after every sample that asks its
+        // neighbours. What lights it is not worked out: the lamps, the
+        // shadows and the mirrored sky ask no neighbour.
+        bool hole = solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut);
         // A cut-out seen from behind is lit on that side, and a veil.
         if ((cut > 0.0 || veil > 0) && !front) n = -n;
         float3 bump = bumps.sample(smooth_bumps, in.uv).rgb * 2.0 - 1.0;
@@ -299,6 +308,11 @@ SHADERS := """
             }
             n = normalize(n - float3(slope.x, 0.0, slope.y) * water.y);
         }
+        float3 lit = float3(0.0);
+        float3 added = float3(0.0);
+        float3 mirrored = float3(0.0);
+        float wet = 0.0;
+        if (!hole) \{
         // Light on the far side comes through by the item's `through`
         // (std.gfx3d.55): mat.z from 16 up, in 255ths.
         float through = float((maps >> 4) & 255) / 255.0;
@@ -336,7 +350,7 @@ SHADERS := """
             share = seen * 0.25;
         }
         // A sky's light: less of it from below (std.gfx3d.44).
-        float3 lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share);
+        lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share);
         // The surroundings' light from where the surface faces
         // (std.gfx3d.60): extra.x is how much, sky.z their blurriest copy.
         if (f.extra.x > 0.0 && f.sky.z >= 0.0) \{
@@ -344,8 +358,6 @@ SHADERS := """
             if (f.haze.w > 0.5) soft = pow(soft, float3(2.2));
             lit += soft * f.extra.x;
         }
-        float3 added = float3(0.0);
-        float3 mirrored = float3(0.0);
         float shine = in.mat.x;
         float gloss = in.mat.y;
         if ((maps & 2) != 0) \{
@@ -353,7 +365,7 @@ SHADERS := """
             gloss = 1.0 + (gloss - 1.0) * (1.0 - roughness);
         }
         // Rain (std.gfx3d.49, gfx3d.soaked): sky.y is the wetness.
-        float wet = min(max(f.sky.y, 0.0), 1.0) * min(max(n.y, 0.0), 1.0);
+        wet = min(max(f.sky.y, 0.0), 1.0) * min(max(n.y, 0.0), 1.0);
         shine += max(0.5 - shine, 0.0) * wet;
         gloss += max(48.0 + 464.0 * wet * wet * wet * wet - gloss, 0.0) * wet;
         int count = int(f.flags.z);
@@ -440,18 +452,14 @@ SHADERS := """
             mirrored += seen_sky
                         * (f.sky.x * shine * (0.25 + 0.75 * grazing * grazing * grazing * grazing * grazing));
         }
+        }
         float3 base = in.color.rgb * sampled.rgb * in.tint;
-        /*PAINT*/
+        if (!hole) \{ /*PAINT*/ }
         float left = 1.0 - 0.3 * wet;
         float3 given = glows.sample(smooth_glows, in.uv).rgb;
         if ((maps & 4) == 0) given = float3(0.0);
         // After every sample: a discarded pixel takes no part in derivatives.
-        // A cut-out's edge (std.gfx3d.47): how much of the pixel is inside, 0.5
-        // where the alpha crosses the cutoff and all or none a pixel to either
-        // side. A solid item's pipeline turns it into samples; flags.w is 2 there.
-        float inside = saturate((sampled.a - cut) / max(fwidth(sampled.a), 1.0e-6) + 0.5);
-        bool solid = f.flags.w > 1.5;
-        if (solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut)) discard_fragment();
+        if (hole) discard_fragment();
         float3 done = saturate(base * left * (lit + added) + mirrored + given);
         // Grade (std.gfx3d.39): haze.z is the exposure, haze.w the tone, 0 for
         // none, 1 clamp, 2 Reinhard, 3 filmic.
@@ -1542,9 +1550,10 @@ pub fn library_source() str
     whole := SHADERS
         .slice(from, to)
         .replace("fragment float4 mesh_f(", "fragment float4 mesh_whole_f(")
+        .replace("if (hole) discard_fragment();", "")
         .replace(
-            "if (solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut)) discard_fragment();",
-            "",
+            "bool hole = solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut);",
+            "bool hole = false;",
         )
     "{SHADERS}\n{whole}"
 
