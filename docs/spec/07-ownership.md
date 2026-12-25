@@ -15,6 +15,11 @@ returning each produce a value that is observably independent of its source.
 A mutation through one name MUST NOT be observable through any other name,
 except through a `ref` (`own.ref.1`). *(ADR 0060)*
 
+When an argument changes what a method is called on, a method that only reads its
+receiver sees the value from before the arguments, and one that changes it reaches it
+after them. An index or slice reaches its list after the index or the ends
+(`type.coll.4`). *(ADR 1796)*
+
 **own.val.2** — An implementation MAY share storage between values (e.g.
 copy-on-write), provided `own.val.1` holds. *(ADR 0060)*
 

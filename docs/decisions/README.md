@@ -1533,3 +1533,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1793](1793-lists-taken-out-of-a-struct.md) | A list read out of a struct that a call has just made is taken, not copied, when nothing reads the field afterwards (MIR pass `ownfield`) *(delegated)* | Accepted | 2026-12-25 |
 | [1794](1794-reserve-in-front-of-the-outer-loop.md) | Native: the room for a push loop inside a counted loop is asked for once, in front of the outer loop *(delegated)* | Accepted | 2026-12-25 |
 | [1795](1795-bytes-reads-at-a-fixed-step.md) | Native: the bounds of `bytes` reads at `a + i * s`, with `a` and `s` fixed, are tested once in front of a counted loop (native.bce.21) *(delegated)* | Accepted | 2026-12-25 |
+| [1796](1796-order-of-a-receiver-and-its-arguments.md) | A method that only reads its receiver sees it as it was before the arguments; one that changes it, and an index or slice, reach it after them *(delegated)* | Accepted | 2026-12-25 |
