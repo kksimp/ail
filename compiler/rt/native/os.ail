@@ -1065,32 +1065,34 @@ fn time_sleep_ms(ms int)
     # A task gives its worker back while it sleeps (conc.task.12, park.ail).
     if park_sleep(ms)
         return
-    # Parked for the collector (native-abi.md §10), as in a network wait
-    # (native.task.2): a collection another thread asks for must not wait
-    # for the sleep to end.
     multi := load64(global(MULTI)) != 0
-    # The thread's own timespec, allocated before parking.
-    ts := if target() == 3 then 0 else alloc_raw(16, KIND_BYTES)
     # A pool worker asleep here stops counting as running, as in a network wait (native.task.2,
     # conc.task.2): a task queued meanwhile gets a thread instead of waiting for the sleep to end.
     lend := multi and worker_index() >= 0
     if lend
         wait_enter()
-    mut parked := 0
-    if multi
-        parked = blocked_enter()
-    time_sleep_held(ms, ts)
-    if multi
-        blocked_leave(parked)
+    time_sleep_held(ms)
     if lend
         wait_leave()
 
-## Sleep `ms` milliseconds (positive) holding the thread. In a task the wait is on the
-## task's cancel word, so a cancel ends it (conc.cancel.2). Nothing here allocates.
-fn time_sleep_held(ms int, ts int)
+## Sleep `ms` milliseconds (positive) holding the thread, parked for the collector
+## (native-abi.md §10): a collection another thread asks for must not wait for the
+## sleep to end. In a task the wait is on the task's cancel word, so a cancel ends
+## it (conc.cancel.2); `futex_wait_timed` parks the thread itself, so this parks
+## only around the other sleep. A thread must not park twice: the inner leave
+## would mark it running while the outer one waits for the collection to end.
+fn time_sleep_held(ms int)
     w := cancel_word()
     if w == 0
+        multi := load64(global(MULTI)) != 0
+        # The thread's own timespec, allocated before parking.
+        ts := if target() == 3 then 0 else alloc_raw(16, KIND_BYTES)
+        mut parked := 0
+        if multi
+            parked = blocked_enter()
         time_sleep_raw(ms, ts)
+        if multi
+            blocked_leave(parked)
         return
     due := time_mono_ns() + ms * 1000000
     while atomic_load(w) == 0
