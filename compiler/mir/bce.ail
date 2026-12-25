@@ -424,6 +424,19 @@ fn reserve_lists(f Func) Func
                 mut sized,
             )
                 continue
+            if not in_place[k] and reserve_around(
+                f,
+                defs,
+                dom,
+                loops,
+                lp,
+                c,
+                lists[k],
+                per[k],
+                size[k],
+                mut g,
+            )
+                continue
             n1 := konst_in(mut g, p, per[k])
             n2 := konst_in(mut g, p, size[k])
             g.blocks[p].insts.push(inst(-1, "call", [lists[k], c.lo, c.hi, n1, n2]))
@@ -513,6 +526,67 @@ fn made_for(
         if f.blocks[d.block].insts[k].operands().contains(x)
             return false
     not f.blocks[d.block].term.uses().contains(x)
+
+## A push loop inside a counted loop, on a list made outside both (ADR 1794, after ADR 0578 and ADR 0890): `for i in 0..n`
+## around `for c in 0..chans` with `out.push(x[c][i])`. A reserve in front of the inner loop runs `n` times and
+## finds the room there every time but the first few. When the inner loop runs on every pass of the outer one and
+## its bounds are set outside it, one reserve in front of the outer loop asks for all of it: `rt.list_reserve`
+## with the outer bounds and `per * (hi - lo)` elements a pass (the runtime limits both, so a wrapped product
+## only sizes the room). Returns whether it placed that reserve in `g`. `AIL_OPT_OFF=reservenest` turns it off.
+fn reserve_around(
+    f Func,
+    defs List[Def],
+    dom Doms,
+    loops List[LoopInfo],
+    lp LoopInfo,
+    c Counted,
+    x int,
+    per int,
+    size int,
+    mut g Func,
+) bool
+    if opt_off("reservenest")
+        return false
+    # The nearest loop around `lp`.
+    mut at := -1
+    for k in 0..loops.len()
+        o := loops[k]
+        if o.header == lp.header or not o.member[lp.header]
+            continue
+        if at < 0 or loops[at].member[o.header]
+            at = k
+    if at < 0
+        return false
+    o := loops[at]
+    oc := counted_multi(f, defs, o) else return false
+    if oc.step >= 0 or oc.q >= 0 or (o.exits != 1 and not trap_exits_only(f, o))
+        return false
+    if o.member[defs[x].block] or o.member[defs[c.hi].block]
+        return false
+    for l in o.latches
+        if not dom.has(l, lp.pre)
+            return false
+    p := o.pre
+    mut lo := c.lo
+    if o.member[defs[lo].block]
+        start := inst_of(f, defs, lo) else return false
+        if start.op != "const"
+            return false
+        lo = konst_in(mut g, p, start.imm)
+    g.vals.push(Ty.Int)
+    g.names.push("")
+    span := g.vals.len() - 1
+    g.blocks[p].insts.push(inst(span, "sub", [c.hi, lo]))
+    n1 := konst_in(mut g, p, per)
+    g.vals.push(Ty.Int)
+    g.names.push("")
+    each := g.vals.len() - 1
+    g.blocks[p].insts.push(inst(each, "mul", [span, n1]))
+    n2 := konst_in(mut g, p, size)
+    mut call := inst(-1, "call", [x, oc.lo, oc.hi, each, n2])
+    call.name = "rt.list_reserve"
+    g.blocks[p].insts.push(call)
+    true
 
 fn konst_in(mut g Func, block int, n int) int
     g.vals.push(Ty.Int)
