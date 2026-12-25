@@ -316,6 +316,10 @@ struct Loaded
     starts List[int]
     ## The size of that buffer.
     bytes int
+    ## The triangles last to first, in a buffer of their own, for the colors of
+    ## cut-outs after their depth pass (`Vulkan.cut_ready`); 0 until asked for.
+    back int = 0
+    back_memory int = 0
 
 ## The images of one frame size.
 struct Target
@@ -650,6 +654,13 @@ pub struct Vulkan
     ## 0 and -1 before a frame needed them. `cut_first` is -1 to choose by the
     ## frame, 0 never and 1 always (`AIL_3D_CUT_DEPTH`).
     cut_depth int = 0
+    ## For the frame being drawn, when its cut-outs' depth goes first: the
+    ## runs of `Plan.main` that are such cut-outs, and for each the first of
+    ## its records written last to first (`cut_ready`).
+    cut_runs List[int] = []
+    cut_backs List[int] = []
+    ## What `back_triangles` copied from in the frame before.
+    cut_staged List[Block] = []
     cut_color int = 0
     cut_color_mask int = -1
     cut_first int = -1
@@ -1009,11 +1020,9 @@ fn make_layout(device int, textures int) int ! VulkanError
         check(vkCreatePipelineLayout(device, a, 0, cell), "vkCreatePipelineLayout")?
     take(cell)
 
-## How much farther the cut-outs' depth pass writes, in the smallest steps the
-## depth can hold. With none the color pass would have to test for an equal
-## depth, and then the last drawn of two cut-outs at one depth shows, where a
-## single pass shows the first: a dozen pixels of a frame differed.
-CUT_DEPTH_BIAS := 4.0
+## How much farther the cut-outs' two passes put their depth, in the smallest
+## steps the depth can hold (see `Kind.CutColor`).
+CUT_DEPTH_BIAS := 1.0
 
 ## What a mesh pipeline draws: solid items, see-through ones, or the depth of
 ## the shadow map.
@@ -1024,11 +1033,13 @@ enum Kind
     CutMap
     ## A cut-out's depth in the frame itself, before its color (std.gfx3d.25).
     CutDepth
-    ## The color of a cut-out after the depth pass. It is drawn as without that
-    ## pass, depth test and write included, so the picture is the one a single
-    ## pass gives: of two surfaces at exactly one depth the first drawn shows.
-    ## The depth pass wrote a hair farther (`CUT_DEPTH_BIAS`), so the nearest
-    ## cut-out still passes and the ones it hides do not.
+    ## The color of a cut-out after the depth pass: only where the depth is the
+    ## one that pass wrote, and no depth is written, so a card shades the
+    ## pixels in sight alone. Both passes push the depth a hair farther
+    ## (`CUT_DEPTH_BIAS`): a cut-out in the plane of a solid drawn before it
+    ## then loses to it in both, as in a single pass. Of two cut-outs at one
+    ## depth the last drawn shows here and the first in a single pass, so the
+    ## colors are drawn last to first (`Vulkan.cut_ready`).
     CutColor
     ## A veil (std.gfx3d.68): both sides, blended by the alpha it writes.
     Veil
@@ -1142,7 +1153,7 @@ fn make_pipeline(
     if clear
         # Front faces only: cull back 2; front is counter-clockwise (0).
         u32_at(raster, 32, 2)
-    if kind == Kind.CutDepth
+    if kind == Kind.CutDepth or kind == Kind.CutColor
         # depthBiasEnable and depthBiasConstantFactor: a few of the smallest
         # steps the depth can hold, away from the eye.
         u32_at(raster, 40, 1)
@@ -1154,9 +1165,9 @@ fn make_pipeline(
     u32_at(samples, 40, if covered then 1 else 0)
     depth := info(25, 104)
     u32_at(depth, 20, 1)
-    u32_at(depth, 24, if clear or veil then 0 else 1)
-    # VK_COMPARE_OP_LESS is 1.
-    u32_at(depth, 28, 1)
+    u32_at(depth, 24, if clear or veil or kind == Kind.CutColor then 0 else 1)
+    # VK_COMPARE_OP_LESS is 1, EQUAL 2.
+    u32_at(depth, 28, if kind == Kind.CutColor then 2 else 1)
     blend_attachment := rec(32)
     if clear
         # Color is weighted by the blend constant's alpha (12) and one minus it
@@ -2406,6 +2417,9 @@ pub fn Vulkan.replace(mut self, handle int, mesh gfx3d.Mesh) ! VulkanError
         vkDestroyBuffer(self.device, old.positions, 0)
         for memory in old.memories
             vkFreeMemory(self.device, memory, 0)
+        if old.back != 0
+            vkDestroyBuffer(self.device, old.back, 0)
+            vkFreeMemory(self.device, old.back_memory, 0)
     form := gfx3d.mesh_shape(mesh)
     staging := self.staged(form.bytes)?
     mut made := [write_mesh(mesh, form, staging.map)]
@@ -2945,6 +2959,90 @@ fn Vulkan.cut_ahead(self, scene gfx3d.Scene, plan gfx3d.Plan, lamps bool) bool
                 return true
     self.cut_first == 1 and count > 0
 
+## Makes ready what the colors of this frame's cut-outs need when their depth
+## goes first (`cut_ahead`): they are drawn last to first, runs, items and
+## triangles, so that of two at exactly one depth the one a single pass shows
+## is drawn last. The runs are listed in `cut_runs`; a run of several items
+## gets its records once more behind the frame's, last to first; a mesh gets
+## its triangles last to first in a buffer of its own, once.
+fn Vulkan.cut_ready(
+    mut self,
+    meshes List[gfx3d.Mesh],
+    scene gfx3d.Scene,
+    plan gfx3d.Plan,
+) ! VulkanError
+    self.cut_runs.clear()
+    self.cut_backs.clear()
+    # The frame that read them is over (`finish`, as a frame starts).
+    for old in self.cut_staged
+        unsafe
+            vkDestroyBuffer(self.device, old.buffer, 0)
+            vkFreeMemory(self.device, old.memory, 0)
+    self.cut_staged.clear()
+    if not self.cut_ahead(scene, plan, true)
+        return
+    mut again := List[u8]()
+    mut next := plan.records.len() / gfx3d.INSTANCE_BYTES
+    for k, run in plan.main.enumerate()
+        if run.item < 0 or not cut_plain(scene.items[run.item], run)
+            continue
+        mesh := scene.items[run.item].mesh
+        if self.loaded[mesh].back == 0 and mesh < meshes.len()
+            self.back_triangles(mesh, meshes[mesh])?
+        self.cut_runs.push(k)
+        if run.count == 1
+            self.cut_backs.push(run.first)
+            continue
+        self.cut_backs.push(next)
+        next += run.count
+        for behind in 0..run.count
+            at := (run.first + run.count - 1 - behind) * gfx3d.INSTANCE_BYTES
+            again.extend(plan.records.slice(at, at + gfx3d.INSTANCE_BYTES))
+    if again.len() == 0
+        return
+    if plan.records.len() + again.len() > self.instance_bytes
+        if old := self.instances
+            unsafe
+                vkDestroyBuffer(self.device, old.buffer, 0)
+                vkFreeMemory(self.device, old.memory, 0)
+        self.instance_bytes = (plan.records.len() + again.len()) * 2
+        # VERTEX_BUFFER is 0x80.
+        self.instances = block(self.device, self.physical, self.instance_bytes, 0x80)?
+        if held := self.instances
+            copy_bytes(held.map, plan.records)
+    if held := self.instances
+        copy_bytes(held.map + plan.records.len(), again)
+
+## Puts the triangles of mesh `handle` last to first in a buffer of its own, in
+## the GPU's memory. Called while the frame's commands are recorded.
+fn Vulkan.back_triangles(mut self, handle int, mesh gfx3d.Mesh) ! VulkanError
+    count := self.loaded[handle].count
+    if count == 0
+        return
+    mut data := List[u8]()
+    data.reserve(count * 4)
+    for t in 0..count / 3
+        for corner in 0..3
+            v := mesh.indices[count - 3 - 3 * t + corner]
+            data.push((v & 255).to_u8())
+            data.push(((v >> 8) & 255).to_u8())
+            data.push(((v >> 16) & 255).to_u8())
+            data.push(((v >> 24) & 255).to_u8())
+    # TRANSFER_SRC is 1; TRANSFER_DST 2 with INDEX_BUFFER 0x40.
+    staging := block(self.device, self.physical, data.len(), 1)?
+    copy_bytes(staging.map, data)
+    buffer, memory := own_block(self.device, self.physical, data.len(), 0x42)?
+    region := rec(24)
+    i64_at(region, 16, data.len())
+    # The frame's commands are being recorded, before any pass of it: the copy
+    # is one of them, and its source is let go when the next frame starts.
+    unsafe
+        vkCmdCopyBuffer(self.command, staging.buffer, buffer, 1, region)
+    release(region)
+    self.cut_staged.push(staging)
+    self.loaded[handle].back = buffer
+    self.loaded[handle].back_memory = memory
+
 ## Chooses the lamps' pipelines for `scene`: those with the code of just the
 ## effects it uses once they are all made, one a frame; until then those of
 ## the full set, which draw the same picture.
@@ -3378,24 +3476,41 @@ fn Vulkan.record(
         vkCmdSetScissor(cb, 0, 1, scissor)
         vkCmdPushConstants(cb, layout, 0x11, 0, 128, push)
         # Whether the cut-outs' depth goes first, and whether it has.
-        deep := self.cut_ahead(scene, plan, lamps)
+        deep := self.cut_runs.len() > 0 and self.cut_ahead(scene, plan, lamps)
+        # The order of the runs: as planned, but with those cut-outs' colors
+        # together where the first of them stood, last to first.
+        mut turn := List[int]()
+        mut backs := List[int]()
+        if deep
+            mut cut := 0
+            for k in 0..plan.main.len()
+                if cut < self.cut_runs.len() and self.cut_runs[cut] == k
+                    if cut == 0
+                        for j in 0..self.cut_runs.len()
+                            turn.push(self.cut_runs[self.cut_runs.len() - 1 - j])
+                            backs.push(self.cut_backs[self.cut_runs.len() - 1 - j])
+                    cut += 1
+                else
+                    turn.push(k)
+                    backs.push(-1)
         mut deepened := false
         # The sky's item is not in the scene: made once, not for every run.
         sky_item := self.sky else gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0)
-        for k, run in plan.main.enumerate()
+        for step in 0..plan.main.len()
+            k := if deep then turn[step] else step
+            # Where the run's records start when it is such a cut-out.
+            rear := if deep then backs[step] else -1
+            run := plan.main[k]
             item := if run.item < 0 then sky_item else scene.items[run.item]
-            if deep and not deepened and cut_plain(item, run)
+            if rear >= 0 and not deepened
                 # The depth of every cut-out from here on, with a shader that
                 # only reads the picture's alpha: their colors are then worked
                 # out for the pixels in sight alone.
                 deepened = true
                 vkCmdBindPipeline(cb, 0, self.cut_depth)
-                for ahead in plan.main.slice(k, plan.main.len())
-                    if ahead.item < 0
-                        continue
+                for at in self.cut_runs
+                    ahead := plan.main[at]
                     other := scene.items[ahead.item]
-                    if not cut_plain(other, ahead)
-                        continue
                     i64_at(buffers, 0, self.loaded[other.mesh].positions)
                     i64_at(buffers, 8, self.loaded[other.mesh].normals)
                     i64_at(buffers, 16, self.loaded[other.mesh].uvs)
@@ -3458,6 +3573,9 @@ fn Vulkan.record(
                 f32_at(constants, 12, item.alpha)
                 vkCmdSetBlendConstants(cb, constants)
             wanted_streams := if run.bends then 6 else 5
+            if rear >= 0
+                # Its triangles last to first: bound anew for each such run.
+                on_mesh = -1
             if item.mesh != on_mesh or wanted_streams != streams
                 on_mesh = item.mesh
                 streams = wanted_streams
@@ -3523,7 +3641,7 @@ fn Vulkan.record(
                     chosen = self.painted[at][which]
                     if now >= 0
                         chosen = self.lit_sets[now].pipes[5 + 4 * at + which]
-            if deepened and cut_plain(item, run)
+            if rear >= 0
                 chosen = self.cut_color
             if item.veil != none and self.veil_pipes.len() == 2
                 chosen = self.veil_pipes[(if run.bends then 1 else 0)]
@@ -3551,7 +3669,12 @@ fn Vulkan.record(
                     bound[slot] = wanted
                     i64_at(picture, 0, self.textures[wanted])
                     vkCmdBindDescriptorSets(cb, 0, layout, at, 1, picture, 0, 0)
-            vkCmdDrawIndexed(cb, self.loaded[item.mesh].count, run.count, 0, 0, run.first)
+            if rear >= 0
+                vkCmdBindIndexBuffer(cb, self.loaded[item.mesh].back, 0, 1)
+                on_mesh = -1
+                vkCmdDrawIndexed(cb, self.loaded[item.mesh].count, run.count, 0, 0, rear)
+            else
+                vkCmdDrawIndexed(cb, self.loaded[item.mesh].count, run.count, 0, 0, run.first)
             draws += 1
             indices += self.loaded[item.mesh].count * run.count
         if made := creases
@@ -3721,6 +3844,7 @@ pub fn Vulkan.draw(
     plan := self.plan(scene)?
     c3 := time.mono_ns()
     self.choose_lit(scene)?
+    self.cut_ready(meshes, scene, plan)?
     if needs_frame(scene, plan, self.uses_now) or scene.shafts()
         self.set_lamps(scene, squares, lm)?
     if scene.light.shadows
@@ -5939,6 +6063,7 @@ pub fn Vulkan.present(
     self.uses_now = scene.item_uses()
     plan := self.plan(scene)?
     self.choose_lit(scene)?
+    self.cut_ready(meshes, scene, plan)?
     if needs_frame(scene, plan, self.uses_now) or scene.shafts()
         self.set_lamps(scene, squares, lm)?
     if scene.light.shadows

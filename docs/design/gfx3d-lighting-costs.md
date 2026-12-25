@@ -40,6 +40,20 @@ shader skips each effect behind a branch.
 
 Not measured here: Metal, integrated GPUs, and a large scene (see `tools/job3d/world.ail`).
 
+## Many cut-outs
+
+A cut-out's shader may throw a pixel away, so a card runs it for every pixel of every cut-out, hidden or not. From 16
+plain cut-outs in a frame with lamps, Vulkan draws their depth first with a shader that only reads the picture's alpha,
+then their colors only where that depth is, without writing depth. On an RTX 3070 at 1920x1080 a village of leaves and
+grass went from 4.5 ms of card time to 2.8 ms; a small scene (0.6 ms of card time) gains nothing and pays up to
+0.03 ms. `AIL_3D_CUT_DEPTH=0` turns it off, `1` on for any count.
+
+The picture is the single pass's, pixel for pixel: the colors are drawn last to first (runs, items, triangles), because
+of two cut-outs at exactly one depth the equal test shows the last drawn and a single pass the first. One case is left
+open (std.gfx3d.25): a see-through item, or a bent or custom-shaded cut-out, at exactly a plain cut-out's depth may
+show over it. Glass 5 mm behind a cut-out's front, 16 m to 50 m away, shows no difference (`tools/job3d/mix.ail
+1920 1080 ties`, with `save` and `compare`). Metal has no such pass yet.
+
 ## A GPU's idle clock
 
 A desktop graphics card with little to do drops to an idle clock. In the first run of this tool the RTX 3070 went
