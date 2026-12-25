@@ -344,29 +344,11 @@ fn Lower.lower_print(mut self, args List[ast.Arg], pos ast.Pos) Val?
         return lower_print_body(args, pos)
     if args.len() != 1
         return unsupported(pos, "this `print`")
-    mut shown := List[Val]()
-    mut ipos := pos
-    match args[0].value
-        Interp(parts, at) =>
-            ipos = at
-            for p in parts
-                match p
-                    Lit(_) => shown.push(Val(id: -1, ty: Ty.Unit))
-                    Hole(x) => shown.push(lower_value(x, none)?)
-                    Fmt(x, _) => shown.push(lower_value(x, none)?)
-        _ => shown.push(lower_value(args[0].value, none)?)
+    shown := read_shown(args[0].value)?
     call("rt.out_lock", [], Ty.Unit)
-    match args[0].value
-        Interp(parts, _) =>
-            for k in 0..parts.len()
-                match parts[k]
-                    Lit(text) => call("rt.out_str", [str_value(text)], Ty.Unit)
-                    Hole(_) => out(shown[k], ipos)?
-                    Fmt(_, spec) => lower_fmt_print(shown[k], spec, ipos)?
-        _ => out(shown[0], pos)?
-    call("rt.out_nl", [], Ty.Unit)
+    v := write_shown(args[0].value, shown, pos)?
     call("rt.out_unlock", [], Ty.Unit)
-    Val(id: -1, ty: Ty.Unit)
+    v
 
 # ---- the functions that run tasks ----
 
@@ -680,6 +662,7 @@ fn Lower.lower_par_for(
         l := lower_value(iter, none) else
             scopes.pop()
             return
+        self.lend_name("__plist", l.ty)
         declare("__plist", l.ty, l.id)
         lo = konst(0, Ty.Int)
         hi = op("len", [l.id], Ty.Int)
@@ -997,6 +980,8 @@ fn Lower.build_par_fn(mut self, k int, p ParSite)
             ),
             otherwise: none,
         )
+        # The list keeps the element (own.uniq.9).
+        self.lend_name(p.var, var_ty.get(lookup("__plist") else "") else Ty.Unknown)
         mut body := [take]
         body.extend(p.body)
         lower_for("__k", range, body, false, pos)
@@ -1051,6 +1036,7 @@ fn Lower.track_sum(mut self, target ast.Expr)
 
 ## `lower_assign`, then the sum tracking of a chunk.
 fn Lower.lower_assign(mut self, target ast.Expr, op ast.BinOp?, value ast.Expr, pos ast.Pos)
+    self.note_ref_assign(target)
     lower_assign_body(target, op, value, pos)
     if tk.in_chunk
         self.track_sum(target)

@@ -450,17 +450,41 @@ static class Fonts
         try
         {
             byte[] bytes = Convert.FromBase64String(b64);
+            // The family's name is read from a collection that holds this file alone. `web.Families` is in
+            // order of name, so its last entry is not the newest, and a second face of a family already
+            // there adds no entry at all.
+            string name = "";
+            IntPtr alone = Marshal.AllocCoTaskMem(bytes.Length);
+            try
+            {
+                Marshal.Copy(bytes, 0, alone, bytes.Length);
+                using (PrivateFontCollection one = new PrivateFontCollection())
+                {
+                    one.AddMemoryFont(alone, bytes.Length);
+                    FontFamily[] its = one.Families;
+                    if (its.Length > 0) name = its[0].Name;
+                    foreach (FontFamily f in its) f.Dispose();
+                }
+            }
+            finally { Marshal.FreeCoTaskMem(alone); }
+            if (name.Length == 0) return;
             lock (web)
             {
-                int before = web.Families.Length;
                 IntPtr mem = Marshal.AllocCoTaskMem(bytes.Length);
                 Marshal.Copy(bytes, 0, mem, bytes.Length);
                 web.AddMemoryFont(mem, bytes.Length);
-                FontFamily[] all = web.Families;
-                if (all.Length > before) webFamilies[id] = all[all.Length - 1];
+                foreach (FontFamily f in web.Families)
+                    if (f.Name == name) { webFamilies[id] = f; break; }
             }
         }
         catch (Exception) { }
+    }
+
+    /// The family `web:<id>` draws in, "" when no font was stored under `id`. For WindowTest.cs.
+    public static string WebFamily(string id)
+    {
+        FontFamily f;
+        lock (web) { return webFamilies.TryGetValue(id, out f) ? f.Name : ""; }
     }
 
     static Dictionary<string, string> installed;
@@ -2018,6 +2042,134 @@ class BarEntry
 
 // ---- Window --------------------------------------------------------------
 
+/// The `view` lines waiting to be drawn (std.app.40). The reader's thread offers each one; the window's thread
+/// draws the newest and skips the others, which share its `presented` event. Every line used to be queued and
+/// drawn in full, so an app that sent views faster than the machine drew them built a queue without end, and
+/// key presses and closing the window waited behind it.
+///
+/// A waiting view is drawn from a message of its own, one view a message, so the window's other messages
+/// take their turn between two views. Windows hands out posted messages before the keyboard's and the
+/// mouse's, so when input has waited `Patience` milliseconds behind views the next view waits for a timer,
+/// which Windows hands out after input.
+static class Views
+{
+    public sealed class Job
+    {
+        public string Title, Focus;
+        public bool Hover, Edge, Drops;
+        public List<object> Menus; // a `menus` line from before the first view
+        public int W, H, LeastW, LeastH;
+        public bool Full;
+        public Node Tree;
+        public long Seq;
+    }
+
+    public const int Turn = 0x8000 + 0x0A11;    // WM_APP + a number of the host's own
+    const double Patience = 20;
+    const uint QS_INPUT = 0x0407; // keys, mouse moves and buttons, raw input
+
+    static readonly object gate = new object();
+    static Job waiting;     // the newest view not yet drawn
+    static bool queued;     // a message that draws `waiting` is on its way
+    static long inputSince; // when input was first seen waiting behind a view, 0 for not
+    static System.Windows.Forms.Timer later;
+    /// How many views were not drawn because a newer one was waiting.
+    public static long Skipped;
+
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, int msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern uint GetQueueStatus(uint flags);
+
+    static double Ms(long from)
+    {
+        return (System.Diagnostics.Stopwatch.GetTimestamp() - from) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+    }
+
+    /// From the reader's thread: `job` is the newest view. One that was still waiting is skipped; a menu bar
+    /// that came with it is kept for this one.
+    public static void Offer(HostForm form, Job job)
+    {
+        bool post;
+        lock (gate)
+        {
+            if (waiting != null)
+            {
+                Skipped++;
+                if (job.Menus == null) job.Menus = waiting.Menus;
+            }
+            waiting = job;
+            post = !queued;
+            queued = true;
+        }
+        if (post) form.BeginInvoke((Action)delegate { PostMessage(form.Handle, Turn, IntPtr.Zero, IntPtr.Zero); });
+    }
+
+    /// The pump took a key or mouse message: input is not waiting behind views.
+    public static void InputTaken() { inputSince = 0; }
+
+    /// On the window's thread, for `Turn`: draws the newest waiting view, then asks for another turn if
+    /// one has come in the meantime.
+    public static void Drain(HostForm form)
+    {
+        if ((GetQueueStatus(QS_INPUT) >> 16) != 0)
+        {
+            if (inputSince == 0) inputSince = System.Diagnostics.Stopwatch.GetTimestamp();
+            else if (Ms(inputSince) >= Patience)
+            {
+                inputSince = 0;
+                if (later == null)
+                {
+                    later = new System.Windows.Forms.Timer();
+                    later.Interval = 1;
+                    later.Tick += delegate { later.Stop(); Drain(form); };
+                }
+                later.Start();
+                return;
+            }
+        }
+        else inputSince = 0;
+        Now(form);
+        bool more;
+        lock (gate)
+        {
+            more = waiting != null;
+            if (!more) queued = false;
+        }
+        if (more) PostMessage(form.Handle, Turn, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    /// On the window's thread: draws the waiting view, if there is one, at once. A line that needs the view
+    /// before it to be shown (a surface for one of its canvases, a popup) calls this first.
+    public static void Now(HostForm form)
+    {
+        Job job;
+        lock (gate) { job = waiting; waiting = null; }
+        if (job == null) return;
+        if (job.Menus != null) form.ShowMenus(job.Menus);
+        form.ApplySize(job.W, job.H);
+        form.ShowView(job.Title.Length > 0 ? job.Title : HostForm.AppName.Length > 0 ? HostForm.AppName : "AIL", job.Focus, job.Tree, job.Hover, job.Edge, job.Drops);
+        form.SetLeast(job.LeastW, job.LeastH); form.SetFullScreen(job.Full);
+        // std.app.40: paint what changed now, then tell the app which view line is on screen.
+        form.Update();
+        Outbox.Send("presented", "frame", job.Seq, "at", System.Diagnostics.Stopwatch.GetTimestamp() * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+    }
+
+    /// `Now`, when the window has no canvas `id` yet: the view that makes it may still be waiting.
+    public static void For(HostForm form, string id)
+    {
+        if (form.CanvasFor(id) == null) Now(form);
+    }
+
+    /// Tells `Views` when the pump takes keyboard or mouse input.
+    public sealed class Watch : IMessageFilter
+    {
+        public bool PreFilterMessage(ref Message m)
+        {
+            if ((m.Msg >= 0x0100 && m.Msg <= 0x0109) || (m.Msg >= 0x0200 && m.Msg <= 0x020E) || (m.Msg >= 0x00A0 && m.Msg <= 0x00AD)) InputTaken();
+            return false;
+        }
+    }
+}
+
 class HostForm : Form
 {
     string shape = "";
@@ -2332,6 +2484,7 @@ class HostForm : Form
     // WM_DPICHANGED: take the suggested rectangle, rebuild at the new scale, report the new sizes.
     protected override void WndProc(ref Message m)
     {
+        if (m.Msg == Views.Turn) { Views.Drain(this); return; }
         if (m.Msg == 0x02E0)
         {
             Dpi.Refresh(Handle);
@@ -2908,6 +3061,7 @@ static class Program
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         var form = new HostForm();
+        Application.AddMessageFilter(new Views.Watch());
         var reader = new Thread(delegate ()
         {
             var input = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
@@ -2927,14 +3081,14 @@ static class Program
                     var tarr = Json.Get(obj, "types") as List<object>;
                     if (tarr != null) foreach (object t in tarr) { string s = Json.Text(t); if (s.Length > 0) ptypes.Add(s); }
                     string[] pt = ptypes.ToArray();
-                    form.BeginInvoke((Action)delegate { form.ShowPick(pid, prompt, folders, pstart, pt); });
+                    form.BeginInvoke((Action)delegate { Views.Now(form); form.ShowPick(pid, prompt, folders, pstart, pt); });
                     continue;
                 }
                 if (kind == "menus")
                 {
                     List<object> menus = Json.Get(obj, "menus") as List<object> ?? new List<object>();
                     if (first) firstMenus = menus;
-                    else form.BeginInvoke((Action)delegate { form.ShowMenus(menus); });
+                    else form.BeginInvoke((Action)delegate { Views.Now(form); form.ShowMenus(menus); });
                     continue;
                 }
                 if (kind == "popup")
@@ -2943,7 +3097,7 @@ static class Program
                     double ux = Json.Num(Json.Get(obj, "x")), uy = Json.Num(Json.Get(obj, "y"));
                     List<object> items = Json.Get(obj, "items") as List<object> ?? new List<object>();
                     List<object> entries = Json.Get(obj, "entries") as List<object> ?? new List<object>();
-                    form.BeginInvoke((Action)delegate { form.ShowPopup(uid, ux, uy, items, entries); });
+                    form.BeginInvoke((Action)delegate { Views.Now(form); form.ShowPopup(uid, ux, uy, items, entries); });
                     continue;
                 }
                 if (kind == "surface")
@@ -2951,7 +3105,7 @@ static class Program
                     string sid = Json.Text(Json.Get(obj, "id"));
                     int sw = (int)Json.Num(Json.Get(obj, "w")), sh = (int)Json.Num(Json.Get(obj, "h"));
                     bool sfit = !false.Equals(Json.Get(obj, "fit")), sfocus = !false.Equals(Json.Get(obj, "focus"));
-                    if (Surfaces.Attach(obj)) form.BeginInvoke((Action)delegate { form.DropGpu(sid); form.FitSurface(sid, sw, sh, sfit, sfocus); });
+                    if (Surfaces.Attach(obj)) form.BeginInvoke((Action)delegate { Views.Now(form); form.DropGpu(sid); form.FitSurface(sid, sw, sh, sfit, sfocus); });
                     else Console.Error.WriteLine("AIL App Host: cannot map the surface");
                     continue;
                 }
@@ -2961,7 +3115,7 @@ static class Program
                     string gid = Json.Text(Json.Get(obj, "id"));
                     int gw = (int)Json.Num(Json.Get(obj, "w")), gh = (int)Json.Num(Json.Get(obj, "h"));
                     bool gfit = !false.Equals(Json.Get(obj, "fit")), gfocus = !false.Equals(Json.Get(obj, "focus"));
-                    form.BeginInvoke((Action)delegate { form.FitSurface(gid, gw, gh, gfit, gfocus); form.DropGpu(gid); GpuWindow.Attach(form.CanvasFor(gid), win); });
+                    form.BeginInvoke((Action)delegate { Views.Now(form); form.FitSurface(gid, gw, gh, gfit, gfocus); form.DropGpu(gid); GpuWindow.Attach(form.CanvasFor(gid), win); });
                     continue;
                 }
                 if (kind == "viewoff")
@@ -2970,6 +3124,7 @@ static class Program
                     string oid = Json.Text(Json.Get(obj, "id"));
                     form.BeginInvoke((Action)delegate
                     {
+                        Views.Now(form);
                         CanvasView c = form.CanvasFor(oid);
                         form.DropGpu(oid);
                         Surfaces.Remove(oid);
@@ -2981,13 +3136,13 @@ static class Program
                 {
                     string aid = Json.Text(Json.Get(obj, "id"));
                     int stamp = (int)Json.Num(Json.Get(obj, "stamp"));
-                    form.BeginInvoke((Action)delegate { GpuWindow.Asked(form.CanvasFor(aid), aid, stamp); });
+                    form.BeginInvoke((Action)delegate { Views.For(form, aid); GpuWindow.Asked(form.CanvasFor(aid), aid, stamp); });
                     continue;
                 }
                 if (kind == "gpupresented")
                 {
                     string pid = Json.Text(Json.Get(obj, "id"));
-                    form.BeginInvoke((Action)delegate { form.PresentedGpu(pid); });
+                    form.BeginInvoke((Action)delegate { Views.For(form, pid); form.PresentedGpu(pid); });
                     continue;
                 }
                 if (kind == "text")
@@ -3000,7 +3155,7 @@ static class Program
                 {
                     string qid = Json.Text(Json.Get(obj, "id"));
                     Surfaces.Present(qid, (int)Json.Num(Json.Get(obj, "buf")));
-                    form.BeginInvoke((Action)delegate { CanvasView c = form.CanvasFor(qid); if (c != null) c.Invalidate(); });
+                    form.BeginInvoke((Action)delegate { Views.For(form, qid); CanvasView c = form.CanvasFor(qid); if (c != null) c.Invalidate(); });
                     continue;
                 }
                 if (kind == "clipboard")
@@ -3038,8 +3193,8 @@ static class Program
                     form.BeginInvoke((Action)delegate { try { Notify.Post(form, nt, nb); } catch (Exception) { } });
                     continue;
                 }
-                if (kind == "drag") { form.BeginInvoke((Action)form.BeginDrag); continue; }
-                if (kind == "zoom") { form.BeginInvoke((Action)form.Zoom); continue; }
+                if (kind == "drag") { form.BeginInvoke((Action)delegate { Views.Now(form); form.BeginDrag(); }); continue; }
+                if (kind == "zoom") { form.BeginInvoke((Action)delegate { Views.Now(form); form.Zoom(); }); continue; }
                 if (kind == "measure") { AnswerMeasure(Json.Get(obj, "runs") as List<object> ?? new List<object>()); continue; }
                 if (kind != "view") continue;
                 if (first)
@@ -3065,16 +3220,12 @@ static class Program
                 bool full = Json.Flag(Json.Get(obj, "fullscreen"));
                 Node tree = Node.Decode(Json.Get(obj, "tree"));
                 viewSeq++;
-                long seq = viewSeq;
-                form.BeginInvoke((Action)delegate
-                {
-                    if (early != null) form.ShowMenus(early);
-                    form.ApplySize(zw, zh); form.ShowView(title.Length > 0 ? title : HostForm.AppName.Length > 0 ? HostForm.AppName : "AIL", focus, tree, hover, edge, drops);
-                    form.SetLeast(lw, lh); form.SetFullScreen(full);
-                    // std.app.40: paint what changed now, then tell the app which view line is on screen.
-                    form.Update();
-                    Outbox.Send("presented", "frame", seq, "at", System.Diagnostics.Stopwatch.GetTimestamp() * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
-                });
+                var job = new Views.Job();
+                job.Title = title; job.Focus = focus; job.Hover = hover; job.Edge = edge; job.Drops = drops;
+                job.Menus = early; job.W = zw; job.H = zh; job.Tree = tree; job.Seq = viewSeq;
+                job.LeastW = lw; job.LeastH = lh; job.Full = full;
+                // Only the newest waiting view is drawn (std.app.40).
+                Views.Offer(form, job);
             }
             form.BeginInvoke((Action)delegate { Application.Exit(); });
         });

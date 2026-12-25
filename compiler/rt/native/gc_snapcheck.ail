@@ -26,7 +26,7 @@
 ## first, so a run must fail: the check's own test.
 
 # Words of the heap state block (ADR 1541; heap.ail lists 281-296).
-## 1 with `AIL_GC_VERIFY=snapshot`, 2 with `snapshot-drop`.
+## 1 with `AIL_GC_VERIFY=snapshot`, 2 with `snapshot-drop`, 3 with `snapshot-poison`.
 H_SNAPCHECK := 294
 ## The saved marks: one bit per 16 bytes of the heap, mapped at the first check
 ## and mapped again larger when the heap has grown past it.
@@ -37,9 +37,14 @@ H_SNAPLEN := 296
 fn gsc_setup(v str) bool
     if v == "snapshot"
         hset(H_SNAPCHECK, 1)
+        gc_hdr_flag()
         return true
     if v == "snapshot-drop"
         hset(H_SNAPCHECK, 2)
+        return true
+    if v == "snapshot-poison"
+        hset(H_SNAPCHECK, 3)
+        gc_hdr_flag()
         return true
     false
 
@@ -273,6 +278,7 @@ fn gsc_object(bs int)
         if hs(H_SNAPCHECK) == 2 and len > 0 and r.bit_and(3) == 2
             # `snapshot-drop`: unmark this element block, so the check must fail.
             hset(H_SNAPCHECK, 1)
+            gc_hdr_flag()
             store64(db, load64(db).bit_and(-257))
             r = db + 1
         if r.bit_and(3) == 1
@@ -311,5 +317,135 @@ fn gsc_edges()
             if load64(pb).bit_and(256) != 0
                 gsc_object(pb)
             pi += t.shr(8)
+        else
+            pi += 1
+
+## The word `AIL_GC_VERIFY=snapshot-poison` writes over what a sweep frees: odd and no address, so a
+## program that still reads a freed block computes nonsense or faults at once instead of seeing the old
+## value until the block is reused.
+GSC_POISON := 7740398493674204011
+
+## `snapshot-poison` also holds a thread for `n` spin-wait hints (some tens of nanoseconds each) between a read and the write that
+## depends on it: when a worker has just taken a range to sweep, and before it says the range is swept
+## (gc_bg.ail). A missing check or wait there loses its race within a few runs of tests/stress/gc_lowpause_sweep.ail instead of once in millions.
+fn gsc_widen(n int)
+    if hs(H_SNAPCHECK) == 3
+        for _ in 0..n
+            cpu_pause()
+
+## `snapshot-poison` holds a sweep between reading the header `h` of a `ref` cell in use (bit 9) and writing
+## it, until the program lets the cell go: a sweep that writes back what it read then leaves the cell in use for
+## good, and the next use of it traps (tests/stress/gc_lowpause_refcell_sweep.ail).
+fn gsc_hold_sweeper(at int, h int)
+    if hs(H_SNAPCHECK) == 3 and h.bit_and(512) != 0 and load64(global(MULTI)) != 0
+        gsc_until_changed(at, h, GSC_HOLD)
+
+## The other order: a plain write of a header `h` read while its mark was still set, in a sweep, waits for the
+## sweep to take the mark off. No writer comes here while pages are owed (`hdr_shared`); one that did would put
+## the mark back, and the next collection would not look into the block.
+## In the stress mode a header writer on the plain path of `store_wb_hdr` comes here (`hdr_slow`).
+fn gsc_hold_writer(at int, h int)
+    if h.bit_and(256) != 0 and hs(H_SWTOP) != 0 and load64(global(MULTI)) != 0
+        gsc_until_changed(at, h, GSC_HOLD / 1000)
+
+## Spin until the word at `at` is not `h`, at most `n` spin-wait hints.
+fn gsc_until_changed(at int, h int, n int)
+    for _ in 0..n
+        if atomic_load(at) != h
+            return
+        cpu_pause()
+
+## `snapshot-poison` holds `he_extend` between reading the header `h` at `at` and writing it for as long as a
+## mark runs that has not reached the block (at most `GSC_HOLD` spin-wait hints), so the marker's write lands
+## in between about ten times a run of tests/stress/gc_lowpause_sweep.ail: a plain store there takes the mark
+## off a reachable block, which the check at the end of the mark reports.
+GSC_HOLD := 30000000
+
+fn gsc_marked(at int, h int)
+    # With one thread nobody else marks: the hold would only run out.
+    if hs(H_SNAPCHECK) != 3 or h.bit_and(256) != 0 or load64(global(MULTI)) == 0
+        return
+    mut n := 0
+    while n < GSC_HOLD and hs(H_MARKING) != 0 and load64(at) == h
+        cpu_pause()
+        n += 1
+
+## `snapshot-poison` holds `he_extend` while the `np`-page block at page `first` lies inside the pages a sweep
+## still owes (at most `GSC_HOLD` hints): it goes on when the sweep, which comes down from the top, has reached
+## the block's end. Only then can the pages behind an owed block be free ones, so only then would a growth in
+## place that must not happen get as far as its writes (`gsc_held`).
+fn gsc_reach(first int, np int)
+    if hs(H_SNAPCHECK) != 3
+        return
+    mut n := 0
+    while n < GSC_HOLD and first >= hs(H_SWCUR) and first + np < hs(H_SWTOP)
+        cpu_pause()
+        n += 1
+
+## Called before `he_extend` writes the page-table entry and the header of the block whose first page is
+## `first`. With threads no one but the sweeper touches those while the block's page is owed (ADR 1765): a
+## worker reads them outside the lock. The race itself needs a write inside a few nanoseconds, so no run
+## would show it; `snapshot-poison` checks the rule instead.
+fn gsc_held(first int)
+    if hs(H_SNAPCHECK) != 3
+        or load64(global(MULTI)) == 0
+        or first < hs(H_SWCUR)
+        or first >= hs(H_SWTOP)
+        return
+    flush()
+    out_str("gc verify snapshot: a block in a page not swept yet grew in place: page ")
+    out_int(first)
+    out_str(" (ADR 1765)\n")
+    flush_to(2)
+    sys_exit(70)
+
+fn gsc_fill(from int, to int)
+    mut a := from
+    while a < to
+        store64(a, GSC_POISON)
+        a += 8
+
+## `snapshot-poison`: before pages `from` to `to` are swept (`gc_sweep_range`), fill every block the sweep
+## is about to free, past the two words the free lists use, and every page it gives back unread. Walks the
+## pages as the sweep does.
+fn gsc_poison(from int, to int)
+    base := hs(H_BASE)
+    pt := hs(H_PAGES)
+    pm := hs(H_PMARK)
+    mut pi := from
+    while pi < to
+        t := load64(pt + 8 * pi)
+        tag := t.bit_and(255)
+        pb := base + pi * PAGE
+        idx := t.shr(8).bit_and(255)
+        csz := t.shr(16).bit_and(65535)
+        if tag == 1 or tag == 6
+            if load8(pm + pi) == 0
+                gsc_fill(pb, pb + PAGE)
+            else
+                for k in 0..PAGE / csz
+                    bs := pb + k * csz
+                    mut kept := load64(bs).bit_and(256) != 0
+                    if tag == 6
+                        kept = load8(hs(H_LMAP) + pi * LMAP_STRIDE + k) != 0
+                    if not kept or bs >= hs(W_BUMP + idx) and bs < hs(W_BEND + idx)
+                        gsc_fill(bs + 16, bs + csz)
+            pi += 1
+        elif tag == 2
+            np := t.shr(8)
+            if load64(pb).bit_and(256) == 0
+                gsc_fill(pb + 16, pb + np * PAGE)
+            pi += np
+        elif tag == 4
+            np := t.shr(32).bit_and(255)
+            if load8(pm + pi) == 0
+                gsc_fill(pb, pb + np * PAGE)
+            else
+                for k in 0..np * PAGE / csz
+                    bs := pb + k * csz
+                    if load64(bs).bit_and(256) == 0
+                        or bs >= hs(W_BUMP + idx) and bs < hs(W_BEND + idx)
+                        gsc_fill(bs + 16, bs + csz)
+            pi += np
         else
             pi += 1

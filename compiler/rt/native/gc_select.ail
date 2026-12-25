@@ -21,3 +21,15 @@ fn gc_lowpause_auto()
 ## (lower_gcmode.ail). Primitives only, so it stays a leaf the inliner takes.
 fn gc_wb_on_lowpause() bool
     load64(load64(global(HEAP)) + 8 * H_MARKING) != 0
+
+## What `hdr_shared` (store_wb.ail) is in a low-pause build. The load is atomic so
+## that a thread that sees the sweep over also sees the headers it wrote.
+## Primitives only, so it stays a leaf the inliner takes.
+fn gc_hdr_shared_lowpause() bool
+    load64(load64(global(HEAP)) + 8 * H_MARKING) != 0
+        or atomic_load(load64(global(HEAP)) + 8 * H_SWTOP) != 0
+
+## What `hdr_slow` (store_wb.ail) is in a low-pause build: the one word that says a mark runs, pages are owed
+## a sweep, or the stress mode holds writers (`gc_hdr_flag`, gc_mode.ail). Atomic, as `gc_hdr_shared_lowpause`.
+fn gc_hdr_slow_lowpause() bool
+    atomic_load(load64(global(HEAP)) + 8 * H_HDRSLOW) != 0

@@ -1,0 +1,58 @@
+# `Type.name(x, ...)` calls the type's own method when a trait it implements has
+# the name too, and `Trait.name(x, ...)` the trait's (trait.res.3, #2764).
+use ownqlib
+
+trait Sized
+    fn size(self) int
+    fn grow(mut self)
+    fn boom(self) int
+
+struct Tile
+    w int
+    seen List[int]
+
+fn Tile.size(self) int
+    self.w * self.w
+
+fn Tile.grow(mut self)
+    self.w += 10
+    self.seen.push(self.w)
+
+fn Tile.boom(self) int
+    self.seen[self.w]
+
+fn Tile.report(self) int
+    Tile.size(self) + Sized.size(self)
+
+impl Sized for Tile
+    fn size(self) int
+        -1
+    fn grow(mut self)
+        self.w += 1
+    fn boom(self) int
+        0
+
+impl Sized for ownqlib.Box
+    fn size(self) int
+        7
+    fn grow(mut self)
+        self.xs.clear()
+    fn boom(self) int
+        0
+
+fn through[T Sized](x T) int
+    x.size()
+
+fn main()
+    mut t := Tile(w: 3, seen: [])
+    u := t
+    print("{Tile.size(t)} {Sized.size(t)} {through(t)} {t.report()}")
+    Tile.grow(t)
+    Sized.grow(t)
+    print("{t.w} {t.seen} {u.w} {u.seen}")
+    mut ts := [t, t]
+    Tile.grow(ts[0])
+    print("{ts[0].w} {ts[1].w} {t.w}")
+    mut b := ownqlib.Box(xs: [1, 2])
+    print("{ownqlib.Box.area(b)} {ownqlib.Shape.area(b)} {Sized.size(b)}")
+    print("{ownqlib.Box.label(b)} {ownqlib.Shape.label(b)}")

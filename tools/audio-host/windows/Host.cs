@@ -566,7 +566,8 @@ static class Host
         bool silent = !string.IsNullOrEmpty(nv) && nv != "0";
         foreach (string a in args) if (a == "--null") silent = true;
         outp = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false));
-        TextReader inp = new StreamReader(Console.OpenStandardInput(), Encoding.ASCII, false, 1 << 20);
+        // `true` drops a byte-order mark: a .NET parent whose console is UTF-8 writes one first (#3193).
+        TextReader inp = new StreamReader(Console.OpenStandardInput(), Encoding.ASCII, true, 1 << 20);
         Reply("ready");
         string line;
         while ((line = inp.ReadLine()) != null)

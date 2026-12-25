@@ -1,0 +1,103 @@
+# What a method reads from `self` and passes on, or looks through with `any`, is read where it is (own.val.1):
+# a copy is made only when something writes that object through a `ref` while it is in use. The runs are under
+# an allocation budget (run.limit.7) below one copy of `theme` or `pairs`; each makes 200 calls.
+struct Theme
+    names List[str]
+    tables List[List[float]]
+
+struct Rect
+    x float
+    w float
+
+struct Canvas
+    rects List[Rect]
+    clips List[List[float]]
+
+fn Theme.width(self, mut c Canvas, k int) float
+    c.clips[0][0] = c.clips[0][0] + 1.0
+    self.tables[k][0]
+
+fn button(mut c Canvas, t Theme, k int)
+    c.rects[0].w = t.width(mut c, k)
+
+struct View
+    theme Theme
+    pairs List[(str, List[int])]
+    count int
+
+fn View.draw(self, mut c Canvas)
+    t := self.theme
+    for k in 0..4
+        button(mut c, t, k)
+        c.rects[0].x += self.theme.width(mut c, k)
+        c.clips[0][1] += self.width_of(self.theme, k)
+
+fn View.width_of(self, t Theme, k int) float
+    t.tables[k][1] + self.count.to_float()
+
+fn View.has(self, name str) bool
+    self.pairs.any(|p| p.0 == name)
+
+fn View.sum(self, name str) int
+    v := self.pairs.find(|p| p.0 == name) else return 0
+    total(v.1)
+
+fn total(xs List[int]) int
+    xs.sum()
+
+## The part of a `match` that a function gets is not copied either.
+enum Shape
+    Path(points List[float])
+    Empty
+
+fn length(s Shape, mut c Canvas) float
+    match s
+        Path(points) => add_up(points, mut c)
+        Empty => 0.0
+
+fn add_up(ps List[float], mut c Canvas) float
+    c.clips[0][0] = 1.0
+    ps[0] + ps.len().to_float()
+
+fn frames(v View, s Shape) str
+    mut c := Canvas(rects: [Rect(x: 0.0, w: 0.0)], clips: [[0.0, 0.0]])
+    task.limit_alloc(60000)
+    mut hits := 0
+    mut far := 0.0
+    for i in 0..200
+        v.draw(mut c)
+        if v.has("p{i}")
+            hits += 1
+        hits += v.sum("p3")
+        far += length(s, mut c)
+    "{hits} {far} {c.rects[0].x}"
+
+## The same calls when the object is in a `ref` that the callee writes: the argument is the value as it was.
+struct Doc
+    view View
+    extra int
+
+fn rename(d ref Doc, t Theme) str
+    d.view.theme.names[0] = "new"
+    d.view.theme.tables[0][0] = 9.0
+    "{t.names[0]} {t.tables[0][0]}"
+
+fn View.keep(self, d ref Doc) str
+    t := self.theme
+    a := rename(d, t)
+    "{a} {self.theme.names[0]}"
+
+fn main()
+    v := View(
+        theme: Theme(names: ["n{i}" for i in 0..300], tables: [
+            [k.to_float() for _ in 0..40]
+            for k in 0..300
+        ]),
+        pairs: [("p{i}", [i, i]) for i in 0..300],
+        count: 2,
+    )
+    s := Shape.Path(points: [0.5 for _ in 0..10000])
+    w := spawn frames(v, s)
+    print(w.wait() else "over the budget")
+    d := ref Doc(view: v, extra: 0)
+    print(d.view.keep(d))
