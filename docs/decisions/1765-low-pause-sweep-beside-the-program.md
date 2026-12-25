@@ -239,3 +239,8 @@ compiler half of the header fix (`gc_swap` of `rt.hdr_shared` and `rt.hdr_slow`)
 
 Switched on again the same day, after that test passed 1,000 of 1,000 runs with `AIL_GC_VERIFY=snapshot-poison` and
 200 of 200 without it, on that machine with a right compiler.
+
+A hang of `tests/stress/gc_lowpause_sweep.ail` on Windows, seen while this change waited to land, was not the sweep's:
+the same program hung in the same way with the sweep off. It came from a change to `time.sleep_ms` that was in the
+same batch and was taken out before it landed. Without that change the program passes with the sweep on, 200 of 200
+runs each on macOS and Windows.
