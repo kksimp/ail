@@ -979,7 +979,7 @@ Nothing is taken when `shadow`, `cover` or `size` is not above 0, when the sun i
 below the horizon (`Scene.clouded` is then false), or while the picture is
 not there or is a texture of layers or surroundings. Lamps, the ambient light,
 particles, shafts of light (std.gfx3d.62) and the drawn sky take no notice of
-the clouds. Only shaders of such a scene hold the code (`EXTRA_CLOUDS`), and
+the clouds; `thick` draws them in the sky as well (std.gfx3d.141). Only shaders of such a scene hold the code (`EXTRA_CLOUDS`), and
 the veils'. A wind that changes while `speed` is not 0 moves the clouds at
 once by the time gone; a game with one adds up `moved` itself.
 *(ADR 1832)*
@@ -3705,4 +3705,46 @@ fn main()
     land := gfx3d.ground([0.0 for _ in 0..81], 9, 64.0, growth: growth)
     _, dense, dry, _ := land.growth_at(48.0, 32.0, (0.0, 0.0), 0.3)
     print("{dense:.2} {dry}")
+```
+
+**std.gfx3d.141** — `Clouds.thick` above 0 (0 by default) draws the clouds of
+std.gfx3d.124 in the sky too, from `height` up by `thick`: heaps with a flat
+foot over the places the picture calls cloud, higher where its red is higher,
+with edges eaten away by a noise of round lumps (`heap_noise`, 64 texels each
+way), as much as `ragged` (0.75, 0 to 1) says. They need a camera with an eye
+(`Scene.heaped`), and are drawn with the sun below the horizon too.
+
+A heap hides more of a slanted view than its foot is wide. So with `thick`,
+here and for the shadows, `cover` counts as `c + (c^12 - c) * k / (k + 0.2)`
+with `k = thick / size`: about 30 degrees up the clouds then hide about as much
+of the sky as flat ones with that cover.
+
+They are worked out for a picture `HEAP_SHRINK` (3) times smaller each way,
+that knows nothing of the solid items. Along each sight line the layer is asked
+at up to `HEAP_STEPS` (72) places, far apart in clear air and close in a cloud,
+and from each place in a cloud `HEAP_SUN_STEPS` (4) more towards the sun. The
+sun's light passes straight and scattered, brightest towards the sun; the
+ambient light comes from above, and takes the sun's color as the sun nears the
+horizon; `Light.ground_color` comes from below. By `far` (9000) away they have
+faded: at a distance `d` they show by `exp(-(1.6 * d / far)^2)`.
+
+The small picture is smoothed over 3 by 3 of its texels and laid over the frame
+after the solid items and the shade of the corners and before the light of the
+air, bloom and everything see-through, with the frame's exposure, tone and
+dither. A surface that stands in the layer is hidden by as much as the sight
+line has gone through it: wholly from a quarter of its way on. What the frame
+shows from a depth of `HEAP_SKY` on is sky. Fog does not touch the clouds; the
+surroundings and their mirror images do not hold them, and mirrors that use the
+frame before (std.gfx3d.84) show them. A scene without them pays nothing and
+draws as before. *(ADR 1851)*
+
+```ail rules=std.gfx3d.141
+use std.gfx3d
+use std.gfx3d.render
+
+fn main()
+    mut r := render.software()
+    mut scene := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 2.0, 0.0), gfx3d.v3(0.0, 20.0, -90.0), 55.0, 1.0), [], 0x90b0d0)
+    scene.clouds = gfx3d.Clouds(picture: r.add_texture(gfx3d.cloud_picture()), cover: 0.4, height: 500.0, size: 2400.0, thick: 400.0)
+    print(scene.heaped())
 ```

@@ -740,16 +740,7 @@ fn shade(
                 if level
                     back.y = back.y.abs()
                 reach := glass[16] * unit.dot(sight)
-                found, much := if over then marched(
-                    glass,
-                    glass_px,
-                    behind,
-                    at,
-                    back,
-                    start,
-                    reach,
-                    now: water,
-                ) else marched(
+                found, much := if over then marched(glass, glass_px, behind, at, back, start, reach, now: water) else marched(
                     glass,
                     glass_px,
                     glass_depth,
@@ -2513,6 +2504,16 @@ pub fn draw_deep(
     # The air's light is added then too (std.gfx3d.59, .62).
     mut beams := scene.shaft_pass(w, h)
     mut hazes := scene.halo_pass(w, h)
+    # And before it the clouds (std.gfx3d.141).
+    mut heaps := List[float]()
+    mut laid := List[float]()
+    mut heaped := none
+    if c := scene.clouds
+        if found := picture_of(textures, c.picture)
+            if not found.cube and found.more.len() == 0
+                heaped = found
+                heaps = scene.heap_block(w, h) else []
+                laid = scene.heap_over(w, h, adapted: eye) else []
     # Creases are shaded once the solid items are drawn (std.gfx3d.45).
     mut creases := scene.occlusion_block(w, h)
     # The depths before the first solid item that takes no such shade
@@ -2544,6 +2545,10 @@ pub fn draw_deep(
             if block := creases
                 occlude(mut px, depth, block, w, h, before: shaded_depth)
                 creases = none
+            if heaps.len() > 0
+                if shape := heaped
+                    heap_clouds(mut px, depth, heaps, laid, shape.levels[0], w, h, graded)
+                heaps = []
             if block := beams
                 shine_air(mut px, depth, block, scene, map, slots, lm, w, h)
                 beams = none
@@ -2637,6 +2642,9 @@ pub fn draw_deep(
         grass(mut px, mut depth, scene, grounds, w, h, seen, eye, map, slots, lm)
     if block := creases
         occlude(mut px, depth, block, w, h, before: shaded_depth)
+    if heaps.len() > 0
+        if shape := heaped
+            heap_clouds(mut px, depth, heaps, laid, shape.levels[0], w, h, graded)
     if block := beams
         shine_air(mut px, depth, block, scene, map, slots, lm, w, h)
     if block := hazes
@@ -3382,6 +3390,238 @@ fn shine_air(
             at := (y * w + x) * 4
             for c in 0..3
                 px[at + c] = lit_over(px[at + c], block[22 + c] * k)
+
+# ---- Clouds with volume (std.gfx3d.141) ----
+
+## A value from 0 to 1 of the clouds' noise at `x`, `y`, `z`, which go from 0
+## to 1 over it and on, smoothed between its eight nearest texels.
+fn heap_grain(noise List[u8], x float, y float, z float) float
+    side := gfx3d.HEAP_NOISE
+    px := (x - x.floor()) * side.to_float() - 0.5
+    py := (y - y.floor()) * side.to_float() - 0.5
+    pz := (z - z.floor()) * side.to_float() - 0.5
+    left := px.floor()
+    low := py.floor()
+    near := pz.floor()
+    fx := px - left
+    fy := py - low
+    fz := pz - near
+    mut sum := 0.0
+    for c in 0..2
+        cz := (near.to_int() + c + side) % side
+        part := if c == 0 then 1.0 - fz else fz
+        for b in 0..2
+            row := (cz * side + (low.to_int() + b + side) % side) * side
+            a := noise[row + (left.to_int() + side) % side].to_int().to_float()
+            e := noise[row + (left.to_int() + 1 + side) % side].to_int().to_float()
+            sum += (a + (e - a) * fx) * part * (if b == 0 then 1.0 - fy else fy)
+    sum / 255.0
+
+## How much cloud there is at `p`, from where the pattern began, 0 to 1, how high in the layer that is, and
+## how much more of the heap stands over it. `fine` asks for the small lumps.
+fn heap_at(
+    block List[float],
+    img image.Image,
+    noise List[u8],
+    p gfx3d.Vec3,
+    fine bool,
+)(float, float, float, float)
+    high := (p.y - block[13] - block[3]) / block[7]
+    if high < 0.0 or high > 1.0
+        return (0.0, high, 0.0, 0.0)
+    heap := ((smoothed(img, p.x * block[15], p.z * block[15]).x - block[19]) * block[23]).min(1.6)
+    over := (heap - high).max(0.0)
+    room := heap + 0.12 - high.pow(1.3)
+    if room <= 0.0
+        return (0.0, high, over, 0.0)
+    k := block[15] * gfx3d.HEAP_LUMPS
+    mut lumps := 0.68 * heap_grain(noise, p.x * k, p.y * k, p.z * k)
+    if fine
+        lumps += 0.32 * heap_grain(
+            noise,
+            p.x * k * 3.2 + 0.4,
+            p.y * k * 3.2 + 0.4,
+            p.z * k * 3.2 + 0.4,
+        )
+    else
+        lumps += 0.16
+    full := (room - block[27] * (1.0 - lumps) * (0.35 + 0.65 * (high * 3.0).min(1.0))) * 3.5
+    ends := (high / (0.05 + 0.1 * lumps)).min(1.0) * ((1.0 - high) * 10.0).min(1.0)
+    (full.max(0.0).min(1.0) * ends, high, over, room)
+
+## The light of the clouds along the unit direction `way`, and how much of what
+## lies behind them they hide. `start` is where between two places it asks first.
+fn heap_seen(
+    block List[float],
+    img image.Image,
+    noise List[u8],
+    way gfx3d.Vec3,
+    start float,
+)(gfx3d.Vec3, float)
+    nothing := gfx3d.v3(0.0, 0.0, 0.0)
+    eye := gfx3d.v3(block[12], block[13], block[14])
+    rise := if way.y.abs() < 0.0001 then 0.0001 else way.y
+    one := block[3] / rise
+    two := (block[3] + block[7]) / rise
+    first := one.min(two).max(0.0)
+    last := one.max(two).min(first + block[7] * 6.0)
+    if last <= first or first >= block[11]
+        return (nothing, 0.0)
+    # Long steps through clear air and short ones, longer far away, in a cloud.
+    short := (block[7] * 0.045).max(first * 0.004)
+    long_one := ((last - first) * 0.025).max(short)
+    sun := gfx3d.v3(block[16], block[17], block[18])
+    sunlight := gfx3d.v3(block[20], block[21], block[22])
+    sky := gfx3d.v3(block[24], block[25], block[26])
+    ground := gfx3d.v3(block[28], block[29], block[30])
+    dense := gfx3d.HEAP_DENSE / block[7]
+    # Forwards more than back, 1 for light that goes every way alike.
+    mu := way.dot(sun)
+    glare := 0.35 * 0.64 / (1.36 - 1.2 * mu).pow(1.5) + 0.65 * 0.99 / (1.01 + 0.2 * mu).pow(1.5)
+    mut open := 1.0
+    mut sum := nothing
+    mut away := 0.0
+    mut t := first + start * long_one
+    # How many short steps are left before the next long one, and the step
+    # that led here.
+    mut close := 0.0
+    mut gone := long_one
+    for _ in 0..gfx3d.HEAP_STEPS
+        if t >= last or open < 0.01
+            break
+        p := eye.plus(way.times(t))
+        much, high, over, room := heap_at(block, img, noise, p, true)
+        if room > 0.0 and gone > short
+            # The cloud began since the last place: back to just past it.
+            t = (t - gone).max(first) + start * short
+            close = long_one / short + 2.0
+            gone = short
+            continue
+        step := if close > 0.0 then short else long_one
+        close = ((if room > 0.0 then close.max(3.0) else close) - 1.0).max(0.0)
+        gone = step
+        here := t
+        t += step
+        if much <= 0.0
+            continue
+        # The cloud between here and the sun, in ever longer steps.
+        mut deep := 0.0
+        mut far := 0.0
+        mut long := block[7] * 0.06
+        for j in 0..gfx3d.HEAP_SUN_STEPS
+            there, _, _, _ := heap_at(block, img, noise, p.plus(sun.times(far + long * 0.5)), j < 2)
+            deep += there * long
+            far += long
+            long = long * 1.8
+        deep = deep * dense
+        # Light that came straight, and light that went to and fro in the cloud.
+        direct := glare * (0.0 - deep).exp() * 0.75 + 0.55 * (0.0 - 0.18 * deep).exp()
+        above := 0.22 + 0.95 * (0.0 - 1.5 * over).exp()
+        color := sunlight
+            .times(direct)
+            .plus(sky.times(above))
+            .plus(ground.times(0.6 * (1.0 - high)))
+        share := 1.0 - (0.0 - much * dense * step).exp()
+        sum = sum.plus(color.times(open * share))
+        away += open * share * here
+        open = open * (1.0 - share)
+    hides := 1.0 - open
+    if hides <= 0.0
+        return (nothing, 0.0)
+    # Far away they fade into the sky.
+    fade := (away / hides / block[11] * 1.6).pow(2.0)
+    left := (0.0 - fade).exp()
+    (sum.times(left), hides * left)
+
+## Draws the clouds over the sky and over what stands in them: worked out in a
+## small picture that knows nothing of the solid items (`block` is
+## `Scene.heap_block`), smoothed over 3 by 3 of its texels, toned as the frame
+## is and laid over each pixel by how much of the layer lies before its surface
+## (`over` is `Scene.heap_over`).
+fn heap_clouds(
+    mut px List[u8],
+    depth List[float],
+    block List[float],
+    over List[float],
+    img image.Image,
+    w int,
+    h int,
+    graded gfx3d.Grade?,
+)
+    noise := gfx3d.heap_noise()
+    qw := over[10].to_int()
+    qh := over[11].to_int()
+    mut small := [0.0 for _ in 0..qw * qh * 4]
+    for j in 0..qh
+        for i in 0..qw
+            x := i.to_float() + 0.5
+            y := j.to_float() + 0.5
+            way := gfx3d
+                .v3(
+                    block[0] + block[4] * x + block[8] * y,
+                    block[1] + block[5] * x + block[9] * y,
+                    block[2] + block[6] * x + block[10] * y,
+                )
+                .unit()
+            seen, hides := heap_seen(block, img, noise, way, gfx3d.grain(i, j))
+            at := (j * qw + i) * 4
+            small[at] = seen.x
+            small[at + 1] = seen.y
+            small[at + 2] = seen.z
+            small[at + 3] = hides
+    shrink := gfx3d.HEAP_SHRINK.to_float()
+    for y in 0..h
+        cy := y.to_float() + 0.5
+        j := (cy / shrink).floor()
+        b := cy / shrink - j - 0.5
+        down := [0.5 * (0.5 - b) * (0.5 - b), 0.75 - b * b, 0.5 * (0.5 + b) * (0.5 + b)]
+        for x in 0..w
+            cx := x.to_float() + 0.5
+            share := heap_before(over, cx, cy, depth[y * w + x])
+            if share <= 0.0
+                continue
+            i := (cx / shrink).floor()
+            a := cx / shrink - i - 0.5
+            across := [0.5 * (0.5 - a) * (0.5 - a), 0.75 - a * a, 0.5 * (0.5 + a) * (0.5 + a)]
+            mut sum := [0.0, 0.0, 0.0, 0.0]
+            for m in 0..3
+                row := (j.to_int() + m - 1).max(0).min(qh - 1) * qw
+                for n in 0..3
+                    at := (row + (i.to_int() + n - 1).max(0).min(qw - 1)) * 4
+                    for c in 0..4
+                        sum[c] = sum[c] + small[at + c] * down[m] * across[n]
+            if sum[3] <= 0.002
+                continue
+            light := gfx3d.v3(sum[0] / sum[3], sum[1] / sum[3], sum[2] / sum[3])
+            mut color := (byte_of(light.x), byte_of(light.y), byte_of(light.z))
+            if grade := graded
+                color = toned(
+                    light,
+                    grade,
+                    grain: (if grade.dither then gfx3d.grain(x, y) else 0.5),
+                )
+            at := (y * w + x) * 4
+            hides := sum[3] * share
+            px[at] = mix(color.0, px[at], hides)
+            px[at + 1] = mix(color.1, px[at + 1], hides)
+            px[at + 2] = mix(color.2, px[at + 2], hides)
+
+## How much of the clouds lies before the surface at the depth `z` of the place
+## `x`, `y`: all of them once it is past a quarter of the sight's way through
+## the layer, and all of them where there is none.
+fn heap_before(over List[float], x float, y float, z float) float
+    if z >= gfx3d.HEAP_SKY
+        return 1.0
+    rise := over[0] + over[1] * x + over[2] * y
+    steep := if rise.abs() < 0.000001 then 0.000001 else rise
+    far := over[5] / (z - over[4])
+    one := (over[6] - over[3]) / steep
+    two := (over[6] + over[7] - over[3]) / steep
+    first := one.min(two).max(0.0)
+    last := one.max(two)
+    if last <= first
+        return 0.0
+    ((far - first) * 4.0 / (last - first)).max(0.0).min(1.0)
 
 ## Adds the halos around the lamps to the picture (std.gfx3d.59), for `block`
 ## from `gfx3d.Scene.halo_pass`: `Light.halo_light` along the sight line of

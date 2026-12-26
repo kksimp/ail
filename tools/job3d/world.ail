@@ -39,7 +39,9 @@
 ## `hairshine` those with soft edges and the shine of strands
 ## (std.gfx3d.119); `strands` and `strandsfar` give every item that shine. `agx` or `neutral` takes that tone in place
 ## of the filmic one (std.gfx3d.100), and `dither` breaks up bands (std.gfx3d.101).
-## `clouds` drifts the shadows of clouds over the land (std.gfx3d.124).
+## `clouds` drifts the shadows of clouds over the land (std.gfx3d.124), and
+## `heaps` draws those clouds with volume too (std.gfx3d.141); with `up` the
+## camera looks up, so that they fill the picture.
 ## `stones` gives the land a normal map, and `relief` in its place that map
 ## with depth (std.gfx3d.125); add `reliefshade` for its own shadow and
 ## `relieffar` to see it 300 away instead of 15.
@@ -612,6 +614,17 @@ fn main() ! render.RenderError
         scene.clouds = gfx3d.Clouds(picture: r.add_texture(gfx3d.cloud_picture()), size: side)
         if scene.wind == none
             scene.wind = gfx3d.v3(0.8, 0.0, 0.4)
+    if extras.contains("heaps")
+        # Clouds with volume over the land (std.gfx3d.141).
+        scene.clouds = gfx3d.Clouds(
+            picture: r.add_texture(gfx3d.cloud_picture()),
+            size: 2000.0,
+            height: 300.0,
+            thick: 300.0,
+            cover: 0.6,
+        )
+        if scene.wind == none
+            scene.wind = gfx3d.v3(0.8, 0.0, 0.4)
     if extras.contains("dither")
         if g := scene.grade
             scene.grade = gfx3d.Grade(
@@ -669,7 +682,11 @@ fn main() ! render.RenderError
                 (if extras.contains("close") then 9.0 else 14.0),
                 side / 2.0 + side * around * t.sin(),
             )
-            target := gfx3d.v3(side / 2.0, 0.0, side / 2.0)
+            target := gfx3d.v3(
+                side / 2.0,
+                (if extras.contains("up") then side else 0.0),
+                side / 2.0,
+            )
             if extras.contains("walkers")
                 for i in 0..300
                     n := chunks * chunks + i * 67

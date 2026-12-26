@@ -3148,6 +3148,58 @@ fn clouded(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
                     changed += 1
         print("clouds {what}: {off} of 65536 pixels differ {off < 3000}, and they darken {changed} {changed > 10000}")
 
+## Clouds with volume (std.gfx3d.141): alone, toned and dithered, with the
+## passes that follow the solid items, around a tower and with no sun.
+fn heaped(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    floor := gpu.add_mesh(gfx3d.box(3000.0, 1.0, 3000.0))
+    _ := cpu.add_mesh(gfx3d.box(3000.0, 1.0, 3000.0))
+    tower := gpu.add_mesh(gfx3d.box(60.0, 600.0, 60.0))
+    _ := cpu.add_mesh(gfx3d.box(60.0, 600.0, 60.0))
+    shape := gfx3d.cloud_picture()
+    picture := gpu.add_texture(shape)
+    _ := cpu.add_texture(shape)
+    for what in ["alone", "with shadows, toned", "with corner shade", "around a tower", "at night"]
+        mut scene := gfx3d.scene(
+            gfx3d.Camera(view_proj: gfx3d.perspective(60.0, 1.0, 1.0, 5000.0).mul(gfx3d.look_at(
+                gfx3d.v3(0.0, 20.0, 0.0),
+                gfx3d.v3(0.0, 50.0, -100.0),
+                gfx3d.v3(0.0, 1.0, 0.0),
+            ))),
+            [gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.5, 0.0), color: 0x608040)],
+            0x4070b0,
+        )
+        scene.light = gfx3d.Light(
+            dir: gfx3d.v3(-0.3, if what == "at night" then 0.4 else -0.5, 0.5).unit(),
+            ambient: 0.4,
+            diffuse: 0.7,
+            shadows: what == "with shadows, toned",
+            ground_color: 0x405030,
+        )
+        if what == "with shadows, toned"
+            scene.grade = gfx3d.Grade(exposure: 0.9, tone: gfx3d.Tone.AgX, dither: true)
+        if what == "with corner shade"
+            scene.occlusion = gfx3d.Occlusion()
+        if what == "around a tower"
+            scene.items.push(gfx3d.Instance(
+                mesh: tower,
+                at: gfx3d.v3(20.0, 300.0, -700.0),
+                color: 0x806050,
+            ))
+        plain := gpu.render(scene, 256, 256)?
+        scene.clouds = gfx3d.Clouds(picture: picture, size: 1200.0, height: 220.0, thick: 200.0)
+        a := gpu.render(scene, 256, 256)?
+        b := cpu.render(scene, 256, 256)?
+        mut off := 0
+        mut changed := 0
+        for y in 0..256
+            for x in 0..256
+                if not near(a.pixel(x, y), b.pixel(x, y))
+                    off += 1
+                if not near(a.pixel(x, y), plain.pixel(x, y))
+                    changed += 1
+        again := gpu.render(scene, 256, 256)?
+        print("clouds with volume {what}: {off} of 65536 pixels differ {off < 2000}, and they change {changed} {changed > 8000}, the same again {again == a}")
+
 ## Depth on surfaces (std.gfx3d.125): stones on a floor and on a turned
 ## block, seen flat, by the GPU and by the CPU.
 fn relieved(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
@@ -4485,6 +4537,7 @@ fn main() ! render.RenderError
     hazy(mut gpu, mut cpu)?
     toned(mut gpu, mut cpu)?
     clouded(mut gpu, mut cpu)?
+    heaped(mut gpu, mut cpu)?
     relieved(mut gpu, mut cpu)?
     sparked(mut gpu, mut cpu)?
     painted(mut gpu, mut cpu)?
