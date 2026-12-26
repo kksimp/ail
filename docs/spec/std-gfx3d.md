@@ -2648,3 +2648,36 @@ fn main()
     left, shine, gloss := gfx3d.soaked(1.0, 1.0, 0.1, 8.0, leaf: true)
     print("{left:.2} {shine} {gloss}")
 ```
+
+**std.gfx3d.126** — A finish (std.gfx3d.89) with a `soak`, from 0, the
+default, to 1, drinks the rain of a wet scene (std.gfx3d.49), as cloth does.
+Where it is `s`, the wetness `w` that counts is
+`soak_share(wetness, n.y, s) = wetness * (up + s * (1 - up))` with `up = n.y`
+held to 0 to 1, so that at 1 every side is as wet as the top. The color is
+multiplied by `1 - (0.3 + 0.2 * s) * w` (`SOAK_DARK` is 0.5), the least shine
+is `0.5 - 0.25 * s` (`SOAK_SHINE`), `w⁴` in the gloss counts by `1 - s`, and a
+material's roughness falls no lower than `0.1 + 0.25 * s` (`SOAK_ROUGH` is
+0.35). A cut-out (std.gfx3d.123) takes these by `s` and its own rule by
+`1 - s`. A sheen (std.gfx3d.102) is multiplied by `1 - s * w`. `soaked` and
+`soaked_rough` take `soak:`. `s` is `soak_at(scene.soaks(item), red)`: the
+`soak` of the item's `finish` and of its `finish_over`, each one of 256 steps,
+by their shares of the place, whose red the roughness picture holds. It does
+not fade with the distance. `rain_take`,
+its picture and `rain_cover` (std.gfx3d.85) scale the wetness as for any
+item; puddles stay as they are, on what faces up. A veil drinks nothing. The
+item's record holds it in the red and green of its color while the scene is
+wet. With no `soak`, or in a dry scene, every picture is as without. The three
+renderers draw the same picture. About 0.8 suits a coat. *(ADR 1834)*
+
+```ail rules=std.gfx3d.126
+use std.gfx3d
+
+fn main()
+    # A wall in the rain: water runs off it, cloth is soaked.
+    print(gfx3d.soak_share(1.0, 0.0, 0.0))
+    print(gfx3d.soak_share(1.0, 0.0, 1.0))
+    left, _, _ := gfx3d.soaked(1.0, 0.0, 0.0, 1.0, soak: 1.0)
+    print(left)
+    coat := gfx3d.Finish(sheen: 0x606878, soak: 0.8)
+    print(coat.soak)
+```

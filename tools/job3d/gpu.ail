@@ -3191,6 +3191,92 @@ fn wet_leaves(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderE
                 seen.push(picture.pixel(32, 32))
         print("wet leaf{if puddles then " with puddles" else ""}: {near(seen[0], seen[2])}, darker than the ground {(seen[0] >> 24) < (seen[1] >> 24)}")
 
+## A ball of radius 1 with a picture round it.
+fn round_ball() gfx3d.Mesh
+    mut out := gfx3d.empty_mesh()
+    for y in 0..13
+        for x in 0..25
+            a := y.to_float() * 3.14159265 / 12.0
+            b := x.to_float() * 6.2831853 / 24.0
+            p := gfx3d.v3(a.sin() * b.sin(), a.cos(), a.sin() * b.cos())
+            out.positions.extend([p.x, p.y, p.z])
+            out.normals.extend([p.x, p.y, p.z])
+            out.uvs.extend([x.to_float() / 24.0, y.to_float() / 12.0])
+            if x < 24 and y < 12
+                o := y * 25 + x
+                out.indices.extend([o, o + 25, o + 26, o, o + 26, o + 1])
+    out
+
+## What drinks the rain (std.gfx3d.126), the card against the CPU: cloth, two
+## finishes parted by a picture, a cut-out and an item that is no material, in
+## sun and lamp light, close by and in the far form.
+fn soaks(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    round := gpu.add_mesh(round_ball())
+    _ := cpu.add_mesh(round_ball())
+    mut px := List[u8]()
+    for y in 0..32
+        for x in 0..32
+            px.extend([if x < 16 then 0 else 255, 230, 0, 255])
+    parts := gpu.add_texture(image.Image(width: 32, height: 32, pixels: bytes.from_list(px)))
+    _ := cpu.add_texture(image.Image(width: 32, height: 32, pixels: bytes.from_list(px)))
+    mut items := List[gfx3d.Instance]()
+    for k in 0..4
+        items.push(gfx3d.Instance(
+            mesh: round,
+            at: gfx3d.v3((k % 2).to_float() * 2.2 - 1.1, (k / 2).to_float() * 2.2 - 1.1, 0.0),
+            turn: 1.2,
+            color: 0x8060a0,
+            rough: if k == 3 then none else 0.9,
+            roughness: if k == 1 then parts else none,
+            cutoff: if k == 2 then 0.5 else 0.0,
+            texture: if k == 2 then parts else none,
+            finish: 0,
+            finish_over: if k == 1 then 1 else none,
+            shine: 0.1,
+            rain_take: if k == 3 then 0.7 else 1.0,
+        ))
+    camera := gfx3d.camera(gfx3d.v3(0.0, 1.0, 8.0), gfx3d.v3(0.0, 0.0, 0.0), 35.0, 1.0)
+    mut scene := gfx3d.scene(camera, items, 0x101418)
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(-0.5, -0.6, -0.6).unit(),
+        ambient: 0.3,
+        diffuse: 0.6,
+        mirror: 0.6,
+    )
+    scene.light.points = [gfx3d.PointLight(
+        at: gfx3d.v3(3.0, 1.0, 4.0),
+        color: 0xffd0a0,
+        strength: 1.0,
+        reach: 12.0,
+    )]
+    for near in [0.0, 1.0e9]
+        mut shots := List[image.Image]()
+        mut apart := 0
+        for wetness, soak in [(0.8, 0.8), (0.8, 0.0), (0.0, 0.8), (0.0, 0.0)]
+            scene.wetness = wetness
+            scene.finishes = [
+                gfx3d.Finish(sheen: 0x807060, soak: soak, near: near),
+                gfx3d.Finish(soak: soak * 0.4, near: near),
+            ]
+            mut shot := gpu.render(scene, 256, 256)?
+            for _ in 0..24
+                shot = gpu.render(scene, 256, 256)?
+            there := cpu.render(scene, 256, 256)?
+            for y in 0..256
+                for x in 0..256
+                    if not alike(shot.pixel(x, y), there.pixel(x, y))
+                        apart += 1
+            shots.push(shot)
+        mut changed := 0
+        mut dry := 0
+        for y in 0..256
+            for x in 0..256
+                if shots[0].pixel(x, y) != shots[1].pixel(x, y)
+                    changed += 1
+                if shots[2].pixel(x, y) != shots[3].pixel(x, y)
+                    dry += 1
+        print("soaked{if near > 0.0 then " in the far form" else ""}: {apart} of 4 times 65536 pixels differ from the processor's {apart < 2500}, it changes the wet picture {changed > 5000} and no dry pixel {dry == 0}")
+
 ## How much rain an item takes (std.gfx3d.123), the card against the CPU: all,
 ## none, half, and half by a picture whose alpha is three quarters, then the
 ## same with puddles.
@@ -3274,6 +3360,7 @@ fn main() ! render.RenderError
     shadowed(mut gpu, mut cpu)?
     wet_leaves(mut gpu, mut cpu)?
     rain_takes(mut gpu, mut cpu)?
+    soaks(mut gpu, mut cpu)?
     textured(mut gpu, mut cpu)?
     patched(mut gpu, mut cpu)?
     veiled(mut gpu, mut cpu)?

@@ -112,7 +112,12 @@ SHADERS := """
         o.mat = d.mat;
         // No fragment reads the color's fourth part: it carries the item's
         // rain_code, the fraction of its joints' start (std.gfx3d.123).
-        o.color = float4(d.color.rgb, d.bones.x - floor(d.bones.x));
+        // Red and green hold what its two finishes drink of the rain
+        // (gfx3d.Scene.soaks, std.gfx3d.126), 2 for each step: carried there
+        // too, 1 for each step of the first and 256 for the second's.
+        float2 drinks = floor(d.color.rg * 0.5);
+        o.color = float4(d.color.rg - 2.0 * drinks, d.color.b,
+                         d.bones.x - floor(d.bones.x) + drinks.x + 256.0 * drinks.y);
         o.dir = float3(d.n0.w, d.n1.w, d.n2.w);
         o.tint = tint;
         // The way strands run in the place of a color (std.gfx3d.119,
@@ -526,6 +531,7 @@ SHADERS := """
         // Under a cover the rain does not reach (std.gfx3d.85,
         // gfx3d.rain_open): rain is gfx3d.rain_slot.
         float open = 1.0;
+        float soak = 0.0;
         if ((fx_set & 16896) == 16896 && veil == 0 && f.rain[2].w > 0.0) \{
             float rx = in.world.x * f.rain[0].x + f.rain[0].z;
             float rz = in.world.z * f.rain[0].y + f.rain[0].w;
@@ -547,9 +553,14 @@ SHADERS := """
         }
         // How much of the wetness the item takes (gfx3d.rain_taken).
         if ((fx_set & 512) != 0 && veil == 0) \{
-            int code = int(in.color.w * 64.0 + 0.5);
+            int code = int((in.color.w - floor(in.color.w)) * 64.0 + 0.5);
             open *= float(31 - (code & 31)) / 31.0;
             if (code >= 32) open *= saturate(sampled.a * 2.0 - 1.0);
+            // What it drinks here (gfx3d.soak_at).
+            float red = (maps & 2) != 0 ? rough_held.r : 0.0;
+            int drinks = int(in.color.w);
+            soak = (float(drinks & 255) * saturate((0.4765 - red) / 0.4765)
+                    + float(drinks >> 8) * saturate((red - 0.5235) / 0.4765)) / 255.0;
         }
         if ((fx_set & 2560) == 2560 && veil == 0) \{
             float2 spot = in.world.xz * f.extra.z;
@@ -698,6 +709,11 @@ SHADERS := """
             strand_kept = (1.0 - most * most) * (1.0 - most * most);
         }
         bool haired = (fx_set & 16777216) != 0 && combed > 0.0;
+        // Wet fibres lie flat: cloth loses its shine (std.gfx3d.126).
+        if ((fx_set & 512) != 0) \{
+            float faces = saturate(n.y);
+            sheen *= 1.0 - soak * (saturate(f.sky.y) * open * (faces + soak * (1.0 - faces)));
+        }
         bool sheened = sheen.r + sheen.g + sheen.b > 0.0;
         if (sheened) \{
             float3 towards = f.eye.w > 0.0 ? normalize(f.eye.xyz - in.world) : f.eye.xyz;
@@ -776,19 +792,21 @@ SHADERS := """
             shine *= 1.0 - roughness;
             gloss = 1.0 + (gloss - 1.0) * (1.0 - roughness);
         }
-        // Rain (std.gfx3d.49, gfx3d.soaked): sky.y is the wetness.
-        wet = (fx_set & 512) != 0 ? min(max(f.sky.y, 0.0), 1.0) * open * min(max(n.y, 0.0), 1.0) : 0.0;
-        float film = leaf ? 0.0 : wet;
+        // Rain (std.gfx3d.49, gfx3d.soaked): sky.y is the wetness. What the
+        // surface drinks wets it on all sides (gfx3d.soak_share).
+        float wet_up = saturate(n.y);
+        wet = (fx_set & 512) != 0 ? min(max(f.sky.y, 0.0), 1.0) * open * (wet_up + soak * (1.0 - wet_up)) : 0.0;
+        float film = leaf ? wet * soak : wet;
         // A leaf darkens half as much (gfx3d.WET_LEAF).
-        if (leaf) wet *= 0.5;
-        shine += max(0.5 - shine, 0.0) * film;
-        gloss += max(48.0 + 464.0 * film * film * film * film * pool - gloss, 0.0) * film;
+        if (leaf) wet *= 0.5 + 0.5 * soak;
+        shine += max(0.5 - 0.25 * soak - shine, 0.0) * film;
+        gloss += max(48.0 + 464.0 * film * film * film * film * pool * (1.0 - soak) - gloss, 0.0) * film;
         // Standing water's shine and gloss (std.gfx3d.82).
         shine += max(0.9 - shine, 0.0) * puddle;
         gloss += max(512.0 - gloss, 0.0) * puddle;
         if (material) \{
             // gfx3d.soaked_rough; no highlight of the older kind.
-            coarse -= max(coarse - 0.1, 0.0) * film;
+            coarse -= max(coarse - (0.1 + 0.25 * soak), 0.0) * film;
             coarse -= max(coarse - 0.089, 0.0) * puddle;
             shine = 0.0;
             gloss = 1.0;
@@ -987,7 +1005,7 @@ SHADERS := """
         float3 base = in.color.rgb * sampled.rgb;
         if ((fx_set & 131072) == 0 || in.tint.x <= 8.0) base *= in.tint;
         if (!hole) \{ /*PAINT*/ }
-        float left = (1.0 - 0.3 * wet) * (1.0 - 0.1 * puddle);
+        float left = (1.0 - (0.3 + 0.2 * soak) * wet) * (1.0 - 0.1 * puddle);
         float3 given = glows.sample(smooth_glows, in.uv).rgb;
         if ((maps & 4) == 0) given = float3(0.0);
         // After every sample: a discarded pixel takes no part in derivatives.

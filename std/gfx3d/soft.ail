@@ -504,6 +504,7 @@ fn shade(
     sheen (float, float, float) = (0.0, 0.0, 0.0),
     nap float = 0.0,
     hair Strands? = none,
+    soak float = 0.0,
 )(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
     # Light on the far side comes through by the item's `through` (std.gfx3d.55).
@@ -589,6 +590,7 @@ fn shade(
         gloss,
         pool: pool,
         leaf: leaf,
+        soak: soak,
     )
     # A puddle (std.gfx3d.82): darker again, and standing water's shine and
     # gloss.
@@ -597,7 +599,12 @@ fn shade(
     polish = polish + (gfx3d.WET_POOL - polish).max(0.0) * puddle
     mut rough := 0.0
     if material
-        rough = gfx3d.soaked_rough(if leaf then 0.0 else wetness, unit.y, -1.0 - gloss)
+        rough = gfx3d.soaked_rough(
+            if leaf then wetness * soak else wetness,
+            unit.y,
+            -1.0 - gloss,
+            soak: soak,
+        )
         rough = rough - (rough - gfx3d.MATERIAL_SMOOTHEST).max(0.0) * puddle
         glint = shine
         polish = -1.0 - rough
@@ -1064,6 +1071,7 @@ fn fill_triangle(
     cones List[float] = [],
     many List[float] = [],
     finishes List[gfx3d.Finish] = [],
+    drinks (float, float) = (0.0, 0.0),
     detail float = 0.0,
     sink float = 0.0,
     fringe bool = false,
@@ -1271,6 +1279,13 @@ fn fill_triangle(
                             gfx3d.ring_slope(at_world.x, at_world.z, knobs[0], drops.1),
                             drops.0 * ringed * keeps,
                         )
+            # What the item drinks of the rain (std.gfx3d.126): wet fibres
+            # lie flat, so cloth loses its shine.
+            mut soak := 0.0
+            if wetness > 0.0 and veil == none and drinks.0 + drinks.1 > 0.0
+                soak = gfx3d.soak_at(drinks, red)
+                dry := 1.0 - soak * gfx3d.soak_share(wetness * open, normal.unit().y, soak)
+                sheen = (sheen.0 * dry, sheen.1 * dry, sheen.2 * dry)
             # The shine of strands (std.gfx3d.119).
             hair := if combed > 0.0 then strands_at(
                 if runs then own.minus(gfx3d.v3(
@@ -1339,6 +1354,7 @@ fn fill_triangle(
                 sheen: sheen,
                 nap: nap,
                 hair: hair,
+                soak: soak,
             )
             # A graded frame has added what the surface gives off already.
             if grade == none
@@ -2134,6 +2150,7 @@ pub fn draw_deep(
                     cones: cones,
                     many: many,
                     finishes: scene.finishes,
+                    drinks: scene.soaks(item),
                     detail: (if scene.finishes.len() > 0 then scene.detail_scale(h.to_float()) else 0.0),
                     sink: gfx3d.sunk_scale(lm),
                     fringe: fringe,
