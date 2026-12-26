@@ -58,8 +58,7 @@ one machine the last picture is the same.
   backends those for posed meshes, particles, depth of field, smoothing, motion blur and colour grading.
 - A set of effects has a pipeline for each kind of item, on Vulkan: solid, see-through, layered, posed, with a shader of
   the game's own, each with the cut-outs' code and without. Only those the scene's items need are made: 57 for the
-  walk's sets, where all of them were 147. An item of a kind nobody prepared is drawn with the set of every effect, the
-  same picture, and the next frame makes its own. Unprepared, a change of the walk costs 3 or 4 frames that make one
+  walk's sets, where all of them were 147. Unprepared, a change of the walk costs 3 or 4 frames that make one
   each, where 9 frames made 11 (counted with the cloud's software driver).
 - What a cold RTX 3070 waits for (2026-12-26) is its driver, at about 8 us a word of pixel shader: 20 to 105 ms for a
   set's own, 170 to 200 ms for one with every effect. It pays again for the same pixel shader with another blend or
@@ -70,12 +69,21 @@ one machine the last picture is the same.
   needed in play is still made on the drawing task. A cold RTX 3070 waited 1.6 to 1.7 s from opening the GPU to the end
   of the walk's first frame, and 5.5 s before (2026-12-26): 0.7 s to open it with the shaders of every effect (1.5
   before), 0.9 s for the sets (4.0 before). The driver's own time, added up over the tasks, rose from 5.2 to 7.1 s.
+- The set with every effect was the dearest thing in that start and grew with each effect std.gfx3d gained: left out, the
+  RTX 3070's cold wait fell from 1.52 to 0.69 s (45 pipelines for 53, 2026-12-26). A game that calls `prepare` has none
+  since. Its stand-in is the set with all the effects the game named, added together, which is often one of the named
+  sets and then costs nothing. So a lighting nobody named still waits for nothing if its effects were each named, and
+  is drawn with that stand-in for good: no pipeline is made for it in play. Name a lighting that stays on for long, as
+  its own shaders hold less code. One with an effect that was never named waits once.
+- Rejected: the set with every effect made after the first frame. On Vulkan no task may outlive the call that started
+  it, and in play the driver's compiler takes the cores the game needs. `prepare_all` with `any_effect` makes it while
+  loading, for a game that cannot name its effects.
 - The first 20 to 50 frames after five seconds without drawing take 15 ms instead of 6 on that card, warm or cold: its
   clocks fall while it waits. A shorter wait keeps them up.
 - `tools/job3d/ready.ail` prepares and draws each kind of thing in turn and says whether any frame made a pipeline.
 
 What a game does: while it loads, hand `prepare_all` one scene for each set of effects it will turn on, holding one item of
-each kind in play. Run it once with `AIL_3D_LATE_WARN=1`: a frame that
+each kind in play. All in one call: each call that adds effects makes another stand-in. Run it once with `AIL_3D_LATE_WARN=1`: a frame that
 waited names the effects no scene given to `prepare` had. `Renderer.pipelines_made()` read around a frame says the same
 to the program.
 

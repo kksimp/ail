@@ -830,12 +830,17 @@ the passes over the frame that its effects need (std.gfx3d.45, .46, .59, .62,
 effects it uses, so that a game makes them while it loads and no frame waits
 for them. The items count by their kinds, not their number or places: a scene
 with cut-outs, patches, materials, veils, a posed mesh or particles in play is
-prepared with one of each, and an item of a kind it was not told of is drawn
-as in a new set, below. The software renderer
-has nothing to make. Without it nothing
-is lost but time: a GPU that builds its shaders for each set of effects keeps
+prepared with one of each. The software renderer
+has nothing to make. A GPU builds its shaders for each set of effects, and
+those of one set draw every frame that uses no other effect, the same picture.
+So `prepare` also makes one set with all the effects it was told of so far,
+over all calls and scenes, for the kinds of item it was told of: a frame of a
+set nobody named, with effects and items that each were in some scene, is drawn
+with that and waits for nothing. A frame with an effect or a kind of item that
+was in none waits once, for its own shaders. Without any `prepare` nothing
+is lost but time: a GPU keeps
 one set with every effect from the first frame with lamps or shadows, draws
-the first frames of a new set with that, the same picture, and makes those of
+the first frames of a new set with that, and makes those of
 the set's own that its items need a shader a frame. `renderer.pipelines_made()` gives how many
 pipelines the GPU's driver was asked for so far and the milliseconds they
 took added up (0 on the CPU), so a program sees whether a frame waited for
@@ -843,6 +848,8 @@ one; `prepare` makes several at once, and on Vulkan waits less than that sum;
 `renderer.prepare_all(scenes, w, h)` is `prepare` for each of `scenes`, but
 with the shaders of all their sets made at once, so a game that hands over
 its sets together waits less; the pipelines and the pictures are the same;
+with `any_effect: true` it takes every effect there is for named, so that no
+set of effects waits in play, at the price of longer loading;
 the passes that enlarge and sharpen the finished frame (std.gfx3d.99) are made
 by `prepare` when a scene's look sharpens or after `set_upscale` with more
 than 1, by `prepare_all` always on Vulkan, and by both on Metal without

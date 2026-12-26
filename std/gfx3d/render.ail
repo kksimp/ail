@@ -366,29 +366,47 @@ pub fn Renderer.add_environment(mut self, faces List[image.Image]) int
 ## error, once for each such set.
 pub fn Renderer.prepare(mut self, scene gfx3d.Scene, w int, h int) ! RenderError
     requires w > 0 and h > 0
-    self.ready_for([scene], w, h, false)?
+    self.ready_for([scene], w, h, false, false)?
 
 ## `prepare` for each of `scenes`, one for each set of effects a game will turn
 ## on. A GPU's compiler then has the shaders of all of them to work on at once,
 ## so a game waits less than when it calls `prepare` for one after the other.
 ## It also makes the passes that enlarge a smaller frame, which `prepare` makes
 ## only after `set_upscale` with more than 1 (std.gfx3d.99).
-pub fn Renderer.prepare_all(mut self, scenes List[gfx3d.Scene], w int, h int) ! RenderError
+##
+## A set nobody named waits for nothing either when each of its effects is in
+## one of the scenes, only its shaders then have the code of all of them.
+## With `any_effect` that goes for every effect AIL has, at the price of
+## longer loading: for a game that cannot say what it will turn on.
+pub fn Renderer.prepare_all(
+    mut self,
+    scenes List[gfx3d.Scene],
+    w int,
+    h int,
+    any_effect bool = false,
+) ! RenderError
     requires w > 0 and h > 0
-    self.ready_for(scenes, w, h, true)?
+    self.ready_for(scenes, w, h, true, any_effect)?
 
-fn Renderer.ready_for(mut self, scenes List[gfx3d.Scene], w int, h int, enlarges bool) ! RenderError
+fn Renderer.ready_for(
+    mut self,
+    scenes List[gfx3d.Scene],
+    w int,
+    h int,
+    enlarges bool,
+    any_effect bool,
+) ! RenderError
     self.prepared = true
     if found := self.vk
         mut other := found
-        other.prepare(scenes, w, h, enlarges: enlarges) else err
+        other.prepare(scenes, w, h, enlarges: enlarges, any_effect: any_effect) else err
             # What it made before that stays, and the target may be new.
             self.vk = other
             return RenderError(why: err.why)
         self.vk = other
     if gpu := self.gpu
         mut device := gpu
-        device.prepare(scenes, w, h) else err
+        device.prepare(scenes, w, h, any_effect: any_effect) else err
             self.gpu = device
             return RenderError(why: err.why)
         self.gpu = device
