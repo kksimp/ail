@@ -5,7 +5,7 @@
 - **Decided by:** AI (delegated, ADR 0076), on the designer's direction of 2026-12-25
 - **Topic:** graphics
 - **Spec rules:** std.gfx3d.106 ([std-gfx3d.md](../spec/std-gfx3d.md))
-- **Extends:** [ADR 1800](1800-gfx3d-finishes.md) (pixels a metre), [ADR 1692](1692-gfx3d-detail-levels.md) (levels by distance)
+- **Extends:** [ADR 1800](1800-gfx3d-finishes.md) (pixels a metre), [ADR 1692](1692-std-gfx3d.md) (levels by distance)
 
 ## Context
 
