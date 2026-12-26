@@ -375,13 +375,19 @@ fn World.cast(
 ## -z), then for each of `SEE` by `SEE` directions the mean distance seen and
 ## the mean of its square, then 1 while it is in use.
 pub FLOATS := 147
+## Floats `trace` gives for a probe: its six sides twice, without and then with
+## only what comes by way of other probes, the map, and whether it is in use.
+pub TRACED := 165
 ## How often a probe is traced after a change before it rests.
 pub REFINE := 32
 ## The passes a probe further off keeps of what it gathered before a change.
 KEPT := 4
-## The least all eight probes together must weigh for their light to count in
-## full.
+## How well the best of the eight probes around a place must see it for their
+## light to count in full.
 LEAST := 0.02
+## The traces after which a probe's light is shown in full; until then it is
+## mixed with the ambient light it takes the place of.
+ENOUGH := 8
 ## A probe that sees the backs of faces along more than this share of its rays
 ## is buried in something and is not used.
 BURIED := 0.25
@@ -399,6 +405,10 @@ pub struct Probes
     ## What is drawn, and what was last traced, which `settle` moves it to.
     pub shown List[float]
     goal List[float]
+    ## Per probe the 18 floats of its six sides that do not come by way of other
+    ## probes, averaged over the passes. What comes by way of them is taken from
+    ## the newest pass alone, or a room would take very long to reach its light.
+    straight List[float]
     ## The probes to trace, from `next` on, and whether each is among them.
     queue List[int] = []
     next int = 0
@@ -409,6 +419,8 @@ pub struct Probes
     ## How often each probe has been traced since something near it changed,
     ## and those still to be traced again to even out, from `later_next` on.
     passes List[int]
+    ## How often each has been traced at all.
+    times List[int]
     later List[int] = []
     later_next int = 0
     refining List[bool]
@@ -423,16 +435,28 @@ pub fn probes(grids List[Grid]) Probes
     Probes(
         grids: grids,
         starts: starts,
-        shown: [0.0 for _ in 0..total * FLOATS],
+        shown: [(if i % FLOATS == FLOATS - 1 then -1.0 else 0.0) for i in 0..total * FLOATS],
         goal: [0.0 for _ in 0..total * FLOATS],
+        straight: [0.0 for _ in 0..total * 18],
         queue: [i for i in 0..total],
         waiting: [true for _ in 0..total],
         passes: [0 for _ in 0..total],
+        times: [0 for _ in 0..total],
         refining: [false for _ in 0..total],
     )
 
 pub fn Probes.len(self) int
     self.waiting.len()
+
+## How far the probes are from showing their light in full, from 0 to 1: what
+## a loading screen shows while it calls `fill` until this is 1.
+pub fn Probes.ready(self) float
+    mut sum := 0
+    for n in self.times
+        sum += n.min(ENOUGH)
+    if self.len() == 0
+        return 1.0
+    sum.to_float() / (self.len() * ENOUGH).to_float()
 
 ## How many probes wait to be traced.
 pub fn Probes.pending(self) int
@@ -616,10 +640,11 @@ fn Probes.lit(
     graded bool,
     mut deep List[int],
     mut inner List[int],
-) gfx3d.Vec3
+)(gfx3d.Vec3, gfx3d.Vec3)
     normal := gfx3d.v3(m.nx, m.ny, m.nz)
     off := hit.plus(normal.times(0.001 + 0.0001 * m.far))
-    mut got := self.blend(off, normal, sky)
+    again := self.light_at(off, normal, sky, true)
+    mut got := gfx3d.v3(0.0, 0.0, 0.0)
     facing := normal.dot(towards)
     if facing > 0.0
         if world.cast(off, towards, 1.0e6, true, mut deep, mut inner).item < 0
@@ -642,7 +667,7 @@ fn Probes.lit(
     mut albedo := gfx3d.v3(world.paint[p], world.paint[p + 1], world.paint[p + 2])
     if not graded
         albedo = gfx3d.v3(albedo.x.pow(1.0 / 2.2), albedo.y.pow(1.0 / 2.2), albedo.z.pow(1.0 / 2.2))
-    gfx3d.v3(albedo.x * (got.x + glow), albedo.y * (got.y + glow), albedo.z * (got.z + glow))
+    (gfx3d.v3(albedo.x * (got.x + glow), albedo.y * (got.y + glow), albedo.z * (got.z + glow)), gfx3d.v3(albedo.x * again.x, albedo.y * again.y, albedo.z * again.z))
 
 ## The ambient light that reaches `at` on a surface facing `normal`, traced
 ## there with `rays` rays in place of read from the probes around it: what
@@ -684,7 +709,7 @@ pub fn Probes.gather(
             sum = sum.plus(ground.plus(sky.minus(ground).times(0.5 + 0.5 * d.y)))
         elif not m.behind
             hit := from.plus(d.times(m.far))
-            sum = sum.plus(self.lit(
+            straight_, again := self.lit(
                 world,
                 light,
                 m,
@@ -695,7 +720,8 @@ pub fn Probes.gather(
                 graded,
                 mut deep,
                 mut inner,
-            ))
+            )
+            sum = sum.plus(straight_).plus(again)
     sum.times(1.0 / rays.to_float())
 
 ## Traces the probes `ids` against `world` under `scene`'s light, and gives
@@ -725,7 +751,7 @@ pub fn Probes.trace(self, world World, scene gfx3d.Scene, ids List[int]) List[fl
             turned = pass
             rays = turn(all, pass)
         far := step.length() * 2.0
-        mut face := [0.0 for _ in 0..18]
+        mut face := [0.0 for _ in 0..36]
         mut share := [0.0 for _ in 0..6]
         mut mean := [0.0 for _ in 0..SEE * SEE]
         mut square := [0.0 for _ in 0..SEE * SEE]
@@ -734,6 +760,7 @@ pub fn Probes.trace(self, world World, scene gfx3d.Scene, ids List[int]) List[fl
         for d in rays
             m := world.cast(at, d, 1.0e6, false, mut deep, mut inner)
             mut seen := gfx3d.v3(0.0, 0.0, 0.0)
+            mut bounced := gfx3d.v3(0.0, 0.0, 0.0)
             if m.item < 0
                 # The open sky, and the ground's color from below.
                 up := 0.5 + 0.5 * d.y
@@ -742,7 +769,7 @@ pub fn Probes.trace(self, world World, scene gfx3d.Scene, ids List[int]) List[fl
                 behind += 1
             else
                 hit := at.plus(d.times(m.far))
-                seen = self.lit(
+                straight_, again := self.lit(
                     world,
                     light,
                     m,
@@ -754,6 +781,8 @@ pub fn Probes.trace(self, world World, scene gfx3d.Scene, ids List[int]) List[fl
                     mut deep,
                     mut inner,
                 )
+                seen = straight_
+                bounced = again
             for side in 0..6
                 along := if side / 2 == 0 then d.x elif side / 2 == 1 then d.y else d.z
                 w := if side % 2 == 0 then along else 0.0 - along
@@ -763,11 +792,18 @@ pub fn Probes.trace(self, world World, scene gfx3d.Scene, ids List[int]) List[fl
                 face[side * 3] += seen.x * w
                 face[side * 3 + 1] += seen.y * w
                 face[side * 3 + 2] += seen.z * w
+                face[18 + side * 3] += bounced.x * w
+                face[18 + side * 3 + 1] += bounced.y * w
+                face[18 + side * 3 + 2] += bounced.z * w
             met := if m.item < 0 then far else m.far.min(far)
             for t in 0..SEE * SEE
                 mut w := ways[t].dot(d)
-                if w <= 0.6
+                if w <= 0.85
                     continue
+                # Sharp, so that a ray past a wall's edge does not count in a
+                # direction that the wall fills (DDGI takes 50).
+                w = w * w
+                w = w * w
                 w = w * w
                 w = w * w
                 w = w * w
@@ -778,6 +814,10 @@ pub fn Probes.trace(self, world World, scene gfx3d.Scene, ids List[int]) List[fl
             k := if share[side] > 0.0 then 1.0 / share[side] else 0.0
             for c in 0..3
                 out.push(face[side * 3 + c] * k)
+        for side in 0..6
+            k := if share[side] > 0.0 then 1.0 / share[side] else 0.0
+            for c in 0..3
+                out.push(face[18 + side * 3 + c] * k)
         for t in 0..SEE * SEE
             k := if weight[t] > 0.0 then 1.0 / weight[t] else 0.0
             out.push(if weight[t] > 0.0 then mean[t] * k else far)
@@ -790,18 +830,27 @@ pub fn Probes.trace(self, world World, scene gfx3d.Scene, ids List[int]) List[fl
 ## change is averaged in with those before, the oldest counting least, until
 ## the probe has been traced `REFINE` times and rests.
 pub fn Probes.put(mut self, ids List[int], got List[float])
-    requires got.len() == ids.len() * FLOATS
+    requires got.len() == ids.len() * TRACED
     for i, n in ids.enumerate()
         first_ := self.passes[n] == 0
         self.passes[n] += 1
-        # The newer half of the passes, on average.
-        k := 1.0 / (self.passes[n] - self.passes[n] / 2).max(1).to_float()
-        for c in 0..FLOATS - 1
-            j := n * FLOATS + c
-            x := got[i * FLOATS + c]
-            # The first pass after a change replaces what was there.
-            self.goal[j] = if self.passes[n] <= 2 then x else self.goal[j] + (x - self.goal[j]) * k
-        self.goal[n * FLOATS + FLOATS - 1] = got[i * FLOATS + FLOATS - 1]
+        self.times[n] += 1
+        # The newer half of the passes, on average; the first after a change
+        # replaces what was there.
+        half := self.passes[n] - self.passes[n] / 2
+        k := if self.passes[n] <= 2 then 1.0 else 1.0 / half.to_float()
+        from := i * TRACED
+        at := n * FLOATS
+        for c in 0..18
+            j := n * 18 + c
+            self.straight[j] += (got[from + c] - self.straight[j]) * k
+            self.goal[at + c] = self.straight[j] + got[from + 18 + c]
+        # The map of how far it sees comes after the two sets of sides.
+        for c in 18..FLOATS - 1
+            x := got[from + 18 + c]
+            self.goal[at + c] += (x - self.goal[at + c]) * k
+        ripe := self.times[n].min(ENOUGH).to_float() / ENOUGH.to_float()
+        self.goal[at + FLOATS - 1] = got[from + TRACED - 1] * ripe
         if first_
             for c in 0..FLOATS
                 self.shown[n * FLOATS + c] = self.goal[n * FLOATS + c]
@@ -875,7 +924,7 @@ fn Probes.seen_along(self, map int, d gfx3d.Vec3)(float, float)
 ## The light that reaches `p` on a surface facing `n` from the eight probes of
 ## `box` around it, and how much of the place lies in the box, 1 within half a
 ## spacing of its probes and 0 one and a half spacings out.
-fn Probes.from_box(self, box int, p gfx3d.Vec3, n gfx3d.Vec3)(gfx3d.Vec3, float)
+fn Probes.from_box(self, box int, p gfx3d.Vec3, n gfx3d.Vec3, whole bool)(gfx3d.Vec3, float)
     g := self.grids[box]
     step := g.spacing
     # Looked up a little off the surface, so that a wall does not count as
@@ -901,17 +950,20 @@ fn Probes.from_box(self, box int, p gfx3d.Vec3, n gfx3d.Vec3)(gfx3d.Vec3, float)
     tz := (fz - z0.to_float()).max(0.0).min(1.0)
     mut sum := gfx3d.v3(0.0, 0.0, 0.0)
     mut total := 0.0
+    mut ripe := 0.0
+    mut best := 0.0
     for corner in 0..8
         i := (x0 + corner % 2).min(g.nx - 1)
         j := (y0 + corner / 2 % 2).min(g.ny - 1)
         k := (z0 + corner / 4).min(g.nz - 1)
         probe := self.starts[box] + i + g.nx * (j + g.ny * k)
         at := probe * FLOATS
-        if self.shown[at + FLOATS - 1] <= 0.0
+        # 0 for a buried one, under 0 for one not traced yet, else how much of
+        # its light is shown.
+        ready_ := self.shown[at + FLOATS - 1]
+        if ready_ == 0.0
             continue
-        mut w := (if corner % 2 == 1 then tx else 1.0 - tx)
-            * (if corner / 2 % 2 == 1 then ty else 1.0 - ty)
-            * (if corner / 4 == 1 then tz else 1.0 - tz)
+        mut w := 1.0
         where := g.at(probe - self.starts[box])
         # A probe to the side of the surface counts less.
         to := where.minus(p)
@@ -926,7 +978,7 @@ fn Probes.from_box(self, box int, p gfx3d.Vec3, n gfx3d.Vec3)(gfx3d.Vec3, float)
         # DDGI paper).
         from := q.minus(where)
         far := from.length()
-        if far > 0.0
+        if far > 0.0 and ready_ > 0.0
             mean, square := self.seen_along(at + 18, from.times(1.0 / far))
             if far > mean
                 spread := (square - mean * mean).abs().max(0.0001 * least * least)
@@ -935,10 +987,17 @@ fn Probes.from_box(self, box int, p gfx3d.Vec3, n gfx3d.Vec3)(gfx3d.Vec3, float)
                 w = w * (seen * seen * seen).max(0.0)
         # What all but cannot see the place counts for much less still (the
         # DDGI paper's crush), or a leak shows where the others are dim.
+        best = best.max(w)
         if w < 0.2
             w = w * w * w * 25.0
+        # Then by how near it is, a little for one the place is level with.
+        w = w
+            * ((if corner % 2 == 1 then tx else 1.0 - tx) * (if corner / 2 % 2 == 1 then ty else 1.0 - ty) * (if corner / 4 == 1 then tz else 1.0 - tz)).max(0.001)
         if w <= 0.0
             continue
+        total += w
+        w = w * (if whole then 1.0 else ready_.max(0.0))
+        ripe += w
         ax := at + (if n.x >= 0.0 then 0 else 3)
         ay := at + (if n.y >= 0.0 then 6 else 9)
         az := at + (if n.z >= 0.0 then 12 else 15)
@@ -950,18 +1009,25 @@ fn Probes.from_box(self, box int, p gfx3d.Vec3, n gfx3d.Vec3)(gfx3d.Vec3, float)
             sum.y + self.shown[ax + 1] * kx + self.shown[ay + 1] * ky + self.shown[az + 1] * kz,
             sum.z + self.shown[ax + 2] * kx + self.shown[ay + 2] * ky + self.shown[az + 2] * kz,
         )
-        total += w
+    if not (ripe > 0.0)
+        return (gfx3d.v3(0.0, 0.0, 0.0), 0.0)
     # Where every probe around all but cannot see the place, as in a crack, what
     # little one of them leaks through a wall is not made up to a whole light.
-    (sum.times(1.0 / total.max(LEAST)), inside)
+    # Probes not yet traced often enough leave the rest to what is outside.
+    (sum.times((best / LEAST).min(1.0) / ripe), inside * (ripe / total))
 
 ## The ambient light at `p` on a surface facing `n` (a way of length 1):
 ## the probes' where a box holds the place, fading to `outside` past it. Among overlapping boxes the first named counts first.
 pub fn Probes.blend(self, p gfx3d.Vec3, n gfx3d.Vec3, outside gfx3d.Vec3) gfx3d.Vec3
+    self.light_at(p, n, outside, false)
+
+## `blend`; with `whole`, a probe traced only a few times counts in full, which
+## is how light bounces from one to the next while they fill.
+fn Probes.light_at(self, p gfx3d.Vec3, n gfx3d.Vec3, outside gfx3d.Vec3, whole bool) gfx3d.Vec3
     mut sum := gfx3d.v3(0.0, 0.0, 0.0)
     mut left := 1.0
     for box in 0..self.grids.len()
-        got, share := self.from_box(box, p, n)
+        got, share := self.from_box(box, p, n, whole)
         if share <= 0.0
             continue
         take := left.min(share)
@@ -1026,4 +1092,5 @@ pub fn load(data List[u8]) Probes?
     for n in 0..total
         out.waiting[n] = false
         out.passes[n] = REFINE
+        out.times[n] = ENOUGH
     out
