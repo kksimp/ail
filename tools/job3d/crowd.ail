@@ -1,0 +1,63 @@
+## A crowd: `bodies` bodies of `parts` items each with 23 joints, moving every
+## frame, under a sun with shadows in 3 steps. Prints the processor's time of a
+## frame and how often memory was collected.
+
+use std.gc
+use std.gfx3d
+use std.gfx3d.render
+use std.mem
+use std.env
+use std.time
+
+fn main() ! render.RenderError
+    args := env.args()
+    bodies := if args.len() > 0 then (args[0].to_int() else 100) else 100
+    frames := if args.len() > 1 then (args[1].to_int() else 100) else 100
+    mut r := render.open_gpu()?
+    # A mesh for each of a body's ten pieces.
+    mut on := List[int]()
+    for p in 0..10
+        mut part := gfx3d.box(0.2, 0.2, 0.2)
+        for i in 0..part.vertex_count()
+            part.joints.extend([(i + p) % 23, 0, 0, 0])
+            part.weights.extend([1.0, 0.0, 0.0, 0.0])
+        on.push(r.add_mesh(part))
+    mut ground := gfx3d.box(200.0, 0.2, 200.0)
+    floor := r.add_mesh(ground)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 12.0, 24.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 16.0 / 9.0)
+    mut scene := gfx3d.scene(cam, [], 0x203040)
+    scene.light.shadows = true
+    scene.light.shadow_reach = 96.0
+    scene.light.shadow_steps = 3
+    mut items := [gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0x406040)]
+    for b in 0..bodies
+        pose := [gfx3d.identity() for _ in 0..23]
+        for p in 0..10
+            at := gfx3d.v3(
+                (b % 20).to_float() - 10.0,
+                0.3 + p.to_float() * 0.15,
+                (b / 20).to_float() - 4.0,
+            )
+            items.push(gfx3d.Instance(mesh: on[p], at: at, color: 0xd0a080, pose: pose))
+    scene.items = items
+    mut held := gc.stats()
+    mut spent := 0
+    mut cpu := 0.0
+    unsafe
+        buffer := mem.alloc(64 * 36 * 4, 0.to_u8())
+        for f in 0..frames + 3
+            if f == 3
+                held = gc.stats()
+                spent = 0
+                cpu = 0.0
+            # Moved in place, so that what is counted is the renderer's.
+            for i in 1..scene.items.len()
+                scene.items[i].at.y += if (f + i / 10) % 7 == 0 then -0.06 else 0.01
+            from := time.mono_ns()
+            r.render_to(scene, 64, 36, buffer)?
+            spent += time.mono_ns() - from
+            if t := r.timings()
+                cpu += t.cpu_ms
+    now := gc.stats()
+    runs := (now.get("collections") else 0) - (held.get("collections") else 0)
+    print("{bodies * 10 + 1} items: call {spent.to_float() / frames.to_float() / 1000000.0:.2} ms, renderer cpu {cpu / frames.to_float():.2} ms, {runs} collections in {frames} frames")
