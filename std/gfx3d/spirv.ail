@@ -887,6 +887,11 @@ fn mesh_fragment(
             lamps.sunk = thick
             lamps.sheen = shiny
             lamps.nap = napped
+            lamps.skin_on = emit(mut m, 186, d.bool_t, [some, b.zero])
+            lamps.cloth_on = emit(mut m, 186, d.bool_t, [
+                emit(mut m, 148, b.float_t, [shiny, emit(mut m, 80, b.v3, [b.one, b.one, b.one])]),
+                b.zero,
+            ])
         wet = b.zero
         if lamps.cover
             lamps.open = rain_open(mut m, b, d, lamps, glsl)
@@ -1315,7 +1320,18 @@ fn mesh_fragment(
         # Cloth (std.gfx3d.102): what its fibres send to the eye of the
         # sun's and the lamps' light is taken from what the surface's own
         # color gets.
-        lamps.kept = sheen_keep(mut m, b, lamps, glsl, unit)
+        fin_pre := m.id()
+        cloth_yes := m.id()
+        fin_done := m.id()
+        m.op(249, [fin_pre])
+        m.op(248, [fin_pre])
+        m.op(247, [fin_done, 0])
+        m.op(250, [lamps.cloth_on, cloth_yes, fin_done])
+        m.op(248, [cloth_yes])
+        keeps := sheen_keep(mut m, b, lamps, glsl, unit)
+        m.op(249, [fin_done])
+        m.op(248, [fin_done])
+        lamps.kept = emit(mut m, 245, b.float_t, [b.one, fin_pre, keeps, cloth_yes])
         added = emit(mut m, 133, b.float_t, [added, lamps.kept])
     sun := emit(mut m, 61, b.v3, [in_sun])
     mut ambient := emit(mut m, 61, b.v3, [in_ambient])
@@ -1331,6 +1347,14 @@ fn mesh_fragment(
     if lit and lamps.finishes
         # Skin (std.gfx3d.92): the sun's light begins past the edge of its
         # shadow. `dir` holds the sun's strength as its length.
+        skin_pre := m.id()
+        skin_yes := m.id()
+        skin_done := m.id()
+        m.op(249, [skin_pre])
+        m.op(248, [skin_pre])
+        m.op(247, [skin_done, 0])
+        m.op(250, [lamps.skin_on, skin_yes, skin_done])
+        m.op(248, [skin_yes])
         strength := emit(mut m, 12, b.float_t, [glsl, 66, dir])
         level_at := emit(mut m, 136, b.float_t, [facing, emit(mut m, 12, b.float_t, [
             glsl,
@@ -1345,7 +1369,10 @@ fn mesh_fragment(
             emit(mut m, 133, b.float_t, [share, lamps.wraps]),
             lamps.kept,
         ])])
-        total = emit(mut m, 129, b.v3, [total, emit(mut m, 133, b.v3, [sun, counted])])
+        round_total := emit(mut m, 129, b.v3, [total, emit(mut m, 133, b.v3, [sun, counted])])
+        m.op(249, [skin_done])
+        m.op(248, [skin_done])
+        total = emit(mut m, 245, b.v3, [total, skin_pre, round_total, skin_yes])
     # OpImageSampleImplicitLod is 87; OpFMul of vectors 133.
     uv := emit(mut m, 61, v2, [in_uv])
     texel := if layered
@@ -1987,6 +2014,10 @@ struct Lamps
     ## What the surface's own color keeps of the sun's and the lamps' light
     ## under that shine (`sheen_keep`).
     kept int = 0
+    ## Whether the fragment has skin's wrap, and cloth's shine, at all: the
+    ## work of each is in a branch not taken without (bools).
+    skin_on int = 0
+    cloth_on int = 0
     cover bool = false
     open int = 0
     cover_t int = 0
@@ -3757,10 +3788,16 @@ fn lamp_light(
         fade = emit(mut m, 133, b.float_t, [fade, emit(mut m, 133, b.float_t, [within, within])])
     color := emit(mut m, 142, b.v3, [emit(mut m, 79, b.v3, [given, given, 0, 1, 2]), fade])
     sum := emit(mut m, 61, b.v3, [l.added])
-    mut lit_now := emit(mut m, 142, b.v3, [color, lit_side])
+    lit_now := emit(mut m, 142, b.v3, [color, lit_side])
+    m.op(62, [l.added, emit(mut m, 129, b.v3, [sum, lit_now])])
     if l.finishes
         # Skin (std.gfx3d.92): the lamp's light begins past the edge of its
         # shadow; what comes through from behind is added as before.
+        soft := m.id()
+        after := m.id()
+        m.op(247, [after, 0])
+        m.op(250, [l.skin_on, soft, after])
+        m.op(248, [soft])
         came := emit(mut m, 133, b.float_t, [other_side, through])
         round := emit(mut m, 129, b.v3, [
             wrapped(mut m, b, l, glsl, facing),
@@ -3771,8 +3808,9 @@ fn lamp_light(
             emit(mut m, 131, b.v3, [round, flat]),
             l.wraps,
         ])])
-        lit_now = emit(mut m, 133, b.v3, [color, chosen])
-    m.op(62, [l.added, emit(mut m, 129, b.v3, [sum, lit_now])])
+        m.op(62, [l.added, emit(mut m, 129, b.v3, [sum, emit(mut m, 133, b.v3, [color, chosen])])])
+        m.op(249, [after])
+        m.op(248, [after])
     halfway := emit(mut m, 129, b.v3, [toward, sight])
     high := highlight(mut m, b, d, l, glsl, unit, halfway, gloss)
     facing_it := emit(mut m, 186, d.bool_t, [facing, b.zero])
@@ -3782,12 +3820,19 @@ fn lamp_light(
     m.op(62, [l.mirrored, emit(mut m, 129, b.v3, [was, emit(mut m, 142, b.v3, [color, k])])])
     if l.finishes
         # Cloth's shine (std.gfx3d.102).
+        worn := m.id()
+        bare := m.id()
+        m.op(247, [bare, 0])
+        m.op(250, [l.cloth_on, worn, bare])
+        m.op(248, [worn])
         shine_k := sheen_share(mut m, b, l, glsl, unit, toward, sight)
         shine_was := emit(mut m, 61, b.v3, [l.mirrored])
         m.op(62, [l.mirrored, emit(mut m, 129, b.v3, [shine_was, emit(mut m, 133, b.v3, [
             color,
             emit(mut m, 142, b.v3, [l.sheen, shine_k]),
         ])])])
+        m.op(249, [bare])
+        m.op(248, [bare])
     if l.material
         tint_k, plain_k := material_shares(mut m, b, l, glsl, unit, toward, sight)
         plain_was := emit(mut m, 61, b.v3, [l.mirrored])
@@ -3825,19 +3870,25 @@ fn lamp_light(
     if l.finishes
         from_lamps = emit(mut m, 142, b.v3, [from_lamps, l.kept])
     extra := emit(mut m, 133, b.v3, [rgb, from_lamps])
-    mut mirror := emit(mut m, 129, b.v3, [emit(mut m, 61, b.v3, [l.mirrored]), glint])
     if l.finishes
         # Cloth's shine in the sun (std.gfx3d.102), as shadowed as its light.
+        worn := m.id()
+        bare := m.id()
+        m.op(247, [bare, 0])
+        m.op(250, [l.cloth_on, worn, bare])
+        m.op(248, [worn])
         shine_k := sheen_share(mut m, b, l, glsl, unit, emit(mut m, 127, b.v3, [sun]), sight)
-        mirror = emit(mut m, 129, b.v3, [mirror, emit(mut m, 133, b.v3, [sun_color, emit(
-            mut m,
-            142,
-            b.v3,
-            [l.sheen, emit(mut m, 133, b.float_t, [
+        sheen_was := emit(mut m, 61, b.v3, [l.mirrored])
+        m.op(62, [l.mirrored, emit(mut m, 129, b.v3, [sheen_was, emit(mut m, 133, b.v3, [
+            sun_color,
+            emit(mut m, 142, b.v3, [l.sheen, emit(mut m, 133, b.float_t, [
                 emit(mut m, 133, b.float_t, [strength, share]),
                 shine_k,
-            ])],
-        )])])
+            ])]),
+        ])])])
+        m.op(249, [bare])
+        m.op(248, [bare])
+    mut mirror := emit(mut m, 129, b.v3, [emit(mut m, 61, b.v3, [l.mirrored]), glint])
     if l.material
         # The sun's highlight on a material, as shadowed as its light.
         tint_k, plain_k := material_shares(
