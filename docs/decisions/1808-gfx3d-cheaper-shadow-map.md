@@ -29,7 +29,9 @@ shader once for each square, though only the farthest one shows it.
 - **`Light.shadow_turns`** (std.gfx3d.104): the farther squares are drawn in
   turn, each held one read as drawn by scaling and moving the farthest
   square's place, so no shader changes. The map's direction of the sun is
-  held for about 0.05 degrees, so a slowly moving sun still saves; off by
+  held for about 0.05 degrees under a high sun (less by the square of the sine of
+  its height, since a low sun's long shadows would jump), so a slowly moving sun
+  still saves; off by
   default, since a mover's shadow far off is late.
 
 ## Rejected

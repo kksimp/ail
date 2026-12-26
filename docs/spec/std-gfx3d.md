@@ -2393,8 +2393,9 @@ of squares, the reach, the casting lamps, the meshes, pictures or number of
 items change; one when the camera has gone an eighth of its half width from
 its middle; and one but the farthest when a caster over it moved or bends.
 The map is drawn along one direction of the sun until the sun has turned so
-far that a thing 10 high casts its shadow a texel of the nearest square away,
-then along the new one, every square again; the light on surfaces follows the
+far that the end of a shadow cast by a thing 10 high would move a texel of the
+nearest square (less the lower the sun stands: in the square of the sine of its
+height over the ground), then along the new one, every square again; the light on surfaces follows the
 sun at once. In the farthest square a moving thing's shadow may be a frame or
 two late, and wind (std.gfx3d.42) does not redraw a square. The CPU's
 renderer draws every square every frame. `scene.turn_squares` is what the

@@ -7,7 +7,8 @@
 ## With the word `lumps` each crown casts by a few closed blocks in its place
 ## (std.gfx3d.103).
 ## With `turns` the farther squares are drawn every second frame
-## (std.gfx3d.104).
+## (std.gfx3d.104). With `day` the sun crosses the sky once in 20 minutes at 60
+## frames a second, from 45 degrees up; with `dusk` the same from 5 degrees.
 ## Printed: the shadow map's and the card's mean milliseconds, the CPU's, and
 ## the last frame's pixels as one number. `AIL_3D_KEEP=FILE` writes that frame's
 ## bytes (`tools/job3d/apart.py`). `AIL_3D_CLOCKS=1` also prints what each
@@ -97,6 +98,13 @@ fn mean(values List[float]) float
         return 0.0
     values.sum() / values.len().to_float()
 
+## The value `share` of the way up `values` in rising order.
+fn ranked(values List[float], share float) float
+    if values.len() == 0
+        return 0.0
+    sorted := values.sorted()
+    sorted[(share * (sorted.len() - 1).to_float() + 0.5).to_int()]
+
 fn main() ! render.RenderError
     args := env.args()
     trees := if args.len() > 0 then (args[0].to_int() else 500) else 500
@@ -143,6 +151,9 @@ fn main() ! render.RenderError
         light: light,
         background: 0x9db8d0,
     )
+    low := words.contains("dusk")
+    moving := low or words.contains("day")
+    up := if low then 0.0873 else 0.7854
     mut shadows := List[float]()
     mut gpus := List[float]()
     mut cpus := List[float]()
@@ -153,6 +164,13 @@ fn main() ! render.RenderError
             eye := gfx3d.v3(4.0 * t.sin(), 2.0, 4.0 * t.cos())
             look := gfx3d.v3(eye.x - t.cos() * 4.0, 2.5, eye.z + t.sin() * 4.0)
             scene.camera = gfx3d.camera(eye, look, 65.0, w.to_float() / h.to_float())
+            if moving
+                round := 0.7 + f.to_float() * 6.283185 / (1200.0 * 60.0)
+                scene.light.dir = gfx3d.v3(
+                    up.cos() * round.cos(),
+                    0.0 - up.sin(),
+                    up.cos() * round.sin(),
+                )
             r.render_to(scene, w, h, dst)?
             if f >= 5
                 if times := r.timings()
@@ -164,6 +182,7 @@ fn main() ! render.RenderError
             sum = (sum * 31 + dst.offset(at).read().to_int()) % 1000000007
         print("{r.backend()}: {trees} trees, {w}x{h}, {frames} frames")
         print("shadow map {mean(shadows):.2} ms, card {mean(gpus):.2} ms, cpu {mean(cpus):.2} ms")
+        print("shadow map by frame: middle {ranked(shadows, 0.5):.2}, worst 1 in 20 {ranked(shadows, 0.95):.2}, worst {ranked(shadows, 1.0):.2} ms; card worst 1 in 20 {ranked(gpus, 0.95):.2}, worst {ranked(gpus, 1.0):.2} ms")
         print("last frame's pixels: {sum}")
         if keep := env.get("AIL_3D_KEEP")
             mut raw := List[u8]()
