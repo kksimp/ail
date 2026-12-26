@@ -2465,18 +2465,25 @@ that what faces the light is lit as without; 0 where `c <= -w[j]`; and
 `(c + w[j])^2 / (4 * w[j])` between. `w` is the scatter as three numbers
 from 0 to 1, times the finish's share of the place and times `finish_share`
 there (`Scene.scatter_at`). With red furthest, skin turns red where light
-gives way to shadow; about `0x99402a` suits it. A scatter near 0 is the
-plain picture. Far away `w` is 0 and the surface is the plain material to
-the bit. The highlight, the sky's light and what an item lets `through` are
-as before. The wrapped light is shadowed as the light's shadow map says,
-with the place asked about moved towards the light by `Finish.thick` metres
-(0.25 by default) for each unit that `c` is under 0, and not at all where
-the surface faces the light: the thing that wears the finish, about that
-thick, does not keep its own wrapped light off, whatever is farther
-towards the light does, and a shadow cast on the lit side has the same edge
-for the wrapped light as for the plain. The
-three renderers draw the same picture. Light that passes through thin parts
-is not part of this rule. *(ADR 1804, ADR 1820)*
+gives way to shadow; `0x7a3320` is a good start (`0x99402a` is strong on a
+face wholly in shade, `0x591f0f` faint). The red is a band and not a line:
+at the edge a channel gets a quarter of its `w`, halfway along its reach a
+quarter of that, and it ends where `c` is `-w`, with red `0x7a` 29 degrees
+past the edge. On a head lit from the side that band is much of the shaded
+part in sight, so the whole of it looks warmer; what faces further away,
+and a shadow cast on the lit side, get none, and the light that comes from
+all around is not colored. A smaller red makes the band narrower and
+weaker together. A scatter near 0 is the plain picture. Far away `w` is 0 and
+the surface is the plain material to the bit. The highlight, the sky's light
+and what an item lets `through` are as before. The wrapped light is shadowed as
+the light's shadow map says, with the place asked about moved towards the light
+by `Finish.thick` metres (0.25 by default) for each unit that `c` is under 0,
+and not at all where the surface faces the light: the thing that wears the
+finish, about that thick, does not keep its own wrapped light off, whatever is
+farther towards the light does, and a shadow cast on the lit side has the same
+edge for the wrapped light as for the plain. The three renderers draw the same
+picture. Light that passes through thin parts is not part of this rule. *(ADR
+1804, ADR 1820)*
 
 ```ail rules=std.gfx3d.92
 use std.gfx3d

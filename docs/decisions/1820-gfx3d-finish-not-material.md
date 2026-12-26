@@ -45,7 +45,8 @@ the change was merged. Three things were wrong:
    plain light and adds no line. `SKIN_MARGIN` is gone.
 4. **Advice.** With the new curve a scatter needs to be larger than before
    for the same red at the edge (`w / 4` there, against `w / (1 + w)`):
-   about `0x99402a` for skin.
+   `0x7a3320` to start with for skin; on a game's heads `0x99402a` was a
+   little strong in full shade and `0x591f0f` faint.
 
 ## Rejected alternatives
 
