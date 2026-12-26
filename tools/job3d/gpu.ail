@@ -4512,6 +4512,67 @@ fn lean() ! render.RenderError
         same = same and kept.render(windy, 64, 64)?.pixels == less.render(windy, 64, 64)?.pixels
     print("saving memory: the same in the wind {same}")
 
+## A renderer that keeps no mesh for picking (std.gfx3d.138) draws what a whole
+## one does: a bent mesh, a swaying one, an empty one, one that hides what
+## lies behind it, and a mesh replaced afterwards.
+fn husked() ! render.RenderError
+    mut bent := gfx3d.box(0.8, 0.8, 0.8)
+    for i in 0..bent.vertex_count()
+        bent.joints.extend([i % 2, 0, 0, 0])
+        bent.weights.extend([1.0, 0.0, 0.0, 0.0])
+    meshes := [
+        gfx3d.box(12.0, 0.4, 12.0),
+        bent,
+        gfx3d.crown(0.7, 1.4, 30, 0.4),
+        gfx3d.empty_mesh(),
+        gfx3d.box(3.0, 3.0, 0.3).hiding_all(),
+    ]
+    mut kept := render.open_gpu()?
+    mut less := render.open_gpu()?
+    less.save_memory(picking: false)
+    for mesh in meshes
+        _ := kept.add_mesh(mesh)
+        _ := less.add_mesh(mesh)
+    cam := gfx3d.camera(gfx3d.v3(1.0, 3.0, 8.0), gfx3d.v3(0.0, 0.5, 0.0), 50.0, 1.0)
+    mut up := gfx3d.identity()
+    up.m[13] = 0.6
+    items := [
+        gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, -0.2, 0.0), color: 0x808070),
+        gfx3d.Instance(
+            mesh: 1,
+            at: gfx3d.v3(-2.0, 0.8, 1.0),
+            color: 0xd04040,
+            pose: [gfx3d.identity(), up],
+        ),
+        gfx3d.Instance(mesh: 2, at: gfx3d.v3(2.0, 1.2, 0.5), color: 0x40a040, sway: 0.4),
+        gfx3d.Instance(mesh: 3, at: gfx3d.v3(0.0, 1.0, 0.0), color: 0xffffff),
+        gfx3d.Instance(mesh: 4, at: gfx3d.v3(0.0, 1.5, 0.0), color: 0x4060c0),
+        gfx3d.Instance(
+            mesh: 1,
+            at: gfx3d.v3(0.3, 0.8, -2.0),
+            color: 0xffff00,
+            pose: [gfx3d.identity(), up],
+        ),
+    ]
+    mut scene := gfx3d.scene(cam, items, 0x102030)
+    scene.light.shadows = true
+    scene.wind = gfx3d.v3(1.0, 0.0, 0.5)
+    mut apart := 0
+    for round in 0..2
+        for f in 0..3
+            scene.time = 0.4 * f.to_float()
+            a := kept.render(scene, 128, 128)?
+            b := less.render(scene, 128, 128)?
+            for y in 0..128
+                for x in 0..128
+                    if a.pixel(x, y) != b.pixel(x, y)
+                        apart += 1
+        if round == 0
+            for k, mesh in [(1, gfx3d.box(0.8, 1.6, 0.8)), (4, gfx3d.box(2.0, 2.0, 0.3))]
+                kept.update_mesh(k, mesh)?
+                less.update_mesh(k, mesh)?
+    print("saving memory without picking: {apart} pixels unlike a whole renderer's {apart == 0}")
+
 fn main() ! render.RenderError
     mut gpu := render.open_gpu()?
     print(gpu.backend())
@@ -4560,6 +4621,7 @@ fn main() ! render.RenderError
     stood_in(mut gpu, mut cpu)?
     packed_pictures()?
     lean()?
+    husked()?
     lamp_shadowed(mut gpu, mut cpu)?
     haloed(mut gpu, mut cpu)?
     reflected(mut gpu, mut cpu)?
