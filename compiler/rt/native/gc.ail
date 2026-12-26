@@ -791,12 +791,14 @@ fn gc_tune(goal_mb int, growth int)
 ## allows have been allocated since the last collection, else do nothing.
 ## True when it collected. With threads it takes the allocation lock as a
 ## refill does, so the collection stops the others the usual way.
+## A low-pause build starts a mark instead (`gc_hint_run`, ADR 1874).
 fn gc_hint() bool
     goal := hs(H_THRESH)
     if goal <= 0 or hs(H_ALLOCD) * 2 < goal
         return false
+    mut ran := true
     if load64(global(MULTI)) == 0
-        gc_collect()
+        ran = gc_hint_run()
     else
         lock(global(ALLOC_LOCK))
         atomic_store(global(ALLOC_OWNER), thread_id())
@@ -805,10 +807,23 @@ fn gc_hint() bool
             atomic_store(global(ALLOC_OWNER), 0)
             unlock(global(ALLOC_LOCK))
             return false
-        gc_collect()
+        ran = gc_hint_run()
         atomic_store(global(ALLOC_OWNER), 0)
         unlock(global(ALLOC_LOCK))
-    hset(HG_HINTS, hs(HG_HINTS) + 1)
+    if ran
+        hset(HG_HINTS, hs(HG_HINTS) + 1)
+    ran
+
+## The collection a hint asks for. Beside a low-pause build's program only its start is a
+## stop: the mark goes on as one that the goal started (gc_inc.ail). While a mark runs or the
+## last sweep still owes pages the hint does nothing, since either would have to end in a stop.
+fn gc_hint_run() bool
+    if hs(H_GCMODE) == 1
+        if hs(H_MARKING) != 0 or hs(H_SWTOP) != 0
+            return false
+        if gc_inc_start(hs(H_ALLOCD))
+            return true
+    gc_collect()
     true
 
 ## `gc.stats()` (mem.gc.8): the collector's counters as a `Map[str, int]`:

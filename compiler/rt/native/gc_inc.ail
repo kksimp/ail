@@ -55,7 +55,7 @@ H_IWLAST := 445
 ## may not be queued anywhere yet, so the mark is not idle.
 H_IBUSY := 449
 
-## 1 for a mark that began with a quiet pool: its debt is `gc_inc_due` (ADR 1764).
+## 1 for a mark that began with a quiet pool, or found one later (ADR 1873): its debt is `gc_inc_due` (ADR 1764).
 H_IQUIET := 509
 
 GI_TIMED := 16
@@ -761,6 +761,15 @@ fn gc_inc_pay()
     m := heap_state()
     if hs(H_MARKING) == 0
         return
+    # A mark that began with a busy pool goes on as a quiet one once workers are idle (ADR
+    # 1873): from here the work all threads have done counts, and the schedule is a quarter
+    # as steep (`gc_inc_start`). One thread wins the swap; another that reads the old ratio
+    # beside the new flag owes at most what it would have owed.
+    if hs(H_IQUIET) == 0
+        and atomic_load(m + 8 * H_IOWED) >= GI_SLICE_MIN
+        and gc_pool_quiet()
+        and atomic_cas(m + 8 * H_IQUIET, 0, 1) == 0
+        hset(H_IRATIO, (hs(H_IRATIO) / 4).max(16))
     quiet := hs(H_IQUIET) != 0
     owed := if quiet then gc_inc_due() else atomic_load(m + 8 * H_IOWED)
     if owed < GI_SLICE_MIN
