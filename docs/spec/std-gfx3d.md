@@ -2328,7 +2328,11 @@ first draws it so. The picture is the same either way. *(ADR 1736, ADR 1791)*
 
 **std.gfx3d.94** — `std.gfx3d.probes` holds light that has bounced. `grid(origin,
 spacing, nx, ny, nz)` is a box of evenly spaced probes and `probes(grids)` the
-probes of at most 4 boxes. `world(meshes, scene)` is what their rays meet: the
+probes of at most 4 boxes. `inside(lo, hi, spacing)` is the box for the room
+whose air lies from `lo` to `hi`, its outer probes a quarter of `spacing` inside
+the walls. A cell whose eight probes are traced and see one another takes their
+light by nearness alone; elsewhere each probe also counts by whether the surface
+faces it and whether something stands between. `world(meshes, scene)` is what their rays meet: the
 scene's items that are not see-through, posed or swaying; build it again when
 one of them moves. `fill(world, scene, most)` traces up to `most` waiting
 probes under the scene's sun, sky, lamps and glows, and `settle(dt)` moves what

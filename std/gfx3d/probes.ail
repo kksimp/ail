@@ -25,6 +25,24 @@ pub fn grid(origin gfx3d.Vec3, spacing gfx3d.Vec3, nx int, ny int, nz int) Grid
     requires nx > 0 and ny > 0 and nz > 0
     Grid(origin: origin, spacing: spacing, nx: nx, ny: ny, nz: nz)
 
+## A box of probes for the room whose air lies from `lo` to `hi`: the outer
+## probes stand a quarter of `spacing` inside its walls, so that none is in one
+## and nearly every cell is clean, and they are at most `spacing` apart, two at
+## least each way.
+pub fn inside(lo gfx3d.Vec3, hi gfx3d.Vec3, spacing float) Grid
+    requires spacing > 0.0 and hi.x > lo.x and hi.y > lo.y and hi.z > lo.z
+    x0, dx, nx := along(lo.x, hi.x, spacing)
+    y0, dy, ny := along(lo.y, hi.y, spacing)
+    z0, dz, nz := along(lo.z, hi.z, spacing)
+    grid(gfx3d.v3(x0, y0, z0), gfx3d.v3(dx, dy, dz), nx, ny, nz)
+
+## The first probe, the step and the count of `inside` along one way.
+fn along(lo float, hi float, spacing float)(float, float, int)
+    margin := (spacing * 0.25).min((hi - lo) * 0.25)
+    span := hi - lo - 2.0 * margin
+    steps := (span / spacing - 0.000001).ceil().to_int().max(1)
+    (lo + margin, span / steps.to_float(), steps + 1)
+
 pub fn Grid.len(self) int
     self.nx * self.ny * self.nz
 
@@ -1108,15 +1126,18 @@ fn Probes.from_box(self, box int, p gfx3d.Vec3, n gfx3d.Vec3, whole bool)(gfx3d.
             continue
         mut w := 1.0
         where := g.at(probe - self.starts[box])
-        # A probe to the side of the surface counts less.
         to := where.minus(p)
+        # One well behind the surface's own plane, as past a wall, counts not
+        # at all, and nothing more of it is read.
+        if to.dot(n) <= -0.15 * least
+            continue
+        # A probe to the side of the surface counts less.
         away := to.length()
         if away > 0.0
             half := 0.5 + 0.5 * to.dot(n) / away
             w = w * (half * half + 0.05)
-        # One behind the surface's own plane, as past a wall, counts not at
-        # all: next to none, so that a place with no other still has a light.
-        w = w * (1.0 + to.dot(n) / (0.15 * least)).max(0.000001).min(1.0)
+        # One a little behind the plane counts in part.
+        w = w * (1.0 + to.dot(n) / (0.15 * least)).max(0.0).min(1.0)
         # And one that something stands between (the Chebyshev test of the
         # DDGI paper).
         from := q.minus(where)

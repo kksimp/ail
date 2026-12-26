@@ -6522,10 +6522,21 @@ fn probed_function(mut m Module, b Base, d Depth, r Probed, glsl int)
     away := s.max(mut m, emit(mut m, 12, f, [glsl, 66, to_v]), c[6])
     far := s.max(mut m, emit(mut m, 12, f, [glsl, 66, from_v]), c[6])
     lean := emit(mut m, 148, f, [to_v, way])
+    # Well behind the surface's own plane, as past a wall: nothing more of the
+    # probe is read. OpFOrdLessThanEqual is 188, the continue a branch to the
+    # loop's step.
+    past := emit(mut m, 188, d.bool_t, [lean, emit(mut m, 127, f, [s.mul(mut m, c[4], least)])])
+    ahead := m.id()
+    skip := m.id()
+    m.op(247, [ahead, 0])
+    m.op(250, [past, skip, ahead])
+    m.op(248, [skip])
+    m.op(249, [c_step])
+    m.op(248, [ahead])
     half := s.add(mut m, c[2], s.mul(mut m, c[2], s.div(mut m, lean, away)))
     mut w := s.add(mut m, s.mul(mut m, half, half), c[3])
     behind := s.add(mut m, b.one, s.div(mut m, lean, s.mul(mut m, c[4], least)))
-    w = s.mul(mut m, w, s.min(mut m, s.max(mut m, behind, c[5]), b.one))
+    w = s.mul(mut m, w, s.min(mut m, s.max(mut m, behind, b.zero), b.one))
     # The Chebyshev test, with the map's four texels around the way to `q`.
     dir := emit(mut m, 142, b.v3, [from_v, s.div(mut m, b.one, far)])
     dx := s.part(mut m, dir, 0)
