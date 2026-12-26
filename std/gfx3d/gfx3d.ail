@@ -512,20 +512,23 @@ pub fn Mesh.runs(self) bool
 pub fn posed_bounds(low Vec3, high Vec3, pose List[Mat4])(Vec3, Vec3)
     if pose.len() == 0
         return (low, high)
-    mut a := v3(1.0e30, 1.0e30, 1.0e30)
-    mut b := v3(-1.0e30, -1.0e30, -1.0e30)
-    for joint in pose
-        m := joint.m
-        for corner in 0..8
-            x := if corner % 2 == 0 then low.x else high.x
-            y := if corner / 2 % 2 == 0 then low.y else high.y
-            z := if corner / 4 == 0 then low.z else high.z
-            px := m[0] * x + m[4] * y + m[8] * z + m[12]
-            py := m[1] * x + m[5] * y + m[9] * z + m[13]
-            pz := m[2] * x + m[6] * y + m[10] * z + m[14]
-            a = v3(a.x.min(px), a.y.min(py), a.z.min(pz))
-            b = v3(b.x.max(px), b.y.max(py), b.z.max(pz))
-    (a, b)
+    # Plain numbers: a `Vec3` for each corner of each joint was most of what
+    # a frame of a crowd allocated. The least of a sum over the box's corners
+    # is the sum of the least of each part.
+    mut lx := 1.0e30
+    mut ly := 1.0e30
+    mut lz := 1.0e30
+    mut hx := -1.0e30
+    mut hy := -1.0e30
+    mut hz := -1.0e30
+    for k in 0..pose.len()
+        lx = lx.min((pose[k].m[0] * low.x).min(pose[k].m[0] * high.x) + (pose[k].m[4] * low.y).min(pose[k].m[4] * high.y) + (pose[k].m[8] * low.z).min(pose[k].m[8] * high.z) + pose[k].m[12])
+        ly = ly.min((pose[k].m[1] * low.x).min(pose[k].m[1] * high.x) + (pose[k].m[5] * low.y).min(pose[k].m[5] * high.y) + (pose[k].m[9] * low.z).min(pose[k].m[9] * high.z) + pose[k].m[13])
+        lz = lz.min((pose[k].m[2] * low.x).min(pose[k].m[2] * high.x) + (pose[k].m[6] * low.y).min(pose[k].m[6] * high.y) + (pose[k].m[10] * low.z).min(pose[k].m[10] * high.z) + pose[k].m[14])
+        hx = hx.max((pose[k].m[0] * low.x).max(pose[k].m[0] * high.x) + (pose[k].m[4] * low.y).max(pose[k].m[4] * high.y) + (pose[k].m[8] * low.z).max(pose[k].m[8] * high.z) + pose[k].m[12])
+        hy = hy.max((pose[k].m[1] * low.x).max(pose[k].m[1] * high.x) + (pose[k].m[5] * low.y).max(pose[k].m[5] * high.y) + (pose[k].m[9] * low.z).max(pose[k].m[9] * high.z) + pose[k].m[13])
+        hz = hz.max((pose[k].m[2] * low.x).max(pose[k].m[2] * high.x) + (pose[k].m[6] * low.y).max(pose[k].m[6] * high.y) + (pose[k].m[10] * low.z).max(pose[k].m[10] * high.z) + pose[k].m[14])
+    (v3(lx, ly, lz), v3(hx, hy, hz))
 
 ## One drawing of a mesh in a frame: `mesh` is the handle the renderer gave it.
 ## The mesh is scaled by `scale` (1 on each axis when `none`), rolled `roll`
