@@ -56,6 +56,10 @@ color, mostly blue, and in the evening it left the clouds mauve in a golden sky.
 
 Any scene with `thick` runs the frame in parts, with the depths kept, as ambient
 occlusion does. Particles and other see-through items are drawn over the clouds.
+On the RTX 3070 the clouds cost a frame 0.3 to 0.4 ms at 1920x1080 and 0.7 ms at
+2560x1440.
+The sides of a live environment ([ADR 1845](1845-gfx3d-live-environment.md)) hold
+them too, so a car mirrors them: at most 0.1 ms a side there on the same card.
 Published values for the light through clouds (two lobes of scattering, more
 light than the straight way lets through) are used as formulas; no code is
 taken from elsewhere.
