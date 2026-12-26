@@ -116,12 +116,12 @@ fn clip_near(tri List[Corner]) List[Corner]
             out.push(cut(a, b))
     out
 
-fn byte_of(v float) u8
+fn byte_of(v float, grain float = 0.5) u8
     if v <= 0.0
         return 0.to_u8()
     if v >= 1.0
         return 255.to_u8()
-    (v * 255.0 + 0.5).to_int().to_u8()
+    (v * 255.0 + grain).to_int().to_u8()
 
 ## The share of 9 texels around `s` from which the light is seen, when the
 ## light adds `lambert` to the surface there (std.gfx3d.14). `slots` is
@@ -441,6 +441,7 @@ fn shade(
     start float = 0.5,
     cones List[float] = [],
     many List[float] = [],
+    grain float = 0.5,
 )(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
     # Light on the far side comes through by the item's `through` (std.gfx3d.55).
@@ -559,11 +560,14 @@ fn shade(
                             gfx3d.Tone.Clamp => 1.0
                             gfx3d.Tone.Reinhard => 2.0
                             gfx3d.Tone.Filmic => 3.0
+                            gfx3d.Tone.AgX => 4.0
+                            gfx3d.Tone.Neutral => 5.0
                     k := much * sharp
+                    was := gfx3d.untoned_color(found, exposure, tone)
                     seen = gfx3d.v3(
-                        seen.x + (gfx3d.untoned(found.x, exposure, tone) - seen.x) * k,
-                        seen.y + (gfx3d.untoned(found.y, exposure, tone) - seen.y) * k,
-                        seen.z + (gfx3d.untoned(found.z, exposure, tone) - seen.z) * k,
+                        seen.x + (was.x - seen.x) * k,
+                        seen.y + (was.y - seen.y) * k,
+                        seen.z + (was.z - seen.z) * k,
                     )
         if material
             much := if light.mirror > 0.0 then light.mirror else 1.0
@@ -601,7 +605,11 @@ fn shade(
     y := g * (lit.y + added.y + bounced.y) + mirrored.y
     z := b * (lit.z + added.z + bounced.z) + mirrored.z
     how := grade else return (byte_of(x), byte_of(y), byte_of(z))
-    (toned(x + given.x.pow(2.2), how), toned(y + given.y.pow(2.2), how), toned(z + given.z.pow(2.2), how))
+    toned(
+        gfx3d.v3(x + given.x.pow(2.2), y + given.y.pow(2.2), z + given.z.pow(2.2)),
+        how,
+        grain: grain,
+    )
 
 ## A place of the frame before for the mirrored line: its pixel, how far the
 ## line is behind what that frame showed there (`depth_gap`), and how far
@@ -693,14 +701,23 @@ fn marched(
     much := edge * (1.0 - gfx3d.smooth_step(0.8, 1.0, high))
     (gfx3d.v3(px[spot].to_int().to_float() / 255.0, px[spot + 1].to_int().to_float() / 255.0, px[spot + 2].to_int().to_float() / 255.0), much)
 
-## A linear amount of light as the byte a graded frame shows (std.gfx3d.39).
-fn toned(light float, grade gfx3d.Grade) u8
+## A linear color as the bytes a graded frame shows (std.gfx3d.39).
+fn toned(light gfx3d.Vec3, grade gfx3d.Grade, grain float = 0.5)(u8, u8, u8)
+    tone := match grade.tone
+        gfx3d.Tone.AgX => 4.0
+        gfx3d.Tone.Neutral => 5.0
+        _ => return (toned_part(light.x, grade, grain), toned_part(light.y, grade, grain), toned_part(light.z, grade, grain))
+    seen := gfx3d.curved(light, grade.exposure, tone)
+    (byte_of(seen.x, grain: grain), byte_of(seen.y, grain: grain), byte_of(seen.z, grain: grain))
+
+## One channel of it, for the tones that fit each by itself.
+fn toned_part(light float, grade gfx3d.Grade, grain float) u8
     e := light * grade.exposure
     v := match grade.tone
         gfx3d.Tone.Clamp => e
         gfx3d.Tone.Reinhard => e / (e + 1.0)
-        gfx3d.Tone.Filmic => (e * (e * 2.51 + 0.03)) / (e * (e * 2.43 + 0.59) + 0.14)
-    byte_of(v.max(0.0).min(1.0).pow(1.0 / 2.2))
+        _ => (e * (e * 2.51 + 0.03)) / (e * (e * 2.43 + 0.59) + 0.14)
+    byte_of(v.max(0.0).min(1.0).pow(1.0 / 2.2), grain: grain)
 
 ## The parts of `0xRRGGBB`, each from 0 to 1.
 fn rgb_of(color int) gfx3d.Vec3
@@ -897,8 +914,8 @@ fn pixel(v float, size int) int
     0
 
 ## `top` laid over `under` with coverage `alpha`.
-fn mix(top u8, under u8, alpha float) u8
-    (top.to_float() * alpha + under.to_float() * (1.0 - alpha) + 0.5).to_int().to_u8()
+fn mix(top u8, under u8, alpha float, grain float = 0.5) u8
+    (top.to_float() * alpha + under.to_float() * (1.0 - alpha) + grain).to_int().to_u8()
 
 fn fill_triangle(
     mut px List[u8],
@@ -1080,6 +1097,11 @@ fn fill_triangle(
                         )
             # What a graded frame adds in linear light; any other adds it after.
             mut given := gfx3d.v3(0.0, 0.0, 0.0)
+            mut grain := 0.5
+            if how := grade
+                # A veil is laid over what is dithered already (std.gfx3d.101).
+                if how.dither and veil == none
+                    grain = gfx3d.grain(x, y)
             if grade != none
                 if picture := maps.emissive
                     given = textured(picture, a, b, c, area, cx, cy)
@@ -1127,6 +1149,7 @@ fn fill_triangle(
                 start: gfx3d.shaft_start(x, y),
                 cones: cones,
                 many: many,
+                grain: grain,
             )
             # A graded frame has added what the surface gives off already.
             if grade == none
@@ -1143,9 +1166,9 @@ fn fill_triangle(
                     # A veil that adds its light fades in fog, towards no
                     # color (std.gfx3d.68).
                     into := if (if v := veil then v.add else false) then 0 else haze.color
-                    r = mix((into / 65536 % 256).to_u8(), r, amount)
-                    g = mix((into / 256 % 256).to_u8(), g, amount)
-                    bl = mix((into % 256).to_u8(), bl, amount)
+                    r = mix((into / 65536 % 256).to_u8(), r, amount, grain: grain)
+                    g = mix((into / 256 % 256).to_u8(), g, amount, grain: grain)
+                    bl = mix((into % 256).to_u8(), bl, amount, grain: grain)
             if soft := veil
                 # Its own alpha, its picture's and its fades (std.gfx3d.68).
                 mut share := item.alpha.max(0.0).min(1.0)
@@ -1526,9 +1549,14 @@ fn paint_sky(
             seen := cube_smoothed(cube, 0, middle.plus(side.times(right)).plus(rise.times(up)))
             at := (y * w + x) * 4
             if grade := graded
-                px[at] = toned(seen.x.pow(2.2), grade)
-                px[at + 1] = toned(seen.y.pow(2.2), grade)
-                px[at + 2] = toned(seen.z.pow(2.2), grade)
+                r, g, b := toned(
+                    gfx3d.v3(seen.x.pow(2.2), seen.y.pow(2.2), seen.z.pow(2.2)),
+                    grade,
+                    grain: (if grade.dither then gfx3d.grain(x, y) else 0.5),
+                )
+                px[at] = r
+                px[at + 1] = g
+                px[at + 2] = b
             else
                 px[at] = byte_of(seen.x)
                 px[at + 1] = byte_of(seen.y)

@@ -524,6 +524,11 @@ fn mesh_fragment(
     mut lamps := lamp_ids(mut m)
     if lit
         lamps.graded = (extras & gfx3d.EXTRA_GRADE) != 0
+        if lamps.graded and (extras & gfx3d.EXTRA_CURVES) != 0
+            lamps.curvec = [m.id() for _ in 0..CURVE_BITS.len()]
+        # A veil is laid over what is dithered already.
+        if lamps.graded and (extras & gfx3d.EXTRA_DITHER) != 0 and not veiled
+            lamps.grainc = [m.id() for _ in 0..GRAIN_BITS.len()]
         lamps.foggy = (extras & gfx3d.EXTRA_FOG) != 0
         lamps.steps = (extras & gfx3d.EXTRA_STEPS) != 0
         lamps.material = (extras & gfx3d.EXTRA_MATERIAL) != 0
@@ -589,7 +594,8 @@ fn mesh_fragment(
         for v in [dx * crests * 6.2832, dz * crests * 6.2832, rate, dx * part, dz * part]
             ripples.push((m.id(), v))
     glass := m.id()
-    if veiled or lamps.glassy
+    grained := lamps.grainc.len() > 0 and not lamps.glassy
+    if veiled or lamps.glassy or grained
         entry_args.push(coord)
     m.op(15, entry_args)
     # OpExecutionMode OriginUpperLeft.
@@ -620,6 +626,8 @@ fn mesh_fragment(
         m.op(72, [d.buffer_t, 0, 35, 0])
         m.op(71, [d.buffer, 34, 1])
         m.op(71, [d.buffer, 33, 1])
+    if grained
+        m.op(71, [coord, 11, 15])
     if veiled
         # BuiltIn FragCoord is 15.
         m.op(71, [coord, 11, 15])
@@ -709,6 +717,8 @@ fn mesh_fragment(
     m.op(59, [in_v3, in_ambient, 1])
     m.op(59, [in_v3, in_sun, 1])
     m.op(59, [out_v4_t, out_c, 3])
+    if grained
+        m.op(59, [flat_v4, coord, 1])
     if lamps.glassy
         m.op(59, [flat_v4, coord, 1])
         m.op(59, [sampled_ptr, deep, 0])
@@ -1409,6 +1419,8 @@ fn mesh_fragment(
         else
             shaded = fogged(mut m, b, d, lamps, glsl, shaded)
         shaded = emit(mut m, 12, b.v3, [glsl, 46, shaded, clear, thrice(mut m, b, backdrop)])
+        if lamps.grainc.len() > 0
+            shaded = dithered(mut m, b, d, lamps, glsl, shaded, coord)
     r := emit(mut m, 81, b.float_t, [shaded, 0])
     g := emit(mut m, 81, b.float_t, [shaded, 1])
     bl := emit(mut m, 81, b.float_t, [shaded, 2])
@@ -1586,9 +1598,216 @@ fn decoded(mut m Module, b Base, d Depth, l Lamps, glsl int, color int) int
     lin := emit(mut m, 12, b.v3, [glsl, 26, color, thrice(mut m, b, l.gamma)])
     emit(mut m, 12, b.v3, [glsl, 46, color, lin, thrice(mut m, b, k)])
 
+## What `dithered` needs, as bits: the two shares and the factor of
+## `gfx3d.grain`, 1 / 255 and 0.1.
+GRAIN_BITS := [0x3D897143, 0x3BBF4590, 0x4253EE82, 0x3B808081, 0x3DCCCCCD]
+
+## `shaded` with `gfx3d.grain` of the fragment's pixel less a half, as a share
+## of 255, where the frame dithers: its tone is a quarter over a whole number
+## (std.gfx3d.101). GLSL.std.450 Floor 8, Fract 10.
+fn dithered(mut m Module, b Base, d Depth, l Lamps, glsl int, shaded int, coord int) int
+    c := l.grainc
+    f := b.float_t
+    spot := emit(mut m, 61, b.v4, [coord])
+    x := emit(mut m, 12, f, [glsl, 8, emit(mut m, 81, f, [spot, 0])])
+    y := emit(mut m, 12, f, [glsl, 8, emit(mut m, 81, f, [spot, 1])])
+    sum := emit(mut m, 129, f, [emit(mut m, 133, f, [x, c[0]]), emit(mut m, 133, f, [y, c[1]])])
+    wide := emit(mut m, 133, f, [emit(mut m, 12, f, [glsl, 10, sum]), c[2]])
+    off := emit(mut m, 131, f, [emit(mut m, 12, f, [glsl, 10, wide]), l.half])
+    tone := emit(mut m, 81, f, [haze_of(mut m, b, l), 3])
+    on := emit(mut m, 186, d.bool_t, [emit(mut m, 12, f, [glsl, 10, tone]), c[4]])
+    much := emit(mut m, 169, f, [on, emit(mut m, 133, f, [off, c[3]]), b.zero])
+    plus3(mut m, b, shaded, much)
+
+## What `curved` and `uncurved` need, as bits: 0.8, the three `AGX_SHARES`, the
+## least light, -AGX_LOW, 1 / AGX_STOPS, the six of `AGX_CURVE`; from 13 on 1.25
+## and the shares times it, and 3.5 and 4.5, which tell the tones apart; from 19
+## on 0.08, 6.25, 0.76, 0.0576, 0.52 and 0.15; from 25 on 0.98, the sizes of the
+## curve's upper and lower half, -1 / 3, 10 / 16.5, 16.5, 0.04 and 0.0001.
+CURVE_BITS := [
+    0x3F4CCCCD, 0x3D2DAB9F, 0x3DA09FE8, 0x3DA223E2, 0x2EDBE6FF, 0x41479539, 0x3D783E10, 0x3DFE3C89,
+    0x3E5D9BCA, 0xC0C0AD66, 0x41F598DD, 0xC21D6A20, 0x41755A90, 0x3FA00000, 0x3D591687, 0x3DC8C7E3,
+    0x3DCAACDA, 0x40600000, 0x40900000, 0x3DA3D70A, 0x40C80000, 0x3F428F5C, 0x3D6BEDFA, 0x3F051EB8,
+    0x3E19999A, 0x3F7AE148, 0x3F0D3BD1, 0x3F032496, 0xBEAAAAAB, 0x3F1B26CA, 0x41840000, 0x3D23D70A,
+    0x38D1B717,
+]
+
+fn times3(mut m Module, b Base, v int, k int) int
+    emit(mut m, 142, b.v3, [v, k])
+
+## `v` with `add` in each channel.
+fn plus3(mut m Module, b Base, v int, add int) int
+    emit(mut m, 129, b.v3, [v, thrice(mut m, b, add)])
+
+## The dot product of `v` and the constants from `at` on in `curvec`.
+fn shared(mut m Module, b Base, l Lamps, v int, at int) int
+    c := l.curvec
+    emit(mut m, 148, b.float_t, [v, emit(mut m, 80, b.v3, [c[at], c[at + 1], c[at + 2]])])
+
+## The least (GLSL.std.450 FMin 37) or the most (FMax 40) of the channels.
+fn of_three(mut m Module, b Base, glsl int, code int, v int) int
+    x := emit(mut m, 81, b.float_t, [v, 0])
+    y := emit(mut m, 81, b.float_t, [v, 1])
+    z := emit(mut m, 81, b.float_t, [v, 2])
+    emit(mut m, 12, b.float_t, [glsl, code, emit(mut m, 12, b.float_t, [glsl, code, x, y]), z])
+
+fn held(mut m Module, b Base, glsl int, v int) int
+    emit(mut m, 12, b.v3, [glsl, 43, v, thrice(mut m, b, b.zero), thrice(mut m, b, b.one)])
+
+## gfx3d.curved with `Tone.AgX` of light already exposed. GLSL.std.450 Log2 30.
+fn agx(mut m Module, b Base, l Lamps, glsl int, v int) int
+    c := l.curvec
+    m1 := plus3(mut m, b, times3(mut m, b, v, c[0]), shared(mut m, b, l, v, 1))
+    lit := emit(mut m, 12, b.v3, [glsl, 40, m1, thrice(mut m, b, c[4])])
+    up := plus3(mut m, b, emit(mut m, 12, b.v3, [glsl, 30, lit]), c[5])
+    x := held(mut m, b, glsl, times3(mut m, b, up, c[6]))
+    mut y := times3(mut m, b, x, c[12])
+    for k in 0..5
+        y = emit(mut m, 133, b.v3, [plus3(mut m, b, y, c[11 - k]), x])
+    taken := thrice(mut m, b, shared(mut m, b, l, y, 14))
+    held(mut m, b, glsl, emit(mut m, 131, b.v3, [times3(mut m, b, y, c[13]), taken]))
+
+## `1 / (0.15 * (peak - top) + 1)`: how much of its color light above white keeps.
+fn kept_color(mut m Module, b Base, l Lamps, peak int, top int) int
+    past := emit(mut m, 133, b.float_t, [l.curvec[24], emit(mut m, 131, b.float_t, [peak, top])])
+    emit(mut m, 136, b.float_t, [b.one, emit(mut m, 129, b.float_t, [past, b.one])])
+
+## gfx3d.curved with `Tone.Neutral` of light already exposed: Khronos PBR
+## Neutral, Copyright 2024 The Khronos Group Inc., Apache License 2.0; changed:
+## with no branches.
+fn neutral(mut m Module, b Base, l Lamps, glsl int, v int) int
+    c := l.curvec
+    f := b.float_t
+    low := emit(mut m, 12, f, [glsl, 37, of_three(mut m, b, glsl, 37, v), c[19]])
+    square := emit(mut m, 133, f, [emit(mut m, 133, f, [c[20], low]), low])
+    off := emit(mut m, 131, f, [low, square])
+    most := emit(mut m, 131, f, [of_three(mut m, b, glsl, 40, v), off])
+    peak := emit(mut m, 12, f, [glsl, 40, most, c[21]])
+    bent := emit(mut m, 136, f, [c[22], emit(mut m, 131, f, [peak, c[23]])])
+    top := emit(mut m, 131, f, [b.one, bent])
+    keep := kept_color(mut m, b, l, peak, top)
+    much := emit(mut m, 133, f, [emit(mut m, 136, f, [top, peak]), keep])
+    white := emit(mut m, 131, f, [
+        emit(mut m, 133, f, [top, emit(mut m, 131, f, [b.one, keep])]),
+        emit(mut m, 133, f, [off, much]),
+    ])
+    out := held(mut m, b, glsl, plus3(mut m, b, times3(mut m, b, v, much), white))
+    emit(mut m, 12, b.v3, [glsl, 26, out, thrice(mut m, b, l.ungamma)])
+
+## The light that `Tone.AgX` showed as `seen`, times the exposure: the first
+## half of gfx3d.untoned_color. GLSL.std.450 FAbs 4, Pow 26, Exp2 29, FMix 46,
+## Step 48.
+fn unagx(mut m Module, b Base, l Lamps, glsl int, seen int) int
+    c := l.curvec
+    m1 := plus3(mut m, b, times3(mut m, b, seen, c[0]), shared(mut m, b, l, seen, 1))
+    under := emit(mut m, 12, b.v3, [glsl, 37, m1, thrice(mut m, b, c[25])])
+    off := emit(mut m, 131, b.v3, [under, thrice(mut m, b, l.half)])
+    upper := emit(mut m, 12, b.v3, [glsl, 48, thrice(mut m, b, b.zero), off])
+    size := emit(mut m, 12, b.v3, [
+        glsl,
+        46,
+        thrice(mut m, b, c[27]),
+        thrice(mut m, b, c[26]),
+        upper,
+    ])
+    u := emit(mut m, 136, b.v3, [off, size])
+    wide := emit(mut m, 12, b.v3, [glsl, 4, u])
+    cube := emit(mut m, 133, b.v3, [emit(mut m, 133, b.v3, [wide, wide]), wide])
+    rest := emit(mut m, 131, b.v3, [thrice(mut m, b, b.one), cube])
+    bent := emit(mut m, 12, b.v3, [glsl, 26, rest, thrice(mut m, b, c[28])])
+    way := emit(mut m, 133, b.v3, [emit(mut m, 133, b.v3, [u, bent]), size])
+    x := plus3(mut m, b, times3(mut m, b, way, l.half), c[29])
+    stops := emit(mut m, 131, b.v3, [times3(mut m, b, x, c[30]), thrice(mut m, b, c[5])])
+    v := emit(mut m, 12, b.v3, [glsl, 29, stops])
+    taken := thrice(mut m, b, shared(mut m, b, l, v, 14))
+    emit(mut m, 131, b.v3, [times3(mut m, b, v, c[13]), taken])
+
+## The same for `Tone.Neutral`.
+fn unneutral(mut m Module, b Base, l Lamps, glsl int, seen int) int
+    c := l.curvec
+    f := b.float_t
+    v := emit(mut m, 12, b.v3, [glsl, 26, seen, thrice(mut m, b, l.gamma)])
+    top := emit(mut m, 12, f, [glsl, 43, of_three(mut m, b, glsl, 40, v), c[21], c[25]])
+    bent := emit(mut m, 136, f, [c[22], emit(mut m, 131, f, [b.one, top])])
+    peak := emit(mut m, 129, f, [bent, c[23]])
+    keep := kept_color(mut m, b, l, peak, top)
+    white := emit(mut m, 133, f, [top, emit(mut m, 131, f, [b.one, keep])])
+    k := emit(mut m, 136, f, [peak, emit(mut m, 133, f, [top, keep])])
+    w := times3(mut m, b, emit(mut m, 131, b.v3, [v, thrice(mut m, b, white)]), k)
+    low := emit(mut m, 12, f, [glsl, 43, of_three(mut m, b, glsl, 37, w), b.zero, c[31]])
+    root := emit(mut m, 12, f, [glsl, 31, emit(mut m, 136, f, [low, c[20]])])
+    plus3(mut m, b, w, emit(mut m, 131, f, [root, low]))
+
+## Starts a branch on the tone of `haze`, which is one for the whole frame:
+## the block for a tone above `level` comes next. Gives the labels of the
+## block for the others and of where both meet.
+fn tone_fork(mut m Module, b Base, d Depth, haze int, level int)(int, int, int)
+    yes := m.id()
+    no := m.id()
+    meet := m.id()
+    on := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [haze, 3]), level])
+    m.op(247, [meet, 0])
+    m.op(250, [on, yes, no])
+    m.op(248, [yes])
+    (yes, no, meet)
+
+## The new curve of the frame's tone, `there` or back again.
+fn new_curve(
+    mut m Module,
+    b Base,
+    d Depth,
+    l Lamps,
+    glsl int,
+    haze int,
+    v int,
+    there bool,
+)(int, int)
+    yes, no, meet := tone_fork(mut m, b, d, haze, l.curvec[18])
+    one := if there then neutral(mut m, b, l, glsl, v) else unneutral(mut m, b, l, glsl, v)
+    m.op(249, [meet])
+    m.op(248, [no])
+    two := if there then agx(mut m, b, l, glsl, v) else unagx(mut m, b, l, glsl, v)
+    m.op(249, [meet])
+    m.op(248, [meet])
+    (emit(mut m, 245, b.v3, [one, yes, two, no]), meet)
+
+## `shaded` as `toned_each` gives it, and with the code of the tones that mix
+## the channels (std.gfx3d.100) where the frame may have one.
+fn toned(mut m Module, b Base, d Depth, l Lamps, glsl int, shaded int) int
+    if l.curvec.len() == 0
+        return toned_each(mut m, b, d, l, glsl, shaded)
+    haze := haze_of(mut m, b, l)
+    v := times3(mut m, b, shaded, emit(mut m, 81, b.float_t, [haze, 2]))
+    _, no, meet := tone_fork(mut m, b, d, haze, l.curvec[17])
+    new, from := new_curve(mut m, b, d, l, glsl, haze, v, true)
+    m.op(249, [meet])
+    m.op(248, [no])
+    old := toned_each(mut m, b, d, l, glsl, shaded)
+    m.op(249, [meet])
+    m.op(248, [meet])
+    emit(mut m, 245, b.v3, [new, from, old, no])
+
+## gfx3d.untoned_color of a color of the frame before.
+fn untoned(mut m Module, b Base, d Depth, l Lamps, glsl int, rgb int) int
+    if l.curvec.len() == 0
+        return untoned_each(mut m, b, d, l, glsl, rgb)
+    haze := haze_of(mut m, b, l)
+    _, no, meet := tone_fork(mut m, b, d, haze, l.curvec[17])
+    found, from := new_curve(mut m, b, d, l, glsl, haze, held(mut m, b, glsl, rgb), false)
+    exposure := emit(mut m, 81, b.float_t, [haze, 2])
+    least := emit(mut m, 12, b.float_t, [glsl, 40, exposure, l.curvec[32]])
+    lit := emit(mut m, 12, b.v3, [glsl, 40, found, thrice(mut m, b, b.zero)])
+    new := emit(mut m, 136, b.v3, [lit, thrice(mut m, b, least)])
+    m.op(249, [meet])
+    m.op(248, [no])
+    old := untoned_each(mut m, b, d, l, glsl, rgb)
+    m.op(249, [meet])
+    m.op(248, [meet])
+    emit(mut m, 245, b.v3, [new, from, old, no])
+
 ## `shaded` exposed, tone mapped and encoded for the screen in a graded frame,
 ## `shaded` itself in any other. GLSL.std.450 FClamp 43; OpFDiv 136.
-fn toned(mut m Module, b Base, d Depth, l Lamps, glsl int, shaded int) int
+fn toned_each(mut m Module, b Base, d Depth, l Lamps, glsl int, shaded int) int
     if not l.graded
         return shaded
     haze := haze_of(mut m, b, l)
@@ -1908,6 +2127,11 @@ struct Lamps
     fe int
     mid int
     high int
+    ## The numbers of `CURVE_BITS`, in a shader that has the code of
+    ## `Tone.AgX` and `Tone.Neutral` (std.gfx3d.100); else empty.
+    curvec List[int]
+    ## The numbers of `GRAIN_BITS`, in a shader that dithers (std.gfx3d.101).
+    grainc List[int]
     ## The squares of the shadow map (std.gfx3d.43): their type, its length,
     ## the block's member, the whole numbers 0 to 11, and 8.0 and 7.0.
     slots_t int
@@ -1978,6 +2202,8 @@ fn lamp_ids(mut m Module) Lamps
         fe: m.id(),
         mid: m.id(),
         high: m.id(),
+        curvec: [],
+        grainc: [],
         slots_t: m.id(),
         slots_n: m.id(),
         shafts_t: m.id(),
@@ -2224,6 +2450,10 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
     m.op(43, [b.float_t, l.fe, 0x3E0F5C29])
     m.op(43, [b.float_t, l.mid, 0x3FC00000])
     m.op(43, [b.float_t, l.high, 0x40200000])
+    for k in 0..l.curvec.len()
+        m.op(43, [b.float_t, l.curvec[k], CURVE_BITS[k]])
+    for k in 0..l.grainc.len()
+        m.op(43, [b.float_t, l.grainc[k], GRAIN_BITS[k]])
 
 ## Stores in `l.cast` the share of each of the first four lamps' light that
 ## reaches the fragment (std.gfx3d.58), 1 for a lamp that casts no shadow: as
@@ -2925,7 +3155,7 @@ fn glass_found(
 
 ## gfx3d.untoned of a color of the frame before: the light it was before the
 ## frame's grade. GLSL.std.450 Pow 26, Sqrt 31, FMin 37, FMax 40.
-fn untoned(mut m Module, b Base, d Depth, l Lamps, glsl int, rgb int) int
+fn untoned_each(mut m Module, b Base, d Depth, l Lamps, glsl int, rgb int) int
     c := l.glassc
     haze := haze_of(mut m, b, l)
     exposure := emit(mut m, 81, b.float_t, [haze, 2])

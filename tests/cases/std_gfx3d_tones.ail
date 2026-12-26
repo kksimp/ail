@@ -1,0 +1,69 @@
+## The tones that mix the channels (std.gfx3d.100): `Tone.AgX` and
+## `Tone.Neutral`, what they make of grey, of a strong red and of a color a
+## game picked, the way back, and the code only they pay for.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.gfx3d.spirv
+
+fn shown(v gfx3d.Vec3) str
+    "{(v.x * 255.0).round().to_int()} {(v.y * 255.0).round().to_int()} {(v.z * 255.0).round().to_int()}"
+
+fn linear(r int, g int, b int) gfx3d.Vec3
+    gfx3d.v3(
+        (r.to_float() / 255.0).pow(2.2),
+        (g.to_float() / 255.0).pow(2.2),
+        (b.to_float() / 255.0).pow(2.2),
+    )
+
+## The most any channel is off after light went to the screen and back, as a
+## share of the brightest channel.
+fn back(tone float, most float) float
+    mut worst := 0.0
+    for i in 0..6
+        for j in 0..6
+            for k in 0..6
+                light := gfx3d.v3(i.to_float(), j.to_float(), k.to_float()).times(most / 5.0)
+                again := gfx3d.untoned_color(gfx3d.curved(light, 1.5, tone), 1.5, tone)
+                top := light.x.max(light.y).max(light.z).max(0.01)
+                for d in [again.x - light.x, again.y - light.y, again.z - light.z]
+                    worst = worst.max(d.abs() / top)
+    worst
+
+fn main() ! render.RenderError
+    for tone in [4.0, 5.0]
+        print("tone {tone}")
+        print("  black {shown(gfx3d.curved(gfx3d.v3(0.0, 0.0, 0.0), 1.0, tone))}")
+        print("  grey 0.18 {shown(gfx3d.curved(gfx3d.v3(0.18, 0.18, 0.18), 1.0, tone))}")
+        print("  the color 192 64 32 {shown(gfx3d.curved(linear(192, 64, 32), 1.0, tone))}")
+        for much in [1.0, 4.0, 16.0, 64.0]
+            print("  red light {much}: {shown(gfx3d.curved(gfx3d.v3(much, 0.02 * much, 0.0), 1.0, tone))}")
+        # Brighter light never comes out darker.
+        mut last := 0.0
+        mut rises := true
+        for k in 0..400
+            grey := 2.0.pow(k.to_float() * 0.05 - 13.0)
+            now := gfx3d.curved(gfx3d.v3(grey, grey, grey), 1.0, tone).y
+            rises = rises and now >= last
+            last = now
+        print("  rises {rises} to {(last * 255.0).round().to_int()}")
+        print("  back within 0.05: {back(tone, 1.0) < 0.05}")
+    old := gfx3d.v3(0.2, 0.5, 0.9)
+    same := gfx3d.untoned_color(old, 1.5, 3.0)
+    print("the filmic tone back as before: {same.x == gfx3d.untoned(0.2, 1.5, 3.0) and same.z == gfx3d.untoned(0.9, 1.5, 3.0)}")
+
+    mut r := render.software()
+    block := r.add_mesh(gfx3d.box(1.5, 1.5, 1.5))
+    mut scene := gfx3d.scene(
+        gfx3d.orbit(gfx3d.v3(0.0, 0.5, 0.0), 5.0, 0.5, 0.45, 50.0, 1.0),
+        [gfx3d.Instance(mesh: block, at: gfx3d.v3(0.0, 0.75, 0.0), color: 0xff1008)],
+        0x405060,
+    )
+    scene.light.diffuse = 12.0
+    for tone in [gfx3d.Tone.Filmic, gfx3d.Tone.AgX, gfx3d.Tone.Neutral]
+        scene.grade = gfx3d.Grade(tone: tone)
+        img := r.render(scene, 64, 64)?
+        print("graded {scene.graded().1}: extras {scene.lit_extras()}, a red box {img.pixel(32, 32).to_hex()}, background {img.pixel(0, 0).to_hex()}")
+    plain := spirv.lit_fragment_words(extras: gfx3d.EXTRA_GRADE)
+    more := spirv.lit_fragment_words(extras: gfx3d.EXTRA_GRADE + gfx3d.EXTRA_CURVES)
+    print("a shader of its own: {more.len() > plain.len()}")

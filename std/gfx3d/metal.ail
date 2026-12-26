@@ -279,6 +279,53 @@ SHADERS := """
         }
         return e / max(exposure, 0.0001);
     }
+    // gfx3d.grain (std.gfx3d.101): what the last rounding goes up or down by.
+    static float grain(float2 at) \{
+        return (fract(52.9829189 * fract(dot(floor(at), float2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
+    }
+    // gfx3d.AGX_SHARES, gfx3d.curved and gfx3d.untoned_color (std.gfx3d.100).
+    // The second curve is Khronos PBR Neutral, Copyright 2024 The Khronos
+    // Group Inc., Apache License 2.0, changed: with no branches.
+    static float3 curved(float3 v, float tone) \{
+        const float3 shares = float3(0.0424, 0.07843, 0.07917);
+        if (tone < 4.5) \{
+            float3 x = log2(max(v * 0.8 + dot(v, shares), float3(0.0000000001)));
+            x = saturate((x + 12.473931) / 16.5);
+            float3 y = ((((((15.3346104 * x - 39.3536371) * x + 30.69964) * x - 6.0211668) * x
+                          + 0.2164146) * x) + 0.1241389) * x;
+            return saturate(y * 1.25 - dot(y, shares * 1.25));
+        }
+        float low = min(min(min(v.x, v.y), v.z), 0.08);
+        float off = low - 6.25 * low * low;
+        float peak = max(max(max(v.x, v.y), v.z) - off, 0.76);
+        float top = 1.0 - 0.0576 / (peak - 0.52);
+        float keep = 1.0 / (0.15 * (peak - top) + 1.0);
+        float much = top / peak * keep;
+        return pow(saturate(v * much + (top * (1.0 - keep) - off * much)), float3(1.0 / 2.2));
+    }
+    static float3 uncurved(float3 c, float exposure, float tone) \{
+        const float3 shares = float3(0.0424, 0.07843, 0.07917);
+        float3 out;
+        c = saturate(c);
+        if (tone < 4.5) \{
+            float3 off = min(c * 0.8 + dot(c, shares), float3(0.98)) - 0.5;
+            float3 size = select(float3(0.551694), float3(0.512277), off < 0.0);
+            float3 u = off / size;
+            float3 au = abs(u);
+            float3 x = u * pow(1.0 - au * au * au, float3(-1.0 / 3.0)) * size * 0.5 + 10.0 / 16.5;
+            float3 v = exp2(x * 16.5 - 12.473931);
+            out = v * 1.25 - dot(v, shares * 1.25);
+        } else \{
+            float3 v = pow(c, float3(2.2));
+            float top = min(max(max(max(v.x, v.y), v.z), 0.76), 0.98);
+            float peak = 0.0576 / (1.0 - top) + 0.52;
+            float keep = 1.0 / (0.15 * (peak - top) + 1.0);
+            float3 w = (v - top * (1.0 - keep)) * (peak / (top * keep));
+            float low = min(max(min(min(w.x, w.y), w.z), 0.0), 0.04);
+            out = w + (sqrt(low / 6.25) - low);
+        }
+        return max(out, float3(0.0)) / max(exposure, 0.0001);
+    }
     // The place `t` of the way from `a` to `e` in the frame before
     // (std.gfx3d.84): its pixel, x below 0 outside the frame, how far behind
     // what that frame showed there the place is, and how far it is.
@@ -379,13 +426,16 @@ SHADERS := """
             // the line of sight, graded as light is and clear of fog.
             float3 sky = around.sample(smooth, in.world - f.eye.xyz, level(0.0)).rgb;
             if (f.haze.w > 0.5) \{
-                float3 v = pow(sky, float3(2.2)) * f.haze.z;
+                float3 lin = pow(sky, float3(2.2)) * f.haze.z;
+                float3 v = lin;
                 if (f.haze.w > 2.5)
                     v = (v * (v * 2.51 + 0.03)) / (v * (v * 2.43 + 0.59) + 0.14);
                 else if (f.haze.w > 1.5)
                     v = v / (v + 1.0);
                 sky = pow(saturate(v), float3(1.0 / 2.2));
+                if ((fx_set & 8388608) != 0 && f.haze.w > 3.5) sky = curved(lin, f.haze.w);
             }
+            if ((fx_set & 1048576) != 0 && fract(f.haze.w) > 0.1) sky += grain(in.pos.xy);
             if (f.flags.y > 0.5) sky = sky.bgr;
             return float4(sky, f.flags.w > 1.5 ? 1.0 : f.flags.w);
         }
@@ -758,8 +808,11 @@ SHADERS := """
                         if (found.w > 0.0) \{
                             // A frame kept for reading back has red and blue exchanged.
                             float3 lit = f.flags.y > 0.5 ? found.zyx : found.xyz;
-                            lit = float3(untoned(lit.x, f.haze.z, f.haze.w), untoned(lit.y, f.haze.z, f.haze.w),
-                                         untoned(lit.z, f.haze.z, f.haze.w));
+                            if ((fx_set & 8388608) != 0 && f.haze.w > 3.5)
+                                lit = uncurved(lit, f.haze.z, f.haze.w);
+                            else
+                                lit = float3(untoned(lit.x, f.haze.z, f.haze.w), untoned(lit.y, f.haze.z, f.haze.w),
+                                             untoned(lit.z, f.haze.z, f.haze.w));
                             seen_sky = mix(seen_sky, lit, found.w * sharp);
                         }
                     }
@@ -805,11 +858,15 @@ SHADERS := """
             }
             float3 v = (deep_base * left * (lit + added) + mirrors + pow(given, float3(2.2)))
                        * f.haze.z;
-            if (f.haze.w > 2.5)
-                v = (v * (v * 2.51 + 0.03)) / (v * (v * 2.43 + 0.59) + 0.14);
-            else if (f.haze.w > 1.5)
-                v = v / (v + 1.0);
-            done = pow(saturate(v), float3(1.0 / 2.2));
+            if ((fx_set & 8388608) != 0 && f.haze.w > 3.5) \{
+                done = curved(v, f.haze.w);
+            } else \{
+                if (f.haze.w > 2.5)
+                    v = (v * (v * 2.51 + 0.03)) / (v * (v * 2.43 + 0.59) + 0.14);
+                else if (f.haze.w > 1.5)
+                    v = v / (v + 1.0);
+                done = pow(saturate(v), float3(1.0 / 2.2));
+            }
         }
         // Fog (std.gfx3d.38): fog is (color, start), haze (density, falloff).
         if ((fx_set & 32) != 0 && f.haze.x > 0.0 && f.eye.w > 0.0) \{
@@ -819,6 +876,8 @@ SHADERS := """
             bool adds = veil > 0 && f.veils[veil > 7 ? 7 : veil].w > 0.5;
             done = mix(done, adds ? float3(0.0) : f.fog.rgb, 1.0 - exp(-thick * far));
         }
+        // Dither (std.gfx3d.101): the tone is a quarter over a whole number.
+        if ((fx_set & 1048576) != 0 && veil == 0 && fract(f.haze.w) > 0.1) done += grain(in.pos.xy);
         if (f.flags.y > 0.5) done = done.bgr;
         if (veil > 0) \{
             // Its own alpha, its picture's and its fades (std.gfx3d.68): where
@@ -1569,8 +1628,8 @@ struct Coming
 ## draws any frame correctly, and those a set of pipelines is told apart by.
 ## Cut-outs are not among them: a solid item with no cut-off has its own
 ## pipeline already.
-FX_FULL := 131071
-FX_TOLD := 131071 - 256
+FX_FULL := 131071 + gfx3d.EXTRA_CURVES + gfx3d.EXTRA_DITHER
+FX_TOLD := FX_FULL - 256
 
 ## The mesh pipelines whose shader has the code of only the effects in `mask`
 ## (`gfx3d.Scene.lit_extras`), so that a frame without an effect runs none of
@@ -2080,7 +2139,7 @@ fn pipeline(
     covered bool = false,
     whole bool = false,
     veil bool = false,
-    effects int = 131071,
+    effects int = 9568255,
 ) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
     vf := msg1(library, "newFunctionWithName:", ns_string(vertex))
