@@ -317,6 +317,59 @@ fn main()
         kept.spent(40.0)
     print("let go, it steers again: {kept.quality() < 0.8}; never under {detail.QUALITY_LEAST}: {kept.quality() >= detail.QUALITY_LEAST}")
 
+    # A start with slow frames that load: the first second is left out, and
+    # so are frames said to load, but not loading that never ends.
+    mut start := detail.detail()
+    start.pace(16.7)
+    for f in 0..20
+        start.spent(50.0, work_ms: 48.0)
+    for f in 0..200
+        start.spent(
+            if f % 5 == 0 then 60.0 else 9.0,
+            work_ms: if f % 5 == 0 then 60.0 else 9.0,
+            loading: f % 5 == 0,
+        )
+    calm := start.quality()
+    for f in 0..200
+        start.spent(40.0, work_ms: 40.0 * start.quality(), loading: true)
+    print("slow frames that load take nothing: {calm >= 1.0}; loading for 8 s does: {start.quality() < calm}")
+
+    # Much room, from the lowest quality: back at 1 in 6 s.
+    mut roomy := detail.detail()
+    roomy.pace(16.7)
+    roomy.hold(0.5)
+    roomy.hold(none)
+    mut took := 0.0
+    while roomy.quality() < 1.0 and took < 60.0
+        roomy.spent(16.7, work_ms: 5.0 + 4.0 * roomy.quality())
+        took += 0.0167
+    print("much room: from 0.5 to 1 in under 6 s: {took < 6.0}")
+
+    # A pace out of reach. Where the quality saves 0.6 ms in 9 it comes back
+    # and is left alone; where it saves 4 in 20 it stays down, as it does
+    # when the load grows by half while it is left alone.
+    for known in [true, false]
+        mut stuck := detail.detail()
+        stuck.pace(6.0)
+        mut under := 0
+        for f in 0..6000
+            took_ms := 8.4 + 0.6 * stuck.quality()
+            stuck.spent(took_ms, work_ms: if known then took_ms else none)
+            if stuck.quality() < 1.0
+                under += 1
+        print("lowering saves 0.6 of 9 ms, work known {known}: quality {stuck.quality()}, lower for under a fifth of the time: {under < 1200}")
+        for f in 0..600
+            stuck.spent(
+                5.0 + 9.0 * stuck.quality(),
+                work_ms: if known then 5.0 + 9.0 * stuck.quality() else none,
+            )
+        print("the load grows and lowering helps: quality {stuck.quality()}")
+    mut helps := detail.detail()
+    helps.pace(6.0)
+    for f in 0..3000
+        helps.spent(12.0 + 8.0 * helps.quality(), work_ms: 12.0 + 8.0 * helps.quality())
+    print("lowering saves 4 of 20 ms: quality {helps.quality()}")
+
     # A person's face and clothes: two kinds picked with one id, each with
     # its own limits, places and levels.
     mut two := detail.detail()

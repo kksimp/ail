@@ -2485,16 +2485,27 @@ fn main()
 **std.gfx3d.107** — The budget of a `detail.Detail` steers the quality by the
 time frames take. `d.pace(ms)` gives the wanted time between frames (16.7
 for 60 pictures a second; 0, as at first, turns the budget off).
-`d.spent(frame_ms, work_ms = none)` is called once a frame with the time
-from the frame before to this one on the clock and, when the program knows
-it, how long the frame's work took without the wait for the screen.
+`d.spent(frame_ms, work_ms = none, loading = false)` is called once a frame
+with the time from the frame before to this one on the clock and, when the
+program knows it, how long the frame's work took without the wait for the
+screen. `loading` says that a mesh, a picture or a pipeline was loaded or
+made in the frame.
 `d.quality()` is what the program writes to `Scene.quality`: 1 at first,
 from 0.5 to 2.
 
 Every half second the reading that nine tenths of the frames are no longer
 than is judged. Frames over 1.08 of the wanted time, or work over the wanted
 time: the quality is multiplied by 0.9. Work under three quarters of the
-wanted time for 3 seconds (1 second when under half): by 1.03. With no
+wanted time for 3 seconds: by 1.03; under 0.6 of it: by 1.1 after every
+judgement. The first second after `pace` is left out, and so are frames with
+`loading` and the 3 after them, until loading has gone on for 3 seconds
+without a pause.
+
+Lowering that does not help is given back: when the lowest quality makes, or
+by the work so far would make, frames less than a tenth shorter than they
+were when the quality began to go down, what is slow is not the pictures. The
+quality goes back to where it was and is left there for 30 seconds, doubled
+each time up to 300, unless frames get a quarter longer. With no
 `work_ms`, frames in step with the screen say nothing against room, so the
 quality rises the same way; a rise that is followed by frames too long is
 taken back, and the quality is not raised past that value for 30 seconds,

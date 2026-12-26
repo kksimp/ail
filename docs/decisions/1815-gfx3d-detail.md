@@ -55,6 +55,11 @@ and time, and nothing of what a level is. No new syntax; a program that does not
   longest frame of half a second, so one long frame changes nothing. With frames in step with the screen there is
   no telling how much room is left, so a rise is a try: one that fails is taken back and not tried again for 30
   seconds, then 60, up to 300.
+- **Lowering that does not help is given back.** In The Living Chronicle, with a pace out of reach, the quality went
+  to 0.5 and saved 0.3 ms of 9: the time was the game's own. So the budget compares the frames with those from
+  before it began to lower and, when even the lowest quality would save less than a tenth, puts the quality back
+  and waits 30 seconds, doubled each time. The first second and frames that load are left out, since the same game
+  started at 0.90 with frames of 9 ms, and with much room the quality climbs a tenth each half second.
 - **The pace (30 or 60) stays the program's.** `cost_at` says what a frame would take at another quality, so a
   program at 30 can see whether 60 would fit.
 
