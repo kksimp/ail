@@ -14,11 +14,14 @@ fn main() ! render.RenderError
     bodies := if args.len() > 0 then (args[0].to_int() else 100) else 100
     frames := if args.len() > 1 then (args[1].to_int() else 100) else 100
     mut r := render.open_gpu()?
-    mut part := gfx3d.box(0.2, 0.2, 0.2)
-    for i in 0..part.vertex_count()
-        part.joints.extend([i % 23, 0, 0, 0])
-        part.weights.extend([1.0, 0.0, 0.0, 0.0])
-    on := r.add_mesh(part)
+    # A mesh for each of a body's ten pieces.
+    mut on := List[int]()
+    for p in 0..10
+        mut part := gfx3d.box(0.2, 0.2, 0.2)
+        for i in 0..part.vertex_count()
+            part.joints.extend([(i + p) % 23, 0, 0, 0])
+            part.weights.extend([1.0, 0.0, 0.0, 0.0])
+        on.push(r.add_mesh(part))
     mut ground := gfx3d.box(200.0, 0.2, 200.0)
     floor := r.add_mesh(ground)
     cam := gfx3d.camera(gfx3d.v3(0.0, 12.0, 24.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 16.0 / 9.0)
@@ -35,7 +38,7 @@ fn main() ! render.RenderError
                 0.3 + p.to_float() * 0.15,
                 (b / 20).to_float() - 4.0,
             )
-            items.push(gfx3d.Instance(mesh: on, at: at, color: 0xd0a080, pose: pose))
+            items.push(gfx3d.Instance(mesh: on[p], at: at, color: 0xd0a080, pose: pose))
     scene.items = items
     mut held := gc.stats()
     mut spent := 0

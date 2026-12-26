@@ -331,6 +331,21 @@ pub fn Mesh.posed(self, pose List[Mat4]) Mesh
         colors: self.colors,
     )
 
+## `a.min(b)` and `a.max(b)` in plain comparisons, because `float.min` and
+## `float.max` are calls into the runtime, which were half the time of the
+## bounds of a crowd. To go once the compiler makes them instructions.
+## They differ from those for a NaN and in which zero they give: a bound of
+## -0 is the bound of 0, and a pose with a NaN in it draws nothing.
+fn lesser(a float, b float) float
+    if a < b
+        return a
+    b
+
+fn greater(a float, b float) float
+    if a > b
+        return a
+    b
+
 ## A box around wherever `pose` can take a mesh that lies between `low` and
 ## `high`: a blend of joints stays inside what each joint alone reaches.
 pub fn posed_bounds(low Vec3, high Vec3, pose List[Mat4])(Vec3, Vec3)
@@ -345,13 +360,50 @@ pub fn posed_bounds(low Vec3, high Vec3, pose List[Mat4])(Vec3, Vec3)
     mut hx := -1.0e30
     mut hy := -1.0e30
     mut hz := -1.0e30
-    for k in 0..pose.len()
-        lx = lx.min((pose[k].m[0] * low.x).min(pose[k].m[0] * high.x) + (pose[k].m[4] * low.y).min(pose[k].m[4] * high.y) + (pose[k].m[8] * low.z).min(pose[k].m[8] * high.z) + pose[k].m[12])
-        ly = ly.min((pose[k].m[1] * low.x).min(pose[k].m[1] * high.x) + (pose[k].m[5] * low.y).min(pose[k].m[5] * high.y) + (pose[k].m[9] * low.z).min(pose[k].m[9] * high.z) + pose[k].m[13])
-        lz = lz.min((pose[k].m[2] * low.x).min(pose[k].m[2] * high.x) + (pose[k].m[6] * low.y).min(pose[k].m[6] * high.y) + (pose[k].m[10] * low.z).min(pose[k].m[10] * high.z) + pose[k].m[14])
-        hx = hx.max((pose[k].m[0] * low.x).max(pose[k].m[0] * high.x) + (pose[k].m[4] * low.y).max(pose[k].m[4] * high.y) + (pose[k].m[8] * low.z).max(pose[k].m[8] * high.z) + pose[k].m[12])
-        hy = hy.max((pose[k].m[1] * low.x).max(pose[k].m[1] * high.x) + (pose[k].m[5] * low.y).max(pose[k].m[5] * high.y) + (pose[k].m[9] * low.z).max(pose[k].m[9] * high.z) + pose[k].m[13])
-        hz = hz.max((pose[k].m[2] * low.x).max(pose[k].m[2] * high.x) + (pose[k].m[6] * low.y).max(pose[k].m[6] * high.y) + (pose[k].m[10] * low.z).max(pose[k].m[10] * high.z) + pose[k].m[14])
+    for joint in pose
+        m := joint.m
+        lx = lesser(
+            lx,
+            lesser(
+                m[0] * low.x,
+                m[0] * high.x,
+            ) + lesser(m[4] * low.y, m[4] * high.y) + lesser(m[8] * low.z, m[8] * high.z) + m[12],
+        )
+        hx = greater(
+            hx,
+            greater(
+                m[0] * low.x,
+                m[0] * high.x,
+            ) + greater(m[4] * low.y, m[4] * high.y) + greater(m[8] * low.z, m[8] * high.z) + m[12],
+        )
+        ly = lesser(
+            ly,
+            lesser(
+                m[1] * low.x,
+                m[1] * high.x,
+            ) + lesser(m[5] * low.y, m[5] * high.y) + lesser(m[9] * low.z, m[9] * high.z) + m[13],
+        )
+        hy = greater(
+            hy,
+            greater(
+                m[1] * low.x,
+                m[1] * high.x,
+            ) + greater(m[5] * low.y, m[5] * high.y) + greater(m[9] * low.z, m[9] * high.z) + m[13],
+        )
+        lz = lesser(
+            lz,
+            lesser(m[2] * low.x, m[2] * high.x) + lesser(m[6] * low.y, m[6] * high.y) + lesser(
+                m[10] * low.z,
+                m[10] * high.z,
+            ) + m[14],
+        )
+        hz = greater(
+            hz,
+            greater(m[2] * low.x, m[2] * high.x) + greater(m[6] * low.y, m[6] * high.y) + greater(
+                m[10] * low.z,
+                m[10] * high.z,
+            ) + m[14],
+        )
     (v3(lx, ly, lz), v3(hx, hy, hz))
 
 ## One drawing of a mesh in a frame: `mesh` is the handle the renderer gave it.
