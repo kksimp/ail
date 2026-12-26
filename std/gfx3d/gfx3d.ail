@@ -4410,9 +4410,10 @@ pub fn Scene.batches(self, order List[int], joints List[int] = [], map bool = fa
             + (if item.shine > 0.0 or item.material() then 4 else 0)
             # Past the mesh's handle: the four bits under the roughness are taken.
             + (if item.unshaded() then 0x20000000000000 else 0)
+            # Dyed items go together in whatever rows (std.gfx3d.142).
+            + (if item.dye_row != none then 0x40000000000000 else 0)
         if not item.clear()
-            and item.emissive == none
-            and item.dye_row == none
+            and (item.emissive == none or item.dye_row != none)
             and item.layers == none
             and item.weights == none
             and item.shader == none
@@ -4423,9 +4424,9 @@ pub fn Scene.batches(self, order List[int], joints List[int] = [], map bool = fa
                 out.push(Batch(item: n, items: [n], bends: bends))
                 keys.push(key)
             continue
-        # Dyed items, in whatever rows, go by a number no emissive map has.
-        fourth := if item.dye_row != none then -2 else (item.emissive else -1)
-        both := (key, fourth, item.layers else -1, item.weights else -1, item.shader else -1)
+        # An emissive map does nothing on a dyed item.
+        glows := if item.dye_row != none then -1 else (item.emissive else -1)
+        both := (key, glows, item.layers else -1, item.weights else -1, item.shader else -1)
         if not item.clear()
             if at := opaque.get(both)
                 out[at].items.push(n)
