@@ -59,7 +59,7 @@ float sign(float); float saturate(float); float fwidth(float); float pow(float, 
 float3 saturate(float3);
 float2 pow(float2, float2); float3 pow(float3, float3); float3 log2(float3); float3 exp2(float3); float3 abs(float3); float3 min(float3, float3);
 float3 select(float3, float3, int3);
-float mix(float, float, float); float3 mix(float3, float3, float);
+float mix(float, float, float); float3 mix(float3, float3, float); float4 mix(float4, float4, float);
 // What a shader's own function may call (std.gfx3d.41).
 template <class T> T as_type(uint);
 float sin(float); float cos(float); float tan(float); float atan(float); float acos(float); float sqrt(float); float abs(float);

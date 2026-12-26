@@ -1205,18 +1205,33 @@ fn dyed(cut gfx3d.Texture, row int, a Dot, b Dot, c Dot, area float, x float, y 
     left := px.floor()
     top := py.floor()
     mut dye := gfx3d.v3(0.0, 0.0, 0.0)
+    # How much of it is cloth in a slot, not `gfx3d.DYE_FIXED`.
+    mut much := 0.0
     for k in 0..4
         i := (left.to_int() + k % 2 + wide) % wide
         j := (top.to_int() + k / 2 + tall) % tall
         slot := held.slots[j * wide + i].to_int()
         share := (if k % 2 == 0 then 1.0 - (px - left) else px - left)
             * (if k / 2 == 0 then 1.0 - (py - top) else py - top)
-        dye = dye.plus(rgb_of(held.colors[row * gfx3d.DYE_SLOTS + slot]).times(share))
-    near := gfx3d.dyed_tint(
-        dye,
-        smoothed(cut.levels[0], u, v),
-        rgb_of(held.colors[row * gfx3d.DYE_SLOTS + gfx3d.DYE_SLOTS - 1]),
-    )
+        if slot < gfx3d.DYE_SLOTS
+            dye = dye.plus(rgb_of(held.colors[row * gfx3d.DYE_SLOTS + slot]).times(share))
+            much += share
+    fixed := if much < 0.9999 then sample_of(
+        held.far[row],
+        u,
+        v,
+        (level - 1.0).max(0.0),
+    ) else gfx3d.v3(0.0, 0.0, 0.0)
+    if much < 0.0001
+        return fixed
+    near := gfx3d
+        .dyed_tint(
+            dye.times(1.0 / much),
+            smoothed(cut.levels[0], u, v),
+            rgb_of(held.colors[row * gfx3d.DYE_SLOTS + gfx3d.DYE_SLOTS - 1]),
+        )
+        .times(much)
+        .plus(fixed.times(1.0 - much))
     near.times(1.0 - level).plus(far.times(level))
 
 ## The layers of `ground` at a pixel, mixed by the red, green, blue and alpha of

@@ -4746,6 +4746,7 @@ struct Dyer
     per_slot int
     last int
     light int
+    nearly int
 
 fn dyer_ids(mut m Module) Dyer
     Dyer(
@@ -4759,6 +4760,7 @@ fn dyer_ids(mut m Module) Dyer
         per_slot: m.id(),
         last: m.id(),
         light: m.id(),
+        nearly: m.id(),
     )
 
 fn declare_dyer(mut m Module, b Base, y Dyer, picture_ptr int)
@@ -4773,6 +4775,7 @@ fn declare_dyer(mut m Module, b Base, y Dyer, picture_ptr int)
     m.op(43, [b.float_t, y.per_slot, float_bits32(255.0)])
     m.op(43, [b.int_t, y.last, gfx3d.DYE_SLOTS - 1])
     m.op(43, [b.float_t, y.light, float_bits32(255.0 / 128.0)])
+    m.op(43, [b.float_t, y.nearly, float_bits32(0.998)])
 
 ## `soft.dyed`: the cloth `cut` in the colors of the row `row` (a float) at
 ## `uv`. Near, the four nearest slots' colors blended, times the light, under
@@ -4850,7 +4853,7 @@ fn dyed_seen(
     m.op(247, [near_out, 0])
     m.op(250, [large, near_in, near_out])
     m.op(248, [near_in])
-    near_read := dyed_near(
+    near_read, near_end := dyed_near(
         mut m,
         b,
         glsl,
@@ -4864,13 +4867,19 @@ fn dyed_seen(
         uv,
         size,
         row,
+        level,
+        bool_t,
+        near_in,
     )
     m.op(249, [near_out])
     m.op(248, [near_out])
-    near := emit(mut m, 245, b.v3, [near_read, near_in, none_yet, far_out])
+    near := emit(mut m, 245, b.v3, [near_read, near_end, none_yet, far_out])
     share := emit(mut m, 12, b.float_t, [glsl, 43, level, b.zero, b.one])
     emit(mut m, 12, b.v3, [glsl, 46, near, far, emit(mut m, 80, b.v3, [share, share, share])])
 
+## The cloth near by and the block it is worked out in, which begins in
+## `block`. A pixel of the slot past the last (`gfx3d.DYE_FIXED`) shows the row's
+## picture: its color is clear, so the blend's alpha is how much is in a slot.
 fn dyed_near(
     mut m Module,
     b Base,
@@ -4885,7 +4894,10 @@ fn dyed_near(
     uv int,
     size int,
     row int,
-) int
+    level int,
+    bool_t int,
+    block int,
+)(int, int)
     # OpConvertFToS 110, OpImageFetch 95 of a level (2); GLSL.std.450 Floor 8,
     # Fract 10, FMin 37, FMix 46.
     colors := emit(mut m, 100, image_t, [emit(mut m, 61, sampled_t, [y.colors])])
@@ -4920,21 +4932,53 @@ fn dyed_near(
     dye := emit(mut m, 12, b.v4, [glsl, 46, lines[0], lines[1], alike4(mut m, b, part, 1)])
     held := emit(mut m, 88, b.v4, [cut, uv, 2, b.zero])
     light := emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [held, 0]), y.light])
+    much := emit(mut m, 81, b.float_t, [dye, 3])
     cloth := emit(mut m, 12, b.v3, [
         glsl,
         37,
         emit(mut m, 142, b.v3, [emit(mut m, 79, b.v3, [dye, dye, 0, 1, 2]), light]),
-        emit(mut m, 80, b.v3, [b.one, b.one, b.one]),
+        emit(mut m, 80, b.v3, [much, much, much]),
     ])
     mud := emit(mut m, 95, b.v4, [colors, emit(mut m, 80, int2, [y.last, line]), 2, b.c0])
+    soil := emit(mut m, 12, b.v3, [
+        glsl,
+        37,
+        emit(mut m, 142, b.v3, [emit(mut m, 79, b.v3, [mud, mud, 0, 1, 2]), light]),
+        emit(mut m, 80, b.v3, [b.one, b.one, b.one]),
+    ])
     dirt := emit(mut m, 81, b.float_t, [held, 1])
-    emit(mut m, 12, b.v3, [
+    seen := emit(mut m, 12, b.v3, [
         glsl,
         46,
         cloth,
-        emit(mut m, 79, b.v3, [mud, mud, 0, 1, 2]),
+        emit(mut m, 142, b.v3, [soil, much]),
         emit(mut m, 80, b.v3, [dirt, dirt, dirt]),
     ])
+    # OpFOrdLessThan 184, OpPhi 245, OpBranch 249; GLSL.std.450 FMax 40.
+    fixed_in := m.id()
+    fixed_out := m.id()
+    some := emit(mut m, 184, bool_t, [much, y.nearly])
+    m.op(247, [fixed_out, 0])
+    m.op(250, [some, fixed_in, fixed_out])
+    m.op(248, [fixed_in])
+    place := emit(mut m, 80, b.v3, [
+        emit(mut m, 81, b.float_t, [uv, 0]),
+        emit(mut m, 81, b.float_t, [uv, 1]),
+        row,
+    ])
+    laid := emit(mut m, 88, b.v4, [emit(mut m, 61, y.far_sampled, [y.far]), place, 2, emit(
+        mut m,
+        12,
+        b.float_t,
+        [glsl, 40, emit(mut m, 131, b.float_t, [level, b.one]), b.zero],
+    )])
+    both := emit(mut m, 129, b.v3, [seen, emit(mut m, 142, b.v3, [
+        emit(mut m, 79, b.v3, [laid, laid, 0, 1, 2]),
+        emit(mut m, 131, b.float_t, [b.one, much]),
+    ])])
+    m.op(249, [fixed_out])
+    m.op(248, [fixed_out])
+    (emit(mut m, 245, b.v3, [both, fixed_in, seen, block]), fixed_out)
 
 ## Four times the part `k` of `v`.
 fn alike4(mut m Module, b Base, v int, k int) int

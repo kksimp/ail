@@ -3790,9 +3790,9 @@ cloth and the colors of each outfit, and `Instance.dye_row` says which outfit an
 item with that `texture` wears; items of one mesh in different rows draw with
 one call. `picture` has the light in red (128 leaves a dye as it is), the dirt
 in green and the cut-out in alpha; `slots`, as large, a slot 0 to
-`DYE_SLOTS` - 1 in red; a row up to `DYE_SLOTS` (16) colors, the last being the
-dirt's. A pixel is `row[slot] * light`, at most white, mixed with the dirt's
-color by the dirt (`gfx3d.dyed_tint`), and then what the picture's color is for
+`DYE_SLOTS` - 1, or `DYE_FIXED`, in red; a row up to `DYE_SLOTS` (16) colors, the last being the
+dirt's. A pixel is `row[slot] * light`, at most white, mixed by the dirt with
+the dirt's color in the same light (`gfx3d.dyed_tint`), and then what the picture's color is for
 any item: `Instance.color` multiplies it, and light, wetness, maps, relief and a
 finish take it from there.
 
@@ -3801,7 +3801,10 @@ sizes. Where it is drawn at its full size the colors of the four nearest slots
 are blended, then lit; from half its width down each row has a picture, dyed
 at full size and made smaller; between the two both are mixed. `over`, a picture
 as large laid by its alpha over the dyed ones before they are made smaller,
-shows only in those: fixed colors for a crowd far away.
+shows only in those: fixed colors for a crowd far away. A pixel whose slot is
+`DYE_FIXED` (255) shows the row's picture at every size, no finer than half
+the width, so `over` is seen there close by too: for a body that reads one spot of
+the cloth over a whole hand. Without `over` such a pixel is white in its light.
 
 There are at most `DYE_ROWS` (256) rows. `gfx3d.dyed` makes the texture beside
 the frames for `add_prepared`, `gfx3d.packed` packs it, and

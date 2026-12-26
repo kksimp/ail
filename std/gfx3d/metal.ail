@@ -860,7 +860,9 @@ SHADERS := """
     }
     // soft.dyed: near, the colors of the four nearest slots blended, times the
     // light, under the dirt (gfx3d.dyed_tint); from half its size down the
-    // row's own picture; between the two sizes both.
+    // row's own picture; between the two sizes both. A pixel of the slot past
+    // the last (gfx3d.DYE_FIXED) shows that picture at every size: its color
+    // is clear, so `dye.a` is how much of the place is in a slot.
     static float3 dyed_seen(texture2d<float> cut, sampler smooth, texture2d_array<float> small,
                             texture2d<float> slots, texture2d<float> colors, float2 uv, float2 tx, float2 ty,
                             float row) \{
@@ -880,14 +882,16 @@ SHADERS := """
         // Around the picture's edge to the other side.
         uint2 a = uint2(low - floor(low / size) * size + 0.5);
         uint2 b = uint2(high - floor(high / size) * size + 0.5);
-        float3 c00 = colors.read(uint2(uint(slots.read(a).r * 255.0 + 0.5), line)).rgb;
-        float3 c10 = colors.read(uint2(uint(slots.read(uint2(b.x, a.y)).r * 255.0 + 0.5), line)).rgb;
-        float3 c01 = colors.read(uint2(uint(slots.read(uint2(a.x, b.y)).r * 255.0 + 0.5), line)).rgb;
-        float3 c11 = colors.read(uint2(uint(slots.read(b).r * 255.0 + 0.5), line)).rgb;
-        float3 dye = mix(mix(c00, c10, part.x), mix(c01, c11, part.x), part.y);
+        float4 c00 = colors.read(uint2(uint(slots.read(a).r * 255.0 + 0.5), line));
+        float4 c10 = colors.read(uint2(uint(slots.read(uint2(b.x, a.y)).r * 255.0 + 0.5), line));
+        float4 c01 = colors.read(uint2(uint(slots.read(uint2(a.x, b.y)).r * 255.0 + 0.5), line));
+        float4 c11 = colors.read(uint2(uint(slots.read(b).r * 255.0 + 0.5), line));
+        float4 dye = mix(mix(c00, c10, part.x), mix(c01, c11, part.x), part.y);
         float2 held = cut.sample(smooth, uv, level(0.0)).rg;
         float3 mud = colors.read(uint2(15, line)).rgb;
-        float3 near = mix(min(dye * (held.x * 255.0 / 128.0), float3(1.0)), mud, held.y);
+        float light = held.x * 255.0 / 128.0;
+        float3 near = mix(min(dye.rgb * light, float3(dye.a)), min(mud * light, float3(1.0)) * dye.a, held.y);
+        if (dye.a < 0.998) near += small.sample(repeats, uv, uint(row), level(max(copy - 1.0, 0.0))).rgb * (1.0 - dye.a);
         return mix(near, far, copy);
     }
     /*SHADE*/
@@ -5283,20 +5287,10 @@ fn Metal.keep_slices(mut self, at int, tex gfx3d.Texture)
         ]
     if dyes := tex.dyes
         size := tex.levels[0]
-        mut palette := List[u8]()
-        for c in dyes.colors
-            for shift in [16, 8, 0]
-                palette.push(((c >> shift) & 255).to_u8())
-            palette.push(255.to_u8())
-        colors := image.Image(
-            width: gfx3d.DYE_SLOTS,
-            height: dyes.far.len(),
-            pixels: bytes.from_list(palette),
-        )
         self.dyed[at] = [
             upload_rows(self.device, dyes.far, tex.blocks),
             upload_slots(self.device, size.width, size.height, dyes.slots),
-            upload(self.device, gfx3d.Texture(levels: [colors])),
+            upload(self.device, gfx3d.Texture(levels: [dyes.palette()])),
         ]
 
 ## Color `rgb` as four floats, red and blue exchanged when `swap`.

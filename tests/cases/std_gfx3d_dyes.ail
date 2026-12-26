@@ -51,7 +51,8 @@ fn baked(cloth image.Image, slots image.Image, colors List[int]) image.Image
                 * 255
                 / 128
                 / 255
-            px.push(((dye.min(255) * (255 - dirt) + ((colors[15] >> shift) & 255) * dirt) / 255).to_u8())
+            soil := ((colors[15] >> shift) & 255) * light / 128
+            px.push(((dye.min(255) * (255 - dirt) + soil.min(255) * dirt) / 255).to_u8())
         px.push(cloth.pixels[at * 4 + 3])
     image.Image(width: cloth.width, height: cloth.height, pixels: bytes.from_list(px))
 
@@ -104,10 +105,10 @@ fn main() !
     print("a light of 128 leaves the dye: {tint.x} {tint.y} {tint.z}")
     dirty := gfx3d.dyed_tint(
         gfx3d.v3(0.5, 0.25, 1.0),
-        gfx3d.v3(1.0, 1.0, 0.0),
+        gfx3d.v3(64.0 / 255.0, 1.0, 0.0),
         gfx3d.v3(0.25, 0.125, 0.5),
     )
-    print("dirt covers it: {dirty.x} {dirty.y} {dirty.z}")
+    print("dirt covers it, half lit: {dirty.x} {dirty.y} {dirty.z}")
 
     # Each coat looks as one with a dyed picture of its own, near and far.
     mut r := render.software()
@@ -187,6 +188,35 @@ fn main() !
     painted := marked.dyes else return
     far_corner := painted.far[1][2].pixels
     print("the corner of row 2: {far_corner[0]} {far_corner[1]} {far_corner[2]}")
+
+    # And at every size where the slot says so: a hand whose places all lie on
+    # one spot of the picture is read at its full size.
+    hands := picture(
+        side,
+        side,
+        |x int,
+        y int | if x < 16 and y < 16 then (gfx3d.DYE_FIXED << 24) | 255 else 0xff,
+    )
+    glove := r.add_dyes(cloth, hands, rows, over: patch)?
+    bare_hand := r.add_dyes(cloth, slots, rows, over: patch)?
+    mut hand := wall()
+    hand.uvs = [0.1 for _ in 0..8]
+    spot := r.add_mesh(hand)
+    for named in [bare_hand, glove]
+        mut close := crowd
+        close.items = [gfx3d.Instance(
+            mesh: spot,
+            at: gfx3d.v3(0.0, 0.0, 0.0),
+            color: 0xffffff,
+            texture: named,
+            dye_row: 0,
+        )]
+        shown := rgb(r.render(close, 64, 64)?.pixel(32, 32) >> 8)
+        close.items[0].mesh = mesh
+        whole := r.render(close, 128, 128)?
+        print("{if named == glove then "a fixed slot" else "an ordinary one"}: {shown}; the corner of the whole cloth {rgb(whole.pixel(32, 32) >> 8)}, its middle {rgb(whole.pixel(48, 60) >> 8)}")
+    wide := held.palette()
+    print("the colors as a picture: {wide.width} by {wide.height}, the last is clear {wide.pixels[67] == 0.to_u8()}")
 
     # What does not fit is drawn without dyes, and refused where it is named.
     mut odd := crowd

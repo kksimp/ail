@@ -3223,6 +3223,7 @@ fn dyed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
     other := cpu.add_mesh(coat)
     mut cloth_px := List[u8]()
     mut slot_px := List[u8]()
+    mut over_px := List[u8]()
     mut bump_px := List[u8]()
     mut glow_px := List[u8]()
     for y in 0..64
@@ -3235,8 +3236,12 @@ fn dyed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                 if hole then 0 else 255,
             ]
                 cloth_px.push(v.to_u8())
-            for v in [if y % 8 == 3 then 1 else 0, 0, 0, 255]
+            # A corner shows fixed colors at every size.
+            fixed := x >= 8 and x < 24 and y >= 6 and y < 20
+            for v in [if fixed then gfx3d.DYE_FIXED elif y % 8 == 3 then 1 else 0, 0, 0, 255]
                 slot_px.push(v.to_u8())
+            for v in [x * 8, 200, y * 8, if fixed then 255 else 0]
+                over_px.push((v % 256).to_u8())
             for v in [128 + (x % 8) * 6, 128 + (y % 8) * 4, 240, 255 - (x * 7 + y * 3) % 90]
                 bump_px.push(v.to_u8())
             for v in [x * 4, y * 4, 90, 255]
@@ -3249,7 +3254,8 @@ fn dyed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
     for n in 0..3
         while rows[n].len() < gfx3d.DYE_SLOTS
             rows[n].push(0x604020)
-    made := gfx3d.dyed(cloth, slots, rows)
+    hands := image.Image(width: 64, height: 64, pixels: bytes.from_list(over_px))
+    made := gfx3d.dyed(cloth, slots, rows, over: hands)
     cut := gpu.add_prepared(made)?
     cut_cpu := cpu.add_prepared(made)?
     boxed := gpu.add_prepared(gfx3d.packed(made, gfx3d.BC7))?

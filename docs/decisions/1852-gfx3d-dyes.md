@@ -27,13 +27,17 @@ second picture, no number for each item and no table.
 - **No effect bit.** Dyed items have pipelines of their own, made with the first
   dyes, with the dyes in the place of the emissive map (Vulkan) or at three
   texture slots only that copy of the shader has (Metal). Nobody else pays.
-- **Fixed colors far away** (`over`) are laid on the small pictures alone.
+- **Fixed colors far away** (`over`) are laid on the small pictures alone. The
+  slot `DYE_FIXED` shows those at every size: a far body whose hand reads one spot
+  of the cloth asks for the full size, where `over` is not laid.
+- **The dirt lies in the cloth's light**, so a dirty fold stays a fold.
 
 With 1024 pictures in BC7 (`tools/job3d/dyes.ail`): 7 cuts and 19 rows are
 22.7 MB and 19 dyed pictures 25.3 MB. The gain is in draws (a mesh and cut once, not once
 an outfit) and in more outfits: 0.33 MB for one in place of 1.33.
 
 ## Rejected
+- **`over` on the full size too:** a third full picture, for one corner of it.
 - **The commonest slot of each block as the slots' smaller sizes:** at half the
   width a trim one or two pixels wide loses 95 % of its pixels.
 - **Slots at half the width:** the same loss up close.

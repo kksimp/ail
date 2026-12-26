@@ -877,7 +877,8 @@ pub struct Texture
     pub dyes Dyes? = none
 
 ## What a picture is dyed with (std.gfx3d.142): the slot of each of its pixels,
-## a byte each, for each row the colors of its `DYE_SLOTS`, and the picture
+## a byte each, `DYE_SLOTS` for one that shows the row's picture at any size, for
+## each row the colors of its `DYE_SLOTS`, and the picture
 ## dyed in each row from half its width down, in blocks as `Texture.blocks` are.
 pub struct Dyes
     pub slots bytes
@@ -886,6 +887,10 @@ pub struct Dyes
 
 ## How many slots a row of dyes has; the last is the color of the dirt.
 pub DYE_SLOTS := 16
+
+## The slot of a pixel that shows the picture seen from far close by as well,
+## so what `over` lays there is seen at every size (std.gfx3d.142).
+pub DYE_FIXED := 255
 
 ## The most rows of colors that dyes hold: as many pictures as any card takes
 ## in one.
@@ -929,6 +934,22 @@ pub fn Texture.fault(self) str?
     if held := self.dyes
         return self.dye_fault(held)
     none
+
+## The rows' colors as a picture for a card, a line a row: `DYE_SLOTS` colors
+## and a clear one, the color of the pixels that show the row's picture.
+pub fn Dyes.palette(self) image.Image
+    rows := self.colors.len() / DYE_SLOTS
+    mut out := List[u8]()
+    out.reserve(rows * (DYE_SLOTS + 1) * 4)
+    for row in 0..rows
+        for slot in 0..DYE_SLOTS
+            c := self.colors[row * DYE_SLOTS + slot]
+            for shift in [16, 8, 0]
+                out.push(((c >> shift) & 255).to_u8())
+            out.push(255.to_u8())
+        for _ in 0..4
+            out.push(0.to_u8())
+    image.Image(width: DYE_SLOTS + 1, height: rows, pixels: bytes.from_list(out))
 
 fn Texture.dye_fault(self, held Dyes) str?
     size := self.levels[0]
@@ -1099,12 +1120,13 @@ pub fn layered(images List[image.Image], anisotropy int = 1) Texture
 ## One cut of cloth as a texture that items wear in rows of colors
 ## (std.gfx3d.142). `picture` holds its light in red, 128 leaving a dye as it is,
 ## its dirt in green and its cut-out in alpha; `slots` the number of a slot, 0
-## to 15, in the red of each pixel; each of `rows` the colors of up to
+## to 15 or `DYE_FIXED`, in the red of each pixel; each of `rows` the colors of up to
 ## `DYE_SLOTS` slots, white for those not given, the last being what the dirt
 ## looks like. `over`, a picture as large, is laid by its alpha over the dyed ones:
 ## they are what is seen where the cloth is drawn at half its size and smaller,
-## so a far crowd can have fixed colors in a corner. It works out a picture for
-## each row, shared among the cores: a game does it while loading.
+## so a far crowd can have fixed colors in a corner, and close by too where the
+## slot is `DYE_FIXED`. It works out a picture for each row, shared among the
+## cores: a game does it while loading.
 pub fn dyed(
     picture image.Image,
     slots image.Image,
@@ -1121,7 +1143,7 @@ pub fn dyed(
         and slots.width <= TEXTURE_SIZE
         and slots.height <= TEXTURE_SIZE
     count := slots.width * slots.height
-    held := bytes.from_list([slots.pixels[at * 4].min(15.to_u8()) for at in 0..count])
+    held := bytes.from_list([slot_of(slots.pixels[at * 4].to_int()) for at in 0..count])
     mut colors := List[int]()
     for row in rows
         colors.extend(dye_row_of(row))
@@ -1157,6 +1179,9 @@ fn lies_over(over image.Image?, img image.Image) bool
     laid := over else return true
     laid.width == img.width and laid.height == img.height
 
+fn slot_of(named int) u8
+    (if named == DYE_FIXED then DYE_SLOTS else named.min(DYE_SLOTS - 1)).to_u8()
+
 fn dye_row_of(row List[int]) List[int]
     [(if at < row.len() then row[at] & 0xffffff else 0xffffff) for at in 0..DYE_SLOTS]
 
@@ -1169,10 +1194,12 @@ fn dyed_levels(picture image.Image, slots bytes, row List[int], over image.Image
     for at in 0..count
         light := picture.pixels[at * 4].to_int()
         dirt := picture.pixels[at * 4 + 1].to_int()
-        dye := row[slots[at].to_int()]
+        slot := slots[at].to_int()
+        dye := if slot < DYE_SLOTS then row[slot] else 0xffffff
         for shift in [16, 8, 0]
-            cloth := (((dye >> shift) & 255) * light + 64) / 128
-            out.push(((cloth.min(255) * (255 - dirt) + ((mud >> shift) & 255) * dirt + 127) / 255).to_u8())
+            cloth := ((((dye >> shift) & 255) * light + 64) / 128).min(255)
+            soil := ((((mud >> shift) & 255) * light + 64) / 128).min(255)
+            out.push(((cloth * (255 - dirt) + soil * dirt + 127) / 255).to_u8())
         out.push(picture.pixels[at * 4 + 3])
     if laid := over
         for at in 0..count
@@ -1196,11 +1223,12 @@ fn dyed_levels(picture image.Image, slots bytes, row List[int], over image.Image
 
 ## What a pixel of cloth looks like (std.gfx3d.142): `dye` is the color of its
 ## slots, `held` the light, the dirt and nothing, each 0 to 1, and `mud` the color
-## of the dirt.
+## of the dirt, which lies in the same light.
 pub fn dyed_tint(dye Vec3, held Vec3, mud Vec3) Vec3
     light := held.x * 255.0 / 128.0
     cloth := v3((dye.x * light).min(1.0), (dye.y * light).min(1.0), (dye.z * light).min(1.0))
-    cloth.times(1.0 - held.y).plus(mud.times(held.y))
+    soil := v3((mud.x * light).min(1.0), (mud.y * light).min(1.0), (mud.z * light).min(1.0))
+    cloth.times(1.0 - held.y).plus(soil.times(held.y))
 
 ## Six square pictures of one size as the surroundings shiny surfaces mirror
 ## (std.gfx3d.50): what is seen towards +x, -x, +y, -y, +z and -z, each the
