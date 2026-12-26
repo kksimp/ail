@@ -69,7 +69,12 @@ fn corner(
 
 ## The mesh to draw for `item` and the matrix that places it: for one the wind
 ## sways, its points already in the world (std.gfx3d.42).
-fn blown(scene gfx3d.Scene, item gfx3d.Instance, mesh gfx3d.Mesh)(gfx3d.Mesh, gfx3d.Mat4)
+fn blown(
+    scene gfx3d.Scene,
+    item gfx3d.Instance,
+    mesh gfx3d.Mesh,
+    seen gfx3d.Mat4? = none,
+)(gfx3d.Mesh, gfx3d.Mat4)
     model := item.model()
     if not scene.blows(item)
         return (mesh, model)
@@ -86,7 +91,13 @@ fn blown(scene gfx3d.Scene, item gfx3d.Instance, mesh gfx3d.Mesh)(gfx3d.Mesh, gf
             mesh.positions[i * 3 + 2],
         )
         height := if stemmed then mesh.sway[i].abs() * stretch else none
-        q := scene.swayed(item, p, height: height)
+        mut q := scene.swayed(item, p, height: height)
+        # Leaves shake in the picture, not in their shadows (std.gfx3d.118).
+        if view := seen
+            if stemmed and mesh.flutter.len() == mesh.vertex_count()
+                m := view.m
+                depth := m[3] * q.x + m[7] * q.y + m[11] * q.z + m[15]
+                q = scene.fluttered(item, p, q, mesh.flutter[i], depth)
         out.positions[i * 3] = q.x
         out.positions[i * 3 + 1] = q.y
         out.positions[i * 3 + 2] = q.z
@@ -1816,7 +1827,7 @@ pub fn draw_deep(
         )
         if not scene.camera.sees(item.model(), low, high)
             continue
-        mesh, model := blown(scene, item, meshes[item.mesh].posed(item.pose))
+        mesh, model := blown(scene, item, meshes[item.mesh].posed(item.pose), seen: seen)
         mvp := seen.mul(model)
         nm := item.normal_matrix()
         lmm := lm.mul(model)

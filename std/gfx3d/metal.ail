@@ -111,11 +111,36 @@ SHADERS := """
             return tint;
         float code = -tint.x - 1.0;
         float red = floor(code / 4096.0);
-        return float3(red / 1023.0, (code - red * 4096.0) / 1023.0, tint.y);
+        float blue = tint.y;
+        if (blue < 0.0) \{
+            float low = -blue - 1.0;
+            blue = (low - 4096.0 * floor(low / 4096.0)) / 1023.0;
+        }
+        return float3(red / 1023.0, (code - red * 4096.0) / 1023.0, blue);
+    }
+    // A fluttering leaf's point (std.gfx3d.118, gfx3d.Scene.fluttered): `p`
+    // in the mesh, `world` where the wind's lean has taken it.
+    static float4 fluttered(device const Inst& d, constant Frame& f, float4 p, float4 world, float packed) \{
+        float3 w = float3(d.model[0].w, d.model[1].w, d.model[2].w);
+        float across = length(w.xz);
+        if (across <= 1.0e-6)
+            return world;
+        float3 base = (d.model * p).xyz;
+        float level = floor((-packed - 1.0) / 4096.0);
+        float depth = (f.vp * world).w;
+        float fade = saturate((40.0 - depth) / 20.0);
+        float clock = d.model[3].w;
+        if (clock < 0.0)
+            clock = -clock - 8.0 * floor(clock * -0.125);
+        float phase = clock * 8.0 + dot(base, float3(5.3, 7.1, 6.1));
+        world.xyz += float3(-w.z / across, 0.6, w.x / across) * (level * 0.002 * fade * sin(phase));
+        return world;
     }
     static V placed(device const Inst& d, constant Frame& f, float4 p, float3 local, float2 uv,
                     float3 tint) \{
         float4 world = blown(d, p, tint);
+        if (tint.x <= -1.0 && tint.y < 0.0)
+            world = fluttered(d, f, p, world, tint.y);
         V o;
         o.pos = f.vp * world;
         o.n = d.n0.xyz * local.x + d.n1.xyz * local.y + d.n2.xyz * local.z;

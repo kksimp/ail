@@ -1,11 +1,12 @@
 ## What a field of swaying plants costs (std.gfx3d.114): plants of eight leaf
 ## cards on rolling ground, under the sun with shadows, a camera that walks by.
 ##
-##     ./ail run tools/job3d/field.ail [PLANTS [FRAMES [WIDTH HEIGHT [merged] [heights] [still] [ahead]]]]
+##     ./ail run tools/job3d/field.ail [PLANTS [FRAMES [WIDTH HEIGHT [merged] [heights] [flutter] [still] [ahead]]]]
 ##
 ## Without a word each plant is an item of its own. `merged` makes one mesh of
 ## every 500 neighbours, which without `heights` leans by the height above the
-## item and with it by `Mesh.sway`. `still` has no wind. With `ahead`, on a
+## item and with it by `Mesh.sway`. `flutter` also shakes the leaves
+## (std.gfx3d.118). `still` has no wind. With `ahead`, on a
 ## Mac, frames overlap as in a window. Frames are drawn for 3 seconds before
 ## the FRAMES that count. Printed: the card's mean milliseconds, the frame's
 ## time on the clock and the last frame's pixels as one number.
@@ -36,7 +37,7 @@ fn foot(k int) gfx3d.Vec3
     z := 0.0 - ((patch / 8) * 20 + within / 25).to_float() * 0.6
     gfx3d.v3(x, ground(x, z), z)
 
-fn merged(one gfx3d.Mesh, first int, count int, heights bool) gfx3d.Mesh
+fn merged(one gfx3d.Mesh, first int, count int, heights bool, shake bool) gfx3d.Mesh
     mut positions := List[float]()
     mut normals := List[float]()
     mut uvs := List[float]()
@@ -57,8 +58,10 @@ fn merged(one gfx3d.Mesh, first int, count int, heights bool) gfx3d.Mesh
         for index in one.indices
             indices.push(base + index)
     mut out := gfx3d.Mesh(positions: positions, normals: normals, uvs: uvs, indices: indices)
-    if heights
+    if heights or shake
         out.sway = high
+    if shake
+        out.flutter = [0.02 for _ in 0..high.len()]
     out
 
 fn ranked(values List[float], share float) float
@@ -85,6 +88,7 @@ fn main() ! render.RenderError
                 first,
                 PATCH.min(plants - first),
                 words.contains("heights"),
+                words.contains("flutter"),
             ))
             items.push(gfx3d.Instance(
                 mesh: mesh,
@@ -94,7 +98,11 @@ fn main() ! render.RenderError
             ))
             first += PATCH
     else
-        mesh := r.add_mesh(one)
+        mut single := one
+        if words.contains("flutter")
+            single.sway = [one.positions[i * 3 + 1] for i in 0..one.vertex_count()]
+            single.flutter = [0.02 for _ in 0..one.vertex_count()]
+        mesh := r.add_mesh(single)
         for k in 0..plants
             items.push(gfx3d.Instance(mesh: mesh, at: foot(k), color: 0x60b050, sway: 0.25))
     camera := gfx3d.camera(gfx3d.v3(0.0, 6.0, 8.0), gfx3d.v3(0.0, 0.0, -10.0), 70.0, 1.0)
