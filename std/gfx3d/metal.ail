@@ -5214,9 +5214,6 @@ fn Metal.run(
             mut one := self.place_of(scene.items[run.item].texture)
             mut two := self.place_of(scene.items[run.item].normals)
             mut five := self.textures[0]
-            # The small normal map that repeats (std.gfx3d.135) comes in slot 5.
-            fine := if scene.items[run.item].layers
-                == none then self.place_of(scene.items[run.item].fine) else 0
             mut six := five
             mut seven := five
             if t := scene.items[run.item].layers
@@ -5230,9 +5227,14 @@ fn Metal.run(
             self.pictured(enc, mut bound, 2, two)
             self.pictured(enc, mut bound, 3, self.place_of(scene.items[run.item].roughness))
             self.pictured(enc, mut bound, 4, self.place_of(scene.items[run.item].emissive))
-            if fine > 0
-                self.pictured(enc, mut bound, 5, fine)
+            # The first layer of a ground, or else the small normal map that
+            # repeats (std.gfx3d.135) with its sampler.
+            if scene.items[run.item].layers == none
+                self.pictured(enc, mut bound, 5, self.place_of(scene.items[run.item].fine))
             else
+                # The shader names the sampler for a ground too.
+                if bound.samplers[5] == 0
+                    self.pictured(enc, mut bound, 5, 0)
                 self.plain(enc, mut bound, 5, five)
             self.plain(enc, mut bound, 6, six)
             self.plain(enc, mut bound, 7, seven)
