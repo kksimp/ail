@@ -99,6 +99,11 @@ fn gc_par_work_on(c int)
     store64(c + 16, 0)
     while true
         gcp_lock(m)
+        # No mark is open: a mark helper that woke late (gc_help.ail, ADR 1774). The shared
+        # stack is the collector's alone then.
+        if atomic_load(m + 8 * H_MDONE) != 0
+            gcp_unlock(m)
+            return
         n := load64(g + 16)
         if n > 0
             mut take := n / 4
@@ -142,7 +147,8 @@ fn gc_par_work_on(c int)
             gcp_unlock(m)
             if atomic_load(m + 8 * H_MDONE) != 0
                 return
-            gcp_yield()
+            if not gch_wait_work(c)
+                gcp_yield()
 
 ## A parked thread saw the mark phase (`GC_REQ` 2) or the sweep phase (3)
 ## start: take part unless it is already over. The collector waits for
