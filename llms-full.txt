@@ -1205,6 +1205,35 @@ fn main() !
     print(g.wait_all()?)
 ```
 
+## change one value for each item on every core
+Words: par for parallel loop ref cell scratch buffer per iteration lend mut element write through ref outside the iteration conc.par.33
+
+A `par for` may not write through a `ref` from outside the iteration (conc.par.33): two
+iterations could reach one cell. Keep the values in a list of plain values, give the list
+to a function as a `mut` parameter, and lend each iteration its own element.
+
+```ail
+struct Buf
+    xs List[int]
+
+fn fill(mut b Buf, i int) int
+    b.xs.push(i * i)
+    b.xs.len()
+
+fn fill_all(mut bufs List[Buf], n int) List[int]
+    mut out := [0 for _ in 0..n]
+    par for i in 0..n
+        out[i] = fill(mut bufs[i], i)
+    out
+
+fn main()
+    mut bufs := [Buf(xs: []) for _ in 0..4]
+    print(fill_all(mut bufs, 4))
+```
+
+Not `bufs List[ref Buf]` with `fill(bufs[i], i)`: that is the error. A list kept inside
+a `ref` struct is lent the same way, `fill_all(mut owner.bufs, n)`, with no copy.
+
 ## worker pool
 Words: worker pool channel jobs queue fixed number of workers fan out fan in producer consumer spawn threads send recv close
 

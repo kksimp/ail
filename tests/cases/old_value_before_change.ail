@@ -1,0 +1,105 @@
+# own.val.1: `old := self` keeps the value it was made from when a method or a function changes the original
+# afterwards, also when the caller made that value for this call alone.
+struct Board
+    cells List[int]
+    turn int
+
+struct Item
+    v int
+    w int
+
+struct Shelf
+    items List[Item]
+
+struct Boxed[T]
+    all List[T]
+
+fn Shelf.mark(mut self)
+    self.items[1].v = 9
+
+fn Shelf.step(mut self) Shelf
+    old := self
+    self.mark()
+    old
+
+fn Boxed[T].add(mut self, x T)
+    self.all.push(x)
+
+fn Boxed[T].step(mut self, x T) Boxed[T]
+    old := self
+    self.add(x)
+    old
+
+fn shelf() Shelf
+    Shelf(items: [Item(v: 1, w: 2), Item(v: 3, w: 4)])
+
+fn boxed() Boxed[str]
+    Boxed(all: ["a"])
+
+fn Board.play(mut self, k int)
+    self.cells[k] = 9
+    self.cells.push(k)
+    self.turn += 1
+
+fn Board.play_on(mut self, k int)
+    if k > 0
+        self.play_on(k - 1)
+    else
+        self.play(1)
+
+fn show(b Board) str
+    "{b.cells} {b.turn}"
+
+fn Board.step(mut self) str
+    old := self
+    self.play(0)
+    "{show(old)} then {show(self)}"
+
+fn Board.far(mut self) str
+    old := self
+    self.play_on(3)
+    "{show(old)} then {show(self)}"
+
+fn Board.undo(mut self) Board
+    old := self
+    self.play(0)
+    old
+
+fn step(mut b Board) str
+    old := b
+    b.play(2)
+    show(old)
+
+fn inner(mut cells List[int])
+    cells[0] = 7
+
+fn part(mut b Board) str
+    old := b
+    inner(mut b.cells)
+    show(old)
+
+fn read_only(b Board) str
+    mut out := b
+    before := show(b)
+    out.play(0)
+    "{before} then {show(out)}"
+
+fn made() Board
+    Board(cells: [1, 2, 3], turn: 4)
+
+fn main()
+    mut a := made()
+    print(a.step())
+    mut b := made()
+    print(b.far())
+    mut c := made()
+    print(show(c.undo()))
+    mut d := made()
+    print(step(mut d))
+    mut e := made()
+    print(part(mut e))
+    print(read_only(made()))
+    mut f := shelf()
+    print(f.step().items)
+    mut g := boxed()
+    print(g.step("b").all)

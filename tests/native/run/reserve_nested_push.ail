@@ -1,0 +1,91 @@
+# A push loop inside a counted loop asks for its room once, in front of the outer loop (ADR 1794). The
+# results are the same with `AIL_OPT_OFF=reservenest`; only the number of reserve calls changes.
+
+fn interleave(ch List[List[float]], n int) List[f32]
+    chans := ch.len()
+    mut out := List[f32]()
+    for i in 0..n
+        for c in 0..chans
+            out.push(ch[c][i].to_f32())
+    out
+
+## The inner length changes with the outer pass: stays as it was.
+fn triangle(n int) List[int]
+    mut out := List[int]()
+    for i in 0..n
+        for j in 0..i
+            out.push(i * 100 + j)
+    out
+
+## The inner loop runs on some passes only.
+fn some(n int, k int) List[int]
+    mut out := List[int]()
+    for i in 0..n
+        if i % 3 == 0
+            for j in 0..k
+                out.push(i + j)
+    out
+
+## The list is made inside the outer loop.
+fn rows(n int, k int) List[List[int]]
+    mut all := List[List[int]]()
+    for i in 0..n
+        mut row := List[int]()
+        for j in 0..k
+            row.push(i * j)
+        all.push(row)
+    all
+
+## Nothing to push: an empty inner range, an empty outer range, a start above the end.
+fn empty(n int, k int) int
+    mut out := List[int]()
+    for i in 0..n
+        for j in 0..k
+            out.push(i + j)
+    for i in 5..n
+        for j in 3..k
+            out.push(i * j)
+    out.len()
+
+## The outer loop leaves by a trap that never fires, the inner one pushes twice.
+fn twice(xs List[int], k int) List[int]
+    mut out := [7]
+    for i in 0..xs.len()
+        for j in 0..k
+            out.push(xs[i] + j)
+            out.push(xs[i] - j)
+    out
+
+## Three loops deep: the reserve goes one loop out.
+fn cube(n int) int
+    mut out := List[u8]()
+    for a in 0..n
+        for b in 0..n
+            for c in 0..n
+                out.push(((a + b + c) % 251).to_u8())
+    mut t := 0
+    for v in out
+        t += v.to_int()
+    t + out.len()
+
+fn total(xs List[int]) int
+    mut t := 0
+    for x in xs
+        t += x
+    t
+
+fn main()
+    n := 5000
+    ch := [[i.to_float() * 0.5 for i in 0..n], [i.to_float() * 0.25 for i in 0..n], [1.5 for _ in 0..n]]
+    o := interleave(ch, n)
+    print("{o.len()} {o[3]} {o[4]} {o[3 * n - 1]} {o[3 * n - 3]}")
+    t := triangle(60)
+    print("{t.len()} {t[t.len() - 1]} {total(t)}")
+    s := some(100, 7)
+    print("{s.len()} {total(s)}")
+    r := rows(40, 9)
+    print("{r.len()} {r[39][8]} {total(r[20])}")
+    print("{empty(50, 0)} {empty(0, 9)} {empty(4, 2)} {empty(9, 6)}")
+    w := twice([5, 6, 7, 8], 3)
+    print("{w.len()} {w[0]} {w[w.len() - 1]} {total(w)}")
+    print(cube(31))
