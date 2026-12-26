@@ -29,6 +29,8 @@ accesses is one number for the whole loop, and that number says whether the orde
 - Otherwise the block in front of the loop computes it once from the two addresses and picks the loop as written when
   it is not safe. At most four different distances are tested. This also covers two lists that may be the same one.
 - An `int` or `i32` loop keeps its overflow trap as before: a pass tests all its lanes before its first store.
+- A loop of this kind with a small body (at most 24 operations) runs as written when fewer than 4 iterations are left.
+  Many of them move a few elements within one list again and again, and getting into the lanes costs about 5 iterations.
 - `AIL_OPT_OFF=vdist` turns it off.
 
 ## Measured
@@ -43,7 +45,12 @@ Cloud Linux x86-64, one core, the compiler with and without this change:
 | 4,096 numbers | 32,316 ns | 21,108 ns |
 | 11 of 18 Lyric Studio effects, instructions of the whole command | | 4% to 19% fewer |
 | The other 7 | | the same (within 0.2%) |
-| Six of them on a 3-minute song, processor time | | 6% to 14% less |
+| fannkuch 9 (rotations of 1 to 8 numbers), instructions | 150.6 M | 159.8 M |
+| fannkuch 10, time | 172 ms | 173 ms |
+
+A second run of the transforms gave 12% to 39% less time. The box is shared: on a 3-minute song an effect whose code did
+not change varied by 8% to 13% between runs, so the times of single effects say little; all fifteen together took about 5%
+less processor time.
 
 Every effect wrote the same sound file, byte for byte.
 

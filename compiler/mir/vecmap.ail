@@ -293,7 +293,7 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) str
     for pair in close
         if not vdist_far(g, defs, lp, c, access[pair.0], access[pair.1], offs, lanes, mut late)
             return vw_same(g, defs, access[pair.0].arg(0), access[pair.1].arg(0))
-    vmap_build(mut g, lp, c, bb, esz, single, ps, steps, offs, late)
+    vmap_build(mut g, lp, c, bb, esz, single, ps, steps, offs, close.len() > 0, late)
     ""
 
 ## Elements a pass of the wider vector loop does: 4 (8 in 32-bit lanes and in single-precision lanes, native.vec.14).
@@ -442,6 +442,7 @@ fn vmap_build(
     ps bool,
     steps List[int],
     offs Map[int, Off],
+    near bool,
     late List[VDist],
 )
     h := lp.header
@@ -456,6 +457,7 @@ fn vmap_build(
         vmap_lanes(esz, single, ps),
         c.bound,
         g.blocks[lp.pre].term.args[0][c.k],
+        near and bb.insts.len() <= VDIST_LIGHT and not vmap_has_hard_math(bb),
     )
     np := hb.params.len()
     narrow := esz == 4 and not single

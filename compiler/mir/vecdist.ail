@@ -22,6 +22,11 @@
 ## The most distances a loop tests before it starts; more would cost a short loop too much.
 VDIST_TESTS := 4
 
+## A body of at most this many operations runs as written when fewer than 4 iterations are left. Such loops often move a
+## few elements inside one list, over and over (fannkuch's rotations of 1 to 8), and what leads to a pass of lanes
+## costs as much as 5 of their iterations.
+VDIST_LIGHT := 24
+
 ## A value as `c` plus a sum of values times whole numbers, all of it modulo 2^64, as addresses are.
 struct Lin
     of List[int]
@@ -155,8 +160,8 @@ fn vdist_addr(mut g Func, lp LoopInfo, bb Block, a Inst, offs Map[int, Off], mut
     out.push(inst(moved, "add", [addr, off]))
     moved
 
-## The bound the vector loops may run to: `bound`, or the counter's start when a distance of `late` is too small, so that
-## none of them runs. Computed in front of the loop.
+## What the counter must be below to enter the vector loops: `bound` (3 less in a `light` body), or the counter's start
+## when a distance of `late` is too small, so that none of them runs. Computed in front of the loop.
 fn vdist_limit(
     mut g Func,
     lp LoopInfo,
@@ -166,9 +171,23 @@ fn vdist_limit(
     lanes int,
     bound int,
     start int,
+    light bool,
 ) int
     mut lim := bound
     mut out := List[Inst]()
+    if light
+        # `bound - 3`, or the start when there are fewer than 4 in all: `bound - 3` could then wrap.
+        four := new_val(mut g, Ty.Int)
+        three := new_val(mut g, Ty.Int)
+        few := new_val(mut g, Ty.Bool)
+        less := new_val(mut g, Ty.Int)
+        most := new_val(mut g, Ty.Int)
+        out.push(vmap_const(four, 4))
+        out.push(vmap_const(three, 3))
+        out.push(inst(few, "lt", [bound, four]))
+        out.push(inst(less, "sub", [bound, three]))
+        out.push(inst(most, "select", [few, start, less]))
+        lim = most
     for t in late
         ax := vdist_addr(mut g, lp, bb, t.x, offs, mut out)
         ay := vdist_addr(mut g, lp, bb, t.y, offs, mut out)
