@@ -1611,7 +1611,7 @@ fn Vulkan.make_shower(self) Shower ! VulkanError
 ## Makes what rain is drawn with for the first frame with any, and puts the
 ## block and the shadow map's buffer into it.
 fn Vulkan.hold_rain(mut self, scene gfx3d.Scene, w int, h int) ! VulkanError
-    if scene.rain_drops() == 0
+    if scene.fallen() == 0
         return
     mut made := self.shower else self.make_shower()?
     mut texels := made.frame.buffer
@@ -1631,7 +1631,7 @@ fn Vulkan.hold_rain(mut self, scene gfx3d.Scene, w int, h int) ! VulkanError
 ## Draws the rain held into the pass being recorded, after the see-through
 ## things. How many streaks it drew.
 fn Vulkan.shower_down(self, cb int, scene gfx3d.Scene) int
-    count := scene.rain_drops()
+    count := scene.fallen()
     if count > 0
         if made := self.shower
             set := rec(8)
@@ -3687,7 +3687,7 @@ pub fn Vulkan.prepare(mut self, scene gfx3d.Scene, w int, h int) ! VulkanError
         return VulkanError(why: "a picture needs a positive size")
     target := self.sized(w, h)?
     _ := self.post(scene, target)?
-    if scene.rain > 0.0 and self.shower == none
+    if scene.fallen() > 0 and self.shower == none
         self.shower = self.make_shower()?
     mask := scene.lit_extras()
     if mask != 0 or scene.needs_lamps() or scene.light.shadows
@@ -3876,7 +3876,7 @@ fn Vulkan.set_lamps(
         release(image_info)
         self.back_view = back
     mut haze := [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    if fog := scene.fog
+    if fog := scene.haze()
         haze = [
             (fog.color / 65536 % 256).to_float() / 255.0,
             (fog.color / 256 % 256).to_float() / 255.0,
@@ -4336,7 +4336,7 @@ fn Vulkan.record(
             mut lit := lamps
             if scene.light.shadows
                 and scene.light.points.len() == 0
-                and scene.fog == none
+                and scene.haze() == none
                 and scene.grade == none
                 and one_step
                 and scene.light.ground_color == none
