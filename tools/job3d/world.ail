@@ -18,7 +18,9 @@
 ## After `lit`, each of `sky` (drawn), `lampshadows` (the 4 nearest lamps), `halos`,
 ## `bounce`, `contact`, `shafts`, `patches` (the land's textures also in
 ## patches 8 times their size), `veils` (200 puffs of smoke that fade where
-## they meet the land), `water` (one rippled sheet over the land), `smooth`
+## they meet the land), `water` (one rippled sheet over the land; with `watermirror`, `foam`
+## and `waterwind` in the ways of std.gfx3d.120, `waterbend` to bend what lies
+## under it, std.gfx3d.137), `smooth`
 ## (each frame smoothed with the one before), `halfocclusion` (ambient
 ## occlusion worked out at half size), `look` (the frame's colors graded) and
 ## `eye` (the exposure follows how bright the frames come out) turns one more
@@ -26,7 +28,13 @@
 ## four a metal; `puddles` puts puddles on the wet ground (std.gfx3d.82), `rings` rings
 ## of raindrops in them (std.gfx3d.83), `reflections` makes them mirror
 ## the frame before (std.gfx3d.84), and `cover` keeps the rain off what lies
-## under something (std.gfx3d.85).
+## under something (std.gfx3d.85). `agx` or `neutral` takes that tone in place
+## of the filmic one (std.gfx3d.100), and `dither` breaks up bands (std.gfx3d.101).
+## `clouds` drifts the shadows of clouds over the land (std.gfx3d.124).
+## `stones` gives the land a normal map, and `relief` in its place that map
+## with depth (std.gfx3d.125); add `reliefshade` for its own shadow and
+## `relieffar` to see it 300 away instead of 15. `marks` lays 400 stains on the
+## land up to 70 from the eye (std.gfx3d.131).
 ## With `walkers` as well, 300 props spread over the land walk to and fro in
 ## every frame, as figures in a game do: what stands still is then all that a
 ## renderer can keep from the frame before.
@@ -95,6 +103,32 @@ fn picture(size int, seed int) image.Image
             out.push((if dark then 90 + seed * 13 % 100 else 210).to_u8())
             out.push((if dark then 50 + seed * 29 % 150 else 190).to_u8())
             out.push(255.to_u8())
+    image.Image(width: size, height: size, pixels: bytes.from_list(out))
+
+## A dark stain that ends softly in a round, in the picture's alpha.
+fn stain(side int) image.Image
+    mut px := List[u8]()
+    for y in 0..side
+        for x in 0..side
+            u := (x.to_float() + 0.5) * 2.0 / side.to_float() - 1.0
+            v := (y.to_float() + 0.5) * 2.0 / side.to_float() - 1.0
+            share := (1.6 - 1.7 * (u * u + v * v) + 0.2 * (u * 9.0).sin() * (v * 7.0).sin())
+                .max(0.0)
+                .min(1.0)
+            px.extend([60, 45, 30, (share * 230.0).to_int().to_u8()])
+    image.Image(width: side, height: side, pixels: bytes.from_list(px))
+
+## A normal map of round stones, 8 by 8, with their heights in its alpha.
+fn cobbles(size int) image.Image
+    mut out := List[u8]()
+    for y in 0..size
+        for x in 0..size
+            u := ((x * 8 % size).to_float() + 0.5) / size.to_float() * 2.0 - 1.0
+            v := ((y * 8 % size).to_float() + 0.5) / size.to_float() * 2.0 - 1.0
+            high := (1.0 - u * u * u * u).max(0.0) * (1.0 - v * v * v * v).max(0.0)
+            n := gfx3d.v3(u * u * u, 0.0 - v * v * v, 1.0).unit()
+            for part in [n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, n.z * 0.5 + 0.5, high]
+                out.push((part * 255.0).to_int().to_u8())
     image.Image(width: size, height: size, pixels: bytes.from_list(out))
 
 ## The most memory the program has held, in megabytes: Linux's own figure, and
@@ -386,6 +420,21 @@ fn main() ! render.RenderError
             casts: false,
             veil: scene.veils.len() - 1,
         ))
+        # And each way of std.gfx3d.120.
+        at := scene.veils.len() - 1
+        if extras.contains("watermirror")
+            scene.veils[at].mirror = true
+            if scene.mirror_frame == none
+                scene.mirror_frame = gfx3d.MirrorFrame()
+        if extras.contains("foam")
+            scene.veils[at].foam = 0.4
+        if extras.contains("waterbend")
+            scene.veils[at].bend = 1.0
+            scene.veils[at].under = 0x3f9a96
+        if extras.contains("waterwind")
+            scene.veils[at].by_wind = true
+            if scene.wind == none
+                scene.wind = gfx3d.v3(0.8, 0.0, 0.4)
     if extras.contains("halfocclusion")
         # Ambient occlusion at half size (std.gfx3d.71).
         scene.occlusion = gfx3d.Occlusion(radius: 0.6, half: true)
@@ -393,6 +442,71 @@ fn main() ! render.RenderError
         # The exposure follows the frames' brightness (std.gfx3d.77).
         if g := scene.grade
             scene.grade = gfx3d.Grade(exposure: g.exposure, tone: g.tone, adapt: gfx3d.Adapt())
+    # The tones of std.gfx3d.100, in place of the filmic one.
+    if g := scene.grade
+        if extras.contains("agx")
+            scene.grade = gfx3d.Grade(exposure: g.exposure, tone: gfx3d.Tone.AgX, adapt: g.adapt)
+        elif extras.contains("neutral")
+            scene.grade = gfx3d.Grade(
+                exposure: g.exposure,
+                tone: gfx3d.Tone.Neutral,
+                adapt: g.adapt,
+            )
+    if extras.contains("stones") or extras.contains("relief")
+        # The land as stones: `stones` by their normals alone, `relief` with
+        # depth too, as far as `relieffar` (std.gfx3d.125).
+        stones := r.add_texture(cobbles(256))
+        for n in 0..scene.items.len()
+            if scene.items[n].texture != none and not scene.items[n].casts
+                scene.items[n].normals = stones
+                if extras.contains("relief")
+                    scene.items[n].relief = 0.1
+                    scene.items[n].relief_shade = extras.contains("reliefshade")
+                    scene.items[n].relief_far = if extras.contains("relieffar") then 300.0 else 15.0
+    if extras.contains("marks") and not unshared
+        # Stains 2.5 across on the land about the eye (std.gfx3d.131).
+        mut marks := gfx3d.Marks(most: 400)
+        eye := scene.camera.eye() else gfx3d.v3(0.0, 0.0, 0.0)
+        began := time.mono_ns()
+        for k in 0..400
+            x := eye.x + dice.next() * 70.0
+            z := eye.z + dice.next() * 70.0
+            i := (x / across).floor().to_int()
+            j := (z / across).floor().to_int()
+            if i < 0 or j < 0 or i >= chunks or j >= chunks
+                continue
+            _ := marks.add(
+                gfx3d.Stamp(
+                    at: gfx3d.v3(x, height(x, z), z),
+                    way: gfx3d.v3(0.0, -1.0, 0.0),
+                    wide: 2.5,
+                    tall: 2.5,
+                    deep: 3.0,
+                    turn: k.to_float(),
+                ),
+                land(16, across, (i % 8).to_float() * across, (j % 8).to_float() * across),
+                scene.items[j * chunks + i],
+            )
+        print("marks: {marks.pieces.len()}, {marks.mesh().triangle_count()} triangles, {(time.mono_ns() - began) / 400000} us each with its land made")
+        scene.veils.push(gfx3d.Veil(laid: true, far: 80.0))
+        scene.items.push(marks.item(
+            r.add_mesh(marks.mesh()),
+            r.add_texture(stain(128)),
+            scene.veils.len() - 1,
+        ))
+    if extras.contains("clouds")
+        # The shadows of clouds that drift over the land (std.gfx3d.124).
+        scene.clouds = gfx3d.Clouds(picture: r.add_texture(gfx3d.cloud_picture()), size: side)
+        if scene.wind == none
+            scene.wind = gfx3d.v3(0.8, 0.0, 0.4)
+    if extras.contains("dither")
+        if g := scene.grade
+            scene.grade = gfx3d.Grade(
+                exposure: g.exposure,
+                tone: g.tone,
+                adapt: g.adapt,
+                dither: true,
+            )
     if extras.contains("look")
         # The frame's colors graded (std.gfx3d.76).
         scene.look = gfx3d.Look(tint: 0xfff0e0, saturation: 1.15, contrast: 1.1, vignette: 0.3)

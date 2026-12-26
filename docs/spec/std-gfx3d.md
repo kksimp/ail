@@ -298,6 +298,65 @@ are linear amounts. The sum is multiplied by `exposure`, fitted by `tone`
 background stays as given. Without a `grade` pictures are as before.
 *(ADR 1692)*
 
+**std.gfx3d.100** — `Tone.AgX` and `Tone.Neutral` fit the three channels
+together, so strong colored light goes to white where the tones of
+std.gfx3d.39 end in a bare primary. `curved(light, exposure, tone)` is the
+screen color of a linear one, `tone` being 4 or 5 as `Scene.graded` counts.
+With `v` the light times the exposure:
+
+- `AgX`: each channel becomes `0.8 v + s`, `s` the sum of the channels times
+  `AGX_SHARES` (sRGB's primaries moved a fifth of the way to its white); then
+  `x = clamp((log2(max(v, 1e-10)) - AGX_LOW) / AGX_STOPS, 0, 1)`, which is 10
+  powers of 2 below a grey of 0.18 to 6.5 above it; then the polynomial
+  `AGX_CURVE` of `x`; then the first step turned round and a clamp. That is
+  the screen value already: `1/2.2` is not applied.
+- `Neutral` is Khronos PBR Neutral: with `l` the least channel, at most 0.08,
+  `l - 6.25 l^2` is taken from each. Where the most of what is left, `p`, is
+  over 0.76, it becomes `n = 1 - 0.0576 / (p - 0.52)`, the color is scaled by
+  `n / p` and mixed with a grey of `n` by `1 - 1 / (0.15 (p - n) + 1)`. The
+  result is clamped and encoded as `v^(1/2.2)`. A surface color lit by a light
+  of 1 is so shown nearly as it was picked, a little darker.
+
+`untoned_color(c, exposure, tone)` turns every tone round for the mirrored
+frame (std.gfx3d.84), without the top 0.02. Everything else is as under
+std.gfx3d.39. Only shaders of a scene with one of the two hold their code
+(`EXTRA_CURVES`); the others are as before to the bit. *(ADR 1811)*
+
+```ail rules=std.gfx3d.100
+use std.gfx3d
+
+fn main()
+    lamp := gfx3d.v3(16.0, 0.3, 0.0)
+    for tone in [gfx3d.Tone.AgX, gfx3d.Tone.Neutral]
+        mut scene := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 0.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0), [], 0x000000)
+        scene.grade = gfx3d.Grade(tone: tone)
+        exposure, number := scene.graded()
+        seen := gfx3d.curved(lamp, exposure, number)
+        print("{number}: {seen.y > 0.4}")
+```
+
+**std.gfx3d.101** — With `Grade.dither`, false by default, the color a
+surface or the drawn sky comes to is cut to a whole number of 0 to 255 after
+adding `grain(x, y)`, from 0 to 1, where without it a half is added; `x` and
+`y` are the pixel. `grain` is `fract(52.9829189 * fract(0.06711056 x +
+0.00583715 y))`, whose mean over a few pixels is a half, so a slow change of
+color shows no bands and keeps its mean. The pattern is the same in every
+frame. A pixel moves by one level at most, by two where see-through items
+lie over each other or fog is added by the processor. Veils (std.gfx3d.68),
+particles, the background and the passes over the finished frame add none.
+`Scene.graded` gives the tone a quarter higher when the grade dithers. Only
+shaders of such a scene hold its code (`EXTRA_DITHER`). *(ADR 1812)*
+
+```ail rules=std.gfx3d.101
+use std.gfx3d
+
+fn main()
+    mut scene := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 0.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0), [], 0x000000)
+    scene.grade = gfx3d.Grade(dither: true)
+    print(scene.graded().1)
+    print(gfx3d.grain(3, 7) < 1.0)
+```
+
 **std.gfx3d.40** — `Scene.particles` are groups drawn after the items, in the
 list's order. Each `Particle` is a square of side `size` centered `at`, facing
 the camera, in its `color` and `alpha` times its group's `texture` (color and
@@ -328,13 +387,23 @@ bit. *(ADR 1709)*
 **std.gfx3d.42** — `scene.wind` is the direction the wind blows in and, as its
 length, how hard; `Instance.sway` is how far an item gives to it. A point of a
 swaying item, at `p` in the world, is drawn at `p` plus
-`wind * sway * h * (0.65 + 0.35 * sin(phase))`, where `h` is how far `p` is above
-or below the item's `at`, `phase` is `2.5 * scene.time - 1.5 * d`, and `d` is
-how far `p` lies along the wind's level direction, so gusts travel downwind and a
-mesh whose origin is where it is held (the foot of a blade, the top of hung
-cloth) stays fastened there. Shadows move with it; normals do not turn. Nothing
-sways without `wind`, or with a `sway` of 0. `scene.swayed(item, p)` is the
-moved point. *(ADR 1692)*
+`wind * sway * h * gust`, where `h` is how far `p` is above or below the item's
+`at` and `gust` is `1 - share + share * sin(phase)`, `phase` is
+`speed * scene.time - ripple * d`, and `d` is how far `p` lies along the wind's
+level direction, so gusts travel downwind and a mesh whose origin is where it is
+held (the foot of a blade, the top of hung cloth) stays fastened there. Shadows
+move with it; normals do not turn. Nothing sways without `wind`, or with a
+`sway` of 0. `scene.swayed(item, p)` is the moved point.
+
+`speed`, `ripple` and `share` are `scene.gusts`, a `Gusts`; `none`, the
+default, is `Gusts()`: 2.5 radians a second, 1.5 radians a unit and 0.35, so a
+gust is `6.28 / ripple` units from the next. `ripple` counts in tenths up to
+6.3 and `share` in hundredths from 0 to 1 (`Gusts.held`), on every renderer.
+`scene.gust(p)` is `gust` at a place for a `sway` above 0, a number without a
+unit from `1 - 2 * share` to 1, and 1 without wind: whatever else the wind
+moves reads it or the three numbers, so that it leans in the same gusts.
+`scene.gust_clock()` is what an item's record carries to a GPU.
+*(ADR 1692, ADR 1809)*
 
 **std.gfx3d.43** — `Light.shadow_steps` above 1, with a `shadow_reach`, shares
 the shadow map between that many squares around the camera's eye, 4 at most,
@@ -597,6 +666,9 @@ the lamp's side (`lamp_shift`) and nearer the lamp by `lamp_bias`, against
 stripes of its own shadow. With lamps' shadows the sun's map has the other
 three quarters: `shadow_steps` (std.gfx3d.43) is at most 3, and one step is a
 quarter of the map. The CPU and GPU renderers agree as for the sun's shadows.
+On a software Vulkan driver a pixel at a lamp's shadow edge may differ by one
+level between two frames of one scene when its shaders are changed for ones
+without the effects it does not use.
 A renderer may keep a lamp's squares from the frame before instead of drawing
 them again, which gives the same picture. `scene.held_lamps(mut keep, placed,
 drawable, lamps, meshes)` says for each casting lamp whether it may: the map
@@ -787,6 +859,238 @@ four `RIPPLES` (direction `(dx, dz)`, `crests`, `rate`, `part`) of
 * (dx, dz)` at the pixel's place `(x, z)` in the world (`ripple`), `time`
 being `Scene.time` and `span` at least 0.001. The ripples are meant for a
 surface that lies flat. *(ADR 1741)*
+
+**std.gfx3d.120** — Water (std.gfx3d.69) has three more ways, each a field of
+its `Veil` and off by default; `Scene.watery` says whether a scene uses one,
+and only then do the veils' shaders hold their code (`EXTRA_WATER`).
+
+- `mirror`, in a scene with a `mirror_frame` whose surfaces mirror the sky: the
+  water mirrors what is seen around it as std.gfx3d.84 has it, with these
+  differences. Its share is 1 whatever its gloss. The mirrored line is
+  followed through the depths of the opaque items of this frame, by this
+  frame's camera, and only the color is the frame before's, read where the
+  place found was in that frame; nothing is found when it was not in it. It
+  asks at `WATER_STEPS` (24) places, or on a line shorter than that in the
+  picture at `WATER_SPACING` (90) for each picture's height of its length,
+  rounded up, `WATER_FEWEST` (4) at least; at the same ones in every pixel
+  (`start` is a half) and none after the first that counts. It reads the color smoothed between the four nearest pixels, and its
+  share fades from 1 to 0 where the line goes by behind something, from half of
+  `thick + 0.03 * far` to all of it, and where the water is looked down at, from
+  `WATER_LEVEL` (0.45) to `WATER_DOWN` (0.6) in the cosine between its normal and
+  the direction to the eye; beyond that nothing is asked. With
+  `waves` the mirrored direction's height is taken without its sign, so that
+  the water does not mirror its bed.
+- `foam`, a depth: white foam (`FOAM_WHITE`) covers the share `foam_share` of
+  the pixel, `out` being the water's depth straight down (`gap` of
+  std.gfx3d.69 times the height of the direction to the eye) over `foam`,
+  held to 0 to 1. The share is the larger of an edge and of threads, times
+  `1 - smooth_step(0.6, 1, out)` and `FOAM_THICK` (0.75). Both come from two
+  smooth patterns of the kind std.gfx3d.82 uses, `FOAM_FINE` (3) and 1.4 times
+  that squares a unit, that drift past each other with `Scene.time`. With
+  `high` their mean and `apart` the distance between them, the edge is
+  `1 - smooth_step(0, 0.2, out + (0.5 - high) / 2)` times
+  `1 - 0.7 smooth_step(0, 0.4, apart)`: white in patches, with holes. The
+  threads run where the two are alike, `FOAM_THREAD (1 - out)²` wide in
+  `apart`, times `0.8 (1 - out) smooth_step(0.3, 0.7, high)`, so they break up
+  and thin out towards deep water;
+  far away they are drawn wider and as much fainter. Foam takes the place of
+  the water's color, of its shine and of what `deep` lets through, before
+  `meet`, `near` and `far`.
+- `by_wind`: the ripples run with `Scene.wind`. They are the four of
+  std.gfx3d.69 seen along the wind, all of them going downwind
+  (`wind_ripple`), and `waves` is multiplied by the wind's strength over the
+  ground times `Scene.gust` at the place (std.gfx3d.42). Without wind the
+  water lies still.
+
+*(ADR 1828)*
+
+```ail rules=std.gfx3d.120
+use std.gfx3d
+
+fn main()
+    mut scene := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 2.0, 8.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0), [], 0x90b0d0)
+    scene.light.mirror = 1.0
+    scene.mirror_frame = gfx3d.MirrorFrame()
+    scene.wind = gfx3d.v3(0.8, 0.0, 0.0)
+    scene.veils = [gfx3d.Veil(deep: 1.5, waves: 0.15, mirror: true, foam: 0.3, by_wind: true)]
+    print(scene.watery())
+```
+
+**std.gfx3d.124** — `Scene.clouds` (`Clouds`), `none` by default, lets clouds
+take some of the sun from the land. Over a point `p` the picture `picture`, a
+texture of one picture, is read in its largest copy, smoothed and repeating,
+at `(q.x, q.z) / size`, where `q` is where the line from `p` towards the sun
+meets the height `height`, less the way the clouds have gone:
+`Scene.wind * Scene.time * speed` plus `moved`. A sun lower than a sine of 0.1
+counts as that high for this line's slope. With `e = (1 - cover) * (1 + soft) -
+soft` the cloud there is `smooth_step(e, e + soft, red)` thick, and the sun's
+light on the surface is multiplied by `1 - shadow` times that, after the
+shadow map and also without one. `cover` (0.5) and `shadow` (0.5) are
+taken as at most 1 and `soft` (0.45) as 0.001 to 1. A point at or above `height` keeps its sun.
+
+`cloud_picture(seed: 1, side: 256)` makes such a picture: `side` by `side`,
+16 to 2048, five sizes of lumps that go on across its edges, each grey as common
+as the next, so that about the share `cover` of the land is shaded.
+
+Nothing is taken when `shadow`, `cover` or `size` is not above 0, when the sun is
+below the horizon (`Scene.clouded` is then false), or while the picture is
+not there or is a texture of layers or surroundings. Lamps, the ambient light,
+particles, shafts of light (std.gfx3d.62) and the drawn sky take no notice of
+the clouds. Only shaders of such a scene hold the code (`EXTRA_CLOUDS`), and
+the veils'. A wind that changes while `speed` is not 0 moves the clouds at
+once by the time gone; a game with one adds up `moved` itself.
+*(ADR 1832)*
+
+```ail rules=std.gfx3d.124
+use std.gfx3d
+use std.gfx3d.render
+
+fn main()
+    mut r := render.software()
+    mut scene := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 40.0, 90.0), gfx3d.v3(0.0, 0.0, 0.0), 55.0, 1.0), [], 0x90b0d0)
+    scene.wind = gfx3d.v3(6.0, 0.0, 0.0)
+    scene.clouds = gfx3d.Clouds(picture: r.add_texture(gfx3d.cloud_picture()), cover: 0.4)
+    print(scene.clouded())
+```
+
+**std.gfx3d.125** — An `Instance` with `relief` above 0 has depth: the alpha of
+its `normals` picture (std.gfx3d.23) says how high the surface lies, 255 at the
+mesh's own surface and 0 at `relief` below it, in the world's units.
+`gfx3d.with_heights(normals, heights)` makes such a picture, with the red of
+`heights`, a picture of any size, as the alpha. A normal map whose alpha is 255
+everywhere draws flat.
+
+All the item's pictures are read where the line of sight meets the relief, and
+as large as where it meets the mesh. The line goes on below the mesh in a
+straight way, a surface seen flatter than a cosine `c` of 0.2 counting as 0.2.
+It asks for the height at `floor(16.5 - 12 * c)` places evenly spaced down to
+`relief` and at the top, in the size of copy for the pixel's larger step, and
+the place is on the straight line between the last one above the surface and
+the first one under it. With `d` the distance from the eye, the depth is
+`relief * (1 - smooth_step(f * 2 / 3, f, d))`, where `f` is `relief_far` (15)
+rounded up, 1 to 1000; from `f` on nothing is asked. `relief` counts up to 3.99.
+That depth is multiplied by `smooth_step(1, 4, p)`, `p` being how many pixels
+deep it is, for a pixel as large as the shorter of the two ways over the surface
+to the next ones: stones of a pixel or two would shimmer.
+
+Where the line passes less than half a pixel over a stone, that stone covers a
+part of the pixel. At each place `k` from the third that is above the surface,
+with the line higher there than one place back and no lower one place before
+that (`h2`, `h1`, `h0` from the first of the three on, shares of the depth), the
+line clears the stone by `h1 - (h2 - h0) * s / 8` at the place `k - 1 + s / 2`,
+`s` being `(h2 - h0) / (h2 - 2 * h1 + h0)`. The stone covers
+`0.5 - max(o, -0.5)`, `o` being that clearance in pixels; the one that covers most
+counts. The item's color and normals pictures are mixed by that share with
+themselves at that stone, and so much less of the relief's own shadow counts.
+
+With `relief_shade` what stands out keeps the sun off what lies lower: from the
+place met, four places on the way to the sun are asked, and the sun's light is
+multiplied by `1 - min(6 * h, 1)`, `h` being how far, as a share of the depth,
+the relief stands above the line at most. Lamps take no notice of it.
+
+The mesh stays as it is: its outline is flat, and so are its depth, its shadow,
+fog, occlusion and picking. An item that is a cut-out, see-through or a veil, or
+that has `layers`, stays flat (`Instance.sunk` is false). A custom shader
+(std.gfx3d.41) gets the moved `u` and `v`. Only shaders of a scene with such an
+item hold the code (`EXTRA_RELIEF`).
+
+A normal map in BC5 blocks has no alpha, so it draws flat. Nothing picks BC5 by
+itself: a program names it, and one with heights stays plain or goes in BC7,
+which keeps all four. *(ADR 1833)*
+
+```ail rules=std.gfx3d.125
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn main() ! image.ImageError
+    mut r := render.software()
+    wall := r.add_mesh(gfx3d.box(4.0, 2.0, 0.2))
+    stones := gfx3d.with_heights(image.solid(2, 2, 0x8080ffff)?, image.solid(2, 2, 0x606060ff)?)
+    item := gfx3d.Instance(mesh: wall, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x908878, normals: r.add_texture(stones), relief: 0.05, relief_shade: true)
+    print("{item.sunk()} {stones.pixels[3]}")
+```
+
+**std.gfx3d.131** — A mark is a picture that lies on a solid surface: dirt, a
+crack, a poster. `Stamp.cut(mesh, item)` gives the part of `item`'s mesh inside
+a box as a mesh of its own. The box's middle is `at`, its picture is `wide` by
+`tall`, and it is `deep` along `way`, half of that before and behind `at`, all
+in the world's units. The picture's top is as near to +y as it goes, or -z when
+`way` is within a cosine of 0.99 of straight up or down, and `turn` turns it
+clockwise as seen. `left`, `top`, `right` and `bottom` choose the part of the
+texture it shows. A triangle is kept where the cosine between its normal and
+the way back is `steep` (0.3) or more, cut at the box's sides, and lifted by
+`MARK_LIFT` (0.0005) along its normals. The result is in the mesh's own space:
+an item with that mesh and `item`'s place, turn, `scale` and `sway` lies on it.
+A mesh that bends, or a box with no size, gives a mesh with no triangles.
+
+Such an item names a veil (std.gfx3d.68) with `laid`. It is drawn after the
+opaque items and before what shades them (std.gfx3d.45) and lights the air, in
+the order of `Scene.items` in place of farthest first (`Scene.is_laid`), and
+casts no shadow. The veil's other fields work as they do. Its depths are those
+of the camera matrix `laid_matrix(vp, eye)`: every depth, 0 to 1, less
+`LAID_NEARER` (0.00000036) and less `LAID_ROUNDING` (0.00000024) times the
+eye's distance from the world's middle over the place's distance along the
+sight, so that no surface shows through its own mark.
+
+`Marks` keeps marks made on things that stand still, `most` (64) of them:
+`add(stamp, mesh, item)` cuts one and drops the oldest over that number, false
+when nothing was in the box; `mesh()` is all of them as one mesh, to be given to
+`Renderer.update_mesh` after an `add`; `item(mesh, texture, veil)` draws it.
+A mark on an item with `relief` (std.gfx3d.125) lies at the mesh, over the
+relief. *(ADR 1839)*
+
+```ail rules=std.gfx3d.131
+use std.gfx3d
+
+fn main()
+    wall := gfx3d.box(4.0, 3.0, 0.2)
+    item := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 1.5, 0.0), color: 0x908878)
+    mut marks := gfx3d.Marks(most: 100)
+    stamp := gfx3d.Stamp(at: gfx3d.v3(0.5, 1.6, 0.1), way: gfx3d.v3(0.0, 0.0, -1.0), wide: 0.6, tall: 0.9)
+    print("{marks.add(stamp, wall, item)} {marks.mesh().triangle_count()}")
+```
+
+**std.gfx3d.137** — Water (a veil with `deep`, std.gfx3d.69, that does not
+`add`) shows what lies under it as light through water does when its veil has
+`bend` above 0 or `under` (`Veil.looked_through`).
+
+- `under`, a color, is what is left at `deep` of white light: each channel's
+  `exp(-gap / deep)` of std.gfx3d.69 becomes `exp(-fade * gap / deep)`, `fade`
+  being `-ln(c / 255)` with `c` the channel of `under`, not below 1 (`fades`,
+  `tinted`). Without it every `fade` is 1.
+- `bend`, 0 to 2, 1 as water does: the pixel shows the place that the bent
+  light comes from. Light is `1 - WATER_BEND * bend` times as fast in the water,
+  and its way turns by that at the pixel's normal, ripples included. The way's
+  length is the one that ends as deep as the ground straight behind the pixel
+  lies, or `BEND_DEEPEST` (4) times `deep` along the sight when that is less
+  (`bent_way`). Places on it are looked up in the picture of the frame's opaque
+  items: first its end, and when that lies behind a surface then `BEND_HALVES`
+  (5) halvings between there and the water. The light comes from between the last
+  two places, by how far each lies from the surface, when the later one lies
+  behind it by less than `BEND_THICK` (4) times what is left of the way;
+  otherwise from the last place before a surface. `gap` for the color is then
+  the length of the way to there, and on to the surface when it was not met.
+- What is seen is the picture as the opaque items, their marks, the shade of
+  corners and the light in the air left it, mixed from the four nearest pixels,
+  or the one pixel when one of the four lies before the water, so that a thing
+  before the water does not smear into it. A place out of the picture is taken
+  nearer (`bent_place`), so that the picture's edge does not show in the water.
+- `meet`, `near`, `far` and `foam` work as they do, with the ground straight
+  behind the pixel.
+
+Another see-through item behind the water is not seen in such water, and what
+the frame does not show, such as the far side of a post, is not either. The
+frame is copied once when an item with such a veil is drawn
+(`Scene.looked_through`), and not otherwise. *(ADR 1846)*
+
+```ail rules=std.gfx3d.137
+use std.gfx3d
+
+fn main()
+    sea := gfx3d.Veil(deep: 1.5, bend: 1.0, under: 0x3f9a96, waves: 0.1, span: 2.0)
+    print("{sea.looked_through()} {sea.fades().x > sea.fades().y}")
+```
 
 **std.gfx3d.70** — With `Scene.smoothing` set, a renderer keeps the frame it
 shows and the depths of its solid items, and the next frame of the same size
@@ -2113,7 +2417,7 @@ grade's look; a window's overlay is not in it. There is no frame before on
 the first frame, after the size changes, after a frame drawn without
 `mirror_frame`, and when `MirrorFrame.cut` is true, which a program sets
 for the frame after the camera jumps: those frames are as without
-`mirror_frame`. Veils (std.gfx3d.68) do not mirror the frame. A scene
+`mirror_frame`. A veil mirrors it only as std.gfx3d.120 has it. A scene
 without `mirror_frame` is drawn by shaders without this code
 (`EXTRA_FRAME`) and keeps no frame, as before to the bit; the renderers
 agree as closely as on the mirrored sky, except at the edges of what is
