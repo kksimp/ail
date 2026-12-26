@@ -100,6 +100,10 @@ if [ "${1:-linux}" = mac ]; then
     step "./ail run tools/job3d/probes_ahead.ail"
     ./ail run tools/job3d/probes_ahead.ail 2>&1 | tee /tmp/gfx3d_probes.txt
     grep -q 'handed over ahead: .* true$' /tmp/gfx3d_probes.txt || { echo "FAILED: probes_ahead.ail"; fail=1; }
+    # A frame handed over ahead keeps its own lamps.
+    step "./ail run tools/job3d/lamps_ahead.ail"
+    ./ail run tools/job3d/lamps_ahead.ail 2>&1 | tee /tmp/gfx3d_lamps.txt
+    grep -q 'handed over ahead: .* true$' /tmp/gfx3d_lamps.txt || { echo "FAILED: lamps_ahead.ail"; fail=1; }
     run tools/app-host/macos/run.sh
     step "surfaces between two processes (prints every return code)"
     run ./ail build tools/job3d/send.ail -o /tmp/gfx3d_send
