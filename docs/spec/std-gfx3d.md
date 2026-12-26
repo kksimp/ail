@@ -2415,8 +2415,8 @@ none of it once the blade has sunk into the ground. `scene.grass_tiles(grounds)`
 draws: those within `reach` that may be in the picture, each with the
 blades its nearest place keeps (`count` of them: `first`, `first + step` and
 so on; a square within `GRASS_QUARTERS`, 16, units comes in quarters, and a
-quarter within half of that in quarters again) and with 9 points within `GRASS_CLOSE` (8)
-units, 5 within `GRASS_MID` (40) and 3 beyond, less where `Grass.points` or
+quarter within half of that in quarters again) and with 9 points within `GRASS_CLOSE` (5)
+units, 5 within `GRASS_MID` (15) and 3 beyond, less where `Grass.points` or
 `detail` says so. `Timings.blades` and `blade_points` count what was sent
 (`grass_sent`). A GPU makes each blade in its vertex shader from the frame's
 floats (`scene.grass_block`) and the grounds' words (`ground_words`), one
