@@ -2272,9 +2272,9 @@ is drawn by the shaders it had, as before to the bit. The renderers agree
 as closely as on halos. *(ADR 1786)*
 
 **std.gfx3d.89** — `Scene.finishes` is a table of at most `MAX_FINISHES` (8)
-`Finish`es: ways a material (std.gfx3d.81) is lit close to the eye. An item
+`Finish`es: ways a surface is lit close to the eye. An item
 names one with `Instance.finish` and may name a second with
-`Instance.finish_over`; it is then a material, and a number the table does not
+`Instance.finish_over`; it stays a material (std.gfx3d.81) or not as it was, and a number the table does not
 hold counts as `none`. Where each is, the red of the item's roughness map
 (std.gfx3d.24) says (`finish_mask`): `finish` has the share
 `(0.4765 - red) / 0.4765` under the middle, 1 at red 0; `finish_over` the
@@ -2293,11 +2293,12 @@ finish its far form sooner. A finish is drawn in full from
 `Finish.near` such pixels (500 by default), in its far form, which costs what
 the plain material does, at half of `near` and under, and between them as
 the mix `finish_share`, the smooth step from `near / 2` to `near`. An item's
-record holds its finishes with its metal (`finish_code`):
-`metal + 2 * (finish + 1) + 32 * (finish_over + 1)`, `none` counting as -1,
-which is the metal itself for an item with none. A `Finish` with no more than
+record holds its finishes with its fourth float, a material's metal or
+another item's shine, kept under 16 (`finish_code`):
+`held + 16 * (finish + 1) + 256 * (finish_over + 1)`, `none` counting as -1,
+which is the float itself for an item with none. A `Finish` with no more than
 `near` set changes no picture: the skin, cloth and hair it can hold are rules
-of their own. *(ADR 1800)*
+of their own. *(ADR 1800, ADR 1820)*
 
 ```ail rules=std.gfx3d.89
 use std.gfx3d
@@ -2316,19 +2317,23 @@ fn main()
 `0xRRGGBB`, lets the light of the sun and of the lamps begin past the edge
 of its shadow, each channel by its own amount: where the light meets the
 surface with the cosine `c`, channel `j` is lit by
-`skin_wrap(c, w[j]) = clamp((c + w[j]) / (1 + w[j]), 0, 1)` in place of
-`max(c, 0)`, and `w` is the scatter as three numbers from 0 to 1, times the
-finish's share of the place and times `finish_share` there
-(`Scene.scatter_at`). With red furthest, skin turns red where light gives
-way to shadow. Far away `w` is 0 and the surface is the plain material to
+`skin_wrap(c, w[j])` in place of `max(c, 0)`: `c` where `c >= w[j]`, so
+that what faces the light is lit as without; 0 where `c <= -w[j]`; and
+`(c + w[j])^2 / (4 * w[j])` between. `w` is the scatter as three numbers
+from 0 to 1, times the finish's share of the place and times `finish_share`
+there (`Scene.scatter_at`). With red furthest, skin turns red where light
+gives way to shadow; about `0x99402a` suits it. A scatter near 0 is the
+plain picture. Far away `w` is 0 and the surface is the plain material to
 the bit. The highlight, the sky's light and what an item lets `through` are
 as before. The wrapped light is shadowed as the light's shadow map says,
 with the place asked about moved towards the light by `Finish.thick` metres
-(0.25 by default) for each unit that `c` is under `SKIN_MARGIN` (0.15): the
-thing that wears the finish, about that thick, does not keep its own
-wrapped light off, and whatever is farther towards the light does. The
+(0.25 by default) for each unit that `c` is under 0, and not at all where
+the surface faces the light: the thing that wears the finish, about that
+thick, does not keep its own wrapped light off, whatever is farther
+towards the light does, and a shadow cast on the lit side has the same edge
+for the wrapped light as for the plain. The
 three renderers draw the same picture. Light that passes through thin parts
-is not part of this rule. *(ADR 1804)*
+is not part of this rule. *(ADR 1804, ADR 1820)*
 
 ```ail rules=std.gfx3d.92
 use std.gfx3d
