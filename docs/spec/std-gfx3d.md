@@ -4315,3 +4315,45 @@ fn main()
     scene.clouds = gfx3d.Clouds(picture: r.add_texture(gfx3d.cloud_picture()), cover: 0.4, height: 500.0, size: 2400.0, thick: 400.0)
     print(scene.heaped())
 ```
+
+**std.gfx3d.146** — A `Level` says how much of what a scene asks for is drawn.
+`gfx3d.low()`, `medium()`, `high()` and `ultra()` give one, `gfx3d.levels()`
+all four with the lightest first, and `gfx3d.level_named(name)` the one with
+that `name`, or `none`. It is a plain value; any field may be changed.
+`scene.at_level(level)` applies it, and turns nothing on:
+
+- `Scene.quality` is multiplied by `quality`, and `Scene.shrink` becomes
+  `drawn` where that is larger; a renderer draws only sizes named to
+  `prepare_shrinks` (std.gfx3d.133).
+- Of the light, `shadows` stays on only where both have it, `shadow_reach` is
+  multiplied, `shadow_turns` is at least the level's and `lamp_shadows` at most
+  the level's. `contact` false makes `Light.contact` 0.
+- `occlusion`, `bloom`, `smoothing`, `probes` and `mirror` false make the
+  scene's field `none`. `occlusion_half` sets `Occlusion.half`, and
+  `mirror_solids` false clears `MirrorFrame.solids`.
+- `cloud_volume` false makes `Clouds.thick` 0.
+- Every `Grass` has at most `grass_density` and `grass_reach`; with a
+  `grass_reach` of 0 there is no grass.
+- Every `Finish.near` is at least `finish_near`; `fine` false makes
+  `Finish.fine` 0, and `hair` false `fringe` and `strand`.
+- Every item's `relief_far` is multiplied by `relief`, and at 0 its `relief` is
+  0. An item that joins later takes `item.at_level(level)`.
+
+`live_reach` is for the program, as the `reach` it gives `refresh_environment`
+(std.gfx3d.136), 0 for surroundings drawn once. Weather, puddles, marks, fog,
+the number of lamps and `reflections` are as they were. Some of it multiplies,
+so a scene takes a level once. *(ADR 1864)*
+
+```ail rules=std.gfx3d.146
+use std.gfx3d
+
+fn main()
+    mut scene := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 2.0, 8.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0), [], 0x203040)
+    scene.bloom = gfx3d.Bloom()
+    scene.occlusion = gfx3d.Occlusion()
+    mut level := gfx3d.medium()
+    level.bloom = false
+    scene.at_level(level)
+    print(scene.bloom == none)
+    print(scene.occlusion == none)
+```

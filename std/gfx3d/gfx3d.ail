@@ -12972,3 +12972,197 @@ pub fn Scene.grass_block(
         out[o + 29] = dry.y
         out[o + 30] = dry.z
     out
+
+# ---- Quality levels (std.gfx3d.146) ----
+
+## How much of what a scene asks for is drawn, for computers of different
+## strength: `low`, `medium`, `high` and `ultra` give one, any field may be
+## changed after, and `Scene.at_level` applies it. Plain values, so that a game
+## can save one or show it as its settings.
+pub struct Level
+    ## What a settings menu shows and a game saves (`level_named`).
+    pub name str
+    ## How many times smaller each way frames are drawn and then enlarged
+    ## (`Scene.shrink`). A renderer draws only sizes named to
+    ## `prepare_shrinks`.
+    pub drawn float = 1.0
+    ## Multiplies `Scene.quality`: under 1 things get their far forms sooner.
+    pub quality float = 1.0
+    ## Whether anything casts shadows, multiplies how far they reach, and the
+    ## turns the far squares of their map are drawn in at least
+    ## (`Light.shadow_turns`).
+    pub shadows bool = true
+    pub shadow_reach float = 1.0
+    pub shadow_turns int = 1
+    ## The most lamps that cast shadows. Every lamp shines at every level.
+    pub lamp_shadows int = 4
+    ## The shade where surfaces meet, and whether it is worked out for every
+    ## second pixel each way.
+    pub occlusion bool = true
+    pub occlusion_half bool = false
+    ## The sun's small shadows (`Light.contact`).
+    pub contact bool = true
+    pub bloom bool = true
+    pub smoothing bool = true
+    pub probes bool = true
+    ## Whether anything mirrors the frame before, and whether puddles and
+    ## solid things do, not water alone.
+    pub mirror bool = true
+    pub mirror_solids bool = true
+    ## How far a live environment shows its surroundings: what a game gives
+    ## `Renderer.refresh_environment` as `reach`. 0 is for one drawn once,
+    ## while loading, and not again. `at_level` does nothing with it.
+    pub live_reach float = 300.0
+    ## Whether clouds stand in the sky with volume (`Clouds.thick`).
+    pub cloud_volume bool = true
+    ## The most blades on a square unit, and the farthest they reach,
+    ## 0 for no grass.
+    pub grass_density float = 1200.0
+    pub grass_reach float = 150.0
+    ## Multiplies how far off a relief is seen (`Instance.relief_far`); 0
+    ## takes it away.
+    pub relief float = 1.0
+    ## Finishes: the least `near`, whose larger numbers draw them in full only
+    ## closer by, and whether they have fine relief, and soft edges and bands of
+    ## shine on hair.
+    pub finish_near float = 0.0
+    pub fine bool = true
+    pub hair bool = true
+
+## For the slowest computers: the sun's shadows close by, and none of what is
+## worked out over the whole frame. Give shiny things surroundings of their own
+## (`Scene.reflections`, drawn once while loading), or they mirror the bright
+## sky alone. *Estimated*, not timed, for an M1 at 30 frames a second.
+pub fn low() Level
+    Level(
+        name: "low",
+        drawn: 1.5,
+        quality: 0.7,
+        shadow_reach: 0.5,
+        shadow_turns: 3,
+        lamp_shadows: 0,
+        occlusion: false,
+        contact: false,
+        bloom: false,
+        smoothing: false,
+        probes: false,
+        mirror: false,
+        mirror_solids: false,
+        live_reach: 0.0,
+        cloud_volume: false,
+        grass_density: 600.0,
+        grass_reach: 50.0,
+        relief: 0.0,
+        finish_near: 1000.0,
+        fine: false,
+        hair: false,
+    )
+
+## *Estimated*, not timed, for a GTX 1660 at 1920x1080 and 60 frames a second.
+pub fn medium() Level
+    Level(
+        name: "medium",
+        quality: 0.85,
+        shadow_reach: 0.75,
+        shadow_turns: 2,
+        lamp_shadows: 1,
+        occlusion_half: true,
+        contact: false,
+        smoothing: false,
+        live_reach: 0.0,
+        cloud_volume: false,
+        grass_density: 900.0,
+        grass_reach: 70.0,
+        relief: 0.5,
+        finish_near: 700.0,
+        fine: false,
+        hair: false,
+    )
+
+## A village street with every effect takes an RTX 3070 about 8 ms at
+## 2560x1440.
+pub fn high() Level
+    Level(
+        name: "high",
+        shadow_turns: 2,
+        lamp_shadows: 2,
+        live_reach: 30.0,
+        grass_reach: 100.0,
+        finish_near: 500.0,
+    )
+
+## Nearly everything as the scene asks for it, with detail kept farther.
+pub fn ultra() Level
+    Level(name: "ultra", quality: 1.3, finish_near: 250.0)
+
+## All four, the lightest first.
+pub fn levels() List[Level]
+    [low(), medium(), high(), ultra()]
+
+## The level of that name, as a game saved it.
+pub fn level_named(name str) Level?
+    for level in levels()
+        if level.name == name
+            return level
+    none
+
+## Draws the scene at `level` (std.gfx3d.146): takes away or limits what the
+## scene asks for and turns nothing on, so build the scene at its best first.
+## Once for a scene, since some of it multiplies. What tells the player
+## something stays at every level: weather, marks, fog and every lamp's light.
+## Items added later take `Instance.at_level`.
+pub fn Scene.at_level(mut self, level Level)
+    self.quality = self.quality * level.quality
+    self.shrink = self.shrink.max(level.drawn)
+    self.light.shadows = self.light.shadows and level.shadows
+    self.light.shadow_reach = self.light.shadow_reach * level.shadow_reach
+    self.light.shadow_turns = self.light.shadow_turns.max(level.shadow_turns)
+    self.light.lamp_shadows = self.light.lamp_shadows.min(level.lamp_shadows)
+    if not level.contact
+        self.light.contact = 0.0
+    if not level.occlusion
+        self.occlusion = none
+    elif was := self.occlusion
+        mut shade := was
+        shade.half = shade.half or level.occlusion_half
+        self.occlusion = shade
+    if not level.bloom
+        self.bloom = none
+    if not level.smoothing
+        self.smoothing = none
+    if not level.probes
+        self.probes = none
+    if not level.mirror
+        self.mirror_frame = none
+    elif was := self.mirror_frame
+        mut kept := was
+        kept.solids = kept.solids and level.mirror_solids
+        self.mirror_frame = kept
+    if not level.cloud_volume
+        if was := self.clouds
+            mut flat := was
+            flat.thick = 0.0
+            self.clouds = flat
+    if level.grass_reach <= 0.0
+        self.grass = []
+    for i in 0..self.grass.len()
+        self.grass[i].density = self.grass[i].density.min(level.grass_density)
+        self.grass[i].reach = self.grass[i].reach.min(level.grass_reach)
+    for i in 0..self.finishes.len()
+        self.finishes[i].near = self.finishes[i].near.max(level.finish_near)
+        if not level.fine
+            self.finishes[i].fine = 0.0
+        if not level.hair
+            self.finishes[i].fringe = 0.0
+            self.finishes[i].strand = 0.0
+    if level.relief != 1.0
+        for i in 0..self.items.len()
+            if self.items[i].relief > 0.0
+                self.items[i].at_level(level)
+
+## The part of `Scene.at_level` that an item holds, for one that joins the
+## scene later: its relief.
+pub fn Instance.at_level(mut self, level Level)
+    self.relief_far = self.relief_far * level.relief
+    if level.relief <= 0.0
+        self.relief = 0.0
