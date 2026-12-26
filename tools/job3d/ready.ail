@@ -575,6 +575,31 @@ fn enlarged() bool ! render.RenderError
         right = right and after == ready
     right
 
+## `shrink` turned on in play (std.gfx3d.133): `prepare_all` draws a frame at
+## each named factor for each scene, so none of them makes a pipeline.
+fn shrunk() bool ! render.RenderError
+    mut r := render.open()
+    mut scene := odd(r.add_mesh(gfx3d.box(6.0, 0.2, 6.0)), 0.02)
+    scene.mirror_frame = gfx3d.MirrorFrame()
+    scene.light.contact = 0.6
+    scene.wetness = 0.8
+    scene.rain = 0.5
+    r.prepare_shrinks([1.25, 1.5])
+    r.prepare_all([scene], W, H)?
+    ready, _ := r.pipelines_made()
+    for factor in [1.0, 1.25, 1.5, 1.0, 1.25]
+        scene.shrink = factor
+        _ := r.render_enlarged(scene, W, H, W, H)?
+    # Fewer effects than the scene named: what was made stands in for them.
+    scene.rain = 0.0
+    scene.light.contact = 0.0
+    for factor in [1.25, 1.0]
+        scene.shrink = factor
+        _ := r.render_enlarged(scene, W, H, W, H)?
+    after, _ := r.pipelines_made()
+    print("shrunk in play: {after - ready} in the frames, {after == ready}")
+    after == ready
+
 fn ringed(s gfx3d.Surface) gfx3d.Color
     k := 0.5 + 0.5 * (s.at.x * 5.0).cos()
     gfx3d.Color(r: s.color.r * k, g: s.color.g, b: s.color.b * k)
@@ -719,6 +744,7 @@ fn main() ! render.RenderError | fs.IoError
     all = at_once()? and all
     all = mixed()? and all
     all = enlarged()? and all
+    all = shrunk()? and all
     all = painted()? and all
     # Last: standard error goes to a file from there on.
     all = unprepared()? and all

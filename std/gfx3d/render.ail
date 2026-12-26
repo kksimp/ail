@@ -65,6 +65,9 @@ pub struct Renderer
     ## Probes of `add_probes` (std.gfx3d.94).
     held_probes List[probes.Probes] = []
     ## What the software renderer's eye has come to (std.gfx3d.77).
+    ## The factors `prepare_shrinks` named, and `set_upscale`'s own.
+    shrinks List[float] = []
+    upscale float = 1.0
     eye float = 1.0
     ## The handles of meshes that still hold the bytes `gfx3d.prepared` wrote
     ## (std.gfx3d.75): dropped once the GPU has them.
@@ -362,6 +365,45 @@ pub fn Renderer.add_environment(mut self, faces List[image.Image]) int
             self.vk = other
     self.textures.len() - 1
 
+## Names the factors a scene's `shrink` may take, at most three, each above 1
+## and at most 2: a frame is drawn that many times smaller each way and
+## enlarged. `prepare` then makes their pictures, one set for each size, and a
+## frame that asks for another factor is drawn with the nearest named, so none
+## is made in play (std.gfx3d.133). None named, `shrink` does nothing.
+pub fn Renderer.prepare_shrinks(mut self, shrinks List[float])
+    requires shrinks.len() <= 3
+    self.shrinks = [s.max(1.0).min(2.0) for s in shrinks]
+    keeps := self.shrinks.len() + 1
+    if found := self.vk
+        mut other := found
+        other.keeps = keeps.max(2)
+        # Sharing starts and stops with nothing on the old memory.
+        if other.shares_pictures != (self.shrinks.len() > 0)
+            other.drop_targets()
+            other.drop_common()
+            other.shares_pictures = self.shrinks.len() > 0
+        self.vk = other
+    if gpu := self.gpu
+        mut device := gpu
+        device.keeps = keeps
+        self.gpu = device
+
+## The factor `scene` is drawn smaller by: of 1 and those named, the nearest to
+## the one it asks.
+fn Renderer.shrunk_by(self, scene gfx3d.Scene) float
+    mut best := 1.0
+    for s in self.shrinks
+        if (s - scene.shrink).abs() < (best - scene.shrink).abs()
+            best = s
+    best
+
+## The size a `w` by `h` frame of `scene` is drawn at.
+fn Renderer.shrunk(self, scene gfx3d.Scene, w int, h int)(int, int)
+    by := self.shrunk_by(scene)
+    if by == 1.0
+        return (w, h)
+    ((w.to_float() / by).round().to_int().max(1), (h.to_float() / by).round().to_int().max(1))
+
 ## Makes now what the first `w` by `h` frames of `scene` would make on a GPU:
 ## the frame's target, the passes its effects need and the shaders for the set
 ## of effects it uses, so that no frame of a game waits for them
@@ -403,7 +445,6 @@ fn Renderer.ready_for(
     enlarges bool,
     any_effect bool,
 ) ! RenderError
-    self.prepared = true
     if found := self.vk
         mut other := found
         other.prepare(scenes, w, h, enlarges: enlarges, any_effect: any_effect) else err
@@ -417,6 +458,22 @@ fn Renderer.ready_for(
             self.gpu = device
             return RenderError(why: err.why)
         self.gpu = device
+    if self.shrinks.len() > 0 and self.backend() != "software"
+        # A frame drawn at each size makes that size's pictures and enlarger
+        # (std.gfx3d.133).
+        out_w := (w.to_float() * self.upscale).round().to_int()
+        out_h := (h.to_float() * self.upscale).round().to_int()
+        for scene in scenes
+            mut each := scene
+            for s in [1.0].concat(self.shrinks)
+                each.shrink = s
+                if self.vk != none
+                    _ := self.render_enlarged(each, w, h, out_w, out_h)?
+                else
+                    target := self.shared(out_w, out_h) else
+                        return RenderError(why: "std.gfx3d.133: cannot make a surface to prepare with")
+                    self.render_shared(each, w, h, target)?
+    self.prepared = true
 
 ## How many pipelines there are before a frame, or -1 when nobody asked to be
 ## told of late ones.
@@ -1231,6 +1288,7 @@ fn Renderer.show(mut self, scene_shown gfx3d.Scene) ! RenderError
     if found := self.vk
         mut other := found
         other.slow_live = self.live_ns
+        other.shrunk = self.shrunk_by(scene_shown)
         other.present(self.meshes, self.textures, scene_shown) else err
             failed = true
             why = err.why
@@ -1266,6 +1324,7 @@ pub fn Renderer.can_upscale(self) bool
 ## window, from 1 to 4, and enlarge it (std.gfx3d.99). The window's overlay
 ## stays as sharp as the window.
 pub fn Renderer.set_upscale(mut self, factor float)
+    self.upscale = factor.max(1.0).min(4.0)
     if found := self.vk
         mut other := found
         other.set_upscale(factor)
@@ -1311,18 +1370,21 @@ fn Renderer.share(
     mut failed := false
     if gpu := self.gpu
         mut device := gpu
+        dw, dh := self.shrunk(scene_shown, w, h)
+        device.family = (w, h)
         device.draw_shared(
             self.meshes,
             self.textures,
             scene_shown,
-            w,
-            h,
+            dw,
+            dh,
             target,
             ahead: ahead,
         ) else err
             failed = true
             why = err.why
         self.last = device.timings
+        device.family = (0, 0)
         self.gpu = device
     if failed
         return RenderError(why: why)
@@ -1341,7 +1403,9 @@ pub fn Renderer.render(mut self, scene gfx3d.Scene, w int, h int) image.Image ! 
 
 ## `scene` drawn `w` by `h` and enlarged to an `out_w` by `out_h` picture
 ## (std.gfx3d.99), as a view with `set_upscale` shows it where the GPU
-## enlarges: with no window, for a picture to keep or to compare.
+## enlarges: with no window, for a picture to keep or to compare. Each call
+## makes a new picture of that size, so a program that draws one for every frame
+## calls `render_enlarged_to` with bytes it keeps.
 pub fn Renderer.render_enlarged(
     mut self,
     scene gfx3d.Scene,
@@ -1351,29 +1415,51 @@ pub fn Renderer.render_enlarged(
     out_h int,
 ) image.Image ! RenderError
     requires w > 0 and h > 0 and out_w >= w and out_h >= h
-    larger := out_w != w or out_h != h
+    dw, dh := self.shrunk(scene, w, h)
+    larger := out_w != dw or out_h != dh
     if self.backend() == "software" or self.vk == none
         # Sharpened once, after the enlarging.
-        small := self.render(unsharpened(scene), w, h)?
+        small := self.render(unsharpened(scene), dw, dh)?
         mut px := [small.pixels[i] for i in 0..small.pixels.len()]
         if larger
-            px = soft.enlarged(px, w, h, out_w, out_h)
+            px = soft.enlarged(px, dw, dh, out_w, out_h)
         px = soft.sharpened(px, out_w, out_h, scene.sharpen_now(larger))
         made := image.image(out_w, out_h, bytes.from_list(px)) else err
             return RenderError(why: err.why)
         return made
     held := bytes.zeros(out_w * out_h * 4)
-    # Two calls, not one with a chosen scene: binding the scene to a name
-    # copies it, 1.5 ms a frame for 20,000 items.
-    if self.changes(scene)
-        self.enlarge_on(self.live(scene), w, h, out_w, out_h, held)?
-    else
-        self.enlarge_on(scene, w, h, out_w, out_h, held)?
+    unsafe
+        self.render_enlarged_to(scene, w, h, out_w, out_h, mem.null().offset(gpu_vec_addr(held)))?
     image.image(out_w, out_h, held) else err
         return RenderError(why: err.why)
 
-## `render_enlarged` on Vulkan into `held`, for `scene_shown`, which is
-## `Renderer.live` of the scene asked for.
+## `render_enlarged` into the `out_w * out_h * 4` bytes at `dst`: a program that
+## keeps them for every frame spends no time on a new picture for each.
+pub fn Renderer.render_enlarged_to(
+    mut self,
+    scene gfx3d.Scene,
+    w int,
+    h int,
+    out_w int,
+    out_h int,
+    dst *u8,
+) ! RenderError
+    # Not a `requires`: the native backend can't report one on a function taking a pointer.
+    if w <= 0 or h <= 0 or out_w < w or out_h < h
+        return RenderError(why: "a picture needs a positive size, and no smaller one to enlarge to")
+    if self.backend() == "software" or self.vk == none
+        made := self.render_enlarged(scene, w, h, out_w, out_h)?
+        unsafe
+            _ := memmove(dst, gpu_vec_addr(made.pixels), made.pixels.len())
+        return
+    # Two calls, not one with a chosen scene: binding the scene to a name
+    # copies it, 1.5 ms a frame for 20,000 items.
+    if self.changes(scene)
+        return self.enlarge_on(self.live(scene), w, h, out_w, out_h, dst)?
+    self.enlarge_on(scene, w, h, out_w, out_h, dst)?
+
+## `render_enlarged_to` on Vulkan, for `scene_shown`, which is `Renderer.live`
+## of the scene asked for.
 fn Renderer.enlarge_on(
     mut self,
     scene_shown gfx3d.Scene,
@@ -1381,23 +1467,25 @@ fn Renderer.enlarge_on(
     h int,
     out_w int,
     out_h int,
-    held bytes,
+    dst *u8,
 ) ! RenderError
     mut why := ""
+    dw, dh := self.shrunk(scene_shown, w, h)
     if found := self.vk
         mut other := found
-        unsafe
-            other.draw(
-                self.meshes,
-                self.textures,
-                scene_shown,
-                w,
-                h,
-                mem.null().offset(gpu_vec_addr(held)),
-                out_w: out_w,
-                out_h: out_h,
-            ) else err
-                why = err.why
+        other.drawn_for = (w, h)
+        other.draw(
+            self.meshes,
+            self.textures,
+            scene_shown,
+            dw,
+            dh,
+            dst,
+            out_w: out_w,
+            out_h: out_h,
+        ) else err
+            why = err.why
+        other.drawn_for = (0, 0)
         self.last = other.timings
         self.vk = other
     if why != ""

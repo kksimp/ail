@@ -3,11 +3,14 @@
 ## enlarged with no window.
 
 use std.gfx3d
+use std.mem
 use std.gfx3d.render
 use std.gfx3d.soft
 use std.gfx3d.spirv
 
 ## A `w` by `h` picture, `left` on its left half and `right` on its right.
+extern c "ail:rt" fn gpu_vec_addr(b bytes) int
+
 fn halves(w int, h int, left int, right int) List[u8]
     mut px := List[u8]()
     for _ in 0..h
@@ -94,6 +97,29 @@ fn main() ! render.RenderError
         if again[i] != large.pixels[i]
             alike = false
     print("drawn 96x64 and enlarged to {large.width}x{large.height}: {alike}")
+    mut kept := List[u8]()
+    for _ in 0..144 * 96 * 4
+        kept.push(0)
+    held := bytes.from_list(kept)
+    unsafe
+        r.render_enlarged_to(scene, 96, 64, 144, 96, mem.null().offset(gpu_vec_addr(held)))?
+    print("into kept bytes the same: {held == large.pixels}")
+    # A frame drawn smaller still for a turn (std.gfx3d.133).
+    scene.shrink = 1.5
+    unnamed := r.render_enlarged(scene, 96, 64, 144, 96)?
+    print("a shrink not named changes nothing: {unnamed.pixels == large.pixels}")
+    r.prepare_shrinks([1.25, 1.5])
+    r.prepare(scene, 96, 64)?
+    smaller := r.render_enlarged(scene, 96, 64, 144, 96)?
+    scene.shrink = 1.0
+    two_thirds := r.render_enlarged(scene, 64, 43, 144, 96)?
+    print("shrunk by 1.5 is the frame two thirds each way, enlarged: {smaller.pixels == two_thirds.pixels}")
+    scene.shrink = 1.4
+    near_by := r.render_enlarged(scene, 96, 64, 144, 96)?
+    print("1.4 is drawn as the nearest named: {near_by.pixels == smaller.pixels}")
+    scene.shrink = 1.0
+    after := r.render_enlarged(scene, 96, 64, 144, 96)?
+    print("and the next full frame is as before: {after.pixels == large.pixels}")
     unchanged := r.render_enlarged(scene, 96, 64, 96, 64)?
     print("to its own size it is the frame: {unchanged.pixels == plain.pixels}")
     # The CPU renderer has no window to enlarge in.

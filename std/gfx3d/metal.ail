@@ -3613,6 +3613,38 @@ fn lit_slot(item gfx3d.Instance, bends bool, shaders int) int
 
 ## The device, the pipelines, the textures of the last size drawn and the
 ## meshes uploaded so far.
+## The frame's pictures at one size, set aside while another is drawn
+## (std.gfx3d.133).
+struct Sized
+    w int = 0
+    h int = 0
+    color int = 0
+    resolved int = 0
+    zbuffer int = 0
+    tile_color int = 0
+    tile_depth int = 0
+    deep int = 0
+    shares int = 0
+    half_shares int = 0
+    air int = 0
+    haze int = 0
+    glows List[int] = []
+    kept List[int] = []
+    kept_deep int = 0
+    graded int = 0
+    lensed int = 0
+    streaks int = 0
+    sharp int = 0
+    glass int = 0
+    glass_deep int = 0
+    solid int = 0
+    grown int = 0
+    grown_size List[int] = []
+    scaler int = 0
+    scaler_sizes List[int] = []
+    small int = 0
+    large int = 0
+
 pub struct Metal
     ## Most nanoseconds of a frame spent on handing meshes over, 0 for no limit
     ## (std.gfx3d.73), and the mesh that is on its way.
@@ -3778,6 +3810,18 @@ pub struct Metal
     ## What the solid items drew, for water to show (std.gfx3d.137).
     solid int = 0
     glass_vp gfx3d.Mat4? = none
+    ## The picture and depths that hold the frame before, which are another
+    ## size's after a change of size, their size and the size the frame was
+    ## drawn for.
+    glass_read int = 0
+    glass_read_deep int = 0
+    glass_read_size(int, int) = (0, 0)
+    glass_family(int, int) = (0, 0)
+    ## The size a shrunk frame is a smaller one of; (0, 0) for its own.
+    pub family(int, int) = (0, 0)
+    ## How many sizes of pictures are kept at once (std.gfx3d.133).
+    pub keeps int = 1
+    shelf List[Sized] = []
     ## `Scene.lamps_in_order` of the frame being drawn (std.gfx3d.58).
     lamps_now List[gfx3d.PointLight] = []
     ## Where the items were and what their records held, kept between frames
@@ -5117,58 +5161,123 @@ fn gpu_seconds(command int, key int) float
     unsafe
         mem.from_cstr(ptr_of(msg0(text, "UTF8String"))).to_float() else 0.0
 
+## The pictures of the size being drawn, to set aside.
+fn Metal.stowed(self) Sized
+    Sized(
+        w: self.w,
+        h: self.h,
+        color: self.color,
+        resolved: self.resolved,
+        zbuffer: self.zbuffer,
+        tile_color: self.tile_color,
+        tile_depth: self.tile_depth,
+        deep: self.deep,
+        shares: self.shares,
+        half_shares: self.half_shares,
+        air: self.air,
+        haze: self.haze,
+        glows: self.glows,
+        kept: self.kept,
+        kept_deep: self.kept_deep,
+        graded: self.graded,
+        lensed: self.lensed,
+        streaks: self.streaks,
+        sharp: self.sharp,
+        glass: self.glass,
+        glass_deep: self.glass_deep,
+        solid: self.solid,
+        grown: self.grown,
+        grown_size: self.grown_size,
+        scaler: self.scaler,
+        scaler_sizes: self.scaler_sizes,
+        small: self.small,
+        large: self.large,
+    )
+
+## Draws into `set`'s pictures, which may be none yet.
+fn Metal.take_up(mut self, set Sized)
+    self.w = set.w
+    self.h = set.h
+    self.color = set.color
+    self.resolved = set.resolved
+    self.zbuffer = set.zbuffer
+    self.tile_color = set.tile_color
+    self.tile_depth = set.tile_depth
+    self.deep = set.deep
+    self.shares = set.shares
+    self.half_shares = set.half_shares
+    self.air = set.air
+    self.haze = set.haze
+    self.glows = set.glows
+    self.kept = set.kept
+    self.kept_deep = set.kept_deep
+    self.graded = set.graded
+    self.lensed = set.lensed
+    self.streaks = set.streaks
+    self.sharp = set.sharp
+    self.glass = set.glass
+    self.glass_deep = set.glass_deep
+    self.solid = set.solid
+    self.grown = set.grown
+    self.grown_size = set.grown_size
+    self.scaler = set.scaler
+    self.scaler_sizes = set.scaler_sizes
+    self.small = set.small
+    self.large = set.large
+
+## Releases a size's pictures, and forgets the frame before if it was one.
+fn Metal.let_go(mut self, set Sized)
+    if set.glass != 0 and set.glass == self.glass_read
+        self.glass_read = 0
+        self.glass_read_deep = 0
+        self.glass_vp = none
+    for old in [
+        set.color,
+        set.resolved,
+        set.zbuffer,
+        set.tile_color,
+        set.tile_depth,
+        set.deep,
+        set.shares,
+        set.half_shares,
+        set.air,
+        set.haze,
+        set.kept_deep,
+        set.graded,
+        set.lensed,
+        set.streaks,
+        set.sharp,
+        set.glass,
+        set.glass_deep,
+        set.solid,
+        set.grown,
+        set.scaler,
+        set.small,
+        set.large,
+    ]
+        .concat(set.glows)
+        .concat(set.kept)
+        if old != 0
+            msg0(old, "release")
+
 fn Metal.resize(mut self, w int, h int) ! MetalError
     if self.w == w and self.h == h
         return
-    for old in [
-        self.color,
-        self.resolved,
-        self.zbuffer,
-        self.tile_color,
-        self.tile_depth,
-        self.deep,
-        self.shares,
-        self.half_shares,
-        self.air,
-        self.haze,
-    ]
-        .concat(self.glows)
-        .concat(self.kept)
-        .concat([
-            self.kept_deep,
-            self.graded,
-            self.lensed,
-            self.streaks,
-            self.glass,
-            self.glass_deep,
-            self.solid,
-        ])
-        if old != 0
-            msg0(old, "release")
-    self.glass = 0
-    self.glass_deep = 0
-    self.solid = 0
-    self.glass_vp = none
-    self.kept = []
-    self.kept_deep = 0
-    self.graded = 0
-    if self.sharp != 0
-        msg0(self.sharp, "release")
-    self.sharp = 0
-    self.lensed = 0
-    self.streaks = 0
+    mut back := Sized()
+    for i in 0..self.shelf.len()
+        if self.shelf[i].w == w and self.shelf[i].h == h
+            back = self.shelf.remove_at(i)
+            break
+    if self.w > 0
+        self.shelf.push(self.stowed())
+    # The oldest go; with one size kept, that is the one just left.
+    while self.shelf.len() >= self.keeps.max(1)
+        self.let_go(self.shelf.remove_at(0))
+    self.take_up(back)
     self.kept_turn = -1
     self.kept_vp = none
-    self.color = 0
-    self.zbuffer = 0
-    self.tile_color = 0
-    self.tile_depth = 0
-    self.deep = 0
-    self.shares = 0
-    self.half_shares = 0
-    self.air = 0
-    self.haze = 0
-    self.glows = []
+    if back.resolved != 0
+        return
     # Read by bloom (std.gfx3d.46).
     self.resolved = texture(self.device, PIXEL_FORMAT, w, h, 1, read: true)
     self.w = w
@@ -6836,13 +6945,13 @@ fn Metal.start_main(self, enc int, scene gfx3d.Scene)
     msg2(
         enc,
         "setFragmentTexture:atIndex:",
-        if self.glass != 0 then self.glass else self.textures[0],
+        if self.glass_read != 0 then self.glass_read else self.textures[0],
         10,
     )
     msg2(
         enc,
         "setFragmentTexture:atIndex:",
-        if self.glass_deep != 0 then self.glass_deep else self.textures[0],
+        if self.glass_read_deep != 0 then self.glass_read_deep else self.textures[0],
         11,
     )
     # The clouds' picture (std.gfx3d.124), or anything.
@@ -7209,7 +7318,11 @@ pub fn Metal.draw_shared(
     # not there to.
     mut plain := false
     if tw != w or th != h
-        enlarge = self.scales and tw >= w and th >= h and self.hold_scaler(w, h, tw, th)
+        # The scaler is one size's: change to it first, so that the change does
+        # not let go of the scaler (std.gfx3d.133).
+        if self.scales and tw >= w and th >= h
+            self.resize(w, h)?
+            enlarge = self.hold_scaler(w, h, tw, th)
         plain = not enlarge and tw >= w and th >= h
         if not enlarge and not plain
             dw = tw
@@ -7554,7 +7667,13 @@ fn Metal.run(
     shaken := scene.shaken(self.smooth_count, self.w, self.h)
     if scene.smoothing != none
         self.smooth_count += 1
-    mirror := scene.mirror_block(self.glass_vp, self.w, self.h) else []
+    family := if self.family.0 > 0 then self.family else (self.w, self.h)
+    mirrored_from := if self.glass_family == family then self.glass_vp else none
+    mirror := scene.mirror_block(
+        mirrored_from,
+        self.glass_read_size.0,
+        self.glass_read_size.1,
+    ) else []
     unsafe
         f := pool_take(self.spare, FRAME_FLOATS * 4)
         ptr := address(f)
@@ -7979,6 +8098,10 @@ fn Metal.run(
             msg2(copy, "copyFromTexture:toTexture:", self.deep, self.glass_deep)
             msg0(copy, "endEncoding")
             self.glass_vp = shaken
+            self.glass_read = self.glass
+            self.glass_read_deep = self.glass_deep
+            self.glass_read_size = (self.w, self.h)
+            self.glass_family = if self.family.0 > 0 then self.family else (self.w, self.h)
     else
         self.glass_vp = none
     # The picture that holds the finished frame.
