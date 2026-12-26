@@ -426,7 +426,7 @@ SHADERS := """
     static float3 lawn_over(float3 lit, float3 own, float3 laid) \{
         return lit * own + laid * (0.2126 * lit.x + 0.7152 * lit.y + 0.0722 * lit.z);
     }
-    static Lawn lawn_kept(float3 p, device const float* g, device const uint* land) \{
+    static Lawn lawn_kept(float3 p, constant float* g, device const uint* land) \{
         Lawn ones;
         ones.own = float3(1.0, 1.0, 1.0);
         ones.laid = float3(0.0, 0.0, 0.0);
@@ -543,7 +543,7 @@ SHADERS := """
                            texture2d<float> picture [[texture(1)]],
                            constant Lamp* lamps [[buffer(1)]],
                            constant float4* many [[buffer(2)]],
-                           device const float* lawn [[buffer(3)]],
+                           constant float* lawn [[buffer(3)]],
                            device const uint* land [[buffer(4)]],
                            texture2d<float> bumps [[texture(2)]],
                            texture2d<float> rough [[texture(3)]],
@@ -1256,11 +1256,13 @@ SHADERS := """
     /*SHADED*/
     // Grass (std.gfx3d.95): point `vid` of blade `iid` of one square, as
     // gfx3d.Scene.grass_blade, Blade.point and Scene.grass_shown make it.
-    // `g` is Scene.grass_block, `land` gfx3d.ground_words; `patch` is the
-    // square (its place in squares, its seed, where its field's floats
-    // start), the points of a blade and whether red and blue change places.
+    // `g` is the frame's part of Scene.grass_block and `field` the part of the
+    // square's field: constants at places the compiler knows, so that it works
+    // out what depends on them alone once a draw. `land` is
+    // gfx3d.ground_words; `patch` is the square (its place in squares, its
+    // seed), the points of a blade and whether red and blue change places.
     // All light is worked out here: the fragment stage only hands it on.
-    struct Sward \{ float4 pos [[position]]; float4 color; };
+    struct Sward \{ float4 pos [[position]]; float3 color; };
     struct Patch \{ float4 tile; float4 more; };
     static uint grass_hash(uint n) \{
         uint h = n & 0xFFFFFu;
@@ -1270,13 +1272,50 @@ SHADERS := """
         h = h ^ (h >> 9);
         return (h * 1933u) & 0xFFFFFu;
     }
+    // A blade that is not drawn: its points all go to one place outside the
+    // picture.
+    static Sward grass_none() \{
+        Sward none;
+        none.pos = float4(2.0, 2.0, 2.0, 1.0);
+        none.color = float3(0.0, 0.0, 0.0);
+        return none;
+    }
+    // Whether blade `fi` is sure to be thinned away where at most `dense` of
+    // the field grows, told from `x`, `z` of the field before the ground's
+    // height is known. The blade stands up to `slack` units aside, and no
+    // nearer than the level distance less that. The exact test comes later.
+    static bool grass_gone(float x, float z, float slack, float fi, float dense,
+                           constant float* g, constant float* field) \{
+        float near = field[24];
+        if (g[23] < 0.5)
+            near = max(length(float2(g[16] - field[0] - x, g[18] - field[2] - z)) - slack, 0.0);
+        if (near >= field[23]) return true;
+        float keep = min(field[24] / max(near, 1.0e-6), 1.0) * min(field[32] / max(near, 1.0e-6), 1.0)
+            * field[25] * dense;
+        // The low ones at the feet (GRASS_FEET).
+        if (fi >= field[25]) return near >= 3.5 || fi - field[25] >= keep * field[50] * dense;
+        return fi >= keep;
+    }
+    // Whether all that is within `far` units of `p` is outside one side of the
+    // picture, or behind the camera: `g` starts with the matrix to clip space.
+    static bool grass_outside(float3 p, float far, constant float* g) \{
+        float3 ax = float3(g[0], g[4], g[8]);
+        float3 ay = float3(g[1], g[5], g[9]);
+        float3 aw = float3(g[3], g[7], g[11]);
+        float cx = dot(ax, p) + g[12];
+        float cy = dot(ay, p) + g[13];
+        float cw = dot(aw, p) + g[15];
+        return cw + cx < -far * length(aw + ax) || cw - cx < -far * length(aw - ax)
+            || cw + cy < -far * length(aw + ay) || cw - cy < -far * length(aw - ay)
+            || cw < -far * length(aw);
+    }
     vertex Sward grass_v(uint drawn [[vertex_id]],
-                         device const float* g [[buffer(0)]],
+                         constant float* g [[buffer(0)]],
                          device const uint* land [[buffer(1)]],
                          constant Patch& patch [[buffer(2)]],
+                         constant float* field [[buffer(9)]],
                          depth2d<float> map [[texture(0)]]) \{
         uint seed = uint(patch.tile.z);
-        int o = int(patch.tile.w);
         int points = int(patch.more.x);
         // The blade and its point. All of a square's blades are one indexed
         // list of triangles: an instance a blade costs this chip ten times
@@ -1292,17 +1331,31 @@ SHADERS := """
             + (iid & 1u) * 32768u + ((iid >> 2) & 1u) * 16384u;
         uint v = (((nth * 20097u + (seed >> 4)) & 0xFFFFu) >> 2)
             + ((iid >> 1) & 1u) * 32768u + ((iid >> 3) & 1u) * 16384u;
+        float square_x = (patch.tile.x + float(u) / 65536.0) * 8.0;
+        float square_z = (patch.tile.y + float(v) / 65536.0) * 8.0;
+        float fi = float(iid);
+        // A fifth of the blades sent are thinned away by their own distance;
+        // most are told here, before anything is read. Its own shift moves a
+        // blade up to half a spacing, a tuft up to 0.23 units.
+        if (grass_gone(square_x, square_z, 0.25 + 0.5 * field[34], fi, 1.0, g, field)) return grass_none();
         uint a = grass_hash(seed + iid * 9973u);
+        // With nothing to keep the snow off, a cover buries the same blades
+        // wherever they stand (own_left and `sent` below).
+        if (grass_kind > 1 && g[95] <= 0.0 && fi < field[25]) \{
+            float some = 1.0 - 0.9 * g[54] * g[54];
+            float sent = min(3.0 * some, 1.0);
+            if (some / sent * 1.1 - float((a >> 8) & 255u) / 255.0 <= 0.0) return grass_none();
+        }
         uint b = grass_hash(a + 0x2B3C5u);
         // The blade's own small shift (gfx3d.grass_shift), in spacings.
         uint c3 = grass_hash(b + 0x1D9F3u);
-        float x = (patch.tile.x + float(u) / 65536.0) * 8.0
-            + (float(c3 & 1023u) / 1023.0 - 0.5) * 0.7 * g[o + 34];
-        float z = (patch.tile.y + float(v) / 65536.0) * 8.0
-            + (float((c3 >> 10) & 1023u) / 1023.0 - 0.5) * 0.7 * g[o + 34];
+        float x = square_x
+            + (float(c3 & 1023u) / 1023.0 - 0.5) * 0.7 * field[34];
+        float z = square_z
+            + (float((c3 >> 10) & 1023u) / 1023.0 - 0.5) * 0.7 * field[34];
         // Tufts (gfx3d.grass_tuft): half the way to the nearest middle of
         // the four cells around the place.
-        float tufts = g[o + 36];
+        float tufts = field[36];
         // What kind of grass grows where the blade stands before a tuft
         // pulls it: one pixel of the growth, up to 1 unit aside by the
         // blade's number (gfx3d.Ground.growth_at, std.gfx3d.132).
@@ -1316,20 +1369,21 @@ SHADERS := """
             uint d = grass_hash(a + 0x17A1Du);
             float sx = float(d & 1023u) / 512.0 - 1.0;
             float sz = float(d >> 10) / 512.0 - 1.0;
-            int gw = int(g[o + 41]);
-            int gh = int(g[o + 42]);
-            float per_x = g[o + 41] / g[o + 3];
-            float per_z = g[o + 42] / g[o + 3];
+            int gw = int(field[41]);
+            int gh = int(field[42]);
+            float per_x = field[41] / field[3];
+            float per_z = field[42] / field[3];
             int qx = clamp(int(floor(x * per_x + sx * abs(sx) * max(per_x, 0.5))), 0, gw - 1);
             int qz = clamp(int(floor(z * per_z + sz * abs(sz) * max(per_z, 0.5))), 0, gh - 1);
-            uint kind = land[int(g[o + 40]) + qz * gw + qx];
+            uint kind = land[int(field[40]) + qz * gw + qx];
             tufts = float(kind & 255u) / 255.0;
             dense = float((kind >> 8) & 255u) / 255.0;
             dry_here = float((kind >> 16) & 255u) / 255.0;
             high_share = float(kind >> 24) / 255.0;
+            if (grass_gone(x, z, 0.25, fi, dense, g, field)) return grass_none();
         }
         // The blades after the square's own are the low ones at the feet.
-        bool low_one = float(iid) >= g[o + 25];
+        bool low_one = fi >= field[25];
         if (low_one) tufts = 0.0;
         int tcx = int(floor(x / 0.32 - 0.5));
         int tcz = int(floor(z / 0.32 - 0.5));
@@ -1337,7 +1391,7 @@ SHADERS := """
         float tuft_z = z;
         float tuft_r = 0.5;
         float tuft_least = 1.0e9;
-        for (int n = 0; n < 4; n++) \{
+        for (int n = 0; tufts > 0.0 && n < 4; n++) \{
             int tgx = tcx + (n & 1);
             int tgz = tcz + (n >> 1);
             uint th = grass_hash(uint(((tgx + 8) & 1023) + ((tgz + 8) & 1023) * 1024));
@@ -1359,15 +1413,15 @@ SHADERS := """
         float shade_r = float((b >> 8) & 255u) / 255.0;
         float phase = float((b >> 16) & 15u) * (6.283185307179586 / 16.0);
         // The ground's height and slopes: four heights around the place.
-        int across = int(g[o + 4]);
-        float cells = g[o + 5];
+        int across = int(field[4]);
+        float cells = field[5];
         float gx = min(max(x * cells, 0.0), float(across - 1));
         float gz = min(max(z * cells, 0.0), float(across - 1));
         int ix = clamp(int(floor(gx)), 0, across - 2);
         int iz = clamp(int(floor(gz)), 0, across - 2);
         float fx = gx - float(ix);
         float fz = gz - float(iz);
-        int at = int(g[o + 6]) + iz * across + ix;
+        int at = int(field[6]) + iz * across + ix;
         float h00 = as_type<float>(land[at]);
         float h10 = as_type<float>(land[at + 1]);
         float h01 = as_type<float>(land[at + across]);
@@ -1379,29 +1433,28 @@ SHADERS := """
         float along_z = ((h01 - h00) + ((h11 - h10) - (h01 - h00)) * fx) * cells;
         float3 tint = float3(1.0, 1.0, 1.0);
         float grows = 1.0;
-        if (g[o + 7] >= 0.0) \{
-            int cw = int(g[o + 8]);
-            int ch = int(g[o + 9]);
-            int px = clamp(int(floor(x / g[o + 3] * g[o + 8])), 0, cw - 1);
-            int pz = clamp(int(floor(z / g[o + 3] * g[o + 9])), 0, ch - 1);
-            uint c = land[int(g[o + 7]) + pz * cw + px];
+        if (field[7] >= 0.0) \{
+            int cw = int(field[8]);
+            int ch = int(field[9]);
+            int px = clamp(int(floor(x / field[3] * field[8])), 0, cw - 1);
+            int pz = clamp(int(floor(z / field[3] * field[9])), 0, ch - 1);
+            uint c = land[int(field[7]) + pz * cw + px];
             tint = float3(float(c & 255u), float((c >> 8) & 255u), float((c >> 16) & 255u)) * (1.0 / 255.0);
             grows = float(c >> 24) / 255.0;
         }
-        float3 root = float3(g[o] + x, g[o + 1] + level, g[o + 2] + z);
+        float3 root = float3(field[0] + x, field[1] + level, field[2] + z);
         bool still = g[23] > 0.5;
         float3 to_eye = float3(g[16], g[17], g[18]) - root;
-        float close_by = g[o + 24];
-        float reach = g[o + 23];
+        float close_by = field[24];
+        float reach = field[23];
         float away = still ? close_by : length(to_eye);
         // Where a root stands: a curved world lowers what is drawn, here only.
-        float sunk = still ? 0.0 : g[o + 31] * (to_eye.x * to_eye.x + to_eye.z * to_eye.z);
-        float share = min(close_by / max(away, 1.0e-6), 1.0) * min(g[o + 32] / max(away, 1.0e-6), 1.0);
+        float sunk = still ? 0.0 : field[31] * (to_eye.x * to_eye.x + to_eye.z * to_eye.z);
+        float share = min(close_by / max(away, 1.0e-6), 1.0) * min(field[32] / max(away, 1.0e-6), 1.0);
         // gfx3d.grass_widen.
         float share_root = sqrt(max(share, 1.0e-6));
         float widen = 1.0 / (share_root * sqrt(share_root));
-        float keep = share * g[o + 25] * dense;
-        float fi = float(iid);
+        float keep = share * field[25] * dense;
         // Whether the sky is open over the root (gfx3d.rain_bare), one texel of
         // the map: from 84 on is gfx3d.rain_slot, at 54 Scene.snow_cover.
         float3 ground_n = normalize(float3(-along_x, 1.0, -along_z));
@@ -1427,22 +1480,31 @@ SHADERS := """
             own_left = low_one ? 1.0 : (some / sent * 1.1 - float((a >> 8) & 255u) / 255.0) * 10.0;
         }
         // GRASS_FEET, GRASS_FEET_RISE and GRASS_FEET_TALL.
-        bool stays = low_one ? fi - g[o + 25] < keep * g[o + 50] * dense && away < 3.5 : fi < keep;
-        // A blade its own place thins away, or past the ground's edge, is
-        // not drawn: its points all go to one place outside the picture.
-        if (!(stays && x < g[o + 3] && z < g[o + 3] && away < reach && own_left > 0.0)) \{
-            Sward none;
-            none.pos = float4(2.0, 2.0, 2.0, 1.0);
-            none.color = float4(0.0, 0.0, 0.0, 1.0);
-            return none;
-        }
+        bool stays = low_one ? fi - field[25] < keep * field[50] * dense && away < 3.5 : fi < keep;
+        // A blade its own place thins away, past the ground's edge or where
+        // the cover grows none.
+        if (!(stays && x < field[3] && z < field[3] && away < reach && own_left > 0.0 && grows > 0.0))
+            return grass_none();
+        // A blade outside the picture, one in six of those sent, needs no
+        // color. No point of a blade is further from its root than it is tall
+        // and 0.6 of its width: the most `tall` and `wide` below can be, with
+        // a little over for rounding.
+        float longest = field[10] * 1.4 * (1.0 + 0.5 * field[26]) * (1.0 + 0.6 * tufts) + 0.78 * field[11] * widen;
+        if (grass_outside(float3(root.x, root.y - sunk, root.z), longest * 1.02 + 0.01, g)) return grass_none();
         float grow = low_one ? min((3.5 - away) / 1.5, 1.0) * 0.45 : min((keep - fi) / (keep * 0.1 + 1.0), 1.0);
         // gfx3d.snow_share of the ground at the root, without its grains.
         float white = 0.0;
         if (weathered && snowed > 0.0) \{
-            float2 spot = root.xz * 0.7;
-            float held = 0.65 * puddle_wave(spot) + 0.35 * puddle_wave(spot * 2.03 + float2(17.3, 5.1));
-            float level_snow = snowed * 1.55 - 0.15 - held - 0.5 * max(1.0 - ground_n.y, 0.0);
+            float slope = 0.5 * max(1.0 - ground_n.y, 0.0);
+            // What holds the snow back is 0 to 1: a thin cover then lies
+            // nowhere and a thick one everywhere, whatever holds it.
+            float laid_flat = snowed * 1.55 - 0.15 - slope;
+            float held = laid_flat > 0.0 ? 0.0 : 1.0;
+            if (laid_flat > 0.0 && laid_flat < 1.12) \{
+                float2 spot = root.xz * 0.7;
+                held = 0.65 * puddle_wave(spot) + 0.35 * puddle_wave(spot * 2.03 + float2(17.3, 5.1));
+            }
+            float level_snow = snowed * 1.55 - 0.15 - held - slope;
             white = saturate((ground_n.y - 0.35) / 0.45)
                 * max(saturate(level_snow * 9.0), min(snowed * 0.8, 0.22) * 0.8);
         }
@@ -1467,16 +1529,16 @@ SHADERS := """
         float t1 = mix(float((p01 >> 8) & 255u), float((p11 >> 8) & 255u), psx);
         float patch_dry = mix(d0, d1, psz) / 255.0;
         float patch_tall = mix(t0, t1, psz) / 255.0;
-        float tall = max(g[o + 10] * (0.6 + 0.8 * tall_r) * grow * left * grows * high_share
-            * (1.0 + g[o + 26] * (patch_tall - 0.5)) * (1.0 + tufts * (tuft_r * 1.2 - 0.6)), 0.0);
+        float tall = max(field[10] * (0.6 + 0.8 * tall_r) * grow * left * grows * high_share
+            * (1.0 + field[26] * (patch_tall - 0.5)) * (1.0 + tufts * (tuft_r * 1.2 - 0.6)), 0.0);
         if (weathered) tall *= snow_low;
         float sn = sin(turn);
         float cs = cos(turn);
         // Where the ground keeps it short it lies over more.
-        float bend = (0.15 + 0.5 * lean_r) * g[o + 48] * (2.0 - high_share);
+        float bend = (0.15 + 0.5 * lean_r) * field[48] * (2.0 - high_share);
         // The wind (std.gfx3d.42): the gust swaying items lean in, and a flutter.
         float3 wind = float3(g[20], g[21], g[22]);
-        float sway = g[o + 19];
+        float sway = field[19];
         float level_wind = max(sqrt(wind.x * wind.x + wind.z * wind.z), 1.0e-6);
         float gust = g[46] + g[47] * sin(g[48] - (root.x * wind.x + root.z * wind.z) / level_wind * g[45]);
         float shove = sway * gust;
@@ -1487,7 +1549,7 @@ SHADERS := """
         if (!still && dot(face, to_eye) < 0.0) face = face * -1.0;
         float3 to_sun = float3(g[24], g[25], g[26]);
         float facing = dot(face, to_sun);
-        float own = facing > 0.0 ? facing : -facing * g[o + 15];
+        float own = facing > 0.0 ? facing : -facing * field[15];
         float level_light = max(dot(ground_n, to_sun), 0.0);
         // Half the sun's light is the ground's; the rest the blade's own,
         // and for a wider blade that stands for many, the mean of the many.
@@ -1495,7 +1557,7 @@ SHADERS := """
         float level_sun = sqrt(to_sun.x * to_sun.x + to_sun.z * to_sun.z);
         float with_eye = still ? 0.0
             : (to_sun.x * to_eye.x + to_sun.z * to_eye.z) / sqrt(max(to_eye.x * to_eye.x + to_eye.z * to_eye.z, 1.0e-12));
-        float many = ((level_sun + with_eye) + g[o + 15] * (level_sun - with_eye)) / 3.141592653589793;
+        float many = ((level_sun + with_eye) + field[15] * (level_sun - with_eye)) / 3.141592653589793;
         own = many + (own - many) * share;
         // The sun's shadow at the root (std.gfx3d.14, .43): one texel of the
         // map, of the first square the root lies in, as the air reads it.
@@ -1520,7 +1582,7 @@ SHADERS := """
         }
         float lambert = (own * (1.0 - far_share) + level_light * far_share) * g[27] * sunlit;
         float down = 0.5 - 0.5 * ground_n.y;
-        float3 sky_light = float3(g[32], g[33], g[34]) * g[o + 33] - float3(g[36], g[37], g[38]) * down;
+        float3 sky_light = float3(g[32], g[33], g[34]) * field[33] - float3(g[36], g[37], g[38]) * down;
         // A wet blade darkens as the ground under it (std.gfx3d.123).
         float dry = 1.0 - g[53] * ground_n.y;
         // Less under a cover, and none where snow lies.
@@ -1529,37 +1591,37 @@ SHADERS := """
         bool graded = g[35] > 0.5;
         if (graded) tint = pow(tint, float3(2.2, 2.2, 2.2));
         float shade = 0.8 + 0.4 * shade_r + 0.6 * dry_here * (shade_r - 0.5);
-        float3 sink = float3(g[o + 20], g[o + 21], g[o + 22]);
+        float3 sink = float3(field[20], field[21], field[22]);
         // Dry grass: more in some patches, and one blade in 32 anywhere.
         float lone = ((b >> 3) & 31u) == 0u ? 1.5 : 0.0;
-        float dryness = min(g[o + 26] * (patch_dry * patch_dry + lone), 1.0);
+        float dryness = min(field[26] * (patch_dry * patch_dry + lone), 1.0);
         dryness += (1.0 - dryness) * dry_here;
-        float3 straw = float3(g[o + 28], g[o + 29], g[o + 30]);
-        float3 green_low = mix(float3(g[o + 12], g[o + 13], g[o + 14]), straw * 0.55, dryness);
-        float3 green_high = mix(float3(g[o + 16], g[o + 17], g[o + 18]), straw, dryness);
+        float3 straw = float3(field[28], field[29], field[30]);
+        float3 green_low = mix(float3(field[12], field[13], field[14]), straw * 0.55, dryness);
+        float3 green_high = mix(float3(field[16], field[17], field[18]), straw, dryness);
         // What the ground under grass keeps (gfx3d.grass_ground), and what a
         // sinking blade ends as.
         float3 beyond = float3(0.0, 0.0, 0.0);
-        float3 green = float3(g[o + 37], g[o + 38], g[o + 39]);
-        float dark = 1.0 - g[o + 27];
+        float3 green = float3(field[37], field[38], field[39]);
+        float dark = 1.0 - field[27];
         // With no floor the ground stays as it is drawn.
-        float turned = g[o + 27] > 0.0 ? 1.0 : 0.0;
+        float turned = field[27] > 0.0 ? 1.0 : 0.0;
         float hides = grows * turned;
         float3 near_floor = float3(dark, dark, dark);
         // What lies on the ground, straw or far dry grass (gfx3d.GroundColor):
         // far off, and close by.
         float3 laid = green;
         float3 near_laid = float3(0.0, 0.0, 0.0);
-        float3 laid_light = float3(g[o + 52], g[o + 53], g[o + 54]);
-        float3 far_straw = float3(g[o + 45], g[o + 46], g[o + 47]);
-        float floor_near = saturate(1.0 - away / max(g[o + 23] * 0.5, 0.001));
+        float3 laid_light = float3(field[52], field[53], field[54]);
+        float3 far_straw = float3(field[45], field[46], field[47]);
+        float floor_near = saturate(1.0 - away / max(field[23] * 0.5, 0.001));
         float close_by_floor = floor_near * floor_near * (3.0 - 2.0 * floor_near);
         // Where kinds of grass differ only the foot takes the color of the
         // ground beside it, which is read; the rest goes by the blade's kind.
         float3 under_foot = float3(1.0, 1.0, 1.0);
         float3 foot_laid = near_laid;
         if (grown) \{
-            dark = 1.0 - g[o + 27] * high_share;
+            dark = 1.0 - field[27] * high_share;
             hides = grows * min(high_share * 4.0, 1.0);
             hides += (saturate(4.0 * hides - 1.5) - hides) * dry_here;
             hides *= turned;
@@ -1572,17 +1634,17 @@ SHADERS := """
         }
         if (grown && vid < 2u) \{
             // gfx3d.Ground.under_at, between four pixels of the state.
-            float sw = g[o + 43];
-            float sh = g[o + 44];
-            float fu = min(max(x / g[o + 3] * sw - 0.5, 0.0), sw - 1.0);
-            float fv = min(max(z / g[o + 3] * sh - 0.5, 0.0), sh - 1.0);
+            float sw = field[43];
+            float sh = field[44];
+            float fu = min(max(x / field[3] * sw - 0.5, 0.0), sw - 1.0);
+            float fv = min(max(z / field[3] * sh - 0.5, 0.0), sh - 1.0);
             int x0 = int(floor(fu));
             int z0 = int(floor(fv));
             int x1 = min(x0 + 1, int(sw) - 1);
             int z1 = min(z0 + 1, int(sh) - 1);
             fu -= float(x0);
             fv -= float(z0);
-            int base = int(g[o + 40]) + int(g[o + 41]) * int(g[o + 42]);
+            int base = int(field[40]) + int(field[41]) * int(field[42]);
             uint w00 = land[base + z0 * int(sw) + x0];
             uint w10 = land[base + z0 * int(sw) + x1];
             uint w01 = land[base + z1 * int(sw) + x0];
@@ -1593,7 +1655,7 @@ SHADERS := """
             float there = mix(near_a, far_a, fv) / 255.0;
             there += (saturate(4.0 * there - 1.5) - there) * s.z;
             there *= turned;
-            float left_dark = 1.0 - g[o + 27] * s.y;
+            float left_dark = 1.0 - field[27] * s.y;
             float3 soil = float3(1.0, 1.0, 1.0) * ((1.0 - s.z) * left_dark);
             float3 soil_laid = straw * (0.8 * s.z * left_dark);
             float3 far_off = soil * s.x;
@@ -1626,7 +1688,7 @@ SHADERS := """
         // Where fewer blades stand the eye sees deeper.
         float seen_near = 0.35 / max(dense, 0.01);
         float thin = 1.0 - 0.35 * dry_here;
-        float thick_here = g[o + 35] * share * widen * dense * high_share * thin;
+        float thick_here = field[35] * share * widen * dense * high_share * thin;
         if (weathered) thick_here *= snow_low * some;
         float deep = still ? seen_near
             : max(min(slant / sqrt(max(1.0 - slant * slant, 1.0e-6)) / max(thick_here, 1.0e-6), seen_near), 1.0e-4);
@@ -1643,11 +1705,11 @@ SHADERS := """
         if (weathered) even *= 1.0 - tips - drift;
         // This point of the blade; a blade that is not drawn is all at its root.
         float t = float(int(vid) / 2) / float((points - 1) / 2);
-        float wide = g[o + 11] * (0.7 + 0.6 * lean_r) * widen * thin;
+        float wide = field[11] * (0.7 + 0.6 * lean_r) * widen * thin;
         // A seed head (gfx3d.Blade.along and Blade.point): on the tallest
         // of the dry blades, gone 8 units off.
         float head = 0.0;
-        if (points == 9 && dry_here > 0.5 && !low_one && tall_r > 1.0 - g[o + 51] * (dry_here * 2.0 - 1.0) / 6.0)
+        if (points == 9 && dry_here > 0.5 && !low_one && tall_r > 1.0 - field[51] * (dry_here * 2.0 - 1.0) / 6.0)
             head = saturate((8.0 * (2.0 + shade_r) / 3.0 - away) / 2.0);
         if (vid >= 4u && vid <= 7u) t += ((vid < 6u ? 0.7 : 0.85) - t) * head;
         float across_t = 1.0 - t * t;
@@ -1705,11 +1767,11 @@ SHADERS := """
         Sward made;
         made.pos = float4(g[0], g[1], g[2], g[3]) * place.x + float4(g[4], g[5], g[6], g[7]) * place.y
             + float4(g[8], g[9], g[10], g[11]) * place.z + float4(g[12], g[13], g[14], g[15]);
-        made.color = float4(seen, 1.0);
+        made.color = seen;
         return made;
     }
     fragment float4 grass_f(Sward in [[stage_in]]) \{
-        return in.color;
+        return float4(in.color, 1.0);
     }
     // Particles (std.gfx3d.40): a square facing the camera around each record.
     struct Spark \{ float4 place; float4 color; float4 fog; };
@@ -3439,23 +3501,15 @@ fn Metal.encode_grass(
             self.lawn_index[slot] = byte_buffer(self.device, packed)
             self.lawn_indexed[slot] = most
     unsafe
-        block := pool_take(self.spare, floats.len() * 4)
-        put_floats(block, floats)
+        # The frame's part and a field's go with the commands, each under the
+        # 4,096 bytes Metal takes so; the field's when another begins.
+        own := gfx3d.GRASS_FIELD_FLOATS
+        block := pool_take(self.spare, gfx3d.GRASS_FRAME_FLOATS * 4)
+        put_floats(block, floats.slice(0, gfx3d.GRASS_FRAME_FLOATS))
+        msg3(enc, "setVertexBytes:length:atIndex:", address(block), gfx3d.GRASS_FRAME_FLOATS * 4, 0)
         patch := pool_take(self.spare, 32)
         mut piped := 0
-        if floats.len() * 4 <= SET_BYTES_MOST
-            msg3(enc, "setVertexBytes:length:atIndex:", address(block), floats.len() * 4, 0)
-        else
-            long := msg3(
-                self.device,
-                "newBufferWithBytes:length:options:",
-                address(block),
-                floats.len() * 4,
-                0,
-            )
-            msg3(enc, "setVertexBuffer:offset:atIndex:", long, 0, 0)
-            # The commands hold on to it until the frame is done.
-            msg0(long, "release")
+        mut told := -1
         msg3(enc, "setVertexBuffer:offset:atIndex:", self.land, 0, 1)
         msg2(enc, "setVertexTexture:atIndex:", if shadows then self.map else self.lawn_blank, 0)
         for tile in tiles
@@ -3467,11 +3521,16 @@ fn Metal.encode_grass(
             if wanted != piped
                 msg1(enc, "setRenderPipelineState:", wanted)
                 piped = wanted
+            if tile.field != told
+                told = tile.field
+                at := gfx3d.GRASS_FRAME_FLOATS + told * own
+                put_floats(block, floats.slice(at, at + own))
+                msg3(enc, "setVertexBytes:length:atIndex:", address(block), own * 4, 9)
             put_floats(patch, [
                 tile.tx.to_float(),
                 tile.tz.to_float(),
                 gfx3d.grass_seed(tile.tx, tile.tz).to_float(),
-                (gfx3d.GRASS_FRAME_FLOATS + tile.field * gfx3d.GRASS_FIELD_FLOATS).to_float(),
+                0.0,
                 tile.points.to_float(),
                 if swap then 1.0 else 0.0,
                 tile.first.to_float(),
@@ -3492,7 +3551,7 @@ fn Metal.encode_grass(
                 0,
             )
         pool_give(self.spare, patch, 32)
-        pool_give(self.spare, block, floats.len() * 4)
+        pool_give(self.spare, block, gfx3d.GRASS_FRAME_FLOATS * 4)
     tiles.len()
 
 ## Makes the particles' pipelines when first needed and copies the frame's
