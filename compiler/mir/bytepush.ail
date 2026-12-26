@@ -4,9 +4,9 @@
 ## In a loop, or in a row, each push so waits for the store of the one before it.
 ##
 ## - A counted loop whose body is `out.push_f32_le(xs[i])` and no more becomes `rt.bytes_push_floats`, which asks for
-##   the room of all and converts by vectors.
-## - Any other counted loop that pushes on every pass asks for the room of all its passes in front (`rt.list_reserve`,
-##   as for `push`), so the list does not grow step by step.
+##   the room of all and converts by vectors. `xs` may change from one run of the loop to the next (ADR 1860).
+## - Any other counted loop that pushes on every pass, and is in no other loop, asks for the room of all its passes in
+##   front (`rt.list_reserve`, as for `push`), so the list does not grow step by step.
 ## - The length is carried in a value from push to push: its loads are gone.
 ## - Pushes that follow each other with nothing between them that could leave ask for room once, for all of them, and
 ##   of the lengths they store only the last stays when nothing between two of them can trap or look.
@@ -190,8 +190,8 @@ fn bp_copies(mut g Func) bool
                     out = i.arg(0)
                 elif i.op == "prim" and i.name == "storef32" and value < 0
                     value = i.arg(1)
-                elif i.op == "ldx"
-                    only = only and i.dst >= 0
+                elif i.op == "ldx" or i.op == "get"
+                    only = only and i.site < 0
                 elif i.op == "prim"
                     only = only
                         and (i.name == "list_addr" or i.name == "load64" or i.name == "store64")
@@ -203,12 +203,15 @@ fn bp_copies(mut g Func) bool
         pushes := bp_find(g, defs).filter(|p| p.list == out and lp.member[p.block])
         if pushes.len() != 1 or pushes[0].w != 4
             continue
-        # The value is the element at the counter, a double where it lies.
+        # The value is the element at the counter, a double where it lies. In a loop within a loop it is still read
+        # from the list itself: the address of its elements is loaded in front (ADR 1860).
         v := inst_of(g, defs, value) else continue
-        if v.op != "ldx"
-            or v.imm != 8
+        whole := match v.op
+            "ldx" => v.imm == 8 and v.elem_off() == 0
+            "get" => g.vals[v.arg(0)].elem() == Ty.Float
+            _ => false
+        if not whole
             or v.arg(1) != c.p
-            or v.elem_off() != 0
             or g.vals[value] != Ty.Float
             or lp.member[defs[v.arg(0)].block]
             continue
@@ -217,14 +220,18 @@ fn bp_copies(mut g Func) bool
         mut sets := 0
         for b in lp.blocks
             for i in g.blocks[b].insts
-                if i.op == "ldx"
+                if i.op == "ldx" or i.op == "get"
                     loads += 1
                 if i.op == "prim" and i.name == "store64"
                     sets += if bp_sets(g, defs, out, i) then 1 else 2
         if loads != 1 or sets != 1 or bp_leaks(g, defs, lp)
             continue
         exit := g.blocks[lp.header].term
-        mut call := inst(-1, "call", [out, v.arg(0), c.lo, c.hi])
+        mut data := v.arg(0)
+        if v.op == "get"
+            data = bp_value(mut g, Ty.Int)
+            g.blocks[lp.pre].insts.push(inst(data, "data", [v.arg(0)]))
+        mut call := inst(-1, "call", [out, data, c.lo, c.hi])
         call.name = "rt.bytes_push_floats"
         g.blocks[lp.pre].insts.push(call)
         g.blocks[lp.pre].term = jump_to(c.exit, exit.args[c.exit_edge])
@@ -243,7 +250,8 @@ fn bp_leaks(g Func, defs List[Def], lp LoopInfo) bool
     # The header's way out may pass values on.
     g.blocks[lp.header].term.args[1].any(|v| lp.member[defs[v].block])
 
-## In front of a counted loop that pushes on every pass: room for all of its passes, as `reserve_lists` asks for `push`.
+## In front of an outermost counted loop that pushes on every pass: room for all of its passes, as `reserve_lists` asks
+## for `push`.
 fn bp_reserve(mut g Func)
     defs := defs_of(g)
     loops := find_loops(g)
@@ -252,6 +260,10 @@ fn bp_reserve(mut g Func)
     for lp in loops
         c := counted_multi(g, defs, lp) else continue
         if c.step >= 0 or c.q >= 0 or (lp.exits != 1 and not trap_exits_only(g, lp))
+            continue
+        # A loop in a loop may do few passes each time, and the call would cost as much as they do (ADR 1860); a list
+        # that grows by doubling soon has the room.
+        if loops.any(|o| o.header != lp.header and o.member[lp.header])
             continue
         for x in bp_lists(pushes)
             if lp.member[defs[x].block]

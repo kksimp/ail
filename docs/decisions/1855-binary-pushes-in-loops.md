@@ -4,6 +4,7 @@
 - **Date:** 2026-12-26
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md))
 - **Topic:** 7 — Optimisation
+- **Extended by:** [ADR 1860](1860-float-copies-in-nested-loops.md) (loops inside loops)
 - **Spec rules:** none new; the bytes are those of [type.bytes.17](../spec/04-types.md)
 - **Extends:** [ADR 0816](0816-native-codegen-entry-addressing-constants.md), [ADR 1215](1215-bytes-binary-reads-and-pushes.md)
 
