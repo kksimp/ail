@@ -710,7 +710,26 @@ fn worker_main(idx int)
             store64(p + P_QLEN, load64(p + P_QLEN) - 1)
             if next == 0
                 store64(p + P_TAIL, 0)
+            # Tasks queued together may all have been left to this worker: each queuing saw it
+            # idle, and one that keeps its thread for descriptors (above) hands on to it and
+            # sleeps. See that another looks at the next one, which would else wait until
+            # this one's task ends or waits.
+            # A parallel region wakes its own runners, no more than it needs (conc.par.22).
+            more := next != 0
+                and load64(next + T_ID) != PAR_RUNNER
+                and load64(p + P_QLEN) > atomic_load(p + P_SPIN)
+            kick := more and load64(p + P_IDLE) > 0
+            mut fresh := -1
+            if kick
+                store64(p + P_SEQ, load64(p + P_SEQ) + 1)
+            elif more and running < load64(p + P_TARGET) and load64(p + P_LIVE) < MAXW
+                fresh = load64(p + P_LIVE)
+                store64(p + P_LIVE, fresh + 1)
             unlock(p + P_LOCK)
+            if kick
+                park_kick(1)
+            elif fresh >= 0
+                start_thread(p, fresh)
             spun = false
             store64(p + P_CUR + SLOT_SZ * idx, rec)
             # `task.spare(true)` belongs to the task that set it (conc.par.28).

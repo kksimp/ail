@@ -1,0 +1,56 @@
+## conc.task.12: tasks queued together start on as many threads as are free, also when a thread
+## that watches a socket for a parked task hands them on, and when the pool has yet to start
+## threads. They used to be left to one free thread, each until the one before it ended.
+use std.net
+use std.task
+use std.time
+
+PAIRS := 400
+
+fn watch(u net.Udp, stop Atomic[bool])
+    while not stop.load()
+        _ := u.recv(50) else continue
+
+## Keeps its thread until all `n` tasks of the group run, for at most 50 ms.
+fn one(begun Atomic[int], n int, late Atomic[int])
+    begun.add(1)
+    began := time.mono_ns()
+    while begun.load() < n
+        if time.since_ms(began) >= 50
+            late.add(1)
+            return
+
+fn pair(late Atomic[int]) ! Trapped
+    begun := Atomic(0)
+    a := spawn one(begun, 2, late)
+    b := spawn one(begun, 2, late)
+    a.wait()?
+    b.wait()?
+
+fn group(n int, late Atomic[int])
+    begun := Atomic(0)
+    g := TaskGroup()
+    for _ in 0..n
+        g.add(spawn one(begun, n, late))
+    g.wait_all() else return
+
+fn main() !
+    stop := Atomic(false)
+    u := net.udp("127.0.0.1:0")?
+    w := spawn watch(u, stop)
+    time.sleep_ms(20)
+    task.set_threads(2)
+    late := Atomic(0)
+    for i in 0..PAIRS
+        pair(late)?
+        if i % 3 == 0
+            time.sleep_ms(1)
+    # A busy machine may hold one back now and then; about 150 of the 400 did before.
+    print("pairs: {late.load() < PAIRS / 10}")
+    # Room for four, but only two threads run yet.
+    task.set_threads(4)
+    first := Atomic(0)
+    group(4, first)
+    print("a burst: {first.load() == 0}")
+    stop.store(true)
+    w.wait()?
