@@ -65,15 +65,21 @@ pub struct Garment
     ## The most bodies `Chains.set` can give it.
     pub bodies int = 8
 
-## The air and the pull of the ground: the wind's speed in metres a second,
-## how much of it comes in gusts (0 to 1), how fast they pass, and gravity in
-## metres a second squared.
+## The air and the pull of the ground: the wind's speed in metres a second
+## and gravity in metres a second squared. The wind comes in gusts that pass
+## over the ground: a point feels the wind times
+## `1 - gust + gust * sin(speed * time - ripple * d)`, `d` being how far it
+## lies along the wind's level direction, which with these numbers is the
+## gust std.gfx3d gives leaves and grass (std.gfx3d.42). `time` is the
+## scene's clock, in seconds.
 pub struct Air
     pub wx float = 0.0
     pub wy float = 0.0
     pub wz float = 0.0
-    pub gust float = 0.4
-    pub speed float = 2.0
+    pub gust float = 0.35
+    pub speed float = 2.5
+    pub ripple float = 1.5
+    pub time float = 0.0
     pub gx float = 0.0
     pub gy float = -9.8
     pub gz float = 0.0
@@ -133,7 +139,6 @@ pub struct Chains
     gi List[int] = []
     gf List[float] = []
     carry float = 0.0
-    clock float = 0.0
 
 ## No garments.
 pub fn chains() Chains
@@ -360,8 +365,6 @@ pub fn Chains.step(mut self, dt float, air Air)
         if not self.sound(id)
             # A number that is no number: start again at rest (std.chains.9).
             self.settle(id)
-    if steps > 0
-        self.clock += steps.to_float() * STEP
     # The frame is spent: the next `set` starts from here.
     if steps > 0
         for id in 0..self.len()
@@ -413,14 +416,14 @@ fn Chains.advance(
     follow := self.gf[f + F_FOLLOW]
     felt_to := self.gf[f + F_FELT] * dt
     catch := self.gf[f + F_WIND]
-    blow := (air.wx * air.wx + air.wy * air.wy + air.wz * air.wz).sqrt()
-    dx := if blow > 0.0 then air.wx / blow else 0.0
-    dy := if blow > 0.0 then air.wy / blow else 0.0
-    dz := if blow > 0.0 then air.wz / blow else 0.0
+    blow := (air.wx * air.wx + air.wz * air.wz).sqrt()
+    dx := if blow > 0.0 then air.wx / blow * air.ripple else 0.0
+    dz := if blow > 0.0 then air.wz / blow * air.ripple else 0.0
     hh := h * h
     # With no body in the way the length is put right once.
     passes := if held > 0 then ROUNDS + 1 else 1
-    phase := (self.clock + t * h) * air.speed
+    # The frame ends at `air.time`: this step lies before it.
+    phase := (air.time - (1.0 - t) * dt) * air.speed
     u := 1.0 - t
     # Where the bodies are in this step, worked out once for all the points:
     # one end, the way to the other and its length squared, the two radii.
@@ -473,8 +476,7 @@ fn Chains.advance(
             qx := self.was[k] + mx
             qy := self.was[k + 1] + my
             qz := self.was[k + 2] + mz
-            gust := catch
-                * (1.0 - air.gust + air.gust * (phase + ox * dx + oy * dy + oz * dz).sin())
+            gust := catch * (1.0 - air.gust + air.gust * (phase - ox * dx - oz * dz).sin())
             mut x := ox + (ox - qx) * keep + (air.gx + air.wx * gust) * hh
             mut y := oy + (oy - qy) * keep + (air.gy + air.wy * gust) * hh
             mut z := oz + (oz - qz) * keep + (air.gz + air.wz * gust) * hh

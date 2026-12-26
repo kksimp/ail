@@ -7,6 +7,7 @@
 ## Coordinates are right-handed with y up. Clip space has depth 0 (near) to 1
 ## (far), as Metal and Vulkan do. Matrices are column-major.
 
+use std.chains
 use std.image
 
 ## A point or direction in 3D.
@@ -6213,3 +6214,184 @@ pub fn sky_faces(sky Sky, size int = 128) List[image.Image] ! image.ImageError
                 ])
         faces.push(image.image(size, size, bytes.from_list(px))?)
     faces
+
+## The air for `Chains.step` (std.gfx3d.93): the scene's wind as a speed of
+## `speed` metres a second in its level direction, gusting in time with the
+## leaves the same wind sways (std.gfx3d.42). The length of `Scene.wind` is
+## how far things bend, not a speed, so the speed is given. Still air
+## without a wind.
+pub fn Scene.air(self, speed float) chains.Air
+    if w := self.wind
+        level := (w.x * w.x + w.z * w.z).sqrt()
+        if level > 0.0
+            return chains.Air(wx: w.x / level * speed, wz: w.z / level * speed, time: self.time)
+    chains.Air(time: self.time)
+
+## Turns the joints of a garment of `std.chains` to where its points are
+## (std.gfx3d.92, ADR 1803): for garment `id` of `cloth`, one joint for each
+## link, chain by chain and in a chain from the top down, so joint `j` of chain
+## `c` is `pose[first + c * points + j]`. Each of those matrices must hold the
+## joint as it is without movement, the pose the garment's places at rest
+## (`Chains.rest`) were worked out with. It is changed in place: joint `j`
+## sits at the top of its link (the chain's root for the first, the point
+## above otherwise) and is turned by the shortest way from the link's
+## direction at rest to its direction now, so it adds no twist.
+##
+## `place` is the item's `model()` when the chains are in the world and the
+## mesh is not; none when both are the same space. `mix` from 0 to 1 is how
+## far the joints go from rest to the chains: 0 leaves `pose` as it is, which
+## is how a garment fades in and out with nothing that jumps. Joints that
+## `pose` does not have are left out.
+pub fn pose_chains(
+    cloth chains.Chains,
+    id int,
+    mut pose List[Mat4],
+    first int,
+    place Mat4? = none,
+    mix float = 1.0,
+)
+    count, points := cloth.shape(id)
+    if count == 0 or not (mix > 0.0)
+        return
+    back := chains_back(place)
+    for c in 0..count
+        for j in 0..points
+            n := first + c * points + j
+            if n < 0 or n >= pose.len() or pose[n].m.len() != 16
+                continue
+            chain_joint(cloth, id, c, j, back, mix.min(1.0), mut pose[n].m)
+
+## `pose_chains` for a pose packed as a renderer packs it, 64 bytes a joint,
+## sixteen 32-bit numbers column by column: joint `j` of chain `c` is at
+## byte `(first + c * points + j) * 64` of `bones`.
+pub fn pack_chains(
+    cloth chains.Chains,
+    id int,
+    mut bones List[u8],
+    first int,
+    place Mat4? = none,
+    mix float = 1.0,
+)
+    count, points := cloth.shape(id)
+    if count == 0 or not (mix > 0.0)
+        return
+    back := chains_back(place)
+    mut m := [0.0 for _ in 0..16]
+    mut packed := List[u8]()
+    for c in 0..count
+        for j in 0..points
+            at := (first + c * points + j) * 64
+            if at < 0 or at + 64 > bones.len()
+                continue
+            for k in 0..16
+                m[k] = bones.f32_le(at + k * 4)
+            chain_joint(cloth, id, c, j, back, mix.min(1.0), mut m)
+            packed.clear()
+            for k in 0..16
+                packed.push_f32_le(m[k])
+            for k in 0..64
+                bones[at + k] = packed[k]
+
+## The twelve numbers that take the world to the mesh of an item placed by
+## `place`: three columns and where the origin goes.
+fn chains_back(place Mat4?) List[float]
+    if p := place
+        if inv := p.inverse()
+            i := inv.m
+            return [i[0], i[1], i[2], i[4], i[5], i[6], i[8], i[9], i[10], i[12], i[13], i[14]]
+    [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+
+## One joint of `pose_chains`: `m` holds the joint at rest and is changed to
+## the joint as the chain has it.
+fn chain_joint(
+    cloth chains.Chains,
+    id int,
+    c int,
+    j int,
+    back List[float],
+    mix float,
+    mut m List[float],
+)
+    _, points := cloth.shape(id)
+    r := (cloth.first_root(id) + c) * 3
+    p := (cloth.first(id) + c * points + j) * 3
+    # The link's top and bottom, at rest and now, in the world.
+    mut tx := cloth.roots[r]
+    mut ty := cloth.roots[r + 1]
+    mut tz := cloth.roots[r + 2]
+    mut ux := tx
+    mut uy := ty
+    mut uz := tz
+    if j > 0
+        tx = cloth.rest[p - 3]
+        ty = cloth.rest[p - 2]
+        tz = cloth.rest[p - 1]
+        ux = tx + (cloth.now[p - 3] - tx) * mix
+        uy = ty + (cloth.now[p - 2] - ty) * mix
+        uz = tz + (cloth.now[p - 1] - tz) * mix
+    bx := cloth.rest[p]
+    by := cloth.rest[p + 1]
+    bz := cloth.rest[p + 2]
+    vx := bx + (cloth.now[p] - bx) * mix
+    vy := by + (cloth.now[p + 1] - by) * mix
+    vz := bz + (cloth.now[p + 2] - bz) * mix
+    # In the mesh's space: the top at rest, the top now, and the two directions.
+    ax := back[0] * tx + back[3] * ty + back[6] * tz + back[9]
+    ay := back[1] * tx + back[4] * ty + back[7] * tz + back[10]
+    az := back[2] * tx + back[5] * ty + back[8] * tz + back[11]
+    nx := back[0] * ux + back[3] * uy + back[6] * uz + back[9]
+    ny := back[1] * ux + back[4] * uy + back[7] * uz + back[10]
+    nz := back[2] * ux + back[5] * uy + back[8] * uz + back[11]
+    mut dx := back[0] * (bx - tx) + back[3] * (by - ty) + back[6] * (bz - tz)
+    mut dy := back[1] * (bx - tx) + back[4] * (by - ty) + back[7] * (bz - tz)
+    mut dz := back[2] * (bx - tx) + back[5] * (by - ty) + back[8] * (bz - tz)
+    mut ex := back[0] * (vx - ux) + back[3] * (vy - uy) + back[6] * (vz - uz)
+    mut ey := back[1] * (vx - ux) + back[4] * (vy - uy) + back[7] * (vz - uz)
+    mut ez := back[2] * (vx - ux) + back[5] * (vy - uy) + back[8] * (vz - uz)
+    dl := (dx * dx + dy * dy + dz * dz).sqrt()
+    el := (ex * ex + ey * ey + ez * ez).sqrt()
+    # The turn from the one direction to the other, by the shortest way;
+    # none for a link with no length, or one that points the opposite way.
+    mut r00 := 1.0
+    mut r01 := 0.0
+    mut r02 := 0.0
+    mut r10 := 0.0
+    mut r11 := 1.0
+    mut r12 := 0.0
+    mut r20 := 0.0
+    mut r21 := 0.0
+    mut r22 := 1.0
+    if dl > 1.0e-9 and el > 1.0e-9
+        dx = dx / dl
+        dy = dy / dl
+        dz = dz / dl
+        ex = ex / el
+        ey = ey / el
+        ez = ez / el
+        cos := dx * ex + dy * ey + dz * ez
+        if cos > -0.999999
+            kx := dy * ez - dz * ey
+            ky := dz * ex - dx * ez
+            kz := dx * ey - dy * ex
+            f := 1.0 / (1.0 + cos)
+            r00 = cos + kx * kx * f
+            r01 = kx * ky * f - kz
+            r02 = kx * kz * f + ky
+            r10 = ky * kx * f + kz
+            r11 = cos + ky * ky * f
+            r12 = ky * kz * f - kx
+            r20 = kz * kx * f - ky
+            r21 = kz * ky * f + kx
+            r22 = cos + kz * kz * f
+    # The joint at rest, turned about the top at rest, and taken to the top now.
+    ox := nx - (r00 * ax + r01 * ay + r02 * az)
+    oy := ny - (r10 * ax + r11 * ay + r12 * az)
+    oz := nz - (r20 * ax + r21 * ay + r22 * az)
+    for col in 0..4
+        k := col * 4
+        x := m[k]
+        y := m[k + 1]
+        z := m[k + 2]
+        m[k] = r00 * x + r01 * y + r02 * z + ox * m[k + 3]
+        m[k + 1] = r10 * x + r11 * y + r12 * z + oy * m[k + 3]
+        m[k + 2] = r20 * x + r21 * y + r22 * z + oz * m[k + 3]
