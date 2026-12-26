@@ -58,22 +58,8 @@ fn main() ! render.RenderError
     print("patch slow {(dry_a - dry_b).abs() < 0.05 and (tall_a - tall_b).abs() < 0.05}")
 
     # The ground under grass: half its light at the camera, all of it from
-    # half the reach on, and the shader's color follows.
+    # half the reach on.
     print("floor light {gfx3d.grass_floor_light(0.5, 0.0, 40.0)} {gfx3d.grass_floor_light(0.5, 20.0, 40.0)} {gfx3d.grass_floor_light(0.5, 60.0, 40.0)}")
-    spot := gfx3d.Surface(
-        u: 0.0,
-        v: 0.0,
-        at: gfx3d.v3(1.0, 0.0, 0.0),
-        normal: gfx3d.v3(0.0, 1.0, 0.0),
-        color: gfx3d.Color(r: 0.5, g: 1.0, b: 0.25),
-        time: 0.0,
-        p0: 1.0,
-        p1: 0.0,
-        p2: 0.0,
-        p3: 40.0,
-    )
-    dark := gfx3d.grass_shaded(spot)
-    print("shaded {dark.r} {dark.g} {dark.b}")
 
     # A ground: heights between its points, and what its picture says.
     mut heights := [0.0 for _ in 0..81]
@@ -119,8 +105,6 @@ fn main() ! render.RenderError
     print("grass: same {before == grown}, green over a thousand {green(grown) > 1000}")
     again := r.render(scene, 64, 64)?.pixels
     print("drawn twice: same {grown == again}")
-
-    print("floor params {scene.grass_floor(field)}")
 
     # The squares: all within reach, the near ones with more points.
     tiles := scene.grass_tiles([land])
@@ -257,6 +241,91 @@ fn main() ! render.RenderError
         least_mean = least_mean.min(mean)
         most_mean = most_mean.max(mean)
     print("mean color at 5, 15, 25, 50 units: within 8 levels {most_mean - least_mean < 8.0}")
+
+    # The ground under grass (std.gfx3d.115): where the field grows it is
+    # darker close by and takes the grass's mean color from half the reach
+    # on; a path of the cover, and what stands above the ground, are left
+    # alone. The first 16 of the cover's 64 columns are a path.
+    mut dabs := List[u8]()
+    for _ in 0..64
+        for column in 0..64
+            for _ in 0..3
+                dabs.push(255.to_u8())
+            dabs.push(if column < 16 then 0.to_u8() else 255.to_u8())
+    paths := image.image(64, 64, bytes.from_list(dabs)) else err
+        return render.RenderError(why: err.why)
+    plain := gfx3d.ground([0.0 for _ in 0..289], 17, 256.0, cover: paths)
+    mut far_off := render.software()
+    _ := far_off.add_mesh(gfx3d.Mesh(
+        positions: [0.0, 0.0, 0.0, 256.0, 0.0, 0.0, 256.0, 0.0, 256.0, 0.0, 0.0, 256.0],
+        normals: [0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
+        indices: [0, 2, 1, 0, 3, 2],
+    ))
+    prairie := far_off.add_ground(plain)
+    # One even green, so that no dry patch colors the place looked at.
+    sward := gfx3d.Grass(at: gfx3d.v3(0.0, 0.0, 0.0), ground: prairie, patchy: 0.0)
+    mut wide_view := gfx3d.scene(
+        camera,
+        [gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x55752f)],
+        0x9fc4e8,
+    )
+    wide_view.light.shadows = false
+    wide_view.grass = [sward]
+    wide_view.camera = gfx3d.camera(
+        gfx3d.v3(160.0, 1.7, 100.0),
+        gfx3d.v3(160.0, 0.2, 110.0),
+        60.0,
+        1.0,
+    )
+    _, begins := gfx3d.ground_words([plain])
+    floats := wide_view.grass_block([plain], begins, wide_view.camera.view_proj)
+    beyond := wide_view.grass_far(sward)
+    close_by := gfx3d.grass_under([sward], floats, [plain], gfx3d.v3(160.0, 0.0, 101.0))
+    past := gfx3d.grass_under([sward], floats, [plain], gfx3d.v3(160.0, 0.0, 240.0))
+    on_path := gfx3d.grass_under([sward], floats, [plain], gfx3d.v3(20.0, 0.0, 101.0))
+    above := gfx3d.grass_under([sward], floats, [plain], gfx3d.v3(160.0, 0.5, 101.0))
+    print("ground under grass: close by {(close_by.x - 0.5).abs() < 0.01 and (close_by.y - 0.5).abs() < 0.01}, past the reach the mean {near(past.x, beyond.x) and near(past.y, beyond.y) and near(past.z, beyond.z)}, mean under 1 {beyond.y < 0.9 and beyond.y > 0.5}")
+    print("a path {on_path.x} {on_path.y} {on_path.z}, above the ground {above.x} {above.y} {above.z}")
+    print("lit shaders: lawn {(wide_view.lit_extras() & gfx3d.EXTRA_LAWN) != 0}")
+    wide_view.grass = [gfx3d.Grass(at: gfx3d.v3(0.0, 0.0, 0.0), ground: prairie, floor: 0.0)]
+    print("floor 0: lawn {(wide_view.lit_extras() & gfx3d.EXTRA_LAWN) != 0}")
+    wide_view.grass = [sward]
+    # The same place seen from 60 to 150 units: over the field's end at 100
+    # the mean of a patch keeps its color. A narrow view, so that the rows
+    # measured are all as far off as the place.
+    mut far_means := List[float]()
+    for d in [5.0, 30.0, 60.0, 80.0, 100.0, 120.0, 150.0]
+        wide_view.camera = gfx3d.camera(
+            gfx3d.v3(160.0, 1.7, 220.0 - d),
+            gfx3d.v3(160.0, 0.0, 220.0),
+            6.0,
+            16.0 / 9.0,
+        )
+        shot := far_off.render(wide_view, 320, 180)?.pixels
+        mut sum := 0
+        mut count := 0
+        for py in 86..94
+            for px in 80..240
+                sum += shot[(py * 320 + px) * 4].to_int() + shot[(py * 320 + px) * 4 + 1].to_int()
+                count += 2
+        far_means.push(sum.to_float() / count.to_float())
+    mut least_far := far_means[0]
+    mut most_far := far_means[0]
+    for mean in far_means
+        least_far = least_far.min(mean)
+        most_far = most_far.max(mean)
+    print("mean color at 5, 30, 60, 80, 100, 120, 150 units, over the field's end: within 8 levels {most_far - least_far < 8.0}")
+    # Over the path the picture is the one of the scene without grass.
+    wide_view.camera = gfx3d.camera(
+        gfx3d.v3(20.0, 1.7, 100.0),
+        gfx3d.v3(20.0, 0.0, 115.0),
+        20.0,
+        1.0,
+    )
+    with_field := far_off.render(wide_view, 64, 64)?.pixels
+    wide_view.grass = []
+    without := far_off.render(wide_view, 64, 64)?.pixels
+    print("over a path: the picture without grass {with_field == without}")
 
     # A ground put in another's place, and one let go.
     wide.set_ground(meadow, gfx3d.ground([2.0 for _ in 0..289], 17, 128.0))
