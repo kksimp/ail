@@ -433,7 +433,7 @@ fn surrounded(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderE
             how := if graded then ", graded" else ""
             print("  surroundings, gloss {gloss}{how}: {off} of 65536 pixels differ, {changed} changed {off < 2500 and changed > 2000}")
     # The sky drawn behind everything (std.gfx3d.56), from two cameras.
-    for kind in ["plain", "graded", "fog, creases and bloom"]
+    for kind in ["plain", "graded", "tone AgX", "tone Neutral", "fog, creases and bloom"]
         for eye in [gfx3d.v3(0.0, 2.5, 8.0), gfx3d.v3(-6.0, 0.8, -3.0)]
             mut skied := gfx3d.Scene(
                 camera: gfx3d.camera(eye, gfx3d.v3(0.0, 1.5, 0.0), 70.0, 1.0),
@@ -453,6 +453,10 @@ fn surrounded(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderE
             skied.environment = around
             if kind != "plain"
                 skied.grade = gfx3d.Grade(exposure: 1.4)
+            if kind == "tone AgX"
+                skied.grade = gfx3d.Grade(exposure: 1.4, tone: gfx3d.Tone.AgX)
+            if kind == "tone Neutral"
+                skied.grade = gfx3d.Grade(exposure: 1.4, tone: gfx3d.Tone.Neutral)
             if kind == "fog, creases and bloom"
                 skied.fog = gfx3d.Fog(color: 0x808890, density: 0.05)
                 skied.occlusion = gfx3d.Occlusion()
@@ -1444,6 +1448,24 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 mirrored += 1
     print("reflections: {glassy_apart} of 65536 pixels differ from the processor's {glassy_apart < 2500}")
     print("reflections change the picture: {mirrored > 200}")
+    # The light a mirrored frame was, through the tones that mix the channels
+    # (std.gfx3d.100), whose way back is code of its own.
+    filmic := game.grade
+    for tone in [gfx3d.Tone.AgX, gfx3d.Tone.Neutral]
+        game.grade = gfx3d.Grade(exposure: 1.25, tone: tone)
+        mut there_now := cpu.render(game, 256, 256)?
+        mut here_now := gpu.render(game, 256, 256)?
+        for _ in 0..12
+            here_now = gpu.render(game, 256, 256)?
+        for _ in 0..12
+            there_now = cpu.render(game, 256, 256)?
+        mut wrong := 0
+        for y in 0..256
+            for x in 0..256
+                if not alike(here_now.pixel(x, y), there_now.pixel(x, y))
+                    wrong += 1
+        print("reflections with tone {game.graded().1}: {wrong} of 65536 pixels differ from the processor's {wrong < 2500}")
+    game.grade = filmic
     game.mirror_frame = none
     # And the rain kept off what lies under the boxes (std.gfx3d.85).
     game.rain_cover = gfx3d.RainCover(size: 24.0)
@@ -2367,7 +2389,13 @@ fn toned(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         gfx3d.Instance(mesh: block, at: gfx3d.v3(2.5, 2.0, 0.0), color: 0x4060c0),
     ]
     cam := gfx3d.camera(gfx3d.v3(0.0, 6.0, 12.0), origin, 55.0, 1.0)
-    for tone in [gfx3d.Tone.Clamp, gfx3d.Tone.Reinhard, gfx3d.Tone.Filmic]
+    for tone in [
+        gfx3d.Tone.Clamp,
+        gfx3d.Tone.Reinhard,
+        gfx3d.Tone.Filmic,
+        gfx3d.Tone.AgX,
+        gfx3d.Tone.Neutral,
+    ]
         light := gfx3d.Light(
             dir: gfx3d.v3(-0.3, -0.8, -0.5).unit(),
             ambient: 0.2,
