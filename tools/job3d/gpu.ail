@@ -3383,6 +3383,37 @@ fn dyed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         _ := gpu.add_dye_row(grown, added[0]) else err
             full = err.why
             0
+        # In a renderer that keeps no pictures: a row still on its way when its
+        # texture is replaced or removed, one added right after, and one twice.
+        for spare in [false, true]
+            mut own := render.open()
+            if spare
+                own.save_memory()
+            mut look := scene
+            look.items[0].mesh = own.add_mesh(coat)
+            look.items[0].at.z = -6.0
+            full_of := own.add_prepared(all)?
+            coat_of := own.add_prepared(few)?
+            gone_of := own.add_prepared(few)?
+            mut seen := List[image.Image]()
+            for n in 1..4
+                look.items[0].texture = full_of
+                look.items[0].dye_row = n
+                seen.push(own.render(look, 256, 256)?)
+            look.items[0].texture = coat_of
+            _ := own.add_dye_row(coat_of, added[1])?
+            _ := own.add_dye_row(gone_of, added[1])?
+            own.update_prepared(coat_of, few)?
+            own.remove_texture(gone_of)?
+            late := own.add_dye_row(coat_of, added[2])?
+            again := own.add_dye_row(coat_of, added[2])?
+            same = same and late == 1 and again == 2
+            for n in 1..3
+                look.items[0].dye_row = n
+                same = same and own.render(look, 256, 256)?.pixels == seen[1].pixels
+            last := own.add_dye_row(coat_of, added[1])?
+            look.items[0].dye_row = last
+            same = same and own.render(look, 256, 256)?.pixels == seen[0].pixels
         print("dyed cloth, rows added in play{if packed then " in blocks" else ""}, as those handed over with the rest {same}, refused with no room {full.contains("room")}")
 
 ## A shader that stripes a surface by where it is and by the scene's numbers.

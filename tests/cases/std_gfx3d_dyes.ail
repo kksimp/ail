@@ -204,6 +204,29 @@ fn main() !
         whys.push(err.why)
         0
     whys.push(gfx3d.packed(roomy, gfx3d.BC7).dye_row_fault(late) else "")
+    # A row outlives the cloth it was made for: other cloth of the same size, a
+    # plain picture and a coat that is gone all refuse it.
+    other := gfx3d.dyed(slots, slots, rows[0..2], room: 2)
+    r.update_prepared(seated, other)?
+    for step in 0..3
+        if step == 1
+            r.update_texture(seated, cloth)?
+        if step == 2
+            r.remove_texture(seated)?
+        _ := r.add_dye_row(seated, late) else err
+            whys.push(err.why)
+            0
+    # The same row twice is two rows, and refusing one takes no place.
+    twice := r.add_prepared(other)?
+    again := other.dye_row(rows[2])
+    a := r.add_dye_row(twice, again)?
+    _ := r.add_dye_row(twice, late) else 0
+    b := r.add_dye_row(twice, again)?
+    worn.items[0].texture = twice
+    worn.items[0].dye_row = a
+    one_of := r.render(worn, 64, 64)?
+    worn.items[0].dye_row = b
+    print("twice: rows {a} and {b}, the same {one_of.pixels == r.render(worn, 64, 64)?.pixels}")
     for why in whys
         print("  {why}")
     mut taken := roomy

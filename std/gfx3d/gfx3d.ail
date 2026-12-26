@@ -886,6 +886,8 @@ pub struct Dyes
     pub far List[List[image.Image]]
     ## How many more rows a card keeps a place for (`Renderer.add_dye_row`).
     pub room int = 0
+    ## A number worked out of the cloth and its slots, which tells one cut from another.
+    pub cut int = 0
 
 ## A row of colors made for the dyes of one texture, with its pictures from half
 ## the width down in that texture's blocks (`Texture.dye_row`, std.gfx3d.142).
@@ -893,6 +895,8 @@ pub struct DyeRow
     pub colors List[int]
     pub far List[image.Image]
     pub blocks int = 0
+    ## The `cut` of the dyes it was made for.
+    pub cut int = 0
 
 ## How many slots a row of dyes has; the last is the color of the dirt.
 pub DYE_SLOTS := 16
@@ -1006,6 +1010,7 @@ pub fn packed(tex Texture, blocks int, quick bool = false) Texture
             colors: held.colors,
             far: [packed_levels(levels, blocks, quick) for levels in held.far],
             room: held.room,
+            cut: held.cut,
         )
     out.blocks = blocks
     out
@@ -1050,6 +1055,7 @@ pub fn unpacked(tex Texture) Texture
             colors: held.colors,
             far: [plain_levels(levels, tex.blocks) for levels in held.far],
             room: held.room,
+            cut: held.cut,
         )
     out.blocks = 0
     out
@@ -1058,7 +1064,7 @@ pub fn unpacked(tex Texture) Texture
 pub fn unpacked_row(row DyeRow) DyeRow
     if row.blocks == 0
         return row
-    DyeRow(colors: row.colors, far: plain_levels(row.far, row.blocks))
+    DyeRow(colors: row.colors, far: plain_levels(row.far, row.blocks), cut: row.cut)
 
 ## Why bytes are not a texture (std.gfx3d.111).
 pub error struct TextureError "std.gfx3d.111: {self.why}"
@@ -1189,8 +1195,19 @@ pub fn dyed(
         colors: colors,
         far: [dyed_levels(picture, held, dye_row_of(row), over) for row in rows],
         room: room,
+        cut: number_of(picture.pixels, number_of(held, 1)),
     )
     out
+
+## A number of 32 bits that two different `data` hardly ever share, begun with `from`.
+fn number_of(data bytes, from int) int
+    mut h := from ^ data.len()
+    for at in 0..data.len() / 4
+        h = (h ^ data.u32_le(at * 4)) * 0x01000193
+        h = (h ^ (h >> 29)) & 0xffffffff
+    for at in data.len() / 4 * 4..data.len()
+        h = ((h ^ data[at].to_int()) * 0x01000193) & 0xffffffff
+    h
 
 ## One more row of colors for the dyes of `self`, for an outfit a game makes in
 ## play. It takes some milliseconds and changes nothing, so a game makes it in a
@@ -1206,6 +1223,7 @@ pub fn Texture.dye_row(self, colors List[int], over image.Image? = none) DyeRow
         colors: row,
         far: if self.blocks == 0 then levels else packed_levels(levels, self.blocks, true),
         blocks: self.blocks,
+        cut: held.cut,
     )
 
 ## Adds a row of colors to the dyes of `self` and gives its number, for an outfit
@@ -1234,7 +1252,7 @@ pub fn Texture.dye_row_fault(self, row DyeRow) str?
     first := held.far[0]
     if row.blocks != self.blocks
         return "the row is packed otherwise than the texture"
-    if row.colors.len() != DYE_SLOTS or row.far.len() != first.len()
+    if row.cut != held.cut or row.colors.len() != DYE_SLOTS or row.far.len() != first.len()
         return "the row was made for another texture"
     for i, level in row.far.enumerate()
         size := if row.blocks == 0 then level.width * level.height * 4 else bc.block_bytes(

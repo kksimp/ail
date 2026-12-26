@@ -3815,10 +3815,12 @@ the frames for `add_prepared`, and `gfx3d.packed` packs it. An outfit made in pl
 is `texture.dye_row(colors)`, which changes nothing and takes some milliseconds,
 so it runs in a task; `renderer.add_dye_row(coat, row)` then gives its number, and
 items may wear it from the next frame on. Only that row goes to the card, without
-a wait. It needs a place kept there by `room` of `dyed` or `add_dyes` (each a third
+a wait. The same row handed over twice is two rows. It needs a place kept there by `room` of `dyed` or `add_dyes` (each a third
 of the picture's memory), and fails with none left, or for a row made for a texture of
-another size or packing. `texture.add_dye_row(colors)` and `take_dye_row(row)` add a
-row to the texture itself, room or not, which `update_prepared` hands over whole. An
+other cloth or packed otherwise, as when `coat` was replaced or removed meanwhile.
+`texture.add_dye_row(colors)` and `take_dye_row(row)` add a row to the texture itself,
+room or not, which `update_prepared` hands over whole: its rows are then the only ones, so
+a game that replaces a coat takes the rows made in play into the texture first. An
 item whose `texture` has no dyes or not that row, or that has `layers`, a
 `shader` or a `veil`, is drawn as without `dye_row`, and so are all on a card
 that binds only four descriptor sets. A dyed item shows no `emissive` map and no
