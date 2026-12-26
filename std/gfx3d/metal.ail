@@ -388,6 +388,113 @@ SHADERS := """
         float4 c = was.read(uint2(int(g.x), int(g.y)));
         return float4(c.x, c.y, c.z, much);
     }
+    // Light probes (std.gfx3d.94): the same sums as `probes.Probes.blend`,
+    // over the fours of `probes.Probes.packed`.
+    static float3 probe_box(constant float4* pr, texture3d<float> pic, int b, float3 p, float3 n,
+                            thread float& share) \{
+        share = 0.0;
+        float4 o4 = pr[1 + 3 * b];
+        float4 g4 = pr[2 + 3 * b];
+        float3 counts = pr[3 + 3 * b].xyz;
+        float least = g4.w;
+        float3 q = p + n * (least * 0.3);
+        float3 fr = (q - o4.xyz) / g4.xyz;
+        float3 past = max(max(-fr, fr - (counts - 1.0)), float3(0.0));
+        float inside = min(max(1.5 - max(past.x, max(past.y, past.z)), 0.0), 1.0);
+        if (inside <= 0.0) return float3(0.0);
+        float3 first = max(min(floor(fr), counts - 2.0), float3(0.0));
+        float3 t = min(max(fr - first, float3(0.0)), float3(1.0));
+        // A clean cell, with nothing between its probes: the sampler blends
+        // the eight by nearness, one read for each side of the way.
+        int low = 13 + (int(o4.w) + int(first.x + counts.x * (first.y + counts.y * first.z))) * 38;
+        if (pr[low + 1].w > 0.5) \{
+            constexpr sampler blend(filter::linear, address::clamp_to_edge);
+            float3 size = pr[0].yzw;
+            float3 at3 = min(max(fr, float3(0.0)), counts - 1.0) + float3(0.5, 0.5, 0.5 + pr[3 + 3 * b].w);
+            float3 uvw = at3 / size;
+            float wide = counts.x / size.x;
+            float3 k = n * n;
+            float4 c = pic.sample(blend, uvw + float3(wide * (n.x >= 0.0 ? 0.0 : 1.0), 0.0, 0.0), level(0.0)) * k.x
+                     + pic.sample(blend, uvw + float3(wide * (n.y >= 0.0 ? 2.0 : 3.0), 0.0, 0.0), level(0.0)) * k.y
+                     + pic.sample(blend, uvw + float3(wide * (n.z >= 0.0 ? 4.0 : 5.0), 0.0, 0.0), level(0.0)) * k.z;
+            if (!(c.a > 0.0)) return float3(0.0);
+            share = inside * c.a;
+            return c.rgb / c.a;
+        }
+        float3 sum = float3(0.0);
+        float total = 0.0;
+        float ripe = 0.0;
+        float best = 0.0;
+        for (int corner = 0; corner < 8; corner++) \{
+            float3 bit = float3(float(corner & 1), float((corner >> 1) & 1), float(corner >> 2));
+            float3 cell = min(first + bit, counts - 1.0);
+            int at = 13 + (int(o4.w) + int(cell.x + counts.x * (cell.y + counts.y * cell.z))) * 38;
+            float ready = pr[at].w;
+            if (ready == 0.0) continue;
+            float3 where = o4.xyz + cell * g4.xyz;
+            float3 to = where - p;
+            float3 from = q - where;
+            float away = max(length(to), 1.0e-12);
+            float far = max(length(from), 1.0e-12);
+            float lean = dot(to, n);
+            // Well behind the surface's own plane, as past a wall.
+            if (lean <= -0.15 * least) continue;
+            float half_way = 0.5 + 0.5 * lean / away;
+            float w = half_way * half_way + 0.05;
+            w *= min(max(1.0 + lean / (0.15 * least), 0.0), 1.0);
+            if (ready > 0.0) \{
+                float3 dir = from / far;
+                float l = abs(dir.x) + abs(dir.y) + abs(dir.z);
+                float2 uv = float2(dir.x, dir.z) / l;
+                if (dir.y < 0.0) uv = (1.0 - abs(uv.yx)) * select(float2(-1.0), float2(1.0), uv >= 0.0);
+                float2 at2 = min(max((uv * 0.5 + 0.5) * 8.0 - 0.5, float2(0.0)), float2(7.0));
+                float2 low = min(floor(at2), float2(6.0));
+                float2 f2 = at2 - low;
+                int start = int(low.y * 8.0 + low.x);
+                float2 seen = float2(0.0);
+                for (int c = 0; c < 4; c++) \{
+                    int here = start + (c & 1) + (c >> 1) * 8;
+                    float4 four = pr[at + 6 + (here >> 1)];
+                    float2 two = (here & 1) != 0 ? four.zw : four.xy;
+                    seen += two * (((c & 1) != 0 ? f2.x : 1.0 - f2.x) * ((c >> 1) != 0 ? f2.y : 1.0 - f2.y));
+                }
+                if (far > seen.x) \{
+                    float spread = max(abs(seen.y - seen.x * seen.x), 0.0001 * least * least);
+                    float gap = far - seen.x;
+                    float s = spread / (spread + gap * gap);
+                    w *= max(s * s * s, 0.0);
+                }
+            }
+            best = max(best, w);
+            if (w < 0.2) w = w * w * w * 25.0;
+            float3 towards = select(1.0 - t, t, bit > 0.0);
+            w *= max(towards.x * towards.y * towards.z, 0.001);
+            if (w <= 0.0) continue;
+            total += w;
+            w *= max(ready, 0.0);
+            ripe += w;
+            float3 k = n * n * w;
+            sum += pr[at + (n.x >= 0.0 ? 0 : 1)].rgb * k.x
+                + pr[at + (n.y >= 0.0 ? 2 : 3)].rgb * k.y
+                + pr[at + (n.z >= 0.0 ? 4 : 5)].rgb * k.z;
+        }
+        if (!(ripe > 0.0)) return float3(0.0);
+        share = inside * (ripe / total);
+        return sum * (min(best / 0.02, 1.0) / ripe);
+    }
+    static float3 probe_light(constant float4* pr, texture3d<float> pic, float3 p, float3 n, float3 outside) \{
+        float3 sum = float3(0.0);
+        float left = 1.0;
+        int boxes = int(pr[0].x);
+        for (int b = 0; b < boxes && left > 0.0; b++) \{
+            float share;
+            float3 got = probe_box(pr, pic, b, p, n, share);
+            float take = min(left, share);
+            sum += got * take;
+            left -= take;
+        }
+        return sum + outside * left;
+    }
     /*SHADE*/
     fragment float4 mesh_f(V in [[stage_in]], bool front [[front_facing]],
                            constant Frame& f [[buffer(0)]],
@@ -395,6 +502,7 @@ SHADERS := """
                            texture2d<float> picture [[texture(1)]],
                            constant Lamp* lamps [[buffer(1)]],
                            constant float4* many [[buffer(2)]],
+                           constant float4* probed [[buffer(3)]],
                            texture2d<float> bumps [[texture(2)]],
                            texture2d<float> rough [[texture(3)]],
                            texture2d<float> glows [[texture(4)]],
@@ -408,7 +516,8 @@ SHADERS := """
                            texturecube<float> around [[texture(8)]],
                            texture2d<float> behind [[texture(9)]],
                            texture2d<float> was [[texture(10)]],
-                           texture2d<float> was_deep [[texture(11)]]) \{
+                           texture2d<float> was_deep [[texture(11)]],
+                           texture3d<float> probe_pic [[texture(12)]]) \{
         float4 sampled = picture.sample(smooth, in.uv);
         float3 n = normalize(in.n);
         float cut = in.mat.w;
@@ -627,7 +736,10 @@ SHADERS := """
                                  (float(cturn) + 0.5) / 16.0);
         }
         // A sky's light: less of it from below (std.gfx3d.44).
-        lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share);
+        float3 around_light = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y);
+        // The probes' light where their boxes reach (std.gfx3d.94).
+        if ((fx_set & 2097152) != 0) around_light = probe_light(probed, probe_pic, in.world, n, around_light);
+        lit = around_light + in.sun * (lambert * share);
         // The surroundings' light from where the surface faces
         // (std.gfx3d.60): extra.x is how much, sky.z their blurriest copy.
         if ((fx_set & 8) != 0 && f.extra.x > 0.0 && f.sky.z >= 0.0) \{
@@ -1780,8 +1892,8 @@ struct Coming
 ## draws any frame correctly, and those a set of pipelines is told apart by.
 ## Cut-outs are not among them: a solid item with no cut-off has its own
 ## pipeline already.
-FX_FULL := 393215
-FX_TOLD := 393215 - 256
+FX_FULL := 393215 + 2097152
+FX_TOLD := FX_FULL - 256
 
 ## The mesh pipelines whose shader has the code of only the effects in `mask`
 ## (`gfx3d.Scene.lit_extras`), so that a frame without an effect runs none of
@@ -1859,6 +1971,18 @@ pub struct Metal
     ## scene with many lamps, and the lamps it was made for.
     many int
     many_for List[gfx3d.PointLight]
+    ## Each handle's probes (std.gfx3d.94) as the shader reads them, the buffer
+    ## that holds one of them with its size, and whose it holds, -1 for none.
+    probed List[List[u8]]
+    probes int
+    probes_bytes int
+    probes_in int
+    ## Each handle's probes as a picture (`Probes.sampled`), its size, and the
+    ## texture that holds the one in `probes_in`, with that texture's size.
+    pics List[bytes]
+    pic_sizes List[(int, int, int)]
+    pic int
+    pic_size(int, int, int)
     ## The sampler of each of `textures`, one of `samplers` by its anisotropy
     ## 1, 2, 4, 8 or 16 (std.gfx3d.31).
     chosen List[int]
@@ -2316,7 +2440,7 @@ fn pipeline(
     covered bool = false,
     whole bool = false,
     veil bool = false,
-    effects int = 393215,
+    effects int = 2490367,
 ) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
     vf := msg1(library, "newFunctionWithName:", ns_string(vertex))
@@ -2547,6 +2671,14 @@ pub fn open() Metal ! MetalError
         bone_bytes: 0,
         many: 0,
         many_for: [],
+        probed: [],
+        probes: 0,
+        probes_bytes: 0,
+        probes_in: -1,
+        pics: [],
+        pic_sizes: [],
+        pic: 0,
+        pic_size: (0, 0, 0),
         chosen: [],
         slices: Map[int, List[int]](),
         samplers: [sampler(device, n) for n in [1, 2, 4, 8, 16]],
@@ -4360,6 +4492,7 @@ fn Metal.start_main(self, enc int, scene gfx3d.Scene)
     msg1(enc, "setFrontFacingWinding:", 1)
     if scene.light.shadows
         msg2(enc, "setFragmentTexture:atIndex:", self.map, 0)
+    self.bind_probes(enc, scene)
     # What a veil reads of the surfaces behind it (std.gfx3d.68): the depths
     # `encode_creases` wrote, or anything where none is read.
     msg2(
@@ -4393,6 +4526,98 @@ fn Metal.start_main(self, enc int, scene gfx3d.Scene)
         else
             msg3(enc, "setFragmentBytes:length:atIndex:", address(lamp_block), values.len() * 4, 2)
         pool_give(self.spare, lamp_block, values.len() * 4)
+
+## Keeps the probes of `handle`, `floats` as `probes.Probes.packed` gives them.
+pub fn Metal.hold_probes(
+    mut self,
+    handle int,
+    floats List[float],
+    size (int, int, int),
+    texels List[u8],
+)
+    while self.probed.len() <= handle
+        self.probed.push([])
+        self.pics.push(bytes.from_list([]))
+        self.pic_sizes.push((0, 0, 0))
+    self.pics[handle] = bytes.from_list(texels)
+    self.pic_sizes[handle] = size
+    mut bytes_ := List[u8]()
+    bytes_.push_f32s_le([v.to_f32() for v in floats])
+    self.probed[handle] = bytes_
+    if self.probes_in == handle
+        self.probes_in = -1
+
+## Copies `scene`'s probes into the buffer the mesh shader reads.
+fn Metal.ready_probes(mut self, scene gfx3d.Scene)
+    want := scene.probes else return
+    if want < 0 or want >= self.probed.len() or self.probed[want].len() == 0
+        return
+    if self.probes_in == want
+        return
+    need := self.probed[want].len()
+    if need > self.probes_bytes
+        if self.probes != 0
+            # A command buffer in flight holds its own claim on the old one.
+            msg0(self.probes, "release")
+        # MTLResourceStorageModeShared is 0.
+        self.probes = msg2(self.device, "newBufferWithLength:options:", need, 0)
+        self.probes_bytes = if self.probes != 0 then need else 0
+    if self.probes == 0
+        return
+    copy_bytes(msg0(self.probes, "contents"), self.probed[want])
+    if not self.fill_pic(want)
+        return
+    self.probes_in = want
+
+## Copies the picture of `want`'s light into the texture the sampler reads.
+fn Metal.fill_pic(mut self, want int) bool
+    size := self.pic_sizes[want]
+    w, h, d := size
+    if self.pic == 0 or self.pic_size != size
+        if self.pic != 0
+            msg0(self.pic, "release")
+        desc := msg0(class_of("MTLTextureDescriptor"), "new")
+        # MTLTextureType3D is 7, MTLPixelFormatRGBA16Float is 115.
+        msg1(desc, "setTextureType:", 7)
+        msg1(desc, "setPixelFormat:", 115)
+        msg1(desc, "setWidth:", w)
+        msg1(desc, "setHeight:", h)
+        msg1(desc, "setDepth:", d)
+        self.pic = msg1(self.device, "newTextureWithDescriptor:", desc)
+        msg0(desc, "release")
+        self.pic_size = size
+    if self.pic == 0
+        return false
+    unsafe
+        region := mem.alloc(6, 0)
+        region.offset(3).write(w)
+        region.offset(4).write(h)
+        region.offset(5).write(d)
+        msg6(
+            self.pic,
+            "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:",
+            address(mem.cast(region, 0.to_u8())),
+            0,
+            0,
+            gpu_vec_addr(self.pics[want]),
+            w * 8,
+            w * h * 8,
+        )
+        mem.free(region)
+    true
+
+## Binds the probes the mesh shader reads: no boxes for a scene without.
+fn Metal.bind_probes(self, enc int, scene gfx3d.Scene)
+    want := scene.probes else -1
+    if want >= 0 and want == self.probes_in and self.probes != 0
+        msg3(enc, "setFragmentBuffer:offset:atIndex:", self.probes, 0, 3)
+        msg2(enc, "setFragmentTexture:atIndex:", self.pic, 12)
+        return
+    unsafe
+        none_ := pool_take(self.spare, 16)
+        put_floats(none_, [0.0, 0.0, 0.0, 0.0])
+        msg3(enc, "setFragmentBytes:length:atIndex:", address(none_), 16, 3)
+        pool_give(self.spare, none_, 16)
 
 ## Hands the GPU `gfx3d.many_block` of the frame's lamps, when they are not
 ## the lamps it has (std.gfx3d.87).
@@ -4830,6 +5055,7 @@ fn Metal.run(
         self.lamps_now = self.lamp_keep.settled(self.lamps_now, scene.lamp_shadows())
     if scene.many()
         self.hold_many(scene.lamp_limit())
+    self.ready_probes(scene)
     # A lamp's squares of the shadow map are kept while nothing changes
     # within its reach (std.gfx3d.58).
     mut lamps_held := List[bool]()

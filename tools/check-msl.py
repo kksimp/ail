@@ -17,7 +17,7 @@ STUB = r"""
 typedef unsigned int uint;
 #define VECTOR(T, N) typedef T T##N __attribute__((ext_vector_type(N)))
 VECTOR(float, 2); VECTOR(float, 3); VECTOR(float, 4);
-VECTOR(uint, 2); VECTOR(uint, 4); VECTOR(int, 2); VECTOR(int, 4);
+VECTOR(uint, 2); VECTOR(uint, 4); VECTOR(int, 2); VECTOR(int, 3); VECTOR(int, 4);
 struct packed_float2 { float v[2]; operator float2() const; };
 struct packed_float3 { float v[3]; operator float3() const; };
 struct float4x4 { float4 c[4]; float4 operator[](int) const; };
@@ -35,12 +35,16 @@ float4x4 operator*(float4x4, float4x4);
 #define vertex
 #define fragment
 #define kernel
-struct sampler {};
+#define thread
+namespace filter { constexpr int linear = 0; }
+namespace address { constexpr int clamp_to_edge = 0; }
+struct sampler { sampler() = default; constexpr sampler(int, int) {} };
 struct level { level(float); };
 struct gradient2d { gradient2d(float2, float2); };
 template <class T> struct texture2d { float4 sample(sampler, float2) const; float4 sample(sampler, float2, level) const; float4 sample(sampler, float2, gradient2d) const; float4 read(uint2) const; };
 template <class T> struct depth2d { float read(uint2) const; };
 template <class T> struct texturecube { float4 sample(sampler, float3, level) const; };
+template <class T> struct texture3d { float4 sample(sampler, float3, level) const; };
 template <class T> struct depth2d_ms { float read(uint2, uint) const; };
 template <class T> struct texture2d_ms { float4 read(uint2, uint) const; };
 void discard_fragment();
@@ -57,7 +61,10 @@ float mix(float, float, float); float3 mix(float3, float3, float);
 template <class T> T as_type(uint);
 float sin(float); float cos(float); float tan(float); float atan(float); float acos(float); float sqrt(float); float abs(float);
 float floor(float); float ceil(float); float log(float); float log2(float); float atan2(float, float);
-float3 max(float3, float3); float3 min(float3, float3); float4 max(float4, float4); float4 min(float4, float4); float3 clamp(float3, float3, float3); float2 clamp(float2, float, float);
+float2 floor(float2); float3 floor(float3); float2 abs(float2); float3 abs(float3);
+float2 min(float2, float2); float2 max(float2, float2); float3 min(float3, float3);
+float2 select(float2, float2, int2); float3 select(float3, float3, int3);
+float3 max(float3, float3); float4 max(float4, float4); float4 min(float4, float4); float3 clamp(float3, float3, float3); float2 clamp(float2, float, float);
 """
 
 
@@ -78,7 +85,7 @@ def prepared(body, line, path):
     body = body.replace("#include <metal_stdlib>", "").replace("using namespace metal;", "")
     body = re.sub(r"\b(float[234]|uint2)\(", r"make_\1(", body)
     # A function constant has its value from the pipeline: any value will do here.
-    body = re.sub(r"\[\[function_constant\(\d+\)\]\];", "= 393215;", body)
+    body = re.sub(r"\[\[function_constant\(\d+\)\]\];", "= 2490367;", body)
     return f'#line {line} "{path}"\n{body}\n'
 
 
