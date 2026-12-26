@@ -737,3 +737,29 @@ fn main()
     packed := b"\x21\x43"
     print(packed.dot_u4i8(x))
 ```
+
+## moving coat, cape, long hair or rope
+Words: cloth coat cape skirt hair rope chain garment swing sway wind physics character 3d gfx3d washing line
+
+`std.chains` (experimental) moves points that hang in chains: they lag behind,
+swing past and catch the wind. Every frame `cloth.set` takes where each chain
+hangs and where its points are at rest, three numbers a place in the world
+(std.chains.2); `cloth.step(dt, air)` moves them; `cloth.point(id, chain, n)`
+reads one. `linked` and `ring` make a skirt, `tied` a washing line, `bodies`
+are capsules the cloth lies against (std.chains.6). `gfx3d.pose_chains` turns
+the joints of a mesh to the points (std.gfx3d.97); the whole way to a picture
+is in `docs/design/gfx3d-chains.md`.
+
+```ail
+use std.chains
+
+fn main()
+    mut cloth := chains.chains()
+    cape := cloth.add(chains.Garment(chains: 1, points: 2, length: 0.4))
+    for f in 0..60
+        x := f.to_float() / 60.0 * 1.4
+        cloth.set(cape, [x, 1.4, 0.0], [x, 1.0, 0.0, x, 0.6, 0.0])
+        cloth.step(1.0 / 60.0, chains.Air(wx: -3.0))
+    hem, _, _ := cloth.point(cape, 0, 1)
+    print("the hem trails: {hem < 1.35}")
+```
