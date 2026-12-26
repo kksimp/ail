@@ -1527,4 +1527,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1823](1823-gfx3d-rain.md) | Rain falling in the air is a scene setting, `Scene.rain`: up to 20,000 thin streaks out to 40 units made in the vertex shader, leaning by `Scene.rain_lean` (std.gfx3d.116) *(delegated)* | Accepted | 2026-12-26 |
 | [1829](1829-gfx3d-rain-splashes.md) | Rain's splashes are rings placed by the rain's square of the shadow map, `Scene.splashes`, off by default (std.gfx3d.121) *(delegated)* | Accepted | 2026-12-26 |
 | [1831](1831-gfx3d-wet-leaves.md) | In rain a cut-out (grass, leaves) gets no wet shine and no puddle and darkens half as much, since its upward normals mirrored the sun and lamps (std.gfx3d.123) *(delegated)* | Accepted | 2026-12-26 |
-| [1837](1837-gfx3d-snow.md) | Falling snow is `Scene.snow`, soft round flakes in the rain's draw, out of focus near the eye (std.gfx3d.129) *(delegated)* | Accepted | 2026-12-26 |
+| [1837](1837-gfx3d-snow.md) | Falling snow is `Scene.snow`, soft flakes in the rain's draw, out of focus near the eye (std.gfx3d.129) *(delegated)* | Accepted | 2026-12-26 |

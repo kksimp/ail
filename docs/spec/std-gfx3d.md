@@ -2444,17 +2444,23 @@ fn main()
 ```
 
 **std.gfx3d.129** — `Scene.snow`, 0 by default, from 0 to 1, is snow falling
-around the camera: `snow_flakes()` of `SNOW_FLAKES` (12000) round soft
-flakes, made and drawn after the streaks of `rain` (std.gfx3d.116), in the
-same draw, and lit, hidden by `rain_cover` and faded by fog as those are.
-With both it is sleet; `fallen()` counts the two. A flake falls `SNOW_FALL`
-(1.1) a second, drifts with the wind times `SNOW_DRIFT` (2) and wanders
-`SNOW_WANDER` (0.25) about its path. Flakes are 0.3 to 1.7 of `SNOW_SIZE`
-(0.035) across, at least 1.5 pixels and at most a fiftieth of the picture's
-height. None is nearer the eye than `SNOW_NEAR` (0.5), and within 2.5 they
-are out of focus: larger and fainter. `rain_drop(rain_block(...), i, map)` is
-one streak or flake as every renderer draws it, and `flake_share` how a flake
-fades from its middle. *(ADR 1837)*
+around the camera: `snow_flakes()` of `SNOW_FLAKES` (32000) soft flakes, made
+and drawn after the streaks of `rain` (std.gfx3d.116), in the same draw, and
+lit, hidden by `rain_cover` and faded by fog as those are. With both it is
+sleet; `fallen()` counts the two. Flakes fall in boxes 40 units wide at most,
+a third of them in smaller ones near the eye. A flake falls `SNOW_FALL` (1.1)
+a second, drifts with the wind times `SNOW_DRIFT` (2) and wanders up to
+`SNOW_WANDER` (0.3) along each axis at one of two slow paces. It is 0.3 to 1.7
+of `SNOW_SIZE` (0.035) across, at least 1.5 pixels and at most a fiftieth of
+the picture's height, up to 1.7 times as long along its way, and
+`flake_share` fades it from its middle to nothing. None is nearer the eye than
+`SNOW_NEAR` (0.5), and within 2.5 they are out of focus: larger and much
+fainter.
+
+While snow falls the frame's fog is `haze()`: at least as thick as `SNOW_HAZE`
+(0.055) times `snow` squared from 4 units on, so that a heavy fall hides what
+is far. A thinner `fog` keeps its color; without one the haze is the snow's
+color under the scene's light. *(ADR 1837)*
 
 ```ail rules=std.gfx3d.129
 use std.gfx3d

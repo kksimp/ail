@@ -19,9 +19,14 @@ The wind and weather ask (issue 3506) has snow after rain.
   pipeline and no effect bit.
 - **Many sizes, out of focus near the eye, none within half a unit,** so that
   one flake never fills the screen.
+- **A dense fine veil far off, few large flakes near,** soft spots stretched a
+  little along their way.
+- **A heavy fall thickens the fog,** so that full strength hides the end of a
+  street: flakes alone cannot without costing far more.
 
 ## Rejected
 
 - **A pipeline of its own:** the same light, cover and fog written twice.
 - **Flakes as particles of the game:** it would pay for each on the processor.
 - **Square flakes with soft edges:** they read as squares.
+- **Discs with a clear rim:** they read as dots on the lens.

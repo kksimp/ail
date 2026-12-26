@@ -913,7 +913,8 @@ SHADERS := """
         // The flakes come after the streaks.
         bool flake = int(iid) >= int(b[19]);
         float span = flake ? b[20] * 0.5 : b[20];
-        float side = span * (cls < 1.0 ? 0.125 : cls < 3.0 ? 0.25 : cls < 7.0 ? 0.5 : 1.0);
+        float side = span * (cls < (flake ? 0.5 : 1.0) ? 0.125 : cls < (flake ? 1.5 : 3.0) ? 0.25
+                             : cls < (flake ? 5.0 : 7.0) ? 0.5 : 1.0);
         float high = b[21] * (cls < 3.0 ? 1.0 : 2.0);
         float3 size = float3(side, high, side);
         float3 eye = float3(b[16], b[17], b[18]);
@@ -923,17 +924,18 @@ SHADERS := """
         float3 turn = dealt + moved / size + 0.5;
         float3 at = eye - size * 0.5 + (turn - float3(floor(turn.x), floor(turn.y), floor(turn.z))) * size;
         if (flake) \{
-            float turned = b[104] + float(iid * 1640531527u) / 4294967296.0 * 6.283185307179586;
-            at.x += 0.25 * sin(turned);
-            at.z += 0.25 * sin(turned + 1.5707963267948966);
+            float start = float(iid * 1640531527u) / 4294967296.0 * 6.283185307179586;
+            float pace = 1.0 + float(iid % 2u);
+            at.x += 0.3 * sin(b[104] * pace + start);
+            at.z += 0.3 * sin(b[104] * (3.0 - pace) + start * 1.7);
         }
         float flat = length(at.xz - eye.xz);
         float away = length(at - eye);
         float alpha = (flake ? 0.85 : b[43]) * (0.55 + 0.45 * (float(iid * 668265263u) / 4294967296.0));
         // A flake comes to half a unit of the eye, out of focus.
         float blur = flake ? saturate((2.5 - away) * 0.5) : 0.0;
-        alpha *= flake ? saturate((away - 0.5) * 2.0) * (1.0 - 0.6 * blur) : saturate(away - 1.3);
-        alpha *= 1.0 - 0.75 * min(flat / (span * 0.5), 1.0);
+        alpha *= flake ? saturate((away - 0.5) * 2.0) * (1.0 - 0.85 * blur) : saturate(away - 1.3);
+        alpha *= 1.0 - (flake ? 0.45 : 0.75) * min(flat / (span * 0.5), 1.0);
         alpha *= saturate((side * 0.5 - flat) / (side * 0.05));
         alpha *= saturate(((flake ? b[100] + b[19] : b[39]) - float(iid)) / 64.0);
         float phase = b[35] - (at.x * b[32] + at.z * b[33]) * b[36];
@@ -941,7 +943,7 @@ SHADERS := """
         float3 off = float3(b[32] * lean, 9.0, b[33] * lean);
         float varied = 0.7 + 0.6 * (float(iid * 1640531527u) / 4294967296.0);
         float half_length = b[27] * varied * 0.5 / length(off);
-        off = float3(off.x, -off.y, off.z) * (flake ? 0.0 : half_length);
+        off = flake ? float3(b[32] * 0.05, -0.05, b[33] * 0.05) : float3(off.x, -off.y, off.z) * half_length;
         // The roof cover (gfx3d.rain_slot), one texel at the drop's height.
         float tx = at.x * b[44] + b[46];
         float ty = at.z * b[45] + b[47];
@@ -975,8 +977,12 @@ SHADERS := """
             float rows = length(float3(b[1], b[5], b[9]));
             float grain = 2.2 * varied - 1.2;
             wide = min(max(0.035 * grain * (1.0 + 1.5 * blur) * rows * 0.5 * b[23] / a.w, 1.5), b[23] * 0.02);
-            one.y -= wide * 0.5;
-            two.y += wide * 0.5;
+            float2 way = two - one;
+            float reach = wide * (1.0 + 0.7 * (float(iid * 2654435761u) / 4294967296.0)) * 0.5
+                / max(length(way), 1.0e-6);
+            float2 mid = (one + two) * 0.5;
+            one = mid - way * reach;
+            two = mid + way * reach;
         }
         float2 along = two - one;
         float spread = wide * 0.5 * ((vid == 1 || vid == 3) ? 1.0 : -1.0)
@@ -1006,7 +1012,7 @@ SHADERS := """
         // gfx3d.rain_along for a streak, gfx3d.flake_share for a flake.
         c.a *= in.across > 1.5
             ? saturate(3.0 * min(in.along, 1.0 - in.along))
-            : saturate((1.15 - length(float2(in.along, in.across) * 2.0 - 1.0)) * 2.0);
+            : smoothstep(0.0, 1.0, 1.15 - length(float2(in.along, in.across) * 2.0 - 1.0));
         return c;
     }
     // Rings where the rain lands (std.gfx3d.121), as gfx3d.rain_splash.
@@ -3388,7 +3394,7 @@ fn frame_values(
         scene.light.points.len().min(gfx3d.MAX_POINT_LIGHTS).to_float(),
         alpha,
     ])
-    if fog := scene.fog
+    if fog := scene.haze()
         block.extend([
             (fog.color / 65536 % 256).to_float() / 255.0,
             (fog.color / 256 % 256).to_float() / 255.0,

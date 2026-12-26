@@ -945,7 +945,7 @@ pub fn Scene.sparks(self)(List[u8], List[Sparks])
             p := group.points[i]
             mut taken := 0.0
             mut haze := 0
-            if fog := self.fog
+            if fog := self.haze()
                 if from := eye
                     far := (p.at.minus(from).length() - fog.start).max(0.0)
                     thick := fog.density * (0.0 - fog.falloff * p.at.y.max(0.0)).exp()
@@ -1521,7 +1521,7 @@ pub fn Scene.lit_extras(self, uses int? = none) int
         out += EXTRA_PATCHES
     if self.grade != none
         out += EXTRA_GRADE
-    if self.fog != none
+    if self.haze() != none
         out += EXTRA_FOG
     if self.shadow_steps() > 1
         out += EXTRA_STEPS
@@ -2101,7 +2101,7 @@ pub fn Scene.needs_lamps(self, uses int? = none) bool
         # The rain's square leaves the sun's only a quarter of the map.
         or self.covered()
         or (self.sky and self.environment != none)
-        or self.fog != none
+        or self.haze() != none
         or self.grade != none
         or ((uses else self.item_uses()) & ITEMS_LIT) != 0
 
@@ -4630,13 +4630,40 @@ pub RAIN_FLOATS := 106
 ## How many flakes a scene with `snow` 1 draws, how fast they fall and take the
 ## wind, how large they are, how much one hides, and how far one wanders. A
 ## flake's box is half as wide as a streak's.
-pub SNOW_FLAKES := 12000
+pub SNOW_FLAKES := 32000
 pub SNOW_FALL := 1.1
 pub SNOW_DRIFT := 2.0
 pub SNOW_SIZE := 0.035
 pub SNOW_NEAR := 0.5
 pub SNOW_ALPHA := 0.85
-pub SNOW_WANDER := 0.25
+pub SNOW_WANDER := 0.3
+## How thick the haze of a heavy snowfall is (`Scene.haze`).
+pub SNOW_HAZE := 0.055
+
+## The fog the frame is drawn with: `fog`, thickened while snow falls to a
+## haze that by `snow` squared hides what is far, and in the snow's own color
+## without a `fog` (std.gfx3d.129).
+pub fn Scene.haze(self) Fog?
+    if not (self.snow > 0.0)
+        return self.fog
+    much := self.snow.min(1.0)
+    thick := SNOW_HAZE * much * much
+    if fog := self.fog
+        if fog.density >= thick
+            return fog
+        return Fog(
+            color: fog.color,
+            density: thick,
+            start: fog.start.min(4.0),
+            falloff: fog.falloff,
+        )
+    # The snow's own color under the sky and sun: dark at night.
+    lit := (self.light.ambient + 0.4 * self.light.diffuse).max(0.0).min(1.0)
+    tint := part_of(self.light.ambient_color).times(lit)
+    level := (tint.x * 205.0).to_int() * 65536
+        + (tint.y * 210.0).to_int() * 256
+        + (tint.z * 220.0).to_int()
+    Fog(color: level, density: thick, start: 4.0)
 
 ## How many flakes are drawn.
 pub fn Scene.snow_flakes(self) int
@@ -4726,7 +4753,7 @@ pub fn Scene.rain_block(self, seen Mat4, w int, h int, flip bool = false) List[f
     for i, v in rain_slot(self.rain_square(), flip: flip).enumerate()
         out[44 + i] = v
     # Fog (std.gfx3d.38) by the drop's distance.
-    if fog := self.fog
+    if fog := self.haze()
         haze := part_of(fog.color)
         for i, v in [fog.density, fog.start, fog.falloff, haze.x, haze.y, haze.z].enumerate()
             out[57 + i] = v
@@ -4901,11 +4928,13 @@ pub fn rain_along(t float) float
     (3.0 * t.min(1.0 - t)).max(0.0).min(1.0)
 
 ## How much of a flake's alpha is left `t` of the way down it and `side` of
-## the way across: a round soft spot.
+## the way across: a spot that falls off softly
+## from its middle to nothing.
 pub fn flake_share(t float, side float) float
     x := (t - 0.5) * 2.0
     y := (side - 0.5) * 2.0
-    ((1.15 - (x * x + y * y).sqrt()) * 2.0).max(0.0).min(1.0)
+    near := (1.15 - (x * x + y * y).sqrt()).max(0.0).min(1.0)
+    near * near * (3.0 - 2.0 * near)
 
 ## One streak on the screen: its two ends in pixels, their depths as
 ## the depth picture holds them, its width in pixels, its color and alpha.
@@ -4932,16 +4961,18 @@ pub fn rain_drop(block List[float], i int, map List[float] = []) Drop?
     flake := i >= block[19].to_int()
     span := if flake then block[20] * 0.5 else block[20]
     side := span
-        * (if class < 1.0 then 0.125 elif class < 3.0 then 0.25 elif class < 7.0 then 0.5 else 1.0)
+        * (if class < (if flake then 0.5 else 1.0) then 0.125 elif class < (if flake then 1.5 else 3.0) then 0.25 elif class < (if flake then 5.0 else 7.0) then 0.5 else 1.0)
     high := block[21] * (if class < 3.0 then 1.0 else 2.0)
     moved := if flake then block[101..104] else block[24..27]
     mut x := block[16] - side * 0.5 + wrapped(dealt(i, 3518319155) + moved[0] / side + 0.5) * side
     y := block[17] - high * 0.5 + wrapped(dealt(i, 2882110345) + moved[1] / high + 0.5) * high
     mut z := block[18] - side * 0.5 + wrapped(dealt(i, 2360945575) + moved[2] / side + 0.5) * side
     if flake
-        turned := block[104] + dealt(i, 1640531527) * 6.283185307179586
-        x += SNOW_WANDER * turned.sin()
-        z += SNOW_WANDER * (turned + 1.5707963267948966).sin()
+        # Each at one of two slow paces on each axis, so no two paths match.
+        start := dealt(i, 1640531527) * 6.283185307179586
+        pace := 1.0 + (i % 2).to_float()
+        x += SNOW_WANDER * (block[104] * pace + start).sin()
+        z += SNOW_WANDER * (block[104] * (3.0 - pace) + start * 1.7).sin()
     flat := ((x - block[16]) * (x - block[16]) + (z - block[18]) * (z - block[18])).sqrt()
     near := (x - block[16]) * (x - block[16])
         + (y - block[17]) * (y - block[17])
@@ -4955,10 +4986,10 @@ pub fn rain_drop(block List[float], i int, map List[float] = []) Drop?
         blur = ((2.5 - near.sqrt()) * 0.5).max(0.0).min(1.0)
     mut shut := (near.sqrt() - RAIN_NEAR).max(0.0).min(1.0)
     if flake
-        shut = ((near.sqrt() - SNOW_NEAR) * 2.0).max(0.0).min(1.0) * (1.0 - 0.6 * blur)
+        shut = ((near.sqrt() - SNOW_NEAR) * 2.0).max(0.0).min(1.0) * (1.0 - 0.85 * blur)
     alpha *= shut
     # Fainter far off, and in by degrees at the box's edge.
-    alpha *= 1.0 - 0.75 * (flat / (span * 0.5)).min(1.0)
+    alpha *= 1.0 - (if flake then 0.45 else 0.75) * (flat / (span * 0.5)).min(1.0)
     alpha *= ((side * 0.5 - flat) / (side * 0.05)).max(0.0).min(1.0)
     # The last drops of a count that is not full come in by degrees.
     counted := if flake then block[100] + block[19] else block[39]
@@ -4977,10 +5008,11 @@ pub fn rain_drop(block List[float], i int, map List[float] = []) Drop?
     dx *= half
     dz *= half
     mut dy := 0.0 - deep * half
+    # A flake's two ends say only which way it goes on the screen.
     if flake
-        dx = 0.0
-        dy = 0.0
-        dz = 0.0
+        dx = block[32] * 0.05
+        dy = -0.05
+        dz = block[33] * 0.05
     if map.len() > 0
         alpha *= rain_bare(map, block[44..56], x, y, z)
     if not (alpha > 0.0)
@@ -4995,19 +5027,29 @@ pub fn rain_drop(block List[float], i int, map List[float] = []) Drop?
     bw := block[3] * (x + dx) + block[7] * (y + dy) + block[11] * (z + dz) + block[15]
     if not (aw > 0.05 and bw > 0.05 and az >= 0.0 and bz >= 0.0)
         return none
-    mut top := (1.0 - ay / aw) * 0.5 * block[23]
-    mut bottom := (1.0 - by / bw) * 0.5 * block[23]
+    mut one_x := (ax / aw + 1.0) * 0.5 * block[22]
+    mut one_y := (1.0 - ay / aw) * 0.5 * block[23]
+    mut two_x := (bx / bw + 1.0) * 0.5 * block[22]
+    mut two_y := (1.0 - by / bw) * 0.5 * block[23]
     mut wide := block[31]
     if flake
-        # A square of the flake's size at its distance, at least 1.5 pixels.
+        # A little longer than wide, along its way, by its own measure; its
+        # size at its distance, at least 1.5 pixels.
         rows := (block[1] * block[1] + block[5] * block[5] + block[9] * block[9]).sqrt()
-        # Sizes from a third of `SNOW_SIZE` to 1.7 of it.
         grain := 2.2 * varied - 1.2
         size := (SNOW_SIZE * grain * (1.0 + 1.5 * blur) * rows * 0.5 * block[23] / aw)
             .max(1.5)
             .min(block[23] * 0.02)
-        top -= size * 0.5
-        bottom += size * 0.5
+        ux := two_x - one_x
+        uy := two_y - one_y
+        long_of := (ux * ux + uy * uy).sqrt().max(0.000001)
+        reach := size * (1.0 + 0.7 * dealt(i, 2654435761)) * 0.5 / long_of
+        mid_x := (one_x + two_x) * 0.5
+        mid_y := (one_y + two_y) * 0.5
+        one_x = mid_x - ux * reach
+        one_y = mid_y - uy * reach
+        two_x = mid_x + ux * reach
+        two_y = mid_y + uy * reach
         wide = size
     mut r := block[40]
     mut g := block[41]
@@ -5027,11 +5069,11 @@ pub fn rain_drop(block List[float], i int, map List[float] = []) Drop?
     far := (near.sqrt() - block[58]).max(0.0)
     taken := 1.0 - (0.0 - block[57] * (0.0 - block[59] * y.max(0.0)).exp() * far).exp()
     Drop(
-        ax: (ax / aw + 1.0) * 0.5 * block[22],
-        ay: top,
+        ax: one_x,
+        ay: one_y,
         az: az / aw,
-        bx: (bx / bw + 1.0) * 0.5 * block[22],
-        by: bottom,
+        bx: two_x,
+        by: two_y,
         bz: bz / bw,
         width: wide,
         color: v3(
