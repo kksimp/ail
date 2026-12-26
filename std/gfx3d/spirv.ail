@@ -1922,27 +1922,6 @@ fn mesh_fragment(
                     d.bool_t,
                     [lamps.open, b.zero],
                 )])
-            start, inside, after := begin_if(mut m, lay)
-            wide := puddle_wave(mut m, b, lamps, glsl, sx, sz)
-            fine := puddle_wave(
-                mut m,
-                b,
-                lamps,
-                glsl,
-                emit(mut m, 129, b.float_t, [
-                    emit(mut m, 133, b.float_t, [sx, lamps.pudc[2]]),
-                    lamps.pudc[3],
-                ]),
-                emit(mut m, 129, b.float_t, [
-                    emit(mut m, 133, b.float_t, [sz, lamps.pudc[2]]),
-                    lamps.pudc[4],
-                ]),
-            )
-            wave := emit(mut m, 129, b.float_t, [
-                emit(mut m, 133, b.float_t, [lamps.pudc[0], wide]),
-                emit(mut m, 133, b.float_t, [lamps.pudc[1], fine]),
-            ])
-            pattern := end_if(mut m, b.float_t, start, inside, after, wave, b.zero)
             # gfx3d.puddle_from. GLSL.std.450 FClamp is 43.
             rest := emit(mut m, 131, b.float_t, [b.one, emit(mut m, 12, b.float_t, [
                 glsl,
@@ -1968,6 +1947,51 @@ fn mesh_fragment(
                     [rest8, rest8],
                 )]),
             ])
+            start, _, after := begin_if(mut m, lay)
+            wide := emit(mut m, 133, b.float_t, [lamps.pudc[0], puddle_wave(
+                mut m,
+                b,
+                lamps,
+                glsl,
+                sx,
+                sz,
+            )])
+            # The finer half only where it can change the puddle: at a rim.
+            # OpFOrdLessThan is 184, OpLogicalAnd 167.
+            rim := emit(mut m, 167, d.bool_t, [
+                emit(mut m, 186, d.bool_t, [
+                    emit(mut m, 129, b.float_t, [wide, lamps.pudc[1]]),
+                    from,
+                ]),
+                emit(mut m, 184, d.bool_t, [wide, emit(mut m, 129, b.float_t, [
+                    emit(mut m, 129, b.float_t, [from, lamps.pudc[5]]),
+                    lamps.pudc[15],
+                ])]),
+            ])
+            low, edged, high := begin_if(mut m, rim)
+            fine := puddle_wave(
+                mut m,
+                b,
+                lamps,
+                glsl,
+                emit(mut m, 129, b.float_t, [
+                    emit(mut m, 133, b.float_t, [sx, lamps.pudc[2]]),
+                    lamps.pudc[3],
+                ]),
+                emit(mut m, 129, b.float_t, [
+                    emit(mut m, 133, b.float_t, [sz, lamps.pudc[2]]),
+                    lamps.pudc[4],
+                ]),
+            )
+            rimmed := end_if(mut m, b.float_t, low, edged, high, fine, b.zero)
+            wave := emit(mut m, 129, b.float_t, [wide, emit(
+                mut m,
+                133,
+                b.float_t,
+                [lamps.pudc[1], rimmed],
+            )])
+            # The inner branch ended in `high`, which the outer one now leaves.
+            pattern := end_if(mut m, b.float_t, start, high, after, wave, b.zero)
             in_water := emit(mut m, 12, b.float_t, [
                 glsl,
                 49,
@@ -2405,21 +2429,6 @@ fn mesh_fragment(
                 0,
             ])
         spot := emit(mut m, 61, b.v3, [lamps.in_world])
-        # The drops' squares only where a ring can show: a puddle, or water
-        # that ripples (OpFOrdGreaterThan 186, OpPhi 245).
-        dry, wetted, joined := begin_if(mut m, emit(mut m, 186, d.bool_t, [ringed, b.zero]))
-        made_x, made_z := ring_slope(
-            mut m,
-            b,
-            lamps,
-            glsl,
-            emit(mut m, 81, b.float_t, [spot, 0]),
-            emit(mut m, 81, b.float_t, [spot, 2]),
-            clock,
-            per,
-        )
-        slope_x := end_if(mut m, b.float_t, dry, wetted, joined, made_x, b.zero)
-        slope_z := emit(mut m, 245, b.float_t, [made_z, wetted, b.zero, dry])
         eye := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [lamps.frame, b.c0])])
         to_eye := emit(mut m, 131, b.v3, [emit(mut m, 79, b.v3, [eye, eye, 0, 1, 2]), spot])
         away := emit(mut m, 12, b.float_t, [
@@ -2451,6 +2460,25 @@ fn mesh_fragment(
             emit(mut m, 131, b.float_t, [b.one, thin]),
             b.one,
         ])
+        # The drops' squares only where a ring can show: a puddle, or water
+        # that ripples, near enough that the rings have not faded out
+        # (OpFOrdGreaterThan 186, OpLogicalAnd 167, OpPhi 245).
+        dry, wetted, joined := begin_if(mut m, emit(mut m, 167, d.bool_t, [
+            emit(mut m, 186, d.bool_t, [ringed, b.zero]),
+            emit(mut m, 186, d.bool_t, [keeps, b.zero]),
+        ]))
+        made_x, made_z := ring_slope(
+            mut m,
+            b,
+            lamps,
+            glsl,
+            emit(mut m, 81, b.float_t, [spot, 0]),
+            emit(mut m, 81, b.float_t, [spot, 2]),
+            clock,
+            per,
+        )
+        slope_x := end_if(mut m, b.float_t, dry, wetted, joined, made_x, b.zero)
+        slope_z := emit(mut m, 245, b.float_t, [made_z, wetted, b.zero, dry])
         much := emit(mut m, 133, b.float_t, [emit(mut m, 133, b.float_t, [steep, ringed]), keeps])
         turn := emit(mut m, 80, b.v3, [
             emit(mut m, 133, b.float_t, [slope_x, much]),
@@ -4364,7 +4392,7 @@ fn lamp_ids(mut m Module) Lamps
         eight_n: m.id(),
         tinted: m.id(),
         matc: [m.id() for _ in 0..13],
-        pudc: [m.id() for _ in 0..15],
+        pudc: [m.id() for _ in 0..16],
         snowc: [m.id() for _ in 0..25],
         pudi: [m.id() for _ in 0..10],
         ringc: [m.id() for _ in 0..11],
@@ -5107,6 +5135,7 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
             0.165,
             0.52,
             0.315,
+            0.001,
         ].enumerate()
             m.op(43, [b.float_t, l.pudc[k], float_bits32(v)])
         for k, v in [1023, 1024, 1597, 51749, 0xFFFFF, 7, 1213, 3571, 9, 1933].enumerate()
