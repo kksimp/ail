@@ -1167,12 +1167,14 @@ fn mesh_fragment(
     mut uv := emit(mut m, 61, v2, [in_uv])
     flat_uv := uv
     mut ways := List[int]()
+    # Whether the item has a relief.
+    mut carved := 0
     if lit
         mat = emit(mut m, 61, b.v4, [lamps.in_mat])
         if lamps.relief
             # OpDPdx 207, OpDPdy 208.
             ways = [emit(mut m, 207, v2, [uv]), emit(mut m, 208, v2, [uv])]
-            moved, still := relieved(
+            moved, still, sunk := relieved(
                 mut m,
                 b,
                 d,
@@ -1190,6 +1192,7 @@ fn mesh_fragment(
             )
             uv = moved
             mat = still
+            carved = sunk
         if veiled
             # A soft (std.gfx3d.68): its slot is mat.z from 1,048,576 up. The
             # block's veils are (meet, near, far, add) at the slot and (deep,
@@ -1291,11 +1294,11 @@ fn mesh_fragment(
             unit,
             mat,
             flat_uv,
-            read_at(mut m, b, sampled_t, bumps, uv, ways),
+            read_at(mut m, b, sampled_t, bumps, uv, ways, carved),
             v2,
         )
         # smooth = 1 - green of the roughness map, when the item names one.
-        texel := read_at(mut m, b, sampled_t, rough, uv, ways)
+        texel := read_at(mut m, b, sampled_t, rough, uv, ways, carved)
         green := emit(mut m, 81, b.float_t, [texel, 1])
         less := emit(mut m, 131, b.float_t, [b.one, green])
         has := has_map(mut m, b, d, lamps, mat, 2)
@@ -1387,7 +1390,7 @@ fn mesh_fragment(
                 take_k[3],
             ])
             if not layered
-                early = read_at(mut m, b, sampled_t, picture, uv, ways)
+                early = read_at(mut m, b, sampled_t, picture, uv, ways, carved)
                 stays := emit(mut m, 12, b.float_t, [
                     glsl,
                     43,
@@ -2119,7 +2122,7 @@ fn mesh_fragment(
     elif early != 0
         early
     else
-        read_at(mut m, b, sampled_t, picture, uv, ways)
+        read_at(mut m, b, sampled_t, picture, uv, ways, carved)
     plain := emit(mut m, 79, b.v3, [color, color, 0, 1, 2])
     mut seen := emit(mut m, 79, b.v3, [texel, texel, 0, 1, 2])
     if lit and not layered and (extras & gfx3d.EXTRA_PATCHES) != 0
@@ -2137,6 +2140,7 @@ fn mesh_fragment(
             picture,
             emit(mut m, 142, v2, [uv, lamps.patchc[2]]),
             far_ways,
+            carved,
         )
         mean := emit(mut m, 88, b.v4, [held, uv, 2, lamps.patchc[3]])
         least := emit(mut m, 80, b.v3, [lamps.leaf, lamps.leaf, lamps.leaf])
@@ -2293,7 +2297,7 @@ fn mesh_fragment(
         ])
     if glows
         # The emissive map's colors, added when the item names one.
-        own_light := read_at(mut m, b, sampled_t, given_off, uv, ways)
+        own_light := read_at(mut m, b, sampled_t, given_off, uv, ways, carved)
         mut rgb_given := emit(mut m, 79, b.v3, [own_light, own_light, 0, 1, 2])
         # Without the lamps every item drawn by this shader has the map.
         if lit
@@ -4754,18 +4758,38 @@ fn strand_way(
         b.zero,
     ])
 
-## The picture `from` at `uv`, as large as `ways` say, how `uv` changes to the
-## next pixel right and down, or as large as it is there without them.
-## OpImageSampleImplicitLod 87, OpImageSampleExplicitLod 88 by a gradient (4).
-fn read_at(mut m Module, b Base, sampled_t int, from int, uv int, ways List[int]) int
+## The picture `from` at `uv`, for an item that is `carved`, with a relief, as
+## large as `ways` say, how `uv` changed to the next pixel right and down
+## before the relief moved it; for any other, or without `ways`, as large as it
+## is there. A card's own gradients and ours pick a copy, and the places along
+## a slanting surface, a little differently, so an item without a relief is read
+## as the shaders without the relief's code read it: the same picture, and the
+## holes of a cut-out where its depth pass has them (std.gfx3d.63). One item
+## covers all four pixels that are compared, so the branch is the same for them.
+## OpImageSampleImplicitLod 87, OpImageSampleExplicitLod 88 by a gradient (4),
+## OpPhi 245, OpBranch 249, OpBranchConditional 250.
+fn read_at(mut m Module, b Base, sampled_t int, from int, uv int, ways List[int], carved int) int
     held := emit(mut m, 61, sampled_t, [from])
     if ways.len() == 0
         return emit(mut m, 87, b.v4, [held, uv])
-    emit(mut m, 88, b.v4, [held, uv, 4, ways[0], ways[1]])
+    yes := m.id()
+    no := m.id()
+    meet := m.id()
+    m.op(247, [meet, 0])
+    m.op(250, [carved, yes, no])
+    m.op(248, [yes])
+    given := emit(mut m, 88, b.v4, [held, uv, 4, ways[0], ways[1]])
+    m.op(249, [meet])
+    m.op(248, [no])
+    own := emit(mut m, 87, b.v4, [held, uv])
+    m.op(249, [meet])
+    m.op(248, [meet])
+    emit(mut m, 245, b.v4, [given, yes, own, no])
 
 ## Where the line of sight meets the relief of a surface (std.gfx3d.125,
 ## `soft.relieved`): the place `uv` moved there, and `mat` with 0 in place of
-## the relief's number. What its shadow leaves of the sun is in `l.reliefv[4]`.
+## the relief's number, and whether the item has one. What its shadow leaves of
+## the sun is in `l.reliefv[4]`.
 fn relieved(
     mut m Module,
     b Base,
@@ -4781,7 +4805,7 @@ fn relieved(
     int2 int,
     v2 int,
     dir int,
-)(int, int)
+)(int, int, int)
     c := l.reliefc
     f := b.float_t
     over_u := l.reliefv[0]
@@ -4943,7 +4967,7 @@ fn relieved(
     moved := emit(mut m, 80, v2, [emit(mut m, 61, f, [over_u]), emit(mut m, 61, f, [over_v])])
     # OpCompositeInsert is 82.
     still := emit(mut m, 169, f, [sunk, b.zero, code])
-    (emit(mut m, 129, v2, [uv, moved]), emit(mut m, 82, b.v4, [still, mat, 3]))
+    (emit(mut m, 129, v2, [uv, moved]), emit(mut m, 82, b.v4, [still, mat, 3]), sunk)
 
 ## gfx3d.strand_light for the fragment's strands: the shares of a light from
 ## `toward` in its color and in the hair's own (std.gfx3d.119). GLSL.std.450

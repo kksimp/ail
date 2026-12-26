@@ -5480,6 +5480,10 @@ fn Metal.all_ready(mut self, scenes List[gfx3d.Scene], w int, h int) ! MetalErro
     mut wanted := List[(int, int)]()
     for n in 0..scenes.len()
         self.scene_ready(mut wanted, scenes[n])?
+    # Without MetalFX these passes enlarge, and `prepare` is not told whether
+    # a target will be larger than the frame.
+    if not self.scales or scenes.any(|scene| scene.sharpen_now(false) > 0.0)
+        self.sharpen_ready(not self.scales)?
     if wanted.len() > 0
         self.build_lit(wanted)?
 
@@ -5981,12 +5985,18 @@ fn Metal.encode_look(self, command int, block List[float], frame int, swap bool)
         pool_give(self.spare, held, values.len() * 4)
     self.graded
 
+## Makes the pipelines of the passes that enlarge (with `plain`) and sharpen a
+## finished frame (std.gfx3d.99), when they are not there yet.
+fn Metal.sharpen_ready(mut self, plain bool) ! MetalError
+    if self.sharpen_pso == 0
+        self.sharpen_pso = flat_pipeline(self.device, self.passes, "sharpen_f", PIXEL_FORMAT, 1, 0)?
+    if plain and self.enlarge_pso == 0
+        self.enlarge_pso = flat_pipeline(self.device, self.passes, "enlarge_f", PIXEL_FORMAT, 1, 0)?
+
 ## Makes what sharpening needs and the frame does not have yet
 ## (std.gfx3d.99): with `own` a picture for a sharpened frame that is read
 ## back, and with `tw` a `tw` by `th` picture for an enlarged one.
 fn Metal.hold_sharpen(mut self, own bool, tw int, th int) ! MetalError
-    if self.sharpen_pso == 0
-        self.sharpen_pso = flat_pipeline(self.device, self.passes, "sharpen_f", PIXEL_FORMAT, 1, 0)?
     if own and self.sharp == 0
         self.sharp = texture(self.device, PIXEL_FORMAT, self.w, self.h, 1, read: true)
         if self.sharp == 0
@@ -6741,9 +6751,8 @@ fn Metal.run(
     tw := if target != 0 then msg0(target, "width") else w
     th := if target != 0 then msg0(target, "height") else h
     if keen > 0.0 or plain
+        self.sharpen_ready(plain)?
         self.hold_sharpen(target == 0, if enlarge or plain then tw else 0, th)?
-    if plain and self.enlarge_pso == 0
-        self.enlarge_pso = flat_pipeline(self.device, self.passes, "enlarge_f", PIXEL_FORMAT, 1, 0)?
     # Eye adapting (std.gfx3d.77) samples the frame there.
     adapt := scene.adapting()
     self.eye_used = 1.0
