@@ -569,6 +569,25 @@ struct Post
     last int
 
 ## The device and what does not depend on the frame size.
+## The frame's target and the passes over it at one size, set aside while
+## another is drawn (std.gfx3d.133).
+struct Sized
+    target Target? = none
+    creases Creases? = none
+    glow Glow? = none
+    beams Beams? = none
+    hazes Beams? = none
+    settle Settle? = none
+    looking Looking? = none
+    enlarging Enlarging? = none
+    focusing Looking? = none
+    moving Looking? = none
+    glass List[int] = []
+    glass_w int = 0
+    glass_h int = 0
+    glass_over int = 0
+    glass_seen int = 0
+
 pub struct Vulkan
     device int
     queue int
@@ -586,12 +605,6 @@ pub struct Vulkan
     ## What shadows need, made for the first frame that has them.
     shade Shade?
     target Target?
-    ## The target of the size drawn before this one, with its ambient
-    ## occlusion and bloom: a frame of another size now and then, such as a
-    ## side of `capture`, does not make the game's own be built again.
-    other Target? = none
-    other_creases Creases? = none
-    other_glow Glow? = none
     loaded List[Loaded]
     ## What a fragment shader reads a texture through (std.gfx3d.17): one for
     ## each anisotropy 1, 2, 4, 8 and 16 (std.gfx3d.31).
@@ -619,6 +632,19 @@ pub struct Vulkan
     glass_pass int = 0
     glass_over int = 0
     glass_seen int = 0
+    ## The picture that holds the frame before, which is another size's after
+    ## a change of size, its size and the size the frame was drawn for.
+    glass_read int = 0
+    glass_read_size(int, int) = (0, 0)
+    glass_family(int, int) = (0, 0)
+    ## The size a shrunk frame is a smaller one of; (0, 0) for its own.
+    pub drawn_for(int, int) = (0, 0)
+    ## What this frame is drawn smaller by, on top of `upscale`.
+    pub shrunk float = 1.0
+    ## How many sizes of pictures are kept at once: two sizes taking turns
+    ## build nothing (std.gfx3d.133).
+    pub keeps int = 2
+    shelf List[Sized] = []
     texture_layout int
     ## One descriptor set per texture uploaded, after the plain white one that
     ## untextured items use.
@@ -739,10 +765,8 @@ pub struct Vulkan
     ## How many frames smoothing over frames has drawn since a cut.
     smooth_count int = 0
     beams Beams? = none
-    other_beams Beams? = none
     ## What the halos' pass made (std.gfx3d.59), as `beams`.
     hazes Beams? = none
-    other_hazes Beams? = none
     ## `Scene.lamps_in_order` of the frame being drawn (std.gfx3d.58).
     lamps_now List[gfx3d.PointLight] = []
     ## The lamps whose `gfx3d.many_block` is in the buffer `many_in`
@@ -1976,10 +2000,12 @@ fn Vulkan.drop_glass(mut self)
     if self.glass_over != 0
         unsafe
             vkDestroyFramebuffer(self.device, self.glass_over, 0)
+    if self.glass.len() == 3 and self.glass[2] == self.glass_read
+        self.glass_read = 0
+        self.glass_vp = none
     self.glass_over = 0
     self.glass_seen = 0
     self.glass = []
-    self.glass_vp = none
     self.glass_view = 0
 
 ## A window's overlay drawn over the finished frame, after the copy for
@@ -2062,61 +2088,101 @@ fn Vulkan.glass_frame(mut self, scene gfx3d.Scene, target Target) ! VulkanError
     self.transition(kept, 7, 5, 0x1000, 0x20, 0x1000, 0x80)
     release(blit)
     self.glass_vp = scene.shaken(self.smooth_count, w, h)
+    self.glass_read = self.glass[2]
+    self.glass_read_size = (w, h)
+    self.glass_family = if self.drawn_for.0 > 0 then self.drawn_for else (w, h)
 
-## Lets go of the targets of both sizes kept.
+## The pictures and passes of the size being drawn, to set aside.
+fn Vulkan.stowed(self) Sized
+    Sized(
+        target: self.target,
+        creases: self.creases,
+        glow: self.glow,
+        beams: self.beams,
+        hazes: self.hazes,
+        settle: self.settle,
+        looking: self.looking,
+        enlarging: self.enlarging,
+        focusing: self.focusing,
+        moving: self.moving,
+        glass: self.glass,
+        glass_w: self.glass_w,
+        glass_h: self.glass_h,
+        glass_over: self.glass_over,
+        glass_seen: self.glass_seen,
+    )
+
+## Draws with `set`'s pictures and passes, which may be none yet.
+fn Vulkan.take_up(mut self, set Sized)
+    self.target = set.target
+    self.creases = set.creases
+    self.glow = set.glow
+    self.beams = set.beams
+    self.hazes = set.hazes
+    self.settle = set.settle
+    self.looking = set.looking
+    self.enlarging = set.enlarging
+    self.focusing = set.focusing
+    self.moving = set.moving
+    self.glass = set.glass
+    self.glass_w = set.glass_w
+    self.glass_h = set.glass_h
+    self.glass_over = set.glass_over
+    self.glass_seen = set.glass_seen
+    # Another size's history is not this frame's last (std.gfx3d.70).
+    if held := self.settle
+        mut made := held
+        made.turn = -1
+        made.vp = none
+        self.settle = made
+
+## Lets go of the targets of every size kept.
 fn Vulkan.drop_targets(mut self)
     self.drop_target()
-    creases := self.creases
-    glow := self.glow
-    beams := self.beams
-    hazes := self.hazes
-    self.target = self.other
-    self.creases = self.other_creases
-    self.glow = self.other_glow
-    self.beams = self.other_beams
-    self.hazes = self.other_hazes
-    self.other = none
-    self.other_creases = none
-    self.other_glow = none
-    self.other_beams = none
-    self.other_hazes = none
-    self.drop_target()
-    if beams != none
-        self.beams = beams
-    if hazes != none
-        self.hazes = hazes
-    # Their pipelines stay for the next window.
-    if creases != none
-        self.creases = creases
-    if glow != none
-        self.glow = glow
+    while self.shelf.len() > 0
+        # The pipelines of the newest stay for the next window.
+        creases := self.creases
+        glow := self.glow
+        beams := self.beams
+        hazes := self.hazes
+        self.take_up(self.shelf.remove_at(0))
+        self.drop_target()
+        if beams != none
+            self.beams = beams
+        if hazes != none
+            self.hazes = hazes
+        if creases != none
+            self.creases = creases
+        if glow != none
+            self.glow = glow
 
-## The target of a `w` by `h` frame, made anew when the size is neither this
-## one's nor the one before it.
+## The target of a `w` by `h` frame, made anew when the size is none of those
+## kept.
 fn Vulkan.sized(mut self, w int, h int) Target ! VulkanError
     if t := self.target
         if t.w == w and t.h == h
             return t
-    # The size before this one is kept: two sizes taking turns build nothing.
-    was := self.target
-    was_creases := self.creases
-    was_glow := self.glow
-    was_beams := self.beams
-    was_hazes := self.hazes
-    self.hazes = self.other_hazes
-    self.other_hazes = was_hazes
-    self.target = self.other
-    self.creases = self.other_creases
-    self.glow = self.other_glow
-    self.beams = self.other_beams
-    self.other = was
-    self.other_creases = was_creases
-    self.other_glow = was_glow
-    self.other_beams = was_beams
+    mut back := Sized()
+    mut found := false
+    for i in 0..self.shelf.len()
+        set := self.shelf[i]
+        if t := set.target
+            if t.w == w and t.h == h
+                back = self.shelf.remove_at(i)
+                found = true
+                break
+    if self.target != none
+        self.shelf.push(self.stowed())
+        if not found and self.shelf.len() >= self.keeps.max(2)
+            # The oldest size goes, and the new one takes over its pipelines.
+            self.take_up(self.shelf.remove_at(0))
+            self.drop_target()
+        else
+            self.take_up(back)
+    else
+        self.take_up(back)
     if t := self.target
-        if t.w == w and t.h == h
-            return t
-    self.drop_target()
+        return t
     # Usage: transfer source 1, color attachment 0x10, depth attachment 0x20.
     # Sampled 4 too: bloom reads the color (std.gfx3d.46).
     c, cm, cv := self.image(w, h, 37, 4, 0x14, 1)?
@@ -3607,17 +3673,23 @@ fn Vulkan.set_lamps(
     # Where the rain's square of the map lies (std.gfx3d.85); zeros without.
     for k, value in gfx3d.rain_slot(scene.rain_square()).enumerate()
         f32_at(at, 1776 + k * 4, value)
-    # Only a frame of the size being drawn is mirrored.
+    # Only a frame of the size being drawn is mirrored, or of one it is a
+    # smaller one of (std.gfx3d.133).
     mut before := self.glass_vp
     if t := self.target
-        if t.w != self.glass_w or t.h != self.glass_h
+        family := if self.drawn_for.0 > 0 then self.drawn_for else (t.w, t.h)
+        if self.glass_family != family
             before = none
-    mirror := scene.mirror_block(before, self.glass_w, self.glass_h) else [0.0 for _ in 0..24]
+    mirror := scene.mirror_block(
+        before,
+        self.glass_read_size.0,
+        self.glass_read_size.1,
+    ) else [0.0 for _ in 0..24]
     for i, v in mirror.enumerate()
         f32_at(at, 1680 + i * 4, v)
     mut shown := if self.held.len() > 0 then self.held[0][2] else 0
-    if self.glass.len() == 3
-        shown = self.glass[2]
+    if self.glass_read != 0
+        shown = self.glass_read
     if shown != self.glass_view and shown != 0
         image_info := rec(24)
         i64_at(image_info, 0, self.samplers[0])
@@ -6863,8 +6935,12 @@ pub fn Vulkan.present(
     mut win := self.window else return VulkanError(why: "std.gfx3d.10: no window is attached")
     start := time.mono_ns()
     # Drawn smaller than the window and enlarged (std.gfx3d.99), when asked.
-    draw_w := (win.w.to_float() / self.upscale).round().to_int().max(1)
-    draw_h := (win.h.to_float() / self.upscale).round().to_int().max(1)
+    full_w := (win.w.to_float() / self.upscale).round().to_int().max(1)
+    full_h := (win.h.to_float() / self.upscale).round().to_int().max(1)
+    # Smaller still for a frame that asks (std.gfx3d.133).
+    draw_w := (win.w.to_float() / (self.upscale * self.shrunk)).round().to_int().max(1)
+    draw_h := (win.h.to_float() / (self.upscale * self.shrunk)).round().to_int().max(1)
+    self.drawn_for = (full_w, full_h)
     target := self.sized(draw_w, draw_h)?
     self.mark()
     self.load(meshes)?

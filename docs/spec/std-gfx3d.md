@@ -1004,6 +1004,20 @@ frame that is enlarged shows what was not drawn only as well as its edges tell
 it: thin things narrower than a drawn pixel still flicker when they move. *(ADR
 1810)*
 
+**std.gfx3d.133** — A frame drawn smaller for a turn. `scene.shrink`, 1 by
+default, asks that this frame alone be drawn that many times smaller each way
+and enlarged, on top of `set_upscale` (std.gfx3d.99): by `render_shared`,
+`present` and `render_enlarged`, not by `render` or `render_to`, which have no
+larger picture to enlarge to. `renderer.prepare_shrinks(list)`, and
+`view.prepare_shrinks` for a view, name at most three factors, each from 1 to
+2; the frame uses 1 or the named factor nearest to `scene.shrink`, so with none
+named it does nothing. The renderer keeps one set of frame-sized pictures for
+each size, and `prepare` after naming them draws a frame at each, so that a
+change in play makes nothing; after a window changes size the sets are made
+again, at the first frame of each or at the next `prepare`. A change of size
+starts smoothing over frames again. A mirrored frame (std.gfx3d.84) reads the
+frame before at whatever size it was drawn. *(ADR 1841)*
+
 **std.gfx3d.78** — `Mesh.solid`, empty by default, is a box that lies wholly
 inside the solid part of the mesh, as its low x, y and z and then its high
 ones: `mesh.hiding(low, high)` gives the mesh with that box, and
