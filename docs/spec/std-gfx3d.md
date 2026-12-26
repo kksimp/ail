@@ -2458,9 +2458,11 @@ the picture's height, up to 1.7 times as long along its way, and
 fainter.
 
 While snow falls the frame's fog is `haze()`: at least as thick as `SNOW_HAZE`
-(0.055) times `snow` squared from 4 units on, so that a heavy fall hides what
-is far. A thinner `fog` keeps its color; without one the haze is the snow's
-color under the scene's light. *(ADR 1837)*
+(0.07) times `snow` squared from `SNOW_HAZE_FROM` (8) units on, so that a heavy
+fall hides what is far (nine tenths at 40) and greys nothing near. A thinner
+`fog` keeps its color; without one the haze is the snow's color under the
+scene's light. A game turns the haze off with `Scene.snow_haze = 0.0`, or takes
+part of it with a value up to 1, the default. *(ADR 1837)*
 
 ```ail rules=std.gfx3d.129
 use std.gfx3d

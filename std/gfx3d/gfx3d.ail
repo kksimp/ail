@@ -1058,6 +1058,9 @@ pub struct Scene
     ## (std.gfx3d.124): soft flakes that drift with the wind and wander, lit
     ## and kept from under roofs as `rain` is. With `rain` it is sleet.
     pub snow float = 0.0
+    ## How much of its haze falling snow lays over the far, 1 by default and 0
+    ## for none (`Scene.haze`).
+    pub snow_haze float = 1.0
     ## The share of the wind the falling drops take (std.gfx3d.116): they stay
     ## near upright.
     pub rain_lean float = 0.25
@@ -4638,32 +4641,29 @@ pub SNOW_NEAR := 0.5
 pub SNOW_ALPHA := 0.85
 pub SNOW_WANDER := 0.3
 ## How thick the haze of a heavy snowfall is (`Scene.haze`).
-pub SNOW_HAZE := 0.055
+pub SNOW_HAZE := 0.07
+## Where that haze begins: nothing nearer is greyed by it.
+pub SNOW_HAZE_FROM := 8.0
 
 ## The fog the frame is drawn with: `fog`, thickened while snow falls to a
 ## haze that by `snow` squared hides what is far, and in the snow's own color
 ## without a `fog` (std.gfx3d.129).
 pub fn Scene.haze(self) Fog?
-    if not (self.snow > 0.0)
+    if not (self.snow > 0.0 and self.snow_haze > 0.0)
         return self.fog
     much := self.snow.min(1.0)
-    thick := SNOW_HAZE * much * much
+    thick := SNOW_HAZE * much * much * self.snow_haze.min(1.0)
     if fog := self.fog
         if fog.density >= thick
             return fog
-        return Fog(
-            color: fog.color,
-            density: thick,
-            start: fog.start.min(4.0),
-            falloff: fog.falloff,
-        )
+        return Fog(color: fog.color, density: thick, start: SNOW_HAZE_FROM, falloff: fog.falloff)
     # The snow's own color under the sky and sun: dark at night.
     lit := (self.light.ambient + 0.4 * self.light.diffuse).max(0.0).min(1.0)
     tint := part_of(self.light.ambient_color).times(lit)
     level := (tint.x * 205.0).to_int() * 65536
         + (tint.y * 210.0).to_int() * 256
         + (tint.z * 220.0).to_int()
-    Fog(color: level, density: thick, start: 4.0)
+    Fog(color: level, density: thick, start: SNOW_HAZE_FROM)
 
 ## How many flakes are drawn.
 pub fn Scene.snow_flakes(self) int
