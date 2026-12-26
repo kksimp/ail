@@ -454,11 +454,18 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     # The two lights' colors from their 24 bits: OpShiftRightLogical 194,
     # OpBitwiseAnd 199, OpConvertSToF 111.
     rest := emit(mut m, 61, b.v4, [in_rest])
-    # No fragment reads the color's fourth part: it carries the item's
-    # rain_code, the fraction of its joints' start (std.gfx3d.123).
-    # OpCompositeInsert 82; GLSL.std.450 Fract 10.
+    # The color's fourth part carries the item's rain_code, the fraction of its
+    # joints' start (std.gfx3d.123), less 1 for an item with `shade` off
+    # (std.gfx3d.112), whose own fourth part is -1 or under.
+    # OpCompositeInsert 82; GLSL.std.450 Fract 10; OpFOrdLessThanEqual 188.
     taken := emit(mut m, 12, b.float_t, [glsl, 10, emit(mut m, 81, b.float_t, [rest, 0])])
-    m.op(62, [out_color, emit(mut m, 82, b.v4, [taken, given[7], 3])])
+    bare := emit(mut m, 188, flag, [emit(mut m, 81, b.float_t, [given[7], 3]), packing[0]])
+    carried := emit(mut m, 129, b.float_t, [taken, emit(mut m, 169, b.float_t, [
+        bare,
+        packing[0],
+        b.zero,
+    ])])
+    m.op(62, [out_color, emit(mut m, 82, b.v4, [carried, given[7], 3])])
     mut colors := List[int]()
     for k in [1, 2]
         word := emit(mut m, 110, b.int_t, [emit(mut m, 81, b.float_t, [rest, k])])
@@ -1342,7 +1349,12 @@ fn mesh_fragment(
             # How much of the wetness the item takes (gfx3d.rain_taken):
             # OpFOrdGreaterThanEqual 190, GLSL.std.450 Floor 8. Its picture is
             # read here once and used again below.
-            coded := emit(mut m, 81, b.float_t, [emit(mut m, 61, b.v4, [in_color]), 3])
+            # GLSL.std.450 Fract 10: under 0 for an item with `shade` off.
+            coded := emit(mut m, 12, b.float_t, [
+                glsl,
+                10,
+                emit(mut m, 81, b.float_t, [emit(mut m, 61, b.v4, [in_color]), 3]),
+            ])
             held := emit(mut m, 12, b.float_t, [glsl, 8, emit(mut m, 129, b.float_t, [
                 emit(mut m, 133, b.float_t, [coded, take_k[0]]),
                 lamps.half,
@@ -4965,11 +4977,8 @@ fn contact_lit(
     worth = emit(mut m, 167, d.bool_t, [worth, emit(mut m, 186, d.bool_t, [facing, b.zero])])
     worth = emit(mut m, 167, d.bool_t, [worth, emit(mut m, 186, d.bool_t, [strength, b.zero])])
     # An item with `shade` off takes none (std.gfx3d.112): its color's fourth
-    # float is then -1 or under.
-    worth = emit(mut m, 167, d.bool_t, [worth, emit(mut m, 186, d.bool_t, [
-        emit(mut m, 129, b.float_t, [both, b.one]),
-        b.zero,
-    ])])
+    # float is then under 0. OpFOrdGreaterThanEqual 190.
+    worth = emit(mut m, 167, d.bool_t, [worth, emit(mut m, 190, d.bool_t, [both, b.zero])])
     if cuts
         # A cut-out takes none: its many thin edges would speckle.
         # OpFOrdLessThanEqual 188.

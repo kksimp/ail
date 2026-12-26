@@ -148,9 +148,10 @@ SHADERS := """
         o.uv = uv;
         o.world = world.xyz;
         o.mat = d.mat;
-        // No fragment reads the color's fourth part: it carries the item's
-        // rain_code, the fraction of its joints' start (std.gfx3d.123).
-        o.color = float4(d.color.rgb, d.bones.x - floor(d.bones.x));
+        // The color's fourth part carries the item's rain_code, the fraction
+        // of its joints' start (std.gfx3d.123), less 1 for an item with
+        // `shade` off (std.gfx3d.112), whose own fourth part is -1 or under.
+        o.color = float4(d.color.rgb, d.bones.x - floor(d.bones.x) - (d.color.w <= -1.0 ? 1.0 : 0.0));
         o.dir = float3(d.n0.w, d.n1.w, d.n2.w);
         o.tint = own_tint(tint);
         // The way strands run in the place of a color (std.gfx3d.119,
@@ -987,7 +988,7 @@ SHADERS := """
         float leafy = leaf ? 1.0 : under_grass.w;
         // How much of the wetness the item takes (gfx3d.rain_taken).
         if ((fx_set & 512) != 0 && veil == 0) \{
-            int code = int(in.color.w * 64.0 + 0.5);
+            int code = int((in.color.w - floor(in.color.w)) * 64.0 + 0.5);
             open *= float(31 - (code & 31)) / 31.0;
             if (code >= 32) open *= saturate(sampled.a * 2.0 - 1.0);
         }
@@ -1185,7 +1186,7 @@ SHADERS := """
                     seen += near <= map.read(uint2(clamp(x + i, ends.x, ends.z), clamp(y + j, ends.y, ends.w))) ? across[i + 1] * down[j + 1] : 0.0;
             share = seen * 0.25;
         }
-        if ((fx_set & 262144) != 0 && veil == 0 && cut <= 0.0 && in.color.w > -0.75 && f.glass[5].w > 0.0 && sun_facing > 0.0 && share > 0.0) \{
+        if ((fx_set & 262144) != 0 && veil == 0 && cut <= 0.0 && in.color.w >= 0.0 && f.glass[5].w > 0.0 && sun_facing > 0.0 && share > 0.0) \{
             // The small shadows the map cannot hold (std.gfx3d.90); where
             // the pixel asks first is gfx3d.shaft_start.
             int cx = int(in.pos.x);
