@@ -64,6 +64,9 @@ pub error struct MetalError "{self.why}"
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
+    // 1: a picture that an item does not use is not read (`lean` rewrites
+    // this line; AIL_3D_READS=0 reads all nine for every pixel).
+    #define AIL_LEAN 0
     struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; float4 lots; };
     struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
     struct Skin \{ float4 joints; float4 weights; };
@@ -400,12 +403,34 @@ SHADERS := """
         }
         // Ground layers (std.gfx3d.34): `picture` is the first, `bumps` the
         // weights, and mat.w how often the layers repeat.
-        float4 weights = bumps.sample(smooth_bumps, in.uv);
         float2 tiled = in.uv * in.mat.w;
+        // How fast the coordinates change across the pixel is asked of the
+        // neighbours here, outside every branch; a read inside a branch is
+        // handed it, and reads the same texels as one that asks by itself.
+        float2 tx = dfdx(in.uv);
+        float2 ty = dfdy(in.uv);
+        float2 tiled_x = dfdx(tiled);
+        float2 tiled_y = dfdy(tiled);
+    #if AIL_LEAN
+        float4 weights = float4(0.0);
+        float4 g0 = float4(0.0);
+        float4 g1 = float4(0.0);
+        float4 g2 = float4(0.0);
+        float4 g3 = float4(0.0);
+        if ((maps & 8) != 0) \{
+            weights = bumps.sample(smooth_bumps, in.uv, gradient2d(tx, ty));
+            g0 = picture.sample(smooth, tiled, gradient2d(tiled_x, tiled_y));
+            g1 = ground1.sample(smooth, tiled, gradient2d(tiled_x, tiled_y));
+            g2 = ground2.sample(smooth, tiled, gradient2d(tiled_x, tiled_y));
+            g3 = ground3.sample(smooth, tiled, gradient2d(tiled_x, tiled_y));
+        }
+    #else
+        float4 weights = bumps.sample(smooth_bumps, in.uv);
         float4 g0 = picture.sample(smooth, tiled);
         float4 g1 = ground1.sample(smooth, tiled);
         float4 g2 = ground2.sample(smooth, tiled);
         float4 g3 = ground3.sample(smooth, tiled);
+    #endif
         if ((maps & 8) != 0) \{
             float4 w = weights * float4(g0.a, g1.a, g2.a, g3.a);
             float total = w.r + w.g + w.b + w.a;
@@ -427,13 +452,18 @@ SHADERS := """
         // gfx3d.look_code: under -2.25 the mesh's normals are kept.
         if ((cut > 0.0 || veil > 0) && !front && in.mat.y >= -2.25) n = -n;
         float lies = n.y;
+    #if AIL_LEAN
+        float3 bump = float3(0.0, 0.0, 1.0);
+        if ((maps & 1) != 0) bump = bumps.sample(smooth_bumps, in.uv, gradient2d(tx, ty)).rgb * 2.0 - 1.0;
+        float4 rough_held = float4(1.0);
+        if ((maps & 2) != 0) rough_held = rough.sample(smooth_rough, in.uv, gradient2d(tx, ty));
+    #else
         float3 bump = bumps.sample(smooth_bumps, in.uv).rgb * 2.0 - 1.0;
         float4 rough_held = rough.sample(smooth_rough, in.uv);
+    #endif
         float roughness = rough_held.g;
         float3 px = dfdx(in.world);
         float3 py = dfdy(in.world);
-        float2 tx = dfdx(in.uv);
-        float2 ty = dfdy(in.uv);
         if ((maps & 1) != 0) \{
             // Where u and v grow across the surface, in the world.
             float side = sign(tx.x * ty.y - ty.x * tx.y);
@@ -778,8 +808,13 @@ SHADERS := """
         float3 base = in.color.rgb * sampled.rgb * in.tint;
         if (!hole) \{ /*PAINT*/ }
         float left = (1.0 - 0.3 * wet) * (1.0 - 0.1 * puddle);
+    #if AIL_LEAN
+        float3 given = float3(0.0);
+        if ((maps & 4) != 0) given = glows.sample(smooth_glows, in.uv, gradient2d(tx, ty)).rgb;
+    #else
         float3 given = glows.sample(smooth_glows, in.uv).rgb;
         if ((maps & 4) == 0) given = float3(0.0);
+    #endif
         // After every sample: a discarded pixel takes no part in derivatives.
         if (hole) discard_fragment();
         float3 lead = base;
@@ -2250,7 +2285,7 @@ pub fn open() Metal ! MetalError
         library = msg3(
             device,
             "newLibraryWithSource:options:error:",
-            ns_string(library_source()),
+            ns_string(lean(library_source())),
             0,
             address(mem.cast(err, 0.to_u8())),
         )
@@ -3218,7 +3253,7 @@ pub fn Metal.add_shader(mut self, code List[int]) ! MetalError
         library = msg3(
             self.device,
             "newLibraryWithSource:options:error:",
-            ns_string(shader_source(code)),
+            ns_string(lean(shader_source(code))),
             0,
             address(mem.cast(err, 0.to_u8())),
         )
@@ -3328,6 +3363,14 @@ pub fn Metal.prepare(mut self, scene gfx3d.Scene, w int, h int) ! MetalError
     mask := scene.lit_extras() & FX_TOLD
     if mask != FX_TOLD
         _ := self.build_lit(self.lit_set(mask), 1000000)?
+
+## `source` with the mesh shader reading only the pictures an item uses: a
+## plain or one-picture item 1 of the 9, a bumped one 2, a ground of layers 6.
+## `AIL_3D_READS=0` leaves it reading all of them.
+fn lean(source str) str
+    if (env.get("AIL_3D_READS") else "") == "0"
+        return source
+    source.replace("#define AIL_LEAN 0", "#define AIL_LEAN 1")
 
 ## The source of the mesh shaders in which the shader with `code` gives the
 ## surface its color.
