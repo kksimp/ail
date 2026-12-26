@@ -3644,6 +3644,20 @@ fn error_text(err int) str
     unsafe
         mem.from_cstr(ptr_of(utf))
 
+## For measuring only: `AIL_3D_COLD=N` changes the shaders' text and what they
+## work out by nothing a pixel shows, so that the Mac's store misses.
+fn cold_source(source str) str
+    cold := (env.get("AIL_3D_COLD") else "").to_int() else 0
+    if cold == 0
+        return source
+    was := "return float4(done"
+    count := source.split(was).len() - 1
+    print("cold {cold}: {count} returns changed")
+    more := "float3(f.flags.w * {cold}.0e-30)"
+    "// {cold}\n{source}"
+        .replace("return float4(done * share,", "return float4((done + {more}) * share,")
+        .replace("return float4(done, solid", "return float4(done + {more}, solid")
+
 ## The part of `SHADERS` the mesh and shadow map pipelines need: all up to
 ## the mark `/*SHADED*/`. A game's own shader is put into it.
 pub fn library_source() str
@@ -3770,12 +3784,14 @@ fn or_error(target int, name str, args List[int])(int, str)
 ## The libraries of `sources`, compiled at once; `rule` is the rule an error
 ## names.
 fn libraries(device int, sources List[str], rule str) List[int] ! MetalError
-    texts := [ns_string(source) for source in sources]
+    texts := [ns_string(cold_source(source)) for source in sources]
+    since := time.mono_ns()
     made := at_once(
         [device for _ in sources],
         "newLibraryWithSource:options:error:",
         [[text, 0, 0] for text in texts],
     )
+    print("  {sources.len()} libraries: {(time.mono_ns() - since).to_float() / 1000000.0:.1} ms")
     for i in 0..made.len()
         if made[i] == 0
             # Again, for what is wrong with it.
@@ -3897,6 +3913,7 @@ fn make_pipelines(device int, wants List[Want]) List[int] ! MetalError
     for value in values
         msg0(value, "release")
     mut pipes := [0 for _ in wants]
+    middle := time.mono_ns()
     if why == ""
         mut descs := List[int]()
         for i in 0..wants.len()
@@ -3934,6 +3951,8 @@ fn make_pipelines(device int, wants List[Want]) List[int] ! MetalError
         for pipe in pipes
             msg0(pipe, "release")
         return MetalError(why: why)
+    if pipes.len() > 1
+        print("  {pipes.len()} mesh pipelines: {shaders.len()} shaders {(middle - began).to_float() / 1000000.0:.1} ms, then {(time.mono_ns() - middle).to_float() / 1000000.0:.1} ms")
     PIPES.add(pipes.len())
     PIPES_NS.add(time.mono_ns() - began)
     pipes
@@ -4273,6 +4292,9 @@ pub fn open() Metal ! MetalError
     if (msg1(device, "respondsToSelector:", sel("setShouldMaximizeConcurrentCompilation:")) & 255)
         != 0
         msg1(device, "setShouldMaximizeConcurrentCompilation:", 1)
+    if (msg1(device, "respondsToSelector:", sel("maximumConcurrentCompilationTaskCount")) & 255)
+        != 0
+        print("  Metal compiles {msg0(device, "maximumConcurrentCompilationTaskCount")} at once")
     PIPE_FAIL.store((env.get("AIL_3D_PIPE_FAIL") else "").to_int() else 0)
     made := libraries(device, [library_source(), whole_source(), passes_source()], "std.gfx3d.8")?
     library := made[0]
