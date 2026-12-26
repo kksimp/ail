@@ -4537,6 +4537,7 @@ fn Metal.fill_order(mut self, scene gfx3d.Scene)
     pictures := self.textures.len() - 1
     had := self.order.len()
     mut q := 0
+    mut laid := List[int]()
     mut clear := List[int]()
     for n in 0..scene.items.len()
         on := scene.items[n].mesh
@@ -4546,6 +4547,9 @@ fn Metal.fill_order(mut self, scene gfx3d.Scene)
             continue
         if self.pictures_late and not scene.items[n].pictured(pictures)
             continue
+        if scene.is_laid(n)
+            laid.push(n)
+            continue
         if scene.items[n].clear()
             clear.push(n)
             continue
@@ -4553,6 +4557,13 @@ fn Metal.fill_order(mut self, scene gfx3d.Scene)
             self.order.push(n)
         else
             self.order[q] = n
+        q += 1
+    # Marks lie on the solid items, in the order they are listed.
+    for w in 0..laid.len()
+        if q >= had
+            self.order.push(laid[w])
+        else
+            self.order[q] = laid[w]
         q += 1
     if clear.len() > 0
         clear.sort(by: |i| 0.0 - scene.camera.depth_of(scene.items[i].at))
@@ -4786,6 +4797,8 @@ fn Metal.run(
         self.start_main(enc, scene)
         mut blending := false
         mut unculled := false
+        # Whether the marks on surfaces are being drawn (std.gfx3d.131).
+        mut laying := false
         mut current := self.mesh_pso
         # The frame's block differs between draws only by the item's alpha, so
         # it is written and handed over when that changes or a new encoder
@@ -4798,8 +4811,20 @@ fn Metal.run(
         for q in 0..plan.main.len()
             run := plan.main[q]
             on := scene.items[run.item].mesh
-            if scene.items[run.item].clear() and not blending
+            if not blending and not laying and scene.is_laid(run.item)
+                laying = true
+                unculled = true
+                written = -1.0
+                msg1(enc, "setDepthStencilState:", self.clear_depth)
+                msg1(enc, "setCullMode:", 0)
+            if scene.items[run.item].clear()
+                and not blending
+                and not (laying and scene.is_laid(run.item))
                 blending = true
+                unculled = false
+                if laying
+                    laying = false
+                    written = -1.0
                 if owed
                     owed = false
                     msg0(enc, "endEncoding")
@@ -4821,7 +4846,7 @@ fn Metal.run(
                 # Front faces only: cull back 2.
                 msg1(enc, "setCullMode:", 2)
             # A solid item with no cut-off throws no pixel away.
-            whole := not blending and scene.items[run.item].cutoff <= 0.0
+            whole := not blending and not laying and scene.items[run.item].cutoff <= 0.0
             mut chosen := if blending then self.clear_pso elif whole then self.whole_pso else self.mesh_pso
             if run.bends
                 chosen = if blending then self.bent_clear_pso elif whole then self.bent_whole_pso else self.bent_pso
@@ -4890,7 +4915,7 @@ fn Metal.run(
                     alpha,
                     slots,
                     last: last_copy,
-                    vp: shaken,
+                    vp: (if laying then gfx3d.laid_matrix(shaken, scene.camera.eye()) else shaken),
                     eye: self.eye_used,
                     glass: mirror,
                     glass_w: w,

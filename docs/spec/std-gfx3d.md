@@ -998,6 +998,46 @@ fn main() ! image.ImageError
     print("{item.sunk()} {stones.pixels[3]}")
 ```
 
+**std.gfx3d.131** — A mark is a picture that lies on a solid surface: dirt, a
+crack, a poster. `Stamp.cut(mesh, item)` gives the part of `item`'s mesh inside
+a box as a mesh of its own. The box's middle is `at`, its picture is `wide` by
+`tall`, and it is `deep` along `way`, half of that before and behind `at`, all
+in the world's units. The picture's top is as near to +y as it goes, or -z when
+`way` is within a cosine of 0.99 of straight up or down, and `turn` turns it
+clockwise as seen. `left`, `top`, `right` and `bottom` choose the part of the
+texture it shows. A triangle is kept where the cosine between its normal and
+the way back is `steep` (0.3) or more, cut at the box's sides, and lifted by
+`MARK_LIFT` (0.0005) along its normals. The result is in the mesh's own space:
+an item with that mesh and `item`'s place, turn, `scale` and `sway` lies on it.
+A mesh that bends, or a box with no size, gives a mesh with no triangles.
+
+Such an item names a veil (std.gfx3d.68) with `laid`. It is drawn after the
+opaque items and before what shades them (std.gfx3d.45) and lights the air, in
+the order of `Scene.items` in place of farthest first (`Scene.is_laid`), and
+casts no shadow. The veil's other fields work as they do. Its depths are those
+of the camera matrix `laid_matrix(vp, eye)`: every depth, 0 to 1, less
+`LAID_NEARER` (0.00000036) and less `LAID_ROUNDING` (0.00000024) times the
+eye's distance from the world's middle over the place's distance along the
+sight, so that no surface shows through its own mark.
+
+`Marks` keeps marks made on things that stand still, `most` (64) of them:
+`add(stamp, mesh, item)` cuts one and drops the oldest over that number, false
+when nothing was in the box; `mesh()` is all of them as one mesh, to be given to
+`Renderer.update_mesh` after an `add`; `item(mesh, texture, veil)` draws it.
+A mark on an item with `relief` (std.gfx3d.125) lies at the mesh, over the
+relief. *(ADR 1839)*
+
+```ail rules=std.gfx3d.131
+use std.gfx3d
+
+fn main()
+    wall := gfx3d.box(4.0, 3.0, 0.2)
+    item := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 1.5, 0.0), color: 0x908878)
+    mut marks := gfx3d.Marks(most: 100)
+    stamp := gfx3d.Stamp(at: gfx3d.v3(0.5, 1.6, 0.1), way: gfx3d.v3(0.0, 0.0, -1.0), wide: 0.6, tall: 0.9)
+    print("{marks.add(stamp, wall, item)} {marks.mesh().triangle_count()}")
+```
+
 **std.gfx3d.70** — With `Scene.smoothing` set, a renderer keeps the frame it
 shows and the depths of its solid items, and the next frame of the same size
 is smoothed with it after everything else of the frame, before the overlay.

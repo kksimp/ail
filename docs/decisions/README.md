@@ -1529,3 +1529,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1828](1828-gfx3d-water-ways.md) | `Veil.mirror`, `foam` and `by_wind`: water mirrors what the frame shows by walking this frame's depths and taking the color of the frame before, foams in threads where it is shallow, and ripples with the wind and its gusts; only the veils' shaders hold the code (std.gfx3d.120) *(delegated)* | Accepted | 2026-12-26 |
 | [1832](1832-gfx3d-cloud-shadows.md) | `Scene.clouds`: the shadows of clouds drift over the land with the wind; one read of a repeating picture, laid out along the sun, multiplies the sun's share where the shadow map is read | Accepted | 2026-12-26 |
 | [1833](1833-gfx3d-depth-on-surfaces.md) | Depth on surfaces, by the heights in a normal map's alpha | Accepted | 2026-12-26 |
+| [1839](1839-gfx3d-marks-on-surfaces.md) | Marks on surfaces are pieces cut out of the mesh | Accepted | 2026-12-26 |

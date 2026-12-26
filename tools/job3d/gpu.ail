@@ -2601,6 +2601,121 @@ fn relieved(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
                     changed += 1
         print("relief {what}: {off} of 65536 pixels differ {off < 3000}, and it changes {changed} {changed > 3000}")
 
+## Marks on surfaces (std.gfx3d.131) on both renderers: on the floor and round
+## the corner of a block, one over the other.
+fn marked(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    slab := gfx3d.box(12.0, 0.2, 12.0)
+    cube := gfx3d.box(2.0, 2.0, 2.0)
+    floor := gpu.add_mesh(slab)
+    _ := cpu.add_mesh(slab)
+    block := gpu.add_mesh(cube)
+    _ := cpu.add_mesh(cube)
+    mut px := List[u8]()
+    for y in 0..64
+        for x in 0..64
+            u := (x.to_float() + 0.5) / 32.0 - 1.0
+            v := (y.to_float() + 0.5) / 32.0 - 1.0
+            share := (1.4 - 1.6 * (u * u + v * v)).max(0.0).min(1.0)
+            for part in [0.8, 0.3 + 0.3 * u, 0.2, share]
+                px.push((part * 255.0).to_int().to_u8())
+    stain := image.Image(width: 64, height: 64, pixels: bytes.from_list(px))
+    picture := gpu.add_texture(stain)
+    _ := cpu.add_texture(stain)
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    ground := gfx3d.Instance(mesh: floor, at: origin, color: 0x909080)
+    thing := gfx3d.Instance(
+        mesh: block,
+        at: gfx3d.v3(0.3, 1.1, -0.5),
+        color: 0x6080a0,
+        turn: 0.7,
+        scale: gfx3d.v3(1.0, 0.8, 1.2),
+    )
+    mut marks := gfx3d.Marks()
+    for i in 0..5
+        x := (i - 2).to_float() * 1.4
+        _ := marks.add(
+            gfx3d.Stamp(
+                at: gfx3d.v3(x, 0.1, 2.0 + 0.2 * x),
+                way: gfx3d.v3(0.0, -1.0, 0.0),
+                wide: 1.8,
+                tall: 1.2,
+                turn: x,
+            ),
+            slab,
+            ground,
+        )
+    piece := gfx3d
+        .Stamp(
+            at: gfx3d.v3(0.6, 1.2, 0.8),
+            way: gfx3d.v3(-0.2, -0.1, -1.0),
+            wide: 2.5,
+            tall: 1.1,
+            deep: 3.0,
+            steep: 0.1,
+        )
+        .cut(cube, thing)
+    ours := [gpu.add_mesh(marks.mesh()), gpu.add_mesh(piece)]
+    _ := cpu.add_mesh(marks.mesh())
+    _ := cpu.add_mesh(piece)
+    for what in [
+        "alone",
+        "with shadows and corner shade",
+        "behind a pane, in fog, faint",
+        "toned, with a lamp",
+        "fading out",
+    ]
+        mut scene := gfx3d.scene(
+            gfx3d.camera(gfx3d.v3(0.0, 2.5, 6.0), gfx3d.v3(0.0, 0.3, 0.5), 55.0, 1.0),
+            [ground, thing],
+            0x203040,
+        )
+        scene.light = gfx3d.Light(
+            dir: gfx3d.v3(-0.7, -0.5, -0.3).unit(),
+            ambient: 0.25,
+            diffuse: 0.75,
+            shadows: what == "with shadows and corner shade",
+        )
+        if what == "with shadows and corner shade"
+            scene.occlusion = gfx3d.Occlusion()
+        if what == "behind a pane, in fog, faint"
+            scene.fog = gfx3d.Fog(color: 0x8090a0, density: 0.08)
+            scene.items.push(gfx3d.Instance(
+                mesh: block,
+                at: gfx3d.v3(-1.0, 1.0, 3.0),
+                scale: gfx3d.v3(0.7, 0.7, 0.01),
+                color: 0x40c060,
+                alpha: 0.4,
+            ))
+        if what == "toned, with a lamp"
+            scene.grade = gfx3d.Grade(exposure: 1.2, tone: gfx3d.Tone.Filmic)
+            scene.light.points = [gfx3d.PointLight(
+                at: gfx3d.v3(1.0, 1.5, 2.5),
+                color: 0xffc080,
+                reach: 6.0,
+            )]
+        plain := gpu.render(scene, 256, 256)?
+        scene.veils = [gfx3d.Veil(laid: true, far: (if what == "fading out" then 6.0 else 0.0))]
+        scene.items.push(marks.item(ours[0], picture, 0))
+        mut wrapped := thing
+        wrapped.mesh = ours[1]
+        wrapped.texture = picture
+        wrapped.color = 0xffffff
+        wrapped.veil = 0
+        if what == "behind a pane, in fog, faint"
+            wrapped.alpha = 0.6
+        scene.items.push(wrapped)
+        a := gpu.render(scene, 256, 256)?
+        b := cpu.render(scene, 256, 256)?
+        mut off := 0
+        mut changed := 0
+        for y in 0..256
+            for x in 0..256
+                if not near(a.pixel(x, y), b.pixel(x, y))
+                    off += 1
+                if not near(a.pixel(x, y), plain.pixel(x, y))
+                    changed += 1
+        print("marks {what}: {off} of 65536 pixels differ {off < 3000}, and they change {changed} {changed > 2000}")
+
 ## A shader that stripes a surface by where it is and by the scene's numbers.
 fn banded(s gfx3d.Surface) gfx3d.Color
     mut shade := 0.25
@@ -3008,6 +3123,7 @@ fn main() ! render.RenderError
     toned(mut gpu, mut cpu)?
     clouded(mut gpu, mut cpu)?
     relieved(mut gpu, mut cpu)?
+    marked(mut gpu, mut cpu)?
     sparked(mut gpu, mut cpu)?
     painted(mut gpu, mut cpu)?
     windy(mut gpu, mut cpu)?

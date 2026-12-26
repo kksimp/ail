@@ -2017,7 +2017,7 @@ pub fn Scene.sky_run(self, square int, mut plan Plan) Instance?
     alone.put_instance(0, mut plan.records)
     mut at := plan.main.len()
     for i in 0..plan.main.len()
-        if self.items[plan.main[i].item].alpha < 1.0
+        if self.items[plan.main[i].item].alpha < 1.0 or self.is_laid(plan.main[i].item)
             at = i
             break
     plan.main.insert(at, Run(item: -1, first: first, count: 1))
@@ -2272,6 +2272,11 @@ pub struct Veil
     ## The ripples run with `Scene.wind`, as steep as it blows at each place
     ## (`Scene.gust`) times `waves`; none without wind.
     pub by_wind bool = false
+    ## A mark on the solid surface it lies in, such as dirt, a crack or a
+    ## poster (std.gfx3d.131): drawn over that surface before the shade of
+    ## corners, in the order of `Scene.items`, and it casts no shadow.
+    ## `Stamp.cut` makes its mesh.
+    pub laid bool = false
 
 ## The four ripples of water (std.gfx3d.69): each a direction over the
 ## ground, how many crests it has in a `span`, how fast it runs and its share
@@ -2394,6 +2399,14 @@ pub fn Scene.veil_of(self, n int) Veil?
 pub fn Instance.clear(self) bool
     self.alpha < 1.0 or self.veil != none
 
+## Whether item `n` is a mark on the surface it lies in (std.gfx3d.131).
+pub fn Scene.is_laid(self, n int) bool
+    # Most items have no veil: asked first, in place.
+    if self.items[n].veil == none
+        return false
+    v := self.veil_of(n) else return false
+    v.laid
+
 ## The slot of item `n`'s veil as a GPU's record holds it: 0 for none, 1 more
 ## than its number, 7 for a veil with no fades.
 pub fn Scene.veil_slot(self, n int) int
@@ -2416,6 +2429,223 @@ pub fn Scene.veils_meet(self) bool
             if v.meet > 0.0 or v.deep > 0.0 or v.foam > 0.0
                 return true
     false
+
+# ---- Marks on surfaces (std.gfx3d.131) ----
+
+## How far off its surface a mark's mesh lies, in the world's units: it keeps
+## the rounding of its corners from showing close by.
+pub MARK_LIFT := 0.0005
+
+## How much nearer to the eye than it is a mark is drawn: a share of the
+## depth from 0 to 1, against the rounding of depths far away, and one of how
+## far the eye is from the world's middle, against that of places there.
+pub LAID_NEARER := 0.00000036
+pub LAID_ROUNDING := 0.00000024
+
+## The camera matrix `vp`, seen from `eye`, that marks are drawn with. Only
+## their depths differ: at `far` from the eye they are nearer by `LAID_NEARER`
+## times `far` squared and `LAID_ROUNDING` times `far` times the eye's distance
+## from the middle, both over the camera's nearest distance.
+pub fn laid_matrix(vp Mat4, eye Vec3?) Mat4
+    mut out := vp
+    for i in 0..4
+        out.m[i * 4 + 2] = out.m[i * 4 + 2] - out.m[i * 4 + 3] * LAID_NEARER
+    if at := eye
+        out.m[14] = out.m[14] - at.length() * LAID_ROUNDING
+    out
+
+## Where a mark is pressed onto a surface: a box around `at`, `wide` by `tall`
+## and `deep`, pressed towards `way`. On a wall the picture's top is up; on a
+## floor or a ceiling it points towards -z; `turn` turns it clockwise as seen.
+pub struct Stamp
+    pub at Vec3
+    pub way Vec3
+    pub wide float = 1.0
+    pub tall float = 1.0
+    pub deep float = 0.5
+    pub turn float = 0.0
+    ## The part of the texture the mark shows, so that many marks share one.
+    pub left float = 0.0
+    pub top float = 0.0
+    pub right float = 1.0
+    pub bottom float = 1.0
+    ## Faces whose normal has a cosine with the way back below this are left
+    ## out: the picture would be stretched over them.
+    pub steep float = 0.3
+
+## The stamp's directions: to the picture's right, to its top and `way`.
+fn Stamp.axes(self)(Vec3, Vec3, Vec3)
+    f := self.way.unit()
+    top := if f.y.abs() > 0.99 then v3(0.0, 0.0, -1.0) else v3(0.0, 1.0, 0.0)
+    up := top.minus(f.times(top.dot(f))).unit()
+    side := f.cross(up)
+    c := self.turn.cos()
+    s := self.turn.sin()
+    (side.times(c).minus(up.times(s)), up.times(c).plus(side.times(s)), f)
+
+## The part of `item`'s mesh that lies in the stamp's box and faces it, with
+## the stamp's picture laid over it: a mesh for an item that stands where
+## `item` does, with a veil that is `laid`. It has no triangle when nothing of
+## the mesh is there, and for a mesh that bends. Every triangle of `mesh` is
+## looked at: call it when the mark is made, not in every frame.
+pub fn Stamp.cut(self, mesh Mesh, item Instance) Mesh
+    mut out := Mesh(positions: [], normals: [], indices: [])
+    sc := item.size()
+    if mesh.skinned()
+        or sc.x * sc.y * sc.z == 0.0
+        or self.way.length() == 0.0
+        or self.wide <= 0.0
+        or self.tall <= 0.0
+        or self.deep <= 0.0
+        return out
+    side, up, way := self.axes()
+    x, y, z := item.axes()
+    off := item.at.minus(self.at)
+    # From the mesh to the box, whose sides are at -1 and 1.
+    mut to := List[float]()
+    for axis, half in [(side, self.wide), (up, self.tall), (way, self.deep)]
+        k := 2.0 / half
+        to.extend([
+            axis.dot(x) * sc.x * k,
+            axis.dot(y) * sc.y * k,
+            axis.dot(z) * sc.z * k,
+            axis.dot(off) * k,
+        ])
+    # A mesh turned inside out by its scale has its corners the other way.
+    back := v3(0.0 - way.dot(x) / sc.x, 0.0 - way.dot(y) / sc.y, 0.0 - way.dot(z) / sc.z)
+    for t in 0..mesh.indices.len() / 3
+        mut spots := List[float]()
+        mut inside := true
+        for k in 0..3
+            i := mesh.indices[t * 3 + k] * 3
+            for r in 0..3
+                spots.push(to[r * 4] * mesh.positions[i] + to[r * 4 + 1] * mesh.positions[i + 1] + to[r * 4 + 2] * mesh.positions[i + 2] + to[r * 4 + 3])
+        for r in 0..3
+            a := spots[r]
+            b := spots[r + 3]
+            c := spots[r + 6]
+            if (a > 1.0 and b > 1.0 and c > 1.0) or (a < -1.0 and b < -1.0 and c < -1.0)
+                inside = false
+        if not inside
+            continue
+        pa := mesh.corner_at(mesh.indices[t * 3])
+        pb := mesh.corner_at(mesh.indices[t * 3 + 1])
+        pc := mesh.corner_at(mesh.indices[t * 3 + 2])
+        face := pb.minus(pa).cross(pc.minus(pa))
+        # The world's normal is the face's over the scale, turned.
+        long := v3(face.x / sc.x, face.y / sc.y, face.z / sc.z).length()
+        if long == 0.0 or face.dot(back) < self.steep * long
+            continue
+        # The corners as shares of the triangle's own, cut by the six sides.
+        mut poly := [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)]
+        for r in 0..3
+            for sign in [1.0, -1.0]
+                poly = cut_by(poly, spots[r] * sign, spots[r + 3] * sign, spots[r + 6] * sign)
+        if poly.len() < 3
+            continue
+        first := out.vertex_count()
+        for ka, kb, kc in poly
+            p := pa.times(ka).plus(pb.times(kb)).plus(pc.times(kc))
+            na := mesh.normal_at(mesh.indices[t * 3])
+            nb := mesh.normal_at(mesh.indices[t * 3 + 1])
+            nc := mesh.normal_at(mesh.indices[t * 3 + 2])
+            n := na.times(ka).plus(nb.times(kb)).plus(nc.times(kc)).unit()
+            lift := v3(n.x / sc.x, n.y / sc.y, n.z / sc.z).unit().times(MARK_LIFT)
+            out.positions.extend([p.x + lift.x / sc.x, p.y + lift.y / sc.y, p.z + lift.z / sc.z])
+            out.normals.extend([n.x, n.y, n.z])
+            a := spots[0] * ka + spots[3] * kb + spots[6] * kc
+            b := spots[1] * ka + spots[4] * kb + spots[7] * kc
+            out.uvs.extend([
+                self.left + (self.right - self.left) * (a + 1.0) * 0.5,
+                self.top + (self.bottom - self.top) * (1.0 - b) * 0.5,
+            ])
+        for k in 2..poly.len()
+            out.indices.extend([first, first + k - 1, first + k])
+    out
+
+fn Mesh.corner_at(self, i int) Vec3
+    v3(self.positions[i * 3], self.positions[i * 3 + 1], self.positions[i * 3 + 2])
+
+fn Mesh.normal_at(self, i int) Vec3
+    v3(self.normals[i * 3], self.normals[i * 3 + 1], self.normals[i * 3 + 2])
+
+## The part of a flat shape, its corners as shares of a triangle's three,
+## where a number that is `a`, `b` and `c` at those three is at most 1.
+fn cut_by(poly List[(float, float, float)], a float, b float, c float) List[(float, float, float)]
+    if a <= 1.0 and b <= 1.0 and c <= 1.0
+        return poly
+    mut out := List[(float, float, float)]()
+    for i in 0..poly.len()
+        p := poly[i]
+        q := poly[(i + 1) % poly.len()]
+        at_p := p.0 * a + p.1 * b + p.2 * c - 1.0
+        at_q := q.0 * a + q.1 * b + q.2 * c - 1.0
+        if at_p <= 0.0
+            out.push(p)
+        if (at_p < 0.0 and at_q > 0.0) or (at_p > 0.0 and at_q < 0.0)
+            k := at_p / (at_p - at_q)
+            out.push((p.0 + (q.0 - p.0) * k, p.1 + (q.1 - p.1) * k, p.2 + (q.2 - p.2) * k))
+    out
+
+## Marks made while a game runs, on things that stand still: at most `most` of
+## them, the oldest making room for the newest, as one mesh and so one draw.
+pub struct Marks
+    pub most int = 64
+    ## Where their mesh's item stands: at the first mark.
+    pub origin Vec3? = none
+    ## One mesh for each mark, the oldest first, around `origin`.
+    pub pieces List[Mesh] = []
+
+## Adds what `stamp` cuts out of `item`'s mesh, over the marks there are, and
+## says whether it was anything. The mesh from `Marks.mesh` is then to be given
+## to the renderer once more (`Renderer.update_mesh`).
+pub fn Marks.add(mut self, stamp Stamp, mesh Mesh, item Instance) bool
+    if self.most <= 0
+        return false
+    mut piece := stamp.cut(mesh, item)
+    if piece.indices.len() == 0
+        return false
+    from := self.origin else stamp.at
+    self.origin = from
+    x, y, z := item.axes()
+    sc := item.size()
+    off := item.at.minus(from)
+    for i in 0..piece.vertex_count()
+        p := piece.corner_at(i)
+        n := piece.normal_at(i)
+        q := x.times(p.x * sc.x).plus(y.times(p.y * sc.y)).plus(z.times(p.z * sc.z)).plus(off)
+        d := x.times(n.x / sc.x).plus(y.times(n.y / sc.y)).plus(z.times(n.z / sc.z)).unit()
+        for k, v in [q.x, q.y, q.z].enumerate()
+            piece.positions[i * 3 + k] = v
+        for k, v in [d.x, d.y, d.z].enumerate()
+            piece.normals[i * 3 + k] = v
+    while self.pieces.len() >= self.most
+        _ := self.pieces.remove_at(0)
+    self.pieces.push(piece)
+    true
+
+## All the marks as one mesh.
+pub fn Marks.mesh(self) Mesh
+    mut out := Mesh(positions: [], normals: [], indices: [])
+    for piece in self.pieces
+        first := out.vertex_count()
+        out.positions.extend(piece.positions)
+        out.normals.extend(piece.normals)
+        out.uvs.extend(piece.uvs)
+        out.indices.extend([first + i for i in piece.indices])
+    out
+
+## The item that draws them: `mesh` is the handle of `Marks.mesh`, `texture`
+## the one of their picture and `veil` the number of a veil that is `laid`.
+pub fn Marks.item(self, mesh int, texture int, veil int) Instance
+    Instance(
+        mesh: mesh,
+        at: self.origin else v3(0.0, 0.0, 0.0),
+        color: 0xffffff,
+        texture: texture,
+        veil: veil,
+        casts: false,
+    )
 
 ## The two numbers that turn a depth of the frame, 0 near to 1 far, into a
 ## distance from the nearest thing drawn, along the camera's direction:
@@ -2847,16 +3077,21 @@ pub fn Camera.towards(self, p Vec3) Vec3
 ## alpha are left out.
 pub fn Scene.draw_order(self) List[int]
     mut solid := List[int]()
+    mut laid := List[int]()
     mut clear := List[int]()
     for i in 0..self.items.len()
         item := self.items[i]
         if item.alpha <= 0.0
             continue
-        if item.clear()
+        if self.is_laid(i)
+            laid.push(i)
+        elif item.clear()
             clear.push(i)
         else
             solid.push(i)
     clear.sort(by: |i| 0.0 - self.camera.depth_of(self.items[i].at))
+    for i in laid
+        solid.push(i)
     for i in clear
         solid.push(i)
     solid
@@ -3182,7 +3417,7 @@ fn Scene.near_lamps(
                     continue
         if self.items[n].alpha < 1.0 or not self.items[n].casts
             continue
-        if not veils and self.items[n].veil != none
+        if self.items[n].veil != none and (not veils or self.is_laid(n))
             continue
         for slot in 0..count
             if (hits & (1 << slot)) != 0
