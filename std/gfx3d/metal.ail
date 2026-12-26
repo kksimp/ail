@@ -710,13 +710,20 @@ SHADERS := """
         // Lying snow (std.gfx3d.130, gfx3d.snow_share): shaft[2].w is
         // Scene.snow_cover. Where it lies it wins over water, soak and shine.
         if ((fx_set & 512) != 0 && veil == 0 && f.shaft[2].w > 0.0) \{
-            float faces = saturate((lies - 0.35) / 0.45);
-            float tilt = saturate((1.0 - dot(n, flat_n)) * 4.0);
+            float away = f.eye.w > 0.0 ? length(f.eye.xyz - in.world) : 0.0;
             float2 spot = in.world.xz * 0.7;
-            float held = 0.65 * puddle_wave(spot) + 0.35 * puddle_wave(spot * 2.03 + float2(17.3, 5.1));
-            float level = min(f.shaft[2].w, 1.0) * (1.4 + tilt) - 0.2 - held;
-            snow = faces * saturate(level * 5.0) * open;
-            if (leaf) snow *= 0.6;
+            float wave = puddle_wave(float2(in.world.x * 0.8 + in.world.z * 0.6 + in.world.y * 0.7,
+                                             in.world.z * 0.8 - in.world.x * 0.6 + in.world.y * 0.4) * 16.0);
+            float fine = (wave - 0.5) * saturate(1.5 - away / 8.0);
+            float held = 0.65 * puddle_wave(spot) + 0.35 * puddle_wave(spot * 2.03 + float2(17.3, 5.1)) + 0.5 * fine;
+            float tilt = saturate((1.0 - dot(n, flat_n)) * 4.0);
+            float level = min(f.shaft[2].w, 1.0) * (1.55 + tilt) - 0.15 - held - 0.5 * max(1.0 - lies, 0.0);
+            float dust = min(f.shaft[2].w * 0.8, 0.22) * saturate(0.8 + 0.9 * fine);
+            snow = saturate((lies - 0.35) / 0.45) * max(saturate(level * 9.0), dust);
+            if (leaf) snow *= saturate(max(0.6 + 2.5 * fine, 0.15));
+            float grain = 0.5 * fine * snow * open;
+            snow *= open;
+            if (snow > 0.0) n = normalize(mix(n, flat_n, 0.7 * snow) + float3(grain, 0.0, -grain));
             open *= 1.0 - snow;
             soak *= 1.0 - snow;
             // It lies over what grass makes of its ground (GroundColor.snowed).
@@ -1174,7 +1181,7 @@ SHADERS := """
         float3 base = in.color.rgb * sampled.rgb;
         if ((fx_set & 131072) == 0 || in.tint.x <= 8.0) base *= in.tint;
         if (!hole) \{ /*PAINT*/ }
-        base = mix(base, float3(0.80, 0.82, 0.86), snow);
+        base = mix(base, float3(0.80, 0.83, 0.88), snow);
         float left = (1.0 - (0.3 + 0.2 * soak) * wet) * (1.0 - 0.1 * puddle);
         float3 given = glows.sample(smooth_glows, in.uv).rgb;
         if ((maps & 4) == 0) given = float3(0.0);
@@ -1407,7 +1414,7 @@ SHADERS := """
         }
         // Whether the sky is open over the root (gfx3d.rain_bare), one texel of
         // the map: from 84 on is gfx3d.rain_slot, at 54 Scene.snow_cover; then
-        // the snow on the blade and on the ground there (gfx3d.snow_share).
+        // the snow on the blade and on the ground there (gfx3d.snow_share, no grains).
         float3 ground_n = normalize(float3(-along_x, 1.0, -along_z));
         float open_sky = 1.0;
         float snowed = 0.0;
@@ -1423,7 +1430,9 @@ SHADERS := """
             if (snowed > 0.0) \{
                 float2 spot = root.xz * 0.7;
                 float held = 0.65 * puddle_wave(spot) + 0.35 * puddle_wave(spot * 2.03 + float2(17.3, 5.1));
-                white = saturate((ground_n.y - 0.35) / 0.45) * saturate((snowed * 1.4 - 0.2 - held) * 5.0);
+                float level_snow = snowed * 1.55 - 0.15 - held - 0.5 * max(1.0 - ground_n.y, 0.0);
+                white = saturate((ground_n.y - 0.35) / 0.45)
+                    * max(saturate(level_snow * 9.0), min(snowed * 0.8, 0.22) * 0.8);
             }
         }
         float snow_low = 1.0 - 0.7 * snowed;
@@ -1590,7 +1599,7 @@ SHADERS := """
         // The ground's own color and light, which a blade's foot starts at.
         float3 floor_light = sky_light + float3(g[28], g[29], g[30]) * (level_light * g[27] * sunlit);
         float3 lit_floor = sink * tint * floor_light * dry;
-        float3 flakes = float3(0.80, 0.82, 0.86);
+        float3 flakes = float3(0.80, 0.83, 0.88);
         float tips = 0.0;
         float drift = 0.0;
         if (weathered) \{
@@ -1650,6 +1659,7 @@ SHADERS := """
         float3 own_color = mix(low, high, t);
         if (t > 0.74 && t < 0.999) own_color = mix(own_color, straw * tint * float3(1.0, 0.88, 0.8), head);
         float3 own_lit = own_color * lit;
+        float at_foot = points > 3 ? max(1.0 - 4.0 * t, 0.0) : 0.5 - 0.5 * t;
         float3 shown_foot = grown ? lawn_over(lit_floor, under_foot, foot_laid * laid_light) : foot;
         if (weathered) \{
             // Snow from GRASS_SNOW_FROM of the way up on, and on the ground at
@@ -1657,13 +1667,16 @@ SHADERS := """
             float up_t = saturate((t - 0.3) / 0.7);
             own_lit = mix(own_lit, flakes * floor_light,
                           tips * (points > 3 ? 1.0 : 0.6) * (up_t * up_t * (3.0 - 2.0 * up_t)) + drift);
+            // The next point of a blade of few is higher up, and white ground
+            // shows that.
+            if (points < 9) at_foot *= 1.0 - 0.5 * white;
             float3 snowy = mix(sink * tint, flakes, white) * floor_light
                 * (1.0 - g[53] * open_sky * (1.0 - white) * ground_n.y);
             float3 kept = grown ? under_foot : foot_own;
             float3 strewn = grown ? foot_laid : foot_strewn;
             shown_foot = lawn_over(snowy, kept + (1.0 - kept) * white, strewn * (1.0 - white) * laid_light);
         }
-        float3 color = mix(own_lit, shown_foot, points > 3 ? max(1.0 - 4.0 * t, 0.0) : 0.5 - 0.5 * t) + even;
+        float3 color = mix(own_lit, shown_foot, at_foot) + even;
         float3 seen = saturate(color);
         if (graded) \{
             // The grade (std.gfx3d.39): exposure, the tone's curve, the screen's gamma.

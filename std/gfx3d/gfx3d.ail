@@ -2503,10 +2503,11 @@ pub fn Instance.rain_taken(self, alpha float) float
 ## clip it, and a little blue; how much of it a cut-out holds, whose normals
 ## all say up; and the patches' size, so many a unit.
 pub SNOW_RED := 0.80
-pub SNOW_GREEN := 0.82
-pub SNOW_BLUE := 0.86
+pub SNOW_GREEN := 0.83
+pub SNOW_BLUE := 0.88
 pub SNOW_LEAF := 0.6
 pub SNOW_PATCH := 0.7
+pub SNOW_GRAIN := 16.0
 
 ## The color of lying snow as the light takes it: in a graded frame, `linear`,
 ## to the power 2.2.
@@ -2515,19 +2516,49 @@ pub fn snow_color(linear bool) Vec3
         return v3(SNOW_RED.pow(2.2), SNOW_GREEN.pow(2.2), SNOW_BLUE.pow(2.2))
     v3(SNOW_RED, SNOW_GREEN, SNOW_BLUE)
 
-## How much of a place snow covers: `cover` is `Scene.snow_cover`, (`x`, `z`)
-## where it is, `up` how much its surface faces up, and `tilt` how far its
-## normal map turns it from that, 0 to 1: joints and edges fill first.
-pub fn snow_share(cover float, x float, z float, up float, tilt float) float
+## How much of a place snow covers, and the grain it gives the normal
+## (std.gfx3d.130): `cover` is `Scene.snow_cover`, (`x`, `y`, `z`) where the
+## place is, `up` how much its surface faces up, `tilt` how far its normal
+## map turns it from that, 0 to 1 (joints and edges fill first), `away` how
+## far the eye is, past which the grain fades, and `leaf` a cut-out.
+pub fn snow_share(
+    cover float,
+    x float,
+    y float,
+    z float,
+    up float,
+    tilt float,
+    away float = 0.0,
+    leaf bool = false,
+)(float, float)
     if not (cover > 0.0)
-        return 0.0
+        return (0.0, 0.0)
     faces := ((up - 0.35) / 0.45).max(0.0).min(1.0)
-    # The puddles' two sizes of noise, so that patches have a ragged edge.
+    # The puddles' two sizes of noise for the patches, and grains of a few
+    # centimetres that fray their edges and fade out before they shimmer.
     sx := x * SNOW_PATCH
     sz := z * SNOW_PATCH
-    held := 0.65 * puddle_wave(sx, sz) + 0.35 * puddle_wave(sx * 2.03 + 17.3, sz * 2.03 + 5.1)
-    level := cover.min(1.0) * (1.4 + tilt.max(0.0).min(1.0)) - 0.2 - held
-    faces * (level * 5.0).max(0.0).min(1.0)
+    # Turned, so that the grains do not line up with a game's streets.
+    wave := puddle_wave(
+        (x * 0.8 + z * 0.6 + y * 0.7) * SNOW_GRAIN,
+        (z * 0.8 - x * 0.6 + y * 0.4) * SNOW_GRAIN,
+    )
+    fine := (wave - 0.5) * (1.5 - away / 8.0).max(0.0).min(1.0)
+    held := 0.65 * puddle_wave(sx, sz) + 0.35 * puddle_wave(
+        sx * 2.03 + 17.3,
+        sz * 2.03 + 5.1,
+    ) + 0.5 * fine
+    # A thin dusting everywhere open, which closes to patches.
+    level := cover.min(1.0) * (1.55 + tilt.max(0.0).min(1.0)) -
+        0.15 -
+        held -
+        0.5 * (1.0 - up).max(0.0)
+    patch := (level * 9.0).max(0.0).min(1.0)
+    dust := (cover * 0.8).min(0.22) * (0.8 + 0.9 * fine).max(0.0).min(1.0)
+    mut share := faces * patch.max(dust)
+    if leaf
+        share *= (SNOW_LEAF + 2.5 * fine).max(0.15).min(1.0)
+    (share, 0.5 * fine * share)
 
 ## How many times larger than the texture its patches are (std.gfx3d.66).
 pub PATCH_SPAN := 8.0
@@ -7845,6 +7876,8 @@ pub struct Blade
     ## the snow's color in the light of the ground.
     pub snow float = 0.0
     pub drift float = 0.0
+    ## How much of the ground at its foot is white, 0 to 1.
+    pub foot_snow float = 0.0
     pub snow_lit Vec3
     ## Whether its upper half is broken, and the way that then points, about
     ## 1 long.
@@ -8530,7 +8563,8 @@ pub fn Scene.grass_blade(
     ambient := self.light.ambient + field.glow
     # A wet blade darkens as the ground under it, with no shine (std.gfx3d.123).
     # What snow lies on holds no wetness, on the ground or on a blade.
-    white := snow_share(snowed, root.x, root.z, floor.y, 0.0)
+    # The ground's grains are left out: they are too fine for a blade.
+    white, _ := snow_share(snowed, root.x, root.y, root.z, floor.y, 0.0, away: 1.0e9)
     rained := 1.0 - self.grass_wet() * open * (1.0 - snowed) * floor.y
     lit := v3(
         ambient * sky.x - under.x * down + lambert * sun.x,
@@ -8720,6 +8754,7 @@ pub fn Scene.grass_blade(
         head: head,
         snow: tips,
         drift: drift,
+        foot_snow: white,
         snow_lit: v3(
             flakes.x * ground_light.x,
             flakes.y * ground_light.y,
@@ -8747,7 +8782,10 @@ pub fn Scene.grass_shown(self, blade Blade, t float, eye float = 1.0, points int
     # The foot is the ground's color; a quarter of the way up it is the blade's.
     # A blade of three points has no point there: its foot is half the
     # ground's color, which gives it the mean color of a blade of five.
-    w := if points > 3 then (1.0 - 4.0 * t).max(0.0) else 0.5 - 0.5 * t
+    mut w := if points > 3 then (1.0 - 4.0 * t).max(0.0) else 0.5 - 0.5 * t
+    if points < 9
+        # Its next point is higher up, and white ground shows that.
+        w *= 1.0 - 0.5 * blade.foot_snow
     mut c := mixed(blade.low, blade.high, t)
     if blade.head > 0.0 and points == 9 and t > 0.74 and t < 0.999
         c = mixed(c, blade.ear, blade.head)
