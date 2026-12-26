@@ -4089,3 +4089,29 @@ fn main()
     print(gfx3d.fine_in([cloth], coat, 0.0, 900.0))
     print(gfx3d.fine_in([cloth], coat, 0.0, 80.0))
 ```
+
+**std.gfx3d.129** — `Scene.snow`, 0 by default, from 0 to 1, is snow falling
+around the camera: `snow_flakes()` of `SNOW_FLAKES` (12000) round soft
+flakes, made and drawn after the streaks of `rain` (std.gfx3d.116), in the
+same draw, and lit, hidden by `rain_cover` and faded by fog as those are.
+With both it is sleet; `fallen()` counts the two. A flake falls `SNOW_FALL`
+(1.1) a second, drifts with the wind times `SNOW_DRIFT` (2) and wanders
+`SNOW_WANDER` (0.25) about its path. Flakes are 0.3 to 1.7 of `SNOW_SIZE`
+(0.035) across, at least 1.5 pixels and at most a fiftieth of the picture's
+height. None is nearer the eye than `SNOW_NEAR` (0.5), and within 2.5 they
+are out of focus: larger and fainter. `rain_drop(rain_block(...), i, map)` is
+one streak or flake as every renderer draws it, and `flake_share` how a flake
+fades from its middle. *(ADR 1837)*
+
+```ail rules=std.gfx3d.129
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 6.0), gfx3d.v3(0.0, 1.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0x000000)
+    scene.snow = 0.5
+    print(scene.snow_flakes())
+    print(scene.fallen())
+    print(gfx3d.flake_share(0.5, 0.5))
+```
+
