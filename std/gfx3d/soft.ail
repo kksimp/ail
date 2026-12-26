@@ -496,10 +496,16 @@ fn shade(
     # A sky's light: less of it from below (std.gfx3d.44).
     under := light.under()
     down := 0.5 - 0.5 * n.unit().y
+    # Cloth (std.gfx3d.102): what its fibres send to the eye of the sun's
+    # and the lamps' light is taken from what the surface's own color gets.
+    mut kept := 1.0
+    if sheen.0 + sheen.1 + sheen.2 > 0.0
+        loss := gfx3d.sheen_loss(nap, n.unit().dot(camera.towards(at)))
+        kept = 1.0 - sheen.0.max(sheen.1).max(sheen.2) * loss
     mut lit := gfx3d.v3(
-        light.ambient * sky.x - under.x * down + item.glow + lambert * sun.x,
-        light.ambient * sky.y - under.y * down + item.glow + lambert * sun.y,
-        light.ambient * sky.z - under.z * down + item.glow + lambert * sun.z,
+        light.ambient * sky.x - under.x * down + item.glow + lambert * kept * sun.x,
+        light.ambient * sky.y - under.y * down + item.glow + lambert * kept * sun.y,
+        light.ambient * sky.z - under.z * down + item.glow + lambert * kept * sun.z,
     )
     # Skin (std.gfx3d.92): the sun's light begins past the edge of its
     # shadow, as shadowed as the map says there.
@@ -511,12 +517,15 @@ fn shade(
         lit = gfx3d.v3(
             lit.x
                 + (seen * gfx3d.skin_wrap(facing, wrap.0) - (if facing > 0.0 then lambert else 0.0))
+                    * kept
                     * sun.x,
             lit.y
                 + (seen * gfx3d.skin_wrap(facing, wrap.1) - (if facing > 0.0 then lambert else 0.0))
+                    * kept
                     * sun.y,
             lit.z
                 + (seen * gfx3d.skin_wrap(facing, wrap.2) - (if facing > 0.0 then lambert else 0.0))
+                    * kept
                     * sun.z,
         )
     mut r := (item.color / 65536 % 256).to_float() / 255.0 * tint.x
@@ -676,9 +685,9 @@ fn shade(
             if grade != none
                 soft = gfx3d.v3(soft.x.pow(2.2), soft.y.pow(2.2), soft.z.pow(2.2))
             bounced = soft.times(light.bounce)
-    x := r * (lit.x + added.x + bounced.x) + mirrored.x
-    y := g * (lit.y + added.y + bounced.y) + mirrored.y
-    z := b * (lit.z + added.z + bounced.z) + mirrored.z
+    x := r * (lit.x + added.x * kept + bounced.x) + mirrored.x
+    y := g * (lit.y + added.y * kept + bounced.y) + mirrored.y
+    z := b * (lit.z + added.z * kept + bounced.z) + mirrored.z
     how := grade else return (byte_of(x), byte_of(y), byte_of(z))
     (toned(x + given.x.pow(2.2), how), toned(y + given.y.pow(2.2), how), toned(z + given.z.pow(2.2), how))
 

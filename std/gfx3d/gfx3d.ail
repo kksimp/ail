@@ -2321,13 +2321,29 @@ pub fn sheen_nap(rough float) float
 ## Kulla ("Production Friendly Microfacet Sheen BRDF", 2017) with the
 ## visibility of Neubelt and Pettineo ("Crafting a Next-Gen Material
 ## Pipeline for The Order: 1886", 2013), times `nl` and pi: AIL's lights
-## carry no 1 / pi.
+## carry no 1 / pi. It starts flat where the surface turns from the light
+## (times `nl * 4` under a quarter), so the edge of the light is no line.
 pub fn sheen_light(nap float, nl float, nv float, nh float) float
     if nl <= 0.0
         return 0.0
     seen := nv.abs().max(0.0001)
     across := (1.0 - nh * nh).max(0.0001)
-    (2.0 + nap) * across.pow(nap * 0.5) * nl * 0.125 / (nl + seen - nl * seen).max(0.001)
+    (2.0 + nap)
+        * across.pow(nap * 0.5)
+        * nl
+        * (nl * 4.0).min(1.0)
+        * 0.125
+        / (nl + seen - nl * seen).max(0.001)
+
+## The share of all the light on it that cloth's fibres send towards an eye
+## at the cosine `nv` from the normal (std.gfx3d.102): what `sheen_light`
+## comes to over every direction of light, fitted to within 0.07. The
+## material's own color keeps `1 - sheen * sheen_loss` of its light, so that
+## cloth does not give back more light than falls on it.
+pub fn sheen_loss(nap float, nv float) float
+    q := nap.max(0.0).sqrt()
+    side := (1.0 - nv.abs().min(1.0)).max(0.0001)
+    ((0.187 + 0.235 * q) * side.pow(1.052 * q - 0.092) + 0.106 / nap.max(1.0)).min(1.0)
 
 ## The color of cloth's shine at a place of `item` and its `sheen_nap`
 ## there (std.gfx3d.102), by the item's finishes as `skin_in` has them.

@@ -23,12 +23,21 @@ material does.
    the material the item already is, so the far form is reached by letting
    the sheen go to 0, a pixel at a time, with no second way of lighting to
    blend.
-2. **Written from the papers.** The two formulas are a line each and are
+2. **No line at the edge of the light, and no light from nowhere.** The
+   lobe is strongest where light grazes the surface, so by itself it rises
+   steeply from the edge of the light and draws a line there; it is
+   multiplied by `min(4 * nl, 1)` and starts flat. The surface's own color
+   keeps `1 - sheen * sheen_loss` of the sun's and the lamps' light (not of
+   the sky's, from which no sheen comes, or cloth in shade had dark rims), where `sheen_loss` is the
+   lobe's total over every direction of light for the angle of view, worked
+   out by summing over the hemisphere and fitted with one power (within
+   0.07). Cloth is then no brighter overall than the material under it.
+3. **Written from the papers.** The two formulas are a line each and are
    written from their papers; no code is ported and no notice is owed.
-3. **Close only, shadowed, masked.** The sheen is multiplied by the
+4. **Close only, shadowed, masked.** The sheen is multiplied by the
    finish's share of the place and `finish_share`, and by the light's
    shadow share.
-4. **Four more floats a finish.** A finish has 12 floats in the frame's
+5. **Four more floats a finish.** A finish has 12 floats in the frame's
    block (the sheen's color and `sheen_nap`); the three spare ones wait for
    hair. The effect is the finishes' bit, 131072.
 
@@ -38,10 +47,11 @@ material does.
   Filament has). Two ways of lighting would meet where close turns to far
   and where cloth meets skin in one mesh, and each needs a mix of two
   results; adding a lobe needs none.
-- **Take from the material what the sheen adds** (energy kept, as the
-  glTF sheen extension asks). It needs a table of the lobe's total by angle
-  and roughness, or a fit; the gain is slight on dark, rough cloth, and the
-  far form would no longer be the plain material in the sheen's absence.
+- **A table of the lobe's total by angle and roughness** (as the glTF
+  sheen extension's renderers keep). One more picture and one more read a
+  pixel; the fit costs one `pow`.
+- **Nothing taken from the material.** Cheaper by that `pow`, but pale
+  cloth under strong light came out brighter than the light on it.
 - **Sheen from the sky and the surroundings.** It needs the lobe's total
   again; cloth in shade keeps only the material's light for now.
 - **Cloth's own scatter colour** (light inside the fibres). `scatter`
@@ -49,7 +59,7 @@ material does.
 
 ## Consequences
 
-- One `pow` for each light on a pixel with sheen. Metal branches round it
+- One `pow` for each light on a pixel with sheen, and one more a pixel. Metal branches round it
   for pixels without; the SPIR-V shader does it for every material pixel of
   a scene with finishes.
 - The frame's block grows by 128 bytes over skin's in both graphics

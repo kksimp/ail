@@ -222,7 +222,14 @@ SHADERS := """
         if (nl <= 0.0) return 0.0;
         float nh = dot(n, normalize(l + sight));
         float across = max(1.0 - nh * nh, 0.0001);
-        return (2.0 + nap) * pow(across, nap * 0.5) * nl * 0.125 / max(nl + nv - nl * nv, 0.001);
+        return (2.0 + nap) * pow(across, nap * 0.5) * nl * min(nl * 4.0, 1.0) * 0.125 / max(nl + nv - nl * nv, 0.001);
+    }
+    // gfx3d.sheen_loss: the share of the light on it that cloth's fibres
+    // send towards an eye at the cosine `nv`.
+    static float sheen_loss(float nap, float nv) \{
+        float q = sqrt(max(nap, 0.0));
+        float side = max(1.0 - min(abs(nv), 1.0), 0.0001);
+        return min((0.187 + 0.235 * q) * pow(side, 1.052 * q - 0.092) + 0.106 / max(nap, 1.0), 1.0);
     }
     // gfx3d.material_around and material_share: the share of its surroundings
     // each channel of a material that rough mirrors, seen at the cosine `nv`.
@@ -531,6 +538,9 @@ SHADERS := """
         float3 lit = float3(0.0);
         float3 added = float3(0.0);
         float3 mirrored = float3(0.0);
+        // What the surface's own color keeps of its light under cloth's
+        // shine (std.gfx3d.102).
+        float cloth_kept = 1.0;
         float3 around_light = float3(0.0);
         float around_at = 1.0;
         // A material (std.gfx3d.81): mat.y is its roughness as -1 - rough.
@@ -601,6 +611,10 @@ SHADERS := """
         }
         nap /= max(napped, 0.000001);
         bool sheened = sheen.r + sheen.g + sheen.b > 0.0;
+        if (sheened) \{
+            float3 towards = f.eye.w > 0.0 ? normalize(f.eye.xyz - in.world) : f.eye.xyz;
+            cloth_kept = 1.0 - max(sheen.r, max(sheen.g, sheen.b)) * sheen_loss(nap, dot(n, towards));
+        }
         float widest = max(wrap.r, max(wrap.g, wrap.b));
         float sun_strength = length(in.dir);
         // The sun's light on skin begins past the edge of its shadow.
@@ -643,11 +657,11 @@ SHADERS := """
             share = seen * 0.25;
         }
         // A sky's light: less of it from below (std.gfx3d.44).
-        lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share);
+        lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share * cloth_kept);
         if (wrapped) \{
             // gfx3d.skin_wrap for each channel, in place of the cosine.
             float3 round = saturate((sun_facing / sun_strength + wrap) / (1.0 + wrap)) * sun_strength;
-            lit += in.sun * ((round - max(sun_facing, 0.0)) * share);
+            lit += in.sun * ((round - max(sun_facing, 0.0)) * (share * cloth_kept));
         }
         // The surroundings' light from where the surface faces
         // (std.gfx3d.60): extra.x is how much, sky.z their blurriest copy.
@@ -881,6 +895,9 @@ SHADERS := """
             mirrored += lead * tinted + around_light * material_around(coarse, around_at, lead);
             left *= 1.0 - metal;
         }
+        // Cloth (std.gfx3d.102): what its fibres send to the eye of the
+        // lamps' light is taken from what the surface's own color gets.
+        added *= cloth_kept;
         float3 done = saturate(base * left * (lit + added) + mirrored + given);
         // Grade (std.gfx3d.39): haze.z is the exposure, haze.w the tone, 0 for
         // none, 1 clamp, 2 Reinhard, 3 filmic.
