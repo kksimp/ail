@@ -427,6 +427,7 @@ pub struct Probes
 
 ## Probes in `grids`, none traced yet: all wait.
 pub fn probes(grids List[Grid]) Probes
+    requires grids.len() <= BOXES
     mut starts := List[int]()
     mut total := 0
     for g in grids
@@ -1036,6 +1037,38 @@ fn Probes.light_at(self, p gfx3d.Vec3, n gfx3d.Vec3, outside gfx3d.Vec3, whole b
         if left <= 0.0
             break
     sum.plus(outside.times(left))
+
+## The boxes a graphics card reads, at most.
+pub BOXES := 4
+## Fours of floats ahead of the probes in `packed`, and per probe.
+pub HEAD := 13
+pub EACH := 38
+
+## What is shown, laid out for a graphics card, in fours of floats: the number
+## of boxes; for each of `BOXES` its origin and first probe, its spacing and the
+## least of the three, and its counts; then for each probe its six sides, the
+## first with how much of it is shown, and its map two directions to a four.
+pub fn Probes.packed(self) List[float]
+    boxes := self.grids.len().min(BOXES)
+    mut out := [boxes.to_float(), 0.0, 0.0, 0.0]
+    for b in 0..BOXES
+        if b >= boxes
+            out.extend([0.0 for _ in 0..12])
+            continue
+        g := self.grids[b]
+        least := g.spacing.x.min(g.spacing.y).min(g.spacing.z)
+        out.extend([g.origin.x, g.origin.y, g.origin.z, self.starts[b].to_float()])
+        out.extend([g.spacing.x, g.spacing.y, g.spacing.z, least])
+        out.extend([g.nx.to_float(), g.ny.to_float(), g.nz.to_float(), 0.0])
+    for n in 0..self.len()
+        at := n * FLOATS
+        for side in 0..6
+            for c in 0..3
+                out.push(self.shown[at + side * 3 + c])
+            out.push(self.shown[at + FLOATS - 1])
+        for t in 0..SEE * SEE * 2
+            out.push(self.shown[at + 18 + t])
+    out
 
 # ---- Saving ----
 

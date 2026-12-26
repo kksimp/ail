@@ -673,6 +673,14 @@ pub struct Vulkan
     ## The joint matrices of a frame, and the bytes their buffer holds.
     bones Block?
     bone_bytes int
+    ## Each handle's probes (std.gfx3d.94) as the shaders read them, the buffer
+    ## bound at binding 9 with its size, which set it is bound in, and whose
+    ## probes are in it, -1 for none.
+    probed List[List[u8]] = []
+    probes_block Block?
+    probes_bytes int = 0
+    probes_set int = 0
+    probes_in int = -1
     ## What the last frame cost (std.gfx3d.29).
     pub timings gfx3d.Timings?
     ## Each shader's pipelines (std.gfx3d.41): solid, see-through, then the
@@ -1835,6 +1843,7 @@ pub fn open() Vulkan ! VulkanError
         groups: [],
         bones: none,
         bone_bytes: 0,
+        probes_block: none,
         stamps: stamps,
         period: period,
         mask: mask,
@@ -2892,6 +2901,47 @@ fn make_map_pass(device int) int ! VulkanError
         check(vkCreateRenderPass(device, a, 0, cell), "vkCreateRenderPass")?
     take(cell)
 
+## Keeps the probes of `handle`, `floats` as `probes.Probes.packed` gives them.
+pub fn Vulkan.hold_probes(mut self, handle int, floats List[float])
+    while self.probed.len() <= handle
+        self.probed.push([])
+    mut bytes_ := List[u8]()
+    bytes_.push_f32s_le([v.to_f32() for v in floats])
+    self.probed[handle] = bytes_
+    if self.probes_in == handle
+        self.probes_in = -2
+
+## Puts `scene`'s probes where binding 9 of `set` reads them; no boxes for a
+## scene without.
+fn Vulkan.bind_probes(mut self, scene gfx3d.Scene, set int) ! VulkanError
+    mut want := scene.probes else -1
+    if want >= self.probed.len() or (want >= 0 and self.probed[want].len() == 0)
+        want = -1
+    need := if want >= 0 then self.probed[want].len() else 16
+    mut fresh := self.probes_set != set
+    if need > self.probes_bytes
+        if old := self.probes_block
+            unsafe
+                _ := vkQueueWaitIdle(self.queue)
+                vkDestroyBuffer(self.device, old.buffer, 0)
+                vkFreeMemory(self.device, old.memory, 0)
+        self.probes_bytes = need.max(1024)
+        # STORAGE_BUFFER is 0x20.
+        self.probes_block = block(self.device, self.physical, self.probes_bytes, 0x20)?
+        fresh = true
+    held := self.probes_block else return
+    if fresh
+        self.bind_storage(set, 9, held.buffer, self.probes_bytes)
+        self.probes_set = set
+        self.probes_in = -2
+    if self.probes_in != want
+        if want >= 0
+            copy_bytes(held.map, self.probed[want])
+        else
+            for k in 0..4
+                f32_at(held.map, k * 4, 0.0)
+        self.probes_in = want
+
 ## Points binding `binding` of `set` at `size` bytes of `buffer`.
 fn Vulkan.bind_storage(self, set int, binding int, buffer int, size int)
     buffer_info := rec(24)
@@ -2937,7 +2987,12 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     # Binding 6 is what the sky shows, the same kind (std.gfx3d.57).
     # Binding 7 is the frame's depths, for veils (std.gfx3d.68).
     # Binding 8 is the frame before, for mirroring it (std.gfx3d.84).
-    bindings := rec(7 * 24)
+    # Binding 9, the light probes (std.gfx3d.94), for both stages (0x11).
+    bindings := rec(8 * 24)
+    u32_at(bindings, 168, 9)
+    u32_at(bindings, 172, 7)
+    u32_at(bindings, 176, 1)
+    u32_at(bindings, 180, 0x11)
     u32_at(bindings, 144, 8)
     u32_at(bindings, 148, 1)
     u32_at(bindings, 152, 1)
@@ -2967,7 +3022,7 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     u32_at(bindings, 56, 1)
     u32_at(bindings, 60, 1)
     set_info := info(32, 32)
-    u32_at(set_info, 20, 7)
+    u32_at(set_info, 20, 8)
     i64_at(set_info, 24, bindings)
     layout_cell := rec(8)
     unsafe
@@ -2978,7 +3033,7 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     set_layout := take(layout_cell)
     pool_size := rec(16)
     u32_at(pool_size, 0, 7)
-    u32_at(pool_size, 4, 3)
+    u32_at(pool_size, 4, 4)
     u32_at(pool_size, 8, 1)
     u32_at(pool_size, 12, 4)
     pool_info := info(33, 40)
@@ -3184,6 +3239,7 @@ LIT_FULL := gfx3d.EXTRA_LAMP_SHADOWS
     + gfx3d.EXTRA_COVER
     + gfx3d.EXTRA_CONES
     + gfx3d.EXTRA_MANY
+    + gfx3d.EXTRA_PROBES
 
 ## Where in `lit_sets` the set of `mask` is, added empty when it is new.
 fn Vulkan.lit_set(mut self, mask int) int
@@ -3479,6 +3535,7 @@ fn Vulkan.set_lamps(
     lm gfx3d.Mat4,
 ) ! VulkanError
     made := self.shading()?
+    self.bind_probes(scene, made.set)?
     at := made.lamps.map
     eye := scene.camera.eye()
     seen := eye else scene.camera.towards(gfx3d.v3(0.0, 0.0, 0.0))

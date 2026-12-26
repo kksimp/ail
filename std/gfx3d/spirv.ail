@@ -550,6 +550,8 @@ fn mesh_fragment(
             and (veiled or lamps.puddles)
     # The sky's item is drawn by the mirror's code.
     mirrors := (extras & (gfx3d.EXTRA_WET + gfx3d.EXTRA_SKY)) != 0
+    probing := lit and (extras & gfx3d.EXTRA_PROBES) != 0
+    probed := probed_ids(mut m)
     bumps := m.id()
     rough := m.id()
     given_off := m.id()
@@ -664,6 +666,8 @@ fn mesh_fragment(
         # The emissive map: binding 0 of set 4.
         m.op(71, [given_off, 34, 4])
         m.op(71, [given_off, 33, 0])
+    if probing
+        decorate_probed(mut m, probed)
     decorate_block(mut m, b)
     declare_types(mut m, b)
     m.op(32, [in_v3, 1, b.v3])
@@ -672,6 +676,8 @@ fn mesh_fragment(
         m.op(59, [d.in_v4, in_s, 1])
     if lit
         declare_lamps(mut m, b, d, lamps, veils: (if veiled then veils_t else 0))
+    if probing
+        declare_probed(mut m, b, probed)
     painter := declare_paint(mut m, b, d, code)
     m.op(32, [out_v4_t, 3, b.v4])
     # OpTypeImage 25 (2D, sampled), OpTypeSampledImage 27. Storage class
@@ -1249,6 +1255,11 @@ fn mesh_fragment(
         up := emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [unit, 1]), lamps.half])
         down := emit(mut m, 131, b.float_t, [lamps.half, up])
         ambient = emit(mut m, 131, b.v3, [ambient, emit(mut m, 142, b.v3, [under, down])])
+    if probing
+        # The probes' light where their boxes reach (std.gfx3d.94).
+        # OpFunctionCall is 57.
+        world_at := emit(mut m, 61, b.v3, [lamps.in_world])
+        ambient = emit(mut m, 57, b.v3, [probed.light, world_at, unit, ambient])
     total := emit(mut m, 129, b.v3, [ambient, emit(mut m, 142, b.v3, [sun, added])])
     # OpImageSampleImplicitLod is 87; OpFMul of vectors 133.
     uv := emit(mut m, 61, v2, [in_uv])
@@ -1562,6 +1573,8 @@ fn mesh_fragment(
     m.op(62, [out_c, out])
     m.op(253, [])
     m.op(56, [])
+    if probing
+        probed_function(mut m, b, d, probed, glsl)
     finish(m)
 
 ## The frame's `haze`: exposure in z, and in w the tone of a graded frame, 0 for
@@ -6166,6 +6179,423 @@ pub fn bloom_add_fragment_words() List[int]
     m.op(253, [])
     m.op(56, [])
     finish(m)
+# ---- Light probes (std.gfx3d.94) ----
+
+## The ids of the probes' buffer and of the function that reads it: the same
+## sums as `probes.Probes.blend`, over the floats of `probes.Probes.packed`.
+struct Probed
+    ## The function `light(place, way, outside)`, its type and the buffer's.
+    light int
+    fn_t int
+    list_t int
+    block_t int
+    block_ptr int
+    block int
+    u_v4 int
+    ## The function's constants: floats, then ints, and pointers to a float, an
+    ## int and a vector of three of its own.
+    c List[int]
+    k List[int]
+    p_f int
+    p_i int
+    p_v3 int
+
+fn probed_ids(mut m Module) Probed
+    Probed(
+        light: m.id(),
+        fn_t: m.id(),
+        list_t: m.id(),
+        block_t: m.id(),
+        block_ptr: m.id(),
+        block: m.id(),
+        u_v4: m.id(),
+        c: [m.id() for _ in 0..16],
+        k: [m.id() for _ in 0..6],
+        p_f: m.id(),
+        p_i: m.id(),
+        p_v3: m.id(),
+    )
+
+## The buffer at set 1, binding 9: fours of floats.
+fn decorate_probed(mut m Module, r Probed)
+    m.op(71, [r.list_t, 6, 16])
+    # BufferBlock is 3.
+    m.op(71, [r.block_t, 3])
+    m.op(72, [r.block_t, 0, 35, 0])
+    m.op(71, [r.block, 34, 1])
+    m.op(71, [r.block, 33, 9])
+
+fn declare_probed(mut m Module, b Base, r Probed)
+    m.op(29, [r.list_t, b.v4])
+    m.op(30, [r.block_t, r.list_t])
+    m.op(32, [r.block_ptr, 2, r.block_t])
+    m.op(59, [r.block_ptr, r.block, 2])
+    m.op(32, [r.u_v4, 2, b.v4])
+    m.op(33, [r.fn_t, b.v3, b.v3, b.v3, b.v3])
+    for i, v in [
+        0.3, 1.5, 0.5, 0.05, 0.15, 0.000001, 1.0e-12, 0.0001, 0.02, 0.2, 25.0, 0.001, 8.0, 7.0, 6.0,
+        2.0,
+    ].enumerate()
+        m.op(43, [b.float_t, r.c[i], float_bits32(v)])
+    for i, v in [13, 38, 8, 7, 6, 5].enumerate()
+        m.op(43, [b.int_t, r.k[i], v])
+    m.op(32, [r.p_f, 7, b.float_t])
+    m.op(32, [r.p_i, 7, b.int_t])
+    m.op(32, [r.p_v3, 7, b.v3])
+
+## The ids a function body writes with, so that each sum is one short call.
+struct Sums
+    f int
+    int_t int
+    bool_t int
+    v3 int
+    v4 int
+    glsl int
+    block int
+    u_v4 int
+    c0 int
+
+fn Sums.two(self, mut m Module, code int, x int, y int) int
+    emit(mut m, code, self.f, [x, y])
+
+fn Sums.add(self, mut m Module, x int, y int) int
+    self.two(mut m, 129, x, y)
+
+fn Sums.sub(self, mut m Module, x int, y int) int
+    self.two(mut m, 131, x, y)
+
+fn Sums.mul(self, mut m Module, x int, y int) int
+    self.two(mut m, 133, x, y)
+
+fn Sums.div(self, mut m Module, x int, y int) int
+    self.two(mut m, 136, x, y)
+
+## GLSL.std.450: FMin 37, FMax 40, Floor 8, FAbs 4.
+fn Sums.min(self, mut m Module, x int, y int) int
+    emit(mut m, 12, self.f, [self.glsl, 37, x, y])
+
+fn Sums.max(self, mut m Module, x int, y int) int
+    emit(mut m, 12, self.f, [self.glsl, 40, x, y])
+
+fn Sums.floor(self, mut m Module, x int) int
+    emit(mut m, 12, self.f, [self.glsl, 8, x])
+
+fn Sums.abs(self, mut m Module, x int) int
+    emit(mut m, 12, self.f, [self.glsl, 4, x])
+
+fn Sums.more(self, mut m Module, x int, y int) int
+    emit(mut m, 186, self.bool_t, [x, y])
+
+fn Sums.pick(self, mut m Module, test int, x int, y int) int
+    emit(mut m, 169, self.f, [test, x, y])
+
+fn Sums.iadd(self, mut m Module, x int, y int) int
+    emit(mut m, 128, self.int_t, [x, y])
+
+fn Sums.imul(self, mut m Module, x int, y int) int
+    emit(mut m, 132, self.int_t, [x, y])
+
+## The float `x`, whole, as an int.
+fn Sums.whole(self, mut m Module, x int) int
+    emit(mut m, 110, self.int_t, [x])
+
+fn Sums.part(self, mut m Module, v int, c int) int
+    emit(mut m, 81, self.f, [v, c])
+
+fn Sums.vec(self, mut m Module, x int, y int, z int) int
+    emit(mut m, 80, self.v3, [x, y, z])
+
+fn Sums.read(self, mut m Module, at int) int
+    emit(mut m, 61, self.v4, [emit(mut m, 65, self.u_v4, [self.block, self.c0, at])])
+
+## Writes the function `r.light`: what `probes.Probes.blend` gives for a place,
+## a way of length 1 and the light to leave where no box reaches.
+fn probed_function(mut m Module, b Base, d Depth, r Probed, glsl int)
+    s := Sums(
+        f: b.float_t,
+        int_t: b.int_t,
+        bool_t: d.bool_t,
+        v3: b.v3,
+        v4: b.v4,
+        glsl: glsl,
+        block: r.block,
+        u_v4: r.u_v4,
+        c0: b.c0,
+    )
+    f := b.float_t
+    c := r.c
+    k := r.k
+    p_f := r.p_f
+    p_i := r.p_i
+    p_v3 := r.p_v3
+    place := m.id()
+    way := m.id()
+    outside := m.id()
+    m.op(54, [b.v3, r.light, 0, r.fn_t])
+    m.op(55, [b.v3, place])
+    m.op(55, [b.v3, way])
+    m.op(55, [b.v3, outside])
+    m.op(248, [m.id()])
+    # OpVariable, storage class Function, opens the first block.
+    v_sum := m.id()
+    v_left := m.id()
+    v_box := m.id()
+    v_corner := m.id()
+    v_acc := m.id()
+    v_total := m.id()
+    v_ripe := m.id()
+    v_best := m.id()
+    m.op(59, [p_v3, v_sum, 7])
+    m.op(59, [p_f, v_left, 7])
+    m.op(59, [p_i, v_box, 7])
+    m.op(59, [p_i, v_corner, 7])
+    m.op(59, [p_v3, v_acc, 7])
+    m.op(59, [p_f, v_total, 7])
+    m.op(59, [p_f, v_ripe, 7])
+    m.op(59, [p_f, v_best, 7])
+    none_ := s.vec(mut m, b.zero, b.zero, b.zero)
+    m.op(62, [v_sum, none_])
+    m.op(62, [v_left, b.one])
+    m.op(62, [v_box, b.c0])
+    boxes := s.whole(mut m, s.part(mut m, s.read(mut m, b.c0), 0))
+    head := m.id()
+    check := m.id()
+    body := m.id()
+    step := m.id()
+    done := m.id()
+    m.op(249, [head])
+    m.op(248, [head])
+    m.op(246, [done, step, 0])
+    m.op(249, [check])
+    m.op(248, [check])
+    at_box := emit(mut m, 61, b.int_t, [v_box])
+    in_boxes := emit(mut m, 177, d.bool_t, [at_box, boxes])
+    m.op(250, [in_boxes, body, done])
+    m.op(248, [body])
+    # The box's three fours start at 1 + 3 b.
+    base := s.iadd(mut m, b.c1, s.imul(mut m, at_box, b.c3))
+    o4 := s.read(mut m, base)
+    g4 := s.read(mut m, s.iadd(mut m, base, b.c1))
+    n4 := s.read(mut m, s.iadd(mut m, base, b.c2))
+    start := s.whole(mut m, s.part(mut m, o4, 3))
+    least := s.part(mut m, g4, 3)
+    mut origin := List[int]()
+    mut spacing := List[int]()
+    mut count := List[int]()
+    mut pos := List[int]()
+    mut nor := List[int]()
+    for a in 0..3
+        origin.push(s.part(mut m, o4, a))
+        spacing.push(s.part(mut m, g4, a))
+        count.push(s.part(mut m, n4, a))
+        pos.push(s.part(mut m, place, a))
+        nor.push(s.part(mut m, way, a))
+    mut q := List[int]()
+    mut fr := List[int]()
+    mut first_ := List[int]()
+    mut t := List[int]()
+    mut out_ := b.zero
+    for a in 0..3
+        q.push(s.add(mut m, pos[a], s.mul(mut m, nor[a], s.mul(mut m, least, c[0]))))
+        fr.push(s.div(mut m, s.sub(mut m, q[a], origin[a]), spacing[a]))
+        last := s.sub(mut m, count[a], b.one)
+        out_ = s.max(mut m, out_, s.max(
+            mut m,
+            s.sub(mut m, b.zero, fr[a]),
+            s.sub(mut m, fr[a], last),
+        ))
+        first_.push(s.max(
+            mut m,
+            s.min(mut m, s.floor(mut m, fr[a]), s.sub(mut m, count[a], c[15])),
+            b.zero,
+        ))
+        t.push(s.min(mut m, s.max(mut m, s.sub(mut m, fr[a], first_[a]), b.zero), b.one))
+    inside := s.min(mut m, s.max(mut m, s.sub(mut m, c[1], out_), b.zero), b.one)
+    reach := m.id()
+    after := m.id()
+    inside_at := s.more(mut m, inside, b.zero)
+    m.op(247, [after, 0])
+    m.op(250, [inside_at, reach, after])
+    m.op(248, [reach])
+    m.op(62, [v_acc, none_])
+    m.op(62, [v_total, b.zero])
+    m.op(62, [v_ripe, b.zero])
+    m.op(62, [v_best, b.zero])
+    m.op(62, [v_corner, b.c0])
+    c_head := m.id()
+    c_check := m.id()
+    c_body := m.id()
+    c_step := m.id()
+    c_done := m.id()
+    m.op(249, [c_head])
+    m.op(248, [c_head])
+    m.op(246, [c_done, c_step, 0])
+    m.op(249, [c_check])
+    m.op(248, [c_check])
+    corner := emit(mut m, 61, b.int_t, [v_corner])
+    in_corners := emit(mut m, 177, d.bool_t, [corner, k[2]])
+    m.op(250, [in_corners, c_body, c_done])
+    m.op(248, [c_body])
+    # OpShiftRightArithmetic is 195, OpBitwiseAnd 199, OpConvertSToF 111.
+    mut bit := List[int]()
+    for shift in [b.c0, b.c1, b.c2]
+        bit.push(emit(mut m, 111, f, [emit(mut m, 199, b.int_t, [
+            emit(mut m, 195, b.int_t, [corner, shift]),
+            b.c1,
+        ])]))
+    mut cell := List[int]()
+    mut where := List[int]()
+    mut to := List[int]()
+    mut from := List[int]()
+    for a in 0..3
+        cell.push(s.min(mut m, s.add(mut m, first_[a], bit[a]), s.sub(mut m, count[a], b.one)))
+        where.push(s.add(mut m, origin[a], s.mul(mut m, cell[a], spacing[a])))
+        to.push(s.sub(mut m, where[a], pos[a]))
+        from.push(s.sub(mut m, q[a], where[a]))
+    number := s.add(mut m, cell[0], s.mul(mut m, count[0], s.add(mut m, cell[1], s.mul(
+        mut m,
+        count[1],
+        cell[2],
+    ))))
+    at := s.iadd(mut m, k[0], s.imul(mut m, s.iadd(mut m, start, s.whole(mut m, number)), k[1]))
+    ready_ := s.part(mut m, s.read(mut m, at), 3)
+    to_v := s.vec(mut m, to[0], to[1], to[2])
+    from_v := s.vec(mut m, from[0], from[1], from[2])
+    # GLSL.std.450 Length is 66.
+    away := s.max(mut m, emit(mut m, 12, f, [glsl, 66, to_v]), c[6])
+    far := s.max(mut m, emit(mut m, 12, f, [glsl, 66, from_v]), c[6])
+    lean := emit(mut m, 148, f, [to_v, way])
+    half := s.add(mut m, c[2], s.mul(mut m, c[2], s.div(mut m, lean, away)))
+    mut w := s.add(mut m, s.mul(mut m, half, half), c[3])
+    behind := s.add(mut m, b.one, s.div(mut m, lean, s.mul(mut m, c[4], least)))
+    w = s.mul(mut m, w, s.min(mut m, s.max(mut m, behind, c[5]), b.one))
+    # The Chebyshev test, with the map's four texels around the way to `q`.
+    dir := emit(mut m, 142, b.v3, [from_v, s.div(mut m, b.one, far)])
+    dx := s.part(mut m, dir, 0)
+    dy := s.part(mut m, dir, 1)
+    dz := s.part(mut m, dir, 2)
+    sum := s.add(mut m, s.add(mut m, s.abs(mut m, dx), s.abs(mut m, dy)), s.abs(mut m, dz))
+    u0 := s.div(mut m, dx, sum)
+    w0 := s.div(mut m, dz, sum)
+    under := emit(mut m, 184, d.bool_t, [dy, b.zero])
+    sign_u := s.pick(
+        mut m,
+        emit(mut m, 190, d.bool_t, [u0, b.zero]),
+        b.one,
+        emit(mut m, 127, f, [b.one]),
+    )
+    sign_w := s.pick(
+        mut m,
+        emit(mut m, 190, d.bool_t, [w0, b.zero]),
+        b.one,
+        emit(mut m, 127, f, [b.one]),
+    )
+    fold_u := s.mul(mut m, s.sub(mut m, b.one, s.abs(mut m, w0)), sign_u)
+    fold_w := s.mul(mut m, s.sub(mut m, b.one, s.abs(mut m, u0)), sign_w)
+    mu := s.pick(mut m, under, fold_u, u0)
+    mw := s.pick(mut m, under, fold_w, w0)
+    mut texel := List[int]()
+    for side in [mu, mw]
+        along := s.sub(
+            mut m,
+            s.mul(mut m, s.add(mut m, s.mul(mut m, side, c[2]), c[2]), c[12]),
+            c[2],
+        )
+        texel.push(s.min(mut m, s.max(mut m, along, b.zero), c[13]))
+    ti := s.min(mut m, s.floor(mut m, texel[0]), c[14])
+    tj := s.min(mut m, s.floor(mut m, texel[1]), c[14])
+    fx := s.sub(mut m, texel[0], ti)
+    fy := s.sub(mut m, texel[1], tj)
+    map := s.iadd(mut m, at, k[4])
+    corner_at := s.whole(mut m, s.add(mut m, s.mul(mut m, tj, c[12]), ti))
+    mut mean := b.zero
+    mut square := b.zero
+    for four in 0..4
+        step_ := [b.c0, b.c1, k[2], k[2]][four]
+        mut here := s.iadd(mut m, corner_at, step_)
+        if four == 3
+            here = s.iadd(mut m, here, b.c1)
+        read_ := s.read(mut m, s.iadd(mut m, map, emit(mut m, 195, b.int_t, [here, b.c1])))
+        # The texel is the first or the second half of its four.
+        odd := s.more(mut m, emit(mut m, 111, f, [emit(mut m, 199, b.int_t, [here, b.c1])]), b.zero)
+        first_half := s.part(mut m, read_, 0)
+        first_sq := s.part(mut m, read_, 1)
+        second_half := s.part(mut m, read_, 2)
+        second_sq := s.part(mut m, read_, 3)
+        share_x := if four % 2 == 1 then fx else s.sub(mut m, b.one, fx)
+        share_y := if four / 2 == 1 then fy else s.sub(mut m, b.one, fy)
+        share := s.mul(mut m, share_x, share_y)
+        mean = s.add(mut m, mean, s.mul(mut m, s.pick(mut m, odd, second_half, first_half), share))
+        square = s.add(mut m, square, s.mul(mut m, s.pick(mut m, odd, second_sq, first_sq), share))
+    spread := s.max(
+        mut m,
+        s.abs(mut m, s.sub(mut m, square, s.mul(mut m, mean, mean))),
+        s.mul(mut m, c[7], s.mul(mut m, least, least)),
+    )
+    gap := s.sub(mut m, far, mean)
+    seen := s.div(mut m, spread, s.add(mut m, spread, s.mul(mut m, gap, gap)))
+    cubed := s.mul(mut m, seen, s.mul(mut m, seen, seen))
+    blocked := emit(mut m, 167, d.bool_t, [s.more(mut m, far, mean), s.more(mut m, ready_, b.zero)])
+    w = s.mul(mut m, w, s.pick(mut m, blocked, s.max(mut m, cubed, b.zero), b.one))
+    # OpFOrdNotEqual is 182: a buried probe counts for nothing.
+    used := emit(mut m, 182, d.bool_t, [ready_, b.zero])
+    w = s.pick(mut m, used, w, b.zero)
+    m.op(62, [v_best, s.max(mut m, emit(mut m, 61, f, [v_best]), w)])
+    crushed := s.mul(mut m, s.mul(mut m, w, w), s.mul(mut m, w, c[10]))
+    w = s.pick(mut m, emit(mut m, 184, d.bool_t, [w, c[9]]), crushed, w)
+    mut near := b.one
+    for a in 0..3
+        towards := s.pick(mut m, s.more(mut m, bit[a], b.zero), t[a], s.sub(mut m, b.one, t[a]))
+        near = s.mul(mut m, near, towards)
+    w = s.mul(mut m, w, s.max(mut m, near, c[11]))
+    m.op(62, [v_total, s.add(mut m, emit(mut m, 61, f, [v_total]), w)])
+    w = s.mul(mut m, w, s.max(mut m, ready_, b.zero))
+    m.op(62, [v_ripe, s.add(mut m, emit(mut m, 61, f, [v_ripe]), w)])
+    # The side of the probe that looks the way the surface does, by the
+    # square of the way's part along it.
+    mut light := emit(mut m, 61, b.v3, [v_acc])
+    for a in 0..3
+        minus := emit(mut m, 184, d.bool_t, [nor[a], b.zero])
+        side := emit(mut m, 169, b.int_t, [minus, [b.c1, b.c3, k[5]][a], [b.c0, b.c2, b.c4][a]])
+        four := s.read(mut m, s.iadd(mut m, at, side))
+        rgb := emit(mut m, 79, b.v3, [four, four, 0, 1, 2])
+        share := s.mul(mut m, s.mul(mut m, nor[a], nor[a]), w)
+        light = emit(mut m, 129, b.v3, [light, emit(mut m, 142, b.v3, [rgb, share])])
+    m.op(62, [v_acc, light])
+    m.op(249, [c_step])
+    m.op(248, [c_step])
+    m.op(62, [v_corner, s.iadd(mut m, corner, b.c1)])
+    m.op(249, [c_head])
+    m.op(248, [c_done])
+    ripe := emit(mut m, 61, f, [v_ripe])
+    total := emit(mut m, 61, f, [v_total])
+    best := emit(mut m, 61, f, [v_best])
+    some := s.more(mut m, ripe, b.zero)
+    safe := s.pick(mut m, some, ripe, b.one)
+    safe_total := s.pick(mut m, some, total, b.one)
+    scale := s.div(mut m, s.min(mut m, s.div(mut m, best, c[8]), b.one), safe)
+    got := emit(mut m, 142, b.v3, [emit(mut m, 61, b.v3, [v_acc]), scale])
+    share_ := s.pick(mut m, some, s.mul(mut m, inside, s.div(mut m, ripe, safe_total)), b.zero)
+    left := emit(mut m, 61, f, [v_left])
+    take := s.min(mut m, left, share_)
+    m.op(62, [v_sum, emit(mut m, 129, b.v3, [
+        emit(mut m, 61, b.v3, [v_sum]),
+        emit(mut m, 142, b.v3, [got, take]),
+    ])])
+    m.op(62, [v_left, s.sub(mut m, left, take)])
+    m.op(249, [after])
+    m.op(248, [after])
+    m.op(249, [step])
+    m.op(248, [step])
+    m.op(62, [v_box, s.iadd(mut m, at_box, b.c1)])
+    m.op(249, [head])
+    m.op(248, [done])
+    result := emit(mut m, 129, b.v3, [emit(mut m, 61, b.v3, [v_sum]), emit(mut m, 142, b.v3, [
+        outside,
+        emit(mut m, 61, f, [v_left]),
+    ])])
+    m.op(254, [result])
+    m.op(56, [])
 
 ## The bits of `v` as a 32-bit float.
 fn float_bits32(v float) int
