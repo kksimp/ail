@@ -535,7 +535,9 @@ stay points, as do the canvas, its ops and its events. A view with a scale other
 than 1 fills its canvas and leaves the window's size alone. Where the GPU
 presents to a window of the program's own on Linux and the screen is denser than
 the view's scale, what is drawn over the view is still drawn at the screen's
-density, over the enlarged frame. *(ADR 1692)*
+density, over the enlarged frame. Where frames are copied and the host has to
+enlarge or shrink one, the Windows host smooths it; at the canvas's own size it
+is copied pixel for pixel. *(ADR 1692)*
 
 **std.gfx3d.37** — `view.close(mut renderer)` lets go of the view as
 `std.gfx3d.35` does and draws nothing in its place, for a program that goes back
