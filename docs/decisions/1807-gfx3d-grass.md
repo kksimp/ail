@@ -5,6 +5,7 @@
 - Decided by: AI (delegated, ADR 0076)
 - Spec: std.gfx3d.95
 - Amends: [ADR 1692](1692-std-gfx3d.md)
+- Amended by: [ADR 1826](1826-gfx3d-grass-carpet.md) (density, thinning, width, tufts)
 
 ## Context
 

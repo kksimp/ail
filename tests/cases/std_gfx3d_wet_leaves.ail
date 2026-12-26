@@ -1,0 +1,42 @@
+## Rain on cut-outs (std.gfx3d.123): a wet leaf darkens a little and mirrors
+## no lamp, where the ground beside it does both.
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+## The middle pixel of a level square under a lamp, seen from the side.
+fn seen(cutoff float, wetness float) int ! render.RenderError
+    mut r := render.software()
+    square := r.add_mesh(gfx3d.box(2.0, 0.1, 2.0))
+    white := image.Image(width: 1, height: 1, pixels: bytes.from_list([255, 255, 255, 255]))
+    skin := r.add_texture(white)
+    item := gfx3d.Instance(
+        mesh: square,
+        at: gfx3d.v3(0.0, 0.0, 0.0),
+        color: 0x406030,
+        texture: skin,
+        cutoff: cutoff,
+    )
+    camera := gfx3d.camera(gfx3d.v3(0.0, 1.5, 2.0), gfx3d.v3(0.0, 0.0, 0.0), 40.0, 1.0)
+    mut scene := gfx3d.scene(camera, [item], 0x000000)
+    scene.light.points = [gfx3d.PointLight(
+        at: gfx3d.v3(0.0, 1.5, -2.0),
+        color: 0xffffff,
+        reach: 8.0,
+    )]
+    scene.wetness = wetness
+    picture := r.render(scene, 65, 65)?
+    (picture.pixel(32, 32) >> 8) & 0xffffff
+
+fn light(color int) int
+    ((color >> 16) & 255) + ((color >> 8) & 255) + (color & 255)
+
+fn main() ! render.RenderError
+    dry := light(seen(0.0, 0.0)?)
+    ground := light(seen(0.0, 1.0)?)
+    leaf := light(seen(0.5, 1.0)?)
+    print("wet ground shines under the lamp: {ground > dry}")
+    print("a wet leaf is a little darker than dry: {leaf < light(seen(0.5, 0.0)?)}")
+    print("a wet leaf mirrors no lamp: {leaf < dry}")
+    left, shine, gloss := gfx3d.soaked(1.0, 1.0, 0.1, 8.0, leaf: true)
+    print("{left:.2} {shine} {gloss}")
