@@ -174,14 +174,16 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     mostly := m.id()
     gusts := m.id()
     waves := m.id()
-    # -0.125, 1 / 64, 64, 10, 100 and 8, for gusts that are not the usual.
-    held := [m.id(), m.id(), m.id(), m.id(), m.id(), m.id()]
-    # A bool, and -1, 4096 and 1023, for a mesh with heights of its own.
+    # A bool, and -1, 4096, 1023 and -65536, for a mesh with heights of its own
+    # and an item with `shade` off.
     flag := m.id()
-    packing := [m.id(), m.id(), m.id()]
+    packing := [m.id(), m.id(), m.id(), m.id()]
     way_off := m.id()
     way_least := m.id()
     way_worn := m.id()
+    soak_k := [m.id(), m.id()]
+    # -0.125, 1 / 64, 64, 10, 100 and 8, for gusts that are not the usual.
+    held := [m.id(), m.id(), m.id(), m.id(), m.id(), m.id()]
     in_joints := m.id()
     in_weights := m.id()
     glsl := m.id()
@@ -300,13 +302,9 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     m.op(43, [b.float_t, mostly, 0x3F266666])
     m.op(43, [b.float_t, gusts, 0x3EB33333])
     m.op(43, [b.float_t, waves, 0x3FC00000])
-    for at, bits in [
-        0xBE000000, 0x3C800000, 0x42800000, 0x41200000, 0x42C80000, 0x41000000,
-    ].enumerate()
-        m.op(43, [b.float_t, held[at], bits])
-    # OpTypeBool; -1.0, 4096.0 and 1023.0 as bits.
+    # OpTypeBool; -1.0, 4096.0, 1023.0 and -65536.0 as bits.
     m.op(20, [flag])
-    for at, bits in [0xBF800000, 0x45800000, 0x447FC000].enumerate()
+    for at, bits in [0xBF800000, 0x45800000, 0x447FC000, 0xC7800000].enumerate()
         m.op(43, [b.float_t, packing[at], bits])
     # 40, 0.05, 0.002, 0.6, 5.3, 7.1 and 6.1 as bits, for leaves' flutter.
     shaking := [m.id() for _ in 0..7]
@@ -318,6 +316,12 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     m.op(43, [b.float_t, way_off, 0x41800000])
     m.op(43, [b.float_t, way_least, 0x41000000])
     m.op(43, [b.float_t, way_worn, 0x41780000])
+    m.op(43, [b.float_t, soak_k[0], 0x3F000000])
+    m.op(43, [b.float_t, soak_k[1], 0x43800000])
+    for at, bits in [
+        0xBE000000, 0x3C800000, 0x42800000, 0x41200000, 0x42C80000, 0x41000000,
+    ].enumerate()
+        m.op(43, [b.float_t, held[at], bits])
     if shadows
         m.op(59, [out_v4_t, out_s, 3])
     if lit
@@ -455,17 +459,42 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     # OpBitwiseAnd 199, OpConvertSToF 111.
     rest := emit(mut m, 61, b.v4, [in_rest])
     # The color's fourth part carries the item's rain_code, the fraction of its
-    # joints' start (std.gfx3d.123), less 1 for an item with `shade` off
-    # (std.gfx3d.112), whose own fourth part is -1 or under.
-    # OpCompositeInsert 82; GLSL.std.450 Fract 10; OpFOrdLessThanEqual 188.
-    taken := emit(mut m, 12, b.float_t, [glsl, 10, emit(mut m, 81, b.float_t, [rest, 0])])
+    # joints' start (std.gfx3d.123).
+    # OpCompositeInsert 82; GLSL.std.450 Fract 10.
+    mut carried := emit(mut m, 12, b.float_t, [glsl, 10, emit(mut m, 81, b.float_t, [rest, 0])])
+    # Red and green hold what its two finishes drink of the rain
+    # (gfx3d.Scene.soaks, std.gfx3d.126), 2 for each step: carried there too,
+    # 1 for each step of the first and 256 for the second's. Floor is 8.
+    mut plainer := given[7]
+    for k in 0..2
+        held_with := emit(mut m, 81, b.float_t, [given[7], k])
+        steps := emit(mut m, 12, b.float_t, [glsl, 8, emit(
+            mut m,
+            133,
+            b.float_t,
+            [held_with, soak_k[0]],
+        )])
+        plainer = emit(mut m, 82, b.v4, [
+            emit(mut m, 131, b.float_t, [held_with, emit(mut m, 129, b.float_t, [steps, steps])]),
+            plainer,
+            k,
+        ])
+        carried = emit(mut m, 129, b.float_t, [carried, if k == 0 then steps else emit(
+            mut m,
+            133,
+            b.float_t,
+            [steps, soak_k[1]],
+        )])
+    # An item with `shade` off (std.gfx3d.112), whose own fourth part is -1 or
+    # under, has 65536 less: under 0, the rest read as before.
+    # OpFOrdLessThanEqual 188.
     bare := emit(mut m, 188, flag, [emit(mut m, 81, b.float_t, [given[7], 3]), packing[0]])
-    carried := emit(mut m, 129, b.float_t, [taken, emit(mut m, 169, b.float_t, [
+    carried = emit(mut m, 129, b.float_t, [carried, emit(mut m, 169, b.float_t, [
         bare,
-        packing[0],
+        packing[3],
         b.zero,
     ])])
-    m.op(62, [out_color, emit(mut m, 82, b.v4, [carried, given[7], 3])])
+    m.op(62, [out_color, emit(mut m, 82, b.v4, [carried, plainer, 3])])
     mut colors := List[int]()
     for k in [1, 2]
         word := emit(mut m, 110, b.int_t, [emit(mut m, 81, b.float_t, [rest, k])])
@@ -1058,9 +1087,23 @@ fn mesh_fragment(
     takes := lit and mirrors and not veiled and (extras & gfx3d.EXTRA_WET) != 0
     # 64, 32, 31 and 1 / 31 as bits, for the item's rain_code.
     take_k := [m.id() for _ in 0..4]
+    # For what it drinks: 1 / 256, 256, 1 / 255, 1 / 0.4765, 0.5235, and how
+    # far SOAK_DARK, SOAK_SHINE and SOAK_ROUGH are from their dry kin.
+    drink_k := [m.id() for _ in 0..8]
     if takes
         for k, bits in [0x42800000, 0x42000000, 0x41F80000, 0x3D042108].enumerate()
             m.op(43, [b.float_t, take_k[k], bits])
+        for k, v in [
+            1.0 / 256.0,
+            256.0,
+            1.0 / 255.0,
+            1.0 / 0.4765,
+            0.5235,
+            gfx3d.SOAK_DARK - gfx3d.WET_DARK,
+            gfx3d.WET_SHINE - gfx3d.SOAK_SHINE,
+            gfx3d.SOAK_ROUGH - gfx3d.MATERIAL_WET,
+        ].enumerate()
+            m.op(43, [b.float_t, drink_k[k], float_bits32(v)])
     m.op(32, [flat_v4, 1, b.v4])
     m.op(59, [flat_v4, in_color, 1])
     m.op(59, [in_v3, in_dir, 1])
@@ -1126,6 +1169,8 @@ fn mesh_fragment(
                 m.op(59, [lamps.f_float, id, 7])
     n := emit(mut m, 61, b.v3, [in_n])
     # OpExtInst 12: Normalize 69, FMax 40. OpDot 148, OpFNegate 127.
+    # How much of the rain it drinks there (std.gfx3d.126), with `takes`.
+    mut soak := 0
     mut unit := emit(mut m, 12, b.v3, [glsl, 69, n])
     mut shine := 0
     mut gloss := 0
@@ -1353,11 +1398,60 @@ fn mesh_fragment(
             # How much of the wetness the item takes (gfx3d.rain_taken):
             # OpFOrdGreaterThanEqual 190, GLSL.std.450 Floor 8. Its picture is
             # read here once and used again below.
-            # GLSL.std.450 Fract 10: under 0 for an item with `shade` off.
-            coded := emit(mut m, 12, b.float_t, [glsl, 10, emit(mut m, 81, b.float_t, [
-                emit(mut m, 61, b.v4, [in_color]),
-                3,
-            ])])
+            whole := emit(mut m, 81, b.float_t, [emit(mut m, 61, b.v4, [in_color]), 3])
+            drinks := emit(mut m, 12, b.float_t, [glsl, 8, whole])
+            coded := emit(mut m, 131, b.float_t, [whole, drinks])
+            # What it drinks here (gfx3d.soak_at, std.gfx3d.126). GLSL.std.450
+            # Fract 10: an item with `shade` off has 65536 less.
+            in_256 := emit(mut m, 133, b.float_t, [drinks, drink_k[0]])
+            wraps := emit(mut m, 12, b.float_t, [glsl, 8, in_256])
+            firsts := emit(mut m, 133, b.float_t, [
+                emit(mut m, 131, b.float_t, [in_256, wraps]),
+                drink_k[1],
+            ])
+            seconds := emit(mut m, 133, b.float_t, [
+                emit(mut m, 12, b.float_t, [glsl, 10, emit(
+                    mut m,
+                    133,
+                    b.float_t,
+                    [wraps, drink_k[0]],
+                )]),
+                drink_k[1],
+            ])
+            reddish := emit(mut m, 169, b.float_t, [
+                has,
+                emit(mut m, 81, b.float_t, [texel, 0]),
+                b.zero,
+            ])
+            low := emit(mut m, 12, b.float_t, [
+                glsl,
+                43,
+                emit(mut m, 131, b.float_t, [b.one, emit(
+                    mut m,
+                    133,
+                    b.float_t,
+                    [reddish, drink_k[3]],
+                )]),
+                b.zero,
+                b.one,
+            ])
+            high := emit(mut m, 12, b.float_t, [
+                glsl,
+                43,
+                emit(mut m, 133, b.float_t, [
+                    emit(mut m, 131, b.float_t, [reddish, drink_k[4]]),
+                    drink_k[3],
+                ]),
+                b.zero,
+                b.one,
+            ])
+            soak = emit(mut m, 133, b.float_t, [
+                emit(mut m, 129, b.float_t, [
+                    emit(mut m, 133, b.float_t, [firsts, low]),
+                    emit(mut m, 133, b.float_t, [seconds, high]),
+                ]),
+                drink_k[2],
+            ])
             held := emit(mut m, 12, b.float_t, [glsl, 8, emit(mut m, 129, b.float_t, [
                 emit(mut m, 133, b.float_t, [coded, take_k[0]]),
                 lamps.half,
@@ -1541,7 +1635,22 @@ fn mesh_fragment(
             b.zero,
             b.one,
         ])
-        wet = emit(mut m, 133, b.float_t, [wetness, up])
+        mut spread := up
+        if takes
+            # What drinks is wet on every side (gfx3d.soak_share).
+            spread = emit(mut m, 129, b.float_t, [up, emit(mut m, 133, b.float_t, [soak, emit(
+                mut m,
+                131,
+                b.float_t,
+                [b.one, up],
+            )])])
+        wet = emit(mut m, 133, b.float_t, [wetness, spread])
+        if takes and lamps.finishes
+            # Wet fibres lie flat: cloth loses its shine.
+            lamps.sheen = emit(mut m, 142, b.v3, [lamps.sheen, emit(mut m, 131, b.float_t, [
+                b.one,
+                emit(mut m, 133, b.float_t, [soak, wet]),
+            ])])
         # A cut-out holds no film of water and darkens half as much
         # (std.gfx3d.123): OpFOrdGreaterThan 186, OpSelect 169.
         mut film := wet
@@ -1555,11 +1664,23 @@ fn mesh_fragment(
             )])
         if not layered and not veiled
             leaf := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), b.zero])
-            film = emit(mut m, 169, b.float_t, [leaf, b.zero, film])
+            film = emit(mut m, 169, b.float_t, [
+                leaf,
+                if takes then emit(mut m, 133, b.float_t, [wet, soak]) else b.zero,
+                film,
+            ])
             dims := if lamps.lawn then lawn_dimmed(mut m, b, lamps, wet) else wet
             wet = emit(mut m, 169, b.float_t, [
                 leaf,
-                emit(mut m, 133, b.float_t, [wet, lamps.half]),
+                emit(mut m, 133, b.float_t, [
+                    wet,
+                    if takes then emit(mut m, 129, b.float_t, [lamps.half, emit(
+                        mut m,
+                        133,
+                        b.float_t,
+                        [lamps.half, soak],
+                    )]) else lamps.half,
+                ]),
                 dims,
             ])
         elif lamps.lawn
@@ -1567,7 +1688,15 @@ fn mesh_fragment(
         short := emit(mut m, 12, b.float_t, [
             glsl,
             40,
-            emit(mut m, 131, b.float_t, [lamps.half, shine]),
+            emit(mut m, 131, b.float_t, [
+                if takes then emit(mut m, 131, b.float_t, [lamps.half, emit(
+                    mut m,
+                    133,
+                    b.float_t,
+                    [soak, drink_k[6]],
+                )]) else lamps.half,
+                shine,
+            ]),
             b.zero,
         ])
         shine = emit(mut m, 129, b.float_t, [shine, emit(mut m, 133, b.float_t, [short, film])])
@@ -1575,6 +1704,14 @@ fn mesh_fragment(
         # WET_GLOSS to WET_POOL with the fourth power of `wet`.
         wet2 := emit(mut m, 133, b.float_t, [film, film])
         mut stands := emit(mut m, 133, b.float_t, [wet2, wet2])
+        if takes
+            # None stands on what drinks it.
+            stands = emit(mut m, 133, b.float_t, [stands, emit(
+                mut m,
+                131,
+                b.float_t,
+                [b.one, soak],
+            )])
         if lamps.puddles
             # With puddles, water stands only in them (std.gfx3d.82).
             pools := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [
@@ -1605,7 +1742,15 @@ fn mesh_fragment(
             drier := emit(mut m, 12, b.float_t, [
                 glsl,
                 40,
-                emit(mut m, 131, b.float_t, [lamps.mat_rough, lamps.matc[1]]),
+                emit(mut m, 131, b.float_t, [
+                    lamps.mat_rough,
+                    if takes then emit(mut m, 129, b.float_t, [lamps.matc[1], emit(
+                        mut m,
+                        133,
+                        b.float_t,
+                        [soak, drink_k[7]],
+                    )]) else lamps.matc[1],
+                ]),
                 b.zero,
             ])
             lamps.mat_rough = emit(mut m, 131, b.float_t, [lamps.mat_rough, emit(
@@ -2168,12 +2313,15 @@ fn mesh_fragment(
             )])
 
         if mirrors
-            left := emit(mut m, 131, b.float_t, [b.one, emit(
-                mut m,
-                133,
-                b.float_t,
-                [lamps.sky[0], wet],
-            )])
+            left := emit(mut m, 131, b.float_t, [b.one, emit(mut m, 133, b.float_t, [
+                if takes then emit(mut m, 129, b.float_t, [lamps.sky[0], emit(
+                    mut m,
+                    133,
+                    b.float_t,
+                    [soak, drink_k[5]],
+                )]) else lamps.sky[0],
+                wet,
+            ])])
             albedo = emit(mut m, 142, b.v3, [albedo, left])
             if lamps.puddles
                 albedo = emit(mut m, 142, b.v3, [albedo, emit(mut m, 131, b.float_t, [b.one, emit(

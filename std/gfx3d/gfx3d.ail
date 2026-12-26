@@ -1523,6 +1523,13 @@ pub WET_GLOSS := 48.0
 ## standing on it, nearly a mirror (std.gfx3d.49).
 pub WET_POOL := 512.0
 
+## What a surface that drinks the rain (`Finish.soak`, std.gfx3d.126) loses of
+## its color when it is soaked, the shine it then has at least, and how rough
+## it stays: darker than one the water runs off, and never a mirror.
+pub SOAK_DARK := 0.5
+pub SOAK_SHINE := 0.25
+pub SOAK_ROUGH := 0.35
+
 pub struct Scene
     pub camera Camera
     pub items List[Instance]
@@ -2781,19 +2788,28 @@ pub fn soaked(
     pool float = 1.0,
     leaf bool = false,
     lawn float = 0.0,
+    soak float = 0.0,
 )(float, float, float)
-    wet := wetness.max(0.0).min(1.0) * up.max(0.0).min(1.0)
+    wet := soak_share(wetness, up, soak)
+    dark := WET_DARK + (SOAK_DARK - WET_DARK) * soak
     # A cut-out's normal points up where its leaves hang every way, so as a
     # film of water it would mirror the sun from all of a lawn (std.gfx3d.123).
-    if leaf
-        return (1.0 - WET_DARK * WET_LEAF * wet, shine, gloss)
-    # Ground under grass does as the grass on it, by its share.
-    if lawn > 0.0
-        _, glint, polish := soaked(wetness * (1.0 - lawn), up, shine, gloss, pool: pool)
-        return (1.0 - WET_DARK * wet * (1.0 - (1.0 - WET_LEAF) * lawn), glint, polish)
-    # A film of water at first, standing water as `wet` nears 1.
-    least := WET_GLOSS + (WET_POOL - WET_GLOSS) * wet * wet * wet * wet * pool
-    (1.0 - WET_DARK * wet, shine + (WET_SHINE - shine).max(0.0) * wet, gloss + (least - gloss).max(0.0) * wet)
+    # What it drinks shows on it all the same. Ground under grass does as the
+    # grass on it, by its share.
+    film := if leaf then wet * soak else wet * (1.0 - lawn)
+    kept := if leaf then WET_LEAF + (1.0 - WET_LEAF) * soak else 1.0 - (1.0 - WET_LEAF) * lawn
+    # A film of water at first, standing water as `film` nears 1, which none
+    # stands on what drinks it.
+    least := WET_GLOSS + (WET_POOL - WET_GLOSS) * film * film * film * film * pool * (1.0 - soak)
+    glint := WET_SHINE + (SOAK_SHINE - WET_SHINE) * soak
+    (1.0 - dark * kept * wet, shine + (glint - shine).max(0.0) * film, gloss + (least - gloss).max(0.0) * film)
+
+## How wet the weather makes a surface whose unit normal has the height `up`
+## (std.gfx3d.49), of which `soak` is drunk (std.gfx3d.126): what drinks is
+## wet on every side, for the water spreads in it.
+pub fn soak_share(wetness float, up float, soak float) float
+    faces := up.max(0.0).min(1.0)
+    wetness.max(0.0).min(1.0) * (faces + soak * (1.0 - faces))
 
 ## How much of the sky's light a surface mirrors and from how high up
 ## (std.gfx3d.48): `facing` is its unit normal times the direction to the eye,
@@ -3425,6 +3441,11 @@ pub struct Finish
     pub strand float = 0.0
     ## How wide those bands are: from 0.2, a thin line, to 1, all over.
     pub strand_rough float = 0.4
+    ## Rain (std.gfx3d.126): how much of the scene's `wetness` the surface
+    ## drinks, from 0, water runs off it, to 1. What drinks is wet on every
+    ## side, darker, with a broad soft highlight and no mirror of water. Cloth
+    ## wants about 0.8. Unlike the rest of a finish it shows at any distance.
+    pub soak float = 0.0
 
 pub MAX_FINISHES := 8
 
@@ -3739,6 +3760,24 @@ fn finish_held(named int?, most int) int?
     n := named?
     if n >= 0 and n < most then n else none
 
+## How much of the rain the item's finish and the one over it drink
+## (std.gfx3d.126), each one of 256 steps from 0 to 1, as its record has them.
+pub fn Scene.soaks(self, item Instance)(float, float)
+    if self.finishes.len() == 0 or (item.finish == none and item.finish_over == none)
+        return (0.0, 0.0)
+    first, over := self.finishes_of(item)
+    (self.soak_step(first), self.soak_step(over))
+
+fn Scene.soak_step(self, named int?) float
+    n := named else return 0.0
+    (self.finishes[n].soak.max(0.0).min(1.0) * 255.0 + 0.5).floor() / 255.0
+
+## How much of it a place drinks where the roughness picture's red is `red`
+## (0 without one): the two of `Scene.soaks`, each by its share of the place.
+pub fn soak_at(soaks (float, float), red float) float
+    low, high := finish_mask(red)
+    soaks.0 * low + soaks.1 * high
+
 ## What an item's record holds in place of `held`, a material's `metal` or
 ## another item's `shine`, when it has a finish:
 ## `held + 16 * (finish + 1) + 256 * (finish_over + 1)`, a finish that is
@@ -3903,10 +3942,11 @@ pub fn material_gloss(rough float) float
     (2.0 / (a * a) - 2.0).max(0.0).min(64.0)
 
 ## How rough a material is in rain (std.gfx3d.49): towards `MATERIAL_WET`
-## where it faces up, and no rougher than it was.
-pub fn soaked_rough(wetness float, up float, rough float) float
-    wet := wetness.max(0.0).min(1.0) * up.max(0.0).min(1.0)
-    rough - (rough - MATERIAL_WET).max(0.0) * wet
+## where it faces up, or `SOAK_ROUGH` on all sides of one that drinks the
+## rain, and no rougher than it was.
+pub fn soaked_rough(wetness float, up float, rough float, soak float = 0.0) float
+    least := MATERIAL_WET + (SOAK_ROUGH - MATERIAL_WET) * soak
+    rough - (rough - least).max(0.0) * soak_share(wetness, up, soak)
 
 ## Whether the item names a normal, roughness or emissive map.
 pub fn Instance.mapped(self) bool
@@ -4171,8 +4211,12 @@ pub TURNED_BYTES := 112
 ## other numbers of its look.
 fn Scene.put_look(self, n int, mut out List[u8], bones int)
     item := self.items[n]
-    out.push_f32_le((item.color / 65536 % 256).to_float() / 255.0)
-    out.push_f32_le((item.color / 256 % 256).to_float() / 255.0)
+    # Red and green carry what the item's two finishes drink of the rain
+    # (std.gfx3d.126), 2 for each of 255 steps, in the far form too; not in
+    # a dry scene, so that its colors keep their last bits.
+    drinks, over_drinks := if self.wetness > 0.0 then self.soaks(item) else (0.0, 0.0)
+    out.push_f32_le((item.color / 65536 % 256).to_float() / 255.0 + 510.0 * drinks)
+    out.push_f32_le((item.color / 256 % 256).to_float() / 255.0 + 510.0 * over_drinks)
     out.push_f32_le((item.color % 256).to_float() / 255.0)
     # The ambient light and the glow together, never under -0.5; for an item
     # that takes no shade (std.gfx3d.112) as -1 less that, which is -1 or
