@@ -2479,8 +2479,8 @@ fn grassy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
     scene.light.shadows = false
     field := gfx3d.Grass(ground: land, at: gfx3d.v3(0.0, 0.0, 0.0), reach: 50.0)
     bare := gpu.render(scene, 256, 256)?
-    for round in 0..5
-        # The last round draws the world curved (`Grass.curve`): the blades
+    for round in 0..6
+        # Round 4 draws the world curved (`Grass.curve`): the blades
         # sink and their shadows stay those of the unsunk roots.
         mut grown := field
         if round == 4
@@ -2489,6 +2489,16 @@ fn grassy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         scene.light.shadows = round >= 3
         scene.wind = if round > 0 then gfx3d.v3(0.7, 0.0, 0.2) else gfx3d.v3(0.0, 0.0, 0.0)
         scene.time = round.to_float() * 0.9
+        # The last is in rain under a lamp (std.gfx3d.123): the blades and the
+        # ground under them darken, and neither mirrors the lamp.
+        if round == 5
+            scene.wetness = 1.0
+            scene.puddles = gfx3d.Puddles(amount: 0.6)
+            scene.light.points = [gfx3d.PointLight(
+                at: gfx3d.v3(32.0, 4.0, 40.0),
+                color: 0xffffff,
+                reach: 20.0,
+            )]
         scene.fog = if round == 2 then gfx3d.Fog(color: 0x8090a0, density: 0.03) else none
         a := gpu.render(scene, 256, 256)?
         b := cpu.render(scene, 256, 256)?
@@ -2521,6 +2531,9 @@ fn grassy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
             sent = times.blades
         print("grass (round {round}): {off} of 256 blocks differ {off < 8}, worst {worst}, {changed > 20000} drawn, {sent > 100000} sent")
     scene.grass = []
+    scene.wetness = 0.0
+    scene.puddles = none
+    scene.light.points = []
     scene.light.shadows = false
     scene.fog = none
     scene.wind = gfx3d.v3(0.0, 0.0, 0.0)

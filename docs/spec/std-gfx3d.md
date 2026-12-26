@@ -2460,7 +2460,12 @@ taken by how much grows there, the cover's alpha between its four nearest
 pixels (`Ground.cover_share`), so a path or bare earth of the cover keeps
 its colour, and so does a pixel outside every field's square or of a veil.
 A blade's foot, the colour blades sink to and their evened mean follow the
-same sums. A pixel finds its field through a grid of 8 by 8 cells over the
+same sums. In a wet scene (std.gfx3d.49) that ground, by the same share
+(`gfx3d.grass_lawn` gives both), holds no film of water, no puddle and no
+rings, and darkens by `WET_LEAF` (0.5) of what bare ground loses (`soaked`
+with `lawn:`); the blades darken as much and mirror nothing, so rain draws
+no line where they end. Blades under a roof (std.gfx3d.85) darken too.
+A pixel finds its field through a grid of 8 by 8 cells over the
 fields' squares (`Scene.lawn_grid`, written into `scene.grass_block`), not
 by a loop: where two fields' squares share a cell the first in
 `Scene.grass` has it. For a curved world (`Grass.curve`) the height is

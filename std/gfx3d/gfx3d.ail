@@ -2051,12 +2051,17 @@ pub fn soaked(
     gloss float,
     pool float = 1.0,
     leaf bool = false,
+    lawn float = 0.0,
 )(float, float, float)
     wet := wetness.max(0.0).min(1.0) * up.max(0.0).min(1.0)
     # A cut-out's normal points up where its leaves hang every way, so as a
     # film of water it would mirror the sun from all of a lawn (std.gfx3d.123).
     if leaf
         return (1.0 - WET_DARK * WET_LEAF * wet, shine, gloss)
+    # Ground under grass does as the grass on it, by its share.
+    if lawn > 0.0
+        _, glint, polish := soaked(wetness * (1.0 - lawn), up, shine, gloss, pool: pool)
+        return (1.0 - WET_DARK * wet * (1.0 - (1.0 - WET_LEAF) * lawn), glint, polish)
     # A film of water at first, standing water as `wet` nears 1.
     least := WET_GLOSS + (WET_POOL - WET_GLOSS) * wet * wet * wet * wet * pool
     (1.0 - WET_DARK * wet, shine + (WET_SHINE - shine).max(0.0) * wet, gloss + (least - gloss).max(0.0) * wet)
@@ -6826,7 +6831,15 @@ pub fn Scene.lawn_grid(self, grounds List[Ground])(float, float, float, List[int
 ## world drawn curved (`Grass.curve`) the height is measured from where
 ## the thing would stand in a flat one.
 pub fn grass_under(fields List[Grass], block List[float], grounds List[Ground], p Vec3) Vec3
-    ones := v3(1.0, 1.0, 1.0)
+    kept, _ := grass_lawn(fields, block, grounds, p)
+    kept
+
+## `grass_under` of `p`, and how much of the place is the field's ground, 0
+## to 1: the cover's share, less with the height over the ground. By that
+## share wet ground holds no film of water and darkens half as much, as the
+## blades on it do (std.gfx3d.123).
+pub fn grass_lawn(fields List[Grass], block List[float], grounds List[Ground], p Vec3)(Vec3, float)
+    ones := (v3(1.0, 1.0, 1.0), 0.0)
     cell := block[52]
     if cell <= 0.0
         return ones
@@ -6858,7 +6871,7 @@ pub fn grass_under(fields List[Grass], block List[float], grounds List[Ground], 
     on_ground := 1.0 - over * over * (3.0 - 2.0 * over)
     share := ground.cover_share(x, z) * on_ground
     beyond := v3(block[o + 37], block[o + 38], block[o + 39])
-    grass_ground(block[o + 27], beyond, away, block[o + 23] * 0.5, share)
+    (grass_ground(block[o + 27], beyond, away, block[o + 23] * 0.5, share), share)
 
 ## How much grows at `x`, `z` from the square's corner, 0 to 1: the cover's
 ## alpha between the middles of its four nearest pixels, 1 without a cover.
@@ -7013,11 +7026,13 @@ pub fn Scene.grass_blade(
     under := self.light.under()
     down := 0.5 - 0.5 * floor.y
     ambient := self.light.ambient + field.glow
+    # A wet blade darkens as the ground under it, with no shine (std.gfx3d.123).
+    dry := 1.0 - self.grass_wet() * floor.y
     lit := v3(
         ambient * sky.x - under.x * down + lambert * sun.x,
         ambient * sky.y - under.y * down + lambert * sun.y,
         ambient * sky.z - under.z * down + lambert * sun.z,
-    )
+    ).times(dry)
     linear := self.grade != none
     shade := 0.8 + 0.4 * shade_r
     mut tint := v3(cr, cg, cb)
@@ -7055,7 +7070,7 @@ pub fn Scene.grass_blade(
         sink.x * tint.x * (ambient * sky.x - under.x * down + level_light * sun.x),
         sink.y * tint.y * (ambient * sky.y - under.y * down + level_light * sun.y),
         sink.z * tint.z * (ambient * sky.z - under.z * down + level_light * sun.z),
-    )
+    ).times(dry)
     foot := v3(bare.x * under_grass.x, bare.y * under_grass.y, bare.z * under_grass.z)
     # A sinking blade ends as the ground there.
     ends := v3(
@@ -7373,6 +7388,10 @@ pub fn ground_words(grounds List[Ground])(List[u8], List[int])
         words.extend([0.to_u8(), 0.to_u8(), 0.to_u8(), 0.to_u8()])
     (words, starts)
 
+# The share of its light a blade on level ground loses in rain.
+fn Scene.grass_wet(self) float
+    WET_DARK * WET_LEAF * self.wetness.max(0.0).min(1.0)
+
 ## What a GPU's blade shader works from, as floats: the frame's part, then
 ## each field of `Scene.grass` in order (a field whose ground is missing has
 ## no blades). `seen` is the matrix to clip space, `eye` the renderer's eye
@@ -7382,7 +7401,7 @@ pub fn ground_words(grounds List[Ground])(List[u8], List[int])
 ## color and the exposure; the sky's light and the tone's number; what a
 ## surface facing down loses and the fog's density; the fog's color and
 ## start; its falloff, the gusts' ripple, steady part and share, and their
-## clock (`time * speed`); then room for more and, from float 64, for eight
+## clock (`time * speed`); at 53 what rain takes of a blade's light; then room for more and, from float 64, for eight
 ## places that press blades down. A field's part: `at` and the ground's size; the points
 ## across, the cells in a unit, where its heights start and where its cover
 ## does (under 0 for none); the cover's width and height, `height`, `width`;
@@ -7458,6 +7477,7 @@ pub fn Scene.grass_block(
     out[50] = origin_x
     out[51] = origin_z
     out[52] = cell
+    out[53] = self.grass_wet()
     for n, which in cells.enumerate()
         out[GRASS_GRID_AT + n / 4] += (which * (1 << (5 * (n % 4)))).to_float()
     for f, field in self.grass.enumerate()

@@ -357,9 +357,10 @@ SHADERS := """
     }
     // What a pixel keeps of its lit color where it lies on a field's ground
     // (std.gfx3d.115): gfx3d.grass_under of its place. g is
-    // gfx3d.Scene.grass_block, land the grounds' words.
-    static float3 lawn_kept(float3 p, device const float* g, device const uint* land) \{
-        float3 ones = float3(1.0);
+    // gfx3d.Scene.grass_block, land the grounds' words. w is how much of the
+    // place is the field's ground (gfx3d.grass_lawn).
+    static float4 lawn_kept(float3 p, device const float* g, device const uint* land) \{
+        float4 ones = float4(1.0, 1.0, 1.0, 0.0);
         float cell = g[52];
         if (cell <= 0.0) return ones;
         float gx = floor((p.x - g[50]) / cell);
@@ -424,7 +425,7 @@ SHADERS := """
         float near = close * close * (3.0 - 2.0 * close);
         float3 beyond = float3(g[o + 37], g[o + 38], g[o + 39]);
         float3 here = beyond + (float3(1.0 - g[o + 27]) - beyond) * near;
-        return ones + (here - ones) * share;
+        return float4(ones.xyz + (here - ones.xyz) * share, share);
     }
     /*SHADE*/
     fragment float4 mesh_f(V in [[stage_in]], bool front [[front_facing]],
@@ -576,6 +577,11 @@ SHADERS := """
                 open = clear * 0.25;
             }
         }
+        // The ground under grass (std.gfx3d.115); a veil is not ground. By
+        // its share it holds no water, as a leaf holds none.
+        float4 under_grass = float4(1.0, 1.0, 1.0, 0.0);
+        if ((fx_set & 4194304) != 0 && veil == 0) under_grass = lawn_kept(in.world, lawn, land);
+        float leafy = leaf ? 1.0 : under_grass.w;
         if ((fx_set & 2560) == 2560 && veil == 0) \{
             float2 spot = in.world.xz * f.extra.z;
             float wave = 0.65 * puddle_wave(spot) + 0.35 * puddle_wave(spot * 2.03 + float2(17.3, 5.1));
@@ -583,7 +589,7 @@ SHADERS := """
             float rest = 1.0 - saturate(f.extra.y);
             float rest4 = rest * rest * rest * rest;
             float from = 0.165 + 0.52 * rest + 0.315 * rest4 * rest4 * rest4 * rest4;
-            puddle = leaf ? 0.0 : smoothstep(from, from + 0.15, wave) * smoothstep(0.95, 0.99, lies) * open;
+            puddle = leaf ? 0.0 : smoothstep(from, from + 0.15, wave) * smoothstep(0.95, 0.99, lies) * open * (1.0 - leafy);
             n = normalize(mix(n, float3(0.0, 1.0, 0.0), puddle));
             // With puddles, water stands only in them.
             if (f.extra.y > 0.0) pool = puddle;
@@ -687,9 +693,9 @@ SHADERS := """
         }
         // Rain (std.gfx3d.49, gfx3d.soaked): sky.y is the wetness.
         wet = (fx_set & 512) != 0 ? min(max(f.sky.y, 0.0), 1.0) * open * min(max(n.y, 0.0), 1.0) : 0.0;
-        float film = leaf ? 0.0 : wet;
+        float film = wet * (1.0 - leafy);
         // A leaf darkens half as much (gfx3d.WET_LEAF).
-        if (leaf) wet *= 0.5;
+        wet *= 1.0 - 0.5 * leafy;
         shine += max(0.5 - shine, 0.0) * film;
         gloss += max(48.0 + 464.0 * film * film * film * film * pool - gloss, 0.0) * film;
         // Standing water's shine and gloss (std.gfx3d.82).
@@ -879,10 +885,7 @@ SHADERS := """
             mirrored += lead * tinted + around_light * material_around(coarse, around_at, lead);
             left *= 1.0 - metal;
         }
-        // The ground under grass (std.gfx3d.115); a veil is not ground.
-        float3 kept = float3(1.0);
-        if ((fx_set & 4194304) != 0 && veil == 0) kept = lawn_kept(in.world, lawn, land);
-        float3 done = saturate((base * left * (lit + added) + mirrored) * kept + given);
+        float3 done = saturate((base * left * (lit + added) + mirrored) * under_grass.xyz + given);
         // Grade (std.gfx3d.39): haze.z is the exposure, haze.w the tone, 0 for
         // none, 1 clamp, 2 Reinhard, 3 filmic.
         if ((fx_set & 16) != 0 && f.haze.w > 0.5) \{
@@ -895,7 +898,7 @@ SHADERS := """
                            + around_light * (material_around(coarse, around_at, deep_lead)
                                              - material_around(coarse, around_at, lead));
             }
-            float3 v = ((deep_base * left * (lit + added) + mirrors) * kept + pow(given, float3(2.2)))
+            float3 v = ((deep_base * left * (lit + added) + mirrors) * under_grass.xyz + pow(given, float3(2.2)))
                        * f.haze.z;
             if (f.haze.w > 2.5)
                 v = (v * (v * 2.51 + 0.03)) / (v * (v * 2.43 + 0.59) + 0.14);
@@ -1141,7 +1144,9 @@ SHADERS := """
         float lambert = (own * (1.0 - far_share) + level_light * far_share) * g[27] * sunlit;
         float down = 0.5 - 0.5 * ground_n.y;
         float3 sky_light = float3(g[32], g[33], g[34]) * g[o + 33] - float3(g[36], g[37], g[38]) * down;
-        float3 lit = sky_light + float3(g[28], g[29], g[30]) * lambert;
+        // A wet blade darkens as the ground under it (std.gfx3d.123).
+        float dry = 1.0 - g[53] * ground_n.y;
+        float3 lit = (sky_light + float3(g[28], g[29], g[30]) * lambert) * dry;
         bool graded = g[35] > 0.5;
         if (graded) tint = pow(tint, float3(2.2, 2.2, 2.2));
         float shade = 0.8 + 0.4 * shade_r;
@@ -1159,7 +1164,7 @@ SHADERS := """
         float3 low = mix(green_low * shade, ends, 1.0 - left) * tint;
         float3 high = mix(green_high * shade, ends, 1.0 - left) * tint;
         // The ground's own color and light, which a blade's foot starts at.
-        float3 lit_floor = sink * tint * (sky_light + float3(g[28], g[29], g[30]) * (level_light * g[27] * sunlit));
+        float3 lit_floor = sink * tint * (sky_light + float3(g[28], g[29], g[30]) * (level_light * g[27] * sunlit)) * dry;
         float floor_near = saturate(1.0 - away / max(g[o + 23] * 0.5, 0.001));
         float close_by_floor = floor_near * floor_near * (3.0 - 2.0 * floor_near);
         float3 foot = lit_floor * (1.0 + (beyond + ((1.0 - g[o + 27]) - beyond) * close_by_floor - 1.0) * grows);
