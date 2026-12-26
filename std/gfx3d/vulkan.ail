@@ -4839,7 +4839,15 @@ fn Vulkan.water_ready(mut self) ! VulkanError
 ## Makes now everything the first `w` by `h` frames of each of `scenes` would
 ## make: the target, the passes over the frame, the particles' pipelines and
 ## the lamps' for the sets of effects they use, those of all scenes at once.
-pub fn Vulkan.prepare(mut self, scenes List[gfx3d.Scene], w int, h int) ! VulkanError
+## With `enlarges`, a factor of `set_upscale` over 1 or a look that sharpens,
+## also the two passes of std.gfx3d.99.
+pub fn Vulkan.prepare(
+    mut self,
+    scenes List[gfx3d.Scene],
+    w int,
+    h int,
+    enlarges bool = false,
+) ! VulkanError
     if w <= 0 or h <= 0
         return VulkanError(why: "a picture needs a positive size")
     # A frame under way may read what another size takes the place of.
@@ -4850,6 +4858,8 @@ pub fn Vulkan.prepare(mut self, scenes List[gfx3d.Scene], w int, h int) ! Vulkan
     mut edges := List[int]()
     for n in 0..scenes.len()
         self.scene_ready(mut sets, mut cuts, mut edges, scenes[n], target)?
+    if enlarges or self.upscale > 1.0 or scenes.any(|scene| scene.sharpen_now(false) > 0.0)
+        _ := self.enlarging_ready()?
     self.sets_ready(sets, cuts, edges)?
 
 ## `prepare` for one scene, but for its sets of effects, whose pipelines it
@@ -7567,9 +7577,11 @@ fn Vulkan.drop_enlarging(mut self)
     made.h = 0
     self.enlarging = made
 
-## What enlarging `target` to `w` by `h` and sharpening it need, made anew
-## when a size changes.
-fn Vulkan.enlarged(mut self, target Target, w int, h int) Enlarging ! VulkanError
+## Makes what enlarging and sharpening keep at every size, the passes and their
+## pipelines, when it is not there yet, and with a window the overlay's.
+fn Vulkan.enlarging_ready(mut self) Enlarging ! VulkanError
+    if held := self.enlarging
+        return self.enlarging_shown(held)?
     mut made := Enlarging(
         pass: 0,
         last_pass: 0,
@@ -7589,52 +7601,70 @@ fn Vulkan.enlarged(mut self, target Target, w int, h int) Enlarging ! VulkanErro
         sets: [],
         readback: Block(buffer: 0, memory: 0, map: 0),
     )
-    if held := self.enlarging
-        if held.w == w
-            and held.h == h
-            and held.sw == target.w
-            and held.sh == target.h
-            and held.seen == target.views[1]
-            return held
-        made = held
-    else
-        made.pass = make_flat_pass(self.device, 37, 1, -1, 5)?
-        made.last_pass = make_flat_pass(self.device, 37, 1, -1, 6)?
-        made.over_pass = make_flat_pass(self.device, 37, 1, 6, 6)?
-        push_range := rec(12)
-        u32_at(push_range, 0, 0x11)
-        u32_at(push_range, 8, 128)
-        layouts := rec(8)
-        i64_at(layouts, 0, self.texture_layout)
-        a := info(30, 48)
-        u32_at(a, 20, 1)
-        i64_at(a, 24, layouts)
-        u32_at(a, 32, 1)
-        i64_at(a, 40, push_range)
-        cell := rec(8)
-        unsafe
-            check(vkCreatePipelineLayout(self.device, a, 0, cell), "vkCreatePipelineLayout")?
-        made.layout = take(cell)
-        release(push_range)
-        release(layouts)
-        release(a)
-        made.enlarge_pipeline = make_flat_pipeline(
-            self.device,
-            made.layout,
-            made.pass,
-            spirv.enlarge_fragment_words(),
-            1,
-            0,
-        )?
-        made.sharpen_pipeline = make_flat_pipeline(
-            self.device,
-            made.layout,
-            made.last_pass,
-            spirv.sharpen_fragment_words(),
-            1,
-            0,
-        )?
+    made.pass = make_flat_pass(self.device, 37, 1, -1, 5)?
+    made.last_pass = make_flat_pass(self.device, 37, 1, -1, 6)?
+    made.over_pass = make_flat_pass(self.device, 37, 1, 6, 6)?
+    push_range := rec(12)
+    u32_at(push_range, 0, 0x11)
+    u32_at(push_range, 8, 128)
+    layouts := rec(8)
+    i64_at(layouts, 0, self.texture_layout)
+    a := info(30, 48)
+    u32_at(a, 20, 1)
+    i64_at(a, 24, layouts)
+    u32_at(a, 32, 1)
+    i64_at(a, 40, push_range)
+    cell := rec(8)
+    unsafe
+        check(vkCreatePipelineLayout(self.device, a, 0, cell), "vkCreatePipelineLayout")?
+    made.layout = take(cell)
+    release(push_range)
+    release(layouts)
+    release(a)
+    made.enlarge_pipeline = make_flat_pipeline(
+        self.device,
+        made.layout,
+        made.pass,
+        spirv.enlarge_fragment_words(),
+        1,
+        0,
+    )?
+    made.sharpen_pipeline = make_flat_pipeline(
+        self.device,
+        made.layout,
+        made.last_pass,
+        spirv.sharpen_fragment_words(),
+        1,
+        0,
+    )?
     self.enlarging = made
+    self.enlarging_shown(made)?
+
+## `held` with the pipeline of the window's overlay over a sharpened frame.
+fn Vulkan.enlarging_shown(mut self, held Enlarging) Enlarging ! VulkanError
+    win := self.window else return held
+    if held.overlay_pipeline != 0
+        return held
+    mut made := held
+    made.overlay_pipeline = make_overlay_pipeline(
+        self.device,
+        win.layout,
+        made.over_pass,
+        one_sample: true,
+    )?
+    self.enlarging = made
+    made
+
+## What enlarging `target` to `w` by `h` and sharpening it need, made anew
+## when a size changes.
+fn Vulkan.enlarged(mut self, target Target, w int, h int) Enlarging ! VulkanError
+    mut made := self.enlarging_ready()?
+    if made.w == w
+        and made.h == h
+        and made.sw == target.w
+        and made.sh == target.h
+        and made.seen == target.views[1]
+        return made
     self.drop_enlarging()
     # Usage: transfer source 1, sampled 4, color attachment 0x10.
     one, one_memory, one_view := self.image(w, h, 37, 1, 0x14, 1)?
@@ -7724,15 +7754,7 @@ fn Vulkan.enlarge_frame(
         vkCmdEndRenderPass(cb)
     self.transition(frame, 5, 6, 0x20, 0x800, 0x80, 0x1000)
     if over
-        if win := self.window
-            if made.overlay_pipeline == 0
-                made.overlay_pipeline = make_overlay_pipeline(
-                    self.device,
-                    win.layout,
-                    made.over_pass,
-                    one_sample: true,
-                )?
-                self.enlarging = made
+        if self.window != none
             unsafe
                 i64_at(flat, 16, made.over_pass)
                 i64_at(flat, 24, made.frames[2])

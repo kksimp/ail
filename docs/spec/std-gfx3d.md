@@ -841,6 +841,10 @@ one; `prepare` makes several at once, and on Vulkan waits less than that sum;
 `renderer.prepare_all(scenes, w, h)` is `prepare` for each of `scenes`, but
 with the shaders of all their sets made at once, so a game that hands over
 its sets together waits less; the pipelines and the pictures are the same;
+the passes that enlarge and sharpen the finished frame (std.gfx3d.99) are made
+by `prepare` when a scene's look sharpens or after `set_upscale` with more
+than 1, by `prepare_all` always on Vulkan, and by both on Metal without
+MetalFX;
 with `AIL_3D_LATE_WARN=1`, a frame after the first `prepare` that had to make
 one names its effects on standard error, once for each set of them;
 on Vulkan `AIL_3D_COLD=N` changes the shaders' bytes and nothing else, so that
