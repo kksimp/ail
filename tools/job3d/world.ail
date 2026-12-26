@@ -18,7 +18,8 @@
 ## After `lit`, each of `sky` (drawn), `lampshadows` (the 4 nearest lamps), `halos`,
 ## `bounce`, `contact`, `shafts`, `patches` (the land's textures also in
 ## patches 8 times their size), `veils` (200 puffs of smoke that fade where
-## they meet the land), `water` (one rippled sheet over the land), `smooth`
+## they meet the land), `water` (one rippled sheet over the land; with `watermirror`, `foam`
+## and `waterwind` in the ways of std.gfx3d.120), `smooth`
 ## (each frame smoothed with the one before), `halfocclusion` (ambient
 ## occlusion worked out at half size), `look` (the frame's colors graded) and
 ## `eye` (the exposure follows how bright the frames come out) turns one more
@@ -26,7 +27,10 @@
 ## four a metal; `puddles` puts puddles on the wet ground (std.gfx3d.82), `rings` rings
 ## of raindrops in them (std.gfx3d.83), `reflections` makes them mirror
 ## the frame before (std.gfx3d.84), and `cover` keeps the rain off what lies
-## under something (std.gfx3d.85).
+## under something (std.gfx3d.85). `agx` or `neutral` takes that tone in place
+## of the filmic one (std.gfx3d.100), and `dither` breaks up bands (std.gfx3d.101).
+## `watermirror` has the water alone mirror the frame before; `allmirror` with it has shiny
+## solid things do so too, `keptframe` those and not the water. `up` looks at the sky alone.
 ## With `walkers` as well, 300 props spread over the land walk to and fro in
 ## every frame, as figures in a game do: what stands still is then all that a
 ## renderer can keep from the frame before.
@@ -234,6 +238,8 @@ fn main() ! render.RenderError
     mut cpus := List[float]()
     mut gpus := List[float]()
     mut copies := List[float]()
+    # The GPU's time in parts: shadows, opaque, see-through.
+    mut split := [0.0, 0.0, 0.0]
     mut draws := 0
     mut triangles := 0
     mut first := 0.0
@@ -386,6 +392,21 @@ fn main() ! render.RenderError
             casts: false,
             veil: scene.veils.len() - 1,
         ))
+        # And each way of std.gfx3d.120.
+        at := scene.veils.len() - 1
+        if extras.contains("keptframe")
+            # The frame kept for mirroring, but the water mirrors none of it.
+            scene.mirror_frame = gfx3d.MirrorFrame()
+        if extras.contains("watermirror")
+            scene.veils[at].mirror = true
+            if scene.mirror_frame == none
+                scene.mirror_frame = gfx3d.MirrorFrame(solids: extras.contains("allmirror"))
+        if extras.contains("foam")
+            scene.veils[at].foam = 0.4
+        if extras.contains("waterwind")
+            scene.veils[at].by_wind = true
+            if scene.wind == none
+                scene.wind = gfx3d.v3(0.8, 0.0, 0.4)
     if extras.contains("halfocclusion")
         # Ambient occlusion at half size (std.gfx3d.71).
         scene.occlusion = gfx3d.Occlusion(radius: 0.6, half: true)
@@ -393,6 +414,24 @@ fn main() ! render.RenderError
         # The exposure follows the frames' brightness (std.gfx3d.77).
         if g := scene.grade
             scene.grade = gfx3d.Grade(exposure: g.exposure, tone: g.tone, adapt: gfx3d.Adapt())
+    # The tones of std.gfx3d.100, in place of the filmic one.
+    if g := scene.grade
+        if extras.contains("agx")
+            scene.grade = gfx3d.Grade(exposure: g.exposure, tone: gfx3d.Tone.AgX, adapt: g.adapt)
+        elif extras.contains("neutral")
+            scene.grade = gfx3d.Grade(
+                exposure: g.exposure,
+                tone: gfx3d.Tone.Neutral,
+                adapt: g.adapt,
+            )
+    if extras.contains("dither")
+        if g := scene.grade
+            scene.grade = gfx3d.Grade(
+                exposure: g.exposure,
+                tone: g.tone,
+                adapt: g.adapt,
+                dither: true,
+            )
     if extras.contains("look")
         # The frame's colors graded (std.gfx3d.76).
         scene.look = gfx3d.Look(tint: 0xfff0e0, saturation: 1.15, contrast: 1.1, vignette: 0.3)
@@ -428,7 +467,7 @@ fn main() ! render.RenderError
                 (if extras.contains("close") then 9.0 else 14.0),
                 side / 2.0 + side * around * t.sin(),
             )
-            target := gfx3d.v3(side / 2.0, 0.0, side / 2.0)
+            mut target := gfx3d.v3(side / 2.0, 0.0, side / 2.0)
             if extras.contains("walkers")
                 for i in 0..300
                     n := chunks * chunks + i * 67
@@ -442,6 +481,9 @@ fn main() ! render.RenderError
                     if k % 4 == 0
                         scene.light.points[k].at.x += 0.4
                             * (f.to_float() * 0.37 + k.to_float()).sin()
+            if extras.contains("up")
+                # At the sky alone: what a frame costs whatever is in view.
+                target.y = 400.0
             # As a game does: the scene is kept, and only its camera moves.
             scene.camera = gfx3d.camera(eye, target, 60.0, w.to_float() / h.to_float())
             spent := frame(mut r, scene, w, h, dst)?
@@ -455,11 +497,16 @@ fn main() ! render.RenderError
                 cpus.push(times.cpu_ms)
                 gpus.push(times.gpu_ms else 0.0)
                 copies.push(times.copy_ms else 0.0)
+                split[0] += times.shadows_ms else 0.0
+                split[1] += times.opaque_ms else 0.0
+                split[2] += times.see_through_ms else 0.0
                 draws += times.draws
                 triangles += times.triangles
         print("first frame (hands over every mesh and picture): {first:.1} ms")
         print("frame on the clock: middle {middle(walls, 0.5):.2} ms, 95th in 100 {middle(walls, 0.95):.2}, worst {middle(walls, 1.0):.2}")
         print("renderer: cpu {mean(cpus):.2} ms, gpu {mean(gpus):.2} ms, {draws / frames} draws, {triangles / frames} triangles a frame")
+        timed := gpus.len().max(1).to_float()
+        print("renderer's gpu: shadows {split[0] / timed:.2}, opaque {split[1] / timed:.2}, see-through {split[2] / timed:.2}, copy {mean(copies):.2} ms")
         # What the frame takes that the renderer does not count: the wait for
         # the GPU beyond its own time, and the renderer's work before it starts
         # its clock (a copy of the scene for levels of detail is there).

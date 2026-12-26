@@ -298,6 +298,65 @@ are linear amounts. The sum is multiplied by `exposure`, fitted by `tone`
 background stays as given. Without a `grade` pictures are as before.
 *(ADR 1692)*
 
+**std.gfx3d.100** — `Tone.AgX` and `Tone.Neutral` fit the three channels
+together, so strong colored light goes to white where the tones of
+std.gfx3d.39 end in a bare primary. `curved(light, exposure, tone)` is the
+screen color of a linear one, `tone` being 4 or 5 as `Scene.graded` counts.
+With `v` the light times the exposure:
+
+- `AgX`: each channel becomes `0.8 v + s`, `s` the sum of the channels times
+  `AGX_SHARES` (sRGB's primaries moved a fifth of the way to its white); then
+  `x = clamp((log2(max(v, 1e-10)) - AGX_LOW) / AGX_STOPS, 0, 1)`, which is 10
+  powers of 2 below a grey of 0.18 to 6.5 above it; then the polynomial
+  `AGX_CURVE` of `x`; then the first step turned round and a clamp. That is
+  the screen value already: `1/2.2` is not applied.
+- `Neutral` is Khronos PBR Neutral: with `l` the least channel, at most 0.08,
+  `l - 6.25 l^2` is taken from each. Where the most of what is left, `p`, is
+  over 0.76, it becomes `n = 1 - 0.0576 / (p - 0.52)`, the color is scaled by
+  `n / p` and mixed with a grey of `n` by `1 - 1 / (0.15 (p - n) + 1)`. The
+  result is clamped and encoded as `v^(1/2.2)`. A surface color lit by a light
+  of 1 is so shown nearly as it was picked, a little darker.
+
+`untoned_color(c, exposure, tone)` turns every tone round for the mirrored
+frame (std.gfx3d.84), without the top 0.02. Everything else is as under
+std.gfx3d.39. Only shaders of a scene with one of the two hold their code
+(`EXTRA_CURVES`); the others are as before to the bit. *(ADR 1811)*
+
+```ail rules=std.gfx3d.100
+use std.gfx3d
+
+fn main()
+    lamp := gfx3d.v3(16.0, 0.3, 0.0)
+    for tone in [gfx3d.Tone.AgX, gfx3d.Tone.Neutral]
+        mut scene := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 0.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0), [], 0x000000)
+        scene.grade = gfx3d.Grade(tone: tone)
+        exposure, number := scene.graded()
+        seen := gfx3d.curved(lamp, exposure, number)
+        print("{number}: {seen.y > 0.4}")
+```
+
+**std.gfx3d.101** — With `Grade.dither`, false by default, the color a
+surface or the drawn sky comes to is cut to a whole number of 0 to 255 after
+adding `grain(x, y)`, from 0 to 1, where without it a half is added; `x` and
+`y` are the pixel. `grain` is `fract(52.9829189 * fract(0.06711056 x +
+0.00583715 y))`, whose mean over a few pixels is a half, so a slow change of
+color shows no bands and keeps its mean. The pattern is the same in every
+frame. A pixel moves by one level at most, by two where see-through items
+lie over each other or fog is added by the processor. Veils (std.gfx3d.68),
+particles, the background and the passes over the finished frame add none.
+`Scene.graded` gives the tone a quarter higher when the grade dithers. Only
+shaders of such a scene hold its code (`EXTRA_DITHER`). *(ADR 1812)*
+
+```ail rules=std.gfx3d.101
+use std.gfx3d
+
+fn main()
+    mut scene := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 0.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0), [], 0x000000)
+    scene.grade = gfx3d.Grade(dither: true)
+    print(scene.graded().1)
+    print(gfx3d.grain(3, 7) < 1.0)
+```
+
 **std.gfx3d.40** — `Scene.particles` are groups drawn after the items, in the
 list's order. Each `Particle` is a square of side `size` centered `at`, facing
 the camera, in its `color` and `alpha` times its group's `texture` (color and
@@ -328,13 +387,23 @@ bit. *(ADR 1709)*
 **std.gfx3d.42** — `scene.wind` is the direction the wind blows in and, as its
 length, how hard; `Instance.sway` is how far an item gives to it. A point of a
 swaying item, at `p` in the world, is drawn at `p` plus
-`wind * sway * h * (0.65 + 0.35 * sin(phase))`, where `h` is how far `p` is above
-or below the item's `at`, `phase` is `2.5 * scene.time - 1.5 * d`, and `d` is
-how far `p` lies along the wind's level direction, so gusts travel downwind and a
-mesh whose origin is where it is held (the foot of a blade, the top of hung
-cloth) stays fastened there. Shadows move with it; normals do not turn. Nothing
-sways without `wind`, or with a `sway` of 0. `scene.swayed(item, p)` is the
-moved point. *(ADR 1692)*
+`wind * sway * h * gust`, where `h` is how far `p` is above or below the item's
+`at` and `gust` is `1 - share + share * sin(phase)`, `phase` is
+`speed * scene.time - ripple * d`, and `d` is how far `p` lies along the wind's
+level direction, so gusts travel downwind and a mesh whose origin is where it is
+held (the foot of a blade, the top of hung cloth) stays fastened there. Shadows
+move with it; normals do not turn. Nothing sways without `wind`, or with a
+`sway` of 0. `scene.swayed(item, p)` is the moved point.
+
+`speed`, `ripple` and `share` are `scene.gusts`, a `Gusts`; `none`, the
+default, is `Gusts()`: 2.5 radians a second, 1.5 radians a unit and 0.35, so a
+gust is `6.28 / ripple` units from the next. `ripple` counts in tenths up to
+6.3 and `share` in hundredths from 0 to 1 (`Gusts.held`), on every renderer.
+`scene.gust(p)` is `gust` at a place for a `sway` above 0, a number without a
+unit from `1 - 2 * share` to 1, and 1 without wind: whatever else the wind
+moves reads it or the three numbers, so that it leans in the same gusts.
+`scene.gust_clock()` is what an item's record carries to a GPU.
+*(ADR 1692, ADR 1809)*
 
 **std.gfx3d.43** — `Light.shadow_steps` above 1, with a `shadow_reach`, shares
 the shadow map between that many squares around the camera's eye, 4 at most,
@@ -787,6 +856,66 @@ four `RIPPLES` (direction `(dx, dz)`, `crests`, `rate`, `part`) of
 * (dx, dz)` at the pixel's place `(x, z)` in the world (`ripple`), `time`
 being `Scene.time` and `span` at least 0.001. The ripples are meant for a
 surface that lies flat. *(ADR 1741)*
+
+**std.gfx3d.120** — Water (std.gfx3d.69) has three more ways, each a field of
+its `Veil` and off by default; `Scene.watery` says whether a scene uses one,
+and only then do the veils' shaders hold their code (`EXTRA_WATER`).
+
+- `mirror`, in a scene with a `mirror_frame` whose surfaces mirror the sky: the
+  water mirrors what is seen around it as std.gfx3d.84 has it, with these
+  differences. Its share is 1 whatever its gloss. The mirrored line is
+  followed through the depths of the opaque items of this frame, by this
+  frame's camera, and only the color is the frame before's, read where the
+  place found was in that frame; nothing is found when it was not in it. It
+  asks at `WATER_STEPS` (24) places, or on a line shorter than that in the
+  picture at `WATER_SPACING` (90) for each picture's height of its length,
+  rounded up, `WATER_FEWEST` (4) at least; at the same ones in every pixel
+  (`start` is a half) and none after the first that counts. It reads the color smoothed between the four nearest pixels, and its
+  share fades from 1 to 0 where the line goes by behind something, from half of
+  `thick + 0.03 * far` to all of it, and where the water is looked down at, from
+  `WATER_LEVEL` (0.45) to `WATER_DOWN` (0.6) in the cosine between its normal and
+  the direction to the eye; beyond that nothing is asked. With
+  `waves` the mirrored direction's height is taken without its sign, so that
+  the water does not mirror its bed.
+  With `MirrorFrame.solids` false only such water mirrors the
+  frame: solid surfaces look as they do with no `mirror_frame` and keep those
+  shaders (`EXTRA_FRAME` is not asked for). A floor that should mirror the
+  room, or wet ground, needs `solids`, which is the default.
+- `foam`, a depth: white foam (`FOAM_WHITE`) covers the share `foam_share` of
+  the pixel, `out` being the water's depth straight down (`gap` of
+  std.gfx3d.69 times the height of the direction to the eye) over `foam`,
+  held to 0 to 1. The share is the larger of an edge and of threads, times
+  `1 - smooth_step(0.6, 1, out)` and `FOAM_THICK` (0.75). Both come from two
+  smooth patterns of the kind std.gfx3d.82 uses, `FOAM_FINE` (3) and 1.4 times
+  that squares a unit, that drift past each other with `Scene.time`. With
+  `high` their mean and `apart` the distance between them, the edge is
+  `1 - smooth_step(0, 0.2, out + (0.5 - high) / 2)` times
+  `1 - 0.7 smooth_step(0, 0.4, apart)`: white in patches, with holes. The
+  threads run where the two are alike, `FOAM_THREAD (1 - out)²` wide in
+  `apart`, times `0.8 (1 - out) smooth_step(0.3, 0.7, high)`, so they break up
+  and thin out towards deep water;
+  far away they are drawn wider and as much fainter. Foam takes the place of
+  the water's color, of its shine and of what `deep` lets through, before
+  `meet`, `near` and `far`.
+- `by_wind`: the ripples run with `Scene.wind`. They are the four of
+  std.gfx3d.69 seen along the wind, all of them going downwind
+  (`wind_ripple`), and `waves` is multiplied by the wind's strength over the
+  ground times `Scene.gust` at the place (std.gfx3d.42). Without wind the
+  water lies still.
+
+*(ADR 1828)*
+
+```ail rules=std.gfx3d.120
+use std.gfx3d
+
+fn main()
+    mut scene := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 2.0, 8.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0), [], 0x90b0d0)
+    scene.light.mirror = 1.0
+    scene.mirror_frame = gfx3d.MirrorFrame()
+    scene.wind = gfx3d.v3(0.8, 0.0, 0.0)
+    scene.veils = [gfx3d.Veil(deep: 1.5, waves: 0.15, mirror: true, foam: 0.3, by_wind: true)]
+    print(scene.watery())
+```
 
 **std.gfx3d.70** — With `Scene.smoothing` set, a renderer keeps the frame it
 shows and the depths of its solid items, and the next frame of the same size
@@ -2113,7 +2242,7 @@ grade's look; a window's overlay is not in it. There is no frame before on
 the first frame, after the size changes, after a frame drawn without
 `mirror_frame`, and when `MirrorFrame.cut` is true, which a program sets
 for the frame after the camera jumps: those frames are as without
-`mirror_frame`. Veils (std.gfx3d.68) do not mirror the frame. A scene
+`mirror_frame`. A veil mirrors it only as std.gfx3d.120 has it. A scene
 without `mirror_frame` is drawn by shaders without this code
 (`EXTRA_FRAME`) and keeps no frame, as before to the bit; the renderers
 agree as closely as on the mirrored sky, except at the edges of what is
