@@ -4909,6 +4909,45 @@ fn flutter_leaves(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Ren
                 changed += 1
     say("leaf flutter: {off} of 65536 differ from the processor's {off < 3000}, {changed} moved {changed > 500}")
 
+## The colors of a mesh with heights of its own, which reach the vertex shader
+## packed into one number (std.gfx3d.114): the GPU's against the CPU's, for
+## leaves that hang still and leaves that shake. White, which the other checks
+## use, would not show colors rounded beside the packed number.
+fn stem_colors(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    colors := [
+        (0.36, 0.55, 0.17),
+        (0.62, 0.41, 0.13),
+        (0.88, 0.3, 0.07),
+        (0.97, 0.86, 0.44),
+        (0.12, 0.7, 0.64),
+        (0.55, 0.13, 0.9),
+    ]
+    for shakes in [false, true]
+        mut same := 0
+        mut worst := 0
+        for r, g, b in colors
+            mut leaf := gfx3d.box(2.0, 2.0, 2.0)
+            n := leaf.vertex_count()
+            for _ in 0..n
+                leaf.colors.extend([r, g, b])
+            leaf.sway = [leaf.positions[i * 3 + 1].max(0.0) for i in 0..n]
+            if shakes
+                leaf.flutter = [0.15 for _ in 0..n]
+            mesh := gpu.add_mesh(leaf)
+            _ := cpu.add_mesh(leaf)
+            scene := gfx3d.scene(
+                gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.0), gfx3d.v3(0.0, 0.0, 0.0), 45.0, 1.0),
+                [gfx3d.Instance(mesh: mesh, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xffffff)],
+                0x000000,
+            )
+            one := gpu.render(scene, 64, 64)?.pixel(32, 32)
+            two := cpu.render(scene, 64, 64)?.pixel(32, 32)
+            if near(one, two)
+                same += 1
+            for shift in [24, 16, 8]
+                worst = worst.max((((one >> shift) & 255) - ((two >> shift) & 255)).abs())
+        print("colors of {if shakes then "shaking" else "still"} leaves: {same} of {colors.len()} as the processor's, worst {worst} of 255 {same == colors.len()}")
+
 ## `Instance.shows` on the GPU (std.gfx3d.109): a box above the ground in the
 ## sun, for the eye alone, for the shadow alone and nowhere, against the same
 ## scene with the box as it is, without its shadow and without the box.
@@ -5883,6 +5922,7 @@ fn main() ! render.RenderError
     grassy(mut gpu, mut cpu)?
     swayed_stems(mut gpu, mut cpu)?
     flutter_leaves(mut gpu, mut cpu)?
+    stem_colors(mut gpu, mut cpu)?
     stepped(mut gpu, mut cpu)?
     levelled(mut gpu, mut cpu)?
     skylit(mut gpu, mut cpu)?
