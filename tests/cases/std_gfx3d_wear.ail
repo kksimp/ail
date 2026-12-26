@@ -238,6 +238,68 @@ fn main()
             out.push(most)
         print("a stride of {(angle * 57.3).round().to_int()} degrees: in the legs by under a millimetre: {out[0] < 1.0}; unchecked between chains over 20: {out[1] > 20.0}")
 
+    # Thighs and shins, with knees that bend and rise as at a walk, a jog and a
+    # run of 57 degrees: a knee in the middle of a link does not come through.
+    mut halves := List[wear.Limb]()
+    for x, thigh in [(0.08, 1), (-0.08, 2)]
+        halves.push(wear.Limb(
+            joint: thigh,
+            from: gfx3d.v3(x, 0.92, 0.0),
+            to: gfx3d.v3(x, 0.5, 0.0),
+            wide: 0.085,
+            narrow: 0.06,
+        ))
+        halves.push(wear.Limb(
+            joint: thigh + 20,
+            from: gfx3d.v3(x, 0.5, 0.0),
+            to: gfx3d.v3(x, 0.1, 0.0),
+            wide: 0.06,
+            narrow: 0.045,
+        ))
+    for name, angle, lift, bent, pace in [
+        ("walk", 0.45, 0.05, 0.9, 6.0),
+        ("jog", 0.6, 0.15, 1.3, 8.0),
+        ("run", 0.75, 0.25, 1.6, 9.0),
+    ]
+        mut air := chains.chains()
+        mut coat := wear.worn(mut air, garment, body, roots, rest, FIRST, limbs: halves)
+        mut most := 0.0
+        for f in 0..300
+            mut now := [gfx3d.identity() for _ in 0..23]
+            for leg in 0..2
+                x := 0.08 - 0.16 * leg.to_float()
+                p := f.to_float() / 60.0 * pace + leg.to_float() * 3.14159265
+                fold := (p - 0.8).cos() * 0.5 + 0.5
+                now[1 + leg] = hip(0.0 - p.sin() * angle - lift, gfx3d.v3(x, 0.92, 0.0))
+                now[21 + leg] = now[1 + leg].mul(hip(
+                    0.1 + bent * fold * fold,
+                    gfx3d.v3(x, 0.5, 0.0),
+                ))
+            coat.hang(mut air, now)
+            air.step(1.0 / 60.0, chains.Air(time: f.to_float() / 60.0))
+            coat.bend(air, mut now)
+            most = most.max(depth(hung.posed(now), halves, now))
+        print("knees at a {name}: in the legs by under 3 mm: {most < 3.0}")
+
+    # Cloth made inside a limb, as a tight sleeve is, is not pushed out of it.
+    mut snug := chains.chains()
+    mut sleeve := wear.worn(mut snug, garment, body, roots, rest, FIRST, limbs: [wear.Limb(
+        joint: 0,
+        from: gfx3d.v3(0.0, 1.0, 0.0),
+        to: gfx3d.v3(0.0, 0.4, 0.0),
+        wide: 0.4,
+        narrow: 0.4,
+    )])
+    mut flat := [gfx3d.identity() for _ in 0..3]
+    sleeve.hang(mut snug, flat)
+    snug.step(1.0 / 60.0, chains.Air())
+    sleeve.bend(snug, mut flat)
+    held := hung.posed(flat)
+    mut off := 0.0
+    for i in 0..held.vertex_count()
+        off = off.max(spot(held, i).minus(spot(hung, i)).length())
+    print("made inside a limb: stays within {(off * 1000.0).ceil().to_int()} mm")
+
     # A mesh with no joints, and a joint the pose does not have: the garment
     # hangs still and nothing is lost.
     mut loose := chains.chains()
