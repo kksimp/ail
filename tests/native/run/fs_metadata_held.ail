@@ -1,0 +1,20 @@
+# fs.metadata (std.fs.10) needs no right to read the file (ADR 1387). On Windows it opened the file for reading, so it
+# failed while another handle shared nothing. CreateFileA below holds the file that way; elsewhere it is just written.
+extern c "kernel32" fn CreateFileA(name *u8, access u32, share u32, sec *u8, disp u32, flags u32, template *u8) *u8
+
+fn main()
+    path := "ail_fs_metadata_held.txt"
+    fs.write_text(path, "hello") else err
+        print("write {err.kind}")
+        return
+    if (env.get("OS") else "") == "Windows_NT"
+        unsafe
+            # GENERIC_READ, no sharing, OPEN_EXISTING.
+            CreateFileA(mem.cstr(path), 2147483648, 0, mem.null(), 3, 128, mem.null())
+        text := fs.read_text(path) else ""
+        if text != ""
+            print("the file is not held")
+    m := fs.metadata(path) else err
+        print("meta {err.kind}")
+        return
+    print("{m.size} {m.is_dir}")
