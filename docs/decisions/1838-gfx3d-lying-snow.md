@@ -26,9 +26,11 @@ and a little blue, which the sky's light in shade makes more so. It is matte,
 and it wins over water, soak (ADR 1834) and puddles. A cut-out takes it in
 grains, so a leaf card never turns white as a whole.
 
-It shares the wet effect bit: the shaders that read it are those of a wet
-scene, and the number rides in a float of the frame block that the shafts of
-light leave unused. No effect bit is spent.
+The number rides in a float of the frame block that the shafts of light leave
+unused. It has an effect bit of its own, `EXTRA_SNOW`, only with the wet one
+(amended 2026-12-26). It shared the wet bit at first, and wet scenes without
+snow then paid 0.13 ms at 1440p on an RTX 3070, 0.4 ms where everything
+mirrors: the patterns were worked out for every pixel and multiplied by 0.
 
 ## Rejected
 
@@ -36,8 +38,7 @@ light leave unused. No effect bit is spent.
   on every mesh.
 - Thickness (moving vertices out): costs vertex work, and needs smooth
   meshes to look right.
-- A separate effect bit: only two are left. To be revisited if wet scenes
-  without snow pay more than 0.05 ms for the float read and branch-free work.
+- Sharing the wet effect bit: measured and undone, see above.
 - More on a crown's top than under it: the shader does not know an item's
   height; a later need would take a number per item.
 - Sparkle: too small to see at 1080p and it shimmers in motion.

@@ -905,7 +905,9 @@ fn mesh_fragment(
         lamps.bend_at = lamps.cloud_at + (if lamps.cloudy then 1 else 0)
         # Lying snow's (std.gfx3d.130), after those.
         lamps.snow_at = lamps.bend_at + (if lamps.watery then 1 else 0)
-        lamps.snowy = (extras & gfx3d.EXTRA_WET) != 0 and not veiled
+        lamps.snowy = (extras & gfx3d.EXTRA_WET) != 0
+            and (extras & gfx3d.EXTRA_SNOW) != 0
+            and not veiled
         lamps.many_at = lamps.snow_at + (if lamps.snowy then 1 else 0)
         # Depth from a picture of heights (std.gfx3d.125).
         lamps.relief = (extras & gfx3d.EXTRA_RELIEF) != 0 and not veiled and not layered
@@ -1136,6 +1138,8 @@ fn mesh_fragment(
     m.op(59, [in_v2, in_uv, 1])
     m.op(59, [in_v3, in_n, 1])
     takes := lit and mirrors and not veiled and (extras & gfx3d.EXTRA_WET) != 0
+    # Only a finish drinks the rain (std.gfx3d.126).
+    soaks := takes and lamps.finishes
     # 64, 32, 31 and 1 / 31 as bits, for the item's rain_code.
     take_k := [m.id() for _ in 0..4]
     # For what it drinks: 1 / 256, 256, 1 / 255, 1 / 0.4765, 0.5235, and how
@@ -1144,6 +1148,7 @@ fn mesh_fragment(
     if takes
         for k, bits in [0x42800000, 0x42000000, 0x41F80000, 0x3D042108].enumerate()
             m.op(43, [b.float_t, take_k[k], bits])
+    if soaks
         for k, v in [
             1.0 / 256.0,
             256.0,
@@ -1482,57 +1487,59 @@ fn mesh_fragment(
             whole := emit(mut m, 81, b.float_t, [emit(mut m, 61, b.v4, [in_color]), 3])
             drinks := emit(mut m, 12, b.float_t, [glsl, 8, whole])
             coded := emit(mut m, 131, b.float_t, [whole, drinks])
-            # What it drinks here (gfx3d.soak_at, std.gfx3d.126). GLSL.std.450
-            # Fract 10: an item with `shade` off has 65536 less.
-            in_256 := emit(mut m, 133, b.float_t, [drinks, drink_k[0]])
-            wraps := emit(mut m, 12, b.float_t, [glsl, 8, in_256])
-            firsts := emit(mut m, 133, b.float_t, [
-                emit(mut m, 131, b.float_t, [in_256, wraps]),
-                drink_k[1],
-            ])
-            seconds := emit(mut m, 133, b.float_t, [
-                emit(mut m, 12, b.float_t, [glsl, 10, emit(
-                    mut m,
-                    133,
-                    b.float_t,
-                    [wraps, drink_k[0]],
-                )]),
-                drink_k[1],
-            ])
-            reddish := emit(mut m, 169, b.float_t, [
-                has,
-                emit(mut m, 81, b.float_t, [texel, 0]),
-                b.zero,
-            ])
-            low := emit(mut m, 12, b.float_t, [
-                glsl,
-                43,
-                emit(mut m, 131, b.float_t, [b.one, emit(
-                    mut m,
-                    133,
-                    b.float_t,
-                    [reddish, drink_k[3]],
-                )]),
-                b.zero,
-                b.one,
-            ])
-            high := emit(mut m, 12, b.float_t, [
-                glsl,
-                43,
-                emit(mut m, 133, b.float_t, [
-                    emit(mut m, 131, b.float_t, [reddish, drink_k[4]]),
-                    drink_k[3],
-                ]),
-                b.zero,
-                b.one,
-            ])
-            soak = emit(mut m, 133, b.float_t, [
-                emit(mut m, 129, b.float_t, [
-                    emit(mut m, 133, b.float_t, [firsts, low]),
-                    emit(mut m, 133, b.float_t, [seconds, high]),
-                ]),
-                drink_k[2],
-            ])
+            soak = b.zero
+            if soaks
+                # What it drinks here (gfx3d.soak_at, std.gfx3d.126). GLSL.std.450
+                # Fract 10: an item with `shade` off has 65536 less.
+                in_256 := emit(mut m, 133, b.float_t, [drinks, drink_k[0]])
+                wraps := emit(mut m, 12, b.float_t, [glsl, 8, in_256])
+                firsts := emit(mut m, 133, b.float_t, [
+                    emit(mut m, 131, b.float_t, [in_256, wraps]),
+                    drink_k[1],
+                ])
+                seconds := emit(mut m, 133, b.float_t, [
+                    emit(mut m, 12, b.float_t, [glsl, 10, emit(
+                        mut m,
+                        133,
+                        b.float_t,
+                        [wraps, drink_k[0]],
+                    )]),
+                    drink_k[1],
+                ])
+                reddish := emit(mut m, 169, b.float_t, [
+                    has,
+                    emit(mut m, 81, b.float_t, [texel, 0]),
+                    b.zero,
+                ])
+                low := emit(mut m, 12, b.float_t, [
+                    glsl,
+                    43,
+                    emit(mut m, 131, b.float_t, [b.one, emit(
+                        mut m,
+                        133,
+                        b.float_t,
+                        [reddish, drink_k[3]],
+                    )]),
+                    b.zero,
+                    b.one,
+                ])
+                high := emit(mut m, 12, b.float_t, [
+                    glsl,
+                    43,
+                    emit(mut m, 133, b.float_t, [
+                        emit(mut m, 131, b.float_t, [reddish, drink_k[4]]),
+                        drink_k[3],
+                    ]),
+                    b.zero,
+                    b.one,
+                ])
+                soak = emit(mut m, 133, b.float_t, [
+                    emit(mut m, 129, b.float_t, [
+                        emit(mut m, 133, b.float_t, [firsts, low]),
+                        emit(mut m, 133, b.float_t, [seconds, high]),
+                    ]),
+                    drink_k[2],
+                ])
             held := emit(mut m, 12, b.float_t, [glsl, 8, emit(mut m, 129, b.float_t, [
                 emit(mut m, 133, b.float_t, [coded, take_k[0]]),
                 lamps.half,
@@ -1594,7 +1601,7 @@ fn mesh_fragment(
                         b.zero,
                     ])])
                 need = emit(mut m, 166, d.bool_t, [need, pooled])
-            if takes
+            if soaks
                 need = emit(mut m, 166, d.bool_t, [need, emit(
                     mut m,
                     186,
@@ -1627,7 +1634,7 @@ fn mesh_fragment(
             lamps.open = end_if(mut m, b.float_t, before, work, met, read, b.one)
             if takes
                 lamps.open = emit(mut m, 133, b.float_t, [lamps.open, taken])
-        if takes
+        if lamps.snowy
             # Lying snow (std.gfx3d.130, gfx3d.snow_share): where it lies it
             # wins over water, soak, gloss and the finishes' shine.
             flags_at := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [
@@ -1851,7 +1858,8 @@ fn mesh_fragment(
                 lamps.open = emit(mut m, 133, b.float_t, [lamps.open, clear_of])
             else
                 taken = emit(mut m, 133, b.float_t, [taken, clear_of])
-            soak = emit(mut m, 133, b.float_t, [soak, clear_of])
+            if soaks
+                soak = emit(mut m, 133, b.float_t, [soak, clear_of])
             shine = emit(mut m, 133, b.float_t, [shine, clear_of])
             if lamps.material
                 lamps.mat_metal = emit(mut m, 133, b.float_t, [lamps.mat_metal, clear_of])
@@ -2037,7 +2045,7 @@ fn mesh_fragment(
             b.one,
         ])
         mut spread := up
-        if takes
+        if soaks
             # What drinks is wet on every side (gfx3d.soak_share).
             spread = emit(mut m, 129, b.float_t, [up, emit(mut m, 133, b.float_t, [soak, emit(
                 mut m,
@@ -2046,7 +2054,7 @@ fn mesh_fragment(
                 [b.one, up],
             )])])
         wet = emit(mut m, 133, b.float_t, [wetness, spread])
-        if takes and lamps.finishes
+        if soaks
             # Wet fibres lie flat: cloth loses its shine.
             lamps.sheen = emit(mut m, 142, b.v3, [lamps.sheen, emit(mut m, 131, b.float_t, [
                 b.one,
@@ -2067,7 +2075,7 @@ fn mesh_fragment(
             leaf := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), b.zero])
             film = emit(mut m, 169, b.float_t, [
                 leaf,
-                if takes then emit(mut m, 133, b.float_t, [wet, soak]) else b.zero,
+                if soaks then emit(mut m, 133, b.float_t, [wet, soak]) else b.zero,
                 film,
             ])
             dims := if lamps.lawn then lawn_dimmed(mut m, b, lamps, wet) else wet
@@ -2075,7 +2083,7 @@ fn mesh_fragment(
                 leaf,
                 emit(mut m, 133, b.float_t, [
                     wet,
-                    if takes then emit(mut m, 129, b.float_t, [lamps.half, emit(
+                    if soaks then emit(mut m, 129, b.float_t, [lamps.half, emit(
                         mut m,
                         133,
                         b.float_t,
@@ -2090,7 +2098,7 @@ fn mesh_fragment(
             glsl,
             40,
             emit(mut m, 131, b.float_t, [
-                if takes then emit(mut m, 131, b.float_t, [lamps.half, emit(
+                if soaks then emit(mut m, 131, b.float_t, [lamps.half, emit(
                     mut m,
                     133,
                     b.float_t,
@@ -2105,7 +2113,7 @@ fn mesh_fragment(
         # WET_GLOSS to WET_POOL with the fourth power of `wet`.
         wet2 := emit(mut m, 133, b.float_t, [film, film])
         mut stands := emit(mut m, 133, b.float_t, [wet2, wet2])
-        if takes
+        if soaks
             # None stands on what drinks it.
             stands = emit(mut m, 133, b.float_t, [stands, emit(
                 mut m,
@@ -2145,7 +2153,7 @@ fn mesh_fragment(
                 40,
                 emit(mut m, 131, b.float_t, [
                     lamps.mat_rough,
-                    if takes then emit(mut m, 129, b.float_t, [lamps.matc[1], emit(
+                    if soaks then emit(mut m, 129, b.float_t, [lamps.matc[1], emit(
                         mut m,
                         133,
                         b.float_t,
@@ -2717,7 +2725,7 @@ fn mesh_fragment(
             thrice(mut m, b, lamps.waterc[0]),
             thrice(mut m, b, foam),
         ])
-    if takes
+    if lamps.snowy
         # Lying snow's color stands in for the surface's (std.gfx3d.130).
         white := emit(mut m, 80, b.v3, [lamps.snowc[5], lamps.snowc[6], lamps.snowc[7]])
         albedo = emit(mut m, 12, b.v3, [glsl, 46, albedo, white, thrice(mut m, b, lamps.snow)])
@@ -2747,7 +2755,7 @@ fn mesh_fragment(
 
         if mirrors
             left := emit(mut m, 131, b.float_t, [b.one, emit(mut m, 133, b.float_t, [
-                if takes then emit(mut m, 129, b.float_t, [lamps.sky[0], emit(
+                if soaks then emit(mut m, 129, b.float_t, [lamps.sky[0], emit(
                     mut m,
                     133,
                     b.float_t,
