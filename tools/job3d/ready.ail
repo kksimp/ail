@@ -95,7 +95,6 @@ fn unprepared(mut r render.Renderer, floor int, stem int) bool ! render.RenderEr
     scene.wetness = 0.6
     told := path.join(fs.temp_dir(), "ail-3d-late.txt")
     io.redirect_stderr(told, false)?
-    env.set("AIL_3D_LATE_WARN", "1")
     r.prepare(scene, W, H)?
     before, _ := r.pipelines_made()
     still := r.render(scene, W, H)?
@@ -113,7 +112,6 @@ fn unprepared(mut r render.Renderer, floor int, stem int) bool ! render.RenderEr
     print("a posed mesh not prepared: {after - ready} made in the frames")
     print("  the still one waited for none {ready == before}, the posed one is drawn posed {bent}")
     print("  the same picture before and after they are made {same}, none made later {settled == after}")
-    env.unset("AIL_3D_LATE_WARN")
     lines := (fs.read_text(told) else "").lines().filter(|line| line.contains("std.gfx3d.63"))
     fs.remove(told) else _
         print("  {told} stays")
@@ -182,7 +180,10 @@ fn in_turn() bool ! render.RenderError
     same
 
 fn main() ! render.RenderError | fs.IoError
+    # For `unprepared`; `open` reads it.
+    env.set("AIL_3D_LATE_WARN", "1")
     mut r := render.open()
+    env.unset("AIL_3D_LATE_WARN")
     print("ready: {r.backend()} {r.refused()}")
     if r.backend() != "vulkan" and r.backend() != "metal"
         return
