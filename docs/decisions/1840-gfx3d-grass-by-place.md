@@ -47,11 +47,16 @@ no soil at the feet of someone looking down.
 - **Low blades at the feet** are extra blades with their own numbers after
   the square's, within 3.5 units.
 - **Two blade shaders on the card.** One for fields whose ground has a
-  `growth`, made when a ground first has one, and one without that code. A
+  `growth`, and one without that code, both made when a scene first has grass. A
   field without a picture paid 0.07 to 0.10 ms at 1440p on an RTX 3070 for the
   code it skipped.
 - **Short grass shades its ground less and lies over more,** so a mown place
   does not open into dark gaps.
+- **Each ground has its own place in the buffer.** A world of plots that
+  follow the player sent all 16 again, 5.3 MB, for each new one: 3.9 ms of the
+  frame on a cloud box, 0.14 ms with only the new plot's 321 KB
+  (`tools/job3d/plots.ail`). A place let go rests two frames, so the frame
+  the GPU still draws keeps its words and nobody waits.
 
 ## Consequences
 

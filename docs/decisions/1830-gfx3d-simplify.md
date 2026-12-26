@@ -44,6 +44,11 @@ a number of triangles.
 
 ## Measured
 
+The first game to use it, The Living Chronicle, tried `off` 1 and 2 on six outfits in every pose. At real size 2 can't
+be told from 1 and has about half the triangles (a gown 1,531 and 615 at 113 and 41 pixels, a jacket 1,050 and 394), so
+2 is the advice; the default stays 1, which holds for any mesh. Left as known limits, seen only enlarged: a notch in a
+cloak's collar, a skirt through the lap of a sitting apron, trousers through a long jumper.
+
 The figure of `tools/job3d/coarser.ail` (53,328 triangles: folds, a belt, arms on joints, 540 cards of hair, a cape
 of two sides) gives 9,386, 4,968 and 1,620 triangles for 400, 120 and 40 pixels, in about 143 ms for all three on one
 core of a cloud machine. At those sizes the outline and the colors match in a rest pose, with bent arms and from

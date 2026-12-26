@@ -1,0 +1,35 @@
+## The box around wherever a pose takes a mesh (std.gfx3d.26) is the one its
+## eight corners give under each joint.
+
+use std.gfx3d
+
+## `p` moved by `m`.
+fn moved(m gfx3d.Mat4, p gfx3d.Vec3) gfx3d.Vec3
+    a := m.m
+    gfx3d.v3(
+        a[0] * p.x + a[4] * p.y + a[8] * p.z + a[12],
+        a[1] * p.x + a[5] * p.y + a[9] * p.z + a[13],
+        a[2] * p.x + a[6] * p.y + a[10] * p.z + a[14],
+    )
+
+fn main()
+    low := gfx3d.v3(-0.3, 0.1, -0.7)
+    high := gfx3d.v3(0.9, 1.3, 0.2)
+    mut pose := List[gfx3d.Mat4]()
+    for k in 0..23
+        n := k.to_float()
+        pose.push(gfx3d.Mat4(m: [(i.to_float() * 7.3 + n * 2.9).sin() * 1.5 for i in 0..16]))
+    mut lo := moved(pose[0], low)
+    mut hi := lo
+    for joint in pose
+        for corner in 0..8
+            x := if corner % 2 == 0 then low.x else high.x
+            y := if corner / 2 % 2 == 0 then low.y else high.y
+            z := if corner / 4 == 0 then low.z else high.z
+            p := moved(joint, gfx3d.v3(x, y, z))
+            lo = gfx3d.v3(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z))
+            hi = gfx3d.v3(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z))
+    a, b := gfx3d.posed_bounds(low, high, pose)
+    print("23 joints: the same box {a.x == lo.x and a.y == lo.y and a.z == lo.z and b.x == hi.x and b.y == hi.y and b.z == hi.z}")
+    c, d := gfx3d.posed_bounds(low, high, [])
+    print("no pose: the mesh's own {c.x == low.x and d.z == high.z}")

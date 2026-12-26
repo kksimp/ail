@@ -406,19 +406,66 @@ struct Shade
 
 ## The lamps' pipelines with the code of some of the effects in
 ## `gfx3d.Scene.lit_extras` (`mask`), so that a frame without an effect runs
-## shaders without its code. The set with every effect is made with the
-## lamps' first pipelines and draws any frame correctly; another set is made
-## by `Vulkan.prepare`, or one pipeline a frame from the first frame that
-## asks for it, which draws with the full set until its own is whole.
+## shaders without its code. A set draws any frame whose effects are among
+## its own correctly, so while one lacks a pipeline another stands in: in a
+## game that uses `Vulkan.prepare` the one with all it was told of (`Told`),
+## else the one with every effect, made with the lamps' first pipelines, until
+## the frames have made the set's own, one each.
 struct LitSet
     mask int
     ## Solid, see-through, layered, bent solid, bent see-through, then four
     ## for each shader as `Vulkan.painted` has them; 0 where one is not made
-    ## yet. Those for bent meshes wait for a scene that has one.
+    ## yet: each waits for an item that needs it (`lit_missing`).
     pipes List[int]
     ## Whether a frame was drawn with them yet: a driver may finish a pipeline
     ## at its first draw (`AIL_3D_SLOW_MS` reports it).
     drawn bool = false
+
+## What `Vulkan.prepare` was told of, all its scenes added together: a frame
+## that uses nothing else needs no pipeline that is not there.
+struct Told
+    ## Whether it was called. Until then a set with every effect is kept.
+    any bool = false
+    ## The effects, `gfx3d.EXTRA_*` added up.
+    mask int = 0
+    ## The kinds of item with no cut-off, by `lit_slot`, and those with one.
+    whole List[int] = []
+    holed List[int] = []
+    ## The veils: 0 for a mesh that does not bend, 1 for one that does, and
+    ## 2 more in a scene with water (std.gfx3d.120).
+    veils List[int] = []
+    ## Soft edges, and cut-outs that a pass of their depths may draw.
+    edges bool = false
+    cuts bool = false
+
+## Pipelines to make at once, each list without those that are there.
+struct Lacks
+    ## A set of effects and a place in it.
+    sets List[(int, int)] = []
+    ## A cut-out's own, with its set's effects, 0 for those all sets share.
+    cuts List[(Kind, int)] = []
+    ## The effects of a pair of soft edges.
+    edges List[int] = []
+    ## A veil's effects and whether its mesh bends.
+    veils List[(int, bool)] = []
+    ## A shader of the game's own and its place in `Vulkan.painted`.
+    paints List[(int, int)] = []
+
+## Whether a shader with the effects `mask` draws a frame that uses `used`.
+fn covers(mask int, used int) bool
+    (mask & used) == used
+
+## The set of `sets` with the fewest effects that has all of `mask` and a
+## pipeline at `slot`, -1 for none.
+fn cover(sets List[LitSet], mask int, slot int) int
+    mut best := -1
+    for i in 0..sets.len()
+        if covers(sets[i].mask, mask)
+            and slot < sets[i].pipes.len()
+            and sets[i].pipes[slot] != 0
+            and (best < 0 or sets[i].mask.count_ones() < sets[best].mask.count_ones())
+            best = i
+    best
 
 ## What ambient occlusion needs (std.gfx3d.45), made for the first frame that
 ## asks for it. Between the solid items and the rest of the frame it takes
@@ -601,6 +648,9 @@ pub struct Vulkan
     glows bool
     ## Whether it reads BC7 and BC5 pictures (std.gfx3d.110).
     pub blocks_ok bool
+    ## Whether it binds six, and so has the small normal maps that repeat
+    ## (std.gfx3d.135).
+    fines bool
     command int
     render_pass int
     layout int
@@ -633,12 +683,18 @@ pub struct Vulkan
     ## with it puts it in the layout it is read in before anything is drawn,
     ## since a lit shader's set names it from the frame's start.
     deep_new int = 0
+    ## Of `veil_kept`, those the frame being drawn uses.
     veil_pipes List[int] = []
-    ## The same two with water's code (std.gfx3d.120), made in the first frame
-    ## that has such a veil.
-    water_pipes List[int] = []
+    ## By their effects, water's code (std.gfx3d.120) among them.
+    veil_kept List[LitSet] = []
     ## The view at binding 11: the clouds' picture (std.gfx3d.124).
     cloud_view int = 0
+    ## What the solid items drew, for water to show (std.gfx3d.137): the image,
+    ## its memory and view, its size, and the view the shaders have.
+    under List[int] = []
+    under_w int = 0
+    under_h int = 0
+    under_view int = 0
     ## The frame before, for a scene that mirrors it (std.gfx3d.84): its
     ## image, memory and view, its size, the camera matrix it was drawn
     ## with, and the view at binding 8.
@@ -813,7 +869,7 @@ pub struct Vulkan
     ## any; the grounds by handle; and the squares of the frame being drawn.
     lawn Lawn? = none
     grounds List[gfx3d.Ground] = []
-    land_stale bool = false
+    land_changed List[int] = []
     ## The grass's floats and the grounds' words the lit shaders read now
     ## (std.gfx3d.115): the buffers, 0 for the zeros.
     lawn_read int = 0
@@ -846,13 +902,21 @@ pub struct Vulkan
     ## Which of `lit_sets` the frame being drawn uses; -1 for the pipelines
     ## with none of the effects.
     lit_now int = -1
-    ## The pipelines of the soft edges of cut-outs (std.gfx3d.113), made for
-    ## the first frame that draws one: for the set of effects `fringe_mask`,
-    ## a mesh that does not bend and one that does.
-    fringe_pipes List[int] = []
-    fringe_mask int = -1
+    ## The pipelines of the soft edges of cut-outs (std.gfx3d.113), by the
+    ## effects of their set, each a mesh that does not bend and one that does:
+    ## made by `prepare` or the first frame that draws one. And which of them
+    ## the frame being drawn uses.
+    fringe_kept List[LitSet] = []
+    fringe_now int = 0
     ## The height in pixels of the picture being drawn.
     fringe_tall float = 0.0
+    ## The set and the place in it of each pipeline the last frame drawn
+    ## wanted and that was not made yet.
+    lit_missing List[(int, int)] = []
+    ## What stands in for those in this frame: the set and the place in it, the
+    ## pipeline, and whether the set's own is to be made later.
+    lit_lent List[(int, int, int, bool)] = []
+    told Told
     ## The set for the items with no cut-off (std.gfx3d.25) in a scene that has
     ## cut-outs: the same effects, and a shader that throws no pixel away. -1
     ## for the pipelines made with the shading.
@@ -1054,7 +1118,18 @@ fn allocate(device int, physical int, requirements int, want int) int ! VulkanEr
 ## A host-visible, coherent buffer of `size` bytes for `usage`, mapped. One the
 ## CPU reads back asks for cached memory: without it a graphics card's memory is
 ## write-combined, and reading a frame out of it takes hundreds of milliseconds.
-fn block(device int, physical int, size int, usage int, read bool = false) Block ! VulkanError
+## With `near` it is in the graphics card's own memory where the CPU can write
+## there (all recent drivers have such a part, 256 MB or more): for what the
+## card reads every frame and the CPU seldom writes. From the computer's
+## memory it would cross the bus each time.
+fn block(
+    device int,
+    physical int,
+    size int,
+    usage int,
+    read bool = false,
+    near bool = false,
+) Block ! VulkanError
     # VkBufferCreateInfo.
     a := info(12, 56)
     i64_at(a, 24, size)
@@ -1071,7 +1146,12 @@ fn block(device int, physical int, size int, usage int, read bool = false) Block
     mut want := 6
     if read and has_memory(physical, read_u32(requirements, 16), 14)
         want = 14
-    memory := allocate(device, physical, requirements, want)?
+    mut memory := 0
+    # DEVICE_LOCAL is 1. When that part is full the computer's memory does.
+    if near and has_memory(physical, read_u32(requirements, 16), 7)
+        memory = allocate(device, physical, requirements, 7) else 0
+    if memory == 0
+        memory = allocate(device, physical, requirements, want)?
     release(requirements)
     mapped := rec(8)
     unsafe
@@ -1277,8 +1357,8 @@ fn make_layout(device int, textures int) int ! VulkanError
         check(vkCreatePipelineLayout(device, a, 0, cell), "vkCreatePipelineLayout")?
     take(cell)
 
-## How much farther the cut-outs' two passes put their depth, in the smallest
-## steps the depth can hold (see `Kind.CutColor`).
+## How much farther the cut-outs' two passes and their soft edges put their
+## depth, in the smallest steps the depth can hold (see `Kind.CutColor`).
 CUT_DEPTH_BIAS := 1.0
 
 ## What a mesh pipeline draws: solid items, see-through ones, or the depth of
@@ -1288,7 +1368,8 @@ enum Kind
     Clear
     ## The soft edge of a cut-out (std.gfx3d.113): the pixels its cutoff
     ## leaves out, blended by the alpha the shader writes, where nothing
-    ## as near is; no depth is written.
+    ## as near is; no depth is written. Pushed by `CUT_DEPTH_BIAS` as well, or
+    ## it would lie over its own cut-out where the depth went first.
     Fringe
     Map
     CutMap
@@ -1325,15 +1406,22 @@ struct Want
 ## The most tasks that ask the driver for pipelines at once.
 PIPE_TASKS := 8
 
-## Makes those of `wants` that no other task took, `next` being the first not
-## taken, until none is left: the place of each, the pipeline or 0, and why it
-## failed.
-fn make_some(device int, wants List[Want], next Atomic[int], fail int) List[(int, int, str)]
+## Makes those of `wants` that no other task took, in the order `turns`, of
+## which `next` is the first not taken, until none is left: the place of each,
+## the pipeline or 0, and why it failed.
+fn make_some(
+    device int,
+    wants List[Want],
+    turns List[int],
+    next Atomic[int],
+    fail int,
+) List[(int, int, str)]
     mut made := List[(int, int, str)]()
     while true
-        at := next.add(1)
-        if at >= wants.len()
+        turn := next.add(1)
+        if turn >= turns.len()
             break
+        at := turns[turn]
         if at == fail - 1
             made.push((at, 0, "std.gfx3d.63: AIL_3D_PIPE_FAIL={fail} refused pipeline {fail} of {wants.len()}"))
             continue
@@ -1359,19 +1447,22 @@ fn make_want(device int, w Want, at int)(int, int, str)
 
 ## The pipelines of `wants`, in their order, several made at once: nearly all
 ## of the time goes to the driver's compiler, which works on one core for each.
+## Those with the most effects take longest and go first, so that none of them
+## is begun last while the other cores have nothing left to do.
 ## When one fails, the others are waited for and destroyed, and the error is
 ## that of the first in the list, whichever task came to it. For a test,
 ## `AIL_3D_PIPE_FAIL=N`, read by `open`, refuses the Nth of each list.
 fn make_pipelines(device int, wants List[Want]) List[int] ! VulkanError
     fail := PIPE_FAIL.load()
     next := Atomic(0)
+    turns := [i for i in 0..wants.len()].sorted(by: |i| -wants[i].extras.count_ones())
     mut done := List[List[(int, int, str)]]()
     if wants.len() < 2
-        done.push(make_some(device, wants, next, fail))
+        done.push(make_some(device, wants, turns, next, fail))
     else
         group := TaskGroup[List[(int, int, str)]]()
         for _ in 0..wants.len().min(PIPE_TASKS)
-            group.add(spawn make_some(device, wants, next, fail))
+            group.add(spawn make_some(device, wants, turns, next, fail))
         done = group.wait_all() else err
             return VulkanError(why: "std.gfx3d.63: {err.message}")
     mut pipes := [0 for _ in wants]
@@ -1501,7 +1592,7 @@ fn make_pipeline(
     if clear
         # Front faces only: cull back 2; front is counter-clockwise (0).
         u32_at(raster, 32, 2)
-    if kind == Kind.CutDepth or kind == Kind.CutColor
+    if kind == Kind.CutDepth or kind == Kind.CutColor or kind == Kind.Fringe
         # depthBiasEnable and depthBiasConstantFactor: a few of the smallest
         # steps the depth can hold, away from the eye.
         u32_at(raster, 40, 1)
@@ -1785,7 +1876,9 @@ fn make_rain_pipeline(
     u32_at(a, 136, 0xFFFFFFFF)
     cell := rec(8)
     unsafe
+        began := time.mono_ns()
         check(vkCreateGraphicsPipelines(device, 0, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
+        pipe_made(began)
         vkDestroyShaderModule(device, vs, 0)
         vkDestroyShaderModule(device, fs_module, 0)
     for r in [
@@ -1885,7 +1978,7 @@ fn Vulkan.make_shower(self) Shower ! VulkanError
 ## Makes what rain is drawn with for the first frame with any, and puts the
 ## block and the shadow map's buffer into it.
 fn Vulkan.hold_rain(mut self, scene gfx3d.Scene, w int, h int) ! VulkanError
-    if scene.rain_drops() == 0
+    if scene.fallen() == 0
         return
     mut made := self.shower else self.make_shower()?
     mut texels := made.frame.buffer
@@ -1905,7 +1998,7 @@ fn Vulkan.hold_rain(mut self, scene gfx3d.Scene, w int, h int) ! VulkanError
 ## Draws the rain held into the pass being recorded, after the see-through
 ## things. How many streaks it drew.
 fn Vulkan.shower_down(self, cb int, scene gfx3d.Scene) int
-    count := scene.rain_drops()
+    count := scene.fallen()
     if count > 0
         if made := self.shower
             set := rec(8)
@@ -1948,16 +2041,17 @@ struct Lawn
     layout int
     set int
     pipeline int
-    ## The one of fields whose ground has a growth picture (std.gfx3d.132),
-    ## made once a ground has one: 0 before.
+    ## The one of fields whose ground has a growth picture (std.gfx3d.132).
     placed int
+    ## Both again for weather that differs by place, `placed` second
+    ## (gfx3d.Scene.grass_weathered): none until a scene has it.
+    weathered List[int]
     frame Block?
     frame_bytes int
     land Block?
     land_bytes int
-    ## How many grounds `land` holds, and where each one's words start.
-    held int
-    starts List[int]
+    ## Where each ground's words are in `land`.
+    places gfx3d.GroundPlaces
     ## The buffer bound as the sun's shadow map.
     shaded int
     ## A square is drawn as one indexed list of triangles: the index buffers
@@ -1967,14 +2061,16 @@ struct Lawn
 
 ## The pipeline of grass: a list of triangles, no vertex input, solid, seen
 ## from both sides, tested against the depth and writing it.
-## `by_place` is for fields whose ground has a growth picture.
+## `by_place` is for fields whose ground has a growth picture, `weathered`
+## for scenes with snow or a cover (gfx3d.Scene.grass_weathered).
 fn make_grass_pipeline(
     device int,
     layout int,
     render_pass int,
     by_place bool = false,
+    weathered bool = false,
 ) int ! VulkanError
-    vs := shader(device, spirv.grass_vertex_words(by_place: by_place))?
+    vs := shader(device, spirv.grass_vertex_words(by_place: by_place, weathered: weathered))?
     fs_module := shader(device, spirv.grass_fragment_words())?
     name := c_text("main")
     stages := rec(2 * 48)
@@ -2026,7 +2122,9 @@ fn make_grass_pipeline(
     u32_at(a, 136, 0xFFFFFFFF)
     cell := rec(8)
     unsafe
+        began := time.mono_ns()
         check(vkCreateGraphicsPipelines(device, 0, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
+        pipe_made(began)
         vkDestroyShaderModule(device, vs, 0)
         vkDestroyShaderModule(device, fs_module, 0)
     for r in [
@@ -2108,28 +2206,45 @@ fn Vulkan.make_lawn(self) Lawn ! VulkanError
         layout: layout,
         set: set,
         pipeline: make_grass_pipeline(self.device, layout, self.render_pass)?,
-        placed: 0,
+        placed: make_grass_pipeline(self.device, layout, self.render_pass, by_place: true)?,
+        weathered: [],
         frame: none,
         frame_bytes: 0,
         land: none,
         land_bytes: 0,
-        held: -1,
-        starts: [],
+        places: gfx3d.ground_places(),
         shaded: 0,
         index: [none, none, none],
         indexed: [0, 0, 0],
     )
 
+## The lawn with every pipeline `scene`'s grass is drawn with.
+fn Vulkan.lawn_ready(self, scene gfx3d.Scene) Lawn ! VulkanError
+    mut lawn := self.lawn else self.make_lawn()?
+    if scene.grass_weathered() and lawn.weathered.len() == 0
+        for by_place in [false, true]
+            lawn.weathered.push(
+                make_grass_pipeline(
+                    self.device,
+                    lawn.layout,
+                    self.render_pass,
+                    by_place: by_place,
+                    weathered: true,
+                )?,
+            )
+    lawn
+
 ## Keeps a ground for grass and returns its handle (std.gfx3d.95).
 pub fn Vulkan.add_ground(mut self, ground gfx3d.Ground) int
     self.grounds.push(ground)
+    self.land_changed.push(self.grounds.len() - 1)
     self.grounds.len() - 1
 
-## Puts `ground` in the place of the one `handle` names; the buffer of the
-## grounds is made anew at the next frame with grass.
+## Puts `ground` in the place of the one `handle` names; the next frame with
+## grass hands the GPU its words and no other ground's.
 pub fn Vulkan.set_ground(mut self, handle int, ground gfx3d.Ground)
     self.grounds[handle] = ground
-    self.land_stale = true
+    self.land_changed.push(handle)
 
 ## Picks the frame's squares of grass and copies what their shader reads to
 ## buffers of the GPU: the grounds when one was added, the frame's block
@@ -2149,31 +2264,32 @@ fn Vulkan.hold_grass(
     if self.lawn_tiles.len() == 0 and not scene.lawned()
         self.read_lawn(0, 0, 0, 0)?
         return
-    mut lawn := self.lawn else self.make_lawn()?
-    if lawn.held != self.grounds.len() or self.land_stale
-        self.land_stale = false
-        words, starts := gfx3d.ground_words(self.grounds)
-        if old := lawn.land
-            # The frame under way may still read the old one (std.gfx3d.64).
-            self.idle()?
-            unsafe
-                vkDestroyBuffer(self.device, old.buffer, 0)
-                vkFreeMemory(self.device, old.memory, 0)
-        # STORAGE_BUFFER is 0x20.
-        land := block(self.device, self.physical, words.len(), 0x20)?
-        copy_bytes(land.map, words)
-        self.bind_storage(lawn.set, 1, land.buffer, words.len())
-        lawn.land = land
-        lawn.land_bytes = words.len()
-        lawn.held = self.grounds.len()
-        lawn.starts = starts
-        if lawn.placed == 0 and self.grounds.any(|g| g.growth != none)
-            lawn.placed = make_grass_pipeline(
-                self.device,
-                lawn.layout,
-                self.render_pass,
-                by_place: true,
-            )?
+    mut lawn := self.lawn_ready(scene)?
+    lawn.places.turn()
+    if self.land_changed.len() > 0
+        if lawn.places.put(self.grounds, self.land_changed)
+            if old := lawn.land
+                # The frame under way may still read the old one (std.gfx3d.64).
+                self.idle()?
+                unsafe
+                    vkDestroyBuffer(self.device, old.buffer, 0)
+                    vkFreeMemory(self.device, old.memory, 0)
+            # STORAGE_BUFFER is 0x20.
+            size := lawn.places.room * 4
+            # Every blade's points and the lit ground read it in every frame.
+            made := block(self.device, self.physical, size, 0x20, near: true)?
+            self.bind_storage(lawn.set, 1, made.buffer, size)
+            lawn.land = made
+            lawn.land_bytes = size
+            self.land_changed = [n for n in 0..self.grounds.len()]
+        if land := lawn.land
+            for handle in self.land_changed
+                mut at := land.map + lawn.places.starts[handle] * 4
+                for part in self.grounds[handle].parts()
+                    unsafe
+                        _ := memmove(at, gpu_vec_addr(part), part.len())
+                    at += part.len()
+        self.land_changed = []
     # The sun's shadow map, read at each blade's root; without one the
     # grounds stand in its place and are not read.
     mut shadows := false
@@ -2193,11 +2309,12 @@ fn Vulkan.hold_grass(
         lawn.shaded = texels
     floats := scene.grass_block(
         self.grounds,
-        lawn.starts,
+        lawn.places.starts,
         scene.camera.view_proj,
         eye: self.eye_used,
         lm: if shadows then lm else none,
         slots: if shadows then gfx3d.shadow_slots(squares) else [],
+        rain: if shadows then gfx3d.rain_slot(scene.rain_square()) else [],
     )
     mut packed := List[u8]()
     packed.reserve(floats.len() * 4)
@@ -2209,8 +2326,9 @@ fn Vulkan.hold_grass(
             unsafe
                 vkDestroyBuffer(self.device, old.buffer, 0)
                 vkFreeMemory(self.device, old.memory, 0)
-        lawn.frame_bytes = packed.len() * 2
-        frame := block(self.device, self.physical, lawn.frame_bytes, 0x20)?
+        # Room for the most fields at once: no new buffer as fields come.
+        lawn.frame_bytes = LAWN_BLANK
+        frame := block(self.device, self.physical, lawn.frame_bytes, 0x20, near: true)?
         self.bind_storage(lawn.set, 0, frame.buffer, lawn.frame_bytes)
         lawn.frame = frame
     for tile in self.lawn_tiles
@@ -2232,7 +2350,7 @@ fn Vulkan.hold_grass(
                     vkDestroyBuffer(self.device, old.buffer, 0)
                     vkFreeMemory(self.device, old.memory, 0)
             # INDEX_BUFFER is 0x40.
-            made := block(self.device, self.physical, corners.len(), 0x40)?
+            made := block(self.device, self.physical, corners.len(), 0x40, near: true)?
             copy_bytes(made.map, corners)
             lawn.index[slot] = made
             lawn.indexed[slot] = most
@@ -2272,34 +2390,49 @@ fn Vulkan.record_grass(self, scene gfx3d.Scene, to_clip List[float])(int, int)
     if self.lawn_tiles.len() == 0
         return (0, 0)
     cb := self.command
-    push := rec(128)
+    # The push constants: the matrix, then 8 floats a square, packed in one
+    # list, for a list a number was most of the time a square took.
+    mut push := List[u8]()
+    push.reserve(64 + self.lawn_tiles.len() * 32)
     for i in 0..16
-        f32_at(push, i * 4, to_clip[i])
+        push.push_f32_le(to_clip[i])
+    for tile in self.lawn_tiles
+        push.push_f32_le(tile.tx.to_float())
+        push.push_f32_le(tile.tz.to_float())
+        push.push_f32_le(gfx3d.grass_seed(tile.tx, tile.tz).to_float())
+        push.push_f32_le((gfx3d.GRASS_FRAME_FLOATS + tile.field * gfx3d.GRASS_FIELD_FLOATS).to_float())
+        push.push_f32_le(tile.points.to_float())
+        push.push_f32_le(0.0)
+        push.push_f32_le(tile.first.to_float())
+        push.push_f32_le(tile.step.to_float())
+    floats := rec(64)
+    for k in 0..16
+        u32_at(floats, k * 4, push.u32_le(k * 4))
     sets := rec(8)
     i64_at(sets, 0, lawn.set)
+    weathered := scene.grass_weathered()
     mut points := 0
     mut bound := -1
     mut piped := 0
+    # Asked once a field, not for every square.
+    mut wanted_by := List[int]()
+    for field in scene.grass
+        by_place := field.ground >= 0
+            and field.ground < self.grounds.len()
+            and self.grounds[field.ground].growth != none
+        kind := if by_place then 1 else 0
+        wanted_by.push(if weathered then lawn.weathered[kind] elif by_place then lawn.placed else lawn.pipeline)
     unsafe
         vkCmdBindDescriptorSets(cb, 0, lawn.layout, 0, 1, sets, 0, 0)
-        for tile in self.lawn_tiles
-            by_place := self.grounds[scene.grass[tile.field].ground].growth != none
-            wanted := if by_place then lawn.placed else lawn.pipeline
+        vkCmdPushConstants(cb, lawn.layout, 0x11, 0, 64, floats)
+        for n, tile in self.lawn_tiles.enumerate()
+            wanted := wanted_by[tile.field]
             if wanted != piped
                 vkCmdBindPipeline(cb, 0, wanted)
                 piped = wanted
-            f32_at(push, 64, tile.tx.to_float())
-            f32_at(push, 68, tile.tz.to_float())
-            f32_at(push, 72, gfx3d.grass_seed(tile.tx, tile.tz).to_float())
-            f32_at(
-                push,
-                76,
-                (gfx3d.GRASS_FRAME_FLOATS + tile.field * gfx3d.GRASS_FIELD_FLOATS).to_float(),
-            )
-            f32_at(push, 80, tile.points.to_float())
-            f32_at(push, 88, tile.first.to_float())
-            f32_at(push, 92, tile.step.to_float())
-            vkCmdPushConstants(cb, lawn.layout, 0x11, 0, 128, push)
+            for k in 0..8
+                u32_at(floats, k * 4, push.u32_le(64 + n * 32 + k * 4))
+            vkCmdPushConstants(cb, lawn.layout, 0x11, 64, 32, floats)
             slot := if tile.points >= 9 then 0 elif tile.points >= 5 then 1 else 2
             if slot != bound
                 if held := lawn.index[slot]
@@ -2308,7 +2441,7 @@ fn Vulkan.record_grass(self, scene gfx3d.Scene, to_clip List[float])(int, int)
                 bound = slot
             vkCmdDrawIndexed(cb, tile.count * (tile.points - 2) * 3, 1, 0, 0, 0)
             points += tile.points * tile.count
-    release(push)
+    release(floats)
     release(sets)
     (self.lawn_tiles.len(), points)
 
@@ -2696,13 +2829,15 @@ pub fn open() Vulkan ! VulkanError
     pipeline := make_pipeline(device, layout, render_pass, Kind.Solid, false)?
     clear_pipeline := make_pipeline(device, layout, render_pass, Kind.Clear, false)?
     Vulkan(
+        told: Told(),
         device: device,
         queue: queue,
         physical: physical,
         blocks_ok: blocks_ok,
         name: name,
         cpu: kind == 4,
-        glows: binds_five(physical),
+        glows: binds(physical, 5),
+        fines: binds(physical, 6),
         command: command,
         render_pass: render_pass,
         layout: layout,
@@ -2753,15 +2888,15 @@ pub fn open() Vulkan ! VulkanError
         timings: none,
     )
 
-## Whether `physical` binds at least five descriptor sets at once:
+## Whether `physical` binds at least `least` descriptor sets at once:
 ## VkPhysicalDeviceLimits.maxBoundDescriptorSets, of which four are sure.
-fn binds_five(physical int) bool
+fn binds(physical int, least int) bool
     props := rec(1040)
     unsafe
         vkGetPhysicalDeviceProperties(physical, props)
     sets := read_u32(props, 360)
     release(props)
-    sets >= 5
+    sets >= least
 
 ## An image, its memory and its view. `aspect` is 1 for color, 2 for depth.
 fn Vulkan.image(
@@ -2811,6 +2946,7 @@ fn Vulkan.image(
 
 fn Vulkan.drop_target(mut self)
     self.drop_glass()
+    self.drop_under()
     self.drop_creases()
     self.drop_glow()
     self.drop_beams(false)
@@ -2859,6 +2995,39 @@ fn Vulkan.drop_glass(mut self)
     self.glass = []
     self.glass_vp = none
     self.glass_view = 0
+
+fn Vulkan.drop_under(mut self)
+    if self.under.len() == 3
+        unsafe
+            vkDestroyImageView(self.device, self.under[2], 0)
+            vkDestroyImage(self.device, self.under[0], 0)
+            vkFreeMemory(self.device, self.under[1], 0)
+    self.under = []
+    self.under_view = 0
+
+## Keeps what the solid items drew into the picture that water reads
+## (std.gfx3d.137), between two passes of the frame.
+fn Vulkan.keep_under(self)
+    t := self.target else return
+    if self.under.len() != 3
+        return
+    # VkImageResolve: both layers, no offsets, the size.
+    region := rec(68)
+    u32_at(region, 0, 1)
+    u32_at(region, 12, 1)
+    u32_at(region, 28, 1)
+    u32_at(region, 40, 1)
+    u32_at(region, 56, t.w)
+    u32_at(region, 60, t.h)
+    u32_at(region, 64, 1)
+    # Stages: fragment shader 0x80, color output 0x400, transfer 0x1000.
+    self.transition(t.images[0], 2, 6, 0x100, 0x800, 0x400, 0x1000)
+    self.transition(self.under[0], 0, 7, 0, 0x1000, 0x80, 0x1000)
+    unsafe
+        vkCmdResolveImage(self.command, t.images[0], 6, self.under[0], 7, 1, region)
+    self.transition(self.under[0], 7, 5, 0x1000, 0x20, 0x1000, 0x80)
+    self.transition(t.images[0], 6, 2, 0, 0x180, 0x1000, 0x400)
+    release(region)
 
 ## A window's overlay drawn over the finished frame, after the copy for
 ## mirroring was taken, so that the next frame mirrors none of it.
@@ -3005,7 +3174,7 @@ fn Vulkan.sized(mut self, w int, h int) Target ! VulkanError
     self.drop_target()
     # Usage: transfer source 1, color attachment 0x10, depth attachment 0x20.
     # Sampled 4 too: bloom reads the color (std.gfx3d.46).
-    c, cm, cv := self.image(w, h, 37, 4, 0x14, 1)?
+    c, cm, cv := self.image(w, h, 37, 4, 0x15, 1)?
     # Transfer destination 2 and sampled 4 too: smoothing over frames reads
     # the frame and writes it back (std.gfx3d.70).
     r, rm, rv := self.image(w, h, 37, 1, 0x17, 1)?
@@ -3255,6 +3424,8 @@ pub fn Vulkan.replace_texture(mut self, handle int, tex gfx3d.Texture) ! VulkanE
         self.sky_view = 0
     if old[2] == self.back_view
         self.back_view = 0
+    if old[2] == self.under_view
+        self.under_view = 0
     if old[2] == self.cloud_view
         self.cloud_view = 0
     size := tex.levels[0]
@@ -3641,6 +3812,7 @@ fn Vulkan.fill_order(mut self, scene gfx3d.Scene)
     pictures := self.textures.len() - 1
     had := self.order.len()
     mut q := 0
+    mut laid := List[int]()
     mut clear := List[int]()
     for n in 0..scene.items.len()
         on := scene.items[n].mesh
@@ -3651,12 +3823,23 @@ fn Vulkan.fill_order(mut self, scene gfx3d.Scene)
         if self.pictures_late and not scene.items[n].pictured(pictures)
             continue
         if scene.items[n].clear()
-            clear.push(n)
+            # A mark has a veil: only here is it asked, not of every item.
+            if scene.is_laid(n)
+                laid.push(n)
+            else
+                clear.push(n)
             continue
         if q >= had
             self.order.push(n)
         else
             self.order[q] = n
+        q += 1
+    # Marks lie on the solid items, in the order they are listed.
+    for w in 0..laid.len()
+        if q >= had
+            self.order.push(laid[w])
+        else
+            self.order[q] = laid[w]
         q += 1
     if clear.len() > 0
         clear.sort(by: |i| 0.0 - scene.camera.depth_of(scene.items[i].at))
@@ -4039,7 +4222,8 @@ fn Vulkan.bind_view(self, set int, binding int, view int)
     release(write)
     release(image_info)
 
-## Makes what shadows and lamps need, and the set with every effect.
+## Makes what shadows and lamps need, and unless `prepare` said which effects
+## there will be, the set with every one.
 fn Vulkan.make_shade(mut self) Shade ! VulkanError
     size := gfx3d.SHADOW_SIZE
     pass := make_map_pass(self.device)?
@@ -4073,7 +4257,12 @@ fn Vulkan.make_shade(mut self) Shade ! VulkanError
     # Binding 11 is the clouds' picture (std.gfx3d.124).
     # Bindings 12 and 13 are the grass's floats and the grounds' words, for the
     # ground under grass (std.gfx3d.115).
-    bindings := rec(12 * 24)
+    # Binding 14 is what lies under water (std.gfx3d.137).
+    bindings := rec(13 * 24)
+    u32_at(bindings, 288, 14)
+    u32_at(bindings, 292, 1)
+    u32_at(bindings, 296, 1)
+    u32_at(bindings, 300, 0x10)
     u32_at(bindings, 264, 11)
     u32_at(bindings, 268, 1)
     u32_at(bindings, 272, 1)
@@ -4123,7 +4312,7 @@ fn Vulkan.make_shade(mut self) Shade ! VulkanError
     u32_at(bindings, 56, 1)
     u32_at(bindings, 60, 1)
     set_info := info(32, 32)
-    u32_at(set_info, 20, 12)
+    u32_at(set_info, 20, 13)
     i64_at(set_info, 24, bindings)
     layout_cell := rec(8)
     unsafe
@@ -4161,15 +4350,17 @@ fn Vulkan.make_shade(mut self) Shade ! VulkanError
     u32_at(push_range, 0, 0x11)
     u32_at(push_range, 8, 128)
     # The color picture, the frame's buffers, then the normal, roughness and
-    # emissive maps; a device that binds only four sets has no emissive maps.
-    sets_of := rec(40)
+    # emissive maps, and the small normal map; a device that binds only four
+    # sets has no emissive maps, and one that binds five no small ones.
+    sets_of := rec(48)
     i64_at(sets_of, 0, self.texture_layout)
     i64_at(sets_of, 8, set_layout)
     i64_at(sets_of, 16, self.texture_layout)
     i64_at(sets_of, 24, self.texture_layout)
     i64_at(sets_of, 32, self.texture_layout)
+    i64_at(sets_of, 40, self.texture_layout)
     pipeline_layout := info(30, 48)
-    u32_at(pipeline_layout, 20, if self.glows then 5 else 4)
+    u32_at(pipeline_layout, 20, if self.fines then 6 elif self.glows then 5 else 4)
     i64_at(pipeline_layout, 24, sets_of)
     u32_at(pipeline_layout, 32, 1)
     i64_at(pipeline_layout, 40, push_range)
@@ -4225,24 +4416,20 @@ fn Vulkan.make_shade(mut self) Shade ! VulkanError
     # With the lamps' first pipelines, those with every effect, so that no
     # later frame waits for them (see `LitSet`), and the veils'.
     veils := wants.len()
-    for bends in [false, true]
-        wants.push(Want(
-            layout: layout,
-            render_pass: lights,
-            kind: Kind.Veil,
-            shadows: true,
-            lit: true,
-            bends: bends,
-            glows: self.glows,
-            extras: LIT_FULL,
-        ))
-    full := self.lit_set(LIT_FULL)
-    lacks := self.lit_lacks(full, true)
+    mut full := 0
+    mut lacks := List[int]()
+    if not self.told.any
+        for bends in [false, true]
+            wants.push(self.veil_want(layout, LIT_FULL, bends))
+        full = self.lit_set(LIT_FULL)
+        # A shader's of the game's own wait for an item with it.
+        lacks = self.lit_lacks(full).filter(|n| n < 5)
     whole := wants.len()
     for n in lacks
         wants.push(self.set_want(layout, LIT_FULL, n))
     pipes := make_pipelines(self.device, wants)?
-    self.veil_pipes = [pipes[veils], pipes[veils + 1]]
+    if not self.told.any
+        self.veil_kept.push(LitSet(mask: LIT_FULL, pipes: pipes[veils..veils + 2]))
     for i, n in lacks.enumerate()
         self.lit_sets[full].pipes[n] = pipes[whole + i]
     self.slow_pipes += lacks.len()
@@ -4304,7 +4491,7 @@ fn lit_want(
 ## The frame block of lamps: the eye, the flags, 32 point lights and the fog's
 ## color and start, density and falloff, down to the three vectors of the
 ## shafts of light and the eight of the veils.
-LAMP_BYTES := 3008
+LAMP_BYTES := 3296
 
 ## After them, `gfx3d.many_block` (std.gfx3d.87).
 MANY_BYTES := gfx3d.MANY_FOURS * 16
@@ -4317,33 +4504,44 @@ fn Vulkan.shading(mut self) Shade ! VulkanError
     self.shade = made
     made
 
-## Builds the pipelines of the shader with `code` (std.gfx3d.41).
-pub fn Vulkan.add_shader(mut self, code List[int]) ! VulkanError
-    made := self.shading()?
-    mut wants := List[Want]()
-    for bends in [false, true]
-        for kind in [Kind.Solid, Kind.Clear]
-            wants.push(lit_want(
-                made.layout,
-                self.render_pass,
-                kind,
-                self.glows,
-                bends: bends,
-                paint: code,
-            ))
-    # With them the four of the set with every effect.
+## Keeps the shader with `code` (std.gfx3d.41). Its pipelines are made for the
+## first scene given to `prepare`, or the first frame, with an item of it.
+pub fn Vulkan.add_shader(mut self, code List[int])
     self.codes.push(code)
-    full := self.lit_set(LIT_FULL)
-    lacks := self.lit_lacks(full, true)
-    for n in lacks
-        wants.push(self.set_want(made.layout, LIT_FULL, n))
-    pipes := make_pipelines(self.device, wants) else err
-        _ := self.codes.pop()
-        return err
-    self.painted.push(pipes[0..4])
-    for i, n in lacks.enumerate()
-        self.lit_sets[full].pipes[n] = pipes[4 + i]
-    self.slow_pipes += lacks.len()
+    self.painted.push([0, 0, 0, 0])
+
+## Makes at once the pipelines that the items in `kinds` need, each a shader
+## of the game's own and its place in `painted`: that one, and without a
+## `prepare` the one of the set with every effect, which stands in for those
+## of the others.
+fn Vulkan.paint_ready(mut self, kinds List[(int, int)]) ! VulkanError
+    mut lacks := Lacks(paints: kinds.filter(|one| self.painted[one.0][one.1] == 0))
+    if not self.told.any and lacks.paints.len() > 0
+        _ := self.shading()?
+        full := self.lit_set(LIT_FULL)
+        _ := self.lit_lacks(full)
+        for one in lacks.paints
+            self.lit_wanted(mut lacks.sets, full, 5 + 4 * one.0 + one.1)
+    self.make_lacks(lacks)?
+
+fn Vulkan.paint_want(self, layout int, one (int, int)) Want
+    lit_want(
+        layout,
+        self.render_pass,
+        if one.1 % 2 == 1 then Kind.Clear else Kind.Solid,
+        self.glows,
+        bends: one.1 >= 2,
+        paint: self.codes[one.0],
+    )
+
+## Adds to `kinds` what `paint_ready` has to know of `item`.
+fn paint_kind(mut kinds List[(int, int)], item gfx3d.Instance, bends bool, shaders int)
+    at := item.shader else return
+    if at >= shaders
+        return
+    one := (at, (if bends then 2 else 0) + (if item.alpha < 1.0 then 1 else 0))
+    if not kinds.contains(one)
+        kinds.push(one)
 
 ## The bytes of the zeros that stand for the grass's floats and the grounds'
 ## words: as many floats as `Scene.grass_block` is long at most.
@@ -4376,6 +4574,13 @@ LIT_FULL := gfx3d.EXTRA_LAWN
     + gfx3d.EXTRA_CLOUDS
     + gfx3d.EXTRA_STRAND
     + gfx3d.EXTRA_RELIEF
+    + gfx3d.EXTRA_BEADS
+    + gfx3d.EXTRA_SNOW
+    + gfx3d.EXTRA_FINE
+
+## The effects of `mask` that this device has the bindings for.
+fn Vulkan.able(self, mask int) int
+    if self.fines then mask else mask - (mask & gfx3d.EXTRA_FINE)
 
 ## Where in `lit_sets` the set of `mask` is, added empty when it is new.
 fn Vulkan.lit_set(mut self, mask int) int
@@ -4385,15 +4590,15 @@ fn Vulkan.lit_set(mut self, mask int) int
     self.lit_sets.push(LitSet(mask: mask, pipes: []))
     self.lit_sets.len() - 1
 
-## Which pipelines the set `at` still lacks, by their places in it: those for
-## bent meshes only when it `bends`.
-fn Vulkan.lit_lacks(mut self, at int, bends bool) List[int]
+## Which pipelines the set `at` still lacks, by their places in it, with room
+## made for all of them.
+fn Vulkan.lit_lacks(mut self, at int) List[int]
     wanted := 5 + 4 * self.codes.len()
     while self.lit_sets[at].pipes.len() < wanted
         self.lit_sets[at].pipes.push(0)
     mut lacks := List[int]()
     for n in 0..wanted
-        if self.lit_sets[at].pipes[n] == 0 and (bends or not for_bent(n))
+        if self.lit_sets[at].pipes[n] == 0
             lacks.push(n)
     lacks
 
@@ -4414,30 +4619,103 @@ fn Vulkan.set_want(self, layout int, mask int, n int) Want
         glows: self.glows,
         layered: n == 2,
         paint: if n < 5 then [] else self.codes[(n - 5) / 4],
-        extras: mask,
+        extras: self.able(mask),
     )
 
-## Makes up to `most` of the pipelines the set `at` still lacks, and says
-## whether it has all a frame needs: those for bent meshes only when it
-## `bends`.
-fn Vulkan.build_lit(mut self, at int, most int, bends bool) bool ! VulkanError
+## Makes the pipelines of the set `at` in the places `slots`, all at once.
+fn Vulkan.build_lit(mut self, at int, slots List[int]) ! VulkanError
+    if slots.len() == 0
+        return
     made := self.shading()?
-    lacks := self.lit_lacks(at, bends)
-    if lacks.len() == 0
-        return true
     mask := self.lit_sets[at].mask
-    now := lacks.len().min(most)
     mut wants := List[Want]()
-    for i in 0..now
-        wants.push(self.set_want(made.layout, mask, lacks[i]))
+    for n in slots
+        wants.push(self.set_want(made.layout, mask, n))
     pipes := make_pipelines(self.device, wants)?
     for i, pipe in pipes.enumerate()
-        self.lit_sets[at].pipes[lacks[i]] = pipe
-    self.slow_pipes += now
-    now == lacks.len()
+        self.lit_sets[at].pipes[slots[i]] = pipe
+    self.slow_pipes += slots.len()
+
+## Where in a `LitSet` the pipeline of an item stands; `shader` is `ABSENT`
+## for one without a shader of its own.
+fn lit_slot(bends bool, clear bool, layered bool, shader int) int
+    side := if clear then 1 else 0
+    if shader != ABSENT
+        return 5 + 4 * shader + (if bends then 2 else 0) + side
+    if bends
+        return 3 + side
+    if layered then 2 else side
+
+## The pipeline at `slot` of the set `at`, or while that is not made the one
+## that stands in for it, which draws the same picture; `choose_lit` of a later
+## frame then makes it, unless `prepare` was told of all its effects. 0 when
+## `choose_lit` did not see the item coming.
+fn Vulkan.lit_pipe(mut self, at int, slot int) int
+    if slot < self.lit_sets[at].pipes.len() and self.lit_sets[at].pipes[slot] != 0
+        return self.lit_sets[at].pipes[slot]
+    mut later := true
+    mut pipe := 0
+    if self.told.any
+        for i in 0..self.lit_lent.len()
+            set, place, lent, own := self.lit_lent[i]
+            if set == at and place == slot
+                pipe = lent
+                later = own
+    else
+        pipe = self.lit_sets[self.lit_set(LIT_FULL)].pipes[slot]
+    if later and not self.lit_missing.contains((at, slot))
+        self.lit_missing.push((at, slot))
+    pipe
+
+## Where in a `LitSet` the pipeline of the item at `k` stands.
+fn Vulkan.item_slot(self, scene gfx3d.Scene, k int, bends bool) int
+    own := scene.items[k].shader else ABSENT
+    lit_slot(
+        bends,
+        scene.items[k].alpha < 1.0,
+        scene.items[k].layers != none,
+        if own < self.codes.len() then own else ABSENT,
+    )
+
+## Finds what stands in for the pipelines this frame's items lack in the sets
+## `at` and `bare`, once `prepare` was called and there may be no set with
+## every effect. What nothing stands in for is made now; whether there was any.
+fn Vulkan.lend(mut self, scene gfx3d.Scene, at int, bare int) bool ! VulkanError
+    mut needs := List[(int, int)]()
+    for q in 0..self.planned.main.len()
+        k := self.planned.main[q].item
+        mut need := (bare, 0)
+        # The sky is no item of the scene's.
+        if k >= 0
+            if scene.items[k].veil != none
+                continue
+            holes := scene.items[k].cutoff > 0.0 or scene.items[k].fade != 0.0
+            need = (if holes then at else bare, self.item_slot(scene, k, self.planned.main[q].bends))
+        if need.0 >= 0 and not needs.contains(need)
+            needs.push(need)
+    mut lacks := Lacks()
+    for need in needs
+        if self.lit_sets[need.0].pipes[need.1] != 0
+            continue
+        from := cover(self.lit_sets, self.lit_sets[need.0].mask, need.1)
+        if from < 0
+            lacks.sets.push(need)
+        else
+            own := not covers(self.told.mask, self.lit_sets[from].mask)
+            self.lit_lent.push((need.0, need.1, self.lit_sets[from].pipes[need.1], own))
+    mask := self.lit_sets[at].mask
+    if bare != at and self.cut_first != 0 and cover(
+        self.cut_kept,
+        mask,
+        0,
+    ) < 0 and self.cut_many(scene)
+        self.cuts_wanted(mut lacks, mask)
+    self.make_lacks(lacks)?
+    lacks.sets.len() + lacks.cuts.len() > 0
 
 ## Whether `item` is a cut-out the depth pass can draw: solid, of one picture,
-## not bent, with no shader, patches or layers of its own.
+## not bent, with no shader, patches or layers of its own. One that lets light
+## through (`Instance.through`) is: that changes its color, never its holes.
 fn cut_plain(item gfx3d.Instance, run gfx3d.Run) bool
     item.cutoff > 0.0
         and item.fade == 0.0
@@ -4447,7 +4725,6 @@ fn cut_plain(item gfx3d.Instance, run gfx3d.Run) bool
         and item.layers == none
         and item.shader == none
         and item.patched() <= 0.0
-        and item.through <= 0.0
         and item.veil == none
         and not item.backdrop
 
@@ -4472,6 +4749,10 @@ fn Vulkan.cut_ahead(self, scene gfx3d.Scene, lamps bool) bool
         or self.lit_bare < 0
         or self.lit_sets[self.lit_now].mask != self.cut_color_mask
         return false
+    self.cut_many(scene)
+
+## Whether the frame has enough of such cut-outs.
+fn Vulkan.cut_many(self, scene gfx3d.Scene) bool
     mut count := 0
     for q in 0..self.planned.main.len()
         run := self.planned.main[q]
@@ -4589,82 +4870,112 @@ fn Vulkan.back_triangles(mut self, handle int) ! VulkanError
             triangles,
             regions,
         )
+    # The draws of this frame read them: transfer writes (0x1000) are visible
+    # to index reads (0x2) in the vertex input stage (0x4).
+    barrier := info(46, 24)
+    u32_at(barrier, 16, 0x1000)
+    u32_at(barrier, 20, 0x2)
+    unsafe
+        vkCmdPipelineBarrier(self.command, 0x1000, 0x4, 0, 1, barrier, 0, 0, 0, 0)
+    release(barrier)
     self.backs[chunk].used += need
     self.backs[chunk].live += 1
     self.loaded[handle].back = self.backs[chunk].buffer
     self.loaded[handle].back_at = to
     self.loaded[handle].back_chunk = chunk
 
-## Makes `fringe_pipes` for the set of effects `mask`.
+## Chooses the pipelines of the soft edges for a frame with the effects `mask`,
+## and makes them when none can stand in.
 fn Vulkan.fringe_ready(mut self, mask int) ! VulkanError
-    if self.fringe_mask == mask and self.fringe_pipes.len() == 2
-        return
-    made := self.shading()?
-    self.fringe_pipes.clear()
-    for bends in [false, true]
-        self.fringe_pipes.push(
-            make_pipeline(
-                self.device,
-                made.layout,
-                self.render_pass,
-                Kind.Fringe,
-                true,
-                lit: true,
-                bends: bends,
-                glows: self.glows,
-                extras: mask,
-            )?,
-        )
-    self.fringe_mask = mask
+    self.fringe_now = cover(self.fringe_kept, mask, 1)
+    if self.fringe_now < 0
+        self.make_lacks(Lacks(edges: [mask]))?
+        self.fringe_now = self.fringe_kept.len() - 1
+
+fn Vulkan.fringe_want(self, layout int, mask int, bends bool) Want
+    lit_want(
+        layout,
+        self.render_pass,
+        Kind.Fringe,
+        self.glows,
+        bends: bends,
+        extras: self.able(mask),
+    )
 
 ## Chooses the lamps' pipelines for `scene`: those with the code of just the
-## effects it uses once they are all made, one a frame; until then those of
-## the full set, which draw the same picture.
+## effects it uses. One that is not made yet is stood in for by another set's,
+## which draws the same picture (`lit_pipe`); of those the frame before
+## wanted, this one makes the first.
 fn Vulkan.choose_lit(mut self, scene gfx3d.Scene) ! VulkanError
+    if self.codes.len() > 0
+        mut kinds := List[(int, int)]()
+        for q in 0..self.planned.main.len()
+            # The sky is no item of the scene's.
+            if self.planned.main[q].item >= 0
+                paint_kind(
+                    mut kinds,
+                    scene.items[self.planned.main[q].item],
+                    self.planned.main[q].bends,
+                    self.codes.len(),
+                )
+        self.paint_ready(kinds)?
     used := scene.lit_extras(uses: self.uses_now)
     # Only the veils' shaders hold water's code (std.gfx3d.120).
     mask := used - (used & gfx3d.EXTRA_WATER)
     self.lit_now = -1
     self.lit_bare = -1
-    if mask != used
-        self.water_ready()?
+    self.lit_lent.clear()
+    self.choose_veils(scene, used)?
     if mask == 0
         return
+    # It makes the full set, when there is one.
+    _ := self.shading()?
     at := self.lit_set(mask)
-    # The full set always has those for bent meshes, so one that nobody
-    # prepared is drawn by that until this set has its own.
-    bends := self.planned.joints.len() > 0
-    mut ready := self.build_lit(at, 1, bends)?
+    _ := self.lit_lacks(at)
     # The same without the cut-outs' code, for the items that have no cut-off.
     bare_mask := mask - (mask & gfx3d.EXTRA_CUTOUTS)
     mut bare := if bare_mask == mask then at else -1
-    if ready and bare_mask != mask and bare_mask != 0
+    if bare_mask != mask and bare_mask != 0
         bare = self.lit_set(bare_mask)
-        ready = self.build_lit(bare, 1, bends)?
-    if ready
-        self.lit_now = at
-        self.lit_bare = bare
-        if bare_mask != mask and mask != self.cut_color_mask
-            self.cut_ready_for(mask)?
-        return
-    full := self.lit_set(LIT_FULL)
-    _ := self.build_lit(full, 1000000, true)?
-    self.lit_now = full
-    self.lit_bare = full
+        _ := self.lit_lacks(bare)
+    mut made := self.told.any and self.lend(scene, at, bare)?
+    for i in 0..self.lit_missing.len()
+        set, slot := self.lit_missing[i]
+        # `prepare` may have made it since.
+        if not made and (set == at or set == bare) and self.lit_lacks(set).contains(slot)
+            self.build_lit(set, [slot])?
+            made = true
+    self.lit_missing.clear()
+    self.lit_now = at
+    self.lit_bare = bare
+    if (self.told.any or not made)
+        and bare_mask != mask
+        and mask != self.cut_color_mask
+        and self.cut_first != 0
+        and self.cut_many(scene)
+        from := cover(self.cut_kept, mask, 0)
+        if from >= 0 and covers(
+            self.told.mask,
+            self.cut_kept[from].mask,
+        ) and self.cut_depth != 0 and self.cut_after != 0
+            self.cut_color = self.cut_kept[from].pipes[0]
+            self.cut_color_mask = mask
+        else
+            self.cut_ready_for(mask, 1)?
 
 ## The pipelines that draw cut-outs behind their own depth, for the set of
-## effects `mask`: the two of the depth once, and one of the color for each
+## effects `mask`, up to `most` of them now: the two of the depth once, and one of the color for each
 ## set, kept, so that a set met again or prepared ahead makes none in play.
-fn Vulkan.cut_ready_for(mut self, mask int) ! VulkanError
+fn Vulkan.cut_ready_for(mut self, mask int, most int) ! VulkanError
     made := self.shading()?
     lacks := self.cut_lacks(mask)
     if lacks.len() > 0
         mut wants := List[Want]()
-        for kind in lacks
-            wants.push(self.cut_want(made.layout, kind, mask))
+        for i in 0..lacks.len().min(most)
+            wants.push(self.cut_want(made.layout, lacks[i], mask))
         pipes := make_pipelines(self.device, wants)?
-        for i, kind in lacks.enumerate()
-            self.cut_put(kind, mask, pipes[i])
+        for i, pipe in pipes.enumerate()
+            self.cut_put(lacks[i], mask, pipe)
     for k in 0..self.cut_kept.len()
         if self.cut_kept[k].mask == mask
             self.cut_color = self.cut_kept[k].pipes[0]
@@ -4687,7 +4998,7 @@ fn Vulkan.cut_want(self, layout int, kind Kind, mask int) Want
         self.render_pass,
         kind,
         self.glows,
-        extras: if kind == Kind.CutColor then mask else 0,
+        extras: if kind == Kind.CutColor then self.able(mask) else 0,
     )
 
 fn Vulkan.cut_put(mut self, kind Kind, mask int, pipe int)
@@ -4699,35 +5010,143 @@ fn Vulkan.cut_put(mut self, kind Kind, mask int, pipe int)
     else
         self.cut_kept.push(LitSet(mask: mask, pipes: [pipe]))
 
-## Makes at once all that frames with the effects `mask` need: its set, the
-## same without the cut-outs' code, and the cut-outs' own.
-fn Vulkan.set_ready(mut self, mask int, bends bool) ! VulkanError
-    made := self.shading()?
-    bare := mask - (mask & gfx3d.EXTRA_CUTOUTS)
-    mut masks := [mask]
-    if bare != mask and bare != 0
-        masks.push(bare)
-    mut wants := List[Want]()
-    mut sets := List[(int, int)]()
-    for m in masks
-        at := self.lit_set(m)
-        for n in self.lit_lacks(at, bends)
-            wants.push(self.set_want(made.layout, m, n))
-            sets.push((at, n))
-    mut cuts := List[Kind]()
-    if bare != mask
-        cuts = self.cut_lacks(mask)
-    for kind in cuts
-        wants.push(self.cut_want(made.layout, kind, mask))
-    if wants.len() == 0
+## Adds to `lacks` what frames of `scene` with the effects `mask` need and is
+## not made: for each kind of item its own set's pipeline or that of the same
+## set without the cut-outs' code, and the cut-outs' own.
+fn Vulkan.set_wanted(mut self, mut lacks Lacks, scene gfx3d.Scene, mask int)
+    bare_mask := mask - (mask & gfx3d.EXTRA_CUTOUTS)
+    at := self.lit_set(mask)
+    _ := self.lit_lacks(at)
+    mut bare := at
+    if bare_mask != mask and bare_mask != 0
+        bare = self.lit_set(bare_mask)
+        _ := self.lit_lacks(bare)
+    mut plain := false
+    # The sky is an item of its own.
+    if scene.sky and (bare_mask != 0 or bare_mask == mask)
+        self.lit_wanted(mut lacks.sets, bare, 0)
+    for k in 0..scene.items.len()
+        holes := scene.items[k].cutoff > 0.0 or scene.items[k].fade != 0.0
+        if holes and not plain
+            plain = cut_plain(scene.items[k], gfx3d.Run(
+                item: k,
+                first: 0,
+                count: 1,
+                bends: scene.items[k].is_posed(),
+            ))
+        if scene.items[k].veil != none or (not holes and bare_mask == 0)
+            continue
+        self.lit_wanted(
+            mut lacks.sets,
+            if holes then at else bare,
+            self.item_slot(scene, k, scene.items[k].is_posed()),
+        )
+    if plain
+        self.told.cuts = true
+        self.cuts_wanted(mut lacks, mask)
+
+fn Vulkan.cuts_wanted(self, mut lacks Lacks, mask int)
+    for kind in self.cut_lacks(mask)
+        one := (kind, if kind == Kind.CutColor then mask else 0)
+        if not lacks.cuts.contains(one)
+            lacks.cuts.push(one)
+
+## Adds to `told` the kinds of item in `scene`, which has the effects `used`.
+fn Vulkan.tell(mut self, scene gfx3d.Scene, used int)
+    self.told.mask = self.told.mask | used
+    self.told.edges = self.told.edges or scene.fringes()
+    if scene.sky and not self.told.whole.contains(0)
+        self.told.whole.push(0)
+    for k in 0..scene.items.len()
+        bends := scene.items[k].is_posed()
+        if scene.items[k].veil != none
+            wet := if (used & gfx3d.EXTRA_WATER) != 0 then 2 else 0
+            kind := wet + (if bends then 1 else 0)
+            if not self.told.veils.contains(kind)
+                self.told.veils.push(kind)
+            continue
+        slot := self.item_slot(scene, k, bends)
+        if scene.items[k].cutoff > 0.0 or scene.items[k].fade != 0.0
+            if not self.told.holed.contains(slot)
+                self.told.holed.push(slot)
+        elif not self.told.whole.contains(slot)
+            self.told.whole.push(slot)
+
+## Adds to `lacks` what has every effect told of so far, for each kind of item
+## told of, where nothing made has: it stands in for the sets nobody named
+## that hold no other effect. With one scene it is that scene's own.
+fn Vulkan.stand_ins(mut self, mut lacks Lacks)
+    dry := self.told.mask - (self.told.mask & gfx3d.EXTRA_WATER)
+    bare := dry - (dry & gfx3d.EXTRA_CUTOUTS)
+    if bare != 0
+        for slot in self.told.whole
+            self.stand_in(mut lacks, bare, slot)
+    for slot in self.told.holed
+        self.stand_in(mut lacks, dry, slot)
+    if self.told.edges and cover(self.fringe_kept, dry, 1) < 0 and not lacks.edges.contains(dry)
+        lacks.edges.push(dry)
+    if self.told.cuts and cover(self.cut_kept, dry, 0) < 0
+        self.cuts_wanted(mut lacks, dry)
+    for kind in self.told.veils
+        mask := if kind >= 2 then dry + gfx3d.EXTRA_WATER else dry
+        if cover(self.veil_kept, mask, kind % 2) < 0
+            lacks.veils.push((mask, kind % 2 == 1))
+
+fn Vulkan.stand_in(mut self, mut lacks Lacks, mask int, slot int)
+    if cover(self.lit_sets, mask, slot) >= 0
         return
+    at := self.lit_set(mask)
+    _ := self.lit_lacks(at)
+    self.lit_wanted(mut lacks.sets, at, slot)
+
+## Adds the place `slot` of the set `at` to `sets`, when it is still empty.
+fn Vulkan.lit_wanted(self, mut sets List[(int, int)], at int, slot int)
+    if slot < self.lit_sets[at].pipes.len()
+        and self.lit_sets[at].pipes[slot] == 0
+        and not sets.contains((at, slot))
+        sets.push((at, slot))
+
+## Makes the pipelines in `lacks`, all at once.
+fn Vulkan.make_lacks(mut self, lacks Lacks) ! VulkanError
+    if lacks.sets.len()
+        + lacks.cuts.len()
+        + lacks.edges.len()
+        + lacks.veils.len()
+        + lacks.paints.len()
+        == 0
+        return
+    made := self.shading()?
+    mut wants := List[Want]()
+    for one in lacks.sets
+        wants.push(self.set_want(made.layout, self.lit_sets[one.0].mask, one.1))
+    for one in lacks.cuts
+        wants.push(self.cut_want(made.layout, one.0, one.1))
+    for mask in lacks.edges
+        for bends in [false, true]
+            wants.push(self.fringe_want(made.layout, mask, bends))
+    for one in lacks.veils
+        wants.push(self.veil_want(made.layout, one.0, one.1))
+    for one in lacks.paints
+        wants.push(self.paint_want(made.layout, one))
     pipes := make_pipelines(self.device, wants)?
-    for i, one in sets.enumerate()
-        at, n := one
-        self.lit_sets[at].pipes[n] = pipes[i]
-    self.slow_pipes += sets.len()
-    for i, kind in cuts.enumerate()
-        self.cut_put(kind, mask, pipes[sets.len() + i])
+    for i, one in lacks.sets.enumerate()
+        self.lit_sets[one.0].pipes[one.1] = pipes[i]
+    mut at := lacks.sets.len()
+    self.slow_pipes += lacks.sets.len() + lacks.paints.len()
+    for one in lacks.cuts
+        self.cut_put(one.0, one.1, pipes[at])
+        at += 1
+    for mask in lacks.edges
+        self.fringe_kept.push(LitSet(mask: mask, pipes: pipes[at..at + 2]))
+        at += 2
+    for one in lacks.veils
+        mut own := List[int]()
+        own.extend(if one.1 then [0, pipes[at]] else [pipes[at], 0])
+        self.veil_kept.push(LitSet(mask: one.0, pipes: own))
+        at += 1
+    for one in lacks.paints
+        self.painted[one.0][one.1] = pipes[at]
+        at += 1
 
 ## Makes the window overlay's pipeline for a frame of one sample, which a pass
 ## over the frame leaves (std.gfx3d.70), when there is a window and it has
@@ -4766,51 +5185,99 @@ fn Vulkan.passes_ready(mut self, scene gfx3d.Scene, target Target) ! VulkanError
             self.glass_pass = make_flat_pass(self.device, 37, 1, 6, 6)?
         self.overlay_ready(self.glass_pass)?
 
-## Makes the veils' pipelines that hold water's code (std.gfx3d.120).
-fn Vulkan.water_ready(mut self) ! VulkanError
-    if self.water_pipes.len() == 2
-        return
-    made := self.shading()?
-    self.water_pipes = []
-    for bends in [false, true]
-        self.water_pipes.push(
-            make_pipeline(
-                self.device,
-                made.layout,
-                self.render_pass,
-                Kind.Veil,
-                true,
-                lit: true,
-                bends: bends,
-                glows: self.glows,
-                extras: LIT_FULL + gfx3d.EXTRA_WATER,
-            )?,
-        )
+fn Vulkan.veil_want(self, layout int, mask int, bends bool) Want
+    lit_want(layout, self.render_pass, Kind.Veil, self.glows, bends: bends, extras: self.able(mask))
 
-## Makes now everything the first `w` by `h` frames of `scene` would make: the
-## target, the passes over the frame, the particles' pipelines and the lamps'
-## for the effects it uses.
-pub fn Vulkan.prepare(mut self, scene gfx3d.Scene, w int, h int) ! VulkanError
+## Chooses the veils' pipelines for a frame with the effects `used`, and makes
+## those nothing can stand in for: with every effect when `prepare` was not
+## called, and then for both kinds of mesh.
+fn Vulkan.choose_veils(mut self, scene gfx3d.Scene, used int) ! VulkanError
+    mut asked := [false, false]
+    for q in 0..self.planned.main.len()
+        k := self.planned.main[q].item
+        if k >= 0 and scene.items[k].veil != none
+            asked[(if self.planned.main[q].bends then 1 else 0)] = true
+    if not asked[0] and not asked[1]
+        return
+    _ := self.shading()?
+    mut lacks := Lacks()
+    for n in 0..2
+        if cover(self.veil_kept, used, n) >= 0
+            continue
+        if not self.told.any
+            lacks.veils.push((LIT_FULL + (used & gfx3d.EXTRA_WATER), n == 1))
+        elif asked[n]
+            lacks.veils.push((used, n == 1))
+    self.make_lacks(lacks)?
+    self.veil_pipes = [0, 0]
+    for n in 0..2
+        from := cover(self.veil_kept, used, n)
+        if from >= 0
+            self.veil_pipes[n] = self.veil_kept[from].pipes[n]
+
+## Makes now everything the first `w` by `h` frames of each of `scenes` would
+## make: the target, the passes over the frame, the particles' pipelines and
+## the lamps' for the sets of effects they use, those of all scenes at once.
+## With `enlarges`, a factor of `set_upscale` over 1 or a look that sharpens,
+## also the two passes of std.gfx3d.99. A frame that uses only what the scenes
+## of all calls do, in whatever mix, then makes none. With `any_effect` that
+## holds for every effect there is.
+pub fn Vulkan.prepare(
+    mut self,
+    scenes List[gfx3d.Scene],
+    w int,
+    h int,
+    enlarges bool = false,
+    any_effect bool = false,
+) ! VulkanError
     if w <= 0 or h <= 0
         return VulkanError(why: "a picture needs a positive size")
     # A frame under way may read what another size takes the place of.
     self.finish()?
     target := self.sized(w, h)?
+    self.told.any = true
+    if any_effect
+        self.told.mask = LIT_FULL + gfx3d.EXTRA_WATER
+    mut lacks := Lacks()
+    for n in 0..scenes.len()
+        self.scene_ready(mut lacks, scenes[n], target)?
+    if enlarges or self.upscale > 1.0 or scenes.any(|scene| scene.sharpen_now(false) > 0.0)
+        _ := self.enlarging_ready()?
+    self.stand_ins(mut lacks)
+    self.make_lacks(lacks)?
+
+## `prepare` for one scene, but for the pipelines of its sets of effects and
+## of the game's own shaders, which it adds to `lacks`.
+fn Vulkan.scene_ready(mut self, mut lacks Lacks, scene gfx3d.Scene, target Target) ! VulkanError
     _ := self.post(scene, target)?
     self.passes_ready(scene, target)?
     if scene.particles.len() > 0
         _ := self.sparks_ready()?
-    if scene.rain > 0.0 and self.shower == none
+    if scene.fallen() > 0 and self.shower == none
         self.shower = self.make_shower()?
+    if scene.grass.len() > 0
+        self.lawn = self.lawn_ready(scene)?
     used := scene.lit_extras()
     mask := used - (used & gfx3d.EXTRA_WATER)
-    if mask != used
-        self.water_ready()?
-    bends := scene.items.any(|item| item.pose.len() > 0)
-    if mask != 0 or scene.needs_lamps() or scene.light.shadows or bends
-        _ := self.build_lit(self.lit_set(LIT_FULL), 1000000, true)?
+    self.tell(scene, used)
     if mask != 0
-        self.set_ready(mask, bends)?
+        or scene.needs_lamps()
+        or scene.light.shadows
+        or scene.items.any(|item| item.is_posed())
+        _ := self.shading()?
+    mut kinds := List[(int, int)]()
+    for k in 0..scene.items.len()
+        paint_kind(mut kinds, scene.items[k], scene.items[k].is_posed(), self.codes.len())
+    for one in kinds
+        if self.painted[one.0][one.1] == 0 and not lacks.paints.contains(one)
+            lacks.paints.push(one)
+    if mask != 0
+        self.set_wanted(mut lacks, scene, mask)
+    edged := if mask != 0 then mask else LIT_FULL
+    if scene.fringes()
+        and not lacks.edges.contains(edged)
+        and not self.fringe_kept.any(|kept| kept.mask == edged)
+        lacks.edges.push(edged)
 
 ## Writes the frame's block.
 fn Vulkan.set_lamps(
@@ -4883,6 +5350,10 @@ fn Vulkan.set_lamps(
     tail := 2336 + gfx3d.MAX_FINISHES * gfx3d.FINISH_FLOATS * 4
     f32_at(at, tail, scene.detail_scale(tall))
     f32_at(at, tail + 4, gfx3d.sunk_scale(lm))
+    for k, value in scene.bead_block().enumerate()
+        f32_at(at, tail + 16 + k * 4, value)
+    for k, value in scene.fine_block().enumerate()
+        f32_at(at, tail + 16 + gfx3d.MAX_FINISHES * 4 + k * 4, value)
     # Many lamps (std.gfx3d.87): their cells, written when the lamps change.
     # A scene without them has its lamps listed in the first cell and a cell
     # size without end (`per` 0), for the shader with every effect.
@@ -4935,7 +5406,7 @@ fn Vulkan.set_lamps(
         for i, v in scene
             .water_block(scene.shaken(self.smooth_count, t.w, t.h), t.w, t.h)
             .enumerate()
-            f32_at(at, 2736 + i * 4, v)
+            f32_at(at, 2832 + i * 4, v)
     # Clouds (std.gfx3d.124) and their picture at binding 11, any without.
     mut cloud := if self.held.len() > 0 then self.held[0][2] else 0
     mut cloudy := false
@@ -4945,10 +5416,30 @@ fn Vulkan.set_lamps(
                 cloudy = scene.clouded()
                 cloud = self.held[c.picture + 1][2]
     for i, v in scene.cloud_block(ready: cloudy).enumerate()
-        f32_at(at, 2960 + i * 4, v)
+        f32_at(at, 3056 + i * 4, v)
     if cloud != self.cloud_view and cloud != 0
         self.bind_view(made.set, 11, cloud)
         self.cloud_view = cloud
+    # What lies under water (std.gfx3d.137) and its picture at binding 14, any
+    # without.
+    mut below := if self.held.len() > 0 then self.held[0][2] else 0
+    if t := self.target
+        for i, v in scene
+            .bend_block(scene.shaken(self.smooth_count, t.w, t.h), t.w, t.h)
+            .enumerate()
+            f32_at(at, 3104 + i * 4, v)
+        if scene.looked_through()
+            if self.under.len() != 3 or self.under_w != t.w or self.under_h != t.h
+                self.drop_under()
+                # Usage: sampled 4 and transfer destination 2.
+                kept, kept_memory, kept_view := self.image(t.w, t.h, 37, 1, 0x06, 1)?
+                self.under = [kept, kept_memory, kept_view]
+                self.under_w = t.w
+                self.under_h = t.h
+            below = self.under[2]
+    if below != self.under_view and below != 0
+        self.bind_view(made.set, 14, below)
+        self.under_view = below
     mut shown := if self.held.len() > 0 then self.held[0][2] else 0
     if self.glass.len() == 3
         shown = self.glass[2]
@@ -5022,7 +5513,7 @@ fn Vulkan.set_lamps(
         release(image_info)
         self.back_view = back
     mut haze := [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    if fog := scene.fog
+    if fog := scene.haze()
         haze = [
             (fog.color / 65536 % 256).to_float() / 255.0,
             (fog.color / 256 % 256).to_float() / 255.0,
@@ -5142,10 +5633,14 @@ fn Vulkan.record_map(mut self, squares List[gfx3d.ShadowStep], scene gfx3d.Scene
             # By number, the run and the item's fields read in place: a list
             # picked by `if` was a copy of the part's runs, and `item` a copy
             # of the item for every run.
-            runs := if part.lamp < 0 then self.planned.map.len() else self.planned.lamps[part.lamp].len()
+            # The rain's square has draws of its own.
+            rain := part.rain
+            runs := if rain then self.planned.rain.len() else (if part.lamp < 0 then self.planned.map.len() else self.planned.lamps[part.lamp].len())
             for q in 0..runs
                 mut run := gfx3d.Run(item: 0, first: 0, count: 0)
-                if part.lamp < 0
+                if rain
+                    run = self.planned.rain[q]
+                elif part.lamp < 0
                     run = self.planned.map[q]
                 else
                     run = self.planned.lamps[part.lamp][q]
@@ -5282,13 +5777,7 @@ fn Vulkan.record(
     if made := shade
         solid = if lamps then made.lit_pipeline else made.pipeline
         glass = if lamps then made.lit_clear_pipeline else made.clear_pipeline
-        if lamps and self.lit_now >= 0
-            solid = self.lit_sets[self.lit_now].pipes[0]
-            glass = self.lit_sets[self.lit_now].pipes[1]
-        if lamps and self.lit_bare >= 0
-            solid_bare = self.lit_sets[self.lit_bare].pipes[0]
-            glass_bare = self.lit_sets[self.lit_bare].pipes[1]
-        elif lamps
+        if lamps
             solid_bare = made.lit_pipeline
             glass_bare = made.lit_clear_pipeline
         else
@@ -5298,7 +5787,6 @@ fn Vulkan.record(
         i64_at(sets, 0, made.set)
     cb := self.command
     mut current := solid
-    watery := scene.watery() and self.water_pipes.len() == 2
     # The shares of light still to apply, after the solid items (std.gfx3d.45).
     creases := if parts := post then parts.creases else none
     beams := if parts := post then parts.beams else none
@@ -5325,7 +5813,7 @@ fn Vulkan.record(
         vkCmdBindPipeline(cb, 0, solid)
         if _ := shade
             vkCmdBindDescriptorSets(cb, 0, layout, 1, 1, sets, 0, 0)
-        mut bound := [-1, -1, -1, -1]
+        mut bound := [-1, -1, -1, -1, -1]
         # The mesh whose buffers are bound, and for how many streams.
         mut on_mesh := -1
         mut streams := 0
@@ -5366,6 +5854,8 @@ fn Vulkan.record(
                     backs.push(-1)
         mut deepened := false
         mut settled := false
+        # Whether the marks on surfaces are being drawn.
+        mut laying := false
         # The sky's item is not in the scene: made once, not for every run.
         sky_item := self.sky else gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0)
         # Asked once, not for every run: it works out where the eye is.
@@ -5390,6 +5880,7 @@ fn Vulkan.record(
             item_cutoff := if n < 0 then sky_item.cutoff elif scene.items[n].fade
                 != 0.0 then 1.0 else scene.items[n].cutoff
             item_emissive := if n < 0 then (sky_item.emissive else ABSENT) else (scene.items[n].emissive else ABSENT)
+            item_fine := if n < 0 then ABSENT else (scene.items[n].fine else ABSENT)
             item_layers := if n < 0 then (sky_item.layers else ABSENT) else (scene.items[n].layers else ABSENT)
             item_mesh := if n < 0 then sky_item.mesh else scene.items[n].mesh
             item_normals := if n < 0 then (sky_item.normals else ABSENT) else (scene.items[n].normals else ABSENT)
@@ -5481,9 +5972,23 @@ fn Vulkan.record(
                     draws += 1
                 current = 0
                 on_mesh = -1
-            if item_alpha < 1.0 or item_veiled
+            item_laid := item_veiled and n >= 0 and scene.is_laid(n)
+            if item_laid and not laying and not blending
+                # Marks (std.gfx3d.131) are drawn a little nearer than they are.
+                laying = true
+                push_matrices(
+                    push,
+                    gfx3d.laid_matrix(gfx3d.Mat4(m: to_clip), scene.camera.eye()),
+                    lm,
+                )
+                vkCmdPushConstants(cb, layout, 0x11, 0, 128, push)
+                push_matrices(push, gfx3d.Mat4(m: to_clip), lm)
+            if (item_alpha < 1.0 or item_veiled) and not (item_laid and not blending)
                 if not blending
                     blending = true
+                    if laying
+                        laying = false
+                        vkCmdPushConstants(cb, layout, 0x11, 0, 128, push)
                     if made := creases
                         if owed
                             self.record_creases(
@@ -5529,7 +6034,7 @@ fn Vulkan.record(
                             owed = false
                             # The passes between bound their own of all these.
                             current = 0
-                            bound = [-1, -1, -1, -1]
+                            bound = [-1, -1, -1, -1, -1]
                             on_mesh = -1
                             vkCmdSetViewport(cb, 0, 1, viewport)
                             vkCmdSetScissor(cb, 0, 1, scissor)
@@ -5571,7 +6076,7 @@ fn Vulkan.record(
             mut lit := lamps
             if scene.light.shadows
                 and scene.light.points.len() == 0
-                and scene.fog == none
+                and scene.haze() == none
                 and scene.grade == none
                 and one_step
                 and scene.light.ground_color == none
@@ -5593,19 +6098,28 @@ fn Vulkan.record(
                     or ((item_normals != ABSENT or item_roughness != ABSENT or item_emissive != ABSENT) and not (glow_only and item_emissive != ABSENT))
             # A cut-out is drawn by the shaders that throw pixels away.
             now := if item_cutoff > 0.0 then self.lit_now else self.lit_bare
+            # The place in that set, when the item is drawn from one.
+            mut slot_of := -1
+            if lamps and now >= 0
+                slot_of = lit_slot(
+                    run.bends,
+                    item_alpha < 1.0,
+                    item_layers != ABSENT,
+                    if item_shader < self.painted.len() then item_shader else ABSENT,
+                )
             mut chosen := if item_alpha < 1.0 then glass_bare else solid_bare
             if item_cutoff > 0.0
                 chosen = if item_alpha < 1.0 then glass else solid
             if made := shade
                 if run.bends
                     chosen = made.bent[(if lit then 4 else 2) + (if item_alpha < 1.0 then 1 else 0)]
-                    if lit and now >= 0
-                        chosen = self.lit_sets[now].pipes[(if item_alpha < 1.0 then 4 else 3)]
+                    if not lit and item_shader == ABSENT
+                        slot_of = -1
                 elif item_layers != ABSENT
                     chosen = made.layered_pipeline
-                    if now >= 0
-                        chosen = self.lit_sets[now].pipes[2]
                 elif lamps and not lit
+                    if item_shader == ABSENT
+                        slot_of = -1
                     chosen = if item_alpha < 1.0 then made.clear_pipeline else made.pipeline
                     if item_emissive != ABSENT and made.glow_pipeline != 0
                         chosen = made.glow_pipeline
@@ -5614,8 +6128,10 @@ fn Vulkan.record(
                 if at < self.painted.len()
                     which := (if run.bends then 2 else 0) + (if item_alpha < 1.0 then 1 else 0)
                     chosen = self.painted[at][which]
-                    if now >= 0
-                        chosen = self.lit_sets[now].pipes[5 + 4 * at + which]
+            if slot_of >= 0 and rear < 0 and not item_veiled
+                own := self.lit_pipe(now, slot_of)
+                if own != 0
+                    chosen = own
             if takes and n >= 0 and scene.items[n].unshaded()
                 bare_runs.push(q)
                 bare_pipes.push(chosen)
@@ -5623,8 +6139,6 @@ fn Vulkan.record(
                 chosen = self.cut_color
             if item_veiled and self.veil_pipes.len() == 2
                 chosen = self.veil_pipes[(if run.bends then 1 else 0)]
-                if watery
-                    chosen = self.water_pipes[(if run.bends then 1 else 0)]
             if chosen != current
                 current = chosen
                 vkCmdBindPipeline(cb, 0, current)
@@ -5632,9 +6146,10 @@ fn Vulkan.record(
             # A ground of layers takes them as its picture, and their weights
             # where a normal map would be.
             ground := item_layers != ABSENT
-            for slot in 0..4
+            for slot in 0..5
                 at := if slot == 0 then 0 else slot + 1
-                if slot > 0 and (not lamps or (at == 4 and not self.glows))
+                if slot > 0
+                    and (not lamps or (at == 4 and not self.glows) or (at == 5 and not self.fines))
                     continue
                 # No list of the four for every run: it was two blocks a draw.
                 mut handle := item_emissive
@@ -5644,6 +6159,8 @@ fn Vulkan.record(
                     handle = if ground then item_weights else item_normals
                 elif slot == 2
                     handle = item_roughness
+                elif slot == 4
+                    handle = item_fine
                 mut wanted := 0
                 if handle >= 0 and handle + 1 < self.textures.len()
                     wanted = handle + 1
@@ -5695,6 +6212,8 @@ fn Vulkan.record(
                 draws += 1
             current = 0
             on_mesh = -1
+        if laying
+            vkCmdPushConstants(cb, layout, 0x11, 0, 128, push)
         if made := creases
             if owed
                 self.record_creases(
@@ -5762,15 +6281,19 @@ fn Vulkan.record(
                     to -= 1
                 edges[to] = k
                 depths[to] = far
-            if edges.len() > 0 and self.fringe_pipes.len() == 2
+            if edges.len() > 0 and self.fringe_kept.len() > 0
                 vkCmdPushConstants(cb, layout, 0x11, 0, 128, push)
                 if _ := shade
                     vkCmdBindDescriptorSets(cb, 0, layout, 1, 1, sets, 0, 0)
-                bound = [-1, -1, -1, -1]
+                bound = [-1, -1, -1, -1, -1]
                 for k in edges
                     run := self.planned.main[k]
                     edge_mesh := scene.items[run.item].mesh
-                    vkCmdBindPipeline(cb, 0, self.fringe_pipes[(if run.bends then 1 else 0)])
+                    vkCmdBindPipeline(
+                        cb,
+                        0,
+                        self.fringe_kept[self.fringe_now].pipes[(if run.bends then 1 else 0)],
+                    )
                     i64_at(buffers, 0, self.loaded[edge_mesh].positions)
                     i64_at(buffers, 8, self.loaded[edge_mesh].normals)
                     i64_at(buffers, 16, self.loaded[edge_mesh].uvs)
@@ -5785,9 +6308,9 @@ fn Vulkan.record(
                         self.loaded[edge_mesh].starts[4],
                         1,
                     )
-                    for slot in 0..4
+                    for slot in 0..5
                         at := if slot == 0 then 0 else slot + 1
-                        if at == 4 and not self.glows
+                        if (at == 4 and not self.glows) or (at == 5 and not self.fines)
                             continue
                         mut handle := scene.items[run.item].emissive else ABSENT
                         if slot == 0
@@ -5796,6 +6319,8 @@ fn Vulkan.record(
                             handle = scene.items[run.item].normals else ABSENT
                         elif slot == 2
                             handle = scene.items[run.item].roughness else ABSENT
+                        elif slot == 4
+                            handle = scene.items[run.item].fine else ABSENT
                         mut wanted := 0
                         if handle >= 0 and handle + 1 < self.textures.len()
                             wanted = handle + 1
@@ -6555,6 +7080,8 @@ fn Vulkan.record_creases(
                         scissor,
                         march: scene.halo_marches(),
                     )
+    if part != 1 and scene.looked_through()
+        self.keep_under()
     unsafe
         i64_at(pass_info, 16, next)
         vkCmdBeginRenderPass(cb, pass_info, 0)
@@ -6603,9 +7130,10 @@ fn Vulkan.record_unshaded(
             vkCmdBindVertexBuffers(cb, 0, if run.bends then 6 else 5, buffers, offsets)
             vkCmdBindIndexBuffer(cb, self.loaded[mesh].indices, self.loaded[mesh].starts[4], 1)
             ground := item.layers != none
-            for slot in 0..4
+            for slot in 0..5
                 at := if slot == 0 then 0 else slot + 1
-                if slot > 0 and (not lamps or (at == 4 and not self.glows))
+                if slot > 0
+                    and (not lamps or (at == 4 and not self.glows) or (at == 5 and not self.fines))
                     continue
                 mut handle := item.emissive else ABSENT
                 if slot == 0
@@ -6614,6 +7142,8 @@ fn Vulkan.record_unshaded(
                     handle = if ground then (item.weights else ABSENT) else (item.normals else ABSENT)
                 elif slot == 2
                     handle = item.roughness else ABSENT
+                elif slot == 4
+                    handle = item.fine else ABSENT
                 mut wanted := 0
                 if handle >= 0 and handle + 1 < self.textures.len()
                     wanted = handle + 1
@@ -7679,9 +8209,11 @@ fn Vulkan.drop_enlarging(mut self)
     made.h = 0
     self.enlarging = made
 
-## What enlarging `target` to `w` by `h` and sharpening it need, made anew
-## when a size changes.
-fn Vulkan.enlarged(mut self, target Target, w int, h int) Enlarging ! VulkanError
+## Makes what enlarging and sharpening keep at every size, the passes and their
+## pipelines, when it is not there yet, and with a window the overlay's.
+fn Vulkan.enlarging_ready(mut self) Enlarging ! VulkanError
+    if held := self.enlarging
+        return self.enlarging_shown(held)?
     mut made := Enlarging(
         pass: 0,
         last_pass: 0,
@@ -7701,52 +8233,70 @@ fn Vulkan.enlarged(mut self, target Target, w int, h int) Enlarging ! VulkanErro
         sets: [],
         readback: Block(buffer: 0, memory: 0, map: 0),
     )
-    if held := self.enlarging
-        if held.w == w
-            and held.h == h
-            and held.sw == target.w
-            and held.sh == target.h
-            and held.seen == target.views[1]
-            return held
-        made = held
-    else
-        made.pass = make_flat_pass(self.device, 37, 1, -1, 5)?
-        made.last_pass = make_flat_pass(self.device, 37, 1, -1, 6)?
-        made.over_pass = make_flat_pass(self.device, 37, 1, 6, 6)?
-        push_range := rec(12)
-        u32_at(push_range, 0, 0x11)
-        u32_at(push_range, 8, 128)
-        layouts := rec(8)
-        i64_at(layouts, 0, self.texture_layout)
-        a := info(30, 48)
-        u32_at(a, 20, 1)
-        i64_at(a, 24, layouts)
-        u32_at(a, 32, 1)
-        i64_at(a, 40, push_range)
-        cell := rec(8)
-        unsafe
-            check(vkCreatePipelineLayout(self.device, a, 0, cell), "vkCreatePipelineLayout")?
-        made.layout = take(cell)
-        release(push_range)
-        release(layouts)
-        release(a)
-        made.enlarge_pipeline = make_flat_pipeline(
-            self.device,
-            made.layout,
-            made.pass,
-            spirv.enlarge_fragment_words(),
-            1,
-            0,
-        )?
-        made.sharpen_pipeline = make_flat_pipeline(
-            self.device,
-            made.layout,
-            made.last_pass,
-            spirv.sharpen_fragment_words(),
-            1,
-            0,
-        )?
+    made.pass = make_flat_pass(self.device, 37, 1, -1, 5)?
+    made.last_pass = make_flat_pass(self.device, 37, 1, -1, 6)?
+    made.over_pass = make_flat_pass(self.device, 37, 1, 6, 6)?
+    push_range := rec(12)
+    u32_at(push_range, 0, 0x11)
+    u32_at(push_range, 8, 128)
+    layouts := rec(8)
+    i64_at(layouts, 0, self.texture_layout)
+    a := info(30, 48)
+    u32_at(a, 20, 1)
+    i64_at(a, 24, layouts)
+    u32_at(a, 32, 1)
+    i64_at(a, 40, push_range)
+    cell := rec(8)
+    unsafe
+        check(vkCreatePipelineLayout(self.device, a, 0, cell), "vkCreatePipelineLayout")?
+    made.layout = take(cell)
+    release(push_range)
+    release(layouts)
+    release(a)
+    made.enlarge_pipeline = make_flat_pipeline(
+        self.device,
+        made.layout,
+        made.pass,
+        spirv.enlarge_fragment_words(),
+        1,
+        0,
+    )?
+    made.sharpen_pipeline = make_flat_pipeline(
+        self.device,
+        made.layout,
+        made.last_pass,
+        spirv.sharpen_fragment_words(),
+        1,
+        0,
+    )?
     self.enlarging = made
+    self.enlarging_shown(made)?
+
+## `held` with the pipeline of the window's overlay over a sharpened frame.
+fn Vulkan.enlarging_shown(mut self, held Enlarging) Enlarging ! VulkanError
+    win := self.window else return held
+    if held.overlay_pipeline != 0
+        return held
+    mut made := held
+    made.overlay_pipeline = make_overlay_pipeline(
+        self.device,
+        win.layout,
+        made.over_pass,
+        one_sample: true,
+    )?
+    self.enlarging = made
+    made
+
+## What enlarging `target` to `w` by `h` and sharpening it need, made anew
+## when a size changes.
+fn Vulkan.enlarged(mut self, target Target, w int, h int) Enlarging ! VulkanError
+    mut made := self.enlarging_ready()?
+    if made.w == w
+        and made.h == h
+        and made.sw == target.w
+        and made.sh == target.h
+        and made.seen == target.views[1]
+        return made
     self.drop_enlarging()
     # Usage: transfer source 1, sampled 4, color attachment 0x10.
     one, one_memory, one_view := self.image(w, h, 37, 1, 0x14, 1)?
@@ -7836,15 +8386,7 @@ fn Vulkan.enlarge_frame(
         vkCmdEndRenderPass(cb)
     self.transition(frame, 5, 6, 0x20, 0x800, 0x80, 0x1000)
     if over
-        if win := self.window
-            if made.overlay_pipeline == 0
-                made.overlay_pipeline = make_overlay_pipeline(
-                    self.device,
-                    win.layout,
-                    made.over_pass,
-                    one_sample: true,
-                )?
-                self.enlarging = made
+        if self.window != none
             unsafe
                 i64_at(flat, 16, made.over_pass)
                 i64_at(flat, 24, made.frames[2])
@@ -8121,7 +8663,15 @@ fn Vulkan.post(mut self, scene gfx3d.Scene, target Target) Post? ! VulkanError
     first := self.part(-1, -1, if shaded then 2 else 5, shaded, false)?
     middle := if shaded then self.part(2, 4, if lit then 5 else 2, false, not lit)? else 0
     last := if lit then self.part(2, -2, 2, false, true)? else 0
-    between := if shaded and (aired or hazy or clouded) then self.part(2, 4, 2, true, false)? else 0
+    # Water that shows what lies under it (std.gfx3d.137) keeps the frame after
+    # the items that take no shade are drawn once more.
+    between := if shaded and (aired or hazy or clouded or scene.looked_through()) then self.part(
+        2,
+        4,
+        2,
+        true,
+        false,
+    )? else 0
     creases := if shaded then self.creased(target, scene.occlusion_half())? else none
     glow := if lit then self.glowing(target)? else none
     beams := if aired then self.beaming(target, false)? else none
@@ -8252,6 +8802,16 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateSemaphore(
 ) i32
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroySemaphore(dev int, semaphore int, alloc int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdResolveImage(
+    cb int,
+    src int,
+    src_layout int,
+    dst int,
+    dst_layout int,
+    count int,
+    regions int,
+)
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdBlitImage(
     cb int,

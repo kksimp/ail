@@ -369,6 +369,39 @@ pub fn Mesh.skinned(self) bool
     n := self.vertex_count() * 4
     n > 0 and self.joints.len() == n and self.weights.len() == n
 
+## The mesh with only what picking and the check of what is in view read
+## (std.gfx3d.138): its points and triangles, the joints and weights of one that
+## bends, the heights the wind sways it by and its solid box. It has no normals, uvs or colors, so it is for no
+## renderer to draw.
+pub fn Mesh.for_picking(self) Mesh
+    Mesh(
+        positions: self.positions,
+        normals: [],
+        indices: self.indices,
+        joints: self.joints,
+        weights: self.weights,
+        sway: self.sway,
+        flutter: self.flutter,
+        solid: self.solid,
+    )
+
+## What a GPU's frame still asks of the mesh once the GPU has it: whether it is
+## empty, bends or stands on stems, and the box it hides things behind.
+pub fn Mesh.husk(self) Mesh
+    if self.vertex_count() == 0
+        return empty_mesh()
+    bends := self.skinned()
+    stems := self.stemmed()
+    Mesh(
+        positions: [0.0, 0.0, 0.0],
+        normals: [],
+        indices: [],
+        joints: if bends then [0, 0, 0, 0] else [],
+        weights: if bends then [1.0, 0.0, 0.0, 0.0] else [],
+        sway: if stems then [0.0] else [],
+        solid: self.solid,
+    )
+
 ## One more than the highest joint the mesh names, 0 for one without joints.
 pub fn Mesh.joint_count(self) int
     if not self.skinned()
@@ -412,15 +445,17 @@ pub fn Mesh.posed(self, pose List[Mat4]) Mesh
             m[1] * x + m[5] * y + m[9] * z + m[13],
             m[2] * x + m[6] * y + m[10] * z + m[14],
         ])
-        a := self.normals[i * 3]
-        b := self.normals[i * 3 + 1]
-        c := self.normals[i * 3 + 2]
-        n := v3(
-            m[0] * a + m[4] * b + m[8] * c,
-            m[1] * a + m[5] * b + m[9] * c,
-            m[2] * a + m[6] * b + m[10] * c,
-        ).unit()
-        normals.extend([n.x, n.y, n.z])
+        # A mesh kept for picking alone has none (std.gfx3d.138).
+        if self.normals.len() == self.positions.len()
+            a := self.normals[i * 3]
+            b := self.normals[i * 3 + 1]
+            c := self.normals[i * 3 + 2]
+            n := v3(
+                m[0] * a + m[4] * b + m[8] * c,
+                m[1] * a + m[5] * b + m[9] * c,
+                m[2] * a + m[6] * b + m[10] * c,
+            ).unit()
+            normals.extend([n.x, n.y, n.z])
         if runs
             d := self.strands[i * 3]
             e := self.strands[i * 3 + 1]
@@ -507,25 +542,174 @@ pub fn Mesh.runs(self) bool
         and self.strands.len() == self.positions.len()
         and self.colors.len() != self.positions.len()
 
+## `a.min(b)` and `a.max(b)` in plain comparisons, because `float.min` and
+## `float.max` are calls into the runtime, which were half the time of the
+## bounds of a crowd. To go once the compiler makes them instructions.
+## They differ from those for a NaN and in which zero they give: a bound of
+## -0 is the bound of 0, and a pose with a NaN in it draws nothing.
+fn lesser(a float, b float) float
+    if a < b
+        return a
+    b
+
+fn greater(a float, b float) float
+    if a > b
+        return a
+    b
+
 ## A box around wherever `pose` can take a mesh that lies between `low` and
 ## `high`: a blend of joints stays inside what each joint alone reaches.
 pub fn posed_bounds(low Vec3, high Vec3, pose List[Mat4])(Vec3, Vec3)
     if pose.len() == 0
         return (low, high)
-    mut a := v3(1.0e30, 1.0e30, 1.0e30)
-    mut b := v3(-1.0e30, -1.0e30, -1.0e30)
+    # Plain numbers: a `Vec3` for each corner of each joint was most of what
+    # a frame of a crowd allocated. The least of a sum over the box's corners
+    # is the sum of the least of each part.
+    mut lx := 1.0e30
+    mut ly := 1.0e30
+    mut lz := 1.0e30
+    mut hx := -1.0e30
+    mut hy := -1.0e30
+    mut hz := -1.0e30
     for joint in pose
         m := joint.m
-        for corner in 0..8
-            x := if corner % 2 == 0 then low.x else high.x
-            y := if corner / 2 % 2 == 0 then low.y else high.y
-            z := if corner / 4 == 0 then low.z else high.z
-            px := m[0] * x + m[4] * y + m[8] * z + m[12]
-            py := m[1] * x + m[5] * y + m[9] * z + m[13]
-            pz := m[2] * x + m[6] * y + m[10] * z + m[14]
-            a = v3(a.x.min(px), a.y.min(py), a.z.min(pz))
-            b = v3(b.x.max(px), b.y.max(py), b.z.max(pz))
-    (a, b)
+        lx = lesser(
+            lx,
+            lesser(
+                m[0] * low.x,
+                m[0] * high.x,
+            ) + lesser(m[4] * low.y, m[4] * high.y) + lesser(m[8] * low.z, m[8] * high.z) + m[12],
+        )
+        hx = greater(
+            hx,
+            greater(
+                m[0] * low.x,
+                m[0] * high.x,
+            ) + greater(m[4] * low.y, m[4] * high.y) + greater(m[8] * low.z, m[8] * high.z) + m[12],
+        )
+        ly = lesser(
+            ly,
+            lesser(
+                m[1] * low.x,
+                m[1] * high.x,
+            ) + lesser(m[5] * low.y, m[5] * high.y) + lesser(m[9] * low.z, m[9] * high.z) + m[13],
+        )
+        hy = greater(
+            hy,
+            greater(
+                m[1] * low.x,
+                m[1] * high.x,
+            ) + greater(m[5] * low.y, m[5] * high.y) + greater(m[9] * low.z, m[9] * high.z) + m[13],
+        )
+        lz = lesser(
+            lz,
+            lesser(m[2] * low.x, m[2] * high.x) + lesser(m[6] * low.y, m[6] * high.y) + lesser(
+                m[10] * low.z,
+                m[10] * high.z,
+            ) + m[14],
+        )
+        hz = greater(
+            hz,
+            greater(m[2] * low.x, m[2] * high.x) + greater(m[6] * low.y, m[6] * high.y) + greater(
+                m[10] * low.z,
+                m[10] * high.z,
+            ) + m[14],
+        )
+    (v3(lx, ly, lz), v3(hx, hy, hz))
+
+## `pose` as `Instance.bones` holds it: 64 bytes a joint, its 16 numbers as
+## `f32`, low byte first (std.gfx3d.139).
+pub fn packed_pose(pose List[Mat4]) bytes
+    mut out := List[u8]()
+    out.reserve(pose.len() * 64)
+    for joint in pose
+        for v in joint.m
+            out.push_f32_le(v)
+    bytes.from_list(out)
+
+## `posed_bounds` of a packed pose.
+fn packed_bounds(low Vec3, high Vec3, bones bytes)(Vec3, Vec3)
+    mut lx := 1.0e30
+    mut ly := 1.0e30
+    mut lz := 1.0e30
+    mut hx := -1.0e30
+    mut hy := -1.0e30
+    mut hz := -1.0e30
+    for k in 0..bones.len() / 64
+        o := k * 64
+        ax := bones.f32_le(o)
+        ay := bones.f32_le(o + 4)
+        az := bones.f32_le(o + 8)
+        bx := bones.f32_le(o + 16)
+        by := bones.f32_le(o + 20)
+        bz := bones.f32_le(o + 24)
+        gx := bones.f32_le(o + 32)
+        gy := bones.f32_le(o + 36)
+        gz := bones.f32_le(o + 40)
+        tx := bones.f32_le(o + 48)
+        ty := bones.f32_le(o + 52)
+        tz := bones.f32_le(o + 56)
+        lx = lesser(
+            lx,
+            lesser(
+                ax * low.x,
+                ax * high.x,
+            ) + lesser(bx * low.y, bx * high.y) + lesser(gx * low.z, gx * high.z) + tx,
+        )
+        ly = lesser(
+            ly,
+            lesser(
+                ay * low.x,
+                ay * high.x,
+            ) + lesser(by * low.y, by * high.y) + lesser(gy * low.z, gy * high.z) + ty,
+        )
+        lz = lesser(
+            lz,
+            lesser(
+                az * low.x,
+                az * high.x,
+            ) + lesser(bz * low.y, bz * high.y) + lesser(gz * low.z, gz * high.z) + tz,
+        )
+        hx = greater(
+            hx,
+            greater(
+                ax * low.x,
+                ax * high.x,
+            ) + greater(bx * low.y, bx * high.y) + greater(gx * low.z, gx * high.z) + tx,
+        )
+        hy = greater(
+            hy,
+            greater(
+                ay * low.x,
+                ay * high.x,
+            ) + greater(by * low.y, by * high.y) + greater(gy * low.z, gy * high.z) + ty,
+        )
+        hz = greater(
+            hz,
+            greater(
+                az * low.x,
+                az * high.x,
+            ) + greater(bz * low.y, bz * high.y) + greater(gz * low.z, gz * high.z) + tz,
+        )
+    (v3(lx, ly, lz), v3(hx, hy, hz))
+
+## `a == b` eight bytes at a time, because `bytes ==` is a loop of one byte at
+## a time, which cost more than packing a pose does. To go once the compiler
+## compares in words.
+fn same_bytes(a bytes, b bytes) bool
+    if a.len() != b.len()
+        return false
+    words := a.len() / 8
+    for k in 0..words
+        if a.i64_le(k * 8) != b.i64_le(k * 8)
+            return false
+    for k in words * 8..a.len()
+        if a[k] != b[k]
+            return false
+    true
+
+## How many items before one are asked for a pose already written.
+SHARED_PIECES := 16
 
 ## One drawing of a mesh in a frame: `mesh` is the handle the renderer gave it.
 ## The mesh is scaled by `scale` (1 on each axis when `none`), rolled `roll`
@@ -573,6 +757,12 @@ pub struct Instance
     ## The handle of a texture whose colors the surface gives off itself, added
     ## whatever the light does, as lit windows at night (std.gfx3d.33).
     pub emissive int? = none
+    ## The handle of a small normal map that repeats over the item, on top of
+    ## its `normals` or without any: pores, a weave, the grit of stone
+    ## (std.gfx3d.135). How often and how strongly is in the item's `finish`
+    ## (`Finish.fine_tile`, `Finish.fine`), which it needs, and it is gone
+    ## where the finish is. An item with `layers` or a `veil` shows none.
+    pub fine int? = none
     ## The handle of a texture of layers, from `Renderer.add_layers`, for ground:
     ## each pixel mixes them by the weights in the red, green, blue and alpha of
     ## the texture `weights`, laid over the mesh by its `uvs`, while the layers
@@ -594,6 +784,10 @@ pub struct Instance
     ## The matrix of each joint of a mesh that bends (std.gfx3d.26), from
     ## `model.Model.pose`; empty for the mesh as it is.
     pub pose List[Mat4] = []
+    ## The same from `packed_pose`, used in place of `pose` when not empty
+    ## (std.gfx3d.139). The pieces of one body that stand together in the items
+    ## and hold the same bytes are written for the GPU once.
+    pub bones bytes = b""
     ## Whether the item casts a shadow: not for a sky or the land under
     ## everything, which would widen the shadow map (std.gfx3d.27).
     pub casts bool = true
@@ -664,7 +858,12 @@ pub fn Instance.reach(
     wind Vec3? = none,
     stemmed bool = false,
 )(Vec3, Vec3)
-    a, b := if bends then posed_bounds(low, high, self.pose) else (low, high)
+    a, b := if not bends
+        (low, high)
+    elif self.bones.len() >= 64
+        packed_bounds(low, high, self.bones)
+    else
+        posed_bounds(low, high, self.pose)
     blowing := wind else return (a, b)
     lean := blowing.length() * self.sway.abs()
     if lean == 0.0
@@ -688,6 +887,16 @@ pub fn Instance.reach(
         far / size.z.abs().max(1.0e-6),
     )
     (a.minus(pad), b.plus(pad))
+
+## Whether the item has a pose, packed or not.
+pub fn Instance.is_posed(self) bool
+    self.bones.len() >= 64 or self.pose.len() > 0
+
+## The item's pose as matrices, from `bones` when it holds one.
+pub fn Instance.joints(self) List[Mat4]
+    if self.bones.len() < 64
+        return self.pose
+    [Mat4(m: [self.bones.f32_le(k * 64 + i * 4) for i in 0..16]) for k in 0..self.bones.len() / 64]
 
 ## How the wind gusts (std.gfx3d.42): the gusts pass a place `speed` radians a
 ## second and lie `ripple` radians apart for each unit along the wind, so a
@@ -1458,7 +1667,7 @@ pub fn Scene.sparks(self)(List[u8], List[Sparks])
             p := group.points[i]
             mut taken := 0.0
             mut haze := 0
-            if fog := self.fog
+            if fog := self.haze()
                 if from := eye
                     far := (p.at.minus(from).length() - fog.start).max(0.0)
                     thick := fog.density * (0.0 - fog.falloff * p.at.y.max(0.0)).exp()
@@ -1502,6 +1711,13 @@ pub WET_GLOSS := 48.0
 ## standing on it, nearly a mirror (std.gfx3d.49).
 pub WET_POOL := 512.0
 
+## What a surface that drinks the rain (`Finish.soak`, std.gfx3d.126) loses of
+## its color when it is soaked, the shine it then has at least, and how rough
+## it stays: darker than one the water runs off, and never a mirror.
+pub SOAK_DARK := 0.5
+pub SOAK_SHINE := 0.25
+pub SOAK_ROUGH := 0.35
+
 pub struct Scene
     pub camera Camera
     pub items List[Instance]
@@ -1531,6 +1747,11 @@ pub struct Scene
     ## What moves across the frame as the camera moves drawn as a short
     ## streak (std.gfx3d.80).
     pub motion Motion? = none
+    ## How much snow lies, 0 none (at no cost) to 1 (std.gfx3d.130): whatever
+    ## is open to the sky and faces up turns white and matte, in patches at
+    ## part cover, the joints of a normal map first. With `rain_cover` it stays
+    ## bare under roofs, and an item's `rain_take` says how much it takes.
+    pub snow_cover float = 0.0
     ## How wet the weather has made things, 0 dry to 1 soaked: surfaces that
     ## face up get darker, shinier and glossier (std.gfx3d.49).
     pub wetness float = 0.0
@@ -1578,6 +1799,13 @@ pub struct Scene
     ## the sun and lamps, and with `rain_cover` kept from under roofs. It says
     ## nothing about the ground: give `wetness` for that.
     pub rain float = 0.0
+    ## Snow falling around the camera, 0 (none, at no cost) to 1
+    ## (std.gfx3d.124): soft flakes that drift with the wind and wander, lit
+    ## and kept from under roofs as `rain` is. With `rain` it is sleet.
+    pub snow float = 0.0
+    ## How much of its haze falling snow lays over the far, 1 by default and 0
+    ## for none (`Scene.haze`).
+    pub snow_haze float = 1.0
     ## The share of the wind the falling drops take (std.gfx3d.116): they stay
     ## near upright.
     pub rain_lean float = 0.25
@@ -1949,22 +2177,23 @@ pub fn shaft_fit(far float, near float) float
 ## columns of `lm` that take a step in the world to one in the map's space.
 ## All zeros without shafts.
 pub fn shaft_block(scene Scene, lm Mat4) List[float]
-    eye := scene.camera.eye() else return [0.0 for _ in 0..20]
+    mut out := [0.0 for _ in 0..20]
+    # The lying snow (std.gfx3d.130) rides in a float no shaft uses.
+    out[11] = scene.snow_cover.max(0.0).min(1.0)
+    eye := scene.camera.eye() else return out
     if not scene.shafts()
-        return [0.0 for _ in 0..20]
+        return out
     dir := scene.light.dir.unit()
-    mut out := [
-        lm.m[0] * eye.x + lm.m[4] * eye.y + lm.m[8] * eye.z + lm.m[12],
-        lm.m[1] * eye.x + lm.m[5] * eye.y + lm.m[9] * eye.z + lm.m[13],
-        lm.m[2] * eye.x + lm.m[6] * eye.y + lm.m[10] * eye.z + lm.m[14],
-        scene.light.shaft_reach(),
-        dir.x,
-        dir.y,
-        dir.z,
-        0.0,
-    ]
+    out[0] = lm.m[0] * eye.x + lm.m[4] * eye.y + lm.m[8] * eye.z + lm.m[12]
+    out[1] = lm.m[1] * eye.x + lm.m[5] * eye.y + lm.m[9] * eye.z + lm.m[13]
+    out[2] = lm.m[2] * eye.x + lm.m[6] * eye.y + lm.m[10] * eye.z + lm.m[14]
+    out[3] = scene.light.shaft_reach()
+    out[4] = dir.x
+    out[5] = dir.y
+    out[6] = dir.z
     for column in 0..3
-        out.extend([lm.m[column * 4], lm.m[column * 4 + 1], lm.m[column * 4 + 2], 0.0])
+        for row in 0..3
+            out[8 + column * 4 + row] = lm.m[column * 4 + row]
     out
 
 # ---- Effects a frame's shaders may leave out ----
@@ -2017,6 +2246,13 @@ pub EXTRA_FINISH := 131072
 ## Some finish has the shine of strands (std.gfx3d.119): only with
 ## `EXTRA_FINISH`.
 pub EXTRA_STRAND := 16777216
+## Some item shows a fine relief (std.gfx3d.135): only with `EXTRA_FINISH`.
+pub EXTRA_FINE := 268435456
+## Some finish holds drops of rain (std.gfx3d.127), and it is wet: only with
+## `EXTRA_FINISH` and `EXTRA_WET`.
+pub EXTRA_BEADS := 536870912
+## Snow lies (std.gfx3d.130): only with `EXTRA_WET`, whose rain it keeps off.
+pub EXTRA_SNOW := 1073741824
 
 ## A grade with `Tone.AgX` or `Tone.Neutral` (std.gfx3d.100).
 pub EXTRA_CURVES := 8388608
@@ -2038,6 +2274,7 @@ pub ITEMS_CUT := 4
 pub ITEMS_MATERIAL := 8
 pub ITEMS_FINISH := 16
 pub ITEMS_RELIEF := 32
+pub ITEMS_FINE := 64
 
 ## What the items ask of the lighting, added up, found in one pass over them.
 ## A renderer asks once a frame and hands the answer to `needs_lamps` and
@@ -2060,7 +2297,9 @@ pub fn Scene.item_uses(self) int
             out = out | ITEMS_LIT
         if item.relief > 0.0 and item.sunk()
             out = out | ITEMS_RELIEF
-        if out == 63
+        if (out & ITEMS_FINE) == 0 and item.fine != none and self.fined(item)
+            out = out | ITEMS_FINE
+        if out == 127
             break
     out
 
@@ -2083,21 +2322,23 @@ pub fn Scene.lit_extras(self, uses int? = none) int
             out += EXTRA_CURVES
         if (self.grade else Grade()).dither
             out += EXTRA_DITHER
-    if self.fog != none
+    if self.haze() != none
         out += EXTRA_FOG
     if self.shadow_steps() > 1
         out += EXTRA_STEPS
     # A material mirrors what is around it whatever `Light.mirror` is.
     if self.light.mirror > 0.0 or (found & ITEMS_MATERIAL) != 0
         out += EXTRA_MIRROR
-        if self.mirror_frame != none
+        if (if kept := self.mirror_frame then kept.solids else false)
             out += EXTRA_FRAME
     if (found & ITEMS_MATERIAL) != 0
         out += EXTRA_MATERIAL
     if self.light.contact_walk() > 0.0
         out += EXTRA_CONTACT
-    if self.wetness > 0.0
+    if self.wetness > 0.0 or self.snow_cover > 0.0
         out += EXTRA_WET
+        if self.snow_cover > 0.0
+            out += EXTRA_SNOW
         if self.puddle_block().0 > 0.0
             out += EXTRA_PUDDLES
         if self.ring_block().0 > 0.0
@@ -2118,6 +2359,10 @@ pub fn Scene.lit_extras(self, uses int? = none) int
         out += EXTRA_FINISH
         if self.stranded()
             out += EXTRA_STRAND
+        if (found & ITEMS_FINE) != 0
+            out += EXTRA_FINE
+        if self.beaded()
+            out += EXTRA_BEADS
     if self.watery()
         out += EXTRA_WATER
     if self.clouded()
@@ -2130,7 +2375,10 @@ pub fn Scene.lit_extras(self, uses int? = none) int
 pub fn Scene.watery(self) bool
     for k in 0..self.veils.len().min(MAX_VEILS)
         v := self.veils[k]
-        if v.foam > 0.0 or v.by_wind or (v.mirror and self.mirror_frame != none)
+        if v.foam > 0.0
+            or v.by_wind
+            or (v.mirror and self.mirror_frame != none)
+            or v.looked_through()
             return true
     false
 
@@ -2361,6 +2609,11 @@ pub struct MirrorFrame
     pub thick float = 0.4
     ## A frame that takes nothing from the one before: the first after a cut.
     pub cut bool = false
+    ## Whether solid surfaces that are sharp mirrors show it, and not only
+    ## water with `Veil.mirror`. False is the cheap way: the solid items'
+    ## shaders are then the ones of a scene with no frame kept (std.gfx3d.120).
+    ## A shiny floor or wet ground that mirrors the scene needs it.
+    pub solids bool = true
 
 ## How many places along a mirrored line are asked, and how many times the
 ## stretch where it goes behind a surface is halved (std.gfx3d.84).
@@ -2450,14 +2703,18 @@ pub fn contact_end(t float) float
 ## there is no such frame: the 16 numbers of the camera matrix `before` that
 ## frame was drawn with, then `reach` (0 without a mirrored frame), `thick`,
 ## the width and height, that camera's `curve_of`, `MIRROR_CLEAR` pixels as a
-## share of the distance, and `Light.contact_walk`.
-pub fn Scene.mirror_block(self, before Mat4?, w int, h int) List[float]?
+## share of the distance, and `Light.contact_walk`. `reach` is 0 too in the
+## block of solid surfaces, `water` false, when they do not mirror the frame
+## (`MirrorFrame.solids`).
+pub fn Scene.mirror_block(self, before Mat4?, w int, h int, water bool = false) List[float]?
     was := before else return none
     walk := self.light.contact_walk()
     mut reach := 0.0
     mut thick := 0.0
+    mut solids := false
     if how := self.mirror_frame
         if not how.cut and how.reach > 0.0
+            solids = how.solids
             reach = how.reach
             thick = how.thick.max(0.0)
     if reach <= 0.0 and walk <= 0.0
@@ -2467,7 +2724,7 @@ pub fn Scene.mirror_block(self, before Mat4?, w int, h int) List[float]?
         return none
     mut out := was.m
     out.extend([
-        reach,
+        if water or solids then reach else 0.0,
         thick,
         w.to_float(),
         h.to_float(),
@@ -2573,7 +2830,7 @@ pub fn Scene.sky_run(self, square int, mut plan Plan) Instance?
     alone.put_instance(0, mut plan.records)
     mut at := plan.main.len()
     for i in 0..plan.main.len()
-        if self.items[plan.main[i].item].alpha < 1.0
+        if self.items[plan.main[i].item].alpha < 1.0 or self.is_laid(plan.main[i].item)
             at = i
             break
     plan.main.insert(at, Run(item: -1, first: first, count: 1))
@@ -2760,19 +3017,28 @@ pub fn soaked(
     pool float = 1.0,
     leaf bool = false,
     lawn float = 0.0,
+    soak float = 0.0,
 )(float, float, float)
-    wet := wetness.max(0.0).min(1.0) * up.max(0.0).min(1.0)
+    wet := soak_share(wetness, up, soak)
+    dark := WET_DARK + (SOAK_DARK - WET_DARK) * soak
     # A cut-out's normal points up where its leaves hang every way, so as a
     # film of water it would mirror the sun from all of a lawn (std.gfx3d.123).
-    if leaf
-        return (1.0 - WET_DARK * WET_LEAF * wet, shine, gloss)
-    # Ground under grass does as the grass on it, by its share.
-    if lawn > 0.0
-        _, glint, polish := soaked(wetness * (1.0 - lawn), up, shine, gloss, pool: pool)
-        return (1.0 - WET_DARK * wet * (1.0 - (1.0 - WET_LEAF) * lawn), glint, polish)
-    # A film of water at first, standing water as `wet` nears 1.
-    least := WET_GLOSS + (WET_POOL - WET_GLOSS) * wet * wet * wet * wet * pool
-    (1.0 - WET_DARK * wet, shine + (WET_SHINE - shine).max(0.0) * wet, gloss + (least - gloss).max(0.0) * wet)
+    # What it drinks shows on it all the same. Ground under grass does as the
+    # grass on it, by its share.
+    film := if leaf then wet * soak else wet * (1.0 - lawn)
+    kept := if leaf then WET_LEAF + (1.0 - WET_LEAF) * soak else 1.0 - (1.0 - WET_LEAF) * lawn
+    # A film of water at first, standing water as `film` nears 1, which none
+    # stands on what drinks it.
+    least := WET_GLOSS + (WET_POOL - WET_GLOSS) * film * film * film * film * pool * (1.0 - soak)
+    glint := WET_SHINE + (SOAK_SHINE - WET_SHINE) * soak
+    (1.0 - dark * kept * wet, shine + (glint - shine).max(0.0) * film, gloss + (least - gloss).max(0.0) * film)
+
+## How wet the weather makes a surface whose unit normal has the height `up`
+## (std.gfx3d.49), of which `soak` is drunk (std.gfx3d.126): what drinks is
+## wet on every side, for the water spreads in it.
+pub fn soak_share(wetness float, up float, soak float) float
+    faces := up.max(0.0).min(1.0)
+    wetness.max(0.0).min(1.0) * (faces + soak * (1.0 - faces))
 
 ## How much of the sky's light a surface mirrors and from how high up
 ## (std.gfx3d.48): `facing` is its unit normal times the direction to the eye,
@@ -2804,7 +3070,7 @@ pub fn Scene.needs_lamps(self, uses int? = none) bool
         # The rain's square leaves the sun's only a quarter of the map.
         or self.covered()
         or (self.sky and self.environment != none)
-        or self.fog != none
+        or self.haze() != none
         or self.grade != none
         or self.lawned()
         or self.clouded()
@@ -2844,6 +3110,19 @@ pub struct Veil
     ## The ripples run with `Scene.wind`, as steep as it blows at each place
     ## (`Scene.gust`) times `waves`; none without wind.
     pub by_wind bool = false
+    ## Water (std.gfx3d.137) with a `deep` bends the light on its way: what
+    ## lies under it is seen where the bent light comes from, and moves with
+    ## the ripples. 1 as water does, 0 not at all, 2 at most.
+    pub bend float = 0.0
+    ## The color, `0xRRGGBB`, that is left at `deep` of white light on its way
+    ## through water: a sea that takes red before blue has about 0x206070.
+    ## Without it every channel keeps 37 of 100.
+    pub under int? = none
+    ## A mark on the solid surface it lies in, such as dirt, a crack or a
+    ## poster (std.gfx3d.131): drawn over that surface before the shade of
+    ## corners, in the order of `Scene.items`, and it casts no shadow.
+    ## `Stamp.cut` makes its mesh.
+    pub laid bool = false
 
 ## The four ripples of water (std.gfx3d.69): each a direction over the
 ## ground, how many crests it has in a `span`, how fast it runs and its share
@@ -2978,6 +3257,14 @@ pub UNSHADED_NEARER := 0.00000024
 pub fn Instance.unshaded(self) bool
     not self.shade and not self.clear()
 
+## Whether item `n` is a mark on the surface it lies in (std.gfx3d.131).
+pub fn Scene.is_laid(self, n int) bool
+    # Most items have no veil: asked first, in place.
+    if self.items[n].veil == none
+        return false
+    v := self.veil_of(n) else return false
+    v.laid
+
 ## The slot of item `n`'s veil as a GPU's record holds it: 0 for none, 1 more
 ## than its number, 7 for a veil with no fades.
 pub fn Scene.veil_slot(self, n int) int
@@ -3000,6 +3287,223 @@ pub fn Scene.veils_meet(self) bool
             if v.meet > 0.0 or v.deep > 0.0 or v.foam > 0.0
                 return true
     false
+
+# ---- Marks on surfaces (std.gfx3d.131) ----
+
+## How far off its surface a mark's mesh lies, in the world's units: it keeps
+## the rounding of its corners from showing close by.
+pub MARK_LIFT := 0.0005
+
+## How much nearer to the eye than it is a mark is drawn: a share of the
+## depth from 0 to 1, against the rounding of depths far away, and one of how
+## far the eye is from the world's middle, against that of places there.
+pub LAID_NEARER := 0.00000036
+pub LAID_ROUNDING := 0.00000024
+
+## The camera matrix `vp`, seen from `eye`, that marks are drawn with. Only
+## their depths differ: at `far` from the eye they are nearer by `LAID_NEARER`
+## times `far` squared and `LAID_ROUNDING` times `far` times the eye's distance
+## from the middle, both over the camera's nearest distance.
+pub fn laid_matrix(vp Mat4, eye Vec3?) Mat4
+    mut out := vp
+    for i in 0..4
+        out.m[i * 4 + 2] = out.m[i * 4 + 2] - out.m[i * 4 + 3] * LAID_NEARER
+    if at := eye
+        out.m[14] = out.m[14] - at.length() * LAID_ROUNDING
+    out
+
+## Where a mark is pressed onto a surface: a box around `at`, `wide` by `tall`
+## and `deep`, pressed towards `way`. On a wall the picture's top is up; on a
+## floor or a ceiling it points towards -z; `turn` turns it clockwise as seen.
+pub struct Stamp
+    pub at Vec3
+    pub way Vec3
+    pub wide float = 1.0
+    pub tall float = 1.0
+    pub deep float = 0.5
+    pub turn float = 0.0
+    ## The part of the texture the mark shows, so that many marks share one.
+    pub left float = 0.0
+    pub top float = 0.0
+    pub right float = 1.0
+    pub bottom float = 1.0
+    ## Faces whose normal has a cosine with the way back below this are left
+    ## out: the picture would be stretched over them.
+    pub steep float = 0.3
+
+## The stamp's directions: to the picture's right, to its top and `way`.
+fn Stamp.axes(self)(Vec3, Vec3, Vec3)
+    f := self.way.unit()
+    top := if f.y.abs() > 0.99 then v3(0.0, 0.0, -1.0) else v3(0.0, 1.0, 0.0)
+    up := top.minus(f.times(top.dot(f))).unit()
+    side := f.cross(up)
+    c := self.turn.cos()
+    s := self.turn.sin()
+    (side.times(c).minus(up.times(s)), up.times(c).plus(side.times(s)), f)
+
+## The part of `item`'s mesh that lies in the stamp's box and faces it, with
+## the stamp's picture laid over it: a mesh for an item that stands where
+## `item` does, with a veil that is `laid`. It has no triangle when nothing of
+## the mesh is there, and for a mesh that bends. Every triangle of `mesh` is
+## looked at: call it when the mark is made, not in every frame.
+pub fn Stamp.cut(self, mesh Mesh, item Instance) Mesh
+    mut out := Mesh(positions: [], normals: [], indices: [])
+    sc := item.size()
+    if mesh.skinned()
+        or sc.x * sc.y * sc.z == 0.0
+        or self.way.length() == 0.0
+        or self.wide <= 0.0
+        or self.tall <= 0.0
+        or self.deep <= 0.0
+        return out
+    side, up, way := self.axes()
+    x, y, z := item.axes()
+    off := item.at.minus(self.at)
+    # From the mesh to the box, whose sides are at -1 and 1.
+    mut to := List[float]()
+    for axis, half in [(side, self.wide), (up, self.tall), (way, self.deep)]
+        k := 2.0 / half
+        to.extend([
+            axis.dot(x) * sc.x * k,
+            axis.dot(y) * sc.y * k,
+            axis.dot(z) * sc.z * k,
+            axis.dot(off) * k,
+        ])
+    # A mesh turned inside out by its scale has its corners the other way.
+    back := v3(0.0 - way.dot(x) / sc.x, 0.0 - way.dot(y) / sc.y, 0.0 - way.dot(z) / sc.z)
+    for t in 0..mesh.indices.len() / 3
+        mut spots := List[float]()
+        mut inside := true
+        for k in 0..3
+            i := mesh.indices[t * 3 + k] * 3
+            for r in 0..3
+                spots.push(to[r * 4] * mesh.positions[i] + to[r * 4 + 1] * mesh.positions[i + 1] + to[r * 4 + 2] * mesh.positions[i + 2] + to[r * 4 + 3])
+        for r in 0..3
+            a := spots[r]
+            b := spots[r + 3]
+            c := spots[r + 6]
+            if (a > 1.0 and b > 1.0 and c > 1.0) or (a < -1.0 and b < -1.0 and c < -1.0)
+                inside = false
+        if not inside
+            continue
+        pa := mesh.corner_at(mesh.indices[t * 3])
+        pb := mesh.corner_at(mesh.indices[t * 3 + 1])
+        pc := mesh.corner_at(mesh.indices[t * 3 + 2])
+        face := pb.minus(pa).cross(pc.minus(pa))
+        # The world's normal is the face's over the scale, turned.
+        long := v3(face.x / sc.x, face.y / sc.y, face.z / sc.z).length()
+        if long == 0.0 or face.dot(back) < self.steep * long
+            continue
+        # The corners as shares of the triangle's own, cut by the six sides.
+        mut poly := [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)]
+        for r in 0..3
+            for sign in [1.0, -1.0]
+                poly = cut_by(poly, spots[r] * sign, spots[r + 3] * sign, spots[r + 6] * sign)
+        if poly.len() < 3
+            continue
+        first := out.vertex_count()
+        for ka, kb, kc in poly
+            p := pa.times(ka).plus(pb.times(kb)).plus(pc.times(kc))
+            na := mesh.normal_at(mesh.indices[t * 3])
+            nb := mesh.normal_at(mesh.indices[t * 3 + 1])
+            nc := mesh.normal_at(mesh.indices[t * 3 + 2])
+            n := na.times(ka).plus(nb.times(kb)).plus(nc.times(kc)).unit()
+            lift := v3(n.x / sc.x, n.y / sc.y, n.z / sc.z).unit().times(MARK_LIFT)
+            out.positions.extend([p.x + lift.x / sc.x, p.y + lift.y / sc.y, p.z + lift.z / sc.z])
+            out.normals.extend([n.x, n.y, n.z])
+            a := spots[0] * ka + spots[3] * kb + spots[6] * kc
+            b := spots[1] * ka + spots[4] * kb + spots[7] * kc
+            out.uvs.extend([
+                self.left + (self.right - self.left) * (a + 1.0) * 0.5,
+                self.top + (self.bottom - self.top) * (1.0 - b) * 0.5,
+            ])
+        for k in 2..poly.len()
+            out.indices.extend([first, first + k - 1, first + k])
+    out
+
+fn Mesh.corner_at(self, i int) Vec3
+    v3(self.positions[i * 3], self.positions[i * 3 + 1], self.positions[i * 3 + 2])
+
+fn Mesh.normal_at(self, i int) Vec3
+    v3(self.normals[i * 3], self.normals[i * 3 + 1], self.normals[i * 3 + 2])
+
+## The part of a flat shape, its corners as shares of a triangle's three,
+## where a number that is `a`, `b` and `c` at those three is at most 1.
+fn cut_by(poly List[(float, float, float)], a float, b float, c float) List[(float, float, float)]
+    if a <= 1.0 and b <= 1.0 and c <= 1.0
+        return poly
+    mut out := List[(float, float, float)]()
+    for i in 0..poly.len()
+        p := poly[i]
+        q := poly[(i + 1) % poly.len()]
+        at_p := p.0 * a + p.1 * b + p.2 * c - 1.0
+        at_q := q.0 * a + q.1 * b + q.2 * c - 1.0
+        if at_p <= 0.0
+            out.push(p)
+        if (at_p < 0.0 and at_q > 0.0) or (at_p > 0.0 and at_q < 0.0)
+            k := at_p / (at_p - at_q)
+            out.push((p.0 + (q.0 - p.0) * k, p.1 + (q.1 - p.1) * k, p.2 + (q.2 - p.2) * k))
+    out
+
+## Marks made while a game runs, on things that stand still: at most `most` of
+## them, the oldest making room for the newest, as one mesh and so one draw.
+pub struct Marks
+    pub most int = 64
+    ## Where their mesh's item stands: at the first mark.
+    pub origin Vec3? = none
+    ## One mesh for each mark, the oldest first, around `origin`.
+    pub pieces List[Mesh] = []
+
+## Adds what `stamp` cuts out of `item`'s mesh, over the marks there are, and
+## says whether it was anything. The mesh from `Marks.mesh` is then to be given
+## to the renderer once more (`Renderer.update_mesh`).
+pub fn Marks.add(mut self, stamp Stamp, mesh Mesh, item Instance) bool
+    if self.most <= 0
+        return false
+    mut piece := stamp.cut(mesh, item)
+    if piece.indices.len() == 0
+        return false
+    from := self.origin else stamp.at
+    self.origin = from
+    x, y, z := item.axes()
+    sc := item.size()
+    off := item.at.minus(from)
+    for i in 0..piece.vertex_count()
+        p := piece.corner_at(i)
+        n := piece.normal_at(i)
+        q := x.times(p.x * sc.x).plus(y.times(p.y * sc.y)).plus(z.times(p.z * sc.z)).plus(off)
+        d := x.times(n.x / sc.x).plus(y.times(n.y / sc.y)).plus(z.times(n.z / sc.z)).unit()
+        for k, v in [q.x, q.y, q.z].enumerate()
+            piece.positions[i * 3 + k] = v
+        for k, v in [d.x, d.y, d.z].enumerate()
+            piece.normals[i * 3 + k] = v
+    while self.pieces.len() >= self.most
+        _ := self.pieces.remove_at(0)
+    self.pieces.push(piece)
+    true
+
+## All the marks as one mesh.
+pub fn Marks.mesh(self) Mesh
+    mut out := Mesh(positions: [], normals: [], indices: [])
+    for piece in self.pieces
+        first := out.vertex_count()
+        out.positions.extend(piece.positions)
+        out.normals.extend(piece.normals)
+        out.uvs.extend(piece.uvs)
+        out.indices.extend([first + i for i in piece.indices])
+    out
+
+## The item that draws them: `mesh` is the handle of `Marks.mesh`, `texture`
+## the one of their picture and `veil` the number of a veil that is `laid`.
+pub fn Marks.item(self, mesh int, texture int, veil int) Instance
+    Instance(
+        mesh: mesh,
+        at: self.origin else v3(0.0, 0.0, 0.0),
+        color: 0xffffff,
+        texture: texture,
+        veil: veil,
+        casts: false,
+    )
 
 ## The two numbers that turn a depth of the frame, 0 near to 1 far, into a
 ## distance from the nearest thing drawn, along the camera's direction:
@@ -3047,6 +3551,12 @@ pub fn veil_share(
         k = k * (1.0 - (0.0 - gap.max(0.0) / v.deep).exp() * (1.0 - glancing))
     if foam > 0.0
         k = 1.0 - (1.0 - k) * (1.0 - foam)
+    k * veil_fade(v, gap, dist)
+
+## How much of a veil its fades leave (std.gfx3d.68): where it meets what is
+## behind, near the eye and far away.
+pub fn veil_fade(v Veil, gap float, dist float) float
+    mut k := 1.0
     if v.meet > 0.0
         k = k * (gap / v.meet).max(0.0).min(1.0)
     if v.near > 0.0
@@ -3054,6 +3564,86 @@ pub fn veil_share(
     if v.far > 0.0
         k = k * ((v.far - dist) * 5.0 / v.far).max(0.0).min(1.0)
     k
+
+# ---- What lies under water (std.gfx3d.137) ----
+
+## How much slower light is in water than in air: 1 less one over 1.333.
+pub WATER_BEND := 0.25
+
+## Light is bent as if water were no deeper than this many `deep`: almost
+## nothing is seen from further down.
+pub BEND_DEEPEST := 4.0
+
+## How often the bent light's way is halved to find where it meets the ground,
+## and by how much of the last part it may lie behind a surface and still meet
+## it there.
+pub BEND_HALVES := 5
+pub BEND_THICK := 4.0
+
+## Whether the frame behind the veil is looked up, to be bent or tinted.
+pub fn Veil.looked_through(self) bool
+    self.deep > 0.0 and not self.add and (self.bend > 0.0 or self.under != none)
+
+## Whether an item is drawn whose veil needs the picture of the solid items.
+pub fn Scene.looked_through(self) bool
+    if not self.veils.any(|v| v.looked_through()) or self.camera.depth_curve().0 == 0.0
+        return false
+    for n in 0..self.items.len()
+        if v := self.veil_of(n)
+            if v.looked_through()
+                return true
+    false
+
+## How fast each channel fades in water: -ln of what `under` keeps of it at
+## `deep`, 1 for each without `under`.
+pub fn Veil.fades(self) Vec3
+    c := self.under else return v3(1.0, 1.0, 1.0)
+    part := [((c / place % 256).to_float() / 255.0).max(1.0 / 255.0) for place in [65536, 256, 1]]
+    v3(0.0 - part[0].ln(), 0.0 - part[1].ln(), 0.0 - part[2].ln())
+
+## The way from a place on the water, whose normal is `n`, to where the light
+## comes from that is seen there along the unit direction `way`, when the
+## ground lies `gap` behind it along that direction. The ground is taken to be
+## as deep as straight on. Along `way` itself without `bend`.
+pub fn bent_way(way Vec3, n Vec3, gap float, bend float) Vec3
+    steep := 0.0 - n.dot(way)
+    if steep <= 0.0
+        return way.times(gap)
+    slow := 1.0 - WATER_BEND * bend.max(0.0).min(2.0)
+    down := (1.0 - slow * slow * (1.0 - steep * steep)).max(0.0001).sqrt()
+    way.times(slow).plus(n.times(slow * steep - down)).times(gap * steep / down)
+
+## The place `shift` pixels from `at` in a picture `size` pixels wide, or less
+## far where the picture ends: it comes ever nearer its last pixel's middle.
+pub fn bent_place(at float, shift float, size float) float
+    room := (if shift > 0.0 then size - 0.5 - at else at - 0.5).max(0.001)
+    at + (if shift > 0.0 then room else 0.0 - room) * (1.0 - (0.0 - shift.abs() / room).exp())
+
+## The share of water's own color in each channel, before its fades: `own`,
+## `glancing` and `foam` as for `veil_share`, `gap` to what is seen.
+pub fn Veil.tinted(self, gap float, glancing float, own float, foam float) Vec3
+    fades := self.fades()
+    kept := |f float| (0.0 - gap.max(0.0) / self.deep * f).exp() * (1.0 - glancing)
+    share := |f float| 1.0 - (1.0 - own * (1.0 - kept(f))) * (1.0 - foam)
+    v3(share(fades.x), share(fades.y), share(fades.z))
+
+## The 48 floats a GPU's frame block holds for it: the camera matrix `now`
+## the frame is drawn with, its width and height and two zeros, then for each
+## slot 1 to 7 the veil's `fades` and `bend`; the first of them -1 for a veil
+## that looks nothing up.
+pub fn Scene.bend_block(self, now Mat4, w int, h int) List[float]
+    mut out := now.m
+    out.extend([w.to_float(), h.to_float(), 0.0, 0.0])
+    known := self.camera.depth_curve().0 != 0.0
+    for k in 0..7
+        mut four := [-1.0, 0.0, 0.0, 0.0]
+        if known and k < self.veils.len().min(MAX_VEILS)
+            v := self.veils[k]
+            if v.looked_through()
+                f := v.fades()
+                four = [f.x, f.y, f.z, v.bend.max(0.0).min(2.0)]
+        out.extend(four)
+    out
 
 ## The 64 floats a GPU's frame block holds for the veils: the depth curve and
 ## the time, then for each slot 1 to 7 the veil's `meet`, `near`, `far` and 1
@@ -3106,7 +3696,7 @@ pub fn Scene.water_block(self, now Mat4, w int, h int) List[float]
             ])
         else
             out.extend([0.0, 0.0, 0.0, 0.0])
-    out.extend(self.mirror_block(now, w, h) else [0.0 for _ in 0..24])
+    out.extend(self.mirror_block(now, w, h, water: true) else [0.0 for _ in 0..24])
     out
 
 ## The most joint matrices a frame holds with every item's `rain_take` still
@@ -3129,6 +3719,67 @@ pub fn Instance.rain_taken(self, alpha float) float
         return taken
     taken * (alpha * 2.0 - 1.0).max(0.0).min(1.0)
 
+## The color of lying snow (std.gfx3d.130): under 1 so that the sun does not
+## clip it, and a little blue; how much of it a cut-out holds, whose normals
+## all say up; and the patches' size, so many a unit.
+pub SNOW_RED := 0.80
+pub SNOW_GREEN := 0.83
+pub SNOW_BLUE := 0.88
+pub SNOW_LEAF := 0.6
+pub SNOW_PATCH := 0.7
+pub SNOW_GRAIN := 16.0
+
+## The color of lying snow as the light takes it: in a graded frame, `linear`,
+## to the power 2.2.
+pub fn snow_color(linear bool) Vec3
+    if linear
+        return v3(SNOW_RED.pow(2.2), SNOW_GREEN.pow(2.2), SNOW_BLUE.pow(2.2))
+    v3(SNOW_RED, SNOW_GREEN, SNOW_BLUE)
+
+## How much of a place snow covers, and the grain it gives the normal
+## (std.gfx3d.130): `cover` is `Scene.snow_cover`, (`x`, `y`, `z`) where the
+## place is, `up` how much its surface faces up, `tilt` how far its normal
+## map turns it from that, 0 to 1 (joints and edges fill first), `away` how
+## far the eye is, past which the grain fades, and `leaf` a cut-out.
+pub fn snow_share(
+    cover float,
+    x float,
+    y float,
+    z float,
+    up float,
+    tilt float,
+    away float = 0.0,
+    leaf bool = false,
+)(float, float)
+    if not (cover > 0.0)
+        return (0.0, 0.0)
+    faces := ((up - 0.35) / 0.45).max(0.0).min(1.0)
+    # The puddles' two sizes of noise for the patches, and grains of a few
+    # centimetres that fray their edges and fade out before they shimmer.
+    sx := x * SNOW_PATCH
+    sz := z * SNOW_PATCH
+    # Turned, so that the grains do not line up with a game's streets.
+    wave := puddle_wave(
+        (x * 0.8 + z * 0.6 + y * 0.7) * SNOW_GRAIN,
+        (z * 0.8 - x * 0.6 + y * 0.4) * SNOW_GRAIN,
+    )
+    fine := (wave - 0.5) * (1.5 - away / 8.0).max(0.0).min(1.0)
+    held := 0.65 * puddle_wave(sx, sz) + 0.35 * puddle_wave(
+        sx * 2.03 + 17.3,
+        sz * 2.03 + 5.1,
+    ) + 0.5 * fine
+    # A thin dusting everywhere open, which closes to patches.
+    level := cover.min(1.0) * (1.55 + tilt.max(0.0).min(1.0)) -
+        0.15 -
+        held -
+        0.5 * (1.0 - up).max(0.0)
+    patch := (level * 9.0).max(0.0).min(1.0)
+    dust := (cover * 0.8).min(0.22) * (0.8 + 0.9 * fine).max(0.0).min(1.0)
+    mut share := faces * patch.max(dust)
+    if leaf
+        share *= (SNOW_LEAF + 2.5 * fine).max(0.15).min(1.0)
+    (share, 0.5 * fine * share)
+
 ## How many times larger than the texture its patches are (std.gfx3d.66).
 pub PATCH_SPAN := 8.0
 
@@ -3147,6 +3798,11 @@ pub RELIEF_LOW := 0.2
 ## something must stand above it to take all of the sun.
 pub RELIEF_SUN_STEPS := 4
 pub RELIEF_DARK := 6.0
+
+## A depth of fewer pixels than the first shows as none, and one of the second
+## or more as it is: stones of a pixel or two only shimmer.
+pub RELIEF_FAINT := 1.0
+pub RELIEF_CLEAR := 4.0
 
 ## Whether the renderers give the item depth: one with `relief` and `normals`
 ## that is solid, whole and no ground of layers.
@@ -3504,6 +4160,7 @@ pub fn Instance.pictured(self, count int) bool
         and (self.emissive else -1) < count
         and (self.layers else -1) < count
         and (self.weights else -1) < count
+        and (self.fine else -1) < count
 
 ## Whether the item is a material (std.gfx3d.81): `metal` or `rough` is set.
 pub fn Instance.material(self) bool
@@ -3576,6 +4233,23 @@ pub struct Finish
     pub strand float = 0.0
     ## How wide those bands are: from 0.2, a thin line, to 1, all over.
     pub strand_rough float = 0.4
+    ## Rain (std.gfx3d.126): how much of the scene's `wetness` the surface
+    ## drinks, from 0, water runs off it, to 1. What drinks is wet on every
+    ## side, darker, with a broad soft highlight and no mirror of water. Cloth
+    ## wants about 0.8. Unlike the rest of a finish it shows at any distance.
+    pub soak float = 0.0
+    ## Rain (std.gfx3d.127): how many drops of water stand side by side
+    ## across the item's picture, 0 for none. They stand on every side of
+    ## what water runs off, a car's paint or glass, thinly where it faces
+    ## down, and follow the item. About the picture's width on the item in
+    ## metres over 0.008 to start with: 150 for a picture 1.2 metres wide.
+    pub beads float = 0.0
+    ## Fine relief (std.gfx3d.135): how strongly the picture an item names in
+    ## `Instance.fine` tips its surface, from 0, not at all, to 1, as the
+    ## picture says, or more. Pores, a weave, the grit of stone.
+    pub fine float = 0.0
+    ## How many times that picture repeats across the item's own.
+    pub fine_tile float = 8.0
 
 pub MAX_FINISHES := 8
 
@@ -3708,6 +4382,16 @@ pub fn strand_in(table List[Finish], item Instance, red float, pixels float)(flo
 pub fn Scene.stranded(self) bool
     for i in 0..self.finishes.len().min(MAX_FINISHES)
         if self.finishes[i].strand > 0.0
+            return true
+    false
+
+## Whether drops may stand on an item (std.gfx3d.127): it is wet and some
+## finish of the scene has `beads`.
+pub fn Scene.beaded(self) bool
+    if self.wetness <= 0.0
+        return false
+    for i in 0..self.finishes.len().min(MAX_FINISHES)
+        if self.finishes[i].beads > 0.0
             return true
     false
 
@@ -3868,6 +4552,140 @@ pub fn Scene.finish_block(self) List[float]
             out[o + 11] = sheen_nap(finish.sheen_rough)
     out
 
+## What the shaders read of the finishes' `beads` (std.gfx3d.127), one float
+## for each of `MAX_FINISHES`, no less than 0.
+pub fn Scene.bead_block(self) List[float]
+    mut out := [0.0 for _ in 0..MAX_FINISHES]
+    for i in 0..self.finishes.len().min(MAX_FINISHES)
+        out[i] = self.finishes[i].beads.max(0.0)
+    out
+
+## What the shaders read of the finishes' fine relief (std.gfx3d.135), after
+## the `beads`: `fine_tile` for each of `MAX_FINISHES`, then `fine` for each.
+pub fn Scene.fine_block(self) List[float]
+    mut out := [0.0 for _ in 0..MAX_FINISHES * 2]
+    for i in 0..self.finishes.len().min(MAX_FINISHES)
+        out[i] = self.finishes[i].fine_tile
+        out[MAX_FINISHES + i] = self.finishes[i].fine.max(0.0)
+    out
+
+## How often the picture `Instance.fine` repeats at a place of `item`, and how
+## strongly it tips the surface there (std.gfx3d.135): of the item's finishes as
+## `skin_in` has them.
+pub fn fine_in(table List[Finish], item Instance, red float, pixels float)(float, float)
+    most := table.len().min(MAX_FINISHES)
+    low, high := finish_mask(red)
+    if n := finish_held(item.finish, most)
+        if low > 0.0
+            return (table[n].fine_tile, low * finish_share(pixels, table[n].near) * table[n].fine.max(0.0))
+    if n := finish_held(item.finish_over, most)
+        if high > 0.0
+            return (table[n].fine_tile, high * finish_share(pixels, table[n].near) * table[n].fine.max(0.0))
+    (0.0, 0.0)
+
+## How far a normal picture's color `texel` tips the surface towards where its
+## u grows and where its v does, by the red and the green. White, what an item
+## without the picture reads, tips nothing: no normal is that flat.
+pub fn fine_slope(texel Vec3, much float)(float, float)
+    if texel.x + texel.y > 1.9
+        return (0.0, 0.0)
+    ((texel.x * 2.0 - 1.0) * much, (1.0 - texel.y * 2.0) * much)
+
+## Whether item `n`'s `fine` shows at all, however close it is (std.gfx3d.135).
+pub fn Scene.fined(self, item Instance) bool
+    if item.fine == none or item.layers != none or item.veil != none
+        return false
+    first, over := self.finishes_of(item)
+    if n := first
+        if self.finishes[n].fine > 0.0
+            return true
+    if n := over
+        if self.finishes[n].fine > 0.0
+            return true
+    false
+
+## How many drops stand across the picture of `item` at a place, and how
+## much of the rain its finish there leaves in them, 0 to 1 (std.gfx3d.127):
+## of the item's finishes as `skin_in` has them.
+pub fn beads_in(table List[Finish], item Instance, red float, pixels float)(float, float)
+    most := table.len().min(MAX_FINISHES)
+    low, high := finish_mask(red)
+    if n := finish_held(item.finish, most)
+        if low > 0.0
+            return (table[n].beads.max(0.0), low * finish_share(pixels, table[n].near))
+    if n := finish_held(item.finish_over, most)
+        if high > 0.0
+            return (table[n].beads.max(0.0), high * finish_share(pixels, table[n].near))
+    (0.0, 0.0)
+
+## How much of `beads_in` stands where the surface's own normal has the
+## height `up`: little where it faces down, for drops fall off there.
+pub fn bead_hold(up float) float
+    0.15 + 0.85 * smooth_step(-0.9, -0.2, up)
+
+## How steep the edge of a drop is: how far it turns the surface's normal,
+## in lengths of that normal. And how much smaller the second layer's squares
+## are.
+pub BEAD_STEEP := 1.4
+pub BEAD_FINER := 1.7
+
+## How rough a drop counts as when a pixel is `share` of its half width:
+## smooth water up close, and the smaller it is on the screen the rougher,
+## for its normal turns further within a pixel, and a mirror that small would
+## only glitter.
+pub fn bead_rough(share float) float
+    (MATERIAL_SMOOTHEST + share).min(0.7)
+
+## `bead_rough` as the gloss of an item that is no material.
+pub fn bead_gloss(rough float) float
+    twice := rough * rough
+    (2.0 / (twice * twice) - 2.0).min(WET_POOL)
+
+## The drops at `(u, v)` of an item's picture times `Finish.beads`
+## (std.gfx3d.127): how far they turn the normal towards growing u and
+## growing v, how much of the place is under one, 0 to 1, and its
+## `bead_rough`. `amount` is how
+## much water there is, 0 to 1, and `step` how far `(u, v)` moves from one
+## pixel to the next: a drop is gone before it is under two pixels wide. Two
+## layers of squares with at most a drop in each, by `puddle_hash`.
+pub fn bead_slope(u float, v float, step float, amount float)(float, float, float, float)
+    mut su := 0.0
+    mut sv := 0.0
+    mut under := 0.0
+    mut rough := 0.0
+    for layer in 0..2
+        scale := if layer == 0 then 1.0 else BEAD_FINER
+        keeps := 1.0 - smooth_step(0.125, 0.25, step * scale)
+        # Each layer turned its own way, so that no rows show.
+        cos := if layer == 0 then 0.96 else 0.6
+        sin := if layer == 0 then 0.28 else -0.8
+        qu := (u * cos - v * sin) * scale + 3.7 * layer.to_float()
+        qv := (u * sin + v * cos) * scale + 1.3 * layer.to_float()
+        cu := qu.floor()
+        cv := qv.floor()
+        iu := cu.to_int() + 64 * layer
+        iv := cv.to_int()
+        # Drops grow with the water, the squares' one after another.
+        grown := ((amount - 0.75 * puddle_hash(iu + 37, iv + 91)) * 4.0).max(0.0).min(1.0)
+        a := puddle_hash(iu + 5, iv + 11)
+        b := puddle_hash(iu + 23, iv + 47)
+        # From a quarter of a square across to nine tenths of one.
+        whole := 0.13 + 0.32 * a * b
+        du := qu - cu - whole - (1.0 - 2.0 * whole) * a
+        dv := qv - cv - whole - (1.0 - 2.0 * whole) * b
+        wide := (whole * grown).max(0.001)
+        far := (du * du + dv * dv) / (wide * wide)
+        inside := (1.0 - far).max(0.0)
+        # A smaller drop does not stand on a larger one.
+        much := keeps * (1.0 - under)
+        turn := BEAD_STEEP * (1.0 - far * far).max(0.0) * much / wide
+        su += (du * cos + dv * sin) * turn
+        sv += (dv * cos - du * sin) * turn
+        cover := (inside * 4.0).min(1.0) * much
+        under += cover
+        rough += bead_rough(step * scale / wide) * cover
+    (su, sv, under, rough / under.max(1.0e-6))
+
 ## What a shader divides by the distance from the eye to have
 ## `Scene.detail_at` in a picture `height` pixels tall.
 pub fn Scene.detail_scale(self, height float) float
@@ -3889,6 +4707,24 @@ pub fn Scene.finishes_of(self, item Instance)(int?, int?)
 fn finish_held(named int?, most int) int?
     n := named?
     if n >= 0 and n < most then n else none
+
+## How much of the rain the item's finish and the one over it drink
+## (std.gfx3d.126), each one of 256 steps from 0 to 1, as its record has them.
+pub fn Scene.soaks(self, item Instance)(float, float)
+    if self.finishes.len() == 0 or (item.finish == none and item.finish_over == none)
+        return (0.0, 0.0)
+    first, over := self.finishes_of(item)
+    (self.soak_step(first), self.soak_step(over))
+
+fn Scene.soak_step(self, named int?) float
+    n := named else return 0.0
+    (self.finishes[n].soak.max(0.0).min(1.0) * 255.0 + 0.5).floor() / 255.0
+
+## How much of it a place drinks where the roughness picture's red is `red`
+## (0 without one): the two of `Scene.soaks`, each by its share of the place.
+pub fn soak_at(soaks (float, float), red float) float
+    low, high := finish_mask(red)
+    soaks.0 * low + soaks.1 * high
 
 ## What an item's record holds in place of `held`, a material's `metal` or
 ## another item's `shine`, when it has a finish:
@@ -4054,10 +4890,11 @@ pub fn material_gloss(rough float) float
     (2.0 / (a * a) - 2.0).max(0.0).min(64.0)
 
 ## How rough a material is in rain (std.gfx3d.49): towards `MATERIAL_WET`
-## where it faces up, and no rougher than it was.
-pub fn soaked_rough(wetness float, up float, rough float) float
-    wet := wetness.max(0.0).min(1.0) * up.max(0.0).min(1.0)
-    rough - (rough - MATERIAL_WET).max(0.0) * wet
+## where it faces up, or `SOAK_ROUGH` on all sides of one that drinks the
+## rain, and no rougher than it was.
+pub fn soaked_rough(wetness float, up float, rough float, soak float = 0.0) float
+    least := MATERIAL_WET + (SOAK_ROUGH - MATERIAL_WET) * soak
+    rough - (rough - least).max(0.0) * soak_share(wetness, up, soak)
 
 ## Whether the item names a normal, roughness or emissive map.
 pub fn Instance.mapped(self) bool
@@ -4077,13 +4914,18 @@ pub fn Camera.towards(self, p Vec3) Vec3
 pub fn Scene.draw_order(self) List[int]
     mut solid := List[int]()
     mut bare := List[int]()
+    mut laid := List[int]()
     mut clear := List[int]()
     for i in 0..self.items.len()
         item := self.items[i]
         if item.alpha <= 0.0
             continue
         if item.clear()
-            clear.push(i)
+            # A mark has a veil: only here is it asked, not of every item.
+            if self.is_laid(i)
+                laid.push(i)
+            else
+                clear.push(i)
         elif item.shade
             solid.push(i)
         else
@@ -4093,6 +4935,8 @@ pub fn Scene.draw_order(self) List[int]
     for i in bare
         solid.push(i)
     clear.sort(by: |i| 0.0 - self.camera.depth_of(self.items[i].at))
+    for i in laid
+        solid.push(i)
     for i in clear
         solid.push(i)
     solid
@@ -4162,11 +5006,11 @@ pub fn Scene.batches(self, order List[int], joints List[int] = [], map bool = fa
     # The opaque batches' keys, and the see-through batches after them.
     mut keys := List[int]()
     mut clear := List[Batch]()
-    mut opaque := Map[(int, int, int, int, int), int]()
+    mut opaque := Map[(int, int, int, int, int, int), int]()
     # Most items have no emissive map, layers or shader: one number tells
     # those apart, and finds their batch faster than five do.
     mut plain := Map[int, int]()
-    mut last := (-1, -1, -1, -1, -1)
+    mut last := (-1, -1, -1, -1, -1, -1)
     mut last_alpha := 0.0
     mut last_veil := none
     for n in order
@@ -4175,7 +5019,7 @@ pub fn Scene.batches(self, order List[int], joints List[int] = [], map bool = fa
         # one that casts by another mesh casts solid (std.gfx3d.103).
         stand := map and item.shadow_mesh != none
         on := if stand then (item.shadow_mesh else item.mesh) else item.mesh
-        bends := item.pose.len() > 0 and on >= 0 and on < joints.len() and joints[on] > 0
+        bends := item.is_posed() and on >= 0 and on < joints.len() and joints[on] > 0
         # Handles are small: twelve bits each tell them apart.
         key := (on + 1) * 0x10000000000
             + ((item.texture else -1) + 1) * 0x10000000
@@ -4192,6 +5036,7 @@ pub fn Scene.batches(self, order List[int], joints List[int] = [], map bool = fa
             and item.layers == none
             and item.weights == none
             and item.shader == none
+            and item.fine == none
             if at := plain.get(key)
                 out[at].items.push(n)
             else
@@ -4199,7 +5044,7 @@ pub fn Scene.batches(self, order List[int], joints List[int] = [], map bool = fa
                 out.push(Batch(item: n, items: [n], bends: bends))
                 keys.push(key)
             continue
-        both := (key, item.emissive else -1, item.layers else -1, item.weights else -1, item.shader else -1)
+        both := (key, item.emissive else -1, item.layers else -1, item.weights else -1, item.shader else -1, item.fine else -1)
         if not item.clear()
             if at := opaque.get(both)
                 out[at].items.push(n)
@@ -4322,8 +5167,17 @@ pub TURNED_BYTES := 112
 ## other numbers of its look.
 fn Scene.put_look(self, n int, mut out List[u8], bones int)
     item := self.items[n]
-    out.push_f32_le((item.color / 65536 % 256).to_float() / 255.0)
-    out.push_f32_le((item.color / 256 % 256).to_float() / 255.0)
+    # Red and green carry what the item's two finishes drink of the rain
+    # (std.gfx3d.126), 2 for each of 255 steps, in the far form too; not in
+    # a dry scene, so that its colors keep their last bits.
+    mut red := (item.color / 65536 % 256).to_float() / 255.0
+    mut green := (item.color / 256 % 256).to_float() / 255.0
+    if self.wetness > 0.0
+        drinks, over_drinks := self.soaks(item)
+        red += 510.0 * drinks
+        green += 510.0 * over_drinks
+    out.push_f32_le(red)
+    out.push_f32_le(green)
     out.push_f32_le((item.color % 256).to_float() / 255.0)
     # The ambient light and the glow together, never under -0.5; for an item
     # that takes no shade (std.gfx3d.112) as -1 less that, which is -1 or
@@ -4357,7 +5211,8 @@ fn Scene.put_look(self, n int, mut out List[u8], bones int)
     sun := (self.light.sun_color & 0xffffff).to_float()
     sky := (self.light.ambient_color & 0xffffff).to_float()
     # The joints' start, with `rain_code` as its fraction where that is exact.
-    taken := if bones + item.pose.len() < RAIN_TAKE_JOINTS then item.rain_code() else 0.0
+    taken := if bones
+        + item.pose.len().max(item.bones.len() / 64) < RAIN_TAKE_JOINTS then item.rain_code() else 0.0
     out.push_f32_le(bones.to_float() + taken)
     out.push_f32_le(sun)
     out.push_f32_le(sky)
@@ -4397,6 +5252,26 @@ pub struct Plan
     ## For each lamp that casts shadows, the draws of its squares of the shadow
     ## map (std.gfx3d.58).
     pub lamps List[List[Run]] = []
+    ## The draws of the rain's square (std.gfx3d.85): of those of `map`, the
+    ## stretches of records that reach into it.
+    pub rain List[Run] = []
+
+## The stretches of `run`, whose records are those of `items`, that lie in the
+## rain's square seen by `matrix`. What casts for the sun lies mostly beside it.
+fn Plan.rain_from(mut self, run Run, items List[int], held Places, matrix Mat4)
+    mut from := -1
+    for k in 0..items.len() + 1
+        if k < items.len() and held.within(items[k], matrix.m)
+            if from < 0
+                from = k
+        elif from >= 0
+            self.rain.push(Run(
+                item: run.item,
+                first: run.first + from,
+                count: k - from,
+                bends: run.bends,
+            ))
+            from = -1
 
 ## For each lamp that casts shadows, the first `lamp_shadows()` of `points`,
 ## the items of `order` that cast and may reach within its reach, in `order`'s
@@ -4452,7 +5327,7 @@ fn Scene.near_lamps(
                     continue
         if self.items[n].alpha < 1.0 or not self.items[n].shadowed()
             continue
-        if not veils and self.items[n].veil != none
+        if self.items[n].veil != none and (not veils or self.is_laid(n))
             continue
         for slot in 0..count
             if (hits & (1 << slot)) != 0
@@ -4501,7 +5376,7 @@ pub fn Scene.plan(
         records.reserve(seen.len() * INSTANCE_BYTES)
     for batch in self.batches(seen, joints: joints)
         main.push(self.run_of(batch, joints, mut records, mut bones, mut starts, placed))
-    Plan(map: map, main: main, records: records, joints: bones, lamps: lamps)
+    Plan(map: map, main: main, records: records, joints: bones, lamps: lamps, rain: map)
 
 ## `plan` for a renderer that keeps `held` from frame to frame, after
 ## `Scene.place` filled it for this one: the same plan, with the start of the
@@ -4572,6 +5447,8 @@ pub fn Scene.plan_kept_into(
     plan.map.clear()
     plan.main.clear()
     plan.lamps.clear()
+    plan.rain.clear()
+    under := self.rain_square()
     mut starts := Map[int, int]()
     if self.light.shadows
         plan.records.reserve((casters.len() + seen.len()) * INSTANCE_BYTES)
@@ -4606,6 +5483,8 @@ pub fn Scene.plan_kept_into(
             run.near1 = near1
             run.near2 = near2
             plan.map.push(run)
+            if q := under
+                plan.rain_from(run, sorted.items, held, q.matrix)
         # Each lamp that casts shadows draws what is within its reach
         # (std.gfx3d.58), as `plan` does; `ordered` is `lamps_in_order`. Of a
         # lamp in `lamps_held` the renderer still has the squares, from a
@@ -4820,16 +5699,30 @@ fn Scene.run_of(
             if held := starts.get(n)
                 start = held
             else
-                start = bones.len() / 64
-                starts[n] = start
                 item := self.items[n]
                 # Joints the pose leaves out move nothing.
                 still := identity()
-                mut most := item.pose.len()
+                packed := item.bones.len() / 64
+                mut most := if packed > 0 then packed else item.pose.len()
                 for on in [item.mesh, item.shadow_mesh else item.mesh]
                     if on >= 0 and on < joints.len()
                         most = most.max(joints[on])
-                for j in 0..most
+                # The pieces of one body hold one packed pose: written once.
+                mut same := -1
+                mut m := n - 1
+                while same < 0
+                    and m >= 0
+                    and m >= n - SHARED_PIECES
+                    and packed > 0
+                    and packed == most
+                    and same_bytes(self.items[m].bones, self.items[n].bones)
+                    same = starts.get(m) else -1
+                    m -= 1
+                start = if same >= 0 then same else bones.len() / 64
+                starts[n] = start
+                if same < 0 and packed > 0
+                    bones.push_bytes(if item.bones.len() == packed * 64 then item.bones else item.bones[0..packed * 64])
+                for j in (if same >= 0 then most else packed)..most
                     for v in (if j < item.pose.len() then item.pose[j].m else still.m)
                         bones.push_f32_le(v)
         at := records.len()
@@ -5870,6 +6763,22 @@ fn Places.cells_beside(self, side Vec3, up Vec3, mid Vec3, reach float) List[boo
     out.push(false)
     out
 
+## Whether any of item `n`'s box lies between -1 and 1 across and up, where the
+## flat view `m` puts it.
+fn Places.within(self, n int, m List[float]) bool
+    k := n * PLACE_FLOATS + 9
+    for row in 0..2
+        x := m[row]
+        y := m[row + 4]
+        z := m[row + 8]
+        at := x * self.at[k] + y * self.at[k + 1] + z * self.at[k + 2] + m[row + 12]
+        r := (x * self.at[k + 3] + y * self.at[k + 4] + z * self.at[k + 5]).abs()
+            + (x * self.at[k + 6] + y * self.at[k + 7] + z * self.at[k + 8]).abs()
+            + (x * self.at[k + 9] + y * self.at[k + 10] + z * self.at[k + 11]).abs()
+        if at.abs() - r > 1.0
+            return false
+    true
+
 ## Whether any of item `n`'s box may be in the picture, as `Sight.sees` says.
 pub fn Places.seen(self, n int, sight Sight) bool
     k := n * PLACE_FLOATS + 9
@@ -6746,7 +7655,7 @@ fn Scene.stirred(self, k int, rects List[float], placed Places, casters List[int
                 now.hx.length() + now.hy.length() + now.hz.length(),
             ])
     for n in casters
-        if self.items[n].pose.len() > 0 and n < placed.len()
+        if self.items[n].is_posed() and n < placed.len()
             now := placed.box(n)
             balls.extend([
                 now.mid.x,
@@ -6787,7 +7696,7 @@ pub RAIN_EDGE := 6.0
 pub fn Scene.covered(self) bool
     how := self.rain_cover else return false
     how.size > 0.0
-        and (self.wetness > 0.0 or self.rain > 0.0)
+        and (self.wetness > 0.0 or self.snow_cover > 0.0 or self.rain > 0.0 or self.snow > 0.0)
         and self.light.shadows
         and self.camera.eye() != none
 
@@ -6860,9 +7769,9 @@ pub fn rain_slot(square ShadowStep?, flip bool = false) List[float]
     ]
 
 ## 1 where the one texel of `map` over the place lets the rain down to it and
-## 0 where it does not, as `rain_open` with no soft edge: a streak is thin, and
-## this is read for every drop.
-fn rain_bare(map List[float], slot List[float], x float, y float, z float) float
+## 0 where it does not, as `rain_open` with no soft edge: a streak and a blade
+## of grass are thin, and this is read for every one.
+pub fn rain_bare(map List[float], slot List[float], x float, y float, z float) float
     if slot.len() < 12 or slot[11] <= 0.0
         return 1.0
     tx := x * slot[0] + slot[2]
@@ -6943,7 +7852,53 @@ pub SPLASH_DROPS := 3
 pub SPLASH_SPRAY := 0.45
 pub SPLASH_HIGH := 0.09
 ## The floats of the rain's block (`Scene.rain_block`).
-pub RAIN_FLOATS := 100
+pub RAIN_FLOATS := 106
+
+## How many flakes a scene with `snow` 1 draws, how fast they fall and take the
+## wind, how large they are, how much one hides, and how far one wanders. A
+## flake's box is half as wide as a streak's.
+pub SNOW_FLAKES := 32000
+pub SNOW_FALL := 1.1
+pub SNOW_DRIFT := 2.0
+pub SNOW_SIZE := 0.035
+pub SNOW_NEAR := 0.5
+pub SNOW_ALPHA := 0.85
+pub SNOW_WANDER := 0.3
+## How thick the haze of a heavy snowfall is (`Scene.haze`).
+pub SNOW_HAZE := 0.07
+## Where that haze begins: nothing nearer is greyed by it.
+pub SNOW_HAZE_FROM := 8.0
+
+## The fog the frame is drawn with: `fog`, thickened while snow falls to a
+## haze that by `snow` squared hides what is far, and in the snow's own color
+## without a `fog` (std.gfx3d.129).
+pub fn Scene.haze(self) Fog?
+    if not (self.snow > 0.0 and self.snow_haze > 0.0)
+        return self.fog
+    much := self.snow.min(1.0)
+    thick := SNOW_HAZE * much * much * self.snow_haze.min(1.0)
+    if fog := self.fog
+        if fog.density >= thick
+            return fog
+        return Fog(color: fog.color, density: thick, start: SNOW_HAZE_FROM, falloff: fog.falloff)
+    # The snow's own color under the sky and sun: dark at night.
+    lit := (self.light.ambient + 0.4 * self.light.diffuse).max(0.0).min(1.0)
+    tint := part_of(self.light.ambient_color).times(lit)
+    level := (tint.x * 205.0).to_int() * 65536
+        + (tint.y * 210.0).to_int() * 256
+        + (tint.z * 220.0).to_int()
+    Fog(color: level, density: thick, start: SNOW_HAZE_FROM)
+
+## How many flakes are drawn.
+pub fn Scene.snow_flakes(self) int
+    if not (self.snow > 0.0)
+        return 0
+    (self.snow.min(1.0) * SNOW_FLAKES.to_float()).ceil().to_int()
+
+## How many of the air's drops and flakes a renderer draws: the streaks, then
+## the flakes.
+pub fn Scene.fallen(self) int
+    self.rain_drops() + self.snow_flakes()
 
 ## How many streaks are drawn.
 pub fn Scene.rain_drops(self) int
@@ -7022,10 +7977,18 @@ pub fn Scene.rain_block(self, seen Mat4, w int, h int, flip bool = false) List[f
     for i, v in rain_slot(self.rain_square(), flip: flip).enumerate()
         out[44 + i] = v
     # Fog (std.gfx3d.38) by the drop's distance.
-    if fog := self.fog
+    if fog := self.haze()
         haze := part_of(fog.color)
         for i, v in [fog.density, fog.start, fog.falloff, haze.x, haze.y, haze.z].enumerate()
             out[57 + i] = v
+    # The flakes: their number with its part (100), how far they have fallen
+    # and drifted (101), and the clock of their wandering (104).
+    out[100] = self.snow.max(0.0).min(1.0) * SNOW_FLAKES.to_float()
+    pace := SNOW_DRIFT * steady
+    out[101] = folded(wind.x * pace * self.time - eye.x, RAIN_SPAN * 0.5)
+    out[102] = folded(0.0 - SNOW_FALL * self.time - eye.y, RAIN_HEIGHT * 2.0)
+    out[103] = folded(wind.z * pace * self.time - eye.z, RAIN_SPAN * 0.5)
+    out[104] = folded(self.time * 1.3, 6.283185307179586)
     out[96] = self.splash_count().to_float()
     # The splashes' turn, folded to stay exact in a GPU's 32 bits, and how far
     # into it the clock is.
@@ -7188,6 +8151,15 @@ fn part_of(color int) Vec3
 pub fn rain_along(t float) float
     (3.0 * t.min(1.0 - t)).max(0.0).min(1.0)
 
+## How much of a flake's alpha is left `t` of the way down it and `side` of
+## the way across: a spot that falls off softly
+## from its middle to nothing.
+pub fn flake_share(t float, side float) float
+    x := (t - 0.5) * 2.0
+    y := (side - 0.5) * 2.0
+    near := (1.15 - (x * x + y * y).sqrt()).max(0.0).min(1.0)
+    near * near * (3.0 - 2.0 * near)
+
 ## One streak on the screen: its two ends in pixels, their depths as
 ## the depth picture holds them, its width in pixels, its color and alpha.
 pub struct Drop
@@ -7200,6 +8172,8 @@ pub struct Drop
     pub width float
     pub color Vec3
     pub alpha float
+    ## A flake of snow, soft at its sides too.
+    pub soft bool = false
 
 ## Drop `i`, from the `rain_block`, as the GPU's rain shaders work it out;
 ## `none` for one that is not seen. `map` is the shadow map, for the cover.
@@ -7207,24 +8181,43 @@ pub fn rain_drop(block List[float], i int, map List[float] = []) Drop?
     # Numbers for the box, the place in it and the length, spread evenly for
     # any count: whole-number arithmetic, the same everywhere.
     class := dealt(i, 3266489917) * 15.0
-    side := block[20]
-        * (if class < 1.0 then 0.125 elif class < 3.0 then 0.25 elif class < 7.0 then 0.5 else 1.0)
+    # The flakes come after the streaks.
+    flake := i >= block[19].to_int()
+    span := if flake then block[20] * 0.5 else block[20]
+    side := span
+        * (if class < (if flake then 0.5 else 1.0) then 0.125 elif class < (if flake then 1.5 else 3.0) then 0.25 elif class < (if flake then 5.0 else 7.0) then 0.5 else 1.0)
     high := block[21] * (if class < 3.0 then 1.0 else 2.0)
-    x := block[16] - side * 0.5 + wrapped(dealt(i, 3518319155) + block[24] / side + 0.5) * side
-    y := block[17] - high * 0.5 + wrapped(dealt(i, 2882110345) + block[25] / high + 0.5) * high
-    z := block[18] - side * 0.5 + wrapped(dealt(i, 2360945575) + block[26] / side + 0.5) * side
+    moved := if flake then block[101..104] else block[24..27]
+    mut x := block[16] - side * 0.5 + wrapped(dealt(i, 3518319155) + moved[0] / side + 0.5) * side
+    y := block[17] - high * 0.5 + wrapped(dealt(i, 2882110345) + moved[1] / high + 0.5) * high
+    mut z := block[18] - side * 0.5 + wrapped(dealt(i, 2360945575) + moved[2] / side + 0.5) * side
+    if flake
+        # Each at one of two slow paces on each axis, so no two paths match.
+        start := dealt(i, 1640531527) * 6.283185307179586
+        pace := 1.0 + (i % 2).to_float()
+        x += SNOW_WANDER * (block[104] * pace + start).sin()
+        z += SNOW_WANDER * (block[104] * (3.0 - pace) + start * 1.7).sin()
     flat := ((x - block[16]) * (x - block[16]) + (z - block[18]) * (z - block[18])).sqrt()
     near := (x - block[16]) * (x - block[16])
         + (y - block[17]) * (y - block[17])
         + (z - block[18]) * (z - block[18])
     # Each streak has a strength of its own.
-    mut alpha := block[43] * (0.55 + 0.45 * dealt(i, 668265263))
-    alpha *= (near.sqrt() - RAIN_NEAR).max(0.0).min(1.0)
+    mut alpha := (if flake then SNOW_ALPHA else block[43]) * (0.55 + 0.45 * dealt(i, 668265263))
+    # A flake comes to half a unit of the eye, out of focus: larger and
+    # fainter.
+    mut blur := 0.0
+    if flake
+        blur = ((2.5 - near.sqrt()) * 0.5).max(0.0).min(1.0)
+    mut shut := (near.sqrt() - RAIN_NEAR).max(0.0).min(1.0)
+    if flake
+        shut = ((near.sqrt() - SNOW_NEAR) * 2.0).max(0.0).min(1.0) * (1.0 - 0.85 * blur)
+    alpha *= shut
     # Fainter far off, and in by degrees at the box's edge.
-    alpha *= 1.0 - 0.75 * (flat / (block[20] * 0.5)).min(1.0)
+    alpha *= 1.0 - (if flake then 0.45 else 0.75) * (flat / (span * 0.5)).min(1.0)
     alpha *= ((side * 0.5 - flat) / (side * 0.05)).max(0.0).min(1.0)
     # The last drops of a count that is not full come in by degrees.
-    alpha *= ((block[39] - i.to_float()) / 64.0).max(0.0).min(1.0)
+    counted := if flake then block[100] + block[19] else block[39]
+    alpha *= ((counted - i.to_float()) / 64.0).max(0.0).min(1.0)
     if not (alpha > 0.0)
         return none
     # The streak leans by the gust where it is.
@@ -7234,10 +8227,16 @@ pub fn rain_drop(block List[float], i int, map List[float] = []) Drop?
     mut dz := block[33] * lean
     deep := RAIN_FALL
     long := (dx * dx + deep * deep + dz * dz).sqrt()
-    half := block[27] * (0.7 + 0.6 * dealt(i, 1640531527)) * 0.5 / long
+    varied := 0.7 + 0.6 * dealt(i, 1640531527)
+    half := block[27] * varied * 0.5 / long
     dx *= half
     dz *= half
-    dy := 0.0 - deep * half
+    mut dy := 0.0 - deep * half
+    # A flake's two ends say only which way it goes on the screen.
+    if flake
+        dx = block[32] * 0.05
+        dy = -0.05
+        dz = block[33] * 0.05
     if map.len() > 0
         alpha *= rain_bare(map, block[44..56], x, y, z)
     if not (alpha > 0.0)
@@ -7252,6 +8251,30 @@ pub fn rain_drop(block List[float], i int, map List[float] = []) Drop?
     bw := block[3] * (x + dx) + block[7] * (y + dy) + block[11] * (z + dz) + block[15]
     if not (aw > 0.05 and bw > 0.05 and az >= 0.0 and bz >= 0.0)
         return none
+    mut one_x := (ax / aw + 1.0) * 0.5 * block[22]
+    mut one_y := (1.0 - ay / aw) * 0.5 * block[23]
+    mut two_x := (bx / bw + 1.0) * 0.5 * block[22]
+    mut two_y := (1.0 - by / bw) * 0.5 * block[23]
+    mut wide := block[31]
+    if flake
+        # A little longer than wide, along its way, by its own measure; its
+        # size at its distance, at least 1.5 pixels.
+        rows := (block[1] * block[1] + block[5] * block[5] + block[9] * block[9]).sqrt()
+        grain := 2.2 * varied - 1.2
+        size := (SNOW_SIZE * grain * (1.0 + 1.5 * blur) * rows * 0.5 * block[23] / aw)
+            .max(1.5)
+            .min(block[23] * 0.02)
+        ux := two_x - one_x
+        uy := two_y - one_y
+        long_of := (ux * ux + uy * uy).sqrt().max(0.000001)
+        reach := size * (1.0 + 0.7 * dealt(i, 2654435761)) * 0.5 / long_of
+        mid_x := (one_x + two_x) * 0.5
+        mid_y := (one_y + two_y) * 0.5
+        one_x = mid_x - ux * reach
+        one_y = mid_y - uy * reach
+        two_x = mid_x + ux * reach
+        two_y = mid_y + uy * reach
+        wide = size
     mut r := block[40]
     mut g := block[41]
     mut b := block[42]
@@ -7264,25 +8287,26 @@ pub fn rain_drop(block List[float], i int, map List[float] = []) Drop?
         r += block[at + 4] * reach * reach
         g += block[at + 5] * reach * reach
         b += block[at + 6] * reach * reach
-    r = (r * 0.7 + 0.12).min(1.0)
-    g = (g * 0.75 + 0.13).min(1.0)
-    b = (b * 0.82 + 0.15).min(1.0)
+    r = (r * (if flake then 0.9 else 0.7) + (if flake then 0.3 else 0.12)).min(1.0)
+    g = (g * (if flake then 0.92 else 0.75) + (if flake then 0.32 else 0.13)).min(1.0)
+    b = (b * (if flake then 0.95 else 0.82) + (if flake then 0.35 else 0.15)).min(1.0)
     far := (near.sqrt() - block[58]).max(0.0)
     taken := 1.0 - (0.0 - block[57] * (0.0 - block[59] * y.max(0.0)).exp() * far).exp()
     Drop(
-        ax: (ax / aw + 1.0) * 0.5 * block[22],
-        ay: (1.0 - ay / aw) * 0.5 * block[23],
+        ax: one_x,
+        ay: one_y,
         az: az / aw,
-        bx: (bx / bw + 1.0) * 0.5 * block[22],
-        by: (1.0 - by / bw) * 0.5 * block[23],
+        bx: two_x,
+        by: two_y,
         bz: bz / bw,
-        width: block[31],
+        width: wide,
         color: v3(
             r + (block[60] - r) * taken,
             g + (block[61] - g) * taken,
             b + (block[62] - b) * taken,
         ),
         alpha: alpha,
+        soft: flake,
     )
 
 # ---- Shadows from lamps (std.gfx3d.58) ----
@@ -7410,8 +8434,10 @@ pub struct MapPart
     ## for the sun's.
     pub face int = -1
     ## Which of the sun's squares this is, for `Run.in_square`; -1 for a
-    ## lamp's and the rain's, which draw everything.
+    ## lamp's, which draws everything, and the rain's, which has draws of its own.
     pub step int = -1
+    ## The rain's square.
+    pub rain bool = false
 
 ## Every square a GPU draws of the shadow map: the sun's `squares`, then six
 ## for each lamp that casts shadows (std.gfx3d.58). With `flip` the lamps' are
@@ -7448,7 +8474,15 @@ pub fn map_parts(
     # The rain's square (std.gfx3d.85): what the sun's are drawn with, seen
     # from above.
     if q := scene.rain_square()
-        out.push(MapPart(matrix: q.matrix, x: q.x, y: q.y, side: q.side, inset: 4, lamp: -1))
+        out.push(MapPart(
+            matrix: q.matrix,
+            x: q.x,
+            y: q.y,
+            side: q.side,
+            inset: 4,
+            lamp: -1,
+            rain: true,
+        ))
     out
 
 ## What a renderer remembers to keep a lamp's squares of the shadow map from
@@ -9776,6 +10810,14 @@ pub struct Blade
     ## of it there is, 0 to 1, and its color.
     pub head float = 0.0
     pub ear Vec3
+    ## How white with snow its tip is, 0 to 1 (std.gfx3d.130), from
+    ## `GRASS_SNOW_FROM` of the way up on; how white all of it is, far off; and
+    ## the snow's color in the light of the ground.
+    pub snow float = 0.0
+    pub drift float = 0.0
+    ## How much of the ground at its foot is white, 0 to 1.
+    pub foot_snow float = 0.0
+    pub snow_lit Vec3
     ## Whether its upper half is broken, and the way that then points, about
     ## 1 long.
     pub broken bool = false
@@ -9785,6 +10827,36 @@ pub struct Blade
 ## is all dry.
 pub GRASS_STRAW_THIN := 0.35
 pub GRASS_BROKEN := 3.0
+
+## Under full snow a blade stands this share lower, and its snow starts so far
+## up it. The low blades at the feet are gone at the cover `GRASS_SNOW_FEET`.
+pub GRASS_SNOW_SINK := 0.65
+pub GRASS_SNOW_FROM := 0.3
+pub GRASS_SNOW_FEET := 0.5
+
+## The share of a field's blades that stand out of the snow under the cover
+## `c`: two thirds at 0.6, and one in ten at 1, so that a meadow is a white
+## field with a few tips.
+pub GRASS_SNOW_GONE := 0.9
+
+pub fn grass_left(c float) float
+    1.0 - GRASS_SNOW_GONE * c * c
+
+## Which those are: of the first `GRASS_SNOW_SENT` times as many blades of a
+## square, all that are sent, each stays by its own number. By their order
+## alone few blades would stand in rows.
+pub GRASS_SNOW_SENT := 3.0
+pub GRASS_SNOW_FADE := 0.1
+
+fn grass_snow_sent(c float) float
+    (GRASS_SNOW_SENT * grass_left(c)).min(1.0)
+
+## By this share of `reach`, and the more the nearer to it, a whole blade has
+## the snow of the ground it stands on (`snow_share`): so a meadow is as white
+## as the land past it, and no line shows where the blades end. A blade of three points shows its tip
+## over more of it: this share of the snow gives it the others' mean.
+pub GRASS_SNOW_FAR := 0.3
+pub GRASS_SNOW_WIDE := 0.6
 
 ## Two kinds of grass mix this many units to each side of their border.
 pub GRASS_MIX := 1.0
@@ -10224,6 +11296,11 @@ fn lawn_at(
 fn grass_litter(straw Vec3, dry float) GroundColor
     GroundColor(own: v3(1.0, 1.0, 1.0).times(1.0 - dry), laid: straw.times(0.8 * dry))
 
+## The same ground where snow covers the share `s` of it (std.gfx3d.130): the
+## snow is the ground's own color there, and grass changes only the rest.
+pub fn GroundColor.snowed(self, s float) GroundColor
+    self.to(GroundColor(own: v3(1.0, 1.0, 1.0), laid: v3(0.0, 0.0, 0.0)), s)
+
 fn GroundColor.times(self, k float) GroundColor
     GroundColor(own: self.own.times(k), laid: self.laid.times(k))
 
@@ -10312,7 +11389,10 @@ pub fn Scene.grass_blade(
     tz int,
     i int,
     shadow float = 1.0,
+    open float = 1.0,
 ) Blade?
+    # Snow comes down where the rain does (std.gfx3d.85, .130).
+    snowed := self.snow_cover.max(0.0).min(1.0) * open
     seed := grass_seed(tx, tz)
     u, v := grass_place(seed, i)
     a := grass_hash(seed + i * 9973)
@@ -10366,13 +11446,20 @@ pub fn Scene.grass_blade(
         ez := root.z - from.z
         sunk = field.curve * (ex * ex + ez * ez)
     share := field.share(away)
-    keep := share * field.blades().to_float() * dense
+    keep := share * field.blades().to_float() * dense * grass_snow_sent(snowed)
     mut grow := ((keep - i.to_float()) / (keep * GRASS_GROW + 1.0)).min(1.0)
+    if snowed > 0.0
+        # Its own number, of a turn's finest steps, against the share that stays.
+        stays := grass_left(snowed) / grass_snow_sent(snowed)
+        own := ((a >> 8) & 255).to_float() / 255.0
+        grow = grow.min((stays * (1.0 + GRASS_SNOW_FADE) - own) / GRASS_SNOW_FADE)
     if low_one
         past := (i - field.blades()).to_float()
         grow = ((GRASS_FEET - away) / GRASS_FEET_RISE).min(1.0) * GRASS_FEET_TALL
         if past >= keep * field.feet.max(0.0).min(1.0) * dense
             return none
+        # Snow buries them first.
+        grow *= (1.0 - snowed / GRASS_SNOW_FEET).max(0.0)
     if grow <= 0.0
         return none
     out := ((field.reach - away) / (field.reach * GRASS_SINK)).max(0.0).min(1.0)
@@ -10386,6 +11473,7 @@ pub fn Scene.grass_blade(
         * high_share
         * (1.0 + patchy * (patch_tall - 0.5))
         * (1.0 + tufts * (tuft_r * 1.2 - 0.6))
+        * (1.0 - GRASS_SNOW_SINK * snowed)
     if tall <= 0.0
         return none
     side := v3(turn.cos(), 0.0, turn.sin())
@@ -10434,7 +11522,10 @@ pub fn Scene.grass_blade(
     down := 0.5 - 0.5 * floor.y
     ambient := self.light.ambient + field.glow
     # A wet blade darkens as the ground under it, with no shine (std.gfx3d.123).
-    rained := 1.0 - self.grass_wet() * floor.y
+    # What snow lies on holds no wetness, on the ground or on a blade.
+    # The ground's grains are left out: they are too fine for a blade.
+    white, _ := snow_share(snowed, root.x, root.y, root.z, floor.y, 0.0, away: 1.0e9)
+    rained := 1.0 - self.grass_wet() * open * (1.0 - snowed) * floor.y
     lit := v3(
         ambient * sky.x - under.x * down + lambert * sun.x,
         ambient * sky.y - under.y * down + lambert * sun.y,
@@ -10526,6 +11617,34 @@ pub fn Scene.grass_blade(
         (high_c.y + (ends.y - high_c.y) * (1.0 - out)) * tint.y,
         (high_c.z + (ends.z - high_c.z) * (1.0 - out)) * tint.z,
     )
+    # Far off a blade is as white as its ground.
+    mut whole := 0.0
+    if snowed > 0.0 and eye != none
+        whole = (away / (field.reach * GRASS_SNOW_FAR)).min(1.0)
+        whole = whole * whole * (3.0 - 2.0 * whole)
+    tips := snowed * (1.0 - whole)
+    drift := white * whole
+    flakes := snow_color(linear)
+    ground_light := v3(
+        ambient * sky.x - under.x * down + level_light * sun.x,
+        ambient * sky.y - under.y * down + level_light * sun.y,
+        ambient * sky.z - under.z * down + level_light * sun.z,
+    )
+    mut foot_shown := under_foot.over(bare, laid_light)
+    if white > 0.0
+        # The snow on the ground, for the foot.
+        dry_floor := 1.0 - self.grass_wet() * open * (1.0 - white) * floor.y
+        floor_color := mixed(v3(sink.x * tint.x, sink.y * tint.y, sink.z * tint.z), flakes, white)
+        foot_shown = under_foot
+            .snowed(white)
+            .over(
+                v3(
+                    floor_color.x * ground_light.x,
+                    floor_color.y * ground_light.y,
+                    floor_color.z * ground_light.z,
+                ).times(dry_floor),
+                laid_light,
+            )
     # The same mean color at any distance (`grass_seen`).
     # Where fewer blades stand the eye sees deeper, and more of the ground.
     seen := GRASS_SEEN / dense.max(0.01)
@@ -10538,6 +11657,8 @@ pub fn Scene.grass_blade(
             * dense
             * high_share
             * (1.0 - GRASS_STRAW_THIN * dry)
+            * (1.0 - GRASS_SNOW_SINK * snowed)
+            * grass_left(snowed)
         deep = (slant / (1.0 - slant * slant).max(1.0e-6).sqrt() / thick.max(1.0e-6)).min(seen)
     hidden := 1.0 - deep / seen
     close := grass_ground(
@@ -10556,9 +11677,9 @@ pub fn Scene.grass_blade(
             grass_even(high.x * lit.x, low.x * lit.x, foot.x, close.x, hidden, from_near, from_far),
             grass_even(high.y * lit.y, low.y * lit.y, foot.y, close.y, hidden, from_near, from_far),
             grass_even(high.z * lit.z, low.z * lit.z, foot.z, close.z, hidden, from_near, from_far),
-        ).times(out)
+        ).times(out * (1.0 - tips - drift))
     mut taken := 0.0
-    if fog := self.fog
+    if fog := self.haze()
         if from := eye
             far := (away - fog.start).max(0.0)
             thick := fog.density * (0.0 - fog.falloff * root.y.max(0.0)).exp()
@@ -10585,11 +11706,19 @@ pub fn Scene.grass_blade(
         low: low,
         high: high,
         lit: lit,
-        foot: under_foot.over(bare, laid_light),
+        foot: foot_shown,
         even: even,
         taken: taken,
         sunk: sunk,
         head: head,
+        snow: tips,
+        drift: drift,
+        foot_snow: white,
+        snow_lit: v3(
+            flakes.x * ground_light.x,
+            flakes.y * ground_light.y,
+            flakes.z * ground_light.z,
+        ),
         broken: broken,
         fall: v3(0.0 - 0.85 * turn.sin(), -0.35, 0.85 * turn.cos()),
         ear: v3(straw.x * tint.x, straw.y * tint.y * 0.88, straw.z * tint.z * 0.8),
@@ -10613,13 +11742,23 @@ pub fn Scene.grass_shown(self, blade Blade, t float, eye float = 1.0, points int
     # The foot is the ground's color; a quarter of the way up it is the blade's.
     # A blade of three points has no point there: its foot is half the
     # ground's color, which gives it the mean color of a blade of five.
-    w := if points > 3 then (1.0 - 4.0 * t).max(0.0) else 0.5 - 0.5 * t
+    mut w := if points > 3 then (1.0 - 4.0 * t).max(0.0) else 0.5 - 0.5 * t
+    if points < 9
+        # Its next point is higher up, and white ground shows that.
+        w *= 1.0 - 0.5 * blade.foot_snow
     mut c := mixed(blade.low, blade.high, t)
     if blade.head > 0.0 and points == 9 and t > 0.74 and t < 0.999
         c = mixed(c, blade.ear, blade.head)
-    cr := c.x * blade.lit.x
-    cg := c.y * blade.lit.y
-    cb := c.z * blade.lit.z
+    mut cr := c.x * blade.lit.x
+    mut cg := c.y * blade.lit.y
+    mut cb := c.z * blade.lit.z
+    if blade.snow + blade.drift > 0.0
+        up := ((t - GRASS_SNOW_FROM) / (1.0 - GRASS_SNOW_FROM)).max(0.0)
+        lies := if points > 3 then 1.0 else GRASS_SNOW_WIDE
+        much := blade.snow * lies * (up * up * (3.0 - 2.0 * up)) + blade.drift
+        cr += (blade.snow_lit.x - cr) * much
+        cg += (blade.snow_lit.y - cg) * much
+        cb += (blade.snow_lit.z - cb) * much
     light := v3(
         cr + (blade.foot.x - cr) * w + blade.even.x,
         cg + (blade.foot.y - cg) * w + blade.even.y,
@@ -10636,7 +11775,7 @@ pub fn Scene.grass_shown(self, blade Blade, t float, eye float = 1.0, points int
     r := shown.x
     g := shown.y
     b := shown.z
-    fog := self.fog else return v3(r, g, b)
+    fog := self.haze() else return v3(r, g, b)
     haze := grass_rgb(fog.color, false)
     v3(
         r + (haze.x - r) * blade.taken,
@@ -10694,12 +11833,26 @@ pub fn Scene.grass_tiles(self, grounds List[Ground]) List[GrassTile]
         if from := eye
             from_x = ((from.x - field.at.x) / GRASS_TILE).floor().to_int()
             from_z = ((from.z - field.at.z) / GRASS_TILE).floor().to_int()
+        # The most `grass_part` widens a square by, that of the furthest.
+        pad := field.height * 1.5
+            + field.width * grass_widen(field.share(field.reach + GRASS_TILE * 1.5))
         for nz in 0..z1 - z0
             tz := outward(nz, from_z, z0, z1)
             for nx in 0..x1 - x0
                 tx := outward(nx, from_x, x0, x1)
                 at := tz * ground.tiles + tx
                 if ground.bare[at]
+                    continue
+                # Most squares around the camera are not in the picture: told
+                # from numbers, before a part is made of one.
+                if out_of_sight(
+                    sides,
+                    field.at.x + tx.to_float() * GRASS_TILE - pad,
+                    field.at.y + ground.lows[at],
+                    field.at.z + tz.to_float() * GRASS_TILE - pad,
+                    GRASS_TILE + 2.0 * pad,
+                    ground.highs[at] - ground.lows[at] + pad,
+                )
                     continue
                 low := v3(
                     field.at.x + tx.to_float() * GRASS_TILE,
@@ -10716,6 +11869,7 @@ pub fn Scene.grass_tiles(self, grounds List[Ground]) List[GrassTile]
                     if ground.most.len() > 0 then ground.most[at] else 1.0,
                     close,
                     sides,
+                    eye,
                 )
     out
 
@@ -10741,6 +11895,21 @@ fn Camera.edges(self) List[float]
             # A clip z runs from 0 to w, x and y from -w to w.
             out.push(if side == 4 then v elif side % 2 == 0 then w + v else w - v)
     out
+
+# `in_edges` says no to the box from `x`, `y`, `z`, `wide` along x and z and
+# `tall` high.
+fn out_of_sight(sides List[float], x float, y float, z float, wide float, tall float) bool
+    for side in 0..6
+        a := sides[side * 4]
+        b := sides[side * 4 + 1]
+        c := sides[side * 4 + 2]
+        most := (if a > 0.0 then a * (x + wide) else a * x)
+            + (if b > 0.0 then b * (y + tall) else b * y)
+            + (if c > 0.0 then c * (z + wide) else c * z)
+        # A little over, so that rounding never leaves out what is in view.
+        if most + sides[side * 4 + 3] < -0.001
+            return true
+    false
 
 # Whether the box from `low` to `high` may be in view: `Camera.sees` for a
 # box in the world, from `sides`.
@@ -10771,9 +11940,10 @@ fn Scene.grass_part(
     most float,
     close float,
     sides List[float],
+    eye Vec3?,
 )
     mut away := field.near
-    if from := self.camera.eye()
+    if from := eye
         dx := (low.x - from.x).max(from.x - high.x).max(0.0)
         dy := (low.y - from.y).max(from.y - high.y).max(0.0)
         dz := (low.z - from.z).max(from.z - high.z).max(0.0)
@@ -10794,7 +11964,7 @@ fn Scene.grass_part(
         half := side / 2.0
         # The quarter nearest the camera first, the one across from it last.
         mut nearest := 0
-        if from := self.camera.eye()
+        if from := eye
             nearest = (if from.x > low.x + half then 1 else 0)
                 + (if from.z > low.z + half then 2 else 0)
         for n in 0..4
@@ -10816,12 +11986,18 @@ fn Scene.grass_part(
                 most,
                 close,
                 sides,
+                eye,
             )
         return
     mut tile := whole
-    keep := (field.share(away) * whole.count.to_float() * most).ceil().to_int().min(whole.count)
+    # What snow buries is not sent, but for a cover that may keep it off.
+    snowed := if self.covered() then 0.0 else self.snow_cover.max(0.0).min(1.0)
+    keep := (field.share(away) * whole.count.to_float() * most * grass_snow_sent(snowed))
+        .ceil()
+        .to_int()
+        .min(whole.count)
     tile.count = (keep - whole.first + whole.step - 1).max(0) / whole.step
-    if away < GRASS_FEET and field.feet > 0.0
+    if away < GRASS_FEET and field.feet > 0.0 and snowed < GRASS_SNOW_FEET
         # The low blades at the feet, after all of the square's.
         mut low_ones := whole
         low_ones.first = (whole.count + whole.step - 1) / whole.step * whole.step + whole.first
@@ -10851,24 +12027,150 @@ pub fn grass_sent(tiles List[GrassTile])(int, int)
 pub GRASS_FRAME_FLOATS := 176
 pub GRASS_FIELD_FLOATS := 56
 
-## Every ground as the 32-bit words a GPU's blade shader reads, and where
-## each ground's words start: its heights as floats, row by row, then its
+## A ground as the 32-bit words a GPU's blade shader reads, in up to four
+## parts one after the other: its heights as floats, row by row, then its
 ## cover's pixels, each one word of red, green, blue and alpha from the low
 ## byte up, then those of its `growth` and its `state`.
+pub fn Ground.parts(self) List[bytes]
+    mut heights := List[u8]()
+    heights.reserve(self.heights.len() * 4)
+    for level in self.heights
+        heights.push_f32_le(level)
+    mut out := [bytes.from_list(heights)]
+    for picture in [self.cover, self.growth, self.state]
+        if img := picture
+            out.push(img.pixels)
+    out
+
+## How many words `parts` has.
+pub fn Ground.word_count(self) int
+    mut out := self.heights.len()
+    for picture in [self.cover, self.growth, self.state]
+        if img := picture
+            out += img.width * img.height
+    out
+
+## Every ground's words (`Ground.parts`) in one list, and where each ground's
+## start.
 pub fn ground_words(grounds List[Ground])(List[u8], List[int])
     mut words := List[u8]()
     mut starts := List[int]()
     for ground in grounds
         starts.push(words.len() / 4)
-        for level in ground.heights
-            words.push_f32_le(level)
-        for picture in [ground.cover, ground.growth, ground.state]
-            if img := picture
-                for at in 0..img.width * img.height * 4
-                    words.push(img.pixels[at])
+        for part in ground.parts()
+            for b in part
+                words.push(b)
     if words.len() == 0
         words.extend([0.to_u8(), 0.to_u8(), 0.to_u8(), 0.to_u8()])
     (words, starts)
+
+## The least words a renderer's buffer of grounds holds: 8 MB, about 25
+## grounds of 330 KB, so that land that comes and goes in plots finds a place
+## without a new buffer.
+pub GROUND_ROOM := 2097152
+
+## How many frames a place that was let go stays as it is: the frame before
+## may still be read by the GPU while the next is made (std.gfx3d.64).
+pub GROUND_REST := 2
+
+## Where a renderer keeps each ground's words in its one buffer
+## (std.gfx3d.95), so that a ground that is added, replaced or let go costs its
+## own words and no other's: a new one goes to a free place, never over words
+## a frame under way may read.
+pub struct GroundPlaces
+    ## The words the buffer holds.
+    pub room int = 0
+    ## Where each ground's words start, by handle; 0 for one with none.
+    pub starts List[int] = []
+    sizes List[int] = []
+    ## The free places, start and size, by start, no two side by side.
+    free List[(int, int)] = []
+    ## Those let go: from which frame on they are free, start and size.
+    resting List[(int, int, int)] = []
+    frame int = 0
+
+## No places yet: the first `put` asks for a buffer.
+pub fn ground_places() GroundPlaces
+    GroundPlaces()
+
+## A new frame begins: places let go `GROUND_REST` frames ago are free.
+pub fn GroundPlaces.turn(mut self)
+    self.frame += 1
+    if self.resting.len() == 0
+        return
+    mut left := List[(int, int, int)]()
+    for from, start, size in self.resting
+        if from > self.frame
+            left.push((from, start, size))
+        else
+            self.give_back(start, size)
+    self.resting = left
+
+fn GroundPlaces.give_back(mut self, start int, size int)
+    mut out := List[(int, int)]()
+    mut low := start
+    mut high := start + size
+    mut placed := false
+    for at, many in self.free
+        if at + many == low
+            low = at
+        elif at == high
+            high = at + many
+        else
+            if at > high and not placed
+                out.push((low, high - low))
+                placed = true
+            out.push((at, many))
+    if not placed
+        out.push((low, high - low))
+    self.free = out
+
+## Finds a place for each ground of `grounds` in `changed`, handles that were
+## added, replaced or let go. False when the caller has only those to write,
+## at their `starts`; true when they did not fit: then it makes a new buffer
+## of `room` words and writes every ground.
+pub fn GroundPlaces.put(mut self, grounds List[Ground], changed List[int]) bool
+    while self.starts.len() < grounds.len()
+        self.starts.push(0)
+        self.sizes.push(0)
+    for handle in changed
+        if self.sizes[handle] > 0
+            self.resting.push((self.frame + GROUND_REST, self.starts[handle], self.sizes[handle]))
+        size := grounds[handle].word_count()
+        self.starts[handle] = 0
+        self.sizes[handle] = 0
+        if size == 0
+            continue
+        mut n := 0
+        while n < self.free.len() and self.free[n].1 < size
+            n += 1
+        if n == self.free.len()
+            return self.lay_out(grounds)
+        at, many := self.free[n]
+        if many == size
+            _ := self.free.remove_at(n)
+        else
+            self.free[n] = (at + size, many - size)
+        self.starts[handle] = at
+        self.sizes[handle] = size
+    self.room == 0 and self.lay_out(grounds)
+
+fn GroundPlaces.lay_out(mut self, grounds List[Ground]) bool
+    mut total := 0
+    for n, ground in grounds.enumerate()
+        self.starts[n] = total
+        self.sizes[n] = ground.word_count()
+        total += self.sizes[n]
+    self.room = self.room.max(GROUND_ROOM).max(total * 2)
+    self.free = [(total, self.room - total)]
+    self.resting = []
+    true
+
+## Whether rain or snow makes the blades differ from place to place, by the
+## snow on them or a cover over them (std.gfx3d.85, .130). Only then does a
+## GPU run the blade shader that reads those.
+pub fn Scene.grass_weathered(self) bool
+    self.snow_cover > 0.0 or (self.wetness > 0.0 and self.covered())
 
 # The share of its light a blade on level ground loses in rain.
 fn Scene.grass_wet(self) float
@@ -10883,8 +12185,9 @@ fn Scene.grass_wet(self) float
 ## color and the exposure; the sky's light and the tone's number; what a
 ## surface facing down loses and the fog's density; the fog's color and
 ## start; its falloff, the gusts' ripple, steady part and share, and their
-## clock (`time * speed`); at 53 what rain takes of a blade's light; then room for more and, from float 64, for eight
-## places that press blades down. A field's part: `at` and the ground's size; the points
+## clock (`time * speed`); at 53 what rain takes of a blade's light, at 54
+## `snow_cover`, and from 84 where the rain's square of the map is, `rain`
+## (`rain_slot`); then room for more. A field's part: `at` and the ground's size; the points
 ## across, the cells in a unit, where its heights start and where its cover
 ## does (under 0 for none); the cover's width and height, `height`, `width`;
 ## `root` and `through`; `tip` and `sway`; `far` and `reach`; `near` and the
@@ -10900,6 +12203,7 @@ pub fn Scene.grass_block(
     eye float = 1.0,
     lm Mat4? = none,
     slots List[float] = [],
+    rain List[float] = [],
 ) List[float]
     fields := self.grass.len().min(GRASS_FIELDS)
     mut out := [0.0 for _ in 0..GRASS_FRAME_FLOATS + fields * GRASS_FIELD_FLOATS]
@@ -10944,7 +12248,7 @@ pub fn Scene.grass_block(
     out[36] = under.x
     out[37] = under.y
     out[38] = under.z
-    if fog := self.fog
+    if fog := self.haze()
         haze := grass_rgb(fog.color, false)
         out[39] = fog.density
         out[40] = haze.x
@@ -10963,6 +12267,9 @@ pub fn Scene.grass_block(
     out[51] = origin_z
     out[52] = cell
     out[53] = self.grass_wet()
+    out[54] = self.snow_cover.max(0.0).min(1.0)
+    for i, v in rain.enumerate()
+        out[84 + i] = v
     for n, which in cells.enumerate()
         out[GRASS_GRID_AT + n / 4] += (which * (1 << (5 * (n % 4)))).to_float()
     for f, field in self.grass.enumerate()

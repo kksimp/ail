@@ -43,14 +43,23 @@ one machine the last picture is the same.
 | M2, warm, each set given to `prepare` | 57 in 5.0 ms | 1 | 15.8 ms | 8.0 ms |
 | M2, warm | 9 in 3.0 ms | 48 | 19.0 ms | 8.0 ms |
 
-- A cold M2 run with the sets prepared has not been timed: `AIL_3D_COLD` did not make the Mac's store miss.
+- A true first run on the M2 (2026-12-26, the shaders' text changed so that the Mac's store misses) waited 2.6 to 3.0 s
+  with the sets prepared: 1.0 to 1.3 s to open the GPU and add one shader, 1.7 s for 51 pipelines, one after the other.
+  The second run took 0.06 s in all: macOS keeps both the compiled source and the pipelines itself, so a store of the
+  program's own would gain nothing on a later run and cannot help the first.
+- So on Metal, too, only the pipelines the items need are made, up to 8 at once (`at_once`, on an `NSOperationQueue`),
+  and less source is compiled: the meshes' part and the passes' part apart and at once, a game's shader with only the
+  first, and the mesh shader of the solid items, which throws no pixel away, is a library compiled beside the one of
+  the cut-outs. One shader for both with a function constant was as fast (4K, 115 cut-outs: 3.83 ms between frames
+  either way) and opened no sooner. That first run now waits 0.88 s: 0.4 s to open and 0.48 s for 25 pipelines. With nothing prepared a change costs 3 frames, not 8.
 - The one pipeline made after the first frame on the M2 empties a single square of the shadow map. It is first needed
   in the second frame in which a lamp casts shadows, when the squares of the first are kept (std.gfx3d.58). `prepare`
   makes it since, and also what it left to the first frame before: the shadow map's own on Metal, and on both
   backends those for posed meshes, particles, depth of field, smoothing, motion blur and colour grading.
-- 8 of the 19 pipelines Vulkan makes for a set of effects are for posed meshes. They are made only for a scene that has
-  one, as on Metal: 99 pipelines for the walk's sets instead of 147. A posed mesh nobody prepared is drawn with the set
-  of every effect, the same picture, while its own are made one a frame.
+- A set of effects has a pipeline for each kind of item, on Vulkan: solid, see-through, layered, posed, with a shader of
+  the game's own, each with the cut-outs' code and without. Only those the scene's items need are made: 57 for the
+  walk's sets, where all of them were 147. Unprepared, a change of the walk costs 3 or 4 frames that make one
+  each, where 9 frames made 11 (counted with the cloud's software driver).
 - What a cold RTX 3070 waits for (2026-12-26) is its driver, at about 8 us a word of pixel shader: 20 to 105 ms for a
   set's own, 170 to 200 ms for one with every effect. It pays again for the same pixel shader with another blend or
   depth state, and not for one that differs only in its vertex shader. Those for posed meshes were therefore free one
@@ -60,12 +69,21 @@ one machine the last picture is the same.
   needed in play is still made on the drawing task. A cold RTX 3070 waited 1.6 to 1.7 s from opening the GPU to the end
   of the walk's first frame, and 5.5 s before (2026-12-26): 0.7 s to open it with the shaders of every effect (1.5
   before), 0.9 s for the sets (4.0 before). The driver's own time, added up over the tasks, rose from 5.2 to 7.1 s.
+- The set with every effect was the dearest thing in that start and grew with each effect std.gfx3d gained: left out, the
+  RTX 3070's cold wait fell from 1.52 to 0.69 s (45 pipelines for 53, 2026-12-26). A game that calls `prepare` has none
+  since. Its stand-in is the set with all the effects the game named, added together, which is often one of the named
+  sets and then costs nothing. So a lighting nobody named still waits for nothing if its effects were each named, and
+  is drawn with that stand-in for good: no pipeline is made for it in play. Name a lighting that stays on for long, as
+  its own shaders hold less code. One with an effect that was never named waits once.
+- Rejected: the set with every effect made after the first frame. On Vulkan no task may outlive the call that started
+  it, and in play the driver's compiler takes the cores the game needs. `prepare_all` with `any_effect` makes it while
+  loading, for a game that cannot name its effects.
 - The first 20 to 50 frames after five seconds without drawing take 15 ms instead of 6 on that card, warm or cold: its
   clocks fall while it waits. A shorter wait keeps them up.
 - `tools/job3d/ready.ail` prepares and draws each kind of thing in turn and says whether any frame made a pipeline.
 
-What a game does: while it loads, hand `prepare` one scene for each set of effects it will turn on, holding one item of
-each kind in play. Run it once with `AIL_3D_LATE_WARN=1`: a frame that
+What a game does: while it loads, hand `prepare_all` one scene for each set of effects it will turn on, holding one item of
+each kind in play. All in one call: each call that adds effects makes another stand-in. Run it once with `AIL_3D_LATE_WARN=1`: a frame that
 waited names the effects no scene given to `prepare` had. `Renderer.pipelines_made()` read around a frame says the same
 to the program.
 
@@ -88,7 +106,8 @@ A cut-out's shader may throw a pixel away, so a card runs it for every pixel of 
 plain cut-outs in a frame with lamps, Vulkan draws their depth first with a shader that only reads the picture's alpha,
 then their colors only where that depth is, without writing depth. On an RTX 3070 at 1920x1080 a village of leaves and
 grass went from 4.5 ms of card time to 2.8 ms; a small scene (0.6 ms of card time) gains nothing and pays up to
-0.03 ms. `AIL_3D_CUT_DEPTH=0` turns it off, `1` on for any count.
+0.03 ms. `AIL_3D_CUT_DEPTH=0` turns it off, `1` on for any count. Leaves that let the sun through (`Instance.through`) are
+among them: in a game's wood at 2560x1440 on that card that took the card's time from 5.31 to 4.11 ms.
 
 The picture is the single pass's, pixel for pixel: the colors are drawn last to first (runs, items, triangles), because
 of two cut-outs at exactly one depth the equal test shows the last drawn and a single pass the first. The first depth

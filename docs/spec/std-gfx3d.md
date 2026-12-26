@@ -180,6 +180,17 @@ kept within 1.55 of it. *(ADR 1692)*
 GPU too, and `renderer.remove_mesh(handle)` frees it: instances that still name
 it draw and pick nothing. A handle is not given out again. *(ADR 1692)*
 
+**std.gfx3d.138** — After `renderer.save_memory()` a renderer with a GPU keeps
+of each mesh, once the GPU has it, only its points, triangles, joints, weights,
+`sway`, `flutter` and solid box, and of each texture that is not surroundings no picture. Frames,
+`pick` and replacing or removing a handle answer as before. It cannot be taken
+back. It is off by default, and a renderer without a GPU keeps all, as it draws
+from it. `mesh.for_picking()` is the mesh so reduced: it has no normals, uvs or
+colors and is for no renderer to draw. With `save_memory(picking: false)` not
+even that stays: of a mesh only `mesh.husk()`, which says whether it is empty,
+bends or stands on stems and keeps the box it hides things behind, and `pick`
+may not be called while a GPU draws. *(ADR 1847)*
+
 **std.gfx3d.21** — `Light.points` holds `PointLight(at, color, strength, reach)`
 lamps. A surface facing one gets `color * strength` scaled by the cosine of the
 angle and by `(1 - distance / reach)` squared, added to the light it has; at
@@ -244,6 +255,15 @@ clip, linear, stepped or cubic as the file says, holding before the first key
 and after the last; a clip the model lacks gives the file's rest pose. One pose
 serves every part. A skinned part is stored as the file binds it, so draw it
 with a pose. Morph targets are not read. *(ADR 1692)*
+
+**std.gfx3d.139** — `packed_pose(pose)` is a pose as `bytes`, 64 bytes a joint,
+its 16 numbers as `f32`, low byte first, and `Instance.bones` holds such a
+pose, used in place of `pose` when it has at least one whole joint; bytes past
+the last whole joint are ignored. It draws, picks and bounds as the list does,
+to `f32` precision. Items that stand at most 16 apart in `Scene.items` and hold
+equal bytes, as the pieces of one body do, are handed to the GPU once.
+`instance.is_posed()` says whether an item has either, and `instance.joints()`
+is the pose as matrices. *(ADR 1849)*
 
 **std.gfx3d.27** — The shadow map is fitted around the drawn instances that
 cast. `Instance.casts` false keeps an instance out of it: it still receives
@@ -383,7 +403,9 @@ arithmetic and comparisons, structs, locals, `if`, `for` between constants,
 `return`, constants and the methods `abs`, `floor`, `ceil`, `sqrt`, `sin`,
 `cos`, `tan`, `atan2`, `exp`, `ln`, `log2`, `pow`, `min` and `max`. Anything
 else, a function that calls itself, or more than 4096 operations is a compile
-error at its line. A handle no shader has, or an item with `layers`, is drawn
+error at its line. `add_shader` asks the GPU's driver for nothing: the first
+`prepare` (std.gfx3d.63) or frame after it compiles all shaders added so far
+at once, and says there if the driver refuses one. A handle no shader has, or an item with `layers`, is drawn
 without one. The GPUs' pictures agree with the CPU's closely but not to the
 bit. *(ADR 1709)*
 
@@ -541,7 +563,10 @@ moment, which a GPU with little to do lowers
 when the GPU starts a frame to when it has finished it; with a frame under
 way while the next is recorded (std.gfx3d.64) the GPU works on two frames at
 once, and `gpu_ms` can be longer than the time from one frame to the next.
-*(ADR 1692)*
+The first frames drawn with a set of effects take longer while their
+pipelines are made (26 ms and 11 ms against 4.7 ms on an M2 in the lit world
+of `tools/job3d/world.ail`); `renderer.prepare` makes them ahead
+(std.gfx3d.63). *(ADR 1692)*
 
 **std.gfx3d.30** — `renderer.update_texture(handle, img)` replaces a texture's
 picture, on the GPU too, and keeps its anisotropy. `renderer.remove_texture(handle)`
@@ -820,16 +845,30 @@ the passes over the frame that its effects need (std.gfx3d.45, .46, .59, .62,
 effects it uses, so that a game makes them while it loads and no frame waits
 for them. The items count by their kinds, not their number or places: a scene
 with cut-outs, patches, materials, veils, a posed mesh or particles in play is
-prepared with one of each. Shaders for posed meshes are made for a set of
-effects only when a scene that uses it has a posed mesh. The software renderer
-has nothing to make. Without it nothing
-is lost but time: a GPU that builds its shaders for each set of effects keeps
+prepared with one of each. The software renderer
+has nothing to make. A GPU builds its shaders for each set of effects, and
+those of one set draw every frame that uses no other effect, the same picture.
+So `prepare` also makes one set with all the effects it was told of so far,
+over all calls and scenes, for the kinds of item it was told of: a frame of a
+set nobody named, with effects and items that each were in some scene, is drawn
+with that and waits for nothing. A frame with an effect or a kind of item that
+was in none waits once, for its own shaders. Without any `prepare` nothing
+is lost but time: a GPU keeps
 one set with every effect from the first frame with lamps or shadows, draws
-the first frames of a new set with that, the same picture, and makes the
-set's own a shader a frame. `renderer.pipelines_made()` gives how many
+the first frames of a new set with that, and makes those of
+the set's own that its items need a shader a frame. `renderer.pipelines_made()` gives how many
 pipelines the GPU's driver was asked for so far and the milliseconds they
 took added up (0 on the CPU), so a program sees whether a frame waited for
-one; on Vulkan `prepare` makes several at once and waits less than that sum;
+one; `prepare` makes several at once, and on Vulkan waits less than that sum;
+`renderer.prepare_all(scenes, w, h)` is `prepare` for each of `scenes`, but
+with the shaders of all their sets made at once, so a game that hands over
+its sets together waits less; the pipelines and the pictures are the same;
+with `any_effect: true` it takes every effect there is for named, so that no
+set of effects waits in play, at the price of longer loading;
+the passes that enlarge and sharpen the finished frame (std.gfx3d.99) are made
+by `prepare` when a scene's look sharpens or after `set_upscale` with more
+than 1, by `prepare_all` always on Vulkan, and by both on Metal without
+MetalFX;
 with `AIL_3D_LATE_WARN=1`, a frame after the first `prepare` that had to make
 one names its effects on standard error, once for each set of them;
 on Vulkan `AIL_3D_COLD=N` changes the shaders' bytes and nothing else, so that
@@ -923,6 +962,10 @@ and only then do the veils' shaders hold their code (`EXTRA_WATER`).
   the direction to the eye; beyond that nothing is asked. With
   `waves` the mirrored direction's height is taken without its sign, so that
   the water does not mirror its bed.
+  With `MirrorFrame.solids` false, the cheap way, only such water mirrors the
+  frame: solid surfaces look as they do with no `mirror_frame` and keep those
+  shaders (`EXTRA_FRAME` is not asked for). A floor that should mirror the
+  room, or wet ground, needs `solids`, which is the default.
 - `foam`, a depth: white foam (`FOAM_WHITE`) covers the share `foam_share` of
   the pixel, `out` being the water's depth straight down (`gap` of
   std.gfx3d.69 times the height of the direction to the eye) over `foam`,
@@ -1012,6 +1055,19 @@ the place is on the straight line between the last one above the surface and
 the first one under it. With `d` the distance from the eye, the depth is
 `relief * (1 - smooth_step(f * 2 / 3, f, d))`, where `f` is `relief_far` (15)
 rounded up, 1 to 1000; from `f` on nothing is asked. `relief` counts up to 3.99.
+That depth is multiplied by `smooth_step(1, 4, p)`, `p` being how many pixels
+deep it is, for a pixel as large as the shorter of the two ways over the surface
+to the next ones: stones of a pixel or two would shimmer.
+
+Where the line passes less than half a pixel over a stone, that stone covers a
+part of the pixel. At each place `k` from the third that is above the surface,
+with the line higher there than one place back and no lower one place before
+that (`h2`, `h1`, `h0` from the first of the three on, shares of the depth), the
+line clears the stone by `h1 - (h2 - h0) * s / 8` at the place `k - 1 + s / 2`,
+`s` being `(h2 - h0) / (h2 - 2 * h1 + h0)`. The stone covers
+`0.5 - max(o, -0.5)`, `o` being that clearance in pixels; the one that covers most
+counts. The item's color and normals pictures are mixed by that share with
+themselves at that stone, and so much less of the relief's own shadow counts.
 
 With `relief_shade` what stands out keeps the sun off what lies lower: from the
 place met, four places on the way to the sun are asked, and the sun's light is
@@ -1039,6 +1095,88 @@ fn main() ! image.ImageError
     stones := gfx3d.with_heights(image.solid(2, 2, 0x8080ffff)?, image.solid(2, 2, 0x606060ff)?)
     item := gfx3d.Instance(mesh: wall, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x908878, normals: r.add_texture(stones), relief: 0.05, relief_shade: true)
     print("{item.sunk()} {stones.pixels[3]}")
+```
+
+**std.gfx3d.131** — A mark is a picture that lies on a solid surface: dirt, a
+crack, a poster. `Stamp.cut(mesh, item)` gives the part of `item`'s mesh inside
+a box as a mesh of its own. The box's middle is `at`, its picture is `wide` by
+`tall`, and it is `deep` along `way`, half of that before and behind `at`, all
+in the world's units. The picture's top is as near to +y as it goes, or -z when
+`way` is within a cosine of 0.99 of straight up or down, and `turn` turns it
+clockwise as seen. `left`, `top`, `right` and `bottom` choose the part of the
+texture it shows. A triangle is kept where the cosine between its normal and
+the way back is `steep` (0.3) or more, cut at the box's sides, and lifted by
+`MARK_LIFT` (0.0005) along its normals. The result is in the mesh's own space:
+an item with that mesh and `item`'s place, turn, `scale` and `sway` lies on it.
+A mesh that bends, or a box with no size, gives a mesh with no triangles.
+
+Such an item names a veil (std.gfx3d.68) with `laid`. It is drawn after the
+opaque items and before what shades them (std.gfx3d.45) and lights the air, in
+the order of `Scene.items` in place of farthest first (`Scene.is_laid`), and
+casts no shadow. The veil's other fields work as they do. Its depths are those
+of the camera matrix `laid_matrix(vp, eye)`: every depth, 0 to 1, less
+`LAID_NEARER` (0.00000036) and less `LAID_ROUNDING` (0.00000024) times the
+eye's distance from the world's middle over the place's distance along the
+sight, so that no surface shows through its own mark.
+
+`Marks` keeps marks made on things that stand still, `most` (64) of them:
+`add(stamp, mesh, item)` cuts one and drops the oldest over that number, false
+when nothing was in the box; `mesh()` is all of them as one mesh, to be given to
+`Renderer.update_mesh` after an `add`; `item(mesh, texture, veil)` draws it.
+A mark on an item with `relief` (std.gfx3d.125) lies at the mesh, over the
+relief. An item with `shade` off (std.gfx3d.112) gets none: with ambient
+occlusion a GPU draws it once more, over its mark. *(ADR 1839)*
+
+```ail rules=std.gfx3d.131
+use std.gfx3d
+
+fn main()
+    wall := gfx3d.box(4.0, 3.0, 0.2)
+    item := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 1.5, 0.0), color: 0x908878)
+    mut marks := gfx3d.Marks(most: 100)
+    stamp := gfx3d.Stamp(at: gfx3d.v3(0.5, 1.6, 0.1), way: gfx3d.v3(0.0, 0.0, -1.0), wide: 0.6, tall: 0.9)
+    print("{marks.add(stamp, wall, item)} {marks.mesh().triangle_count()}")
+```
+
+**std.gfx3d.137** — Water (a veil with `deep`, std.gfx3d.69, that does not
+`add`) shows what lies under it as light through water does when its veil has
+`bend` above 0 or `under` (`Veil.looked_through`).
+
+- `under`, a color, is what is left at `deep` of white light: each channel's
+  `exp(-gap / deep)` of std.gfx3d.69 becomes `exp(-fade * gap / deep)`, `fade`
+  being `-ln(c / 255)` with `c` the channel of `under`, not below 1 (`fades`,
+  `tinted`). Without it every `fade` is 1.
+- `bend`, 0 to 2, 1 as water does: the pixel shows the place that the bent
+  light comes from. Light is `1 - WATER_BEND * bend` times as fast in the water,
+  and its way turns by that at the pixel's normal, ripples included. The way's
+  length is the one that ends as deep as the ground straight behind the pixel
+  lies, or `BEND_DEEPEST` (4) times `deep` along the sight when that is less
+  (`bent_way`). Places on it are looked up in the picture of the frame's opaque
+  items: first its end, and when that lies behind a surface then `BEND_HALVES`
+  (5) halvings between there and the water. The light comes from between the last
+  two places, by how far each lies from the surface, when the later one lies
+  behind it by less than `BEND_THICK` (4) times what is left of the way;
+  otherwise from the last place before a surface. `gap` for the color is then
+  the length of the way to there, and on to the surface when it was not met.
+- What is seen is the picture as the opaque items, their marks, the shade of
+  corners and the light in the air left it, mixed from the four nearest pixels,
+  or the one pixel when one of the four lies before the water, so that a thing
+  before the water does not smear into it. A place out of the picture is taken
+  nearer (`bent_place`), so that the picture's edge does not show in the water.
+- `meet`, `near`, `far` and `foam` work as they do, with the ground straight
+  behind the pixel.
+
+Another see-through item behind the water is not seen in such water, and what
+the frame does not show, such as the far side of a post, is not either. The
+frame is copied once when an item with such a veil is drawn
+(`Scene.looked_through`), and not otherwise. *(ADR 1846)*
+
+```ail rules=std.gfx3d.137
+use std.gfx3d
+
+fn main()
+    sea := gfx3d.Veil(deep: 1.5, bend: 1.0, under: 0x3f9a96, waves: 0.1, span: 2.0)
+    print("{sea.looked_through()} {sea.fades().x > sea.fades().y}")
 ```
 
 **std.gfx3d.70** — With `Scene.smoothing` set, a renderer keeps the frame it
@@ -2120,7 +2258,7 @@ fn main() ! render.RenderError
     mut night := scene
     night.light.points = [gfx3d.PointLight(at: gfx3d.v3(1.0, 2.0, 1.0), color: 0xffd0a0, reach: 6.0, halo: 0.3)]
     night.bloom = gfx3d.Bloom()
-    r.prepare(night, 64, 64)?
+    r.prepare_all([scene, night], 64, 64)?
     img := r.render(scene, 64, 64)?
     print(img.width)
 ```
@@ -3007,6 +3145,13 @@ the same handle, for land a program reshapes, and
 `renderer.release_ground(handle)` lets it go: a field that still names it
 has no blades, and the handle is not given again. Both are safe while the
 GPU still draws the frame before.
+A renderer keeps all grounds in one buffer of at least `GROUND_ROOM` words
+(8 MB) and hands the GPU the words (`ground.parts()`) of those that changed,
+no others: `GroundPlaces` puts each at a free place, and one let go is free
+again `GROUND_REST` (2) frames later, so nothing waits for the GPU. Only
+grounds that no longer fit make a new buffer, twice as large as they need.
+The pipelines of grass are made by `renderer.prepare` for a scene with a
+field, or else in the first frame with one.
 `ground.height_at(x, z)` is the height between the four heights around a
 place, and the slopes along x and z. The field's `at` is where the ground's
 corner stands. The ground is cut into squares of `GRASS_TILE` (8) units, and
@@ -3232,7 +3377,7 @@ picks. `d.pick(kind, id, at, size, loaded = 0, seen = true)` gives the
 - A level changes only when the size is 15% past its limit, after half a
   second at the level before, and at most 10 things change in a frame and 16
   fade at once, the largest first. `Choice.was` is the level it fades from and
-  `mix` the share of `level`, 1 in a quarter second: the items of `was` are
+  `mix` the share of `level`, 1 after 0.3 seconds: the items of `was` are
   drawn with `fade: mix` and those of `level` with `fade: mix - 1`
   (std.gfx3d.108).
 - `loaded` is the finest level the program has ready; a finer one is not
@@ -3378,7 +3523,8 @@ memory; for the CPU's renderer and a GPU that does not, or with `AIL_3D_BC=0`,
 they are unpacked. A normal map whose blue is 0, as a BC5 map is read, has its
 blue worked out from the normal's length. Surroundings (std.gfx3d.50) stay
 plain. Packing is lossy and slow next to a frame: do it when the game is built
-(std.gfx3d.111). *(ADR 1817)*
+(std.gfx3d.111). A card may draw its first half second with pictures in blocks
+slowly, so draw those frames behind a loading screen. *(ADR 1817)*
 
 ```ail rules=std.gfx3d.110
 use std.gfx3d
@@ -3613,6 +3759,14 @@ next person in the same clothes. It has the same triangles. It takes well under
 a millisecond for some thousand vertices, so the levels can be made once, in a
 build even; `error` stays what it was on `near`.
 
+`off: 2.0` is the advice for people and their clothes: beside `off: 1.0` at
+the size drawn it can't be told apart, with about half the triangles. Keep
+`off: 1.0` for buildings: a flat strip up to four pixels wide may go at 2, so
+the timbers on a wall vanish and come back. Either way let a change of level
+fade (std.gfx3d.106); at once it is seen. Known limits with `off: 2.0`: a dark
+notch where a collar folds, and a layer of clothes that comes through the one
+over it where the body bends sharply, as a skirt through the lap of an apron.
+
 The result is the same on every computer. It is too slow for a frame: call it
 in a task as the mesh loads, or in a build. A mesh without triangles comes back
 as it is; positions must be finite. *(ADR 1830)*
@@ -3706,6 +3860,269 @@ fn main()
     _, dense, dry, _ := land.growth_at(48.0, 32.0, (0.0, 0.0), 0.3)
     print("{dense:.2} {dry}")
 ```
+
+**std.gfx3d.134** — `use std.gfx3d.wear` hangs a garment of `std.chains` on
+the joints of a body. `wear.worn(mut cloth, garment, mesh, roots, rest, first,
+limbs = [], past = 0.0)` adds `garment` to `cloth`; `mesh` is the cloth as the body alone
+bends it (std.gfx3d.26), `roots` and `rest` are as `Chains.set` takes them, in
+the mesh's space with no movement, and `first` is where the garment's joints
+begin. For a `linked` garment that is no `ring`, `past` is how far its cloth
+goes on beyond the outer chains, in the ways between two chains, along the
+circle through the last three; there it moves with the outer chain's joints.
+Its `id` names the garment in `cloth`. Every frame:
+
+- `coat.hang(mut cloth, pose, place = none)` before `Chains.step`: each root
+  and place at rest goes where the joints of `pose` take it, blended by the
+  weights at the nearest point of `mesh`; the last point of a chain goes by
+  the blend of the place above it. `place` is the item's `model()`, the same
+  size in all directions, when the chains are in the world.
+- `coat.bend(cloth, mut pose, mix = 1.0)` after it: joint `first + chain *
+  points + link` becomes that blend at the top of its link, then the link's
+  shift and its turn: the shortest way for the link, then about the link until
+  the way across, from one neighbouring chain to the other, has turned with
+  the cloth. A garment of one chain has only the first. The middle and the lower end of each
+  link, the `between` places at those heights and the cloth `past` the outer
+  chains are first put out of the limbs, never farther than with no movement; the chains in `cloth` do not
+  move with that. `pose` is made longer when it is too short. With `mix` 0 the cloth goes with the body alone.
+
+A `wear.Limb(joint, from, to, wide, narrow)` is a capsule that goes with a
+joint of the body, given in the mesh's space with no movement. It is a body of
+the garment (std.chains.6), and a place at rest it has moved into is taken out
+of it, never farther from its middle line than with no movement; so are the
+`Garment.between` places between neighbouring chains of a `linked` garment
+(std.chains.13). A joint that `pose` does not have moves nothing.
+*(ADR 1843)*
+
+```ail rules=std.gfx3d.134
+use std.chains
+use std.gfx3d
+use std.gfx3d.wear
+
+fn main()
+    # A strip of cloth that goes with joint 0, and one chain down its middle.
+    mut strip := gfx3d.box(0.2, 1.0, 0.01)
+    for _ in 0..strip.vertex_count()
+        strip.joints.extend([0, 0, 0, 0])
+        strip.weights.extend([1.0, 0.0, 0.0, 0.0])
+    mut cloth := chains.chains()
+    garment := chains.Garment(chains: 1, points: 2, length: 0.5)
+    mut flag := wear.worn(mut cloth, garment, strip, [0.0, 0.5, 0.0], [0.0, 0.0, 0.0, 0.0, -0.5, 0.0], 1)
+    mut pose := [gfx3d.Instance(mesh: 0, at: gfx3d.v3(2.0, 0.0, 0.0), color: 0).model()]
+    flag.hang(mut cloth, pose)
+    cloth.step(1.0 / 60.0, chains.Air())
+    flag.bend(cloth, mut pose)
+    x, _, _ := cloth.point(flag.id, 0, 1)
+    print("{pose.len()} joints, the hem at {x}")   # 3 joints, the hem at 2.0
+
+```
+
+**std.gfx3d.126** — A finish (std.gfx3d.89) with a `soak`, from 0, the
+default, to 1, drinks the rain of a wet scene (std.gfx3d.49), as cloth does.
+Where it is `s`, the wetness `w` that counts is
+`soak_share(wetness, n.y, s) = wetness * (up + s * (1 - up))` with `up = n.y`
+held to 0 to 1, so that at 1 every side is as wet as the top. The color is
+multiplied by `1 - (0.3 + 0.2 * s) * w` (`SOAK_DARK` is 0.5), the least shine
+is `0.5 - 0.25 * s` (`SOAK_SHINE`), `w⁴` in the gloss counts by `1 - s`, and a
+material's roughness falls no lower than `0.1 + 0.25 * s` (`SOAK_ROUGH` is
+0.35). A cut-out (std.gfx3d.123) takes these by `s` and its own rule by
+`1 - s`. A sheen (std.gfx3d.102) is multiplied by `1 - s * w`. `soaked` and
+`soaked_rough` take `soak:`. `s` is `soak_at(scene.soaks(item), red)`: the
+`soak` of the item's `finish` and of its `finish_over`, each one of 256 steps,
+by their shares of the place, whose red the roughness picture holds. It does
+not fade with the distance. `rain_take`,
+its picture and `rain_cover` (std.gfx3d.85) scale the wetness as for any
+item; puddles stay as they are, on what faces up. A veil drinks nothing. The
+item's record holds it in the red and green of its color while the scene is
+wet. With no `soak`, or in a dry scene, every picture is as without. The three
+renderers draw the same picture. About 0.8 suits a coat. *(ADR 1834)*
+
+```ail rules=std.gfx3d.126
+use std.gfx3d
+
+fn main()
+    # A wall in the rain: water runs off it, cloth is soaked.
+    print(gfx3d.soak_share(1.0, 0.0, 0.0))
+    print(gfx3d.soak_share(1.0, 0.0, 1.0))
+    left, _, _ := gfx3d.soaked(1.0, 0.0, 0.0, 1.0, soak: 1.0)
+    print(left)
+    coat := gfx3d.Finish(sheen: 0x606878, soak: 0.8)
+    print(coat.soak)
+```
+
+**std.gfx3d.127** — A finish (std.gfx3d.89) with `beads` above 0 has drops of
+water standing on it in a wet scene (std.gfx3d.49): `beads` of their squares
+lie side by side across the item's picture, once for each whole step of `u` and
+of `v`. `beads_in(finishes, item, red, pixels)` gives the count and the share
+of the finish at a place: that of the item's `finish` or `finish_over`, by the
+red of the roughness picture, times `finish_share`. The water there is `a =
+wetness * share * bead_hold(up)`, where `up` is the height of the surface's own
+normal and `bead_hold` goes from 0.15 where it faces down to 1; `rain_take`,
+its picture and `rain_cover` scale the wetness as for any item. `bead_slope(u *
+beads, v * beads, step, a)`, where `step` is how far the first two move to the
+next pixel across or down, the larger, gives `(su, sv, under, rough)`. It adds
+two layers of squares, the second `BEAD_FINER` (1.7) times smaller, each turned
+its own way. Each square holds at most a drop, its place, width and turn to
+appear taken from `puddle_hash`. A layer fades as its squares go from 8 pixels
+wide to 4. The normal `n` becomes `normalize(n + right * su + down * sv)`,
+where `right` and `down` are square to `n` and lie the way `u` and `v` grow. By
+`under`, the shine rises to `PUDDLE_SHINE`, and a material's roughness goes to
+`rough`, the gloss of any other item to `bead_gloss(rough)`: that is
+`bead_rough(p) = min(0.089 + p, 0.7)`, where a pixel is `p` of the drop's half
+width, so a drop holds a small glint of each light and does not glitter. This
+comes after puddles and before the light; a veil has no drops. Without `beads`,
+in a dry scene, or in a finish's far form every picture is as without them. The
+three renderers draw the same picture.
+
+The drops follow the item. Where parts of a mesh share a piece of the picture,
+mirrored or not, they have the same drops, and at a seam of the picture a drop
+is cut off; a picture that goes on past 1 has new drops for each repeat, up to
+1024 squares. A stretched picture stretches them: give both ways of the picture
+the same scale. The width of the picture on the item in metres over 0.008 is a
+good start. *(ADR 1835)*
+
+```ail rules=std.gfx3d.127
+use std.gfx3d
+
+fn main()
+    # Car paint whose picture is 1.2 metres wide.
+    paint := gfx3d.Finish(beads: 150.0)
+    print(paint.beads)
+    # No water, no drops; and none too small to see.
+    print(gfx3d.bead_slope(3.4, 7.7, 0.0, 0.0).2)
+    print(gfx3d.bead_slope(3.4, 7.7, 0.25, 1.0).2)
+```
+
+**std.gfx3d.130** — `Scene.snow_cover`, 0 by default, from 0 to 1, is how much
+snow lies. A veil takes none. A place with normal `n` before its normal map
+and `m` after it takes `snow_share(cover, x, y, z, n.y, tilt, away:, leaf:)`,
+where `tilt` is `(1 - m . n) * 4` held to 0 to 1 and `away` how far the eye is.
+It gives the share `s` and the grain `g`. With `fine` the puddles' noise
+(std.gfx3d.82) at `(0.8x + 0.6z + 0.7y, 0.8z - 0.6x + 0.4y) * SNOW_GRAIN` (16), less a half, times
+`1.5 - away / 8` held to 0 to 1, and `held` that noise at two sizes at
+`SNOW_PATCH` (0.7) patches a unit, plus `fine / 2`: patches are
+`clamp(9 * (cover * (1.55 + tilt) - 0.15 - held - (1 - n.y) / 2), 0, 1)`, a
+dusting is `min(0.8 cover, 0.22) * clamp(0.8 + 0.9 fine, 0, 1)`, and `s` is the
+larger of the two times `(n.y - 0.35) / 0.45` held to 0 to 1; a cut-out keeps
+`clamp(SNOW_LEAF + 2.5 fine, 0.15, 1)` of it (`SNOW_LEAF` 0.6), and `g` is
+`fine * s / 2`. So walls stay bare, early snow is a thin frayed dusting, it
+closes to patches with sharp ragged edges, the joints and edges of a normal
+map fill first, and at 1 all flat ground is white. `s` and `g` are multiplied
+by what the item takes of the rain (`rain_take`, `rain_by_alpha`,
+std.gfx3d.123) and by `rain_cover` (std.gfx3d.85). The surface's color goes
+`s` of the way to (`SNOW_RED` 0.80, `SNOW_GREEN` 0.83, `SNOW_BLUE` 0.88),
+before the light, so that it is blue in shade by the sky's light; the normal
+goes `0.7 s` of the way back to `n`, `g` is added to its x and taken from its
+z; metal, shine, sheen, strands and light's wrap are multiplied by `1 - s`, a
+material's roughness goes `s` of the way to 1, and water, soak
+(std.gfx3d.126) and puddles are multiplied by `1 - s`: snow wins over them.
+The frame is wet (std.gfx3d.49) for the shaders' purpose while `snow_cover`
+is above 0, with no water where `wetness` is 0. At 0 every picture is as
+without. The three renderers draw the same picture. *(ADR 1838)*
+
+Grass (std.gfx3d.95) takes the snow at each root: `c` is `snow_cover`, or 0
+where the one texel of the rain's square over the root says a cover is there
+(`rain_bare`). Of the blades `grass_left(c)` = `1 - GRASS_SNOW_GONE * c * c`
+(0.9) stand out of the snow: about two thirds at 0.6 and one in ten at 1, each
+by a number of its own, so that they stand in no rows. A blade's height is
+multiplied by `1 - GRASS_SNOW_SINK * c` (0.65), and that of the low blades at
+the feet by `1 - c / GRASS_SNOW_FEET` (0.5) too.
+Its color goes to the snow's, in the light of the ground, by
+`c * smoothstep(GRASS_SNOW_FROM, 1, h)` (0.3), with `h` how far up the blade;
+a blade of three points takes `GRASS_SNOW_WIDE` (0.6) of that, and one of
+fewer than nine takes half as much of a white ground's color at its foot. From
+the camera to `GRASS_SNOW_FAR` (0.3) of `reach` that gives way, smoothly, to
+the ground's own `snow_share` there, its grains left out, for the whole blade,
+so a meadow is as white as the land past it and no line shows where the blades
+end. Where the ground under grass (std.gfx3d.115)
+is white by `s`, what grass takes from it and lays on it is multiplied by
+`1 - s` (`GroundColor.snowed`). Grass under a cover is dry too: what rain
+takes of its light (std.gfx3d.123) is none there. Only a scene with snow, or
+with wetness and a cover (`scene.grass_weathered()`), runs the blade shaders
+that do this. *(ADR 1848)*
+
+```ail rules=std.gfx3d.130
+use std.gfx3d
+
+fn main()
+    # Flat ground under a full cover, a wall, and a half cover in a joint.
+    lain, _ := gfx3d.snow_share(1.0, 3.0, 0.0, 4.0, 1.0, 0.0)
+    wall, _ := gfx3d.snow_share(1.0, 3.0, 0.0, 4.0, 0.0, 0.0)
+    print(lain)
+    print(wall)
+    camera := gfx3d.camera(gfx3d.v3(0.0, 2.0, 4.0), gfx3d.v3(0.0, 0.0, 0.0), 40.0, 1.0)
+    mut scene := gfx3d.scene(camera, [], 0x8494a4)
+    scene.snow_cover = 0.4
+    print(scene.snow_cover)
+```
+
+**std.gfx3d.135** — Fine relief. `Instance.fine` names a small normal map that
+repeats over the item: pores, a weave, the grit of stone. It lies on top of the
+item's `normals`, or on an item without any. The item's `finish` or
+`finish_over` (std.gfx3d.89) says how: `Finish.fine_tile` (8) is how many times
+the picture repeats for each whole step of the item's own `u` and `v`,
+`Finish.fine` (0) how strongly it tips the surface, 1 as the picture says.
+`fine_in(finishes, item, red, pixels)` gives both at a place: of the finish
+that the red of the roughness picture picks, the strength times that finish's
+mask and `finish_share`. So it is there close to the eye and gone where the
+finish has its far form. `fine_slope(texel, much)` is `((2 r - 1) much,
+(1 - 2 g) much) = (su, sv)`, and (0, 0) for a texel with `r + g` over 1.9,
+which is no normal but the white of a picture that is not there. The normal
+`n`, after the item's own `normals`, becomes
+`normalize(n + right * su + down * sv)`, with `right` and `down` as in
+std.gfx3d.127. Puddles and drops come after it, and water that soaks in leaves
+it. The picture is read with its smaller sizes, whose bumps are flatter, so it
+goes smooth and not noisy as it gets small. An item with `layers` or a `veil`
+shows none (`Scene.fined`), and an item has one such picture for both its
+finishes. Without a `fine` picture, with `Finish.fine` 0, or in the far form
+every picture is as without it. A Vulkan device that binds fewer than six
+descriptor sets at once draws without it. The three renderers draw the same
+picture. *(ADR 1844)*
+
+```ail rules=std.gfx3d.135
+use std.gfx3d
+
+fn main()
+    # Cloth whose picture is 0.5 metres wide, of a weave 2 centimetres wide.
+    cloth := gfx3d.Finish(fine: 0.7, fine_tile: 25.0)
+    coat := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x334466, fine: 0, finish: 0)
+    # From 1 metre in a picture 1080 pixels tall, and from 11.
+    print(gfx3d.fine_in([cloth], coat, 0.0, 900.0))
+    print(gfx3d.fine_in([cloth], coat, 0.0, 80.0))
+```
+
+**std.gfx3d.129** — `Scene.snow`, 0 by default, from 0 to 1, is snow falling
+around the camera: `snow_flakes()` of `SNOW_FLAKES` (32000) soft flakes, made
+and drawn after the streaks of `rain` (std.gfx3d.116), in the same draw, and
+lit, hidden by `rain_cover` and faded by fog as those are. With both it is
+sleet; `fallen()` counts the two. Flakes fall in boxes 40 units wide at most,
+a third of them in smaller ones near the eye. A flake falls `SNOW_FALL` (1.1)
+a second, drifts with the wind times `SNOW_DRIFT` (2) and wanders up to
+`SNOW_WANDER` (0.3) along each axis at one of two slow paces. It is 0.3 to 1.7
+of `SNOW_SIZE` (0.035) across, at least 1.5 pixels and at most a fiftieth of
+the picture's height, up to 1.7 times as long along its way, and
+`flake_share` fades it from its middle to nothing. None is nearer the eye than
+`SNOW_NEAR` (0.5), and within 2.5 they are out of focus: larger and much
+fainter.
+
+While snow falls the frame's fog is `haze()`: at least as thick as `SNOW_HAZE`
+(0.07) times `snow` squared from `SNOW_HAZE_FROM` (8) units on, so that a heavy
+fall hides what is far (nine tenths at 40) and greys nothing near. A thinner
+`fog` keeps its color; without one the haze is the snow's color under the
+scene's light. A game turns the haze off with `Scene.snow_haze = 0.0`, or takes
+part of it with a value up to 1, the default. *(ADR 1837)*
+
+```ail rules=std.gfx3d.129
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 6.0), gfx3d.v3(0.0, 1.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0x000000)
+    scene.snow = 0.5
+    print(scene.snow_flakes())
+    print(scene.fallen())
+    print(gfx3d.flake_share(0.5, 0.5))
+```
+
 
 **std.gfx3d.141** — `Clouds.thick` above 0 (0 by default) draws the clouds of
 std.gfx3d.124 in the sky too, from `height` up by `thick`: heaps with a flat

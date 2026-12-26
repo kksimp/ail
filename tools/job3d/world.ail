@@ -19,7 +19,8 @@
 ## `bounce`, `contact`, `shafts`, `patches` (the land's textures also in
 ## patches 8 times their size), `veils` (200 puffs of smoke that fade where
 ## they meet the land), `water` (one rippled sheet over the land; with `watermirror`, `foam`
-## and `waterwind` in the ways of std.gfx3d.120), `smooth`
+## and `waterwind` in the ways of std.gfx3d.120, `waterbend` to bend what lies
+## under it, std.gfx3d.137), `smooth`
 ## (each frame smoothed with the one before), `halfocclusion` (ambient
 ## occlusion worked out at half size), `horizons` and `halfhorizons` (ambient
 ## occlusion by horizons, std.gfx3d.91, at full and at half size), `look` (the frame's colors graded) and
@@ -33,18 +34,27 @@
 ## (std.gfx3d.90; `small4`, `small8`, `small12` and `small16` with that many
 ## places a walk, best seen with `close`); `skin` gives every item skin (std.gfx3d.92)
 ## in its close form, and `skinfar` in its far form; `cloth` and `clothfar`
-## the same for cloth (std.gfx3d.102); `hair` holds three sheets of strands
+## the same for cloth (std.gfx3d.102), which drinks the rain with `soak` as
+## well (std.gfx3d.126); `hair` holds three sheets of strands
 ## 0.55 m before the camera, which fill the picture, with soft edges
 ## (std.gfx3d.113), `hairplain` the same sheets as plain cut-outs, and
 ## `hairshine` those with soft edges and the shine of strands
-## (std.gfx3d.119); `strands` and `strandsfar` give every item that shine. `agx` or `neutral` takes that tone in place
+## (std.gfx3d.119); `strands` and `strandsfar` give every item that shine.
+## `agx` or `neutral` takes that tone in place
 ## of the filmic one (std.gfx3d.100), and `dither` breaks up bands (std.gfx3d.101).
 ## `clouds` drifts the shadows of clouds over the land (std.gfx3d.124), and
 ## `heaps` draws those clouds with volume too (std.gfx3d.141); with `up` the
 ## camera looks up, so that they fill the picture.
 ## `stones` gives the land a normal map, and `relief` in its place that map
 ## with depth (std.gfx3d.125); add `reliefshade` for its own shadow and
-## `relieffar` to see it 300 away instead of 15.
+## `relieffar` to see it 300 away instead of 15. `marks` lays 400 stains on the
+## land up to 70 from the eye (std.gfx3d.131).
+## `paint` holds a sheet of car paint over a third of the picture, 0.55 m
+## before the camera, and `paintdrops` the same with drops of rain on it
+## (std.gfx3d.127), which want a wet scene; `weave` the same sheet with a
+## small normal map that repeats 40 times across it (std.gfx3d.135).
+## `watermirror` has the water alone mirror the frame before; `allmirror` with it has shiny
+## solid things do so too, `keptframe` those and not the water. `up` looks at the sky alone.
 ## With `walkers` as well, 300 props spread over the land walk to and fro in
 ## every frame, as figures in a game do: what stands still is then all that a
 ## renderer can keep from the frame before.
@@ -68,6 +78,27 @@ use std.image
 use std.mem
 use std.proc
 use std.time
+
+## The normals of a weave, eight threads each way across the picture.
+fn woven(size int) image.Image
+    mut px := List[u8]()
+    for y in 0..size
+        for x in 0..size
+            u := x.to_float() / size.to_float() * 8.0
+            v := y.to_float() / size.to_float() * 8.0
+            # A thread is round across its own way, and dips where it goes under.
+            over := (u.floor().to_int() + v.floor().to_int()) % 2 == 0
+            left := (u - u.floor()) * 2.0 - 1.0
+            up := (v - v.floor()) * 2.0 - 1.0
+            tip := if over then left else left * 0.4
+            dip := if over then up * 0.4 else up
+            px.extend([
+                (127.5 + 90.0 * tip).to_int().to_u8(),
+                (127.5 - 90.0 * dip).to_int().to_u8(),
+                220,
+                255,
+            ])
+    image.Image(width: size, height: size, pixels: bytes.from_list(px))
 
 ## A seeded sequence, the same on every machine.
 struct Dice
@@ -160,6 +191,19 @@ fn strands(seed int, w int, h int, count int) image.Image
             px.push((60.0 * t).to_int().to_u8())
             px.push((alpha[y * w + x] * 255.0).to_int().to_u8())
     image.Image(width: w, height: h, pixels: bytes.from_list(px))
+
+## A dark stain that ends softly in a round, in the picture's alpha.
+fn stain(side int) image.Image
+    mut px := List[u8]()
+    for y in 0..side
+        for x in 0..side
+            u := (x.to_float() + 0.5) * 2.0 / side.to_float() - 1.0
+            v := (y.to_float() + 0.5) * 2.0 / side.to_float() - 1.0
+            share := (1.6 - 1.7 * (u * u + v * v) + 0.2 * (u * 9.0).sin() * (v * 7.0).sin())
+                .max(0.0)
+                .min(1.0)
+            px.extend([60, 45, 30, (share * 230.0).to_int().to_u8()])
+    image.Image(width: side, height: side, pixels: bytes.from_list(px))
 
 ## A normal map of round stones, 8 by 8, with their heights in its alpha.
 fn cobbles(size int) image.Image
@@ -332,6 +376,8 @@ fn main() ! render.RenderError
     mut cpus := List[float]()
     mut gpus := List[float]()
     mut copies := List[float]()
+    # The GPU's time in parts: shadows, opaque, see-through.
+    mut split := [0.0, 0.0, 0.0]
     mut draws := 0
     mut triangles := 0
     mut first := 0.0
@@ -471,6 +517,7 @@ fn main() ! render.RenderError
         # Every item wears cloth (std.gfx3d.102), close or far in the same way.
         scene.finishes = [gfx3d.Finish(
             sheen: 0xc0c8ff,
+            soak: if extras.contains("soak") then 0.8 else 0.0,
             near: if extras.contains("clothfar") then 1.0e9 else 0.0,
         )]
         for n in 0..scene.items.len()
@@ -486,6 +533,7 @@ fn main() ! render.RenderError
     # Hair before the camera (std.gfx3d.113): three sheets, placed in every
     # frame; the first of them is item `hair_from`.
     mut hair_from := -1
+    mut hair_many := 3
     shines := extras.contains("hairshine")
     if shines or extras.contains("hair") or extras.contains("hairplain")
         flat := gfx3d.Mesh(
@@ -512,6 +560,29 @@ fn main() ! render.RenderError
                 finish: 0,
                 casts: false,
             ))
+    if extras.contains("paint") or extras.contains("paintdrops") or extras.contains("weave")
+        scene.finishes = [gfx3d.Finish(
+            beads: if extras.contains("paintdrops") then 87.0 else 0.0,
+            fine: if extras.contains("weave") then 0.8 else 0.0,
+            fine_tile: 40.0,
+            near: 0.0,
+        )]
+        hair_from = scene.items.len()
+        hair_many = 1
+        scene.items.push(gfx3d.Instance(
+            mesh: r.add_mesh(gfx3d.Mesh(
+                positions: [-0.35, -0.17, 0.0, 0.35, -0.17, 0.0, 0.35, 0.17, 0.0, -0.35, 0.17, 0.0],
+                normals: [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+                indices: [0, 1, 2, 0, 2, 3],
+                uvs: [0.0, 0.486, 1.0, 0.486, 1.0, 0.0, 0.0, 0.0],
+            )),
+            at: gfx3d.v3(0.0, 0.0, 0.0),
+            color: 0x7a1016,
+            rough: 0.25,
+            fine: if extras.contains("weave") then r.add_texture(woven(128)) else none,
+            finish: 0,
+            casts: false,
+        ))
     if extras.contains("lampshadows")
         scene.light.shadows = true
         scene.light.lamp_shadows = 4
@@ -558,12 +629,18 @@ fn main() ! render.RenderError
         ))
         # And each way of std.gfx3d.120.
         at := scene.veils.len() - 1
+        if extras.contains("keptframe")
+            # The frame kept for mirroring, but the water mirrors none of it.
+            scene.mirror_frame = gfx3d.MirrorFrame()
         if extras.contains("watermirror")
             scene.veils[at].mirror = true
             if scene.mirror_frame == none
-                scene.mirror_frame = gfx3d.MirrorFrame()
+                scene.mirror_frame = gfx3d.MirrorFrame(solids: extras.contains("allmirror"))
         if extras.contains("foam")
             scene.veils[at].foam = 0.4
+        if extras.contains("waterbend")
+            scene.veils[at].bend = 1.0
+            scene.veils[at].under = 0x3f9a96
         if extras.contains("waterwind")
             scene.veils[at].by_wind = true
             if scene.wind == none
@@ -609,6 +686,37 @@ fn main() ! render.RenderError
                     scene.items[n].relief = 0.1
                     scene.items[n].relief_shade = extras.contains("reliefshade")
                     scene.items[n].relief_far = if extras.contains("relieffar") then 300.0 else 15.0
+    if extras.contains("marks") and not unshared
+        # Stains 2.5 across on the land about the eye (std.gfx3d.131).
+        mut marks := gfx3d.Marks(most: 400)
+        eye := scene.camera.eye() else gfx3d.v3(0.0, 0.0, 0.0)
+        began := time.mono_ns()
+        for k in 0..400
+            x := eye.x + dice.next() * 70.0
+            z := eye.z + dice.next() * 70.0
+            i := (x / across).floor().to_int()
+            j := (z / across).floor().to_int()
+            if i < 0 or j < 0 or i >= chunks or j >= chunks
+                continue
+            _ := marks.add(
+                gfx3d.Stamp(
+                    at: gfx3d.v3(x, height(x, z), z),
+                    way: gfx3d.v3(0.0, -1.0, 0.0),
+                    wide: 2.5,
+                    tall: 2.5,
+                    deep: 3.0,
+                    turn: k.to_float(),
+                ),
+                land(16, across, (i % 8).to_float() * across, (j % 8).to_float() * across),
+                scene.items[j * chunks + i],
+            )
+        print("marks: {marks.pieces.len()}, {marks.mesh().triangle_count()} triangles, {(time.mono_ns() - began) / 400000} us each with its land made")
+        scene.veils.push(gfx3d.Veil(laid: true, far: 80.0))
+        scene.items.push(marks.item(
+            r.add_mesh(marks.mesh()),
+            r.add_texture(stain(128)),
+            scene.veils.len() - 1,
+        ))
     if extras.contains("clouds")
         # The shadows of clouds that drift over the land (std.gfx3d.124).
         scene.clouds = gfx3d.Clouds(picture: r.add_texture(gfx3d.cloud_picture()), size: side)
@@ -682,11 +790,7 @@ fn main() ! render.RenderError
                 (if extras.contains("close") then 9.0 else 14.0),
                 side / 2.0 + side * around * t.sin(),
             )
-            target := gfx3d.v3(
-                side / 2.0,
-                (if extras.contains("up") then side else 0.0),
-                side / 2.0,
-            )
+            mut target := gfx3d.v3(side / 2.0, 0.0, side / 2.0)
             if extras.contains("walkers")
                 for i in 0..300
                     n := chunks * chunks + i * 67
@@ -700,10 +804,13 @@ fn main() ! render.RenderError
                     if k % 4 == 0
                         scene.light.points[k].at.x += 0.4
                             * (f.to_float() * 0.37 + k.to_float()).sin()
+            if extras.contains("up")
+                # At the sky alone: what a frame costs whatever is in view.
+                target.y = 400.0
             if hair_from >= 0
                 # The sheets face the camera, 0.55 m before it and 2 cm apart.
                 ahead := target.minus(eye).unit()
-                for k in 0..3
+                for k in 0..hair_many
                     n := hair_from + k
                     scene.items[n].at = eye.plus(ahead.times(0.59 - 0.02 * k.to_float()))
                     # Whichever way round the turns go, the sheet's own z
@@ -746,6 +853,9 @@ fn main() ! render.RenderError
                 cpus.push(times.cpu_ms)
                 gpus.push(times.gpu_ms else 0.0)
                 copies.push(times.copy_ms else 0.0)
+                split[0] += times.shadows_ms else 0.0
+                split[1] += times.opaque_ms else 0.0
+                split[2] += times.see_through_ms else 0.0
                 draws += times.draws
                 triangles += times.triangles
         print("first frame (hands over every mesh and picture): {first:.1} ms")
@@ -758,6 +868,8 @@ fn main() ! render.RenderError
                 slow.push("{n + 1} ({spent:.1})")
         print("frames over twice the middle, of {walls.len()}: {if slow.len() == 0 then "none" else slow.join(", ")}")
         print("renderer: cpu {mean(cpus):.2} ms, gpu {mean(gpus):.2} ms, {draws / frames} draws, {triangles / frames} triangles a frame")
+        timed := gpus.len().max(1).to_float()
+        print("renderer's gpu: shadows {split[0] / timed:.2}, opaque {split[1] / timed:.2}, see-through {split[2] / timed:.2}, copy {mean(copies):.2} ms")
         # What the frame takes that the renderer does not count: the wait for
         # the GPU beyond its own time, and the renderer's work before it starts
         # its clock (a copy of the scene for levels of detail is there).

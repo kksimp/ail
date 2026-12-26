@@ -44,9 +44,11 @@ fn corner(
     px := mesh.positions[i * 3]
     py := mesh.positions[i * 3 + 1]
     pz := mesh.positions[i * 3 + 2]
-    nx := mesh.normals[i * 3]
-    ny := mesh.normals[i * 3 + 1]
-    nz := mesh.normals[i * 3 + 2]
+    # A mesh kept for picking alone has no normals (std.gfx3d.138).
+    whole := mesh.normals.len() == mesh.positions.len()
+    nx := if whole then mesh.normals[i * 3] else 0.0
+    ny := if whole then mesh.normals[i * 3 + 1] else 0.0
+    nz := if whole then mesh.normals[i * 3 + 2] else 0.0
     Corner(
         x: mvp.m[0] * px + mvp.m[4] * py + mvp.m[8] * pz + mvp.m[12],
         y: mvp.m[1] * px + mvp.m[5] * py + mvp.m[9] * pz + mvp.m[13],
@@ -540,6 +542,10 @@ fn shade(
     unshaded float = 1.0,
     over bool = false,
     behind List[float] = [],
+    soak float = 0.0,
+    snow float = 0.0,
+    beaded float = 0.0,
+    bead_rough float = 1.0,
 )(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
     # Light on the far side comes through by the item's `through` (std.gfx3d.55).
@@ -632,6 +638,11 @@ fn shade(
         r = own.r.max(0.0)
         g = own.g.max(0.0)
         b = own.b.max(0.0)
+    # Lying snow (std.gfx3d.130) stands in for the surface's color.
+    if snow > 0.0
+        r += (gfx3d.SNOW_RED - r) * snow
+        g += (gfx3d.SNOW_GREEN - g) * snow
+        b += (gfx3d.SNOW_BLUE - b) * snow
     if grade != none
         r = r.pow(2.2)
         g = g.pow(2.2)
@@ -665,20 +676,27 @@ fn shade(
         pool: pool,
         leaf: leaf,
         lawn: lawn_share,
+        soak: soak,
     )
     # A puddle (std.gfx3d.82): darker again, and standing water's shine and
     # gloss.
     left = left * (1.0 - gfx3d.PUDDLE_DARK * puddle)
     glint = glint + (gfx3d.PUDDLE_SHINE - glint).max(0.0) * puddle
     polish = polish + (gfx3d.WET_POOL - polish).max(0.0) * puddle
+    # A drop of water shines as a puddle does, and is as smooth as its size
+    # on the screen lets it be (std.gfx3d.127).
+    glint = glint + (gfx3d.PUDDLE_SHINE - glint).max(0.0) * beaded
+    polish = polish + (gfx3d.bead_gloss(bead_rough) - polish) * beaded
     mut rough := 0.0
     if material
         rough = gfx3d.soaked_rough(
-            if leaf then 0.0 else wetness * (1.0 - lawn_share),
+            if leaf then wetness * soak else wetness * (1.0 - lawn_share),
             unit.y,
             -1.0 - gloss,
+            soak: soak,
         )
         rough = rough - (rough - gfx3d.MATERIAL_SMOOTHEST).max(0.0) * puddle
+        rough = rough + (bead_rough - rough) * beaded
         glint = shine
         polish = -1.0 - rough
     # What a material mirrors head on: 0.04 of the light, its own color as a
@@ -725,7 +743,8 @@ fn shade(
             seen = surroundings(cube, back, as_gloss)
             if grade != none
                 seen = gfx3d.v3(seen.x.pow(2.2), seen.y.pow(2.2), seen.z.pow(2.2))
-        if glass.len() > 0 and glass[16] > 0.0 and unit.dot(sight) > 0.0
+        far_off := if water.len() > 0 then water[16] elif glass.len() > 0 then glass[16] else 0.0
+        if glass.len() > 0 and far_off > 0.0 and unit.dot(sight) > 0.0
             # What the frame before showed where the mirrored line of sight
             # meets it (std.gfx3d.84), in place of the surroundings.
             # Water mirrors whatever its gloss, and with ripples nothing
@@ -739,7 +758,7 @@ fn shade(
                 mut back := unit.times(2.0 * unit.dot(sight)).minus(sight)
                 if level
                     back.y = back.y.abs()
-                reach := glass[16] * unit.dot(sight)
+                reach := far_off * unit.dot(sight)
                 found, much := if over then marched(glass, glass_px, behind, at, back, start, reach, now: water) else marched(
                     glass,
                     glass_px,
@@ -1287,6 +1306,8 @@ fn fill_triangle(
     lawn_block List[float] = [],
     lawn_grounds List[gfx3d.Ground] = [],
     finishes List[gfx3d.Finish] = [],
+    drinks (float, float) = (0.0, 0.0),
+    snowfall float = 0.0,
     detail float = 0.0,
     sink float = 0.0,
     fringe bool = false,
@@ -1294,6 +1315,8 @@ fn fill_triangle(
     breeze (float, float, float, float, float, float) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
     clouds List[float] = [],
     cloudy gfx3d.Texture? = none,
+    solid List[u8] = [],
+    view List[float] = [],
 )
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
@@ -1313,6 +1336,7 @@ fn fill_triangle(
     mut ta := a
     mut tb := b
     mut tc := c
+    mut crests := [a, b, c]
     bedded := if item.sunk() then maps.normals else none
     veiled := if _ := veil then true else false
     mirrors := if v := veil then v.mirror else false
@@ -1347,13 +1371,27 @@ fn fill_triangle(
             # Where the line of sight meets the relief (std.gfx3d.125): the
             # pictures are read there, as large as they are here.
             mut unshaded := 1.0
+            mut covers := 0.0
             if bed := bedded
                 here := a.p
                     .times(pa)
                     .plus(b.p.times(pb))
                     .plus(c.p.times(pc))
                     .times(1.0 / (pa + pb + pc))
-                over, down, kept := relieved(
+                # The pixel's size across the sight: of its two ways over the
+                # surface the shorter one.
+                mut span := 1.0e20
+                for step_x, step_y in [(1.0, 0.0), (0.0, 1.0)]
+                    qa := edge(b, c, cx + step_x, cy + step_y) / area * a.iw
+                    qb := edge(c, a, cx + step_x, cy + step_y) / area * b.iw
+                    qc := edge(a, b, cx + step_x, cy + step_y) / area * c.iw
+                    next := a.p
+                        .times(qa)
+                        .plus(b.p.times(qb))
+                        .plus(c.p.times(qc))
+                        .times(1.0 / (qa + qb + qc))
+                    span = span.min(next.minus(here).length())
+                over, down, kept, front_u, front_v, front := relieved(
                     maps,
                     item,
                     camera,
@@ -1361,8 +1399,15 @@ fn fill_triangle(
                     n.unit(),
                     here,
                     placed(bed, a, b, c, area, cx, cy),
+                    span,
                 )
-                unshaded = kept
+                covers = front
+                if front > 0.0
+                    for which, one in [a, b, c].enumerate()
+                        crests[which] = one
+                        crests[which].u = one.u + front_u
+                        crests[which].v = one.v + front_v
+                unshaded = kept + (1.0 - kept) * front
                 ta.u = a.u + over
                 tb.u = b.u + over
                 tc.u = c.u + over
@@ -1388,6 +1433,9 @@ fn fill_triangle(
                     elif edge_alpha < item.cutoff
                         continue
                 tint = textured(picture, ta, tb, tc, area, cx, cy)
+                if covers > 0.0
+                    edged := textured(picture, crests[0], crests[1], crests[2], area, cx, cy)
+                    tint = tint.plus(edged.minus(tint).times(covers))
                 if patches > 0.0
                     # The same picture `PATCH_SPAN` times larger (std.gfx3d.66).
                     mut wide := [ta, tb, tc]
@@ -1412,8 +1460,13 @@ fn fill_triangle(
                 and not item.keep_normal
                 and area > 0.0 then n.times(-1.0) else n
             lies := normal.unit().y
+            flat_normal := normal.unit()
             if bumps := maps.normals
-                normal = bumped(maps, normal.unit(), textured(bumps, ta, tb, tc, area, cx, cy))
+                mut turn := textured(bumps, ta, tb, tc, area, cx, cy)
+                if covers > 0.0
+                    edged := textured(bumps, crests[0], crests[1], crests[2], area, cx, cy)
+                    turn = turn.plus(edged.minus(turn).times(covers))
+                normal = bumped(maps, normal.unit(), turn)
             mut shine := item.shine
             mut gloss := item.gloss.max(0.0)
             # The red of the roughness map: where the item's finishes are
@@ -1452,6 +1505,7 @@ fn fill_triangle(
                 or grade != none
                 or painting
                 or wetness > 0.0
+                or snowfall > 0.0
                 or item.through > 0.0
                 or veil != none
                 or (glass.len() > 0 and glass[23] > 0.0)
@@ -1468,6 +1522,7 @@ fn fill_triangle(
             mut nap := 0.0
             mut combed := 0.0
             mut strand_powered := 1.0
+            mut beads := (0.0, 0.0)
             if finishes.len() > 0 and (item.finish != none or item.finish_over != none)
                 if eye := camera.eye()
                     far := at_world.minus(eye).length().max(gfx3d.DETAIL_NEAREST)
@@ -1480,10 +1535,25 @@ fn fill_triangle(
                     much, power := gfx3d.strand_in(finishes, item, red, detail / far)
                     if much > 0.0
                         if rough := maps.roughness
-                            u, v, level := placed(rough, a, b, c, area, cx, cy)
+                            u, v, level := placed(rough, ta, tb, tc, area, cx, cy)
                             shiny = sample_alpha(rough, u, v, level)
                     combed = much * shiny
                     strand_powered = power
+                    if wetness > 0.0 and veil == none
+                        beads = gfx3d.beads_in(finishes, item, red, detail / far)
+                    # A small normal map that repeats (std.gfx3d.135).
+                    if small := maps.fine
+                        often, tips := gfx3d.fine_in(finishes, item, red, detail / far)
+                        if tips > 0.0
+                            mut close := [ta, tb, tc]
+                            for k in 0..3
+                                close[k].u = close[k].u * often
+                                close[k].v = close[k].v * often
+                            su, sv := gfx3d.fine_slope(
+                                textured(small, close[0], close[1], close[2], area, cx, cy),
+                                tips,
+                            )
+                            normal = tipped(maps, normal.unit(), su, sv)
             # Water's ripples turn its normal (std.gfx3d.69).
             if wet_one := veil
                 if wet_one.waves != 0.0 and wet_one.by_wind
@@ -1527,13 +1597,54 @@ fn fill_triangle(
             if cover.len() > 0 and veil == none
                 open = gfx3d.rain_open(map, cover, at_world.x, at_world.y, at_world.z)
             # How much of the wetness the item takes there (std.gfx3d.123).
-            if wetness > 0.0 and veil == none
+            if (wetness > 0.0 or snowfall > 0.0) and veil == none
                 mut alpha := 1.0
                 if item.rain_by_alpha
                     if picture := tex
-                        u, v, level := placed(picture, a, b, c, area, cx, cy)
+                        u, v, level := placed(picture, ta, tb, tc, area, cx, cy)
                         alpha = sample_alpha(picture, u, v, level)
                 open = open * item.rain_taken(alpha)
+            # Lying snow (std.gfx3d.130): where it lies it wins over water,
+            # soak, gloss and the finishes' shine.
+            mut snow := 0.0
+            if snowfall > 0.0 and veil == none
+                mut away := 0.0
+                if eye := camera.eye()
+                    away = at_world.minus(eye).length()
+                share, grain := gfx3d.snow_share(
+                    snowfall,
+                    at_world.x,
+                    at_world.y,
+                    at_world.z,
+                    lies,
+                    (1.0 - normal.unit().dot(flat_normal)) * 4.0,
+                    away: away,
+                    leaf: item.cutoff > 0.0 and item.layers == none,
+                )
+                snow = share * open
+                if snow > 0.0
+                    # It fills the joints, and its grains catch the light.
+                    held := normal.unit()
+                    rough_by := grain * open
+                    normal = gfx3d
+                        .v3(
+                            held.x + (flat_normal.x - held.x) * 0.7 * snow + rough_by,
+                            held.y + (flat_normal.y - held.y) * 0.7 * snow,
+                            held.z + (flat_normal.z - held.z) * 0.7 * snow - rough_by,
+                        )
+                        .unit()
+                    left := 1.0 - snow
+                    open *= left
+                    # Snow lies over what grass makes of its ground.
+                    if keep := lawn
+                        lawn = keep.snowed(snow)
+                    if gloss < 0.0
+                        rough := -1.0 - gloss
+                        gloss = -1.0 - (rough + (1.0 - rough) * snow)
+                    shine *= left
+                    sheen = (sheen.0 * left, sheen.1 * left, sheen.2 * left)
+                    wrap = (wrap.0 * left, wrap.1 * left, wrap.2 * left)
+                    combed *= left
             if pools.0 > 0.0 and veil == none
                 puddle = gfx3d.puddle_share(pools.0, pools.1, at_world.x, at_world.z, lies) * open
                 # No puddle stands on a cut-out (std.gfx3d.123).
@@ -1548,6 +1659,25 @@ fn fill_triangle(
                         flat.y + (1.0 - flat.y) * puddle,
                         flat.z * (1.0 - puddle),
                     )
+            # Drops of rain on it (std.gfx3d.127).
+            mut beaded := 0.0
+            mut bead_rough := 1.0
+            if beads.0 > 0.0 and beads.1 * open > 0.0
+                u, v := mapped(ta, tb, tc, area, cx, cy)
+                ur, vr := mapped(ta, tb, tc, area, cx + 1.0, cy)
+                ud, vd := mapped(ta, tb, tc, area, cx, cy + 1.0)
+                right := (ur - u) * (ur - u) + (vr - v) * (vr - v)
+                down := (ud - u) * (ud - u) + (vd - v) * (vd - v)
+                moves := right.max(down).sqrt() * beads.0
+                su, sv, under, smooth := gfx3d.bead_slope(
+                    u * beads.0,
+                    v * beads.0,
+                    moves,
+                    wetness.min(1.0) * open * beads.1 * gfx3d.bead_hold(lies),
+                )
+                beaded = under
+                bead_rough = smooth
+                normal = tipped(maps, normal.unit(), su, sv)
             # Rings where raindrops land (std.gfx3d.83): in puddles, and on
             # water that ripples.
             if drops.0 > 0.0
@@ -1568,6 +1698,13 @@ fn fill_triangle(
                             gfx3d.ring_slope(at_world.x, at_world.z, knobs[0], drops.1),
                             drops.0 * ringed * keeps,
                         )
+            # What the item drinks of the rain (std.gfx3d.126): wet fibres
+            # lie flat, so cloth loses its shine.
+            mut soak := 0.0
+            if wetness > 0.0 and veil == none and drinks.0 + drinks.1 > 0.0
+                soak = gfx3d.soak_at(drinks, red) * (1.0 - snow)
+                dry := 1.0 - soak * gfx3d.soak_share(wetness * open, normal.unit().y, soak)
+                sheen = (sheen.0 * dry, sheen.1 * dry, sheen.2 * dry)
             # The shine of strands (std.gfx3d.119).
             hair := if combed > 0.0 then strands_at(
                 if runs then own.minus(gfx3d.v3(
@@ -1678,6 +1815,10 @@ fn fill_triangle(
                 cloudy: cloudy,
                 hair: hair,
                 unshaded: unshaded,
+                soak: soak,
+                snow: snow,
+                beaded: beaded,
+                bead_rough: bead_rough,
             )
             # A graded frame has added what the surface gives off already.
             if grade == none
@@ -1704,6 +1845,45 @@ fn fill_triangle(
                     u, v, level := placed(picture, a, b, c, area, cx, cy)
                     share = share * sample_alpha(picture, u, v, level)
                 far := if eye := camera.eye() then at_world.minus(eye).length() else 0.0
+                if solid.len() > 0 and soft.looked_through()
+                    # What lies under water, where the light comes from
+                    # (std.gfx3d.137).
+                    way := camera.towards(at_world).times(-1.0)
+                    straight := gfx3d.depth_gap(curve, z, depth[at])
+                    below, gap := if soft.bend > 0.0
+                        and straight > 0.0 then look_under(
+                            solid,
+                            depth,
+                            w,
+                            h,
+                            view,
+                            curve,
+                            x,
+                            y,
+                            z,
+                            at_world,
+                            gfx3d.bent_way(
+                                way,
+                                normal.unit(),
+                                straight.min(soft.deep * gfx3d.BEND_DEEPEST),
+                                soft.bend,
+                            ),
+                        ) else (gfx3d.v3(solid[at * 4].to_float() / 255.0, solid[at * 4 + 1].to_float() / 255.0, solid[at * 4 + 2].to_float() / 255.0), straight)
+                    mine := soft.tinted(
+                        gap,
+                        gfx3d.glance(normal.unit(), camera.towards(at_world)),
+                        share,
+                        foam,
+                    )
+                    fade := gfx3d.veil_fade(soft, straight, far)
+                    for k, color, part, seen in [
+                        (0, r, mine.x, below.x),
+                        (1, g, mine.y, below.y),
+                        (2, bl, mine.z, below.z),
+                    ]
+                        mixed := color.to_float() / 255.0 * part + seen * (1.0 - part)
+                        px[at * 4 + k] = byte_of(mixed * fade + px[at * 4 + k].to_float() / 255.0 * (1.0 - fade))
+                    continue
                 share = gfx3d.veil_share(
                     soft,
                     gfx3d.depth_gap(curve, z, depth[at]),
@@ -1744,6 +1924,87 @@ fn fill_triangle(
                 px[at * 4] = mix(r, px[at * 4], item.alpha)
                 px[at * 4 + 1] = mix(g, px[at * 4 + 1], item.alpha)
                 px[at * 4 + 2] = mix(bl, px[at * 4 + 2], item.alpha)
+
+## The color of the solid items `solid`, from 0 to 1, that the pixel (`x`, `y`)
+## of water at `from`, at the depth `z`, shows, and how far the light comes
+## through the water (std.gfx3d.137). `reach` leads to where the light would
+## come from if the ground were level, and `view` is the camera's matrix. The
+## first place on that way that lies behind what the frame shows is where it
+## comes from.
+fn look_under(
+    solid List[u8],
+    depth List[float],
+    w int,
+    h int,
+    view List[float],
+    curve (float, float),
+    x int,
+    y int,
+    z float,
+    from gfx3d.Vec3,
+    reach gfx3d.Vec3,
+)(gfx3d.Vec3, float)
+    wide := w.to_float()
+    tall := h.to_float()
+    cx := x.to_float() + 0.5
+    cy := y.to_float() + 0.5
+    a := clip_of(view, from)
+    e := clip_of(view, from.plus(reach))
+    # How far behind the frame's surface the way is at `t`, and where that is.
+    long := reach.length()
+    mut low := 0.0
+    mut high := 1.0
+    mut before := 0.0
+    mut behind := 0.0
+    for k in 0..gfx3d.BEND_HALVES + 1
+        t := if k == 0 then 1.0 else (low + high) * 0.5
+        px_x, px_y, far := bent_at(a, e, t, cx, cy, wide, tall)
+        gap := gfx3d.depth_gap(
+            curve,
+            depth[px_y.to_int().min(h - 1) * w + px_x.to_int().min(w - 1)],
+            far,
+        )
+        if gap <= 0.0
+            low = t
+            before = 0.0 - gap
+            if k == 0
+                break
+        else
+            high = t
+            behind = gap
+    mut t := low
+    # Where it goes by, or ends before it meets anything, what is seen lies on.
+    mut deep := long * low + before
+    if low < 1.0 and behind < (high - low) * long * gfx3d.BEND_THICK
+        # It meets the surface between the two; else it goes by behind it.
+        t = low + (high - low) * before / (before + behind).max(0.000001)
+        deep = long * t
+    px_x, px_y, _ := bent_at(a, e, t, cx, cy, wide, tall)
+    left := (px_x - 0.5).floor().to_int().max(0).min(w - 1)
+    top := (px_y - 0.5).floor().to_int().max(0).min(h - 1)
+    for j in [top, (top + 1).min(h - 1)]
+        for i in [left, (left + 1).min(w - 1)]
+            if depth[j * w + i] < z
+                # Next to something before the water: nothing is mixed in.
+                at := (px_y.to_int().min(h - 1) * w + px_x.to_int().min(w - 1)) * 4
+                return (gfx3d.v3(solid[at].to_float() / 255.0, solid[at + 1].to_float() / 255.0, solid[at + 2].to_float() / 255.0), deep)
+    (blended(solid, w, h, px_x, px_y), deep)
+
+## The place in pixels of the bent light at `t` on its way from `a` to `e`,
+## both in clip space, and its depth there; (`cx`, `cy`) is the water's pixel.
+fn bent_at(
+    a (float, float, float, float),
+    e (float, float, float, float),
+    t float,
+    cx float,
+    cy float,
+    wide float,
+    tall float,
+)(float, float, float)
+    pw := (a.3 + (e.3 - a.3) * t).max(0.0001)
+    px := ((a.0 + (e.0 - a.0) * t) / pw * 0.5 + 0.5) * wide
+    py := (0.5 - (a.1 + (e.1 - a.1) * t) / pw * 0.5) * tall
+    (gfx3d.bent_place(cx, px - cx, wide), gfx3d.bent_place(cy, py - cy, tall), ((a.2 + (e.2 - a.2) * t) / pw).max(0.0).min(1.0))
 
 ## The nearest solid surface along the light in each texel of the shadow map.
 fn shadow_map(
@@ -1815,7 +2076,7 @@ fn lamp_square(
         on := scene.cast_mesh(q)
         if on < 0 or on >= meshes.len()
             continue
-        mesh, model := blown(scene, item, meshes[on].posed(item.pose))
+        mesh, model := blown(scene, item, meshes[on].posed(item.joints()))
         m := to_face.mul(model).m
         mut at := List[Seen]()
         for i in 0..mesh.vertex_count()
@@ -1929,7 +2190,7 @@ fn shadow_square(
         on := scene.cast_mesh(q)
         if on < 0 or on >= meshes.len()
             continue
-        mesh, model := blown(scene, item, meshes[on].posed(item.pose))
+        mesh, model := blown(scene, item, meshes[on].posed(item.joints()))
         m := lm.mul(model)
         mut at := List[gfx3d.Vec3]()
         for i in 0..mesh.vertex_count()
@@ -2022,6 +2283,8 @@ struct Maps
     normals gfx3d.Texture?
     roughness gfx3d.Texture?
     emissive gfx3d.Texture?
+    ## The small normal map that repeats (std.gfx3d.135).
+    fine gfx3d.Texture?
     ## The layers of a ground, their weights and how often the layers repeat.
     layers gfx3d.Texture?
     weights gfx3d.Texture?
@@ -2037,6 +2300,7 @@ fn surface(
     normals gfx3d.Texture?,
     roughness gfx3d.Texture?,
     emissive gfx3d.Texture?,
+    fine gfx3d.Texture?,
     layers gfx3d.Texture?,
     weights gfx3d.Texture?,
     tile float,
@@ -2056,6 +2320,7 @@ fn surface(
         normals: normals,
         roughness: roughness,
         emissive: emissive,
+        fine: fine,
         layers: layers,
         weights: weights,
         tile: tile,
@@ -2069,7 +2334,9 @@ fn surface(
 ## How far the pictures of an item with `relief` are moved at a pixel, in u and
 ## v, and the share of the sun that its own relief leaves (std.gfx3d.125). `at`
 ## is the pixel's place in the world, `n` its normal, `to_read` its place on the
-## picture and the size of copy to read there.
+## picture and the size of copy to read there, `pixel` the pixel's size there.
+## Then the same move to the top of a stone that the sight just clears, and how
+## much of the pixel that stone covers.
 fn relieved(
     maps Maps,
     item gfx3d.Instance,
@@ -2078,19 +2345,22 @@ fn relieved(
     n gfx3d.Vec3,
     at gfx3d.Vec3,
     to_read (float, float, float),
-)(float, float, float)
-    img := maps.normals else return (0.0, 0.0, 1.0)
+    pixel float,
+)(float, float, float, float, float, float)
+    flat_out := (0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
+    img := maps.normals else return flat_out
     far := item.relief_far.ceil().max(1.0).min(1000.0)
     away := if eye := camera.eye() then at.minus(eye).length() else 0.0
-    deep := item.relief.min(3.99) * (1.0 - gfx3d.smooth_step(far * 2.0 / 3.0, far, away))
+    mut deep := item.relief.min(3.99) * (1.0 - gfx3d.smooth_step(far * 2.0 / 3.0, far, away))
+    deep = deep * gfx3d.smooth_step(gfx3d.RELIEF_FAINT, gfx3d.RELIEF_CLEAR, deep / pixel)
     if deep <= 0.0
-        return (0.0, 0.0, 1.0)
+        return flat_out
     # How u and v grow along the surface, for each unit of the world.
     right := maps.ac.cross(n)
     up := n.cross(maps.ab)
     whole := maps.ab.dot(right)
     if whole.abs() < 1.0e-20
-        return (0.0, 0.0, 1.0)
+        return flat_out
     du, dv, eu, ev := maps.turns
     grow_u := right.times(du).plus(up.times(eu)).times(1.0 / whole)
     grow_v := right.times(dv).plus(up.times(ev)).times(1.0 / whole)
@@ -2105,23 +2375,38 @@ fn relieved(
     steps := (gfx3d.RELIEF_STEPS + 0.5 - gfx3d.RELIEF_FEWER * flat).floor()
     mut above := 0.0
     mut hit := 1.0
+    # How far the line passed above the place before the last.
+    mut before := 0.0
+    # Where it passes just over a stone, and how much of the pixel that covers.
+    mut crest := 0.0
+    mut cover := 0.0
     for k in 0..steps.to_int() + 1
         part := k.to_float() / steps
         under := part - (1.0 - sample_alpha(img, u + way_u * part, v + way_v * part, level))
+        if k >= 2 and 0.0 - under > above and above <= before
+            # The least it passes over by, on a curve through three places.
+            bend := before - 2.0 * above - under
+            lean := (before + under) / bend.max(1.0e-6)
+            least := above - (before + under) * lean * 0.125
+            share := 0.5 - (least * deep / pixel).max(-0.5)
+            if share > cover
+                cover = share
+                crest = (k.to_float() - 1.0 + lean * 0.5) / steps
         if under >= 0.0
             # Between the last place above the surface and this one.
             back := if k == 0 then 0.0 else under / (under + above).max(1.0e-5)
             hit = part - back / steps
             break
+        before = above
         above = 0.0 - under
     over := way_u * hit
     down := way_v * hit
     if not item.relief_shade
-        return (over, down, 1.0)
+        return (over, down, 1.0, way_u * crest, way_v * crest, cover)
     to_sun := light.dir.unit().times(-1.0)
     high := n.dot(to_sun)
     if high <= 0.0
-        return (over, down, 1.0)
+        return (over, down, 1.0, way_u * crest, way_v * crest, cover)
     climb := to_sun.minus(n.times(high)).times(deep / high.max(gfx3d.RELIEF_LOW))
     climb_u := climb.dot(grow_u)
     climb_v := climb.dot(grow_v)
@@ -2135,7 +2420,7 @@ fn relieved(
             level,
         )
         most = most.max(hit - up_by - low)
-    (over, down, 1.0 - (most * gfx3d.RELIEF_DARK).min(1.0))
+    (over, down, 1.0 - (most * gfx3d.RELIEF_DARK).min(1.0), way_u * crest, way_v * crest, cover)
 
 ## The normal `n` turned by the map's color `texel`: red along the texture's u,
 ## green up the picture (against v), blue out of the surface.
@@ -2154,6 +2439,19 @@ fn bumped(maps Maps, n gfx3d.Vec3, texel gfx3d.Vec3) gfx3d.Vec3
     # how far it stands out.
     z := if texel.z == 0.0 then (1.0 - x * x - y * y).max(0.0).sqrt() else texel.z * 2.0 - 1.0
     right.times(x).plus(up.times(y)).plus(n.times(z)).unit()
+
+## The normal `n` turned by `su` towards where the texture's u grows and by
+## `sv` towards where its v does (std.gfx3d.127, .135).
+fn tipped(maps Maps, n gfx3d.Vec3, su float, sv float) gfx3d.Vec3
+    t := maps.across.minus(n.times(n.dot(maps.across)))
+    long := t.length()
+    if long <= 1.0e-20
+        return n
+    right := t.times(1.0 / long)
+    mut up := n.cross(right)
+    if up.dot(maps.down) > 0.0
+        up = up.times(-1.0)
+    n.plus(right.times(su)).minus(up.times(sv)).unit()
 
 ## The shine of strands at a place (std.gfx3d.119): how strong it is, its
 ## `gfx3d.strand_power`, `gfx3d.strand_kept` and the way the strands run
@@ -2475,7 +2773,7 @@ pub fn draw_deep(
     knobs := scene.knobs()
     curve := scene.camera.depth_curve()
     # Water that mirrors follows the line through this frame (std.gfx3d.120).
-    water := scene.mirror_block(seen, w, h) else List[float]()
+    water := scene.mirror_block(seen, w, h, water: true) else List[float]()
     breeze := scene.water_wind()
     # Clouds (std.gfx3d.124).
     clouds := scene.cloud_block()
@@ -2516,6 +2814,9 @@ pub fn draw_deep(
                 laid = scene.heap_over(w, h, adapted: eye) else []
     # Creases are shaded once the solid items are drawn (std.gfx3d.45).
     mut creases := scene.occlusion_block(w, h)
+    # The frame as the solid items left it, for water to show (std.gfx3d.137).
+    mut solid := List[u8]()
+    looks := scene.looked_through()
     # The depths before the first solid item that takes no such shade
     # (std.gfx3d.112): where such items are then nearer, the pixel is theirs.
     mut shaded_depth := List[float]()
@@ -2538,9 +2839,9 @@ pub fn draw_deep(
             continue
         if creases != none and shaded_depth.len() == 0 and item.unshaded()
             shaded_depth = depth
-        if item.clear() or fringe
+        if (item.clear() and not scene.is_laid(n)) or fringe
             if grassy
-                grass(mut px, mut depth, scene, grounds, w, h, seen, eye, map, slots, lm)
+                grass(mut px, mut depth, scene, grounds, w, h, seen, eye, map, slots, lm, cover)
                 grassy = false
             if block := creases
                 occlude(mut px, depth, block, w, h, before: shaded_depth)
@@ -2555,6 +2856,8 @@ pub fn draw_deep(
             if block := hazes
                 glow_air(mut px, depth, block, scene, w, h, light, map)
                 hazes = none
+            if looks and solid.len() == 0
+                solid = px
         unposed, far := boxes[item.mesh]
         low, high := item.reach(
             meshes[item.mesh].skinned(),
@@ -2565,8 +2868,9 @@ pub fn draw_deep(
         )
         if not scene.camera.sees(item.model(), low, high)
             continue
-        mesh, model := blown(scene, item, meshes[item.mesh].posed(item.pose), seen: seen)
-        mvp := seen.mul(model)
+        mesh, model := blown(scene, item, meshes[item.mesh].posed(item.joints()), seen: seen)
+        # A mark is drawn a little nearer than it is (std.gfx3d.131).
+        mvp := (if scene.is_laid(n) then gfx3d.laid_matrix(seen, scene.camera.eye()) else seen).mul(model)
         nm := item.normal_matrix()
         lmm := lm.mul(model)
         tex := picture_of(textures, item.texture)
@@ -2586,6 +2890,10 @@ pub fn draw_deep(
                 normals,
                 roughness,
                 picture_of(textures, item.emissive),
+                if item.fine != none and scene.fined(item) then picture_of(
+                    textures,
+                    item.fine,
+                ) else none,
                 if soft == none then picture_of(textures, item.layers) else none,
                 picture_of(textures, item.weights),
                 item.tile,
@@ -2609,7 +2917,7 @@ pub fn draw_deep(
                     tex,
                     maps,
                     scene.camera,
-                    scene.fog,
+                    scene.haze(),
                     graded,
                     painter,
                     knobs,
@@ -2630,6 +2938,8 @@ pub fn draw_deep(
                     lawn_block: lawn_block,
                     lawn_grounds: (if lawn_block.len() > 0 then grounds else []),
                     finishes: scene.finishes,
+                    drinks: scene.soaks(item),
+                    snowfall: scene.snow_cover,
                     detail: (if scene.finishes.len() > 0 then scene.detail_scale(h.to_float()) else 0.0),
                     sink: gfx3d.sunk_scale(lm),
                     fringe: fringe,
@@ -2637,9 +2947,11 @@ pub fn draw_deep(
                     breeze: breeze,
                     clouds: clouds,
                     cloudy: cloudy,
+                    solid: solid,
+                    view: seen.m,
                 )
     if grassy
-        grass(mut px, mut depth, scene, grounds, w, h, seen, eye, map, slots, lm)
+        grass(mut px, mut depth, scene, grounds, w, h, seen, eye, map, slots, lm, cover)
     if block := creases
         occlude(mut px, depth, block, w, h, before: shaded_depth)
     if heaps.len() > 0
@@ -2673,7 +2985,7 @@ fn shower(
     seen gfx3d.Mat4,
     map List[float],
 )
-    count := scene.rain_drops()
+    count := scene.fallen()
     if count == 0
         return
     block := scene.rain_block(seen, w, h)
@@ -2702,7 +3014,11 @@ fn shower(
                 if off * off >= out * out * long or drop.az + (drop.bz - drop.az) * t >= depth[at]
                     continue
                 for k, c in color.enumerate()
-                    px[at * 4 + k] = mix(c, px[at * 4 + k], drop.alpha * gfx3d.rain_along(t))
+                    mut shown := drop.alpha * gfx3d.rain_along(t)
+                    if drop.soft
+                        side := off / (long.sqrt() * drop.width) + 0.5
+                        shown = drop.alpha * gfx3d.flake_share(t, side)
+                    px[at * 4 + k] = mix(c, px[at * 4 + k], shown)
 
 ## Draws the rings where the rain lands (std.gfx3d.121), each a disk flat on
 ## what it lands on.
@@ -2872,28 +3188,43 @@ fn grass(
     map List[float],
     slots List[float],
     lm gfx3d.Mat4,
+    cover List[float],
 )
     m := seen.m
+    weathered := scene.grass_weathered()
     to_sun := scene.light.dir.unit().times(-1.0)
     for tile in scene.grass_tiles(grounds)
         field := scene.grass[tile.field]
         ground := grounds[field.ground]
         for nth in 0..tile.count
             i := tile.first + nth * tile.step
-            mut blade := scene.grass_blade(field, ground, tile.tx, tile.tz, i) else continue
+            # As under a roof, where none is buried, to learn where it stands.
+            mut blade := scene.grass_blade(
+                field,
+                ground,
+                tile.tx,
+                tile.tz,
+                i,
+                open: (if weathered then 0.0 else 1.0),
+            ) else continue
+            mut open := 1.0
+            if weathered
+                open = gfx3d.rain_bare(map, cover, blade.root.x, blade.root.y, blade.root.z)
+            # The sun's shadow at the root, for the whole blade.
+            mut sunlit := 1.0
             if map.len() > 0
-                # The sun's shadow at the root, for the whole blade.
                 s := moved(lm, blade.root.x, blade.root.y, blade.root.z)
-                open := visible(map, slots, s, 1.0)
-                if open < 1.0
-                    blade = scene.grass_blade(
-                        field,
-                        ground,
-                        tile.tx,
-                        tile.tz,
-                        i,
-                        shadow: open,
-                    ) else continue
+                sunlit = visible(map, slots, s, 1.0)
+            if sunlit < 1.0 or (weathered and open > 0.0)
+                blade = scene.grass_blade(
+                    field,
+                    ground,
+                    tile.tx,
+                    tile.tz,
+                    i,
+                    shadow: sunlit,
+                    open: open,
+                ) else continue
             mut tips := List[Tip]()
             mut whole := true
             for k in 0..tile.points
@@ -2959,7 +3290,7 @@ pub fn pick(meshes List[gfx3d.Mesh], scene gfx3d.Scene, x float, y float, w int,
         item := scene.items[n]
         if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha <= 0.0 or not item.eyed()
             continue
-        mesh, model := blown(scene, item, meshes[item.mesh].posed(item.pose))
+        mesh, model := blown(scene, item, meshes[item.mesh].posed(item.joints()))
         mvp := scene.camera.view_proj.mul(model)
         nm := item.normal_matrix()
         for t in 0..mesh.indices.len() / 3
