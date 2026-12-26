@@ -2441,19 +2441,25 @@ picks. `d.pick(kind, id, at, size, loaded = 0, seen = true)` gives the
   chosen. `d.wants(most = 8)` lists the things that would be finer, largest
   first, one out of view at half its size.
 - `slots[level]`, when over 0, is the most things at that level or finer:
-  the largest get the places, and a newcomer takes one only when a quarter
-  larger than who holds it.
+  the largest in view get the places, and a newcomer takes one only when a
+  quarter larger than who holds it. A thing out of view (`seen` false, or not
+  picked) holds its place against those in view for 0.2 s; after that it keeps
+  it only while nobody in view wants it, for a second at most.
 - With `seen` false a thing keeps its level for a second and is then at the
   coarsest level that is drawn. Each pick with `seen` true starts the second
   again, so a thing that steps in and out of cover at an edge
   (`renderer.hidden_items()`, std.gfx3d.78) keeps its level. `Choice.shadow`, the level for its shadow,
   goes on by its size and changes only when two levels from the thing's or a
   quarter past a limit.
-- A thing not picked keeps its level and place for two seconds and is then
-  forgotten.
+- A thing not seen in the frame before, or never, is in its first frame in
+  view at the level its size asks for, with no fade and outside the count of
+  changes: nothing of it was on the screen. Where that level is not loaded or
+  has no free place it takes the finest that is, and fades on from there.
+- A thing not picked is out of view, and forgotten after two seconds.
 - When the eye moves more than 2 m in a frame or the zoom changes by more
   than a quarter, every pick of that frame takes its level at once with no
-  fade; so does a thing picked for the first time.
+  fade; for a kind with `slots` so does the next frame, when the places have
+  gone to who is in view now.
 
 `d.reach(kind, level, size)` is the distance in metres within which a thing
 is worth drawing at `level`, for cells and merged meshes. A kind that is not

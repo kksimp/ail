@@ -30,13 +30,19 @@ and time, and nothing of what a level is. No new syntax; a program that does not
   before faces.
 - **Calm:** 15% past a limit to change, half a second at a level, at most 10 changes given out a frame and 16 fades
   at once, both largest thing first; a finer level only when the program says it is loaded. A camera put elsewhere
-  settles everything in that frame.
-- **Slots** go to the largest on the screen, a newcomer needing to be a quarter larger. They are given once a frame
-  from the sizes of the frame before, so `pick` needs no order.
+  settles everything in that frame, and the slots in the next.
+- **Slots** go to the largest in view, a newcomer needing to be a quarter larger. They are given once a frame
+  from the sizes of the frame before, so `pick` needs no order. First they went by size alone, and in a trial twelve
+  people just behind the player kept the six in front from ever being at their best. One out of view now holds its
+  place for 0.2 s, so a glance aside passes nothing to and fro, and after that only while nobody in view wants it.
+- **Coming into view** a thing starts at the level its size asks for, or the finest that is loaded and has a place
+  free. It used to start at the coarsest and was at its best 17 frames later, in plain view. There is no fade, since
+  there is nothing on the screen to fade from, and it does not count among the 10 changes. No "soon in view" answer is
+  needed: a program may say `seen` a little early.
 - **Out of view** a thing keeps its level for a second, for a player who turns back, and its shadow's level goes on
   by its size. The shadow's level changes less often than the thing's, since a changed shadow flickers on the
   ground.
-- **A thing not picked** keeps its level and its place for two seconds and is then forgotten.
+- **A thing not picked** counts as out of view and is forgotten after two seconds.
 - **`Choice`** carries `level`, `was` and `mix`, so a program draws two levels across a fade, and hands `mix` to
   what else follows the choice (`gfx3d.pose_chains`, `Chains.fade`).
 - **Far things are not picked one by one:** `reach(kind, level, size)` is the same limit in metres, to compare with
