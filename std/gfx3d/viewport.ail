@@ -59,6 +59,10 @@ pub struct Viewport
     attached bool
     overlay_gen str
     overlay_due int
+    ## The screen's density, when the view draws fewer pixels than it has and
+    ## the overlay is therefore made at the density (std.gfx3d.36); 0 while the
+    ## overlay is the frame's size.
+    dense float = 0.0
     ## With it, what is drawn over a frame is that frame's (std.gfx3d.54). On
     ## Linux and Windows `show` asks the host to draw the ops first, and the
     ## program calls `show` again when `overlay_ready()`; on macOS a frame is
@@ -208,6 +212,7 @@ fn Viewport.release(mut self, mut renderer render.Renderer)
     self.window = ""
     self.overlay_gen = ""
     self.overlay_due = -1
+    self.dense = 0.0
     self.shown = ""
     self.waiting = false
     self.stale = false
@@ -265,6 +270,18 @@ pub fn Viewport.tick(mut self, ev app.Event) float?
         # filled, and the display's name.
         if ev.text == "nowindow"
             self.copy_from_now("std.gfx3d.9: the app host cannot make a window of its own here")
+        elif words.len() >= 4
+            and words[0] == "x11"
+            and self.dense == 0.0
+            and ev.scale > self.scale + 0.001
+            # What is drawn over the view would turn soft when enlarged with
+            # the frame: ask for a window again, with an overlay as dense as
+            # the screen (std.gfx3d.36).
+            self.dense = ev.scale
+            if s := self.overlay
+                host.drop_file(s)
+                host.unmap(s)
+            self.overlay = none
         elif words.len() >= 4 and (words[0] == "x11" or words[0] == "win32")
             self.window = ev.text
             if s := self.overlay
@@ -327,14 +344,22 @@ fn Viewport.copy_from_now(mut self, why str)
 
 fn Viewport.show_window(mut self, mut renderer render.Renderer, scene gfx3d.Scene)
     pw, ph := self.pixel_size()
+    # The overlay's size: the frame's, or the screen's pixels where it is denser.
+    ow, oh := if self.dense > 0.0 then ((self.w.to_float() * self.dense).round().to_int(), (self.h.to_float() * self.dense).round().to_int()) else (pw, ph)
     if self.overlay == none
-        made := host.make_surface(pw, ph) else err
+        made := host.make_surface(ow, oh) else err
             self.copy_from_now("{err}")
             self.show(mut renderer, scene)
             return
         self.overlay = made
         line := host.surface_line(made, self.id)
-        self.out.push(self.sized_line(line.replace("\"t\":\"surface\"", "\"t\":\"gpuwin\"")))
+        asked := line.replace("\"t\":\"surface\"", "\"t\":\"gpuwin\"")
+        if self.dense > 0.0
+            # The window stays as it is.
+            head := asked.slice(0, asked.len() - 1)
+            self.out.push("{head},\"scale\":{self.dense},\"fit\":false,\"focus\":false}")
+        else
+            self.out.push(self.sized_line(asked))
         self.shown = "window"
         self.waiting = true
         return
@@ -344,7 +369,8 @@ fn Viewport.show_window(mut self, mut renderer render.Renderer, scene gfx3d.Scen
         if words.len() < 4
             return
         mut why := ""
-        renderer.attach(words[1].to_int() else 0, words[3..].join(" "), pw, ph) else err
+        xid := words[1].to_int() else 0
+        renderer.attach(xid, words[3..].join(" "), pw, ph, over_w: ow, over_h: oh) else err
             why = err.why
         if why != ""
             self.copy_from_now(why)
