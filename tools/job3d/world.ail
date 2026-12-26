@@ -145,8 +145,10 @@ fn frame(
         r.render_shared(scene, w, h, targets[turn % targets.len()], ahead: true)?
         return (time.mono_ns() - start).to_float() / 1000000.0
     if out_w > 0
-        # Enlarged by the renderer (std.gfx3d.99); the picture is not kept.
-        _ := r.render_enlarged(scene, w, h, out_w, out_h)?
+        # Enlarged by the renderer (std.gfx3d.99) into the bytes kept for
+        # every frame, as the other runs are; a new picture each frame was
+        # most of what an enlarged run took.
+        r.render_enlarged_to(scene, w, h, out_w, out_h, dst)?
         return (time.mono_ns() - start).to_float() / 1000000.0
     r.render_to(scene, w, h, dst)?
     (time.mono_ns() - start).to_float() / 1000000.0
@@ -471,7 +473,7 @@ fn main() ! render.RenderError
             targets.push(made)
         print("into {targets.len()} shared surfaces")
     unsafe
-        dst := mem.alloc(w * h * 4, 0.to_u8())
+        dst := mem.alloc(w.max(grow_w) * h.max(grow_h) * 4, 0.to_u8())
         for f in 0..frames + 1
             t := f.to_float() / frames.to_float() * 6.2832
             around := if extras.contains("close") then 0.12 else 0.3

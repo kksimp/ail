@@ -1002,29 +1002,50 @@ pub fn Renderer.render_enlarged(
             return RenderError(why: err.why)
         return made
     held := bytes.zeros(out_w * out_h * 4)
+    unsafe
+        self.render_enlarged_to(scene, w, h, out_w, out_h, mem.null().offset(gpu_vec_addr(held)))?
+    image.image(out_w, out_h, held) else err
+        return RenderError(why: err.why)
+
+## `render_enlarged` into the `out_w * out_h * 4` bytes at `dst`: a program that
+## keeps them for every frame spends no time on a new picture for each.
+pub fn Renderer.render_enlarged_to(
+    mut self,
+    scene gfx3d.Scene,
+    w int,
+    h int,
+    out_w int,
+    out_h int,
+    dst *u8,
+) ! RenderError
+    # Not a `requires`: the native backend can't report one on a function taking a pointer.
+    if w <= 0 or h <= 0 or out_w < w or out_h < h
+        return RenderError(why: "a picture needs a positive size, and no smaller one to enlarge to")
+    if self.backend() == "software" or self.vk == none
+        made := self.render_enlarged(scene, w, h, out_w, out_h)?
+        unsafe
+            _ := memmove(dst, gpu_vec_addr(made.pixels), made.pixels.len())
+        return
     shown := if self.changes(scene) then self.live(scene) else scene
     mut why := ""
     if found := self.vk
         mut other := found
-        unsafe
-            other.draw(
-                self.meshes,
-                self.textures,
-                shown,
-                w,
-                h,
-                mem.null().offset(gpu_vec_addr(held)),
-                out_w: out_w,
-                out_h: out_h,
-            ) else err
-                why = err.why
+        other.draw(
+            self.meshes,
+            self.textures,
+            shown,
+            w,
+            h,
+            dst,
+            out_w: out_w,
+            out_h: out_h,
+        ) else err
+            why = err.why
         self.last = other.timings
         self.vk = other
     if why != ""
         return RenderError(why: why)
     self.settle()
-    image.image(out_w, out_h, held) else err
-        return RenderError(why: err.why)
 
 ## `scene` with no sharpening of its own.
 fn unsharpened(scene gfx3d.Scene) gfx3d.Scene
