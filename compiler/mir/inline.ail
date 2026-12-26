@@ -13,6 +13,8 @@ INLINE_BUDGET := 64
 
 pub fn inline_module(mut out Module)
     own_args(mut out)
+    own_fields(mut out)
+    own_takes(mut out)
     specialise_closures(mut out)
     if not opt_off("stack") and not opt_off("optret")
         optret_convert(mut out)
@@ -369,6 +371,41 @@ fn first_call(blk Block, leaves Set[str], self_name str) int
             return k
     -1
 
+## The copy notes after `callee` is put inline at `call` (tool.perf.8, ADR 1779): its own notes
+## come along under its name, so the report leaves them to the function they were written in.
+## When `call` is itself a noted copy of a struct, the copies of the struct's parts take its
+## note, with the struct as the whole.
+fn inline_copy_notes(mut g Func, call Inst, callee Func, nv int)
+    if not call.name.starts_with("copy.")
+        for n in callee.notes
+            g.notes.push(CopyNote(
+                val: n.val + nv,
+                line: n.line,
+                func: n.func,
+                what: n.what,
+                whole: n.whole,
+            ))
+        return
+    # A generated copy function is nobody's source: its parts are the caller's copy.
+    mut at := -1
+    for k in 0..g.notes.len()
+        if g.notes[k].val == call.dst
+            at = k
+    if at < 0
+        return
+    own := g.notes[at]
+    whole := if own.whole != "" then own.whole else call.name.slice(5, call.name.len())
+    for blk in callee.blocks
+        for i in blk.insts
+            if i.op == "call" and i.dst >= 0 and rk_copy_call(i.name)
+                g.notes.push(CopyNote(
+                    val: i.dst + nv,
+                    line: own.line,
+                    func: own.func,
+                    what: own.what,
+                    whole: whole,
+                ))
+
 ## `f` with the call at `blocks[b].insts[at]` replaced by `callee`'s blocks:
 ## the block jumps to the copy of the callee's entry with the arguments, and
 ## each `return` jumps to a new block, holding the rest of `b`, whose
@@ -382,6 +419,7 @@ pub fn inline_call(mut g Func, b int, at int, callee Func, mut sites List[Site])
         g.vals.push(callee.vals[k])
         g.names.push(callee.names[k])
     call := g.blocks[b].insts[at]
+    inline_copy_notes(mut g, call, callee, nv)
     mut frame := -1
     if call.imm != 0
         # A call that was itself copied in from an inlined function is written

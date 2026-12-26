@@ -61,7 +61,8 @@ PW_WSEEN := 416
 ## task it parks on a word, and whose turn it is in `park_take` (1: the woken words').
 PW_RING := 424
 PW_TURN := 432
-## How many runtime write locks (`park_hold`) the running task holds; it parks only at 0.
+## How many runtime write locks (`park_hold`) the running task holds; it parks only at 0
+## (`park_unhold` sets them aside).
 PW_HOLD := 440
 ## The tag table of the tasks parked on a word (the ring names them by these tags), laid
 ## out as the descriptors' one (`PW_TAGS`, `PW_NTAGS`, `PW_FREE`): kept apart, so a kick's
@@ -82,6 +83,8 @@ PW_HINTS := 512
 PARK_HINTS := 3
 ## A hint this close before a new task's time, in nanoseconds, was left by the same timeout.
 PARK_HINT_NEAR := 1000000000
+## Set by a cancel of a task that sleeps parked on this worker (conc.cancel.2).
+PW_CANC := 488
 PW_SZ := 640
 ## After the workers' parts (`PW_SZ * MAXW`): how many workers wait in their readiness set.
 PK_IDLE := 40960
@@ -110,6 +113,9 @@ PARK_WORDS_SCAN_NS := 1000000
 ## program settles (#3208). A wake reaches the worker at once through its ring; the look is
 ## for a change no wake reported.
 PARK_POLL_MAX_MS := 100
+## The longest a task keeps its worker's thread in a wait while other tasks sleep parked on it,
+## in milliseconds: how late a cancel of such a sleep can be seen (conc.cancel.2).
+PARK_CANCEL_MS := 10
 ## How long ready descriptors may keep `park_take` from looking at the tasks parked on a
 ## word, in nanoseconds: a scan costs a load per such task, and a task waiting for a mutex
 ## let go waits at most this long behind them (#2495).
@@ -260,7 +266,17 @@ fn park_sleep(ms int) bool
     w := park_here()
     if w == 0
         return false
-    park_now(w, time_mono_ns() + ms * 1000000, 0, 0, 0, 0) != 0
+    rec := load64(w + PW_REC)
+    # A cancel wakes the sleep (conc.cancel.2): it marks the worker, which readies the task
+    # (`park_cancel_sleeps`). The task names the worker first, then looks at its cancel.
+    if rec != 0
+        task_block_on(w + 1)
+    if task_cancelled()
+        park_unblock(rec)
+        return true
+    got := park_now(w, time_mono_ns() + ms * 1000000, 0, 0, 0, 0)
+    park_unblock(rec)
+    got != 0
 
 ## Sleep while `*a == v` in a task blocked in a channel, `wait` or mutex (`prog_wait`).
 ## While its worker holds parked tasks, the task can't keep the thread past the first
@@ -342,7 +358,10 @@ fn wait_futex_for(a int, v int, ms int)
     park_timed(a, v, ms, worker_index() >= 0)
 
 fn park_timed(a int, v int, ms int, count bool)
-    w := park_here()
+    park_timed_here(park_here(), a, v, ms, count)
+
+## `park_timed` with the caller's answer to whether the task may park (`w`, or 0).
+fn park_timed_here(w int, a int, v int, ms int, count bool)
     if ms <= 0
         return
     if w == 0
@@ -368,13 +387,17 @@ fn park_timed(a int, v int, ms int, count bool)
 fn park_keep_ms(w int) int
     if load64(w + PW_IO) > 0 or load64(w + PW_WORDS) != 0 or load64(w + PW_RDY) != 0
         return 0
+    if atomic_load(w + PW_CANC) != 0
+        return 0
     buf := load64(w + PW_HEAD)
     if buf == 0
         return -1
     left := load64(buf + PB_DUE) - time_mono_ns()
     if left <= 0
         return 0
-    (left + 999999) / 1000000
+    # A cancel of one of the sleepers can't wake a wait on another word: look again soon.
+    ms := (left + 999999) / 1000000
+    if ms < PARK_CANCEL_MS then ms else PARK_CANCEL_MS
 
 ## Whether a wait of the running task would park at once (`park_futex`): its worker
 ## has other tasks to look after, so a wait should not spin first (#2560).
@@ -412,7 +435,9 @@ fn park_poll_with(pf int, n int, ms int, flags int) int
     naps := target() == 3 and not park_win_poll_ok(pf, n)
     if naps and not park_win_sockets(pf, n)
         return PARK_NO
-    w := park_here()
+    # A wait with a program mutex held gives the worker back when tasks are parked on it
+    # (conc.task.12, `park_here_as`): keeping it would strand them for as long as the peer likes.
+    w := park_here_as(true)
     if w == 0 or (naps and park_alone(w)) or not park_set(w)
         return PARK_NO
     # One clock read serves the deadline, the spin window and the first look at the time.
@@ -477,8 +502,29 @@ fn park_unblock(rec int)
 ## Cancel of a task parked on worker part `w` (its `T_BLK` is `w + 1`, see `park_poll`): wake
 ## the worker out of its readiness set so that `park_cancel_scan` readies the task.
 fn park_cancel_wake(w int)
-    if w > 0 and park_block() > PARK_OFF and load64(w + PW_EP) != 0
+    if w <= 0 or park_block() <= PARK_OFF
+        return
+    atomic_store(w + PW_CANC, 1)
+    if load64(w + PW_EP) != 0
         park_poke(w)
+    # An idle worker without a readiness set sleeps on the queue's word.
+    q := load64(global(TASKS)) + P_SEQ
+    atomic_add(q, 1)
+    futex_wake(q, MAXW)
+
+## Ready every sleeping task of worker part `w` whose cancel was asked for (conc.cancel.2).
+## Runs on the worker.
+fn park_cancel_sleeps(w int)
+    mut buf := load64(w + PW_HEAD)
+    while buf != 0
+        next := load64(buf + PB_NEXT)
+        rec := load64(buf + PB_REC)
+        if load64(buf + PB_STATE) == PS_SLEEP and rec != 0 and atomic_load(rec + T_CANC) != 0
+            park_unlink(w, buf)
+            store64(buf + PB_STATE, PS_READY)
+            store_wb_put(buf + PB_NEXT, load64(w + PW_RDY))
+            store_wb_put(w + PW_RDY, buf)
+        buf = next
 
 ## Ready every task parked on a descriptor of worker part `w` whose cancel was asked for;
 ## it sees the cancel when it resumes in `park_poll`.
@@ -546,7 +592,7 @@ fn park_poll_one(fd int, events int, ms int) int
 
 ## `park_poll_one` with `park_poll_with`'s flags.
 fn park_wait_one(fd int, events int, ms int, flags int) int
-    if ms == 0 or park_here() == 0
+    if ms == 0 or park_here_as(true) == 0
         return PARK_NO
     pf := alloc_raw(8, KIND_BYTES)
     store64(pf, fd.bit_and(4294967295).bit_or(events.shl(32)))
@@ -603,15 +649,42 @@ fn park_has_parked(w int) bool
         or load64(w + PW_RDY) != 0
 
 ## A runtime lock that a task may hold across a network or child wait (TLS's and HTTP/2's
-## write locks, a child's input lock) is taken (`d` 1) or let go (-1). While one is held the task keeps its worker:
-## parked, it could resume only on this worker, and a task run here meanwhile that waits
-## for the same lock would hold the worker forever.
+## write locks, a child's input lock) is taken (`d` 1) or let go (-1); `d` also gives back
+## what `park_unhold` set aside. While one is held the task keeps its worker: parked, it could
+## resume only on this worker, and a task run here meanwhile that waits for the same lock
+## would hold the worker forever. The waits of a TLS write and of a write to a child's input, and
+## the waits for those locks and HTTP/2's write lock, are the exceptions (`park_unhold`).
 fn park_hold(d int)
     k := worker_index()
     pb := park_block()
     if k >= 0 and pb > PARK_OFF
         w := pb + PW_SZ * k
         store64(w + PW_HOLD, load64(w + PW_HOLD) + d)
+
+## Set the running task's runtime locks aside (`park_hold`), and how many there were: for the
+## waits where their holder parks all the same: a TLS write waiting for the network, a write to
+## a child's input that the child doesn't take, and a wait for one of those locks. Without this a peer that reads slowly holds the thread, and
+## the tasks parked on the worker, such as an accept loop, are never resumed. The caller gives
+## the count back with `park_hold` when its wait is over; a parked task resumes on the worker
+## it left, and every task that parked meanwhile with locks had set them aside the same way.
+## That is safe only because a wait for such a lock parks too (`park_lock_wait`): a task that
+## kept the thread for one would never let its parked holder on that worker resume.
+fn park_unhold() int
+    k := worker_index()
+    pb := park_block()
+    if k < 0 or pb <= PARK_OFF
+        return 0
+    w := pb + PW_SZ * k
+    held := load64(w + PW_HOLD)
+    store64(w + PW_HOLD, 0)
+    held
+
+## `park_futex_for` for a runtime lock that its holder may keep while parked (`park_unhold`):
+## the waiter parks too, whatever locks it has, once tasks are parked on its worker.
+fn park_lock_wait(a int, v int, ms int)
+    held := park_unhold()
+    park_timed_here(park_here_as(true), a, v, ms, false)
+    park_hold(held)
 
 ## Park the running task of worker part `w`: in a sleep until `due` (`time_mono_ns`) when
 ## `a` and `pf` are 0; on the word `a` while it holds `v`; on the `nfd` pollfds at `pf`;
@@ -848,6 +921,8 @@ fn park_due(p int, idx int) int
 ## overflowed.
 fn park_take(w int) int
     now := time_mono_ns()
+    if atomic_load(w + PW_CANC) != 0 and atomic_xchg(w + PW_CANC, 0) != 0
+        park_cancel_sleeps(w)
     buf := load64(w + PW_HEAD)
     if buf != 0 and load64(buf + PB_DUE) <= now
         park_unlink(w, buf)
@@ -1028,7 +1103,7 @@ fn park_wait_ms(idx int) int
     if pb <= PARK_OFF
         return -1
     w := pb + PW_SZ * idx
-    if load64(w + PW_RDY) != 0
+    if load64(w + PW_RDY) != 0 or atomic_load(w + PW_CANC) != 0
         return 0
     mut ms := -1
     if load64(w + PW_WORDS) != 0

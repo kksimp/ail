@@ -2185,7 +2185,10 @@ or a struct with what it holds ([own.val.1](07-ownership.md)), sorted by file an
 binding, the call the copy is passed to), else the nearest line the executable records, else the line of the
 function. Functions of the standard library are left out unless `FILE` is in it or the option is written `--copies-all`, and a copy that came into a
 function with a call the optimizer put inline is reported in the function it was written in. A program with no
-copy prints `FILE: no copies`. The exit status is 0 either way: a copy is not an error. *([ADR 1744](../decisions/1744-hidden-copy-report.md))*
+copy prints `FILE: no copies`. The exit status is 0 either way: a copy is not an error. The line and what the
+copy is for are noted before calls are put inline, so a copy stays listed when the function it was passed to is
+no longer a call, and so does the copy of an argument that is taken before its call because a later argument may
+change it (`passed as an argument that is taken before the call`). *([ADR 1744](../decisions/1744-hidden-copy-report.md), [ADR 1779](../decisions/1779-copy-notes-before-inlining.md))*
 
 ```ail tool=build,--copies,FILE expect=main.ail:8: rules=tool.perf.8
 struct Scene
@@ -2202,6 +2205,33 @@ fn frames(s Scene, k int) int
 
 fn main()
     print(frames(Scene(items: [1, 2, 3], frame: 0), 4))
+```
+
+```ail tool=build,--copies,FILE expect=main.ail:20: rules=tool.perf.8
+struct Stock
+    names List[str]
+
+struct Home
+    id int
+
+struct Town
+    homes List[Home]
+    stock Stock
+    hour int
+
+fn Town.tick(mut self) bool
+    hour += 1
+    hour % 2 == 0
+
+fn Home.count(self, stock Stock, lit bool) int
+    stock.names.len() + id + (if lit then 1 else 0)
+
+fn Town.total(mut self) int
+    self.homes[0].count(self.stock, self.tick())      # `self.stock` is copied: `tick` may change it
+
+fn main()
+    mut t := Town(homes: [Home(id: 1)], stock: Stock(names: ["a"]), hour: 0)
+    print(t.total())
 ```
 
 ```ail tool=build,--copies,FILE expect=main.ail: rules=tool.perf.8
@@ -3297,3 +3327,29 @@ printed and the exit status is 2.
 fn main()
     print(1)
 ```
+
+## Counting what makes a program fast
+
+**gate.counts.1** — `ail build --counts FILE` lowers and optimizes the program as a build does, writes no
+executable, and prints three lines and then one line per function that adds to them, sorted by name:
+`par N` (loops that run in parallel), `vec N` (innermost loops that work on several elements at a time, or that became
+one call of a kernel that does) and `copy N` (places that copy a list, a table, a set, or a struct that holds one,
+with what it holds); `fn NAME par N vec N copy N`. The program's own functions and the standard library's count; the
+runtime does not, and neither do the bodies of the copies. A loop that the optimizer put inline in several places
+counts once in `par`. The numbers do not depend on the host. *([ADR 1790](../decisions/1790-counts-suite.md))*
+
+```ail tool=build,--counts,FILE expect=vec rules=gate.counts.1,gate.counts.2,gate.counts.3
+fn squares(n int) List[int]
+    [i * i par for i in 0..n]
+
+fn main()
+    print(squares(1000).sum())
+```
+
+**gate.counts.2** — `tests/counts/expected.txt` holds one line per program and number, `PROGRAM NAME NUMBER`, for a
+fixed set of programs. `./ail run tools/gate/counts.ail --write` writes it again; `--write FILE...` also adds
+programs. *(ADR 1790)*
+
+**gate.counts.3** — The gate suite `counts` is red when a program of that file has fewer `par` or `vec`, or more
+`copy`, than its line says, when it does not build, or when a line is missing. It names the program, both numbers, and
+the loops that run in order or the functions that copy. A better number is a note and not red. *(ADR 1790)*
