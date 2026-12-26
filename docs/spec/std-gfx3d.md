@@ -836,7 +836,9 @@ and not at all where that pixel shows no surface; a pixel with no surface, or
 with no share that counts, is left as it is. The frame is multiplied by the
 mean as at full size. The shade is slightly softer than at full size, keeps
 to the surface it belongs to at an edge, and costs about a third of the
-work. *(ADR 1750)*
+work. On Apple's chips a game should set it: at 2560 by 1440 on an M2 the
+horizons (std.gfx3d.91) took 4.5 ms of GPU time at full size and 1.9 ms at
+half, on an RTX 3070 0.7 ms and 0.3 ms. *(ADR 1750)*
 
 **std.gfx3d.91** — With `Occlusion.horizon` the wide shade of std.gfx3d.45 is
 found by horizons in place of the ring; `strength`, `radius`, the fade for a
