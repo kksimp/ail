@@ -1057,10 +1057,25 @@ SHADERS := """
                 float3 over = float3(1.0 - part_x, 1.0, part_x);
                 float3 along = float3(1.0 - part_z, 1.0, part_z);
                 float under = min(in.world.y * f.rain[2].x + f.rain[2].y, 1.0) - f.rain[2].z;
+                // The 3 by 3 texels around the place in four gathers of 2 by 2
+                // (w, z, x, y are the lower and upper row), summed in the
+                // order the reads were.
+                constexpr sampler four(coord::normalized, filter::nearest, address::clamp_to_edge);
+                float2 per = 1.0 / float2(map.get_width(), map.get_height());
+                float4 sw = map.gather(four, float2(ix, iz) * per);
+                float4 se = map.gather(four, float2(ix + 1, iz) * per);
+                float4 nw = map.gather(four, float2(ix, iz + 1) * per);
+                float4 ne = map.gather(four, float2(ix + 1, iz + 1) * per);
                 float clear = 0.0;
-                for (int j = -1; j <= 1; j++)
-                    for (int i = -1; i <= 1; i++)
-                        clear += under <= map.read(uint2(ix + i, iz + j)) ? over[i + 1] * along[j + 1] : 0.0;
+                clear += under <= sw.w ? over.x * along.x : 0.0;
+                clear += under <= sw.z ? over.y * along.x : 0.0;
+                clear += under <= se.z ? over.z * along.x : 0.0;
+                clear += under <= sw.x ? over.x * along.y : 0.0;
+                clear += under <= sw.y ? over.y * along.y : 0.0;
+                clear += under <= se.y ? over.z * along.y : 0.0;
+                clear += under <= nw.x ? over.x * along.z : 0.0;
+                clear += under <= nw.y ? over.y * along.z : 0.0;
+                clear += under <= ne.y ? over.z * along.z : 0.0;
                 open = clear * 0.25;
             }
         }
