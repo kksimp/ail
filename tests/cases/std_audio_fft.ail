@@ -45,6 +45,7 @@ fn main()
     y := fft.istft(full, w, 1000)
     print("istft round trip under 1e-12: {max_diff(y, sig(1000, 5)) < 0.000000000001}")
     plans(sig(40, 3))
+    in_place()
 
 ## A real plan reused: rfft_at from an offset and irfft_with give rfft's and irfft's values.
 fn plans(src40 List[float])
@@ -55,3 +56,29 @@ fn plans(src40 List[float])
     print("irfft_with matches: {max_diff(fft.irfft_with(rp, at), fft.irfft(direct, 16)) < 0.000000000001}")
     mags := fft.magnitudes(direct)
     print("magnitudes: {(mags[2] - (direct.re[2] * direct.re[2] + direct.im[2] * direct.im[2]).sqrt()).abs() < 0.000000000001}")
+
+## std.audio.45: one work area for many transforms gives the very values of rfft_at and irfft_with, for
+## even, odd and prime lengths, from an offset and past the end, however often it is used again.
+fn in_place()
+    mut same := true
+    for n in [1, 2, 3, 4, 15, 16, 62, 97, 256]
+        rp := fft.real_plan(n)
+        mut w := fft.work(rp)
+        src := sig(3 * n + 5, n)
+        for from in [0, 1, n, 2 * n + 3, 3 * n + 4, -2]
+            fft.rfft_in(rp, src, from, mut w)
+            want := fft.rfft_at(rp, src, from)
+            if w.re != want.re or w.im != want.im
+                same = false
+            # the bins changed in place, as a filter does, then back to samples
+            for k in 0..w.re.len()
+                w.re[k] = w.re[k] * 0.5
+                w.im[k] = w.im[k] * 0.25
+            fft.irfft_in(rp, mut w)
+            back := fft.irfft_with(rp, fft.Spectrum(re: w.re, im: w.im))
+            if w.samples != back
+                same = false
+    print("work area reused: {same}")
+    rp := fft.real_plan(8)
+    w := fft.work(rp)
+    print("work area: {w.re.len()} bins, {w.samples.len()} samples")
