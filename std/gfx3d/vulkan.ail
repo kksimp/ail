@@ -377,6 +377,9 @@ struct Shade
     pipeline int
     clear_pipeline int
     layout int
+    ## The frame's buffers and pictures for the shaders, and what the set is
+    ## made from (`Vulkan.frame_set`).
+    set_layout int
     set int
     ## The pipelines of a frame with lamps (std.gfx3d.21), and its frame block.
     lit_pipeline int
@@ -715,6 +718,10 @@ pub struct Vulkan
     round_pass int = 0
     round_pipe int = 0
     aside Aside
+    ## Whether a side is being drawn: it has its own commands, records and
+    ## frame's block, and this fence says when the GPU is done with it.
+    on_side bool = false
+    side_fence int = 0
     pub side_ms float? = none
     pub side_drawn bool = false
     beams Beams? = none
@@ -1592,8 +1599,18 @@ fn Vulkan.stamp(self, n int)
             # BOTTOM_OF_PIPE is 0x2000.
             vkCmdWriteTimestamp(self.command, 0x2000, self.stamps, n)
 
-## Starts a frame's timestamps.
+## Starts a frame's timestamps. With live environments a frame and a side may
+## follow each other with no wait: what one writes and the other uses, such as
+## the shadow map and the surroundings, is parted here.
 fn Vulkan.first_stamp(self)
+    if self.rounds.len() > 0
+        barrier := info(46, 24)
+        # Memory written 0x10000, read 0x8000; all commands 0x10000.
+        u32_at(barrier, 16, 0x10000)
+        u32_at(barrier, 20, 0x18000)
+        unsafe
+            vkCmdPipelineBarrier(self.command, 0x10000, 0x10000, 0, 1, barrier, 0, 0, 0, 0)
+        release(barrier)
     if self.stamps != 0
         unsafe
             vkCmdResetQueryPool(self.command, self.stamps, 0, STAMPS)
@@ -2924,6 +2941,40 @@ fn Vulkan.bind_storage(self, set int, binding int, buffer int, size int)
     release(write)
     release(buffer_info)
 
+## A set of what a frame's shaders read besides its items' pictures, and the
+## block of its lamps: one for the game's frames and one for the sides of live
+## environments, so that neither is written while the GPU reads the other.
+fn Vulkan.frame_set(self, set_layout int, texels int)(int, Block) ! VulkanError
+    pool_size := rec(16)
+    u32_at(pool_size, 0, 7)
+    u32_at(pool_size, 4, 3)
+    u32_at(pool_size, 8, 1)
+    u32_at(pool_size, 12, 4)
+    pool_info := info(33, 40)
+    u32_at(pool_info, 20, 1)
+    u32_at(pool_info, 24, 2)
+    i64_at(pool_info, 32, pool_size)
+    pool_cell := rec(8)
+    unsafe
+        check(
+            vkCreateDescriptorPool(self.device, pool_info, 0, pool_cell),
+            "vkCreateDescriptorPool",
+        )?
+    layouts := rec(8)
+    i64_at(layouts, 0, set_layout)
+    alloc := info(34, 40)
+    i64_at(alloc, 16, take(pool_cell))
+    u32_at(alloc, 24, 1)
+    i64_at(alloc, 32, layouts)
+    set_cell := rec(8)
+    unsafe
+        check(vkAllocateDescriptorSets(self.device, alloc, set_cell), "vkAllocateDescriptorSets")?
+    set := take(set_cell)
+    self.bind_storage(set, 1, texels, gfx3d.SHADOW_SIZE * gfx3d.SHADOW_SIZE * 4)
+    lamps := block(self.device, self.physical, LAMP_BYTES + MANY_BYTES, 0x20)?
+    self.bind_storage(set, 3, lamps.buffer, LAMP_BYTES + MANY_BYTES)
+    (set, lamps)
+
 ## Makes what shadows need.
 fn Vulkan.make_shade(self) Shade ! VulkanError
     size := gfx3d.SHADOW_SIZE
@@ -2992,31 +3043,7 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
             "vkCreateDescriptorSetLayout",
         )?
     set_layout := take(layout_cell)
-    pool_size := rec(16)
-    u32_at(pool_size, 0, 7)
-    u32_at(pool_size, 4, 3)
-    u32_at(pool_size, 8, 1)
-    u32_at(pool_size, 12, 4)
-    pool_info := info(33, 40)
-    u32_at(pool_info, 20, 1)
-    u32_at(pool_info, 24, 2)
-    i64_at(pool_info, 32, pool_size)
-    pool_cell := rec(8)
-    unsafe
-        check(
-            vkCreateDescriptorPool(self.device, pool_info, 0, pool_cell),
-            "vkCreateDescriptorPool",
-        )?
-    layouts := rec(8)
-    i64_at(layouts, 0, set_layout)
-    alloc := info(34, 40)
-    i64_at(alloc, 16, take(pool_cell))
-    u32_at(alloc, 24, 1)
-    i64_at(alloc, 32, layouts)
-    set_cell := rec(8)
-    unsafe
-        check(vkAllocateDescriptorSets(self.device, alloc, set_cell), "vkAllocateDescriptorSets")?
-    set := take(set_cell)
+    set, lamps := self.frame_set(set_layout, texels)?
     push_range := rec(12)
     u32_at(push_range, 0, 0x11)
     u32_at(push_range, 8, 128)
@@ -3040,9 +3067,6 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
             "vkCreatePipelineLayout",
         )?
     layout := take(out)
-    self.bind_storage(set, 1, texels, size * size * 4)
-    lamps := block(self.device, self.physical, LAMP_BYTES + MANY_BYTES, 0x20)?
-    self.bind_storage(set, 3, lamps.buffer, LAMP_BYTES + MANY_BYTES)
     mut glow := 0
     if self.glows
         glow = make_pipeline(self.device, layout, self.render_pass, Kind.Solid, true, glows: true)?
@@ -3056,6 +3080,7 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
         pipeline: make_pipeline(self.device, layout, self.render_pass, Kind.Solid, true)?,
         clear_pipeline: make_pipeline(self.device, layout, self.render_pass, Kind.Clear, true)?,
         layout: layout,
+        set_layout: set_layout,
         set: set,
         lit_pipeline: make_pipeline(
             self.device,
@@ -4322,20 +4347,50 @@ fn Vulkan.submit(self) ! VulkanError
     release(cell)
     release(submit)
 
-## Waits until the GPU is done with the frame under way (std.gfx3d.64). Before
-## anything it may be reading is changed or freed.
-fn Vulkan.idle(self) ! VulkanError
-    win := self.window else return
+## Submits the recorded commands; `fence` says when the device has done them.
+fn Vulkan.hand_over(self, fence int) ! VulkanError
+    cell := rec(8)
+    i64_at(cell, 0, self.command)
+    submit := info(4, 72)
+    u32_at(submit, 40, 1)
+    i64_at(submit, 48, cell)
     fences := rec(8)
-    i64_at(fences, 0, win.drawn)
+    i64_at(fences, 0, fence)
+    unsafe
+        check(vkResetFences(self.device, 1, fences), "vkResetFences")?
+        check(vkQueueSubmit(self.queue, 1, submit, fence), "vkQueueSubmit")?
+    for old in [cell, submit, fences]
+        release(old)
+
+## Waits until the GPU is done with the frame under way (std.gfx3d.64) and with
+## a live environment's side. Before anything they may be reading is changed or
+## freed.
+fn Vulkan.idle(self) ! VulkanError
+    if win := self.window
+        self.wait_for(win.drawn)?
+    self.wait_for(self.side_fence)?
+
+## `idle` for what only the game's frames use, or only the sides while one is
+## being drawn.
+fn Vulkan.own_idle(self) ! VulkanError
+    if self.on_side
+        return self.wait_for(self.side_fence)
+    if win := self.window
+        self.wait_for(win.drawn)?
+
+fn Vulkan.wait_for(self, fence int) ! VulkanError
+    if fence == 0
+        return
+    fences := rec(8)
+    i64_at(fences, 0, fence)
     unsafe
         check(vkWaitForFences(self.device, 1, fences, 1, 5000000000), "vkWaitForFences")?
     release(fences)
 
-## `idle`, and the times of the frame it waited for.
+## `own_idle`, and the times of the frame it waited for.
 fn Vulkan.finish(mut self) ! VulkanError
     cpu := self.under_way else return
-    self.idle()?
+    self.own_idle()?
     self.under_way = none
     self.timings = self.measured(cpu)?
 
@@ -4358,7 +4413,7 @@ fn Vulkan.drop_semaphores(self, all List[int])
 
 fn Vulkan.begin(self) ! VulkanError
     # The command buffer is the frame's too.
-    self.idle()?
+    self.own_idle()?
     begin := info(42, 32)
     # ONE_TIME_SUBMIT is 1.
     u32_at(begin, 16, 1)
@@ -4456,6 +4511,13 @@ pub fn Vulkan.draw(
         check(vkEndCommandBuffer(cb), "vkEndCommandBuffer")?
     prepared := time.mono_ns()
     self.mark()
+    if side != none
+        # Not waited for: the next side is, by when it is long done.
+        self.hand_over(self.side_fence)?
+        self.under_way = (prepared - start).to_float() / 1000000.0
+        release(region)
+        release(barrier)
+        return
     self.submit()?
     c5 := time.mono_ns()
     self.mark()
@@ -4464,10 +4526,9 @@ pub fn Vulkan.draw(
     copying := time.mono_ns()
     if self.clocks
         io.eprint("std.gfx3d clocks, ms: sizing and loading {ms(start, c0)}, passes {ms(c0, c1)}, places and light {ms(c1, c2)}, plan {ms(c2, c3)}, lamps and shadow map {ms(c3, c4)}, recording {ms(c4, prepared)}, handed over until done {ms(prepared, c5)}, reading the clocks {ms(c5, copying)}, gpu {times.gpu_ms else 0.0:.2}")
-    if side == none
-        unsafe
-            # In one call: a loop of pointer writes took 16 ms for 1280 by 800.
-            _ := memmove(address(dst), target.readback.map, w * h * 4)
+    unsafe
+        # In one call: a loop of pointer writes took 16 ms for 1280 by 800.
+        _ := memmove(address(dst), target.readback.map, w * h * 4)
     if copy := times.copy_ms
         times.copy_ms = copy + (time.mono_ns() - copying).to_float() / 1000000.0
     self.timings = times
@@ -5360,8 +5421,9 @@ struct Round
     frames List[int]
 
 ## What a side of a live environment is drawn with instead of the game's own:
-## the images of its size and what is kept from frame to frame, so that the
-## frame before and after it do not notice.
+## the images of its size, its commands, records and frame's block, and what is
+## kept from frame to frame, so that the frame before and after it do not
+## notice and none waits for the other.
 struct Aside
     target Target? = none
     other Target? = none
@@ -5386,6 +5448,22 @@ struct Aside
     smooth_count int = 0
     meter_how gfx3d.Adapt? = none
     eye_used float = 1.0
+    command int = 0
+    stamps int = 0
+    instances Block? = none
+    instance_bytes int = 0
+    bones Block? = none
+    bone_bytes int = 0
+    shade Shade? = none
+    many_for List[gfx3d.PointLight] = []
+    many_in int = 0
+    many_cells bool = false
+    many_most int = 0
+    sky_view int = 0
+    back_view int = 0
+    deep_view int = 0
+    glass_view int = 0
+    under_way float? = none
     timings gfx3d.Timings? = none
 
 ## Swaps the game's own state with that of the sides.
@@ -5415,6 +5493,22 @@ fn Vulkan.step_aside(mut self)
         smooth_count: self.smooth_count,
         meter_how: self.meter_how,
         eye_used: self.eye_used,
+        command: self.command,
+        stamps: self.stamps,
+        instances: self.instances,
+        instance_bytes: self.instance_bytes,
+        bones: self.bones,
+        bone_bytes: self.bone_bytes,
+        shade: self.shade,
+        many_for: self.many_for,
+        many_in: self.many_in,
+        many_cells: self.many_cells,
+        many_most: self.many_most,
+        sky_view: self.sky_view,
+        back_view: self.back_view,
+        deep_view: self.deep_view,
+        glass_view: self.glass_view,
+        under_way: self.under_way,
         timings: self.timings,
     )
     self.target = was.target
@@ -5440,6 +5534,23 @@ fn Vulkan.step_aside(mut self)
     self.smooth_count = was.smooth_count
     self.meter_how = was.meter_how
     self.eye_used = was.eye_used
+    self.command = was.command
+    self.stamps = was.stamps
+    self.instances = was.instances
+    self.instance_bytes = was.instance_bytes
+    self.bones = was.bones
+    self.bone_bytes = was.bone_bytes
+    self.shade = was.shade
+    self.many_for = was.many_for
+    self.many_in = was.many_in
+    self.many_cells = was.many_cells
+    self.many_most = was.many_most
+    self.sky_view = was.sky_view
+    self.back_view = was.back_view
+    self.deep_view = was.deep_view
+    self.glass_view = was.glass_view
+    self.under_way = was.under_way
+    self.on_side = not self.on_side
     self.places.swap(0, 1)
     self.planned.swap(0, 1)
     self.hider.swap(0, 1)
@@ -5448,8 +5559,8 @@ fn Vulkan.step_aside(mut self)
 ## Draws `scene`, a side of a live environment `size` pixels wide, into the
 ## pictures of `to` and fades what is shown. `side_drawn` is
 ## false, with nothing drawn, while
-## the environment's own picture is not on the card yet. `side_ms` then says
-## what it took the GPU.
+## the environment's own picture is not on the card yet. The side is handed
+## over and not waited for; `side_ms` is what the one before it took.
 pub fn Vulkan.draw_side(
     mut self,
     meshes List[gfx3d.Mesh],
@@ -5459,22 +5570,59 @@ pub fn Vulkan.draw_side(
     to gfx3d.LiveSide,
 ) ! VulkanError
     self.side_drawn = false
-    # The frame under way is the game's: its times are taken first.
-    self.finish()?
     self.load_textures(textures)?
     if to.handle + 1 >= self.held.len()
         return
     self.hold_round(to.handle)?
+    self.side_lane()?
     self.step_aside()
     mut why := ""
     unsafe
         self.draw(meshes, textures, scene, size, size, mem.null(), side: to) else err
             why = err.why
-    self.side_ms = if t := self.timings then t.gpu_ms else none
+    self.side_ms = if t := self.timings then t.gpu_ms else 0.0
     self.step_aside()
     if why != ""
         return VulkanError(why: why)
     self.side_drawn = true
+
+## Makes what the sides have of their own (`Aside`), once.
+fn Vulkan.side_lane(mut self) ! VulkanError
+    if self.side_fence != 0
+        return
+    # The pipelines are the game's, the set and the lamps' block are not.
+    mut shade := self.shading()?
+    set, lamps := self.frame_set(shade.set_layout, shade.texels)?
+    shade.set = set
+    shade.lamps = lamps
+    pool_info := info(39, 24)
+    # RESET_COMMAND_BUFFER is 2.
+    u32_at(pool_info, 16, 2)
+    u32_at(pool_info, 20, self.family)
+    cell := rec(8)
+    unsafe
+        check(vkCreateCommandPool(self.device, pool_info, 0, cell), "vkCreateCommandPool")?
+    command_info := info(40, 32)
+    i64_at(command_info, 16, read_i64(cell, 0))
+    u32_at(command_info, 28, 1)
+    unsafe
+        check(
+            vkAllocateCommandBuffers(self.device, command_info, cell),
+            "vkAllocateCommandBuffers",
+        )?
+    command := read_i64(cell, 0)
+    stamps, _, _ := stamp_pool(self.physical, self.device, self.family)?
+    fence_info := info(8, 24)
+    # Signaled (1): the first side has none to wait for.
+    u32_at(fence_info, 16, 1)
+    unsafe
+        check(vkCreateFence(self.device, fence_info, 0, cell), "vkCreateFence")?
+    self.side_fence = read_i64(cell, 0)
+    self.aside.shade = shade
+    self.aside.command = command
+    self.aside.stamps = stamps
+    for old in [pool_info, cell, command_info, fence_info]
+        release(old)
 
 ## Turns leaving out hidden items on or off (std.gfx3d.78), for sides too.
 pub fn Vulkan.turn_hiding(mut self, on bool)
@@ -6839,7 +6987,7 @@ pub fn Vulkan.set_overlay(self, src *u8)
     win := self.window else return
     # The frame under way draws the overlay last. One that never ends is the next
     # `present`'s error.
-    self.idle() else return
+    self.own_idle() else return
     # In one block: a byte at a time was most of a window's frame on a software driver.
     unsafe
         _ := memmove(win.overlay.map, address(src), win.w * win.h * 4)

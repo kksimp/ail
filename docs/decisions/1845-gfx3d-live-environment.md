@@ -68,4 +68,11 @@ fresh: one side a call, the last whole round fading in over the next. The game n
 - **The device is changed in place.** It holds lists as long as the scene. A call on the whole renderer, or an `else`
   with a value, between taking it out and putting it back makes the compiler copy it, 2.5 ms on that machine, and once did so
   for every frame, live street or not. `draw_to`, `show` and `card_side` are written to avoid it.
-- `Timings.around_ms` is the sides' own time on the card. `gpu_ms` stays the frame's.
+- **No wait.** A side has its own command buffer, records, lamps' block and descriptor set (Metal: its own flight), so
+  the call hands it over and returns, and the frame after it is written while the card draws it. A barrier at the start
+  of each parts what both use, the shadow map and the shown pictures. The wait had been 0.5 ms of a 1.3 ms call on an
+  RTX 3070.
+- **`reach` is 30 from the start**, not 80: on that card a side of what stands within 30 took 1.3 ms of the program's
+  time with the wait, within 300 3.0 ms, and the car's paint shows little of what is farther. A game for strong machines
+  raises it.
+- `Timings.around_ms` is the time on the card of the last side known to be done. `gpu_ms` stays the frame's.

@@ -2292,7 +2292,7 @@ fn main()
 surroundings (std.gfx3d.50) that show the scene as it is now, six pictures
 `size` pixels a side, black at first, and returns their handle for
 `Scene.reflections` (std.gfx3d.57).
-`renderer.refresh_environment(handle, scene, at, near: 0.1, reach: 80.0,
+`renderer.refresh_environment(handle, scene, at, near: 0.1, reach: 30.0,
 leave_out: [], cut: false)`, called once a frame before the frame, draws them
 anew and says whether it drew. A call draws one side as `cube_camera(at,
 side, near)` sees it, so six calls are a round; the `at`, `near` and `reach`
@@ -2327,7 +2327,9 @@ What a call costs: when it draws, one frame of `size` by `size` pixels of the
 items within `reach` that show on that side or throw a shadow into it, and a look
 through all items; when it does not, only a
 look for a shiny item in view, or nothing when the eye is past `reach`.
-`Timings.around_ms` says what the GPU took. *(ADR 1845)*
+The call hands its side to the GPU and does not wait for it, and the next
+frame does not wait either. `Timings.around_ms` says what the GPU took for the
+side before. *(ADR 1845)*
 
 **std.gfx3d.73** — `renderer.set_load_limit(ms)` sets the most milliseconds
 of a frame that go to handing new meshes to the GPU. With the limit 0, as at
