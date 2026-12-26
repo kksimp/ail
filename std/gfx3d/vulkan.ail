@@ -1940,6 +1940,9 @@ struct Lawn
     layout int
     set int
     pipeline int
+    ## The one of fields whose ground has a growth picture (std.gfx3d.132),
+    ## made once a ground has one: 0 before.
+    placed int
     frame Block?
     frame_bytes int
     land Block?
@@ -1956,8 +1959,14 @@ struct Lawn
 
 ## The pipeline of grass: a list of triangles, no vertex input, solid, seen
 ## from both sides, tested against the depth and writing it.
-fn make_grass_pipeline(device int, layout int, render_pass int) int ! VulkanError
-    vs := shader(device, spirv.grass_vertex_words())?
+## `by_place` is for fields whose ground has a growth picture.
+fn make_grass_pipeline(
+    device int,
+    layout int,
+    render_pass int,
+    by_place bool = false,
+) int ! VulkanError
+    vs := shader(device, spirv.grass_vertex_words(by_place: by_place))?
     fs_module := shader(device, spirv.grass_fragment_words())?
     name := c_text("main")
     stages := rec(2 * 48)
@@ -2091,6 +2100,7 @@ fn Vulkan.make_lawn(self) Lawn ! VulkanError
         layout: layout,
         set: set,
         pipeline: make_grass_pipeline(self.device, layout, self.render_pass)?,
+        placed: 0,
         frame: none,
         frame_bytes: 0,
         land: none,
@@ -2149,6 +2159,13 @@ fn Vulkan.hold_grass(
         lawn.land_bytes = words.len()
         lawn.held = self.grounds.len()
         lawn.starts = starts
+        if lawn.placed == 0 and self.grounds.any(|g| g.growth != none)
+            lawn.placed = make_grass_pipeline(
+                self.device,
+                lawn.layout,
+                self.render_pass,
+                by_place: true,
+            )?
     # The sun's shadow map, read at each blade's root; without one the
     # grounds stand in its place and are not read.
     mut shadows := false
@@ -2254,10 +2271,15 @@ fn Vulkan.record_grass(self, scene gfx3d.Scene, to_clip List[float])(int, int)
     i64_at(sets, 0, lawn.set)
     mut points := 0
     mut bound := -1
+    mut piped := 0
     unsafe
-        vkCmdBindPipeline(cb, 0, lawn.pipeline)
         vkCmdBindDescriptorSets(cb, 0, lawn.layout, 0, 1, sets, 0, 0)
         for tile in self.lawn_tiles
+            by_place := self.grounds[scene.grass[tile.field].ground].growth != none
+            wanted := if by_place then lawn.placed else lawn.pipeline
+            if wanted != piped
+                vkCmdBindPipeline(cb, 0, wanted)
+                piped = wanted
             f32_at(push, 64, tile.tx.to_float())
             f32_at(push, 68, tile.tz.to_float())
             f32_at(push, 72, gfx3d.grass_seed(tile.tx, tile.tz).to_float())

@@ -3265,6 +3265,34 @@ fn painted(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
 
 ## Wind (std.gfx3d.42): swaying posts and their shadows, the GPU's against the
 ## CPU's, in two moments.
+## How many 16 by 16 blocks of `a` and `b` have mean colors more than 8
+## levels apart, the most levels, and how many pixels of `a` are not `bare`'s.
+fn blocks_off(a image.Image, b image.Image, bare image.Image)(int, int, int)
+    mut off := 0
+    mut worst := 0
+    mut changed := 0
+    for by in 0..16
+        for bx in 0..16
+            mut sums := [0, 0, 0, 0, 0, 0]
+            mut moved := 0
+            for y in by * 16..by * 16 + 16
+                for x in bx * 16..bx * 16 + 16
+                    pa := a.pixel(x, y)
+                    pb := b.pixel(x, y)
+                    for c in 0..3
+                        sums[c] += (pa >> (c * 8 + 8)) & 255
+                        sums[c + 3] += (pb >> (c * 8 + 8)) & 255
+                    if not near(pa, bare.pixel(x, y))
+                        moved += 1
+            changed += moved
+            mut gap := 0
+            for c in 0..3
+                gap = gap.max((sums[c] - sums[c + 3]).abs() / 256)
+            worst = worst.max(gap)
+            if gap > 8
+                off += 1
+    (off, worst, changed)
+
 ## Grass (std.gfx3d.95): blades are thinner than a pixel, so the pictures
 ## are compared by the mean colour of each 16 by 16 block.
 fn grassy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
@@ -3319,29 +3347,7 @@ fn grassy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         scene.fog = if round == 2 then gfx3d.Fog(color: 0x8090a0, density: 0.03) else none
         a := gpu.render(scene, 256, 256)?
         b := cpu.render(scene, 256, 256)?
-        mut off := 0
-        mut worst := 0
-        mut changed := 0
-        for by in 0..16
-            for bx in 0..16
-                mut sums := [0, 0, 0, 0, 0, 0]
-                mut moved := 0
-                for y in by * 16..by * 16 + 16
-                    for x in bx * 16..bx * 16 + 16
-                        pa := a.pixel(x, y)
-                        pb := b.pixel(x, y)
-                        for c in 0..3
-                            sums[c] += (pa >> (c * 8 + 8)) & 255
-                            sums[c + 3] += (pb >> (c * 8 + 8)) & 255
-                        if not near(pa, bare.pixel(x, y))
-                            moved += 1
-                changed += moved
-                mut gap := 0
-                for c in 0..3
-                    gap = gap.max((sums[c] - sums[c + 3]).abs() / 256)
-                worst = worst.max(gap)
-                if gap > 8
-                    off += 1
+        off, worst, changed := blocks_off(a, b, bare)
         timed := gpu.timings()
         mut sent := 0
         if times := timed
@@ -3381,6 +3387,51 @@ fn grassy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
             if barren.pixel(x, y) != bare.pixel(x, y)
                 kept = false
     print("grass (bare earth, {scene.lawned()} lawned): the picture is the one before {kept}")
+    # Grass that differs by place (std.gfx3d.132): lush in the west, dry in
+    # the east, a mown spot, and a path across; from the height of a head,
+    # where low blades, seed heads and broken blades show; graded from far
+    # past the blades; and as the last of so many fields that Metal takes
+    # their floats in a buffer.
+    mut kinds := List[u8]()
+    mut paths := List[u8]()
+    for z in 0..32
+        for x in 0..32
+            mown := x < 14 and z > 11 and z < 15
+            kind := if mown then [0, 255, 0, 60] elif x < 16 then [51, 255, 0, 255] else [
+                255, 90, 255, 200,
+            ]
+            for v in kind
+                kinds.push(v.to_u8())
+            for _ in 0..3
+                paths.push(255.to_u8())
+            paths.push((if z == 17 then 0 else 255).to_u8())
+    growth := image.image(32, 32, bytes.from_list(kinds)) else err
+        return render.RenderError(why: err.why)
+    path := image.image(32, 32, bytes.from_list(paths)) else err
+        return render.RenderError(why: err.why)
+    gpu.set_ground(land, gfx3d.ground(heights, 33, 64.0, cover: path, growth: growth))
+    cpu.set_ground(land, gfx3d.ground(heights, 33, 64.0, cover: path, growth: growth))
+    for round in 0..4
+        mut grown := field
+        grown.bend = 1.6
+        eye := if round == 0 then gfx3d.v3(33.0, 3.2, 22.0) else gfx3d.v3(32.0, 6.0, 4.0)
+        scene.camera = gfx3d.camera(eye, gfx3d.v3(32.5, 0.6, 32.0), 55.0, 1.0)
+        scene.grade = if round == 2 then gfx3d.Grade() else none
+        scene.wetness = if round == 1 then 1.0 else 0.0
+        scene.light.shadows = round == 1
+        if round == 2
+            grown.reach = 25.0
+        scene.grass = []
+        if round == 3
+            for n in 1..gfx3d.GRASS_FIELDS
+                mut beside := grown
+                beside.at = gfx3d.v3(64.0 * n.to_float(), 0.0, 0.0)
+                scene.grass.push(beside)
+        scene.grass.push(grown)
+        a := gpu.render(scene, 256, 256)?
+        b := cpu.render(scene, 256, 256)?
+        off, worst, changed := blocks_off(a, b, bare)
+        print("grass by place (round {round}): {off} of 256 blocks differ {off < 8}, worst {worst}, {changed > 20000} drawn")
     scene.grass = []
 
 fn windy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError

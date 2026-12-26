@@ -3418,7 +3418,10 @@ off, the tone and the fog. Close to the camera that is `1 - floor`, the
 ground between the stalks that shade it; from half the field's `reach` on
 it is `scene.grass_far(field)`, the mean colour of the field's far blades
 as a share of the ground's colour `far`, red, green and blue; between the
-two it changes as `grass_floor_light` does (`grass_ground`). The ground
+two it changes as `grass_floor_light` does (`grass_ground`). That holds for
+ground of the colour `far`; on any other the grass's colour lies over it by
+its share and takes only the ground's brightness (`gfx3d.grass_over`,
+`GroundColor`), so grass is green on brown ground too. The ground
 keeps that colour past `reach`, so a field ends in no line: the mean colour
 of a patch seen from 5 to 150 units is within 8 levels of 255. The share is
 taken by how much grows there, the cover's alpha between its four nearest
@@ -3655,4 +3658,51 @@ fn main()
     left, shine, gloss := gfx3d.soaked(1.0, 1.0, 0.1, 8.0, leaf: true)
     print("{left:.2} {shine} {gloss}")
 
+```
+
+**std.gfx3d.132** — Grass differs by place with a second picture of the
+ground, `gfx3d.ground(heights, across, size, cover:, growth:)`, stretched
+over it like the cover: red is `Grass.tufts` at the place, green the share of
+`Grass.density`, blue how dry the grass is, alpha the share of
+`Grass.height` (`ground.growth_at`). Each blade reads one pixel, near the
+place it stands before a tuft pulls it and up to `GRASS_MIX` (1) unit aside
+by its number, half a pixel where that is more, most of them much less, so
+single blades of two kinds stand among each other at their border. Dry blades
+take the colour `Grass.dry`, differ more in brightness and are narrower by up
+to `GRASS_STRAW_THIN` (0.35); `GRASS_BROKEN` (3) of 8 are broken half the way
+up where it is all dry, never one with a seed head. Past half dryness the tallest of nine points carry a seed
+head, `Grass.seeds` (0 to 1, 1 unless set) of one blade in six where it is
+all dry, narrowing to nothing by `GRASS_HEAD_ENDS` (8) units. Where the
+ground keeps grass short, blades lie over more, up to twice as far. A ground
+without a `growth` is drawn as before, to the bit, and so is one whose
+picture says what the field says.
+
+The ground under grass (std.gfx3d.115) follows: `ground.under_at(x, z)` says
+how much of it takes the grass's colour, how dry it is, how much more soil
+shows than in the whole field, and how much of `floor` darkens it, less for
+short grass, which shades less. Straw lies over the ground under dry grass, by
+how dry it is, whatever the ground's own colour.
+Dry grass keeps its colour to within a quarter of a pixel of the end of the
+cover, so no green shows along a path, and the path keeps its own.
+
+`Grass.blend` (0.7) is how much of the grass's mean colour the ground takes
+at twice the `reach` and farther; at `reach`, where the blades end, it takes
+all of it, and between the two the ground's own colour comes back in step
+with the distance. Dry ground takes all of it anywhere. `Grass.bend` (1) is
+how far blades lean over: 0 upright, 2 as long soft grass. `Grass.feet`
+(0.5) is how many low blades, as a share of the blades there are, stand
+between the others within `GRASS_FEET` (3.5) units of the camera, at most
+`GRASS_FEET_TALL` (0.45) of the height, so that a look down meets no soil;
+none stand where the density is thin. *(ADR 1840)*
+
+```ail rules=std.gfx3d.132
+use std.gfx3d
+use std.image
+
+fn main()
+    # One field, lush in its west and dry in its east.
+    growth := image.image(2, 1, bytes.from_list([0, 255, 0, 255, 255, 90, 255, 200])) else return
+    land := gfx3d.ground([0.0 for _ in 0..81], 9, 64.0, growth: growth)
+    _, dense, dry, _ := land.growth_at(48.0, 32.0, (0.0, 0.0), 0.3)
+    print("{dense:.2} {dry}")
 ```

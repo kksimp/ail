@@ -9214,6 +9214,19 @@ pub struct Ground
     pub lows List[float]
     pub highs List[float]
     pub bare List[bool]
+    ## A picture laid over the square like `cover`: what kind of grass grows
+    ## at a place (std.gfx3d.132). Red is `Grass.tufts` there; green and alpha are the shares
+    ## of `Grass.density` and of `Grass.height`; blue is how dry it is.
+    pub growth image.Image? = none
+    ## With a `growth`, the largest share of the density in each square.
+    pub most List[float] = []
+    ## With a `growth`, what the ground under grass is drawn by, made from
+    ## both pictures: in alpha how much of a field's ground it is, in blue
+    ## how dry, and in red how much soil shows between the blades there more
+    ## than in the whole field.
+    pub state image.Image? = none
+    ## Whether the `growth` is past half dry anywhere, where seed heads grow.
+    pub heads bool = false
 
 ## A ground that was released: nothing grows on it and it holds nothing.
 pub fn no_ground() Ground
@@ -9221,12 +9234,20 @@ pub fn no_ground() Ground
 
 ## The ground of a field of grass: `heights` holds `across * across` heights,
 ## at least 2 by 2, over a square of side `size`.
-pub fn ground(heights List[float], across int, size float, cover image.Image? = none) Ground
+pub fn ground(
+    heights List[float],
+    across int,
+    size float,
+    cover image.Image? = none,
+    growth image.Image? = none,
+) Ground
     requires across >= 2 and heights.len() == across * across and size > 0.0
     tiles := (size / GRASS_TILE).ceil().to_int().max(1)
     mut lows := [0.0 for _ in 0..tiles * tiles]
     mut highs := [0.0 for _ in 0..tiles * tiles]
     mut bare := [false for _ in 0..tiles * tiles]
+    mut heads := false
+    mut most := [1.0 for _ in 0..(if growth == none then 0 else tiles * tiles)]
     cell := size / (across - 1).to_float()
     for tz in 0..tiles
         for tx in 0..tiles
@@ -9257,6 +9278,32 @@ pub fn ground(heights List[float], across int, size float, cover image.Image? = 
                         if img.pixels[(z * img.width + x) * 4 + 3].to_int() > 0
                             found = true
                 bare[tz * tiles + tx] = not found
+            if img := growth
+                # A blade reads the picture up to `GRASS_MIX` units or half a
+                # pixel from its place, which is up to a third of the blades'
+                # spacing past the square.
+                wide := img.width.to_float() / size
+                deep := img.height.to_float() / size
+                px0 := (tx.to_float() * GRASS_TILE * wide - 0.5 - 2.0 * wide)
+                    .floor()
+                    .to_int()
+                    .max(0)
+                pz0 := (tz.to_float() * GRASS_TILE * deep - 0.5 - 2.0 * deep)
+                    .floor()
+                    .to_int()
+                    .max(0)
+                px1 := ((tx + 1).to_float() * GRASS_TILE * wide + 0.5 + 2.0 * wide).ceil().to_int()
+                pz1 := ((tz + 1).to_float() * GRASS_TILE * deep + 0.5 + 2.0 * deep).ceil().to_int()
+                mut densest := 0
+                for z in pz0.min(img.height - 1)..pz1.min(img.height)
+                    for x in px0.min(img.width - 1)..px1.min(img.width)
+                        at := (z * img.width + x) * 4
+                        if img.pixels[at + 3].to_int() > 0
+                            densest = densest.max(img.pixels[at + 1].to_int())
+                            heads = heads or img.pixels[at + 2].to_int() > 127
+                most[tz * tiles + tx] = densest.to_float() / 255.0
+                if densest == 0
+                    bare[tz * tiles + tx] = true
     Ground(
         heights: heights,
         across: across,
@@ -9266,7 +9313,120 @@ pub fn ground(heights List[float], across int, size float, cover image.Image? = 
         lows: lows,
         highs: highs,
         bare: bare,
+        growth: growth,
+        most: most,
+        state: grass_state(cover, growth, size),
+        heads: heads,
     )
+
+## How much of the ground grass of `density`, a share of a field's, hides
+## where the eye sees `GRASS_SEEN` into the whole field: 1 for all of it.
+fn grass_hides(density float) float
+    (1.0 - (0.0 - density / GRASS_SEEN).exp()) / (1.0 - (0.0 - 1.0 / GRASS_SEEN).exp())
+
+# `Ground.state` of a ground with these pictures, as fine as the finer one.
+# Short grass hides the ground as tall grass does, down to a quarter of the
+# field's height.
+fn grass_state(cover image.Image?, growth image.Image?, size float) image.Image?
+    kind := growth else return none
+    mut width := kind.width
+    mut height := kind.height
+    if img := cover
+        width = width.max(img.width)
+        height = height.max(img.height)
+    # Kinds mix over `GRASS_MIX` units, and the ground under them does so too.
+    step_u := 0.5 * GRASS_MIX / size
+    step_v := 0.5 * GRASS_MIX / size
+    mut out := List[u8]()
+    for pz in 0..height
+        for px in 0..width
+            u := (px.to_float() + 0.5) / width.to_float()
+            v := (pz.to_float() + 0.5) / height.to_float()
+            mut grows := 1.0
+            if img := cover
+                grows = channel_at(img, u, v, 3)
+            high := mixed_at(kind, u, v, step_u, step_v, 3)
+            tall := (high * 4.0).min(1.0)
+            dry := mixed_at(kind, u, v, step_u, step_v, 2)
+            dense := mixed_at(kind, u, v, step_u, step_v, 1)
+            # The soil between the blades, more than in the whole field.
+            gaps := if dense > 0.0 then 1.0 - grass_hides(dense) else 0.0
+            hides := if dense > 0.0 then grows * tall else 0.0
+            out.push((gaps * 255.0).round().to_int().to_u8())
+            out.push((high * 255.0).round().to_int().to_u8())
+            out.push((dry * 255.0).round().to_int().to_u8())
+            out.push((hides * 255.0).round().to_int().to_u8())
+    made := image.image(width, height, bytes.from_list(out)) else return none
+    made
+
+# The mean of `channel_at` at four places around `u`, `v`.
+fn mixed_at(img image.Image, u float, v float, step_u float, step_v float, c int) float
+    (channel_at(img, u - step_u, v - step_v, c) + channel_at(img, u + step_u, v - step_v, c) + channel_at(img, u - step_u, v + step_v, c) + channel_at(img, u + step_u, v + step_v, c))
+        * 0.25
+
+# Channel `c` of `img`, 0 to 1, at the shares `u` and `v` of its sides,
+# between the middles of the four nearest pixels.
+fn channel_at(img image.Image, u float, v float, c int) float
+    fx := (u * img.width.to_float() - 0.5).max(0.0).min((img.width - 1).to_float())
+    fz := (v * img.height.to_float() - 0.5).max(0.0).min((img.height - 1).to_float())
+    x0 := fx.floor().to_int().min(img.width - 1)
+    z0 := fz.floor().to_int().min(img.height - 1)
+    x1 := (x0 + 1).min(img.width - 1)
+    z1 := (z0 + 1).min(img.height - 1)
+    tx := fx - x0.to_float()
+    tz := fz - z0.to_float()
+    a := img.pixels[(z0 * img.width + x0) * 4 + c].to_int().to_float()
+    b := img.pixels[(z0 * img.width + x1) * 4 + c].to_int().to_float()
+    d := img.pixels[(z1 * img.width + x0) * 4 + c].to_int().to_float()
+    e := img.pixels[(z1 * img.width + x1) * 4 + c].to_int().to_float()
+    near := a + (b - a) * tx
+    far := d + (e - d) * tx
+    (near + (far - near) * tz) / 255.0
+
+## The kind of grass at `x`, `z` from the square's corner: its tufts, and as
+## shares its density, its dryness and its height, from the `growth` pixel
+## the place moved by the shares `aside` of a pixel lies in. Blades moved
+## each by its own number make a border between two kinds a mix of both.
+pub fn Ground.growth_at(
+    self,
+    x float,
+    z float,
+    aside (float, float),
+    tufts float,
+)(float, float, float, float)
+    img := self.growth else return (tufts, 1.0, 0.0, 1.0)
+    ax, az := aside
+    # Up to `GRASS_MIX` units each way, half a pixel where that is more.
+    per_x := img.width.to_float() / self.size
+    per_z := img.height.to_float() / self.size
+    px := (x * per_x + ax * (per_x * GRASS_MIX).max(0.5)).floor().to_int().max(0).min(img.width - 1)
+    pz := (z * per_z + az * (per_z * GRASS_MIX).max(0.5))
+        .floor()
+        .to_int()
+        .max(0)
+        .min(img.height - 1)
+    at := (pz * img.width + px) * 4
+    (img.pixels[at].to_int().to_float() / 255.0, img.pixels[at + 1].to_int().to_float() / 255.0, img.pixels[at + 2].to_int().to_float() / 255.0, img.pixels[at + 3].to_int().to_float() / 255.0)
+
+## The ground under grass at `x`, `z` from the square's corner, each 0 to 1:
+## how much of it takes the grass's color, how dry the grass is, and how
+## much more soil it shows than the whole field does; last how much of the
+## field's `floor` it is darkened by, less where the grass is short.
+pub fn Ground.under_at(self, x float, z float)(float, float, float, float)
+    img := self.state else return (self.cover_share(x, z), 0.0, 0.0, 1.0)
+    u := x / self.size
+    v := z / self.size
+    share := channel_at(img, u, v, 3)
+    dry := channel_at(img, u, v, 2)
+    (grass_edge(share, dry), dry, channel_at(img, u, v, 0), channel_at(img, u, v, 1))
+
+# The share of the ground that takes the grass's color where the cover's
+# share is `share`. Dry grass ends at a path within a quarter of a pixel: in
+# a wider edge the green under it would show, and the path would take on the
+# straw.
+fn grass_edge(share float, dry float) float
+    edge := (4.0 * share - 1.5).max(0.0).min(1.0)
+    share + (edge - share) * dry
 
 ## The ground's height at `x`, `z` from the square's corner, and how it
 ## rises along x and along z there: the four heights around the place, mixed.
@@ -9320,8 +9480,13 @@ pub struct Grass
     ## The color of dry grass, and how patchy the field is from 0 to 1: its
     ## height and its share of dry blades change slowly over the ground, and
     ## one blade in 32 is dry anywhere. 0 is one even green.
-    pub dry int = 0xa39a52
+    pub dry int = 0xd8ca8a
     pub patchy float = 0.5
+    ## How many of the tallest blades carry a seed head where the ground's
+    ## `growth` says it is dry: at 1 one blade in six where it is all dry,
+    ## none where it is half dry or less.
+    ## Heads are drawn on close blades of nine points.
+    pub seeds float = 1.0
     ## How much of its light the ground loses at the camera to the grass
     ## that shades it (std.gfx3d.115), which a blade's foot follows. Over 0,
     ## whatever is drawn where the field grows, up to `GRASS_OVER` above its
@@ -9330,6 +9495,18 @@ pub struct Grass
     ## it is drawn, and the blades' low part is half the way from `root` to
     ## `far`.
     pub floor float = 0.5
+    ## How much of the grass's mean color the ground takes far off, 0 to 1:
+    ## less leaves more of the ground's own, as over brown earth that should
+    ## be seen to be brown. It comes in with distance, from `reach` to twice
+    ## that. Dry grass (`Ground.growth`) covers it whole.
+    pub blend float = 0.7
+    ## How far blades lean over: 0 stand upright, 1 as wild grass does, 2 as
+    ## long soft grass does.
+    pub bend float = 1.0
+    ## Low blades between the others within `GRASS_FEET` units of the camera,
+    ## so that a look down at the feet meets no soil: this share of the
+    ## blades there are, and none where `growth` is thin.
+    pub feet float = 0.5
     ## From this far off the blades are thinned once more, by `thin_from`
     ## over the distance, and widened to match: a blade under a pixel wide
     ## is worth less than its cost. 0 thins by `near` alone.
@@ -9423,16 +9600,75 @@ pub struct Blade
     ## How far below `root` the blade is drawn, in a world drawn curved
     ## (`Grass.curve`): its light, shadow and haze are those of `root`.
     pub sunk float = 0.0
+    ## A seed head from `GRASS_HEAD_FROM` of the way up to the tip: how much
+    ## of it there is, 0 to 1, and its color.
+    pub head float = 0.0
+    pub ear Vec3
+    ## Whether its upper half is broken, and the way that then points, about
+    ## 1 long.
+    pub broken bool = false
+    pub fall Vec3
+
+## How much narrower dry blades are, and how many of 8 are broken where it
+## is all dry.
+pub GRASS_STRAW_THIN := 0.35
+pub GRASS_BROKEN := 3.0
+
+## Two kinds of grass mix this many units to each side of their border.
+pub GRASS_MIX := 1.0
+
+## The low blades at the feet (`Grass.feet`): how far from the camera the
+## last are, over how many units they rise, and their height as a share of
+## the others'.
+pub GRASS_FEET := 3.5
+pub GRASS_FEET_RISE := 1.5
+pub GRASS_FEET_TALL := 0.45
+
+## A seed head is `GRASS_HEAD` times as wide as its blade is at the root and
+## starts `GRASS_HEAD_FROM` of the way up. The last of them is gone
+## `GRASS_HEAD_ENDS` units from the camera: each blade's narrows away over
+## `GRASS_HEAD_FADE` units that end anywhere in the last third.
+pub GRASS_HEAD := 1.2
+pub GRASS_HEAD_FROM := 0.7
+pub GRASS_HEAD_ENDS := 8.0
+pub GRASS_HEAD_FADE := 2.0
 
 ## How far up blade point `k` of `points` is, 0 at the root to 1 at the tip:
 ## the points come in pairs across the blade, and the last is the tip.
 pub fn blade_share(k int, points int) float
     (k / 2).to_float() / ((points - 1) / 2).to_float()
 
+## How far up this blade its point `k` of `points` is: `blade_share`, but the
+## two upper pairs of a blade with a seed head are where the head starts and
+## where it is widest.
+pub fn Blade.along(self, k int, points int) float
+    t := blade_share(k, points)
+    if self.head <= 0.0 or points != 9 or k < 4 or k > 7
+        return t
+    to := if k < 6 then GRASS_HEAD_FROM else 0.5 + 0.5 * GRASS_HEAD_FROM
+    t + (to - t) * self.head
+
 ## Point `k` of `points` of the blade.
 pub fn Blade.point(self, k int, points int) Vec3
-    t := blade_share(k, points)
-    half := self.wide * (1.0 - t * t) * (if k % 2 == 0 then -0.5 else 0.5)
+    t := self.along(k, points)
+    mut across := 1.0 - t * t
+    if self.head > 0.0 and points == 9 and k / 2 < 4 and k / 2 > 0
+        # A thin stalk, and the head's widest place.
+        shape := if k / 2 == 3 then GRASS_HEAD else 0.45
+        across += (shape - across) * self.head
+    half := self.wide * across * (if k % 2 == 0 then -0.5 else 0.5)
+    if self.broken and t > 0.5
+        # Its lower half as it was; the rest goes on straight, hanging.
+        on := (t - 0.5) * self.tall
+        return v3(
+            self.root.x + self.lean.x * self.tall * 0.25 + self.fall.x * on + self.side.x * half,
+            self.root.y -
+                self.sunk
+                + self.tall * 0.25
+                + self.lean.y * self.tall * 0.25
+                + self.fall.y * on,
+            self.root.z + self.lean.z * self.tall * 0.25 + self.fall.z * on + self.side.z * half,
+        )
     v3(
         self.root.x + self.lean.x * self.tall * t * t + self.side.x * half,
         self.root.y - self.sunk + self.tall * t * (1.0 - t) + self.lean.y * self.tall * t * t,
@@ -9565,20 +9801,31 @@ pub GRASS_FAR_SEEN := 0.28
 ## (`grass_under`): all of it on the ground, none from here up.
 pub GRASS_OVER := 0.3
 
+## The color of ground under grass: the share it keeps of its own lit color,
+## and the color of what is laid over it, straw or grass far off, times its
+## share. `over` gives the two together.
+pub struct GroundColor
+    pub own Vec3
+    pub laid Vec3
+
 ## What the ground under grass keeps of its color, red, green and blue: at
 ## the camera `1 - floor` of it, the dark between the stalks, and from
 ## `ends` units on the share `beyond` (`Scene.grass_far`), which makes it
 ## the grass's own mean color, so that a field ends in no line; between
 ## them as `grass_floor_light` fades. `grows` is the cover's share there, 0
-## for bare earth, which is left as it is.
-pub fn grass_ground(floor float, beyond Vec3, away float, ends float, grows float) Vec3
+## for bare earth, which is left as it is. `litter` is the ground close by
+## before it is darkened: straw lies on it where the grass is dry.
+pub fn grass_ground(
+    floor float,
+    beyond GroundColor,
+    away float,
+    ends float,
+    grows float,
+    litter GroundColor,
+) GroundColor
     near := 1.0 - grass_floor_light(1.0, away, ends)
-    dark := 1.0 - floor
-    v3(
-        1.0 + (beyond.x + (dark - beyond.x) * near - 1.0) * grows,
-        1.0 + (beyond.y + (dark - beyond.y) * near - 1.0) * grows,
-        1.0 + (beyond.z + (dark - beyond.z) * near - 1.0) * grows,
-    )
+    here := beyond.to(litter.times(1.0 - floor), near)
+    GroundColor(own: v3(1.0, 1.0, 1.0), laid: v3(0.0, 0.0, 0.0)).to(here, grows)
 
 ## Whether a field of the scene changes the ground it stands on
 ## (std.gfx3d.115): one of the first `GRASS_FIELDS` with a `floor` over 0.
@@ -9595,12 +9842,20 @@ pub fn Scene.lawned(self) bool
 ## `grass_seen(GRASS_SEEN)` of the mean tip and root colors and the
 ## darkened ground; the light is the mean blade's over the ground's, on
 ## level ground in the sun, seen along the camera's sight.
-pub fn Scene.grass_far(self, field Grass) Vec3
-    floor := field.floor.max(0.0).min(1.0)
-    if floor <= 0.0
+## `dry` is how dry the place is (`Ground.growth`).
+pub fn Scene.grass_far(self, field Grass, dry float = 0.0) Vec3
+    if field.floor <= 0.0
         return v3(1.0, 1.0, 1.0)
+    mean, _ := self.grass_mean(field, dry)
+    mean
+
+# `Scene.grass_far`, and that color itself in the ground's light, not as a
+# share of `far`: what dry grass far off lays over the ground.
+fn Scene.grass_mean(self, field Grass, dry float)(Vec3, Vec3)
+    floor := field.floor.max(0.0).min(1.0)
     linear := self.grade != none
-    dryness := (field.patchy.max(0.0).min(1.0) * (0.3 + 1.5 / 32.0)).min(1.0)
+    green_dry := (field.patchy.max(0.0).min(1.0) * (0.3 + 1.5 / 32.0)).min(1.0)
+    dryness := green_dry + (1.0 - green_dry) * dry
     straw := grass_rgb(field.dry, linear)
     low := field.rooted(linear)
     high := grass_rgb(field.tip, linear)
@@ -9629,6 +9884,7 @@ pub fn Scene.grass_far(self, field Grass) Vec3
     suns := [sun.x, sun.y, sun.z]
     skies := [sky.x, sky.y, sky.z]
     mut out := [1.0, 1.0, 1.0]
+    mut own := [1.0, 1.0, 1.0]
     for c in 0..3
         tip := highs[c] + (straws[c] - highs[c]) * dryness
         root := lows[c] + (straws[c] * 0.55 - lows[c]) * dryness
@@ -9638,9 +9894,11 @@ pub fn Scene.grass_far(self, field Grass) Vec3
         # A far blade as it is drawn: its color `GRASS_FAR_SEEN` below the
         # tip, and what evens it (`Blade.even`) for a look along the ground.
         blade := tip - (tip - root) * (GRASS_FAR_SEEN + fall) - root * bare
-        mean := blade * blade_light + grounds[c] * (1.0 - floor) * bare * ground_light
+        soil := grounds[c] + (straws[c] * 0.8 - grounds[c]) * dry
+        mean := blade * blade_light + soil * (1.0 - floor) * bare * ground_light
+        own[c] = (mean / ground_light.max(1.0e-4)).max(0.0)
         out[c] = (mean / (grounds[c] * ground_light).max(1.0e-4)).max(0.0).min(4.0)
-    v3(out[0], out[1], out[2])
+    (v3(out[0], out[1], out[2]), v3(own[0], own[1], own[2]))
 
 ## The grid a pixel finds its field by (std.gfx3d.115): the corner of its
 ## first cell, the side of a cell, and for each of `GRASS_GRID` by
@@ -9697,7 +9955,7 @@ pub fn Scene.lawn_grid(self, grounds List[Ground])(float, float, float, List[int
                     cells[cz * GRASS_GRID + cx] = f + 1
     (origin_x, origin_z, cell, cells)
 
-## What a thing at `p` keeps of its lit color where it lies on a field's
+## What a thing at `p` of the field's ground color `far` keeps of its lit color where it lies on a field's
 ## ground (std.gfx3d.115), red, green and blue: `grass_ground` there, by
 ## the share of the cover's alpha between its four nearest pixels, and
 ## less the higher `p` is over the ground, none from `GRASS_OVER` up. All 1
@@ -9714,7 +9972,30 @@ pub fn grass_under(fields List[Grass], block List[float], grounds List[Ground], 
 ## share wet ground holds no film of water and darkens half as much, as the
 ## blades on it do (std.gfx3d.123).
 pub fn grass_lawn(fields List[Grass], block List[float], grounds List[Ground], p Vec3)(Vec3, float)
-    ones := (v3(1.0, 1.0, 1.0), 0.0)
+    color, share, far := lawn_at(fields, block, grounds, p)
+    seen := color.over(far, v3(1.0, 1.0, 1.0))
+    (v3(seen.x / far.x, seen.y / far.y, seen.z / far.z), share)
+
+## `grass_lawn` for a thing of any color: `over` of its lit color and a
+## light of (1, 1, 1) is what it shows.
+pub fn grass_over(
+    fields List[Grass],
+    block List[float],
+    grounds List[Ground],
+    p Vec3,
+)(GroundColor, float)
+    color, share, _ := lawn_at(fields, block, grounds, p)
+    (color, share)
+
+# `grass_over`, and the ground's color `far` of the field there.
+fn lawn_at(
+    fields List[Grass],
+    block List[float],
+    grounds List[Ground],
+    p Vec3,
+)(GroundColor, float, Vec3)
+    plain := GroundColor(own: v3(1.0, 1.0, 1.0), laid: v3(0.0, 0.0, 0.0))
+    ones := (plain, 0.0, v3(1.0, 1.0, 1.0))
     cell := block[52]
     if cell <= 0.0
         return ones
@@ -9744,29 +10025,72 @@ pub fn grass_lawn(fields List[Grass], block List[float], grounds List[Ground], p
         sunk = block[o + 31] * (ex * ex + ez * ez)
     over := ((p.y + sunk - block[o + 1] - level) / GRASS_OVER).max(0.0).min(1.0)
     on_ground := 1.0 - over * over * (3.0 - 2.0 * over)
-    share := ground.cover_share(x, z) * on_ground
-    beyond := v3(block[o + 37], block[o + 38], block[o + 39])
-    (grass_ground(block[o + 27], beyond, away, block[o + 23] * 0.5, share), share)
+    hides, dry, gaps, shades := ground.under_at(x, z)
+    floor := block[o + 27] * shades
+    share := hides * on_ground
+    mut beyond := GroundColor(own: v3(0.0, 0.0, 0.0), laid: mixed(
+        v3(block[o + 37], block[o + 38], block[o + 39]),
+        v3(block[o + 45], block[o + 46], block[o + 47]),
+        dry,
+    ))
+    # Past the blades the ground's own color comes back with distance.
+    past := (away / block[o + 23].max(0.001) - 1.0).max(0.0).min(1.0)
+    beyond = plain.to(beyond, 1.0 - (1.0 - fields[f].blended(dry)) * past)
+    litter := grass_litter(v3(block[o + 28], block[o + 29], block[o + 30]), dry)
+    beyond = beyond.to(litter.times(1.0 - floor), gaps)
+    mut made := grass_ground(floor, beyond, away, block[o + 23] * 0.5, share, litter: litter)
+    made.laid = v3(
+        made.laid.x * block[o + 52],
+        made.laid.y * block[o + 53],
+        made.laid.z * block[o + 54],
+    )
+    far := v3(block[o + 20].max(0.001), block[o + 21].max(0.001), block[o + 22].max(0.001))
+    (made, share, far)
+
+# What lies on the ground close by where the grass is `dry`: straw of the
+# color `straw` over that share of it.
+fn grass_litter(straw Vec3, dry float) GroundColor
+    GroundColor(own: v3(1.0, 1.0, 1.0).times(1.0 - dry), laid: straw.times(0.8 * dry))
+
+fn GroundColor.times(self, k float) GroundColor
+    GroundColor(own: self.own.times(k), laid: self.laid.times(k))
+
+fn GroundColor.to(self, b GroundColor, t float) GroundColor
+    GroundColor(own: mixed(self.own, b.own, t), laid: mixed(self.laid, b.laid, t))
+
+## The color ground has whose own, in its light, is `lit`. What is laid on
+## it takes only the brightness of that, so straw is straw on a ground of
+## any color, with the ground's light and dark; `light` is `laid_light`.
+pub fn GroundColor.over(self, lit Vec3, light Vec3) Vec3
+    bright := 0.2126 * lit.x + 0.7152 * lit.y + 0.0722 * lit.z
+    v3(
+        lit.x * self.own.x + self.laid.x * light.x * bright,
+        lit.y * self.own.y + self.laid.y * light.y * bright,
+        lit.z * self.own.z + self.laid.z * light.z * bright,
+    )
+
+## What turns the brightness of a field's lit ground into the light on what
+## is laid there: the color of the light on level ground, over the
+## brightness of the ground's color `Grass.far`.
+fn Scene.laid_light(self, field Grass) Vec3
+    linear := self.grade != none
+    far := grass_rgb(field.far, linear)
+    sun := grass_rgb(self.light.sun_color, false)
+    sky := grass_rgb(self.light.ambient_color, false)
+    flat := (0.0 - self.light.dir.unit().y).max(0.0) * self.light.diffuse
+    light := sky.times(self.light.ambient).plus(sun.times(flat))
+    bright := 0.2126 * light.x + 0.7152 * light.y + 0.0722 * light.z
+    ground := 0.2126 * far.x + 0.7152 * far.y + 0.0722 * far.z
+    if bright < 1.0e-4
+        # Only lamps light such a scene.
+        return v3(1.0, 1.0, 1.0).times(1.0 / ground.max(0.01))
+    light.times(1.0 / (bright * ground.max(0.01)))
 
 ## How much grows at `x`, `z` from the square's corner, 0 to 1: the cover's
 ## alpha between the middles of its four nearest pixels, 1 without a cover.
 pub fn Ground.cover_share(self, x float, z float) float
     img := self.cover else return 1.0
-    fx := (x / self.size * img.width.to_float() - 0.5).max(0.0).min((img.width - 1).to_float())
-    fz := (z / self.size * img.height.to_float() - 0.5).max(0.0).min((img.height - 1).to_float())
-    x0 := fx.floor().to_int().min(img.width - 1)
-    z0 := fz.floor().to_int().min(img.height - 1)
-    x1 := (x0 + 1).min(img.width - 1)
-    z1 := (z0 + 1).min(img.height - 1)
-    tx := fx - x0.to_float()
-    tz := fz - z0.to_float()
-    a := img.pixels[(z0 * img.width + x0) * 4 + 3].to_int().to_float()
-    b := img.pixels[(z0 * img.width + x1) * 4 + 3].to_int().to_float()
-    c := img.pixels[(z1 * img.width + x0) * 4 + 3].to_int().to_float()
-    d := img.pixels[(z1 * img.width + x1) * 4 + 3].to_int().to_float()
-    near := a + (b - a) * tx
-    far := c + (d - c) * tx
-    (near + (far - near) * tz) / 255.0
+    channel_at(img, x / self.size, z / self.size, 3)
 
 ## The color of a blade's low part: `root`, which is as dark as it is for
 ## a ground the grass darkens (`floor` 0.5 or more), and half the way to
@@ -9780,6 +10104,14 @@ fn Grass.rooted(self, linear bool) Vec3
         dark.y + (ground.y - dark.y) * t,
         dark.z + (ground.z - dark.z) * t,
     )
+
+fn mixed(a Vec3, b Vec3, t float) Vec3
+    v3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t)
+
+# `Grass.blend` where the grass is `dry`.
+fn Grass.blended(self, dry float) float
+    own := self.blend.max(0.0).min(1.0)
+    own + (1.0 - own) * dry
 
 ## The share of a field's blades drawn `away` from the camera: `near` over
 ## the distance, and from `thin_from` on that over the distance as well.
@@ -9817,8 +10149,28 @@ pub fn Scene.grass_blade(
     spacing := GRASS_TILE / (field.blades().max(1).to_float()).sqrt()
     spread_x := (tx.to_float() + u.to_float() / 65536.0) * GRASS_TILE + shift_x * spacing
     spread_z := (tz.to_float() + v.to_float() / 65536.0) * GRASS_TILE + shift_z * spacing
+    # What kind of grass grows where the blade stands before a tuft pulls it.
+    mut tufts := field.tufts.max(0.0).min(1.0)
+    mut dense := 1.0
+    mut dry := 0.0
+    mut high_share := 1.0
+    if ground.growth != none
+        d := grass_hash(a + 0x17A1D)
+        # Most blades read close to where they stand, a few far.
+        sx := (d & 1023).to_float() / 512.0 - 1.0
+        sz := (d >> 10).to_float() / 512.0 - 1.0
+        aside := (sx * sx.abs(), sz * sz.abs())
+        t, share_of, dryness_of, height_of := ground.growth_at(spread_x, spread_z, aside, tufts)
+        tufts = t
+        dense = share_of
+        dry = dryness_of
+        high_share = height_of
+    # The blades after the square's own are the low ones at the feet, which
+    # stand where they are to fill the gaps between tufts.
+    low_one := i >= field.blades()
+    if low_one
+        tufts = 0.0
     # Tufts: half the way to the middle of the nearest one.
-    tufts := field.tufts.max(0.0).min(1.0)
     tuft_x, tuft_z, tuft_r := grass_tuft(spread_x, spread_z)
     x := spread_x + (tuft_x - spread_x) * 0.5 * tufts
     z := spread_z + (tuft_z - spread_z) * 0.5 * tufts
@@ -9842,10 +10194,15 @@ pub fn Scene.grass_blade(
         ez := root.z - from.z
         sunk = field.curve * (ex * ex + ez * ez)
     share := field.share(away)
-    keep := share * field.blades().to_float()
-    if i.to_float() >= keep
+    keep := share * field.blades().to_float() * dense
+    mut grow := ((keep - i.to_float()) / (keep * GRASS_GROW + 1.0)).min(1.0)
+    if low_one
+        past := (i - field.blades()).to_float()
+        grow = ((GRASS_FEET - away) / GRASS_FEET_RISE).min(1.0) * GRASS_FEET_TALL
+        if past >= keep * field.feet.max(0.0).min(1.0) * dense
+            return none
+    if grow <= 0.0
         return none
-    grow := ((keep - i.to_float()) / (keep * GRASS_GROW + 1.0)).min(1.0)
     out := ((field.reach - away) / (field.reach * GRASS_SINK)).max(0.0).min(1.0)
     patchy := field.patchy.max(0.0).min(1.0)
     patch_dry, patch_tall := grass_patch(x, z)
@@ -9854,14 +10211,17 @@ pub fn Scene.grass_blade(
         * grow
         * out
         * grows
+        * high_share
         * (1.0 + patchy * (patch_tall - 0.5))
         * (1.0 + tufts * (tuft_r * 1.2 - 0.6))
     if tall <= 0.0
         return none
     side := v3(turn.cos(), 0.0, turn.sin())
+    # Where the ground keeps it short it lies over more, to close the gaps.
+    bend := field.bend.max(0.0) * (2.0 - high_share)
     # A tuft's blades lean out from its middle.
-    mut bx := (x - tuft_x) * GRASS_SPLAY * tufts - turn.sin() * (0.15 + 0.5 * lean_r)
-    mut bz := (z - tuft_z) * GRASS_SPLAY * tufts + turn.cos() * (0.15 + 0.5 * lean_r)
+    mut bx := (x - tuft_x) * GRASS_SPLAY * tufts - turn.sin() * (0.15 + 0.5 * lean_r) * bend
+    mut bz := (z - tuft_z) * GRASS_SPLAY * tufts + turn.cos() * (0.15 + 0.5 * lean_r) * bend
     if w := self.wind
         push := field.sway * self.gust(root)
         flutter := 0.08 * field.sway * w.length() * (self.time * 6.0 + phase).sin()
@@ -9902,21 +10262,23 @@ pub fn Scene.grass_blade(
     down := 0.5 - 0.5 * floor.y
     ambient := self.light.ambient + field.glow
     # A wet blade darkens as the ground under it, with no shine (std.gfx3d.123).
-    dry := 1.0 - self.grass_wet() * floor.y
+    rained := 1.0 - self.grass_wet() * floor.y
     lit := v3(
         ambient * sky.x - under.x * down + lambert * sun.x,
         ambient * sky.y - under.y * down + lambert * sun.y,
         ambient * sky.z - under.z * down + lambert * sun.z,
-    ).times(dry)
+    ).times(rained)
     linear := self.grade != none
-    shade := 0.8 + 0.4 * shade_r
+    # Straw differs more from blade to blade.
+    shade := 0.8 + 0.4 * shade_r + 0.6 * dry * (shade_r - 0.5)
     mut tint := v3(cr, cg, cb)
     if linear
         tint = v3(cr.pow(2.2), cg.pow(2.2), cb.pow(2.2))
     sink := grass_rgb(field.far, linear)
     # Dry grass: more of it in some patches, and one blade in 32 anywhere.
     lone := if ((b >> 3) & 31) == 0 then 1.5 else 0.0
-    dryness := (patchy * (patch_dry * patch_dry + lone)).min(1.0)
+    green_dry := (patchy * (patch_dry * patch_dry + lone)).min(1.0)
+    dryness := green_dry + (1.0 - green_dry) * dry
     straw := grass_rgb(field.dry, linear)
     green_low := field.rooted(linear)
     green_high := grass_rgb(field.tip, linear)
@@ -9933,25 +10295,54 @@ pub fn Scene.grass_blade(
     # The ground's own color and light, which a blade's foot starts at.
     # It is what the ground under grass shows (`grass_ground`): darker close
     # by, the grass's own mean color from half the `reach` on.
-    beyond := self.grass_far(field)
-    under_grass := grass_ground(
-        field.floor.max(0.0).min(1.0),
-        beyond,
-        away,
-        field.reach * 0.5,
-        grows,
-    )
+    # Where kinds of grass differ (`Ground.growth`) only the foot itself
+    # takes the color of the ground beside it, which a GPU has to read; the
+    # rest goes by what the blade's own kind makes of the ground.
+    _, far_green := self.grass_mean(field, 0.0)
+    green := GroundColor(own: v3(0.0, 0.0, 0.0), laid: far_green)
+    mut beyond := green
+    mut darkens := field.floor.max(0.0).min(1.0)
+    mut hides := grows
+    mut litter := grass_litter(straw, 0.0)
+    mut under_foot := litter
+    if ground.state != none
+        _, far_straw := self.grass_mean(field, 1.0)
+        yellow := GroundColor(own: v3(0.0, 0.0, 0.0), laid: far_straw)
+        there, there_dry, gaps, shades := ground.under_at(x, z)
+        full := darkens
+        straw_there := grass_litter(straw, there_dry)
+        soil := straw_there.times(1.0 - full * shades)
+        under_foot = grass_ground(
+            full * shades,
+            green.to(yellow, there_dry).to(soil, gaps),
+            away,
+            field.reach * 0.5,
+            there,
+            litter: straw_there,
+        )
+        darkens = full * high_share
+        hides = grass_edge(grows * (high_share * 4.0).min(1.0), dry)
+        litter = grass_litter(straw, dry)
+        beyond = green.to(yellow, dry).to(litter.times(1.0 - darkens), 1.0 - grass_hides(dense))
+    if field.floor <= 0.0
+        # The ground stays as it is drawn.
+        hides = 0.0
+        under_foot = grass_litter(straw, 0.0)
+    under_grass := grass_ground(darkens, beyond, away, field.reach * 0.5, hides, litter: litter)
+    if ground.state == none
+        under_foot = under_grass
     bare := v3(
         sink.x * tint.x * (ambient * sky.x - under.x * down + level_light * sun.x),
         sink.y * tint.y * (ambient * sky.y - under.y * down + level_light * sun.y),
         sink.z * tint.z * (ambient * sky.z - under.z * down + level_light * sun.z),
-    ).times(dry)
-    foot := v3(bare.x * under_grass.x, bare.y * under_grass.y, bare.z * under_grass.z)
+    ).times(rained)
+    laid_light := self.laid_light(field)
+    foot := under_grass.over(bare, laid_light)
     # A sinking blade ends as the ground there.
     ends := v3(
-        sink.x * (1.0 + (beyond.x - 1.0) * grows),
-        sink.y * (1.0 + (beyond.y - 1.0) * grows),
-        sink.z * (1.0 + (beyond.z - 1.0) * grows),
+        sink.x * (1.0 + (beyond.own.x - 1.0) * hides) + beyond.laid.x * hides,
+        sink.y * (1.0 + (beyond.own.y - 1.0) * hides) + beyond.laid.y * hides,
+        sink.z * (1.0 + (beyond.own.z - 1.0) * hides) + beyond.laid.z * hides,
     )
     low := v3(
         (low_c.x + (ends.x - low_c.x) * (1.0 - out)) * tint.x,
@@ -9964,45 +10355,35 @@ pub fn Scene.grass_blade(
         (high_c.z + (ends.z - high_c.z) * (1.0 - out)) * tint.z,
     )
     # The same mean color at any distance (`grass_seen`).
-    mut deep := GRASS_SEEN
+    # Where fewer blades stand the eye sees deeper, and more of the ground.
+    seen := GRASS_SEEN / dense.max(0.01)
+    mut deep := seen
     if from := eye
         slant := floor.dot(from.minus(root).unit()).max(0.0)
-        thick := field.thick() * share * grass_widen(share)
-        deep = (slant / (1.0 - slant * slant).max(1.0e-6).sqrt() / thick.max(1.0e-6)).min(GRASS_SEEN)
-    hidden := 1.0 - deep / GRASS_SEEN
-    dark := 1.0 - field.floor.max(0.0).min(1.0) * grows
+        thick := field.thick()
+            * share
+            * grass_widen(share)
+            * dense
+            * high_share
+            * (1.0 - GRASS_STRAW_THIN * dry)
+        deep = (slant / (1.0 - slant * slant).max(1.0e-6).sqrt() / thick.max(1.0e-6)).min(seen)
+    hidden := 1.0 - deep / seen
+    close := grass_ground(
+        darkens,
+        beyond,
+        0.0,
+        field.reach * 0.5,
+        hides,
+        litter: litter,
+    ).over(bare, laid_light)
     from_far := grass_seen(deep)
-    from_near := grass_seen(GRASS_SEEN)
+    from_near := grass_seen(seen)
     mut even := v3(0.0, 0.0, 0.0)
     if hidden > 0.0
         even = v3(
-            grass_even(
-                high.x * lit.x,
-                low.x * lit.x,
-                foot.x,
-                bare.x * dark,
-                hidden,
-                from_near,
-                from_far,
-            ),
-            grass_even(
-                high.y * lit.y,
-                low.y * lit.y,
-                foot.y,
-                bare.y * dark,
-                hidden,
-                from_near,
-                from_far,
-            ),
-            grass_even(
-                high.z * lit.z,
-                low.z * lit.z,
-                foot.z,
-                bare.z * dark,
-                hidden,
-                from_near,
-                from_far,
-            ),
+            grass_even(high.x * lit.x, low.x * lit.x, foot.x, close.x, hidden, from_near, from_far),
+            grass_even(high.y * lit.y, low.y * lit.y, foot.y, close.y, hidden, from_near, from_far),
+            grass_even(high.z * lit.z, low.z * lit.z, foot.z, close.z, hidden, from_near, from_far),
         ).times(out)
     mut taken := 0.0
     if fog := self.fog
@@ -10010,19 +10391,36 @@ pub fn Scene.grass_blade(
             far := (away - fog.start).max(0.0)
             thick := fog.density * (0.0 - fog.falloff * root.y.max(0.0)).exp()
             taken = 1.0 - (0.0 - thick * far).exp()
+    # A seed head on the tallest blades of dry grass, gone before the points
+    # it is made of are.
+    mut head := 0.0
+    if dry > 0.5
+        and not low_one
+        and tall_r > 1.0 - field.seeds.max(0.0).min(1.0) * (dry * 2.0 - 1.0) / 6.0
+        ends_at := GRASS_HEAD_ENDS * (2.0 + shade_r) / 3.0
+        head = ((ends_at - away) / GRASS_HEAD_FADE).max(0.0).min(1.0)
+    # Never one tall enough for a head, which would break as the head fades.
+    broken := tall_r < 0.8 and not low_one and ((b >> 13) & 7).to_float() < GRASS_BROKEN * dry
     Blade(
         root: root,
         lean: lean,
         side: side,
         tall: tall,
-        wide: field.width * (0.7 + 0.6 * lean_r) * grass_widen(share),
+        wide: field.width
+            * (0.7 + 0.6 * lean_r)
+            * (1.0 - GRASS_STRAW_THIN * dry)
+            * grass_widen(share),
         low: low,
         high: high,
         lit: lit,
-        foot: foot,
+        foot: under_foot.over(bare, laid_light),
         even: even,
         taken: taken,
         sunk: sunk,
+        head: head,
+        broken: broken,
+        fall: v3(0.0 - 0.85 * turn.sin(), -0.35, 0.85 * turn.cos()),
+        ear: v3(straw.x * tint.x, straw.y * tint.y * 0.88, straw.z * tint.z * 0.8),
     )
 
 fn grass_toned(light float, grade Grade?) float
@@ -10041,12 +10439,15 @@ fn grass_toned(light float, grade Grade?) float
 pub fn Scene.grass_shown(self, blade Blade, t float, eye float = 1.0, points int = 9) Vec3
     grade := self.eyed(eye)
     # The foot is the ground's color; a quarter of the way up it is the blade's.
-    # A blade of three points has no point there, and a foot of the
-    # ground's color would reach half the way up it: it has none.
-    w := if points > 3 then (1.0 - 4.0 * t).max(0.0) else 0.0
-    cr := (blade.low.x + (blade.high.x - blade.low.x) * t) * blade.lit.x
-    cg := (blade.low.y + (blade.high.y - blade.low.y) * t) * blade.lit.y
-    cb := (blade.low.z + (blade.high.z - blade.low.z) * t) * blade.lit.z
+    # A blade of three points has no point there: its foot is half the
+    # ground's color, which gives it the mean color of a blade of five.
+    w := if points > 3 then (1.0 - 4.0 * t).max(0.0) else 0.5 - 0.5 * t
+    mut c := mixed(blade.low, blade.high, t)
+    if blade.head > 0.0 and points == 9 and t > 0.74 and t < 0.999
+        c = mixed(c, blade.ear, blade.head)
+    cr := c.x * blade.lit.x
+    cg := c.y * blade.lit.y
+    cb := c.z * blade.lit.z
     light := v3(
         cr + (blade.foot.x - cr) * w + blade.even.x,
         cg + (blade.foot.y - cg) * w + blade.even.y,
@@ -10103,6 +10504,8 @@ pub fn Scene.grass_tiles(self, grounds List[Ground]) List[GrassTile]
             continue
         ground := grounds[field.ground]
         blades := field.blades()
+        # Seed heads take nine points.
+        close := if ground.heads and field.seeds > 0.0 then GRASS_HEAD_ENDS else GRASS_CLOSE
         if blades == 0 or field.reach <= 0.0 or field.height <= 0.0
             continue
         mut x0 := 0
@@ -10138,6 +10541,8 @@ pub fn Scene.grass_tiles(self, grounds List[Ground]) List[GrassTile]
                     GrassTile(field: f, tx: tx, tz: tz, count: blades, points: 3),
                     low,
                     high,
+                    if ground.most.len() > 0 then ground.most[at] else 1.0,
+                    close,
                     sides,
                 )
     out
@@ -10181,7 +10586,9 @@ fn in_edges(sides List[float], low Vec3, high Vec3) bool
 
 # Adds the square `whole`, or a part of it, that reaches from `low` to `high`,
 # to `out` if it may be in the picture: as it is, or in quarters when it is
-# near. `whole.count` is the blades of the square before any thinning.
+# near. `whole.count` is the blades of the square before any thinning, and
+# `most` the largest share of them the ground's `growth` has in it. Nearer
+# than `close` its blades have all their points.
 fn Scene.grass_part(
     self,
     mut out List[GrassTile],
@@ -10189,6 +10596,8 @@ fn Scene.grass_part(
     whole GrassTile,
     low Vec3,
     high Vec3,
+    most float,
+    close float,
     sides List[float],
 )
     mut away := field.near
@@ -10232,15 +10641,26 @@ fn Scene.grass_part(
                 part,
                 corner,
                 v3(corner.x + half, high.y, corner.z + half),
+                most,
+                close,
                 sides,
             )
         return
     mut tile := whole
-    keep := (field.share(away) * whole.count.to_float()).ceil().to_int().min(whole.count)
+    keep := (field.share(away) * whole.count.to_float() * most).ceil().to_int().min(whole.count)
     tile.count = (keep - whole.first + whole.step - 1).max(0) / whole.step
+    if away < GRASS_FEET and field.feet > 0.0
+        # The low blades at the feet, after all of the square's.
+        mut low_ones := whole
+        low_ones.first = (whole.count + whole.step - 1) / whole.step * whole.step + whole.first
+        extra := (whole.count.to_float() * field.feet.min(1.0) * most * most).ceil().to_int()
+        low_ones.count = (whole.count + extra - low_ones.first + whole.step - 1).max(0) / whole.step
+        low_ones.points = field.points.min(5).max(3)
+        if low_ones.count > 0
+            out.push(low_ones)
     if tile.count == 0
         return
-    if away < GRASS_CLOSE
+    if away < close
         tile.points = field.points.max(3)
     elif away < GRASS_MID
         tile.points = field.points.min(5).max(3)
@@ -10257,12 +10677,12 @@ pub fn grass_sent(tiles List[GrassTile])(int, int)
 
 ## The floats of the frame's part of `Scene.grass_block` and of each field's.
 pub GRASS_FRAME_FLOATS := 176
-pub GRASS_FIELD_FLOATS := 40
+pub GRASS_FIELD_FLOATS := 56
 
 ## Every ground as the 32-bit words a GPU's blade shader reads, and where
 ## each ground's words start: its heights as floats, row by row, then its
 ## cover's pixels, each one word of red, green, blue and alpha from the low
-## byte up.
+## byte up, then those of its `growth` and its `state`.
 pub fn ground_words(grounds List[Ground])(List[u8], List[int])
     mut words := List[u8]()
     mut starts := List[int]()
@@ -10270,9 +10690,10 @@ pub fn ground_words(grounds List[Ground])(List[u8], List[int])
         starts.push(words.len() / 4)
         for level in ground.heights
             words.push_f32_le(level)
-        if img := ground.cover
-            for at in 0..img.width * img.height * 4
-                words.push(img.pixels[at])
+        for picture in [ground.cover, ground.growth, ground.state]
+            if img := picture
+                for at in 0..img.width * img.height * 4
+                    words.push(img.pixels[at])
     if words.len() == 0
         words.extend([0.to_u8(), 0.to_u8(), 0.to_u8(), 0.to_u8()])
     (words, starts)
@@ -10295,7 +10716,10 @@ fn Scene.grass_wet(self) float
 ## across, the cells in a unit, where its heights start and where its cover
 ## does (under 0 for none); the cover's width and height, `height`, `width`;
 ## `root` and `through`; `tip` and `sway`; `far` and `reach`; `near` and the
-## blades of a square.
+## blades of a square. At 40 where the ground's `growth` starts (under 0 for
+## none), its width and height and those of the `state` behind it; the dry
+## grass's mean color; `bend`, `blend`, `feet` and `seeds`; the light on
+## what is laid over the ground (`GroundColor`), and one free.
 pub fn Scene.grass_block(
     self,
     grounds List[Ground],
@@ -10390,6 +10814,27 @@ pub fn Scene.grass_block(
             out[o + 7] = (starts[field.ground] + ground.across * ground.across).to_float()
             out[o + 8] = img.width.to_float()
             out[o + 9] = img.height.to_float()
+        out[o + 40] = -1.0
+        if kind := ground.growth
+            if state := ground.state
+                covered := (out[o + 8] * out[o + 9]).to_int()
+                out[o + 40] = (starts[field.ground] + ground.across * ground.across + covered).to_float()
+                out[o + 41] = kind.width.to_float()
+                out[o + 42] = kind.height.to_float()
+                out[o + 43] = state.width.to_float()
+                out[o + 44] = state.height.to_float()
+                _, straw := self.grass_mean(field, 1.0)
+                out[o + 45] = straw.x
+                out[o + 46] = straw.y
+                out[o + 47] = straw.z
+        out[o + 48] = field.bend.max(0.0)
+        out[o + 49] = field.blend.max(0.0).min(1.0)
+        out[o + 50] = field.feet.max(0.0).min(1.0)
+        out[o + 51] = field.seeds.max(0.0).min(1.0)
+        laid := self.laid_light(field)
+        out[o + 52] = laid.x
+        out[o + 53] = laid.y
+        out[o + 54] = laid.z
         out[o + 10] = field.height
         out[o + 11] = field.width
         root := field.rooted(linear)
@@ -10417,7 +10862,7 @@ pub fn Scene.grass_block(
         out[o + 33] = 1.0 + field.glow / self.light.ambient.max(1.0e-6)
         out[o + 35] = field.thick()
         out[o + 36] = field.tufts.max(0.0).min(1.0)
-        beyond := self.grass_far(field)
+        _, beyond := self.grass_mean(field, 0.0)
         out[o + 37] = beyond.x
         out[o + 38] = beyond.y
         out[o + 39] = beyond.z

@@ -524,7 +524,7 @@ fn shade(
     cones List[float] = [],
     many List[float] = [],
     probed List[probes.Probes] = [],
-    lawn gfx3d.Vec3? = none,
+    lawn gfx3d.GroundColor? = none,
     lawn_share float = 0.0,
     wrap (float, float, float) = (0.0, 0.0, 0.0),
     sunk float = 0.0,
@@ -648,7 +648,8 @@ fn shade(
         and sheen.0 + sheen.1 + sheen.2 <= 0.0
         and hair == none
         if keep := lawn
-            return (byte_of(r * lit.x * keep.x), byte_of(g * lit.y * keep.y), byte_of(b * lit.z * keep.z))
+            seen := keep.over(gfx3d.v3(r * lit.x, g * lit.y, b * lit.z), gfx3d.v3(1.0, 1.0, 1.0))
+            return (byte_of(seen.x), byte_of(seen.y), byte_of(seen.z))
         return (byte_of(r * lit.x), byte_of(g * lit.y), byte_of(b * lit.z))
     unit := n.unit()
     sight := camera.towards(at)
@@ -835,9 +836,10 @@ fn shade(
     mut z := b * (lit.z + added.z * kept + bounced.z) + mirrored.z
     # The ground under grass (std.gfx3d.115).
     if keep := lawn
-        x = x * keep.x
-        y = y * keep.y
-        z = z * keep.z
+        seen := keep.over(gfx3d.v3(x, y, z), gfx3d.v3(1.0, 1.0, 1.0))
+        x = seen.x
+        y = seen.y
+        z = seen.z
     how := grade else return (byte_of(x), byte_of(y), byte_of(z))
     toned(
         gfx3d.v3(x + given.x.pow(2.2), y + given.y.pow(2.2), z + given.z.pow(2.2)),
@@ -1522,7 +1524,7 @@ fn fill_triangle(
             mut lawn := none
             mut lawn_share := 0.0
             if lawn_block.len() > 0 and veil == none
-                kept, part := gfx3d.grass_lawn(lawn_fields, lawn_block, lawn_grounds, at_world)
+                kept, part := gfx3d.grass_over(lawn_fields, lawn_block, lawn_grounds, at_world)
                 lawn = kept
                 lawn_share = part
             # A puddle's water lies level (std.gfx3d.82): by the surface's own
@@ -2898,7 +2900,7 @@ fn grass(
                     z: c.2 / c.3,
                     c: scene.grass_shown(
                         blade,
-                        gfx3d.blade_share(k, tile.points),
+                        blade.along(k, tile.points),
                         eye: eye,
                         points: tile.points,
                     ),
