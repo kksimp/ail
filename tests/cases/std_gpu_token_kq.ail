@@ -93,7 +93,7 @@ fn main() ! gpu.GpuError
         layers: 2,
         vocab: 100,
         group: 64,
-        maxn: 8,
+        maxn: 32,
         planes: -1,
         sfmt: 0,
         eps: 0.000001,
@@ -236,4 +236,15 @@ fn main() ! gpu.GpuError
     if tg != tk
         bad += 1
         print("prefill: other formats' tokens {tg}, K-quant tokens {tk}")
+    # 24 tokens: the MLX-shaped product with its epilogues on Metal, for one part of gate and up and for mixed formats
+    xl := [[((t * 7 + i * 3) % 13).to_float() / 8.0 - 0.7 for i in 0..256] for t in 0..24]
+    mut wm := token.open_prefiller(dm, 32)?
+    mut wk := token.open_prefiller(dk, 32)?
+    mut wg := token.open_prefiller(dg, 32)?
+    lm24 := wm.run(xl, 0, true)?
+    lk24 := wk.run(xl, 0, true)?
+    lg24 := wg.run(xl, 0, true)?
+    if lm24 != lk24 or lm24 != lg24
+        bad += 1
+        print("prefill of 24: MLX tokens {lm24}, K-quant {lk24}, other formats {lg24}")
     print(if bad == 0 then "gpu token kq ok" else "gpu token kq: {bad} positions differ")

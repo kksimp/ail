@@ -1,0 +1,90 @@
+# C functions from several threads at once (ffi.load.4, ADR 1787): each worker has its own C-library
+# state, and threads that meet in a function's first call bind it once. tools/ffi-abi/run.sh runs it.
+extern c "ailabi" fn thr_state() int
+
+extern c "ailabi" fn thr_churn(n int) int
+
+extern c "ailabi" fn thr_first0(n int) int
+
+extern c "ailabi" fn thr_first1(n int) int
+
+extern c "ailabi" fn thr_first2(n int) int
+
+extern c "ailabi" fn thr_first3(n int) int
+
+extern c "ailabi" fn thr_first4(n int) int
+
+extern c "ailabi" fn thr_first5(n int) int
+
+extern c "ailabi" fn thr_first6(n int) int
+
+extern c "ailabi" fn thr_first7(n int) int
+
+fn first(k int, n int) int
+    unsafe
+        if k == 0
+            return thr_first0(n)
+        if k == 1
+            return thr_first1(n)
+        if k == 2
+            return thr_first2(n)
+        if k == 3
+            return thr_first3(n)
+        if k == 4
+            return thr_first4(n)
+        if k == 5
+            return thr_first5(n)
+        if k == 6
+            return thr_first6(n)
+        thr_first7(n)
+
+# Wait at the gate until every racer is there, then make the first call of function `k`.
+fn racer(k int, n int, here Atomic[int], want int) int
+    here.add(1)
+    while here.load() < want
+        time.sleep_ms(1)
+    first(k, n)
+
+# The address of this thread's cell of per-thread state.
+fn cell() int
+    unsafe
+        return thr_state()
+
+fn churn(from int) int
+    mut s := 0
+    unsafe
+        for n in 0..300000
+            s += thr_churn(from + n)
+    s
+
+fn main() ! Trapped
+    # Four threads meet in the first call of each of eight functions.
+    mut sum := 0
+    for k in 0..8
+        here := Atomic(0)
+        a := spawn racer(k, 10, here, 4)
+        b := spawn racer(k, 20, here, 4)
+        c := spawn racer(k, 30, here, 4)
+        d := spawn racer(k, 40, here, 4)
+        sum += a.wait()? + b.wait()? + c.wait()? + d.wait()?
+    print(sum)
+    # A function with per-thread state: a worker's cell is not the main thread's.
+    x := spawn cell()
+    y := spawn cell()
+    xa := x.wait()?
+    ya := y.wait()?
+    mut mine := 0
+    unsafe
+        mine = thr_state()
+    print(xa != mine and ya != mine)
+    # The allocator from four threads at once, and from a loop the compiler spreads over cores.
+    c0 := spawn churn(0)
+    c1 := spawn churn(1)
+    c2 := spawn churn(2)
+    c3 := spawn churn(3)
+    print(c0.wait()? + c1.wait()? + c2.wait()? + c3.wait()?)
+    mut t := 0
+    unsafe
+        for n in 0..2000000
+            t += thr_churn(n)
+    print(t)

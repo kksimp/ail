@@ -79,6 +79,7 @@ fn checked_fns(p ast.Program, full bool, denied List[str]) Checker
     c.record = full
     for i in 0..p.fns.len()
         c.check_fn(i)
+    c.settle_ref_fns()
     c.attach_text_fixes()
     c.attach_error_set_fixes()
     c.record = false
@@ -327,6 +328,7 @@ fn Checker.check_fn(mut self, idx int)
     if gen.elem != none
         fn_ret = Ty.Unit
     self.push_params(f, sig)
+    self.gen_note(f)
     self.check_contracts(f, sig.ret)
     if sig.ret == Ty.Never and gen.elem == none
         self.check_never_body(f, body)
@@ -843,7 +845,10 @@ fn Checker.return_error_in_infallible(mut self, v ast.Expr, t Ty)
     vt := expr(value, none, true)
     catching -= 1
     note_text_use(vt)
-    if caught > before and is_res(vt)
+    takes := caught > before
+    # The nearest `else` takes the `?`: one further out has nothing to do with it.
+    caught = before
+    if takes and is_res(vt)
         if nm := else_name(o)
             err_help(
                 "err.prop.4",
@@ -855,7 +860,7 @@ fn Checker.return_error_in_infallible(mut self, v ast.Expr, t Ty)
         Opt => vt
         Res => vt
         Unknown => vt
-        _ => if caught > before then Ty.Opt(vt) else vt
+        _ => if takes then Ty.Opt(vt) else vt
 
 ## The name of `else name` and a block.
 fn else_name(o ast.Else?) ast.Ident?

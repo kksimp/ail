@@ -1,0 +1,30 @@
+## An MCP server that asks the client something while the client waits (std.mcp.6), or
+## keeps sending notifications in place of the reply (std.mcp.7).
+
+fn answer(id str, text str)
+    print("\{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":\{\"content\":[\{\"type\":\"text\",\"text\":{Json.Str(text).to_text()}}]}}")
+
+## Sends the request `method` under `id` and gives back the client's answer.
+fn ask(id str, method str) str
+    print("\{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"{method}\"}")
+    io.read_line() else "nothing"
+
+fn main()
+    while true
+        line := io.read_line() else break
+        msg := parse_json(line) else continue
+        id := msg.get("id") else continue
+        its := id.to_text()
+        params := msg.get("params") else Json.Null
+        name := params.text("name", "")
+        if name == "same_id"
+            answer(its, ask(its, "ping"))
+        elif name == "roots"
+            answer(its, ask("\"r1\"", "roots/list"))
+        elif name == "endless"
+            for _ in 0..40
+                print("\{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}")
+                time.sleep_ms(50)
+            answer(its, "late")
+        else
+            answer(its, "")

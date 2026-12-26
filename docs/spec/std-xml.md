@@ -132,10 +132,11 @@ fn main() !
         return
 ```
 
-**std.xml.10** — `escape(s) str` writes `&`, `<` and `>` as `&amp;`, `&lt;` and `&gt;`, which is the text
-an element holds. `escape_attr(s) str` does the same and also writes `"` and `'` as `&quot;` and `&apos;`
-and tab, line break and carriage return as `&#9;`, `&#10;` and `&#13;`, so the result is safe in a value
-quoted either way and in HTML text. Nothing else changes. *(ADR 1212)*
+**std.xml.10** — `escape(s) str` writes `&`, `<`, `>` and a carriage return as `&amp;`, `&lt;`, `&gt;` and
+`&#13;`, which is the text an element holds: a reader turns a bare carriage return into a line break.
+`escape_attr(s) str` does the same and also writes `"` and `'` as `&quot;` and `&apos;` and tab and line
+break as `&#9;` and `&#10;`, so the result is safe in a value quoted either way and in HTML text. Nothing
+else changes. *(ADR 1212)*
 
 ```ail rules=std.xml.10
 fn main()

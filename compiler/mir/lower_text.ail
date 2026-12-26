@@ -44,7 +44,25 @@ fn Lower.opt_text(mut self, inner Ty, x int) int
     cur = absent
     jump(join, [str_value("none")])
     cur = present
-    jump(join, [value_text(inner, unwrap(Val(id: x, ty: Ty.Opt(inner))).id)])
+    v := unwrap(Val(id: x, ty: Ty.Opt(inner))).id
+    jump(join, [self.hollow_text(inner, v, value_text(inner, v))])
+    seal(join)
+    cur = join
+    result
+
+## `some(none)` where `x`, the value of type `inner` inside a present optional, is itself absent
+## (type.opt.7); `text` for any other.
+fn Lower.hollow_text(mut self, inner Ty, x int, text int) int
+    if inner.opt_inner() == none
+        return text
+    absent := new_block()
+    join := new_block()
+    result := new_value(Ty.Str, "")
+    blocks[join].params.push(result)
+    branch(op("eq", [x, konst(0, Ty.Int)], Ty.Bool), absent, [], join, [text])
+    seal(absent)
+    cur = absent
+    jump(join, [str_value("some(none)")])
     seal(join)
     cur = join
     result

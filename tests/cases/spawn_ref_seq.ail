@@ -1,0 +1,137 @@
+## own.ref.2: a `ref` that hides in a generator, or behind a generic type used twice, does not
+## reach a second task (ADR 1771).
+
+struct Box
+    n int
+
+struct Meter
+    b ref Box
+
+struct Plain
+    n int
+
+# A generator keeps its parameters: its `Seq` holds a function that copies them.
+fn ticks(c ref Box) Seq[int]
+    for i in 0..3
+        c.n += 1
+        yield i
+
+# A generator as a method keeps `self`.
+fn Meter.reads(self) Seq[str]
+    for i in 0..3
+        self.b.n += 1
+        yield "{self.b.n}"
+
+# A generic generator keeps a value of its type parameter.
+fn repeat[T](x T, n int) Seq[bool]
+    for i in 0..n
+        yield i > 0
+
+# A trait's default method that is a generator keeps `self`.
+trait Source
+    fn next_value(self) float
+
+    fn values(self) Seq[float]
+        for i in 0..3
+            yield self.next_value()
+
+impl Source for Meter
+    fn next_value(self) float
+        self.b.n += 1
+        1.5
+
+fn count_ints(move it Seq[int]) int
+    mut t := 0
+    for x in it
+        t += 1
+    t
+
+fn count_strs(move it Seq[str]) int
+    mut t := 0
+    for x in it
+        t += 1
+    t
+
+fn count_bools(move it Seq[bool]) int
+    mut t := 0
+    for x in it
+        t += 1
+    t
+
+fn count_floats(move it Seq[float]) int
+    mut t := 0
+    for x in it
+        t += 1
+    t
+
+fn count_chars(move it Seq[char]) int
+    mut t := 0
+    for x in it
+        t += 1
+    t
+
+# The same generic type twice, with other arguments: both are looked at.
+struct Hook[T]
+    f fn(T) int
+
+struct Two
+    a Hook[int]
+    b Hook[str]
+
+fn run_two(t Two) int
+    (t.b.f)("abc")
+
+enum Pick[T]
+    One(v T)
+    Zero
+
+struct Both
+    a Pick[int]
+    b Pick[ref Box]
+
+fn run_both(b Both) int
+    1
+
+# A channel made in a generic function carries what the type parameter stands for.
+struct Holder[T]
+    ch Channel[T]
+
+fn hold[T](x T) Holder[T]
+    h := Holder[T](ch: Channel[T](1))
+    h.ch.send(x)
+    h
+
+fn take(h Holder[Plain]) int
+    1
+
+# A type that nests itself in its own argument: the walk ends, and a plain one is accepted.
+struct Nest[T]
+    v T
+    next List[Nest[List[T]]]
+
+fn depth(n Nest[int]) int
+    1 + n.next.len()
+
+fn main()
+    c := ref Box(n: 0)
+    m := Meter(b: c)
+    w1 := spawn count_ints(move ticks(c))
+    w2 := spawn count_strs(move m.reads())
+    w3 := spawn count_bools(move repeat(c, 2))
+    w4 := spawn count_floats(move m.values())
+    # A function of the prelude passes on the one it was given.
+    w5 := spawn count_chars(move Seq.of(["a", "b"]).map(|s| if c.n > 0 then 'x' else 'y'))
+    w6 := spawn run_two(Two(a: Hook[int](f: |x| x), b: Hook[str](f: |s| c.n + s.len())))
+    w7 := spawn run_both(Both(a: Pick.Zero, b: Pick.One(c)))
+    h := hold(c)
+    w8 := spawn take(hold(Plain(n: 1)))
+    w9 := spawn depth(Nest(v: 1, next: [Nest(v: [2], next: [])]))
+    print(w1.wait() else -1)
+    print(w2.wait() else -1)
+    print(w3.wait() else -1)
+    print(w4.wait() else -1)
+    print(w5.wait() else -1)
+    print(w6.wait() else -1)
+    print(w7.wait() else -1)
+    print(w8.wait() else -1)
+    print(w9.wait() else -1)

@@ -40,6 +40,38 @@ shader skips each effect behind a branch.
 
 Not measured here: Metal, integrated GPUs, and a large scene (see `tools/job3d/world.ail`).
 
+## Many cut-outs
+
+A cut-out's shader may throw a pixel away, so a card runs it for every pixel of every cut-out, hidden or not. From 16
+plain cut-outs in a frame with lamps, Vulkan draws their depth first with a shader that only reads the picture's alpha,
+then their colors only where that depth is, without writing depth. On an RTX 3070 at 1920x1080 a village of leaves and
+grass went from 4.5 ms of card time to 2.8 ms; a small scene (0.6 ms of card time) gains nothing and pays up to
+0.03 ms. `AIL_3D_CUT_DEPTH=0` turns it off, `1` on for any count.
+
+The picture is the single pass's, pixel for pixel: the colors are drawn last to first (runs, items, triangles), because
+of two cut-outs at exactly one depth the equal test shows the last drawn and a single pass the first. The first depth
+pass and the colors are pushed one depth step farther, so that a cut-out in a solid's plane loses to it as in a single
+pass. That leaves the cut-outs' depth one step off for what follows (a see-through item at exactly that depth, or a
+later reader of the frame's depth). `AIL_3D_CUT_EXACT=1` draws the exact depth once more after the colors; it is off
+by default because it cost 0.35 ms of the village's 1.75 ms gain. Also left open (std.gfx3d.25): a plain cut-out and a
+bent or custom-shaded one at exactly one depth. `tools/job3d/mix.ail 1920 1080 ties` with `save` and `compare` is
+the test. Metal has no such pass yet.
+
+The colors need each cut-out mesh's triangles last to first, copied once on the GPU in the frame that first draws it.
+A buffer and an allocation for each took 0.3 to 0.8 ms of that frame on the RTX 3070 (two meshes in one frame 1.4 ms);
+the lists now lie one behind the other in buffers of 2 MB, so a new list asks the device for nothing and a world of
+many cut-out meshes stays under its limit on allocations.
+
+What is left in that frame grows with the mesh: one piece of the copy for each triangle, 0.6 ms for 11,000 triangles
+on the RTX 3070, most of it the driver's. A game that knows a mesh will be drawn with a cut-off takes it out of the
+frame with `gfx3d.prepared(mesh, reversed: true)` on a task of its own (std.gfx3d.75): the list is then part of the
+mesh's bytes, 12 bytes a triangle more, and the frame makes nothing.
+
+A list made ahead costs memory for every mesh prepared so, drawn or not: 12 bytes a triangle on the GPU, and the
+same again in the program for as long as it keeps the prepared mesh (measured 2026-12-25 with 200 meshes of 4
+million triangles in all: 46 MB more, 90 MB when the program kept them). The renderer drops its own copy once
+the GPU has the mesh, so a game should not keep the prepared one.
+
 ## A GPU's idle clock
 
 A desktop graphics card with little to do drops to an idle clock. In the first run of this tool the RTX 3070 went
@@ -51,3 +83,13 @@ which looked like every later effect costing 7.8 ms.
 - For a game: `Timings.gpu_ms` (std.gfx3d.29) is the time at the clock of the moment. A game that finishes each frame
   early and waits for the next can be at the idle clock, so a `gpu_ms` of 9 ms there does not mean the frame would
   miss 16 ms under load; the card speeds up when it has more to do. Budget from frames drawn back to back.
+
+## One long frame
+
+`AIL_3D_SLOW_MS=10` (Vulkan, a window or off screen) prints one line on stderr for each frame that took 10 ms or more
+from the end of the frame before to its own end: the program's own time between the frames, the renderer's copy of the
+scene, the draw call in 19 parts (waiting for the frame before, loading meshes and pictures, the plan, recording,
+submit, the present call, reading back and the rest), the collector's runs and pauses, and how many meshes were new.
+Off screen, submit lasts until the GPU is done. The parts are the program's time; the GPU's own is in
+`Renderer.timings()`. With the switch on each frame reads `gc.stats()`, which ends a sweep the collector had put off;
+the line gives that cost as "reading it". It prints nothing when unset.

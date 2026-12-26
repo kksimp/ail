@@ -202,7 +202,7 @@ Prefixes stay part of the element name (`std.xml.14`): a document that binds the
 
 #### More on std.feed.6
 
-Each `entry` gives `id` (else its link), `title`, `summary`, `content`, `author`, `published` else `issued`, `updated` else `modified`, each `category`'s `label` else `term` as a tag, and each `link rel="enclosure"` as an `Enclosure`. An entry with no author of its own has none: it does not take the feed's.
+Each `entry` gives `id` (else its link), `title`, `summary`, `content`, `author`, `published` else `issued`, `updated` else `modified`, each `category`'s `label` else `term` as a tag, and each `link rel="enclosure"` as an `Enclosure`. An entry with no author of its own has none: it does not take the feed's. A title, subtitle, summary or content of `type="xhtml"` is the markup inside its `div`, written as HTML with no namespace prefixes; any other type is its text. A `rel` may be the full address of a registered relation (`http://www.iana.org/assignments/relation/alternate`).
 
 #### More on std.feed.7
 

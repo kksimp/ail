@@ -1,0 +1,95 @@
+## Fog lit by lamps (std.gfx3d.88): the halo of a lamp that casts shadows
+## stops at walls, and the halo of a cone lamp is a cone. Other halos are as
+## they were.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.gfx3d.spirv
+use std.image
+
+## The red of a pixel, of 255.
+fn red(img image.Image, x int, y int) int
+    (img.pixel(x, y) >> 24) & 255
+
+## How many pixels of the two pictures differ.
+fn apart(a image.Image, b image.Image) int
+    mut n := 0
+    for y in 0..a.height
+        for x in 0..a.width
+            if a.pixel(x, y) != b.pixel(x, y)
+                n += 1
+    n
+
+fn main() ! render.RenderError
+    lamp := gfx3d.PointLight(at: gfx3d.v3(0.0, 2.0, 0.0), reach: 8.0, halo: 0.5, strength: 2.0)
+    eye := gfx3d.v3(0.3, 1.5, 9.0)
+    # With nothing in the way and no cone, marching gives `halo_share`.
+    mut worst := 0.0
+    for way in [
+        gfx3d.v3(0.0, 0.0, -1.0),
+        gfx3d.v3(0.1, 0.05, -1.0).unit(),
+        gfx3d.v3(0.4, 0.0, -1.0).unit(),
+    ]
+        for far in [5.0, 9.5, 30.0]
+            for start in [0.03, 0.5, 0.97]
+                exact := gfx3d.halo_share(eye, way, far, lamp.at, lamp.reach)
+                marched := gfx3d.halo_march(eye, way, far, lamp, start: start)
+                worst = worst.max((exact - marched).abs())
+    print("marching against the formula, at most 1e-9 apart {worst < 0.000000001}")
+    print("a plain lamp is not marched {lamp.halo_marched(0, 0)}, one that casts is {lamp.halo_marched(0, 1)}")
+    mut down := lamp
+    down.towards = gfx3d.v3(0.0, -1.0, 0.0)
+    print("a cone is {down.halo_marched(5, 0)}")
+    # A cone's halo: through the cone it glows, beside the lamp it does not.
+    level := gfx3d.v3(0.0, 0.0, -1.0)
+    under := gfx3d.halo_march(gfx3d.v3(0.0, 0.5, 9.0), level, 30.0, down)
+    beside := gfx3d.halo_march(gfx3d.v3(4.0, 2.0, 9.0), level, 30.0, down)
+    print("under the cone lamp {under > 0.001}, beside it {beside}")
+    mut r := render.software()
+    ground := r.add_mesh(gfx3d.box(40.0, 0.2, 40.0))
+    wall := r.add_mesh(gfx3d.box(0.3, 4.0, 3.0))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.5, 9.0), gfx3d.v3(0.0, 1.5, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(
+        cam,
+        [
+            gfx3d.Instance(mesh: ground, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0x808080),
+            gfx3d.Instance(mesh: wall, at: gfx3d.v3(1.0, 2.0, 0.0), color: 0x806040),
+        ],
+        0x000000,
+    )
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(0.0, -1.0, 0.0),
+        ambient: 0.05,
+        diffuse: 0.0,
+        shadows: true,
+    )
+    scene.light.points = [gfx3d.PointLight(
+        at: gfx3d.v3(-0.5, 2.0, 0.0),
+        reach: 8.0,
+        halo: 0.6,
+        strength: 2.0,
+        color: 0xffd0a0,
+    )]
+    print("no shadows from the lamp: marches {scene.halo_marches()}")
+    plain := r.render(scene, 128, 128)?
+    scene.light.lamp_shadows = 1
+    print("with them: marches {scene.halo_marches()}")
+    walled := r.render(scene, 128, 128)?
+    # Pixel (96, 30) looks past the wall's far side, into air the lamp does
+    # not reach; pixel (30, 30) into air on the lamp's side.
+    print("behind the wall the air is darker {red(walled, 96, 30) + 4 < red(plain, 96, 30)}")
+    print("on the lamp's side it is as it was {(red(walled, 30, 30) - red(plain, 30, 30)).abs() <= 1}")
+    # A lamp without a halo, or a scene without halos, marches nothing.
+    scene.light.points[0].halo = 0.0
+    print("no halo: marches {scene.halo_marches()}")
+    scene.light.points[0].halo = 0.6
+    scene.light.lamp_shadows = 0
+    scene.light.points[0].towards = gfx3d.v3(-0.3, -1.0, 0.0)
+    scene.light.points[0].outer = 40.0
+    print("a cone with a halo: marches {scene.halo_marches()}")
+    coned := r.render(scene, 128, 128)?
+    print("the cone's halo is not the round one {apart(coned, plain) > 500}")
+    print("above the cone lamp the air is dark {red(coned, 56, 20) + 4 < red(plain, 56, 20)}")
+    # One look into a lamp's square: open at the lamp itself whatever the map.
+    print("at the lamp nothing is in the way {gfx3d.lamp_open([], 1, 0, lamp, lamp.at)}")
+    print("the marching shader has words {spirv.halo_march_fragment_words().len() > 1000}")

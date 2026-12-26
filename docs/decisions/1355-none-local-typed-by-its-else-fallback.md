@@ -14,6 +14,7 @@ Optional typing is the one first-draft cause that kept its size across both paid
 main f9b9e74c (2026-11-29) found the same loop written with a fallback still fails:
 
 ```ail fragment
+words := ["a", "list"]
 mut best := none
 for w in words
     if w.len() > (best else "").len()

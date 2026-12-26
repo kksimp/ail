@@ -1,0 +1,87 @@
+## Rain cover (std.gfx3d.85): with `Scene.rain_cover` the ground under
+## something that casts shadows stays dry and has no puddles; ground under
+## the sky is as wet as without it.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+## The pixel of a `w` by `h` picture where `cam` sees `p`.
+fn seen_at(cam gfx3d.Camera, p gfx3d.Vec3, w int, h int)(int, int)
+    m := cam.view_proj.m
+    cx := m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12]
+    cy := m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13]
+    cw := m[3] * p.x + m[7] * p.y + m[11] * p.z + m[15]
+    (((cx / cw * 0.5 + 0.5) * w.to_float()).to_int(), ((0.5 - cy / cw * 0.5) * h.to_float()).to_int())
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    ground := r.add_mesh(gfx3d.box(60.0, 0.2, 60.0))
+    roof := r.add_mesh(gfx3d.box(4.0, 0.2, 4.0))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 1.2, 9.0), gfx3d.v3(0.0, 0.2, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(
+        cam,
+        [
+            gfx3d.Instance(mesh: ground, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0x807060),
+            gfx3d.Instance(mesh: roof, at: gfx3d.v3(0.0, 2.6, 0.0), color: 0x404040),
+        ],
+        0x000000,
+    )
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(-0.05, -1.0, -0.05),
+        ambient: 0.5,
+        diffuse: 0.6,
+        mirror: 1.0,
+        shadows: true,
+        shadow_reach: 40.0,
+    )
+    scene.light.ground_color = 0x202020
+    scene.rain_cover = gfx3d.RainCover()
+    print("dry: covered {scene.covered()}, square {scene.rain_square() == none}, slot {gfx3d.rain_slot(scene.rain_square())[11]}, extras {scene.lit_extras()}")
+    dry := r.render(scene, 96, 96)?
+    scene.wetness = 1.0
+    scene.rain_cover = none
+    print("wet: covered {scene.covered()}, extras {scene.lit_extras()}")
+    wet := r.render(scene, 96, 96)?
+    scene.rain_cover = gfx3d.RainCover()
+    print("with cover: covered {scene.covered()}, extras {scene.lit_extras()}")
+    square := scene.rain_square() else return
+    print("its square: {square.side} texels from {square.x}, {square.y}")
+    slot := gfx3d.rain_slot(square)
+    print("the eye's place is its middle {(0.0 * slot[0] + slot[2] - 1536.0).abs() < 1.0}, {(9.0 * slot[1] + slot[3] - 1536.0).abs() < 1.0}")
+    # A map with a cover 2 units up over the texels left of the middle.
+    mut map := [1.0 for _ in 0..gfx3d.SHADOW_SIZE * gfx3d.SHADOW_SIZE]
+    for y in 1024..2048
+        for x in 1024..1536
+            map[y * gfx3d.SHADOW_SIZE + x] = 2.0 * slot[8] + slot[9]
+    print("under it {gfx3d.rain_open(map, slot, -5.0, 0.0, 9.0)}, beside it {gfx3d.rain_open(map, slot, 5.0, 0.0, 9.0)}, above it {gfx3d.rain_open(map, slot, -5.0, 2.5, 9.0)}")
+    print("just under it counts as open {gfx3d.rain_open(map, slot, -5.0, 1.9, 9.0)}, outside the square {gfx3d.rain_open(map, slot, -500.0, 0.0, 9.0)}")
+    kept := r.render(scene, 96, 96)?
+    ux, uy := seen_at(cam, gfx3d.v3(0.0, 0.0, 0.5), 96, 96)
+    ox, oy := seen_at(cam, gfx3d.v3(0.0, 0.0, 5.0), 96, 96)
+    print("under the roof the ground is as dry {kept.pixel(ux, uy) == dry.pixel(ux, uy)}, not as wet {kept.pixel(ux, uy) != wet.pixel(ux, uy)}")
+    print("under the sky it is as wet {kept.pixel(ox, oy) == wet.pixel(ox, oy)}, not as dry {kept.pixel(ox, oy) != dry.pixel(ox, oy)}")
+    # Puddles too: none under the roof.
+    scene.puddles = gfx3d.Puddles(amount: 1.0)
+    pooled := r.render(scene, 96, 96)?
+    print("no puddle under the roof {pooled.pixel(ux, uy) == dry.pixel(ux, uy)}, one under the sky {pooled.pixel(ox, oy) != kept.pixel(ox, oy)}")
+    # With lamps that cast shadows the square is the corner they leave.
+    scene.light.points = [gfx3d.PointLight(
+        at: gfx3d.v3(3.0, 2.0, 3.0),
+        color: 0xffffff,
+        reach: 6.0,
+    )]
+    scene.light.lamp_shadows = 1
+    small := scene.rain_square() else return
+    print("with a lamp's shadows: {small.side} texels from {small.x}, {small.y}")
+    lit := r.render(scene, 96, 96)?
+    scene.puddles = none
+    scene.rain_cover = none
+    scene.wetness = 0.0
+    dry_lit := r.render(scene, 96, 96)?
+    print("and still dry under the roof {lit.pixel(ux, uy) == dry_lit.pixel(ux, uy)}")
+    # Without shadows there is no map to draw it in.
+    scene.wetness = 1.0
+    scene.rain_cover = gfx3d.RainCover()
+    scene.light.shadows = false
+    print("without shadows: covered {scene.covered()}")
