@@ -1226,6 +1226,34 @@ fn lamplit(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
 ## Boxes and a thin card on a floor under four lamps, of which the nearest
 ## one, two and four cast shadows (std.gfx3d.58), alone and with the sun's
 ## shadows in steps.
+## A shadow cast by another mesh than the one seen, solid for a cut-out (std.gfx3d.103).
+fn stood_in(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    floor := gpu.add_mesh(gfx3d.box(14.0, 0.2, 14.0))
+    _ := cpu.add_mesh(gfx3d.box(14.0, 0.2, 14.0))
+    post := gpu.add_mesh(gfx3d.box(0.6, 2.0, 0.6))
+    _ := cpu.add_mesh(gfx3d.box(0.6, 2.0, 0.6))
+    wide := gpu.add_mesh(gfx3d.box(2.5, 0.5, 1.5))
+    _ := cpu.add_mesh(gfx3d.box(2.5, 0.5, 1.5))
+    mut light := gfx3d.default_light()
+    light.shadows = true
+    light.shadow_reach = 24.0
+    light.shadow_steps = 3
+    items := [
+        gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0xa0a0a0),
+        gfx3d.Instance(mesh: post, at: gfx3d.v3(0.0, 1.0, 0.0), color: 0x408040, shadow_mesh: wide),
+        gfx3d.Instance(mesh: post, at: gfx3d.v3(3.0, 1.0, -1.0), color: 0x804040),
+    ]
+    cam := gfx3d.camera(gfx3d.v3(0.0, 6.0, 7.0), gfx3d.v3(0.0, 0.0, 0.0), 55.0, 1.0)
+    scene := gfx3d.Scene(camera: cam, items: items, light: light, background: 0x102030)
+    a := gpu.render(scene, 256, 256)?
+    b := cpu.render(scene, 256, 256)?
+    mut off := 0
+    for y in 0..256
+        for x in 0..256
+            if not near(a.pixel(x, y), b.pixel(x, y))
+                off += 1
+    print("shadow of another mesh: {off} of 65536 pixels differ {off < 1500}")
+
 fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
     floor := gpu.add_mesh(gfx3d.box(14.0, 0.2, 14.0))
     _ := cpu.add_mesh(gfx3d.box(14.0, 0.2, 14.0))
@@ -2761,6 +2789,7 @@ fn main() ! render.RenderError
     adapted(mut gpu, mut cpu)?
     moved(mut gpu, mut cpu)?
     lamplit(mut gpu, mut cpu)?
+    stood_in(mut gpu, mut cpu)?
     lamp_shadowed(mut gpu, mut cpu)?
     haloed(mut gpu, mut cpu)?
     reflected(mut gpu, mut cpu)?

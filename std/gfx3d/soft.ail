@@ -1241,10 +1241,14 @@ fn lamp_square(
     left, top := gfx3d.lamp_face_at(casting, slot, face)
     half := 0.5 * side.to_float()
     to_face := gfx3d.lamp_face(lamp.at, lamp.reach, face)
-    for item in scene.items
+    for q, item in scene.items.enumerate()
         if item.mesh < 0 or item.mesh >= meshes.len() or item.clear() or not item.casts
             continue
-        mesh, model := blown(scene, item, meshes[item.mesh].posed(item.pose))
+        # A shadow mesh casts in the mesh's place (std.gfx3d.103).
+        on := scene.cast_mesh(q)
+        if on < 0 or on >= meshes.len()
+            continue
+        mesh, model := blown(scene, item, meshes[on].posed(item.pose))
         m := to_face.mul(model).m
         mut at := List[Seen]()
         for i in 0..mesh.vertex_count()
@@ -1259,7 +1263,7 @@ fn lamp_square(
                 u: if i * 2 + 1 < mesh.uvs.len() then mesh.uvs[i * 2] else 0.0,
                 v: if i * 2 + 1 < mesh.uvs.len() then mesh.uvs[i * 2 + 1] else 0.0,
             ))
-        picture := if item.cutoff > 0.0 then picture_of(textures, item.texture) else none
+        picture := if scene.cast_holed(q) then picture_of(textures, item.texture) else none
         for t in 0..mesh.indices.len() / 3
             corners := [
                 at[mesh.indices[t * 3]],
@@ -1351,10 +1355,14 @@ fn shadow_square(
     half := 0.5 * square.side.to_float()
     left := square.x.to_float()
     top := square.y.to_float()
-    for item in scene.items
+    for q, item in scene.items.enumerate()
         if item.mesh < 0 or item.mesh >= meshes.len() or item.clear() or not item.casts
             continue
-        mesh, model := blown(scene, item, meshes[item.mesh].posed(item.pose))
+        # A shadow mesh casts in the mesh's place (std.gfx3d.103).
+        on := scene.cast_mesh(q)
+        if on < 0 or on >= meshes.len()
+            continue
+        mesh, model := blown(scene, item, meshes[on].posed(item.pose))
         m := lm.mul(model)
         mut at := List[gfx3d.Vec3]()
         for i in 0..mesh.vertex_count()
@@ -1419,7 +1427,7 @@ fn holes(
     area float,
 ) Holes
     none_cut := Holes(picture: none, u: [], v: [], level: 0.0)
-    if item.cutoff <= 0.0
+    if item.cutoff <= 0.0 or item.shadow_mesh != none
         return none_cut
     tex := picture_of(textures, item.texture) else return none_cut
     mut u := List[float]()

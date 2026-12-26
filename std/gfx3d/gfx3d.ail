@@ -413,6 +413,11 @@ pub struct Instance
     ## Whether the item casts a shadow: not for a sky or the land under
     ## everything, which would widen the shadow map (std.gfx3d.27).
     pub casts bool = true
+    ## A mesh the shadow map draws in this one's place, moved, turned and scaled
+    ## as the item is, and always solid: no `cutoff` test (std.gfx3d.103). A few
+    ## closed lumps for a tree of leaf cards. Keep it inside the mesh's box; what
+    ## lies inside the shape is in its shadow.
+    pub shadow_mesh int? = none
     ## The handle of a shader from `Renderer.add_shader` that gives the surface
     ## its color (std.gfx3d.41).
     pub shader int? = none
@@ -2416,7 +2421,7 @@ pub struct Batch
 ## farthest first. `joints` holds `Mesh.joint_count` of the meshes,
 ## for a renderer that bends them: items with a pose draw apart from those
 ## without.
-pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
+pub fn Scene.batches(self, order List[int], joints List[int] = [], map bool = false) List[Batch]
     mut out := List[Batch]()
     # The opaque batches' keys, and the see-through batches after them.
     mut keys := List[int]()
@@ -2430,13 +2435,17 @@ pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
     mut last_veil := none
     for n in order
         item := self.items[n]
-        bends := item.pose.len() > 0 and item.mesh < joints.len() and joints[item.mesh] > 0
+        # For the shadow map an item goes by the mesh that casts for it, and
+        # one that casts by another mesh casts solid (std.gfx3d.103).
+        stand := map and item.shadow_mesh != none
+        on := if stand then (item.shadow_mesh else item.mesh) else item.mesh
+        bends := item.pose.len() > 0 and on >= 0 and on < joints.len() and joints[on] > 0
         # Handles are small: twelve bits each tell them apart.
-        key := (item.mesh + 1) * 0x10000000000
+        key := (on + 1) * 0x10000000000
             + ((item.texture else -1) + 1) * 0x10000000
             + ((item.normals else -1) + 1) * 0x10000
             + ((item.roughness else -1) + 1) * 0x10
-            + (if item.cutoff > 0.0 then 1 else 0)
+            + (if item.cutoff > 0.0 and not stand then 1 else 0)
             + (if bends then 2 else 0)
             + (if item.shine > 0.0 or item.material() then 4 else 0)
         if not item.clear()
@@ -2723,7 +2732,7 @@ pub fn Scene.plan(
             for n in order if not self.items[n].clear() and self.items[n].casts
         ]
         records.reserve((casting.len() + seen.len()) * INSTANCE_BYTES)
-        for batch in self.batches(casting, joints: joints)
+        for batch in self.batches(casting, joints: joints, map: true)
             map.push(self.run_of(batch, joints, mut records, mut bones, mut starts, placed))
         # Each lamp that casts shadows draws what is within its reach
         # (std.gfx3d.58), also what the sun's map leaves out; without
@@ -2732,7 +2741,7 @@ pub fn Scene.plan(
         points := ordered else self.lamps_in_order()
         for near in self.near_lamps(order, points, placed)
             mut runs := List[Run]()
-            for batch in self.batches(near, joints: joints)
+            for batch in self.batches(near, joints: joints, map: true)
                 runs.push(self.run_of(batch, joints, mut records, mut bones, mut starts, placed))
             lamps.push(runs)
     mut main := List[Run]()
@@ -2816,7 +2825,7 @@ pub fn Scene.plan_kept_into(
         plan.records.reserve((casters.len() + seen.len()) * INSTANCE_BYTES)
         # Which cells of items lie beside each nearer square (std.gfx3d.96).
         beside := if rects.len() > 0 then self.cells_outside(held, rects) else List[bool]()
-        for batch in self.batches(casters, joints: joints)
+        for batch in self.batches(casters, joints: joints, map: true)
             mut near0 := -1
             mut near1 := -1
             mut near2 := -1
@@ -2858,7 +2867,7 @@ pub fn Scene.plan_kept_into(
                     continue
                 near := nears[slot]
                 mut runs := List[Run]()
-                for batch in self.batches(near, joints: joints)
+                for batch in self.batches(near, joints: joints, map: true)
                     runs.push(self.run_kept(
                         batch,
                         joints,
@@ -2982,12 +2991,21 @@ pub fn Scene.square_tally(self, plan Plan, squares int, indices List[int]) str
         for q in 0..plan.map.len()
             run := plan.map[q]
             many := run.in_square(k)
-            mesh := self.items[run.item].mesh
+            mesh := self.cast_mesh(run.item)
             casters += many
             if mesh >= 0 and mesh < indices.len()
                 triangles += many * (indices[mesh] / 3)
         out = "{out}, {k}: {casters} casters {triangles} triangles"
     out
+
+## The number of the mesh the shadow map draws for item `n` (std.gfx3d.103).
+pub fn Scene.cast_mesh(self, n int) int
+    self.items[n].shadow_mesh else self.items[n].mesh
+
+## Whether the shadow map draws item `n` with the holes of a cut-out
+## (std.gfx3d.25): a `shadow_mesh` casts solid.
+pub fn Scene.cast_holed(self, n int) bool
+    self.items[n].shadow_mesh == none and self.items[n].cutoff > 0.0
 
 fn Scene.run_kept(
     self,
@@ -3055,7 +3073,11 @@ fn Scene.run_of(
                 item := self.items[n]
                 # Joints the pose leaves out move nothing.
                 still := identity()
-                for j in 0..item.pose.len().max(joints[item.mesh])
+                mut most := item.pose.len()
+                for on in [item.mesh, item.shadow_mesh else item.mesh]
+                    if on >= 0 and on < joints.len()
+                        most = most.max(joints[on])
+                for j in 0..most
                     for v in (if j < item.pose.len() then item.pose[j].m else still.m)
                         bones.push_f32_le(v)
         if known := placed
@@ -5141,6 +5163,8 @@ pub fn LampKeep.settled(self, lamps List[PointLight], casting int) List[PointLig
 fn Scene.lamp_flag(self, n int) int
     if not self.items[n].casts or self.items[n].alpha < 1.0
         return -1
+    if m := self.items[n].shadow_mesh
+        return (m + 1) * 0x10000000000
     if self.items[n].cutoff <= 0.0
         return 0
     1 + ((self.items[n].texture else -1) + 1) * 4096 + (self.items[n].cutoff * 4095.0)

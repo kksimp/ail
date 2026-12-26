@@ -2360,3 +2360,27 @@ fn main()
     plan := scene.plan_kept(mut placed, order, order, [0], order, rects: rects)
     print("{plan.map[0].in_square(0)} {plan.map[0].in_square(2)}")
 ```
+
+**std.gfx3d.103** — `Instance.shadow_mesh` names a mesh that the shadow map
+draws in place of `mesh`, with the item's place, size and turns, in the sun's
+squares, the lamps' and the rain's. It casts solid, without the `cutoff` test;
+it bends by the item's `pose` when it has joints and moves in the wind as
+`mesh` would. The picture's surface stays `mesh`, so what of it lies inside
+the shadow mesh is in its shadow. The map's squares are fitted to `mesh`'s
+box: what of the shadow mesh reaches outside it may be left out of a square.
+A handle that names no mesh, or one not yet on the card (std.gfx3d.73), casts
+nothing. `casts` false, or no mesh of its own, casts nothing with it.
+`scene.cast_mesh(n)` and `scene.cast_holed(n)` say what item `n` casts with.
+*(ADR 1808)*
+
+```ail rules=std.gfx3d.103
+use std.gfx3d
+
+fn main()
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 5.0), origin, 60.0, 1.0)
+    tree := gfx3d.Instance(mesh: 0, at: origin, color: 0x408040, cutoff: 0.5, shadow_mesh: 1)
+    scene := gfx3d.scene(cam, [tree], 0)
+    print("{scene.cast_mesh(0)} {scene.cast_holed(0)}")
+```
+

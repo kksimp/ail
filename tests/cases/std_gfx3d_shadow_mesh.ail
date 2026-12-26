@@ -1,0 +1,45 @@
+## `Instance.shadow_mesh` casts in the item's own mesh's place, solid even for
+## a cut-out, and the picture's mesh is what it was (std.gfx3d.103).
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn shade(mut r render.Renderer, scene gfx3d.Scene) str ! render.RenderError
+    img := r.render(scene, 128, 128)?
+    # The ground right of the post, and the post's top.
+    "{img.pixel(84, 64)} {img.pixel(64, 64)}"
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    ground := r.add_mesh(gfx3d.box(12.0, 0.2, 12.0))
+    post := r.add_mesh(gfx3d.box(0.6, 2.0, 0.6))
+    wide := r.add_mesh(gfx3d.box(3.0, 0.5, 0.6))
+    clear := r.add_texture(image.Image(width: 1, height: 1, pixels: bytes.from_list([
+        255.to_u8(),
+        255.to_u8(),
+        255.to_u8(),
+        0.to_u8(),
+    ])))
+    mut light := gfx3d.default_light()
+    light.dir = gfx3d.v3(0.0, -1.0, 0.0)
+    light.shadows = true
+    cam := gfx3d.camera(gfx3d.v3(0.0, 10.0, 0.01), gfx3d.v3(0.0, 0.0, 0.0), 40.0, 1.0)
+    items := [
+        gfx3d.Instance(mesh: ground, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0xa0a0a0),
+        gfx3d.Instance(mesh: post, at: gfx3d.v3(0.0, 1.0, 0.0), color: 0x408040),
+    ]
+    mut scene := gfx3d.Scene(camera: cam, items: items, light: light, background: 0)
+    plain := shade(mut r, scene)?
+    scene.items[1].shadow_mesh = wide
+    other := shade(mut r, scene)?
+    print("another shape changes the ground: {plain != other}")
+    # A cut-out whose picture is all holes casts nothing, and solid by its shadow mesh.
+    scene.items[1].texture = clear
+    scene.items[1].cutoff = 0.5
+    cut := shade(mut r, scene)?
+    scene.items[1].shadow_mesh = none
+    print("the shadow mesh casts solid: {cut.split(" ")[0] == other.split(" ")[0]}")
+    print("without it the holes cast nothing: {shade(mut r, scene)?.split(" ")[0] != cut.split(" ")[0]}")
+    print(scene.cast_mesh(1) == post)
+    scene.items[1].shadow_mesh = wide
+    print("{scene.cast_mesh(1) == wide} {scene.cast_holed(1)}")

@@ -2,8 +2,10 @@
 ## cards each, standing over a ground, a shadow map in three steps that reaches
 ## 40 m, a camera that walks a small circle.
 ##
-##     ./ail run tools/job3d/woods.ail [TREES [FRAMES [WIDTH HEIGHT]]]
+##     ./ail run tools/job3d/woods.ail [TREES [FRAMES [WIDTH HEIGHT [WORDS]]]]
 ##
+## With the word `lumps` each crown casts by a few closed blocks in its place
+## (std.gfx3d.103).
 ## Printed: the shadow map's and the card's mean milliseconds, the CPU's, and
 ## the last frame's pixels as one number. `AIL_3D_KEEP=FILE` writes that frame's
 ## bytes (`tools/job3d/apart.py`). `AIL_3D_CLOCKS=1` also prints what each
@@ -66,6 +68,28 @@ fn crown(cards int, mut dice Dice) gfx3d.Mesh
         indices.extend([first, first + 1, first + 2, first, first + 2, first + 3])
     gfx3d.Mesh(positions: positions, normals: normals, indices: indices, uvs: uvs)
 
+## Five closed blocks inside a crown.
+fn lumps() gfx3d.Mesh
+    ball := gfx3d.box(1.3, 1.3, 1.3)
+    mut out := gfx3d.Mesh(positions: [], normals: [], indices: [])
+    for at in [
+        (0.0, 4.6, 0.0),
+        (0.8, 3.7, 0.2),
+        (-0.7, 3.8, 0.5),
+        (0.1, 3.6, -0.8),
+        (-0.2, 3.3, 0.4),
+    ]
+        first := out.positions.len() / 3
+        for i in 0..ball.vertex_count()
+            out.positions.extend([
+                ball.positions[i * 3] + at.0,
+                ball.positions[i * 3 + 1] + at.1,
+                ball.positions[i * 3 + 2] + at.2,
+            ])
+        out.normals.extend(ball.normals)
+        out.indices.extend([first + k for k in ball.indices])
+    out
+
 fn mean(values List[float]) float
     if values.len() == 0
         return 0.0
@@ -83,6 +107,9 @@ fn main() ! render.RenderError
     ground := r.add_mesh(gfx3d.box(120.0, 0.2, 120.0))
     trunk := r.add_mesh(gfx3d.box(0.4, 4.0, 0.4))
     crowns := [r.add_mesh(crown(600, mut dice)) for _ in 0..3]
+    words := if args.len() > 4 then args.slice(4) else []
+    lump := r.add_mesh(lumps())
+    cast := if words.contains("lumps") then lump else none
     mut items := [gfx3d.Instance(
         mesh: ground,
         at: gfx3d.v3(0.0, -0.1, 0.0),
@@ -101,6 +128,7 @@ fn main() ! render.RenderError
             turn: dice.next() * 6.28,
             texture: picture,
             cutoff: 0.5,
+            shadow_mesh: cast,
         ))
     mut light := gfx3d.default_light()
     light.shadows = true

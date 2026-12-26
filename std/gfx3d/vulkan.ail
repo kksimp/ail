@@ -3771,7 +3771,12 @@ fn Vulkan.record_map(mut self, squares List[gfx3d.ShadowStep], scene gfx3d.Scene
                     run = self.planned.map[q]
                 else
                     run = self.planned.lamps[part.lamp][q]
-                item_mesh := scene.items[run.item].mesh
+                item_mesh := scene.cast_mesh(run.item)
+                # A shadow mesh that is not on the card casts nothing.
+                if item_mesh < 0
+                    or item_mesh >= self.loaded.len()
+                    or self.loaded[item_mesh].count <= 0
+                    continue
                 wanted_streams := if run.bends then 6 else 5
                 if item_mesh != on_mesh or wanted_streams != streams
                     on_mesh = item_mesh
@@ -3793,7 +3798,7 @@ fn Vulkan.record_map(mut self, squares List[gfx3d.ShadowStep], scene gfx3d.Scene
                 many := run.in_square(part.step)
                 if many == 0
                     continue
-                holes := scene.items[run.item].cutoff > 0.0
+                holes := scene.cast_holed(run.item)
                 mut chosen := if holes then made.map_cut_pipeline else made.map_pipeline
                 if run.bends
                     chosen = made.bent[(if holes then 1 else 0)]

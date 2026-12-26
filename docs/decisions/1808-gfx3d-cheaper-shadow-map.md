@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-12-26
 - Decided by: AI (delegated, ADR 0076)
-- Spec: std.gfx3d.96
+- Spec: std.gfx3d.96, std.gfx3d.103
 
 ## Context
 
@@ -21,8 +21,16 @@ shader once for each square, though only the farthest one shows it.
   square draws the first of them: one set of records, no more draws. The
   cells of items (std.gfx3d.11) answer for a cell wholly beside a square.
 - No setting: the picture is the same.
+- **`Instance.shadow_mesh`** (std.gfx3d.103): the map draws that mesh in
+  place of the item's, always solid. A wood's cut-out leaves are the dearest
+  thing in the map and a shadow's edge is several texels soft, so a few
+  closed lumps give much the same shadow for a fraction of the triangles.
 
 ## Rejected
 
+- **An item that only casts** (the smaller step the issue offered): the
+  program would keep twice the items in step, and each is placed and culled.
+- **Cut-outs in the shadow mesh:** the see-through test is the cost this is
+  there to drop.
 - **A list of draws for each square:** records written up to once a square,
   for the same triangles drawn.
