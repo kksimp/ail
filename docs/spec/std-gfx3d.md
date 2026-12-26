@@ -57,7 +57,9 @@ the CPU's; inside a face the colors agree within 2 in 255. *(ADR 1692)*
 On a GPU that draws in tiles (every Apple chip) the 4 samples of a frame that no
 later pass reads are kept in the tiles' own memory and take none of the
 machine's, 64 MB at 1920 by 1080; the picture is the same. `AIL_3D_TILE_MEMORY=0`
-turns that off, for comparison.
+turns that off, for comparison. When `render.open()` gives the CPU because
+Metal or Vulkan refused, `renderer.refused()` is what it said, and empty
+otherwise.
 
 **std.gfx3d.9** — `use std.gfx3d.viewport`: `new(id, w, h)` is a view in a
 `std.app` window. `node(ops)` is the canvas to put in the tree, with `ops` drawn

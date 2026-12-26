@@ -61,17 +61,30 @@ pub struct Renderer
     ## The handles of meshes that still hold the bytes `gfx3d.prepared` wrote
     ## (std.gfx3d.75): dropped once the GPU has them.
     waiting List[int] = []
+    ## Why `open` did not take the GPU, empty when it did or was not asked to.
+    no_gpu str = ""
 
 ## The GPU when there is one std.gfx3d supports, else the CPU. `AIL_3D=software`
-## picks the CPU.
+## picks the CPU. When a GPU was tried and refused, `refused()` says why.
 pub fn open() Renderer
     if (env.get("AIL_3D") else "") == "software"
         return software()
-    open_gpu() else software()
+    made := open_gpu() else err
+        mut soft := software()
+        soft.no_gpu = err.why
+        return soft
+    made
 
 ## The CPU rasteriser.
 pub fn software() Renderer
     Renderer(meshes: [], textures: [], gone: Map[int, bool](), gpu: none, vk: none, last: none)
+
+## Why `open` gave the CPU though a GPU was asked for: what Metal or Vulkan
+## said. Empty when the renderer is the GPU's, or the CPU's by choice
+## (`software()`, `AIL_3D=software`). A game shows or logs it, since the CPU
+## draws the same picture many times slower.
+pub fn Renderer.refused(self) str
+    self.no_gpu
 
 ## The GPU, or an error that says why there is none.
 pub fn open_gpu() Renderer ! RenderError
