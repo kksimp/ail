@@ -1,0 +1,59 @@
+## A mesh kept for picking alone picks what the whole one does, bent or not,
+## and a renderer asked to save memory answers as before (std.gfx3d.138).
+
+use std.gfx3d
+use std.gfx3d.render
+use std.gfx3d.soft
+
+fn picked(meshes List[gfx3d.Mesh], scene gfx3d.Scene) List[int]
+    [
+        soft.pick(
+            meshes,
+            scene,
+            (i % 16).to_float() * 4.0 + 2.0,
+            (i / 16).to_float() * 4.0 + 2.0,
+            64,
+            64,
+        ) else -1
+        for i in 0..256
+    ]
+
+fn main() ! render.RenderError
+    mut ball := gfx3d.box(1.0, 1.0, 1.0)
+    mut bent := gfx3d.box(0.6, 0.6, 0.6)
+    for i in 0..bent.vertex_count()
+        bent.joints.extend([i % 2, 0, 0, 0])
+        bent.weights.extend([1.0, 0.0, 0.0, 0.0])
+    cam := gfx3d.camera(gfx3d.v3(0.0, 1.0, 4.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    mut up := gfx3d.identity()
+    up.m[13] = 0.8
+    pose := [gfx3d.identity(), up]
+    items := [
+        gfx3d.Instance(mesh: 0, at: gfx3d.v3(-0.8, 0.0, 0.0), color: 0xff0000),
+        gfx3d.Instance(mesh: 1, at: gfx3d.v3(0.8, 0.0, 0.0), color: 0x00ff00, pose: pose),
+    ]
+    scene := gfx3d.scene(cam, items, 0)
+    whole := [ball, bent]
+    less := [ball.for_picking(), bent.for_picking()]
+    print("kept no normals: {less[0].normals.len() == 0 and less[1].joints.len() > 0}")
+    print("picks the same: {picked(whole, scene) == picked(less, scene)}")
+    print("and something: {picked(less, scene).any(|n| n == 0) and picked(less, scene).any(|n| n == 1)}")
+    # A mesh with heights of its own is picked where the wind has it.
+    mut tall := gfx3d.box(0.3, 1.6, 0.3)
+    tall.sway = [tall.positions[i * 3 + 1] + 0.8 for i in 0..tall.vertex_count()]
+    mut windy := gfx3d.scene(
+        cam,
+        [gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xffffff, sway: 0.6)],
+        0,
+    )
+    windy.wind = gfx3d.v3(1.0, 0.0, 0.0)
+    print("in the wind too: {picked([tall], windy) == picked([tall.for_picking()], windy) and tall.for_picking().stemmed()}")
+    print("same box: {less[0].bounds() == ball.bounds()}")
+    mut r := render.software()
+    _ := r.add_mesh(ball)
+    _ := r.add_mesh(bent)
+    before := r.render(scene, 64, 64)?
+    r.save_memory()
+    again := r.render(scene, 64, 64)?
+    print("software keeps what it draws from: {before.pixels == again.pixels}")
+    print("pick on it: {r.pick(scene, 14.0, 32.0, 64, 64) else -1}")

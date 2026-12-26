@@ -369,6 +369,22 @@ pub fn Mesh.skinned(self) bool
     n := self.vertex_count() * 4
     n > 0 and self.joints.len() == n and self.weights.len() == n
 
+## The mesh with only what picking and the check of what is in view read
+## (std.gfx3d.138): its points and triangles, the joints and weights of one that
+## bends, the heights the wind sways it by and its solid box. It has no normals, uvs or colors, so it is for no
+## renderer to draw.
+pub fn Mesh.for_picking(self) Mesh
+    Mesh(
+        positions: self.positions,
+        normals: [],
+        indices: self.indices,
+        joints: self.joints,
+        weights: self.weights,
+        sway: self.sway,
+        flutter: self.flutter,
+        solid: self.solid,
+    )
+
 ## One more than the highest joint the mesh names, 0 for one without joints.
 pub fn Mesh.joint_count(self) int
     if not self.skinned()
@@ -412,15 +428,17 @@ pub fn Mesh.posed(self, pose List[Mat4]) Mesh
             m[1] * x + m[5] * y + m[9] * z + m[13],
             m[2] * x + m[6] * y + m[10] * z + m[14],
         ])
-        a := self.normals[i * 3]
-        b := self.normals[i * 3 + 1]
-        c := self.normals[i * 3 + 2]
-        n := v3(
-            m[0] * a + m[4] * b + m[8] * c,
-            m[1] * a + m[5] * b + m[9] * c,
-            m[2] * a + m[6] * b + m[10] * c,
-        ).unit()
-        normals.extend([n.x, n.y, n.z])
+        # A mesh kept for picking alone has none (std.gfx3d.138).
+        if self.normals.len() == self.positions.len()
+            a := self.normals[i * 3]
+            b := self.normals[i * 3 + 1]
+            c := self.normals[i * 3 + 2]
+            n := v3(
+                m[0] * a + m[4] * b + m[8] * c,
+                m[1] * a + m[5] * b + m[9] * c,
+                m[2] * a + m[6] * b + m[10] * c,
+            ).unit()
+            normals.extend([n.x, n.y, n.z])
         if runs
             d := self.strands[i * 3]
             e := self.strands[i * 3 + 1]

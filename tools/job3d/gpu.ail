@@ -4465,6 +4465,53 @@ fn replacing(mut gpu render.Renderer) ! render.RenderError
     gpu.render_shared(scene, 64, 64, target)?
     gpu.unshare(target)
 
+## A renderer asked to save memory draws the same picture and picks the same
+## item, also after a mesh and a picture are replaced (std.gfx3d.138).
+fn lean() ! render.RenderError
+    mut kept := render.open_gpu()?
+    mut less := render.open_gpu()?
+    less.save_memory()
+    board := gfx3d.box(2.0, 2.0, 0.2)
+    pix := image.Image(
+        width: 2,
+        height: 2,
+        pixels: b"\xff\x00\x00\xff\x00\xff\x00\xff\x00\x00\xff\xff\xff\xff\xff\xff",
+    )
+    _ := kept.add_mesh(board)
+    _ := less.add_mesh(board)
+    paint := kept.add_texture(pix)
+    _ := less.add_texture(pix)
+    cam := gfx3d.camera(gfx3d.v3(1.0, 1.0, 4.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    items := [gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xffffff, texture: paint)]
+    scene := gfx3d.scene(cam, items, 0x102030)
+    mut same := true
+    for f in 0..3
+        same = same and kept.render(scene, 64, 64)?.pixels == less.render(scene, 64, 64)?.pixels
+    found := less.pick(scene, 32.0, 32.0, 64, 64) else -1
+    print("saving memory: the same picture {same}, picked {found == 0}")
+    other := gfx3d.box(1.0, 2.5, 0.2)
+    kept.update_mesh(0, other)?
+    less.update_mesh(0, other)?
+    a := kept.render(scene, 64, 64)?
+    b := less.render(scene, 64, 64)?
+    print("saving memory: a replaced mesh the same {a.pixels == b.pixels}")
+    # A mesh with heights of its own, which the wind sways it by.
+    mut stem := gfx3d.box(0.3, 1.6, 0.3)
+    stem.sway = [stem.positions[i * 3 + 1] + 0.8 for i in 0..stem.vertex_count()]
+    grown := kept.add_mesh(stem)
+    _ := less.add_mesh(stem)
+    mut windy := gfx3d.scene(
+        cam,
+        [gfx3d.Instance(mesh: grown, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x60c060, sway: 0.6)],
+        0x102030,
+    )
+    windy.wind = gfx3d.v3(1.0, 0.0, 0.0)
+    same = true
+    for f in 0..3
+        windy.time = f.to_float() * 0.4
+        same = same and kept.render(windy, 64, 64)?.pixels == less.render(windy, 64, 64)?.pixels
+    print("saving memory: the same in the wind {same}")
+
 fn main() ! render.RenderError
     mut gpu := render.open_gpu()?
     print(gpu.backend())
@@ -4512,6 +4559,7 @@ fn main() ! render.RenderError
     lamplit(mut gpu, mut cpu)?
     stood_in(mut gpu, mut cpu)?
     packed_pictures()?
+    lean()?
     lamp_shadowed(mut gpu, mut cpu)?
     haloed(mut gpu, mut cpu)?
     reflected(mut gpu, mut cpu)?
