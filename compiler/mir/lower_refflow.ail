@@ -21,26 +21,43 @@ fn Lower.settle_arg_copies(mut self)
     mut at := Map[str, int]()
     for k in 0..self.funcs.len()
         at[self.funcs[k].name] = k
-    own_refs := watch.refs
-    own_params := watch.params
+    before := RefSets(refs: watch.refs, params: watch.params, own: watch.own)
     self.follow_ref_writes()
     celled := self.types_in_cells()
     for c in watch.copies
         k := at.get(c.fun) else continue
         if c.owner == "" or celled.contains(c.owner) or celled.contains("*")
-            mut near := own_refs.get(c.fun) else []
-            mut all := watch.refs.get(c.fun) else []
-            if c.owner == ""
-                near.extend(own_params.get(c.fun) else [])
-                all.extend(watch.params.get(c.fun) else [])
-            if all.any(|w| self.may_hold(c, w))
-                if self.changed_in_use(self.funcs[k], c, near.any(|w| self.may_hold(c, w)))
+            if self.copy_needed(k, c, before)
+                continue
+            if c.either
+                mut other := c
+                other.own = not c.own
+                if self.copy_needed(k, other, before)
                     continue
         for b in 0..self.funcs[k].blocks.len()
             for j in 0..self.funcs[k].blocks[b].insts.len()
                 if self.funcs[k].blocks[b].insts[j].dst == c.id
                     mut i := inst(c.id, "copy", [self.funcs[k].blocks[b].insts[j].a])
                     self.funcs[k].blocks[b].insts[j] = i
+
+## The writes that each function makes itself, before those of its calls are added.
+struct RefSets
+    refs Map[str, List[RefWrite]]
+    params Map[str, List[RefWrite]]
+    own Map[str, List[RefWrite]]
+
+## Whether something writes the source of the copy `c`, made in function `k`, while the copy is in use.
+fn Lower.copy_needed(self, k int, c ArgCopy, before RefSets) bool
+    mut near := (if c.own then before.own.get(c.fun) else before.refs.get(c.fun)) else []
+    mut all := (if c.own then watch.own.get(c.fun) else watch.refs.get(c.fun)) else []
+    if c.owner == "" and not c.own
+        near.extend(before.params.get(c.fun) else [])
+        all.extend(watch.params.get(c.fun) else [])
+    all.any(|w| self.may_hold(c, w)) and self.changed_in_use(
+        self.funcs[k],
+        c,
+        near.any(|w| self.may_hold(c, w)),
+    )
 
 ## The structs and enums that some `ref` of the program holds: only there can a read-only `self` change while its
 ## method runs. "*" when a `ref` holds something else that has methods.
@@ -169,6 +186,9 @@ fn gives_part(i Inst, t Ty) bool
             # The result of a function is a value of its own.
             if not i.name.starts_with("rt.")
                 return false
+            # The address of the bytes themselves.
+            if i.name == "rt.nn_u8s_at"
+                return true
         "icall" => return false
         _ => false
     match t
@@ -185,26 +205,47 @@ fn Lower.inst_writes(self, f Func, i Inst, c ArgCopy, direct bool) bool
         "store" | "set" | "stx" | "vstx" | "lstore" | "prim" => return direct
         "call" =>
             if i.name.starts_with("rt.")
-                return direct
+                return direct and not makes_or_reads_text(f, i)
         "icall" => false
         _ => return false
-    for w in watch.refs.get(if i.op == "icall" then ANY_FN else i.name) else []
-        if self.may_hold(c, w)
-            return true
+    if not c.own
+        for w in watch.refs.get(if i.op == "icall" then ANY_FN else i.name) else []
+            if self.may_hold(c, w)
+                return true
+    if not watch.params.contains(i.name)
+        return false
     for k in 0..i.argc()
-        p := watch.passes.get("{f.name}|{i.arg(k)}") else continue
+        p := watch.pass_of(f.name, i, k) else continue
         # What a `mut` parameter names is apart from the read-only `self` (own.excl.4).
-        if not p.shared and c.owner != ""
+        if p.who == Holder.Caller and c.owner != ""
+            continue
+        if (p.who == Holder.Nobody) != c.own
             continue
         for w in watch.params.get(i.name) else []
             if self.may_hold(c, through(w, p))
                 return true
     false
 
+## Whether the runtime call `i` can't write an object the program had before: it makes a new one, or it takes
+## only values with nothing to write (the comparison of two texts in `xs.any(|x| x.name == key)`).
+fn makes_or_reads_text(f Func, i Inst) bool
+    if i.name == "rt.list_new" or i.name == "rt.obj_new"
+        return true
+    for k in 0..i.argc()
+        a := i.arg(k)
+        if a < 0 or a >= f.vals.len()
+            return false
+        match f.vals[a]
+            Str | Bool | Float | F32 | Char | Unit => continue
+            _ => return false
+    true
+
 ## Whether the object that `w` writes may be inside the argument that `c` copies: its type is, and it
 ## is kept in the same field, or in a field of the argument's own. A `whole` write is of the list or struct that
 ## lies in the field itself.
 fn Lower.may_hold(self, c ArgCopy, w RefWrite) bool
+    if c.own and c.root != "" and w.root != "" and c.root != w.root
+        return false
     if w.whole and c.fields.any(|f| self.same_field(f, w.field) or self.owner_in(f, w.ty))
         return true
     mut all := List[Ty]()
