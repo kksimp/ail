@@ -32,6 +32,14 @@ a number of triangles.
 - **Linings.** Where a cloth has two faces closer than the first limit and 1/400 of the height, the inner one goes, or it
   would come through the outer one. An opaque item is drawn from both sides, so the outer face shows from inside too. A
   see-through item (alpha below 1) shows front faces only and then has no inside.
+- **What lies under.** A trial on six outfits showed dark slits in a gown: its lining, a loose part, lay 5 to 7 mm
+  inside, over the 1/400 that counts as one cloth, so it stayed and came through. Two loose parts closer than two
+  pixels can't be told apart at a level and each may be off by one, so there the lining goes, and so does what lies
+  hidden under another part: an arm in a sleeve, a skirt under an apron. Fewer triangles, too: the gown went from 2,905
+  to 2,133 for 113 pixels and from 1,614 to 1,121 for 41. Only different loose parts count, so a finger or a board
+  keeps both sides.
+- **One outfit, many people.** `Coarse.laid_on` puts a level on another mesh with the same vertices, so a crowd in
+  the same clothes needs the slow work once.
 - **The same everywhere.** One thread, ties by place in the mesh.
 
 ## Measured
@@ -54,4 +62,6 @@ of triangles, and `tools/job3d/coarser.py` gives the distance of the outlines in
   beside the outline; moved less, it came through the front.
 - **Merging the two faces of a cloth into one sheet.** A lining often covers a part of the cloth only, and its rim left
   holes and dark patches.
+- **Holding each surface off the next while edges collapse.** Every step would ask what lies near, and both surfaces
+  would keep triangles for a gap that nobody sees. Leaving out what is hidden is quicker and coarser.
 - **Only a number of triangles.** It says nothing about what is seen, and the size is what `detail.Kind` already knows.
