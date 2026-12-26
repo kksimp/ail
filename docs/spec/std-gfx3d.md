@@ -2325,3 +2325,24 @@ writes the triangles last to first behind the indices, 4 bytes an index more:
 a device that draws cut-outs' depth first (std.gfx3d.25) needs them for a mesh
 drawn with a cut-off, and for a mesh without them makes them in the frame that
 first draws it so. The picture is the same either way. *(ADR 1736, ADR 1791)*
+
+**std.gfx3d.94** — `std.gfx3d.probes` holds light that has bounced. `grid(origin,
+spacing, nx, ny, nz)` is a box of evenly spaced probes and `probes(grids)` the
+probes of at most 4 boxes. `world(meshes, scene)` is what their rays meet: the
+scene's items that are not see-through, posed or swaying; build it again when
+one of them moves. `fill(world, scene, most)` traces up to `most` waiting
+probes under the scene's sun, sky, lamps and glows, and `settle(dt)` moves what
+is shown towards what was traced: call both, as light bounces from what is
+shown. `trace` changes nothing, so it can run in a task, and `put` takes its
+result. `changed(lo, hi)` makes the probes within two spacings of that box wait
+again and the rest of their boxes even out after them; `changed_all` after the
+sun moved; `order(camera)` puts those the camera sees first. A probe is mixed
+with the scene's ambient light until traced 8 times (`ready()` is how much is
+shown, from 0 to 1) and rests after 32 passes. `save()` is what is shown as
+bytes, and `load(bytes)` gives the probes back, or `none`. A renderer takes a
+copy with `add_probes`, `update_probes` replaces it, and `Scene.probes` names
+it: where a box holds a place (up to half a spacing past its outer probes,
+fading out over the next), the probes' light stands in for the ambient light of
+lit items, items with a shader included. A scene without probes is drawn as
+before. *(ADR 1806)*
+

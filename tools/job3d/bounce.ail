@@ -1,6 +1,9 @@
 ## The cost of light probes (std.gfx3d.94): a room with a window, drawn off
 ## screen with and without them at 1080p and 1440p, and the time to fill them.
-## Run: `./ail run tools/job3d/bounce.ail`. No window opens.
+## On Apple chips it also gives the time between frames drawn as a window's
+## are: into three shared surfaces with no copy back, the next recorded while
+## the last is drawn. Stops if there is no graphics card. No window opens.
+## Run: `./ail run tools/job3d/bounce.ail`.
 use std.gfx3d
 use std.gfx3d.probes
 use std.gfx3d.render
@@ -13,6 +16,9 @@ fn main() ! render.RenderError
     cube := gfx3d.box(1.0, 1.0, 1.0)
     mut r := render.open_gpu()?
     print(r.backend())
+    if r.backend() == "software"
+        print("no graphics card: nothing measured")
+        return
     m := r.add_mesh(cube)
     c := 0xd8d0c0
     items := [
@@ -67,3 +73,18 @@ fn main() ! render.RenderError
                     best = best.min(ms)
             gpu_ms := if tm := r.timings() then tm.gpu_ms else none
             print("{w}x{h} probes {with_}: {best} ms a frame with read back, {gpu_ms} ms on the card")
+            mut targets := []
+            for _ in 0..3
+                made := r.shared(w, h) else break
+                targets.push(made)
+            if targets.len() == 3
+                mut walls := List[float]()
+                for frame in 0..130
+                    t = time.mono_ns()
+                    r.render_shared(scene, w, h, targets[frame % 3], ahead: true)?
+                    if frame >= 30
+                        walls.push((time.mono_ns() - t).to_float() / 1.0e6)
+                walls.sort()
+                print("{w}x{h} probes {with_}: {walls[walls.len() / 2]} ms between frames as a window's")
+            for target in targets
+                r.unshare(target)
