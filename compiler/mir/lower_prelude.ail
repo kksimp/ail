@@ -17,43 +17,44 @@ struct Lazy
     ## Their top-level names, which every module sees (`Json`,
     ## `parse_json`).
     names Set[str]
+    ## `PRELUDE_PREFIX` when the root module declares one of those names (or a trait of the prelude's modules): the
+    ## prelude is then a module of its own, so each file keeps its own (mod.unit.6). Else "", the root's.
+    prefix str
+    traits Set[str]
+    ## The root module's own top-level names, when `prefix` is set.
+    root Set[str]
+    ## The keys of the modules' own items with a name of the prelude's: there the name is theirs.
+    own Set[str]
+
+## Before the prelude's names when it is a module of its own. No directory a program can `use` has this name.
+PRELUDE_PREFIX := "@prelude."
+
+## `s` with the prelude's names as a program writes them.
+fn shown_prelude(s str) str
+    if s.contains(PRELUDE_PREFIX) then s.replace(PRELUDE_PREFIX, "") else s
 
 struct Held
     problems List[Problem]
     file int
 
 fn new_lazy(from int) Lazy
-    Lazy(from: from, fns: {}, held: {}, names: Set[str]())
-
-## The sources without the prelude's when the program's root module declares
-## a struct or enum the prelude's modules declare too (a program's own `Json`): its name
-## wins, as it does in the interpreter, where the prelude's types are in a
-## module of their own.
-fn shadow_free(input List[Source], lazy int) List[Source]
-    if lazy >= input.len()
-        return input
-    mut user := Set[str]()
-    for k in 0..lazy
-        # Only the root module's: the prelude is a source of the root module.
-        if input[k].module != input[lazy].module
-            continue
-        for s in input[k].prog.structs
-            user.add(s.name)
-        for e in input[k].prog.enums
-            user.add(e.name)
-    for k in lazy..input.len()
-        for s in input[k].prog.structs
-            if user.contains(s.name)
-                return input[..lazy]
-        for e in input[k].prog.enums
-            if user.contains(e.name)
-                return input[..lazy]
-    input
+    Lazy(
+        from: from,
+        fns: {},
+        held: {},
+        names: Set[str](),
+        prefix: "",
+        traits: Set[str](),
+        root: Set[str](),
+        own: Set[str](),
+    )
 
 ## Record the quiet sources' top-level names.
 fn Lower.note_lazy_names(mut self, srcs List[Source])
-    for k in lazy.from..srcs.len()
-        p := srcs[k].prog
+    for src in srcs
+        if not src.is_prelude()
+            continue
+        p := src.prog
         for s in p.structs
             lazy.names.add(s.name)
         for e in p.enums
@@ -61,11 +62,51 @@ fn Lower.note_lazy_names(mut self, srcs List[Source])
         for f in p.fns
             if f.owner == none
                 lazy.names.add(f.name)
+        for t in p.traits
+            lazy.traits.add(t.name)
+    if lazy.names.is_empty()
+        return
+    mut root := Set[str]()
+    for src in srcs
+        if src.is_prelude()
+            continue
+        for n in top_names(src.prog)
+            if src.module == ""
+                root.add(n)
+            if lazy.names.contains(n)
+                lazy.own.add(if src.module == "" then n else "{src.module}.{n}")
+    for n in root
+        if lazy.names.contains(n) or lazy.traits.contains(n)
+            lazy.prefix = PRELUDE_PREFIX
+            lazy.root = root
+            return
+
+## Whether this is the prelude's text. The sources of a derive generator's program are quiet too, but not the prelude's.
+fn Source.is_prelude(self) bool
+    self.path == "<prelude>"
+
+fn top_names(p ast.Program) List[str]
+    mut out := [f.name for f in p.fns if f.owner == none and f.within == ast.Within.TopLevel]
+    out.extend([s.name for s in p.structs])
+    out.extend([e.name for e in p.enums])
+    out.extend([t.name for t in p.traits])
+    out.extend([c.name for c in p.consts])
+    out
+
+## Whether `name` in this file is the prelude's though the root module has its own: a derive generator writes `Json`, and its job `TypeInfo`.
+fn Lower.prelude_first(self, name str) bool
+    lazy.prefix != ""
+        and prefix == ""
+        and lazy.names.contains(name)
+        and file_paths[file].starts_with("gen:")
 
 ## The key of a top-level name not found in this module: the prelude's,
 ## when it has one (ADR 0808).
 fn Lower.prelude_key(self, name str) str?
-    if prefix != "" and lazy.names.contains(name) then name else none
+    hidden := lazy.own.contains("{prefix}{name}") and not self.prelude_first(name)
+    if (prefix != "" or lazy.prefix != "")
+        and not hidden
+        and lazy.names.contains(name) then "{lazy.prefix}{name}" else none
 
 ## Hold the problems declaring function `key` reported since `before`, when
 ## its source is quiet.

@@ -326,7 +326,7 @@ fn lower_unoptimized(
     mut m Module,
 ) FlatRound ! Problems
     # type.distinct.7: distinct types are their bases in native code (lower_distinct.ail).
-    srcs := with_error_owners(shadow_free(erase_distinct(input), lazy))
+    srcs := with_error_owners(erase_distinct(input))
     mut l := Lower(
         path: srcs[0].path,
         file_paths: [src.path for src in srcs],
@@ -430,7 +430,7 @@ fn lower_unoptimized(
     l.note_lazy_names(srcs)
     for src in srcs
         l.file_aliases.push(aliases_of(src.prog))
-        l.file_prefix.push(if src.module == "" then "" else "{src.module}.")
+        l.file_prefix.push(if src.is_prelude() then l.lazy.prefix else if src.module == "" then "" else "{src.module}.")
     l.share_gen_aliases(srcs)
     if r := rt
         l.declare_all(r, "rt.")
@@ -608,7 +608,7 @@ fn Lower.lower_rt(mut self, r ast.Program)
     self.is_rt = false
 
 fn Lower.problem(mut self, pos ast.Pos, message str)
-    self.problems.push(Problem(rule: "native.subset.1", pos: pos, message: message))
+    self.problems.push(Problem(rule: "native.subset.1", pos: pos, message: shown_prelude(message)))
 
 fn Lower.declare_all(mut self, prog ast.Program, pre str)
     for c in prog.consts
@@ -2197,7 +2197,8 @@ fn Lower.lower_call(mut self, callee ast.Expr, args List[ast.Arg], pos ast.Pos) 
                 self.fn_failed = true
                 return none
             mut key := "{self.prefix}{name}"
-            if not self.sigs.contains(key) and not self.bad.contains(key)
+            if self.prelude_first(name)
+                or (not self.sigs.contains(key) and not self.bad.contains(key))
                 key = prelude_key(name) else key
             if self.bad.contains(key)
                 release(key)
@@ -2592,7 +2593,7 @@ fn Lower.module_name(self, e ast.Expr) str?
 ## Whether `e` names module `m` (not a local or a field of that name).
 fn Lower.is_module(self, e ast.Expr, m str) bool
     match e
-        Name(n, _) => (n == m or std_alias(n) == m) and not self.is_value(n)
+        Name(n, _) => (std_alias(n) else n) == m and not self.is_value(n)
         _ => false
 
 ## An empty list typed by its first `push` (type.coll.6): the variable takes

@@ -85,6 +85,9 @@ fn Lower.declare_traits(mut self, prog ast.Program)
         for m in t.methods
             traits.decls["{key}.{prog.fns[m].name}"] = TraitMethod(f: prog.fns[m], pre: prefix)
     for imp in prog.impls
+        # The trait's defaults, listed with the `impl` itself (lower_default.ail).
+        if imp.trait_name.starts_with("=")
+            continue
         key := self.trait_key(imp.trait_name)
         if imp.target.params != none
             continue
@@ -119,10 +122,17 @@ fn Lower.impl_ty(self, s str) Ty
 
 ## The key of a trait named here, as in `type_key`.
 fn Lower.trait_key(self, name str) str
+    if k := name.strip_prefix("=")
+        return k
     parts := name.split(".")
     if parts.len() > 1
         if m := aliases.get(parts[0])
             return "{m}.{parts[1..].join(".")}"
+    if prefix == ""
+        and lazy.prefix != ""
+        and lazy.traits.contains(name)
+        and not lazy.root.contains(name)
+        return "{lazy.prefix}{name}"
     "{prefix}{name}"
 
 ## The trait of an `any T` type.

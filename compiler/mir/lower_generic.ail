@@ -84,7 +84,7 @@ fn Lower.declare_generic_enum(mut self, e ast.EnumDecl)
 ## is one (it is declared per instance, not now).
 fn Lower.declare_generic_fn(mut self, f ast.FnDecl, pre str) bool
     if o := f.owner
-        if gen.types.contains("{pre}{o.name}")
+        if gen.types.contains(self.owner_of(o.name, pre))
             gen.fns[fn_key(f, pre)] = GenFn(decl: f, file: file)
             return true
         if f.generics.len() > 0
@@ -119,11 +119,12 @@ fn Lower.generic_type_key(self, name str) str?
         key := "{m}.{parts[1..].join(".")}"
         return if gen.types.contains(key) then key else none
     key := "{prefix}{name}"
-    if gen.types.contains(key)
+    first := self.prelude_first(name)
+    if gen.types.contains(key) and not first
         return key
     # A prelude type named in a module (`Heap[int]()` in module `m`, #2218),
     # unless the module declares its own type of that name (`struct Grid`).
-    if structs.contains(key) or enums.contains(key)
+    if not first and (structs.contains(key) or enums.contains(key))
         return none
     k := prelude_key(name)?
     if gen.types.contains(k) then k else none
@@ -141,9 +142,10 @@ fn Lower.generic_fn_key(self, name str) str?
     if self_ty != "" and sigs.contains("{self_ty}.{name}")
         return none
     key := "{prefix}{name}"
-    if gen.fns.contains(key)
+    first := self.prelude_first(name)
+    if gen.fns.contains(key) and not first
         return key
-    if sigs.contains(key)
+    if sigs.contains(key) and not first
         return none
     k := prelude_key(name)?
     if gen.fns.contains(k) then k else none
@@ -1004,94 +1006,6 @@ fn program_fns(prog ast.Program) List[ast.FnDecl]
                     out.push(f)
     out
 
-## The default methods of a trait declared in another file (`impl app.App
-## for Todo`) become methods of the impl's own program, so `program_fns`
-## finds them (trait.decl.2). A default is lowered in the impl's file, so it
-## sees the names of that file.
-fn share_trait_defaults(srcs List[Source]) List[Source]
-    mut out := List[Source]()
-    for k in 0..srcs.len()
-        mut prog := srcs[k].prog
-        mut fns := prog.fns
-        mut impls := prog.impls
-        for ii in 0..impls.len()
-            im := impls[ii]
-            tname := im.trait_name.split(".").last() else im.trait_name
-            mut local := false
-            for t in prog.traits
-                if t.name == tname
-                    local = true
-            if local
-                continue
-            mut defined := Set[str]()
-            for m in im.methods
-                defined.add(fns[m].name)
-            mut methods := im.methods
-            for j in 0..srcs.len()
-                if j == k
-                    continue
-                for t in srcs[j].prog.traits
-                    if t.name != tname
-                        continue
-                    alias := use_alias(prog, srcs[j].module)
-                    tys := decl_type_names(srcs[j].prog)
-                    for m in t.methods
-                        mut f := srcs[j].prog.fns[m]
-                        if f.body != none and not defined.contains(f.name)
-                            defined.add(f.name)
-                            # Its signature names the trait file's types
-                            # (`List[Measure]`): qualify them for this file.
-                            f.params = [qualify_param(p, tys, alias) for p in f.params]
-                            if r := f.ret
-                                f.ret = qualify_ty(r, tys, alias)
-                            # Its index is of the trait's file; here it is a method of this `impl`.
-                            f.within = ast.Within.InImpl(ii)
-                            fns.push(f)
-                            methods.push(fns.len() - 1)
-            mut im2 := im
-            im2.methods = methods
-            impls[ii] = im2
-        prog.fns = fns
-        prog.impls = impls
-        out.push(Source(module: srcs[k].module, path: srcs[k].path, text: srcs[k].text, prog: prog))
-    out
-
-## The name `prog` calls module `module` by: its `use` alias, else the
-## last part of its path.
-fn use_alias(prog ast.Program, module str) str
-    last := module.split(".").last() else module
-    for u in prog.uses
-        tail := u.path.last() else continue
-        if tail.name == last
-            if a := u.alias
-                return a.name
-    last
-
-## The structs and enums `prog` declares.
-fn decl_type_names(prog ast.Program) Set[str]
-    mut out := Set[str]()
-    for d in prog.structs
-        out.add(d.name)
-    for d in prog.enums
-        out.add(d.name)
-    out
-
-fn qualify_param(p ast.Param, tys Set[str], alias str) ast.Param
-    mut q := p
-    q.ty = qualify_ty(p.ty, tys, alias)
-    q
-
-## `t` with each type of `tys` it names written `alias.Name`.
-fn qualify_ty(t ast.TypeRef, tys Set[str], alias str) ast.TypeRef
-    mut q := t
-    match t.shape
-        Named(n, args) =>
-            name := if tys.contains(n) then "{alias}.{n}" else n
-            q.shape = ast.TypeShape.Named(name, [qualify_ty(a, tys, alias) for a in args])
-        Optional(inner) => q.shape = ast.TypeShape.Optional(qualify_ty(inner, tys, alias))
-        _ => return t
-    q
-
 ## The built-in types an `impl` may be for (trait.impl.1): their methods
 ## are keyed `int.m`, `List.m`, without a module prefix.
 BUILTIN_OWNERS := ["int", "float", "bool", "str", "List"]
@@ -1103,11 +1017,19 @@ fn owner_key(name str, pre str) str
 ## `owner_key` of an owner written through an imported module (`impl T for shapes.Rect`): the
 ## type's own module, not this file's (#3037).
 fn Lower.owner_of(self, name str, pre str) str
+    # A key as it is (lower_default.ail).
+    if k := name.strip_prefix("=")
+        return k
     parts := name.split(".")
     if parts.len() > 1
         if m := aliases.get(parts[0])
             return "{m}.{parts[1..].join(".")}"
-    owner_key(name, pre)
+    key := owner_key(name, pre)
+    # A method a module gives to a prelude type (`fn Json.put(..)`).
+    if lazy.names.contains(name)
+        and not (structs.contains(key) or enums.contains(key) or gen.types.contains(key))
+        return "{lazy.prefix}{name}"
+    key
 
 ## The key of method `name` of a built-in type `t` from an `impl`, if it
 ## has one; a `List[T]` method's instance is declared on first use.
