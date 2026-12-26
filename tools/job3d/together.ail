@@ -202,6 +202,11 @@ fn around(mut r render.Renderer, s Street, cut bool = false) ! render.RenderErro
         walls: (gfx3d.v3(-4.5, 0.1, -12.0), gfx3d.v3(4.5, 5.0, 12.0)),
     )?
 
+fn levelled(scene gfx3d.Scene, level gfx3d.Level) gfx3d.Scene
+    mut out := scene
+    out.at_level(level)
+    out
+
 fn main() ! render.RenderError
     mut gpu := render.open()
     mut cpu := render.software()
@@ -212,7 +217,11 @@ fn main() ! render.RenderError
     mut there := street(mut cpu)?
     gpu.prepare_shrinks([1.5])
     cpu.prepare_shrinks([1.5])
-    gpu.prepare_all([here.scene], W, H)?
+    # The street as it is, then at each quality level.
+    mut named := [here.scene]
+    for level in gfx3d.levels()
+        named.push(levelled(here.scene, level))
+    gpu.prepare_all(named, W, H)?
     ready, _ := gpu.pipelines_made()
     began := time.mono_ns()
 
@@ -333,6 +342,17 @@ fn main() ! render.RenderError
             b = cpu.render_enlarged(there.scene, W, H, W, H)?
         far := apart(a, b)
         print("an outfit made in play, {color.to_hex()}: {far} pixels differ {far < 4500}")
+
+    # Each quality level, changed in play, is the processor's too.
+    for level in gfx3d.levels()
+        mine := levelled(here.scene, level)
+        theirs := levelled(there.scene, level)
+        most := if level.drawn > 1.0 then 9500 else 4500
+        for _ in 0..5
+            a = gpu.render_enlarged(mine, W, H, W, H)?
+            b = cpu.render_enlarged(theirs, W, H, W, H)?
+        far := apart(a, b)
+        print("at level {level.name}: {far} pixels differ {far < most}")
 
     made, _ := gpu.pipelines_made()
     print("named to `prepare`: {made - ready} pipelines in the frames {made == ready}")
