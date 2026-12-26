@@ -233,15 +233,19 @@ fn Lower.is_error_expr(self, e ast.Expr) bool
         Member(recv, _, _) => self.is_error_type_name(recv)
         Method(recv, name, at, _) => self.is_error_type_name(recv)
             or self.is_module_error(recv, name)
-            or self.is_net_error(recv, name)
+            or self.is_std_error(recv, name)
             or self.method_returns_error(recv, name, at)
         Name(n, _) => if lookup(n) != none then self.local_is_error(n) else self.is_error_variant(n)
         _ => false
 
-## `net.NAME(...)` building a std.net error.
-fn Lower.is_net_error(self, recv ast.Expr, name str) bool
+## `fs.IoError(...)`, `net.NetError(...)`: an error of a standard module that no source declares.
+fn Lower.is_std_error(self, recv ast.Expr, name str) bool
     match recv
-        Name(m, _) => m == "net" and err_msgs.contains("net.{name}")
+        Name(n, _) =>
+            m := self.std_alias(n) else n
+            if lookup(n) != none or not ["fs", "proc", "net", "compress"].contains(m)
+                return false
+            err_msgs.contains("{m}.{name}")
         _ => false
 
 ## A local variable or parameter that holds an error value (`return e`).
@@ -276,7 +280,7 @@ fn Lower.is_error_ty(self, t Ty) bool
 fn Lower.callee_key(self, n str) str
     if self_ty != "" and sigs.contains("{self_ty}.{n}")
         return "{self_ty}.{n}"
-    if not sigs.contains("{prefix}{n}")
+    if not sigs.contains("{prefix}{n}") or self.prelude_first(n)
         if k := prelude_key(n)
             return k
     "{prefix}{n}"
@@ -1218,7 +1222,8 @@ fn Lower.fields_text(mut self, head str, slots List[Slot], obj int, en str) int?
 ## The name a type is shown by: a std module such as `std.ui` is written in AIL
 ## here but is the runtime's `ui` module under `ail run`, so its types print as
 ## `ui.Event` and `regex.Match`.
-fn shown_key(key str) str
+fn shown_key(full str) str
+    key := shown_prelude(full)
     if key.starts_with("std.") and key.slice(4, key.len()).split(".").len() == 2
         return key.slice(4, key.len())
     key

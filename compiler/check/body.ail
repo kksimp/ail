@@ -39,7 +39,8 @@ pub fn analyze(p ast.Program, full bool) Analysis
     analyze_denying(p, full, [])
 
 ## The checker after every declaration and function body has been checked.
-fn checked_fns(p ast.Program, full bool, denied List[str]) Checker
+fn checked_fns(plain ast.Program, full bool, denied List[str]) Checker
+    p := checked_view(plain)
     mut c := new_checker(p)
     c.denied = denied
     c.list_param = c.new_param("T", [])
@@ -94,7 +95,7 @@ pub fn proven_loops(p ast.Program) List[ast.Pos]
 ## The `for` loops of the program with their parallel verdicts (conc.par.6): `ail effects --parallel`.
 pub fn parallel_rows(p ast.Program) List[ParRow]
     c := checked_fns(p, false, [])
-    c.parallel_rows()
+    [unmark_par(row) for row in c.parallel_rows()]
 
 ## What the lowering runs in parallel: the proven loops and the calls of the
 ## runs that fork (conc.par.8, conc.par.15), from one check of the program.
@@ -115,16 +116,16 @@ pub fn par_sites(p ast.Program) ParSites
 ## The runs of independent pure calls that could fork (conc.par.15): `ail effects --parallel`.
 pub fn fork_rows(p ast.Program) List[ForkRow]
     c := checked_fns(p, false, [])
-    c.fork_rows()
+    [unmark_fork(row) for row in c.fork_rows()]
 
 ## `analyze` that also rejects a `main` that reaches a capability of `denied` (eff.cap.1).
 pub fn analyze_denying(p ast.Program, full bool, denied List[str]) Analysis
-    analyzed(p, full, denied, false)
+    unmark_analysis(analyzed(checked_view(p), full, denied, false))
 
 ## `analyze_denying` that, with `keep`, keeps each function's effect set (api.out.4) and none of the other `full`
 ## facts: `ail check` reads them to key the tests an edit reaches (check.tests.1) with no second check of the program.
 pub fn analyze_effects(p ast.Program, denied List[str], keep bool) Analysis
-    analyzed(p, false, denied, keep)
+    unmark_analysis(analyzed(checked_view(p), false, denied, keep))
 
 fn analyzed(p ast.Program, full bool, denied List[str], keep_fx bool) Analysis
     mut c := checked_fns(p, full, denied)
@@ -1096,6 +1097,10 @@ fn Checker.declare(mut self, n str, at ast.Pos) bool
     if is_prelude_line(at.line) or module_at(prog, at) != ""
         return true
     mut what := ""
+    # A type, trait or constant of the root module may carry a mark (apart.ail).
+    marked := "{n}{ROOT_MARK}"
+    if types.contains(marked) or consts.contains(marked)
+        return self.declare(marked, at)
     # A local may shadow a function (ADR 0469) or an imported module (ADR
     # 1121); a call of it in the local's block is expr.call.1.
     if fns.contains(n) or PRELUDE_FNS.contains(n)

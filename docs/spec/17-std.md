@@ -149,9 +149,9 @@ in AIL under their last name (`csv`, `bigint`, `date`, `http`). A file that
 writes `NAME.MEMBER` loads the module written in AIL; a file that also binds
 `NAME` as a local, parameter or field loads it only when `MEMBER` is one of
 the module's `pub` items, and `NAME.MEMBER` that names neither is a
-compile-time error that says so. A module is not in scope where the program
-declares a type, trait, function or constant with its name, or the file
-imports something else under it. A local with the name hides the module to
+compile-time error that says so. A module is not in scope in the files of a
+module that declares a type, trait, function or constant with its name
+(`mod.unit.6`), or in a file that imports something else under it. A local with the name hides the module to
 the end of the local's block: calling a built-in module's function through it
 is a compile-time error that says so. The parts of another module that are
 not in the index (`std.attach.serve`, `std.audio.conv`, `std.audio.device`, `std.audio.fft`, `std.audio.limiter`,

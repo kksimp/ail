@@ -181,8 +181,8 @@ no `use`. `fn f() ! Fail` and `fn g() T ! Fail` fail with
 (`! Fail | E`), be matched as one (`err.match.1`), and be the error of
 `fn main() ! Fail`. Use `T ! str` (`err.str.1`) when the result is a type
 other than `str`, and `Fail` when there is no result or the result is a
-`str`. A program that declares a type named `Fail` uses its own declaration
-in place of the standard one. Where an enum that has a variant `Fail` is
+`str`. A module that declares a type named `Fail` uses its own declaration
+in place of the standard one (`mod.unit.6`). Where an enum that has a variant `Fail` is
 expected, `Fail(...)` builds that variant (`type.enum.3`): the prelude's
 types yield to a bare variant of the expected enum. *(ADR 1140)*
 

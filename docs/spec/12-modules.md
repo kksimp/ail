@@ -67,6 +67,20 @@ imported modules are loaded. *(ADR 0153)*
 ```ail pkg=module_local_names tool=run,DIR expect=6 rules=mod.unit.5
 ```
 
+**mod.unit.6** — A name declared in one module never changes what another
+module's file means. A name in a file is the file's own import, an item of the
+file's module, a standard module (`std.use.4`) or a prelude item, and nothing
+else: an item of the root module, or another file's `use a.b as c`, is not
+visible in it. So a program may declare its own `hash` or `Json` and still use
+`std.image.png`, which reads `std.hash`. A trait's default method means what
+the trait's file says, also for a type of another file. *(ADR 1842)*
+
+```ail pkg=names_leak tool=check,DIR status=2 expect=`helper` rules=mod.unit.6
+```
+
+```ail pkg=names_leak_import tool=check,DIR status=2 expect=`words` rules=mod.unit.6
+```
+
 ```ail skip=context rules=mod.unit.2,mod.unit.5
 geometry/          ail run geometry
     main.ail       use geo         (the root module: main.ail and extra.ail)
