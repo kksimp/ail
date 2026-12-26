@@ -675,12 +675,14 @@ fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
     streak := scene.motion_block(self.moved_vp, w, h)
     if scene.motion != none
         self.moved_vp = scene.camera.view_proj
-    if scene.mirror_frame == none and self.glass.len() > 0
+    # Whether the next frame follows lines through this one (std.gfx3d.84, .90).
+    keeps := scene.mirror_frame != none or scene.light.contact_walk() > 0.0
+    if not keeps and self.glass.len() > 0
         # A frame drawn without it is not mirrored later (std.gfx3d.84).
         self.glass = []
         self.glass_depth = []
         self.glass_vp = none
-    if scene.smoothing == none and focus == none and streak == none and scene.mirror_frame == none
+    if scene.smoothing == none and focus == none and streak == none and not keeps
         # A frame without smoothing, as `capture` draws, leaves the last one be.
         px = soft.draw(
             self.meshes,
@@ -711,7 +713,7 @@ fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
             glass_px: self.glass,
             glass_depth: self.glass_depth,
         )
-        if scene.mirror_frame != none
+        if keeps
             self.glass = now
             self.glass_depth = depth
             self.glass_w = w

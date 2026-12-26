@@ -296,6 +296,37 @@ SHADERS := """
         float was = deep.read(uint2(int(xi), int(yi))).x;
         return float4(xi, yi, far - f.glass[5].x * was / (1.0 + f.glass[5].y * was), far);
     }
+    // The share of the sun's light that reaches `from` past the small things
+    // the frame before showed (std.gfx3d.90, soft.contact_lit): a walk of
+    // `Light.contact` units along `sunward`, its places two pixels apart.
+    static float contact_lit(constant Frame& f, texture2d<float> deep, float3 from, float3 sunward,
+                             float facing, float start) \{
+        float walk = f.glass[5].w;
+        float length = (walk - floor(walk)) * 8.0;
+        float3 to = from + sunward * length;
+        float4 a = f.glass[0] * from.x + f.glass[1] * from.y + f.glass[2] * from.z + f.glass[3];
+        float4 e = f.glass[0] * to.x + f.glass[1] * to.y + f.glass[2] * to.z + f.glass[3];
+        if (a.w <= 0.05 || e.w <= 0.05) return 1.0;
+        float4 own = glass_at(f, deep, a, e, 0.0);
+        if (own.x < 0.0 || abs(own.z) > 0.01 + 0.01 * own.w) return 1.0;
+        float2 across = (e.xy / e.w - a.xy / a.w) * 0.5 * f.glass[4].zw;
+        float pixels = sqrt(dot(across, across));
+        float much = smoothstep(1.5, 3.0, pixels);
+        if (much <= 0.0) return 1.0;
+        int places = max(min(int(ceil(pixels)), int(walk)), 1);
+        float lift = length * facing;
+        // The share of the walk its places cover, gfx3d.CONTACT_STRIDE apart.
+        float covered = min(float(places) * 2.0 / pixels, 1.0);
+        for (int i = 0; i < places; i++) \{
+            float part = (float(i) + start) / float(places);
+            float t = part * covered;
+            float4 g = glass_at(f, deep, a, e, t);
+            if (g.x < 0.0) break;
+            if (g.z > 0.004 + 0.004 * g.w && g.z < length * 0.25 + 0.01 * g.w && t * lift > g.w * f.glass[5].z * 0.5)
+                return 1.0 - much * (1.0 - smoothstep(0.6, 1.0, part));
+        }
+        return 1.0;
+    }
     // What the frame before showed where the line from `from` along `way`
     // meets it, and in w how much of it counts (std.gfx3d.84).
     static float4 glass_found(constant Frame& f, texture2d<float> was, texture2d<float> deep,
@@ -571,6 +602,17 @@ SHADERS := """
                 for (int i = -1; i <= 1; i++)
                     seen += near <= map.read(uint2(clamp(x + i, ends.x, ends.z), clamp(y + j, ends.y, ends.w))) ? across[i + 1] * down[j + 1] : 0.0;
             share = seen * 0.25;
+        }
+        if ((fx_set & 262144) != 0 && veil == 0 && cut <= 0.0 && f.glass[5].w > 0.0 && sun_facing > 0.0 && share > 0.0) \{
+            // The small shadows the map cannot hold (std.gfx3d.90); where
+            // the pixel asks first is gfx3d.shaft_start.
+            int cx = int(in.pos.x);
+            int cy = int(in.pos.y);
+            int cm = cx ^ cy;
+            int cturn = ((cm & 1) << 3) | ((cy & 1) << 2) | (cm & 2) | ((cy & 2) >> 1);
+            float strength = length(in.dir);
+            share *= contact_lit(f, was_deep, in.world, -in.dir / strength, sun_facing / strength,
+                                 (float(cturn) + 0.5) / 16.0);
         }
         // A sky's light: less of it from below (std.gfx3d.44).
         lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share);
@@ -1620,8 +1662,8 @@ struct Coming
 ## draws any frame correctly, and those a set of pipelines is told apart by.
 ## Cut-outs are not among them: a solid item with no cut-off has its own
 ## pipeline already.
-FX_FULL := 131071
-FX_TOLD := 131071 - 256
+FX_FULL := 393215
+FX_TOLD := 393215 - 256
 
 ## The mesh pipelines whose shader has the code of only the effects in `mask`
 ## (`gfx3d.Scene.lit_extras`), so that a frame without an effect runs none of
@@ -2131,7 +2173,7 @@ fn pipeline(
     covered bool = false,
     whole bool = false,
     veil bool = false,
-    effects int = 131071,
+    effects int = 393215,
 ) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
     vf := msg1(library, "newFunctionWithName:", ns_string(vertex))
@@ -4432,6 +4474,9 @@ fn Metal.run(
         self.moved_vp = scene.camera.view_proj
     # A frame kept for the next to mirror (std.gfx3d.84) is copied from there.
     mirroring := scene.mirror_frame != none
+    # Contact shadows walk through this frame's depths in the next
+    # (std.gfx3d.90).
+    walking := scene.light.contact_walk() > 0.0
     after := settling
         or look != none
         or adapt != none
@@ -4458,6 +4503,7 @@ fn Metal.run(
         or lens != none
         or streak != none
         or mirroring
+        or walking
     if streak != none
         self.hold_motion()?
     if lens != none
@@ -4776,15 +4822,18 @@ fn Metal.run(
     msg0(enc, "endEncoding")
     if block := glow
         self.encode_glow(command, block, resolve)
-    if mirroring
-        # This frame for the next to mirror (std.gfx3d.84): its colors and
-        # the depths the passes between wrote, copied by the GPU.
-        if self.glass == 0
+    if mirroring or walking
+        # This frame for the next to mirror (std.gfx3d.84) or to walk
+        # through (std.gfx3d.90): its colors, for a mirror only, and the
+        # depths the passes between wrote, copied by the GPU.
+        if mirroring and self.glass == 0
             self.glass = texture(self.device, PIXEL_FORMAT, self.w, self.h, 1, read: true)
+        if self.glass_deep == 0
             self.glass_deep = texture(self.device, 55, self.w, self.h, 1, read: true)
-        if self.glass != 0 and self.glass_deep != 0 and self.deep != 0
+        if (self.glass != 0 or not mirroring) and self.glass_deep != 0 and self.deep != 0
             copy := msg0(command, "blitCommandEncoder")
-            msg2(copy, "copyFromTexture:toTexture:", resolve, self.glass)
+            if mirroring
+                msg2(copy, "copyFromTexture:toTexture:", resolve, self.glass)
             msg2(copy, "copyFromTexture:toTexture:", self.deep, self.glass_deep)
             msg0(copy, "endEncoding")
             self.glass_vp = shaken
