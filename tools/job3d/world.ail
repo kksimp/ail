@@ -22,7 +22,11 @@
 ## (each frame smoothed with the one before), `halfocclusion` (ambient
 ## occlusion worked out at half size), `look` (the frame's colors graded) and
 ## `eye` (the exposure follows how bright the frames come out) turns one more
-## effect on.
+## effect on; `materials` makes every item a material (std.gfx3d.81), one in
+## four a metal; `puddles` puts puddles on the wet ground (std.gfx3d.82), `rings` rings
+## of raindrops in them (std.gfx3d.83), `reflections` makes them mirror
+## the frame before (std.gfx3d.84), and `cover` keeps the rain off what lies
+## under something (std.gfx3d.85).
 ## With `walkers` as well, 300 props spread over the land walk to and fro in
 ## every frame, as figures in a game do: what stands still is then all that a
 ## renderer can keep from the frame before.
@@ -267,6 +271,30 @@ fn main() ! render.RenderError
                 strength: 2.0,
                 reach: 25.0,
             ))
+    # `lamps8`, `lamps32`, `lamps128`, `lamps256`: that many lamps in place of
+    # the 16, in rows over the same ground, each reaching 12; `many` finds
+    # them by cells (std.gfx3d.87), without it the first 32 count.
+    # With `close` the rows stand over the middle sixth of the ground and the
+    # camera flies low around them, so the lamps fill the picture.
+    from := if asked.contains("close") then 0.42 else 0.3
+    over := if asked.contains("close") then 0.16 else 0.4
+    for wanted in [4, 8, 16, 32, 128, 256]
+        if asked.contains("lamps{wanted}")
+            scene.light.points = []
+            mut rows := 1
+            while rows * rows < wanted
+                rows += 1
+            for k in 0..wanted
+                x := side * (from + over * (k % rows).to_float() / (rows - 1).to_float())
+                z := side * (from + over * (k / rows).to_float() / (rows - 1).to_float())
+                scene.light.points.push(gfx3d.PointLight(
+                    at: gfx3d.v3(x, height(x, z) + 3.0, z),
+                    color: if k % 2 == 0 then 0xffb060 else 0x60b0ff,
+                    strength: 3.0,
+                    reach: 12.0,
+                ))
+    if asked.contains("many")
+        scene.light.many_lamps = true
     if every or asked.contains("fog")
         scene.fog = gfx3d.Fog(color: 0x9db8d0, density: 0.004)
     if every or asked.contains("tone")
@@ -292,9 +320,44 @@ fn main() ! render.RenderError
     extras := if args.len() > 4 then args.slice(4) else []
     if extras.contains("sky")
         scene.sky = true
+    if extras.contains("puddles")
+        if scene.wetness <= 0.0
+            scene.wetness = 0.85
+        scene.puddles = gfx3d.Puddles()
+    if extras.contains("rings")
+        # Rings of raindrops in the puddles (std.gfx3d.83).
+        if scene.wetness <= 0.0
+            scene.wetness = 0.85
+        scene.puddles = gfx3d.Puddles(rings: 0.5)
+    if extras.contains("cover")
+        # Dry under what casts shadows (std.gfx3d.85).
+        if scene.wetness <= 0.0
+            scene.wetness = 0.85
+        if scene.puddles == none
+            scene.puddles = gfx3d.Puddles()
+        scene.rain_cover = gfx3d.RainCover()
+    if extras.contains("reflections")
+        # The puddles mirror the frame before (std.gfx3d.84).
+        if scene.wetness <= 0.0
+            scene.wetness = 0.85
+        if scene.puddles == none
+            scene.puddles = gfx3d.Puddles()
+        scene.mirror_frame = gfx3d.MirrorFrame()
+    if extras.contains("materials")
+        # Every item a material (std.gfx3d.81), one in four a metal.
+        for n in 0..scene.items.len()
+            scene.items[n].rough = 0.3 + 0.1 * (n % 6).to_float()
+            if n % 4 == 0
+                scene.items[n].metal = 1.0
     if extras.contains("lampshadows")
         scene.light.shadows = true
         scene.light.lamp_shadows = 4
+    if extras.contains("cones")
+        # Every lamp shines down in a cone (std.gfx3d.86).
+        for n in 0..scene.light.points.len()
+            scene.light.points[n].towards = gfx3d.v3(0.0, -1.0, 0.0)
+            scene.light.points[n].inner = 25.0
+            scene.light.points[n].outer = 50.0
     if extras.contains("halos")
         for n in 0..scene.light.points.len()
             scene.light.points[n].halo = 0.3
@@ -359,10 +422,11 @@ fn main() ! render.RenderError
         dst := mem.alloc(w * h * 4, 0.to_u8())
         for f in 0..frames + 1
             t := f.to_float() / frames.to_float() * 6.2832
+            around := if extras.contains("close") then 0.12 else 0.3
             eye := gfx3d.v3(
-                side / 2.0 + side * 0.3 * t.cos(),
-                14.0,
-                side / 2.0 + side * 0.3 * t.sin(),
+                side / 2.0 + side * around * t.cos(),
+                (if extras.contains("close") then 9.0 else 14.0),
+                side / 2.0 + side * around * t.sin(),
             )
             target := gfx3d.v3(side / 2.0, 0.0, side / 2.0)
             if extras.contains("walkers")
@@ -371,6 +435,13 @@ fn main() ! render.RenderError
                     if n < scene.items.len()
                         scene.items[n].at.x += 0.05 * (f.to_float() * 0.3 + i.to_float()).sin()
                         scene.items[n].turn += 0.02
+            if extras.contains("moving")
+                # Every fourth lamp moves each frame, so the cells of many
+                # lamps are sorted again each frame (std.gfx3d.87).
+                for k in 0..scene.light.points.len()
+                    if k % 4 == 0
+                        scene.light.points[k].at.x += 0.4
+                            * (f.to_float() * 0.37 + k.to_float()).sin()
             # As a game does: the scene is kept, and only its camera moves.
             scene.camera = gfx3d.camera(eye, target, 60.0, w.to_float() / h.to_float())
             spent := frame(mut r, scene, w, h, dst)?
