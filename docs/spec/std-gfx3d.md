@@ -2577,8 +2577,8 @@ on it. Triangles drawn from both sides stay so. Of
 eight or more loose open strips narrower than the limit, such as cards of hair,
 a share stays and is made wider, so that they cover as much; other loose parts
 smaller than the limit go, except when only `triangles` is given. Where two
-faces lie closer than 1/400 of the height, as cloth and its lining, the smaller
-is moved away from the other by the limit.
+faces lie closer than the first limit and 1/400 of the height, as cloth and its
+lining, the smaller goes: an opaque thing's other face shows from behind too.
 
 The result is the same on every computer. It is too slow for a frame: call it
 in a task as the mesh loads, or in a build. A mesh without triangles comes back

@@ -10,16 +10,15 @@
 ## off (Garland and Heckbert's quadrics), with normals, colors and texture
 ## places counted in (Hoppe's). One thread, and ties go by place in the mesh:
 ## the same mesh gives the same levels on every computer. Slow work for a
-## frame: call it on a task of its own as the thing loads, or in a build. When
-## no texture goes on the mesh, clear its `uvs` first: their borders are kept,
-## and `gfx3d.tube` and its like have one around every face.
+## frame: call it on a task of its own as the thing loads, or in a build.
 use std.gfx3d
 
 ## A coarser mesh. `error` is how far its surface is off and `line` how far a
 ## border, a seam or the edge of a color moved, both in metres and by the
-## method's own estimate. `kept` has for each vertex the vertex of the near mesh
-## it was: it has that one's color and joints; its place, normal and texture
-## place are those that suit all it stands in for.
+## method's own estimate. `kept`
+## has for each vertex the vertex of the near mesh it was: it has that one's
+## color and joints; its place, normal and texture place are those that suit all
+## it stands in for.
 pub struct Coarse
     pub mesh gfx3d.Mesh
     pub error float
@@ -47,8 +46,8 @@ pub NORMAL_OFF := 0.45
 ## point is about twice as far off. Squared.
 FARTHEST := 4.0
 
-## Two faces closer together than this share of the mesh's height are those of
-## one cloth or board.
+## Two faces closer together than this share of the mesh's height, and than the
+## first limit, are those of one cloth or board.
 THIN := 0.0025
 
 ## A picture may slide over the surface by twice the limit; squared.
@@ -106,9 +105,6 @@ struct Work
     ## wider than at first a part is.
     part List[int]
     wider List[float]
-    ## 1 for a place of an inner face, and the way from the outer one.
-    inner List[int]
-    away List[float]
 
 ## Vertices that are one point: `place[v]` is the first vertex there. The grid
 ## is a millionth of the mesh's size.
@@ -748,7 +744,7 @@ fn fits(w Work, round Around, onto List[int], a int, b int, mut seen List[int], 
             return 0
     if shared != gone then 0 else gone
 
-fn begin(mesh gfx3d.Mesh) Work
+fn begin(mesh gfx3d.Mesh, thin float) Work
     requires mesh.normals.len() == mesh.positions.len()
     place := weld(mesh.positions)
     n := place.len()
@@ -787,8 +783,6 @@ fn begin(mesh gfx3d.Mesh) Work
         astray: [0.0 for _ in 0..n],
         part: [],
         wider: [],
-        inner: [0 for _ in 0..n],
-        away: [0.0 for _ in 0..n * 3],
     )
     dress(mesh, mut w)
     mut live := [NONE for _ in 0..n]
@@ -800,6 +794,8 @@ fn begin(mesh gfx3d.Mesh) Work
             w.lone[p] = false
     mut round := Around(start: [], corners: [])
     tidy(mut w, mut round, n)
+    unline(mut w, thin)
+    around(w, mut round, n)
     mut across := List[int]()
     opposite(w, round, mut across)
     quadrics(mut w, across, n, [])
@@ -1032,10 +1028,10 @@ fn settle(w Work, p int, limit float) gfx3d.Vec3
     by := if long > limit then limit / long else 1.0
     gfx3d.v3(x + sx * by, y + sy * by, z + sz * by)
 
-## Finds the inner face of cloth or board thinner than `limit`: two faces that
-## near would come through each other as they get coarser, so `finish` moves
-## the inner one away. The inner one is the smaller.
-fn line_up(mut w Work, limit float)
+## Takes the inner face of cloth or board thinner than `limit` away: two faces
+## that near would come through each other as they get coarser, and the outer
+## one is drawn from behind too. The inner one is the smaller.
+fn unline(mut w Work, limit float)
     places := w.place.len()
     mut nx := [0.0 for _ in 0..places]
     mut ny := [0.0 for _ in 0..places]
@@ -1158,13 +1154,19 @@ fn line_up(mut w Work, limit float)
         stays[g] = o > 0
             and behind[o] == g
             and (covers[g] > covers[o] or (covers[g] == covers[o] and g < o))
-    for p in 0..places
-        g := side[p]
-        if g > 0 and behind[g] > 0 and stays[behind[g]]
-            w.inner[p] = 1
-            w.away[p * 3] = nx[p]
-            w.away[p * 3 + 1] = ny[p]
-            w.away[p * 3 + 2] = nz[p]
+    inner := [side[p] > 0 and behind[side[p]] > 0 and stays[behind[side[p]]] for p in 0..places]
+    mut to := 0
+    for f in 0..count
+        if inner[w.place[w.tris[f * 3]]]
+            or inner[w.place[w.tris[f * 3 + 1]]]
+            or inner[w.place[w.tris[f * 3 + 2]]]
+            continue
+        for k in 0..3
+            w.tris[to * 3 + k] = w.tris[f * 3 + k]
+        w.both[to] = w.both[f]
+        to += 1
+    w.tris = w.tris[0..to * 3]
+    w.both = w.both[0..to]
 
 ## Whether all of triangle `f` has a second face behind it, and lies on none
 ## but face `mine` itself.
@@ -1238,13 +1240,7 @@ fn finish(mesh gfx3d.Mesh, w Work, limit float) Coarse
     for i, v in kept.enumerate()
         u := fronts[i]
         p := w.place[v]
-        mut at := settle(w, p, limit)
-        if w.inner[p] == 1
-            at = gfx3d.v3(
-                at.x + w.away[p * 3] * limit,
-                at.y + w.away[p * 3 + 1] * limit,
-                at.z + w.away[p * 3 + 2] * limit,
-            )
+        at := settle(w, p, limit)
         out.positions.push(at.x)
         out.positions.push(at.y)
         out.positions.push(at.z)
@@ -1290,8 +1286,7 @@ pub fn levels(mesh gfx3d.Mesh, from List[float], off float = 1.0, height float =
             ))
         return out
     tall := height_of(mesh, height)
-    mut w := begin(mesh)
-    line_up(mut w, tall * THIN)
+    mut w := begin(mesh, (off * tall / from[0]).min(tall * THIN))
     for i in 1..from.len()
         limit := off * tall / from[i - 1]
         thin_out(mut w, limit, true)
@@ -1318,8 +1313,7 @@ pub fn simplify(
         return Coarse(mesh: mesh, error: 0.0, line: 0.0, kept: [i for i in 0..mesh.vertex_count()])
     tall := height_of(mesh, height)
     last := if pixels > 0.0 then off * tall / pixels else tall
-    mut w := begin(mesh)
-    line_up(mut w, tall * THIN)
+    mut w := begin(mesh, last.min(tall * THIN))
     # In steps of the limit, so that thin parts go as they would by size.
     mut limit := last.min(tall / 4096.0)
     run(mut w, limit, limit * LINE, fronts(w, triangles))

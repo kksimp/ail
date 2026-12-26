@@ -29,8 +29,9 @@ a number of triangles.
   of vertices stay at an elbow.
 - **Thin cards** (hair): each stays by its share of a pixel's width, and those that stay are made as much wider, so the
   crowd covers as much as before. Eight or more open strips make a crowd; a lone strip stays.
-- **Linings.** Where a cloth has two faces closer than 1/400 of the height, the inner one is moved in by the level's
-  limit, or it would come through the outer one.
+- **Linings.** Where a cloth has two faces closer than the first limit and 1/400 of the height, the inner one goes, or it
+  would come through the outer one. An opaque item is drawn from both sides, so the outer face shows from inside too. A
+  see-through item (alpha below 1) shows front faces only and then has no inside.
 - **The same everywhere.** One thread, ties by place in the mesh.
 
 ## Measured
@@ -49,6 +50,8 @@ of triangles, and `tools/job3d/coarser.py` gives the distance of the outlines in
   the pictures did not ask for it.
 - **Error over several poses** (DeCoro and Rusinkiewicz 2005). Costs time for each pose; the cost by joints was enough
   in walking and sitting.
+- **Moving the lining in by the limit.** At coarse levels it came out on the other side of the body, as a dark lump
+  beside the outline; moved less, it came through the front.
 - **Merging the two faces of a cloth into one sheet.** A lining often covers a part of the cloth only, and its rim left
   holes and dark patches.
 - **Only a number of triangles.** It says nothing about what is seen, and the size is what `detail.Kind` already knows.
