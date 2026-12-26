@@ -1,0 +1,183 @@
+## Whether a frame in play waits for a pipeline (issue 3493): a walk through a
+## small lit place in which the lighting changes on the way, as it does in a
+## game. Frame 100 brings 40 lamps near in place of 4, 200 makes the ground
+## wet with puddles and rings, 300 brings fog, 400 the shadows of two lamps,
+## 500 keeps the rain off what is under cover and 550 makes every item a
+## material. Each change is a new set of effects.
+##
+##     ./ail run tools/job3d/stroll.ail [WIDTH HEIGHT [ahead] [processor]]
+##
+## It prints every frame in which the driver was asked for a pipeline (how
+## many, how long they took, the frame's whole time), the five slowest frames,
+## the middle frame and the last frame's picture number. With `ahead` each
+## set is handed to `renderer.prepare` before the walk, as a game does behind
+## its loading picture: then no frame of the walk should make one.
+## Without a GPU it stops, unless `processor` asks for the walk all the same.
+## `AIL_3D_COLD=N` in the environment, with a number not used before, makes
+## the driver's store of built shaders miss, as the first run after an
+## install does.
+use std.env
+use std.gfx3d
+use std.gfx3d.metal
+use std.gfx3d.render
+use std.image
+use std.time
+
+FRAMES := 600
+
+## The tint of an item with a shader of its own.
+fn striped(s gfx3d.Surface) gfx3d.Color
+    gfx3d.Color(r: s.color.r, g: s.color.g * (0.5 + 0.5 * (s.at.y * 6.0).sin()), b: s.color.b)
+
+## The items: ground, 300 boxes (60 of them cut-outs), a roof to stand under and a few boxes with
+## the shader `paint`.
+fn things(mut r render.Renderer, paint int) List[gfx3d.Instance] ! image.ImageError
+    cube := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    # A picture of bars with nothing between them.
+    mut px := List[u8]()
+    for k in 0..32 * 32
+        px.extend([
+            200.to_u8(),
+            190.to_u8(),
+            150.to_u8(),
+            if k % 8 < 4 then 255.to_u8() else 0.to_u8(),
+        ])
+    holes := r.add_texture(image.image(32, 32, bytes.from_list(px))?)
+    mut items := [gfx3d.Instance(
+        mesh: cube,
+        at: gfx3d.v3(0.0, -0.05, 0.0),
+        color: 0x55603c,
+        scale: gfx3d.v3(120.0, 0.1, 120.0),
+    )]
+    mut seed := 20261226
+    for k in 0..300
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        x := (seed / 65536 % 800).to_float() / 10.0 - 40.0
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        z := (seed / 65536 % 800).to_float() / 10.0 - 40.0
+        tall := 0.6 + (k % 5).to_float() * 0.5
+        mut item := gfx3d.Instance(
+            mesh: cube,
+            at: gfx3d.v3(x, tall / 2.0, z),
+            color: 0x806040 + k % 7 * 0x101820,
+            scale: gfx3d.v3(0.8, tall, 0.8),
+        )
+        if k % 30 == 0
+            item.shader = paint
+        elif k % 5 == 1
+            # A cut-out: 60 of them, enough for their depth to be drawn first.
+            item.texture = holes
+            item.cutoff = 0.5
+        items.push(item)
+    items.push(gfx3d.Instance(
+        mesh: cube,
+        at: gfx3d.v3(0.0, 3.0, -10.0),
+        color: 0x703020,
+        scale: gfx3d.v3(8.0, 0.2, 8.0),
+    ))
+    items
+
+## `count` lamps around the path.
+fn lamps(count int) List[gfx3d.PointLight]
+    mut out := List[gfx3d.PointLight]()
+    for k in 0..count
+        a := k.to_float() * 2.4
+        out.push(gfx3d.PointLight(
+            at: gfx3d.v3(
+                a.sin() * (3.0 + (k % 5).to_float() * 2.0),
+                2.2,
+                -6.0 - a.cos() * (3.0 + (k % 4).to_float() * 2.0),
+            ),
+            color: if k % 2 == 0 then 0xffc080 else 0xa0c0ff,
+            strength: 1.3,
+            reach: 7.0,
+        ))
+    out
+
+## The lighting of frame `n` of the walk.
+fn dress(mut scene gfx3d.Scene, n int)
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(-0.4, -1.0, -0.3).unit(),
+        ambient: 0.25,
+        diffuse: 0.8,
+        shadows: true,
+        points: lamps(if n >= 100 then 40 else 4),
+        lamp_shadows: if n >= 400 then 2 else 0,
+    )
+    scene.grade = gfx3d.Grade()
+    if n >= 200
+        scene.wetness = 0.7
+        scene.puddles = gfx3d.Puddles(rings: 0.5)
+    if n >= 300
+        scene.fog = gfx3d.Fog(color: 0x8090a0, density: 0.02)
+    if n >= 500
+        scene.rain_cover = gfx3d.RainCover()
+    if n >= 550
+        for k in 0..scene.items.len()
+            scene.items[k].metal = if k % 4 == 0 then 0.8 else 0.0
+            scene.items[k].rough = 0.5
+    scene.time = n.to_float() / 60.0
+
+fn eye_at(n int, w int, h int) gfx3d.Camera
+    step := n.to_float()
+    eye := gfx3d.v3((step * 0.01).sin() * 3.0, 1.7, 8.0 - step * 0.02)
+    gfx3d.camera(eye, gfx3d.v3(0.0, 1.2, -10.0), 60.0, w.to_float() / h.to_float())
+
+fn main() ! render.RenderError
+    args := env.args()
+    w := if args.len() > 1 then (args[0].to_int() else 1920) else 1920
+    h := if args.len() > 1 then (args[1].to_int() else 1080) else 1080
+    ahead := args.contains("ahead")
+    mut r := render.open()
+    if r.backend() != "vulkan" and r.backend() != "metal" and not args.contains("processor")
+        print("stroll: no GPU here, the renderer is {r.backend()}: {r.refused()}")
+        print("give `processor` to walk with it all the same")
+        return
+    paint := r.add_shader(gfx3d.shader(striped))?
+    items := things(mut r, paint) else err
+        print("stroll: {err.why}")
+        return
+    mut scene := gfx3d.scene(eye_at(0, w, h), items, 0x8fb4d8)
+    print("stroll: {r.backend()}, {w}x{h}, {scene.items.len()} items, sets named ahead {ahead}")
+    if ahead
+        for n in [0, 100, 200, 300, 400, 500, 550]
+            mut later := scene
+            dress(mut later, n)
+            r.prepare(later, w, h)?
+    before, before_ms := r.pipelines_made()
+    print("before the first frame: {before} pipelines, {before_ms:.1} ms")
+    mut seen := before
+    mut seen_ms := before_ms
+    mut spent := List[float]()
+    mut late := 0
+    mut last := 0
+    for n in 0..FRAMES
+        dress(mut scene, n)
+        scene.camera = eye_at(n, w, h)
+        start := time.mono_ns()
+        picture := r.render(scene, w, h)?
+        whole := (time.mono_ns() - start).to_float() / 1000000.0
+        spent.push(whole)
+        made, made_ms := r.pipelines_made()
+        if made != seen
+            print("frame {n}: {made - seen} pipelines made, {made_ms - seen_ms:.1} ms of the frame's {whole:.1}")
+            if n > 0
+                late += made - seen
+            seen = made
+            seen_ms = made_ms
+        if n == FRAMES - 1
+            mut sum := 0
+            for k in 0..picture.pixels.len()
+                sum = (sum * 31 + picture.pixels[k].to_int()) % 1000000007
+            last = sum
+    # Each frame after the first as its microseconds and its number, sorted.
+    mut order := [(spent[k] * 1000.0).to_int() * 1000 + k for k in 1..FRAMES]
+    order.sort()
+    mut worst := ""
+    for k in 0..5
+        one := order[order.len() - 1 - k]
+        worst = "{worst} {(one / 1000).to_float() / 1000.0:.1} (frame {one % 1000})"
+    mid := order[order.len() / 2]
+    print("first frame {spent[0]:.1} ms; slowest after it:{worst}; middle {(mid / 1000).to_float() / 1000.0:.1} ms")
+    print("pipelines made after the first frame: {late}")
+    print("last picture {last}")

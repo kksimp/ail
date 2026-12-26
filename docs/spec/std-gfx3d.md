@@ -57,7 +57,9 @@ the CPU's; inside a face the colors agree within 2 in 255. *(ADR 1692)*
 On a GPU that draws in tiles (every Apple chip) the 4 samples of a frame that no
 later pass reads are kept in the tiles' own memory and take none of the
 machine's, 64 MB at 1920 by 1080; the picture is the same. `AIL_3D_TILE_MEMORY=0`
-turns that off, for comparison.
+turns that off, for comparison. When `render.open()` gives the CPU because
+Metal or Vulkan refused, `renderer.refused()` is what it said, and empty
+otherwise.
 
 **std.gfx3d.9** — `use std.gfx3d.viewport`: `new(id, w, h)` is a view in a
 `std.app` window. `node(ops)` is the canvas to put in the tree, with `ops` drawn
@@ -718,7 +720,11 @@ not its items; the software renderer has nothing to make. Without it nothing
 is lost but time: a GPU that builds its shaders for each set of effects keeps
 one set with every effect from the first frame with lamps or shadows, draws
 the first frames of a new set with that, the same picture, and makes the
-set's own a shader a frame. *(ADR 1733)*
+set's own a shader a frame. `renderer.pipelines_made()` gives how many
+pipelines the GPU's driver was asked for so far and the milliseconds they
+took (0 on the CPU), so a program sees whether a frame waited for one;
+`AIL_3D_COLD=N` changes the shaders' bytes and nothing else, so that a
+driver's store of built shaders misses as on a first run. *(ADR 1733)*
 
 **std.gfx3d.66** — `Instance.patches`, 0 by default and at most 1, also
 shades the item's `texture` in patches `PATCH_SPAN` (8) times its size, so
