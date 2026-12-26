@@ -6684,3 +6684,127 @@ pub fn grass_sent(tiles List[GrassTile])(int, int)
         blades += tile.count
         points += tile.count * tile.points
     (blades, points)
+
+## The floats of the frame's part of `Scene.grass_block` and of each field's.
+pub GRASS_FRAME_FLOATS := 96
+pub GRASS_FIELD_FLOATS := 28
+
+## Every ground as the 32-bit words a GPU's blade shader reads, and where
+## each ground's words start: its heights as floats, row by row, then its
+## cover's pixels, each one word of red, green, blue and alpha from the low
+## byte up.
+pub fn ground_words(grounds List[Ground])(List[u8], List[int])
+    mut words := List[u8]()
+    mut starts := List[int]()
+    for ground in grounds
+        starts.push(words.len() / 4)
+        for level in ground.heights
+            words.push_f32_le(level)
+        if img := ground.cover
+            for at in 0..img.width * img.height * 4
+                words.push(img.pixels[at])
+    if words.len() == 0
+        words.extend([0.to_u8(), 0.to_u8(), 0.to_u8(), 0.to_u8()])
+    (words, starts)
+
+## What a GPU's blade shader works from, as floats: the frame's part, then
+## each field of `Scene.grass` in order (a field whose ground is missing has
+## no blades). `seen` is the matrix to clip space, `eye` the renderer's eye
+## (std.gfx3d.77), `starts` are from `ground_words`. The frame's part:
+## `seen`; the camera's place and the time; the wind and, for a camera
+## without a place, 1; the direction to the sun and `diffuse`; the sun's
+## color and the exposure; the sky's light and the tone's number; what a
+## surface facing down loses and the fog's density; the fog's color and
+## start; its falloff; then room for sixteen more and for eight places that
+## press blades down. A field's part: `at` and the ground's size; the points
+## across, the cells in a unit, where its heights start and where its cover
+## does (under 0 for none); the cover's width and height, `height`, `width`;
+## `root` and `through`; `tip` and `sway`; `far` and `reach`; `near` and the
+## blades of a square.
+pub fn Scene.grass_block(
+    self,
+    grounds List[Ground],
+    starts List[int],
+    seen Mat4,
+    eye float = 1.0,
+) List[float]
+    mut out := [0.0 for _ in 0..GRASS_FRAME_FLOATS + self.grass.len() * GRASS_FIELD_FLOATS]
+    for i in 0..16
+        out[i] = seen.m[i]
+    if from := self.camera.eye()
+        out[16] = from.x
+        out[17] = from.y
+        out[18] = from.z
+    else
+        out[23] = 1.0
+    out[19] = self.time
+    if w := self.wind
+        out[20] = w.x
+        out[21] = w.y
+        out[22] = w.z
+    to_sun := self.light.dir.unit().times(-1.0)
+    out[24] = to_sun.x
+    out[25] = to_sun.y
+    out[26] = to_sun.z
+    out[27] = self.light.diffuse
+    sun := grass_rgb(self.light.sun_color, false)
+    sky := grass_rgb(self.light.ambient_color, false)
+    under := self.light.under()
+    exposure, tone := self.graded(eye: eye)
+    out[28] = sun.x
+    out[29] = sun.y
+    out[30] = sun.z
+    out[31] = exposure
+    out[32] = self.light.ambient * sky.x
+    out[33] = self.light.ambient * sky.y
+    out[34] = self.light.ambient * sky.z
+    out[35] = tone
+    out[36] = under.x
+    out[37] = under.y
+    out[38] = under.z
+    if fog := self.fog
+        haze := grass_rgb(fog.color, false)
+        out[39] = fog.density
+        out[40] = haze.x
+        out[41] = haze.y
+        out[42] = haze.z
+        out[43] = fog.start
+        out[44] = fog.falloff
+    linear := self.grade != none
+    for f, field in self.grass.enumerate()
+        o := GRASS_FRAME_FLOATS + f * GRASS_FIELD_FLOATS
+        if field.ground < 0 or field.ground >= grounds.len()
+            continue
+        ground := grounds[field.ground]
+        out[o] = field.at.x
+        out[o + 1] = field.at.y
+        out[o + 2] = field.at.z
+        out[o + 3] = ground.size
+        out[o + 4] = ground.across.to_float()
+        out[o + 5] = (ground.across - 1).to_float() / ground.size
+        out[o + 6] = starts[field.ground].to_float()
+        out[o + 7] = -1.0
+        if img := ground.cover
+            out[o + 7] = (starts[field.ground] + ground.across * ground.across).to_float()
+            out[o + 8] = img.width.to_float()
+            out[o + 9] = img.height.to_float()
+        out[o + 10] = field.height
+        out[o + 11] = field.width
+        root := grass_rgb(field.root, linear)
+        tip := grass_rgb(field.tip, linear)
+        far := grass_rgb(field.far, linear)
+        out[o + 12] = root.x
+        out[o + 13] = root.y
+        out[o + 14] = root.z
+        out[o + 15] = field.through.max(0.0).min(1.0)
+        out[o + 16] = tip.x
+        out[o + 17] = tip.y
+        out[o + 18] = tip.z
+        out[o + 19] = field.sway
+        out[o + 20] = far.x
+        out[o + 21] = far.y
+        out[o + 22] = far.z
+        out[o + 23] = field.reach
+        out[o + 24] = field.near
+        out[o + 25] = field.blades().to_float()
+    out
