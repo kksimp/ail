@@ -707,6 +707,8 @@ pub struct Vulkan
     shade Shade?
     target Target?
     loaded List[Loaded]
+    ## The four bytes `put_f32` writes a number through.
+    word List[u8]
     ## How often a mesh was replaced by or with one of nothing.
     hollowed int = 0
     ## What a fragment shader reads a texture through (std.gfx3d.17): one for
@@ -1102,6 +1104,13 @@ fn float_bits(v float) int
 
 fn f32_at(a int, off int, v float)
     u32_at(a, off, float_bits(v))
+
+## `f32_at` through a word the device keeps: a list of the four bytes made
+## anew was a block of garbage for each of a frame's hundreds of numbers.
+fn Vulkan.put_f32(mut self, a int, off int, v float)
+    self.word.clear()
+    self.word.push_f32_le(v)
+    u32_at(a, off, self.word.u32_le(0))
 
 fn read_u32(a int, off int) int
     unsafe
@@ -2959,6 +2968,7 @@ pub fn open() Vulkan ! VulkanError
         shade: none,
         target: none,
         loaded: [],
+        word: [],
         samplers: make_samplers(device, aniso)?,
         texture_layout: texture_layout,
         textures: [],
@@ -4090,9 +4100,7 @@ pub fn Vulkan.replace(mut self, handle int, mesh gfx3d.Mesh) ! VulkanError
     mut made := [write_mesh(mesh, form, staging.map)]
     self.own(mut made, staging)?
     self.loaded[handle] = made[0]
-    # Its box may differ: every item is placed again.
-    self.places[0].from.clear()
-    self.places[1].from.clear()
+    self.relist(handle)
 
 ## Fills `order` with the items of `scene` this device can draw, in
 ## `Scene.draw_order`'s order: the solid ones as they come, then the see-through
@@ -4154,21 +4162,33 @@ fn Vulkan.light_of(
         return gfx3d.identity()
     scene.light_matrix(meshes, boxes: self.boxes, placed: placed, spans: spans)
 
+## Lists what each mesh handed over since the last frame is placed by. The
+## lists are kept: made anew each frame they read every mesh held and were a
+## good part of a frame's garbage.
+fn Vulkan.list_meshes(mut self)
+    for k in self.boxes.len()..self.loaded.len()
+        self.boxes.push((self.loaded[k].low, self.loaded[k].high))
+        self.bent.push(self.loaded[k].joints > 0)
+        self.jointed.push(self.loaded[k].joints)
+    for k in self.places[0].stemmed.len()..self.loaded.len()
+        self.places[0].stemmed.push(self.loaded[k].stemmed)
+
+## Lists the mesh of `handle` anew after it was replaced, and has every item
+## placed again, as its box may differ.
+fn Vulkan.relist(mut self, handle int)
+    if handle < self.boxes.len()
+        self.boxes[handle] = (self.loaded[handle].low, self.loaded[handle].high)
+        self.bent[handle] = self.loaded[handle].joints > 0
+        self.jointed[handle] = self.loaded[handle].joints
+    for set in 0..2
+        if handle < self.places[set].stemmed.len()
+            self.places[set].stemmed[handle] = self.loaded[handle].stemmed
+        self.places[set].from.clear()
+
 ## Where a frame's items are, worked out once for its shadow map, its culling
 ## and its records.
 fn Vulkan.place(mut self, meshes List[gfx3d.Mesh], scene gfx3d.Scene)
-    # The meshes' boxes and joints, listed once for the frame: each list made
-    # anew by every step that reads it was a copy of every loaded mesh's
-    # record four times a frame.
-    self.boxes.clear()
-    self.bent.clear()
-    self.places[0].stemmed.clear()
-    self.jointed.clear()
-    for k in 0..self.loaded.len()
-        self.boxes.push((self.loaded[k].low, self.loaded[k].high))
-        self.bent.push(self.loaded[k].joints > 0)
-        self.places[0].stemmed.push(self.loaded[k].stemmed)
-        self.jointed.push(self.loaded[k].joints)
+    self.list_meshes()
     scene.place(mut self.places[0], self.boxes, self.bent)
     scene.hold_sun(mut self.square_keep, mut self.places[0])
     # How far each caster reaches across the light, for the light's matrix,
@@ -4271,10 +4291,10 @@ fn copy_bytes(at int, data List[u8])
 
 ## The 128 bytes of push constants (see std.gfx3d.spirv): the matrix to clip
 ## space, then the light's.
-fn push_matrices(a int, to_clip gfx3d.Mat4, lm gfx3d.Mat4)
+fn Vulkan.push_matrices(mut self, a int, to_clip gfx3d.Mat4, lm gfx3d.Mat4)
     for i in 0..16
-        f32_at(a, i * 4, to_clip.m[i])
-        f32_at(a, 64 + i * 4, lm.m[i])
+        self.put_f32(a, i * 4, to_clip.m[i])
+        self.put_f32(a, 64 + i * 4, lm.m[i])
 
 ## A depth image of one sample, kept after the pass for copying.
 fn make_map_pass(device int, held bool = false) int ! VulkanError
@@ -5834,14 +5854,14 @@ fn Vulkan.set_lamps(
     eye := scene.camera.eye()
     seen := eye else scene.camera.towards(gfx3d.v3(0.0, 0.0, 0.0))
     for i, v in [seen.x, seen.y, seen.z].enumerate()
-        f32_at(at, i * 4, v)
-    f32_at(at, 12, if eye != none then 1.0 else 0.0)
+        self.put_f32(at, i * 4, v)
+    self.put_f32(at, 12, if eye != none then 1.0 else 0.0)
     count := self.lamps_now.len().min(gfx3d.MAX_POINT_LIGHTS)
-    f32_at(at, 16, count.to_float())
-    f32_at(at, 20, if scene.light.shadows then 1.0 else 0.0)
+    self.put_f32(at, 16, count.to_float())
+    self.put_f32(at, 20, if scene.light.shadows then 1.0 else 0.0)
     # The sky mirrored and rain (std.gfx3d.48 and .49).
-    f32_at(at, 24, scene.light.mirror.max(0.0))
-    f32_at(at, 28, scene.wetness)
+    self.put_f32(at, 24, scene.light.mirror.max(0.0))
+    self.put_f32(at, 28, scene.wetness)
     # The surroundings (std.gfx3d.50): their blurriest copy, -1 for none, and
     # their cube at binding 5, the white one without.
     mut last := -1.0
@@ -5850,7 +5870,7 @@ fn Vulkan.set_lamps(
         if t >= 0 and t + 1 < self.held.len() and self.held[t + 1][9] == 1
             last = self.held[t + 1][10].to_float() * 0.25
             view = self.held[t + 1][2]
-    f32_at(at, 1312, last)
+    self.put_f32(at, 1312, last)
     # What the sky shows stays `environment`, at binding 6 (std.gfx3d.57).
     mut back := view
     if t := scene.environment
@@ -5860,44 +5880,44 @@ fn Vulkan.set_lamps(
     # their squares of the map.
     casting := scene.lamp_shadows()
     side := gfx3d.lamp_face_side(casting)
-    f32_at(at, 1316, casting.to_float())
-    f32_at(at, 1320, side.to_float())
+    self.put_f32(at, 1316, casting.to_float())
+    self.put_f32(at, 1320, side.to_float())
     # How much the surroundings light surfaces (std.gfx3d.60).
-    f32_at(at, 1324, scene.light.bounce.max(0.0))
+    self.put_f32(at, 1324, scene.light.bounce.max(0.0))
     # Shafts of light (std.gfx3d.62), for their own shader.
     for i, v in gfx3d.shaft_block(scene, lm).enumerate()
-        f32_at(at, 1328 + i * 4, v)
+        self.put_f32(at, 1328 + i * 4, v)
     for i, v in scene.veil_block().enumerate()
-        f32_at(at, 1408 + i * 4, v)
+        self.put_f32(at, 1408 + i * 4, v)
     # Puddles (std.gfx3d.82).
     pooled, per := scene.puddle_block()
-    f32_at(at, 1664, pooled)
-    f32_at(at, 1668, per)
+    self.put_f32(at, 1664, pooled)
+    self.put_f32(at, 1668, per)
     # And the rings of raindrops (std.gfx3d.83).
     steep, per_ring := scene.ring_block()
-    f32_at(at, 1672, steep)
-    f32_at(at, 1676, per_ring)
+    self.put_f32(at, 1672, steep)
+    self.put_f32(at, 1676, per_ring)
     # The frame before and the numbers to find a place in it
     # (std.gfx3d.84); a reach of 0 without one.
     # Each lamp's cone (std.gfx3d.86), in the lamps' order: also for a scene
     # without one, which the shader with every effect may draw.
     for k, value in gfx3d.cone_block(self.lamps_now).enumerate()
-        f32_at(at, 1824 + k * 4, value)
+        self.put_f32(at, 1824 + k * 4, value)
     # The finishes (std.gfx3d.89), and what gives the pixels a metre covers
     # at a distance.
     # Written with no finish too: the shader with every effect reads them.
     for k, value in scene.finish_block().enumerate()
-        f32_at(at, 2336 + k * 4, value)
+        self.put_f32(at, 2336 + k * 4, value)
     tail := 2336 + gfx3d.MAX_FINISHES * gfx3d.FINISH_FLOATS * 4
-    f32_at(at, tail, scene.detail_scale(tall))
-    f32_at(at, tail + 4, gfx3d.sunk_scale(lm))
+    self.put_f32(at, tail, scene.detail_scale(tall))
+    self.put_f32(at, tail + 4, gfx3d.sunk_scale(lm))
     for k, value in scene.bead_block().enumerate()
-        f32_at(at, tail + 16 + k * 4, value)
+        self.put_f32(at, tail + 16 + k * 4, value)
     for k, value in scene.fine_block().enumerate()
-        f32_at(at, tail + 16 + gfx3d.MAX_FINISHES * 4 + k * 4, value)
+        self.put_f32(at, tail + 16 + gfx3d.MAX_FINISHES * 4 + k * 4, value)
     # The street around a live environment (std.gfx3d.140).
     for k, value in gfx3d.walls_block(self.walls_now).enumerate()
-        f32_at(at, 3296 + k * 4, value)
+        self.put_f32(at, 3296 + k * 4, value)
     # Many lamps (std.gfx3d.87): their cells, written when the lamps change.
     # A scene without them has its lamps listed in the first cell and a cell
     # size without end (`per` 0), for the shader with every effect.
@@ -5925,18 +5945,18 @@ fn Vulkan.set_lamps(
             copy_bytes(at + LAMP_BYTES + gfx3d.MANY_LISTS_AT * 16, lists)
         else
             for k, v in [0.0, 0.0, 0.0, count.to_float(), 0.0, count.to_float()].enumerate()
-                f32_at(at, LAMP_BYTES + k * 4, v)
+                self.put_f32(at, LAMP_BYTES + k * 4, v)
             for i in 0..count
                 for k, v in self.lamps_now[i].fours().enumerate()
-                    f32_at(at, LAMP_BYTES + (gfx3d.MANY_LAMPS_AT + i * 3) * 16 + k * 4, v)
-                f32_at(at, LAMP_BYTES + gfx3d.MANY_LISTS_AT * 16 + i * 4, i.to_float())
+                    self.put_f32(at, LAMP_BYTES + (gfx3d.MANY_LAMPS_AT + i * 3) * 16 + k * 4, v)
+                self.put_f32(at, LAMP_BYTES + gfx3d.MANY_LISTS_AT * 16 + i * 4, i.to_float())
         self.many_in = made.lamps.buffer
         self.many_for = self.lamps_now
         self.many_cells = cells
         self.many_most = most
     # Where the rain's square of the map lies (std.gfx3d.85); zeros without.
     for k, value in gfx3d.rain_slot(scene.rain_square()).enumerate()
-        f32_at(at, 1776 + k * 4, value)
+        self.put_f32(at, 1776 + k * 4, value)
     # Only a frame of the size being drawn is mirrored, or of one it is a
     # smaller one of (std.gfx3d.133).
     mut before := self.glass_vp
@@ -5950,13 +5970,13 @@ fn Vulkan.set_lamps(
         self.glass_read_size.1,
     ) else [0.0 for _ in 0..24]
     for i, v in mirror.enumerate()
-        f32_at(at, 1680 + i * 4, v)
+        self.put_f32(at, 1680 + i * 4, v)
     # Water (std.gfx3d.120), with the camera this frame is drawn with.
     if t := self.target
         for i, v in scene
             .water_block(scene.shaken(self.smooth_count, t.w, t.h), t.w, t.h)
             .enumerate()
-            f32_at(at, 2832 + i * 4, v)
+            self.put_f32(at, 2832 + i * 4, v)
     # Clouds (std.gfx3d.124) and their picture at binding 11, any without.
     mut cloud := if self.held.len() > 0 then self.held[0][2] else 0
     mut cloudy := false
@@ -5966,7 +5986,7 @@ fn Vulkan.set_lamps(
                 cloudy = scene.clouded()
                 cloud = self.held[c.picture + 1][2]
     for i, v in scene.cloud_block(ready: cloudy).enumerate()
-        f32_at(at, 3056 + i * 4, v)
+        self.put_f32(at, 3056 + i * 4, v)
     if cloud != self.cloud_view and cloud != 0
         self.bind_view(made.set, 11, cloud)
         self.cloud_view = cloud
@@ -5977,7 +5997,7 @@ fn Vulkan.set_lamps(
         for i, v in scene
             .bend_block(scene.shaken(self.smooth_count, t.w, t.h), t.w, t.h)
             .enumerate()
-            f32_at(at, 3104 + i * 4, v)
+            self.put_f32(at, 3104 + i * 4, v)
         if scene.looked_through()
             if self.under.len() != 3 or self.under_w != t.w or self.under_h != t.h
                 self.drop_under()
@@ -6078,28 +6098,28 @@ fn Vulkan.set_lamps(
     haze[6] = exposure
     haze[7] = tone
     for k, value in haze.enumerate()
-        f32_at(at, 1056 + k * 4, value)
+        self.put_f32(at, 1056 + k * 4, value)
     for k, value in scene.knobs().enumerate()
-        f32_at(at, 1088 + k * 4, value)
+        self.put_f32(at, 1088 + k * 4, value)
     # What the sky's light loses from below (std.gfx3d.44).
     under := scene.light.under()
     for k, value in [under.x, under.y, under.z].enumerate()
-        f32_at(at, 1108 + k * 4, value)
+        self.put_f32(at, 1108 + k * 4, value)
     # Where each square of the shadow map lies (std.gfx3d.43).
     for k, value in gfx3d.shadow_slots(squares).enumerate()
-        f32_at(at, 1120 + k * 4, value)
+        self.put_f32(at, 1120 + k * 4, value)
     for i in 0..count
         lamp := self.lamps_now[i]
         o := at + 32 + i * 32
-        f32_at(o, 0, lamp.at.x)
-        f32_at(o, 4, lamp.at.y)
-        f32_at(o, 8, lamp.at.z)
-        f32_at(o, 12, lamp.reach)
-        f32_at(o, 16, (lamp.color / 65536 % 256).to_float() / 255.0 * lamp.strength)
-        f32_at(o, 20, (lamp.color / 256 % 256).to_float() / 255.0 * lamp.strength)
-        f32_at(o, 24, (lamp.color % 256).to_float() / 255.0 * lamp.strength)
+        self.put_f32(o, 0, lamp.at.x)
+        self.put_f32(o, 4, lamp.at.y)
+        self.put_f32(o, 8, lamp.at.z)
+        self.put_f32(o, 12, lamp.reach)
+        self.put_f32(o, 16, (lamp.color / 65536 % 256).to_float() / 255.0 * lamp.strength)
+        self.put_f32(o, 20, (lamp.color / 256 % 256).to_float() / 255.0 * lamp.strength)
+        self.put_f32(o, 24, (lamp.color % 256).to_float() / 255.0 * lamp.strength)
         # The lamp's halo (std.gfx3d.59).
-        f32_at(o, 28, lamp.haloed())
+        self.put_f32(o, 28, lamp.haloed())
 
 ## Records the pass that draws the shadow map of `scene` and its copy to where
 ## the fragment shader reads it.
@@ -6176,7 +6196,7 @@ fn Vulkan.record_map(mut self, squares List[gfx3d.ShadowStep], scene gfx3d.Scene
             u32_at(scissor, 4, part.y + part.inset)
             u32_at(scissor, 8, part.side - 2 * part.inset)
             u32_at(scissor, 12, part.side - 2 * part.inset)
-            push_matrices(push, part.matrix, part.matrix)
+            self.push_matrices(push, part.matrix, part.matrix)
             vkCmdSetViewport(cb, 0, 1, viewport)
             vkCmdSetScissor(cb, 0, 1, scissor)
             vkCmdPushConstants(cb, self.layout, 0x11, 0, 128, push)
@@ -6308,7 +6328,7 @@ fn Vulkan.record(
     for i in 0..4
         to_clip[i * 4 + 1] = 0.0 - to_clip[i * 4 + 1]
     push := rec(128)
-    push_matrices(push, gfx3d.Mat4(m: to_clip), lm)
+    self.push_matrices(push, gfx3d.Mat4(m: to_clip), lm)
     instances := if held := self.instances then held.buffer else 0
     constants := rec(16)
     mut blending := false
@@ -6529,13 +6549,13 @@ fn Vulkan.record(
             if item_laid and not laying and not blending
                 # Marks (std.gfx3d.131) are drawn a little nearer than they are.
                 laying = true
-                push_matrices(
+                self.push_matrices(
                     push,
                     gfx3d.laid_matrix(gfx3d.Mat4(m: to_clip), scene.camera.eye()),
                     lm,
                 )
                 vkCmdPushConstants(cb, layout, 0x11, 0, 128, push)
-                push_matrices(push, gfx3d.Mat4(m: to_clip), lm)
+                self.push_matrices(push, gfx3d.Mat4(m: to_clip), lm)
             if (item_alpha < 1.0 or item_veiled) and not (item_laid and not blending)
                 if not blending
                     blending = true
