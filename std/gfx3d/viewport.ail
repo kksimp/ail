@@ -75,6 +75,8 @@ pub struct Viewport
     ## (std.gfx3d.64): the surface of the frame under way and its command
     ## buffer, and the surface the host shows.
     ahead bool = false
+    ## The factors named to `prepare_shrinks`.
+    shrinks List[float] = []
     ## With `AIL_3D_FRAMES=ahead2`, the next frame is also recorded while the
     ## GPU draws the one before: `show` hands its frame over and then names
     ## the one before, which is drawn by then.
@@ -155,6 +157,11 @@ pub fn Viewport.set_upscale(mut self, factor float)
         return
     self.upscale = factor
     self.stale = true
+
+## Names the factors a scene's `shrink` may take in this view
+## (std.gfx3d.133); `Renderer.prepare_shrinks` says what they cost.
+pub fn Viewport.prepare_shrinks(mut self, shrinks List[float])
+    self.shrinks = shrinks
 
 ## The size in pixels the scene is drawn at: `pixel_size()` over the upscale
 ## factor (std.gfx3d.65).
@@ -405,6 +412,7 @@ pub fn Viewport.show(mut self, mut renderer render.Renderer, scene gfx3d.Scene)
         if self.waiting
             return
         self.release(mut renderer)
+    renderer.prepare_shrinks(self.shrinks)
     pw, ph := self.pixel_size()
     # The scene's own size (std.gfx3d.65). A window of the program's own
     # enlarges its frames on the GPU (std.gfx3d.99).
