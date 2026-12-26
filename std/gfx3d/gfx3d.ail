@@ -5203,6 +5203,34 @@ pub struct Look
     pub contrast float = 1.0
     ## How much darker the corners are, 0 to 1: a corner keeps `1 - vignette`.
     pub vignette float = 0.0
+    ## How much the finished picture is sharpened, 0 for none to 1
+    ## (std.gfx3d.99): the last thing done to it, at the size it is shown.
+    ## About 0.3 suits a frame that is not enlarged; near 1 thin things get
+    ## light rims.
+    pub sharpen float = 0.0
+
+## How sharp an enlarged picture is made when the scene's look asks for no
+## sharpening of its own (std.gfx3d.99): FSR 1's own setting, 0.2 stops under
+## the most.
+pub ENLARGE_SHARPEN := 0.87
+
+## The most a neighbor may count against a pixel in `sharpened`: past it the
+## result looks unnatural.
+pub SHARPEN_LIMIT := 0.1875
+
+## Where the 12 places `enlarged` reads lie from the place `f`, x then y:
+## b c, e f g h, i j k l, n o.
+pub fn enlarge_places() List[int]
+    [0, -1, 1, -1, -1, 0, 0, 0, 1, 0, 2, 0, -1, 1, 0, 1, 1, 1, 2, 1, 0, 2, 1, 2]
+
+## How much a frame of the scene is sharpened (std.gfx3d.99): the look's
+## `sharpen`, or `ENLARGE_SHARPEN` for a frame that is `enlarged` and has
+## none of its own.
+pub fn Scene.sharpen_now(self, enlarged bool) float
+    if how := self.look
+        if how.sharpen > 0.0
+            return how.sharpen.min(1.0)
+    if enlarged then ENLARGE_SHARPEN else 0.0
 
 ## What colour grading needs for a frame `w` by `h` (std.gfx3d.76), or `none`
 ## when the scene has no look or one that changes nothing: the tint's red,

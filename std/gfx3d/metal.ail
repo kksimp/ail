@@ -1101,6 +1101,112 @@ SHADERS := """
         float3 done = clamp(pushed * dim, float3(0.0), float3(1.0));
         return float4(swap ? done.zyx : done, now.w);
     }
+    // Enlarging and sharpening (std.gfx3d.99), as std.gfx3d.soft has them
+    // in `enlarged` and `sharpened`. Ported from ffx_fsr1.h, v1.20210629,
+    // Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved,
+    // under the MIT licence in NOTICE, and changed: written again from its
+    // scalar path, reading whole pixels, with no HDR, grain or denoise part.
+    // g.sizes is the frame's width and height, then the picture's.
+    struct Grow \{ float4 sizes; };
+    static float3 grow_edge(float w, float a, float b, float c, float d, float e) \{
+        float dir_x = d - b;
+        float len_x = min(abs(dir_x) / max(max(abs(d - c), abs(c - b)), 1.0e-20), 1.0);
+        float dir_y = e - a;
+        float len_y = min(abs(dir_y) / max(max(abs(e - c), abs(c - a)), 1.0e-20), 1.0);
+        return float3(dir_x, dir_y, len_x * len_x + len_y * len_y) * w;
+    }
+    fragment float4 enlarge_f(float4 pos [[position]], constant Grow& g [[buffer(0)]],
+                              texture2d<float> frame [[texture(0)]]) \{
+        // gfx3d.enlarge_places: b c, e f g h, i j k l, n o.
+        const int places[24] = \{
+            0, -1, 1, -1, -1, 0, 0, 0, 1, 0, 2, 0, -1, 1, 0, 1, 1, 1, 2, 1, 0, 2, 1, 2,
+        };
+        float px = pos.x * g.sizes.x / g.sizes.z - 0.5;
+        float py = pos.y * g.sizes.y / g.sizes.w - 0.5;
+        float fx = floor(px);
+        float fy = floor(py);
+        float tx = px - fx;
+        float ty = py - fy;
+        int last_x = int(g.sizes.x) - 1;
+        int last_y = int(g.sizes.y) - 1;
+        float3 taps[12];
+        float light[12];
+        for (int k = 0; k < 12; k++) \{
+            int x = min(max(int(fx) + places[k * 2], 0), last_x);
+            int y = min(max(int(fy) + places[k * 2 + 1], 0), last_y);
+            taps[k] = frame.read(uint2(x, y)).xyz;
+            light[k] = taps[k].z * 0.5 + (taps[k].x * 0.5 + taps[k].y);
+        }
+        float3 sums = grow_edge((1.0 - tx) * (1.0 - ty), light[0], light[2], light[3], light[4], light[7])
+            + grow_edge(tx * (1.0 - ty), light[1], light[3], light[4], light[5], light[8])
+            + grow_edge((1.0 - tx) * ty, light[3], light[6], light[7], light[8], light[10])
+            + grow_edge(tx * ty, light[4], light[7], light[8], light[9], light[11]);
+        float dir_x = sums.x;
+        float dir_y = sums.y;
+        float size = dir_x * dir_x + dir_y * dir_y;
+        if (size < 1.0 / 32768.0) \{
+            dir_x = 1.0;
+            dir_y = 0.0;
+        } else \{
+            float under = 1.0 / sqrt(size);
+            dir_x *= under;
+            dir_y *= under;
+        }
+        float len = sums.z * 0.5;
+        len = len * len;
+        float stretch = (dir_x * dir_x + dir_y * dir_y) / max(abs(dir_x), abs(dir_y));
+        float len_x = 1.0 + (stretch - 1.0) * len;
+        float len_y = 1.0 - 0.5 * len;
+        float lobe = 0.5 + (0.25 - 0.04 - 0.5) * len;
+        float clip = 1.0 / lobe;
+        float3 sum = float3(0.0);
+        float sum_w = 0.0;
+        for (int k = 0; k < 12; k++) \{
+            float off_x = float(places[k * 2]) - tx;
+            float off_y = float(places[k * 2 + 1]) - ty;
+            float vx = (off_x * dir_x + off_y * dir_y) * len_x;
+            float vy = (off_y * dir_x - off_x * dir_y) * len_y;
+            float d2 = min(vx * vx + vy * vy, clip);
+            float base = 0.4 * d2 - 1.0;
+            float window = lobe * d2 - 1.0;
+            base = 1.5625 * base * base - 0.5625;
+            float weight = base * window * window;
+            sum += taps[k] * weight;
+            sum_w += weight;
+        }
+        float3 low = min(min(taps[3], taps[4]), min(taps[7], taps[8]));
+        float3 high = max(max(taps[3], taps[4]), max(taps[7], taps[8]));
+        float3 done = min(max(sum * (1.0 / sum_w), low), high);
+        int near_x = min(max(int(fx) + (tx < 0.5 ? 0 : 1), 0), last_x);
+        int near_y = min(max(int(fy) + (ty < 0.5 ? 0 : 1), 0), last_y);
+        return float4(done, frame.read(uint2(near_x, near_y)).w);
+    }
+    // k.how is how much, 0 to 1, then the picture's width and height.
+    struct Keen \{ float4 how; };
+    fragment float4 sharpen_f(float4 pos [[position]], constant Keen& k [[buffer(0)]],
+                              texture2d<float> frame [[texture(0)]]) \{
+        int x = int(pos.x);
+        int y = int(pos.y);
+        int last_x = int(k.how.y) - 1;
+        int last_y = int(k.how.z) - 1;
+        float4 now = frame.read(uint2(x, y));
+        float3 b = frame.read(uint2(x, max(y - 1, 0))).xyz;
+        float3 d = frame.read(uint2(max(x - 1, 0), y)).xyz;
+        float3 f = frame.read(uint2(min(x + 1, last_x), y)).xyz;
+        float3 e = frame.read(uint2(x, min(y + 1, last_y))).xyz;
+        float3 low = min(min(b, d), min(f, e));
+        float3 high = max(max(b, d), max(f, e));
+        float3 own = now.xyz;
+        float3 hit_low = min(low, own) / max(4.0 * high, float3(1.0e-20));
+        float3 hit_high = (float3(1.0) - max(high, own))
+            / min(4.0 * low - float3(4.0), float3(-1.0e-20));
+        float3 each = max(-hit_low, hit_high);
+        // gfx3d.SHARPEN_LIMIT.
+        float lobe = min(max(max(each.x, max(each.y, each.z)), -0.1875), 0.0)
+            * min(max(k.how.x, 0.0), 1.0);
+        float3 done = (lobe * (b + d + f + e) + own) * (1.0 / (4.0 * lobe + 1.0));
+        return float4(min(max(done, float3(0.0)), float3(1.0)), now.w);
+    }
     // Depth of field (std.gfx3d.79), as std.gfx3d.soft has it in `focused`:
     // l is gfx3d.Scene.focus_block, the curve from a depth to a distance,
     // the distance all is sharp up to and 1 over the range, then the widest
@@ -1701,6 +1807,14 @@ pub struct Metal
     ## frame is drawn into.
     look_pso int = 0
     graded int = 0
+    ## What enlarging and sharpening need (std.gfx3d.99): the two pipelines,
+    ## the sharpened picture of a frame that is read back, and the enlarged
+    ## one, `grown_size` wide and high, that the sharpener reads.
+    enlarge_pso int = 0
+    sharpen_pso int = 0
+    sharp int = 0
+    grown int = 0
+    grown_size List[int] = []
     ## Depth of field (std.gfx3d.79): its pipeline and the picture the frame
     ## is drawn into with what is far blurred.
     focus_pso int = 0
@@ -1761,6 +1875,9 @@ pub struct Metal
     ## picture it reads, and a picture it writes when it cannot write a shared
     ## surface itself (0 when it can).
     pub enlarges bool = false
+    ## Whether MetalFX does the enlarging; else the device's own passes do
+    ## (std.gfx3d.99).
+    scales bool = false
     scaler int = 0
     scaler_sizes List[int] = []
     small int = 0
@@ -2325,7 +2442,8 @@ pub fn open() Metal ! MetalError
         sets: (env.get("AIL_3D_SETS") else "") != "0",
         ranged: (env.get("AIL_3D_BIND_RANGE") else "") != "0",
         tiles: tile_memory(device),
-        enlarges: metalfx(device),
+        enlarges: true,
+        scales: metalfx(device),
     )
 
 ## Whether `device` is an Apple GPU, which shades a tile at a time in memory on
@@ -2588,6 +2706,9 @@ fn Metal.resize(mut self, w int, h int) ! MetalError
     self.kept = []
     self.kept_deep = 0
     self.graded = 0
+    if self.sharp != 0
+        msg0(self.sharp, "release")
+    self.sharp = 0
     self.lensed = 0
     self.streaks = 0
     self.kept_turn = -1
@@ -3801,6 +3922,52 @@ fn Metal.encode_look(self, command int, block List[float], frame int, swap bool)
         pool_give(self.spare, held, values.len() * 4)
     self.graded
 
+## Makes what sharpening needs and the frame does not have yet
+## (std.gfx3d.99): with `own` a picture for a sharpened frame that is read
+## back, and with `tw` a `tw` by `th` picture for an enlarged one.
+fn Metal.hold_sharpen(mut self, own bool, tw int, th int) ! MetalError
+    if self.sharpen_pso == 0
+        self.sharpen_pso = flat_pipeline(
+            self.device,
+            self.library,
+            "sharpen_f",
+            PIXEL_FORMAT,
+            1,
+            0,
+        )?
+    if own and self.sharp == 0
+        self.sharp = texture(self.device, PIXEL_FORMAT, self.w, self.h, 1, read: true)
+        if self.sharp == 0
+            return MetalError(why: "std.gfx3d.8: cannot make a {self.w}x{self.h} frame")
+    if tw > 0 and self.grown_size != [tw, th]
+        if self.grown != 0
+            msg0(self.grown, "release")
+        # Drawn into (4) and read (1).
+        self.grown = flat_texture(self.device, tw, th, 5)
+        self.grown_size = [tw, th]
+        if self.grown == 0
+            self.grown_size = []
+            return MetalError(why: "std.gfx3d.8: cannot make a {tw}x{th} frame")
+
+## One pass over a whole picture: `pso` reads `from` and draws into `to`,
+## with `values` as its block.
+fn Metal.encode_whole(self, command int, pso int, values List[float], from int, to int)
+    unsafe
+        held := pool_take(self.spare, values.len() * 4)
+        put_floats(held, values)
+        desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
+        first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+        msg1(first, "setTexture:", to)
+        msg1(first, "setLoadAction:", 0)
+        msg1(first, "setStoreAction:", 1)
+        enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
+        msg1(enc, "setRenderPipelineState:", pso)
+        msg2(enc, "setFragmentTexture:atIndex:", from, 0)
+        msg3(enc, "setFragmentBytes:length:atIndex:", address(held), values.len() * 4, 0)
+        msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
+        msg0(enc, "endEncoding")
+        pool_give(self.spare, held, values.len() * 4)
+
 ## Makes what depth of field needs and the frame does not have yet.
 fn Metal.hold_focus(mut self) ! MetalError
     if self.focus_pso == 0
@@ -4263,9 +4430,13 @@ pub fn Metal.draw_shared(
     mut dw := w
     mut dh := h
     mut enlarge := false
+    # Enlarged by the device's own passes (std.gfx3d.99), where MetalFX is
+    # not there to.
+    mut plain := false
     if tw != w or th != h
-        enlarge = self.enlarges and tw >= w and th >= h and self.hold_scaler(w, h, tw, th)
-        if not enlarge
+        enlarge = self.scales and tw >= w and th >= h and self.hold_scaler(w, h, tw, th)
+        plain = not enlarge and tw >= w and th >= h
+        if not enlarge and not plain
             dw = tw
             dh = th
     unsafe
@@ -4280,6 +4451,7 @@ pub fn Metal.draw_shared(
             mem.null(),
             enlarge: enlarge,
             ahead: ahead,
+            plain: plain,
         ) else err
             objc_autoreleasePoolPop(frame_pool)
             return err
@@ -4334,8 +4506,12 @@ fn Metal.run(
     dst *u8,
     enlarge bool = false,
     ahead bool = false,
+    plain bool = false,
 ) ! MetalError
     swap := target == 0
+    # How much the finished frame is sharpened (std.gfx3d.99). One that
+    # MetalFX enlarged is sharpened only when the look asks.
+    keen := scene.sharpen_now(plain)
     # At most one frame is under way. A frame that is itself handed over
     # (`ahead`) is recorded while that one is drawn, into the other set of
     # buffers, and waits for it only once it is handed over itself; any other
@@ -4367,6 +4543,20 @@ fn Metal.run(
     settling := scene.smoothing != none
     # Colour grading (std.gfx3d.76) is done there too, after smoothing.
     look := scene.look_block(w, h)
+    # The size of an enlarged frame's picture.
+    tw := if target != 0 then msg0(target, "width") else w
+    th := if target != 0 then msg0(target, "height") else h
+    if keen > 0.0 or plain
+        self.hold_sharpen(target == 0, if enlarge or plain then tw else 0, th)?
+    if plain and self.enlarge_pso == 0
+        self.enlarge_pso = flat_pipeline(
+            self.device,
+            self.library,
+            "enlarge_f",
+            PIXEL_FORMAT,
+            1,
+            0,
+        )?
     # Eye adapting (std.gfx3d.77) samples the frame there.
     adapt := scene.adapting()
     self.eye_used = 1.0
@@ -4387,6 +4577,8 @@ fn Metal.run(
         or lens != none
         or streak != none
         or mirroring
+        or plain
+        or keen > 0.0
     # An enlarged frame (std.gfx3d.65) is resolved into the small picture.
     resolve := if after then self.resolved elif enlarge then self.small elif target
         != 0 then target else self.resolved
@@ -4768,14 +4960,43 @@ fn Metal.run(
             copy := msg0(command, "blitCommandEncoder")
             msg2(copy, "copyFromTexture:toTexture:", shown, self.small)
             msg0(copy, "endEncoding")
-        out := if self.large != 0 then self.large else target
+        out := if self.large != 0 then self.large elif keen > 0.0 then self.grown else target
         msg1(self.scaler, "setColorTexture:", self.small)
         msg1(self.scaler, "setOutputTexture:", out)
         msg1(self.scaler, "encodeToCommandBuffer:", command)
-        if self.large != 0
+        if keen > 0.0
+            self.encode_whole(
+                command,
+                self.sharpen_pso,
+                [keen, tw.to_float(), th.to_float(), 0.0],
+                out,
+                target,
+            )
+        elif self.large != 0
             blit := msg0(command, "blitCommandEncoder")
             msg2(blit, "copyFromTexture:toTexture:", self.large, target)
             msg0(blit, "endEncoding")
+    elif plain
+        sizes := [w.to_float(), h.to_float(), tw.to_float(), th.to_float()]
+        self.encode_whole(command, self.enlarge_pso, sizes, shown, self.grown)
+        self.encode_whole(
+            command,
+            self.sharpen_pso,
+            [keen, tw.to_float(), th.to_float(), 0.0],
+            self.grown,
+            target,
+        )
+    elif keen > 0.0
+        # Into the surface, or into a picture that is read back.
+        to := if target != 0 then target else self.sharp
+        self.encode_whole(
+            command,
+            self.sharpen_pso,
+            [keen, w.to_float(), h.to_float(), 0.0],
+            shown,
+            to,
+        )
+        shown = to
     elif target != 0 and shown != target
         copy := msg0(command, "blitCommandEncoder")
         msg2(copy, "copyFromTexture:toTexture:", shown, target)
