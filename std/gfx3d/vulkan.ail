@@ -1171,7 +1171,17 @@ fn device_block(device int, physical int, size int, usage int) int ! VulkanError
 PIPES := Atomic(0)
 PIPES_NS := Atomic(0)
 
+## For measuring only: when the clock of `lap` began.
+LAP_FROM := Atomic(0)
+
+fn lap_at(t int) float
+    (t - LAP_FROM.load()).to_float() / 1000000.0
+
+pub fn lap(name str)
+    print("lap {lap_at(time.mono_ns()):.1} {name}")
+
 fn pipe_made(began int)
+    print("driver {lap_at(began):.1} for {(time.mono_ns() - began).to_float() / 1000000.0:.1}")
     PIPES.add(1)
     PIPES_NS.add(time.mono_ns() - began)
 
@@ -1395,6 +1405,7 @@ fn make_some(
     made
 
 fn make_want(device int, w Want, at int)(int, int, str)
+    began := time.mono_ns()
     one := make_pipeline(
         device,
         w.layout,
@@ -1409,6 +1420,7 @@ fn make_want(device int, w Want, at int)(int, int, str)
         extras: w.extras,
     ) else err
         return (at, 0, err.why)
+    print("want {lap_at(began):.1} for {(time.mono_ns() - began).to_float() / 1000000.0:.1} kind {w.kind.name()} lit {w.lit} bends {w.bends} layered {w.layered} paint {w.paint.len()} effects {w.extras.count_ones()} mask {w.extras}")
     (at, one, "")
 
 ## The pipelines of `wants`, in their order, several made at once: nearly all
@@ -2639,6 +2651,7 @@ pub fn open() Vulkan ! VulkanError
         return VulkanError(why: "std.gfx3d.10: no Vulkan loader (libvulkan.so.1, vulkan-1.dll)")
     COLD.store((env.get("AIL_3D_COLD") else "").to_int() else 0)
     PIPE_FAIL.store((env.get("AIL_3D_PIPE_FAIL") else "").to_int() else 0)
+    LAP_FROM.store(time.mono_ns())
     # VkApplicationInfo asks for Vulkan 1.1.
     app := info(0, 48)
     u32_at(app, 44, 0x00401000)
@@ -2658,6 +2671,7 @@ pub fn open() Vulkan ! VulkanError
             u32_at(create, 48, 0)
             check(vkCreateInstance(create, 0, cell), "vkCreateInstance")?
     instance := take(cell)
+    lap("instance")
     count := rec(8)
     u32_at(count, 0, 8)
     devices := rec(8 * 8)
@@ -2689,6 +2703,7 @@ pub fn open() Vulkan ! VulkanError
         release(props)
     if physical == 0
         return VulkanError(why: "std.gfx3d.10: no Vulkan device that can draw")
+    lap("devices listed")
     priority := rec(8)
     f32_at(priority, 0, 1.0)
     queue_info := info(2, 40)
@@ -2728,6 +2743,7 @@ pub fn open() Vulkan ! VulkanError
             u32_at(device_info, 48, 0)
             check(vkCreateDevice(physical, device_info, 0, device_cell), "vkCreateDevice")?
     device := take(device_cell)
+    lap("device")
     queue_cell := rec(8)
     unsafe
         vkGetDeviceQueue(device, family, 0, queue_cell)
@@ -2750,11 +2766,13 @@ pub fn open() Vulkan ! VulkanError
         )?
     command := take(command_cell)
     stamps, period, mask := stamp_pool(physical, device, family)?
+    lap("queue, stamps")
     render_pass := make_render_pass(device)?
     texture_layout := make_texture_layout(device)?
     layout := make_layout(device, texture_layout)?
     pipeline := make_pipeline(device, layout, render_pass, Kind.Solid, false)?
     clear_pipeline := make_pipeline(device, layout, render_pass, Kind.Clear, false)?
+    lap("open done")
     Vulkan(
         told: Told(),
         device: device,
@@ -4357,8 +4375,10 @@ MANY_BYTES := gfx3d.MANY_FOURS * 16
 fn Vulkan.shading(mut self) Shade ! VulkanError
     if held := self.shade
         return held
+    lap("shading begins")
     made := self.make_shade()?
     self.shade = made
+    lap("shading done")
     made
 
 ## Keeps the shader with `code` (std.gfx3d.41). Its pipelines are made for the
@@ -5069,17 +5089,22 @@ pub fn Vulkan.prepare(
         return VulkanError(why: "a picture needs a positive size")
     # A frame under way may read what another size takes the place of.
     self.finish()?
+    lap("prepare begins")
     target := self.sized(w, h)?
+    lap("target")
     self.told.any = true
     if any_effect
         self.told.mask = LIT_FULL + gfx3d.EXTRA_WATER
     mut lacks := Lacks()
     for n in 0..scenes.len()
         self.scene_ready(mut lacks, scenes[n], target)?
+        lap("scene {n} ready")
     if enlarges or self.upscale > 1.0 or scenes.any(|scene| scene.sharpen_now(false) > 0.0)
         _ := self.enlarging_ready()?
+    lap("enlarging")
     self.stand_ins(mut lacks)
     self.make_lacks(lacks)?
+    lap("prepare done")
 
 ## `prepare` for one scene, but for the pipelines of its sets of effects and
 ## of the game's own shaders, which it adds to `lacks`.
