@@ -331,6 +331,21 @@ pub fn Mesh.posed(self, pose List[Mat4]) Mesh
         colors: self.colors,
     )
 
+## `a.min(b)` and `a.max(b)` in plain comparisons, because `float.min` and
+## `float.max` are calls into the runtime, which were half the time of the
+## bounds of a crowd. To go once the compiler makes them instructions.
+## They differ from those for a NaN and in which zero they give: a bound of
+## -0 is the bound of 0, and a pose with a NaN in it draws nothing.
+fn lesser(a float, b float) float
+    if a < b
+        return a
+    b
+
+fn greater(a float, b float) float
+    if a > b
+        return a
+    b
+
 ## A box around wherever `pose` can take a mesh that lies between `low` and
 ## `high`: a blend of joints stays inside what each joint alone reaches.
 pub fn posed_bounds(low Vec3, high Vec3, pose List[Mat4])(Vec3, Vec3)
@@ -345,13 +360,50 @@ pub fn posed_bounds(low Vec3, high Vec3, pose List[Mat4])(Vec3, Vec3)
     mut hx := -1.0e30
     mut hy := -1.0e30
     mut hz := -1.0e30
-    for k in 0..pose.len()
-        lx = lx.min((pose[k].m[0] * low.x).min(pose[k].m[0] * high.x) + (pose[k].m[4] * low.y).min(pose[k].m[4] * high.y) + (pose[k].m[8] * low.z).min(pose[k].m[8] * high.z) + pose[k].m[12])
-        ly = ly.min((pose[k].m[1] * low.x).min(pose[k].m[1] * high.x) + (pose[k].m[5] * low.y).min(pose[k].m[5] * high.y) + (pose[k].m[9] * low.z).min(pose[k].m[9] * high.z) + pose[k].m[13])
-        lz = lz.min((pose[k].m[2] * low.x).min(pose[k].m[2] * high.x) + (pose[k].m[6] * low.y).min(pose[k].m[6] * high.y) + (pose[k].m[10] * low.z).min(pose[k].m[10] * high.z) + pose[k].m[14])
-        hx = hx.max((pose[k].m[0] * low.x).max(pose[k].m[0] * high.x) + (pose[k].m[4] * low.y).max(pose[k].m[4] * high.y) + (pose[k].m[8] * low.z).max(pose[k].m[8] * high.z) + pose[k].m[12])
-        hy = hy.max((pose[k].m[1] * low.x).max(pose[k].m[1] * high.x) + (pose[k].m[5] * low.y).max(pose[k].m[5] * high.y) + (pose[k].m[9] * low.z).max(pose[k].m[9] * high.z) + pose[k].m[13])
-        hz = hz.max((pose[k].m[2] * low.x).max(pose[k].m[2] * high.x) + (pose[k].m[6] * low.y).max(pose[k].m[6] * high.y) + (pose[k].m[10] * low.z).max(pose[k].m[10] * high.z) + pose[k].m[14])
+    for joint in pose
+        m := joint.m
+        lx = lesser(
+            lx,
+            lesser(
+                m[0] * low.x,
+                m[0] * high.x,
+            ) + lesser(m[4] * low.y, m[4] * high.y) + lesser(m[8] * low.z, m[8] * high.z) + m[12],
+        )
+        hx = greater(
+            hx,
+            greater(
+                m[0] * low.x,
+                m[0] * high.x,
+            ) + greater(m[4] * low.y, m[4] * high.y) + greater(m[8] * low.z, m[8] * high.z) + m[12],
+        )
+        ly = lesser(
+            ly,
+            lesser(
+                m[1] * low.x,
+                m[1] * high.x,
+            ) + lesser(m[5] * low.y, m[5] * high.y) + lesser(m[9] * low.z, m[9] * high.z) + m[13],
+        )
+        hy = greater(
+            hy,
+            greater(
+                m[1] * low.x,
+                m[1] * high.x,
+            ) + greater(m[5] * low.y, m[5] * high.y) + greater(m[9] * low.z, m[9] * high.z) + m[13],
+        )
+        lz = lesser(
+            lz,
+            lesser(m[2] * low.x, m[2] * high.x) + lesser(m[6] * low.y, m[6] * high.y) + lesser(
+                m[10] * low.z,
+                m[10] * high.z,
+            ) + m[14],
+        )
+        hz = greater(
+            hz,
+            greater(m[2] * low.x, m[2] * high.x) + greater(m[6] * low.y, m[6] * high.y) + greater(
+                m[10] * low.z,
+                m[10] * high.z,
+            ) + m[14],
+        )
     (v3(lx, ly, lz), v3(hx, hy, hz))
 
 ## `pose` as `Instance.bones` holds it: 64 bytes a joint, its 16 numbers as
@@ -386,13 +438,64 @@ fn packed_bounds(low Vec3, high Vec3, bones bytes)(Vec3, Vec3)
         tx := bones.f32_le(o + 48)
         ty := bones.f32_le(o + 52)
         tz := bones.f32_le(o + 56)
-        lx = lx.min((ax * low.x).min(ax * high.x) + (bx * low.y).min(bx * high.y) + (gx * low.z).min(gx * high.z) + tx)
-        ly = ly.min((ay * low.x).min(ay * high.x) + (by * low.y).min(by * high.y) + (gy * low.z).min(gy * high.z) + ty)
-        lz = lz.min((az * low.x).min(az * high.x) + (bz * low.y).min(bz * high.y) + (gz * low.z).min(gz * high.z) + tz)
-        hx = hx.max((ax * low.x).max(ax * high.x) + (bx * low.y).max(bx * high.y) + (gx * low.z).max(gx * high.z) + tx)
-        hy = hy.max((ay * low.x).max(ay * high.x) + (by * low.y).max(by * high.y) + (gy * low.z).max(gy * high.z) + ty)
-        hz = hz.max((az * low.x).max(az * high.x) + (bz * low.y).max(bz * high.y) + (gz * low.z).max(gz * high.z) + tz)
+        lx = lesser(
+            lx,
+            lesser(
+                ax * low.x,
+                ax * high.x,
+            ) + lesser(bx * low.y, bx * high.y) + lesser(gx * low.z, gx * high.z) + tx,
+        )
+        ly = lesser(
+            ly,
+            lesser(
+                ay * low.x,
+                ay * high.x,
+            ) + lesser(by * low.y, by * high.y) + lesser(gy * low.z, gy * high.z) + ty,
+        )
+        lz = lesser(
+            lz,
+            lesser(
+                az * low.x,
+                az * high.x,
+            ) + lesser(bz * low.y, bz * high.y) + lesser(gz * low.z, gz * high.z) + tz,
+        )
+        hx = greater(
+            hx,
+            greater(
+                ax * low.x,
+                ax * high.x,
+            ) + greater(bx * low.y, bx * high.y) + greater(gx * low.z, gx * high.z) + tx,
+        )
+        hy = greater(
+            hy,
+            greater(
+                ay * low.x,
+                ay * high.x,
+            ) + greater(by * low.y, by * high.y) + greater(gy * low.z, gy * high.z) + ty,
+        )
+        hz = greater(
+            hz,
+            greater(
+                az * low.x,
+                az * high.x,
+            ) + greater(bz * low.y, bz * high.y) + greater(gz * low.z, gz * high.z) + tz,
+        )
     (v3(lx, ly, lz), v3(hx, hy, hz))
+
+## `a == b` eight bytes at a time, because `bytes ==` is a loop of one byte at
+## a time, which cost more than packing a pose does. To go once the compiler
+## compares in words.
+fn same_bytes(a bytes, b bytes) bool
+    if a.len() != b.len()
+        return false
+    words := a.len() / 8
+    for k in 0..words
+        if a.i64_le(k * 8) != b.i64_le(k * 8)
+            return false
+    for k in words * 8..a.len()
+        if a[k] != b[k]
+            return false
+    true
 
 ## How many items before one are asked for a pose already written.
 SHARED_PIECES := 16
@@ -2979,7 +3082,7 @@ fn Scene.run_of(
                     and m >= n - SHARED_PIECES
                     and packed > 0
                     and packed >= joints[item.mesh]
-                    and self.items[m].bones == self.items[n].bones
+                    and same_bytes(self.items[m].bones, self.items[n].bones)
                     same = starts.get(m) else -1
                     m -= 1
                 start = if same >= 0 then same else bones.len() / 64
