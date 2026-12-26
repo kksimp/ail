@@ -2985,6 +2985,7 @@ fn main()
     print("{tiles.len()} {blades} {points}")
     if blade := scene.grass_blade(field, land, 0, 0, 0)
         print(blade.root.x < 8.0 and blade.tall > 0.0)
+```
 
 **std.gfx3d.96** — Each of the sun's squares of the shadow map
 (std.gfx3d.43) draws what lies over it: a caster whose box, seen along the
@@ -3328,6 +3329,7 @@ fn main()
     close := gfx3d.grass_under([field], block, [land], gfx3d.v3(128.0, 0.0, 11.0))
     far := gfx3d.grass_under([field], block, [land], gfx3d.v3(128.0, 0.0, 200.0))
     print(close.y < far.y and far.y < 1.0)
+```
 
 **std.gfx3d.118** — `Mesh.flutter`, empty by default, is for each vertex of a
 mesh with `sway` (std.gfx3d.114) how far it shakes in the wind, in the
@@ -3355,24 +3357,7 @@ fn main()
     print(scene.fluttered(leaf, p, p, 0.02, 5.0) != p)
     print(scene.fluttered(leaf, p, p, 0.02, 50.0) == p)
     print(scene.fluttered(leaf, p, p, 0.0, 5.0) == p)
-
-**std.gfx3d.123** — In a wet scene (std.gfx3d.49) an item with a `cutoff`
-above 0 and no `layers`, a cut-out such as a tuft or a leaf card, holds no
-film of water: its shine, gloss and a material's roughness stay as dry, it has
-no puddle and no rings (std.gfx3d.82 and .83), and its color darkens by
-`WET_LEAF` (0.5) of what other surfaces lose (`soaked` with `leaf: true`).
-Its normals say up where its leaves hang every way, so as a film of water it
-would mirror the sun or a lamp from all of a lawn at once. *(ADR 1831)*
-
-```ail rules=std.gfx3d.123
-use std.gfx3d
-
-fn main()
-    left, shine, gloss := gfx3d.soaked(1.0, 1.0, 0.1, 8.0, leaf: true)
-    print("{left:.2} {shine} {gloss}")
-
 ```
-
 
 **std.gfx3d.116** — `Scene.rain`, 0 by default, from 0 to 1, is rain falling
 in the air: thin streaks laid over the picture, after the see-through things
@@ -3454,6 +3439,7 @@ fn main()
     scene.rain_cover = gfx3d.RainCover()
     print(scene.splash_count())
     print(gfx3d.splash_ring(0.75))
+```
 
 **std.gfx3d.123** — In a wet scene (std.gfx3d.49) an item with a `cutoff`
 above 0 and no `layers`, a cut-out such as a tuft or a leaf card, holds no
