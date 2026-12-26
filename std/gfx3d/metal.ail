@@ -1296,6 +1296,19 @@ SHADERS := """
         if (fi >= field[25]) return near >= 3.5 || fi - field[25] >= keep * field[50] * dense;
         return fi >= keep;
     }
+    // Whether all that is within `far` units of `p` is outside one side of the
+    // picture, or behind the camera: `g` starts with the matrix to clip space.
+    static bool grass_outside(float3 p, float far, constant float* g) \{
+        float3 ax = float3(g[0], g[4], g[8]);
+        float3 ay = float3(g[1], g[5], g[9]);
+        float3 aw = float3(g[3], g[7], g[11]);
+        float cx = dot(ax, p) + g[12];
+        float cy = dot(ay, p) + g[13];
+        float cw = dot(aw, p) + g[15];
+        return cw + cx < -far * length(aw + ax) || cw - cx < -far * length(aw - ax)
+            || cw + cy < -far * length(aw + ay) || cw - cy < -far * length(aw - ay)
+            || cw < -far * length(aw);
+    }
     vertex Sward grass_v(uint drawn [[vertex_id]],
                          constant float* g [[buffer(0)]],
                          device const uint* land [[buffer(1)]],
@@ -1472,6 +1485,12 @@ SHADERS := """
         // the cover grows none.
         if (!(stays && x < field[3] && z < field[3] && away < reach && own_left > 0.0 && grows > 0.0))
             return grass_none();
+        // A blade outside the picture, one in six of those sent, needs no
+        // color. No point of a blade is further from its root than it is tall
+        // and 0.6 of its width: the most `tall` and `wide` below can be, with
+        // a little over for rounding.
+        float longest = field[10] * 1.4 * (1.0 + 0.5 * field[26]) * (1.0 + 0.6 * tufts) + 0.78 * field[11] * widen;
+        if (grass_outside(float3(root.x, root.y - sunk, root.z), longest * 1.02 + 0.01, g)) return grass_none();
         float grow = low_one ? min((3.5 - away) / 1.5, 1.0) * 0.45 : min((keep - fi) / (keep * 0.1 + 1.0), 1.0);
         // gfx3d.snow_share of the ground at the root, without its grains.
         float white = 0.0;
