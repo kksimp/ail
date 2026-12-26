@@ -3754,6 +3754,10 @@ struct Loaded
     joints int
     skin int
     colors int
+    ## `Mesh.stemmed`, asked once, as the mesh is handed over: asked of every
+    ## mesh every frame it was most of what placing a frame cost with thousands
+    ## held.
+    stemmed bool = false
 
 ## A mesh on its way to the GPU under a load limit (std.gfx3d.73): its buffers,
 ## made at their full size, and how far they are written.
@@ -3918,6 +3922,8 @@ pub struct Metal
     w int
     h int
     loaded List[Loaded]
+    ## How often a mesh was replaced by or with one of nothing.
+    hollowed int = 0
     ## The textures uploaded, after the plain white one that untextured items use.
     textures List[int]
     ## The buffer of the frame's instance records, 0 before the first, and its size.
@@ -5651,6 +5657,7 @@ fn buffers_of(device int, mesh gfx3d.Mesh) Loaded
         skin = float_buffer(device, both)
     Loaded(
         joints: joints,
+        stemmed: mesh.stemmed(),
         skin: skin,
         colors: float_buffer(device, mesh.tints()),
         low: low,
@@ -5703,6 +5710,7 @@ fn Metal.from_ready(self, mesh gfx3d.Mesh, held gfx3d.Prepared) Loaded
         begins = ends[k]
     Loaded(
         joints: held.form.joints,
+        stemmed: mesh.stemmed(),
         skin: c.skin,
         colors: c.colors,
         low: gfx3d.v3(held.cur.low[0], held.cur.low[1], held.cur.low[2]),
@@ -5770,6 +5778,7 @@ fn Metal.load_some(mut self, meshes List[gfx3d.Mesh])
             if whole
                 self.loaded.push(Loaded(
                     joints: c.form.joints,
+                    stemmed: meshes[handle].stemmed(),
                     skin: c.skin,
                     colors: c.colors,
                     low: gfx3d.v3(c.cur.low[0], c.cur.low[1], c.cur.low[2]),
@@ -5836,6 +5845,8 @@ pub fn Metal.replace(mut self, handle int, mesh gfx3d.Mesh)
             self.coming = none
         return
     old := self.loaded[handle]
+    if old.count == 0 or mesh.vertex_count() == 0
+        self.hollowed += 1
     for buffer in [old.positions, old.normals, old.uvs, old.indices, old.skin, old.colors]
         if buffer != 0
             msg0(buffer, "release")
@@ -8069,12 +8080,16 @@ fn Metal.run(
     bent := [mesh.joints > 0 for mesh in self.loaded]
     # Kept from frame to frame: only what moved is placed again, and the
     # records of what stood still are copied (`Scene.plan_kept`).
-    self.places[0].stemmed = [k < meshes.len() and meshes[k].stemmed() for k in 0..boxes.len()]
+    self.places[0].stemmed = [mesh.stemmed for mesh in self.loaded]
     scene.place(mut self.places[0], boxes, bent)
     shadows := scene.light.shadows
     scene.hold_sun(mut self.square_keep, mut self.places[0])
     if shadows
-        scene.reach(mut self.places[0], meshes)
+        scene.reach(mut self.places[0], meshes, held: gfx3d.held_key(
+            meshes.len(),
+            self.loaded.len(),
+            self.hollowed,
+        ))
     c1 := time.mono_ns()
     self.seen.clear()
     self.places[0].seen_into(mut self.seen, self.order, scene.camera.sight())

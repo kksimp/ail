@@ -346,6 +346,10 @@ struct Loaded
     starts List[int]
     ## The size of that buffer.
     bytes int
+    ## `Mesh.stemmed`, asked once, as the mesh is handed over: asked of every
+    ## mesh every frame it was most of what placing a frame cost with thousands
+    ## held.
+    stemmed bool = false
     ## The triangles last to first, for the colors of cut-outs after their
     ## depth pass (`Vulkan.cut_ready`): the buffer, which is that of
     ## `Vulkan.backs[back_chunk]`, and where in it they start. 0 until asked for.
@@ -703,6 +707,8 @@ pub struct Vulkan
     shade Shade?
     target Target?
     loaded List[Loaded]
+    ## How often a mesh was replaced by or with one of nothing.
+    hollowed int = 0
     ## What a fragment shader reads a texture through (std.gfx3d.17): one for
     ## each anisotropy 1, 2, 4, 8 and 16 (std.gfx3d.31).
     samplers List[int]
@@ -3737,6 +3743,7 @@ fn loaded_of(mesh gfx3d.Mesh, form gfx3d.MeshShape, cur gfx3d.MeshFeed) Loaded
         count: if ok then mesh.indices.len() else 0,
         memories: [],
         joints: form.joints,
+        stemmed: mesh.stemmed(),
         skin: 0,
         colors: 0,
         starts: form.starts,
@@ -4054,6 +4061,8 @@ pub fn Vulkan.replace(mut self, handle int, mesh gfx3d.Mesh) ! VulkanError
     self.square_keep.forget()
     self.idle()?
     old := self.loaded[handle]
+    if old.count == 0 or mesh.vertex_count() == 0
+        self.hollowed += 1
     unsafe
         # One buffer holds every stream.
         vkDestroyBuffer(self.device, old.positions, 0)
@@ -4153,14 +4162,18 @@ fn Vulkan.place(mut self, meshes List[gfx3d.Mesh], scene gfx3d.Scene)
     for k in 0..self.loaded.len()
         self.boxes.push((self.loaded[k].low, self.loaded[k].high))
         self.bent.push(self.loaded[k].joints > 0)
-        self.places[0].stemmed.push(meshes[k].stemmed())
+        self.places[0].stemmed.push(self.loaded[k].stemmed)
         self.jointed.push(self.loaded[k].joints)
     scene.place(mut self.places[0], self.boxes, self.bent)
     scene.hold_sun(mut self.square_keep, mut self.places[0])
     # How far each caster reaches across the light, for the light's matrix,
     # the squares of its shadow map and the choice of casters.
     if scene.light.shadows
-        scene.reach(mut self.places[0], meshes)
+        scene.reach(mut self.places[0], meshes, held: gfx3d.held_key(
+            meshes.len(),
+            self.loaded.len(),
+            self.hollowed,
+        ))
 
 ## The squares of a frame's shadow map (std.gfx3d.43).
 fn Vulkan.squares_of(
@@ -6148,6 +6161,11 @@ fn Vulkan.record_map(mut self, squares List[gfx3d.ShadowStep], scene gfx3d.Scene
                     or item_mesh >= self.loaded.len()
                     or self.loaded[item_mesh].count <= 0
                     continue
+                # Asked before anything is bound: what a square draws nothing
+                # of binds nothing.
+                many := run.in_square(part.step)
+                if many == 0
+                    continue
                 wanted_streams := if run.bends then 6 else 5
                 if item_mesh != on_mesh or wanted_streams != streams
                     on_mesh = item_mesh
@@ -6166,9 +6184,6 @@ fn Vulkan.record_map(mut self, squares List[gfx3d.ShadowStep], scene gfx3d.Scene
                         self.loaded[item_mesh].starts[4],
                         1,
                     )
-                many := run.in_square(part.step)
-                if many == 0
-                    continue
                 holes := scene.cast_holed(run.item)
                 mut chosen := if holes then made.map_cut_pipeline else made.map_pipeline
                 if run.bends
