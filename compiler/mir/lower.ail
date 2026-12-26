@@ -1211,6 +1211,7 @@ fn Lower.lower_block(mut self, body List[ast.Stmt], want bool) Val?
     top_unit_fails := self.scopes.len() == 1 and unit_fails()
     self.scopes.push(Map[str, str]())
     defer_enter()
+    mut held := temps_begin()
     mut result := Val(id: -2, ty: Ty.Unit)
     for i in 0..body.len()
         s := body[i]
@@ -1220,6 +1221,8 @@ fn Lower.lower_block(mut self, body List[ast.Stmt], want bool) Val?
             continue
         instr_stmt(s)
         ct_stmt(s)
+        temps_end(held)
+        held = temps_begin()
         if (want or top_unit_fails) and i == body.len() - 1
             if e := final_expr(s)
                 if tail_error(e)
@@ -1243,6 +1246,7 @@ fn Lower.lower_block(mut self, body List[ast.Stmt], want bool) Val?
         note_let_rest(body, i)
         self.lower_stmt(s)
         instr_after(s)
+    temps_end(held)
     defer_exit()
     end_scope_exits(if body.len() > 0 then group_end_at(body[body.len() - 1]) else none)
     self.scopes.pop()
@@ -1301,6 +1305,7 @@ fn Lower.fallback_jump(mut self, x ast.Expr, t Ty, join int, pos ast.Pos)
     if v.id < 0
         self.problem(expr_pos(x), "this expression has no value")
         return
+    hold_other(x, v)
     # A place fallback is copied, as the result is a value of its own (own.val.1, #2152).
     self.jump(join, [self.convert(Val(id: self.copy_if_place(x, v), ty: v.ty), t, pos)])
 
@@ -1604,7 +1609,7 @@ fn Lower.lower_while(mut self, cond ast.Expr, body List[ast.Stmt], wpos ast.Pos)
     if forever
         self.jump(inner, [])
     else
-        c := self.lower_value(cond, Ty.Bool) else return
+        c := self.lower_test(cond) else return
         self.branch(c.id, inner, [], exit, [])
     self.seal(inner)
     self.cur = inner
@@ -1656,7 +1661,7 @@ fn Lower.lower_for(
             hi = y.id
             inclusive = incl
         _ =>
-            l0 := self.lower_value(iter, none) else return
+            l0 := self.lower_read(iter, none) else return
             if chan_elem(l0.ty) != none
                 lower_chan_for(var, l0, body, expr_pos(iter), fpos)
                 return
@@ -2024,7 +2029,7 @@ fn Lower.lower_if(
         mut bval := Val(id: -1, ty: Ty.Unit)
         mut failable := false
         c := match br.cond
-            Test(x) => self.lower_value(x, Ty.Bool)?
+            Test(x) => self.lower_test(x)?
             Bind(bname, bpos, x) =>
                 # `if v := f(i)` on a call that can fail binds its value on success.
                 m := lower_maybe(x)?
@@ -2119,6 +2124,7 @@ fn Lower.lower_list(mut self, items List[ast.Expr], pos ast.Pos, want Ty?) Val?
         if is_none_lit(x)
             has_none = true
     mut vs := List[int]()
+    waiting := self.parts_begin()
     for x in items
         v := self.lower_value(x, if elem.is_unknown() then none else elem)?
         if elem.is_unknown() or is_pending_opt(elem)
@@ -2139,6 +2145,8 @@ fn Lower.lower_list(mut self, items List[ast.Expr], pos ast.Pos, want Ty?) Val?
             and not is_shared_handle(elem)
             return self.unsupported(pos, "a list of `{elem.name()}`")
         vs.push(self.convert(Val(id: self.copy_if_place(x, v), ty: v.ty), elem, pos))
+        self.hold_part(v.ty, vs[vs.len() - 1])
+    self.parts_end(waiting)
     l := self.call("rt.list_new", [n], Ty.List(elem))
     if not self.flat_fill_lit(l, vs, elem)
         for v in vs
@@ -2213,6 +2221,7 @@ fn Lower.lower_call(mut self, callee ast.Expr, args List[ast.Arg], pos ast.Pos) 
                 return self.unsupported(pos, "this call")
             mut vs := List[int]()
             mut cells := List[Cell]()
+            waiting := self.parts_begin()
             for i in 0..args.len()
                 a := args[i]
                 if a.label != none
@@ -2221,14 +2230,17 @@ fn Lower.lower_call(mut self, callee ast.Expr, args List[ast.Arg], pos ast.Pos) 
                     vs.push(cell_arg(a, t, mut cells)?)
                     continue
                 note_lent_lit(self.fn_decl.get(key), args, i)
-                v := self.lower_value(a.value, sig.params[i])?
+                v := self.lower_arg(a, sig.params[i])?
                 retype_arg(a.value, v, sig.params[i])
                 vs.push(shield_arg(args, i, Val(
                     id: self.convert(v, sig.params[i], expr_pos(a.value)),
                     ty: v.ty,
                 )))
+                if a.moved
+                    self.hold_part(v.ty, vs[vs.len() - 1])
             check_mut_overlap(args, npos)
             check_requires(key, vs, npos)
+            self.parts_end(waiting)
             instr_watch_cells(cells)
             res := Val(id: self.user_call(contract_key(key), vs, sig.ret, npos, name), ty: sig.ret)
             instr_watch_cells_end(cells)
@@ -2305,13 +2317,13 @@ fn Lower.lower_print_body(mut self, args List[ast.Arg], pos ast.Pos) Val?
                 match p
                     Lit(text) => self.call("rt.out_str", [self.str_value(text)], Ty.Unit)
                     Hole(x) =>
-                        v := self.lower_value(x, none)?
+                        v := self.lower_read(x, none)?
                         self.out(v, ipos)?
                     Fmt(x, spec) =>
-                        v := self.lower_value(x, none)?
+                        v := self.lower_read(x, none)?
                         lower_fmt_print(v, spec, ipos)?
         _ =>
-            v := self.lower_value(args[0].value, none)?
+            v := self.lower_read(args[0].value, none)?
             if not print_join_direct(args[0].value, v)
                 self.out(v, pos)?
     self.call("rt.out_nl", [], Ty.Unit)
@@ -2507,7 +2519,7 @@ fn Lower.lower_method(
             return d
     if v := self.mutex_read_call(recv, name, npos, args, want)
         return v
-    mut r := deref_use(self.lower_value(recv, none)?, expr_pos(recv))
+    mut r := deref_use(self.lower_read(recv, none)?, expr_pos(recv))
     if k := clash_key(r.ty, name, npos)
         set_receiver(recv, k)
         return struct_call(k, r, args, npos)
