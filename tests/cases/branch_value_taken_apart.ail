@@ -1,0 +1,73 @@
+# type.tuple.4, own.val.1: the names of `s, y := (if c then t else u)`, `s, y := o else t` and `match (if ..)` are values
+# of their own: a later write to `t` does not reach them, whichever arm gave the tuple.
+struct C
+    t(str, List[int])
+
+struct O
+    t(str, List[int]?)
+
+fn from_if(b bool) str
+    mut a := ("x", [1])
+    s, y := if b then ("q", [7]) else a
+    a.1.push(5)
+    "{s} {y} {a}"
+
+fn from_match(b int) str
+    mut a := ("x", [1])
+    s, y := match b
+        1 => ("q", a.1)
+        _ => a
+    a.1.push(5)
+    "{s} {y} {a}"
+
+fn from_else(o (str, List[int])?) str
+    mut a := ("x", [1])
+    s, y := o else a
+    a.1.push(5)
+    "{s} {y} {a}"
+
+fn from_last() str
+    mut a := [("x", [1])]
+    s, y := a.last() else ("z", [2])
+    a[0].1.push(5)
+    "{s} {y} {a}"
+
+fn from_ref(c ref C, b bool) str
+    s, y := if b then ("q", [7]) else c.t
+    c.t.1.push(5)
+    "{s} {y} {c.t}"
+
+fn matched(b bool) str
+    mut a := ("x", [1])
+    match (if b then ("q", [7]) else a)
+        (s, y) =>
+            a.1.push(5)
+            "{s} {y} {a}"
+
+fn matched_ref(b bool, c ref C) str
+    mut a := ("x", [1])
+    match (if b then a else c.t)
+        (s, y) =>
+            a.1.push(5)
+            c.t.1.push(6)
+            "{s} {y} {a} {c.t}"
+
+fn optional_part() str
+    mut a := O(t: ("x", [1]))
+    mut b := a.t
+    if z := a.t.1
+        mut w := z
+        w.push(5)
+        a.t.1 = w
+    "{b} {a.t}"
+
+fn main()
+    for b in [true, false]
+        print(from_if(b))
+        print(from_match(if b then 1 else 2))
+        print(from_else(if b then ("q", [7]) else none))
+        print(from_ref(ref C(t: ("c", [1])), b))
+        print(matched(b))
+        print(matched_ref(b, ref C(t: ("c", [1]))))
+    print(from_last())
+    print(optional_part())

@@ -1,0 +1,57 @@
+# stress.gc: the main thread waits on a folder watch while a task allocates (mem.gc.2, std.fs watch). The wait
+# parks the thread for the collector; what it allocated after parking was not seen by the collector, so the kernel
+# wrote its timeout into records allocated in that freed place (Linux). Every record is checked.
+
+use std.fs
+use std.time
+
+struct Pair
+    a int
+    b int
+
+fn filled(n int) List[Pair]
+    mut kept := List[Pair]()
+    for i in 0..n
+        _ := Pair(a: -1, b: -1)
+        kept.push(Pair(a: i + 1, b: i + 2))
+    kept
+
+fn wrong(kept List[Pair]) int
+    mut bad := 0
+    for i in 0..kept.len()
+        if kept[i].a != i + 1 or kept[i].b != i + 2
+            bad += 1
+    bad
+
+fn churn(dir str, ms int) int
+    start := time.now_ms()
+    mut bad := 0
+    mut round := 0
+    mut old := List[List[Pair]]()
+    for _ in 0..8
+        old.push(List[Pair]())
+    while time.now_ms() - start < ms
+        kept := filled(20000)
+        time.sleep_ms(3)
+        bad += wrong(kept) + wrong(old[round % 8])
+        old[round % 8] = kept
+        round += 1
+    fs.write_text("{dir}/done", "x") else err
+        print("write failed {err}")
+    bad
+
+fn main() !
+    dir := "{fs.temp_dir()}/ail-park-watch-{time.mono_ns()}"
+    fs.make_dir(dir)?
+    watch := fs.watch(dir)?
+    g := TaskGroup[int]()
+    g.add(spawn churn(dir, 5000))
+    for path in watch
+        if path.ends_with("done")
+            break
+    bad := g.wait_all()?
+    fs.remove("{dir}/done")?
+    if bad[0] == 0
+        print("STRESS GREEN")
+    else
+        print("STRESS RED {bad[0]} records wrong")
