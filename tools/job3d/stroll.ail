@@ -5,18 +5,20 @@
 ## 500 keeps the rain off what is under cover and 550 makes every item a
 ## material. Each change is a new set of effects.
 ##
-##     ./ail run tools/job3d/stroll.ail [WIDTH HEIGHT [ahead]]
+##     ./ail run tools/job3d/stroll.ail [WIDTH HEIGHT [ahead] [processor]]
 ##
 ## It prints every frame in which the driver was asked for a pipeline (how
 ## many, how long they took, the frame's whole time), the five slowest frames,
 ## the middle frame and the last frame's picture number. With `ahead` each
 ## set is handed to `renderer.prepare` before the walk, as a game does behind
 ## its loading picture: then no frame of the walk should make one.
+## Without a GPU it stops, unless `processor` asks for the walk all the same.
 ## `AIL_3D_COLD=N` in the environment, with a number not used before, makes
 ## the driver's store of built shaders miss, as the first run after an
 ## install does.
 use std.env
 use std.gfx3d
+use std.gfx3d.metal
 use std.gfx3d.render
 use std.image
 use std.time
@@ -127,6 +129,9 @@ fn main() ! render.RenderError
     h := if args.len() > 1 then (args[1].to_int() else 1080) else 1080
     ahead := args.contains("ahead")
     mut r := render.open()
+    if r.backend() != "vulkan" and r.backend() != "metal" and not args.contains("processor")
+        print("stroll: no GPU here, the renderer is {r.backend()}; give `processor` to walk with it all the same")
+        return
     paint := r.add_shader(gfx3d.shader(striped))?
     items := things(mut r, paint) else err
         print("stroll: {err.why}")
