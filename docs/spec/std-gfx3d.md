@@ -3613,6 +3613,12 @@ next person in the same clothes. It has the same triangles. It takes well under
 a millisecond for some thousand vertices, so the levels can be made once, in a
 build even; `error` stays what it was on `near`.
 
+`off: 2.0` is the advice for people and their clothes: beside `off: 1.0` at
+the size drawn it can't be told apart, with about half the triangles. Known
+limits, seen only when a level for about 40 pixels is enlarged: a dark notch
+where a collar folds, and a layer of clothes that comes through the one over
+it where the body bends sharply, as a skirt through the lap of an apron.
+
 The result is the same on every computer. It is too slow for a frame: call it
 in a task as the mesh loads, or in a build. A mesh without triangles comes back
 as it is; positions must be finite. *(ADR 1830)*
