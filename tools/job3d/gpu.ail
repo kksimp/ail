@@ -2,6 +2,7 @@
 ## GPU's picture of a scene against the CPU rasteriser's at pixels away from any
 ## edge, and the time of 20 frames of 73 extruded regions at 1280 by 800 (the size of Unseen's map).
 use std.gfx3d
+use std.gfx3d.probes
 use std.gfx3d.render
 use std.image
 use std.time
@@ -2723,6 +2724,86 @@ fn levelled(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
     theirs := cpu.timings() else return
     print("levels of detail: {off} of 65536 pixels differ {off < 1200}; {mine.draws} draws, {mine.triangles} triangles {mine.triangles == theirs.triangles and mine.draws == 2}")
 
+fn slab(x float, y float, z float, sx float, sy float, sz float, color int, mesh int) gfx3d.Instance
+    gfx3d.Instance(mesh: mesh, at: gfx3d.v3(x, y, z), color: color, scale: gfx3d.v3(sx, sy, sz))
+
+## Light probes (std.gfx3d.94): a room lit through one window, plain and with
+## a shader on its floor, on the GPU against the CPU. The mean and the worst
+## difference of a channel, and how many pixels differ by more than 6.
+fn probed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    cube := gfx3d.box(1.0, 1.0, 1.0)
+    m := gpu.add_mesh(cube)
+    _ := cpu.add_mesh(cube)
+    bands := gpu.add_shader(gfx3d.shader(banded))?
+    _ := cpu.add_shader(gfx3d.shader(banded))?
+    c := 0xd8d0c0
+    mut items := [
+        slab(0.0, -0.2, 0.0, 8.8, 0.4, 8.8, 0x806040, m),
+        slab(0.0, 4.2, 0.0, 8.8, 0.4, 8.8, c, m),
+        slab(-4.2, 2.0, 0.0, 0.4, 4.0, 8.8, c, m),
+        slab(0.0, 2.0, -4.2, 8.0, 4.0, 0.4, c, m),
+        slab(0.0, 2.0, 4.2, 8.0, 4.0, 0.4, c, m),
+        slab(4.2, 0.5, 0.0, 0.4, 1.0, 8.0, c, m),
+        slab(4.2, 3.5, 0.0, 0.4, 1.0, 8.0, c, m),
+        slab(4.2, 2.0, -2.5, 0.4, 2.0, 3.0, c, m),
+        slab(4.2, 2.0, 2.5, 0.4, 2.0, 3.0, c, m),
+        slab(-0.1, 0.3, 0.6, 0.5, 0.6, 2.6, 0x60402a, m),
+        slab(-3.6, 0.8, -1.0, 0.5, 1.6, 1.6, 0xc02020, m),
+    ]
+    cam := gfx3d.camera(gfx3d.v3(3.4, 2.1, 3.2), gfx3d.v3(-2.0, 0.9, -1.2), 70.0, 16.0 / 9.0)
+    for painting in [false, true]
+        if painting
+            mut floor_ := items[0]
+            floor_.shader = bands
+            items[0] = floor_
+        mut scene := gfx3d.scene(cam, items, 0x88aadd)
+        scene.light = gfx3d.Light(
+            dir: gfx3d.v3(-0.7, -0.62, -0.1),
+            ambient: 0.35,
+            diffuse: 0.9,
+            shadows: true,
+        )
+        scene.grade = gfx3d.Grade(exposure: 4.0)
+        world := probes.world([cube], scene)
+        mut held := probes.probes([probes.grid(
+            gfx3d.v3(-4.6, 0.25, -4.6),
+            gfx3d.v3(1.02, 0.9, 1.02),
+            10,
+            5,
+            10,
+        )])
+        handle := gpu.add_probes(held)
+        twin := cpu.add_probes(held)
+        for _ in 0..16
+            _ := held.fill(world, scene, 100000)
+            _ := held.settle(10.0)
+        gpu.update_probes(handle, held)?
+        cpu.update_probes(twin, held)?
+        scene.probes = handle
+        g := gpu.render(scene, 320, 180)?
+        scene.probes = twin
+        h := cpu.render(scene, 320, 180)?
+        mut total := 0
+        mut most := 0
+        mut over := 0
+        for y in 0..180
+            for x in 0..320
+                d := apart(g.pixel(x, y), h.pixel(x, y))
+                total += d
+                most = most.max(d)
+                if d > 6
+                    over += 1
+        # Edges differ as they do without probes.
+        good := over < 900 and total < 57600
+        print("light probes (painted floor {painting}): mean {total.to_float() / 57600.0}, worst {most}, {over} pixels over 6 {good}")
+
+## The most that a channel of two pixels differs.
+fn apart(a int, b int) int
+    mut most := 0
+    for shift in [24, 16, 8]
+        most = most.max((((a >> shift) & 255) - ((b >> shift) & 255)).abs())
+    most
+
 fn main() ! render.RenderError
     mut gpu := render.open_gpu()?
     print(gpu.backend())
@@ -2779,6 +2860,7 @@ fn main() ! render.RenderError
     toned(mut gpu, mut cpu)?
     sparked(mut gpu, mut cpu)?
     painted(mut gpu, mut cpu)?
+    probed(mut gpu, mut cpu)?
     windy(mut gpu, mut cpu)?
     stepped(mut gpu, mut cpu)?
     levelled(mut gpu, mut cpu)?
