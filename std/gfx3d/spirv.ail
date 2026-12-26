@@ -7136,7 +7136,7 @@ pub fn grass_vertex_words() List[int]
     for n in 112..160
         sl.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(n)])]))
     mut fd := List[int]()
-    for n in 0..31
+    for n in 0..32
         fd.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.iadd(o, s.i(n))])]))
     hk := [s.i(0xFFFFF), s.i(1597), s.i(51749), s.i(7), s.i(1213), s.i(3571), s.i(9), s.i(1933)]
     low16 := s.i(0xFFFF)
@@ -7206,11 +7206,21 @@ pub fn grass_vertex_words() List[int]
         s.h(43, [s.uint_t, amount, shift])
         part := s.e(199, s.uint_t, [s.e(194, s.uint_t, [cover, amount]), u255])
         tints.push(s.pick(covered, s.mul(s.e(112, s.float_t, [part]), by255), one))
-    root := s.vec3(s.add(fd[0], x), s.add(fd[1], level), s.add(fd[2], z))
+    flat_root := s.vec3(s.add(fd[0], x), s.add(fd[1], level), s.add(fd[2], z))
     eye := s.vec3(fr[0], fr[1], fr[2])
     fixed := s.less(half, fr[7])
-    to_eye := s.vsub(eye, root)
+    to_eye := s.vsub(eye, flat_root)
     away := s.pick(fixed, fd[24], s.ext(66, s.float_t, [to_eye]))
+    # Where a root stands: the one place a curved world lowers it.
+    level_away := s.add(
+        s.mul(s.part(to_eye, 0), s.part(to_eye, 0)),
+        s.mul(s.part(to_eye, 2), s.part(to_eye, 2)),
+    )
+    root := s.vec3(
+        s.part(flat_root, 0),
+        s.sub(s.part(flat_root, 1), s.pick(fixed, zero, s.mul(fd[31], level_away))),
+        s.part(flat_root, 2),
+    )
     share := s.least(s.div(fd[24], s.most(away, tiny)), one)
     keep := s.mul(share, fd[25])
     fi := s.to_f(i)

@@ -6421,6 +6421,10 @@ pub struct Grass
     ## that shades it, which a blade's foot follows: 0.5 for a ground drawn
     ## with `grass_shaded`, 0 for one drawn plainly.
     pub floor float = 0.5
+    ## For a world drawn curved: how far a blade's root is lowered for each
+    ## square unit of its level distance from the camera (0.00002 is 0.2 at
+    ## 100 units), as the game lowers its ground. 0 for a flat world.
+    pub curve float = 0.0
     ## How much of the light behind a blade comes through it (std.gfx3d.55).
     pub through float = 0.4
     ## How far a blade gives to `Scene.wind`, as its height's share for a
@@ -6574,11 +6578,15 @@ pub fn Scene.grass_blade(
     phase := ((b >> 16) & 15).to_float() / 16.0 * 6.283185307179586
     level, along_x, along_z := ground.height_at(x, z)
     cr, cg, cb, grows := ground.cover_at(x, z)
-    root := v3(field.at.x + x, field.at.y + level, field.at.z + z)
+    mut root := v3(field.at.x + x, field.at.y + level, field.at.z + z)
     eye := self.camera.eye()
     mut away := field.near
     if from := eye
         away = root.minus(from).length()
+        # Where a root stands: the one place a curved world lowers it.
+        ex := root.x - from.x
+        ez := root.z - from.z
+        root = v3(root.x, root.y - field.curve * (ex * ex + ez * ez), root.z)
     share := (field.near / away.max(1.0e-6)).min(1.0)
     keep := share * field.blades().to_float()
     if i.to_float() >= keep
@@ -6938,6 +6946,7 @@ pub fn Scene.grass_block(
         out[o + 25] = field.blades().to_float()
         out[o + 26] = field.patchy.max(0.0).min(1.0)
         out[o + 27] = field.floor.max(0.0).min(1.0)
+        out[o + 31] = field.curve
         dry := grass_rgb(field.dry, linear)
         out[o + 28] = dry.x
         out[o + 29] = dry.y

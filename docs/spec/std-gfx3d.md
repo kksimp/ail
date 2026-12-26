@@ -2370,7 +2370,10 @@ the share `floor` (0.5) the same way, 0 for a ground drawn without it. The
 shader darkens the whole item, bare earth on it too, takes the scene's four
 `params`, and an item with `layers` is drawn without it (std.gfx3d.41): such
 a ground sets `floor` to 0, or its game writes a shader of its own with
-`grass_floor_light`. `grass_patch(x, z)` is how
+`grass_floor_light`. For a world drawn curved, `Grass.curve` lowers a root
+by `curve` times the square of its level distance from the camera, as the
+game lowers its ground; `grass_blade` is the one place a root is worked
+out, and the two GPU shaders mark theirs "where a root stands". `grass_patch(x, z)` is how
 dry and how tall the grass is around a place, numbers that change slowly
 over patches of `GRASS_PATCH` (6) units: with `patchy` (0 to 1) the height
 follows it, blades turn towards the colour `dry` by its square, and one
