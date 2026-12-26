@@ -48,6 +48,20 @@ one machine the last picture is the same.
   in the second frame in which a lamp casts shadows, when the squares of the first are kept (std.gfx3d.58). `prepare`
   makes it since, and also what it left to the first frame before: the shadow map's own on Metal, and on both
   backends those for posed meshes, particles, depth of field, smoothing, motion blur and colour grading.
+- 8 of the 19 pipelines Vulkan makes for a set of effects are for posed meshes. They are made only for a scene that has
+  one, as on Metal: 99 pipelines for the walk's sets instead of 147. A posed mesh nobody prepared is drawn with the set
+  of every effect, the same picture, while its own are made one a frame.
+- What a cold RTX 3070 waits for (2026-12-26) is its driver, at about 8 us a word of pixel shader: 20 to 105 ms for a
+  set's own, 170 to 200 ms for one with every effect. It pays again for the same pixel shader with another blend or
+  depth state, and not for one that differs only in its vertex shader. Those for posed meshes were therefore free one
+  after the other. A `VkPipelineCache` of the program's own gained nothing and is not used.
+- On Vulkan `prepare` hands the driver up to 8 pipelines at once, one to a task (`PIPE_TASKS`), as its compiler works on
+  one core for each. The pipelines and the error of a refused one are the same however many tasks there are. A pipeline
+  needed in play is still made on the drawing task. A cold RTX 3070 waited 1.6 to 1.7 s from opening the GPU to the end
+  of the walk's first frame, and 5.5 s before (2026-12-26): 0.7 s to open it with the shaders of every effect (1.5
+  before), 0.9 s for the sets (4.0 before). The driver's own time, added up over the tasks, rose from 5.2 to 7.1 s.
+- The first 20 to 50 frames after five seconds without drawing take 15 ms instead of 6 on that card, warm or cold: its
+  clocks fall while it waits. A shorter wait keeps them up.
 - `tools/job3d/ready.ail` prepares and draws each kind of thing in turn and says whether any frame made a pipeline.
 
 What a game does: while it loads, hand `prepare` one scene for each set of effects it will turn on, holding one item of
