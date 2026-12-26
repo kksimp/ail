@@ -278,6 +278,9 @@ pub struct Mesh
     ## the picture may be left out. Empty, or of another length than the
     ## vertices, for none. It costs no memory on the GPU.
     pub sway List[float] = []
+    ## How far each vertex of a mesh with `sway` shakes in the wind, 0 for
+    ## bark: 0.02 suits leaves (std.gfx3d.118). Empty, nothing shakes.
+    pub flutter List[float] = []
     ## A box that lies wholly inside the solid part of the mesh, as its low x,
     ## y and z and then its high ones, or empty for none: an item in view that
     ## stands wholly behind such a box is not drawn (std.gfx3d.78). Nothing may
@@ -327,12 +330,24 @@ fn Mesh.tint(self, i int, tinted bool, stemmed bool) float
     if part == 2
         return self.sway[v].abs()
     if part == 1
-        return if tinted then self.colors[v * 3 + 2] else 1.0
+        blue := if tinted then self.colors[v * 3 + 2] else 1.0
+        level := self.flutter_level(v)
+        if level == 0
+            return blue
+        b := (blue * 1023.0 + 0.5).floor().to_int().max(0).min(4095)
+        return 0.0 - (1 + b + level * 4096).to_float()
     red := if tinted then self.colors[v * 3] else 1.0
     green := if tinted then self.colors[v * 3 + 1] else 1.0
     r := (red * 1023.0 + 0.5).floor().to_int().max(0).min(4095)
     g := (green * 1023.0 + 0.5).floor().to_int().max(0).min(4095)
     0.0 - (1 + r * 4096 + g).to_float()
+
+## Vertex `v`'s flutter in steps of `FLUTTER_STEP`, 0 to 255; 0 without
+## `flutter` for every vertex.
+fn Mesh.flutter_level(self, v int) int
+    if self.flutter.len() == 0 or self.flutter.len() != self.vertex_count()
+        return 0
+    (self.flutter[v].abs() / FLUTTER_STEP + 0.5).floor().to_int().min(255)
 
 ## The mesh's colors as a GPU's buffer holds them.
 pub fn Mesh.tints(self) List[float]
@@ -602,6 +617,29 @@ pub fn Scene.swayed(self, item Instance, p Vec3, height float? = none) Vec3
     phase := self.time * self.gusting().speed - (p.x * w.x + p.z * w.z) / across * ripple
     high := height else (p.y - item.at.y).abs()
     p.plus(w.times(high * (steady + share * phase.sin())))
+
+## How finely a GPU holds `Mesh.flutter`, and the depths in front of the
+## camera between which flutter dies away: further off leaves would only
+## flicker.
+pub FLUTTER_STEP := 0.002
+pub FLUTTER_FROM := 20.0
+pub FLUTTER_TO := 40.0
+
+## Where the flutter takes a leaf's point (std.gfx3d.118): `p` is the point as
+## the mesh and the item place it, `q` where the wind's lean has taken it,
+## `amount` its `Mesh.flutter` and `depth` its distance along the camera's
+## view. The GPU's vertex shaders do the same.
+pub fn Scene.fluttered(self, item Instance, p Vec3, q Vec3, amount float, depth float) Vec3
+    blowing := self.wind else return q
+    w := blowing.times(item.sway)
+    across := (w.x * w.x + w.z * w.z).sqrt()
+    level := (amount.abs() / FLUTTER_STEP + 0.5).floor().min(255.0)
+    if across <= 1.0e-6 or level == 0.0
+        return q
+    fade := ((FLUTTER_TO - depth) / (FLUTTER_TO - FLUTTER_FROM)).max(0.0).min(1.0)
+    phase := self.time * self.gusting().speed * 8.0 + p.x * 5.3 + p.y * 7.1 + p.z * 6.1
+    reach := level * FLUTTER_STEP * fade * phase.sin()
+    q.plus(v3((0.0 - w.z) / across * reach, 0.6 * reach, w.x / across * reach))
 
 ## The gust at the place `p` (std.gfx3d.42): the share of the wind's full push
 ## that is felt there now, a number without a unit, from `1 - 2 * share` to 1

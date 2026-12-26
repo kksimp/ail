@@ -2871,6 +2871,34 @@ fn main()
     close := gfx3d.grass_under([field], block, [land], gfx3d.v3(128.0, 0.0, 11.0))
     far := gfx3d.grass_under([field], block, [land], gfx3d.v3(128.0, 0.0, 200.0))
     print(close.y < far.y and far.y < 1.0)
+
+**std.gfx3d.118** — `Mesh.flutter`, empty by default, is for each vertex of a
+mesh with `sway` (std.gfx3d.114) how far it shakes in the wind, in the
+world's units and at most 0.5, held in steps of `FLUTTER_STEP` (0.002): 0 for
+bark, about 0.02 for leaves. A vertex of an item that the wind blows
+(std.gfx3d.42) moves across the wind and up and down by that much times
+`sin(8 * speed * time + 5.3 x + 7.1 y + 6.1 z)`, of its place before the
+wind's lean, with the gusts' `speed`, so that the points of one leaf move
+differently. It does so in full up to `FLUTTER_FROM` (20) units along the
+camera's view and not at all from `FLUTTER_TO` (40), where leaves would only
+flicker. The picture moves; the shadows do not. A mesh without `flutter`, and
+a scene without wind, are drawn as before. `scene.fluttered(item, p, q,
+amount, depth)` is the point the GPU's shaders make. *(ADR 1825)*
+
+```ail rules=std.gfx3d.118
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 6.0), gfx3d.v3(0.0, 1.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0x000000)
+    scene.wind = gfx3d.v3(1.0, 0.0, 0.0)
+    scene.time = 1.0
+    leaf := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x60b050, sway: 0.1)
+    p := gfx3d.v3(0.3, 1.0, 0.0)
+    print(scene.fluttered(leaf, p, p, 0.02, 5.0) != p)
+    print(scene.fluttered(leaf, p, p, 0.02, 50.0) == p)
+    print(scene.fluttered(leaf, p, p, 0.0, 5.0) == p)
+
 **std.gfx3d.123** — In a wet scene (std.gfx3d.49) an item with a `cutoff`
 above 0 and no `layers`, a cut-out such as a tuft or a leaf card, holds no
 film of water: its shine, gloss and a material's roughness stay as dry, it has
@@ -2885,4 +2913,5 @@ use std.gfx3d
 fn main()
     left, shine, gloss := gfx3d.soaked(1.0, 1.0, 0.1, 8.0, leaf: true)
     print("{left:.2} {shine} {gloss}")
+
 ```

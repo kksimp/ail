@@ -3448,6 +3448,40 @@ fn wet_leaves(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderE
                 seen.push(picture.pixel(32, 32))
         print("wet leaf{if puddles then " with puddles" else ""}: {near(seen[0], seen[2])}, darker than the ground {(seen[0] >> 24) < (seen[1] >> 24)}")
 
+## Fluttering leaves (std.gfx3d.118), the GPU's against the CPU's; and the
+## GPU must draw them otherwise than leaves that hang still.
+fn flutter_leaves(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    mut shaking := gfx3d.crown(2.0, 4.0, 60, 0.8)
+    low, _ := shaking.bounds()
+    shaking.sway = [shaking.positions[i * 3 + 1] - low.y for i in 0..shaking.vertex_count()]
+    mut still := shaking
+    shaking.flutter = [0.15 for _ in 0..shaking.vertex_count()]
+    moving := gpu.add_mesh(shaking)
+    _ := cpu.add_mesh(shaking)
+    hanging := gpu.add_mesh(still)
+    _ := cpu.add_mesh(still)
+    tree := gfx3d.Instance(mesh: moving, at: gfx3d.v3(0.0, -2.0, 0.0), color: 0x60b050, sway: 0.1)
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 0.0, 8.0), gfx3d.v3(0.0, 0.0, 0.0), 45.0, 1.0),
+        [tree],
+        0x203040,
+    )
+    scene.wind = gfx3d.v3(1.0, 0.0, 0.3)
+    scene.time = 1.7
+    a := gpu.render(scene, 256, 256)?
+    b := cpu.render(scene, 256, 256)?
+    scene.items[0].mesh = hanging
+    plain := gpu.render(scene, 256, 256)?
+    mut off := 0
+    mut changed := 0
+    for y in 0..256
+        for x in 0..256
+            if ((a.pixel(x, y) >> 24) - (b.pixel(x, y) >> 24)).abs() > 8
+                off += 1
+            if not near(a.pixel(x, y), plain.pixel(x, y))
+                changed += 1
+    print("leaf flutter: {off} of 65536 differ from the processor's {off < 3000}, {changed} moved {changed > 500}")
+
 fn main() ! render.RenderError
     mut gpu := render.open_gpu()?
     print(gpu.backend())
@@ -3512,6 +3546,7 @@ fn main() ! render.RenderError
     windy(mut gpu, mut cpu)?
     grassy(mut gpu, mut cpu)?
     swayed_stems(mut gpu, mut cpu)?
+    flutter_leaves(mut gpu, mut cpu)?
     stepped(mut gpu, mut cpu)?
     levelled(mut gpu, mut cpu)?
     skylit(mut gpu, mut cpu)?

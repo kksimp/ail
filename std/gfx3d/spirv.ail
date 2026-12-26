@@ -305,6 +305,12 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     m.op(20, [flag])
     for at, bits in [0xBF800000, 0x45800000, 0x447FC000].enumerate()
         m.op(43, [b.float_t, packing[at], bits])
+    # 40, 0.05, 0.002, 0.6, 5.3, 7.1 and 6.1 as bits, for leaves' flutter.
+    shaking := [m.id() for _ in 0..7]
+    for at, bits in [
+        0x42200000, 0x3D4CCCCD, 0x3B03126F, 0x3F19999A, 0x40A9999A, 0x40E33333, 0x40C33333,
+    ].enumerate()
+        m.op(43, [b.float_t, shaking[at], bits])
     if shadows
         m.op(59, [out_v4_t, out_s, 3])
     if lit
@@ -354,8 +360,24 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
         emit(mut m, 12, b.float_t, [glsl, 4, emit(mut m, 81, b.float_t, [raw, 2])]),
         emit(mut m, 12, b.float_t, [glsl, 66, emit(mut m, 79, b.v3, [given[1], given[1], 0, 1, 2])]),
     ])
-    world := blown(mut m, b, glsl, given, p4, tiny, mostly, gusts, waves, held, stemmed, stem)
+    leaned := blown(mut m, b, glsl, given, p4, tiny, mostly, gusts, waves, held, stemmed, stem)
     vp := load_push(mut m, b, b.c0, b.push_mat4, b.mat4)
+    world, packed_blue := fluttered(
+        mut m,
+        b,
+        glsl,
+        given,
+        p4,
+        leaned,
+        vp,
+        raw,
+        stemmed,
+        flag,
+        tiny,
+        held,
+        packing,
+        shaking,
+    )
     m.op(62, [out_pos, emit(mut m, 145, b.v4, [vp, world])])
     mut sum := 0
     mut toward := List[int]()
@@ -377,7 +399,7 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     unpacked := emit(mut m, 80, b.v3, [
         emit(mut m, 136, b.float_t, [high, packing[2]]),
         emit(mut m, 136, b.float_t, [under, packing[2]]),
-        emit(mut m, 81, b.float_t, [raw, 1]),
+        packed_blue,
     ])
     weight := emit(mut m, 169, b.float_t, [stemmed, b.one, b.zero])
     weights := emit(mut m, 80, b.v3, [weight, weight, weight])
@@ -420,6 +442,100 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     m.op(253, [])
     m.op(56, [])
     finish(m)
+
+## A fluttering leaf's point (std.gfx3d.118) as `gfx3d.Scene.fluttered` does
+## it, and the vertex's blue. Such a vertex has a blue under 0 in `raw` that
+## holds both (gfx3d.Mesh.tints); every other vertex skips the work and keeps
+## `leaned` and its blue.
+fn fluttered(
+    mut m Module,
+    b Base,
+    glsl int,
+    given List[int],
+    p4 int,
+    leaned int,
+    vp int,
+    raw int,
+    stemmed int,
+    flag int,
+    tiny int,
+    held List[int],
+    packing List[int],
+    shaking List[int],
+)(int, int)
+    # OpBranch 249, OpLabel 248, OpSelectionMerge 247, OpBranchConditional 250,
+    # OpPhi 245; OpFOrdLessThan 184, OpLogicalAnd 167.
+    before := m.id()
+    m.op(249, [before])
+    m.op(248, [before])
+    blue := emit(mut m, 81, b.float_t, [raw, 1])
+    under := emit(mut m, 184, flag, [blue, b.zero])
+    shakes := emit(mut m, 167, flag, [stemmed, under])
+    work := m.id()
+    after := m.id()
+    m.op(247, [after, 0])
+    m.op(250, [shakes, work, after])
+    m.op(248, [work])
+    # OpFNegate 127, OpFSub 131, OpFMul 133, OpFAdd 129, OpFDiv 136, OpDot 148,
+    # OpSelect 169; GLSL.std.450 Floor 8, Sin 13, Sqrt 31, FMax 40, FClamp 43,
+    # Step 48.
+    code := emit(mut m, 131, b.float_t, [emit(mut m, 127, b.float_t, [blue]), b.one])
+    level := emit(mut m, 12, b.float_t, [glsl, 8, emit(mut m, 136, b.float_t, [code, packing[1]])])
+    own_blue := emit(mut m, 136, b.float_t, [
+        emit(mut m, 131, b.float_t, [code, emit(mut m, 133, b.float_t, [level, packing[1]])]),
+        packing[2],
+    ])
+    wx := emit(mut m, 81, b.float_t, [given[0], 3])
+    wz := emit(mut m, 81, b.float_t, [given[2], 3])
+    wide := emit(mut m, 12, b.float_t, [glsl, 31, emit(mut m, 129, b.float_t, [
+        emit(mut m, 133, b.float_t, [wx, wx]),
+        emit(mut m, 133, b.float_t, [wz, wz]),
+    ])])
+    across := emit(mut m, 12, b.float_t, [glsl, 40, wide, tiny])
+    there := emit(mut m, 145, b.v4, [vp, leaned])
+    depth := emit(mut m, 81, b.float_t, [there, 3])
+    fade := emit(mut m, 12, b.float_t, [
+        glsl,
+        43,
+        emit(mut m, 133, b.float_t, [emit(mut m, 131, b.float_t, [shaking[0], depth]), shaking[1]]),
+        b.zero,
+        b.one,
+    ])
+    # The clock as `blown` reads it (gfx3d.Scene.gust_clock).
+    clock := emit(mut m, 81, b.float_t, [given[3], 3])
+    turns := emit(mut m, 12, b.float_t, [glsl, 8, emit(mut m, 133, b.float_t, [clock, held[0]])])
+    held_back := emit(mut m, 131, b.float_t, [
+        emit(mut m, 127, b.float_t, [clock]),
+        emit(mut m, 133, b.float_t, [held[5], turns]),
+    ])
+    time := emit(mut m, 169, b.float_t, [emit(mut m, 184, flag, [clock, b.zero]), held_back, clock])
+    model := emit(mut m, 80, b.mat4, [given[0], given[1], given[2], given[3]])
+    base := emit(mut m, 145, b.v4, [model, p4])
+    spot := emit(mut m, 79, b.v3, [base, base, 0, 1, 2])
+    by := emit(mut m, 80, b.v3, [shaking[4], shaking[5], shaking[6]])
+    phase := emit(mut m, 129, b.float_t, [
+        emit(mut m, 133, b.float_t, [time, held[5]]),
+        emit(mut m, 148, b.float_t, [spot, by]),
+    ])
+    blows := emit(mut m, 12, b.float_t, [glsl, 48, tiny, wide])
+    reach := emit(mut m, 133, b.float_t, [emit(mut m, 133, b.float_t, [level, shaking[2]]), emit(
+        mut m,
+        133,
+        b.float_t,
+        [emit(mut m, 133, b.float_t, [fade, blows]), emit(mut m, 12, b.float_t, [glsl, 13, phase])],
+    )])
+    side_x := emit(mut m, 136, b.float_t, [emit(mut m, 127, b.float_t, [wz]), across])
+    side_z := emit(mut m, 136, b.float_t, [wx, across])
+    moved := emit(mut m, 80, b.v4, [
+        emit(mut m, 133, b.float_t, [side_x, reach]),
+        emit(mut m, 133, b.float_t, [shaking[3], reach]),
+        emit(mut m, 133, b.float_t, [side_z, reach]),
+        b.zero,
+    ])
+    shaken := emit(mut m, 129, b.v4, [leaned, moved])
+    m.op(249, [after])
+    m.op(248, [after])
+    (emit(mut m, 245, b.v4, [shaken, work, leaned, before]), emit(mut m, 245, b.float_t, [own_blue, work, blue, before]))
 
 ## Where the point `p4` of an instance is in the world, leaned by the wind as
 ## `gfx3d.Scene.swayed` does it (std.gfx3d.42): the lean and its clock are the
