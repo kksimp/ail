@@ -694,8 +694,10 @@ fn marched(
     mut met := false
     mut gone := false
     mut last := 0.0
-    for i in 0..gfx3d.MIRROR_STEPS
-        part := (i.to_float() + start) / gfx3d.MIRROR_STEPS.to_float()
+    steps := if now.len() > 0 then gfx3d.WATER_STEPS else gfx3d.MIRROR_STEPS
+    first := if now.len() > 0 then 0.5 else start
+    for i in 0..steps
+        part := (i.to_float() + first) / steps.to_float()
         t := part * part
         x, _, gap, far := glass_at(seen, deep, a, e, t)
         if not met and not gone
@@ -719,7 +721,12 @@ fn marched(
     # Past something thin, or behind what faces the camera: nothing known.
     if x < 0 or gap > seen[17] + 0.03 * far
         return (nothing, 0.0)
+    mut sure := 1.0
+    mut found := none
     if now.len() > 0
+        # Towards a miss it fades into what it mirrors without the frame.
+        most := seen[17] + 0.03 * far
+        sure = 1.0 - gfx3d.smooth_step(most * 0.5, most, gap)
         # Where that place was in the frame before.
         p := clip_of(glass, from.plus(way.times(seen[16] * whole * high)))
         if p.3 <= 0.0001
@@ -730,13 +737,39 @@ fn marched(
             return (nothing, 0.0)
         x = px_x.to_int().min(glass[18].to_int() - 1)
         y = px_y.to_int().min(glass[19].to_int() - 1)
+        found = blended(px, glass[18].to_int(), glass[19].to_int(), px_x, px_y)
     w := glass[18].to_int()
     spot := (y * w + x) * 4
     u := (x.to_float() + 0.5) / glass[18]
     v := (y.to_float() + 0.5) / glass[19]
     edge := gfx3d.smooth_step(0.0, 0.08, u.min(1.0 - u).min(v).min(1.0 - v))
-    much := edge * (1.0 - gfx3d.smooth_step(0.8, 1.0, high))
+    much := edge * (1.0 - gfx3d.smooth_step(0.8, 1.0, high)) * sure
+    if color := found
+        return (color, much)
     (gfx3d.v3(px[spot].to_int().to_float() / 255.0, px[spot + 1].to_int().to_float() / 255.0, px[spot + 2].to_int().to_float() / 255.0), much)
+
+## The color of the frame `px`, `w` by `h`, at the place `x`, `y` in pixels: the
+## four nearest, weighed by their distance.
+fn blended(px List[u8], w int, h int, x float, y float) gfx3d.Vec3
+    left := (x - 0.5).floor()
+    top := (y - 0.5).floor()
+    fx := x - 0.5 - left
+    fy := y - 0.5 - top
+    mut out := gfx3d.v3(0.0, 0.0, 0.0)
+    for j in 0..2
+        for i in 0..2
+            at := (((top.to_int() + j + h) % h) * w + (left.to_int() + i + w) % w) * 4
+            share := (if i == 0 then 1.0 - fx else fx) * (if j == 0 then 1.0 - fy else fy)
+            out = out.plus(
+                gfx3d
+                    .v3(
+                        px[at].to_int().to_float(),
+                        px[at + 1].to_int().to_float(),
+                        px[at + 2].to_int().to_float(),
+                    )
+                    .times(share / 255.0),
+            )
+    out
 
 ## A linear color as the bytes a graded frame shows (std.gfx3d.39).
 fn toned(light gfx3d.Vec3, grade gfx3d.Grade, grain float = 0.5)(u8, u8, u8)

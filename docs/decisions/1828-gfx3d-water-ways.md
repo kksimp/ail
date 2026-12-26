@@ -33,6 +33,12 @@ straight down, so the foam is as wide seen from above as along the water.
 **The wind turns the four ripples that exist**, and gusts make them steeper
 as they pass, with the numbers grass and cloth already sway by.
 
+**Every pixel of water asks at the same places.** Solid items ask a little
+further along in one pixel than in the next, which hides that there are only
+twelve; on ripples it broke what is thin, a roof's edge or a post, into dark
+specks. Water asks at twice as many places instead, and fades out where a line
+goes by behind something.
+
 ## Rejected alternatives
 
 - **Following the line through the frame before**, as solid items do. It needs

@@ -1859,6 +1859,9 @@ pub struct MirrorFrame
 ## stretch where it goes behind a surface is halved (std.gfx3d.84).
 pub MIRROR_STEPS := 12
 pub MIRROR_HALVES := 4
+## The same for water (std.gfx3d.120), whose pixels all ask at the same places:
+## its ripples would break up a pattern between them into specks.
+pub WATER_STEPS := 24
 ## A place counts once the line is this many pixels of the frame above the
 ## surface it left, a pixel being `1 / h` of the distance.
 pub MIRROR_CLEAR := 2.0
@@ -2312,13 +2315,23 @@ pub fn foam_share(reach float, depth float, x float, z float, time float, spread
         return 0.0
     out := (depth.max(0.0) / reach).min(1.0)
     drift := time * FOAM_DRIFT
-    # Threads run where two patterns that drift past each other are alike,
-    # thinner the deeper the water, and all is white at the very edge.
-    apart := (puddle_wave(x * FOAM_FINE + drift, z * FOAM_FINE) - puddle_wave(x * FOAM_FINE * 1.4 - drift, z * FOAM_FINE * 1.4 + drift)).abs()
-    own := (FOAM_THREAD * (1.0 - out)).max(0.0001)
+    # Threads run where two patterns that drift past each other are alike:
+    # thinner and fainter the deeper the water, and broken where both are low.
+    # The edge is white in patches, with holes where the two are apart.
+    one := puddle_wave(x * FOAM_FINE + drift, z * FOAM_FINE)
+    two := puddle_wave(x * FOAM_FINE * 1.4 - drift, z * FOAM_FINE * 1.4 + drift)
+    apart := (one - two).abs()
+    high := (one + two) * 0.5
+    left := 1.0 - out
+    own := (FOAM_THREAD * left * left).max(0.0001)
     wide := own + FOAM_SPREAD * spread
-    threads := (1.0 - smooth_step(0.0, 1.0, apart / wide)) * own / wide
-    edge := 1.0 - smooth_step(0.05, 0.2, out)
+    threads := (1.0 - smooth_step(0.0, 1.0, apart / wide)) * own / wide * smooth_step(
+        0.3,
+        0.7,
+        high,
+    ) * left * 0.8
+    edge := (1.0 - smooth_step(0.0, 0.2, out + (0.5 - high) * 0.5))
+        * (1.0 - 0.7 * smooth_step(0.0, 0.4, apart))
     edge.max(threads) * (1.0 - smooth_step(0.6, 1.0, out)) * FOAM_THICK
 
 ## How many squares of foam's pattern lie in a unit of the world, how many it
@@ -2327,10 +2340,10 @@ pub fn foam_share(reach float, depth float, x float, z float, time float, spread
 ## they are.
 pub FOAM_FINE := 3.0
 pub FOAM_DRIFT := 0.25
-pub FOAM_THREAD := 0.3
-pub FOAM_THICK := 0.85
+pub FOAM_THREAD := 0.34
+pub FOAM_THICK := 0.75
 pub FOAM_SPREAD := 0.001
-pub FOAM_WHITE := 0.92
+pub FOAM_WHITE := 0.85
 
 ## The normal `n` of water with ripples `waves` steep (std.gfx3d.69).
 pub fn rippled(n Vec3, slope (float, float), waves float) Vec3
