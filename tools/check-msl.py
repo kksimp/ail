@@ -27,7 +27,7 @@ float3 make_float3(float); float3 make_float3(float, float, float);
 float3 make_float3(float3); float3 make_float3(packed_float3);
 float4 make_float4(float); float4 make_float4(float, float, float, float);
 float4 make_float4(float2, float, float); float4 make_float4(float3, float);
-uint2 make_uint2(int, int);
+uint2 make_uint2(int, int); uint2 make_uint2(float2);
 float4 operator*(float4x4, float4);
 float4x4 operator*(float4x4, float4x4);
 #define device
@@ -39,7 +39,8 @@ float4x4 operator*(float4x4, float4x4);
 #define thread
 namespace filter { constexpr int linear = 0; constexpr int nearest = 1; }
 namespace coord { constexpr int normalized = 0; }
-namespace address { constexpr int clamp_to_edge = 0; }
+namespace address { constexpr int clamp_to_edge = 0; constexpr int repeat = 0; }
+namespace mip_filter { constexpr int linear = 0; }
 struct sampler { sampler() = default; constexpr sampler(int, int) {} constexpr sampler(int, int, int) {} };
 struct level { level(float); };
 struct gradient2d { gradient2d(float2, float2); };
@@ -48,7 +49,7 @@ template <class T> struct depth2d { float read(uint2) const; float4 gather(sampl
 template <class T> struct texturecube { float4 sample(sampler, float3, level) const; };
 template <class T> struct texture3d { float4 sample(sampler, float3, level) const; };
 template <class T> struct depth2d_ms { float read(uint2, uint) const; };
-template <class T> struct texture2d_array { float4 read(uint2, uint) const; };
+template <class T> struct texture2d_array { float4 read(uint2, uint) const; float4 sample(sampler, float2, uint, level) const; };
 template <class T> struct texture2d_ms { float4 read(uint2, uint) const; };
 void discard_fragment();
 float dot(float2, float2); float dot(float3, float3); float dot(float4, float4);
@@ -61,7 +62,7 @@ float sign(float); float saturate(float); float fwidth(float); float pow(float, 
 float3 saturate(float3);
 float2 pow(float2, float2); float3 pow(float3, float3); float3 log2(float3); float3 exp2(float3); float3 abs(float3); float3 min(float3, float3);
 float3 select(float3, float3, int3);
-float mix(float, float, float); float3 mix(float3, float3, float);
+float mix(float, float, float); float3 mix(float3, float3, float); float4 mix(float4, float4, float);
 // What a shader's own function may call (std.gfx3d.41).
 template <class T> T as_type(uint);
 float sin(float); float cos(float); float tan(float); float atan(float); float acos(float); float sqrt(float); float abs(float);

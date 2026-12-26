@@ -849,6 +849,12 @@ pub struct Instance
     pub relief_shade bool = false
     ## How far from the eye the relief is gone; it starts to go at two thirds.
     pub relief_far float = 15.0
+    ## Which row of colors the item wears of a `texture` that `Renderer.add_dyes`
+    ## gave, from 0 (std.gfx3d.142), or `none` for that picture as it is. Many
+    ## items of one mesh draw with one call in whatever rows. Not with `layers`,
+    ## a `shader` or a `veil`; `emissive` and `patches` do nothing on such an
+    ## item.
+    pub dye_row int? = none
 
 ## A box around the item's mesh, which lies between `low` and `high` unposed.
 ## `bends` says whether the mesh has joints, `stemmed` whether it has `sway`
@@ -1066,6 +1072,41 @@ pub struct Texture
     pub live bool = false
     ## The street a live environment stands in (std.gfx3d.140), or `none`.
     pub walls Walls? = none
+    ## The rows of colors an item can wear the picture in (std.gfx3d.142).
+    pub dyes Dyes? = none
+
+## What a picture is dyed with (std.gfx3d.142): the slot of each of its pixels,
+## a byte each, `DYE_SLOTS` for one that shows the row's picture at any size, for
+## each row the colors of its `DYE_SLOTS`, and the picture
+## dyed in each row from half its width down, in blocks as `Texture.blocks` are.
+pub struct Dyes
+    pub slots bytes
+    pub colors List[int]
+    pub far List[List[image.Image]]
+    ## How many more rows a card keeps a place for (`Renderer.add_dye_row`).
+    pub room int = 0
+    ## A number worked out of the cloth and its slots, which tells one cut from another.
+    pub cut int = 0
+
+## A row of colors made for the dyes of one texture, with its pictures from half
+## the width down in that texture's blocks (`Texture.dye_row`, std.gfx3d.142).
+pub struct DyeRow
+    pub colors List[int]
+    pub far List[image.Image]
+    pub blocks int = 0
+    ## The `cut` of the dyes it was made for.
+    pub cut int = 0
+
+## How many slots a row of dyes has; the last is the color of the dirt.
+pub DYE_SLOTS := 16
+
+## The slot of a pixel that shows the picture seen from far close by as well,
+## so what `over` lays there is seen at every size (std.gfx3d.142).
+pub DYE_FIXED := 255
+
+## The most rows of colors that dyes hold: as many pictures as any card takes
+## in one.
+pub DYE_ROWS := 256
 
 ## The compressed forms of `Texture.blocks` (std.gfx3d.110): `BC7` for color
 ## with alpha, `BC5` for the two numbers of a normal map.
@@ -1102,6 +1143,48 @@ pub fn Texture.fault(self) str?
                 return "each size of a texture is half the one before, with {held}"
             w = (w / 2).max(1)
             h = (h / 2).max(1)
+    if held := self.dyes
+        return self.dye_fault(held)
+    none
+
+## The rows' colors as a picture for a card, a line a row and one for each it
+## has `room` for: `DYE_SLOTS` colors
+## and a clear one, the color of the pixels that show the row's picture.
+pub fn Dyes.palette(self) image.Image
+    rows := self.colors.len() / DYE_SLOTS
+    mut out := List[u8]()
+    out.reserve(rows * (DYE_SLOTS + 1) * 4)
+    for row in 0..rows
+        for slot in 0..DYE_SLOTS
+            c := self.colors[row * DYE_SLOTS + slot]
+            for shift in [16, 8, 0]
+                out.push(((c >> shift) & 255).to_u8())
+            out.push(255.to_u8())
+        for _ in 0..4
+            out.push(0.to_u8())
+    for _ in 0..self.room * (DYE_SLOTS + 1) * 4
+        out.push(0.to_u8())
+    image.Image(width: DYE_SLOTS + 1, height: rows + self.room, pixels: bytes.from_list(out))
+
+fn Texture.dye_fault(self, held Dyes) str?
+    size := self.levels[0]
+    if self.more.len() > 0
+        or size.width < 2
+        or size.height < 2
+        or held.slots.len() != size.width * size.height
+        return "dyes are for one picture, with a slot for each pixel"
+    rows := held.far.len()
+    if rows < 1
+        or held.room < 0
+        or rows + held.room > DYE_ROWS
+        or held.colors.len() != rows * DYE_SLOTS
+        return "dyes have 1 to {DYE_ROWS} rows of {DYE_SLOTS} colors, those there is room for among them"
+    for levels in held.far
+        if Texture(levels: levels, blocks: self.blocks).fault() != none
+            or levels.len() != held.far[0].len()
+            or levels[0].width != size.width / 2
+            or levels[0].height != size.height / 2
+            return "a dyed picture is half as wide and tall as its cloth, with every smaller size"
     none
 
 ## `tex` with every picture and size in blocks of `blocks`, `BC7` or `BC5`: a
@@ -1110,23 +1193,39 @@ pub fn Texture.fault(self) str?
 ## result; rows of blocks are shared among the cores. BC5 keeps red and green
 ## alone, which is all a normal map needs: the blue is worked out again where
 ## the map is read. A texture already in blocks is returned as it is, and so are
-## surroundings (`environment`), which stay plain.
-pub fn packed(tex Texture, blocks int) Texture
+## surroundings (`environment`), which stay plain. With `quick` BC7 blocks are made
+## by a shorter way, a little farther from the picture, for pictures a game makes
+## while it loads: 1024 by 1024 with its sizes in about 25 ms on four cores.
+pub fn packed(tex Texture, blocks int, quick bool = false) Texture
     requires blocks == BC7 or blocks == BC5
     if tex.blocks != 0 or tex.cube
         return tex
     mut out := tex
-    out.levels = packed_levels(tex.levels, blocks)
-    out.more = [packed_levels(levels, blocks) for levels in tex.more]
+    out.levels = packed_levels(tex.levels, blocks, quick)
+    out.more = [packed_levels(levels, blocks, quick) for levels in tex.more]
+    if held := tex.dyes
+        out.dyes = Dyes(
+            slots: held.slots,
+            colors: held.colors,
+            far: [packed_levels(levels, blocks, quick) for levels in held.far],
+            room: held.room,
+            cut: held.cut,
+        )
     out.blocks = blocks
     out
 
-fn packed_levels(levels List[image.Image], blocks int) List[image.Image]
+fn packed_levels(levels List[image.Image], blocks int, quick bool) List[image.Image]
     [
         image.Image(
             width: level.width,
             height: level.height,
-            pixels: bc.pack(level.pixels, level.width, level.height, blocks),
+            pixels: if quick
+                and blocks == BC7 then bc.pack_quick(level.pixels, level.width, level.height) else bc.pack(
+                    level.pixels,
+                    level.width,
+                    level.height,
+                    blocks,
+                ),
         )
         for level in levels
     ]
@@ -1149,8 +1248,22 @@ pub fn unpacked(tex Texture) Texture
     mut out := tex
     out.levels = plain_levels(tex.levels, tex.blocks)
     out.more = [plain_levels(levels, tex.blocks) for levels in tex.more]
+    if held := tex.dyes
+        out.dyes = Dyes(
+            slots: held.slots,
+            colors: held.colors,
+            far: [plain_levels(levels, tex.blocks) for levels in held.far],
+            room: held.room,
+            cut: held.cut,
+        )
     out.blocks = 0
     out
+
+## `row` as plain pictures, as `unpacked` makes a texture's.
+pub fn unpacked_row(row DyeRow) DyeRow
+    if row.blocks == 0
+        return row
+    DyeRow(colors: row.colors, far: plain_levels(row.far, row.blocks), cut: row.cut)
 
 ## Why bytes are not a texture (std.gfx3d.111).
 pub error struct TextureError "std.gfx3d.111: {self.why}"
@@ -1161,9 +1274,9 @@ TEXTURE_MARK := 0x544c4941
 
 ## `tex` as bytes for a file, so that a game loads it without making its sizes
 ## or its blocks again (std.gfx3d.111): seven 32-bit numbers, then each
-## picture's sizes from the largest down. Surroundings are not written.
+## picture's sizes from the largest down. Surroundings and dyes are not written.
 pub fn texture_bytes(tex Texture) bytes
-    requires not tex.cube
+    requires not tex.cube and tex.dyes == none
     mut head := List[u8]()
     for v in [
         TEXTURE_MARK,
@@ -1241,6 +1354,257 @@ pub fn layered(images List[image.Image], anisotropy int = 1) Texture
     for k in 1..LAYERS
         out.more.push(texture(if k < images.len() then images[k] else clear).levels)
     out
+
+## One cut of cloth as a texture that items wear in rows of colors
+## (std.gfx3d.142). `picture` holds its light in red, 128 leaving a dye as it is,
+## its dirt in green and its cut-out in alpha; `slots` the number of a slot, 0
+## to 15 or `DYE_FIXED`, in the red of each pixel; each of `rows` the colors of up to
+## `DYE_SLOTS` slots, white for those not given, the last being what the dirt
+## looks like. `over`, a picture as large, is laid by its alpha over the dyed ones:
+## they are what is seen where the cloth is drawn at half its size and smaller,
+## so a far crowd can have fixed colors in a corner, and close by too where the
+## slot is `DYE_FIXED`. It works out a picture for each row, shared among the
+## cores: a game does it while loading. `room` is how many more rows a card
+## keeps a place for, a third of the picture's own memory each, so that
+## `Renderer.add_dye_row` adds them in play.
+pub fn dyed(
+    picture image.Image,
+    slots image.Image,
+    rows List[List[int]],
+    over image.Image? = none,
+    anisotropy int = 1,
+    room int = 0,
+) Texture
+    requires rows.len() >= 1 and room >= 0 and rows.len() + room <= DYE_ROWS
+    requires rows.all(|row| row.len() <= DYE_SLOTS)
+    requires slots.width == picture.width and slots.height == picture.height
+    requires lies_over(over, picture)
+    requires slots.width >= 2
+        and slots.height >= 2
+        and slots.width <= TEXTURE_SIZE
+        and slots.height <= TEXTURE_SIZE
+    count := slots.width * slots.height
+    held := bytes.from_list([slot_of(slots.pixels[at * 4].to_int()) for at in 0..count])
+    mut colors := List[int]()
+    for row in rows
+        colors.extend(dye_row_of(row))
+    mut out := texture(picture, anisotropy: anisotropy)
+    out.dyes = Dyes(
+        slots: held,
+        colors: colors,
+        far: [dyed_levels(picture, held, dye_row_of(row), over) for row in rows],
+        room: room,
+        cut: number_of(picture.pixels, number_of(held, 1)),
+    )
+    out
+
+## A number of 32 bits that two different `data` hardly ever share, begun with `from`.
+fn number_of(data bytes, from int) int
+    mut h := from ^ data.len()
+    for at in 0..data.len() / 4
+        h = (h ^ data.u32_le(at * 4)) * 0x01000193
+        h = (h ^ (h >> 29)) & 0xffffffff
+    for at in data.len() / 4 * 4..data.len()
+        h = ((h ^ data[at].to_int()) * 0x01000193) & 0xffffffff
+    h
+
+## One more row of colors for the dyes of `self`, for an outfit a game makes in
+## play. It takes some milliseconds and changes nothing, so a game makes it in a
+## task and hands it to `Renderer.add_dye_row` when it is done (std.gfx3d.142).
+pub fn Texture.dye_row(self, colors List[int], over image.Image? = none) DyeRow
+    requires self.takes_row()
+    requires colors.len() <= DYE_SLOTS and lies_over(over, self.levels[0])
+    row := dye_row_of(colors)
+    held := self.dyes else return DyeRow(colors: row, far: [])
+    cut := unpacked(Texture(levels: [self.levels[0]], blocks: self.blocks)).levels[0]
+    levels := dyed_levels(cut, held.slots, row, over)
+    DyeRow(
+        colors: row,
+        far: if self.blocks == 0 then levels else packed_levels(levels, self.blocks, true),
+        blocks: self.blocks,
+        cut: held.cut,
+    )
+
+## Adds a row of colors to the dyes of `self` and gives its number, for an outfit
+## that comes later in the loading; `Renderer.update_prepared` hands the whole
+## texture over again (std.gfx3d.142).
+pub fn Texture.add_dye_row(mut self, colors List[int], over image.Image? = none) int
+    requires self.takes_row()
+    requires colors.len() <= DYE_SLOTS and lies_over(over, self.levels[0])
+    self.take_dye_row(self.dye_row(colors, over: over))
+
+## Puts `row` behind the rows there are and gives its number.
+pub fn Texture.take_dye_row(mut self, row DyeRow) int
+    requires self.dye_row_fault(row) == none
+    mut held := self.dyes else return 0
+    held.colors.extend(row.colors)
+    held.far.push(row.far)
+    held.room = (held.room - 1).max(0)
+    self.dyes = held
+    held.far.len() - 1
+
+## What keeps `row` from being one more row of the dyes of `self`, or `none`.
+pub fn Texture.dye_row_fault(self, row DyeRow) str?
+    held := self.dyes else return "the texture has no dyes"
+    if not self.takes_row()
+        return "dyes have at most {DYE_ROWS} rows"
+    first := held.far[0]
+    if row.blocks != self.blocks
+        return "the row is packed otherwise than the texture"
+    if row.cut != held.cut or row.colors.len() != DYE_SLOTS or row.far.len() != first.len()
+        return "the row was made for another texture"
+    for i, level in row.far.enumerate()
+        size := if row.blocks == 0 then level.width * level.height * 4 else bc.block_bytes(
+            level.width,
+            level.height,
+        )
+        if level.width != first[i].width
+            or level.height != first[i].height
+            or level.pixels.len() != size
+            return "the row was made for another texture"
+    none
+
+## Whether it has dyes, and fewer than the most rows of them.
+fn Texture.takes_row(self) bool
+    held := self.dyes else return false
+    held.far.len() < DYE_ROWS
+
+## Whether `over` is not given or as large as `img`.
+fn lies_over(over image.Image?, img image.Image) bool
+    laid := over else return true
+    laid.width == img.width and laid.height == img.height
+
+fn slot_of(named int) u8
+    (if named == DYE_FIXED then DYE_SLOTS else named.min(DYE_SLOTS - 1)).to_u8()
+
+fn dye_row_of(row List[int]) List[int]
+    [(if at < row.len() then row[at] & 0xffffff else 0xffffff) for at in 0..DYE_SLOTS]
+
+## The cloth in one row's colors, from half its width down. A pixel's color at
+## the full size is looked up, and only the mean of four is written.
+fn dyed_levels(picture image.Image, slots bytes, row List[int], over image.Image?) List[image.Image]
+    # Every slot, and the dirt last, in each of the 256 lights.
+    mut lit := List[int]()
+    lit.reserve((DYE_SLOTS + 2) * 256)
+    for slot in 0..DYE_SLOTS + 2
+        dye := if slot < DYE_SLOTS then row[slot] elif slot
+            == DYE_SLOTS then 0xffffff else row[DYE_SLOTS - 1]
+        for light in 0..256
+            r := ((((dye >> 16) & 255) * light + 64) / 128).min(255)
+            g := ((((dye >> 8) & 255) * light + 64) / 128).min(255)
+            b := (((dye & 255) * light + 64) / 128).min(255)
+            lit.push(r | (g << 20) | (b << 40))
+    w := picture.width / 2
+    h := picture.height / 2
+    strips := [
+        dyed_strip(picture, slots, lit, over, w, at * STRIP, ((at + 1) * STRIP).min(h)) par
+        for at in 0..(h + STRIP - 1) / STRIP
+    ]
+    mut level := image.Image(width: w, height: h, pixels: bytes.concat(strips))
+    mut levels := [level]
+    while level.width > 1 or level.height > 1
+        level = halved(level)
+        levels.push(level)
+    levels
+
+## How many lines of a smaller picture a core works out at a time.
+STRIP := 32
+
+# Red, green and blue side by side in one number, 20 bits each, so that they are
+# added and weighed at once.
+ALL_THREE := 1 | (1 << 20) | (1 << 40)
+
+## The lines `from` up to `to` of the dyed cloth at half its width, `w`.
+fn dyed_strip(
+    picture image.Image,
+    slots bytes,
+    lit List[int],
+    over image.Image?,
+    w int,
+    from int,
+    to int,
+) bytes
+    wide := picture.width
+    mud := (DYE_SLOTS + 1) * 256
+    laid := (over else picture).pixels
+    laying := over != none
+    mut out := List[u8]()
+    out.reserve(w * (to - from) * 4)
+    for y in from..to
+        first := y * 2 * wide
+        second := first + wide
+        for x in 0..w
+            i := first + x * 2
+            j := second + x * 2
+            a := picture.pixels.u32_le(i * 4)
+            b := picture.pixels.u32_le(i * 4 + 4)
+            c := picture.pixels.u32_le(j * 4)
+            d := picture.pixels.u32_le(j * 4 + 4)
+            # Most cloth is clean and has no holes.
+            if not laying and ((a & b & c & d) >> 24) == 255 and ((a | b | c | d) & 0xff00) == 0
+                clean := lit[slots[i].to_int() * 256 + (a & 255)]
+                    + lit[slots[i + 1].to_int() * 256 + (b & 255)]
+                    + lit[slots[j].to_int() * 256 + (c & 255)]
+                    + lit[slots[j + 1].to_int() * 256 + (d & 255)]
+                out.push_u32_le(mean_of(clean, 0, 1020, true))
+                continue
+            mut sum := 0
+            mut weighed := 0
+            mut all := 0
+            mut least := 255
+            mut most := 0
+            for k in 0..4
+                at := (y * 2 + k / 2) * wide + x * 2 + k % 2
+                px := picture.pixels.u32_le(at * 4)
+                light := px & 255
+                dirt := (px >> 8) & 255
+                mut alpha := (px >> 24) & 255
+                mut color := lit[slots[at].to_int() * 256 + light]
+                if dirt > 0
+                    color = over_255(color * (255 - dirt) + lit[mud + light] * dirt + 127 * ALL_THREE)
+                if laying
+                    top := laid.u32_le(at * 4)
+                    much := (top >> 24) & 255
+                    if much > 0
+                        color = over_255(spread_out(top) * much + color * (255 - much) + 127 * ALL_THREE)
+                        alpha = alpha.max(much)
+                sum += color
+                weighed += color * alpha
+                all += alpha
+                least = least.min(alpha)
+                most = most.max(alpha)
+            out.push_u32_le(mean_of(sum, weighed, all, least == most))
+    bytes.from_list(out)
+
+## The red, green and blue of `rgba`, a pixel as it lies in memory, 20 bits each.
+fn spread_out(rgba int) int
+    (rgba & 255) | ((rgba & 0xff00) << 12) | ((rgba & 0xff0000) << 24)
+
+## Each of three numbers up to 65,534 divided by 255.
+fn over_255(three int) int
+    ((three + ALL_THREE + ((three >> 8) & (255 * ALL_THREE))) >> 8) & (255 * ALL_THREE)
+
+## The pixel that stands for four whose colors add up to `sum`, and weighed by
+## their alphas, which add up to `all`, to `weighed`: the weighed mean, or the
+## plain one when the alphas are `alike`.
+fn mean_of(sum int, weighed int, all int, alike bool) int
+    alpha := ((all + 2) / 4) << 24
+    if alike
+        three := ((sum + 2 * ALL_THREE) >> 2) & (255 * ALL_THREE)
+        return (three & 255) | ((three >> 12) & 0xff00) | ((three >> 24) & 0xff0000) | alpha
+    r := ((weighed & 0xfffff) + all / 2) / all
+    g := (((weighed >> 20) & 0xfffff) + all / 2) / all
+    b := ((weighed >> 40) + all / 2) / all
+    r | (g << 8) | (b << 16) | alpha
+
+## What a pixel of cloth looks like (std.gfx3d.142): `dye` is the color of its
+## slots, `held` the light, the dirt and nothing, each 0 to 1, and `mud` the color
+## of the dirt, which lies in the same light.
+pub fn dyed_tint(dye Vec3, held Vec3, mud Vec3) Vec3
+    light := held.x * 255.0 / 128.0
+    cloth := v3((dye.x * light).min(1.0), (dye.y * light).min(1.0), (dye.z * light).min(1.0))
+    soil := v3((mud.x * light).min(1.0), (mud.y * light).min(1.0), (mud.z * light).min(1.0))
+    cloth.times(1.0 - held.y).plus(soil.times(held.y))
 
 ## Six square pictures of one size as the surroundings shiny surfaces mirror
 ## (std.gfx3d.50): what is seen towards +x, -x, +y, -y, +z and -z, each the
@@ -1556,33 +1920,43 @@ pub fn weight_texture(img image.Image) Texture
 fn halved(img image.Image, plain bool = false) image.Image
     w := (img.width / 2).max(1)
     h := (img.height / 2).max(1)
+    # A small one is done before other cores have begun.
+    if w * h <= 16384
+        return image.Image(width: w, height: h, pixels: halved_strip(img, plain, w, 0, h))
+    strips := [
+        halved_strip(img, plain, w, at * STRIP, ((at + 1) * STRIP).min(h)) par
+        for at in 0..(h + STRIP - 1) / STRIP
+    ]
+    image.Image(width: w, height: h, pixels: bytes.concat(strips))
+
+fn halved_strip(img image.Image, plain bool, w int, from int, to int) bytes
     mut out := List[u8]()
-    for y in 0..h
-        upper := (y * 2).min(img.height - 1)
-        lower := (y * 2 + 1).min(img.height - 1)
+    out.reserve(w * (to - from) * 4)
+    for y in from..to
+        upper := (y * 2).min(img.height - 1) * img.width
+        lower := (y * 2 + 1).min(img.height - 1) * img.width
         for x in 0..w
             left := (x * 2).min(img.width - 1)
             right := (x * 2 + 1).min(img.width - 1)
-            a := (upper * img.width + left) * 4
-            b := (upper * img.width + right) * 4
-            c := (lower * img.width + left) * 4
-            d := (lower * img.width + right) * 4
-            wa := img.pixels[a + 3].to_int()
-            wb := img.pixels[b + 3].to_int()
-            wc := img.pixels[c + 3].to_int()
-            wd := img.pixels[d + 3].to_int()
+            a := img.pixels.u32_le((upper + left) * 4)
+            b := img.pixels.u32_le((upper + right) * 4)
+            c := img.pixels.u32_le((lower + left) * 4)
+            d := img.pixels.u32_le((lower + right) * 4)
+            wa := a >> 24
+            wb := b >> 24
+            wc := c >> 24
+            wd := d >> 24
+            sum := spread_out(a) + spread_out(b) + spread_out(c) + spread_out(d)
             all := wa + wb + wc + wd
-            for k in 0..3
-                va := img.pixels[a + k].to_int()
-                vb := img.pixels[b + k].to_int()
-                vc := img.pixels[c + k].to_int()
-                vd := img.pixels[d + k].to_int()
-                if plain or all == 0 or (wa == wb and wb == wc and wc == wd)
-                    out.push(((va + vb + vc + vd + 2) / 4).to_u8())
-                else
-                    out.push(((va * wa + vb * wb + vc * wc + vd * wd + all / 2) / all).to_u8())
-            out.push(((all + 2) / 4).to_u8())
-    image.Image(width: w, height: h, pixels: bytes.from_list(out))
+            if plain or (wa == wb and wb == wc and wc == wd)
+                out.push_u32_le(mean_of(sum, 0, all, true))
+            else
+                weighed := spread_out(a) * wa
+                    + spread_out(b) * wb
+                    + spread_out(c) * wc
+                    + spread_out(d) * wd
+                out.push_u32_le(mean_of(sum, weighed, all, false))
+    bytes.from_list(out)
 
 ## `img` with the color of each wholly see-through pixel taken from the
 ## nearest pixel that is not, by steps to the four neighbours and round the
@@ -2532,7 +2906,7 @@ pub fn Scene.item_uses(self) int
             # Only the lamps' shaders read a finish.
             out = out | ITEMS_FINISH | ITEMS_LIT
         if (out & ITEMS_LIT) == 0
-            and (item.shine > 0.0 or item.normals != none or item.roughness != none or item.emissive != none or item.layers != none or item.shader != none or item.through > 0.0 or item.backdrop or item.veil != none)
+            and (item.shine > 0.0 or item.normals != none or item.roughness != none or item.emissive != none or item.dye_row != none or item.layers != none or item.shader != none or item.through > 0.0 or item.backdrop or item.veil != none)
             out = out | ITEMS_LIT
         if item.relief > 0.0 and item.sunk()
             out = out | ITEMS_RELIEF
@@ -4196,7 +4570,7 @@ fn cloud_lump(x int, y int, side int, lumps int, seed int) float
 ## `patches` as the renderers take it: one of 256 steps from 0 to 1, and 0
 ## for an item with no texture of its own to take them from.
 pub fn Instance.patched(self) float
-    if self.texture == none or self.layers != none
+    if self.texture == none or self.layers != none or self.dye_row != none
         return 0.0
     (self.patches.max(0.0).min(1.0) * 255.0 + 0.5).floor() / 255.0
 
@@ -4467,7 +4841,7 @@ pub fn Scene.beaded(self) bool
 ## item that is no solid cut-out.
 pub fn Scene.fringe_of(self, n int) float
     item := self.items[n]
-    if item.cutoff <= 0.0 or item.clear() or item.alpha <= 0.0
+    if item.cutoff <= 0.0 or item.clear() or item.alpha <= 0.0 or item.dye_row != none
         return 0.0
     at := finish_held(item.finish, self.finishes.len().min(MAX_FINISHES)) else return 0.0
     self.finishes[at].fringe.max(0.0).min(1.0)
@@ -5096,8 +5470,10 @@ pub fn Scene.batches(self, order List[int], joints List[int] = [], map bool = fa
             + (if item.shine > 0.0 or item.material() then 4 else 0)
             # Past the mesh's handle: the four bits under the roughness are taken.
             + (if item.unshaded() then 0x20000000000000 else 0)
+            # Dyed items go together in whatever rows (std.gfx3d.142).
+            + (if item.dye_row != none then 0x40000000000000 else 0)
         if not item.clear()
-            and item.emissive == none
+            and (item.emissive == none or item.dye_row != none)
             and item.layers == none
             and item.weights == none
             and item.shader == none
@@ -5109,7 +5485,9 @@ pub fn Scene.batches(self, order List[int], joints List[int] = [], map bool = fa
                 out.push(Batch(item: n, items: [n], bends: bends))
                 keys.push(key)
             continue
-        both := (key, item.emissive else -1, item.layers else -1, item.weights else -1, item.shader else -1, item.fine else -1)
+        # An emissive map does nothing on a dyed item.
+        glows := if item.dye_row != none then -1 else (item.emissive else -1)
+        both := (key, glows, item.layers else -1, item.weights else -1, item.shader else -1, item.fine else -1)
         if not item.clear()
             if at := opaque.get(both)
                 out[at].items.push(n)
@@ -5238,7 +5616,8 @@ fn Scene.put_look(self, n int, mut out List[u8], bones int)
     drinks, over_drinks := if self.wetness > 0.0 then self.soaks(item) else (0.0, 0.0)
     out.push_f32_le((item.color / 65536 % 256).to_float() / 255.0 + 510.0 * drinks)
     out.push_f32_le((item.color / 256 % 256).to_float() / 255.0 + 510.0 * over_drinks)
-    out.push_f32_le((item.color % 256).to_float() / 255.0)
+    # With dyes the blue holds their row as well (std.gfx3d.142).
+    out.push_f32_le((item.color % 256).to_float() / 255.0 + 2.0 * (item.dye_row else 0).to_float())
     # The ambient light and the glow together, never under -0.5; for an item
     # that takes no shade (std.gfx3d.112) as -1 less that, which is -1 or
     # under: a shader finds the light back as `max(v, -1 - v)`.
@@ -5261,7 +5640,7 @@ fn Scene.put_look(self, n int, mut out List[u8], bones int)
     # From 16 up, `through` in 255ths (std.gfx3d.55); from 4096 up, `patches`
     # in 255ths (std.gfx3d.66); from 1,048,576 up, the veil's slot.
     slot := if item.veil == none then 0 else self.veil_slot(n)
-    out.push_f32_le((if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0) + (if item.emissive != none then 4.0 else 0.0) + (if item.layers != none and slot == 0 then 8.0 else 0.0) + 16.0 * item.let_through() * 255.0 + 4096.0 * (if item.patches > 0.0 then item.patched() else 0.0) * 255.0 + 1048576.0 * slot.to_float())
+    out.push_f32_le((if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0) + (if item.emissive != none and item.dye_row == none then 4.0 else 0.0) + (if item.layers != none and slot == 0 then 8.0 else 0.0) + 16.0 * item.let_through() * 255.0 + 4096.0 * (if item.patches > 0.0 then item.patched() else 0.0) * 255.0 + 1048576.0 * slot.to_float())
     # Under 0 for the sky (std.gfx3d.56). A veil's own `alpha` (std.gfx3d.68).
     # From -8 down, a relief (std.gfx3d.125).
     out.push_f32_le(if slot > 0 then item.alpha.max(0.0).min(1.0) elif item.backdrop then (if item.tile < 0.0 then -2.0 else -1.0) elif item.layers != none then item.tile elif item.sunk() then item.relief_code() else item.cutoff.max(0.0).min(FADE_STEP - 0.0625) + FADE_STEP * item.fade_code().to_float())
