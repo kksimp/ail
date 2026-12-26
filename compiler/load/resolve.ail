@@ -20,7 +20,8 @@ fn has_module(files List[ast.SourceFile], module str) bool
 ## What an import name refers to.
 enum Target
     Module(name str)
-    Std
+    ## A standard module the runtime implements (`fs`); "" for an import that names nothing.
+    Std(name str)
 
 ## The resolver's state: the items and imports of the whole program, and the
 ## declaration being walked (its module, file and type parameters).
@@ -44,6 +45,8 @@ struct Resolver
     scope List[str]
     ## `item_key` of each top-level function, the items a local may shadow.
     fn_keys Set[str]
+    ## The root module's items a file elsewhere could take for something else (apart.ail).
+    apart Apart
     diags List[syntax.Diag]
 
 fn diag(rule str, at ast.Pos, msg str, help str) syntax.Diag
@@ -92,7 +95,12 @@ fn params_of(o ast.Owner) List[str]
 ## Resolve the loaded `prog`: report the imports' mistakes, rename every
 ## item and rewrite every reference. Returns the program and the diagnostics.
 @allow("expr.match.3")
-fn resolve(prog ast.Program, diags List[syntax.Diag], packages pkg.Packages) Loaded
+fn resolve_with(
+    prog ast.Program,
+    diags List[syntax.Diag],
+    packages pkg.Packages,
+    apart Apart,
+) Resolved
     mut out := prog
     mut found := diags
     mut modules := List[str]()
@@ -188,7 +196,7 @@ fn resolve(prog ast.Program, diags List[syntax.Diag], packages pkg.Packages) Loa
         elif head.name == "std" and std_module_known(dotted)
             target = Target.Module(dotted)
         elif head.name == "std"
-            target = Target.Std
+            target = Target.Std(if u.path.len() == 2 then u.path[1].name else "")
         elif reach.module == module
             found.push(diag(
                 "mod.use.5",
@@ -243,7 +251,7 @@ fn resolve(prog ast.Program, diags List[syntax.Diag], packages pkg.Packages) Loa
             found.push(d)
         if first := imports[fi].get(nm.name)
             both_std := match first
-                Std => if t := target then std_target(t) else false
+                Std(_) => if t := target then std_target(t) else false
                 Module(_) => false
             if both_std and not unresolved[fi].contains(nm.name)
                 continue # std.use.3
@@ -269,7 +277,7 @@ fn resolve(prog ast.Program, diags List[syntax.Diag], packages pkg.Packages) Loa
         # An unresolved import is still bound, so its uses aren't reported again.
         if target == none
             unresolved[fi].add(nm.name)
-        imports[fi][nm.name] = if t := target then t else Target.Std
+        imports[fi][nm.name] = if t := target then t else Target.Std("")
     report_cycles(edges, mut found)
     # Generated code (ct.gen.1) sees the imports of its module's files (ct.derive.6).
     for gi in 0..prog.files.len()
@@ -297,22 +305,26 @@ fn resolve(prog ast.Program, diags List[syntax.Diag], packages pkg.Packages) Loa
         tyvars: [],
         scope: [],
         fn_keys: fn_keys,
+        apart: apart,
         diags: found,
     )
     # Rename each module's declarations to their qualified names, so that
     # implicit `self` sees each type's own members (trait.method.6).
     for i in 0..out.structs.len()
         if r.enter(out.structs[i].pos, [])
-            out.structs[i].name = qualified(r.module, out.structs[i].name)
+            out.structs[i].name = r.item_name(out.structs[i].name)
     for i in 0..out.enums.len()
         if r.enter(out.enums[i].pos, [])
-            out.enums[i].name = qualified(r.module, out.enums[i].name)
+            out.enums[i].name = r.item_name(out.enums[i].name)
     for i in 0..out.traits.len()
         if r.enter(out.traits[i].pos, [])
-            out.traits[i].name = qualified(r.module, out.traits[i].name)
+            for k in 0..out.traits[i].supers.len()
+                s := out.traits[i].supers[k]
+                out.traits[i].supers[k].name = r.type_name(s.name, s.pos)
+            out.traits[i].name = r.item_name(out.traits[i].name)
     for i in 0..out.consts.len()
         if r.enter(out.consts[i].pos, [])
-            out.consts[i].name = qualified(r.module, out.consts[i].name)
+            out.consts[i].name = r.item_name(out.consts[i].name)
     for i in 0..out.impls.len()
         imp := out.impls[i]
         gens := params_of(imp.target)
@@ -329,7 +341,7 @@ fn resolve(prog ast.Program, diags List[syntax.Diag], packages pkg.Packages) Loa
                 no.name = r.type_name(o.name, o.pos)
                 out.fns[i].owner = no
             else
-                out.fns[i].name = qualified(r.module, f.name)
+                out.fns[i].name = r.item_name(f.name)
     renamed := syntax.rewrite_self(out)
     out = renamed.program
     r.diags.extend(renamed.diags)
@@ -429,7 +441,10 @@ fn resolve(prog ast.Program, diags List[syntax.Diag], packages pkg.Packages) Loa
         if ps := imp.target.params
             if r.enter(imp.pos, names_of(ps))
                 out.impls[i].target.params = r.generic_bounds(ps)
-    Loaded(program: link_contracts(out), diags: r.diags, texts: [], parsed: diags.len())
+    Resolved(
+        loaded: Loaded(program: link_contracts(out), diags: r.diags, texts: [], parsed: diags.len()),
+        clash: r.apart.clash,
+    )
 
 fn has_item(items Map[str, Map[str, ast.Pos]], module str, name str) bool
     if names := items.get(module)
@@ -441,7 +456,7 @@ fn std_module_known(dotted str) bool
 
 fn std_target(t Target) bool
     match t
-        Std => true
+        Std(_) => true
         Module(_) => false
 
 ## A top-level `name` of the module its position is in (the first one wins).
@@ -527,7 +542,7 @@ fn Resolver.enter(mut self, at ast.Pos, vars List[str]) bool
     true
 
 fn Resolver.own(self, name str) bool
-    if self.tyvars.contains(name)
+    if self.tyvars.contains(name) or self.generated_name(name)
         return false
     self.item_at.contains(item_key(self.module, name))
 
@@ -596,14 +611,20 @@ fn Resolver.item_names(self, m str) List[str]
 fn Resolver.type_name(mut self, name str, at ast.Pos) str
     dot := name.find(".") else
         if self.own(name)
-            return qualified(self.module, name)
+            return self.item_name(name)
+        self.passed_by(name)
         return name
     head := name.chars()[..dot].join("")
     rest := name.chars()[dot + 1..].join("")
     if t := self.import_of(head)
         match t
             Module(m) => return self.item(m, head, rest, at)
-            Std => return name
+            Std(m) =>
+                if m == "" or m == head
+                    self.passed_by(m)
+                    return name
+                return "{check.aliased_std(head, m)}.{rest}"
+    self.passed_by(head)
     # A standard module used without its import: std.use.2, reported by the checker.
     if check.std_module_names().contains(head)
         return name
@@ -787,7 +808,7 @@ fn Resolver.pattern(mut self, p ast.Pattern) ast.Pattern
         Variant(qualifier, name, bindings, pos) =>
             mut q := qualifier
             if x := qualifier
-                q = self.type_name(x, pos)
+                q = check.by_own_name(self.type_name(x, pos))
             if bs := bindings
                 for b in bs
                     self.local(b.name, b.pos)
@@ -808,7 +829,7 @@ fn Resolver.pattern(mut self, p ast.Pattern) ast.Pattern
         Nested(qualifier, name, fields, pos) =>
             mut q := qualifier
             if x := qualifier
-                q = self.type_name(x, pos)
+                q = check.by_own_name(self.type_name(x, pos))
             mut out := List[ast.Pattern]()
             for a in fields
                 out.push(self.pattern(a))
@@ -816,7 +837,7 @@ fn Resolver.pattern(mut self, p ast.Pattern) ast.Pattern
         StructPat(qualifier, name, labels, sfields, pos) =>
             mut q := qualifier
             if x := qualifier
-                q = self.type_name(x, pos)
+                q = check.by_own_name(self.type_name(x, pos))
             mut out := List[ast.Pattern]()
             for a in sfields
                 out.push(self.pattern(a))
@@ -852,7 +873,7 @@ fn Resolver.opt(mut self, x ast.Expr?) ast.Expr?
             if t := self.import_of(n)
                 match t
                     Module(m) => return (m, n, p)
-                    Std => return none
+                    Std(_) => return none
             none
         _ => none
 
@@ -863,7 +884,13 @@ fn Resolver.opt(mut self, x ast.Expr?) ast.Expr?
             if self.scope.contains(n)
                 return e
             if t := self.import_of(n)
-                if not std_target(t)
+                if m := std_name(t)
+                    # `use std.path as p`: the checker knows the module by its own name.
+                    if m == "" or m == n
+                        self.passed_by(m)
+                        return e
+                    return ast.Expr.Name(check.aliased_std(n, m), pos)
+                else
                     self.diags.push(diag(
                         "mod.use.2",
                         pos,
@@ -871,8 +898,9 @@ fn Resolver.opt(mut self, x ast.Expr?) ast.Expr?
                         self.module_value_help(t, n),
                     ))
                     return e
-            if self.own(n) and self.module != ""
-                return ast.Expr.Name(qualified(self.module, n), pos)
+            if self.own(n)
+                return ast.Expr.Name(self.item_name(n), pos)
+            self.passed_by(n)
             e
         TypeArgs(name, args, pos) =>
             n := self.type_name(name, pos)
@@ -1023,7 +1051,7 @@ fn module_dir(dir str) bool
 fn Resolver.module_value_help(self, t Target, n str) str
     m := match t
         Module(name) => name
-        Std => ""
+        Std(_) => ""
     names := self.mods.get(m) else Map[str, ast.Pos]()
     mut fns := List[str]()
     for k in names.keys().sorted()
