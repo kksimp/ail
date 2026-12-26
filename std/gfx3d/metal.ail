@@ -580,6 +580,8 @@ SHADERS := """
         if ((cut > 0.0 || veil > 0) && !front && in.mat.y >= -2.25) n = -n;
         float lies = n.y;
         float3 bump = bumps.sample(smooth_bumps, in.uv).rgb * 2.0 - 1.0;
+        // No blue at all is a map in BC5 (std.gfx3d.110).
+        if (bump.z <= -0.999) bump.z = sqrt(max(1.0 - dot(bump.xy, bump.xy), 0.0));
         float4 rough_held = rough.sample(smooth_rough, in.uv);
         float roughness = rough_held.g;
         float3 px = dfdx(in.world);
@@ -2115,6 +2117,8 @@ pub struct Metal
     ## Whether MetalFX does the enlarging; else the device's own passes do
     ## (std.gfx3d.99).
     scales bool = false
+    ## Whether this GPU reads BC7 and BC5 pictures (std.gfx3d.110).
+    pub blocks_ok bool = false
     scaler int = 0
     scaler_sizes List[int] = []
     small int = 0
@@ -2703,6 +2707,7 @@ pub fn open() Metal ! MetalError
         tiles: tile_memory(device),
         enlarges: true,
         scales: metalfx(device),
+        blocks_ok: reads_bc(device),
     )
 
 ## Whether `device` is an Apple GPU, which shades a tile at a time in memory on
@@ -2714,6 +2719,23 @@ fn tile_memory(device int) bool
     if (msg1(device, "respondsToSelector:", sel("supportsFamily:")) & 255) == 0
         return false
     (msg1(device, "supportsFamily:", 1001) & 255) != 0
+
+## Whether `device` reads BC7 and BC5 pictures (std.gfx3d.110): every Apple
+## silicon Mac does. `AIL_3D_BC=0` turns it off.
+fn reads_bc(device int) bool
+    if (env.get("AIL_3D_BC") else "") == "0"
+        return false
+    if (msg1(device, "respondsToSelector:", sel("supportsBCTextureCompression")) & 255) == 0
+        return false
+    (msg0(device, "supportsBCTextureCompression") & 255) != 0
+
+## The bytes of one row of pixels, or of blocks, of a picture `width` wide.
+fn row_bytes(width int, blocks int) int
+    if blocks == 0 then width * 4 else (width + 3) / 4 * 16
+
+## MTLPixelFormatRGBA8Unorm is 70, BC7 152 and BC5 142.
+fn pixel_format(blocks int) int
+    if blocks == gfx3d.BC7 then 152 elif blocks == gfx3d.BC5 then 142 else 70
 
 ## Whether MetalFX can enlarge pictures on `device` (std.gfx3d.65). Its
 ## framework came with macOS 13 and is loaded here, so that a program still
@@ -3282,11 +3304,10 @@ pub fn Metal.replace(mut self, handle int, mesh gfx3d.Mesh)
 fn upload(device int, tex gfx3d.Texture) int
     if tex.cube
         return upload_cube(device, tex)
-    # MTLPixelFormatRGBA8Unorm is 70.
     desc := msg4(
         class_of("MTLTextureDescriptor"),
         "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
-        70,
+        pixel_format(tex.blocks),
         tex.levels[0].width,
         tex.levels[0].height,
         1,
@@ -3307,7 +3328,7 @@ fn upload(device int, tex gfx3d.Texture) int
                 address(mem.cast(region, 0.to_u8())),
                 i,
                 gpu_vec_addr(level.pixels),
-                level.width * 4,
+                row_bytes(level.width, tex.blocks),
             )
             mem.free(region)
     made
@@ -3315,11 +3336,10 @@ fn upload(device int, tex gfx3d.Texture) int
 ## The six sides of an environment and all their sizes as one cube texture
 ## (std.gfx3d.50).
 fn upload_cube(device int, tex gfx3d.Texture) int
-    # MTLPixelFormatRGBA8Unorm is 70.
     desc := msg3(
         class_of("MTLTextureDescriptor"),
         "textureCubeDescriptorWithPixelFormat:size:mipmapped:",
-        70,
+        pixel_format(tex.blocks),
         tex.levels[0].width,
         1,
     )
@@ -3343,8 +3363,8 @@ fn upload_cube(device int, tex gfx3d.Texture) int
                     i,
                     side,
                     gpu_vec_addr(level.pixels),
-                    level.width * 4,
-                    level.width * level.height * 4,
+                    row_bytes(level.width, tex.blocks),
+                    level.pixels.len(),
                 )
                 mem.free(region)
     made
@@ -3465,7 +3485,7 @@ pub fn Metal.replace_texture(mut self, handle int, tex gfx3d.Texture)
 fn Metal.keep_slices(mut self, at int, tex gfx3d.Texture)
     if tex.more.len() > 0 and not tex.cube
         self.slices[at] = [
-            upload(self.device, gfx3d.Texture(levels: levels))
+            upload(self.device, gfx3d.Texture(levels: levels, blocks: tex.blocks))
             for levels in tex.more
         ]
 

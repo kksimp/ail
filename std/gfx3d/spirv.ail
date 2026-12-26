@@ -3978,12 +3978,28 @@ fn bumped(
     wrong := emit(mut m, 186, d.bool_t, [facing, b.zero])
     turn := emit(mut m, 169, b.float_t, [wrong, l.minus, b.one])
     up := emit(mut m, 142, b.v3, [side_up, turn])
-    mut parts := List[int]()
-    for axis, way in [right, up, n].enumerate()
+    mut held := List[int]()
+    for axis in 0..3
         # texel * 2 - 1
         c := emit(mut m, 81, b.float_t, [texel, axis])
         twice := emit(mut m, 129, b.float_t, [c, c])
-        parts.push(emit(mut m, 142, b.v3, [way, emit(mut m, 131, b.float_t, [twice, b.one])]))
+        held.push(emit(mut m, 131, b.float_t, [twice, b.one]))
+    # No blue at all is a map in BC5 (std.gfx3d.110): the normal's length says
+    # how far it stands out. FOrdLessThanEqual 188, FMax 40, Sqrt 31.
+    flat := emit(mut m, 188, d.bool_t, [emit(mut m, 81, b.float_t, [texel, 2]), l.least])
+    across_two := emit(mut m, 129, b.float_t, [
+        emit(mut m, 133, b.float_t, [held[0], held[0]]),
+        emit(mut m, 133, b.float_t, [held[1], held[1]]),
+    ])
+    stands := emit(mut m, 12, b.float_t, [
+        glsl,
+        40,
+        emit(mut m, 131, b.float_t, [b.one, across_two]),
+        b.zero,
+    ])
+    rebuilt := emit(mut m, 12, b.float_t, [glsl, 31, stands])
+    held[2] = emit(mut m, 169, b.float_t, [flat, rebuilt, held[2]])
+    parts := [emit(mut m, 142, b.v3, [way, held[k]]) for k, way in [right, up, n].enumerate()]
     sum := emit(mut m, 129, b.v3, [emit(mut m, 129, b.v3, [parts[0], parts[1]]), parts[2]])
     turned := emit(mut m, 12, b.v3, [glsl, 69, sum])
     named := has_map(mut m, b, d, l, mat, 1)

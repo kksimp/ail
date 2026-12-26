@@ -384,12 +384,27 @@ pub fn Renderer.update_texture(mut self, handle int, img image.Image) ! RenderEr
 ## Keeps a texture made by `gfx3d.texture`, `gfx3d.layered` or
 ## `gfx3d.weight_texture` and returns its handle, as `add_texture`, `add_layers`
 ## and `add_weights` do, without making the smaller sizes again: a task can make
-## them beside the frames (std.gfx3d.51).
+## them beside the frames (std.gfx3d.51). One in blocks (`gfx3d.packed`) goes to
+## the GPU as it is, and is unpacked for the CPU's renderer and a card that
+## cannot read blocks (std.gfx3d.110).
 pub fn Renderer.add_prepared(mut self, tex gfx3d.Texture) int ! RenderError
     if why := tex.fault()
         return RenderError(why: "std.gfx3d.51: {why}")
-    self.textures.push(tex)
+    self.textures.push(self.readable(tex))
     self.textures.len() - 1
+
+## Whether textures in blocks go to the GPU as they are (std.gfx3d.110): a Mac
+## or a card that reads BC7 and BC5, and `AIL_3D_BC=0` not set. Otherwise they
+## are unpacked, to four bytes a pixel.
+pub fn Renderer.reads_blocks(self) bool
+    if gpu := self.gpu
+        return gpu.blocks_ok
+    if found := self.vk
+        return found.blocks_ok
+    false
+
+fn Renderer.readable(self, tex gfx3d.Texture) gfx3d.Texture
+    if self.reads_blocks() then tex else gfx3d.unpacked(tex)
 
 ## Replaces the texture `handle` by `tex`, on the GPU too, with the anisotropy
 ## of `tex`; layers replace only layers (std.gfx3d.51).
@@ -401,7 +416,7 @@ pub fn Renderer.update_prepared(mut self, handle int, tex gfx3d.Texture) ! Rende
         return RenderError(why: "std.gfx3d.51: {why}")
     if (self.textures[handle].more.len() > 0) != (tex.more.len() > 0)
         return RenderError(why: "std.gfx3d.51: layers replace only layers, and a single picture only a single picture")
-    self.put_texture(handle, tex)?
+    self.put_texture(handle, self.readable(tex))?
 
 ## Frees the texture `handle`; instances that still name it are drawn without it
 ## (std.gfx3d.30).

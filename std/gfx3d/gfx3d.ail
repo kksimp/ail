@@ -8,6 +8,7 @@
 ## (far), as Metal and Vulkan do. Matrices are column-major.
 
 use std.chains
+use std.gfx3d.bc
 use std.image
 
 ## A point or direction in 3D.
@@ -619,12 +620,23 @@ pub struct Texture
     ## Whether the six pictures are the sides of a cube around the scene
     ## (std.gfx3d.50), not layers.
     pub cube bool = false
+    ## 0 for plain pictures, four bytes a pixel, else `BC7` or `BC5`: each
+    ## picture's `pixels` are then its blocks, 16 bytes for 4 by 4 pixels, its
+    ## `width` and `height` still in pixels (std.gfx3d.110).
+    pub blocks int = 0
+
+## The compressed forms of `Texture.blocks` (std.gfx3d.110): `BC7` for color
+## with alpha, `BC5` for the two numbers of a normal map.
+pub BC7 := 7
+pub BC5 := 5
 
 ## What is wrong with a texture not made by this module, or `none`
 ## (std.gfx3d.51): it has a picture of at most `TEXTURE_SIZE` a side, each size
 ## after it is half as wide and tall, never below one pixel, and holds four
 ## bytes for each pixel; a texture of layers has three more such lists.
 pub fn Texture.fault(self) str?
+    if self.blocks != 0 and self.blocks != BC7 and self.blocks != BC5
+        return "a texture's blocks are 0, BC7 or BC5"
     if self.more.len() != 0 and self.more.len() != LAYERS - 1
         return "a texture of layers holds {LAYERS} pictures"
     mut lists := [self.levels]
@@ -638,11 +650,134 @@ pub fn Texture.fault(self) str?
         if w < 1 or h < 1 or w > TEXTURE_SIZE or h > TEXTURE_SIZE
             return "a texture is 1 to {TEXTURE_SIZE} pixels a side"
         for level in levels
-            if level.width != w or level.height != h or level.pixels.len() != w * h * 4
-                return "each size of a texture is half the one before, with four bytes a pixel"
+            size := if self.blocks == 0 then w * h * 4 else bc.block_bytes(w, h)
+            if level.width != w or level.height != h or level.pixels.len() != size
+                held := if self.blocks == 0 then "four bytes a pixel" else "16 bytes a block"
+                return "each size of a texture is half the one before, with {held}"
             w = (w / 2).max(1)
             h = (h / 2).max(1)
     none
+
+## `tex` with every picture and size in blocks of `blocks`, `BC7` or `BC5`: a
+## quarter of the bytes on the card (std.gfx3d.110). Making them takes time, so
+## a game does it when it is built, or once, and keeps `texture_bytes` of the
+## result; rows of blocks are shared among the cores. BC5 keeps red and green
+## alone, which is all a normal map needs: the blue is worked out again where
+## the map is read. A texture already in blocks is returned as it is, and so are
+## surroundings (`environment`), which stay plain.
+pub fn packed(tex Texture, blocks int) Texture
+    requires blocks == BC7 or blocks == BC5
+    if tex.blocks != 0 or tex.cube
+        return tex
+    mut out := tex
+    out.levels = packed_levels(tex.levels, blocks)
+    out.more = [packed_levels(levels, blocks) for levels in tex.more]
+    out.blocks = blocks
+    out
+
+fn packed_levels(levels List[image.Image], blocks int) List[image.Image]
+    [
+        image.Image(
+            width: level.width,
+            height: level.height,
+            pixels: bc.pack(level.pixels, level.width, level.height, blocks),
+        )
+        for level in levels
+    ]
+
+fn plain_levels(levels List[image.Image], blocks int) List[image.Image]
+    [
+        image.Image(
+            width: level.width,
+            height: level.height,
+            pixels: bc.unpack(level.pixels, level.width, level.height, blocks),
+        )
+        for level in levels
+    ]
+
+## `tex` as plain pictures, four bytes a pixel, as the CPU's renderer and a card
+## that cannot read blocks draw it (std.gfx3d.110).
+pub fn unpacked(tex Texture) Texture
+    if tex.blocks == 0
+        return tex
+    mut out := tex
+    out.levels = plain_levels(tex.levels, tex.blocks)
+    out.more = [plain_levels(levels, tex.blocks) for levels in tex.more]
+    out.blocks = 0
+    out
+
+## Why bytes are not a texture (std.gfx3d.111).
+pub error struct TextureError "std.gfx3d.111: {self.why}"
+    pub why str
+
+# "AILT" read as a number, the lowest byte first.
+TEXTURE_MARK := 0x544c4941
+
+## `tex` as bytes for a file, so that a game loads it without making its sizes
+## or its blocks again (std.gfx3d.111): seven 32-bit numbers, then each
+## picture's sizes from the largest down. Surroundings are not written.
+pub fn texture_bytes(tex Texture) bytes
+    requires not tex.cube
+    mut head := List[u8]()
+    for v in [
+        TEXTURE_MARK,
+        1,
+        tex.blocks,
+        tex.levels[0].width,
+        tex.levels[0].height,
+        tex.anisotropy,
+        1 + tex.more.len(),
+    ]
+        head.push_u32_le(v)
+    mut parts := [bytes.from_list(head)]
+    for level in tex.levels
+        parts.push(level.pixels)
+    for levels in tex.more
+        for level in levels
+            parts.push(level.pixels)
+    bytes.concat(parts)
+
+## The texture that `texture_bytes` wrote `data` from (std.gfx3d.111).
+pub fn texture_from(data bytes) Texture ! TextureError
+    if data.len() < 28 or data.u32_le(0) != TEXTURE_MARK
+        return TextureError(why: "these bytes are not a texture")
+    if data.u32_le(4) != 1
+        return TextureError(why: "a texture of a later form, {data.u32_le(4)}")
+    blocks := data.u32_le(8)
+    width := data.u32_le(12)
+    height := data.u32_le(16)
+    pictures := data.u32_le(24)
+    if blocks != 0 and blocks != BC7 and blocks != BC5
+        return TextureError(why: "unknown blocks {blocks}")
+    if width < 1 or height < 1 or width > TEXTURE_SIZE or height > TEXTURE_SIZE
+        return TextureError(why: "a texture is 1 to {TEXTURE_SIZE} pixels a side")
+    if pictures != 1 and pictures != LAYERS
+        return TextureError(why: "a texture holds 1 or {LAYERS} pictures, not {pictures}")
+    mut at := 28
+    mut read := List[List[image.Image]]()
+    for _ in 0..pictures
+        mut levels := List[image.Image]()
+        mut w := width
+        mut h := height
+        for _ in 0..TEXTURE_SIZE
+            size := if blocks == 0 then w * h * 4 else bc.block_bytes(w, h)
+            if at + size > data.len()
+                return TextureError(why: "the bytes end inside a picture")
+            levels.push(image.Image(width: w, height: h, pixels: data[at..at + size]))
+            at += size
+            if w == 1 and h == 1
+                break
+            w = (w / 2).max(1)
+            h = (h / 2).max(1)
+        read.push(levels)
+    if at != data.len()
+        return TextureError(why: "{data.len() - at} bytes are left over")
+    Texture(
+        levels: read[0],
+        anisotropy: data.u32_le(20).max(1).min(16),
+        more: read[1..pictures],
+        blocks: blocks,
+    )
 
 ## How many pictures a texture of layers holds.
 pub LAYERS := 4
