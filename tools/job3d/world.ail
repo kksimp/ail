@@ -40,6 +40,9 @@
 ## (std.gfx3d.119); `strands` and `strandsfar` give every item that shine. `agx` or `neutral` takes that tone in place
 ## of the filmic one (std.gfx3d.100), and `dither` breaks up bands (std.gfx3d.101).
 ## `clouds` drifts the shadows of clouds over the land (std.gfx3d.124).
+## `stones` gives the land a normal map, and `relief` in its place that map
+## with depth (std.gfx3d.125); add `reliefshade` for its own shadow and
+## `relieffar` to see it 300 away instead of 15.
 ## With `walkers` as well, 300 props spread over the land walk to and fro in
 ## every frame, as figures in a game do: what stands still is then all that a
 ## renderer can keep from the frame before.
@@ -155,6 +158,19 @@ fn strands(seed int, w int, h int, count int) image.Image
             px.push((60.0 * t).to_int().to_u8())
             px.push((alpha[y * w + x] * 255.0).to_int().to_u8())
     image.Image(width: w, height: h, pixels: bytes.from_list(px))
+
+## A normal map of round stones, 8 by 8, with their heights in its alpha.
+fn cobbles(size int) image.Image
+    mut out := List[u8]()
+    for y in 0..size
+        for x in 0..size
+            u := ((x * 8 % size).to_float() + 0.5) / size.to_float() * 2.0 - 1.0
+            v := ((y * 8 % size).to_float() + 0.5) / size.to_float() * 2.0 - 1.0
+            high := (1.0 - u * u * u * u).max(0.0) * (1.0 - v * v * v * v).max(0.0)
+            n := gfx3d.v3(u * u * u, 0.0 - v * v * v, 1.0).unit()
+            for part in [n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, n.z * 0.5 + 0.5, high]
+                out.push((part * 255.0).to_int().to_u8())
+    image.Image(width: size, height: size, pixels: bytes.from_list(out))
 
 ## The most memory the program has held, in megabytes: Linux's own figure, and
 ## elsewhere `sampled`, the most `held_mb` gave after a frame.
@@ -580,6 +596,17 @@ fn main() ! render.RenderError
                 tone: gfx3d.Tone.Neutral,
                 adapt: g.adapt,
             )
+    if extras.contains("stones") or extras.contains("relief")
+        # The land as stones: `stones` by their normals alone, `relief` with
+        # depth too, as far as `relieffar` (std.gfx3d.125).
+        stones := r.add_texture(cobbles(256))
+        for n in 0..scene.items.len()
+            if scene.items[n].texture != none and not scene.items[n].casts
+                scene.items[n].normals = stones
+                if extras.contains("relief")
+                    scene.items[n].relief = 0.1
+                    scene.items[n].relief_shade = extras.contains("reliefshade")
+                    scene.items[n].relief_far = if extras.contains("relieffar") then 300.0 else 15.0
     if extras.contains("clouds")
         # The shadows of clouds that drift over the land (std.gfx3d.124).
         scene.clouds = gfx3d.Clouds(picture: r.add_texture(gfx3d.cloud_picture()), size: side)

@@ -41,7 +41,7 @@ namespace address { constexpr int clamp_to_edge = 0; }
 struct sampler { sampler() = default; constexpr sampler(int, int) {} };
 struct level { level(float); };
 struct gradient2d { gradient2d(float2, float2); };
-template <class T> struct texture2d { float4 sample(sampler, float2) const; float4 sample(sampler, float2, level) const; float4 sample(sampler, float2, gradient2d) const; float4 read(uint2) const; };
+template <class T> struct texture2d { float4 sample(sampler, float2) const; float4 sample(sampler, float2, level) const; float4 sample(sampler, float2, gradient2d) const; float4 read(uint2) const; uint get_width() const; uint get_height() const; };
 template <class T> struct depth2d { float read(uint2) const; };
 template <class T> struct texturecube { float4 sample(sampler, float3, level) const; };
 template <class T> struct texture3d { float4 sample(sampler, float3, level) const; };
@@ -86,7 +86,7 @@ def prepared(body, line, path):
     body = body.replace("#include <metal_stdlib>", "").replace("using namespace metal;", "")
     body = re.sub(r"\b(float[234]|uint2)\(", r"make_\1(", body)
     # A function constant has its value from the pipeline: any value will do here.
-    body = re.sub(r"\[\[function_constant\(\d+\)\]\];", "= 133693439;", body)
+    body = re.sub(r"\[\[function_constant\(\d+\)\]\];", "= 267911167;", body)
     return f'#line {line} "{path}"\n{body}\n'
 
 

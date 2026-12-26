@@ -537,6 +537,7 @@ fn shade(
     clouds List[float] = [],
     cloudy gfx3d.Texture? = none,
     hair Strands? = none,
+    unshaded float = 1.0,
 )(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
     # Light on the far side comes through by the item's `through` (std.gfx3d.55).
@@ -570,6 +571,7 @@ fn shade(
     if shape := cloudy
         near_open = near_open * cloud_left(clouds, shape.levels[0], at)
         lambert = lambert * cloud_left(clouds, shape.levels[0], at)
+    lambert = lambert * unshaded
     sun := rgb_of(light.sun_color)
     sky := rgb_of(light.ambient_color)
     # A sky's light: less of it from below (std.gfx3d.44).
@@ -1298,6 +1300,11 @@ fn fill_triangle(
     y1 := pixel(highest(a.y, b.y, c.y), h)
     # The pixels the item's `fade` leaves out (std.gfx3d.108).
     fading := item.fade_code()
+    # The corners the pictures are read by, moved in each pixel by a relief.
+    mut ta := a
+    mut tb := b
+    mut tc := c
+    bedded := if item.sunk() then maps.normals else none
     for y in y0..(y1 + 1).min(h)
         cy := y.to_float() + 0.5
         for x in x0..(x1 + 1).min(w)
@@ -1324,6 +1331,31 @@ fn fill_triangle(
             pa := wa * a.iw
             pb := wb * b.iw
             pc := wc * c.iw
+            # Where the line of sight meets the relief (std.gfx3d.125): the
+            # pictures are read there, as large as they are here.
+            mut unshaded := 1.0
+            if bed := bedded
+                here := a.p
+                    .times(pa)
+                    .plus(b.p.times(pb))
+                    .plus(c.p.times(pc))
+                    .times(1.0 / (pa + pb + pc))
+                over, down, kept := relieved(
+                    maps,
+                    item,
+                    camera,
+                    light,
+                    n.unit(),
+                    here,
+                    placed(bed, a, b, c, area, cx, cy),
+                )
+                unshaded = kept
+                ta.u = a.u + over
+                tb.u = b.u + over
+                tc.u = c.u + over
+                ta.v = a.v + down
+                tb.v = b.v + down
+                tc.v = c.v + down
             mut at_map := gfx3d.v3(0.0, 0.0, 0.0)
             if map.len() > 0
                 sum := a.s.times(pa).plus(b.s.times(pb)).plus(c.s.times(pc))
@@ -1342,10 +1374,10 @@ fn fill_triangle(
                             continue
                     elif edge_alpha < item.cutoff
                         continue
-                tint = textured(picture, a, b, c, area, cx, cy)
+                tint = textured(picture, ta, tb, tc, area, cx, cy)
                 if patches > 0.0
                     # The same picture `PATCH_SPAN` times larger (std.gfx3d.66).
-                    mut wide := [a, b, c]
+                    mut wide := [ta, tb, tc]
                     for k in 0..3
                         wide[k].u = wide[k].u / gfx3d.PATCH_SPAN
                         wide[k].v = wide[k].v / gfx3d.PATCH_SPAN
@@ -1368,7 +1400,7 @@ fn fill_triangle(
                 and area > 0.0 then n.times(-1.0) else n
             lies := normal.unit().y
             if bumps := maps.normals
-                normal = bumped(maps, normal.unit(), textured(bumps, a, b, c, area, cx, cy))
+                normal = bumped(maps, normal.unit(), textured(bumps, ta, tb, tc, area, cx, cy))
             mut shine := item.shine
             mut gloss := item.gloss.max(0.0)
             # The red of the roughness map: where the item's finishes are
@@ -1384,13 +1416,13 @@ fn fill_triangle(
                 shine = item.metalled()
                 gloss = -1.0 - item.roughed()
                 if rough := maps.roughness
-                    held := textured(rough, a, b, c, area, cx, cy)
+                    held := textured(rough, ta, tb, tc, area, cx, cy)
                     shine = item.metalled() * held.z
                     gloss = -1.0 - item.roughed() * held.y
                     red = held.x
                     lying = held.y
             elif rough := maps.roughness
-                held := textured(rough, a, b, c, area, cx, cy)
+                held := textured(rough, ta, tb, tc, area, cx, cy)
                 smooth := 1.0 - held.y
                 red = held.x
                 lying = held.y
@@ -1545,7 +1577,7 @@ fn fill_triangle(
                     grain = gfx3d.grain(x, y)
             if grade != none
                 if picture := maps.emissive
-                    given = textured(picture, a, b, c, area, cx, cy)
+                    given = textured(picture, ta, tb, tc, area, cx, cy)
             mut painted := none
             # Foam where the water is not deep (std.gfx3d.120): how deep it
             # is straight down, from how far behind the ground lies.
@@ -1572,7 +1604,7 @@ fn fill_triangle(
                     )
                     shine = shine * (1.0 - foam)
             if shading := painter
-                u, v := mapped(a, b, c, area, cx, cy)
+                u, v := mapped(ta, tb, tc, area, cx, cy)
                 kept := (item.color / 65536 % 256).to_float() / 255.0 * tint.x
                 green := (item.color / 256 % 256).to_float() / 255.0 * tint.y
                 blue := (item.color % 256).to_float() / 255.0 * tint.z
@@ -1628,11 +1660,12 @@ fn fill_triangle(
                 clouds: clouds,
                 cloudy: cloudy,
                 hair: hair,
+                unshaded: unshaded,
             )
             # A graded frame has added what the surface gives off already.
             if grade == none
                 if picture := maps.emissive
-                    own_light := textured(picture, a, b, c, area, cx, cy)
+                    own_light := textured(picture, ta, tb, tc, area, cx, cy)
                     r = byte_of(r.to_float() / 255.0 + own_light.x)
                     g = byte_of(g.to_float() / 255.0 + own_light.y)
                     bl = byte_of(bl.to_float() / 255.0 + own_light.z)
@@ -1978,6 +2011,10 @@ struct Maps
     tile float
     across gfx3d.Vec3
     down gfx3d.Vec3
+    ## Two sides of the triangle, and how u and v change along each.
+    ab gfx3d.Vec3
+    ac gfx3d.Vec3
+    turns(float, float, float, float)
 
 fn surface(
     normals gfx3d.Texture?,
@@ -2007,7 +2044,81 @@ fn surface(
         tile: tile,
         across: ab.times(ev).minus(ac.times(dv)).times(sign),
         down: ac.times(du).minus(ab.times(eu)).times(sign),
+        ab: ab,
+        ac: ac,
+        turns: (du, dv, eu, ev),
     )
+
+## How far the pictures of an item with `relief` are moved at a pixel, in u and
+## v, and the share of the sun that its own relief leaves (std.gfx3d.125). `at`
+## is the pixel's place in the world, `n` its normal, `to_read` its place on the
+## picture and the size of copy to read there.
+fn relieved(
+    maps Maps,
+    item gfx3d.Instance,
+    camera gfx3d.Camera,
+    light gfx3d.Light,
+    n gfx3d.Vec3,
+    at gfx3d.Vec3,
+    to_read (float, float, float),
+)(float, float, float)
+    img := maps.normals else return (0.0, 0.0, 1.0)
+    far := item.relief_far.ceil().max(1.0).min(1000.0)
+    away := if eye := camera.eye() then at.minus(eye).length() else 0.0
+    deep := item.relief.min(3.99) * (1.0 - gfx3d.smooth_step(far * 2.0 / 3.0, far, away))
+    if deep <= 0.0
+        return (0.0, 0.0, 1.0)
+    # How u and v grow along the surface, for each unit of the world.
+    right := maps.ac.cross(n)
+    up := n.cross(maps.ab)
+    whole := maps.ab.dot(right)
+    if whole.abs() < 1.0e-20
+        return (0.0, 0.0, 1.0)
+    du, dv, eu, ev := maps.turns
+    grow_u := right.times(du).plus(up.times(eu)).times(1.0 / whole)
+    grow_v := right.times(dv).plus(up.times(ev)).times(1.0 / whole)
+    to_eye := camera.towards(at)
+    facing := n.dot(to_eye)
+    flat := facing.max(gfx3d.RELIEF_LOW)
+    # The way along the surface from the top of the relief to its bottom.
+    slide := n.times(facing).minus(to_eye).times(deep / flat)
+    way_u := slide.dot(grow_u)
+    way_v := slide.dot(grow_v)
+    u, v, level := to_read
+    steps := (gfx3d.RELIEF_STEPS + 0.5 - gfx3d.RELIEF_FEWER * flat).floor()
+    mut above := 0.0
+    mut hit := 1.0
+    for k in 0..steps.to_int() + 1
+        part := k.to_float() / steps
+        under := part - (1.0 - sample_alpha(img, u + way_u * part, v + way_v * part, level))
+        if under >= 0.0
+            # Between the last place above the surface and this one.
+            back := if k == 0 then 0.0 else under / (under + above).max(1.0e-5)
+            hit = part - back / steps
+            break
+        above = 0.0 - under
+    over := way_u * hit
+    down := way_v * hit
+    if not item.relief_shade
+        return (over, down, 1.0)
+    to_sun := light.dir.unit().times(-1.0)
+    high := n.dot(to_sun)
+    if high <= 0.0
+        return (over, down, 1.0)
+    climb := to_sun.minus(n.times(high)).times(deep / high.max(gfx3d.RELIEF_LOW))
+    climb_u := climb.dot(grow_u)
+    climb_v := climb.dot(grow_v)
+    mut most := 0.0
+    for k in 0..gfx3d.RELIEF_SUN_STEPS
+        up_by := hit * (k.to_float() + 0.5) / gfx3d.RELIEF_SUN_STEPS.to_float()
+        low := 1.0 - sample_alpha(
+            img,
+            u + over + climb_u * up_by,
+            v + down + climb_v * up_by,
+            level,
+        )
+        most = most.max(hit - up_by - low)
+    (over, down, 1.0 - (most * gfx3d.RELIEF_DARK).min(1.0))
 
 ## The normal `n` turned by the map's color `texel`: red along the texture's u,
 ## green up the picture (against v), blue out of the surface.

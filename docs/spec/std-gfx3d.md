@@ -694,6 +694,9 @@ the lamp's side (`lamp_shift`) and nearer the lamp by `lamp_bias`, against
 stripes of its own shadow. With lamps' shadows the sun's map has the other
 three quarters: `shadow_steps` (std.gfx3d.43) is at most 3, and one step is a
 quarter of the map. The CPU and GPU renderers agree as for the sun's shadows.
+On a software Vulkan driver a pixel at a lamp's shadow edge may differ by one
+level between two frames of one scene when its shaders are changed for ones
+without the effects it does not use.
 A renderer may keep a lamp's squares from the frame before instead of drawing
 them again, which gives the same picture. `scene.held_lamps(mut keep, placed,
 drawable, lamps, meshes)` says for each casting lamp whether it may: the map
@@ -987,6 +990,51 @@ fn main()
     scene.wind = gfx3d.v3(6.0, 0.0, 0.0)
     scene.clouds = gfx3d.Clouds(picture: r.add_texture(gfx3d.cloud_picture()), cover: 0.4)
     print(scene.clouded())
+```
+
+**std.gfx3d.125** — An `Instance` with `relief` above 0 has depth: the alpha of
+its `normals` picture (std.gfx3d.23) says how high the surface lies, 255 at the
+mesh's own surface and 0 at `relief` below it, in the world's units.
+`gfx3d.with_heights(normals, heights)` makes such a picture, with the red of
+`heights`, a picture of any size, as the alpha. A normal map whose alpha is 255
+everywhere draws flat.
+
+All the item's pictures are read where the line of sight meets the relief, and
+as large as where it meets the mesh. The line goes on below the mesh in a
+straight way, a surface seen flatter than a cosine `c` of 0.2 counting as 0.2.
+It asks for the height at `floor(16.5 - 12 * c)` places evenly spaced down to
+`relief` and at the top, in the size of copy for the pixel's larger step, and
+the place is on the straight line between the last one above the surface and
+the first one under it. With `d` the distance from the eye, the depth is
+`relief * (1 - smooth_step(f * 2 / 3, f, d))`, where `f` is `relief_far` (15)
+rounded up, 1 to 1000; from `f` on nothing is asked. `relief` counts up to 3.99.
+
+With `relief_shade` what stands out keeps the sun off what lies lower: from the
+place met, four places on the way to the sun are asked, and the sun's light is
+multiplied by `1 - min(6 * h, 1)`, `h` being how far, as a share of the depth,
+the relief stands above the line at most. Lamps take no notice of it.
+
+The mesh stays as it is: its outline is flat, and so are its depth, its shadow,
+fog, occlusion and picking. An item that is a cut-out, see-through or a veil, or
+that has `layers`, stays flat (`Instance.sunk` is false). A custom shader
+(std.gfx3d.41) gets the moved `u` and `v`. Only shaders of a scene with such an
+item hold the code (`EXTRA_RELIEF`).
+
+A normal map in BC5 blocks has no alpha, so it draws flat. Nothing picks BC5 by
+itself: a program names it, and one with heights stays plain or goes in BC7,
+which keeps all four. *(ADR 1833)*
+
+```ail rules=std.gfx3d.125
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn main() ! image.ImageError
+    mut r := render.software()
+    wall := r.add_mesh(gfx3d.box(4.0, 2.0, 0.2))
+    stones := gfx3d.with_heights(image.solid(2, 2, 0x8080ffff)?, image.solid(2, 2, 0x606060ff)?)
+    item := gfx3d.Instance(mesh: wall, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x908878, normals: r.add_texture(stones), relief: 0.05, relief_shade: true)
+    print("{item.sunk()} {stones.pixels[3]}")
 ```
 
 **std.gfx3d.70** — With `Scene.smoothing` set, a renderer keeps the frame it

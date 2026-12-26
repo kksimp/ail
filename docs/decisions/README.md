@@ -1553,3 +1553,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1830](1830-gfx3d-simplify.md) | `std.gfx3d.simplify`: far meshes made from a near one by edge collapse, by pixels or by triangles, off by a pixel at most by its own estimate; keeps borders, belts, joints and the cover of hair cards | Accepted |
 | [1831](1831-gfx3d-wet-leaves.md) | In rain a cut-out (grass, leaves) gets no wet shine and no puddle and darkens half as much, since its upward normals mirrored the sun and lamps (std.gfx3d.123) *(delegated)* | Accepted | 2026-12-26 |
 | [1832](1832-gfx3d-cloud-shadows.md) | `Scene.clouds`: the shadows of clouds drift over the land with the wind; one read of a repeating picture, laid out along the sun, multiplies the sun's share where the shadow map is read | Accepted | 2026-12-26 |
+| [1833](1833-gfx3d-depth-on-surfaces.md) | Depth on surfaces, by the heights in a normal map's alpha | Accepted | 2026-12-26 |
