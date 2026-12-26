@@ -801,6 +801,7 @@ fn mesh_fragment(
         m.op(59, [lamps.f_v3, lamps.added, 7])
         if lamps.lawn
             m.op(59, [lamps.f_v3, lamps.lawn_out, 7])
+            m.op(59, [lamps.f_v3, lamps.lawn_laid_out, 7])
             m.op(59, [lamps.f_float, lamps.lawn_part, 7])
         m.op(59, [lamps.f_v3, lamps.mirrored, 7])
         m.op(59, [lamps.f_v3, lamps.glow, 7])
@@ -1496,7 +1497,13 @@ fn mesh_fragment(
     if lamps.lawn
         # The ground under grass (std.gfx3d.115): before what the surface
         # gives off, the tone and the fog.
-        shaded = emit(mut m, 133, b.v3, [shaded, lamps.lawn_rgb])
+        # What lies there takes only the brightness (gfx3d.GroundColor.over).
+        weights := emit(mut m, 80, b.v3, [lamps.lawnc[11], lamps.lawnc[12], lamps.lawnc[13]])
+        bright := emit(mut m, 148, b.float_t, [shaded, weights])
+        shaded = emit(mut m, 129, b.v3, [
+            emit(mut m, 133, b.v3, [shaded, lamps.lawn_rgb]),
+            emit(mut m, 142, b.v3, [lamps.lawn_laid, bright]),
+        ])
     if glows
         # The emissive map's colors, added when the item names one.
         uv2 := emit(mut m, 61, v2, [in_uv])
@@ -2000,6 +2007,8 @@ struct Lamps
     lawn_out int = 0
     # The variable its share is written to, then what was read of the two.
     lawn_part int = 0
+    lawn_laid_out int = 0
+    lawn_laid int = 0
     lawn_rgb int = 0
     lawn_share int = 0
     lawni List[int] = []
@@ -2154,14 +2163,34 @@ fn lamp_ids(mut m Module) Lamps
         lawn_int_ptr: m.id(),
         lawn_out: m.id(),
         lawn_part: m.id(),
+        lawn_laid_out: m.id(),
         lawni: [m.id() for _ in 0..LAWN_INTS.len()],
         lawnc: [m.id() for _ in 0..LAWN_FLOATS.len()],
     )
 
 ## The whole numbers and the numbers the ground under grass is worked out
 ## with (`lawn_kept`); 0 to 4 are the module's own.
-LAWN_INTS := [5, 6, 7, 8, 9, 16, 17, 18, 23, 24, 27, 31, 37, 38, 39, 40, 50, 51, 52, 160, 176, 255]
-LAWN_FLOATS := [1.0 / gfx3d.GRASS_OVER, 0.001, 3.0, 2.0, 0.5, 1.0 / 255.0, 1.0e-6, 7.0]
+LAWN_INTS := [
+    5, 6, 7, 8, 9, 16, 17, 18, 20, 21, 22, 23, 24, 27, 28, 29, 30, 31, 37, 38, 39, 40, 41, 42, 43,
+    44, 45, 46, 47, 49, 50, 51, 52, 53, 54, 56, 160, 176, 255,
+]
+
+LAWN_FLOATS := [
+    1.0 / gfx3d.GRASS_OVER,
+    0.001,
+    3.0,
+    2.0,
+    0.5,
+    1.0 / 255.0,
+    1.0e-6,
+    7.0,
+    4.0,
+    1.5,
+    0.8,
+    0.2126,
+    0.7152,
+    0.0722,
+]
 
 ## The id of the whole number `v` in a shader with the ground under grass.
 fn lawn_int(b Base, l Lamps, v int) int
@@ -2223,6 +2252,7 @@ fn lawn_kept(mut m Module, b Base, d Depth, mut l Lamps, glsl int)
     # Off every field's cell the pixel keeps its color and reads no more.
     m.op(62, [l.lawn_out, emit(mut m, 80, b.v3, [b.one, b.one, b.one])])
     m.op(62, [l.lawn_part, b.zero])
+    m.op(62, [l.lawn_laid_out, emit(mut m, 80, b.v3, [b.zero, b.zero, b.zero])])
     in_cell := m.id()
     off_cell := m.id()
     m.op(247, [off_cell, 0])
@@ -2231,11 +2261,15 @@ fn lawn_kept(mut m Module, b Base, d Depth, mut l Lamps, glsl int)
     field := emit(mut m, 12, b.int_t, [glsl, 42, emit(mut m, 130, b.int_t, [which, b.c1]), b.c0])
     o := emit(mut m, 128, b.int_t, [lawn_int(b, l, 176), emit(mut m, 132, b.int_t, [
         field,
-        lawn_int(b, l, 40),
+        lawn_int(b, l, 56),
     ])])
     mut fo := List[int]()
-    for k in 0..40
-        if [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 23, 24, 27, 31, 37, 38, 39].contains(k)
+    for k in 0..55
+        if k < 10
+            or (k >= 20 and k < 25)
+            or (k >= 27 and k < 32)
+            or (k >= 37 and k < 50 and k != 48)
+            or k >= 52
             fo.push(lawn_float(mut m, b, d, l, emit(mut m, 128, b.int_t, [o, lawn_int(b, l, k)])))
         else
             fo.push(0)
@@ -2319,11 +2353,21 @@ fn lawn_kept(mut m Module, b Base, d Depth, mut l Lamps, glsl int)
     m.op(250, [low, on_it, over_it])
     m.op(248, [on_it])
     # The cover's alpha between its four nearest pixels.
-    covered := emit(mut m, 190, d.bool_t, [fo[7], b.zero])
+    # With a growth the ground's state in the cover's place
+    # (gfx3d.Ground.under_at), four words as well.
+    kinds := emit(mut m, 190, d.bool_t, [fo[40], b.zero])
+    covered := emit(mut m, 166, d.bool_t, [kinds, emit(mut m, 190, d.bool_t, [fo[7], b.zero])])
+    pic_wide := emit(mut m, 169, f, [kinds, fo[43], fo[8]])
+    pic_high := emit(mut m, 169, f, [kinds, fo[44], fo[9]])
+    pic_at := emit(mut m, 169, f, [
+        kinds,
+        emit(mut m, 129, f, [fo[40], emit(mut m, 133, f, [fo[41], fo[42]])]),
+        fo[7],
+    ])
     mut first := List[int]()
     mut next := List[int]()
     mut between := List[int]()
-    for v, wide in [(x, fo[8]), (z, fo[9])]
+    for v, wide in [(x, pic_wide), (z, pic_high)]
         most := emit(mut m, 12, f, [glsl, 40, emit(mut m, 131, f, [wide, b.one]), b.zero])
         g := emit(mut m, 12, f, [
             glsl,
@@ -2347,9 +2391,9 @@ fn lawn_kept(mut m Module, b Base, d Depth, mut l Lamps, glsl int)
             emit(mut m, 110, b.int_t, [most]),
         ]))
         between.push(emit(mut m, 131, f, [g, emit(mut m, 111, f, [i])]))
-    cw := emit(mut m, 110, b.int_t, [fo[8]])
-    base := emit(mut m, 110, b.int_t, [fo[7]])
-    mut alphas := List[int]()
+    cw := emit(mut m, 110, b.int_t, [pic_wide])
+    base := emit(mut m, 110, b.int_t, [pic_at])
+    mut fours := List[int]()
     for row, column in [
         (first[1], first[0]),
         (first[1], next[0]),
@@ -2362,25 +2406,45 @@ fn lawn_kept(mut m Module, b Base, d Depth, mut l Lamps, glsl int)
             b.int_t,
             [emit(mut m, 132, b.int_t, [row, cw]), column],
         )]))
-        alphas.push(emit(mut m, 111, f, [emit(mut m, 199, b.int_t, [
-            emit(mut m, 195, b.int_t, [word, lawn_int(b, l, 24)]),
-            lawn_int(b, l, 255),
-        ])]))
-    near_a := emit(mut m, 129, f, [alphas[0], emit(mut m, 133, f, [
-        emit(mut m, 131, f, [alphas[1], alphas[0]]),
-        between[0],
-    ])])
-    far_a := emit(mut m, 129, f, [alphas[2], emit(mut m, 133, f, [
-        emit(mut m, 131, f, [alphas[3], alphas[2]]),
-        between[0],
-    ])])
-    grown := emit(mut m, 133, f, [
-        emit(mut m, 129, f, [near_a, emit(mut m, 133, f, [
-            emit(mut m, 131, f, [far_a, near_a]),
-            between[1],
-        ])]),
-        by255,
+        fours.push(word)
+    # Red, green, blue and alpha between the four.
+    mut state := List[int]()
+    for shift in [b.c0, lawn_int(b, l, 8), lawn_int(b, l, 16), lawn_int(b, l, 24)]
+        mut parts := List[int]()
+        for word in fours
+            parts.push(emit(mut m, 111, f, [emit(mut m, 199, b.int_t, [
+                emit(mut m, 195, b.int_t, [word, shift]),
+                lawn_int(b, l, 255),
+            ])]))
+        near_a := emit(mut m, 129, f, [parts[0], emit(mut m, 133, f, [
+            emit(mut m, 131, f, [parts[1], parts[0]]),
+            between[0],
+        ])])
+        far_a := emit(mut m, 129, f, [parts[2], emit(mut m, 133, f, [
+            emit(mut m, 131, f, [parts[3], parts[2]]),
+            between[0],
+        ])])
+        state.push(emit(mut m, 133, f, [
+            emit(mut m, 129, f, [near_a, emit(mut m, 133, f, [
+                emit(mut m, 131, f, [far_a, near_a]),
+                between[1],
+            ])]),
+            by255,
+        ]))
+    gaps := emit(mut m, 169, f, [kinds, state[0], b.zero])
+    shades := emit(mut m, 169, f, [kinds, state[1], b.one])
+    dry := emit(mut m, 169, f, [kinds, state[2], b.zero])
+    edge := emit(mut m, 12, f, [
+        glsl,
+        43,
+        emit(mut m, 131, f, [emit(mut m, 133, f, [l.lawnc[8], state[3]]), l.lawnc[9]]),
+        b.zero,
+        b.one,
     ])
+    grown := emit(mut m, 129, f, [state[3], emit(mut m, 133, f, [
+        emit(mut m, 131, f, [edge, state[3]]),
+        dry,
+    ])])
     share := emit(mut m, 133, f, [
         emit(mut m, 133, f, [emit(mut m, 169, f, [covered, grown, b.one]), on_ground]),
         emit(mut m, 169, f, [ok, b.one, b.zero]),
@@ -2398,24 +2462,66 @@ fn lawn_kept(mut m Module, b Base, d Depth, mut l Lamps, glsl int)
         three,
         emit(mut m, 133, f, [two, close]),
     ])])
-    dark := emit(mut m, 131, f, [b.one, fo[27]])
+    dark := emit(mut m, 131, f, [b.one, emit(mut m, 133, f, [fo[27], shades])])
+    # Past the blades the ground's own color comes back with distance.
+    past := emit(mut m, 12, f, [
+        glsl,
+        43,
+        emit(mut m, 131, f, [
+            emit(mut m, 136, f, [away, emit(mut m, 12, f, [glsl, 40, fo[23], small])]),
+            b.one,
+        ]),
+        b.zero,
+        b.one,
+    ])
+    blend := emit(mut m, 129, f, [fo[49], emit(mut m, 133, f, [
+        emit(mut m, 131, f, [b.one, fo[49]]),
+        dry,
+    ])])
+    stays := emit(mut m, 131, f, [b.one, emit(mut m, 133, f, [
+        emit(mut m, 131, f, [b.one, blend]),
+        past,
+    ])])
     mut kept := List[int]()
+    mut laid := List[int]()
+    green := emit(mut m, 131, f, [b.one, dry])
+    soil := emit(mut m, 133, f, [green, dark])
+    straw_share := emit(mut m, 133, f, [emit(mut m, 133, f, [l.lawnc[10], dry]), dark])
     for k in [37, 38, 39]
-        beyond := fo[k]
-        here := emit(mut m, 129, f, [beyond, emit(mut m, 133, f, [
-            emit(mut m, 131, f, [dark, beyond]),
-            near,
-        ])])
+        # What stays of the ground's own color, and what is laid on it: far
+        # off, faded past the blades, then the soil in the gaps and close by.
+        mut own := emit(mut m, 131, f, [b.one, stays])
+        mut strewn := emit(mut m, 133, f, [
+            emit(mut m, 129, f, [fo[k], emit(mut m, 133, f, [
+                emit(mut m, 131, f, [fo[k + 8], fo[k]]),
+                dry,
+            ])]),
+            stays,
+        ])
+        # gfx3d.grass_litter.
+        straw := emit(mut m, 133, f, [fo[k - 9], straw_share])
+        for much in [gaps, near]
+            own = emit(mut m, 129, f, [own, emit(mut m, 133, f, [
+                emit(mut m, 131, f, [soil, own]),
+                much,
+            ])])
+            strewn = emit(mut m, 129, f, [strewn, emit(mut m, 133, f, [
+                emit(mut m, 131, f, [straw, strewn]),
+                much,
+            ])])
         kept.push(emit(mut m, 129, f, [b.one, emit(mut m, 133, f, [
-            emit(mut m, 131, f, [here, b.one]),
+            emit(mut m, 131, f, [own, b.one]),
             share,
         ])]))
+        laid.push(emit(mut m, 133, f, [emit(mut m, 133, f, [strewn, share]), fo[k + 15]]))
     m.op(62, [l.lawn_out, emit(mut m, 80, b.v3, [kept[0], kept[1], kept[2]])])
+    m.op(62, [l.lawn_laid_out, emit(mut m, 80, b.v3, [laid[0], laid[1], laid[2]])])
     m.op(62, [l.lawn_part, share])
     for merge in [over_it, off_square, off_cell]
         m.op(249, [merge])
         m.op(248, [merge])
     l.lawn_rgb = emit(mut m, 61, b.v3, [l.lawn_out])
+    l.lawn_laid = emit(mut m, 61, b.v3, [l.lawn_laid_out])
     l.lawn_share = emit(mut m, 61, b.float_t, [l.lawn_part])
 
 ## The wetness that darkens ground under grass: by its share half of it.
@@ -7370,6 +7476,27 @@ fn Sh.hash(mut self, n int, k List[int]) int
     h = self.e(198, self.int_t, [h, self.shr(h, k[6])])
     self.iand(self.imul(h, k[7]), k[0])
 
+# Byte `n` of the word `word`, from the low one up, as a float to 255. Shift
+# right is 194, and 199, ConvertUToF 112.
+fn Sh.byte_of(mut self, word int, n int) int
+    amount := self.id()
+    self.h(43, [self.uint_t, amount, 8 * n])
+    mask := self.id()
+    self.h(43, [self.uint_t, mask, 255])
+    self.e(112, self.float_t, [self.e(199, self.uint_t, [
+        self.e(194, self.uint_t, [word, amount]),
+        mask,
+    ])])
+
+# `gfx3d.grass_edge` of `share` where the grass is `dry`.
+fn Sh.grass_edge(mut self, share int, dry int) int
+    zero := self.f(0.0)
+    one := self.f(1.0)
+    four := self.f(4.0)
+    less := self.f(1.5)
+    edge := self.ext(43, self.float_t, [self.sub(self.mul(four, share), less), zero, one])
+    self.add(share, self.mul(self.sub(edge, share), dry))
+
 fn Sh.words(self, lead List[int]) List[int]
     mut out := [0x07230203, 0x00010000, 0, self.next, 0]
     out.extend(lead)
@@ -7385,7 +7512,11 @@ fn Sh.words(self, lead List[int]) List[int]
 ## constants are the matrix to clip space; the square: its place in the
 ## field in squares along x and z, its seed and where the field's floats
 ## start; then the points of a blade. The color goes to location 0.
-pub fn grass_vertex_words() List[int]
+##
+## With `by_place` it is the shader of fields whose ground has a growth
+## picture (std.gfx3d.132). Without, whether one is there is a constant, and
+## what reads and uses it falls away when the driver builds the pipeline.
+pub fn grass_vertex_words(by_place bool = false) List[int]
     mut s := Sh(marks: [], head: [], body: [], next: 1)
     entry := s.id()
     vertex := s.id()
@@ -7518,7 +7649,7 @@ pub fn grass_vertex_words() List[int]
     for n in 112..160
         sl.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(n)])]))
     mut fd := List[int]()
-    for n in 0..40
+    for n in 0..gfx3d.GRASS_FIELD_FLOATS
         fd.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.iadd(o, s.i(n))])]))
     hk := [s.i(0xFFFFF), s.i(1597), s.i(51749), s.i(7), s.i(1213), s.i(3571), s.i(9), s.i(1933)]
     low16 := s.i(0xFFFF)
@@ -7553,6 +7684,47 @@ pub fn grass_vertex_words() List[int]
     shift_z := s.mul(s.sub(s.mul(s.to_f(s.iand(s.shr(c3, s.i(10)), c1023)), by1023), half), shift_k)
     spread_x := s.add(s.mul(s.add(s.part(tile, 0), s.mul(s.to_f(u), per)), side_len), shift_x)
     spread_z := s.add(s.mul(s.add(s.part(tile, 1), s.mul(s.to_f(v), per)), side_len), shift_z)
+    # What kind of grass grows where the blade stands before a tuft pulls it:
+    # one pixel of the growth, up to 1 unit aside by the blade's number
+    # (gfx3d.Ground.growth_at, std.gfx3d.132).
+    by255k := s.f(1.0 / 255.0)
+    grown := s.id()
+    # OpConstantTrue and OpConstantFalse.
+    s.h(if by_place then 41 else 42, [s.bool_t, grown])
+    kind_hash := s.hash(s.iadd(a, s.i(0x17A1D)), hk)
+    mut kind_place := List[int]()
+    for along, bits, wide_at in [
+        (spread_x, s.iand(kind_hash, c1023), fd[41]),
+        (spread_z, s.shr(kind_hash, s.i(10)), fd[42]),
+    ]
+        moved := s.sub(s.mul(s.to_f(bits), s.f(1.0 / 512.0)), one)
+        # FAbs is 4.
+        moved2 := s.mul(moved, s.ext(4, s.float_t, [moved]))
+        a_unit := s.div(wide_at, fd[3])
+        kind_place.push(s.ext(45, s.int_t, [
+            s.to_i(s.floor(s.add(s.mul(along, a_unit), s.mul(moved2, s.most(
+                s.mul(a_unit, s.f(gfx3d.GRASS_MIX)),
+                half,
+            ))))),
+            c0,
+            s.ext(42, s.int_t, [s.iadd(s.to_i(wide_at), s.i(-1)), c0]),
+        ]))
+    kind_at := s.iadd(s.to_i(fd[40]), s.iadd(s.imul(kind_place[1], s.to_i(fd[41])), kind_place[0]))
+    # Without a growth word 0.
+    kind := s.e(61, s.uint_t, [s.e(65, uint_ptr, [land, c0, s.e(169, s.int_t, [
+        grown,
+        kind_at,
+        c0,
+    ])])])
+    mut kinds := List[int]()
+    for n, plain in [fd[36], one, zero, one].enumerate()
+        kinds.push(s.pick(grown, s.mul(s.byte_of(kind, n), by255k), plain))
+    dense := kinds[1]
+    dry_here := kinds[2]
+    high_share := kinds[3]
+    # The blades after the square's own are the low ones at the feet.
+    low_one := s.e(190, s.bool_t, [s.to_f(i), fd[25]])
+    tufted := s.pick(low_one, zero, kinds[0])
     # Tufts (gfx3d.grass_tuft): half the way to the nearest middle of the
     # four cells around the place.
     by_tuft := s.f(1.0 / gfx3d.GRASS_TUFT)
@@ -7588,7 +7760,7 @@ pub fn grass_vertex_words() List[int]
         tuft_x = s.pick(nearer, mx, tuft_x)
         tuft_z = s.pick(nearer, mz, tuft_z)
         tuft_r = s.pick(nearer, s.mul(s.to_f(s.iand(mixed, s.i(255))), s.f(1.0 / 255.0)), tuft_r)
-    tuft_pull := s.mul(half, fd[36])
+    tuft_pull := s.mul(half, tufted)
     x := s.add(spread_x, s.mul(s.sub(tuft_x, spread_x), tuft_pull))
     z := s.add(spread_z, s.mul(s.sub(tuft_z, spread_z), tuft_pull))
     by255 := s.f(1.0 / 255.0)
@@ -7665,9 +7837,16 @@ pub fn grass_vertex_words() List[int]
     # gfx3d.grass_widen (Sqrt is 31).
     share_root := s.ext(31, s.float_t, [s.most(share, tiny)])
     widen := s.div(one, s.mul(share_root, s.ext(31, s.float_t, [share_root])))
-    keep := s.mul(share, fd[25])
+    keep := s.mul(s.mul(share, fd[25]), dense)
     fi := s.to_f(i)
-    grow := s.least(s.div(s.sub(keep, fi), s.add(s.mul(keep, s.f(gfx3d.GRASS_GROW)), one)), one)
+    feet_grow := s.mul(
+        s.least(s.div(s.sub(s.f(gfx3d.GRASS_FEET), away), s.f(gfx3d.GRASS_FEET_RISE)), one),
+        s.f(gfx3d.GRASS_FEET_TALL),
+    )
+    grow := s.pick(low_one, feet_grow, s.least(
+        s.div(s.sub(keep, fi), s.add(s.mul(keep, s.f(gfx3d.GRASS_GROW)), one)),
+        one,
+    ))
     out := s.ext(43, s.float_t, [
         s.div(s.sub(fd[23], away), s.mul(fd[23], s.f(gfx3d.GRASS_SINK))),
         zero,
@@ -7707,22 +7886,29 @@ pub fn grass_vertex_words() List[int]
     mut tall := s.mul(
         s.mul(
             s.mul(s.mul(fd[10], s.add(s.f(0.6), s.mul(s.f(0.8), tall_r))), s.mul(grow, out)),
-            tints[3],
+            s.mul(tints[3], high_share),
         ),
-        s.mul(s.add(one, s.mul(fd[26], s.sub(patch_tall, half))), s.add(one, s.mul(fd[36], s.sub(
+        s.mul(s.add(one, s.mul(fd[26], s.sub(patch_tall, half))), s.add(one, s.mul(tufted, s.sub(
             s.mul(tuft_r, s.f(1.2)),
             s.f(0.6),
         )))),
     )
     alive := s.e(167, s.bool_t, [
-        s.e(167, s.bool_t, [s.less(fi, keep), s.less(x, fd[3])]),
+        s.e(167, s.bool_t, [
+            s.less(
+                s.pick(low_one, s.sub(fi, fd[25]), fi),
+                s.pick(low_one, s.mul(s.mul(keep, fd[50]), dense), keep),
+            ),
+            s.less(x, fd[3]),
+        ]),
         s.less(z, fd[3]),
     ])
     tall = s.pick(alive, s.most(tall, zero), zero)
     sn := s.sin(turn)
     cs := s.cos(turn)
     side := s.vec3(cs, zero, sn)
-    bend := s.add(s.f(0.15), s.mul(half, lean_r))
+    # Where the ground keeps it short it lies over more.
+    bend := s.mul(s.add(s.f(0.15), s.mul(half, lean_r)), s.mul(fd[48], s.sub(s.f(2.0), high_share)))
     # The wind (std.gfx3d.42): the same gust as swaying items, and a flutter.
     wx := fr[4]
     wz := fr[6]
@@ -7738,7 +7924,7 @@ pub fn grass_vertex_words() List[int]
         s.mul(s.mul(s.f(0.08), fd[19]), whole_wind),
         s.sin(s.add(s.mul(fr[3], s.f(6.0)), phase)),
     )
-    splay := s.mul(s.f(gfx3d.GRASS_SPLAY), fd[36])
+    splay := s.mul(s.f(gfx3d.GRASS_SPLAY), tufted)
     bx := s.add(s.mul(s.sub(x, tuft_x), splay), s.sub(
         s.sub(s.mul(wx, shove), s.mul(sn, flutter)),
         s.mul(sn, bend),
@@ -7853,20 +8039,49 @@ pub fn grass_vertex_words() List[int]
     gamma := s.f(2.2)
     deep_tint := s.ext(26, s.v3, [plain_tint, s.vec3(gamma, gamma, gamma)])
     tint := s.vmix(plain_tint, deep_tint, s.pick(graded, one, zero))
-    shade := s.add(s.f(0.8), s.mul(s.f(0.4), shade_r))
+    shade := s.add(
+        s.add(s.f(0.8), s.mul(s.f(0.4), shade_r)),
+        s.mul(s.mul(s.f(0.6), dry_here), s.sub(shade_r, half)),
+    )
     sink := s.vec3(fd[20], fd[21], fd[22])
     gone := s.sub(one, out)
     # Dry grass: more in some patches, and one blade in 32 anywhere.
     lone := s.pick(s.e(170, s.bool_t, [s.iand(s.shr(b, s.i(3)), s.i(31)), c0]), s.f(1.5), zero)
-    dryness := s.least(s.mul(fd[26], s.add(s.mul(patch_dry, patch_dry), lone)), one)
+    green_dry := s.least(s.mul(fd[26], s.add(s.mul(patch_dry, patch_dry), lone)), one)
+    dryness := s.add(green_dry, s.mul(s.sub(one, green_dry), dry_here))
     straw := s.vec3(fd[28], fd[29], fd[30])
     green_low := s.vmix(s.vec3(fd[12], fd[13], fd[14]), s.scaled(straw, s.f(0.55)), dryness)
     green_high := s.vmix(s.vec3(fd[16], fd[17], fd[18]), straw, dryness)
     # What the ground under grass keeps (gfx3d.grass_ground), and what a
     # sinking blade ends as.
-    beyond := s.vec3(fd[37], fd[38], fd[39])
+    green := s.vec3(fd[37], fd[38], fd[39])
+    yellow := s.vec3(fd[45], fd[46], fd[47])
     ones3 := s.vec3(one, one, one)
-    ends := s.vmul(sink, s.vadd(ones3, s.scaled(s.vsub(beyond, ones3), tints[3])))
+    # Where kinds of grass differ only the foot takes the color of the ground
+    # beside it, which is read; the rest goes by the blade's own kind.
+    dark := s.sub(one, s.mul(fd[27], high_share))
+    own_hides := s.grass_edge(s.mul(tints[3], s.least(s.mul(high_share, s.f(4.0)), one)), dry_here)
+    # With no floor the ground stays as it is drawn.
+    turns := s.pick(s.less(zero, fd[27]), one, zero)
+    hides := s.mul(s.pick(grown, own_hides, tints[3]), turns)
+    # gfx3d.grass_hides.
+    all_hid := 1.0 / (1.0 - (0.0 - 1.0 / gfx3d.GRASS_SEEN).exp())
+    thin_gaps := s.sub(one, s.mul(
+        s.sub(one, s.exp(s.mul(dense, s.f(0.0 - 1.0 / gfx3d.GRASS_SEEN)))),
+        s.f(all_hid),
+    ))
+    # gfx3d.grass_litter, then what is laid over the ground far off.
+    k08 := s.f(0.8)
+    near_floor := s.scaled(ones3, s.mul(s.sub(one, dry_here), dark))
+    near_laid := s.scaled(straw, s.mul(s.mul(k08, dry_here), dark))
+    open := s.pick(grown, thin_gaps, zero)
+    beyond := s.scaled(near_floor, open)
+    laid := s.vmix(s.vmix(green, yellow, dry_here), near_laid, open)
+    laid_light := s.vec3(fd[52], fd[53], fd[54])
+    ends := s.vadd(
+        s.vmul(sink, s.vadd(ones3, s.scaled(s.vsub(beyond, ones3), hides))),
+        s.scaled(laid, hides),
+    )
     low := s.vmul(s.vmix(s.scaled(green_low, shade), ends, gone), tint)
     high := s.vmul(s.vmix(s.scaled(green_high, shade), ends, gone), tint)
     # The ground's own color and light, which a blade's foot starts at.
@@ -7889,34 +8104,110 @@ pub fn grass_vertex_words() List[int]
         s.f(3.0),
         s.mul(s.f(2.0), floor_near),
     ))
-    dark := s.sub(one, fd[27])
     under_grass := s.vadd(ones3, s.scaled(
-        s.vsub(
-            s.vadd(beyond, s.scaled(s.vsub(s.vec3(dark, dark, dark), beyond), close_floor)),
-            ones3,
-        ),
-        tints[3],
+        s.vsub(s.vmix(beyond, near_floor, close_floor), ones3),
+        hides,
     ))
-    foot := s.vmul(lit_floor, under_grass)
+    # gfx3d.GroundColor.over.
+    laid_bright := s.scaled(laid_light, s.dot(lit_floor, s.vec3(
+        s.f(0.2126),
+        s.f(0.7152),
+        s.f(0.0722),
+    )))
+    foot := s.vadd(s.vmul(lit_floor, under_grass), s.vmul(laid_bright, s.scaled(
+        s.vmix(laid, near_laid, close_floor),
+        hides,
+    )))
+    # The foot itself, the first two points: gfx3d.Ground.under_at, between
+    # four pixels of the state. The others read none: OpSelectionMerge is
+    # 247, OpBranchConditional 250, OpPhi 245.
+    reads := s.e(167, s.bool_t, [grown, s.e(177, s.bool_t, [k, c2])])
+    read_it := s.id()
+    past_it := s.id()
+    before := s.id()
+    s.b(249, [before])
+    s.b(248, [before])
+    s.b(247, [past_it, 0])
+    s.b(250, [reads, read_it, past_it])
+    s.b(248, [read_it])
+    mut firsts := List[int]()
+    mut nexts := List[int]()
+    mut betweens := List[int]()
+    for along, wide_at in [(x, fd[43]), (z, fd[44])]
+        end := s.sub(wide_at, one)
+        g := s.ext(43, s.float_t, [s.sub(s.mul(s.div(along, fd[3]), wide_at), half), zero, end])
+        n := s.to_i(s.floor(g))
+        firsts.push(n)
+        nexts.push(s.ext(39, s.int_t, [s.iadd(n, c1), s.to_i(end)]))
+        betweens.push(s.sub(g, s.to_f(n)))
+    state_at := s.iadd(s.to_i(fd[40]), s.imul(s.to_i(fd[41]), s.to_i(fd[42])))
+    state_wide := s.to_i(fd[43])
+    mut fours := List[int]()
+    for row, column in [
+        (firsts[1], firsts[0]),
+        (firsts[1], nexts[0]),
+        (nexts[1], firsts[0]),
+        (nexts[1], nexts[0]),
+    ]
+        word_at := s.iadd(state_at, s.iadd(s.imul(row, state_wide), column))
+        fours.push(s.e(61, s.uint_t, [s.e(65, uint_ptr, [land, c0, word_at])]))
+    mut state := List[int]()
+    for n in 0..4
+        mut parts := List[int]()
+        for word in fours
+            parts.push(s.byte_of(word, n))
+        near_s := s.add(parts[0], s.mul(s.sub(parts[1], parts[0]), betweens[0]))
+        far_s := s.add(parts[2], s.mul(s.sub(parts[3], parts[2]), betweens[0]))
+        state.push(s.mul(s.add(near_s, s.mul(s.sub(far_s, near_s), betweens[1])), by255k))
+    left_dark := s.sub(one, s.mul(fd[27], state[1]))
+    left_green := s.sub(one, state[2])
+    soil := s.scaled(ones3, s.mul(left_green, left_dark))
+    soil_laid := s.scaled(straw, s.mul(s.mul(k08, state[2]), left_dark))
+    far_off := s.scaled(soil, state[0])
+    far_laid := s.vmix(s.vmix(green, yellow, state[2]), soil_laid, state[0])
+    there := s.mul(s.grass_edge(state[3], state[2]), turns)
+    read_foot := s.vadd(
+        s.vmul(lit_floor, s.vadd(ones3, s.scaled(
+            s.vsub(s.vmix(far_off, soil, close_floor), ones3),
+            there,
+        ))),
+        s.vmul(laid_bright, s.scaled(s.vmix(far_laid, soil_laid, close_floor), there)),
+    )
+    s.b(249, [past_it])
+    s.b(248, [past_it])
+    foot_here := s.e(245, s.v3, [foot, before, read_foot, read_it])
     # The same mean color at any distance (gfx3d.grass_seen): what the eye
     # sees of the grass at its slant, against a look from close by.
-    seen_near := s.f(gfx3d.GRASS_SEEN)
+    # Where fewer blades stand the eye sees deeper.
+    seen_near := s.div(s.f(gfx3d.GRASS_SEEN), s.most(dense, s.f(0.01)))
+    thin := s.sub(one, s.mul(s.f(gfx3d.GRASS_STRAW_THIN), dry_here))
     slant := s.most(s.dot(floor, s.unit(to_eye)), zero)
     slope := s.div(slant, s.sqrt(s.most(s.sub(one, s.mul(slant, slant)), tiny)))
     deep := s.pick(fixed, seen_near, s.most(
-        s.least(s.div(slope, s.most(s.mul(fd[35], s.mul(share, widen)), tiny)), seen_near),
+        s.least(
+            s.div(slope, s.most(
+                s.mul(s.mul(fd[35], s.mul(share, widen)), s.mul(s.mul(dense, high_share), thin)),
+                tiny,
+            )),
+            seen_near,
+        ),
         s.f(1.0e-4),
     ))
     hidden := s.sub(one, s.div(deep, seen_near))
     far_ground := s.exp(s.div(s.f(-1.0), deep))
     far_fall := s.sub(deep, s.mul(deep, far_ground))
-    near_ground_v := (0.0 - 1.0 / gfx3d.GRASS_SEEN).exp()
-    near_ground := s.f(near_ground_v)
-    near_fall := s.f(gfx3d.GRASS_SEEN - gfx3d.GRASS_SEEN * near_ground_v)
+    near_ground := s.exp(s.div(s.f(-1.0), seen_near))
+    near_fall := s.sub(seen_near, s.mul(seen_near, near_ground))
     tip_lit := s.vmul(high, lit)
     root_lit := s.vmul(low, lit)
     at_camera := s.vadd(foot, s.scaled(
-        s.vsub(s.scaled(lit_floor, s.sub(one, s.mul(fd[27], tints[3]))), foot),
+        s.vsub(
+            s.vadd(
+                s.vmul(lit_floor, s.vadd(ones3, s.scaled(s.vsub(near_floor, ones3), hides))),
+                s.vmul(laid_bright, s.scaled(near_laid, hides)),
+            ),
+            foot,
+        ),
         hidden,
     ))
     even := s.scaled(
@@ -7931,28 +8222,80 @@ pub fn grass_vertex_words() List[int]
     )
     # This point of the blade.
     pairs := s.to_f(s.e(135, s.int_t, [s.iadd(points, s.i(-1)), c2]))
-    t := s.div(s.to_f(s.e(135, s.int_t, [k, c2])), pairs)
-    tt := s.mul(t, t)
+    pair := s.e(135, s.int_t, [k, c2])
+    even_t := s.div(s.to_f(pair), pairs)
+    # A seed head (gfx3d.Blade.along and Blade.point): on the tallest of the
+    # dry blades, gone 8 units off. SGreaterThan 173, SLessThan 177, IEqual 170.
+    heads := s.e(167, s.bool_t, [
+        s.e(167, s.bool_t, [s.e(170, s.bool_t, [points, s.i(9)]), s.less(half, dry_here)]),
+        s.less(
+            s.sub(one, s.mul(s.mul(fd[51], s.sub(s.mul(dry_here, two), one)), s.f(1.0 / 6.0))),
+            s.pick(low_one, zero, tall_r),
+        ),
+    ])
+    head_ends := s.mul(s.add(two, shade_r), s.f(gfx3d.GRASS_HEAD_ENDS / 3.0))
+    head := s.pick(
+        heads,
+        s.ext(43, s.float_t, [
+            s.mul(s.sub(head_ends, away), s.f(1.0 / gfx3d.GRASS_HEAD_FADE)),
+            zero,
+            one,
+        ]),
+        zero,
+    )
+    c3n := s.i(3)
+    in_two := s.e(170, s.bool_t, [pair, c2])
+    in_three := s.e(170, s.bool_t, [pair, c3n])
+    head_t := s.pick(in_two, s.f(gfx3d.GRASS_HEAD_FROM), s.pick(
+        in_three,
+        s.f(0.5 + 0.5 * gfx3d.GRASS_HEAD_FROM),
+        even_t,
+    ))
+    t := s.add(even_t, s.mul(s.sub(head_t, even_t), head))
+    sheer := s.sub(one, s.mul(t, t))
+    head_across := s.pick(in_three, s.f(gfx3d.GRASS_HEAD), s.pick(
+        s.e(167, s.bool_t, [s.e(173, s.bool_t, [pair, c0]), s.e(177, s.bool_t, [pair, c3n])]),
+        s.f(0.45),
+        sheer,
+    ))
+    across_t := s.add(sheer, s.mul(s.sub(head_across, sheer), head))
+    # A broken blade goes on straight and hanging from half the way up.
+    breaks := s.to_f(s.iand(s.shr(b, s.i(13)), s.i(7)))
+    broken := s.e(167, s.bool_t, [
+        s.less(s.pick(low_one, one, tall_r), s.f(0.8)),
+        s.less(breaks, s.mul(s.f(gfx3d.GRASS_BROKEN), dry_here)),
+    ])
+    tb := s.pick(broken, s.least(t, half), t)
+    hang := s.mul(s.sub(t, tb), tall)
+    tt := s.mul(tb, tb)
     right := s.e(170, s.bool_t, [s.iand(k, c1), c1])
-    wide := s.mul(s.mul(fd[11], s.add(s.f(0.7), s.mul(s.f(0.6), lean_r))), widen)
-    across_blade := s.mul(s.mul(wide, s.sub(one, tt)), s.pick(right, half, s.f(-0.5)))
+    wide := s.mul(s.mul(s.mul(fd[11], s.add(s.f(0.7), s.mul(s.f(0.6), lean_r))), widen), thin)
+    across_blade := s.mul(s.mul(wide, across_t), s.pick(right, half, s.f(-0.5)))
     reach_up := s.mul(tall, tt)
-    rise := s.add(s.mul(s.mul(tall, t), s.sub(one, t)), s.mul(s.part(lean, 1), reach_up))
+    rise := s.add(
+        s.add(s.mul(s.mul(tall, tb), s.sub(one, tb)), s.mul(s.part(lean, 1), reach_up)),
+        s.mul(hang, s.f(-0.35)),
+    )
+    hang_x := s.mul(s.mul(hang, s.f(-0.85)), sn)
+    hang_z := s.mul(s.mul(hang, s.f(0.85)), cs)
     place := s.vadd(root, s.vec3(
-        s.add(s.mul(s.part(lean, 0), reach_up), s.mul(cs, across_blade)),
+        s.add(s.add(s.mul(s.part(lean, 0), reach_up), s.mul(cs, across_blade)), hang_x),
         rise,
-        s.add(s.mul(s.part(lean, 2), reach_up), s.mul(sn, across_blade)),
+        s.add(s.add(s.mul(s.part(lean, 2), reach_up), s.mul(sn, across_blade)), hang_z),
     ))
     # A blade that is not drawn is all at its root: no pixel.
     stands := s.vmix(root, place, s.pick(s.less(zero, tall), one, zero))
     shown := s.vec3(s.part(stands, 0), s.sub(s.part(stands, 1), sunk), s.part(stands, 2))
-    # A blade of three points has no foot of the ground's color.
+    # The foot of a blade of three points is half the ground's color.
     at_foot := s.pick(
         s.e(177, s.bool_t, [s.i(3), points]),
         s.most(s.sub(one, s.mul(s.f(4.0), t)), zero),
-        zero,
+        s.sub(half, s.mul(half, t)),
     )
-    color := s.vadd(s.vmix(s.vmul(s.vmix(low, high, t), lit), foot, at_foot), even)
+    ear := s.vmul(s.vmul(straw, tint), s.vec3(one, s.f(0.88), s.f(0.8)))
+    in_head := s.pick(s.e(167, s.bool_t, [s.less(s.f(0.74), t), s.less(t, s.f(0.999))]), head, zero)
+    own_color := s.vmix(s.vmix(low, high, t), ear, in_head)
+    color := s.vadd(s.vmix(s.vmul(own_color, lit), foot_here, at_foot), even)
     # The grade (std.gfx3d.39): exposure, the tone's curve, then the screen's
     # gamma; without one the light as it is.
     e := s.scaled(color, fr[15])

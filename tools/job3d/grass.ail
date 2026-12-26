@@ -6,6 +6,8 @@
 ## prints the largest change between frames), `save` (writes grass-VIEW.png), `tuftsN` (0 to 1), `floorN` (0: the ground stays as drawn), `ahead` (Metal:
 ## 240 frames into shared surfaces, each recorded while the card draws the one before, as a game in a window
 ## does; prints the middle frame's time on the clock).
+## `feetN` (the share of low blades at the feet), `kinds` (a `growth` picture that
+## says what the field says: the same blades, read from it), `mixed` (one that is dry in spots).
 ## Prints the blades and points sent and the frame's times.
 use std.env
 use std.fs
@@ -79,6 +81,7 @@ fn main() !
     mut walk := false
     mut save := false
     mut ahead := false
+    mut grown := ""
     for word in words
         if word == "none"
             grassy = false
@@ -96,6 +99,10 @@ fn main() !
             save = true
         elif word == "ahead"
             ahead = true
+        elif word == "kinds" or word == "mixed"
+            grown = word
+        elif v := number(word, "feet")
+            field.feet = v
         elif v := number(word, "density")
             field.density = v
         elif v := number(word, "reach")
@@ -113,6 +120,17 @@ fn main() !
             field.thin_from = v
         elif v := number(word, "near")
             field.near = v
+    if grown != ""
+        # Half a unit a pixel (std.gfx3d.132).
+        mut px := List[u8]()
+        for z in 0..512
+            for x in 0..512
+                n := (x.to_float() * 0.155).sin() * (z.to_float() * 0.135).cos()
+                dry := if grown == "mixed" then (n * 2.0).max(0.0).min(1.0) else 0.0
+                for v in [0.3 + 0.7 * dry, 1.0 - 0.65 * dry, dry, 1.0 - 0.2 * dry]
+                    px.push((v * 255.0).round().to_int().to_u8())
+        growth := image.image(512, 512, bytes.from_list(px))?
+        r.set_ground(ground, gfx3d.ground(heights, ACROSS, SIDE, growth: growth))
     scene.light = light
     if grassy
         scene.grass = [field]

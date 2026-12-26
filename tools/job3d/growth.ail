@@ -1,0 +1,181 @@
+## Grass that varies by place (`Ground.growth`, std.gfx3d.95), for pictures:
+##   growth.ail W H VIEW [cards]
+## A meadow that is lush on the left and dry on the right, with an earth
+## path through the dry part. VIEW is `border`, `dry`, `path`, `far` (the
+## border from 60 m), `dryfar`, `clearing` (dry spots of every size in lush
+## grass) or `heights`. Writes growth-VIEW.png. Drawn by the processor's
+## renderer, or by the graphics card with `card`; `grey` and `earth` give the
+## ground another color than the field's `far`.
+use std.env
+use std.fs
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+use std.image.png
+use std.time
+
+SIDE := 256.0
+ACROSS := 129
+WIDE := 512
+
+fn hill(x float, z float) float
+    1.2 * (x * 0.05).sin() * (z * 0.04).cos() + 0.3 * (x * 0.21 + z * 0.17).sin()
+
+fn land(heights List[float], earth bool) gfx3d.Mesh
+    mut positions := List[float]()
+    mut normals := List[float]()
+    mut indices := List[int]()
+    cell := SIDE / (ACROSS - 1).to_float()
+    for z in 0..ACROSS
+        for x in 0..ACROSS
+            positions.extend([x.to_float() * cell, heights[z * ACROSS + x], z.to_float() * cell])
+            left := heights[z * ACROSS + (x - 1).max(0)]
+            right := heights[z * ACROSS + (x + 1).min(ACROSS - 1)]
+            back := heights[(z - 1).max(0) * ACROSS + x]
+            front := heights[(z + 1).min(ACROSS - 1) * ACROSS + x]
+            n := gfx3d.v3(left - right, 2.0 * cell, back - front).unit()
+            normals.extend([n.x, n.y, n.z])
+    for z in 0..ACROSS - 1
+        for x in 0..ACROSS - 1
+            if (x == 70) != earth
+                continue
+            a := z * ACROSS + x
+            indices.extend([a, a + ACROSS, a + 1, a + 1, a + ACROSS, a + ACROSS + 1])
+    gfx3d.Mesh(positions: positions, normals: normals, indices: indices)
+
+## Uneven numbers from -0.5 to 0.5 that change over `size` units.
+fn rough(x float, z float, size float) float
+    gx := (x / size).floor().to_int()
+    gz := (z / size).floor().to_int()
+    fx := x / size - gx.to_float()
+    fz := z / size - gz.to_float()
+    u := fx * fx * (3.0 - 2.0 * fx)
+    v := fz * fz * (3.0 - 2.0 * fz)
+    mut c := List[float]()
+    for n in 0..4
+        c.push((gfx3d.grass_hash((gx + n % 2) * 331 + (gz + n / 2) * 7919 + 77) & 1023).to_float() / 1023.0)
+    near := c[0] + (c[1] - c[0]) * u
+    far := c[2] + (c[3] - c[2]) * u
+    near + (far - near) * v - 0.5
+
+fn put(mut out List[u8], a float, b float, c float, d float)
+    for v in [a, b, c, d]
+        out.push((v.max(0.0).min(1.0) * 255.0).round().to_int().to_u8())
+
+fn main() !
+    args := env.args()
+    w := args[0].to_int()?
+    h := args[1].to_int()?
+    view := args[2]
+    cell := SIDE / (ACROSS - 1).to_float()
+    heights := [
+        hill((i % ACROSS).to_float() * cell, (i / ACROSS).to_float() * cell)
+        for i in 0..ACROSS * ACROSS
+    ]
+    # Half a unit a pixel. Lush is (0.3, 1, 0, 1); dry (1, 0.35, 0.8, 0.8).
+    mut kinds := List[u8]()
+    mut cover := List[u8]()
+    for z in 0..WIDE
+        for x in 0..WIDE
+            wx := x.to_float() * 0.5
+            wz := z.to_float() * 0.5
+            mut dry := 0.0
+            mut tall := 1.0
+            if view == "clearing"
+                n := (wx * 0.31).sin() * (wz * 0.27).cos() + 0.6 * (wx * 0.13 + wz * 0.19).sin()
+                dry = ((n - 0.2) * 1.6).max(0.0).min(1.0)
+            elif view == "green"
+                dry = 0.0
+            elif view == "stream"
+                # A stream at x = 124, an olive hill, straw on top of it.
+                n := 1.5 * (wz * 0.12).sin()
+                dry = ((wx + n - 127.0) / 22.0).max(0.0).min(1.0)
+            elif view == "heights"
+                tall = 0.15 + 0.85 * ((wx - 120.0) / 16.0).max(0.0).min(1.0)
+            else
+                # A border that wanders, with single tufts on both sides.
+                n := 9.0 * rough(wx, wz, 13.0) + 5.0 * rough(wx, wz, 4.0) + 3.0 * rough(wx, wz, 1.3)
+                dry = ((wx + n - 125.0) / 1.5 + 0.5).max(0.0).min(1.0)
+            worn := if view == "stream" then (dry * 2.0 - 1.0).max(0.0) else dry
+            put(mut kinds, 0.3 + 0.7 * worn, 1.0 - 0.65 * worn, dry, tall * (1.0 - 0.2 * dry))
+            put(mut cover, 1.0, 1.0, 1.0, if x >= 280 and x < 284 then 0.0 else 1.0)
+    growth := image.image(WIDE, WIDE, bytes.from_list(kinds))?
+    paths := image.image(WIDE, WIDE, bytes.from_list(cover))?
+    # `card` draws with the graphics card.
+    mut r := if args.contains("card") then render.open_gpu()? else render.software()
+    start := time.mono_ns()
+    kept := gfx3d.ground(heights, ACROSS, SIDE, cover: paths, growth: growth)
+    print("growth: the ground's pictures made in {(time.mono_ns() - start) / 1000000} ms")
+    ground := r.add_ground(kept)
+    grassland := r.add_mesh(land(heights, false))
+    earth := r.add_mesh(land(heights, true))
+    at := gfx3d.v3(0.0, 0.0, 0.0)
+    eye_x, eye_z, look_x, look_z, up, fov := match view
+        "border" => (128.0, 100.0, 128.0, 105.0, 1.6, 60.0)
+        "dry" => (133.0, 100.0, 133.5, 103.0, 1.3, 55.0)
+        "path" => (137.0, 100.0, 141.5, 108.0, 1.7, 60.0)
+        "far" => (128.0, 70.0, 128.0, 130.0, 9.0, 30.0)
+        "dryfar" => (150.0, 60.0, 141.0, 120.0, 9.0, 35.0)
+        "clearing" => (128.0, 90.0, 128.0, 110.0, 5.0, 60.0)
+        "green" => (128.0, 100.0, 128.0, 105.0, 1.7, 60.0)
+        "stream" => (120.0, 92.0, 133.0, 106.0, 3.0, 65.0)
+        _ => (128.0, 96.0, 128.0, 102.0, 1.7, 65.0)
+    mut scene := gfx3d.Scene(
+        camera: gfx3d.camera(
+            gfx3d.v3(eye_x, hill(eye_x, eye_z) + up, eye_z),
+            gfx3d.v3(look_x, hill(look_x, look_z) + 0.1, look_z),
+            fov,
+            w.to_float() / h.to_float(),
+        ),
+        items: [
+            gfx3d.Instance(mesh: grassland, at: at, color: 0x55752f),
+            gfx3d.Instance(mesh: earth, at: at, color: 0x7a5c3e),
+        ],
+        light: gfx3d.Light(dir: gfx3d.v3(-0.4, -0.8, 0.45), ambient: 0.35, diffuse: 0.9),
+        background: 0x9fc4e8,
+    )
+    scene.grass = [gfx3d.Grass(ground: ground, at: at)]
+    mut name := view
+    for word in args.slice(3, args.len())
+        name = "{name}-{word}"
+        if word == "lush"
+            scene.grass[0].height = 0.36
+            scene.grass[0].width = 0.018
+            scene.grass[0].root = 0x355c12
+            scene.grass[0].tip = 0x98c838
+            scene.grass[0].far = 0x6d9428
+            scene.grass[0].bend = 1.8
+            scene.grass[0].through = 0.9
+            scene.items[0].color = 0x6d9428
+            scene.grass[0].tufts = 0.0
+        elif word == "nofeet"
+            scene.grass[0].feet = 0.0
+        elif word == "down"
+            scene.camera = gfx3d.camera(
+                gfx3d.v3(128.0, hill(128.0, 100.0) + 1.7, 100.0),
+                gfx3d.v3(128.0, hill(128.0, 101.0), 101.0),
+                60.0,
+                w.to_float() / h.to_float(),
+            )
+        elif word == "grey"
+            scene.items[0].color = 0x8c8c8c
+        elif word == "earth"
+            scene.items[0].color = 0x8c855c
+        elif word == "brown"
+            scene.items[0].color = 0x7a6a42
+            scene.grass[0].far = 0x7a6a42
+        elif word.starts_with("blend")
+            scene.grass[0].blend = word.slice(5, word.len()).to_float()? / 10.0
+        elif word.starts_with("bend")
+            scene.grass[0].bend = word.slice(4, word.len()).to_float()? / 10.0
+        elif word.starts_with("low")
+            scene.grass[0].height *= word.slice(3, word.len()).to_float()? / 10.0
+        elif word == "against"
+            scene.light.dir = gfx3d.v3(0.5, -0.6, -0.5)
+        elif word == "graded"
+            scene.grade = gfx3d.Grade(exposure: 0.75)
+            scene.light.diffuse = 2.4
+    px := r.render(scene, w, h)?.pixels
+    if times := r.timings()
+        print("growth: {view}, {times.blades} blades as {times.blade_points} points")
+    fs.write_bytes("growth-{name}.png", png.encode(image.image(w, h, px)?)?)?

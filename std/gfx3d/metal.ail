@@ -75,6 +75,9 @@ SHADERS := """
     // The effects this copy of the mesh shader is built with, added up as
     // gfx3d.EXTRA_* (Scene.lit_extras): a scene without one runs no code of it.
     constant int fx_set [[function_constant(0)]];
+    // 1 in the copy of grass_v for fields whose ground has a growth picture
+    // (std.gfx3d.132), 0 in the other, which has no code for one.
+    constant int by_place [[function_constant(1)]];
     static float3 rgb_of(float packed) \{
         uint c = uint(packed);
         return float3(float((c >> 16) & 255), float((c >> 8) & 255), float(c & 255)) / 255.0;
@@ -359,8 +362,27 @@ SHADERS := """
     // (std.gfx3d.115): gfx3d.grass_under of its place. g is
     // gfx3d.Scene.grass_block, land the grounds' words. w is how much of the
     // place is the field's ground (gfx3d.grass_lawn).
-    static float4 lawn_kept(float3 p, device const float* g, device const uint* land) \{
-        float4 ones = float4(1.0, 1.0, 1.0, 0.0);
+    // Red, green and blue of four pixels, mixed by u and v, each 0 to 1.
+    static float3 grass_between(uint a, uint b, uint c, uint d, float u, float v) \{
+        float3 p = float3(float(a & 255u), float((a >> 8) & 255u), float((a >> 16) & 255u));
+        float3 q = float3(float(b & 255u), float((b >> 8) & 255u), float((b >> 16) & 255u));
+        float3 r = float3(float(c & 255u), float((c >> 8) & 255u), float((c >> 16) & 255u));
+        float3 s = float3(float(d & 255u), float((d >> 8) & 255u), float((d >> 16) & 255u));
+        float3 near_c = p + (q - p) * u;
+        float3 far_c = r + (s - r) * u;
+        return (near_c + (far_c - near_c) * v) * (1.0 / 255.0);
+    }
+    // gfx3d.GroundColor.over: what lies on the ground takes the brightness
+    // of its lit color, not the color.
+    struct Lawn \{ float3 own; float3 laid; float share; };
+    static float3 lawn_over(float3 lit, float3 own, float3 laid) \{
+        return lit * own + laid * (0.2126 * lit.x + 0.7152 * lit.y + 0.0722 * lit.z);
+    }
+    static Lawn lawn_kept(float3 p, device const float* g, device const uint* land) \{
+        Lawn ones;
+        ones.own = float3(1.0, 1.0, 1.0);
+        ones.laid = float3(0.0, 0.0, 0.0);
+        ones.share = 0.0;
         float cell = g[52];
         if (cell <= 0.0) return ones;
         float gx = floor((p.x - g[50]) / cell);
@@ -369,7 +391,7 @@ SHADERS := """
         int n = int(gz) * 8 + int(gx);
         int field = ((int(g[160 + (n >> 2)]) >> (5 * (n & 3))) & 31) - 1;
         if (field < 0) return ones;
-        int o = 176 + field * 40;
+        int o = 176 + field * 56;
         float x = p.x - g[o];
         float z = p.z - g[o + 2];
         float size = g[o + 3];
@@ -401,31 +423,70 @@ SHADERS := """
         float over = min(max((p.y + sunk - g[o + 1] - level) / 0.3, 0.0), 1.0);
         float share = 1.0 - over * over * (3.0 - 2.0 * over);
         if (share <= 0.0) return ones;
-        if (g[o + 7] >= 0.0) \{
-            float cw = g[o + 8];
-            float ch = g[o + 9];
+        float dry = 0.0;
+        float gaps = 0.0;
+        float shades = 1.0;
+        // With a growth the ground's state in the cover's place
+        // (gfx3d.Ground.under_at), four words as well.
+        bool grown = g[o + 40] >= 0.0;
+        if (grown || g[o + 7] >= 0.0) \{
+            float cw = grown ? g[o + 43] : g[o + 8];
+            float ch = grown ? g[o + 44] : g[o + 9];
             float fx = min(max(x / max(size, 1.0e-6) * cw - 0.5, 0.0), max(cw - 1.0, 0.0));
             float fz = min(max(z / max(size, 1.0e-6) * ch - 0.5, 0.0), max(ch - 1.0, 0.0));
             int x0 = int(floor(fx));
             int z0 = int(floor(fz));
             int x1 = float(x0 + 1) < cw ? x0 + 1 : x0;
             int z1 = float(z0 + 1) < ch ? z0 + 1 : z0;
-            int base = int(g[o + 7]);
+            int base = grown ? int(g[o + 40]) + int(g[o + 41]) * int(g[o + 42]) : int(g[o + 7]);
             int w = int(cw);
-            float a = float((land[base + z0 * w + x0] >> 24) & 255u);
-            float b = float((land[base + z0 * w + x1] >> 24) & 255u);
-            float c = float((land[base + z1 * w + x0] >> 24) & 255u);
-            float d = float((land[base + z1 * w + x1] >> 24) & 255u);
+            uint w00 = land[base + z0 * w + x0];
+            uint w10 = land[base + z0 * w + x1];
+            uint w01 = land[base + z1 * w + x0];
+            uint w11 = land[base + z1 * w + x1];
+            float a = float((w00 >> 24) & 255u);
+            float b = float((w10 >> 24) & 255u);
+            float c = float((w01 >> 24) & 255u);
+            float d = float((w11 >> 24) & 255u);
             float near_a = a + (b - a) * (fx - float(x0));
             float far_a = c + (d - c) * (fx - float(x0));
-            share *= (near_a + (far_a - near_a) * (fz - float(z0))) / 255.0;
+            float hides = (near_a + (far_a - near_a) * (fz - float(z0))) / 255.0;
+            if (grown) \{
+                float3 s = grass_between(w00, w10, w01, w11, fx - float(x0), fz - float(z0));
+                gaps = s.x;
+                shades = s.y;
+                dry = s.z;
+                hides += (min(max(4.0 * hides - 1.5, 0.0), 1.0) - hides) * dry;
+            }
+            share *= hides;
         }
         // gfx3d.grass_ground.
         float close = min(max(1.0 - away / max(g[o + 23] * 0.5, 0.001), 0.0), 1.0);
         float near = close * close * (3.0 - 2.0 * close);
-        float3 beyond = float3(g[o + 37], g[o + 38], g[o + 39]);
-        float3 here = beyond + (float3(1.0 - g[o + 27]) - beyond) * near;
-        return float4(ones.xyz + (here - ones.xyz) * share, share);
+        float floor_dark = 1.0 - g[o + 27] * shades;
+        // Grass far off, green or dry, lies over the ground's own color.
+        float3 beyond = float3(0.0, 0.0, 0.0);
+        float3 laid = float3(g[o + 37], g[o + 38], g[o + 39]);
+        laid += (float3(g[o + 45], g[o + 46], g[o + 47]) - laid) * dry;
+        // gfx3d.grass_litter.
+        float3 soil = float3(1.0, 1.0, 1.0) * ((1.0 - dry) * floor_dark);
+        float3 straw = float3(g[o + 28], g[o + 29], g[o + 30]) * (0.8 * dry * floor_dark);
+        // Past the blades the ground's own color comes back with distance.
+        float past = min(max(away / max(g[o + 23], 0.001) - 1.0, 0.0), 1.0);
+        float blend = g[o + 49] + (1.0 - g[o + 49]) * dry;
+        float stays = 1.0 - (1.0 - blend) * past;
+        beyond = ones.own + (beyond - ones.own) * stays;
+        laid = laid * stays;
+        // The soil between thin blades, and all of it close by.
+        beyond += (soil - beyond) * gaps;
+        laid += (straw - laid) * gaps;
+        beyond += (soil - beyond) * near;
+        laid += (straw - laid) * near;
+        Lawn made;
+        made.own = ones.own + (beyond - ones.own) * share;
+        made.laid = laid * share * float3(g[o + 52], g[o + 53], g[o + 54]);
+        made.share = share;
+        return made;
     }
     /*SHADE*/
     fragment float4 mesh_f(V in [[stage_in]], bool front [[front_facing]],
@@ -579,9 +640,12 @@ SHADERS := """
         }
         // The ground under grass (std.gfx3d.115); a veil is not ground. By
         // its share it holds no water, as a leaf holds none.
-        float4 under_grass = float4(1.0, 1.0, 1.0, 0.0);
+        Lawn under_grass;
+        under_grass.own = float3(1.0, 1.0, 1.0);
+        under_grass.laid = float3(0.0, 0.0, 0.0);
+        under_grass.share = 0.0;
         if ((fx_set & 4194304) != 0 && veil == 0) under_grass = lawn_kept(in.world, lawn, land);
-        float leafy = leaf ? 1.0 : under_grass.w;
+        float leafy = leaf ? 1.0 : under_grass.share;
         if ((fx_set & 2560) == 2560 && veil == 0) \{
             float2 spot = in.world.xz * f.extra.z;
             float wave = 0.65 * puddle_wave(spot) + 0.35 * puddle_wave(spot * 2.03 + float2(17.3, 5.1));
@@ -885,7 +949,7 @@ SHADERS := """
             mirrored += lead * tinted + around_light * material_around(coarse, around_at, lead);
             left *= 1.0 - metal;
         }
-        float3 done = saturate((base * left * (lit + added) + mirrored) * under_grass.xyz + given);
+        float3 done = saturate(lawn_over(base * left * (lit + added) + mirrored, under_grass.own, under_grass.laid) + given);
         // Grade (std.gfx3d.39): haze.z is the exposure, haze.w the tone, 0 for
         // none, 1 clamp, 2 Reinhard, 3 filmic.
         if ((fx_set & 16) != 0 && f.haze.w > 0.5) \{
@@ -898,7 +962,7 @@ SHADERS := """
                            + around_light * (material_around(coarse, around_at, deep_lead)
                                              - material_around(coarse, around_at, lead));
             }
-            float3 v = ((deep_base * left * (lit + added) + mirrors) * under_grass.xyz + pow(given, float3(2.2)))
+            float3 v = (lawn_over(deep_base * left * (lit + added) + mirrors, under_grass.own, under_grass.laid) + pow(given, float3(2.2)))
                        * f.haze.z;
             if (f.haze.w > 2.5)
                 v = (v * (v * 2.51 + 0.03)) / (v * (v * 2.43 + 0.59) + 0.14);
@@ -990,6 +1054,32 @@ SHADERS := """
         // Tufts (gfx3d.grass_tuft): half the way to the nearest middle of
         // the four cells around the place.
         float tufts = g[o + 36];
+        // What kind of grass grows where the blade stands before a tuft
+        // pulls it: one pixel of the growth, up to 1 unit aside by the
+        // blade's number (gfx3d.Ground.growth_at, std.gfx3d.132).
+        bool grown = by_place != 0;
+        float dense = 1.0;
+        float dry_here = 0.0;
+        float high_share = 1.0;
+        if (grown) \{
+            uint d = grass_hash(a + 0x17A1Du);
+            float sx = float(d & 1023u) / 512.0 - 1.0;
+            float sz = float(d >> 10) / 512.0 - 1.0;
+            int gw = int(g[o + 41]);
+            int gh = int(g[o + 42]);
+            float per_x = g[o + 41] / g[o + 3];
+            float per_z = g[o + 42] / g[o + 3];
+            int qx = clamp(int(floor(x * per_x + sx * abs(sx) * max(per_x, 0.5))), 0, gw - 1);
+            int qz = clamp(int(floor(z * per_z + sz * abs(sz) * max(per_z, 0.5))), 0, gh - 1);
+            uint kind = land[int(g[o + 40]) + qz * gw + qx];
+            tufts = float(kind & 255u) / 255.0;
+            dense = float((kind >> 8) & 255u) / 255.0;
+            dry_here = float((kind >> 16) & 255u) / 255.0;
+            high_share = float(kind >> 24) / 255.0;
+        }
+        // The blades after the square's own are the low ones at the feet.
+        bool low_one = float(iid) >= g[o + 25];
+        if (low_one) tufts = 0.0;
         int tcx = int(floor(x / 0.32 - 0.5));
         int tcz = int(floor(z / 0.32 - 0.5));
         float tuft_x = x;
@@ -1059,17 +1149,19 @@ SHADERS := """
         // gfx3d.grass_widen.
         float share_root = sqrt(max(share, 1.0e-6));
         float widen = 1.0 / (share_root * sqrt(share_root));
-        float keep = share * g[o + 25];
+        float keep = share * g[o + 25] * dense;
         float fi = float(iid);
+        // GRASS_FEET, GRASS_FEET_RISE and GRASS_FEET_TALL.
+        bool stays = low_one ? fi - g[o + 25] < keep * g[o + 50] * dense && away < 3.5 : fi < keep;
         // A blade its own place thins away, or past the ground's edge, is
         // not drawn: its points all go to one place outside the picture.
-        if (!(fi < keep && x < g[o + 3] && z < g[o + 3] && away < reach)) \{
+        if (!(stays && x < g[o + 3] && z < g[o + 3] && away < reach)) \{
             Sward none;
             none.pos = float4(2.0, 2.0, 2.0, 1.0);
             none.color = float4(0.0, 0.0, 0.0, 1.0);
             return none;
         }
-        float grow = min((keep - fi) / (keep * 0.1 + 1.0), 1.0);
+        float grow = low_one ? min((3.5 - away) / 1.5, 1.0) * 0.45 : min((keep - fi) / (keep * 0.1 + 1.0), 1.0);
         float left = saturate((reach - away) / (reach * 0.2));
         // The patch (gfx3d.grass_patch): how dry and how tall around here.
         float pgx = max(x, 0.0) / 6.0;
@@ -1090,12 +1182,12 @@ SHADERS := """
         float t1 = mix(float((p01 >> 8) & 255u), float((p11 >> 8) & 255u), psx);
         float patch_dry = mix(d0, d1, psz) / 255.0;
         float patch_tall = mix(t0, t1, psz) / 255.0;
-        float tall = max(g[o + 10] * (0.6 + 0.8 * tall_r) * grow * left * grows
+        float tall = max(g[o + 10] * (0.6 + 0.8 * tall_r) * grow * left * grows * high_share
             * (1.0 + g[o + 26] * (patch_tall - 0.5)) * (1.0 + tufts * (tuft_r * 1.2 - 0.6)), 0.0);
-        if (!(fi < keep && x < g[o + 3] && z < g[o + 3])) tall = 0.0;
         float sn = sin(turn);
         float cs = cos(turn);
-        float bend = 0.15 + 0.5 * lean_r;
+        // Where the ground keeps it short it lies over more.
+        float bend = (0.15 + 0.5 * lean_r) * g[o + 48] * (2.0 - high_share);
         // The wind (std.gfx3d.42): the gust swaying items lean in, and a flutter.
         float3 wind = float3(g[20], g[21], g[22]);
         float sway = g[o + 19];
@@ -1149,52 +1241,131 @@ SHADERS := """
         float3 lit = (sky_light + float3(g[28], g[29], g[30]) * lambert) * dry;
         bool graded = g[35] > 0.5;
         if (graded) tint = pow(tint, float3(2.2, 2.2, 2.2));
-        float shade = 0.8 + 0.4 * shade_r;
+        float shade = 0.8 + 0.4 * shade_r + 0.6 * dry_here * (shade_r - 0.5);
         float3 sink = float3(g[o + 20], g[o + 21], g[o + 22]);
         // Dry grass: more in some patches, and one blade in 32 anywhere.
         float lone = ((b >> 3) & 31u) == 0u ? 1.5 : 0.0;
         float dryness = min(g[o + 26] * (patch_dry * patch_dry + lone), 1.0);
+        dryness += (1.0 - dryness) * dry_here;
         float3 straw = float3(g[o + 28], g[o + 29], g[o + 30]);
         float3 green_low = mix(float3(g[o + 12], g[o + 13], g[o + 14]), straw * 0.55, dryness);
         float3 green_high = mix(float3(g[o + 16], g[o + 17], g[o + 18]), straw, dryness);
         // What the ground under grass keeps (gfx3d.grass_ground), and what a
         // sinking blade ends as.
-        float3 beyond = float3(g[o + 37], g[o + 38], g[o + 39]);
-        float3 ends = sink * (1.0 + (beyond - 1.0) * grows);
+        float3 beyond = float3(0.0, 0.0, 0.0);
+        float3 green = float3(g[o + 37], g[o + 38], g[o + 39]);
+        float dark = 1.0 - g[o + 27];
+        // With no floor the ground stays as it is drawn.
+        float turned = g[o + 27] > 0.0 ? 1.0 : 0.0;
+        float hides = grows * turned;
+        float3 near_floor = float3(dark, dark, dark);
+        // What lies on the ground, straw or far dry grass (gfx3d.GroundColor):
+        // far off, and close by.
+        float3 laid = green;
+        float3 near_laid = float3(0.0, 0.0, 0.0);
+        float3 laid_light = float3(g[o + 52], g[o + 53], g[o + 54]);
+        float3 far_straw = float3(g[o + 45], g[o + 46], g[o + 47]);
+        float floor_near = saturate(1.0 - away / max(g[o + 23] * 0.5, 0.001));
+        float close_by_floor = floor_near * floor_near * (3.0 - 2.0 * floor_near);
+        // Where kinds of grass differ only the foot takes the color of the
+        // ground beside it, which is read; the rest goes by the blade's kind.
+        float3 under_foot = float3(1.0, 1.0, 1.0);
+        float3 foot_laid = near_laid;
+        if (grown) \{
+            dark = 1.0 - g[o + 27] * high_share;
+            hides = grows * min(high_share * 4.0, 1.0);
+            hides += (saturate(4.0 * hides - 1.5) - hides) * dry_here;
+            hides *= turned;
+            near_floor = float3(1.0, 1.0, 1.0) * ((1.0 - dry_here) * dark);
+            near_laid = straw * (0.8 * dry_here * dark);
+            // Less what grass so thin hides (gfx3d.grass_hides).
+            float open = 1.0 - (1.0 - exp(-dense / 0.35)) / (1.0 - exp(-1.0 / 0.35));
+            beyond = near_floor * open;
+            laid = mix(mix(green, far_straw, dry_here), near_laid, open);
+        }
+        if (grown && vid < 2u) \{
+            // gfx3d.Ground.under_at, between four pixels of the state.
+            float sw = g[o + 43];
+            float sh = g[o + 44];
+            float fu = min(max(x / g[o + 3] * sw - 0.5, 0.0), sw - 1.0);
+            float fv = min(max(z / g[o + 3] * sh - 0.5, 0.0), sh - 1.0);
+            int x0 = int(floor(fu));
+            int z0 = int(floor(fv));
+            int x1 = min(x0 + 1, int(sw) - 1);
+            int z1 = min(z0 + 1, int(sh) - 1);
+            fu -= float(x0);
+            fv -= float(z0);
+            int base = int(g[o + 40]) + int(g[o + 41]) * int(g[o + 42]);
+            uint w00 = land[base + z0 * int(sw) + x0];
+            uint w10 = land[base + z0 * int(sw) + x1];
+            uint w01 = land[base + z1 * int(sw) + x0];
+            uint w11 = land[base + z1 * int(sw) + x1];
+            float3 s = grass_between(w00, w10, w01, w11, fu, fv);
+            float near_a = mix(float(w00 >> 24), float(w10 >> 24), fu);
+            float far_a = mix(float(w01 >> 24), float(w11 >> 24), fu);
+            float there = mix(near_a, far_a, fv) / 255.0;
+            there += (saturate(4.0 * there - 1.5) - there) * s.z;
+            there *= turned;
+            float left_dark = 1.0 - g[o + 27] * s.y;
+            float3 soil = float3(1.0, 1.0, 1.0) * ((1.0 - s.z) * left_dark);
+            float3 soil_laid = straw * (0.8 * s.z * left_dark);
+            float3 far_off = soil * s.x;
+            float3 far_laid = mix(mix(green, far_straw, s.z), soil_laid, s.x);
+            under_foot = 1.0 + (far_off + (soil - far_off) * close_by_floor - 1.0) * there;
+            foot_laid = (far_laid + (soil_laid - far_laid) * close_by_floor) * there;
+        }
+        float3 ends = sink * (1.0 + (beyond - 1.0) * hides) + laid * hides;
         float3 low = mix(green_low * shade, ends, 1.0 - left) * tint;
         float3 high = mix(green_high * shade, ends, 1.0 - left) * tint;
         // The ground's own color and light, which a blade's foot starts at.
         float3 lit_floor = sink * tint * (sky_light + float3(g[28], g[29], g[30]) * (level_light * g[27] * sunlit)) * dry;
-        float floor_near = saturate(1.0 - away / max(g[o + 23] * 0.5, 0.001));
-        float close_by_floor = floor_near * floor_near * (3.0 - 2.0 * floor_near);
-        float3 foot = lit_floor * (1.0 + (beyond + ((1.0 - g[o + 27]) - beyond) * close_by_floor - 1.0) * grows);
+        float3 foot = lawn_over(lit_floor, 1.0 + (beyond + (near_floor - beyond) * close_by_floor - 1.0) * hides,
+                                (laid + (near_laid - laid) * close_by_floor) * hides * laid_light);
         // The same mean color at any distance (gfx3d.grass_seen): what the
         // eye sees of the grass at its slant, against a look from close by.
         float slant = still ? 1.0 : max(dot(ground_n, normalize(to_eye)), 0.0);
-        float deep = still ? 0.35
-            : max(min(slant / sqrt(max(1.0 - slant * slant, 1.0e-6)) / max(g[o + 35] * share * widen, 1.0e-6), 0.35), 1.0e-4);
-        float hidden = 1.0 - deep / 0.35;
+        // Where fewer blades stand the eye sees deeper.
+        float seen_near = 0.35 / max(dense, 0.01);
+        float thin = 1.0 - 0.35 * dry_here;
+        float thick_here = g[o + 35] * share * widen * dense * high_share * thin;
+        float deep = still ? seen_near
+            : max(min(slant / sqrt(max(1.0 - slant * slant, 1.0e-6)) / max(thick_here, 1.0e-6), seen_near), 1.0e-4);
+        float hidden = 1.0 - deep / seen_near;
         float far_ground = exp(-1.0 / deep);
         float far_fall = deep - deep * far_ground;
-        float near_ground = exp(-1.0 / 0.35);
-        float near_fall = 0.35 - 0.35 * near_ground;
+        float near_ground = exp(-1.0 / seen_near);
+        float near_fall = seen_near - seen_near * near_ground;
         float3 tip_lit = high * lit;
         float3 root_lit = low * lit;
-        float3 at_camera = foot + (lit_floor * (1.0 - g[o + 27] * grows) - foot) * hidden;
+        float3 at_camera = foot + (lawn_over(lit_floor, 1.0 + (near_floor - 1.0) * hides, near_laid * hides * laid_light) - foot) * hidden;
         float3 even = ((root_lit - tip_lit) * (near_fall - far_fall) + (at_camera - root_lit) * near_ground
             - (foot - root_lit) * far_ground) * left;
         // This point of the blade; a blade that is not drawn is all at its root.
         float t = float(int(vid) / 2) / float((points - 1) / 2);
-        float wide = g[o + 11] * (0.7 + 0.6 * lean_r) * widen;
-        float aside = wide * (1.0 - t * t) * ((vid & 1u) == 1u ? 0.5 : -0.5);
-        float up = tall * t * t;
+        float wide = g[o + 11] * (0.7 + 0.6 * lean_r) * widen * thin;
+        // A seed head (gfx3d.Blade.along and Blade.point): on the tallest
+        // of the dry blades, gone 8 units off.
+        float head = 0.0;
+        if (points == 9 && dry_here > 0.5 && !low_one && tall_r > 1.0 - g[o + 51] * (dry_here * 2.0 - 1.0) / 6.0)
+            head = saturate((8.0 * (2.0 + shade_r) / 3.0 - away) / 2.0);
+        if (vid >= 4u && vid <= 7u) t += ((vid < 6u ? 0.7 : 0.85) - t) * head;
+        float across_t = 1.0 - t * t;
+        if (vid >= 2u && vid <= 7u) across_t += ((vid >= 6u ? 1.2 : 0.45) - across_t) * head;
+        float aside = wide * across_t * ((vid & 1u) == 1u ? 0.5 : -0.5);
+        // A broken blade goes on straight and hanging from half the way up.
+        bool broken = !low_one && tall_r < 0.8 && float((b >> 13) & 7u) < 3.0 * dry_here;
+        float tb = broken ? min(t, 0.5) : t;
+        float hang = (t - tb) * tall;
+        float up = tall * tb * tb;
         float3 place = root;
-        if (tall > 0.0) place = root + float3(lean.x * up + cs * aside,
-                                              tall * t * (1.0 - t) + lean.y * up,
-                                              lean.z * up + sn * aside);
+        if (tall > 0.0) place = root + float3(lean.x * up + cs * aside - 0.85 * sn * hang,
+                                              tall * tb * (1.0 - tb) + lean.y * up - 0.35 * hang,
+                                              lean.z * up + sn * aside + 0.85 * cs * hang);
         place.y -= sunk;
-        // A blade of three points has no foot of the ground's color.
-        float3 color = mix(mix(low, high, t) * lit, foot, points > 3 ? max(1.0 - 4.0 * t, 0.0) : 0.0) + even;
+        // The foot of a blade of three points is half the ground's color.
+        float3 own_color = mix(low, high, t);
+        if (t > 0.74 && t < 0.999) own_color = mix(own_color, straw * tint * float3(1.0, 0.88, 0.8), head);
+        float3 color = mix(own_color * lit, grown ? lawn_over(lit_floor, under_foot, foot_laid * laid_light) : foot, points > 3 ? max(1.0 - 4.0 * t, 0.0) : 0.5 - 0.5 * t) + even;
         float3 seen = saturate(color);
         if (graded) \{
             // The grade (std.gfx3d.39): exposure, the tone's curve, the screen's gamma.
@@ -2168,15 +2339,17 @@ pub struct Metal
     spare_bones int = 0
     spare_bone_bytes int = 0
     spare_flakes int = 0
-    ## Grass (std.gfx3d.95): its pipeline, made for the first frame with any;
-    ## the grounds by handle; the buffer of their words, how many grounds it
-    ## holds and where each one's words start; and the blades and points of
-    ## the frame being drawn.
+    ## Grass (std.gfx3d.95): its pipelines, made by `prepare` or for the first
+    ## frame with any; the grounds by handle; the buffer of their words, where
+    ## each one's are and which changed since it was written; and the blades
+    ## and points of the frame being drawn.
     grass_pso int = 0
+    ## The pipeline of fields whose ground has a growth picture (std.gfx3d.132).
+    grass_placed int = 0
     grounds List[gfx3d.Ground] = []
     land int = 0
-    land_held int = -1
-    land_starts List[int] = []
+    land_places gfx3d.GroundPlaces
+    land_changed List[int] = []
     lawn_blades int = 0
     ## A depth texture of one texel, for the grass of a frame without shadows.
     lawn_blank int = 0
@@ -2445,13 +2618,14 @@ pub fn library_source() str
     "{SHADERS}\n{whole}"
 
 ## The mesh shader `name` of `library` with the code of `effects` alone: the
-## value of its function constant `fx_set`. MTLDataTypeInt is 29.
-fn mesh_function(library int, name str, effects int) int
+## value of its function constant `fx_set`, or of constant `at`.
+## MTLDataTypeInt is 29.
+fn mesh_function(library int, name str, effects int, at int = 0) int
     values := msg0(class_of("MTLFunctionConstantValues"), "new")
     unsafe
         held := mem.alloc(1, 0)
         held.write(effects)
-        msg3(values, "setConstantValue:type:atIndex:", address(mem.cast(held, 0.to_u8())), 29, 0)
+        msg3(values, "setConstantValue:type:atIndex:", address(mem.cast(held, 0.to_u8())), 29, at)
         made := msg3(
             library,
             "newFunctionWithName:constantValues:error:",
@@ -2565,9 +2739,9 @@ fn particle_pipeline(device int, library int, add bool) int ! MetalError
         pso
 
 ## The pipeline of grass: solid, of four samples, with the depth.
-fn grass_pipeline(device int, library int) int ! MetalError
+fn grass_pipeline(device int, library int, by_place bool = false) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
-    vf := msg1(library, "newFunctionWithName:", ns_string("grass_v"))
+    vf := mesh_function(library, "grass_v", if by_place then 1 else 0, at: 1)
     ff := msg1(library, "newFunctionWithName:", ns_string("grass_f"))
     if desc == 0 or vf == 0 or ff == 0
         return MetalError(why: "std.gfx3d.8: cannot load the shader `grass_v`")
@@ -2598,26 +2772,47 @@ fn grass_pipeline(device int, library int) int ! MetalError
 ## Keeps a ground for grass and returns its handle (std.gfx3d.95).
 pub fn Metal.add_ground(mut self, ground gfx3d.Ground) int
     self.grounds.push(ground)
+    self.land_changed.push(self.grounds.len() - 1)
     self.grounds.len() - 1
 
-## Puts `ground` in the place of the one `handle` names; the buffer of the
-## grounds is made anew at the next frame with grass.
+## Puts `ground` in the place of the one `handle` names; the next frame with
+## grass hands the GPU its words and no other ground's.
 pub fn Metal.set_ground(mut self, handle int, ground gfx3d.Ground)
     self.grounds[handle] = ground
-    self.land_held = -1
+    self.land_changed.push(handle)
 
-## Hands the GPU the grounds' words when they are not the ones it has.
+## Makes the two pipelines of grass, once: with both there from the start no
+## frame in play waits for one.
+fn Metal.grass_ready(mut self) ! MetalError
+    if self.grass_pso == 0
+        self.grass_pso = grass_pipeline(self.device, self.library)?
+    if self.grass_placed == 0
+        self.grass_placed = grass_pipeline(self.device, self.library, by_place: true)?
+
+## Hands the GPU the words of the grounds that changed since the last frame,
+## each at a place no frame under way reads.
 fn Metal.hold_land(mut self) ! MetalError
-    if self.land_held != self.grounds.len()
-        words, starts := gfx3d.ground_words(self.grounds)
+    if self.land_changed.len() == 0
+        return
+    if self.land_places.put(self.grounds, self.land_changed)
         if self.land != 0
             # A frame under way holds on to the old one until it is done.
             msg0(self.land, "release")
-        self.land = byte_buffer(self.device, words)
+        self.land = room_buffer(self.device, self.land_places.room * 4)
         if self.land == 0
             return MetalError(why: "std.gfx3d.8: cannot make the buffer of the grounds")
-        self.land_held = self.grounds.len()
-        self.land_starts = starts
+        self.land_changed = [n for n in 0..self.grounds.len()]
+    base := msg0(self.land, "contents")
+    for handle in self.land_changed
+        mut at := base + self.land_places.starts[handle] * 4
+        for part in self.grounds[handle].parts()
+            copy_part(at, part, 0, part.len())
+            at += part.len()
+    self.land_changed = []
+
+## The most bytes Metal takes with the commands; more go in a buffer of
+## their own, as the floats of over 16 fields of grass do.
+SET_BYTES_MOST := 4096
 
 ## Draws the frame's squares of grass into the main pass (std.gfx3d.95): a
 ## draw a square, a strip a blade, solid, so a chip that draws in tiles shades
@@ -2638,8 +2833,7 @@ fn Metal.encode_grass(
     tiles := scene.grass_tiles(self.grounds)
     if tiles.len() == 0
         return 0
-    if self.grass_pso == 0
-        self.grass_pso = grass_pipeline(self.device, self.library)?
+    self.grass_ready()?
     self.hold_land()?
     shadows := scene.light.shadows and self.map != 0
     if not shadows and self.lawn_blank == 0
@@ -2659,7 +2853,7 @@ fn Metal.encode_grass(
             return MetalError(why: "std.gfx3d.8: cannot make the grass's empty shadow map")
     floats := scene.grass_block(
         self.grounds,
-        self.land_starts,
+        self.land_places.starts,
         seen,
         eye: self.eye_used,
         lm: if shadows then lm else none,
@@ -2692,11 +2886,28 @@ fn Metal.encode_grass(
         block := pool_take(self.spare, floats.len() * 4)
         put_floats(block, floats)
         patch := pool_take(self.spare, 32)
-        msg1(enc, "setRenderPipelineState:", self.grass_pso)
-        msg3(enc, "setVertexBytes:length:atIndex:", address(block), floats.len() * 4, 0)
+        mut piped := 0
+        if floats.len() * 4 <= SET_BYTES_MOST
+            msg3(enc, "setVertexBytes:length:atIndex:", address(block), floats.len() * 4, 0)
+        else
+            long := msg3(
+                self.device,
+                "newBufferWithBytes:length:options:",
+                address(block),
+                floats.len() * 4,
+                0,
+            )
+            msg3(enc, "setVertexBuffer:offset:atIndex:", long, 0, 0)
+            # The commands hold on to it until the frame is done.
+            msg0(long, "release")
         msg3(enc, "setVertexBuffer:offset:atIndex:", self.land, 0, 1)
         msg2(enc, "setVertexTexture:atIndex:", if shadows then self.map else self.lawn_blank, 0)
         for tile in tiles
+            by_place := self.grounds[scene.grass[tile.field].ground].growth != none
+            wanted := if by_place then self.grass_placed else self.grass_pso
+            if wanted != piped
+                msg1(enc, "setRenderPipelineState:", wanted)
+                piped = wanted
             put_floats(patch, [
                 tile.tx.to_float(),
                 tile.tz.to_float(),
@@ -2826,6 +3037,7 @@ pub fn open() Metal ! MetalError
     clear_depth := msg1(device, "newDepthStencilStateWithDescriptor:", depth_desc)
     msg0(depth_desc, "release")
     Metal(
+        land_places: gfx3d.ground_places(),
         device: device,
         queue: queue,
         mesh_pso: mesh_pso,
@@ -3878,6 +4090,8 @@ pub fn Metal.prepare(mut self, scene gfx3d.Scene, w int, h int) ! MetalError
     if w <= 0 or h <= 0
         return MetalError(why: "a picture needs a positive size")
     self.resize(w, h)?
+    if scene.grass.len() > 0
+        self.grass_ready()?
     mask := scene.lit_extras() & FX_TOLD
     if mask != FX_TOLD
         _ := self.build_lit(self.lit_set(mask), 1000000)?
@@ -4642,17 +4856,28 @@ fn Metal.start_main(self, enc int, scene gfx3d.Scene)
         # side of 0, and the shader reads no further.
         mut under := [0.0 for _ in 0..56]
         mut grounds := false
-        if scene.lawned() and self.land != 0 and self.land_held == self.grounds.len()
+        if scene.lawned() and self.land != 0 and self.land_changed.len() == 0
             under = scene.grass_block(
                 self.grounds,
-                self.land_starts,
+                self.land_places.starts,
                 scene.camera.view_proj,
                 eye: self.eye_used,
             )
             grounds = true
         lawn_block := pool_take(self.spare, under.len() * 4)
         put_floats(lawn_block, under)
-        msg3(enc, "setFragmentBytes:length:atIndex:", address(lawn_block), under.len() * 4, 3)
+        if under.len() * 4 <= SET_BYTES_MOST
+            msg3(enc, "setFragmentBytes:length:atIndex:", address(lawn_block), under.len() * 4, 3)
+        else
+            long := msg3(
+                self.device,
+                "newBufferWithBytes:length:options:",
+                address(lawn_block),
+                under.len() * 4,
+                0,
+            )
+            msg3(enc, "setFragmentBuffer:offset:atIndex:", long, 0, 3)
+            msg0(long, "release")
         if grounds
             msg3(enc, "setFragmentBuffer:offset:atIndex:", self.land, 0, 4)
         else
@@ -5424,6 +5649,7 @@ fn Metal.run(
 
 ## Takes the other set of the buffers the program writes each frame.
 fn Metal.turn_buffers(mut self)
+    self.land_places.turn()
     instances := self.instances
     self.instances = self.spare_instances
     self.spare_instances = instances
