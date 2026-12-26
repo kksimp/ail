@@ -1797,7 +1797,11 @@ pub struct Metal
     timed_fresh bool = true
     timed_count int = 0
     timed_vp gfx3d.Mat4? = none
-    signs List[float] = [-1.0, 1.0, -1.0]
+    signs List[float] = [1.0, -1.0, -1.0]
+    ## Measuring (`AIL_3D_TEMPORAL_PART`): 1 leaves the scaler itself out of
+    ## a frame enlarged over frames, 2 the motion picture too. The picture
+    ## is then of no use.
+    timed_part int = 0
     ## A frame given to the GPU and not waited for yet (std.gfx3d.64): its
     ## command buffer, kept, or 0; the shadow map's, when it had one of its
     ## own; and what is known of its cost so far.
@@ -2361,6 +2365,7 @@ pub fn open() Metal ! MetalError
         enlarges: metalfx(device),
         enlarges_frames: metalfx(device, frames: true),
         signs: temporal_signs(),
+        timed_part: (env.get("AIL_3D_TEMPORAL_PART") else "").to_int() else 0,
     )
 
 ## Whether `device` is an Apple GPU, which shades a tile at a time in memory on
@@ -2392,11 +2397,12 @@ fn metalfx(device int, frames bool = false) bool
 
 ## By which sign the shake's two numbers and the motion picture are told to
 ## MetalFX's temporal scaler (std.gfx3d.105): `AIL_3D_TEMPORAL_SIGNS`, three
-## of `+` and `-`, for measuring; "-+-" without it.
+## of `+` and `-`, for measuring; "+--" without it, which the M2 showed to
+## be MetalFX's meaning.
 fn temporal_signs() List[float]
     asked := env.get("AIL_3D_TEMPORAL_SIGNS") else ""
     if asked.len() != 3
-        return [-1.0, 1.0, -1.0]
+        return [1.0, -1.0, -1.0]
     [if c == '+' then 1.0 else -1.0 for c in asked.chars()]
 
 ## Sets the float property `key` of an Objective-C object by its name: this
@@ -4989,11 +4995,12 @@ fn Metal.run(
         msg1(self.scaler, "setOutputTexture:", out)
         if across
             fresh := cut or self.timed_fresh
-            self.encode_moved(command, scene.moved_block(
-                if fresh then none else self.timed_vp,
-                self.w,
-                self.h,
-            ))
+            if self.timed_part < 2
+                self.encode_moved(command, scene.moved_block(
+                    if fresh then none else self.timed_vp,
+                    self.w,
+                    self.h,
+                ))
             msg1(self.scaler, "setDepthTexture:", self.moves_deep)
             msg1(self.scaler, "setMotionTexture:", self.moves)
             # The frame was drawn `sx` to the right and `sy` up.
@@ -5008,7 +5015,8 @@ fn Metal.run(
             self.timed_fresh = false
             self.timed_count += 1
             self.timed_vp = scene.camera.view_proj
-        msg1(self.scaler, "encodeToCommandBuffer:", command)
+        if not across or self.timed_part == 0
+            msg1(self.scaler, "encodeToCommandBuffer:", command)
         if self.large != 0
             blit := msg0(command, "blitCommandEncoder")
             msg2(blit, "copyFromTexture:toTexture:", self.large, target)

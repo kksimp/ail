@@ -55,5 +55,9 @@ frame before. Issue 3477 asks for it on the M2.
 - Still to come, each measured first: the motion of things that move, and a
   frame drawn with one sample a pixel for the scaler, which is where the time
   comes back.
-- `AIL_3D_TEMPORAL_SIGNS` (three of `+` and `-`) tells MetalFX the shake and
-  the motion with other signs, for measuring on a real GPU.
+- MetalFX is told the shake as the place the frame was sampled at, to the
+  right and down (the camera's shift to the right as it is, its shift up
+  with the other sign), and the motion as where the surface came from (the
+  motion picture times -1): the M2 showed these to be its meaning, the only
+  signs of five tried that beat the single-frame enlarger standing and
+  turning. `AIL_3D_TEMPORAL_SIGNS` (three of `+` and `-`) tries others.

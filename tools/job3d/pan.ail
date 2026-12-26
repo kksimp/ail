@@ -2,7 +2,13 @@
 ## std.gfx3d.65): a fence, bare branches, strands of hair and leaves with
 ## holes, under a camera that stands and then turns slowly. Flicker and trails
 ## on thin things are what decide whether a game can use it.
-##   ail run tools/job3d/pan.ail FOLDER [WIDTH HEIGHT FACTOR FRAMES]
+##   ail run tools/job3d/pan.ail FOLDER [WIDTH HEIGHT FACTOR FRAMES [heavy]]
+## With `heavy` the scene is dear for each pixel: the sun's shadows, 16 lamps
+## (two casting shadows) and a material on every item. A box walks across in
+## front of the fence while the camera turns, to show a trail if there is one.
+## It also says the time from frame to frame as a window has it, drawn into
+## shared surfaces with the next frame recorded while the GPU draws the last
+## (std.gfx3d.64): for the full size and for each way of enlarging.
 ## The view is WIDTH by HEIGHT (1920 by 1080) and the scene is drawn FACTOR
 ## (1.5) times smaller each way. For each way of enlarging it says the GPU's
 ## time a frame, how far the pictures are from the scene drawn at the view's
@@ -14,9 +20,11 @@
 use std.env
 use std.fs
 use std.gfx3d
+use std.gfx3d.metal
 use std.gfx3d.render
 use std.image
 use std.image.png
+use std.time
 
 ## The same numbers on every run.
 struct Rng
@@ -118,7 +126,60 @@ fn things(mut r render.Renderer) List[gfx3d.Instance] ! image.ImageError
             texture: leaves,
             cutoff: 0.5,
         ))
+    # Last: a box that walks (`walk`).
+    items.push(gfx3d.Instance(
+        mesh: cube,
+        at: gfx3d.v3(-3.0, 0.9, -1.2),
+        color: 0xc04030,
+        scale: gfx3d.v3(0.35, 1.8, 0.35),
+    ))
     items
+
+## The scene of frame `n`: the camera, and the box 4 cm on each frame.
+fn walk(mut scene gfx3d.Scene, n int, w int, h int)
+    scene.camera = camera_at(n, w, h)
+    last := scene.items.len() - 1
+    scene.items[last].at = gfx3d.v3(-3.0 + n.max(0).to_float() * 0.04, 0.9, -1.2)
+
+## The middle of `values`.
+fn middle(values List[float]) float
+    if values.len() == 0
+        return 0.0
+    mut sorted := values
+    sorted.sort()
+    sorted[sorted.len() / 2]
+
+## The time from frame to frame as a window has it: `frames` frames turning,
+## each into the next of three shared surfaces of the view's size, handed to
+## the GPU while the next is recorded. The middle, in milliseconds.
+fn window_time(
+    mut r render.Renderer,
+    mut scene gfx3d.Scene,
+    targets List[metal.Shared],
+    dw int,
+    dh int,
+    w int,
+    h int,
+    frames int,
+    over bool,
+) float ! render.RenderError
+    mut spent := List[float]()
+    for n in 0..frames
+        walk(mut scene, n, w, h)
+        start := time.mono_ns()
+        r.render_shared(
+            scene,
+            dw,
+            dh,
+            targets[n % targets.len()],
+            ahead: true,
+            over_frames: over,
+            cut: n == 0,
+        )?
+        if n >= 8
+            spent.push((time.mono_ns() - start).to_float() / 1000000.0)
+    # The last frame is waited for by the next draw.
+    middle(spent)
 
 ## The camera of frame `n`: it stands for `n` below 0 and then turns 0.15
 ## degrees a frame while it walks a centimetre.
@@ -161,20 +222,53 @@ fn main() ! render.RenderError
     h := if args.len() > 2 then (args[2].to_int() else 1080) else 1080
     factor := if args.len() > 3 then (args[3].to_float() else 1.5) else 1.5
     frames := if args.len() > 4 then (args[4].to_int() else 48) else 48
+    heavy := args.len() > 5 and args[5] == "heavy"
     dw := (w.to_float() / factor).round().to_int()
     dh := (h.to_float() / factor).round().to_int()
     fs.make_dir(folder) else _
         print("cannot make {folder}")
         return
     mut r := render.open()
-    items := things(mut r) else err
+    mut items := things(mut r) else err
         print("pan: {err.why}")
         return
+    if heavy
+        for k in 0..items.len()
+            items[k].metal = if k % 3 == 0 then 0.8 else 0.0
+            items[k].rough = if k % 3 == 0 then 0.3 else 0.6
     print("pan: {r.backend()}, {dw}x{dh} to {w}x{h}, {frames} frames, {items.len()} items")
     print("enlarging each frame alone {r.can_upscale()}, over frames {r.can_upscale_frames()}")
     if not r.can_upscale()
         return
     mut scene := gfx3d.scene(camera_at(-1, w, h), items, 0x8fb4d8)
+    if heavy
+        mut lamps := List[gfx3d.PointLight]()
+        for k in 0..16
+            lamps.push(gfx3d.PointLight(
+                at: gfx3d.v3(
+                    (k % 8 - 4).to_float() * 2.2 + 1.0,
+                    1.8 + (k % 3).to_float() * 0.5,
+                    1.0 - (k / 8).to_float() * 5.0,
+                ),
+                color: if k % 2 == 0 then 0xffc080 else 0xa0c0ff,
+                strength: 1.4,
+                reach: 7.0,
+            ))
+        scene.light = gfx3d.Light(
+            dir: gfx3d.v3(-0.4, -1.0, -0.3).unit(),
+            ambient: 0.25,
+            diffuse: 0.8,
+            shadows: true,
+            points: lamps,
+            lamp_shadows: 2,
+        )
+    # As a window has it: the full size, then each way of enlarging.
+    mut targets := List[metal.Shared]()
+    for _ in 0..3
+        made := r.shared(w, h) else break
+        targets.push(made)
+    if targets.len() == 3
+        print("full: in a window {window_time(mut r, mut scene, targets, w, h, w, h, frames, false)?:.2} ms a frame")
     for over in [false, true]
         if over and not r.can_upscale_frames()
             continue
@@ -182,8 +276,10 @@ fn main() ! render.RenderError
         # The GPU's time, with nothing between the frames.
         mut gpu := 0.0
         mut timed := 0
+        if targets.len() == 3
+            print("{name}: in a window {window_time(mut r, mut scene, targets, dw, dh, w, h, frames, over)?:.2} ms a frame")
         for n in 0..frames
-            scene.camera = camera_at(n, w, h)
+            walk(mut scene, n, w, h)
             _ := r.render_enlarged(scene, dw, dh, w, h, over_frames: over, cut: n == 0)?
             if n >= 8
                 if cost := r.timings()
@@ -192,7 +288,7 @@ fn main() ! render.RenderError
         print("{name}: gpu {gpu / timed.max(1).to_float():.2} ms a frame while turning")
         # Standing: how near the full picture it comes, and how much it changes
         # from frame to frame with nothing moving.
-        scene.camera = camera_at(-1, w, h)
+        walk(mut scene, -1, w, h)
         full := r.render(scene, w, h)?
         mut last := r.render_enlarged(scene, dw, dh, w, h, over_frames: over, cut: true)?
         mut flicker := 0.0
@@ -212,7 +308,7 @@ fn main() ! render.RenderError
         mut sum := 0.0
         mut most := 0.0
         for n in 0..frames
-            scene.camera = camera_at(n, w, h)
+            walk(mut scene, n, w, h)
             now := r.render_enlarged(scene, dw, dh, w, h, over_frames: over, cut: n == 0)?
             whole := r.render(scene, w, h)?
             if n >= 8
