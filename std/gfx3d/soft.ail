@@ -2011,6 +2011,16 @@ fn unprojected(block List[float], x int, y int, d float, shift float = 0.5) gfx3
     qw := block[3] * nx + block[7] * ny + block[11] * d + block[15]
     gfx3d.v3(qx / qw, qy / qw, qz / qw)
 
+## `unprojected` for a place in the picture that need not be a pixel's middle.
+fn unprojected_at(block List[float], fx float, fy float, d float) gfx3d.Vec3
+    nx := fx / block[18] * 2.0 - 1.0
+    ny := 1.0 - fy / block[19] * 2.0
+    qx := block[0] * nx + block[4] * ny + block[8] * d + block[12]
+    qy := block[1] * nx + block[5] * ny + block[9] * d + block[13]
+    qz := block[2] * nx + block[6] * ny + block[10] * d + block[14]
+    qw := block[3] * nx + block[7] * ny + block[11] * d + block[15]
+    gfx3d.v3(qx / qw, qy / qw, qz / qw)
+
 ## How much of its light the pixel `x`, `y` keeps (std.gfx3d.45), from the
 ## depths of the picture alone: 1 for the background.
 fn open_share(
@@ -2056,23 +2066,24 @@ fn open_share(
         return 1.0
     n := turned.times(1.0 / size)
     turn := gfx3d.occlusion_turn(turn_x, turn_y)
-    mut shade := ring_shade(
-        depth,
-        block,
-        ring,
-        w,
-        h,
-        x,
-        y,
-        p,
-        n,
-        per,
-        radius,
-        block[17],
-        turn,
-        0.0,
-        n,
-    )
+    mut shade := if block[23] > 0.0
+        horizon_shade(
+            depth,
+            block,
+            w,
+            h,
+            x,
+            y,
+            p,
+            n,
+            radius,
+            block[17],
+            reach,
+            turn,
+            gfx3d.horizon_start(turn_x, turn_y),
+        ) * fade
+    else
+        ring_shade(depth, block, ring, w, h, x, y, p, n, per, radius, block[17], turn, 0.0, n)
     if block[20] > 0.0
         # The tighter shade where things touch (std.gfx3d.61).
         # What stands on a floor hides its own underside, so what is seen
@@ -2097,6 +2108,83 @@ fn open_share(
             along_view,
         )
     1.0 - shade.max(0.0).min(1.0)
+
+## The light the place `p` at pixel `x`, `y` with normal `n` loses to what
+## rises above its horizon (std.gfx3d.91), at `strength`: along
+## `gfx3d.HORIZON_SLICES` lines through the pixel, the first at half of `turn`,
+## the highest place within `radius` each way, `gfx3d.HORIZON_STEPS` places a
+## side out to `reach` pixels, and `gfx3d.horizon_open` of the two, as a
+## share of `gfx3d.horizon_whole`.
+fn horizon_shade(
+    depth List[float],
+    block List[float],
+    w int,
+    h int,
+    x int,
+    y int,
+    p gfx3d.Vec3,
+    n gfx3d.Vec3,
+    radius float,
+    strength float,
+    reach float,
+    turn float,
+    start float,
+) float
+    cx := x.to_float() + 0.5
+    cy := y.to_float() + 0.5
+    d := depth[y * w + x]
+    from := p.minus(unprojected_at(block, cx, cy, 0.0))
+    long := from.length()
+    if not (long > 0.0)
+        return 0.0
+    # Towards the eye.
+    v := from.times(-1.0 / long)
+    mut open := 0.0
+    mut whole := 0.0
+    for s in 0..gfx3d.HORIZON_SLICES
+        angle := turn * 0.5 + s.to_float() * 3.14159265 / gfx3d.HORIZON_SLICES.to_float()
+        ax := angle.cos()
+        ay := angle.sin()
+        # The line's direction in the world, square to the line of sight.
+        along := unprojected_at(block, cx + ax, cy + ay, d).minus(p)
+        level := along.minus(v.times(along.dot(v)))
+        size := level.length()
+        if not (size > 0.0)
+            continue
+        side := level.times(1.0 / size)
+        # The normal as the line's plane has it, and its angle from the eye.
+        axis := side.cross(v)
+        inside := n.minus(axis.times(n.dot(axis)))
+        weight := inside.length()
+        if not (weight > 0.0)
+            continue
+        cos_n := (inside.dot(v) / weight).max(-1.0).min(1.0)
+        lean := if inside.dot(side) < 0.0 then 0.0 -
+            gfx3d.horizon_angle(cos_n) else gfx3d.horizon_angle(cos_n)
+        mut tops := [(lean + 1.57079633).cos(), (lean - 1.57079633).cos()]
+        for way in 0..2
+            sign := if way == 0 then 1.0 else -1.0
+            low := tops[way]
+            for j in 0..gfx3d.HORIZON_STEPS
+                t := gfx3d.horizon_step(j, reach, start: start) * sign
+                tx := (cx + ax * t).floor().to_int()
+                ty := (cy + ay * t).floor().to_int()
+                if tx < 0 or ty < 0 or tx >= w or ty >= h
+                    continue
+                there := depth[ty * w + tx]
+                if there >= 1.0
+                    continue
+                seen := unprojected(block, tx, ty, there).minus(p)
+                far := seen.length()
+                if not (far > 0.0)
+                    continue
+                near := ((radius - far) / (gfx3d.HORIZON_FALL * radius)).max(0.0).min(1.0)
+                tops[way] = tops[way].max(low + (seen.dot(v) / far - low) * near)
+        open += gfx3d.horizon_open(weight, lean, tops[0], tops[1])
+        whole += gfx3d.horizon_whole(weight, lean)
+    if not (whole > 0.0)
+        return 0.0
+    (1.0 - open / whole).max(0.0) * strength
 
 ## How much of what lies within `radius` of the place `p`, at pixel `x`, `y`
 ## with normal `n`, rises in front of it: the shade of one ring of
