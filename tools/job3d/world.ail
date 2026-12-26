@@ -40,6 +40,7 @@
 ## the shaders of every effect.
 use std.gc
 use std.gfx3d
+use std.gfx3d.metal
 use std.gfx3d.render
 use std.image
 use std.mem
@@ -134,8 +135,15 @@ fn frame(
     dst *u8,
     out_w int = 0,
     out_h int = 0,
+    targets List[metal.Shared] = [],
+    turn int = 0,
 ) float ! render.RenderError
     start := time.mono_ns()
+    if targets.len() > 0
+        # As a window's frame: into a shared surface, enlarged on the card
+        # when the surface is larger, the next recorded while it is drawn.
+        r.render_shared(scene, w, h, targets[turn % targets.len()], ahead: true)?
+        return (time.mono_ns() - start).to_float() / 1000000.0
     if out_w > 0
         # Enlarged by the renderer (std.gfx3d.99); the picture is not kept.
         _ := r.render_enlarged(scene, w, h, out_w, out_h)?
@@ -450,6 +458,18 @@ fn main() ! render.RenderError
                 casts: false,
                 veil: scene.veils.len() - 1,
             ))
+    # `AIL_WORLD_SHARED=ahead` (a Mac): frames go to three shared surfaces of
+    # the size shown, with no copy back; `frame on the clock` is then the time
+    # between a window's frames.
+    mut targets := List[metal.Shared]()
+    if (env.get("AIL_WORLD_SHARED") else "") == "ahead"
+        for _ in 0..3
+            made := r.shared(
+                (if grow_w > 0 then grow_w else w),
+                (if grow_h > 0 then grow_h else h),
+            ) else break
+            targets.push(made)
+        print("into {targets.len()} shared surfaces")
     unsafe
         dst := mem.alloc(w * h * 4, 0.to_u8())
         for f in 0..frames + 1
@@ -476,7 +496,17 @@ fn main() ! render.RenderError
                             * (f.to_float() * 0.37 + k.to_float()).sin()
             # As a game does: the scene is kept, and only its camera moves.
             scene.camera = gfx3d.camera(eye, target, 60.0, w.to_float() / h.to_float())
-            spent := frame(mut r, scene, w, h, dst, out_w: grow_w, out_h: grow_h)?
+            spent := frame(
+                mut r,
+                scene,
+                w,
+                h,
+                dst,
+                out_w: grow_w,
+                out_h: grow_h,
+                targets: targets,
+                turn: f,
+            )?
             most = most.max(held_mb())
             if f == 0
                 first = spent
