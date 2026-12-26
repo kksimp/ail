@@ -1445,6 +1445,36 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
     print("reflections: {glassy_apart} of 65536 pixels differ from the processor's {glassy_apart < 2500}")
     print("reflections change the picture: {mirrored > 200}")
     game.mirror_frame = none
+    # And the sun's contact shadows (std.gfx3d.90), with a low sun and no
+    # shadow map: a walk through the frame before, so the third frame is the
+    # one to compare.
+    high := game.light.dir
+    game.light.dir = gfx3d.v3(-0.7, -0.6, -0.3).unit()
+    game.light.shadows = false
+    mut bare := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        bare = gpu.render(game, 256, 256)?
+    game.light.contact = 0.6
+    mut walked := gpu.render(game, 256, 256)?
+    mut walked_there := cpu.render(game, 256, 256)?
+    for _ in 0..2
+        walked = gpu.render(game, 256, 256)?
+        walked_there = cpu.render(game, 256, 256)?
+    mut walked_apart := 0
+    mut touched := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(walked.pixel(x, y), walked_there.pixel(x, y))
+                walked_apart += 1
+            if walked.pixel(x, y) != bare.pixel(x, y)
+                touched += 1
+    print("contact shadows: {walked_apart} of 65536 pixels differ from the processor's {walked_apart < 2500}")
+    print("contact shadows change the picture: {touched > 100}")
+    if touched <= 100
+        print("  {touched} pixels changed")
+    game.light.contact = 0.0
+    game.light.dir = high
+    game.light.shadows = true
     # And the rain kept off what lies under the boxes (std.gfx3d.85).
     game.rain_cover = gfx3d.RainCover(size: 24.0)
     print("rain cover: on {game.covered()}")

@@ -2287,6 +2287,60 @@ fn main()
     print(gfx3d.halo_march(gfx3d.v3(4.0, 2.0, 9.0), way, 30.0, down))
 ```
 
+**std.gfx3d.90** — `Light.contact`, 0 by default, gives the sun the small
+shadows its map cannot hold, as of a stone, a collar or a blade of grass
+(contact shadows). A pixel of a solid item that faces the sun and that the
+shadow map leaves lit walks `contact` world units, under `CONTACT_REACH`
+(4), from its place towards the sun, through the depths of the frame before
+with the camera matrix that frame was drawn with (std.gfx3d.84). The walk
+asks one place for each pixel it covers in that frame, `contact_steps` (8)
+at most and `CONTACT_MOST` (16) at the very most, at `((i + start) / n)²`
+of the walk, `start` being `shaft_start` of the pixel (std.gfx3d.62): the
+places lie closest where the walk begins. The first place that lies more
+than `0.004 + CONTACT_SKIN (0.004) * far` and less than `contact *
+CONTACT_THICK (0.25) + CONTACT_DEEP (0.01) * far` behind what the frame
+showed there, `far` its distance from that camera, and where the walk is
+more than `far * MIRROR_CLEAR / (2 h)` (1 pixel of a frame `h` high) above
+the surface it left, puts the pixel in shadow: the sun's light and its
+highlight are multiplied by `1 - much * contact_end(t)`, `contact_end`
+being 1 less a smooth step of the place `t` along the walk from
+`CONTACT_END` (0.6) to 1. `much`, from `contact_places`, is a smooth step
+of the pixels the walk covers from `CONTACT_LEAST` (1.5) to `CONTACT_FULL`
+(3): a surface so far that the walk covers under 1.5 pixels asks nothing,
+and the shadow comes in smoothly as it nears. A place outside the frame ends
+the walk. Nothing is shaded where a camera of that frame was behind either
+end of the walk, or where that frame did not show the pixel's own place:
+where its depth there differs by more than `0.01 + CONTACT_SAME (0.01) *
+far`, as behind something that has moved away or at the edge a turning
+camera has just brought in. Only the sun is shaded, not ambient light,
+lamps or what is mirrored; light that comes through a leaf from behind
+(std.gfx3d.55) is not; veils (std.gfx3d.68) are not. There is no frame
+before on the first frame, after the size changes and after a frame drawn
+without `contact` or `mirror_frame`: those frames have no contact shadows.
+`light.contact_walk()` is 0 when it is off, which it also is at
+`contact_steps` under 1 and without sun (`diffuse` 0), and else the steps
+plus an eighth of the length: the last number of `Scene.mirror_block`,
+which with `contact` alone has a `reach` of 0. A scene without it is drawn
+by shaders without this code (`EXTRA_CONTACT`) and keeps no depths, as
+before to the bit. With it the frame's depths are kept as for ambient
+occlusion (std.gfx3d.45), and a cut-out's depth is exact (std.gfx3d.25).
+The renderers agree as closely as on the mirrored frame. *(ADR 1801)*
+
+```ail rules=std.gfx3d.90
+use std.gfx3d
+
+fn main()
+    mut sun := gfx3d.Light(dir: gfx3d.v3(-0.5, -0.7, -0.3), ambient: 0.3, diffuse: 0.9)
+    print(sun.contact_walk())
+    sun.contact = 0.4
+    sun.contact_steps = 12
+    print(sun.contact_walk())
+    print(gfx3d.contact_places(sun.contact_walk(), 1.0).0)
+    print(gfx3d.contact_places(sun.contact_walk(), 7.5).0)
+    print(gfx3d.contact_places(sun.contact_walk(), 90.0).0)
+    print(gfx3d.contact_end(0.25))
+```
+
 **std.gfx3d.73** — `renderer.set_load_limit(ms)` sets the most milliseconds
 of a frame that go to handing new meshes to the GPU. With the limit 0, as at
 the start, a frame first hands over every mesh added since the last one. With a

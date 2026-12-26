@@ -1995,12 +1995,18 @@ fn Vulkan.overlay_last(mut self, target Target) ! VulkanError
 ## of its colors, with the camera matrix it was drawn with. Its depths are
 ## the picture the passes between its parts made.
 fn Vulkan.glass_frame(mut self, scene gfx3d.Scene, target Target) ! VulkanError
-    if scene.mirror_frame == none
-        # A frame drawn without it is not mirrored later.
-        self.glass_vp = none
-        return
     w := target.w
     h := target.h
+    if scene.mirror_frame == none
+        # A frame drawn without it is not mirrored later. Contact shadows
+        # (std.gfx3d.90) walk through its depths alone, which the passes
+        # between its parts kept.
+        self.glass_vp = none
+        if scene.light.contact_walk() > 0.0
+            self.glass_w = w
+            self.glass_h = h
+            self.glass_vp = scene.shaken(self.smooth_count, w, h)
+        return
     if self.glass.len() != 3 or self.glass_w != w or self.glass_h != h
         self.drop_glass()
         # Usage: sampled 4 and transfer destination 2.
@@ -3184,6 +3190,7 @@ LIT_FULL := gfx3d.EXTRA_LAMP_SHADOWS
     + gfx3d.EXTRA_COVER
     + gfx3d.EXTRA_CONES
     + gfx3d.EXTRA_MANY
+    + gfx3d.EXTRA_CONTACT
 
 ## Where in `lit_sets` the set of `mask` is, added empty when it is new.
 fn Vulkan.lit_set(mut self, mask int) int
@@ -3921,7 +3928,8 @@ fn Vulkan.record(
         deep := self.cut_runs.len() > 0 and self.cut_ahead(scene, lamps)
         ## The frame mirrored in the next reads this frame's depth, so it gets
         ## the cut-outs' exact depth after their colors (`cut_exact`).
-        exact := self.cut_exact == 1 or (self.cut_exact < 0 and scene.mirror_frame != none)
+        exact := self.cut_exact == 1
+            or (self.cut_exact < 0 and (scene.mirror_frame != none or scene.light.contact_walk() > 0.0))
         # The order of the runs: as planned, but with those cut-outs' colors
         # together where the first of them stood, last to first.
         mut turn := List[int]()
@@ -6059,6 +6067,7 @@ fn Vulkan.post(mut self, scene gfx3d.Scene, target Target) Post? ! VulkanError
         or scene.veils_meet()
         or scene.smoothing != none
         or scene.mirror_frame != none
+        or scene.light.contact_walk() > 0.0
         or scene.focus_block(target.w, target.h) != none
         or scene.motion_block(self.moved_vp, target.w, target.h) != none
     lit := scene.bloom_block(target.w, target.h) != none

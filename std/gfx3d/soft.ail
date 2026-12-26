@@ -448,6 +448,16 @@ fn shade(
     mut lambert := light.diffuse * (if facing > 0.0 then facing else (0.0 - facing) * through)
     if map.len() > 0 and lambert > 0.0
         lambert = lambert * visible(map, slots, s, lambert)
+    if facing > 0.0 and lambert > 0.0 and glass.len() > 0 and glass[23] > 0.0
+        # The small shadows the map cannot hold (std.gfx3d.90).
+        lambert = lambert * contact_lit(
+            glass,
+            glass_depth,
+            at,
+            light.dir.times(-1.0),
+            facing,
+            start,
+        )
     sun := rgb_of(light.sun_color)
     sky := rgb_of(light.ambient_color)
     # A sky's light: less of it from below (std.gfx3d.44).
@@ -535,7 +545,7 @@ fn shade(
             seen = surroundings(cube, back, as_gloss)
             if grade != none
                 seen = gfx3d.v3(seen.x.pow(2.2), seen.y.pow(2.2), seen.z.pow(2.2))
-        if glass.len() > 0 and unit.dot(sight) > 0.0
+        if glass.len() > 0 and glass[16] > 0.0 and unit.dot(sight) > 0.0
             # What the frame before showed where the mirrored line of sight
             # meets it (std.gfx3d.84), in place of the surroundings.
             sharp := gfx3d.mirror_sharp(material, polish, rough)
@@ -628,6 +638,50 @@ fn glass_at(
     yi := y.to_int().min(h - 1)
     far := glass[20] * z / (1.0 + glass[21] * z)
     (xi, yi, gfx3d.depth_gap((glass[20], glass[21]), deep[yi * w + xi], z), far)
+
+## The share of the sun's light that reaches `from` past the small things
+## the frame before showed (std.gfx3d.90): 0 where a walk of
+## `Light.contact` units along `sunward`, the unit vector to the sun, goes
+## behind one of them, more where that is near the walk's end, 1 where it is
+## free, where the walk covers too few pixels, and where the frame before did
+## not show `from` itself. `facing` is how squarely the surface faces the sun
+## and `start`, from 0 to 1, where between two places the walk asks first; a
+## place counts once the walk is half of `MIRROR_CLEAR` pixels above the
+## surface, or a surface seen at a low angle shades itself. After the
+## screen-space shadows of Bend Studio's "Days Gone" (SIGGRAPH 2023), walked
+## in the main pass over one frame's delay; none of its code is used.
+fn contact_lit(
+    glass List[float],
+    deep List[float],
+    from gfx3d.Vec3,
+    sunward gfx3d.Vec3,
+    facing float,
+    start float,
+) float
+    walk := glass[23]
+    length := (walk - walk.floor()) * 8.0
+    a := clip_of(glass, from)
+    e := clip_of(glass, from.plus(sunward.times(length)))
+    if a.3 <= 0.05 or e.3 <= 0.05
+        return 1.0
+    x0, _, gap0, far0 := glass_at(glass, deep, a, e, 0.0)
+    if x0 < 0 or gap0.abs() > 0.01 + gfx3d.CONTACT_SAME * far0
+        return 1.0
+    dx := (e.0 / e.3 - a.0 / a.3) * 0.5 * glass[18]
+    dy := (e.1 / e.3 - a.1 / a.3) * 0.5 * glass[19]
+    places, much := gfx3d.contact_places(walk, (dx * dx + dy * dy).sqrt())
+    lift := length * facing
+    for i in 0..places
+        part := (i.to_float() + start) / places.to_float()
+        t := part * part
+        x, _, gap, far := glass_at(glass, deep, a, e, t)
+        if x < 0
+            break
+        if gap > 0.004 + gfx3d.CONTACT_SKIN * far
+            and gap < length * gfx3d.CONTACT_THICK + gfx3d.CONTACT_DEEP * far
+            and t * lift > far * glass[22] * 0.5
+            return 1.0 - much * gfx3d.contact_end(t)
+    1.0
 
 ## What the frame before showed where the line from `from` along `way`
 ## meets it, each channel from 0 to 1, and how much of it counts: 0 for a
@@ -1030,6 +1084,7 @@ fn fill_triangle(
                 or wetness > 0.0
                 or item.through > 0.0
                 or veil != none
+                or (glass.len() > 0 and glass[23] > 0.0)
                 sum := a.p.times(pa).plus(b.p.times(pb)).plus(c.p.times(pc))
                 at_world = sum.times(1.0 / (pa + pb + pc))
             # Water's ripples turn its normal (std.gfx3d.69).
