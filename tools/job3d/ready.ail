@@ -92,6 +92,19 @@ fn dress(mut scene gfx3d.Scene, what str, stem int, holes int)
 fn tinted(s gfx3d.Surface) gfx3d.Color
     gfx3d.Color(r: s.color.r, g: s.color.g * (0.5 + 0.5 * (s.at.y * 6.0).sin()), b: s.color.b)
 
+## How many pixels of two pictures differ, and the most a channel does.
+fn apart(a image.Image, b image.Image) str
+    mut count := 0
+    mut most := 0
+    for i in 0..a.width * a.height
+        mut off := 0
+        for k in i * 4..i * 4 + 4
+            off = off.max((a.pixels[k].to_int() - b.pixels[k].to_int()).abs())
+        if off > 0
+            count += 1
+        most = most.max(off)
+    "{count} of {a.width * a.height} pixels differ, by {most} at most"
+
 ## Each kind of item that has pipelines of its own, in one set of effects where
 ## `prepare` is told of it, so that no frame makes one, and in another where it
 ## is not: then the frames make them, and the picture is the same from the
@@ -162,9 +175,11 @@ fn kinds(mut r render.Renderer, floor int, stem int, holes int) bool ! render.Re
                 r.prepare(scene, W, H)?
             before, _ := r.pipelines_made()
             first := r.render(scene, W, H)?
-            for _ in 0..7
+            for n in 0..7
                 next := r.render(scene, W, H)?
-                same = same and next.pixels == first.pixels
+                if next.pixels != first.pixels
+                    print("  frame {n + 1} against the first: {apart(first, next)}")
+                    same = false
             after, _ := r.pipelines_made()
             if ahead
                 told = after == before
