@@ -834,6 +834,11 @@ fn check(code i32, what str) ! VulkanError
     if code.to_int() != 0
         return VulkanError(why: "std.gfx3d.10: {what} failed (VkResult {code.to_int()})")
 
+## A measurement's switch (kksimp/ail#3515): the scene's colour is worked out
+## once for 2 by 2 pixels, which is the most that choosing where could save.
+fn coarse() bool
+    (env.get("AIL_3D_SHADING_2X2") else "") == "1"
+
 fn loader_present() bool
     if (env.get("OS") else "") == "Windows_NT"
         root := env.get("SystemRoot") else "C:\\Windows"
@@ -1318,6 +1323,13 @@ fn make_pipeline(
     i64_at(a, 104, layout)
     i64_at(a, 112, render_pass)
     u32_at(a, 136, 0xFFFFFFFF)
+    if coarse() and kind != Kind.Map and kind != Kind.CutMap
+        # VkPipelineFragmentShadingRateStateCreateInfoKHR: one colour for 2 by
+        # 2 pixels, both combiners keep it.
+        rate := info(1000226001, 32)
+        u32_at(rate, 16, 2)
+        u32_at(rate, 20, 2)
+        i64_at(a, 8, rate)
     cell := rec(8)
     unsafe
         check(vkCreateGraphicsPipelines(device, 0, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
@@ -1756,11 +1768,23 @@ pub fn open() Vulkan ! VulkanError
         i64_at(device_info, 64, wanted_features)
     release(features)
     release(props)
+    if coarse()
+        # VK_KHR_fragment_shading_rate, which on Vulkan 1.1 needs
+        # create_renderpass2; its feature pipelineFragmentShadingRate. The
+        # switch is for measuring off screen, so no window extension.
+        names := name_list(["VK_KHR_create_renderpass2", "VK_KHR_fragment_shading_rate"])
+        u32_at(device_info, 48, 2)
+        i64_at(device_info, 56, names)
+        # VkPhysicalDeviceFragmentShadingRateFeaturesKHR.
+        asked := info(1000226003, 32)
+        u32_at(asked, 16, 1)
+        i64_at(device_info, 8, asked)
+        windows = false
     device_cell := rec(8)
     unsafe
         if not windows or vkCreateDevice(physical, device_info, 0, device_cell).to_int() != 0
             windows = false
-            u32_at(device_info, 48, 0)
+            u32_at(device_info, 48, if coarse() then 2 else 0)
             check(vkCreateDevice(physical, device_info, 0, device_cell), "vkCreateDevice")?
     device := take(device_cell)
     queue_cell := rec(8)
