@@ -64,7 +64,7 @@ pub error struct MetalError "{self.why}"
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; float4 lots; };
+    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; float4 lots; float4 finish[25]; };
     struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
     struct Skin \{ float4 joints; float4 weights; };
     struct Bent \{ float4 at; float3 n; };
@@ -103,6 +103,13 @@ SHADERS := """
         o.color = d.color;
         o.dir = float3(d.n0.w, d.n1.w, d.n2.w);
         o.tint = tint;
+        // The way strands run in the place of a color (std.gfx3d.119,
+        // gfx3d.STRAND_WAY): turned into the world for an item with a finish,
+        // whose shaders look for it, and white for any other.
+        if (tint.x > 8.0) \{
+            float3 way = tint - 16.0;
+            o.tint = d.mat.x > 15.5 ? d.n0.xyz * way.x + d.n1.xyz * way.y + d.n2.xyz * way.z + 16.0 : float3(1.0);
+        }
         o.sun = rgb_of(d.bones.y);
         o.ambient = (d.color.w - d.bones.w) * rgb_of(d.bones.z) + d.bones.w;
         return o;
@@ -146,7 +153,9 @@ SHADERS := """
                          device const packed_float3* tints [[buffer(8)]]) \{
         uint i = idx[vid];
         Bent b = bend(inst[iid], skin[i], bones, float3(p[i]), float3(n[i]));
-        return placed(inst[iid], f, b.at, b.n, float2(uv[i]), float3(tints[i]));
+        float3 tint = float3(tints[i]);
+        if (tint.x > 8.0) tint = bend(inst[iid], skin[i], bones, float3(p[i]), tint - 16.0).n + 16.0;
+        return placed(inst[iid], f, b.at, b.n, float2(uv[i]), tint);
     }
     vertex float4 map_v(uint vid [[vertex_id]], uint iid [[instance_id]],
                         device const packed_float3* p [[buffer(0)]],
@@ -216,6 +225,30 @@ SHADERS := """
         float whole = k * k * v * nl;
         return float2(whole * (1.0 - s), whole * s);
     }
+    // gfx3d.sheen_light (std.gfx3d.102): the share of a light from `l` that
+    // cloth's fibres add, for the nap `nap`.
+    static float sheen_light(float nap, float nl, float nv, float3 n, float3 l, float3 sight) \{
+        if (nl <= 0.0) return 0.0;
+        float nh = dot(n, normalize(l + sight));
+        float across = max(1.0 - nh * nh, 0.0001);
+        return (2.0 + nap) * pow(across, nap * 0.5) * nl * min(nl * 4.0, 1.0) * 0.125 / max(nl + nv - nl * nv, 0.001);
+    }
+    // gfx3d.strand_light (std.gfx3d.119): the shares of a light from `l` that
+    // strands along `t` send to the eye, in its color and in the hair's own.
+    static float2 strand_light(float power, float turn, float nl, float3 n, float3 t, float3 l, float3 sight) \{
+        float3 h = normalize(l + sight);
+        float2 tip = float2(0.1, -0.18) + turn;
+        float2 along = dot(t, h) + tip * dot(n, h);
+        float2 band = pow(clamp(1.0 - along * along / (1.0 + tip * tip), 0.0001, 1.0), float2(power * 0.5, power * 0.125));
+        return band * float2(0.2, 2.0) * (min(nl * 4.0, 1.0) * (0.25 + 0.75 * nl));
+    }
+    // gfx3d.sheen_loss: the share of the light on it that cloth's fibres
+    // send towards an eye at the cosine `nv`.
+    static float sheen_loss(float nap, float nv) \{
+        float q = sqrt(max(nap, 0.0));
+        float side = max(1.0 - min(abs(nv), 1.0), 0.0001);
+        return min((0.187 + 0.235 * q) * pow(side, 1.052 * q - 0.092) + 0.106 / max(nap, 1.0), 1.0);
+    }
     // gfx3d.material_around and material_share: the share of its surroundings
     // each channel of a material that rough mirrors, seen at the cosine `nv`.
     static float3 material_around(float rough, float nv, float3 lead) \{
@@ -226,6 +259,13 @@ SHADERS := """
         return (lead * ka + kb) * (1.0 + lead * (1.0 / max(ka + kb, 0.01) - 1.0));
     }
     // gfx3d.puddle_hash: whole numbers that stay under 31 bits.
+    // gfx3d.skin_wrap (std.gfx3d.92) for each channel of `wrap`: the cosine
+    // `facing` where it is `wrap` or more, falling smoothly to nothing at
+    // `wrap` past the edge of the light's shadow.
+    static float3 skin_wrap(float facing, float3 wrap) \{
+        float3 within = clamp(float3(facing), -wrap, wrap);
+        return saturate(facing) + ((within + wrap) * (within + wrap) / (4.0 * max(wrap, 1.0e-6)) - max(within, 0.0));
+    }
     static float puddle_hash(int ix, int iz) \{
         int n = (ix & 1023) + (iz & 1023) * 1024;
         n = (n * 1597 + 51749) & 0xFFFFF;
@@ -523,6 +563,12 @@ SHADERS := """
         float3 lit = float3(0.0);
         float3 added = float3(0.0);
         float3 mirrored = float3(0.0);
+        // What the surface's own color keeps of its light under cloth's
+        // shine (std.gfx3d.102).
+        float cloth_kept = 1.0;
+        // The soft edge of a cut-out (std.gfx3d.113, gfx3d.fringe_share): how
+        // much of it is drawn, before the picture's alpha counts.
+        float fringe = 0.0;
         float3 around_light = float3(0.0);
         float around_at = 1.0;
         // A material (std.gfx3d.81): mat.y is its roughness as -1 - rough.
@@ -538,8 +584,110 @@ SHADERS := """
         float through = float((maps >> 4) & 255) / 255.0;
         float sun_facing = -dot(n, in.dir);
         float lambert = max(0.0, sun_facing) + max(0.0, -sun_facing) * through;
+        // Finishes (std.gfx3d.89, gfx3d.finish_of): with one, mat.x is
+        // metal + 2 * (finish + 1) + 32 * (finish_over + 1). `wrap` is how
+        // far light wraps here (std.gfx3d.92, gfx3d.scatter_in): each
+        // finish's scatter by its share of the place, which the roughness
+        // map's red gives (gfx3d.finish_mask), and by how close the place
+        // is: lots.y over the distance is the pixels a metre covers.
+        float metal_held = in.mat.x;
+        float3 wrap = float3(0.0);
+        // How far towards a light the place is moved, for each unit that it
+        // faces away, before the light's shadow map is asked: the `thick`
+        // of each finish that scatters here (gfx3d.skin_in).
+        float sunk = 0.0;
+        // Cloth's shine here (std.gfx3d.102, gfx3d.sheen_in): its color and
+        // its nap, by the shares of the finishes that have one.
+        float3 sheen = float3(0.0);
+        float nap = 0.0;
+        float napped = 0.0;
+        // The shine of strands here (std.gfx3d.119, gfx3d.strand_in): how
+        // strong it is and gfx3d.strand_power.
+        float combed = 0.0;
+        float strand_power = 0.0;
+        if ((fx_set & 131072) != 0 && in.mat.x >= 16.0) \{
+            int both = int(in.mat.x * 0.0625);
+            metal_held = in.mat.x - 16.0 * float(both);
+            if (f.eye.w > 0.0) \{
+                float pixels = f.lots.y / max(length(f.eye.xyz - in.world), 0.1);
+                float red = (maps & 2) != 0 ? rough_held.r : 0.0;
+                int first = (both & 15) - 1;
+                int over = (both >> 4) - 1;
+                if (first >= 0) \{
+                    float4 one = f.finish[first * 3];
+                    float much = saturate((0.4765 - red) / 0.4765) * smoothstep(one.w * 0.5, one.w, pixels);
+                    fringe = f.finish[first * 3 + 1].y * smoothstep(one.w * 0.5, one.w, pixels);
+                    float3 part = one.rgb * much;
+                    wrap += part;
+                    if (part.r + part.g + part.b > 0.0) sunk += f.finish[first * 3 + 1].x;
+                    if ((fx_set & 16777216) != 0) \{
+                        float2 hair = f.finish[first * 3 + 1].zw;
+                        combed += much * hair.x;
+                        strand_power += much * hair.x * hair.y;
+                    }
+                    float4 cloth = f.finish[first * 3 + 2];
+                    if (cloth.w > 0.0) \{
+                        sheen += cloth.rgb * much;
+                        nap += cloth.w * much;
+                        napped += much;
+                    }
+                }
+                if (over >= 0) \{
+                    float4 one = f.finish[over * 3];
+                    float much = saturate((red - 0.5235) / 0.4765) * smoothstep(one.w * 0.5, one.w, pixels);
+                    float3 part = one.rgb * much;
+                    wrap += part;
+                    if (part.r + part.g + part.b > 0.0) sunk += f.finish[over * 3 + 1].x;
+                    if ((fx_set & 16777216) != 0) \{
+                        float2 hair = f.finish[over * 3 + 1].zw;
+                        combed += much * hair.x;
+                        strand_power += much * hair.x * hair.y;
+                    }
+                    float4 cloth = f.finish[over * 3 + 2];
+                    if (cloth.w > 0.0) \{
+                        sheen += cloth.rgb * much;
+                        nap += cloth.w * much;
+                        napped += much;
+                    }
+                }
+            }
+        }
+        nap /= max(napped, 0.000001);
+        // Which way they run, down the picture and square to the normal, and
+        // how far the roughness map's green tips their shine (gfx3d.strand_turn).
+        float3 strand = float3(0.0);
+        float strand_turn = 0.0;
+        float strand_kept = 1.0;
+        if ((fx_set & 16777216) != 0 && combed > 0.0) \{
+            strand_power /= combed;
+            float3 down = in.tint.x > 8.0 ? in.tint - 16.0
+                : (py * tx.x - px * ty.x) * sign(tx.x * ty.y - ty.x * tx.y);
+            strand = down - n * dot(n, down);
+            float len = length(strand);
+            if (len > 1.0e-20) strand /= len;
+            else combed = 0.0;
+            if ((maps & 2) != 0) \{
+                strand_turn = (roughness - 0.5) * 0.4;
+                // The map's alpha: how much of the shine is there.
+                combed *= rough_held.a;
+            }
+            // gfx3d.strand_kept, by the surface's brightest channel.
+            float3 own = in.color.rgb * sampled.rgb * (in.tint.x > 8.0 ? float3(1.0) : in.tint);
+            float most = saturate(max(own.r, max(own.g, own.b)));
+            strand_kept = (1.0 - most * most) * (1.0 - most * most);
+        }
+        bool haired = (fx_set & 16777216) != 0 && combed > 0.0;
+        bool sheened = sheen.r + sheen.g + sheen.b > 0.0;
+        if (sheened) \{
+            float3 towards = f.eye.w > 0.0 ? normalize(f.eye.xyz - in.world) : f.eye.xyz;
+            cloth_kept = 1.0 - max(sheen.r, max(sheen.g, sheen.b)) * sheen_loss(nap, dot(n, towards));
+        }
+        float widest = max(wrap.r, max(wrap.g, wrap.b));
+        float sun_strength = length(in.dir);
+        // The sun's light on skin begins past the edge of its shadow.
+        bool wrapped = widest > 0.0 && sun_strength > 0.0 && sun_facing > -widest * sun_strength;
         float share = 1.0;
-        if (f.flags.x > 0.0 && lambert > 0.0) \{
+        if (f.flags.x > 0.0 && (lambert > 0.0 || wrapped)) \{
             // The first square of the map that the place lies in, 8 texels
             // from its edge, else the last (std.gfx3d.43, gfx3d.shadow_slots).
             // The map's first row is at y = 1.
@@ -559,7 +707,10 @@ SHADERS := """
             int4 ends = int4(f.steps[k + 1]);
             int x = int(place.x);
             int y = int(place.y);
-            float deep = in.s.z * f.steps[k + 2].x + f.steps[k + 2].y;
+            // Skin's wrapped light is not kept off by the thing itself:
+            // finish[16].y is a metre towards the light in the map's depth.
+            float sun_away = sun_strength > 0.0 ? min(sun_facing / sun_strength, 0.0) : 0.0;
+            float deep = (in.s.z + sun_away * sunk * f.finish[24].y) * f.steps[k + 2].x + f.steps[k + 2].y;
             float near = min(deep, 1.0) - (0.0015 + 0.006 * max(1.0 - lambert, 0.0)) * f.steps[k + 2].z;
             // The 2 by 2 texels around the place: each of the 9 it may
             // touch by how much of it lies within them.
@@ -573,7 +724,12 @@ SHADERS := """
             share = seen * 0.25;
         }
         // A sky's light: less of it from below (std.gfx3d.44).
-        lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share);
+        lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share * cloth_kept);
+        if (wrapped) \{
+            // gfx3d.skin_wrap for each channel, in place of the cosine.
+            float3 round = skin_wrap(sun_facing / sun_strength, wrap) * sun_strength;
+            lit += in.sun * ((round - max(sun_facing, 0.0)) * (share * cloth_kept));
+        }
         // The surroundings' light from where the surface faces
         // (std.gfx3d.60): extra.x is how much, sky.z their blurriest copy.
         if ((fx_set & 8) != 0 && f.extra.x > 0.0 && f.sky.z >= 0.0) \{
@@ -581,14 +737,14 @@ SHADERS := """
             if (f.haze.w > 0.5) soft = pow(soft, float3(2.2));
             lit += soft * f.extra.x;
         }
-        float shine = in.mat.x;
+        float shine = metal_held;
         // gfx3d.look_code: a gloss, or -4 - gloss with kept normals.
         float gloss = in.mat.y < -3.75 ? -4.0 - in.mat.y : in.mat.y;
         // A material (std.gfx3d.81): mat.x is its metal and mat.y its
         // roughness as -1 - rough, or -2.5 - rough with kept normals. The
         // map's green scales the roughness, its blue the metal.
         if (material) \{
-            metal = shine;
+            metal = metal_held;
             coarse = (in.mat.y < -2.25 ? -2.5 : -1.0) - in.mat.y;
             if ((maps & 2) != 0) \{
                 float4 held = rough_held;
@@ -618,7 +774,7 @@ SHADERS := """
         int count = int(f.flags.z);
         // How many of the lamps cast shadows (std.gfx3d.58).
         int casting = int(f.sky.w);
-        if (count > 0 || shine > 0.0 || material) \{
+        if (count > 0 || shine > 0.0 || material || sheened || haired) \{
             float3 sight = f.eye.w > 0.0 ? normalize(f.eye.xyz - in.world) : f.eye.xyz;
             float seen_at = max(abs(dot(n, sight)), 0.0001);
             // With many lamps, only those of the place's cell
@@ -653,7 +809,7 @@ SHADERS := """
                 if (far >= reach || far <= 0.0) continue;
                 float3 l = to / far;
                 float facing = dot(n, l);
-                if (facing <= 0.0 && through <= 0.0) continue;
+                if (facing <= -widest && through <= 0.0) continue;
                 float fade = (1.0 - far / reach) * (1.0 - far / reach);
                 if ((fx_set & 32768) != 0) \{
                     // A cone of light (std.gfx3d.86, gfx3d.cone_share).
@@ -692,6 +848,8 @@ SHADERS := """
                         int x = int(st.x * float(side));
                         int y = int(st.y * float(side));
                         float bias = 2.0 * deep / float(side) * (1.0 + 3.0 * (1.0 - saturate(abs(facing)))) + 0.01;
+                        // Skin's wrapped light is not kept off by the thing itself.
+                        bias += min(max(-facing, 0.0) * sunk, far * 0.9) * deep / far;
                         float near = reach / (reach - 0.05) * (1.0 - 0.05 / max(deep - bias, 0.05));
                         float seen = 0.0;
                         for (int j = -1; j <= 1; j++)
@@ -701,11 +859,25 @@ SHADERS := """
                     }
                 }
                 float3 c = lamp.color.rgb * fade;
-                if (facing <= 0.0) \{
+                if (widest > 0.0) \{
+                    added += c * skin_wrap(facing, wrap);
+                    if (facing <= 0.0) \{
+                        added += c * (-facing * through);
+                        continue;
+                    }
+                } else if (facing <= 0.0) \{
                     added += c * (-facing * through);
                     continue;
+                } else \{
+                    added += c * facing;
                 }
-                added += c * facing;
+                if (sheened) mirrored += c * (sheen * sheen_light(nap, facing, seen_at, n, l, sight));
+                if (haired) \{
+                    // The band in the hair's own color counts as light on it.
+                    float2 both = strand_light(strand_power, strand_turn, facing, n, strand, l, sight) * combed;
+                    mirrored += c * both.x;
+                    added += c * (both.y * strand_kept);
+                }
                 if (material) \{
                     float2 both = material_light(rough_a, facing, seen_at, n, l, sight);
                     tinted += c * both.x;
@@ -714,6 +886,19 @@ SHADERS := """
                     float h = dot(n, normalize(l + sight));
                     if (h > 0.0) mirrored += c * shine * pow(h, gloss);
                 }
+            }
+            if (sheened && sun_facing > 0.0) \{
+                // Cloth's shine in the sun, as shadowed as its light.
+                float strength = length(in.dir);
+                mirrored += in.sun * (sheen * (sheen_light(nap, sun_facing / strength, seen_at, n, -in.dir / strength, sight)
+                                               * share * strength));
+            }
+            if (haired && sun_facing > 0.0) \{
+                float strength = length(in.dir);
+                float2 both = strand_light(strand_power, strand_turn, sun_facing / strength, n, strand, -in.dir / strength, sight)
+                              * (combed * share * strength);
+                mirrored += in.sun * both.x;
+                added += in.sun * (both.y * strand_kept);
             }
             if (material && sun_facing > 0.0) \{
                 // The sun's highlight on a material, as shadowed as its light.
@@ -775,7 +960,8 @@ SHADERS := """
             }
         }
         }
-        float3 base = in.color.rgb * sampled.rgb * in.tint;
+        float3 base = in.color.rgb * sampled.rgb;
+        if ((fx_set & 131072) == 0 || in.tint.x <= 8.0) base *= in.tint;
         if (!hole) \{ /*PAINT*/ }
         float left = (1.0 - 0.3 * wet) * (1.0 - 0.1 * puddle);
         float3 given = glows.sample(smooth_glows, in.uv).rgb;
@@ -790,6 +976,9 @@ SHADERS := """
             mirrored += lead * tinted + around_light * material_around(coarse, around_at, lead);
             left *= 1.0 - metal;
         }
+        // Cloth (std.gfx3d.102): what its fibres send to the eye of the
+        // lamps' light is taken from what the surface's own color gets.
+        added *= cloth_kept;
         float3 done = saturate(base * left * (lit + added) + mirrored + given);
         // Grade (std.gfx3d.39): haze.z is the exposure, haze.w the tone, 0 for
         // none, 1 clamp, 2 Reinhard, 3 filmic.
@@ -1531,7 +1720,7 @@ SHADERS := """
     }
     """
 
-FRAME_FLOATS := 236
+FRAME_FLOATS := 336
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
@@ -1569,8 +1758,8 @@ struct Coming
 ## draws any frame correctly, and those a set of pipelines is told apart by.
 ## Cut-outs are not among them: a solid item with no cut-off has its own
 ## pipeline already.
-FX_FULL := 131071
-FX_TOLD := 131071 - 256
+FX_FULL := 262143 + gfx3d.EXTRA_STRAND
+FX_TOLD := FX_FULL - 256
 
 ## The mesh pipelines whose shader has the code of only the effects in `mask`
 ## (`gfx3d.Scene.lit_extras`), so that a frame without an effect runs none of
@@ -1603,6 +1792,11 @@ pub struct Metal
     ## pipeline for meshes that bend, 0 before the first bent frame.
     whole_pso int
     bent_whole_pso int = 0
+    ## The pipelines of the soft edges of cut-outs (std.gfx3d.113), made for
+    ## the first frame that draws one: for the effects `fringe_mask`, a mesh
+    ## that does not bend and one that does.
+    fringe_psos List[int] = []
+    fringe_mask int = -1
     clear_pso int
     back_pso int
     depth int
@@ -2050,7 +2244,27 @@ pub fn library_source() str
             "bool hole = solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut);",
             "bool hole = false;",
         )
-    "{SHADERS}\n{whole}"
+    # `mesh_fringe_f`, the soft edge of a cut-out (std.gfx3d.113): the pixels
+    # its cutoff leaves out, each as see-through as its alpha is under the
+    # cutoff, and the pixels of its edge, of whose samples the first draw
+    # left some. A pixel all inside is thrown away, and not lit.
+    fringe := SHADERS
+        .slice(from, to)
+        .replace("fragment float4 mesh_f(", "fragment float4 mesh_fringe_f(")
+        .replace(
+            "bool hole = solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut);",
+            "bool hole = cut <= 0.0 || inside >= 1.0;",
+        )
+        .replace(
+            "if (hole) discard_fragment();",
+            "float edge_share = min(sampled.a / max(cut, 1.0e-6), 1.0) * fringe;\n        if (hole || edge_share <= 0.0) discard_fragment();",
+        )
+        .replace(
+            "return float4(done, solid ? (cut > 0.0 ? inside : 1.0) : f.flags.w);",
+            "return float4(done, edge_share);",
+        )
+    # `mesh_whole_f` stays last: a test reads from it to the end.
+    "{SHADERS}\n{fringe}\n{whole}"
 
 ## The mesh shader `name` of `library` with the code of `effects` alone: the
 ## value of its function constant `fx_set`. MTLDataTypeInt is 29.
@@ -2080,12 +2294,14 @@ fn pipeline(
     covered bool = false,
     whole bool = false,
     veil bool = false,
-    effects int = 131071,
+    effects int = 17039359,
+    fringe bool = false,
 ) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
     vf := msg1(library, "newFunctionWithName:", ns_string(vertex))
     ff := if fragment == "mesh_f"
-        or fragment == "mesh_whole_f" then mesh_function(library, fragment, effects) else msg1(
+        or fragment == "mesh_whole_f"
+        or fragment == "mesh_fringe_f" then mesh_function(library, fragment, effects) else msg1(
             library,
             "newFunctionWithName:",
             ns_string(fragment),
@@ -2116,6 +2332,14 @@ fn pipeline(
         msg1(first, "setDestinationRGBBlendFactor:", 5)
         msg1(first, "setSourceAlphaBlendFactor:", 1)
         msg1(first, "setDestinationAlphaBlendFactor:", 5)
+    if fringe
+        # By the alpha the shader writes over what is behind (std.gfx3d.113);
+        # the frame's alpha stays: zero 0 of the new, one 1 of the old.
+        msg1(first, "setBlendingEnabled:", 1)
+        msg1(first, "setSourceRGBBlendFactor:", 4)
+        msg1(first, "setDestinationRGBBlendFactor:", 5)
+        msg1(first, "setSourceAlphaBlendFactor:", 0)
+        msg1(first, "setDestinationAlphaBlendFactor:", 1)
     unsafe
         err := mem.alloc(1, 0)
         err.write(0)
@@ -2700,13 +2924,7 @@ fn buffers_of(device int, mesh gfx3d.Mesh) Loaded
     Loaded(
         joints: joints,
         skin: skin,
-        colors: float_buffer(
-            device,
-            if mesh.colors.len() == mesh.positions.len() then mesh.colors else [
-                1.0
-                for _ in 0..limit * 3
-            ],
-        ),
+        colors: float_buffer(device, mesh.tints()),
         low: low,
         high: high,
         positions: float_buffer(device, mesh.positions),
@@ -3133,6 +3351,7 @@ fn frame_values(
     vp gfx3d.Mat4? = none,
     eye float = 1.0,
     glass List[float] = [],
+    tall float = 0.0,
 ) List[float]
     mut block := List[float]()
     block.extend((vp else scene.camera.view_proj).m)
@@ -3190,7 +3409,11 @@ fn frame_values(
     # Where the rain's square of the shadow map lies (std.gfx3d.85).
     block.extend(gfx3d.rain_slot(scene.rain_square(), flip: true))
     # Whether the lamps are found by cells (std.gfx3d.87).
-    block.extend([if scene.many() then 1.0 else 0.0, 0.0, 0.0, 0.0])
+    # lots.y: what gives the pixels a metre covers at a distance
+    # (std.gfx3d.89), then the finishes.
+    block.extend([if scene.many() then 1.0 else 0.0, scene.detail_scale(tall), 0.0, 0.0])
+    block.extend(scene.finish_block())
+    block.extend([scene.detail_scale(tall), gfx3d.sunk_scale(lm), 0.0, 0.0])
     block
 
 ## Copies the frame's instance records to a buffer the GPU reads.
@@ -3233,6 +3456,25 @@ pub fn Metal.add_shader(mut self, code List[int]) ! MetalError
         pipeline(self.device, library, "mesh_bent_v", "mesh_f", false, covered: true)?,
         pipeline(self.device, library, "mesh_bent_v", "mesh_f", true)?,
     ])
+
+## Makes `fringe_psos` for the effects `mask`.
+fn Metal.fringe_ready(mut self, mask int) ! MetalError
+    if self.fringe_mask == mask and self.fringe_psos.len() == 2
+        return
+    self.fringe_psos.clear()
+    for vertex in ["mesh_v", "mesh_bent_v"]
+        self.fringe_psos.push(
+            pipeline(
+                self.device,
+                self.library,
+                vertex,
+                "mesh_fringe_f",
+                false,
+                effects: mask,
+                fringe: true,
+            )?,
+        )
+    self.fringe_mask = mask
 
 ## Where in `lit_sets` the set of `mask` is, added empty when it is new.
 fn Metal.lit_set(mut self, mask int) int
@@ -4492,6 +4734,8 @@ fn Metal.run(
     self.hold_records(plan.records)?
     self.hold_bones(plan.joints)?
     self.choose_lit(scene)?
+    if scene.fringes()
+        self.fringe_ready(if self.lit_now >= 0 then self.lit_sets[self.lit_now].mask else FX_FULL)?
     records, groups := scene.sparks()
     self.hold_sparks(records)?
     c3 := time.mono_ns()
@@ -4568,6 +4812,7 @@ fn Metal.run(
                         last: last_copy,
                         vp: shaken,
                         eye: self.eye_used,
+                        tall: h.to_float(),
                     ))
                     enc = self.resume_main(command, pass_desc, resolve, scene, ptr, swap)
                     current = 0
@@ -4648,6 +4893,7 @@ fn Metal.run(
                     last: last_copy,
                     vp: shaken,
                     eye: self.eye_used,
+                    tall: h.to_float(),
                     glass: mirror,
                 ))
                 msg3(enc, "setVertexBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 3)
@@ -4680,13 +4926,95 @@ fn Metal.run(
                 last: last_copy,
                 vp: shaken,
                 eye: self.eye_used,
+                tall: h.to_float(),
             ))
             enc = self.resume_main(command, pass_desc, resolve, scene, ptr, swap)
+            written = -1.0
+            bound = unbound()
+        # The soft edges of cut-outs (std.gfx3d.113): those items once more,
+        # after everything else, the furthest first.
+        if scene.fringes() and self.fringe_psos.len() == 2
+            mut edges := List[int]()
+            mut depths := List[float]()
+            for k in 0..plan.main.len()
+                named := plan.main[k].item
+                if named < 0 or scene.fringe_of(named) <= 0.0
+                    continue
+                # One item alone that is too far for any of it.
+                if plan.main[k].count == 1 and scene.fringe_gone(named, h.to_float())
+                    continue
+                far := scene.camera.depth_of(scene.items[named].at)
+                mut to := edges.len()
+                edges.push(k)
+                depths.push(far)
+                while to > 0 and depths[to - 1] < far
+                    edges[to] = edges[to - 1]
+                    depths[to] = depths[to - 1]
+                    to -= 1
+                edges[to] = k
+                depths[to] = far
+            if edges.len() > 0
+                # Where nothing nearer is, and no depth written; both sides.
+                msg1(enc, "setDepthStencilState:", self.clear_depth)
+                msg1(enc, "setCullMode:", 0)
+                if written != 2.0
+                    written = 2.0
+                    put_floats(f, frame_values(
+                        scene,
+                        lm,
+                        swap,
+                        2.0,
+                        slots,
+                        last: last_copy,
+                        vp: shaken,
+                        eye: self.eye_used,
+                        tall: h.to_float(),
+                        glass: mirror,
+                    ))
+                    msg3(enc, "setVertexBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 3)
+                    msg3(enc, "setFragmentBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 0)
+            for k in edges
+                run := plan.main[k]
+                on := scene.items[run.item].mesh
+                send1(enc, self.hot.pipeline, self.fringe_psos[(if run.bends then 1 else 0)])
+                if run.bends and bound.skin != on
+                    bound.skin = on
+                    send3(enc, self.hot.buffer, self.loaded[on].skin, 0, 6)
+                    send3(enc, self.hot.buffer, self.bones, 0, 7)
+                white := self.textures[0]
+                self.pictured(enc, mut bound, 1, self.place_of(scene.items[run.item].texture))
+                self.pictured(enc, mut bound, 2, self.place_of(scene.items[run.item].normals))
+                self.pictured(enc, mut bound, 3, self.place_of(scene.items[run.item].roughness))
+                self.pictured(enc, mut bound, 4, self.place_of(scene.items[run.item].emissive))
+                self.plain(enc, mut bound, 5, white)
+                self.plain(enc, mut bound, 6, white)
+                self.plain(enc, mut bound, 7, white)
+                self.plain(enc, mut bound, 8, around)
+                if bound.mesh != on
+                    bound.mesh = on
+                    send3(enc, self.hot.buffer, self.loaded[on].positions, 0, 0)
+                    send3(enc, self.hot.buffer, self.loaded[on].normals, 0, 1)
+                    send3(enc, self.hot.buffer, self.loaded[on].indices, 0, 2)
+                    send3(enc, self.hot.buffer, self.loaded[on].uvs, 0, 4)
+                    send3(enc, self.hot.buffer, self.loaded[on].colors, 0, 8)
+                self.recorded(enc, mut bound)
+                send5(enc, self.hot.draw, 3, 0, self.loaded[on].count, run.count, run.first)
+                draws += 1
+                indices += self.loaded[on].count * run.count
         if groups.len() > 0
             right, up := scene.camera.axes()
             facing := pool_take(self.spare, 32)
             put_floats(facing, [right.x, right.y, right.z, 0.0, up.x, up.y, up.z, 0.0])
-            put_floats(f, frame_values(scene, lm, swap, 1.0, slots, vp: shaken, eye: self.eye_used))
+            put_floats(f, frame_values(
+                scene,
+                lm,
+                swap,
+                1.0,
+                slots,
+                vp: shaken,
+                eye: self.eye_used,
+                tall: h.to_float(),
+            ))
             msg1(enc, "setDepthStencilState:", self.clear_depth)
             msg1(enc, "setCullMode:", 0)
             msg3(enc, "setVertexBytes:length:atIndex:", address(facing), 32, 1)

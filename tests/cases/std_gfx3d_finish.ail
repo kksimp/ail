@@ -1,0 +1,76 @@
+## Finishes (std.gfx3d.89): the table items name, the number close and far
+## forms go by, and what an item's record holds for them.
+
+use std.gfx3d
+
+fn near_to(a float, b float) bool
+    (a - b).abs() < 1.0e-6 * (1.0 + b.abs())
+
+fn main()
+    # A camera with a right angle of view shows things 1 time larger, and
+    # half the tangent shows them twice as large.
+    square := gfx3d.camera(gfx3d.v3(0.0, 0.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 90.0, 1.0)
+    narrow := gfx3d.camera(gfx3d.v3(3.0, 4.0, 5.0), gfx3d.v3(0.0, 1.0, 0.0), 53.13010235415598, 1.7)
+    print("zoom {near_to(square.zoom(), 1.0)} {near_to(narrow.zoom(), 2.0)}")
+    # Pixels a metre: height * zoom / (2 * distance), times the quality, and
+    # the same wherever the place is in the view.
+    mut scene := gfx3d.Scene(
+        camera: square,
+        items: [],
+        light: gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 0.25, diffuse: 0.75),
+        background: 0,
+    )
+    ahead := scene.detail_at(gfx3d.v3(0.0, 0.0, 0.0), 1080.0)
+    aside := scene.detail_at(gfx3d.v3(3.0, 0.0, 1.0), 1080.0)
+    print("the camera alone {near_to(square.pixels_per_metre(gfx3d.v3(0.0, 0.0, 0.0), 1080.0), 108.0)}")
+    print("ahead {near_to(ahead, 108.0)} aside {near_to(aside, 108.0)}")
+    close := scene.detail_at(gfx3d.v3(0.0, 0.0, 4.0), 1080.0)
+    touching := scene.detail_at(gfx3d.v3(0.0, 0.0, 5.0), 1080.0)
+    print("close {near_to(close, 540.0)} no nearer than 0.1 {near_to(touching, 5400.0)}")
+    scene.quality = 0.5
+    print("half quality {near_to(scene.detail_at(gfx3d.v3(0.0, 0.0, 0.0), 1080.0), 54.0)}")
+    scene.camera = narrow
+    scene.quality = 1.0
+    far := scene.detail_at(gfx3d.v3(0.0, 1.0, 0.0), 720.0)
+    print("narrow {near_to(far, 720.0 * 2.0 / (2.0 * 43.0.sqrt()))}")
+    # A face 0.24 m tall, 1 m and 11 m from a walking camera of 62 degrees.
+    walk := gfx3d.camera(gfx3d.v3(0.0, 0.0, 0.0), gfx3d.v3(0.0, 0.0, -1.0), 62.0, 16.0 / 9.0)
+    scene.camera = walk
+    one := scene.detail_at(gfx3d.v3(0.0, 0.0, -1.0), 1080.0)
+    eleven := scene.detail_at(gfx3d.v3(0.0, 0.0, -11.0), 1080.0)
+    print("a face at 1 m {(one * 0.24).round()} pixels, at 11 m {(eleven * 0.24).round()}")
+    # The share of the close form: all from `near`, none at half of it.
+    skin := gfx3d.Finish()
+    print("share {gfx3d.finish_share(one, skin.near)} {gfx3d.finish_share(eleven, skin.near)} {gfx3d.finish_share(500.0, 500.0)} {gfx3d.finish_share(250.0, 500.0)} {gfx3d.finish_share(375.0, 500.0)}")
+    print("no near {gfx3d.finish_share(1.0, 0.0)}")
+    # The red of the roughness picture: the first finish low, plain in the
+    # middle (122 to 133 of 255), the second high.
+    for red in [0, 64, 121, 122, 127, 128, 133, 134, 191, 255]
+        low, high := gfx3d.finish_mask(red.to_float() / 255.0)
+        print("red {red}: {(low * 1000.0).round() / 1000.0} {(high * 1000.0).round() / 1000.0}")
+    # Which finishes an item has: only those the scene holds.
+    scene.finishes = [skin, gfx3d.Finish(near: 200.0)]
+    mesh := 0
+    plain := gfx3d.Instance(mesh: mesh, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xffffff)
+    mut head := plain
+    head.finish = 0
+    head.finish_over = 1
+    mut lost := plain
+    lost.finish = 2
+    lost.finish_over = -1
+    print("{scene.finishes_of(plain)} {scene.finishes_of(head)} {scene.finishes_of(lost)}")
+    print("material {plain.material()} {head.material()} {lost.material()}")
+    # The record's number and back, for every pair of finishes.
+    mut wrong := 0
+    for a in -1..gfx3d.MAX_FINISHES
+        for b in -1..gfx3d.MAX_FINISHES
+            for metal in [0.0, 0.25, 0.7, 1.0]
+                first := if a < 0 then none else a
+                over := if b < 0 then none else b
+                code := gfx3d.finish_code(metal, first, over)
+                # As a GPU holds it, in 32 bits.
+                m, f, o := gfx3d.finish_of(code.to_f32().to_float())
+                if (m - metal).abs() > 0.0001 or (f else -1) != a or (o else -1) != b
+                    wrong += 1
+    print("codes that do not come back: {wrong}")
+    print("no finish is the metal itself: {gfx3d.finish_code(0.7, none, none)}")
