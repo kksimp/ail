@@ -633,11 +633,7 @@ fn compile_fresh(file str, out str, target str, ms str, mb str, attach bool, gc 
         # No constant for an image: `m` is the program as it always was.
         finish_build(mut m, file, out, target)
         return
-    name := file.split("/").last() else file
-    ident := name.replace(".ail", "")
-    code := a64.generate(mut m, a64.MACOS)
-    image := image_make(code, ident)
-    list := if image.len() > 0 then obj.macho_with(code, ident, image) else obj.macho(code, ident)
+    list := image_link(mut m, file, target)
     exe := bytes.from_hex(obj.hex(list).replace("\n", "")) else
         io.eprint("error[native.build.3]: the native backend produced something other than hexadecimal")
         io.exit(2)
@@ -679,32 +675,49 @@ fn build_hex(path str, rt ast.Program?, std str, target str) !str
     mut m := lower_file_mode(path, rt, std, "", mode)?
     if not m.notes.contains(IMAGE_NOTE)
         return executable_hex(mut m, path, target)
-    name := path.split("/").last() else path
-    ident := name.replace(".ail", "")
-    code := a64.generate(mut m, a64.MACOS)
-    image := image_make(code, ident)
-    list := if image.len() > 0 then obj.macho_with(code, ident, image) else obj.macho(code, ident)
-    obj.hex(list)
+    obj.hex(image_link(mut m, path, target))
 
 ## The note the lowering leaves when the program can write a start-up image (`mir.IMAGE_ON`).
 IMAGE_NOTE := "image\tdump"
 
 ## Whether a build for `target` may keep its constants in a start-up image (ADR 1191): the image is made
-## by running the program's constants, so the target is this host's, and for now macOS only. Instrumented
+## by running the program's constants, so the target is this host's: macOS or Linux (ADR 1861). Instrumented
 ## and sanitized builds compute their constants at start-up, as does a build with `AIL_OPT_OFF=constimage`.
 fn image_on(target str) bool
-    if target != "aarch64-macos" or mir.opt_off("constimage")
+    if target.ends_with("-windows") or mir.opt_off("constimage")
         return false
     if (env.get("AIL_INSTRUMENT") else "") != "" or (env.get("AIL_SANITIZE") else "") != ""
         return false
     host_target() == target
+
+## The executable of `m`, the program at `file`, with its start-up image when it can write one.
+fn image_link(mut m mir.Module, file str, target str) List[u8]
+    name := file.split("/").last() else file
+    ident := name.replace(".ail", "")
+    code := match target
+        "x86_64-linux" => x64.generate(mut m)
+        "aarch64-linux" => a64.generate(mut m, a64.LINUX)
+        _ => a64.generate(mut m, a64.MACOS)
+    image_exe(code, ident, target, image_make(code, ident, target))
+
+## `code` linked with `image` in front of its globals; with an empty one it computes its constants at start-up. Such a
+## program looks for an image in the bytes before its globals. On macOS its code is there; in an ELF file there would be
+## no memory, so 16 zero bytes stand for none.
+fn image_exe(code codegen.Image, ident str, target str, image List[u8]) List[u8]
+    if target == "aarch64-macos"
+        return obj.macho_with(code, ident, image)
+    machine := if target == "x86_64-linux" then obj.X86_64 else obj.AARCH64
+    if image.len() > 0
+        return obj.elf_with(code, machine, image)
+    nothing := 0
+    obj.elf_with(code, machine, [nothing.to_u8() for _ in 0..16])
 
 ## The start-up image of the constants of the program `code`: the program is linked with the asking mark
 ## (`AILIMG00`) where its image would be, which makes it compute its constants, write the image to the file
 ## it is given and end; it is run once. Empty when there is none: a constant trapped, or held something the
 ## writer found was not laid out as its type says. The build then links the program with no image, and it
 ## computes the constants at start-up, as before; `AIL_IMAGE_WHY=1` prints the reason on standard error.
-fn image_make(code codegen.Image, ident str) List[u8]
+fn image_make(code codegen.Image, ident str, target str) List[u8]
     tmp := env.get("TMPDIR") else "/tmp"
     exe := path.join(tmp, "ail-image-{time.now_ms()}-{crypto.random_bytes(8).hex()}")
     to := "{exe}.img"
@@ -715,7 +728,7 @@ fn image_make(code codegen.Image, ident str) List[u8]
         ask.push(nothing.to_u8())
     for k in 0..8
         ask.push(mark[k].to_int().to_u8())
-    linked := obj.hex(obj.macho_with(code, ident, ask)).replace("\n", "")
+    linked := obj.hex(image_exe(code, ident, target, ask)).replace("\n", "")
     asker := bytes.from_hex(linked) else return image_none("can't link the image writer")
     fs.write_bytes(exe, asker) else return image_none("can't write {exe}")
     fs.set_mode(exe, 493) else

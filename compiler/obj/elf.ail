@@ -22,12 +22,19 @@ fn code_align(machine int) int
     if machine == X86_64 then 64 else 16
 
 pub fn elf(img codegen.Image, machine int) List[u8]
+    elf_with(img, machine, [])
+
+## `elf` with the start-up image `image` (ADR 1191, ADR 1861) at the front of the read-write segment, padded at its own
+## front to whole pages, so that it ends where the globals begin. Empty: there is none, and nothing is before them.
+pub fn elf_with(img codegen.Image, machine int, image List[u8]) List[u8]
     if img.imports.len() > 0
-        return elf_dynamic(img, machine)
+        return elf_dynamic(img, machine, image)
+    image_size := align_up(image.len(), PAGE)
     code_off := align_up(EHDR + 2 * PHDR, code_align(machine))
     data_off := align_up(code_off + img.code.len(), 16)
     size := data_off + img.data.len()
-    bss := align_up(BASE + size, PAGE)
+    rw := align_up(BASE + size, PAGE)
+    bss := rw + image_size
     code := link(img, BASE + code_off, BASE + data_off, bss)
     # The globals' segment is backed by zero bytes in the file, not by nothing: valgrind reads a program's symbols
     # (callgrind, memcheck traces) only once it has seen both a read-execute and a read-write mapping of the file
@@ -36,14 +43,18 @@ pub fn elf(img codegen.Image, machine int) List[u8]
     mut out := List[u8]()
     header(mut out, machine, BASE + code_off + img.entry)
     segment(mut out, 5, 0, BASE, size, size, PAGE)
-    segment(mut out, 6, rw_off, bss, 8 * img.globals, 8 * img.globals, rw_align(machine))
+    rw_size := image_size + 8 * img.globals
+    segment(mut out, 6, rw_off, rw, rw_size, rw_size, rw_align(machine))
     while out.len() < code_off
         out.push(0.to_u8())
     out.extend(code)
     while out.len() < data_off
         out.push(0.to_u8())
     out.extend(img.data)
-    while out.len() < rw_off + 8 * img.globals
+    while out.len() < rw_off + image_size - image.len()
+        out.push(0.to_u8())
+    out.extend(image)
+    while out.len() < rw_off + rw_size
         out.push(0.to_u8())
     symbols(mut out, img, BASE + code_off, code_off)
     out
@@ -172,7 +183,9 @@ fn cstr(s str) List[u8]
 ## which does not go through libc's start-up: the loader has already
 ## initialised libc. Only a program that calls an `extern c fn` outside the
 ## runtime's libc subset has imports, so every other program stays static.
-fn elf_dynamic(img codegen.Image, machine int) List[u8]
+## The start-up image `image` is the file-backed front of the second segment, as in `elf_with`.
+fn elf_dynamic(img codegen.Image, machine int, image List[u8]) List[u8]
+    image_size := align_up(image.len(), PAGE)
     nphdr := 6
     interp := cstr(interpreter(machine))
     nsym := img.imports.len() + 1
@@ -215,7 +228,9 @@ fn elf_dynamic(img codegen.Image, machine int) List[u8]
     code_off := align_up(dyn_off + dyn_len, code_align(machine))
     data_off := align_up(code_off + img.code.len(), 16)
     size := data_off + img.data.len()
-    bss := align_up(BASE + size, PAGE)
+    rw := align_up(BASE + size, PAGE)
+    bss := rw + image_size
+    rw_off := if image_size == 0 then 0 else align_up(size, PAGE)
     code := link(img, BASE + code_off, BASE + data_off, bss)
     glob_dat := if machine == AARCH64 then 1025 else 6
     mut out := List[u8]()
@@ -224,7 +239,8 @@ fn elf_dynamic(img codegen.Image, machine int) List[u8]
     phdr(mut out, 6, 4, EHDR, BASE + EHDR, nphdr * PHDR, nphdr * PHDR, 8)
     phdr(mut out, 3, 4, interp_off, BASE + interp_off, interp.len(), interp.len(), 1)
     segment(mut out, 5, 0, BASE, size, size, PAGE)
-    segment(mut out, 6, 0, bss, 0, 8 * (img.globals + img.imports.len()), PAGE)
+    rw_size := image_size + 8 * (img.globals + img.imports.len())
+    segment(mut out, 6, rw_off, rw, image_size, rw_size, PAGE)
     phdr(mut out, 2, 4, dyn_off, BASE + dyn_off, dyn_len, dyn_len, 8)
     phdr(mut out, 1685382481, 6, 0, 0, 0, 0, 16)
     while out.len() < interp_off
@@ -260,6 +276,10 @@ fn elf_dynamic(img codegen.Image, machine int) List[u8]
     while out.len() < data_off
         out.push(0.to_u8())
     out.extend(img.data)
+    if image_size > 0
+        while out.len() < rw_off + image_size - image.len()
+            out.push(0.to_u8())
+        out.extend(image)
     symbols(mut out, img, BASE + code_off, code_off)
     out
 

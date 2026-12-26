@@ -1,0 +1,107 @@
+# Computed constants that `ail build` keeps in the executable (ADR 1191, ADR 1861): every type an image holds, next to
+# constants it does not hold, read, compared, copied and changed while the collector runs. A constant must be the value
+# its expression gives, stay so when a copy of it is changed, and be the same in a build without an image.
+use std.unicode
+
+extern c "m" fn cbrt(x float) float
+
+struct Point
+    x float
+    y float
+
+struct Tree
+    name str
+    kids List[Tree]
+    tag int?
+
+enum Shape
+    Dot
+    Ring(r float, at Point)
+    Many(all List[Shape])
+
+fn squares(n int) List[int]
+    [i * i for i in 0..n]
+
+fn words(n int) List[str]
+    ["word {i}" for i in 0..n]
+
+fn tree(n int) Tree
+    if n == 0
+        return Tree(name: "leaf", kids: [], tag: none)
+    Tree(name: "node {n}", kids: [tree(n - 1), tree(n - 1)], tag: n)
+
+fn count(t Tree) int
+    mut c := t.tag else 1000
+    for k in t.kids
+        c += count(k)
+    c
+
+fn index(ws List[str]) Map[str, int]
+    mut m := Map[str, int]()
+    for i in 0..ws.len()
+        m[ws[i]] = i
+    m
+
+SQUARES := squares(5000)
+WORDS := words(300)
+SHARED := [WORDS[1], WORDS[1], "literal", "literal", ""]
+EMPTY := squares(0)
+NONE_YET := [n for n in WORDS if n == "nothing"]
+FLAGS := [i % 3 == 0 for i in 0..100]
+REALS := [if i == 3 then -0.0 elif i == 4 then 1.0 / 0.0 else i.to_float() / 7.0 for i in 0..50]
+POINTS := [Point(x: i.to_float(), y: -i.to_float()) for i in 0..64]
+TREE := tree(6)
+
+SHAPES := [
+    Shape.Dot,
+    Shape.Ring(r: 2.5, at: Point(x: 1.0, y: 2.0)),
+    Shape.Many(all: [Shape.Dot, Shape.Dot]),
+]
+
+MAYBE := [if i % 2 == 0 then some_text(i) else none for i in 0..10]
+PAIR := (squares(4), "pair {2 + 2}")
+SINGLES := [(i.to_float() * 0.1).to_f32() for i in 0..33]
+SMALL := [(i % 256).to_u8() for i in 0..600]
+RAW := "bytes é".to_bytes()
+# Not in the image: a table. It reads constants that are, and one that is reads it.
+INDEX := index(WORDS)
+FOUND := [INDEX.get(w) else -1 for w in ["word 7", "word 299", "no"]]
+
+fn some_text(i int) str?
+    "text {i}"
+
+fn describe(s Shape) str
+    match s
+        Dot => "dot"
+        Ring(r, at) => "ring {r} {at.x} {at.y}"
+        Many(all) => "many {all.len()}"
+
+fn churn(n int) int
+    mut keep := List[List[str]]()
+    mut total := 0
+    for i in 0..n
+        keep.push(["{w}!" for w in WORDS])
+        if keep.len() > 20
+            keep = []
+        total += keep.len()
+    total
+
+fn main()
+    for round in 0..2
+        print("{SQUARES.len()} {SQUARES.sum()} {WORDS.len()} {WORDS[299]} {SHARED} {EMPTY} {NONE_YET}")
+        print("{[i for i in 0..100 if FLAGS[i]].len()} {REALS} {POINTS[63].y} {count(TREE)}")
+        print("{[describe(s) for s in SHAPES]} {MAYBE} {PAIR}")
+        print("{SINGLES} {SMALL.len()} {SMALL[599]} {RAW.len()} {INDEX.len()} {FOUND}")
+        mut mine := SQUARES
+        mine[0] = 77
+        mine.push(1)
+        mut names := WORDS
+        names[1] = "changed"
+        mut ps := POINTS
+        ps[63].y = 5.0
+        mut t := TREE
+        t.kids[0].name = "other"
+        print("{mine[0]} {SQUARES[0]} {names[1]} {WORDS[1]} {ps[63].y} {POINTS[63].y} {t.kids[0].name} {TREE.kids[0].name}")
+        print("{churn(400)} {WORDS == words(300)} {unicode.nfc("é") == "é"} {unicode.nfd("é").len()}")
+        unsafe
+            print(cbrt(8.0))
