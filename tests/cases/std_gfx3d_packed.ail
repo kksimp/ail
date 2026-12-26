@@ -29,6 +29,14 @@ fn worst(a bytes, b bytes, channels int) int
             most = most.max((a[i * 4 + c].to_int() - b[i * 4 + c].to_int()).abs())
     most
 
+## The mean of the squared differences.
+fn far(a bytes, b bytes) float
+    mut sum := 0
+    for i in 0..a.len()
+        d := a[i].to_int() - b[i].to_int()
+        sum += d * d
+    sum.to_float() / a.len().to_float()
+
 ## A weighted sum of what every mode's blocks unpack to: the numbers the
 ## blocks of each mode hold, as a graphics driver reads them.
 fn modes()
@@ -80,6 +88,25 @@ fn main() ! render.RenderError | gfx3d.TextureError
     two := gfx3d.packed(raw, gfx3d.BC5)
     plain := gfx3d.unpacked(two).levels[0].pixels
     print("BC5: red and green within {worst(raw.levels[0].pixels, plain, 2) <= 4}, blue {plain[2]}, alpha {plain[3]}")
+    # Packed quickly: about as near, with the hole and the solid part exact.
+    fast := gfx3d.packed(raw, gfx3d.BC7, quick: true)
+    print("the quick packer's blocks are those: {bc.pack_quick(img.pixels, 48, 30) == fast.levels[0].pixels}")
+    for name, shown in {
+        "changing": img,
+        "holed at odd places": picture(63, 61, true),
+        "large": picture(64, 65, true),
+    }
+        blocks := bc.pack_quick(shown.pixels, shown.width, shown.height)
+        read := bc.unpack(blocks, shown.width, shown.height, bc.BC7)
+        mut kept := 0
+        for i in 0..shown.width * shown.height
+            if read[i * 4 + 3] == shown.pixels[i * 4 + 3]
+                kept += 1
+        print("  {name}: {read.len()} bytes, within 2.5 as a rule {far(read, shown.pixels) < 6.25} and never 12 off {worst(read, shown.pixels, 4) < 12}, alpha kept in all {kept == shown.width * shown.height}")
+    for rgba in [0xff000000, 0xffffffff, 0x336699ff, 0x01020300]
+        flat_px := bytes.from_list([((rgba >> (24 - i % 4 * 8)) & 255).to_u8() for i in 0..64])
+        print("  one color: off by at most {worst(bc.unpack(bc.pack_quick(flat_px, 4, 4), 4, 4, bc.BC7), flat_px, 4)}")
+    print("  BC5 is packed the one way: {gfx3d.packed(raw, gfx3d.BC5, quick: true).levels[0].pixels == two.levels[0].pixels}")
     # To bytes and back, layers and the six sides too.
     four := gfx3d.packed(gfx3d.layered([picture(16, 16, false), picture(16, 16, true)]), gfx3d.BC7)
     around := gfx3d.packed(gfx3d.environment([picture(8, 8, false) for _ in 0..6]), gfx3d.BC7)
