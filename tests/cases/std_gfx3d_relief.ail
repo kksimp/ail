@@ -1,0 +1,109 @@
+## Depth on a surface from a picture of heights (std.gfx3d.125).
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+## How many pixels of `a` and `b` differ by more than 6 in some color.
+fn apart(a image.Image, b image.Image) int
+    mut out := 0
+    for i in 0..a.width * a.height
+        for k in 0..3
+            if (a.pixels[i * 4 + k].to_int() - b.pixels[i * 4 + k].to_int()).abs() > 6
+                out += 1
+                break
+    out
+
+## Squares of two colors, 8 by 8.
+fn squares(side int, one u8, two u8) image.Image
+    mut px := List[u8]()
+    for y in 0..side
+        for x in 0..side
+            v := if (x * 8 / side + y * 8 / side) % 2 == 0 then one else two
+            px.extend([v, v, v, 255])
+    image.Image(width: side, height: side, pixels: bytes.from_list(px))
+
+fn main() ! render.RenderError | image.ImageError
+    even := image.solid(4, 4, 0x8080ffff)?
+    joined := gfx3d.with_heights(even, image.solid(2, 2, 0x400000ff)?)
+    print("the heights are the alpha: {joined.pixels[..8].to_list()}")
+
+    mut r := render.software()
+    tiles := r.add_texture(squares(64, 60, 200))
+    low := r.add_texture(gfx3d.with_heights(even, image.solid(4, 4, 0x000000ff)?))
+    whole := r.add_texture(even)
+    knobs := r.add_texture(gfx3d.with_heights(
+        image.solid(64, 64, 0x8080ffff)?,
+        squares(64, 0, 255),
+    ))
+    land := r.add_mesh(gfx3d.box(16.0, 1.0, 16.0))
+    floor := gfx3d.Instance(
+        mesh: land,
+        at: gfx3d.v3(0.0, -0.5, 0.0),
+        color: 0xffffff,
+        texture: tiles,
+    )
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.5, 4.0, 3.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0),
+        [floor],
+        0x000000,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(-0.6, -0.7, 0.1).unit(), ambient: 0.3, diffuse: 0.7)
+    flat := r.render(scene, 120, 120)?
+
+    # A surface that is low everywhere looks like one that lies lower.
+    scene.items[0].normals = whole
+    scene.items[0].at.y = -1.0
+    lower := r.render(scene, 120, 120)?
+    scene.items[0].at.y = -0.5
+    scene.items[0].normals = low
+    scene.items[0].relief = 0.5
+    sunk := r.render(scene, 120, 120)?
+    print("low all over: {apart(sunk, flat) > 3000}, as a floor half a unit down: {apart(sunk, lower) < 300}")
+    print("asked for by {(scene.lit_extras() & gfx3d.EXTRA_RELIEF) != 0} {scene.items[0].sunk()} {scene.items[0].relief_code()}")
+
+    # A picture without heights is white at the top, and draws flat.
+    scene.items[0].normals = whole
+    print("without heights: {apart(r.render(scene, 120, 120)?, flat)}")
+
+    # Past `relief_far` it is flat.
+    scene.items[0].normals = low
+    scene.items[0].relief_far = 2.0
+    print("too far away: {apart(r.render(scene, 120, 120)?, flat)}")
+    scene.items[0].relief_far = 15.0
+
+    # So is one that is less than a pixel deep here.
+    scene.items[0].relief = 0.01
+    print("too shallow to see: {apart(r.render(scene, 120, 120)?, flat)}")
+    scene.items[0].relief = 0.5
+    # What stands out hides what lies behind it, and shades it if asked.
+    scene.items[0].texture = none
+    scene.items[0].normals = knobs
+    open := r.render(scene, 120, 120)?
+    scene.items[0].relief_shade = true
+    shaded := r.render(scene, 120, 120)?
+    mut darker := 0
+    mut brighter := 0
+    for y in 0..120
+        for x in 0..120
+            by := ((shaded.pixel(x, y) >> 16) & 255) - ((open.pixel(x, y) >> 16) & 255)
+            if by < -6
+                darker += 1
+            if by > 6
+                brighter += 1
+    print("its shadow: {darker > 1500} {darker < 9000}, nothing is brighter: {brighter == 0}, {scene.items[0].relief_code()}")
+
+    # A cut-out, a veil, a see-through item and one with no `normals` stay flat.
+    mut no := scene.items[0]
+    no.cutoff = 0.5
+    mut out := [no.sunk()]
+    no.cutoff = 0.0
+    no.alpha = 0.5
+    out.push(no.sunk())
+    no.alpha = 1.0
+    no.veil = 0
+    out.push(no.sunk())
+    no.veil = none
+    no.normals = none
+    out.push(no.sunk())
+    print("stay flat: {out}")
