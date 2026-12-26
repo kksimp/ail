@@ -2374,18 +2374,11 @@ nothing as the camera nears, and over the last fifth of `reach`
 `reach` nothing is drawn. A blade is a strip of `points` points (9, 5 or 3;
 `blade_share`, `Blade.point`) from `root` colour to `tip`, bent as it
 leans; its foot is the colour `far`, the ground's, in the ground's light,
-and a quarter of the way up it is the blade's own. Grass shades the ground
-it stands on: `gfx3d.grass_shaded` is a shader (std.gfx3d.41) for the item
-under a field, which takes half the ground's light at the camera and none
-from half the field's `reach` on (`grass_floor_light`), with
-`scene.grass_floor(field)` as the scene's `params`; a blade's foot loses
-the share `floor` (0.5) the same way, 0 for a ground drawn without it. With
+and a quarter of the way up it is the blade's own. Grass changes the ground
+it stands on (std.gfx3d.115), and a blade's foot loses the share `floor`
+(0.5) of its light the same way. With
 a `floor` under 0.5 the blade's low colour moves from `root` towards `far`,
-half the way at 0, since a root that dark suits only a darkened ground. The
-shader darkens the whole item, bare earth on it too, takes the scene's four
-`params`, and an item with `layers` is drawn without it (std.gfx3d.41): such
-a ground sets `floor` to 0, or its game writes a shader of its own with
-`grass_floor_light`. For a world drawn curved, `Grass.curve` draws a blade
+half the way at 0, since a root that dark suits only a darkened ground. For a world drawn curved, `Grass.curve` draws a blade
 lower by `curve` times the square of its root's level distance from the
 camera (`Blade.sunk`), as the game lowers its ground. Only the picture
 sinks: the root, and with it the light, the shadow and the haze, stay where
@@ -2442,4 +2435,48 @@ fn main()
     print("{tiles.len()} {blades} {points}")
     if blade := scene.grass_blade(field, land, 0, 0, 0)
         print(blade.root.x < 8.0 and blade.tall > 0.0)
+```
+
+**std.gfx3d.115** A field of grass with a `floor` over 0 changes the colour
+of what is drawn where it grows, in the renderer's own shading and with no
+shader on the item: a pixel in the field's square, on its ground or up to
+`GRASS_OVER` (0.3) units above it (fading out over that height, below the
+ground counted as on it), keeps of its lit colour the share
+`gfx3d.grass_under(fields, block, grounds, place)`, before what it gives
+off, the tone and the fog. Close to the camera that is `1 - floor`, the
+ground between the stalks that shade it; from half the field's `reach` on
+it is `scene.grass_far(field)`, the mean colour of the field's far blades
+as a share of the ground's colour `far`, red, green and blue; between the
+two it changes as `grass_floor_light` does (`grass_ground`). The ground
+keeps that colour past `reach`, so a field ends in no line: the mean colour
+of a patch seen from 5 to 150 units is within 8 levels of 255. The share is
+taken by how much grows there, the cover's alpha between its four nearest
+pixels (`Ground.cover_share`), so a path or bare earth of the cover keeps
+its colour, and so does a pixel outside every field's square or of a veil.
+A blade's foot, the colour blades sink to and their evened mean follow the
+same sums. A pixel finds its field through a grid of 8 by 8 cells over the
+fields' squares (`Scene.lawn_grid`, written into `scene.grass_block`), not
+by a loop: where two fields' squares share a cell the first in
+`Scene.grass` has it. For a curved world (`Grass.curve`) the height is
+taken as the blades are drawn. `Scene.lawned()` says whether any field
+does this; then the scene is drawn by the lit shaders with the effect
+`EXTRA_LAWN`, built ahead like the others (std.gfx3d.63), and a scene
+without such a field runs none of its code and draws the picture it drew.
+With `floor` 0 a field leaves the ground as it is drawn. *(ADR 1822)*
+
+```ail rules=std.gfx3d.115
+use std.gfx3d
+
+fn main()
+    land := gfx3d.ground([0.0, 0.0, 0.0, 0.0], 2, 256.0)
+    field := gfx3d.Grass(ground: 0, at: gfx3d.v3(0.0, 0.0, 0.0))
+    camera := gfx3d.camera(gfx3d.v3(128.0, 1.7, 10.0), gfx3d.v3(128.0, 0.0, 30.0), 60.0, 1.0)
+    mut scene := gfx3d.scene(camera, [], 0x000000)
+    scene.grass = [field]
+    print(scene.lawned())
+    _, starts := gfx3d.ground_words([land])
+    block := scene.grass_block([land], starts, camera.view_proj)
+    close := gfx3d.grass_under([field], block, [land], gfx3d.v3(128.0, 0.0, 11.0))
+    far := gfx3d.grass_under([field], block, [land], gfx3d.v3(128.0, 0.0, 200.0))
+    print(close.y < far.y and far.y < 1.0)
 ```

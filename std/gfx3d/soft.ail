@@ -441,6 +441,7 @@ fn shade(
     start float = 0.5,
     cones List[float] = [],
     many List[float] = [],
+    lawn gfx3d.Vec3? = none,
 )(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
     # Light on the far side comes through by the item's `through` (std.gfx3d.55).
@@ -479,6 +480,8 @@ fn shade(
         and not material
         and wetness <= 0.0
         and light.bounce <= 0.0
+        if keep := lawn
+            return (byte_of(r * lit.x * keep.x), byte_of(g * lit.y * keep.y), byte_of(b * lit.z * keep.z))
         return (byte_of(r * lit.x), byte_of(g * lit.y), byte_of(b * lit.z))
     unit := n.unit()
     sight := camera.towards(at)
@@ -597,9 +600,14 @@ fn shade(
             if grade != none
                 soft = gfx3d.v3(soft.x.pow(2.2), soft.y.pow(2.2), soft.z.pow(2.2))
             bounced = soft.times(light.bounce)
-    x := r * (lit.x + added.x + bounced.x) + mirrored.x
-    y := g * (lit.y + added.y + bounced.y) + mirrored.y
-    z := b * (lit.z + added.z + bounced.z) + mirrored.z
+    mut x := r * (lit.x + added.x + bounced.x) + mirrored.x
+    mut y := g * (lit.y + added.y + bounced.y) + mirrored.y
+    mut z := b * (lit.z + added.z + bounced.z) + mirrored.z
+    # The ground under grass (std.gfx3d.115).
+    if keep := lawn
+        x = x * keep.x
+        y = y * keep.y
+        z = z * keep.z
     how := grade else return (byte_of(x), byte_of(y), byte_of(z))
     (toned(x + given.x.pow(2.2), how), toned(y + given.y.pow(2.2), how), toned(z + given.z.pow(2.2), how))
 
@@ -931,6 +939,9 @@ fn fill_triangle(
     cover List[float] = [],
     cones List[float] = [],
     many List[float] = [],
+    lawn_fields List[gfx3d.Grass] = [],
+    lawn_block List[float] = [],
+    lawn_grounds List[gfx3d.Ground] = [],
 )
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
@@ -1030,6 +1041,7 @@ fn fill_triangle(
                 or wetness > 0.0
                 or item.through > 0.0
                 or veil != none
+                or lawn_block.len() > 0
                 sum := a.p.times(pa).plus(b.p.times(pb)).plus(c.p.times(pc))
                 at_world = sum.times(1.0 / (pa + pb + pc))
             # Water's ripples turn its normal (std.gfx3d.69).
@@ -1127,6 +1139,7 @@ fn fill_triangle(
                 start: gfx3d.shaft_start(x, y),
                 cones: cones,
                 many: many,
+                lawn: (if lawn_block.len() > 0 and veil == none then gfx3d.grass_under(lawn_fields, lawn_block, lawn_grounds, at_world) else none),
             )
             # A graded frame has added what the surface gives off already.
             if grade == none
@@ -1801,6 +1814,10 @@ pub fn draw_deep(
     mut creases := scene.occlusion_block(w, h)
     # Grass is solid: drawn before the creases are shaded (std.gfx3d.95).
     mut grassy := scene.grass.len() > 0
+    # What the ground under it reads (std.gfx3d.115).
+    mut lawn_block := List[float]()
+    if scene.lawned()
+        lawn_block = scene.grass_block(grounds, [0 for _ in grounds], seen, eye: eye)
     for n in scene.draw_order()
         item := scene.items[n]
         if item.mesh < 0 or item.mesh >= meshes.len()
@@ -1882,6 +1899,9 @@ pub fn draw_deep(
                     cover: cover,
                     cones: cones,
                     many: many,
+                    lawn_fields: (if lawn_block.len() > 0 then scene.grass else []),
+                    lawn_block: lawn_block,
+                    lawn_grounds: (if lawn_block.len() > 0 then grounds else []),
                 )
     if grassy
         grass(mut px, mut depth, scene, grounds, w, h, seen, eye, map, slots, lm)
@@ -2028,7 +2048,12 @@ fn grass(
                     x: (c.0 / c.3 + 1.0) * 0.5 * w.to_float(),
                     y: (1.0 - c.1 / c.3) * 0.5 * h.to_float(),
                     z: c.2 / c.3,
-                    c: scene.grass_shown(blade, gfx3d.blade_share(k, tile.points), eye: eye),
+                    c: scene.grass_shown(
+                        blade,
+                        gfx3d.blade_share(k, tile.points),
+                        eye: eye,
+                        points: tile.points,
+                    ),
                 ))
             if not whole
                 continue
