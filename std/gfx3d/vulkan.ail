@@ -649,8 +649,8 @@ pub struct Vulkan
     ## depth pictures share (only one size is drawn at a time), and the pixels
     ## of the size it was made for.
     pub shares_pictures bool = false
-    under List[int] = [0, 0, 0]
-    under_size(int, int) = (0, 0)
+    common List[int] = [0, 0, 0]
+    common_size(int, int) = (0, 0)
     texture_layout int
     ## One descriptor set per texture uploaded, after the plain white one that
     ## untextured items use.
@@ -2166,13 +2166,13 @@ pub fn Vulkan.drop_targets(mut self)
             self.glow = glow
 
 ## Frees the shared memory, once no picture is on it.
-pub fn Vulkan.drop_under(mut self)
-    for memory in self.under
+pub fn Vulkan.drop_common(mut self)
+    for memory in self.common
         if memory != 0
             unsafe
                 vkFreeMemory(self.device, memory, 0)
-    self.under = [0, 0, 0]
-    self.under_size = (0, 0)
+    self.common = [0, 0, 0]
+    self.common_size = (0, 0)
 
 ## The target of a `w` by `h` frame, made anew when the size is none of those
 ## kept.
@@ -2182,11 +2182,11 @@ fn Vulkan.sized(mut self, w int, h int) Target ! VulkanError
             return t
     # Shared memory is as large as the largest size so far: a wider or taller
     # one (a window that grew), or a far smaller one, lets every size go.
-    uw, uh := self.under_size
+    uw, uh := self.common_size
     if self.shares_pictures and (w > uw or h > uh or w * h * 4 < uw * uh)
         self.drop_targets()
-        self.drop_under()
-        self.under_size = (w, h)
+        self.drop_common()
+        self.common_size = (w, h)
     mut back := Sized()
     mut found := false
     for i in 0..self.shelf.len()
@@ -2210,12 +2210,12 @@ fn Vulkan.sized(mut self, w int, h int) Target ! VulkanError
         return t
     # Usage: transfer source 1, color attachment 0x10, depth attachment 0x20.
     # Sampled 4 too: bloom reads the color (std.gfx3d.46).
-    c, cm, cv := self.image(w, h, 37, 4, 0x14, 1, on: self.under[0])?
+    c, cm, cv := self.image(w, h, 37, 4, 0x14, 1, on: self.common[0])?
     # Transfer destination 2 and sampled 4 too: smoothing over frames reads
     # the frame and writes it back (std.gfx3d.70).
-    r, rm, rv := self.image(w, h, 37, 1, 0x17, 1, on: self.under[1])?
+    r, rm, rv := self.image(w, h, 37, 1, 0x17, 1, on: self.common[1])?
     # Sampled 4 too: ambient occlusion reads the depth (std.gfx3d.45).
-    d, dm, dv := self.image(w, h, 126, 4, 0x24, 2, on: self.under[2])?
+    d, dm, dv := self.image(w, h, 126, 4, 0x24, 2, on: self.common[2])?
     views := rec(24)
     i64_at(views, 0, cv)
     i64_at(views, 8, rv)
@@ -2238,7 +2238,7 @@ fn Vulkan.sized(mut self, w int, h int) Target ! VulkanError
     mut memories := [cm, rm, dm]
     if self.shares_pictures
         for k in 0..3
-            self.under[k] = memories[k]
+            self.common[k] = memories[k]
             memories[k] = 0
     t := Target(
         images: [c, r, d],
