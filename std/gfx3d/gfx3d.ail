@@ -434,6 +434,13 @@ pub struct Instance
     ## `f` and one at `f - 1` in the same place fill every pixel once: one
     ## level of a thing going while the next comes. Shadows are as without.
     pub fade float = 0.0
+    ## Of an item with a `cutoff`, what is seen this near edge-on is left out
+    ## (std.gfx3d.128): the sine of the angle between the surface and the line
+    ## of sight, 0 to 0.47 in steps of 1/32; 0 leaves nothing out. A picture on
+    ## a card seen that flat smears into streaks. From there to one and a half
+    ## times it the card comes in softly. 0.25 is about 14 degrees. Shadows are
+    ## as without.
+    pub edge_on float = 0.0
     ## The handle of a shader from `Renderer.add_shader` that gives the surface
     ## its color (std.gfx3d.41).
     pub shader int? = none
@@ -2442,6 +2449,23 @@ pub fn Instance.fade_code(self) int
         return 0
     if self.fade < 0.0 then 16 + steps else steps
 
+## The item's `edge_on` as a record holds it (std.gfx3d.128), in steps of
+## 1/32: 0 for none or without a cut-off, else 1 to 15.
+pub fn Instance.edge_step(self) int
+    if not (self.edge_on > 0.0) or self.cutoff <= 0.0
+        return 0
+    (self.edge_on.min(1.0) * 32.0 + 0.5).to_int().max(1).min(15)
+
+## How much stays of a surface with the edge step `step` (`Instance.edge_step`)
+## where the sine between it and the line of sight is `facing`: none up to
+## the step, all from one and a half times it. The cut-off rises to 1 as it
+## falls, and what is inside covers that much of its pixel; a renderer
+## without coverage leaves out what covers less than half.
+pub fn edge_share(step int, facing float) float
+    if step <= 0
+        return 1.0
+    ((facing * 32.0 / step.to_float() - 1.0) * 2.0).max(0.0).min(1.0)
+
 ## Whether a pixel is left out of an item with the fade code `code`
 ## (`Instance.fade_code`). The pattern is four pixels each way and puts the
 ## sixteen steps as far apart as they go.
@@ -2458,6 +2482,10 @@ pub fn fade_hides(code int, x int, y int) bool
 ## How far apart the fade codes stand in the number a record holds for the
 ## cut-off, which is 0 to 1 (`Scene.pack_item`).
 pub FADE_STEP := 4.0
+
+## How far apart the steps of `Instance.edge_on` stand in that number, above
+## the 33 codes of a fade.
+pub EDGE_STEP := 256.0
 
 ## Takes out of `seen` the items that are not drawn into the camera's
 ## picture (std.gfx3d.109), keeping the order.
@@ -2806,7 +2834,7 @@ fn Scene.put_look(self, n int, mut out List[u8], bones int)
     slot := if item.veil == none then 0 else self.veil_slot(n)
     out.push_f32_le((if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0) + (if item.emissive != none then 4.0 else 0.0) + (if item.layers != none and slot == 0 then 8.0 else 0.0) + 16.0 * item.let_through() * 255.0 + 4096.0 * (if item.patches > 0.0 then item.patched() else 0.0) * 255.0 + 1048576.0 * slot.to_float())
     # Under 0 for the sky (std.gfx3d.56). A veil's own `alpha` (std.gfx3d.68).
-    out.push_f32_le(if slot > 0 then item.alpha.max(0.0).min(1.0) elif item.backdrop then (if item.tile < 0.0 then -2.0 else -1.0) elif item.layers != none then item.tile else item.cutoff.max(0.0).min(FADE_STEP - 0.0625) + FADE_STEP * item.fade_code().to_float())
+    out.push_f32_le(if slot > 0 then item.alpha.max(0.0).min(1.0) elif item.backdrop then (if item.tile < 0.0 then -2.0 else -1.0) elif item.layers != none then item.tile else item.cutoff.max(0.0).min(FADE_STEP - 0.0625) + FADE_STEP * item.fade_code().to_float() + EDGE_STEP * item.edge_step().to_float())
     # Where the item's joint matrices start, for a mesh that bends; the colors
     # of the two lights, 24 bits each, which a float holds exactly; and the glow,
     # which neither color tints.
