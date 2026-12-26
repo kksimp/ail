@@ -2325,3 +2325,26 @@ writes the triangles last to first behind the indices, 4 bytes an index more:
 a device that draws cut-outs' depth first (std.gfx3d.25) needs them for a mesh
 drawn with a cut-off, and for a mesh without them makes them in the frame that
 first draws it so. The picture is the same either way. *(ADR 1736, ADR 1791)*
+
+**std.gfx3d.97** — `gfx3d.pose_chains(cloth, id, mut pose, first, place = none,
+mix = 1.0)` turns the joints of a mesh to where the points of garment `id` of
+a `chains.Chains` are (std.chains.2). The order of the joints is fixed: one
+joint for each link, chain by chain and in a chain from the top, so joint `j`
+of chain `c` is `pose[first + c * points + j]`. Each of those matrices must
+hold the joint with no movement, the pose the garment's places at rest were
+worked out with; it is changed in place. Joint `j` sits at the top of its
+link (the chain's root for the first, the point above otherwise) and is
+turned by the shortest way from the link's direction at rest to its direction
+now, which adds no twist. `place` is the item's `model()` when the chains are
+in the world and the mesh is not. `mix` from 0 to 1 is how far the joints go
+from rest to the chains: 0 leaves `pose` untouched (std.chains.11). Joints
+`pose` does not have are left out. `gfx3d.pack_chains(cloth, id, mut bones,
+first, place, mix)` does the same in packed bytes, 64 a joint: sixteen
+32-bit floats, column by column. *(ADR 1803)*
+
+**std.gfx3d.98** — `scene.air(speed) chains.Air` is the air for
+`Chains.step`: the scene's wind at `speed` metres a second in its level
+direction, at the scene's `time`, so cloth gusts in time with the leaves the
+same wind sways (std.gfx3d.42). The length of `Scene.wind` is how far things
+bend and not a speed, so the speed is given. Still air without a wind.
+*(ADR 1803)*

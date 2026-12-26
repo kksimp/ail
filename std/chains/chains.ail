@@ -25,6 +25,9 @@ pub STEPS_MOST := 4
 ## right again.
 ROUNDS := 2
 
+## How often a step puts the lengths of a tied chain right from both ends.
+TIES := 4
+
 ## How one garment is made and how it moves. The numbers `keep` and `hold`
 ## are for one step of `STEP` seconds.
 pub struct Garment
@@ -62,6 +65,10 @@ pub struct Garment
     ## chain is the first one's neighbour, as in a skirt.
     pub linked bool = false
     pub ring bool = false
+    ## Whether the last point of each chain is held at its place at rest: a
+    ## washing line, a rope between two posts, a strap. A chain shorter than
+    ## the way between its two ends is stretched at its lower end.
+    pub tied bool = false
     ## The most bodies `Chains.set` can give it.
     pub bodies int = 8
 
@@ -220,7 +227,9 @@ pub fn Chains.add(mut self, g Garment) int
     self.gi[b + G_HELD] = 0
     self.gi[b + G_STATE] = FRESH
     self.gi[b + G_EFFORT] = FULL
-    self.gi[b + G_FLAGS] = (if g.linked then 1 else 0) + (if g.ring then 2 else 0)
+    self.gi[b + G_FLAGS] = (if g.linked then 1 else 0)
+        + (if g.ring then 2 else 0)
+        + (if g.tied then 4 else 0)
     f := id * GF
     self.gf[f + F_KEEP] = g.keep.max(0.0).min(1.0)
     self.gf[f + F_HOLD] = g.hold.max(0.0).min(1.0)
@@ -256,7 +265,7 @@ pub fn Chains.effort(mut self, id int, level int)
 
 ## Changes garment `id` to `level` with no jump, and gives the share of its
 ## movement to show this frame, which a writer of joints takes as its `mix`
-## (std.chains.13). Called once a frame that took `dt` seconds. The share runs
+## (std.chains.11). Called once a frame that took `dt` seconds. The share runs
 ## to 1 for `FULL` and `LIGHT` and to 0 for `ASLEEP`, in `over` seconds: a
 ## garment sent to sleep is stepped until its share is 0, where it shows its
 ## rest shape, and one that wakes starts at rest with share 0. So a garment
@@ -608,6 +617,60 @@ fn Chains.advance(
             pz = z
     if whole and (self.gi[b + G_FLAGS] & 1) != 0 and count > 1
         self.link(id, t)
+    if (self.gi[b + G_FLAGS] & 4) != 0
+        self.tie(id, t)
+
+## Holds the last point of each chain of garment `id` at its place at rest
+## (std.chains.12), and puts the lengths right from that end and from the
+## root in turn, so that the chain hangs between the two.
+fn Chains.tie(mut self, id int, t float)
+    b := id * GI
+    count := self.gi[b + G_CHAINS]
+    points := self.gi[b + G_POINTS]
+    first := self.gi[b + G_FIRST]
+    root := self.gi[b + G_ROOT] * 3
+    u := 1.0 - t
+    for c in 0..count
+        base := first + c * points
+        end := (base + points - 1) * 3
+        r := root + c * 3
+        for turn in 0..TIES
+            for axis in 0..3
+                self.now[end + axis] = self.rest_was[end + axis] * u + self.rest[end + axis] * t
+            # From the held end upwards: each point to its length from the one below.
+            mut p := points - 2
+            while p >= 0
+                k := (base + p) * 3
+                self.pull(k, k + 3, self.span[base + p + 1])
+                p -= 1
+            # And from the root downwards, the held end left where it is.
+            for q in 0..points - 1
+                k := (base + q) * 3
+                if q == 0
+                    self.pull_to(
+                        k,
+                        self.roots_was[r] * u + self.roots[r] * t,
+                        self.roots_was[r + 1] * u + self.roots[r + 1] * t,
+                        self.roots_was[r + 2] * u + self.roots[r + 2] * t,
+                        self.span[base],
+                    )
+                else
+                    self.pull(k, k - 3, self.span[base + q])
+
+## Moves the point at `k` of `now` to `long` from the point at `to`.
+fn Chains.pull(mut self, k int, to int, long float)
+    self.pull_to(k, self.now[to], self.now[to + 1], self.now[to + 2], long)
+
+## Moves the point at `k` of `now` to `long` from the place `x`, `y`, `z`.
+fn Chains.pull_to(mut self, k int, x float, y float, z float, long float)
+    lx := self.now[k] - x
+    ly := self.now[k + 1] - y
+    lz := self.now[k + 2] - z
+    far := (lx * lx + ly * ly + lz * lz).sqrt()
+    if far > 1.0e-9
+        self.now[k] = x + lx * long / far
+        self.now[k + 1] = y + ly * long / far
+        self.now[k + 2] = z + lz * long / far
 
 ## Neighbouring chains of garment `id` keep the distance their places at rest
 ## have, point for point, and each chain its lengths after that

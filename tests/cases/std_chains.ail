@@ -235,7 +235,7 @@ fn main()
     lx, _, _ := two.point(again, 0, 2)
     print("asleep it stays: {(sx - 0.2).abs() < 1.0e-9}; awake it is at rest: {(lx - 0.7).abs() < 0.01}")
 
-    # Changing level with no jump (std.chains.13): going to sleep the share
+    # Changing level with no jump (std.chains.11): going to sleep the share
     # falls to 0 over a quarter second while the garment is still stepped,
     # and only then it sleeps; waking it starts at rest with share 0.
     mut far := chains.chains()
@@ -267,3 +267,35 @@ fn main()
     for k in 0..20
         top = far.fade(f, chains.FULL, 1.0 / 60.0)
     print("awake: first share {up:.3}, at rest {(wx - rx).abs() < 0.01}, then {top:.1}; no such garment {far.fade(99, chains.FULL, 0.1):.1}")
+
+    # A chain tied at both ends hangs between them and keeps its lengths
+    # (std.chains.12): 2.2 m of rope over 2 m sags about 0.4 m.
+    mut rope := chains.chains()
+    r := rope.add(chains.Garment(
+        chains: 1,
+        points: 10,
+        length: 0.22,
+        hold: 0.0,
+        reach: 9.0,
+        tied: true,
+    ))
+    for k in 0..300
+        roots.clear()
+        rest.clear()
+        roots.push(0.0)
+        roots.push(2.0)
+        roots.push(0.0)
+        for p in 0..10
+            rest.push((p + 1).to_float() * 0.2)
+            rest.push(2.0)
+            rest.push(0.0)
+        rope.set(r, roots, rest)
+        rope.step(1.0 / 60.0, still)
+    _, sag, _ := rope.point(r, 0, 4)
+    endx, endy, _ := rope.point(r, 0, 9)
+    mut slack := 0.0
+    for p in 1..10
+        ax, ay, az := rope.point(r, 0, p - 1)
+        bx, by, bz := rope.point(r, 0, p)
+        slack = slack.max((((bx - ax) * (bx - ax) + (by - ay) * (by - ay) + (bz - az) * (bz - az)).sqrt() - 0.22).abs())
+    print("tied at both ends: sags {2.0 - sag > 0.3 and 2.0 - sag < 0.5}, end on its post {(endx - 2.0).abs() < 1.0e-9 and (endy - 2.0).abs() < 1.0e-9}, lengths to 2 mm {slack < 0.002}")
