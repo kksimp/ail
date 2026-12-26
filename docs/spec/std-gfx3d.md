@@ -2336,6 +2336,41 @@ a device that draws cut-outs' depth first (std.gfx3d.25) needs them for a mesh
 drawn with a cut-off, and for a mesh without them makes them in the frame that
 first draws it so. The picture is the same either way. *(ADR 1736, ADR 1791)*
 
+**std.gfx3d.96** — Each of the sun's squares of the shadow map
+(std.gfx3d.43) draws what lies over it: a caster whose box, seen along the
+light, reaches into that square or a nearer one, however far it is toward the
+sun. `Scene.square_rects(lm, squares)` is where each square but the farthest
+lies across the light, and `Run.in_square(step)` how many of a draw's records
+square `step` draws; a caster left out covers no texel of the square, so the
+picture is the same. A lamp's squares and the rain's draw as before.
+`AIL_3D_SQUARE_CULL=0` has a GPU draw every caster into every square.
+*(ADR 1808)*
+
+```ail rules=std.gfx3d.96
+use std.gfx3d
+
+fn main()
+    mut light := gfx3d.default_light()
+    light.shadows = true
+    light.shadow_reach = 36.0
+    light.shadow_steps = 3
+    meshes := [gfx3d.box(1.0, 2.0, 1.0)]
+    boxes := [meshes[0].bounds()]
+    items := [gfx3d.Instance(mesh: 0, at: gfx3d.v3(30.0, 1.0, 0.0), color: 0x808080)]
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 5.0), origin, 60.0, 1.0)
+    scene := gfx3d.Scene(camera: cam, items: items, light: light, background: 0)
+    mut placed := gfx3d.Places()
+    order := scene.draw_order()
+    scene.place(mut placed, boxes, [false])
+    scene.reach(mut placed, meshes)
+    lm := scene.light_matrix(meshes, boxes: boxes, placed: placed, spans: placed.reach)
+    squares := scene.shadow_squares(lm, meshes, boxes: boxes, placed: placed, spans: placed.reach)
+    rects := scene.square_rects(lm, squares)
+    plan := scene.plan_kept(mut placed, order, order, [0], order, rects: rects)
+    print("{plan.map[0].in_square(0)} {plan.map[0].in_square(2)}")
+```
+
 **std.gfx3d.97** — `gfx3d.pose_chains(cloth, id, mut pose, first, place = none,
 mix = 1.0)` turns the joints of a mesh to where the points of garment `id` of
 a `chains.Chains` are (std.chains.2). The order of the joints is fixed: one
@@ -2358,3 +2393,62 @@ direction, at the scene's `time` and with the scene's gusts (`Scene.gusting`),
 so cloth gusts in time with the leaves the same wind sways (std.gfx3d.42). The length of `Scene.wind` is how far things
 bend and not a speed, so the speed is given. Still air without a wind.
 *(ADR 1803)*
+
+**std.gfx3d.103** — `Instance.shadow_mesh` names a mesh that the shadow map
+draws in place of `mesh`, with the item's place, size and turns, in the sun's
+squares, the lamps' and the rain's. It casts solid, without the `cutoff` test;
+it bends by the item's `pose` when it has joints and moves in the wind as
+`mesh` would. The picture's surface stays `mesh`, so what of it lies inside
+the shadow mesh is in its shadow. The map's squares are fitted to `mesh`'s
+box: what of the shadow mesh reaches outside it may be left out of a square.
+A handle that names no mesh, or one not yet on the card (std.gfx3d.73), casts
+nothing. `casts` false, or no mesh of its own, casts nothing with it.
+`scene.cast_mesh(n)` and `scene.cast_holed(n)` say what item `n` casts with.
+*(ADR 1808)*
+
+```ail rules=std.gfx3d.103
+use std.gfx3d
+
+fn main()
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 5.0), origin, 60.0, 1.0)
+    tree := gfx3d.Instance(mesh: 0, at: origin, color: 0x408040, cutoff: 0.5, shadow_mesh: 1)
+    scene := gfx3d.scene(cam, [tree], 0)
+    print("{scene.cast_mesh(0)} {scene.cast_holed(0)}")
+```
+
+**std.gfx3d.104** — `Light.shadow_turns`, 1 by default, above 1 with shadow
+steps (std.gfx3d.43) has a GPU draw the nearest square of the shadow map
+every frame and each other one every second frame, or third with 3 or more.
+A square held from before is read as it was drawn, so shadows stay where they
+were in the world as the camera moves. All squares are drawn when the number
+of squares, the reach, the casting lamps, the meshes, pictures or number of
+items change; one when the camera has gone an eighth of its half width from
+its middle; and one but the farthest when a caster over it moved or bends.
+The map is drawn along one direction of the sun until the sun has turned so
+far that the end of a shadow cast by a thing 10 high would move a texel of the
+nearest square (less the lower the sun stands: in the square of the sine of its
+height over the ground), then along the new one, every square again; the light on surfaces follows the
+sun at once. In the farthest square a moving thing's shadow may be a frame or
+two late, so a moving figure's shadow out there steps at half or a third of
+the frame rate (with a reach of 40 a walker lags under a third of a texel, a
+runner a texel or more), and wind (std.gfx3d.42) does not redraw a square. The CPU's
+renderer draws every square every frame. `scene.turn_squares` is what the
+GPU renderers ask: it gives the squares to read and in `SquareKeep.draw` those
+to draw. *(ADR 1808)*
+
+```ail rules=std.gfx3d.104
+use std.gfx3d
+
+fn main()
+    mut light := gfx3d.default_light()
+    light.shadows = true
+    light.shadow_reach = 36.0
+    light.shadow_steps = 3
+    light.shadow_turns = 2
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0)
+    scene.light = light
+    print(scene.shadow_turns())
+```
+

@@ -188,6 +188,16 @@ pub struct Light
     ## smallest square it lies in, so shadows are sharp nearby and still fall
     ## far away (std.gfx3d.43).
     pub shadow_steps int = 1
+    ## With steps, 2 or 3 has a GPU draw the nearest square of the shadow map
+    ## every frame and each of the others only every second or third
+    ## (std.gfx3d.104); 1 draws them all every frame.
+    ##
+    ## A low sun costs more: long shadows put far more casters into each square
+    ## (in a wood, 7 times as many into the nearest at 5 degrees as at 45), and
+    ## a moving low sun has the far squares drawn again more often. Where that
+    ## is too dear, give trees a `shadow_mesh`, shorten `shadow_reach` or take
+    ## a step away while the sun is low.
+    pub shadow_turns int = 1
     ## How many of `points` cast shadows too, `MAX_LAMP_SHADOWS` at most: those
     ## nearest the camera. It needs `shadows`, takes a quarter of the shadow
     ## map, and leaves the sun three `shadow_steps` (std.gfx3d.58).
@@ -414,6 +424,12 @@ pub struct Instance
     ## Whether the item casts a shadow: not for a sky or the land under
     ## everything, which would widen the shadow map (std.gfx3d.27).
     pub casts bool = true
+    ## A mesh the shadow map draws in this one's place, moved, turned and scaled
+    ## as the item is, and always solid: no `cutoff` test (std.gfx3d.103). A few
+    ## closed lumps for a tree of leaf cards. Keep it inside the mesh's box; what
+    ## lies inside the shape is in its shadow. Use it for trees on Apple's chips:
+    ## in a wood on an M2 it took the shadow map from 1.4 to 0.15 ms.
+    pub shadow_mesh int? = none
     ## The handle of a shader from `Renderer.add_shader` that gives the surface
     ## its color (std.gfx3d.41).
     pub shader int? = none
@@ -2469,7 +2485,7 @@ pub struct Batch
 ## farthest first. `joints` holds `Mesh.joint_count` of the meshes,
 ## for a renderer that bends them: items with a pose draw apart from those
 ## without.
-pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
+pub fn Scene.batches(self, order List[int], joints List[int] = [], map bool = false) List[Batch]
     mut out := List[Batch]()
     # The opaque batches' keys, and the see-through batches after them.
     mut keys := List[int]()
@@ -2483,13 +2499,17 @@ pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
     mut last_veil := none
     for n in order
         item := self.items[n]
-        bends := item.pose.len() > 0 and item.mesh < joints.len() and joints[item.mesh] > 0
+        # For the shadow map an item goes by the mesh that casts for it, and
+        # one that casts by another mesh casts solid (std.gfx3d.103).
+        stand := map and item.shadow_mesh != none
+        on := if stand then (item.shadow_mesh else item.mesh) else item.mesh
+        bends := item.pose.len() > 0 and on >= 0 and on < joints.len() and joints[on] > 0
         # Handles are small: twelve bits each tell them apart.
-        key := (item.mesh + 1) * 0x10000000000
+        key := (on + 1) * 0x10000000000
             + ((item.texture else -1) + 1) * 0x10000000
             + ((item.normals else -1) + 1) * 0x10000
             + ((item.roughness else -1) + 1) * 0x10
-            + (if item.cutoff > 0.0 then 1 else 0)
+            + (if item.cutoff > 0.0 and not stand then 1 else 0)
             + (if bends then 2 else 0)
             + (if item.shine > 0.0 or item.material() then 4 else 0)
         if not item.clear()
@@ -2663,6 +2683,21 @@ pub struct Run
     pub count int
     ## Whether the draw bends its mesh by the joint matrices.
     pub bends bool = false
+    ## Of a draw of the shadow map, how many of its records lie over each of
+    ## the three nearer squares (std.gfx3d.96), which come first; -1 for all.
+    pub near0 int = -1
+    pub near1 int = -1
+    pub near2 int = -1
+
+## How many of the draw's records, from `first`, square `step` of the shadow
+## map draws: all of them for the farthest square and for `step` -1.
+pub fn Run.in_square(self, step int) int
+    near := match step
+        0 => self.near0
+        1 => self.near1
+        2 => self.near2
+        _ => -1
+    if near < 0 then self.count else near
 
 ## The draws of one frame and the instance records they read.
 pub struct Plan
@@ -2761,7 +2796,7 @@ pub fn Scene.plan(
             for n in order if not self.items[n].clear() and self.items[n].casts
         ]
         records.reserve((casting.len() + seen.len()) * INSTANCE_BYTES)
-        for batch in self.batches(casting, joints: joints)
+        for batch in self.batches(casting, joints: joints, map: true)
             map.push(self.run_of(batch, joints, mut records, mut bones, mut starts, placed))
         # Each lamp that casts shadows draws what is within its reach
         # (std.gfx3d.58), also what the sun's map leaves out; without
@@ -2770,7 +2805,7 @@ pub fn Scene.plan(
         points := ordered else self.lamps_in_order()
         for near in self.near_lamps(order, points, placed)
             mut runs := List[Run]()
-            for batch in self.batches(near, joints: joints)
+            for batch in self.batches(near, joints: joints, map: true)
                 runs.push(self.run_of(batch, joints, mut records, mut bones, mut starts, placed))
             lamps.push(runs)
     mut main := List[Run]()
@@ -2793,6 +2828,7 @@ pub fn Scene.plan_kept(
     casters List[int],
     ordered List[PointLight]? = none,
     lamps_held List[bool] = [],
+    rects List[float] = [],
 ) Plan
     mut plan := Plan(map: [], main: [], records: [], joints: [])
     self.plan_kept_into(
@@ -2804,6 +2840,7 @@ pub fn Scene.plan_kept(
         casters,
         ordered: ordered,
         lamps_held: lamps_held,
+        rects: rects,
     )
     plan
 
@@ -2820,6 +2857,7 @@ pub fn Scene.plan_kept_into(
     casters List[int],
     ordered List[PointLight]? = none,
     lamps_held List[bool] = [],
+    rects List[float] = [],
 )
     count := self.items.len()
     if held.known.len() != count or held.turned.len() != count * TURNED_BYTES / 8
@@ -2849,15 +2887,37 @@ pub fn Scene.plan_kept_into(
     mut starts := Map[int, int]()
     if self.light.shadows
         plan.records.reserve((casters.len() + seen.len()) * INSTANCE_BYTES)
-        for batch in self.batches(casters, joints: joints)
-            plan.map.push(self.run_kept(
-                batch,
+        # Which cells of items lie beside each nearer square (std.gfx3d.96).
+        beside := if rects.len() > 0 then self.cells_outside(held, rects) else List[bool]()
+        for batch in self.batches(casters, joints: joints, map: true)
+            mut near0 := -1
+            mut near1 := -1
+            mut near2 := -1
+            mut sorted := batch
+            if rects.len() > 0
+                items, a, b, c := self.by_square(
+                    batch.items,
+                    held.reach,
+                    held.cell_of,
+                    beside,
+                    rects,
+                )
+                sorted.items = items
+                near0 = a
+                near1 = b
+                near2 = c
+            mut run := self.run_kept(
+                sorted,
                 joints,
                 mut plan.records,
                 mut plan.joints,
                 mut starts,
                 mut held,
-            ))
+            )
+            run.near0 = near0
+            run.near1 = near1
+            run.near2 = near2
+            plan.map.push(run)
         # Each lamp that casts shadows draws what is within its reach
         # (std.gfx3d.58), as `plan` does; `ordered` is `lamps_in_order`. Of a
         # lamp in `lamps_held` the renderer still has the squares, from a
@@ -2871,7 +2931,7 @@ pub fn Scene.plan_kept_into(
                     continue
                 near := nears[slot]
                 mut runs := List[Run]()
-                for batch in self.batches(near, joints: joints)
+                for batch in self.batches(near, joints: joints, map: true)
                     runs.push(self.run_kept(
                         batch,
                         joints,
@@ -2892,6 +2952,124 @@ pub fn Scene.plan_kept_into(
             mut starts,
             mut held,
         ))
+
+## For each square of the shadow map but the farthest, the last of `squares`,
+## where it lies across the light: the least and the most along the light's two
+## directions, as `Places.reach` measures, four numbers a square. A caster that
+## reaches none of that casts nothing into the square, however near the sun or
+## far from the square it is along the light (std.gfx3d.96). Nothing with one
+## square.
+pub fn Scene.square_rects(self, lm Mat4, squares List[ShadowStep]) List[float]
+    mut out := List[float]()
+    if squares.len() < 2
+        return out
+    m := lm.m
+    sx := v3(m[0], m[4], m[8]).length()
+    sy := v3(m[1], m[5], m[9]).length()
+    if not (sx > 0.0 and sy > 0.0)
+        return out
+    for k in 0..squares.len() - 1
+        q := squares[k]
+        # The place `s` of the farthest square is at `s * scale + shift` here.
+        out.push(((-1.0 - q.shift_x) / q.scale - m[12]) / sx)
+        out.push(((1.0 - q.shift_x) / q.scale - m[12]) / sx)
+        out.push(((-1.0 - q.shift_y) / q.scale - m[13]) / sy)
+        out.push(((1.0 - q.shift_y) / q.scale - m[13]) / sy)
+    out
+
+## For each square of `rects`, one after another, whether each cell of
+## `placed` lies wholly beside it (`Places.cells_beside`); nothing without a
+## grid of the items.
+fn Scene.cells_outside(self, placed Places, rects List[float]) List[bool]
+    mut out := List[bool]()
+    if placed.cell_grid.len() != 5 or placed.cell_of.len() != self.items.len()
+        return out
+    side, up, _ := self.map_frame(placed)
+    for k in 0..rects.len() / 4
+        mid := v3(
+            (rects[k * 4] + rects[k * 4 + 1]) * 0.5,
+            (rects[k * 4 + 2] + rects[k * 4 + 3]) * 0.5,
+            0.0,
+        )
+        half := (rects[k * 4 + 1] - rects[k * 4]) * 0.5
+        out.extend(placed.cells_beside(side, up, mid, half))
+    out
+
+## `items` with those over the nearest square of `rects` first, then those
+## over the next, and so on, each group in its order, and how many of them the
+## first one, two and three squares draw (-1 for a square there is not).
+## `spans` is `Places.reach`, `beside` is `cells_outside`.
+fn Scene.by_square(
+    self,
+    items List[int],
+    spans List[float],
+    cell_of List[int],
+    beside List[bool],
+    rects List[float],
+)(List[int], int, int, int)
+    steps := rects.len() / 4
+    cells := if steps > 0 then beside.len() / steps else 0
+    mut of := List[int]()
+    of.reserve(items.len())
+    mut counts := [0, 0, 0, 0]
+    mut ordered := true
+    mut last := 0
+    for n in items
+        r := n * 6
+        mut found := steps
+        for k in 0..steps
+            if cells > 0 and beside[k * cells + cell_of[n]]
+                continue
+            if spans[r] <= rects[k * 4 + 1]
+                and spans[r + 3] >= rects[k * 4]
+                and spans[r + 1] <= rects[k * 4 + 3]
+                and spans[r + 4] >= rects[k * 4 + 2]
+                found = k
+                break
+        of.push(found)
+        counts[found] += 1
+        if found < last
+            ordered = false
+        last = found
+    near0 := counts[0]
+    near1 := if steps > 1 then near0 + counts[1] else -1
+    near2 := if steps > 2 then near0 + counts[1] + counts[2] else -1
+    if ordered
+        return (items, near0, near1, near2)
+    mut at := [0, near0, near0 + counts[1], near0 + counts[1] + counts[2]]
+    mut out := [0 for _ in 0..items.len()]
+    for i in 0..items.len()
+        k := of[i]
+        out[at[k]] = items[i]
+        at[k] += 1
+    (out, near0, near1, near2)
+
+## For a renderer's clocks: how many casters and triangles each of the sun's
+## `squares` squares of the shadow map draws of `plan`. `indices` holds the
+## number of indices of each loaded mesh.
+pub fn Scene.square_tally(self, plan Plan, squares int, indices List[int]) str
+    mut out := "shadow squares"
+    for k in 0..squares
+        mut casters := 0
+        mut triangles := 0
+        for q in 0..plan.map.len()
+            run := plan.map[q]
+            many := run.in_square(k)
+            mesh := self.cast_mesh(run.item)
+            casters += many
+            if mesh >= 0 and mesh < indices.len()
+                triangles += many * (indices[mesh] / 3)
+        out = "{out}, {k}: {casters} casters {triangles} triangles"
+    out
+
+## The number of the mesh the shadow map draws for item `n` (std.gfx3d.103).
+pub fn Scene.cast_mesh(self, n int) int
+    self.items[n].shadow_mesh else self.items[n].mesh
+
+## Whether the shadow map draws item `n` with the holes of a cut-out
+## (std.gfx3d.25): a `shadow_mesh` casts solid.
+pub fn Scene.cast_holed(self, n int) bool
+    self.items[n].shadow_mesh == none and self.items[n].cutoff > 0.0
 
 fn Scene.run_kept(
     self,
@@ -2959,7 +3137,11 @@ fn Scene.run_of(
                 item := self.items[n]
                 # Joints the pose leaves out move nothing.
                 still := identity()
-                for j in 0..item.pose.len().max(joints[item.mesh])
+                mut most := item.pose.len()
+                for on in [item.mesh, item.shadow_mesh else item.mesh]
+                    if on >= 0 and on < joints.len()
+                        most = most.max(joints[on])
+                for j in 0..most
                     for v in (if j < item.pose.len() then item.pose[j].m else still.m)
                         bones.push_f32_le(v)
         if known := placed
@@ -3697,6 +3879,13 @@ pub struct Places
     pub reach List[float] = []
     pub lit List[float] = []
     pub stale List[bool] = []
+    ## For `Scene.reach`, so that it reads only the items that are stale:
+    ## whether each item cast when `Scene.place` last saw it (it casts and is
+    ## not wholly see-through), and which meshes had no vertex when `reach`
+    ## last ran, as one number. A renderer keeps both through `Scene.place` and
+    ## `Scene.reach`; a program does not set them.
+    pub casting List[bool] = []
+    pub hollow int = -1
     ## For `Scene.plan_kept`: the `TURNED_BYTES` of each item's record, eight to
     ## a number (a list of bytes in this struct makes every call that changes
     ## it slow); what is
@@ -3713,7 +3902,24 @@ pub struct Places
     ## `moved_from` is empty.
     pub moved int = 0
     pub moved_from List[float] = []
+    ## With squares in turns, the direction the shadow map is drawn along
+    ## (std.gfx3d.104), which the renderer keeps and a program does not set.
+    pub sun Vec3? = none
     pub fresh bool = false
+    ## The items in cells of a grid on the ground, for the questions that are
+    ## asked again each frame (`seen_into`): the cell of each item,
+    ## by the middle of its box; for each cell a box around its items' boxes,
+    ## six numbers, lowest corner then highest; and the grid: where it starts
+    ## on x and z, cells a unit of length, and how many cells across and
+    ## along. One more cell after the grid's holds the items whose numbers are
+    ## not finite. `Scene.place` moves only the items it placed anew, and a
+    ## cell's box only grows until the grid is made again: `cell_drift` counts
+    ## the moves since. No grid (`cell_grid` empty) for a scene most of whose
+    ## items move, which it could not help.
+    pub cell_of List[int] = []
+    pub cell_box List[float] = []
+    pub cell_grid List[float] = []
+    pub cell_drift int = 0
 
 ## The numbers `Places.at` holds for one item.
 pub PLACE_FLOATS := 21
@@ -3768,6 +3974,195 @@ pub fn Places.along(self, n int, d Vec3)(float, float)
         + (d.x * self.at[k + 9] + d.y * self.at[k + 10] + d.z * self.at[k + 11]).abs()
     (at - r, at + r)
 
+## The fewest items a cell of the grid is meant for.
+CELL_ITEMS := 32
+
+## The most cells of the grid across, and along.
+CELL_MOST := 128
+
+## Puts item `n` into the cell its box's middle is in, and that cell's box
+## around its box. The cell it was in before keeps its box.
+fn Places.cell_add(mut self, n int)
+    k := n * PLACE_FLOATS + 9
+    mx := self.at[k]
+    my := self.at[k + 1]
+    mz := self.at[k + 2]
+    ex := self.at[k + 3].abs() + self.at[k + 6].abs() + self.at[k + 9].abs()
+    ey := self.at[k + 4].abs() + self.at[k + 7].abs() + self.at[k + 10].abs()
+    ez := self.at[k + 5].abs() + self.at[k + 8].abs() + self.at[k + 11].abs()
+    across := self.cell_grid[3].to_int()
+    along := self.cell_grid[4].to_int()
+    total := mx + my + mz + ex + ey + ez
+    if not (total - total == 0.0)
+        # Not finite: the cell that is never answered for as a whole.
+        self.cell_of[n] = across * along
+        return
+    cx := ((mx - self.cell_grid[0]) * self.cell_grid[2]).floor().to_int().max(0).min(across - 1)
+    cz := ((mz - self.cell_grid[1]) * self.cell_grid[2]).floor().to_int().max(0).min(along - 1)
+    cell := cz * across + cx
+    self.cell_of[n] = cell
+    b := cell * 6
+    if mx - ex < self.cell_box[b]
+        self.cell_box[b] = mx - ex
+    if my - ey < self.cell_box[b + 1]
+        self.cell_box[b + 1] = my - ey
+    if mz - ez < self.cell_box[b + 2]
+        self.cell_box[b + 2] = mz - ez
+    if mx + ex > self.cell_box[b + 3]
+        self.cell_box[b + 3] = mx + ex
+    if my + ey > self.cell_box[b + 4]
+        self.cell_box[b + 4] = my + ey
+    if mz + ez > self.cell_box[b + 5]
+        self.cell_box[b + 5] = mz + ez
+
+## Makes the grid anew for the items as they are placed: about `CELL_ITEMS`
+## items a cell over the ground their middles cover.
+fn Places.regrid(mut self)
+    count := self.len()
+    self.cell_drift = 0
+    self.cell_grid.clear()
+    if count < CELL_ITEMS * 4
+        # Too few to gain by it.
+        return
+    mut x0 := 1.0e30
+    mut z0 := 1.0e30
+    mut x1 := -1.0e30
+    mut z1 := -1.0e30
+    for n in 0..count
+        k := n * PLACE_FLOATS + 9
+        x := self.at[k]
+        z := self.at[k + 2]
+        if x < x0
+            x0 = x
+        if x > x1
+            x1 = x
+        if z < z0
+            z0 = z
+        if z > z1
+            z1 = z
+    if not (x1 - x0 >= 0.0 and z1 - z0 >= 0.0 and x1 - x0 < 1.0e30 and z1 - z0 < 1.0e30)
+        return
+    # Square cells, as many as give each its share of the items.
+    wanted := (count / CELL_ITEMS).to_float()
+    wide := (x1 - x0).max(1.0e-3)
+    deep := (z1 - z0).max(1.0e-3)
+    side := (wide * deep / wanted)
+        .sqrt()
+        .max(wide / CELL_MOST.to_float())
+        .max(deep / CELL_MOST.to_float())
+    across := ((wide / side).floor().to_int() + 1).min(CELL_MOST)
+    along := ((deep / side).floor().to_int() + 1).min(CELL_MOST)
+    self.cell_grid = [x0, z0, 1.0 / side, across.to_float(), along.to_float()]
+    cells := across * along + 1
+    self.cell_box.clear()
+    self.cell_box.reserve(cells * 6)
+    for _ in 0..cells
+        for _ in 0..3
+            self.cell_box.push(1.0e30)
+        for _ in 0..3
+            self.cell_box.push(-1.0e30)
+    if self.cell_of.len() != count
+        self.cell_of.clear()
+        self.cell_of.reserve(count)
+        for _ in 0..count
+            self.cell_of.push(0)
+    for n in 0..count
+        self.cell_add(n)
+
+## Keeps the grid in step with the items `Scene.place` has just placed.
+fn Places.cells_follow(mut self)
+    count := self.len()
+    if not self.fresh and self.moved * 2 > count
+        # Most items move: asking cells would only add work.
+        self.cell_grid.clear()
+        return
+    if self.fresh
+        or self.cell_grid.len() != 5
+        or self.cell_of.len() != count
+        or self.cell_drift * 2 > count
+        self.regrid()
+        return
+    for i in 0..self.moved
+        self.cell_add(self.moved_from[i * 5].to_int())
+    self.cell_drift += self.moved
+
+## For each cell of the grid what `sight` says of its box: 0 when no item in
+## it can be in the picture, 1 when all are, 2 when each must be asked. A box
+## within a hair of a side is 2, so that rounding cannot make a cell's answer
+## differ from the items' own.
+fn Places.cells_seen(self, sight Sight) List[int]
+    cells := self.cell_box.len() / 6
+    mut out := List[int]()
+    out.reserve(cells)
+    for c in 0..cells - 1
+        b := c * 6
+        if self.cell_box[b] > self.cell_box[b + 3]
+            # No item.
+            out.push(0)
+            continue
+        mx := (self.cell_box[b] + self.cell_box[b + 3]) * 0.5
+        my := (self.cell_box[b + 1] + self.cell_box[b + 4]) * 0.5
+        mz := (self.cell_box[b + 2] + self.cell_box[b + 5]) * 0.5
+        ex := (self.cell_box[b + 3] - self.cell_box[b]) * 0.5
+        ey := (self.cell_box[b + 4] - self.cell_box[b + 1]) * 0.5
+        ez := (self.cell_box[b + 5] - self.cell_box[b + 2]) * 0.5
+        mut state := 1
+        for side in 0..6
+            x := sight.sides[side * 4]
+            y := sight.sides[side * 4 + 1]
+            z := sight.sides[side * 4 + 2]
+            w := sight.sides[side * 4 + 3]
+            at := x * mx + y * my + z * mz + w
+            r := x.abs() * ex + y.abs() * ey + z.abs() * ez
+            hair := 1.0e-6 * ((x * mx).abs() + (y * my).abs() + (z * mz).abs() + w.abs() + r)
+                + 1.0e-9
+            if at + r < 0.0 - hair
+                state = 0
+                break
+            if not (at - r > hair)
+                state = 2
+        out.push(state)
+    # The cell of the items that are not finite.
+    out.push(2)
+    out
+
+## For each cell of the grid whether its box lies wholly beside the square of
+## the shadow map that reaches `reach` around `mid` across `side` and `up`: then
+## no item in it is over the square (`Scene.casters`). A box within a hair of the
+## square's edge is not beside it, so that rounding cannot make a cell's answer
+## differ from the items' own, and neither is the cell of the items that are
+## not finite.
+fn Places.cells_beside(self, side Vec3, up Vec3, mid Vec3, reach float) List[bool]
+    cells := self.cell_box.len() / 6
+    mut out := List[bool]()
+    out.reserve(cells)
+    for c in 0..cells - 1
+        b := c * 6
+        if self.cell_box[b] > self.cell_box[b + 3]
+            # No item.
+            out.push(true)
+            continue
+        mx := (self.cell_box[b] + self.cell_box[b + 3]) * 0.5
+        my := (self.cell_box[b + 1] + self.cell_box[b + 4]) * 0.5
+        mz := (self.cell_box[b + 2] + self.cell_box[b + 5]) * 0.5
+        ex := (self.cell_box[b + 3] - self.cell_box[b]) * 0.5
+        ey := (self.cell_box[b + 4] - self.cell_box[b + 1]) * 0.5
+        ez := (self.cell_box[b + 5] - self.cell_box[b + 2]) * 0.5
+        mut away := false
+        for axis in 0..2
+            d := if axis == 0 then side else up
+            m := if axis == 0 then mid.x else mid.y
+            at := d.x * mx + d.y * my + d.z * mz
+            r := d.x.abs() * ex + d.y.abs() * ey + d.z.abs() * ez
+            hair := 1.0e-6
+                * ((d.x * mx).abs() + (d.y * my).abs() + (d.z * mz).abs() + m.abs() + reach + r)
+                + 1.0e-9
+            if at - r > m + reach + hair or at + r < m - reach - hair
+                away = true
+        out.push(away)
+    out.push(false)
+    out
+
 ## Whether any of item `n`'s box may be in the picture, as `Sight.sees` says.
 pub fn Places.seen(self, n int, sight Sight) bool
     k := n * PLACE_FLOATS + 9
@@ -3811,8 +4206,19 @@ pub fn Places.seen_into(self, mut out List[int], order List[int], sight Sight)
     fy := sight.sides[21]
     fz := sight.sides[22]
     fw := sight.sides[23]
+    # By cells first, where there is a grid for these items: a cell wholly out
+    # of sight or wholly in it answers for its items.
+    gridded := self.cell_grid.len() == 5 and self.cell_of.len() * PLACE_FLOATS == self.at.len()
+    states := if gridded then self.cells_seen(sight) else []
     for q in 0..order.len()
         n := order[q]
+        if gridded
+            state := states[self.cell_of[n]]
+            if state == 0
+                continue
+            if state == 1
+                out.push(n)
+                continue
         k := n * PLACE_FLOATS + 9
         mx := self.at[k]
         my := self.at[k + 1]
@@ -3900,6 +4306,13 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
         out.stale.reserve(count)
         for _ in 0..count
             out.stale.push(true)
+    if out.casting.len() != count
+        out.casting.clear()
+        out.casting.reserve(count)
+        for _ in 0..count
+            out.casting.push(false)
+        for n in 0..count
+            out.stale[n] = true
     mut next := 0
     for item in self.items
         k := next * PLACE_FLOATS
@@ -3910,6 +4323,10 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
         bends := boxed and item.mesh < bent.len() and bent[item.mesh]
         # What bends or sways has another box every frame.
         moving := boxed and (bends or (item.sway != 0.0 and self.wind != none))
+        # `Scene.reach` asks again of an item that starts or stops casting.
+        if out.casting[next - 1] != (item.casts and item.alpha > 0.0)
+            out.casting[next - 1] = not out.casting[next - 1]
+            out.stale[next - 1] = true
         if not moving
             and out.from[f] == item.mesh.to_float()
             and out.from[f + 1] == item.at.x
@@ -3994,14 +4411,16 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
         out.at[k + 18] = z.x * wz
         out.at[k + 19] = z.y * wz
         out.at[k + 20] = z.z * wz
+    out.cells_follow()
 
 ## Fills `out.reach` for the light as it is now, after `Scene.place` into the
-## same `out`: only for the items placed anew since the last call, or for all
-## when the light has turned. The result is what `light_matrix`,
+## same `out`: only for the items placed anew since the last call and those
+## that started or stopped casting, or for all when the light has turned or a
+## mesh has gained or lost its vertices. The result is what `light_matrix`,
 ## `shadow_squares` and `casters` take as `spans`.
 pub fn Scene.reach(self, mut out Places, meshes List[Mesh])
     count := self.items.len()
-    side, up, along := self.light.frame()
+    side, up, along := self.map_frame(out)
     turned := out.lit.len() != 9
         or out.lit[0] != side.x
         or out.lit[1] != side.y
@@ -4020,29 +4439,37 @@ pub fn Scene.reach(self, mut out Places, meshes List[Mesh])
             out.reach.push(0.0)
         for n in 0..out.stale.len()
             out.stale[n] = true
-    mut next := 0
-    for item in self.items
-        n := next
+    # A mesh that gains or loses its vertices changes what its items cast.
+    mut hollow := 0
+    for mesh in meshes
+        hollow = (hollow * 31 + (if mesh.vertex_count() == 0 then 2 else 1)) % 1000000007
+    if hollow != out.hollow
+        out.hollow = hollow
+        for n in 0..out.stale.len()
+            out.stale[n] = true
+    # Only the stale items are read: `Scene.place` marks an item that it
+    # placed anew, or that starts or stops casting, and an item is some
+    # hundreds of bytes, so reading every one each frame was most of this
+    # pass in a large scene that stands still.
+    for n in 0..count
+        if not out.stale[n]
+            continue
+        out.stale[n] = false
         r := n * 6
-        next += 1
+        item := self.items[n]
         if item.mesh < 0
             or item.mesh >= meshes.len()
             or item.alpha <= 0.0
             or not item.casts
             or meshes[item.mesh].vertex_count() == 0
             # Past every square, and no part of what the light must fit.
-            if out.reach[r] != 1.0e30
-                out.reach[r] = 1.0e30
-                out.reach[r + 1] = 1.0e30
-                out.reach[r + 2] = 1.0e30
-                out.reach[r + 3] = -1.0e30
-                out.reach[r + 4] = -1.0e30
-                out.reach[r + 5] = -1.0e30
-                out.stale[n] = true
+            out.reach[r] = 1.0e30
+            out.reach[r + 1] = 1.0e30
+            out.reach[r + 2] = 1.0e30
+            out.reach[r + 3] = -1.0e30
+            out.reach[r + 4] = -1.0e30
+            out.reach[r + 5] = -1.0e30
             continue
-        if not out.stale[n]
-            continue
-        out.stale[n] = false
         k := n * PLACE_FLOATS + 9
         for axis in 0..3
             d := if axis == 0 then side elif axis == 1 then up else along
@@ -4097,13 +4524,20 @@ pub fn Sight.sees(self, box Span) bool
 
 ## The light's three directions: across the shadow map, up it, and the way
 ## the light travels.
-fn Light.frame(self)(Vec3, Vec3, Vec3)
-    along := self.dir.unit()
+fn Light.frame(self, held Vec3? = none)(Vec3, Vec3, Vec3)
+    along := held else self.dir.unit()
     mut side := along.cross(v3(0.0, 1.0, 0.0))
     if side.length() < 1.0e-6
         side = along.cross(v3(1.0, 0.0, 0.0))
     side = side.unit()
     (side, side.cross(along), along)
+
+## The light's three directions the shadow map is drawn along: the sun's, or
+## with squares in turns the one `placed` holds (std.gfx3d.104).
+fn Scene.map_frame(self, placed Places?)(Vec3, Vec3, Vec3)
+    if known := placed
+        return self.light.frame(held: known.sun)
+    self.light.frame()
 
 ## With a reach, the middle of the shadow map's square in the light's
 ## directions, moved a whole texel at a time so that shadows' edges do not crawl
@@ -4139,7 +4573,7 @@ pub fn Scene.casters(
     mut out := List[int]()
     if not self.light.shadows
         return out
-    side, up, along := self.light.frame()
+    side, up, along := self.map_frame(placed)
     # With steps the square has a quarter of the map (std.gfx3d.43), and
     # every nearer square lies inside it.
     across := (if self.shadow_quarters() then SHADOW_SIZE / 2 else SHADOW_SIZE).to_float()
@@ -4148,6 +4582,23 @@ pub fn Scene.casters(
     # Bound once: a list bound to a name inside the loop is copied there.
     have := spans != none
     kept := spans else []
+    # With a grid of the items (`Places.cells_follow`), a cell that lies
+    # wholly beside the square takes its items out before any is read.
+    if mid := middle
+        if have
+            if known := placed
+                if known.cell_grid.len() == 5 and known.cell_of.len() == self.items.len()
+                    # The lists go as arguments: bound to a name here they
+                    # would be copied, 8 bytes an item every frame.
+                    return self.casters_by_cell(
+                        order,
+                        boxes.len(),
+                        kept,
+                        known.cell_of,
+                        known.cells_beside(side, up, mid, reach),
+                        mid,
+                        reach,
+                    )
     for n in order
         item := self.items[n]
         if item.clear() or not item.casts
@@ -4179,6 +4630,37 @@ pub fn Scene.casters(
                     or fy > mid.y + reach
                     or ty < mid.y - reach
                     continue
+        out.push(n)
+    out
+
+## `Scene.casters` for a map with a reach and a grid of the items: `beside`
+## is `Places.cells_beside` and `cell_of` each item's cell.
+fn Scene.casters_by_cell(
+    self,
+    order List[int],
+    meshes int,
+    spans List[float],
+    cell_of List[int],
+    beside List[bool],
+    mid Vec3,
+    reach float,
+) List[int]
+    mut out := List[int]()
+    left := mid.x - reach
+    right := mid.x + reach
+    low := mid.y - reach
+    high := mid.y + reach
+    for n in order
+        if beside[cell_of[n]]
+            continue
+        if spans[n * 6] > right
+            or spans[n * 6 + 3] < left
+            or spans[n * 6 + 1] > high
+            or spans[n * 6 + 4] < low
+            continue
+        item := self.items[n]
+        if item.clear() or not item.casts or item.mesh < 0 or item.mesh >= meshes
+            continue
         out.push(n)
     out
 
@@ -4251,7 +4733,7 @@ pub fn Scene.light_spans(
     boxes List[(Vec3, Vec3)] = [],
     placed Places? = none,
 ) List[float]
-    side, up, along := self.light.frame()
+    side, up, along := self.map_frame(placed)
     turned := Mat4(m: [
         side.x,
         up.x,
@@ -4284,7 +4766,7 @@ pub fn Scene.light_matrix(
     placed Places? = none,
     spans List[float]? = none,
 ) Mat4
-    side, up, along := self.light.frame()
+    side, up, along := self.map_frame(placed)
     mut low := v3(1.0e30, 1.0e30, 1.0e30)
     mut high := v3(-1.0e30, -1.0e30, -1.0e30)
     reach := self.light.shadow_reach
@@ -4383,6 +4865,192 @@ pub fn Scene.shadow_steps(self) int
 ## with lamps' shadows, which have the last quarter (std.gfx3d.58).
 pub fn Scene.shadow_quarters(self) bool
     self.shadow_steps() > 1 or self.lamp_shadows() > 0 or self.covered()
+
+# ---- Squares in turns (std.gfx3d.104) ----
+
+## What a renderer keeps of the sun's squares of the shadow map to draw the
+## farther ones only every other or third frame.
+pub struct SquareKeep
+    ## Counts the frames, for whose turn it is.
+    pub frame int = 0
+    ## The direction the map is drawn along, held while the sun has hardly turned.
+    pub sun Vec3? = none
+    ## Each square as it was last drawn, and what the map was like then.
+    pub drawn List[ShadowStep] = []
+    pub key List[float] = []
+    ## Whether the last call of `turn_squares` wants each square drawn.
+    pub draw List[bool] = []
+
+## After this every square is drawn anew: for a renderer that replaced a mesh
+## or a picture or lost its map.
+pub fn SquareKeep.forget(mut self)
+    self.drawn = []
+
+## Every how many frames a farther square is drawn: `Light.shadow_turns`, and 1
+## with one square.
+pub fn Scene.shadow_turns(self) int
+    if self.shadow_steps() < 2
+        return 1
+    self.light.shadow_turns.max(1).min(3)
+
+## Sets the direction the map is drawn along in `placed`, before `Scene.reach`:
+## the sun's, or with squares in turns the one `keep` holds, until the sun has
+## turned so far that a thing 10 m high would cast its shadow a texel of the
+## nearest square away (std.gfx3d.104).
+pub fn Scene.hold_sun(self, mut keep SquareKeep, mut placed Places)
+    placed.sun = none
+    if self.shadow_turns() < 2
+        keep.sun = none
+        keep.forget()
+        return
+    now := self.light.dir.unit()
+    mut nearest := self.light.shadow_reach
+    for _ in 1..self.shadow_steps()
+        nearest = nearest / 3.0
+    # A shadow's far end moves 10 / sin(e)^2 for each radian the sun sinks or
+    # climbs at `e` over the ground, so a low sun is held far less.
+    leeway := 2.0 * nearest / (SHADOW_SIZE / 2).to_float() / 10.0 * now.y * now.y
+    if held := keep.sun
+        if held.dot(now) > 0.0 and held.cross(now).length() <= leeway
+            placed.sun = held
+            return
+    keep.sun = now
+    placed.sun = now
+
+## `squares`, from `Scene.shadow_squares` for `lm`, with those that keep their
+## drawing this frame read as they were drawn, and in `keep.draw` which are to
+## be drawn. The nearest is drawn every frame and each other one when its turn
+## comes; all of them when the sun's held direction, the number of squares,
+## lamps, meshes or items changed; one when the camera has gone an eighth of
+## its half width from its middle; and one but the farthest when a caster over
+## it moved or bends. `casters` is `Scene.casters`, `meshes` the number of
+## loaded meshes.
+pub fn Scene.turn_squares(
+    self,
+    mut keep SquareKeep,
+    lm Mat4,
+    squares List[ShadowStep],
+    placed Places,
+    casters List[int],
+    meshes int,
+) List[ShadowStep]
+    count := squares.len()
+    turns := self.shadow_turns()
+    keep.draw = [true for _ in 0..count]
+    if turns < 2 or count < 2
+        keep.forget()
+        return squares
+    keep.frame += 1
+    key := [
+        count.to_float(),
+        self.light.shadow_reach,
+        self.lamp_shadows().to_float(),
+        if self.covered() then 1.0 else 0.0,
+        meshes.to_float(),
+        self.items.len().to_float(),
+    ]
+    fresh := keep.drawn.len() != count or key != keep.key or placed.fresh
+    keep.key = key
+    if fresh
+        keep.drawn = squares
+        return squares
+    rects := self.square_rects(lm, squares)
+    mut out := List[ShadowStep]()
+    for k in 0..count
+        q := squares[k]
+        if k > 0 and (keep.frame + k) % turns != 0
+            if old := as_drawn(keep.drawn[k], lm, q)
+                if k == count - 1 or not self.stirred(k, rects, placed, casters)
+                    keep.draw[k] = false
+                    out.push(old)
+                    continue
+        keep.drawn[k] = q
+        # The matrix of the farthest square is `lm` itself.
+        out.push(q)
+    out
+
+## `old`, a square as it was drawn, read from the place `s` of `lm`: its matrix
+## is `lm` scaled and moved, since the light has not turned. `none` when it
+## has, when `now`, the square as it would be drawn, has another size, or when
+## its middle has gone an eighth of the half width.
+fn as_drawn(old ShadowStep, lm Mat4, now ShadowStep) ShadowStep?
+    if old.x != now.x or old.y != now.y or old.side != now.side
+        return none
+    a := old.matrix.m
+    b := lm.m
+    mut scale := [0.0, 0.0, 0.0]
+    mut shift := [0.0, 0.0, 0.0]
+    for row in 0..3
+        o := v3(a[row], a[row + 4], a[row + 8])
+        l := v3(b[row], b[row + 4], b[row + 8])
+        size := l.length()
+        if not (size > 0.0)
+            return none
+        by := o.length() / size
+        if o.minus(l.times(by)).length() > 1.0e-7 * o.length()
+            return none
+        scale[row] = by
+        shift[row] = a[row + 12] - by * b[row + 12]
+    if (scale[0] - now.scale).abs() > 1.0e-6 * now.scale
+        or (scale[1] - now.scale).abs() > 1.0e-6 * now.scale
+        return none
+    # The middles, in the measure of `lm`.
+    half := 1.0 / now.scale
+    if (shift[0] - now.shift_x).abs() / now.scale > half / 8.0
+        or (shift[1] - now.shift_y).abs() / now.scale > half / 8.0
+        return none
+    ShadowStep(
+        matrix: old.matrix,
+        x: old.x,
+        y: old.y,
+        side: old.side,
+        scale: scale[0],
+        shift_x: shift[0],
+        shift_y: shift[1],
+        deep: scale[2],
+        shift_z: shift[2],
+        bias: old.bias,
+    )
+
+## Whether a caster over square `k` of `rects` moved since the last frame, or
+## bends.
+fn Scene.stirred(self, k int, rects List[float], placed Places, casters List[int]) bool
+    side, up, _ := self.map_frame(placed)
+    mut balls := List[float]()
+    for i in 0..placed.moved_from.len() / 5
+        n := placed.moved_from[i * 5].to_int()
+        if n >= self.items.len() or not self.items[n].casts
+            continue
+        for j in 1..5
+            balls.push(placed.moved_from[i * 5 + j])
+        if n < placed.len()
+            now := placed.box(n)
+            balls.extend([
+                now.mid.x,
+                now.mid.y,
+                now.mid.z,
+                now.hx.length() + now.hy.length() + now.hz.length(),
+            ])
+    for n in casters
+        if self.items[n].pose.len() > 0 and n < placed.len()
+            now := placed.box(n)
+            balls.extend([
+                now.mid.x,
+                now.mid.y,
+                now.mid.z,
+                now.hx.length() + now.hy.length() + now.hz.length(),
+            ])
+    for i in 0..balls.len() / 4
+        at := v3(balls[i * 4], balls[i * 4 + 1], balls[i * 4 + 2])
+        r := balls[i * 4 + 3]
+        u := side.dot(at)
+        v := up.dot(at)
+        if u + r >= rects[k * 4]
+            and u - r <= rects[k * 4 + 1]
+            and v + r >= rects[k * 4 + 2]
+            and v - r <= rects[k * 4 + 3]
+            return true
+    false
 
 # ---- Rain cover (std.gfx3d.85) ----
 
@@ -4627,6 +5295,9 @@ pub struct MapPart
     ## Which of a lamp's six sides this is, as `cube_side` numbers them; -1
     ## for the sun's.
     pub face int = -1
+    ## Which of the sun's squares this is, for `Run.in_square`; -1 for a
+    ## lamp's and the rain's, which draw everything.
+    pub step int = -1
 
 ## Every square a GPU draws of the shadow map: the sun's `squares`, then six
 ## for each lamp that casts shadows (std.gfx3d.58). With `flip` the lamps' are
@@ -4639,8 +5310,8 @@ pub fn map_parts(
     lamps List[PointLight]? = none,
 ) List[MapPart]
     mut out := [
-        MapPart(matrix: q.matrix, x: q.x, y: q.y, side: q.side, inset: 4, lamp: -1)
-        for q in squares
+        MapPart(matrix: q.matrix, x: q.x, y: q.y, side: q.side, inset: 4, lamp: -1, step: k)
+        for k, q in squares.enumerate()
     ]
     casting := scene.lamp_shadows().min(plan.lamps.len())
     side := lamp_face_side(casting)
@@ -4752,6 +5423,8 @@ pub fn LampKeep.settled(self, lamps List[PointLight], casting int) List[PointLig
 fn Scene.lamp_flag(self, n int) int
     if not self.items[n].casts or self.items[n].alpha < 1.0
         return -1
+    if m := self.items[n].shadow_mesh
+        return (m + 1) * 0x10000000000
     if self.items[n].cutoff <= 0.0
         return 0
     1 + ((self.items[n].texture else -1) + 1) * 4096 + (self.items[n].cutoff * 4095.0)
