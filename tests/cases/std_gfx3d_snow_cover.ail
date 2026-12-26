@@ -1,0 +1,50 @@
+## Lying snow (std.gfx3d.130): white on what faces up and is open to the sky,
+## in patches at part cover, less on cut-outs, none under a roof.
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+## The middle pixel of a square seen from above and beside.
+fn seen(
+    cover float,
+    cutoff float = 0.0,
+    take float = 1.0,
+    roof bool = false,
+) int ! render.RenderError
+    mut r := render.software()
+    square := r.add_mesh(gfx3d.box(2.0, 0.1, 2.0))
+    white := image.Image(width: 1, height: 1, pixels: bytes.from_list([255, 255, 255, 255]))
+    skin := r.add_texture(white)
+    mut items := [gfx3d.Instance(
+        mesh: square,
+        at: gfx3d.v3(0.0, 0.0, 0.0),
+        color: 0x304030,
+        texture: skin,
+        cutoff: cutoff,
+        rain_take: take,
+    )]
+    if roof
+        items.push(gfx3d.Instance(mesh: square, at: gfx3d.v3(0.0, 3.0, 0.0), color: 0x303030))
+    camera := gfx3d.camera(gfx3d.v3(0.0, 1.5, 2.0), gfx3d.v3(0.0, 0.0, 0.0), 40.0, 1.0)
+    mut scene := gfx3d.scene(camera, items, 0x000000)
+    scene.light.shadows = true
+    if roof
+        scene.rain_cover = gfx3d.RainCover()
+    scene.snow_cover = cover
+    picture := r.render(scene, 65, 65)?
+    (picture.pixel(32, 32) >> 8) & 0xffffff
+
+fn light(color int) int
+    ((color >> 16) & 255) + ((color >> 8) & 255) + (color & 255)
+
+fn main() ! render.RenderError
+    bare := light(seen(0.0)?)
+    full := light(seen(1.0)?)
+    leaf := light(seen(1.0, cutoff: 0.5)?)
+    print("full cover whitens: {full > bare + 200}")
+    print("a cut-out holds less: {leaf > bare and leaf < full}")
+    print("an item that takes none stays bare: {light(seen(1.0, take: 0.0)?) == bare}")
+    print("under a roof bare: {light(seen(1.0, roof: true)?) == light(seen(0.0, roof: true)?)}")
+    print("joints first: {gfx3d.snow_share(0.4, 1.0, 1.0, 1.0, 1.0) >= gfx3d.snow_share(0.4, 1.0, 1.0, 1.0, 0.0)}")
+    print("walls bare, none at no cover: {gfx3d.snow_share(1.0, 1.0, 1.0, 0.0, 0.0)} {gfx3d.snow_share(0.0, 1.0, 1.0, 1.0, 1.0)}")
+    print("full on flat ground: {gfx3d.snow_share(1.0, 3.0, 4.0, 1.0, 0.0)}")

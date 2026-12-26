@@ -2681,3 +2681,37 @@ fn main()
     coat := gfx3d.Finish(sheen: 0x606878, soak: 0.8)
     print(coat.soak)
 ```
+
+**std.gfx3d.130** — `Scene.snow_cover`, 0 by default, from 0 to 1, is how much
+snow lies. A veil takes none. A place with normal `n` before its normal map
+and `m` after it takes `snow_share(cover, x, z, n.y, tilt)`, where `tilt` is
+`(1 - m . n) * 4` held to 0 to 1:
+`faces * clamp(5 * (cover * (1.4 + tilt) - 0.2 - held), 0, 1)`, with `faces`
+`(n.y - 0.35) / 0.45` held to 0 to 1 and `held` the puddles' noise
+(std.gfx3d.82) at `SNOW_PATCH` (0.7) patches a unit. So walls stay bare, snow
+lies in patches, the joints and edges of a normal map fill first, and at 1
+all flat ground is white. It is multiplied by what the item takes of the rain
+(`rain_take`, `rain_by_alpha`, std.gfx3d.123) and by `rain_cover`
+(std.gfx3d.85), and by `SNOW_LEAF` (0.6) on a cut-out. Where it is `s` the
+surface's color goes `s` of the way to (`SNOW_RED` 0.80, `SNOW_GREEN` 0.82,
+`SNOW_BLUE` 0.86), before the light, so that it is blue in shade by the sky's
+light; its metal, shine, sheen, strands and light's wrap are multiplied by
+`1 - s`, a material's roughness goes `s` of the way to 1, and water, soak
+(std.gfx3d.126) and puddles are multiplied by `1 - s`: snow wins over them.
+The frame is wet (std.gfx3d.49) for the shaders' purpose while `snow_cover`
+is above 0, with no water where `wetness` is 0. At 0 every picture is as
+without. The three renderers draw the same picture. *(ADR 1838)*
+
+```ail rules=std.gfx3d.130
+use std.gfx3d
+
+fn main()
+    # Flat ground under a full cover, a wall, and a half cover in a joint.
+    print(gfx3d.snow_share(1.0, 3.0, 4.0, 1.0, 0.0))
+    print(gfx3d.snow_share(1.0, 3.0, 4.0, 0.0, 0.0))
+    print(gfx3d.snow_share(0.5, 3.0, 4.0, 1.0, 1.0) >= gfx3d.snow_share(0.5, 3.0, 4.0, 1.0, 0.0))
+    camera := gfx3d.camera(gfx3d.v3(0.0, 2.0, 4.0), gfx3d.v3(0.0, 0.0, 0.0), 40.0, 1.0)
+    mut scene := gfx3d.scene(camera, [], 0x8494a4)
+    scene.snow_cover = 0.4
+    print(scene.snow_cover)
+```

@@ -484,6 +484,7 @@ SHADERS := """
         // gfx3d.look_code: under -2.25 the mesh's normals are kept.
         if ((cut > 0.0 || veil > 0) && !front && in.mat.y >= -2.25) n = -n;
         float lies = n.y;
+        float3 flat_n = n;
         float3 bump = bumps.sample(smooth_bumps, in.uv).rgb * 2.0 - 1.0;
         float4 rough_held = rough.sample(smooth_rough, in.uv);
         float roughness = rough_held.g;
@@ -532,6 +533,7 @@ SHADERS := """
         // gfx3d.rain_open): rain is gfx3d.rain_slot.
         float open = 1.0;
         float soak = 0.0;
+        float snow = 0.0;
         if ((fx_set & 16896) == 16896 && veil == 0 && f.rain[2].w > 0.0) \{
             float rx = in.world.x * f.rain[0].x + f.rain[0].z;
             float rz = in.world.z * f.rain[0].y + f.rain[0].w;
@@ -561,6 +563,19 @@ SHADERS := """
             int drinks = int(in.color.w);
             soak = (float(drinks & 255) * saturate((0.4765 - red) / 0.4765)
                     + float(drinks >> 8) * saturate((red - 0.5235) / 0.4765)) / 255.0;
+        }
+        // Lying snow (std.gfx3d.130, gfx3d.snow_share): shaft[2].w is
+        // Scene.snow_cover. Where it lies it wins over water, soak and shine.
+        if ((fx_set & 512) != 0 && veil == 0 && f.shaft[2].w > 0.0) \{
+            float faces = saturate((lies - 0.35) / 0.45);
+            float tilt = saturate((1.0 - dot(n, flat_n)) * 4.0);
+            float2 spot = in.world.xz * 0.7;
+            float held = 0.65 * puddle_wave(spot) + 0.35 * puddle_wave(spot * 2.03 + float2(17.3, 5.1));
+            float level = min(f.shaft[2].w, 1.0) * (1.4 + tilt) - 0.2 - held;
+            snow = faces * saturate(level * 5.0) * open;
+            if (leaf) snow *= 0.6;
+            open *= 1.0 - snow;
+            soak *= 1.0 - snow;
         }
         if ((fx_set & 2560) == 2560 && veil == 0) \{
             float2 spot = in.world.xz * f.extra.z;
@@ -708,6 +723,9 @@ SHADERS := """
             float most = saturate(max(own.r, max(own.g, own.b)));
             strand_kept = (1.0 - most * most) * (1.0 - most * most);
         }
+        sheen *= 1.0 - snow;
+        wrap *= 1.0 - snow;
+        combed *= 1.0 - snow;
         bool haired = (fx_set & 16777216) != 0 && combed > 0.0;
         // Wet fibres lie flat: cloth loses its shine (std.gfx3d.126).
         if ((fx_set & 512) != 0) \{
@@ -792,6 +810,10 @@ SHADERS := """
             shine *= 1.0 - roughness;
             gloss = 1.0 + (gloss - 1.0) * (1.0 - roughness);
         }
+        // Snow is matte (std.gfx3d.130).
+        shine *= 1.0 - snow;
+        metal *= 1.0 - snow;
+        if (material) coarse += (1.0 - coarse) * snow;
         // Rain (std.gfx3d.49, gfx3d.soaked): sky.y is the wetness. What the
         // surface drinks wets it on all sides (gfx3d.soak_share).
         float wet_up = saturate(n.y);
@@ -1005,6 +1027,7 @@ SHADERS := """
         float3 base = in.color.rgb * sampled.rgb;
         if ((fx_set & 131072) == 0 || in.tint.x <= 8.0) base *= in.tint;
         if (!hole) \{ /*PAINT*/ }
+        base = mix(base, float3(0.80, 0.82, 0.86), snow);
         float left = (1.0 - (0.3 + 0.2 * soak) * wet) * (1.0 - 0.1 * puddle);
         float3 given = glows.sample(smooth_glows, in.uv).rgb;
         if ((maps & 4) == 0) given = float3(0.0);
