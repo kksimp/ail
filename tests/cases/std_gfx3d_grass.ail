@@ -3,6 +3,7 @@
 ## stands; far squares send fewer blades and fewer points.
 
 use std.gfx3d
+use std.gfx3d.spirv
 use std.gfx3d.render
 use std.image
 
@@ -287,7 +288,7 @@ fn main() ! render.RenderError
     ))
     meadow := wide.add_ground(gfx3d.ground([0.0 for _ in 0..289], 17, 128.0))
     # The ground is drawn plainly here, so the field is told so.
-    lawn := gfx3d.Grass(at: gfx3d.v3(0.0, 0.0, 0.0), ground: meadow, floor: 0.0)
+    mut lawn := gfx3d.Grass(at: gfx3d.v3(0.0, 0.0, 0.0), ground: meadow, floor: 0.0)
     mut view := gfx3d.scene(
         camera,
         [gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x55752f)],
@@ -437,3 +438,22 @@ fn main() ! render.RenderError
     if times := wide.timings()
         print("released ground: no blades {times.blades == 0}")
     print("another handle after a release: {wide.add_ground(flat(0.0))}")
+
+    # A field changes its ground only with a `floor` and with blades.
+    mut turf := gfx3d.scene(open.camera, [], 0)
+    fresh := turf.lawned()
+    turf.grass = [gfx3d.Grass(at: gfx3d.v3(0.0, 0.0, 0.0), ground: 0, floor: 0.5)]
+    shaded_ground := turf.lawned()
+    turf.grass[0].floor = 0.0
+    flat_ground := turf.lawned()
+    turf.grass[0].floor = 0.5
+    turf.grass[0].density = 0.0
+    print("lawned {fresh} {shaded_ground} {flat_ground} {turf.lawned()}")
+
+    # The two shaders of grass are SPIR-V, and a ground by place has its own.
+    shaders := [
+        spirv.grass_vertex_words(),
+        spirv.grass_vertex_words(by_place: true),
+        spirv.grass_fragment_words(),
+    ]
+    print("grass shaders {shaders.all(|w| w[0] == 0x07230203 and w.len() > 50)} {shaders[0] != shaders[1] and shaders[0] != shaders[2]}")
