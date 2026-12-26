@@ -16,7 +16,7 @@ if (-not (Test-Path $csc)) { [Console]::Error.WriteLine('app-host: csc.exe (.NET
 if (-not (Test-Path $exe) -or ((Get-Item $src).LastWriteTime -gt (Get-Item $exe).LastWriteTime)) {
     [Console]::Error.WriteLine("app-host: building $exe")
     New-Item -ItemType Directory -Force (Split-Path $exe) | Out-Null
-    & $csc /nologo /optimize /target:winexe /platform:x64 "/out:$exe" `
+    & $csc /nologo /optimize /unsafe /target:winexe /platform:x64 "/out:$exe" `
         /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll $src
     if ($LASTEXITCODE -ne 0) { [Console]::Error.WriteLine('app-host: the build failed'); exit 1 }
 }

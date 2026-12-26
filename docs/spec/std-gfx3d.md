@@ -532,7 +532,9 @@ answer. *(ADR 1692)*
 **std.gfx3d.36** — `view.set_scale(s)`, above 0 and at most 8, draws `s` pixels
 for each point: `view.pixel_size()` is the size of the frames, and `w` and `h`
 stay points, as do the canvas, its ops and its events. A view with a scale other
-than 1 fills its canvas and leaves the window's size alone. *(ADR 1692)*
+than 1 fills its canvas and leaves the window's size alone. Where frames are
+copied and the host has to enlarge or shrink one, the Windows host smooths it;
+at the canvas's own size it is copied pixel for pixel. *(ADR 1692)*
 
 **std.gfx3d.37** — `view.close(mut renderer)` lets go of the view as
 `std.gfx3d.35` does and draws nothing in its place, for a program that goes back

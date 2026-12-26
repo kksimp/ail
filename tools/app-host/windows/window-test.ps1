@@ -7,7 +7,7 @@ if (-not (Test-Path $csc)) { Write-Output 'window test: csc.exe (.NET Framework 
 $build = Join-Path $here 'build'
 New-Item -ItemType Directory -Force $build | Out-Null
 $exe = Join-Path $build 'WindowTest.exe'
-& $csc /nologo /platform:x64 /main:WindowTest "/out:$exe" /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
+& $csc /nologo /unsafe /platform:x64 /main:WindowTest "/out:$exe" /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
     (Join-Path $here 'Host.cs') (Join-Path $here 'WindowTest.cs')
 if ($LASTEXITCODE -ne 0) { Write-Output 'window test: RED the build failed'; exit 1 }
 & $exe (Join-Path $build 'menu-bar.png')
