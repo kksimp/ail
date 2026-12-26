@@ -5,6 +5,7 @@
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); the designer asked for the feature ("fast launch", turned into build-time start-up work)
 - **Topic:** Native backend: start-up
 - **Spec rules:** none (no language behaviour changes; [native-abi.md §12](../design/native-abi.md))
+- **Extended by:** [ADR 1861](1861-start-up-image-on-linux.md) (Linux)
 - **Amends:** [ADR 0604](0604-native-computed-constants.md) (where a computed constant's value comes from)
 
 ## Context
