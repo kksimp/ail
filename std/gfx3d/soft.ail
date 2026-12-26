@@ -1324,6 +1324,7 @@ fn fill_triangle(
     mut ta := a
     mut tb := b
     mut tc := c
+    mut crests := [a, b, c]
     bedded := if item.sunk() then maps.normals else none
     veiled := if _ := veil then true else false
     mirrors := if v := veil then v.mirror else false
@@ -1358,13 +1359,27 @@ fn fill_triangle(
             # Where the line of sight meets the relief (std.gfx3d.125): the
             # pictures are read there, as large as they are here.
             mut unshaded := 1.0
+            mut covers := 0.0
             if bed := bedded
                 here := a.p
                     .times(pa)
                     .plus(b.p.times(pb))
                     .plus(c.p.times(pc))
                     .times(1.0 / (pa + pb + pc))
-                over, down, kept := relieved(
+                # The pixel's size across the sight: of its two ways over the
+                # surface the shorter one.
+                mut span := 1.0e20
+                for step_x, step_y in [(1.0, 0.0), (0.0, 1.0)]
+                    qa := edge(b, c, cx + step_x, cy + step_y) / area * a.iw
+                    qb := edge(c, a, cx + step_x, cy + step_y) / area * b.iw
+                    qc := edge(a, b, cx + step_x, cy + step_y) / area * c.iw
+                    next := a.p
+                        .times(qa)
+                        .plus(b.p.times(qb))
+                        .plus(c.p.times(qc))
+                        .times(1.0 / (qa + qb + qc))
+                    span = span.min(next.minus(here).length())
+                over, down, kept, front_u, front_v, front := relieved(
                     maps,
                     item,
                     camera,
@@ -1372,8 +1387,15 @@ fn fill_triangle(
                     n.unit(),
                     here,
                     placed(bed, a, b, c, area, cx, cy),
+                    span,
                 )
-                unshaded = kept
+                covers = front
+                if front > 0.0
+                    for which, one in [a, b, c].enumerate()
+                        crests[which] = one
+                        crests[which].u = one.u + front_u
+                        crests[which].v = one.v + front_v
+                unshaded = kept + (1.0 - kept) * front
                 ta.u = a.u + over
                 tb.u = b.u + over
                 tc.u = c.u + over
@@ -1399,6 +1421,9 @@ fn fill_triangle(
                     elif edge_alpha < item.cutoff
                         continue
                 tint = textured(picture, ta, tb, tc, area, cx, cy)
+                if covers > 0.0
+                    edged := textured(picture, crests[0], crests[1], crests[2], area, cx, cy)
+                    tint = tint.plus(edged.minus(tint).times(covers))
                 if patches > 0.0
                     # The same picture `PATCH_SPAN` times larger (std.gfx3d.66).
                     mut wide := [ta, tb, tc]
@@ -1424,7 +1449,11 @@ fn fill_triangle(
                 and area > 0.0 then n.times(-1.0) else n
             lies := normal.unit().y
             if bumps := maps.normals
-                normal = bumped(maps, normal.unit(), textured(bumps, ta, tb, tc, area, cx, cy))
+                mut turn := textured(bumps, ta, tb, tc, area, cx, cy)
+                if covers > 0.0
+                    edged := textured(bumps, crests[0], crests[1], crests[2], area, cx, cy)
+                    turn = turn.plus(edged.minus(turn).times(covers))
+                normal = bumped(maps, normal.unit(), turn)
             mut shine := item.shine
             mut gloss := item.gloss.max(0.0)
             # The red of the roughness map: where the item's finishes are
@@ -2080,7 +2109,9 @@ fn surface(
 ## How far the pictures of an item with `relief` are moved at a pixel, in u and
 ## v, and the share of the sun that its own relief leaves (std.gfx3d.125). `at`
 ## is the pixel's place in the world, `n` its normal, `to_read` its place on the
-## picture and the size of copy to read there.
+## picture and the size of copy to read there, `pixel` the pixel's size there.
+## Then the same move to the top of a stone that the sight just clears, and how
+## much of the pixel that stone covers.
 fn relieved(
     maps Maps,
     item gfx3d.Instance,
@@ -2089,19 +2120,22 @@ fn relieved(
     n gfx3d.Vec3,
     at gfx3d.Vec3,
     to_read (float, float, float),
-)(float, float, float)
-    img := maps.normals else return (0.0, 0.0, 1.0)
+    pixel float,
+)(float, float, float, float, float, float)
+    flat_out := (0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
+    img := maps.normals else return flat_out
     far := item.relief_far.ceil().max(1.0).min(1000.0)
     away := if eye := camera.eye() then at.minus(eye).length() else 0.0
-    deep := item.relief.min(3.99) * (1.0 - gfx3d.smooth_step(far * 2.0 / 3.0, far, away))
+    mut deep := item.relief.min(3.99) * (1.0 - gfx3d.smooth_step(far * 2.0 / 3.0, far, away))
+    deep = deep * gfx3d.smooth_step(gfx3d.RELIEF_FAINT, gfx3d.RELIEF_CLEAR, deep / pixel)
     if deep <= 0.0
-        return (0.0, 0.0, 1.0)
+        return flat_out
     # How u and v grow along the surface, for each unit of the world.
     right := maps.ac.cross(n)
     up := n.cross(maps.ab)
     whole := maps.ab.dot(right)
     if whole.abs() < 1.0e-20
-        return (0.0, 0.0, 1.0)
+        return flat_out
     du, dv, eu, ev := maps.turns
     grow_u := right.times(du).plus(up.times(eu)).times(1.0 / whole)
     grow_v := right.times(dv).plus(up.times(ev)).times(1.0 / whole)
@@ -2116,23 +2150,38 @@ fn relieved(
     steps := (gfx3d.RELIEF_STEPS + 0.5 - gfx3d.RELIEF_FEWER * flat).floor()
     mut above := 0.0
     mut hit := 1.0
+    # How far the line passed above the place before the last.
+    mut before := 0.0
+    # Where it passes just over a stone, and how much of the pixel that covers.
+    mut crest := 0.0
+    mut cover := 0.0
     for k in 0..steps.to_int() + 1
         part := k.to_float() / steps
         under := part - (1.0 - sample_alpha(img, u + way_u * part, v + way_v * part, level))
+        if k >= 2 and 0.0 - under > above and above <= before
+            # The least it passes over by, on a curve through three places.
+            bend := before - 2.0 * above - under
+            lean := (before + under) / bend.max(1.0e-6)
+            least := above - (before + under) * lean * 0.125
+            share := 0.5 - (least * deep / pixel).max(-0.5)
+            if share > cover
+                cover = share
+                crest = (k.to_float() - 1.0 + lean * 0.5) / steps
         if under >= 0.0
             # Between the last place above the surface and this one.
             back := if k == 0 then 0.0 else under / (under + above).max(1.0e-5)
             hit = part - back / steps
             break
+        before = above
         above = 0.0 - under
     over := way_u * hit
     down := way_v * hit
     if not item.relief_shade
-        return (over, down, 1.0)
+        return (over, down, 1.0, way_u * crest, way_v * crest, cover)
     to_sun := light.dir.unit().times(-1.0)
     high := n.dot(to_sun)
     if high <= 0.0
-        return (over, down, 1.0)
+        return (over, down, 1.0, way_u * crest, way_v * crest, cover)
     climb := to_sun.minus(n.times(high)).times(deep / high.max(gfx3d.RELIEF_LOW))
     climb_u := climb.dot(grow_u)
     climb_v := climb.dot(grow_v)
@@ -2146,7 +2195,7 @@ fn relieved(
             level,
         )
         most = most.max(hit - up_by - low)
-    (over, down, 1.0 - (most * gfx3d.RELIEF_DARK).min(1.0))
+    (over, down, 1.0 - (most * gfx3d.RELIEF_DARK).min(1.0), way_u * crest, way_v * crest, cover)
 
 ## The normal `n` turned by the map's color `texel`: red along the texture's u,
 ## green up the picture (against v), blue out of the surface.

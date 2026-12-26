@@ -35,8 +35,18 @@ no height is read. The distance, the depth and whether the relief shades itself
 travel in the place of the record's cut-off, which such an item does not have,
 so a record is not longer.
 
+**Edges are soft and small stones flat.** Where one stone hides the next the
+picture jumps, and the samples of a pixel do not help, as they share one color.
+So a stone the sight just clears is mixed in by how much of the pixel it covers;
+only such pixels read two pictures again. And the depth fades where it is under
+4 pixels. Against the same view drawn 16 times larger, a near wall and floor
+come 6 and 8 in 100 closer and flicker 8 less while walking, and far cobbles
+flicker nearly as little as with a normal map alone.
+
 ## Rejected alternatives
 
+- **Turning normals that face away at an edge.** Measured with the soft edges:
+  no nearer to the large picture.
 - **A picture of its own for the heights.** One more binding on three renderers
   and a fourth picture for each material.
 - **Drawing finer triangles near the eye.** Work for each mesh, and the devices

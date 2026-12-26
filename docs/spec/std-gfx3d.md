@@ -1027,6 +1027,19 @@ the place is on the straight line between the last one above the surface and
 the first one under it. With `d` the distance from the eye, the depth is
 `relief * (1 - smooth_step(f * 2 / 3, f, d))`, where `f` is `relief_far` (15)
 rounded up, 1 to 1000; from `f` on nothing is asked. `relief` counts up to 3.99.
+That depth is multiplied by `smooth_step(1, 4, p)`, `p` being how many pixels
+deep it is, for a pixel as large as the shorter of the two ways over the surface
+to the next ones: stones of a pixel or two would shimmer.
+
+Where the line passes less than half a pixel over a stone, that stone covers a
+part of the pixel. At each place `k` from the third that is above the surface,
+with the line higher there than one place back and no lower one place before
+that (`h2`, `h1`, `h0` from the first of the three on, shares of the depth), the
+line clears the stone by `h1 - (h2 - h0) * s / 8` at the place `k - 1 + s / 2`,
+`s` being `(h2 - h0) / (h2 - 2 * h1 + h0)`. The stone covers
+`0.5 - max(o, -0.5)`, `o` being that clearance in pixels; the one that covers most
+counts. The item's color and normals pictures are mixed by that share with
+themselves at that stone, and so much less of the relief's own shadow counts.
 
 With `relief_shade` what stands out keeps the sun off what lies lower: from the
 place met, four places on the way to the sun are asked, and the sun's light is

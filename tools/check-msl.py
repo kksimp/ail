@@ -32,6 +32,7 @@ float4 operator*(float4x4, float4);
 float4x4 operator*(float4x4, float4x4);
 #define device
 #define constant const
+#define thread
 #define vertex
 #define fragment
 #define kernel
