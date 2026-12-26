@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-12-26
 - Decided by: AI (delegated, ADR 0076)
-- Spec: std.gfx3d.96, std.gfx3d.103
+- Spec: std.gfx3d.96, std.gfx3d.103, std.gfx3d.104
 
 ## Context
 
@@ -26,6 +26,12 @@ shader once for each square, though only the farthest one shows it.
   thing in the map and a shadow's edge is several texels soft, so a few
   closed lumps give much the same shadow for a fraction of the triangles.
 
+- **`Light.shadow_turns`** (std.gfx3d.104): the farther squares are drawn in
+  turn, each held one read as drawn by scaling and moving the farthest
+  square's place, so no shader changes. The map's direction of the sun is
+  held for about 0.05 degrees, so a slowly moving sun still saves; off by
+  default, since a mover's shadow far off is late.
+
 ## Rejected
 
 - **An item that only casts** (the smaller step the issue offered): the
@@ -34,3 +40,6 @@ shader once for each square, though only the farthest one shows it.
   there to drop.
 - **A list of draws for each square:** records written up to once a square,
   for the same triangles drawn.
+- **A sun direction for each held square:** reading it needs a rotation per
+  square in every shader that reads the map; one held direction for the map
+  needs none.

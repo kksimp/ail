@@ -163,6 +163,15 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkBeginCommandBuffer(cb int, info int)
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkEndCommandBuffer(cb int) i32
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdBeginRenderPass(cb int, info int, contents int)
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdEndRenderPass(cb int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdClearAttachments(
+    cb int,
+    attachment_count int,
+    attachments int,
+    rect_count int,
+    rects int,
+)
+
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdBindPipeline(cb int, point int, pipe int)
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdSetBlendConstants(cb int, constants int)
@@ -365,6 +374,8 @@ struct Target
 
 ## The shadow map and the pipelines that read it (std.gfx3d.14).
 struct Shade
+    ## The shadow map's pass that keeps what the map holds (std.gfx3d.104).
+    held_pass int
     ## The render pass, image and framebuffer that draw the map.
     pass int
     image int
@@ -656,6 +667,10 @@ pub struct Vulkan
     ## Whether each square of the shadow map draws only what lies over it
     ## (std.gfx3d.96); `AIL_3D_SQUARE_CULL=0` draws every caster into each.
     culls_squares bool = true
+    ## What draws the farther squares of the shadow map in turns
+    ## (std.gfx3d.104), and the casters of the frame for it.
+    square_keep gfx3d.SquareKeep
+    cast_now List[int] = []
     ## For finding one long frame in a window (`AIL_3D_SLOW_MS=N`): each frame
     ## that took over N ms from the end of the one before to its own end prints
     ## its parts. `marks` are the readings of the clock in `present` or `draw`, and the
@@ -1832,6 +1847,7 @@ pub fn open() Vulkan ! VulkanError
         seen: [],
         clocks: (env.get("AIL_3D_CLOCKS") else "") == "1",
         culls_squares: (env.get("AIL_3D_SQUARE_CULL") else "") != "0",
+        square_keep: gfx3d.SquareKeep(),
         slow_ms: (env.get("AIL_3D_SLOW_MS") else "").to_int() else 0,
         cut_first: (env.get("AIL_3D_CUT_DEPTH") else "").to_int() else -1,
         cut_exact: (env.get("AIL_3D_CUT_EXACT") else "").to_int() else -1,
@@ -2327,6 +2343,7 @@ pub fn Vulkan.set_sky(mut self, mesh int)
 ## Frees the uploaded texture of `handle` and uploads `tex` in its place; one not
 ## yet uploaded is left for the next frame.
 pub fn Vulkan.replace_texture(mut self, handle int, tex gfx3d.Texture) ! VulkanError
+    self.square_keep.forget()
     at := handle + 1
     if at <= 0 or at >= self.textures.len()
         return
@@ -2680,6 +2697,7 @@ pub fn Vulkan.replace(mut self, handle int, mesh gfx3d.Mesh) ! VulkanError
             self.close_batch(found)
             self.batch = none
         return
+    self.square_keep.forget()
     self.idle()?
     old := self.loaded[handle]
     unsafe
@@ -2769,6 +2787,7 @@ fn Vulkan.place(mut self, meshes List[gfx3d.Mesh], scene gfx3d.Scene)
         self.bent.push(self.loaded[k].joints > 0)
         self.jointed.push(self.loaded[k].joints)
     scene.place(mut self.places, self.boxes, self.bent)
+    scene.hold_sun(mut self.square_keep, mut self.places)
     # How far each caster reaches across the light, for the light's matrix,
     # the squares of its shadow map and the choice of casters.
     if scene.light.shadows
@@ -2811,6 +2830,8 @@ fn Vulkan.plan(
         placed: self.places,
         spans: self.places.reach,
     ) else scene.casters(self.order, self.boxes, self.bent, placed: self.places)
+    if scene.shadow_turns() > 1
+        self.cast_now = casters
     scene.plan_kept_into(
         mut self.planned,
         mut self.places,
@@ -2868,10 +2889,14 @@ fn push_matrices(a int, to_clip gfx3d.Mat4, lm gfx3d.Mat4)
         f32_at(a, 64 + i * 4, lm.m[i])
 
 ## A depth image of one sample, kept after the pass for copying.
-fn make_map_pass(device int) int ! VulkanError
+fn make_map_pass(device int, held bool = false) int ! VulkanError
     attachments := rec(36)
     # D32 float 126; clear 1, store 0; final layout transfer source 6.
-    attachment(attachments, 0, 126, 1, 1, 0, 6)
+    # With squares of the last frame held (std.gfx3d.104) it is taken up (0)
+    # in that layout in place of cleared.
+    attachment(attachments, 0, 126, 1, if held then 0 else 1, 0, 6)
+    if held
+        u32_at(attachments, 28, 6)
     depth_ref := rec(8)
     u32_at(depth_ref, 4, 3)
     subpass := rec(72)
@@ -3042,6 +3067,7 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
         glow = make_pipeline(self.device, layout, self.render_pass, Kind.Solid, true, glows: true)?
     Shade(
         pass: pass,
+        held_pass: make_map_pass(self.device, held: true)?,
         image: image,
         framebuffer: framebuffer,
         map_pipeline: make_pipeline(self.device, self.layout, pass, Kind.Map, false)?,
@@ -3707,8 +3733,16 @@ fn Vulkan.record_map(mut self, squares List[gfx3d.ShadowStep], scene gfx3d.Scene
     size := gfx3d.SHADOW_SIZE
     clears := rec(16)
     f32_at(clears, 0, 1.0)
+    # With squares held (std.gfx3d.104) the map is kept, and each square that
+    # is drawn is emptied first: aspect depth (2), the depth 1, one layer.
+    kept := self.square_keep.draw.any(|drawn| not drawn)
+    wipe := rec(24)
+    u32_at(wipe, 0, 2)
+    f32_at(wipe, 8, 1.0)
+    wiped := rec(24)
+    u32_at(wiped, 20, 1)
     pass_info := info(43, 64)
-    i64_at(pass_info, 16, made.pass)
+    i64_at(pass_info, 16, if kept then made.held_pass else made.pass)
     i64_at(pass_info, 24, made.framebuffer)
     u32_at(pass_info, 40, size)
     u32_at(pass_info, 44, size)
@@ -3749,6 +3783,16 @@ fn Vulkan.record_map(mut self, squares List[gfx3d.ShadowStep], scene gfx3d.Scene
         for part in parts
             # Each square of the map in turn (std.gfx3d.43); the outermost
             # four texels of the sun's stay empty (std.gfx3d.27).
+            if kept
+                if part.step >= 0
+                    and part.step < self.square_keep.draw.len()
+                    and not self.square_keep.draw[part.step]
+                    continue
+                u32_at(wiped, 0, part.x)
+                u32_at(wiped, 4, part.y)
+                u32_at(wiped, 8, part.side)
+                u32_at(wiped, 12, part.side)
+                vkCmdClearAttachments(cb, 1, wipe, 1, wiped)
             f32_at(viewport, 0, part.x.to_float())
             f32_at(viewport, 4, part.y.to_float())
             f32_at(viewport, 8, part.side.to_float())
@@ -3829,6 +3873,8 @@ fn Vulkan.record_map(mut self, squares List[gfx3d.ShadowStep], scene gfx3d.Scene
         picture,
         region,
         barrier,
+        wipe,
+        wiped,
     ]
         release(r)
 
@@ -4415,13 +4461,22 @@ pub fn Vulkan.draw(
     self.place(meshes, scene)
     self.mark()
     lm := self.light_of(meshes, scene, self.places, self.places.reach)
-    squares := self.squares_of(meshes, scene, lm, self.places, self.places.reach)
+    mut squares := self.squares_of(meshes, scene, lm, self.places, self.places.reach)
     c2 := time.mono_ns()
     self.mark()
     self.lamps_now = scene.lamps_in_order()
     self.uses_now = scene.item_uses()
     self.mark()
     self.plan(scene, meshes, lm, squares)?
+    # Which squares are drawn this frame, the others read as they were.
+    squares = scene.turn_squares(
+        mut self.square_keep,
+        lm,
+        squares,
+        self.places,
+        self.cast_now,
+        self.loaded.len() * 65536 + self.textures.len(),
+    )
     c3 := time.mono_ns()
     self.mark()
     self.choose_lit(scene)?
@@ -4462,7 +4517,7 @@ pub fn Vulkan.draw(
     if self.clocks
         if scene.light.shadows
             drawn := [mesh.count for mesh in self.loaded]
-            io.eprint("std.gfx3d {scene.square_tally(self.planned, squares.len(), drawn)}")
+            io.eprint("std.gfx3d {scene.square_tally(self.planned, squares.len(), drawn)}, drawn this frame {self.square_keep.draw}")
         io.eprint("std.gfx3d clocks, ms: sizing and loading {ms(start, c0)}, passes {ms(c0, c1)}, places and light {ms(c1, c2)}, plan {ms(c2, c3)}, lamps and shadow map {ms(c3, c4)}, recording {ms(c4, prepared)}, handed over until done {ms(prepared, c5)}, reading the clocks {ms(c5, copying)}, gpu {times.gpu_ms else 0.0:.2} of it the shadow map {times.shadows_ms else 0.0:.2}")
     unsafe
         # In one call: a loop of pointer writes took 16 ms for 1280 by 800.
@@ -6687,12 +6742,21 @@ pub fn Vulkan.present(
     self.place(meshes, scene)
     self.mark()
     lm := self.light_of(meshes, scene, self.places, self.places.reach)
-    squares := self.squares_of(meshes, scene, lm, self.places, self.places.reach)
+    mut squares := self.squares_of(meshes, scene, lm, self.places, self.places.reach)
     self.mark()
     self.lamps_now = scene.lamps_in_order()
     self.uses_now = scene.item_uses()
     self.mark()
     self.plan(scene, meshes, lm, squares)?
+    # Which squares are drawn this frame, the others read as they were.
+    squares = scene.turn_squares(
+        mut self.square_keep,
+        lm,
+        squares,
+        self.places,
+        self.cast_now,
+        self.loaded.len() * 65536 + self.textures.len(),
+    )
     self.mark()
     self.choose_lit(scene)?
     self.mark()

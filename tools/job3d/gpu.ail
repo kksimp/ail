@@ -1253,6 +1253,31 @@ fn stood_in(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
             if not near(a.pixel(x, y), b.pixel(x, y))
                 off += 1
     print("shadow of another mesh: {off} of 65536 pixels differ {off < 1500}")
+    # The farther squares drawn in turn (std.gfx3d.104), the camera walking:
+    # the frames are those of squares drawn every frame but for a few pixels
+    # where one square gives way to the next.
+    mut turned := scene
+    mut worst := 0
+    # First every frame in turns, so that squares are held from one to the
+    # next, then each again with every square drawn.
+    turned.light.shadow_turns = 2
+    mut held := List[image.Image]()
+    for f in 0..8
+        eye := gfx3d.v3(0.05 * f.to_float(), 6.0, 7.0)
+        turned.camera = gfx3d.camera(eye, gfx3d.v3(0.0, 0.0, 0.0), 55.0, 1.0)
+        held.push(gpu.render(turned, 256, 256)?)
+    turned.light.shadow_turns = 1
+    for f in 0..8
+        eye := gfx3d.v3(0.05 * f.to_float(), 6.0, 7.0)
+        turned.camera = gfx3d.camera(eye, gfx3d.v3(0.0, 0.0, 0.0), 55.0, 1.0)
+        every := gpu.render(turned, 256, 256)?
+        mut apart := 0
+        for y in 0..256
+            for x in 0..256
+                if not near(held[f].pixel(x, y), every.pixel(x, y))
+                    apart += 1
+        worst = worst.max(apart)
+    print("shadow squares in turns: at most {worst} of 65536 pixels differ {worst < 700}")
 
 fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
     floor := gpu.add_mesh(gfx3d.box(14.0, 0.2, 14.0))

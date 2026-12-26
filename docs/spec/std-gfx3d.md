@@ -2384,3 +2384,35 @@ fn main()
     print("{scene.cast_mesh(0)} {scene.cast_holed(0)}")
 ```
 
+**std.gfx3d.104** — `Light.shadow_turns`, 1 by default, above 1 with shadow
+steps (std.gfx3d.43) has a GPU draw the nearest square of the shadow map
+every frame and each other one every second frame, or third with 3 or more.
+A square held from before is read as it was drawn, so shadows stay where they
+were in the world as the camera moves. All squares are drawn when the number
+of squares, the reach, the casting lamps, the meshes, pictures or number of
+items change; one when the camera has gone an eighth of its half width from
+its middle; and one but the farthest when a caster over it moved or bends.
+The map is drawn along one direction of the sun until the sun has turned so
+far that a thing 10 high casts its shadow a texel of the nearest square away,
+then along the new one, every square again; the light on surfaces follows the
+sun at once. In the farthest square a moving thing's shadow may be a frame or
+two late, and wind (std.gfx3d.42) does not redraw a square. The CPU's
+renderer draws every square every frame. `scene.turn_squares` is what the
+GPU renderers ask: it gives the squares to read and in `SquareKeep.draw` those
+to draw. *(ADR 1808)*
+
+```ail rules=std.gfx3d.104
+use std.gfx3d
+
+fn main()
+    mut light := gfx3d.default_light()
+    light.shadows = true
+    light.shadow_reach = 36.0
+    light.shadow_steps = 3
+    light.shadow_turns = 2
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0)
+    scene.light = light
+    print(scene.shadow_turns())
+```
+
