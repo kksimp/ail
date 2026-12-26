@@ -1,0 +1,128 @@
+## What compressed pictures save (std.gfx3d.110): 64 blocks of stone, each with
+## a color picture and a normal map of its own, seen at a slant, a camera that
+## walks by.
+##
+##     ./ail run tools/job3d/maps.ail [SIDE [FRAMES [WIDTH HEIGHT [packed] [ahead]]]]
+##
+## SIDE is the pictures' width and height, 1024 by default. With `packed` they
+## are BC7 and BC5. With `ahead`, on a Mac, frames overlap as in a window.
+## Printed: the card's mean milliseconds, the frame's time on the clock, the
+## bytes of the pictures as the card holds them, and the last frame's pixels as
+## one number. `AIL_3D_BC=0` has a card unpack them.
+use std.env
+use std.gfx3d
+use std.gfx3d.metal
+use std.gfx3d.render
+use std.image
+use std.mem
+use std.time
+
+fn painted(n int, kind int) image.Image
+    mut px := List[u8]()
+    px.reserve(n * n * 4)
+    mut state := 7 + kind
+    for y in 0..n
+        for x in 0..n
+            state = (state * 1103515245 + 12345) % 2147483648
+            grain := state / 65536 % 17 - 8
+            stone := (x / 96 + y / 64 + kind) % 3
+            px.push((60 + stone * 50 + grain + x % 96 / 4).max(0).min(255).to_u8())
+            px.push((50 + stone * 40 + grain + kind).max(0).min(255).to_u8())
+            px.push((45 + stone * 20 + grain).max(0).min(255).to_u8())
+            px.push(255.to_u8())
+    image.Image(width: n, height: n, pixels: bytes.from_list(px))
+
+fn bumps(n int, kind int) image.Image
+    mut px := List[u8]()
+    px.reserve(n * n * 4)
+    for y in 0..n
+        for x in 0..n
+            u := (((x + kind * 7) % 64).to_float() - 31.5) / 48.0
+            v := ((y % 64).to_float() - 31.5) / 48.0
+            out := (1.0 - u * u - v * v).max(0.0).sqrt()
+            unit := gfx3d.v3(u, 0.0 - v, out).unit()
+            px.push((unit.x * 127.5 + 127.5).round().to_int().to_u8())
+            px.push((unit.y * 127.5 + 127.5).round().to_int().to_u8())
+            px.push((unit.z * 127.5 + 127.5).round().to_int().to_u8())
+            px.push(255.to_u8())
+    image.Image(width: n, height: n, pixels: bytes.from_list(px))
+
+fn ranked(values List[float], share float) float
+    if values.len() == 0
+        return 0.0
+    sorted := values.sorted()
+    sorted[(share * (sorted.len() - 1).to_float() + 0.5).to_int()]
+
+fn main() ! render.RenderError
+    args := env.args()
+    side := if args.len() > 0 then (args[0].to_int() else 1024) else 1024
+    frames := if args.len() > 1 then (args[1].to_int() else 120) else 120
+    w := if args.len() > 3 then (args[2].to_int() else 2560) else 2560
+    h := if args.len() > 3 then (args[3].to_int() else 1440) else 1440
+    words := if args.len() > 4 then args.slice(4) else []
+    mut r := render.open()
+    cube := r.add_mesh(gfx3d.box(3.0, 3.0, 3.0))
+    mut items := List[gfx3d.Instance]()
+    mut held := 0
+    for k in 0..64
+        mut color := gfx3d.texture(painted(side, k), anisotropy: 8)
+        mut normal := gfx3d.texture(bumps(side, k), anisotropy: 8)
+        if words.contains("packed")
+            color = gfx3d.packed(color, gfx3d.BC7)
+            normal = gfx3d.packed(normal, gfx3d.BC5)
+        first := r.add_prepared(color)?
+        second := r.add_prepared(normal)?
+        seen := if r.reads_blocks() then [color, normal] else [
+            gfx3d.unpacked(color),
+            gfx3d.unpacked(normal),
+        ]
+        for t in seen
+            held += gfx3d.texture_bytes(t).len()
+        items.push(gfx3d.Instance(
+            mesh: cube,
+            at: gfx3d.v3((k % 8).to_float() * 4.0 - 14.0, 0.0, (k / 8).to_float() * -4.0),
+            color: 0xffffff,
+            texture: first,
+            normals: second,
+        ))
+    mut scene := gfx3d.Scene(
+        camera: gfx3d.camera(gfx3d.v3(0.0, 6.0, 8.0), gfx3d.v3(0.0, 0.0, -8.0), 70.0, 1.0),
+        items: items,
+        light: gfx3d.default_light(),
+        background: 0x9db8d0,
+    )
+    mut targets := List[metal.Shared]()
+    if words.contains("ahead")
+        for _ in 0..3
+            if made := r.shared(w, h)
+                targets.push(made)
+    mut gpus := List[float]()
+    mut walls := List[float]()
+    unsafe
+        dst := mem.alloc(w * h * 4, 0.to_u8())
+        for f in 0..frames + 5
+            t := f.to_float() * 0.02
+            eye := gfx3d.v3(3.0 * t.sin(), 6.0, 8.0 + 2.0 * t.cos())
+            scene.camera = gfx3d.camera(
+                eye,
+                gfx3d.v3(0.0, 0.0, -8.0),
+                70.0,
+                w.to_float() / h.to_float(),
+            )
+            start := time.mono_ns()
+            if targets.len() == 3
+                r.render_shared(scene, w, h, targets[f % 3], ahead: true)?
+            else
+                r.render_to(scene, w, h, dst)?
+            if f >= 5
+                walls.push((time.mono_ns() - start).to_float() / 1000000.0)
+                if times := r.timings()
+                    gpus.push(times.gpu_ms else 0.0)
+        mut sum := 0
+        for at in 0..w * h * 4
+            sum = (sum * 31 + dst.offset(at).read().to_int()) % 1000000007
+        print("{r.backend()}: pictures {side}, {w}x{h}, {frames} frames, blocks on the card: {words.contains("packed") and r.reads_blocks()}")
+        card := if gpus.len() > 0 then gpus.sum() / gpus.len().to_float() else 0.0
+        print("card {card:.2} ms; frame on the clock: middle {ranked(walls, 0.5):.2} ms, worst 1 in 20 {ranked(walls, 0.95):.2}{if targets.len() == 3 then ", frames overlapping" else ""}")
+        print("pictures: {held} bytes")
+        print("last frame's pixels: {sum}")

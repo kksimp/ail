@@ -2419,3 +2419,43 @@ fn main()
     print(scene.shadow_turns())
 ```
 
+**std.gfx3d.110** — `Texture.blocks` is 0 for plain pictures, four bytes a
+pixel, or `BC7` or `BC5`: then each picture's `pixels` are its blocks of 4 by 4
+pixels, 16 bytes each, row by row, its `width` and `height` still in pixels.
+`gfx3d.packed(texture, blocks)` makes them from every picture and size, as
+BC7 (color with alpha) or BC5 (red and green alone, for normal maps), and
+`gfx3d.unpacked` gives the plain pictures back. Blocks made elsewhere are
+taken as they are. `add_prepared` and `update_prepared` hand them to a GPU
+that reads them (`renderer.reads_blocks()`), where they take a quarter of the
+memory; for the CPU's renderer and a GPU that does not, or with `AIL_3D_BC=0`,
+they are unpacked. A normal map whose blue is 0, as a BC5 map is read, has its
+blue worked out from the normal's length. Surroundings (std.gfx3d.50) stay
+plain. Packing is lossy and slow next to a frame: do it when the game is built
+(std.gfx3d.111). *(ADR 1817)*
+
+```ail rules=std.gfx3d.110
+use std.gfx3d
+use std.image
+
+fn main() ! image.ImageError
+    img := image.solid(8, 8, 0x808080ff)?
+    made := gfx3d.packed(gfx3d.texture(img), gfx3d.BC7)
+    print(made.levels[0].pixels.len())
+```
+
+**std.gfx3d.111** — `gfx3d.texture_bytes(texture)` is a texture, packed or not,
+as bytes for a file, and `gfx3d.texture_from(bytes)` reads it back without
+making its sizes or blocks again. Bytes that are not such a texture, or that
+end early or go on after it, are a `gfx3d.TextureError`. Surroundings are not
+written. *(ADR 1817)*
+
+```ail rules=std.gfx3d.111
+use std.gfx3d
+use std.image
+
+fn main() ! image.ImageError | gfx3d.TextureError
+    img := image.solid(8, 8, 0x808080ff)?
+    data := gfx3d.texture_bytes(gfx3d.texture(img))
+    again := gfx3d.texture_from(data)?
+    print(again.levels.len())
+```

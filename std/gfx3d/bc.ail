@@ -1,0 +1,693 @@
+## Compressed pictures: BC7 (color with alpha, mode by mode as Direct3D 11,
+## Vulkan and Metal read it) and BC5 (two numbers a pixel, for normal maps),
+## each 16 bytes for a block of 4 by 4 pixels, a quarter of the bytes of the
+## plain picture (std.gfx3d.110). `std.gfx3d` packs and unpacks textures with
+## it; a program has no need to name this module.
+##
+## The decoder and its partition and anchor tables follow bc7decomp.cpp of
+## bc7enc_rdo (https://github.com/richgel999/bc7enc_rdo), rewritten in AIL and
+## changed; used under its MIT license:
+## Copyright(c) 2020-2021 Richard Geldreich, Jr.
+## The packer is written for AIL: a line through each block's colors, refined
+## by least squares, in the modes 6, 1 and 5.
+##
+## A picture's blocks are kept row by row from the top, left to right; a picture
+## whose side is no multiple of 4 has its last row or column repeated.
+
+pub BC7 := 7
+pub BC5 := 5
+
+SPLIT2 := [
+    52428, 34952, 61166, 60616, 51328, 65260, 65224, 60544, 51200, 65516, 65152, 59392, 65512,
+    65280, 65520, 61440, 63248, 142, 28928, 2254, 140, 29456, 12544, 36046, 2188, 12560, 26214,
+    13932, 6120, 4080, 29070, 14748, 43690, 61680, 23130, 13260, 15420, 21930, 38550, 42330, 29646,
+    5064, 12876, 15324, 27030, 49980, 39270, 1632, 626, 1252, 20032, 10016, 51510, 37740, 14790,
+    25500, 37686, 40134, 33150, 59160, 52464, 4044, 30532, 60962,
+]
+
+SPLIT3 := [
+    2858963024, 1784303680, 1515864576, 1414570152, 2779054080, 2694860880, 1431675040, 1515868240,
+    2857697280, 2857719040, 2863289600, 2425393296, 2492765332, 2762253476, 2846200912, 705315408,
+    2777960512, 172118100, 2779096320, 1436590240, 2829603924, 1785348160, 2762231808, 437912832,
+    5285028, 2862977168, 342452500, 1768494080, 2693105056, 2860651540, 1352967248, 1784283648,
+    2846195712, 1351655592, 2829094992, 606348324, 11162880, 613566756, 608801316, 1352993360,
+    1342874960, 2863285316, 1717960704, 2778768800, 1352683680, 1764256040, 1152035396, 1717986816,
+    2856600644, 1420317864, 2508232064, 2526451200, 2824098984, 2157286784, 2853442580, 2526412800,
+    2863272980, 2689618080, 2695210400, 2516582400, 1082146944, 2846402984, 2863311428, 709513812,
+]
+
+ANCHOR2 := [
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 2, 8, 2, 2, 8, 8, 15, 2, 8,
+    2, 2, 8, 8, 2, 2, 15, 15, 6, 8, 2, 8, 15, 15, 2, 8, 2, 2, 2, 15, 15, 6, 6, 2, 6, 8, 15, 15, 2,
+    2, 15, 15, 15, 15, 15, 2, 2, 15,
+]
+
+ANCHOR31 := [
+    3, 3, 15, 15, 8, 3, 15, 15, 8, 8, 6, 6, 6, 5, 3, 3, 3, 3, 8, 15, 3, 3, 6, 10, 5, 8, 8, 6, 8, 5,
+    15, 15, 8, 15, 3, 5, 6, 10, 8, 15, 15, 3, 15, 5, 15, 15, 15, 15, 3, 15, 5, 5, 5, 8, 5, 10, 5,
+    10, 8, 13, 15, 12, 3, 3,
+]
+
+ANCHOR32 := [
+    15, 8, 8, 3, 15, 15, 3, 8, 15, 15, 15, 15, 15, 15, 15, 8, 15, 8, 15, 3, 15, 8, 15, 8, 3, 15, 6,
+    10, 15, 15, 10, 8, 15, 3, 15, 10, 10, 8, 9, 10, 6, 15, 8, 15, 3, 6, 6, 8, 15, 3, 15, 15, 15, 15,
+    15, 15, 15, 15, 15, 15, 3, 15, 15, 8,
+]
+
+# By mode: subsets, partition bits, rotation bits, index selection bits, color
+# bits, alpha bits, a p-bit for each endpoint, one for each subset, index bits,
+# second index bits.
+SUBSETS := [3, 2, 3, 2, 1, 1, 1, 2]
+PARTITION_BITS := [4, 6, 6, 6, 0, 0, 0, 6]
+ROTATION_BITS := [0, 0, 0, 0, 2, 2, 0, 0]
+SELECT_BITS := [0, 0, 0, 0, 1, 0, 0, 0]
+COLOR_BITS := [4, 6, 5, 7, 5, 7, 7, 5]
+ALPHA_BITS := [0, 0, 0, 0, 6, 8, 7, 5]
+END_PBITS := [1, 0, 0, 1, 0, 0, 1, 1]
+SHARED_PBITS := [0, 1, 0, 0, 0, 0, 0, 0]
+INDEX_BITS := [3, 3, 2, 2, 2, 2, 4, 2]
+SECOND_BITS := [0, 0, 0, 0, 3, 2, 0, 0]
+
+# How far from the first endpoint to the second an index stands, in 64ths, for
+# indices of 2, 3 and 4 bits, one list after another from 0, 4 and 12.
+WEIGHTS := [
+    0, 21, 43, 64, 0, 9, 18, 27, 37, 46, 55, 64, 0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51,
+    55, 60, 64,
+]
+
+fn weight_at(bits int) int
+    if bits == 2
+        0
+    elif bits == 3
+        4
+    else
+        12
+
+fn blend(a int, b int, weight int) int
+    (a * (64 - weight) + b * weight + 32) >> 6
+
+## The bytes `width` by `height` pixels take as blocks.
+pub fn block_bytes(width int, height int) int
+    ((width + 3) / 4) * ((height + 3) / 4) * 16
+
+## The `n` bits of a block's four 32-bit words from bit `at` on, the lowest first.
+fn bits(words List[int], at int, n int) int
+    word := at / 32
+    shift := at % 32
+    if shift + n <= 32
+        return (words[word] >> shift) & ((1 << n) - 1)
+    low := words[word] >> shift
+    high := words[word + 1] & ((1 << (shift + n - 32)) - 1)
+    low | (high << (32 - shift))
+
+## Writes the 64 bytes, red green blue alpha row by row, of the BC7 block at
+## byte `at` of `data` to `out`. A block of no known mode is all zeros.
+fn decode7(data bytes, at int, mut out List[int])
+    words := [data.u32_le(at + 4 * k) for k in 0..4]
+    mut mode := 0
+    while mode < 8 and ((words[0] >> mode) & 1) == 0
+        mode += 1
+    if mode == 8
+        for i in 0..64
+            out[i] = 0
+        return
+    subsets := SUBSETS[mode]
+    mut pos := mode + 1
+    part := bits(words, pos, PARTITION_BITS[mode])
+    pos += PARTITION_BITS[mode]
+    rotation := bits(words, pos, ROTATION_BITS[mode])
+    pos += ROTATION_BITS[mode]
+    select_ := bits(words, pos, SELECT_BITS[mode])
+    pos += SELECT_BITS[mode]
+    count := subsets * 2
+    color_bits := COLOR_BITS[mode]
+    alpha_bits := ALPHA_BITS[mode]
+    mut ends := [255 for _ in 0..count * 4]
+    for c in 0..3
+        for e in 0..count
+            ends[e * 4 + c] = bits(words, pos, color_bits)
+            pos += color_bits
+    if alpha_bits > 0
+        for e in 0..count
+            ends[e * 4 + 3] = bits(words, pos, alpha_bits)
+            pos += alpha_bits
+    mut wide := color_bits
+    mut wide_alpha := alpha_bits
+    if END_PBITS[mode] == 1 or SHARED_PBITS[mode] == 1
+        mut p := 0
+        for e in 0..count
+            if END_PBITS[mode] == 1 or e % 2 == 0
+                p = bits(words, pos, 1)
+                pos += 1
+            for c in 0..(if alpha_bits > 0 then 4 else 3)
+                ends[e * 4 + c] = ends[e * 4 + c] * 2 + p
+        wide += 1
+        if alpha_bits > 0
+            wide_alpha += 1
+    for e in 0..count
+        for c in 0..(if alpha_bits > 0 then 4 else 3)
+            n := if c == 3 then wide_alpha else wide
+            v := ends[e * 4 + c] << (8 - n)
+            ends[e * 4 + c] = v | (v >> n)
+    mut subset := [0 for _ in 0..16]
+    mut second := 0
+    mut third := 0
+    if subsets == 2
+        for i in 0..16
+            subset[i] = (SPLIT2[part] >> i) & 1
+        second = ANCHOR2[part]
+    elif subsets == 3
+        for i in 0..16
+            subset[i] = (SPLIT3[part] >> (2 * i)) & 3
+        second = ANCHOR31[part]
+        third = ANCHOR32[part]
+    index_bits := INDEX_BITS[mode]
+    other_bits := SECOND_BITS[mode]
+    mut first := [0 for _ in 0..16]
+    for i in 0..16
+        n := if i == 0
+            or (subsets > 1 and i == second)
+            or (subsets > 2 and i == third) then index_bits - 1 else index_bits
+        first[i] = bits(words, pos, n)
+        pos += n
+    mut other := [0 for _ in 0..16]
+    if other_bits > 0
+        for i in 0..16
+            n := if i == 0 then other_bits - 1 else other_bits
+            other[i] = bits(words, pos, n)
+            pos += n
+    for i in 0..16
+        low := subset[i] * 8
+        mut color := WEIGHTS[weight_at(index_bits) + first[i]]
+        mut alpha := color
+        if other_bits > 0
+            alpha = WEIGHTS[weight_at(other_bits) + other[i]]
+            if select_ == 1
+                held := color
+                color = alpha
+                alpha = held
+        for c in 0..3
+            out[i * 4 + c] = blend(ends[low + c], ends[low + 4 + c], color)
+        out[i * 4 + 3] = blend(ends[low + 3], ends[low + 7], alpha)
+        if rotation > 0
+            held := out[i * 4 + 3]
+            out[i * 4 + 3] = out[i * 4 + rotation - 1]
+            out[i * 4 + rotation - 1] = held
+
+## The 16 numbers of the 8-byte BC4 block at byte `at` of `data`.
+fn decode4(data bytes, at int, mut out List[int], into int)
+    a := data[at].to_int()
+    b := data[at + 1].to_int()
+    mut levels := [a, b, 0, 0, 0, 0, 0, 255]
+    if a > b
+        for k in 2..8
+            levels[k] = ((8 - k) * a + (k - 1) * b + 3) / 7
+    else
+        for k in 2..6
+            levels[k] = ((6 - k) * a + (k - 1) * b + 2) / 5
+    low := data.u32_le(at + 2)
+    high := data[at + 6].to_int() | (data[at + 7].to_int() << 8)
+    all := low | (high << 32)
+    for i in 0..16
+        out[i * 4 + into] = levels[(all >> (3 * i)) & 7]
+
+## The plain picture, four bytes a pixel, that the blocks `data` hold, of
+## `format` `BC7` or `BC5`. A BC5 picture has its two numbers in red and green,
+## blue 0 and alpha 255, as a GPU reads it.
+pub fn unpack(data bytes, width int, height int, format int) bytes
+    requires width > 0 and height > 0
+    requires format == BC7 or format == BC5
+    requires data.len() == block_bytes(width, height)
+    across := (width + 3) / 4
+    rows := [unpack_row(data, width, height, format, row) par for row in 0..(height + 3) / 4]
+    bytes.concat(rows)
+
+## The pixel rows that row `row` of the blocks holds.
+fn unpack_row(data bytes, width int, height int, format int, row int) bytes
+    across := (width + 3) / 4
+    tall := (height - row * 4).min(4)
+    mut out := [0.to_u8() for _ in 0..width * tall * 4]
+    mut block := [0 for _ in 0..64]
+    for k in 0..across
+        at := (row * across + k) * 16
+        if format == BC7
+            decode7(data, at, mut block)
+        else
+            for i in 0..16
+                block[i * 4 + 2] = 0
+                block[i * 4 + 3] = 255
+            decode4(data, at, mut block, 0)
+            decode4(data, at + 8, mut block, 1)
+        for y in 0..tall
+            for x in 0..(width - k * 4).min(4)
+                to := (y * width + k * 4 + x) * 4
+                for c in 0..4
+                    out[to + c] = block[(y * 4 + x) * 4 + c].to_u8()
+    bytes.from_list(out)
+
+# ---- Packing ----
+
+## A block being written, 128 bits in four words.
+struct Out
+    words List[int]
+    pos int = 0
+
+fn Out.put(mut self, n int, value int)
+    word := self.pos / 32
+    shift := self.pos % 32
+    self.words[word] = self.words[word] | ((value << shift) & 0xffffffff)
+    if shift + n > 32
+        self.words[word + 1] = self.words[word + 1] | (value >> (32 - shift))
+    self.pos += n
+
+## The two ends, in every channel from `first` for `channels`, of the line along
+## which the pixels `members` of `px` (16 pixels, four numbers each) lie most.
+fn line(px List[int], members List[int], first int, channels int)(List[float], List[float])
+    n := members.len()
+    mut mean := [0.0, 0.0, 0.0, 0.0]
+    for i in members
+        for c in 0..channels
+            mean[c] += px[i * 4 + first + c].to_float()
+    for c in 0..channels
+        mean[c] /= n.to_float()
+    mut cov := [0.0 for _ in 0..16]
+    for i in members
+        for a in 0..channels
+            da := px[i * 4 + first + a].to_float() - mean[a]
+            for b in 0..channels
+                cov[a * 4 + b] += da * (px[i * 4 + first + b].to_float() - mean[b])
+    # The row of the channel that varies most is a good start.
+    mut widest := 0
+    for c in 1..channels
+        if cov[c * 5] > cov[widest * 5]
+            widest = c
+    mut axis := [cov[widest * 4 + c] for c in 0..4]
+    for _ in 0..8
+        mut next := [0.0, 0.0, 0.0, 0.0]
+        mut most := 0.0
+        for a in 0..channels
+            for b in 0..channels
+                next[a] += cov[a * 4 + b] * axis[b]
+            most = most.max(next[a].abs())
+        if most == 0.0
+            break
+        for a in 0..4
+            axis[a] = next[a] / most
+    mut long := 0.0
+    for c in 0..channels
+        long += axis[c] * axis[c]
+    mut low := 0.0
+    mut high := 0.0
+    if long > 0.0
+        for i in members
+            mut t := 0.0
+            for c in 0..channels
+                t += (px[i * 4 + first + c].to_float() - mean[c]) * axis[c]
+            t /= long
+            low = low.min(t)
+            high = high.max(t)
+    a := [(mean[c] + axis[c] * low).max(0.0).min(255.0) for c in 0..channels]
+    b := [(mean[c] + axis[c] * high).max(0.0).min(255.0) for c in 0..channels]
+    (a, b)
+
+## For each of `members`, the index of `bits` bits whose color between the ends
+## `a` and `b` is nearest, into `indices`; returns the squared error left.
+fn choose(
+    px List[int],
+    members List[int],
+    first int,
+    a List[int],
+    b List[int],
+    bits int,
+    mut indices List[int],
+) int
+    base := weight_at(bits)
+    channels := a.len()
+    mut palette := [0 for _ in 0..(1 << bits) * channels]
+    for k in 0..(1 << bits)
+        for c in 0..channels
+            palette[k * channels + c] = blend(a[c], b[c], WEIGHTS[base + k])
+    mut total := 0
+    for i in members
+        mut best := 1000000000
+        for k in 0..(1 << bits)
+            mut err := 0
+            for c in 0..channels
+                d := palette[k * channels + c] - px[i * 4 + first + c]
+                err += d * d
+            if err < best
+                best = err
+                indices[i] = k
+        total += best
+    total
+
+## The ends that leave the least squared error with every member at the place
+## its index names, or `a` and `b` again when the indices do not say.
+fn refine(
+    px List[int],
+    members List[int],
+    first int,
+    a List[float],
+    b List[float],
+    bits int,
+    indices List[int],
+)(List[float], List[float])
+    base := weight_at(bits)
+    mut aa := 0.0
+    mut ab := 0.0
+    mut bb := 0.0
+    for i in members
+        t := WEIGHTS[base + indices[i]].to_float() / 64.0
+        aa += (1.0 - t) * (1.0 - t)
+        ab += (1.0 - t) * t
+        bb += t * t
+    det := aa * bb - ab * ab
+    if det.abs() < 0.000001
+        return (a, b)
+    mut low := a
+    mut high := b
+    for c in 0..a.len()
+        mut at := 0.0
+        mut bt := 0.0
+        for i in members
+            t := WEIGHTS[base + indices[i]].to_float() / 64.0
+            v := px[i * 4 + first + c].to_float()
+            at += (1.0 - t) * v
+            bt += t * v
+        low[c] = ((at * bb - bt * ab) / det).max(0.0).min(255.0)
+        high[c] = ((bt * aa - at * ab) / det).max(0.0).min(255.0)
+    (low, high)
+
+## A way to keep an end: the numbers written, the p-bit and the values read back.
+struct End
+    kept List[int]
+    p int
+    read List[int]
+
+## The 7-bit number whose value with `p` below it, widened to 8 bits, is nearest
+## `v`; `short` for mode 1's 6 bits, else mode 6's 7.
+fn nearest(v float, p int, short bool)(int, int)
+    top := if short then 63 else 127
+    guess := ((v * (if short then 127.0 else 255.0) / 255.0 - p.to_float()) / 2.0).round().to_int()
+    mut best := 0
+    mut read := 0
+    mut off := 1000.0
+    for q in [guess - 1, guess, guess + 1]
+        if q >= 0 and q <= top
+            x := q * 2 + p
+            wide := if short then (x << 1) | (x >> 6) else x
+            if (wide.to_float() - v).abs() < off
+                off = (wide.to_float() - v).abs()
+                best = q
+                read = wide
+    (best, read)
+
+## `v` kept as a mode 6 end: 7 bits a channel and one p-bit. An opaque block
+## keeps alpha 255 exactly, and a clear end alpha 0.
+fn end6(v List[float], opaque bool) End
+    mut made := End(kept: [], p: 0, read: [])
+    mut off := -1.0
+    for p in 0..2
+        if (opaque or v[3] >= 254.5) and p == 0
+            continue
+        if not opaque and v[3] <= 0.5 and p == 1
+            continue
+        mut kept := [0, 0, 0, 0]
+        mut read := [0, 0, 0, 0]
+        mut err := 0.0
+        for c in 0..4
+            q, r := nearest(if opaque and c == 3 then 255.0 else v[c], p, false)
+            kept[c] = q
+            read[c] = r
+            err += (r.to_float() - v[c]) * (r.to_float() - v[c])
+        if off < 0.0 or err < off
+            off = err
+            made = End(kept: kept, p: p, read: read)
+    made
+
+## The block of mode 6 and its squared error.
+fn mode6(px List[int], opaque bool)(int, List[int])
+    all := [i for i in 0..16]
+    mut low, mut high := line(px, all, 0, 4)
+    mut indices := [0 for _ in 0..16]
+    mut best := -1
+    mut words := [0, 0, 0, 0]
+    for _ in 0..3
+        a := end6(low, opaque)
+        b := end6(high, opaque)
+        err := choose(px, all, 0, a.read, b.read, 4, mut indices)
+        if best < 0 or err < best
+            best = err
+            words = write6(a, b, indices)
+        if err == 0
+            break
+        next_low, next_high := refine(px, all, 0, low, high, 4, indices)
+        low = next_low
+        high = next_high
+    (best, words)
+
+fn write6(a End, b End, indices List[int]) List[int]
+    swap := indices[0] >= 8
+    one := if swap then b else a
+    two := if swap then a else b
+    mut out := Out(words: [0, 0, 0, 0])
+    out.put(7, 64)
+    for c in 0..4
+        out.put(7, one.kept[c])
+        out.put(7, two.kept[c])
+    out.put(1, one.p)
+    out.put(1, two.p)
+    for i in 0..16
+        out.put(if i == 0 then 3 else 4, if swap then 15 - indices[i] else indices[i])
+    out.words
+
+## How badly the pixels `members` fit one line in color.
+fn spread(px List[int], members List[int]) float
+    a, b := line(px, members, 0, 3)
+    mut long := 0.0
+    for c in 0..3
+        long += (b[c] - a[c]) * (b[c] - a[c])
+    mut total := 0.0
+    for i in members
+        mut t := 0.0
+        mut own := 0.0
+        for c in 0..3
+            d := px[i * 4 + c].to_float() - a[c]
+            t += d * (b[c] - a[c])
+            own += d * d
+        total += own - (if long > 0.0 then t * t / long else 0.0)
+    total
+
+## The two sides of partition `part` of two subsets.
+fn sides(part int)(List[int], List[int])
+    mut a := List[int]()
+    mut b := List[int]()
+    for i in 0..16
+        if ((SPLIT2[part] >> i) & 1) == 0
+            a.push(i)
+        else
+            b.push(i)
+    (a, b)
+
+## The block of mode 1 (two lines, for an opaque block) and its squared error,
+## in the two partitions whose sides fit a line each best.
+fn mode1(px List[int])(int, List[int])
+    mut first := 0
+    mut second := 0
+    mut least := -1.0
+    mut next := -1.0
+    for part in 0..64
+        a, b := sides(part)
+        off := spread(px, a) + spread(px, b)
+        if least < 0.0 or off < least
+            next = least
+            second = first
+            least = off
+            first = part
+        elif next < 0.0 or off < next
+            next = off
+            second = part
+    err, words := mode1_in(px, first)
+    other, others := mode1_in(px, second)
+    if other < err
+        return (other, others)
+    (err, words)
+
+fn mode1_in(px List[int], part int)(int, List[int])
+    a, b := sides(part)
+    groups := [a, b]
+    mut ends := List[End]()
+    mut indices := [0 for _ in 0..16]
+    mut total := 0
+    for members in groups
+        mut low, mut high := line(px, members, 0, 3)
+        mut best := -1
+        mut held := List[End]()
+        mut chosen := [0 for _ in 0..16]
+        for _ in 0..3
+            for p in 0..2
+                mut one := End(kept: [0, 0, 0], p: p, read: [0, 0, 0])
+                mut two := End(kept: [0, 0, 0], p: p, read: [0, 0, 0])
+                for c in 0..3
+                    q, r := nearest(low[c], p, true)
+                    one.kept[c] = q
+                    one.read[c] = r
+                    s, t := nearest(high[c], p, true)
+                    two.kept[c] = s
+                    two.read[c] = t
+                err := choose(px, members, 0, one.read, two.read, 3, mut indices)
+                if best < 0 or err < best
+                    best = err
+                    held = [one, two]
+                    for i in members
+                        chosen[i] = indices[i]
+            next_low, next_high := refine(px, members, 0, low, high, 3, chosen)
+            low = next_low
+            high = next_high
+        for i in members
+            indices[i] = chosen[i]
+        total += best
+        ends.extend(held)
+    anchors := [0, ANCHOR2[part]]
+    for s in 0..2
+        if indices[anchors[s]] >= 4
+            low := ends[s * 2]
+            ends[s * 2] = ends[s * 2 + 1]
+            ends[s * 2 + 1] = low
+            for i in groups[s]
+                indices[i] = 7 - indices[i]
+    mut out := Out(words: [0, 0, 0, 0])
+    out.put(2, 2)
+    out.put(6, part)
+    for c in 0..3
+        for e in 0..4
+            out.put(6, ends[e].kept[c])
+    out.put(1, ends[0].p)
+    out.put(1, ends[2].p)
+    for i in 0..16
+        out.put(if i == 0 or i == anchors[1] then 2 else 3, indices[i])
+    (total, out.words)
+
+## The block of mode 5 (color and alpha each along a line of its own) and its
+## squared error.
+fn mode5(px List[int])(int, List[int])
+    all := [i for i in 0..16]
+    mut low, mut high := line(px, all, 0, 3)
+    mut indices := [0 for _ in 0..16]
+    mut color := [0 for _ in 0..16]
+    mut ends := List[List[int]]()
+    mut best := -1
+    for _ in 0..3
+        one := [(low[c] * 127.0 / 255.0).round().to_int() for c in 0..3]
+        two := [(high[c] * 127.0 / 255.0).round().to_int() for c in 0..3]
+        err := choose(
+            px,
+            all,
+            0,
+            [(q << 1) | (q >> 6) for q in one],
+            [(q << 1) | (q >> 6) for q in two],
+            2,
+            mut indices,
+        )
+        if best < 0 or err < best
+            best = err
+            ends = [one, two]
+            color = indices
+        next_low, next_high := refine(px, all, 0, low, high, 2, indices)
+        low = next_low
+        high = next_high
+    mut least := px[3]
+    mut most := px[3]
+    for i in 1..16
+        least = least.min(px[i * 4 + 3])
+        most = most.max(px[i * 4 + 3])
+    mut alpha := [0 for _ in 0..16]
+    alpha_err := choose(px, all, 3, [least], [most], 2, mut alpha)
+    mut a := [least, most]
+    if color[0] >= 2
+        ends = [ends[1], ends[0]]
+        color = [3 - k for k in color]
+    if alpha[0] >= 2
+        a = [most, least]
+        alpha = [3 - k for k in alpha]
+    mut out := Out(words: [0, 0, 0, 0])
+    out.put(6, 32)
+    out.put(2, 0)
+    for c in 0..3
+        out.put(7, ends[0][c])
+        out.put(7, ends[1][c])
+    out.put(8, a[0])
+    out.put(8, a[1])
+    for i in 0..16
+        out.put(if i == 0 then 1 else 2, color[i])
+    for i in 0..16
+        out.put(if i == 0 then 1 else 2, alpha[i])
+    (best + alpha_err, out.words)
+
+## A squared error over a block under which the other modes are not tried: less
+## than a level or two a channel.
+CLOSE := 64
+
+## Appends the BC7 block of the 16 pixels `px`, four numbers each, to `out`.
+fn encode7(px List[int], mut out List[u8])
+    mut opaque := true
+    for i in 0..16
+        if px[i * 4 + 3] != 255
+            opaque = false
+    mut err, mut words := mode6(px, opaque)
+    if err > CLOSE
+        other, others := if opaque then mode1(px) else mode5(px)
+        if other < err
+            words = others
+    for w in words
+        out.push_u32_le(w)
+
+## Appends the 8-byte BC4 block of the 16 numbers `px[i * 4 + channel]`.
+fn encode4(px List[int], channel int, mut out List[u8])
+    mut least := 255
+    mut most := 0
+    for i in 0..16
+        least = least.min(px[i * 4 + channel])
+        most = most.max(px[i * 4 + channel])
+    out.push(most.to_u8())
+    out.push(least.to_u8())
+    mut all := 0
+    if most > least
+        mut levels := [most, least, 0, 0, 0, 0, 0, 0]
+        for k in 2..8
+            levels[k] = ((8 - k) * most + (k - 1) * least + 3) / 7
+        for i in 0..16
+            v := px[i * 4 + channel]
+            mut best := 0
+            for k in 1..8
+                if (levels[k] - v).abs() < (levels[best] - v).abs()
+                    best = k
+            all |= best << (3 * i)
+    for b in 0..6
+        out.push(((all >> (8 * b)) & 255).to_u8())
+
+## The blocks of the plain picture `pixels`, four bytes a pixel, in `format`
+## `BC7` or `BC5`; BC5 keeps red and green. Every core takes rows of blocks.
+pub fn pack(pixels bytes, width int, height int, format int) bytes
+    requires width > 0 and height > 0
+    requires format == BC7 or format == BC5
+    requires pixels.len() == width * height * 4
+    rows := [pack_row(pixels, width, height, format, row) par for row in 0..(height + 3) / 4]
+    bytes.concat(rows)
+
+fn pack_row(pixels bytes, width int, height int, format int, row int) bytes
+    mut out := List[u8]()
+    mut px := [0 for _ in 0..64]
+    for k in 0..(width + 3) / 4
+        for y in 0..4
+            line_at := (row * 4 + y).min(height - 1) * width
+            for x in 0..4
+                from := (line_at + (k * 4 + x).min(width - 1)) * 4
+                for c in 0..4
+                    px[(y * 4 + x) * 4 + c] = pixels[from + c].to_int()
+        if format == BC7
+            encode7(px, mut out)
+        else
+            encode4(px, 0, mut out)
+            encode4(px, 1, mut out)
+    bytes.from_list(out)

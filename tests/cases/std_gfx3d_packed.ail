@@ -1,0 +1,120 @@
+use std.gfx3d
+use std.gfx3d.bc
+use std.gfx3d.render
+use std.image
+
+struct Dice
+    state int
+
+fn Dice.next(mut self) int
+    self.state = (self.state * 1103515245 + 12345) % 2147483648
+    self.state / 65536 % 256
+
+## A picture of slow change, with a hole in it when `holed`.
+fn picture(w int, h int, holed bool) image.Image
+    mut px := List[u8]()
+    for y in 0..h
+        for x in 0..w
+            px.push((x * 4).to_u8())
+            px.push((60 + x + y * 2).to_u8())
+            px.push((200 - y * 3).to_u8())
+            px.push((if holed and (x - 16).abs() < 8 and (y - 16).abs() < 8 then 0 else 255).to_u8())
+    image.Image(width: w, height: h, pixels: bytes.from_list(px))
+
+## The largest difference of one channel, of the first `channels`.
+fn worst(a bytes, b bytes, channels int) int
+    mut most := 0
+    for i in 0..a.len() / 4
+        for c in 0..channels
+            most = most.max((a[i * 4 + c].to_int() - b[i * 4 + c].to_int()).abs())
+    most
+
+## A weighted sum of what every mode's blocks unpack to: the numbers the
+## blocks of each mode hold, as a graphics driver reads them.
+fn modes()
+    mut dice := Dice(state: 3)
+    mut sums := List[int]()
+    for mode in 0..9
+        mut sum := 0
+        for _ in 0..50
+            mut data := [dice.next().to_u8() for _ in 0..16]
+            first := data[0].to_int()
+            data[0] = (if mode == 8 then 0 else (((first >> (mode + 1)) << (mode + 1)) | (1 << mode)) & 255).to_u8()
+            for i, b in bc.unpack(bytes.from_list(data), 4, 4, bc.BC7).to_list().enumerate()
+                sum = (sum * 31 + b.to_int() + i) % 1000000007
+        sums.push(sum)
+    print("by mode: {sums}")
+
+fn drawn(tex gfx3d.Texture, normals gfx3d.Texture?) image.Image ! render.RenderError
+    mut r := render.software()
+    cube := r.add_mesh(gfx3d.box(2.0, 2.0, 2.0))
+    color := r.add_prepared(tex)?
+    mut item := gfx3d.Instance(
+        mesh: cube,
+        at: gfx3d.v3(0.0, 0.0, 0.0),
+        color: 0xffffff,
+        texture: color,
+    )
+    if map := normals
+        item.normals = r.add_prepared(map)?
+    cam := gfx3d.camera(gfx3d.v3(1.0, 2.0, 3.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+    r.render(gfx3d.scene(cam, [item], 0x203040), 96, 96)
+
+fn main() ! render.RenderError | gfx3d.TextureError
+    modes()
+    img := picture(48, 30, true)
+    raw := gfx3d.texture(img)
+    made := gfx3d.packed(raw, gfx3d.BC7)
+    back := gfx3d.unpacked(made)
+    print("sizes {made.levels.len()}, blocks {made.blocks} then {back.blocks}")
+    print("bytes {raw.levels[0].pixels.len()} {made.levels[0].pixels.len()} {bc.block_bytes(48, 30)}")
+    for k in 0..made.levels.len()
+        a := raw.levels[k].pixels
+        b := back.levels[k].pixels
+        print("size {k}: {raw.levels[k].width} x {raw.levels[k].height}, off by at most {worst(a, b, 4)}")
+    clear := back.levels[0].pixels[(16 * 48 + 16) * 4 + 3].to_int()
+    solid := back.levels[0].pixels[3].to_int()
+    print("alpha in the hole {clear}, outside {solid}")
+    print("packed again is the same: {gfx3d.packed(made, gfx3d.BC5).blocks}")
+    two := gfx3d.packed(raw, gfx3d.BC5)
+    plain := gfx3d.unpacked(two).levels[0].pixels
+    print("BC5: red and green within {worst(raw.levels[0].pixels, plain, 2) <= 4}, blue {plain[2]}, alpha {plain[3]}")
+    # To bytes and back, layers and the six sides too.
+    four := gfx3d.packed(gfx3d.layered([picture(16, 16, false), picture(16, 16, true)]), gfx3d.BC7)
+    around := gfx3d.packed(gfx3d.environment([picture(8, 8, false) for _ in 0..6]), gfx3d.BC7)
+    print("surroundings stay plain: {around.blocks}")
+    for name, tex in {"one": made, "layers": four, "plain": raw}
+        data := gfx3d.texture_bytes(tex)
+        again := gfx3d.texture_from(data)?
+        same := gfx3d.texture_bytes(again) == data
+        print("{name}: {data.len()} bytes, the same after {same}, fault {again.fault() else "none"}, {again.more.len()} more")
+    good := gfx3d.texture_bytes(made)
+    for data in [good[0..20], good[0..good.len() - 1], bytes.concat([good, good[0..3]]), img.pixels]
+        if _ := gfx3d.texture_from(data)
+            print("taken")
+        else err
+            print("{err}")
+    mut wrong := made
+    wrong.blocks = 3
+    print("{wrong.fault() else "none"}")
+    wrong.blocks = 0
+    print("{wrong.fault() else "none"}")
+    # The CPU's renderer unpacks them as it takes them.
+    print("reads blocks: {render.software().reads_blocks()}")
+    same := drawn(made, none)?.pixels == drawn(back, none)?.pixels
+    print("drawn from blocks as from what they unpack to: {same}")
+    mut bump := List[u8]()
+    for y in 0..32
+        for x in 0..32
+            u := ((x % 16).to_float() - 7.5) / 18.0
+            v := ((y % 16).to_float() - 7.5) / 18.0
+            unit := gfx3d.v3(u, 0.0 - v, (1.0 - u * u - v * v).sqrt()).unit()
+            bump.push((unit.x * 127.5 + 127.5).round().to_int().to_u8())
+            bump.push((unit.y * 127.5 + 127.5).round().to_int().to_u8())
+            bump.push((unit.z * 127.5 + 127.5).round().to_int().to_u8())
+            bump.push(255.to_u8())
+    map := gfx3d.texture(image.Image(width: 32, height: 32, pixels: bytes.from_list(bump)))
+    flat := drawn(raw, none)?.pixels
+    lit := drawn(raw, map)?.pixels
+    lit5 := drawn(raw, gfx3d.packed(map, gfx3d.BC5))?.pixels
+    print("the map shows {worst(flat, lit, 3) > 20}, and alike in BC5 {worst(lit, lit5, 3) <= 10}")
