@@ -462,7 +462,7 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
         b.v3,
         [runs, runs, runs],
     )])
-    # OpFNegate 127, OpFSub 131, OpFDiv 136; GLSL.std.450 Floor 8, FMix 46.
+    # OpFNegate 127, OpFSub 131, OpFDiv 136; GLSL.std.450 Floor 8.
     code := emit(mut m, 131, b.float_t, [emit(mut m, 127, b.float_t, [tx]), b.one])
     high := emit(mut m, 12, b.float_t, [glsl, 8, emit(mut m, 136, b.float_t, [code, packing[1]])])
     under := emit(mut m, 131, b.float_t, [code, emit(mut m, 133, b.float_t, [high, packing[1]])])
@@ -471,9 +471,17 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
         emit(mut m, 136, b.float_t, [under, packing[2]]),
         packed_blue,
     ])
-    weight := emit(mut m, 169, b.float_t, [stemmed, b.one, b.zero])
-    weights := emit(mut m, 80, b.v3, [weight, weight, weight])
-    m.op(62, [out_tint, emit(mut m, 12, b.v3, [glsl, 46, led_tint, unpacked, weights])])
+    # Chosen, not mixed: a card that works FMix out as `a + w * (b - a)` rounds
+    # a color of 0 to 1 to quarters beside a packed number of some millions.
+    picked := [
+        emit(mut m, 169, b.float_t, [
+            stemmed,
+            emit(mut m, 81, b.float_t, [unpacked, k]),
+            emit(mut m, 81, b.float_t, [led_tint, k]),
+        ])
+        for k in 0..3
+    ]
+    m.op(62, [out_tint, emit(mut m, 80, b.v3, picked)])
     # The two lights' colors from their 24 bits: OpShiftRightLogical 194,
     # OpBitwiseAnd 199, OpConvertSToF 111.
     rest := emit(mut m, 61, b.v4, [in_rest])
