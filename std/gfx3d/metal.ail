@@ -1792,6 +1792,12 @@ pub struct Metal
     wipe_pso int = 0
     wipe_depth int = 0
     keeps_lamps bool = true
+    ## For measuring (`AIL_3D_TRIP=1`): the frame's 4-sample color and depth
+    ## go to memory and back once though no effect asks for it.
+    trips bool = false
+    ## What only reads the finished frame's depths keeps the frame on the chip
+    ## (`AIL_3D_LATE=0`: it goes to memory and back, as for ambient occlusion).
+    lately bool = true
     ## Whether a frame may draw with the pipelines of its own set of effects
     ## (`LitSet`); `AIL_3D_SETS=0` keeps the pipelines of every effect.
     sets bool = true
@@ -2332,6 +2338,8 @@ pub fn open() Metal ! MetalError
         lamp_keep: gfx3d.LampKeep(),
         clocks: (env.get("AIL_3D_CLOCKS") else "") != "",
         keeps_lamps: (env.get("AIL_3D_LAMP_KEEP") else "") != "0",
+        trips: (env.get("AIL_3D_TRIP") else "") == "1",
+        lately: (env.get("AIL_3D_LATE") else "") != "0",
         sets: (env.get("AIL_3D_SETS") else "") != "0",
         ranged: (env.get("AIL_3D_BIND_RANGE") else "") != "0",
         tiles: tile_memory(device),
@@ -4135,11 +4143,13 @@ fn Metal.resume_main(
     scene gfx3d.Scene,
     frame int,
     swap bool,
+    bare bool = false,
 ) int
     creases := scene.occlusion_block(self.w, self.h) else []
     shafts := scene.shaft_pass(self.w, self.h) else []
     halos := scene.halo_pass(self.w, self.h) else []
-    self.encode_creases(command, creases)
+    if not bare
+        self.encode_creases(command, creases)
     if shafts.len() > 0
         self.encode_air(command, shafts, frame, swap)
     if halos.len() > 0
@@ -4409,14 +4419,19 @@ fn Metal.run(
     hazy := scene.halo_pass(w, h) != none
     # The veils that fade where they meet a surface read the depths too
     # (std.gfx3d.68).
-    mut owed := scene.occlusion_block(w, h) != none
-        or aired
-        or hazy
-        or scene.veils_meet()
-        or settling
-        or lens != none
-        or streak != none
-        or mirroring
+    # Smoothing, focus, motion blur and the mirrored frame read only the
+    # depths the finished frame has. The see-through items write none, so
+    # those are the solid items' depths, and they are written out after the
+    # pass: the color stays on the chip and nothing is taken up again.
+    late := settling or lens != none or streak != none or mirroring
+    mut owed := scene.occlusion_block(
+        w,
+        h,
+    ) != none or aired or hazy or scene.veils_meet() or (late and not self.lately)
+    depths_after := late and not owed
+    # Only the trip itself, for measuring: no pass between reads anything.
+    bare := self.trips and not owed
+    owed = owed or bare
     if streak != none
         self.hold_motion()?
     if lens != none
@@ -4429,7 +4444,7 @@ fn Metal.run(
         self.hold_meter()?
     # Bloom (std.gfx3d.46) works on the resolved frame.
     glow := scene.bloom_block(w, h)
-    frame_color, frame_depth := self.frame_pair(owed, owed)?
+    frame_color, frame_depth := self.frame_pair(owed, owed or depths_after)?
     msg1(first, "setTexture:", frame_color)
     msg1(zs, "setTexture:", frame_depth)
     if glow != none
@@ -4439,13 +4454,17 @@ fn Metal.run(
     if hazy
         self.hold_haze(marched: scene.halo_marches())?
     if owed
-        self.hold_creases(half: scene.occlusion_half())?
+        if not bare or depths_after
+            self.hold_creases(half: scene.occlusion_half())?
         msg1(first, "setStoreAction:", 1)
         msg1(zs, "setStoreAction:", 1)
     else
         msg1(first, "setResolveTexture:", resolve)
         # MTLStoreActionMultisampleResolve is 2; the background triangle covers every sample.
         msg1(first, "setStoreAction:", 2)
+        if depths_after
+            self.hold_creases(half: scene.occlusion_half())?
+            msg1(zs, "setStoreAction:", 1)
     command := msg0(self.queue, "commandBuffer")
     c0 := time.mono_ns()
     self.fill_order(scene)
@@ -4579,7 +4598,15 @@ fn Metal.run(
                         vp: shaken,
                         eye: self.eye_used,
                     ))
-                    enc = self.resume_main(command, pass_desc, resolve, scene, ptr, swap)
+                    enc = self.resume_main(
+                        command,
+                        pass_desc,
+                        resolve,
+                        scene,
+                        ptr,
+                        swap,
+                        bare: bare,
+                    )
                     current = 0
                     written = -1.0
                     bound = unbound()
@@ -4691,7 +4718,7 @@ fn Metal.run(
                 vp: shaken,
                 eye: self.eye_used,
             ))
-            enc = self.resume_main(command, pass_desc, resolve, scene, ptr, swap)
+            enc = self.resume_main(command, pass_desc, resolve, scene, ptr, swap, bare: bare)
         if groups.len() > 0
             right, up := scene.camera.axes()
             facing := pool_take(self.spare, 32)
@@ -4733,6 +4760,8 @@ fn Metal.run(
         pool_give(self.spare, mem.cast(zeros, 0.to_u8()), 3 * 8)
         pool_give(self.spare, f, FRAME_FLOATS * 4)
     msg0(enc, "endEncoding")
+    if depths_after
+        self.encode_creases(command, [])
     if block := glow
         self.encode_glow(command, block, resolve)
     if mirroring
