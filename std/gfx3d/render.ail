@@ -899,6 +899,57 @@ pub fn Renderer.can_upscale(self) bool
     device := self.gpu else return false
     device.enlarges
 
+## Whether `render_shared` can enlarge a scene from this frame and the ones
+## before it (std.gfx3d.105): Metal with MetalFX's temporal scaler, macOS 13
+## and later.
+pub fn Renderer.can_upscale_frames(self) bool
+    device := self.gpu else return false
+    device.enlarges_frames
+
+## `scene` drawn `w` by `h` and enlarged by the GPU to an `out_w` by `out_h`
+## picture, with no window (std.gfx3d.105): for checks and timings. With
+## `over_frames` it is enlarged from this frame and the ones before it, which
+## are the earlier calls with the same sizes; `cut` takes nothing from them.
+## An error where the renderer cannot enlarge.
+pub fn Renderer.render_enlarged(
+    mut self,
+    scene gfx3d.Scene,
+    w int,
+    h int,
+    out_w int,
+    out_h int,
+    over_frames bool = false,
+    cut bool = false,
+) image.Image ! RenderError
+    requires w > 0 and h > 0 and out_w >= w and out_h >= h
+    if not self.can_upscale() or (over_frames and not self.can_upscale_frames())
+        return RenderError(why: "std.gfx3d.105: this renderer cannot enlarge a frame that way")
+    shown := if self.changes(scene) then self.live(scene) else scene
+    held := bytes.zeros(out_w * out_h * 4)
+    mut why := ""
+    if gpu := self.gpu
+        mut device := gpu
+        unsafe
+            device.draw_enlarged(
+                self.meshes,
+                self.textures,
+                shown,
+                w,
+                h,
+                out_w,
+                out_h,
+                mem.null().offset(gpu_vec_addr(held)),
+                over_frames: over_frames,
+                cut: cut,
+            ) else err
+                why = err.why
+        self.last = device.timings
+        self.gpu = device
+    if why != ""
+        return RenderError(why: why)
+    image.image(out_w, out_h, held) else err
+        return RenderError(why: err.why)
+
 ## The frame `render_shared` gave the GPU with `ahead` and has not waited for
 ## (std.gfx3d.64): its command buffer for `metal.keep_flight` and
 ## `metal.landed`, or 0.
@@ -917,12 +968,14 @@ pub fn Renderer.render_shared(
     h int,
     target metal.Shared,
     ahead bool = false,
+    over_frames bool = false,
+    cut bool = false,
 ) ! RenderError
     if self.gpu == none
         return RenderError(why: "std.gfx3d.9: there is no GPU")
     if self.changes(scene)
-        return self.share(self.live(scene), w, h, target, ahead)?
-    self.share(scene, w, h, target, ahead)?
+        return self.share(self.live(scene), w, h, target, ahead, over_frames, cut)?
+    self.share(scene, w, h, target, ahead, over_frames, cut)?
 
 ## Draws `scene_shown`, which is `Renderer.live` of the scene asked for, into
 ## a shared surface.
@@ -933,6 +986,8 @@ fn Renderer.share(
     h int,
     target metal.Shared,
     ahead bool,
+    over_frames bool,
+    cut bool,
 ) ! RenderError
     mut why := ""
     mut failed := false
@@ -946,6 +1001,8 @@ fn Renderer.share(
             h,
             target,
             ahead: ahead,
+            over_frames: over_frames,
+            cut: cut,
         ) else err
             failed = true
             why = err.why

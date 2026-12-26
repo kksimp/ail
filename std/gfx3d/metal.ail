@@ -1178,6 +1178,22 @@ SHADERS := """
         }
         return float4(sum / weight, now.w);
     }
+    // The motion picture of a frame enlarged over frames (std.gfx3d.105),
+    // as gfx3d.moved_by has it: s is gfx3d.Scene.moved_block. The depths go
+    // with it, into a depth picture of one sample a pixel.
+    struct Moved \{ float4 by [[color(0)]]; float deep [[depth(any)]]; };
+    fragment Moved moved_f(float4 pos [[position]], constant Streak& s [[buffer(0)]],
+                           texture2d<float> deep [[texture(0)]]) \{
+        Moved out;
+        float2 mid = float2(floor(pos.x) + 0.5, floor(pos.y) + 0.5);
+        out.deep = deep.read(uint2(int(pos.x), int(pos.y))).x;
+        out.by = float4(0.0, 0.0, 0.0, 1.0);
+        if (s.how.x == 0.0) return out;
+        float4 there = s.back * float4(mid.x, mid.y, out.deep, 1.0);
+        if (there.w <= 1.0e-6) return out;
+        out.by.xy = mid - there.xy / there.w;
+        return out;
+    }
     // Smoothing over frames (std.gfx3d.70), as std.gfx3d.soft has it in
     // `settled`: s is gfx3d.Scene.smooth_block, the matrix from a pixel's
     // middle and depth to its place in the frame before, then (keep, w, h)
@@ -1765,6 +1781,23 @@ pub struct Metal
     scaler_sizes List[int] = []
     small int = 0
     large int = 0
+    ## Whether MetalFX can enlarge over frames here (std.gfx3d.105), and what
+    ## that needs beside the above when `scaler` is the temporal one: the
+    ## motion picture and the depths of one sample a pixel, their pipeline
+    ## and depth state, whether the scaler has had no frame yet, how many
+    ## frames it has had since a cut, and the camera matrix of the last one.
+    ## `signs` is by which sign the shake's two numbers and the motion are
+    ## told to MetalFX (`AIL_3D_TEMPORAL_SIGNS`, three of + and -, for
+    ## measuring).
+    pub enlarges_frames bool = false
+    moves int = 0
+    moves_deep int = 0
+    moved_pso int = 0
+    moved_depth int = 0
+    timed_fresh bool = true
+    timed_count int = 0
+    timed_vp gfx3d.Mat4? = none
+    signs List[float] = [-1.0, 1.0, -1.0]
     ## A frame given to the GPU and not waited for yet (std.gfx3d.64): its
     ## command buffer, kept, or 0; the shadow map's, when it had one of its
     ## own; and what is known of its cost so far.
@@ -2326,6 +2359,8 @@ pub fn open() Metal ! MetalError
         ranged: (env.get("AIL_3D_BIND_RANGE") else "") != "0",
         tiles: tile_memory(device),
         enlarges: metalfx(device),
+        enlarges_frames: metalfx(device, frames: true),
+        signs: temporal_signs(),
     )
 
 ## Whether `device` is an Apple GPU, which shades a tile at a time in memory on
@@ -2341,7 +2376,7 @@ fn tile_memory(device int) bool
 ## Whether MetalFX can enlarge pictures on `device` (std.gfx3d.65). Its
 ## framework came with macOS 13 and is loaded here, so that a program still
 ## starts on a system without it. `AIL_3D_METALFX=0` turns it off.
-fn metalfx(device int) bool
+fn metalfx(device int, frames bool = false) bool
     if (env.get("AIL_3D_METALFX") else "") == "0"
         return false
     unsafe
@@ -2350,18 +2385,34 @@ fn metalfx(device int) bool
         mem.free(p)
         if h == 0
             return false
-    kind := class_of("MTLFXSpatialScalerDescriptor")
+    kind := class_of(if frames then "MTLFXTemporalScalerDescriptor" else "MTLFXSpatialScalerDescriptor")
     if kind == 0
         return false
     (msg1(kind, "supportsDevice:", device) & 255) != 0
 
+## By which sign the shake's two numbers and the motion picture are told to
+## MetalFX's temporal scaler (std.gfx3d.105): `AIL_3D_TEMPORAL_SIGNS`, three
+## of `+` and `-`, for measuring; "-+-" without it.
+fn temporal_signs() List[float]
+    asked := env.get("AIL_3D_TEMPORAL_SIGNS") else ""
+    if asked.len() != 3
+        return [-1.0, 1.0, -1.0]
+    [if c == '+' then 1.0 else -1.0 for c in asked.chars()]
+
+## Sets the float property `key` of an Objective-C object by its name: this
+## file's calls pass whole numbers only.
+fn set_float(o int, key str, value float)
+    held := msg1(class_of("NSDecimalNumber"), "decimalNumberWithString:", ns_string("{value:.6}"))
+    msg2(o, "setValue:forKey:", held, ns_string(key))
+
 ## A picture of one sample a pixel, private to the GPU, of `usage`
-## (MTLTextureUsage: shader read 1, shader write 2, render target 4).
-fn flat_texture(device int, w int, h int, usage int) int
+## (MTLTextureUsage: shader read 1, shader write 2, render target 4) and
+## `format`, the frame's own when that is 0.
+fn flat_texture(device int, w int, h int, usage int, format int = 0) int
     desc := msg4(
         class_of("MTLTextureDescriptor"),
         "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
-        PIXEL_FORMAT,
+        if format != 0 then format else PIXEL_FORMAT,
         w,
         h,
         0,
@@ -2374,18 +2425,26 @@ fn flat_texture(device int, w int, h int, usage int) int
 ## Makes what enlarging a `w` by `h` frame to `tw` by `th` needs
 ## (std.gfx3d.65), when the sizes are not the last ones: MetalFX's spatial
 ## scaler, which keeps edges sharper than stretching does, and the small
-## picture the frame is resolved into. False when it cannot be made.
-fn Metal.hold_scaler(mut self, w int, h int, tw int, th int) bool
-    sizes := [w, h, tw, th]
+## picture the frame is resolved into. With `frames` it is the temporal
+## scaler (std.gfx3d.105), with the motion picture and the depths it reads.
+## False when it cannot be made.
+fn Metal.hold_scaler(mut self, w int, h int, tw int, th int, frames bool = false) bool
+    sizes := [w, h, tw, th, if frames then 1 else 0]
     if self.scaler != 0 and self.scaler_sizes == sizes
         return true
-    for old in [self.scaler, self.small, self.large]
+    for old in [self.scaler, self.small, self.large, self.moves, self.moves_deep]
         if old != 0
             msg0(old, "release")
     self.scaler = 0
     self.small = 0
     self.large = 0
-    desc := msg0(class_of("MTLFXSpatialScalerDescriptor"), "new")
+    self.moves = 0
+    self.moves_deep = 0
+    self.timed_fresh = true
+    desc := msg0(
+        class_of(if frames then "MTLFXTemporalScalerDescriptor" else "MTLFXSpatialScalerDescriptor"),
+        "new",
+    )
     if desc == 0
         return false
     msg1(desc, "setColorTextureFormat:", PIXEL_FORMAT)
@@ -2394,13 +2453,39 @@ fn Metal.hold_scaler(mut self, w int, h int, tw int, th int) bool
     msg1(desc, "setInputHeight:", h)
     msg1(desc, "setOutputWidth:", tw)
     msg1(desc, "setOutputHeight:", th)
-    # MTLFXSpatialScalerColorProcessingModePerceptual is 0: the frame holds
-    # colors as the screen shows them.
-    msg1(desc, "setColorProcessingMode:", 0)
-    made := msg1(desc, "newSpatialScalerWithDevice:", self.device)
+    mut made := 0
+    if frames
+        # MTLPixelFormatDepth32Float is 252, MTLPixelFormatRG16Float 102.
+        msg1(desc, "setDepthTextureFormat:", 252)
+        msg1(desc, "setMotionTextureFormat:", 102)
+        made = msg1(desc, "newTemporalScalerWithDevice:", self.device)
+    else
+        # MTLFXSpatialScalerColorProcessingModePerceptual is 0: the frame holds
+        # colors as the screen shows them.
+        msg1(desc, "setColorProcessingMode:", 0)
+        made = msg1(desc, "newSpatialScalerWithDevice:", self.device)
     msg0(desc, "release")
     if made == 0
         return false
+    if frames
+        # Drawn into (4) and read (1), with what the scaler asks.
+        self.moves = flat_texture(
+            self.device,
+            w,
+            h,
+            msg0(made, "motionTextureUsage") | 5,
+            format: 102,
+        )
+        self.moves_deep = flat_texture(
+            self.device,
+            w,
+            h,
+            msg0(made, "depthTextureUsage") | 5,
+            format: 252,
+        )
+        if self.moves == 0 or self.moves_deep == 0
+            msg0(made, "release")
+            return false
     # The frame is resolved into the small picture (4) and bloom reads it (1).
     self.small = flat_texture(self.device, w, h, msg0(made, "colorTextureUsage") | 5)
     # A shared surface can be drawn into and read (5); a scaler that asks more
@@ -3845,6 +3930,44 @@ fn Metal.hold_motion(mut self) ! MetalError
         if self.streaks == 0
             return MetalError(why: "std.gfx3d.8: cannot make a {self.w}x{self.h} frame")
 
+## Makes what the motion picture of a frame enlarged over frames needs
+## (std.gfx3d.105); the pictures are the scaler's (`hold_scaler`).
+fn Metal.hold_moved(mut self) ! MetalError
+    if self.moved_pso == 0
+        # MTLPixelFormatRG16Float is 102; `main` gives it a depth attachment.
+        self.moved_pso = flat_pipeline(self.device, self.library, "moved_f", 102, 1, 0, main: true)?
+        desc := msg0(class_of("MTLDepthStencilDescriptor"), "new")
+        # MTLCompareFunctionAlways is 7.
+        msg1(desc, "setDepthCompareFunction:", 7)
+        msg1(desc, "setDepthWriteEnabled:", 1)
+        self.moved_depth = msg1(self.device, "newDepthStencilStateWithDescriptor:", desc)
+        msg0(desc, "release")
+
+## After the frame's last pass: writes the motion picture and the depths of
+## one sample a pixel that MetalFX's temporal scaler reads (std.gfx3d.105),
+## from the frame's depths. `block` is `Scene.moved_block`.
+fn Metal.encode_moved(self, command int, block List[float])
+    unsafe
+        held := pool_take(self.spare, block.len() * 4)
+        put_floats(held, block)
+        desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
+        first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+        msg1(first, "setTexture:", self.moves)
+        msg1(first, "setLoadAction:", 0)
+        msg1(first, "setStoreAction:", 1)
+        zs := msg0(desc, "depthAttachment")
+        msg1(zs, "setTexture:", self.moves_deep)
+        msg1(zs, "setLoadAction:", 0)
+        msg1(zs, "setStoreAction:", 1)
+        enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
+        msg1(enc, "setRenderPipelineState:", self.moved_pso)
+        msg1(enc, "setDepthStencilState:", self.moved_depth)
+        msg2(enc, "setFragmentTexture:atIndex:", self.deep, 0)
+        msg3(enc, "setFragmentBytes:length:atIndex:", address(held), block.len() * 4, 0)
+        msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
+        msg0(enc, "endEncoding")
+        pool_give(self.spare, held, block.len() * 4)
+
 ## After smoothing: streaks what the camera's move carries across the frame
 ## (std.gfx3d.80), held by the picture `frame` with its depths in `deep`,
 ## into a picture of its own, which is the answer. `block` is
@@ -4256,6 +4379,8 @@ pub fn Metal.draw_shared(
     h int,
     target Shared,
     ahead bool = false,
+    over_frames bool = false,
+    cut bool = false,
 ) ! MetalError
     requires w > 0 and h > 0
     tw := msg0(target.texture, "width")
@@ -4263,8 +4388,19 @@ pub fn Metal.draw_shared(
     mut dw := w
     mut dh := h
     mut enlarge := false
+    mut timed := false
     if tw != w or th != h
-        enlarge = self.enlarges and tw >= w and th >= h and self.hold_scaler(w, h, tw, th)
+        # Over frames (std.gfx3d.105) where that can be done, else from this
+        # frame alone.
+        timed = over_frames and self.enlarges_frames and tw >= w and th >= h and self.hold_scaler(
+            w,
+            h,
+            tw,
+            th,
+            frames: true,
+        )
+        enlarge = timed
+            or (self.enlarges and tw >= w and th >= h and self.hold_scaler(w, h, tw, th))
         if not enlarge
             dw = tw
             dh = th
@@ -4280,10 +4416,72 @@ pub fn Metal.draw_shared(
             mem.null(),
             enlarge: enlarge,
             ahead: ahead,
+            across: timed,
+            cut: cut,
+            factor: tw.to_float() / dw.to_float(),
         ) else err
             objc_autoreleasePoolPop(frame_pool)
             return err
         objc_autoreleasePoolPop(frame_pool)
+
+## Draws `scene`, `w` by `h`, enlarged by the GPU to `tw` by `th`, and writes
+## that as `tw * th` RGBA pixels, rows from the top, at `dst`: what
+## `draw_shared` gives a surface of that size, read back (std.gfx3d.105).
+pub fn Metal.draw_enlarged(
+    mut self,
+    meshes List[gfx3d.Mesh],
+    textures List[gfx3d.Texture],
+    scene gfx3d.Scene,
+    w int,
+    h int,
+    tw int,
+    th int,
+    dst *u8,
+    over_frames bool = false,
+    cut bool = false,
+) ! MetalError
+    # Not a `requires`: the native backend can't report one on a function taking a pointer.
+    if w <= 0 or h <= 0 or tw < w or th < h
+        return MetalError(why: "std.gfx3d.105: an enlarged picture is no smaller than the drawn one")
+    target := self.shared(tw, th)?
+    self.draw_shared(
+        meshes,
+        textures,
+        scene,
+        w,
+        h,
+        target,
+        over_frames: over_frames,
+        cut: cut,
+    ) else err
+        release_shared(target)
+        return err
+    # The surface's bytes are blue, green, red.
+    unsafe
+        got := pool_take(self.spare, tw * th * 4)
+        region := mem.cast(pool_take(self.spare, 6 * 8), 0)
+        region.write(0)
+        region.offset(1).write(0)
+        region.offset(2).write(0)
+        region.offset(3).write(tw)
+        region.offset(4).write(th)
+        region.offset(5).write(1)
+        msg4(
+            target.texture,
+            "getBytes:bytesPerRow:fromRegion:mipmapLevel:",
+            address(got),
+            tw * 4,
+            address(mem.cast(region, 0.to_u8())),
+            0,
+        )
+        for k in 0..tw * th
+            dst.offset(k * 4).write(got.offset(k * 4 + 2).read())
+            dst.offset(k * 4 + 1).write(got.offset(k * 4 + 1).read())
+            dst.offset(k * 4 + 2).write(got.offset(k * 4).read())
+            dst.offset(k * 4 + 3).write(255.to_u8())
+        pool_give(self.spare, mem.cast(region, 0.to_u8()), 6 * 8)
+        pool_give(self.spare, got, tw * th * 4)
+    release_shared(target)
 
 ## Fills `order` with the items of `scene` this device can draw, in
 ## `Scene.draw_order`'s order: the solid ones as they come, then the see-through
@@ -4334,6 +4532,9 @@ fn Metal.run(
     dst *u8,
     enlarge bool = false,
     ahead bool = false,
+    across bool = false,
+    cut bool = false,
+    factor float = 1.0,
 ) ! MetalError
     swap := target == 0
     # At most one frame is under way. A frame that is itself handed over
@@ -4364,7 +4565,8 @@ fn Metal.run(
     first := msg1(msg0(pass_desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
     # With smoothing over frames (std.gfx3d.70) the frame is resolved into
     # the Metal's own picture and mixed there.
-    settling := scene.smoothing != none
+    # Not in a frame enlarged over frames (std.gfx3d.105), which does it.
+    settling := scene.smoothing != none and not across
     # Colour grading (std.gfx3d.76) is done there too, after smoothing.
     look := scene.look_block(w, h)
     # Eye adapting (std.gfx3d.77) samples the frame there.
@@ -4407,6 +4609,10 @@ fn Metal.run(
         or lens != none
         or streak != none
         or mirroring
+        # The motion picture is made from the depths (std.gfx3d.105).
+        or across
+    if across
+        self.hold_moved()?
     if streak != none
         self.hold_motion()?
     if lens != none
@@ -4517,8 +4723,18 @@ fn Metal.run(
     if how := scene.smoothing
         if how.cut
             self.smooth_count = 0
-    shaken := scene.shaken(self.smooth_count, self.w, self.h)
-    if scene.smoothing != none
+    # A frame enlarged over frames is always shaken, through more places the
+    # more it is enlarged (std.gfx3d.105).
+    if across and (cut or self.timed_fresh)
+        self.timed_count = 0
+    places := if across then gfx3d.shake_places(factor) else 0
+    shaken := scene.shaken(
+        if across then self.timed_count else self.smooth_count,
+        self.w,
+        self.h,
+        places: places,
+    )
+    if scene.smoothing != none and not across
         self.smooth_count += 1
     mirror := scene.mirror_block(self.glass_vp, self.w, self.h) else []
     unsafe
@@ -4771,6 +4987,27 @@ fn Metal.run(
         out := if self.large != 0 then self.large else target
         msg1(self.scaler, "setColorTexture:", self.small)
         msg1(self.scaler, "setOutputTexture:", out)
+        if across
+            fresh := cut or self.timed_fresh
+            self.encode_moved(command, scene.moved_block(
+                if fresh then none else self.timed_vp,
+                self.w,
+                self.h,
+            ))
+            msg1(self.scaler, "setDepthTexture:", self.moves_deep)
+            msg1(self.scaler, "setMotionTexture:", self.moves)
+            # The frame was drawn `sx` to the right and `sy` up.
+            sx, sy := gfx3d.shake_at(self.timed_count, places: places)
+            set_float(self.scaler, "jitterOffsetX", sx * self.signs[0])
+            set_float(self.scaler, "jitterOffsetY", sy * self.signs[1])
+            # The motion picture is in pixels of the drawn size already.
+            set_float(self.scaler, "motionVectorScaleX", self.signs[2])
+            set_float(self.scaler, "motionVectorScaleY", self.signs[2])
+            msg1(self.scaler, "setDepthReversed:", 0)
+            msg1(self.scaler, "setReset:", if fresh then 1 else 0)
+            self.timed_fresh = false
+            self.timed_count += 1
+            self.timed_vp = scene.camera.view_proj
         msg1(self.scaler, "encodeToCommandBuffer:", command)
         if self.large != 0
             blit := msg0(command, "blitCommandEncoder")

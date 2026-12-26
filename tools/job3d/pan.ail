@@ -1,0 +1,226 @@
+## Enlarging over frames against enlarging each frame alone (std.gfx3d.105,
+## std.gfx3d.65): a fence, bare branches, strands of hair and leaves with
+## holes, under a camera that stands and then turns slowly. Flicker and trails
+## on thin things are what decide whether a game can use it.
+##   ail run tools/job3d/pan.ail FOLDER [WIDTH HEIGHT FACTOR FRAMES]
+## The view is WIDTH by HEIGHT (1920 by 1080) and the scene is drawn FACTOR
+## (1.5) times smaller each way. For each way of enlarging it says the GPU's
+## time a frame, how far the pictures are from the scene drawn at the view's
+## full size (the mean over all pixels and colours, of 255), and how much a
+## picture changes from one frame to the next while nothing moves. It writes
+## into FOLDER the last standing picture and eight turning ones in a row, each
+## as `full`, `alone` and `frames`, to flip through.
+
+use std.env
+use std.fs
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+use std.image.png
+
+## The same numbers on every run.
+struct Rng
+    state int
+
+fn Rng.below(mut self, n int) int
+    self.state = (self.state * 1103515245 + 12345) % 2147483648
+    self.state / 65536 % n
+
+fn Rng.part(mut self) float
+    self.below(10000).to_float() / 10000.0
+
+## A leaf picture: blobs with holes between them.
+fn leafy(seed int) image.Image ! image.ImageError
+    mut rng := Rng(state: seed)
+    n := 96
+    mut px := [0.to_u8() for _ in 0..n * n * 4]
+    for _ in 0..420
+        cx := rng.below(n)
+        cy := rng.below(n)
+        size := 2 + rng.below(4)
+        shade := 90 + rng.below(110)
+        for dy in 0 - size..size + 1
+            for dx in 0 - size..size + 1
+                if dx * dx + dy * dy * 2 > size * size
+                    continue
+                at := ((cy + dy + n) % n * n + (cx + dx + n) % n) * 4
+                px[at] = (shade / 3).to_u8()
+                px[at + 1] = shade.to_u8()
+                px[at + 2] = (shade / 4).to_u8()
+                px[at + 3] = 255.to_u8()
+    image.image(n, n, bytes.from_list(px))
+
+## The thin things.
+fn things(mut r render.Renderer) List[gfx3d.Instance] ! image.ImageError
+    cube := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    crown := r.add_mesh(gfx3d.crown(3.0, 2.4, 90, 0.9, seed: 5))
+    leaves := r.add_texture(leafy(7)?, anisotropy: 8)
+    mut rng := Rng(state: 20261226)
+    mut items := [gfx3d.Instance(
+        mesh: cube,
+        at: gfx3d.v3(0.0, -0.05, 0.0),
+        color: 0x55603c,
+        scale: gfx3d.v3(60.0, 0.1, 60.0),
+    )]
+    # A fence: posts 4 cm thick, two rails and thin wires between them.
+    for k in 0..41
+        x := (k - 20).to_float() * 0.6
+        items.push(gfx3d.Instance(
+            mesh: cube,
+            at: gfx3d.v3(x, 0.6, -2.0),
+            color: 0xd8d2c0,
+            scale: gfx3d.v3(0.04, 1.2, 0.04),
+        ))
+    for k in 0..6
+        thick := if k < 2 then 0.05 else 0.008
+        items.push(gfx3d.Instance(
+            mesh: cube,
+            at: gfx3d.v3(0.0, 0.25 + k.to_float() * 0.17, -2.0),
+            color: if k < 2 then 0xd8d2c0 else 0x303030,
+            scale: gfx3d.v3(24.0, thick, thick),
+        ))
+    # Bare trees: a trunk and branches that lean every way.
+    for t in 0..7
+        tx := (t - 3).to_float() * 3.1 + 0.7
+        tz := -6.0 - (t % 3).to_float() * 2.0
+        items.push(gfx3d.Instance(
+            mesh: cube,
+            at: gfx3d.v3(tx, 1.5, tz),
+            color: 0x3a2c20,
+            scale: gfx3d.v3(0.16, 3.0, 0.16),
+        ))
+        for _ in 0..26
+            long := 0.6 + rng.part() * 1.4
+            items.push(gfx3d.Instance(
+                mesh: cube,
+                at: gfx3d.v3(tx + rng.part() - 0.5, 2.0 + rng.part() * 2.2, tz + rng.part() - 0.5),
+                color: 0x2c2018,
+                scale: gfx3d.v3(long, 0.025, 0.025),
+                turn: rng.part() * 6.283,
+                roll: rng.part() * 1.6 - 0.8,
+            ))
+    # Hair: strands 4 mm thick, close to the camera.
+    for k in 0..160
+        x := -1.2 + k.to_float() * 0.006 + rng.part() * 0.004
+        items.push(gfx3d.Instance(
+            mesh: cube,
+            at: gfx3d.v3(x, 1.45, 3.2 + rng.part() * 0.1),
+            color: 0x5a3a20 + rng.below(24) * 65793,
+            scale: gfx3d.v3(0.004, 0.5, 0.004),
+            roll: rng.part() * 0.16 - 0.08,
+        ))
+    # Leaves with holes.
+    for t in 0..4
+        items.push(gfx3d.Instance(
+            mesh: crown,
+            at: gfx3d.v3(-7.0 + t.to_float() * 4.6, 3.4, -4.5),
+            color: 0xffffff,
+            texture: leaves,
+            cutoff: 0.5,
+        ))
+    items
+
+## The camera of frame `n`: it stands for `n` below 0 and then turns 0.15
+## degrees a frame while it walks a centimetre.
+fn camera_at(n int, w int, h int) gfx3d.Camera
+    step := n.max(0).to_float()
+    a := -0.25 + step * 0.0026
+    eye := gfx3d.v3(step * 0.01, 1.6, 6.0)
+    gfx3d.camera(
+        eye,
+        gfx3d.v3(eye.x + a.sin() * 10.0, 1.4, 6.0 - a.cos() * 10.0),
+        55.0,
+        w.to_float() / h.to_float(),
+    )
+
+## How far two pictures of one size are apart: the mean over every pixel's
+## red, green and blue, of 255.
+fn apart(a image.Image, b image.Image) float
+    mut sum := 0
+    for y in 0..a.height
+        for x in 0..a.width
+            p := a.pixel(x, y)
+            q := b.pixel(x, y)
+            sum += (((p >> 24) & 255) - ((q >> 24) & 255)).abs()
+            sum += (((p >> 16) & 255) - ((q >> 16) & 255)).abs()
+            sum += (((p >> 8) & 255) - ((q >> 8) & 255)).abs()
+    sum.to_float() / (a.width * a.height * 3).to_float()
+
+fn keep(folder str, name str, picture image.Image)
+    data := png.encode(picture) else return
+    fs.write_bytes("{folder}/{name}.png", data) else err
+        print("cannot write {folder}/{name}.png: {err}")
+
+fn main() ! render.RenderError
+    args := env.args()
+    if args.len() < 1
+        print("pan: give a folder for the pictures")
+        return
+    folder := args[0]
+    w := if args.len() > 2 then (args[1].to_int() else 1920) else 1920
+    h := if args.len() > 2 then (args[2].to_int() else 1080) else 1080
+    factor := if args.len() > 3 then (args[3].to_float() else 1.5) else 1.5
+    frames := if args.len() > 4 then (args[4].to_int() else 48) else 48
+    dw := (w.to_float() / factor).round().to_int()
+    dh := (h.to_float() / factor).round().to_int()
+    fs.make_dir(folder) else _
+        print("cannot make {folder}")
+        return
+    mut r := render.open()
+    items := things(mut r) else err
+        print("pan: {err.why}")
+        return
+    print("pan: {r.backend()}, {dw}x{dh} to {w}x{h}, {frames} frames, {items.len()} items")
+    print("enlarging each frame alone {r.can_upscale()}, over frames {r.can_upscale_frames()}")
+    if not r.can_upscale()
+        return
+    mut scene := gfx3d.scene(camera_at(-1, w, h), items, 0x8fb4d8)
+    for over in [false, true]
+        if over and not r.can_upscale_frames()
+            continue
+        name := if over then "frames" else "alone"
+        # The GPU's time, with nothing between the frames.
+        mut gpu := 0.0
+        mut timed := 0
+        for n in 0..frames
+            scene.camera = camera_at(n, w, h)
+            _ := r.render_enlarged(scene, dw, dh, w, h, over_frames: over, cut: n == 0)?
+            if n >= 8
+                if cost := r.timings()
+                    gpu += cost.gpu_ms else 0.0
+                    timed += 1
+        print("{name}: gpu {gpu / timed.max(1).to_float():.2} ms a frame while turning")
+        # Standing: how near the full picture it comes, and how much it changes
+        # from frame to frame with nothing moving.
+        scene.camera = camera_at(-1, w, h)
+        full := r.render(scene, w, h)?
+        mut last := r.render_enlarged(scene, dw, dh, w, h, over_frames: over, cut: true)?
+        mut flicker := 0.0
+        mut worst := 0.0
+        for n in 1..frames
+            now := r.render_enlarged(scene, dw, dh, w, h, over_frames: over)?
+            if n >= frames - 16
+                change := apart(now, last)
+                flicker += change
+                worst = worst.max(change)
+            last = now
+        print("{name}: standing, from the full picture {apart(last, full):.3}, change a frame {flicker / 16.0:.4} (most {worst:.4})")
+        keep(folder, "still-{name}", last)
+        if not over
+            keep(folder, "still-full", full)
+        # Turning: how far each picture is from the full one of the same frame.
+        mut sum := 0.0
+        mut most := 0.0
+        for n in 0..frames
+            scene.camera = camera_at(n, w, h)
+            now := r.render_enlarged(scene, dw, dh, w, h, over_frames: over, cut: n == 0)?
+            whole := r.render(scene, w, h)?
+            if n >= 8
+                off := apart(now, whole)
+                sum += off
+                most = most.max(off)
+            if n >= frames - 8
+                keep(folder, "turn-{name}-{n}", now)
+                if not over
+                    keep(folder, "turn-full-{n}", whole)
+        print("{name}: turning, from the full picture {sum / (frames - 8).max(1).to_float():.3} (most {most:.3})")

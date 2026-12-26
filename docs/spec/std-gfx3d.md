@@ -2325,3 +2325,23 @@ writes the triangles last to first behind the indices, 4 bytes an index more:
 a device that draws cut-outs' depth first (std.gfx3d.25) needs them for a mesh
 drawn with a cut-off, and for a mesh without them makes them in the frame that
 first draws it so. The picture is the same either way. *(ADR 1736, ADR 1791)*
+
+**std.gfx3d.105** — `view.set_upscale(f, over_frames: true)` enlarges as
+std.gfx3d.65 does, and where `renderer.can_upscale_frames()` (Metal on macOS
+13 or later with an Apple GPU, by MetalFX's temporal scaler) the GPU makes
+each picture from this frame and the ones before it; elsewhere, and with
+`over_frames` false, which is the default, nothing changes. Each frame is then
+drawn with the camera moved by part of a pixel, `shake_at(count, places: n)`
+with `n` of `shake_places(f)`: 8 times `f` squared, rounded up, from 8 to
+128, so that every pixel of the view is drawn in turn. The GPU is given the
+frame's depths and its motion picture: for each pixel `moved_by(block, x, y,
+z)` with `block` of `scene.moved_block(before, w, h)`, how far what the pixel
+shows moved since the frame drawn with the camera matrix `before`, in pixels
+of the drawn size, to the right and down, without the shake; nothing with no
+frame before or the same camera. It holds the camera's motion: a thing that
+moves by itself is not followed and may leave a trail. `view.cut()` makes the
+next frame take nothing from the ones before, as the first frame and one
+after a change of size do. Smoothing over frames (std.gfx3d.70) is not done
+in such a frame. `renderer.render_enlarged(scene, w, h, out_w, out_h,
+over_frames:, cut:)` is the enlarged picture with no window, where the
+renderer can enlarge, and an error elsewhere. *(ADR 1814)*

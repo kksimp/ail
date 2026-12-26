@@ -34,6 +34,10 @@ pub struct Viewport
     ## How many times fewer pixels each way the scene is drawn with than the
     ## view has (std.gfx3d.65).
     pub upscale float
+    ## Whether the frames are enlarged over frames (std.gfx3d.105), and
+    ## whether the next one takes nothing from the one before.
+    pub over_frames bool
+    cut_next bool
     stale bool
     resized bool
     ## The GPU surfaces (the main path), empty where frames are copied.
@@ -97,6 +101,8 @@ pub fn new(id str, w int, h int) Viewport
         h: h,
         scale: 1.0,
         upscale: 1.0,
+        over_frames: false,
+        cut_next: false,
         stale: false,
         resized: false,
         targets: [],
@@ -148,13 +154,23 @@ pub fn Viewport.pixel_size(self)(int, int)
 
 ## Draws the scene with `factor` times fewer pixels each way from the next
 ## `show`, enlarged to the view's size (std.gfx3d.65): 1.5 draws four ninths of
-## the pixels. The canvas's ops stay as sharp as the window.
-pub fn Viewport.set_upscale(mut self, factor float)
+## the pixels. The canvas's ops stay as sharp as the window. With
+## `over_frames` the GPU enlarges from this frame and the ones before it,
+## where `renderer.can_upscale_frames()` (std.gfx3d.105); elsewhere it is as
+## without.
+pub fn Viewport.set_upscale(mut self, factor float, over_frames bool = false)
     assert(factor >= 1.0 and factor <= 4.0, "std.gfx3d.65: an upscale factor is from 1 to 4")
+    self.over_frames = over_frames
     if factor == self.upscale
         return
     self.upscale = factor
     self.stale = true
+
+## The next frame takes nothing from the ones before it (std.gfx3d.105): for a
+## jump of the camera or a new scene, which would otherwise show through for a
+## few frames. Nothing for a view that is not enlarged over frames.
+pub fn Viewport.cut(mut self)
+    self.cut_next = true
 
 ## The size in pixels the scene is drawn at: `pixel_size()` over the upscale
 ## factor (std.gfx3d.65).
@@ -440,6 +456,8 @@ pub fn Viewport.show(mut self, mut renderer render.Renderer, scene gfx3d.Scene)
         # program goes on (std.gfx3d.64): the host's next answer shows it.
         # Not with ops that must be this frame's: they would be drawn over the
         # frame before (std.gfx3d.54).
+        fresh := self.cut_next
+        self.cut_next = false
         early := self.ahead
             and not self.overlay_first
             and self.on_screen != ""
@@ -450,7 +468,15 @@ pub fn Viewport.show(mut self, mut renderer render.Renderer, scene gfx3d.Scene)
                 # draws the one before, which is shown once this one is handed
                 # over (the renderer has waited for it by then).
                 due := self.flying
-                renderer.render_shared(scene, dw, dh, target, ahead: true) else err
+                renderer.render_shared(
+                    scene,
+                    dw,
+                    dh,
+                    target,
+                    ahead: true,
+                    over_frames: self.over_frames,
+                    cut: fresh,
+                ) else err
                     self.failed = err.why
                     return
                 metal.landed(self.flight)
@@ -466,7 +492,15 @@ pub fn Viewport.show(mut self, mut renderer render.Renderer, scene gfx3d.Scene)
         metal.landed(self.flight)
         self.flight = 0
         self.flying = ""
-        renderer.render_shared(scene, dw, dh, target, ahead: early) else err
+        renderer.render_shared(
+            scene,
+            dw,
+            dh,
+            target,
+            ahead: early,
+            over_frames: self.over_frames,
+            cut: fresh,
+        ) else err
             self.failed = err.why
             return
         self.shared_frames += 1

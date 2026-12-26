@@ -1,0 +1,65 @@
+## Enlarging over frames (std.gfx3d.105): the setting, the cut, the shake's
+## places, and the motion picture's meaning for a camera that moved.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.gfx3d.viewport
+
+fn close(a float, b float) bool
+    (a - b).abs() < 1.0e-3
+
+fn main()
+    # The setting: off by default, and a factor of its own is kept.
+    mut view := viewport.new("v", 64, 64)
+    print("off {not view.over_frames}")
+    view.set_upscale(2.0, over_frames: true)
+    print("on {view.over_frames} drawn {view.drawn_size().0}")
+    view.set_upscale(2.0)
+    print("off again {not view.over_frames} drawn {view.drawn_size().0}")
+    view.cut()
+
+    # The places: eight for each pixel of the view under a drawn pixel.
+    print("places {gfx3d.shake_places(1.0)} {gfx3d.shake_places(1.5)} {gfx3d.shake_places(2.0)} {gfx3d.shake_places(4.0)}")
+    mut apart := true
+    mut inside := true
+    for a in 0..32
+        ax, ay := gfx3d.shake_at(a, places: 32)
+        inside = inside and ax >= -0.5 and ax < 0.5 and ay >= -0.5 and ay < 0.5
+        for b in 0..a
+            bx, by := gfx3d.shake_at(b, places: 32)
+            apart = apart and (ax != bx or ay != by)
+    print("32 places inside a pixel {inside}, no two the same {apart}")
+    print("round again {gfx3d.shake_at(32, places: 32).0 == gfx3d.shake_at(0, places: 32).0}, eight as before {gfx3d.shake_at(8).0 == gfx3d.shake_at(0).0}")
+
+    # The camera's matrix: shaken with places, whatever the scene says.
+    eye := gfx3d.v3(0.0, 1.0, 4.0)
+    cam := gfx3d.camera(eye, gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+    mut scene := gfx3d.scene(
+        cam,
+        [gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x808080)],
+        0x000000,
+    )
+    print("still {scene.shaken(3, 64, 64).m == cam.view_proj.m} shaken {scene.shaken(3, 64, 64, places: 18).m != cam.view_proj.m}")
+
+    # The motion picture: nothing with no frame before or the same camera.
+    none_yet := scene.moved_block(none, 64, 64)
+    same := scene.moved_block(cam.view_proj, 64, 64)
+    print("no frame before {gfx3d.moved_by(none_yet, 10.5, 20.5, 0.9).0 == 0.0} same camera {gfx3d.moved_by(same, 10.5, 20.5, 0.9).1 == 0.0}")
+    # A point of the world seen by both cameras: the value is where it is now
+    # less where it was, right and down, in pixels.
+    was := gfx3d.camera(gfx3d.v3(0.5, 1.0, 4.0), gfx3d.v3(0.5, 0.0, 0.0), 60.0, 1.0)
+    point := gfx3d.v3(0.3, 0.2, 0.1)
+    zero := gfx3d.v3(0.0, 0.0, 0.0)
+    now_at := cam.project(point, 64, 64) else zero
+    was_at := was.project(point, 64, 64) else zero
+    block := scene.moved_block(was.view_proj, 64, 64)
+    dx, dy := gfx3d.moved_by(block, now_at.x, now_at.y, now_at.z)
+    print("moved right {dx > 1.0} by what the cameras say {close(dx, now_at.x - was_at.x)} {close(dy, now_at.y - was_at.y)}")
+
+    # The software renderer enlarges nothing.
+    mut r := render.software()
+    print("can {r.can_upscale_frames()}")
+    _ := r.render_enlarged(scene, 32, 32, 64, 64, over_frames: true) else err
+        print(err.why)
+        return
+    print("enlarged")
