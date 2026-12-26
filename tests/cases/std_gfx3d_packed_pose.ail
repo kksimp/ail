@@ -1,0 +1,37 @@
+## A packed pose is written as the list of matrices is, once for the pieces of
+## one body, and draws, picks and bounds the same (std.gfx3d.139).
+
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut mesh := gfx3d.box(0.6, 0.6, 0.6)
+    for i in 0..mesh.vertex_count()
+        mesh.joints.extend([i % 2, 0, 0, 0])
+        mesh.weights.extend([1.0, 0.0, 0.0, 0.0])
+    mut up := gfx3d.identity()
+    up.m[13] = 0.75
+    pose := [gfx3d.identity(), up]
+    packed := gfx3d.packed_pose(pose)
+    print("bytes: {packed.len()}")
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 1.0, 4.0), origin, 50.0, 1.0)
+    listed := [gfx3d.Instance(mesh: i, at: origin, color: 0xff0000, pose: pose) for i in 0..3]
+    held := [gfx3d.Instance(mesh: i, at: origin, color: 0xff0000, bones: packed) for i in 0..3]
+    a := gfx3d.scene(cam, listed, 0)
+    b := gfx3d.scene(cam, held, 0)
+    order := [0, 1, 2]
+    pa := a.plan(order, order, joints: [2, 2, 2])
+    pb := b.plan(order, order, joints: [2, 2, 2])
+    print("joints written: {pa.joints.len()} listed, {pb.joints.len()} packed")
+    print("the same ones: {pb.joints == pa.joints[0..pb.joints.len()]}")
+    low, high := mesh.bounds()
+    u, v := listed[0].reach(true, low, high)
+    w, x := held[0].reach(true, low, high)
+    print("same box: {u == w and v == x}")
+    print("posed: {held[0].is_posed()}, joints {held[0].joints().len()}")
+    mut r := render.software()
+    for _ in 0..3
+        _ := r.add_mesh(mesh)
+    print("same picture: {r.render(a, 64, 64)?.pixels == r.render(b, 64, 64)?.pixels}")
+    print("same pick: {(r.pick(a, 32.0, 24.0, 64, 64) else -1) == (r.pick(b, 32.0, 24.0, 64, 64) else -1)}")
