@@ -2500,6 +2500,72 @@ fn windy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                     changed += 1
         print("wind (gusts {gusts.speed} {gusts.ripple} {gusts.share}): {off} of 65536 pixels differ {off < 2000}, {changed > 200} moved from the usual")
 
+## Posts on uneven ground merged into one mesh with `Mesh.sway`
+## (std.gfx3d.114), tinted, with shadows.
+fn stems(heights bool) gfx3d.Mesh
+    one := gfx3d.box(0.6, 4.0, 0.6)
+    mut positions := List[float]()
+    mut normals := List[float]()
+    mut colors := List[float]()
+    mut indices := List[int]()
+    mut high := List[float]()
+    for k in 0..5
+        x := (k - 2).to_float() * 2.0
+        ground := (k % 3).to_float() * 0.8 - 0.6
+        z := (k % 2).to_float() * 2.0
+        first := positions.len() / 3
+        for i in 0..one.vertex_count()
+            up := one.positions[i * 3 + 1] + 2.0
+            positions.extend([one.positions[i * 3] + x, up + ground, one.positions[i * 3 + 2] + z])
+            high.push(up)
+            colors.extend([1.0, 0.3 + 0.15 * k.to_float(), 0.4 + 0.1 * up])
+        normals.extend(one.normals)
+        for index in one.indices
+            indices.push(first + index)
+    mut out := gfx3d.Mesh(positions: positions, normals: normals, indices: indices, colors: colors)
+    if heights
+        out.sway = high
+    out
+
+## The merged posts in wind and gusts, the GPU's against the CPU's; and the
+## GPU must lean them otherwise than without the heights.
+fn swayed_stems(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    floor := gpu.add_mesh(gfx3d.box(30.0, 0.2, 30.0))
+    _ := cpu.add_mesh(gfx3d.box(30.0, 0.2, 30.0))
+    tall := gpu.add_mesh(stems(true))
+    _ := cpu.add_mesh(stems(true))
+    without := gpu.add_mesh(stems(false))
+    _ := cpu.add_mesh(stems(false))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    ground := gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.8, 0.0), color: 0x608040)
+    field := gfx3d.Instance(mesh: tall, at: origin, color: 0xc0c0c0, sway: 0.3)
+    mut light := gfx3d.default_light()
+    light.shadows = true
+    mut scene := gfx3d.Scene(
+        camera: gfx3d.camera(gfx3d.v3(3.0, 6.0, 12.0), gfx3d.v3(0.0, 1.0, 0.0), 55.0, 1.0),
+        items: [ground, field],
+        light: light,
+        background: 0x203040,
+    )
+    scene.wind = gfx3d.v3(0.9, 0.0, 0.3)
+    for gusts in [gfx3d.Gusts(), gfx3d.Gusts(speed: 4.0, ripple: 3.0, share: 0.8)]
+        scene.gusts = gusts
+        scene.time = 1.7
+        scene.items[1].mesh = tall
+        a := gpu.render(scene, 256, 256)?
+        b := cpu.render(scene, 256, 256)?
+        scene.items[1].mesh = without
+        plain := gpu.render(scene, 256, 256)?
+        mut off := 0
+        mut changed := 0
+        for y in 0..256
+            for x in 0..256
+                if not near(a.pixel(x, y), b.pixel(x, y))
+                    off += 1
+                if not near(a.pixel(x, y), plain.pixel(x, y))
+                    changed += 1
+        print("sway heights (gusts {gusts.speed} {gusts.ripple}): {off} of 65536 pixels differ {off < 2000}, {changed > 200} moved by the heights")
+
 ## Particles (std.gfx3d.40): see-through and adding ones, textured and plain,
 ## before, behind and among blocks, in fog.
 fn sparked(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
@@ -2801,6 +2867,7 @@ fn main() ! render.RenderError
     sparked(mut gpu, mut cpu)?
     painted(mut gpu, mut cpu)?
     windy(mut gpu, mut cpu)?
+    swayed_stems(mut gpu, mut cpu)?
     stepped(mut gpu, mut cpu)?
     levelled(mut gpu, mut cpu)?
     skylit(mut gpu, mut cpu)?
