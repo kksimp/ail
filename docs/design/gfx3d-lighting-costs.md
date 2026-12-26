@@ -46,7 +46,8 @@ A cut-out's shader may throw a pixel away, so a card runs it for every pixel of 
 plain cut-outs in a frame with lamps, Vulkan draws their depth first with a shader that only reads the picture's alpha,
 then their colors only where that depth is, without writing depth. On an RTX 3070 at 1920x1080 a village of leaves and
 grass went from 4.5 ms of card time to 2.8 ms; a small scene (0.6 ms of card time) gains nothing and pays up to
-0.03 ms. `AIL_3D_CUT_DEPTH=0` turns it off, `1` on for any count.
+0.03 ms. `AIL_3D_CUT_DEPTH=0` turns it off, `1` on for any count. Leaves that let the sun through (`Instance.through`) are
+among them: in a game's wood at 2560x1440 on that card that took the card's time from 5.31 to 4.11 ms.
 
 The picture is the single pass's, pixel for pixel: the colors are drawn last to first (runs, items, triangles), because
 of two cut-outs at exactly one depth the equal test shows the last drawn and a single pass the first. The first depth
