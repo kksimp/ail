@@ -675,22 +675,28 @@ fn prop_run(extra List[str], path str) str
 
 ## `ail api` (ADR 0150) outlines every example and every accepted case,
 ## with and without `--symbols`, and rejects a program with errors (api.out.5).
+## It is some thousand starts of `ail`, so each shard of `cases` takes its share
+## of the files; shard 0 has the two rejected ones.
 fn Gate.api_outlines(mut self)
     mut files := List[str]()
     native_only := stem_list("tests/cases/native_only.txt")
     for dir in ["examples", "tests/cases"]
-        for name in fs.list_dir(dir) else []
+        for name in self.listing(dir)
             stem := name.replace(".ail", "")
             if native_only.contains(stem)
                 continue
             if name.ends_with(".ail") and (dir == "examples" or fs.exists("{dir}/{stem}.out"))
                 files.push("{dir}/{name}")
     for path in files
+        if not self.mine()
+            continue
         for extra in ["", "--symbols", "--pretty", "--text"]
             args := if extra.is_empty() then ["api", path] else ["api", extra, path]
             r := ail_run(args) else return
             if r.status != 0
                 self.red("api {extra} {path}", r.err)
+    if self.part != 0
+        return
     r := ail_run(["api", "--json", "tests/cases/condition_not_bool.ail"]) else return
     if r.status != 2 or not r.err.contains("\"rule\":")
         self.red("api on a rejected program", r.err)
@@ -702,10 +708,10 @@ fn Gate.cases(mut self)
     self.case_dir("examples")
     self.case_dir("tests/cases")
     self.packages(false)
-    # The two small groups have no items of their own to split: shard 0 runs them.
+    # These have no items to split: shard 0 runs them.
     if self.part == 0
         self.cli_checks()
-        self.api_outlines()
+    self.api_outlines()
 
 ## `ail explain` and `ail fix` coverage: every rule a diagnostic can carry has a spec entry, the spec cites
 ## only rules that exist, compiler/explain/fixable.txt matches the fixes the corpora
