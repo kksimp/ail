@@ -61,6 +61,11 @@ pub struct Renderer
     ## The handles of meshes that still hold the bytes `gfx3d.prepared` wrote
     ## (std.gfx3d.75): dropped once the GPU has them.
     waiting List[int] = []
+    ## `save_memory` was asked for (std.gfx3d.138), and so many meshes and
+    ## textures, from the first on, have been let go of.
+    saving bool = false
+    lightened int = 0
+    bared int = 0
 
 ## The GPU when there is one std.gfx3d supports, else the CPU. `AIL_3D=software`
 ## picks the CPU.
@@ -141,17 +146,48 @@ fn Renderer.await(mut self, handle int)
 ## Drops the prepared bytes of the meshes the GPU has by now: they were for
 ## the hand-over, and a mesh would otherwise be kept twice.
 fn Renderer.settle(mut self)
-    if self.waiting.len() == 0 or self.loading() > 0
+    if (self.waiting.len() == 0 and not self.saving) or self.loading() > 0
         return
     for handle in self.waiting
         self.meshes[handle].ready = none
     self.waiting.clear()
+    if self.saving and (self.gpu != none or self.vk != none)
+        self.lighten()
+
+## Lets go of what a GPU has its own copy of by now (std.gfx3d.138).
+fn Renderer.lighten(mut self)
+    for handle in self.lightened..self.meshes.len()
+        self.meshes[handle] = self.meshes[handle].for_picking()
+    self.lightened = self.meshes.len()
+    for handle in self.bared..self.textures.len()
+        self.textures[handle] = bare(self.textures[handle])
+    self.bared = self.textures.len()
+
+## What a frame still reads of a texture that a GPU has: how it is read and
+## whether it has layers. Surroundings stay whole, as each frame asks which of
+## their sizes is the blurriest.
+fn bare(tex gfx3d.Texture) gfx3d.Texture
+    if tex.cube
+        return tex
+    dot := image.Image(width: 1, height: 1, pixels: b"\xff\xff\xff\xff")
+    gfx3d.Texture(levels: [dot], anisotropy: tex.anisotropy, more: [[dot] for _ in tex.more])
+
+## From now on keeps in main memory only what `pick` and the frames themselves
+## read of each mesh and texture that a GPU has: a mesh's points, triangles,
+## joints and weights, and no picture (std.gfx3d.138). Without a GPU all is
+## kept, as it is what is drawn from.
+pub fn Renderer.save_memory(mut self)
+    self.saving = true
 
 ## Replaces the mesh of `handle`, on the GPU too (std.gfx3d.20).
 pub fn Renderer.update_mesh(mut self, handle int, mesh gfx3d.Mesh) ! RenderError
     requires handle >= 0 and handle < self.meshes.len()
-    self.meshes[handle] = mesh
-    self.await(handle)
+    # One that was let go of before stays so: the GPU is given `mesh` below.
+    if handle < self.lightened
+        self.meshes[handle] = mesh.for_picking()
+    else
+        self.meshes[handle] = mesh
+        self.await(handle)
     if gpu := self.gpu
         mut device := gpu
         device.replace(handle, mesh)
@@ -409,7 +445,7 @@ pub fn Renderer.remove_texture(mut self, handle int) ! RenderError
     self.gone[handle] = true
 
 fn Renderer.put_texture(mut self, handle int, tex gfx3d.Texture) ! RenderError
-    self.textures[handle] = tex
+    self.textures[handle] = if handle < self.bared then bare(tex) else tex
     if gpu := self.gpu
         mut device := gpu
         device.replace_texture(handle, tex)

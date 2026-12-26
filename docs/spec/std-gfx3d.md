@@ -177,6 +177,14 @@ kept within 1.55 of it. *(ADR 1692)*
 GPU too, and `renderer.remove_mesh(handle)` frees it: instances that still name
 it draw and pick nothing. A handle is not given out again. *(ADR 1692)*
 
+**std.gfx3d.138** — After `renderer.save_memory()` a renderer with a GPU keeps
+of each mesh, once the GPU has it, only its points, triangles, joints, weights
+and solid box, and of each texture that is not surroundings no picture. Frames,
+`pick` and replacing or removing a handle answer as before. It cannot be taken
+back. It is off by default, and a renderer without a GPU keeps all, as it draws
+from it. `mesh.for_picking()` is the mesh so reduced: it has no normals, uvs or
+colors and is for no renderer to draw. *(ADR 1847)*
+
 **std.gfx3d.21** — `Light.points` holds `PointLight(at, color, strength, reach)`
 lamps. A surface facing one gets `color * strength` scaled by the cosine of the
 angle and by `(1 - distance / reach)` squared, added to the light it has; at
