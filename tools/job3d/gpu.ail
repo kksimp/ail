@@ -940,7 +940,16 @@ fn enlarging(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderEr
     scene.look = gfx3d.Look(sharpen: 1.0)
     direct := gpu.render(scene, 320, 180)?
     again := gpu.render_enlarged(scene, 320, 180, 320, 180)?
-    print("a look that sharpens, drawn either way: {direct.pixels == again.pixels}")
+    # Vulkan sharpens on the card both ways; Metal's `render_enlarged` sharpens
+    # with the processor's form, which rounds a value a level off here and there.
+    mut apart := 0
+    mut most := 0
+    for i in 0..direct.pixels.len()
+        d := (direct.pixels[i].to_int() - again.pixels[i].to_int()).abs()
+        if d > 0
+            apart += 1
+        most = most.max(d)
+    print("a look that sharpens, drawn either way: {apart} of {direct.pixels.len()} values differ, by {most} at most {most <= 2}")
     scene.look = none
     same := gpu.render_enlarged(scene, 320, 180, 320, 180)?
     print("no enlarging and no sharpening leaves the frame alone: {same.pixels == small.pixels}")
