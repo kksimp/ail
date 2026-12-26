@@ -6419,7 +6419,9 @@ pub struct Grass
     pub patchy float = 0.5
     ## How much of its light the ground loses at the camera to the grass
     ## that shades it, which a blade's foot follows: 0.5 for a ground drawn
-    ## with `grass_shaded`, 0 for one drawn plainly.
+    ## with `grass_shaded`, 0 for one drawn plainly. The less the ground is
+    ## darkened, the nearer the blades' low part is to the ground's color:
+    ## half the way from `root` to `far` at 0.
     pub floor float = 0.5
     ## From this far off the blades are thinned once more, by `thin_from`
     ## over the distance, and widened to match: a blade under a pixel wide
@@ -6553,6 +6555,19 @@ pub fn grass_floor_light(floor float, away float, ends float) float
     near := (1.0 - away / ends.max(0.001)).max(0.0).min(1.0)
     1.0 - floor * near * near * (3.0 - 2.0 * near)
 
+## The color of a blade's low part: `root`, which is as dark as it is for
+## a ground the grass darkens (`floor` 0.5 or more), and half the way to
+## the ground's color `far` over a ground drawn plainly (`floor` 0).
+fn Grass.rooted(self, linear bool) Vec3
+    dark := grass_rgb(self.root, linear)
+    ground := grass_rgb(self.far, linear)
+    t := 0.5 * (1.0 - (self.floor * 2.0).max(0.0).min(1.0))
+    v3(
+        dark.x + (ground.x - dark.x) * t,
+        dark.y + (ground.y - dark.y) * t,
+        dark.z + (ground.z - dark.z) * t,
+    )
+
 ## The share of a field's blades drawn `away` from the camera: `near` over
 ## the distance, and from `thin_from` on that over the distance as well.
 pub fn Grass.share(self, away float) float
@@ -6679,7 +6694,7 @@ pub fn Scene.grass_blade(
     lone := if ((b >> 3) & 31) == 0 then 1.5 else 0.0
     dryness := (patchy * (patch_dry * patch_dry + lone)).min(1.0)
     straw := grass_rgb(field.dry, linear)
-    green_low := grass_rgb(field.root, linear)
+    green_low := field.rooted(linear)
     green_high := grass_rgb(field.tip, linear)
     low_c := v3(
         green_low.x + (straw.x * 0.55 - green_low.x) * dryness,
@@ -6961,7 +6976,7 @@ pub fn Scene.grass_block(
             out[o + 9] = img.height.to_float()
         out[o + 10] = field.height
         out[o + 11] = field.width
-        root := grass_rgb(field.root, linear)
+        root := field.rooted(linear)
         tip := grass_rgb(field.tip, linear)
         far := grass_rgb(field.far, linear)
         out[o + 12] = root.x

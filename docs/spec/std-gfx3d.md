@@ -2368,7 +2368,9 @@ it stands on: `gfx3d.grass_shaded` is a shader (std.gfx3d.41) for the item
 under a field, which takes half the ground's light at the camera and none
 from half the field's `reach` on (`grass_floor_light`), with
 `scene.grass_floor(field)` as the scene's `params`; a blade's foot loses
-the share `floor` (0.5) the same way, 0 for a ground drawn without it. The
+the share `floor` (0.5) the same way, 0 for a ground drawn without it. With
+a `floor` under 0.5 the blade's low colour moves from `root` towards `far`,
+half the way at 0, since a root that dark suits only a darkened ground. The
 shader darkens the whole item, bare earth on it too, takes the scene's four
 `params`, and an item with `layers` is drawn without it (std.gfx3d.41): such
 a ground sets `floor` to 0, or its game writes a shader of its own with
