@@ -6,7 +6,14 @@ use std.gfx3d.probes
 use std.gfx3d.render
 use std.gfx3d.soft
 use std.image
+use std.io
 use std.time
+
+## Prints a line at once: into a file it would wait for the end, and a crash
+## would not show how far the checks came.
+fn say(line str)
+    print(line)
+    io.flush()
 
 fn near(a int, b int) bool
     mut ok := true
@@ -55,7 +62,7 @@ fn shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
         for x in 0..256
             if not near(a.pixel(x, y), b.pixel(x, y))
                 off += 1
-    print("shadows: {off} of 65536 pixels differ {off < 1200}")
+    say("shadows: {off} of 65536 pixels differ {off < 1200}")
     # A sun stronger than 1 (std.gfx3d.14): the lit ground does not shade
     # itself, with one square or three.
     for steps in [1, 3]
@@ -70,7 +77,7 @@ fn shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
             for x in 0..256
                 if not near(c.pixel(x, y), d.pixel(x, y))
                     apart += 1
-        print("shadows, a strong sun, {steps} squares: {apart} of 65536 pixels differ {apart < 1200}")
+        say("shadows, a strong sun, {steps} squares: {apart} of 65536 pixels differ {apart < 1200}")
 
 ## Shadows in steps (std.gfx3d.43): posts on a wide floor near and far, and
 ## small things at the camera's feet, with the map shared by 1 to 4 squares.
@@ -126,7 +133,7 @@ fn stepped(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
             for x in 0..256
                 if not near(a.pixel(x, y), b.pixel(x, y))
                     off += 1
-        print("shadow steps {steps}: {off} of 65536 pixels differ {off < 2000}")
+        say("shadow steps {steps}: {off} of 65536 pixels differ {off < 2000}")
         dark := ((a.pixel(beside.x.to_int(), beside.y.to_int()) >> 24) & 255) < 100
         squares := scene.shadow_squares(scene.light_matrix(meshes), meshes).len()
         mut changed := 0
@@ -139,9 +146,9 @@ fn stepped(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
         else
             first.push(a)
         ok := squares == steps and dark == (steps >= 3) and (changed > 300) == (steps > 1)
-        print("  {squares} squares, the small thing's shadow shows {dark}, {changed} pixels unlike one square's {ok}")
+        say("  {squares} squares, the small thing's shadow shows {dark}, {changed} pixels unlike one square's {ok}")
         if times := gpu.timings()
-            print("  shadows {times.shadows_ms else -1.0:.2} ms")
+            say("  shadows {times.shadows_ms else -1.0:.2} ms")
 
 ## Sky light (std.gfx3d.44): a turned box and a floor under a blue sky and a
 ## brown ground, with a weak sun, then with shadows too.
@@ -177,8 +184,8 @@ fn skylit(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
             for x in 0..256
                 if not near(a.pixel(x, y), b.pixel(x, y))
                     off += 1
-        print("sky light (shadows {shadows}): {off} of 65536 pixels differ {off < 1200}")
-        print("  at 128,150: gpu {a.pixel(128, 150).to_hex()} cpu {b.pixel(128, 150).to_hex()}")
+        say("sky light (shadows {shadows}): {off} of 65536 pixels differ {off < 1200}")
+        say("  at 128,150: gpu {a.pixel(128, 150).to_hex()} cpu {b.pixel(128, 150).to_hex()}")
 
 ## A wall seen from close by, 400 units from the world's origin each way:
 ## ambient occlusion (std.gfx3d.45) leaves its flat face even, as the
@@ -220,7 +227,7 @@ fn creased_far(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Render
                     off += 1
                 if a.pixel(x, y) != plain.pixel(x, y)
                     shaded += 1
-        print("ambient occlusion on a close flat face, {far} from the origin: {off} of 32768 pixels differ from the processor's {off < 300}, {shaded} are shaded {shaded < 300}")
+        say("ambient occlusion on a close flat face, {far} from the origin: {off} of 32768 pixels differ from the processor's {off < 300}, {shaded} are shaded {shaded < 300}")
 
 ## A corner of two walls with crates in it, one of glass: ambient occlusion
 ## (std.gfx3d.45) darkens the creases the same on both, before the glass.
@@ -265,9 +272,9 @@ fn creased(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
                     before += 1
                 if not near(a.pixel(x, y), plain.pixel(x, y))
                     darker += 1
-        print("ambient occlusion (shadows {shadows}): {off} of 65536 pixels differ, {before} without it {off < before + 800}")
-        print("  it darkens {darker} pixels {darker > 2000}")
-        print("  at 60,200: gpu {a.pixel(60, 200).to_hex()} cpu {b.pixel(60, 200).to_hex()}")
+        say("ambient occlusion (shadows {shadows}): {off} of 65536 pixels differ, {before} without it {off < before + 800}")
+        say("  it darkens {darker} pixels {darker > 2000}")
+        say("  at 60,200: gpu {a.pixel(60, 200).to_hex()} cpu {b.pixel(60, 200).to_hex()}")
         # The tighter shade where things touch (std.gfx3d.61).
         scene.occlusion = gfx3d.Occlusion(radius: 0.5, strength: 1.0, contact: 1.5)
         c := gpu.render(scene, 256, 256)?
@@ -280,8 +287,8 @@ fn creased(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
                     apart += 1
                 if not near(c.pixel(x, y), a.pixel(x, y))
                     more += 1
-        print("contact shade (shadows {shadows}): {apart} of 65536 pixels differ, {before} without it {apart < before + 800}")
-        print("  it darkens {more} pixels more {more > 300}")
+        say("contact shade (shadows {shadows}): {apart} of 65536 pixels differ, {before} without it {apart < before + 800}")
+        say("  it darkens {more} pixels more {more > 300}")
         # At half size (std.gfx3d.71): the same on both, and near the full one.
         scene.occlusion = gfx3d.Occlusion(radius: 0.5, strength: 1.0, contact: 1.5, half: true)
         g := gpu.render(scene, 256, 256)?
@@ -294,8 +301,8 @@ fn creased(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
                     halves += 1
                 if not near(g.pixel(x, y), c.pixel(x, y))
                     far_off += 1
-        print("ambient occlusion at half size (shadows {shadows}): {halves} of 65536 pixels differ, {before} without it {halves < before + 800}")
-        print("  and {far_off} pixels are not near the full size's {far_off < 6000}")
+        say("ambient occlusion at half size (shadows {shadows}): {halves} of 65536 pixels differ, {before} without it {halves < before + 800}")
+        say("  and {far_off} pixels are not near the full size's {far_off < 6000}")
         # The shade by horizons (std.gfx3d.91), at full and at half size.
         for halved in [false, true]
             scene.occlusion = gfx3d.Occlusion(
@@ -314,8 +321,8 @@ fn creased(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
                         unlike += 1
                     if not near(hg.pixel(x, y), plain.pixel(x, y))
                         dimmed += 1
-            print("occlusion by horizons (shadows {shadows}, half size {halved}): {unlike} of 65536 pixels differ, {before} without it {unlike < before + 1000}")
-            print("  it darkens {dimmed} pixels {dimmed > 1000}")
+            say("occlusion by horizons (shadows {shadows}, half size {halved}): {unlike} of 65536 pixels differ, {before} without it {unlike < before + 1000}")
+            say("  it darkens {dimmed} pixels {dimmed > 1000}")
         # Back to full size, as the size of the shares changes.
         scene.occlusion = gfx3d.Occlusion(radius: 0.5, strength: 1.0)
         back := gpu.render(scene, 256, 256)?
@@ -324,7 +331,7 @@ fn creased(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
             for x in 0..256
                 if back.pixel(x, y) != a.pixel(x, y)
                     changed += 1
-        print("  full size again: {changed} pixels changed {changed == 0}")
+        say("  full size again: {changed} pixels changed {changed == 0}")
 
 ## Light through leaves (std.gfx3d.55): two cards with holes and a plain thin
 ## box, the sun and a lamp behind them. The GPU and the CPU agree, and the
@@ -388,7 +395,7 @@ fn leafy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                 if before.len() > 0 and b.pixel(x, y) != before[0].pixel(x, y)
                     changed += 1
         before.push(b)
-        print("  light through leaves {through}: {off} of 65536 pixels differ, {changed} changed {off < 3000 and (through == 0.0 or changed > 2000)}")
+        say("  light through leaves {through}: {off} of 65536 pixels differ, {changed} changed {off < 3000 and (through == 0.0 or changed > 2000)}")
     # A cut-out and a solid that fade (std.gfx3d.108), alone and with the
     # creases, which read the frame's depth through the pattern's holes.
     for creases in [false, true]
@@ -425,7 +432,7 @@ fn leafy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                     off += 1
                 if b.pixel(x, y) != before[0].pixel(x, y)
                     holes += 1
-        print("  a cut-out and a solid fading (creases {creases}): {off} of 65536 pixels differ, {holes} changed by the fade {off < 3000 and holes > 1500}")
+        say("  a cut-out and a solid fading (creases {creases}): {off} of 65536 pixels differ, {holes} changed by the fade {off < 3000 and holes > 1500}")
 
 ## Surroundings (std.gfx3d.50): six pictures of stripes around a mirror floor,
 ## a glossy box and a dull one. The GPU and the CPU agree, sharp and blurred,
@@ -490,7 +497,7 @@ fn surrounded(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderE
                     if b.pixel(x, y) != plain.pixel(x, y)
                         changed += 1
             how := if graded then ", graded" else ""
-            print("  surroundings, gloss {gloss}{how}: {off} of 65536 pixels differ, {changed} changed {off < 2500 and changed > 2000}")
+            say("  surroundings, gloss {gloss}{how}: {off} of 65536 pixels differ, {changed} changed {off < 2500 and changed > 2000}")
     # The sky drawn behind everything (std.gfx3d.56), from two cameras.
     for kind in ["plain", "graded", "tone AgX", "tone Neutral", "fog, creases and bloom"]
         for eye in [gfx3d.v3(0.0, 2.5, 8.0), gfx3d.v3(-6.0, 0.8, -3.0)]
@@ -532,7 +539,7 @@ fn surrounded(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderE
                         off += 1
                     if b.pixel(x, y) != without.pixel(x, y)
                         changed += 1
-            print("  sky, {kind}: {off} of 65536 pixels differ, {changed} changed {off < 2500 and changed > 10000}")
+            say("  sky, {kind}: {off} of 65536 pixels differ, {changed} changed {off < 2500 and changed > 10000}")
     # Back to none: the white cube is bound again.
     scene := gfx3d.Scene(
         camera: cam,
@@ -547,7 +554,7 @@ fn surrounded(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderE
         for x in 0..256
             if not alike(a.pixel(x, y), b.pixel(x, y))
                 off += 1
-    print("  surroundings taken away: {off} of 65536 pixels differ {off < 1500}")
+    say("  surroundings taken away: {off} of 65536 pixels differ {off < 1500}")
 
 ## The sky mirrored and rain (std.gfx3d.48 and .49): a shiny floor and a matte
 ## one under a two-color sky, dry and wet, plain and graded. The GPU and the
@@ -603,7 +610,7 @@ fn mirrored(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
                         changed += 1
             what := if wet then "wet" else "sky mirrored"
             how := if graded then ", graded" else ""
-            print("  {what}{how}: {off} of 65536 pixels differ, {changed} changed {off < 1500 and changed > 2000}")
+            say("  {what}{how}: {off} of 65536 pixels differ, {changed} changed {off < 1500 and changed > 2000}")
 
 ## A lit window and a lamp at night: bloom (std.gfx3d.46) adds the same glow
 ## on both, alone and after ambient occlusion.
@@ -662,9 +669,9 @@ fn bloomed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
                     before += 1
                 if not near(a.pixel(x, y), plain.pixel(x, y))
                     brighter += 1
-        print("bloom (occlusion {creases}): {off} of 65536 pixels differ, {before} without it {off < before + 800}")
-        print("  it brightens {brighter} pixels {brighter > 2000}")
-        print("  at 30,110: gpu {a.pixel(30, 110).to_hex()} cpu {b.pixel(30, 110).to_hex()}")
+        say("bloom (occlusion {creases}): {off} of 65536 pixels differ, {before} without it {off < before + 800}")
+        say("  it brightens {brighter} pixels {brighter > 2000}")
+        say("  at 30,110: gpu {a.pixel(30, 110).to_hex()} cpu {b.pixel(30, 110).to_hex()}")
 
 ## A floor with a picture of four colored quarters, seen at a slant so that both
 ## its near squares and its far, shrunken ones show.
@@ -698,9 +705,9 @@ fn textured(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
         for x in 0..256
             if not alike(a.pixel(x, y), b.pixel(x, y))
                 off += 1
-    print("texture: {off} of 65536 pixels differ {off < 2000}")
+    say("texture: {off} of 65536 pixels differ {off < 2000}")
     for x, y in [(70, 200), (190, 200), (90, 110)]
-        print("  at {x},{y}: gpu {a.pixel(x, y).to_hex()} cpu {b.pixel(x, y).to_hex()}")
+        say("  at {x},{y}: gpu {a.pixel(x, y).to_hex()} cpu {b.pixel(x, y).to_hex()}")
 
 ## Like `near`, with room for how a GPU rounds between pixels of a texture.
 fn alike(a int, b int) bool
@@ -768,9 +775,9 @@ fn patched(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
                         changed += 1
                     if patches == 0.0
                         before.push(a.pixel(x, y))
-            print("patches {patches}{if lamps then " with a lamp" else ""}: {off} of 65536 pixels differ {off < 2500}")
+            say("patches {patches}{if lamps then " with a lamp" else ""}: {off} of 65536 pixels differ {off < 2500}")
             if patches > 0.0
-                print("  and they change {changed} pixels, many {changed > 8000}")
+                say("  and they change {changed} pixels, many {changed > 8000}")
 
 ## Veils (std.gfx3d.68): a soft blob that stands through a floor in front of a
 ## wall, plain, fading where it meets them, added, and fading by distance.
@@ -896,9 +903,9 @@ fn veiled(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                     plain.push(a.pixel(x, y))
                 elif not alike(a.pixel(x, y), plain[y * 256 + x])
                     changed += 1
-        print("veil {name}: {off} of 65536 pixels differ {off < 1500}")
+        say("veil {name}: {off} of 65536 pixels differ {off < 1500}")
         if name != "plain"
-            print("  and it changes {changed} pixels, many {changed > 1500}")
+            say("  and it changes {changed} pixels, many {changed > 1500}")
 
 ## Water that bends and tints what lies under it (std.gfx3d.137): striped posts
 ## in a pool whose floor slopes, one post standing before it, alone and with
@@ -975,9 +982,9 @@ fn under_water(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Render
                     before.push(a.pixel(x, y))
                 elif size == 256 and not alike(a.pixel(x, y), before[y * 256 + x])
                     changed += 1
-        print("water, {name}: {off} pixels differ {off < 2000}")
+        say("water, {name}: {off} pixels differ {off < 2000}")
         if name != "water alone" and size == 256
-            print("  and it changes {changed} pixels, many {changed > 1500}")
+            say("  and it changes {changed} pixels, many {changed > 1500}")
 
 ## Smoothing over frames (std.gfx3d.70): a still view is left as it is, and a
 ## view that moves is mixed with the frame before as the CPU mixes it.
@@ -1008,7 +1015,7 @@ fn settled(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
         for x in 0..256
             if still.pixel(x, y) != plain.pixel(x, y)
                 same += 1
-    print("smoothing, a still view: {same} pixels changed {same == 0}")
+    say("smoothing, a still view: {same} pixels changed {same == 0}")
     for step in 1..4
         scene.camera = gfx3d.orbit(origin, 9.0, 0.3 + 0.02 * step.to_float(), 0.4, 50.0, 1.0)
         a := gpu.render(scene, 256, 256)?
@@ -1024,8 +1031,8 @@ fn settled(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
                     off += 1
                 if not alike(a.pixel(x, y), c.pixel(x, y))
                     changed += 1
-        print("smoothing, the view moved {step}: {off} of 65536 pixels differ {off < 2500}")
-        print("  and it changes {changed} pixels, some {changed > 300}")
+        say("smoothing, the view moved {step}: {off} of 65536 pixels differ {off < 2500}")
+        say("  and it changes {changed} pixels, some {changed > 300}")
     # With the view shaken by part of a pixel a frame: a still view comes to
     # softer edges, the same on both, and a moving one stays the same on both.
     scene.camera = gfx3d.orbit(origin, 9.0, 0.3, 0.4, 50.0, 1.0)
@@ -1056,10 +1063,10 @@ fn settled(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
                 if not alike(a.pixel(x, y), plain.pixel(x, y))
                     changed += 1
         if step == 9
-            print("smoothing, shaken and still: {off} of 65536 pixels differ {off < 2500}")
-            print("  and it changes {changed} pixels, some {changed > 100}")
+            say("smoothing, shaken and still: {off} of 65536 pixels differ {off < 2500}")
+            say("  and it changes {changed} pixels, some {changed > 100}")
         else
-            print("smoothing, shaken and moved {step - 9}: {off} of 65536 pixels differ {off < 2500}")
+            say("smoothing, shaken and moved {step - 9}: {off} of 65536 pixels differ {off < 2500}")
     _ := plain_cpu
 
 ## Enlarging and sharpening (std.gfx3d.99): the GPU's enlarged picture
@@ -1106,9 +1113,9 @@ fn enlarging(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderEr
             for i in 0..plain.len()
                 if plain[i] != got.pixels[i]
                     changed += 1
-        print("{label}: {off} of {w * h * 3} values differ from the processor's {off * 1000 < w * h * 3}")
+        say("{label}: {off} of {w * h * 3} values differ from the processor's {off * 1000 < w * h * 3}")
         if not larger
-            print("  and it changes {changed} values, some {changed > 100}")
+            say("  and it changes {changed} values, some {changed > 100}")
     scene.look = gfx3d.Look(sharpen: 1.0)
     direct := gpu.render(scene, 320, 180)?
     again := gpu.render_enlarged(scene, 320, 180, 320, 180)?
@@ -1121,10 +1128,10 @@ fn enlarging(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderEr
         if d > 0
             apart += 1
         most = most.max(d)
-    print("a look that sharpens, drawn either way: {apart} of {direct.pixels.len()} values differ, by {most} at most {most <= 2}")
+    say("a look that sharpens, drawn either way: {apart} of {direct.pixels.len()} values differ, by {most} at most {most <= 2}")
     scene.look = none
     same := gpu.render_enlarged(scene, 320, 180, 320, 180)?
-    print("no enlarging and no sharpening leaves the frame alone: {same.pixels == small.pixels}")
+    say("no enlarging and no sharpening leaves the frame alone: {same.pixels == small.pixels}")
 
 ## Colour grading (std.gfx3d.76): every pixel of the GPU's graded frame is the
 ## GPU's plain pixel through `gfx3d.looked`, and a look that changes nothing
@@ -1141,7 +1148,7 @@ fn graded(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
     plain := gpu.render(scene, 200, 120)?
     scene.look = gfx3d.Look()
     same := gpu.render(scene, 200, 120)?
-    print("colour grading, a look that changes nothing: {plain.pixels == same.pixels}")
+    say("colour grading, a look that changes nothing: {plain.pixels == same.pixels}")
     for n, look in [gfx3d.Look(saturation: 0.0), gfx3d.Look(
         tint: 0xffd0a0,
         saturation: 1.4,
@@ -1175,8 +1182,8 @@ fn graded(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                     apart += 1
                 if now != was
                     changed += 1
-        print("colour grading {n}: {off} channels off the worked-out value {off == 0}")
-        print("  {apart} of 24000 pixels differ from the CPU's {apart < 900}, {changed} changed {changed > 12000}")
+        say("colour grading {n}: {off} channels off the worked-out value {off == 0}")
+        say("  {apart} of 24000 pixels differ from the CPU's {apart < 900}, {changed} changed {changed > 12000}")
 
 ## Depth of field (std.gfx3d.79): what is nearer than the distance is the
 ## plain frame's to the bit, what is far is blurred as the CPU blurs it, and
@@ -1217,7 +1224,7 @@ fn lensed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                             inside = false
                 if inside
                     other += 1
-    print("depth of field, all of it near: {other} pixels inside the items changed {other == 0}")
+    say("depth of field, all of it near: {other} pixels inside the items changed {other == 0}")
     scene.focus = gfx3d.Focus(distance: 6.0, range: 4.0, blur: 0.04)
     a := gpu.render(scene, 256, 256)?
     b := cpu.render(scene, 256, 256)?
@@ -1240,9 +1247,9 @@ fn lensed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
             if (x > 92 and x < 104 or x > 152 and x < 164) and y > 84 and y < 172
                 if ((a.pixel(x, y) >> 16) & 255) > 2
                     bled += 1
-    print("depth of field: {apart} of 65536 pixels differ from the CPU's {apart < 400}")
-    print("  the post as it was at {kept} of 2697 pixels {kept == 2697}, {changed} changed {changed > 10000}")
-    print("  white bled into the blur at {bled} pixels {bled == 0}")
+    say("depth of field: {apart} of 65536 pixels differ from the CPU's {apart < 400}")
+    say("  the post as it was at {kept} of 2697 pixels {kept == 2697}, {changed} changed {changed > 10000}")
+    say("  white bled into the blur at {bled} pixels {bled == 0}")
     # With smoothing over frames, which reads the same depths, it still runs.
     scene.smoothing = gfx3d.Smoothing(shake: false, cut: true)
     _ := gpu.render(scene, 256, 256)?
@@ -1253,7 +1260,7 @@ fn lensed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         for x in 0..256
             if not near(both.pixel(x, y), a.pixel(x, y))
                 moved += 1
-    print("  with smoothing, a still view: {moved} pixels differ {moved == 0}")
+    say("  with smoothing, a still view: {moved} pixels differ {moved == 0}")
 
 ## Motion blur (std.gfx3d.80): a view that stands still is the plain frame to
 ## the bit, a turn streaks as on the CPU, and going about a white post the
@@ -1285,7 +1292,7 @@ fn streaked(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
     _ := cpu.render(scene, 256, 256)?
     still := gpu.render(scene, 256, 256)?
     _ := cpu.render(scene, 256, 256)?
-    print("motion blur, the first frame and a still view are drawn as without: {first.pixels == plain.pixels and still.pixels == plain.pixels}")
+    say("motion blur, the first frame and a still view are drawn as without: {first.pixels == plain.pixels and still.pixels == plain.pixels}")
     scene.camera = turned
     a := gpu.render(scene, 256, 256)?
     b := cpu.render(scene, 256, 256)?
@@ -1313,8 +1320,8 @@ fn streaked(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
             d := ((a.pixel(x, y) >> 24) & 255) - ((a.pixel(x + 1, y) >> 24) & 255)
             if y == 128 and (d > 100 or d < -100)
                 steps += 1
-    print("motion blur, a turn: {apart} channels differ from the CPU's by more than a pixel of a streak {apart == 0}, {near_by} of 70656 by that {near_by < 1500}")
-    print("  {changed} changed {changed > 5000}, hard edges left in a row {steps} {steps == 0}")
+    say("motion blur, a turn: {apart} channels differ from the CPU's by more than a pixel of a streak {apart == 0}, {near_by} of 70656 by that {near_by < 1500}")
+    say("  {changed} changed {changed > 5000}, hard edges left in a row {steps} {steps == 0}")
     # About the post.
     scene.items.push(gfx3d.Instance(mesh: post, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xffffff))
     scene.motion = none
@@ -1337,8 +1344,8 @@ fn streaked(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
             bled = bled.max((around.pixel(x, y) >> 16) & 255)
             if around.pixel(x, y) != plain_about.pixel(x, y)
                 beside += 1
-    print("  about a post: it stands at {kept} of 1144 pixels {kept == 1144}, a cut is drawn as without {cut.pixels != around.pixels}")
-    print("  white in the streaks beside it {bled} of 255 {bled < 8}, {beside} pixels streaked there {beside > 400}")
+    say("  about a post: it stands at {kept} of 1144 pixels {kept == 1144}, a cut is drawn as without {cut.pixels != around.pixels}")
+    say("  white in the streaks beside it {bled} of 255 {bled < 8}, {beside} pixels streaked there {beside > 400}")
     # With smoothing over frames too, it still runs and still streaks.
     scene.smoothing = gfx3d.Smoothing(shake: false, cut: true)
     scene.camera = ahead
@@ -1351,7 +1358,7 @@ fn streaked(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
         for x in [92, 94, 96, 98, 100, 156, 158, 160, 162, 164]
             if both.pixel(x, y) != plain_about.pixel(x, y)
                 moved += 1
-    print("  with smoothing: {moved} pixels streaked there {moved > 400}")
+    say("  with smoothing: {moved} pixels streaked there {moved > 400}")
 
 ## Eye adapting (std.gfx3d.77): a dim scene comes up to the brightness aimed
 ## at over some frames, by the same steps as on the CPU, and a cut gets there
@@ -1370,11 +1377,11 @@ fn adapted(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
     scene.grade = gfx3d.Grade(adapt: gfx3d.Adapt(speed: 0.3, most: 16.0, cut: true))
     first := gpu.render(scene, 160, 160)?
     _ := cpu.render(scene, 160, 160)?
-    print("eye adapting, the frame at a cut is drawn as without: {first.pixels == fixed.pixels}")
+    say("eye adapting, the frame at a cut is drawn as without: {first.pixels == fixed.pixels}")
     scene.grade = gfx3d.Grade(adapt: gfx3d.Adapt(speed: 0.3, most: 16.0))
     after := gpu.render(scene, 160, 160)?
     lit := gfx3d.metered(after.pixels.to_list(), 160, 160)
-    print("  and the next comes out as bright as aimed at: {lit:.3} {lit > 0.15 and lit < 0.25}")
+    say("  and the next comes out as bright as aimed at: {lit:.3} {lit > 0.15 and lit < 0.25}")
     _ := cpu.render(scene, 160, 160)?
     scene.light = gfx3d.Light(dir: gfx3d.v3(-0.3, -0.7, -0.6).unit(), ambient: 0.4, diffuse: 0.8)
     scene.grade = gfx3d.Grade(adapt: gfx3d.Adapt(speed: 0.3))
@@ -1387,8 +1394,8 @@ fn adapted(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
         mb := gfx3d.metered(b.pixels.to_list(), 160, 160)
         seen.push(ma)
         worst = worst.max((ma - mb).abs())
-    print("eye adapting, more light: {seen[0]:.3} comes down to {seen[7]:.3} {seen[0] > seen[3] and seen[3] > seen[7]}")
-    print("  and the GPU's eight frames are as bright as the CPU's within {worst:.4} {worst < 0.01}")
+    say("eye adapting, more light: {seen[0]:.3} comes down to {seen[7]:.3} {seen[0] > seen[3] and seen[3] > seen[7]}")
+    say("  and the GPU's eight frames are as bright as the CPU's within {worst:.4} {worst < 0.01}")
 
 ## Meshes replaced and removed on the GPU between frames, under an item turned
 ## about all three axes.
@@ -1408,7 +1415,7 @@ fn moved(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
             for x in 0..128
                 if not near(a.pixel(x, y), b.pixel(x, y))
                     off += 1
-        print("moved {step}: {off} of 16384 pixels differ {off < 500}")
+        say("moved {step}: {off} of 16384 pixels differ {off < 500}")
         if step == 0
             gpu.update_mesh(bar, gfx3d.box(1.0, 3.0, 0.6))?
             cpu.update_mesh(bar, gfx3d.box(1.0, 3.0, 0.6))?
@@ -1456,9 +1463,9 @@ fn lamplit(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
             for x in 0..256
                 if not near(a.pixel(x, y), b.pixel(x, y))
                     off += 1
-        print("lamps (shadows {shadows}): {off} of 65536 pixels differ {off < 1500}")
+        say("lamps (shadows {shadows}): {off} of 65536 pixels differ {off < 1500}")
         for x, y in [(60, 170), (200, 170), (130, 100)]
-            print("  at {x},{y}: gpu {a.pixel(x, y).to_hex()} cpu {b.pixel(x, y).to_hex()}")
+            say("  at {x},{y}: gpu {a.pixel(x, y).to_hex()} cpu {b.pixel(x, y).to_hex()}")
 
 ## Boxes and a thin card on a floor under four lamps, of which the nearest
 ## one, two and four cast shadows (std.gfx3d.58), alone and with the sun's
@@ -1489,7 +1496,7 @@ fn stood_in(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
         for x in 0..256
             if not near(a.pixel(x, y), b.pixel(x, y))
                 off += 1
-    print("shadow of another mesh: {off} of 65536 pixels differ {off < 1500}")
+    say("shadow of another mesh: {off} of 65536 pixels differ {off < 1500}")
     # The farther squares drawn in turn (std.gfx3d.104), the camera walking:
     # the frames are those of squares drawn every frame but for a few pixels
     # where one square gives way to the next.
@@ -1514,7 +1521,7 @@ fn stood_in(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
                 if not near(held[f].pixel(x, y), every.pixel(x, y))
                     apart += 1
         worst = worst.max(apart)
-    print("shadow squares in turns: at most {worst} of 65536 pixels differ {worst < 700}")
+    say("shadow squares in turns: at most {worst} of 65536 pixels differ {worst < 700}")
 
 ## Textures in blocks (std.gfx3d.110): the card reads them as `gfx3d.unpacked`
 ## does, color and normal map.
@@ -1564,7 +1571,7 @@ fn packed_pictures() ! render.RenderError
         for x in 0..192
             if not near(pictures[0].pixel(x, y), pictures[1].pixel(x, y))
                 off += 1
-    print("pictures in blocks (read as blocks: {gpu.reads_blocks()}): {off} of 36864 pixels differ {off < 200}")
+    say("pictures in blocks (read as blocks: {gpu.reads_blocks()}): {off} of 36864 pixels differ {off < 200}")
 
 fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
     floor := gpu.add_mesh(gfx3d.box(14.0, 0.2, 14.0))
@@ -1616,7 +1623,7 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
             for x in 0..256
                 if not near(a.pixel(x, y), b.pixel(x, y))
                     off += 1
-        print("lamp shadows ({count} cast, {steps} sun steps): {off} of 65536 pixels differ {off < 1500}")
+        say("lamp shadows ({count} cast, {steps} sun steps): {off} of 65536 pixels differ {off < 1500}")
         # The first frames with a set of effects draw with the shaders that
         # hold every effect while its own are made, one a frame: no frame
         # differs from the first.
@@ -1624,7 +1631,7 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
         for _ in 0..8
             if gpu.render(scene, 256, 256)?.pixels != a.pixels
                 steady = false
-        print("lamp shadows ({count} cast, {steps} sun steps): the next 8 frames are the same {steady}")
+        say("lamp shadows ({count} cast, {steps} sun steps): the next 8 frames are the same {steady}")
         if count == 4
             # Made ahead (std.gfx3d.63), a set draws the same too.
             mut ahead := scene
@@ -1640,7 +1647,7 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 for x in 0..256
                     if not near(first.pixel(x, y), there.pixel(x, y))
                         apart += 1
-            print("prepared ahead: {apart} of 65536 pixels differ {apart < 1800}, and the second frame is the same {first.pixels == second.pixels}")
+            say("prepared ahead: {apart} of 65536 pixels differ {apart < 1800}, and the second frame is the same {first.pixels == second.pixels}")
         # Behind the blue box from the lamp nearest the camera, then behind the
         # red one from the next.
         places := [(104, 152), (200, 120)]
@@ -1649,7 +1656,7 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
             if steps == 1 and plain[k] == 0
                 continue
             darker := ((a.pixel(x, y) >> 24) & 255) < ((plain[k] >> 24) & 255) - 20
-            print("  behind box {k}: gpu {a.pixel(x, y).to_hex()} cpu {b.pixel(x, y).to_hex()}, darker than with none {darker}")
+            say("  behind box {k}: gpu {a.pixel(x, y).to_hex()} cpu {b.pixel(x, y).to_hex()}, darker than with none {darker}")
         if count == 0
             plain = [a.pixel(104, 152), a.pixel(200, 120)]
     # A game's set of effects together (what `tools/job3d/world.ail lit` turns
@@ -1706,8 +1713,8 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
         for x in 0..256
             if not alike(later.pixel(x, y), there.pixel(x, y))
                 apart += 1
-    print("a game's effects, every shader against the set's own: {moved} of 65536 pixels differ, by at most {most} {most <= 2}")
-    print("a game's effects: {apart} of 65536 pixels differ from the processor's {apart < 2500}")
+    say("a game's effects, every shader against the set's own: {moved} of 65536 pixels differ, by at most {most} {most <= 2}")
+    say("a game's effects: {apart} of 65536 pixels differ from the processor's {apart < 2500}")
     # The same with materials (std.gfx3d.81): a rough metal and a smooth
     # surface that is none, wet, graded and mirroring the surroundings.
     mut made := shiny
@@ -1727,8 +1734,8 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 metals_apart += 1
             if not alike(metals.pixel(x, y), later.pixel(x, y))
                 changed += 1
-    print("materials: {metals_apart} of 65536 pixels differ from the processor's {metals_apart < 1000}")
-    print("materials change the picture: {changed > 500}")
+    say("materials: {metals_apart} of 65536 pixels differ from the processor's {metals_apart < 1000}")
+    say("materials change the picture: {changed > 500}")
     # And with skin (std.gfx3d.92) on both: light wraps past the edges of
     # shadows close by, and far away the picture is the materials'.
     mut worn := made
@@ -1755,8 +1762,8 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 skin_changed += 1
             if distant.pixel(x, y) != metals.pixel(x, y)
                 far_changed += 1
-    print("skin: {skin_apart} of 65536 pixels differ from the processor's {skin_apart < 1000}")
-    print("skin changes the picture close by: {skin_changed > 2000}, and no pixel far away: {far_changed == 0}")
+    say("skin: {skin_apart} of 65536 pixels differ from the processor's {skin_apart < 1000}")
+    say("skin changes the picture close by: {skin_changed > 2000}, and no pixel far away: {far_changed == 0}")
     # And cloth (std.gfx3d.102) on both.
     game.finishes = [gfx3d.Finish(sheen: 0xc0c8ff, sheen_rough: 0.6, near: 0.0)]
     mut clothed := gpu.render(game, 256, 256)?
@@ -1778,8 +1785,8 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 cloth_changed += 1
             if cloth_far.pixel(x, y) != metals.pixel(x, y)
                 cloth_far_changed += 1
-    print("cloth: {cloth_apart} of 65536 pixels differ from the processor's {cloth_apart < 1000}")
-    print("cloth changes the picture close by: {cloth_changed > 2000}, and no pixel far away: {cloth_far_changed == 0}")
+    say("cloth: {cloth_apart} of 65536 pixels differ from the processor's {cloth_apart < 1000}")
+    say("cloth changes the picture close by: {cloth_changed > 2000}, and no pixel far away: {cloth_far_changed == 0}")
     # A finish does not make an item a material: with `shine` and `gloss`
     # the two keep their highlights under a finish with nothing set, and
     # skin wraps the light on them as the processor has it.
@@ -1823,8 +1830,8 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
     # The finish's number travels in the same 32-bit float as the item's
     # shine, 16 and up, which rounds the shine by up to a millionth: on the M2
     # one pixel lands on the other side of a step. Two pixels may, by one step.
-    print("skin on items that are no materials: a finish with nothing set changes {named_changed} pixels by at most {named_worst} {named_changed <= 2 and named_worst <= 1}")
-    print("skin on items that are no materials: {faces_apart} of 65536 pixels differ from the processor's {faces_apart < 1000}, and it changes the picture {faces_changed > 1000}")
+    say("skin on items that are no materials: a finish with nothing set changes {named_changed} pixels by at most {named_worst} {named_changed <= 2 and named_worst <= 1}")
+    say("skin on items that are no materials: {faces_apart} of 65536 pixels differ from the processor's {faces_apart < 1000}, and it changes the picture {faces_changed > 1000}")
     # Cloth on items with no shine of their own, which are no materials
     # either.
     two_plain[0].shine = 0.0
@@ -1843,7 +1850,7 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 dull_apart += 1
             if dull_cloth.pixel(x, y) != bare_faces.pixel(x, y)
                 dull_changed += 1
-    print("cloth on items with no shine: {dull_apart} of 65536 pixels differ from the processor's {dull_apart < 1000}, and it changes the picture {dull_changed > 1000}")
+    say("cloth on items with no shine: {dull_apart} of 65536 pixels differ from the processor's {dull_apart < 1000}, and it changes the picture {dull_changed > 1000}")
     # And the soft edge of a cut-out (std.gfx3d.113) on both: stripes whose
     # alpha falls from 1 to 0 and back, eight times across a card.
     mut stripes := List[u8]()
@@ -1901,8 +1908,8 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 hair_changed += 1
             if hair_far.pixel(x, y) != cut_hair.pixel(x, y)
                 hair_far_changed += 1
-    print("soft edges: {hair_apart} of 65536 pixels differ from the processor's {hair_apart < 1000}")
-    print("soft edges change the picture close by: {hair_changed > 2000}, and no pixel far away: {hair_far_changed == 0}")
+    say("soft edges: {hair_apart} of 65536 pixels differ from the processor's {hair_apart < 1000}")
+    say("soft edges change the picture close by: {hair_changed > 2000}, and no pixel far away: {hair_far_changed == 0}")
     # The shine of strands (std.gfx3d.119), down each box's picture.
     game.items = two_plain
     game.finishes = [gfx3d.Finish(near: 0.0)]
@@ -1927,8 +1934,8 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 combed_changed += 1
             if combed_far.pixel(x, y) != uncombed.pixel(x, y)
                 combed_far_changed += 1
-    print("strands: {combed_apart} of 65536 pixels differ from the processor's {combed_apart < 1000}")
-    print("strands change the picture close by: {combed_changed > 1000}, and no pixel far away: {combed_far_changed == 0}")
+    say("strands: {combed_apart} of 65536 pixels differ from the processor's {combed_apart < 1000}")
+    say("strands change the picture close by: {combed_changed > 1000}, and no pixel far away: {combed_far_changed == 0}")
     # And on a mesh that says which way they run (`Mesh.combed`): a bent strip
     # whose pieces are no parallelograms, still, with joints, and still again
     # on an item with no finish, which stays white.
@@ -1998,8 +2005,8 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 dull_locks_apart += 1
             if dull_locks.pixel(x, y) != locked.pixel(x, y)
                 locked_changed += 1
-    print("combed locks: {locked_apart} of 65536 pixels differ from the processor's {locked_apart < 2500}, and they shine {locked_changed > 1000}")
-    print("combed locks with no shine: {dull_locks_apart} of 65536 pixels differ from the processor's {dull_locks_apart < 2500}")
+    say("combed locks: {locked_apart} of 65536 pixels differ from the processor's {locked_apart < 2500}, and they shine {locked_changed > 1000}")
+    say("combed locks with no shine: {dull_locks_apart} of 65536 pixels differ from the processor's {dull_locks_apart < 2500}")
     game.items = haired
     # Skin in shadows of the sun, with no lamp and none of the other effects,
     # on items with no shine and no maps.
@@ -2035,7 +2042,7 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 sunny_apart += 1
             if sunny_skin.pixel(x, y) != sunny.pixel(x, y)
                 sunny_changed += 1
-    print("skin in the sun alone, with no shine and no maps: {sunny_apart} of 65536 pixels differ from the processor's {sunny_apart < 2500}, and it changes the picture {sunny_changed > 500}")
+    say("skin in the sun alone, with no shine and no maps: {sunny_apart} of 65536 pixels differ from the processor's {sunny_apart < 2500}, and it changes the picture {sunny_changed > 500}")
     # Cloth's shine there (std.gfx3d.102).
     sun.finishes = [gfx3d.Finish(sheen: 0xffffff, sheen_rough: 0.8, near: 0.0)]
     sunny_cloth := gpu.render(sun, 256, 256)?
@@ -2048,7 +2055,7 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 sunny_apart += 1
             if sunny_cloth.pixel(x, y) != sunny.pixel(x, y)
                 sunny_changed += 1
-    print("cloth in the sun alone, with no shine and no maps: {sunny_apart} of 65536 pixels differ from the processor's {sunny_apart < 2500}, and it changes the picture {sunny_changed > 500}")
+    say("cloth in the sun alone, with no shine and no maps: {sunny_apart} of 65536 pixels differ from the processor's {sunny_apart < 2500}, and it changes the picture {sunny_changed > 500}")
     # And the shine of strands (std.gfx3d.119).
     sun.finishes = [gfx3d.Finish(strand: 1.0, strand_rough: 0.6, near: 0.0)]
     mut sunny_strands := gpu.render(sun, 256, 256)?
@@ -2063,7 +2070,7 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 sunny_apart += 1
             if sunny_strands.pixel(x, y) != sunny.pixel(x, y)
                 sunny_changed += 1
-    print("strands in the sun alone, with no shine and no maps: {sunny_apart} of 65536 pixels differ from the processor's {sunny_apart < 2500}, and it changes the picture {sunny_changed > 500}")
+    say("strands in the sun alone, with no shine and no maps: {sunny_apart} of 65536 pixels differ from the processor's {sunny_apart < 2500}, and it changes the picture {sunny_changed > 500}")
     game.finishes = []
     # And with puddles (std.gfx3d.82), whose pattern is whole-number work
     # that every renderer does alike.
@@ -2081,8 +2088,8 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 pooled_apart += 1
             if pooled.pixel(x, y) != later.pixel(x, y)
                 wetter += 1
-    print("puddles: {pooled_apart} of 65536 pixels differ from the processor's {pooled_apart < 2500}")
-    print("puddles change the picture: {wetter > 500}")
+    say("puddles: {pooled_apart} of 65536 pixels differ from the processor's {pooled_apart < 2500}")
+    say("puddles change the picture: {wetter > 500}")
     # And rings of raindrops in them (std.gfx3d.83).
     game.puddles = gfx3d.Puddles(amount: 0.5, size: 1.5, rings: 0.6)
     game.time = 1.7
@@ -2098,8 +2105,8 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 ringed_apart += 1
             if ringed.pixel(x, y) != pooled.pixel(x, y)
                 rippling += 1
-    print("rings: {ringed_apart} of 65536 pixels differ from the processor's {ringed_apart < 2500}")
-    print("rings change the picture: {rippling > 200}")
+    say("rings: {ringed_apart} of 65536 pixels differ from the processor's {ringed_apart < 2500}")
+    say("rings change the picture: {rippling > 200}")
     # And the puddles mirroring the frame before (std.gfx3d.84): still
     # water, so that only what is mirrored differs.
     game.puddles = gfx3d.Puddles(amount: 0.5, size: 1.5)
@@ -2118,8 +2125,8 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 glassy_apart += 1
             if glassy.pixel(x, y) != pooled.pixel(x, y)
                 mirrored += 1
-    print("reflections: {glassy_apart} of 65536 pixels differ from the processor's {glassy_apart < 2500}")
-    print("reflections change the picture: {mirrored > 200}")
+    say("reflections: {glassy_apart} of 65536 pixels differ from the processor's {glassy_apart < 2500}")
+    say("reflections change the picture: {mirrored > 200}")
     # The light a mirrored frame was, through the tones that mix the channels
     # (std.gfx3d.100), whose way back is code of its own.
     filmic := game.grade
@@ -2136,7 +2143,7 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
             for x in 0..256
                 if not alike(here_now.pixel(x, y), there_now.pixel(x, y))
                     wrong += 1
-        print("reflections with tone {game.graded().1}: {wrong} of 65536 pixels differ from the processor's {wrong < 2500}")
+        say("reflections with tone {game.graded().1}: {wrong} of 65536 pixels differ from the processor's {wrong < 2500}")
     game.grade = filmic
     # A frame drawn smaller for a turn (std.gfx3d.133) still mirrors the full
     # one before it, at a size that was not the size before.
@@ -2159,13 +2166,13 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
             kept_mirror += 1
         if (back.pixels[i].to_int() - full_frame.pixels[i].to_int()).abs() > 6
             off_after += 1
-    print("a shrunk frame mirrors the full one before it: {kept_mirror > 200}")
-    print("and full frames after it are as before: {off_after} values apart {off_after < 2000}")
+    say("a shrunk frame mirrors the full one before it: {kept_mirror > 200}")
+    say("and full frames after it are as before: {off_after} values apart {off_after < 2000}")
     # A new size of window with the shrinks still named.
     _ := gpu.render_enlarged(game, 320, 180, 320, 180)?
     game.shrink = 1.5
     other := gpu.render_enlarged(game, 320, 180, 320, 180)?
-    print("shrunk after a resize: {other.width}x{other.height}")
+    say("shrunk after a resize: {other.width}x{other.height}")
     game.shrink = 1.0
     # The first frame after a change of size walks the depths of the frame
     # before it, not of the last frame of its own size, which the camera has
@@ -2193,7 +2200,7 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
     for i in 0..after[0].pixels.len()
         if (after[0].pixels[i].to_int() - after[1].pixels[i].to_int()).abs() > 6
             stale += 1
-    print("a shrunk frame walks the frame before it, not an older one: {stale} values apart {stale < 200}")
+    say("a shrunk frame walks the frame before it, not an older one: {stale} values apart {stale < 200}")
     game.rain = 0.0
     game.light.contact = 0.0
     # Contact shadows walk the frame before without a mirror too, shrunk as at
@@ -2218,7 +2225,7 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
             if without.pixels[i] != with_them.pixels[i]
                 shaded += 1
         walks.push(shaded)
-    print("contact shadows with no mirror, full and shrunk: {walks[0]} {walks[1]} values {walks[0] > 200 and walks[1] > walks[0] / 2}")
+    say("contact shadows with no mirror, full and shrunk: {walks[0]} {walks[1]} values {walks[0] > 200 and walks[1] > walks[0] / 2}")
     game.light.dir = falls
     game.light.shadows = true
     game.mirror_frame = gfx3d.MirrorFrame()
@@ -2248,16 +2255,16 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 walked_apart += 1
             if walked.pixel(x, y) != bare.pixel(x, y)
                 touched += 1
-    print("contact shadows: {walked_apart} of 65536 pixels differ from the processor's {walked_apart < 2500}")
-    print("contact shadows change the picture: {touched > 100}")
+    say("contact shadows: {walked_apart} of 65536 pixels differ from the processor's {walked_apart < 2500}")
+    say("contact shadows change the picture: {touched > 100}")
     if touched <= 100
-        print("  {touched} pixels changed")
+        say("  {touched} pixels changed")
     game.light.contact = 0.0
     game.light.dir = high
     game.light.shadows = true
     # And the rain kept off what lies under the boxes (std.gfx3d.85).
     game.rain_cover = gfx3d.RainCover(size: 24.0)
-    print("rain cover: on {game.covered()}")
+    say("rain cover: on {game.covered()}")
     mut roofed := gpu.render(game, 256, 256)?
     for _ in 0..12
         roofed = gpu.render(game, 256, 256)?
@@ -2270,8 +2277,8 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 roofed_apart += 1
             if roofed.pixel(x, y) != pooled.pixel(x, y)
                 drier += 1
-    print("rain cover: {roofed_apart} of 65536 pixels differ from the processor's {roofed_apart < 2500}")
-    print("rain cover changes the picture: {drier > 100}")
+    say("rain cover: {roofed_apart} of 65536 pixels differ from the processor's {roofed_apart < 2500}")
+    say("rain cover changes the picture: {drier > 100}")
     game.rain_cover = none
     # And lamps that are cones of light (std.gfx3d.86): one straight down,
     # one aslant, one all round.
@@ -2288,7 +2295,7 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
     game.light.points[1].towards = gfx3d.v3(-1.0, -1.0, -0.5)
     game.light.points[1].inner = 10.0
     game.light.points[1].outer = 45.0
-    print("cones: on {game.coned()}")
+    say("cones: on {game.coned()}")
     mut coned := gpu.render(game, 256, 256)?
     for _ in 0..12
         coned = gpu.render(game, 256, 256)?
@@ -2301,8 +2308,8 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 coned_apart += 1
             if coned.pixel(x, y) != round.pixel(x, y)
                 darker += 1
-    print("cones: {coned_apart} of 65536 pixels differ from the processor's {coned_apart < 2500}")
-    print("cones change the picture: {darker > 1000}")
+    say("cones: {coned_apart} of 65536 pixels differ from the processor's {coned_apart < 2500}")
+    say("cones change the picture: {darker > 1000}")
     # And many lamps found by cells (std.gfx3d.87): 60 over the ground, some
     # of them cones, against the processor and against the first 32 alone.
     game.light.points = []
@@ -2319,7 +2326,7 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
     for _ in 0..3
         first32 = gpu.render(game, 256, 256)?
     game.light.many_lamps = true
-    print("many lamps: on {game.many()}")
+    say("many lamps: on {game.many()}")
     mut lots := gpu.render(game, 256, 256)?
     for _ in 0..12
         lots = gpu.render(game, 256, 256)?
@@ -2332,8 +2339,8 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 lots_apart += 1
             if lots.pixel(x, y) != first32.pixel(x, y)
                 more += 1
-    print("many lamps: {lots_apart} of 65536 pixels differ from the processor's {lots_apart < 2500}")
-    print("many lamps change the picture: {more > 1000}")
+    say("many lamps: {lots_apart} of 65536 pixels differ from the processor's {lots_apart < 2500}")
+    say("many lamps change the picture: {more > 1000}")
     # 3 lamps one by one and by cells: a fourth that gives no light makes
     # the scene one with cells and leaves the picture as it was.
     game.light.many_lamps = false
@@ -2343,7 +2350,7 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
     mut each := gpu.render(game, 256, 256)?
     for _ in 0..12
         each = gpu.render(game, 256, 256)?
-    print("many lamps: 3 are looked at one by one {not game.many()}")
+    say("many lamps: 3 are looked at one by one {not game.many()}")
     game.light.points.push(gfx3d.PointLight(
         at: gfx3d.v3(1.0, 2.0, 1.0),
         strength: 0.0,
@@ -2360,8 +2367,8 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 cells_apart += 1
             if each.pixel(x, y) != round.pixel(x, y)
                 by_lamps += 1
-    print("many lamps: 3 one by one and by cells, {cells_apart} of 65536 pixels differ {game.many() and cells_apart == 0}")
-    print("many lamps: the 3 light the picture {by_lamps > 1000}")
+    say("many lamps: 3 one by one and by cells, {cells_apart} of 65536 pixels differ {game.many() and cells_apart == 0}")
+    say("many lamps: the 3 light the picture {by_lamps > 1000}")
     game.light.points = held
 
 ## A pillar, a box and a pane of glass around two lamps with halos
@@ -2430,11 +2437,11 @@ fn haloed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
             for x in 0..256
                 if not near(a.pixel(x, y), b.pixel(x, y))
                     off += 1
-        print("halos {what}: {off} of 65536 pixels differ {off < 1500}")
+        say("halos {what}: {off} of 65536 pixels differ {off < 1500}")
         # Beside the first lamp over what is behind everything, in the corner
         # far from both, and through the glass.
         for x, y in [(140, 60), (250, 5), (40, 110)]
-            print("  at {x},{y}: gpu {a.pixel(x, y).to_hex()} cpu {b.pixel(x, y).to_hex()} {near(a.pixel(x, y), b.pixel(x, y))}")
+            say("  at {x},{y}: gpu {a.pixel(x, y).to_hex()} cpu {b.pixel(x, y).to_hex()} {near(a.pixel(x, y), b.pixel(x, y))}")
     # Fog lit by lamps (std.gfx3d.88): the halos of lamps that cast shadows
     # stop at the boxes, and a cone's halo is a cone.
     plain := gpu.render(scene, 256, 256)?
@@ -2456,8 +2463,8 @@ fn haloed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                     off += 1
                 if a.pixel(x, y) != plain.pixel(x, y)
                     changed += 1
-        print("fog lit by lamps ({what}): marched {scene.halo_marches()}, {off} of 65536 pixels differ {off < 1500}")
-        print("fog lit by lamps ({what}) changes the picture: {changed > 1000}")
+        say("fog lit by lamps ({what}): marched {scene.halo_marches()}, {off} of 65536 pixels differ {off < 1500}")
+        say("fog lit by lamps ({what}) changes the picture: {changed > 1000}")
     # The cone's own halo: the same scene with that lamp's halo off differs,
     # and above the lamp, where the cone does not shine, the air is as dark
     # as without it.
@@ -2469,7 +2476,7 @@ fn haloed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         for x in 0..256
             if with_halo.pixel(x, y) != without.pixel(x, y)
                 glowing += 1
-    print("fog lit by lamps: the cone's halo draws, {glowing} pixels {glowing > 300}")
+    say("fog lit by lamps: the cone's halo draws, {glowing} pixels {glowing > 300}")
 
 ## Shafts of light (std.gfx3d.62): posts between the eye and a low sun, over a
 ## floor and the bare background, a pane of glass before them, with one shadow
@@ -2532,11 +2539,11 @@ fn shafted(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
                         before += 1
                     if not near(a.pixel(x, y), plain.pixel(x, y))
                         brighter += 1
-            print("shafts of light (steps {steps}, fog, grade, occlusion and bloom {dressed}): {off} of 65536 pixels differ, {before} without them {off < before + 800}")
-            print("  the air shows in {brighter} pixels {brighter > 30000}")
+            say("shafts of light (steps {steps}, fog, grade, occlusion and bloom {dressed}): {off} of 65536 pixels differ, {before} without them {off < before + 800}")
+            say("  the air shows in {brighter} pixels {brighter > 30000}")
             # The sky above the posts, and the floor in a post's shadow.
             for x, y in [(128, 20), (128, 240)]
-                print("  at {x},{y}: gpu {a.pixel(x, y).to_hex()} cpu {b.pixel(x, y).to_hex()} {near(a.pixel(x, y), b.pixel(x, y))}")
+                say("  at {x},{y}: gpu {a.pixel(x, y).to_hex()} cpu {b.pixel(x, y).to_hex()} {near(a.pixel(x, y), b.pixel(x, y))}")
 
 ## Colored walls around a mirror box (std.gfx3d.57): the six pictures
 ## `capture` draws from the middle, then the box mirroring them as
@@ -2570,7 +2577,7 @@ fn reflected(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderEr
             for x in 0..64
                 if not near(a[side].pixel(x, y), b[side].pixel(x, y))
                     off += 1
-        print("capture, side {side}: {off} of 4096 pixels differ {off < 250}, middle gpu {a[side].pixel(32, 32).to_hex()} cpu {b[side].pixel(32, 32).to_hex()}")
+        say("capture, side {side}: {off} of 4096 pixels differ {off < 250}, middle gpu {a[side].pixel(32, 32).to_hex()} cpu {b[side].pixel(32, 32).to_hex()}")
     # A side a frame between a game's own frames: the same pictures, and the
     # frames of the game's size, with their passes, come out as before.
     mut full := scene
@@ -2585,8 +2592,8 @@ fn reflected(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderEr
             sides = false
         if gpu.render(full, 256, 256)?.pixels != before.pixels
             frames = false
-    print("capture, a side a frame: the same sides {sides}")
-    print("capture, a side a frame: the frames between unchanged {frames}")
+    say("capture, a side a frame: the same sides {sides}")
+    say("capture, a side a frame: the frames between unchanged {frames}")
     mut faces := List[image.Image]()
     for color in [0x404060ff, 0x406040ff, 0x8090c0ff, 0x302010ff, 0x604040ff, 0x505050ff]
         face := image.solid(16, 16, color) else err
@@ -2616,10 +2623,10 @@ fn reflected(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderEr
             for x in 0..256
                 if not near(c.pixel(x, y), e.pixel(x, y))
                     off += 1
-        print("mirror box (reflections {both}): {off} of 65536 pixels differ {off < 1500}")
+        say("mirror box (reflections {both}): {off} of 65536 pixels differ {off < 1500}")
         # The box's right and left faces, and the sky through the open side.
         for x, y in [(150, 150), (105, 150), (128, 100)]
-            print("  at {x},{y}: gpu {c.pixel(x, y).to_hex()} cpu {e.pixel(x, y).to_hex()} {near(c.pixel(x, y), e.pixel(x, y))}")
+            say("  at {x},{y}: gpu {c.pixel(x, y).to_hex()} cpu {e.pixel(x, y).to_hex()} {near(c.pixel(x, y), e.pixel(x, y))}")
     # The walls' colors light what faces them (std.gfx3d.60), alone and under
     # a grade: a grey floor and the box's sides.
     scene.reflections = mirror
@@ -2642,19 +2649,19 @@ fn reflected(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderEr
                 for x in 0..256
                     if not near(c.pixel(x, y), e.pixel(x, y))
                         off += 1
-            print("bounced light {bounce} (grade {graded}): {off} of 65536 pixels differ {off < 1500}")
-            print("  the floor: gpu {c.pixel(128, 230).to_hex()} cpu {e.pixel(128, 230).to_hex()} {near(c.pixel(128, 230), e.pixel(128, 230))}")
+            say("bounced light {bounce} (grade {graded}): {off} of 65536 pixels differ {off < 1500}")
+            say("  the floor: gpu {c.pixel(128, 230).to_hex()} cpu {e.pixel(128, 230).to_hex()} {near(c.pixel(128, 230), e.pixel(128, 230))}")
             if bounce == 0.0
                 plain = c.pixel(128, 230)
             else
-                print("  bluer than without, under the blue wall {((c.pixel(128, 230) >> 8) & 255) > ((plain >> 8) & 255) + 10}")
+                say("  bluer than without, under the blue wall {((c.pixel(128, 230) >> 8) & 255) > ((plain >> 8) & 255) + 10}")
     scene.light.bounce = 0.0
     scene.grade = none
     gpu.update_environment(mirror, faces)?
     cpu.update_environment(mirror, faces)?
     c := gpu.render(scene, 256, 256)?
     e := cpu.render(scene, 256, 256)?
-    print("after update_environment: gpu {c.pixel(150, 150).to_hex()} cpu {e.pixel(150, 150).to_hex()} {near(c.pixel(150, 150), e.pixel(150, 150))}")
+    say("after update_environment: gpu {c.pixel(150, 150).to_hex()} cpu {e.pixel(150, 150).to_hex()} {near(c.pixel(150, 150), e.pixel(150, 150))}")
     # Live surroundings (std.gfx3d.136): drawn anew over twelve calls, plain
     # and holding more than white under a grade, with a lamp's halo and fog in
     # the picture and their light on what faces them.
@@ -2696,9 +2703,9 @@ fn reflected(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderEr
                     if not near(begun.pixel(x, y), o.pixel(x, y))
                         changed += 1
             begun = o
-            print("live surroundings (grade {graded}), {calls} calls on: {off} of 65536 pixels differ {off < 1800}, {changed} changed since {(changed > 100) == (calls == 3)}")
+            say("live surroundings (grade {graded}), {calls} calls on: {off} of 65536 pixels differ {off < 1800}, {changed} changed since {(changed > 100) == (calls == 3)}")
             for x, y in [(150, 150), (105, 150), (128, 230)]
-                print("  at {x},{y}: gpu {n.pixel(x, y).to_hex()} cpu {o.pixel(x, y).to_hex()} {near(n.pixel(x, y), o.pixel(x, y))}")
+                say("  at {x},{y}: gpu {n.pixel(x, y).to_hex()} cpu {o.pixel(x, y).to_hex()} {near(n.pixel(x, y), o.pixel(x, y))}")
     # The street's walls (std.gfx3d.140): what is mirrored moves to its place,
     # the same on both, also while the place the pictures are drawn from moves.
     unwalled := cpu.render(scene, 256, 256)?
@@ -2732,7 +2739,7 @@ fn reflected(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderEr
                     off += 1
                 if not near(o.pixel(x, y), unwalled.pixel(x, y))
                     moved += 1
-        print("live surroundings with walls, {calls} calls on: {off} of 65536 pixels differ {off < 1800}, and the walls move {moved} {moved > 1000}")
+        say("live surroundings with walls, {calls} calls on: {off} of 65536 pixels differ {off < 1800}, and the walls move {moved} {moved > 1000}")
     _ := gpu.refresh_environment(street, scene, origin, leave_out: [mirror_at], cut: true)?
     _ := cpu.refresh_environment(street, scene, origin, leave_out: [mirror_at], cut: true)?
     after := gpu.render(scene, 256, 256)?
@@ -2742,7 +2749,7 @@ fn reflected(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderEr
         for x in 0..256
             if not near(after.pixel(x, y), without.pixel(x, y))
                 left += 1
-    print("live surroundings, walls taken away: {left} of 65536 pixels differ {left < 1800}")
+    say("live surroundings, walls taken away: {left} of 65536 pixels differ {left < 1800}")
     # A side drawn between two frames leaves what the first keeps for the
     # second: the frame it mirrors and the one it is smoothed with.
     scene.mirror_frame = gfx3d.MirrorFrame()
@@ -2759,7 +2766,7 @@ fn reflected(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderEr
         if calling
             _ := gpu.refresh_environment(street, next, origin, leave_out: [mirror_at])?
         shots.push(gpu.render(next, 256, 256)?)
-    print("live surroundings: the frame before is kept {shots[0].pixels == shots[1].pixels}")
+    say("live surroundings: the frame before is kept {shots[0].pixels == shots[1].pixels}")
 
 ## A floor and a turned box with a normal map of round bumps and a roughness map
 ## of stripes, under a lamp and a slanted sun (std.gfx3d.23, .24).
@@ -2826,7 +2833,7 @@ fn mapped(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         for x in 0..256
             if not alike(a.pixel(x, y), b.pixel(x, y))
                 off += 1
-    print("maps: {off} of 65536 pixels differ {off < 2500}")
+    say("maps: {off} of 65536 pixels differ {off < 2500}")
 
 ## Cut-out cards with a round-holed picture, turned so both sides show, over a
 ## floor that takes their shadows (std.gfx3d.25).
@@ -2881,7 +2888,7 @@ fn cut(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         for x in 0..256
             if not alike(a.pixel(x, y), b.pixel(x, y))
                 off += 1
-    print("cut-outs: {off} of 65536 pixels differ {off < 3000}")
+    say("cut-outs: {off} of 65536 pixels differ {off < 3000}")
     # The same seen from behind with the mesh's normals kept (std.gfx3d.25).
     mut kept := scene
     kept.light.dir = gfx3d.v3(0.3, -0.8, 0.5).unit()
@@ -2894,7 +2901,7 @@ fn cut(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         for x in 0..256
             if not alike(k.pixel(x, y), l.pixel(x, y))
                 wrong += 1
-    print("cut-outs, normals kept: {wrong} of 65536 pixels differ {wrong < 3000}")
+    say("cut-outs, normals kept: {wrong} of 65536 pixels differ {wrong < 3000}")
     # And as materials (std.gfx3d.81): kept normals and turned ones, each as
     # the processor has it, and not the same picture.
     mut stuff := kept
@@ -2917,9 +2924,9 @@ fn cut(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                 wrong_turned += 1
             if not alike(mk.pixel(x, y), mt.pixel(x, y))
                 told += 1
-    print("cut-out materials, normals kept: {wrong_kept} of 65536 pixels differ {wrong_kept < 3000}")
-    print("cut-out materials, normals turned: {wrong_turned} of 65536 pixels differ {wrong_turned < 3000}")
-    print("  keeping the normals changes {told} pixels {told > 300}")
+    say("cut-out materials, normals kept: {wrong_kept} of 65536 pixels differ {wrong_kept < 3000}")
+    say("cut-out materials, normals turned: {wrong_turned} of 65536 pixels differ {wrong_turned < 3000}")
+    say("  keeping the normals changes {told} pixels {told > 300}")
     # The holes' edges are smoothed on the GPU (std.gfx3d.47), so it shows
     # many more colors between the cards' and what is behind them.
     # Counted without shadows, whose soft edges add colors of their own.
@@ -2933,7 +2940,7 @@ fn cut(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         for x in 0..256
             smooth.add(c.pixel(x, y))
             hard.add(d.pixel(x, y))
-    print("  edges: {smooth.len()} colors on the gpu, {hard.len()} on the cpu {smooth.len() > hard.len() * 2}")
+    say("  edges: {smooth.len()} colors on the gpu, {hard.len()} on the cpu {smooth.len() > hard.len() * 2}")
 
 ## A pole that bends by two joints (std.gfx3d.26): two poses and one unbent copy,
 ## with shadows, without, see-through and lamplit, so every bent pipeline draws.
@@ -2996,7 +3003,7 @@ fn bent(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
             for x in 0..256
                 if not alike(a.pixel(x, y), b.pixel(x, y))
                     off += 1
-        print("bent (shadows {shadows}, shine {shine}): {off} of 65536 pixels differ {off < 3000}")
+        say("bent (shadows {shadows}, shine {shine}): {off} of 65536 pixels differ {off < 3000}")
     # A mesh that bends, fading (std.gfx3d.108).
     items[1].fade = 0.5
     items[2].fade = -0.5
@@ -3019,7 +3026,7 @@ fn bent(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         for x in 0..256
             if not alike(faded_gpu.pixel(x, y), faded_cpu.pixel(x, y))
                 fade_off += 1
-    print("bent and fading: {fade_off} of 65536 pixels differ {fade_off < 3000}")
+    say("bent and fading: {fade_off} of 65536 pixels differ {fade_off < 3000}")
 
 ## Shadows kept near the camera in a wide world (std.gfx3d.27): a block that
 ## does not cast, one inside the reach and one outside it.
@@ -3051,7 +3058,7 @@ fn reached(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
         for x in 0..256
             if not alike(a.pixel(x, y), b.pixel(x, y))
                 off += 1
-    print("reach: {off} of 65536 pixels differ {off < 3000}")
+    say("reach: {off} of 65536 pixels differ {off < 3000}")
 
 ## Colors per vertex (std.gfx3d.28) over a textured floor, lit and shadowed.
 fn colored(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
@@ -3086,7 +3093,7 @@ fn colored(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
         for x in 0..256
             if not alike(a.pixel(x, y), b.pixel(x, y))
                 off += 1
-    print("vertex colors: {off} of 65536 pixels differ {off < 3000}")
+    say("vertex colors: {off} of 65536 pixels differ {off < 3000}")
 
 ## Many copies of two meshes (std.gfx3d.11): each its own place, turn, size and
 ## color, drawn in far fewer draws than there are copies.
@@ -3111,7 +3118,7 @@ fn repeated(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
         for x in 0..256
             if not alike(a.pixel(x, y), b.pixel(x, y))
                 off += 1
-    print("instances: {off} of 65536 pixels differ {off < 4000}")
+    say("instances: {off} of 65536 pixels differ {off < 4000}")
     timed(gpu, "{items.len()} instances")
 
 ## A warm sun and a blue ambient light (std.gfx3d.32) over a shiny floor with a
@@ -3150,7 +3157,7 @@ fn hued(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
             for x in 0..256
                 if not alike(a.pixel(x, y), b.pixel(x, y))
                     off += 1
-        print("light colors (shadows {shadows}): {off} of 65536 pixels differ {off < 3000}")
+        say("light colors (shadows {shadows}): {off} of 65536 pixels differ {off < 3000}")
 
 ## Emissive maps (std.gfx3d.33) beside items without one, shadowed and not.
 fn windows_lit(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
@@ -3191,7 +3198,7 @@ fn windows_lit(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Render
             for x in 0..256
                 if not alike(a.pixel(x, y), b.pixel(x, y))
                     off += 1
-        print("emissive (shadows {shadows}): {off} of 65536 pixels differ {off < 3000}")
+        say("emissive (shadows {shadows}): {off} of 65536 pixels differ {off < 3000}")
 
 ## A ground of four layers mixed by a weight picture (std.gfx3d.34), shadowed,
 ## with a block standing on it.
@@ -3258,7 +3265,7 @@ fn splatted(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
             for x in 0..256
                 if not alike(a.pixel(x, y), b.pixel(x, y))
                     off += 1
-        print("ground layers (shadows {shadows}): {off} of 65536 pixels differ {off < 3000}")
+        say("ground layers (shadows {shadows}): {off} of 65536 pixels differ {off < 3000}")
 
 ## Fog (std.gfx3d.38) thinning with height over a field of blocks, shadowed and
 ## with a lamp.
@@ -3289,7 +3296,7 @@ fn hazy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
             for x in 0..256
                 if not alike(a.pixel(x, y), b.pixel(x, y))
                     off += 1
-        print("fog (shadows {shadows}): {off} of 65536 pixels differ {off < 3000}")
+        say("fog (shadows {shadows}): {off} of 65536 pixels differ {off < 3000}")
 
 ## Linear light and tone mapping (std.gfx3d.39) with maps, a lamp and fog, with
 ## each tone.
@@ -3335,7 +3342,7 @@ fn toned(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                 if not alike(a.pixel(x, y), b.pixel(x, y))
                     off += 1
         number := scene.graded().1
-        print("graded (tone {number}): {off} of 65536 pixels differ {off < 3000}")
+        say("graded (tone {number}): {off} of 65536 pixels differ {off < 3000}")
         # Dithered (std.gfx3d.101): off the plain frame by a level (two where a
         # see-through item lies over another), and
         # the same pattern on both.
@@ -3358,7 +3365,7 @@ fn toned(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                     most = most.max((((p >> shift) & 255) - ((q >> shift) & 255)).abs())
                 if not near(q, e.pixel(x, y))
                     apart += 1
-        print("  dithered: {moved} pixels move {moved > 10000} by at most {most} {most <= 2}, {apart} differ from the processor's {apart < 3000}, {same} of them are the same there {same * 4 > moved * 3}")
+        say("  dithered: {moved} pixels move {moved > 10000} by at most {most} {most <= 2}, {apart} differ from the processor's {apart < 3000}, {same} of them are the same there {same * 4 > moved * 3}")
 
 ## Shadows of clouds (std.gfx3d.124): without and with a shadow map, in a wind,
 ## in fog with a tone, and under water.
@@ -3426,7 +3433,7 @@ fn clouded(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
                     off += 1
                 if not near(a.pixel(x, y), plain.pixel(x, y))
                     changed += 1
-        print("clouds {what}: {off} of 65536 pixels differ {off < 3000}, and they darken {changed} {changed > 10000}")
+        say("clouds {what}: {off} of 65536 pixels differ {off < 3000}, and they darken {changed} {changed > 10000}")
 
 ## Clouds with volume (std.gfx3d.141): alone, toned and dithered, with the
 ## passes that follow the solid items, around a tower, with no sun and seen
@@ -3496,7 +3503,7 @@ fn heaped(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                 if not near(a.pixel(x, y), plain.pixel(x, y))
                     changed += 1
         again := gpu.render(scene, 256, 256)?
-        print("clouds with volume {what}: {off} of 65536 pixels differ {off < 2000}, and they change {changed} {changed > 8000}, the same again {again == a}")
+        say("clouds with volume {what}: {off} of 65536 pixels differ {off < 2000}, and they change {changed} {changed > 8000}, the same again {again == a}")
 
 ## Depth on surfaces (std.gfx3d.125): stones on a floor and on a turned
 ## block, seen flat, by the GPU and by the CPU.
@@ -3558,7 +3565,7 @@ fn relieved(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
                     off += 1
                 if not near(a.pixel(x, y), plain.pixel(x, y))
                     changed += 1
-        print("relief {what}: {off} of 65536 pixels differ {off < 1500}, and it changes {changed} {changed > 3000}")
+        say("relief {what}: {off} of 65536 pixels differ {off < 1500}, and it changes {changed} {changed > 3000}")
         if what != "alone"
             # What its own shadow takes: the sun's share asks for it.
             for n in 0..2
@@ -3573,7 +3580,7 @@ fn relieved(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
                         here += 1
                     if not near(b.pixel(x, y), still.pixel(x, y))
                         there += 1
-            print("  its own shadow: {here} pixels, the processor's {there} {(here - there).abs() < 400 and (here > 0) == (there > 0)}")
+            say("  its own shadow: {here} pixels, the processor's {there} {(here - there).abs() < 400 and (here > 0) == (there > 0)}")
 
 ## Marks on surfaces (std.gfx3d.131) on both renderers: on the floor and round
 ## the corner of a block, one over the other.
@@ -3698,7 +3705,7 @@ fn marked(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                     off += 1
                 if not near(a.pixel(x, y), plain.pixel(x, y))
                     changed += 1
-        print("marks {what}: {off} of 65536 pixels differ {off < 3000}, and they change {changed} {changed > 2000}")
+        say("marks {what}: {off} of 65536 pixels differ {off < 3000}, and they change {changed} {changed > 2000}")
 
 ## Dyed cloth (std.gfx3d.142): coats in three rows of one cut beside a lamp
 ## that gives off light, the GPU's against the CPU's from near to far, plain
@@ -3825,7 +3832,7 @@ fn dyed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                 for x in 0..256
                     if not near(pictures[0].pixel(x, y), pictures[1].pixel(x, y))
                         off += 1
-            print("dyed cloth {what}, {far + 3.0} away: {off} of 65536 pixels differ {off < 3000}")
+            say("dyed cloth {what}, {far + 3.0} away: {off} of 65536 pixels differ {off < 3000}")
     # Rows added in play, two before one frame and one before the next, are as
     # those of a texture that had them when it was handed over; the one that was
     # there stays. The processor gets the textures too, so handles stay the same.
@@ -3904,7 +3911,7 @@ fn dyed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
             last := own.add_dye_row(coat_of, added[1])?
             look.items[0].dye_row = last
             same = same and own.render(look, 256, 256)?.pixels == seen[0].pixels
-        print("dyed cloth, rows added in play{if packed then " in blocks" else ""}, as those handed over with the rest {same}, refused with no room {full.contains("room")}")
+        say("dyed cloth, rows added in play{if packed then " in blocks" else ""}, as those handed over with the rest {same}, refused with no room {full.contains("room")}")
 
 ## A shader that stripes a surface by where it is and by the scene's numbers.
 fn banded(s gfx3d.Surface) gfx3d.Color
@@ -3957,7 +3964,7 @@ fn painted(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
             for x in 0..256
                 if not near(a.pixel(x, y), b.pixel(x, y))
                     off += 1
-        print("shaders (graded {tone}): {off} of 65536 pixels differ {off < 2000}")
+        say("shaders (graded {tone}): {off} of 65536 pixels differ {off < 2000}")
 
 ## Wind (std.gfx3d.42): swaying posts and their shadows, the GPU's against the
 ## CPU's, in two moments.
@@ -4048,7 +4055,7 @@ fn grassy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         mut sent := 0
         if times := timed
             sent = times.blades
-        print("grass (round {round}): {off} of 256 blocks differ {off < 8}, worst {worst}, {changed > 20000} drawn, {sent > 100000} sent")
+        say("grass (round {round}): {off} of 256 blocks differ {off < 8}, worst {worst}, {changed > 20000} drawn, {sent > 100000} sent")
     scene.grass = []
     scene.wetness = 0.0
     scene.puddles = none
@@ -4063,7 +4070,7 @@ fn grassy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         for x in 0..256
             if after.pixel(x, y) != bare.pixel(x, y)
                 same = false
-    print("grass (taken away): the picture is the one before {same}")
+    say("grass (taken away): the picture is the one before {same}")
     # A cover on which nothing grows: no blades, and the ground under grass
     # (std.gfx3d.115) keeps its color, bare earth as it is.
     mut dabs := List[u8]()
@@ -4082,7 +4089,7 @@ fn grassy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         for x in 0..256
             if barren.pixel(x, y) != bare.pixel(x, y)
                 kept = false
-    print("grass (bare earth, {scene.lawned()} lawned): the picture is the one before {kept}")
+    say("grass (bare earth, {scene.lawned()} lawned): the picture is the one before {kept}")
     # Grass that differs by place (std.gfx3d.132): lush in the west, dry in
     # the east, a mown spot, and a path across; from the height of a head,
     # where low blades, seed heads and broken blades show; graded from far
@@ -4127,7 +4134,7 @@ fn grassy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         a := gpu.render(scene, 256, 256)?
         b := cpu.render(scene, 256, 256)?
         off, worst, changed := blocks_off(a, b, bare)
-        print("grass by place (round {round}): {off} of 256 blocks differ {off < 8}, worst {worst}, {changed > 20000} drawn")
+        say("grass by place (round {round}): {off} of 256 blocks differ {off < 8}, worst {worst}, {changed > 20000} drawn")
     scene.grass = []
     # Snow on grass and on its ground (std.gfx3d.130): at part cover; full in
     # rain, with the slab in the air as a roof; graded, far past the blades;
@@ -4155,7 +4162,7 @@ fn grassy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
             a = gpu.render(scene, 256, 256)?
         b := cpu.render(scene, 256, 256)?
         off, worst, changed := blocks_off(a, b, bare)
-        print("grass in snow (round {round}): {off} of 256 blocks differ {off < 8}, worst {worst}, {changed > 20000} drawn")
+        say("grass in snow (round {round}): {off} of 256 blocks differ {off < 8}, worst {worst}, {changed > 20000} drawn")
     scene.grass = []
     scene.snow_cover = 0.0
     scene.snow = 0.0
@@ -4202,7 +4209,7 @@ fn grassy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
             continue
         b := cpu.render(scene, 256, 256)?
         off, worst, changed := blocks_off(a, b, bare)
-        print("grass on plots (step {step}): {off} of 256 blocks differ {off < 8}, worst {worst}, {changed > 5000} drawn")
+        say("grass on plots (step {step}): {off} of 256 blocks differ {off < 8}, worst {worst}, {changed > 5000} drawn")
     scene.grass = []
 
 fn windy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
@@ -4234,7 +4241,7 @@ fn windy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
             for x in 0..256
                 if not near(a.pixel(x, y), b.pixel(x, y))
                     off += 1
-        print("wind (time {moment}): {off} of 65536 pixels differ {off < 2000}")
+        say("wind (time {moment}): {off} of 65536 pixels differ {off < 2000}")
     # Gusts of the scene's own (std.gfx3d.42): slower and wider, then deep and
     # close together. The GPU must also differ from itself with the usual ones.
     for gusts in [
@@ -4255,7 +4262,7 @@ fn windy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                     off += 1
                 if not near(a.pixel(x, y), usual.pixel(x, y))
                     changed += 1
-        print("wind (gusts {gusts.speed} {gusts.ripple} {gusts.share}): {off} of 65536 pixels differ {off < 2000}, {changed > 200} moved from the usual")
+        say("wind (gusts {gusts.speed} {gusts.ripple} {gusts.share}): {off} of 65536 pixels differ {off < 2000}, {changed > 200} moved from the usual")
 
 ## Posts on uneven ground merged into one mesh with `Mesh.sway`
 ## (std.gfx3d.114), tinted, with shadows.
@@ -4321,7 +4328,7 @@ fn swayed_stems(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rende
                     off += 1
                 if not near(a.pixel(x, y), plain.pixel(x, y))
                     changed += 1
-        print("sway heights (gusts {gusts.speed} {gusts.ripple}): {off} of 65536 pixels differ {off < 2000}, {changed > 200} moved by the heights")
+        say("sway heights (gusts {gusts.speed} {gusts.ripple}): {off} of 65536 pixels differ {off < 2000}, {changed > 200} moved by the heights")
 
 ## Particles (std.gfx3d.40): see-through and adding ones, textured and plain,
 ## before, behind and among blocks, in fog.
@@ -4385,7 +4392,7 @@ fn sparked(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
                 off += 1
             if not alike(a.pixel(x, y), c.pixel(x, y))
                 covered += 1
-    print("particles: {off} of 65536 pixels differ, {covered} drawn on {off < 3000 and covered > 3000}")
+    say("particles: {off} of 65536 pixels differ, {covered} drawn on {off < 3000 and covered > 3000}")
 
 ## What emissive maps cost: a shadowed town of 400 blocks at 1280 by 800, the
 ## GPU's time with none and with one on every block and the ground.
@@ -4424,14 +4431,14 @@ fn glow_cost(mut gpu render.Renderer) ! render.RenderError
                 shadows += times.shadows_ms else 0.0
                 opaque += times.opaque_ms else 0.0
                 copy += times.copy_ms else 0.0
-        print("emissive {glowing}: gpu {sum / 50.0:.1} ms a frame")
-        print("  shadows {shadows / 50.0:.2} opaque {opaque / 50.0:.2} copy {copy / 50.0:.2} ms")
+        say("emissive {glowing}: gpu {sum / 50.0:.1} ms a frame")
+        say("  shadows {shadows / 50.0:.2} opaque {opaque / 50.0:.2} copy {copy / 50.0:.2} ms")
 
 ## What the last frame cost, pass by pass (std.gfx3d.29).
 fn timed(r render.Renderer, what str)
     times := r.timings() else return
-    print("{what}: {times.draws} draws, {times.triangles} triangles, cpu {times.cpu_ms:.2} ms")
-    print("  gpu {times.gpu_ms else -1.0:.2} shadows {times.shadows_ms else -1.0:.2} opaque {times.opaque_ms else -1.0:.2} see-through {times.see_through_ms else -1.0:.2} copy {times.copy_ms else -1.0:.2} ms")
+    say("{what}: {times.draws} draws, {times.triangles} triangles, cpu {times.cpu_ms:.2} ms")
+    say("  gpu {times.gpu_ms else -1.0:.2} shadows {times.shadows_ms else -1.0:.2} opaque {times.opaque_ms else -1.0:.2} see-through {times.see_through_ms else -1.0:.2} copy {times.copy_ms else -1.0:.2} ms")
 
 ## A checked floor seen at a low angle with anisotropic filtering (std.gfx3d.31),
 ## then with its picture replaced and removed on the GPU (std.gfx3d.30).
@@ -4479,8 +4486,8 @@ fn low_floor(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderEr
                             gpu_moved += 1
                         if not alike(b.pixel(x, y), blurred_cpu[y * 256 + x])
                             cpu_moved += 1
-                print("anisotropy sharpens: gpu {gpu_moved} cpu {cpu_moved} pixels {gpu_moved > 500 and cpu_moved > 500}")
-            print("anisotropy {n}, {step}: {off} of 65536 pixels differ {off < 4000}, at 128,160 gpu {a.pixel(128, 160).to_hex()}")
+                say("anisotropy sharpens: gpu {gpu_moved} cpu {cpu_moved} pixels {gpu_moved > 500 and cpu_moved > 500}")
+            say("anisotropy {n}, {step}: {off} of 65536 pixels differ {off < 4000}, at 128,160 gpu {a.pixel(128, 160).to_hex()}")
             if step == "first"
                 gpu.update_texture(skin, plain)?
                 cpu.update_texture(skin, plain)?
@@ -4529,10 +4536,10 @@ fn repainted(mut gpu render.Renderer) ! render.RenderError
         64,
         64,
     )?
-    print("prepared texture: same picture {plain.pixels == again.pixels}")
+    say("prepared texture: same picture {plain.pixels == again.pixels}")
     each := spent.to_float() / 50000000.0
     mips := copies.to_float() / 50000000.0
-    print("update a 317x264 texture: {each:.2} ms each, {mips:.2} ms of it the smaller copies; frames show it {right}")
+    say("update a 317x264 texture: {each:.2} ms each, {mips:.2} ms of it the smaller copies; frames show it {right}")
 
 ## Levels of detail (std.gfx3d.52): a far post drawn as a box and a farther
 ## one not at all, the same on the GPU as on the CPU.
@@ -4565,7 +4572,7 @@ fn levelled(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
                 off += 1
     mine := gpu.timings() else return
     theirs := cpu.timings() else return
-    print("levels of detail: {off} of 65536 pixels differ {off < 1200}; {mine.draws} draws, {mine.triangles} triangles {mine.triangles == theirs.triangles and mine.draws == 2}")
+    say("levels of detail: {off} of 65536 pixels differ {off < 1200}; {mine.draws} draws, {mine.triangles} triangles {mine.triangles == theirs.triangles and mine.draws == 2}")
 
 ## Items with `shade: false` (std.gfx3d.112): a lamp and a card of holes on
 ## a floor by a wall. The GPU's picture against the processor's, and against
@@ -4666,7 +4673,7 @@ fn unshaded(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
                         left += 1
                 elif not near(shots[1].pixel(x, y), shots[0].pixel(x, y))
                     others += 1
-        print("no shade on an item{name}: {off} of 65536 pixels differ from the processor's {off < 2200}; {greyed} pixels changed {greyed > 300}, {left} of them at an edge and not as unshaded {left * 5 < greyed}, {others} others keep their shade {others > 2000}")
+        say("no shade on an item{name}: {off} of 65536 pixels differ from the processor's {off < 2200}; {greyed} pixels changed {greyed > 300}, {left} of them at an edge and not as unshaded {left * 5 < greyed}, {others} others keep their shade {others > 2000}")
     # The sun's contact shadows (std.gfx3d.90) too: a thin post between a
     # low sun and the lamp. The lamp takes none of them with `shade` off, and
     # the floor still takes the lamp's and the post's.
@@ -4718,7 +4725,7 @@ fn unshaded(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
                 lost += 1
             elif not near(walks[2].pixel(x, y), walks[1].pixel(x, y))
                 given += 1
-    print("no contact shadow on an item: {taken} of its pixels take one {taken > 40}, {spared} with shade off {spared * 10 < taken}; {given} other pixels keep theirs {given > 40}, {lost} changed {lost * 10 < given}")
+    say("no contact shadow on an item: {taken} of its pixels take one {taken > 40}, {spared} with shade off {spared * 10 < taken}; {given} other pixels keep theirs {given > 40}, {lost} changed {lost * 10 < given}")
     for far in [300.0, 500.0]
         mut scene := gfx3d.scene(
             gfx3d.camera(gfx3d.v3(3.0, 2.0, 0.0), gfx3d.v3(0.0, 0.0, 0.0 - far), 45.0, 1.0),
@@ -4741,7 +4748,7 @@ fn unshaded(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
             for x in 0..256
                 if ((shot.pixel(x, y) >> 16) & 255) > 40
                     through += 1
-        print("no shade on an item 1 m behind a wall {far.to_int()} m away: {through} pixels show {through == 0}")
+        say("no shade on an item 1 m behind a wall {far.to_int()} m away: {through} pixels show {through == 0}")
 
 fn slab(x float, y float, z float, sx float, sy float, sz float, color int, mesh int) gfx3d.Instance
     gfx3d.Instance(mesh: mesh, at: gfx3d.v3(x, y, z), color: color, scale: gfx3d.v3(sx, sy, sz))
@@ -4824,7 +4831,7 @@ fn probed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                         both += 1
         # Edges differ as they do without probes.
         good := over < 900 and total < 57600
-        print("light probes (painted floor {painting}): mean {total.to_float() / 57600.0}, worst {most}, {over} pixels over 6 {good}; without probes {bare}, {both} of them the same pixels")
+        say("light probes (painted floor {painting}): mean {total.to_float() / 57600.0}, worst {most}, {over} pixels over 6 {good}; without probes {bare}, {both} of them the same pixels")
 
 ## The most that a channel of two pixels differs.
 fn apart(a int, b int) int
@@ -4866,7 +4873,7 @@ fn wet_leaves(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderE
                     scene.puddles = gfx3d.Puddles(amount: 1.0)
                 picture := if k == 0 then gpu.render(scene, 64, 64)? else cpu.render(scene, 64, 64)?
                 seen.push(picture.pixel(32, 32))
-        print("wet leaf{if puddles then " with puddles" else ""}: {near(seen[0], seen[2])}, darker than the ground {(seen[0] >> 24) < (seen[1] >> 24)}")
+        say("wet leaf{if puddles then " with puddles" else ""}: {near(seen[0], seen[2])}, darker than the ground {(seen[0] >> 24) < (seen[1] >> 24)}")
 
 ## Fluttering leaves (std.gfx3d.118), the GPU's against the CPU's; and the
 ## GPU must draw them otherwise than leaves that hang still.
@@ -4900,7 +4907,7 @@ fn flutter_leaves(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Ren
                 off += 1
             if not near(a.pixel(x, y), plain.pixel(x, y))
                 changed += 1
-    print("leaf flutter: {off} of 65536 differ from the processor's {off < 3000}, {changed} moved {changed > 500}")
+    say("leaf flutter: {off} of 65536 differ from the processor's {off < 3000}, {changed} moved {changed > 500}")
 
 ## `Instance.shows` on the GPU (std.gfx3d.109): a box above the ground in the
 ## sun, for the eye alone, for the shadow alone and nowhere, against the same
@@ -4954,7 +4961,7 @@ fn shown(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                     beside += 1
                 if pictures[4].pixel(x, y) != bare
                     shade += 1
-    print("shows: for the eye alone {eye} pixels from the box with no shadow {eye == 0}; nowhere {nowhere} from no box {nowhere == 0}; for the shadow alone {beside} from the whole outside the box {beside == 0}, a shadow of {shade} pixels {shade > 100}")
+    say("shows: for the eye alone {eye} pixels from the box with no shadow {eye == 0}; nowhere {nowhere} from no box {nowhere == 0}; for the shadow alone {beside} from the whole outside the box {beside == 0}, a shadow of {shade} pixels {shade > 100}")
 
 ## `Instance.fade` (std.gfx3d.108): the GPU leaves out the pixels the CPU
 ## renderer does, a fading item and the one coming fill each pixel once, and
@@ -5034,7 +5041,7 @@ fn faded(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                 next += 1
             else
                 neither += 1
-    print("fade: at a half {left} of {own} pixels left {(left * 2 - own).abs() * 50 < own}, the same ones as on the CPU {agree} of {own} {agree == own}; one going and one coming {first} and {next}, neither {neither} {neither == 0 and (first * 4 - own * 3).abs() * 25 < own}; gone with its shadow left, {shadow} pixels {shadow > 100}")
+    say("fade: at a half {left} of {own} pixels left {(left * 2 - own).abs() * 50 < own}, the same ones as on the CPU {agree} of {own} {agree == own}; one going and one coming {first} and {next}, neither {neither} {neither == 0 and (first * 4 - own * 3).abs() * 25 < own}; gone with its shadow left, {shadow} pixels {shadow > 100}")
 
 ## Rain in the air (std.gfx3d.116): under a roof and in the open, the GPU's
 ## streaks against the CPU's. Their edges differ, so what is held is that few
@@ -5079,7 +5086,7 @@ fn rained(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                 sums[1] += two >> 24
                 if ((one >> 24) - (two >> 24)).abs() > 8
                     far += 1
-        print("rain{if roof then " under a roof" else ""}: {far} of 65536 by over 8 levels {far < 13100}, as bright {(sums[0] - sums[1]).abs() * 100 < sums[1]}")
+        say("rain{if roof then " under a roof" else ""}: {far} of 65536 by over 8 levels {far < 13100}, as bright {(sums[0] - sums[1]).abs() * 100 < sums[1]}")
 
 ## Snow falling (std.gfx3d.129): the GPU's flakes against the CPU's, soft and
 ## small, so what is held is that few pixels differ by much and that the
@@ -5112,7 +5119,7 @@ fn snowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
             sums[1] += two >> 24
             if ((one >> 24) - (two >> 24)).abs() > 24
                 far += 1
-    print("snow: {far} of 65536 by over 24 levels {far < 6500}, as bright {(sums[0] - sums[1]).abs() * 100 < sums[1]}")
+    say("snow: {far} of 65536 by over 24 levels {far < 6500}, as bright {(sums[0] - sums[1]).abs() * 100 < sums[1]}")
 
 ## Whether the two renderers put the same streak in the same place: a hundred
 ## streaks 6 pixels wide, and of the pixels that one of them changes from the
@@ -5149,7 +5156,7 @@ fn rain_placed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Render
                 sums[k] += 1
         if changed[0][i] and changed[1][i]
             both += 1
-    print("rain in place: {both} pixels under a streak on both, {sums[0]} on the card, {sums[1]} on the processor {sums[1] > 200 and both * 10 >= sums[1] * 8 and both * 10 >= sums[0] * 8}")
+    say("rain in place: {both} pixels under a streak on both, {sums[0]} on the card, {sums[1]} on the processor {sums[1] > 200 and both * 10 >= sums[1] * 8 and both * 10 >= sums[0] * 8}")
 
 ## A ball of radius 1 with a picture round it, or one half of the picture on
 ## each side, the second mirrored.
@@ -5279,7 +5286,7 @@ fn beads(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                     changed += 1
         wanted := if near > 0.0 or wetness == 0.0 then changed == 0 else changed > 2000
         agrees := edges[0].max(edges[1]) < 1000 and inside[0].max(inside[1]) < 150
-        print("drops{name}: {edges[0]} of 65536 pixels differ from the processor's at edges and {inside[0]} inside, {edges[1]} and {inside[1]} without drops {agrees}, {changed} changed by them {wanted}")
+        say("drops{name}: {edges[0]} of 65536 pixels differ from the processor's at edges and {inside[0]} inside, {edges[1]} and {inside[1]} without drops {agrees}, {changed} changed by them {wanted}")
 
 ## A fine relief that repeats (std.gfx3d.135), the card against the CPU: a ball
 ## with that alone, one with two finishes parted by a picture, a mirrored one
@@ -5400,7 +5407,7 @@ fn fine_relief(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Render
                 if shots[0].pixel(x, y) != shots[1].pixel(x, y)
                     changed += 1
         wanted := if near > 1.0e6 or not shown then changed == 0 else changed > 8000
-        print("fine relief{name}: {apart} of 2 times 65536 pixels differ from the processor's {apart < 2500}, {changed} changed by it {wanted}")
+        say("fine relief{name}: {apart} of 2 times 65536 pixels differ from the processor's {apart < 2500}, {changed} changed by it {wanted}")
 
 ## What drinks the rain (std.gfx3d.126), the card against the CPU: cloth, two
 ## finishes parted by a picture, a cut-out and an item that is no material, in
@@ -5471,7 +5478,7 @@ fn soaks(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                     changed += 1
                 if shots[2].pixel(x, y) != shots[3].pixel(x, y)
                     dry += 1
-        print("soaked{if near > 0.0 then " in the far form" else ""}: {apart} of 4 times 65536 pixels differ from the processor's {apart < 2500}, it changes the wet picture {changed > 5000} and no dry pixel {dry == 0}")
+        say("soaked{if near > 0.0 then " in the far form" else ""}: {apart} of 4 times 65536 pixels differ from the processor's {apart < 2500}, it changes the wet picture {changed > 5000} and no dry pixel {dry == 0}")
 
 ## Lying snow (std.gfx3d.130), the card against the CPU: a normal map, a
 ## cut-out, finishes and a material on balls, at part and full cover, dry,
@@ -5542,7 +5549,7 @@ fn lying_snow(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderE
                 for x in 0..256
                     if shots[0].pixel(x, y) != shots[2].pixel(x, y)
                         changed += 1
-        print("lying snow{if roof then " under a roof" else ""}: {apart} of 6 times 65536 pixels differ from the processor's {apart < 6000}, it changes the picture {changed > 5000}")
+        say("lying snow{if roof then " under a roof" else ""}: {apart} of 6 times 65536 pixels differ from the processor's {apart < 6000}, it changes the picture {changed > 5000}")
 
 ## How much rain an item takes (std.gfx3d.123), the card against the CPU: all,
 ## none, half, and half by a picture whose alpha is three quarters, then the
@@ -5595,7 +5602,7 @@ fn rain_takes(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderE
                 card.push(seen[0] >> 8)
         # All takes more than half, and half more than none.
         ordered := card[0] != card[2] and card[4] != card[2] and card[4] != card[0]
-        print("rain by item{if puddles then " with puddles" else ""}: {alike}, told apart {ordered}")
+        say("rain by item{if puddles then " with puddles" else ""}: {alike}, told apart {ordered}")
 
 ## Replacing a mesh or texture on a Mac leaves a frame under way alone
 ## (std.gfx3d.64): it keeps what it draws with until it is done.
@@ -5614,7 +5621,7 @@ fn replacing(mut gpu render.Renderer) ! render.RenderError
     gpu.render_shared(scene, 64, 64, target, ahead: true)?
     under := gpu.under_way()
     gpu.update_mesh(mesh, gfx3d.box(0.5, 0.5, 0.5))?
-    print("replacing a mesh leaves the frame under way: {under != 0 and gpu.under_way() == under}")
+    say("replacing a mesh leaves the frame under way: {under != 0 and gpu.under_way() == under}")
     gpu.render_shared(scene, 64, 64, target)?
     gpu.unshare(target)
 
@@ -5641,13 +5648,13 @@ fn lean() ! render.RenderError
     for f in 0..3
         same = same and kept.render(scene, 64, 64)?.pixels == less.render(scene, 64, 64)?.pixels
     found := less.pick(scene, 32.0, 32.0, 64, 64) else -1
-    print("saving memory: the same picture {same}, picked {found == 0}")
+    say("saving memory: the same picture {same}, picked {found == 0}")
     other := gfx3d.box(1.0, 2.5, 0.2)
     kept.update_mesh(0, other)?
     less.update_mesh(0, other)?
     a := kept.render(scene, 64, 64)?
     b := less.render(scene, 64, 64)?
-    print("saving memory: a replaced mesh the same {a.pixels == b.pixels}")
+    say("saving memory: a replaced mesh the same {a.pixels == b.pixels}")
     # A mesh with heights of its own, which the wind sways it by.
     mut stem := gfx3d.box(0.3, 1.6, 0.3)
     stem.sway = [stem.positions[i * 3 + 1] + 0.8 for i in 0..stem.vertex_count()]
@@ -5663,7 +5670,7 @@ fn lean() ! render.RenderError
     for f in 0..3
         windy.time = f.to_float() * 0.4
         same = same and kept.render(windy, 64, 64)?.pixels == less.render(windy, 64, 64)?.pixels
-    print("saving memory: the same in the wind {same}")
+    say("saving memory: the same in the wind {same}")
 
 ## A renderer that keeps no mesh for picking (std.gfx3d.138) draws what a whole
 ## one does: a bent mesh, a swaying one, an empty one, one that hides what
@@ -5766,11 +5773,11 @@ fn husked() ! render.RenderError
             for k, mesh in [(1, gfx3d.box(0.8, 1.6, 0.8)), (4, gfx3d.box(2.0, 2.0, 0.3))]
                 kept.update_mesh(k, mesh)?
                 less.update_mesh(k, mesh)?
-    print("saving memory without picking: {apart} pixels unlike a whole renderer's {apart == 0}")
+    say("saving memory without picking: {apart} pixels unlike a whole renderer's {apart == 0}")
 
 fn main() ! render.RenderError
     mut gpu := render.open_gpu()?
-    print(gpu.backend())
+    say(gpu.backend())
     mut cpu := render.software()
     cube := gfx3d.box(2.0, 2.0, 2.0)
     small := gfx3d.box(0.5, 0.5, 0.5)
@@ -5786,7 +5793,7 @@ fn main() ! render.RenderError
     a := gpu.render(scene, 64, 64)?
     b := cpu.render(scene, 64, 64)?
     for x in [2, 26, 38]
-        print("{x}: gpu {a.pixel(x, 32).to_hex()} cpu {b.pixel(x, 32).to_hex()} {near(a.pixel(x, 32), b.pixel(x, 32))}")
+        say("{x}: gpu {a.pixel(x, 32).to_hex()} cpu {b.pixel(x, 32).to_hex()} {near(a.pixel(x, 32), b.pixel(x, 32))}")
     glass := [
         gfx3d.Instance(mesh: 0, at: origin, color: 0xff0000),
         gfx3d.Instance(mesh: 1, at: gfx3d.v3(1.5, 0.0, 1.5), color: 0x00ff00, alpha: 0.5),
@@ -5794,7 +5801,7 @@ fn main() ! render.RenderError
     seen := gfx3d.Scene(camera: cam, items: glass, light: light, background: 0x102030)
     c := gpu.render(seen, 64, 64)?
     d := cpu.render(seen, 64, 64)?
-    print("glass: gpu {c.pixel(32, 32).to_hex()} cpu {d.pixel(32, 32).to_hex()} {near(c.pixel(32, 32), d.pixel(32, 32))}")
+    say("glass: gpu {c.pixel(32, 32).to_hex()} cpu {d.pixel(32, 32).to_hex()} {near(c.pixel(32, 32), d.pixel(32, 32))}")
     shadowed(mut gpu, mut cpu)?
     wet_leaves(mut gpu, mut cpu)?
     shown(mut gpu, mut cpu)?
@@ -5873,6 +5880,6 @@ fn main() ! render.RenderError
     start := time.mono_ns()
     for _ in 0..20
         _ := gpu.render(big, 1280, 800)?
-    print("render with read-back: {(time.mono_ns() - start) / 1000000} ms for 20 frames")
+    say("render with read-back: {(time.mono_ns() - start) / 1000000} ms for 20 frames")
     timed(gpu, "read-back")
     replacing(mut gpu)?
