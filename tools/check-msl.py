@@ -95,7 +95,9 @@ def prepared(body, line, path):
 def check(clang, path):
     source = STUB + shaders(pathlib.Path(path))
     done = subprocess.run(
-        [clang, "-x", "c++", "-std=c++17", "-fsyntax-only", "-"],
+        # A name declared again inside its own block hides the outer one, which then keeps its first value: no error, and a
+        # wrong picture (a material mirrored nothing of its surroundings).
+        [clang, "-x", "c++", "-std=c++17", "-fsyntax-only", "-Werror=shadow", "-"],
         input=source,
         text=True,
         capture_output=True,
