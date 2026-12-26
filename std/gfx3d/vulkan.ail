@@ -62,6 +62,8 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateCommandPool(
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkAllocateCommandBuffers(dev int, info int, out int) i32
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateBuffer(dev int, info int, alloc int, out int) i32
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyBuffer(dev int, buf int, alloc int)
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyRenderPass(device int, pass int, alloc int)
+
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyPipeline(dev int, pipeline int, alloc int)
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyPipelineLayout(dev int, layout int, alloc int)
 
@@ -1990,6 +1992,68 @@ fn Vulkan.overlay_last(mut self, target Target) ! VulkanError
         vkCmdEndRenderPass(cb)
     for r in [flat, viewport, scissor]
         release(r)
+
+## The finished frame enlarged to the overlay's size with the overlay drawn on
+## it, so that text over a view of low scale stays sharp (std.gfx3d.36). Gives
+## the image to copy to the window, left as a source of copies.
+fn Vulkan.enlarge(mut self, target Target) int ! VulkanError
+    mut shown := self.window else return target.images[1]
+    w := shown.ow
+    h := shown.oh
+    if shown.enlarged.len() == 0
+        # Usage: transfer source 1 and destination 2, color attachment 0x10.
+        image, memory, view := self.image(w, h, 37, 1, 0x13, 1)?
+        pass := make_flat_pass(self.device, 37, 1, 6, 6)?
+        shown.enlarged = [image, memory, view, pass, self.flat_frame(pass, view, w, h)?]
+    image := shown.enlarged[0]
+    pass := shown.enlarged[3]
+    if shown.flat_pipeline == 0
+        shown.flat_pipeline = make_overlay_pipeline(
+            self.device,
+            shown.layout,
+            pass,
+            one_sample: true,
+        )?
+    self.window = shown
+    cb := self.command
+    blit := rec(80)
+    u32_at(blit, 0, 1)
+    u32_at(blit, 12, 1)
+    u32_at(blit, 28, target.w)
+    u32_at(blit, 32, target.h)
+    u32_at(blit, 36, 1)
+    u32_at(blit, 40, 1)
+    u32_at(blit, 52, 1)
+    u32_at(blit, 68, w)
+    u32_at(blit, 72, h)
+    u32_at(blit, 76, 1)
+    self.transition(image, 0, 7, 0, 0x1000, 0x1000, 0x1000)
+    unsafe
+        vkCmdBlitImage(cb, target.images[1], 6, image, 7, 1, blit, 1)
+    # To the color stage, which loads it and draws on it.
+    self.transition(image, 7, 6, 0x1000, 0x180, 0x1000, 0x400)
+    flat := info(43, 64)
+    u32_at(flat, 40, w)
+    u32_at(flat, 44, h)
+    viewport := rec(24)
+    f32_at(viewport, 8, w.to_float())
+    f32_at(viewport, 12, h.to_float())
+    f32_at(viewport, 20, 1.0)
+    scissor := rec(16)
+    u32_at(scissor, 8, w)
+    u32_at(scissor, 12, h)
+    unsafe
+        vkCmdSetViewport(cb, 0, 1, viewport)
+        vkCmdSetScissor(cb, 0, 1, scissor)
+        i64_at(flat, 16, pass)
+        i64_at(flat, 24, shown.enlarged[4])
+        vkCmdBeginRenderPass(cb, flat, 0)
+    self.record_overlay(w, flat: true, late: true)
+    unsafe
+        vkCmdEndRenderPass(cb)
+    for r in [blit, flat, viewport, scissor]
+        release(r)
+    image
 
 ## Keeps the frame just drawn for the next to mirror (std.gfx3d.84): a copy
 ## of its colors, with the camera matrix it was drawn with. Its depths are
@@ -6102,9 +6166,15 @@ struct Window
     ## The window's size in pixels.
     pw int
     ph int
-    ## The frame's size, which the overlay buffer has too.
+    ## The frame's size.
     w int
     h int
+    ## The overlay buffer's size: the frame's, or larger (std.gfx3d.36), and
+    ## then the image, and its framebuffer, that the frame is enlarged into for
+    ## the overlay to be drawn on; empty until a frame needs it.
+    ow int
+    oh int
+    enlarged List[int] = []
     overlay Block
     ## The overlay's pipeline and what it reads.
     pipeline int
@@ -6421,7 +6491,15 @@ pub fn Vulkan.can_present(self) bool
     self.windows
 
 ## Draws into the window `handle` from now on: `w` by `h` frames.
-pub fn Vulkan.attach(mut self, handle int, display str, w int, h int) ! VulkanError
+pub fn Vulkan.attach(
+    mut self,
+    handle int,
+    display str,
+    w int,
+    h int,
+    over_w int = 0,
+    over_h int = 0,
+) ! VulkanError
     if not self.windows
         return VulkanError(why: "std.gfx3d.10: this Vulkan cannot present to a window")
     if w <= 0 or h <= 0
@@ -6450,10 +6528,12 @@ pub fn Vulkan.attach(mut self, handle int, display str, w int, h int) ! VulkanEr
     release(fence_info)
     ready := self.semaphores(images.len())?
     # STORAGE_BUFFER is 0x20. A new buffer is zeroed: nothing over the picture.
-    overlay := block(self.device, self.physical, w * h * 4, 0x20)?
+    ow := if over_w > 0 then over_w else w
+    oh := if over_h > 0 then over_h else h
+    overlay := block(self.device, self.physical, ow * oh * 4, 0x20)?
     unsafe
-        _ := memset(overlay.map, 0, w * h * 4)
-    pipeline, layout, set, set_layout, pool := self.overlay_pipeline(overlay, w * h * 4)?
+        _ := memset(overlay.map, 0, ow * oh * 4)
+    pipeline, layout, set, set_layout, pool := self.overlay_pipeline(overlay, ow * oh * 4)?
     self.window = Window(
         surface: surface,
         swapchain: chain,
@@ -6465,6 +6545,8 @@ pub fn Vulkan.attach(mut self, handle int, display str, w int, h int) ! VulkanEr
         ph: ph,
         w: w,
         h: h,
+        ow: ow,
+        oh: oh,
         overlay: overlay,
         pipeline: pipeline,
         layout: layout,
@@ -6473,7 +6555,8 @@ pub fn Vulkan.attach(mut self, handle int, display str, w int, h int) ! VulkanEr
         pool: pool,
     )
 
-## Replaces the overlay with the `w * h` premultiplied BGRA pixels at `src`.
+## Replaces the overlay with the premultiplied BGRA pixels at `src`, of the
+## size `attach` was told.
 pub fn Vulkan.set_overlay(self, src *u8)
     win := self.window else return
     # The frame under way draws the overlay last. One that never ends is the next
@@ -6481,10 +6564,13 @@ pub fn Vulkan.set_overlay(self, src *u8)
     self.idle() else return
     # In one block: a byte at a time was most of a window's frame on a software driver.
     unsafe
-        _ := memmove(win.overlay.map, address(src), win.w * win.h * 4)
+        _ := memmove(win.overlay.map, address(src), win.ow * win.oh * 4)
 
-fn Vulkan.record_overlay(self, width int, flat bool = false)
+fn Vulkan.record_overlay(self, width int, flat bool = false, late bool = false)
     win := self.window else return
+    # An overlay larger than the frame waits until the frame has been enlarged.
+    if not late and (win.ow != win.w or win.oh != win.h)
+        return
     sets := rec(8)
     i64_at(sets, 0, win.set)
     push := rec(8)
@@ -6578,6 +6664,12 @@ pub fn Vulkan.detach(mut self)
         vkDestroyPipeline(self.device, win.pipeline, 0)
         if win.flat_pipeline != 0
             vkDestroyPipeline(self.device, win.flat_pipeline, 0)
+        if win.enlarged.len() == 5
+            vkDestroyFramebuffer(self.device, win.enlarged[4], 0)
+            vkDestroyRenderPass(self.device, win.enlarged[3], 0)
+            vkDestroyImageView(self.device, win.enlarged[2], 0)
+            vkDestroyImage(self.device, win.enlarged[0], 0)
+            vkFreeMemory(self.device, win.enlarged[1], 0)
         vkDestroyPipelineLayout(self.device, win.layout, 0)
         # The set goes with its pool.
         vkDestroyDescriptorPool(self.device, win.pool, 0)
@@ -6703,11 +6795,16 @@ pub fn Vulkan.present(
     self.meter_frame(scene, target)?
     self.look_frame(scene, target, true)?
     self.mark()
+    mut picture := target.images[1]
+    if win.ow != win.w or win.oh != win.h
+        picture = self.enlarge(target)?
+        u32_at(blit, 28, win.ow)
+        u32_at(blit, 32, win.oh)
     # Layouts: undefined 0, transfer destination 7, present 1000001002.
     self.transition(image, 0, 7, 0, 0x1000, 0x1000, 0x1000)
     unsafe
         # Linear filter 1: the frame may be scaled to the window's pixels.
-        vkCmdBlitImage(self.command, target.images[1], 6, image, 7, 1, blit, 1)
+        vkCmdBlitImage(self.command, picture, 6, image, 7, 1, blit, 1)
     self.transition(image, 7, 1000001002, 0x1000, 0, 0x1000, 0x2000)
     self.stamp(4)
     unsafe
