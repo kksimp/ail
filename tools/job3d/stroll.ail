@@ -18,6 +18,7 @@
 use std.env
 use std.gfx3d
 use std.gfx3d.render
+use std.image
 use std.time
 
 FRAMES := 600
@@ -26,10 +27,20 @@ FRAMES := 600
 fn striped(s gfx3d.Surface) gfx3d.Color
     gfx3d.Color(r: s.color.r, g: s.color.g * (0.5 + 0.5 * (s.at.y * 6.0).sin()), b: s.color.b)
 
-## The items: ground, 300 boxes, a roof to stand under and a few boxes with
+## The items: ground, 300 boxes (60 of them cut-outs), a roof to stand under and a few boxes with
 ## the shader `paint`.
-fn things(mut r render.Renderer, paint int) List[gfx3d.Instance]
+fn things(mut r render.Renderer, paint int) List[gfx3d.Instance] ! image.ImageError
     cube := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    # A picture of bars with nothing between them.
+    mut px := List[u8]()
+    for k in 0..32 * 32
+        px.extend([
+            200.to_u8(),
+            190.to_u8(),
+            150.to_u8(),
+            if k % 8 < 4 then 255.to_u8() else 0.to_u8(),
+        ])
+    holes := r.add_texture(image.image(32, 32, bytes.from_list(px))?)
     mut items := [gfx3d.Instance(
         mesh: cube,
         at: gfx3d.v3(0.0, -0.05, 0.0),
@@ -51,6 +62,10 @@ fn things(mut r render.Renderer, paint int) List[gfx3d.Instance]
         )
         if k % 30 == 0
             item.shader = paint
+        elif k % 5 == 1
+            # A cut-out: 60 of them, enough for their depth to be drawn first.
+            item.texture = holes
+            item.cutoff = 0.5
         items.push(item)
     items.push(gfx3d.Instance(
         mesh: cube,
@@ -113,7 +128,10 @@ fn main() ! render.RenderError
     ahead := args.contains("ahead")
     mut r := render.open()
     paint := r.add_shader(gfx3d.shader(striped))?
-    mut scene := gfx3d.scene(eye_at(0, w, h), things(mut r, paint), 0x8fb4d8)
+    items := things(mut r, paint) else err
+        print("stroll: {err.why}")
+        return
+    mut scene := gfx3d.scene(eye_at(0, w, h), items, 0x8fb4d8)
     print("stroll: {r.backend()}, {w}x{h}, {scene.items.len()} items, sets named ahead {ahead}")
     if ahead
         for n in [0, 100, 200, 300, 400, 500, 550]

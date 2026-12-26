@@ -762,6 +762,8 @@ pub struct Vulkan
     back_regions_bytes int = 0
     cut_color int = 0
     cut_color_mask int = -1
+    ## The color pipeline of each set of effects met so far, one in `pipes`.
+    cut_kept List[LitSet] = []
     cut_first int = -1
     ## Whether the cut-outs' exact depth is drawn again after their colors
     ## (`Kind.CutAfter`): 1 always, 0 never (`AIL_3D_CUT_EXACT`), -1 when the
@@ -3479,52 +3481,59 @@ fn Vulkan.choose_lit(mut self, scene gfx3d.Scene) ! VulkanError
         self.lit_now = at
         self.lit_bare = bare
         if bare_mask != mask and mask != self.cut_color_mask
-            # One more pipeline, in a frame of its own.
-            made := self.shading()?
-            if self.cut_color != 0
-                unsafe
-                    vkDestroyPipeline(self.device, self.cut_color, 0)
-            self.cut_color = 0
-            self.cut_color_mask = -1
-            if self.cut_depth == 0
-                self.slow_pipes += 1
-                self.cut_depth = make_pipeline(
-                    self.device,
-                    made.layout,
-                    self.render_pass,
-                    Kind.CutDepth,
-                    true,
-                    lit: true,
-                    glows: self.glows,
-                )?
-            if self.cut_after == 0
-                self.slow_pipes += 1
-                self.cut_after = make_pipeline(
-                    self.device,
-                    made.layout,
-                    self.render_pass,
-                    Kind.CutAfter,
-                    true,
-                    lit: true,
-                    glows: self.glows,
-                )?
-            self.slow_pipes += 1
-            self.cut_color = make_pipeline(
-                self.device,
-                made.layout,
-                self.render_pass,
-                Kind.CutColor,
-                true,
-                lit: true,
-                glows: self.glows,
-                extras: mask,
-            )?
-            self.cut_color_mask = mask
+            self.cut_ready_for(mask)?
         return
     full := self.lit_set(LIT_FULL)
     _ := self.build_lit(full, 1000000)?
     self.lit_now = full
     self.lit_bare = full
+
+## The pipelines that draw cut-outs behind their own depth, for the set of
+## effects `mask`: the two of the depth once, and one of the color for each
+## set, kept, so that a set met again or prepared ahead makes none in play.
+fn Vulkan.cut_ready_for(mut self, mask int) ! VulkanError
+    made := self.shading()?
+    if self.cut_depth == 0
+        self.slow_pipes += 1
+        self.cut_depth = make_pipeline(
+            self.device,
+            made.layout,
+            self.render_pass,
+            Kind.CutDepth,
+            true,
+            lit: true,
+            glows: self.glows,
+        )?
+    if self.cut_after == 0
+        self.slow_pipes += 1
+        self.cut_after = make_pipeline(
+            self.device,
+            made.layout,
+            self.render_pass,
+            Kind.CutAfter,
+            true,
+            lit: true,
+            glows: self.glows,
+        )?
+    for k in 0..self.cut_kept.len()
+        if self.cut_kept[k].mask == mask
+            self.cut_color = self.cut_kept[k].pipes[0]
+            self.cut_color_mask = mask
+            return
+    self.slow_pipes += 1
+    color := make_pipeline(
+        self.device,
+        made.layout,
+        self.render_pass,
+        Kind.CutColor,
+        true,
+        lit: true,
+        glows: self.glows,
+        extras: mask,
+    )?
+    self.cut_kept.push(LitSet(mask: mask, pipes: [color]))
+    self.cut_color = color
+    self.cut_color_mask = mask
 
 ## Makes now everything a `w` by `h` frame of `scene` would make at its first
 ## frame: the target, the passes over the frame and the lamps' pipelines for
@@ -3539,6 +3548,11 @@ pub fn Vulkan.prepare(mut self, scene gfx3d.Scene, w int, h int) ! VulkanError
         _ := self.build_lit(self.lit_set(LIT_FULL), 1000000)?
     if mask != 0
         _ := self.build_lit(self.lit_set(mask), 1000000)?
+        bare := mask - (mask & gfx3d.EXTRA_CUTOUTS)
+        if bare != mask
+            if bare != 0
+                _ := self.build_lit(self.lit_set(bare), 1000000)?
+            self.cut_ready_for(mask)?
 
 ## Writes the frame's block.
 fn Vulkan.set_lamps(
