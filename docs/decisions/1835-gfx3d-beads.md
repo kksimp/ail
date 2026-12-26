@@ -21,9 +21,10 @@ are covered in small round drops, each with its own glint.
    `puddle_hash`. A drop turns the normal and is as shiny as a puddle. Water
    (`wetness`, `rain_take`, `rain_cover`) makes them appear one after another
    and grow. Fewer stand where the surface faces down.
-3. **A drop is as smooth as its size on the screen lets it be:** the further
-   the place moves from pixel to pixel, the rougher (`bead_rough`). A mirror a
-   few pixels wide only glitters. Each layer fades as its squares go from eight
+3. **A drop is as smooth as its size on the screen lets it be:** the more
+   of a drop's half width a pixel is, the rougher (`bead_rough`). So each large
+   drop holds a sharp glint of every light, far from the paint's own highlight
+   too, while a mirror a few pixels wide would only glitter. Each layer fades as its squares go from eight
    pixels wide to four.
 4. **Close form only,** by the finish's `near`. A wet car far away looks as it
    did.
@@ -43,6 +44,8 @@ are covered in small round drops, each with its own glint.
 - **The place in the world.** Drops would slide over a car that moves.
 - **A normal map of drops.** It is one more picture for a game to make and
   bind, and cannot let drops come and grow with the rain.
+- **A steeper drop.** The glint moves to the rim and gets smaller: twice the
+  sparkle when the camera moves, and the drops look like dark dots.
 - **Drops that run down.** Later, if a game asks.
 
 ## Consequences

@@ -2684,26 +2684,27 @@ fn main()
 
 **std.gfx3d.127** — A finish (std.gfx3d.89) with `beads` above 0 has drops of
 water standing on it in a wet scene (std.gfx3d.49): `beads` of their squares
-lie side by side across the item's picture, once for each whole step of `u`
-and of `v`. `beads_in(finishes, item, red, pixels)` gives the count and the
-share of the finish at a place: that of the item's `finish` or `finish_over`,
-by the red of the roughness picture, times `finish_share`. The water there is
-`a = wetness * share * bead_hold(up)`, where `up` is the height of the
-surface's own normal and `bead_hold` goes from 0.15 where it faces down to 1;
-`rain_take`, its picture and `rain_cover` scale the wetness as for any item.
-`bead_slope(u * beads, v * beads, step, a)`, where `step` is how far the first
-two move to the next pixel across or down, the larger, gives `(su, sv,
-under)`. It adds two layers of squares, the second `BEAD_FINER` (1.7) times
-smaller, each turned its own way. Each square holds at most a drop, its place,
-width and turn to appear taken from `puddle_hash`. A layer fades as its squares
-go from 8 pixels wide to 4. The normal `n` becomes
-`normalize(n + right * su + down * sv)`, where `right` and `down` are square to
-`n` and lie the way `u` and `v` grow. By `under`, the shine rises to
-`PUDDLE_SHINE`, and a material's roughness goes to `bead_rough(step) =
-min(0.089 + 8 * step, 0.7)`, the gloss of any other item to `bead_gloss` of
-that. This comes after puddles and before the light; a veil has no drops.
-Without `beads`, in a dry scene, or in a finish's far form every picture is as
-without them. The three renderers draw the same picture.
+lie side by side across the item's picture, once for each whole step of `u` and
+of `v`. `beads_in(finishes, item, red, pixels)` gives the count and the share
+of the finish at a place: that of the item's `finish` or `finish_over`, by the
+red of the roughness picture, times `finish_share`. The water there is `a =
+wetness * share * bead_hold(up)`, where `up` is the height of the surface's own
+normal and `bead_hold` goes from 0.15 where it faces down to 1; `rain_take`,
+its picture and `rain_cover` scale the wetness as for any item. `bead_slope(u *
+beads, v * beads, step, a)`, where `step` is how far the first two move to the
+next pixel across or down, the larger, gives `(su, sv, under, rough)`. It adds
+two layers of squares, the second `BEAD_FINER` (1.7) times smaller, each turned
+its own way. Each square holds at most a drop, its place, width and turn to
+appear taken from `puddle_hash`. A layer fades as its squares go from 8 pixels
+wide to 4. The normal `n` becomes `normalize(n + right * su + down * sv)`,
+where `right` and `down` are square to `n` and lie the way `u` and `v` grow. By
+`under`, the shine rises to `PUDDLE_SHINE`, and a material's roughness goes to
+`rough`, the gloss of any other item to `bead_gloss(rough)`: that is
+`bead_rough(p) = min(0.089 + p, 0.7)`, where a pixel is `p` of the drop's half
+width, so a drop holds a small glint of each light and does not glitter. This
+comes after puddles and before the light; a veil has no drops. Without `beads`,
+in a dry scene, or in a finish's far form every picture is as without them. The
+three renderers draw the same picture.
 
 The drops follow the item. Where parts of a mesh share a piece of the picture,
 mirrored or not, they have the same drops, and at a seam of the picture a drop

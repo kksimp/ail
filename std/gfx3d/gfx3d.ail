@@ -2921,12 +2921,12 @@ pub fn bead_hold(up float) float
 pub BEAD_STEEP := 1.4
 pub BEAD_FINER := 1.7
 
-## How rough a drop counts as when the place on the picture times `beads`
-## moves by `step` from a pixel to the next: smooth water up close, and the
-## smaller it is on the screen the rougher, for its normal turns further
-## within a pixel, and a mirror that small would only glitter.
-pub fn bead_rough(step float) float
-    (MATERIAL_SMOOTHEST + 8.0 * step).min(0.7)
+## How rough a drop counts as when a pixel is `share` of its half width:
+## smooth water up close, and the smaller it is on the screen the rougher,
+## for its normal turns further within a pixel, and a mirror that small would
+## only glitter.
+pub fn bead_rough(share float) float
+    (MATERIAL_SMOOTHEST + share).min(0.7)
 
 ## `bead_rough` as the gloss of an item that is no material.
 pub fn bead_gloss(rough float) float
@@ -2935,14 +2935,16 @@ pub fn bead_gloss(rough float) float
 
 ## The drops at `(u, v)` of an item's picture times `Finish.beads`
 ## (std.gfx3d.127): how far they turn the normal towards growing u and
-## growing v, and how much of the place is under one, 0 to 1. `amount` is how
+## growing v, how much of the place is under one, 0 to 1, and its
+## `bead_rough`. `amount` is how
 ## much water there is, 0 to 1, and `step` how far `(u, v)` moves from one
 ## pixel to the next: a drop is gone before it is under two pixels wide. Two
 ## layers of squares with at most a drop in each, by `puddle_hash`.
-pub fn bead_slope(u float, v float, step float, amount float)(float, float, float)
+pub fn bead_slope(u float, v float, step float, amount float)(float, float, float, float)
     mut su := 0.0
     mut sv := 0.0
     mut under := 0.0
+    mut rough := 0.0
     for layer in 0..2
         scale := if layer == 0 then 1.0 else BEAD_FINER
         keeps := 1.0 - smooth_step(0.125, 0.25, step * scale)
@@ -2971,8 +2973,10 @@ pub fn bead_slope(u float, v float, step float, amount float)(float, float, floa
         turn := BEAD_STEEP * (1.0 - far * far).max(0.0) * much / wide
         su += (du * cos + dv * sin) * turn
         sv += (dv * cos - du * sin) * turn
-        under += (inside * 4.0).min(1.0) * much
-    (su, sv, under)
+        cover := (inside * 4.0).min(1.0) * much
+        under += cover
+        rough += bead_rough(step * scale / wide) * cover
+    (su, sv, under, rough / under.max(1.0e-6))
 
 ## What a shader divides by the distance from the eye to have
 ## `Scene.detail_at` in a picture `height` pixels tall.

@@ -322,9 +322,10 @@ SHADERS := """
         return slope;
     }
     // gfx3d.bead_slope: drops on an item, in two layers of squares.
-    static float3 bead_slope(float2 at, float moves, float amount) \{
+    static float4 bead_slope(float2 at, float moves, float amount) \{
         float2 slope = float2(0.0);
         float under = 0.0;
+        float rough = 0.0;
         for (int layer = 0; layer < 2; layer++) \{
             float scale = layer == 0 ? 1.0 : 1.7;
             float keeps = 1.0 - smoothstep(0.125, 0.25, moves * scale);
@@ -341,9 +342,12 @@ SHADERS := """
             float far = dot(d, d) / (wide * wide);
             float much = keeps * (1.0 - under);
             slope += float2(d.x * way.x + d.y * way.y, d.y * way.x - d.x * way.y) * (1.4 * max(1.0 - far * far, 0.0) * much / wide);
-            under += min(max(1.0 - far, 0.0) * 4.0, 1.0) * much;
+            float cover = min(max(1.0 - far, 0.0) * 4.0, 1.0) * much;
+            under += cover;
+            // gfx3d.bead_rough.
+            rough += min(0.089 + moves * scale / wide, 0.7) * cover;
         }
-        return float3(slope.x, slope.y, under);
+        return float4(slope.x, slope.y, under, rough / max(under, 0.000001));
     }
     // gfx3d.untoned: the light a graded frame's color was.
     static float untoned(float c, float exposure, float tone) \{
@@ -618,9 +622,8 @@ SHADERS := """
                     * (0.15 + 0.85 * smoothstep(-0.9, -0.2, lies));
                 if (amount > 0.0) \{
                     float moves = sqrt(max(dot(tx, tx), dot(ty, ty))) * count;
-                    float3 drops = bead_slope(in.uv * count, moves, amount);
-                    // gfx3d.bead_rough.
-                    bead_rough = min(0.089 + 8.0 * moves, 0.7);
+                    float4 drops = bead_slope(in.uv * count, moves, amount);
+                    bead_rough = drops.w;
                     beaded = drops.z;
                     // Where u and v grow across the surface, as for a normal map.
                     float side = sign(tx.x * ty.y - ty.x * tx.y);

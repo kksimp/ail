@@ -1472,7 +1472,7 @@ fn mesh_fragment(
             # the screen lets it be (gfx3d.bead_gloss). FMin is 37.
             under := emit(mut m, 61, b.float_t, [lamps.bead_under])
             q := emit(mut m, 61, b.float_t, [lamps.bead_rough])
-            lacks := larger(mut m, b, glsl, less(mut m, b, lamps.beadc[25], shine), b.zero)
+            lacks := larger(mut m, b, glsl, less(mut m, b, lamps.beadc[24], shine), b.zero)
             shine = more(mut m, b, shine, times(mut m, b, lacks, under))
             q2 := times(mut m, b, q, q)
             power := less(
@@ -1481,7 +1481,7 @@ fn mesh_fragment(
                 emit(mut m, 136, b.float_t, [lamps.beadc[18], times(mut m, b, q2, q2)]),
                 lamps.beadc[18],
             )
-            glossy := emit(mut m, 12, b.float_t, [glsl, 37, power, lamps.beadc[24]])
+            glossy := emit(mut m, 12, b.float_t, [glsl, 37, power, lamps.beadc[23]])
             gloss = more(mut m, b, gloss, times(mut m, b, less(mut m, b, glossy, gloss), under))
             if lamps.material
                 lamps.mat_rough = more(mut m, b, lamps.mat_rough, times(
@@ -2654,7 +2654,7 @@ fn lamp_ids(mut m Module) Lamps
         way_off: m.id(),
         way_least: m.id(),
         fini: [m.id() for _ in 0..3],
-        beadc: [m.id() for _ in 0..26],
+        beadc: [m.id() for _ in 0..25],
         beadi: [m.id() for _ in 0..7],
         bead_n: m.id(),
         bead_under: m.id(),
@@ -2839,7 +2839,6 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
             2.0,
             0.001,
             gfx3d.MATERIAL_SMOOTHEST,
-            8.0,
             0.7,
             1.0e-20,
             gfx3d.WET_POOL,
@@ -4270,14 +4269,7 @@ fn beads_on(
         emit(mut m, 148, b.float_t, [tx, tx]),
         emit(mut m, 148, b.float_t, [ty, ty]),
     )]))
-    # gfx3d.bead_rough.
-    m.op(62, [l.bead_rough, emit(mut m, 12, b.float_t, [
-        glsl,
-        37,
-        more(mut m, b, c[20], times(mut m, b, c[21], moves)),
-        c[22],
-    ])])
-    su, sv, under := bead_slope(
+    su, sv, under, smooth := bead_slope(
         mut m,
         b,
         l,
@@ -4288,6 +4280,7 @@ fn beads_on(
         amount,
     )
     m.op(62, [l.bead_under, under])
+    m.op(62, [l.bead_rough, smooth])
     # Where u and v grow across the surface, as `bumped` has it.
     txu := emit(mut m, 81, b.float_t, [tx, 0])
     txv := emit(mut m, 81, b.float_t, [tx, 1])
@@ -4321,7 +4314,7 @@ fn beads_on(
         b,
         glsl,
         long,
-        c[23],
+        c[22],
     )])])
     side := emit(mut m, 12, b.v3, [glsl, 68, unit, right])
     wrong := emit(mut m, 186, d.bool_t, [emit(mut m, 148, b.float_t, [side, down]), b.zero])
@@ -4338,8 +4331,8 @@ fn beads_on(
     m.op(248, [done])
     emit(mut m, 61, b.v3, [l.bead_n])
 
-## gfx3d.bead_slope at `(u, v)`: towards growing u, towards growing v, and how
-## much of the place is under a drop.
+## gfx3d.bead_slope at `(u, v)`: towards growing u, towards growing v, how
+## much of the place is under a drop, and how rough that is. FMin is 37.
 fn bead_slope(
     mut m Module,
     b Base,
@@ -4349,12 +4342,13 @@ fn bead_slope(
     v int,
     moves int,
     amount int,
-)(int, int, int)
+)(int, int, int, int)
     c := l.beadc
     n := l.beadi
     mut su := b.zero
     mut sv := b.zero
     mut under := b.zero
+    mut rough := b.zero
     for layer in 0..2
         cos := c[10 + layer * 2]
         sin := c[11 + layer * 2]
@@ -4430,8 +4424,13 @@ fn bead_slope(
             times(mut m, b, du, sin),
         )))
         inside := within(mut m, b, glsl, times(mut m, b, less(mut m, b, b.one, far), c[15]))
-        under = more(mut m, b, under, times(mut m, b, inside, much))
-    (su, sv, under)
+        cover := times(mut m, b, inside, much)
+        under = more(mut m, b, under, cover)
+        # gfx3d.bead_rough.
+        share := emit(mut m, 136, b.float_t, [step, wide])
+        q := emit(mut m, 12, b.float_t, [glsl, 37, more(mut m, b, c[20], share), c[21]])
+        rough = more(mut m, b, rough, times(mut m, b, q, cover))
+    (su, sv, under, emit(mut m, 136, b.float_t, [rough, larger(mut m, b, glsl, under, l.tiny)]))
 
 ## gfx3d.puddle_wave at `(x, z)`. GLSL.std.450 Floor is 8, SmoothStep 49,
 ## FMix 46; OpConvertFToS 110.
