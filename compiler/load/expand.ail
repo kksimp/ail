@@ -17,6 +17,8 @@ struct Job
     generator str
     ## `Version.ToJson`
     label str
+    ## The module of the `impl`: two modules may each have a `Version`.
+    module str
     ## The short name of the deriving type, for `fn T.name` items.
     type_name str
     info derive.TypeInfo
@@ -168,7 +170,7 @@ fn expand_derives(
 fn generated_text(job Job, user Map[str, str]) str ! derive.DeriveError
     if BUILTIN_GENERATORS.contains(job.generator)
         return run_generator(job)
-    got := user.get(job.label) else return derive.DeriveError("")
+    got := user.get("{job.module}:{job.label}") else return derive.DeriveError("")
     if got.starts_with("@@err ")
         return derive.DeriveError(got.slice(6, got.len()))
     if got.starts_with("@@fx ")
@@ -213,19 +215,21 @@ fn find_jobs(prog ast.Program, mut errors List[syntax.Diag]) List[Job]
         imp := prog.impls[i]
         if imp.methods.len() > 0
             continue
-        trait_name := last(imp.trait_name)
         mut found := -1
         for k in 0..prog.traits.len()
-            if prog.traits[k].name == trait_name and prog.traits[k].derive != none
+            if prog.traits[k].name == imp.trait_name and prog.traits[k].derive != none
                 found = k
                 break
         if found < 0
             continue
         tr := prog.traits[found]
         gen := tr.derive else continue
+        # The generator is a function of the trait's module.
+        short := last(tr.name)
+        gen_key := "{tr.name.slice(0, tr.name.len() - short.len())}{gen.name}"
         mut declared := false
         for f in prog.fns
-            if f.name == gen.name and f.owner == none and f.within == ast.Within.TopLevel
+            if f.name == gen_key and f.owner == none and f.within == ast.Within.TopLevel
                 declared = true
                 break
         if not declared
@@ -237,7 +241,7 @@ fn find_jobs(prog ast.Program, mut errors List[syntax.Diag]) List[Job]
                 errors.push(diag(
                     "ct.derive.1",
                     gen.pos,
-                    "the derive generator `{gen.name}` of `{tr.name}` isn't declared",
+                    "the derive generator `{gen.name}` of `{short}` isn't declared",
                     "declare `fn {gen.name}(t TypeInfo) str ! DeriveError`",
                 ))
             continue
@@ -253,17 +257,18 @@ fn find_jobs(prog ast.Program, mut errors List[syntax.Diag]) List[Job]
             errors.push(diag(
                 "ct.derive.2",
                 imp.pos,
-                "`{tr.name}` is derived by its generator `{gen.name}`, which needs a struct or enum; `{imp.target.name}` isn't one declared in this program",
-                "define the methods of `{tr.name}` in this `impl`",
+                "`{short}` is derived by its generator `{gen.name}`, which needs a struct or enum; `{type_name}` isn't one declared in this program",
+                "define the methods of `{short}` in this `impl`",
             ))
             continue
         jobs.push(Job(
             imp: i,
             generator: gen.name,
-            label: "{type_name}.{tr.name}",
+            label: "{type_name}.{short}",
+            module: module,
             type_name: type_name,
             info: info,
-            trait_name: tr.name,
+            trait_name: short,
             defaulted: defaulted_of(prog, type_name, info.module),
         ))
     jobs

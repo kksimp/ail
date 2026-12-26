@@ -4,12 +4,19 @@
 use ast
 
 fn Checker.type_in_scope(self, n str, at ast.Pos) bool
-    t := types.get(n) else types.get("{n}{ROOT_MARK}") else return false
+    t := types.get(self.own_type_name(n, at)) else return false
     self.names_item_at(def_pos(t), at)
 
 fn Checker.trait_in_scope(self, n str, at ast.Pos) bool
-    i := traits.get(n) else traits.get("{n}{ROOT_MARK}") else return false
+    i := traits.get(self.own_type_name(n, at)) else return false
     self.names_item_at(prog.traits[i].pos, at)
+
+## The key of the type or trait that `n`, written at `at`, names: one of the file's own module goes before the
+## prelude's (mod.unit.6).
+fn Checker.own_type_name(self, n str, at ast.Pos) str
+    m := module_at(prog, at)
+    key := if m == "" then "{n}{ROOT_MARK}" else "{m}.{n}"
+    if types.contains(key) or traits.contains(key) then key else n
 
 ## Whether an unqualified name at `at` can mean the item declared at `item`.
 fn Checker.names_item_at(self, item ast.Pos, at ast.Pos) bool

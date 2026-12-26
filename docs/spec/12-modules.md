@@ -81,6 +81,14 @@ the trait's file says, also for a type of another file. *(ADR 1842)*
 ```ail pkg=names_leak_import tool=check,DIR status=2 expect=`words` rules=mod.unit.6
 ```
 
+**mod.unit.7** — A file has the same errors whether it is the root module or a
+module that a program imports, and whether the program calls it or not. Only a
+rule that itself speaks of the root module (`mod.main.1`) or of the program's
+main file (`expr.bind.14`) depends on it. *(ADR 1868)*
+
+```ail pkg=one_answer_errors tool=check,DIR status=2 expect=ct.derive.4 rules=mod.unit.7
+```
+
 ```ail skip=context rules=mod.unit.2,mod.unit.5
 geometry/          ail run geometry
     main.ail       use geo         (the root module: main.ail and extra.ail)

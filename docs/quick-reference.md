@@ -39,7 +39,7 @@ A program needs `fn main()`. `print(value)` writes any value and a newline.
 
 ## Native builds
 
-`ail run` builds natively and runs; `./ail build FILE.ail` writes a static executable. A rare construct the lowering cannot build yet is reported as
+`ail run` builds natively and runs; `./ail build FILE.ail` writes a static executable. Both check the program first; the inner `.native/ail build` doesn't. A rare construct the lowering cannot build yet is reported as
 `error[native.subset.1]` with a `help:` line. `--target x86_64-linux`, `aarch64-linux`, `aarch64-macos`; an unchanged program rebuilds
 from `~/.cache/ail/build` (`--no-cache` skips it; native.build.5). Guide: [design/native-guide.md](design/native-guide.md).
 
