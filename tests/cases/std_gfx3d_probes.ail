@@ -56,6 +56,39 @@ fn filled(items List[gfx3d.Instance], light gfx3d.Light, rounds int) probes.Prob
         _ := held.settle(10.0)
     held
 
+## How far what `held` gives on the back wall is from what is traced there, on
+## average, and the most it goes up and down along one row of it.
+fn against_traced(held probes.Probes, items List[gfx3d.Instance], light gfx3d.Light)(float, int)
+    meshes := [gfx3d.box(1.0, 1.0, 1.0)]
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 1.0), gfx3d.v3(0.0, 2.0, 0.0), 60.0, 1.0)
+    mut scene := gfx3d.scene(cam, items, 0)
+    scene.light = light
+    world := probes.world(meshes, scene)
+    normal := gfx3d.v3(0.0, 0.0, 1.0)
+    nothing := gfx3d.v3(0.0, 0.0, 0.0)
+    mut off := 0.0
+    mut sum := 0.0
+    mut turns := 0
+    for j in 0..3
+        mut row := List[float]()
+        for i in 0..12
+            p := gfx3d.v3(-1.8 + i.to_float() * 0.33, 0.8 + j.to_float() * 1.2, -2.0)
+            got := held.blend(p, normal, nothing).x
+            want := held.gather(world, scene, p, normal, rays: 512).x
+            off += (got - want).abs()
+            sum += want
+            row.push(got)
+        mut way_ := 0
+        mut here := 0
+        for i in 1..row.len()
+            step := row[i] - row[i - 1]
+            now := if step > 0.002 then 1 elif step < -0.002 then -1 else way_
+            if way_ != 0 and now != way_
+                here += 1
+            way_ = now
+        turns = turns.max(here)
+    (off / sum, turns)
+
 fn main()
     nothing := gfx3d.v3(0.0, 0.0, 0.0)
     # Every face of a closed box gives off 0.25 and is 128/255 grey: the light
@@ -85,6 +118,32 @@ fn main()
     near := lit.blend(gfx3d.v3(1.5, 0.0, 0.0), gfx3d.v3(0.0, 1.0, 0.0), nothing).x
     far := lit.blend(gfx3d.v3(-1.5, 0.0, 0.0), gfx3d.v3(0.0, 1.0, 0.0), nothing).x
     print("brighter by the opening: {near > far * 1.2}")
+    # Evened out, what a wall shows is near what is traced there, without
+    # patches.
+    meshes := [gfx3d.box(1.0, 1.0, 1.0)]
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 1.0), gfx3d.v3(0.0, 2.0, 0.0), 60.0, 1.0)
+    mut scene := gfx3d.scene(cam, room(0xc0c0c0, 0.0, true), 0)
+    scene.light = sky
+    world := probes.world(meshes, scene)
+    mut even_ := probes.probes([probes.grid(
+        gfx3d.v3(-1.8, 0.2, -1.8),
+        gfx3d.v3(0.9, 0.9, 0.9),
+        5,
+        5,
+        5,
+    )])
+    while even_.fill(world, scene, 64) > 0 or even_.refining_left() > 0
+        _ := even_.settle(10.0)
+    _ := even_.settle(10.0)
+    off, turns := against_traced(even_, scene.items, sky)
+    print("near the traced light: {off < 0.1} without patches: {turns <= 2}")
+    # A change at the opening: those near wait, the rest even out after.
+    even_.changed(gfx3d.v3(2.0, 0.0, -0.5), gfx3d.v3(2.4, 2.0, 0.5))
+    print("after a change: {even_.pending()} wait, {even_.refining_left()} even out")
+    camera_ := gfx3d.camera(gfx3d.v3(1.5, 1.6, 0.0), gfx3d.v3(-2.0, 1.0, 0.0), 70.0, 1.5)
+    even_.order(camera_)
+    print("taken first: {even_.take(4).len()}")
+    print("way and texel: {probes.texel_of(probes.way(3, 5))}")
     print("shut box outside a probe box: {white.blend(gfx3d.v3(20.0, 0.0, 0.0), back, gfx3d.v3(0.5, 0.5, 0.5)).x}")
     kept := lit.save()
     again := probes.load(kept) else probes.probes([probes.grid(
