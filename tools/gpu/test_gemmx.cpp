@@ -48,11 +48,17 @@ typedef V4<half> half4;
 typedef V4<uchar> uchar4;
 typedef V4<signed char> char4;
 typedef V4<signed char> packed_char4;
+typedef V4<uchar> packed_uchar4;
+typedef V4<uint> uint4;
+typedef V2<ushort> ushort2;
 static uchar4 operator&(uchar4 a, uchar4 b) { return uchar4(uchar(a.x & b.x), uchar(a.y & b.y), uchar(a.z & b.z), uchar(a.w & b.w)); }
 static uchar4 operator>>(uchar4 a, uchar4 b) { return uchar4(uchar(a.x >> b.x), uchar(a.y >> b.y), uchar(a.z >> b.z), uchar(a.w >> b.w)); }
 static float4 fma(float4 a, float4 b, float4 c) {
     return float4(std::fma(a.x, b.x, c.x), std::fma(a.y, b.y, c.y), std::fma(a.z, b.z, c.z), std::fma(a.w, b.w, c.w));
 }
+static float4 operator*(float a, float4 b) { return float4(a * b.x, a * b.y, a * b.z, a * b.w); }
+static float4 operator+(float4 a, float4 b) { return float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w); }
+static float4 operator-(float4 a, float s) { return float4(a.x - s, a.y - s, a.z - s, a.w - s); }
 static float4 operator*(float4 a, float s) { return float4(a.x * s, a.y * s, a.z * s, a.w * s); }
 using std::fma;
 struct ulong2 {
@@ -111,6 +117,63 @@ template <class A, class B, class C> static void simdgroup_multiply_accumulate(S
 static ushort half_bits(float f) { return as_type<ushort>(half(f)); }
 static ushort bf16_bits(float f) { return ushort(as_type<uint>(f) >> 16); }
 
+#if MX_G
+static double half_at(const uchar *p) {
+    ushort h;
+    memcpy(&h, p, 2);
+    return double(as_type<half>(h));
+}
+// The byte offsets of the scale and the minimum (halves) in a block of each GGUF format, -1 for none.
+static void scale_at(int &d, int &m) {
+    d = 0; m = -1;
+    if (MX_FMT == 4 || MX_FMT == 5 || MX_FMT == 41 || MX_FMT == 51) m = 2;
+    if (MX_FMT == 2) { d = 80; m = 82; }
+    if (MX_FMT == 3) d = 108;
+    if (MX_FMT == 6) d = 208;
+    if (MX_FMT == 16 || MX_FMT == 17) d = -1;
+}
+// Weight `i` of the block at `b`, from ggml's `dequantize_row_*` (ggml-quants.c), a weight at a time.
+static double block_weight(const uchar *b, int i) {
+    int dp, mp;
+    scale_at(dp, mp);
+    double d = dp < 0 ? 0.0 : half_at(b + dp), m = mp < 0 ? 0.0 : half_at(b + mp);
+    int j = i / 32, l = i % 32;
+    if (MX_FMT == 4 || MX_FMT == 5) {
+        // get_scale_min_k4
+        const uchar *t = b + 4;
+        int sj = j < 4 ? t[j] & 63 : (t[8 + j - 4] & 15) | ((t[j - 4] >> 6) << 4);
+        int mj = j < 4 ? t[4 + j] & 63 : (t[8 + j - 4] >> 4) | ((t[j] >> 6) << 4);
+        const uchar *q = b + (MX_FMT == 4 ? 16 : 48);
+        int v = (q[i / 64 * 32 + l] >> (i % 64 / 32 * 4)) & 15;
+        if (MX_FMT == 5) v += ((b[16 + l] >> j) & 1) * 16;
+        return d * sj * v - m * mj;
+    }
+    if (MX_FMT == 6) {
+        int v = (b[i / 128 * 64 + i % 64] >> (i % 128 / 64 * 4)) & 15;
+        v |= ((b[128 + i / 128 * 32 + l] >> (2 * (j % 4))) & 3) << 4;
+        return d * (signed char)b[192 + i / 16] * (v - 32);
+    }
+    if (MX_FMT == 3) {
+        int n = i / 16;
+        int sc = (n < 8 ? b[96 + n] & 15 : b[96 + n - 8] >> 4) | (((b[104 + n % 4] >> (2 * (n / 4))) & 3) << 4);
+        int v = (b[32 + i / 128 * 32 + l] >> (2 * (j % 4))) & 3;
+        return d * (sc - 32) * (v - (((b[l] >> j) & 1) ? 0 : 4));
+    }
+    if (MX_FMT == 2) {
+        int v = (b[16 + i / 128 * 32 + l] >> (2 * (j % 4))) & 3;
+        return d * (b[i / 16] & 15) * v - m * (b[i / 16] >> 4);
+    }
+    if (MX_FMT == 16) return half_at(b + 2 * i);
+    if (MX_FMT == 17) return double(as_type<float>((uint(b[2 * i + 1]) << 24) | (uint(b[2 * i]) << 16)));
+    const uchar *q = b + MX_BLK - 16;
+    int v = i < 16 ? q[i] & 15 : q[i - 16] >> 4;
+    if (MX_FMT == 50 || MX_FMT == 51) v |= ((q[i / 8 - 4] >> (i % 8)) & 1) << 4;
+    if (MX_FMT == 40) v -= 8;
+    if (MX_FMT == 50) v -= 16;
+    return d * v + m;
+}
+#endif
+
 struct Case { int rows, cols, group, ntok, sfmt, ostride, obase; bool hasb; };
 
 static int run(const Case &cs, std::mt19937 &rng, double &worst, const char *dump = nullptr) {
@@ -125,6 +188,20 @@ static int run(const Case &cs, std::mt19937 &rng, double &worst, const char *dum
     for (size_t at = 0; at < w.size(); at += 34) {
         ushort d = half_bits(0.001f + 0.01f * std::fabs(un(rng)));
         memcpy(&w[at], &d, 2);
+    }
+#elif MX_G
+    std::vector<uchar> w(size_t(wrows) * (cs.cols / MX_BLKN) * MX_BLK);
+    for (auto &v : w) v = uchar(byte(rng));
+    for (size_t at = 0; at < w.size(); at += MX_BLK) {
+        int dp, mp;
+        scale_at(dp, mp);
+        ushort d = half_bits((MX_FMT >= 40 ? 0.05f : 0.002f) * un(rng)), m = half_bits((MX_FMT >= 40 ? 0.3f : 0.01f) * un(rng));
+        if (dp >= 0) memcpy(&w[at + dp], &d, 2);
+        if (mp >= 0) memcpy(&w[at + mp], &m, 2);
+        for (int k = 0; dp < 0 && k < 32; k++) {
+            ushort h = MX_FMT == 16 ? half_bits(un(rng)) : bf16_bits(un(rng));
+            memcpy(&w[at + 2 * k], &h, 2);
+        }
     }
 #else
     std::vector<uchar> w(size_t(wrows) * cs.cols / 2);
@@ -158,7 +235,8 @@ static int run(const Case &cs, std::mt19937 &rng, double &worst, const char *dum
             th.emplace_back([&, tid] {
                 my_sg = tid / 32;
                 my_lane = tid % 32;
-                gemm_mx(w.data(), sc.data(), bi.data(), x.data(), bias.data(), out.data(),
+                // the GGUF formats' up product (MX_GLU) is a matrix of its own, buffer 1
+                gemm_mx(w.data(), MX_FMT != 0 ? (const ushort *)(w.data() + w.size() / 2) : sc.data(), bi.data(), x.data(), bias.data(), out.data(),
 #if MX_RES
                         res.data(),
 #endif
@@ -187,6 +265,8 @@ static int run(const Case &cs, std::mt19937 &rng, double &worst, const char *dum
             ushort d;
             memcpy(&d, blk, 2);
             double wv = double(as_type<half>(d)) * double((signed char)blk[2 + k % 32]);
+#elif MX_G
+            double wv = block_weight(w.data() + (size_t(wr) * (cs.cols / MX_BLKN) + k / MX_BLKN) * MX_BLK, k % MX_BLKN);
 #else
             uchar by = w[size_t(wr) * cs.cols / 2 + k / 2];
             int q = k % 2 ? by >> 4 : by & 15;
@@ -247,8 +327,12 @@ int main() {
     double worst = 0.0;
     int bad = 0;
     for (const Case &cs : cases) {
-        if (cs.cols % MX_BK) continue;
-        bad += run(cs, rng, worst);
+        Case c = cs;
+#if MX_G && MX_BLKN == 256
+        c.cols = cs.cols < 200 ? 256 : 512;
+#endif
+        if (c.cols % MX_BK) continue;
+        bad += run(c, rng, worst);
     }
     printf("gemm_mx BM %d BN %d BK %d hmma %d xf %d sgl %d db %d pf %d xh %d wm %d glu %d oh %d res %d order %d fmt %d: worst %.3e, %d bad\n",
            MX_BM, MX_BN, MX_BK, MX_HMMA, MX_XF, MX_SGL, MX_DB, MX_PF, MX_XH, MX_WM, MX_GLU, MX_OH, MX_RES, MF_ORDER, MX_FMT, worst, bad);

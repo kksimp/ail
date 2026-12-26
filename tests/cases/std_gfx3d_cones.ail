@@ -1,0 +1,62 @@
+## Cones of light (std.gfx3d.86): a lamp with `towards` lights what lies
+## within `outer` degrees of that way, in full within `inner`. A lamp without
+## it shines all round as before.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+## How bright a pixel is: its red, of 255.
+fn red_at(img image.Image, x int, y int) int
+    (img.pixel(x, y) >> 24) & 255
+
+fn main() ! render.RenderError
+    plain := gfx3d.PointLight(at: gfx3d.v3(0.0, 3.0, 0.0), reach: 12.0)
+    print("no cone: {plain.cone()}")
+    down := gfx3d.PointLight(
+        at: gfx3d.v3(0.0, 3.0, 0.0),
+        reach: 12.0,
+        towards: gfx3d.v3(0.0, -2.0, 0.0),
+        inner: 20.0,
+        outer: 40.0,
+    )
+    cone := down.cone()
+    # From a place straight below, the way to the lamp is straight up.
+    print("on the axis {gfx3d.cone_share(cone, 0.0, 1.0, 0.0)}")
+    at := |deg float| gfx3d.cone_share(
+        cone,
+        0.0 - (deg * 3.14159265358979 / 180.0).sin(),
+        (deg * 3.14159265358979 / 180.0).cos(),
+        0.0,
+    )
+    print("at 19 degrees {at(19.0)}, at 41 {at(41.0)}, behind {at(170.0)}")
+    print("between them it falls {at(25.0) > at(30.0) and at(30.0) > at(35.0) and at(35.0) > 0.0}")
+    print("the length of `towards` does not count {gfx3d.PointLight(at: gfx3d.v3(0.0, 3.0, 0.0), towards: gfx3d.v3(0.0, -9.0, 0.0), inner: 20.0, outer: 40.0).cone()[1] == cone[1]}")
+    print("no length is no cone {gfx3d.PointLight(at: gfx3d.v3(0.0, 3.0, 0.0), towards: gfx3d.v3(0.0, 0.0, 0.0)).cone()}")
+    mut r := render.software()
+    ground := r.add_mesh(gfx3d.box(40.0, 0.2, 40.0))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 9.0, 9.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(
+        cam,
+        [gfx3d.Instance(mesh: ground, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0xffffff)],
+        0x000000,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 0.05, diffuse: 0.0)
+    scene.light.points = [plain]
+    print("all round: coned {scene.coned()}, extras {scene.lit_extras()}")
+    round := r.render(scene, 96, 96)?
+    scene.light.points = [down]
+    print("a cone: coned {scene.coned()}, extras {scene.lit_extras()}")
+    lit := r.render(scene, 96, 96)?
+    # The camera looks at the place straight below the lamp: the middle of
+    # the picture. Four pixels aside is well within the inner angle, forty is
+    # far outside the outer one.
+    print("straight below as bright as all round {red_at(lit, 48, 48) == red_at(round, 48, 48)}")
+    print("inside the inner angle too {red_at(lit, 52, 48) == red_at(round, 52, 48)}")
+    print("outside the outer angle only the ambient light {red_at(lit, 88, 48) < red_at(round, 88, 48) and red_at(lit, 88, 48) == red_at(lit, 4, 90)}")
+    # Turned to the side, the cone lights the ground over there.
+    scene.light.points[0].towards = gfx3d.v3(1.0, -1.0, 0.0)
+    aside := r.render(scene, 96, 96)?
+    print("turned aside it lights that side {red_at(aside, 76, 48) > red_at(aside, 20, 48) + 20}")
+    block := gfx3d.cone_block([plain, down, plain])
+    print("the renderers' block: {block.len()} floats, no cone {block[3]}, the cone's own {block[4] == cone[0] and block[7] == cone[3]}, at most {gfx3d.cone_block([plain, down, plain], most: 2).len()}")

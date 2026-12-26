@@ -591,6 +591,11 @@ fn alloc_mid(n int, kind int, zero int) int
 ## `alloc_z` for everything the fast path does not take: large objects, a
 ## class with no block ready, a collection or time check due.
 fn alloc_slow(n int, kind int, zero int) int
+    # While a low-pause mark runs every allocation comes here: the common one first (ADR 1767).
+    if hs(H_MARKING) != 0 and load64(global(MULTI)) != 0
+        q := gc_inc_quick(n, kind, zero)
+        if q != 0
+            return q
     budget_check()
     # With threads, the shared heap state is guarded by one lock; each thread
     # refills its own cache under it (ADR 0599, ADR 0943).

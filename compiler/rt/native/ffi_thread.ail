@@ -1,0 +1,41 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## Workers of a program that binds a C library (ffi.load.4, ADR 1787). On Linux a plain `clone` thread
+## shares the main thread's C-library thread state, so two threads inside C functions at once (in
+## `malloc`, in `dlopen`, anywhere that state is used) corrupt it. Such a program's workers are started
+## by the C library instead, each with its own state, on the same stacks with the same guard pages.
+## Only a program that imports `dlopen` and has tasks gets these bodies (lower_ffi_thread.ail); every
+## other program stays static, keeps `clone` and is lowered as before.
+
+## The body `rt.start_thread` gets: task.ail's, but a Linux worker is a thread of the C library.
+## Nothing here may allocate from the AIL heap (see `start_pthread`): the attributes and the thread id
+## live in the slot's words of the pool block, as on macOS.
+fn ffi_start_thread(p int, idx int)
+    if target() == 3
+        win_start_thread(p, idx)
+        return
+    base := load64(global(STACKS)) + idx * STACK_SZ
+    k := if target() == 0 then 10 else if target() == 1 then 226 else 74
+    guard := if target() == 2 then 16384 else 4096
+    syscall(k, base, guard, 0, 0, 0, 0)
+    if target() == 2
+        start_pthread(base + guard, idx)
+        return
+    attr := p + P_ATTR + 128 * idx
+    import_call("pthread_attr_init", attr, 0, 0, 0)
+    if import_call("pthread_attr_setstack", attr, base + guard, STACK_SZ - guard, 0) != 0
+        fail(1, 0, 0)
+    if import_call("pthread_create", attr + 64, attr, fn_addr("rt.ffi_thread_entry"), idx) != 0
+        fail(1, 0, 0)
+
+## The start routine on Linux: note where `restart` may reuse the stack (the C library keeps the
+## thread's record above it), then run as a worker.
+fn ffi_thread_entry(idx int) int
+    store64(load64(global(TASKS)) + P_TOP + 8 * idx, sp())
+    worker_main(idx)
+    0
+
+## The body `rt.stack_top` gets: every system's worker has noted its own.
+fn ffi_stack_top(p int, k int) int
+    load64(p + P_TOP + 8 * k)
