@@ -645,6 +645,12 @@ pub struct Vulkan
     ## build nothing (std.gfx3d.133).
     pub keeps int = 2
     shelf List[Sized] = []
+    ## Where factors are named, the memory every size's color, resolved and
+    ## depth pictures share (only one size is drawn at a time), and the pixels
+    ## of the size it was made for.
+    pub shares_pictures bool = false
+    under List[int] = [0, 0, 0]
+    under_size(int, int) = (0, 0)
     texture_layout int
     ## One descriptor set per texture uploaded, after the plain white one that
     ## untextured items use.
@@ -1919,6 +1925,7 @@ fn Vulkan.image(
     samples int,
     usage int,
     aspect int,
+    on int = 0,
 )(int, int, int) ! VulkanError
     a := info(14, 88)
     u32_at(a, 20, 1)
@@ -1938,8 +1945,10 @@ fn Vulkan.image(
     requirements := rec(24)
     unsafe
         vkGetImageMemoryRequirements(self.device, handle, requirements)
-    # DEVICE_LOCAL is 1.
-    memory := allocate(self.device, self.physical, requirements, 1)?
+    # DEVICE_LOCAL is 1. Memory given in `on` is shared and large enough.
+    mut memory := on
+    if memory == 0
+        memory = allocate(self.device, self.physical, requirements, 1)?
     release(requirements)
     unsafe
         check(vkBindImageMemory(self.device, handle, memory, 0), "vkBindImageMemory")?
@@ -2137,7 +2146,7 @@ fn Vulkan.take_up(mut self, set Sized)
         self.settle = made
 
 ## Lets go of the targets of every size kept.
-fn Vulkan.drop_targets(mut self)
+pub fn Vulkan.drop_targets(mut self)
     self.drop_target()
     while self.shelf.len() > 0
         # The pipelines of the newest stay for the next window.
@@ -2156,12 +2165,28 @@ fn Vulkan.drop_targets(mut self)
         if glow != none
             self.glow = glow
 
+## Frees the shared memory, once no picture is on it.
+pub fn Vulkan.drop_under(mut self)
+    for memory in self.under
+        if memory != 0
+            unsafe
+                vkFreeMemory(self.device, memory, 0)
+    self.under = [0, 0, 0]
+    self.under_size = (0, 0)
+
 ## The target of a `w` by `h` frame, made anew when the size is none of those
 ## kept.
 fn Vulkan.sized(mut self, w int, h int) Target ! VulkanError
     if t := self.target
         if t.w == w and t.h == h
             return t
+    # Shared memory is as large as the largest size so far: a wider or taller
+    # one (a window that grew), or a far smaller one, lets every size go.
+    uw, uh := self.under_size
+    if self.shares_pictures and (w > uw or h > uh or w * h * 4 < uw * uh)
+        self.drop_targets()
+        self.drop_under()
+        self.under_size = (w, h)
     mut back := Sized()
     mut found := false
     for i in 0..self.shelf.len()
@@ -2185,12 +2210,12 @@ fn Vulkan.sized(mut self, w int, h int) Target ! VulkanError
         return t
     # Usage: transfer source 1, color attachment 0x10, depth attachment 0x20.
     # Sampled 4 too: bloom reads the color (std.gfx3d.46).
-    c, cm, cv := self.image(w, h, 37, 4, 0x14, 1)?
+    c, cm, cv := self.image(w, h, 37, 4, 0x14, 1, on: self.under[0])?
     # Transfer destination 2 and sampled 4 too: smoothing over frames reads
     # the frame and writes it back (std.gfx3d.70).
-    r, rm, rv := self.image(w, h, 37, 1, 0x17, 1)?
+    r, rm, rv := self.image(w, h, 37, 1, 0x17, 1, on: self.under[1])?
     # Sampled 4 too: ambient occlusion reads the depth (std.gfx3d.45).
-    d, dm, dv := self.image(w, h, 126, 4, 0x24, 2)?
+    d, dm, dv := self.image(w, h, 126, 4, 0x24, 2, on: self.under[2])?
     views := rec(24)
     i64_at(views, 0, cv)
     i64_at(views, 8, rv)
@@ -2209,10 +2234,16 @@ fn Vulkan.sized(mut self, w int, h int) Target ! VulkanError
     release(views)
     # TRANSFER_DST is 2.
     readback := block(self.device, self.physical, w * h * 4, 2, read: true)?
+    # A picture on shared memory has none of its own to free.
+    mut memories := [cm, rm, dm]
+    if self.shares_pictures
+        for k in 0..3
+            self.under[k] = memories[k]
+            memories[k] = 0
     t := Target(
         images: [c, r, d],
         views: [cv, rv, dv],
-        memories: [cm, rm, dm],
+        memories: memories,
         framebuffer: take(cell),
         readback: readback,
         w: w,

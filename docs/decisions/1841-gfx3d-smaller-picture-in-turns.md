@@ -25,16 +25,20 @@ which is a hitch in the very frames that should be quickest.
 
 ## Cost
 
-A named factor keeps one more set of pictures. Counted from the formats on
-Vulkan with no effects on (color and depth of 4 samples, the resolved and
-read-back pictures at the drawn size, the enlarger's three at the shown size),
-not measured: about 78 MB for 1.25 at 1920 by 1080, and 138 MB at 2560 by
-1440. Effects in use add their own pictures. Metal is smaller where color and
-depth stay in tile memory. Nothing is shared between sets.
+On Vulkan every size's color, resolved and depth pictures lie in the same
+memory, as only one size is drawn at a time. A named factor then adds, counted
+from the formats with no effects on and not measured, about 30 MB for 1.25 at
+1920 by 1080 and 54 MB at 2560 by 1440 (read-back pictures and the enlarger's),
+where separate pictures would take 78 and 138. Effects in use add their own
+pictures. Metal shares nothing: its color and depth stay in tile memory where
+it has it.
 
 ## Rejected
 
-- Drawing into a part of the full-size pictures: no memory, but every pass that
-  reads a picture would need its edges, on two GPU APIs.
+- Drawing into a corner of the full-size pictures: no memory and any factor,
+  but every pass that reads a picture (some two dozen shaders in each of SPIR-V
+  and Metal) would need the corner's scale and would have to stop at its edge,
+  where a filtered read takes in the last full frame. Sharing the large
+  pictures' memory gets most of the saving and changes no shader.
 - A rule in the renderer that watches the camera: it cannot tell a cut from a
   turn, and sees the turn a frame late.
