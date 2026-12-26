@@ -2789,6 +2789,43 @@ fn rained(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                     far += 1
         print("rain{if roof then " under a roof" else ""}: {far} of 65536 by over 8 levels {far < 13100}, as bright {(sums[0] - sums[1]).abs() * 100 < sums[1]}")
 
+## Whether the two renderers put the same streak in the same place: a hundred
+## streaks 6 pixels wide, and of the pixels that one of them changes from the
+## dry picture, the share the other changes too.
+fn rain_placed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    cube := gfx3d.box(2.0, 2.0, 2.0)
+    a := gpu.add_mesh(cube)
+    b := cpu.add_mesh(cube)
+    mut changed := List[List[bool]]()
+    for k, mesh in [a, b].enumerate()
+        camera := gfx3d.camera(gfx3d.v3(0.0, 1.5, 4.0), gfx3d.v3(0.0, 1.2, 0.0), 60.0, 1.0)
+        floor := gfx3d.Instance(
+            mesh: mesh,
+            at: gfx3d.v3(0.0, -1.0, -4.0),
+            color: 0x203040,
+            scale: gfx3d.v3(15.0, 0.5, 15.0),
+        )
+        mut scene := gfx3d.scene(camera, [floor], 0x101820)
+        scene.wind = gfx3d.v3(1.0, 0.0, 0.3)
+        scene.time = 1.0
+        dry := if k == 0 then gpu.render(scene, 256, 256)? else cpu.render(scene, 256, 256)?
+        scene.rain = 0.005
+        scene.rain_width = 6.0
+        wet := if k == 0 then gpu.render(scene, 256, 256)? else cpu.render(scene, 256, 256)?
+        changed.push([
+            ((wet.pixel(i % 256, i / 256) >> 24) - (dry.pixel(i % 256, i / 256) >> 24)).abs() > 4
+            for i in 0..65536
+        ])
+    mut both := 0
+    mut sums := [0, 0]
+    for i in 0..65536
+        for k in 0..2
+            if changed[k][i]
+                sums[k] += 1
+        if changed[0][i] and changed[1][i]
+            both += 1
+    print("rain in place: {both} pixels under a streak on both, {sums[0]} on the card, {sums[1]} on the processor {sums[1] > 200 and both * 10 >= sums[1] * 8 and both * 10 >= sums[0] * 8}")
+
 fn main() ! render.RenderError
     mut gpu := render.open_gpu()?
     print(gpu.backend())
@@ -2821,6 +2858,7 @@ fn main() ! render.RenderError
     patched(mut gpu, mut cpu)?
     veiled(mut gpu, mut cpu)?
     rained(mut gpu, mut cpu)?
+    rain_placed(mut gpu, mut cpu)?
     settled(mut gpu, mut cpu)?
     graded(mut gpu, mut cpu)?
     lensed(mut gpu, mut cpu)?
