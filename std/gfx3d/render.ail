@@ -219,6 +219,16 @@ pub fn Renderer.backend(self) str
         return "vulkan"
     "software"
 
+## The graphics card's name as its driver gives it, or `software` for the CPU
+## rasteriser (std.gfx3d.147). To show, and to tell whether a saved level was
+## measured on this card; not to choose a level by.
+pub fn Renderer.card(self) str
+    if device := self.gpu
+        return device.card()
+    if device := self.vk
+        return device.card()
+    "software"
+
 ## Keeps `mesh` and returns the handle an `Instance` names it by. A mesh is
 ## uploaded to the GPU once.
 pub fn Renderer.add_mesh(mut self, mesh gfx3d.Mesh) int
@@ -615,6 +625,124 @@ fn Renderer.ready_for(
                         return RenderError(why: "std.gfx3d.133: cannot make a surface to prepare with")
                     self.render_shared(each, w, h, target)?
     self.prepared = true
+
+## The number in `scenes` of the first one this computer draws `w` by `h` in
+## time (std.gfx3d.147). `scenes` is the game's busiest view, once at each of
+## its levels, the best first; `ms` is the time from one frame to the next,
+## 16.7 for 60 a second. In time means that nine frames in ten take less than
+## `LEVEL_ROOM` of it. The last scene is the answer when none before it is, and
+## on the CPU's renderer. Call it once while loading, after `prepare_all` was
+## given the same scenes; it draws off screen, a second or two at most on a
+## graphics card.
+pub fn Renderer.level_for(
+    mut self,
+    scenes List[gfx3d.Scene],
+    w int,
+    h int,
+    ms float,
+) int ! RenderError
+    requires scenes.len() > 0 and w > 0 and h > 0 and ms > 0.0
+    last := scenes.len() - 1
+    if last == 0 or self.backend() == "software"
+        return last
+    # On Metal frames are made while the one before is drawn, as in a game's
+    # window. Elsewhere a frame off screen is waited for.
+    mut targets := List[metal.Shared]()
+    if self.gpu != none
+        for _ in 0..3
+            made := self.shared(w, h) else break
+            targets.push(made)
+        if targets.len() < 3
+            for target in targets
+                self.unshare(target)
+            return RenderError(why: "std.gfx3d.147: cannot make a surface to measure with")
+    mut found := last
+    mut why := ""
+    unsafe
+        dst := mem.alloc(if targets.len() > 0 then 4 else w * h * 4, 0.to_u8())
+        for i in 0..last
+            fits := self.in_time(
+                scenes[i],
+                w,
+                h,
+                ms * LEVEL_ROOM,
+                if i == 0 then LEVEL_WAKE_MS else 0.0,
+                targets,
+                dst,
+            ) else err
+                why = err.why
+                break
+            if fits
+                found = i
+                break
+        mem.free(dst)
+    if targets.len() > 0
+        # The last frame may still be drawing into one of them.
+        metal.finish(self.under_way())
+        for target in targets
+            self.unshare(target)
+    if why != ""
+        return RenderError(why: why)
+    found
+
+## The part of a frame's time a level may take in `Renderer.level_for`. The
+## rest is for busier views, the game's own work and a laptop that slows down
+## when it is warm.
+pub LEVEL_ROOM := 0.7
+
+## How long a card is given to leave the low clock it rests at.
+LEVEL_WAKE_MS := 200.0
+
+## The frames of a level that are not counted, those that are, and how many of
+## these may be late.
+LEVEL_FIRST := 6
+LEVEL_FRAMES := 30
+LEVEL_LATE := 3
+
+## Whether nine in ten frames of `scene` take at most `limit` ms, after frames
+## for `wake` ms that do not count. It stops at the frame that settles it.
+unsafe fn Renderer.in_time(
+    mut self,
+    scene gfx3d.Scene,
+    w int,
+    h int,
+    limit float,
+    wake float,
+    targets List[metal.Shared],
+    dst *u8,
+) bool ! RenderError
+    mut moving := scene
+    began := time.mono_ns()
+    mut late := 0
+    mut counted := 0
+    mut drawn := 0
+    while counted < LEVEL_FRAMES
+        spent_ms := (time.mono_ns() - began).to_float() / 1.0e6
+        # A card far too slow for the level is not kept at it.
+        counts := spent_ms >= wake
+            and (drawn >= LEVEL_FIRST or drawn >= 2 and spent_ms >= LEVEL_WAKE_MS)
+        start := time.mono_ns()
+        mut took := 0.0
+        if targets.len() > 0
+            self.render_shared(moving, w, h, targets[drawn % targets.len()], ahead: true)?
+            took = (time.mono_ns() - start).to_float() / 1.0e6
+        else
+            self.render_enlarged_to(moving, w, h, w, h, dst)?
+            took = (time.mono_ns() - start).to_float() / 1.0e6
+            # A game's window has one frame drawn while the next is made.
+            if spent := self.last
+                if card := spent.gpu_ms
+                    took = card.max(spent.cpu_ms)
+        drawn += 1
+        moving.time += 1.0 / 60.0
+        if not counts
+            continue
+        counted += 1
+        if took > limit
+            late += 1
+            if late > LEVEL_LATE
+                return false
+    true
 
 ## How many pipelines there are before a frame, or -1 when nobody asked to be
 ## told of late ones.

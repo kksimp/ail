@@ -934,7 +934,7 @@ fn main() !
         report.say("levels: no graphics card to time: {r.refused()}")
         return
     if not memory
-        report.say("levels: {machine()}, {r.backend()}, {w}x{h}")
+        report.say("levels: {machine()}, {r.card()}, {r.backend()}, {w}x{h}")
     r.prepare_shrinks([1.25, 1.5])
     v := village(mut r, w, h)?
     # The surroundings of the levels that do not keep them live. They are
@@ -1021,6 +1021,20 @@ fn main() !
             for _ in 0..12
                 picture = r.render_enlarged(still, w, h, w, h)?
             save("{folder}/level-{level.name}.png", picture)
+        if chosen.len() > 1 and not memory
+            # What a game would be given here (std.gfx3d.147), best first.
+            mut best := List[gfx3d.Level]()
+            mut views := List[gfx3d.Scene]()
+            for i in 0..chosen.len()
+                level := chosen[chosen.len() - 1 - i]
+                best.push(level)
+                views.push(at_level(v, Shown(level: level)))
+            r.prepare_all(views, w, h)?
+            report.say("")
+            for ms in [16.7, 33.3]
+                started := time.mono_ns()
+                got := best[r.level_for(views, w, h, ms)?].name
+                report.say("level_for {ms} ms a frame: {got}, found in {(time.mono_ns() - started) / 1000000} ms")
         mem.free(dst)
     if memory
         return

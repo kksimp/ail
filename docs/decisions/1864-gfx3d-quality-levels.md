@@ -38,7 +38,7 @@ The numbers in the levels are not final: no M2 has run them yet, and what low an
 - **Levels that turn effects on.** Clouds need a picture and probes must be made; a level that names what is not there
   can only fail or guess.
 - **A level chosen by the card's name.** A list grows old, and says nothing about the game or the window's size.
-  Measuring the game's own view is to come (`level_for`).
+  [ADR 1865](1865-gfx3d-level-for.md) measures the game's own view.
 - **Levels that change while playing.** The look jumps and other shaders are needed at once. Late frames are for the
   budget of `std.gfx3d.detail` ([ADR 1815](1815-gfx3d-detail.md)).
 - **Weather, marks or lamps left out on low.** The player would see another world.

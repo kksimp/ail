@@ -4357,3 +4357,42 @@ fn main()
     print(scene.bloom == none)
     print(scene.occlusion == none)
 ```
+
+**std.gfx3d.147** — `renderer.level_for(scenes, w, h, ms)` returns the number of
+the first of `scenes` this computer draws `w` by `h` in time. `scenes` is one
+view of the game at each of its levels, the best first, and `ms` the time from
+one frame to the next, 16.7 for 60 a second.
+
+- Each scene but the last is drawn off screen, its `time` moving on by a
+  sixtieth of a second a frame. The first 200 ms and the first frames of each
+  are not counted. It is in time when at least nine in ten of 30 frames take
+  under `render.LEVEL_ROOM`, 0.7, of `ms`.
+- A frame takes the longer of the card's time and the program's, as in a window
+  where one frame is drawn while the next is made.
+- When none is in time the last is the answer. It is also the answer when there
+  is only one, and on the software renderer, with nothing drawn.
+- What the game does itself in a frame is not in it, `refresh_environment`
+  included.
+
+It is for the loading screen, after `prepare_all` with the same scenes: before
+that, frames wait for shaders. `renderer.card()` is the graphics card's name as
+its driver gives it, or `software`. A game saves it with the level and measures
+again on another card or at another size. *(ADR 1865)*
+
+```ail rules=std.gfx3d.147
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.open()
+    view := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 2.0, 8.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0), [], 0x203040)
+    levels := [gfx3d.ultra(), gfx3d.high(), gfx3d.medium(), gfx3d.low()]
+    mut scenes := List[gfx3d.Scene]()
+    for level in levels
+        mut scene := view
+        scene.at_level(level)
+        scenes.push(scene)
+    r.prepare_all(scenes, 320, 180)?
+    level := levels[r.level_for(scenes, 320, 180, 16.7)?]
+    print("{level.name} on {r.card()}")
+```
