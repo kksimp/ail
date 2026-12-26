@@ -1529,6 +1529,34 @@ fn main()
     print(find(xs, 180, (9).to_u8()))
 ```
 
+**native.vec.16** — A loop that does something at a few elements and goes on may skip the others in vector passes of
+32 bytes of elements. Its quiet turn is the way through the body on which every element test (`==` or `!=` between an
+integer list element or a byte of a `bytes` at `p + a` and a value fixed in the turn, or between two such elements)
+finds no match, or stays equal where only that keeps the loop going. The quiet turn makes only such tests (at most four),
+limit tests `p + a < b`, range tests, and tests that hold for every later `p`; it writes nothing, calls nothing, and
+changes only the counter `p`, by 1. After a quiet turn come two single turns of the element tests alone, then the vector
+loop: while `p + W - 1` is below every limit (`W` elements are 32 bytes), one compare per element test gives how many of
+the elements `p` to `p + W - 1` are quiet, and `p` advances by the smallest count. The loop as written goes on from that
+`p`, so what happens at a hit, the exits, the values and the traps are the scalar loop's. A pass reads only elements the
+limits allow, as in native.vec.15, so none past the last element. A list whose length or place another way through the turn could have changed keeps the loop
+scalar. `AIL_OPT_OFF=vskip` keeps the loops scalar. *(ADR 1870)*
+
+```ail rules=native.vec.16
+fn lines(b bytes) List[int]
+    mut out := List[int]()
+    mut start := 0
+    mut i := 0
+    while i < b.len()
+        if b[i] == 10
+            out.push(i - start)
+            start = i + 1
+        i += 1
+    out
+
+fn main()
+    print(lines("one\ntwo words\n\na line of more than thirty-two bytes, by far\n".to_bytes()))
+```
+
 **native.vec.10** — A counted loop from 0 with no bounds check left (native.bce.1) whose body reads byte `k` of a
 `bytes` `w` as `u8`, and adds to a carried `int` sum the product of its low nibble (`& 15`) and byte `k` of a `bytes` `x`
 read as `i8`, plus the product of its high nibble (`>> 4`) and byte `h + k` of `x` read as `i8`, with `h` fixed in the
