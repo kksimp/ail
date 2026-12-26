@@ -26,7 +26,10 @@
 ## four a metal; `puddles` puts puddles on the wet ground (std.gfx3d.82), `rings` rings
 ## of raindrops in them (std.gfx3d.83), `reflections` makes them mirror
 ## the frame before (std.gfx3d.84), and `cover` keeps the rain off what lies
-## under something (std.gfx3d.85).
+## under something (std.gfx3d.85). `street` mirrors live surroundings
+## (std.gfx3d.136) seen from the eye, one side of 128 pixels
+## drawn before each frame, and prints what the sides took; `streetnear` leaves
+## out what is farther than 30 from it.
 ## With `walkers` as well, 300 props spread over the land walk to and fro in
 ## every frame, as figures in a game do: what stands still is then all that a
 ## renderer can keep from the frame before.
@@ -418,6 +421,12 @@ fn main() ! render.RenderError
                 casts: false,
                 veil: scene.veils.len() - 1,
             ))
+    near_street := extras.contains("streetnear")
+    live := if near_street or extras.contains("street") then r.add_live_environment() else -1
+    if live >= 0
+        scene.reflections = live
+    mut arounds := List[float]()
+    mut sides := List[float]()
     unsafe
         dst := mem.alloc(w * h * 4, 0.to_u8())
         for f in 0..frames + 1
@@ -444,7 +453,17 @@ fn main() ! render.RenderError
                             * (f.to_float() * 0.37 + k.to_float()).sin()
             # As a game does: the scene is kept, and only its camera moves.
             scene.camera = gfx3d.camera(eye, target, 60.0, w.to_float() / h.to_float())
-            spent := frame(mut r, scene, w, h, dst)?
+            begun := time.mono_ns()
+            if live >= 0
+                _ := r.refresh_environment(
+                    live,
+                    scene,
+                    eye,
+                    reach: if near_street then 30.0 else 300.0,
+                )?
+            besides := (time.mono_ns() - begun).to_float() / 1000000.0
+            sides.push(besides)
+            spent := frame(mut r, scene, w, h, dst)? + besides
             most = most.max(held_mb())
             if f == 0
                 first = spent
@@ -457,6 +476,10 @@ fn main() ! render.RenderError
                 copies.push(times.copy_ms else 0.0)
                 draws += times.draws
                 triangles += times.triangles
+                if live >= 0
+                    arounds.push(times.around_ms else 0.0)
+        if live >= 0
+            print("live surroundings: a side took the gpu {middle(arounds, 0.5):.2} ms a frame, which the frame's gpu time leaves out, and the call {middle(sides, 0.5):.2} ms")
         print("first frame (hands over every mesh and picture): {first:.1} ms")
         print("frame on the clock: middle {middle(walls, 0.5):.2} ms, 95th in 100 {middle(walls, 0.95):.2}, worst {middle(walls, 1.0):.2}")
         print("renderer: cpu {mean(cpus):.2} ms, gpu {mean(gpus):.2} ms, {draws / frames} draws, {triangles / frames} triangles a frame")

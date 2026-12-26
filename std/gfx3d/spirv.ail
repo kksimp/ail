@@ -937,6 +937,18 @@ fn mesh_fragment(
                 thrice(mut m, b, lamps.puddle),
             ])])
     if lit and mirrors
+        # What a live environment is mirrored by, gfx3d.live_gloss.
+        lamps.dry_gloss = emit(mut m, 169, b.float_t, [
+            emit(mut m, 186, d.bool_t, [shine, b.zero]),
+            gloss,
+            b.zero,
+        ])
+        if lamps.material
+            lamps.dry_gloss = emit(mut m, 169, b.float_t, [
+                lamps.mat_on,
+                material_gloss(mut m, b, lamps, glsl),
+                lamps.dry_gloss,
+            ])
         # Rain (std.gfx3d.49, gfx3d.soaked): the block's flags.w is the wetness.
         flags := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [lamps.frame, b.c1])])
         mut wetness := emit(mut m, 12, b.float_t, [
@@ -1834,6 +1846,8 @@ struct Lamps
     ## color, and the numbers MATERIAL_SMOOTHEST, MATERIAL_WET, 0.0001, 0.04,
     ## -9.28, 0.0425, 0.0275, 1.04, 0.572, 0.022, 0.01, 64.0 and 2.0.
     material bool = false
+    ## gfx3d.live_gloss at this pixel.
+    dry_gloss int = 0
     mat_on int = 0
     mat_metal int = 0
     mat_rough int = 0
@@ -1928,6 +1942,8 @@ struct Lamps
     cube List[int]
     ## The cube the sky shows (std.gfx3d.57).
     back_cube int
+    ## gfx3d.LIVE_SCALE.
+    live_more int
     ## 1 / 255, for `through` (std.gfx3d.55).
     leaf int
     ## Shadows from lamps (std.gfx3d.58): a pointer to a float of the function,
@@ -1988,6 +2004,7 @@ fn lamp_ids(mut m Module) Lamps
         sky: [m.id() for _ in 0..7],
         cube: [m.id() for _ in 0..5],
         back_cube: m.id(),
+        live_more: m.id(),
         leaf: m.id(),
         f_float: m.id(),
         cast: [m.id() for _ in 0..4],
@@ -2159,6 +2176,7 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
     m.op(59, [l.cube[2], l.back_cube, 0])
     # 1 / 64 as bits.
     m.op(43, [b.float_t, l.cube[4], 0x3C800000])
+    m.op(43, [b.float_t, l.live_more, float_bits32(gfx3d.LIVE_SCALE)])
     # 1 / 255 as bits.
     m.op(43, [b.float_t, l.leaf, 0x3B808081])
     m.op(32, [l.frame_ptr, 2, l.frame_t])
@@ -3480,8 +3498,26 @@ fn lamp_light(
     behind := thrice(mut m, b, backdrop)
     seen_way := emit(mut m, 12, b.v3, [glsl, 46, back_way, emit(mut m, 127, b.v3, [sight]), behind])
     around := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, l.nth[8]])])
-    last := emit(mut m, 81, b.float_t, [around, 0])
-    held := emit(mut m, 12, b.float_t, [glsl, 43, gloss_seen, b.zero, emit(
+    # A quarter more than the copy's number says that the pictures are a live
+    # environment's, a half more that they hold gfx3d.LIVE_RANGE
+    # (std.gfx3d.136). Floor is 8 and Fract 10.
+    last_seen := emit(mut m, 81, b.float_t, [around, 0])
+    last := emit(mut m, 12, b.float_t, [glsl, 8, last_seen])
+    over := emit(mut m, 12, b.float_t, [glsl, 10, last_seen])
+    brighter := emit(mut m, 169, b.float_t, [
+        emit(mut m, 186, d.bool_t, [over, l.half]),
+        l.live_more,
+        b.one,
+    ])
+    # Where nothing gets wet the gloss is dry as it is.
+    mut gloss_by := gloss_seen
+    if l.dry_gloss != 0
+        gloss_by = emit(mut m, 169, b.float_t, [
+            emit(mut m, 186, d.bool_t, [over, b.zero]),
+            l.dry_gloss,
+            gloss_seen,
+        ])
+    held := emit(mut m, 12, b.float_t, [glsl, 43, gloss_by, b.zero, emit(
         mut m,
         133,
         b.float_t,
@@ -3493,11 +3529,9 @@ fn lamp_light(
         emit(mut m, 12, b.float_t, [glsl, 40, last, b.zero]),
     ])
     sharp := emit(mut m, 133, b.float_t, [copy, emit(mut m, 131, b.float_t, [b.one, backdrop])])
-    mirror_shown := emit(mut m, 88, b.v4, [
-        emit(mut m, 61, l.cube[1], [l.cube[3]]),
-        seen_way,
-        2,
-        sharp,
+    mirror_shown := emit(mut m, 142, b.v4, [
+        emit(mut m, 88, b.v4, [emit(mut m, 61, l.cube[1], [l.cube[3]]), seen_way, 2, sharp]),
+        brighter,
     ])
     # The sky's own cube, which `reflections` leaves as it is (std.gfx3d.57).
     mut shown := mirror_shown
@@ -3565,11 +3599,14 @@ fn lamp_light(
         m.op(247, [bounce_done, 0])
         m.op(250, [lighting, bounce_work, bounce_done])
         m.op(248, [bounce_work])
-        soft := emit(mut m, 88, b.v4, [
-            emit(mut m, 61, l.cube[1], [l.cube[3]]),
-            unit,
-            2,
-            emit(mut m, 12, b.float_t, [glsl, 40, last, b.zero]),
+        soft := emit(mut m, 142, b.v4, [
+            emit(mut m, 88, b.v4, [
+                emit(mut m, 61, l.cube[1], [l.cube[3]]),
+                unit,
+                2,
+                emit(mut m, 12, b.float_t, [glsl, 40, last, b.zero]),
+            ]),
+            brighter,
         ])
         soft_rgb := decoded(mut m, b, d, l, glsl, emit(mut m, 79, b.v3, [soft, soft, 0, 1, 2]))
         m.op(62, [l.bounced, emit(mut m, 142, b.v3, [soft_rgb, bounce])])
@@ -6104,6 +6141,23 @@ pub fn bloom_blur_fragment_words() List[int]
             weights[k],
         ])])
     m.op(62, [c.out_c, sum])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)
+
+## The fragment shader that writes the texel under each pixel of the picture
+## at set 0, binding 0. The pipeline's blending mixes it with what is there: a
+## live environment on its way to the round drawn last (std.gfx3d.136).
+pub fn around_fragment_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    c := crease_start(mut m, entry, false)
+    m.op(54, [c.void_t, entry, 0, c.fn_t])
+    m.op(248, [m.id()])
+    at := emit(mut m, 61, c.v4, [c.coord])
+    x := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 0])])
+    y := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 1])])
+    m.op(62, [c.out_c, crease_texel(mut m, c, false, x, y)])
     m.op(253, [])
     m.op(56, [])
     finish(m)

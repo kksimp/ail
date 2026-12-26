@@ -575,9 +575,12 @@ SHADERS := """
         // A sky's light: less of it from below (std.gfx3d.44).
         lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share);
         // The surroundings' light from where the surface faces
-        // (std.gfx3d.60): extra.x is how much, sky.z their blurriest copy.
+        // (std.gfx3d.60): extra.x is how much, sky.z their blurriest copy, and
+        // a half more when they hold gfx3d.LIVE_RANGE (std.gfx3d.136):
+        // 2.5733295 is gfx3d.LIVE_SCALE.
         if ((fx_set & 8) != 0 && f.extra.x > 0.0 && f.sky.z >= 0.0) \{
-            float3 soft = around.sample(smooth, n, level(f.sky.z)).rgb;
+            float3 soft = around.sample(smooth, n, level(floor(f.sky.z))).rgb;
+            if (f.sky.z - floor(f.sky.z) > 0.4) soft *= 2.5733295;
             if (f.haze.w > 0.5) soft = pow(soft, float3(2.2));
             lit += soft * f.extra.x;
         }
@@ -598,6 +601,12 @@ SHADERS := """
         } else if ((maps & 2) != 0) \{
             shine *= 1.0 - roughness;
             gloss = 1.0 + (gloss - 1.0) * (1.0 - roughness);
+        }
+        // What a live environment is mirrored by: gfx3d.live_gloss.
+        float dry = shine > 0.0 ? gloss : 0.0;
+        if (material) \{
+            float dry_a = max(coarse, 0.089) * max(coarse, 0.089);
+            dry = clamp(2.0 / (dry_a * dry_a) - 2.0, 0.0, 64.0);
         }
         // Rain (std.gfx3d.49, gfx3d.soaked): sky.y is the wetness.
         wet = (fx_set & 512) != 0 ? min(max(f.sky.y, 0.0), 1.0) * open * min(max(n.y, 0.0), 1.0) : 0.0;
@@ -739,8 +748,10 @@ SHADERS := """
                 if (f.sky.z >= 0.0) \{
                     // Surroundings stand in for the two colors (std.gfx3d.50), at
                     // the copy gfx3d.mirror_level names, in linear light under a grade.
-                    float dull = 1.0 - min(max(gloss, 0.0), 64.0) / 64.0;
-                    seen_sky = around.sample(smooth, n * (2.0 * facing_eye) - sight, level(dull * dull * f.sky.z)).rgb;
+                    // A live environment (std.gfx3d.136) has a quarter or more over it.
+                    float dull = 1.0 - min(max(f.sky.z > floor(f.sky.z) ? dry : gloss, 0.0), 64.0) / 64.0;
+                    seen_sky = around.sample(smooth, n * (2.0 * facing_eye) - sight, level(dull * dull * floor(f.sky.z))).rgb;
+                    if (f.sky.z - floor(f.sky.z) > 0.4) seen_sky *= 2.5733295;
                     if (f.haze.w > 0.5) seen_sky = pow(seen_sky, float3(2.2));
                 }
                 if ((fx_set & 8192) != 0 && veil == 0 && f.glass[4].x > 0.0 && facing_eye > 0.0) \{
@@ -1100,6 +1111,18 @@ SHADERS := """
         float3 pushed = (colored - float3(0.5)) * l.how.x + float3(0.5);
         float3 done = clamp(pushed * dim, float3(0.0), float3(1.0));
         return float4(swap ? done.zyx : done, now.w);
+    }
+    // A side of a live environment (std.gfx3d.136), kept turned left to right;
+    // the frame, drawn with blue first, is taken as red first. how.x is its size.
+    fragment float4 side_f(float4 pos [[position]], constant float4& how [[buffer(0)]],
+                           texture2d<float> frame [[texture(0)]]) \{
+        float4 now = frame.read(uint2(int(how.x) - 1 - int(pos.x), int(pos.y)));
+        return float4(now.zyx, 1.0);
+    }
+    // Picture how.x of the twelve, with how much of it counts as its alpha.
+    fragment float4 around_f(float4 pos [[position]], constant float4& how [[buffer(0)]],
+                             texture2d_array<float> sides [[texture(0)]]) \{
+        return float4(sides.read(uint2(int(pos.x), int(pos.y)), uint(how.x)).xyz, how.y);
     }
     // Depth of field (std.gfx3d.79), as std.gfx3d.soft has it in `focused`:
     // l is gfx3d.Scene.focus_block, the curve from a depth to a distance,
@@ -1655,7 +1678,7 @@ pub struct Metal
     ## What the last frame cost, without its counts (std.gfx3d.29).
     pub timings gfx3d.Timings?
     ## What leaves out the items hidden behind solid boxes (std.gfx3d.78).
-    pub hider gfx3d.Hider
+    pub hider List[gfx3d.Hider]
     ## Each shader's pipelines (std.gfx3d.41): solid, see-through, then the
     ## same two for meshes that bend.
     painted List[List[int]] = []
@@ -1727,7 +1750,9 @@ pub struct Metal
     lamps_now List[gfx3d.PointLight] = []
     ## Where the items were and what their records held, kept between frames
     ## (`Scene.place`, `Scene.plan_kept`).
-    places gfx3d.Places
+    # Of the frame being drawn, then of the other view (`step_aside`): two that
+    # change places, because a copy of either is a copy for every item.
+    places List[gfx3d.Places]
     # The frame's items that can be drawn, in drawing order, and those of them in sight: kept, so that a
     # frame fills them again without growing two lists of a large scene from nothing.
     order List[int]
@@ -1777,7 +1802,7 @@ pub struct Metal
     ## lamp's while nothing changes within its reach (`Scene.held_lamps`), and
     ## how many were kept in the last frame. Then the pipeline and depth state
     ## that empty a square beside kept ones, and `AIL_3D_LAMP_KEEP=0`.
-    lamp_keep gfx3d.LampKeep
+    lamp_keep List[gfx3d.LampKeep]
     lamps_kept int = 0
     wipe_pso int = 0
     wipe_depth int = 0
@@ -1795,6 +1820,14 @@ pub struct Metal
     spare_flakes int = 0
     spare_flake_bytes int = 0
     flight_cost gfx3d.Timings? = none
+    ## The live environments' pictures by handle (std.gfx3d.136), the pipelines
+    ## that keep a side and fade what is shown, what drawing a side keeps apart
+    ## from the game's own frame, and what the last side took the GPU.
+    rounds Map[int, int] = Map[int, int]()
+    round_psos List[int] = []
+    aside Aside
+    pub side_ms float? = 0.0
+    pub side_drawn bool = false
 
 ## The address in `p`. `memmove` returns its first argument, and with no bytes
 ## to move touches nothing; reading the address back from a `mem` block took a
@@ -2311,15 +2344,16 @@ pub fn open() Metal ! MetalError
         slices: Map[int, List[int]](),
         samplers: [sampler(device, n) for n in [1, 2, 4, 8, 16]],
         timings: none,
-        hider: gfx3d.hider(),
+        hider: [gfx3d.hider(), gfx3d.hider()],
         hot: hot(),
         spare: pool(),
         time_from: msg0(ns_string("GPUStartTime"), "retain"),
         time_to: msg0(ns_string("GPUEndTime"), "retain"),
-        places: gfx3d.Places(),
+        places: [gfx3d.Places(), gfx3d.Places()],
         order: [],
         seen: [],
-        lamp_keep: gfx3d.LampKeep(),
+        lamp_keep: [gfx3d.LampKeep(), gfx3d.LampKeep()],
+        aside: Aside(),
         clocks: (env.get("AIL_3D_CLOCKS") else "") != "",
         keeps_lamps: (env.get("AIL_3D_LAMP_KEEP") else "") != "0",
         sets: (env.get("AIL_3D_SETS") else "") != "0",
@@ -2879,7 +2913,7 @@ fn Metal.load(mut self, meshes List[gfx3d.Mesh])
 ## not yet uploaded is left for the next frame.
 pub fn Metal.replace(mut self, handle int, mesh gfx3d.Mesh)
     self.land()
-    self.lamp_keep.forget()
+    self.lamp_keep[0].forget()
     if handle < 0 or handle >= self.loaded.len()
         # One on its way starts again, from the mesh it is now.
         if found := self.coming
@@ -2895,7 +2929,7 @@ pub fn Metal.replace(mut self, handle int, mesh gfx3d.Mesh)
         return
     self.loaded[handle] = buffers_of(self.device, mesh)
     # Its box may differ: every item is placed again.
-    self.places.from.clear()
+    self.places[0].from.clear()
 
 ## A texture holding `tex` and all its sizes.
 fn upload(device int, tex gfx3d.Texture) int
@@ -2943,6 +2977,9 @@ fn upload_cube(device int, tex gfx3d.Texture) int
         1,
     )
     msg1(desc, "setMipmapLevelCount:", tex.levels.len())
+    if tex.live
+        # Drawn on too (std.gfx3d.136): shader read 1, render target 4.
+        msg1(desc, "setUsage:", 5)
     made := msg1(device, "newTextureWithDescriptor:", desc)
     if made == 0
         return 0
@@ -3066,7 +3103,7 @@ fn Metal.load_textures(mut self, textures List[gfx3d.Texture]) ! MetalError
 ## yet uploaded is left for the next frame.
 pub fn Metal.replace_texture(mut self, handle int, tex gfx3d.Texture)
     self.land()
-    self.lamp_keep.forget()
+    self.lamp_keep[0].forget()
     at := handle + 1
     if at <= 0 or at >= self.textures.len()
         return
@@ -3075,6 +3112,9 @@ pub fn Metal.replace_texture(mut self, handle int, tex gfx3d.Texture)
         for slice in held
             msg0(slice, "release")
         self.slices.remove(at)
+    if pictures := self.rounds.get(handle)
+        msg0(pictures, "release")
+        self.rounds.remove(handle)
     self.textures[at] = upload(self.device, tex)
     self.chosen[at] = self.sampler_for(tex.anisotropy)
     self.keep_slices(at, tex)
@@ -3474,9 +3514,10 @@ fn Metal.encode_map(
         msg1(wipe_desc, "setDepthWriteEnabled:", 1)
         self.wipe_depth = msg1(self.device, "newDepthStencilStateWithDescriptor:", wipe_desc)
         msg0(wipe_desc, "release")
-    if self.map == 0
+    if self.map_pso == 0
         self.map_pso = depth_pipeline(self.device, self.library, false)?
         self.map_cut_pso = depth_pipeline(self.device, self.library, true)?
+    if self.map == 0
         desc := msg4(
             class_of("MTLTextureDescriptor"),
             "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
@@ -3609,7 +3650,14 @@ fn flat_pipeline(
     if main
         # Drawn inside the frame's main pass, which has a depth buffer.
         msg1(desc, "setDepthAttachmentPixelFormat:", 252)
-    if blend > 0
+    if blend == 3
+        # By the alpha the shader writes: source alpha 4, one minus it 5.
+        msg1(first, "setBlendingEnabled:", 1)
+        msg1(first, "setSourceRGBBlendFactor:", 4)
+        msg1(first, "setDestinationRGBBlendFactor:", 5)
+        msg1(first, "setSourceAlphaBlendFactor:", 0)
+        msg1(first, "setDestinationAlphaBlendFactor:", 1)
+    elif blend > 0
         msg1(first, "setBlendingEnabled:", 1)
         # MTLBlendFactor: zero 0, one 1, destination color 6, one minus it 7:
         # added light counts by what the frame lacks of white. The alpha stays.
@@ -4334,6 +4382,7 @@ fn Metal.run(
     dst *u8,
     enlarge bool = false,
     ahead bool = false,
+    side gfx3d.LiveSide? = none,
 ) ! MetalError
     swap := target == 0
     # At most one frame is under way. A frame that is itself handed over
@@ -4341,7 +4390,9 @@ fn Metal.run(
     # buffers, and waits for it only once it is handed over itself; any other
     # frame waits first. So does one whose exposure follows the frames
     # (std.gfx3d.77): it starts from what the last one measured.
-    if not ahead or target == 0 or scene.adapting() != none
+    # A side of a live environment has buffers and a frame under way of its
+    # own (`step_aside`).
+    if not ahead or (target == 0 and side == none) or scene.adapting() != none
         self.settle()?
     self.turn_buffers()
     start := time.mono_ns()
@@ -4354,7 +4405,7 @@ fn Metal.run(
     if t := scene.mirrored()
         if t >= 0 and t < textures.len() and textures[t].cube and t + 1 < self.textures.len()
             around = self.textures[t + 1]
-            last_copy = textures[t].blurriest().to_float()
+            last_copy = textures[t].last_copy()
     # What the sky shows stays `environment` (std.gfx3d.57).
     mut behind := around
     if t := scene.environment
@@ -4445,21 +4496,21 @@ fn Metal.run(
     bent := [mesh.joints > 0 for mesh in self.loaded]
     # Kept from frame to frame: only what moved is placed again, and the
     # records of what stood still are copied (`Scene.plan_kept`).
-    scene.place(mut self.places, boxes, bent)
+    scene.place(mut self.places[0], boxes, bent)
     shadows := scene.light.shadows
     if shadows
-        scene.reach(mut self.places, meshes)
-    spans := if shadows then self.places.reach else none
+        scene.reach(mut self.places[0], meshes)
+    spans := if shadows then self.places[0].reach else none
     c1 := time.mono_ns()
     self.seen.clear()
-    self.places.seen_into(mut self.seen, self.order, scene.camera.sight())
+    self.places[0].seen_into(mut self.seen, self.order, scene.camera.sight())
     # Shadows are planned from `self.order`: a hidden item still casts one.
-    self.hider.hide(scene, mut self.seen, self.places, meshes)
-    casters := scene.casters(self.order, boxes, bent, placed: self.places, spans: spans)
+    self.hider[0].hide(scene, mut self.seen, self.places[0], meshes)
+    casters := scene.casters(self.order, boxes, bent, placed: self.places[0], spans: spans)
     self.lamps_now = scene.lamps_in_order()
     if shadows and self.keeps_lamps
         # A lamp that still casts keeps its squares of the map.
-        self.lamps_now = self.lamp_keep.settled(self.lamps_now, scene.lamp_shadows())
+        self.lamps_now = self.lamp_keep[0].settled(self.lamps_now, scene.lamp_shadows())
     if scene.many()
         self.hold_many(scene.lamp_limit())
     # A lamp's squares of the shadow map are kept while nothing changes
@@ -4467,8 +4518,8 @@ fn Metal.run(
     mut lamps_held := List[bool]()
     if shadows and self.keeps_lamps
         lamps_held = scene.held_lamps(
-            mut self.lamp_keep,
-            self.places,
+            mut self.lamp_keep[0],
+            self.places[0],
             self.order,
             self.lamps_now,
             self.loaded.len(),
@@ -4476,11 +4527,11 @@ fn Metal.run(
         )
     else
         # What moves now is not followed.
-        self.lamp_keep.forget()
-        self.lamp_keep.faces = []
+        self.lamp_keep[0].forget()
+        self.lamp_keep[0].faces = []
     self.lamps_kept = lamps_held.count(|h| h)
     plan := scene.plan_kept(
-        mut self.places,
+        mut self.places[0],
         self.order,
         self.seen,
         [mesh.joints for mesh in self.loaded],
@@ -4498,16 +4549,16 @@ fn Metal.run(
     lm := if shadows then scene.light_matrix(
         meshes,
         boxes: boxes,
-        placed: self.places,
+        placed: self.places[0],
         spans: spans,
     ) else gfx3d.identity()
-    squares := scene.shadow_squares(lm, meshes, boxes: boxes, placed: self.places, spans: spans)
+    squares := scene.shadow_squares(lm, meshes, boxes: boxes, placed: self.places[0], spans: spans)
     slots := gfx3d.shadow_slots(squares, flip: true)
     # The shadow map has its own command buffer, so that its GPU time is known.
     mut first_command := command
     if shadows
         first_command = msg0(self.queue, "commandBuffer")
-        self.encode_map(first_command, scene, squares, slots, plan, faces: self.lamp_keep.faces)?
+        self.encode_map(first_command, scene, squares, slots, plan, faces: self.lamp_keep[0].faces)?
         msg0(first_command, "commit")
     c4 := time.mono_ns()
     mut enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
@@ -4780,10 +4831,12 @@ fn Metal.run(
         copy := msg0(command, "blitCommandEncoder")
         msg2(copy, "copyFromTexture:toTexture:", shown, target)
         msg0(copy, "endEncoding")
+    if to := side
+        self.encode_side(command, to, shown)
     prepared := time.mono_ns()
     if self.clocks
         ms := |a int, b int| "{(b - a).to_float() / 1000000.0:.2}"
-        io.eprint("std.gfx3d clocks, ms: sizing and passes {ms(start, c0)}, places and light {ms(c0, c1)}, plan {ms(c1, c2)}, handing over records {ms(c2, c3)}, shadow map {ms(c3, c4)}, recording {ms(c4, prepared)}, lamps kept {self.lamps_kept} of {lamps_held.len()} {self.lamp_keep.why}, their sides drawn {self.lamp_keep.faces}")
+        io.eprint("std.gfx3d clocks, ms: sizing and passes {ms(start, c0)}, places and light {ms(c0, c1)}, plan {ms(c1, c2)}, handing over records {ms(c2, c3)}, shadow map {ms(c3, c4)}, recording {ms(c4, prepared)}, lamps kept {self.lamps_kept} of {lamps_held.len()} {self.lamp_keep[0].why}, their sides drawn {self.lamp_keep[0].faces}")
     msg0(command, "commit")
     # Kept past the frame's autorelease pool, until `settle`.
     kept := msg0(command, "retain")
@@ -4807,7 +4860,7 @@ fn Metal.run(
     )
     if before != ""
         return MetalError(why: before)
-    if ahead and target != 0
+    if ahead and (target != 0 or side != none)
         # The frame is under way (std.gfx3d.64): whoever shows the surface
         # waits for `under_way()` first.
         return
@@ -4836,6 +4889,294 @@ fn Metal.run(
             mut timed := found
             timed.copy_ms = (time.mono_ns() - copying).to_float() / 1000000.0
             self.timings = timed
+
+# ---- Live environments (std.gfx3d.136) ----
+
+## What a side of a live environment is drawn with instead of the game's own:
+## the pictures of its size, the buffers a frame fills and what is kept from
+## frame to frame, so that the frame before and after it do not notice and
+## none waits for the other.
+struct Aside
+    map int = 0
+    color int = 0
+    resolved int = 0
+    zbuffer int = 0
+    tile_color int = 0
+    tile_depth int = 0
+    w int = 0
+    h int = 0
+    instances int = 0
+    instance_bytes int = 0
+    flakes int = 0
+    flake_bytes int = 0
+    bones int = 0
+    bone_bytes int = 0
+    spare_instances int = 0
+    spare_instance_bytes int = 0
+    spare_bones int = 0
+    spare_bone_bytes int = 0
+    spare_flakes int = 0
+    spare_flake_bytes int = 0
+    many int = 0
+    many_for List[gfx3d.PointLight] = []
+    deep int = 0
+    shares int = 0
+    half_shares int = 0
+    air int = 0
+    haze int = 0
+    glows List[int] = []
+    graded int = 0
+    lensed int = 0
+    streaks int = 0
+    kept List[int] = []
+    kept_deep int = 0
+    kept_turn int = -1
+    kept_vp gfx3d.Mat4? = none
+    smooth_count int = 0
+    glass int = 0
+    glass_deep int = 0
+    glass_vp gfx3d.Mat4? = none
+    meter_how gfx3d.Adapt? = none
+    eye_used float = 1.0
+    flight int = 0
+    flight_first int = 0
+    flight_cost gfx3d.Timings? = none
+    timings gfx3d.Timings? = none
+    lamps_kept int = 0
+
+## Swaps the game's own state with that of the sides.
+fn Metal.step_aside(mut self)
+    was := self.aside
+    self.aside = Aside(
+        map: self.map,
+        color: self.color,
+        resolved: self.resolved,
+        zbuffer: self.zbuffer,
+        tile_color: self.tile_color,
+        tile_depth: self.tile_depth,
+        w: self.w,
+        h: self.h,
+        instances: self.instances,
+        instance_bytes: self.instance_bytes,
+        flakes: self.flakes,
+        flake_bytes: self.flake_bytes,
+        bones: self.bones,
+        bone_bytes: self.bone_bytes,
+        spare_instances: self.spare_instances,
+        spare_instance_bytes: self.spare_instance_bytes,
+        spare_bones: self.spare_bones,
+        spare_bone_bytes: self.spare_bone_bytes,
+        spare_flakes: self.spare_flakes,
+        spare_flake_bytes: self.spare_flake_bytes,
+        many: self.many,
+        many_for: self.many_for,
+        deep: self.deep,
+        shares: self.shares,
+        half_shares: self.half_shares,
+        air: self.air,
+        haze: self.haze,
+        glows: self.glows,
+        graded: self.graded,
+        lensed: self.lensed,
+        streaks: self.streaks,
+        kept: self.kept,
+        kept_deep: self.kept_deep,
+        kept_turn: self.kept_turn,
+        kept_vp: self.kept_vp,
+        smooth_count: self.smooth_count,
+        glass: self.glass,
+        glass_deep: self.glass_deep,
+        glass_vp: self.glass_vp,
+        meter_how: self.meter_how,
+        eye_used: self.eye_used,
+        flight: self.flight,
+        flight_first: self.flight_first,
+        flight_cost: self.flight_cost,
+        timings: self.timings,
+        lamps_kept: self.lamps_kept,
+    )
+    self.map = was.map
+    self.color = was.color
+    self.resolved = was.resolved
+    self.zbuffer = was.zbuffer
+    self.tile_color = was.tile_color
+    self.tile_depth = was.tile_depth
+    self.w = was.w
+    self.h = was.h
+    self.instances = was.instances
+    self.instance_bytes = was.instance_bytes
+    self.flakes = was.flakes
+    self.flake_bytes = was.flake_bytes
+    self.bones = was.bones
+    self.bone_bytes = was.bone_bytes
+    self.spare_instances = was.spare_instances
+    self.spare_instance_bytes = was.spare_instance_bytes
+    self.spare_bones = was.spare_bones
+    self.spare_bone_bytes = was.spare_bone_bytes
+    self.spare_flakes = was.spare_flakes
+    self.spare_flake_bytes = was.spare_flake_bytes
+    self.many = was.many
+    self.many_for = was.many_for
+    self.deep = was.deep
+    self.shares = was.shares
+    self.half_shares = was.half_shares
+    self.air = was.air
+    self.haze = was.haze
+    self.glows = was.glows
+    self.graded = was.graded
+    self.lensed = was.lensed
+    self.streaks = was.streaks
+    self.kept = was.kept
+    self.kept_deep = was.kept_deep
+    self.kept_turn = was.kept_turn
+    self.kept_vp = was.kept_vp
+    self.smooth_count = was.smooth_count
+    self.glass = was.glass
+    self.glass_deep = was.glass_deep
+    self.glass_vp = was.glass_vp
+    self.meter_how = was.meter_how
+    self.eye_used = was.eye_used
+    self.flight = was.flight
+    self.flight_first = was.flight_first
+    self.flight_cost = was.flight_cost
+    self.timings = was.timings
+    self.lamps_kept = was.lamps_kept
+    self.places.swap(0, 1)
+    self.hider.swap(0, 1)
+    self.lamp_keep.swap(0, 1)
+
+## Turns leaving out hidden items on or off (std.gfx3d.78), for sides too.
+pub fn Metal.turn_hiding(mut self, on bool)
+    self.hider[0].turn(on)
+    self.hider[1].turn(on)
+
+## Draws `scene`, a side of a live environment `size` pixels wide, into the
+## pictures of `to` and fades what is shown. `side_drawn` is
+## false, with nothing drawn, while
+## the environment's own picture is not on the GPU yet. The side is handed
+## over and not waited for; `side_ms` is what the one before it took.
+pub fn Metal.draw_side(
+    mut self,
+    meshes List[gfx3d.Mesh],
+    textures List[gfx3d.Texture],
+    scene gfx3d.Scene,
+    size int,
+    to gfx3d.LiveSide,
+) ! MetalError
+    self.side_drawn = false
+    self.load_textures(textures)?
+    if to.handle + 1 >= self.textures.len()
+        return
+    unsafe
+        frame_pool := objc_autoreleasePoolPush()
+        self.hold_round(to.handle, size) else err
+            objc_autoreleasePoolPop(frame_pool)
+            return err
+        self.step_aside()
+        mut why := ""
+        self.run(meshes, textures, scene, size, size, 0, mem.null(), ahead: true, side: to) else err
+            why = err.why
+        self.side_ms = if t := self.timings then t.gpu_ms else 0.0
+        self.step_aside()
+        objc_autoreleasePoolPop(frame_pool)
+        if why != ""
+            return MetalError(why: why)
+    self.side_drawn = true
+
+## Makes the twelve pictures behind the live environment `handle`, the round
+## being drawn and the last whole one in turns, and the pipelines that fill
+## and show them, once.
+fn Metal.hold_round(mut self, handle int, size int) ! MetalError
+    if self.round_psos.len() == 0
+        # MTLPixelFormatRGBA8Unorm is 70.
+        self.round_psos = [
+            flat_pipeline(self.device, self.library, "side_f", 70, 1, 0)?,
+            flat_pipeline(self.device, self.library, "around_f", 70, 1, 3)?,
+        ]
+    if _ := self.rounds.get(handle)
+        return
+    desc := msg4(
+        class_of("MTLTextureDescriptor"),
+        "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+        70,
+        size,
+        size,
+        0,
+    )
+    # MTLTextureType2DArray is 3; usage: shader read 1, render target 4;
+    # MTLStorageModePrivate is 2.
+    msg1(desc, "setTextureType:", 3)
+    msg1(desc, "setArrayLength:", gfx3d.LIVE_SIDES * 2)
+    msg1(desc, "setUsage:", 5)
+    msg1(desc, "setStorageMode:", 2)
+    made := msg1(self.device, "newTextureWithDescriptor:", desc)
+    if made == 0
+        return MetalError(why: "std.gfx3d.136: cannot make the pictures of a live environment")
+    self.rounds[handle] = made
+
+## Draws the picture-wide triangle with `pso` into the slice `slice` of
+## `target`, reading `from`: `load` 1 takes up what is there.
+fn over_slice(
+    spare int,
+    command int,
+    pso int,
+    target int,
+    slice int,
+    load int,
+    from int,
+    values List[float],
+)
+    desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
+    first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+    msg1(first, "setTexture:", target)
+    msg1(first, "setSlice:", slice)
+    msg1(first, "setLoadAction:", load)
+    msg1(first, "setStoreAction:", 1)
+    enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
+    msg1(enc, "setRenderPipelineState:", pso)
+    msg2(enc, "setFragmentTexture:atIndex:", from, 0)
+    unsafe
+        held := pool_take(spare, values.len() * 4)
+        put_floats(held, values)
+        msg3(enc, "setFragmentBytes:length:atIndex:", address(held), values.len() * 4, 0)
+        pool_give(spare, held, values.len() * 4)
+    msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
+    msg0(enc, "endEncoding")
+
+## After a side's last encoder: keeps the frame in `drawn`, turned left to
+## right as `cube_camera` asks, as the side `to` names, and fades what is
+## shown.
+fn Metal.encode_side(self, command int, to gfx3d.LiveSide, drawn int)
+    pictures := self.rounds.get(to.handle) else return
+    shown := self.textures[to.handle + 1]
+    size := self.w.to_float()
+    over_slice(
+        self.spare,
+        command,
+        self.round_psos[0],
+        pictures,
+        to.half * gfx3d.LIVE_SIDES + to.side,
+        0,
+        drawn,
+        [size, 0.0, 0.0, 0.0],
+    )
+    if to.much <= 0.0
+        return
+    for n in 0..gfx3d.LIVE_SIDES
+        over_slice(
+            self.spare,
+            command,
+            self.round_psos[1],
+            shown,
+            n,
+            1,
+            pictures,
+            [(to.to * gfx3d.LIVE_SIDES + n).to_float(), to.much, 0.0, 0.0],
+        )
+    # Each smaller copy is the one before at half the size.
+    copy := msg0(command, "blitCommandEncoder")
+    msg1(copy, "generateMipmapsForTexture:", shown)
+    msg0(copy, "endEncoding")
 
 ## Takes the other set of the buffers the program writes each frame.
 fn Metal.turn_buffers(mut self)

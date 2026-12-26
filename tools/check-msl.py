@@ -42,6 +42,7 @@ template <class T> struct texture2d { float4 sample(sampler, float2) const; floa
 template <class T> struct depth2d { float read(uint2) const; };
 template <class T> struct texturecube { float4 sample(sampler, float3, level) const; };
 template <class T> struct depth2d_ms { float read(uint2, uint) const; };
+template <class T> struct texture2d_array { float4 read(uint2, uint) const; };
 template <class T> struct texture2d_ms { float4 read(uint2, uint) const; };
 void discard_fragment();
 float dot(float2, float2); float dot(float3, float3); float dot(float4, float4);

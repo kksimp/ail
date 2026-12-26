@@ -443,10 +443,11 @@ nothing but by being mirrored. *(ADR 1720)*
 **std.gfx3d.29** — `renderer.timings()` is what the last frame drawn or
 presented cost, or `none` before the first: `gpu_ms`, the passes `shadows_ms`,
 `opaque_ms` and `see_through_ms`, `copy_ms` (getting the picture to the window
-or into the program), `cpu_ms` (the program preparing it), and the `draws` and
-`triangles` the picture took, without the shadow map's and without what the
-camera cannot see. A time is `none` where the
-device cannot say: Metal gives no `opaque_ms` or `see_through_ms`, and the CPU
+or into the program), `cpu_ms` (the program preparing it), `around_ms` (the
+sides that `refresh_environment`, std.gfx3d.136, drew since the frame before,
+which `gpu_ms` leaves out), and the `draws` and `triangles` the picture took,
+without the shadow map's and without what the camera cannot see. A time is
+`none` where the device cannot say: Metal gives no `opaque_ms` or `see_through_ms`, and the CPU
 rasteriser gives `cpu_ms` alone, its whole drawing time. A tile-based GPU may
 report a pass's share only roughly. Times are at the device's clock of the
 moment, which a GPU with little to do lowers
@@ -2286,6 +2287,49 @@ fn main()
     down.towards = gfx3d.v3(0.0, -1.0, 0.0)
     print(gfx3d.halo_march(gfx3d.v3(4.0, 2.0, 9.0), way, 30.0, down))
 ```
+
+**std.gfx3d.136** — `renderer.add_live_environment(size: 128)` keeps
+surroundings (std.gfx3d.50) that show the scene as it is now, six pictures
+`size` pixels a side, black at first, and returns their handle for
+`Scene.reflections` (std.gfx3d.57).
+`renderer.refresh_environment(handle, scene, at, near: 0.1, reach: 30.0,
+leave_out: [], cut: false)`, called once a frame before the frame, draws them
+anew and says whether it drew. A call draws one side as `cube_camera(at,
+side, near)` sees it, so six calls are a round; the `at`, `near` and `reach`
+of a round are those of its first call. The calls of the next round show the
+finished one: the call for side `k`, 0 to 5, takes what is shown `1 / (6 -
+k)` of the way to it, so that the sixth lands on it. The first call that
+draws, one with `cut`, and one whose scene has a grade where the round's had
+none or the other way round, draws all six sides and shows them at once.
+A side holds the items of `scene` that come within `reach` of `at`, by a ball
+around each, without those numbered in `leave_out`: the shiny thing itself.
+It leaves out an item whose ball is less than a pixel of the side wide, unless it
+has a `glow` or an `emissive` map: a lamp stays.
+It has the scene's light, background, fog, veils, wetness, wind and sky. It
+has no particles, ambient occlusion, bloom, puddles, rain cover, shafts of
+light or soft shadow edges, and what is shiny in it mirrors `environment`,
+never the live pictures. Under a grade (std.gfx3d.39) it holds light from
+before the exposure and the tone, up to `LIVE_RANGE` (8) times white, so that
+both act once, in the frame that mirrors it, and a lamp keeps its color.
+What mirrors live surroundings takes the copy (std.gfx3d.50) that its own
+`gloss` or roughness asks for, as if it were dry, and an item that only rain
+makes shiny, with no `shine` and no material, takes the blurriest: a wet road
+shows the glow of the street, and its sharp mirror is `Scene.mirror_frame`.
+After the first call nothing is drawn, and what is shown stays, when the scene's eye is farther
+than `reach` from `at`, or no item in the camera's view takes surroundings: a
+material, a custom shader, or an item with `shine` or a `roughness` map
+under a `Light.mirror`, and any item under a `Light.bounce`. Live
+surroundings are for mirroring: a `Scene.sky` that shows them shows them dark
+under a grade. A handle that is not from `add_live_environment`, or was
+removed, is refused, and so is a live one by `update_environment`. On a GPU the pictures are drawn and mixed where they stay,
+and until the GPU has them (std.gfx3d.74) a call draws nothing.
+What a call costs: when it draws, one frame of `size` by `size` pixels of the
+items within `reach` that show on that side or throw a shadow into it, and a look
+through all items; when it does not, only a
+look for a shiny item in view, or nothing when the eye is past `reach`.
+The call hands its side to the GPU and does not wait for it, and the next
+frame does not wait either. `Timings.around_ms` says what the GPU took for the
+side before. *(ADR 1845)*
 
 **std.gfx3d.73** — `renderer.set_load_limit(ms)` sets the most milliseconds
 of a frame that go to handing new meshes to the GPU. With the limit 0, as at
