@@ -7438,6 +7438,17 @@ pub fn splash_vertex_words() List[int]
         zero,
         one,
     ]))
+    # gfx3d.rain_splash's hashes: size, strength, outline and spray.
+    mut hashed := List[int]()
+    for by in [[2, 0], [4, 1]]
+        sum := s.e(128, s.uint_t, [
+            s.e(132, s.uint_t, [ui, whole[by[0]]]),
+            s.e(132, s.uint_t, [turn, whole[by[1]]]),
+        ])
+        hashed.push(s.mul(s.e(112, s.float_t, [sum]), by32))
+    size_of := hashed[0]
+    power := hashed[1]
+    alpha = s.mul(alpha, s.add(s.f(0.45), s.mul(s.f(0.85), power)))
     mut shown := s.e(167, s.bool_t, [inside, s.less(deep, one)])
     shown = s.e(167, s.bool_t, [shown, level])
     # GLSL.std.450 FAbs 4.
@@ -7446,21 +7457,73 @@ pub fn splash_vertex_words() List[int]
         s.less(zero, alpha),
     ]
         shown = s.e(167, s.bool_t, [shown, test])
-    radius := s.mul(s.f(gfx3d.SPLASH_SIZE), s.add(s.f(0.25), s.mul(s.f(0.75), age)))
-    # The strip's points: the upper bit is the second axis, the lower the first.
-    # IEqual 170, SGreaterThanEqual 175, LogicalOr 166.
-    right := s.e(166, s.bool_t, [s.e(170, s.bool_t, [v, s.i(1)]), s.e(170, s.bool_t, [v, s.i(3)])])
+    radius := s.mul(
+        s.mul(s.f(gfx3d.SPLASH_SIZE), s.add(s.f(0.6), s.mul(s.f(0.8), size_of))),
+        s.add(s.f(0.25), s.mul(s.f(0.75), age)),
+    )
+    # A strip of four quads joined by empty triangles: the ring, then the
+    # drops (gfx3d.thrown). UDiv 134, UMod 137, ISub 130; GLSL.std.450
+    # UClamp 44 is not used: the corner is clamped as floats.
+    uv_at := s.e(124, s.uint_t, [v])
+    six := s.id()
+    s.h(43, [s.uint_t, six, 6])
+    quad := s.e(124, s.int_t, [s.e(134, s.uint_t, [uv_at, six])])
+    rest := s.e(124, s.int_t, [s.e(137, s.uint_t, [uv_at, six])])
+    corner := s.to_i(s.ext(43, s.float_t, [s.sub(s.to_f(rest), one), zero, s.f(3.0)]))
+    # IEqual 170, SGreaterThanEqual 175, LogicalOr 166, SGreaterThan 173.
+    right := s.e(166, s.bool_t, [
+        s.e(170, s.bool_t, [corner, s.i(1)]),
+        s.e(170, s.bool_t, [corner, s.i(3)]),
+    ])
     u := s.pick(right, one, s.f(-1.0))
-    w := s.pick(s.e(175, s.bool_t, [v, s.i(2)]), one, s.f(-1.0))
-    px := s.add(x, s.mul(u, radius))
-    py := s.add(y, s.f(0.01))
-    pz := s.add(z, s.mul(w, radius))
+    w := s.pick(s.e(175, s.bool_t, [corner, s.i(2)]), one, s.f(-1.0))
+    drop := s.e(173, s.bool_t, [quad, c0])
+    part := s.div(age, s.f(gfx3d.SPLASH_SPRAY))
+    thrown := s.e(167, s.bool_t, [s.less(part, one), s.less(flat, s.f(gfx3d.SPLASH_NEAR))])
+    # LogicalOr 166, LogicalNot 168.
+    shown = s.e(167, s.bool_t, [shown, s.e(166, s.bool_t, [s.e(168, s.bool_t, [drop]), thrown])])
+    k := s.sub(s.to_f(quad), one)
+    mut over_a := s.add(s.mul(size_of, s.f(13.0)), s.mul(k, s.f(0.37)))
+    mut over_b := s.add(s.mul(power, s.f(11.0)), s.mul(k, s.f(0.61)))
+    over_a = s.sub(over_a, s.floor(over_a))
+    over_b = s.sub(over_b, s.floor(over_b))
+    both := s.add(over_a, over_b)
+    high := s.sub(both, s.floor(both))
+    wide := s.mul(s.f(gfx3d.SPLASH_SIZE), part)
+    lift := s.mul(
+        s.mul(s.f(gfx3d.SPLASH_HIGH), s.add(s.f(0.4), s.mul(s.f(0.6), high))),
+        s.mul(s.f(4.0), s.mul(part, s.sub(one, part))),
+    )
+    px := s.pick(
+        drop,
+        s.add(x, s.mul(s.sub(s.mul(over_a, s.f(2.0)), one), wide)),
+        s.add(x, s.mul(u, radius)),
+    )
+    py := s.add(s.add(y, s.f(0.01)), s.pick(drop, lift, zero))
+    pz := s.pick(
+        drop,
+        s.add(z, s.mul(s.sub(s.mul(over_b, s.f(2.0)), one), wide)),
+        s.add(z, s.mul(w, radius)),
+    )
+    alpha = s.pick(drop, s.least(s.mul(alpha, s.f(1.5)), one), alpha)
+    mut gap := List[int]()
+    for at, by in [s.mul(size_of, s.f(7.0)), s.mul(power, s.f(5.0))].enumerate()
+        inside_one := s.sub(by, s.floor(by))
+        gap.push(s.pick(
+            drop,
+            (if at == 0 then s.f(10.0) else zero),
+            s.sub(s.mul(inside_one, s.f(2.6)), s.f(1.3)),
+        ))
     mut clip := List[int]()
     for row in 0..4
         clip.push(s.add(
             s.add(s.mul(b[row], px), s.mul(b[4 + row], py)),
             s.add(s.mul(b[8 + row], pz), b[12 + row]),
         ))
+    # A drop is a square of 3 pixels, whatever its distance.
+    for at, size in [b[22], b[23]].enumerate()
+        more := s.mul(s.mul((if at == 0 then u else w), s.div(s.f(3.0), size)), clip[3])
+        clip[at] = s.add(clip[at], s.pick(drop, more, zero))
     # Vulkan's clip space has y down.
     s.b(62, [out_pos, s.e(80, s.v4, [
         s.pick(shown, clip[0], zero),
@@ -7472,7 +7535,7 @@ pub fn splash_vertex_words() List[int]
     for c, gain in [s.f(0.7), s.f(0.75), s.f(0.82)].enumerate()
         floor_c := s.f(if c == 0 then 0.12 elif c == 1 then 0.13 else 0.15)
         rgb.push(s.least(s.add(s.mul(b[40 + c], gain), floor_c), one))
-    s.b(62, [out_uv, s.e(80, s.v4, [u, w, zero, zero])])
+    s.b(62, [out_uv, s.e(80, s.v4, [u, w, gap[0], gap[1]])])
     s.b(62, [out_color, s.e(80, s.v4, [rgb[0], rgb[1], rgb[2], alpha])])
     s.b(253, [])
     s.b(56, [])
@@ -7532,7 +7595,21 @@ pub fn splash_fragment_words() List[int]
     d := s.sqrt(s.add(s.mul(u, u), s.mul(w, w)))
     # gfx3d.splash_ring. GLSL.std.450 FAbs 4.
     off := s.ext(4, s.float_t, [s.sub(d, s.f(0.75))])
-    share := s.most(s.sub(one, s.mul(off, s.f(4.0))), zero)
+    ring := s.most(s.sub(one, s.mul(off, s.f(4.0))), zero)
+    # gfx3d.splash_outline. FOrdGreaterThan 186, GLSL.std.450 FClamp 43.
+    gx := s.e(81, s.float_t, [uv, 2])
+    gy := s.e(81, s.float_t, [uv, 3])
+    wide := s.most(d, s.f(0.000001))
+    ax := s.div(u, wide)
+    ay := s.div(w, wide)
+    long := s.less(s.f(1.44), s.add(s.mul(gx, gx), s.mul(gy, gy)))
+    tx := s.pick(long, s.sub(s.mul(ax, ax), s.mul(ay, ay)), ax)
+    ty := s.pick(long, s.mul(s.f(2.0), s.mul(ax, ay)), ay)
+    toward := s.add(s.mul(tx, gx), s.mul(ty, gy))
+    cut := s.ext(43, s.float_t, [s.mul(s.sub(one, toward), three), zero, one])
+    drop := s.less(s.f(5.0), gx)
+    soft := s.ext(43, s.float_t, [s.mul(s.sub(one, d), s.f(2.0)), zero, one])
+    share := s.pick(drop, soft, s.mul(ring, cut))
     alpha := s.mul(s.e(81, s.float_t, [c, 3]), share)
     s.b(62, [out_color, s.e(82, s.v4, [alpha, c, 3])])
     s.b(253, [])

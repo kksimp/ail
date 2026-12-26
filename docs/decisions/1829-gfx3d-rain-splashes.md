@@ -23,9 +23,13 @@ own and could not tell where the ground was.
   item is a cut-out; a level leaf card wider than three texels still gets one.
 - **A flat ring of 9 cm for 0.18 s,** 800 at full strength within 10 units:
   farther off they are under a few pixels.
+- **No two alike:** size, strength and outline (whole, open, broken) by hash,
+  and three drops thrown up by a hit close by. Clean equal circles read as
+  stickers.
 - Made in the vertex shader like the streaks, one more draw.
 
 ## Rejected
 
 - **A ground height given by the game:** it would miss roofs and steps.
-- **A crown that stands up:** a second shape for something a few pixels high.
+- **A crown mesh that stands up:** a second shape for something a few pixels
+  high; the drops give the upward motion.

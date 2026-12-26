@@ -4568,6 +4568,12 @@ pub SPLASH_SIZE := 0.09
 ## A splash needs flat ground: the four texels around its own lie within this
 ## height of it. Leaves and grass blades seldom do.
 pub SPLASH_FLAT := 0.07
+## Within this far of the eye a splash throws `SPLASH_DROPS` drops up, in the
+## first `SPLASH_SPRAY` of its life, as high as `SPLASH_HIGH`.
+pub SPLASH_NEAR := 4.0
+pub SPLASH_DROPS := 3
+pub SPLASH_SPRAY := 0.45
+pub SPLASH_HIGH := 0.09
 ## The floats of the rain's block (`Scene.rain_block`).
 pub RAIN_FLOATS := 100
 
@@ -4688,6 +4694,13 @@ pub fn Scene.splash_count(self) int
 pub struct Splash
     pub at Vec3
     pub radius float
+    ## Which part of the ring is missing (`splash_outline`).
+    pub gap_x float = 0.0
+    pub gap_y float = 0.0
+    ## The drops thrown up, none but close by and just after the hit, and how
+    ## much each hides.
+    pub drops List[Vec3] = []
+    pub drop_alpha float = 0.0
     pub color Vec3
     pub alpha float
 
@@ -4727,14 +4740,24 @@ pub fn rain_splash(block List[float], i int, map List[float]) Splash?
         return none
     flat := ((x - block[16]) * (x - block[16]) + (z - block[18]) * (z - block[18])).sqrt()
     fade := (SPLASH_REACH - flat).max(0.0).min(1.0)
-    alpha := 1.4 * block[43] * (1.0 - age) * fade * ((block[96] - i.to_float()) / 16.0)
-        .max(0.0)
-        .min(1.0)
+    # Every hit its own size, strength, outline and spray.
+    one := ((i * 2654435761 + turn * 1640531527) & 0xffffffff).to_float() / 4294967296.0
+    two := ((i * 1181783497 + turn * 3518319155) & 0xffffffff).to_float() / 4294967296.0
+    alpha := 1.4
+        * block[43]
+        * (1.0 - age)
+        * fade
+        * ((block[96] - i.to_float()) / 16.0).max(0.0).min(1.0)
+        * (0.45 + 0.85 * two)
     if not (alpha > 0.0)
         return none
     Splash(
         at: v3(x, y + 0.01, z),
-        radius: SPLASH_SIZE * (0.25 + 0.75 * age),
+        radius: SPLASH_SIZE * (0.6 + 0.8 * one) * (0.25 + 0.75 * age),
+        gap_x: (wrapped(one * 7.0) * 2.0 - 1.0) * 1.3,
+        gap_y: (wrapped(two * 5.0) * 2.0 - 1.0) * 1.3,
+        drops: thrown(v3(x, y + 0.01, z), one, two, age, flat),
+        drop_alpha: (alpha * 1.5).min(1.0),
         color: v3(
             (block[40] * 0.7 + 0.12).min(1.0),
             (block[41] * 0.75 + 0.13).min(1.0),
@@ -4742,6 +4765,38 @@ pub fn rain_splash(block List[float], i int, map List[float]) Splash?
         ),
         alpha: alpha,
     )
+
+## The drops a hit at `at` throws up, `age` of its life after it.
+fn thrown(at Vec3, one float, two float, age float, flat float) List[Vec3]
+    mut out := List[Vec3]()
+    part := age / SPLASH_SPRAY
+    if not (part < 1.0 and flat < SPLASH_NEAR)
+        return out
+    for k in 0..SPLASH_DROPS
+        a := wrapped(one * 13.0 + k.to_float() * 0.37)
+        b := wrapped(two * 11.0 + k.to_float() * 0.61)
+        out.push(v3(
+            at.x + (a * 2.0 - 1.0) * SPLASH_SIZE * part,
+            at.y + SPLASH_HIGH * (0.4 + 0.6 * wrapped(a + b)) * 4.0 * part * (1.0 - part),
+            at.z + (b * 2.0 - 1.0) * SPLASH_SIZE * part,
+        ))
+    out
+
+## How much of a splash's alpha is left at (`u`, `v`), in its radius from the
+## middle: `splash_ring`, less a gap on the side (`gx`, `gy`) points to, two
+## gaps across from each other when that is long.
+pub fn splash_outline(u float, v float, gx float, gy float) float
+    d := (u * u + v * v).sqrt()
+    share := splash_ring(d)
+    if not (share > 0.0 and d > 0.0)
+        return 0.0
+    mut x := u / d
+    mut y := v / d
+    if gx * gx + gy * gy > 1.44
+        twice := x * x - y * y
+        y = 2.0 * x * y
+        x = twice
+    share * ((1.0 - x * gx - y * gy) * 3.0).max(0.0).min(1.0)
 
 ## How much of a splash's alpha is left at `d` of its radius from the middle:
 ## a ring at three quarters of it.

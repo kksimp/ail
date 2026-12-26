@@ -2395,7 +2395,13 @@ seconds at one place in the world within `SPLASH_REACH` (10) of the eye, and
 is a ring that grows to `SPLASH_SIZE` (0.09) and fades, in the color of the
 rain's light from the sky and sun. They are drawn after the streaks, hidden
 by what is nearer and hiding nothing. `rain_splash(rain_block(...), i, map)`
-is one splash as every renderer draws it. *(ADR 1829)*
+is one splash as every renderer draws it.
+
+Each hit has, by a hash of its number and turn, its own size (0.6 to 1.4 of
+`SPLASH_SIZE`), strength and outline: whole, open on one side or broken in two
+(`splash_outline`). Within `SPLASH_NEAR` (4) of the eye, in the first
+`SPLASH_SPRAY` (0.45) of its life, it also throws `SPLASH_DROPS` (3) drops up,
+each 3 pixels wide, as high as `SPLASH_HIGH` (0.09). *(ADR 1829)*
 
 ```ail rules=std.gfx3d.121
 use std.gfx3d

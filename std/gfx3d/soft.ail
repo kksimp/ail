@@ -1948,6 +1948,25 @@ fn splashed(
         ring := gfx3d.rain_splash(block, i, map) else continue
         p := ring.at
         r := ring.radius
+        color := [byte_of(ring.color.x), byte_of(ring.color.y), byte_of(ring.color.z)]
+        # The drops, each a soft square of 3 pixels.
+        for q in ring.drops
+            over := m[3] * q.x + m[7] * q.y + m[11] * q.z + m[15]
+            if not (over > 0.05)
+                continue
+            sx := ((m[0] * q.x + m[4] * q.y + m[8] * q.z + m[12]) / over + 1.0) * 0.5 * w.to_float()
+            sy := (1.0 - (m[1] * q.x + m[5] * q.y + m[9] * q.z + m[13]) / over) * 0.5 * h.to_float()
+            sz := (m[2] * q.x + m[6] * q.y + m[10] * q.z + m[14]) / over
+            for y in pixel(sy - 1.5, h)..pixel(sy + 2.5, h)
+                for x in pixel(sx - 1.5, w)..pixel(sx + 2.5, w)
+                    qx := (x.to_float() + 0.5 - sx) / 1.5
+                    qy := (y.to_float() + 0.5 - sy) / 1.5
+                    share := ((1.0 - (qx * qx + qy * qy).sqrt()) * 2.0).max(0.0).min(1.0)
+                    at := y * w + x
+                    if not (share > 0.0) or sz >= depth[at] or sz < 0.0
+                        continue
+                    for k, c in color.enumerate()
+                        px[at * 4 + k] = mix(c, px[at * 4 + k], ring.drop_alpha * share)
         # The middle and the ends of two radii, on the screen.
         mut ends := List[(float, float, float)]()
         for dx, dz in [(0.0, 0.0), (r, 0.0), (0.0, r)]
@@ -1969,14 +1988,13 @@ fn splashed(
             continue
         wide := ax.abs() + bx.abs()
         tall := ay.abs() + by.abs()
-        color := [byte_of(ring.color.x), byte_of(ring.color.y), byte_of(ring.color.z)]
         for y in pixel(mid.1 - tall, h)..pixel(mid.1 + tall + 1.0, h)
             for x in pixel(mid.0 - wide, w)..pixel(mid.0 + wide + 1.0, w)
                 qx := x.to_float() + 0.5 - mid.0
                 qy := y.to_float() + 0.5 - mid.1
                 u := (qx * by - qy * bx) / turned
                 v := (ax * qy - ay * qx) / turned
-                share := gfx3d.splash_ring((u * u + v * v).sqrt())
+                share := gfx3d.splash_outline(u, v, ring.gap_x, ring.gap_y)
                 if not (share > 0.0)
                     continue
                 at := y * w + x
