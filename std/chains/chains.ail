@@ -98,7 +98,7 @@ G_EFFORT := 8
 G_FLAGS := 9
 
 ## And in `Chains.gf`.
-GF := 7
+GF := 8
 F_KEEP := 0
 F_HOLD := 1
 F_REACH := 2
@@ -106,6 +106,7 @@ F_FOLLOW := 3
 F_WIND := 4
 F_JUMP := 5
 F_FELT := 6
+F_MIX := 7
 
 ## `G_STATE`: no garment here, one that has had no `set` yet or was reset,
 ## one that moves.
@@ -228,6 +229,7 @@ pub fn Chains.add(mut self, g Garment) int
     self.gf[f + F_WIND] = g.wind
     self.gf[f + F_JUMP] = g.jump.max(0.0)
     self.gf[f + F_FELT] = g.free.max(0.0)
+    self.gf[f + F_MIX] = 1.0
     first := self.gi[b + G_FIRST]
     for c in 0..count
         for p in 0..points
@@ -250,6 +252,36 @@ pub fn Chains.effort(mut self, id int, level int)
     if self.gi[b + G_EFFORT] == ASLEEP and to != ASLEEP
         self.gi[b + G_STATE] = FRESH
     self.gi[b + G_EFFORT] = to
+    self.gf[id * GF + F_MIX] = if to == ASLEEP then 0.0 else 1.0
+
+## Changes garment `id` to `level` with no jump, and gives the share of its
+## movement to show this frame, which a writer of joints takes as its `mix`
+## (std.chains.13). Called once a frame that took `dt` seconds. The share runs
+## to 1 for `FULL` and `LIGHT` and to 0 for `ASLEEP`, in `over` seconds: a
+## garment sent to sleep is stepped until its share is 0, where it shows its
+## rest shape, and one that wakes starts at rest with share 0. So a garment
+## that is far away may be a mesh with no joints for it at all, and changing
+## to the one that has them shows nothing. A garment not there gives 0.
+pub fn Chains.fade(mut self, id int, level int, dt float, over float = 0.25) float
+    if not self.has(id)
+        return 0.0
+    b := id * GI
+    f := id * GF
+    to := level.max(ASLEEP).min(FULL)
+    mut share := self.gf[f + F_MIX]
+    part := if over > 0.0 and dt == dt then dt.max(0.0) / over else 1.0
+    if to == ASLEEP
+        share = (share - part).max(0.0)
+        if share <= 0.0
+            self.gi[b + G_EFFORT] = ASLEEP
+    else
+        if self.gi[b + G_EFFORT] == ASLEEP
+            self.gi[b + G_STATE] = FRESH
+            share = 0.0
+        share = (share + part).min(1.0)
+        self.gi[b + G_EFFORT] = to
+    self.gf[f + F_MIX] = share
+    share
 
 ## Puts garment `id` at rest where its next `set` says.
 pub fn Chains.reset(mut self, id int)

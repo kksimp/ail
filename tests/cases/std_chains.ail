@@ -234,3 +234,36 @@ fn main()
     two.step(1.0 / 60.0, still)
     lx, _, _ := two.point(again, 0, 2)
     print("asleep it stays: {(sx - 0.2).abs() < 1.0e-9}; awake it is at rest: {(lx - 0.7).abs() < 0.01}")
+
+    # Changing level with no jump (std.chains.13): going to sleep the share
+    # falls to 0 over a quarter second while the garment is still stepped,
+    # and only then it sleeps; waking it starts at rest with share 0.
+    mut far := chains.chains()
+    f := far.add(coat)
+    hang(0.0, 0.0, mut roots, mut rest)
+    far.set(f, roots, rest)
+    far.step(1.0 / 60.0, wind)
+    mut shares := List[float]()
+    mut stepped := 0
+    for k in 0..20
+        before, _, _ := far.point(f, 0, 2)
+        shares.push(far.fade(f, chains.ASLEEP, 1.0 / 60.0))
+        far.set(f, roots, rest)
+        far.step(1.0 / 60.0, wind)
+        after, _, _ := far.point(f, 0, 2)
+        if after != before
+            stepped += 1
+    mut falls := true
+    for k in 1..shares.len()
+        if shares[k] > shares[k - 1]
+            falls = false
+    print("to sleep: share {shares[0]:.3} then {shares[7]:.3}, 0 after 16 frames {shares[15] == 0.0}, never up {falls}, stepped for {stepped} frames more")
+    rx := far.rest[(far.first(f) + 2) * 3]
+    up := far.fade(f, chains.FULL, 1.0 / 60.0)
+    far.set(f, roots, rest)
+    far.step(1.0 / 60.0, still)
+    wx, _, _ := far.point(f, 0, 2)
+    mut top := up
+    for k in 0..20
+        top = far.fade(f, chains.FULL, 1.0 / 60.0)
+    print("awake: first share {up:.3}, at rest {(wx - rx).abs() < 0.01}, then {top:.1}; no such garment {far.fade(99, chains.FULL, 0.1):.1}")
