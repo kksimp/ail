@@ -174,6 +174,8 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     mostly := m.id()
     gusts := m.id()
     waves := m.id()
+    # -0.125, 1 / 64, 64, 10, 100 and 8, for gusts that are not the usual.
+    held := [m.id(), m.id(), m.id(), m.id(), m.id(), m.id()]
     in_joints := m.id()
     in_weights := m.id()
     glsl := m.id()
@@ -292,6 +294,10 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     m.op(43, [b.float_t, mostly, 0x3F266666])
     m.op(43, [b.float_t, gusts, 0x3EB33333])
     m.op(43, [b.float_t, waves, 0x3FC00000])
+    for at, bits in [
+        0xBE000000, 0x3C800000, 0x42800000, 0x41200000, 0x42C80000, 0x41000000,
+    ].enumerate()
+        m.op(43, [b.float_t, held[at], bits])
     if shadows
         m.op(59, [out_v4_t, out_s, 3])
     if lit
@@ -332,7 +338,7 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
         p4 = at
         # GLSL.std.450 Normalize is 69.
         n = emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 79, b.v3, [turned, turned, 0, 1, 2])])
-    world := blown(mut m, b, glsl, given, p4, tiny, mostly, gusts, waves)
+    world := blown(mut m, b, glsl, given, p4, tiny, mostly, gusts, waves, held)
     vp := load_push(mut m, b, b.c0, b.push_mat4, b.mat4)
     m.op(62, [out_pos, emit(mut m, 145, b.v4, [vp, world])])
     mut sum := 0
@@ -392,6 +398,7 @@ fn blown(
     mostly int,
     gusts int,
     waves int,
+    held List[int],
 ) int
     # OpMatrixTimesVector 145, OpCompositeExtract 81, OpFMul 133, OpFSub 131,
     # OpFDiv 136; GLSL.std.450 FAbs 4, Sin 13, Sqrt 31, FMax 40.
@@ -417,10 +424,62 @@ fn blown(
         emit(mut m, 133, b.float_t, [x, wx]),
         emit(mut m, 133, b.float_t, [z, wz]),
     ])
-    travelled := emit(mut m, 133, b.float_t, [emit(mut m, 136, b.float_t, [along, across]), waves])
-    phase := emit(mut m, 131, b.float_t, [emit(mut m, 81, b.float_t, [given[3], 3]), travelled])
+    # The clock, and under 0 the gusts' own ripple and share with it
+    # (gfx3d.Scene.gust_clock). GLSL.std.450 Floor 8, FMix 46, Step 48;
+    # OpFNegate 127.
+    clock := emit(mut m, 81, b.float_t, [given[3], 3])
+    own := emit(mut m, 131, b.float_t, [b.one, emit(
+        mut m,
+        12,
+        b.float_t,
+        [glsl, 48, b.zero, clock],
+    )])
+    turns := emit(mut m, 12, b.float_t, [glsl, 8, emit(mut m, 133, b.float_t, [clock, held[0]])])
+    code := emit(mut m, 131, b.float_t, [turns, b.one])
+    hundredths := emit(mut m, 12, b.float_t, [glsl, 8, emit(
+        mut m,
+        133,
+        b.float_t,
+        [code, held[1]],
+    )])
+    tenths := emit(mut m, 131, b.float_t, [code, emit(
+        mut m,
+        133,
+        b.float_t,
+        [held[2], hundredths],
+    )])
+    ripple := emit(mut m, 12, b.float_t, [
+        glsl,
+        46,
+        waves,
+        emit(mut m, 136, b.float_t, [tenths, held[3]]),
+        own,
+    ])
+    share := emit(mut m, 12, b.float_t, [
+        glsl,
+        46,
+        gusts,
+        emit(mut m, 136, b.float_t, [hundredths, held[4]]),
+        own,
+    ])
+    steady := emit(mut m, 12, b.float_t, [
+        glsl,
+        46,
+        mostly,
+        emit(mut m, 131, b.float_t, [b.one, share]),
+        own,
+    ])
+    wrapped := emit(mut m, 131, b.float_t, [
+        emit(mut m, 127, b.float_t, [clock]),
+        emit(mut m, 133, b.float_t, [held[5], turns]),
+    ])
+    travelled := emit(mut m, 133, b.float_t, [emit(mut m, 136, b.float_t, [along, across]), ripple])
+    phase := emit(mut m, 131, b.float_t, [
+        emit(mut m, 12, b.float_t, [glsl, 46, clock, wrapped, own]),
+        travelled,
+    ])
     swing := emit(mut m, 12, b.float_t, [glsl, 13, phase])
-    gust := emit(mut m, 129, b.float_t, [mostly, emit(mut m, 133, b.float_t, [gusts, swing])])
+    gust := emit(mut m, 129, b.float_t, [steady, emit(mut m, 133, b.float_t, [share, swing])])
     anchor := emit(mut m, 81, b.float_t, [given[3], 1])
     height := emit(mut m, 12, b.float_t, [glsl, 4, emit(mut m, 131, b.float_t, [y, anchor])])
     far := emit(mut m, 133, b.float_t, [height, gust])
