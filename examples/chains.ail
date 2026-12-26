@@ -1,0 +1,133 @@
+## Moving cloth with `std.chains`: a coat on someone who walks and stops, a
+## cape in gusts of wind and a washing line. Numbers only; `gfx3d.pose_chains`
+## turns the same points into the joints of a mesh (tools/job3d/cloth.ail
+## draws it).
+use std.chains
+
+## Where a garment of `count` chains hangs round someone at `x`: its roots on
+## a circle `wide` across at height `top`, and its places at rest `long` apart
+## straight below them.
+fn hang(
+    count int,
+    points int,
+    x float,
+    wide float,
+    top float,
+    long float,
+    mut roots List[float],
+    mut rest List[float],
+)
+    roots.clear()
+    rest.clear()
+    for c in 0..count
+        a := c.to_float() * 6.2831853 / count.to_float()
+        roots.push(x + a.cos() * wide)
+        roots.push(top)
+        roots.push(a.sin() * wide)
+        for p in 0..points
+            rest.push(x + a.cos() * wide)
+            rest.push(top - (p + 1).to_float() * long)
+            rest.push(a.sin() * wide)
+
+fn main()
+    mut cloth := chains.chains()
+    mut roots := List[float]()
+    mut rest := List[float]()
+
+    # A coat: six chains of three round the hips, kept in shape as a ring. Its
+    # wearer walks at 1.4 metres a second for a second and then stands.
+    coat := cloth.add(chains.Garment(chains: 6, points: 3, length: 0.18, linked: true, ring: true))
+    mut behind := 0.0
+    mut past := 0.0
+    for f in 0..120
+        t := (f + 1).to_float() / 60.0
+        x := t.min(1.0) * 1.4
+        hang(6, 3, x, 0.2, 1.0, 0.18, mut roots, mut rest)
+        # The legs under it: two capsules from hip to knee.
+        legs := [
+            x - 0.07,
+            0.95,
+            0.0,
+            x - 0.07,
+            0.45,
+            0.0,
+            0.1,
+            0.08,
+            x + 0.07,
+            0.95,
+            0.0,
+            x + 0.07,
+            0.45,
+            0.0,
+            0.1,
+            0.08,
+        ]
+        cloth.set(coat, roots, rest, bodies: legs)
+        cloth.step(1.0 / 60.0, chains.Air())
+        hem, _, _ := cloth.point(coat, 0, 2)
+        behind = behind.max(x + 0.2 - hem)
+        if t > 1.0
+            past = past.max(hem - (x + 0.2))
+    print("the coat's hem trails behind its walker: {behind > 0.02}")
+    print("and swings past when they stop: {past > 0.005}")
+    hem, _, _ := cloth.point(coat, 0, 2)
+    print("a second later it hangs again: {(hem - 1.6).abs() < 0.02}")
+
+    # A cape: one row of chains from the shoulders, light, in a wind of
+    # 8 metres a second that comes in gusts.
+    cape := cloth.add(chains.Garment(
+        chains: 4,
+        points: 5,
+        length: 0.2,
+        keep: 0.94,
+        hold: 0.002,
+        wind: 3.0,
+        reach: 1.0,
+    ))
+    mut least := 1.0e9
+    mut most := 0.0
+    for f in 0..240
+        roots.clear()
+        rest.clear()
+        for c in 0..4
+            roots.push(10.0)
+            roots.push(1.5)
+            roots.push(c.to_float() * 0.12)
+            for p in 0..5
+                rest.push(10.0)
+                rest.push(1.5 - (p + 1).to_float() * 0.2)
+                rest.push(c.to_float() * 0.12)
+        cloth.set(cape, roots, rest)
+        cloth.step(1.0 / 60.0, chains.Air(wx: 8.0, time: f.to_float() / 60.0))
+        if f >= 120
+            end, _, _ := cloth.point(cape, 0, 4)
+            least = least.min(end - 10.0)
+            most = most.max(end - 10.0)
+    print("the cape streams downwind: {least > 0.1}, more in a gust: {most - least > 0.05}")
+
+    # A washing line: one chain of 2.2 metres tied between two posts 2 metres
+    # apart.
+    line := cloth.add(chains.Garment(
+        chains: 1,
+        points: 10,
+        length: 0.22,
+        hold: 0.0,
+        reach: 9.0,
+        tied: true,
+    ))
+    for f in 0..300
+        roots.clear()
+        rest.clear()
+        roots.push(20.0)
+        roots.push(2.0)
+        roots.push(0.0)
+        for p in 0..10
+            rest.push(20.0 + (p + 1).to_float() * 0.2)
+            rest.push(2.0)
+            rest.push(0.0)
+        cloth.set(line, roots, rest)
+        cloth.step(1.0 / 60.0, chains.Air())
+    _, low, _ := cloth.point(line, 0, 4)
+    ex, ey, _ := cloth.point(line, 0, 9)
+    print("the line sags in the middle: {low < 1.8}, and its end stays on the post: {(ex - 22.0).abs() < 0.001 and (ey - 2.0).abs() < 0.001}")
+    print("three garments in one Chains: {cloth.len()}")

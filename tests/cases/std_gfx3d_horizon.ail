@@ -1,0 +1,83 @@
+## The shade by horizons (std.gfx3d.91): `Occlusion.horizon` follows two lines
+## through each pixel to the highest thing each way. A crease keeps its shade,
+## and a face with a shallow step above and below it, as a neck has under a
+## chin, is no longer blackened.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+## The red of the pixel `x`, `y`.
+fn red(img image.Image, x int, y int) int
+    (img.pixel(x, y) >> 24) & 255
+
+## `v` to three places.
+fn milli(v float) int
+    (v * 1000.0).round().to_int()
+
+fn main() ! render.RenderError
+    # Nothing above the surface's own plane, then a wall on one side.
+    print("open {milli(gfx3d.horizon_open(1.0, 0.0, 0.0, 0.0))} walled {milli(gfx3d.horizon_open(1.0, 0.0, 1.0, 0.0))}")
+    # A surface that leans a sixth of a turn from the eye: its open value.
+    lean := 1.04719755
+    low := (lean + 1.57079633).cos()
+    high := (lean - 1.57079633).cos()
+    print("leaning {milli(gfx3d.horizon_open(1.0, lean, low, high))} of {milli(gfx3d.horizon_whole(1.0, lean))}")
+    print("angles {milli(gfx3d.horizon_angle(1.0))} {milli(gfx3d.horizon_angle(0.0))} {milli(gfx3d.horizon_angle(-2.0))}")
+    print("places {[milli(gfx3d.horizon_step(j, 32.0)) for j in 0..gfx3d.HORIZON_STEPS]} never the pixel {milli(gfx3d.horizon_step(0, 2.0))}")
+    mut starts := [0 for _ in 0..17]
+    for y in 0..4
+        for x in 0..4
+            starts[(gfx3d.horizon_start(x, y) * 16.0).round().to_int()] += 1
+    print("each pixel of 4 by 4 starts elsewhere {starts == [0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]}, the first place of the nearest at {milli(gfx3d.horizon_step(0, 32.0, start: gfx3d.horizon_start(0, 0)))}")
+    mut r := render.software()
+    floor := r.add_mesh(gfx3d.box(12.0, 0.2, 12.0))
+    wall := r.add_mesh(gfx3d.box(12.0, 4.0, 0.2))
+    items := [
+        gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0xffffff),
+        gfx3d.Instance(mesh: wall, at: gfx3d.v3(0.0, 2.0, -1.0), color: 0xffffff),
+    ]
+    cam := gfx3d.camera(gfx3d.v3(0.0, 1.5, 4.0), gfx3d.v3(0.0, 0.0, -1.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, items, 0x204060)
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 1.0, diffuse: 0.0)
+    plain := r.render(scene, 128, 128)?
+    scene.occlusion = gfx3d.Occlusion(radius: 1.0)
+    block := scene.occlusion_block(128, 128) else
+        return render.RenderError(why: "no block")
+    print("off by default: {block[23]}")
+    scene.occlusion = gfx3d.Occlusion(radius: 1.0, horizon: true)
+    told := scene.occlusion_block(128, 128) else
+        return render.RenderError(why: "no block")
+    print("told to the renderers: {told[23]}")
+    shaded := r.render(scene, 128, 128)?
+    mut crease := 0
+    for y in 0..128
+        if red(shaded, 64, y) < red(shaded, 64, crease)
+            crease = y
+    print("the crease is darker {red(shaded, 64, crease) < red(plain, 64, crease) - 30}")
+    print("the open floor is as it was {shaded.pixel(64, 124) == plain.pixel(64, 124)}")
+    scene.occlusion = gfx3d.Occlusion(radius: 1.0, horizon: true, half: true)
+    halved := r.render(scene, 128, 128)?
+    print("at half size too {red(halved, 64, crease) < red(plain, 64, crease) - 30}")
+    scene.occlusion = gfx3d.Occlusion(radius: 1.0, strength: 0.5, horizon: true)
+    weak := r.render(scene, 128, 128)?
+    print("half the strength, less shade {red(weak, 64, crease) > red(shaded, 64, crease)}")
+    # A neck: a face 6 cm behind the faces above and below it.
+    slab := r.add_mesh(gfx3d.box(0.6, 0.3, 0.2))
+    neck := r.add_mesh(gfx3d.box(0.3, 0.3, 0.2))
+    figure := [
+        gfx3d.Instance(mesh: slab, at: gfx3d.v3(0.0, 0.3, 0.0), color: 0xffffff),
+        gfx3d.Instance(mesh: neck, at: gfx3d.v3(0.0, 0.0, -0.06), color: 0xffffff),
+        gfx3d.Instance(mesh: slab, at: gfx3d.v3(0.0, -0.3, 0.0), color: 0xffffff),
+    ]
+    near := gfx3d.camera(gfx3d.v3(0.0, 0.0, 1.2), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    mut close := gfx3d.scene(near, figure, 0x204060)
+    close.light = gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 1.0, diffuse: 0.0)
+    bare := r.render(close, 128, 128)?
+    close.occlusion = gfx3d.Occlusion(radius: 0.5)
+    ringed := r.render(close, 128, 128)?
+    close.occlusion = gfx3d.Occlusion(radius: 0.5, horizon: true)
+    followed := r.render(close, 128, 128)?
+    print("the ring takes over a tenth of the neck's light {red(ringed, 64, 64) * 10 < red(bare, 64, 64) * 9}")
+    print("the horizons take under a twentieth {red(followed, 64, 64) * 20 > red(bare, 64, 64) * 19}")
+    print("and still shade it {red(followed, 64, 64) < red(bare, 64, 64)}")

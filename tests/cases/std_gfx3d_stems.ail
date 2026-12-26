@@ -1,0 +1,104 @@
+## A field of plants merged into one mesh sways as the plants drawn one by one
+## do, where `Mesh.sway` says each vertex's height above its own plant's foot
+## (std.gfx3d.114); and a mesh without it is as before.
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+# Nine posts, 2 high, each with its foot on ground of its own height.
+fn foot(k int) gfx3d.Vec3
+    gfx3d.v3(
+        (k % 3).to_float() * 1.5 - 1.5,
+        (k % 4).to_float() * 0.6 - 0.9,
+        (k / 3).to_float() * -1.5,
+    )
+
+fn post() gfx3d.Mesh
+    mut out := gfx3d.box(0.4, 2.0, 0.4)
+    for i in 0..out.vertex_count()
+        out.positions[i * 3 + 1] += 1.0
+    out
+
+fn field(stemmed bool) gfx3d.Mesh
+    one := post()
+    mut positions := List[float]()
+    mut normals := List[float]()
+    mut indices := List[int]()
+    mut heights := List[float]()
+    for k in 0..9
+        at := foot(k)
+        first := positions.len() / 3
+        for i in 0..one.vertex_count()
+            positions.extend([
+                one.positions[i * 3] + at.x,
+                one.positions[i * 3 + 1] + at.y,
+                one.positions[i * 3 + 2] + at.z,
+            ])
+            heights.push(one.positions[i * 3 + 1])
+        normals.extend(one.normals)
+        for index in one.indices
+            indices.push(first + index)
+    mut out := gfx3d.Mesh(positions: positions, normals: normals, indices: indices)
+    if stemmed
+        out.sway = heights
+    out
+
+fn picture(mesh gfx3d.Mesh?, wind gfx3d.Vec3?) image.Image ! render.RenderError
+    mut r := render.software()
+    mut items := List[gfx3d.Instance]()
+    if merged := mesh
+        items.push(gfx3d.Instance(
+            mesh: r.add_mesh(merged),
+            at: gfx3d.v3(0.0, 0.0, 0.0),
+            color: 0x60c060,
+            sway: 0.3,
+        ))
+    else
+        one := r.add_mesh(post())
+        for k in 0..9
+            items.push(gfx3d.Instance(mesh: one, at: foot(k), color: 0x60c060, sway: 0.3))
+    camera := gfx3d.camera(gfx3d.v3(0.5, 2.5, 5.0), gfx3d.v3(0.0, 0.2, -1.0), 55.0, 1.0)
+    mut scene := gfx3d.scene(camera, items, 0x203040)
+    scene.wind = wind
+    scene.time = 0.7
+    r.render(scene, 128, 128)
+
+## How many pixels differ by more than 8 levels in some color.
+fn apart(a image.Image, b image.Image) int
+    mut count := 0
+    for p in 0..a.width * a.height
+        mut off := 0
+        for c in 0..3
+            off = off.max((a.pixels[p * 4 + c].to_int() - b.pixels[p * 4 + c].to_int()).abs())
+        if off > 8
+            count += 1
+    count
+
+fn main() ! render.RenderError
+    wind := gfx3d.v3(1.0, 0.0, 0.3)
+    single := picture(none, wind)?
+    merged := picture(field(true), wind)?
+    print("merged against one by one: at most 20 pixels apart {apart(single, merged) <= 20}")
+    print("the wind moves them: {apart(single, picture(none, none)?) > 200}")
+    print("merged with no heights of its own leans otherwise: {apart(single, picture(field(false), wind)?) > 200}")
+    print("still, with and without: {apart(picture(field(true), none)?, picture(field(false), none)?)} pixels apart")
+    # What a GPU's buffer holds: red and green packed, blue, and the height.
+    mut tinted := post()
+    tinted.colors = [(i % 5).to_float() / 4.0 for i in 0..tinted.vertex_count() * 3]
+    print("without sway the colors stand: {tinted.tints() == tinted.colors}")
+    tinted.sway = [i.to_float() * 0.25 for i in 0..tinted.vertex_count()]
+    held := tinted.tints()
+    mut off := 0.0
+    mut marked := true
+    for v in 0..tinted.vertex_count()
+        code := 0.0 - held[v * 3] - 1.0
+        red := (code / 4096.0).floor()
+        marked = marked and held[v * 3] <= -1.0
+        off = off.max((red / 1023.0 - tinted.colors[v * 3]).abs())
+        off = off.max(((code - red * 4096.0) / 1023.0 - tinted.colors[v * 3 + 1]).abs())
+        off = off.max((held[v * 3 + 1] - tinted.colors[v * 3 + 2]).abs())
+        off = off.max((held[v * 3 + 2] - tinted.sway[v]).abs())
+    print("packed: marked {marked}, unpacks within a thousandth {off <= 0.001}")
+    # A wrong length counts as none.
+    tinted.sway = [1.0]
+    print("a short list is none: {not tinted.stemmed()}")

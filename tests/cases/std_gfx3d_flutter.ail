@@ -1,0 +1,51 @@
+## Leaves that shake (std.gfx3d.118): `Mesh.flutter` moves them in a wind,
+## near the camera and not far off, and a mesh without it draws as before.
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn leaves(shake float) gfx3d.Mesh
+    mut out := gfx3d.crown(1.0, 2.0, 24, 0.5)
+    low, _ := out.bounds()
+    out.sway = [out.positions[i * 3 + 1] - low.y for i in 0..out.vertex_count()]
+    if shake > 0.0
+        out.flutter = [shake for _ in 0..out.vertex_count()]
+    out
+
+fn picture(shake float, far float, wind bool, time float) image.Image ! render.RenderError
+    mut r := render.software()
+    mesh := r.add_mesh(leaves(shake))
+    tree := gfx3d.Instance(
+        mesh: mesh,
+        at: gfx3d.v3(0.0, 0.0, 0.0 - far),
+        color: 0x60b050,
+        sway: 0.1,
+    )
+    camera := gfx3d.camera(gfx3d.v3(0.0, 1.0, 4.0), gfx3d.v3(0.0, 1.0, 0.0), 45.0, 1.0)
+    mut scene := gfx3d.scene(camera, [tree], 0x203040)
+    scene.time = time
+    if wind
+        scene.wind = gfx3d.v3(1.0, 0.0, 0.3)
+    r.render(scene, 128, 128)
+
+fn same(a image.Image, b image.Image) bool
+    a.pixels == b.pixels
+
+fn main() ! render.RenderError
+    print("flutter moves leaves in a wind: {not same(picture(0.0, 0.0, true, 1.0)?, picture(0.05, 0.0, true, 1.0)?)}")
+    print("none without wind: {same(picture(0.0, 0.0, false, 1.0)?, picture(0.05, 0.0, false, 1.0)?)}")
+    print("none far off: {same(picture(0.0, 60.0, true, 1.0)?, picture(0.05, 60.0, true, 1.0)?)}")
+    print("it shakes: {not same(picture(0.05, 0.0, true, 1.0)?, picture(0.05, 0.0, true, 1.07)?)}")
+    plain := leaves(0.0)
+    shaking := leaves(0.02)
+    packed := shaking.tints()
+    print("a mesh without it packs as before: {plain.tints()[1] == 1.0}")
+    print("blue and the amount in one number: {packed[1] < 0.0} {-packed[1] - 1.0 - 4096.0 * ((-packed[1] - 1.0) / 4096.0).floor()}")
+    scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 1.0, 4.0), gfx3d.v3(0.0, 1.0, 0.0), 45.0, 1.0),
+        [],
+        0,
+    )
+    item := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0, sway: 0.1)
+    p := gfx3d.v3(0.3, 1.0, 0.0)
+    print("no wind, no move: {scene.fluttered(item, p, p, 0.05, 1.0) == p}")
