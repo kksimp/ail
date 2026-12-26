@@ -76,8 +76,6 @@ SHADERS := """
     // The effects this copy of the mesh shader is built with, added up as
     // gfx3d.EXTRA_* (Scene.lit_extras): a scene without one runs no code of it.
     constant int fx_set [[function_constant(0)]];
-    // 1 for the solid items with no cut-off, whose shader throws no pixel away.
-    constant int fx_whole [[function_constant(1)]];
     static float3 rgb_of(float packed) \{
         uint c = uint(packed);
         return float3(float((c >> 16) & 255), float((c >> 8) & 255), float(c & 255)) / 255.0;
@@ -425,7 +423,7 @@ SHADERS := """
         // A hole is thrown away at the end, after every sample that asks its
         // neighbours. What lights it is not worked out: the lamps, the
         // shadows and the mirrored sky ask no neighbour.
-        bool hole = fx_whole == 0 && (solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut));
+        bool hole = solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut);
         // A cut-out seen from behind is lit on that side, and a veil.
         // gfx3d.look_code: under -2.25 the mesh's normals are kept.
         if ((cut > 0.0 || veil > 0) && !front && in.mat.y >= -2.25) n = -n;
@@ -1616,8 +1614,10 @@ pub struct Metal
     back_pso int
     depth int
     clear_depth int
-    ## The shaders of the meshes and the shadow map, and the others.
+    ## The shaders of the meshes and the shadow map, those of the solid items
+    ## with no cut-off, and the others.
     library int
+    whole int
     passes int
     ## The shadow map and its pipeline, made for the first frame with shadows.
     map_pso int
@@ -2060,6 +2060,18 @@ pub fn library_source() str
     assert(to > 0)
     SHADERS.slice(0, to)
 
+## The same part with a mesh shader that throws no pixel away, for the solid
+## items with no cut-off (std.gfx3d.25): one that may do so makes a GPU shade a
+## pixel before it knows whether something nearer hides it. A library of its
+## own, so that it is compiled beside the other and not after it.
+pub fn whole_source() str
+    library_source()
+        .replace("if (hole) discard_fragment();", "")
+        .replace(
+            "bool hole = solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut);",
+            "bool hole = false;",
+        )
+
 ## The other part, compiled beside it: the background, the particles and the
 ## passes over the frame, after the structures both use (up to `/*MESH*/`).
 pub fn passes_source() str
@@ -2176,17 +2188,14 @@ struct Want
     bends bool
     effects int
 
-## The values of the mesh shader's function constants for `want`: `fx_set` and
-## `fx_whole`. MTLDataTypeInt is 29.
+## The value of the mesh shader's function constant, `fx_set`, for `want`.
+## MTLDataTypeInt is 29.
 fn mesh_values(want Want) int
     values := msg0(class_of("MTLFunctionConstantValues"), "new")
     unsafe
         held := mem.alloc(1, 0)
-        at := address(mem.cast(held, 0.to_u8()))
         held.write(want.effects)
-        msg3(values, "setConstantValue:type:atIndex:", at, 29, 0)
-        held.write(if want.part == Part.Whole then 1 else 0)
-        msg3(values, "setConstantValue:type:atIndex:", at, 29, 1)
+        msg3(values, "setConstantValue:type:atIndex:", address(mem.cast(held, 0.to_u8())), 29, 0)
         mem.free(held)
     values
 
@@ -2234,9 +2243,7 @@ fn make_pipelines(device int, wants List[Want]) List[int] ! MetalError
         mut found := -1
         for k in 0..first_with.len()
             other := wants[first_with[k]]
-            if other.library == wants[i].library
-                and other.effects == wants[i].effects
-                and (other.part == Part.Whole) == (wants[i].part == Part.Whole)
+            if other.library == wants[i].library and other.effects == wants[i].effects
                 found = k
         if found < 0
             found = first_with.len()
@@ -2424,9 +2431,9 @@ pub fn open() Metal ! MetalError
         != 0
         msg1(device, "setShouldMaximizeConcurrentCompilation:", 1)
     PIPE_FAIL.store((env.get("AIL_3D_PIPE_FAIL") else "").to_int() else 0)
-    made := libraries(device, [library_source(), passes_source()], "std.gfx3d.8")?
+    made := libraries(device, [library_source(), whole_source(), passes_source()], "std.gfx3d.8")?
     library := made[0]
-    passes := made[1]
+    passes := made[2]
     back_pso := flat_pipeline(device, passes, "back_f", PIXEL_FORMAT, 4, 0, main: true)?
     depth_desc := msg0(class_of("MTLDepthStencilDescriptor"), "new")
     # MTLCompareFunctionLess is 1.
@@ -2444,6 +2451,7 @@ pub fn open() Metal ! MetalError
         depth: depth,
         clear_depth: clear_depth,
         library: library,
+        whole: made[1],
         passes: passes,
         lit_sets: [LitSet(mask: FX_FULL, pipes: [])],
         flake_over: 0,
@@ -3402,7 +3410,7 @@ fn Metal.lit_want(self, mask int, slot int) Want
     part := slot % 4
     if slot < 8
         return Want(
-            library: self.library,
+            library: if part == 1 then self.whole else self.library,
             part: [Part.Cut, Part.Whole, Part.Clear, Part.Veil][part],
             bends: slot >= 4,
             effects: mask,
