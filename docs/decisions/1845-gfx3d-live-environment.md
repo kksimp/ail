@@ -52,8 +52,8 @@ fresh: one side a call, the last whole round fading in over the next. The game n
 
 ## Consequences
 
-- What is mirrored is right for a thing at `at` and shifted elsewhere, as in ADR 1724. A box for the street is the next
-  step (#3458).
+- What is mirrored is right for a thing at `at` and shifted elsewhere, as in ADR 1724, unless the
+  call names the street's box ([ADR 1850](1850-gfx3d-street-walls.md)).
 - A thing that moves shows up to two rounds late: 12 frames, a fifth of a second at 60.
 - On Vulkan and Metal the sides stay on the card: twelve pictures an environment (the round being drawn and the last
   whole one, by turns), and a small pass that takes each side of the shown cube a share of the way. At 128 pixels that

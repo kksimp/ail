@@ -2293,7 +2293,7 @@ surroundings (std.gfx3d.50) that show the scene as it is now, six pictures
 `size` pixels a side, black at first, and returns their handle for
 `Scene.reflections` (std.gfx3d.57).
 `renderer.refresh_environment(handle, scene, at, near: 0.1, reach: 80.0,
-leave_out: [], cut: false)`, called once a frame before the frame, draws them
+leave_out: [], cut: false, walls: none)`, called once a frame before the frame, draws them
 anew and says whether it drew. A call draws one side as `cube_camera(at,
 side, near)` sees it, so six calls are a round; the `at`, `near` and `reach`
 of a round are those of its first call. The calls of the next round show the
@@ -2325,6 +2325,23 @@ What a call costs: when it draws, one frame of `size` by `size` pixels of the
 items within `reach`, and a look through all items; when it does not, only a
 look for a shiny item in view, or nothing when the eye is past `reach`.
 `Timings.around_ms` says what the GPU took. *(ADR 1845)*
+
+**std.gfx3d.140** — `walls` of `refresh_environment` (std.gfx3d.136) names two
+opposite corners of a box with its sides along the axes, between the house
+fronts of a street and from the road up to the roofs. What mirrors the live
+surroundings then takes what is on the box where its mirrored line meets it:
+from the surface's place, moved to the nearest place in the box, along the
+mirrored direction to the box, and from the place the shown pictures were
+drawn from towards that point. While a round is shown a share at a time, that
+place moves by the same shares. A surface up to `WALLS_NEAR` (1) outside the
+box does so in full, one `WALLS_FAR` (3) or more outside mirrors as without
+walls, and between them the two directions blend by a smooth step. House
+fronts and the road that stand on the box are where a flat mirror shows them;
+what stands inside it, a car or a person, is shown as if painted on the box.
+The box belongs to the call: one without `walls` that draws takes it away.
+`Walls.towards(place, way)` is that direction, `scene.walls_in(textures)` the
+box of what the scene mirrors, and `walls_block(walls)` its 12 numbers for a
+GPU. *(ADR 1850)*
 
 **std.gfx3d.73** — `renderer.set_load_limit(ms)` sets the most milliseconds
 of a frame that go to handing new meshes to the GPU. With the limit 0, as at

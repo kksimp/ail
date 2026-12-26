@@ -1889,6 +1889,50 @@ fn reflected(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderEr
             print("live surroundings (grade {graded}), {calls} calls on: {off} of 65536 pixels differ {off < 1800}, {changed} changed since {(changed > 100) == (calls == 3)}")
             for x, y in [(150, 150), (105, 150), (128, 230)]
                 print("  at {x},{y}: gpu {n.pixel(x, y).to_hex()} cpu {o.pixel(x, y).to_hex()} {near(n.pixel(x, y), o.pixel(x, y))}")
+    # The street's walls (std.gfx3d.140): what is mirrored moves to its place,
+    # the same on both, also while the place the pictures are drawn from moves.
+    unwalled := cpu.render(scene, 256, 256)?
+    room := (gfx3d.v3(-4.9, -4.9, -4.9), gfx3d.v3(4.9, 4.9, 4.9))
+    for calls in [1, 8]
+        for _ in 0..calls
+            beside := if calls == 1 then gfx3d.v3(1.2, 0.4, 0.8) else gfx3d.v3(-0.6, 0.9, 0.2)
+            _ := gpu.refresh_environment(
+                street,
+                scene,
+                beside,
+                leave_out: [mirror_at],
+                cut: calls == 1,
+                walls: room,
+            )?
+            _ := cpu.refresh_environment(
+                street,
+                scene,
+                beside,
+                leave_out: [mirror_at],
+                cut: calls == 1,
+                walls: room,
+            )?
+        n := gpu.render(scene, 256, 256)?
+        o := cpu.render(scene, 256, 256)?
+        mut off := 0
+        mut moved := 0
+        for y in 0..256
+            for x in 0..256
+                if not near(n.pixel(x, y), o.pixel(x, y))
+                    off += 1
+                if not near(o.pixel(x, y), unwalled.pixel(x, y))
+                    moved += 1
+        print("live surroundings with walls, {calls} calls on: {off} of 65536 pixels differ {off < 1800}, and the walls move {moved} {moved > 1000}")
+    _ := gpu.refresh_environment(street, scene, origin, leave_out: [mirror_at], cut: true)?
+    _ := cpu.refresh_environment(street, scene, origin, leave_out: [mirror_at], cut: true)?
+    after := gpu.render(scene, 256, 256)?
+    without := cpu.render(scene, 256, 256)?
+    mut left := 0
+    for y in 0..256
+        for x in 0..256
+            if not near(after.pixel(x, y), without.pixel(x, y))
+                left += 1
+    print("live surroundings, walls taken away: {left} of 65536 pixels differ {left < 1800}")
     # A side drawn between two frames leaves what the first keeps for the
     # second: the frame it mirrors and the one it is smoothed with.
     scene.mirror_frame = gfx3d.MirrorFrame()
