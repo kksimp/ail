@@ -1,0 +1,117 @@
+## The soft edge of a cut-out (std.gfx3d.113): a finish's `fringe` draws the
+## pixels the cutoff leaves out, each as see-through as its alpha is under
+## the cutoff; far away the item is the plain cut-out.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn near_to(a float, b float) bool
+    (a - b).abs() < 1.0e-6 * (1.0 + b.abs())
+
+fn part(img image.Image, x int, y int, shift int) int
+    (img.pixel(x, y) >> shift) & 255
+
+## How many pixels differ at all.
+fn differing(a image.Image, b image.Image) int
+    mut count := 0
+    for y in 0..a.height
+        for x in 0..a.width
+            if a.pixel(x, y) != b.pixel(x, y)
+                count += 1
+    count
+
+## White, its alpha falling from 1 at the left to 0 at the right; the color
+## of the see-through pixels is `under`.
+fn fading(size int, under int) image.Image ! image.ImageError
+    mut px := List[u8]()
+    for _ in 0..size
+        for x in 0..size
+            a := 255 - 255 * x / (size - 1)
+            px.push((if a > 0 then 255 else under).to_u8())
+            px.push((if a > 0 then 255 else under).to_u8())
+            px.push((if a > 0 then 255 else under).to_u8())
+            px.push(a.to_u8())
+    image.image(size, size, bytes.from_list(px))?
+
+fn main() ! render.RenderError
+    # The share: nothing at or over the cutoff and at no alpha, in between
+    # the alpha over the cutoff, by the finish's fringe and how close.
+    hair := gfx3d.Finish(fringe: 1.0, near: 100.0)
+    print("share {gfx3d.fringe_share(hair, 0.5, 0.5, 400.0)} {gfx3d.fringe_share(hair, 0.0, 0.5, 400.0)} {near_to(gfx3d.fringe_share(hair, 0.25, 0.5, 400.0), 0.5)}")
+    half := gfx3d.Finish(fringe: 0.5, near: 100.0)
+    print("half {near_to(gfx3d.fringe_share(half, 0.25, 0.5, 400.0), 0.25)}")
+    print("far {gfx3d.fringe_share(hair, 0.25, 0.5, 50.0)} between {near_to(gfx3d.fringe_share(hair, 0.25, 0.5, 75.0), 0.25)}")
+    print("at the cutoff {gfx3d.fringe_share(hair, 0.499999, 0.5, 400.0) > 0.99}")
+    # A picture's see-through pixels take the color beside them.
+    spotted := fading(8, 0) else err
+        return render.RenderError(why: err.why)
+    spread := gfx3d.spread_color(spotted)
+    print("spread {part(spotted, 7, 3, 24)} to {part(spread, 7, 3, 24)}, alpha {part(spread, 7, 3, 0)}, the rest as it was {spread.pixel(3, 3) == spotted.pixel(3, 3)}")
+    mut r := render.software()
+    # A square facing the camera, its picture's left at its left.
+    card := r.add_mesh(gfx3d.Mesh(
+        positions: [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0],
+        normals: [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+        indices: [0, 1, 2, 0, 2, 3],
+        uvs: [0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+    ))
+    wall := r.add_mesh(gfx3d.box(8.0, 8.0, 0.1))
+    picture := fading(64, 255) else err
+        return render.RenderError(why: err.why)
+    tex := r.add_texture(picture)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 3.0), gfx3d.v3(0.0, 0.0, 0.0), 45.0, 1.0)
+    items := [
+        gfx3d.Instance(mesh: wall, at: gfx3d.v3(0.0, 0.0, -1.0), color: 0x2040c0),
+        gfx3d.Instance(
+            mesh: card,
+            at: gfx3d.v3(0.0, 0.0, 0.0),
+            color: 0xffffff,
+            texture: tex,
+            cutoff: 0.5,
+            rough: 1.0,
+            finish: 0,
+        ),
+    ]
+    mut scene := gfx3d.scene(cam, items, 0x000000)
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 1.0, diffuse: 0.0)
+    scene.finishes = [gfx3d.Finish(near: 20.0)]
+    plain := r.render(scene, 96, 96)?
+    scene.finishes = [gfx3d.Finish(fringe: 1.0, near: 20.0)]
+    print("which {scene.fringe_of(0)} {scene.fringe_of(1)} {scene.fringed(96.0)} {scene.fringes()}")
+    soft := r.render(scene, 96, 96)?
+    # The card's left half is solid; its right half was the wall and is now
+    # the card over the wall, less of it the further right.
+    mut same_left := true
+    mut falls := true
+    for x in 20..46
+        if soft.pixel(x, 48) != plain.pixel(x, 48)
+            same_left = false
+    for x in 50..72
+        if part(soft, x, 48, 24) < part(
+            soft,
+            x + 1,
+            48,
+            24,
+        ) or part(soft, x, 48, 24) <= part(plain, x, 48, 24)
+            falls = false
+    print("solid part as before {same_left}, the edge falls away {falls}, pixels changed {differing(plain, soft) > 300}")
+    print("no jump at the cutoff {part(soft, 47, 48, 24) - part(soft, 49, 48, 24) < 24}")
+    # Far away: the plain cut-out.
+    scene.finishes = [gfx3d.Finish(fringe: 1.0, near: 1.0e9)]
+    far := r.render(scene, 96, 96)?
+    print("far form: {differing(plain, far)} pixels differ, {scene.fringed(96.0).len()} drawn again")
+    scene.finishes = [gfx3d.Finish(fringe: 1.0, near: 20.0)]
+    scene.quality = 0.0
+    low := r.render(scene, 96, 96)?
+    print("low quality: {differing(plain, low)} pixels differ")
+    scene.quality = 1.0
+    # Something nearer hides the edge; the edge writes no depth.
+    scene.items.push(gfx3d.Instance(
+        mesh: wall,
+        at: gfx3d.v3(0.0, 0.0, 1.0),
+        color: 0x00ff00,
+        scale: gfx3d.v3(0.1, 0.1, 1.0),
+    ))
+    hidden := r.render(scene, 96, 96)?
+    print("hidden behind what is nearer {part(hidden, 55, 48, 16) > 200 and part(hidden, 55, 48, 24) < 40}")
