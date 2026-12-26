@@ -4246,6 +4246,26 @@ pub struct Plan
     ## For each lamp that casts shadows, the draws of its squares of the shadow
     ## map (std.gfx3d.58).
     pub lamps List[List[Run]] = []
+    ## The draws of the rain's square (std.gfx3d.85): of those of `map`, the
+    ## stretches of records that reach into it.
+    pub rain List[Run] = []
+
+## The stretches of `run`, whose records are those of `items`, that lie in the
+## rain's square seen by `matrix`. What casts for the sun lies mostly beside it.
+fn Plan.rain_from(mut self, run Run, items List[int], held Places, matrix Mat4)
+    mut from := -1
+    for k in 0..items.len() + 1
+        if k < items.len() and held.within(items[k], matrix.m)
+            if from < 0
+                from = k
+        elif from >= 0
+            self.rain.push(Run(
+                item: run.item,
+                first: run.first + from,
+                count: k - from,
+                bends: run.bends,
+            ))
+            from = -1
 
 ## For each lamp that casts shadows, the first `lamp_shadows()` of `points`,
 ## the items of `order` that cast and may reach within its reach, in `order`'s
@@ -4350,7 +4370,7 @@ pub fn Scene.plan(
         records.reserve(seen.len() * INSTANCE_BYTES)
     for batch in self.batches(seen, joints: joints)
         main.push(self.run_of(batch, joints, mut records, mut bones, mut starts, placed))
-    Plan(map: map, main: main, records: records, joints: bones, lamps: lamps)
+    Plan(map: map, main: main, records: records, joints: bones, lamps: lamps, rain: map)
 
 ## `plan` for a renderer that keeps `held` from frame to frame, after
 ## `Scene.place` filled it for this one: the same plan, with the start of the
@@ -4421,6 +4441,8 @@ pub fn Scene.plan_kept_into(
     plan.map.clear()
     plan.main.clear()
     plan.lamps.clear()
+    plan.rain.clear()
+    under := self.rain_square()
     mut starts := Map[int, int]()
     if self.light.shadows
         plan.records.reserve((casters.len() + seen.len()) * INSTANCE_BYTES)
@@ -4455,6 +4477,8 @@ pub fn Scene.plan_kept_into(
             run.near1 = near1
             run.near2 = near2
             plan.map.push(run)
+            if q := under
+                plan.rain_from(run, sorted.items, held, q.matrix)
         # Each lamp that casts shadows draws what is within its reach
         # (std.gfx3d.58), as `plan` does; `ordered` is `lamps_in_order`. Of a
         # lamp in `lamps_held` the renderer still has the squares, from a
@@ -5718,6 +5742,22 @@ fn Places.cells_beside(self, side Vec3, up Vec3, mid Vec3, reach float) List[boo
         out.push(away)
     out.push(false)
     out
+
+## Whether any of item `n`'s box lies between -1 and 1 across and up, where the
+## flat view `m` puts it.
+fn Places.within(self, n int, m List[float]) bool
+    k := n * PLACE_FLOATS + 9
+    for row in 0..2
+        x := m[row]
+        y := m[row + 4]
+        z := m[row + 8]
+        at := x * self.at[k] + y * self.at[k + 1] + z * self.at[k + 2] + m[row + 12]
+        r := (x * self.at[k + 3] + y * self.at[k + 4] + z * self.at[k + 5]).abs()
+            + (x * self.at[k + 6] + y * self.at[k + 7] + z * self.at[k + 8]).abs()
+            + (x * self.at[k + 9] + y * self.at[k + 10] + z * self.at[k + 11]).abs()
+        if at.abs() - r > 1.0
+            return false
+    true
 
 ## Whether any of item `n`'s box may be in the picture, as `Sight.sees` says.
 pub fn Places.seen(self, n int, sight Sight) bool
@@ -7259,7 +7299,7 @@ pub struct MapPart
     ## for the sun's.
     pub face int = -1
     ## Which of the sun's squares this is, for `Run.in_square`; -1 for a
-    ## lamp's and the rain's, which draw everything.
+    ## lamp's, which draws everything, and the rain's, which has draws of its own.
     pub step int = -1
 
 ## Every square a GPU draws of the shadow map: the sun's `squares`, then six
