@@ -538,6 +538,10 @@ struct Post
     first int
     middle int
     last int
+    ## Like `middle`, but it keeps the color's samples and the depth: for the
+    ## items drawn once more between the shade of the corners and the light
+    ## of the air (std.gfx3d.112), after which `middle` takes the frame up.
+    between int
 
 ## The device and what does not depend on the frame size.
 pub struct Vulkan
@@ -3908,6 +3912,9 @@ fn Vulkan.record(
     mut bare_runs := List[int]()
     mut bare_pipes := List[int]()
     middle := if parts := post then parts.middle else 0
+    # 0 with no light of the air: the items drawn once more are then in
+    # `middle` itself.
+    between := if parts := post then parts.between else 0
     if parts := post
         i64_at(pass_info, 16, parts.first)
     unsafe
@@ -4068,7 +4075,7 @@ fn Vulkan.record(
                                 beams,
                                 hazes,
                                 pass_info,
-                                middle,
+                                if bare_runs.len() > 0 and between != 0 then between else middle,
                                 viewport,
                                 scissor,
                                 part: if bare_runs.len() > 0 then 1 else 0,
@@ -4088,18 +4095,19 @@ fn Vulkan.record(
                                     h,
                                 )
                                 draws += bare_runs.len()
-                                self.record_creases(
-                                    made,
-                                    scene,
-                                    shade,
-                                    beams,
-                                    hazes,
-                                    pass_info,
-                                    middle,
-                                    viewport,
-                                    scissor,
-                                    part: 2,
-                                )
+                                if between != 0
+                                    self.record_creases(
+                                        made,
+                                        scene,
+                                        shade,
+                                        beams,
+                                        hazes,
+                                        pass_info,
+                                        middle,
+                                        viewport,
+                                        scissor,
+                                        part: 2,
+                                    )
                             owed = false
                             # The passes between bound their own of all these.
                             current = 0
@@ -4272,7 +4280,7 @@ fn Vulkan.record(
                     beams,
                     hazes,
                     pass_info,
-                    middle,
+                    if bare_runs.len() > 0 and between != 0 then between else middle,
                     viewport,
                     scissor,
                     part: if bare_runs.len() > 0 then 1 else 0,
@@ -4293,18 +4301,19 @@ fn Vulkan.record(
                         h,
                     )
                     draws += bare_runs.len()
-                    self.record_creases(
-                        made,
-                        scene,
-                        shade,
-                        beams,
-                        hazes,
-                        pass_info,
-                        middle,
-                        viewport,
-                        scissor,
-                        part: 2,
-                    )
+                    if between != 0
+                        self.record_creases(
+                            made,
+                            scene,
+                            shade,
+                            beams,
+                            hazes,
+                            pass_info,
+                            middle,
+                            viewport,
+                            scissor,
+                            part: 2,
+                        )
                 vkCmdSetViewport(cb, 0, 1, viewport)
                 vkCmdSetScissor(cb, 0, 1, scissor)
         if not blending
@@ -6199,6 +6208,7 @@ fn Vulkan.post(mut self, scene gfx3d.Scene, target Target) Post? ! VulkanError
     first := self.part(-1, -1, if shaded then 2 else 5, shaded, false)?
     middle := if shaded then self.part(2, 4, if lit then 5 else 2, false, not lit)? else 0
     last := if lit then self.part(2, -2, 2, false, true)? else 0
+    between := if shaded and (aired or hazy) then self.part(2, 4, 2, true, false)? else 0
     creases := if shaded then self.creased(target, scene.occlusion_half())? else none
     glow := if lit then self.glowing(target)? else none
     beams := if aired then self.beaming(target, false)? else none
@@ -6214,6 +6224,7 @@ fn Vulkan.post(mut self, scene gfx3d.Scene, target Target) Post? ! VulkanError
         first: first,
         middle: middle,
         last: last,
+        between: between,
     )
 
 # ---- Windows: frames presented by a swapchain, with no copy to the CPU ----
