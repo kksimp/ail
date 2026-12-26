@@ -2779,10 +2779,16 @@ fn probed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
             _ := held.settle(10.0)
         gpu.update_probes(handle, held)?
         cpu.update_probes(twin, held)?
+        # The same scene without probes first, to tell what differs without them.
+        scene.probes = none
+        a := gpu.render(scene, 320, 180)?
+        b := cpu.render(scene, 320, 180)?
         scene.probes = handle
         g := gpu.render(scene, 320, 180)?
         scene.probes = twin
         h := cpu.render(scene, 320, 180)?
+        mut bare := 0
+        mut both := 0
         mut total := 0
         mut most := 0
         mut over := 0
@@ -2793,9 +2799,13 @@ fn probed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                 most = most.max(d)
                 if d > 6
                     over += 1
+                if apart(a.pixel(x, y), b.pixel(x, y)) > 6
+                    bare += 1
+                    if d > 6
+                        both += 1
         # Edges differ as they do without probes.
         good := over < 900 and total < 57600
-        print("light probes (painted floor {painting}): mean {total.to_float() / 57600.0}, worst {most}, {over} pixels over 6 {good}")
+        print("light probes (painted floor {painting}): mean {total.to_float() / 57600.0}, worst {most}, {over} pixels over 6 {good}; without probes {bare}, {both} of them the same pixels")
 
 ## The most that a channel of two pixels differs.
 fn apart(a int, b int) int
