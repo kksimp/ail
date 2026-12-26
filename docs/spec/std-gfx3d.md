@@ -387,13 +387,23 @@ bit. *(ADR 1709)*
 **std.gfx3d.42** — `scene.wind` is the direction the wind blows in and, as its
 length, how hard; `Instance.sway` is how far an item gives to it. A point of a
 swaying item, at `p` in the world, is drawn at `p` plus
-`wind * sway * h * (0.65 + 0.35 * sin(phase))`, where `h` is how far `p` is above
-or below the item's `at`, `phase` is `2.5 * scene.time - 1.5 * d`, and `d` is
-how far `p` lies along the wind's level direction, so gusts travel downwind and a
-mesh whose origin is where it is held (the foot of a blade, the top of hung
-cloth) stays fastened there. Shadows move with it; normals do not turn. Nothing
-sways without `wind`, or with a `sway` of 0. `scene.swayed(item, p)` is the
-moved point. *(ADR 1692)*
+`wind * sway * h * gust`, where `h` is how far `p` is above or below the item's
+`at` and `gust` is `1 - share + share * sin(phase)`, `phase` is
+`speed * scene.time - ripple * d`, and `d` is how far `p` lies along the wind's
+level direction, so gusts travel downwind and a mesh whose origin is where it is
+held (the foot of a blade, the top of hung cloth) stays fastened there. Shadows
+move with it; normals do not turn. Nothing sways without `wind`, or with a
+`sway` of 0. `scene.swayed(item, p)` is the moved point.
+
+`speed`, `ripple` and `share` are `scene.gusts`, a `Gusts`; `none`, the
+default, is `Gusts()`: 2.5 radians a second, 1.5 radians a unit and 0.35, so a
+gust is `6.28 / ripple` units from the next. `ripple` counts in tenths up to
+6.3 and `share` in hundredths from 0 to 1 (`Gusts.held`), on every renderer.
+`scene.gust(p)` is `gust` at a place for a `sway` above 0, a number without a
+unit from `1 - 2 * share` to 1, and 1 without wind: whatever else the wind
+moves reads it or the three numbers, so that it leans in the same gusts.
+`scene.gust_clock()` is what an item's record carries to a GPU.
+*(ADR 1692, ADR 1809)*
 
 **std.gfx3d.43** — `Light.shadow_steps` above 1, with a `shadow_reach`, shares
 the shadow map between that many squares around the camera's eye, 4 at most,
