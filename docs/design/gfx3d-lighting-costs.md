@@ -93,3 +93,40 @@ submit, the present call, reading back and the rest), the collector's runs and p
 Off screen, submit lasts until the GPU is done. The parts are the program's time; the GPU's own is in
 `Renderer.timings()`. With the switch on each frame reads `gc.stats()`, which ends a sweep the collector had put off;
 the line gives that cost as "reading it". It prints nothing when unset.
+
+## Many items: which are in sight
+
+A renderer keeps where every item is (`Places`) and works out again only the items that moved. Whether an item is in
+sight depends on the camera, so it is asked every frame, and asking every item was the largest pass over a large
+scene. From 128 items `Places` also keeps them in cells of a grid on the ground, about 32 a cell, each with a box
+around its items' boxes; `Places.seen_into` asks the cells first. A cell wholly beyond one side of the view answers
+"out" for its items and one wholly inside all six "in"; only the cells the view's edge crosses ask their items. A cell
+within a hair of a side counts as crossed, so rounding cannot make the answer differ from the items' own:
+`tests/cases/std_gfx3d_cells.ail` compares the two item by item. Nothing the camera decides is kept from frame to
+frame. Only moved items change cells; a cell's box only grows until the grid is made again (after as many moves as
+half the items), and a frame in which most items move has no grid.
+
+Measured 2026-12-25 on a cloud x86-64 CPU, half the items in sight: 0.49 to 0.26 ms a frame at 20,000 items, 2.95 to
+1.15 ms at 100,000; the same within noise when every item moves, and `Scene.place` the same within noise.
+
+`Scene.casters` asks the same cells which items lie over a shadow map with a `shadow_reach`: a cell wholly beside the
+map's square takes its items out before any is read, with the same hair, and the same test compares it with asking
+each item. Measured the same day on the same CPU, about 470 casters within 60 m: 0.26 to 0.10 ms a frame at 20,000
+items, 1.24 to 0.30 ms at 100,000 (`tools/job3d/sight.ail`).
+
+`Scene.reach` reads only the items `Scene.place` marked: those it placed anew and those that start or stop casting
+(`Places.casting`), and every item when the light turns or a mesh gains or loses its vertices. Before, it read every
+item each frame to see whether it still cast. The same test compares the kept numbers with ones worked out anew over
+48 frames of such changes. Same CPU: 0.16 to 0.04 ms a frame at 20,000 items, 0.8 to 0.1 ms at 100,000, and the same
+when every item moves.
+
+Measured 2026-12-25 on the designer's machines (M2, then a Ryzen 9 5900X), 300 of the items moving, ms a frame:
+
+| Pass | 20,000 items | 100,000 items |
+|---|---|---|
+| In sight | 0.35 to 0.13, 0.41 to 0.15 | 2.10 to 0.75, 2.46 to 0.98 |
+| Casters | 0.15 to 0.03, 0.15 to 0.05 | 0.72 to 0.16, 0.83 to 0.21 |
+| Reach, with the mark `Scene.place` makes for it | 0.02 less, 0.02 less | 0.33 less, 0.55 less |
+
+When every item moves nothing gains, and `Scene.place` costs about 2% more on the M2 (0.03 ms at 20,000 items) for
+the mark.
