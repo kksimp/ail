@@ -57,7 +57,9 @@ the CPU's; inside a face the colors agree within 2 in 255. *(ADR 1692)*
 On a GPU that draws in tiles (every Apple chip) the 4 samples of a frame that no
 later pass reads are kept in the tiles' own memory and take none of the
 machine's, 64 MB at 1920 by 1080; the picture is the same. `AIL_3D_TILE_MEMORY=0`
-turns that off, for comparison.
+turns that off, for comparison. When `render.open()` gives the CPU because
+Metal or Vulkan refused, `renderer.refused()` is what it said, and empty
+otherwise.
 
 **std.gfx3d.9** — `use std.gfx3d.viewport`: `new(id, w, h)` is a view in a
 `std.app` window. `node(ops)` is the canvas to put in the tree, with `ops` drawn
@@ -710,15 +712,26 @@ straight towards it; `light.shaft_light` is that times the sun's color,
 (60) without one.
 
 **std.gfx3d.63** — `renderer.prepare(scene, w, h)` makes at once what the
-first `w` by `h` frame of `scene` would make on a GPU: the frame's target,
-the passes over the frame that its effects need (std.gfx3d.45, .46, .59, .62)
-and the shaders for the set of effects it uses, so that a game makes them
-while it loads and no frame waits for them. Only the scene's settings count,
-not its items; the software renderer has nothing to make. Without it nothing
+first `w` by `h` frames of `scene` would make on a GPU: the frame's target,
+the passes over the frame that its effects need (std.gfx3d.45, .46, .59, .62,
+.70, .76, .77, .79, .80), the shadow map's shaders and those for the set of
+effects it uses, so that a game makes them while it loads and no frame waits
+for them. The items count by their kinds, not their number or places: a scene
+with cut-outs, patches, materials, veils, a posed mesh or particles in play is
+prepared with one of each. Shaders for posed meshes are made for a set of
+effects only when a scene that uses it has a posed mesh. The software renderer
+has nothing to make. Without it nothing
 is lost but time: a GPU that builds its shaders for each set of effects keeps
 one set with every effect from the first frame with lamps or shadows, draws
 the first frames of a new set with that, the same picture, and makes the
-set's own a shader a frame. *(ADR 1733)*
+set's own a shader a frame. `renderer.pipelines_made()` gives how many
+pipelines the GPU's driver was asked for so far and the milliseconds they
+took added up (0 on the CPU), so a program sees whether a frame waited for
+one; on Vulkan `prepare` makes several at once and waits less than that sum;
+with `AIL_3D_LATE_WARN=1`, a frame after the first `prepare` that had to make
+one names its effects on standard error, once for each set of them;
+on Vulkan `AIL_3D_COLD=N` changes the shaders' bytes and nothing else, so that
+the driver's store of built shaders misses as on a first run. *(ADR 1733)*
 
 **std.gfx3d.66** — `Instance.patches`, 0 by default and at most 1, also
 shades the item's `texture` in patches `PATCH_SPAN` (8) times its size, so
