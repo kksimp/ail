@@ -1809,34 +1809,47 @@ fn Vulkan.record_grass(self, scene gfx3d.Scene, to_clip List[float])(int, int)
     if self.lawn_tiles.len() == 0
         return (0, 0)
     cb := self.command
-    push := rec(128)
+    # The push constants: the matrix, then 8 floats a square, packed in one
+    # list, for a list a number was most of the time a square took.
+    mut push := List[u8]()
+    push.reserve(64 + self.lawn_tiles.len() * 32)
     for i in 0..16
-        f32_at(push, i * 4, to_clip[i])
+        push.push_f32_le(to_clip[i])
+    for tile in self.lawn_tiles
+        push.push_f32_le(tile.tx.to_float())
+        push.push_f32_le(tile.tz.to_float())
+        push.push_f32_le(gfx3d.grass_seed(tile.tx, tile.tz).to_float())
+        push.push_f32_le((gfx3d.GRASS_FRAME_FLOATS + tile.field * gfx3d.GRASS_FIELD_FLOATS).to_float())
+        push.push_f32_le(tile.points.to_float())
+        push.push_f32_le(0.0)
+        push.push_f32_le(tile.first.to_float())
+        push.push_f32_le(tile.step.to_float())
+    floats := rec(64)
+    for k in 0..16
+        u32_at(floats, k * 4, push.u32_le(k * 4))
     sets := rec(8)
     i64_at(sets, 0, lawn.set)
     mut points := 0
     mut bound := -1
     mut piped := 0
+    # Asked once a field, not for every square.
+    wanted_by := [
+        if field.ground >= 0
+            and field.ground < self.grounds.len()
+            and self.grounds[field.ground].growth != none then lawn.placed else lawn.pipeline
+        for field in scene.grass
+    ]
     unsafe
         vkCmdBindDescriptorSets(cb, 0, lawn.layout, 0, 1, sets, 0, 0)
-        for tile in self.lawn_tiles
-            by_place := self.grounds[scene.grass[tile.field].ground].growth != none
-            wanted := if by_place then lawn.placed else lawn.pipeline
+        vkCmdPushConstants(cb, lawn.layout, 0x11, 0, 64, floats)
+        for n, tile in self.lawn_tiles.enumerate()
+            wanted := wanted_by[tile.field]
             if wanted != piped
                 vkCmdBindPipeline(cb, 0, wanted)
                 piped = wanted
-            f32_at(push, 64, tile.tx.to_float())
-            f32_at(push, 68, tile.tz.to_float())
-            f32_at(push, 72, gfx3d.grass_seed(tile.tx, tile.tz).to_float())
-            f32_at(
-                push,
-                76,
-                (gfx3d.GRASS_FRAME_FLOATS + tile.field * gfx3d.GRASS_FIELD_FLOATS).to_float(),
-            )
-            f32_at(push, 80, tile.points.to_float())
-            f32_at(push, 88, tile.first.to_float())
-            f32_at(push, 92, tile.step.to_float())
-            vkCmdPushConstants(cb, lawn.layout, 0x11, 0, 128, push)
+            for k in 0..8
+                u32_at(floats, k * 4, push.u32_le(64 + n * 32 + k * 4))
+            vkCmdPushConstants(cb, lawn.layout, 0x11, 64, 32, floats)
             slot := if tile.points >= 9 then 0 elif tile.points >= 5 then 1 else 2
             if slot != bound
                 if held := lawn.index[slot]
@@ -1845,7 +1858,7 @@ fn Vulkan.record_grass(self, scene gfx3d.Scene, to_clip List[float])(int, int)
                 bound = slot
             vkCmdDrawIndexed(cb, tile.count * (tile.points - 2) * 3, 1, 0, 0, 0)
             points += tile.points * tile.count
-    release(push)
+    release(floats)
     release(sets)
     (self.lawn_tiles.len(), points)
 
