@@ -238,15 +238,18 @@ fn main() ! render.RenderError
 
 - **Capsules alone are not enough.** They keep the chains out of a leg that steps forward, but the cloth between two
   chains still cut 60 mm into it. With `between: 3` nothing was in the legs up to a stride of 34 degrees to each side
-  (tests/cases/std_gfx3d_wear.ail). At 57 degrees some still is.
+  (tests/cases/std_gfx3d_wear.ail). `bend` then puts the middle of each link out of the limbs too, where a raised knee
+  stands. Give each leg a thigh and a shin: nothing was more than 2 mm in at a walk, a jog or a run of 57 degrees.
+- **Set the upper edge of a lining well inside the coat.** One that lies close under the cloth comes through it.
 - **Hang a chain in front of each leg and behind it**, and let the capsule reach below the hem, by a second one on the
   shin for a long coat. Cloth slips under the end of a capsule that stops above it.
 - **A capsule a little thicker than the leg** (1 to 2 cm) keeps the cloth's flat triangles off it.
 - **Weights:** a vertex on a row of joints belongs whole to that joint; between two rows it goes from one to the
   other; the hem goes with the last joint. Above the top row the coat keeps the body's own weights.
 - **`length` and `lengths` are in the world:** times the item's size, when that is not 1.
-- **Cost:** on one cloud core, a coat of 6 x 3 with two legs, a frame: `hang` 4.3 us, the step 5.8 us, `bend` 0.9 us.
-  With `between: 0`: 2.6, 2.6 and 0.9 us.
+- **Cost:** on one cloud core, a coat of 6 x 3 with two legs, a frame: `hang` 4.3 us, the step 5.8 us, `bend` 0.9 us
+  and 1 to 5 us more to put the links out of the limbs, by how many are near. With `between: 0` the first three are
+  2.6, 2.6 and 0.9 us.
 
 ## What to choose
 

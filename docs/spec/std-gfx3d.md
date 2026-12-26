@@ -2373,8 +2373,10 @@ begin. Its `id` names the garment in `cloth`. Every frame:
   size in all directions, when the chains are in the world.
 - `coat.bend(cloth, mut pose, mix = 1.0)` after it: joint `first + chain *
   points + link` becomes that blend at the top of its link, then the link's
-  shift and its turn by the shortest way. `pose` is made longer when it is too
-  short. With `mix` 0 the cloth goes with the body alone.
+  shift and its turn by the shortest way. The middle and the lower end of each
+  link, and the `between` places at those heights, are first put out of the
+  limbs, never farther than with no movement; the chains in `cloth` do not
+  move with that. `pose` is made longer when it is too short. With `mix` 0 the cloth goes with the body alone.
 
 A `wear.Limb(joint, from, to, wide, narrow)` is a capsule that goes with a
 joint of the body, given in the mesh's space with no movement. It is a body of

@@ -27,7 +27,17 @@ most of its 35 microseconds a coat a frame. Its cloth also went into a leg that 
     out than its place at rest (std.chains.6). `hang` takes the places at rest out of the limbs first, towards the
     side they were made on.
   - The chains stayed out, and the cloth between two of them was still 62 mm in the leg. `Garment.between` looks
-    after places between neighbours. With 3 of them, nothing is in the leg up to 34 degrees; at 57 some is.
+    after places between neighbours. With 3 of them, nothing is in a straight leg up to 34 degrees.
+- **`bend` pushes once more, on what is drawn.** The solver looks after points and the way between them at one height,
+  so a raised knee stood in the middle of the lowest link in front: 10 mm deep at a walk, 30 at a jog and 61 at a run,
+  with a thigh and a shin on each side, and up to 55 in the game. The middle and the end of each link, at the places
+  between chains too, now leave the limbs. The chains do not feel it. A node beside the knee is as near the shin as
+  the thigh; that no longer counts as midway between two legs, which had let the shin throw the hem to its other side.
+  After both: 0, 1 and 0 mm. It costs about 4 microseconds a coat, 5 at the most, where a frame took 19 to 20 (four limbs, cloud).
+  A plane test leaves out most limbs first; two passes, three places along a link, or straight out of the limb instead
+  of to its own side were no better.
+- **A place goes no farther out of a limb than it was made,** by its own distance at rest. The blend of its corners'
+  distances, used first, is too large on a curve: a sleeve made inside a capsule was pushed 41 mm off, now under 1.
 - Off unless used: `between` is 0, and with it 0 a garment moves as before to the last bit.
 
 Cost on one cloud core for 6 x 3 with two legs, a frame at 60: `hang` 4.3, step 5.8, `bend` 0.9 microseconds; with
