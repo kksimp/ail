@@ -61,6 +61,13 @@ chosen at when the call names one (`zoom:`). With quality 1 and no zoom named no
 and not assumed, because the distances of programs written before this were chosen at whatever angle of view they
 had. No `Scene.detail_scale`: it would be a second number saying what `quality` says.
 
+### Which items were hidden
+
+`renderer.hidden_items()` lists the items the hider left out of the last frame (std.gfx3d.78), where
+`renderer.hidden()` only counted them. A game passes `seen: false` to `pick` for those, a frame late, which the
+second a thing keeps its level out of sight covers. While the hider rests the list is empty and everything counts
+as seen: finer than needed, never coarser. The hider keeps the list as it goes, a push for each hidden item.
+
 ## Alternatives
 
 - **The budget by GPU milliseconds.** What the issue first had. Wrong on both machines for the reasons above.
