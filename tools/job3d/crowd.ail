@@ -1,6 +1,7 @@
 ## A crowd: `bodies` bodies of `parts` items each with 23 joints, moving every
 ## frame, under a sun with shadows in 3 steps. Prints the processor's time of a
-## frame and how often memory was collected.
+## frame and how often memory was collected. `crowd.ail 110 100 packed` gives
+## each body one packed pose (std.gfx3d.139) in place of a list per piece.
 
 use std.gc
 use std.gfx3d
@@ -15,6 +16,7 @@ fn main() ! render.RenderError
     frames := if args.len() > 1 then (args[1].to_int() else 100) else 100
     mut r := render.open_gpu()?
     # A mesh for each of a body's ten pieces.
+    shared := args.len() > 2
     mut on := List[int]()
     for p in 0..10
         mut part := gfx3d.box(0.2, 0.2, 0.2)
@@ -32,13 +34,17 @@ fn main() ! render.RenderError
     mut items := [gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0x406040)]
     for b in 0..bodies
         pose := [gfx3d.identity() for _ in 0..23]
+        packed := gfx3d.packed_pose(pose)
         for p in 0..10
             at := gfx3d.v3(
                 (b % 20).to_float() - 10.0,
                 0.3 + p.to_float() * 0.15,
                 (b / 20).to_float() - 4.0,
             )
-            items.push(gfx3d.Instance(mesh: on[p], at: at, color: 0xd0a080, pose: pose))
+            if shared
+                items.push(gfx3d.Instance(mesh: on[p], at: at, color: 0xd0a080, bones: packed))
+            else
+                items.push(gfx3d.Instance(mesh: on[p], at: at, color: 0xd0a080, pose: pose))
     scene.items = items
     mut held := gc.stats()
     mut spent := 0
