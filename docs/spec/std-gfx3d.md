@@ -2358,3 +2358,57 @@ direction, at the scene's `time` and with the scene's gusts (`Scene.gusting`),
 so cloth gusts in time with the leaves the same wind sways (std.gfx3d.42). The length of `Scene.wind` is how far things
 bend and not a speed, so the speed is given. Still air without a wind.
 *(ADR 1803)*
+
+**std.gfx3d.134** — `use std.gfx3d.wear` hangs a garment of `std.chains` on
+the joints of a body. `wear.worn(mut cloth, garment, mesh, roots, rest, first,
+limbs = [], past = 0.0)` adds `garment` to `cloth`; `mesh` is the cloth as the body alone
+bends it (std.gfx3d.26), `roots` and `rest` are as `Chains.set` takes them, in
+the mesh's space with no movement, and `first` is where the garment's joints
+begin. For a `linked` garment that is no `ring`, `past` is how far its cloth
+goes on beyond the outer chains, in the ways between two chains, along the
+circle through the last three; there it moves with the outer chain's joints.
+Its `id` names the garment in `cloth`. Every frame:
+
+- `coat.hang(mut cloth, pose, place = none)` before `Chains.step`: each root
+  and place at rest goes where the joints of `pose` take it, blended by the
+  weights at the nearest point of `mesh`; the last point of a chain goes by
+  the blend of the place above it. `place` is the item's `model()`, the same
+  size in all directions, when the chains are in the world.
+- `coat.bend(cloth, mut pose, mix = 1.0)` after it: joint `first + chain *
+  points + link` becomes that blend at the top of its link, then the link's
+  shift and its turn: the shortest way for the link, then about the link until
+  the way across, from one neighbouring chain to the other, has turned with
+  the cloth. A garment of one chain has only the first. The middle and the lower end of each
+  link, the `between` places at those heights and the cloth `past` the outer
+  chains are first put out of the limbs, never farther than with no movement; the chains in `cloth` do not
+  move with that. `pose` is made longer when it is too short. With `mix` 0 the cloth goes with the body alone.
+
+A `wear.Limb(joint, from, to, wide, narrow)` is a capsule that goes with a
+joint of the body, given in the mesh's space with no movement. It is a body of
+the garment (std.chains.6), and a place at rest it has moved into is taken out
+of it, never farther from its middle line than with no movement; so are the
+`Garment.between` places between neighbouring chains of a `linked` garment
+(std.chains.13). A joint that `pose` does not have moves nothing.
+*(ADR 1843)*
+
+```ail rules=std.gfx3d.134
+use std.chains
+use std.gfx3d
+use std.gfx3d.wear
+
+fn main()
+    # A strip of cloth that goes with joint 0, and one chain down its middle.
+    mut strip := gfx3d.box(0.2, 1.0, 0.01)
+    for _ in 0..strip.vertex_count()
+        strip.joints.extend([0, 0, 0, 0])
+        strip.weights.extend([1.0, 0.0, 0.0, 0.0])
+    mut cloth := chains.chains()
+    garment := chains.Garment(chains: 1, points: 2, length: 0.5)
+    mut flag := wear.worn(mut cloth, garment, strip, [0.0, 0.5, 0.0], [0.0, 0.0, 0.0, 0.0, -0.5, 0.0], 1)
+    mut pose := [gfx3d.Instance(mesh: 0, at: gfx3d.v3(2.0, 0.0, 0.0), color: 0).model()]
+    flag.hang(mut cloth, pose)
+    cloth.step(1.0 / 60.0, chains.Air())
+    flag.bend(cloth, mut pose)
+    x, _, _ := cloth.point(flag.id, 0, 1)
+    print("{pose.len()} joints, the hem at {x}")   # 3 joints, the hem at 2.0
+```
