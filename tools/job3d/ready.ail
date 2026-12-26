@@ -91,6 +91,7 @@ fn dress(mut scene gfx3d.Scene, what str, stem int, holes int)
                 scene.fog = gfx3d.Fog(color: 0x8fb4d8, density: 0.05)
         "a look that sharpens" => scene.look = gfx3d.Look(sharpen: 0.5)
         "rain" => scene.rain = 0.8
+        "falling snow" => scene.snow = 0.7
         "contact shadows" => scene.light.contact = 0.4
         "clouds" => scene.clouds = gfx3d.Clouds(picture: holes)
         "grass" => scene.grass = [gfx3d.Grass(ground: 0, at: gfx3d.v3(0.0, 0.0, 0.0))]
@@ -479,6 +480,7 @@ fn lit(from gfx3d.Scene, mix Mix) gfx3d.Scene
         scene.wetness = 0.6
     if mix.snow
         scene.snow_cover = 0.5
+        scene.snow = 0.6
     if mix.mirror
         scene.light.mirror = 0.8
     if mix.bounce
@@ -500,7 +502,13 @@ fn mixed() bool ! render.RenderError
         Mix(name: "snow", snow: true),
     ]
     one.r.prepare_all([lit(one.scene, mix) for mix in named], W, H)?
-    every.r.prepare_all([lit(every.scene, named[0])], W, H, any_effect: true)?
+    # What falls has a draw of its own, which `any_effect` does not name.
+    every.r.prepare_all(
+        [lit(every.scene, mix) for mix in [named[0], named[3]]],
+        W,
+        H,
+        any_effect: true,
+    )?
     mut right := true
     for mix in [
         named[0],
@@ -663,6 +671,7 @@ fn main() ! render.RenderError | fs.IoError
         "soft edges in fog",
         "soft edges, bent",
         "rain",
+        "falling snow",
         "clouds",
         "grass",
         "lying snow",
