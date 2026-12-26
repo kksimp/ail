@@ -1464,18 +1464,26 @@ fn make_particle_pipeline(device int, layout int, render_pass int, add bool) int
         release(r)
     take(cell)
 
+## The particles' pipelines, made when first needed.
+fn Vulkan.sparks_ready(mut self) Flakes ! VulkanError
+    if held := self.flakes
+        return held
+    made := Flakes(
+        over: make_particle_pipeline(self.device, self.layout, self.render_pass, false)?,
+        add: make_particle_pipeline(self.device, self.layout, self.render_pass, true)?,
+        records: none,
+        size: 0,
+    )
+    self.flakes = made
+    made
+
 ## Copies the frame's particle records to a buffer the GPU reads.
 fn Vulkan.hold_sparks(mut self, scene gfx3d.Scene) ! VulkanError
     records, groups := scene.sparks()
     self.groups = groups
     if groups.len() == 0
         return
-    mut flakes := self.flakes else Flakes(
-        over: make_particle_pipeline(self.device, self.layout, self.render_pass, false)?,
-        add: make_particle_pipeline(self.device, self.layout, self.render_pass, true)?,
-        records: none,
-        size: 0,
-    )
+    mut flakes := self.sparks_ready()?
     if records.len() > flakes.size
         if old := flakes.records
             unsafe
@@ -2016,7 +2024,8 @@ fn Vulkan.drop_glass(mut self)
 ## A window's overlay drawn over the finished frame, after the copy for
 ## mirroring was taken, so that the next frame mirrors none of it.
 fn Vulkan.overlay_last(mut self, target Target) ! VulkanError
-    mut shown := self.window else return
+    if self.window == none
+        return
     w := target.w
     h := target.h
     if self.glass_pass == 0
@@ -2027,14 +2036,7 @@ fn Vulkan.overlay_last(mut self, target Target) ! VulkanError
                 vkDestroyFramebuffer(self.device, self.glass_over, 0)
         self.glass_over = self.flat_frame(self.glass_pass, target.views[1], w, h)?
         self.glass_seen = target.views[1]
-    if shown.flat_pipeline == 0
-        shown.flat_pipeline = make_overlay_pipeline(
-            self.device,
-            shown.layout,
-            self.glass_pass,
-            one_sample: true,
-        )?
-        self.window = shown
+    self.overlay_ready(self.glass_pass)?
     cb := self.command
     flat := info(43, 64)
     u32_at(flat, 40, w)
@@ -3535,16 +3537,61 @@ fn Vulkan.cut_ready_for(mut self, mask int) ! VulkanError
     self.cut_color = color
     self.cut_color_mask = mask
 
-## Makes now everything a `w` by `h` frame of `scene` would make at its first
-## frame: the target, the passes over the frame and the lamps' pipelines for
-## the effects it uses.
+## Makes the window overlay's pipeline for a frame of one sample, which a pass
+## over the frame leaves (std.gfx3d.70), when there is a window and it has
+## none yet. `pass` is that pass's own for the overlay; all of them agree.
+fn Vulkan.overlay_ready(mut self, pass int) ! VulkanError
+    mut shown := self.window else return
+    if shown.flat_pipeline == 0
+        shown.flat_pipeline = make_overlay_pipeline(
+            self.device,
+            shown.layout,
+            pass,
+            one_sample: true,
+        )?
+        self.window = shown
+
+## Makes the passes over the finished frame that `scene` asks for: depth of
+## field, smoothing, motion blur and colour grading.
+fn Vulkan.passes_ready(mut self, scene gfx3d.Scene, target Target) ! VulkanError
+    if scene.focus_block(target.w, target.h) != none
+        made := self.focused(target)?
+        self.overlay_ready(made.over_pass)?
+    if scene.smoothing != none
+        made := self.settling(target)?
+        self.overlay_ready(made.over_pass)?
+    if scene.motion != none
+        # It has nothing to go by before a second frame, so `post` leaves
+        # out the depths it reads.
+        _ := self.creased(target, scene.occlusion_half())?
+        made := self.focused(target, moving: true)?
+        self.overlay_ready(made.over_pass)?
+    if scene.look_block(target.w, target.h) != none
+        made := self.looked(target)?
+        self.overlay_ready(made.over_pass)?
+    if scene.mirror_frame != none and self.window != none
+        if self.glass_pass == 0
+            self.glass_pass = make_flat_pass(self.device, 37, 1, 6, 6)?
+        self.overlay_ready(self.glass_pass)?
+
+## Makes now everything the first `w` by `h` frames of `scene` would make: the
+## target, the passes over the frame, the particles' pipelines and the lamps'
+## for the effects it uses.
 pub fn Vulkan.prepare(mut self, scene gfx3d.Scene, w int, h int) ! VulkanError
     if w <= 0 or h <= 0
         return VulkanError(why: "a picture needs a positive size")
+    # A frame under way may read what another size takes the place of.
+    self.finish()?
     target := self.sized(w, h)?
     _ := self.post(scene, target)?
+    self.passes_ready(scene, target)?
+    if scene.particles.len() > 0
+        _ := self.sparks_ready()?
     mask := scene.lit_extras()
-    if mask != 0 or scene.needs_lamps() or scene.light.shadows
+    if mask != 0
+        or scene.needs_lamps()
+        or scene.light.shadows
+        or scene.items.any(|item| item.pose.len() > 0)
         _ := self.build_lit(self.lit_set(LIT_FULL), 1000000)?
     if mask != 0
         _ := self.build_lit(self.lit_set(mask), 1000000)?
@@ -5617,16 +5664,8 @@ fn Vulkan.settle_frame(
     self.transition(was_deep, 7, 5, 0x1000, 0x20, 0x1000, 0x80)
     self.transition(now_deep, 6, 5, 0x800, 0x20, 0x1000, 0x80)
     if over
-        if win := self.window
-            mut shown := win
-            if shown.flat_pipeline == 0
-                shown.flat_pipeline = make_overlay_pipeline(
-                    self.device,
-                    shown.layout,
-                    made.over_pass,
-                    one_sample: true,
-                )?
-                self.window = shown
+        self.overlay_ready(made.over_pass)?
+        if self.window != none
             unsafe
                 vkCmdSetViewport(cb, 0, 1, viewport)
                 vkCmdSetScissor(cb, 0, 1, scissor)
@@ -5864,16 +5903,8 @@ fn Vulkan.look_frame(mut self, scene gfx3d.Scene, target Target, over bool) ! Vu
         vkCmdBlitImage(cb, made.picture[0], 6, frame, 7, 1, blit, 0)
     self.transition(frame, 7, 6, 0x1000, 0x800, 0x1000, 0x1000)
     if over
-        if win := self.window
-            mut shown := win
-            if shown.flat_pipeline == 0
-                shown.flat_pipeline = make_overlay_pipeline(
-                    self.device,
-                    shown.layout,
-                    made.over_pass,
-                    one_sample: true,
-                )?
-                self.window = shown
+        self.overlay_ready(made.over_pass)?
+        if self.window != none
             unsafe
                 vkCmdSetViewport(cb, 0, 1, viewport)
                 vkCmdSetScissor(cb, 0, 1, scissor)
@@ -6086,16 +6117,8 @@ fn Vulkan.lens_frame(
         vkCmdBlitImage(cb, made.picture[0], 6, frame, 7, 1, blit, 0)
     self.transition(frame, 7, 6, 0x1000, 0x800, 0x1000, 0x1000)
     if over
-        if win := self.window
-            mut shown := win
-            if shown.flat_pipeline == 0
-                shown.flat_pipeline = make_overlay_pipeline(
-                    self.device,
-                    shown.layout,
-                    made.over_pass,
-                    one_sample: true,
-                )?
-                self.window = shown
+        self.overlay_ready(made.over_pass)?
+        if self.window != none
             unsafe
                 vkCmdSetViewport(cb, 0, 1, viewport)
                 vkCmdSetScissor(cb, 0, 1, scissor)
