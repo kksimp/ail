@@ -637,6 +637,12 @@ pub struct Vulkan
     water_pipes List[int] = []
     ## The view at binding 11: the clouds' picture (std.gfx3d.124).
     cloud_view int = 0
+    ## What the solid items drew, for water to show (std.gfx3d.137): the image,
+    ## its memory and view, its size, and the view the shaders have.
+    under List[int] = []
+    under_w int = 0
+    under_h int = 0
+    under_view int = 0
     ## The frame before, for a scene that mirrors it (std.gfx3d.84): its
     ## image, memory and view, its size, the camera matrix it was drawn
     ## with, and the view at binding 8.
@@ -2810,6 +2816,7 @@ fn Vulkan.image(
 
 fn Vulkan.drop_target(mut self)
     self.drop_glass()
+    self.drop_under()
     self.drop_creases()
     self.drop_glow()
     self.drop_beams(false)
@@ -2857,6 +2864,39 @@ fn Vulkan.drop_glass(mut self)
     self.glass = []
     self.glass_vp = none
     self.glass_view = 0
+
+fn Vulkan.drop_under(mut self)
+    if self.under.len() == 3
+        unsafe
+            vkDestroyImageView(self.device, self.under[2], 0)
+            vkDestroyImage(self.device, self.under[0], 0)
+            vkFreeMemory(self.device, self.under[1], 0)
+    self.under = []
+    self.under_view = 0
+
+## Keeps what the solid items drew into the picture that water reads
+## (std.gfx3d.137), between two passes of the frame.
+fn Vulkan.keep_under(self)
+    t := self.target else return
+    if self.under.len() != 3
+        return
+    # VkImageResolve: both layers, no offsets, the size.
+    region := rec(68)
+    u32_at(region, 0, 1)
+    u32_at(region, 12, 1)
+    u32_at(region, 28, 1)
+    u32_at(region, 40, 1)
+    u32_at(region, 56, t.w)
+    u32_at(region, 60, t.h)
+    u32_at(region, 64, 1)
+    # Stages: fragment shader 0x80, color output 0x400, transfer 0x1000.
+    self.transition(t.images[0], 2, 6, 0x100, 0x800, 0x400, 0x1000)
+    self.transition(self.under[0], 0, 7, 0, 0x1000, 0x80, 0x1000)
+    unsafe
+        vkCmdResolveImage(self.command, t.images[0], 6, self.under[0], 7, 1, region)
+    self.transition(self.under[0], 7, 5, 0x1000, 0x20, 0x1000, 0x80)
+    self.transition(t.images[0], 6, 2, 0, 0x180, 0x1000, 0x400)
+    release(region)
 
 ## A window's overlay drawn over the finished frame, after the copy for
 ## mirroring was taken, so that the next frame mirrors none of it.
@@ -2995,7 +3035,7 @@ fn Vulkan.sized(mut self, w int, h int) Target ! VulkanError
     self.drop_target()
     # Usage: transfer source 1, color attachment 0x10, depth attachment 0x20.
     # Sampled 4 too: bloom reads the color (std.gfx3d.46).
-    c, cm, cv := self.image(w, h, 37, 4, 0x14, 1)?
+    c, cm, cv := self.image(w, h, 37, 4, 0x15, 1)?
     # Transfer destination 2 and sampled 4 too: smoothing over frames reads
     # the frame and writes it back (std.gfx3d.70).
     r, rm, rv := self.image(w, h, 37, 1, 0x17, 1)?
@@ -3245,6 +3285,8 @@ pub fn Vulkan.replace_texture(mut self, handle int, tex gfx3d.Texture) ! VulkanE
         self.sky_view = 0
     if old[2] == self.back_view
         self.back_view = 0
+    if old[2] == self.under_view
+        self.under_view = 0
     if old[2] == self.cloud_view
         self.cloud_view = 0
     size := tex.levels[0]
@@ -4069,7 +4111,12 @@ fn Vulkan.make_shade(mut self) Shade ! VulkanError
     # Binding 11 is the clouds' picture (std.gfx3d.124).
     # Bindings 12 and 13 are the grass's floats and the grounds' words, for the
     # ground under grass (std.gfx3d.115).
-    bindings := rec(12 * 24)
+    # Binding 14 is what lies under water (std.gfx3d.137).
+    bindings := rec(13 * 24)
+    u32_at(bindings, 288, 14)
+    u32_at(bindings, 292, 1)
+    u32_at(bindings, 296, 1)
+    u32_at(bindings, 300, 0x10)
     u32_at(bindings, 264, 11)
     u32_at(bindings, 268, 1)
     u32_at(bindings, 272, 1)
@@ -4119,7 +4166,7 @@ fn Vulkan.make_shade(mut self) Shade ! VulkanError
     u32_at(bindings, 56, 1)
     u32_at(bindings, 60, 1)
     set_info := info(32, 32)
-    u32_at(set_info, 20, 12)
+    u32_at(set_info, 20, 13)
     i64_at(set_info, 24, bindings)
     layout_cell := rec(8)
     unsafe
@@ -4300,7 +4347,7 @@ fn lit_want(
 ## The frame block of lamps: the eye, the flags, 32 point lights and the fog's
 ## color and start, density and falloff, down to the three vectors of the
 ## shafts of light and the eight of the veils.
-LAMP_BYTES := 3008
+LAMP_BYTES := 3200
 
 ## After them, `gfx3d.many_block` (std.gfx3d.87).
 MANY_BYTES := gfx3d.MANY_FOURS * 16
@@ -5046,6 +5093,26 @@ fn Vulkan.set_lamps(
     if cloud != self.cloud_view and cloud != 0
         self.bind_view(made.set, 11, cloud)
         self.cloud_view = cloud
+    # What lies under water (std.gfx3d.137) and its picture at binding 14, any
+    # without.
+    mut below := if self.held.len() > 0 then self.held[0][2] else 0
+    if t := self.target
+        for i, v in scene
+            .bend_block(scene.shaken(self.smooth_count, t.w, t.h), t.w, t.h)
+            .enumerate()
+            f32_at(at, 3008 + i * 4, v)
+        if scene.looked_through()
+            if self.under.len() != 3 or self.under_w != t.w or self.under_h != t.h
+                self.drop_under()
+                # Usage: sampled 4 and transfer destination 2.
+                kept, kept_memory, kept_view := self.image(t.w, t.h, 37, 1, 0x06, 1)?
+                self.under = [kept, kept_memory, kept_view]
+                self.under_w = t.w
+                self.under_h = t.h
+            below = self.under[2]
+    if below != self.under_view and below != 0
+        self.bind_view(made.set, 14, below)
+        self.under_view = below
     mut shown := if self.held.len() > 0 then self.held[0][2] else 0
     if self.glass.len() == 3
         shown = self.glass[2]
@@ -6672,6 +6739,8 @@ fn Vulkan.record_creases(
                         scissor,
                         march: scene.halo_marches(),
                     )
+    if part != 1 and scene.looked_through()
+        self.keep_under()
     unsafe
         i64_at(pass_info, 16, next)
         vkCmdBeginRenderPass(cb, pass_info, 0)
@@ -8058,7 +8127,15 @@ fn Vulkan.post(mut self, scene gfx3d.Scene, target Target) Post? ! VulkanError
     first := self.part(-1, -1, if shaded then 2 else 5, shaded, false)?
     middle := if shaded then self.part(2, 4, if lit then 5 else 2, false, not lit)? else 0
     last := if lit then self.part(2, -2, 2, false, true)? else 0
-    between := if shaded and (aired or hazy) then self.part(2, 4, 2, true, false)? else 0
+    # Water that shows what lies under it (std.gfx3d.137) keeps the frame after
+    # the items that take no shade are drawn once more.
+    between := if shaded and (aired or hazy or scene.looked_through()) then self.part(
+        2,
+        4,
+        2,
+        true,
+        false,
+    )? else 0
     creases := if shaded then self.creased(target, scene.occlusion_half())? else none
     glow := if lit then self.glowing(target)? else none
     beams := if aired then self.beaming(target, false)? else none
@@ -8187,6 +8264,16 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateSemaphore(
 ) i32
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroySemaphore(dev int, semaphore int, alloc int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdResolveImage(
+    cb int,
+    src int,
+    src_layout int,
+    dst int,
+    dst_layout int,
+    count int,
+    regions int,
+)
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdBlitImage(
     cb int,

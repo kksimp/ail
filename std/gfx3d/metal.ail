@@ -64,7 +64,7 @@ pub error struct MetalError "{self.why}"
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; float4 lots; float4 finish[25]; float4 water[8]; float4 now[6]; float4 clouds[3]; };
+    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; float4 lots; float4 finish[25]; float4 water[8]; float4 now[6]; float4 clouds[3]; float4 bend[12]; };
     struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
     struct Skin \{ float4 joints; float4 weights; };
     struct Bent \{ float4 at; float3 n; };
@@ -870,6 +870,65 @@ SHADERS := """
         }
         return float3(over.x, over.y, 1.0 - min(most * 6.0, 1.0));
     }
+    // The place in pixels of the bent light at `t` on its way from `a` to `e`,
+    // and its depth there (gfx3d.bent_place).
+    static float3 bent_at(float4 a, float4 e, float t, float2 here, float2 size) \{
+        float4 p = mix(a, e, t);
+        float over = 1.0 / max(p.w, 0.0001);
+        float2 shift = float2(p.x * over * 0.5 + 0.5, 0.5 - p.y * over * 0.5) * size - here;
+        float2 room = max(float2(shift.x > 0.0 ? size.x - 0.5 - here.x : here.x - 0.5,
+                                 shift.y > 0.0 ? size.y - 0.5 - here.y : here.y - 0.5), float2(0.001));
+        float2 part = room * (float2(1.0) - exp(-abs(shift) / room));
+        return float3(here.x + (shift.x > 0.0 ? part.x : -part.x), here.y + (shift.y > 0.0 ? part.y : -part.y),
+                      min(max(p.z * over, 0.0), 1.0));
+    }
+    // What a pixel of water shows of the solid items and how far their light
+    // comes through it (std.gfx3d.137, `look_under` of the CPU's renderer).
+    static float4 look_under(constant Frame& f, texture2d<float> solid, texture2d<float> behind, sampler smooth,
+                             float4 pos, float3 from, float3 reach) \{
+        float4x4 view = float4x4(f.bend[0], f.bend[1], f.bend[2], f.bend[3]);
+        float2 size = f.bend[4].xy;
+        float2 here = pos.xy;
+        float4 a = view * float4(from, 1.0);
+        float4 e = view * float4(from + reach, 1.0);
+        float across = length(reach);
+        float low = 0.0;
+        float high = 1.0;
+        float before = 0.0;
+        float past = 0.0;
+        for (int k = 0; k < 6; k++) \{
+            float t = k == 0 ? 1.0 : (low + high) * 0.5;
+            float3 at = bent_at(a, e, t, here, size);
+            float back = behind.read(uint2(int(at.x), int(at.y))).x;
+            float gap = f.veils[0].x * back / (1.0 + f.veils[0].y * back)
+                        - f.veils[0].x * at.z / (1.0 + f.veils[0].y * at.z);
+            if (gap > 0.0) \{
+                low = t;
+                before = gap;
+                if (k == 0) break;
+            } else \{
+                high = t;
+                past = -gap;
+            }
+        }
+        float t = low;
+        float deep = across * low + before;
+        if (low < 1.0 && past < (high - low) * across * 4.0) \{
+            t = low + (high - low) * before / max(before + past, 0.000001);
+            deep = across * t;
+        }
+        float3 at = bent_at(a, e, t, here, size);
+        float2 least = floor(at.xy - float2(0.5));
+        float nearest = 1.0;
+        for (int k = 0; k < 4; k++) \{
+            float2 spot = min(max(least + float2(float(k % 2), float(k / 2)), float2(0.0)), size - float2(1.0));
+            nearest = min(nearest, behind.read(uint2(int(spot.x), int(spot.y))).x);
+        }
+        // Next to something before the water nothing is mixed in.
+        float3 seen = nearest < pos.z ? solid.read(uint2(int(at.x), int(at.y))).rgb
+                                      : solid.sample(smooth, at.xy / size, level(0.0)).rgb;
+        return float4(seen, deep);
+    }
     /*SHADE*/
     fragment float4 mesh_f(V in [[stage_in]], bool front [[front_facing]],
                            constant Frame& f [[buffer(0)]],
@@ -1636,6 +1695,39 @@ SHADERS := """
             float4 v = f.veils[veil > 7 ? 7 : veil];
             float share = saturate(sheer) * sampled.a;
             float meets = 1.0;
+            float4 bend = f.bend[4 + (veil > 7 ? 7 : veil)];
+            if ((fx_set & 33554432) != 0 && bend.x >= 0.0) \{
+                // What lies under water, where the light comes from.
+                float back = behind.read(uint2(int(in.pos.x), int(in.pos.y))).x;
+                float gap = f.veils[0].x * back / (1.0 + f.veils[0].y * back)
+                            - f.veils[0].x * in.pos.z / (1.0 + f.veils[0].y * in.pos.z);
+                float3 to_eye = f.eye.w > 0.0 ? normalize(f.eye.xyz - in.world) : f.eye.xyz;
+                float4 seen;
+                if (bend.w > 0.0 && gap > 0.0) \{
+                    // gfx3d.bent_way: how steep the sight is, and the light.
+                    float most = min(gap, water.x * 4.0);
+                    float steep = dot(n, to_eye);
+                    float3 reach = -to_eye * most;
+                    if (steep > 0.0) \{
+                        float slow = 1.0 - 0.25 * bend.w;
+                        float down = sqrt(max(1.0 - slow * slow * (1.0 - steep * steep), 0.0001));
+                        reach = (n * (slow * steep - down) - to_eye * slow) * (most * steep / down);
+                    }
+                    seen = look_under(f, ground2, behind, smooth, in.pos, in.world, reach);
+                } else \{
+                    seen = float4(ground2.read(uint2(int(in.pos.x), int(in.pos.y))).rgb, gap);
+                }
+                float g = 1.0 - saturate(dot(n, to_eye));
+                float3 kept = exp(-bend.xyz * (max(seen.w, 0.0) / water.x)) * (1.0 - g * g * g * g * g);
+                float3 part = float3(1.0) - (float3(1.0) - (float3(1.0) - kept) * share) * (1.0 - foam);
+                // As the frame before it, the picture has red and blue in the frame's order.
+                if (f.flags.y > 0.5) part = part.bgr;
+                float fade = v.x > 0.0 ? saturate(gap / v.x) : 1.0;
+                float away = length(f.eye.xyz - in.world);
+                if (v.y > 0.0) fade *= saturate(away * 2.0 / v.y - 1.0);
+                if (v.z > 0.0) fade *= saturate((v.z - away) * 5.0 / v.z);
+                return float4((done * part + seen.xyz * (float3(1.0) - part)) * fade, fade);
+            }
             if (v.x > 0.0 || water.x > 0.0) \{
                 float back = behind.read(uint2(int(in.pos.x), int(in.pos.y))).x;
                 float gap = f.veils[0].x * back / (1.0 + f.veils[0].y * back)
@@ -3060,7 +3152,7 @@ SHADERS := """
     }
     """
 
-FRAME_FLOATS := 404
+FRAME_FLOATS := 452
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
@@ -3304,6 +3396,8 @@ pub struct Metal
     ## colors, its depths and the camera matrix it was drawn with.
     glass int = 0
     glass_deep int = 0
+    ## What the solid items drew, for water to show (std.gfx3d.137).
+    solid int = 0
     glass_vp gfx3d.Mat4? = none
     ## `Scene.lamps_in_order` of the frame being drawn (std.gfx3d.58).
     lamps_now List[gfx3d.PointLight] = []
@@ -4652,11 +4746,13 @@ fn Metal.resize(mut self, w int, h int) ! MetalError
             self.streaks,
             self.glass,
             self.glass_deep,
+            self.solid,
         ])
         if old != 0
             msg0(old, "release")
     self.glass = 0
     self.glass_deep = 0
+    self.solid = 0
     self.glass_vp = none
     self.kept = []
     self.kept_deep = 0
@@ -5275,6 +5371,8 @@ fn frame_values(
     block.extend(scene.water_block(vp else scene.camera.view_proj, glass_w, glass_h))
     # Clouds (std.gfx3d.124).
     block.extend(scene.cloud_block(ready: cloudy))
+    # What lies under water (std.gfx3d.137).
+    block.extend(scene.bend_block(vp else scene.camera.view_proj, glass_w, glass_h))
     block
 
 ## Which of `textures` is the picture of the scene's clouds (std.gfx3d.124), 0
@@ -6477,6 +6575,7 @@ fn Metal.resume_main(
     swap bool,
     bare bool = false,
     air bool = true,
+    solid int = 0,
 ) int
     creases := scene.occlusion_block(self.w, self.h) else []
     shafts := scene.shaft_pass(self.w, self.h) else []
@@ -6489,12 +6588,16 @@ fn Metal.resume_main(
         self.encode_haze(command, halos, frame, swap, scene)
     first := msg1(msg0(pass_desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
     msg1(first, "setLoadAction:", 1)
-    msg1(first, "setResolveTexture:", resolve)
-    msg1(first, "setStoreAction:", 2)
     zs := msg0(pass_desc, "depthAttachment")
     msg1(zs, "setLoadAction:", 1)
-    msg1(zs, "setStoreAction:", 0)
-    enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
+    # Water that shows what lies under it (std.gfx3d.137) reads the frame with
+    # its shade and the air's light: those are added in a pass of their own.
+    # MTLStoreActionStoreAndMultisampleResolve is 3.
+    apart := solid != 0 and (creases.len() > 0 or shafts.len() > 0 or halos.len() > 0)
+    msg1(first, "setResolveTexture:", if apart then solid else resolve)
+    msg1(first, "setStoreAction:", if apart then 3 else 2)
+    msg1(zs, "setStoreAction:", if apart then 1 else 0)
+    mut enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
     # The frame times the shares, then the light of the air and the lamps'
     # halos added to it.
     if creases.len() > 0
@@ -6509,7 +6612,14 @@ fn Metal.resume_main(
             creases,
         )
     if air
-        self.air_over(enc, scene, swap)
+        enc = self.air_over(
+            enc,
+            scene,
+            swap,
+            command: (if apart then command else 0),
+            pass_desc: pass_desc,
+            resolve: resolve,
+        )
     else
         self.start_main(enc, scene)
     enc
@@ -6518,7 +6628,16 @@ fn Metal.resume_main(
 ## worked out (`resume_main`), and the main pass's state set again. Apart from
 ## `resume_main` it follows the items drawn once more because they take no
 ## shade of the corners (std.gfx3d.112): the air lies over them too.
-fn Metal.air_over(self, enc int, scene gfx3d.Scene, swap bool)
+## With `command` the pass ends there and the encoder of the next is given back.
+fn Metal.air_over(
+    self,
+    enc int,
+    scene gfx3d.Scene,
+    swap bool,
+    command int = 0,
+    pass_desc int = 0,
+    resolve int = 0,
+) int
     shafts := scene.shaft_pass(self.w, self.h) else []
     halos := scene.halo_pass(self.w, self.h) else []
     if shafts.len() > 0
@@ -6532,7 +6651,18 @@ fn Metal.air_over(self, enc int, scene gfx3d.Scene, swap bool)
             self.deep,
             haze_values(halos, swap),
         )
-    self.start_main(enc, scene)
+    mut next := enc
+    if command != 0
+        # Water shows the frame with that light in it (std.gfx3d.137), kept as
+        # this pass ends: the rest is drawn in a pass of its own.
+        msg0(enc, "endEncoding")
+        first := msg1(msg0(pass_desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+        msg1(first, "setResolveTexture:", resolve)
+        msg1(first, "setStoreAction:", 2)
+        msg1(msg0(pass_desc, "depthAttachment"), "setStoreAction:", 0)
+        next = msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
+    self.start_main(next, scene)
+    next
 
 # ---- Bloom (std.gfx3d.46) ----
 
@@ -6818,6 +6948,8 @@ fn Metal.run(
         self.hold_look()?
     if adapt != none
         self.hold_meter()?
+    # Water that shows what lies under it (std.gfx3d.137).
+    looks := scene.looked_through()
     # Bloom (std.gfx3d.46) works on the resolved frame.
     glow := scene.bloom_block(w, h)
     frame_color, frame_depth := self.frame_pair(owed, owed or depths_after)?
@@ -6834,6 +6966,16 @@ fn Metal.run(
             self.hold_creases(half: scene.occlusion_half())?
         msg1(first, "setStoreAction:", 1)
         msg1(zs, "setStoreAction:", 1)
+        if looks
+            # What the solid items drew, for water to show (std.gfx3d.137). With
+            # shade or air to add it is kept after that, in `resume_main`.
+            if self.solid == 0
+                self.solid = texture(self.device, PIXEL_FORMAT, w, h, 1, read: true)
+                if self.solid == 0
+                    return MetalError(why: "std.gfx3d.8: cannot make a {w}x{h} frame")
+            if scene.occlusion_block(w, h) == none and not aired and not hazy
+                msg1(first, "setResolveTexture:", self.solid)
+                msg1(first, "setStoreAction:", 3)
     else
         msg1(first, "setResolveTexture:", resolve)
         # MTLStoreActionMultisampleResolve is 2; the background triangle covers every sample.
@@ -7045,14 +7187,30 @@ fn Metal.run(
                     vp: shaken,
                     eye: self.eye_used,
                 ))
-                enc = self.resume_main(command, pass_desc, resolve, scene, ptr, swap, air: false)
+                enc = self.resume_main(
+                    command,
+                    pass_desc,
+                    resolve,
+                    scene,
+                    ptr,
+                    swap,
+                    air: false,
+                    solid: (if looks then self.solid else 0),
+                )
                 msg1(enc, "setDepthStencilState:", self.bare_depth)
                 current = 0
                 written = -1.0
                 bound = unbound()
             if step < runs and redrawing
                 redrawing = false
-                self.air_over(enc, scene, swap)
+                enc = self.air_over(
+                    enc,
+                    scene,
+                    swap,
+                    command: (if looks then command else 0),
+                    pass_desc: pass_desc,
+                    resolve: resolve,
+                )
                 current = 0
                 written = -1.0
                 bound = unbound()
@@ -7092,6 +7250,7 @@ fn Metal.run(
                         ptr,
                         swap,
                         bare: bare,
+                        solid: (if looks then self.solid else 0),
                     )
                     current = 0
                     written = -1.0
@@ -7131,6 +7290,9 @@ fn Metal.run(
                     five = held[0]
                     six = held[1]
                     seven = held[2]
+            if veiled and looks
+                # A veil has no layers: water finds what lies under it here.
+                six = self.solid
             self.pictured(enc, mut bound, 1, one)
             self.pictured(enc, mut bound, 2, two)
             self.pictured(enc, mut bound, 3, self.place_of(scene.items[run.item].roughness))
@@ -7177,7 +7339,14 @@ fn Metal.run(
             draws += 1
             indices += self.loaded[on].count * run.count
         if redrawing
-            self.air_over(enc, scene, swap)
+            enc = self.air_over(
+                enc,
+                scene,
+                swap,
+                command: (if looks then command else 0),
+                pass_desc: pass_desc,
+                resolve: resolve,
+            )
         if owed
             msg0(enc, "endEncoding")
             put_floats(f, frame_values(

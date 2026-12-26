@@ -2151,7 +2151,10 @@ pub fn Scene.lit_extras(self, uses int? = none) int
 pub fn Scene.watery(self) bool
     for k in 0..self.veils.len().min(MAX_VEILS)
         v := self.veils[k]
-        if v.foam > 0.0 or v.by_wind or (v.mirror and self.mirror_frame != none)
+        if v.foam > 0.0
+            or v.by_wind
+            or (v.mirror and self.mirror_frame != none)
+            or v.looked_through()
             return true
     false
 
@@ -2865,6 +2868,14 @@ pub struct Veil
     ## The ripples run with `Scene.wind`, as steep as it blows at each place
     ## (`Scene.gust`) times `waves`; none without wind.
     pub by_wind bool = false
+    ## Water (std.gfx3d.137) with a `deep` bends the light on its way: what
+    ## lies under it is seen where the bent light comes from, and moves with
+    ## the ripples. 1 as water does, 0 not at all, 2 at most.
+    pub bend float = 0.0
+    ## The color, `0xRRGGBB`, that is left at `deep` of white light on its way
+    ## through water: a sea that takes red before blue has about 0x206070.
+    ## Without it every channel keeps 37 of 100.
+    pub under int? = none
     ## A mark on the solid surface it lies in, such as dirt, a crack or a
     ## poster (std.gfx3d.131): drawn over that surface before the shade of
     ## corners, in the order of `Scene.items`, and it casts no shadow.
@@ -3298,6 +3309,12 @@ pub fn veil_share(
         k = k * (1.0 - (0.0 - gap.max(0.0) / v.deep).exp() * (1.0 - glancing))
     if foam > 0.0
         k = 1.0 - (1.0 - k) * (1.0 - foam)
+    k * veil_fade(v, gap, dist)
+
+## How much of a veil its fades leave (std.gfx3d.68): where it meets what is
+## behind, near the eye and far away.
+pub fn veil_fade(v Veil, gap float, dist float) float
+    mut k := 1.0
     if v.meet > 0.0
         k = k * (gap / v.meet).max(0.0).min(1.0)
     if v.near > 0.0
@@ -3305,6 +3322,86 @@ pub fn veil_share(
     if v.far > 0.0
         k = k * ((v.far - dist) * 5.0 / v.far).max(0.0).min(1.0)
     k
+
+# ---- What lies under water (std.gfx3d.137) ----
+
+## How much slower light is in water than in air: 1 less one over 1.333.
+pub WATER_BEND := 0.25
+
+## Light is bent as if water were no deeper than this many `deep`: almost
+## nothing is seen from further down.
+pub BEND_DEEPEST := 4.0
+
+## How often the bent light's way is halved to find where it meets the ground,
+## and by how much of the last part it may lie behind a surface and still meet
+## it there.
+pub BEND_HALVES := 5
+pub BEND_THICK := 4.0
+
+## Whether the frame behind the veil is looked up, to be bent or tinted.
+pub fn Veil.looked_through(self) bool
+    self.deep > 0.0 and not self.add and (self.bend > 0.0 or self.under != none)
+
+## Whether an item is drawn whose veil needs the picture of the solid items.
+pub fn Scene.looked_through(self) bool
+    if not self.veils.any(|v| v.looked_through()) or self.camera.depth_curve().0 == 0.0
+        return false
+    for n in 0..self.items.len()
+        if v := self.veil_of(n)
+            if v.looked_through()
+                return true
+    false
+
+## How fast each channel fades in water: -ln of what `under` keeps of it at
+## `deep`, 1 for each without `under`.
+pub fn Veil.fades(self) Vec3
+    c := self.under else return v3(1.0, 1.0, 1.0)
+    part := [((c / place % 256).to_float() / 255.0).max(1.0 / 255.0) for place in [65536, 256, 1]]
+    v3(0.0 - part[0].ln(), 0.0 - part[1].ln(), 0.0 - part[2].ln())
+
+## The way from a place on the water, whose normal is `n`, to where the light
+## comes from that is seen there along the unit direction `way`, when the
+## ground lies `gap` behind it along that direction. The ground is taken to be
+## as deep as straight on. Along `way` itself without `bend`.
+pub fn bent_way(way Vec3, n Vec3, gap float, bend float) Vec3
+    steep := 0.0 - n.dot(way)
+    if steep <= 0.0
+        return way.times(gap)
+    slow := 1.0 - WATER_BEND * bend.max(0.0).min(2.0)
+    down := (1.0 - slow * slow * (1.0 - steep * steep)).max(0.0001).sqrt()
+    way.times(slow).plus(n.times(slow * steep - down)).times(gap * steep / down)
+
+## The place `shift` pixels from `at` in a picture `size` pixels wide, or less
+## far where the picture ends: it comes ever nearer its last pixel's middle.
+pub fn bent_place(at float, shift float, size float) float
+    room := (if shift > 0.0 then size - 0.5 - at else at - 0.5).max(0.001)
+    at + (if shift > 0.0 then room else 0.0 - room) * (1.0 - (0.0 - shift.abs() / room).exp())
+
+## The share of water's own color in each channel, before its fades: `own`,
+## `glancing` and `foam` as for `veil_share`, `gap` to what is seen.
+pub fn Veil.tinted(self, gap float, glancing float, own float, foam float) Vec3
+    fades := self.fades()
+    kept := |f float| (0.0 - gap.max(0.0) / self.deep * f).exp() * (1.0 - glancing)
+    share := |f float| 1.0 - (1.0 - own * (1.0 - kept(f))) * (1.0 - foam)
+    v3(share(fades.x), share(fades.y), share(fades.z))
+
+## The 48 floats a GPU's frame block holds for it: the camera matrix `now`
+## the frame is drawn with, its width and height and two zeros, then for each
+## slot 1 to 7 the veil's `fades` and `bend`; the first of them -1 for a veil
+## that looks nothing up.
+pub fn Scene.bend_block(self, now Mat4, w int, h int) List[float]
+    mut out := now.m
+    out.extend([w.to_float(), h.to_float(), 0.0, 0.0])
+    known := self.camera.depth_curve().0 != 0.0
+    for k in 0..7
+        mut four := [-1.0, 0.0, 0.0, 0.0]
+        if known and k < self.veils.len().min(MAX_VEILS)
+            v := self.veils[k]
+            if v.looked_through()
+                f := v.fades()
+                four = [f.x, f.y, f.z, v.bend.max(0.0).min(2.0)]
+        out.extend(four)
+    out
 
 ## The 64 floats a GPU's frame block holds for the veils: the depth curve and
 ## the time, then for each slot 1 to 7 the veil's `meet`, `near`, `far` and 1

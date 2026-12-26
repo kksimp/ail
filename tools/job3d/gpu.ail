@@ -896,6 +896,85 @@ fn veiled(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         if name != "plain"
             print("  and it changes {changed} pixels, many {changed > 1500}")
 
+## Water that bends and tints what lies under it (std.gfx3d.137): striped posts
+## in a pool whose floor slopes, one post standing before it, alone and with
+## each effect that cuts the frame in parts.
+fn under_water(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    floor := gpu.add_mesh(gfx3d.box(12.0, 0.2, 12.0))
+    _ := cpu.add_mesh(gfx3d.box(12.0, 0.2, 12.0))
+    post := gpu.add_mesh(gfx3d.box(0.35, 0.5, 0.35))
+    _ := cpu.add_mesh(gfx3d.box(0.35, 0.5, 0.35))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.6, 7.0), gfx3d.v3(0.0, 0.4, 0.0), 50.0, 1.0)
+    mut items := [gfx3d.Instance(
+        mesh: floor,
+        at: gfx3d.v3(0.0, -0.4, 1.0),
+        color: 0xb09070,
+        pitch: 0.2,
+    )]
+    for k in 0..15
+        items.push(gfx3d.Instance(
+            mesh: post,
+            at: gfx3d.v3((k / 5 - 1).to_float() * 1.9, (k % 5).to_float() * 0.5 - 0.7, -0.4),
+            color: if k % 2 == 0 then 0xf0f0f0 else 0xc03020,
+        ))
+    items.push(gfx3d.Instance(mesh: post, at: gfx3d.v3(0.7, 1.0, 3.6), color: 0xf0f0f0))
+    items.push(gfx3d.Instance(
+        mesh: floor,
+        at: gfx3d.v3(0.0, 0.7, -3.0),
+        color: 0x104050,
+        shine: 0.8,
+        gloss: 40.0,
+        veil: 0,
+    ))
+    mut before := List[int]()
+    for name, veil in [
+        ("water alone", gfx3d.Veil(deep: 1.2)),
+        ("calm", gfx3d.Veil(deep: 1.2, bend: 1.0)),
+        ("tinted only", gfx3d.Veil(deep: 1.2, under: 0x3f9a96)),
+        ("rippled", gfx3d.Veil(deep: 1.2, bend: 1.0, under: 0x3f9a96, waves: 0.15, span: 1.5)),
+        ("with foam and an edge", gfx3d.Veil(deep: 1.2, bend: 1.0, foam: 0.5, meet: 0.2, far: 14.0)),
+        ("with corner shade", gfx3d.Veil(deep: 1.2, bend: 1.0, under: 0x3f9a96)),
+        ("with light in the air", gfx3d.Veil(deep: 1.2, bend: 1.0, under: 0x3f9a96)),
+        ("with corner shade not on the posts", gfx3d.Veil(deep: 1.2, bend: 1.0)),
+        ("with that and light in the air", gfx3d.Veil(deep: 1.2, bend: 1.0)),
+        ("smoothed, graded", gfx3d.Veil(deep: 1.2, bend: 1.0, under: 0x3f9a96)),
+        ("smaller again", gfx3d.Veil(deep: 1.2, bend: 1.0, under: 0x3f9a96)),
+    ]
+        mut scene := gfx3d.scene(cam, items, 0x90a0b8)
+        scene.veils = [veil]
+        scene.time = 2.0
+        apart := name == "with corner shade not on the posts"
+            or name == "with that and light in the air"
+        if name == "with corner shade" or apart
+            scene.occlusion = gfx3d.Occlusion(radius: 0.6)
+        if apart
+            # These are drawn once more after the shade (std.gfx3d.112), before
+            # the water keeps the frame.
+            for k in 1..items.len() - 1
+                scene.items[k].shade = false
+        if name == "with light in the air" or name == "with that and light in the air"
+            scene.light.shadows = true
+            scene.light.shafts = 0.5
+        if name.starts_with("smoothed")
+            scene.smoothing = gfx3d.Smoothing(keep: 0.8, shake: false, cut: true)
+            scene.grade = gfx3d.Grade(exposure: 1.2, tone: gfx3d.Tone.AgX)
+        size := if name == "smaller again" then 160 else 256
+        a := gpu.render(scene, size, size)?
+        b := cpu.render(scene, size, size)?
+        mut off := 0
+        mut changed := 0
+        for y in 0..size
+            for x in 0..size
+                if not alike(a.pixel(x, y), b.pixel(x, y))
+                    off += 1
+                if name == "water alone"
+                    before.push(a.pixel(x, y))
+                elif size == 256 and not alike(a.pixel(x, y), before[y * 256 + x])
+                    changed += 1
+        print("water, {name}: {off} pixels differ {off < 2000}")
+        if name != "water alone" and size == 256
+            print("  and it changes {changed} pixels, many {changed > 1500}")
+
 ## Smoothing over frames (std.gfx3d.70): a still view is left as it is, and a
 ## view that moves is mixed with the frame before as the CPU mixes it.
 fn settled(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
@@ -3272,6 +3351,7 @@ fn marked(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         "behind a pane, in fog, faint",
         "toned, with a lamp",
         "fading out",
+        "beside a thing without corner shade",
     ]
         mut scene := gfx3d.scene(
             gfx3d.camera(gfx3d.v3(0.0, 2.5, 6.0), gfx3d.v3(0.0, 0.3, 0.5), 55.0, 1.0),
@@ -3302,6 +3382,15 @@ fn marked(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                 color: 0xffc080,
                 reach: 6.0,
             )]
+        if what == "beside a thing without corner shade"
+            scene.occlusion = gfx3d.Occlusion()
+            scene.items.push(gfx3d.Instance(
+                mesh: block,
+                at: gfx3d.v3(-1.0, 1.0, 3.0),
+                scale: gfx3d.v3(0.3, 0.3, 0.3),
+                color: 0x40c060,
+                shade: false,
+            ))
         plain := gpu.render(scene, 256, 256)?
         scene.veils = [gfx3d.Veil(laid: true, far: (if what == "fading out" then 6.0 else 0.0))]
         scene.items.push(marks.item(ours[0], picture, 0))
@@ -4665,6 +4754,7 @@ fn main() ! render.RenderError
     rained(mut gpu, mut cpu)?
     rain_placed(mut gpu, mut cpu)?
     settled(mut gpu, mut cpu)?
+    under_water(mut gpu, mut cpu)?
     graded(mut gpu, mut cpu)?
     enlarging(mut gpu, mut cpu)?
     lensed(mut gpu, mut cpu)?
