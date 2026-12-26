@@ -193,36 +193,84 @@ fn Hpack.int_in(mut self, bits int) int ! H2Error
             break
     v
 
+## The decoding tree walked four bits at a time: for node `n` and the four bits `v`, entry
+## `16 * n + v` holds the node reached (bits 0-11), the symbol passed on the way plus
+## `HUFF_PUT` when there is one (a code is at least 5 bits, so at most one), and
+## `HUFF_NONE` or `HUFF_EOS` when the walk fails there.
+HUFF_STEP := huff_step()
+HUFF_PUT := 1048576
+HUFF_NONE := 2097152
+HUFF_EOS := 4194304
+
+fn huff_step() List[int]
+    nodes := HUFF_TREE.len() / 2
+    mut t := List[int]()
+    t.reserve(16 * nodes)
+    for n in 0..nodes
+        for v in 0..16
+            mut cur := n
+            mut e := 0
+            mut k := 3
+            while k >= 0
+                nx := HUFF_TREE[2 * cur + (v >> k).bit_and(1)]
+                if nx == 0
+                    e = HUFF_NONE
+                    break
+                if nx < 0
+                    if nx == -257
+                        e = HUFF_EOS
+                        break
+                    e = HUFF_PUT + ((-1 - nx) << 12)
+                    cur = 0
+                else
+                    cur = nx
+                k -= 1
+            t.push(if e >= HUFF_NONE then e else e + cur)
+    t
+
+## Whether a string may end at node `n`: the root, or at most 7 one bits below it
+## (RFC 7541 5.2: the padding is the start of the EOS code).
+HUFF_END := huff_end()
+
+fn huff_end() List[bool]
+    mut t := List[bool]()
+    for n in 0..HUFF_TREE.len() / 2
+        t.push(n == 0)
+    mut cur := 0
+    for depth in 0..7
+        cur = HUFF_TREE[2 * cur + 1]
+        if cur <= 0
+            break
+        t[cur] = true
+    t
+
 ## Huffman-decodes `data` (RFC 7541 5.2): padding must be at most 7 one bits.
 fn Hpack.unhuff(self, data bytes) bytes ! H2Error
     mut out := List[u8]()
+    # The shortest code is 5 bits.
+    out.reserve(data.len() * 8 / 5 + 1)
     mut cur := 0
-    mut pad := 0
-    mut ones := true
     for i in 0..data.len()
         c := data[i].to_int()
-        mut k := 7
-        while k >= 0
-            b := (c >> k).bit_and(1)
-            nx := HUFF_TREE[2 * cur + b]
-            if nx == 0
-                return bad_block("a Huffman code is not in the table")
-            if nx < 0
-                if nx == -257
-                    return bad_block("a Huffman string holds the EOS symbol")
-                out.push((-1 - nx).to_u8())
-                cur = 0
-                pad = 0
-                ones = true
-            else
-                cur = nx
-                pad += 1
-                if b == 0
-                    ones = false
-            k -= 1
-    if cur != 0 and (pad > 7 or not ones)
+        hi := HUFF_STEP[16 * cur + (c >> 4)]
+        if hi >= HUFF_NONE
+            return huff_bad(hi)
+        if hi >= HUFF_PUT
+            out.push_u8((hi >> 12).bit_and(255))
+        lo := HUFF_STEP[16 * hi.bit_and(4095) + c.bit_and(15)]
+        if lo >= HUFF_NONE
+            return huff_bad(lo)
+        if lo >= HUFF_PUT
+            out.push_u8((lo >> 12).bit_and(255))
+        cur = lo.bit_and(4095)
+    if not HUFF_END[cur]
         return bad_block("a Huffman string has bad padding")
     bytes.from_list(out)
+
+fn huff_bad(e int) H2Error
+    if e >= HUFF_EOS
+        return bad_block("a Huffman string holds the EOS symbol")
+    bad_block("a Huffman code is not in the table")
 
 ## A string literal at the decode position (RFC 7541 5.2).
 fn Hpack.str_in(mut self, limit int) str ! H2Error
@@ -340,18 +388,149 @@ pub fn encode(fields List[Field]) bytes
     bytes.from_list(out)
 
 fn field_out(mut out List[u8], name str, value str)
-    mut name_at := 0
-    for i in 1..62
-        if STATIC_NAMES[i] == name
-            if name_at == 0
-                name_at = i
-            if STATIC_VALUES[i] == value
-                int_out(mut out, 128, 7, i)
-                return
-    int_out(mut out, 0, 4, name_at)
+    name_at := static_name(name)
     if name_at == 0
+        int_out(mut out, 0, 4, 0)
         str_out(mut out, name)
+        str_out(mut out, value)
+        return
+    # The entries of one name are next to each other in the table.
+    mut i := name_at
+    while i < 62 and STATIC_NAMES[i] == name
+        if STATIC_VALUES[i] == value
+            int_out(mut out, 128, 7, i)
+            return
+        i += 1
+    int_out(mut out, 0, 4, name_at)
     str_out(mut out, value)
+
+## The first static table index (RFC 7541 appendix A) whose name is `name`, 0 when the table
+## has no such name. One length test, then the few names of that length.
+fn static_name(name str) int
+    n := name.len()
+    if n == 3
+        if name == "age"
+            return 21
+        if name == "via"
+            return 60
+    elif n == 4
+        if name == "date"
+            return 33
+        if name == "etag"
+            return 34
+        if name == "from"
+            return 37
+        if name == "host"
+            return 38
+        if name == "link"
+            return 45
+        if name == "vary"
+            return 59
+    elif n == 5
+        if name == ":path"
+            return 4
+        if name == "allow"
+            return 22
+        if name == "range"
+            return 50
+    elif n == 6
+        if name == "accept"
+            return 19
+        if name == "cookie"
+            return 32
+        if name == "expect"
+            return 35
+        if name == "server"
+            return 54
+    elif n == 7
+        if name == ":method"
+            return 2
+        if name == ":scheme"
+            return 6
+        if name == ":status"
+            return 8
+        if name == "expires"
+            return 36
+        if name == "referer"
+            return 51
+        if name == "refresh"
+            return 52
+    elif n == 8
+        if name == "if-match"
+            return 39
+        if name == "if-range"
+            return 42
+        if name == "location"
+            return 46
+    elif n == 10
+        if name == ":authority"
+            return 1
+        if name == "set-cookie"
+            return 55
+        if name == "user-agent"
+            return 58
+    elif n == 11
+        if name == "retry-after"
+            return 53
+    elif n == 12
+        if name == "content-type"
+            return 31
+        if name == "max-forwards"
+            return 47
+    elif n == 13
+        if name == "accept-ranges"
+            return 18
+        if name == "authorization"
+            return 23
+        if name == "cache-control"
+            return 24
+        if name == "content-range"
+            return 30
+        if name == "if-none-match"
+            return 41
+        if name == "last-modified"
+            return 44
+    elif n == 14
+        if name == "accept-charset"
+            return 15
+        if name == "content-length"
+            return 28
+    elif n == 15
+        if name == "accept-encoding"
+            return 16
+        if name == "accept-language"
+            return 17
+    elif n == 16
+        if name == "content-encoding"
+            return 26
+        if name == "content-language"
+            return 27
+        if name == "content-location"
+            return 29
+        if name == "www-authenticate"
+            return 61
+    elif n == 17
+        if name == "if-modified-since"
+            return 40
+        if name == "transfer-encoding"
+            return 57
+    elif n == 18
+        if name == "proxy-authenticate"
+            return 48
+    elif n == 19
+        if name == "content-disposition"
+            return 25
+        if name == "if-unmodified-since"
+            return 43
+        if name == "proxy-authorization"
+            return 49
+    elif n == 25
+        if name == "strict-transport-security"
+            return 56
+    elif n == 27
+        if name == "access-control-allow-origin"
+            return 20
+    0
 
 # ---- frames ----
 
@@ -855,9 +1034,6 @@ fn Session.handle(mut self, f Frame) ! H2Error
 
 # ---- requests and responses ----
 
-## Connection-specific fields, which HTTP/2 forbids (RFC 9113 8.2.2).
-HOP := ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"]
-
 ## std.net.http2.3: whether a request's fields break RFC 9113 8.2-8.3; with
 ## extended CONNECT on (`ext`), `:protocol` is allowed on a CONNECT that
 ## has `:authority` too (RFC 8441 4, std.net.http2.17). Names and values are
@@ -898,9 +1074,9 @@ fn malformed(fields List[Field], ext bool) bool
             seen = seen.bit_or(bit)
         else
             regular = true
-            if not is_token(f.name) or f.name != f.name.to_lower()
+            if token_class(f.name) != 0
                 return true
-            if HOP.contains(f.name) or (f.name == "te" and f.value != "trailers")
+            if hop(f.name) or (f.name == "te" and f.value != "trailers")
                 return true
             if f.name == "host"
                 if not authority_ok(f.value)
@@ -919,11 +1095,18 @@ fn malformed(fields List[Field], ext bool) bool
 ## A field value with no NUL, CR or LF and no space or tab at either end
 ## (RFC 9113 8.2.1).
 fn field_value_ok(v str) bool
-    clean_value(v)
-        and not v.starts_with(" ")
-        and not v.starts_with("\t")
-        and not v.ends_with(" ")
-        and not v.ends_with("\t")
+    raw := v.to_bytes()
+    n := raw.len()
+    if n == 0
+        return true
+    first := raw[0].to_int()
+    last := raw[n - 1].to_int()
+    if first == 32 or first == 9 or last == 32 or last == 9
+        return false
+    for i in 0..n
+        if FIELD_CLASS[raw[i].to_int()].bit_and(4) != 0
+            return false
+    true
 
 ## No space, control character or DEL.
 fn visible(v str) bool
@@ -1063,16 +1246,62 @@ fn request_of(st StreamState, peer str) net.Request
 fn plain(status int, body str) net.Response
     net.Response(status: status, headers: {"content-type": PLAIN}, body: body)
 
+## What each byte may be in a field (RFC 9110 5.6.2, RFC 9113 8.2.1), one look a byte
+## instead of a call a character: 1 a token character (an ASCII letter or digit or one
+## of "!#$%&'*+-.^_`|~"), 2 an ASCII capital letter, 4 NUL, CR or LF.
+FIELD_CLASS := field_class()
+
+fn field_class() List[int]
+    mut t := List[int]()
+    for b in 0..256
+        mut c := 0
+        capital := b >= 65 and b <= 90
+        if capital or (b >= 97 and b <= 122) or (b >= 48 and b <= 57)
+            c = 1
+        if capital
+            c += 2
+        if b == 0 or b == 10 or b == 13
+            c += 4
+        t.push(c)
+    for b in "!#$%&'*+-.^_`|~".to_bytes()
+        t[b.to_int()] = 1
+    t
+
 fn is_token(s str) bool
-    if s == ""
-        return false
-    for c in s.chars()
-        if not (c.is_alnum() and c.code() < 128) and not "!#$%&'*+-.^_`|~".contains(c)
+    token_class(s) >= 0
+
+## -1 when `s` is not a token, else 0, or 1 when it has an ASCII capital letter (a token
+## is ASCII, so only then does `to_lower` change it).
+fn token_class(s str) int
+    raw := s.to_bytes()
+    if raw.len() == 0
+        return -1
+    mut capital := 0
+    for i in 0..raw.len()
+        c := FIELD_CLASS[raw[i].to_int()]
+        if c.bit_and(1) == 0
+            return -1
+        capital = capital.bit_or(c)
+    if capital.bit_and(2) != 0 then 1 else 0
+
+fn clean_value(s str) bool
+    raw := s.to_bytes()
+    for i in 0..raw.len()
+        if FIELD_CLASS[raw[i].to_int()].bit_and(4) != 0
             return false
     true
 
-fn clean_value(s str) bool
-    not s.contains('\r') and not s.contains('\n') and not s.contains('\u{0}')
+## Whether the lower-case `name` is a connection-specific field, which HTTP/2 forbids
+## (RFC 9113 8.2.2): by its length first.
+fn hop(name str) bool
+    n := name.byte_len()
+    if n == 10
+        return name == "connection" or name == "keep-alive"
+    if n == 7
+        return name == "upgrade"
+    if n == 16
+        return name == "proxy-connection"
+    n == 17 and name == "transfer-encoding"
 
 ## std.net.http2.5: the response's fields, or none when the handler's
 ## response breaks std.net.11's rules.
@@ -1082,19 +1311,21 @@ fn response_fields(resp net.Response, body_len int, has_body bool) List[Field]?
     mut out := [Field(name: ":status", value: "{resp.status}")]
     mut typed := false
     for name, value in resp.headers
-        low := name.to_lower()
-        if not is_token(name) or not clean_value(value)
+        tc := token_class(name)
+        if tc < 0 or not clean_value(value)
             return none
-        if HOP.contains(low) or low == "content-length" or resp.all_headers.contains(low)
+        low := if tc == 0 then name else name.to_lower()
+        if hop(low) or low == "content-length" or resp.all_headers.contains(low)
             continue
         if low == "content-type"
             typed = true
         out.push(Field(name: low, value: value))
     for many, values in resp.all_headers
-        lower := many.to_lower()
-        if not is_token(many)
+        tc := token_class(many)
+        if tc < 0
             return none
-        if HOP.contains(lower) or lower == "content-length"
+        lower := if tc == 0 then many else many.to_lower()
+        if hop(lower) or lower == "content-length"
             continue
         if lower == "content-type"
             typed = true
@@ -1298,10 +1529,11 @@ pub struct Stream
 fn checked_fields(first List[Field], headers Map[str, str]) List[Field]?
     mut out := first
     for name, value in headers
-        if not is_token(name) or not clean_value(value)
+        tc := token_class(name)
+        if tc < 0 or not clean_value(value)
             return none
-        low := name.to_lower()
-        if HOP.contains(low) or low == "content-length" or low.starts_with(":")
+        low := if tc == 0 then name else name.to_lower()
+        if hop(low) or low == "content-length" or low.starts_with(":")
             continue
         out.push(Field(name: low, value: value))
     out
@@ -1313,10 +1545,11 @@ fn reply_block(status int, fields List[Field]) bytes?
     out.reserve(128)
     field_out(mut out, ":status", "{status}")
     for f in fields
-        if not is_token(f.name) or not clean_value(f.value)
+        tc := token_class(f.name)
+        if tc < 0 or not clean_value(f.value)
             return none
-        low := f.name.to_lower()
-        if HOP.contains(low) or low == "content-length" or low.starts_with(":")
+        low := if tc == 0 then f.name else f.name.to_lower()
+        if hop(low) or low == "content-length" or low.starts_with(":")
             continue
         field_out(mut out, low, f.value)
     bytes.from_list(out)
