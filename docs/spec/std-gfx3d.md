@@ -563,7 +563,10 @@ moment, which a GPU with little to do lowers
 when the GPU starts a frame to when it has finished it; with a frame under
 way while the next is recorded (std.gfx3d.64) the GPU works on two frames at
 once, and `gpu_ms` can be longer than the time from one frame to the next.
-*(ADR 1692)*
+The first frames drawn with a set of effects take longer while their
+pipelines are made (26 ms and 11 ms against 4.7 ms on an M2 in the lit world
+of `tools/job3d/world.ail`); `renderer.prepare` makes them ahead
+(std.gfx3d.63). *(ADR 1692)*
 
 **std.gfx3d.30** — `renderer.update_texture(handle, img)` replaces a texture's
 picture, on the GPU too, and keeps its anisotropy. `renderer.remove_texture(handle)`
