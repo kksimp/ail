@@ -654,6 +654,10 @@ struct Sized
     glass_h int = 0
     glass_over int = 0
     glass_seen int = 0
+    ## What lies under water at this size (std.gfx3d.137).
+    under List[int] = []
+    under_w int = 0
+    under_h int = 0
 
 pub struct Vulkan
     device int
@@ -3109,11 +3113,14 @@ fn Vulkan.glass_frame(mut self, scene gfx3d.Scene, target Target) ! VulkanError
             self.glass_w = w
             self.glass_h = h
             self.glass_vp = scene.shaken(self.smooth_count, w, h)
+            self.glass_read = 0
+            self.glass_read_size = (w, h)
+            self.glass_family = if self.drawn_for.0 > 0 then self.drawn_for else (w, h)
         return
     if self.glass.len() != 3 or self.glass_w != w or self.glass_h != h
         self.drop_glass()
-        # Usage: sampled 4 and transfer destination 2.
-        image, memory, view := self.image(w, h, 37, 1, 0x06, 1)?
+        # Usage: sampled 4, transfer destination 2 and source 1.
+        image, memory, view := self.image(w, h, 37, 1, 0x07, 1)?
         self.glass = [image, memory, view]
         self.glass_w = w
         self.glass_h = h
@@ -3139,6 +3146,83 @@ fn Vulkan.glass_frame(mut self, scene gfx3d.Scene, target Target) ! VulkanError
     self.glass_read_size = (w, h)
     self.glass_family = if self.drawn_for.0 > 0 then self.drawn_for else (w, h)
 
+## The first frame after a change of size mirrors and walks through the frame
+## before, whose pictures are another size's (std.gfx3d.133). This draws its
+## colors and depths over into the pictures of `target`'s size, ahead of the
+## passes that read them, so that every read is at the size being drawn.
+fn Vulkan.carry_mirror(mut self, target Target) ! VulkanError
+    if self.glass_vp == none
+        return
+    w := target.w
+    h := target.h
+    read_w, read_h := self.glass_read_size
+    if read_w == w and read_h == h
+        return
+    family := if self.drawn_for.0 > 0 then self.drawn_for else (w, h)
+    if self.glass_family != family
+        return
+    mut from := Sized()
+    for set in self.shelf
+        if t := set.target
+            if t.w == read_w and t.h == read_h
+                from = set
+    was := from.creases else
+        self.glass_vp = none
+        return
+    now := self.creases else
+        self.glass_vp = none
+        return
+    if was.w != read_w or now.w != w
+        self.glass_vp = none
+        return
+    if self.glass_read != 0
+        if from.glass.len() != 3
+            self.glass_vp = none
+            return
+        if self.glass.len() != 3 or self.glass_w != w or self.glass_h != h
+            self.drop_glass()
+            # Usage: sampled 4, transfer destination 2 and source 1.
+            image, memory, view := self.image(w, h, 37, 1, 0x07, 1)?
+            self.glass = [image, memory, view]
+            self.glass_w = w
+            self.glass_h = h
+        self.blit_over(from.glass[0], read_w, read_h, self.glass[0], w, h, linear: true)
+        self.glass_read = self.glass[2]
+    self.blit_over(was.pictures[0], read_w, read_h, now.pictures[0], w, h, linear: false)
+    self.glass_read_size = (w, h)
+
+## Records a copy of the picture `from`, `fw` by `fh`, over `to`, `tw` by `th`,
+## both read by shaders before and after.
+fn Vulkan.blit_over(
+    self,
+    from int,
+    fw int,
+    fh int,
+    to int,
+    tw int,
+    th int,
+    linear bool,
+)
+    blit := rec(80)
+    u32_at(blit, 0, 1)
+    u32_at(blit, 12, 1)
+    u32_at(blit, 28, fw)
+    u32_at(blit, 32, fh)
+    u32_at(blit, 36, 1)
+    u32_at(blit, 40, 1)
+    u32_at(blit, 52, 1)
+    u32_at(blit, 68, tw)
+    u32_at(blit, 72, th)
+    u32_at(blit, 76, 1)
+    # Layouts: shader read 5, transfer source 6, destination 7.
+    self.transition(from, 5, 6, 0, 0x800, 0x80, 0x1000)
+    self.transition(to, 0, 7, 0, 0x1000, 0x80, 0x1000)
+    unsafe
+        vkCmdBlitImage(self.command, from, 6, to, 7, 1, blit, if linear then 1 else 0)
+    self.transition(from, 6, 5, 0, 0x20, 0x1000, 0x80)
+    self.transition(to, 7, 5, 0x1000, 0x20, 0x1000, 0x80)
+    release(blit)
+
 ## The pictures and passes of the size being drawn, to set aside.
 fn Vulkan.stowed(self) Sized
     Sized(
@@ -3157,6 +3241,9 @@ fn Vulkan.stowed(self) Sized
         glass_h: self.glass_h,
         glass_over: self.glass_over,
         glass_seen: self.glass_seen,
+        under: self.under,
+        under_w: self.under_w,
+        under_h: self.under_h,
     )
 
 ## Draws with `set`'s pictures and passes, which may be none yet.
@@ -3176,6 +3263,9 @@ fn Vulkan.take_up(mut self, set Sized)
     self.glass_h = set.glass_h
     self.glass_over = set.glass_over
     self.glass_seen = set.glass_seen
+    self.under = set.under
+    self.under_w = set.under_w
+    self.under_h = set.under_h
     # Another size's history is not this frame's last (std.gfx3d.70).
     if held := self.settle
         mut made := held
@@ -6564,6 +6654,7 @@ pub fn Vulkan.draw(
     post := self.post(scene, target)?
     self.begin()?
     self.first_stamp()
+    self.carry_mirror(target)?
     self.eye_step(scene)
     c1 := time.mono_ns()
     self.mark()
@@ -6992,7 +7083,7 @@ fn Vulkan.creased(mut self, target Target, half bool) Creases ! VulkanError
     sh := if half then (h + 1) / 2 else h
     # Usage: sampled 4, color attachment 0x10.
     # Transfer source 1 too: smoothing over frames keeps a copy (std.gfx3d.70).
-    deep, deep_memory, deep_view := self.image(w, h, 100, 1, 0x15, 1)?
+    deep, deep_memory, deep_view := self.image(w, h, 100, 1, 0x17, 1)?
     image, memory, view := self.image(sw, sh, 9, 1, 0x14, 1)?
     made.pictures = [deep, deep_memory, deep_view, image, memory, view]
     self.deep_new = deep
@@ -9159,6 +9250,7 @@ pub fn Vulkan.present(
     post := self.post(scene, target)?
     self.begin()?
     self.first_stamp()
+    self.carry_mirror(target)?
     self.mark()
     self.place(meshes, scene)
     self.mark()

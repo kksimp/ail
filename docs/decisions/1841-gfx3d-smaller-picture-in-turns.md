@@ -22,6 +22,10 @@ which is a hitch in the very frames that should be quickest.
   makes pictures. With none named nothing changes and nothing is kept.
 - A shrunk frame mirrors the full frame before it. Smoothing over frames starts
   again at a change, which the turn hides.
+- The first frame after a change of size walks the frame before (mirrors and
+  contact shadows) too. Vulkan first draws that frame's colors and depths over
+  into the pictures of the new size, two copies on the GPU in that frame alone,
+  so that every read is at the size being drawn.
 
 ## Cost
 

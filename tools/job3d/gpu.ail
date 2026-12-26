@@ -2167,6 +2167,62 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
     other := gpu.render_enlarged(game, 320, 180, 320, 180)?
     print("shrunk after a resize: {other.width}x{other.height}")
     game.shrink = 1.0
+    # The first frame after a change of size walks the depths of the frame
+    # before it, not of the last frame of its own size, which the camera has
+    # since left (std.gfx3d.133).
+    gpu.prepare_shrinks([1.25])
+    gpu.prepare(game, 256, 256)?
+    straight := game.camera
+    aside := gfx3d.camera(gfx3d.v3(5.0, 4.0, 4.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    mut after := List[image.Image]()
+    # With rain and contact shadows beside the mirror.
+    game.rain = 0.5
+    game.light.contact = 0.6
+    for left in [aside, straight]
+        game.camera = left
+        game.shrink = 1.25
+        for _ in 0..3
+            _ := gpu.render_enlarged(game, 256, 256, 256, 256)?
+        game.camera = straight
+        game.shrink = 1.0
+        for _ in 0..3
+            _ := gpu.render_enlarged(game, 256, 256, 256, 256)?
+        game.shrink = 1.25
+        after.push(gpu.render_enlarged(game, 256, 256, 256, 256)?)
+    mut stale := 0
+    for i in 0..after[0].pixels.len()
+        if (after[0].pixels[i].to_int() - after[1].pixels[i].to_int()).abs() > 6
+            stale += 1
+    print("a shrunk frame walks the frame before it, not an older one: {stale} values apart {stale < 200}")
+    game.rain = 0.0
+    game.light.contact = 0.0
+    # Contact shadows walk the frame before without a mirror too, shrunk as at
+    # full size.
+    game.mirror_frame = none
+    falls := game.light.dir
+    game.light.dir = gfx3d.v3(-0.7, -0.6, -0.3).unit()
+    game.light.shadows = false
+    mut walks := List[int]()
+    for factor in [1.0, 1.25]
+        game.shrink = factor
+        mut without := gpu.render_enlarged(game, 256, 256, 256, 256)?
+        for _ in 0..3
+            without = gpu.render_enlarged(game, 256, 256, 256, 256)?
+        game.light.contact = 0.6
+        mut with_them := gpu.render_enlarged(game, 256, 256, 256, 256)?
+        for _ in 0..3
+            with_them = gpu.render_enlarged(game, 256, 256, 256, 256)?
+        game.light.contact = 0.0
+        mut shaded := 0
+        for i in 0..without.pixels.len()
+            if without.pixels[i] != with_them.pixels[i]
+                shaded += 1
+        walks.push(shaded)
+    print("contact shadows with no mirror, full and shrunk: {walks[0]} {walks[1]} values {walks[0] > 200 and walks[1] > walks[0] / 2}")
+    game.light.dir = falls
+    game.light.shadows = true
+    game.mirror_frame = gfx3d.MirrorFrame()
+    game.shrink = 1.0
     gpu.prepare_shrinks([])
     game.mirror_frame = none
     # And the sun's contact shadows (std.gfx3d.90), with a low sun and no
