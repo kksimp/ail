@@ -1,0 +1,228 @@
+## Grass that varies by place (std.gfx3d.95, `Ground.growth`): tufts, density,
+## dryness and height from one picture. A picture that says what the field
+## says changes nothing; dry grass shows soil, straw and seed heads.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+SIDE := 64
+
+## A picture of the field's kind on its left half and of `kind` on the rest.
+fn halves(kind (int, int, int, int)) image.Image ! image.ImageError
+    red, green, blue, alpha := kind
+    mut px := List[u8]()
+    for _ in 0..SIDE
+        for x in 0..SIDE
+            here := if x < SIDE / 2 then [51, 255, 0, 255] else [red, green, blue, alpha]
+            for v in here
+                px.push(v.to_u8())
+    image.image(SIDE, SIDE, bytes.from_list(px))
+
+fn even_ground(growth image.Image?) gfx3d.Ground
+    gfx3d.ground([0.0 for _ in 0..289], 17, 128.0, growth: growth)
+
+## The mean red and green of the picture's middle rows.
+fn mean(px bytes, w int, h int)(float, float)
+    mut red := 0
+    mut green := 0
+    mut n := 0
+    for y in h / 2 - 4..h / 2 + 4
+        for x in w / 4..w * 3 / 4
+            red += px[(y * w + x) * 4].to_int()
+            green += px[(y * w + x) * 4 + 1].to_int()
+            n += 1
+    (red.to_float() / n.to_float(), green.to_float() / n.to_float())
+
+fn main() !
+    plain := even_ground(none)
+    neutral := even_ground(halves((51, 255, 0, 255))?)
+    dry := even_ground(halves((255, 90, 255, 200))?)
+    mut r := render.software()
+    _ := r.add_mesh(gfx3d.Mesh(
+        positions: [0.0, 0.0, 0.0, 128.0, 0.0, 0.0, 128.0, 0.0, 128.0, 0.0, 0.0, 128.0],
+        normals: [0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
+        indices: [0, 2, 1, 0, 3, 2],
+    ))
+    first := r.add_ground(plain)
+    second := r.add_ground(neutral)
+    third := r.add_ground(dry)
+    at := gfx3d.v3(0.0, 0.0, 0.0)
+    # Tufts of 51 of 255, as the picture's red says. No patches, so that
+    # places compare.
+    mut field := gfx3d.Grass(ground: first, at: at, tufts: 0.2, patchy: 0.0, reach: 50.0)
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(64.0, 1.7, 40.0), gfx3d.v3(64.0, 0.0, 45.0), 60.0, 1.0),
+        [gfx3d.Instance(mesh: 0, at: at, color: 0x55752f)],
+        0x9fc4e8,
+    )
+    scene.light.shadows = false
+    scene.grass = [field]
+    without := r.render(scene, 96, 96)?.pixels
+    mut sent := 0
+    if times := r.timings()
+        sent = times.blades
+    scene.grass[0].ground = second
+    same := r.render(scene, 96, 96)?.pixels
+    if times := r.timings()
+        print("the field's own kind: the same picture {without == same}, as many blades {times.blades == sent}")
+    scene.grass[0].ground = third
+    mixed := r.render(scene, 96, 96)?.pixels
+    if times := r.timings()
+        print("half of it dry: another picture {mixed != same}, fewer blades {times.blades < sent}")
+
+    # What a place says, and a blade moved over a border reads the other side.
+    tufts, dense, dryness, tall := dry.growth_at(100.0, 10.0, (0.0, 0.0), 0.3)
+    print("dry: tufts {tufts}, density {dense:.2}, dryness {dryness}, height {tall:.2}")
+    tufts_l, dense_l, dryness_l, tall_l := dry.growth_at(20.0, 10.0, (0.0, 0.0), 0.3)
+    print("lush: tufts {tufts_l}, density {dense_l}, dryness {dryness_l}, height {tall_l}")
+    _, _, over, _ := dry.growth_at(63.5, 10.0, (0.4, 0.0), 0.3)
+    print("moved over the border: dryness {over}")
+    _, _, none_here, _ := plain.growth_at(63.5, 10.0, (0.4, 0.0), 0.3)
+    print("no picture: dryness {none_here}")
+
+    # The blades there: fewer, shorter, of straw, and a head on some of the
+    # tallest, close by only.
+    field.ground = third
+    scene.grass = [field]
+    scene.camera = gfx3d.camera(gfx3d.v3(96.0, 1.7, 44.0), gfx3d.v3(96.0, 0.0, 50.0), 60.0, 1.0)
+    mut alive := 0
+    mut heads := 0
+    mut whole := 0
+    for i in 0..4000
+        if blade := scene.grass_blade(field, dry, 12, 5, i * 16)
+            alive += 1
+            if blade.head > 0.0
+                heads += 1
+    for i in 0..4000
+        if scene.grass_blade(field, plain, 12, 5, i * 16) != none
+            whole += 1
+    print("a third or so of the blades: {alive * 2 < whole and alive * 4 > whole}; heads on some {heads > alive / 12 and heads < alive / 5}")
+    mut plucked := field
+    plucked.seeds = 0.0
+    mut far_heads := 0
+    mut none_left := 0
+    for i in 0..4000
+        if blade := scene.grass_blade(plucked, dry, 12, 5, i * 16)
+            if blade.head > 0.0
+                none_left += 1
+        if blade := scene.grass_blade(field, dry, 12, 7, i * 16)
+            if blade.head > 0.0
+                far_heads += 1
+    print("none asked for: {none_left}; past {gfx3d.GRASS_HEAD_ENDS} units: {far_heads}")
+
+    # Heads narrow away blade by blade: between 4 and 8 units off their mean
+    # share falls at every step and by no more than two fifths in one.
+    mut shares := List[float]()
+    for step in 0..9
+        d := 4.0 + step.to_float() * 0.5
+        mut sum := 0.0
+        mut n := 0
+        scene.camera = gfx3d.camera(
+            gfx3d.v3(100.0, 0.5, 40.0 - d),
+            gfx3d.v3(100.0, 0.0, 50.0),
+            60.0,
+            1.0,
+        )
+        for i in 0..4000
+            if blade := scene.grass_blade(field, dry, 12, 5, i)
+                if blade.tall > 0.0 and blade.root.z < 41.0
+                    sum += blade.head
+                    n += 1
+        shares.push(sum / n.max(1).to_float())
+    mut falls := true
+    mut most := 0.0
+    for i in 1..shares.len()
+        falls = falls and shares[i] <= shares[i - 1]
+        most = most.max(shares[i - 1] - shares[i])
+    print("heads fade: always fewer {falls}, no step over two fifths {most <= shares[0] * 0.4}, gone at 8 {shares[8] == 0.0}")
+
+    # The ground under it: dry ground shows more soil, with straw on it.
+    lush_hides, lush_dry, lush_gaps := dry.under_at(20.0, 60.0)
+    dry_hides, dry_dry, dry_gaps := dry.under_at(110.0, 60.0)
+    print("ground: lush {lush_hides} dry {lush_dry} gaps {lush_gaps}; dry {dry_hides} dry {dry_dry} gaps {dry_gaps:.2}")
+
+    # A short lawn is as green as a tall one, and where nothing is tall
+    # nothing grows.
+    lawn := even_ground(halves((51, 255, 0, 80))?)
+    lawn_hides, _, _ := lawn.under_at(110.0, 60.0)
+    bare := even_ground(halves((51, 255, 0, 0))?)
+    bare_hides, _, _ := bare.under_at(110.0, 60.0)
+    print("short lawn's ground {lawn_hides}, no height {bare_hides}, its squares left out {bare.bare[bare.tiles - 1] and not bare.bare[0]}")
+
+    # The mean color of each half from 5 to 90 units, past the field's end at
+    # 50: a narrow view of one place.
+    field.blend = 1.0
+    scene.grass = [field]
+    for column in [24.0, 104.0]
+        mut least := (255.0, 255.0)
+        mut largest := (0.0, 0.0)
+        for d in [5.0, 20.0, 35.0, 50.0, 70.0, 90.0]
+            scene.camera = gfx3d.camera(
+                gfx3d.v3(column, 1.7, 110.0 - d),
+                gfx3d.v3(column, 0.0, 110.0),
+                6.0,
+                16.0 / 9.0,
+            )
+            red, green := mean(r.render(scene, 320, 180)?.pixels, 320, 180)
+            least = (least.0.min(red), least.1.min(green))
+            largest = (largest.0.max(red), largest.1.max(green))
+        strawy := largest.0 > largest.1 * 0.95
+        print("mean color at 5 to 90 units, {if column < 64.0 then "lush" else "dry"}: within 10 levels {largest.0 - least.0 < 10.0 and largest.1 - least.1 < 10.0}, straw {strawy}")
+
+    # An earth path of the cover through dry grass keeps its own color.
+    mut dabs := List[u8]()
+    for _ in 0..SIDE
+        for x in 0..SIDE
+            for _ in 0..3
+                dabs.push(255.to_u8())
+            dabs.push(if x >= 48 and x < 52 then 0.to_u8() else 255.to_u8())
+    crossed := gfx3d.ground(
+        [0.0 for _ in 0..289],
+        17,
+        128.0,
+        cover: image.image(SIDE, SIDE, bytes.from_list(dabs))?,
+        growth: halves((255, 90, 255, 200))?,
+    )
+    _, starts := gfx3d.ground_words([crossed])
+    mut one := scene
+    one.grass[0].ground = 0
+    floats := one.grass_block([crossed], starts, one.camera.view_proj)
+    on_path := gfx3d.grass_under(one.grass, floats, [crossed], gfx3d.v3(100.0, 0.0, 60.0))
+    beside := gfx3d.grass_under(one.grass, floats, [crossed], gfx3d.v3(110.0, 0.0, 60.0))
+    print("a path through dry grass keeps {on_path.x} {on_path.y} {on_path.z}; beside it red keeps more than green {beside.x > beside.y}")
+
+    # `Grass.blend`: the share of the grass's color the ground takes far off.
+    mut half := field
+    half.blend = 0.5
+    all := scene.grass_far(field)
+    some := scene.grass_far(half)
+    print("blend: half the way {((1.0 - all.x) * 0.5 - (1.0 - some.x)).abs() < 1.0e-9}, dry ground all of it {scene.grass_far(half, dry: 1.0) == scene.grass_far(field, dry: 1.0)}")
+
+    # The low blades at the feet: within reach of a look down, none past it.
+    scene.camera = gfx3d.camera(gfx3d.v3(20.0, 1.7, 44.0), gfx3d.v3(20.0, 0.0, 45.0), 60.0, 1.0)
+    mut low_ones := 0
+    mut taller := 0.0
+    for i in field.blades()..field.blades() + 2000
+        if blade := scene.grass_blade(field, plain, 2, 5, i)
+            low_ones += 1
+            taller = taller.max(blade.tall)
+        if scene.grass_blade(field, plain, 2, 7, i) != none
+            print("a low blade far off")
+    print("at the feet: low blades {low_ones > 100}, under {gfx3d.GRASS_FEET_TALL} of the tallest {taller < field.height * 1.4 * 1.2 * gfx3d.GRASS_FEET_TALL}")
+    tiles := scene.grass_tiles([plain, neutral, dry])
+    mut extra := 0
+    for tile in tiles
+        if tile.first >= field.blades()
+            extra += tile.count
+    scene.grass[0].feet = 0.0
+    fewer, _ := gfx3d.grass_sent(scene.grass_tiles([plain, neutral, dry]))
+    every, _ := gfx3d.grass_sent(tiles)
+    print("sent for them {extra > 0 and every - fewer == extra}")
+
+    # `Grass.bend`: farther over, and upright at 0.
+    mut upright := field
+    upright.bend = 0.0
+    upright.tufts = 0.0
+    if stalk := scene.grass_blade(upright, plain, 2, 5, 0)
+        print("bend 0 stands upright {stalk.lean.y == 1.0}")
