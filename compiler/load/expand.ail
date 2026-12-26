@@ -143,13 +143,14 @@ fn expand_derives(
             module: module_at(prog.files, imp.pos),
             base: base,
         ))
-    # Splice from the back, so earlier positions stay valid.
-    mut all := tokens
-    for ins in inserts.sorted(by: |x| 0 - x.0)
-        mut next := all[..ins.0]
-        next.extend(ins.1)
-        next.extend(all[ins.0..])
-        all = next
+    # One pass over the tokens: a new list per `impl` cost a second in a large program.
+    mut all := List[syntax.Token]()
+    mut done := 0
+    for ins in inserts.sorted(by: |x| 0 - x.0).reversed()
+        all.extend(tokens[done..ins.0])
+        all.extend(ins.1)
+        done = ins.0
+    all.extend(tokens[done..])
     mut all_files := files
     all_files.extend(gen_files)
     # The implicit imports (std.use.4) are the first pass's: the files are the same.
