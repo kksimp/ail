@@ -1,0 +1,27 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `for v in xs` with the body `out.push_f32_le(v)` (type.bytes.17, ADR 1855; mir/bytepush.ail makes the call).
+
+## The values converted between two looks for a waiting collection: about 30 microseconds.
+BYTES_FLOATS_PACE := 131072
+
+## The doubles `lo..hi` at `data`, each rounded to a single, at the end of the `List[u8]` `out`: 4 bytes each, low byte
+## first. The caller's loop read exactly these, so they are elements of a list.
+fn bytes_push_floats(out List[int], data int, lo int, hi int)
+    if hi <= lo
+        return
+    n := hi - lo
+    s := data + 8 * lo
+    d := bytes_conv_room(out, 4 * n)
+    body := n.bit_and(-4)
+    mut k := 0
+    while k < body
+        m := if body - k < BYTES_FLOATS_PACE then body - k else BYTES_FLOATS_PACE
+        vec_f32n(d + 4 * k, s + 8 * k, m)
+        k += m
+        if k < body and load64(global(MULTI)) != 0 and atomic_load(global(GC_REQ)) != 0
+            gc_park()
+    while k < n
+        storef32(d + 4 * k, loadf(s + 8 * k))
+        k += 1
