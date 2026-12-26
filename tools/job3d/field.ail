@@ -1,0 +1,166 @@
+## What a field of swaying plants costs (std.gfx3d.114): plants of eight leaf
+## cards on rolling ground, under the sun with shadows, a camera that walks by.
+##
+##     ./ail run tools/job3d/field.ail [PLANTS [FRAMES [WIDTH HEIGHT [merged] [heights] [flutter] [still] [ahead]]]]
+##
+## Without a word each plant is an item of its own. `merged` makes one mesh of
+## every 500 neighbours, which without `heights` leans by the height above the
+## item and with it by `Mesh.sway`. `flutter` also shakes the leaves
+## (std.gfx3d.118). `still` has no wind. With `ahead`, on a
+## Mac, frames overlap as in a window. Frames are drawn for 3 seconds before
+## the FRAMES that count. Printed: the card's mean milliseconds, the frame's
+## time on the clock and the last frame's pixels as one number.
+use std.env
+use std.gfx3d
+use std.gfx3d.metal
+use std.gfx3d.render
+use std.mem
+use std.time
+
+PATCH := 500
+
+fn ground(x float, z float) float
+    1.5 * (x * 0.11).sin() * (z * 0.13).cos()
+
+fn plant() gfx3d.Mesh
+    mut out := gfx3d.crown(0.5, 0.9, 8, 0.3)
+    low, _ := out.bounds()
+    for i in 0..out.vertex_count()
+        out.positions[i * 3 + 1] -= low.y
+    out
+
+## Where plant `k` stands: in patches of `PATCH`, 25 by 20, side by side.
+fn foot(k int) gfx3d.Vec3
+    patch := k / PATCH
+    within := k % PATCH
+    x := ((patch % 8) * 25 + within % 25).to_float() * 0.6 - 60.0
+    z := 0.0 - ((patch / 8) * 20 + within / 25).to_float() * 0.6
+    gfx3d.v3(x, ground(x, z), z)
+
+fn merged(one gfx3d.Mesh, first int, count int, heights bool, shake bool) gfx3d.Mesh
+    mut positions := List[float]()
+    mut normals := List[float]()
+    mut uvs := List[float]()
+    mut indices := List[int]()
+    mut high := List[float]()
+    for k in first..first + count
+        at := foot(k)
+        base := positions.len() / 3
+        for i in 0..one.vertex_count()
+            positions.extend([
+                one.positions[i * 3] + at.x,
+                one.positions[i * 3 + 1] + at.y,
+                one.positions[i * 3 + 2] + at.z,
+            ])
+            high.push(one.positions[i * 3 + 1])
+        normals.extend(one.normals)
+        uvs.extend(one.uvs)
+        for index in one.indices
+            indices.push(base + index)
+    mut out := gfx3d.Mesh(positions: positions, normals: normals, uvs: uvs, indices: indices)
+    if heights or shake
+        out.sway = high
+    if shake
+        out.flutter = [0.02 for _ in 0..high.len()]
+    out
+
+fn ranked(values List[float], share float) float
+    if values.len() == 0
+        return 0.0
+    sorted := values.sorted()
+    sorted[(share * (sorted.len() - 1).to_float() + 0.5).to_int()]
+
+fn main() ! render.RenderError
+    args := env.args()
+    plants := if args.len() > 0 then (args[0].to_int() else 20000) else 20000
+    frames := if args.len() > 1 then (args[1].to_int() else 600) else 600
+    w := if args.len() > 3 then (args[2].to_int() else 2560) else 2560
+    h := if args.len() > 3 then (args[3].to_int() else 1440) else 1440
+    words := if args.len() > 4 then args.slice(4) else []
+    mut r := render.open()
+    one := plant()
+    mut items := List[gfx3d.Instance]()
+    if words.contains("merged")
+        mut first := 0
+        while first < plants
+            mesh := r.add_mesh(merged(
+                one,
+                first,
+                PATCH.min(plants - first),
+                words.contains("heights"),
+                words.contains("flutter"),
+            ))
+            items.push(gfx3d.Instance(
+                mesh: mesh,
+                at: gfx3d.v3(0.0, 0.0, 0.0),
+                color: 0x60b050,
+                sway: 0.25,
+            ))
+            first += PATCH
+    else
+        mut single := one
+        if words.contains("flutter")
+            single.sway = [one.positions[i * 3 + 1] for i in 0..one.vertex_count()]
+            single.flutter = [0.02 for _ in 0..one.vertex_count()]
+        mesh := r.add_mesh(single)
+        for k in 0..plants
+            items.push(gfx3d.Instance(mesh: mesh, at: foot(k), color: 0x60b050, sway: 0.25))
+    camera := gfx3d.camera(gfx3d.v3(0.0, 6.0, 8.0), gfx3d.v3(0.0, 0.0, -10.0), 70.0, 1.0)
+    mut light := gfx3d.default_light()
+    light.shadows = true
+    light.shadow_reach = 30.0
+    light.shadow_steps = 3
+    mut scene := gfx3d.Scene(camera: camera, items: items, light: light, background: 0x9db8d0)
+    if not words.contains("still")
+        scene.wind = gfx3d.v3(1.0, 0.0, 0.3)
+    mut targets := List[metal.Shared]()
+    if words.contains("ahead")
+        for _ in 0..3
+            if made := r.shared(w, h)
+                targets.push(made)
+    mut gpus := List[float]()
+    mut walls := List[float]()
+    unsafe
+        dst := mem.alloc(w * h * 4, 0.to_u8())
+        begun := time.mono_ns()
+        mut settled := false
+        mut f := 0
+        while walls.len() < frames
+            t := f.to_float() * 0.02
+            eye := gfx3d.v3(3.0 * t.sin(), 6.0, 8.0 + 2.0 * t.cos())
+            scene.camera = gfx3d.camera(
+                eye,
+                gfx3d.v3(0.0, 0.0, -10.0),
+                70.0,
+                w.to_float() / h.to_float(),
+            )
+            scene.time = t
+            start := time.mono_ns()
+            if targets.len() == 3
+                r.render_shared(scene, w, h, targets[f % 3], ahead: true)?
+            else
+                r.render_to(scene, w, h, dst)?
+            took := (time.mono_ns() - start).to_float() / 1000000.0
+            settled = settled or (time.mono_ns() - begun).to_float() / 1000000.0 >= 3000.0
+            if settled
+                walls.push(took)
+                if times := r.timings()
+                    gpus.push(times.gpu_ms else 0.0)
+            f += 1
+        # One more frame at a set time and place, so that its number can show
+        # that a picture changed.
+        scene.camera = gfx3d.camera(
+            gfx3d.v3(0.0, 6.0, 10.0),
+            gfx3d.v3(0.0, 0.0, -10.0),
+            70.0,
+            w.to_float() / h.to_float(),
+        )
+        scene.time = 10.0
+        r.render_to(scene, w, h, dst)?
+        mut sum := 0
+        for at in 0..w * h * 4
+            sum = (sum * 31 + dst.offset(at).read().to_int()) % 1000000007
+        print("{r.backend()}: {plants} plants, {w}x{h}, {frames} frames, {words}")
+        card := if gpus.len() > 0 then gpus.sum() / gpus.len().to_float() else 0.0
+        print("card {card:.2} ms; frame on the clock: middle {ranked(walls, 0.5):.2} ms, worst 1 in 20 {ranked(walls, 0.95):.2}{if targets.len() == 3 then ", frames overlapping" else ""}")
+        print("last frame's pixels: {sum}")

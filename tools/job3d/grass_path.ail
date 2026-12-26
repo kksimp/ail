@@ -1,0 +1,116 @@
+## A field of grass (std.gfx3d.95) on uneven ground with a path through it:
+## the shortest whole program a game can start from.
+##   grass_path.ail [W H]
+## Prints what the field costs to build and to hold, and writes
+## grass-path.png.
+use std.env
+use std.fs
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+use std.image.png
+use std.time
+
+## The field is 200 by 200 units, with a height every 2 units.
+SIDE := 200.0
+ACROSS := 101
+
+## The game's own ground: any function or table of heights.
+fn height(x float, z float) float
+    3.0 * (x * 0.03).sin() * (z * 0.025).cos() + 0.5 * (x * 0.17 + z * 0.13).sin()
+
+## How far the place is from the middle of the path, which winds along z.
+fn off_path(x float, z float) float
+    (x - (SIDE * 0.5 + 12.0 * (z * 0.04).sin())).abs()
+
+## The ground as a mesh, colored by its corners: earth on the path, the
+## field's `far` color under the grass.
+fn ground_mesh(heights List[float], field gfx3d.Grass) gfx3d.Mesh
+    mut positions := List[float]()
+    mut normals := List[float]()
+    mut colors := List[float]()
+    mut indices := List[int]()
+    cell := SIDE / (ACROSS - 1).to_float()
+    for z in 0..ACROSS
+        for x in 0..ACROSS
+            wx := x.to_float() * cell
+            wz := z.to_float() * cell
+            positions.extend([wx, heights[z * ACROSS + x], wz])
+            dx := (height(wx + 0.5, wz) - height(wx - 0.5, wz))
+            dz := (height(wx, wz + 0.5) - height(wx, wz - 0.5))
+            n := gfx3d.v3(0.0 - dx, 1.0, 0.0 - dz).unit()
+            normals.extend([n.x, n.y, n.z])
+            # 0 on the path, 1 from 2.5 units off it.
+            grown := ((off_path(wx, wz) - 1.0) / 1.5).max(0.0).min(1.0)
+            earth := [0.42, 0.33, 0.22]
+            grass := [
+                (field.far / 65536 % 256).to_float() / 255.0,
+                (field.far / 256 % 256).to_float() / 255.0,
+                (field.far % 256).to_float() / 255.0,
+            ]
+            for c in 0..3
+                colors.push(earth[c] + (grass[c] - earth[c]) * grown)
+    for z in 0..ACROSS - 1
+        for x in 0..ACROSS - 1
+            a := z * ACROSS + x
+            indices.extend([a, a + ACROSS, a + 1, a + 1, a + ACROSS, a + ACROSS + 1])
+    gfx3d.Mesh(positions: positions, normals: normals, indices: indices, colors: colors)
+
+## Where grass grows and how: a picture over the whole field. Alpha is the
+## height (0 none, 255 the field's full `height`), the color tints the blades.
+fn cover() image.Image ! image.ImageError
+    side := 256
+    mut px := List[u8]()
+    for z in 0..side
+        for x in 0..side
+            wx := (x.to_float() + 0.5) / side.to_float() * SIDE
+            wz := (z.to_float() + 0.5) / side.to_float() * SIDE
+            # No grass on the path, short grass beside it, full height from
+            # 5 units off.
+            grown := ((off_path(wx, wz) - 1.5) / 3.5).max(0.0).min(1.0)
+            px.extend([255.to_u8(), 255.to_u8(), 255.to_u8(), (grown * 255.0).to_int().to_u8()])
+    image.image(side, side, bytes.from_list(px))
+
+fn main() !
+    args := env.args()
+    w := if args.len() >= 2 then args[0].to_int()? else 960
+    h := if args.len() >= 2 then args[1].to_int()? else 540
+    cell := SIDE / (ACROSS - 1).to_float()
+    heights := [
+        height((i % ACROSS).to_float() * cell, (i / ACROSS).to_float() * cell)
+        for i in 0..ACROSS * ACROSS
+    ]
+    mut r := render.open()
+    t0 := time.mono_ns()
+    land := gfx3d.ground(heights, ACROSS, SIDE, cover: cover()?)
+    t1 := time.mono_ns()
+    handle := r.add_ground(land)
+    field := gfx3d.Grass(ground: handle, at: gfx3d.v3(0.0, 0.0, 0.0), reach: 80.0)
+    mesh := r.add_mesh(ground_mesh(heights, field))
+    mid := SIDE * 0.5
+    eye := gfx3d.v3(mid + 3.0, height(mid + 3.0, 40.0) + 1.7, 40.0)
+    mut scene := gfx3d.Scene(
+        camera: gfx3d.camera(
+            eye,
+            gfx3d.v3(mid + 8.0, height(mid, 70.0) + 0.5, 70.0),
+            60.0,
+            w.to_float() / h.to_float(),
+        ),
+        items: [gfx3d.Instance(mesh: mesh, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xffffff)],
+        light: gfx3d.Light(dir: gfx3d.v3(-0.4, -0.8, 0.45), ambient: 0.35, diffuse: 0.9),
+        background: 0x9fc4e8,
+    )
+    scene.light.shadows = false
+    scene.wind = gfx3d.v3(0.8, 0.0, 0.3)
+    scene.grass = [field]
+    mut frame := r.render(scene, w, h)?
+    for f in 0..4
+        scene.time = f.to_float() / 60.0
+        frame = r.render(scene, w, h)?
+    words, _ := gfx3d.ground_words([land])
+    print("ground: {ACROSS} x {ACROSS} heights and a 256 x 256 cover, built in {(t1 - t0).to_float() / 1.0e6} ms")
+    print("held by the renderer: {heights.len() * 8 + 256 * 256 * 4} bytes, on the card: {words.len()} bytes")
+    if times := r.timings()
+        print("a frame: {times.blades} blades as {times.blade_points} points, cpu {times.cpu_ms} ms")
+    fs.write_bytes("grass-path.png", png.encode(image.image(w, h, frame.pixels)?)?)?
+    print("wrote grass-path.png ({r.backend()})")

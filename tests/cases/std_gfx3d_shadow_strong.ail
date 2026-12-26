@@ -1,0 +1,34 @@
+## A sun stronger than 1 does not stripe a smooth post with its own shadow
+## (std.gfx3d.14).
+
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    post := r.add_mesh(gfx3d.tube([gfx3d.v3(0.0, -1.2, 0.0), gfx3d.v3(0.0, 1.2, 0.0)], 0.8))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 3.5), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    for strength in [0.65, 1.0, 2.5]
+        mut scene := gfx3d.scene(
+            cam,
+            [gfx3d.Instance(mesh: post, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x808080)],
+            0x000000,
+        )
+        scene.light = gfx3d.Light(
+            dir: gfx3d.v3(-0.8, -0.3, -0.5).unit(),
+            ambient: 0.3,
+            diffuse: strength,
+        )
+        open := r.render(scene, 128, 128)?
+        scene.light.shadows = true
+        scene.light.shadow_reach = 96.0
+        scene.light.shadow_steps = 3
+        shaded := r.render(scene, 128, 128)?
+        mut striped := 0
+        for i in 0..128 * 128
+            was := open.pixels[i * 4 + 1].to_int()
+            # Only the side that faces the sun well: by its edge a post does
+            # turn away from the light.
+            if was > 128 and was - shaded.pixels[i * 4 + 1].to_int() > 8
+                striped += 1
+        print("diffuse {strength}: {striped} lit pixels darkened by the post's own shadow")

@@ -143,6 +143,7 @@ aren't run.
 | std | [Standard library: text diffs](std-textdiff.md) | `std` | Drafted |
 | std | [Standard library: stats](std-stats.md) | `std` | Drafted |
 | std | [Standard library: throttle](std-throttle.md) | `std` | Drafted |
+| std | [Standard library: chains](std-chains.md) | `std` | Drafted |
 | std | [Standard library: pick](std-pick.md) | `std` | Drafted |
 | std | [Standard library: plist](std-plist.md) | `std.plist` | Drafted |
 | std | [Standard library: sched](std-sched.md) | `std` | Drafted |
