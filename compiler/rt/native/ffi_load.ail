@@ -96,16 +96,44 @@ fn ffi_open_lib(name str) int
         k += 1
     0
 
-## The address bound to extern function `k`, or 0 with `FFI_ST` set.
+## Make the cell table: one word per extern function, then the lock word of a bind. Two threads may
+## make it at once; one wins and the other gives its block back.
+fn ffi_tab_make() int
+    fresh := mem_alloc(8 * 4097)
+    store64(fresh + 8 * 4096, 0)
+    if atomic_cas(global(FFI_TAB), 0, fresh) != 0
+        mem_drop(fresh)
+    atomic_load(global(FFI_TAB))
+
+## The address bound to extern function `k`, or 0 with `FFI_ST` set. A bound function costs the loads
+## it always did; the first call binds it in `ffi_addr_first` (ffi.load.4, ADR 1787).
 fn ffi_addr(k int, lib str, has_lib bool, name str) int
-    tab := load64(global(FFI_TAB))
+    mut tab := load64(global(FFI_TAB))
     if tab == 0
-        tab = mem_alloc(8 * 4096)
-        store64(global(FFI_TAB), tab)
+        tab = ffi_tab_make()
     a := load64(tab + 8 * k)
     if a != 0
         return a
-    store64(global(FFI_ST), 0)
+    ffi_addr_first(tab, k, lib, has_lib, name)
+
+## A bind holds the table's lock, so threads that meet in a function's first call make one lookup.
+## The wait is a look and a yield, not `lock`: the holder may start a collection, which waits for
+## this thread to park.
+fn ffi_addr_first(tab int, k int, lib str, has_lib bool, name str) int
+    lk := tab + 8 * 4096
+    while atomic_cas(lk, 0, 1) != 0
+        if load64(global(MULTI)) != 0 and atomic_load(global(GC_REQ)) != 0
+            gc_park()
+        yield_cpu()
+    p := ffi_bind(tab, k, lib, has_lib, name)
+    atomic_store(lk, 0)
+    p
+
+## Bind extern function `k` under the table's lock, unless another thread just did.
+fn ffi_bind(tab int, k int, lib str, has_lib bool, name str) int
+    a := atomic_load(tab + 8 * k)
+    if a != 0
+        return a
     mut handle := 0
     if has_lib
         handle = ffi_open_alts(lib)
@@ -128,7 +156,7 @@ fn ffi_addr(k int, lib str, has_lib bool, name str) int
     if p == 0
         store64(global(FFI_ST), 2)
         return 0
-    store64(tab + 8 * k, p)
+    atomic_store(tab + 8 * k, p)
     p
 
 ## An `f32` argument of a C function: the single in the low 32 bits of the float register (ffi.map.1).

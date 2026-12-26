@@ -15,6 +15,11 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
 $root = $PSScriptRoot
+# PowerShell runs a script inside the caller's session, where what it sets in `$env:` stays. The `finally` at the end puts
+# every AIL variable back as it was, so a second checkout, or the next command, starts without this one's settings.
+$callerEnv = @{}
+Get-ChildItem Env: | Where-Object { $_.Name -like 'AIL*' } | ForEach-Object { $callerEnv[$_.Name] = $_.Value }
+try {
 # The native CLI splits paths on `/`; Windows takes `/` too, so hand it paths that way.
 function Fwd([string]$p) { $p -replace '\\', '/' }
 # std.app.10: a program finds the app host built under the toolchain.
@@ -286,6 +291,7 @@ if ($route) {
     $srcNow = ''
     function Src-Stamp {
         $lines = Get-ChildItem -Recurse -File -Filter *.ail -Path (Join-Path $root 'compiler'), (Join-Path $root 'std') -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notlike '.*' } |
             Sort-Object FullName | ForEach-Object { "$($_.FullName.Substring($root.Length))|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" }
         $sha = [System.Security.Cryptography.SHA256]::Create()
         $bytes = [System.Text.Encoding]::UTF8.GetBytes(($lines -join "`n"))
@@ -299,7 +305,7 @@ if ($route) {
             # A CLI from before the hash was kept: the file times decide once, and a CLI they pass gets its hash.
             $t = (Get-Item $native).LastWriteTimeUtc
             $newer = Get-ChildItem -Recurse -File -Filter *.ail -Path (Join-Path $root 'compiler'), (Join-Path $root 'std') -ErrorAction SilentlyContinue |
-                Where-Object { $_.LastWriteTimeUtc -gt $t } | Select-Object -First 1
+                Where-Object { $_.Name -notlike '.*' -and $_.LastWriteTimeUtc -gt $t } | Select-Object -First 1
             if ($newer) { $stale = $true } elseif (-not $stale) { Set-Content -NoNewline -Encoding ascii $srcFile $srcNow }
         }
     }
@@ -331,7 +337,17 @@ if ($route) {
         }
         $log = "$native.log"
         $mainAil = Fwd (Join-Path $root 'compiler\main.ail')
-        & $seed build $mainAil -o "$native.new" 2> $log
+        # The CLI's own build reads this checkout's compiler\ and none of the settings of the command it is built for (./ail).
+        $env:AIL_COMPILER = Fwd (Join-Path $root 'compiler')
+        $held = @{}
+        foreach ($v in 'AIL_INSTRUMENT', 'AIL_INSTRUMENT_SITES', 'AIL_INSTRUMENT_OUT', 'AIL_SANITIZE', 'AIL_TRACE_JSON', 'AIL_TRACE_LIMIT',
+            'AIL_RECORD', 'AIL_REPLAY', 'AIL_SEED', 'AIL_SCHEDULE', 'AIL_DETERMINISTIC', 'AIL_PARALLEL', 'AIL_ACCEL', 'AIL_ACCEL_DENY', 'AIL_PERF_EXPLAIN',
+            'AIL_MAX_STEPS', 'AIL_MAX_MEMORY_MB', 'AIL_TIMEOUT_MS', 'AIL_GC_STATS', 'AIL_GC_VERIFY', 'AIL_LEAK') {
+            $was = [Environment]::GetEnvironmentVariable($v)
+            if ($null -ne $was) { $held[$v] = $was; Remove-Item "Env:$v" }
+        }
+        try { & $seed build $mainAil -o "$native.new" 2> $log }
+        finally { foreach ($v in $held.Keys) { Set-Item "Env:$v" $held[$v] } }
         if ($LASTEXITCODE -ne 0) { Get-Content $log | ForEach-Object { [Console]::Error.WriteLine($_) }; Fail "the seed couldn't build the native CLI" }
         Remove-Item -Force $log -ErrorAction SilentlyContinue
         Move-Item -Force "$native.new" $native
@@ -339,7 +355,7 @@ if ($route) {
     }
     $env:AIL_COMPILER = Fwd (Join-Path $root 'compiler')
     # `ail test` and tools that start `ail` themselves go through ail.cmd.
-    if (-not $env:AIL) { $env:AIL = Fwd (Join-Path $root 'ail.cmd') }
+    $env:AIL = Fwd (Join-Path $root 'ail.cmd')
     if ($helpRoute) {
         if ($cmd -eq '') { & $native help; exit $LASTEXITCODE }
         if ($cmd -in 'help', '--help', '-h') { & $native help @rest; exit $LASTEXITCODE }
@@ -382,7 +398,6 @@ if ($route) {
                 if ($pfRc -ne 0) { Remove-Item -Recurse -Force $pfTmp -ErrorAction SilentlyContinue; exit 2 }
                 # As `ail run`: the program sees FILE as its own path (std.env.4).
                 $env:AIL_INSTRUMENT_OUT = (Fwd (Join-Path $pfTmp 'counts')); $env:AIL_RUN_FILE = $pfFile
-                if (-not $env:AIL) { $env:AIL = (Fwd (Join-Path $root 'ail.cmd')) }
                 & $pfExe @($rest | Select-Object -Skip 1)
                 $pfRc = $LASTEXITCODE
                 Remove-Item Env:AIL_INSTRUMENT_OUT, Env:AIL_RUN_FILE -ErrorAction SilentlyContinue
@@ -610,3 +625,7 @@ if ($cmd -eq 'version' -or $cmd -eq '--version') {
 # Everything else has no native form. tool.help.4: the native `help` names the command the word most likely means.
 if ($cmd -ne '' -and -not "$cmd".StartsWith('-')) { & $PSCommandPath help $cmd; exit 2 }
 Fail "unknown command $cmd; run ``ail help``"
+} finally {
+    Get-ChildItem Env: | Where-Object { $_.Name -like 'AIL*' -and -not $callerEnv.ContainsKey($_.Name) } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
+    foreach ($v in $callerEnv.Keys) { Set-Item "Env:$v" $callerEnv[$v] }
+}

@@ -82,6 +82,10 @@ else {
     & $hello *> $null
     if ($LASTEXITCODE -ne 0) { $fails++; 'RED native binaries do not start' }
 }
+# Two checkouts in one PowerShell session: each uses its own compiler folder (a stand-in seed, a few seconds).
+$two = Join-Path $out 'two-checkouts.log'
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'test-two-checkouts.ps1') *> $two
+if ($LASTEXITCODE -ne 0) { $fails++; 'RED two-checkouts'; Get-LogLines $two | Select-Object -Last 12 }
 # The build above made .native\ail.exe if it was missing or older than the compiler sources. Nothing in the gate edits
 # those sources, so the thousands of `ail` calls the suites make skip that scan of compiler\ and std\ (ail.ps1).
 $env:AIL_NATIVE_FRESH = '1'

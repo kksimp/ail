@@ -1,0 +1,21 @@
+## Which threads a program's workers are (ffi.load.4, ADR 1787). A program that binds a C library at
+## run time (its lowered runtime has `rt.ffi_dlopen`: an `extern c fn` outside the libc subset, or a
+## standard library module that loads one) and has tasks gets the bodies of ffi_thread.ail for
+## `rt.start_thread` and `rt.stack_top`, so its Linux workers are started by the C library. Every other
+## program is lowered exactly as before.
+use ast
+
+## After `lower_rt` and the collector's choice. A program with no tasks has no workers.
+fn Lower.ffi_threads_pick(mut self, r ast.Program)
+    mut binds := false
+    mut tasks := false
+    for f in self.funcs
+        if f.name == "rt.ffi_dlopen"
+            binds = true
+        if f.name == "rt.start_thread"
+            tasks = true
+    if binds and tasks
+        # The start routine is named by `fn_addr`, which `gc_lower_rt_more` does not follow.
+        self.gc_lower_rt_more(r, ["rt.ffi_thread_entry"])
+        self.gc_swap(r, "rt.start_thread", "rt.ffi_start_thread")
+        self.gc_swap(r, "rt.stack_top", "rt.ffi_stack_top")

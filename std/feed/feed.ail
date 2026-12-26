@@ -205,6 +205,56 @@ fn first_of(n xml.Node, paths List[str]) str
 fn attr_or(n xml.Node, key str) str
     n.attr(key) else ""
 
+## The HTML elements with no end tag.
+HTML_VOID := [
+    "area",
+    "base",
+    "br",
+    "col",
+    "embed",
+    "hr",
+    "img",
+    "input",
+    "link",
+    "meta",
+    "source",
+    "track",
+    "wbr",
+]
+
+## `node` as HTML: names without their prefix, no namespace declarations, and an
+## end tag on every element but the void ones, which HTML asks for.
+fn html_of(node xml.Node, mut out List[str])
+    if not node.is_elem()
+        out.push(xml.escape(node.text()))
+        return
+    tag := node.local_name()
+    out.push("<{tag}")
+    for a in node.attrs()
+        if a.name != "xmlns" and not a.name.starts_with("xmlns:")
+            out.push(" {a.name}=\"{xml.escape_attr(a.value)}\"")
+    out.push(">")
+    for k in node.children()
+        html_of(k, mut out)
+    if not HTML_VOID.contains(tag)
+        out.push("</{tag}>")
+
+## The Atom text construct at `path`: its text, or for `type="xhtml"` the markup
+## inside its `div`, which is not part of the value (RFC 4287 3.1.1.3).
+fn atom_text(n xml.Node, path str) str
+    k := n.find(path) else return ""
+    kind := attr_or(k, "type")
+    if kind != "xhtml" and kind != "application/xhtml+xml"
+        return k.text().trim()
+    mut from := k
+    inner := k.elements()
+    if inner.len() == 1 and inner[0].local_name() == "div"
+        from = inner[0]
+    mut out := List[str]()
+    for c in from.children()
+        html_of(c, mut out)
+    out.join("").trim()
+
 fn attr_int(n xml.Node, key str) int
     t := n.attr(key) else return 0
     t.trim().to_int() else 0
@@ -265,14 +315,21 @@ fn rss_feed(root xml.Node, rss1 bool) Feed ! FeedError
         items: items,
     )
 
+REL_BASE := "http://www.iana.org/assignments/relation/"
+
+## The relation of an Atom link: `alternate` when it has none, and a registered name
+## written as its full address is the name (RFC 4287 4.2.7.2).
+fn link_rel(l xml.Node) str
+    rel := attr_or(l, "rel")
+    if rel == ""
+        return "alternate"
+    rel.strip_prefix(REL_BASE) else rel
+
 ## The `href` of the first link whose `rel` is `want` (a link with no `rel` is
 ## `alternate`), `""` when there is none.
 fn atom_link(n xml.Node, want str) str
     for l in n.find_all("link")
-        mut rel := attr_or(l, "rel")
-        if rel == ""
-            rel = "alternate"
-        if rel == want
+        if link_rel(l) == want
             return attr_or(l, "href")
     ""
 
@@ -293,7 +350,7 @@ fn atom_entry(n xml.Node) Item
             tags.push(t)
     mut encl := List[Enclosure]()
     for l in n.find_all("link")
-        if attr_or(l, "rel") == "enclosure"
+        if link_rel(l) == "enclosure"
             if h := l.attr("href")
                 encl.push(Enclosure(
                     url: h,
@@ -302,10 +359,10 @@ fn atom_entry(n xml.Node) Item
                 ))
     Item(
         id: id,
-        title: text_of(n, "title"),
+        title: atom_text(n, "title"),
         link: link,
-        summary: text_of(n, "summary"),
-        content: text_of(n, "content"),
+        summary: atom_text(n, "summary"),
+        content: atom_text(n, "content"),
         author: atom_author(n),
         published: maybe_date(first_of(n, ["published", "issued"])),
         updated: maybe_date(first_of(n, ["updated", "modified"])),
@@ -320,10 +377,10 @@ fn atom_feed(root xml.Node) Feed
     Feed(
         format: FeedFormat.Atom,
         id: text_of(root, "id"),
-        title: text_of(root, "title"),
+        title: atom_text(root, "title"),
         link: atom_link(root, "alternate"),
         url: atom_link(root, "self"),
-        description: text_of(root, "subtitle"),
+        description: atom_text(root, "subtitle"),
         language: attr_or(root, "xml:lang"),
         author: atom_author(root),
         updated: maybe_date(first_of(root, ["updated", "modified"])),

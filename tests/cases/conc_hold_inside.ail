@@ -1,0 +1,39 @@
+# conc.par.30: a held region whose chunks run regions of their own, while a task that waits on a
+# channel keeps its worker away from the hold: the main thread takes the chunks of that worker's
+# block. Lists built in chunks keep their order, and one long chunk is waited for.
+
+fn slow(i int, n int) int
+    mut s := i
+    if i == 3
+        for j in 0..n
+            s = (s * 31 + j).bit_and(65535)
+    s
+
+fn inner(i int, n int) int
+    mut t := i
+    for w in [slow(j, n) par for j in 0..4]
+        t += w
+    t
+
+fn waits(ch Channel[int]) int
+    ch.recv() else 0
+
+fn main() ! Trapped
+    want := slow(3, 20000)
+    ch := Channel[int](1)
+    h := spawn waits(ch)
+    task.hold(true)
+    print("long {[slow(i, 40000000) par for i in 0..4]}")
+    mut good := 0
+    for k in 0..300
+        ts := [inner(i, 20000) par for i in 0..k % 9 + 1]
+        mut same := ts.len() == k % 9 + 1
+        for i in 0..ts.len()
+            if ts[i] != i + 3 + want
+                same = false
+        if same
+            good += 1
+    print("nested {good}")
+    ch.send(5)
+    print("task {h.wait()?}")
+    task.hold(false)

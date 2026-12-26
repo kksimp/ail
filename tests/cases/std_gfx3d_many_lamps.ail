@@ -1,0 +1,124 @@
+## Many lamps (std.gfx3d.87): from 4 lamps on a place looks only at the lamps
+## whose reach touches its cell, and the picture is the one that looking at
+## every lamp gives. With `Light.many_lamps` up to 256 lamps count.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+## `count` lamps over a square of ground, every third a cone.
+fn street(count int) List[gfx3d.PointLight]
+    mut out := List[gfx3d.PointLight]()
+    for k in 0..count
+        x := ((k * 37) % 61).to_float() - 30.0
+        z := ((k * 53) % 59).to_float() - 29.0
+        out.push(gfx3d.PointLight(
+            at: gfx3d.v3(x, 1.5, z),
+            color: 0x4080ff + k * 0x010000 % 0xff0000,
+            reach: 3.0 + (k % 4).to_float(),
+            towards: (if k % 3 == 0 then gfx3d.v3(0.3, -1.0, 0.0) else none),
+            outer: 50.0,
+        ))
+    out
+
+## How many pixels of the two pictures differ.
+fn apart(a image.Image, b image.Image) int
+    mut n := 0
+    for y in 0..a.height
+        for x in 0..a.width
+            if a.pixel(x, y) != b.pixel(x, y)
+                n += 1
+    n
+
+## How many pixels are brighter than the ambient light leaves them.
+fn lit(a image.Image) int
+    mut n := 0
+    for y in 0..a.height
+        for x in 0..a.width
+            if ((a.pixel(x, y) >> 24) & 255) > 30 or ((a.pixel(x, y) >> 8) & 255) > 30
+                n += 1
+    n
+
+fn main() ! render.RenderError
+    lamps := street(200)
+    block := gfx3d.many_block(lamps)
+    print("fours {block.len() / 4 == gfx3d.MANY_FOURS}, lamps {block[3]}")
+    mine := lamps[0].fours()
+    print("a lamp's fours: {mine.len()} floats, in the block {mine[0] == block[gfx3d.MANY_LAMPS_AT * 4] and mine[3] == lamps[0].reach}")
+    # Every lamp that reaches a place is in the list of the place's cell, and
+    # each list rises.
+    mut missed := 0
+    mut unordered := 0
+    mut listed := 0
+    for step in 0..4000
+        x := ((step * 7919) % 7000).to_float() / 100.0 - 35.0
+        z := ((step * 104729) % 6800).to_float() / 100.0 - 34.0
+        first, count := gfx3d.many_cell(block, x, z)
+        mut cell := List[int]()
+        for j in first..first + count
+            cell.push(block[gfx3d.MANY_LISTS_AT * 4 + j].to_int())
+        listed += count
+        for j in 1..cell.len()
+            if cell[j] <= cell[j - 1]
+                unordered += 1
+        for i, lamp in lamps.enumerate()
+            dx := lamp.at.x - x
+            dz := lamp.at.z - z
+            if dx * dx + dz * dz < lamp.reach * lamp.reach and not cell.contains(i)
+                missed += 1
+    print("lamps in reach and not listed {missed}, lists out of order {unordered}")
+    print("a place looks at {listed / 4000} of 200 lamps or fewer {listed / 4000 < 20}")
+    print("outside the cells {gfx3d.many_cell(block, 500.0, 0.0)}")
+    print("no lamps {gfx3d.many_block([])[3]}")
+    # Lamps with a long reach fill the lists: the cells grow until they fit.
+    mut wide := lamps
+    for i in 0..wide.len()
+        wide[i].reach = 40.0
+    far := gfx3d.many_block(wide)
+    end := gfx3d.MANY_LAMPS_AT * 4 - 4
+    print("long reaches fit {far[end] + far[end + 1] <= gfx3d.MANY_LISTED.to_float()}, cells wider {far[2] < block[2]}")
+    mut r := render.software()
+    ground := r.add_mesh(gfx3d.box(80.0, 0.2, 80.0))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 30.0, 30.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(
+        cam,
+        [gfx3d.Instance(mesh: ground, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0xffffff)],
+        0x000000,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 0.05, diffuse: 0.0)
+    # 3 lamps are looked at one by one, 4 by cells: a fourth lamp that gives
+    # no light leaves the picture as it was.
+    scene.light.points = street(3)
+    for i in 0..3
+        scene.light.points[i].reach = 25.0
+        scene.light.points[i].strength = 3.0
+    each := r.render(scene, 128, 128)?
+    print("3 lamps: many {scene.many()}, limit {scene.lamp_limit()}, extras {scene.lit_extras() & gfx3d.EXTRA_MANY}")
+    scene.light.points.push(gfx3d.PointLight(
+        at: gfx3d.v3(1.0, 2.0, 1.0),
+        strength: 0.0,
+        reach: 30.0,
+    ))
+    by_cell := r.render(scene, 128, 128)?
+    print("with a fourth: many {scene.many()}, limit {scene.lamp_limit()}, extras {scene.lit_extras() & gfx3d.EXTRA_MANY}")
+    print("pixels that differ {apart(each, by_cell)}, lit {lit(each) > 500}")
+    # The field only raises the count.
+    scene.light.many_lamps = true
+    print("with the field: many {scene.many()}, limit {scene.lamp_limit()}")
+    # 200 lamps: without the cells 32 count, with them all.
+    scene.light.points = lamps
+    all := r.render(scene, 128, 128)?
+    scene.light.many_lamps = false
+    some := r.render(scene, 128, 128)?
+    print("200 lamps light more than 32 {lit(all) > lit(some) * 3}")
+    # Without the field the cells hold the first 32 and no more.
+    scene.light.points = lamps.slice(0, 32)
+    first := r.render(scene, 128, 128)?
+    print("200 lamps without the field as the first 32 {apart(some, first) == 0}")
+    # More than 256: the first 256 count.
+    scene.light.many_lamps = true
+    scene.light.points = street(256)
+    full := r.render(scene, 128, 128)?
+    scene.light.points = street(300)
+    over := r.render(scene, 128, 128)?
+    print("300 lamps as the first 256 {apart(full, over) == 0}")

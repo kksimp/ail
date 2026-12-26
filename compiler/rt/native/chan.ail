@@ -324,6 +324,7 @@ fn prog_wait(a int, v int, what str, report bool) bool
     if det_on()
         return det_block(a, v, what, report)
     task_wait_mark(a, v)
+    hold_flush()
     atomic_add(global(BLOCKED_N), 1)
     mut dead := false
     if worker_index() >= 0
@@ -340,12 +341,12 @@ fn prog_wait(a int, v int, what str, report bool) bool
             e := atomic_load(global(CHAN_EPOCH))
             futex_wait_timed(a, v, slice)
             blocked := atomic_load(global(BLOCKED_N))
-            if blocked == atomic_load(global(TASKS_LIVE)) + 1
+            if blocked == tasks_live() + 1
                 slice = 25
             else
                 slice = 100
             if atomic_load(global(CHAN_EPOCH)) == e
-                and blocked == atomic_load(global(TASKS_LIVE)) + 1
+                and blocked == tasks_live() + 1
                 and not woken_waiters()
                 idle += 1
             else

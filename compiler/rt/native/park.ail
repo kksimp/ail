@@ -82,20 +82,20 @@ PW_HINTS := 512
 PARK_HINTS := 3
 ## A hint this close before a new task's time, in nanoseconds, was left by the same timeout.
 PARK_HINT_NEAR := 1000000000
-PW_SZ := 576
+PW_SZ := 640
 ## After the workers' parts (`PW_SZ * MAXW`): how many workers wait in their readiness set.
-PK_IDLE := 36864
+PK_IDLE := 40960
 ## How many tasks are parked on a word, on every worker; how many workers sleep on the
 ## queue's word (not in a readiness set) while they hold such tasks (`park_words_wake`).
-PK_WORDS := 36872
-PK_WIDLE := 36880
+PK_WORDS := 40968
+PK_WIDLE := 40976
 ## 1 when parking is off (`AIL_PARK=0`, or Windows without `AIL_PARK=1`): a task then parks
 ## only when the pool has no thread left for a queued one (`park_starved`).
-PK_OFF := 36888
+PK_OFF := 40984
 ## The wake table: `PARK_BUCKETS` buckets of two words, a spin lock and the first task
 ## parked on a word whose address falls in the bucket (`park_bucket`).
-PK_HASH := 36928
-PK_SZ := 45120
+PK_HASH := 41024
+PK_SZ := 49216
 PARK_BUCKETS := 512
 ## The slots of a worker's wake ring; past them a wake sets the ring's overflow word and
 ## the worker looks through its whole word list instead.
@@ -1054,6 +1054,18 @@ fn park_nap(w int) int
     nap := load64(w + PW_NAP)
     if nap < 1 then 1 else nap
 
+## Whether a task is parked on descriptors on worker `idx`.
+fn park_io_waits(idx int) bool
+    pb := park_block()
+    pb > PARK_OFF and load64(pb + PW_SZ * idx + PW_IO) > 0
+
+## How many idle workers wait in their readiness sets.
+fn park_io_idle() int
+    pb := park_block()
+    if pb <= PARK_OFF
+        return 0
+    atomic_load(pb + PK_IDLE)
+
 ## Sleep while `*a == v`, as `futex_wait`, but no later than worker `idx`'s first parked
 ## task's time; with tasks parked on descriptors, in the worker's readiness set, where a
 ## spawn kicks it (`park_kick`).
@@ -1099,7 +1111,7 @@ fn park_idle(idx int, a int, v int)
 
 ## A word another task may wait on was changed and `futex_wake` is called on it: a task
 ## parked on it waits until its worker looks, which an idle worker does only every
-## `PARK_POLL_MS`. Wake the idle workers that hold tasks parked on words, so a channel or
+## `PARK_POLL_MAX_MS`. Wake the idle workers that hold tasks parked on words, so a channel or
 ## mutex hand-off costs a wake, not a millisecond (#2495, #2419). Whether it named a task
 ## (`futex_wake_one`).
 fn park_words_wake(a int) bool
