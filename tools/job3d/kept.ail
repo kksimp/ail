@@ -1,0 +1,50 @@
+## How much memory a renderer holds of its meshes and pictures, as it is and
+## asked to save it (std.gfx3d.138): `kept.ail [save]`.
+
+use std.env
+use std.gc
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+## `n` by `n` points with their normals, uvs and colors, as an exporter gives them.
+fn sheet(n int) gfx3d.Mesh
+    mut p := List[float]()
+    mut m := List[float]()
+    mut uv := List[float]()
+    mut c := List[float]()
+    mut t := List[int]()
+    for z in 0..n
+        for x in 0..n
+            p.extend([x.to_float() / n.to_float(), 0.0, z.to_float() / n.to_float()])
+            m.extend([0.0, 1.0, 0.0])
+            uv.extend([x.to_float() / n.to_float(), z.to_float() / n.to_float()])
+            c.extend([1.0, 1.0, 1.0])
+            if x > 0 and z > 0
+                a := z * n + x
+                t.extend([a, a - n - 1, a - n, a, a - 1, a - n - 1])
+    gfx3d.Mesh(positions: p, normals: m, indices: t, uvs: uv, colors: c)
+
+fn main() ! render.RenderError
+    mut r := render.open_gpu()?
+    if env.args().len() > 0
+        r.save_memory()
+    for _ in 0..50
+        _ := r.add_mesh(sheet(200))
+    for _ in 0..20
+        _ := r.add_texture(image.Image(
+            width: 1024,
+            height: 1024,
+            pixels: bytes.from_list([0.to_u8() for _ in 0..4194304]),
+        ))
+    cam := gfx3d.camera(gfx3d.v3(0.5, 1.0, 2.0), gfx3d.v3(0.5, 0.0, 0.5), 60.0, 1.0)
+    items := [gfx3d.Instance(mesh: i, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xffffff) for i in 0..50]
+    for _ in 0..3
+        _ := r.render(gfx3d.scene(cam, items, 0), 64, 64)?
+    # `live_bytes` is what the last collection found: make some until then.
+    seen := gc.stats().get("collections") else 0
+    while (gc.stats().get("collections") else 0) < seen + 2
+        _ := [0 for _ in 0..100000]
+    print("held {(gc.stats().get("live_bytes") else 0) / 1048576} MB after 50 meshes of 40,000 points and 20 pictures of 1024")
+    # Still in use here, so it was not collected.
+    print("picked {r.pick(gfx3d.scene(cam, items, 0), 32.0, 32.0, 64, 64) else -1}")

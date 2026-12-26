@@ -1,0 +1,138 @@
+## Water that mirrors what the frame shows, foam where it is not deep, and
+## ripples that run with the wind (std.gfx3d.120).
+
+use std.gfx3d
+use std.gfx3d.render
+
+fn hundredths(v float) float
+    (v * 100.0).round() / 100.0
+
+fn red(c int) int
+    (c >> 24) & 255
+
+fn green(c int) int
+    (c >> 16) & 255
+
+fn main() ! render.RenderError
+    # Foam: patches at the edge, less the deeper it is, none past its reach.
+    mut edge := 0.0
+    mut shallow := 0.0
+    mut deeper := 0.0
+    for x in 0..40
+        for z in 0..40
+            at_x := x.to_float() * 0.13
+            at_z := z.to_float() * 0.17
+            edge += gfx3d.foam_share(0.5, 0.0, at_x, at_z, 0.0) / 1600.0
+            shallow += gfx3d.foam_share(0.5, 0.15, at_x, at_z, 0.0) / 1600.0
+            deeper += gfx3d.foam_share(0.5, 0.35, at_x, at_z, 0.0) / 1600.0
+    print("at the edge {hundredths(edge)} of the water is foam")
+    print("foam thins out: {edge > shallow} {shallow > deeper} {deeper > 0.0} {shallow < 0.6}")
+    print("past its reach {gfx3d.foam_share(0.5, 0.5, 1.0, 2.0, 0.0)}, without {gfx3d.foam_share(0.0, 0.0, 1.0, 2.0, 0.0)}")
+    # Drawn wider far away, the threads cover as much.
+    mut far := 0.0
+    for x in 0..40
+        for z in 0..40
+            far += gfx3d.foam_share(
+                0.5,
+                0.15,
+                x.to_float() * 0.13,
+                z.to_float() * 0.17,
+                0.0,
+                spread: 100.0,
+            ) / 1600.0
+    print("far away about as much: {(far - shallow).abs() < 0.05}")
+
+    # The wind: where a crest is, it is a moment later a little downwind.
+    along := gfx3d.wind_ripple(1.0, 2.0, 0.0, 4.0, 1.0, 0.6, 0.8)
+    print("a wind ripple: {hundredths(along.0)} {hundredths(along.1)}")
+    # Turning the wind and the place by a quarter turns the slope with them.
+    turned := gfx3d.wind_ripple(-2.0, 1.0, 0.0, 4.0, 1.0, -0.8, 0.6)
+    print("turned with it: {(turned.0 + along.1).abs() < 1.0e-9} {(turned.1 - along.0).abs() < 1.0e-9}")
+
+    mut r := render.software()
+    sheet := r.add_mesh(gfx3d.box(8.0, 0.0, 8.0))
+    block := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 1.5, 6.0), gfx3d.v3(0.0, 0.3, 0.0), 50.0, 1.0),
+        [
+            # The bed, a ramp that comes out of the water on the left.
+            gfx3d.Instance(mesh: sheet, at: gfx3d.v3(0.0, -0.5, 0.0), color: 0x403020, roll: -0.2),
+            gfx3d.Instance(
+                mesh: block,
+                at: gfx3d.v3(1.0, 0.5, -1.5),
+                scale: gfx3d.v3(1.5, 2.0, 0.5),
+                color: 0xff0000,
+            ),
+            gfx3d.Instance(
+                mesh: sheet,
+                at: gfx3d.v3(0.0, 0.0, 0.0),
+                color: 0x001020,
+                shine: 1.0,
+                gloss: 20.0,
+                veil: 0,
+            ),
+        ],
+        0x000000,
+    )
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(0.0, -1.0, -1.0).unit(),
+        ambient: 0.6,
+        diffuse: 0.4,
+        mirror: 1.0,
+    )
+    scene.veils = [gfx3d.Veil(deep: 0.05)]
+    print("plain water is not `watery`: {scene.watery()}, {scene.lit_extras() & gfx3d.EXTRA_WATER}")
+    plain := r.render(scene, 128, 128)?
+    # The red block stands in the water once it mirrors, from the second frame.
+    scene.veils[0].mirror = true
+    print("nor one that mirrors with no frame kept: {scene.watery()}")
+    scene.mirror_frame = gfx3d.MirrorFrame(reach: 20.0, thick: 1.0)
+    print("with one it is: {scene.watery()}, {(scene.lit_extras() & gfx3d.EXTRA_WATER) != 0}")
+    first := r.render(scene, 128, 128)?
+    second := r.render(scene, 128, 128)?
+    mut same := 0
+    mut redder := 0
+    for y in 0..128
+        for x in 0..128
+            if first.pixel(x, y) == plain.pixel(x, y)
+                same += 1
+            if red(second.pixel(x, y)) > red(plain.pixel(x, y)) + 15
+                redder += 1
+    print("the first frame has none to mirror: {same == 128 * 128}; then {redder > 100}")
+
+    # Foam where the ramp comes out, and round the block.
+    # Solid things take the frame's shaders only when they may mirror it.
+    both := (scene.lit_extras() & gfx3d.EXTRA_FRAME) != 0
+    scene.mirror_frame = gfx3d.MirrorFrame(reach: 20.0, solids: false)
+    alone := (scene.lit_extras() & gfx3d.EXTRA_FRAME) != 0
+    seen := scene.mirror_block(scene.camera.view_proj, 128, 128) else []
+    wet := scene.mirror_block(scene.camera.view_proj, 128, 128, water: true) else []
+    print("solids with the frame: {both}, then {alone}; as far as {seen[16]} and water {wet[16]}")
+    scene.mirror_frame = none
+    scene.veils = [gfx3d.Veil(deep: 0.5, foam: 0.3)]
+    foamy := r.render(scene, 128, 128)?
+    scene.veils[0].foam = 0.0
+    bare := r.render(scene, 128, 128)?
+    mut left := 0
+    mut right := 0
+    for y in 0..128
+        for x in 0..128
+            if green(foamy.pixel(x, y)) > green(bare.pixel(x, y)) + 20
+                if x < 64
+                    left += 1
+                else
+                    right += 1
+    print("foam at the shore {left > 100}, round the block {right > 0}")
+
+    # No wind, no ripples; a wind makes them, harder where it gusts.
+    scene.veils = [gfx3d.Veil(deep: 0.5, waves: 0.3, span: 1.0, by_wind: true)]
+    calm := r.render(scene, 128, 128)?
+    print("calm without wind: {calm == bare} {scene.water_wind()}")
+    scene.wind = gfx3d.v3(3.0, 0.0, 4.0)
+    ux, uz, steady, share, ripple, clock := scene.water_wind()
+    print("wind {hundredths(ux)} {hundredths(uz)}, steady {hundredths(steady)}, gusts {hundredths(share)} {ripple} {clock}")
+    windy := r.render(scene, 128, 128)?
+    print("rippled in it: {windy != calm}")
+    # What a GPU's block holds of it.
+    given := scene.water_block(scene.camera.view_proj, 128, 128)
+    print("the block: {given.len()} floats, {given[4]} {given[5]} {given[6]}")

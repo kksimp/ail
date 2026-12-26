@@ -1,0 +1,784 @@
+## std.gfx3d.detail (spec std.gfx3d.106, ADR 1815): how much detail each thing
+## gets, by what the player can see of it: its size on the screen, whether it
+## is in view, and how many of its sort may be at their best at once.
+##
+##     mut d := detail.detail()
+##     people := d.kind(detail.Kind(from: [150.0, 20.0, 12.0, 4.0], slots: [4, 12]))
+##     # every frame:
+##     d.view(scene, height, dt)
+##     c := d.pick(people, id, head, 0.24)
+##     # draw level c.level; while c.mix < 1, also level c.was
+##
+## It knows sizes, numbers and time, and nothing of what the levels are. Its
+## state is flat lists, with no object for a thing.
+use std.env
+use std.gfx3d
+
+## Past a limit by this share before a level changes, so that a thing at a
+## limit does not flicker.
+pub MARGIN := 0.15
+
+## The least seconds a thing stays at a level.
+pub STAY := 0.5
+
+## The seconds a change of level takes to fade, and the most fades at once;
+## changes beyond them happen at once.
+pub FADE := 0.25
+pub FADES_MOST := 16
+
+## The most changes of level given out in a frame, largest thing first: a
+## mesh drawn for the first time costs its frame.
+pub CHANGES_MOST := 10
+
+## A newcomer takes a slot from a thing that holds one only when it is this
+## share larger.
+pub SLOT_MARGIN := 0.25
+
+## The seconds a thing out of view keeps its level, for a player who turns
+## back, and the seconds after which a thing not picked is forgotten.
+pub UNSEEN_KEEPS := 1.0
+pub FORGET := 2.0
+
+## The seconds a thing out of view holds its slot against things in view, so
+## that a look aside and back does not pass places to and fro.
+pub UNSEEN_YIELDS := 0.2
+
+## The camera was put elsewhere, not moved, when the eye goes farther than
+## this in a frame or the zoom changes by more than this share: everything
+## takes its level at once.
+pub JUMP := 2.0
+pub ZOOM_JUMP := 0.25
+
+## A sort of thing: person, tree, house. `from` has, finest level first, the
+## pixels tall from which each level is worth drawing; a thing smaller than
+## the last is at level `from.len()`, not worth drawing. `slots` has for a
+## level the most things at it or finer, 0 or missing for no limit: the
+## largest on the screen get them. `weight` is how much of the scene's
+## `quality` the kind feels: 0 keeps it as it is, 1 all of it.
+pub struct Kind
+    pub from List[float]
+    pub slots List[int] = []
+    pub weight float = 1.0
+
+## What to draw of a thing: `level`; while `mix` is under 1 also `was`, the
+## level it fades from, `mix` being the share of `level`. `shadow` is the
+## level for its shadow, which changes less often. `pixels` is how tall it is
+## on the screen.
+pub struct Choice
+    pub level int
+    pub was int
+    pub mix float
+    pub shadow int
+    pub pixels float
+
+## A level worth loading: thing `id` of kind `kind` would be drawn at `level`
+## were it there.
+pub struct Want
+    pub kind int
+    pub id int
+    pub level int
+    pub pixels float
+
+R_ID := 0
+R_LEVEL := 1
+R_WAS := 2
+R_SHADOW := 3
+R_CAP := 4
+R_ASKS := 5
+R_LOADED := 6
+R_STATE := 7
+RI := 8
+
+F_PIXELS := 0
+F_MIX := 1
+F_HELD := 2
+F_UNSEEN := 3
+F_AGE := 4
+RF := 5
+
+# A row's state: free, in view, out of view.
+S_FREE := 0
+S_SEEN := 1
+S_UNSEEN := 2
+
+## The state of one view: its kinds and what was chosen for each thing.
+pub struct Detail
+    from List[List[float]] = []
+    slots List[List[int]] = []
+    weight List[float] = []
+    ## For each kind: a thing's row by its id, the rows, and rows free.
+    rows List[Map[int, int]] = []
+    ri List[List[int]] = []
+    rf List[List[float]] = []
+    free List[List[int]] = []
+    ## For each kind and level with a limit, how many hold a place at it that
+    ## a thing coming into view may not have.
+    taken List[List[int]] = []
+    ## The quality each kind feels, and pixels for a metre at a metre.
+    felt List[float] = []
+    scale float = 0.0
+    ex float = 0.0
+    ey float = 0.0
+    ez float = 0.0
+    zoom float = 0.0
+    dt float = 0.0
+    viewed bool = false
+    jumped bool = true
+    ## Whether the frame before was a jump: its places are given now.
+    landed bool = false
+    fading int = 0
+    order List[int] = []
+    ## The budget (std.gfx3d.107): the wanted time between frames, the
+    ## quality, the readings of the half second under way, and what the last
+    ## changes were.
+    wanted float = 0.0
+    level float = 1.0
+    held bool = false
+    frames List[float] = []
+    works List[float] = []
+    span float = 0.0
+    skip int = 0
+    calm float = 0.0
+    before float = 1.0
+    since_rise float = 1.0e9
+    ceiling float = 0.0
+    ceiling_left float = 0.0
+    wait float = 0.0
+    ## Seconds still left out at the start, and how long frames have been
+    ## loading without a pause.
+    warm float = 0.0
+    loaded float = 0.0
+    ## Where the quality was when it began to go down, 0 while it does not,
+    ## and the two readings then; how long it is left alone because going
+    ## down did not help, the wait after that, and the reading it was for.
+    top float = 0.0
+    top_long float = 0.0
+    top_work float = 0.0
+    alone float = 0.0
+    alone_wait float = 0.0
+    alone_cost float = 0.0
+    past_quality List[float] = []
+    past_cost List[float] = []
+
+## The state of a view. `AIL_DETAIL=N` in the environment holds the budget's
+## quality at `N`, for pictures that must be the same from run to run.
+pub fn detail() Detail
+    mut d := Detail()
+    if fixed := (env.get("AIL_DETAIL") else "").to_float()
+        d.hold(fixed)
+    d
+
+## A kind more; its number.
+pub fn Detail.kind(mut self, k Kind) int
+    self.from.push(k.from)
+    self.slots.push(k.slots)
+    self.weight.push(k.weight.max(0.0))
+    self.rows.push({})
+    self.ri.push([])
+    self.rf.push([])
+    self.free.push([])
+    self.taken.push([0 for _ in 0..k.slots.len()])
+    self.felt.push(1.0)
+    self.from.len() - 1
+
+## How many things kind `k` remembers.
+pub fn Detail.len(self, k int) int
+    if k < 0 or k >= self.rows.len()
+        return 0
+    self.rows[k].len()
+
+## Once a frame, before the picks (std.gfx3d.106): the camera and quality of
+## `scene`, the height of the picture in pixels and the seconds since the
+## frame before. It moves the fades on, forgets things not picked for
+## `FORGET` seconds, gives the slots and gives out the changes the picks of
+## the frame before asked for.
+pub fn Detail.view(mut self, scene gfx3d.Scene, height float, dt float)
+    step := if dt > 0.0 then dt else 0.0
+    zoom := scene.camera.zoom()
+    mut jumped := not self.viewed
+    if eye := scene.camera.eye()
+        dx := eye.x - self.ex
+        dy := eye.y - self.ey
+        dz := eye.z - self.ez
+        if dx * dx + dy * dy + dz * dz > JUMP * JUMP
+            jumped = true
+        self.ex = eye.x
+        self.ey = eye.y
+        self.ez = eye.z
+    if self.zoom > 0.0 and ((zoom - self.zoom) / self.zoom).abs() > ZOOM_JUMP
+        jumped = true
+    self.zoom = zoom
+    self.scale = height * zoom / 2.0
+    self.dt = step
+    self.viewed = true
+    self.landed = self.jumped
+    self.jumped = jumped
+    quality := scene.quality.max(0.0)
+    self.fading = 0
+    for k in 0..self.from.len()
+        self.felt[k] = if self.weight[k] == 1.0 then quality else quality.pow(self.weight[k])
+        self.tend(k, step)
+        self.seat(k)
+    self.grant()
+
+## Moves the fades of kind `k` on and forgets what was not picked.
+fn Detail.tend(mut self, k int, step float)
+    count := self.ri[k].len() / RI
+    for r in 0..count
+        i := r * RI
+        f := r * RF
+        if self.ri[k][i + R_STATE] == S_FREE
+            continue
+        self.rf[k][f + F_AGE] += step
+        if self.rf[k][f + F_AGE] > FORGET
+            self.rows[k].remove(self.ri[k][i + R_ID])
+            self.ri[k][i + R_STATE] = S_FREE
+            self.free[k].push(r)
+            continue
+        if self.rf[k][f + F_AGE] > step
+            # Not picked in the frame before: it was not on the screen.
+            self.ri[k][i + R_STATE] = S_UNSEEN
+            self.rf[k][f + F_UNSEEN] += step
+        self.rf[k][f + F_HELD] += step
+        if self.rf[k][f + F_MIX] < 1.0
+            mix := if self.jumped then 1.0 else (self.rf[k][f + F_MIX] + step / FADE).min(1.0)
+            self.rf[k][f + F_MIX] = mix
+            if mix >= 1.0
+                self.ri[k][i + R_WAS] = self.ri[k][i + R_LEVEL]
+            else
+                self.fading += 1
+
+## Whether the thing in row `r` of kind `k` holds its slot against things in
+## view: it is in view, or was a moment ago and is at `level` or finer.
+fn Detail.holds(self, k int, r int, level int) bool
+    if self.ri[k][r * RI + R_STATE] == S_SEEN
+        return true
+    not self.landed
+        and self.rf[k][r * RF + F_UNSEEN] < UNSEEN_YIELDS
+        and self.ri[k][r * RI + R_LEVEL] <= level
+
+## Gives the slots of kind `k`: for each level with a limit, the largest
+## things in view that want it or finer; the others may be no finer than the
+## next. What is left over stays with those out of view for less than
+## `UNSEEN_KEEPS` that are at the level, for a player who turns back.
+fn Detail.seat(mut self, k int)
+    count := self.ri[k].len() / RI
+    for r in 0..count
+        self.ri[k][r * RI + R_CAP] = 0
+    for level in 0..self.slots[k].len()
+        room := self.slots[k][level]
+        if room <= 0
+            continue
+        limit := if level < self.from[k].len() then self.from[k][level] else 0.0
+        self.taken[k][level] = 0
+        # Those who may be this fine or finer: not held coarser by a level
+        # before, and large enough. Who is there already counts as larger, and
+        # all who hold their place count before all who only keep it.
+        self.order.clear()
+        for r in 0..count
+            i := r * RI
+            if self.ri[k][i + R_STATE] != S_FREE
+                and self.ri[k][i + R_CAP] <= level
+                and self.rf[k][r * RF + F_PIXELS] >= limit * (1.0 - MARGIN)
+                and (self.holds(k, r, level) or (self.rf[k][r * RF + F_UNSEEN] < UNSEEN_KEEPS and self.ri[k][i + R_LEVEL] <= level))
+                self.order.push(r)
+        for _ in 0..room.min(self.order.len())
+            mut best := -1
+            mut size := 0.0
+            mut firm := false
+            for r in self.order
+                i := r * RI
+                if self.ri[k][i + R_CAP] < 0
+                    continue
+                holds := self.holds(k, r, level)
+                if firm and not holds
+                    continue
+                mut p := self.rf[k][r * RF + F_PIXELS]
+                if self.ri[k][i + R_LEVEL] <= level
+                    p *= 1.0 + SLOT_MARGIN
+                if p > size or (holds and not firm)
+                    size = p
+                    best = r
+                    firm = holds
+            if best < 0
+                break
+            # Seated: its cap is marked by a number under 0 until the others are sent on.
+            self.ri[k][best * RI + R_CAP] = -1 - self.ri[k][best * RI + R_CAP]
+            if firm
+                self.taken[k][level] += 1
+        for r in 0..count
+            i := r * RI
+            if self.ri[k][i + R_CAP] < 0
+                self.ri[k][i + R_CAP] = -1 - self.ri[k][i + R_CAP]
+            elif self.ri[k][i + R_CAP] <= level
+                self.ri[k][i + R_CAP] = level + 1
+
+## Gives out the changes of level asked for, largest thing first,
+## `CHANGES_MOST` at most. After a jump of the camera `pick` changes at once.
+fn Detail.grant(mut self)
+    mut given := 0
+    # Those that ask, as kind and row in turn.
+    self.order.clear()
+    for k in 0..self.from.len()
+        count := self.ri[k].len() / RI
+        for r in 0..count
+            if self.ri[k][r * RI + R_ASKS] >= 0 and self.ri[k][r * RI + R_STATE] != S_FREE
+                self.order.push(k)
+                self.order.push(r)
+    while given < CHANGES_MOST
+        mut kind := -1
+        mut row := -1
+        mut size := -1.0
+        for n in 0..self.order.len() / 2
+            k := self.order[n * 2]
+            r := self.order[n * 2 + 1]
+            if self.ri[k][r * RI + R_ASKS] >= 0 and self.rf[k][r * RF + F_PIXELS] > size
+                size = self.rf[k][r * RF + F_PIXELS]
+                kind = k
+                row = r
+        if kind < 0
+            break
+        i := row * RI
+        f := row * RF
+        to := self.ri[kind][i + R_ASKS]
+        self.ri[kind][i + R_ASKS] = -1
+        fades := not self.jumped
+            and not self.landed
+            and self.ri[kind][i + R_STATE] == S_SEEN
+            and self.fading < FADES_MOST
+        # A fade that is under way ends where it is.
+        self.ri[kind][i + R_WAS] = if fades then self.ri[kind][i + R_LEVEL] else to
+        self.ri[kind][i + R_LEVEL] = to
+        self.rf[kind][f + F_MIX] = if fades then 0.0 else 1.0
+        self.rf[kind][f + F_HELD] = 0.0
+        if fades
+            self.fading += 1
+        given += 1
+
+## The level a thing of `pixels` is at, coming from `now`: finer only when it
+## is `MARGIN` past that level's limit, coarser only when as far under its own.
+fn level_for(from List[float], now int, pixels float) int
+    mut t := now.max(0).min(from.len())
+    while t > 0 and pixels >= from[t - 1] * (1.0 + MARGIN)
+        t -= 1
+    while t < from.len() and pixels < from[t] * (1.0 - MARGIN)
+        t += 1
+    t
+
+## The finest level from `level` on that a thing of kind `k` coming into view
+## may have: it counts at its level and at every coarser one, and each with a
+## limit must have room.
+fn Detail.open_from(self, k int, level int) int
+    mut open := level
+    for n in 0..self.slots[k].len()
+        if n >= open and self.slots[k][n] > 0 and self.taken[k][n] >= self.slots[k][n]
+            open = n + 1
+    open
+
+## The level a thing of `pixels` is at with nothing before it.
+fn level_at(from List[float], pixels float) int
+    for t in 0..from.len()
+        if pixels >= from[t]
+            return t
+    from.len()
+
+## The thing in row `r` comes into view: at once at the level for its size, or
+## the finest that is ready and has a free slot. With nothing of it on the
+## screen before there is nothing to fade from; should a slot come free
+## later, it fades from there.
+fn Detail.appear(mut self, k int, r int, pixels float, ready int)
+    i := r * RI
+    f := r * RF
+    levels := self.from[k].len()
+    now := self.ri[k][i + R_LEVEL]
+    # Back within the second it is where it was, unless its size says otherwise.
+    fit := if self.rf[k][f + F_UNSEEN] < UNSEEN_KEEPS then level_for(
+        self.from[k],
+        now,
+        pixels,
+    ) else level_at(self.from[k], pixels)
+    # A slot it still holds is given back first and counted anew.
+    for level in 0..self.slots[k].len()
+        if self.slots[k][level] > 0 and self.ri[k][i + R_CAP] <= level and self.holds(k, r, level)
+            self.taken[k][level] -= 1
+    open := self.open_from(k, fit)
+    for level in open..self.slots[k].len()
+        if self.slots[k][level] > 0
+            self.taken[k][level] += 1
+    to := open.max(ready).min(levels)
+    self.ri[k][i + R_CAP] = open.min(levels)
+    if to != now
+        self.rf[k][f + F_HELD] = STAY
+    self.ri[k][i + R_LEVEL] = to
+    self.ri[k][i + R_WAS] = to
+    self.rf[k][f + F_MIX] = 1.0
+
+## What to draw of thing `id` of kind `kind`, `size` metres tall at `at`
+## (std.gfx3d.106), once a frame for each thing near enough to be chosen one
+## by one. `loaded` is the finest level the program has ready: a finer one is
+## not chosen. `seen` false says it is out of view or hidden: it keeps its
+## level for `UNSEEN_KEEPS` seconds and is then at the coarsest level that is
+## drawn, while `shadow` goes on by its size. Seen again, or for the first
+## time, it is at once at the level its size asks for, or at the finest with a
+## free slot: nothing of it was on the screen to fade from. A kind that is not
+## there gives level 0.
+pub fn Detail.pick(
+    mut self,
+    kind int,
+    id int,
+    at gfx3d.Vec3,
+    size float,
+    loaded int = 0,
+    seen bool = true,
+) Choice
+    if kind < 0 or kind >= self.from.len()
+        return Choice(level: 0, was: 0, mix: 1.0, shadow: 0, pixels: 0.0)
+    dx := at.x - self.ex
+    dy := at.y - self.ey
+    dz := at.z - self.ez
+    far := (dx * dx + dy * dy + dz * dz).sqrt().max(gfx3d.DETAIL_NEAREST)
+    pixels := size * self.scale * self.felt[kind] / far
+    levels := self.from[kind].len()
+    ready := loaded.max(0).min(levels)
+    mut r := self.rows[kind].get(id) else -1
+    if r < 0
+        # New: a row as of a thing long out of view.
+        if self.free[kind].len() > 0
+            r = self.free[kind].pop() else 0
+        else
+            r = self.ri[kind].len() / RI
+            for _ in 0..RI
+                self.ri[kind].push(0)
+            for _ in 0..RF
+                self.rf[kind].push(0.0)
+        self.rows[kind][id] = r
+        i := r * RI
+        f := r * RF
+        self.ri[kind][i + R_ID] = id
+        self.ri[kind][i + R_LEVEL] = (levels - 1).max(ready).min(levels)
+        self.ri[kind][i + R_WAS] = self.ri[kind][i + R_LEVEL]
+        self.ri[kind][i + R_SHADOW] = level_at(self.from[kind], pixels).max(ready)
+        self.ri[kind][i + R_CAP] = levels
+        self.ri[kind][i + R_ASKS] = -1
+        self.ri[kind][i + R_STATE] = S_UNSEEN
+        self.rf[kind][f + F_MIX] = 1.0
+        self.rf[kind][f + F_HELD] = STAY
+        self.rf[kind][f + F_UNSEEN] = UNSEEN_KEEPS
+    i := r * RI
+    f := r * RF
+    self.rf[kind][f + F_PIXELS] = pixels
+    self.rf[kind][f + F_AGE] = 0.0
+    self.ri[kind][i + R_LOADED] = ready
+    if seen and self.ri[kind][i + R_STATE] == S_UNSEEN
+        self.appear(kind, r, pixels, ready)
+    self.ri[kind][i + R_STATE] = if seen then S_SEEN else S_UNSEEN
+    if seen
+        self.rf[kind][f + F_UNSEEN] = 0.0
+    else
+        self.rf[kind][f + F_UNSEEN] += self.dt
+    mut now := self.ri[kind][i + R_LEVEL]
+    mut to := level_for(self.from[kind], now, pixels)
+    if not seen and self.rf[kind][f + F_UNSEEN] >= UNSEEN_KEEPS
+        to = levels - 1
+    elif not seen
+        to = now.max(self.ri[kind][i + R_CAP].min(levels - 1))
+    else
+        to = to.max(self.ri[kind][i + R_CAP])
+    to = to.max(ready).min(levels)
+    if to != now and (self.jumped or (self.landed and self.slots[kind].len() > 0))
+        # The camera was put elsewhere: at once, with no fade. With slots also
+        # in the next frame, when they have gone to who is in view now.
+        self.ri[kind][i + R_LEVEL] = to
+        self.ri[kind][i + R_WAS] = to
+        self.ri[kind][i + R_ASKS] = -1
+        self.rf[kind][f + F_MIX] = 1.0
+        self.rf[kind][f + F_HELD] = 0.0
+        now = to
+    elif to != now and self.rf[kind][f + F_HELD] >= STAY
+        self.ri[kind][i + R_ASKS] = to
+    else
+        self.ri[kind][i + R_ASKS] = -1
+    # The shadow: only when the thing is two levels from it or a quarter
+    # past a limit.
+    shadow := self.ri[kind][i + R_SHADOW]
+    by_size := level_at(self.from[kind], pixels).max(ready)
+    if (by_size - shadow).abs() >= 2
+        self.ri[kind][i + R_SHADOW] = by_size
+    elif by_size < shadow and pixels >= self.from[kind][shadow - 1] * 1.25
+        self.ri[kind][i + R_SHADOW] = by_size
+    elif by_size > shadow and shadow < levels and pixels < self.from[kind][shadow] * 0.75
+        self.ri[kind][i + R_SHADOW] = by_size
+    Choice(
+        level: now,
+        was: self.ri[kind][i + R_WAS],
+        mix: self.rf[kind][f + F_MIX],
+        shadow: self.ri[kind][i + R_SHADOW],
+        pixels: pixels,
+    )
+
+## How far away, in metres, a thing of kind `kind` and `size` metres tall is
+## worth drawing at `level` (std.gfx3d.106), with the zoom, the picture's
+## height and the quality in it: for cells of far things and merged meshes,
+## which are compared by their distance. 0 for a level or kind that is not
+## there.
+pub fn Detail.reach(self, kind int, level int, size float) float
+    if kind < 0 or kind >= self.from.len() or level < 0 or level >= self.from[kind].len()
+        return 0.0
+    limit := self.from[kind][level]
+    if limit <= 0.0
+        return 0.0
+    size * self.scale * self.felt[kind] / limit
+
+## The levels worth loading next, largest thing first, at most `most`
+## (std.gfx3d.106): things that would be finer were the level ready. One out
+## of view counts as half its size.
+pub fn Detail.wants(mut self, most int = 8) List[Want]
+    mut out := List[Want]()
+    for k in 0..self.from.len()
+        count := self.ri[k].len() / RI
+        for r in 0..count
+            i := r * RI
+            if self.ri[k][i + R_STATE] == S_FREE
+                continue
+            mut p := self.rf[k][r * RF + F_PIXELS]
+            # Out of view it has no slot, but would get a free one.
+            fit := level_at(self.from[k], p)
+            level := if self.ri[k][i + R_STATE]
+                == S_SEEN then fit.max(self.ri[k][i + R_CAP]) else self.open_from(k, fit)
+            if level >= self.ri[k][i + R_LOADED]
+                continue
+            if self.ri[k][i + R_STATE] == S_UNSEEN
+                p *= 0.5
+            out.push(Want(kind: k, id: self.ri[k][i + R_ID], level: level, pixels: p))
+    out.sort(by: |w| 0.0 - w.pixels)
+    while out.len() > most.max(0)
+        _ := out.pop()
+    out
+
+## The quality's limits, and the share it goes down by when frames take too
+## long and up by when there is room.
+pub QUALITY_LEAST := 0.5
+pub QUALITY_MOST := 2.0
+pub QUALITY_DOWN := 0.9
+pub QUALITY_UP := 1.03
+
+## How long the readings of one judgement span, how long frames must have
+## had room before the quality rises, and the readings left out after a
+## change, while levels that just changed are drawn for the first time.
+pub JUDGE := 0.5
+pub CALM := 3.0
+pub SKIPPED := 3
+
+## A frame counts as too long from this share of the wanted time, and as
+## having room under this share.
+pub TOO_LONG := 1.08
+pub ROOM := 0.75
+
+## Under this share there is much room: the quality rises by `QUALITY_FAST`
+## after every judgement.
+pub MUCH := 0.6
+pub QUALITY_FAST := 1.1
+
+## The seconds left out after `pace`, while a program loads and warms up, and
+## the longest that loading without a pause is left out.
+pub WARM := 1.0
+pub LOADING_MOST := 3.0
+
+## Going down helps when the lowest quality makes frames shorter by at least
+## this share; otherwise the quality is given back.
+pub WORTH := 0.1
+
+## After a rise that did not hold, the quality is not raised past where it
+## was for this many seconds, doubled each time up to the most.
+pub RETRY := 30.0
+pub RETRY_MOST := 300.0
+
+## The wanted time between frames in milliseconds (std.gfx3d.107): 16.7 for
+## 60 pictures a second, 33.3 for 30. 0 turns the budget off; the quality
+## stays where it is.
+pub fn Detail.pace(mut self, ms float)
+    if ms != self.wanted
+        self.frames.clear()
+        self.works.clear()
+        self.span = 0.0
+        self.calm = 0.0
+        self.skip = SKIPPED
+        self.warm = WARM
+        self.top = 0.0
+        self.alone = 0.0
+    self.wanted = if ms > 0.0 then ms else 0.0
+
+## The quality the budget has come to, from `QUALITY_LEAST` to
+## `QUALITY_MOST`: the program writes it to `Scene.quality`.
+pub fn Detail.quality(self) float
+    self.level
+
+## Holds the quality at `quality`, or lets the budget steer it again with
+## none.
+pub fn Detail.hold(mut self, quality float?)
+    if q := quality
+        self.level = q.max(QUALITY_LEAST).min(QUALITY_MOST)
+        self.held = true
+    else
+        self.held = false
+
+## One frame's times in milliseconds (std.gfx3d.107), once a frame:
+## `frame_ms` from the frame before to this one on the clock, which is what
+## the player sees, and `work_ms`, when the program knows it, how long the
+## frame's work took without the wait for the screen. Every `JUDGE` seconds
+## the nine tenths longest reading is judged against the wanted time: too
+## long, and the quality goes down at once; room for `CALM` seconds, and it
+## goes up a little; much room, and it goes up by a tenth after every
+## judgement. When going down does not make the frames shorter, the graphics
+## card is not what is slow, and the quality goes back to where it was.
+##
+## `loading` says that something was loaded or made in this frame, a mesh, a
+## picture or a pipeline (`renderer.loading() > 0` tells of the first two on
+## their way): such a frame is left out, as is the first second after `pace`.
+## A GPU's own report of its time is not asked for: it covers parts of two
+## frames where frames overlap, and grows when the GPU slows its clock for
+## want of work.
+pub fn Detail.spent(mut self, frame_ms float, work_ms float? = none, loading bool = false)
+    if self.wanted <= 0.0 or self.held or not (frame_ms > 0.0)
+        return
+    if self.warm > 0.0
+        self.warm -= frame_ms / 1000.0
+        return
+    self.loaded = if loading then self.loaded + frame_ms / 1000.0 else 0.0
+    if loading and self.loaded < LOADING_MOST
+        # The next frames still feel it. A world that never stops loading is
+        # judged all the same.
+        self.skip = SKIPPED
+        return
+    if self.skip > 0
+        self.skip -= 1
+        return
+    self.frames.push(frame_ms)
+    if w := work_ms
+        self.works.push(w)
+    self.span += frame_ms / 1000.0
+    if self.span < JUDGE
+        return
+    long := ninth(mut self.frames)
+    worked := self.works.len() == self.frames.len()
+    work := if worked then ninth(mut self.works) else long
+    span := self.span
+    self.frames.clear()
+    self.works.clear()
+    self.span = 0.0
+    self.since_rise += span
+    if self.ceiling_left > 0.0
+        self.ceiling_left -= span
+    if worked
+        self.past_quality.push(self.level)
+        self.past_cost.push(work)
+        if self.past_quality.len() > 64
+            self.past_quality.remove_at(0)
+            self.past_cost.remove_at(0)
+    self.alone = (self.alone - span).max(0.0)
+    if long > self.wanted * TOO_LONG or (worked and work > self.wanted)
+        if self.alone > 0.0
+            if long.max(work) <= self.alone_cost * 1.25
+                # Going down did not help a moment ago.
+                self.calm = 0.0
+                return
+            self.alone = 0.0
+        if self.since_rise < 2.0 * JUDGE + 0.1
+            # The rise did not hold: back to where it was, and not past it for a while.
+            self.level = self.before
+            self.ceiling = self.before
+            self.wait = (self.wait * 2.0).max(RETRY).min(RETRY_MOST)
+            self.ceiling_left = self.wait
+            self.since_rise = 1.0e9
+            self.top = 0.0
+        else
+            if self.top == 0.0 or long > self.top_long * 1.1 or work > self.top_work * 1.1
+                # The way down begins, or the load has grown on the way.
+                self.top = self.level
+                self.top_long = long
+                self.top_work = work
+            if self.wasted(long, work, worked)
+                self.level = self.top
+                self.alone_wait = (self.alone_wait * 2.0).max(RETRY).min(RETRY_MOST)
+                self.alone = self.alone_wait
+                self.alone_cost = self.top_long.max(self.top_work)
+                self.top = 0.0
+            else
+                self.level = (self.level * QUALITY_DOWN).max(QUALITY_LEAST)
+        self.calm = 0.0
+        self.skip = SKIPPED
+        return
+    self.top = 0.0
+    # Room: the work is well under the wanted time; or, with only the time
+    # between frames known and frames in step with the screen, nothing says
+    # there is none, and a careful rise finds out.
+    room := if worked then work < self.wanted * ROOM else true
+    if not room
+        self.calm = 0.0
+        return
+    self.calm += span
+    # Much room: the work, or a frame that does not wait for the screen, is
+    # far under the wanted time.
+    much := work < self.wanted * MUCH
+    if self.calm < (if much then JUDGE else CALM) or self.level >= QUALITY_MOST
+        return
+    up := (self.level * (if much then QUALITY_FAST else QUALITY_UP)).min(QUALITY_MOST)
+    if self.ceiling_left > 0.0 and up > self.ceiling
+        return
+    if self.ceiling_left <= 0.0 and self.since_rise > 4.0 * CALM
+        # The last rise held: the next failed one waits the short time again.
+        self.wait = 0.0
+    self.alone_wait = 0.0
+    self.before = self.level
+    self.level = up
+    self.since_rise = 0.0
+    self.calm = 0.0
+    self.skip = SKIPPED
+
+## Whether going down from `top` to this level was for nothing: with the work
+## known, once a quarter of the quality is gone, by what the lowest quality
+## would save on a straight line; at the lowest, by the time between frames.
+fn Detail.wasted(self, long float, work float, worked bool) bool
+    if self.top < QUALITY_LEAST * 1.25
+        return false
+    if self.level <= QUALITY_LEAST
+        return long > self.top_long * (1.0 - WORTH)
+    if not worked or self.level > self.top * 0.75
+        return false
+    saved := (self.top_work - work) * (self.top - QUALITY_LEAST) / (self.top - self.level)
+    saved < self.top_work * WORTH
+
+## The reading that nine tenths of `xs` are no longer than; sorts `xs`.
+fn ninth(mut xs List[float]) float
+    xs.sort()
+    xs[(xs.len() * 9 / 10).min(xs.len() - 1)]
+
+## What a frame would take at `quality`, in milliseconds (std.gfx3d.107), by
+## a straight line through the last readings: for a program that draws at a
+## slower pace and asks whether the faster one would fit at a lower quality.
+## None while the readings with `work_ms` are too few or too alike in
+## quality to say.
+pub fn Detail.cost_at(self, quality float) float?
+    n := self.past_quality.len()
+    if n < 6
+        return none
+    mut mq := 0.0
+    mut mc := 0.0
+    for i in 0..n
+        mq += self.past_quality[i]
+        mc += self.past_cost[i]
+    mq /= n.to_float()
+    mc /= n.to_float()
+    mut top := 0.0
+    mut under := 0.0
+    mut low := self.past_quality[0]
+    mut high := low
+    for i in 0..n
+        dq := self.past_quality[i] - mq
+        top += dq * (self.past_cost[i] - mc)
+        under += dq * dq
+        low = low.min(self.past_quality[i])
+        high = high.max(self.past_quality[i])
+    if high - low < 0.08 or under <= 0.0
+        return none
+    (mc + top / under * (quality - mq)).max(0.0)

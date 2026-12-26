@@ -1,0 +1,716 @@
+## Whether `renderer.prepare` makes all that the frames after it need
+## (std.gfx3d.63, issue 3493): each kind of thing a scene may ask of a GPU in
+## turn is prepared and then drawn for four frames in which something moves,
+## and no frame may ask the driver for a pipeline.
+##
+##     ./ail run tools/job3d/ready.ail
+##
+## A line for each: its name, the pipelines made ahead and those made in the
+## frames, `true` when those are none. Then the kinds of item one by one,
+## prepared and not, a pipeline that the driver refuses, two renderers in turn,
+## four sets of effects in one call, sets that nobody named, shaders of the game's own, a picture drawn
+## smaller and enlarged, and a mesh posed after `prepare`, which must be drawn
+## right all the same.
+## The last line says whether all is as it should be.
+## Without a GPU it stops: the processor's renderer makes none.
+use std.env
+use std.fs
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+use std.io
+use std.path
+use std.time
+
+W := 160
+H := 90
+
+## A mesh of two joints, the upper half on the second.
+fn pole() gfx3d.Mesh
+    mut out := gfx3d.box(0.5, 2.0, 0.5)
+    for i in 0..out.vertex_count()
+        top := out.positions[i * 3 + 1] > 0.0
+        out.joints.extend([(if top then 1 else 0), 0, 0, 0])
+        out.weights.extend([1.0, 0.0, 0.0, 0.0])
+    out
+
+fn turned(angle float) gfx3d.Mat4
+    c := angle.cos()
+    n := angle.sin()
+    gfx3d.Mat4(m: [c, n, 0.0, 0.0, -n, c, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+
+## The second item with depth from a picture of heights (std.gfx3d.125).
+fn sunken(mut scene gfx3d.Scene, picture int)
+    scene.items[1].normals = picture
+    scene.items[1].relief = 0.1
+
+## The second item with a small relief that repeats (std.gfx3d.135) and, in
+## the wet, drops (std.gfx3d.127).
+fn refined(mut scene gfx3d.Scene, picture int)
+    scene.finishes = [gfx3d.Finish(fine: 0.8, fine_tile: 5.0, beads: 14.0)]
+    scene.items[1].finish = 0
+    scene.items[1].fine = picture
+
+## The same place with one more thing asked of it, named `what`.
+fn dress(mut scene gfx3d.Scene, what str, stem int, holes int)
+    if what == "sun"
+        or what == "a lamp's shadow"
+        or what == "shafts"
+        or what == "bent meshes with shadows"
+        scene.light.shadows = true
+    match what
+        "a lamp's shadow" =>
+            scene.light.points = [gfx3d.PointLight(at: gfx3d.v3(1.0, 3.0, 1.0), reach: 9.0)]
+            scene.light.lamp_shadows = 1
+        "particles" =>
+            some := [gfx3d.Particle(at: gfx3d.v3(0.0, 1.0, 1.0), size: 0.3, color: 0xffa040)]
+            scene.particles = [gfx3d.Particles(points: some, add: true)]
+        "cut-outs" =>
+            scene.items[1].texture = holes
+            scene.items[1].cutoff = 0.5
+        "a veil that fades where it meets" =>
+            scene.veils = [gfx3d.Veil(meet: 1.0)]
+            scene.items[1].veil = 0
+            scene.items[1].alpha = 0.5
+        "bent meshes" => _ := 0
+        "occlusion" => scene.occlusion = gfx3d.Occlusion()
+        "occlusion at half size" => scene.occlusion = gfx3d.Occlusion(half: true)
+        "bloom" => scene.bloom = gfx3d.Bloom()
+        "smoothing" => scene.smoothing = gfx3d.Smoothing()
+        "look" => scene.look = gfx3d.Look(saturation: 0.7)
+        "focus" => scene.focus = gfx3d.Focus()
+        "motion" => scene.motion = gfx3d.Motion()
+        "an eye that adapts" => scene.grade = gfx3d.Grade(adapt: gfx3d.Adapt())
+        "shafts" => scene.light.shafts = 0.6
+        "soft edges" | "soft edges in fog" | "soft edges, bent" =>
+            scene.finishes = [gfx3d.Finish(fringe: 1.0, near: 1.0)]
+            scene.items[1].finish = 0
+            scene.items[1].texture = holes
+            scene.items[1].cutoff = 0.5
+            if what == "soft edges in fog"
+                scene.fog = gfx3d.Fog(color: 0x8fb4d8, density: 0.05)
+        "a look that sharpens" => scene.look = gfx3d.Look(sharpen: 0.5)
+        "rain" => scene.rain = 0.8
+        "contact shadows" => scene.light.contact = 0.4
+        "clouds" => scene.clouds = gfx3d.Clouds(picture: holes)
+        "grass" => scene.grass = [gfx3d.Grass(ground: 0, at: gfx3d.v3(0.0, 0.0, 0.0))]
+        "lying snow" => scene.snow_cover = 0.6
+        "a mark on a surface" | "a mark, no corner shade" =>
+            scene.veils = [gfx3d.Veil(laid: true)]
+            scene.items[1].veil = 0
+            scene.items[1].texture = holes
+            if what == "a mark, no corner shade"
+                scene.occlusion = gfx3d.Occlusion(strength: 1.0)
+                scene.items[2].shade = false
+        "water that bends" | "water that bends, foam and air light" =>
+            scene.veils = [gfx3d.Veil(deep: 1.2, bend: 1.0, under: 0x3f9a96)]
+            scene.items[1].veil = 0
+            scene.items[1].alpha = 0.5
+            if what != "water that bends"
+                scene.veils[0].foam = 0.5
+                scene.light.shadows = true
+                scene.light.shafts = 0.6
+        "stones with depth" => sunken(mut scene, holes)
+        "fine relief" => refined(mut scene, holes)
+        "drops" =>
+            refined(mut scene, holes)
+            scene.items[1].fine = none
+            scene.wetness = 0.7
+        "drops, fine relief, depth and snow" =>
+            sunken(mut scene, holes)
+            refined(mut scene, holes)
+            scene.wetness = 0.7
+            scene.snow_cover = 0.4
+        "wet cloth" =>
+            scene.finishes = [gfx3d.Finish(soak: 0.8)]
+            scene.items[1].finish = 0
+            scene.wetness = 0.7
+        "snow on grass" =>
+            scene.grass = [gfx3d.Grass(ground: 0, at: gfx3d.v3(0.0, 0.0, 0.0))]
+            scene.snow_cover = 0.6
+        "halos" =>
+            scene.light.points = [gfx3d.PointLight(at: gfx3d.v3(1.0, 3.0, 1.0), halo: 0.8)]
+        "a cone's halo" =>
+            down := gfx3d.v3(0.0, -1.0, 0.0)
+            scene.light.points = [gfx3d.PointLight(
+                at: gfx3d.v3(1.0, 3.0, 1.0),
+                halo: 0.8,
+                towards: down,
+            )]
+        "the frame before mirrored" =>
+            scene.light.mirror = 1.0
+            scene.items[0].shine = 0.9
+            scene.items[0].gloss = 400.0
+            scene.mirror_frame = gfx3d.MirrorFrame()
+        _ => scene.light.ambient = 0.3
+    if what == "bent meshes" or what == "bent meshes with shadows" or what == "soft edges, bent"
+        scene.items[1].mesh = stem
+        scene.items[1].pose = [gfx3d.identity(), turned(0.5)]
+
+fn tinted(s gfx3d.Surface) gfx3d.Color
+    gfx3d.Color(r: s.color.r, g: s.color.g * (0.5 + 0.5 * (s.at.y * 6.0).sin()), b: s.color.b)
+
+## How many pixels of two pictures differ, and the most a channel does.
+fn apart(a image.Image, b image.Image) str
+    mut count := 0
+    mut most := 0
+    for i in 0..a.width * a.height
+        mut off := 0
+        for k in i * 4..i * 4 + 4
+            off = off.max((a.pixels[k].to_int() - b.pixels[k].to_int()).abs())
+        if off > 0
+            count += 1
+        most = most.max(off)
+    "{count} of {a.width * a.height} pixels differ, by {most} at most"
+
+## Each kind of item that has pipelines of its own, in one set of effects where
+## `prepare` is told of it, so that no frame makes one, and in another where it
+## is not: then the frames make them, and the picture is the same from the
+## first of them on.
+fn kinds(mut r render.Renderer, floor int, stem int, holes int) bool ! render.RenderError
+    paint := r.add_shader(gfx3d.shader(tinted))?
+    mut px := List[u8]()
+    for k in 0..16 * 16
+        px.extend([(k % 251).to_u8(), 120.to_u8(), 90.to_u8(), 255.to_u8()])
+    flat := image.image(
+        16,
+        16,
+        bytes.from_list(px),
+    ) else return render.RenderError(why: "no picture")
+    ground := r.add_layers([flat, flat])
+    around := r.add_environment([flat for _ in 0..6])
+    mut all := true
+    for kind in [
+        "see-through",
+        "layered",
+        "a shader",
+        "a shader, see-through",
+        "a shader, cut out",
+        "cut out",
+        "cut out, see-through",
+        "posed",
+        "posed, see-through",
+        "posed, cut out",
+        "posed, a shader",
+        "a sky",
+    ]
+        mut told := true
+        mut same := true
+        for ahead in [true, false]
+            mut scene := gfx3d.scene(
+                gfx3d.camera(gfx3d.v3(0.0, 2.5, 7.0), gfx3d.v3(0.0, 0.5, 0.0), 55.0, 16.0 / 9.0),
+                [
+                    gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0x607050),
+                    gfx3d.Instance(
+                        mesh: stem,
+                        at: gfx3d.v3(0.0, 0.8, 0.0),
+                        color: 0xa06040,
+                        shine: 0.4,
+                    ),
+                ],
+                0x8fb4d8,
+            )
+            scene.fog = gfx3d.Fog(color: 0x8090a0, density: 0.03)
+            scene.light.shadows = true
+            scene.grade = gfx3d.Grade()
+            if ahead
+                scene.light.bounce = 0.3
+            if kind.contains("see-through")
+                scene.items[1].alpha = 0.6
+            if kind.contains("layered")
+                scene.items[0].layers = ground
+            if kind.contains("shader")
+                scene.items[1].shader = paint
+            if kind.contains("cut out")
+                scene.items[1].texture = holes
+                scene.items[1].cutoff = 0.5
+            if kind.contains("posed")
+                scene.items[1].pose = [gfx3d.identity(), turned(0.6)]
+            if kind == "a sky"
+                scene.environment = around
+                scene.sky = true
+            if ahead
+                r.prepare(scene, W, H)?
+            before, _ := r.pipelines_made()
+            first := r.render(scene, W, H)?
+            for n in 0..7
+                next := r.render(scene, W, H)?
+                if next.pixels != first.pixels
+                    print("  frame {n + 1} against the first: {apart(first, next)}")
+                    same = false
+            after, _ := r.pipelines_made()
+            if ahead
+                told = after == before
+        print("{kind}: prepared, no frame waited {told}; not prepared, the same picture throughout {same}")
+        all = all and told and same
+    all
+
+## A posed mesh that `prepare` was not told of: its frames make the pipelines
+## it needs, which `AIL_3D_LATE_WARN` tells of, and show from the first on what
+## they show once all are there.
+fn unprepared() bool ! render.RenderError | fs.IoError
+    env.set("AIL_3D_LATE_WARN", "1")
+    mut r := render.open()
+    env.unset("AIL_3D_LATE_WARN")
+    floor := r.add_mesh(gfx3d.box(12.0, 0.2, 12.0))
+    stem := r.add_mesh(pole())
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 2.5, 7.0), gfx3d.v3(0.0, 0.5, 0.0), 55.0, 16.0 / 9.0),
+        [
+            gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0x607050),
+            gfx3d.Instance(mesh: stem, at: gfx3d.v3(0.0, 0.8, 0.0), color: 0xa06040, shine: 0.4),
+        ],
+        0x8fb4d8,
+    )
+    scene.light.shadows = true
+    scene.fog = gfx3d.Fog(color: 0x8090a0, density: 0.03)
+    scene.wetness = 0.6
+    told := path.join(fs.temp_dir(), "ail-3d-late.txt")
+    io.redirect_stderr(told, false)?
+    r.prepare(scene, W, H)?
+    before, _ := r.pipelines_made()
+    still := r.render(scene, W, H)?
+    ready, _ := r.pipelines_made()
+    scene.items[1].pose = [gfx3d.identity(), turned(0.7)]
+    first := r.render(scene, W, H)?
+    mut same := true
+    for _ in 0..12
+        next := r.render(scene, W, H)?
+        same = same and next.pixels == first.pixels
+    after, _ := r.pipelines_made()
+    _ := r.render(scene, W, H)?
+    settled, _ := r.pipelines_made()
+    bent := first.pixels != still.pixels
+    print("a posed mesh not prepared: {after - ready} made in the frames")
+    print("  the still one waited for none {ready == before}, the posed one is drawn posed {bent}")
+    print("  the same picture before and after they are made {same}, none made later {settled == after}")
+    lines := (fs.read_text(told) else "").lines().filter(|line| line.contains("std.gfx3d.63"))
+    fs.remove(told) else _
+        print("  {told} stays")
+    named := lines.len() == 1 and lines[0].contains("fog") and lines[0].contains("a posed mesh")
+    print("  named once on standard error {named or r.backend() != "vulkan"}: {if lines.len() > 0 then lines[0] else "nothing"}")
+    ready == before and bent and same and settled == after and (named or r.backend() != "vulkan")
+
+## A scene with a set of effects no other here has.
+fn odd(floor int, fog float) gfx3d.Scene
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 2.5, 7.0), gfx3d.v3(0.0, 0.5, 0.0), 55.0, 16.0 / 9.0),
+        [
+            gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0x607050),
+            gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, 0.9, 0.0), color: 0xa06040, cutoff: 0.5),
+        ],
+        0x8fb4d8,
+    )
+    scene.light.shadows = true
+    scene.fog = gfx3d.Fog(color: 0x8090a0, density: fog)
+    scene
+
+## The driver refuses two pipelines of a set (`AIL_3D_PIPE_FAIL`):
+## `prepare` names the same one every time, and after it the same renderer
+## prepares, at another size, and draws.
+fn refused(mut r render.Renderer, floor int) bool ! render.RenderError
+    scene := odd(floor, 0.02)
+    # Every renderer of the program goes by what the last one opened has read.
+    env.set("AIL_3D_PIPE_FAIL", "2")
+    _ := render.open()
+    mut told := List[str]()
+    for k in 0..3
+        r.prepare(scene, W + 16 * (k + 1), H) else err
+            told.push(err.why)
+    # Nothing it holds may be of the size that failed.
+    before := r.render(odd(floor, 0.0), W, H)?
+    env.unset("AIL_3D_PIPE_FAIL")
+    _ := render.open()
+    r.prepare(scene, W, H)?
+    ready, _ := r.pipelines_made()
+    after := r.render(scene, W, H)?
+    made, _ := r.pipelines_made()
+    same := told.len() == 3 and told.all(|why| why == told[0])
+    print("a pipeline the driver refuses: {if told.len() > 0 then told[0] else "no error"}")
+    print("  the same each time {same}, none waited for once it is made {made == ready}, drawn {after.pixels != before.pixels}")
+    same and made == ready and after.pixels != before.pixels
+
+## Two renderers that prepare and draw in turn: each draws what the other does,
+## also when one prepares another set between its frames.
+fn in_turn() bool ! render.RenderError
+    mut one := render.open()
+    mut two := render.open()
+    a := one.add_mesh(gfx3d.box(6.0, 0.2, 6.0))
+    b := two.add_mesh(gfx3d.box(6.0, 0.2, 6.0))
+    mut same := true
+    for fog in [0.02, 0.0]
+        one.prepare(odd(a, fog), W, H)?
+        two.prepare(odd(b, fog), W, H)?
+        first := one.render(odd(a, fog), W, H)?
+        one.prepare(odd(a, 0.05), W, H)?
+        second := two.render(odd(b, fog), W, H)?
+        again := one.render(odd(a, fog), W, H)?
+        same = same and first.pixels == second.pixels and first.pixels == again.pixels
+    print("two renderers in turn: the same pictures {same}")
+    same
+
+## Several sets of effects handed over in one call: as many pipelines as when
+## `prepare` is told of one after the other, none in the frames after, and the
+## same pictures.
+fn at_once() bool ! render.RenderError
+    mut one := render.open()
+    mut all := render.open()
+    a := one.add_mesh(gfx3d.box(6.0, 0.2, 6.0))
+    b := all.add_mesh(gfx3d.box(6.0, 0.2, 6.0))
+    fogs := [0.02, 0.0]
+    mut dressed := List[(gfx3d.Scene, gfx3d.Scene)]()
+    for fog in fogs
+        for wet in [0.0, 0.5]
+            mut left := odd(a, fog)
+            left.wetness = wet
+            mut right := odd(b, fog)
+            right.wetness = wet
+            dressed.push((left, right))
+    start, _ := one.pipelines_made()
+    for pair in dressed
+        one.prepare(pair.0, W, H)?
+    # The passes that enlarge, which only `prepare_all` makes unasked.
+    one.prepare_all([dressed[0].0], W, H)?
+    middle, _ := one.pipelines_made()
+    all.prepare_all([pair.1 for pair in dressed], W, H)?
+    ready, _ := all.pipelines_made()
+    mut same := true
+    for pair in dressed
+        first := one.render(pair.0, W, H)?
+        second := all.render(pair.1, W, H)?
+        same = same and first.pixels == second.pixels
+    after, _ := all.pipelines_made()
+    right := middle - start == ready - middle and after == ready
+    print("four sets in one call: {ready - middle} pipelines, one by one {middle - start}, {after - ready} in the frames, the same pictures {same}")
+    right and same
+
+## What the lightings of `mixed` turn on.
+struct Mix
+    name str
+    fog bool = false
+    wet bool = false
+    mirror bool = false
+    water bool = false
+    bounce bool = false
+    ## Depth, fine relief and, in the wet, drops on one block behind.
+    rich bool = false
+    snow bool = false
+
+## A renderer with one mesh of each kind and a scene with every kind of item.
+struct Stage
+    r render.Renderer
+    scene gfx3d.Scene
+
+fn stage() Stage ! render.RenderError
+    mut r := render.open()
+    paint := r.add_shader(gfx3d.shader(tinted))?
+    mut px := List[u8]()
+    for k in 0..16 * 16
+        px.extend([200.to_u8(), 190.to_u8(), 150.to_u8(), (if k % 8 < 4 then 255 else 0).to_u8()])
+    holes := r.add_texture(
+        image.image(16, 16, bytes.from_list(px)) else return render.RenderError(why: "no picture")
+    )
+    floor := r.add_mesh(gfx3d.box(12.0, 0.2, 12.0))
+    cube := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    stem := r.add_mesh(pole())
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 2.5, 7.0), gfx3d.v3(0.0, 0.5, 0.0), 55.0, 16.0 / 9.0),
+        [
+            gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0x607050),
+            gfx3d.Instance(
+                mesh: stem,
+                at: gfx3d.v3(0.0, 0.8, 0.0),
+                color: 0xa06040,
+                pose: [gfx3d.identity(), turned(0.5)],
+            ),
+            gfx3d.Instance(mesh: cube, at: gfx3d.v3(2.0, 0.8, 1.0), color: 0x60a040, alpha: 0.5),
+            gfx3d.Instance(mesh: cube, at: gfx3d.v3(-2.0, 0.8, 1.0), color: 0xc0a080, shader: paint),
+            gfx3d.Instance(
+                mesh: floor,
+                at: gfx3d.v3(0.0, 0.1, 0.0),
+                color: 0x4060a0,
+                alpha: 0.5,
+                veil: 0,
+            ),
+            gfx3d.Instance(
+                mesh: cube,
+                at: gfx3d.v3(0.0, 1.0, 3.0),
+                color: 0xffffff,
+                texture: holes,
+                cutoff: 0.5,
+                finish: 0,
+            ),
+        ],
+        0x8fb4d8,
+    )
+    # Enough of them that their depths are drawn first (std.gfx3d.25).
+    for k in 0..20
+        scene.items.push(gfx3d.Instance(
+            mesh: cube,
+            at: gfx3d.v3((k % 10).to_float() * 1.2 - 5.4, 0.6, -2.0 - (k / 10).to_float() * 1.5),
+            color: 0xffffff,
+            texture: holes,
+            cutoff: 0.5,
+        ))
+    scene.finishes = [
+        gfx3d.Finish(fringe: 1.0, near: 1.0),
+        gfx3d.Finish(fine: 0.8, fine_tile: 5.0, beads: 14.0),
+    ]
+    scene.light.shadows = true
+    Stage(r: r, scene: scene)
+
+fn lit(from gfx3d.Scene, mix Mix) gfx3d.Scene
+    mut scene := from
+    scene.veils = [gfx3d.Veil(meet: 1.0, foam: (if mix.water then 0.5 else 0.0))]
+    if mix.water
+        scene.veils[0].deep = 1.2
+        scene.veils[0].bend = 1.0
+    if mix.rich
+        # The last of the cut-outs behind, made whole.
+        n := scene.items.len() - 1
+        scene.items[n].cutoff = 0.0
+        scene.items[n].normals = scene.items[n].texture
+        scene.items[n].relief = 0.1
+        scene.items[n].fine = scene.items[n].texture
+        scene.items[n].finish = 1
+    if mix.fog
+        scene.fog = gfx3d.Fog(color: 0x8090a0, density: 0.03)
+    if mix.wet
+        scene.wetness = 0.6
+    if mix.snow
+        scene.snow_cover = 0.5
+    if mix.mirror
+        scene.light.mirror = 0.8
+    if mix.bounce
+        scene.light.bounce = 0.3
+    scene
+
+## Sets of effects nobody named: one whose effects `prepare` was told of, each
+## in some scene, waits for nothing; one with an effect it was not told of
+## waits once, or for nothing after `any_effect`; and each shows what a
+## renderer shows that was never prepared.
+fn mixed() bool ! render.RenderError
+    mut one := stage()?
+    mut every := stage()?
+    mut never := stage()?
+    named := [
+        Mix(name: "fog and water", fog: true, water: true),
+        Mix(name: "wet and a mirror", wet: true, mirror: true),
+        Mix(name: "depth, fine relief and drops", wet: true, rich: true),
+        Mix(name: "snow", snow: true),
+    ]
+    one.r.prepare_all([lit(one.scene, mix) for mix in named], W, H)?
+    every.r.prepare_all([lit(every.scene, named[0])], W, H, any_effect: true)?
+    mut right := true
+    for mix in [
+        named[0],
+        Mix(name: "all four", fog: true, wet: true, mirror: true, water: true),
+        Mix(name: "all of them", fog: true, wet: true, mirror: true, water: true, rich: true),
+        Mix(name: "depth and fine relief in fog", fog: true, rich: true),
+        Mix(name: "fog alone", fog: true),
+        Mix(name: "wet", wet: true),
+        Mix(name: "snow begins in the wet", wet: true, snow: true),
+        Mix(name: "and lies in fog", fog: true, mirror: true, snow: true),
+        Mix(name: "none"),
+        Mix(name: "bounced light, not named", fog: true, bounce: true),
+        Mix(name: "bounced light again", fog: true, bounce: true),
+    ]
+        # The count is the program's, of all three renderers.
+        # `never` draws until it has all it wants: a frame without the depth
+        # pass of cut-outs shows some pixels of their soft edges otherwise.
+        mut c := never.r.render(lit(never.scene, mix), W, H)?
+        mut before, _ := never.r.pipelines_made()
+        for _ in 0..30
+            was := before
+            c = never.r.render(lit(never.scene, mix), W, H)?
+            now, _ := never.r.pipelines_made()
+            before = now
+            if now == was
+                break
+        mut a := one.r.render(lit(one.scene, mix), W, H)?
+        first, _ := one.r.pipelines_made()
+        mut same := a.pixels == c.pixels
+        for _ in 0..3
+            a = one.r.render(lit(one.scene, mix), W, H)?
+            same = same and a.pixels == c.pixels
+        after, _ := one.r.pipelines_made()
+        b := every.r.render(lit(every.scene, mix), W, H)?
+        last, _ := every.r.pipelines_made()
+        same = same and b.pixels == c.pixels
+        waits := mix.name == "bounced light, not named"
+        ok := same and after == first and last == after and (first > before) == waits
+        if not same
+            print("  {apart(a, c)}; with every effect {apart(b, c)}")
+        print("{mix.name}: {first - before} made in its first frame, {after - first} later, with `any_effect` {last - after}, the same picture {same}, {ok}")
+        right = right and ok
+    right
+
+## A picture drawn smaller and enlarged: after `set_upscale`, `prepare` makes
+## the two passes for it too (std.gfx3d.99), and `prepare_all` without that.
+fn enlarged() bool ! render.RenderError
+    mut right := true
+    for asked in [true, false]
+        mut r := render.open()
+        mut scene := odd(r.add_mesh(gfx3d.box(6.0, 0.2, 6.0)), 0.02)
+        if asked
+            r.set_upscale(2.0)
+            r.prepare(scene, W, H)?
+        else
+            r.prepare_all([scene], W, H)?
+        ready, _ := r.pipelines_made()
+        for n in 0..3
+            scene.items[0].at = gfx3d.v3(n.to_float() * 0.1, 0.0, 0.0)
+            _ := r.render_enlarged(scene, W, H, W * 2, H * 2)?
+        after, _ := r.pipelines_made()
+        how := if asked then "a smaller picture was asked for" else "`prepare_all`"
+        print("enlarged, {how}: {after - ready} in the frames, {after == ready}")
+        right = right and after == ready
+    right
+
+fn ringed(s gfx3d.Surface) gfx3d.Color
+    k := 0.5 + 0.5 * (s.at.x * 5.0).cos()
+    gfx3d.Color(r: s.color.r * k, g: s.color.g, b: s.color.b * k)
+
+fn dimmed(s gfx3d.Surface) gfx3d.Color
+    gfx3d.Color(r: s.color.r * 0.5, g: s.color.g * 0.6, b: s.color.b * 0.7)
+
+fn checked(s gfx3d.Surface) gfx3d.Color
+    k := if ((s.at.x * 2.0).floor() + (s.at.z * 2.0).floor()).abs() > 2.0 then 1.0 else 0.4
+    gfx3d.Color(r: s.color.r * k, g: s.color.g * k, b: s.color.b)
+
+fn glowing(s gfx3d.Surface) gfx3d.Color
+    gfx3d.Color(r: s.color.r + 0.2, g: s.color.g + 0.1 * s.normal.y.max(0.0), b: s.color.b)
+
+## Five shaders of the game's own, of which a scene uses four: adding them asks
+## the driver for nothing, `prepare` makes those of the four, no frame makes
+## one, and the picture is that of a renderer that was not prepared.
+fn painted() bool ! render.RenderError
+    mut one := render.open()
+    mut two := render.open()
+    a := one.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    b := two.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    start, _ := one.pipelines_made()
+    began := time.mono_ns()
+    mut paints := List[int]()
+    for shader in [
+        gfx3d.shader(tinted),
+        gfx3d.shader(ringed),
+        gfx3d.shader(dimmed),
+        gfx3d.shader(checked),
+        gfx3d.shader(glowing),
+    ]
+        paints.push(one.add_shader(shader)?)
+        _ := two.add_shader(shader)?
+    added, _ := one.pipelines_made()
+    mut left := odd(a, 0.02)
+    mut right := odd(b, 0.02)
+    for k in 0..4
+        at := gfx3d.v3(k.to_float() * 1.5 - 2.25, 0.5, 1.0)
+        left.items.push(gfx3d.Instance(mesh: a, at: at, color: 0xc0a080, shader: paints[k]))
+        right.items.push(gfx3d.Instance(mesh: b, at: at, color: 0xc0a080, shader: paints[k]))
+    one.prepare(left, W, H)?
+    spent := (time.mono_ns() - began).to_float() / 1000000.0
+    ready, _ := one.pipelines_made()
+    first := one.render(left, W, H)?
+    after, _ := one.pipelines_made()
+    second := two.render(right, W, H)?
+    third := two.render(right, W, H)?
+    same := first.pixels == second.pixels and first.pixels == third.pixels
+    print("five shaders of the game's own, four in use: {added - start} pipelines when added, {ready - added} when prepared, {after - ready} in the frame, {spent:.0} ms, the same pictures {same}")
+    added == start and ready > added and after == ready and same
+
+fn main() ! render.RenderError | fs.IoError
+    mut r := render.open()
+    print("ready: {r.backend()} {r.refused()}")
+    if r.backend() != "vulkan" and r.backend() != "metal"
+        return
+    floor := r.add_mesh(gfx3d.box(12.0, 0.2, 12.0))
+    cube := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    stem := r.add_mesh(pole())
+    mut px := List[u8]()
+    for k in 0..16 * 16
+        px.extend([200.to_u8(), 190.to_u8(), 150.to_u8(), (if k % 8 < 4 then 255 else 0).to_u8()])
+    holes := r.add_texture(
+        image.image(16, 16, bytes.from_list(px)) else return render.RenderError(why: "no picture")
+    )
+    _ := r.add_ground(gfx3d.ground([0.0 for _ in 0..81], 9, 16.0))
+    mut all := true
+    # What stands on others comes after them: a thing made for one is there for the next.
+    for what in [
+        "plain",
+        "bent meshes",
+        "particles",
+        "look",
+        "an eye that adapts",
+        "bloom",
+        "motion",
+        "focus",
+        "smoothing",
+        "a veil that fades where it meets",
+        "halos",
+        "a cone's halo",
+        "the frame before mirrored",
+        "occlusion",
+        "occlusion at half size",
+        "cut-outs",
+        "sun",
+        "bent meshes with shadows",
+        "a lamp's shadow",
+        "shafts",
+        "contact shadows",
+        "a look that sharpens",
+        "soft edges",
+        "soft edges in fog",
+        "soft edges, bent",
+        "rain",
+        "clouds",
+        "grass",
+        "lying snow",
+        "snow on grass",
+        "a mark on a surface",
+        "a mark, no corner shade",
+        "water that bends",
+        "water that bends, foam and air light",
+        "stones with depth",
+        "fine relief",
+        "drops",
+        "drops, fine relief, depth and snow",
+        "wet cloth",
+    ]
+        mut scene := gfx3d.scene(
+            gfx3d.camera(gfx3d.v3(0.0, 2.5, 7.0), gfx3d.v3(0.0, 0.5, 0.0), 55.0, 16.0 / 9.0),
+            [
+                gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0x607050),
+                gfx3d.Instance(mesh: cube, at: gfx3d.v3(0.0, 0.8, 0.0), color: 0xa06040),
+                gfx3d.Instance(mesh: cube, at: gfx3d.v3(-2.0, 0.5, 0.0), color: 0x4060a0),
+            ],
+            0x8fb4d8,
+        )
+        dress(mut scene, what, stem, holes)
+        start, _ := r.pipelines_made()
+        r.prepare(scene, W, H)?
+        ahead, _ := r.pipelines_made()
+        for n in 0..4
+            on := n.to_float() * 0.1
+            scene.items[2].at = gfx3d.v3(-2.0 + on, 0.5, 0.0)
+            scene.camera = gfx3d.camera(
+                gfx3d.v3(on, 2.5, 7.0),
+                gfx3d.v3(0.0, 0.5, 0.0),
+                55.0,
+                16.0 / 9.0,
+            )
+            _ := r.render(scene, W, H)?
+        after, _ := r.pipelines_made()
+        all = all and after == ahead
+        print("{what}: {ahead - start} ahead, {after - ahead} in the frames, {after == ahead}")
+    print("no frame waited: {all}")
+    all = kinds(mut r, floor, stem, holes)? and all
+    all = refused(mut r, floor)? and all
+    all = in_turn()? and all
+    all = at_once()? and all
+    all = mixed()? and all
+    all = enlarged()? and all
+    all = painted()? and all
+    # Last: standard error goes to a file from there on.
+    all = unprepared()? and all
+    print("all as it should be: {all}")

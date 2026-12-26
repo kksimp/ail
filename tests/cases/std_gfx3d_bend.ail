@@ -1,0 +1,85 @@
+## Water that bends and tints what lies under it (std.gfx3d.137): what is seen
+## in it lies higher than it is, red goes before blue, and nothing before the
+## water is seen in it.
+
+use std.gfx3d
+use std.gfx3d.render
+
+fn channel(c int, k int) int
+    (c >> (24 - 8 * k)) & 255
+
+fn hundredths(v float) float
+    (v * 100.0).round() / 100.0
+
+fn shown(v gfx3d.Vec3) str
+    "{hundredths(v.x)} {hundredths(v.y)} {hundredths(v.z)}"
+
+fn main() ! render.RenderError
+    clear := gfx3d.Veil(deep: 2.0, bend: 1.0)
+    dyed := gfx3d.Veil(deep: 2.0, under: 0x4080ff)
+    print("asked: {clear.looked_through()} {dyed.looked_through()} {gfx3d.Veil(deep: 2.0).looked_through()} {gfx3d.Veil(bend: 1.0).looked_through()}")
+    print("fades: {shown(clear.fades())}, {shown(dyed.fades())}")
+    # Straight down nothing bends; at 45 degrees the way is steeper, to the
+    # same depth; without `bend` it goes straight on.
+    up := gfx3d.v3(0.0, 1.0, 0.0)
+    slant := gfx3d.v3(1.0, -1.0, 0.0).unit()
+    print("down: {shown(gfx3d.bent_way(up.times(-1.0), up, 2.0, 1.0))}")
+    print("slant: {shown(gfx3d.bent_way(slant, up, 1.4142, 1.0))}, unbent {shown(gfx3d.bent_way(slant, up, 1.4142, 0.0))}")
+    print("places: {hundredths(gfx3d.bent_place(50.0, 0.0, 100.0))} {hundredths(gfx3d.bent_place(50.0, 5.0, 100.0))} {hundredths(gfx3d.bent_place(50.0, 900.0, 100.0))} {hundredths(gfx3d.bent_place(50.0, -900.0, 100.0))}")
+    print("tinted: {shown(dyed.tinted(2.0, 0.0, 1.0, 0.0))}, along it {shown(dyed.tinted(2.0, 1.0, 1.0, 0.0))}, foam {shown(dyed.tinted(2.0, 0.0, 1.0, 0.5))}")
+    print("fade: {hundredths(gfx3d.veil_fade(gfx3d.Veil(meet: 1.0, far: 10.0), 0.5, 9.0))}")
+
+    # A white bed, a red block on it, blue water over both, seen from a side.
+    mut r := render.software()
+    bed := r.add_mesh(gfx3d.box(20.0, 0.2, 20.0))
+    block := r.add_mesh(gfx3d.box(3.0, 0.2, 1.0))
+    sheet := r.add_mesh(gfx3d.box(20.0, 0.0, 20.0))
+    post := r.add_mesh(gfx3d.box(0.3, 3.0, 0.3))
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 4.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0),
+        [
+            gfx3d.Instance(mesh: bed, at: gfx3d.v3(0.0, -1.6, 0.0), color: 0xffffff),
+            gfx3d.Instance(mesh: block, at: gfx3d.v3(0.0, -1.4, 0.0), color: 0xff0000),
+            gfx3d.Instance(mesh: sheet, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x000000, veil: 0),
+        ],
+        0x000000,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 1.0, diffuse: 0.0)
+    mut tops := List[int]()
+    for bend in [0.0, 1.0, 2.0]
+        scene.veils = [gfx3d.Veil(deep: 20.0, bend: bend)]
+        seen := r.render(scene, 100, 100)?
+        mut top := 100
+        for y in 0..100
+            c := seen.pixel(50, y)
+            if channel(c, 0) > 3 * channel(c, 1) and y < top
+                top = y
+        tops.push(top)
+    print("the block is seen higher: {tops[1] < tops[0]} {tops[2] < tops[1]}")
+    scene.veils = [gfx3d.Veil(deep: 2.0, under: 0x4080ff)]
+    dyed_bed := r.render(scene, 100, 100)?.pixel(50, 85)
+    print("red goes first: {channel(dyed_bed, 0) < channel(dyed_bed, 1)} {channel(dyed_bed, 1) < channel(dyed_bed, 2)}")
+    # A green post that stands before the water stays where it is and lends
+    # the water beside it no color.
+    scene.veils = [gfx3d.Veil(deep: 20.0, bend: 1.0, waves: 0.3, span: 1.0)]
+    scene.items[1].color = 0xffffff
+    scene.items.push(gfx3d.Instance(mesh: post, at: gfx3d.v3(0.0, 1.55, 2.0), color: 0x00ff00))
+    apart := r.render(scene, 100, 100)?
+    scene.items[0].color = 0x000000
+    scene.items[1].color = 0x000000
+    alone := r.render(scene, 100, 100)?
+    mut stray := 0
+    mut green := 0
+    for y in 0..100
+        for x in 0..100
+            c := alone.pixel(x, y)
+            if channel(c, 1) > 200
+                green += 1
+            elif channel(c, 1) > 0 and (x < 40 or x > 60)
+                stray += 1
+    print("the post: {green > 100}, its color elsewhere {stray}")
+    print("picture asked for: {scene.looked_through()} {apart.pixel(5, 95) != alone.pixel(5, 95)}")
+    block_of := scene.bend_block(scene.camera.view_proj, 100, 100)
+    print("block: {block_of.len()} {block_of[16]} {block_of[20]} {block_of[23]} {block_of[24]}")
+    scene.items = scene.items[0..2]
+    print("without the water: {scene.looked_through()}")

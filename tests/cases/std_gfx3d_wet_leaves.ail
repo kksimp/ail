@@ -1,0 +1,91 @@
+## Rain on cut-outs and by item (std.gfx3d.123): a wet leaf darkens a little
+## and mirrors no lamp, where the ground beside it does both, and an item says
+## how much rain it takes.
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+## The middle pixel of a level square under a lamp, seen from the side.
+fn seen(
+    cutoff float,
+    wetness float,
+    take float = 1.0,
+    alpha int = 255,
+    by_alpha bool = false,
+) int ! render.RenderError
+    mut r := render.software()
+    square := r.add_mesh(gfx3d.box(2.0, 0.1, 2.0))
+    white := image.Image(
+        width: 1,
+        height: 1,
+        pixels: bytes.from_list([255, 255, 255, alpha.to_u8()]),
+    )
+    skin := r.add_texture(white)
+    item := gfx3d.Instance(
+        mesh: square,
+        at: gfx3d.v3(0.0, 0.0, 0.0),
+        color: 0x406030,
+        texture: skin,
+        cutoff: cutoff,
+        rain_take: take,
+        rain_by_alpha: by_alpha,
+    )
+    camera := gfx3d.camera(gfx3d.v3(0.0, 1.5, 2.0), gfx3d.v3(0.0, 0.0, 0.0), 40.0, 1.0)
+    mut scene := gfx3d.scene(camera, [item], 0x000000)
+    scene.light.points = [gfx3d.PointLight(
+        at: gfx3d.v3(0.0, 1.5, -2.0),
+        color: 0xffffff,
+        reach: 8.0,
+    )]
+    scene.wetness = wetness
+    picture := r.render(scene, 65, 65)?
+    (picture.pixel(32, 32) >> 8) & 0xffffff
+
+fn light(color int) int
+    ((color >> 16) & 255) + ((color >> 8) & 255) + (color & 255)
+
+## The joint-start floats of the records of `copies` items that each bend
+## `bones` joints and take `take` of the rain.
+fn starts(copies int, bones int, take float, by_alpha bool) List[float]
+    pose := [gfx3d.identity() for _ in 0..bones]
+    items := [
+        gfx3d.Instance(
+            mesh: 0,
+            at: gfx3d.v3(0.0, 0.0, 0.0),
+            color: 0,
+            pose: pose,
+            rain_take: take,
+            rain_by_alpha: by_alpha,
+        )
+        for _ in 0..copies
+    ]
+    camera := gfx3d.camera(gfx3d.v3(0.0, 0.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 40.0, 1.0)
+    scene := gfx3d.scene(camera, items, 0)
+    order := [n for n in 0..copies]
+    plan := scene.plan(order, order, joints: [2])
+    [plan.records.f32_le(n * gfx3d.INSTANCE_BYTES + 144) for n in 0..copies]
+
+fn main() ! render.RenderError
+    dry := light(seen(0.0, 0.0)?)
+    ground := light(seen(0.0, 1.0)?)
+    leaf := light(seen(0.5, 1.0)?)
+    print("wet ground shines under the lamp: {ground > dry}")
+    print("a wet leaf is a little darker than dry: {leaf < light(seen(0.5, 0.0)?)}")
+    print("a wet leaf mirrors no lamp: {leaf < dry}")
+    left, shine, gloss := gfx3d.soaked(1.0, 1.0, 0.1, 8.0, leaf: true)
+    print("{left:.2} {shine} {gloss}")
+    print("an item that takes none stays dry: {light(seen(0.0, 1.0, take: 0.0)?) == dry}")
+    half := light(seen(0.0, 1.0, take: 0.5)?)
+    print("one that takes half is between: {half > dry and half < ground}")
+    print("alpha at a half sheds it all: {light(seen(0.0, 1.0, alpha: 127, by_alpha: true)?) == dry}")
+    print("full alpha takes it all: {light(seen(0.0, 1.0, by_alpha: true)?) == ground}")
+    print("posed, as before by default: {starts(2, 3, 1.0, false)}")
+    print("posed, none: {starts(2, 3, 0.0, false)}")
+    print("posed, half by alpha: {starts(2, 3, 0.5, true)}")
+    edge := starts(3, 131071, 0.0, false)
+    print("past {gfx3d.RAIN_TAKE_JOINTS} joints no fraction: {edge}")
+    plain := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0)
+    mut turf := plain
+    turf.rain_take = 0.5
+    turf.rain_by_alpha = true
+    print("{plain.rain_code()} {turf.rain_code()} {plain.rain_taken(0.0)} {turf.rain_taken(0.75):.3}")

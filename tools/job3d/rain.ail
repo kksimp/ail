@@ -1,0 +1,190 @@
+## What rain in the air costs (std.gfx3d.116): a street of houses and trees,
+## wet ground, one lamp, the sun with shadows and a camera that walks by.
+##
+##     ./ail run tools/job3d/rain.ail [dry|mesh|STRENGTH [FRAMES [WIDTH HEIGHT [ahead]]]]
+##
+## `AIL_WET` sets the wetness (0.8; 0 is the dry street) and `AIL_PUDDLES` the
+## share of puddles with rings. A second run with `AIL_SPLASHES=1` adds the splashes, and `AIL_COVER=1`
+## snow lying. `STRENGTH` is `Scene.rain`, 0 to 1: 5,000, 10,000 and 20,000 streaks are
+## 0.25, 0.5 and 1. `dry` has none. `mesh` is rain as a game drew it before:
+## one mesh of 4,400 strips around the eye, drawn twice, the second time twice
+## as large and half as strong. With `ahead`, on a Mac, frames overlap as in a
+## window. Frames are drawn for 3 seconds before the FRAMES that count.
+## Printed: the last frame's draws and
+## triangles, the card's mean milliseconds and the frame's time on the clock. The
+## last frame is written to `rain.png`.
+use std.env
+use std.fs
+use std.gfx3d
+use std.gfx3d.metal
+use std.gfx3d.render
+use std.image
+use std.image.png
+use std.mem
+use std.time
+
+## The part from 0 to 1 that `by` gives `i`.
+fn spread(i int, by float) float
+    v := i.to_float() * by
+    v - v.floor()
+
+## 2,200 upright strips between 1.3 and 9 units of the middle, and the same
+## again a box's height higher, each facing the middle.
+fn strips() gfx3d.Mesh
+    mut positions := List[float]()
+    mut normals := List[float]()
+    mut uvs := List[float]()
+    mut indices := List[int]()
+    for k in 0..4400
+        i := k % 2200
+        angle := spread(i, 0.618034) * 6.283185
+        reach := 1.3 + 7.7 * spread(i, 0.414214).sqrt()
+        x := reach * angle.cos()
+        z := reach * angle.sin()
+        y := spread(i, 0.732051) * 14.0 - 7.0 + (k / 2200).to_float() * 14.0
+        sx := 0.0 - angle.sin() * 0.003
+        sz := angle.cos() * 0.003
+        base := positions.len() / 3
+        for side, up in [(-1.0, 0.0), (1.0, 0.0), (1.0, 1.0), (-1.0, 1.0)]
+            positions.extend([x + sx * side, y + up * 0.3, z + sz * side])
+            normals.extend([0.0 - angle.cos(), 0.0, 0.0 - angle.sin()])
+            uvs.extend([0.0, 0.0])
+        for n in [0, 1, 2, 0, 2, 3]
+            indices.push(base + n)
+    gfx3d.Mesh(positions: positions, normals: normals, uvs: uvs, indices: indices)
+
+fn ranked(values List[float], share float) float
+    if values.len() == 0
+        return 0.0
+    sorted := values.sorted()
+    sorted[(share * (sorted.len() - 1).to_float() + 0.5).to_int()]
+
+fn save(picture image.Image)
+    data := png.encode(picture) else return
+    fs.write_bytes("rain.png", data) else
+        print("cannot write rain.png")
+
+fn main() ! render.RenderError
+    args := env.args()
+    what := if args.len() > 0 then args[0] else "1"
+    frames := if args.len() > 1 then (args[1].to_int() else 600) else 600
+    w := if args.len() > 3 then (args[2].to_int() else 2560) else 2560
+    h := if args.len() > 3 then (args[3].to_int() else 1440) else 1440
+    ahead := args.len() > 4 and args[4] == "ahead"
+    mut r := render.open()
+    cube := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    crown := r.add_mesh(gfx3d.crown(1.6, 3.0, 40, 0.8))
+    mesh := r.add_mesh(strips())
+    mut items := [gfx3d.Instance(
+        mesh: cube,
+        at: gfx3d.v3(0.0, -0.5, -30.0),
+        color: 0x484c50,
+        scale: gfx3d.v3(120.0, 1.0, 120.0),
+    )]
+    for k in 0..24
+        side := if k % 2 == 0 then -9.0 else 9.0
+        z := 0.0 - (k / 2).to_float() * 7.0
+        items.push(gfx3d.Instance(
+            mesh: cube,
+            at: gfx3d.v3(side, 2.5, z),
+            color: 0x6a5a48,
+            scale: gfx3d.v3(5.0, 5.0, 5.5),
+        ))
+        items.push(gfx3d.Instance(
+            mesh: crown,
+            at: gfx3d.v3(side * 0.55, 3.0, z - 3.5),
+            color: 0x385a30,
+        ))
+    # A porch roof the camera passes.
+    items.push(gfx3d.Instance(
+        mesh: cube,
+        at: gfx3d.v3(-5.0, 3.0, -4.0),
+        color: 0x302820,
+        scale: gfx3d.v3(3.5, 0.2, 5.0),
+    ))
+    street := items
+    mut light := gfx3d.default_light()
+    light.shadows = true
+    light.shadow_reach = 30.0
+    light.shadow_steps = 3
+    light.points = [gfx3d.PointLight(
+        at: gfx3d.v3(3.0, 3.0, -6.0),
+        color: 0xffb060,
+        reach: 8.0,
+        strength: 2.0,
+    )]
+    camera := gfx3d.camera(gfx3d.v3(0.0, 1.7, 6.0), gfx3d.v3(0.0, 1.7, -10.0), 70.0, 1.0)
+    mut scene := gfx3d.Scene(camera: camera, items: items, light: light, background: 0x8494a4)
+    # `AIL_COVER=0..1` lays snow (std.gfx3d.130) on dry ground; `AIL_WET`
+    # then sets the wetness under it.
+    cover := (env.get("AIL_COVER") else "0").to_float() else 0.0
+    scene.snow_cover = cover
+    scene.wetness = (env.get("AIL_WET") else if cover > 0.0 then "0" else "0.8").to_float() else 0.8
+    under := (env.get("AIL_PUDDLES") else "0").to_float() else 0.0
+    if under > 0.0
+        scene.puddles = gfx3d.Puddles(amount: under, size: 1.5, rings: 0.6)
+    scene.rain_cover = gfx3d.RainCover()
+    scene.wind = gfx3d.v3(0.6, 0.0, 0.2)
+    scene.fog = gfx3d.Fog(color: 0x8494a4, density: 0.01)
+    if what != "dry" and what != "mesh"
+        scene.rain = what.to_float() else 1.0
+        scene.splashes = (env.get("AIL_SPLASHES") else "0").to_float() else 0.0
+    mut targets := List[metal.Shared]()
+    if ahead
+        for _ in 0..3
+            if made := r.shared(w, h)
+                targets.push(made)
+    mut drawn := (0, 0)
+    mut gpus := List[float]()
+    mut walls := List[float]()
+    unsafe
+        dst := mem.alloc(w * h * 4, 0.to_u8())
+        begun := time.mono_ns()
+        mut settled := false
+        mut f := 0
+        mut t := 0.0
+        while walls.len() <= frames
+            t = f.to_float() * 0.02
+            # The last frame is at a set time and place.
+            if walls.len() == frames
+                t = 10.0
+            eye := gfx3d.v3(1.5 * t.sin(), 1.7, 6.0 - 3.0 * (0.4 * t).sin())
+            scene.camera = gfx3d.camera(
+                eye,
+                gfx3d.v3(0.0, 1.7, -10.0),
+                70.0,
+                w.to_float() / h.to_float(),
+            )
+            scene.time = t
+            if what == "mesh"
+                mut shown := street
+                fallen := t * 9.0 - (t * 9.0 / 14.0).floor() * 14.0
+                for size in [1.0, 2.0]
+                    shown.push(gfx3d.Instance(
+                        mesh: mesh,
+                        at: gfx3d.v3(eye.x, eye.y - fallen * size, eye.z),
+                        color: 0xa8b8c8,
+                        scale: gfx3d.v3(size, size, size),
+                        alpha: 0.42 / size,
+                        casts: false,
+                    ))
+                scene.items = shown
+            start := time.mono_ns()
+            if targets.len() == 3 and walls.len() < frames
+                r.render_shared(scene, w, h, targets[f % 3], ahead: true)?
+            else
+                r.render_to(scene, w, h, dst)?
+            took := (time.mono_ns() - start).to_float() / 1000000.0
+            settled = settled or (time.mono_ns() - begun).to_float() / 1000000.0 >= 3000.0
+            if settled
+                walls.push(took)
+                if times := r.timings()
+                    gpus.push(times.gpu_ms else 0.0)
+                    drawn = (times.draws, times.triangles)
+            f += 1
+        pixels := [dst.offset(at).read() for at in 0..w * h * 4]
+        save(image.Image(width: w, height: h, pixels: bytes.from_list(pixels)))
+    print("{r.backend()}: {what}, {scene.rain_drops()} streaks, {w}x{h}, {frames} frames{if ahead then ", overlapping" else ""}")
+    card := if gpus.len() > 0 then gpus.sum() / gpus.len().to_float() else 0.0
+    print("{drawn.0} draws, {drawn.1} triangles")
+    print("card {card:.2} ms; frame on the clock: middle {ranked(walls, 0.5):.2} ms, worst 1 in 20 {ranked(walls, 0.95):.2}")

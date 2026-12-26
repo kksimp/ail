@@ -1,0 +1,263 @@
+## Grass (std.gfx3d.95) on rolling ground, for pictures and timings:
+##   grass.ail W H VIEW [words]
+## VIEW is how far the camera stands from the meadow's middle (5, 30, 100).
+## Words: `none` (no grass), `wind`, `shadows` (with posts and a slab that cast them), `fog`, `graded`,
+## `densityN`, `reachN`, `nearN` (every blade up to N m), `thinN` (thinned again from N m on), `pointsN` (9, 5 or 3), `walk` (120 frames walking,
+## prints the largest change between frames), `save` (writes grass-VIEW.png), `tuftsN` (0 to 1), `floorN` (0: the ground stays as drawn), `ahead` (Metal:
+## 240 frames into shared surfaces, each recorded while the card draws the one before, as a game in a window
+## does; prints the middle frame's time on the clock).
+## `long` (2,000 frames of a still view, not eight: prints the middle, the slowest 1% and every
+## frame of over 1.5 times the middle on the card, with where in the frame it was slow).
+## `feetN` (the share of low blades at the feet), `kinds` (a `growth` picture that
+## says what the field says: the same blades, read from it), `mixed` (one that is dry in spots).
+## `snowN` (0 to 1) lays snow. `lush` is the tall green meadow of growth.ail's `green lush`.
+## Prints the blades and points sent and the frame's times.
+use std.env
+use std.fs
+use std.gfx3d
+use std.gfx3d.metal
+use std.gfx3d.render
+use std.image
+use std.image.png
+use std.time
+
+## The side of the meadow and the points of its ground along a side.
+SIDE := 256.0
+ACROSS := 129
+
+fn hill(x float, z float) float
+    2.5 * (x * 0.05).sin() * (z * 0.04).cos() + 0.6 * (x * 0.21 + z * 0.17).sin()
+
+fn land(heights List[float]) gfx3d.Mesh
+    mut positions := List[float]()
+    mut normals := List[float]()
+    mut indices := List[int]()
+    cell := SIDE / (ACROSS - 1).to_float()
+    for z in 0..ACROSS
+        for x in 0..ACROSS
+            positions.extend([x.to_float() * cell, heights[z * ACROSS + x], z.to_float() * cell])
+            left := heights[z * ACROSS + (x - 1).max(0)]
+            right := heights[z * ACROSS + (x + 1).min(ACROSS - 1)]
+            back := heights[(z - 1).max(0) * ACROSS + x]
+            front := heights[(z + 1).min(ACROSS - 1) * ACROSS + x]
+            n := gfx3d.v3(left - right, 2.0 * cell, back - front).unit()
+            normals.extend([n.x, n.y, n.z])
+    for z in 0..ACROSS - 1
+        for x in 0..ACROSS - 1
+            a := z * ACROSS + x
+            indices.extend([a, a + ACROSS, a + 1, a + 1, a + ACROSS, a + ACROSS + 1])
+    gfx3d.Mesh(positions: positions, normals: normals, indices: indices)
+
+fn number(word str, name str) float?
+    if not word.starts_with(name)
+        return none
+    word.slice(name.len(), word.len()).to_float()
+
+fn main() !
+    args := env.args()
+    w := args[0].to_int()?
+    h := args[1].to_int()?
+    view := args[2].to_float()?
+    words := args.slice(3, args.len())
+    cell := SIDE / (ACROSS - 1).to_float()
+    heights := [
+        hill((i % ACROSS).to_float() * cell, (i / ACROSS).to_float() * cell)
+        for i in 0..ACROSS * ACROSS
+    ]
+    mut r := render.open()
+    ground_mesh := r.add_mesh(land(heights))
+    ground := r.add_ground(gfx3d.ground(heights, ACROSS, SIDE))
+    mut field := gfx3d.Grass(ground: ground, at: gfx3d.v3(0.0, 0.0, 0.0))
+    mut light := gfx3d.Light(dir: gfx3d.v3(-0.4, -0.8, 0.45), ambient: 0.35, diffuse: 0.9)
+    mut scene := gfx3d.Scene(
+        camera: gfx3d.camera(
+            gfx3d.v3(0.0, 0.0, 0.0),
+            gfx3d.v3(0.0, 0.0, 1.0),
+            60.0,
+            w.to_float() / h.to_float(),
+        ),
+        items: [gfx3d.Instance(mesh: ground_mesh, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x55752f)],
+        light: light,
+        background: 0x9fc4e8,
+    )
+    mut grassy := true
+    mut walk := false
+    mut save := false
+    mut long := false
+    mut ahead := false
+    mut grown := ""
+    for word in words
+        if word == "none"
+            grassy = false
+        elif word == "wind"
+            scene.wind = gfx3d.v3(0.8, 0.0, 0.3)
+        elif word == "shadows"
+            light.shadows = true
+        elif word == "fog"
+            scene.fog = gfx3d.Fog(color: 0x9fc4e8, density: 0.008)
+        elif word == "graded"
+            scene.grade = gfx3d.Grade()
+        elif word == "walk"
+            walk = true
+        elif word == "save"
+            save = true
+        elif word == "long"
+            long = true
+        elif word == "ahead"
+            ahead = true
+        elif word == "lush"
+            field.height = 0.36
+            field.width = 0.018
+            field.root = 0x355c12
+            field.tip = 0x98c838
+            field.far = 0x6d9428
+            field.bend = 1.8
+            field.through = 0.9
+            field.tufts = 0.0
+            scene.items[0].color = 0x6d9428
+        elif word == "kinds" or word == "mixed"
+            grown = word
+        elif v := number(word, "snow")
+            scene.snow_cover = v
+        elif v := number(word, "feet")
+            field.feet = v
+        elif v := number(word, "density")
+            field.density = v
+        elif v := number(word, "reach")
+            field.reach = v
+        elif v := number(word, "points")
+            field.points = v.to_int()
+        elif v := number(word, "detail")
+            field.detail = v
+        elif v := number(word, "tufts")
+            field.tufts = v
+        elif v := number(word, "floor")
+            # 0 leaves the ground as it is drawn (std.gfx3d.115).
+            field.floor = v
+        elif v := number(word, "thin")
+            field.thin_from = v
+        elif v := number(word, "near")
+            field.near = v
+    if grown != ""
+        # Half a unit a pixel (std.gfx3d.132).
+        mut px := List[u8]()
+        for z in 0..512
+            for x in 0..512
+                n := (x.to_float() * 0.155).sin() * (z.to_float() * 0.135).cos()
+                dry := if grown == "mixed" then (n * 2.0).max(0.0).min(1.0) else 0.0
+                for v in [0.3 + 0.7 * dry, 1.0 - 0.65 * dry, dry, 1.0 - 0.2 * dry]
+                    px.push((v * 255.0).round().to_int().to_u8())
+        growth := image.image(512, 512, bytes.from_list(px))?
+        r.set_ground(ground, gfx3d.ground(heights, ACROSS, SIDE, growth: growth))
+    scene.light = light
+    if grassy
+        scene.grass = [field]
+    mid := SIDE / 2.0
+    if light.shadows
+        # Things to cast shadows on the grass: posts and a slab in the air.
+        post := r.add_mesh(gfx3d.box(0.5, 4.0, 0.5))
+        slab := r.add_mesh(gfx3d.box(5.0, 0.3, 5.0))
+        for n in 0..5
+            px := mid - 6.0 + n.to_float() * 3.0
+            pz := mid - 3.0 + (n % 2).to_float() * 2.0
+            scene.items.push(gfx3d.Instance(
+                mesh: post,
+                at: gfx3d.v3(px, hill(px, pz) + 2.0, pz),
+                color: 0x8a6f4d,
+            ))
+        scene.items.push(gfx3d.Instance(
+            mesh: slab,
+            at: gfx3d.v3(mid + 2.0, hill(mid, mid) + 4.0, mid - 8.0),
+            color: 0x8a8a8a,
+        ))
+    if ahead
+        mut targets := List[metal.Shared]()
+        for _ in 0..3
+            if target := r.shared(w, h)
+                targets.push(target)
+        if targets.len() < 3
+            print("grass: no shared surfaces on {r.backend()}")
+            return
+        eye := gfx3d.v3(mid, hill(mid, mid - view) + 1.7, mid - view)
+        scene.camera = gfx3d.camera(
+            eye,
+            gfx3d.v3(mid, hill(mid, mid) + 0.3, mid),
+            60.0,
+            w.to_float() / h.to_float(),
+        )
+        r.prepare(scene, w, h)?
+        mut spans := List[int]()
+        for f in 0..240
+            scene.time = f.to_float() / 60.0
+            start := time.mono_ns()
+            r.render_shared(scene, w, h, targets[f % 3], ahead: true)?
+            if f >= 20
+                spans.push(time.mono_ns() - start)
+        spans.sort()
+        print("grass: view {view} m, {w} x {h}, backend {r.backend()}")
+        print("grass: frame on the clock: middle {spans[spans.len() / 2].to_float() / 1000000.0} ms, slowest tenth from {spans[spans.len() * 9 / 10].to_float() / 1000000.0} ms")
+        return
+    # As a game does before its first frame: the pipelines of the scene's
+    # effects are made now, not one a frame while frames are timed.
+    r.prepare(scene, w, h)?
+    frames := if walk then 120 elif long then 2000 else 8
+    mut told := List[gfx3d.Timings]()
+    mut before := List[u8]()
+    mut most := 0.0
+    mut cpu := 0.0
+    mut gpu := 0.0
+    mut timed := 0
+    mut blades := 0
+    mut points := 0
+    mut px := List[u8]()
+    for f in 0..frames
+        step := if walk then f.to_float() * 0.05 else 0.0
+        eye_x := mid - step
+        eye_z := mid - view - step
+        eye := gfx3d.v3(eye_x, hill(eye_x, eye_z) + 1.7, eye_z)
+        scene.camera = gfx3d.camera(
+            eye,
+            gfx3d.v3(mid, hill(mid, mid) + 0.3, mid),
+            60.0,
+            w.to_float() / h.to_float(),
+        )
+        scene.time = f.to_float() / 60.0
+        px = r.render(scene, w, h)?.pixels.to_list()
+        if times := r.timings()
+            if f >= 2
+                cpu += times.cpu_ms
+                gpu += times.gpu_ms else 0.0
+                timed += 1
+            if long and f >= 100
+                told.push(times)
+            blades = times.blades
+            points = times.blade_points
+        if walk and before.len() == px.len()
+            mut sum := 0
+            for i in 0..px.len()
+                sum += (px[i].to_int() - before[i].to_int()).abs()
+            most = most.max(sum.to_float() / px.len().to_float())
+        before = px
+    print("grass: view {view} m, {w} x {h}, backend {r.backend()}")
+    print("grass: {blades} blades sent as {points} points")
+    if timed > 0
+        print("grass: cpu {cpu / timed.to_float()} ms, card {gpu / timed.to_float()} ms a frame")
+    if long and told.len() > 0
+        mut cards := [t.gpu_ms else 0.0 for t in told]
+        mut hands := [t.cpu_ms for t in told]
+        cards.sort()
+        hands.sort()
+        half := told.len() / 2
+        last := told.len() * 99 / 100
+        print("grass: long: card middle {cards[half]:.3} ms, slowest 1% from {cards[last]:.3}, slowest {cards[told.len() - 1]:.3}; cpu middle {hands[half]:.3} ms, slowest 1% from {hands[last]:.3}")
+        for n, t in told.enumerate()
+            card := t.gpu_ms else 0.0
+            if card > cards[half] * 1.5
+                print("grass: slow frame {n + 100}: card {card:.2} ms = shadows {(t.shadows_ms else 0.0):.2}, solid {(t.opaque_ms else 0.0):.2}, see-through {(t.see_through_ms else 0.0):.2}, copy {(t.copy_ms else 0.0):.2}; cpu {t.cpu_ms:.2}")
+    if walk
+        print("grass: largest mean change between frames {most} of 255")
+    if save
+        fs.write_bytes(
+            "grass-{view.to_int()}.png",
+            png.encode(image.image(w, h, bytes.from_list(px))?)?,
+        )?
