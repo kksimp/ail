@@ -64,8 +64,9 @@ Grass in Ghost of Tsushima"), written from the talk; no code is ported.
   list of triangles a square 2.6 ms, and as one indexed list 1.2 ms, where
   the same strips with none of the blade's sums took 3.6 ms. The chip pays
   for each tiny instance, not for the sums or the pixels. An RTX 3070 draws
-  the strips in 1 ms at 2560 by 1440; Vulkan keeps them, with the indexed
-  list behind `AIL_3D_GRASS_DRAW=indexed` until both are timed there.
+  either in the same time (the default field 0.9 ms at 2560 by 1440, strips
+  1.70 ms a frame and the indexed list 1.72), so Vulkan draws the indexed
+  list too and there is one way.
 - **Thinned once more from 25 units on (`thin_from`)**: a blade under a
   pixel wide is worth less than its cost, and the picture holds.
 - **The mean colour of a patch does not change with distance.** Without

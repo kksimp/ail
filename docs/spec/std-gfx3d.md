@@ -2420,8 +2420,7 @@ units, 5 within `GRASS_MID` (40) and 3 beyond, less where `Grass.points` or
 `detail` says so. `Timings.blades` and `blade_points` count what was sent
 (`grass_sent`). A GPU makes each blade in its vertex shader from the frame's
 floats (`scene.grass_block`) and the grounds' words (`ground_words`), one
-draw a square (on Metal one indexed list of triangles; on Vulkan a strip an
-instance, or the indexed list with `AIL_3D_GRASS_DRAW=indexed`), solid, before the scene's items. At most `GRASS_FIELDS` (20)
+draw a square, all its blades one indexed list of triangles, solid, before the scene's items. At most `GRASS_FIELDS` (20)
 fields are drawn. Blades are thinner than a pixel, so the renderers agree
 in the mean colour of a block of pixels and not pixel by pixel. *(ADR 1807)*
 
