@@ -610,7 +610,10 @@ fn mesh_fragment(
             and not veiled
         lamps.cones_at = cones_member(lamps, veiled)
         lamps.many = (extras & gfx3d.EXTRA_MANY) != 0
-        lamps.many_at = lamps.cones_at + (if lamps.cones then 1 else 0)
+        # Clouds that take the sun (std.gfx3d.124), after the cones.
+        lamps.cloudy = (extras & gfx3d.EXTRA_CLOUDS) != 0
+        lamps.cloud_at = lamps.cones_at + (if lamps.cones then 1 else 0)
+        lamps.many_at = lamps.cloud_at + (if lamps.cloudy then 1 else 0)
         # Rings are in puddles and on water.
         lamps.rings = (extras & gfx3d.EXTRA_RINGS) != 0
             and (extras & gfx3d.EXTRA_WET) != 0
@@ -725,7 +728,14 @@ fn mesh_fragment(
     if lamps.many
         # The rest of the block, in fours of floats: `gfx3d.many_block`.
         m.op(71, [lamps.many_t, 6, 16])
-        m.op(72, [lamps.frame_t, lamps.many_at, 35, 2560])
+        m.op(72, [lamps.frame_t, lamps.many_at, 35, 2608])
+    if lamps.cloudy
+        # Three vectors of the block, `Scene.cloud_block`, and the clouds'
+        # picture at set 1, binding 11.
+        m.op(71, [lamps.cloud_t, 6, 16])
+        m.op(72, [lamps.frame_t, lamps.cloud_at, 35, 2560])
+        m.op(71, [lamps.cloud, 34, 1])
+        m.op(71, [lamps.cloud, 33, 11])
     if lit
         decorate_lamps(mut m, lamps)
         # The normal and roughness maps: binding 0 of sets 2 and 3.
@@ -788,6 +798,8 @@ fn mesh_fragment(
         m.op(59, [flat_v4, coord, 1])
     if lamps.glassy
         m.op(59, [sampled_ptr, glass, 0])
+    if lamps.cloudy
+        m.op(59, [sampled_ptr, lamps.cloud, 0])
     if lamps.glassy and not veiled
         m.op(59, [flat_v4, coord, 1])
         m.op(59, [sampled_ptr, deep, 0])
@@ -809,6 +821,8 @@ fn mesh_fragment(
         m.op(59, [lamps.f_v3, lamps.mirrored, 7])
         m.op(59, [lamps.f_v3, lamps.glow, 7])
         m.op(59, [lamps.f_v3, lamps.bounced, 7])
+        if lamps.cloudy
+            m.op(59, [lamps.f_float, lamps.cloud_kept, 7])
         if lamps.material
             m.op(59, [lamps.f_v3, lamps.tinted, 7])
         if lamps.glassy
@@ -1405,6 +1419,18 @@ fn mesh_fragment(
             y := emit(mut m, 81, b.float_t, [emit(mut m, 61, b.v4, [flags]), 1])
             on := emit(mut m, 186, d.bool_t, [y, b.zero])
             share = emit(mut m, 169, b.float_t, [on, share, b.one])
+        added = emit(mut m, 133, b.float_t, [lambert, share])
+    if lamps.cloudy
+        share = emit(mut m, 133, b.float_t, [share, cloud_left(
+            mut m,
+            b,
+            d,
+            lamps,
+            glsl,
+            v2,
+            sampled_t,
+            lambert,
+        )])
         added = emit(mut m, 133, b.float_t, [lambert, share])
     sun := emit(mut m, 61, b.v3, [in_sun])
     mut ambient := emit(mut m, 61, b.v3, [in_ambient])
@@ -2252,6 +2278,14 @@ struct Lamps
     water_n int = 0
     waterc List[int] = []
     glass_at int = 0
+    ## Clouds (std.gfx3d.124): whether the shader has them, which member of the
+    ## block they are and its type, their picture, and what they leave of the
+    ## sun (a variable).
+    cloudy bool = false
+    cloud_at int = 0
+    cloud_t int = 0
+    cloud int = 0
+    cloud_kept int = 0
     glass_rgb int = 0
     glass_much int = 0
     glass_t int = 0
@@ -2411,6 +2445,9 @@ fn lamp_ids(mut m Module) Lamps
         pudc: [m.id() for _ in 0..15],
         pudi: [m.id() for _ in 0..10],
         ringc: [m.id() for _ in 0..11],
+        cloud_t: m.id(),
+        cloud: m.id(),
+        cloud_kept: m.id(),
         water_t: m.id(),
         water_n: m.id(),
         waterc: [m.id() for _ in 0..12],
@@ -2536,8 +2573,12 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
         # After those: at 1824, a vector for each lamp.
         m.op(28, [l.cones_t, b.v4, l.count])
         members.push(l.cones_t)
+    if l.cloudy
+        # After those: at 2560.
+        m.op(28, [l.cloud_t, b.v4, l.nth[3]])
+        members.push(l.cloud_t)
     if l.many
-        # Last: at 2560, as many fours as the buffer holds. OpTypeRuntimeArray
+        # Last: at 2608, as many fours as the buffer holds. OpTypeRuntimeArray
         # is 29.
         m.op(29, [l.many_t, b.v4])
         members.push(l.many_t)
@@ -3074,6 +3115,68 @@ fn glass_behind(mut m Module, b Base, d Depth, l Lamps, inside int, gap int, far
         [l.glassc[3], far],
     )])
     emit(mut m, 167, d.bool_t, [inside, emit(mut m, 186, d.bool_t, [gap, least])])
+
+## The share of the sun that clouds leave to the fragment (std.gfx3d.124,
+## gfx3d.Scene.cloud_block): 1 where there are none, where it is above them, and
+## where the surface faces away from the sun, without a look at their picture.
+fn cloud_left(
+    mut m Module,
+    b Base,
+    d Depth,
+    l Lamps,
+    glsl int,
+    v2 int,
+    sampled_t int,
+    lambert int,
+) int
+    mut fours := List[int]()
+    for k in 0..3
+        fours.push(emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [
+            l.frame,
+            l.nth[l.cloud_at],
+            l.nth[k],
+        ])]))
+    first := emit(mut m, 81, b.float_t, [fours[2], 0])
+    whole := emit(mut m, 81, b.float_t, [fours[2], 1])
+    much := emit(mut m, 81, b.float_t, [fours[2], 2])
+    height := emit(mut m, 81, b.float_t, [fours[2], 3])
+    spot := emit(mut m, 61, b.v3, [l.in_world])
+    m.op(62, [l.cloud_kept, b.one])
+    # OpFOrdGreaterThan 186, OpFOrdLessThan 184, OpLogicalAnd 167.
+    lit := emit(mut m, 167, d.bool_t, [
+        emit(mut m, 186, d.bool_t, [lambert, b.zero]),
+        emit(mut m, 186, d.bool_t, [much, b.zero]),
+    ])
+    under := emit(mut m, 184, d.bool_t, [emit(mut m, 81, b.float_t, [spot, 1]), height])
+    on := emit(mut m, 167, d.bool_t, [lit, under])
+    work := m.id()
+    done := m.id()
+    m.op(247, [done, 0])
+    m.op(250, [on, work, done])
+    m.op(248, [work])
+    # OpDot 148, OpCompositeConstruct 80, OpImageSampleExplicitLod 88 at the
+    # largest copy, SmoothStep 49.
+    here := emit(mut m, 80, b.v4, [spot, b.one])
+    over := emit(mut m, 80, v2, [
+        emit(mut m, 148, b.float_t, [here, fours[0]]),
+        emit(mut m, 148, b.float_t, [here, fours[1]]),
+    ])
+    shape := emit(mut m, 88, b.v4, [emit(mut m, 61, sampled_t, [l.cloud]), over, 2, b.zero])
+    thick := emit(mut m, 12, b.float_t, [glsl, 49, first, whole, emit(
+        mut m,
+        81,
+        b.float_t,
+        [shape, 0],
+    )])
+    m.op(62, [l.cloud_kept, emit(mut m, 131, b.float_t, [b.one, emit(
+        mut m,
+        133,
+        b.float_t,
+        [much, thick],
+    )])])
+    m.op(249, [done])
+    m.op(248, [done])
+    emit(mut m, 61, b.float_t, [l.cloud_kept])
 
 ## Which member of the frame's block the rain's three vectors are
 ## (std.gfx3d.85): after the puddles' and the mirrored frame's.

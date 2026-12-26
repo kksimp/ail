@@ -1120,6 +1120,9 @@ pub struct Scene
     ## How that wind gusts: how fast, how far apart, and how much of the push
     ## comes and goes (std.gfx3d.42); `none` is `Gusts()`.
     pub gusts Gusts? = none
+    ## Clouds that drift over the land and take the sun from what is under
+    ## them (std.gfx3d.124).
+    pub clouds Clouds? = none
 
 ## The line of sight through each place of the view (std.gfx3d.56): through
 ## `x`, `y`, each from -1 at the left and bottom to 1, it is the first plus `x`
@@ -1536,6 +1539,8 @@ pub EXTRA_DITHER := 1048576
 ## Water with foam, a wind of its own or the frame mirrored (std.gfx3d.120).
 ## Only the shader of the veils holds its code.
 pub EXTRA_WATER := 33554432
+## Clouds that take the sun (std.gfx3d.124).
+pub EXTRA_CLOUDS := 67108864
 
 ## What `Scene.item_uses` finds: some item needs the lamps' shaders, some
 ## item's texture is also in patches (std.gfx3d.66), some item is a cut-out.
@@ -1610,6 +1615,8 @@ pub fn Scene.lit_extras(self, uses int? = none) int
         out += EXTRA_MANY
     if self.watery()
         out += EXTRA_WATER
+    if self.clouded()
+        out += EXTRA_CLOUDS
     out
 
 ## Whether a veil is water in one of the ways of std.gfx3d.120.
@@ -2202,6 +2209,7 @@ pub fn Scene.needs_lamps(self, uses int? = none) bool
         or (self.sky and self.environment != none)
         or self.fog != none
         or self.grade != none
+        or self.clouded()
         or ((uses else self.item_uses()) & ITEMS_LIT) != 0
 
 ## How an item that names it is drawn soft and see-through (std.gfx3d.68).
@@ -2483,6 +2491,123 @@ pub fn Scene.water_block(self, now Mat4, w int, h int) List[float]
 
 ## How many times larger than the texture its patches are (std.gfx3d.66).
 pub PATCH_SPAN := 8.0
+
+# ---- The shadows of clouds (std.gfx3d.124) ----
+
+## The clouds over a scene, by the shadow they throw (std.gfx3d.124).
+pub struct Clouds
+    ## The clouds' pattern: the handle of a texture made by
+    ## `gfx3d.cloud_picture`, or of any picture that repeats, whose red says
+    ## where cloud comes first.
+    pub picture int
+    ## The share of the land under cloud, 0 to 1.
+    pub cover float = 0.5
+    ## The share of the sun that the middle of a cloud takes, 0 to 1.
+    pub shadow float = 0.7
+    ## How soft a cloud's edge is: the share of the pattern it lies over.
+    pub soft float = 0.25
+    ## How far apart the pattern repeats.
+    pub size float = 800.0
+    ## How high the clouds lie. Nothing above them is in their shadow.
+    pub height float = 500.0
+    ## How many times faster than `Scene.wind` they drift.
+    pub speed float = 1.0
+    ## How far they have been moved besides: for a wind that changes, set
+    ## `speed` to 0 and add the way they went to this in each frame.
+    pub moved Vec3? = none
+
+## The least height of the sun, as the sine of its angle, by which the shadow
+## of a cloud is laid out: a lower one would throw it over the horizon.
+CLOUD_LOW := 0.1
+
+## Whether clouds take some of the scene's sun (std.gfx3d.124).
+pub fn Scene.clouded(self) bool
+    c := self.clouds else return false
+    c.shadow > 0.0 and c.cover > 0.0 and c.size > 0.0 and self.light.dir.y < 0.0
+
+## The clouds as the renderers take them, twelve numbers (std.gfx3d.124): the
+## first two fours give the place (u, v) of the picture over a point `p` of
+## the scene as `p.x * x + p.y * y + p.z * z + w`, along the sun's way down
+## to it; then the values of the picture where cloud starts and where it is
+## whole, how much of the sun that takes, and the clouds' height. Zeros without
+## clouds or when the picture is not there (`ready`).
+pub fn Scene.cloud_block(self, ready bool = true) List[float]
+    c := self.clouds else return [0.0 for _ in 0..12]
+    if not ready or not self.clouded()
+        return [0.0 for _ in 0..12]
+    down := self.light.dir.unit()
+    steep := (0.0 - down.y).max(CLOUD_LOW)
+    wind := self.wind else v3(0.0, 0.0, 0.0)
+    way := self.time * c.speed
+    moved := c.moved else v3(0.0, 0.0, 0.0)
+    # From the point up against the sun's way to the clouds' height.
+    u := 0.0 - down.x / steep * c.height - wind.x * way - moved.x
+    v := 0.0 - down.z / steep * c.height - wind.z * way - moved.z
+    per := 1.0 / c.size
+    soft := c.soft.max(0.001).min(1.0)
+    first := (1.0 - c.cover.min(1.0)) * (1.0 + soft) - soft
+    [
+        per,
+        down.x / steep * per,
+        0.0,
+        u * per - (u * per).floor(),
+        0.0,
+        down.z / steep * per,
+        per,
+        v * per - (v * per).floor(),
+        first,
+        first + soft,
+        c.shadow.min(1.0),
+        c.height,
+    ]
+
+## A picture of clouds for `Clouds.picture`, `side` by `side` pixels
+## (std.gfx3d.124): lumps of five sizes that go on across its edges. Each of
+## its greys is as common as the next, so that the share `cover` of it lies
+## above `1 - cover`. The same `seed` gives the same clouds.
+pub fn cloud_picture(seed int = 1, side int = 256) image.Image
+    requires side >= 16 and side <= TEXTURE_SIZE
+    mut sums := List[float]()
+    for y in 0..side
+        for x in 0..side
+            mut sum := 0.0
+            mut lumps := 4
+            mut weight := 0.5161
+            for k in 0..5
+                sum += cloud_lump(x, y, side, lumps, seed + k * 17) * weight
+                lumps = lumps * 2
+                weight = weight * 0.5
+            sums.push(sum)
+    # How many pixels lie under each of 4096 values: a pixel's rank is its grey.
+    mut under := [0 for _ in 0..4097]
+    for s in sums
+        under[(s * 4095.0).to_int().max(0).min(4095) + 1] += 1
+    for k in 1..4097
+        under[k] += under[k - 1]
+    whole := side * side
+    mut out := List[u8]()
+    for s in sums
+        k := (s * 4095.0).to_int().max(0).min(4095)
+        grey := ((under[k] + under[k + 1]) * 255 / (2 * whole)).to_u8()
+        out.extend([grey, grey, grey, 255.to_u8()])
+    image.Image(width: side, height: side, pixels: bytes.from_list(out))
+
+## Smooth noise from 0 to 1 at the pixel `x`, `y` of a picture with `lumps`
+## lumps across that go on at its edges.
+fn cloud_lump(x int, y int, side int, lumps int, seed int) float
+    cx := x * lumps / side
+    cy := y * lumps / side
+    fx := (x * lumps % side).to_float() / side.to_float()
+    fy := (y * lumps % side).to_float() / side.to_float()
+    sx := fx * fx * (3.0 - 2.0 * fx)
+    sy := fy * fy * (3.0 - 2.0 * fy)
+    nx := (cx + 1) % lumps
+    ny := (cy + 1) % lumps
+    a := sky_speck(cx, cy, seed)
+    b := sky_speck(nx, cy, seed)
+    c := sky_speck(cx, ny, seed)
+    d := sky_speck(nx, ny, seed)
+    (a + (b - a) * sx) * (1.0 - sy) + (c + (d - c) * sx) * sy
 
 ## `patches` as the renderers take it: one of 256 steps from 0 to 1, and 0
 ## for an item with no texture of its own to take them from.

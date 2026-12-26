@@ -64,7 +64,7 @@ pub error struct MetalError "{self.why}"
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; float4 lots; float4 water[8]; float4 now[6]; };
+    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; float4 lots; float4 water[8]; float4 now[6]; float4 clouds[3]; };
     struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
     struct Skin \{ float4 joints; float4 weights; };
     struct Bent \{ float4 at; float3 n; };
@@ -438,7 +438,8 @@ SHADERS := """
                            texturecube<float> around [[texture(8)]],
                            texture2d<float> behind [[texture(9)]],
                            texture2d<float> was [[texture(10)]],
-                           texture2d<float> was_deep [[texture(11)]]) \{
+                           texture2d<float> was_deep [[texture(11)]],
+                           texture2d<float> cloud [[texture(13)]]) \{
         float4 sampled = picture.sample(smooth, in.uv);
         float3 n = normalize(in.n);
         float cut = in.mat.w;
@@ -661,6 +662,12 @@ SHADERS := """
                 for (int i = -1; i <= 1; i++)
                     seen += near <= map.read(uint2(clamp(x + i, ends.x, ends.z), clamp(y + j, ends.y, ends.w))) ? across[i + 1] * down[j + 1] : 0.0;
             share = seen * 0.25;
+        }
+        // Clouds take some of the sun (std.gfx3d.124), all in one read.
+        if ((fx_set & 67108864) != 0 && lambert > 0.0 && f.clouds[2].z > 0.0 && in.world.y < f.clouds[2].w) \{
+            float4 here = float4(in.world, 1.0);
+            float2 over = float2(dot(here, f.clouds[0]), dot(here, f.clouds[1]));
+            share *= 1.0 - f.clouds[2].z * smoothstep(f.clouds[2].x, f.clouds[2].y, cloud.sample(smooth, over, level(0.0)).r);
         }
         // A sky's light: less of it from below (std.gfx3d.44).
         lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share);
@@ -1664,7 +1671,7 @@ SHADERS := """
     }
     """
 
-FRAME_FLOATS := 292
+FRAME_FLOATS := 304
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
@@ -1702,7 +1709,7 @@ struct Coming
 ## draws any frame correctly, and those a set of pipelines is told apart by.
 ## Cut-outs are not among them: a solid item with no cut-off has its own
 ## pipeline already.
-FX_FULL := 131071 + gfx3d.EXTRA_CURVES + gfx3d.EXTRA_DITHER + gfx3d.EXTRA_WATER
+FX_FULL := 131071 + gfx3d.EXTRA_CURVES + gfx3d.EXTRA_DITHER + gfx3d.EXTRA_WATER + gfx3d.EXTRA_CLOUDS
 FX_TOLD := FX_FULL - 256
 
 ## The mesh pipelines whose shader has the code of only the effects in `mask`
@@ -2213,7 +2220,7 @@ fn pipeline(
     covered bool = false,
     whole bool = false,
     veil bool = false,
-    effects int = 43122687,
+    effects int = 110231551,
 ) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
     vf := msg1(library, "newFunctionWithName:", ns_string(vertex))
@@ -3271,6 +3278,7 @@ fn frame_values(
     glass List[float] = [],
     glass_w int = 1,
     glass_h int = 1,
+    cloudy bool = false,
 ) List[float]
     mut block := List[float]()
     block.extend((vp else scene.camera.view_proj).m)
@@ -3331,7 +3339,17 @@ fn frame_values(
     block.extend([if scene.many() then 1.0 else 0.0, 0.0, 0.0, 0.0])
     # Water (std.gfx3d.120).
     block.extend(scene.water_block(vp else scene.camera.view_proj, glass_w, glass_h))
+    # Clouds (std.gfx3d.124).
+    block.extend(scene.cloud_block(ready: cloudy))
     block
+
+## Which of `textures` is the picture of the scene's clouds (std.gfx3d.124), 0
+## without clouds or while it is not there.
+fn Metal.cloud_at(self, scene gfx3d.Scene) int
+    c := scene.clouds else return 0
+    if scene.clouded() and c.picture >= 0 and c.picture + 1 < self.textures.len()
+        return c.picture + 1
+    0
 
 ## Copies the frame's instance records to a buffer the GPU reads.
 fn Metal.hold_records(mut self, records List[u8]) ! MetalError
@@ -4213,6 +4231,8 @@ fn Metal.start_main(self, enc int, scene gfx3d.Scene)
         if self.glass_deep != 0 then self.glass_deep else self.textures[0],
         11,
     )
+    # The clouds' picture (std.gfx3d.124), or anything.
+    msg2(enc, "setFragmentTexture:atIndex:", self.textures[self.cloud_at(scene)], 13)
     values := lamp_values(self.lamps_now)
     unsafe
         lamp_block := pool_take(self.spare, values.len() * 4)
@@ -4791,6 +4811,7 @@ fn Metal.run(
                     glass: mirror,
                     glass_w: w,
                     glass_h: h,
+                    cloudy: self.cloud_at(scene) != 0,
                 ))
                 msg3(enc, "setVertexBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 3)
                 msg3(enc, "setFragmentBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 0)

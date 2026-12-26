@@ -1,0 +1,97 @@
+## Shadows of clouds that drift over the land (std.gfx3d.124).
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn green(c int) int
+    (c >> 16) & 255
+
+## How many of the pixels of `a` are darker than those of `b` by more than 4,
+## and how many brighter.
+fn darker(a image.Image, b image.Image)(int, int)
+    mut less := 0
+    mut more := 0
+    for y in 0..a.height
+        for x in 0..a.width
+            by := green(b.pixel(x, y)) - green(a.pixel(x, y))
+            if by > 4
+                less += 1
+            if by < -4
+                more += 1
+    (less, more)
+
+fn main() ! render.RenderError
+    # The picture: every grey as common as the next, and no seam at its edges.
+    shape := gfx3d.cloud_picture(side: 64)
+    mut over := [0, 0, 0]
+    mut seam := 0
+    for y in 0..64
+        for x in 0..64
+            for k in 0..3
+                if green(shape.pixel(x, y)) >= 64 * (k + 1)
+                    over[k] += 1
+        seam = seam.max((green(shape.pixel(0, y)) - green(shape.pixel(63, y))).abs())
+    print("greys spread evenly: {(over[0] - 3072).abs() < 60} {(over[1] - 2048).abs() < 60} {(over[2] - 1024).abs() < 60}")
+    print("goes on at its edges: {seam < 90}")
+    print("the same seed, the same clouds: {shape == gfx3d.cloud_picture(side: 64)} {shape == gfx3d.cloud_picture(seed: 2, side: 64)}")
+
+    mut r := render.software()
+    picture := r.add_texture(shape)
+    land := r.add_mesh(gfx3d.box(60.0, 1.0, 60.0))
+    tower := r.add_mesh(gfx3d.box(4.0, 30.0, 4.0))
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 45.0, 0.1), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0),
+        [gfx3d.Instance(mesh: land, at: gfx3d.v3(0.0, -0.5, 0.0), color: 0x80a060)],
+        0x000000,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 0.3, diffuse: 0.7)
+    plain := r.render(scene, 100, 100)?
+    print("without clouds: {scene.clouded()} {scene.cloud_block().all(|v| v == 0.0)} {scene.lit_extras() & gfx3d.EXTRA_CLOUDS}")
+    scene.clouds = gfx3d.Clouds(picture: picture, size: 50.0, height: 20.0)
+    print("with them: {scene.clouded()} {scene.needs_lamps()} {(scene.lit_extras() & gfx3d.EXTRA_CLOUDS) != 0}")
+    half := r.render(scene, 100, 100)?
+    n, brighter := darker(half, plain)
+    print("half the land is shaded: {n > 3500} {n < 7500}, none is brighter: {brighter == 0}")
+
+    # Full cover takes `shadow` of the sun everywhere: 0.3 + 0.7 * 0.3 of 160.
+    scene.clouds = gfx3d.Clouds(picture: picture, size: 50.0, height: 20.0, cover: 1.0)
+    grey := r.render(scene, 100, 100)?
+    print("in full sun {green(plain.pixel(50, 50))}, under full cover {green(grey.pixel(50, 50))} {green(grey.pixel(20, 70))}")
+    scene.clouds = gfx3d.Clouds(picture: picture, cover: 0.0)
+    print("no cover: {scene.clouded()} {r.render(scene, 100, 100)? == plain}")
+
+    # The wind moves them; a whole pattern later they are where they were.
+    scene.clouds = gfx3d.Clouds(picture: picture, size: 50.0, height: 20.0)
+    scene.wind = gfx3d.v3(5.0, 0.0, 0.0)
+    scene.time = 4.0
+    moved := r.render(scene, 100, 100)?
+    scene.time = 10.0
+    round := r.render(scene, 100, 100)?
+    print("moved by the wind: {moved != half}, once round: {round == half}")
+    scene.time = 0.0
+    scene.clouds = gfx3d.Clouds(
+        picture: picture,
+        size: 50.0,
+        height: 20.0,
+        moved: gfx3d.v3(20.0, 0.0, 0.0),
+    )
+    print("moved by hand the same: {r.render(scene, 100, 100)? == moved}")
+
+    # A place above the clouds keeps its sun, and the sun is not taken twice in
+    # the shadow of the tower.
+    scene.items.push(gfx3d.Instance(mesh: tower, at: gfx3d.v3(0.0, 15.0, 0.0), color: 0x80a060))
+    scene.clouds = gfx3d.Clouds(picture: picture, size: 50.0, height: 20.0, cover: 1.0)
+    high := r.render(scene, 100, 100)?
+    print("above the clouds {green(high.pixel(50, 50))}, below {green(high.pixel(20, 70))}")
+    scene.light.dir = gfx3d.v3(-0.6, -0.8, 0.0)
+    scene.light.shadows = true
+    both := r.render(scene, 100, 100)?
+    scene.clouds = none
+    dark := r.render(scene, 100, 100)?
+    print("in the tower's shadow {green(both.pixel(30, 50))} as without clouds {green(dark.pixel(30, 50))}")
+
+    # At night, and with a texture that is no single picture, they take none.
+    scene.clouds = gfx3d.Clouds(picture: picture)
+    scene.light.dir = gfx3d.v3(0.0, 0.5, 0.5)
+    print("the sun below: {scene.clouded()}")

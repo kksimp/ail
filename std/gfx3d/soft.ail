@@ -416,6 +416,15 @@ fn material_highlight(n gfx3d.Vec3, l gfx3d.Vec3, sight gfx3d.Vec3, rough float)
     h := l.plus(sight).unit()
     gfx3d.material_light(rough, n.dot(l), n.dot(sight), n.dot(h), l.dot(h))
 
+## The share of the sun that the clouds `block` (`Scene.cloud_block`) of the
+## picture `img` leave to the point `p` (std.gfx3d.124).
+fn cloud_left(block List[float], img image.Image, p gfx3d.Vec3) float
+    if p.y >= block[11]
+        return 1.0
+    u := p.x * block[0] + p.y * block[1] + p.z * block[2] + block[3]
+    v := p.x * block[4] + p.y * block[5] + p.z * block[6] + block[7]
+    1.0 - block[10] * gfx3d.smooth_step(block[8], block[9], smoothed(img, u, v).x)
+
 fn shade(
     light gfx3d.Light,
     item gfx3d.Instance,
@@ -444,6 +453,8 @@ fn shade(
     grain float = 0.5,
     water List[float] = [],
     level bool = false,
+    clouds List[float] = [],
+    cloudy gfx3d.Texture? = none,
 )(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
     # Light on the far side comes through by the item's `through` (std.gfx3d.55).
@@ -451,6 +462,8 @@ fn shade(
     mut lambert := light.diffuse * (if facing > 0.0 then facing else (0.0 - facing) * through)
     if map.len() > 0 and lambert > 0.0
         lambert = lambert * visible(map, slots, s, lambert)
+    if shape := cloudy
+        lambert = lambert * cloud_left(clouds, shape.levels[0], at)
     sun := rgb_of(light.sun_color)
     sky := rgb_of(light.ambient_color)
     # A sky's light: less of it from below (std.gfx3d.44).
@@ -974,6 +987,8 @@ fn fill_triangle(
     many List[float] = [],
     water List[float] = [],
     breeze (float, float, float, float, float, float) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+    clouds List[float] = [],
+    cloudy gfx3d.Texture? = none,
 )
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
@@ -1064,7 +1079,9 @@ fn fill_triangle(
                 gloss = 1.0 + (item.gloss - 1.0) * smooth
             mut at_world := gfx3d.v3(0.0, 0.0, 0.0)
             painting := if _ := painter then true else false
+            clouded := if _ := cloudy then true else false
             if light.points.len() > 0
+                or clouded
                 or item.shine > 0.0
                 or item.material()
                 or fog != none
@@ -1221,6 +1238,8 @@ fn fill_triangle(
                 cones: cones,
                 many: many,
                 grain: grain,
+                clouds: clouds,
+                cloudy: cloudy,
             )
             # A graded frame has added what the surface gives off already.
             if grade == none
@@ -1870,6 +1889,14 @@ pub fn draw_deep(
     # Water that mirrors follows the line through this frame (std.gfx3d.120).
     water := scene.mirror_block(seen, w, h) else List[float]()
     breeze := scene.water_wind()
+    # Clouds (std.gfx3d.124).
+    clouds := scene.cloud_block()
+    mut cloudy := none
+    if scene.clouded()
+        if c := scene.clouds
+            if found := picture_of(textures, c.picture)
+                if not found.cube and found.more.len() == 0
+                    cloudy = found
     cover := if scene.covered() then gfx3d.rain_slot(scene.rain_square()) else List[float]()
     mut cones := List[float]()
     if scene.coned()
@@ -1971,6 +1998,8 @@ pub fn draw_deep(
                     many: many,
                     water: water,
                     breeze: breeze,
+                    clouds: clouds,
+                    cloudy: cloudy,
                 )
     if block := creases
         occlude(mut px, depth, block, w, h)

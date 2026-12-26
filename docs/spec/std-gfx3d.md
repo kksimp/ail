@@ -900,6 +900,43 @@ fn main()
     print(scene.watery())
 ```
 
+**std.gfx3d.124** — `Scene.clouds` (`Clouds`), `none` by default, lets clouds
+take some of the sun from the land. Over a point `p` the picture `picture`, a
+texture of one picture, is read in its largest copy, smoothed and repeating,
+at `(q.x, q.z) / size`, where `q` is where the line from `p` towards the sun
+meets the height `height`, less the way the clouds have gone:
+`Scene.wind * Scene.time * speed` plus `moved`. A sun lower than a sine of 0.1
+counts as that high for this line's slope. With `e = (1 - cover) * (1 + soft) -
+soft` the cloud there is `smooth_step(e, e + soft, red)` thick, and the sun's
+light on the surface is multiplied by `1 - shadow` times that, after the
+shadow map and also without one. `cover` and `shadow` are taken as at most 1
+and `soft` as 0.001 to 1. A point at or above `height` keeps its sun.
+
+`cloud_picture(seed: 1, side: 256)` makes such a picture: `side` by `side`,
+16 to 2048, five sizes of lumps that go on across its edges, each grey as common
+as the next, so that about the share `cover` of the land is shaded.
+
+Nothing is taken when `shadow`, `cover` or `size` is not above 0, when the sun is
+below the horizon (`Scene.clouded` is then false), or while the picture is
+not there or is a texture of layers or surroundings. Lamps, the ambient light,
+particles, shafts of light (std.gfx3d.62) and the drawn sky take no notice of
+the clouds. Only shaders of such a scene hold the code (`EXTRA_CLOUDS`), and
+the veils'. A wind that changes while `speed` is not 0 moves the clouds at
+once by the time gone; a game with one adds up `moved` itself.
+*(ADR 1832)*
+
+```ail rules=std.gfx3d.124
+use std.gfx3d
+use std.gfx3d.render
+
+fn main()
+    mut r := render.software()
+    mut scene := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 40.0, 90.0), gfx3d.v3(0.0, 0.0, 0.0), 55.0, 1.0), [], 0x90b0d0)
+    scene.wind = gfx3d.v3(6.0, 0.0, 0.0)
+    scene.clouds = gfx3d.Clouds(picture: r.add_texture(gfx3d.cloud_picture()), cover: 0.4)
+    print(scene.clouded())
+```
+
 **std.gfx3d.70** — With `Scene.smoothing` set, a renderer keeps the frame it
 shows and the depths of its solid items, and the next frame of the same size
 is smoothed with it after everything else of the frame, before the overlay.
