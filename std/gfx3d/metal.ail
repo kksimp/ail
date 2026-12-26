@@ -2878,7 +2878,8 @@ fn Metal.load(mut self, meshes List[gfx3d.Mesh])
 ## Frees the buffers of an uploaded mesh and uploads `mesh` in its place; a mesh
 ## not yet uploaded is left for the next frame.
 pub fn Metal.replace(mut self, handle int, mesh gfx3d.Mesh)
-    self.land()
+    # A command buffer keeps what it draws with until it is done, so a frame
+    # under way (std.gfx3d.64) need not be waited for.
     self.lamp_keep.forget()
     if handle < 0 or handle >= self.loaded.len()
         # One on its way starts again, from the mesh it is now.
@@ -3065,7 +3066,8 @@ fn Metal.load_textures(mut self, textures List[gfx3d.Texture]) ! MetalError
 ## Frees the uploaded texture of `handle` and uploads `tex` in its place; one not
 ## yet uploaded is left for the next frame.
 pub fn Metal.replace_texture(mut self, handle int, tex gfx3d.Texture)
-    self.land()
+    # A command buffer keeps what it draws with until it is done, so a frame
+    # under way (std.gfx3d.64) need not be waited for.
     self.lamp_keep.forget()
     at := handle + 1
     if at <= 0 or at >= self.textures.len()
@@ -4894,12 +4896,6 @@ fn Metal.settle(mut self) ! MetalError
         msg0(first, "release")
     if status != 4
         return MetalError(why: "std.gfx3d.8: the frame did not complete (status {status})")
-
-## `settle` for a caller that cannot fail: the next frame's times are missing.
-fn Metal.land(mut self)
-    self.settle() else err
-        self.timings = none
-        return
 
 ## The command buffer of the frame under way, or 0 (std.gfx3d.64).
 pub fn Metal.under_way(self) int

@@ -2723,6 +2723,27 @@ fn levelled(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
     theirs := cpu.timings() else return
     print("levels of detail: {off} of 65536 pixels differ {off < 1200}; {mine.draws} draws, {mine.triangles} triangles {mine.triangles == theirs.triangles and mine.draws == 2}")
 
+## Replacing a mesh or texture on a Mac leaves a frame under way alone
+## (std.gfx3d.64): it keeps what it draws with until it is done.
+fn replacing(mut gpu render.Renderer) ! render.RenderError
+    if gpu.backend() != "metal"
+        return
+    target := gpu.shared(64, 64) else return
+    box := gfx3d.box(1.0, 1.0, 1.0)
+    mesh := gpu.add_mesh(box)
+    cam := gfx3d.camera(gfx3d.v3(2.0, 1.5, 3.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    scene := gfx3d.scene(
+        cam,
+        [gfx3d.Instance(mesh: mesh, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xffffff)],
+        0,
+    )
+    gpu.render_shared(scene, 64, 64, target, ahead: true)?
+    under := gpu.under_way()
+    gpu.update_mesh(mesh, gfx3d.box(0.5, 0.5, 0.5))?
+    print("replacing a mesh leaves the frame under way: {under != 0 and gpu.under_way() == under}")
+    gpu.render_shared(scene, 64, 64, target)?
+    gpu.unshare(target)
+
 fn main() ! render.RenderError
     mut gpu := render.open_gpu()?
     print(gpu.backend())
@@ -2803,3 +2824,4 @@ fn main() ! render.RenderError
         _ := gpu.render(big, 1280, 800)?
     print("render with read-back: {(time.mono_ns() - start) / 1000000} ms for 20 frames")
     timed(gpu, "read-back")
+    replacing(mut gpu)?
