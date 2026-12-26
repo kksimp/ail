@@ -1,0 +1,76 @@
+## `ail build --counts FILE` (gate.counts.1, ADR 1790): how much of the program runs fast, as three numbers, then the
+## functions they come from:
+##
+##     par 3
+##     vec 12
+##     copy 48
+##     fn main par 3 vec 1 copy 0
+##
+## `par` is the loops that run in parallel, `vec` the innermost loops that work on several elements at a time (or
+## became one call of a kernel that does), and `copy` the calls that copy a value with parts of its own (a list, a map,
+## a struct that holds one). The numbers are taken after every pass and leave out the runtime and the bodies of the
+## copy functions. Analysis only: it changes no code.
+
+## The numbers of one function.
+struct CtOf
+    par int = 0
+    vec int = 0
+    copy int = 0
+
+## Whether `i` works on a vector the compiler made: `v...` of the vector passes, not the `l...` of std.lane, which
+## the program wrote itself.
+fn ct_vector(i Inst) bool
+    if i.op == "prim"
+        return i.name == "vrun"
+    i.op.starts_with("v") and i.op != "vend"
+
+## Whether `name` is a loop of the program that a pass turned into one call of a vector kernel (native.vec.1).
+fn ct_kernel(name str) bool
+    name.starts_with("rt.vec_") or name.starts_with("rt.bytes_dot") or name == "rt.bytes_sum_u8"
+
+## `seen` holds the parallel loops counted so far: an inlined copy of one is the same loop.
+fn ct_func(f Func, mut seen Set[int]) CtOf
+    mut n := CtOf()
+    mut consts := Map[int, int]()
+    mut any_vec := false
+    for blk in f.blocks
+        for i in blk.insts
+            if i.op == "const" and i.dst >= 0
+                consts[i.dst] = i.imm
+            elif i.op == "call" and i.name.starts_with("copy.")
+                n.copy += 1
+            elif i.op == "call" and ct_kernel(i.name)
+                n.vec += 1
+            elif i.op == "call" and (i.name == "rt.par_start" or i.name == "rt.par_start_held")
+                id := consts.get(i.arg(0)) else -1
+                if id < 0 or not seen.contains(id)
+                    n.par += 1
+                    seen.add(id)
+            elif ct_vector(i)
+                any_vec = true
+    if any_vec
+        loops := find_loops(f)
+        for lp in loops
+            if is_innermost(
+                loops,
+                lp,
+            ) and lp.blocks.any(|b| f.blocks[b].insts.any(|i| ct_vector(i)))
+                n.vec += 1
+    n
+
+## The lines for `m`, whose passes are all done.
+pub fn counts_report(m Module) List[str]
+    mut seen := Set[int]()
+    mut sum := CtOf()
+    mut lines := List[str]()
+    for f in m.funcs
+        if f.name.starts_with("rt.") or f.name.starts_with("copy.")
+            continue
+        n := ct_func(f, mut seen)
+        sum.par += n.par
+        sum.vec += n.vec
+        sum.copy += n.copy
+        if n.par + n.vec + n.copy > 0
+            lines.push("fn {f.name} par {n.par} vec {n.vec} copy {n.copy}")
+    lines.sort()
+    ["par {sum.par}", "vec {sum.vec}", "copy {sum.copy}"].concat(lines)

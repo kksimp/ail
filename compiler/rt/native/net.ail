@@ -45,7 +45,13 @@ NET_TLS := 80
 NET_STREAM := 88
 NET_DEADLINE := 96
 NET_H2 := 128
-NET_BYTES := 144
+NET_BYTES := 152
+## The connection's read lock: a read moves the buffer and its two offsets, and under TLS the state of the
+## records received, so one task reads at a time (std.net.12). 0 free, 1 held, 2 held and someone may wait.
+## Writes and `close` do not take it.
+## The server, client and pool code that fills the buffer itself (`http_take`, `http_exchange_on`, `serve_idle_take`)
+## does not take it either: it reads connections that the server or client owns, one exchange at a time.
+NET_RLK := 144
 # The handle of the object itself, and (a listener's) its readiness set
 # (ready.ail, std.net.32): 0 none, negative unavailable.
 NET_HANDLE := 104
@@ -443,6 +449,7 @@ fn net_add(fd int, kind int, peer str, addr str) int
     store64(o + NET_TLS_CFG, 0)
     store64(o + NET_H2, 0)
     store64(o + NET_OPOS, -1)
+    store64(o + NET_RLK, 0)
     # The table is shared by every thread: entry 0 holds the lock word that
     # serialises additions, then the list of open handles (`NET_OPEN`).
     mut t := load64(global(NET_TAB))
@@ -1197,9 +1204,39 @@ fn net_text(p int, n int) str
         i += s / 4
     sb_str()
 
+## Hold the read lock of the connection `o` (0: no connection, nothing to hold). Nothing to do with one
+## thread. A task that waits parks, and so may the holder, in its wait for the peer.
+fn net_rlock(o int)
+    if o == 0 or load64(global(MULTI)) == 0
+        return
+    w := o + NET_RLK
+    mut c := atomic_cas(w, 0, 1)
+    while c != 0
+        if det_on()
+            det_relax()
+        elif c == 2 or atomic_cas(w, 1, 2) != 0
+            park_futex_for(w, 2, 20)
+        c = atomic_cas(w, 0, 2)
+
+fn net_runlock(o int)
+    if o == 0 or load64(global(MULTI)) == 0
+        return
+    w := o + NET_RLK
+    if atomic_add(w, -1) != 1
+        atomic_store(w, 0)
+        futex_wake(w, 1)
+
 ## `c.read(max)` (std.net.12): up to `max` bytes as text, a character never
 ## split across two reads; `""` at the end of the stream.
 fn net_read(h int, max int, at str) str
+    o := net_obj(h)
+    net_rlock(o)
+    r := net_read_held(h, max, at)
+    net_runlock(o)
+    r
+
+## `net_read`, the connection's read lock held.
+fn net_read_held(h int, max int, at str) str
     o := net_obj(h)
     if o == 0
         net_closed("connection", at)
@@ -1248,6 +1285,14 @@ fn net_read(h int, max int, at str) str
 ## least one unless the stream has ended; the bytes are a `str`-shaped object.
 fn net_read_bytes(h int, max int, at str) str
     o := net_obj(h)
+    net_rlock(o)
+    r := net_read_bytes_held(h, max, at)
+    net_runlock(o)
+    r
+
+## `net_read_bytes`, the connection's read lock held.
+fn net_read_bytes_held(h int, max int, at str) str
+    o := net_obj(h)
     if o == 0
         net_closed("connection", at)
         return str_at(0)
@@ -1280,6 +1325,14 @@ fn net_read_line(h int, at str) str
 ## `net_read_line` for a line of a protocol, whose length a peer must not choose: a failure of
 ## kind `protocol` once more than `max` bytes have come without its end (0 for no limit).
 fn net_read_line_max(h int, max int, at str) str
+    o := net_obj(h)
+    net_rlock(o)
+    r := net_read_line_max_held(h, max, at)
+    net_runlock(o)
+    r
+
+## `net_read_line_max`, the connection's read lock held.
+fn net_read_line_max_held(h int, max int, at str) str
     o := net_obj(h)
     if o == 0
         net_closed("connection", at)

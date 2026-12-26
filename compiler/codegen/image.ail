@@ -219,7 +219,7 @@ pub fn add_call_table(mut img Image, m mir.Module)
         name := key.slice(cut + 1, key.chars().len())
         offs.push(base + strs.len())
         dots := if (takes.get(name) else false) then ".." else ""
-        add_text(mut strs, "{mir.plain_name(name)}({dots})")
+        add_text(mut strs, "{mir.plain_name(first_body(name))}({dots})")
         if file == 0 or file >= m.files.len()
             offs.push(0)
         else
@@ -248,4 +248,14 @@ fn params_of(m mir.Module, name str) bool
     for f in m.funcs
         if f.name == name
             return f.params.len() > 0
+    # Only a second body of it is left (`NAME$take0`, owntake.ail): the same parameters.
+    for f in m.funcs
+        if f.name.starts_with("{name}$")
+            return f.params.len() > 0
     false
+
+## `f` for `f$own0`, `f$take1` or `f$out`: a second body a pass made of `f` is named as `f` in a trap's stack
+## (trace.frame.1; ownarg.ail, owntake.ail, optret.ail). A name that starts with `$` is the compiler's own.
+fn first_body(name str) str
+    cut := name.find("$") else 0
+    if cut > 0 then name.slice(0, cut) else name

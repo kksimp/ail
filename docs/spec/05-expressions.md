@@ -140,8 +140,9 @@ and fill the rest in any order. Every parameter without a default (`expr.call.4`
 so a missing one is `expr.call.1`, and an unknown name, a repeated name, a name
 for a parameter already given by position, or a positional argument after a
 named one is an error. Arguments are evaluated in parameter order, not source
-order. `mut` and `move` go before the value (`f(mut v: xs)`). Built-in
-functions and methods don't take named arguments. *(ADR 0454, ADR 1104)*
+order, and one without `mut` keeps the value it had then: in `f(xs, grow(mut xs))`
+the function gets `xs` from before `grow`. `mut` and `move` go before the value (`f(mut v: xs)`). Built-in
+functions and methods don't take named arguments. *(ADR 0454, ADR 1104, ADR 1796)*
 
 ```ail rules=expr.call.3
 fn show(tag str, n int, scale int) str
