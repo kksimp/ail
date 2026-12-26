@@ -2335,3 +2335,49 @@ writes the triangles last to first behind the indices, 4 bytes an index more:
 a device that draws cut-outs' depth first (std.gfx3d.25) needs them for a mesh
 drawn with a cut-off, and for a mesh without them makes them in the frame that
 first draws it so. The picture is the same either way. *(ADR 1736, ADR 1791)*
+
+**std.gfx3d.116** — `Scene.rain`, 0 by default, from 0 to 1, is rain falling
+in the air: thin streaks laid over the picture, after the see-through things
+and before the particles, hidden by what is nearer and hiding nothing. At 0
+nothing is added and the picture is the same, to the bit.
+`rain_drops()` streaks are drawn, `rain` of `RAIN_DROPS` (20,000); the last
+64 of a count come in by degrees. They are made from their numbers, so the
+scene holds none: each drop keeps its place in the world, falls `RAIN_FALL`
+(9) a second, and wraps in a box of its own around the camera's eye,
+`RAIN_SPAN` (80) wide or a half, a quarter or an eighth of it (for 8, 4, 2
+and 1 drops in 15), so that they are spread about evenly by their distance
+out to 40 units. A rain at a stopped `Scene.time` rests. Each takes the share
+`Scene.rain_lean` (0.25) of the wind's `RAIN_DRIFT` (4 units a second for
+each unit of `Scene.wind`) and leans with the gusts (`Scene.gust`). A streak
+shows `RAIN_SHUTTER` (0.06) seconds of its path, `RAIN_WIDTH` (1.2) pixels
+wide at any distance. It hides `RAIN_ALPHA` (0.42) of what is behind it near
+by and a quarter of that at 40 units, and none within `RAIN_NEAR` (1.3) of
+the eye. Its color is the sky's light and half the sun's, and that of the
+first `RAIN_LAMPS` (4) of `lamps_in_order` where it is, so that a brighter
+light for a moment is lightning. The scene's fog dims it as it does anything
+else; the rain adds no haze of its own. With `Scene.rain_cover`,
+`Light.shadows` and a camera with an eye (`covered()`), a drop under
+something that casts shadows is not drawn, by the one texel of the rain's
+square (std.gfx3d.85) over it, at the drop's own height, so rain falls in
+front of a doorway seen from inside. `rain` does not wet the ground:
+`Scene.wetness` (std.gfx3d.49) is set on its own. `rain_drop(rain_block(...),
+i)` is one streak as every renderer draws it; the renderers differ at the
+streaks' edges. *(ADR 1823)*
+
+```ail rules=std.gfx3d.116
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 6.0), gfx3d.v3(0.0, 1.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0x000000)
+    print(scene.rain_drops())
+    scene.rain = 0.5
+    print(scene.rain_drops())
+    block := scene.rain_block(cam.view_proj, 640, 360)
+    print(block[31])
+    mut seen := 0
+    for i in 0..scene.rain_drops()
+        if gfx3d.rain_drop(block, i) != none
+            seen += 1
+    print(seen > 100)
+```
