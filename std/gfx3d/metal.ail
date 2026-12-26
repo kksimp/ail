@@ -3648,14 +3648,12 @@ pub struct Metal
     ## that holds one of them with its size, and whose it holds, -1 for none.
     probed List[List[u8]]
     probes int
-    probes_bytes int
     probes_in int
     ## Each handle's probes as a picture (`Probes.sampled`), its size, and the
     ## texture that holds the one in `probes_in`, with that texture's size.
     pics List[bytes]
     pic_sizes List[(int, int, int)]
     pic int
-    pic_size(int, int, int)
     ## The sampler of each of `textures`, one of `samplers` by its anisotropy
     ## 1, 2, 4, 8 or 16 (std.gfx3d.31).
     chosen List[int]
@@ -4809,12 +4807,10 @@ pub fn open() Metal ! MetalError
         many_for: [],
         probed: [],
         probes: 0,
-        probes_bytes: 0,
         probes_in: -1,
         pics: [],
         pic_sizes: [],
         pic: 0,
-        pic_size: (0, 0, 0),
         chosen: [],
         slices: Map[int, List[int]](),
         samplers: [sampler(device, n) for n in [1, 2, 4, 8, 16]],
@@ -6888,14 +6884,16 @@ fn Metal.ready_probes(mut self, scene gfx3d.Scene)
         return
     if self.probes_in == want
         return
-    need := self.probed[want].len()
-    if need > self.probes_bytes
-        if self.probes != 0
-            # A command buffer in flight holds its own claim on the old one.
-            msg0(self.probes, "release")
-        # MTLResourceStorageModeShared is 0.
-        self.probes = msg2(self.device, "newBufferWithLength:options:", need, 0)
-        self.probes_bytes = if self.probes != 0 then need else 0
+    # A frame drawn ahead may still be reading the last ones (std.gfx3d.64):
+    # these go to a new buffer and picture, and its command buffer holds its own
+    # claim on the old.
+    self.probes_in = -1
+    for old in [self.probes, self.pic]
+        if old != 0
+            msg0(old, "release")
+    self.pic = 0
+    # MTLResourceStorageModeShared is 0.
+    self.probes = msg2(self.device, "newBufferWithLength:options:", self.probed[want].len(), 0)
     if self.probes == 0
         return
     copy_bytes(msg0(self.probes, "contents"), self.probed[want])
@@ -6903,23 +6901,18 @@ fn Metal.ready_probes(mut self, scene gfx3d.Scene)
         return
     self.probes_in = want
 
-## Copies the picture of `want`'s light into the texture the sampler reads.
+## Makes the texture the sampler reads, holding the picture of `want`'s light.
 fn Metal.fill_pic(mut self, want int) bool
-    size := self.pic_sizes[want]
-    w, h, d := size
-    if self.pic == 0 or self.pic_size != size
-        if self.pic != 0
-            msg0(self.pic, "release")
-        desc := msg0(class_of("MTLTextureDescriptor"), "new")
-        # MTLTextureType3D is 7, MTLPixelFormatRGBA16Float is 115.
-        msg1(desc, "setTextureType:", 7)
-        msg1(desc, "setPixelFormat:", 115)
-        msg1(desc, "setWidth:", w)
-        msg1(desc, "setHeight:", h)
-        msg1(desc, "setDepth:", d)
-        self.pic = msg1(self.device, "newTextureWithDescriptor:", desc)
-        msg0(desc, "release")
-        self.pic_size = size
+    w, h, d := self.pic_sizes[want]
+    desc := msg0(class_of("MTLTextureDescriptor"), "new")
+    # MTLTextureType3D is 7, MTLPixelFormatRGBA16Float is 115.
+    msg1(desc, "setTextureType:", 7)
+    msg1(desc, "setPixelFormat:", 115)
+    msg1(desc, "setWidth:", w)
+    msg1(desc, "setHeight:", h)
+    msg1(desc, "setDepth:", d)
+    self.pic = msg1(self.device, "newTextureWithDescriptor:", desc)
+    msg0(desc, "release")
     if self.pic == 0
         return false
     unsafe
