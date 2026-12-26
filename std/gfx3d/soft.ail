@@ -447,6 +447,8 @@ fn shade(
     glass List[float] = [],
     glass_px List[u8] = [],
     glass_depth List[float] = [],
+    ## This frame's own depths, which water follows its mirrored line through.
+    deep_now List[float] = [],
     start float = 0.5,
     cones List[float] = [],
     many List[float] = [],
@@ -567,16 +569,18 @@ fn shade(
                 mut back := unit.times(2.0 * unit.dot(sight)).minus(sight)
                 if level
                     back.y = back.y.abs()
-                found, much := marched(
-                    glass,
-                    glass_px,
-                    glass_depth,
-                    at,
-                    back,
-                    start,
-                    glass[16] * unit.dot(sight),
-                    now: water,
-                )
+                # Two calls: a list chosen by an `if` would be copied for each pixel.
+                found, much := if water.len()
+                    == 0 then marched(glass, glass_px, glass_depth, at, back, start, glass[16] * unit.dot(sight)) else marched(
+                        glass,
+                        glass_px,
+                        deep_now,
+                        at,
+                        back,
+                        start,
+                        glass[16] * unit.dot(sight),
+                        now: water,
+                    )
                 if much > 0.0
                     mut exposure := 1.0
                     mut tone := 0.0
@@ -1037,6 +1041,8 @@ fn fill_triangle(
     breeze (float, float, float, float, float, float) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
     clouds List[float] = [],
     cloudy gfx3d.Texture? = none,
+    solid List[u8] = [],
+    view List[float] = [],
 )
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
@@ -1340,7 +1346,8 @@ fn fill_triangle(
                 water: (if (if v := veil then v.mirror else false) then water else []),
                 level: (if v := veil then v.waves != 0.0 else false),
                 glass_px: glass_px,
-                glass_depth: (if veil == none then glass_depth else depth),
+                glass_depth: glass_depth,
+                deep_now: depth,
                 start: gfx3d.shaft_start(x, y),
                 cones: cones,
                 many: many,
@@ -1374,6 +1381,45 @@ fn fill_triangle(
                     u, v, level := placed(picture, a, b, c, area, cx, cy)
                     share = share * sample_alpha(picture, u, v, level)
                 far := if eye := camera.eye() then at_world.minus(eye).length() else 0.0
+                if solid.len() > 0 and soft.looked_through()
+                    # What lies under water, where the light comes from
+                    # (std.gfx3d.137).
+                    way := camera.towards(at_world).times(-1.0)
+                    straight := gfx3d.depth_gap(curve, z, depth[at])
+                    below, gap := if soft.bend > 0.0
+                        and straight > 0.0 then look_under(
+                            solid,
+                            depth,
+                            w,
+                            h,
+                            view,
+                            curve,
+                            x,
+                            y,
+                            z,
+                            at_world,
+                            gfx3d.bent_way(
+                                way,
+                                normal.unit(),
+                                straight.min(soft.deep * gfx3d.BEND_DEEPEST),
+                                soft.bend,
+                            ),
+                        ) else (gfx3d.v3(solid[at * 4].to_float() / 255.0, solid[at * 4 + 1].to_float() / 255.0, solid[at * 4 + 2].to_float() / 255.0), straight)
+                    mine := soft.tinted(
+                        gap,
+                        gfx3d.glance(normal.unit(), camera.towards(at_world)),
+                        share,
+                        foam,
+                    )
+                    fade := gfx3d.veil_fade(soft, straight, far)
+                    for k, color, part, seen in [
+                        (0, r, mine.x, below.x),
+                        (1, g, mine.y, below.y),
+                        (2, bl, mine.z, below.z),
+                    ]
+                        mixed := color.to_float() / 255.0 * part + seen * (1.0 - part)
+                        px[at * 4 + k] = byte_of(mixed * fade + px[at * 4 + k].to_float() / 255.0 * (1.0 - fade))
+                    continue
                 share = gfx3d.veil_share(
                     soft,
                     gfx3d.depth_gap(curve, z, depth[at]),
@@ -1399,6 +1445,87 @@ fn fill_triangle(
                 px[at * 4] = mix(r, px[at * 4], item.alpha)
                 px[at * 4 + 1] = mix(g, px[at * 4 + 1], item.alpha)
                 px[at * 4 + 2] = mix(bl, px[at * 4 + 2], item.alpha)
+
+## The color of the solid items `solid`, from 0 to 1, that the pixel (`x`, `y`)
+## of water at `from`, at the depth `z`, shows, and how far the light comes
+## through the water (std.gfx3d.137). `reach` leads to where the light would
+## come from if the ground were level, and `view` is the camera's matrix. The
+## first place on that way that lies behind what the frame shows is where it
+## comes from.
+fn look_under(
+    solid List[u8],
+    depth List[float],
+    w int,
+    h int,
+    view List[float],
+    curve (float, float),
+    x int,
+    y int,
+    z float,
+    from gfx3d.Vec3,
+    reach gfx3d.Vec3,
+)(gfx3d.Vec3, float)
+    wide := w.to_float()
+    tall := h.to_float()
+    cx := x.to_float() + 0.5
+    cy := y.to_float() + 0.5
+    a := clip_of(view, from)
+    e := clip_of(view, from.plus(reach))
+    # How far behind the frame's surface the way is at `t`, and where that is.
+    long := reach.length()
+    mut low := 0.0
+    mut high := 1.0
+    mut before := 0.0
+    mut behind := 0.0
+    for k in 0..gfx3d.BEND_HALVES + 1
+        t := if k == 0 then 1.0 else (low + high) * 0.5
+        px_x, px_y, far := bent_at(a, e, t, cx, cy, wide, tall)
+        gap := gfx3d.depth_gap(
+            curve,
+            depth[px_y.to_int().min(h - 1) * w + px_x.to_int().min(w - 1)],
+            far,
+        )
+        if gap <= 0.0
+            low = t
+            before = 0.0 - gap
+            if k == 0
+                break
+        else
+            high = t
+            behind = gap
+    mut t := low
+    # Where it goes by, or ends before it meets anything, what is seen lies on.
+    mut deep := long * low + before
+    if low < 1.0 and behind < (high - low) * long * gfx3d.BEND_THICK
+        # It meets the surface between the two; else it goes by behind it.
+        t = low + (high - low) * before / (before + behind).max(0.000001)
+        deep = long * t
+    px_x, px_y, _ := bent_at(a, e, t, cx, cy, wide, tall)
+    left := (px_x - 0.5).floor().to_int().max(0).min(w - 1)
+    top := (px_y - 0.5).floor().to_int().max(0).min(h - 1)
+    for j in [top, (top + 1).min(h - 1)]
+        for i in [left, (left + 1).min(w - 1)]
+            if depth[j * w + i] < z
+                # Next to something before the water: nothing is mixed in.
+                at := (px_y.to_int().min(h - 1) * w + px_x.to_int().min(w - 1)) * 4
+                return (gfx3d.v3(solid[at].to_float() / 255.0, solid[at + 1].to_float() / 255.0, solid[at + 2].to_float() / 255.0), deep)
+    (blended(solid, w, h, px_x, px_y), deep)
+
+## The place in pixels of the bent light at `t` on its way from `a` to `e`,
+## both in clip space, and its depth there; (`cx`, `cy`) is the water's pixel.
+fn bent_at(
+    a (float, float, float, float),
+    e (float, float, float, float),
+    t float,
+    cx float,
+    cy float,
+    wide float,
+    tall float,
+)(float, float, float)
+    pw := (a.3 + (e.3 - a.3) * t).max(0.0001)
+    px := ((a.0 + (e.0 - a.0) * t) / pw * 0.5 + 0.5) * wide
+    py := (0.5 - (a.1 + (e.1 - a.1) * t) / pw * 0.5) * tall
+    (gfx3d.bent_place(cx, px - cx, wide), gfx3d.bent_place(cy, py - cy, tall), ((a.2 + (e.2 - a.2) * t) / pw).max(0.0).min(1.0))
 
 ## The nearest solid surface along the light in each texel of the shadow map.
 fn shadow_map(
@@ -2124,6 +2251,9 @@ pub fn draw_deep(
     mut hazes := scene.halo_pass(w, h)
     # Creases are shaded once the solid items are drawn (std.gfx3d.45).
     mut creases := scene.occlusion_block(w, h)
+    # The frame as the solid items left it, for water to show (std.gfx3d.137).
+    mut solid := List[u8]()
+    looks := scene.looked_through()
     for n in scene.draw_order()
         item := scene.items[n]
         if item.mesh < 0 or item.mesh >= meshes.len()
@@ -2138,6 +2268,8 @@ pub fn draw_deep(
             if block := hazes
                 glow_air(mut px, depth, block, scene, w, h, light, map)
                 hazes = none
+            if looks and solid.len() == 0
+                solid = px
         unposed, far := boxes[item.mesh]
         low, high := item.reach(meshes[item.mesh].skinned(), unposed, far, wind: scene.wind)
         if not scene.camera.sees(item.model(), low, high)
@@ -2207,6 +2339,8 @@ pub fn draw_deep(
                     breeze: breeze,
                     clouds: clouds,
                     cloudy: cloudy,
+                    solid: solid,
+                    view: seen.m,
                 )
     if block := creases
         occlude(mut px, depth, block, w, h)

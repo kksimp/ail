@@ -1530,3 +1530,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1832](1832-gfx3d-cloud-shadows.md) | `Scene.clouds`: the shadows of clouds drift over the land with the wind; one read of a repeating picture, laid out along the sun, multiplies the sun's share where the shadow map is read | Accepted | 2026-12-26 |
 | [1833](1833-gfx3d-depth-on-surfaces.md) | Depth on surfaces, by the heights in a normal map's alpha | Accepted | 2026-12-26 |
 | [1839](1839-gfx3d-marks-on-surfaces.md) | Marks on surfaces are pieces cut out of the mesh | Accepted | 2026-12-26 |
+| [1846](1846-gfx3d-water-bends.md) | `Veil.bend` and `under`: water shows its bed where the bent light comes from, found by halving along its way in this frame's depths, and takes red before blue; the opaque items' picture is copied once, only when such water is drawn | Accepted | 2026-12-26 |

@@ -20,7 +20,7 @@ VECTOR(float, 2); VECTOR(float, 3); VECTOR(float, 4);
 VECTOR(uint, 2); VECTOR(uint, 4); VECTOR(int, 2); VECTOR(int, 3); VECTOR(int, 4);
 struct packed_float2 { float v[2]; operator float2() const; };
 struct packed_float3 { float v[3]; operator float3() const; };
-struct float4x4 { float4 c[4]; float4 operator[](int) const; };
+struct float4x4 { float4 c[4]; float4x4(); float4x4(float4, float4, float4, float4); float4 operator[](int) const; };
 // C++ has no `float3(x, y, z)` for a vector type: `shaders` renames such calls to these.
 float2 make_float2(float, float); float2 make_float2(float2); float2 make_float2(packed_float2);
 float3 make_float3(float); float3 make_float3(float, float, float);
@@ -50,6 +50,7 @@ float length(float2); float length(float3);
 float3 normalize(float3); float3 cross(float3, float3);
 float3 dfdx(float3); float3 dfdy(float3); float2 dfdx(float2); float2 dfdy(float2);
 float max(float, float); float min(float, float); int clamp(int, int, int);
+float2 max(float2, float2); float2 min(float2, float2); float2 abs(float2); float2 exp(float2); float3 exp(float3); float4 mix(float4, float4, float);
 float sign(float); float saturate(float); float fwidth(float); float pow(float, float); float exp(float); float exp2(float); float smoothstep(float, float, float);
 float3 saturate(float3);
 float3 pow(float3, float3); float3 log2(float3); float3 exp2(float3); float3 abs(float3); float3 min(float3, float3);

@@ -1051,6 +1051,47 @@ fn main()
     print("{marks.add(stamp, wall, item)} {marks.mesh().triangle_count()}")
 ```
 
+**std.gfx3d.137** — Water (a veil with `deep`, std.gfx3d.69, that does not
+`add`) shows what lies under it as light through water does when its veil has
+`bend` above 0 or `under` (`Veil.looked_through`).
+
+- `under`, a color, is what is left at `deep` of white light: each channel's
+  `exp(-gap / deep)` of std.gfx3d.69 becomes `exp(-fade * gap / deep)`, `fade`
+  being `-ln(c / 255)` with `c` the channel of `under`, not below 1 (`fades`,
+  `tinted`). Without it every `fade` is 1.
+- `bend`, 0 to 2, 1 as water does: the pixel shows the place that the bent
+  light comes from. Light is `1 - WATER_BEND * bend` times as fast in the water,
+  and its way turns by that at the pixel's normal, ripples included. The way's
+  length is the one that ends as deep as the ground straight behind the pixel
+  lies, or `BEND_DEEPEST` (4) times `deep` along the sight when that is less
+  (`bent_way`). Places on it are looked up in the picture of the frame's opaque
+  items: first its end, and when that lies behind a surface then `BEND_HALVES`
+  (5) halvings between there and the water. The light comes from between the last
+  two places, by how far each lies from the surface, when the later one lies
+  behind it by less than `BEND_THICK` (4) times what is left of the way;
+  otherwise from the last place before a surface. `gap` for the color is then
+  the length of the way to there, and on to the surface when it was not met.
+- What is seen is the picture as the opaque items, their marks, the shade of
+  corners and the light in the air left it, mixed from the four nearest pixels,
+  or the one pixel when one of the four lies before the water, so that a thing
+  before the water does not smear into it. A place out of the picture is taken
+  nearer (`bent_place`), so that the picture's edge does not show in the water.
+- `meet`, `near`, `far` and `foam` work as they do, with the ground straight
+  behind the pixel.
+
+Another see-through item behind the water is not seen in such water, and what
+the frame does not show, such as the far side of a post, is not either. The
+frame is copied once when an item with such a veil is drawn
+(`Scene.looked_through`), and not otherwise. *(ADR 1846)*
+
+```ail rules=std.gfx3d.137
+use std.gfx3d
+
+fn main()
+    sea := gfx3d.Veil(deep: 1.5, bend: 1.0, under: 0x3f9a96, waves: 0.1, span: 2.0)
+    print("{sea.looked_through()} {sea.fades().x > sea.fades().y}")
+```
+
 **std.gfx3d.70** — With `Scene.smoothing` set, a renderer keeps the frame it
 shows and the depths of its solid items, and the next frame of the same size
 is smoothed with it after everything else of the frame, before the overlay.
