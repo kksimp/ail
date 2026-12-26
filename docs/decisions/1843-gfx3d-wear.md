@@ -53,6 +53,10 @@ most of its 35 microseconds a coat a frame. Its cloth also went into a leg that 
 Cost on one cloud core for 6 x 3 with two legs, a frame at 60: `hang` 4.3, step 5.8, `bend` 0.9 microseconds; with
 `between` 0 it is 2.6, 2.6 and 0.9.
 
+`worn` looks for the nearest triangle of `mesh` for every place of the chains, once. It reads a box around each 16
+triangles first, so a skirt of 5,400 triangles takes 0.13 ms and one of 21,600 takes 0.44 (2.3 and 8.8 without the
+boxes, a hitch in The Living Chronicle when someone walked up). The triangle found is the same one.
+
 ## Alternatives
 
 - **More chains instead of places between them.** With `between` 0 and a shorter capsule the cloth was 49 mm in the

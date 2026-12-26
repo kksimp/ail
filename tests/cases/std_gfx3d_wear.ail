@@ -180,6 +180,41 @@ fn knees(
             over = over.max(turned_over(cloth))
     (most, over)
 
+## A cloth of 3200 triangles in no order: joint 1 holds each place by how far
+## right it is, and moves 1 along z. Whichever triangle is nearest, a chain at
+## `x` is to move by `x`, so one that took a triangle farther off shows.
+fn found()
+    mut sheet := gfx3d.Mesh(positions: [], normals: [], indices: [])
+    for y in 0..41
+        for x in 0..41
+            right := x.to_float() / 40.0
+            sheet.positions.extend([right, y.to_float() / 40.0, 0.0])
+            sheet.normals.extend([0.0, 0.0, 1.0])
+            sheet.joints.extend([0, 1, 0, 0])
+            sheet.weights.extend([1.0 - right, right, 0.0, 0.0])
+    for n in 0..1600
+        q := n * 607 % 1600
+        i := q / 40 * 41 + q % 40
+        sheet.indices.extend([i, i + 1, i + 42, i, i + 42, i + 41])
+    mut roots := List[float]()
+    mut rest := List[float]()
+    for c in 0..30
+        x := (c * 7 % 30).to_float() / 31.0 + 0.013
+        # Some way in front of the sheet, and some above it.
+        roots.extend([x, 0.4 + c.to_float() * 0.021, 0.03])
+        rest.extend([x, 0.1 + c.to_float() * 0.021, 0.03])
+    mut air := chains.chains()
+    garment := chains.Garment(chains: 30, points: 1, length: 0.3)
+    mut drape := wear.worn(mut air, garment, sheet, roots, rest, 2)
+    mut pose := [gfx3d.identity(), gfx3d.identity()]
+    pose[1].m[14] = 1.0
+    drape.hang(mut air, pose)
+    drape.bend(air, mut pose, mix: 0.0)
+    mut worst := 0.0
+    for c in 0..30
+        worst = worst.max((pose[2 + c].m[14] - roots[c * 3]).abs())
+    print("the nearest of 3200 triangles, 30 times: {worst < 1.0e-9}")
+
 fn main()
     mut roots := List[float]()
     mut rest := List[float]()
@@ -401,3 +436,4 @@ fn main()
     line.bend(loose, mut none_there)
     x, y, z := loose.point(line.id, 1, 2)
     print("no joints: {none_there.len()} made; hangs where it was: {(x - rest[15]).abs() < 1.0e-9 and (y - rest[16]).abs() < 1.0e-9 and (z - rest[17]).abs() < 1.0e-9}")
+    found()
