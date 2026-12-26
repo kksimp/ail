@@ -2354,7 +2354,8 @@ ground, tx, tz, i)`: its place is `grass_place(grass_seed(tx, tz), i)`,
 under 2^20, which every renderer works alike, so the same place grows the
 same blade whatever the camera, and squares meet without a seam. With `d`
 from the camera to the root, the field draws the share `min(1, near / d)` of
-its blades, the lowest numbers first, each wider by one over that share, so
+its blades (`Grass.share`; with `thin_from`, times `min(1, thin_from / d)`
+as well), the lowest numbers first, each wider by one over that share, so
 the ground stays as covered; the last tenth of them (`GRASS_GROW`) rise from
 nothing as the camera nears, and over the last fifth of `reach`
 (`GRASS_SINK`) blades sink into the ground and take the colour `far`. Past
@@ -2391,7 +2392,7 @@ units, 5 within `GRASS_MID` (40) and 3 beyond, less where `Grass.points` or
 `detail` says so. `Timings.blades` and `blade_points` count what was sent
 (`grass_sent`). A GPU makes each blade in its vertex shader from the frame's
 floats (`scene.grass_block`) and the grounds' words (`ground_words`), one
-draw a square, solid, before the scene's items. At most `GRASS_FIELDS` (24)
+draw a square, solid, before the scene's items. At most `GRASS_FIELDS` (20)
 fields are drawn. Blades are thinner than a pixel, so the renderers agree
 in the mean colour of a block of pixels and not pixel by pixel. *(ADR 1807)*
 

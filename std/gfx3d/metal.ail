@@ -872,7 +872,7 @@ SHADERS := """
         h = h ^ (h >> 9);
         return (h * 1933u) & 0xFFFFFu;
     }
-    vertex Sward grass_v(uint vid [[vertex_id]], uint iid [[instance_id]],
+    vertex Sward grass_v(uint drawn [[vertex_id]], uint copy [[instance_id]],
                          device const float* g [[buffer(0)]],
                          device const uint* land [[buffer(1)]],
                          constant Patch& patch [[buffer(2)]],
@@ -880,6 +880,34 @@ SHADERS := """
         uint seed = uint(patch.tile.z);
         int o = int(patch.tile.w);
         int points = int(patch.more.x);
+        // The blade and its point. A strip an instance; or all of a square's
+        // blades as one list of triangles, whose corners are worked out
+        // here (1) or come from an index buffer (2).
+        uint iid = copy;
+        uint vid = drawn;
+        if (patch.more.z > 1.5) \{
+            iid = drawn / uint(points);
+            vid = drawn % uint(points);
+        } else if (patch.more.z > 0.5) \{
+            uint tri = drawn / 3u;
+            iid = tri / uint(points - 2);
+            vid = tri % uint(points - 2) + drawn % 3u;
+        }
+        // A measuring switch (`AIL_3D_GRASS_PROBE=plain`): a strip of the
+        // blade's size at a cheap place, with none of the blade's sums.
+        if (patch.more.w > 1.5) \{
+            float fu = float((iid * 49471u + seed) & 0xFFFFu) / 65536.0;
+            float fv = float((iid * 37345u + (seed >> 4)) & 0xFFFFu) / 65536.0;
+            float pt = float(int(vid) / 2) / float((points - 1) / 2);
+            float3 at = float3(g[o] + (patch.tile.x + fu) * 8.0 + ((vid & 1u) == 1u ? 0.01 : -0.01) * (1.0 - pt),
+                               g[o + 1] + 1.0 + 0.4 * pt,
+                               g[o + 2] + (patch.tile.y + fv) * 8.0);
+            Sward plain;
+            plain.pos = float4(g[0], g[1], g[2], g[3]) * at.x + float4(g[4], g[5], g[6], g[7]) * at.y
+                + float4(g[8], g[9], g[10], g[11]) * at.z + float4(g[12], g[13], g[14], g[15]);
+            plain.color = float4(0.2, 0.5 + 0.3 * pt, 0.1, 1.0);
+            return plain;
+        }
         uint u = (iid * 49471u + seed) & 0xFFFFu;
         uint v = (iid * 37345u + (seed >> 4)) & 0xFFFFu;
         float x = (patch.tile.x + float(u) / 65536.0) * 8.0;
@@ -929,9 +957,17 @@ SHADERS := """
         float away = still ? close_by : length(to_eye);
         // Where a root stands: a curved world lowers what is drawn, here only.
         float sunk = still ? 0.0 : g[o + 31] * (to_eye.x * to_eye.x + to_eye.z * to_eye.z);
-        float share = min(close_by / max(away, 1.0e-6), 1.0);
+        float share = min(close_by / max(away, 1.0e-6), 1.0) * min(g[o + 32] / max(away, 1.0e-6), 1.0);
         float keep = share * g[o + 25];
         float fi = float(iid);
+        // A blade its own place thins away, or past the ground's edge, is
+        // not drawn: its points all go to one place outside the picture.
+        if (!(fi < keep && x < g[o + 3] && z < g[o + 3] && away < reach)) \{
+            Sward none;
+            none.pos = float4(2.0, 2.0, 2.0, 1.0);
+            none.color = float4(0.0, 0.0, 0.0, 1.0);
+            return none;
+        }
         float grow = min((keep - fi) / (keep * 0.1 + 1.0), 1.0);
         float left = saturate((reach - away) / (reach * 0.2));
         // The patch (gfx3d.grass_patch): how dry and how tall around here.
@@ -1046,6 +1082,9 @@ SHADERS := """
         seen = mix(seen, float3(g[40], g[41], g[42]), taken);
         if (patch.more.y > 0.5) seen = seen.bgr;
         Sward made;
+        // A measuring switch (`AIL_3D_GRASS_PROBE=vertex`): all the sums,
+        // and no pixel.
+        if (patch.more.w > 0.5) place = float3(0.0, 0.0, 0.0) * place.x + float3(1.0e9, 1.0e9, 1.0e9);
         made.pos = float4(g[0], g[1], g[2], g[3]) * place.x + float4(g[4], g[5], g[6], g[7]) * place.y
             + float4(g[8], g[9], g[10], g[11]) * place.z + float4(g[12], g[13], g[14], g[15]);
         made.color = float4(seen, 1.0);
@@ -2013,6 +2052,17 @@ pub struct Metal
     lawn_blades int = 0
     ## A depth texture of one texel, for the grass of a frame without shadows.
     lawn_blank int = 0
+    ## How a square's blades are drawn: 0 a strip an instance, 1 one list of
+    ## triangles, 2 one indexed list (`AIL_3D_GRASS_DRAW`: `list`, `indexed`).
+    lawn_draw int = 0
+    ## A measuring switch (`AIL_3D_GRASS_PROBE`): 1 for `vertex`, every
+    ## blade worked out and none filled; 2 for `plain`, strips of the same
+    ## size with none of the blade's sums.
+    lawn_probe int = 0
+    ## For the indexed list: the index buffers of blades of 9, 5 and 3
+    ## points, and how many blades each holds.
+    lawn_index List[int] = []
+    lawn_indexed List[int] = []
     lawn_points int = 0
     spare_flake_bytes int = 0
     flight_cost gfx3d.Timings? = none
@@ -2393,6 +2443,24 @@ fn particle_pipeline(device int, library int, add bool) int ! MetalError
             return MetalError(why: "std.gfx3d.8: {why}")
         pso
 
+## How `AIL_3D_GRASS_DRAW` asks for a square's blades to be drawn.
+fn grass_draw_asked() int
+    asked := env.get("AIL_3D_GRASS_DRAW") else ""
+    if asked == "list"
+        return 1
+    if asked == "indexed"
+        return 2
+    0
+
+## What `AIL_3D_GRASS_PROBE` asks to measure.
+fn grass_probe_asked() int
+    asked := env.get("AIL_3D_GRASS_PROBE") else ""
+    if asked == "vertex"
+        return 1
+    if asked == "plain"
+        return 2
+    0
+
 ## The pipeline of grass: solid, of four samples, with the depth.
 fn grass_pipeline(device int, library int) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
@@ -2487,6 +2555,27 @@ fn Metal.encode_grass(
     blades, points := gfx3d.grass_sent(tiles)
     self.lawn_blades = blades
     self.lawn_points = points
+    if self.lawn_draw == 2
+        if self.lawn_index.len() == 0
+            self.lawn_index = [0, 0, 0]
+            self.lawn_indexed = [0, 0, 0]
+        for tile in tiles
+            slot := if tile.points >= 9 then 0 elif tile.points >= 5 then 1 else 2
+            if tile.count > self.lawn_indexed[slot]
+                # The triangles of a strip of `points`, blade after blade.
+                most := (tile.count * 2).min(gfx3d.GRASS_MOST)
+                mut packed := List[u8]()
+                packed.reserve(most * (tile.points - 2) * 12)
+                for blade in 0..most
+                    for j in 0..tile.points - 2
+                        first := blade * tile.points + j
+                        packed.push_u32_le(first)
+                        packed.push_u32_le(first + 1)
+                        packed.push_u32_le(first + 2)
+                if self.lawn_index[slot] != 0
+                    msg0(self.lawn_index[slot], "release")
+                self.lawn_index[slot] = byte_buffer(self.device, packed)
+                self.lawn_indexed[slot] = most
     unsafe
         block := pool_take(self.spare, floats.len() * 4)
         put_floats(block, floats)
@@ -2503,19 +2592,36 @@ fn Metal.encode_grass(
                 (gfx3d.GRASS_FRAME_FLOATS + tile.field * gfx3d.GRASS_FIELD_FLOATS).to_float(),
                 tile.points.to_float(),
                 if swap then 1.0 else 0.0,
-                0.0,
-                0.0,
+                self.lawn_draw.to_float(),
+                self.lawn_probe.to_float(),
             ])
             msg3(enc, "setVertexBytes:length:atIndex:", address(patch), 32, 2)
-            # MTLPrimitiveTypeTriangleStrip is 4.
-            msg4(
-                enc,
-                "drawPrimitives:vertexStart:vertexCount:instanceCount:",
-                4,
-                0,
-                tile.points,
-                tile.count,
-            )
+            corners := tile.count * (tile.points - 2) * 3
+            if self.lawn_draw == 2
+                slot := if tile.points >= 9 then 0 elif tile.points >= 5 then 1 else 2
+                # MTLPrimitiveTypeTriangle is 3, MTLIndexTypeUInt32 is 1.
+                msg6(
+                    enc,
+                    "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
+                    3,
+                    corners,
+                    1,
+                    self.lawn_index[slot],
+                    0,
+                    0,
+                )
+            elif self.lawn_draw == 1
+                msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, corners)
+            else
+                # MTLPrimitiveTypeTriangleStrip is 4.
+                msg4(
+                    enc,
+                    "drawPrimitives:vertexStart:vertexCount:instanceCount:",
+                    4,
+                    0,
+                    tile.points,
+                    tile.count,
+                )
         pool_give(self.spare, patch, 32)
         pool_give(self.spare, block, floats.len() * 4)
     tiles.len()
@@ -2670,6 +2776,8 @@ pub fn open() Metal ! MetalError
         lamp_keep: gfx3d.LampKeep(),
         clocks: (env.get("AIL_3D_CLOCKS") else "") != "",
         keeps_lamps: (env.get("AIL_3D_LAMP_KEEP") else "") != "0",
+        lawn_draw: grass_draw_asked(),
+        lawn_probe: grass_probe_asked(),
         sets: (env.get("AIL_3D_SETS") else "") != "0",
         ranged: (env.get("AIL_3D_BIND_RANGE") else "") != "0",
         tiles: tile_memory(device),

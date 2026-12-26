@@ -6281,7 +6281,7 @@ pub fn sky_faces(sky Sky, size int = 128) List[image.Image] ! image.ImageError
 pub GRASS_TILE := 8.0
 
 ## The most fields of grass in a scene; more are not drawn.
-pub GRASS_FIELDS := 24
+pub GRASS_FIELDS := 20
 
 ## The side of the patches a field's color and height change over slowly.
 pub GRASS_PATCH := 6.0
@@ -6421,6 +6421,10 @@ pub struct Grass
     ## that shades it, which a blade's foot follows: 0.5 for a ground drawn
     ## with `grass_shaded`, 0 for one drawn plainly.
     pub floor float = 0.5
+    ## From this far off the blades are thinned once more, by `thin_from`
+    ## over the distance, and widened to match: a blade under a pixel wide
+    ## is worth less than its cost. 0 thins by `near` alone.
+    pub thin_from float = 0.0
     ## For a world drawn curved: how far a blade is drawn lower for each
     ## square unit of its root's level distance from the camera (0.00002 is
     ## 0.2 at 100 units), as the game lowers its ground. Only the picture
@@ -6536,6 +6540,13 @@ pub fn grass_floor_light(floor float, away float, ends float) float
     near := (1.0 - away / ends.max(0.001)).max(0.0).min(1.0)
     1.0 - floor * near * near * (3.0 - 2.0 * near)
 
+## The share of a field's blades drawn `away` from the camera: `near` over
+## the distance, and from `thin_from` on that over the distance as well.
+pub fn Grass.share(self, away float) float
+    d := away.max(1.0e-6)
+    first := (self.near / d).min(1.0)
+    if self.thin_from > 0.0 then first * (self.thin_from / d).min(1.0) else first
+
 ## A shader (std.gfx3d.41) for the item under a field of grass: the ground
 ## is darker close to the camera, where it shows between the stalks that
 ## shade it, and its own color from `p3` units off, where blades thin and
@@ -6593,7 +6604,7 @@ pub fn Scene.grass_blade(
         ex := root.x - from.x
         ez := root.z - from.z
         sunk = field.curve * (ex * ex + ez * ez)
-    share := (field.near / away.max(1.0e-6)).min(1.0)
+    share := field.share(away)
     keep := share * field.blades().to_float()
     if i.to_float() >= keep
         return none
@@ -6791,7 +6802,7 @@ pub fn Scene.grass_tiles(self, grounds List[Ground]) List[GrassTile]
                     v3(high.x + pad, high.y + pad, high.z + pad),
                 )
                     continue
-                share := (field.near / away.max(1.0e-6)).min(1.0)
+                share := field.share(away)
                 count := (share * blades.to_float()).ceil().to_int().min(blades)
                 mut points := 3
                 if away < GRASS_CLOSE
@@ -6812,7 +6823,7 @@ pub fn grass_sent(tiles List[GrassTile])(int, int)
 
 ## The floats of the frame's part of `Scene.grass_block` and of each field's.
 pub GRASS_FRAME_FLOATS := 160
-pub GRASS_FIELD_FLOATS := 32
+pub GRASS_FIELD_FLOATS := 36
 
 ## Every ground as the 32-bit words a GPU's blade shader reads, and where
 ## each ground's words start: its heights as floats, row by row, then its
@@ -6954,6 +6965,7 @@ pub fn Scene.grass_block(
         out[o + 26] = field.patchy.max(0.0).min(1.0)
         out[o + 27] = field.floor.max(0.0).min(1.0)
         out[o + 31] = field.curve
+        out[o + 32] = if field.thin_from > 0.0 then field.thin_from else 1.0e30
         dry := grass_rgb(field.dry, linear)
         out[o + 28] = dry.x
         out[o + 29] = dry.y
