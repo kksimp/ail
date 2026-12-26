@@ -1,0 +1,125 @@
+## The shine of strands of hair (std.gfx3d.119): where its two bands lie, how
+## a finish turns it on and how close, and what a picture shows of it.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn near_to(a float, b float) bool
+    (a - b).abs() < 1.0e-6 * (1.0 + b.abs())
+
+fn part(img image.Image, x int, y int, shift int) int
+    (img.pixel(x, y) >> shift) & 255
+
+fn differing(a image.Image, b image.Image) int
+    mut count := 0
+    for y in 0..a.height
+        for x in 0..a.width
+            if a.pixel(x, y) != b.pixel(x, y)
+                count += 1
+    count
+
+## The row down the middle of the picture that is brightest in one channel,
+## less the same row of `plain`.
+fn brightest(img image.Image, plain image.Image, shift int) int
+    mut best := -1
+    mut at := -1
+    for y in 0..img.height
+        more := part(img, img.width / 2, y, shift) - part(plain, img.width / 2, y, shift)
+        if more > best
+            best = more
+            at = y
+    at
+
+fn main() ! render.RenderError
+    # The power: 2 over the roughness to the fourth, less 1.
+    print("power {near_to(gfx3d.strand_power(0.5), 31.0)} {gfx3d.strand_power(1.0)} {gfx3d.strand_power(0.0) == gfx3d.strand_power(0.2)}")
+    # In full where the middle direction is square to the tipped strand,
+    # next to nothing along it, and none on the side away from the light.
+    long := (1.0 + gfx3d.STRAND_WHITE * gfx3d.STRAND_WHITE).sqrt()
+    white, _ := gfx3d.strand_light(100.0, 0.0, 1.0, 1.0 / long, 0.0 - gfx3d.STRAND_WHITE / long)
+    print("white in full {near_to(white, gfx3d.STRAND_WHITE_SHARE)}")
+    wide := (1.0 + gfx3d.STRAND_OWN * gfx3d.STRAND_OWN).sqrt()
+    _, own := gfx3d.strand_light(100.0, 0.0, 1.0, 1.0 / wide, 0.0 - gfx3d.STRAND_OWN / wide)
+    print("own in full {near_to(own, gfx3d.STRAND_OWN_SHARE)}")
+    along, along_own := gfx3d.strand_light(100.0, 0.0, 1.0, 0.0, 1.0)
+    print("along the strand {along < 1.0e-6} {along_own < 0.01}, behind {gfx3d.strand_light(100.0, 0.0, -0.1, 1.0, 0.0)}")
+    print("turned by the green {near_to(gfx3d.strand_turn(1.0), 0.2)} {gfx3d.strand_turn(0.5)}")
+    # A finish has it by its share, how close it is and what it is given.
+    table := [gfx3d.Finish(strand: 0.5, strand_rough: 0.5, near: 100.0)]
+    item := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xffffff, finish: 0)
+    print("close {gfx3d.strand_in(table, item, 0.0, 100.0)}, between {gfx3d.strand_in(table, item, 0.0, 75.0).0}, far {gfx3d.strand_in(table, item, 0.0, 50.0).0}")
+    mut r := render.software()
+    # Half a barrel with its axis across: strands run over it from the top
+    # to the bottom, down their picture.
+    mut p := List[float]()
+    mut n := List[float]()
+    mut uv := List[float]()
+    mut ix := List[int]()
+    for k in 0..33
+        a := 1.5 - k.to_float() * 3.0 / 32.0
+        for side in 0..2
+            p.push(side.to_float() * 2.0 - 1.0)
+            p.push(a.sin())
+            p.push(a.cos())
+            n.push(0.0)
+            n.push(a.sin())
+            n.push(a.cos())
+            uv.push(side.to_float())
+            uv.push(k.to_float() / 32.0)
+        if k < 32
+            o := k * 2
+            for i in [o, o + 2, o + 3, o, o + 3, o + 1]
+                ix.push(i)
+    barrel := r.add_mesh(gfx3d.Mesh(positions: p, normals: n, indices: ix, uvs: uv))
+    # The same with a picture that runs nowhere.
+    blank := r.add_mesh(gfx3d.Mesh(
+        positions: p,
+        normals: n,
+        indices: ix,
+        uvs: [0.5 for _ in uv],
+    ))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 8.0), gfx3d.v3(0.0, 0.0, 0.0), 20.0, 1.0)
+    mut scene := gfx3d.scene(cam, [gfx3d.Instance(
+        mesh: barrel,
+        at: gfx3d.v3(0.0, 0.0, 0.0),
+        color: 0x800000,
+        finish: 0,
+    )], 0x000000)
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 0.1, diffuse: 0.5)
+    scene.finishes = [gfx3d.Finish(near: 10.0)]
+    plain := r.render(scene, 96, 96)?
+    scene.finishes = [gfx3d.Finish(near: 10.0, strand: 1.0, strand_rough: 0.3)]
+    shiny := r.render(scene, 96, 96)?
+    # The light comes from the eye: the middle of the picture is where an
+    # untipped band would be. The white one is nearer the ends (below), the
+    # one in the hair's own color (red here) nearer the roots (above).
+    white_at := brightest(shiny, plain, 8)
+    print("white band below the middle {white_at > 49 and white_at < 60}")
+    mut above := 0
+    mut below := 0
+    for k in 4..16
+        above += part(shiny, 48, 47 - k, 24) - part(plain, 48, 47 - k, 24)
+        below += part(shiny, 48, 48 + k, 24) - part(plain, 48, 48 + k, 24) - (part(shiny, 48, 48 + k, 8) - part(plain, 48, 48 + k, 8))
+    print("own band above it {above > below}")
+    # The same with a lamp where the eye is.
+    mut lamp := scene
+    lamp.light.diffuse = 0.0
+    lamp.light.points = [gfx3d.PointLight(at: gfx3d.v3(0.0, 0.0, 8.0), color: 0xffffff, strength: 1.0, reach: 40.0)]
+    lit := r.render(lamp, 96, 96)?
+    lamp.finishes = [gfx3d.Finish(near: 10.0)]
+    unlit := r.render(lamp, 96, 96)?
+    lamp_at := brightest(lit, unlit, 8)
+    print("a lamp's band {(lamp_at - white_at).abs() <= 2}")
+    # None, far away, or with a picture that runs nowhere: as without.
+    scene.finishes = [gfx3d.Finish(near: 10.0, strand: 0.0, strand_rough: 0.3)]
+    print("none: {differing(plain, r.render(scene, 96, 96)?)} pixels differ")
+    scene.finishes = [gfx3d.Finish(near: 1.0e9, strand: 1.0)]
+    print("far form: {differing(plain, r.render(scene, 96, 96)?)} pixels differ")
+    scene.finishes = [gfx3d.Finish(near: 10.0, strand: 1.0)]
+    scene.items[0].mesh = blank
+    print("no direction: {differing(plain, r.render(scene, 96, 96)?)} pixels differ")
+    # Which effects a scene's shaders hold.
+    print("strands in the shaders: {(scene.lit_extras() & gfx3d.EXTRA_STRAND) != 0}")
+    scene.finishes = [gfx3d.Finish(sheen: 0x404040)]
+    print("without a strand: {(scene.lit_extras() & gfx3d.EXTRA_STRAND) != 0}")
