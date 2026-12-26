@@ -186,7 +186,10 @@ of each mesh, once the GPU has it, only its points, triangles, joints, weights,
 `pick` and replacing or removing a handle answer as before. It cannot be taken
 back. It is off by default, and a renderer without a GPU keeps all, as it draws
 from it. `mesh.for_picking()` is the mesh so reduced: it has no normals, uvs or
-colors and is for no renderer to draw. *(ADR 1847)*
+colors and is for no renderer to draw. With `save_memory(picking: false)` not
+even that stays: of a mesh only `mesh.husk()`, which says whether it is empty,
+bends or stands on stems and keeps the box it hides things behind, and `pick`
+may not be called while a GPU draws. *(ADR 1847)*
 
 **std.gfx3d.21** — `Light.points` holds `PointLight(at, color, strength, reach)`
 lamps. A surface facing one gets `color * strength` scaled by the cosine of the

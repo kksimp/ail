@@ -5103,6 +5103,109 @@ fn lean() ! render.RenderError
         same = same and kept.render(windy, 64, 64)?.pixels == less.render(windy, 64, 64)?.pixels
     print("saving memory: the same in the wind {same}")
 
+## A renderer that keeps no mesh for picking (std.gfx3d.138) draws what a whole
+## one does: a bent mesh, a swaying one, an empty one, one that hides what
+## lies behind it, and a mesh replaced afterwards.
+fn husked() ! render.RenderError
+    mut bent := gfx3d.box(0.8, 0.8, 0.8)
+    for i in 0..bent.vertex_count()
+        bent.joints.extend([i % 2, 0, 0, 0])
+        bent.weights.extend([1.0, 0.0, 0.0, 0.0])
+    meshes := [
+        gfx3d.box(12.0, 0.4, 12.0),
+        bent,
+        gfx3d.crown(0.7, 1.4, 30, 0.4),
+        gfx3d.empty_mesh(),
+        gfx3d.box(3.0, 3.0, 0.3).hiding_all(),
+    ]
+    mut kept := render.open_gpu()?
+    mut less := render.open_gpu()?
+    less.save_memory(picking: false)
+    for mesh in meshes
+        _ := kept.add_mesh(mesh)
+        _ := less.add_mesh(mesh)
+    combs := gfx3d.box(0.9, 0.9, 0.9).combed()
+    _ := kept.add_mesh(combs)
+    _ := less.add_mesh(combs)
+    mut bumps := List[u8]()
+    for y in 0..16
+        for x in 0..16
+            bumps.extend([(60 + x * 9).to_u8(), (190 - y * 8).to_u8(), 220, (y * 16).to_u8()])
+    picture := image.Image(width: 16, height: 16, pixels: bytes.from_list(bumps))
+    rough := kept.add_texture(picture)
+    _ := less.add_texture(picture)
+    cam := gfx3d.camera(gfx3d.v3(1.0, 3.0, 8.0), gfx3d.v3(0.0, 0.5, 0.0), 50.0, 1.0)
+    mut up := gfx3d.identity()
+    up.m[13] = 0.6
+    items := [
+        gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, -0.2, 0.0), color: 0x808070),
+        gfx3d.Instance(
+            mesh: 1,
+            at: gfx3d.v3(-2.0, 0.8, 1.0),
+            color: 0xd04040,
+            pose: [gfx3d.identity(), up],
+        ),
+        gfx3d.Instance(mesh: 2, at: gfx3d.v3(2.0, 1.2, 0.5), color: 0x40a040, sway: 0.4),
+        gfx3d.Instance(mesh: 3, at: gfx3d.v3(0.0, 1.0, 0.0), color: 0xffffff),
+        gfx3d.Instance(mesh: 4, at: gfx3d.v3(0.0, 1.5, 0.0), color: 0x4060c0),
+        gfx3d.Instance(
+            mesh: 1,
+            at: gfx3d.v3(0.3, 0.8, -2.0),
+            color: 0xffff00,
+            pose: [gfx3d.identity(), up],
+        ),
+    ]
+    mut scene := gfx3d.scene(cam, items, 0x102030)
+    # A mark, water that bends, fine relief with drops under snow, stones
+    # with depth, combed hair and a packed pose.
+    scene.veils = [gfx3d.Veil(laid: true), gfx3d.Veil(deep: 1.2, bend: 1.0)]
+    scene.finishes = [gfx3d.Finish(fine: 0.8, fine_tile: 4.0, beads: 10.0, strand: 0.8)]
+    scene.items[4].fine = rough
+    scene.items[4].finish = 0
+    scene.items[0].normals = rough
+    scene.items[0].relief = 0.05
+    scene.items[5].pose = []
+    scene.items[5].bones = gfx3d.packed_pose([gfx3d.identity(), up])
+    scene.items.push(gfx3d.Instance(
+        mesh: 5,
+        at: gfx3d.v3(-0.5, 0.5, 2.5),
+        color: 0x604020,
+        finish: 0,
+    ))
+    scene.items.push(gfx3d.Instance(
+        mesh: 5,
+        at: gfx3d.v3(1.5, 0.0, 2.5),
+        color: 0x202020,
+        veil: 0,
+        alpha: 0.7,
+    ))
+    scene.items.push(gfx3d.Instance(
+        mesh: 5,
+        at: gfx3d.v3(2.8, 0.0, 2.5),
+        color: 0x306070,
+        veil: 1,
+        alpha: 0.5,
+    ))
+    scene.wetness = 0.6
+    scene.snow_cover = 0.3
+    scene.light.shadows = true
+    scene.wind = gfx3d.v3(1.0, 0.0, 0.5)
+    mut apart := 0
+    for round in 0..2
+        for f in 0..3
+            scene.time = 0.4 * f.to_float()
+            a := kept.render(scene, 128, 128)?
+            b := less.render(scene, 128, 128)?
+            for y in 0..128
+                for x in 0..128
+                    if a.pixel(x, y) != b.pixel(x, y)
+                        apart += 1
+        if round == 0
+            for k, mesh in [(1, gfx3d.box(0.8, 1.6, 0.8)), (4, gfx3d.box(2.0, 2.0, 0.3))]
+                kept.update_mesh(k, mesh)?
+                less.update_mesh(k, mesh)?
+    print("saving memory without picking: {apart} pixels unlike a whole renderer's {apart == 0}")
+
 fn main() ! render.RenderError
     mut gpu := render.open_gpu()?
     print(gpu.backend())
@@ -5156,6 +5259,7 @@ fn main() ! render.RenderError
     stood_in(mut gpu, mut cpu)?
     packed_pictures()?
     lean()?
+    husked()?
     lamp_shadowed(mut gpu, mut cpu)?
     haloed(mut gpu, mut cpu)?
     reflected(mut gpu, mut cpu)?

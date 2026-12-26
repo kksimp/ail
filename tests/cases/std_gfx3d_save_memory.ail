@@ -49,11 +49,23 @@ fn main() ! render.RenderError
     windy.wind = gfx3d.v3(1.0, 0.0, 0.0)
     print("in the wind too: {picked([tall], windy) == picked([tall.for_picking()], windy) and tall.for_picking().stemmed()}")
     print("same box: {less[0].bounds() == ball.bounds()}")
+    # A husk is what a GPU's frame still asks of a mesh it has.
+    mut stemmed := gfx3d.box(1.0, 1.0, 1.0)
+    stemmed.sway = [0.0 for _ in 0..stemmed.vertex_count()]
+    husks := [
+        ball.husk(),
+        bent.husk(),
+        stemmed.husk(),
+        gfx3d.empty_mesh().husk(),
+        ball.hiding_all().husk(),
+    ]
+    print("husks: {husks[0].vertex_count()} point, {husks[0].indices.len()} triangles, bends {husks[1].skinned() and not husks[0].skinned()}")
+    print("stems {husks[2].stemmed() and not husks[0].stemmed()}, empty {husks[3].vertex_count() == 0}, hides {husks[4].solid.len() == 6}")
     mut r := render.software()
     _ := r.add_mesh(ball)
     _ := r.add_mesh(bent)
     before := r.render(scene, 64, 64)?
-    r.save_memory()
+    r.save_memory(picking: false)
     again := r.render(scene, 64, 64)?
     print("software keeps what it draws from: {before.pixels == again.pixels}")
-    print("pick on it: {r.pick(scene, 14.0, 32.0, 64, 64) else -1}")
+    print("pick on software, which keeps all: {r.pick(scene, 14.0, 32.0, 64, 64) else -1}")
