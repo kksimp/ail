@@ -1,0 +1,304 @@
+# The parts of std.gfx3d that keep something from frame to frame, all in one
+# street: dyed cloth, live surroundings with walls, a smaller picture in turns,
+# shadows by turns, probes, clouds, snow, grass, water that bends, contact
+# shadows and the mirror of the frame before. Each line ends in true.
+# Prints and returns nothing else: `.native/ail run tools/job3d/together.ail`.
+
+use std.gfx3d
+use std.gfx3d.probes
+use std.gfx3d.render
+use std.image
+use std.time
+
+W := 384
+H := 256
+
+## What one renderer holds of the street. Both hold the same by the same handles.
+struct Street
+    scene gfx3d.Scene
+    live int
+    coat int
+    ## The items in front of the camera that mirror: left out of the sides.
+    car int
+
+fn near(a int, b int) bool
+    for shift in [24, 16, 8, 0]
+        d := ((a >> shift) & 255) - ((b >> shift) & 255)
+        if d.abs() > 6
+            return false
+    true
+
+fn apart(a image.Image, b image.Image) int
+    mut off := 0
+    for y in 0..a.height
+        for x in 0..a.width
+            if not near(a.pixel(x, y), b.pixel(x, y))
+                off += 1
+    off
+
+## A picture whose pixel at (x, y) is `at(x, y)`, four numbers.
+fn drawn(size int, at fn(int, int) List[int]) image.Image
+    mut px := List[u8]()
+    for y in 0..size
+        for x in 0..size
+            for v in at(x, y)
+                px.push(v.to_u8())
+    image.Image(width: size, height: size, pixels: bytes.from_list(px))
+
+fn cloth_picture() image.Image
+    drawn(64, |x, y| [100 + (x % 16) * 3, if y >= 52 then (y - 51) * 10 else 0, 0, 255])
+
+fn slot_picture() image.Image
+    drawn(64, |x, y| [if y % 16 < 5 then 1 else 0, 0, 0, 255])
+
+fn puff(v int) List[int]
+    [v.min(255), v.min(255), v.min(255), 255]
+
+fn rows() List[List[int]]
+    [[0xd02020, 0xf0d040], [0x2040d0, 0xffffff], [0x20a050, 0x202020]]
+
+fn street(mut r render.Renderer) Street ! render.RenderError
+    floor := r.add_mesh(gfx3d.box(24.0, 0.2, 24.0))
+    house := r.add_mesh(gfx3d.box(3.0, 5.0, 14.0))
+    body := r.add_mesh(gfx3d.box(0.8, 1.7, 0.5))
+    car := r.add_mesh(gfx3d.box(2.4, 1.2, 1.0))
+    cube := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    coat := r.add_prepared(gfx3d.dyed(cloth_picture(), slot_picture(), rows(), room: 4))?
+    weave := r.add_texture(drawn(16, |x, y| [
+        128 + (x % 4 - 2) * 20,
+        128 + (y % 4 - 2) * 20,
+        230,
+        255,
+    ]))
+    lamp := r.add_texture(drawn(16, |x, _| [if x % 4 < 2 then 220 else 20, 160, 60, 255]))
+    cloudy := r.add_texture(drawn(32, |x, y| puff(((x - 16) * (x - 16) + (y - 16) * (y - 16)) * 2)))
+    land := r.add_ground(gfx3d.ground([0.1 for _ in 0..81], 9, 24.0))
+    live := r.add_live_environment(size: 64)
+    mut items := [
+        gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x706860, shine: 0.3),
+        gfx3d.Instance(mesh: house, at: gfx3d.v3(-6.0, 2.5, 0.0), color: 0xc09060),
+        gfx3d.Instance(mesh: house, at: gfx3d.v3(6.0, 2.5, 0.0), color: 0x6080a0, shine: 0.6),
+    ]
+    for n in 0..3
+        items.push(gfx3d.Instance(
+            mesh: body,
+            at: gfx3d.v3(n.to_float() * 1.3 - 1.8, 1.0, 2.6),
+            turn: 0.3,
+            color: 0xffffff,
+            texture: coat,
+            dye_row: n,
+            finish: 0,
+            fine: if n == 1 then weave else none,
+        ))
+        # Between them what takes the dyes' place among the card's pictures.
+        items.push(gfx3d.Instance(
+            mesh: cube,
+            at: gfx3d.v3(n.to_float() * 1.3 - 1.2, 0.6, 3.4),
+            color: 0x303030,
+            scale: gfx3d.v3(0.4, 1.0, 0.4),
+            emissive: lamp,
+            fine: if n == 2 then weave else none,
+            finish: 0,
+        ))
+    at := items.len()
+    items.push(gfx3d.Instance(
+        mesh: car,
+        at: gfx3d.v3(2.6, 0.8, 1.0),
+        turn: -0.6,
+        color: 0x404448,
+        shine: 1.0,
+        gloss: 64.0,
+    ))
+    items.push(gfx3d.Instance(
+        mesh: floor,
+        at: gfx3d.v3(0.0, 0.05, -9.0),
+        scale: gfx3d.v3(0.3, 1.0, 0.2),
+        color: 0x104050,
+        shine: 0.8,
+        gloss: 40.0,
+        veil: 0,
+    ))
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(1.2, 2.2, 6.4), gfx3d.v3(-0.2, 0.7, 0.0), 58.0, 1.5),
+        items,
+        0x8090a8,
+    )
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(-0.35, -0.75, -0.5).unit(),
+        ambient: 0.35,
+        diffuse: 0.8,
+        shadows: true,
+        shadow_reach: 40.0,
+        shadow_steps: 3,
+        shadow_turns: 2,
+        lamp_shadows: 1,
+        mirror: 1.0,
+        contact: 0.4,
+        points: [gfx3d.PointLight(
+            at: gfx3d.v3(-2.5, 3.0, 2.0),
+            color: 0xffc080,
+            strength: 2.0,
+            reach: 8.0,
+        )],
+    )
+    scene.finishes = [gfx3d.Finish(sheen: 0x404040, soak: 0.6, fine: 0.8, fine_tile: 6.0)]
+    scene.veils = [gfx3d.Veil(deep: 1.0, bend: 1.0, under: 0x3f9a96)]
+    scene.clouds = gfx3d.Clouds(picture: cloudy, size: 14.0, height: 12.0, cover: 0.4)
+    scene.fog = gfx3d.Fog(color: 0x8090a0, density: 0.02)
+    scene.wetness = 0.4
+    scene.snow_cover = 0.3
+    scene.puddles = gfx3d.Puddles(amount: 0.4)
+    scene.mirror_frame = gfx3d.MirrorFrame()
+    scene.grass = [gfx3d.Grass(ground: land, at: gfx3d.v3(-12.0, 0.0, -12.0), reach: 12.0)]
+    scene.time = 1.5
+    scene.reflections = live
+    mut held := probes.probes([probes.grid(
+        gfx3d.v3(-4.0, 0.3, -4.0),
+        gfx3d.v3(2.0, 1.5, 2.0),
+        5,
+        3,
+        5,
+    )])
+    scene.probes = r.add_probes(held)
+    boxes := [gfx3d.box(1.0, 1.0, 1.0)]
+    mut lit := scene
+    lit.items = [
+        gfx3d.Instance(
+            mesh: 0,
+            at: gfx3d.v3(0.0, 0.0, 0.0),
+            color: 0x706860,
+            scale: gfx3d.v3(24.0, 0.2, 24.0),
+        ),
+        gfx3d.Instance(
+            mesh: 0,
+            at: gfx3d.v3(-6.0, 2.5, 0.0),
+            color: 0xc09060,
+            scale: gfx3d.v3(3.0, 5.0, 14.0),
+        ),
+        gfx3d.Instance(
+            mesh: 0,
+            at: gfx3d.v3(6.0, 2.5, 0.0),
+            color: 0x6080a0,
+            scale: gfx3d.v3(3.0, 5.0, 14.0),
+        ),
+    ]
+    lit.probes = none
+    lit.grass = []
+    world := probes.world(boxes, lit)
+    for _ in 0..8
+        _ := held.fill(world, lit, 100000)
+        _ := held.settle(10.0)
+    r.update_probes(scene.probes else 0, held)?
+    Street(scene: scene, live: live, coat: coat, car: at)
+
+## One call for the street's surroundings, with its house fronts as walls.
+fn around(mut r render.Renderer, s Street, cut bool = false) ! render.RenderError
+    _ := r.refresh_environment(
+        s.live,
+        s.scene,
+        gfx3d.v3(2.6, 1.0, 1.0),
+        leave_out: [s.car],
+        cut: cut,
+        walls: (gfx3d.v3(-4.5, 0.1, -12.0), gfx3d.v3(4.5, 5.0, 12.0)),
+    )?
+
+fn main() ! render.RenderError
+    mut gpu := render.open()
+    mut cpu := render.software()
+    print("together: {gpu.backend()} {gpu.refused()}")
+    if gpu.backend() == "software"
+        return
+    mut here := street(mut gpu)?
+    mut there := street(mut cpu)?
+    gpu.prepare_shrinks([1.5])
+    gpu.prepare_all([here.scene], W, H)?
+    ready, _ := gpu.pipelines_made()
+    began := time.mono_ns()
+
+    # The same picture as the processor's, the mirror of the frame before settled.
+    # Blades differ by the pixel, so the two are compared without grass.
+    grown := here.scene.grass
+    here.scene.grass = []
+    there.scene.grass = []
+    around(mut gpu, here, cut: true)?
+    around(mut cpu, there, cut: true)?
+    mut a := gpu.render_enlarged(here.scene, W, H, W, H)?
+    mut b := cpu.render_enlarged(there.scene, W, H, W, H)?
+    for _ in 0..3
+        a = gpu.render_enlarged(here.scene, W, H, W, H)?
+        b = cpu.render_enlarged(there.scene, W, H, W, H)?
+    off := apart(a, b)
+    print("all of it: {off} of {W * H} pixels differ {off < 4500}")
+
+    # Dyed cloth shows in the car: other outfits there change what it mirrors.
+    mut plain := here
+    for i in 0..plain.scene.items.len()
+        if plain.scene.items[i].dye_row != none
+            plain.scene.items[i].dye_row = none
+    around(mut gpu, plain, cut: true)?
+    unworn := gpu.render_enlarged(here.scene, W, H, W, H)?
+    around(mut gpu, here, cut: true)?
+    worn := gpu.render_enlarged(here.scene, W, H, W, H)?
+    seen := apart(unworn, worn)
+    print("dyed cloth in the live mirror: {seen} pixels change {seen > 40}")
+
+    # A side drawn between two frames changes nothing the frames keep, at
+    # either size. The surroundings themselves stand still, so they too are as
+    # they were.
+    here.scene.grass = grown
+    for factor in [1.0, 1.5]
+        mut shots := List[List[image.Image]]()
+        for calling in [false, true]
+            around(mut gpu, here, cut: true)?
+            # Both begin from what these leave.
+            here.scene.shrink = 1.0
+            here.scene.time = 1.5
+            here.scene.camera = there.scene.camera
+            for _ in 0..4
+                _ := gpu.render_enlarged(here.scene, W, H, W, H)?
+            mut some := List[image.Image]()
+            for n in 0..8
+                here.scene.time = 1.5 + n.to_float() * 0.1
+                here.scene.shrink = if n % 3 == 2 then factor else 1.0
+                here.scene.camera = gfx3d.camera(
+                    gfx3d.v3(1.2 + n.to_float() * 0.05, 2.2, 6.4),
+                    gfx3d.v3(-0.2, 0.7, 0.0),
+                    58.0,
+                    1.5,
+                )
+                if calling
+                    around(mut gpu, here)?
+                some.push(gpu.render_enlarged(here.scene, W, H, W, H)?)
+            shots.push(some)
+        mut worst := 0
+        for n in 0..8
+            for q in 0..shots[0][n].pixels.len()
+                step := shots[0][n].pixels[q].to_int() - shots[1][n].pixels[q].to_int()
+                worst = worst.max(step.abs())
+        print("sides between frames, shrink {factor}: the frames are {worst} steps of 255 apart at most {worst < 2}")
+    here.scene.time = 1.5
+    here.scene.shrink = 1.0
+    here.scene.camera = there.scene.camera
+    here.scene.grass = []
+
+    # Outfits made in play reach a side first and the frame next, and are on
+    # both as the processor has them.
+    for color in [0xe0a020, 0x9020c0]
+        row := gfx3d
+            .dyed(cloth_picture(), slot_picture(), rows(), room: 4)
+            .dye_row([color, 0x101010])
+        worn_now := gpu.add_dye_row(here.coat, row)?
+        _ := cpu.add_dye_row(there.coat, row)?
+        here.scene.items[3].dye_row = worn_now
+        there.scene.items[3].dye_row = worn_now
+        around(mut gpu, here, cut: color == 0x9020c0)?
+        around(mut cpu, there, cut: color == 0x9020c0)?
+        for _ in 0..4
+            a = gpu.render_enlarged(here.scene, W, H, W, H)?
+            b = cpu.render_enlarged(there.scene, W, H, W, H)?
+        far := apart(a, b)
+        print("an outfit made in play, {color.to_hex()}: {far} pixels differ {far < 4500}")
+
+    made, _ := gpu.pipelines_made()
+    print("named to `prepare`: {made - ready} pipelines in the frames {made == ready}")
+    print("together: done in {(time.mono_ns() - began) / 1000000} ms")

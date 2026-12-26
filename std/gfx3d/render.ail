@@ -573,20 +573,29 @@ fn Renderer.ready_for(
 ) ! RenderError
     # The sides of a live environment have effects of their own (std.gfx3d.136).
     mut named := scenes
+    mut sides := [0 for _ in scenes]
     for scene in scenes
         if t := scene.reflections
-            if self.live_ones.contains(t)
+            if held := self.live_ones.get(t)
+                sides.push(held.size)
                 named.push(scene.live_side(scene.items, gfx3d.v3(0.0, 0.0, 0.0), 0, 0.1, 30.0))
     if found := self.vk
         mut other := found
-        other.prepare(named, w, h, enlarges: enlarges, any_effect: any_effect) else err
+        other.prepare(
+            named,
+            w,
+            h,
+            enlarges: enlarges,
+            any_effect: any_effect,
+            sides: sides,
+        ) else err
             # What it made before that stays, and the target may be new.
             self.vk = other
             return RenderError(why: err.why)
         self.vk = other
     if gpu := self.gpu
         mut device := gpu
-        device.prepare(named, w, h, any_effect: any_effect) else err
+        device.prepare(named, w, h, any_effect: any_effect, sides: sides) else err
             self.gpu = device
             return RenderError(why: err.why)
         self.gpu = device
@@ -677,6 +686,8 @@ fn asks(scene gfx3d.Scene) str
         out.push("a posed mesh")
     if scene.items.any(|item| item.shader != none)
         out.push("a shader of the game's own")
+    if scene.items.any(|item| item.dye_row != none)
+        out.push("dyed cloth")
     if scene.items.any(|item| item.veil != none)
         out.push("a veil")
     if scene.particles.len() > 0
