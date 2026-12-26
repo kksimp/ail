@@ -235,13 +235,13 @@ fn Detail.seat(mut self, k int)
             continue
         limit := if level < self.from[k].len() then self.from[k][level] else 0.0
         self.taken[k][level] = 0
-        # Those who may be this fine: not held coarser by a level before,
-        # and large enough. Who is there already counts as larger.
+        # Those who may be this fine or finer: not held coarser by a level
+        # before, and large enough. Who is there already counts as larger.
         self.order.clear()
         for r in 0..count
             i := r * RI
             if self.ri[k][i + R_STATE] != S_FREE
-                and self.ri[k][i + R_CAP] == level
+                and self.ri[k][i + R_CAP] <= level
                 and self.rf[k][r * RF + F_PIXELS] >= limit * (1.0 - MARGIN)
                 self.order.push(r)
         for _ in 0..room.min(self.order.len())
@@ -249,7 +249,7 @@ fn Detail.seat(mut self, k int)
             mut size := 0.0
             for r in self.order
                 i := r * RI
-                if self.ri[k][i + R_CAP] != level
+                if self.ri[k][i + R_CAP] < 0
                     continue
                 mut p := self.rf[k][r * RF + F_PIXELS]
                 if self.ri[k][i + R_LEVEL] <= level
@@ -259,14 +259,14 @@ fn Detail.seat(mut self, k int)
                     best = r
             if best < 0
                 break
-            # Seated: marked by a cap under its level until the others are sent on.
-            self.ri[k][best * RI + R_CAP] = -1 - level
+            # Seated: its cap is marked by a number under 0 until the others are sent on.
+            self.ri[k][best * RI + R_CAP] = -1 - self.ri[k][best * RI + R_CAP]
             self.taken[k][level] += 1
         for r in 0..count
             i := r * RI
-            if self.ri[k][i + R_CAP] == -1 - level
-                self.ri[k][i + R_CAP] = level
-            elif self.ri[k][i + R_CAP] == level
+            if self.ri[k][i + R_CAP] < 0
+                self.ri[k][i + R_CAP] = -1 - self.ri[k][i + R_CAP]
+            elif self.ri[k][i + R_CAP] <= level
                 self.ri[k][i + R_CAP] = level + 1
 
 ## Gives out the changes of level asked for, largest thing first,
@@ -366,14 +366,17 @@ pub fn Detail.pick(
         self.rows[kind][id] = r
         i := r * RI
         f := r * RF
-        # A level with a limit is taken while it has room.
+        # It counts at its level and at every coarser one: each with a limit
+        # must have room, or it starts past that one.
         mut open := level_at(self.from[kind], pixels)
-        while open < self.slots[kind].len()
-            and self.slots[kind][open] > 0
-            and self.taken[kind][open] >= self.slots[kind][open]
-            open += 1
-        if open < self.slots[kind].len() and self.slots[kind][open] > 0
-            self.taken[kind][open] += 1
+        for level in 0..self.slots[kind].len()
+            if level >= open
+                and self.slots[kind][level] > 0
+                and self.taken[kind][level] >= self.slots[kind][level]
+                open = level + 1
+        for level in 0..self.slots[kind].len()
+            if level >= open and self.slots[kind][level] > 0
+                self.taken[kind][level] += 1
         mut first := open.max(ready)
         if not seen
             first = first.max(levels - 1)
