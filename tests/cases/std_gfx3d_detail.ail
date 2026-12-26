@@ -1,4 +1,5 @@
-## std.gfx3d.106: detail by size on the screen. Every line says what was
+## std.gfx3d.106 and std.gfx3d.107: detail by size on the screen, and the
+## budget that steers the quality. Every line says what was
 ## tested and ends true.
 use std.gfx3d
 use std.gfx3d.detail
@@ -12,6 +13,43 @@ fn looking(fov float) gfx3d.Scene
 
 fn ahead(metres float) gfx3d.Vec3
     gfx3d.v3(0.0, 1.6, 0.0 - metres)
+
+## The time between frames for `work` ms of work on a screen that shows a
+## frame every `pace` ms.
+fn shown(work float, pace float) float
+    (work / pace).ceil().max(1.0) * pace
+
+## Runs a budget for 120 s against a load that jumps at 20 s (a frame then
+## takes 12 ms plus 9 for each unit of quality) and eases at 70 s. Gives the
+## seconds from the jump until the quality last changed before 70 s, the
+## changes between 30 s and 70 s, the quality at 70 s and at the end, and
+## what `cost_at(0.7)` says at the end.
+fn budget_run(known bool)(float, int, float, float, float)
+    mut d := detail.detail()
+    d.pace(16.7)
+    mut t := 0.0
+    mut last := 1.0
+    mut settled := 0.0
+    mut late := 0
+    mut at70 := 0.0
+    while t < 120.0
+        base := if t > 70.0 then 2.0 else (if t > 20.0 then 12.0 else 4.0)
+        work := base + 9.0 * d.quality()
+        frame := shown(work, 16.7)
+        if known
+            d.spent(frame, work_ms: work)
+        else
+            d.spent(frame)
+        if t <= 70.0
+            at70 = d.quality()
+        t += frame / 1000.0
+        if d.quality() != last
+            if t > 20.0 and t < 30.0
+                settled = t - 20.0
+            if t > 30.0 and t < 70.0
+                late += 1
+            last = d.quality()
+    (settled, late, at70, d.quality(), d.cost_at(0.7) else -1.0)
 
 fn main()
     people := detail.Kind(from: [150.0, 20.0, 12.0, 4.0])
@@ -235,3 +273,30 @@ fn main()
     q.view(lower, 1080.0, 1.0 / 60.0)
     print("reach of level 1: {reach:.1} m, where it is {at_limit.pixels:.1} pixels; at quality a half: {q.reach(full, 1, 0.24) / reach:.3} {q.reach(part, 1, 0.24) / reach:.3} {q.reach(fixed, 1, 0.24) / reach:.3}")
     print("a kind that is not there: level {q.pick(99, 1, ahead(1.0), 1.0).level}, reach {q.reach(99, 0, 1.0)}")
+
+    # The budget (std.gfx3d.107), with the work known: after a jump in load
+    # the quality settles within 5 s where frames fit again, stays there,
+    # and rises once the load eases.
+    b_settled, b_late, b_at70, b_end, b_cost := budget_run(true)
+    print("budget: settled {b_settled < 5.0} in under 5 s at a quality where 12 + 9q fits 16.7: {12.0 + 9.0 * b_at70 <= 16.7}; changes in the next 40 s: {b_late}; after the load eased it rose: {b_end > b_at70 * 1.5}; a frame at quality 0.7 would take {b_cost:.1} ms")
+    # With only the time between frames: the same, and its tries to rise are few and taken back.
+    blind, tries, low, high, none_known := budget_run(false)
+    print("by the time between frames alone: settled {blind < 9.0}, fits {12.0 + 9.0 * low <= 16.7}, tries in 40 s: {tries <= 4}, rose later {high > low}, cost unknown {none_known < 0.0}")
+    # One long frame in thirty changes nothing; nor does a budget that is
+    # off or held.
+    mut spiky := detail.detail()
+    spiky.pace(16.7)
+    for f in 0..600
+        spiky.spent(if f % 30 == 7 then 50.0 else 16.7, work_ms: 14.0)
+    mut off := detail.detail()
+    mut kept := detail.detail()
+    kept.pace(16.7)
+    kept.hold(0.8)
+    for f in 0..600
+        off.spent(40.0)
+        kept.spent(40.0)
+    print("one long frame in thirty: quality {spiky.quality()}; no pace given: {off.quality()}; held: {kept.quality()}")
+    kept.hold(none)
+    for f in 0..60
+        kept.spent(40.0)
+    print("let go, it steers again: {kept.quality() < 0.8}; never under {detail.QUALITY_LEAST}: {kept.quality() >= detail.QUALITY_LEAST}")

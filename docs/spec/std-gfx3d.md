@@ -2416,3 +2416,41 @@ fn main()
     far := d.pick(people, 2, gfx3d.v3(0.0, 1.6, -30.0), 0.5)
     print("{near.pixels:.0} {near.level} {far.pixels:.0} {far.level}")   # 270 0 9 3
 ```
+
+**std.gfx3d.107** — The budget of a `detail.Detail` steers the quality by the
+time frames take. `d.pace(ms)` gives the wanted time between frames (16.7
+for 60 pictures a second; 0, as at first, turns the budget off).
+`d.spent(frame_ms, work_ms = none)` is called once a frame with the time
+from the frame before to this one on the clock and, when the program knows
+it, how long the frame's work took without the wait for the screen.
+`d.quality()` is what the program writes to `Scene.quality`: 1 at first,
+from 0.5 to 2.
+
+Every half second the reading that nine tenths of the frames are no longer
+than is judged. Frames over 1.08 of the wanted time, or work over the wanted
+time: the quality is multiplied by 0.9. Work under three quarters of the
+wanted time for 3 seconds (1 second when under half): by 1.03. With no
+`work_ms`, frames in step with the screen say nothing against room, so the
+quality rises the same way; a rise that is followed by frames too long is
+taken back, and the quality is not raised past that value for 30 seconds,
+doubled each time up to 300. The 3 readings after a change are left out. A
+GPU's report of its own time is not used: it covers parts of two frames
+where frames overlap (std.gfx3d.29) and grows when the GPU slows its clock.
+
+`d.hold(q)` holds the quality and `d.hold(none)` lets it go; `AIL_DETAIL=N`
+in the environment holds it at `N` from the start, for pictures that must
+repeat. `d.cost_at(q)` is what a frame's work would take at quality `q`, by
+a straight line through the last readings with `work_ms`, or `none` while
+they are fewer than 6 or too alike in quality: a program drawing at a slower
+pace asks it whether the faster one would fit. *(ADR 1815)*
+
+```ail rules=std.gfx3d.107
+use std.gfx3d.detail
+
+fn main()
+    mut d := detail.detail()
+    d.pace(16.7)
+    for _ in 0..60
+        d.spent(33.4, work_ms: 20.0)
+    print("{d.quality() < 1.0} {d.cost_at(1.0) == none}")   # true true
+```

@@ -11,6 +11,7 @@
 ##
 ## It knows sizes, numbers and time, and nothing of what the levels are. Its
 ## state is flat lists, with no object for a thing.
+use std.env
 use std.gfx3d
 
 ## Past a limit by this share before a level changes, so that a thing at a
@@ -120,9 +121,32 @@ pub struct Detail
     jumped bool = true
     fading int = 0
     order List[int] = []
+    ## The budget (std.gfx3d.107): the wanted time between frames, the
+    ## quality, the readings of the half second under way, and what the last
+    ## changes were.
+    wanted float = 0.0
+    level float = 1.0
+    held bool = false
+    frames List[float] = []
+    works List[float] = []
+    span float = 0.0
+    skip int = 0
+    calm float = 0.0
+    before float = 1.0
+    since_rise float = 1.0e9
+    ceiling float = 0.0
+    ceiling_left float = 0.0
+    wait float = 0.0
+    past_quality List[float] = []
+    past_cost List[float] = []
 
+## The state of a view. `AIL_DETAIL=N` in the environment holds the budget's
+## quality at `N`, for pictures that must be the same from run to run.
 pub fn detail() Detail
-    Detail()
+    mut d := Detail()
+    if fixed := (env.get("AIL_DETAIL") else "").to_float()
+        d.hold(fixed)
+    d
 
 ## A kind more; its number.
 pub fn Detail.kind(mut self, k Kind) int
@@ -448,3 +472,163 @@ pub fn Detail.wants(mut self, most int = 8) List[Want]
     while out.len() > most.max(0)
         _ := out.pop()
     out
+
+## The quality's limits, and the share it goes down by when frames take too
+## long and up by when there is room.
+pub QUALITY_LEAST := 0.5
+pub QUALITY_MOST := 2.0
+pub QUALITY_DOWN := 0.9
+pub QUALITY_UP := 1.03
+
+## How long the readings of one judgement span, how long frames must have
+## had room before the quality rises, and the readings left out after a
+## change, while levels that just changed are drawn for the first time.
+pub JUDGE := 0.5
+pub CALM := 3.0
+pub SKIPPED := 3
+
+## A frame counts as too long from this share of the wanted time, and as
+## having room under this share.
+pub TOO_LONG := 1.08
+pub ROOM := 0.75
+
+## After a rise that did not hold, the quality is not raised past where it
+## was for this many seconds, doubled each time up to the most.
+pub RETRY := 30.0
+pub RETRY_MOST := 300.0
+
+## The wanted time between frames in milliseconds (std.gfx3d.107): 16.7 for
+## 60 pictures a second, 33.3 for 30. 0 turns the budget off; the quality
+## stays where it is.
+pub fn Detail.pace(mut self, ms float)
+    if ms != self.wanted
+        self.frames.clear()
+        self.works.clear()
+        self.span = 0.0
+        self.calm = 0.0
+        self.skip = SKIPPED
+    self.wanted = if ms > 0.0 then ms else 0.0
+
+## The quality the budget has come to, from `QUALITY_LEAST` to
+## `QUALITY_MOST`: the program writes it to `Scene.quality`.
+pub fn Detail.quality(self) float
+    self.level
+
+## Holds the quality at `quality`, or lets the budget steer it again with
+## none.
+pub fn Detail.hold(mut self, quality float?)
+    if q := quality
+        self.level = q.max(QUALITY_LEAST).min(QUALITY_MOST)
+        self.held = true
+    else
+        self.held = false
+
+## One frame's times in milliseconds (std.gfx3d.107), once a frame:
+## `frame_ms` from the frame before to this one on the clock, which is what
+## the player sees, and `work_ms`, when the program knows it, how long the
+## frame's work took without the wait for the screen. Every `JUDGE` seconds
+## the nine tenths longest reading is judged against the wanted time: too
+## long, and the quality goes down at once; room for `CALM` seconds (a third
+## of that with the work under half the wanted time), and it goes up a
+## little. A GPU's own report of its time is not asked for: it
+## covers parts of two frames where frames overlap, and grows when the GPU
+## slows its clock for want of work.
+pub fn Detail.spent(mut self, frame_ms float, work_ms float? = none)
+    if self.wanted <= 0.0 or self.held or not (frame_ms > 0.0)
+        return
+    if self.skip > 0
+        self.skip -= 1
+        return
+    self.frames.push(frame_ms)
+    if w := work_ms
+        self.works.push(w)
+    self.span += frame_ms / 1000.0
+    if self.span < JUDGE
+        return
+    long := ninth(mut self.frames)
+    worked := self.works.len() == self.frames.len()
+    work := if worked then ninth(mut self.works) else long
+    span := self.span
+    self.frames.clear()
+    self.works.clear()
+    self.span = 0.0
+    self.since_rise += span
+    if self.ceiling_left > 0.0
+        self.ceiling_left -= span
+    if worked
+        self.past_quality.push(self.level)
+        self.past_cost.push(work)
+        if self.past_quality.len() > 64
+            self.past_quality.remove_at(0)
+            self.past_cost.remove_at(0)
+    if long > self.wanted * TOO_LONG or (worked and work > self.wanted)
+        if self.since_rise < 2.0 * JUDGE + 0.1
+            # The rise did not hold: back to where it was, and not past it for a while.
+            self.level = self.before
+            self.ceiling = self.before
+            self.wait = (self.wait * 2.0).max(RETRY).min(RETRY_MOST)
+            self.ceiling_left = self.wait
+            self.since_rise = 1.0e9
+        else
+            self.level = (self.level * QUALITY_DOWN).max(QUALITY_LEAST)
+        self.calm = 0.0
+        self.skip = SKIPPED
+        return
+    # Room: the work is well under the wanted time; or, with only the time
+    # between frames known and frames in step with the screen, nothing says
+    # there is none, and a careful rise finds out.
+    room := if worked then work < self.wanted * ROOM else true
+    if not room
+        self.calm = 0.0
+        return
+    self.calm += span
+    # With the work under half the wanted time, a third of the wait.
+    patience := if worked and work < self.wanted * 0.5 then CALM / 3.0 else CALM
+    if self.calm < patience or self.level >= QUALITY_MOST
+        return
+    up := (self.level * QUALITY_UP).min(QUALITY_MOST)
+    if self.ceiling_left > 0.0 and up > self.ceiling
+        return
+    if self.ceiling_left <= 0.0 and self.since_rise > 4.0 * CALM
+        # The last rise held: the next failed one waits the short time again.
+        self.wait = 0.0
+    self.before = self.level
+    self.level = up
+    self.since_rise = 0.0
+    self.calm = 0.0
+    self.skip = SKIPPED
+
+## The reading that nine tenths of `xs` are no longer than; sorts `xs`.
+fn ninth(mut xs List[float]) float
+    xs.sort()
+    xs[(xs.len() * 9 / 10).min(xs.len() - 1)]
+
+## What a frame would take at `quality`, in milliseconds (std.gfx3d.107), by
+## a straight line through the last readings: for a program that draws at a
+## slower pace and asks whether the faster one would fit at a lower quality.
+## None while the readings with `work_ms` are too few or too alike in
+## quality to say.
+pub fn Detail.cost_at(self, quality float) float?
+    n := self.past_quality.len()
+    if n < 6
+        return none
+    mut mq := 0.0
+    mut mc := 0.0
+    for i in 0..n
+        mq += self.past_quality[i]
+        mc += self.past_cost[i]
+    mq /= n.to_float()
+    mc /= n.to_float()
+    mut top := 0.0
+    mut under := 0.0
+    mut low := self.past_quality[0]
+    mut high := low
+    for i in 0..n
+        dq := self.past_quality[i] - mq
+        top += dq * (self.past_cost[i] - mc)
+        under += dq * dq
+        low = low.min(self.past_quality[i])
+        high = high.max(self.past_quality[i])
+    if high - low < 0.08 or under <= 0.0
+        return none
+    (mc + top / under * (quality - mq)).max(0.0)

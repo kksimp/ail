@@ -4,7 +4,7 @@
 - **Date:** 2026-12-26
 - **Decided by:** AI (delegated, ADR 0076), on the designer's direction of 2026-12-25
 - **Topic:** graphics
-- **Spec rules:** std.gfx3d.106 ([std-gfx3d.md](../spec/std-gfx3d.md))
+- **Spec rules:** std.gfx3d.106, std.gfx3d.107 ([std-gfx3d.md](../spec/std-gfx3d.md))
 - **Extends:** [ADR 1800](1800-gfx3d-finishes.md) (pixels a metre), [ADR 1692](1692-std-gfx3d.md) (levels by distance)
 
 ## Context
@@ -42,8 +42,22 @@ and time, and nothing of what a level is. No new syntax; a program that does not
 - **Far things are not picked one by one:** `reach(kind, level, size)` is the same limit in metres, to compare with
   the distance of a cell or a merged mesh.
 - **State is flat lists** and one map a kind. 2,000 things with slots cost 0.09 ms a frame on a cloud x86-64 core.
+- **The budget goes by the time between frames against a wanted pace** that the program gives, and by the work's
+  own time when the program knows it. It never asks a GPU for its time: on Apple chips a window's frames overlap
+  and the report covers parts of two (7.6 ms reported at 4.7 ms a frame), and a card with little to do slows its
+  clock and reports more. Down by a tenth at once, up by 3% after 3 calm seconds, judged on the nine tenths
+  longest frame of half a second, so one long frame changes nothing. With frames in step with the screen there is
+  no telling how much room is left, so a rise is a try: one that fails is taken back and not tried again for 30
+  seconds, then 60, up to 300.
+- **The pace (30 or 60) stays the program's.** `cost_at` says what a frame would take at another quality, so a
+  program at 30 can see whether 60 would fit.
 
 ## Alternatives
+
+- **The budget by GPU milliseconds.** What the issue first had. Wrong on both machines for the reasons above.
+  Rejected.
+- **Steering every frame.** Quicker, but one long frame (a mesh drawn for the first time, a collector pause) would
+  lower the quality of the whole scene. Rejected for half-second judgements.
 
 - **In the renderer, by item.** The renderer would have to know which meshes are levels of one thing, what is
   loaded, and what a game thinks matters; and two views of one scene would need two states. ADR 1692 turned size on
