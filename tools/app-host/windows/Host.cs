@@ -1478,6 +1478,7 @@ class Mapped
 {
     public IntPtr Base, View;
     public int W, H, Stride, Count, Current;
+    public bool Smooth; // a 3-D view's picture: smoothed when scaled
     public Stopwatch Since = Stopwatch.StartNew();
     public List<object> Texts = new List<object>();
 }
@@ -1652,7 +1653,7 @@ static class Surfaces
         IntPtr view = MapViewOfFile(map, 4, 0, 0, (UIntPtr)(ulong)bytes);
         CloseHandle(map); // the view keeps the section alive
         if (view == IntPtr.Zero) return false;
-        lock (maps) maps[id] = new Mapped { Base = (IntPtr)(view.ToInt64() + offset), View = view, W = w, H = h, Stride = stride, Count = count };
+        lock (maps) maps[id] = new Mapped { Base = (IntPtr)(view.ToInt64() + offset), View = view, W = w, H = h, Stride = stride, Count = count, Smooth = Json.Flag(Json.Get(obj, "smooth")) };
         return true;
     }
 
@@ -1695,11 +1696,14 @@ static class Surfaces
             swap.SetColorMatrix(new ColorMatrix(new float[][] {
                 new float[] { 0, 0, 1, 0, 0 }, new float[] { 0, 1, 0, 0, 0 }, new float[] { 1, 0, 0, 0, 0 },
                 new float[] { 0, 0, 0, 1, 0 }, new float[] { 0, 0, 0, 0, 1 } }));
+            swap.SetWrapMode(WrapMode.TileFlipXY); // a smoothed edge must not take in what is outside
         }
         return swap;
     }
 
-    /// Draws buffer `Current` as the whole canvas, scaled without smoothing, and leaves `g` unscaled.
+    /// Draws buffer `Current` as the whole canvas and leaves `g` unscaled. A 2-D surface is scaled
+    /// without smoothing, so pixel art stays square. A 3-D view's (`"smooth":true`, std.gfx3d.36) is
+    /// smoothed when its size differs from the canvas's, and copied pixel for pixel when it does not.
     public static void Draw(string id, Graphics g, Size size)
     {
         Mapped m = Get(id);
@@ -1708,7 +1712,8 @@ static class Surfaces
         IntPtr at = (IntPtr)(m.Base.ToInt64() + (long)m.Current * m.Stride * m.H);
         using (var img = new Bitmap(m.W, m.H, m.Stride, PixelFormat.Format32bppRgb, at))
         {
-            g.InterpolationMode = InterpolationMode.NearestNeighbor;
+            bool exact = size.Width == m.W && size.Height == m.H;
+            g.InterpolationMode = m.Smooth && !exact ? InterpolationMode.Bilinear : InterpolationMode.NearestNeighbor;
             g.PixelOffsetMode = PixelOffsetMode.Half;
             g.DrawImage(img, new Rectangle(0, 0, size.Width, size.Height), 0, 0, m.W, m.H, GraphicsUnit.Pixel, Swap());
         }
