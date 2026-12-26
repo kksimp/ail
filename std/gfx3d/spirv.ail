@@ -174,14 +174,16 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     mostly := m.id()
     gusts := m.id()
     waves := m.id()
-    # -0.125, 1 / 64, 64, 10, 100 and 8, for gusts that are not the usual.
-    held := [m.id(), m.id(), m.id(), m.id(), m.id(), m.id()]
-    # A bool, and -1, 4096 and 1023, for a mesh with heights of its own.
+    # A bool, and -1, 4096, 1023 and -65536, for a mesh with heights of its own
+    # and an item with `shade` off.
     flag := m.id()
-    packing := [m.id(), m.id(), m.id()]
+    packing := [m.id(), m.id(), m.id(), m.id()]
     way_off := m.id()
     way_least := m.id()
     way_worn := m.id()
+    soak_k := [m.id(), m.id()]
+    # -0.125, 1 / 64, 64, 10, 100 and 8, for gusts that are not the usual.
+    held := [m.id(), m.id(), m.id(), m.id(), m.id(), m.id()]
     in_joints := m.id()
     in_weights := m.id()
     glsl := m.id()
@@ -300,13 +302,9 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     m.op(43, [b.float_t, mostly, 0x3F266666])
     m.op(43, [b.float_t, gusts, 0x3EB33333])
     m.op(43, [b.float_t, waves, 0x3FC00000])
-    for at, bits in [
-        0xBE000000, 0x3C800000, 0x42800000, 0x41200000, 0x42C80000, 0x41000000,
-    ].enumerate()
-        m.op(43, [b.float_t, held[at], bits])
-    # OpTypeBool; -1.0, 4096.0 and 1023.0 as bits.
+    # OpTypeBool; -1.0, 4096.0, 1023.0 and -65536.0 as bits.
     m.op(20, [flag])
-    for at, bits in [0xBF800000, 0x45800000, 0x447FC000].enumerate()
+    for at, bits in [0xBF800000, 0x45800000, 0x447FC000, 0xC7800000].enumerate()
         m.op(43, [b.float_t, packing[at], bits])
     # 40, 0.05, 0.002, 0.6, 5.3, 7.1 and 6.1 as bits, for leaves' flutter.
     shaking := [m.id() for _ in 0..7]
@@ -318,6 +316,12 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     m.op(43, [b.float_t, way_off, 0x41800000])
     m.op(43, [b.float_t, way_least, 0x41000000])
     m.op(43, [b.float_t, way_worn, 0x41780000])
+    m.op(43, [b.float_t, soak_k[0], 0x3F000000])
+    m.op(43, [b.float_t, soak_k[1], 0x43800000])
+    for at, bits in [
+        0xBE000000, 0x3C800000, 0x42800000, 0x41200000, 0x42C80000, 0x41000000,
+    ].enumerate()
+        m.op(43, [b.float_t, held[at], bits])
     if shadows
         m.op(59, [out_v4_t, out_s, 3])
     if lit
@@ -455,17 +459,42 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     # OpBitwiseAnd 199, OpConvertSToF 111.
     rest := emit(mut m, 61, b.v4, [in_rest])
     # The color's fourth part carries the item's rain_code, the fraction of its
-    # joints' start (std.gfx3d.123), less 1 for an item with `shade` off
-    # (std.gfx3d.112), whose own fourth part is -1 or under.
-    # OpCompositeInsert 82; GLSL.std.450 Fract 10; OpFOrdLessThanEqual 188.
-    taken := emit(mut m, 12, b.float_t, [glsl, 10, emit(mut m, 81, b.float_t, [rest, 0])])
+    # joints' start (std.gfx3d.123).
+    # OpCompositeInsert 82; GLSL.std.450 Fract 10.
+    mut carried := emit(mut m, 12, b.float_t, [glsl, 10, emit(mut m, 81, b.float_t, [rest, 0])])
+    # Red and green hold what its two finishes drink of the rain
+    # (gfx3d.Scene.soaks, std.gfx3d.126), 2 for each step: carried there too,
+    # 1 for each step of the first and 256 for the second's. Floor is 8.
+    mut plainer := given[7]
+    for k in 0..2
+        held_with := emit(mut m, 81, b.float_t, [given[7], k])
+        steps := emit(mut m, 12, b.float_t, [glsl, 8, emit(
+            mut m,
+            133,
+            b.float_t,
+            [held_with, soak_k[0]],
+        )])
+        plainer = emit(mut m, 82, b.v4, [
+            emit(mut m, 131, b.float_t, [held_with, emit(mut m, 129, b.float_t, [steps, steps])]),
+            plainer,
+            k,
+        ])
+        carried = emit(mut m, 129, b.float_t, [carried, if k == 0 then steps else emit(
+            mut m,
+            133,
+            b.float_t,
+            [steps, soak_k[1]],
+        )])
+    # An item with `shade` off (std.gfx3d.112), whose own fourth part is -1 or
+    # under, has 65536 less: under 0, the rest read as before.
+    # OpFOrdLessThanEqual 188.
     bare := emit(mut m, 188, flag, [emit(mut m, 81, b.float_t, [given[7], 3]), packing[0]])
-    carried := emit(mut m, 129, b.float_t, [taken, emit(mut m, 169, b.float_t, [
+    carried = emit(mut m, 129, b.float_t, [carried, emit(mut m, 169, b.float_t, [
         bare,
-        packing[0],
+        packing[3],
         b.zero,
     ])])
-    m.op(62, [out_color, emit(mut m, 82, b.v4, [carried, given[7], 3])])
+    m.op(62, [out_color, emit(mut m, 82, b.v4, [carried, plainer, 3])])
     mut colors := List[int]()
     for k in [1, 2]
         word := emit(mut m, 110, b.int_t, [emit(mut m, 81, b.float_t, [rest, k])])
@@ -845,7 +874,10 @@ fn mesh_fragment(
         lamps.cloud_at = lamps.finish_at + (if lamps.finishes then 1 else 0)
         # What lies under water (std.gfx3d.137), after the clouds.
         lamps.bend_at = lamps.cloud_at + (if lamps.cloudy then 1 else 0)
-        lamps.many_at = lamps.bend_at + (if lamps.watery then 1 else 0)
+        # Lying snow's (std.gfx3d.130), after those.
+        lamps.snow_at = lamps.bend_at + (if lamps.watery then 1 else 0)
+        lamps.snowy = (extras & gfx3d.EXTRA_WET) != 0 and not veiled
+        lamps.many_at = lamps.snow_at + (if lamps.snowy then 1 else 0)
         # Depth from a picture of heights (std.gfx3d.125).
         lamps.relief = (extras & gfx3d.EXTRA_RELIEF) != 0 and not veiled and not layered
         # Rings are in puddles and on water.
@@ -988,6 +1020,8 @@ fn mesh_fragment(
         # with what gives the pixels a metre covers and `gfx3d.sunk_scale`.
         m.op(71, [lamps.finish_t, 6, 16])
         m.op(72, [lamps.frame_t, lamps.finish_at, 35, 2336])
+    if lamps.snowy
+        m.op(72, [lamps.frame_t, lamps.snow_at, 35, 1360])
     if lamps.many
         # The rest of the block, in fours of floats: `gfx3d.many_block`.
         m.op(71, [lamps.many_t, 6, 16])
@@ -1067,9 +1101,23 @@ fn mesh_fragment(
     takes := lit and mirrors and not veiled and (extras & gfx3d.EXTRA_WET) != 0
     # 64, 32, 31 and 1 / 31 as bits, for the item's rain_code.
     take_k := [m.id() for _ in 0..4]
+    # For what it drinks: 1 / 256, 256, 1 / 255, 1 / 0.4765, 0.5235, and how
+    # far SOAK_DARK, SOAK_SHINE and SOAK_ROUGH are from their dry kin.
+    drink_k := [m.id() for _ in 0..8]
     if takes
         for k, bits in [0x42800000, 0x42000000, 0x41F80000, 0x3D042108].enumerate()
             m.op(43, [b.float_t, take_k[k], bits])
+        for k, v in [
+            1.0 / 256.0,
+            256.0,
+            1.0 / 255.0,
+            1.0 / 0.4765,
+            0.5235,
+            gfx3d.SOAK_DARK - gfx3d.WET_DARK,
+            gfx3d.WET_SHINE - gfx3d.SOAK_SHINE,
+            gfx3d.SOAK_ROUGH - gfx3d.MATERIAL_WET,
+        ].enumerate()
+            m.op(43, [b.float_t, drink_k[k], float_bits32(v)])
     m.op(32, [flat_v4, 1, b.v4])
     m.op(59, [flat_v4, in_color, 1])
     m.op(59, [in_v3, in_dir, 1])
@@ -1137,7 +1185,10 @@ fn mesh_fragment(
                 m.op(59, [lamps.f_float, id, 7])
     n := emit(mut m, 61, b.v3, [in_n])
     # OpExtInst 12: Normalize 69, FMax 40. OpDot 148, OpFNegate 127.
+    # How much of the rain it drinks there (std.gfx3d.126), with `takes`.
+    mut soak := 0
     mut unit := emit(mut m, 12, b.v3, [glsl, 69, n])
+    mut flat_unit := unit
     mut shine := 0
     mut gloss := 0
     mut mat := 0
@@ -1282,6 +1333,7 @@ fn mesh_fragment(
                 written,
             ])
         level := emit(mut m, 81, b.float_t, [unit, 1])
+        flat_unit = unit
         unit = bumped(
             mut m,
             b,
@@ -1369,11 +1421,60 @@ fn mesh_fragment(
             # How much of the wetness the item takes (gfx3d.rain_taken):
             # OpFOrdGreaterThanEqual 190, GLSL.std.450 Floor 8. Its picture is
             # read here once and used again below.
-            # GLSL.std.450 Fract 10: under 0 for an item with `shade` off.
-            coded := emit(mut m, 12, b.float_t, [glsl, 10, emit(mut m, 81, b.float_t, [
-                emit(mut m, 61, b.v4, [in_color]),
-                3,
-            ])])
+            whole := emit(mut m, 81, b.float_t, [emit(mut m, 61, b.v4, [in_color]), 3])
+            drinks := emit(mut m, 12, b.float_t, [glsl, 8, whole])
+            coded := emit(mut m, 131, b.float_t, [whole, drinks])
+            # What it drinks here (gfx3d.soak_at, std.gfx3d.126). GLSL.std.450
+            # Fract 10: an item with `shade` off has 65536 less.
+            in_256 := emit(mut m, 133, b.float_t, [drinks, drink_k[0]])
+            wraps := emit(mut m, 12, b.float_t, [glsl, 8, in_256])
+            firsts := emit(mut m, 133, b.float_t, [
+                emit(mut m, 131, b.float_t, [in_256, wraps]),
+                drink_k[1],
+            ])
+            seconds := emit(mut m, 133, b.float_t, [
+                emit(mut m, 12, b.float_t, [glsl, 10, emit(
+                    mut m,
+                    133,
+                    b.float_t,
+                    [wraps, drink_k[0]],
+                )]),
+                drink_k[1],
+            ])
+            reddish := emit(mut m, 169, b.float_t, [
+                has,
+                emit(mut m, 81, b.float_t, [texel, 0]),
+                b.zero,
+            ])
+            low := emit(mut m, 12, b.float_t, [
+                glsl,
+                43,
+                emit(mut m, 131, b.float_t, [b.one, emit(
+                    mut m,
+                    133,
+                    b.float_t,
+                    [reddish, drink_k[3]],
+                )]),
+                b.zero,
+                b.one,
+            ])
+            high := emit(mut m, 12, b.float_t, [
+                glsl,
+                43,
+                emit(mut m, 133, b.float_t, [
+                    emit(mut m, 131, b.float_t, [reddish, drink_k[4]]),
+                    drink_k[3],
+                ]),
+                b.zero,
+                b.one,
+            ])
+            soak = emit(mut m, 133, b.float_t, [
+                emit(mut m, 129, b.float_t, [
+                    emit(mut m, 133, b.float_t, [firsts, low]),
+                    emit(mut m, 133, b.float_t, [seconds, high]),
+                ]),
+                drink_k[2],
+            ])
             held := emit(mut m, 12, b.float_t, [glsl, 8, emit(mut m, 129, b.float_t, [
                 emit(mut m, 133, b.float_t, [coded, take_k[0]]),
                 lamps.half,
@@ -1423,6 +1524,245 @@ fn mesh_fragment(
                 )])
             if lamps.cover
                 lamps.open = emit(mut m, 133, b.float_t, [lamps.open, taken])
+            # Lying snow (std.gfx3d.130, gfx3d.snow_share): where it lies it
+            # wins over water, soak, gloss and the finishes' shine.
+            flags_at := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [
+                lamps.frame,
+                lamps.nth[lamps.snow_at],
+            ])])
+            cover := emit(mut m, 81, b.float_t, [flags_at, 3])
+            lies := emit(mut m, 81, b.float_t, [flat_unit, 1])
+            # gfx3d.snow_share, a line for a line. GLSL.std.450 Length is 66,
+            # FClamp 43, FMax 40, FMin 37.
+            where_at := emit(mut m, 61, b.v3, [lamps.in_world])
+            eye := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [lamps.frame, b.c0])])
+            away := emit(mut m, 133, b.float_t, [
+                emit(mut m, 12, b.float_t, [glsl, 66, emit(mut m, 131, b.v3, [
+                    emit(mut m, 79, b.v3, [eye, eye, 0, 1, 2]),
+                    where_at,
+                ])]),
+                emit(mut m, 81, b.float_t, [eye, 3]),
+            ])
+            wx := emit(mut m, 81, b.float_t, [where_at, 0])
+            wy := emit(mut m, 81, b.float_t, [where_at, 1])
+            wz := emit(mut m, 81, b.float_t, [where_at, 2])
+            turned_x := emit(mut m, 129, b.float_t, [
+                emit(mut m, 133, b.float_t, [wx, lamps.snowc[22]]),
+                emit(mut m, 133, b.float_t, [wz, lamps.snowc[23]]),
+            ])
+            turned_z := emit(mut m, 131, b.float_t, [
+                emit(mut m, 133, b.float_t, [wz, lamps.snowc[22]]),
+                emit(mut m, 133, b.float_t, [wx, lamps.snowc[23]]),
+            ])
+            grains := puddle_wave(
+                mut m,
+                b,
+                lamps,
+                glsl,
+                emit(mut m, 133, b.float_t, [
+                    emit(mut m, 129, b.float_t, [turned_x, emit(
+                        mut m,
+                        133,
+                        b.float_t,
+                        [wy, lamps.snowc[11]],
+                    )]),
+                    lamps.snowc[12],
+                ]),
+                emit(mut m, 133, b.float_t, [
+                    emit(mut m, 129, b.float_t, [turned_z, emit(
+                        mut m,
+                        133,
+                        b.float_t,
+                        [wy, lamps.snowc[13]],
+                    )]),
+                    lamps.snowc[12],
+                ]),
+            )
+            near := emit(mut m, 12, b.float_t, [
+                glsl,
+                43,
+                emit(mut m, 131, b.float_t, [lamps.snowc[14], emit(
+                    mut m,
+                    133,
+                    b.float_t,
+                    [away, lamps.snowc[15]],
+                )]),
+                b.zero,
+                b.one,
+            ])
+            fine := emit(mut m, 133, b.float_t, [
+                emit(mut m, 131, b.float_t, [grains, lamps.half]),
+                near,
+            ])
+            spot_x := emit(mut m, 133, b.float_t, [wx, lamps.snowc[3]])
+            spot_z := emit(mut m, 133, b.float_t, [wz, lamps.snowc[3]])
+            wide_snow := puddle_wave(mut m, b, lamps, glsl, spot_x, spot_z)
+            fine_snow := puddle_wave(
+                mut m,
+                b,
+                lamps,
+                glsl,
+                emit(mut m, 129, b.float_t, [
+                    emit(mut m, 133, b.float_t, [spot_x, lamps.pudc[2]]),
+                    lamps.pudc[3],
+                ]),
+                emit(mut m, 129, b.float_t, [
+                    emit(mut m, 133, b.float_t, [spot_z, lamps.pudc[2]]),
+                    lamps.pudc[4],
+                ]),
+            )
+            held_snow := emit(mut m, 129, b.float_t, [
+                emit(mut m, 129, b.float_t, [
+                    emit(mut m, 133, b.float_t, [lamps.pudc[0], wide_snow]),
+                    emit(mut m, 133, b.float_t, [lamps.pudc[1], fine_snow]),
+                ]),
+                emit(mut m, 133, b.float_t, [lamps.half, fine]),
+            ])
+            tilt := emit(mut m, 12, b.float_t, [
+                glsl,
+                43,
+                emit(mut m, 133, b.float_t, [
+                    emit(mut m, 131, b.float_t, [b.one, emit(
+                        mut m,
+                        148,
+                        b.float_t,
+                        [unit, flat_unit],
+                    )]),
+                    lamps.snowc[2],
+                ]),
+                b.zero,
+                b.one,
+            ])
+            steeper := emit(mut m, 12, b.float_t, [
+                glsl,
+                40,
+                emit(mut m, 131, b.float_t, [b.one, lies]),
+                b.zero,
+            ])
+            level_snow := emit(mut m, 131, b.float_t, [
+                emit(mut m, 131, b.float_t, [
+                    emit(mut m, 131, b.float_t, [
+                        emit(mut m, 133, b.float_t, [
+                            emit(mut m, 12, b.float_t, [glsl, 37, cover, b.one]),
+                            emit(mut m, 129, b.float_t, [lamps.snowc[8], tilt]),
+                        ]),
+                        lamps.snowc[9],
+                    ]),
+                    held_snow,
+                ]),
+                emit(mut m, 133, b.float_t, [lamps.half, steeper]),
+            ])
+            patch_snow := emit(mut m, 12, b.float_t, [
+                glsl,
+                43,
+                emit(mut m, 133, b.float_t, [level_snow, lamps.snowc[10]]),
+                b.zero,
+                b.one,
+            ])
+            dust := emit(mut m, 133, b.float_t, [
+                emit(mut m, 12, b.float_t, [
+                    glsl,
+                    37,
+                    emit(mut m, 133, b.float_t, [cover, lamps.snowc[16]]),
+                    lamps.snowc[24],
+                ]),
+                emit(mut m, 12, b.float_t, [
+                    glsl,
+                    43,
+                    emit(mut m, 129, b.float_t, [lamps.snowc[17], emit(
+                        mut m,
+                        133,
+                        b.float_t,
+                        [fine, lamps.snowc[18]],
+                    )]),
+                    b.zero,
+                    b.one,
+                ]),
+            ])
+            faces := emit(mut m, 12, b.float_t, [
+                glsl,
+                43,
+                emit(mut m, 133, b.float_t, [
+                    emit(mut m, 131, b.float_t, [lies, lamps.snowc[0]]),
+                    lamps.snowc[1],
+                ]),
+                b.zero,
+                b.one,
+            ])
+            lamps.snow = emit(mut m, 133, b.float_t, [faces, emit(
+                mut m,
+                12,
+                b.float_t,
+                [glsl, 40, patch_snow, dust],
+            )])
+            if not layered and not veiled
+                lamps.snow = emit(mut m, 133, b.float_t, [lamps.snow, emit(mut m, 169, b.float_t, [
+                    emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), b.zero]),
+                    emit(mut m, 12, b.float_t, [
+                        glsl,
+                        43,
+                        emit(mut m, 129, b.float_t, [lamps.snowc[4], emit(
+                            mut m,
+                            133,
+                            b.float_t,
+                            [fine, lamps.snowc[19]],
+                        )]),
+                        lamps.snowc[20],
+                        b.one,
+                    ]),
+                    b.one,
+                ])])
+            # None at no cover, and none where the rain does not reach.
+            reached := emit(mut m, 169, b.float_t, [
+                emit(mut m, 186, d.bool_t, [cover, b.zero]),
+                if lamps.cover then lamps.open else taken,
+                b.zero,
+            ])
+            grain := emit(mut m, 133, b.float_t, [
+                emit(mut m, 133, b.float_t, [
+                    emit(mut m, 133, b.float_t, [lamps.half, fine]),
+                    lamps.snow,
+                ]),
+                reached,
+            ])
+            lamps.snow = emit(mut m, 133, b.float_t, [lamps.snow, reached])
+            # It fills the joints, and its grains catch the light; where none
+            # lies the normal is as it was.
+            filled := emit(mut m, 133, b.float_t, [lamps.snowc[21], lamps.snow])
+            grainy := emit(mut m, 129, b.v3, [
+                emit(mut m, 12, b.v3, [glsl, 46, unit, flat_unit, thrice(mut m, b, filled)]),
+                emit(mut m, 80, b.v3, [grain, b.zero, emit(mut m, 127, b.float_t, [grain])]),
+            ])
+            unit = emit(mut m, 12, b.v3, [glsl, 69, grainy])
+            clear_of := emit(mut m, 131, b.float_t, [b.one, lamps.snow])
+            if lamps.lawn
+                # Snow lies over what grass makes of its ground
+                # (gfx3d.GroundColor.snowed). OpCompositeConstruct is 80.
+                lamps.lawn_rgb = emit(mut m, 129, b.v3, [
+                    emit(mut m, 142, b.v3, [lamps.lawn_rgb, clear_of]),
+                    emit(mut m, 80, b.v3, [lamps.snow, lamps.snow, lamps.snow]),
+                ])
+                lamps.lawn_laid = emit(mut m, 142, b.v3, [lamps.lawn_laid, clear_of])
+            if lamps.cover
+                lamps.open = emit(mut m, 133, b.float_t, [lamps.open, clear_of])
+            else
+                taken = emit(mut m, 133, b.float_t, [taken, clear_of])
+            soak = emit(mut m, 133, b.float_t, [soak, clear_of])
+            shine = emit(mut m, 133, b.float_t, [shine, clear_of])
+            if lamps.material
+                lamps.mat_metal = emit(mut m, 133, b.float_t, [lamps.mat_metal, clear_of])
+                lamps.mat_rough = emit(mut m, 129, b.float_t, [lamps.mat_rough, emit(
+                    mut m,
+                    133,
+                    b.float_t,
+                    [emit(mut m, 131, b.float_t, [b.one, lamps.mat_rough]), lamps.snow],
+                )])
+            if lamps.finishes
+                gone := thrice(mut m, b, clear_of)
+                lamps.sheen = emit(mut m, 133, b.v3, [lamps.sheen, gone])
+                lamps.wrap = emit(mut m, 133, b.v3, [lamps.wrap, gone])
+                if lamps.strands
+                    lamps.combed = emit(mut m, 133, b.float_t, [lamps.combed, clear_of])
         if lamps.puddles
             # A puddle's water lies level (std.gfx3d.82, gfx3d.puddle_share),
             # by the surface's own normal. GLSL.std.450 SmoothStep is 49.
@@ -1569,7 +1909,22 @@ fn mesh_fragment(
             b.zero,
             b.one,
         ])
-        wet = emit(mut m, 133, b.float_t, [wetness, up])
+        mut spread := up
+        if takes
+            # What drinks is wet on every side (gfx3d.soak_share).
+            spread = emit(mut m, 129, b.float_t, [up, emit(mut m, 133, b.float_t, [soak, emit(
+                mut m,
+                131,
+                b.float_t,
+                [b.one, up],
+            )])])
+        wet = emit(mut m, 133, b.float_t, [wetness, spread])
+        if takes and lamps.finishes
+            # Wet fibres lie flat: cloth loses its shine.
+            lamps.sheen = emit(mut m, 142, b.v3, [lamps.sheen, emit(mut m, 131, b.float_t, [
+                b.one,
+                emit(mut m, 133, b.float_t, [soak, wet]),
+            ])])
         # A cut-out holds no film of water and darkens half as much
         # (std.gfx3d.123): OpFOrdGreaterThan 186, OpSelect 169.
         mut film := wet
@@ -1583,11 +1938,23 @@ fn mesh_fragment(
             )])
         if not layered and not veiled
             leaf := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), b.zero])
-            film = emit(mut m, 169, b.float_t, [leaf, b.zero, film])
+            film = emit(mut m, 169, b.float_t, [
+                leaf,
+                if takes then emit(mut m, 133, b.float_t, [wet, soak]) else b.zero,
+                film,
+            ])
             dims := if lamps.lawn then lawn_dimmed(mut m, b, lamps, wet) else wet
             wet = emit(mut m, 169, b.float_t, [
                 leaf,
-                emit(mut m, 133, b.float_t, [wet, lamps.half]),
+                emit(mut m, 133, b.float_t, [
+                    wet,
+                    if takes then emit(mut m, 129, b.float_t, [lamps.half, emit(
+                        mut m,
+                        133,
+                        b.float_t,
+                        [lamps.half, soak],
+                    )]) else lamps.half,
+                ]),
                 dims,
             ])
         elif lamps.lawn
@@ -1595,7 +1962,15 @@ fn mesh_fragment(
         short := emit(mut m, 12, b.float_t, [
             glsl,
             40,
-            emit(mut m, 131, b.float_t, [lamps.half, shine]),
+            emit(mut m, 131, b.float_t, [
+                if takes then emit(mut m, 131, b.float_t, [lamps.half, emit(
+                    mut m,
+                    133,
+                    b.float_t,
+                    [soak, drink_k[6]],
+                )]) else lamps.half,
+                shine,
+            ]),
             b.zero,
         ])
         shine = emit(mut m, 129, b.float_t, [shine, emit(mut m, 133, b.float_t, [short, film])])
@@ -1603,6 +1978,14 @@ fn mesh_fragment(
         # WET_GLOSS to WET_POOL with the fourth power of `wet`.
         wet2 := emit(mut m, 133, b.float_t, [film, film])
         mut stands := emit(mut m, 133, b.float_t, [wet2, wet2])
+        if takes
+            # None stands on what drinks it.
+            stands = emit(mut m, 133, b.float_t, [stands, emit(
+                mut m,
+                131,
+                b.float_t,
+                [b.one, soak],
+            )])
         if lamps.puddles
             # With puddles, water stands only in them (std.gfx3d.82).
             pools := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [
@@ -1633,7 +2016,15 @@ fn mesh_fragment(
             drier := emit(mut m, 12, b.float_t, [
                 glsl,
                 40,
-                emit(mut m, 131, b.float_t, [lamps.mat_rough, lamps.matc[1]]),
+                emit(mut m, 131, b.float_t, [
+                    lamps.mat_rough,
+                    if takes then emit(mut m, 129, b.float_t, [lamps.matc[1], emit(
+                        mut m,
+                        133,
+                        b.float_t,
+                        [soak, drink_k[7]],
+                    )]) else lamps.matc[1],
+                ]),
                 b.zero,
             ])
             lamps.mat_rough = emit(mut m, 131, b.float_t, [lamps.mat_rough, emit(
@@ -2171,6 +2562,10 @@ fn mesh_fragment(
             thrice(mut m, b, lamps.waterc[0]),
             thrice(mut m, b, foam),
         ])
+    if takes
+        # Lying snow's color stands in for the surface's (std.gfx3d.130).
+        white := emit(mut m, 80, b.v3, [lamps.snowc[5], lamps.snowc[6], lamps.snowc[7]])
+        albedo = emit(mut m, 12, b.v3, [glsl, 46, albedo, white, thrice(mut m, b, lamps.snow)])
     if lit
         albedo = decoded(mut m, b, d, lamps, glsl, albedo)
         if lamps.material
@@ -2196,12 +2591,15 @@ fn mesh_fragment(
             )])
 
         if mirrors
-            left := emit(mut m, 131, b.float_t, [b.one, emit(
-                mut m,
-                133,
-                b.float_t,
-                [lamps.sky[0], wet],
-            )])
+            left := emit(mut m, 131, b.float_t, [b.one, emit(mut m, 133, b.float_t, [
+                if takes then emit(mut m, 129, b.float_t, [lamps.sky[0], emit(
+                    mut m,
+                    133,
+                    b.float_t,
+                    [soak, drink_k[5]],
+                )]) else lamps.sky[0],
+                wet,
+            ])])
             albedo = emit(mut m, 142, b.v3, [albedo, left])
             if lamps.puddles
                 albedo = emit(mut m, 142, b.v3, [albedo, emit(mut m, 131, b.float_t, [b.one, emit(
@@ -3407,6 +3805,13 @@ struct Lamps
     ## this pixel is, and their constants.
     puddles bool = false
     puddle int = 0
+    ## Lying snow (std.gfx3d.130): whether the shader can have it (with wet,
+    ## what takes the rain), which member holds `Scene.snow_cover`, how much
+    ## lies at the fragment, and its constants.
+    snowy bool = false
+    snow_at int = 0
+    snow int = 0
+    snowc List[int] = []
     pudc List[int] = []
     pudi List[int] = []
     ## Mirroring the frame before (std.gfx3d.84): whether the shader does,
@@ -3656,7 +4061,7 @@ fn lamp_ids(mut m Module) Lamps
         slots_n: m.id(),
         shafts_t: m.id(),
         slots_at: m.id(),
-        nth: [m.id() for _ in 0..17],
+        nth: [m.id() for _ in 0..19],
         eight: m.id(),
         seven: m.id(),
         sky: [m.id() for _ in 0..7],
@@ -3673,6 +4078,7 @@ fn lamp_ids(mut m Module) Lamps
         tinted: m.id(),
         matc: [m.id() for _ in 0..13],
         pudc: [m.id() for _ in 0..15],
+        snowc: [m.id() for _ in 0..25],
         pudi: [m.id() for _ in 0..10],
         ringc: [m.id() for _ in 0..11],
         cloud_t: m.id(),
@@ -4265,7 +4671,7 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
         m.op(28, [l.cloud_t, b.v4, l.nth[3]])
         members.push(l.cloud_t)
     if l.watery
-        # After those: at 2608.
+        # After those: at 3008.
         m.op(43, [b.int_t, l.bend_n, 12])
         m.op(28, [l.bend_t, b.v4, l.bend_n])
         members.push(l.bend_t)
@@ -4278,6 +4684,37 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
             gfx3d.WATER_BEND,
         ].enumerate()
             m.op(43, [b.float_t, l.bendc[k], float_bits32(v)])
+    if l.snowy
+        # The shafts' third vector, at 1360, whose fourth float no shaft uses.
+        members.push(b.v4)
+        for k, v in [
+            0.35,
+            1.0 / 0.45,
+            4.0,
+            gfx3d.SNOW_PATCH,
+            gfx3d.SNOW_LEAF,
+            gfx3d.SNOW_RED,
+            gfx3d.SNOW_GREEN,
+            gfx3d.SNOW_BLUE,
+            1.55,
+            0.15,
+            9.0,
+            0.7,
+            gfx3d.SNOW_GRAIN,
+            0.4,
+            1.5,
+            0.125,
+            0.8,
+            0.8,
+            0.9,
+            2.5,
+            0.15,
+            0.7,
+            0.8,
+            0.6,
+            0.22,
+        ].enumerate()
+            m.op(43, [b.float_t, l.snowc[k], float_bits32(v)])
     if l.many
         # Last: at 3200, as many fours as the buffer holds. OpTypeRuntimeArray
         # is 29.
@@ -4316,7 +4753,7 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
             m.op(43, [b.float_t, l.ringc[k], float_bits32(v)])
         for k, v in [64, 37, 91, 17, 5, 11, 23, 47].enumerate()
             m.op(43, [b.int_t, l.ringi[k], v])
-    if l.puddles or l.rings or l.watery
+    if l.puddles or l.rings or l.watery or l.snowy
         for k, v in [
             0.65,
             0.35,
@@ -11743,6 +12180,27 @@ fn Sh.bent_tone(mut self, other int, e int, tone int) int
     self.b(248, [after])
     self.e(245, self.v3, [found, work, other, before])
 
+## `gfx3d.puddle_wave` at (`x`, `z`): smooth noise from 0 to 1; its hash is
+## the grass's, `k` its constants. SmoothStep is 49.
+fn Sh.puddle_wave(mut self, x int, z int, k List[int]) int
+    zero := self.f(0.0)
+    one := self.f(1.0)
+    fx := self.floor(x)
+    fz := self.floor(z)
+    ix := self.to_i(fx)
+    iz := self.to_i(fz)
+    ux := self.ext(49, self.float_t, [zero, one, self.sub(x, fx)])
+    uz := self.ext(49, self.float_t, [zero, one, self.sub(z, fz)])
+    mut c := List[int]()
+    for n in 0..4
+        across := self.iand(self.iadd(ix, self.i(n % 2)), self.i(1023))
+        down := self.iand(self.iadd(iz, self.i(n / 2)), self.i(1023))
+        h := self.hash(self.iadd(across, self.imul(down, self.i(1024))), k)
+        c.push(self.mul(self.to_f(h), self.f(1.0 / 1048575.0)))
+    near := self.add(c[0], self.mul(self.sub(c[1], c[0]), ux))
+    far := self.add(c[2], self.mul(self.sub(c[3], c[2]), ux))
+    self.add(near, self.mul(self.sub(far, near), uz))
+
 ## The 20-bit number `gfx3d.grass_hash` makes of `n`.
 fn Sh.hash(mut self, n int, k List[int]) int
     mut h := self.iand(n, k[0])
@@ -11792,7 +12250,7 @@ fn Sh.words(self, lead List[int]) List[int]
 ## With `by_place` it is the shader of fields whose ground has a growth
 ## picture (std.gfx3d.132). Without, whether one is there is a constant, and
 ## what reads and uses it falls away when the driver builds the pipeline.
-pub fn grass_vertex_words(by_place bool = false) List[int]
+pub fn grass_vertex_words(by_place bool = false, weathered bool = false) List[int]
     mut s := Sh(marks: [], head: [], body: [], next: 1)
     entry := s.id()
     vertex := s.id()
@@ -11917,7 +12375,7 @@ pub fn grass_vertex_words(by_place bool = false) List[int]
     # The sun's shadows: whether there are any, the light's matrix, the slots.
     shadows_on := s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(49)])])
     # What rain takes of a blade's light (gfx3d.Scene.grass_wet).
-    rained := s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(53)])])
+    mut rained := s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(53)])])
     mut lmf := List[int]()
     for n in 96..112
         lmf.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(n)])]))
@@ -12113,16 +12571,102 @@ pub fn grass_vertex_words(by_place bool = false) List[int]
     # gfx3d.grass_widen (Sqrt is 31).
     share_root := s.ext(31, s.float_t, [s.most(share, tiny)])
     widen := s.div(one, s.mul(share_root, s.ext(31, s.float_t, [share_root])))
-    keep := s.mul(s.mul(share, fd[25]), dense)
+    mut keep := s.mul(s.mul(share, fd[25]), dense)
     fi := s.to_f(i)
-    feet_grow := s.mul(
+    mut feet_grow := s.mul(
         s.least(s.div(s.sub(s.f(gfx3d.GRASS_FEET), away), s.f(gfx3d.GRASS_FEET_RISE)), one),
         s.f(gfx3d.GRASS_FEET_TALL),
     )
-    grow := s.pick(low_one, feet_grow, s.least(
+    # Snow (std.gfx3d.130) and a cover over the root (gfx3d.rain_bare), one
+    # texel of the map: from 84 on the frame has gfx3d.rain_slot, at 54
+    # gfx3d.Scene.snow_cover.
+    # `left` is gfx3d.grass_left, `own_left` how much of it this blade stands.
+    mut left := one
+    mut own_left := one
+    mut open_sky := one
+    mut snowed := zero
+    mut white := zero
+    if weathered
+        mut rs := List[int]()
+        for n in 84..96
+            rs.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(n)])]))
+        tx := s.add(s.mul(s.part(root, 0), rs[0]), rs[2])
+        ty := s.add(s.mul(s.part(root, 2), rs[1]), rs[3])
+        edge := s.f(gfx3d.RAIN_EDGE)
+        far_edge := s.f(gfx3d.RAIN_EDGE - 1.0)
+        # FOrdGreaterThanEqual is 190, FOrdLessThanEqual 188.
+        mut inside := s.less(zero, rs[11])
+        for test in [
+            s.e(190, s.bool_t, [tx, s.add(rs[4], edge)]),
+            s.e(188, s.bool_t, [tx, s.sub(rs[6], far_edge)]),
+            s.e(190, s.bool_t, [ty, s.add(rs[5], edge)]),
+            s.e(188, s.bool_t, [ty, s.sub(rs[7], far_edge)]),
+        ]
+            inside = s.e(167, s.bool_t, [inside, test])
+        # No float outside the map becomes a whole number.
+        over := s.e(169, s.int_t, [
+            inside,
+            s.iadd(
+                s.imul(s.to_i(s.pick(inside, ty, zero)), s.i(gfx3d.SHADOW_SIZE)),
+                s.to_i(s.pick(inside, tx, zero)),
+            ),
+            c0,
+        ])
+        roof := s.e(61, s.float_t, [s.e(65, float_ptr, [shade_map, c0, over])])
+        depth := s.sub(s.least(s.add(s.mul(s.part(root, 1), rs[8]), rs[9]), one), rs[10])
+        open_sky = s.pick(inside, s.pick(s.e(188, s.bool_t, [depth, roof]), one, zero), one)
+        cover_here := s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(54)])])
+        snowed = s.mul(cover_here, open_sky)
+        feet_grow = s.mul(feet_grow, s.most(
+            s.sub(one, s.mul(snowed, s.f(1.0 / gfx3d.GRASS_SNOW_FEET))),
+            zero,
+        ))
+        # What stays under the snow: fewer by their order, then each by its
+        # own number (gfx3d.grass_snow_sent).
+        left = s.sub(one, s.mul(s.f(gfx3d.GRASS_SNOW_GONE), s.mul(snowed, snowed)))
+        sent := s.least(s.mul(s.f(gfx3d.GRASS_SNOW_SENT), left), one)
+        keep = s.mul(keep, sent)
+        own_left = s.pick(
+            s.less(zero, snowed),
+            s.mul(
+                s.sub(
+                    s.mul(s.div(left, sent), s.f(1.0 + gfx3d.GRASS_SNOW_FADE)),
+                    s.mul(s.to_f(s.iand(s.shr(a, c8), c255)), by255),
+                ),
+                s.f(1.0 / gfx3d.GRASS_SNOW_FADE),
+            ),
+            one,
+        )
+        # gfx3d.snow_share of the ground at the root, without its grains.
+        up := s.part(s.unit(s.vec3(s.sub(zero, along_x), one, s.sub(zero, along_z))), 1)
+        faces := s.ext(43, s.float_t, [s.mul(s.sub(up, s.f(0.35)), s.f(1.0 / 0.45)), zero, one])
+        spot_x := s.mul(s.part(root, 0), s.f(gfx3d.SNOW_PATCH))
+        spot_z := s.mul(s.part(root, 2), s.f(gfx3d.SNOW_PATCH))
+        k203 := s.f(2.03)
+        held := s.add(s.mul(s.f(0.65), s.puddle_wave(spot_x, spot_z, hk)), s.mul(
+            s.f(0.35),
+            s.puddle_wave(
+                s.add(s.mul(spot_x, k203), s.f(17.3)),
+                s.add(s.mul(spot_z, k203), s.f(5.1)),
+                hk,
+            ),
+        ))
+        lies := s.sub(
+            s.sub(s.sub(s.mul(snowed, s.f(1.55)), s.f(0.15)), held),
+            s.mul(half, s.most(s.sub(one, up), zero)),
+        )
+        dusting := s.mul(s.least(s.mul(snowed, s.f(0.8)), s.f(0.22)), s.f(0.8))
+        white = s.pick(
+            s.less(zero, snowed),
+            s.mul(faces, s.most(s.ext(43, s.float_t, [s.mul(lies, s.f(9.0)), zero, one]), dusting)),
+            zero,
+        )
+    mut grow := s.pick(low_one, feet_grow, s.least(
         s.div(s.sub(keep, fi), s.add(s.mul(keep, s.f(gfx3d.GRASS_GROW)), one)),
         one,
     ))
+    if weathered
+        grow = s.pick(low_one, grow, s.least(grow, own_left))
     out := s.ext(43, s.float_t, [
         s.div(s.sub(fd[23], away), s.mul(fd[23], s.f(gfx3d.GRASS_SINK))),
         zero,
@@ -12169,6 +12713,9 @@ pub fn grass_vertex_words(by_place bool = false) List[int]
             s.f(0.6),
         )))),
     )
+    snow_low := s.sub(one, s.mul(s.f(gfx3d.GRASS_SNOW_SINK), snowed))
+    if weathered
+        tall = s.mul(tall, snow_low)
     alive := s.e(167, s.bool_t, [
         s.e(167, s.bool_t, [
             s.less(
@@ -12299,6 +12846,12 @@ pub fn grass_vertex_words(by_place bool = false) List[int]
     own := s.add(many, s.mul(s.sub(own_one, many), share))
     lambert := s.mul(s.mul(s.add(s.mul(own, s.sub(one, m)), s.mul(flat, m)), fr[11]), sunlit)
     down := s.sub(half, s.mul(half, s.part(floor, 1)))
+    if weathered
+        # What a cover keeps dry, and what snow lies on.
+        rained = s.mul(rained, open_sky)
+    wet_floor := s.sub(one, s.mul(s.mul(rained, s.sub(one, white)), s.part(floor, 1)))
+    if weathered
+        rained = s.mul(rained, s.sub(one, snowed))
     dry := s.sub(one, s.mul(rained, s.part(floor, 1)))
     lit := s.scaled(
         s.vadd(
@@ -12361,16 +12914,34 @@ pub fn grass_vertex_words(by_place bool = false) List[int]
     low := s.vmul(s.vmix(s.scaled(green_low, shade), ends, gone), tint)
     high := s.vmul(s.vmix(s.scaled(green_high, shade), ends, gone), tint)
     # The ground's own color and light, which a blade's foot starts at.
-    lit_floor := s.vmul(s.vmul(sink, tint), s.scaled(
-        s.vadd(
-            s.vsub(
-                s.scaled(s.vec3(fr[16], fr[17], fr[18]), fd[33]),
-                s.scaled(s.vec3(fr[20], fr[21], fr[22]), down),
-            ),
-            s.scaled(s.vec3(fr[12], fr[13], fr[14]), s.mul(s.mul(flat, fr[11]), sunlit)),
+    floor_light := s.vadd(
+        s.vsub(
+            s.scaled(s.vec3(fr[16], fr[17], fr[18]), fd[33]),
+            s.scaled(s.vec3(fr[20], fr[21], fr[22]), down),
         ),
-        dry,
-    ))
+        s.scaled(s.vec3(fr[12], fr[13], fr[14]), s.mul(s.mul(flat, fr[11]), sunlit)),
+    )
+    lit_floor := s.vmul(s.vmul(sink, tint), s.scaled(floor_light, dry))
+    mut flakes := ones3
+    mut tips := zero
+    mut drift := zero
+    if weathered
+        # The color of snow. SmoothStep is 49.
+        plain_snow := gfx3d.snow_color(false)
+        deep_snow := gfx3d.snow_color(true)
+        flakes = s.vmix(
+            s.vec3(s.f(plain_snow.x), s.f(plain_snow.y), s.f(plain_snow.z)),
+            s.vec3(s.f(deep_snow.x), s.f(deep_snow.y), s.f(deep_snow.z)),
+            s.pick(graded, one, zero),
+        )
+        # Far off a blade is as white as its ground.
+        far := s.pick(fixed, zero, s.ext(49, s.float_t, [
+            zero,
+            s.f(gfx3d.GRASS_SNOW_FAR),
+            s.div(away, fd[23]),
+        ]))
+        tips = s.mul(snowed, s.sub(one, far))
+        drift = s.mul(white, far)
     floor_near := s.ext(43, s.float_t, [
         s.sub(one, s.div(away, s.most(s.mul(fd[23], half), s.f(0.001)))),
         zero,
@@ -12390,10 +12961,8 @@ pub fn grass_vertex_words(by_place bool = false) List[int]
         s.f(0.7152),
         s.f(0.0722),
     )))
-    foot := s.vadd(s.vmul(lit_floor, under_grass), s.vmul(laid_bright, s.scaled(
-        s.vmix(laid, near_laid, close_floor),
-        hides,
-    )))
+    under_laid := s.scaled(s.vmix(laid, near_laid, close_floor), hides)
+    foot := s.vadd(s.vmul(lit_floor, under_grass), s.vmul(laid_bright, under_laid))
     # The foot itself, the first two points: gfx3d.Ground.under_at, between
     # four pixels of the state. The others read none: OpSelectionMerge is
     # 247, OpBranchConditional 250, OpPhi 245.
@@ -12442,29 +13011,40 @@ pub fn grass_vertex_words(by_place bool = false) List[int]
     far_off := s.scaled(soil, state[0])
     far_laid := s.vmix(s.vmix(green, yellow, state[2]), soil_laid, state[0])
     there := s.mul(s.grass_edge(state[3], state[2]), turns)
-    read_foot := s.vadd(
-        s.vmul(lit_floor, s.vadd(ones3, s.scaled(
-            s.vsub(s.vmix(far_off, soil, close_floor), ones3),
-            there,
-        ))),
-        s.vmul(laid_bright, s.scaled(s.vmix(far_laid, soil_laid, close_floor), there)),
-    )
+    read_own := s.vadd(ones3, s.scaled(s.vsub(s.vmix(far_off, soil, close_floor), ones3), there))
+    read_laid := s.scaled(s.vmix(far_laid, soil_laid, close_floor), there)
+    read_foot := s.vadd(s.vmul(lit_floor, read_own), s.vmul(laid_bright, read_laid))
     s.b(249, [past_it])
     s.b(248, [past_it])
-    foot_here := s.e(245, s.v3, [foot, before, read_foot, read_it])
+    mut foot_here := s.e(245, s.v3, [foot, before, read_foot, read_it])
+    if weathered
+        # Snow is the ground's own color where it lies (GroundColor.snowed);
+        # what grass keeps and lays goes with the rest, by the same light.
+        kept := s.e(245, s.v3, [under_grass, before, read_own, read_it])
+        strewn := s.e(245, s.v3, [under_laid, before, read_laid, read_it])
+        snowy := s.vmul(s.vmix(s.vmul(sink, tint), flakes, white), s.scaled(floor_light, wet_floor))
+        snowy_bright := s.scaled(laid_light, s.dot(snowy, s.vec3(
+            s.f(0.2126),
+            s.f(0.7152),
+            s.f(0.0722),
+        )))
+        foot_here = s.vadd(
+            s.vmul(snowy, s.vmix(kept, ones3, white)),
+            s.vmul(snowy_bright, s.scaled(strewn, s.sub(one, white))),
+        )
     # The same mean color at any distance (gfx3d.grass_seen): what the eye
     # sees of the grass at its slant, against a look from close by.
     # Where fewer blades stand the eye sees deeper.
     seen_near := s.div(s.f(gfx3d.GRASS_SEEN), s.most(dense, s.f(0.01)))
     thin := s.sub(one, s.mul(s.f(gfx3d.GRASS_STRAW_THIN), dry_here))
+    mut stand := s.mul(s.mul(dense, high_share), thin)
+    if weathered
+        stand = s.mul(stand, s.mul(snow_low, left))
     slant := s.most(s.dot(floor, s.unit(to_eye)), zero)
     slope := s.div(slant, s.sqrt(s.most(s.sub(one, s.mul(slant, slant)), tiny)))
     deep := s.pick(fixed, seen_near, s.most(
         s.least(
-            s.div(slope, s.most(
-                s.mul(s.mul(fd[35], s.mul(share, widen)), s.mul(s.mul(dense, high_share), thin)),
-                tiny,
-            )),
+            s.div(slope, s.most(s.mul(s.mul(fd[35], s.mul(share, widen)), stand), tiny)),
             seen_near,
         ),
         s.f(1.0e-4),
@@ -12494,7 +13074,7 @@ pub fn grass_vertex_words(by_place bool = false) List[int]
             ),
             s.scaled(s.vsub(foot, root_lit), far_ground),
         ),
-        out,
+        if weathered then s.mul(out, s.sub(s.sub(one, tips), drift)) else out,
     )
     # This point of the blade.
     pairs := s.to_f(s.e(135, s.int_t, [s.iadd(points, s.i(-1)), c2]))
@@ -12563,15 +13143,35 @@ pub fn grass_vertex_words(by_place bool = false) List[int]
     stands := s.vmix(root, place, s.pick(s.less(zero, tall), one, zero))
     shown := s.vec3(s.part(stands, 0), s.sub(s.part(stands, 1), sunk), s.part(stands, 2))
     # The foot of a blade of three points is half the ground's color.
-    at_foot := s.pick(
+    mut at_foot := s.pick(
         s.e(177, s.bool_t, [s.i(3), points]),
         s.most(s.sub(one, s.mul(s.f(4.0), t)), zero),
         s.sub(half, s.mul(half, t)),
     )
+    if weathered
+        # The next point of a blade of few is higher up, and white ground
+        # shows that.
+        few := s.pick(s.e(177, s.bool_t, [points, s.i(9)]), s.mul(half, white), zero)
+        at_foot = s.mul(at_foot, s.sub(one, few))
     ear := s.vmul(s.vmul(straw, tint), s.vec3(one, s.f(0.88), s.f(0.8)))
     in_head := s.pick(s.e(167, s.bool_t, [s.less(s.f(0.74), t), s.less(t, s.f(0.999))]), head, zero)
     own_color := s.vmix(s.vmix(low, high, t), ear, in_head)
-    color := s.vadd(s.vmix(s.vmul(own_color, lit), foot_here, at_foot), even)
+    mut own_lit := s.vmul(own_color, lit)
+    if weathered
+        # Snow from GRASS_SNOW_FROM of the way up on (Scene.grass_shown).
+        up := s.ext(43, s.float_t, [
+            s.mul(s.sub(t, s.f(gfx3d.GRASS_SNOW_FROM)), s.f(1.0 / (1.0 - gfx3d.GRASS_SNOW_FROM))),
+            zero,
+            one,
+        ])
+        settled := s.mul(s.mul(up, up), s.sub(three, s.mul(two, up)))
+        lies := s.pick(s.e(177, s.bool_t, [s.i(3), points]), one, s.f(gfx3d.GRASS_SNOW_WIDE))
+        own_lit = s.vmix(
+            own_lit,
+            s.vmul(flakes, floor_light),
+            s.add(s.mul(s.mul(tips, lies), settled), drift),
+        )
+    color := s.vadd(s.vmix(own_lit, foot_here, at_foot), even)
     # The grade (std.gfx3d.39): exposure, the tone's curve, then the screen's
     # gamma; without one the light as it is.
     e := s.scaled(color, fr[15])

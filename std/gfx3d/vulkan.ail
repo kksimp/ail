@@ -1056,7 +1056,18 @@ fn allocate(device int, physical int, requirements int, want int) int ! VulkanEr
 ## A host-visible, coherent buffer of `size` bytes for `usage`, mapped. One the
 ## CPU reads back asks for cached memory: without it a graphics card's memory is
 ## write-combined, and reading a frame out of it takes hundreds of milliseconds.
-fn block(device int, physical int, size int, usage int, read bool = false) Block ! VulkanError
+## With `near` it is in the graphics card's own memory where the CPU can write
+## there (all recent drivers have such a part, 256 MB or more): for what the
+## card reads every frame and the CPU seldom writes. From the computer's
+## memory it would cross the bus each time.
+fn block(
+    device int,
+    physical int,
+    size int,
+    usage int,
+    read bool = false,
+    near bool = false,
+) Block ! VulkanError
     # VkBufferCreateInfo.
     a := info(12, 56)
     i64_at(a, 24, size)
@@ -1073,7 +1084,12 @@ fn block(device int, physical int, size int, usage int, read bool = false) Block
     mut want := 6
     if read and has_memory(physical, read_u32(requirements, 16), 14)
         want = 14
-    memory := allocate(device, physical, requirements, want)?
+    mut memory := 0
+    # DEVICE_LOCAL is 1. When that part is full the computer's memory does.
+    if near and has_memory(physical, read_u32(requirements, 16), 7)
+        memory = allocate(device, physical, requirements, 7) else 0
+    if memory == 0
+        memory = allocate(device, physical, requirements, want)?
     release(requirements)
     mapped := rec(8)
     unsafe
@@ -1954,6 +1970,9 @@ struct Lawn
     pipeline int
     ## The one of fields whose ground has a growth picture (std.gfx3d.132).
     placed int
+    ## Both again for weather that differs by place, `placed` second
+    ## (gfx3d.Scene.grass_weathered): none until a scene has it.
+    weathered List[int]
     frame Block?
     frame_bytes int
     land Block?
@@ -1969,14 +1988,16 @@ struct Lawn
 
 ## The pipeline of grass: a list of triangles, no vertex input, solid, seen
 ## from both sides, tested against the depth and writing it.
-## `by_place` is for fields whose ground has a growth picture.
+## `by_place` is for fields whose ground has a growth picture, `weathered`
+## for scenes with snow or a cover (gfx3d.Scene.grass_weathered).
 fn make_grass_pipeline(
     device int,
     layout int,
     render_pass int,
     by_place bool = false,
+    weathered bool = false,
 ) int ! VulkanError
-    vs := shader(device, spirv.grass_vertex_words(by_place: by_place))?
+    vs := shader(device, spirv.grass_vertex_words(by_place: by_place, weathered: weathered))?
     fs_module := shader(device, spirv.grass_fragment_words())?
     name := c_text("main")
     stages := rec(2 * 48)
@@ -2113,6 +2134,7 @@ fn Vulkan.make_lawn(self) Lawn ! VulkanError
         set: set,
         pipeline: make_grass_pipeline(self.device, layout, self.render_pass)?,
         placed: make_grass_pipeline(self.device, layout, self.render_pass, by_place: true)?,
+        weathered: [],
         frame: none,
         frame_bytes: 0,
         land: none,
@@ -2122,6 +2144,22 @@ fn Vulkan.make_lawn(self) Lawn ! VulkanError
         index: [none, none, none],
         indexed: [0, 0, 0],
     )
+
+## The lawn with every pipeline `scene`'s grass is drawn with.
+fn Vulkan.lawn_ready(self, scene gfx3d.Scene) Lawn ! VulkanError
+    mut lawn := self.lawn else self.make_lawn()?
+    if scene.grass_weathered() and lawn.weathered.len() == 0
+        for by_place in [false, true]
+            lawn.weathered.push(
+                make_grass_pipeline(
+                    self.device,
+                    lawn.layout,
+                    self.render_pass,
+                    by_place: by_place,
+                    weathered: true,
+                )?,
+            )
+    lawn
 
 ## Keeps a ground for grass and returns its handle (std.gfx3d.95).
 pub fn Vulkan.add_ground(mut self, ground gfx3d.Ground) int
@@ -2153,7 +2191,7 @@ fn Vulkan.hold_grass(
     if self.lawn_tiles.len() == 0 and not scene.lawned()
         self.read_lawn(0, 0, 0, 0)?
         return
-    mut lawn := self.lawn else self.make_lawn()?
+    mut lawn := self.lawn_ready(scene)?
     lawn.places.turn()
     if self.land_changed.len() > 0
         if lawn.places.put(self.grounds, self.land_changed)
@@ -2165,7 +2203,8 @@ fn Vulkan.hold_grass(
                     vkFreeMemory(self.device, old.memory, 0)
             # STORAGE_BUFFER is 0x20.
             size := lawn.places.room * 4
-            made := block(self.device, self.physical, size, 0x20)?
+            # Every blade's points and the lit ground read it in every frame.
+            made := block(self.device, self.physical, size, 0x20, near: true)?
             self.bind_storage(lawn.set, 1, made.buffer, size)
             lawn.land = made
             lawn.land_bytes = size
@@ -2202,6 +2241,7 @@ fn Vulkan.hold_grass(
         eye: self.eye_used,
         lm: if shadows then lm else none,
         slots: if shadows then gfx3d.shadow_slots(squares) else [],
+        rain: if shadows then gfx3d.rain_slot(scene.rain_square()) else [],
     )
     mut packed := List[u8]()
     packed.reserve(floats.len() * 4)
@@ -2215,7 +2255,7 @@ fn Vulkan.hold_grass(
                 vkFreeMemory(self.device, old.memory, 0)
         # Room for the most fields at once: no new buffer as fields come.
         lawn.frame_bytes = LAWN_BLANK
-        frame := block(self.device, self.physical, lawn.frame_bytes, 0x20)?
+        frame := block(self.device, self.physical, lawn.frame_bytes, 0x20, near: true)?
         self.bind_storage(lawn.set, 0, frame.buffer, lawn.frame_bytes)
         lawn.frame = frame
     for tile in self.lawn_tiles
@@ -2237,7 +2277,7 @@ fn Vulkan.hold_grass(
                     vkDestroyBuffer(self.device, old.buffer, 0)
                     vkFreeMemory(self.device, old.memory, 0)
             # INDEX_BUFFER is 0x40.
-            made := block(self.device, self.physical, corners.len(), 0x40)?
+            made := block(self.device, self.physical, corners.len(), 0x40, near: true)?
             copy_bytes(made.map, corners)
             lawn.index[slot] = made
             lawn.indexed[slot] = most
@@ -2277,34 +2317,49 @@ fn Vulkan.record_grass(self, scene gfx3d.Scene, to_clip List[float])(int, int)
     if self.lawn_tiles.len() == 0
         return (0, 0)
     cb := self.command
-    push := rec(128)
+    # The push constants: the matrix, then 8 floats a square, packed in one
+    # list, for a list a number was most of the time a square took.
+    mut push := List[u8]()
+    push.reserve(64 + self.lawn_tiles.len() * 32)
     for i in 0..16
-        f32_at(push, i * 4, to_clip[i])
+        push.push_f32_le(to_clip[i])
+    for tile in self.lawn_tiles
+        push.push_f32_le(tile.tx.to_float())
+        push.push_f32_le(tile.tz.to_float())
+        push.push_f32_le(gfx3d.grass_seed(tile.tx, tile.tz).to_float())
+        push.push_f32_le((gfx3d.GRASS_FRAME_FLOATS + tile.field * gfx3d.GRASS_FIELD_FLOATS).to_float())
+        push.push_f32_le(tile.points.to_float())
+        push.push_f32_le(0.0)
+        push.push_f32_le(tile.first.to_float())
+        push.push_f32_le(tile.step.to_float())
+    floats := rec(64)
+    for k in 0..16
+        u32_at(floats, k * 4, push.u32_le(k * 4))
     sets := rec(8)
     i64_at(sets, 0, lawn.set)
+    weathered := scene.grass_weathered()
     mut points := 0
     mut bound := -1
     mut piped := 0
+    # Asked once a field, not for every square.
+    mut wanted_by := List[int]()
+    for field in scene.grass
+        by_place := field.ground >= 0
+            and field.ground < self.grounds.len()
+            and self.grounds[field.ground].growth != none
+        kind := if by_place then 1 else 0
+        wanted_by.push(if weathered then lawn.weathered[kind] elif by_place then lawn.placed else lawn.pipeline)
     unsafe
         vkCmdBindDescriptorSets(cb, 0, lawn.layout, 0, 1, sets, 0, 0)
-        for tile in self.lawn_tiles
-            by_place := self.grounds[scene.grass[tile.field].ground].growth != none
-            wanted := if by_place then lawn.placed else lawn.pipeline
+        vkCmdPushConstants(cb, lawn.layout, 0x11, 0, 64, floats)
+        for n, tile in self.lawn_tiles.enumerate()
+            wanted := wanted_by[tile.field]
             if wanted != piped
                 vkCmdBindPipeline(cb, 0, wanted)
                 piped = wanted
-            f32_at(push, 64, tile.tx.to_float())
-            f32_at(push, 68, tile.tz.to_float())
-            f32_at(push, 72, gfx3d.grass_seed(tile.tx, tile.tz).to_float())
-            f32_at(
-                push,
-                76,
-                (gfx3d.GRASS_FRAME_FLOATS + tile.field * gfx3d.GRASS_FIELD_FLOATS).to_float(),
-            )
-            f32_at(push, 80, tile.points.to_float())
-            f32_at(push, 88, tile.first.to_float())
-            f32_at(push, 92, tile.step.to_float())
-            vkCmdPushConstants(cb, lawn.layout, 0x11, 0, 128, push)
+            for k in 0..8
+                u32_at(floats, k * 4, push.u32_le(64 + n * 32 + k * 4))
+            vkCmdPushConstants(cb, lawn.layout, 0x11, 64, 32, floats)
             slot := if tile.points >= 9 then 0 elif tile.points >= 5 then 1 else 2
             if slot != bound
                 if held := lawn.index[slot]
@@ -2313,7 +2368,7 @@ fn Vulkan.record_grass(self, scene gfx3d.Scene, to_clip List[float])(int, int)
                 bound = slot
             vkCmdDrawIndexed(cb, tile.count * (tile.points - 2) * 3, 1, 0, 0, 0)
             points += tile.points * tile.count
-    release(push)
+    release(floats)
     release(sets)
     (self.lawn_tiles.len(), points)
 
@@ -4936,8 +4991,8 @@ fn Vulkan.scene_ready(
         _ := self.sparks_ready()?
     if scene.rain > 0.0 and self.shower == none
         self.shower = self.make_shower()?
-    if scene.grass.len() > 0 and self.lawn == none
-        self.lawn = self.make_lawn()?
+    if scene.grass.len() > 0
+        self.lawn = self.lawn_ready(scene)?
     used := scene.lit_extras()
     mask := used - (used & gfx3d.EXTRA_WATER)
     if mask != used

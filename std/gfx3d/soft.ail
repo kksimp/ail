@@ -542,6 +542,8 @@ fn shade(
     unshaded float = 1.0,
     over bool = false,
     behind List[float] = [],
+    soak float = 0.0,
+    snow float = 0.0,
 )(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
     # Light on the far side comes through by the item's `through` (std.gfx3d.55).
@@ -634,6 +636,11 @@ fn shade(
         r = own.r.max(0.0)
         g = own.g.max(0.0)
         b = own.b.max(0.0)
+    # Lying snow (std.gfx3d.130) stands in for the surface's color.
+    if snow > 0.0
+        r += (gfx3d.SNOW_RED - r) * snow
+        g += (gfx3d.SNOW_GREEN - g) * snow
+        b += (gfx3d.SNOW_BLUE - b) * snow
     if grade != none
         r = r.pow(2.2)
         g = g.pow(2.2)
@@ -667,6 +674,7 @@ fn shade(
         pool: pool,
         leaf: leaf,
         lawn: lawn_share,
+        soak: soak,
     )
     # A puddle (std.gfx3d.82): darker again, and standing water's shine and
     # gloss.
@@ -676,9 +684,10 @@ fn shade(
     mut rough := 0.0
     if material
         rough = gfx3d.soaked_rough(
-            if leaf then 0.0 else wetness * (1.0 - lawn_share),
+            if leaf then wetness * soak else wetness * (1.0 - lawn_share),
             unit.y,
             -1.0 - gloss,
+            soak: soak,
         )
         rough = rough - (rough - gfx3d.MATERIAL_SMOOTHEST).max(0.0) * puddle
         glint = shine
@@ -1289,6 +1298,8 @@ fn fill_triangle(
     lawn_block List[float] = [],
     lawn_grounds List[gfx3d.Ground] = [],
     finishes List[gfx3d.Finish] = [],
+    drinks (float, float) = (0.0, 0.0),
+    snowfall float = 0.0,
     detail float = 0.0,
     sink float = 0.0,
     fringe bool = false,
@@ -1441,6 +1452,7 @@ fn fill_triangle(
                 and not item.keep_normal
                 and area > 0.0 then n.times(-1.0) else n
             lies := normal.unit().y
+            flat_normal := normal.unit()
             if bumps := maps.normals
                 mut turn := textured(bumps, ta, tb, tc, area, cx, cy)
                 if covers > 0.0
@@ -1485,6 +1497,7 @@ fn fill_triangle(
                 or grade != none
                 or painting
                 or wetness > 0.0
+                or snowfall > 0.0
                 or item.through > 0.0
                 or veil != none
                 or (glass.len() > 0 and glass[23] > 0.0)
@@ -1560,13 +1573,54 @@ fn fill_triangle(
             if cover.len() > 0 and veil == none
                 open = gfx3d.rain_open(map, cover, at_world.x, at_world.y, at_world.z)
             # How much of the wetness the item takes there (std.gfx3d.123).
-            if wetness > 0.0 and veil == none
+            if (wetness > 0.0 or snowfall > 0.0) and veil == none
                 mut alpha := 1.0
                 if item.rain_by_alpha
                     if picture := tex
                         u, v, level := placed(picture, a, b, c, area, cx, cy)
                         alpha = sample_alpha(picture, u, v, level)
                 open = open * item.rain_taken(alpha)
+            # Lying snow (std.gfx3d.130): where it lies it wins over water,
+            # soak, gloss and the finishes' shine.
+            mut snow := 0.0
+            if snowfall > 0.0 and veil == none
+                mut away := 0.0
+                if eye := camera.eye()
+                    away = at_world.minus(eye).length()
+                share, grain := gfx3d.snow_share(
+                    snowfall,
+                    at_world.x,
+                    at_world.y,
+                    at_world.z,
+                    lies,
+                    (1.0 - normal.unit().dot(flat_normal)) * 4.0,
+                    away: away,
+                    leaf: item.cutoff > 0.0 and item.layers == none,
+                )
+                snow = share * open
+                if snow > 0.0
+                    # It fills the joints, and its grains catch the light.
+                    held := normal.unit()
+                    rough_by := grain * open
+                    normal = gfx3d
+                        .v3(
+                            held.x + (flat_normal.x - held.x) * 0.7 * snow + rough_by,
+                            held.y + (flat_normal.y - held.y) * 0.7 * snow,
+                            held.z + (flat_normal.z - held.z) * 0.7 * snow - rough_by,
+                        )
+                        .unit()
+                    left := 1.0 - snow
+                    open *= left
+                    # Snow lies over what grass makes of its ground.
+                    if keep := lawn
+                        lawn = keep.snowed(snow)
+                    if gloss < 0.0
+                        rough := -1.0 - gloss
+                        gloss = -1.0 - (rough + (1.0 - rough) * snow)
+                    shine *= left
+                    sheen = (sheen.0 * left, sheen.1 * left, sheen.2 * left)
+                    wrap = (wrap.0 * left, wrap.1 * left, wrap.2 * left)
+                    combed *= left
             if pools.0 > 0.0 and veil == none
                 puddle = gfx3d.puddle_share(pools.0, pools.1, at_world.x, at_world.z, lies) * open
                 # No puddle stands on a cut-out (std.gfx3d.123).
@@ -1601,6 +1655,13 @@ fn fill_triangle(
                             gfx3d.ring_slope(at_world.x, at_world.z, knobs[0], drops.1),
                             drops.0 * ringed * keeps,
                         )
+            # What the item drinks of the rain (std.gfx3d.126): wet fibres
+            # lie flat, so cloth loses its shine.
+            mut soak := 0.0
+            if wetness > 0.0 and veil == none and drinks.0 + drinks.1 > 0.0
+                soak = gfx3d.soak_at(drinks, red) * (1.0 - snow)
+                dry := 1.0 - soak * gfx3d.soak_share(wetness * open, normal.unit().y, soak)
+                sheen = (sheen.0 * dry, sheen.1 * dry, sheen.2 * dry)
             # The shine of strands (std.gfx3d.119).
             hair := if combed > 0.0 then strands_at(
                 if runs then own.minus(gfx3d.v3(
@@ -1711,6 +1772,8 @@ fn fill_triangle(
                 cloudy: cloudy,
                 hair: hair,
                 unshaded: unshaded,
+                soak: soak,
+                snow: snow,
             )
             # A graded frame has added what the surface gives off already.
             if grade == none
@@ -2706,7 +2769,7 @@ pub fn draw_deep(
             shaded_depth = depth
         if (item.clear() and not scene.is_laid(n)) or fringe
             if grassy
-                grass(mut px, mut depth, scene, grounds, w, h, seen, eye, map, slots, lm)
+                grass(mut px, mut depth, scene, grounds, w, h, seen, eye, map, slots, lm, cover)
                 grassy = false
             if block := creases
                 occlude(mut px, depth, block, w, h, before: shaded_depth)
@@ -2795,6 +2858,8 @@ pub fn draw_deep(
                     lawn_block: lawn_block,
                     lawn_grounds: (if lawn_block.len() > 0 then grounds else []),
                     finishes: scene.finishes,
+                    drinks: scene.soaks(item),
+                    snowfall: scene.snow_cover,
                     detail: (if scene.finishes.len() > 0 then scene.detail_scale(h.to_float()) else 0.0),
                     sink: gfx3d.sunk_scale(lm),
                     fringe: fringe,
@@ -2806,7 +2871,7 @@ pub fn draw_deep(
                     view: seen.m,
                 )
     if grassy
-        grass(mut px, mut depth, scene, grounds, w, h, seen, eye, map, slots, lm)
+        grass(mut px, mut depth, scene, grounds, w, h, seen, eye, map, slots, lm, cover)
     if block := creases
         occlude(mut px, depth, block, w, h, before: shaded_depth)
     if block := beams
@@ -3036,28 +3101,43 @@ fn grass(
     map List[float],
     slots List[float],
     lm gfx3d.Mat4,
+    cover List[float],
 )
     m := seen.m
+    weathered := scene.grass_weathered()
     to_sun := scene.light.dir.unit().times(-1.0)
     for tile in scene.grass_tiles(grounds)
         field := scene.grass[tile.field]
         ground := grounds[field.ground]
         for nth in 0..tile.count
             i := tile.first + nth * tile.step
-            mut blade := scene.grass_blade(field, ground, tile.tx, tile.tz, i) else continue
+            # As under a roof, where none is buried, to learn where it stands.
+            mut blade := scene.grass_blade(
+                field,
+                ground,
+                tile.tx,
+                tile.tz,
+                i,
+                open: (if weathered then 0.0 else 1.0),
+            ) else continue
+            mut open := 1.0
+            if weathered
+                open = gfx3d.rain_bare(map, cover, blade.root.x, blade.root.y, blade.root.z)
+            # The sun's shadow at the root, for the whole blade.
+            mut sunlit := 1.0
             if map.len() > 0
-                # The sun's shadow at the root, for the whole blade.
                 s := moved(lm, blade.root.x, blade.root.y, blade.root.z)
-                open := visible(map, slots, s, 1.0)
-                if open < 1.0
-                    blade = scene.grass_blade(
-                        field,
-                        ground,
-                        tile.tx,
-                        tile.tz,
-                        i,
-                        shadow: open,
-                    ) else continue
+                sunlit = visible(map, slots, s, 1.0)
+            if sunlit < 1.0 or (weathered and open > 0.0)
+                blade = scene.grass_blade(
+                    field,
+                    ground,
+                    tile.tx,
+                    tile.tz,
+                    i,
+                    shadow: sunlit,
+                    open: open,
+                ) else continue
             mut tips := List[Tip]()
             mut whole := true
             for k in 0..tile.points

@@ -3879,3 +3879,99 @@ fn main()
     print("{pose.len()} joints, the hem at {x}")   # 3 joints, the hem at 2.0
 
 ```
+
+**std.gfx3d.126** — A finish (std.gfx3d.89) with a `soak`, from 0, the
+default, to 1, drinks the rain of a wet scene (std.gfx3d.49), as cloth does.
+Where it is `s`, the wetness `w` that counts is
+`soak_share(wetness, n.y, s) = wetness * (up + s * (1 - up))` with `up = n.y`
+held to 0 to 1, so that at 1 every side is as wet as the top. The color is
+multiplied by `1 - (0.3 + 0.2 * s) * w` (`SOAK_DARK` is 0.5), the least shine
+is `0.5 - 0.25 * s` (`SOAK_SHINE`), `w⁴` in the gloss counts by `1 - s`, and a
+material's roughness falls no lower than `0.1 + 0.25 * s` (`SOAK_ROUGH` is
+0.35). A cut-out (std.gfx3d.123) takes these by `s` and its own rule by
+`1 - s`. A sheen (std.gfx3d.102) is multiplied by `1 - s * w`. `soaked` and
+`soaked_rough` take `soak:`. `s` is `soak_at(scene.soaks(item), red)`: the
+`soak` of the item's `finish` and of its `finish_over`, each one of 256 steps,
+by their shares of the place, whose red the roughness picture holds. It does
+not fade with the distance. `rain_take`,
+its picture and `rain_cover` (std.gfx3d.85) scale the wetness as for any
+item; puddles stay as they are, on what faces up. A veil drinks nothing. The
+item's record holds it in the red and green of its color while the scene is
+wet. With no `soak`, or in a dry scene, every picture is as without. The three
+renderers draw the same picture. About 0.8 suits a coat. *(ADR 1834)*
+
+```ail rules=std.gfx3d.126
+use std.gfx3d
+
+fn main()
+    # A wall in the rain: water runs off it, cloth is soaked.
+    print(gfx3d.soak_share(1.0, 0.0, 0.0))
+    print(gfx3d.soak_share(1.0, 0.0, 1.0))
+    left, _, _ := gfx3d.soaked(1.0, 0.0, 0.0, 1.0, soak: 1.0)
+    print(left)
+    coat := gfx3d.Finish(sheen: 0x606878, soak: 0.8)
+    print(coat.soak)
+```
+
+**std.gfx3d.130** — `Scene.snow_cover`, 0 by default, from 0 to 1, is how much
+snow lies. A veil takes none. A place with normal `n` before its normal map
+and `m` after it takes `snow_share(cover, x, y, z, n.y, tilt, away:, leaf:)`,
+where `tilt` is `(1 - m . n) * 4` held to 0 to 1 and `away` how far the eye is.
+It gives the share `s` and the grain `g`. With `fine` the puddles' noise
+(std.gfx3d.82) at `(0.8x + 0.6z + 0.7y, 0.8z - 0.6x + 0.4y) * SNOW_GRAIN` (16), less a half, times
+`1.5 - away / 8` held to 0 to 1, and `held` that noise at two sizes at
+`SNOW_PATCH` (0.7) patches a unit, plus `fine / 2`: patches are
+`clamp(9 * (cover * (1.55 + tilt) - 0.15 - held - (1 - n.y) / 2), 0, 1)`, a
+dusting is `min(0.8 cover, 0.22) * clamp(0.8 + 0.9 fine, 0, 1)`, and `s` is the
+larger of the two times `(n.y - 0.35) / 0.45` held to 0 to 1; a cut-out keeps
+`clamp(SNOW_LEAF + 2.5 fine, 0.15, 1)` of it (`SNOW_LEAF` 0.6), and `g` is
+`fine * s / 2`. So walls stay bare, early snow is a thin frayed dusting, it
+closes to patches with sharp ragged edges, the joints and edges of a normal
+map fill first, and at 1 all flat ground is white. `s` and `g` are multiplied
+by what the item takes of the rain (`rain_take`, `rain_by_alpha`,
+std.gfx3d.123) and by `rain_cover` (std.gfx3d.85). The surface's color goes
+`s` of the way to (`SNOW_RED` 0.80, `SNOW_GREEN` 0.83, `SNOW_BLUE` 0.88),
+before the light, so that it is blue in shade by the sky's light; the normal
+goes `0.7 s` of the way back to `n`, `g` is added to its x and taken from its
+z; metal, shine, sheen, strands and light's wrap are multiplied by `1 - s`, a
+material's roughness goes `s` of the way to 1, and water, soak
+(std.gfx3d.126) and puddles are multiplied by `1 - s`: snow wins over them.
+The frame is wet (std.gfx3d.49) for the shaders' purpose while `snow_cover`
+is above 0, with no water where `wetness` is 0. At 0 every picture is as
+without. The three renderers draw the same picture. *(ADR 1838)*
+
+Grass (std.gfx3d.95) takes the snow at each root: `c` is `snow_cover`, or 0
+where the one texel of the rain's square over the root says a cover is there
+(`rain_bare`). Of the blades `grass_left(c)` = `1 - GRASS_SNOW_GONE * c * c`
+(0.9) stand out of the snow: about two thirds at 0.6 and one in ten at 1, each
+by a number of its own, so that they stand in no rows. A blade's height is
+multiplied by `1 - GRASS_SNOW_SINK * c` (0.65), and that of the low blades at
+the feet by `1 - c / GRASS_SNOW_FEET` (0.5) too.
+Its color goes to the snow's, in the light of the ground, by
+`c * smoothstep(GRASS_SNOW_FROM, 1, h)` (0.3), with `h` how far up the blade;
+a blade of three points takes `GRASS_SNOW_WIDE` (0.6) of that, and one of
+fewer than nine takes half as much of a white ground's color at its foot. From
+the camera to `GRASS_SNOW_FAR` (0.3) of `reach` that gives way, smoothly, to
+the ground's own `snow_share` there, its grains left out, for the whole blade,
+so a meadow is as white as the land past it and no line shows where the blades
+end. Where the ground under grass (std.gfx3d.115)
+is white by `s`, what grass takes from it and lays on it is multiplied by
+`1 - s` (`GroundColor.snowed`). Grass under a cover is dry too: what rain
+takes of its light (std.gfx3d.123) is none there. Only a scene with snow, or
+with wetness and a cover (`scene.grass_weathered()`), runs the blade shaders
+that do this. *(ADR 1848)*
+
+```ail rules=std.gfx3d.130
+use std.gfx3d
+
+fn main()
+    # Flat ground under a full cover, a wall, and a half cover in a joint.
+    lain, _ := gfx3d.snow_share(1.0, 3.0, 0.0, 4.0, 1.0, 0.0)
+    wall, _ := gfx3d.snow_share(1.0, 3.0, 0.0, 4.0, 0.0, 0.0)
+    print(lain)
+    print(wall)
+    camera := gfx3d.camera(gfx3d.v3(0.0, 2.0, 4.0), gfx3d.v3(0.0, 0.0, 0.0), 40.0, 1.0)
+    mut scene := gfx3d.scene(camera, [], 0x8494a4)
+    scene.snow_cover = 0.4
+    print(scene.snow_cover)
+```
