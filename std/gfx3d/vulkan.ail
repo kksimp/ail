@@ -933,6 +933,8 @@ pub struct Vulkan
     hazes Beams? = none
     ## `Scene.lamps_in_order` of the frame being drawn (std.gfx3d.58).
     lamps_now List[gfx3d.PointLight] = []
+    ## The street around what the frame mirrors (std.gfx3d.140).
+    walls_now gfx3d.Walls? = none
     ## The lamps whose `gfx3d.many_block` is in the buffer `many_in`
     ## (std.gfx3d.87).
     many_for List[gfx3d.PointLight] = []
@@ -4714,7 +4716,7 @@ fn lit_want(
 ## The frame block of lamps: the eye, the flags, 32 point lights and the fog's
 ## color and start, density and falloff, down to the three vectors of the
 ## shafts of light and the eight of the veils.
-LAMP_BYTES := 3296
+LAMP_BYTES := 3344
 
 ## After them, `gfx3d.many_block` (std.gfx3d.87).
 MANY_BYTES := gfx3d.MANY_FOURS * 16
@@ -5569,6 +5571,9 @@ fn Vulkan.set_lamps(
         f32_at(at, tail + 16 + k * 4, value)
     for k, value in scene.fine_block().enumerate()
         f32_at(at, tail + 16 + gfx3d.MAX_FINISHES * 4 + k * 4, value)
+    # The street around a live environment (std.gfx3d.140).
+    for k, value in gfx3d.walls_block(self.walls_now).enumerate()
+        f32_at(at, 3296 + k * 4, value)
     # Many lamps (std.gfx3d.87): their cells, written when the lamps change.
     # A scene without them has its lamps listed in the first cell and a cell
     # size without end (`per` 0), for the shader with every effect.
@@ -6758,6 +6763,7 @@ pub fn Vulkan.draw(
     c2 := time.mono_ns()
     self.mark()
     self.lamps_now = scene.lamps_in_order()
+    self.walls_now = scene.walls_in(textures)
     self.uses_now = scene.item_uses()
     self.mark()
     self.plan(scene, meshes, lm, squares)?
@@ -9785,6 +9791,7 @@ pub fn Vulkan.present(
     self.slow_cast = scene.lamp_shadows()
     self.mark()
     self.lamps_now = scene.lamps_in_order()
+    self.walls_now = scene.walls_in(textures)
     self.uses_now = scene.item_uses()
     self.mark()
     self.plan(scene, meshes, lm, squares)?

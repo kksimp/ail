@@ -1,0 +1,103 @@
+## Windows along a street mirror it in place (std.gfx3d.140): the pictures of a
+## live environment are read towards where the mirrored line meets the walls.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn red(img image.Image, x int, y int) bool
+    p := img.pixel(x, y)
+    ((p >> 24) & 255) > ((p >> 16) & 255) + 40
+
+## The first and the last red pixel of row `y`, -1 for none.
+fn span(img image.Image, y int)(int, int)
+    mut first := -1
+    mut last := -1
+    for x in 0..img.width
+        if red(img, x, y)
+            if first < 0
+                first = x
+            last = x
+    (first, last)
+
+## The column of a picture `w` wide in which `cam` sees `p`.
+fn column(cam gfx3d.Camera, p gfx3d.Vec3, w int) int
+    m := cam.view_proj.m
+    x := m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12]
+    far := m[3] * p.x + m[7] * p.y + m[11] * p.z + m[15]
+    ((x / far * 0.5 + 0.5) * w.to_float()).to_int()
+
+fn close(a gfx3d.Vec3, b gfx3d.Vec3) bool
+    a.minus(b).length() < 0.0001
+
+fn main() ! render.RenderError
+    # By hand: from the right wall straight across to the left one, seen from
+    # the middle of the street, ten metres back.
+    walls := gfx3d.Walls(
+        low: gfx3d.v3(-6.0, 0.0, -30.0),
+        high: gfx3d.v3(6.0, 12.0, 30.0),
+        at: gfx3d.v3(0.0, 2.0, 0.0),
+    )
+    across := walls.towards(gfx3d.v3(6.0, 2.0, 10.0), gfx3d.v3(-1.0, 0.0, 0.0))
+    print("straight across {close(across, gfx3d.v3(-6.0, 0.0, 10.0).unit())}")
+    print("from where the pictures were drawn {close(walls.towards(walls.at, gfx3d.v3(0.6, 0.0, 0.8)), gfx3d.v3(0.6, 0.0, 0.8))}")
+    # A pane set back into the house counts as on its front; 3 behind it the
+    # walls count for nothing.
+    print("set back {close(walls.towards(gfx3d.v3(6.5, 2.0, 10.0), gfx3d.v3(-1.0, 0.0, 0.0)), across)}")
+    print("far behind {close(walls.towards(gfx3d.v3(9.0, 2.0, 10.0), gfx3d.v3(-1.0, 0.0, 0.0)), gfx3d.v3(-1.0, 0.0, 0.0))}")
+    print("a block for a GPU {gfx3d.walls_block(walls)[3]} {gfx3d.walls_block(none)[3]}")
+    mut r := render.software()
+    box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    # Two fronts 12 apart. On the left one a red door from 13 to 15, on the
+    # right one a window from 7 to 13.
+    thing := |at gfx3d.Vec3, size gfx3d.Vec3, color int| gfx3d.Instance(
+        mesh: box,
+        at: at,
+        color: color,
+        scale: size,
+    )
+    mut window := thing(gfx3d.v3(6.0, 2.0, 10.0), gfx3d.v3(0.02, 3.0, 6.0), 0xffffff)
+    window.metal = 1.0
+    window.rough = 0.0
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(2.0, 2.0, 6.0), gfx3d.v3(6.0, 2.0, 10.0), 70.0, 1.0),
+        [
+            window,
+            thing(gfx3d.v3(-6.5, 6.0, 0.0), gfx3d.v3(1.0, 12.0, 60.0), 0x808080),
+            thing(gfx3d.v3(6.52, 6.0, 0.0), gfx3d.v3(1.0, 12.0, 60.0), 0x808080),
+            thing(gfx3d.v3(-6.0, 2.0, 14.0), gfx3d.v3(0.02, 4.0, 2.0), 0xd01010),
+        ],
+        0x204060,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 1.0, diffuse: 0.0)
+    street := r.add_live_environment(size: 128)
+    scene.reflections = street
+    at := gfx3d.v3(0.0, 2.0, 0.0)
+    # The line of sight from (2, 2, 6) that meets the window at z goes on to
+    # the left front at z + 3 * (z - 6): the door's ends show at z = 7.75 and 8.25.
+    from := column(scene.camera, gfx3d.v3(5.99, 2.0, 7.75), 128)
+    to := column(scene.camera, gfx3d.v3(5.99, 2.0, 8.25), 128)
+    _ := r.refresh_environment(street, scene, at, cut: true)?
+    wrong := span(r.render(scene, 128, 128)?, 64)
+    _ := r.refresh_environment(street, scene, at, cut: true, walls: (walls.low, walls.high))?
+    print("no pictures, no walls {scene.walls_in([]) == none}")
+    first, last := span(r.render(scene, 128, 128)?, 64)
+    print("the door in the window: first column off by {(first - from).abs()}, last by {(last - to).abs()}")
+    print("without walls it is not there {wrong.0 == -1}")
+    # The place the pictures were drawn from moves: they and it go on
+    # together, so the door stays where it is.
+    mut most := 0
+    for call in 0..24
+        _ := r.refresh_environment(
+            street,
+            scene,
+            gfx3d.v3(0.0, 2.0, 6.0),
+            walls: (walls.low, walls.high),
+        )?
+        if call >= 11
+            a, b := span(r.render(scene, 128, 128)?, 64)
+            most = most.max((a - from).abs()).max((b - to).abs())
+    print("seen from elsewhere, off by at most {most}")
+    # A call without them takes the walls away.
+    _ := r.refresh_environment(street, scene, at, cut: true)?
+    print("taken away {span(r.render(scene, 128, 128)?, 64) == wrong}")

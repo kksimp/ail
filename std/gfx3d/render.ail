@@ -118,6 +118,9 @@ struct LiveAround
     ## drawn, which half of them holds the last whole round, and whether one
     ## has been shown.
     turn int = 0
+    ## Where the last whole round and what is shown were seen from.
+    done_at gfx3d.Vec3
+    shown_at gfx3d.Vec3
     half int = 0
     shown bool = false
 
@@ -694,6 +697,8 @@ pub fn Renderer.add_live_environment(mut self, size int = 128) int
         at: gfx3d.v3(0.0, 0.0, 0.0),
         near: 0.1,
         reach: 80.0,
+        done_at: gfx3d.v3(0.0, 0.0, 0.0),
+        shown_at: gfx3d.v3(0.0, 0.0, 0.0),
     )
     handle
 
@@ -708,11 +713,14 @@ pub fn Renderer.add_live_environment(mut self, size int = 128) int
 ## the items of `scene` numbered in `leave_out`, and what is nearer than
 ## `near`. So are items wholly farther than `reach`.
 ##
+## The pictures are right for a thing at `at` and shifted elsewhere. `walls`,
+## two corners of the box between the house fronts, from the road up to the
+## roofs, puts them in place for every window along the street (std.gfx3d.140).
+##
 ## `reach` is what it costs. In a town of 20,000 items at 2560 by 1440 on an
-## RTX 3070 the 30 around a car added at most 1.5 ms to a frame, most of it
-## the program's time, and 300 about 3: keep it near, for what a thing that
-## small shows of the rest is a pixel or two, and raise it only for a wide open
-## place on a strong machine.
+## RTX 3070 the 30 around a car added 0.5 ms to a frame and 300 added 2.3: keep
+## it near, for what a thing that small shows of the rest is a pixel or two, and
+## raise it only for a wide open place on a strong machine.
 ##
 ##     street := r.add_live_environment()
 ##     scene.reflections = street
@@ -727,6 +735,7 @@ pub fn Renderer.refresh_environment(
     reach float = 30.0,
     leave_out List[int] = [],
     cut bool = false,
+    walls (gfx3d.Vec3, gfx3d.Vec3)? = none,
 ) bool ! RenderError
     requires near > 0.0 and reach > near
     mut around := self.live_ones.get(handle) else return RenderError(why: "std.gfx3d.136: texture {handle} is not from add_live_environment")
@@ -735,7 +744,10 @@ pub fn Renderer.refresh_environment(
     if (around.done.len() > 0 or around.shown) and not self.shows_around(scene, at, reach)
         return false
     if self.backend() != "software"
-        return self.refresh_on_card(handle, around, scene, at, near, reach, leave_out, cut)?
+        drew := self.refresh_on_card(handle, around, scene, at, near, reach, leave_out, cut)?
+        if drew
+            self.put_walls(handle, walls)
+        return drew
     bright := scene.grade != none
     if cut or around.done.len() == 0 or around.bright != bright
         mut seen := scene.live_side([], at, 0, near, reach)
@@ -752,7 +764,10 @@ pub fn Renderer.refresh_environment(
             reach: reach,
             done: sides,
             bright: bright,
+            done_at: at,
+            shown_at: at,
         )
+        self.put_walls(handle, walls)
         return true
     side := around.drawn.len()
     if side == 0
@@ -772,17 +787,33 @@ pub fn Renderer.refresh_environment(
                 == 0 then self.textures[handle].levels[0] else self.textures[handle].more[k - 1][0]
             faces.push(gfx3d.mixed_picture(shown, around.done[k], much))
         self.put_live(handle, faces, bright)?
+        around.shown_at = around.shown_at.plus(around.done_at.minus(around.shown_at).times(much))
     if around.drawn.len() == gfx3d.LIVE_SIDES
         # Where nothing moved there is nothing to fade to.
         mut same := true
         for k in 0..gfx3d.LIVE_SIDES
             if around.drawn[k].pixels != around.done[k].pixels
                 same = false
-        around.fading = not same
+        around.fading = not same or around.at != around.done_at
+        around.done_at = around.at
         around.done = around.drawn
         around.drawn = []
     self.live_ones[handle] = around
+    self.put_walls(handle, walls)
     true
+
+## Tells the pictures `handle` which street they show (std.gfx3d.140).
+fn Renderer.put_walls(mut self, handle int, walls (gfx3d.Vec3, gfx3d.Vec3)?)
+    around := self.live_ones.get(handle) else return
+    if box := walls
+        a, b := box
+        self.textures[handle].walls = gfx3d.Walls(
+            low: gfx3d.v3(a.x.min(b.x), a.y.min(b.y), a.z.min(b.z)),
+            high: gfx3d.v3(a.x.max(b.x), a.y.max(b.y), a.z.max(b.z)),
+            at: around.shown_at,
+        )
+    else
+        self.textures[handle].walls = none
 
 ## `refresh_environment` where the pictures stay on the GPU: the round under
 ## way is drawn into one half of them and the last whole one read from the
@@ -839,6 +870,7 @@ fn Renderer.refresh_on_card(
         )? else self.card_side(seen, around.size, to)?
         if not there
             return false
+        around.shown_at = around.shown_at.plus(around.done_at.minus(around.shown_at).times(much))
     if whole
         self.textures[handle].bright = bright
         if found := self.vk
@@ -848,6 +880,8 @@ fn Renderer.refresh_on_card(
         around.half = into
         around.turn = 0
         around.shown = true
+        around.done_at = around.at
+        around.shown_at = around.at
         around.fading = false
         around.bright = bright
     else
@@ -856,6 +890,7 @@ fn Renderer.refresh_on_card(
             around.turn = 0
             around.half = into
             around.fading = true
+            around.done_at = around.at
     self.live_ones[handle] = around
     true
 

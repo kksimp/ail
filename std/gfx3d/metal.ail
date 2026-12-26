@@ -64,7 +64,7 @@ pub error struct MetalError "{self.why}"
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; float4 lots; float4 finish[31]; float4 water[8]; float4 now[6]; float4 clouds[3]; float4 bend[12]; };
+    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; float4 lots; float4 finish[31]; float4 water[8]; float4 now[6]; float4 clouds[3]; float4 bend[12]; float4 street[3]; };
     struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
     struct Skin \{ float4 joints; float4 weights; };
     struct Bent \{ float4 at; float3 n; };
@@ -452,6 +452,17 @@ SHADERS := """
             rough += min(0.089 + moves * scale / wide, 0.7) * cover;
         }
         return float4(slope.x, slope.y, under, rough / max(under, 0.000001));
+    }
+    // gfx3d.Walls.towards: where to look in the pictures of a live
+    // environment, drawn from street[2], for what `place` mirrors `way`.
+    static float3 walled(constant Frame& f, float3 place, float3 way) \{
+        float3 inside = clamp(place, f.street[0].xyz, f.street[1].xyz);
+        float off = length(place - inside);
+        if (off >= 3.0) return way;
+        float3 along = way + 0.000001;
+        float3 far = max((f.street[1].xyz - inside) / along, (f.street[0].xyz - inside) / along);
+        float3 seen = inside + way * min(far.x, min(far.y, far.z)) - f.street[2].xyz;
+        return mix(seen / max(length(seen), 0.000001), way, smoothstep(1.0, 3.0, off));
     }
     // gfx3d.untoned: the light a graded frame's color was.
     static float untoned(float c, float exposure, float tone) \{
@@ -1784,7 +1795,9 @@ SHADERS := """
                     // the copy gfx3d.mirror_level names, in linear light under a grade.
                     // A live environment (std.gfx3d.136) has a quarter or more over it.
                     float dull = 1.0 - min(max(f.sky.z > floor(f.sky.z) ? dry : gloss, 0.0), 64.0) / 64.0;
-                    seen_sky = around.sample(smooth, n * (2.0 * facing_eye) - sight, level(dull * dull * floor(f.sky.z))).rgb;
+                    float3 toward = n * (2.0 * facing_eye) - sight;
+                    if (f.street[0].w > 0.0) toward = walled(f, in.world, toward);
+                    seen_sky = around.sample(smooth, toward, level(dull * dull * floor(f.sky.z))).rgb;
                     if (f.sky.z - floor(f.sky.z) > 0.4) seen_sky *= 2.5733295;
                     if (f.haze.w > 0.5) seen_sky = pow(seen_sky, float3(2.2));
                 }
@@ -3530,7 +3543,7 @@ SHADERS := """
     }
     """
 
-FRAME_FLOATS := 476
+FRAME_FLOATS := 488
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
@@ -5852,6 +5865,7 @@ fn frame_values(
     glass_w int = 1,
     glass_h int = 1,
     cloudy bool = false,
+    walls gfx3d.Walls? = none,
 ) List[float]
     mut block := List[float]()
     block.extend((vp else scene.camera.view_proj).m)
@@ -5922,6 +5936,8 @@ fn frame_values(
     block.extend(scene.cloud_block(ready: cloudy))
     # What lies under water (std.gfx3d.137).
     block.extend(scene.bend_block(vp else scene.camera.view_proj, glass_w, glass_h))
+    # The street around a live environment (std.gfx3d.140).
+    block.extend(gfx3d.walls_block(walls))
     block
 
 ## Which of `textures` is the picture of the scene's clouds (std.gfx3d.124), 0
@@ -7483,6 +7499,7 @@ fn Metal.run(
         if t >= 0 and t < textures.len() and textures[t].cube and t + 1 < self.textures.len()
             around = self.textures[t + 1]
             last_copy = textures[t].last_copy()
+    walls := scene.walls_in(textures)
     # What the sky shows stays `environment` (std.gfx3d.57).
     mut behind := around
     if t := scene.environment
@@ -7857,6 +7874,7 @@ fn Metal.run(
                         1.0,
                         slots,
                         last: last_copy,
+                        walls: walls,
                         vp: shaken,
                         eye: self.eye_used,
                         tall: h.to_float(),
@@ -7938,6 +7956,7 @@ fn Metal.run(
                     alpha,
                     slots,
                     last: last_copy,
+                    walls: walls,
                     vp: (if laying then gfx3d.laid_matrix(shaken, scene.camera.eye()) else shaken),
                     eye: self.eye_used,
                     tall: h.to_float(),
@@ -7983,6 +8002,7 @@ fn Metal.run(
                 1.0,
                 slots,
                 last: last_copy,
+                walls: walls,
                 vp: shaken,
                 eye: self.eye_used,
                 tall: h.to_float(),

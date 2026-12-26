@@ -908,7 +908,10 @@ fn mesh_fragment(
         lamps.snowy = (extras & gfx3d.EXTRA_WET) != 0
             and (extras & gfx3d.EXTRA_SNOW) != 0
             and not veiled
-        lamps.many_at = lamps.snow_at + (if lamps.snowy then 1 else 0)
+        # The street around a live environment (std.gfx3d.140), then the lamps.
+        lamps.walled = (extras & gfx3d.EXTRA_MIRROR) != 0
+        lamps.walls_at = lamps.snow_at + (if lamps.snowy then 1 else 0)
+        lamps.many_at = lamps.walls_at + (if lamps.walled then 1 else 0)
         # Depth from a picture of heights (std.gfx3d.125).
         lamps.relief = (extras & gfx3d.EXTRA_RELIEF) != 0 and not veiled and not layered
         # Rings are in puddles and on water.
@@ -1055,10 +1058,14 @@ fn mesh_fragment(
         m.op(72, [lamps.frame_t, lamps.finish_at, 35, 2336])
     if lamps.snowy
         m.op(72, [lamps.frame_t, lamps.snow_at, 35, 1360])
+    if lamps.walled
+        # Three vectors: `gfx3d.walls_block`.
+        m.op(71, [lamps.walls_t, 6, 16])
+        m.op(72, [lamps.frame_t, lamps.walls_at, 35, 3296])
     if lamps.many
         # The rest of the block, in fours of floats: `gfx3d.many_block`.
         m.op(71, [lamps.many_t, 6, 16])
-        m.op(72, [lamps.frame_t, lamps.many_at, 35, 3296])
+        m.op(72, [lamps.frame_t, lamps.many_at, 35, 3344])
     if lamps.lawn
         # The grass's floats and the grounds' words: bindings 12 and 13 of
         # set 1 (`Scene.grass_block`, `gfx3d.ground_words`).
@@ -4055,6 +4062,13 @@ struct Lamps
     ## the type of their part of the block, which member it is, and the
     ## numbers 4097, 4865, 63, 64.0 and 64.
     many bool = false
+    ## The street around a live environment (std.gfx3d.140), where the sky is
+    ## mirrored: the type of its part of the block, which member it is, and
+    ## its two constants.
+    walled bool = false
+    walls_t int = 0
+    walls_at int = 0
+    wallsc List[int] = []
     many_t int = 0
     many_at int = 0
     manyc List[int] = []
@@ -4318,6 +4332,8 @@ fn lamp_ids(mut m Module) Lamps
         bead_n: m.id(),
         bead_under: m.id(),
         bead_rough: m.id(),
+        walls_t: m.id(),
+        wallsc: [m.id() for _ in 0..2],
         manyc: [m.id() for _ in 0..5],
         coverc: [m.id() for _ in 0..2],
         ringi: [m.id() for _ in 0..8],
@@ -4927,8 +4943,14 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
             0.22,
         ].enumerate()
             m.op(43, [b.float_t, l.snowc[k], float_bits32(v)])
+    if l.walled
+        # After those: at 3296. Three vectors, and 0.000001 and WALLS_FAR.
+        m.op(28, [l.walls_t, b.v4, l.nth[3]])
+        members.push(l.walls_t)
+        m.op(43, [b.float_t, l.wallsc[0], float_bits32(0.000001)])
+        m.op(43, [b.float_t, l.wallsc[1], float_bits32(gfx3d.WALLS_FAR)])
     if l.many
-        # Last: at 3296, as many fours as the buffer holds. OpTypeRuntimeArray
+        # Last: at 3344, as many fours as the buffer holds. OpTypeRuntimeArray
         # is 29.
         m.op(29, [l.many_t, b.v4])
         members.push(l.many_t)
@@ -6573,6 +6595,53 @@ fn cloud_left(
 fn cover_member(l Lamps) int
     9 + (if l.puddles then 1 else 0) + (if l.framed then 1 else 0)
 
+## `gfx3d.Walls.towards` for what the fragment mirrors towards `way`, when
+## there are walls; a scene without them passes it by.
+fn walled(mut m Module, b Base, d Depth, l Lamps, glsl int, way int) int
+    mut fours := List[int]()
+    for k in 0..3
+        fours.push(emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [
+            l.frame,
+            l.nth[l.walls_at],
+            l.nth[k],
+        ])]))
+    before := m.id()
+    m.op(249, [before])
+    m.op(248, [before])
+    there := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [fours[0], 3]), b.zero])
+    work := m.id()
+    done := m.id()
+    m.op(247, [done, 0])
+    m.op(250, [there, work, done])
+    m.op(248, [work])
+    corners := [emit(mut m, 79, b.v3, [v, v, 0, 1, 2]) for v in fours]
+    place := emit(mut m, 61, b.v3, [l.in_world])
+    # FClamp 43, Length 66, SmoothStep 49, FMix 46, FMin 37, FMax 40.
+    inside := emit(mut m, 12, b.v3, [glsl, 43, place, corners[0], corners[1]])
+    off := emit(mut m, 12, b.float_t, [glsl, 66, emit(mut m, 131, b.v3, [place, inside])])
+    along := emit(mut m, 129, b.v3, [way, thrice(mut m, b, l.wallsc[0])])
+    high := emit(mut m, 136, b.v3, [emit(mut m, 131, b.v3, [corners[1], inside]), along])
+    low := emit(mut m, 136, b.v3, [emit(mut m, 131, b.v3, [corners[0], inside]), along])
+    ends := emit(mut m, 12, b.v3, [glsl, 40, high, low])
+    mut far := emit(mut m, 81, b.float_t, [ends, 0])
+    for k in 1..3
+        far = emit(mut m, 12, b.float_t, [glsl, 37, far, emit(mut m, 81, b.float_t, [ends, k])])
+    met := emit(mut m, 129, b.v3, [inside, emit(mut m, 142, b.v3, [way, far])])
+    seen := emit(mut m, 131, b.v3, [met, corners[2]])
+    long := emit(mut m, 12, b.float_t, [
+        glsl,
+        40,
+        emit(mut m, 12, b.float_t, [glsl, 66, seen]),
+        l.wallsc[0],
+    ])
+    straight := emit(mut m, 136, b.v3, [seen, thrice(mut m, b, long)])
+    keeps := emit(mut m, 12, b.float_t, [glsl, 49, b.one, l.wallsc[1], off])
+    turned := emit(mut m, 12, b.v3, [glsl, 46, straight, way, thrice(mut m, b, keeps)])
+    m.op(249, [done])
+    m.op(248, [done])
+    # OpPhi is 245.
+    emit(mut m, 245, b.v3, [turned, work, way, before])
+
 ## Which member the lamps' cones are (std.gfx3d.86): the last. A veil's
 ## shader has the veils' part, the mirrored frame's and water's before it.
 fn cones_member(l Lamps, veiled bool) int
@@ -8090,10 +8159,12 @@ fn lamp_light(
     # Surroundings stand in for the two colors (std.gfx3d.50): the cube towards
     # the mirrored line of sight, at the copy `gfx3d.mirror_level` names.
     # OpImageSampleExplicitLod is 88 and its Lod operand 2; OpFOrdGreaterThanEqual 190.
-    back_way := emit(mut m, 131, b.v3, [
+    mut back_way := emit(mut m, 131, b.v3, [
         emit(mut m, 142, b.v3, [unit, emit(mut m, 133, b.float_t, [l.sky[5], facing_eye])]),
         sight,
     ])
+    if l.walled
+        back_way = walled(mut m, b, d, l, glsl, back_way)
     # The sky itself is seen straight along the line of sight, at its
     # sharpest (std.gfx3d.56). OpFNegate is 127.
     behind := thrice(mut m, b, backdrop)
