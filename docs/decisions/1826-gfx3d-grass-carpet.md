@@ -40,6 +40,12 @@ blades, so any `density` over that was the same field.)
 - **`tufts` is 0.3 by default**; 0.6 and more is for dry, rough places.
 - **A square holds up to 262,144 blades**, 4096 a square unit. Their places
   no longer repeat after 65,536.
+- **Rain darkens blades and the ground under them alike** (std.gfx3d.115),
+  half as much as bare ground, with no shine and no puddle, after
+  [ADR 1831](1831-gfx3d-wet-leaves.md). Blades took no part in rain before,
+  while the ground under them darkened, shone and held puddles, so a wet
+  field ended in a line. Blades under a roof darken too: they do not read
+  the rain's map.
 
 Blades and points sent, the meadow of `tools/job3d/grass.ail`, camera 5, 30
 and 90 units from its middle:

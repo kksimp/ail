@@ -1,0 +1,65 @@
+## Rain on grass (std.gfx3d.115): the blades and the ground they stand on
+## darken a little and mirror nothing, with no seam where the blades end;
+## bare earth of the same ground shines and holds puddles.
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+SIDE := 256.0
+
+## The mean light of a picture looking down `ahead` units off, with the
+## field reaching 60 units, grown or `earth` alone.
+fn seen(wetness float, ahead float, earth bool) float ! render.RenderError
+    mut r := render.software()
+    share := if earth then 0 else 255
+    cover := image.Image(width: 1, height: 1, pixels: bytes.from_list([255, 255, 255, share.to_u8()]))
+    land := r.add_ground(gfx3d.ground([0.0 for _ in 0..81], 9, SIDE, cover: cover))
+    ground := r.add_mesh(gfx3d.Mesh(
+        positions: [0.0, 0.0, 0.0, SIDE, 0.0, 0.0, SIDE, 0.0, SIDE, 0.0, 0.0, SIDE],
+        normals: [0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
+        indices: [0, 2, 1, 0, 3, 2],
+    ))
+    field := gfx3d.Grass(ground: land, at: gfx3d.v3(0.0, 0.0, 0.0), reach: 60.0, patchy: 0.0)
+    eye := gfx3d.v3(128.0, 2.0 + ahead * 0.1, 10.0)
+    camera := gfx3d.camera(eye, gfx3d.v3(128.0, 0.0, 10.0 + ahead), 6.0, 1.0)
+    mut scene := gfx3d.scene(
+        camera,
+        [gfx3d.Instance(mesh: ground, at: gfx3d.v3(0.0, 0.0, 0.0), color: field.far)],
+        0x000000,
+    )
+    scene.light.points = [gfx3d.PointLight(
+        at: gfx3d.v3(128.0, 3.0, 14.0 + ahead),
+        color: 0xffffff,
+        reach: 8.0,
+    )]
+    scene.grass = [field]
+    scene.wetness = wetness
+    px := r.render(scene, 96, 96)?.pixels
+    mut sum := 0
+    for i in 0..px.len() / 4
+        sum += px[i * 4].to_int() + px[i * 4 + 1].to_int() + px[i * 4 + 2].to_int()
+    sum.to_float() / (px.len() / 4 * 3).to_float()
+
+fn main() ! render.RenderError
+    close := seen(1.0, 8.0, false)? / seen(0.0, 8.0, false)?
+    bare := seen(1.0, 8.0, true)? / seen(0.0, 8.0, true)?
+    print("close by wet grass darkens by 0.85: {(close - 0.85).abs() < 0.03}")
+    print("bare earth beside it takes the wet shine: {(bare - 0.85).abs() > 0.03}")
+    far := seen(1.0, 100.0, false)? / seen(0.0, 100.0, false)?
+    print("past the last blades the ground does the same: {(far - 0.85).abs() < 0.03}")
+
+    land := gfx3d.ground([0.0 for _ in 0..81], 9, 64.0)
+    camera := gfx3d.camera(gfx3d.v3(32.0, 2.0, 4.0), gfx3d.v3(32.0, 0.0, 20.0), 60.0, 1.0)
+    mut scene := gfx3d.scene(camera, [], 0x000000)
+    field := gfx3d.Grass(ground: 0, at: gfx3d.v3(0.0, 0.0, 0.0), reach: 60.0)
+    scene.grass = [field]
+    _, starts := gfx3d.ground_words([land])
+    block := scene.grass_block([land], starts, camera.view_proj)
+    kept, share := gfx3d.grass_lawn([field], block, [land], gfx3d.v3(32.0, 0.0, 12.0))
+    under := gfx3d.grass_under([field], block, [land], gfx3d.v3(32.0, 0.0, 12.0))
+    _, above := gfx3d.grass_lawn([field], block, [land], gfx3d.v3(32.0, 0.5, 12.0))
+    _, outside := gfx3d.grass_lawn([field], block, [land], gfx3d.v3(-1.0, 0.0, 12.0))
+    print("the field's share: {share} on it, {above} above it, {outside} outside; {kept.y == under.y}")
+    for part in [0.0, 0.5, 1.0]
+        left, shine, gloss := gfx3d.soaked(1.0, 1.0, 0.0, 8.0, lawn: part)
+        print("lawn {part}: {left:.3} {shine:.2} {gloss:.0}")

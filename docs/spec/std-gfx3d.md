@@ -2460,7 +2460,12 @@ taken by how much grows there, the cover's alpha between its four nearest
 pixels (`Ground.cover_share`), so a path or bare earth of the cover keeps
 its colour, and so does a pixel outside every field's square or of a veil.
 A blade's foot, the colour blades sink to and their evened mean follow the
-same sums. A pixel finds its field through a grid of 8 by 8 cells over the
+same sums. In a wet scene (std.gfx3d.49) that ground, by the same share
+(`gfx3d.grass_lawn` gives both), holds no film of water, no puddle and no
+rings, and darkens by `WET_LEAF` (0.5) of what bare ground loses (`soaked`
+with `lawn:`); the blades darken as much and mirror nothing, so rain draws
+no line where they end. Blades under a roof (std.gfx3d.85) darken too.
+A pixel finds its field through a grid of 8 by 8 cells over the
 fields' squares (`Scene.lawn_grid`, written into `scene.grass_block`), not
 by a loop: where two fields' squares share a cell the first in
 `Scene.grass` has it. For a curved world (`Grass.curve`) the height is
@@ -2485,4 +2490,61 @@ fn main()
     close := gfx3d.grass_under([field], block, [land], gfx3d.v3(128.0, 0.0, 11.0))
     far := gfx3d.grass_under([field], block, [land], gfx3d.v3(128.0, 0.0, 200.0))
     print(close.y < far.y and far.y < 1.0)
+**std.gfx3d.123** — In a wet scene (std.gfx3d.49) an item with a `cutoff`
+above 0 and no `layers`, a cut-out such as a tuft or a leaf card, holds no
+film of water: its shine, gloss and a material's roughness stay as dry, it has
+no puddle and no rings (std.gfx3d.82 and .83), and its color darkens by
+`WET_LEAF` (0.5) of what other surfaces lose (`soaked` with `leaf: true`).
+Its normals say up where its leaves hang every way, so as a film of water it
+would mirror the sun or a lamp from all of a lawn at once. *(ADR 1831)*
+
+```ail rules=std.gfx3d.123
+use std.gfx3d
+
+fn main()
+    left, shine, gloss := gfx3d.soaked(1.0, 1.0, 0.1, 8.0, leaf: true)
+    print("{left:.2} {shine} {gloss}")
+```
+
+**std.gfx3d.132** — Grass differs by place with a second picture of the
+ground, `gfx3d.ground(heights, across, size, cover:, growth:)`, stretched
+over it like the cover: red is `Grass.tufts` at the place, green the share of
+`Grass.density`, blue how dry the grass is, alpha the share of
+`Grass.height` (`ground.growth_at`). Each blade reads one pixel, near the
+place it stands before a tuft pulls it and up to half a pixel aside by its
+number, so two kinds mix over a pixel at their border. Dry blades take the
+colour `Grass.dry`; past half dryness the tallest of nine points carry a seed
+head, `Grass.seeds` (0 to 1, 1 unless set) of one blade in six where it is
+all dry, narrowing to nothing by `GRASS_HEAD_ENDS` (8) units. Where the
+ground keeps grass short, blades lie over more, up to twice as far. A ground
+without a `growth` is drawn as before, to the bit, and so is one whose
+picture says what the field says.
+
+The ground under grass (std.gfx3d.115) follows: `ground.under_at(x, z)` says
+how much of it takes the grass's colour, how dry it is, how much more soil
+shows than in the whole field, and how much of `floor` darkens it, less for
+short grass, which shades less. Under dry grass it has the colour of straw.
+Dry grass keeps its colour to within a quarter of a pixel of the end of the
+cover, so no green shows along a path, and the path keeps its own.
+
+`Grass.blend` (0.7) is how much of the grass's mean colour the ground takes
+at twice the `reach` and farther; at `reach`, where the blades end, it takes
+all of it, and between the two the ground's own colour comes back in step
+with the distance. Dry ground takes all of it anywhere. `Grass.bend` (1) is
+how far blades lean over: 0 upright, 2 as long soft grass. `Grass.feet`
+(0.5) is how many low blades, as a share of the blades there are, stand
+between the others within `GRASS_FEET` (3.5) units of the camera, at most
+`GRASS_FEET_TALL` (0.45) of the height, so that a look down meets no soil;
+none stand where the density is thin. *(ADR 1840)*
+
+```ail rules=std.gfx3d.132
+use std.gfx3d
+use std.image
+
+fn main()
+    # One field, lush in its west and dry in its east.
+    growth := image.image(2, 1, bytes.from_list([0, 255, 0, 255, 255, 90, 255, 200])) else return
+    land := gfx3d.ground([0.0 for _ in 0..81], 9, 64.0, growth: growth)
+    _, dense, dry, _ := land.growth_at(48.0, 32.0, (0.0, 0.0), 0.3)
+    print("{dense:.2} {dry}")
 ```
