@@ -6350,6 +6350,8 @@ pub struct Ground
     ## how dry, and in red how much soil shows between the blades there more
     ## than in the whole field.
     pub state image.Image? = none
+    ## Whether the `growth` is past half dry anywhere, where seed heads grow.
+    pub heads bool = false
 
 ## A ground that was released: nothing grows on it and it holds nothing.
 pub fn no_ground() Ground
@@ -6369,6 +6371,7 @@ pub fn ground(
     mut lows := [0.0 for _ in 0..tiles * tiles]
     mut highs := [0.0 for _ in 0..tiles * tiles]
     mut bare := [false for _ in 0..tiles * tiles]
+    mut heads := false
     mut most := [1.0 for _ in 0..(if growth == none then 0 else tiles * tiles)]
     cell := size / (across - 1).to_float()
     for tz in 0..tiles
@@ -6415,6 +6418,7 @@ pub fn ground(
                         at := (z * img.width + x) * 4
                         if img.pixels[at + 3].to_int() > 0
                             densest = densest.max(img.pixels[at + 1].to_int())
+                            heads = heads or img.pixels[at + 2].to_int() > 127
                 most[tz * tiles + tx] = densest.to_float() / 255.0
                 if densest == 0
                     bare[tz * tiles + tx] = true
@@ -6430,6 +6434,7 @@ pub fn ground(
         growth: growth,
         most: most,
         state: grass_state(cover, growth),
+        heads: heads,
     )
 
 ## How much of the ground grass of `density`, a share of a field's, hides
@@ -7460,6 +7465,8 @@ pub fn Scene.grass_tiles(self, grounds List[Ground]) List[GrassTile]
             continue
         ground := grounds[field.ground]
         blades := field.blades()
+        # Seed heads take nine points.
+        close := if ground.heads and field.seeds > 0.0 then GRASS_HEAD_ENDS else GRASS_CLOSE
         if blades == 0 or field.reach <= 0.0 or field.height <= 0.0
             continue
         mut x0 := 0
@@ -7496,6 +7503,7 @@ pub fn Scene.grass_tiles(self, grounds List[Ground]) List[GrassTile]
                     low,
                     high,
                     if ground.most.len() > 0 then ground.most[at] else 1.0,
+                    close,
                     sides,
                 )
     out
@@ -7540,7 +7548,8 @@ fn in_edges(sides List[float], low Vec3, high Vec3) bool
 # Adds the square `whole`, or a part of it, that reaches from `low` to `high`,
 # to `out` if it may be in the picture: as it is, or in quarters when it is
 # near. `whole.count` is the blades of the square before any thinning, and
-# `most` the largest share of them the ground's `growth` has in it.
+# `most` the largest share of them the ground's `growth` has in it. Nearer
+# than `close` its blades have all their points.
 fn Scene.grass_part(
     self,
     mut out List[GrassTile],
@@ -7549,6 +7558,7 @@ fn Scene.grass_part(
     low Vec3,
     high Vec3,
     most float,
+    close float,
     sides List[float],
 )
     mut away := field.near
@@ -7593,6 +7603,7 @@ fn Scene.grass_part(
                 corner,
                 v3(corner.x + half, high.y, corner.z + half),
                 most,
+                close,
                 sides,
             )
         return
@@ -7610,7 +7621,7 @@ fn Scene.grass_part(
             out.push(low_ones)
     if tile.count == 0
         return
-    if away < GRASS_CLOSE
+    if away < close
         tile.points = field.points.max(3)
     elif away < GRASS_MID
         tile.points = field.points.min(5).max(3)
