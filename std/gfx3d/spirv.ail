@@ -6821,3 +6821,795 @@ pub fn smooth_fragment_words() List[int]
     m.op(253, [])
     m.op(56, [])
     finish(m)
+
+# ---- Grass (std.gfx3d.95) ----
+
+## A shader being written in three parts: what marks its ids, what declares
+## types, constants and variables, and the body of `main`. A constant is
+## declared where it is first wanted.
+struct Sh
+    marks List[int]
+    head List[int]
+    body List[int]
+    next int
+    glsl int = 0
+    void_t int = 0
+    fn_t int = 0
+    float_t int = 0
+    int_t int = 0
+    uint_t int = 0
+    bool_t int = 0
+    v3 int = 0
+    v4 int = 0
+    mat4 int = 0
+
+fn Sh.id(mut self) int
+    self.next += 1
+    self.next - 1
+
+fn Sh.mark(mut self, code int, args List[int])
+    self.marks.push((args.len() + 1) * 65536 + code)
+    self.marks.extend(args)
+
+fn Sh.h(mut self, code int, args List[int])
+    self.head.push((args.len() + 1) * 65536 + code)
+    self.head.extend(args)
+
+fn Sh.b(mut self, code int, args List[int])
+    self.body.push((args.len() + 1) * 65536 + code)
+    self.body.extend(args)
+
+## An instruction of the body with a result of type `kind`.
+fn Sh.e(mut self, code int, kind int, args List[int]) int
+    id := self.id()
+    mut all := [kind, id]
+    all.extend(args)
+    self.b(code, all)
+    id
+
+fn Sh.types(mut self)
+    self.glsl = self.id()
+    self.void_t = self.id()
+    self.fn_t = self.id()
+    self.float_t = self.id()
+    self.int_t = self.id()
+    self.uint_t = self.id()
+    self.bool_t = self.id()
+    self.v3 = self.id()
+    self.v4 = self.id()
+    self.mat4 = self.id()
+    self.h(19, [self.void_t])
+    self.h(33, [self.fn_t, self.void_t])
+    self.h(22, [self.float_t, 32])
+    self.h(21, [self.int_t, 32, 1])
+    self.h(21, [self.uint_t, 32, 0])
+    self.h(20, [self.bool_t])
+    self.h(23, [self.v3, self.float_t, 3])
+    self.h(23, [self.v4, self.float_t, 4])
+    self.h(24, [self.mat4, self.v4, 4])
+
+fn Sh.f(mut self, v float) int
+    id := self.id()
+    self.h(43, [self.float_t, id, float_bits32(v)])
+    id
+
+fn Sh.i(mut self, v int) int
+    id := self.id()
+    self.h(43, [self.int_t, id, v & 0xFFFFFFFF])
+    id
+
+fn Sh.add(mut self, a int, b int) int
+    self.e(129, self.float_t, [a, b])
+
+fn Sh.sub(mut self, a int, b int) int
+    self.e(131, self.float_t, [a, b])
+
+fn Sh.mul(mut self, a int, b int) int
+    self.e(133, self.float_t, [a, b])
+
+fn Sh.div(mut self, a int, b int) int
+    self.e(136, self.float_t, [a, b])
+
+## A function of GLSL.std.450 with a result of type `kind`.
+fn Sh.ext(mut self, code int, kind int, args List[int]) int
+    mut all := [self.glsl, code]
+    all.extend(args)
+    self.e(12, kind, all)
+
+fn Sh.sin(mut self, a int) int
+    self.ext(13, self.float_t, [a])
+
+fn Sh.cos(mut self, a int) int
+    self.ext(14, self.float_t, [a])
+
+fn Sh.sqrt(mut self, a int) int
+    self.ext(31, self.float_t, [a])
+
+fn Sh.exp(mut self, a int) int
+    self.ext(27, self.float_t, [a])
+
+fn Sh.floor(mut self, a int) int
+    self.ext(8, self.float_t, [a])
+
+fn Sh.least(mut self, a int, b int) int
+    self.ext(37, self.float_t, [a, b])
+
+fn Sh.most(mut self, a int, b int) int
+    self.ext(40, self.float_t, [a, b])
+
+fn Sh.iadd(mut self, a int, b int) int
+    self.e(128, self.int_t, [a, b])
+
+fn Sh.imul(mut self, a int, b int) int
+    self.e(132, self.int_t, [a, b])
+
+fn Sh.iand(mut self, a int, b int) int
+    self.e(199, self.int_t, [a, b])
+
+fn Sh.shr(mut self, a int, b int) int
+    self.e(194, self.int_t, [a, b])
+
+fn Sh.to_f(mut self, a int) int
+    self.e(111, self.float_t, [a])
+
+fn Sh.to_i(mut self, a int) int
+    self.e(110, self.int_t, [a])
+
+fn Sh.vec3(mut self, x int, y int, z int) int
+    self.e(80, self.v3, [x, y, z])
+
+fn Sh.part(mut self, v int, k int) int
+    self.e(81, self.float_t, [v, k])
+
+fn Sh.scaled(mut self, v int, s int) int
+    self.e(142, self.v3, [v, s])
+
+fn Sh.vadd(mut self, a int, b int) int
+    self.e(129, self.v3, [a, b])
+
+fn Sh.vsub(mut self, a int, b int) int
+    self.e(131, self.v3, [a, b])
+
+fn Sh.vmul(mut self, a int, b int) int
+    self.e(133, self.v3, [a, b])
+
+fn Sh.dot(mut self, a int, b int) int
+    self.e(148, self.float_t, [a, b])
+
+fn Sh.unit(mut self, a int) int
+    self.ext(69, self.v3, [a])
+
+## `b` where `pick`, else `a`.
+fn Sh.pick(mut self, pick int, b int, a int) int
+    self.e(169, self.float_t, [pick, b, a])
+
+fn Sh.less(mut self, a int, b int) int
+    self.e(184, self.bool_t, [a, b])
+
+## `a` towards `b` by `t`, each a vector of three and `t` one number.
+fn Sh.vmix(mut self, a int, b int, t int) int
+    self.ext(46, self.v3, [a, b, self.vec3(t, t, t)])
+
+## The 20-bit number `gfx3d.grass_hash` makes of `n`.
+fn Sh.hash(mut self, n int, k List[int]) int
+    mut h := self.iand(n, k[0])
+    h = self.iand(self.iadd(self.imul(h, k[1]), k[2]), k[0])
+    h = self.e(198, self.int_t, [h, self.shr(h, k[3])])
+    h = self.iand(self.iadd(self.imul(h, k[4]), k[5]), k[0])
+    h = self.e(198, self.int_t, [h, self.shr(h, k[6])])
+    self.iand(self.imul(h, k[7]), k[0])
+
+fn Sh.words(self, lead List[int]) List[int]
+    mut out := [0x07230203, 0x00010000, 0, self.next, 0]
+    out.extend(lead)
+    out.extend(self.marks)
+    out.extend(self.head)
+    out.extend(self.body)
+    out
+
+## The vertex shader of grass (std.gfx3d.95): it makes point `VertexIndex` of
+## blade `InstanceIndex` of one square as `gfx3d.Scene.grass_blade`,
+## `Blade.point` and `Scene.grass_shown` do. Set 0 holds `Scene.grass_block`
+## as floats at binding 0 and `gfx3d.ground_words` at binding 1. The push
+## constants are the matrix to clip space; the square: its place in the
+## field in squares along x and z, its seed and where the field's floats
+## start; then the points of a blade. The color goes to location 0.
+pub fn grass_vertex_words() List[int]
+    mut s := Sh(marks: [], head: [], body: [], next: 1)
+    entry := s.id()
+    vertex := s.id()
+    instance := s.id()
+    out_pos := s.id()
+    out_color := s.id()
+    s.types()
+    floats_t := s.id()
+    frame_t := s.id()
+    frame_ptr := s.id()
+    frame := s.id()
+    shade_map := s.id()
+    float_ptr := s.id()
+    uints_t := s.id()
+    land_t := s.id()
+    land_ptr := s.id()
+    land := s.id()
+    uint_ptr := s.id()
+    push_t := s.id()
+    push_ptr := s.id()
+    push := s.id()
+    push_v4 := s.id()
+    in_int := s.id()
+    out_v4 := s.id()
+    lead := [
+        2 * 65536 + 17,
+        1,
+        6 * 65536 + 11,
+        s.glsl,
+        0x4C534C47,
+        0x6474732E,
+        0x3035342E,
+        0,
+        3 * 65536 + 14,
+        0,
+        1,
+        9 * 65536 + 15,
+        0,
+        entry,
+        MAIN_A,
+        0,
+        vertex,
+        instance,
+        out_pos,
+        out_color,
+    ]
+    # BuiltIn 11: VertexIndex 42, InstanceIndex 43, Position 0. Location 30,
+    # DescriptorSet 34, Binding 33, ArrayStride 6, BufferBlock 3, Block 2,
+    # Offset 35.
+    s.mark(71, [vertex, 11, 42])
+    s.mark(71, [instance, 11, 43])
+    s.mark(71, [out_pos, 11, 0])
+    s.mark(71, [out_color, 30, 0])
+    s.mark(71, [floats_t, 6, 4])
+    s.mark(71, [frame_t, 3])
+    s.mark(72, [frame_t, 0, 35, 0])
+    s.mark(71, [frame, 34, 0])
+    s.mark(71, [frame, 33, 0])
+    s.mark(71, [shade_map, 34, 0])
+    s.mark(71, [shade_map, 33, 2])
+    s.mark(71, [uints_t, 6, 4])
+    s.mark(71, [land_t, 3])
+    s.mark(72, [land_t, 0, 35, 0])
+    s.mark(71, [land, 34, 0])
+    s.mark(71, [land, 33, 1])
+    s.mark(71, [push_t, 2])
+    s.mark(72, [push_t, 0, 5])
+    s.mark(72, [push_t, 0, 35, 0])
+    s.mark(72, [push_t, 0, 7, 16])
+    s.mark(72, [push_t, 1, 35, 64])
+    s.mark(72, [push_t, 2, 35, 80])
+    # Storage classes: Input 1, Uniform 2, Output 3, PushConstant 9.
+    s.h(29, [floats_t, s.float_t])
+    s.h(30, [frame_t, floats_t])
+    s.h(32, [frame_ptr, 2, frame_t])
+    s.h(59, [frame_ptr, frame, 2])
+    s.h(59, [frame_ptr, shade_map, 2])
+    s.h(32, [float_ptr, 2, s.float_t])
+    s.h(29, [uints_t, s.uint_t])
+    s.h(30, [land_t, uints_t])
+    s.h(32, [land_ptr, 2, land_t])
+    s.h(59, [land_ptr, land, 2])
+    s.h(32, [uint_ptr, 2, s.uint_t])
+    s.h(30, [push_t, s.mat4, s.v4, s.v4])
+    s.h(32, [push_ptr, 9, push_t])
+    s.h(59, [push_ptr, push, 9])
+    s.h(32, [push_v4, 9, s.v4])
+    s.h(32, [in_int, 1, s.int_t])
+    s.h(59, [in_int, vertex, 1])
+    s.h(59, [in_int, instance, 1])
+    s.h(32, [out_v4, 3, s.v4])
+    s.h(59, [out_v4, out_pos, 3])
+    s.h(59, [out_v4, out_color, 3])
+    c0 := s.i(0)
+    c1 := s.i(1)
+    zero := s.f(0.0)
+    one := s.f(1.0)
+    half := s.f(0.5)
+    tiny := s.f(1.0e-6)
+    s.b(54, [s.void_t, entry, 0, s.fn_t])
+    s.b(248, [s.id()])
+    tile := s.e(61, s.v4, [s.e(65, push_v4, [push, c1])])
+    more := s.e(61, s.v4, [s.e(65, push_v4, [push, s.i(2)])])
+    seed := s.to_i(s.part(tile, 2))
+    o := s.to_i(s.part(tile, 3))
+    points := s.to_i(s.part(more, 0))
+    # The blade and its point: all of a square's blades are one indexed
+    # list, where the vertex's number counts on from blade to blade (the
+    # instance is 0). SDiv is 135, SMod 139.
+    nth := s.iadd(s.imul(s.e(61, s.int_t, [instance]), points), s.e(61, s.int_t, [vertex]))
+    k := s.e(139, s.int_t, [nth, points])
+    i := s.e(135, s.int_t, [nth, points])
+    # Float `n` of the frame's part, and of the field's.
+    mut fr := List[int]()
+    for n in 16..49
+        fr.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(n)])]))
+    # The sun's shadows: whether there are any, the light's matrix, the slots.
+    shadows_on := s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(49)])])
+    mut lmf := List[int]()
+    for n in 96..112
+        lmf.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(n)])]))
+    mut sl := List[int]()
+    for n in 112..160
+        sl.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(n)])]))
+    mut fd := List[int]()
+    for n in 0..37
+        fd.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.iadd(o, s.i(n))])]))
+    hk := [s.i(0xFFFFF), s.i(1597), s.i(51749), s.i(7), s.i(1213), s.i(3571), s.i(9), s.i(1933)]
+    low16 := s.i(0xFFFF)
+    c255 := s.i(255)
+    c8 := s.i(8)
+    c16 := s.i(16)
+    u := s.iand(s.iadd(s.imul(i, s.i(48831)), seed), low16)
+    v := s.iand(s.iadd(s.imul(i, s.i(20097)), s.shr(seed, s.i(4))), low16)
+    side_len := s.f(gfx3d.GRASS_TILE)
+    per := s.f(1.0 / 65536.0)
+    a := s.hash(s.iadd(seed, s.imul(i, s.i(9973))), hk)
+    b := s.hash(s.iadd(a, s.i(0x2B3C5)), hk)
+    # The blade's own small shift (gfx3d.grass_shift), in spacings.
+    c3 := s.hash(s.iadd(b, s.i(0x1D9F3)), hk)
+    c1023 := s.i(1023)
+    by1023 := s.f(1.0 / 1023.0)
+    shift_k := s.mul(s.f(0.7), fd[34])
+    shift_x := s.mul(s.sub(s.mul(s.to_f(s.iand(c3, c1023)), by1023), half), shift_k)
+    shift_z := s.mul(s.sub(s.mul(s.to_f(s.iand(s.shr(c3, s.i(10)), c1023)), by1023), half), shift_k)
+    spread_x := s.add(s.mul(s.add(s.part(tile, 0), s.mul(s.to_f(u), per)), side_len), shift_x)
+    spread_z := s.add(s.mul(s.add(s.part(tile, 1), s.mul(s.to_f(v), per)), side_len), shift_z)
+    # Tufts (gfx3d.grass_tuft): half the way to the nearest middle of the
+    # four cells around the place.
+    by_tuft := s.f(1.0 / gfx3d.GRASS_TUFT)
+    tuft_side := s.f(gfx3d.GRASS_TUFT)
+    by1024 := s.f(1.0 / 1024.0)
+    tcx := s.to_i(s.floor(s.sub(s.mul(spread_x, by_tuft), half)))
+    tcz := s.to_i(s.floor(s.sub(s.mul(spread_z, by_tuft), half)))
+    mut tuft_x := spread_x
+    mut tuft_z := spread_z
+    mut tuft_r := half
+    mut tuft_least := s.f(1.0e9)
+    for n in 0..4
+        tgx := s.iadd(tcx, s.i(n % 2))
+        tgz := s.iadd(tcz, s.i(n / 2))
+        th := s.hash(
+            s.iadd(s.iand(s.iadd(tgx, c8), c1023), s.imul(
+                s.iand(s.iadd(tgz, c8), c1023),
+                s.i(1024),
+            )),
+            hk,
+        )
+        mx := s.mul(s.add(s.to_f(tgx), s.mul(s.to_f(s.iand(th, c1023)), by1024)), tuft_side)
+        mz := s.mul(
+            s.add(s.to_f(tgz), s.mul(s.to_f(s.iand(s.shr(th, s.i(10)), c1023)), by1024)),
+            tuft_side,
+        )
+        dx := s.sub(mx, spread_x)
+        dz := s.sub(mz, spread_z)
+        td := s.add(s.mul(dx, dx), s.mul(dz, dz))
+        nearer := s.less(td, tuft_least)
+        mixed := s.e(198, s.int_t, [s.shr(th, s.i(5)), s.shr(th, s.i(13))])
+        tuft_least = s.pick(nearer, td, tuft_least)
+        tuft_x = s.pick(nearer, mx, tuft_x)
+        tuft_z = s.pick(nearer, mz, tuft_z)
+        tuft_r = s.pick(nearer, s.mul(s.to_f(s.iand(mixed, s.i(255))), s.f(1.0 / 255.0)), tuft_r)
+    tuft_pull := s.mul(half, fd[36])
+    x := s.add(spread_x, s.mul(s.sub(tuft_x, spread_x), tuft_pull))
+    z := s.add(spread_z, s.mul(s.sub(tuft_z, spread_z), tuft_pull))
+    by255 := s.f(1.0 / 255.0)
+    turn_k := s.f(6.283185307179586 / 4096.0)
+    tall_r := s.mul(s.to_f(s.iand(a, c255)), by255)
+    turn := s.mul(s.to_f(s.iand(s.shr(a, c8), s.i(4095))), turn_k)
+    lean_r := s.mul(s.to_f(s.iand(b, c255)), by255)
+    shade_r := s.mul(s.to_f(s.iand(s.shr(b, c8), c255)), by255)
+    phase := s.mul(s.to_f(s.iand(s.shr(b, c16), s.i(15))), s.f(6.283185307179586 / 16.0))
+    # The ground's height and slopes: four heights around the place.
+    across := s.to_i(fd[4])
+    last := s.to_f(s.iadd(across, s.i(-1)))
+    gx := s.ext(43, s.float_t, [s.mul(x, fd[5]), zero, last])
+    gz := s.ext(43, s.float_t, [s.mul(z, fd[5]), zero, last])
+    top := s.iadd(across, s.i(-2))
+    ix := s.ext(39, s.int_t, [s.to_i(s.floor(gx)), top])
+    iz := s.ext(39, s.int_t, [s.to_i(s.floor(gz)), top])
+    fx := s.sub(gx, s.to_f(ix))
+    fz := s.sub(gz, s.to_f(iz))
+    at := s.iadd(s.to_i(fd[6]), s.iadd(s.imul(iz, across), ix))
+    mut hs := List[int]()
+    for step in [c0, c1, across, s.iadd(across, c1)]
+        word := s.e(61, s.uint_t, [s.e(65, uint_ptr, [land, c0, s.iadd(at, step)])])
+        hs.push(s.e(124, s.float_t, [word]))
+    ba := s.sub(hs[1], hs[0])
+    dc := s.sub(hs[3], hs[2])
+    ca := s.sub(hs[2], hs[0])
+    db := s.sub(hs[3], hs[1])
+    near_h := s.add(hs[0], s.mul(ba, fx))
+    far_h := s.add(hs[2], s.mul(dc, fx))
+    level := s.add(near_h, s.mul(s.sub(far_h, near_h), fz))
+    along_x := s.mul(s.add(ba, s.mul(s.sub(dc, ba), fz)), fd[5])
+    along_z := s.mul(s.add(ca, s.mul(s.sub(db, ca), fx)), fd[5])
+    # The cover's pixel, all 1 without one.
+    covered := s.e(190, s.bool_t, [fd[7], zero])
+    cw := s.to_i(fd[8])
+    ch := s.to_i(fd[9])
+    px := s.ext(45, s.int_t, [
+        s.to_i(s.floor(s.mul(s.div(x, fd[3]), fd[8]))),
+        c0,
+        s.ext(42, s.int_t, [s.iadd(cw, s.i(-1)), c0]),
+    ])
+    pz := s.ext(45, s.int_t, [
+        s.to_i(s.floor(s.mul(s.div(z, fd[3]), fd[9]))),
+        c0,
+        s.ext(42, s.int_t, [s.iadd(ch, s.i(-1)), c0]),
+    ])
+    cover_at := s.ext(42, s.int_t, [s.iadd(s.to_i(fd[7]), s.iadd(s.imul(pz, cw), px)), c0])
+    cover := s.e(61, s.uint_t, [s.e(65, uint_ptr, [land, c0, cover_at])])
+    u255 := s.id()
+    s.h(43, [s.uint_t, u255, 255])
+    mut tints := List[int]()
+    for shift in [0, 8, 16, 24]
+        amount := s.id()
+        s.h(43, [s.uint_t, amount, shift])
+        part := s.e(199, s.uint_t, [s.e(194, s.uint_t, [cover, amount]), u255])
+        tints.push(s.pick(covered, s.mul(s.e(112, s.float_t, [part]), by255), one))
+    flat_root := s.vec3(s.add(fd[0], x), s.add(fd[1], level), s.add(fd[2], z))
+    eye := s.vec3(fr[0], fr[1], fr[2])
+    fixed := s.less(half, fr[7])
+    to_eye := s.vsub(eye, flat_root)
+    away := s.pick(fixed, fd[24], s.ext(66, s.float_t, [to_eye]))
+    # Where a root stands: a curved world lowers what is drawn, here only.
+    level_away := s.add(
+        s.mul(s.part(to_eye, 0), s.part(to_eye, 0)),
+        s.mul(s.part(to_eye, 2), s.part(to_eye, 2)),
+    )
+    sunk := s.pick(fixed, zero, s.mul(fd[31], level_away))
+    root := flat_root
+    share := s.mul(
+        s.least(s.div(fd[24], s.most(away, tiny)), one),
+        s.least(s.div(fd[32], s.most(away, tiny)), one),
+    )
+    keep := s.mul(share, fd[25])
+    fi := s.to_f(i)
+    grow := s.least(s.div(s.sub(keep, fi), s.add(s.mul(keep, s.f(gfx3d.GRASS_GROW)), one)), one)
+    out := s.ext(43, s.float_t, [
+        s.div(s.sub(fd[23], away), s.mul(fd[23], s.f(gfx3d.GRASS_SINK))),
+        zero,
+        one,
+    ])
+    # The patch (gfx3d.grass_patch): how dry and how tall around here.
+    by_patch := s.f(1.0 / gfx3d.GRASS_PATCH)
+    pgx := s.mul(s.most(x, zero), by_patch)
+    pgz := s.mul(s.most(z, zero), by_patch)
+    pcx := s.to_i(s.floor(pgx))
+    pcz := s.to_i(s.floor(pgz))
+    pfx := s.sub(pgx, s.to_f(pcx))
+    pfz := s.sub(pgz, s.to_f(pcz))
+    three := s.f(3.0)
+    two := s.f(2.0)
+    psx := s.mul(s.mul(pfx, pfx), s.sub(three, s.mul(two, pfx)))
+    psz := s.mul(s.mul(pfz, pfz), s.sub(three, s.mul(two, pfz)))
+    mut dries := List[int]()
+    mut talls := List[int]()
+    for n in 0..4
+        corner := s.iadd(
+            s.iadd(
+                s.imul(s.iadd(pcx, s.i(n % 2)), s.i(331)),
+                s.imul(s.iadd(pcz, s.i(n / 2)), s.i(7919)),
+            ),
+            s.i(20973),
+        )
+        ph := s.hash(corner, hk)
+        dries.push(s.mul(s.to_f(s.iand(ph, c255)), by255))
+        talls.push(s.mul(s.to_f(s.iand(s.shr(ph, c8), c255)), by255))
+    d0 := s.add(dries[0], s.mul(s.sub(dries[1], dries[0]), psx))
+    d1 := s.add(dries[2], s.mul(s.sub(dries[3], dries[2]), psx))
+    t0 := s.add(talls[0], s.mul(s.sub(talls[1], talls[0]), psx))
+    t1 := s.add(talls[2], s.mul(s.sub(talls[3], talls[2]), psx))
+    patch_dry := s.add(d0, s.mul(s.sub(d1, d0), psz))
+    patch_tall := s.add(t0, s.mul(s.sub(t1, t0), psz))
+    mut tall := s.mul(
+        s.mul(
+            s.mul(s.mul(fd[10], s.add(s.f(0.6), s.mul(s.f(0.8), tall_r))), s.mul(grow, out)),
+            tints[3],
+        ),
+        s.mul(s.add(one, s.mul(fd[26], s.sub(patch_tall, half))), s.add(one, s.mul(fd[36], s.sub(
+            s.mul(tuft_r, s.f(1.2)),
+            s.f(0.6),
+        )))),
+    )
+    alive := s.e(167, s.bool_t, [
+        s.e(167, s.bool_t, [s.less(fi, keep), s.less(x, fd[3])]),
+        s.less(z, fd[3]),
+    ])
+    tall = s.pick(alive, s.most(tall, zero), zero)
+    sn := s.sin(turn)
+    cs := s.cos(turn)
+    side := s.vec3(cs, zero, sn)
+    bend := s.add(s.f(0.15), s.mul(half, lean_r))
+    # The wind (std.gfx3d.42): the same gust as swaying items, and a flutter.
+    wx := fr[4]
+    wz := fr[6]
+    level_wind := s.most(s.sqrt(s.add(s.mul(wx, wx), s.mul(wz, wz))), tiny)
+    gust_at := s.sub(fr[32], s.mul(
+        s.div(s.add(s.mul(s.part(root, 0), wx), s.mul(s.part(root, 2), wz)), level_wind),
+        fr[29],
+    ))
+    gust := s.add(fr[30], s.mul(fr[31], s.sin(gust_at)))
+    shove := s.mul(fd[19], gust)
+    whole_wind := s.sqrt(s.add(s.add(s.mul(wx, wx), s.mul(fr[5], fr[5])), s.mul(wz, wz)))
+    flutter := s.mul(
+        s.mul(s.mul(s.f(0.08), fd[19]), whole_wind),
+        s.sin(s.add(s.mul(fr[3], s.f(6.0)), phase)),
+    )
+    splay := s.mul(s.f(gfx3d.GRASS_SPLAY), fd[36])
+    bx := s.add(s.mul(s.sub(x, tuft_x), splay), s.sub(
+        s.sub(s.mul(wx, shove), s.mul(sn, flutter)),
+        s.mul(sn, bend),
+    ))
+    bz := s.add(s.mul(s.sub(z, tuft_z), splay), s.add(
+        s.add(s.mul(wz, shove), s.mul(cs, flutter)),
+        s.mul(cs, bend),
+    ))
+    lean := s.unit(s.vec3(bx, one, bz))
+    # Light for the whole blade.
+    mut face := s.unit(s.ext(68, s.v3, [side, lean]))
+    turned := s.e(167, s.bool_t, [s.less(s.dot(face, to_eye), zero), s.less(fr[7], half)])
+    face = s.scaled(face, s.pick(turned, s.f(-1.0), one))
+    to_sun := s.vec3(fr[8], fr[9], fr[10])
+    c := s.dot(face, to_sun)
+    own_one := s.pick(s.less(zero, c), c, s.mul(s.sub(zero, c), fd[15]))
+    # Half the sun's light is the ground's; the rest the blade's own, and
+    # for a wider blade that stands for many, the mean of the many.
+    sun_x := fr[8]
+    sun_z := fr[10]
+    level_sun := s.sqrt(s.add(s.mul(sun_x, sun_x), s.mul(sun_z, sun_z)))
+    floor := s.unit(s.vec3(s.sub(zero, along_x), one, s.sub(zero, along_z)))
+    flat := s.most(s.dot(floor, to_sun), zero)
+    m := s.sub(one, s.mul(half, out))
+    # The sun's shadow at the root (std.gfx3d.14, .43): one texel of the map,
+    # of the first square the root lies in, as the air reads it.
+    rx := s.part(root, 0)
+    ry := s.part(root, 1)
+    rz := s.part(root, 2)
+    mut sp := List[int]()
+    for row in 0..3
+        sp.push(s.add(
+            s.add(s.mul(lmf[row], rx), s.mul(lmf[row + 4], ry)),
+            s.add(s.mul(lmf[row + 8], rz), lmf[row + 12]),
+        ))
+    eight := s.f(8.0)
+    seven := s.f(7.0)
+    mut chosen := List[int]()
+    for back in 0..4
+        q := (3 - back) * 12
+        tx := s.add(s.mul(sp[0], sl[q]), sl[q + 2])
+        ty := s.add(s.mul(sp[1], sl[q + 1]), sl[q + 3])
+        here := [
+            tx,
+            ty,
+            sl[q + 4],
+            sl[q + 5],
+            sl[q + 6],
+            sl[q + 7],
+            sl[q + 8],
+            sl[q + 9],
+            sl[q + 10],
+        ]
+        if back == 0
+            chosen = here
+            continue
+        inside := s.e(167, s.bool_t, [
+            s.e(167, s.bool_t, [
+                s.e(190, s.bool_t, [tx, s.add(here[2], eight)]),
+                s.e(188, s.bool_t, [tx, s.sub(here[4], seven)]),
+            ]),
+            s.e(167, s.bool_t, [
+                s.e(190, s.bool_t, [ty, s.add(here[3], eight)]),
+                s.e(188, s.bool_t, [ty, s.sub(here[5], seven)]),
+            ]),
+        ])
+        for n in 0..9
+            chosen[n] = s.pick(inside, here[n], chosen[n])
+    map_side := s.f(gfx3d.SHADOW_SIZE.to_float())
+    map_x := s.ext(45, s.int_t, [
+        s.to_i(s.ext(43, s.float_t, [chosen[0], zero, map_side])),
+        s.to_i(chosen[2]),
+        s.to_i(chosen[4]),
+    ])
+    map_y := s.ext(45, s.int_t, [
+        s.to_i(s.ext(43, s.float_t, [chosen[1], zero, map_side])),
+        s.to_i(chosen[3]),
+        s.to_i(chosen[5]),
+    ])
+    shadowed := s.less(half, shadows_on)
+    texel := s.e(169, s.int_t, [shadowed, s.iadd(s.imul(map_y, s.i(gfx3d.SHADOW_SIZE)), map_x), c0])
+    caster := s.e(61, s.float_t, [s.e(65, float_ptr, [shade_map, c0, texel])])
+    root_depth := s.sub(
+        s.least(s.add(s.mul(sp[2], chosen[6]), chosen[7]), one),
+        s.mul(s.f(0.0015), chosen[8]),
+    )
+    sunlit := s.pick(s.e(167, s.bool_t, [shadowed, s.less(caster, root_depth)]), zero, one)
+    with_eye := s.pick(fixed, zero, s.div(
+        s.add(s.mul(sun_x, s.part(to_eye, 0)), s.mul(sun_z, s.part(to_eye, 2))),
+        s.sqrt(s.most(level_away, s.f(1.0e-12))),
+    ))
+    many := s.mul(
+        s.add(s.add(level_sun, with_eye), s.mul(fd[15], s.sub(level_sun, with_eye))),
+        s.f(1.0 / 3.141592653589793),
+    )
+    own := s.add(many, s.mul(s.sub(own_one, many), share))
+    lambert := s.mul(s.mul(s.add(s.mul(own, s.sub(one, m)), s.mul(flat, m)), fr[11]), sunlit)
+    down := s.sub(half, s.mul(half, s.part(floor, 1)))
+    lit := s.vadd(
+        s.vsub(
+            s.scaled(s.vec3(fr[16], fr[17], fr[18]), fd[33]),
+            s.scaled(s.vec3(fr[20], fr[21], fr[22]), down),
+        ),
+        s.scaled(s.vec3(fr[12], fr[13], fr[14]), lambert),
+    )
+    graded := s.less(half, fr[19])
+    plain_tint := s.vec3(tints[0], tints[1], tints[2])
+    gamma := s.f(2.2)
+    deep_tint := s.ext(26, s.v3, [plain_tint, s.vec3(gamma, gamma, gamma)])
+    tint := s.vmix(plain_tint, deep_tint, s.pick(graded, one, zero))
+    shade := s.add(s.f(0.8), s.mul(s.f(0.4), shade_r))
+    sink := s.vec3(fd[20], fd[21], fd[22])
+    gone := s.sub(one, out)
+    # Dry grass: more in some patches, and one blade in 32 anywhere.
+    lone := s.pick(s.e(170, s.bool_t, [s.iand(s.shr(b, s.i(3)), s.i(31)), c0]), s.f(1.5), zero)
+    dryness := s.least(s.mul(fd[26], s.add(s.mul(patch_dry, patch_dry), lone)), one)
+    straw := s.vec3(fd[28], fd[29], fd[30])
+    green_low := s.vmix(s.vec3(fd[12], fd[13], fd[14]), s.scaled(straw, s.f(0.55)), dryness)
+    green_high := s.vmix(s.vec3(fd[16], fd[17], fd[18]), straw, dryness)
+    low := s.vmul(s.vmix(s.scaled(green_low, shade), sink, gone), tint)
+    high := s.vmul(s.vmix(s.scaled(green_high, shade), sink, gone), tint)
+    # The ground's own color and light, which a blade's foot starts at.
+    lit_floor := s.vmul(s.vmul(sink, tint), s.vadd(
+        s.vsub(
+            s.scaled(s.vec3(fr[16], fr[17], fr[18]), fd[33]),
+            s.scaled(s.vec3(fr[20], fr[21], fr[22]), down),
+        ),
+        s.scaled(s.vec3(fr[12], fr[13], fr[14]), s.mul(s.mul(flat, fr[11]), sunlit)),
+    ))
+    floor_near := s.ext(43, s.float_t, [
+        s.sub(one, s.div(away, s.most(s.mul(fd[23], half), s.f(0.001)))),
+        zero,
+        one,
+    ])
+    floor_kept := s.sub(one, s.mul(
+        s.mul(fd[27], s.mul(floor_near, floor_near)),
+        s.sub(s.f(3.0), s.mul(s.f(2.0), floor_near)),
+    ))
+    foot := s.scaled(lit_floor, floor_kept)
+    # The same mean color at any distance (gfx3d.grass_seen): what the eye
+    # sees of the grass at its slant, against a look from close by.
+    seen_near := s.f(gfx3d.GRASS_SEEN)
+    slant := s.most(s.dot(floor, s.unit(to_eye)), zero)
+    slope := s.div(slant, s.sqrt(s.most(s.sub(one, s.mul(slant, slant)), tiny)))
+    deep := s.pick(fixed, seen_near, s.most(
+        s.least(s.div(slope, s.most(fd[35], tiny)), seen_near),
+        s.f(1.0e-4),
+    ))
+    hidden := s.sub(one, s.div(deep, seen_near))
+    far_ground := s.exp(s.div(s.f(-1.0), deep))
+    far_fall := s.sub(deep, s.mul(deep, far_ground))
+    near_ground_v := (0.0 - 1.0 / gfx3d.GRASS_SEEN).exp()
+    near_ground := s.f(near_ground_v)
+    near_fall := s.f(gfx3d.GRASS_SEEN - gfx3d.GRASS_SEEN * near_ground_v)
+    tip_lit := s.vmul(high, lit)
+    root_lit := s.vmul(low, lit)
+    at_camera := s.vadd(foot, s.scaled(
+        s.vsub(s.scaled(foot, s.div(s.sub(one, fd[27]), s.most(floor_kept, tiny))), foot),
+        hidden,
+    ))
+    even := s.scaled(
+        s.vsub(
+            s.vadd(
+                s.scaled(s.vsub(root_lit, tip_lit), s.sub(near_fall, far_fall)),
+                s.scaled(s.vsub(at_camera, root_lit), near_ground),
+            ),
+            s.scaled(s.vsub(foot, root_lit), far_ground),
+        ),
+        out,
+    )
+    # This point of the blade.
+    c2 := s.i(2)
+    pairs := s.to_f(s.e(135, s.int_t, [s.iadd(points, s.i(-1)), c2]))
+    t := s.div(s.to_f(s.e(135, s.int_t, [k, c2])), pairs)
+    tt := s.mul(t, t)
+    right := s.e(170, s.bool_t, [s.iand(k, c1), c1])
+    wide := s.div(s.mul(fd[11], s.add(s.f(0.7), s.mul(s.f(0.6), lean_r))), share)
+    across_blade := s.mul(s.mul(wide, s.sub(one, tt)), s.pick(right, half, s.f(-0.5)))
+    reach_up := s.mul(tall, tt)
+    rise := s.add(s.mul(s.mul(tall, t), s.sub(one, t)), s.mul(s.part(lean, 1), reach_up))
+    place := s.vadd(root, s.vec3(
+        s.add(s.mul(s.part(lean, 0), reach_up), s.mul(cs, across_blade)),
+        rise,
+        s.add(s.mul(s.part(lean, 2), reach_up), s.mul(sn, across_blade)),
+    ))
+    # A blade that is not drawn is all at its root: no pixel.
+    stands := s.vmix(root, place, s.pick(s.less(zero, tall), one, zero))
+    shown := s.vec3(s.part(stands, 0), s.sub(s.part(stands, 1), sunk), s.part(stands, 2))
+    at_foot := s.most(s.sub(one, s.mul(s.f(4.0), t)), zero)
+    color := s.vadd(s.vmix(s.vmul(s.vmix(low, high, t), lit), foot, at_foot), even)
+    # The grade (std.gfx3d.39): exposure, the tone's curve, then the screen's
+    # gamma; without one the light as it is.
+    e := s.scaled(color, fr[15])
+    ones := s.vec3(one, one, one)
+    zeros := s.vec3(zero, zero, zero)
+    soft := s.e(136, s.v3, [e, s.vadd(e, ones)])
+    k251 := s.f(2.51)
+    k003 := s.f(0.03)
+    k243 := s.f(2.43)
+    k059 := s.f(0.59)
+    k014 := s.f(0.14)
+    film := s.e(136, s.v3, [s.vmul(e, s.vadd(s.scaled(e, k251), s.vec3(k003, k003, k003))), s.vadd(
+        s.vmul(e, s.vadd(s.scaled(e, k243), s.vec3(k059, k059, k059))),
+        s.vec3(k014, k014, k014),
+    )])
+    is2 := s.pick(s.less(s.f(1.5), fr[19]), one, zero)
+    is3 := s.pick(s.less(s.f(2.5), fr[19]), one, zero)
+    curved := s.vmix(s.vmix(e, soft, is2), film, is3)
+    back := s.f(1.0 / 2.2)
+    encoded := s.ext(26, s.v3, [s.ext(43, s.v3, [curved, zeros, ones]), s.vec3(back, back, back)])
+    toned := s.vmix(s.ext(43, s.v3, [color, zeros, ones]), encoded, s.pick(graded, one, zero))
+    # Fog (std.gfx3d.38) by the root's distance.
+    thick := s.mul(fr[23], s.exp(s.sub(zero, s.mul(fr[28], s.most(s.part(root, 1), zero)))))
+    hazed := s.sub(one, s.exp(s.sub(zero, s.mul(thick, s.most(s.sub(away, fr[27]), zero)))))
+    taken := s.pick(fixed, zero, hazed)
+    seen := s.vmix(toned, s.vec3(fr[24], fr[25], fr[26]), taken)
+    mat_ptr := s.id()
+    s.h(32, [mat_ptr, 9, s.mat4])
+    vp := s.e(61, s.mat4, [s.e(65, mat_ptr, [push, c0])])
+    s.b(62, [out_pos, s.e(145, s.v4, [vp, s.e(80, s.v4, [
+        s.part(shown, 0),
+        s.part(shown, 1),
+        s.part(shown, 2),
+        one,
+    ])])])
+    s.b(62, [out_color, s.e(80, s.v4, [s.part(seen, 0), s.part(seen, 1), s.part(seen, 2), one])])
+    s.b(253, [])
+    s.b(56, [])
+    s.words(lead)
+
+## The fragment shader of grass: the color the vertex shader worked out.
+pub fn grass_fragment_words() List[int]
+    mut s := Sh(marks: [], head: [], body: [], next: 1)
+    entry := s.id()
+    in_color := s.id()
+    out_color := s.id()
+    s.types()
+    in_v4 := s.id()
+    out_v4 := s.id()
+    lead := [
+        2 * 65536 + 17,
+        1,
+        3 * 65536 + 14,
+        0,
+        1,
+        7 * 65536 + 15,
+        4,
+        entry,
+        MAIN_A,
+        0,
+        in_color,
+        out_color,
+        3 * 65536 + 16,
+        entry,
+        7,
+    ]
+    s.mark(71, [in_color, 30, 0])
+    s.mark(71, [out_color, 30, 0])
+    s.h(32, [in_v4, 1, s.v4])
+    s.h(59, [in_v4, in_color, 1])
+    s.h(32, [out_v4, 3, s.v4])
+    s.h(59, [out_v4, out_color, 3])
+    s.b(54, [s.void_t, entry, 0, s.fn_t])
+    s.b(248, [s.id()])
+    s.b(62, [out_color, s.e(61, s.v4, [in_color])])
+    s.b(253, [])
+    s.b(56, [])
+    s.words(lead)

@@ -2448,6 +2448,96 @@ fn painted(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
 
 ## Wind (std.gfx3d.42): swaying posts and their shadows, the GPU's against the
 ## CPU's, in two moments.
+## Grass (std.gfx3d.95): blades are thinner than a pixel, so the pictures
+## are compared by the mean colour of each 16 by 16 block.
+fn grassy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    floor := gpu.add_mesh(gfx3d.box(64.0, 0.2, 64.0))
+    _ := cpu.add_mesh(gfx3d.box(64.0, 0.2, 64.0))
+    mut heights := List[float]()
+    for z in 0..33
+        for x in 0..33
+            heights.push(0.8 * (x.to_float() * 0.4).sin() * (z.to_float() * 0.3).cos() + 0.9)
+    # The ground is darker under the grass close by (gfx3d.grass_shaded).
+    shade := gpu.add_shader(gfx3d.shader(gfx3d.grass_shaded))?
+    _ := cpu.add_shader(gfx3d.shader(gfx3d.grass_shaded))?
+    slab := gpu.add_mesh(gfx3d.box(6.0, 0.3, 6.0))
+    _ := cpu.add_mesh(gfx3d.box(6.0, 0.3, 6.0))
+    land := gpu.add_ground(gfx3d.ground(heights, 33, 64.0))
+    _ := cpu.add_ground(gfx3d.ground(heights, 33, 64.0))
+    cam := gfx3d.camera(gfx3d.v3(32.0, 3.5, 18.0), gfx3d.v3(32.0, 0.6, 34.0), 55.0, 1.0)
+    mut scene := gfx3d.Scene(
+        camera: cam,
+        items: [
+            gfx3d.Instance(
+                mesh: floor,
+                at: gfx3d.v3(32.0, 0.0, 32.0),
+                color: 0x403020,
+                shader: shade,
+            ),
+            # A slab in the air, whose shadow falls on the grass in the last round.
+            gfx3d.Instance(mesh: slab, at: gfx3d.v3(32.0, 5.0, 30.0), color: 0x808080),
+        ],
+        light: gfx3d.default_light(),
+        background: 0x203040,
+    )
+    scene.light.shadows = false
+    field := gfx3d.Grass(ground: land, at: gfx3d.v3(0.0, 0.0, 0.0), density: 250.0, reach: 50.0)
+    scene.params = scene.grass_floor(field)
+    bare := gpu.render(scene, 256, 256)?
+    for round in 0..5
+        # The last round draws the world curved (`Grass.curve`): the blades
+        # sink and their shadows stay those of the unsunk roots.
+        mut grown := field
+        if round == 4
+            grown.curve = 0.004
+        scene.grass = [grown]
+        scene.light.shadows = round >= 3
+        scene.wind = if round > 0 then gfx3d.v3(0.7, 0.0, 0.2) else gfx3d.v3(0.0, 0.0, 0.0)
+        scene.time = round.to_float() * 0.9
+        scene.fog = if round == 2 then gfx3d.Fog(color: 0x8090a0, density: 0.03) else none
+        a := gpu.render(scene, 256, 256)?
+        b := cpu.render(scene, 256, 256)?
+        mut off := 0
+        mut worst := 0
+        mut changed := 0
+        for by in 0..16
+            for bx in 0..16
+                mut sums := [0, 0, 0, 0, 0, 0]
+                mut moved := 0
+                for y in by * 16..by * 16 + 16
+                    for x in bx * 16..bx * 16 + 16
+                        pa := a.pixel(x, y)
+                        pb := b.pixel(x, y)
+                        for c in 0..3
+                            sums[c] += (pa >> (c * 8 + 8)) & 255
+                            sums[c + 3] += (pb >> (c * 8 + 8)) & 255
+                        if not near(pa, bare.pixel(x, y))
+                            moved += 1
+                changed += moved
+                mut gap := 0
+                for c in 0..3
+                    gap = gap.max((sums[c] - sums[c + 3]).abs() / 256)
+                worst = worst.max(gap)
+                if gap > 8
+                    off += 1
+        timed := gpu.timings()
+        mut sent := 0
+        if times := timed
+            sent = times.blades
+        print("grass (round {round}): {off} of 256 blocks differ {off < 8}, worst {worst}, {changed > 20000} drawn, {sent > 100000} sent")
+    scene.grass = []
+    scene.light.shadows = false
+    scene.fog = none
+    scene.wind = gfx3d.v3(0.0, 0.0, 0.0)
+    scene.time = 0.0
+    after := gpu.render(scene, 256, 256)?
+    mut same := true
+    for y in 0..256
+        for x in 0..256
+            if after.pixel(x, y) != bare.pixel(x, y)
+                same = false
+    print("grass (taken away): the picture is the one before {same}")
+
 fn windy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
     floor := gpu.add_mesh(gfx3d.box(30.0, 0.2, 30.0))
     _ := cpu.add_mesh(gfx3d.box(30.0, 0.2, 30.0))
@@ -2801,6 +2891,7 @@ fn main() ! render.RenderError
     sparked(mut gpu, mut cpu)?
     painted(mut gpu, mut cpu)?
     windy(mut gpu, mut cpu)?
+    grassy(mut gpu, mut cpu)?
     stepped(mut gpu, mut cpu)?
     levelled(mut gpu, mut cpu)?
     skylit(mut gpu, mut cpu)?

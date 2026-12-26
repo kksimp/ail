@@ -61,6 +61,8 @@ pub struct Renderer
     ## The handles of meshes that still hold the bytes `gfx3d.prepared` wrote
     ## (std.gfx3d.75): dropped once the GPU has them.
     waiting List[int] = []
+    ## The grounds grass stands on, by handle (std.gfx3d.95).
+    grounds List[gfx3d.Ground] = []
 
 ## The GPU when there is one std.gfx3d supports, else the CPU. `AIL_3D=software`
 ## picks the CPU.
@@ -367,6 +369,43 @@ pub fn Renderer.update_environment(mut self, handle int, faces List[image.Image]
 pub fn Renderer.add_weights(mut self, img image.Image) int
     self.textures.push(gfx3d.weight_texture(img))
     self.textures.len() - 1
+
+## Keeps `ground` and returns the handle a `Grass.ground` names it by
+## (std.gfx3d.95).
+pub fn Renderer.add_ground(mut self, ground gfx3d.Ground) int
+    if gpu := self.gpu
+        mut device := gpu
+        _ := device.add_ground(ground)
+        self.gpu = device
+    if found := self.vk
+        mut other := found
+        _ := other.add_ground(ground)
+        self.vk = other
+    self.grounds.push(ground)
+    self.grounds.len() - 1
+
+## Puts `ground` in the place of the one `handle` names: the fields that name
+## it grow on the new one from the next frame on, and the old one is let go
+## once no frame under way reads it (std.gfx3d.95). For land a program
+## reshapes: making a ground anew is cheap, and `add_ground` each time would
+## keep every old one. Nothing for a handle `add_ground` did not give.
+pub fn Renderer.set_ground(mut self, handle int, ground gfx3d.Ground)
+    if handle < 0 or handle >= self.grounds.len()
+        return
+    if gpu := self.gpu
+        mut device := gpu
+        device.set_ground(handle, ground)
+        self.gpu = device
+    if found := self.vk
+        mut other := found
+        other.set_ground(handle, ground)
+        self.vk = other
+    self.grounds[handle] = ground
+
+## Lets go of the ground `handle` names: its heights and cover are freed and
+## a field that still names it has no blades. The handle is not given again.
+pub fn Renderer.release_ground(mut self, handle int)
+    self.set_ground(handle, gfx3d.no_ground())
 
 ## Replaces the picture of the texture `handle`, on the GPU too; its anisotropy
 ## stays (std.gfx3d.30).
@@ -690,6 +729,7 @@ fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
             textures: self.textures,
             shaders: self.shaders,
             eye: eye,
+            grounds: self.grounds,
         )
     else
         if how := scene.smoothing
@@ -710,6 +750,7 @@ fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
             glass: mirror,
             glass_px: self.glass,
             glass_depth: self.glass_depth,
+            grounds: self.grounds,
         )
         if scene.mirror_frame != none
             self.glass = now
@@ -755,6 +796,8 @@ fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
     for group in groups
         draws += 1
         triangles += group.count * 2
+    lawn := scene.grass_tiles(self.grounds)
+    blades, points := gfx3d.grass_sent(lawn)
     self.last = gfx3d.Timings(
         gpu_ms: none,
         shadows_ms: none,
@@ -762,8 +805,10 @@ fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
         see_through_ms: none,
         copy_ms: none,
         cpu_ms: spent,
-        draws: draws,
-        triangles: triangles,
+        draws: draws + lawn.len(),
+        triangles: triangles + points - 2 * blades,
+        blades: blades,
+        blade_points: points,
     )
     px
 
