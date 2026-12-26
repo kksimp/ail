@@ -2849,6 +2849,41 @@ fn levelled(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
     theirs := cpu.timings() else return
     print("levels of detail: {off} of 65536 pixels differ {off < 1200}; {mine.draws} draws, {mine.triangles} triangles {mine.triangles == theirs.triangles and mine.draws == 2}")
 
+## A wet cut-out under a lamp (std.gfx3d.123), with and without puddles: the
+## GPU must show it as the CPU does, and darker than the wet ground without the
+## cut-off.
+fn wet_leaves(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    cube := gfx3d.box(2.0, 0.2, 2.0)
+    white := image.Image(width: 1, height: 1, pixels: bytes.from_list([255, 255, 255, 255]))
+    a := gpu.add_mesh(cube)
+    b := cpu.add_mesh(cube)
+    skin := gpu.add_texture(white)
+    _ := cpu.add_texture(white)
+    for puddles in [false, true]
+        mut seen := List[int]()
+        for k, mesh in [a, b].enumerate()
+            for cutoff in [0.5, 0.0]
+                item := gfx3d.Instance(
+                    mesh: mesh,
+                    at: gfx3d.v3(0.0, 0.0, 0.0),
+                    color: 0x406030,
+                    texture: skin,
+                    cutoff: cutoff,
+                )
+                camera := gfx3d.camera(gfx3d.v3(0.0, 1.5, 2.0), gfx3d.v3(0.0, 0.0, 0.0), 40.0, 1.0)
+                mut scene := gfx3d.scene(camera, [item], 0x000000)
+                scene.light.points = [gfx3d.PointLight(
+                    at: gfx3d.v3(0.0, 1.5, -2.0),
+                    color: 0xffffff,
+                    reach: 8.0,
+                )]
+                scene.wetness = 1.0
+                if puddles
+                    scene.puddles = gfx3d.Puddles(amount: 1.0)
+                picture := if k == 0 then gpu.render(scene, 64, 64)? else cpu.render(scene, 64, 64)?
+                seen.push(picture.pixel(32, 32))
+        print("wet leaf{if puddles then " with puddles" else ""}: {near(seen[0], seen[2])}, darker than the ground {(seen[0] >> 24) < (seen[1] >> 24)}")
+
 fn main() ! render.RenderError
     mut gpu := render.open_gpu()?
     print(gpu.backend())
@@ -2877,6 +2912,7 @@ fn main() ! render.RenderError
     d := cpu.render(seen, 64, 64)?
     print("glass: gpu {c.pixel(32, 32).to_hex()} cpu {d.pixel(32, 32).to_hex()} {near(c.pixel(32, 32), d.pixel(32, 32))}")
     shadowed(mut gpu, mut cpu)?
+    wet_leaves(mut gpu, mut cpu)?
     textured(mut gpu, mut cpu)?
     patched(mut gpu, mut cpu)?
     veiled(mut gpu, mut cpu)?

@@ -976,6 +976,9 @@ pub fn Camera.axes(self)(Vec3, Vec3)
 ## What a soaked surface loses of its color, and the shine and gloss it has at
 ## least (std.gfx3d.49).
 pub WET_DARK := 0.3
+## A cut-out, a leaf or a tuft, takes this much of the darkening and none of
+## the wet shine (std.gfx3d.123).
+pub WET_LEAF := 0.5
 pub WET_SHINE := 0.5
 pub WET_GLOSS := 48.0
 
@@ -2047,8 +2050,13 @@ pub fn soaked(
     shine float,
     gloss float,
     pool float = 1.0,
+    leaf bool = false,
 )(float, float, float)
     wet := wetness.max(0.0).min(1.0) * up.max(0.0).min(1.0)
+    # A cut-out's normal points up where its leaves hang every way, so as a
+    # film of water it would mirror the sun from all of a lawn (std.gfx3d.123).
+    if leaf
+        return (1.0 - WET_DARK * WET_LEAF * wet, shine, gloss)
     # A film of water at first, standing water as `wet` nears 1.
     least := WET_GLOSS + (WET_POOL - WET_GLOSS) * wet * wet * wet * wet * pool
     (1.0 - WET_DARK * wet, shine + (WET_SHINE - shine).max(0.0) * wet, gloss + (least - gloss).max(0.0) * wet)

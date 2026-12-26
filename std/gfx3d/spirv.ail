@@ -1001,6 +1001,13 @@ fn mesh_fragment(
             if lamps.cover
                 # No puddle where the rain does not reach (std.gfx3d.85).
                 lamps.puddle = emit(mut m, 133, b.float_t, [lamps.puddle, lamps.open])
+            if not layered and not veiled
+                # No puddle stands on a cut-out (std.gfx3d.123).
+                lamps.puddle = emit(mut m, 169, b.float_t, [
+                    emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), b.zero]),
+                    b.zero,
+                    lamps.puddle,
+                ])
             straight := emit(mut m, 80, b.v3, [b.zero, b.one, b.zero])
             unit = emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 12, b.v3, [
                 glsl,
@@ -1030,16 +1037,27 @@ fn mesh_fragment(
             b.one,
         ])
         wet = emit(mut m, 133, b.float_t, [wetness, up])
+        # A cut-out holds no film of water and darkens half as much
+        # (std.gfx3d.123): OpFOrdGreaterThan 186, OpSelect 169.
+        mut film := wet
+        if not layered and not veiled
+            leaf := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), b.zero])
+            film = emit(mut m, 169, b.float_t, [leaf, b.zero, wet])
+            wet = emit(mut m, 169, b.float_t, [
+                leaf,
+                emit(mut m, 133, b.float_t, [wet, lamps.half]),
+                wet,
+            ])
         short := emit(mut m, 12, b.float_t, [
             glsl,
             40,
             emit(mut m, 131, b.float_t, [lamps.half, shine]),
             b.zero,
         ])
-        shine = emit(mut m, 129, b.float_t, [shine, emit(mut m, 133, b.float_t, [short, wet])])
+        shine = emit(mut m, 129, b.float_t, [shine, emit(mut m, 133, b.float_t, [short, film])])
         # Standing water is nearer a mirror: the least gloss rises from
         # WET_GLOSS to WET_POOL with the fourth power of `wet`.
-        wet2 := emit(mut m, 133, b.float_t, [wet, wet])
+        wet2 := emit(mut m, 133, b.float_t, [film, film])
         mut stands := emit(mut m, 133, b.float_t, [wet2, wet2])
         if lamps.puddles
             # With puddles, water stands only in them (std.gfx3d.82).
@@ -1065,7 +1083,7 @@ fn mesh_fragment(
             emit(mut m, 131, b.float_t, [pooled, gloss]),
             b.zero,
         ])
-        gloss = emit(mut m, 129, b.float_t, [gloss, emit(mut m, 133, b.float_t, [dull, wet])])
+        gloss = emit(mut m, 129, b.float_t, [gloss, emit(mut m, 133, b.float_t, [dull, film])])
         if lamps.material
             # gfx3d.soaked_rough: towards MATERIAL_WET where it faces up.
             drier := emit(mut m, 12, b.float_t, [
@@ -1078,7 +1096,7 @@ fn mesh_fragment(
                 mut m,
                 133,
                 b.float_t,
-                [drier, wet],
+                [drier, film],
             )])
         if lamps.puddles
             # Standing water's shine and gloss, and a material as smooth as
