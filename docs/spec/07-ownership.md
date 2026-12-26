@@ -13,7 +13,10 @@ Chapter key: `own`
 **own.val.1** — Binding, assignment, passing an argument without `mut`, and
 returning each produce a value that is observably independent of its source.
 A mutation through one name MUST NOT be observable through any other name,
-except through a `ref` (`own.ref.1`). *(ADR 0060)*
+except through a `ref` (`own.ref.1`). A built-in method that only reads what it is
+called on reads it before its arguments, each in turn. One that changes it, and
+a method of the program's own type, reaches it after them. An index or slice is
+reached after its index or ends. *(ADR 0060, ADR 1796)*
 
 **own.val.2** — An implementation MAY share storage between values (e.g.
 copy-on-write), provided `own.val.1` holds. *(ADR 0060)*
@@ -23,6 +26,21 @@ a := Point(x: 1.0, y: 2.0)
 mut b := a
 b.x = 6.0
 # a.x is still 1.0
+```
+
+```ail rules=own.val.1
+struct Counter
+    xs List[int]
+
+fn Counter.restart(mut self) int
+    self.xs = [0]
+    9
+
+fn main()
+    mut c := Counter(xs: [1, 2, 3])
+    print(c.xs.concat([c.restart()]))    # [1, 2, 3, 9]: `concat` read `c.xs` first
+    c.xs.push(c.restart())
+    print(c.xs)                          # [0, 9]: `push` changes `c.xs`, so it came second
 ```
 
 ## Places
