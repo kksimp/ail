@@ -125,6 +125,22 @@ its first answers), and for a fixed count of them (8, 16, 32: less throughput, o
 List[str]]` for repeated names: another map per response, and it loses the order. Making `headers` and `query` lazy: a
 `pub` field can't be computed on use, so every handler that reads them would change.
 
+## Amendment 2026-12-26: a ready answer needs no task
+
+A server that has the whole response in memory still paid for a task, a channel, a message and two task switches per
+request, more than the answer itself. `ServeOpts.at_once` asks a function on the connection's task first: an `Answer`
+(`answer_of(status, fields, data)`) goes into the connection's next write, `none` starts the handler. An `Answer` holds
+its header block encoded, which any connection can send, because the encoder never uses the dynamic table. The
+connection's list of new streams is also walked in place; it was copied for each stream taken.
+
+One 1 KB reply per request over HTTP/2 without TLS (2 cloud cores, 64 connections of 100 streams, medians of five runs in
+turn): 282,000 requests/s with a handler task, 972,000 with `at_once`; server CPU per request 6.8 and 2.0 µs.
+
+Rejected: running every handler on the connection's task until it first waits: a task can't be moved off the
+connection's stack when it does. A flag on the handler ("never waits"): one handler serves both kinds of request, and
+only it can tell them apart. A bare function field, `none` by default: an optional function type can't be written, so
+`AtOnce` holds it.
+
 ## Rejected alternatives
 
 - **Parallel by default.** Handlers that share state without a `Mutex` would start to race; a server opts in.

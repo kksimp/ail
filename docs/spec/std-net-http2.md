@@ -294,6 +294,14 @@ half of them, for at most 1 ms, the time to begin, so that their responses share
 that write; otherwise it never holds frames back to wait for a later call.
 With `ServeOpts.fields_only` (default false; parallel mode only) `s.headers`
 and `s.query` are empty, for a handler that reads `s.fields`.
+With `ServeOpts.at_once` (an `AtOnce?`, default `none`; parallel mode only)
+`at_once.ask(fields)` is called with the fields of each request that ended with
+its HEADERS. An `Answer` is sent as `reply` would send it, with no handler and
+no task; `none` starts the handler as usual. `ask` runs on the connection's
+task, so it must not wait, and a trap in it ends the connection.
+`answer_of(status int, fields List[Field], data bytes) Answer ! H2Error` checks
+and encodes an answer by the rules of `reply` (kind `Usage` for a bad status or
+header); one `Answer` may be sent any number of times, on any connection.
 A connection's streams take turns frame by frame. When the client goes away
 or breaks the protocol, every waiting and later call fails with kind
 `Closed`, and the call returns once every handler has returned. A handler
@@ -305,7 +313,31 @@ stream's handler waits for one to return. `tunnel` (`std.net.http2.18`) carries 
 the handler's task and a second task of its own, and returns when the tunnel
 ends, after `done`. The connection ends, with GOAWAY, after
 `ServeOpts.idle_ms` (default 30000) with nothing from the client and no
-handler running, instead of the connection's timeout. *(ADR 1551, amendments 2026-12-09, 2026-12-16, 2026-12-22 and 2026-12-23)*
+handler running, instead of the connection's timeout. *(ADR 1551, amendments 2026-12-09, 2026-12-16, 2026-12-22, 2026-12-23 and 2026-12-26)*
+
+```ail norun rules=std.net.http2.19
+use std.net.http2
+
+fn on_stream(s http2.Stream)
+    s.respond(404, Map[str, str]()) else err
+        return
+
+fn ready_for(ready Map[str, http2.Answer], fields List[http2.Field]) http2.Answer?
+    path := fields.find(|f| f.name == ":path") else return none
+    ready.get(path.value)
+
+fn main() !
+    hello := http2.answer_of(
+        200,
+        [http2.Field(name: "content-type", value: "text/plain")],
+        b"hello",
+    )?
+    ready := {"/hello": hello}
+    ask := http2.AtOnce(ask: |fields| ready_for(ready, fields))
+    l := net.listen("127.0.0.1:8080")?
+    conn := l.accept()?
+    http2.serve_streams_with(conn, http2.ServeOpts(parallel: true, at_once: ask), on_stream)?
+```
 
 ```ail norun rules=std.net.http2.17,std.net.http2.18
 use std.net.http2
@@ -365,4 +397,5 @@ an ordinary stream, its end and its idle end, `:protocol` refused without
 one, echo with trailers, no response, a reset, a trap),
 `net_http2_parallel_tunnel.ail` (the tunnel run in parallel mode) and
 `net_http2_parallel_window.ail` (a write that waits for WINDOW_UPDATE) and `net_http2_reply.ail` (`reply`,
-`respond_fields`, repeated names and `fields_only` in each mode, 40 streams at once).
+`respond_fields`, repeated names and `fields_only` in each mode, 40 streams at once; the same
+answers with `at_once`, one `Answer` on two connections, a trap in `ask`).
