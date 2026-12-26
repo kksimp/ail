@@ -14261,6 +14261,464 @@ pub fn grass_fragment_words() List[int]
     s.b(56, [])
     s.words(lead)
 
+# ---- Clouds with volume (std.gfx3d.141) ----
+
+## A fragment shader's first words, its place on the picture and its color, and
+## the push constants as `count` numbers: the lead, the place, the color and
+## the ids that `heap_push` reads them by.
+fn Sh.heap_start(mut self, vectors int)(List[int], int, int, int)
+    entry := self.id()
+    coord := self.id()
+    out_color := self.id()
+    block := self.id()
+    push := self.id()
+    self.types()
+    lead := [
+        2 * 65536 + 17,
+        1,
+        6 * 65536 + 11,
+        self.glsl,
+        0x4C534C47,
+        0x6474732E,
+        0x3035342E,
+        0,
+        3 * 65536 + 14,
+        0,
+        1,
+        7 * 65536 + 15,
+        4,
+        entry,
+        MAIN_A,
+        0,
+        coord,
+        out_color,
+        3 * 65536 + 16,
+        entry,
+        7,
+    ]
+    # BuiltIn 11 FragCoord 15, Location 30, Block 2, Offset 35.
+    self.mark(71, [coord, 11, 15])
+    self.mark(71, [out_color, 30, 0])
+    self.mark(71, [block, 2])
+    for k in 0..vectors
+        self.mark(72, [block, k, 35, 16 * k])
+    in_v4 := self.id()
+    out_v4 := self.id()
+    self.h(32, [in_v4, 1, self.v4])
+    self.h(59, [in_v4, coord, 1])
+    self.h(32, [out_v4, 3, self.v4])
+    self.h(59, [out_v4, out_color, 3])
+    mut members := [block]
+    for _ in 0..vectors
+        members.push(self.v4)
+    self.h(30, members)
+    # Storage class PushConstant is 9.
+    block_ptr := self.id()
+    self.h(32, [block_ptr, 9, block])
+    self.h(59, [block_ptr, push, 9])
+    self.b(54, [self.void_t, entry, 0, self.fn_t])
+    self.b(248, [self.id()])
+    (lead, coord, out_color, push)
+
+## The push constants of `heap_start`, each number by itself.
+fn Sh.heap_push(mut self, push int, vectors int) List[int]
+    ptr := self.id()
+    self.h(32, [ptr, 9, self.v4])
+    mut out := List[int]()
+    for k in 0..vectors
+        four := self.e(61, self.v4, [self.e(65, ptr, [push, self.i(k)])])
+        for c in 0..4
+            out.push(self.part(four, c))
+    out
+
+## A sampled picture at `set`, binding 0: its type and its variable. `dim` is 1
+## for a flat one and 2 for one with depth.
+fn Sh.heap_picture(mut self, set int, dim int)(int, int, int)
+    image_t := self.id()
+    sampled_t := self.id()
+    ptr := self.id()
+    held := self.id()
+    self.mark(71, [held, 34, set])
+    self.mark(71, [held, 33, 0])
+    self.h(25, [image_t, self.float_t, dim, 0, 0, 0, 1, 0])
+    self.h(27, [sampled_t, image_t])
+    self.h(32, [ptr, 0, sampled_t])
+    self.h(59, [ptr, held, 0])
+    (image_t, sampled_t, held)
+
+## The first part of `soft.heap_at` at `x`, `y`, `z`: how high in the layer it
+## is, how much of the heap stands over it and how much room the lumps leave,
+## which is 0 out of the layer.
+fn Sh.heap_room(mut self, p List[int], pattern (int, int), x int, y int, z int)(int, int, int)
+    zero := self.f(0.0)
+    one := self.f(1.0)
+    v2 := pattern.1
+    high := self.div(self.sub(self.sub(y, p[13]), p[3]), p[7])
+    # OpImageSampleExplicitLod is 88.
+    seen := self.e(88, self.v4, [
+        pattern.0,
+        self.e(80, v2, [self.mul(x, p[15]), self.mul(z, p[15])]),
+        2,
+        zero,
+    ])
+    heap := self.least(self.mul(self.sub(self.part(seen, 0), p[19]), p[23]), self.f(1.6))
+    over := self.most(self.sub(heap, high), zero)
+    held := self.ext(43, self.float_t, [high, zero, one])
+    room := self.sub(self.add(heap, self.f(0.12)), self.ext(26, self.float_t, [held, self.f(1.3)]))
+    # OpFOrdEqual is 180.
+    (high, over, self.pick(self.e(180, self.bool_t, [held, high]), room, zero))
+
+## The rest of `soft.heap_at`: how much cloud there is.
+fn Sh.heap_much(
+    mut self,
+    p List[int],
+    noise int,
+    high int,
+    room int,
+    x int,
+    y int,
+    z int,
+    fine bool,
+) int
+    zero := self.f(0.0)
+    one := self.f(1.0)
+    k := self.mul(p[15], self.f(gfx3d.HEAP_LUMPS))
+    at := self.scaled(self.vec3(x, y, z), k)
+    big := self.part(self.e(88, self.v4, [noise, at, 2, zero]), 0)
+    mut lumps := self.mul(self.f(0.68), big)
+    if fine
+        shift := self.f(0.4)
+        there := self.vadd(self.scaled(at, self.f(3.2)), self.vec3(shift, shift, shift))
+        small := self.part(self.e(88, self.v4, [noise, there, 2, zero]), 0)
+        lumps = self.add(lumps, self.mul(self.f(0.32), small))
+    else
+        lumps = self.add(lumps, self.f(0.16))
+    eaten := self.mul(self.mul(p[27], self.sub(one, lumps)), self.add(self.f(0.35), self.mul(
+        self.f(0.65),
+        self.least(self.mul(high, self.f(3.0)), one),
+    )))
+    full := self.ext(43, self.float_t, [self.mul(self.sub(room, eaten), self.f(3.5)), zero, one])
+    foot := self.least(self.div(high, self.add(self.f(0.05), self.mul(self.f(0.1), lumps))), one)
+    top := self.least(self.mul(self.sub(one, high), self.f(10.0)), one)
+    self.pick(self.less(zero, room), self.mul(full, self.mul(foot, top)), zero)
+
+## The fragment shader of the clouds' small picture, `soft.heap_seen`: their
+## light and how much they hide. The push constants are `Scene.heap_block`; the
+## pattern is at set 0 and `gfx3d.heap_noise` at set 2, both repeating.
+pub fn heap_fragment_words() List[int]
+    mut s := Sh(marks: [], head: [], body: [], next: 1)
+    lead, coord, out_color, push := s.heap_start(8)
+    _, flat_t, pattern_at := s.heap_picture(0, 1)
+    _, deep_t, noise_at := s.heap_picture(2, 2)
+    v2 := s.id()
+    s.h(23, [v2, s.float_t, 2])
+    # What the loop keeps, in variables of the function (storage class 7).
+    float_ptr := s.id()
+    int_ptr := s.id()
+    v3_ptr := s.id()
+    s.h(32, [float_ptr, 7, s.float_t])
+    s.h(32, [int_ptr, 7, s.int_t])
+    s.h(32, [v3_ptr, 7, s.v3])
+    step_at := s.e(59, int_ptr, [7])
+    open_at := s.e(59, float_ptr, [7])
+    away_at := s.e(59, float_ptr, [7])
+    sum_at := s.e(59, v3_ptr, [7])
+    t_at := s.e(59, float_ptr, [7])
+    close_at := s.e(59, float_ptr, [7])
+    gone_at := s.e(59, float_ptr, [7])
+    zero := s.f(0.0)
+    one := s.f(1.0)
+    p := s.heap_push(push, 8)
+    pattern := (s.e(61, flat_t, [pattern_at]), v2)
+    noise := s.e(61, deep_t, [noise_at])
+    spot := s.e(61, s.v4, [coord])
+    sx := s.part(spot, 0)
+    sy := s.part(spot, 1)
+    way := s.unit(s.vadd(
+        s.vadd(s.vec3(p[0], p[1], p[2]), s.scaled(s.vec3(p[4], p[5], p[6]), sx)),
+        s.scaled(s.vec3(p[8], p[9], p[10]), sy),
+    ))
+    # gfx3d.grain of the texel.
+    grain := s.add(s.mul(s.floor(sx), s.f(0.06711056)), s.mul(s.floor(sy), s.f(0.00583715)))
+    wide := s.mul(s.f(52.9829189), s.sub(grain, s.floor(grain)))
+    start := s.sub(wide, s.floor(wide))
+    eye := s.vec3(p[12], p[13], p[14])
+    up := s.part(way, 1)
+    # GLSL.std.450 FAbs is 4.
+    rise := s.pick(s.less(s.ext(4, s.float_t, [up]), s.f(0.0001)), s.f(0.0001), up)
+    begin := s.div(p[3], rise)
+    end := s.div(s.add(p[3], p[7]), rise)
+    first := s.most(s.least(begin, end), zero)
+    last := s.least(s.most(begin, end), s.add(first, s.mul(p[7], s.f(6.0))))
+    short := s.most(s.mul(p[7], s.f(0.045)), s.mul(first, s.f(0.004)))
+    long_one := s.most(s.mul(s.sub(last, first), s.f(0.025)), short)
+    meets := s.e(167, s.bool_t, [s.less(first, last), s.less(first, p[11])])
+    sun := s.vec3(p[16], p[17], p[18])
+    dense := s.div(s.f(gfx3d.HEAP_DENSE), p[7])
+    mu := s.dot(way, sun)
+    k15 := s.f(1.5)
+    glare := s.add(
+        s.div(s.f(0.35 * 0.64), s.ext(26, s.float_t, [s.sub(s.f(1.36), s.mul(s.f(1.2), mu)), k15])),
+        s.div(s.f(0.65 * 0.99), s.ext(26, s.float_t, [s.add(s.f(1.01), s.mul(s.f(0.2), mu)), k15])),
+    )
+    s.b(62, [step_at, s.i(0)])
+    s.b(62, [open_at, s.pick(meets, one, zero)])
+    s.b(62, [away_at, zero])
+    s.b(62, [sum_at, s.vec3(zero, zero, zero)])
+    s.b(62, [t_at, s.add(first, s.mul(start, long_one))])
+    s.b(62, [close_at, zero])
+    s.b(62, [gone_at, long_one])
+    head := s.id()
+    asks := s.id()
+    work := s.id()
+    next := s.id()
+    done := s.id()
+    s.b(249, [head])
+    s.b(248, [head])
+    # OpLoopMerge is 246, OpSLessThan 177, OpLogicalAnd 167.
+    s.b(246, [done, next, 0])
+    s.b(249, [asks])
+    s.b(248, [asks])
+    n := s.e(61, s.int_t, [step_at])
+    open := s.e(61, s.float_t, [open_at])
+    t := s.e(61, s.float_t, [t_at])
+    s.b(250, [
+        s.e(167, s.bool_t, [s.e(177, s.bool_t, [n, s.i(gfx3d.HEAP_STEPS)]), s.e(167, s.bool_t, [
+            s.less(t, last),
+            s.less(s.f(0.01), open),
+        ])]),
+        work,
+        done,
+    ])
+    s.b(248, [work])
+    here := s.vadd(eye, s.scaled(way, t))
+    x := s.part(here, 0)
+    y := s.part(here, 1)
+    z := s.part(here, 2)
+    high, over, room := s.heap_room(p, pattern, x, y, z)
+    gone := s.e(61, s.float_t, [gone_at])
+    back := s.id()
+    on := s.id()
+    either := s.id()
+    began := s.e(167, s.bool_t, [s.less(zero, room), s.less(short, gone)])
+    s.b(247, [either, 0])
+    s.b(250, [began, back, on])
+    # The cloud began since the last place: back to just past it.
+    s.b(248, [back])
+    s.b(62, [t_at, s.add(s.most(s.sub(t, gone), first), s.mul(start, short))])
+    s.b(62, [close_at, s.add(s.div(long_one, short), s.f(2.0))])
+    s.b(62, [gone_at, short])
+    s.b(249, [either])
+    s.b(248, [on])
+    close := s.e(61, s.float_t, [close_at])
+    step := s.pick(s.less(zero, close), short, long_one)
+    kept := s.pick(s.less(zero, room), s.most(close, s.f(3.0)), close)
+    s.b(62, [close_at, s.most(s.sub(kept, one), zero)])
+    s.b(62, [gone_at, step])
+    s.b(62, [t_at, s.add(t, step)])
+    lumpy := s.id()
+    clear := s.id()
+    inside := s.less(zero, room)
+    s.b(247, [clear, 0])
+    s.b(250, [inside, lumpy, clear])
+    s.b(248, [lumpy])
+    much := s.heap_much(p, noise, high, room, x, y, z, true)
+    cloudy := s.id()
+    past := s.id()
+    some := s.less(zero, much)
+    s.b(247, [past, 0])
+    s.b(250, [some, cloudy, past])
+    s.b(248, [cloudy])
+    # The cloud between here and the sun, in ever longer steps.
+    mut deep := zero
+    mut far := 0.0
+    mut long := 0.06
+    for j in 0..gfx3d.HEAP_SUN_STEPS
+        there := s.vadd(here, s.scaled(sun, s.mul(p[7], s.f(far + long * 0.5))))
+        tx := s.part(there, 0)
+        ty := s.part(there, 1)
+        tz := s.part(there, 2)
+        rises, _, space := s.heap_room(p, pattern, tx, ty, tz)
+        found := s.heap_much(p, noise, rises, space, tx, ty, tz, j < 2)
+        deep = s.add(deep, s.mul(found, s.f(long)))
+        far += long
+        long = long * 1.8
+    deep = s.mul(deep, s.f(gfx3d.HEAP_DENSE))
+    direct := s.add(
+        s.mul(s.mul(glare, s.exp(s.sub(zero, deep))), s.f(0.75)),
+        s.mul(s.f(0.55), s.exp(s.mul(deep, s.f(-0.18)))),
+    )
+    above := s.add(s.f(0.22), s.mul(s.f(0.95), s.exp(s.mul(over, s.f(-1.5)))))
+    color := s.vadd(
+        s.vadd(
+            s.scaled(s.vec3(p[20], p[21], p[22]), direct),
+            s.scaled(s.vec3(p[24], p[25], p[26]), above),
+        ),
+        s.scaled(s.vec3(p[28], p[29], p[30]), s.mul(s.f(0.6), s.sub(one, high))),
+    )
+    left := s.exp(s.sub(zero, s.mul(s.mul(much, dense), step)))
+    taken := s.mul(open, s.sub(one, left))
+    s.b(62, [sum_at, s.vadd(s.e(61, s.v3, [sum_at]), s.scaled(color, taken))])
+    s.b(62, [away_at, s.add(s.e(61, s.float_t, [away_at]), s.mul(taken, t))])
+    s.b(62, [open_at, s.mul(open, left)])
+    s.b(249, [past])
+    s.b(248, [past])
+    s.b(249, [clear])
+    s.b(248, [clear])
+    s.b(249, [either])
+    s.b(248, [either])
+    s.b(249, [next])
+    s.b(248, [next])
+    s.b(62, [step_at, s.iadd(n, s.i(1))])
+    s.b(249, [head])
+    s.b(248, [done])
+    hides := s.pick(meets, s.sub(one, s.e(61, s.float_t, [open_at])), zero)
+    away := s.div(s.e(61, s.float_t, [away_at]), s.most(hides, s.f(0.000001)))
+    fade := s.mul(s.div(away, p[11]), s.f(1.6))
+    shown := s.exp(s.sub(zero, s.mul(fade, fade)))
+    light := s.scaled(s.e(61, s.v3, [sum_at]), shown)
+    s.b(62, [out_color, s.e(80, s.v4, [
+        s.part(light, 0),
+        s.part(light, 1),
+        s.part(light, 2),
+        s.mul(hides, shown),
+    ])])
+    s.b(253, [])
+    s.b(56, [])
+    s.words(lead)
+
+## The fragment shader that lays the clouds over the frame, the rest of
+## `soft.heap_clouds`: the color and how much of the frame it takes the place
+## of. The push constants are `Scene.heap_over`; the small picture is at set 0
+## and the frame's depths at set 2.
+pub fn heap_over_fragment_words() List[int]
+    mut s := Sh(marks: [], head: [], body: [], next: 1)
+    lead, coord, out_color, push := s.heap_start(3)
+    small_t, small_held_t, small_at := s.heap_picture(0, 1)
+    deep_at := s.id()
+    s.mark(71, [deep_at, 34, 2])
+    s.mark(71, [deep_at, 33, 0])
+    deep_ptr := s.id()
+    s.h(32, [deep_ptr, 0, small_held_t])
+    s.h(59, [deep_ptr, deep_at, 0])
+    iv2 := s.id()
+    s.h(23, [iv2, s.int_t, 2])
+    zero := s.f(0.0)
+    one := s.f(1.0)
+    half := s.f(0.5)
+    c0 := s.i(0)
+    p := s.heap_push(push, 3)
+    spot := s.e(61, s.v4, [coord])
+    sx := s.part(spot, 0)
+    sy := s.part(spot, 1)
+    # OpImage is 100 and OpImageFetch 95.
+    deeps := s.e(100, small_t, [s.e(61, small_held_t, [deep_at])])
+    z := s.part(s.e(95, s.v4, [deeps, s.e(80, iv2, [s.to_i(sx), s.to_i(sy)]), 2, c0]), 0)
+    # soft.heap_before.
+    rise := s.add(p[0], s.add(s.mul(p[1], sx), s.mul(p[2], sy)))
+    tiny := s.f(0.000001)
+    steep := s.pick(s.less(s.ext(4, s.float_t, [rise]), tiny), tiny, rise)
+    far := s.div(p[5], s.sub(z, p[4]))
+    begin := s.div(s.sub(p[6], p[3]), steep)
+    end := s.div(s.sub(s.add(p[6], p[7]), p[3]), steep)
+    first := s.most(s.least(begin, end), zero)
+    last := s.most(begin, end)
+    before := s.pick(
+        s.less(first, last),
+        s.ext(43, s.float_t, [
+            s.div(s.mul(s.sub(far, first), s.f(4.0)), s.most(s.sub(last, first), tiny)),
+            zero,
+            one,
+        ]),
+        zero,
+    )
+    share := s.pick(s.less(z, s.f(gfx3d.HEAP_SKY)), before, one)
+    # The nine texels around the pixel.
+    small := s.e(100, small_t, [s.e(61, small_held_t, [small_at])])
+    mut places := List[List[int]]()
+    mut counts := List[List[int]]()
+    for axis, value in [sx, sy].enumerate()
+        u := s.div(value, s.f(gfx3d.HEAP_SHRINK.to_float()))
+        whole := s.floor(u)
+        a := s.sub(s.sub(u, whole), half)
+        less := s.sub(half, a)
+        more := s.add(half, a)
+        counts.push([
+            s.mul(half, s.mul(less, less)),
+            s.sub(s.f(0.75), s.mul(a, a)),
+            s.mul(half, s.mul(more, more)),
+        ])
+        end_at := s.sub(p[10 + axis], one)
+        mut three := List[int]()
+        for k in 0..3
+            three.push(s.to_i(s.ext(43, s.float_t, [
+                s.add(whole, s.f(k.to_float() - 1.0)),
+                zero,
+                end_at,
+            ])))
+        places.push(three)
+    mut sum := s.e(80, s.v4, [zero, zero, zero, zero])
+    for m in 0..3
+        for n in 0..3
+            texel := s.e(95, s.v4, [small, s.e(80, iv2, [places[0][n], places[1][m]]), 2, c0])
+            # OpVectorTimesScalar is 142 and OpFAdd 129.
+            sum = s.e(129, s.v4, [sum, s.e(142, s.v4, [texel, s.mul(counts[0][n], counts[1][m])])])
+    hides := s.part(sum, 3)
+    over := s.div(one, s.most(hides, s.f(0.002)))
+    color := s.scaled(s.vec3(s.part(sum, 0), s.part(sum, 1), s.part(sum, 2)), over)
+    toned := s.heap_toned(color, p[8], p[9], sx, sy)
+    laid := s.mul(s.pick(s.less(s.f(0.002), hides), hides, zero), share)
+    s.b(62, [out_color, s.e(80, s.v4, [
+        s.part(toned, 0),
+        s.part(toned, 1),
+        s.part(toned, 2),
+        laid,
+    ])])
+    s.b(253, [])
+    s.b(56, [])
+    s.words(lead)
+
+## `color` as the frame shows it (std.gfx3d.39, .100 and .101): with the
+## exposure and the tone of `Scene.graded` at the place `x`, `y`.
+fn Sh.heap_toned(mut self, color int, exposure int, tone int, x int, y int) int
+    zero := self.f(0.0)
+    one := self.f(1.0)
+    ones := self.vec3(one, one, one)
+    zeros := self.vec3(zero, zero, zero)
+    e := self.scaled(color, exposure)
+    soft := self.e(136, self.v3, [e, self.vadd(e, ones)])
+    k003 := self.f(0.03)
+    k059 := self.f(0.59)
+    k014 := self.f(0.14)
+    film := self.e(136, self.v3, [
+        self.vmul(e, self.vadd(self.scaled(e, self.f(2.51)), self.vec3(k003, k003, k003))),
+        self.vadd(
+            self.vmul(e, self.vadd(self.scaled(e, self.f(2.43)), self.vec3(k059, k059, k059))),
+            self.vec3(k014, k014, k014),
+        ),
+    ])
+    second := self.pick(self.less(self.f(1.5), tone), one, zero)
+    third := self.pick(self.less(self.f(2.5), tone), one, zero)
+    curved := self.vmix(self.vmix(e, soft, second), film, third)
+    back := self.f(1.0 / 2.2)
+    encoded := self.ext(26, self.v3, [
+        self.ext(43, self.v3, [curved, zeros, ones]),
+        self.vec3(back, back, back),
+    ])
+    mixed := self.bent_tone(encoded, e, tone)
+    graded := self.pick(self.less(self.f(0.5), tone), one, zero)
+    seen := self.vmix(self.ext(43, self.v3, [color, zeros, ones]), mixed, graded)
+    # gfx3d.grain, less a half, over 255, when the tone has a quarter more.
+    sum := self.add(
+        self.mul(self.floor(x), self.f(0.06711056)),
+        self.mul(self.floor(y), self.f(0.00583715)),
+    )
+    wide := self.mul(self.f(52.9829189), self.sub(sum, self.floor(sum)))
+    grain := self.div(self.sub(self.sub(wide, self.floor(wide)), self.f(0.5)), self.f(255.0))
+    dithers := self.less(self.f(0.1), self.sub(tone, self.floor(tone)))
+    k := self.pick(dithers, grain, zero)
+    self.vadd(seen, self.vec3(k, k, k))
+
 # ---- Rain (std.gfx3d.116) ----
 
 ## The vertex shader of rain: it makes point `VertexIndex` of the strip of

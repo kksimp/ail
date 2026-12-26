@@ -39,7 +39,7 @@ float4x4 operator*(float4x4, float4x4);
 #define thread
 namespace filter { constexpr int linear = 0; constexpr int nearest = 1; }
 namespace coord { constexpr int normalized = 0; }
-namespace address { constexpr int clamp_to_edge = 0; constexpr int repeat = 0; }
+namespace address { constexpr int clamp_to_edge = 0; constexpr int repeat = 1; }
 namespace mip_filter { constexpr int linear = 0; }
 struct sampler { sampler() = default; constexpr sampler(int, int) {} constexpr sampler(int, int, int) {} };
 struct level { level(float); };
@@ -128,7 +128,19 @@ def built(clang):
         if not found:
             print("check-msl: tools/job3d/spirv.ail wrote no .metal file")
             return 1
-        return max(check(clang, path) for path in found)
+        return max([named(pathlib.Path(out))] + [check(clang, path) for path in found])
+
+
+def named(out):
+    """Whether each pipeline asks for its shader in a library that has it: one
+    in another library fails only on a Mac."""
+    text = (ROOT / "std/gfx3d/metal.ail").read_text()
+    wrong = 0
+    for library, name in re.findall(r'self\.(library|whole|passes),\s*"(\w+)"', text):
+        if not re.search(rf"\b{name}\(", (out / f"gfx3d_{library}.metal").read_text()):
+            print(f"std/gfx3d/metal.ail: no `{name}` in the library `{library}`")
+            wrong = 1
+    return wrong
 
 
 def main():

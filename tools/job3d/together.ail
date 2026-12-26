@@ -1,6 +1,6 @@
 # The parts of std.gfx3d that keep something from frame to frame, all in one
 # street: dyed cloth, live surroundings with walls, a smaller picture in turns,
-# shadows by turns, probes, clouds, snow, grass, water that bends, contact
+# shadows by turns, probes, clouds with volume, snow, grass, water that bends, contact
 # shadows and the mirror of the frame before. Every line between the first and
 # the last ends in true: `./ail run tools/job3d/together.ail`.
 
@@ -143,7 +143,7 @@ fn street(mut r render.Renderer) Street ! render.RenderError
     )
     scene.finishes = [gfx3d.Finish(sheen: 0x404040, soak: 0.6, fine: 0.8, fine_tile: 6.0)]
     scene.veils = [gfx3d.Veil(deep: 1.0, bend: 1.0, under: 0x3f9a96)]
-    scene.clouds = gfx3d.Clouds(picture: cloudy, size: 14.0, height: 12.0, cover: 0.4)
+    scene.clouds = gfx3d.Clouds(picture: cloudy, size: 14.0, height: 12.0, cover: 0.4, thick: 6.0)
     scene.fog = gfx3d.Fog(color: 0x8090a0, density: 0.02)
     scene.wetness = 0.4
     scene.snow_cover = 0.3
@@ -211,6 +211,7 @@ fn main() ! render.RenderError
     mut here := street(mut gpu)?
     mut there := street(mut cpu)?
     gpu.prepare_shrinks([1.5])
+    cpu.prepare_shrinks([1.5])
     gpu.prepare_all([here.scene], W, H)?
     ready, _ := gpu.pipelines_made()
     began := time.mono_ns()
@@ -241,6 +242,37 @@ fn main() ! render.RenderError
     worn := gpu.render_enlarged(here.scene, W, H, W, H)?
     seen := apart(unworn, worn)
     print("dyed cloth in the live mirror: {seen} pixels change {seen > 40}")
+
+    # So do clouds with volume, over the street and between its houses, and in
+    # the water that bends what lies under it.
+    mut clear := here
+    if c := here.scene.clouds
+        mut flat := c
+        flat.thick = 0.0
+        clear.scene.clouds = flat
+    around(mut gpu, clear, cut: true)?
+    unclouded := gpu.render_enlarged(here.scene, W, H, W, H)?
+    around(mut gpu, here, cut: true)?
+    in_car := apart(unclouded, worn)
+    print("clouds with volume in the live mirror: {in_car} pixels change {in_car > 20}")
+    for factor in [1.0, 1.5]
+        here.scene.shrink = factor
+        clear.scene.shrink = factor
+        there.scene.shrink = factor
+        # Enlarging sharpens, so small differences count for more there: about
+        # 7,700 without clouds.
+        most := if factor > 1.0 then 9500 else 4500
+        mut under := a
+        for _ in 0..5
+            under = gpu.render_enlarged(clear.scene, W, H, W, H)?
+        for _ in 0..5
+            a = gpu.render_enlarged(here.scene, W, H, W, H)?
+            b = cpu.render_enlarged(there.scene, W, H, W, H)?
+        shown := apart(a, under)
+        far := apart(a, b)
+        print("clouds with volume, shrink {factor}: {shown} pixels change {shown > 1000}, {far} differ {far < most}")
+    here.scene.shrink = 1.0
+    there.scene.shrink = 1.0
 
     # A side drawn between two frames changes nothing the frames keep, at
     # either size. The surroundings themselves stand still, so they too are as
