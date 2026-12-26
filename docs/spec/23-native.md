@@ -1318,10 +1318,16 @@ fn main()
 plus an offset: an index `i + c` where `c` is a constant, or a value that does not change in the loop, as
 `out[i] += w * vc[b + i]` has it, and where bounds-check versioning (native.bce.1) already left no check. The
 offset is added once per pass, in bytes, and the peeled iterations (native.vec.5) run with it. A list that is
-stored to is read at another offset, or at another counter, only when the two are known to be different lists
-(native.fwd.4), so a lane never meets an element that an earlier iteration of the scalar loop wrote. A `float`
+stored to is read, or stored to again, at another offset or at another counter only when the two are known to be
+different lists (native.fwd.4) or when the distance between the two places is safe, so a lane never meets an element
+that another iteration of the scalar loop touches first. The distance is the same on every pass, and safe when the
+access that comes first in the body is ahead of the later one or level with it (`a[i] = a[i + 1]`), or behind it by at
+least the elements of one pass of the vector loop. It is known when the program is compiled where it is a constant or a
+multiple of the loop's own bound (`y[o + k]` and `y[o + s + k]` for `k in 0..s`); otherwise up to four such distances
+are tested once in front of the loop, which runs as written when one of them is not safe. A `float`
 body may also use `a.mul_add(b, c)` (type.num.19): each lane is fused, as the scalar one is, so every result
-has the bits of the scalar loop. `AIL_OPT_OFF=vmap` turns both off. *(ADR 1329)*
+has the bits of the scalar loop. `AIL_OPT_OFF=vmap` turns both off, `AIL_OPT_OFF=vdist` the distances only.
+*(ADR 1329, ADR 1859)*
 
 ```ail rules=native.vec.8
 fn mix(mut out List[float], vc List[float], b int, w float)
@@ -1355,6 +1361,22 @@ fn conv2(a List[float], b List[float], wt List[float], w int) List[float]
 
 fn main()
     print(conv2([1.0, 2.0, 3.0], [0.5, 0.5, 0.5], [x.to_float() for x in 0..12], 3))
+```
+
+One list may be read and written at several places, as in a pass of a Fourier transform:
+
+```ail tool=perf,--explain,halves,FILE expect=elements rules=native.vec.8
+fn halves(mut y List[float], s int)
+    for k in 0..s
+        a := y[k]
+        b := y[s + k]
+        y[k] = a + b
+        y[s + k] = a - b
+
+fn main()
+    mut y := [x.to_float() for x in 0..12]
+    halves(mut y, 6)
+    print(y)
 ```
 
 **native.vec.9** — A counted loop from 0 with no bounds check left (native.bce.1) whose body reads byte `i` of two
