@@ -735,9 +735,6 @@ fn chan_pump(ch int)
         return
     seen := load64(ps + PS_PROG)
     while load64(ps + PS_PROG) == seen
-        # A cancelled task's receive gives up (conc.cancel.2); the caller sees the cancel.
-        if task_cancelled()
-            return
         if ps_reap(ps)
             return
         ps_check_deadline(ps)
@@ -933,13 +930,7 @@ fn ps_close(ps int)
 ## the child wrote stays readable from `out` and `err`.
 fn proc_wait_child(c int, at str) int
     ps := load64(load64(c + 8) + CH_SOURCE)
-    while true
-        if task_cancelled()
-            # std.proc.6: in a cancelled task the child is killed, then the wait fails.
-            proc_end_child(ps)
-            return proc_fail(str_at(load64(ps + PS_CMD)), "cancelled", at)
-        if ps_reap(ps)
-            break
+    while not ps_reap(ps)
         ps_check_deadline(ps)
         ps_round(ps, false, ps_poll_ms(ps))
     ps_close(ps)
@@ -953,17 +944,13 @@ fn proc_wait_child(c int, at str) int
 ## status (137 on Unix).
 fn proc_kill_child(c int) int
     ps := load64(load64(c + 8) + CH_SOURCE)
-    proc_end_child(ps)
-    ps_code(load64(ps + PS_STATUS))
-
-## End the child of `ps` at once if it still runs, reap it and close its pipes.
-fn proc_end_child(ps int)
     if load64(ps + PS_DONE) == 0
         mw_job_end(ps + PS_MW)
         proc_kill9(load64(ps + PS_PID))
     while not ps_reap(ps)
         ps_round(ps, false, 10)
     ps_close(ps)
+    ps_code(load64(ps + PS_STATUS))
 
 # ---- options (std.proc.11-15, ADR 1213) ----
 #

@@ -2217,22 +2217,26 @@ fn cache_entries(dir str) int
 fn Gate.build_cache(mut self, tmp str)
     root := repo_root()
     d := "{tmp}/build_cache"
-    backend := "{tmp}/build_cache_compiler"
+    own := "{tmp}/build_cache_root"
     cache := "{d}/cache"
     prog := "{d}/prog.ail"
-    # A private copy of the backend: the cache key covers every file of it.
-    sh_run("rm -rf {d} {backend}; mkdir -p {d}; cp -R {root}/compiler {backend}")
+    # A checkout of the suite's own: the key covers every `.ail` file of the compiler and std that `ail` stands beside, and
+    # native_misc's `ail test compiler/rt/rt.ail` keeps its hidden copy in this one's for a while, one more key.
+    sh_run("rm -rf {d} {own}; mkdir -p {d} {own}/.native {own}/tools/release; cp -R {root}/compiler {root}/std {own}/")
+    sh_run("cd {root} && cp tools/release/SEED_TAG {own}/tools/release/; for f in ail ail.ps1 ail.cmd; do [ ! -f $f ] || cp -p $f {own}/; done")
+    sh_run("cd {root}/.native && for f in ail ail.exe ail.src ail.stage seed.tag; do [ ! -f $f ] || cp -p $f {own}/.native/; done")
+    sh_run("find {own}/compiler {own}/std -name '.ail-test-*' -exec rm -f \{} +")
     fs.write_text(prog, "fn main()\n    print(\"one\")\n") else return
-    bin := bin_path(root)
-    f := build_with(bin, backend, cache, prog, "{d}/first", "")
+    bin := bin_path(own)
+    f := build_with(bin, cache, prog, "{d}/first", "")
     if f.status != 0
         self.red("build cache", "first build failed: {f.err}")
     if cache_entries(cache) != 1
         self.red("build cache", "a build is stored")
-    build_with(bin, backend, cache, prog, "{d}/second", "")
+    build_with(bin, cache, prog, "{d}/second", "")
     if cache_entries(cache) != 1
         self.red("build cache", "an unchanged program is a hit")
-    build_with(bin, backend, "{d}/nocache_cache", prog, "{d}/plain", "--no-cache")
+    build_with(bin, "{d}/nocache_cache", prog, "{d}/plain", "--no-cache")
     if cache_entries("{d}/nocache_cache") != 0
         self.red("build cache", "--no-cache stores nothing")
     same := sh_run("cmp -s {d}/first {d}/second")
@@ -2243,13 +2247,13 @@ fn Gate.build_cache(mut self, tmp str)
         self.red("build cache", "cached and uncached builds are not the same bytes")
     # A changed program, and a changed file beside it, are new entries.
     fs.write_text(prog, "fn main()\n    print(\"two\")\n") else return
-    build_with(bin, backend, cache, prog, "{d}/fresh", "")
+    build_with(bin, cache, prog, "{d}/fresh", "")
     if cache_entries(cache) != 2
         self.red("build cache", "a changed program is a new entry")
     if sh_run("cmp -s {d}/first {d}/fresh").status == 0
         self.red("build cache", "a changed program gave the same bytes")
     fs.write_text("{d}/other.ail", "fn unused() int\n    1\n") else return
-    build_with(bin, backend, cache, prog, "{d}/fresh", "")
+    build_with(bin, cache, prog, "{d}/fresh", "")
     if cache_entries(cache) != 3
         self.red("build cache", "any .ail file of the package is part of the key")
     # A module directory linked in from elsewhere is part of the key too: an edit behind the link is a new
@@ -2259,9 +2263,9 @@ fn Gate.build_cache(mut self, tmp str)
         fs.write_text("{d}/linked/lib/m/m.ail", "pub fn word() str\n    \"one\"\n") else return
         lprog := "{d}/linked/a/main.ail"
         fs.write_text(lprog, "use m\n\nfn main()\n    print(m.word())\n") else return
-        build_with(bin, backend, cache, lprog, "{d}/linked/one", "")
+        build_with(bin, cache, lprog, "{d}/linked/one", "")
         fs.write_text("{d}/linked/lib/m/m.ail", "pub fn word() str\n    \"two\"\n") else return
-        build_with(bin, backend, cache, lprog, "{d}/linked/two", "")
+        build_with(bin, cache, lprog, "{d}/linked/two", "")
         ran := sh_run("{d}/linked/two")
         if ran.out.trim() != "two"
             self.red(
@@ -2275,24 +2279,24 @@ fn Gate.build_cache(mut self, tmp str)
     fs.write_text("{d}/dep/lib/m/m.ail", "pub fn word() str\n    \"one\"\n") else return
     dprog := "{d}/dep/app/main.ail"
     fs.write_text(dprog, "use lib.m\n\nfn main()\n    print(m.word())\n") else return
-    build_with(bin, backend, cache, dprog, "{d}/dep/one", "")
+    build_with(bin, cache, dprog, "{d}/dep/one", "")
     fs.write_text("{d}/dep/lib/m/m.ail", "pub fn word() str\n    \"two\"\n") else return
-    build_with(bin, backend, cache, dprog, "{d}/dep/two", "")
+    build_with(bin, cache, dprog, "{d}/dep/two", "")
     if sh_run("{d}/dep/two").out.trim() != "two"
         self.red("build cache", "an edit in a `path` dependency gave the old executable")
-    self.gc_pick(d, bin, backend)
-    self.big_tree(d, bin, backend)
-    self.clock_back(d, bin, backend)
-    sh_run("rm -rf {d} {backend}")
+    self.gc_pick(d, bin)
+    self.big_tree(d, bin)
+    self.clock_back(d, bin)
+    sh_run("rm -rf {d} {own}")
 
 ## native.build.5 (#3197): in a full cache whose entries are all dated later than now, as after the clock stepped back, a
 ## build still finds the program it just stored.
-fn Gate.clock_back(mut self, d str, bin str, backend str)
+fn Gate.clock_back(mut self, d str, bin str)
     c := "{d}/ahead"
     cache := "{c}/cache"
     sh_run("mkdir -p {cache}; cd {cache} && for i in $(seq 1 70); do touch -t 203701010000 $(printf %064d $i); done")
     fs.write_text("{c}/main.ail", "fn main()\n    print(\"kept\")\n") else return
-    b := build_with(bin, backend, cache, "{c}/main.ail", "{c}/out", "")
+    b := build_with(bin, cache, "{c}/main.ail", "{c}/out", "")
     if b.status != 0 or sh_run("{c}/out").out.trim() != "kept"
         self.red("build cache", "a full cache dated ahead of the clock lost the new entry: {b.err}")
     if sh_run("ls {cache} | grep -vc ^00000000").out.trim() != "1"
@@ -2300,7 +2304,7 @@ fn Gate.clock_back(mut self, d str, bin str, backend str)
 
 ## native.build.5 (#2502): a program beside large trees builds without hashing them. A directory no module can be
 ## in (`.git`, `not-a-module`) is not part of the key; a tree over 4,000 files builds and is not cached.
-fn Gate.big_tree(mut self, d str, bin str, backend str)
+fn Gate.big_tree(mut self, d str, bin str)
     b := "{d}/big"
     cache := "{b}/cache"
     sh_run("mkdir -p {b}/app/.git {b}/app/not-a-module {b}/huge/sub")
@@ -2309,19 +2313,19 @@ fn Gate.big_tree(mut self, d str, bin str, backend str)
     prog := "fn main()\n    print(\"big\")\n"
     fs.write_text("{b}/app/main.ail", prog) else return
     fs.write_text("{b}/huge/main.ail", prog) else return
-    one := build_with(bin, backend, cache, "{b}/app/main.ail", "{b}/app-one", "")
+    one := build_with(bin, cache, "{b}/app/main.ail", "{b}/app-one", "")
     if one.status != 0 or sh_run("{b}/app-one").out.trim() != "big"
         self.red("build cache big tree", "a program beside skipped directories: {one.err}")
     if cache_entries(cache) != 1
         self.red("build cache big tree", "directories no module can be in don't stop the cache")
     fs.write_text("{b}/app/not-a-module/1.ail", "x") else return
-    build_with(bin, backend, cache, "{b}/app/main.ail", "{b}/app-two", "")
+    build_with(bin, cache, "{b}/app/main.ail", "{b}/app-two", "")
     if cache_entries(cache) != 1
         self.red(
             "build cache big tree",
             "a file under a directory no module can be in changed the key",
         )
-    huge := build_with(bin, backend, cache, "{b}/huge/main.ail", "{b}/huge-one", "")
+    huge := build_with(bin, cache, "{b}/huge/main.ail", "{b}/huge-one", "")
     if huge.status != 0 or sh_run("{b}/huge-one").out.trim() != "big"
         self.red("build cache big tree", "a program in a tree over 4,000 files: {huge.err}")
     if cache_entries(cache) != 1
@@ -2329,7 +2333,7 @@ fn Gate.big_tree(mut self, d str, bin str, backend str)
 
 ## mem.gc.11, mod.pkg.13: a program that listens gets the low-pause collector, others the default one; `--gc` and the
 ## root `ail.pkg` key override it, and the flag wins. Each choice is seen in the executable's bytes.
-fn Gate.gc_pick(mut self, d str, bin str, backend str)
+fn Gate.gc_pick(mut self, d str, bin str)
     g := "{d}/gc"
     cache := "{g}/cache"
     sh_run("mkdir -p {g}/app")
@@ -2339,7 +2343,7 @@ fn Gate.gc_pick(mut self, d str, bin str, backend str)
     for prog in ["batch", "serve"]
         for mode in ["", "default", "low-pause"]
             flag := if mode == "" then "" else "--gc {mode}"
-            b := build_with(bin, backend, cache, "{g}/{prog}.ail", "{g}/{prog}-{mode}", flag)
+            b := build_with(bin, cache, "{g}/{prog}.ail", "{g}/{prog}-{mode}", flag)
             if b.status != 0
                 self.red("gc choice", "{prog} {flag}: {b.err}")
                 return
@@ -2358,12 +2362,12 @@ fn Gate.gc_pick(mut self, d str, bin str, backend str)
     fs.write_text("{g}/app/main.ail", serve) else return
     fs.write_text("{g}/app/ail.pkg", "package app gc default\n") else return
     # The key, the flag over it, and the key taken away: a changed `ail.pkg` is a new cache entry.
-    build_with(bin, backend, cache, "{g}/app", "{g}/app-key", "")
-    build_with(bin, backend, cache, "{g}/app", "{g}/app-default", "--gc default")
-    build_with(bin, backend, cache, "{g}/app", "{g}/app-flag", "--gc low-pause")
+    build_with(bin, cache, "{g}/app", "{g}/app-key", "")
+    build_with(bin, cache, "{g}/app", "{g}/app-default", "--gc default")
+    build_with(bin, cache, "{g}/app", "{g}/app-flag", "--gc low-pause")
     fs.write_text("{g}/app/ail.pkg", "package app\n") else return
-    build_with(bin, backend, cache, "{g}/app", "{g}/app-auto", "")
-    build_with(bin, backend, cache, "{g}/app", "{g}/app-low", "--gc low-pause")
+    build_with(bin, cache, "{g}/app", "{g}/app-auto", "")
+    build_with(bin, cache, "{g}/app", "{g}/app-low", "--gc low-pause")
     if not gc_same(g, "app-key", "app-default") or gc_same(g, "app-key", "app-auto")
         self.red(
             "gc choice",
@@ -2371,15 +2375,15 @@ fn Gate.gc_pick(mut self, d str, bin str, backend str)
         )
     if not gc_same(g, "app-flag", "app-low")
         self.red("gc choice", "`--gc` wins over the `ail.pkg` key")
-    bad := build_with(bin, backend, cache, "{g}/batch.ail", "{g}/bad", "--gc fast")
+    bad := build_with(bin, cache, "{g}/batch.ail", "{g}/bad", "--gc fast")
     if bad.status != 2
         self.red("gc choice", "`--gc fast` exits 2, not {bad.status}")
 
 fn gc_same(g str, a str, b str) bool
     sh_run("cmp -s {g}/{a} {g}/{b}").status == 0
 
-fn build_with(bin str, backend str, cache str, prog str, out str, extra str) proc.Output
-    sh_run("env -u AIL_NO_CACHE AIL_CACHE_DIR={cache} AIL_COMPILER={backend} {bin} build {prog} -o {out} {extra}")
+fn build_with(bin str, cache str, prog str, out str, extra str) proc.Output
+    sh_run("env -u AIL_NO_CACHE AIL_NATIVE_FRESH=1 AIL_CACHE_DIR={cache} {bin} build {prog} -o {out} {extra}")
 
 ## `ail api --locals/--type/--refs` (api_queries.rs, ported; api.loc, api.type, api.refs, api.pkg).
 fn Gate.api_queries(mut self, tmp str)

@@ -445,6 +445,14 @@ next in `msvcrt.dll`. Any other name is tried as `NAME.dll`, then
 `libNAME.dll`. A library or symbol that can't be found traps with `ffi.load.1`
 or `ffi.load.2`. *(ADR 0431, ADR 0004, ADR 0980, ADR 1031)*
 
+**ffi.load.4** — A C function MAY be called from any thread AIL started, and from
+several at once: the main thread, a task's, and the threads a loop is spread
+over. Each such thread has its own C-library thread state (`errno`, the
+allocator's per-thread cache, thread-local variables), and threads that meet in
+a function's first call bind it once. Whether the C function itself may run on
+several threads at once is the library's own rule, as it is for a C caller.
+*(ADR 1787)*
+
 ## Linking (Linux)
 
 **ffi.link.1** — On Linux, a program that declares or imports no C functions

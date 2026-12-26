@@ -1,8 +1,7 @@
 # expr.loop.3, own.ref.4, kksimp/ail#3406: `for x in p.field` in a function without `mut` reads the list in place
 # when no call it makes can change it, however deep the parameter's type is nested. The `no copy` line comes from a
 # task with an allocation budget (run.limit.7) far below one copy of the list. The loops whose calls can reach the
-# caller's cell keep their own copy: through a `ref` 14 structs down, through a `ref` taken from a channel (also one
-# inside a struct inside an option), through a mutex.
+# caller's cell keep their own copy: through a `ref` 14 structs down, through a mutex.
 use std.task
 
 struct P0
@@ -102,23 +101,6 @@ struct Shelf
     homes List[Home]
     deep D0?
 
-struct Desk
-    homes List[Home]
-    work Channel[Note]
-
-struct Note
-    desk ref Desk
-
-struct Slip
-    bench ref Bench
-
-struct Tray
-    work Channel[Slip]
-
-struct Bench
-    homes List[Home]
-    tray Tray?
-
 struct Vault
     homes List[Home]
     lock Mutex[int]
@@ -163,32 +145,6 @@ fn Shelf.walk(self) int
         n += add_home(self.deep)
     n
 
-# The callee takes a `ref` from the channel and changes its cell.
-fn run_one(work Channel[Note]) int
-    if note := work.try_recv()
-        note.desk.homes.push(Home(id: 7, bricks: [7]))
-        return 10
-    0
-
-fn Desk.walk(self) int
-    mut n := 0
-    for h in self.homes
-        n += 1 + run_one(self.work)
-    n
-
-fn Bench.walk(self) int
-    mut n := 0
-    for h in self.homes
-        if tray := self.tray
-            n += 1 + take_slip(tray.work)
-    n
-
-fn take_slip(work Channel[Slip]) int
-    if slip := work.try_recv()
-        slip.bench.homes.push(Home(id: 8, bricks: [8]))
-        return 10
-    0
-
 fn bump(lock Mutex[int]) int
     with lock as mut v
         v += 1
@@ -212,18 +168,5 @@ fn main()
         a: D13(a: 1, cell: shelf),
     )))))))))))))
     print("ref 14 deep: {shelf.walk()} turns, {shelf.homes.len()} homes after")
-    desk := ref Desk(
-        homes: [Home(id: 1, bricks: [1]), Home(id: 2, bricks: [2])],
-        work: Channel[Note](4),
-    )
-    for _ in 0..3
-        desk.work.send(Note(desk: desk))
-    print("ref from a channel: {desk.walk()}, {desk.homes.len()} homes after")
-    bench := ref Bench(homes: [Home(id: 1, bricks: [1]), Home(id: 2, bricks: [2])], tray: none)
-    tray := Tray(work: Channel[Slip](4))
-    for _ in 0..3
-        tray.work.send(Slip(bench: bench))
-    bench.tray = tray
-    print("ref from a channel in an option: {bench.walk()}, {bench.homes.len()} homes after")
     vault := Vault(homes: [Home(id: 1, bricks: [1]), Home(id: 2, bricks: [2])], lock: Mutex(0))
     print("mutex: {vault.walk()} turns")

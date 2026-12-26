@@ -388,33 +388,6 @@ fn Checker.ct_const_4(mut self, at ast.Pos, message str)
         "a constant is shared by the whole program; make the value inside a function",
     )
 
-## Whether a value of type `t` can hold a `ref` cell: a `ref`, or a collection,
-## optional, result, struct or enum that holds one, or an `any Trait` that
-## some implementing type makes hold one (own.ref.2, ct.const.4).
-@allow("expr.match.3") fn Checker.holds_ref(self, t Ty, depth int) bool
-    if depth > 6
-        return false
-    match t
-        RefOf(_) => true
-        AnyOf(tr) => self.any_holds_ref(tr, depth)
-        ListOf(x) => self.holds_ref(x, depth + 1)
-        SetOf(x) => self.holds_ref(x, depth + 1)
-        Opt(x) => self.holds_ref(x, depth + 1)
-        Res(x, _) => self.holds_ref(x, depth + 1)
-        MapOf(k, v) => self.holds_ref(k, depth + 1) or self.holds_ref(v, depth + 1)
-        Struct(i, _) =>
-            for f in field_types[i]
-                if self.holds_ref(f, depth + 1)
-                    return true
-            false
-        Enum(i, _) =>
-            for vs in variant_types[i]
-                for f in vs
-                    if self.holds_ref(f, depth + 1)
-                        return true
-            false
-        _ => false
-
 ## The type of a variant of enum `e` that carries no data. Its type
 ## arguments are `explicit`, or come from the expected type (gen.infer.1).
 fn Checker.enum_value(mut self, e int, explicit List[Ty]?, expect Ty?, at ast.Pos, variant str) Ty

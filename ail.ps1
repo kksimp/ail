@@ -291,6 +291,7 @@ if ($route) {
     $srcNow = ''
     function Src-Stamp {
         $lines = Get-ChildItem -Recurse -File -Filter *.ail -Path (Join-Path $root 'compiler'), (Join-Path $root 'std') -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notlike '.*' } |
             Sort-Object FullName | ForEach-Object { "$($_.FullName.Substring($root.Length))|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" }
         $sha = [System.Security.Cryptography.SHA256]::Create()
         $bytes = [System.Text.Encoding]::UTF8.GetBytes(($lines -join "`n"))
@@ -304,7 +305,7 @@ if ($route) {
             # A CLI from before the hash was kept: the file times decide once, and a CLI they pass gets its hash.
             $t = (Get-Item $native).LastWriteTimeUtc
             $newer = Get-ChildItem -Recurse -File -Filter *.ail -Path (Join-Path $root 'compiler'), (Join-Path $root 'std') -ErrorAction SilentlyContinue |
-                Where-Object { $_.LastWriteTimeUtc -gt $t } | Select-Object -First 1
+                Where-Object { $_.Name -notlike '.*' -and $_.LastWriteTimeUtc -gt $t } | Select-Object -First 1
             if ($newer) { $stale = $true } elseif (-not $stale) { Set-Content -NoNewline -Encoding ascii $srcFile $srcNow }
         }
     }
