@@ -525,7 +525,9 @@ there is the last frame the GPU finished, one behind, and `none` after the first
 frame. On macOS a view's surface must not be shown before its frame is drawn,
 so a frame is given to the GPU by one `show` and shown at the host's next
 answer, one refresh later, when `tick` has waited for it; the first frame, and
-any frame while no surface is on screen, is waited for as before. That is one
+any frame while no surface is on screen, is waited for as before. Replacing
+or removing a mesh or texture there does not wait for that frame: the GPU keeps
+what a frame under way draws with until it is done. That is one
 refresh more between a `show` and its picture where the program's work and the
 GPU's would have fitted one refresh together, and twice the frame rate where
 they would not. The ops drawn over the view are then one frame newer than the
