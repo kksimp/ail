@@ -1,0 +1,88 @@
+## How long pictures take to pack in blocks (std.gfx3d.110) and how far the
+## blocks are from the picture, slow and quick: cloth with a weave, a print of
+## hard edges, a cut's light and dirt, a leaf with holes, and noise.
+##
+## packs [SIDE] [ROUNDS]
+use std.gfx3d
+use std.gfx3d.bc
+use std.image
+use std.env
+use std.time
+
+fn made(side int, at fn(int, int) int) image.Image
+    mut px := List[u8]()
+    px.reserve(side * side * 4)
+    for y in 0..side
+        for x in 0..side
+            rgba := at(x, y)
+            for shift in [24, 16, 8, 0]
+                px.push(((rgba >> shift) & 255).to_u8())
+    image.Image(width: side, height: side, pixels: bytes.from_list(px))
+
+fn rgba(r int, g int, b int, a int) int
+    (r.max(0).min(255) << 24) | (g.max(0).min(255) << 16) | (b.max(0).min(255) << 8) | a
+
+fn fold(x int, y int) int
+    ((x.to_float() / 37.0).sin() * 40.0 + (y.to_float() / 91.0 + x.to_float() / 53.0).cos() * 30.0).to_int()
+
+fn hash(x int, y int) int
+    n := (x * 374761393 + y * 668265263) & 0xffffffff
+    m := ((n ^ (n >> 13)) * 1274126177) & 0xffffffff
+    (m ^ (m >> 16)) & 255
+
+fn cloth(x int, y int) int
+    lit := 170 + fold(x, y) + (if (x + y) % 4 < 2 then 6 else -6) + hash(x, y) % 9
+    rgba(lit * 176 / 255, lit * 60 / 255, lit * 40 / 255, 255)
+
+fn print_(x int, y int) int
+    lit := 170 + fold(x, y)
+    if (x / 11 + y / 7) % 5 == 0 then rgba(lit, lit * 9 / 10, lit / 3, 255) else rgba(
+        lit / 5,
+        lit / 3,
+        lit * 3 / 4,
+        255,
+    )
+
+fn cut(x int, y int) int
+    dirt := (y % 512 - 380) * 2 + hash(x / 3, y / 3) % 40
+    hole := (x % 256 - 128) * (x % 256 - 128) + (y % 256 - 128) * (y % 256 - 128) < 400
+    rgba(
+        128 + fold(x, y) + hash(x, y) % 9,
+        if y % 512 > 360 then dirt else 0,
+        0,
+        if hole then 0 else 255,
+    )
+
+fn leaf(x int, y int) int
+    dx := x % 64 - 32
+    dy := y % 64 - 32
+    rgba(60 + dx, 120 + fold(x, y), 40, ((900 - dx * dx - dy * dy * 2) * 2 + 128).max(0).min(255))
+
+fn noise(x int, y int) int
+    rgba(hash(x, y), hash(y + 7, x), hash(x + y, x), 255)
+
+## The noise the blocks add, in decibels: 10 log10(255^2 / mean square).
+fn quality(a bytes, b bytes) float
+    mut sum := 0
+    for i in 0..a.len()
+        d := a[i].to_int() - b[i].to_int()
+        sum += d * d
+    if sum == 0
+        return 99.0
+    (65025.0 * a.len().to_float() / sum.to_float()).ln() / 10.0.ln() * 10.0
+
+fn main()
+    words := env.args()
+    side := (words.get(0) else "").to_int() else 1024
+    rounds := (words.get(1) else "").to_int() else 3
+    for name, at in {"cloth": cloth, "print": print_, "cut": cut, "leaf": leaf, "noise": noise}
+        plain := gfx3d.texture(made(side, at))
+        for quick in [false, true]
+            mut best := 1000000.0
+            mut packed := plain
+            for _ in 0..(if quick then rounds else 1)
+                start := time.mono_ns()
+                packed = gfx3d.packed(plain, gfx3d.BC7, quick: quick)
+                best = best.min((time.mono_ns() - start).to_float() / 1000000.0)
+            back := gfx3d.unpacked(packed)
+            print("{name} {if quick then "quick" else "slow"}: {best:.1} ms with its sizes, {quality(plain.levels[0].pixels, back.levels[0].pixels):.2} dB")

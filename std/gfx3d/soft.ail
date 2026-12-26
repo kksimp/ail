@@ -274,14 +274,17 @@ fn smoothed(img image.Image, u float, v float) gfx3d.Vec3
 ## `tex` at `u`, `v`, between the two copies nearest in size to `level`
 ## (std.gfx3d.17).
 fn sample(tex gfx3d.Texture, u float, v float, level float) gfx3d.Vec3
-    last := tex.levels.len() - 1
+    sample_of(tex.levels, u, v, level)
+
+fn sample_of(levels List[image.Image], u float, v float, level float) gfx3d.Vec3
+    last := levels.len() - 1
     at := if level > 0.0 then level.min(last.to_float()) else 0.0
     below := at.to_int()
-    near := smoothed(tex.levels[below], u, v)
+    near := smoothed(levels[below], u, v)
     share := at - below.to_float()
     if share == 0.0
         return near
-    near.times(1.0 - share).plus(smoothed(tex.levels[below + 1], u, v).times(share))
+    near.times(1.0 - share).plus(smoothed(levels[below + 1], u, v).times(share))
 
 ## The pixel of side `side` of an environment's copy `level` nearest to the
 ## place `x`, `y` in pixels, which may lie just past the side's edge: then it is
@@ -742,16 +745,7 @@ fn shade(
                 if level
                     back.y = back.y.abs()
                 reach := glass[16] * unit.dot(sight)
-                found, much := if over then marched(
-                    glass,
-                    glass_px,
-                    behind,
-                    at,
-                    back,
-                    start,
-                    reach,
-                    now: water,
-                ) else marched(
+                found, much := if over then marched(glass, glass_px, behind, at, back, start, reach, now: water) else marched(
                     glass,
                     glass_px,
                     glass_depth,
@@ -1137,11 +1131,24 @@ fn level_of(wide float) float
 ## Where on the texture a pixel is, and which size of copy to read: how far the
 ## place moves to the next pixel right and down.
 fn placed(tex gfx3d.Texture, a Dot, b Dot, c Dot, area float, x float, y float)(float, float, float)
+    placed_on(tex.levels[0].width, tex.levels[0].height, a, b, c, area, x, y)
+
+## The same for a texture `wide` by `tall` pixels.
+fn placed_on(
+    wide int,
+    tall int,
+    a Dot,
+    b Dot,
+    c Dot,
+    area float,
+    x float,
+    y float,
+)(float, float, float)
     u, v := mapped(a, b, c, area, x, y)
     ur, vr := mapped(a, b, c, area, x + 1.0, y)
     ud, vd := mapped(a, b, c, area, x, y + 1.0)
-    w := tex.levels[0].width.to_float()
-    h := tex.levels[0].height.to_float()
+    w := wide.to_float()
+    h := tall.to_float()
     right := (ur - u) * w * ((ur - u) * w) + (vr - v) * h * ((vr - v) * h)
     down := (ud - u) * w * ((ud - u) * w) + (vd - v) * h * ((vd - v) * h)
     (u, v, level_of(right.max(down)))
@@ -1175,6 +1182,57 @@ fn textured(tex gfx3d.Texture, a Dot, b Dot, c Dot, area float, x float, y float
         t := (i.to_float() + 0.5) / reads.to_float() - 0.5
         sum = sum.plus(sample(tex, u + du * t, v + dv * t, level))
     sum.times(1.0 / reads.to_float())
+
+## The cloth `cut` in the colors of its row `row` at a pixel (std.gfx3d.142): as a
+## dyed picture's two nearest sizes would look, of which the largest is not
+## kept but worked out here. Its four nearest slots are looked up first and
+## their colors blended.
+fn dyed(cut gfx3d.Texture, row int, a Dot, b Dot, c Dot, area float, x float, y float) gfx3d.Vec3
+    held := cut.dyes else return textured(cut, a, b, c, area, x, y)
+    u, v, level := placed(cut, a, b, c, area, x, y)
+    far := if level > 0.0 then sample_of(
+        held.far[row],
+        u,
+        v,
+        level - 1.0,
+    ) else gfx3d.v3(0.0, 0.0, 0.0)
+    if level >= 1.0
+        return far
+    wide := cut.levels[0].width
+    tall := cut.levels[0].height
+    px := (u - u.floor()) * wide.to_float() - 0.5
+    py := (v - v.floor()) * tall.to_float() - 0.5
+    left := px.floor()
+    top := py.floor()
+    mut dye := gfx3d.v3(0.0, 0.0, 0.0)
+    # How much of it is cloth in a slot, not `gfx3d.DYE_FIXED`.
+    mut much := 0.0
+    for k in 0..4
+        i := (left.to_int() + k % 2 + wide) % wide
+        j := (top.to_int() + k / 2 + tall) % tall
+        slot := held.slots[j * wide + i].to_int()
+        share := (if k % 2 == 0 then 1.0 - (px - left) else px - left)
+            * (if k / 2 == 0 then 1.0 - (py - top) else py - top)
+        if slot < gfx3d.DYE_SLOTS
+            dye = dye.plus(rgb_of(held.colors[row * gfx3d.DYE_SLOTS + slot]).times(share))
+            much += share
+    fixed := if much < 0.9999 then sample_of(
+        held.far[row],
+        u,
+        v,
+        (level - 1.0).max(0.0),
+    ) else gfx3d.v3(0.0, 0.0, 0.0)
+    if much < 0.0001
+        return fixed
+    near := gfx3d
+        .dyed_tint(
+            dye.times(1.0 / much),
+            smoothed(cut.levels[0], u, v),
+            rgb_of(held.colors[row * gfx3d.DYE_SLOTS + gfx3d.DYE_SLOTS - 1]),
+        )
+        .times(much)
+        .plus(fixed.times(1.0 - much))
+    near.times(1.0 - level).plus(far.times(level))
 
 ## The layers of `ground` at a pixel, mixed by the red, green, blue and alpha of
 ## `weights` (evenly without one): each layer weighs its weight times its alpha,
@@ -1398,7 +1456,16 @@ fn fill_triangle(
                             continue
                     elif edge_alpha < item.cutoff
                         continue
-                tint = textured(picture, ta, tb, tc, area, cx, cy)
+                tint = if row := item.dye_row then dyed(
+                    picture,
+                    row,
+                    ta,
+                    tb,
+                    tc,
+                    area,
+                    cx,
+                    cy,
+                ) else textured(picture, ta, tb, tc, area, cx, cy)
                 if patches > 0.0
                     # The same picture `PATCH_SPAN` times larger (std.gfx3d.66).
                     mut wide := [ta, tb, tc]
@@ -2582,7 +2649,7 @@ pub fn draw_deep(
             maps := surface(
                 normals,
                 roughness,
-                picture_of(textures, item.emissive),
+                if item.dye_row == none then picture_of(textures, item.emissive) else none,
                 if soft == none then picture_of(textures, item.layers) else none,
                 picture_of(textures, item.weights),
                 item.tile,

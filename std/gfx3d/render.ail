@@ -223,7 +223,28 @@ fn bare(tex gfx3d.Texture) gfx3d.Texture
     if tex.cube
         return tex
     dot := image.Image(width: 1, height: 1, pixels: b"\xff\xff\xff\xff")
-    gfx3d.Texture(levels: [dot], anisotropy: tex.anisotropy, more: [[dot] for _ in tex.more])
+    # Of dyes what a row added later needs (`add_dye_row`): the colors, how large
+    # the far pictures are and how they are packed.
+    mut held := none
+    if dyes := tex.dyes
+        sizes := [
+            image.Image(width: level.width, height: level.height, pixels: b"")
+            for level in dyes.far[0]
+        ]
+        held = gfx3d.Dyes(
+            slots: b"",
+            colors: dyes.colors,
+            far: [sizes for _ in dyes.far],
+            room: dyes.room,
+            cut: dyes.cut,
+        )
+    gfx3d.Texture(
+        levels: [dot],
+        anisotropy: tex.anisotropy,
+        more: [[dot] for _ in tex.more],
+        dyes: held,
+        blocks: if held == none then 0 else tex.blocks,
+    )
 
 ## From now on keeps in main memory only what `pick` and the frames themselves
 ## read of each mesh and texture that a GPU has: a mesh's points, triangles,
@@ -348,6 +369,73 @@ pub fn Renderer.add_layers(mut self, images List[image.Image], anisotropy int = 
     requires images.all(|i| i.width == images[0].width and i.height == images[0].height)
     self.textures.push(gfx3d.layered(images, anisotropy: anisotropy))
     self.textures.len() - 1
+
+## Keeps one cut of cloth with its rows of colors and returns the handle an
+## `Instance.texture` names it by; `Instance.dye_row` says which row the item
+## wears (std.gfx3d.142). `gfx3d.dyed` says what the pictures and `rows` are. One
+## picture and a row of colors for each outfit stand in for a whole picture of
+## every outfit. A cut made ahead or packed goes to `add_prepared`.
+##
+##     coat := r.add_dyes(picture, slots, [[0x7a1f1f, 0xd8c890], [0x1f3a7a, 0xc0c0c0]])?
+##     gfx3d.Instance(mesh: body, at: at, color: 0xffffff, texture: coat, dye_row: 1)
+pub fn Renderer.add_dyes(
+    mut self,
+    picture image.Image,
+    slots image.Image,
+    rows List[List[int]],
+    over image.Image? = none,
+    anisotropy int = 1,
+    room int = 0,
+) int ! RenderError
+    self.add_prepared(gfx3d.dyed(
+        picture,
+        slots,
+        rows,
+        over: over,
+        anisotropy: anisotropy,
+        room: room,
+    ))?
+
+## Adds `row`, made by `Texture.dye_row` of the texture that `handle` names, to its
+## dyes and gives the number items wear it by from the next frame on
+## (std.gfx3d.142). Only that row goes to the card, with the next frame and
+## without a wait, which needs a place there: `room` of `gfx3d.dyed`. Without one
+## it fails, and `update_prepared` hands the whole texture over again.
+pub fn Renderer.add_dye_row(mut self, handle int, row gfx3d.DyeRow) int ! RenderError
+    requires handle >= 0 and handle < self.textures.len()
+    if self.gone.contains(handle)
+        return RenderError(why: "std.gfx3d.30: texture {handle} was removed")
+    given := if self.reads_blocks() then row else gfx3d.unpacked_row(row)
+    if why := self.textures[handle].dye_row_fault(given)
+        return RenderError(why: "std.gfx3d.142: {why}")
+    dyes := self.textures[handle].dyes else return RenderError(why: "std.gfx3d.142: the texture has no dyes")
+    if dyes.room < 1
+        return RenderError(why: "std.gfx3d.142: no room for another row: give `dyed` more `room`")
+    kept := if handle < self.bared then gfx3d.DyeRow(colors: given.colors, far: [
+        image.Image(width: one.width, height: one.height, pixels: b"")
+        for one in given.far
+    ]) else given
+    mut grown := dyes
+    grown.colors.extend(kept.colors)
+    grown.far.push(kept.far)
+    grown.room -= 1
+    number := grown.far.len() - 1
+    mut failed := ""
+    if gpu := self.gpu
+        mut device := gpu
+        device.add_dye_row(handle, number, given, grown.palette())
+        self.gpu = device
+    if found := self.vk
+        mut other := found
+        # Nothing leaves before the device is back: that would copy it.
+        other.add_dye_row(handle, number, given) else err
+            failed = err.why
+        self.vk = other
+    if failed != ""
+        return RenderError(why: failed)
+    # Only a row the card took is one.
+    self.textures[handle].dyes = grown
+    number
 
 ## Keeps six square pictures of one size as surroundings and returns the handle
 ## a `Scene.environment` names them by (std.gfx3d.50).
@@ -617,8 +705,29 @@ pub fn Renderer.update_texture(mut self, handle int, img image.Image) ! RenderEr
 pub fn Renderer.add_prepared(mut self, tex gfx3d.Texture) int ! RenderError
     if why := tex.fault()
         return RenderError(why: "std.gfx3d.51: {why}")
+    if tex.dyes != none
+        self.dyes_ready()?
     self.textures.push(self.readable(tex))
     self.textures.len() - 1
+
+## Makes what a GPU draws dyed cloth with (std.gfx3d.142), for the first dyes.
+fn Renderer.dyes_ready(mut self) ! RenderError
+    if found := self.vk
+        mut other := found
+        mut why := ""
+        other.dyes_ready() else err
+            why = err.why
+        self.vk = other
+        if why != ""
+            return RenderError(why: why)
+    if gpu := self.gpu
+        mut device := gpu
+        mut why := ""
+        device.dyes_ready() else err
+            why = err.why
+        self.gpu = device
+        if why != ""
+            return RenderError(why: why)
 
 ## Whether textures in blocks go to the GPU as they are (std.gfx3d.110): a Mac
 ## or a card that reads BC7 and BC5, and `AIL_3D_BC=0` not set. Otherwise they
@@ -641,6 +750,8 @@ pub fn Renderer.update_prepared(mut self, handle int, tex gfx3d.Texture) ! Rende
         return RenderError(why: "std.gfx3d.30: texture {handle} was removed")
     if why := tex.fault()
         return RenderError(why: "std.gfx3d.51: {why}")
+    if tex.dyes != none
+        self.dyes_ready()?
     if (self.textures[handle].more.len() > 0) != (tex.more.len() > 0)
         return RenderError(why: "std.gfx3d.51: layers replace only layers, and a single picture only a single picture")
     self.put_texture(handle, self.readable(tex))?
@@ -705,6 +816,26 @@ fn Renderer.fit_layers(self, mut item gfx3d.Instance) bool
             item.weights = none
             changed = true
     changed
+
+## Whether `item` can wear the row it names: its `texture` has it, and
+## nothing else gives the item its color.
+fn Renderer.dresses(self, item gfx3d.Instance, row int) bool
+    t := item.texture else return false
+    if t < 0 or t >= self.textures.len() or self.gone.contains(t)
+        return false
+    held := self.textures[t].dyes else return false
+    row >= 0
+        and row < held.far.len()
+        and item.layers == none
+        and item.shader == none
+        and item.veil == none
+        and self.wears_dyes()
+
+## Whether this renderer draws dyed cloth: all but a card that binds only four
+## sets at once.
+fn Renderer.wears_dyes(self) bool
+    found := self.vk else return true
+    found.wears_dyes()
 
 fn Renderer.holds_layers(self, handle int) bool
     handle >= 0 and handle < self.textures.len() and self.textures[handle].more.len() > 0
@@ -811,7 +942,7 @@ fn Renderer.changes(mut self, scene gfx3d.Scene) bool
     # With nothing removed and no layers or surroundings held, only an item's
     # own layers or shader can be wrong.
     if self.gone.len() == 0 and not self.textures.any(|t| t.more.len() > 0)
-        return scene.items.any(|i| (i.layers != none or i.shader != none) and self.misfit(i))
+        return scene.items.any(|i| (i.layers != none or i.shader != none or i.dye_row != none) and self.misfit(i))
     scene.items.any(|i| self.misfit(i))
 
 ## Whether the texture `handle` cannot be a plain picture: removed, or layers
@@ -852,6 +983,9 @@ fn Renderer.misfit(self, item gfx3d.Instance) bool
     if t := item.weights
         if self.unfit(t)
             return true
+    if row := item.dye_row
+        if not self.dresses(item, row)
+            return true
     false
 
 ## Whether `handle` is one of `add_environment` that is still there.
@@ -886,7 +1020,8 @@ fn Renderer.clean(self, mut shown gfx3d.Scene)
             shown.reflections = none
     layering := shown.items.any(|i| i.layers != none) or self.textures.any(|t| t.more.len() > 0)
     shading := shown.items.any(|i| i.shader != none)
-    if self.gone.len() == 0 and not layering and not shading
+    dyeing := shown.items.any(|i| i.dye_row != none)
+    if self.gone.len() == 0 and not layering and not shading and not dyeing
         return
     for i in 0..shown.particles.len()
         mut group := shown.particles[i]
@@ -927,6 +1062,10 @@ fn Renderer.clean(self, mut shown gfx3d.Scene)
         if t := item.weights
             if self.gone.contains(t)
                 item.weights = none
+                changed = true
+        if row := item.dye_row
+            if not self.dresses(item, row)
+                item.dye_row = none
                 changed = true
         if changed
             shown.items[i] = item

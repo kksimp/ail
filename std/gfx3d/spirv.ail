@@ -734,6 +734,7 @@ pub fn lit_fragment_words(
     extras int = 0,
     veiled bool = false,
     fringed bool = false,
+    dyed bool = false,
 ) List[int]
     mesh_fragment(
         true,
@@ -746,6 +747,7 @@ pub fn lit_fragment_words(
         # A material mirrors what is around it (std.gfx3d.81).
         extras: (if (extras & gfx3d.EXTRA_MATERIAL) != 0 then extras | gfx3d.EXTRA_MIRROR else extras),
         veiled: veiled,
+        dyed: dyed,
     )
 
 fn mesh_fragment(
@@ -758,6 +760,7 @@ fn mesh_fragment(
     extras int = 0,
     veiled bool = false,
     fringed bool = false,
+    dyed bool = false,
 ) List[int]
     mut m := Module(words: [], next: 1)
     entry := m.id()
@@ -768,8 +771,9 @@ fn mesh_fragment(
     in_v3 := m.id()
     out_v4_t := m.id()
     m.op(17, [1])
-    if lit and (extras & gfx3d.EXTRA_RELIEF) != 0 and not veiled and not layered
-        # ImageQuery, for the size of the picture of heights (std.gfx3d.125).
+    if dyed or (lit and (extras & gfx3d.EXTRA_RELIEF) != 0 and not veiled and not layered)
+        # ImageQuery, for the size of the picture of heights (std.gfx3d.125)
+        # and of a dyed one (std.gfx3d.142).
         m.op(17, [50])
     # OpExtInstImport "GLSL.std.450".
     m.op(11, [glsl, 0x4C534C47, 0x6474732E, 0x3035342E, 0])
@@ -854,6 +858,7 @@ fn mesh_fragment(
     mirrors := (extras & (gfx3d.EXTRA_WET + gfx3d.EXTRA_SKY)) != 0
     probing := lit and (extras & gfx3d.EXTRA_PROBES) != 0
     probed := probed_ids(mut m)
+    dyer := dyer_ids(mut m)
     bumps := m.id()
     rough := m.id()
     given_off := m.id()
@@ -1013,6 +1018,11 @@ fn mesh_fragment(
         # The emissive map: binding 0 of set 4.
         m.op(71, [given_off, 34, 4])
         m.op(71, [given_off, 33, 0])
+    if dyed
+        # Bindings 0, 1 and 2 of set 4, where the emissive map would be.
+        for k, id in [dyer.far, dyer.slots, dyer.colors].enumerate()
+            m.op(71, [id, 34, 4])
+            m.op(71, [id, 33, k])
     if probing
         decorate_probed(mut m, probed)
     decorate_block(mut m, b)
@@ -1034,6 +1044,8 @@ fn mesh_fragment(
     m.op(25, [image_t, b.float_t, 1, 0, 0, 0, 1, 0])
     m.op(27, [sampled_t, image_t])
     m.op(32, [sampled_ptr, 0, sampled_t])
+    if dyed
+        declare_dyer(mut m, b, dyer, sampled_ptr)
     if layered
         # OpTypeImage, arrayed.
         m.op(25, [ground_image, b.float_t, 1, 0, 1, 0, 1, 0])
@@ -1082,7 +1094,7 @@ fn mesh_fragment(
         m.op(59, [flat_v4, coord, 1])
         m.op(59, [sampled_ptr, deep, 0])
         m.op(23, [int2, b.int_t, 2])
-    if lamps.relief and not lamps.glassy
+    if (lamps.relief or dyed) and not lamps.framed and not veiled
         m.op(23, [int2, b.int_t, 2])
     if veiled
         m.op(59, [flat_v4, coord, 1])
@@ -1843,7 +1855,15 @@ fn mesh_fragment(
             emit(mut m, 133, b.float_t, [slope_z, much]),
         ])
         unit = emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 131, b.v3, [unit, turn])])
-    color := emit(mut m, 61, b.v4, [in_color])
+    mut color := emit(mut m, 61, b.v4, [in_color])
+    mut row := 0
+    if dyed
+        # The blue holds twice the item's row of colors as well
+        # (std.gfx3d.142). Floor is 8.
+        blue := emit(mut m, 81, b.float_t, [color, 2])
+        row = emit(mut m, 12, b.float_t, [glsl, 8, emit(mut m, 133, b.float_t, [blue, dyer.half])])
+        twice := emit(mut m, 129, b.float_t, [row, row])
+        color = emit(mut m, 82, b.v4, [emit(mut m, 131, b.float_t, [blue, twice]), color, 2])
     dir := emit(mut m, 61, b.v3, [in_dir])
     along := emit(mut m, 148, b.float_t, [unit, dir])
     facing := emit(mut m, 127, b.float_t, [along])
@@ -2064,6 +2084,22 @@ fn mesh_fragment(
         read_at(mut m, b, sampled_t, picture, uv, ways, carved)
     plain := emit(mut m, 79, b.v3, [color, color, 0, 1, 2])
     mut seen := emit(mut m, 79, b.v3, [texel, texel, 0, 1, 2])
+    if dyed
+        seen = dyed_seen(
+            mut m,
+            b,
+            d.bool_t,
+            glsl,
+            dyer,
+            emit(mut m, 61, sampled_t, [picture]),
+            sampled_t,
+            image_t,
+            v2,
+            int2,
+            uv,
+            ways,
+            row,
+        )
     if lit and not layered and (extras & gfx3d.EXTRA_PATCHES) != 0
         # gfx3d.patch_tint: the picture `PATCH_SPAN` times larger over its
         # smallest copy (OpImageSampleExplicitLod 88 with a level past the
@@ -4696,6 +4732,258 @@ fn strand_way(
         l.combed,
         b.zero,
     ])
+
+## What a dyed item's shader reads beside its picture (std.gfx3d.142): its
+## rows' far pictures, its slots and the rows' colors.
+struct Dyer
+    far_image int
+    far_sampled int
+    far_ptr int
+    far int
+    slots int
+    colors int
+    half int
+    per_slot int
+    last int
+    light int
+    nearly int
+
+fn dyer_ids(mut m Module) Dyer
+    Dyer(
+        far_image: m.id(),
+        far_sampled: m.id(),
+        far_ptr: m.id(),
+        far: m.id(),
+        slots: m.id(),
+        colors: m.id(),
+        half: m.id(),
+        per_slot: m.id(),
+        last: m.id(),
+        light: m.id(),
+        nearly: m.id(),
+    )
+
+fn declare_dyer(mut m Module, b Base, y Dyer, picture_ptr int)
+    # OpTypeImage 25, arrayed; OpTypeSampledImage 27.
+    m.op(25, [y.far_image, b.float_t, 1, 0, 1, 0, 1, 0])
+    m.op(27, [y.far_sampled, y.far_image])
+    m.op(32, [y.far_ptr, 0, y.far_sampled])
+    m.op(59, [y.far_ptr, y.far, 0])
+    m.op(59, [picture_ptr, y.slots, 0])
+    m.op(59, [picture_ptr, y.colors, 0])
+    m.op(43, [b.float_t, y.half, float_bits32(0.5)])
+    m.op(43, [b.float_t, y.per_slot, float_bits32(255.0)])
+    m.op(43, [b.int_t, y.last, gfx3d.DYE_SLOTS - 1])
+    m.op(43, [b.float_t, y.light, float_bits32(255.0 / 128.0)])
+    m.op(43, [b.float_t, y.nearly, float_bits32(0.998)])
+
+## `soft.dyed`: the cloth `cut` in the colors of the row `row` (a float) at
+## `uv`. Near, the four nearest slots' colors blended, times the light, under
+## the dirt (`gfx3d.dyed_tint`); from half its size down the row's own
+## picture; between the two sizes both.
+fn dyed_seen(
+    mut m Module,
+    b Base,
+    bool_t int,
+    glsl int,
+    y Dyer,
+    cut int,
+    sampled_t int,
+    image_t int,
+    v2 int,
+    int2 int,
+    uv int,
+    ways List[int],
+    row int,
+) int
+    # OpImage 100, OpImageQuerySizeLod 103, OpConvertSToF 111, OpDPdx 207,
+    # OpDPdy 208, OpDot 148; GLSL.std.450 Log2 30, FMax 40.
+    slots := emit(mut m, 100, image_t, [emit(mut m, 61, sampled_t, [y.slots])])
+    size := emit(mut m, 111, v2, [emit(mut m, 103, int2, [slots, b.c0])])
+    right := emit(mut m, 133, v2, [
+        if ways.len() > 0 then ways[0] else emit(mut m, 207, v2, [uv]),
+        size,
+    ])
+    down := emit(mut m, 133, v2, [
+        if ways.len() > 0 then ways[1] else emit(mut m, 208, v2, [uv]),
+        size,
+    ])
+    wide := emit(mut m, 12, b.float_t, [
+        glsl,
+        40,
+        emit(mut m, 148, b.float_t, [right, right]),
+        emit(mut m, 148, b.float_t, [down, down]),
+    ])
+    level := emit(mut m, 133, b.float_t, [
+        emit(mut m, 12, b.float_t, [glsl, 30, emit(mut m, 12, b.float_t, [glsl, 40, wide, b.one])]),
+        y.half,
+    ])
+    none_yet := emit(mut m, 80, b.v3, [b.zero, b.zero, b.zero])
+    # OpBranch 249, OpLabel 248, OpSelectionMerge 247, OpBranchConditional 250,
+    # OpPhi 245, OpFOrdGreaterThan 186, OpFOrdLessThan 184.
+    start := m.id()
+    far_in := m.id()
+    far_out := m.id()
+    near_in := m.id()
+    near_out := m.id()
+    m.op(249, [start])
+    m.op(248, [start])
+    small := emit(mut m, 186, bool_t, [level, b.zero])
+    m.op(247, [far_out, 0])
+    m.op(250, [small, far_in, far_out])
+    m.op(248, [far_in])
+    place := emit(mut m, 80, b.v3, [
+        emit(mut m, 81, b.float_t, [uv, 0]),
+        emit(mut m, 81, b.float_t, [uv, 1]),
+        row,
+    ])
+    # OpImageSampleExplicitLod 88 at a level (2), the pictures' first being the
+    # second size.
+    laid := emit(mut m, 88, b.v4, [
+        emit(mut m, 61, y.far_sampled, [y.far]),
+        place,
+        2,
+        emit(mut m, 131, b.float_t, [level, b.one]),
+    ])
+    far_read := emit(mut m, 79, b.v3, [laid, laid, 0, 1, 2])
+    m.op(249, [far_out])
+    m.op(248, [far_out])
+    far := emit(mut m, 245, b.v3, [far_read, far_in, none_yet, start])
+    large := emit(mut m, 184, bool_t, [level, b.one])
+    m.op(247, [near_out, 0])
+    m.op(250, [large, near_in, near_out])
+    m.op(248, [near_in])
+    near_read, near_end := dyed_near(
+        mut m,
+        b,
+        glsl,
+        y,
+        cut,
+        slots,
+        sampled_t,
+        image_t,
+        v2,
+        int2,
+        uv,
+        size,
+        row,
+        level,
+        bool_t,
+        near_in,
+    )
+    m.op(249, [near_out])
+    m.op(248, [near_out])
+    near := emit(mut m, 245, b.v3, [near_read, near_end, none_yet, far_out])
+    share := emit(mut m, 12, b.float_t, [glsl, 43, level, b.zero, b.one])
+    emit(mut m, 12, b.v3, [glsl, 46, near, far, emit(mut m, 80, b.v3, [share, share, share])])
+
+## The cloth near by and the block it is worked out in, which begins in
+## `block`. A pixel of the slot past the last (`gfx3d.DYE_FIXED`) shows the row's
+## picture: its color is clear, so the blend's alpha is how much is in a slot.
+fn dyed_near(
+    mut m Module,
+    b Base,
+    glsl int,
+    y Dyer,
+    cut int,
+    slots int,
+    sampled_t int,
+    image_t int,
+    v2 int,
+    int2 int,
+    uv int,
+    size int,
+    row int,
+    level int,
+    bool_t int,
+    block int,
+)(int, int)
+    # OpConvertFToS 110, OpImageFetch 95 of a level (2); GLSL.std.450 Floor 8,
+    # Fract 10, FMin 37, FMix 46.
+    colors := emit(mut m, 100, image_t, [emit(mut m, 61, sampled_t, [y.colors])])
+    line := emit(mut m, 110, b.int_t, [row])
+    halves := emit(mut m, 80, v2, [y.half, y.half])
+    spot := emit(mut m, 131, v2, [
+        emit(mut m, 133, v2, [emit(mut m, 12, v2, [glsl, 10, uv]), size]),
+        halves,
+    ])
+    low := emit(mut m, 12, v2, [glsl, 8, spot])
+    part := emit(mut m, 131, v2, [spot, low])
+    mut corners := List[int]()
+    for at in [low, emit(mut m, 129, v2, [low, emit(mut m, 80, v2, [b.one, b.one])])]
+        # Around the picture's edge to the other side.
+        turns := emit(mut m, 12, v2, [glsl, 8, emit(mut m, 136, v2, [at, size])])
+        held := emit(mut m, 131, v2, [at, emit(mut m, 133, v2, [turns, size])])
+        whole := emit(mut m, 110, int2, [emit(mut m, 129, v2, [held, halves])])
+        corners.push(emit(mut m, 81, b.int_t, [whole, 0]))
+        corners.push(emit(mut m, 81, b.int_t, [whole, 1]))
+    mut lines := List[int]()
+    for down in 0..2
+        mut pair := List[int]()
+        for right in 0..2
+            at := emit(mut m, 80, int2, [corners[right * 2], corners[down * 2 + 1]])
+            code := emit(mut m, 81, b.float_t, [emit(mut m, 95, b.v4, [slots, at, 2, b.c0]), 0])
+            slot := emit(mut m, 110, b.int_t, [emit(mut m, 129, b.float_t, [
+                emit(mut m, 133, b.float_t, [code, y.per_slot]),
+                y.half,
+            ])])
+            pair.push(emit(mut m, 95, b.v4, [colors, emit(mut m, 80, int2, [slot, line]), 2, b.c0]))
+        lines.push(emit(mut m, 12, b.v4, [glsl, 46, pair[0], pair[1], alike4(mut m, b, part, 0)]))
+    dye := emit(mut m, 12, b.v4, [glsl, 46, lines[0], lines[1], alike4(mut m, b, part, 1)])
+    held := emit(mut m, 88, b.v4, [cut, uv, 2, b.zero])
+    light := emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [held, 0]), y.light])
+    much := emit(mut m, 81, b.float_t, [dye, 3])
+    cloth := emit(mut m, 12, b.v3, [
+        glsl,
+        37,
+        emit(mut m, 142, b.v3, [emit(mut m, 79, b.v3, [dye, dye, 0, 1, 2]), light]),
+        emit(mut m, 80, b.v3, [much, much, much]),
+    ])
+    mud := emit(mut m, 95, b.v4, [colors, emit(mut m, 80, int2, [y.last, line]), 2, b.c0])
+    soil := emit(mut m, 12, b.v3, [
+        glsl,
+        37,
+        emit(mut m, 142, b.v3, [emit(mut m, 79, b.v3, [mud, mud, 0, 1, 2]), light]),
+        emit(mut m, 80, b.v3, [b.one, b.one, b.one]),
+    ])
+    dirt := emit(mut m, 81, b.float_t, [held, 1])
+    seen := emit(mut m, 12, b.v3, [
+        glsl,
+        46,
+        cloth,
+        emit(mut m, 142, b.v3, [soil, much]),
+        emit(mut m, 80, b.v3, [dirt, dirt, dirt]),
+    ])
+    # OpFOrdLessThan 184, OpPhi 245, OpBranch 249; GLSL.std.450 FMax 40.
+    fixed_in := m.id()
+    fixed_out := m.id()
+    some := emit(mut m, 184, bool_t, [much, y.nearly])
+    m.op(247, [fixed_out, 0])
+    m.op(250, [some, fixed_in, fixed_out])
+    m.op(248, [fixed_in])
+    place := emit(mut m, 80, b.v3, [
+        emit(mut m, 81, b.float_t, [uv, 0]),
+        emit(mut m, 81, b.float_t, [uv, 1]),
+        row,
+    ])
+    laid := emit(mut m, 88, b.v4, [emit(mut m, 61, y.far_sampled, [y.far]), place, 2, emit(
+        mut m,
+        12,
+        b.float_t,
+        [glsl, 40, emit(mut m, 131, b.float_t, [level, b.one]), b.zero],
+    )])
+    both := emit(mut m, 129, b.v3, [seen, emit(mut m, 142, b.v3, [
+        emit(mut m, 79, b.v3, [laid, laid, 0, 1, 2]),
+        emit(mut m, 131, b.float_t, [b.one, much]),
+    ])])
+    m.op(249, [fixed_out])
+    m.op(248, [fixed_out])
+    (emit(mut m, 245, b.v3, [both, fixed_in, seen, block]), fixed_out)
+
+## Four times the part `k` of `v`.
+fn alike4(mut m Module, b Base, v int, k int) int
+    one := emit(mut m, 81, b.float_t, [v, k])
+    emit(mut m, 80, b.v4, [one, one, one, one])
 
 ## The picture `from` at `uv`, for an item that is `carved`, with a relief, as
 ## large as `ways` say, how `uv` changed to the next pixel right and down

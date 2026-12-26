@@ -3210,6 +3210,212 @@ fn relieved(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
                     changed += 1
         print("relief {what}: {off} of 65536 pixels differ {off < 3000}, and it changes {changed} {changed > 3000}")
 
+## Dyed cloth (std.gfx3d.142): coats in three rows of one cut beside a lamp
+## that gives off light, the GPU's against the CPU's from near to far, plain
+## and with everything a coat can have beside its dyes.
+fn dyed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    mut coat := gfx3d.box(2.0, 2.0, 0.5)
+    for i in 0..coat.vertex_count()
+        top := coat.positions[i * 3 + 1] > 0.0
+        coat.joints.extend([(if top then 1 else 0), 0, 0, 0])
+        coat.weights.extend([1.0, 0.0, 0.0, 0.0])
+    mesh := gpu.add_mesh(coat)
+    other := cpu.add_mesh(coat)
+    mut cloth_px := List[u8]()
+    mut slot_px := List[u8]()
+    mut over_px := List[u8]()
+    mut bump_px := List[u8]()
+    mut glow_px := List[u8]()
+    for y in 0..64
+        for x in 0..64
+            hole := x >= 28 and x < 36 and y >= 28 and y < 36
+            for v in [
+                96 + (x % 16) * 4,
+                if y >= 48 then (y - 47) * 12 else 0,
+                0,
+                if hole then 0 else 255,
+            ]
+                cloth_px.push(v.to_u8())
+            # A corner shows fixed colors at every size.
+            fixed := x >= 8 and x < 24 and y >= 6 and y < 20
+            for v in [if fixed then gfx3d.DYE_FIXED elif y % 8 == 3 then 1 else 0, 0, 0, 255]
+                slot_px.push(v.to_u8())
+            for v in [x * 8, 200, y * 8, if fixed then 255 else 0]
+                over_px.push((v % 256).to_u8())
+            for v in [128 + (x % 8) * 6, 128 + (y % 8) * 4, 240, 255 - (x * 7 + y * 3) % 90]
+                bump_px.push(v.to_u8())
+            for v in [x * 4, y * 4, 90, 255]
+                glow_px.push(v.to_u8())
+    cloth := image.Image(width: 64, height: 64, pixels: bytes.from_list(cloth_px))
+    slots := image.Image(width: 64, height: 64, pixels: bytes.from_list(slot_px))
+    bumpy := image.Image(width: 64, height: 64, pixels: bytes.from_list(bump_px))
+    glowing := image.Image(width: 64, height: 64, pixels: bytes.from_list(glow_px))
+    mut rows := [[0xb02020, 0xe0c040], [0x2040b0, 0xffffff], [0x208040, 0x101010]]
+    for n in 0..3
+        while rows[n].len() < gfx3d.DYE_SLOTS
+            rows[n].push(0x604020)
+    hands := image.Image(width: 64, height: 64, pixels: bytes.from_list(over_px))
+    made := gfx3d.dyed(cloth, slots, rows, over: hands)
+    cut := gpu.add_prepared(made)?
+    cut_cpu := cpu.add_prepared(made)?
+    boxed := gpu.add_prepared(gfx3d.packed(made, gfx3d.BC7))?
+    boxed_cpu := cpu.add_prepared(gfx3d.packed(made, gfx3d.BC7))?
+    bumps := gpu.add_texture(bumpy)
+    bumps_cpu := cpu.add_texture(bumpy)
+    lamp := gpu.add_texture(glowing)
+    lamp_cpu := cpu.add_texture(glowing)
+    shift := gfx3d.Mat4(m: [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.3, 0.2, 0.0, 1.0,
+    ])
+    for what in [
+        "alone",
+        "in shadows",
+        "with maps",
+        "cut out",
+        "with a relief",
+        "in the rain",
+        "bent",
+        "see-through",
+        "toned and in fog",
+        "in blocks",
+    ]
+        for far in [2.0, 5.0, 9.0, 24.0]
+            mut pictures := List[image.Image]()
+            for k in 0..2
+                mut items := List[gfx3d.Instance]()
+                for n in 0..3
+                    mut one := gfx3d.Instance(
+                        mesh: if k == 0 then mesh else other,
+                        at: gfx3d.v3(-2.4 + n.to_float() * 2.4, 0.0, 0.0 - far),
+                        turn: 0.3,
+                        color: if n == 1 then 0xffe0c0 else 0xffffff,
+                        texture: if what
+                            == "in blocks" then (if k == 0 then boxed else boxed_cpu) else (if k == 0 then cut else cut_cpu),
+                        dye_row: n,
+                    )
+                    if what == "with maps" or what == "with a relief" or what == "in the rain"
+                        one.normals = if k == 0 then bumps else bumps_cpu
+                        one.roughness = if k == 0 then bumps else bumps_cpu
+                        one.rough = 0.7
+                    if what == "with a relief"
+                        one.relief = 0.05
+                    if what == "cut out" or what == "in the rain"
+                        one.cutoff = 0.5
+                    if what == "bent"
+                        one.pose = [gfx3d.identity(), shift]
+                    if what == "see-through"
+                        one.alpha = 0.6
+                    items.push(one)
+                    if n < 2
+                        items.push(gfx3d.Instance(
+                            mesh: if k == 0 then mesh else other,
+                            at: gfx3d.v3(-1.2 + n.to_float() * 2.4, 1.8, 0.0 - far),
+                            color: 0x202020,
+                            emissive: if k == 0 then lamp else lamp_cpu,
+                        ))
+                mut scene := gfx3d.scene(
+                    gfx3d.camera(gfx3d.v3(0.0, 0.5, 3.0), gfx3d.v3(0.0, 0.0, 0.0 - far), 60.0, 1.0),
+                    items,
+                    0x304050,
+                )
+                scene.light.shadows = what == "in shadows" or what == "in the rain"
+                if what == "in the rain"
+                    scene.wetness = 0.8
+                if what == "toned and in fog"
+                    scene.grade = gfx3d.Grade(exposure: 1.2, tone: gfx3d.Tone.Filmic)
+                    scene.fog = gfx3d.Fog(color: 0x8090a0, density: 0.03)
+                # The other distances are drawn with the set of every effect.
+                if k == 0 and far == 5.0
+                    gpu.prepare(scene, 256, 256)?
+                pictures.push(
+                    if k == 0 then gpu.render(scene, 256, 256)? else cpu.render(scene, 256, 256)?,
+                )
+            mut off := 0
+            for y in 0..256
+                for x in 0..256
+                    if not near(pictures[0].pixel(x, y), pictures[1].pixel(x, y))
+                        off += 1
+            print("dyed cloth {what}, {far + 3.0} away: {off} of 65536 pixels differ {off < 3000}")
+    # Rows added in play, two before one frame and one before the next, are as
+    # those of a texture that had them when it was handed over; the one that was
+    # there stays. The processor gets the textures too, so handles stay the same.
+    for packed in [false, true]
+        mut few := gfx3d.dyed(cloth, slots, rows[0..1], over: hands, room: 3)
+        if packed
+            few = gfx3d.packed(few, gfx3d.BC7, quick: true)
+        added := [few.dye_row(rows[n], over: hands) for n in 0..3]
+        mut all := few
+        for n in 1..4
+            _ := all.take_dye_row(added[n % 3])
+        whole := gpu.add_prepared(all)?
+        grown := gpu.add_prepared(few)?
+        for tex in [all, few]
+            _ := cpu.add_prepared(tex)?
+        mut scene := gfx3d.scene(
+            gfx3d.camera(gfx3d.v3(0.0, 0.5, 3.0), gfx3d.v3(0.0, 0.0, -9.0), 60.0, 1.0),
+            [gfx3d.Instance(
+                mesh: mesh,
+                at: gfx3d.v3(0.0, 0.0, 0.0),
+                color: 0xffffff,
+                texture: grown,
+                dye_row: 0,
+            )],
+            0x304050,
+        )
+        _ := gpu.render(scene, 256, 256)?
+        mut same := true
+        for n in 1..5
+            if n < 4
+                got := gpu.add_dye_row(grown, added[n % 3])?
+                same = same and got == n
+            if n == 1
+                continue
+            for seen in 0..n.min(3) + 1
+                for far in [0.0, 6.0, 20.0]
+                    scene.items[0].at.z = 0.0 - far
+                    scene.items[0].texture = grown
+                    scene.items[0].dye_row = seen
+                    one := gpu.render(scene, 256, 256)?
+                    scene.items[0].texture = whole
+                    scene.items[0].dye_row = seen
+                    same = same and one.pixels == gpu.render(scene, 256, 256)?.pixels
+        mut full := ""
+        _ := gpu.add_dye_row(grown, added[0]) else err
+            full = err.why
+            0
+        # In a renderer that keeps no pictures: a row still on its way when its
+        # texture is replaced or removed, one added right after, and one twice.
+        for spare in [false, true]
+            mut own := render.open()
+            if spare
+                own.save_memory()
+            mut look := scene
+            look.items[0].mesh = own.add_mesh(coat)
+            look.items[0].at.z = -6.0
+            full_of := own.add_prepared(all)?
+            coat_of := own.add_prepared(few)?
+            gone_of := own.add_prepared(few)?
+            mut seen := List[image.Image]()
+            for n in 1..4
+                look.items[0].texture = full_of
+                look.items[0].dye_row = n
+                seen.push(own.render(look, 256, 256)?)
+            look.items[0].texture = coat_of
+            _ := own.add_dye_row(coat_of, added[1])?
+            _ := own.add_dye_row(gone_of, added[1])?
+            own.update_prepared(coat_of, few)?
+            own.remove_texture(gone_of)?
+            late := own.add_dye_row(coat_of, added[2])?
+            again := own.add_dye_row(coat_of, added[2])?
+            same = same and late == 1 and again == 2
+            for n in 1..3
+                look.items[0].dye_row = n
+                same = same and own.render(look, 256, 256)?.pixels == seen[1].pixels
+            last := own.add_dye_row(coat_of, added[1])?
+            look.items[0].dye_row = last
+            same = same and own.render(look, 256, 256)?.pixels == seen[0].pixels
+        print("dyed cloth, rows added in play{if packed then " in blocks" else ""}, as those handed over with the rest {same}, refused with no room {full.contains("room")}")
+
 ## A shader that stripes a surface by where it is and by the scene's numbers.
 fn banded(s gfx3d.Surface) gfx3d.Color
     mut shade := 0.25
@@ -4578,6 +4784,7 @@ fn main() ! render.RenderError
     toned(mut gpu, mut cpu)?
     clouded(mut gpu, mut cpu)?
     relieved(mut gpu, mut cpu)?
+    dyed(mut gpu, mut cpu)?
     sparked(mut gpu, mut cpu)?
     painted(mut gpu, mut cpu)?
     probed(mut gpu, mut cpu)?

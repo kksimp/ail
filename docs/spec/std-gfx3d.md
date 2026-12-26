@@ -3398,9 +3398,13 @@ taken as they are. `add_prepared` and `update_prepared` hand them to a GPU
 that reads them (`renderer.reads_blocks()`), where they take a quarter of the
 memory; for the CPU's renderer and a GPU that does not, or with `AIL_3D_BC=0`,
 they are unpacked. A normal map whose blue is 0, as a BC5 map is read, has its
-blue worked out from the normal's length. Surroundings (std.gfx3d.50) stay
+blue worked out from the normal's length. `packed(texture, BC7, quick: true)`
+makes blocks of mode 6 alone, one line through each block's colors and alpha,
+for pictures made while a program loads: a little farther from the picture, and
+alpha 255 and 0 still kept. BC5 is packed the same either way. Surroundings (std.gfx3d.50) stay
 plain. Packing is lossy and slow next to a frame: do it when the game is built
-(std.gfx3d.111). *(ADR 1817)*
+(std.gfx3d.111). A card may draw its first half second with pictures in blocks
+slowly, so draw those frames behind a loading screen. *(ADR 1817, ADR 1857)*
 
 ```ail rules=std.gfx3d.110
 use std.gfx3d
@@ -3783,4 +3787,70 @@ fn main()
     x, _, _ := cloth.point(flag.id, 0, 1)
     print("{pose.len()} joints, the hem at {x}")   # 3 joints, the hem at 2.0
 
+```
+
+**std.gfx3d.142** — `renderer.add_dyes(picture, slots, rows)` keeps one cut of
+cloth and the colors of each outfit, and `Instance.dye_row` says which outfit an
+item with that `texture` wears; items of one mesh in different rows draw with
+one call. `picture` has the light in red (128 leaves a dye as it is), the dirt
+in green and the cut-out in alpha; `slots`, as large, a slot 0 to
+`DYE_SLOTS` - 1, or `DYE_FIXED`, in red; a row up to `DYE_SLOTS` (16) colors, the last being the
+dirt's. A pixel is `row[slot] * light`, at most white, mixed by the dirt with
+the dirt's color in the same light (`gfx3d.dyed_tint`), and then what the picture's color is for
+any item: `Instance.color` multiplies it, and light, wetness, maps, relief and a
+finish take it from there.
+
+The cloth looks as one with a dyed picture of its own would at its two nearest
+sizes. Where it is drawn at its full size the colors of the four nearest slots
+are blended, then lit; from half its width down each row has a picture, dyed
+at full size and made smaller; between the two both are mixed. `over`, a picture
+as large laid by its alpha over the dyed ones before they are made smaller,
+shows only in those: fixed colors for a crowd far away. A pixel whose slot is
+`DYE_FIXED` (255) shows the row's picture at every size, no finer than half
+the width, so `over` is seen there close by too: for a body that reads one spot of
+the cloth over a whole hand. Without `over` such a pixel is white in its light.
+
+There are at most `DYE_ROWS` (256) rows. `gfx3d.dyed` makes the texture beside
+the frames for `add_prepared`, and `gfx3d.packed` packs it. An outfit made in play
+is `texture.dye_row(colors)`, which changes nothing and takes some milliseconds,
+so it runs in a task; `renderer.add_dye_row(coat, row)` then gives its number, and
+items may wear it from the next frame on. Only that row goes to the card, without
+a wait. The same row handed over twice is two rows. It needs a place kept there by `room` of `dyed` or `add_dyes` (each a third
+of the picture's memory), and fails with none left, or for a row made for a texture of
+other cloth or packed otherwise, as when `coat` was replaced or removed meanwhile.
+`texture.add_dye_row(colors)` and `take_dye_row(row)` add a row to the texture itself,
+room or not, which `update_prepared` hands over whole: its rows are then the only ones, so
+a game that replaces a coat takes the rows made in play into the texture first. An
+item whose `texture` has no dyes or not that row, or that has `layers`, a
+`shader` or a `veil`, is drawn as without `dye_row`, and so are all on a card
+that binds only four descriptor sets. A dyed item shows no `emissive` map and no
+`patches`, has no soft edge, and its picture is read with no anisotropy.
+*(ADR 1852)*
+
+```ail rules=std.gfx3d.142
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn plain(red int) image.Image
+    image.Image(width: 2, height: 2, pixels: bytes.from_list([
+        (if k % 4 == 0 then red else k % 4 / 3 * 255).to_u8()
+        for k in 0..16
+    ]))
+
+fn main() !
+    mut r := render.software()
+    body := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    # Slot 0 everywhere, in red for one outfit and in blue for the other.
+    coat := r.add_dyes(plain(128), plain(0), [[0xff0000], [0x0000ff]])?
+    guard := gfx3d.Instance(
+        mesh: body,
+        at: gfx3d.v3(0.0, 0.0, 0.0),
+        color: 0xffffff,
+        texture: coat,
+        dye_row: 1,
+    )
+    camera := gfx3d.camera(gfx3d.v3(0.0, 0.0, 3.0), gfx3d.v3(0.0, 0.0, 0.0), 40.0, 1.0)
+    seen := r.render(gfx3d.scene(camera, [guard], 0), 16, 16)?.pixel(8, 8)
+    print("red {seen >> 24}, blue {((seen >> 8) & 255) > 0}") # red 0, blue true
 ```
