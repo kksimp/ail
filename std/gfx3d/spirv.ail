@@ -1848,7 +1848,10 @@ fn mesh_fragment(
                 0,
             ])
         spot := emit(mut m, 61, b.v3, [lamps.in_world])
-        slope_x, slope_z := ring_slope(
+        # The drops' squares only where a ring can show: a puddle, or water
+        # that ripples (OpFOrdGreaterThan 186, OpPhi 245).
+        dry, wetted, joined := begin_if(mut m, emit(mut m, 186, d.bool_t, [ringed, b.zero]))
+        made_x, made_z := ring_slope(
             mut m,
             b,
             lamps,
@@ -1858,6 +1861,8 @@ fn mesh_fragment(
             clock,
             per,
         )
+        slope_x := end_if(mut m, b.float_t, dry, wetted, joined, made_x, b.zero)
+        slope_z := emit(mut m, 245, b.float_t, [made_z, wetted, b.zero, dry])
         eye := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [lamps.frame, b.c0])])
         to_eye := emit(mut m, 131, b.v3, [emit(mut m, 79, b.v3, [eye, eye, 0, 1, 2]), spot])
         away := emit(mut m, 12, b.float_t, [
