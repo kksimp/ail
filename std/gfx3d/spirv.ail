@@ -459,6 +459,7 @@ pub fn lit_fragment_words(
     covered bool = false,
     extras int = 0,
     veiled bool = false,
+    lean bool = true,
 ) List[int]
     mesh_fragment(
         true,
@@ -470,7 +471,38 @@ pub fn lit_fragment_words(
         # A material mirrors what is around it (std.gfx3d.81).
         extras: (if (extras & gfx3d.EXTRA_MATERIAL) != 0 then extras | gfx3d.EXTRA_MIRROR else extras),
         veiled: veiled,
+        lean: lean,
     )
+
+## The picture `source` read at `uv` only where `wanted`, behind a branch, and
+## zeros elsewhere: an item that names no such map pays no read. `dx` and `dy`
+## are how `uv` changes to the next pixel each way, taken outside the branch,
+## so the read chooses the copy an unbranched read would. OpBranch 249,
+## OpLabel 248, OpSelectionMerge 247, OpBranchConditional 250,
+## OpImageSampleExplicitLod 88 with Grad (4), OpPhi 245.
+fn read_where(
+    mut m Module,
+    b Base,
+    wanted int,
+    sampled_t int,
+    source int,
+    uv int,
+    dx int,
+    dy int,
+) int
+    nothing := emit(mut m, 80, b.v4, [b.zero, b.zero, b.zero, b.zero])
+    before := m.id()
+    work := m.id()
+    done := m.id()
+    m.op(249, [before])
+    m.op(248, [before])
+    m.op(247, [done, 0])
+    m.op(250, [wanted, work, done])
+    m.op(248, [work])
+    texel := emit(mut m, 88, b.v4, [emit(mut m, 61, sampled_t, [source]), uv, 4, dx, dy])
+    m.op(249, [done])
+    m.op(248, [done])
+    emit(mut m, 245, b.v4, [texel, work, nothing, before])
 
 fn mesh_fragment(
     shadows bool,
@@ -481,6 +513,7 @@ fn mesh_fragment(
     covered bool = false,
     extras int = 0,
     veiled bool = false,
+    lean bool = false,
 ) List[int]
     mut m := Module(words: [], next: 1)
     entry := m.id()
@@ -815,23 +848,32 @@ fn mesh_fragment(
             ])
         level := emit(mut m, 81, b.float_t, [unit, 1])
         uv := emit(mut m, 61, v2, [in_uv])
-        unit = bumped(
-            mut m,
-            b,
-            d,
-            lamps,
-            glsl,
-            unit,
-            mat,
-            uv,
-            emit(mut m, 87, b.v4, [emit(mut m, 61, sampled_t, [bumps]), uv]),
-            v2,
-        )
+        # Lean: a map is read only by an item that names it (OpDPdx 207,
+        # OpDPdy 208 outside the branches).
+        uv_dx := if lean then emit(mut m, 207, v2, [uv]) else 0
+        uv_dy := if lean then emit(mut m, 208, v2, [uv]) else 0
+        bump_texel := if lean
+            read_where(
+                mut m,
+                b,
+                has_map(mut m, b, d, lamps, mat, 1),
+                sampled_t,
+                bumps,
+                uv,
+                uv_dx,
+                uv_dy,
+            )
+        else
+            emit(mut m, 87, b.v4, [emit(mut m, 61, sampled_t, [bumps]), uv])
+        unit = bumped(mut m, b, d, lamps, glsl, unit, mat, uv, bump_texel, v2)
         # smooth = 1 - green of the roughness map, when the item names one.
-        texel := emit(mut m, 87, b.v4, [emit(mut m, 61, sampled_t, [rough]), uv])
+        has := has_map(mut m, b, d, lamps, mat, 2)
+        texel := if lean
+            read_where(mut m, b, has, sampled_t, rough, uv, uv_dx, uv_dy)
+        else
+            emit(mut m, 87, b.v4, [emit(mut m, 61, sampled_t, [rough]), uv])
         green := emit(mut m, 81, b.float_t, [texel, 1])
         less := emit(mut m, 131, b.float_t, [b.one, green])
-        has := has_map(mut m, b, d, lamps, mat, 2)
         smooth := emit(mut m, 169, b.float_t, [has, less, b.one])
         shine = emit(mut m, 133, b.float_t, [shine, smooth])
         over := emit(mut m, 131, b.float_t, [gloss, b.one])
@@ -1383,11 +1425,23 @@ fn mesh_fragment(
     if glows
         # The emissive map's colors, added when the item names one.
         uv2 := emit(mut m, 61, v2, [in_uv])
-        own_light := emit(mut m, 87, b.v4, [emit(mut m, 61, sampled_t, [given_off]), uv2])
+        named := if lit then has_map(mut m, b, d, lamps, mat, 4) else 0
+        own_light := if lean and lit
+            read_where(
+                mut m,
+                b,
+                named,
+                sampled_t,
+                given_off,
+                uv2,
+                emit(mut m, 207, v2, [uv2]),
+                emit(mut m, 208, v2, [uv2]),
+            )
+        else
+            emit(mut m, 87, b.v4, [emit(mut m, 61, sampled_t, [given_off]), uv2])
         mut rgb_given := emit(mut m, 79, b.v3, [own_light, own_light, 0, 1, 2])
         # Without the lamps every item drawn by this shader has the map.
         if lit
-            named := has_map(mut m, b, d, lamps, mat, 4)
             k := emit(mut m, 169, b.float_t, [named, b.one, b.zero])
             rgb_given = emit(mut m, 142, b.v3, [rgb_given, k])
             rgb_given = decoded(mut m, b, d, lamps, glsl, rgb_given)
