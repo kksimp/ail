@@ -1686,36 +1686,110 @@ static class Surfaces
         if (m != null) m.Texts = items ?? new List<object>();
     }
 
-    // The mapping holds R, G, B, A bytes; GDI+ reads B, G, R, x, so the channels swap while drawing.
-    static ImageAttributes swap;
-    static ImageAttributes Swap()
-    {
-        if (swap == null)
-        {
-            swap = new ImageAttributes();
-            swap.SetColorMatrix(new ColorMatrix(new float[][] {
-                new float[] { 0, 0, 1, 0, 0 }, new float[] { 0, 1, 0, 0, 0 }, new float[] { 1, 0, 0, 0, 0 },
-                new float[] { 0, 0, 0, 1, 0 }, new float[] { 0, 0, 0, 0, 1 } }));
-            swap.SetWrapMode(WrapMode.TileFlipXY); // a smoothed edge must not take in what is outside
-        }
-        return swap;
-    }
+    // The mapping holds R, G, B, A bytes and Windows draws B, G, R, x. GDI+ can swap them as it draws
+    // (a colour matrix), but that took 130 ms for a 1080p picture, so the host makes the picture at the
+    // canvas's size itself and hands it to GDI, which only copies it. Both are on the form's thread.
+    static IntPtr made = IntPtr.Zero;
+    static long room;
+
+    [DllImport("gdi32.dll")] static extern int SaveDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern bool RestoreDC(IntPtr dc, int saved);
+    [DllImport("gdi32.dll")] static extern int SelectClipRgn(IntPtr dc, IntPtr region);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr thing);
+    [DllImport("gdi32.dll")] static extern bool GdiFlush();
+    [DllImport("gdi32.dll")]
+    static extern int StretchDIBits(IntPtr dc, int x, int y, int cw, int ch, int sx, int sy, int w, int h,
+                                    IntPtr bits, int[] info, uint use, uint rop);
 
     /// Draws buffer `Current` as the whole canvas and leaves `g` unscaled. A 2-D surface is scaled
     /// without smoothing, so pixel art stays square. A 3-D view's (`"smooth":true`, std.gfx3d.36) is
-    /// smoothed when its size differs from the canvas's, and copied pixel for pixel when it does not.
-    public static void Draw(string id, Graphics g, Size size)
+    /// smoothed when its size differs from the canvas's. At the canvas's own size both are copied
+    /// pixel for pixel.
+    public static unsafe void Draw(string id, Graphics g, Size size)
     {
         Mapped m = Get(id);
-        if (m == null) return;
+        if (m == null || size.Width <= 0 || size.Height <= 0) return;
         CanvasView.Home(g); // device space, at the canvas's origin (the caption strip draws it offset)
-        IntPtr at = (IntPtr)(m.Base.ToInt64() + (long)m.Current * m.Stride * m.H);
-        using (var img = new Bitmap(m.W, m.H, m.Stride, PixelFormat.Format32bppRgb, at))
+        long bytes = (long)size.Width * size.Height * 4;
+        if (bytes > room)
         {
-            bool exact = size.Width == m.W && size.Height == m.H;
-            g.InterpolationMode = m.Smooth && !exact ? InterpolationMode.Bilinear : InterpolationMode.NearestNeighbor;
-            g.PixelOffsetMode = PixelOffsetMode.Half;
-            g.DrawImage(img, new Rectangle(0, 0, size.Width, size.Height), 0, 0, m.W, m.H, GraphicsUnit.Pixel, Swap());
+            if (made != IntPtr.Zero) Marshal.FreeHGlobal(made);
+            made = IntPtr.Zero; room = 0;
+            made = Marshal.AllocHGlobal(new IntPtr(bytes));
+            room = bytes;
+        }
+        uint* from = (uint*)(m.Base.ToInt64() + (long)m.Current * m.Stride * m.H);
+        uint* to = (uint*)made;
+        bool exact = size.Width == m.W && size.Height == m.H;
+        if (m.Smooth && !exact) Smooth(from, m.Stride / 4, m.W, m.H, to, size.Width, size.Height);
+        else Nearest(from, m.Stride / 4, m.W, m.H, to, size.Width, size.Height);
+        // A BITMAPINFOHEADER: 32 bits, rows from the top.
+        int[] info = { 40, size.Width, -size.Height, 1 | (32 << 16), 0, 0, 0, 0, 0, 0 };
+        // GDI knows neither GDI+'s move nor its clip, so both are handed over.
+        int left, top;
+        using (Matrix move = g.Transform) { left = (int)move.OffsetX; top = (int)move.OffsetY; }
+        IntPtr clip = IntPtr.Zero;
+        using (Region held = g.Clip)
+            if (!held.IsInfinite(g)) clip = held.GetHrgn(g);
+        IntPtr dc = g.GetHdc();
+        try
+        {
+            int saved = SaveDC(dc);
+            if (clip != IntPtr.Zero) SelectClipRgn(dc, clip);
+            StretchDIBits(dc, left, top, size.Width, size.Height, 0, 0, size.Width, size.Height, made, info, 0,
+                          0x00CC0020 /* SRCCOPY */);
+            RestoreDC(dc, saved);
+            GdiFlush();
+        }
+        finally
+        {
+            g.ReleaseHdc(dc);
+            if (clip != IntPtr.Zero) DeleteObject(clip);
+        }
+    }
+
+    /// `from` (w by h, `row` pixels to a row) over `to` (cw by ch), each pixel the source pixel its
+    /// middle falls in, red and blue swapped.
+    static unsafe void Nearest(uint* from, int row, int w, int h, uint* to, int cw, int ch)
+    {
+        for (int y = 0; y < ch; y++)
+        {
+            uint* a = from + (long)((2 * y + 1) * (long)h / (2 * ch)) * row;
+            uint* d = to + (long)y * cw;
+            for (int x = 0; x < cw; x++)
+            {
+                uint p = a[w == cw ? x : (int)((2 * x + 1) * (long)w / (2 * cw))];
+                d[x] = 0xFF000000u | ((p & 0xFF) << 16) | (p & 0xFF00) | ((p >> 16) & 0xFF);
+            }
+        }
+    }
+
+    /// The same with each pixel mixed from the four source pixels around its middle, in 256ths.
+    static unsafe void Smooth(uint* from, int row, int w, int h, uint* to, int cw, int ch)
+    {
+        long step = ((long)w << 16) / cw, down = ((long)h << 16) / ch;
+        for (int y = 0; y < ch; y++)
+        {
+            long v = Math.Max(y * down + down / 2 - 32768, 0);
+            int high = (int)(v >> 16);
+            uint fy = (uint)(v >> 8) & 255;
+            uint* a = from + (long)high * row, b = from + (long)Math.Min(high + 1, h - 1) * row;
+            uint* d = to + (long)y * cw;
+            for (int x = 0; x < cw; x++)
+            {
+                long u = Math.Max(x * step + step / 2 - 32768, 0);
+                int col = (int)(u >> 16), next = Math.Min(col + 1, w - 1);
+                uint fx = (uint)(u >> 8) & 255;
+                uint p = a[col], q = a[next], r = b[col], s = b[next];
+                // Red and blue mixed in one go, green in another.
+                uint e = (((p & 0xFF00FF) * (256 - fx) + (q & 0xFF00FF) * fx) >> 8) & 0xFF00FF;
+                uint f = (((r & 0xFF00FF) * (256 - fx) + (s & 0xFF00FF) * fx) >> 8) & 0xFF00FF;
+                uint rb = ((e * (256 - fy) + f * fy) >> 8) & 0xFF00FF;
+                e = (((p & 0xFF00) * (256 - fx) + (q & 0xFF00) * fx) >> 8) & 0xFF00;
+                f = (((r & 0xFF00) * (256 - fx) + (s & 0xFF00) * fx) >> 8) & 0xFF00;
+                uint mixed = ((e * (256 - fy) + f * fy) >> 8) & 0xFF00;
+                d[x] = 0xFF000000u | (rb << 16) | mixed | (rb >> 16);
+            }
         }
     }
 
