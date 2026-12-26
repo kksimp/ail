@@ -1294,6 +1294,9 @@ fn fill_triangle(
                 if snow > 0.0
                     left := 1.0 - snow
                     open *= left
+                    # Snow lies over what grass makes of its ground.
+                    if keep := lawn
+                        lawn = keep.snowed(snow)
                     if gloss < 0.0
                         rough := -1.0 - gloss
                         gloss = -1.0 - (rough + (1.0 - rough) * snow)
@@ -2153,7 +2156,7 @@ pub fn draw_deep(
             continue
         if item.clear() or fringe
             if grassy
-                grass(mut px, mut depth, scene, grounds, w, h, seen, eye, map, slots, lm)
+                grass(mut px, mut depth, scene, grounds, w, h, seen, eye, map, slots, lm, cover)
                 grassy = false
             if block := creases
                 occlude(mut px, depth, block, w, h)
@@ -2239,7 +2242,7 @@ pub fn draw_deep(
                     fringe: fringe,
                 )
     if grassy
-        grass(mut px, mut depth, scene, grounds, w, h, seen, eye, map, slots, lm)
+        grass(mut px, mut depth, scene, grounds, w, h, seen, eye, map, slots, lm, cover)
     if block := creases
         occlude(mut px, depth, block, w, h)
     if block := beams
@@ -2469,28 +2472,43 @@ fn grass(
     map List[float],
     slots List[float],
     lm gfx3d.Mat4,
+    cover List[float],
 )
     m := seen.m
+    weathered := scene.grass_weathered()
     to_sun := scene.light.dir.unit().times(-1.0)
     for tile in scene.grass_tiles(grounds)
         field := scene.grass[tile.field]
         ground := grounds[field.ground]
         for nth in 0..tile.count
             i := tile.first + nth * tile.step
-            mut blade := scene.grass_blade(field, ground, tile.tx, tile.tz, i) else continue
+            # As under a roof, where none is buried, to learn where it stands.
+            mut blade := scene.grass_blade(
+                field,
+                ground,
+                tile.tx,
+                tile.tz,
+                i,
+                open: (if weathered then 0.0 else 1.0),
+            ) else continue
+            mut open := 1.0
+            if weathered
+                open = gfx3d.rain_bare(map, cover, blade.root.x, blade.root.y, blade.root.z)
+            # The sun's shadow at the root, for the whole blade.
+            mut sunlit := 1.0
             if map.len() > 0
-                # The sun's shadow at the root, for the whole blade.
                 s := moved(lm, blade.root.x, blade.root.y, blade.root.z)
-                open := visible(map, slots, s, 1.0)
-                if open < 1.0
-                    blade = scene.grass_blade(
-                        field,
-                        ground,
-                        tile.tx,
-                        tile.tz,
-                        i,
-                        shadow: open,
-                    ) else continue
+                sunlit = visible(map, slots, s, 1.0)
+            if sunlit < 1.0 or (weathered and open > 0.0)
+                blade = scene.grass_blade(
+                    field,
+                    ground,
+                    tile.tx,
+                    tile.tz,
+                    i,
+                    shadow: sunlit,
+                    open: open,
+                ) else continue
             mut tips := List[Tip]()
             mut whole := true
             for k in 0..tile.points

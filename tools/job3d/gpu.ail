@@ -2946,6 +2946,34 @@ fn grassy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         off, worst, changed := blocks_off(a, b, bare)
         print("grass by place (round {round}): {off} of 256 blocks differ {off < 8}, worst {worst}, {changed > 20000} drawn")
     scene.grass = []
+    # Snow on grass and on its ground (std.gfx3d.130): at part cover; full in
+    # rain, with the slab in the air as a roof; graded, far past the blades;
+    # the same on level ground, the floor's, without a growth; and a roof over
+    # wet grass with no snow.
+    for round in 0..5
+        mut grown := field
+        grown.reach = if round == 2 or round == 3 then 25.0 else 50.0
+        eye := if round == 0 then gfx3d.v3(33.0, 3.2, 22.0) else gfx3d.v3(32.0, 6.0, 4.0)
+        scene.camera = gfx3d.camera(eye, gfx3d.v3(32.5, 0.6, 32.0), 55.0, 1.0)
+        scene.grade = if round == 2 then gfx3d.Grade() else none
+        scene.snow_cover = [0.5, 1.0, 0.7, 0.6, 0.0][round]
+        scene.wetness = if round == 1 or round == 4 then 1.0 else 0.0
+        scene.rain_cover = if round > 0 then gfx3d.RainCover() else none
+        scene.light.shadows = round > 0
+        if round == 3
+            gpu.set_ground(land, gfx3d.ground([0.1 for _ in 0..33 * 33], 33, 64.0, cover: path))
+            cpu.set_ground(land, gfx3d.ground([0.1 for _ in 0..33 * 33], 33, 64.0, cover: path))
+        scene.grass = [grown]
+        mut a := gpu.render(scene, 256, 256)?
+        # The lit shaders for snow are made one a frame.
+        for _ in 0..24
+            a = gpu.render(scene, 256, 256)?
+        b := cpu.render(scene, 256, 256)?
+        off, worst, changed := blocks_off(a, b, bare)
+        print("grass in snow (round {round}): {off} of 256 blocks differ {off < 8}, worst {worst}, {changed > 20000} drawn")
+    scene.grass = []
+    scene.snow_cover = 0.0
+    scene.rain_cover = none
     # Plots of land that come and go as a player walks (std.gfx3d.95): each
     # step lets one go, puts one in another's place or adds one, and only that
     # one's words are sent; the rest must stay as they were.

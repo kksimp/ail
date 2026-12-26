@@ -1296,6 +1296,14 @@ fn mesh_fragment(
                     b.one,
                 ])])
             clear_of := emit(mut m, 131, b.float_t, [b.one, lamps.snow])
+            if lamps.lawn
+                # Snow lies over what grass makes of its ground
+                # (gfx3d.GroundColor.snowed). OpCompositeConstruct is 80.
+                lamps.lawn_rgb = emit(mut m, 129, b.v3, [
+                    emit(mut m, 142, b.v3, [lamps.lawn_rgb, clear_of]),
+                    emit(mut m, 80, b.v3, [lamps.snow, lamps.snow, lamps.snow]),
+                ])
+                lamps.lawn_laid = emit(mut m, 142, b.v3, [lamps.lawn_laid, clear_of])
             if lamps.cover
                 lamps.open = emit(mut m, 133, b.float_t, [lamps.open, clear_of])
             else
@@ -8637,6 +8645,27 @@ fn Sh.less(mut self, a int, b int) int
 fn Sh.vmix(mut self, a int, b int, t int) int
     self.ext(46, self.v3, [a, b, self.vec3(t, t, t)])
 
+## `gfx3d.puddle_wave` at (`x`, `z`): smooth noise from 0 to 1; its hash is
+## the grass's, `k` its constants. SmoothStep is 49.
+fn Sh.puddle_wave(mut self, x int, z int, k List[int]) int
+    zero := self.f(0.0)
+    one := self.f(1.0)
+    fx := self.floor(x)
+    fz := self.floor(z)
+    ix := self.to_i(fx)
+    iz := self.to_i(fz)
+    ux := self.ext(49, self.float_t, [zero, one, self.sub(x, fx)])
+    uz := self.ext(49, self.float_t, [zero, one, self.sub(z, fz)])
+    mut c := List[int]()
+    for n in 0..4
+        across := self.iand(self.iadd(ix, self.i(n % 2)), self.i(1023))
+        down := self.iand(self.iadd(iz, self.i(n / 2)), self.i(1023))
+        h := self.hash(self.iadd(across, self.imul(down, self.i(1024))), k)
+        c.push(self.mul(self.to_f(h), self.f(1.0 / 1048575.0)))
+    near := self.add(c[0], self.mul(self.sub(c[1], c[0]), ux))
+    far := self.add(c[2], self.mul(self.sub(c[3], c[2]), ux))
+    self.add(near, self.mul(self.sub(far, near), uz))
+
 ## The 20-bit number `gfx3d.grass_hash` makes of `n`.
 fn Sh.hash(mut self, n int, k List[int]) int
     mut h := self.iand(n, k[0])
@@ -8686,7 +8715,7 @@ fn Sh.words(self, lead List[int]) List[int]
 ## With `by_place` it is the shader of fields whose ground has a growth
 ## picture (std.gfx3d.132). Without, whether one is there is a constant, and
 ## what reads and uses it falls away when the driver builds the pipeline.
-pub fn grass_vertex_words(by_place bool = false) List[int]
+pub fn grass_vertex_words(by_place bool = false, weathered bool = false) List[int]
     mut s := Sh(marks: [], head: [], body: [], next: 1)
     entry := s.id()
     vertex := s.id()
@@ -8811,7 +8840,7 @@ pub fn grass_vertex_words(by_place bool = false) List[int]
     # The sun's shadows: whether there are any, the light's matrix, the slots.
     shadows_on := s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(49)])])
     # What rain takes of a blade's light (gfx3d.Scene.grass_wet).
-    rained := s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(53)])])
+    mut rained := s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(53)])])
     mut lmf := List[int]()
     for n in 96..112
         lmf.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(n)])]))
@@ -9009,10 +9038,71 @@ pub fn grass_vertex_words(by_place bool = false) List[int]
     widen := s.div(one, s.mul(share_root, s.ext(31, s.float_t, [share_root])))
     keep := s.mul(s.mul(share, fd[25]), dense)
     fi := s.to_f(i)
-    feet_grow := s.mul(
+    mut feet_grow := s.mul(
         s.least(s.div(s.sub(s.f(gfx3d.GRASS_FEET), away), s.f(gfx3d.GRASS_FEET_RISE)), one),
         s.f(gfx3d.GRASS_FEET_TALL),
     )
+    # Snow (std.gfx3d.130) and a cover over the root (gfx3d.rain_bare), one
+    # texel of the map: from 84 on the frame has gfx3d.rain_slot, at 54
+    # gfx3d.Scene.snow_cover.
+    mut open_sky := one
+    mut snowed := zero
+    mut white := zero
+    if weathered
+        mut rs := List[int]()
+        for n in 84..96
+            rs.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(n)])]))
+        tx := s.add(s.mul(s.part(root, 0), rs[0]), rs[2])
+        ty := s.add(s.mul(s.part(root, 2), rs[1]), rs[3])
+        edge := s.f(gfx3d.RAIN_EDGE)
+        far_edge := s.f(gfx3d.RAIN_EDGE - 1.0)
+        # FOrdGreaterThanEqual is 190, FOrdLessThanEqual 188.
+        mut inside := s.less(zero, rs[11])
+        for test in [
+            s.e(190, s.bool_t, [tx, s.add(rs[4], edge)]),
+            s.e(188, s.bool_t, [tx, s.sub(rs[6], far_edge)]),
+            s.e(190, s.bool_t, [ty, s.add(rs[5], edge)]),
+            s.e(188, s.bool_t, [ty, s.sub(rs[7], far_edge)]),
+        ]
+            inside = s.e(167, s.bool_t, [inside, test])
+        # No float outside the map becomes a whole number.
+        over := s.e(169, s.int_t, [
+            inside,
+            s.iadd(
+                s.imul(s.to_i(s.pick(inside, ty, zero)), s.i(gfx3d.SHADOW_SIZE)),
+                s.to_i(s.pick(inside, tx, zero)),
+            ),
+            c0,
+        ])
+        roof := s.e(61, s.float_t, [s.e(65, float_ptr, [shade_map, c0, over])])
+        depth := s.sub(s.least(s.add(s.mul(s.part(root, 1), rs[8]), rs[9]), one), rs[10])
+        open_sky = s.pick(inside, s.pick(s.e(188, s.bool_t, [depth, roof]), one, zero), one)
+        cover_here := s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(54)])])
+        snowed = s.mul(cover_here, open_sky)
+        feet_grow = s.mul(feet_grow, s.most(
+            s.sub(one, s.mul(snowed, s.f(1.0 / gfx3d.GRASS_SNOW_FEET))),
+            zero,
+        ))
+        # gfx3d.snow_share of the ground at the root.
+        up := s.part(s.unit(s.vec3(s.sub(zero, along_x), one, s.sub(zero, along_z))), 1)
+        faces := s.ext(43, s.float_t, [s.mul(s.sub(up, s.f(0.35)), s.f(1.0 / 0.45)), zero, one])
+        spot_x := s.mul(s.part(root, 0), s.f(gfx3d.SNOW_PATCH))
+        spot_z := s.mul(s.part(root, 2), s.f(gfx3d.SNOW_PATCH))
+        k203 := s.f(2.03)
+        held := s.add(s.mul(s.f(0.65), s.puddle_wave(spot_x, spot_z, hk)), s.mul(
+            s.f(0.35),
+            s.puddle_wave(
+                s.add(s.mul(spot_x, k203), s.f(17.3)),
+                s.add(s.mul(spot_z, k203), s.f(5.1)),
+                hk,
+            ),
+        ))
+        lies := s.sub(s.sub(s.mul(snowed, s.f(1.4)), s.f(0.2)), held)
+        white = s.pick(
+            s.less(zero, snowed),
+            s.mul(faces, s.ext(43, s.float_t, [s.mul(lies, s.f(5.0)), zero, one])),
+            zero,
+        )
     grow := s.pick(low_one, feet_grow, s.least(
         s.div(s.sub(keep, fi), s.add(s.mul(keep, s.f(gfx3d.GRASS_GROW)), one)),
         one,
@@ -9063,6 +9153,9 @@ pub fn grass_vertex_words(by_place bool = false) List[int]
             s.f(0.6),
         )))),
     )
+    snow_low := s.sub(one, s.mul(s.f(gfx3d.GRASS_SNOW_SINK), snowed))
+    if weathered
+        tall = s.mul(tall, snow_low)
     alive := s.e(167, s.bool_t, [
         s.e(167, s.bool_t, [
             s.less(
@@ -9193,6 +9286,12 @@ pub fn grass_vertex_words(by_place bool = false) List[int]
     own := s.add(many, s.mul(s.sub(own_one, many), share))
     lambert := s.mul(s.mul(s.add(s.mul(own, s.sub(one, m)), s.mul(flat, m)), fr[11]), sunlit)
     down := s.sub(half, s.mul(half, s.part(floor, 1)))
+    if weathered
+        # What a cover keeps dry, and what snow lies on.
+        rained = s.mul(rained, open_sky)
+    wet_floor := s.sub(one, s.mul(s.mul(rained, s.sub(one, white)), s.part(floor, 1)))
+    if weathered
+        rained = s.mul(rained, s.sub(one, snowed))
     dry := s.sub(one, s.mul(rained, s.part(floor, 1)))
     lit := s.scaled(
         s.vadd(
@@ -9255,16 +9354,34 @@ pub fn grass_vertex_words(by_place bool = false) List[int]
     low := s.vmul(s.vmix(s.scaled(green_low, shade), ends, gone), tint)
     high := s.vmul(s.vmix(s.scaled(green_high, shade), ends, gone), tint)
     # The ground's own color and light, which a blade's foot starts at.
-    lit_floor := s.vmul(s.vmul(sink, tint), s.scaled(
-        s.vadd(
-            s.vsub(
-                s.scaled(s.vec3(fr[16], fr[17], fr[18]), fd[33]),
-                s.scaled(s.vec3(fr[20], fr[21], fr[22]), down),
-            ),
-            s.scaled(s.vec3(fr[12], fr[13], fr[14]), s.mul(s.mul(flat, fr[11]), sunlit)),
+    floor_light := s.vadd(
+        s.vsub(
+            s.scaled(s.vec3(fr[16], fr[17], fr[18]), fd[33]),
+            s.scaled(s.vec3(fr[20], fr[21], fr[22]), down),
         ),
-        dry,
-    ))
+        s.scaled(s.vec3(fr[12], fr[13], fr[14]), s.mul(s.mul(flat, fr[11]), sunlit)),
+    )
+    lit_floor := s.vmul(s.vmul(sink, tint), s.scaled(floor_light, dry))
+    mut flakes := ones3
+    mut tips := zero
+    mut drift := zero
+    if weathered
+        # The color of snow. SmoothStep is 49.
+        plain_snow := gfx3d.snow_color(false)
+        deep_snow := gfx3d.snow_color(true)
+        flakes = s.vmix(
+            s.vec3(s.f(plain_snow.x), s.f(plain_snow.y), s.f(plain_snow.z)),
+            s.vec3(s.f(deep_snow.x), s.f(deep_snow.y), s.f(deep_snow.z)),
+            s.pick(graded, one, zero),
+        )
+        # Far off a blade is as white as its ground.
+        far := s.pick(fixed, zero, s.ext(49, s.float_t, [
+            s.f(gfx3d.GRASS_SNOW_NEAR),
+            s.f(gfx3d.GRASS_SNOW_FAR),
+            s.div(away, fd[23]),
+        ]))
+        tips = s.mul(snowed, s.sub(one, far))
+        drift = s.mul(white, far)
     floor_near := s.ext(43, s.float_t, [
         s.sub(one, s.div(away, s.most(s.mul(fd[23], half), s.f(0.001)))),
         zero,
@@ -9284,10 +9401,8 @@ pub fn grass_vertex_words(by_place bool = false) List[int]
         s.f(0.7152),
         s.f(0.0722),
     )))
-    foot := s.vadd(s.vmul(lit_floor, under_grass), s.vmul(laid_bright, s.scaled(
-        s.vmix(laid, near_laid, close_floor),
-        hides,
-    )))
+    under_laid := s.scaled(s.vmix(laid, near_laid, close_floor), hides)
+    foot := s.vadd(s.vmul(lit_floor, under_grass), s.vmul(laid_bright, under_laid))
     # The foot itself, the first two points: gfx3d.Ground.under_at, between
     # four pixels of the state. The others read none: OpSelectionMerge is
     # 247, OpBranchConditional 250, OpPhi 245.
@@ -9336,29 +9451,40 @@ pub fn grass_vertex_words(by_place bool = false) List[int]
     far_off := s.scaled(soil, state[0])
     far_laid := s.vmix(s.vmix(green, yellow, state[2]), soil_laid, state[0])
     there := s.mul(s.grass_edge(state[3], state[2]), turns)
-    read_foot := s.vadd(
-        s.vmul(lit_floor, s.vadd(ones3, s.scaled(
-            s.vsub(s.vmix(far_off, soil, close_floor), ones3),
-            there,
-        ))),
-        s.vmul(laid_bright, s.scaled(s.vmix(far_laid, soil_laid, close_floor), there)),
-    )
+    read_own := s.vadd(ones3, s.scaled(s.vsub(s.vmix(far_off, soil, close_floor), ones3), there))
+    read_laid := s.scaled(s.vmix(far_laid, soil_laid, close_floor), there)
+    read_foot := s.vadd(s.vmul(lit_floor, read_own), s.vmul(laid_bright, read_laid))
     s.b(249, [past_it])
     s.b(248, [past_it])
-    foot_here := s.e(245, s.v3, [foot, before, read_foot, read_it])
+    mut foot_here := s.e(245, s.v3, [foot, before, read_foot, read_it])
+    if weathered
+        # Snow is the ground's own color where it lies (GroundColor.snowed);
+        # what grass keeps and lays goes with the rest, by the same light.
+        kept := s.e(245, s.v3, [under_grass, before, read_own, read_it])
+        strewn := s.e(245, s.v3, [under_laid, before, read_laid, read_it])
+        snowy := s.vmul(s.vmix(s.vmul(sink, tint), flakes, white), s.scaled(floor_light, wet_floor))
+        snowy_bright := s.scaled(laid_light, s.dot(snowy, s.vec3(
+            s.f(0.2126),
+            s.f(0.7152),
+            s.f(0.0722),
+        )))
+        foot_here = s.vadd(
+            s.vmul(snowy, s.vmix(kept, ones3, white)),
+            s.vmul(snowy_bright, s.scaled(strewn, s.sub(one, white))),
+        )
     # The same mean color at any distance (gfx3d.grass_seen): what the eye
     # sees of the grass at its slant, against a look from close by.
     # Where fewer blades stand the eye sees deeper.
     seen_near := s.div(s.f(gfx3d.GRASS_SEEN), s.most(dense, s.f(0.01)))
     thin := s.sub(one, s.mul(s.f(gfx3d.GRASS_STRAW_THIN), dry_here))
+    mut stand := s.mul(s.mul(dense, high_share), thin)
+    if weathered
+        stand = s.mul(stand, snow_low)
     slant := s.most(s.dot(floor, s.unit(to_eye)), zero)
     slope := s.div(slant, s.sqrt(s.most(s.sub(one, s.mul(slant, slant)), tiny)))
     deep := s.pick(fixed, seen_near, s.most(
         s.least(
-            s.div(slope, s.most(
-                s.mul(s.mul(fd[35], s.mul(share, widen)), s.mul(s.mul(dense, high_share), thin)),
-                tiny,
-            )),
+            s.div(slope, s.most(s.mul(s.mul(fd[35], s.mul(share, widen)), stand), tiny)),
             seen_near,
         ),
         s.f(1.0e-4),
@@ -9388,7 +9514,7 @@ pub fn grass_vertex_words(by_place bool = false) List[int]
             ),
             s.scaled(s.vsub(foot, root_lit), far_ground),
         ),
-        out,
+        if weathered then s.mul(out, s.sub(s.sub(one, tips), drift)) else out,
     )
     # This point of the blade.
     pairs := s.to_f(s.e(135, s.int_t, [s.iadd(points, s.i(-1)), c2]))
@@ -9465,7 +9591,22 @@ pub fn grass_vertex_words(by_place bool = false) List[int]
     ear := s.vmul(s.vmul(straw, tint), s.vec3(one, s.f(0.88), s.f(0.8)))
     in_head := s.pick(s.e(167, s.bool_t, [s.less(s.f(0.74), t), s.less(t, s.f(0.999))]), head, zero)
     own_color := s.vmix(s.vmix(low, high, t), ear, in_head)
-    color := s.vadd(s.vmix(s.vmul(own_color, lit), foot_here, at_foot), even)
+    mut own_lit := s.vmul(own_color, lit)
+    if weathered
+        # Snow from GRASS_SNOW_FROM of the way up on (Scene.grass_shown).
+        up := s.ext(43, s.float_t, [
+            s.mul(s.sub(t, s.f(gfx3d.GRASS_SNOW_FROM)), s.f(1.0 / (1.0 - gfx3d.GRASS_SNOW_FROM))),
+            zero,
+            one,
+        ])
+        settled := s.mul(s.mul(up, up), s.sub(three, s.mul(two, up)))
+        lies := s.pick(s.e(177, s.bool_t, [s.i(3), points]), one, s.f(gfx3d.GRASS_SNOW_WIDE))
+        own_lit = s.vmix(
+            own_lit,
+            s.vmul(flakes, floor_light),
+            s.add(s.mul(s.mul(tips, lies), settled), drift),
+        )
+    color := s.vadd(s.vmix(own_lit, foot_here, at_foot), even)
     # The grade (std.gfx3d.39): exposure, the tone's curve, then the screen's
     # gamma; without one the light as it is.
     e := s.scaled(color, fr[15])

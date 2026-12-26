@@ -1,0 +1,85 @@
+## Snow on grass (std.gfx3d.130): blades stand lower and white from the tip
+## down, the low ones at the feet go first, a roof keeps them all as they
+## were, and no line shows where the blades end.
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+SIDE := 256.0
+
+## The mean light of a picture of what is `ahead` units off, level ground
+## with a field that reaches 60 units, under a full cover.
+fn seen(ahead float) float ! render.RenderError
+    mut r := render.software()
+    land := r.add_ground(gfx3d.ground([0.0 for _ in 0..81], 9, SIDE))
+    ground := r.add_mesh(gfx3d.Mesh(
+        positions: [0.0, 0.0, 0.0, SIDE, 0.0, 0.0, SIDE, 0.0, SIDE, 0.0, 0.0, SIDE],
+        normals: [0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
+        indices: [0, 2, 1, 0, 3, 2],
+    ))
+    field := gfx3d.Grass(ground: land, at: gfx3d.v3(0.0, 0.0, 0.0), reach: 60.0, patchy: 0.0)
+    eye := gfx3d.v3(128.0, 2.0 + ahead * 0.1, 10.0)
+    camera := gfx3d.camera(eye, gfx3d.v3(128.0, 0.0, 10.0 + ahead), 3.0, 1.0)
+    mut scene := gfx3d.scene(
+        camera,
+        [gfx3d.Instance(mesh: ground, at: gfx3d.v3(0.0, 0.0, 0.0), color: field.far)],
+        0x000000,
+    )
+    scene.grass = [field]
+    scene.snow_cover = 1.0
+    px := r.render(scene, 96, 96)?.pixels
+    mut sum := 0
+    for i in 0..px.len() / 4
+        sum += px[i * 4].to_int() + px[i * 4 + 1].to_int() + px[i * 4 + 2].to_int()
+    sum.to_float() / (px.len() / 4 * 3).to_float()
+
+fn main() ! render.RenderError
+    land := gfx3d.ground([0.0 for _ in 0..81], 9, 64.0)
+    camera := gfx3d.camera(gfx3d.v3(36.0, 1.6, 26.0), gfx3d.v3(36.0, 0.0, 30.0), 60.0, 1.0)
+    mut scene := gfx3d.scene(camera, [], 0x000000)
+    field := gfx3d.Grass(ground: 0, at: gfx3d.v3(0.0, 0.0, 0.0))
+    scene.grass = [field]
+    print("no weather: {scene.grass_weathered()}")
+    low := field.blades()
+    for cover in [0.0, 0.3, 0.6, 1.0]
+        scene.snow_cover = cover
+        mut feet := 0
+        for i in low..low + 400
+            if scene.grass_blade(field, land, 4, 3, i) != none
+                feet += 1
+        plain := scene.grass_blade(field, land, 4, 3, 0, open: 0.0) else continue
+        blade := scene.grass_blade(field, land, 4, 3, 0) else continue
+        tip := scene.grass_shown(blade, 1.0)
+        print("cover {cover}: {blade.tall / plain.tall:.2} as tall, tip {tip.x:.2} {tip.y:.2} {tip.z:.2}, low blades {feet > 0}, weather {scene.grass_weathered()}")
+
+    # Under a roof all is as without snow.
+    scene.snow_cover = 0.0
+    before := scene.grass_blade(field, land, 4, 3, 0) else return
+    scene.snow_cover = 1.0
+    roofed := scene.grass_blade(field, land, 4, 3, 0, open: 0.0) else return
+    print("under a roof: {roofed.tall == before.tall} {scene.grass_shown(roofed, 1.0) == scene.grass_shown(before, 1.0)}")
+
+    # One texel of the map says whether a root is under a cover.
+    scene.rain_cover = gfx3d.RainCover()
+    scene.light.shadows = true
+    slot := gfx3d.rain_slot(scene.rain_square())
+    mut map := [1.0 for _ in 0..gfx3d.SHADOW_SIZE * gfx3d.SHADOW_SIZE]
+    tx := (36.0 * slot[0] + slot[2]).floor().to_int()
+    ty := (30.0 * slot[1] + slot[3]).floor().to_int()
+    map[ty * gfx3d.SHADOW_SIZE + tx] = 3.0 * slot[8] + slot[9]
+    print("roof at 3: {gfx3d.rain_bare(map, slot, 36.0, 0.0, 30.0)} under it, {gfx3d.rain_bare(map, slot, 36.0, 4.0, 30.0)} on it, {gfx3d.rain_bare(map, slot, 37.0, 0.0, 30.0)} beside it")
+
+    # What a GPU reads: the cover at 54, the map's square from 84.
+    _, starts := gfx3d.ground_words([land])
+    block := scene.grass_block([land], starts, camera.view_proj, rain: slot)
+    print("block: {block[54]} {block.slice(84, 96) == slot}")
+    white := gfx3d.snow_color(false)
+    print("snow: {white.x} {white.y} {white.z}, darker in linear light {gfx3d.snow_color(true).x < white.x}")
+    mixed := gfx3d
+        .GroundColor(own: gfx3d.v3(0.5, 0.5, 0.5), laid: gfx3d.v3(0.2, 0.2, 0.2))
+        .snowed(0.5)
+    print("ground half under snow: keeps {mixed.own.x}, laid {mixed.laid.x}")
+
+    last := seen(50.0)?
+    past := seen(75.0)?
+    print("no line where the blades end: {(last / past - 1.0).abs() < 0.03}")

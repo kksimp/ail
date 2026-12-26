@@ -2867,6 +2867,22 @@ The frame is wet (std.gfx3d.49) for the shaders' purpose while `snow_cover`
 is above 0, with no water where `wetness` is 0. At 0 every picture is as
 without. The three renderers draw the same picture. *(ADR 1838)*
 
+Grass (std.gfx3d.95) takes the snow at each root: `c` is `snow_cover`, or 0
+where the one texel of the rain's square over the root says a cover is there
+(`rain_bare`). The blade's height is multiplied by `1 - GRASS_SNOW_SINK * c`
+(0.7), and that of the low blades at the feet by `1 - c / GRASS_SNOW_FEET`
+(0.5) as well. Its color goes to the snow's, in the light of the ground, by
+`c * smoothstep(GRASS_SNOW_FROM, 1, h)` (0.3), with `h` how far up the blade;
+a blade of three points takes `GRASS_SNOW_WIDE` (0.6) of that. From
+`GRASS_SNOW_NEAR` (0.25) to `GRASS_SNOW_FAR` (0.8) of `reach` that gives way,
+smoothly, to the ground's own `snow_share` there for the whole blade, so no
+line shows where the blades end. Where the ground under grass (std.gfx3d.115)
+is white by `s`, what grass takes from it and lays on it is multiplied by
+`1 - s` (`GroundColor.snowed`). Grass under a cover is dry too: what rain
+takes of its light (std.gfx3d.123) is none there. Only a scene with snow, or
+with wetness and a cover (`scene.grass_weathered()`), runs the blade shaders
+that do this. *(ADR 1848)*
+
 ```ail rules=std.gfx3d.130
 use std.gfx3d
 
