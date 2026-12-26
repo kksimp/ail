@@ -931,7 +931,27 @@ SHADERS := """
         float fi = float(iid);
         float grow = min((keep - fi) / (keep * 0.1 + 1.0), 1.0);
         float left = saturate((reach - away) / (reach * 0.2));
-        float tall = max(g[o + 10] * (0.6 + 0.8 * tall_r) * grow * left * grows, 0.0);
+        // The patch (gfx3d.grass_patch): how dry and how tall around here.
+        float pgx = max(x, 0.0) / 6.0;
+        float pgz = max(z, 0.0) / 6.0;
+        int pcx = int(floor(pgx));
+        int pcz = int(floor(pgz));
+        float pfx = pgx - float(pcx);
+        float pfz = pgz - float(pcz);
+        float psx = pfx * pfx * (3.0 - 2.0 * pfx);
+        float psz = pfz * pfz * (3.0 - 2.0 * pfz);
+        uint p00 = grass_hash(uint(pcx * 331 + pcz * 7919 + 20973));
+        uint p10 = grass_hash(uint((pcx + 1) * 331 + pcz * 7919 + 20973));
+        uint p01 = grass_hash(uint(pcx * 331 + (pcz + 1) * 7919 + 20973));
+        uint p11 = grass_hash(uint((pcx + 1) * 331 + (pcz + 1) * 7919 + 20973));
+        float d0 = mix(float(p00 & 255u), float(p10 & 255u), psx);
+        float d1 = mix(float(p01 & 255u), float(p11 & 255u), psx);
+        float t0 = mix(float((p00 >> 8) & 255u), float((p10 >> 8) & 255u), psx);
+        float t1 = mix(float((p01 >> 8) & 255u), float((p11 >> 8) & 255u), psx);
+        float patch_dry = mix(d0, d1, psz) / 255.0;
+        float patch_tall = mix(t0, t1, psz) / 255.0;
+        float tall = max(g[o + 10] * (0.6 + 0.8 * tall_r) * grow * left * grows
+            * (1.0 + g[o + 26] * (patch_tall - 0.5)), 0.0);
         if (!(fi < keep && x < g[o + 3] && z < g[o + 3])) tall = 0.0;
         float sn = sin(turn);
         float cs = cos(turn);
@@ -952,17 +972,25 @@ SHADERS := """
         float own = facing > 0.0 ? facing : -facing * g[o + 15];
         float3 ground_n = normalize(float3(-along_x, 1.0, -along_z));
         float level_light = max(dot(ground_n, to_sun), 0.0);
-        float far_share = 1.0 - 0.5 * share;
+        float far_share = 1.0 - 0.5 * share * left;
         float lambert = (own * (1.0 - far_share) + level_light * far_share) * g[27];
         float down = 0.5 - 0.5 * ground_n.y;
-        float3 lit = float3(g[32], g[33], g[34]) - float3(g[36], g[37], g[38]) * down
-            + float3(g[28], g[29], g[30]) * lambert;
+        float3 sky_light = float3(g[32], g[33], g[34]) - float3(g[36], g[37], g[38]) * down;
+        float3 lit = sky_light + float3(g[28], g[29], g[30]) * lambert;
         bool graded = g[35] > 0.5;
         if (graded) tint = pow(tint, float3(2.2, 2.2, 2.2));
         float shade = 0.8 + 0.4 * shade_r;
         float3 sink = float3(g[o + 20], g[o + 21], g[o + 22]);
-        float3 low = mix(float3(g[o + 12], g[o + 13], g[o + 14]) * shade, sink, 1.0 - left) * tint;
-        float3 high = mix(float3(g[o + 16], g[o + 17], g[o + 18]) * shade, sink, 1.0 - left) * tint;
+        // Dry grass: more in some patches, and one blade in 32 anywhere.
+        float lone = ((b >> 3) & 31u) == 0u ? 1.5 : 0.0;
+        float dryness = min(g[o + 26] * (patch_dry * patch_dry + lone), 1.0);
+        float3 straw = float3(g[o + 28], g[o + 29], g[o + 30]);
+        float3 green_low = mix(float3(g[o + 12], g[o + 13], g[o + 14]), straw * 0.55, dryness);
+        float3 green_high = mix(float3(g[o + 16], g[o + 17], g[o + 18]), straw, dryness);
+        float3 low = mix(green_low * shade, sink, 1.0 - left) * tint;
+        float3 high = mix(green_high * shade, sink, 1.0 - left) * tint;
+        // The ground's own color and light, which a blade's foot starts at.
+        float3 foot = sink * tint * (sky_light + float3(g[28], g[29], g[30]) * (level_light * g[27]));
         // This point of the blade; a blade that is not drawn is all at its root.
         float t = float(int(vid) / 2) / float((points - 1) / 2);
         float wide = g[o + 11] * (0.7 + 0.6 * lean_r) / share;
@@ -972,7 +1000,7 @@ SHADERS := """
         if (tall > 0.0) place = root + float3(lean.x * up + cs * aside,
                                               tall * t * (1.0 - t) + lean.y * up,
                                               lean.z * up + sn * aside);
-        float3 color = mix(low, high, t) * lit;
+        float3 color = mix(mix(low, high, t) * lit, foot, max(1.0 - 4.0 * t, 0.0));
         float3 seen = saturate(color);
         if (graded) \{
             // The grade (std.gfx3d.39): exposure, the tone's curve, the screen's gamma.

@@ -2360,7 +2360,12 @@ nothing as the camera nears, and over the last fifth of `reach`
 (`GRASS_SINK`) blades sink into the ground and take the colour `far`. Past
 `reach` nothing is drawn. A blade is a strip of `points` points (9, 5 or 3;
 `blade_share`, `Blade.point`) from `root` colour to `tip`, bent as it
-leans. The wind leans it by `sway` times the gust at its root
+leans; its foot is the colour `far`, the ground's, in the ground's light,
+and a quarter of the way up it is the blade's own. `grass_patch(x, z)` is how
+dry and how tall the grass is around a place, numbers that change slowly
+over patches of `GRASS_PATCH` (6) units: with `patchy` (0 to 1) the height
+follows it, blades turn towards the colour `dry` by its square, and one
+blade in 32 is dry anywhere. The wind leans it by `sway` times the gust at its root
 (`Scene.gust`, std.gfx3d.42) and flutters it. Its light is worked out once
 a point (`scene.grass_shown`): the sun on its face, the share `through` of
 it from behind, mixed towards the ground's own light as the blade is
@@ -2373,7 +2378,7 @@ units, 5 within `GRASS_MID` (40) and 3 beyond, less where `Grass.points` or
 `detail` says so. `Timings.blades` and `blade_points` count what was sent
 (`grass_sent`). A GPU makes each blade in its vertex shader from the frame's
 floats (`scene.grass_block`) and the grounds' words (`ground_words`), one
-draw a square, solid, before the scene's items. At most `GRASS_FIELDS` (32)
+draw a square, solid, before the scene's items. At most `GRASS_FIELDS` (24)
 fields are drawn. Blades are thinner than a pixel, so the renderers agree
 in the mean colour of a block of pixels and not pixel by pixel. *(ADR 1807)*
 

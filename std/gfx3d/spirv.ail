@@ -7124,7 +7124,7 @@ pub fn grass_vertex_words() List[int]
     for n in 16..49
         fr.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(n)])]))
     mut fd := List[int]()
-    for n in 0..26
+    for n in 0..31
         fd.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.iadd(o, s.i(n))])]))
     hk := [s.i(0xFFFFF), s.i(1597), s.i(51749), s.i(7), s.i(1213), s.i(3571), s.i(9), s.i(1933)]
     low16 := s.i(0xFFFF)
@@ -7208,9 +7208,43 @@ pub fn grass_vertex_words() List[int]
         zero,
         one,
     ])
+    # The patch (gfx3d.grass_patch): how dry and how tall around here.
+    by_patch := s.f(1.0 / gfx3d.GRASS_PATCH)
+    pgx := s.mul(s.most(x, zero), by_patch)
+    pgz := s.mul(s.most(z, zero), by_patch)
+    pcx := s.to_i(s.floor(pgx))
+    pcz := s.to_i(s.floor(pgz))
+    pfx := s.sub(pgx, s.to_f(pcx))
+    pfz := s.sub(pgz, s.to_f(pcz))
+    three := s.f(3.0)
+    two := s.f(2.0)
+    psx := s.mul(s.mul(pfx, pfx), s.sub(three, s.mul(two, pfx)))
+    psz := s.mul(s.mul(pfz, pfz), s.sub(three, s.mul(two, pfz)))
+    mut dries := List[int]()
+    mut talls := List[int]()
+    for n in 0..4
+        corner := s.iadd(
+            s.iadd(
+                s.imul(s.iadd(pcx, s.i(n % 2)), s.i(331)),
+                s.imul(s.iadd(pcz, s.i(n / 2)), s.i(7919)),
+            ),
+            s.i(20973),
+        )
+        ph := s.hash(corner, hk)
+        dries.push(s.mul(s.to_f(s.iand(ph, c255)), by255))
+        talls.push(s.mul(s.to_f(s.iand(s.shr(ph, c8), c255)), by255))
+    d0 := s.add(dries[0], s.mul(s.sub(dries[1], dries[0]), psx))
+    d1 := s.add(dries[2], s.mul(s.sub(dries[3], dries[2]), psx))
+    t0 := s.add(talls[0], s.mul(s.sub(talls[1], talls[0]), psx))
+    t1 := s.add(talls[2], s.mul(s.sub(talls[3], talls[2]), psx))
+    patch_dry := s.add(d0, s.mul(s.sub(d1, d0), psz))
+    patch_tall := s.add(t0, s.mul(s.sub(t1, t0), psz))
     mut tall := s.mul(
-        s.mul(s.mul(fd[10], s.add(s.f(0.6), s.mul(s.f(0.8), tall_r))), s.mul(grow, out)),
-        tints[3],
+        s.mul(
+            s.mul(s.mul(fd[10], s.add(s.f(0.6), s.mul(s.f(0.8), tall_r))), s.mul(grow, out)),
+            tints[3],
+        ),
+        s.add(one, s.mul(fd[26], s.sub(patch_tall, half))),
     )
     alive := s.e(167, s.bool_t, [
         s.e(167, s.bool_t, [s.less(fi, keep), s.less(x, fd[3])]),
@@ -7248,7 +7282,7 @@ pub fn grass_vertex_words() List[int]
     own := s.pick(s.less(zero, c), c, s.mul(s.sub(zero, c), fd[15]))
     floor := s.unit(s.vec3(s.sub(zero, along_x), one, s.sub(zero, along_z)))
     flat := s.most(s.dot(floor, to_sun), zero)
-    m := s.sub(one, s.mul(half, share))
+    m := s.sub(one, s.mul(s.mul(half, share), out))
     lambert := s.mul(s.add(s.mul(own, s.sub(one, m)), s.mul(flat, m)), fr[11])
     down := s.sub(half, s.mul(half, s.part(floor, 1)))
     lit := s.vadd(
@@ -7263,8 +7297,19 @@ pub fn grass_vertex_words() List[int]
     shade := s.add(s.f(0.8), s.mul(s.f(0.4), shade_r))
     sink := s.vec3(fd[20], fd[21], fd[22])
     gone := s.sub(one, out)
-    low := s.vmul(s.vmix(s.scaled(s.vec3(fd[12], fd[13], fd[14]), shade), sink, gone), tint)
-    high := s.vmul(s.vmix(s.scaled(s.vec3(fd[16], fd[17], fd[18]), shade), sink, gone), tint)
+    # Dry grass: more in some patches, and one blade in 32 anywhere.
+    lone := s.pick(s.e(170, s.bool_t, [s.iand(s.shr(b, s.i(3)), s.i(31)), c0]), s.f(1.5), zero)
+    dryness := s.least(s.mul(fd[26], s.add(s.mul(patch_dry, patch_dry), lone)), one)
+    straw := s.vec3(fd[28], fd[29], fd[30])
+    green_low := s.vmix(s.vec3(fd[12], fd[13], fd[14]), s.scaled(straw, s.f(0.55)), dryness)
+    green_high := s.vmix(s.vec3(fd[16], fd[17], fd[18]), straw, dryness)
+    low := s.vmul(s.vmix(s.scaled(green_low, shade), sink, gone), tint)
+    high := s.vmul(s.vmix(s.scaled(green_high, shade), sink, gone), tint)
+    # The ground's own color and light, which a blade's foot starts at.
+    foot := s.vmul(s.vmul(sink, tint), s.vadd(
+        s.vsub(s.vec3(fr[16], fr[17], fr[18]), s.scaled(s.vec3(fr[20], fr[21], fr[22]), down)),
+        s.scaled(s.vec3(fr[12], fr[13], fr[14]), s.mul(flat, fr[11])),
+    ))
     # This point of the blade.
     c2 := s.i(2)
     pairs := s.to_f(s.e(135, s.int_t, [s.iadd(points, s.i(-1)), c2]))
@@ -7282,7 +7327,8 @@ pub fn grass_vertex_words() List[int]
     ))
     # A blade that is not drawn is all at its root: no pixel.
     shown := s.vmix(root, place, s.pick(s.less(zero, tall), one, zero))
-    color := s.vmul(s.vmix(low, high, t), lit)
+    at_foot := s.most(s.sub(one, s.mul(s.f(4.0), t)), zero)
+    color := s.vmix(s.vmul(s.vmix(low, high, t), lit), foot, at_foot)
     # The grade (std.gfx3d.39): exposure, the tone's curve, then the screen's
     # gamma; without one the light as it is.
     e := s.scaled(color, fr[15])

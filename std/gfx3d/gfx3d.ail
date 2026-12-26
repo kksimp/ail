@@ -6281,7 +6281,10 @@ pub fn sky_faces(sky Sky, size int = 128) List[image.Image] ! image.ImageError
 pub GRASS_TILE := 8.0
 
 ## The most fields of grass in a scene; more are not drawn.
-pub GRASS_FIELDS := 32
+pub GRASS_FIELDS := 24
+
+## The side of the patches a field's color and height change over slowly.
+pub GRASS_PATCH := 6.0
 
 ## The most blades in one square.
 pub GRASS_MOST := 65536
@@ -6403,11 +6406,17 @@ pub struct Grass
     ## A blade's height and its width at the root, about: each blade differs.
     pub height float = 0.4
     pub width float = 0.012
-    ## The blades' colors at the root and at the tip, and the color far grass
-    ## sinks into: the ground's.
+    ## The blades' colors at the root and at the tip, and the ground's: a
+    ## blade's foot starts at `far` and far grass sinks into it, so the item
+    ## under the field should have this color.
     pub root int = 0x1f3a12
     pub tip int = 0x7da043
-    pub far int = 0x48602a
+    pub far int = 0x55752f
+    ## The color of dry grass, and how patchy the field is from 0 to 1: its
+    ## height and its share of dry blades change slowly over the ground, and
+    ## one blade in 32 is dry anywhere. 0 is one even green.
+    pub dry int = 0xa39a52
+    pub patchy float = 0.5
     ## How much of the light behind a blade comes through it (std.gfx3d.55).
     pub through float = 0.4
     ## How far a blade gives to `Scene.wind`, as its height's share for a
@@ -6460,6 +6469,7 @@ pub struct Blade
     pub low Vec3
     pub high Vec3
     pub lit Vec3
+    pub foot Vec3
     pub taken float
 
 ## How far up blade point `k` of `points` is, 0 at the root to 1 at the tip:
@@ -6482,6 +6492,30 @@ fn grass_rgb(color int, linear bool) Vec3
     g := (color / 256 % 256).to_float() / 255.0
     b := (color % 256).to_float() / 255.0
     if linear then v3(r.pow(2.2), g.pow(2.2), b.pow(2.2)) else v3(r, g, b)
+
+## How dry and how tall the grass is around a place of a field, each from 0
+## to 1 (std.gfx3d.95): numbers `grass_hash` gives the corners of patches of
+## `GRASS_PATCH` units, smoothed between them, so they change slowly.
+pub fn grass_patch(x float, z float)(float, float)
+    gx := x.max(0.0) / GRASS_PATCH
+    gz := z.max(0.0) / GRASS_PATCH
+    cx := gx.floor().to_int()
+    cz := gz.floor().to_int()
+    fx := gx - cx.to_float()
+    fz := gz - cz.to_float()
+    sx := fx * fx * (3.0 - 2.0 * fx)
+    sz := fz * fz * (3.0 - 2.0 * fz)
+    mut dry := [0.0, 0.0, 0.0, 0.0]
+    mut tall := [0.0, 0.0, 0.0, 0.0]
+    for n in 0..4
+        h := grass_hash((cx + n % 2) * 331 + (cz + n / 2) * 7919 + 20973)
+        dry[n] = (h & 255).to_float() / 255.0
+        tall[n] = ((h >> 8) & 255).to_float() / 255.0
+    d0 := dry[0] + (dry[1] - dry[0]) * sx
+    d1 := dry[2] + (dry[3] - dry[2]) * sx
+    t0 := tall[0] + (tall[1] - tall[0]) * sx
+    t1 := tall[2] + (tall[3] - tall[2]) * sx
+    (d0 + (d1 - d0) * sz, t0 + (t1 - t0) * sz)
 
 ## Blade `i` of square `tx`, `tz` of `field` on `ground` (std.gfx3d.95), or
 ## `none` when it is not drawn: thinned away, past `reach`, or where nothing
@@ -6521,7 +6555,14 @@ pub fn Scene.grass_blade(
         return none
     grow := ((keep - i.to_float()) / (keep * GRASS_GROW + 1.0)).min(1.0)
     out := ((field.reach - away) / (field.reach * GRASS_SINK)).max(0.0).min(1.0)
-    tall := field.height * (0.6 + 0.8 * tall_r) * grow * out * grows
+    patchy := field.patchy.max(0.0).min(1.0)
+    patch_dry, patch_tall := grass_patch(x, z)
+    tall := field.height
+        * (0.6 + 0.8 * tall_r)
+        * grow
+        * out
+        * grows
+        * (1.0 + patchy * (patch_tall - 0.5))
     if tall <= 0.0
         return none
     side := v3(turn.cos(), 0.0, turn.sin())
@@ -6544,8 +6585,10 @@ pub fn Scene.grass_blade(
     own := if c > 0.0 then c else (0.0 - c) * field.through.max(0.0).min(1.0)
     floor := v3(0.0 - along_x, 1.0, 0.0 - along_z).unit()
     flat := floor.dot(to_sun).max(0.0)
-    m := 1.0 - 0.5 * share
+    # A blade sinking at the end of `reach` takes all of the ground's light.
+    m := 1.0 - 0.5 * share * out
     lambert := (own * (1.0 - m) + flat * m) * self.light.diffuse * shadow
+    level_light := flat * self.light.diffuse * shadow
     sun := grass_rgb(self.light.sun_color, false)
     sky := grass_rgb(self.light.ambient_color, false)
     under := self.light.under()
@@ -6561,8 +6604,28 @@ pub fn Scene.grass_blade(
     if linear
         tint = v3(cr.pow(2.2), cg.pow(2.2), cb.pow(2.2))
     sink := grass_rgb(field.far, linear)
-    low_c := grass_rgb(field.root, linear).times(shade)
-    high_c := grass_rgb(field.tip, linear).times(shade)
+    # Dry grass: more of it in some patches, and one blade in 32 anywhere.
+    lone := if ((b >> 3) & 31) == 0 then 1.5 else 0.0
+    dryness := (patchy * (patch_dry * patch_dry + lone)).min(1.0)
+    straw := grass_rgb(field.dry, linear)
+    green_low := grass_rgb(field.root, linear)
+    green_high := grass_rgb(field.tip, linear)
+    low_c := v3(
+        green_low.x + (straw.x * 0.55 - green_low.x) * dryness,
+        green_low.y + (straw.y * 0.55 - green_low.y) * dryness,
+        green_low.z + (straw.z * 0.55 - green_low.z) * dryness,
+    ).times(shade)
+    high_c := v3(
+        green_high.x + (straw.x - green_high.x) * dryness,
+        green_high.y + (straw.y - green_high.y) * dryness,
+        green_high.z + (straw.z - green_high.z) * dryness,
+    ).times(shade)
+    # The ground's own color and light, which a blade's foot starts at.
+    foot := v3(
+        sink.x * tint.x * (self.light.ambient * sky.x - under.x * down + level_light * sun.x),
+        sink.y * tint.y * (self.light.ambient * sky.y - under.y * down + level_light * sun.y),
+        sink.z * tint.z * (self.light.ambient * sky.z - under.z * down + level_light * sun.z),
+    )
     low := v3(
         (low_c.x + (sink.x - low_c.x) * (1.0 - out)) * tint.x,
         (low_c.y + (sink.y - low_c.y) * (1.0 - out)) * tint.y,
@@ -6588,6 +6651,7 @@ pub fn Scene.grass_blade(
         low: low,
         high: high,
         lit: lit,
+        foot: foot,
         taken: taken,
     )
 
@@ -6605,9 +6669,14 @@ fn grass_toned(light float, grade Grade?) float
 ## as drawn with `eye` (std.gfx3d.39, .77), then the fog's share (.38).
 pub fn Scene.grass_shown(self, blade Blade, t float, eye float = 1.0) Vec3
     grade := self.eyed(eye)
-    r := grass_toned((blade.low.x + (blade.high.x - blade.low.x) * t) * blade.lit.x, grade)
-    g := grass_toned((blade.low.y + (blade.high.y - blade.low.y) * t) * blade.lit.y, grade)
-    b := grass_toned((blade.low.z + (blade.high.z - blade.low.z) * t) * blade.lit.z, grade)
+    # The foot is the ground's color; a quarter of the way up it is the blade's.
+    w := (1.0 - 4.0 * t).max(0.0)
+    cr := (blade.low.x + (blade.high.x - blade.low.x) * t) * blade.lit.x
+    cg := (blade.low.y + (blade.high.y - blade.low.y) * t) * blade.lit.y
+    cb := (blade.low.z + (blade.high.z - blade.low.z) * t) * blade.lit.z
+    r := grass_toned(cr + (blade.foot.x - cr) * w, grade)
+    g := grass_toned(cg + (blade.foot.y - cg) * w, grade)
+    b := grass_toned(cb + (blade.foot.z - cb) * w, grade)
     fog := self.fog else return v3(r, g, b)
     haze := grass_rgb(fog.color, false)
     v3(
@@ -6697,7 +6766,7 @@ pub fn grass_sent(tiles List[GrassTile])(int, int)
 
 ## The floats of the frame's part of `Scene.grass_block` and of each field's.
 pub GRASS_FRAME_FLOATS := 96
-pub GRASS_FIELD_FLOATS := 28
+pub GRASS_FIELD_FLOATS := 32
 
 ## Every ground as the 32-bit words a GPU's blade shader reads, and where
 ## each ground's words start: its heights as floats, row by row, then its
@@ -6826,4 +6895,9 @@ pub fn Scene.grass_block(
         out[o + 23] = field.reach
         out[o + 24] = field.near
         out[o + 25] = field.blades().to_float()
+        out[o + 26] = field.patchy.max(0.0).min(1.0)
+        dry := grass_rgb(field.dry, linear)
+        out[o + 28] = dry.x
+        out[o + 29] = dry.y
+        out[o + 30] = dry.z
     out

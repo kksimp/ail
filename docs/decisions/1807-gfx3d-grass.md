@@ -37,6 +37,12 @@ Grass in Ghost of Tsushima"), written from the talk; no code is ported.
 - **Solid strips, all light at the points.** No blending, no cut-off, no
   texture: each pixel is shaded once and the fragment stage hands on a
   colour. Drawn before the items, so what stands in grass hides it early.
+- **A blade's foot is the ground's colour (`far`) in the ground's light,**
+  and a sinking blade ends as exactly that, so feet do not stand on the
+  ground as dark stubs and the end of `reach` does not show. The item under
+  the field is given the colour `far`.
+- **Height and dryness change slowly over patches of 6 units** (`patchy`,
+  `dry`), from the same hashes; a few blades are dry anywhere.
 - **The wind is the scene's gust** (`Scene.gust`, ADR 1809), so grass,
   swaying items and cloth lean together.
 - **Room is kept in the frame's floats for eight places that push blades
