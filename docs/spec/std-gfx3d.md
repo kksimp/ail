@@ -2382,3 +2382,32 @@ fn main()
             seen += 1
     print(seen > 100)
 ```
+
+**std.gfx3d.121** — `Scene.splashes`, 0 by default, from 0 to 1, is the rings
+rain leaves where it lands. `splash_count()` of them are drawn, `rain` times
+`splashes` of `SPLASHES` (800), and none without rain or in a scene that is
+not `covered()` (std.gfx3d.85): the rain's square says how high the highest
+thing that casts shadows is at a place, and a splash lies on it, flat. So
+ground that does not cast shadows gets none. It needs flat ground, the four
+texels beside its own within `SPLASH_FLAT` (0.07) of its height, so that
+leaves, blades and the edges of roofs get none. Each lasts `SPLASH_LIFE` (0.18)
+seconds at one place in the world within `SPLASH_REACH` (10) of the eye, and
+is a ring that grows to `SPLASH_SIZE` (0.09) and fades, in the color of the
+rain's light from the sky and sun. They are drawn after the streaks, hidden
+by what is nearer and hiding nothing. `rain_splash(rain_block(...), i, map)`
+is one splash as every renderer draws it. *(ADR 1829)*
+
+```ail rules=std.gfx3d.121
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 6.0), gfx3d.v3(0.0, 1.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0x000000)
+    scene.light.shadows = true
+    scene.rain = 1.0
+    scene.splashes = 1.0
+    print(scene.splash_count())
+    scene.rain_cover = gfx3d.RainCover()
+    print(scene.splash_count())
+    print(gfx3d.splash_ring(0.75))
+```

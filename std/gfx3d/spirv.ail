@@ -7417,6 +7417,16 @@ pub fn splash_vertex_words() List[int]
     texel := s.iadd(s.imul(s.to_i(s.floor(ty)), s.i(gfx3d.SHADOW_SIZE)), s.to_i(s.floor(tx)))
     where := s.e(169, s.int_t, [inside, texel, c0])
     deep := s.e(61, s.float_t, [s.e(65, float_ptr, [shade_map, c0, where])])
+    # Flat ground only, so no rings on leaves (gfx3d.SPLASH_FLAT).
+    over := s.mul(s.f(gfx3d.SPLASH_FLAT), s.ext(4, s.float_t, [slot[8]]))
+    mut level := s.less(zero, one)
+    for step in [1, -1, gfx3d.SHADOW_SIZE, 0 - gfx3d.SHADOW_SIZE]
+        near_texel := s.e(169, s.int_t, [inside, s.iadd(texel, s.i(step)), c0])
+        there := s.e(61, s.float_t, [s.e(65, float_ptr, [shade_map, c0, near_texel])])
+        level = s.e(167, s.bool_t, [level, s.e(188, s.bool_t, [
+            s.ext(4, s.float_t, [s.sub(there, deep)]),
+            over,
+        ])])
     y := s.div(s.sub(deep, slot[9]), slot[8])
     dx := s.sub(x, b[16])
     dz := s.sub(z, b[18])
@@ -7429,6 +7439,7 @@ pub fn splash_vertex_words() List[int]
         one,
     ]))
     mut shown := s.e(167, s.bool_t, [inside, s.less(deep, one)])
+    shown = s.e(167, s.bool_t, [shown, level])
     # GLSL.std.450 FAbs 4.
     for test in [
         s.e(188, s.bool_t, [s.ext(4, s.float_t, [s.sub(y, b[17])]), s.f(gfx3d.RAIN_HEIGHT)]),

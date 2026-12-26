@@ -24,6 +24,27 @@ fn picture(splashes float, cover bool, time float) image.Image ! render.RenderEr
     scene.time = time
     r.render(scene, 256, 256)
 
+## Rings on a row of thin upright cards instead of a floor.
+fn on_blades(splashes float) image.Image ! render.RenderError
+    mut r := render.software()
+    cube := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    mut items := List[gfx3d.Instance]()
+    for k in 0..60
+        items.push(gfx3d.Instance(
+            mesh: cube,
+            at: gfx3d.v3(k.to_float() * 0.2 - 6.0, -0.5, 0.0),
+            color: 0x203040,
+            scale: gfx3d.v3(0.04, 1.0, 12.0),
+        ))
+    camera := gfx3d.camera(gfx3d.v3(0.0, 2.0, 3.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+    mut scene := gfx3d.scene(camera, items, 0x101820)
+    scene.light.shadows = true
+    scene.rain = 1.0
+    scene.splashes = splashes
+    scene.rain_cover = gfx3d.RainCover()
+    scene.time = 1.0
+    r.render(scene, 256, 256)
+
 fn changed(a image.Image, b image.Image) int
     mut count := 0
     for p in 0..a.width * a.height
@@ -35,6 +56,7 @@ fn main() ! render.RenderError
     print("the card's shaders are SPIR-V: {spirv.splash_vertex_words()[0] == 0x07230203} {spirv.splash_fragment_words()[0] == 0x07230203}")
     with_rings := picture(1.0, true, 1.0)?
     print("rings at 1: {changed(picture(0.0, true, 1.0)?, with_rings) > 100}")
+    print("few on thin blades: {changed(on_blades(0.0)?, on_blades(1.0)?) * 10 < changed(picture(0.0, true, 1.0)?, with_rings)}")
     print("none without rain_cover: {changed(picture(0.0, false, 1.0)?, picture(1.0, false, 1.0)?) == 0}")
     print("a stopped clock rests them: {changed(with_rings, picture(1.0, true, 1.0)?) == 0}")
     print("time moves them: {changed(with_rings, picture(1.0, true, 1.1)?) > 100}")

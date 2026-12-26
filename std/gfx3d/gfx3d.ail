@@ -4565,6 +4565,9 @@ pub SPLASHES := 800
 pub SPLASH_REACH := 10.0
 pub SPLASH_LIFE := 0.18
 pub SPLASH_SIZE := 0.09
+## A splash needs flat ground: the four texels around its own lie within this
+## height of it. Leaves and grass blades seldom do.
+pub SPLASH_FLAT := 0.07
 ## The floats of the rain's block (`Scene.rain_block`).
 pub RAIN_FLOATS := 100
 
@@ -4713,7 +4716,11 @@ pub fn rain_splash(block List[float], i int, map List[float]) Splash?
         or ty < block[49] + RAIN_EDGE
         or ty > block[51] - RAIN_EDGE + 1.0
         return none
-    deep := map[ty.floor().to_int() * SHADOW_SIZE + tx.floor().to_int()]
+    here := ty.floor().to_int() * SHADOW_SIZE + tx.floor().to_int()
+    deep := map[here]
+    for step in [1, -1, SHADOW_SIZE, 0 - SHADOW_SIZE]
+        if (map[here + step] - deep).abs() > SPLASH_FLAT * block[52].abs()
+            return none
     # The height of the highest thing that casts shadows there.
     y := (deep - block[53]) / block[52]
     if not (deep < 1.0) or (y - block[17]).abs() > RAIN_HEIGHT
