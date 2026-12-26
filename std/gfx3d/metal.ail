@@ -404,6 +404,10 @@ SHADERS := """
         // well. A ground's number is how often its layers repeat.
         float fading = (veil == 0 && (int(in.mat.z + 0.5) & 8) == 0) ? max(floor(cut * 0.25), 0.0) : 0.0;
         cut -= fading * 4.0;
+        // What is left out edge-on (std.gfx3d.128): above the 33 codes of a
+        // fade, gfx3d.EDGE_STEP.
+        float edge = floor(fading / 64.0);
+        fading -= edge * 64.0;
         if ((fx_set & 4) != 0 && cut < 0.0) \{
             // The sky (std.gfx3d.56): the surroundings at their sharpest along
             // the line of sight, graded as light is and clear of fog.
@@ -447,7 +451,8 @@ SHADERS := """
         // A cut-out's edge (std.gfx3d.47): how much of the pixel is inside, 0.5
         // where the alpha crosses the cutoff and all or none a pixel to either
         // side. A solid item's pipeline turns it into samples; flags.w is 2 there.
-        float inside = saturate((sampled.a - cut) / max(fwidth(sampled.a), 1.0e-6) + 0.5);
+        float blur = max(fwidth(sampled.a), 1.0e-6);
+        float inside = saturate((sampled.a - cut) / blur + 0.5);
         bool solid = f.flags.w > 1.5;
         // A hole is thrown away at the end, after every sample that asks its
         // neighbours. What lights it is not worked out: the lamps, the
@@ -465,6 +470,16 @@ SHADERS := """
         float3 py = dfdy(in.world);
         float2 tx = dfdx(in.uv);
         float2 ty = dfdy(in.uv);
+        if (edge > 0.0) \{
+            // gfx3d.edge_share, by the triangle's own plane.
+            float3 plane = cross(px, py);
+            float3 to_eye = f.eye.w > 0.0 ? normalize(f.eye.xyz - in.world) : f.eye.xyz;
+            float facing = abs(dot(plane, to_eye)) / max(length(plane), 1.0e-20);
+            float share = saturate((facing * 32.0 / edge - 1.0) * 2.0);
+            float raised = mix(1.0, cut, share);
+            inside = saturate((sampled.a - raised) / blur + 0.5) * share;
+            if (solid ? inside <= 0.0 : (sampled.a < raised || share < 0.5)) hole = true;
+        }
         if ((maps & 1) != 0) \{
             // Where u and v grow across the surface, in the world.
             float side = sign(tx.x * ty.y - ty.x * tx.y);
@@ -2081,6 +2096,7 @@ pub fn library_source() str
             "bool hole = solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut);",
             "bool hole = false;",
         )
+        .replace("float edge = floor(fading / 64.0);", "const float edge = 0.0;")
     "{SHADERS}\n{whole}"
 
 ## The mesh shader `name` of `library` with the code of `effects` alone: the

@@ -946,6 +946,11 @@ fn fill_triangle(
     y1 := pixel(highest(a.y, b.y, c.y), h)
     # The pixels the item's `fade` leaves out (std.gfx3d.108).
     fading := item.fade_code()
+    # What is seen edge-on (std.gfx3d.128): the plane the triangle lies in.
+    edge_on := if veil == none then item.edge_step() else 0
+    mut plane := gfx3d.v3(0.0, 0.0, 0.0)
+    if edge_on > 0
+        plane = b.p.minus(a.p).cross(c.p.minus(a.p)).unit()
     for y in y0..(y1 + 1).min(h)
         cy := y.to_float() + 0.5
         for x in x0..(x1 + 1).min(w)
@@ -981,7 +986,18 @@ fn fill_triangle(
             if picture := tex
                 if item.cutoff > 0.0 and veil == none
                     u, v, level := placed(picture, a, b, c, area, cx, cy)
-                    if sample_alpha(picture, u, v, level) < item.cutoff
+                    mut cut_at := item.cutoff
+                    if edge_on > 0
+                        spot := a.p
+                            .times(pa)
+                            .plus(b.p.times(pb))
+                            .plus(c.p.times(pc))
+                            .times(1.0 / (pa + pb + pc))
+                        share := gfx3d.edge_share(edge_on, plane.dot(camera.towards(spot)).abs())
+                        if share < 0.5
+                            continue
+                        cut_at = 1.0 + (cut_at - 1.0) * share
+                    if sample_alpha(picture, u, v, level) < cut_at
                         continue
                 tint = textured(picture, a, b, c, area, cx, cy)
                 if patches > 0.0

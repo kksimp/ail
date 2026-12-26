@@ -1,0 +1,159 @@
+## std.gfx3d.128: `Instance.edge_on` leaves a cut-out card out where it is
+## seen almost edge-on, softly and with its shadow as before. A crown of cards
+## in all directions keeps its cover all the way round.
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+## A picture of a leaf spray: a round blob with four bites, clear outside.
+fn spray() image.Image ! image.ImageError
+    mut px := List[u8]()
+    for y in 0..64
+        for x in 0..64
+            dx := (x - 32).to_float() / 32.0
+            dy := (y - 32).to_float() / 32.0
+            far := (dx * dx + dy * dy).sqrt()
+            lobes := 0.72 + 0.2 * (dy.atan2(dx) * 4.0).cos()
+            inside := ((lobes - far) * 8.0 + 0.5).max(0.0).min(1.0)
+            px.extend([70.to_u8(), 150.to_u8(), 50.to_u8(), (inside * 255.0).to_int().to_u8()])
+    image.image(64, 64, bytes.from_list(px))?
+
+fn card(mut m gfx3d.Mesh, at gfx3d.Vec3, facing gfx3d.Vec3, half float)
+    n := facing.unit()
+    helper := if n.y.abs() < 0.9 then gfx3d.v3(0.0, 1.0, 0.0) else gfx3d.v3(1.0, 0.0, 0.0)
+    u := helper.cross(n).unit()
+    v := n.cross(u)
+    first := m.vertex_count()
+    for sx, sy in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+        p := at.plus(u.times(sx * half)).plus(v.times(sy * half))
+        m.positions.extend([p.x, p.y, p.z])
+        m.normals.extend([n.x, n.y, n.z])
+        m.uvs.extend([sx * 0.5 + 0.5, 0.5 - sy * 0.5])
+    m.indices.extend([first, first + 1, first + 2, first, first + 2, first + 3])
+
+fn part(x float) float
+    x - x.floor()
+
+## `count` cards in a ball of radius 1; `every` false turns them all one way.
+fn crown(count int, every bool) gfx3d.Mesh
+    mut m := gfx3d.Mesh(positions: [], normals: [], indices: [])
+    for i in 0..count
+        t := i.to_float() + 0.5
+        # Spread evenly: a golden angle round, the height and depth by thirds.
+        y := 1.0 - 2.0 * t / count.to_float()
+        a := t * 2.399963
+        out := (1.0 - y * y).sqrt()
+        far := 0.55 + 0.45 * part(t * 0.618034)
+        b := t * 1.3247 * 4.0
+        z := 1.0 - 2.0 * part(t * 0.754878)
+        flat := (1.0 - z * z).sqrt()
+        facing := if every then gfx3d.v3(
+            b.cos() * flat,
+            z,
+            b.sin() * flat,
+        ) else gfx3d.v3(1.0, 0.0, 0.0)
+        card(mut m, gfx3d.v3(a.cos() * out * far, y * far, a.sin() * out * far), facing, 0.24)
+    m
+
+fn seen_from(angle float, far float, items List[gfx3d.Instance]) gfx3d.Scene
+    gfx3d.scene(
+        gfx3d.camera(
+            gfx3d.v3(angle.sin() * far, 0.0, angle.cos() * far),
+            gfx3d.v3(0.0, 0.0, 0.0),
+            40.0,
+            1.0,
+        ),
+        items,
+        0xffffff,
+    )
+
+fn covered(img image.Image) int
+    mut n := 0
+    for y in 0..img.height
+        for x in 0..img.width
+            if img.pixel(x, y) != img.pixel(0, 0)
+                n += 1
+    n
+
+fn main() !
+    print("the share by the sine: {[gfx3d.edge_share(8, s) for s in [0.0, 0.25, 0.3125, 0.375, 1.0]]}; none left out at 0: {gfx3d.edge_share(0, 0.0)}")
+    plain := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0)
+    mut steps := List[int]()
+    for held in [0.0, -1.0, 0.001, 0.25, 0.47, 3.0]
+        mut item := plain
+        item.edge_on = held
+        item.cutoff = 0.5
+        steps.push(item.edge_step())
+    mut solid := plain
+    solid.edge_on = 0.25
+    print("steps {steps}; without a cut-off {solid.edge_step()}")
+    mut r := render.software()
+    skin := r.add_texture(spray()?)
+    mut one_mesh := gfx3d.Mesh(positions: [], normals: [], indices: [])
+    card(mut one_mesh, gfx3d.v3(0.0, 0.0, 0.0), gfx3d.v3(0.0, 0.0, 1.0), 1.0)
+    one := r.add_mesh(one_mesh)
+
+    # One card turned from edge-on: how much shows at each half degree.
+    mut last := 0
+    mut jump := 0
+    mut fell := 0
+    mut gone := 0.0
+    mut full := 90.0
+    for half in 0..81
+        angle := half.to_float() * 0.5
+        mut shown := [0, 0]
+        for which, edge in [0.0, 0.25].enumerate()
+            item := gfx3d.Instance(
+                mesh: one,
+                at: gfx3d.v3(0.0, 0.0, 0.0),
+                color: 0xffffff,
+                texture: skin,
+                cutoff: 0.5,
+                edge_on: edge,
+            )
+            shown[which] = covered(
+                r.render(seen_from((90.0 - angle) * float.PI / 180.0, 12.0, [item]), 200, 200)?,
+            )
+        if shown[1] == 0
+            gone = angle
+        if shown[1] == shown[0] and shown[0] > 0 and full == 90.0
+            full = angle
+        jump = jump.max(shown[1] - last)
+        fell = fell.max(last - shown[1])
+        last = shown[1]
+    print("a card turned: nothing of it up to {gone} degrees, all from {full}; at most {jump} pixels more and {fell} fewer in half a degree")
+
+    # Once round a crown in one degree steps, with and without.
+    for count, every in [(500, true), (80, true), (80, false)]
+        tree := r.add_mesh(crown(count, every))
+        mut most := 0.0
+        mut at_most := 0
+        mut before := 0.0
+        mut leap := 0.0
+        mut own := 0.0
+        mut own_before := 0.0
+        mut sum := 0.0
+        for degree in 0..360
+            mut shown := [0, 0]
+            for which, edge in [0.0, 0.25].enumerate()
+                item := gfx3d.Instance(
+                    mesh: tree,
+                    at: gfx3d.v3(0.0, 0.0, 0.0),
+                    color: 0xffffff,
+                    texture: skin,
+                    cutoff: 0.5,
+                    edge_on: edge,
+                )
+                angle := degree.to_float() * float.PI / 180.0
+                shown[which] = covered(r.render(seen_from(angle, 5.0, [item]), 96, 96)?)
+            lost := 1.0 - shown[1].to_float() / shown[0].to_float()
+            sum += lost
+            if lost > most
+                most = lost
+                at_most = degree
+            if degree > 0
+                leap = leap.max((lost - before).abs())
+                own = own.max((shown[0].to_float() / own_before - 1.0).abs())
+            before = lost
+            own_before = shown[0].to_float()
+        print("{count} cards {if every then "all ways" else "all one way"}: loses {sum / 3.6:.2} of 100 on the way round, {most * 100.0:.2} at worst (at {at_most} degrees), {leap * 100.0:.2} at most from one step to the next; its cover changes by {own * 100.0:.2} by itself")

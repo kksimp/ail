@@ -1,0 +1,177 @@
+## What cut-out leaf cards cost, and what `Instance.edge_on` (std.gfx3d.128)
+## changes: a walk through a wood of 220 trees, each a trunk and a crown of 700
+## cards, in the sun with shadows.
+##
+##     ./ail run tools/job3d/wood.ail [EDGE_ON [WIDTH HEIGHT [FRAMES [OUT.png]]]]
+##
+## EDGE_ON is 0 when left out. Prints the middle and the nine tenths longest of
+## the time between frames and of the card's own time. On a Mac the frames go
+## to shared surfaces with the next one recorded ahead, as in a window, so the
+## time between frames is what counts there; elsewhere the picture is copied
+## out, so the card's time does. OUT.png is the last frame.
+use std.env
+use std.fs
+use std.gfx3d
+use std.gfx3d.metal
+use std.gfx3d.render
+use std.image
+use std.image.png
+use std.time
+
+## A spray of leaves on a clear ground, `size` pixels each way.
+fn spray(size int) image.Image ! image.ImageError
+    mut px := List[u8]()
+    px.reserve(size * size * 4)
+    for y in 0..size
+        for x in 0..size
+            u := x.to_float() / size.to_float() * 2.0 - 1.0
+            v := y.to_float() / size.to_float() * 2.0 - 1.0
+            mut inside := 0.0
+            mut shade := 0.8
+            for leaf in 0..14
+                k := leaf.to_float()
+                along := 0.1 + 0.045 * k
+                turn := k * 2.4
+                dx := u - turn.cos() * along
+                dy := v - turn.sin() * along
+                a := dx * turn.cos() + dy * turn.sin()
+                b := dy * turn.cos() - dx * turn.sin()
+                far := (a * a / 0.045 + b * b / 0.009).sqrt()
+                here := ((1.0 - far) * 6.0 + 0.5).max(0.0).min(1.0)
+                if here > inside
+                    inside = here
+                    shade = 0.6 + 0.03 * k
+            px.extend([
+                (90.0 * shade).to_int().to_u8(),
+                (150.0 * shade).to_int().to_u8(),
+                (50.0 * shade).to_int().to_u8(),
+                (inside * 255.0).to_int().to_u8(),
+            ])
+    image.image(size, size, bytes.from_list(px))?
+
+fn part(x float) float
+    x - x.floor()
+
+## A crown of `count` cards in a ball of radius 1, turned all ways, with
+## normals that point out of the ball as leaves are often lit.
+fn crown(count int) gfx3d.Mesh
+    mut m := gfx3d.Mesh(positions: [], normals: [], indices: [])
+    for i in 0..count
+        t := i.to_float() + 0.5
+        y := 1.0 - 2.0 * t / count.to_float()
+        out := (1.0 - y * y).sqrt()
+        far := 0.5 + 0.5 * part(t * 0.618034)
+        z := 1.0 - 2.0 * part(t * 0.754878)
+        flat := (1.0 - z * z).sqrt()
+        n := gfx3d.v3((t * 5.3).cos() * flat, z, (t * 5.3).sin() * flat)
+        side := if z.abs() < 0.9 then gfx3d.v3(0.0, 1.0, 0.0) else gfx3d.v3(1.0, 0.0, 0.0)
+        u := side.cross(n).unit()
+        v := n.cross(u)
+        lit := gfx3d.v3((t * 2.4).cos() * out, y, (t * 2.4).sin() * out)
+        at := lit.times(far)
+        first := m.vertex_count()
+        for sx, sy in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+            p := at.plus(u.times(sx * 0.2)).plus(v.times(sy * 0.2))
+            m.positions.extend([p.x, p.y, p.z])
+            m.normals.extend([lit.x, lit.y, lit.z])
+            m.uvs.extend([sx * 0.5 + 0.5, 0.5 - sy * 0.5])
+        m.indices.extend([first, first + 1, first + 2, first, first + 2, first + 3])
+    m
+
+## The middle and the nine tenths longest.
+fn spread(times List[float]) str
+    if times.len() == 0
+        return "not known"
+    mut ranked := times
+    ranked.sort()
+    "{ranked[ranked.len() / 2]:.2} / {ranked[ranked.len() * 9 / 10]:.2} ms"
+
+fn save(name str, picture image.Image) !str
+    fs.write_bytes(name, png.encode(picture)?)?
+    "wrote {name}"
+
+fn main() !
+    args := env.args()
+    edge := (args.get(0) else "").to_float() else 0.0
+    wide := (args.get(1) else "").to_int() else 1920
+    high := (args.get(2) else "").to_int() else 1080
+    frames := (args.get(3) else "").to_int() else 600
+    mut r := render.open()
+    skin := r.add_texture(spray(256)?)
+    ball := r.add_mesh(crown(700))
+    trunk := r.add_mesh(gfx3d.box(0.35, 3.0, 0.35))
+    ground := r.add_mesh(gfx3d.box(300.0, 0.1, 300.0))
+    mut items := [gfx3d.Instance(
+        mesh: ground,
+        at: gfx3d.v3(0.0, -0.05, 0.0),
+        color: 0x5d6b3a,
+        casts: false,
+    )]
+    for i in 0..220
+        side := if i % 2 == 0 then 1.0 else -1.0
+        at := gfx3d.v3(
+            side * (2.2 + part(i.to_float() * 0.618034) * 24.0),
+            0.0,
+            4.0 - i.to_float() * 0.32,
+        )
+        items.push(gfx3d.Instance(
+            mesh: trunk,
+            at: at.plus(gfx3d.v3(0.0, 1.5, 0.0)),
+            color: 0x5a4632,
+        ))
+        items.push(gfx3d.Instance(
+            mesh: ball,
+            at: at.plus(gfx3d.v3(0.0, 3.4, 0.0)),
+            color: 0xffffff,
+            texture: skin,
+            turn: i.to_float() * 1.7,
+            scale: gfx3d.v3(1.9, 2.1, 1.9),
+            cutoff: 0.5,
+            keep_normal: true,
+            rough: 0.8,
+            edge_on: edge,
+        ))
+    aspect := wide.to_float() / high.to_float()
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 1.7, 6.0), gfx3d.v3(0.0, 2.2, -10.0), 62.0, aspect),
+        items,
+        0x9db4c8,
+    )
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(-0.5, -1.0, -0.35).unit(),
+        ambient: 0.4,
+        diffuse: 0.7,
+        shadows: true,
+        shadow_reach: 50.0,
+    )
+    mut targets := List[metal.Shared]()
+    for _ in 0..3
+        if s := r.shared(wide, high)
+            targets.push(s)
+    mut walls := List[float]()
+    mut cards := List[float]()
+    mut before := time.mono_ns()
+    for f in 0..frames
+        t := f.to_float() / 60.0
+        eye := gfx3d.v3((t * 0.7).sin() * 0.8, 1.7, 6.0 - t * 2.5)
+        scene.camera = gfx3d.camera(
+            eye,
+            eye.plus(gfx3d.v3((t * 0.4).sin() * 5.0, 0.6, -10.0)),
+            62.0,
+            aspect,
+        )
+        if targets.len() == 3
+            r.render_shared(scene, wide, high, targets[f % 3], ahead: true)?
+        else
+            _ := r.render(scene, wide, high)?
+        now := time.mono_ns()
+        # The first second and a half makes the pipelines.
+        if f >= 90
+            walls.push((now - before).to_float() / 1.0e6)
+            if times := r.timings()
+                if ms := times.gpu_ms
+                    cards.push(ms)
+        before = now
+    print("{r.backend()} {wide}x{high}, edge_on {edge}: between frames {spread(walls)}, card {spread(cards)} (middle / nine tenths)")
+    if args.len() > 4
+        print(save(args[4], r.render(scene, wide, high)?)?)

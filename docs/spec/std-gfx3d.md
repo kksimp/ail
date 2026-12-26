@@ -2556,3 +2556,34 @@ falls as before; one without the shadow bit casts none, as with `casts`
 false, which still means no shadow whatever `shows` says. Outside the item's
 own pixels a picture with the item for the shadow alone is the picture with
 the whole item. *(ADR 1816)*
+
+**std.gfx3d.128** — `Instance.edge_on`, 0 by default, leaves a cut-out
+(std.gfx3d.25) out of the camera's picture where it is seen almost edge-on: a
+picture on a card seen that flat smears into streaks. It is a sine, that of
+the angle between the surface and the line of sight, rounded to one of 1/32 to
+15/32 when over 0; 0.25, about 14 degrees, suits most plants. A pixel seen no steeper than that
+is left out whatever its alpha; from there to one and a half times it the
+cut-off rises from 1 down to the item's own and the pixel is covered in
+proportion (`gfx3d.edge_share`), so a card goes softly, its leaves shrinking,
+and one near the eye may go at one end only. A renderer without coverage
+leaves out what would be covered less than half. The surface is that of the
+triangle as drawn, bent and swayed, and not that of its normals. Shadows,
+picking and hiding are as without it, and so is an item with no `cutoff`, a
+veil, a ground of layers and a sky. It suits cards that face all ways, as in a
+crown or a tuft: cards that all face one way are all gone from their edge.
+*(ADR 1836)*
+
+```ail rules=std.gfx3d.128
+use std.gfx3d
+
+fn main()
+    leaves := gfx3d.Instance(
+        mesh: 0,
+        at: gfx3d.v3(0.0, 0.0, 0.0),
+        color: 0x4a7a32,
+        cutoff: 0.5,
+        edge_on: 0.25,
+    )
+    step := leaves.edge_step()
+    print("{step} {[gfx3d.edge_share(step, s) for s in [0.1, 0.25, 0.3125, 0.375, 1.0]]}")   # 8 [0.0, 0.0, 0.5, 1.0, 1.0]
+```
