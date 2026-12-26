@@ -1559,6 +1559,11 @@ pub struct Scene
     ## What moves across the frame as the camera moves drawn as a short
     ## streak (std.gfx3d.80).
     pub motion Motion? = none
+    ## How much snow lies, 0 none (at no cost) to 1 (std.gfx3d.130): whatever
+    ## is open to the sky and faces up turns white and matte, in patches at
+    ## part cover, the joints of a normal map first. With `rain_cover` it stays
+    ## bare under roofs, and an item's `rain_take` says how much it takes.
+    pub snow_cover float = 0.0
     ## How wet the weather has made things, 0 dry to 1 soaked: surfaces that
     ## face up get darker, shinier and glossier (std.gfx3d.49).
     pub wetness float = 0.0
@@ -1977,22 +1982,23 @@ pub fn shaft_fit(far float, near float) float
 ## columns of `lm` that take a step in the world to one in the map's space.
 ## All zeros without shafts.
 pub fn shaft_block(scene Scene, lm Mat4) List[float]
-    eye := scene.camera.eye() else return [0.0 for _ in 0..20]
+    mut out := [0.0 for _ in 0..20]
+    # The lying snow (std.gfx3d.130) rides in a float no shaft uses.
+    out[11] = scene.snow_cover.max(0.0).min(1.0)
+    eye := scene.camera.eye() else return out
     if not scene.shafts()
-        return [0.0 for _ in 0..20]
+        return out
     dir := scene.light.dir.unit()
-    mut out := [
-        lm.m[0] * eye.x + lm.m[4] * eye.y + lm.m[8] * eye.z + lm.m[12],
-        lm.m[1] * eye.x + lm.m[5] * eye.y + lm.m[9] * eye.z + lm.m[13],
-        lm.m[2] * eye.x + lm.m[6] * eye.y + lm.m[10] * eye.z + lm.m[14],
-        scene.light.shaft_reach(),
-        dir.x,
-        dir.y,
-        dir.z,
-        0.0,
-    ]
+    out[0] = lm.m[0] * eye.x + lm.m[4] * eye.y + lm.m[8] * eye.z + lm.m[12]
+    out[1] = lm.m[1] * eye.x + lm.m[5] * eye.y + lm.m[9] * eye.z + lm.m[13]
+    out[2] = lm.m[2] * eye.x + lm.m[6] * eye.y + lm.m[10] * eye.z + lm.m[14]
+    out[3] = scene.light.shaft_reach()
+    out[4] = dir.x
+    out[5] = dir.y
+    out[6] = dir.z
     for column in 0..3
-        out.extend([lm.m[column * 4], lm.m[column * 4 + 1], lm.m[column * 4 + 2], 0.0])
+        for row in 0..3
+            out[8 + column * 4 + row] = lm.m[column * 4 + row]
     out
 
 # ---- Effects a frame's shaders may leave out ----
@@ -2124,7 +2130,7 @@ pub fn Scene.lit_extras(self, uses int? = none) int
         out += EXTRA_MATERIAL
     if self.light.contact_walk() > 0.0
         out += EXTRA_CONTACT
-    if self.wetness > 0.0
+    if self.wetness > 0.0 or self.snow_cover > 0.0
         out += EXTRA_WET
         if self.puddle_block().0 > 0.0
             out += EXTRA_PUDDLES
@@ -3165,6 +3171,60 @@ pub fn Instance.rain_taken(self, alpha float) float
     if not self.rain_by_alpha or self.layers != none
         return taken
     taken * (alpha * 2.0 - 1.0).max(0.0).min(1.0)
+
+## The color of lying snow (std.gfx3d.130): under 1 so that the sun does not
+## clip it, and a little blue; how much of it a cut-out holds, whose normals
+## all say up; and the patches' size, so many a unit.
+pub SNOW_RED := 0.80
+pub SNOW_GREEN := 0.83
+pub SNOW_BLUE := 0.88
+pub SNOW_LEAF := 0.6
+pub SNOW_PATCH := 0.7
+pub SNOW_GRAIN := 16.0
+
+## How much of a place snow covers, and the grain it gives the normal
+## (std.gfx3d.130): `cover` is `Scene.snow_cover`, (`x`, `y`, `z`) where the
+## place is, `up` how much its surface faces up, `tilt` how far its normal
+## map turns it from that, 0 to 1 (joints and edges fill first), `away` how
+## far the eye is, past which the grain fades, and `leaf` a cut-out.
+pub fn snow_share(
+    cover float,
+    x float,
+    y float,
+    z float,
+    up float,
+    tilt float,
+    away float = 0.0,
+    leaf bool = false,
+)(float, float)
+    if not (cover > 0.0)
+        return (0.0, 0.0)
+    faces := ((up - 0.35) / 0.45).max(0.0).min(1.0)
+    # The puddles' two sizes of noise for the patches, and grains of a few
+    # centimetres that fray their edges and fade out before they shimmer.
+    sx := x * SNOW_PATCH
+    sz := z * SNOW_PATCH
+    # Turned, so that the grains do not line up with a game's streets.
+    wave := puddle_wave(
+        (x * 0.8 + z * 0.6 + y * 0.7) * SNOW_GRAIN,
+        (z * 0.8 - x * 0.6 + y * 0.4) * SNOW_GRAIN,
+    )
+    fine := (wave - 0.5) * (1.5 - away / 8.0).max(0.0).min(1.0)
+    held := 0.65 * puddle_wave(sx, sz) + 0.35 * puddle_wave(
+        sx * 2.03 + 17.3,
+        sz * 2.03 + 5.1,
+    ) + 0.5 * fine
+    # A thin dusting everywhere open, which closes to patches.
+    level := cover.min(1.0) * (1.55 + tilt.max(0.0).min(1.0)) -
+        0.15 -
+        held -
+        0.5 * (1.0 - up).max(0.0)
+    patch := (level * 9.0).max(0.0).min(1.0)
+    dust := (cover * 0.8).min(0.22) * (0.8 + 0.9 * fine).max(0.0).min(1.0)
+    mut share := faces * patch.max(dust)
+    if leaf
+        share *= (SNOW_LEAF + 2.5 * fine).max(0.15).min(1.0)
+    (share, 0.5 * fine * share)
 
 ## How many times larger than the texture its patches are (std.gfx3d.66).
 pub PATCH_SPAN := 8.0
@@ -6680,7 +6740,7 @@ pub RAIN_EDGE := 6.0
 pub fn Scene.covered(self) bool
     how := self.rain_cover else return false
     how.size > 0.0
-        and (self.wetness > 0.0 or self.rain > 0.0)
+        and (self.wetness > 0.0 or self.snow_cover > 0.0 or self.rain > 0.0)
         and self.light.shadows
         and self.camera.eye() != none
 

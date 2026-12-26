@@ -872,7 +872,10 @@ fn mesh_fragment(
         # Clouds that take the sun (std.gfx3d.124), after the finishes.
         lamps.cloudy = (extras & gfx3d.EXTRA_CLOUDS) != 0
         lamps.cloud_at = lamps.finish_at + (if lamps.finishes then 1 else 0)
-        lamps.many_at = lamps.cloud_at + (if lamps.cloudy then 1 else 0)
+        # Lying snow's (std.gfx3d.130), after those.
+        lamps.snow_at = lamps.cloud_at + (if lamps.cloudy then 1 else 0)
+        lamps.snowy = (extras & gfx3d.EXTRA_WET) != 0 and not veiled
+        lamps.many_at = lamps.snow_at + (if lamps.snowy then 1 else 0)
         # Depth from a picture of heights (std.gfx3d.125).
         lamps.relief = (extras & gfx3d.EXTRA_RELIEF) != 0 and not veiled and not layered
         # Rings are in puddles and on water.
@@ -1008,6 +1011,8 @@ fn mesh_fragment(
         # with what gives the pixels a metre covers and `gfx3d.sunk_scale`.
         m.op(71, [lamps.finish_t, 6, 16])
         m.op(72, [lamps.frame_t, lamps.finish_at, 35, 2336])
+    if lamps.snowy
+        m.op(72, [lamps.frame_t, lamps.snow_at, 35, 1360])
     if lamps.many
         # The rest of the block, in fours of floats: `gfx3d.many_block`.
         m.op(71, [lamps.many_t, 6, 16])
@@ -1172,6 +1177,7 @@ fn mesh_fragment(
     # How much of the rain it drinks there (std.gfx3d.126), with `takes`.
     mut soak := 0
     mut unit := emit(mut m, 12, b.v3, [glsl, 69, n])
+    mut flat_unit := unit
     mut shine := 0
     mut gloss := 0
     mut mat := 0
@@ -1311,6 +1317,7 @@ fn mesh_fragment(
                 written,
             ])
         level := emit(mut m, 81, b.float_t, [unit, 1])
+        flat_unit = unit
         unit = bumped(
             mut m,
             b,
@@ -1489,6 +1496,237 @@ fn mesh_fragment(
                 )])
             if lamps.cover
                 lamps.open = emit(mut m, 133, b.float_t, [lamps.open, taken])
+            # Lying snow (std.gfx3d.130, gfx3d.snow_share): where it lies it
+            # wins over water, soak, gloss and the finishes' shine.
+            flags_at := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [
+                lamps.frame,
+                lamps.nth[lamps.snow_at],
+            ])])
+            cover := emit(mut m, 81, b.float_t, [flags_at, 3])
+            lies := emit(mut m, 81, b.float_t, [flat_unit, 1])
+            # gfx3d.snow_share, a line for a line. GLSL.std.450 Length is 66,
+            # FClamp 43, FMax 40, FMin 37.
+            where_at := emit(mut m, 61, b.v3, [lamps.in_world])
+            eye := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [lamps.frame, b.c0])])
+            away := emit(mut m, 133, b.float_t, [
+                emit(mut m, 12, b.float_t, [glsl, 66, emit(mut m, 131, b.v3, [
+                    emit(mut m, 79, b.v3, [eye, eye, 0, 1, 2]),
+                    where_at,
+                ])]),
+                emit(mut m, 81, b.float_t, [eye, 3]),
+            ])
+            wx := emit(mut m, 81, b.float_t, [where_at, 0])
+            wy := emit(mut m, 81, b.float_t, [where_at, 1])
+            wz := emit(mut m, 81, b.float_t, [where_at, 2])
+            turned_x := emit(mut m, 129, b.float_t, [
+                emit(mut m, 133, b.float_t, [wx, lamps.snowc[22]]),
+                emit(mut m, 133, b.float_t, [wz, lamps.snowc[23]]),
+            ])
+            turned_z := emit(mut m, 131, b.float_t, [
+                emit(mut m, 133, b.float_t, [wz, lamps.snowc[22]]),
+                emit(mut m, 133, b.float_t, [wx, lamps.snowc[23]]),
+            ])
+            grains := puddle_wave(
+                mut m,
+                b,
+                lamps,
+                glsl,
+                emit(mut m, 133, b.float_t, [
+                    emit(mut m, 129, b.float_t, [turned_x, emit(
+                        mut m,
+                        133,
+                        b.float_t,
+                        [wy, lamps.snowc[11]],
+                    )]),
+                    lamps.snowc[12],
+                ]),
+                emit(mut m, 133, b.float_t, [
+                    emit(mut m, 129, b.float_t, [turned_z, emit(
+                        mut m,
+                        133,
+                        b.float_t,
+                        [wy, lamps.snowc[13]],
+                    )]),
+                    lamps.snowc[12],
+                ]),
+            )
+            near := emit(mut m, 12, b.float_t, [
+                glsl,
+                43,
+                emit(mut m, 131, b.float_t, [lamps.snowc[14], emit(
+                    mut m,
+                    133,
+                    b.float_t,
+                    [away, lamps.snowc[15]],
+                )]),
+                b.zero,
+                b.one,
+            ])
+            fine := emit(mut m, 133, b.float_t, [
+                emit(mut m, 131, b.float_t, [grains, lamps.half]),
+                near,
+            ])
+            spot_x := emit(mut m, 133, b.float_t, [wx, lamps.snowc[3]])
+            spot_z := emit(mut m, 133, b.float_t, [wz, lamps.snowc[3]])
+            wide_snow := puddle_wave(mut m, b, lamps, glsl, spot_x, spot_z)
+            fine_snow := puddle_wave(
+                mut m,
+                b,
+                lamps,
+                glsl,
+                emit(mut m, 129, b.float_t, [
+                    emit(mut m, 133, b.float_t, [spot_x, lamps.pudc[2]]),
+                    lamps.pudc[3],
+                ]),
+                emit(mut m, 129, b.float_t, [
+                    emit(mut m, 133, b.float_t, [spot_z, lamps.pudc[2]]),
+                    lamps.pudc[4],
+                ]),
+            )
+            held_snow := emit(mut m, 129, b.float_t, [
+                emit(mut m, 129, b.float_t, [
+                    emit(mut m, 133, b.float_t, [lamps.pudc[0], wide_snow]),
+                    emit(mut m, 133, b.float_t, [lamps.pudc[1], fine_snow]),
+                ]),
+                emit(mut m, 133, b.float_t, [lamps.half, fine]),
+            ])
+            tilt := emit(mut m, 12, b.float_t, [
+                glsl,
+                43,
+                emit(mut m, 133, b.float_t, [
+                    emit(mut m, 131, b.float_t, [b.one, emit(
+                        mut m,
+                        148,
+                        b.float_t,
+                        [unit, flat_unit],
+                    )]),
+                    lamps.snowc[2],
+                ]),
+                b.zero,
+                b.one,
+            ])
+            steeper := emit(mut m, 12, b.float_t, [
+                glsl,
+                40,
+                emit(mut m, 131, b.float_t, [b.one, lies]),
+                b.zero,
+            ])
+            level_snow := emit(mut m, 131, b.float_t, [
+                emit(mut m, 131, b.float_t, [
+                    emit(mut m, 131, b.float_t, [
+                        emit(mut m, 133, b.float_t, [
+                            emit(mut m, 12, b.float_t, [glsl, 37, cover, b.one]),
+                            emit(mut m, 129, b.float_t, [lamps.snowc[8], tilt]),
+                        ]),
+                        lamps.snowc[9],
+                    ]),
+                    held_snow,
+                ]),
+                emit(mut m, 133, b.float_t, [lamps.half, steeper]),
+            ])
+            patch_snow := emit(mut m, 12, b.float_t, [
+                glsl,
+                43,
+                emit(mut m, 133, b.float_t, [level_snow, lamps.snowc[10]]),
+                b.zero,
+                b.one,
+            ])
+            dust := emit(mut m, 133, b.float_t, [
+                emit(mut m, 12, b.float_t, [
+                    glsl,
+                    37,
+                    emit(mut m, 133, b.float_t, [cover, lamps.snowc[16]]),
+                    lamps.snowc[24],
+                ]),
+                emit(mut m, 12, b.float_t, [
+                    glsl,
+                    43,
+                    emit(mut m, 129, b.float_t, [lamps.snowc[17], emit(
+                        mut m,
+                        133,
+                        b.float_t,
+                        [fine, lamps.snowc[18]],
+                    )]),
+                    b.zero,
+                    b.one,
+                ]),
+            ])
+            faces := emit(mut m, 12, b.float_t, [
+                glsl,
+                43,
+                emit(mut m, 133, b.float_t, [
+                    emit(mut m, 131, b.float_t, [lies, lamps.snowc[0]]),
+                    lamps.snowc[1],
+                ]),
+                b.zero,
+                b.one,
+            ])
+            lamps.snow = emit(mut m, 133, b.float_t, [faces, emit(
+                mut m,
+                12,
+                b.float_t,
+                [glsl, 40, patch_snow, dust],
+            )])
+            if not layered and not veiled
+                lamps.snow = emit(mut m, 133, b.float_t, [lamps.snow, emit(mut m, 169, b.float_t, [
+                    emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), b.zero]),
+                    emit(mut m, 12, b.float_t, [
+                        glsl,
+                        43,
+                        emit(mut m, 129, b.float_t, [lamps.snowc[4], emit(
+                            mut m,
+                            133,
+                            b.float_t,
+                            [fine, lamps.snowc[19]],
+                        )]),
+                        lamps.snowc[20],
+                        b.one,
+                    ]),
+                    b.one,
+                ])])
+            # None at no cover, and none where the rain does not reach.
+            reached := emit(mut m, 169, b.float_t, [
+                emit(mut m, 186, d.bool_t, [cover, b.zero]),
+                if lamps.cover then lamps.open else taken,
+                b.zero,
+            ])
+            grain := emit(mut m, 133, b.float_t, [
+                emit(mut m, 133, b.float_t, [
+                    emit(mut m, 133, b.float_t, [lamps.half, fine]),
+                    lamps.snow,
+                ]),
+                reached,
+            ])
+            lamps.snow = emit(mut m, 133, b.float_t, [lamps.snow, reached])
+            # It fills the joints, and its grains catch the light; where none
+            # lies the normal is as it was.
+            filled := emit(mut m, 133, b.float_t, [lamps.snowc[21], lamps.snow])
+            grainy := emit(mut m, 129, b.v3, [
+                emit(mut m, 12, b.v3, [glsl, 46, unit, flat_unit, thrice(mut m, b, filled)]),
+                emit(mut m, 80, b.v3, [grain, b.zero, emit(mut m, 127, b.float_t, [grain])]),
+            ])
+            unit = emit(mut m, 12, b.v3, [glsl, 69, grainy])
+            clear_of := emit(mut m, 131, b.float_t, [b.one, lamps.snow])
+            if lamps.cover
+                lamps.open = emit(mut m, 133, b.float_t, [lamps.open, clear_of])
+            else
+                taken = emit(mut m, 133, b.float_t, [taken, clear_of])
+            soak = emit(mut m, 133, b.float_t, [soak, clear_of])
+            shine = emit(mut m, 133, b.float_t, [shine, clear_of])
+            if lamps.material
+                lamps.mat_metal = emit(mut m, 133, b.float_t, [lamps.mat_metal, clear_of])
+                lamps.mat_rough = emit(mut m, 129, b.float_t, [lamps.mat_rough, emit(
+                    mut m,
+                    133,
+                    b.float_t,
+                    [emit(mut m, 131, b.float_t, [b.one, lamps.mat_rough]), lamps.snow],
+                )])
+            if lamps.finishes
+                gone := thrice(mut m, b, clear_of)
+                lamps.sheen = emit(mut m, 133, b.v3, [lamps.sheen, gone])
+                lamps.wrap = emit(mut m, 133, b.v3, [lamps.wrap, gone])
+                if lamps.strands
+                    lamps.combed = emit(mut m, 133, b.float_t, [lamps.combed, clear_of])
         if lamps.puddles
             # A puddle's water lies level (std.gfx3d.82, gfx3d.puddle_share),
             # by the surface's own normal. GLSL.std.450 SmoothStep is 49.
@@ -2288,6 +2526,10 @@ fn mesh_fragment(
             thrice(mut m, b, lamps.waterc[0]),
             thrice(mut m, b, foam),
         ])
+    if takes
+        # Lying snow's color stands in for the surface's (std.gfx3d.130).
+        white := emit(mut m, 80, b.v3, [lamps.snowc[5], lamps.snowc[6], lamps.snowc[7]])
+        albedo = emit(mut m, 12, b.v3, [glsl, 46, albedo, white, thrice(mut m, b, lamps.snow)])
     if lit
         albedo = decoded(mut m, b, d, lamps, glsl, albedo)
         if lamps.material
@@ -3187,6 +3429,13 @@ struct Lamps
     ## this pixel is, and their constants.
     puddles bool = false
     puddle int = 0
+    ## Lying snow (std.gfx3d.130): whether the shader can have it (with wet,
+    ## what takes the rain), which member holds `Scene.snow_cover`, how much
+    ## lies at the fragment, and its constants.
+    snowy bool = false
+    snow_at int = 0
+    snow int = 0
+    snowc List[int] = []
     pudc List[int] = []
     pudi List[int] = []
     ## Mirroring the frame before (std.gfx3d.84): whether the shader does,
@@ -3429,7 +3678,7 @@ fn lamp_ids(mut m Module) Lamps
         slots_n: m.id(),
         shafts_t: m.id(),
         slots_at: m.id(),
-        nth: [m.id() for _ in 0..16],
+        nth: [m.id() for _ in 0..18],
         eight: m.id(),
         seven: m.id(),
         sky: [m.id() for _ in 0..7],
@@ -3446,6 +3695,7 @@ fn lamp_ids(mut m Module) Lamps
         tinted: m.id(),
         matc: [m.id() for _ in 0..13],
         pudc: [m.id() for _ in 0..15],
+        snowc: [m.id() for _ in 0..25],
         pudi: [m.id() for _ in 0..10],
         ringc: [m.id() for _ in 0..11],
         cloud_t: m.id(),
@@ -4034,6 +4284,37 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
         # After those: at 2960.
         m.op(28, [l.cloud_t, b.v4, l.nth[3]])
         members.push(l.cloud_t)
+    if l.snowy
+        # The shafts' third vector, at 1360, whose fourth float no shaft uses.
+        members.push(b.v4)
+        for k, v in [
+            0.35,
+            1.0 / 0.45,
+            4.0,
+            gfx3d.SNOW_PATCH,
+            gfx3d.SNOW_LEAF,
+            gfx3d.SNOW_RED,
+            gfx3d.SNOW_GREEN,
+            gfx3d.SNOW_BLUE,
+            1.55,
+            0.15,
+            9.0,
+            0.7,
+            gfx3d.SNOW_GRAIN,
+            0.4,
+            1.5,
+            0.125,
+            0.8,
+            0.8,
+            0.9,
+            2.5,
+            0.15,
+            0.7,
+            0.8,
+            0.6,
+            0.22,
+        ].enumerate()
+            m.op(43, [b.float_t, l.snowc[k], float_bits32(v)])
     if l.many
         # Last: at 3008, as many fours as the buffer holds. OpTypeRuntimeArray
         # is 29.
@@ -4072,7 +4353,7 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
             m.op(43, [b.float_t, l.ringc[k], float_bits32(v)])
         for k, v in [64, 37, 91, 17, 5, 11, 23, 47].enumerate()
             m.op(43, [b.int_t, l.ringi[k], v])
-    if l.puddles or l.rings or l.watery
+    if l.puddles or l.rings or l.watery or l.snowy
         for k, v in [
             0.65,
             0.35,
