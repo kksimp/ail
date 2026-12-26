@@ -918,8 +918,8 @@ meets the height `height`, less the way the clouds have gone:
 counts as that high for this line's slope. With `e = (1 - cover) * (1 + soft) -
 soft` the cloud there is `smooth_step(e, e + soft, red)` thick, and the sun's
 light on the surface is multiplied by `1 - shadow` times that, after the
-shadow map and also without one. `cover` and `shadow` are taken as at most 1
-and `soft` as 0.001 to 1. A point at or above `height` keeps its sun.
+shadow map and also without one. `cover` (0.5) and `shadow` (0.5) are
+taken as at most 1 and `soft` (0.45) as 0.001 to 1. A point at or above `height` keeps its sun.
 
 `cloud_picture(seed: 1, side: 256)` makes such a picture: `side` by `side`,
 16 to 2048, five sizes of lumps that go on across its edges, each grey as common

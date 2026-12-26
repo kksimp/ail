@@ -27,6 +27,10 @@ sky or draws it over without making a picture.
 **The clouds drift with the wind that sways the grass**, `Scene.wind`, without
 its gusts, which would make them stagger.
 
+**Lighter than an item's shadow, and soft.** A cloud takes half of the sun by
+default and its edge lies over almost half of the pattern: much of the light
+under a real cloud still comes through it, and its edges are metres wide.
+
 ## Rejected alternatives
 
 - **Noise worked out in the shader.** Five sizes of lumps cost far more than
