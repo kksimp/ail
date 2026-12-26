@@ -1,0 +1,1339 @@
+## std.gfx3d.simplify (spec std.gfx3d.122, ADR 1830): coarser meshes made from
+## a finished one, for the levels of `std.gfx3d.detail`.
+##
+##     from := [400.0, 120.0, 12.0]
+##     far := simplify.levels(villager, from)
+##     people := d.kind(detail.Kind(from: from))
+##     # level 0 is `villager`, level 1 `far[0].mesh`, level 2 `far[1].mesh`
+##
+## Edges fall together, the cheapest first, by how far that takes the surface
+## off (Garland and Heckbert's quadrics), with normals, colors and texture
+## places counted in (Hoppe's). One thread, and ties go by place in the mesh:
+## the same mesh gives the same levels on every computer. Slow work for a
+## frame: call it on a task of its own as the thing loads, or in a build.
+use std.gfx3d
+
+## A coarser mesh. `error` is how far its surface is off and `line` how far a
+## border, a seam or the edge of a color moved, both in metres and by the
+## method's own estimate. `kept`
+## has for each vertex the vertex of the near mesh it was: it has that one's
+## color and joints; its place, normal and texture place are those that suit all
+## it stands in for.
+pub struct Coarse
+    pub mesh gfx3d.Mesh
+    pub error float
+    pub line float
+    pub kept List[int]
+
+## How much of a level's limit a border, a seam or the edge of a color may move.
+pub LINE := 0.5
+
+## Numbers a quadric takes: xx yy zz xy xz yz, x y z, 1, weight.
+Q := 11
+
+## Buckets for the costs: 32 to each power of two.
+BUCKETS := 2048
+
+NONE := -1
+
+## A color or a normal this far off, over a pixel or more, counts as much as a
+## surface that is off by the whole limit. Colors run from 0 to 1; normals
+## have length 1.
+pub COLOR_OFF := 0.08
+pub NORMAL_OFF := 0.45
+
+## A quadric tells the mean distance over a patch; on a round one the farthest
+## point is about twice as far off. Squared.
+FARTHEST := 4.0
+
+## Two faces closer together than this share of the mesh's height, and than the
+## first limit, are those of one cloth or board.
+THIN := 0.0025
+
+## A picture may slide over the surface by twice the limit; squared.
+SLIDE := 4.0
+
+## A wrong color or normal counts whole over a patch of so many squares of the
+## limit, and less on a smaller one, down to nothing.
+PATCH := 32.0
+
+## Two colors farther apart than this have a border between them.
+COLOR_STEP := 0.2
+
+## At least so many thin loose parts make a crowd, as cards of hair do, of
+## which some may go when the others are made wider.
+CROWD := 8
+
+## The shape of such a card counts this much, the square of 4: cards lie close
+## over a head, and one bent less would let it show through.
+CARD_CARE := 16.0
+
+struct Work
+    ## A place is one point in space; a vertex is a place with a color, normal
+    ## and texture place of its own.
+    pos List[float]
+    place List[int]
+    ## Whether a place has one vertex only.
+    lone List[bool]
+    ## Three vertices a triangle, dropped triangles taken out.
+    tris List[int]
+    ## 1 for a triangle that is drawn from both sides.
+    both List[int]
+    ## The vertex of the other side, for a vertex of such a triangle.
+    back List[int]
+    shape List[float]
+    lines List[float]
+    error float
+    line float
+    ## Normal, color and texture place of each vertex, `looks` numbers each,
+    ## scaled so that 1 is as bad as the limit; the last `maps` of them, the
+    ## texture place, in metres.
+    look List[float]
+    looks int
+    maps int
+    ## Metres to one whole width of the texture.
+    scale float
+    ## For each vertex, how its looks lie over the surface around it: 11
+    ## numbers for the first ones, 10 for the texture place, 4 for each.
+    felt List[float]
+    ## Four joints and weights a vertex, and how far each place may have been
+    ## taken along by the wrong joint.
+    joints List[int]
+    weights List[float]
+    astray List[float]
+    ## The loose part each place belongs to, by its lowest place, and how much
+    ## wider than at first a part is.
+    part List[int]
+    wider List[float]
+
+## Vertices that are one point: `place[v]` is the first vertex there. The grid
+## is a millionth of the mesh's size.
+fn weld(pos List[float]) List[int]
+    n := pos.len() / 3
+    mut low := [pos[0], pos[1], pos[2]]
+    mut wide := 1.0e-9
+    for i in 0..n
+        for k in 0..3
+            low[k] = low[k].min(pos[i * 3 + k])
+    for i in 0..n
+        for k in 0..3
+            wide = wide.max(pos[i * 3 + k] - low[k])
+    scale := 1000000.0 / wide
+    mut size := 16
+    while size < n * 2
+        size *= 2
+    mut slots := [NONE for _ in 0..size]
+    mut keys := [0 for _ in 0..n]
+    mut place := [0 for _ in 0..n]
+    for i in 0..n
+        x := ((pos[i * 3] - low[0]) * scale + 0.5).to_int()
+        y := ((pos[i * 3 + 1] - low[1]) * scale + 0.5).to_int()
+        z := ((pos[i * 3 + 2] - low[2]) * scale + 0.5).to_int()
+        key := (((x << 20) + y) << 20) + z
+        mut at := (key.wrapping_mul(0x1E3779B97F4A7C15) >> 20) & (size - 1)
+        while slots[at] != NONE and keys[slots[at]] != key
+            at = (at + 1) & (size - 1)
+        keys[i] = key
+        if slots[at] == NONE
+            slots[at] = i
+        place[i] = slots[at]
+    place
+
+fn add_plane(
+    mut q List[float],
+    at int,
+    x float,
+    y float,
+    z float,
+    d float,
+    w float,
+    weigh bool = true,
+)
+    xw := x * w
+    yw := y * w
+    zw := z * w
+    q[at] += x * xw
+    q[at + 1] += y * yw
+    q[at + 2] += z * zw
+    q[at + 3] += x * yw
+    q[at + 4] += x * zw
+    q[at + 5] += y * zw
+    q[at + 6] += xw * d
+    q[at + 7] += yw * d
+    q[at + 8] += zw * d
+    q[at + 9] += d * d * w
+    if weigh
+        q[at + 10] += w
+
+## The mean square distance of a point from a quadric's planes.
+fn off_by(q List[float], at int, x float, y float, z float) float
+    w := q[at + 10]
+    if w <= 0.0
+        return 0.0
+    a := x * (q[at] * x + 2.0 * (q[at + 3] * y + q[at + 4] * z + q[at + 6]))
+    b := y * (q[at + 1] * y + 2.0 * (q[at + 5] * z + q[at + 7]))
+    c := z * (q[at + 2] * z + 2.0 * q[at + 8])
+    ((a + b + c + q[at + 9]) / w).max(0.0)
+
+## Which corners stand at each place.
+struct Around
+    start List[int]
+    corners List[int]
+
+fn around(w Work, mut out Around, places int)
+    n := w.tris.len()
+    out.start.clear()
+    for _ in 0..places + 2
+        out.start.push(0)
+    out.corners.clear()
+    for _ in 0..n
+        out.corners.push(0)
+    for c in 0..n
+        out.start[w.place[w.tris[c]] + 2] += 1
+    for p in 2..places + 2
+        out.start[p] += out.start[p - 1]
+    for c in 0..n
+        p := w.place[w.tris[c]] + 1
+        out.corners[out.start[p]] = c
+        out.start[p] += 1
+
+fn next(c int) int
+    if c % 3 == 2 then c - 2 else c + 1
+
+fn prev(c int) int
+    if c % 3 == 0 then c + 2 else c - 1
+
+## Drops triangles without area and doubled ones, and takes a triangle drawn
+## from both sides as one that carries its back.
+fn tidy(mut w Work, mut round Around, places int)
+    mut kept := List[int]()
+    kept.reserve(w.tris.len())
+    mut t := 0
+    while t < w.tris.len()
+        a := w.place[w.tris[t]]
+        b := w.place[w.tris[t + 1]]
+        c := w.place[w.tris[t + 2]]
+        if a != b and b != c and a != c
+            kept.push(w.tris[t])
+            kept.push(w.tris[t + 1])
+            kept.push(w.tris[t + 2])
+        t += 3
+    w.tris = kept
+    around(w, mut round, places)
+    count := w.tris.len() / 3
+    mut drop := [false for _ in 0..count]
+    w.both = [0 for _ in 0..count]
+    mut any_drop := false
+    for f in 0..count
+        if drop[f]
+            continue
+        a := w.place[w.tris[f * 3]]
+        b := w.place[w.tris[f * 3 + 1]]
+        c := w.place[w.tris[f * 3 + 2]]
+        for k in round.start[a]..round.start[a + 1]
+            o := round.corners[k]
+            if o / 3 <= f or drop[o / 3]
+                continue
+            p := w.place[w.tris[next(o)]]
+            q := w.place[w.tris[prev(o)]]
+            if p == b and q == c
+                drop[o / 3] = true
+                any_drop = true
+            elif p == c and q == b
+                drop[o / 3] = true
+                any_drop = true
+                w.both[f] = 1
+                w.back[w.tris[f * 3]] = w.tris[o]
+                w.back[w.tris[f * 3 + 1]] = w.tris[prev(o)]
+                w.back[w.tris[f * 3 + 2]] = w.tris[next(o)]
+    if not any_drop
+        return
+    mut tris := List[int]()
+    mut both := List[int]()
+    for f in 0..count
+        if not drop[f]
+            tris.push(w.tris[f * 3])
+            tris.push(w.tris[f * 3 + 1])
+            tris.push(w.tris[f * 3 + 2])
+            both.push(w.both[f])
+    w.tris = tris
+    w.both = both
+    around(w, mut round, places)
+
+## What stands on the other side of each edge. For a corner `c` the edge runs
+## from it to the next corner: the corner across, `NONE` at a border, -2 where
+## more than two triangles meet.
+fn opposite(w Work, round Around, mut out List[int])
+    n := w.tris.len()
+    out.clear()
+    for c in 0..n
+        a := w.place[w.tris[c]]
+        b := w.place[w.tris[next(c)]]
+        mut found := NONE
+        mut same := 0
+        for k in round.start[b]..round.start[b + 1]
+            o := round.corners[k]
+            if w.place[w.tris[next(o)]] == a
+                found = if found == NONE then o else -2
+        for k in round.start[a]..round.start[a + 1]
+            if w.place[w.tris[next(round.corners[k])]] == b
+                same += 1
+        out.push(if same > 1 then -2 else found)
+
+## Every place's planes and lines and every vertex's looks, from the triangles
+## around it; with `again`, of the parts that names alone.
+fn quadrics(mut w Work, across List[int], places int, again List[bool])
+    each := 21 + w.looks * 4
+    if again.is_empty()
+        w.shape = [0.0 for _ in 0..places * Q]
+        w.lines = [0.0 for _ in 0..places * Q]
+        w.felt = [0.0 for _ in 0..places * each]
+    else
+        for v in 0..places
+            if again[w.part[w.place[v]]]
+                for k in 0..Q
+                    w.shape[v * Q + k] = 0.0
+                    w.lines[v * Q + k] = 0.0
+                for k in 0..each
+                    w.felt[v * each + k] = 0.0
+    mut t := 0
+    while t < w.tris.len()
+        a := w.place[w.tris[t]]
+        if not again.is_empty() and not again[w.part[a]]
+            t += 3
+            continue
+        b := w.place[w.tris[t + 1]]
+        c := w.place[w.tris[t + 2]]
+        ax := w.pos[a * 3]
+        ay := w.pos[a * 3 + 1]
+        az := w.pos[a * 3 + 2]
+        ux := w.pos[b * 3] - ax
+        uy := w.pos[b * 3 + 1] - ay
+        uz := w.pos[b * 3 + 2] - az
+        vx := w.pos[c * 3] - ax
+        vy := w.pos[c * 3 + 1] - ay
+        vz := w.pos[c * 3 + 2] - az
+        nx := uy * vz - uz * vy
+        ny := uz * vx - ux * vz
+        nz := ux * vy - uy * vx
+        size := (nx * nx + ny * ny + nz * nz).sqrt()
+        if size > 0.0
+            x := nx / size
+            y := ny / size
+            z := nz / size
+            d := 0.0 - (x * ax + y * ay + z * az)
+            add_plane(mut w.shape, a * Q, x, y, z, d, size)
+            add_plane(mut w.shape, b * Q, x, y, z, d, size)
+            add_plane(mut w.shape, c * Q, x, y, z, d, size)
+            feel(mut w, t, x, y, z, d, size)
+            for k in 0..3
+                e := t + k
+                o := across[e]
+                if o >= 0
+                    and not parts(w, w.tris[next(o)], w.tris[e])
+                    and not parts(w, w.tris[o], w.tris[next(e)])
+                    and not ends(w, w.tris[e], w.tris[next(e)], w.tris[prev(e)])
+                    continue
+                draw_line(mut w, e)
+        t += 3
+
+## Whether what the two sides of an edge look like at one place, vertices `a`
+## and `b`, is apart enough to see. The small corners of a round thing with
+## flat faces are not.
+fn parts(w Work, a int, b int) bool
+    if a == b
+        return false
+    mut normal := 0.0
+    mut color := 0.0
+    mut map := 0.0
+    for n in 0..w.looks
+        d := w.look[a * w.looks + n] - w.look[b * w.looks + n]
+        if n < 3
+            normal += d * d
+        elif n < w.looks - w.maps
+            color += d * d
+        else
+            map += d * d
+    step := COLOR_STEP / COLOR_OFF
+    normal > 1.0 or color > step * step or map > 0.0
+
+## Whether a color ends at the edge from vertex `a` to `b`: the two have one
+## color, and `c`, the third of their triangle, another.
+fn ends(w Work, a int, b int, c int) bool
+    if w.looks - w.maps < 6
+        return false
+    mut along := 0.0
+    mut over := 0.0
+    for n in 3..6
+        d := w.look[a * w.looks + n] - w.look[b * w.looks + n]
+        e := w.look[a * w.looks + n] - w.look[c * w.looks + n]
+        along += d * d
+        over += e * e
+    step := COLOR_STEP / COLOR_OFF
+    over > step * step and along < over * 0.1
+
+## Adds to the vertices of the triangle at corner `t` how normal, color and
+## texture place run over it (Hoppe's quadrics): each is a slope over space.
+fn feel(mut w Work, t int, x float, y float, z float, d float, size float)
+    each := 21 + w.looks * 4
+    a := w.tris[t]
+    b := w.tris[t + 1]
+    c := w.tris[t + 2]
+    pa := w.place[a] * 3
+    pb := w.place[b] * 3
+    pc := w.place[c] * 3
+    # The two directions in which only `b`'s and only `c`'s share grows.
+    ux := w.pos[pb] - w.pos[pa]
+    uy := w.pos[pb + 1] - w.pos[pa + 1]
+    uz := w.pos[pb + 2] - w.pos[pa + 2]
+    vx := w.pos[pc] - w.pos[pa]
+    vy := w.pos[pc + 1] - w.pos[pa + 1]
+    vz := w.pos[pc + 2] - w.pos[pa + 2]
+    bx := (vy * z - vz * y) / size
+    by := (vz * x - vx * z) / size
+    bz := (vx * y - vy * x) / size
+    cx := (y * uz - z * uy) / size
+    cy := (z * ux - x * uz) / size
+    cz := (x * uy - y * ux) / size
+    for n in 0..w.looks
+        s := w.look[a * w.looks + n]
+        db := w.look[b * w.looks + n] - s
+        dc := w.look[c * w.looks + n] - s
+        gx := bx * db + cx * dc
+        gy := by * db + cy * dc
+        gz := bz * db + cz * dc
+        gd := s - (gx * w.pos[pa] + gy * w.pos[pa + 1] + gz * w.pos[pa + 2])
+        for k in 0..3
+            at := w.tris[t + k] * each
+            add_plane(
+                mut w.felt,
+                at + (if n < w.looks - w.maps then 0 else 11),
+                gx,
+                gy,
+                gz,
+                gd,
+                size,
+                weigh: false,
+            )
+            g := at + 21 + n * 4
+            w.felt[g] += gx * size
+            w.felt[g + 1] += gy * size
+            w.felt[g + 2] += gz * size
+            w.felt[g + 3] += gd * size
+    for k in 0..3
+        w.felt[w.tris[t + k] * each + 10] += size
+
+## The vertex at place `b` that vertex `u` becomes when its place falls onto
+## `b`: the one that shares a triangle with it. When none does, the one there
+## that looks most like it, but never across a border of the texture.
+fn target(w Work, round Around, u int, b int) int
+    a := w.place[u]
+    mut found := NONE
+    for k in round.start[a]..round.start[a + 1]
+        c := round.corners[k]
+        if w.tris[c] != u
+            continue
+        n := w.tris[next(c)]
+        p := w.tris[prev(c)]
+        v := if w.place[n] == b then n elif w.place[p] == b then p else NONE
+        if v != NONE
+            if found == NONE
+                found = v
+            elif found != v and w.maps > 0
+                return NONE
+    if found != NONE or w.maps > 0
+        return found
+    mut best := 0.0
+    for k in round.start[b]..round.start[b + 1]
+        v := w.tris[round.corners[k]]
+        mut far := 0.0
+        for n in 0..w.looks
+            d := w.look[u * w.looks + n] - w.look[v * w.looks + n]
+            far += d * d
+        if found == NONE or far < best
+            found = v
+            best = far
+    found
+
+## How wrong the looks around vertex `u` get when it becomes `v`, 1 for as
+## wrong as the limit allows, squared. A patch smaller than a pixel counts for
+## its share of one.
+fn looks_off(w Work, u int, v int, pixel float) float
+    each := 21 + w.looks * 4
+    at := u * each
+    p := w.place[v]
+    x := w.pos[p * 3]
+    y := w.pos[p * 3 + 1]
+    z := w.pos[p * 3 + 2]
+    size := w.felt[at + 10]
+    if size <= 0.0
+        return 0.0
+    mut sum := square(w.felt, at, x, y, z)
+    first := w.looks - w.maps
+    for n in 0..first
+        s := seen_as(w, v, n, x, y, z)
+        g := at + 21 + n * 4
+        sum += s
+            * (s * size - 2.0 * (w.felt[g] * x + w.felt[g + 1] * y + w.felt[g + 2] * z + w.felt[g + 3]))
+    mut out := sum / size.max(pixel * PATCH)
+    if w.maps > 0
+        sum = square(w.felt, at + 11, x, y, z)
+        for n in first..w.looks
+            s := seen_as(w, v, n, x, y, z)
+            g := at + 21 + n * 4
+            sum += s
+                * (s * size - 2.0 * (w.felt[g] * x + w.felt[g + 1] * y + w.felt[g + 2] * z + w.felt[g + 3]))
+        out += sum / (size * pixel * SLIDE)
+    out.max(0.0)
+
+## Number `n` of the looks of vertex `v` where its place stands: for normals and
+## texture places the mean of all it stands in for, for a color its own, so
+## that no color comes up that the near mesh does not have.
+fn seen_as(w Work, v int, n int, x float, y float, z float) float
+    at := v * (21 + w.looks * 4)
+    size := w.felt[at + 10]
+    if size <= 0.0 or (n >= 3 and n < w.looks - w.maps)
+        return w.look[v * w.looks + n]
+    g := at + 21 + n * 4
+    (w.felt[g] * x + w.felt[g + 1] * y + w.felt[g + 2] * z + w.felt[g + 3]) / size
+
+fn square(q List[float], at int, x float, y float, z float) float
+    a := x * (q[at] * x + 2.0 * (q[at + 3] * y + q[at + 4] * z + q[at + 6]))
+    b := y * (q[at + 1] * y + 2.0 * (q[at + 5] * z + q[at + 7]))
+    c := z * (q[at + 2] * z + 2.0 * q[at + 8])
+    a + b + c + q[at + 9]
+
+## How far a joint that is not its own may take place `a` when it falls onto
+## `b`: the distance times the share of the joints that differs.
+fn strays(w Work, a int, b int) float
+    if w.joints.is_empty()
+        return 0.0
+    mut shared := 0.0
+    for i in 0..4
+        for k in 0..4
+            if w.joints[a * 4 + i] == w.joints[b * 4 + k]
+                shared += w.weights[a * 4 + i].min(w.weights[b * 4 + k])
+    dx := w.pos[a * 3] - w.pos[b * 3]
+    dy := w.pos[a * 3 + 1] - w.pos[b * 3 + 1]
+    dz := w.pos[a * 3 + 2] - w.pos[b * 3 + 2]
+    w.astray[a] + (dx * dx + dy * dy + dz * dz).sqrt() * (1.0 - shared).max(0.0)
+
+## What it costs, in square metres of the limit's kind, that the vertices at
+## `a` become those at `b`; -1 when one of them can't.
+fn follow(w Work, round Around, a int, b int, pixel float) float
+    mut worst := 0.0
+    mut last := NONE
+    for k in round.start[a]..round.start[a + 1]
+        u := w.tris[round.corners[k]]
+        if u == last
+            continue
+        last = u
+        v := target(w, round, u, b)
+        if v == NONE
+            return -1.0
+        worst = worst.max(looks_off(w, u, v, pixel))
+        if w.lone[a]
+            break
+    worst * pixel
+
+## Goes on until no more than `most` triangles are left or the next step would
+## be off by more than `limit`, or move a border more than `line`, in metres.
+fn run(mut w Work, limit float, line float, most int)
+    places := w.place.len()
+    mut round := Around(start: [], corners: [])
+    mut across := List[int]()
+    # Border: the place the border goes on to and comes from; 1 in `stuck`
+    # for a place that must stay.
+    mut onward := [NONE for _ in 0..places]
+    mut stuck := [0 for _ in 0..places]
+    mut onto := [0 for _ in 0..places]
+    mut used := [0 for _ in 0..places]
+    mut seen := [0 for _ in 0..places]
+    mut stamp := 0
+    mut vert_to := [0 for _ in 0..places]
+    for v in 0..places
+        vert_to[v] = v
+        onto[v] = v
+    most_sq := limit * limit
+    lift := most_sq / (line * line).max(1.0e-30)
+    unit := 1099511627776.0 / most_sq
+    mut cost := List[float]()
+    mut from := List[int]()
+    mut into := List[int]()
+    mut order := List[int]()
+    mut bins := [0 for _ in 0..BUCKETS + 1]
+    mut going := true
+    while going and w.tris.len() / 3 > most
+        around(w, mut round, places)
+        opposite(w, round, mut across)
+        for p in 0..places
+            onward[p] = NONE
+            stuck[p] = 0
+            used[p] = 0
+        for c in 0..w.tris.len()
+            if across[c] >= 0
+                continue
+            a := w.place[w.tris[c]]
+            b := w.place[w.tris[next(c)]]
+            if across[c] == -2
+                stuck[a] = 1
+                stuck[b] = 1
+            elif onward[a] != NONE
+                stuck[a] = 1
+            else
+                onward[a] = b
+        cost.clear()
+        from.clear()
+        into.clear()
+        for c in 0..w.tris.len()
+            if across[c] > c or across[c] == -2
+                continue
+            a := w.place[w.tris[c]]
+            b := w.place[w.tris[next(c)]]
+            open := across[c] == NONE
+            mut best := most_sq
+            mut p := NONE
+            mut q := NONE
+            for turn in 0..2
+                s := if turn == 0 then a else b
+                e := if turn == 0 then b else a
+                if stuck[s] == 1 or (onward[s] != NONE and not open)
+                    continue
+                x := w.pos[e * 3]
+                y := w.pos[e * 3 + 1]
+                z := w.pos[e * 3 + 2]
+                mut off := off_by(w.shape, s * Q, x, y, z) * FARTHEST
+                if w.wider[w.part[s]] > 1.0
+                    off *= CARD_CARE
+                if off < best
+                    off = off.max(off_by(w.lines, s * Q, x, y, z) * lift)
+                    if off < best and not w.joints.is_empty()
+                        side := strays(w, s, e)
+                        off = off.max(side * side)
+                    if off < best
+                        looks := follow(w, round, s, e, most_sq)
+                        off = off.max(looks)
+                        if looks >= 0.0 and off < best
+                            best = off
+                            p = s
+                            q = e
+            if p != NONE
+                cost.push(best)
+                from.push(p)
+                into.push(q)
+        # Cheapest first, equal ones in the order found.
+        for n in 0..BUCKETS + 1
+            bins[n] = 0
+        order.clear()
+        for n in 0..cost.len()
+            order.push(0)
+            bins[bucket(cost[n] * unit) + 1] += 1
+        for n in 1..BUCKETS + 1
+            bins[n] += bins[n - 1]
+        for n in 0..cost.len()
+            b := bucket(cost[n] * unit)
+            order[bins[b]] = n
+            bins[b] += 1
+        left := w.tris.len() / 3 - most
+        goal := left.min(w.tris.len() / 9 + 1)
+        mut gone := 0
+        top := if goal / 2 < order.len() then cost[order[goal / 2]] * 1.5 else most_sq
+        for n in order
+            if gone >= goal or (cost[n] > top and gone > goal / 6)
+                break
+            a := from[n]
+            b := into[n]
+            if used[a] == 1 or used[b] == 1
+                continue
+            stamp += 1
+            taken := fits(w, round, onto, a, b, mut seen, stamp)
+            if taken == 0
+                continue
+            for k in round.start[a]..round.start[a + 1]
+                u := w.tris[round.corners[k]]
+                if vert_to[u] == u
+                    v := target(w, round, u, b)
+                    vert_to[u] = v
+                    each := 21 + w.looks * 4
+                    for m in 0..each
+                        w.felt[v * each + m] += w.felt[u * each + m]
+            w.astray[b] = w.astray[b].max(strays(w, a, b))
+            onto[a] = b
+            used[a] = 1
+            used[b] = 1
+            for k in 0..Q
+                w.shape[b * Q + k] += w.shape[a * Q + k]
+                w.lines[b * Q + k] += w.lines[a * Q + k]
+            x := w.pos[b * 3]
+            y := w.pos[b * 3 + 1]
+            z := w.pos[b * 3 + 2]
+            w.error = w.error.max(off_by(w.shape, a * Q, x, y, z) * FARTHEST)
+            w.line = w.line.max(off_by(w.lines, a * Q, x, y, z))
+            gone += taken
+        going = gone > 0
+        mut to := 0
+        for f in 0..w.tris.len() / 3
+            a := vert_to[w.tris[f * 3]]
+            b := vert_to[w.tris[f * 3 + 1]]
+            c := vert_to[w.tris[f * 3 + 2]]
+            if w.place[a] != w.place[b] and w.place[b] != w.place[c] and w.place[a] != w.place[c]
+                w.tris[to * 3] = a
+                w.tris[to * 3 + 1] = b
+                w.tris[to * 3 + 2] = c
+                w.both[to] = w.both[f]
+                to += 1
+        w.tris = w.tris[0..to * 3]
+        w.both = w.both[0..to]
+
+fn bucket(x float) int
+    n := x.to_int() + 32
+    high := 63 - n.leading_zeros()
+    ((high << 5) + ((n >> (high - 5)) & 31)).min(BUCKETS - 1)
+
+## How many triangles go when place `a` falls onto `b`, 0 when it may not: a
+## triangle would turn over, or the surface would fold onto itself.
+fn fits(w Work, round Around, onto List[int], a int, b int, mut seen List[int], stamp int) int
+    mut gone := 0
+    for k in round.start[b]..round.start[b + 1]
+        c := round.corners[k]
+        seen[onto[w.place[w.tris[next(c)]]]] = stamp
+        seen[onto[w.place[w.tris[prev(c)]]]] = stamp
+    bx := w.pos[b * 3]
+    by := w.pos[b * 3 + 1]
+    bz := w.pos[b * 3 + 2]
+    ax := w.pos[a * 3]
+    ay := w.pos[a * 3 + 1]
+    az := w.pos[a * 3 + 2]
+    mut shared := 0
+    for k in round.start[a]..round.start[a + 1]
+        c := round.corners[k]
+        p := onto[w.place[w.tris[next(c)]]]
+        q := onto[w.place[w.tris[prev(c)]]]
+        if p == b or q == b
+            if p != q
+                gone += 1
+        if p != b and seen[p] == stamp
+            shared += 1
+            seen[p] = 0
+        if q != b and seen[q] == stamp
+            shared += 1
+            seen[q] = 0
+        if p == b or q == b or p == q
+            continue
+        px := w.pos[p * 3]
+        py := w.pos[p * 3 + 1]
+        pz := w.pos[p * 3 + 2]
+        ex := w.pos[q * 3] - px
+        ey := w.pos[q * 3 + 1] - py
+        ez := w.pos[q * 3 + 2] - pz
+        ux := ax - px
+        uy := ay - py
+        uz := az - pz
+        vx := bx - px
+        vy := by - py
+        vz := bz - pz
+        ox := ey * uz - ez * uy
+        oy := ez * ux - ex * uz
+        oz := ex * uy - ey * ux
+        nx := ey * vz - ez * vy
+        ny := ez * vx - ex * vz
+        nz := ex * vy - ey * vx
+        turn := ox * nx + oy * ny + oz * nz
+        if turn <= 0.0
+            or turn * turn < 0.0625 * (ox * ox + oy * oy + oz * oz) * (nx * nx + ny * ny + nz * nz)
+            return 0
+    if shared != gone then 0 else gone
+
+fn begin(mesh gfx3d.Mesh, thin float) Work
+    requires mesh.normals.len() == mesh.positions.len()
+    place := weld(mesh.positions)
+    n := place.len()
+    # A vertex that is another in all it holds becomes that one; `after` leads
+    # through those of a place that differ.
+    mut one := [i for i in 0..n]
+    mut after := [NONE for _ in 0..n]
+    for v in 0..n
+        if place[v] == v
+            continue
+        mut o := place[v]
+        while not same(mesh, o, v) and after[o] != NONE
+            o = after[o]
+        if same(mesh, o, v)
+            one[v] = o
+        else
+            after[o] = v
+    mut w := Work(
+        pos: mesh.positions,
+        place: place,
+        lone: [true for _ in 0..n],
+        tris: [one[i] for i in mesh.indices],
+        both: [],
+        back: [NONE for _ in 0..n],
+        shape: [],
+        lines: [],
+        error: 0.0,
+        line: 0.0,
+        look: [],
+        looks: 0,
+        maps: 0,
+        scale: 1.0,
+        felt: [],
+        joints: mesh.joints,
+        weights: mesh.weights,
+        astray: [0.0 for _ in 0..n],
+        part: [],
+        wider: [],
+    )
+    dress(mesh, mut w)
+    mut live := [NONE for _ in 0..n]
+    for v in w.tris
+        p := place[v]
+        if live[p] == NONE
+            live[p] = v
+        elif live[p] != v
+            w.lone[p] = false
+    mut round := Around(start: [], corners: [])
+    tidy(mut w, mut round, n)
+    unline(mut w, thin)
+    around(w, mut round, n)
+    mut across := List[int]()
+    opposite(w, round, mut across)
+    quadrics(mut w, across, n, [])
+    w.part = [i for i in 0..n]
+    w.wider = [1.0 for _ in 0..n]
+    for c in 0..w.tris.len()
+        a := root(mut w.part, place[w.tris[c]])
+        b := root(mut w.part, place[w.tris[next(c)]])
+        w.part[a.max(b)] = a.min(b)
+    for p in 0..n
+        w.part[p] = root(mut w.part, p)
+    w
+
+fn root(mut part List[int], p int) int
+    mut at := p
+    while part[at] != at
+        part[at] = part[part[at]]
+        at = part[at]
+    at
+
+## What becomes of loose parts a pixel no longer shows. With `small`, a part
+## smaller than `limit` goes. Of a crowd of open strips narrower than that, such as cards of
+## hair, each stays by its share of a pixel's width and those that stay are
+## made as much wider, so that together they cover what they did.
+fn thin_out(mut w Work, limit float, small bool)
+    places := w.place.len()
+    mut round := Around(start: [], corners: [])
+    mut across := List[int]()
+    around(w, mut round, places)
+    opposite(w, round, mut across)
+    mut area := [0.0 for _ in 0..places]
+    mut rim := [0.0 for _ in 0..places]
+    mut low := [0.0 for _ in 0..places * 3]
+    mut high := [0.0 for _ in 0..places * 3]
+    mut met := [false for _ in 0..places]
+    mut out := [0.0 for _ in 0..places * 3]
+    for c in 0..w.tris.len()
+        a := w.place[w.tris[c]]
+        b := w.place[w.tris[next(c)]]
+        d := w.place[w.tris[prev(c)]]
+        g := w.part[a]
+        for k in 0..3
+            x := w.pos[a * 3 + k]
+            low[g * 3 + k] = if met[g] then low[g * 3 + k].min(x) else x
+            high[g * 3 + k] = if met[g] then high[g * 3 + k].max(x) else x
+        met[g] = true
+        ux := w.pos[b * 3] - w.pos[a * 3]
+        uy := w.pos[b * 3 + 1] - w.pos[a * 3 + 1]
+        uz := w.pos[b * 3 + 2] - w.pos[a * 3 + 2]
+        vx := w.pos[d * 3] - w.pos[a * 3]
+        vy := w.pos[d * 3 + 1] - w.pos[a * 3 + 1]
+        vz := w.pos[d * 3 + 2] - w.pos[a * 3 + 2]
+        nx := uy * vz - uz * vy
+        ny := uz * vx - ux * vz
+        nz := ux * vy - uy * vx
+        size := (nx * nx + ny * ny + nz * nz).sqrt()
+        area[g] += size / 6.0
+        if across[c] == NONE and size > 0.0
+            rim[g] += (ux * ux + uy * uy + uz * uz).sqrt()
+            # Away from the triangle, in its plane, longer edges more.
+            for p in [a, b]
+                out[p * 3] += (uy * nz - uz * ny) / size
+                out[p * 3 + 1] += (uz * nx - ux * nz) / size
+                out[p * 3 + 2] += (ux * ny - uy * nx) / size
+    mut width := [0.0 for _ in 0..places]
+    mut thin := 0
+    mut covers := 0.0
+    for g in 0..places
+        if rim[g] > 0.0
+            half := rim[g] * 0.5
+            width[g] = (half - (half * half - 4.0 * area[g]).max(0.0).sqrt()) * 0.5 / w.wider[g]
+            if width[g] * w.wider[g] < limit
+                thin += 1
+                covers += area[g]
+    mut again := [false for _ in 0..places]
+    mut gone := [false for _ in 0..places]
+    mut some := false
+    mut turn := 0.5
+    for g in 0..places
+        if not met[g]
+            continue
+        if width[g] > 0.0
+            and width[g] * w.wider[g] < limit
+            and thin >= CROWD
+            and area[g] * CROWD.to_float() <= covers
+            # Shares add up and each whole one lets a card stay, so those that
+            # do are spread evenly over the list.
+            turn += width[g] * w.wider[g] / limit
+            if turn >= 1.0
+                turn -= 1.0
+                again[g] = true
+            else
+                gone[g] = true
+        else
+            dx := high[g * 3] - low[g * 3]
+            dy := high[g * 3 + 1] - low[g * 3 + 1]
+            dz := high[g * 3 + 2] - low[g * 3 + 2]
+            gone[g] = small and dx * dx + dy * dy + dz * dz < limit * limit
+        some = some or again[g] or gone[g]
+    if not some
+        return
+    for p in 0..places
+        g := w.part[p]
+        long := (out[p * 3] * out[p * 3] + out[p * 3 + 1] * out[p * 3 + 1] + out[p * 3 + 2] * out[p * 3 + 2]).sqrt()
+        if again[g] and long > 0.0
+            by := (limit / width[g] - w.wider[g]) * width[g] * 0.5 / long
+            for k in 0..3
+                w.pos[p * 3 + k] += out[p * 3 + k] * by
+    mut to := 0
+    for f in 0..w.tris.len() / 3
+        if not gone[w.part[w.place[w.tris[f * 3]]]]
+            for k in 0..3
+                w.tris[to * 3 + k] = w.tris[f * 3 + k]
+            w.both[to] = w.both[f]
+            to += 1
+    w.tris = w.tris[0..to * 3]
+    w.both = w.both[0..to]
+    for g in 0..places
+        if again[g]
+            w.wider[g] = limit / width[g]
+    around(w, mut round, places)
+    opposite(w, round, mut across)
+    quadrics(mut w, across, places, again)
+
+## Takes the normals, colors and texture places over, scaled.
+fn dress(mesh gfx3d.Mesh, mut w Work)
+    n := mesh.vertex_count()
+    colored := mesh.colors.len() == n * 3
+    mapped := mesh.uvs.len() == n * 2
+    mut scale := 0.0
+    if mapped
+        mut on_map := 0.0
+        mut in_space := 0.0
+        mut t := 0
+        while t < mesh.indices.len()
+            a := mesh.indices[t]
+            b := mesh.indices[t + 1]
+            c := mesh.indices[t + 2]
+            pa := gfx3d.v3(
+                mesh.positions[a * 3],
+                mesh.positions[a * 3 + 1],
+                mesh.positions[a * 3 + 2],
+            )
+            pb := gfx3d.v3(
+                mesh.positions[b * 3],
+                mesh.positions[b * 3 + 1],
+                mesh.positions[b * 3 + 2],
+            )
+            pc := gfx3d.v3(
+                mesh.positions[c * 3],
+                mesh.positions[c * 3 + 1],
+                mesh.positions[c * 3 + 2],
+            )
+            in_space += pb.minus(pa).cross(pc.minus(pa)).length()
+            ub := mesh.uvs[b * 2] - mesh.uvs[a * 2]
+            vb := mesh.uvs[b * 2 + 1] - mesh.uvs[a * 2 + 1]
+            uc := mesh.uvs[c * 2] - mesh.uvs[a * 2]
+            vc := mesh.uvs[c * 2 + 1] - mesh.uvs[a * 2 + 1]
+            on_map += (ub * vc - vb * uc).abs()
+            t += 3
+        if on_map > 0.0
+            scale = (in_space / on_map).sqrt()
+    w.maps = if scale > 0.0 then 2 else 0
+    w.scale = scale
+    w.looks = 3 + (if colored then 3 else 0) + w.maps
+    for v in 0..n
+        for k in 0..3
+            w.look.push(mesh.normals[v * 3 + k] / NORMAL_OFF)
+        if colored
+            for k in 0..3
+                w.look.push(mesh.colors[v * 3 + k] / COLOR_OFF)
+        if w.maps > 0
+            w.look.push(mesh.uvs[v * 2] * scale)
+            w.look.push(mesh.uvs[v * 2 + 1] * scale)
+
+fn near(xs List[float], a int, b int, each int) bool
+    if xs.is_empty()
+        return true
+    for k in 0..each
+        if (xs[a * each + k] - xs[b * each + k]).abs() > 0.0001
+            return false
+    true
+
+fn same(mesh gfx3d.Mesh, a int, b int) bool
+    if not near(mesh.normals, a, b, 3)
+        or not near(mesh.uvs, a, b, 2)
+        or not near(mesh.colors, a, b, 3)
+        or not near(mesh.weights, a, b, 4)
+        return false
+    if mesh.joints.is_empty()
+        return true
+    for k in 0..4
+        if mesh.joints[a * 4 + k] != mesh.joints[b * 4 + k]
+            return false
+    true
+
+## Where a place stands best for all of the near surface it stands in for: the
+## point nearest its planes and lines, no farther than `limit` from the vertex.
+## Without this a round arm gets thinner with each level, since its corners
+## would all lie on the near surface and its sides within it.
+fn settle(w Work, p int, limit float) gfx3d.Vec3
+    x := w.pos[p * 3]
+    y := w.pos[p * 3 + 1]
+    z := w.pos[p * 3 + 2]
+    here := gfx3d.v3(x, y, z)
+    mut q := [0.0 for _ in 0..Q]
+    for k in 0..Q
+        q[k] = w.shape[p * Q + k] + w.lines[p * Q + k] * 4.0
+    hold := q[10] * 0.01
+    a := q[0] + hold
+    b := q[1] + hold
+    c := q[2] + hold
+    d := q[3]
+    e := q[4]
+    f := q[5]
+    # The pull at the vertex, and the step that takes it away.
+    gx := 0.0 - (q[0] * x + d * y + e * z + q[6])
+    gy := 0.0 - (d * x + q[1] * y + f * z + q[7])
+    gz := 0.0 - (e * x + f * y + q[2] * z + q[8])
+    ca := b * c - f * f
+    cb := e * f - d * c
+    cc := d * f - e * b
+    whole := a * ca + d * cb + e * cc
+    if whole <= 0.0
+        return here
+    sx := (gx * ca + gy * cb + gz * cc) / whole
+    sy := (gx * cb + gy * (a * c - e * e) + gz * (d * e - a * f)) / whole
+    sz := (gx * cc + gy * (d * e - a * f) + gz * (a * b - d * d)) / whole
+    long := (sx * sx + sy * sy + sz * sz).sqrt()
+    by := if long > limit then limit / long else 1.0
+    gfx3d.v3(x + sx * by, y + sy * by, z + sz * by)
+
+## Takes the inner face of cloth or board thinner than `limit` away: two faces
+## that near would come through each other as they get coarser, and the outer
+## one is drawn from behind too. The inner one is the smaller.
+fn unline(mut w Work, limit float)
+    places := w.place.len()
+    mut nx := [0.0 for _ in 0..places]
+    mut ny := [0.0 for _ in 0..places]
+    mut nz := [0.0 for _ in 0..places]
+    mut size := List[float]()
+    count := w.tris.len() / 3
+    for f in 0..count
+        a := w.place[w.tris[f * 3]] * 3
+        b := w.place[w.tris[f * 3 + 1]] * 3
+        c := w.place[w.tris[f * 3 + 2]] * 3
+        ux := w.pos[b] - w.pos[a]
+        uy := w.pos[b + 1] - w.pos[a + 1]
+        uz := w.pos[b + 2] - w.pos[a + 2]
+        vx := w.pos[c] - w.pos[a]
+        vy := w.pos[c + 1] - w.pos[a + 1]
+        vz := w.pos[c + 2] - w.pos[a + 2]
+        x := uy * vz - uz * vy
+        y := uz * vx - ux * vz
+        z := ux * vy - uy * vx
+        size.push((x * x + y * y + z * z).sqrt())
+        # What is a sheet already has no second face.
+        if w.both[f] == 0
+            for p in [a / 3, b / 3, c / 3]
+                nx[p] += x
+                ny[p] += y
+                nz[p] += z
+    for p in 0..places
+        long := (nx[p] * nx[p] + ny[p] * ny[p] + nz[p] * nz[p]).sqrt()
+        if long > 0.0
+            nx[p] /= long
+            ny[p] /= long
+            nz[p] /= long
+    # Places by cells twice the limit wide, so that all within the limit of a
+    # point lie in the eight cells around its nearest corner.
+    mut slots := 16
+    while slots < places * 2
+        slots *= 2
+    mut head := [NONE for _ in 0..slots]
+    mut after := [NONE for _ in 0..places]
+    cell := 0.5 / limit
+    for p in 0..places
+        if nx[p] != 0.0 or ny[p] != 0.0 or nz[p] != 0.0
+            h := cell_of(
+                (w.pos[p * 3] * cell).floor().to_int(),
+                (w.pos[p * 3 + 1] * cell).floor().to_int(),
+                (w.pos[p * 3 + 2] * cell).floor().to_int(),
+                slots,
+            )
+            after[p] = head[h]
+            head[h] = p
+    # The place across the thickness: nearest, behind, facing away.
+    mut mate := [NONE for _ in 0..places]
+    mut any_mate := false
+    for p in 0..places
+        if nx[p] == 0.0 and ny[p] == 0.0 and nz[p] == 0.0
+            continue
+        cx := (w.pos[p * 3] * cell - 0.5).floor().to_int()
+        cy := (w.pos[p * 3 + 1] * cell - 0.5).floor().to_int()
+        cz := (w.pos[p * 3 + 2] * cell - 0.5).floor().to_int()
+        mut best := limit * limit
+        for n in 0..8
+            mut q := head[cell_of(cx + (n & 1), cy + ((n >> 1) & 1), cz + (n >> 2), slots)]
+            while q != NONE
+                if nx[p] * nx[q] + ny[p] * ny[q] + nz[p] * nz[q] < -0.5
+                    x := w.pos[q * 3] - w.pos[p * 3]
+                    y := w.pos[q * 3 + 1] - w.pos[p * 3 + 1]
+                    z := w.pos[q * 3 + 2] - w.pos[p * 3 + 2]
+                    far := x * x + y * y + z * z
+                    deep := 0.0 - (x * nx[p] + y * ny[p] + z * nz[p])
+                    if deep > 0.0
+                        and deep * deep > far * 0.5
+                        and (far < best or (far == best and q < mate[p]))
+                        best = far
+                        mate[p] = q
+                        any_mate = true
+                q = after[q]
+    if not any_mate
+        return
+    # A face: triangles that touch, each with a second face behind all of it.
+    # Its other face is what lies behind it.
+    mut round := Around(start: [], corners: [])
+    around(w, mut round, places)
+    mut face := [0 for _ in 0..count]
+    mut side := [0 for _ in 0..places]
+    mut covers := [0.0]
+    mut faces := 0
+    for f in 0..count
+        if face[f] != 0 or not backed(w, mate, side, f, faces + 1)
+            continue
+        faces += 1
+        covers.push(0.0)
+        mut waiting := [f]
+        face[f] = faces
+        while t := waiting.pop()
+            covers[faces] += size[t]
+            for k in 0..3
+                p := w.place[w.tris[t * 3 + k]]
+                side[p] = faces
+                for c in round.start[p]..round.start[p + 1]
+                    o := round.corners[c] / 3
+                    if face[o] == 0 and backed(w, mate, side, o, faces)
+                        face[o] = faces
+                        waiting.push(o)
+    # Of two faces with each other behind them the larger one stays.
+    mut behind := [0 for _ in 0..faces + 1]
+    mut votes := [0 for _ in 0..faces + 1]
+    for p in 0..places
+        if side[p] > 0 and mate[p] != NONE and side[mate[p]] > 0 and side[mate[p]] != side[p]
+            g := side[p]
+            if behind[g] == side[mate[p]]
+                votes[g] += 1
+            elif votes[g] == 0
+                behind[g] = side[mate[p]]
+                votes[g] = 1
+            else
+                votes[g] -= 1
+    mut stays := [false for _ in 0..faces + 1]
+    for g in 1..faces + 1
+        o := behind[g]
+        stays[g] = o > 0
+            and behind[o] == g
+            and (covers[g] > covers[o] or (covers[g] == covers[o] and g < o))
+    inner := [side[p] > 0 and behind[side[p]] > 0 and stays[behind[side[p]]] for p in 0..places]
+    mut to := 0
+    for f in 0..count
+        if inner[w.place[w.tris[f * 3]]]
+            or inner[w.place[w.tris[f * 3 + 1]]]
+            or inner[w.place[w.tris[f * 3 + 2]]]
+            continue
+        for k in 0..3
+            w.tris[to * 3 + k] = w.tris[f * 3 + k]
+        w.both[to] = w.both[f]
+        to += 1
+    w.tris = w.tris[0..to * 3]
+    w.both = w.both[0..to]
+
+## Whether all of triangle `f` has a second face behind it, and lies on none
+## but face `mine` itself.
+fn backed(w Work, mate List[int], side List[int], f int, mine int) bool
+    for k in 0..3
+        p := w.place[w.tris[f * 3 + k]]
+        if mate[p] == NONE or (side[p] != 0 and side[p] != mine) or side[mate[p]] == mine
+            return false
+        for n in 0..3
+            if mate[p] == w.place[w.tris[f * 3 + n]]
+                return false
+    w.both[f] == 0
+
+fn cell_of(x int, y int, z int, slots int) int
+    key := (x.wrapping_mul(73856093)) ^ (y.wrapping_mul(19349663)) ^ (z.wrapping_mul(83492791))
+    (key ^ (key >> 17)) & (slots - 1)
+
+## Holds the two ends of the edge at corner `e` to its line, within the plane
+## of its triangle.
+fn draw_line(mut w Work, e int)
+    p := w.place[w.tris[e]] * 3
+    q := w.place[w.tris[next(e)]] * 3
+    r := w.place[w.tris[prev(e)]] * 3
+    ex := w.pos[q] - w.pos[p]
+    ey := w.pos[q + 1] - w.pos[p + 1]
+    ez := w.pos[q + 2] - w.pos[p + 2]
+    rx := w.pos[r] - w.pos[p]
+    ry := w.pos[r + 1] - w.pos[p + 1]
+    rz := w.pos[r + 2] - w.pos[p + 2]
+    along := ex * ex + ey * ey + ez * ez
+    if along <= 0.0
+        return
+    # From the line to the third corner.
+    by := (ex * rx + ey * ry + ez * rz) / along
+    sx := rx - ex * by
+    sy := ry - ey * by
+    sz := rz - ez * by
+    long := (sx * sx + sy * sy + sz * sz).sqrt()
+    if long > 0.0
+        x := sx / long
+        y := sy / long
+        z := sz / long
+        d := 0.0 - (x * w.pos[p] + y * w.pos[p + 1] + z * w.pos[p + 2])
+        add_plane(mut w.lines, p / 3 * Q, x, y, z, d, along)
+        add_plane(mut w.lines, q / 3 * Q, x, y, z, d, along)
+
+fn finish(mesh gfx3d.Mesh, w Work, limit float) Coarse
+    mut out := mesh
+    out.ready = none
+    out.solid = []
+    out.positions = []
+    out.normals = []
+    out.indices = []
+    out.uvs = []
+    out.colors = []
+    out.joints = []
+    out.weights = []
+    mut number := [NONE for _ in 0..w.place.len()]
+    mut kept := List[int]()
+    mut fronts := List[int]()
+    for f in 0..w.tris.len() / 3
+        for turn in 0..1 + w.both[f]
+            for k in 0..3
+                u := w.tris[f * 3 + (if turn == 0 then k else (3 - k) % 3)]
+                v := if turn == 1 and w.back[u] != NONE then w.back[u] else u
+                if number[v] == NONE
+                    number[v] = kept.len()
+                    kept.push(v)
+                    fronts.push(u)
+                out.indices.push(number[v])
+    for i, v in kept.enumerate()
+        u := fronts[i]
+        p := w.place[v]
+        at := settle(w, p, limit)
+        out.positions.push(at.x)
+        out.positions.push(at.y)
+        out.positions.push(at.z)
+        n := [seen_as(w, u, k, at.x, at.y, at.z) for k in 0..3]
+        long := (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
+        # A back has its front's normal, turned round if it was.
+        with_it := mesh.normals[u * 3] * mesh.normals[v * 3]
+            + mesh.normals[u * 3 + 1] * mesh.normals[v * 3 + 1]
+            + mesh.normals[u * 3 + 2] * mesh.normals[v * 3 + 2]
+        for k in 0..3
+            out.normals.push(if long > 0.0 then n[k] / (if with_it < 0.0 then 0.0 - long else long) else mesh.normals[v * 3 + k])
+        if not mesh.uvs.is_empty()
+            for k in 0..2
+                first := w.looks - w.maps + k
+                slid := if w.maps > 0 then (seen_as(w, u, first, at.x, at.y, at.z) - w.look[u * w.looks + first])
+                    / w.scale else 0.0
+                out.uvs.push(mesh.uvs[v * 2 + k] + slid)
+        if not mesh.colors.is_empty()
+            for k in 0..3
+                out.colors.push(mesh.colors[v * 3 + k])
+        if not mesh.joints.is_empty()
+            for k in 0..4
+                out.joints.push(mesh.joints[v * 4 + k])
+                out.weights.push(mesh.weights[v * 4 + k])
+    Coarse(mesh: out, error: w.error.sqrt(), line: w.line.sqrt(), kept: kept)
+
+## The meshes for a kind whose limits are `from` (`detail.Kind`): one for each
+## level after the first that is drawn, `from.len() - 1` of them, each made from
+## the one before. A level is drawn at most as tall as the limit before it and
+## is off by at most `off` pixels there. `height` is how tall a thing `from`
+## means, in metres; 0 for the mesh's own height.
+pub fn levels(mesh gfx3d.Mesh, from List[float], off float = 1.0, height float = 0.0) List[Coarse]
+    requires off > 0.0
+    requires from.all(|x| x > 0.0)
+    mut out := List[Coarse]()
+    if mesh.indices.is_empty()
+        for _ in 1..from.len()
+            out.push(Coarse(
+                mesh: mesh,
+                error: 0.0,
+                line: 0.0,
+                kept: [i for i in 0..mesh.vertex_count()],
+            ))
+        return out
+    tall := height_of(mesh, height)
+    mut w := begin(mesh, (off * tall / from[0]).min(tall * THIN))
+    for i in 1..from.len()
+        limit := off * tall / from[i - 1]
+        thin_out(mut w, limit, true)
+        run(mut w, limit, limit * LINE, 0)
+        out.push(finish(mesh, w, limit))
+    out
+
+## One coarser mesh: for a thing drawn at most `pixels` tall, off by at most
+## `off` of them, or of at most `triangles` triangles, whatever that costs in
+## `error`; with both, it ends at the one that comes first. It may keep more
+## triangles than asked where a further step would tear the surface.
+pub fn simplify(
+    mesh gfx3d.Mesh,
+    pixels float = 0.0,
+    triangles int = 0,
+    off float = 1.0,
+    height float = 0.0,
+) Coarse
+    requires pixels > 0.0 or triangles > 0
+    requires off > 0.0
+    if pixels > 0.0 and triangles <= 0
+        return levels(mesh, [pixels, pixels], off: off, height: height)[0]
+    if mesh.indices.is_empty() or mesh.triangle_count() <= triangles
+        return Coarse(mesh: mesh, error: 0.0, line: 0.0, kept: [i for i in 0..mesh.vertex_count()])
+    tall := height_of(mesh, height)
+    last := if pixels > 0.0 then off * tall / pixels else tall
+    mut w := begin(mesh, last.min(tall * THIN))
+    # In steps of the limit, so that thin parts go as they would by size.
+    mut limit := last.min(tall / 4096.0)
+    run(mut w, limit, limit * LINE, fronts(w, triangles))
+    while w.tris.len() / 3 + backs(w) > triangles and limit < last
+        limit = last.min(limit * 1.5)
+        thin_out(mut w, limit, false)
+        run(mut w, limit, limit * LINE, fronts(w, triangles))
+    finish(mesh, w, limit)
+
+## The triangles that are the backs of others.
+fn backs(w Work) int
+    w.both.sum()
+
+## How many of `most` triangles are not backs, at the share there is now.
+fn fronts(w Work, most int) int
+    n := w.tris.len() / 3
+    most * n / (n + backs(w)).max(1)
+
+fn height_of(mesh gfx3d.Mesh, height float) float
+    if height > 0.0
+        return height
+    low, high := mesh.bounds()
+    (high.y - low.y).max((high.x - low.x).max(high.z - low.z) * 0.01).max(1.0e-9)

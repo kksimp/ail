@@ -3331,34 +3331,6 @@ fn main()
     print(close.y < far.y and far.y < 1.0)
 ```
 
-**std.gfx3d.118** — `Mesh.flutter`, empty by default, is for each vertex of a
-mesh with `sway` (std.gfx3d.114) how far it shakes in the wind, in the
-world's units and at most 0.5, held in steps of `FLUTTER_STEP` (0.002): 0 for
-bark, about 0.02 for leaves. A vertex of an item that the wind blows
-(std.gfx3d.42) moves across the wind and up and down by that much times
-`sin(8 * speed * time + 5.3 x + 7.1 y + 6.1 z)`, of its place before the
-wind's lean, with the gusts' `speed`, so that the points of one leaf move
-differently. It does so in full up to `FLUTTER_FROM` (20) units along the
-camera's view and not at all from `FLUTTER_TO` (40), where leaves would only
-flicker. The picture moves; the shadows do not. A mesh without `flutter`, and
-a scene without wind, are drawn as before. `scene.fluttered(item, p, q,
-amount, depth)` is the point the GPU's shaders make. *(ADR 1825)*
-
-```ail rules=std.gfx3d.118
-use std.gfx3d
-
-fn main()
-    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 6.0), gfx3d.v3(0.0, 1.0, 0.0), 50.0, 1.0)
-    mut scene := gfx3d.scene(cam, [], 0x000000)
-    scene.wind = gfx3d.v3(1.0, 0.0, 0.0)
-    scene.time = 1.0
-    leaf := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x60b050, sway: 0.1)
-    p := gfx3d.v3(0.3, 1.0, 0.0)
-    print(scene.fluttered(leaf, p, p, 0.02, 5.0) != p)
-    print(scene.fluttered(leaf, p, p, 0.02, 50.0) == p)
-    print(scene.fluttered(leaf, p, p, 0.0, 5.0) == p)
-```
-
 **std.gfx3d.116** — `Scene.rain`, 0 by default, from 0 to 1, is rain falling
 in the air: thin streaks laid over the picture, after the see-through things
 and before the particles, hidden by what is nearer and hiding nothing. At 0
@@ -3406,6 +3378,34 @@ fn main()
     print(seen > 100)
 ```
 
+**std.gfx3d.118** — `Mesh.flutter`, empty by default, is for each vertex of a
+mesh with `sway` (std.gfx3d.114) how far it shakes in the wind, in the
+world's units and at most 0.5, held in steps of `FLUTTER_STEP` (0.002): 0 for
+bark, about 0.02 for leaves. A vertex of an item that the wind blows
+(std.gfx3d.42) moves across the wind and up and down by that much times
+`sin(8 * speed * time + 5.3 x + 7.1 y + 6.1 z)`, of its place before the
+wind's lean, with the gusts' `speed`, so that the points of one leaf move
+differently. It does so in full up to `FLUTTER_FROM` (20) units along the
+camera's view and not at all from `FLUTTER_TO` (40), where leaves would only
+flicker. The picture moves; the shadows do not. A mesh without `flutter`, and
+a scene without wind, are drawn as before. `scene.fluttered(item, p, q,
+amount, depth)` is the point the GPU's shaders make. *(ADR 1825)*
+
+```ail rules=std.gfx3d.118
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 6.0), gfx3d.v3(0.0, 1.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0x000000)
+    scene.wind = gfx3d.v3(1.0, 0.0, 0.0)
+    scene.time = 1.0
+    leaf := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x60b050, sway: 0.1)
+    p := gfx3d.v3(0.3, 1.0, 0.0)
+    print(scene.fluttered(leaf, p, p, 0.02, 5.0) != p)
+    print(scene.fluttered(leaf, p, p, 0.02, 50.0) == p)
+    print(scene.fluttered(leaf, p, p, 0.0, 5.0) == p)
+```
+
 **std.gfx3d.121** — `Scene.splashes`, 0 by default, from 0 to 1, is the rings
 rain leaves where it lands. `splash_count()` of them are drawn, `rain` times
 `splashes` of `SPLASHES` (800), and none without rain or in a scene that is
@@ -3441,6 +3441,55 @@ fn main()
     print(gfx3d.splash_ring(0.75))
 ```
 
+**std.gfx3d.122** — `std.gfx3d.simplify` makes coarser meshes from a finished
+one. `simplify.levels(mesh, from, off: 1.0, height: 0.0)` takes the limits of a
+`detail.Kind` (std.gfx3d.106), in pixels tall, finest first, and gives
+`from.len() - 1` values `Coarse`, each made from the one before: the first is
+for things under `from[0]` pixels, the second for those under `from[1]`. Each is
+off by at most `off` pixels at the largest size it is drawn at, and a border, a
+seam or the edge between two colors has moved at most half as far.
+`height` is the metres `from` measures; 0 takes the mesh's own height, so give
+it for a part of a figure. `simplify.simplify(mesh, pixels: P)` makes one for
+things at most `P` pixels tall, and `triangles: N` one of at most `N` triangles;
+with both it ends at the one that comes first.
+
+`Coarse.mesh` is a mesh like any other. `error` is how far its surface is off and
+`line` how far a border moved, in metres, as the method estimates it. `kept` has
+the near mesh's vertex for each of its vertices, whose color, joints and weights
+it has; so the same pose bends both. Its place, normal and texture place may
+differ a little from that vertex's. A solid box (std.gfx3d.78) and prepared
+bytes (std.gfx3d.75) are not taken over.
+
+It may keep more triangles than asked where a step would turn a triangle over or
+tear a border or a texture's seam. `gfx3d.tube` and other shapes of flat faces
+have such a seam around every face: clear `mesh.uvs` first when no texture goes
+on it. Triangles drawn from both sides stay so. Of
+eight or more loose open strips narrower than the limit, such as cards of hair,
+a share stays and is made wider, so that they cover as much; other loose parts
+smaller than the limit go, except when only `triangles` is given. Where two
+faces lie closer than the first limit and 1/400 of the height, as cloth and its
+lining, the smaller goes: an opaque thing's other face shows from behind too.
+
+The result is the same on every computer. It is too slow for a frame: call it
+in a task as the mesh loads, or in a build. A mesh without triangles comes back
+as it is; positions must be finite. *(ADR 1830)*
+
+```ail rules=std.gfx3d.122
+use std.gfx3d
+use std.gfx3d.simplify
+
+fn main()
+    # A bent tube without a texture, for things under 200 and under 40 pixels.
+    path := [gfx3d.v3((n.to_float() * 0.2).sin(), n.to_float() * 0.1, 0.0) for n in 0..40]
+    mut near := gfx3d.tube(path, 0.05)
+    near.uvs.clear()
+    far := simplify.levels(near, [200.0, 40.0, 8.0])
+    print(far.len())                                                               # 2
+    print(far[1].mesh.triangle_count() < near.triangle_count() / 2)                # true
+    print(far[1].error <= 3.9 / 40.0)                                              # true
+    print(far[1].mesh.indices.all(|i| i < far[1].kept.len()))                      # true
+```
+
 **std.gfx3d.123** — In a wet scene (std.gfx3d.49) an item with a `cutoff`
 above 0 and no `layers`, a cut-out such as a tuft or a leaf card, holds no
 film of water: its shine, gloss and a material's roughness stay as dry, it has
@@ -3465,4 +3514,5 @@ use std.gfx3d
 fn main()
     left, shine, gloss := gfx3d.soaked(1.0, 1.0, 0.1, 8.0, leaf: true)
     print("{left:.2} {shine} {gloss}")
+
 ```
