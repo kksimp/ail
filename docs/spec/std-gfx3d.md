@@ -467,7 +467,8 @@ that the frame that first shows the texture only copies it to the GPU. The
 anisotropy is that of `tex`. Either fails with what `tex.fault()` says when the
 texture is not well formed: a first picture of 1 to `TEXTURE_SIZE` pixels a
 side, each size after it half as wide and tall (never below one pixel) with
-four bytes a pixel, and for layers three more such lists. Layers replace only
+four bytes a pixel, for layers three more such lists, and for a cube (`cube:
+true`, its six sides) five more. Layers replace only
 layers, and a removed handle cannot be updated. Rejected: an `add_texture`
 that makes the sizes in a task of its own (a renderer that starts tasks hides
 when a frame is whole), and a flag on `add_texture` saying the picture has its
