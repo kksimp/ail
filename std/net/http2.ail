@@ -340,18 +340,149 @@ pub fn encode(fields List[Field]) bytes
     bytes.from_list(out)
 
 fn field_out(mut out List[u8], name str, value str)
-    mut name_at := 0
-    for i in 1..62
-        if STATIC_NAMES[i] == name
-            if name_at == 0
-                name_at = i
-            if STATIC_VALUES[i] == value
-                int_out(mut out, 128, 7, i)
-                return
-    int_out(mut out, 0, 4, name_at)
+    name_at := static_name(name)
     if name_at == 0
+        int_out(mut out, 0, 4, 0)
         str_out(mut out, name)
+        str_out(mut out, value)
+        return
+    # The entries of one name are next to each other in the table.
+    mut i := name_at
+    while i < 62 and STATIC_NAMES[i] == name
+        if STATIC_VALUES[i] == value
+            int_out(mut out, 128, 7, i)
+            return
+        i += 1
+    int_out(mut out, 0, 4, name_at)
     str_out(mut out, value)
+
+## The first static table index (RFC 7541 appendix A) whose name is `name`, 0 when the table
+## has no such name. One length test, then the few names of that length.
+fn static_name(name str) int
+    n := name.len()
+    if n == 3
+        if name == "age"
+            return 21
+        if name == "via"
+            return 60
+    elif n == 4
+        if name == "date"
+            return 33
+        if name == "etag"
+            return 34
+        if name == "from"
+            return 37
+        if name == "host"
+            return 38
+        if name == "link"
+            return 45
+        if name == "vary"
+            return 59
+    elif n == 5
+        if name == ":path"
+            return 4
+        if name == "allow"
+            return 22
+        if name == "range"
+            return 50
+    elif n == 6
+        if name == "accept"
+            return 19
+        if name == "cookie"
+            return 32
+        if name == "expect"
+            return 35
+        if name == "server"
+            return 54
+    elif n == 7
+        if name == ":method"
+            return 2
+        if name == ":scheme"
+            return 6
+        if name == ":status"
+            return 8
+        if name == "expires"
+            return 36
+        if name == "referer"
+            return 51
+        if name == "refresh"
+            return 52
+    elif n == 8
+        if name == "if-match"
+            return 39
+        if name == "if-range"
+            return 42
+        if name == "location"
+            return 46
+    elif n == 10
+        if name == ":authority"
+            return 1
+        if name == "set-cookie"
+            return 55
+        if name == "user-agent"
+            return 58
+    elif n == 11
+        if name == "retry-after"
+            return 53
+    elif n == 12
+        if name == "content-type"
+            return 31
+        if name == "max-forwards"
+            return 47
+    elif n == 13
+        if name == "accept-ranges"
+            return 18
+        if name == "authorization"
+            return 23
+        if name == "cache-control"
+            return 24
+        if name == "content-range"
+            return 30
+        if name == "if-none-match"
+            return 41
+        if name == "last-modified"
+            return 44
+    elif n == 14
+        if name == "accept-charset"
+            return 15
+        if name == "content-length"
+            return 28
+    elif n == 15
+        if name == "accept-encoding"
+            return 16
+        if name == "accept-language"
+            return 17
+    elif n == 16
+        if name == "content-encoding"
+            return 26
+        if name == "content-language"
+            return 27
+        if name == "content-location"
+            return 29
+        if name == "www-authenticate"
+            return 61
+    elif n == 17
+        if name == "if-modified-since"
+            return 40
+        if name == "transfer-encoding"
+            return 57
+    elif n == 18
+        if name == "proxy-authenticate"
+            return 48
+    elif n == 19
+        if name == "content-disposition"
+            return 25
+        if name == "if-unmodified-since"
+            return 43
+        if name == "proxy-authorization"
+            return 49
+    elif n == 25
+        if name == "strict-transport-security"
+            return 56
+    elif n == 27
+        if name == "access-control-allow-origin"
+            return 20
+    0
 
 # ---- frames ----
 
