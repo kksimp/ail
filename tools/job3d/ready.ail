@@ -8,7 +8,7 @@
 ## A line for each: its name, the pipelines made ahead and those made in the
 ## frames, `true` when those are none. Then the kinds of item one by one,
 ## prepared and not, a pipeline that the driver refuses, two renderers in turn,
-## and a mesh posed after `prepare`, which must be drawn right all the same.
+## four sets of effects in one call, and a mesh posed after `prepare`, which must be drawn right all the same.
 ## The last line says whether all is as it should be.
 ## Without a GPU it stops: the processor's renderer makes none.
 use std.env
@@ -260,6 +260,39 @@ fn in_turn() bool ! render.RenderError
     print("two renderers in turn: the same pictures {same}")
     same
 
+## Several sets of effects handed over in one call: as many pipelines as when
+## `prepare` is told of one after the other, none in the frames after, and the
+## same pictures.
+fn at_once() bool ! render.RenderError
+    mut one := render.open()
+    mut all := render.open()
+    a := one.add_mesh(gfx3d.box(6.0, 0.2, 6.0))
+    b := all.add_mesh(gfx3d.box(6.0, 0.2, 6.0))
+    fogs := [0.02, 0.0]
+    mut dressed := List[(gfx3d.Scene, gfx3d.Scene)]()
+    for fog in fogs
+        for wet in [0.0, 0.5]
+            mut left := odd(a, fog)
+            left.wetness = wet
+            mut right := odd(b, fog)
+            right.wetness = wet
+            dressed.push((left, right))
+    start, _ := one.pipelines_made()
+    for pair in dressed
+        one.prepare(pair.0, W, H)?
+    middle, _ := one.pipelines_made()
+    all.prepare_all([pair.1 for pair in dressed], W, H)?
+    ready, _ := all.pipelines_made()
+    mut same := true
+    for pair in dressed
+        first := one.render(pair.0, W, H)?
+        second := all.render(pair.1, W, H)?
+        same = same and first.pixels == second.pixels
+    after, _ := all.pipelines_made()
+    right := middle - start == ready - middle and after == ready
+    print("four sets in one call: {ready - middle} pipelines, one by one {middle - start}, {after - ready} in the frames, the same pictures {same}")
+    right and same
+
 fn main() ! render.RenderError | fs.IoError
     # For `unprepared`; `open` reads it.
     env.set("AIL_3D_LATE_WARN", "1")
@@ -336,6 +369,7 @@ fn main() ! render.RenderError | fs.IoError
     all = kinds(mut r, floor, stem, holes)? and all
     all = refused(mut r, floor)? and all
     all = in_turn()? and all
+    all = at_once()? and all
     # Last: standard error goes to a file from there on.
     all = unprepared(mut r, floor, stem)? and all
     print("all as it should be: {all}")

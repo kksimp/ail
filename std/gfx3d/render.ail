@@ -334,23 +334,30 @@ pub fn Renderer.add_environment(mut self, faces List[image.Image]) int
 ## of effects it uses, so that no frame of a game waits for them
 ## (std.gfx3d.63). The items count by their kinds: give it one of each kind
 ## in play (a cut-out, a material, a posed mesh, particles). A game calls it
-## while loading, once for each set of effects it will turn on. After the
-## first call, with `AIL_3D_LATE_WARN=1` in the environment when the renderer
+## while loading; for each set of effects it will turn on there is
+## `prepare_all`. After the first call, with `AIL_3D_LATE_WARN=1` in the environment when the renderer
 ## was opened, a later frame that had to make a pipeline says so on standard
 ## error, once for each such set.
 pub fn Renderer.prepare(mut self, scene gfx3d.Scene, w int, h int) ! RenderError
     requires w > 0 and h > 0
+    self.prepare_all([scene], w, h)?
+
+## `prepare` for each of `scenes`, one for each set of effects a game will turn
+## on. A GPU's compiler then has the shaders of all of them to work on at once,
+## so a game waits less than when it calls `prepare` for one after the other.
+pub fn Renderer.prepare_all(mut self, scenes List[gfx3d.Scene], w int, h int) ! RenderError
+    requires w > 0 and h > 0
     self.prepared = true
     if found := self.vk
         mut other := found
-        other.prepare(scene, w, h) else err
+        other.prepare(scenes, w, h) else err
             # What it made before that stays, and the target may be new.
             self.vk = other
             return RenderError(why: err.why)
         self.vk = other
     if gpu := self.gpu
         mut device := gpu
-        device.prepare(scene, w, h) else err
+        device.prepare(scenes, w, h) else err
             self.gpu = device
             return RenderError(why: err.why)
         self.gpu = device
