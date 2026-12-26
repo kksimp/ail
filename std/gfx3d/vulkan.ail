@@ -2000,7 +2000,7 @@ fn Vulkan.make_shower(self) Shower ! VulkanError
 ## Makes what rain is drawn with for the first frame with any, and puts the
 ## block and the shadow map's buffer into it.
 fn Vulkan.hold_rain(mut self, scene gfx3d.Scene, w int, h int) ! VulkanError
-    if scene.rain_drops() == 0
+    if scene.fallen() == 0
         return
     mut made := self.shower else self.make_shower()?
     mut texels := made.frame.buffer
@@ -2020,7 +2020,7 @@ fn Vulkan.hold_rain(mut self, scene gfx3d.Scene, w int, h int) ! VulkanError
 ## Draws the rain held into the pass being recorded, after the see-through
 ## things. How many streaks it drew.
 fn Vulkan.shower_down(self, cb int, scene gfx3d.Scene) int
-    count := scene.rain_drops()
+    count := scene.fallen()
     if count > 0
         if made := self.shower
             set := rec(8)
@@ -4788,7 +4788,8 @@ fn Vulkan.lend(mut self, scene gfx3d.Scene, at int, bare int) bool ! VulkanError
     lacks.sets.len() + lacks.cuts.len() > 0
 
 ## Whether `item` is a cut-out the depth pass can draw: solid, of one picture,
-## not bent, with no shader, patches or layers of its own.
+## not bent, with no shader, patches or layers of its own. One that lets light
+## through (`Instance.through`) is: that changes its color, never its holes.
 fn cut_plain(item gfx3d.Instance, run gfx3d.Run) bool
     item.cutoff > 0.0
         and item.fade == 0.0
@@ -4798,7 +4799,6 @@ fn cut_plain(item gfx3d.Instance, run gfx3d.Run) bool
         and item.layers == none
         and item.shader == none
         and item.patched() <= 0.0
-        and item.through <= 0.0
         and item.veil == none
         and not item.backdrop
 
@@ -5319,7 +5319,7 @@ fn Vulkan.scene_ready(mut self, mut lacks Lacks, scene gfx3d.Scene, target Targe
     self.passes_ready(scene, target)?
     if scene.particles.len() > 0
         _ := self.sparks_ready()?
-    if scene.rain > 0.0 and self.shower == none
+    if scene.fallen() > 0 and self.shower == none
         self.shower = self.make_shower()?
     if scene.grass.len() > 0
         self.lawn = self.lawn_ready(scene)?
@@ -5585,7 +5585,7 @@ fn Vulkan.set_lamps(
         release(image_info)
         self.back_view = back
     mut haze := [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    if fog := scene.fog
+    if fog := scene.haze()
         haze = [
             (fog.color / 65536 % 256).to_float() / 255.0,
             (fog.color / 256 % 256).to_float() / 255.0,
@@ -6146,7 +6146,7 @@ fn Vulkan.record(
             mut lit := lamps
             if scene.light.shadows
                 and scene.light.points.len() == 0
-                and scene.fog == none
+                and scene.haze() == none
                 and scene.grade == none
                 and one_step
                 and scene.light.ground_color == none

@@ -1807,17 +1807,23 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
         skin_faces = gpu.render(game, 256, 256)?
     faces_there := cpu.render(game, 256, 256)?
     mut named_changed := 0
+    mut named_worst := 0
     mut faces_apart := 0
     mut faces_changed := 0
     for y in 0..256
         for x in 0..256
             if named_faces.pixel(x, y) != bare_faces.pixel(x, y)
                 named_changed += 1
+                for shift in [24, 16, 8, 0]
+                    named_worst = named_worst.max((((named_faces.pixel(x, y) >> shift) & 255) - ((bare_faces.pixel(x, y) >> shift) & 255)).abs())
             if not alike(skin_faces.pixel(x, y), faces_there.pixel(x, y))
                 faces_apart += 1
             if skin_faces.pixel(x, y) != bare_faces.pixel(x, y)
                 faces_changed += 1
-    print("skin on items that are no materials: a finish with nothing set changes {named_changed} pixels {named_changed == 0}")
+    # The finish's number travels in the same 32-bit float as the item's
+    # shine, 16 and up, which rounds the shine by up to a millionth: on the M2
+    # one pixel lands on the other side of a step. Two pixels may, by one step.
+    print("skin on items that are no materials: a finish with nothing set changes {named_changed} pixels by at most {named_worst} {named_changed <= 2 and named_worst <= 1}")
     print("skin on items that are no materials: {faces_apart} of 65536 pixels differ from the processor's {faces_apart < 1000}, and it changes the picture {faces_changed > 1000}")
     # Cloth on items with no shine of their own, which are no materials
     # either.
@@ -3697,6 +3703,8 @@ fn grassy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         scene.camera = gfx3d.camera(eye, gfx3d.v3(32.5, 0.6, 32.0), 55.0, 1.0)
         scene.grade = if round == 2 then gfx3d.Grade() else none
         scene.snow_cover = [0.5, 1.0, 0.7, 0.6, 0.0][round]
+        # Its haze greys the blades too.
+        scene.snow = if round == 2 then 0.8 else 0.0
         scene.wetness = if round == 1 or round == 4 then 1.0 else 0.0
         scene.rain_cover = if round > 0 then gfx3d.RainCover() else none
         scene.light.shadows = round > 0
@@ -3713,6 +3721,7 @@ fn grassy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         print("grass in snow (round {round}): {off} of 256 blocks differ {off < 8}, worst {worst}, {changed > 20000} drawn")
     scene.grass = []
     scene.snow_cover = 0.0
+    scene.snow = 0.0
     scene.rain_cover = none
     # Plots of land that come and go as a player walks (std.gfx3d.95): each
     # step lets one go, puts one in another's place or adds one, and only that
@@ -4635,6 +4644,39 @@ fn rained(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                     far += 1
         print("rain{if roof then " under a roof" else ""}: {far} of 65536 by over 8 levels {far < 13100}, as bright {(sums[0] - sums[1]).abs() * 100 < sums[1]}")
 
+## Snow falling (std.gfx3d.129): the GPU's flakes against the CPU's, soft and
+## small, so what is held is that few pixels differ by much and that the
+## pictures are as bright.
+fn snowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    cube := gfx3d.box(2.0, 2.0, 2.0)
+    a := gpu.add_mesh(cube)
+    b := cpu.add_mesh(cube)
+    mut sums := [0, 0]
+    mut far := 0
+    mut pictures := List[image.Image]()
+    for k, mesh in [a, b].enumerate()
+        camera := gfx3d.camera(gfx3d.v3(0.0, 1.5, 4.0), gfx3d.v3(0.0, 1.2, 0.0), 60.0, 1.0)
+        floor := gfx3d.Instance(
+            mesh: mesh,
+            at: gfx3d.v3(0.0, -1.0, -4.0),
+            color: 0x202830,
+            scale: gfx3d.v3(15.0, 0.5, 15.0),
+        )
+        mut scene := gfx3d.scene(camera, [floor], 0x101820)
+        scene.snow = 1.0
+        scene.wind = gfx3d.v3(1.0, 0.0, 0.3)
+        scene.time = 1.0
+        pictures.push(if k == 0 then gpu.render(scene, 256, 256)? else cpu.render(scene, 256, 256)?)
+    for y in 0..256
+        for x in 0..256
+            one := pictures[0].pixel(x, y)
+            two := pictures[1].pixel(x, y)
+            sums[0] += one >> 24
+            sums[1] += two >> 24
+            if ((one >> 24) - (two >> 24)).abs() > 24
+                far += 1
+    print("snow: {far} of 65536 by over 24 levels {far < 6500}, as bright {(sums[0] - sums[1]).abs() * 100 < sums[1]}")
+
 ## Whether the two renderers put the same streak in the same place: a hundred
 ## streaks 6 pixels wide, and of the pixels that one of them changes from the
 ## dry picture, the share the other changes too.
@@ -5330,6 +5372,7 @@ fn main() ! render.RenderError
     veiled(mut gpu, mut cpu)?
     rained(mut gpu, mut cpu)?
     rain_placed(mut gpu, mut cpu)?
+    snowed(mut gpu, mut cpu)?
     settled(mut gpu, mut cpu)?
     under_water(mut gpu, mut cpu)?
     graded(mut gpu, mut cpu)?

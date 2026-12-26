@@ -33,15 +33,29 @@ most of its 35 microseconds a coat a frame. Its cloth also went into a leg that 
   with a thigh and a shin on each side, and up to 55 in the game. The middle and the end of each link, at the places
   between chains too, now leave the limbs. The chains do not feel it. A node beside the knee is as near the shin as
   the thigh; that no longer counts as midway between two legs, which had let the shin throw the hem to its other side.
-  After both: 0, 1 and 0 mm. It costs about 4 microseconds a coat, 5 at the most, where a frame took 19 to 20 (four limbs, cloud).
-  A plane test leaves out most limbs first; two passes, three places along a link, or straight out of the limb instead
-  of to its own side were no better.
+  After both: 0, 1 and 0 mm. Two passes, three places along a link, or straight out of the limb instead of to its own
+  side were no better.
+- **A joint turns with the cloth's tilt, not only with its link.** With the shortest turn of the link alone, a knee
+  that lifts one chain far above the next left the joints upright while the cloth lay over, and its lining came out on
+  top (The Living Chronicle's coats; their cure: turn from the link and the way across at rest to the two as drawn).
+  Here it is a second turn about the link, which fades with `mix`. Triangles turned over at a run: 1.0% to none.
+- **`past` for open coats.** The cloth past the outer chain swings stiffly with it, and nothing looked after it: at a
+  run 2.5% of an open coat's vertices were over 3 mm in a leg, and 0.1% are with it. The places are tried where the
+  chain's joint takes them. On along the last two chains, or by a curve through three, missed the cloth by 2 cm and
+  more.
+- **A plane first.** `hang`, the solver's `between` and `bend` leave out a limb when a plane parts it from the cloth in
+  question, which is most of them. With all of the above a coat takes 251,000 instructions a frame with four limbs;
+  it took 281,000 with neither the last push nor the tilt.
 - **A place goes no farther out of a limb than it was made,** by its own distance at rest. The blend of its corners'
   distances, used first, is too large on a curve: a sleeve made inside a capsule was pushed 41 mm off, now under 1.
 - Off unless used: `between` is 0, and with it 0 a garment moves as before to the last bit.
 
 Cost on one cloud core for 6 x 3 with two legs, a frame at 60: `hang` 4.3, step 5.8, `bend` 0.9 microseconds; with
 `between` 0 it is 2.6, 2.6 and 0.9.
+
+`worn` looks for the nearest triangle of `mesh` for every place of the chains, once. It reads a box around each 16
+triangles first, so a skirt of 5,400 triangles takes 0.13 ms and one of 21,600 takes 0.44 (2.3 and 8.8 without the
+boxes, a hitch in The Living Chronicle when someone walked up). The triangle found is the same one.
 
 ## Alternatives
 

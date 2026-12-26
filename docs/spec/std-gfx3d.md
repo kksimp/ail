@@ -563,7 +563,10 @@ moment, which a GPU with little to do lowers
 when the GPU starts a frame to when it has finished it; with a frame under
 way while the next is recorded (std.gfx3d.64) the GPU works on two frames at
 once, and `gpu_ms` can be longer than the time from one frame to the next.
-*(ADR 1692)*
+The first frames drawn with a set of effects take longer while their
+pipelines are made (26 ms and 11 ms against 4.7 ms on an M2 in the lit world
+of `tools/job3d/world.ail`); `renderer.prepare` makes them ahead
+(std.gfx3d.63). *(ADR 1692)*
 
 **std.gfx3d.30** — `renderer.update_texture(handle, img)` replaces a texture's
 picture, on the GPU too, and keeps its anisotropy. `renderer.remove_texture(handle)`
@@ -3388,7 +3391,7 @@ picks. `d.pick(kind, id, at, size, loaded = 0, seen = true)` gives the
 - A level changes only when the size is 15% past its limit, after half a
   second at the level before, and at most 10 things change in a frame and 16
   fade at once, the largest first. `Choice.was` is the level it fades from and
-  `mix` the share of `level`, 1 in a quarter second: the items of `was` are
+  `mix` the share of `level`, 1 after 0.3 seconds: the items of `was` are
   drawn with `fade: mix` and those of `level` with `fade: mix - 1`
   (std.gfx3d.108).
 - `loaded` is the finest level the program has ready; a finer one is not
@@ -3534,7 +3537,8 @@ memory; for the CPU's renderer and a GPU that does not, or with `AIL_3D_BC=0`,
 they are unpacked. A normal map whose blue is 0, as a BC5 map is read, has its
 blue worked out from the normal's length. Surroundings (std.gfx3d.50) stay
 plain. Packing is lossy and slow next to a frame: do it when the game is built
-(std.gfx3d.111). *(ADR 1817)*
+(std.gfx3d.111). A card may draw its first half second with pictures in blocks
+slowly, so draw those frames behind a loading screen. *(ADR 1817)*
 
 ```ail rules=std.gfx3d.110
 use std.gfx3d
@@ -3770,10 +3774,12 @@ a millisecond for some thousand vertices, so the levels can be made once, in a
 build even; `error` stays what it was on `near`.
 
 `off: 2.0` is the advice for people and their clothes: beside `off: 1.0` at
-the size drawn it can't be told apart, with about half the triangles. Known
-limits, seen only when a level for about 40 pixels is enlarged: a dark notch
-where a collar folds, and a layer of clothes that comes through the one over
-it where the body bends sharply, as a skirt through the lap of an apron.
+the size drawn it can't be told apart, with about half the triangles. Keep
+`off: 1.0` for buildings: a flat strip up to four pixels wide may go at 2, so
+the timbers on a wall vanish and come back. Either way let a change of level
+fade (std.gfx3d.106); at once it is seen. Known limits with `off: 2.0`: a dark
+notch where a collar folds, and a layer of clothes that comes through the one
+over it where the body bends sharply, as a skirt through the lap of an apron.
 
 The result is the same on every computer. It is too slow for a frame: call it
 in a task as the mesh loads, or in a build. A mesh without triangles comes back
@@ -3871,10 +3877,13 @@ fn main()
 
 **std.gfx3d.134** — `use std.gfx3d.wear` hangs a garment of `std.chains` on
 the joints of a body. `wear.worn(mut cloth, garment, mesh, roots, rest, first,
-limbs = [])` adds `garment` to `cloth`; `mesh` is the cloth as the body alone
+limbs = [], past = 0.0)` adds `garment` to `cloth`; `mesh` is the cloth as the body alone
 bends it (std.gfx3d.26), `roots` and `rest` are as `Chains.set` takes them, in
 the mesh's space with no movement, and `first` is where the garment's joints
-begin. Its `id` names the garment in `cloth`. Every frame:
+begin. For a `linked` garment that is no `ring`, `past` is how far its cloth
+goes on beyond the outer chains, in the ways between two chains, along the
+circle through the last three; there it moves with the outer chain's joints.
+Its `id` names the garment in `cloth`. Every frame:
 
 - `coat.hang(mut cloth, pose, place = none)` before `Chains.step`: each root
   and place at rest goes where the joints of `pose` take it, blended by the
@@ -3883,9 +3892,11 @@ begin. Its `id` names the garment in `cloth`. Every frame:
   size in all directions, when the chains are in the world.
 - `coat.bend(cloth, mut pose, mix = 1.0)` after it: joint `first + chain *
   points + link` becomes that blend at the top of its link, then the link's
-  shift and its turn by the shortest way. The middle and the lower end of each
-  link, and the `between` places at those heights, are first put out of the
-  limbs, never farther than with no movement; the chains in `cloth` do not
+  shift and its turn: the shortest way for the link, then about the link until
+  the way across, from one neighbouring chain to the other, has turned with
+  the cloth. A garment of one chain has only the first. The middle and the lower end of each
+  link, the `between` places at those heights and the cloth `past` the outer
+  chains are first put out of the limbs, never farther than with no movement; the chains in `cloth` do not
   move with that. `pose` is made longer when it is too short. With `mix` 0 the cloth goes with the body alone.
 
 A `wear.Limb(joint, from, to, wide, narrow)` is a capsule that goes with a
@@ -4092,3 +4103,37 @@ fn main()
     print(gfx3d.fine_in([cloth], coat, 0.0, 900.0))
     print(gfx3d.fine_in([cloth], coat, 0.0, 80.0))
 ```
+
+**std.gfx3d.129** — `Scene.snow`, 0 by default, from 0 to 1, is snow falling
+around the camera: `snow_flakes()` of `SNOW_FLAKES` (32000) soft flakes, made
+and drawn after the streaks of `rain` (std.gfx3d.116), in the same draw, and
+lit, hidden by `rain_cover` and faded by fog as those are. With both it is
+sleet; `fallen()` counts the two. Flakes fall in boxes 40 units wide at most,
+a third of them in smaller ones near the eye. A flake falls `SNOW_FALL` (1.1)
+a second, drifts with the wind times `SNOW_DRIFT` (2) and wanders up to
+`SNOW_WANDER` (0.3) along each axis at one of two slow paces. It is 0.3 to 1.7
+of `SNOW_SIZE` (0.035) across, at least 1.5 pixels and at most a fiftieth of
+the picture's height, up to 1.7 times as long along its way, and
+`flake_share` fades it from its middle to nothing. None is nearer the eye than
+`SNOW_NEAR` (0.5), and within 2.5 they are out of focus: larger and much
+fainter.
+
+While snow falls the frame's fog is `haze()`: at least as thick as `SNOW_HAZE`
+(0.07) times `snow` squared from `SNOW_HAZE_FROM` (8) units on, so that a heavy
+fall hides what is far (nine tenths at 40) and greys nothing near. A thinner
+`fog` keeps its color; without one the haze is the snow's color under the
+scene's light. A game turns the haze off with `Scene.snow_haze = 0.0`, or takes
+part of it with a value up to 1, the default. *(ADR 1837)*
+
+```ail rules=std.gfx3d.129
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 6.0), gfx3d.v3(0.0, 1.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0x000000)
+    scene.snow = 0.5
+    print(scene.snow_flakes())
+    print(scene.fallen())
+    print(gfx3d.flake_share(0.5, 0.5))
+```
+

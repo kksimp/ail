@@ -1,0 +1,120 @@
+## The Mac check that a frame under way keeps its lamps (std.gfx3d.64, .87):
+## three streets that differ only in the color of their 200 lamps are handed
+## over one after another without a wait, and each picture is compared with the
+## same street drawn alone. The frames are slow on purpose, 24 sheets of glass
+## one behind another, so that each is still being drawn while the next one's
+## lamps are written.
+##
+##     ./ail run tools/job3d/lamps_ahead.ail [ROUNDS]
+
+use std.env
+use std.gfx3d
+use std.gfx3d.metal
+use std.gfx3d.render
+use std.mem
+
+extern c "/System/Library/Frameworks/IOSurface.framework/IOSurface" fn IOSurfaceLookup(id i32) int
+
+extern c "/System/Library/Frameworks/IOSurface.framework/IOSurface" fn IOSurfaceLock(
+    surface int,
+    options i32,
+    seed int,
+) i32
+
+extern c "/System/Library/Frameworks/IOSurface.framework/IOSurface" fn IOSurfaceUnlock(
+    surface int,
+    options i32,
+    seed int,
+) i32
+
+extern c "/System/Library/Frameworks/IOSurface.framework/IOSurface" fn IOSurfaceGetBaseAddress(surface int)
+    *u8
+
+extern c "/System/Library/Frameworks/IOSurface.framework/IOSurface" fn IOSurfaceGetBytesPerRow(surface int) int
+
+W := 1920
+H := 1080
+
+## Every 16th pixel of every 16th row of a surface, its bytes one after another.
+fn sampled(target metal.Shared) List[int]
+    mut out := List[int]()
+    unsafe
+        surface := IOSurfaceLookup(target.id.to_i32())
+        # kIOSurfaceLockReadOnly is 1.
+        _ := IOSurfaceLock(surface, 1.to_i32(), 0)
+        base := IOSurfaceGetBaseAddress(surface)
+        row := IOSurfaceGetBytesPerRow(surface)
+        for y in 0..H / 16
+            for x in 0..W / 16
+                for part in 0..3
+                    out.push(base.offset(y * 16 * row + x * 64 + part).read().to_int())
+        _ := IOSurfaceUnlock(surface, 1.to_i32(), 0)
+    out
+
+fn apart(a List[int], b List[int]) int
+    mut count := 0
+    for k in 0..a.len()
+        if (a[k] - b[k]).abs() > 2
+            count += 1
+    count
+
+fn main() ! render.RenderError
+    args := env.args()
+    rounds := if args.len() > 0 then (args[0].to_int() else 40) else 40
+    mut r := render.open_gpu()?
+    if r.backend() != "metal"
+        print("lamps of frames handed over ahead: only Metal hands frames over so")
+        return
+    floor := r.add_mesh(gfx3d.box(60.0, 0.2, 60.0))
+    pane := r.add_mesh(gfx3d.box(60.0, 30.0, 0.05))
+    mut items := [gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xffffff)]
+    for k in 0..24
+        items.push(gfx3d.Instance(
+            mesh: pane,
+            at: gfx3d.v3(0.0, 8.0, -12.0 + k.to_float()),
+            color: 0xffffff,
+            alpha: 0.1,
+        ))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 9.0, 24.0), gfx3d.v3(0.0, 3.0, 0.0), 60.0, 16.0 / 9.0)
+    mut streets := List[gfx3d.Scene]()
+    mut alone := List[List[int]]()
+    mut targets := List[metal.Shared]()
+    for color in [0xff2010, 0x20ff10, 0x2010ff]
+        mut street := gfx3d.scene(cam, items, 0x000000)
+        street.light.ambient = 0.05
+        street.light.diffuse = 0.0
+        street.light.many_lamps = true
+        for k in 0..200
+            street.light.points.push(gfx3d.PointLight(
+                at: gfx3d.v3(
+                    (k % 20).to_float() * 2.8 - 26.6,
+                    1.5,
+                    (k / 20).to_float() * 5.0 - 22.0,
+                ),
+                color: color,
+                strength: 1.0,
+                reach: 9.0,
+            ))
+        target := r.shared(W, H) else return render.RenderError(why: "no shared surface")
+        # Drawn alone and waited for; the first frames build its shaders.
+        for _ in 0..30
+            r.render_shared(street, W, H, target)?
+        alone.push(sampled(target))
+        targets.push(target)
+        streets.push(street)
+    print("the streets differ: {apart(alone[0], alone[1]) > 1000 and apart(alone[1], alone[2]) > 1000}")
+    if times := r.timings()
+        print("a frame takes the GPU {times.gpu_ms else 0.0:.1} ms")
+    mut wrong := 0
+    mut worst := 0
+    for _ in 0..rounds
+        for k in 0..3
+            r.render_shared(streets[k], W, H, targets[k], ahead: true)?
+        # A frame that waits: the three before it are done.
+        _ := r.render(streets[2], 64, 64)?
+        for k in 0..3
+            off := apart(sampled(targets[k]), alone[k])
+            worst = worst.max(off)
+            if off > 0
+                wrong += 1
+    print("lamps of frames handed over ahead: {wrong} of {rounds * 3} frames unlike the frame alone, the worst in {worst} of {alone[0].len()} samples {wrong == 0}")

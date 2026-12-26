@@ -2903,7 +2903,7 @@ pub fn draw_deep(
                     tex,
                     maps,
                     scene.camera,
-                    scene.fog,
+                    scene.haze(),
                     graded,
                     painter,
                     knobs,
@@ -2968,7 +2968,7 @@ fn shower(
     seen gfx3d.Mat4,
     map List[float],
 )
-    count := scene.rain_drops()
+    count := scene.fallen()
     if count == 0
         return
     block := scene.rain_block(seen, w, h)
@@ -2997,7 +2997,11 @@ fn shower(
                 if off * off >= out * out * long or drop.az + (drop.bz - drop.az) * t >= depth[at]
                     continue
                 for k, c in color.enumerate()
-                    px[at * 4 + k] = mix(c, px[at * 4 + k], drop.alpha * gfx3d.rain_along(t))
+                    mut shown := drop.alpha * gfx3d.rain_along(t)
+                    if drop.soft
+                        side := off / (long.sqrt() * drop.width) + 0.5
+                        shown = drop.alpha * gfx3d.flake_share(t, side)
+                    px[at * 4 + k] = mix(c, px[at * 4 + k], shown)
 
 ## Draws the rings where the rain lands (std.gfx3d.121), each a disk flat on
 ## what it lands on.
