@@ -52,6 +52,15 @@ and time, and nothing of what a level is. No new syntax; a program that does not
 - **The pace (30 or 60) stays the program's.** `cost_at` says what a frame would take at another quality, so a
   program at 30 can see whether 60 would fit.
 
+### `renderer.set_detail` follows the same number
+
+The many fixed things of a world (rocks, fences, far ground) take their meshes by distance through
+`renderer.set_detail` (std.gfx3d.52) and are never picked one by one. Their distances are now multiplied by
+`scene.quality`, so the budget moves them with everything else, and by the camera's zoom over the zoom they were
+chosen at when the call names one (`zoom:`). With quality 1 and no zoom named nothing changes. The zoom is asked for
+and not assumed, because the distances of programs written before this were chosen at whatever angle of view they
+had. No `Scene.detail_scale`: it would be a second number saying what `quality` says.
+
 ## Alternatives
 
 - **The budget by GPU milliseconds.** What the issue first had. Wrong on both machines for the reasons above.

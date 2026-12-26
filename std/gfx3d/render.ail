@@ -36,6 +36,9 @@ pub struct Renderer
     live_ns int = 0
     ## For each mesh handle, what stands in for it from which distance on.
     details List[List[gfx3d.Detail]] = []
+    ## For each mesh with levels, the camera's zoom its distances were chosen
+    ## at, or 0 for distances that do not follow the zoom (std.gfx3d.52).
+    detail_zooms List[float] = []
     ## The mesh the sky is drawn on, taken with the first surroundings
     ## (std.gfx3d.56).
     sky_square int? = none
@@ -470,7 +473,19 @@ fn Renderer.holds_layers(self, handle int) bool
 ## triangles, a pebble not at all (std.gfx3d.52). The distances rise; an empty
 ## list takes the levels away. A camera that sees along parallel lines has no
 ## eye, and changes nothing.
-pub fn Renderer.set_detail(mut self, mesh int, levels List[gfx3d.Detail]) ! RenderError
+##
+## The distances are for a scene's `quality` of 1: at another they are
+## multiplied by it, so that the levels follow the budget of
+## `std.gfx3d.detail` as everything else does. With `zoom`, the
+## `Camera.zoom()` the distances were chosen at, they also follow the
+## camera's: seen through a lens twice as long, a thing keeps its finer mesh
+## twice as far.
+pub fn Renderer.set_detail(
+    mut self,
+    mesh int,
+    levels List[gfx3d.Detail],
+    zoom float = 0.0,
+) ! RenderError
     requires mesh >= 0 and mesh < self.meshes.len()
     mut last := 0.0
     for level in levels
@@ -482,13 +497,20 @@ pub fn Renderer.set_detail(mut self, mesh int, levels List[gfx3d.Detail]) ! Rend
                 return RenderError(why: "std.gfx3d.52: mesh {other} was not added")
     while self.details.len() <= mesh
         self.details.push([])
+        self.detail_zooms.push(0.0)
     self.details[mesh] = levels
+    self.detail_zooms[mesh] = zoom.max(0.0)
 
-## The mesh an item of `mesh` at `at` is drawn with when seen from `eye` (std.gfx3d.52).
-fn Renderer.level(self, mesh int, at gfx3d.Vec3, eye gfx3d.Vec3) int
+## The mesh an item of `mesh` at `at` is drawn with when seen from `eye`
+## (std.gfx3d.52). `quality` is the scene's and `zoom` its camera's.
+fn Renderer.level(self, mesh int, at gfx3d.Vec3, eye gfx3d.Vec3, quality float, zoom float) int
     if mesh < 0 or mesh >= self.details.len() or self.details[mesh].len() == 0
         return mesh
-    far := at.minus(eye).length()
+    mut scale := quality
+    if self.detail_zooms[mesh] > 0.0
+        scale = scale * zoom / self.detail_zooms[mesh]
+    # A distance that counts as longer where things count as smaller.
+    far := at.minus(eye).length() / scale.max(1.0e-6)
     mut wanted := mesh
     for level in self.details[mesh]
         if far >= level.from
@@ -500,8 +522,10 @@ fn Renderer.detail(self, mut shown gfx3d.Scene)
     if self.details.len() == 0
         return
     eye := shown.camera.eye() else return
+    quality := shown.quality
+    zoom := shown.camera.zoom()
     for i in 0..shown.items.len()
-        wanted := self.level(shown.items[i].mesh, shown.items[i].at, eye)
+        wanted := self.level(shown.items[i].mesh, shown.items[i].at, eye, quality, zoom)
         if wanted != shown.items[i].mesh
             shown.items[i].mesh = wanted
 
@@ -510,8 +534,16 @@ fn Renderer.swaps(self, scene gfx3d.Scene) bool
     if self.details.len() == 0
         return false
     eye := scene.camera.eye() else return false
+    quality := scene.quality
+    zoom := scene.camera.zoom()
     for i in 0..scene.items.len()
-        if self.level(scene.items[i].mesh, scene.items[i].at, eye) != scene.items[i].mesh
+        if self.level(
+            scene.items[i].mesh,
+            scene.items[i].at,
+            eye,
+            quality,
+            zoom,
+        ) != scene.items[i].mesh
             return true
     false
 
