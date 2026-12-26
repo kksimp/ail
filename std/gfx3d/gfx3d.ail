@@ -594,6 +594,12 @@ pub struct Instance
     ## The handle of a texture whose colors the surface gives off itself, added
     ## whatever the light does, as lit windows at night (std.gfx3d.33).
     pub emissive int? = none
+    ## The handle of a small normal map that repeats over the item, on top of
+    ## its `normals` or without any: pores, a weave, the grit of stone
+    ## (std.gfx3d.135). How often and how strongly is in the item's `finish`
+    ## (`Finish.fine_tile`, `Finish.fine`), which it needs, and it is gone
+    ## where the finish is. An item with `layers` or a `veil` shows none.
+    pub fine int? = none
     ## The handle of a texture of layers, from `Renderer.add_layers`, for ground:
     ## each pixel mixes them by the weights in the red, green, blue and alpha of
     ## the texture `weights`, laid over the mesh by its `uvs`, while the layers
@@ -2051,6 +2057,11 @@ pub EXTRA_FINISH := 131072
 ## Some finish has the shine of strands (std.gfx3d.119): only with
 ## `EXTRA_FINISH`.
 pub EXTRA_STRAND := 16777216
+## Some item shows a fine relief (std.gfx3d.135): only with `EXTRA_FINISH`.
+pub EXTRA_FINE := 268435456
+## Some finish holds drops of rain (std.gfx3d.127), and it is wet: only with
+## `EXTRA_FINISH` and `EXTRA_WET`.
+pub EXTRA_BEADS := 536870912
 
 ## A grade with `Tone.AgX` or `Tone.Neutral` (std.gfx3d.100).
 pub EXTRA_CURVES := 8388608
@@ -2072,6 +2083,7 @@ pub ITEMS_CUT := 4
 pub ITEMS_MATERIAL := 8
 pub ITEMS_FINISH := 16
 pub ITEMS_RELIEF := 32
+pub ITEMS_FINE := 64
 
 ## What the items ask of the lighting, added up, found in one pass over them.
 ## A renderer asks once a frame and hands the answer to `needs_lamps` and
@@ -2094,7 +2106,9 @@ pub fn Scene.item_uses(self) int
             out = out | ITEMS_LIT
         if item.relief > 0.0 and item.sunk()
             out = out | ITEMS_RELIEF
-        if out == 63
+        if (out & ITEMS_FINE) == 0 and item.fine != none and self.fined(item)
+            out = out | ITEMS_FINE
+        if out == 127
             break
     out
 
@@ -2152,6 +2166,10 @@ pub fn Scene.lit_extras(self, uses int? = none) int
         out += EXTRA_FINISH
         if self.stranded()
             out += EXTRA_STRAND
+        if (found & ITEMS_FINE) != 0
+            out += EXTRA_FINE
+        if self.beaded()
+            out += EXTRA_BEADS
     if self.watery()
         out += EXTRA_WATER
     if self.clouded()
@@ -3768,6 +3786,7 @@ pub fn Instance.pictured(self, count int) bool
         and (self.emissive else -1) < count
         and (self.layers else -1) < count
         and (self.weights else -1) < count
+        and (self.fine else -1) < count
 
 ## Whether the item is a material (std.gfx3d.81): `metal` or `rough` is set.
 pub fn Instance.material(self) bool
@@ -3845,6 +3864,18 @@ pub struct Finish
     ## side, darker, with a broad soft highlight and no mirror of water. Cloth
     ## wants about 0.8. Unlike the rest of a finish it shows at any distance.
     pub soak float = 0.0
+    ## Rain (std.gfx3d.127): how many drops of water stand side by side
+    ## across the item's picture, 0 for none. They stand on every side of
+    ## what water runs off, a car's paint or glass, thinly where it faces
+    ## down, and follow the item. About the picture's width on the item in
+    ## metres over 0.008 to start with: 150 for a picture 1.2 metres wide.
+    pub beads float = 0.0
+    ## Fine relief (std.gfx3d.135): how strongly the picture an item names in
+    ## `Instance.fine` tips its surface, from 0, not at all, to 1, as the
+    ## picture says, or more. Pores, a weave, the grit of stone.
+    pub fine float = 0.0
+    ## How many times that picture repeats across the item's own.
+    pub fine_tile float = 8.0
 
 pub MAX_FINISHES := 8
 
@@ -3977,6 +4008,16 @@ pub fn strand_in(table List[Finish], item Instance, red float, pixels float)(flo
 pub fn Scene.stranded(self) bool
     for i in 0..self.finishes.len().min(MAX_FINISHES)
         if self.finishes[i].strand > 0.0
+            return true
+    false
+
+## Whether drops may stand on an item (std.gfx3d.127): it is wet and some
+## finish of the scene has `beads`.
+pub fn Scene.beaded(self) bool
+    if self.wetness <= 0.0
+        return false
+    for i in 0..self.finishes.len().min(MAX_FINISHES)
+        if self.finishes[i].beads > 0.0
             return true
     false
 
@@ -4136,6 +4177,140 @@ pub fn Scene.finish_block(self) List[float]
             out[o + 10] = (finish.sheen % 256).to_float() / 255.0
             out[o + 11] = sheen_nap(finish.sheen_rough)
     out
+
+## What the shaders read of the finishes' `beads` (std.gfx3d.127), one float
+## for each of `MAX_FINISHES`, no less than 0.
+pub fn Scene.bead_block(self) List[float]
+    mut out := [0.0 for _ in 0..MAX_FINISHES]
+    for i in 0..self.finishes.len().min(MAX_FINISHES)
+        out[i] = self.finishes[i].beads.max(0.0)
+    out
+
+## What the shaders read of the finishes' fine relief (std.gfx3d.135), after
+## the `beads`: `fine_tile` for each of `MAX_FINISHES`, then `fine` for each.
+pub fn Scene.fine_block(self) List[float]
+    mut out := [0.0 for _ in 0..MAX_FINISHES * 2]
+    for i in 0..self.finishes.len().min(MAX_FINISHES)
+        out[i] = self.finishes[i].fine_tile
+        out[MAX_FINISHES + i] = self.finishes[i].fine.max(0.0)
+    out
+
+## How often the picture `Instance.fine` repeats at a place of `item`, and how
+## strongly it tips the surface there (std.gfx3d.135): of the item's finishes as
+## `skin_in` has them.
+pub fn fine_in(table List[Finish], item Instance, red float, pixels float)(float, float)
+    most := table.len().min(MAX_FINISHES)
+    low, high := finish_mask(red)
+    if n := finish_held(item.finish, most)
+        if low > 0.0
+            return (table[n].fine_tile, low * finish_share(pixels, table[n].near) * table[n].fine.max(0.0))
+    if n := finish_held(item.finish_over, most)
+        if high > 0.0
+            return (table[n].fine_tile, high * finish_share(pixels, table[n].near) * table[n].fine.max(0.0))
+    (0.0, 0.0)
+
+## How far a normal picture's color `texel` tips the surface towards where its
+## u grows and where its v does, by the red and the green. White, what an item
+## without the picture reads, tips nothing: no normal is that flat.
+pub fn fine_slope(texel Vec3, much float)(float, float)
+    if texel.x + texel.y > 1.9
+        return (0.0, 0.0)
+    ((texel.x * 2.0 - 1.0) * much, (1.0 - texel.y * 2.0) * much)
+
+## Whether item `n`'s `fine` shows at all, however close it is (std.gfx3d.135).
+pub fn Scene.fined(self, item Instance) bool
+    if item.fine == none or item.layers != none or item.veil != none
+        return false
+    first, over := self.finishes_of(item)
+    if n := first
+        if self.finishes[n].fine > 0.0
+            return true
+    if n := over
+        if self.finishes[n].fine > 0.0
+            return true
+    false
+
+## How many drops stand across the picture of `item` at a place, and how
+## much of the rain its finish there leaves in them, 0 to 1 (std.gfx3d.127):
+## of the item's finishes as `skin_in` has them.
+pub fn beads_in(table List[Finish], item Instance, red float, pixels float)(float, float)
+    most := table.len().min(MAX_FINISHES)
+    low, high := finish_mask(red)
+    if n := finish_held(item.finish, most)
+        if low > 0.0
+            return (table[n].beads.max(0.0), low * finish_share(pixels, table[n].near))
+    if n := finish_held(item.finish_over, most)
+        if high > 0.0
+            return (table[n].beads.max(0.0), high * finish_share(pixels, table[n].near))
+    (0.0, 0.0)
+
+## How much of `beads_in` stands where the surface's own normal has the
+## height `up`: little where it faces down, for drops fall off there.
+pub fn bead_hold(up float) float
+    0.15 + 0.85 * smooth_step(-0.9, -0.2, up)
+
+## How steep the edge of a drop is: how far it turns the surface's normal,
+## in lengths of that normal. And how much smaller the second layer's squares
+## are.
+pub BEAD_STEEP := 1.4
+pub BEAD_FINER := 1.7
+
+## How rough a drop counts as when a pixel is `share` of its half width:
+## smooth water up close, and the smaller it is on the screen the rougher,
+## for its normal turns further within a pixel, and a mirror that small would
+## only glitter.
+pub fn bead_rough(share float) float
+    (MATERIAL_SMOOTHEST + share).min(0.7)
+
+## `bead_rough` as the gloss of an item that is no material.
+pub fn bead_gloss(rough float) float
+    twice := rough * rough
+    (2.0 / (twice * twice) - 2.0).min(WET_POOL)
+
+## The drops at `(u, v)` of an item's picture times `Finish.beads`
+## (std.gfx3d.127): how far they turn the normal towards growing u and
+## growing v, how much of the place is under one, 0 to 1, and its
+## `bead_rough`. `amount` is how
+## much water there is, 0 to 1, and `step` how far `(u, v)` moves from one
+## pixel to the next: a drop is gone before it is under two pixels wide. Two
+## layers of squares with at most a drop in each, by `puddle_hash`.
+pub fn bead_slope(u float, v float, step float, amount float)(float, float, float, float)
+    mut su := 0.0
+    mut sv := 0.0
+    mut under := 0.0
+    mut rough := 0.0
+    for layer in 0..2
+        scale := if layer == 0 then 1.0 else BEAD_FINER
+        keeps := 1.0 - smooth_step(0.125, 0.25, step * scale)
+        # Each layer turned its own way, so that no rows show.
+        cos := if layer == 0 then 0.96 else 0.6
+        sin := if layer == 0 then 0.28 else -0.8
+        qu := (u * cos - v * sin) * scale + 3.7 * layer.to_float()
+        qv := (u * sin + v * cos) * scale + 1.3 * layer.to_float()
+        cu := qu.floor()
+        cv := qv.floor()
+        iu := cu.to_int() + 64 * layer
+        iv := cv.to_int()
+        # Drops grow with the water, the squares' one after another.
+        grown := ((amount - 0.75 * puddle_hash(iu + 37, iv + 91)) * 4.0).max(0.0).min(1.0)
+        a := puddle_hash(iu + 5, iv + 11)
+        b := puddle_hash(iu + 23, iv + 47)
+        # From a quarter of a square across to nine tenths of one.
+        whole := 0.13 + 0.32 * a * b
+        du := qu - cu - whole - (1.0 - 2.0 * whole) * a
+        dv := qv - cv - whole - (1.0 - 2.0 * whole) * b
+        wide := (whole * grown).max(0.001)
+        far := (du * du + dv * dv) / (wide * wide)
+        inside := (1.0 - far).max(0.0)
+        # A smaller drop does not stand on a larger one.
+        much := keeps * (1.0 - under)
+        turn := BEAD_STEEP * (1.0 - far * far).max(0.0) * much / wide
+        su += (du * cos + dv * sin) * turn
+        sv += (dv * cos - du * sin) * turn
+        cover := (inside * 4.0).min(1.0) * much
+        under += cover
+        rough += bead_rough(step * scale / wide) * cover
+    (su, sv, under, rough / under.max(1.0e-6))
 
 ## What a shader divides by the distance from the eye to have
 ## `Scene.detail_at` in a picture `height` pixels tall.
@@ -4455,11 +4630,11 @@ pub fn Scene.batches(self, order List[int], joints List[int] = [], map bool = fa
     # The opaque batches' keys, and the see-through batches after them.
     mut keys := List[int]()
     mut clear := List[Batch]()
-    mut opaque := Map[(int, int, int, int, int), int]()
+    mut opaque := Map[(int, int, int, int, int, int), int]()
     # Most items have no emissive map, layers or shader: one number tells
     # those apart, and finds their batch faster than five do.
     mut plain := Map[int, int]()
-    mut last := (-1, -1, -1, -1, -1)
+    mut last := (-1, -1, -1, -1, -1, -1)
     mut last_alpha := 0.0
     mut last_veil := none
     for n in order
@@ -4485,6 +4660,7 @@ pub fn Scene.batches(self, order List[int], joints List[int] = [], map bool = fa
             and item.layers == none
             and item.weights == none
             and item.shader == none
+            and item.fine == none
             if at := plain.get(key)
                 out[at].items.push(n)
             else
@@ -4492,7 +4668,7 @@ pub fn Scene.batches(self, order List[int], joints List[int] = [], map bool = fa
                 out.push(Batch(item: n, items: [n], bends: bends))
                 keys.push(key)
             continue
-        both := (key, item.emissive else -1, item.layers else -1, item.weights else -1, item.shader else -1)
+        both := (key, item.emissive else -1, item.layers else -1, item.weights else -1, item.shader else -1, item.fine else -1)
         if not item.clear()
             if at := opaque.get(both)
                 out[at].items.push(n)

@@ -544,6 +544,8 @@ fn shade(
     behind List[float] = [],
     soak float = 0.0,
     snow float = 0.0,
+    beaded float = 0.0,
+    bead_rough float = 1.0,
 )(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
     # Light on the far side comes through by the item's `through` (std.gfx3d.55).
@@ -681,6 +683,10 @@ fn shade(
     left = left * (1.0 - gfx3d.PUDDLE_DARK * puddle)
     glint = glint + (gfx3d.PUDDLE_SHINE - glint).max(0.0) * puddle
     polish = polish + (gfx3d.WET_POOL - polish).max(0.0) * puddle
+    # A drop of water shines as a puddle does, and is as smooth as its size
+    # on the screen lets it be (std.gfx3d.127).
+    glint = glint + (gfx3d.PUDDLE_SHINE - glint).max(0.0) * beaded
+    polish = polish + (gfx3d.bead_gloss(bead_rough) - polish) * beaded
     mut rough := 0.0
     if material
         rough = gfx3d.soaked_rough(
@@ -690,6 +696,7 @@ fn shade(
             soak: soak,
         )
         rough = rough - (rough - gfx3d.MATERIAL_SMOOTHEST).max(0.0) * puddle
+        rough = rough + (bead_rough - rough) * beaded
         glint = shine
         polish = -1.0 - rough
     # What a material mirrors head on: 0.04 of the light, its own color as a
@@ -1514,6 +1521,7 @@ fn fill_triangle(
             mut nap := 0.0
             mut combed := 0.0
             mut strand_powered := 1.0
+            mut beads := (0.0, 0.0)
             if finishes.len() > 0 and (item.finish != none or item.finish_over != none)
                 if eye := camera.eye()
                     far := at_world.minus(eye).length().max(gfx3d.DETAIL_NEAREST)
@@ -1526,10 +1534,25 @@ fn fill_triangle(
                     much, power := gfx3d.strand_in(finishes, item, red, detail / far)
                     if much > 0.0
                         if rough := maps.roughness
-                            u, v, level := placed(rough, a, b, c, area, cx, cy)
+                            u, v, level := placed(rough, ta, tb, tc, area, cx, cy)
                             shiny = sample_alpha(rough, u, v, level)
                     combed = much * shiny
                     strand_powered = power
+                    if wetness > 0.0 and veil == none
+                        beads = gfx3d.beads_in(finishes, item, red, detail / far)
+                    # A small normal map that repeats (std.gfx3d.135).
+                    if small := maps.fine
+                        often, tips := gfx3d.fine_in(finishes, item, red, detail / far)
+                        if tips > 0.0
+                            mut close := [ta, tb, tc]
+                            for k in 0..3
+                                close[k].u = close[k].u * often
+                                close[k].v = close[k].v * often
+                            su, sv := gfx3d.fine_slope(
+                                textured(small, close[0], close[1], close[2], area, cx, cy),
+                                tips,
+                            )
+                            normal = tipped(maps, normal.unit(), su, sv)
             # Water's ripples turn its normal (std.gfx3d.69).
             if wet_one := veil
                 if wet_one.waves != 0.0 and wet_one.by_wind
@@ -1577,7 +1600,7 @@ fn fill_triangle(
                 mut alpha := 1.0
                 if item.rain_by_alpha
                     if picture := tex
-                        u, v, level := placed(picture, a, b, c, area, cx, cy)
+                        u, v, level := placed(picture, ta, tb, tc, area, cx, cy)
                         alpha = sample_alpha(picture, u, v, level)
                 open = open * item.rain_taken(alpha)
             # Lying snow (std.gfx3d.130): where it lies it wins over water,
@@ -1635,6 +1658,25 @@ fn fill_triangle(
                         flat.y + (1.0 - flat.y) * puddle,
                         flat.z * (1.0 - puddle),
                     )
+            # Drops of rain on it (std.gfx3d.127).
+            mut beaded := 0.0
+            mut bead_rough := 1.0
+            if beads.0 > 0.0 and beads.1 * open > 0.0
+                u, v := mapped(ta, tb, tc, area, cx, cy)
+                ur, vr := mapped(ta, tb, tc, area, cx + 1.0, cy)
+                ud, vd := mapped(ta, tb, tc, area, cx, cy + 1.0)
+                right := (ur - u) * (ur - u) + (vr - v) * (vr - v)
+                down := (ud - u) * (ud - u) + (vd - v) * (vd - v)
+                moves := right.max(down).sqrt() * beads.0
+                su, sv, under, smooth := gfx3d.bead_slope(
+                    u * beads.0,
+                    v * beads.0,
+                    moves,
+                    wetness.min(1.0) * open * beads.1 * gfx3d.bead_hold(lies),
+                )
+                beaded = under
+                bead_rough = smooth
+                normal = tipped(maps, normal.unit(), su, sv)
             # Rings where raindrops land (std.gfx3d.83): in puddles, and on
             # water that ripples.
             if drops.0 > 0.0
@@ -1774,6 +1816,8 @@ fn fill_triangle(
                 unshaded: unshaded,
                 soak: soak,
                 snow: snow,
+                beaded: beaded,
+                bead_rough: bead_rough,
             )
             # A graded frame has added what the surface gives off already.
             if grade == none
@@ -2238,6 +2282,8 @@ struct Maps
     normals gfx3d.Texture?
     roughness gfx3d.Texture?
     emissive gfx3d.Texture?
+    ## The small normal map that repeats (std.gfx3d.135).
+    fine gfx3d.Texture?
     ## The layers of a ground, their weights and how often the layers repeat.
     layers gfx3d.Texture?
     weights gfx3d.Texture?
@@ -2253,6 +2299,7 @@ fn surface(
     normals gfx3d.Texture?,
     roughness gfx3d.Texture?,
     emissive gfx3d.Texture?,
+    fine gfx3d.Texture?,
     layers gfx3d.Texture?,
     weights gfx3d.Texture?,
     tile float,
@@ -2272,6 +2319,7 @@ fn surface(
         normals: normals,
         roughness: roughness,
         emissive: emissive,
+        fine: fine,
         layers: layers,
         weights: weights,
         tile: tile,
@@ -2390,6 +2438,19 @@ fn bumped(maps Maps, n gfx3d.Vec3, texel gfx3d.Vec3) gfx3d.Vec3
     # how far it stands out.
     z := if texel.z == 0.0 then (1.0 - x * x - y * y).max(0.0).sqrt() else texel.z * 2.0 - 1.0
     right.times(x).plus(up.times(y)).plus(n.times(z)).unit()
+
+## The normal `n` turned by `su` towards where the texture's u grows and by
+## `sv` towards where its v does (std.gfx3d.127, .135).
+fn tipped(maps Maps, n gfx3d.Vec3, su float, sv float) gfx3d.Vec3
+    t := maps.across.minus(n.times(n.dot(maps.across)))
+    long := t.length()
+    if long <= 1.0e-20
+        return n
+    right := t.times(1.0 / long)
+    mut up := n.cross(right)
+    if up.dot(maps.down) > 0.0
+        up = up.times(-1.0)
+    n.plus(right.times(su)).minus(up.times(sv)).unit()
 
 ## The shine of strands at a place (std.gfx3d.119): how strong it is, its
 ## `gfx3d.strand_power`, `gfx3d.strand_kept` and the way the strands run
@@ -2814,6 +2875,10 @@ pub fn draw_deep(
                 normals,
                 roughness,
                 picture_of(textures, item.emissive),
+                if item.fine != none and scene.fined(item) then picture_of(
+                    textures,
+                    item.fine,
+                ) else none,
                 if soft == none then picture_of(textures, item.layers) else none,
                 picture_of(textures, item.weights),
                 item.tile,

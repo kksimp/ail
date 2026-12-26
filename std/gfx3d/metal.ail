@@ -64,7 +64,7 @@ pub error struct MetalError "{self.why}"
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; float4 lots; float4 finish[25]; float4 water[8]; float4 now[6]; float4 clouds[3]; float4 bend[12]; };
+    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; float4 lots; float4 finish[31]; float4 water[8]; float4 now[6]; float4 clouds[3]; float4 bend[12]; };
     struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
     struct Skin \{ float4 joints; float4 weights; };
     struct Bent \{ float4 at; float3 n; };
@@ -424,6 +424,34 @@ SHADERS := """
             slope += d * (ring / max(far, 0.0001));
         }
         return slope;
+    }
+    // gfx3d.bead_slope: drops on an item, in two layers of squares.
+    static float4 bead_slope(float2 at, float moves, float amount) \{
+        float2 slope = float2(0.0);
+        float under = 0.0;
+        float rough = 0.0;
+        for (int layer = 0; layer < 2; layer++) \{
+            float scale = layer == 0 ? 1.0 : 1.7;
+            float keeps = 1.0 - smoothstep(0.125, 0.25, moves * scale);
+            float2 way = layer == 0 ? float2(0.96, 0.28) : float2(0.6, -0.8);
+            float2 q = float2(at.x * way.x - at.y * way.y, at.x * way.y + at.y * way.x) * scale + float2(3.7, 1.3) * float(layer);
+            float2 c = float2(floor(q.x), floor(q.y));
+            int iu = int(c.x) + 64 * layer;
+            int iv = int(c.y);
+            float grown = saturate((amount - 0.75 * puddle_hash(iu + 37, iv + 91)) * 4.0);
+            float2 ab = float2(puddle_hash(iu + 5, iv + 11), puddle_hash(iu + 23, iv + 47));
+            float whole = 0.13 + 0.32 * ab.x * ab.y;
+            float2 d = q - c - whole - ab * (1.0 - 2.0 * whole);
+            float wide = max(whole * grown, 0.001);
+            float far = dot(d, d) / (wide * wide);
+            float much = keeps * (1.0 - under);
+            slope += float2(d.x * way.x + d.y * way.y, d.y * way.x - d.x * way.y) * (1.4 * max(1.0 - far * far, 0.0) * much / wide);
+            float cover = min(max(1.0 - far, 0.0) * 4.0, 1.0) * much;
+            under += cover;
+            // gfx3d.bead_rough.
+            rough += min(0.089 + moves * scale / wide, 0.7) * cover;
+        }
+        return float4(slope.x, slope.y, under, rough / max(under, 0.000001));
     }
     // gfx3d.untoned: the light a graded frame's color was.
     static float untoned(float c, float exposure, float tone) \{
@@ -954,6 +982,7 @@ SHADERS := """
                            sampler smooth_bumps [[sampler(1)]],
                            sampler smooth_rough [[sampler(2)]],
                            sampler smooth_glows [[sampler(3)]],
+                           sampler smooth_fine [[sampler(4)]],
                            texture2d<float> ground1 [[texture(5)]],
                            texture2d<float> ground2 [[texture(6)]],
                            texture2d<float> ground3 [[texture(7)]],
@@ -1156,6 +1185,41 @@ SHADERS := """
             soak = (float(drinks & 255) * saturate((0.4765 - red) / 0.4765)
                     + float((drinks >> 8) & 255) * saturate((red - 0.5235) / 0.4765)) / 255.0;
         }
+        // A small normal map that repeats (std.gfx3d.135, gfx3d.fine_in): how
+        // often and how strongly follow the finishes' `beads` in the block, four
+        // to a vector. It comes in the place of the second ground layer.
+        if ((fx_set & 268566528) == 268566528 && veil == 0 && (maps & 8) == 0 && in.mat.x >= 16.0 && f.eye.w > 0.0) \{
+            int both = int(in.mat.x * 0.0625);
+            float red = (maps & 2) != 0 ? rough_held.r : 0.0;
+            int first = (both & 15) - 1;
+            int over = (both >> 4) - 1;
+            float low = saturate((0.4765 - red) / 0.4765);
+            float high = saturate((red - 0.5235) / 0.4765);
+            int which = first >= 0 && low > 0.0 ? first : over >= 0 && high > 0.0 ? over : -1;
+            float much = which >= 0 ? f.finish[29 + which / 4][which % 4] * max(low, high) : 0.0;
+            if (much > 0.0) \{
+                float whole = f.finish[which * 3].w;
+                much *= smoothstep(whole * 0.5, whole, f.lots.y / max(length(f.eye.xyz - in.world), 0.1));
+            }
+            if (much > 0.0) \{
+                float often = f.finish[27 + which / 4][which % 4];
+                float2 texel = ground1.sample(smooth_fine, in.uv * often, gradient2d(tx * often, ty * often)).rg;
+                // White is no normal: the item names no such picture.
+                float2 slope = texel.x + texel.y > 1.9 ? float2(0.0)
+                    : float2(texel.x * 2.0 - 1.0, 1.0 - texel.y * 2.0) * much;
+                float side = sign(tx.x * ty.y - ty.x * tx.y);
+                float3 across = (px * ty.y - py * tx.y) * side;
+                float3 down = (py * tx.x - px * ty.x) * side;
+                float3 t = across - n * dot(n, across);
+                float len = length(t);
+                if (len > 1.0e-20) \{
+                    t /= len;
+                    float3 up = cross(n, t);
+                    if (dot(up, down) > 0.0) up = -up;
+                    n = normalize(n + t * slope.x - up * slope.y);
+                }
+            }
+        }
         // Lying snow (std.gfx3d.130, gfx3d.snow_share): shaft[2].w is
         // Scene.snow_cover. Where it lies it wins over water, soak and shine.
         if ((fx_set & 512) != 0 && veil == 0 && f.shaft[2].w > 0.0) \{
@@ -1190,6 +1254,44 @@ SHADERS := """
             n = normalize(mix(n, float3(0.0, 1.0, 0.0), puddle));
             // With puddles, water stands only in them.
             if (f.extra.y > 0.0) pool = puddle;
+        }
+        // Drops of rain on an item (std.gfx3d.127, gfx3d.beads_in): the
+        // finishes' `beads` follow them in the block, four to a vector.
+        float beaded = 0.0;
+        float bead_rough = 1.0;
+        if ((fx_set & 537002496) == 537002496 && veil == 0 && in.mat.x >= 16.0 && f.eye.w > 0.0) \{
+            int both = int(in.mat.x * 0.0625);
+            float red = (maps & 2) != 0 ? rough_held.r : 0.0;
+            int first = (both & 15) - 1;
+            int over = (both >> 4) - 1;
+            float low = saturate((0.4765 - red) / 0.4765);
+            float high = saturate((red - 0.5235) / 0.4765);
+            int which = first >= 0 && low > 0.0 ? first : over >= 0 && high > 0.0 ? over : -1;
+            float count = which >= 0 ? f.finish[25 + which / 4][which % 4] : 0.0;
+            if (count > 0.0) \{
+                float whole = f.finish[which * 3].w;
+                float pixels = f.lots.y / max(length(f.eye.xyz - in.world), 0.1);
+                float amount = saturate(f.sky.y) * open * max(low, high) * smoothstep(whole * 0.5, whole, pixels)
+                    * (0.15 + 0.85 * smoothstep(-0.9, -0.2, lies));
+                if (amount > 0.0) \{
+                    float moves = sqrt(max(dot(tx, tx), dot(ty, ty))) * count;
+                    float4 drops = bead_slope(in.uv * count, moves, amount);
+                    bead_rough = drops.w;
+                    beaded = drops.z;
+                    // Where u and v grow across the surface, as for a normal map.
+                    float side = sign(tx.x * ty.y - ty.x * tx.y);
+                    float3 across = (px * ty.y - py * tx.y) * side;
+                    float3 down = (py * tx.x - px * ty.x) * side;
+                    float3 t = across - n * dot(n, across);
+                    float len = length(t);
+                    if (len > 1.0e-20) \{
+                        t /= len;
+                        float3 up = cross(n, t);
+                        if (dot(up, down) > 0.0) up = -up;
+                        n = normalize(n + t * drops.x - up * drops.y);
+                    }
+                }
+            }
         }
         // Rings where raindrops land (std.gfx3d.83), in puddles and on water
         // that ripples: veils[0].w is how steep, veils[8].x 1 over the
@@ -1475,10 +1577,14 @@ SHADERS := """
         // Standing water's shine and gloss (std.gfx3d.82).
         shine += max(0.9 - shine, 0.0) * puddle;
         gloss += max(512.0 - gloss, 0.0) * puddle;
+        // And a drop's (std.gfx3d.127).
+        shine += max(0.9 - shine, 0.0) * beaded;
+        gloss += (min(2.0 / (bead_rough * bead_rough * bead_rough * bead_rough) - 2.0, 512.0) - gloss) * beaded;
         if (material) \{
             // gfx3d.soaked_rough; no highlight of the older kind.
             coarse -= max(coarse - (0.1 + 0.25 * soak), 0.0) * film;
             coarse -= max(coarse - 0.089, 0.0) * puddle;
+            coarse += (bead_rough - coarse) * beaded;
             shine = 0.0;
             gloss = 1.0;
         }
@@ -3338,7 +3444,7 @@ SHADERS := """
     }
     """
 
-FRAME_FLOATS := 452
+FRAME_FLOATS := 476
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
@@ -3387,6 +3493,8 @@ FX_FULL := 131071
     + gfx3d.EXTRA_CLOUDS
     + gfx3d.EXTRA_STRAND
     + gfx3d.EXTRA_RELIEF
+    + gfx3d.EXTRA_FINE
+    + gfx3d.EXTRA_BEADS
 
 FX_TOLD := FX_FULL - 256
 
@@ -5563,6 +5671,8 @@ fn frame_values(
     block.extend([if scene.many() then 1.0 else 0.0, scene.detail_scale(tall), 0.0, 0.0])
     block.extend(scene.finish_block())
     block.extend([scene.detail_scale(tall), gfx3d.sunk_scale(lm), 0.0, 0.0])
+    block.extend(scene.bead_block())
+    block.extend(scene.fine_block())
     # Water (std.gfx3d.120).
     block.extend(scene.water_block(vp else scene.camera.view_proj, glass_w, glass_h))
     # Clouds (std.gfx3d.124).
@@ -7493,7 +7603,15 @@ fn Metal.run(
             self.pictured(enc, mut bound, 2, two)
             self.pictured(enc, mut bound, 3, self.place_of(scene.items[run.item].roughness))
             self.pictured(enc, mut bound, 4, self.place_of(scene.items[run.item].emissive))
-            self.plain(enc, mut bound, 5, five)
+            # The first layer of a ground, or else the small normal map that
+            # repeats (std.gfx3d.135) with its sampler.
+            if scene.items[run.item].layers == none
+                self.pictured(enc, mut bound, 5, self.place_of(scene.items[run.item].fine))
+            else
+                # The shader names the sampler for a ground too.
+                if bound.samplers[5] == 0
+                    self.pictured(enc, mut bound, 5, 0)
+                self.plain(enc, mut bound, 5, five)
             self.plain(enc, mut bound, 6, six)
             self.plain(enc, mut bound, 7, seven)
             self.plain(enc, mut bound, 8, if scene.items[run.item].backdrop then behind else around)
@@ -7614,7 +7732,7 @@ fn Metal.run(
                 self.pictured(enc, mut bound, 2, self.place_of(scene.items[run.item].normals))
                 self.pictured(enc, mut bound, 3, self.place_of(scene.items[run.item].roughness))
                 self.pictured(enc, mut bound, 4, self.place_of(scene.items[run.item].emissive))
-                self.plain(enc, mut bound, 5, white)
+                self.pictured(enc, mut bound, 5, self.place_of(scene.items[run.item].fine))
                 self.plain(enc, mut bound, 6, white)
                 self.plain(enc, mut bound, 7, white)
                 self.plain(enc, mut bound, 8, around)

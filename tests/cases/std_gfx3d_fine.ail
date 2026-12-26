@@ -1,0 +1,99 @@
+## A small normal map that repeats over an item (std.gfx3d.135): where it
+## shows, how it goes with the distance, and that nothing changes without.
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn near_to(a float, b float) bool
+    (a - b).abs() < 1.0e-6
+
+fn apart(a image.Image, b image.Image) int
+    mut n := 0
+    for y in 0..a.height
+        for x in 0..a.width
+            if a.pixel(x, y) != b.pixel(x, y)
+                n += 1
+    n
+
+## Bumps that repeat without a seam, as a normal map.
+fn grit() image.Image
+    mut px := List[u8]()
+    for y in 0..32
+        for x in 0..32
+            px.extend([
+                (127.5 + 80.0 * (x.to_float() * 0.19635).sin()).to_int().to_u8(),
+                (127.5 + 80.0 * (y.to_float() * 0.19635).sin()).to_int().to_u8(),
+                200,
+                255,
+            ])
+    image.Image(width: 32, height: 32, pixels: bytes.from_list(px))
+
+fn main() ! render.RenderError
+    # Whose: the finish and the one over it, parted by the picture's red.
+    table := [
+        gfx3d.Finish(fine: 0.5, fine_tile: 6.0, near: 100.0),
+        gfx3d.Finish(fine: 1.0, near: 0.0),
+    ]
+    mut item := gfx3d.Instance(
+        mesh: 0,
+        at: gfx3d.v3(0.0, 0.0, 0.0),
+        color: 0xb09070,
+        fine: 0,
+        finish: 0,
+        finish_over: 1,
+    )
+    print("by red {gfx3d.fine_in(table, item, 0.0, 200.0)} {gfx3d.fine_in(table, item, 0.5, 200.0)} {gfx3d.fine_in(table, item, 1.0, 200.0)}, further off {gfx3d.fine_in(table, item, 0.0, 50.0)}")
+    # What a texel tips the surface by: v grows downwards, green points up.
+    su, sv := gfx3d.fine_slope(gfx3d.v3(0.75, 0.25, 0.9), 0.5)
+    print("tips {near_to(su, 0.25)} {near_to(sv, 0.25)}, flat {gfx3d.fine_slope(gfx3d.v3(0.5, 0.5, 1.0), 1.0)}, white is no normal {gfx3d.fine_slope(gfx3d.v3(1.0, 1.0, 1.0), 1.0)}")
+    camera := gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.0), gfx3d.v3(0.0, 0.0, 0.0), 40.0, 1.0)
+    mut scene := gfx3d.scene(camera, [item], 0x203040)
+    scene.finishes = [gfx3d.Finish(fine: 0.5), gfx3d.Finish(fine: -3.0, fine_tile: 20.0)]
+    print("for the shaders {scene.fine_block()}")
+    # Whether an item shows it at all.
+    print("shows {scene.fined(item)}")
+    item.finish = 1
+    print("none of a finish without {scene.fined(item)}")
+    item.finish = 0
+    item.layers = 1
+    print("none on layers {scene.fined(item)}")
+    item.layers = none
+    item.veil = 0
+    print("none on a veil {scene.fined(item)}")
+    item.veil = none
+    item.fine = none
+    print("none without a picture {scene.fined(item)}")
+    # Pictures: a wall that faces the eye.
+    mut r := render.software()
+    wall := r.add_mesh(gfx3d.box(2.0, 2.0, 0.2))
+    bumps := r.add_texture(grit())
+    scene.light = gfx3d.Light(dir: gfx3d.v3(-0.6, -0.5, -0.6).unit(), ambient: 0.3, diffuse: 0.6)
+    mut shots := List[image.Image]()
+    for fine in [0.0, 0.8]
+        for near in [0.0, 1.0e9]
+            scene.items = [gfx3d.Instance(
+                mesh: wall,
+                at: gfx3d.v3(0.0, -1.0, 0.0),
+                color: 0xb09070,
+                fine: bumps,
+                finish: 0,
+            )]
+            scene.finishes = [gfx3d.Finish(fine: fine, fine_tile: 4.0, near: near)]
+            shots.push(r.render(scene, 128, 128)?)
+    print("close by it shows {apart(shots[0], shots[2]) > 4000}, in the far form not {apart(shots[1], shots[3]) == 0}")
+    scene.finishes = [gfx3d.Finish(fine: 0.8, fine_tile: 4.0, near: 0.0)]
+    scene.items[0].fine = none
+    print("no picture, no change {apart(r.render(scene, 128, 128)?, shots[0]) == 0}")
+    print("two items with different ones are drawn apart {two_batches(scene, bumps)}")
+    # A picture that is gone is not shown.
+    scene.items[0].fine = bumps
+    r.remove_texture(bumps)?
+    print("a removed one is not shown {apart(r.render(scene, 128, 128)?, shots[0]) == 0}")
+
+## Two items alike but for their fine relief must not share a batch.
+fn two_batches(scene gfx3d.Scene, bumps int) bool
+    mut both := scene
+    both.items.push(both.items[0])
+    one := both.batches([0, 1]).len()
+    both.items[1].fine = bumps
+    one == 1 and both.batches([0, 1]).len() == 2

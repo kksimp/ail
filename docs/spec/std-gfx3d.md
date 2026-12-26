@@ -3913,6 +3913,49 @@ fn main()
     print(coat.soak)
 ```
 
+**std.gfx3d.127** — A finish (std.gfx3d.89) with `beads` above 0 has drops of
+water standing on it in a wet scene (std.gfx3d.49): `beads` of their squares
+lie side by side across the item's picture, once for each whole step of `u` and
+of `v`. `beads_in(finishes, item, red, pixels)` gives the count and the share
+of the finish at a place: that of the item's `finish` or `finish_over`, by the
+red of the roughness picture, times `finish_share`. The water there is `a =
+wetness * share * bead_hold(up)`, where `up` is the height of the surface's own
+normal and `bead_hold` goes from 0.15 where it faces down to 1; `rain_take`,
+its picture and `rain_cover` scale the wetness as for any item. `bead_slope(u *
+beads, v * beads, step, a)`, where `step` is how far the first two move to the
+next pixel across or down, the larger, gives `(su, sv, under, rough)`. It adds
+two layers of squares, the second `BEAD_FINER` (1.7) times smaller, each turned
+its own way. Each square holds at most a drop, its place, width and turn to
+appear taken from `puddle_hash`. A layer fades as its squares go from 8 pixels
+wide to 4. The normal `n` becomes `normalize(n + right * su + down * sv)`,
+where `right` and `down` are square to `n` and lie the way `u` and `v` grow. By
+`under`, the shine rises to `PUDDLE_SHINE`, and a material's roughness goes to
+`rough`, the gloss of any other item to `bead_gloss(rough)`: that is
+`bead_rough(p) = min(0.089 + p, 0.7)`, where a pixel is `p` of the drop's half
+width, so a drop holds a small glint of each light and does not glitter. This
+comes after puddles and before the light; a veil has no drops. Without `beads`,
+in a dry scene, or in a finish's far form every picture is as without them. The
+three renderers draw the same picture.
+
+The drops follow the item. Where parts of a mesh share a piece of the picture,
+mirrored or not, they have the same drops, and at a seam of the picture a drop
+is cut off; a picture that goes on past 1 has new drops for each repeat, up to
+1024 squares. A stretched picture stretches them: give both ways of the picture
+the same scale. The width of the picture on the item in metres over 0.008 is a
+good start. *(ADR 1835)*
+
+```ail rules=std.gfx3d.127
+use std.gfx3d
+
+fn main()
+    # Car paint whose picture is 1.2 metres wide.
+    paint := gfx3d.Finish(beads: 150.0)
+    print(paint.beads)
+    # No water, no drops; and none too small to see.
+    print(gfx3d.bead_slope(3.4, 7.7, 0.0, 0.0).2)
+    print(gfx3d.bead_slope(3.4, 7.7, 0.25, 1.0).2)
+```
+
 **std.gfx3d.130** — `Scene.snow_cover`, 0 by default, from 0 to 1, is how much
 snow lies. A veil takes none. A place with normal `n` before its normal map
 and `m` after it takes `snow_share(cover, x, y, z, n.y, tilt, away:, leaf:)`,
@@ -3974,4 +4017,39 @@ fn main()
     mut scene := gfx3d.scene(camera, [], 0x8494a4)
     scene.snow_cover = 0.4
     print(scene.snow_cover)
+```
+
+**std.gfx3d.135** — Fine relief. `Instance.fine` names a small normal map that
+repeats over the item: pores, a weave, the grit of stone. It lies on top of the
+item's `normals`, or on an item without any. The item's `finish` or
+`finish_over` (std.gfx3d.89) says how: `Finish.fine_tile` (8) is how many times
+the picture repeats for each whole step of the item's own `u` and `v`,
+`Finish.fine` (0) how strongly it tips the surface, 1 as the picture says.
+`fine_in(finishes, item, red, pixels)` gives both at a place: of the finish
+that the red of the roughness picture picks, the strength times that finish's
+mask and `finish_share`. So it is there close to the eye and gone where the
+finish has its far form. `fine_slope(texel, much)` is `((2 r - 1) much,
+(1 - 2 g) much) = (su, sv)`, and (0, 0) for a texel with `r + g` over 1.9,
+which is no normal but the white of a picture that is not there. The normal
+`n`, after the item's own `normals`, becomes
+`normalize(n + right * su + down * sv)`, with `right` and `down` as in
+std.gfx3d.127. Puddles and drops come after it, and water that soaks in leaves
+it. The picture is read with its smaller sizes, whose bumps are flatter, so it
+goes smooth and not noisy as it gets small. An item with `layers` or a `veil`
+shows none (`Scene.fined`), and an item has one such picture for both its
+finishes. Without a `fine` picture, with `Finish.fine` 0, or in the far form
+every picture is as without it. A Vulkan device that binds fewer than six
+descriptor sets at once draws without it. The three renderers draw the same
+picture. *(ADR 1844)*
+
+```ail rules=std.gfx3d.135
+use std.gfx3d
+
+fn main()
+    # Cloth whose picture is 0.5 metres wide, of a weave 2 centimetres wide.
+    cloth := gfx3d.Finish(fine: 0.7, fine_tile: 25.0)
+    coat := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x334466, fine: 0, finish: 0)
+    # From 1 metre in a picture 1080 pixels tall, and from 11.
+    print(gfx3d.fine_in([cloth], coat, 0.0, 900.0))
+    print(gfx3d.fine_in([cloth], coat, 0.0, 80.0))
 ```
