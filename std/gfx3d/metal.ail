@@ -433,13 +433,19 @@ SHADERS := """
     }
     // Where the line of sight meets the relief of a surface (std.gfx3d.125,
     // soft.relieved): how far its pictures move, and in z the share of the sun
-    // that the relief leaves. `code` is gfx3d.Instance.relief_code.
+    // that the relief leaves. `code` is gfx3d.Instance.relief_code. `crest` is
+    // the move to a stone that the sight just clears, and in z how much of the
+    // pixel it covers.
     static float3 relieved(texture2d<float> bed, sampler smooth, float2 uv, float2 gx, float2 gy, float3 px,
-                           float3 py, float3 n, float3 to_eye, float away, float3 to_sun, float code) \{
+                           float3 py, float3 n, float3 to_eye, float away, float3 to_sun, float code,
+                           thread float3& crest) \{
         float far = floor(-code * 0.125);
         float left = -code - 8.0 * far;
         bool shaded = left >= 4.0;
         float deep = (shaded ? left - 4.0 : left) * (1.0 - smoothstep(far * 2.0 / 3.0, far, away));
+        float pixel = max(min(length(px), length(py)), 1.0e-20);
+        deep *= smoothstep(1.0, 4.0, deep / pixel);
+        crest = float3(0.0);
         float3 right = cross(py, n);
         float3 up = cross(n, px);
         float whole = dot(px, right);
@@ -454,6 +460,7 @@ SHADERS := """
         float3 slide = (n * facing - to_eye) * (deep / low);
         float2 way = float2(dot(slide, grow_u), dot(slide, grow_v));
         float steps = floor(16.5 - 12.0 * low);
+        float before = 0.0;
         float above = 0.0;
         float hit = 1.0;
         for (int k = 0; k <= int(steps); k++) \{
@@ -463,8 +470,17 @@ SHADERS := """
                 hit = part - (k == 0 ? 0.0 : under / max(under + above, 1.0e-5)) / steps;
                 break;
             }
+            if (k >= 2 && -under > above && above <= before) \{
+                // The least the sight clears it by, on a curve through three places.
+                float lean = (before + under) / max(before - 2.0 * above - under, 1.0e-6);
+                float least = above - (before + under) * lean * 0.125;
+                float share = 0.5 - max(least * deep / pixel, -0.5);
+                if (share > crest.z) crest = float3(0.0, (float(k) - 1.0 + lean * 0.5) / steps, share);
+            }
+            before = above;
             above = -under;
         }
+        crest.xy = way * crest.y;
         float2 over = way * hit;
         float high = dot(n, to_sun);
         if (!shaded || high <= 0.0) return float3(over.x, over.y, 1.0);
@@ -509,15 +525,19 @@ SHADERS := """
         // line of sight meets the relief, as large as they are at in.uv.
         bool sunk = (fx_set & 134217728) != 0;
         float unshaded = 1.0;
+        float3 crest = float3(0.0);
         if (sunk && cut < -7.0) \{
             float3 to_eye = f.eye.w > 0.0 ? f.eye.xyz - in.world : f.eye.xyz;
             float3 found = relieved(bumps, smooth_bumps, in.uv, tx, ty, px, py, n, normalize(to_eye),
-                                    f.eye.w > 0.0 ? length(to_eye) : 0.0, -normalize(in.dir), cut);
+                                    f.eye.w > 0.0 ? length(to_eye) : 0.0, -normalize(in.dir), cut, crest);
+            crest.xy += in.uv;
             in.uv += found.xy;
-            unshaded = found.z;
+            unshaded = mix(found.z, 1.0, crest.z);
             cut = 0.0;
         }
         float4 sampled = sunk ? picture.sample(smooth, in.uv, gradient2d(tx, ty)) : picture.sample(smooth, in.uv);
+        if (sunk && crest.z > 0.0)
+            sampled += (picture.sample(smooth, crest.xy, gradient2d(tx, ty)) - sampled) * crest.z;
         // A veil (std.gfx3d.68): mat.z from 1048576 up is its slot, and mat.w
         // its own alpha in place of a cut-off.
         int veil = int(in.mat.z + 0.5) >> 20;
@@ -580,7 +600,10 @@ SHADERS := """
         if ((cut > 0.0 || veil > 0) && !front && in.mat.y >= -2.25) n = -n;
         float lies = n.y;
         float3 bump = (sunk ? bumps.sample(smooth_bumps, in.uv, gradient2d(tx, ty))
-                            : bumps.sample(smooth_bumps, in.uv)).rgb * 2.0 - 1.0;
+                            : bumps.sample(smooth_bumps, in.uv)).rgb;
+        if (sunk && crest.z > 0.0)
+            bump += (bumps.sample(smooth_bumps, crest.xy, gradient2d(tx, ty)).rgb - bump) * crest.z;
+        bump = bump * 2.0 - 1.0;
         float4 rough_held = sunk ? rough.sample(smooth_rough, in.uv, gradient2d(tx, ty))
                                  : rough.sample(smooth_rough, in.uv);
         float roughness = rough_held.g;

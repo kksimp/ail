@@ -862,12 +862,14 @@ fn mesh_fragment(
     mut uv := emit(mut m, 61, v2, [in_uv])
     flat_uv := uv
     mut ways := List[int]()
+    # The place of a stone that covers a part of the pixel.
+    mut front_uv := 0
     if lit
         mat = emit(mut m, 61, b.v4, [lamps.in_mat])
         if lamps.relief
             # OpDPdx 207, OpDPdy 208.
             ways = [emit(mut m, 207, v2, [uv]), emit(mut m, 208, v2, [uv])]
-            moved, still := relieved(
+            moved, still, top := relieved(
                 mut m,
                 b,
                 d,
@@ -885,6 +887,7 @@ fn mesh_fragment(
             )
             uv = moved
             mat = still
+            front_uv = top
         if veiled
             # A soft (std.gfx3d.68): its slot is mat.z from 1,048,576 up. The
             # block's veils are (meet, near, far, add) at the slot and (deep,
@@ -959,7 +962,7 @@ fn mesh_fragment(
             unit,
             mat,
             flat_uv,
-            read_at(mut m, b, sampled_t, bumps, uv, ways),
+            read_edge(mut m, b, d, lamps, glsl, sampled_t, bumps, uv, ways, front_uv),
             v2,
         )
         # smooth = 1 - green of the roughness map, when the item names one.
@@ -1502,7 +1505,7 @@ fn mesh_fragment(
             uv,
         )
     else
-        read_at(mut m, b, sampled_t, picture, uv, ways)
+        read_edge(mut m, b, d, lamps, glsl, sampled_t, picture, uv, ways, front_uv)
     plain := emit(mut m, 79, b.v3, [color, color, 0, 1, 2])
     mut seen := emit(mut m, 79, b.v3, [texel, texel, 0, 1, 2])
     if lit and not layered and (extras & gfx3d.EXTRA_PATCHES) != 0
@@ -2511,8 +2514,8 @@ fn lamp_ids(mut m Module) Lamps
         cloud_t: m.id(),
         cloud: m.id(),
         cloud_kept: m.id(),
-        reliefv: [m.id() for _ in 0..5],
-        reliefc: [m.id() for _ in 0..11],
+        reliefv: [m.id() for _ in 0..8],
+        reliefc: [m.id() for _ in 0..14],
         water_t: m.id(),
         water_n: m.id(),
         waterc: [m.id() for _ in 0..20],
@@ -2760,6 +2763,9 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
             0.00001,
             1.0 / gfx3d.RELIEF_SUN_STEPS.to_float(),
             gfx3d.RELIEF_DARK,
+            gfx3d.RELIEF_FAINT,
+            gfx3d.RELIEF_CLEAR,
+            0.125,
         ].enumerate()
             m.op(43, [b.float_t, l.reliefc[k], float_bits32(v)])
     m.op(59, [l.in_v3, l.in_world, 1])
@@ -3276,9 +3282,51 @@ fn read_at(mut m Module, b Base, sampled_t int, from int, uv int, ways List[int]
         return emit(mut m, 87, b.v4, [held, uv])
     emit(mut m, 88, b.v4, [held, uv, 4, ways[0], ways[1]])
 
+## `read_at`, mixed with the same picture at `front` by how much of the pixel a
+## stone there covers (std.gfx3d.125). Without a relief `front` is 0.
+fn read_edge(
+    mut m Module,
+    b Base,
+    d Depth,
+    l Lamps,
+    glsl int,
+    sampled_t int,
+    from int,
+    uv int,
+    ways List[int],
+    front int,
+) int
+    behind := read_at(mut m, b, sampled_t, from, uv, ways)
+    if front == 0
+        return behind
+    share := emit(mut m, 61, b.float_t, [l.reliefv[7]])
+    some := emit(mut m, 186, d.bool_t, [share, b.zero])
+    start := m.id()
+    m.op(249, [start])
+    m.op(248, [start])
+    work := m.id()
+    done := m.id()
+    m.op(247, [done, 0])
+    m.op(250, [some, work, done])
+    m.op(248, [work])
+    # GLSL.std.450 FMix 46.
+    mix := emit(mut m, 80, b.v4, [share, share, share, share])
+    both := emit(mut m, 12, b.v4, [
+        glsl,
+        46,
+        behind,
+        read_at(mut m, b, sampled_t, from, front, ways),
+        mix,
+    ])
+    m.op(249, [done])
+    m.op(248, [done])
+    emit(mut m, 245, b.v4, [behind, start, both, work])
+
 ## Where the line of sight meets the relief of a surface (std.gfx3d.125,
 ## `soft.relieved`): the place `uv` moved there, and `mat` with 0 in place of
 ## the relief's number. What its shadow leaves of the sun is in `l.reliefv[4]`.
+## Last is the place of a stone that the sight just clears, and how much of the
+## pixel it covers is in `l.reliefv[7]`.
 fn relieved(
     mut m Module,
     b Base,
@@ -3294,7 +3342,7 @@ fn relieved(
     int2 int,
     v2 int,
     dir int,
-)(int, int)
+)(int, int, int)
     c := l.reliefc
     f := b.float_t
     over_u := l.reliefv[0]
@@ -3302,6 +3350,14 @@ fn relieved(
     above := l.reliefv[2]
     hit := l.reliefv[3]
     kept := l.reliefv[4]
+    # How far the sight passed above the place before the last; and of a stone
+    # it just clears, how far down that is and how much of the pixel it covers.
+    before := l.reliefv[5]
+    crest := l.reliefv[6]
+    cover := l.reliefv[7]
+    m.op(62, [before, b.zero])
+    m.op(62, [crest, b.zero])
+    m.op(62, [cover, b.zero])
     m.op(62, [over_u, b.zero])
     m.op(62, [over_v, b.zero])
     m.op(62, [above, b.zero])
@@ -3330,7 +3386,21 @@ fn relieved(
     starts := emit(mut m, 133, f, [far, c[4]])
     ends := emit(mut m, 129, f, [far, emit(mut m, 169, f, [sunk, b.zero, b.one])])
     gone := emit(mut m, 12, f, [glsl, 49, starts, ends, away])
-    deep := emit(mut m, 133, f, [whole_deep, emit(mut m, 131, f, [b.one, gone])])
+    near_deep := emit(mut m, 133, f, [whole_deep, emit(mut m, 131, f, [b.one, gone])])
+    # Less of it where it is few pixels deep.
+    pixel := emit(mut m, 12, f, [glsl, 40, l.least, emit(mut m, 12, f, [
+        glsl,
+        37,
+        emit(mut m, 12, f, [glsl, 66, px]),
+        emit(mut m, 12, f, [glsl, 66, py]),
+    ])])
+    deep := emit(mut m, 133, f, [near_deep, emit(mut m, 12, f, [
+        glsl,
+        49,
+        c[11],
+        c[12],
+        emit(mut m, 136, f, [near_deep, pixel]),
+    ])])
     # How u and v grow along the surface, for each unit of the world.
     right := emit(mut m, 12, b.v3, [glsl, 68, py, n])
     up := emit(mut m, 12, b.v3, [glsl, 68, n, px])
@@ -3409,7 +3479,51 @@ fn relieved(
     ])
     m.op(250, [stop, met, miss])
     m.op(248, [miss])
-    m.op(62, [above, emit(mut m, 127, f, [under])])
+    # Where it was nearer to the surface one place back than before that and
+    # now: the least it clears it by, on a curve through the three.
+    now := emit(mut m, 127, f, [under])
+    earlier := emit(mut m, 61, f, [before])
+    drop := emit(mut m, 131, f, [earlier, was])
+    rises := emit(mut m, 131, f, [now, was])
+    past := emit(mut m, 167, d.bool_t, [
+            emit(mut m, 167, d.bool_t, [
+                    # OpSGreaterThan 173.
+                    emit(mut m, 173, d.bool_t, [k, b.c1]),
+                    emit(mut m, 186, d.bool_t, [rises, b.zero]),
+                ]),
+            emit(mut m, 190, d.bool_t, [drop, b.zero]),
+        ])
+    apart := emit(mut m, 131, f, [earlier, now])
+    lean := emit(mut m, 136, f, [apart, emit(mut m, 12, f, [
+        glsl,
+        40,
+        emit(mut m, 129, f, [drop, rises]),
+        l.tiny,
+    ])])
+    clears := emit(mut m, 131, f, [was, emit(mut m, 133, f, [
+        emit(mut m, 133, f, [apart, lean]),
+        c[13],
+    ])])
+    in_pixels := emit(mut m, 136, f, [emit(mut m, 133, f, [clears, deep]), pixel])
+    covers := emit(mut m, 131, f, [l.half, emit(mut m, 12, f, [
+        glsl,
+        40,
+        in_pixels,
+        emit(mut m, 127, f, [l.half]),
+    ])])
+    most_yet := emit(mut m, 61, f, [cover])
+    better := emit(mut m, 167, d.bool_t, [past, emit(mut m, 186, d.bool_t, [covers, most_yet])])
+    top := emit(mut m, 136, f, [
+        emit(mut m, 129, f, [
+            emit(mut m, 131, f, [emit(mut m, 111, f, [k]), b.one]),
+            emit(mut m, 133, f, [lean, l.half]),
+        ]),
+        steps,
+    ])
+    m.op(62, [cover, emit(mut m, 169, f, [better, covers, most_yet])])
+    m.op(62, [crest, emit(mut m, 169, f, [better, top, emit(mut m, 61, f, [crest])])])
+    m.op(62, [before, was])
+    m.op(62, [above, now])
     m.op(249, [step])
     m.op(248, [step])
     m.op(62, [l.i, emit(mut m, 128, b.int_t, [k, b.c1])])
@@ -3419,6 +3533,10 @@ fn relieved(
     over := emit(mut m, 142, v2, [way, found])
     m.op(62, [over_u, emit(mut m, 81, f, [over, 0])])
     m.op(62, [over_v, emit(mut m, 81, f, [over, 1])])
+    # The move to that stone's top, for the end.
+    to_top := emit(mut m, 142, v2, [way, emit(mut m, 61, f, [crest])])
+    m.op(62, [crest, emit(mut m, 81, f, [to_top, 0])])
+    m.op(62, [before, emit(mut m, 81, f, [to_top, 1])])
     # Up to the sun.
     to_sun := emit(mut m, 127, b.v3, [emit(mut m, 12, b.v3, [glsl, 69, dir])])
     high := emit(mut m, 148, f, [n, to_sun])
@@ -3456,7 +3574,12 @@ fn relieved(
     moved := emit(mut m, 80, v2, [emit(mut m, 61, f, [over_u]), emit(mut m, 61, f, [over_v])])
     # OpCompositeInsert is 82.
     still := emit(mut m, 169, f, [sunk, b.zero, code])
-    (emit(mut m, 129, v2, [uv, moved]), emit(mut m, 82, b.v4, [still, mat, 3]))
+    # None of the relief's own shadow lies on the stone that covers a part.
+    shade := emit(mut m, 61, f, [kept])
+    m.op(62, [kept, emit(mut m, 12, f, [glsl, 46, shade, b.one, emit(mut m, 61, f, [cover])])])
+    # Where nothing was followed `before` is still 0.
+    front := emit(mut m, 80, v2, [emit(mut m, 61, f, [crest]), emit(mut m, 61, f, [before])])
+    (emit(mut m, 129, v2, [uv, moved]), emit(mut m, 82, b.v4, [still, mat, 3]), emit(mut m, 129, v2, [uv, front]))
 
 ## Which member of the frame's block the rain's three vectors are
 ## (std.gfx3d.85): after the puddles' and the mirrored frame's.
