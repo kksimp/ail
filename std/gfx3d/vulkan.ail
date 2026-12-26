@@ -838,11 +838,12 @@ pub struct Vulkan
     ## Which of `lit_sets` the frame being drawn uses; -1 for the pipelines
     ## with none of the effects.
     lit_now int = -1
-    ## The pipelines of the soft edges of cut-outs (std.gfx3d.113), made for
-    ## the first frame that draws one: for the set of effects `fringe_mask`,
-    ## a mesh that does not bend and one that does.
-    fringe_pipes List[int] = []
-    fringe_mask int = -1
+    ## The pipelines of the soft edges of cut-outs (std.gfx3d.113), by the
+    ## effects of their set, each a mesh that does not bend and one that does:
+    ## made by `prepare` or the first frame that draws one. And which of them
+    ## the frame being drawn uses.
+    fringe_kept List[LitSet] = []
+    fringe_now int = 0
     ## The height in pixels of the picture being drawn.
     fringe_tall float = 0.0
     ## The set and the place in it of each pipeline the last frame drawn
@@ -1780,7 +1781,9 @@ fn make_rain_pipeline(
     u32_at(a, 136, 0xFFFFFFFF)
     cell := rec(8)
     unsafe
+        began := time.mono_ns()
         check(vkCreateGraphicsPipelines(device, 0, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
+        pipe_made(began)
         vkDestroyShaderModule(device, vs, 0)
         vkDestroyShaderModule(device, fs_module, 0)
     for r in [
@@ -2019,7 +2022,9 @@ fn make_grass_pipeline(
     u32_at(a, 136, 0xFFFFFFFF)
     cell := rec(8)
     unsafe
+        began := time.mono_ns()
         check(vkCreateGraphicsPipelines(device, 0, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
+        pipe_made(began)
         vkDestroyShaderModule(device, vs, 0)
         vkDestroyShaderModule(device, fs_module, 0)
     for r in [
@@ -4594,27 +4599,18 @@ fn Vulkan.back_triangles(mut self, handle int) ! VulkanError
     self.loaded[handle].back_at = to
     self.loaded[handle].back_chunk = chunk
 
-## Makes `fringe_pipes` for the set of effects `mask`.
+## Makes the pipelines of the soft edges for the set of effects `mask`, when
+## they are not there yet, and chooses them for the frame.
 fn Vulkan.fringe_ready(mut self, mask int) ! VulkanError
-    if self.fringe_mask == mask and self.fringe_pipes.len() == 2
-        return
-    made := self.shading()?
-    self.fringe_pipes.clear()
-    for bends in [false, true]
-        self.fringe_pipes.push(
-            make_pipeline(
-                self.device,
-                made.layout,
-                self.render_pass,
-                Kind.Fringe,
-                true,
-                lit: true,
-                bends: bends,
-                glows: self.glows,
-                extras: mask,
-            )?,
-        )
-    self.fringe_mask = mask
+    for i in 0..self.fringe_kept.len()
+        if self.fringe_kept[i].mask == mask
+            self.fringe_now = i
+            return
+    self.sets_ready([], [], [mask])?
+    self.fringe_now = self.fringe_kept.len() - 1
+
+fn Vulkan.fringe_want(self, layout int, mask int, bends bool) Want
+    lit_want(layout, self.render_pass, Kind.Fringe, self.glows, bends: bends, extras: mask)
 
 ## Chooses the lamps' pipelines for `scene`: those with the code of just the
 ## effects it uses. One that is not made yet is stood in for by that of the
@@ -4755,8 +4751,13 @@ fn Vulkan.lit_wanted(self, mut sets List[(int, int)], at int, slot int)
         sets.push((at, slot))
 
 ## Makes the pipelines `set_wanted` named, all at once.
-fn Vulkan.sets_ready(mut self, sets List[(int, int)], cuts List[(Kind, int)]) ! VulkanError
-    if sets.len() + cuts.len() == 0
+fn Vulkan.sets_ready(
+    mut self,
+    sets List[(int, int)],
+    cuts List[(Kind, int)],
+    edges List[int],
+) ! VulkanError
+    if sets.len() + cuts.len() + edges.len() == 0
         return
     made := self.shading()?
     mut wants := List[Want]()
@@ -4764,12 +4765,18 @@ fn Vulkan.sets_ready(mut self, sets List[(int, int)], cuts List[(Kind, int)]) ! 
         wants.push(self.set_want(made.layout, self.lit_sets[one.0].mask, one.1))
     for one in cuts
         wants.push(self.cut_want(made.layout, one.0, one.1))
+    for mask in edges
+        for bends in [false, true]
+            wants.push(self.fringe_want(made.layout, mask, bends))
     pipes := make_pipelines(self.device, wants)?
     for i, one in sets.enumerate()
         self.lit_sets[one.0].pipes[one.1] = pipes[i]
     self.slow_pipes += sets.len()
     for i, one in cuts.enumerate()
         self.cut_put(one.0, one.1, pipes[sets.len() + i])
+    first := sets.len() + cuts.len()
+    for i, mask in edges.enumerate()
+        self.fringe_kept.push(LitSet(mask: mask, pipes: pipes[first + 2 * i..first + 2 * i + 2]))
 
 ## Makes the window overlay's pipeline for a frame of one sample, which a pass
 ## over the frame leaves (std.gfx3d.70), when there is a window and it has
@@ -4840,9 +4847,10 @@ pub fn Vulkan.prepare(mut self, scenes List[gfx3d.Scene], w int, h int) ! Vulkan
     target := self.sized(w, h)?
     mut sets := List[(int, int)]()
     mut cuts := List[(Kind, int)]()
+    mut edges := List[int]()
     for n in 0..scenes.len()
-        self.scene_ready(mut sets, mut cuts, scenes[n], target)?
-    self.sets_ready(sets, cuts)?
+        self.scene_ready(mut sets, mut cuts, mut edges, scenes[n], target)?
+    self.sets_ready(sets, cuts, edges)?
 
 ## `prepare` for one scene, but for its sets of effects, whose pipelines it
 ## adds to `sets` and `cuts`.
@@ -4850,6 +4858,7 @@ fn Vulkan.scene_ready(
     mut self,
     mut sets List[(int, int)],
     mut cuts List[(Kind, int)],
+    mut edges List[int],
     scene gfx3d.Scene,
     target Target,
 ) ! VulkanError
@@ -4873,6 +4882,11 @@ fn Vulkan.scene_ready(
         _ := self.shading()?
     if mask != 0
         self.set_wanted(mut sets, mut cuts, scene, mask)
+    edged := if mask != 0 then mask else LIT_FULL
+    if scene.fringes()
+        and not edges.contains(edged)
+        and not self.fringe_kept.any(|kept| kept.mask == edged)
+        edges.push(edged)
 
 ## Writes the frame's block.
 fn Vulkan.set_lamps(
@@ -5825,7 +5839,7 @@ fn Vulkan.record(
                     to -= 1
                 edges[to] = k
                 depths[to] = far
-            if edges.len() > 0 and self.fringe_pipes.len() == 2
+            if edges.len() > 0 and self.fringe_kept.len() > 0
                 vkCmdPushConstants(cb, layout, 0x11, 0, 128, push)
                 if _ := shade
                     vkCmdBindDescriptorSets(cb, 0, layout, 1, 1, sets, 0, 0)
@@ -5833,7 +5847,11 @@ fn Vulkan.record(
                 for k in edges
                     run := self.planned.main[k]
                     edge_mesh := scene.items[run.item].mesh
-                    vkCmdBindPipeline(cb, 0, self.fringe_pipes[(if run.bends then 1 else 0)])
+                    vkCmdBindPipeline(
+                        cb,
+                        0,
+                        self.fringe_kept[self.fringe_now].pipes[(if run.bends then 1 else 0)],
+                    )
                     i64_at(buffers, 0, self.loaded[edge_mesh].positions)
                     i64_at(buffers, 8, self.loaded[edge_mesh].normals)
                     i64_at(buffers, 16, self.loaded[edge_mesh].uvs)

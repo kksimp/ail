@@ -58,6 +58,17 @@ fn dress(mut scene gfx3d.Scene, what str, stem int, holes int)
         "motion" => scene.motion = gfx3d.Motion()
         "an eye that adapts" => scene.grade = gfx3d.Grade(adapt: gfx3d.Adapt())
         "shafts" => scene.light.shafts = 0.6
+        "soft edges" | "soft edges in fog" | "soft edges, bent" =>
+            scene.finishes = [gfx3d.Finish(fringe: 1.0, near: 1.0)]
+            scene.items[1].finish = 0
+            scene.items[1].texture = holes
+            scene.items[1].cutoff = 0.5
+            if what == "soft edges in fog"
+                scene.fog = gfx3d.Fog(color: 0x8fb4d8, density: 0.05)
+        "rain" => scene.rain = 0.8
+        "contact shadows" => scene.light.contact = 0.4
+        "clouds" => scene.clouds = gfx3d.Clouds(picture: holes)
+        "grass" => scene.grass = [gfx3d.Grass(ground: 0, at: gfx3d.v3(0.0, 0.0, 0.0))]
         "halos" =>
             scene.light.points = [gfx3d.PointLight(at: gfx3d.v3(1.0, 3.0, 1.0), halo: 0.8)]
         "a cone's halo" =>
@@ -73,7 +84,7 @@ fn dress(mut scene gfx3d.Scene, what str, stem int, holes int)
             scene.items[0].gloss = 400.0
             scene.mirror_frame = gfx3d.MirrorFrame()
         _ => scene.light.ambient = 0.3
-    if what == "bent meshes" or what == "bent meshes with shadows"
+    if what == "bent meshes" or what == "bent meshes with shadows" or what == "soft edges, bent"
         scene.items[1].mesh = stem
         scene.items[1].pose = [gfx3d.identity(), turned(0.5)]
 
@@ -315,6 +326,7 @@ fn main() ! render.RenderError | fs.IoError
     holes := r.add_texture(
         image.image(16, 16, bytes.from_list(px)) else return render.RenderError(why: "no picture")
     )
+    _ := r.add_ground(gfx3d.ground([0.0 for _ in 0..81], 9, 16.0))
     mut all := true
     # What stands on others comes after them: a thing made for one is there for the next.
     for what in [
@@ -338,6 +350,13 @@ fn main() ! render.RenderError | fs.IoError
         "bent meshes with shadows",
         "a lamp's shadow",
         "shafts",
+        "contact shadows",
+        "soft edges",
+        "soft edges in fog",
+        "soft edges, bent",
+        "rain",
+        "clouds",
+        "grass",
     ]
         mut scene := gfx3d.scene(
             gfx3d.camera(gfx3d.v3(0.0, 2.5, 7.0), gfx3d.v3(0.0, 0.5, 0.0), 55.0, 16.0 / 9.0),

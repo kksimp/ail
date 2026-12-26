@@ -3097,9 +3097,18 @@ FX_TOLD := FX_FULL - 256
 struct LitSet
     mask int
     ## By `lit_slot`: with cut-outs, solid whole, see-through, veil; the same
-    ## four for meshes that bend; then four for each shader: solid,
+    ## four for meshes that bend; the soft edges of cut-outs (std.gfx3d.113)
+    ## and those of meshes that bend; then four for each shader: solid,
     ## see-through and the two for meshes that bend. 0 where one is not made.
     pipes List[int]
+
+## The first place in a `LitSet` for soft edges, and for a game's shaders.
+FRINGE_SLOT := 8
+OWN_SLOTS := 10
+
+## Where in a `LitSet` the pipeline of a cut-out's soft edge stands.
+fn fringe_slot(bends bool) int
+    FRINGE_SLOT + (if bends then 1 else 0)
 
 ## Where in a `LitSet` the pipeline of `item` stands, with `shaders` known.
 fn lit_slot(item gfx3d.Instance, bends bool, shaders int) int
@@ -3109,7 +3118,7 @@ fn lit_slot(item gfx3d.Instance, bends bool, shaders int) int
         return side + 3
     if at := item.shader
         if at < shaders
-            return 8 + 4 * at + (if bends then 2 else 0) + (if clear then 1 else 0)
+            return OWN_SLOTS + 4 * at + (if bends then 2 else 0) + (if clear then 1 else 0)
     # A solid item with no cut-off throws no pixel away.
     side + (if clear then 2 elif item.cutoff <= 0.0 and item.fade == 0.0 then 1 else 0)
 
@@ -3127,11 +3136,8 @@ pub struct Metal
     pictures_late bool = false
     device int
     queue int
-    ## The pipelines of the soft edges of cut-outs (std.gfx3d.113), made for
-    ## the first frame that draws one: for the effects `fringe_mask`, a mesh
-    ## that does not bend and one that does, and the library of their shader.
-    fringe_psos List[int] = []
-    fringe_mask int = -1
+    ## The library of the soft edges of cut-outs (std.gfx3d.113), made with
+    ## the first pipeline that needs it.
     fringe_lib int = 0
     back_pso int
     depth int
@@ -4003,12 +4009,14 @@ fn grass_pipeline(device int, library int, by_place bool = false) int ! MetalErr
     unsafe
         err := mem.alloc(1, 0)
         err.write(0)
+        began := time.mono_ns()
         pso := msg2(
             device,
             "newRenderPipelineStateWithDescriptor:error:",
             desc,
             address(mem.cast(err, 0.to_u8())),
         )
+        pipe_made(began)
         why := if pso == 0 then error_text(err.read()) else ""
         mem.free(err)
         msg0(desc, "release")
@@ -5283,23 +5291,11 @@ pub fn Metal.add_shader(mut self, code List[int]) ! MetalError
 fn Metal.shader_added(mut self, code List[int]) ! MetalError
     made := libraries(self.device, [shader_source(code)], "std.gfx3d.41")?
     self.paint_libs.push(made[0])
-    first := 8 + 4 * (self.paint_libs.len() - 1)
+    first := OWN_SLOTS + 4 * (self.paint_libs.len() - 1)
     self.build_lit([(0, first), (0, first + 1)]) else err
         _ := self.paint_libs.pop()
         msg0(made[0], "release")
         return err
-
-## Makes `fringe_psos` for the effects `mask`.
-fn Metal.fringe_ready(mut self, mask int) ! MetalError
-    if self.fringe_mask == mask and self.fringe_psos.len() == 2
-        return
-    if self.fringe_lib == 0
-        self.fringe_lib = libraries(self.device, [fringe_source()], "std.gfx3d.113")?[0]
-    self.fringe_psos = make_pipelines(self.device, [
-        Want(library: self.fringe_lib, part: Part.Fringe, bends: bends, effects: dry(mask))
-        for bends in [false, true]
-    ])?
-    self.fringe_mask = mask
 
 ## Where in `lit_sets` the set of `mask` is, added empty when it is new.
 fn Metal.lit_set(mut self, mask int) int
@@ -5316,16 +5312,24 @@ fn dry(mask int) int
 
 ## What the pipeline at `slot` of a `LitSet` of `mask` is made of.
 fn Metal.lit_want(self, mask int, slot int) Want
-    part := slot % 4
-    if slot < 8
+    mut part := slot % 4
+    if slot < FRINGE_SLOT
         return Want(
             library: if part == 1 then self.whole else self.library,
             part: [Part.Cut, Part.Whole, Part.Clear, Part.Veil][part],
             bends: slot >= 4,
             effects: if part == 3 then mask else dry(mask),
         )
+    if slot < OWN_SLOTS
+        return Want(
+            library: self.fringe_lib,
+            part: Part.Fringe,
+            bends: slot == FRINGE_SLOT + 1,
+            effects: dry(mask),
+        )
+    part = (slot - OWN_SLOTS) % 4
     Want(
-        library: self.paint_libs[(slot - 8) / 4],
+        library: self.paint_libs[(slot - OWN_SLOTS) / 4],
         part: if part % 2 == 1 then Part.Clear else Part.Cut,
         bends: part >= 2,
         effects: dry(mask),
@@ -5337,6 +5341,8 @@ fn Metal.lit_lacks(self, at int, slot int) bool
 
 ## Makes the pipelines `wanted`, each a set and a slot in it, at once.
 fn Metal.build_lit(mut self, wanted List[(int, int)]) ! MetalError
+    if self.fringe_lib == 0 and wanted.any(|one| one.1 == FRINGE_SLOT or one.1 == FRINGE_SLOT + 1)
+        self.fringe_lib = libraries(self.device, [fringe_source()], "std.gfx3d.113")?[0]
     mut wants := List[Want]()
     for one in wanted
         wants.push(self.lit_want(self.lit_sets[one.0].mask, one.1))
@@ -5418,10 +5424,15 @@ fn Metal.passes_ready(mut self, scene gfx3d.Scene) ! MetalError
         self.hold_air()?
     if hazy
         self.hold_haze(marched: scene.halo_marches())?
-    if aired or hazy or lens or settling or streaks or scene.occlusion_block(
-        w,
-        h,
-    ) != none or scene.veils_meet() or scene.mirror_frame != none
+    if aired
+        or hazy
+        or lens
+        or settling
+        or streaks
+        or scene.occlusion_block(w, h) != none
+        or scene.veils_meet()
+        or scene.mirror_frame != none
+        or scene.light.contact_walk() > 0.0
         self.hold_creases(half: scene.occlusion_half())?
 
 ## Makes now what the first `w` by `h` frames of each of `scenes` would make:
@@ -5467,6 +5478,9 @@ fn Metal.scene_ready(mut self, mut wanted List[(int, int)], scene gfx3d.Scene) !
         slot := lit_slot(scene.items[k], scene.items[k].pose.len() > 0, self.paint_libs.len())
         if not slots.contains(slot)
             slots.push(slot)
+        edge := fringe_slot(scene.items[k].pose.len() > 0)
+        if scene.fringe_of(k) > 0.0 and not slots.contains(edge)
+            slots.push(edge)
     _ := self.lit_wanted(mut wanted, scene, slots, true)
 
 ## The source of the mesh shaders in which the shader with `code` gives the
@@ -6869,9 +6883,12 @@ fn Metal.run(
         slot := lit_slot(scene.items[plan.main[q].item], plan.main[q].bends, self.paint_libs.len())
         if not kinds.contains(slot)
             kinds.push(slot)
-    self.choose_lit(scene, kinds)?
     if scene.fringes()
-        self.fringe_ready(self.lit_sets[self.lit_now].mask)?
+        for run in plan.main
+            edge := fringe_slot(run.bends)
+            if run.item >= 0 and not kinds.contains(edge) and scene.fringe_of(run.item) > 0.0
+                kinds.push(edge)
+    self.choose_lit(scene, kinds)?
     records, groups := scene.sparks()
     self.hold_sparks(records)?
     if scene.rain_drops() > 0 and self.shower == 0
@@ -7118,7 +7135,7 @@ fn Metal.run(
             bound = unbound()
         # The soft edges of cut-outs (std.gfx3d.113): those items once more,
         # after everything else, the furthest first.
-        if scene.fringes() and self.fringe_psos.len() == 2
+        if scene.fringes()
             mut edges := List[int]()
             mut depths := List[float]()
             for k in 0..plan.main.len()
@@ -7161,7 +7178,7 @@ fn Metal.run(
             for k in edges
                 run := plan.main[k]
                 on := scene.items[run.item].mesh
-                send1(enc, self.hot.pipeline, self.fringe_psos[(if run.bends then 1 else 0)])
+                send1(enc, self.hot.pipeline, self.lit_pipe(fringe_slot(run.bends)))
                 if run.bends and bound.skin != on
                     bound.skin = on
                     send3(enc, self.hot.buffer, self.loaded[on].skin, 0, 6)
