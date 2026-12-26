@@ -26,14 +26,15 @@ enum Server {
                 record(ms: Int(p[1]) ?? 0, rate: Double(p[2]) ?? 44100, ch: Int(p[3]) ?? 1)
             case "open_stream" where p.count >= 3:
                 stream?.close()
+                if fakeMode && !fakePlugged { stream = nil; reply("error no device"); break }
                 stream = OutStream(rate: Double(p[1]) ?? 44100, ch: max(1, Int(p[2]) ?? 1))
                 reply(stream == nil ? "error bad format" : "ok")
             case "write" where stream != nil:
-                if p.count > 1 { stream!.write(Data(base64Encoded: p[1]) ?? Data()) }
-                reply(stream!.status())
+                let took = p.count < 2 || stream!.write(Data(base64Encoded: p[1]) ?? Data())
+                reply(took ? stream!.status() : "error no device")
             case "writef" where stream != nil:
-                if p.count > 1 { stream!.write(Data(base64Encoded: p[1]) ?? Data(), f32: true) }
-                reply(stream!.status())
+                let took = p.count < 2 || stream!.write(Data(base64Encoded: p[1]) ?? Data(), f32: true)
+                reply(took ? stream!.status() : "error no device")
             case "open_input" where p.count >= 3:
                 input?.close()
                 input = nil
@@ -62,6 +63,10 @@ enum Server {
             case "flush" where stream != nil:
                 stream!.flush()
                 reply(stream!.status())
+            case "unplug" where fakeMode, "plug" where fakeMode:
+                fakePlugged = p[0] == "plug"
+                stream?.pretend(fakePlugged)
+                reply("ok")
             case "close_stream" where stream != nil:
                 stream!.close()
                 stream = nil

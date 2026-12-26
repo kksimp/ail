@@ -218,7 +218,9 @@ connected, the default output switched). On a change the host carries on on
 the new output, drops what was queued and zeroes `played` and `buffered`, as
 `stream_flush` does; a program that sees `routes` rise writes again from where
 its own clock had got to. The status line is `played N buffered M routes R delay D` (`std.audio.41`).
-The Linux host reports 0: ALSA's `default` follows the user's output itself.
+On Linux ALSA's `default` follows the user's output itself, so `routes` rises there only when the device
+went away and was opened again. When the output goes away and no other is there, the host keeps running:
+`stream_write` fails with kind `Device` (`no device`), and a later write succeeds once an output is there.
 *(ADR 1620)*
 
 **std.audio.15** — Continuous input, for live meters and pitch: `input_open(mut d,
