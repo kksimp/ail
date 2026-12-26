@@ -538,6 +538,8 @@ fn shade(
     cloudy gfx3d.Texture? = none,
     hair Strands? = none,
     unshaded float = 1.0,
+    over bool = false,
+    behind List[float] = [],
 )(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
     # Light on the far side comes through by the item's `through` (std.gfx3d.55).
@@ -562,11 +564,12 @@ fn shade(
         and item.cutoff <= 0.0
         and item.shade
         # The small shadows the map cannot hold (std.gfx3d.90).
-        near_open = contact_lit(
+        sunward := light.dir.times(-1.0)
+        near_open = if over then contact_lit(glass, behind, at, sunward, facing, start) else contact_lit(
             glass,
             glass_depth,
             at,
-            light.dir.times(-1.0),
+            sunward,
             facing,
             start,
         )
@@ -735,14 +738,24 @@ fn shade(
                 mut back := unit.times(2.0 * unit.dot(sight)).minus(sight)
                 if level
                     back.y = back.y.abs()
-                found, much := marched(
+                reach := glass[16] * unit.dot(sight)
+                found, much := if over then marched(
+                    glass,
+                    glass_px,
+                    behind,
+                    at,
+                    back,
+                    start,
+                    reach,
+                    now: water,
+                ) else marched(
                     glass,
                     glass_px,
                     glass_depth,
                     at,
                     back,
                     start,
-                    glass[16] * unit.dot(sight),
+                    reach,
                     now: water,
                 )
                 if much > 0.0
@@ -1308,6 +1321,10 @@ fn fill_triangle(
     mut tb := b
     mut tc := c
     bedded := if item.sunk() then maps.normals else none
+    veiled := if _ := veil then true else false
+    mirrors := if v := veil then v.mirror else false
+    mirrored_by := if mirrors or not veiled then glass else []
+    ripples_by := if mirrors then water else []
     for y in y0..(y1 + 1).min(h)
         cy := y.to_float() + 0.5
         for x in x0..(x1 + 1).min(w)
@@ -1643,11 +1660,15 @@ fn fill_triangle(
                 around: around,
                 puddle: puddle,
                 pool: pool,
-                glass: (if (if v := veil then v.mirror else true) then glass else []),
-                water: (if (if v := veil then v.mirror else false) then water else []),
+                glass: mirrored_by,
+                water: ripples_by,
                 level: (if v := veil then v.waves != 0.0 else false),
                 glass_px: glass_px,
-                glass_depth: (if veil == none then glass_depth else depth),
+                glass_depth: glass_depth,
+                # A veil mirrors what this frame shows behind it. The list is
+                # passed whole: an `if` would copy it for every pixel.
+                over: veiled,
+                behind: depth,
                 start: gfx3d.shaft_start(x, y),
                 cones: cones,
                 many: many,
