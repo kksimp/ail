@@ -1,0 +1,123 @@
+## Surroundings that show the scene as it is now (std.gfx3d.136): one side is
+## drawn anew at each call, a whole round shows over the next six, and
+## nothing is drawn while nothing in view mirrors it.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn near_to(a int, b int, off int) bool
+    mut worst := 0
+    for part in [16777216, 65536, 256]
+        worst = worst.max((a / part % 256 - b / part % 256).abs())
+    worst <= off
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    at := gfx3d.v3(0.0, 0.0, 0.3)
+    # A mirror on the wall, seen from 3 in front of it, and a red block
+    # behind the eye, 4 wide, whose face stands 8 from the mirror.
+    pane := gfx3d.Instance(
+        mesh: box,
+        at: gfx3d.v3(0.0, 0.0, -0.1),
+        color: 0xffffff,
+        scale: gfx3d.v3(6.0, 6.0, 0.2),
+        metal: 1.0,
+        rough: 0.0,
+    )
+    red := gfx3d.Instance(
+        mesh: box,
+        at: gfx3d.v3(0.0, 0.0, 10.0),
+        color: 0xc02010,
+        scale: gfx3d.v3(4.0, 4.0, 4.0),
+    )
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 0.0, 3.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0),
+        [pane, red],
+        0x204060,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 1.0, diffuse: 0.0)
+    street := r.add_live_environment(size: 32)
+    scene.reflections = street
+    dark := r.render(scene, 64, 64)?
+    print("before the first call the mirror is {dark.pixel(32, 32).to_hex()}")
+    print("the first call draws: {r.refresh_environment(street, scene, at)?}")
+    # The line of sight that meets the pane x from its middle leaves it as
+    # (x, 0, 3), so the block's edge shows at x = 3 * 2 / 8, 14 pixels from
+    # the picture's middle.
+    first := r.render(scene, 64, 64)?
+    print("the block behind the eye {first.pixel(40, 32).to_hex()}, beside it {first.pixel(54, 32).to_hex()}")
+    # It moves up and to the right of the eye: the mirror shows it there.
+    scene.items[1].at = gfx3d.v3(4.0, 4.0, 10.0)
+    _ := r.refresh_environment(street, scene, at, cut: true)?
+    moved := r.render(scene, 64, 64)?
+    print("moved, with cut: middle {moved.pixel(28, 36).to_hex()}, up and right {moved.pixel(60, 4).to_hex()}")
+    scene.items[1].at = gfx3d.v3(0.0, 0.0, 10.0)
+    _ := r.refresh_environment(street, scene, at, cut: true)?
+    # The block leaves: six calls draw the round without it, six more fade.
+    was := scene
+    scene.items = [pane]
+    for call in 1..13
+        _ := r.refresh_environment(street, scene, at)?
+        if call % 3 == 0
+            now := r.render(scene, 64, 64)?
+            print("{call} calls after it left {now.pixel(32, 32).to_hex()}")
+    # A round is seen from where it began.
+    _ := r.refresh_environment(street, was, at, cut: true)?
+    # Under a grade the mirror shows what a straight look does: the exposure
+    # and the tone act once, also for a block brighter than white.
+    for tone in [gfx3d.Tone.Clamp, gfx3d.Tone.Reinhard, gfx3d.Tone.Filmic]
+        mut graded := was
+        graded.items[1].glow = 3.0
+        graded.grade = gfx3d.Grade(exposure: 1.7, tone: tone)
+        _ := r.refresh_environment(street, graded, at, cut: true)?
+        seen := r.render(graded, 64, 64)?.pixel(32, 32)
+        graded.camera = gfx3d.camera(gfx3d.v3(0.0, 0.0, 3.0), gfx3d.v3(0.0, 0.0, 9.0), 60.0, 1.0)
+        straight := r.render(graded, 64, 64)?.pixel(32, 32)
+        print("graded: like a straight look {near_to(seen, straight, 6)}")
+    # Wholly farther than `reach` or nearer than `near` nothing is drawn.
+    _ := r.refresh_environment(street, was, at, reach: 5.0, cut: true)?
+    print("the block past the reach {r.render(was, 64, 64)?.pixel(32, 32).to_hex()}")
+    _ := r.refresh_environment(street, was, at, near: 12.0, cut: true)?
+    print("nearer than near {r.render(was, 64, 64)?.pixel(32, 32).to_hex()}")
+    # Nothing is drawn when the frame shows nothing shiny, or from afar.
+    mut plain := was
+    plain.items = [red]
+    print("nothing shiny: {r.refresh_environment(street, plain, at)?}")
+    mut away := was
+    away.camera = gfx3d.camera(gfx3d.v3(0.0, 0.0, 7.0), gfx3d.v3(0.0, 0.0, 9.0), 60.0, 1.0)
+    print("the mirror behind the eye: {r.refresh_environment(street, away, at)?}")
+    away.camera = gfx3d.camera(gfx3d.v3(0.0, 0.0, 90.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+    print("90 away: {r.refresh_environment(street, away, at)?}, with a reach of 100 {r.refresh_environment(street, away, at, reach: 100.0)?}")
+    # What the renderer keeps of a frame for the next is left alone: with and
+    # without a call between, the second frame is the same.
+    mut shots := List[image.Image]()
+    for way in 0..3
+        mut other := render.software()
+        _ := other.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+        around := other.add_live_environment(size: 8)
+        mut wet := was
+        wet.reflections = around
+        wet.items.push(gfx3d.Instance(
+            mesh: box,
+            at: gfx3d.v3(0.8, 0.0, 0.7),
+            color: 0x30a040,
+            scale: gfx3d.v3(1.0, 1.0, 0.1),
+        ))
+        if way < 2
+            wet.mirror_frame = gfx3d.MirrorFrame()
+        wet.smoothing = gfx3d.Smoothing()
+        _ := other.refresh_environment(around, wet, at)?
+        _ := other.render(wet, 32, 32)?
+        if way == 1
+            _ := other.refresh_environment(around, wet, at)?
+        shots.push(other.render(wet, 32, 32)?)
+    print("the frame before is kept: {shots[0].pixels == shots[1].pixels}, and it shows: {shots[0].pixels != shots[2].pixels}")
+    _ := r.refresh_environment(7, was, at) else err
+        print(err.why)
+        false
+    r.remove_texture(street)?
+    _ := r.refresh_environment(street, was, at) else err
+        print(err.why)
+        false

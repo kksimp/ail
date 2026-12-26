@@ -2274,7 +2274,7 @@ fn Vulkan.upload(mut self, tex gfx3d.Texture)(int, List[int]) ! VulkanError
     for r in [pool_size, pool_info, layouts, alloc, image_info, write]
         release(r)
     cube := if tex.cube then 1 else 0
-    (set, [handle, memory, view, pool, w, h, count, tex.anisotropy, slices, cube, tex.blurriest()])
+    (set, [handle, memory, view, pool, w, h, count, tex.anisotropy, slices, cube, (tex.last_copy() * 2.0).to_int()])
 
 fn white_pixel() image.Image
     image.Image(width: 1, height: 1, pixels: bytes.from_list([255.to_u8() for _ in 0..4]))
@@ -2337,6 +2337,7 @@ pub fn Vulkan.replace_texture(mut self, handle int, tex gfx3d.Texture) ! VulkanE
     if old[4] == size.width and old[5] == size.height and old[6] == tex.levels.len()
         if old[7] == tex.anisotropy and old[8] == 1 + tex.more.len() and (old[9] == 1) == tex.cube
             self.fill(old[0], tex, 5)?
+            self.held[at][10] = (tex.last_copy() * 2.0).to_int()
             return
     set, held := self.upload(tex)?
     self.textures[at] = set
@@ -3497,7 +3498,7 @@ fn Vulkan.set_lamps(
     mut view := self.sky_blank
     if t := scene.mirrored()
         if t >= 0 and t + 1 < self.held.len() and self.held[t + 1][9] == 1
-            last = self.held[t + 1][10].to_float()
+            last = self.held[t + 1][10].to_float() * 0.5
             view = self.held[t + 1][2]
     f32_at(at, 1312, last)
     # What the sky shows stays `environment`, at binding 6 (std.gfx3d.57).

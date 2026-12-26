@@ -535,6 +535,9 @@ pub struct Texture
     ## Whether the six pictures are the sides of a cube around the scene
     ## (std.gfx3d.50), not layers.
     pub cube bool = false
+    ## Whether the pictures hold up to `LIVE_RANGE` times the light of white
+    ## (std.gfx3d.136).
+    pub bright bool = false
 
 ## What is wrong with a texture not made by this module, or `none`
 ## (std.gfx3d.51): it has a picture of at most `TEXTURE_SIZE` a side, each size
@@ -604,6 +607,84 @@ pub fn cube_camera(at Vec3, side int, near float = 0.1, far float = 1000.0) Came
         _ => v3(0.0, 1.0, 0.0)
     Camera(view_proj: perspective(90.0, 1.0, near, far).mul(look_at(at, at.plus(towards), up)))
 
+## How many sides a live environment has, and so how many calls of
+## `renderer.refresh_environment` draw it anew (std.gfx3d.136).
+pub LIVE_SIDES := 6
+
+## How many times the light of white a live environment holds in a graded
+## scene, so that a lamp in a car's paint keeps its color and its strength,
+## and what that makes of a screen value: its 1 / 2.2th power.
+pub LIVE_RANGE := 8.0
+pub LIVE_SCALE := 2.5733295
+
+## The color `0xRRGGBB` as a picture that holds `LIVE_RANGE` has it.
+fn dimmed(color int) int
+    mut out := 0
+    for part in [65536, 256, 1]
+        out += ((color / part % 256).to_float() / LIVE_SCALE + 0.5).to_int() * part
+    out
+
+## The scene as side `side` of a live environment around `at` shows it
+## (std.gfx3d.136), with `items` in place of its own: seen by `cube_camera`,
+## holding, for a graded scene, light from before the exposure and the tone,
+## `LIVE_RANGE` times as dark: the frame that mirrors it adds the three. What is named here is what a side has: shiny things in it
+## mirror `environment`, never the live one, and the shadows of the sun have
+## hard edges.
+pub fn Scene.live_side(self, items List[Instance], at Vec3, side int, near float, reach float) Scene
+    requires side >= 0 and side < LIVE_SIDES
+    requires near > 0.0 and reach > near
+    mut out := Scene(
+        camera: cube_camera(at, side, near: near, far: reach.max(1000.0)),
+        items: items,
+        light: self.light,
+        background: self.background,
+        fog: self.fog,
+        veils: self.veils,
+        wetness: self.wetness,
+        environment: self.environment,
+        sky: self.sky,
+        time: self.time,
+        params: self.params,
+        wind: self.wind,
+    )
+    out.light.shafts = 0.0
+    out.light.shadow_steps = 1
+    if self.grade != none
+        out.grade = Grade(exposure: 1.0 / LIVE_RANGE, tone: Tone.Clamp)
+        # What is added as it stands (std.gfx3d.38, .39, .59).
+        out.background = dimmed(self.background)
+        if air := self.fog
+            mut thin := air
+            thin.color = dimmed(air.color)
+            out.fog = thin
+        for i in 0..out.light.points.len()
+            out.light.points[i].halo = out.light.points[i].halo / LIVE_SCALE
+    out
+
+## Whether `item` mirrors the scene's surroundings or takes light from them
+## (std.gfx3d.48, .60, .81), so that a live environment shows on it. A custom
+## shader may, so it counts.
+pub fn Scene.shows_around(self, item Instance) bool
+    if item.alpha <= 0.0
+        return false
+    self.light.bounce > 0.0
+        or item.material()
+        or item.shader != none
+        or (self.light.mirror > 0.0 and (item.shine > 0.0 or self.wetness > 0.0 or item.roughness != none))
+
+## `from` with the share `much` of the way to `to` gone, for each value of two
+## pictures of one size: a live environment on its way to the round drawn
+## last (std.gfx3d.136).
+pub fn mixed_picture(from image.Image, to image.Image, much float) image.Image
+    requires from.width == to.width and from.height == to.height
+    mut out := List[u8]()
+    out.reserve(from.pixels.len())
+    for k in 0..from.pixels.len()
+        a := from.pixels[k].to_int().to_float()
+        b := to.pixels[k].to_int().to_float()
+        out.push((a + (b - a) * much + 0.5).to_int().max(0).min(255).to_u8())
+    image.Image(width: from.width, height: from.height, pixels: bytes.from_list(out))
+
 ## The smallest copy of an environment that is mirrored: the last one at least
 ## four pixels wide, so that its sides blend alike on every renderer.
 pub fn Texture.blurriest(self) int
@@ -612,6 +693,11 @@ pub fn Texture.blurriest(self) int
         if level.width >= 4
             last = k
     last
+
+## `blurriest` as a GPU's frame block takes it: a half more when the pictures
+## hold `LIVE_RANGE` (std.gfx3d.136).
+pub fn Texture.last_copy(self) float
+    self.blurriest().to_float() + (if self.bright then 0.5 else 0.0)
 
 ## Which copy of an environment with `last` as its blurriest a surface of that
 ## `gloss` mirrors: 0, the sharpest, from a gloss of 64 (std.gfx3d.50).
