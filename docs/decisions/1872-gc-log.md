@@ -1,0 +1,43 @@
+# 1872. `AIL_GC_LOG=1` prints what each stop of the collector spent its time on
+
+- **Status:** Accepted
+- **Date:** 2026-12-26
+- **Decided by:** AI (delegated, ADR 0076)
+- **Topic:** 23 — Compiler architecture
+- **Spec rules:** none new (`AIL_GC_LOG` is listed in `mem.tune.1`'s table)
+- **Builds on:** [ADR 1541](1541-low-pause-collector.md) (low-pause collector), [ADR 1397](1397-std-gc-hint-and-stats.md) (`gc.stats()`), [ADR 1765](1765-low-pause-sweep-beside-the-program.md) (sweep beside the program)
+
+## Context
+
+A game saw stops of 5 to 14 ms and could not tell which phase they were. `gc.stats()` counts stops only as a sum
+and a longest, and `AIL_GC_STATS` lists what is live. `gc.stats()` once a frame also changes what it measures: it
+finishes a sweep that is still owed (ADR 1540) before it answers.
+
+## Decision
+
+With `AIL_GC_LOG=1` in the environment the runtime writes one line to standard error after each stop, once the
+threads run again:
+
+```
+gc stop: start at 8123456.120 took 0.310 ms: wait 0.021, caches 0.004, owed sweep 0.090, roots 0.180, resume 0.015; swept by allocating threads since the last end 0.400
+gc stop: end at 8123501.700 took 5.420 ms: wait 0.018, caches 0.006, mark 0.110, sweep 5.270, resume 0.016; mark ran 45.270, by allocating threads 0.000, MB allocated meanwhile 21; live MB 1033
+```
+
+- `at` is the clock of `time.mono_ns()` in milliseconds, so a line can be matched with the program's own frames.
+- The kinds: `start` and `end` of a low-pause mark; `look`, a stop that wanted to end the mark and found more than a
+  slice left; `share`, a stop that handed marking work to idle threads; `whole`, a collection in one stop.
+- The phases: `wait` until every thread is parked, `caches` handed back, `owed sweep` of the collection before,
+  `roots`, `mark`, `check` (`AIL_GC_VERIFY`, `AIL_GC_STATS`), `sweep`, and `resume`. A phase under a microsecond is left out.
+- What a stop does not show and a frame still pays: the time threads that allocate spent marking and sweeping between the stops.
+- `at its limit` means the allocation reached the mark's hard limit, so the stop marked what was left.
+
+Off, a stop costs a load and a branch for each phase, and an allocation's own slice of marking or sweeping one more.
+No code the compiler emits changes.
+
+The line is an aid for people, not an interface: its words may change with the collector.
+
+## Rejected alternatives
+
+- **More keys in `gc.stats()`:** sums and maxima do not say which stop was long, and reading them often changes the sweep.
+- **A table at the program's end:** a game is often closed by its window, and a line at the time of the stop can be matched with a frame.
+- **Writing inside the stop:** the write would be part of what it measures.
