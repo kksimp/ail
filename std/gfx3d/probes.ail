@@ -415,6 +415,8 @@ BLEND := 0.3
 ## A probe sees another when what its map holds that way is at least this much
 ## of the way there.
 OPEN := 0.9
+## A surface's way this much along one of the grid's is flat across it.
+FLAT := 0.999
 
 ## Boxes of probes and what each one has gathered.
 pub struct Probes
@@ -445,10 +447,10 @@ pub struct Probes
     later List[int] = []
     later_next int = 0
     refining List[bool]
-    ## By the probe at its low corner, whether a cell is clean: its eight probes
-    ## are traced and see one another, so nothing stands between them and a
-    ## place in it takes their light by nearness alone.
-    clean List[bool]
+    ## By the probe at its low corner, what of a cell is clean: traced probes
+    ## that see one another, with nothing between them. 1 for all eight, and
+    ## `2 << side` for the four on one side of it (-x, +x, -y, +y, -z, +z).
+    clean List[int]
 
 ## Probes in `grids`, none traced yet: all wait.
 pub fn probes(grids List[Grid]) Probes
@@ -469,7 +471,7 @@ pub fn probes(grids List[Grid]) Probes
         passes: [0 for _ in 0..total],
         times: [0 for _ in 0..total],
         refining: [false for _ in 0..total],
-        clean: [false for _ in 0..total],
+        clean: [0 for _ in 0..total],
     )
 
 pub fn Probes.len(self) int
@@ -987,31 +989,42 @@ fn Probes.mark(mut self, moved List[int])
                 or y > (g.ny - 2).max(0)
                 or z > (g.nz - 2).max(0)
                 continue
-            self.clean[self.starts[b] + x + g.nx * (y + g.ny * z)] = self.open_cell(b, x, y, z)
+            self.clean[self.starts[b] + x + g.nx * (y + g.ny * z)] = self.open_sides(b, x, y, z)
 
-## Whether each of the eight probes of the cell at `x`, `y`, `z` of box `b` is
-## traced and sees the other seven.
-fn Probes.open_cell(self, b int, x int, y int, z int) bool
+## What of the cell at `x`, `y`, `z` of box `b` is clean, as `clean` counts it.
+fn Probes.open_sides(self, b int, x int, y int, z int) int
     g := self.grids[b]
-    mut ids := List[int]()
-    for corner in 0..8
-        i := (x + corner % 2).min(g.nx - 1)
-        j := (y + corner / 2 % 2).min(g.ny - 1)
-        k := (z + corner / 4).min(g.nz - 1)
-        n := self.starts[b] + i + g.nx * (j + g.ny * k)
-        if not (self.shown[n * FLOATS + FLOATS - 1] > 0.0)
-            return false
-        ids.push(n)
-    for from in ids
-        for to in ids
-            way_ := g.at(to - self.starts[b]).minus(g.at(from - self.starts[b]))
-            far := way_.length()
-            if far <= 0.0
-                continue
-            mean, _ := self.seen_along(from * FLOATS + 18, way_.times(1.0 / far))
-            if mean < far * OPEN
-                return false
-    true
+    # For each corner the corners it is traced and sees, a bit each.
+    mut seen := List[int]()
+    for c in 0..8
+        from := self.starts[b]
+            + (x + c % 2).min(g.nx - 1)
+            + g.nx * ((y + c / 2 % 2).min(g.ny - 1) + g.ny * (z + c / 4).min(g.nz - 1))
+        mut bits := 0
+        if self.shown[from * FLOATS + FLOATS - 1] > 0.0
+            for d in 0..8
+                to := self.starts[b]
+                    + (x + d % 2).min(g.nx - 1)
+                    + g.nx * ((y + d / 2 % 2).min(g.ny - 1) + g.ny * (z + d / 4).min(g.nz - 1))
+                way_ := g.at(to - self.starts[b]).minus(g.at(from - self.starts[b]))
+                far := way_.length()
+                if far <= 0.0
+                    bits = bits | (1 << d)
+                    continue
+                mean, _ := self.seen_along(from * FLOATS + 18, way_.times(1.0 / far))
+                if mean >= far * OPEN
+                    bits = bits | (1 << d)
+        seen.push(bits)
+    mut out := 0
+    # The corners of the whole cell, then of each of its sides.
+    for k, four in [255, 0x55, 0xaa, 0x33, 0xcc, 0x0f, 0xf0].enumerate()
+        mut all := true
+        for c in 0..8
+            if (four & (1 << c)) != 0 and (seen[c] & four) != four
+                all = false
+        if all
+            out = out | (1 << k)
+    out
 
 ## Whether the boxes fit in one picture of a graphics card (`sampled`).
 fn Probes.fits(self) bool
@@ -1094,7 +1107,33 @@ fn Probes.from_box(self, box int, p gfx3d.Vec3, n gfx3d.Vec3, whole bool)(gfx3d.
     mut total := 0.0
     mut ripe := 0.0
     mut best := 0.0
-    if self.clean[self.starts[box] + x0 + g.nx * (y0 + g.ny * z0)]
+    flags := self.clean[self.starts[box] + x0 + g.nx * (y0 + g.ny * z0)]
+    mut blended := (flags & 1) != 0
+    mut ux := tx
+    mut uy := ty
+    mut uz := tz
+    if not blended
+        # A flat face across one way, with the probes on the far side of it
+        # well behind and those in front seeing one another: the front four.
+        if n.x.abs() > FLAT and g.nx > 1
+            up := n.x > 0.0
+            back := g.origin.x + (x0 + (if up then 0 else 1)).to_float() * step.x
+            if (back - p.x) * n.x <= -0.15 * least and (flags & (2 << (if up then 1 else 0))) != 0
+                blended = true
+                ux = if up then 1.0 else 0.0
+        elif n.y.abs() > FLAT and g.ny > 1
+            up := n.y > 0.0
+            back := g.origin.y + (y0 + (if up then 0 else 1)).to_float() * step.y
+            if (back - p.y) * n.y <= -0.15 * least and (flags & (2 << (if up then 3 else 2))) != 0
+                blended = true
+                uy = if up then 1.0 else 0.0
+        elif n.z.abs() > FLAT and g.nz > 1
+            up := n.z > 0.0
+            back := g.origin.z + (z0 + (if up then 0 else 1)).to_float() * step.z
+            if (back - p.z) * n.z <= -0.15 * least and (flags & (2 << (if up then 5 else 4))) != 0
+                blended = true
+                uz = if up then 1.0 else 0.0
+    if blended
         # Nothing stands between the probes: their light by nearness alone,
         # which a graphics card's sampler works out in one read for each side
         # of the surface's way.
@@ -1103,9 +1142,9 @@ fn Probes.from_box(self, box int, p gfx3d.Vec3, n gfx3d.Vec3, whole bool)(gfx3d.
             j := (y0 + corner / 2 % 2).min(g.ny - 1)
             k := (z0 + corner / 4).min(g.nz - 1)
             at := (self.starts[box] + i + g.nx * (j + g.ny * k)) * FLOATS
-            w := (if corner % 2 == 1 then tx else 1.0 - tx)
-                * (if corner / 2 % 2 == 1 then ty else 1.0 - ty)
-                * (if corner / 4 == 1 then tz else 1.0 - tz)
+            w := (if corner % 2 == 1 then ux else 1.0 - ux)
+                * (if corner / 2 % 2 == 1 then uy else 1.0 - uy)
+                * (if corner / 4 == 1 then uz else 1.0 - uz)
             total += w
             w2 := w * (if whole then 1.0 else self.shown[at + FLOATS - 1].max(0.0))
             ripe += w2
@@ -1223,7 +1262,7 @@ pub fn Probes.packed(self) List[float]
         for side in 0..6
             for c in 0..3
                 out.push(self.shown[at + side * 3 + c])
-            out.push(if side == 1 then (if self.clean[n] then 1.0 else 0.0) else self.shown[at + FLOATS - 1])
+            out.push(if side == 1 then self.clean[n].to_float() else self.shown[at + FLOATS - 1])
         for t in 0..SEE * SEE * 2
             out.push(self.shown[at + 18 + t])
     out

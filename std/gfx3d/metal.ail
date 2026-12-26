@@ -364,10 +364,24 @@ SHADERS := """
         // A clean cell, with nothing between its probes: the sampler blends
         // the eight by nearness, one read for each side of the way.
         int low = 13 + (int(o4.w) + int(first.x + counts.x * (first.y + counts.y * first.z))) * 38;
-        if (pr[low + 1].w > 0.5) \{
+        int flags = int(pr[low + 1].w);
+        bool near = (flags & 1) != 0;
+        float3 g = min(max(fr, float3(0.0)), counts - 1.0);
+        // Else a flat face across one way, the probes behind it well behind
+        // and those in front seeing one another: the front four.
+        for (int a = 0; a < 3 && !near; a++) \{
+            if (abs(n[a]) <= 0.999 || counts[a] < 2.0) continue;
+            int up = n[a] > 0.0 ? 1 : 0;
+            float back = o4[a] + (first[a] + float(1 - up)) * g4[a];
+            if ((back - p[a]) * n[a] <= -0.15 * least && (flags & (2 << (2 * a + up))) != 0) \{
+                near = true;
+                g[a] = first[a] + float(up);
+            }
+        }
+        if (near) \{
             constexpr sampler blend(filter::linear, address::clamp_to_edge);
             float3 size = pr[0].yzw;
-            float3 at3 = min(max(fr, float3(0.0)), counts - 1.0) + float3(0.5, 0.5, 0.5 + pr[3 + 3 * b].w);
+            float3 at3 = g + float3(0.5, 0.5, 0.5 + pr[3 + 3 * b].w);
             float3 uvw = at3 / size;
             float wide = counts.x / size.x;
             float3 k = n * n;

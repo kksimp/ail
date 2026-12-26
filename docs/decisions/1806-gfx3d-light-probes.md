@@ -30,6 +30,9 @@ names them.
   of 16-bit floats in three reads. The other cells weigh each probe by facing
   and by what stands between, and do not read a probe behind the surface. The
   two ways differ by at most 3 of 255 in the test room.
+  A flat wall, floor or ceiling along the grid, with the probes on its far side
+  well behind it and the four in front seeing one another, is sampled the same
+  way from those four.
 - `probes.inside(lo, hi, spacing)` lays the grid inside a room, which leaves
   most cells clean (91 pixels in 100 of the test room, against 40 with the outer
   probes past its walls).

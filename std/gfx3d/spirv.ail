@@ -6244,7 +6244,7 @@ fn declare_probed(mut m Module, b Base, r Probed)
     m.op(32, [r.pic[2], 0, r.pic[1]])
     m.op(59, [r.pic[2], r.pic[3], 0])
     for i, v in [
-        0.3, 1.5, 0.5, 0.05, 0.15, 0.000001, 1.0e-12, 0.0001, 0.02, 0.2, 25.0, 0.001, 8.0, 7.0, 6.0,
+        0.3, 1.5, 0.5, 0.05, 0.15, 0.999, 1.0e-12, 0.0001, 0.02, 0.2, 25.0, 0.001, 8.0, 7.0, 6.0,
         2.0,
     ].enumerate()
         m.op(43, [b.float_t, r.c[i], float_bits32(v)])
@@ -6446,9 +6446,42 @@ fn probed_function(mut m Module, b Base, d Depth, r Probed, glsl int)
     nearby := m.id()
     every := m.id()
     joined := m.id()
-    clean := s.more(mut m, flag, c[2])
+    # OpBitwiseAnd 199, OpShiftLeftLogical 196, OpINotEqual 171, OpLogicalAnd
+    # 167, OpLogicalOr 166, OpLogicalNot 168.
+    flags := s.whole(mut m, flag)
+    whole_ := emit(mut m, 171, d.bool_t, [emit(mut m, 199, b.int_t, [flags, b.c1]), b.c0])
+    mut blended := whole_
+    mut g := List[int]()
+    # Else a flat face across one way, the probes behind it well behind and
+    # those in front seeing one another: the front four.
+    for a in 0..3
+        up := s.more(mut m, nor[a], b.zero)
+        upf := s.pick(mut m, up, b.one, b.zero)
+        upi := emit(mut m, 169, b.int_t, [up, b.c1, b.c0])
+        back := s.add(mut m, origin[a], s.mul(
+            mut m,
+            s.add(mut m, first_[a], s.sub(mut m, b.one, upf)),
+            spacing[a],
+        ))
+        behind := emit(mut m, 188, d.bool_t, [
+            s.mul(mut m, s.sub(mut m, back, pos[a]), nor[a]),
+            emit(mut m, 127, b.float_t, [s.mul(mut m, c[4], least)]),
+        ])
+        at_bit := emit(mut m, 196, b.int_t, [b.c2, s.iadd(mut m, [b.c0, b.c2, b.c4][a], upi)])
+        open_ := emit(mut m, 171, d.bool_t, [emit(mut m, 199, b.int_t, [flags, at_bit]), b.c0])
+        mut side := s.more(mut m, s.abs(mut m, nor[a]), c[5])
+        for test in [
+            s.more(mut m, count[a], b.one),
+            behind,
+            open_,
+            emit(mut m, 168, d.bool_t, [whole_]),
+        ]
+            side = emit(mut m, 167, d.bool_t, [side, test])
+        blended = emit(mut m, 166, d.bool_t, [blended, side])
+        held := s.min(mut m, s.max(mut m, fr[a], b.zero), s.sub(mut m, count[a], b.one))
+        g.push(s.pick(mut m, side, s.add(mut m, first_[a], upf), held))
     m.op(247, [joined, 0])
-    m.op(250, [clean, nearby, every])
+    m.op(250, [blended, nearby, every])
     m.op(248, [nearby])
     head4 := s.read(mut m, b.c0)
     deep := s.part(mut m, n4, 3)
@@ -6456,8 +6489,7 @@ fn probed_function(mut m Module, b Base, d Depth, r Probed, glsl int)
     mut size := List[int]()
     for a in 0..3
         size.push(s.part(mut m, head4, a + 1))
-        g := s.min(mut m, s.max(mut m, fr[a], b.zero), s.sub(mut m, count[a], b.one))
-        mut half_ := s.add(mut m, g, c[2])
+        mut half_ := s.add(mut m, g[a], c[2])
         if a == 2
             half_ = s.add(mut m, half_, deep)
         uvw.push(s.div(mut m, half_, size[a]))

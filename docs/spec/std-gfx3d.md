@@ -2331,7 +2331,9 @@ spacing, nx, ny, nz)` is a box of evenly spaced probes and `probes(grids)` the
 probes of at most 4 boxes. `inside(lo, hi, spacing)` is the box for the room
 whose air lies from `lo` to `hi`, its outer probes a quarter of `spacing` inside
 the walls. A cell whose eight probes are traced and see one another takes their
-light by nearness alone; elsewhere each probe also counts by whether the surface
+light by nearness alone, and so does a flat face along the grid from the four
+probes in front of it when the other four are behind it and those four see one
+another; elsewhere each probe also counts by whether the surface
 faces it and whether something stands between. `world(meshes, scene)` is what their rays meet: the
 scene's items that are not see-through, posed or swaying; build it again when
 one of them moves. `fill(world, scene, most)` traces up to `most` waiting
