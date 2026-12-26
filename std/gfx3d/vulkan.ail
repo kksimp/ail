@@ -1012,6 +1012,9 @@ pub struct Vulkan
     ## cut-outs: the same effects, and a shader that throws no pixel away. -1
     ## for the pipelines made with the shading.
     lit_bare int = -1
+    ## The set for the items that wear a finish: both others are without
+    ## `LIT_WORN`. The same as `lit_now` when nothing wears one.
+    lit_worn int = -1
     ## The cut-outs' depth pass (std.gfx3d.25): its pipeline, the pipeline that
     ## colors after it and the effects that one was made for,
     ## 0 and -1 before a frame needed them. `cut_first` is -1 to choose by the
@@ -2743,11 +2746,13 @@ fn Vulkan.slow_report(mut self, meshes_before int)
     self.slow_pause = stats["pause_us"]
     self.slow_backs = 0
     self.slow_pipes = 0
-    self.slow_mask = if self.lit_now >= 0 then self.lit_sets[self.lit_now].mask else 0
+    self.slow_mask = if self.lit_worn >= 0 then self.lit_sets[self.lit_worn].mask else 0
     if self.lit_now >= 0
         self.lit_sets[self.lit_now].drawn = true
     if self.lit_bare >= 0
         self.lit_sets[self.lit_bare].drawn = true
+    if self.lit_worn >= 0
+        self.lit_sets[self.lit_worn].drawn = true
     self.slow_cast_was = self.slow_cast
     self.slow_squares_was = self.slow_squares
     self.slow_end = time.mono_ns()
@@ -2759,8 +2764,8 @@ fn Vulkan.slow_report(mut self, meshes_before int)
 ## GPU's time for each pass (off screen of this frame, in a window of the frame
 ## before, which is the last one measured).
 fn Vulkan.slow_effects(self) str
-    mask := if self.lit_now >= 0 then self.lit_sets[self.lit_now].mask else 0
-    mut first := false
+    mask := if self.lit_worn >= 0 then self.lit_sets[self.lit_worn].mask else 0
+    mut first := self.lit_worn >= 0 and not self.lit_sets[self.lit_worn].drawn
     if self.lit_now >= 0 and not self.lit_sets[self.lit_now].drawn
         first = true
     if self.lit_bare >= 0 and not self.lit_sets[self.lit_bare].drawn
@@ -5044,6 +5049,15 @@ LIT_FULL := gfx3d.EXTRA_LAWN
     + gfx3d.EXTRA_SNOW
     + gfx3d.EXTRA_FINE
 
+## The effects only an item with a finish of its own shows (std.gfx3d.117,
+## `gfx3d.Scene.finished`): what wears none draws by sets without them.
+LIT_WORN := gfx3d.EXTRA_FINISH + gfx3d.EXTRA_STRAND + gfx3d.EXTRA_FINE + gfx3d.EXTRA_BEADS
+
+## `mask` for the items that wear no finish: the same when nothing is left.
+fn unworn(mask int) int
+    left := mask - (mask & LIT_WORN)
+    if left == 0 then mask else left
+
 ## The effects of `mask` that this device has the bindings for.
 fn Vulkan.able(self, mask int) int
     if self.fines then mask else mask - (mask & gfx3d.EXTRA_FINE)
@@ -5151,7 +5165,7 @@ fn Vulkan.item_slot(self, scene gfx3d.Scene, k int, bends bool) int
 ## Finds what stands in for the pipelines this frame's items lack in the sets
 ## `at` and `bare`, once `prepare` was called and there may be no set with
 ## every effect. What nothing stands in for is made now; whether there was any.
-fn Vulkan.lend(mut self, scene gfx3d.Scene, at int, bare int) bool ! VulkanError
+fn Vulkan.lend(mut self, scene gfx3d.Scene, at int, bare int, worn int) bool ! VulkanError
     mut needs := List[(int, int)]()
     for q in 0..self.planned[0].main.len()
         k := self.planned[0].main[q].item
@@ -5161,7 +5175,10 @@ fn Vulkan.lend(mut self, scene gfx3d.Scene, at int, bare int) bool ! VulkanError
             if scene.items[k].veil != none
                 continue
             holes := scene.items[k].cutoff > 0.0 or scene.items[k].fade != 0.0
-            need = (if holes then at else bare, self.item_slot(scene, k, self.planned[0].main[q].bends))
+            mut set := if holes then at else bare
+            if worn != at and scene.finished(scene.items[k])
+                set = worn
+            need = (set, self.item_slot(scene, k, self.planned[0].main[q].bends))
         if need.0 >= 0 and not needs.contains(need)
             needs.push(need)
     mut lacks := Lacks()
@@ -5231,7 +5248,7 @@ fn Vulkan.cut_many(self, scene gfx3d.Scene) bool
         if run.item >= 0 and scene.items[run.item].cutoff > 0.0 and cut_plain(
             scene.items[run.item],
             run,
-        )
+        ) and (self.lit_worn == self.lit_now or not scene.finished(scene.items[run.item]))
             count += run.count
             if count >= CUT_FIRST_FROM
                 return true
@@ -5256,7 +5273,7 @@ fn Vulkan.cut_ready(mut self, scene gfx3d.Scene) ! VulkanError
         if run.item < 0 or scene.items[run.item].cutoff <= 0.0 or not cut_plain(
             scene.items[run.item],
             run,
-        )
+        ) or (self.lit_worn != self.lit_now and scene.finished(scene.items[run.item]))
             continue
         mesh := scene.items[run.item].mesh
         if self.loaded[mesh].back == 0
@@ -5394,9 +5411,12 @@ fn Vulkan.choose_lit(mut self, scene gfx3d.Scene) ! VulkanError
         self.paint_ready(kinds)?
     used := scene.lit_extras(uses: self.uses_now)
     # Only the veils' shaders hold water's code (std.gfx3d.120).
-    mask := used - (used & gfx3d.EXTRA_WATER)
+    worn_mask := used - (used & gfx3d.EXTRA_WATER)
+    # What wears no finish draws without the finishes' code.
+    mask := unworn(worn_mask)
     self.lit_now = -1
     self.lit_bare = -1
+    self.lit_worn = -1
     self.lit_lent.clear()
     self.choose_veils(scene, used)?
     if mask == 0
@@ -5411,11 +5431,17 @@ fn Vulkan.choose_lit(mut self, scene gfx3d.Scene) ! VulkanError
     if bare_mask != mask and bare_mask != 0
         bare = self.lit_set(bare_mask)
         _ := self.lit_lacks(bare)
-    mut made := self.told.any and self.lend(scene, at, bare)?
+    worn := if worn_mask == mask then at else self.lit_set(worn_mask)
+    _ := self.lit_lacks(worn)
+    self.lit_worn = worn
+    self.lit_now = at
+    mut made := self.told.any and self.lend(scene, at, bare, worn)?
     for i in 0..self.lit_missing.len()
         set, slot := self.lit_missing[i]
         # `prepare` may have made it since.
-        if not made and (set == at or set == bare) and self.lit_lacks(set).contains(slot)
+        if not made and (set == at or set == bare or set == worn) and self
+            .lit_lacks(set)
+            .contains(slot)
             self.build_lit(set, [slot])?
             made = true
     self.lit_missing.clear()
@@ -5486,7 +5512,11 @@ fn Vulkan.cut_put(mut self, kind Kind, mask int, pipe int)
 ## Adds to `lacks` what frames of `scene` with the effects `mask` need and is
 ## not made: for each kind of item its own set's pipeline or that of the same
 ## set without the cut-outs' code, and the cut-outs' own.
-fn Vulkan.set_wanted(mut self, mut lacks Lacks, scene gfx3d.Scene, mask int)
+fn Vulkan.set_wanted(mut self, mut lacks Lacks, scene gfx3d.Scene, worn_mask int)
+    mask := unworn(worn_mask)
+    worn := if worn_mask == mask then -1 else self.lit_set(worn_mask)
+    if worn >= 0
+        _ := self.lit_lacks(worn)
     bare_mask := mask - (mask & gfx3d.EXTRA_CUTOUTS)
     at := self.lit_set(mask)
     _ := self.lit_lacks(at)
@@ -5500,6 +5530,13 @@ fn Vulkan.set_wanted(mut self, mut lacks Lacks, scene gfx3d.Scene, mask int)
         self.lit_wanted(mut lacks.sets, bare, 0)
     for k in 0..scene.items.len()
         holes := scene.items[k].cutoff > 0.0 or scene.items[k].fade != 0.0
+        if worn >= 0 and scene.items[k].veil == none and scene.finished(scene.items[k])
+            # Its other items may wear none, now or in a later frame.
+            self.lit_wanted(
+                mut lacks.sets,
+                worn,
+                self.item_slot(scene, k, scene.items[k].is_posed()),
+            )
         if holes and not plain
             plain = cut_plain(scene.items[k], gfx3d.Run(
                 item: k,
@@ -5539,7 +5576,9 @@ fn Vulkan.tell(mut self, scene gfx3d.Scene, used int)
                 self.told.veils.push(kind)
             continue
         slot := self.item_slot(scene, k, bends)
-        if scene.items[k].cutoff > 0.0 or scene.items[k].fade != 0.0
+        if scene.items[k].cutoff > 0.0
+            or scene.items[k].fade != 0.0
+            or scene.finished(scene.items[k])
             if not self.told.holed.contains(slot)
                 self.told.holed.push(slot)
         elif not self.told.whole.contains(slot)
@@ -6611,7 +6650,9 @@ fn Vulkan.record(
                     or scene.finishes.len() > 0
                     or ((item_normals != ABSENT or item_roughness != ABSENT or item_emissive != ABSENT) and not (glow_only and item_emissive != ABSENT))
             # A cut-out is drawn by the shaders that throw pixels away.
-            now := if item_cutoff > 0.0 then self.lit_now else self.lit_bare
+            mut now := if item_cutoff > 0.0 then self.lit_now else self.lit_bare
+            if self.lit_worn != self.lit_now and n >= 0 and scene.finished(scene.items[n])
+                now = self.lit_worn
             # The place in that set, when the item is drawn from one.
             mut slot_of := -1
             if lamps and now >= 0
@@ -7162,7 +7203,7 @@ pub fn Vulkan.draw(
     self.mark()
     self.choose_lit(scene)?
     if scene.fringes()
-        self.fringe_ready(if self.lit_now >= 0 then self.lit_sets[self.lit_now].mask else LIT_FULL)?
+        self.fringe_ready(if self.lit_worn >= 0 then self.lit_sets[self.lit_worn].mask else LIT_FULL)?
         self.fringe_tall = h.to_float()
     self.mark()
     self.cut_ready(scene)?
@@ -10414,7 +10455,7 @@ pub fn Vulkan.present(
     self.mark()
     self.choose_lit(scene)?
     if scene.fringes()
-        self.fringe_ready(if self.lit_now >= 0 then self.lit_sets[self.lit_now].mask else LIT_FULL)?
+        self.fringe_ready(if self.lit_worn >= 0 then self.lit_sets[self.lit_worn].mask else LIT_FULL)?
         self.fringe_tall = win.h.to_float()
     self.mark()
     self.cut_ready(scene)?

@@ -5645,6 +5645,8 @@ pub fn Scene.batches(self, order List[int], joints List[int] = [], map bool = fa
     mut last := (-1, -1, -1, -1, -1, -1)
     mut last_alpha := 0.0
     mut last_veil := none
+    wears := self.finishes.len() > 0
+    edged := not map and self.fringes()
     for n in order
         item := self.items[n]
         # For the shadow map an item goes by the mesh that casts for it, and
@@ -5665,6 +5667,11 @@ pub fn Scene.batches(self, order List[int], joints List[int] = [], map bool = fa
             + (if item.unshaded() then 0x20000000000000 else 0)
             # Dyed items go together in whatever rows (std.gfx3d.142).
             + (if item.dye_row != none then 0x40000000000000 else 0)
+            # What wears a finish draws apart: a GPU draws the rest without the
+            # finishes' code (std.gfx3d.117). So does what has a soft edge, which
+            # is asked of a draw's first item.
+            + (if wears and not map and self.finished(item) then 0x80000000000000 else 0)
+            + (if edged and self.fringe_of(n) > 0.0 then 0x100000000000000 else 0)
         if not item.clear()
             and (item.emissive == none or item.dye_row != none)
             and item.layers == none
