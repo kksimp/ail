@@ -835,9 +835,15 @@ fn check(code i32, what str) ! VulkanError
         return VulkanError(why: "std.gfx3d.10: {what} failed (VkResult {code.to_int()})")
 
 ## A measurement's switch (kksimp/ail#3515): the scene's colour is worked out
-## once for 2 by 2 pixels, which is the most that choosing where could save.
+## once for 2 by 2 pixels. 1 is everything, the most that choosing where could
+## save; 2 is solid surfaces alone, with cut-outs, see-through, veils and the
+## sky at one colour a pixel. A triangle's own edges stay sharp in both, as
+## coverage is still kept for each sample.
 fn coarse() bool
-    (env.get("AIL_3D_SHADING_2X2") else "") == "1"
+    coarseness() > 0
+
+fn coarseness() int
+    (env.get("AIL_3D_SHADING_2X2") else "").to_int() else 0
 
 fn loader_present() bool
     if (env.get("OS") else "") == "Windows_NT"
@@ -1323,7 +1329,9 @@ fn make_pipeline(
     i64_at(a, 104, layout)
     i64_at(a, 112, render_pass)
     u32_at(a, 136, 0xFFFFFFFF)
-    if coarse() and kind != Kind.Map and kind != Kind.CutMap
+    wanted := coarseness()
+    if (wanted == 1 and kind != Kind.Map and kind != Kind.CutMap)
+        or (wanted == 2 and kind == Kind.Solid and not covered)
         # VkPipelineFragmentShadingRateStateCreateInfoKHR: one colour for 2 by
         # 2 pixels, both combiners keep it.
         rate := info(1000226001, 32)
