@@ -515,6 +515,18 @@ pub struct Instance
     ## lies inside the shape is in its shadow. Use it for trees on Apple's chips:
     ## in a wood on an M2 it took the shadow map from 1.4 to 0.15 ms.
     pub shadow_mesh int? = none
+    ## Where the item is drawn (std.gfx3d.109): the sum of `SHOWS_EYE` for
+    ## the camera's picture, `SHOWS_SHADOW` for the shadow maps and
+    ## `SHOWS_MIRROR` for mirrored surroundings drawn from the scene. An item
+    ## for the shadow alone keeps a shadow steady while what is seen changes
+    ## its level. `casts` false still means no shadow.
+    pub shows int = 7
+    ## How much of the item a fixed pattern of pixels leaves out of the
+    ## camera's picture (std.gfx3d.108), in sixteenths: 0 draws all of it, 1
+    ## and -1 none. Under 0 the pattern is the other way round, so an item at
+    ## `f` and one at `f - 1` in the same place fill every pixel once: one
+    ## level of a thing going while the next comes. Shadows are as without.
+    pub fade float = 0.0
     ## The handle of a shader from `Renderer.add_shader` that gives the surface
     ## its color (std.gfx3d.41).
     pub shader int? = none
@@ -1817,7 +1829,7 @@ pub fn Scene.item_uses(self) int
     mut out := 0
     for i in 0..self.items.len()
         item := self.items[i]
-        if item.cutoff > 0.0
+        if item.cutoff > 0.0 or item.fade != 0.0
             out = out | ITEMS_CUT | ITEMS_LIT
         if item.patches > 0.0 and (out & ITEMS_PATCHED) == 0 and item.patched() > 0.0
             out = out | ITEMS_PATCHED | ITEMS_LIT
@@ -3073,6 +3085,62 @@ pub DETAIL_NEAREST := 0.1
 pub fn Scene.detail_at(self, at Vec3, height float) float
     self.quality.max(0.0) * self.camera.pixels_per_metre(at, height)
 
+## The camera's picture, the shadow maps, and mirrored surroundings drawn
+## from the scene: what `Instance.shows` adds up (std.gfx3d.109).
+pub SHOWS_EYE := 1
+pub SHOWS_SHADOW := 2
+pub SHOWS_MIRROR := 4
+
+## Whether the item is drawn into the shadow maps: it `casts` and `shows`
+## there.
+pub fn Instance.shadowed(self) bool
+    self.casts and (self.shows & SHOWS_SHADOW) != 0
+
+## Whether the item is drawn into the camera's picture: it `shows` there and
+## its `fade` leaves some of it.
+pub fn Instance.eyed(self) bool
+    (self.shows & SHOWS_EYE) != 0 and self.fade < FADE_GONE and self.fade > -FADE_GONE
+
+## From this `fade` up nothing of an item is drawn: sixteen sixteenths, rounded.
+pub FADE_GONE := 0.96875
+
+## The item's `fade` as a record holds it (std.gfx3d.108): 0 for none, 1 to
+## 16 for that many sixteenths left out from the start of the pattern, and
+## 17 to 32 for 1 to 16 left out from its end.
+pub fn Instance.fade_code(self) int
+    steps := (self.fade.abs().min(1.0) * 16.0 + 0.5).to_int()
+    if steps == 0
+        return 0
+    if self.fade < 0.0 then 16 + steps else steps
+
+## Whether a pixel is left out of an item with the fade code `code`
+## (`Instance.fade_code`). The pattern is four pixels each way and puts the
+## sixteen steps as far apart as they go.
+pub fn fade_hides(code int, x int, y int) bool
+    if code == 0
+        return false
+    a := x & 1
+    b := y & 1
+    c := (x >> 1) & 1
+    d := (y >> 1) & 1
+    k := 4 * (2 * (a ^ b) + b) + 2 * (c ^ d) + d
+    if code <= 16 then k < code else k >= 32 - code
+
+## How far apart the fade codes stand in the number a record holds for the
+## cut-off, which is 0 to 1 (`Scene.pack_item`).
+pub FADE_STEP := 4.0
+
+## Takes out of `seen` the items that are not drawn into the camera's
+## picture (std.gfx3d.109), keeping the order.
+pub fn Scene.eyed_into(self, mut seen List[int])
+    mut kept := 0
+    for q in 0..seen.len()
+        if self.items[seen[q]].eyed()
+            seen[kept] = seen[q]
+            kept += 1
+    while seen.len() > kept
+        _ := seen.pop()
+
 ## A material's `metal` and `rough`, each from 0 to 1.
 pub fn Instance.metalled(self) float
     (self.metal else 0.0).max(0.0).min(1.0)
@@ -3266,8 +3334,10 @@ pub fn Scene.batches(self, order List[int], joints List[int] = [], map bool = fa
             + ((item.roughness else -1) + 1) * 0x10
             + (if item.cutoff > 0.0 and not stand then 1 else 0)
             + (if bends then 2 else 0)
+            + (if item.fade != 0.0 then 8 else 0)
             + (if item.shine > 0.0 or item.material() then 4 else 0)
-            + (if item.unshaded() then 8 else 0)
+            # Past the mesh's handle: the four bits under the roughness are taken.
+            + (if item.unshaded() then 0x20000000000000 else 0)
         if not item.clear()
             and item.emissive == none
             and item.layers == none
@@ -3430,7 +3500,7 @@ fn Scene.put_look(self, n int, mut out List[u8], bones int)
     slot := if item.veil == none then 0 else self.veil_slot(n)
     out.push_f32_le((if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0) + (if item.emissive != none then 4.0 else 0.0) + (if item.layers != none and slot == 0 then 8.0 else 0.0) + 16.0 * item.let_through() * 255.0 + 4096.0 * (if item.patches > 0.0 then item.patched() else 0.0) * 255.0 + 1048576.0 * slot.to_float())
     # Under 0 for the sky (std.gfx3d.56). A veil's own `alpha` (std.gfx3d.68).
-    out.push_f32_le(if slot > 0 then item.alpha.max(0.0).min(1.0) elif item.backdrop then (if item.tile < 0.0 then -2.0 else -1.0) elif item.layers != none then item.tile else item.cutoff.max(0.0))
+    out.push_f32_le(if slot > 0 then item.alpha.max(0.0).min(1.0) elif item.backdrop then (if item.tile < 0.0 then -2.0 else -1.0) elif item.layers != none then item.tile else item.cutoff.max(0.0).min(FADE_STEP - 0.0625) + FADE_STEP * item.fade_code().to_float())
     # Where the item's joint matrices start, for a mesh that bends; the colors
     # of the two lights, 24 bits each, which a float holds exactly; and the glow,
     # which neither color tints.
@@ -3528,7 +3598,7 @@ fn Scene.near_lamps(
                         hits = hits | (1 << slot)
                 if hits == 0
                     continue
-        if self.items[n].alpha < 1.0 or not self.items[n].casts
+        if self.items[n].alpha < 1.0 or not self.items[n].shadowed()
             continue
         if not veils and self.items[n].veil != none
             continue
@@ -3559,7 +3629,7 @@ pub fn Scene.plan(
     if self.light.shadows
         casting := casters else [
             n
-            for n in order if not self.items[n].clear() and self.items[n].casts
+            for n in order if not self.items[n].clear() and self.items[n].shadowed()
         ]
         records.reserve((casting.len() + seen.len()) * INSTANCE_BYTES)
         for batch in self.batches(casting, joints: joints, map: true)
@@ -5097,7 +5167,7 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
         # What bends or sways has another box every frame.
         moving := boxed and (bends or (item.sway != 0.0 and self.wind != none))
         # `Scene.reach` asks again of an item that starts or stops casting.
-        if out.casting[next - 1] != (item.casts and item.alpha > 0.0)
+        if out.casting[next - 1] != (item.shadowed() and item.alpha > 0.0)
             out.casting[next - 1] = not out.casting[next - 1]
             out.stale[next - 1] = true
         if not moving
@@ -5234,7 +5304,7 @@ pub fn Scene.reach(self, mut out Places, meshes List[Mesh])
         if item.mesh < 0
             or item.mesh >= meshes.len()
             or item.alpha <= 0.0
-            or not item.casts
+            or not item.shadowed()
             or meshes[item.mesh].vertex_count() == 0
             # Past every square, and no part of what the light must fit.
             out.reach[r] = 1.0e30
@@ -5375,7 +5445,7 @@ pub fn Scene.casters(
                     )
     for n in order
         item := self.items[n]
-        if item.clear() or not item.casts
+        if item.clear() or not item.shadowed()
             continue
         if mid := middle
             if item.mesh < 0 or item.mesh >= boxes.len()
@@ -5433,7 +5503,7 @@ fn Scene.casters_by_cell(
             or spans[n * 6 + 4] < low
             continue
         item := self.items[n]
-        if item.clear() or not item.casts or item.mesh < 0 or item.mesh >= meshes
+        if item.clear() or not item.shadowed() or item.mesh < 0 or item.mesh >= meshes
             continue
         out.push(n)
     out
@@ -5464,7 +5534,7 @@ fn Scene.cast_spans(
     rz := v3(t[2], t[6], t[10])
     for n in 0..self.items.len()
         item := self.items[n]
-        if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha <= 0.0 or not item.casts
+        if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha <= 0.0 or not item.shadowed()
             continue
         if meshes[item.mesh].vertex_count() == 0
             continue
@@ -5799,7 +5869,7 @@ fn Scene.stirred(self, k int, rects List[float], placed Places, casters List[int
     mut balls := List[float]()
     for i in 0..placed.moved_from.len() / 5
         n := placed.moved_from[i * 5].to_int()
-        if n >= self.items.len() or not self.items[n].casts
+        if n >= self.items.len() or not self.items[n].shadowed()
             continue
         for j in 1..5
             balls.push(placed.moved_from[i * 5 + j])
@@ -6201,7 +6271,7 @@ pub fn LampKeep.settled(self, lamps List[PointLight], casting int) List[PointLig
 ## What of item `n` decides the shadow it casts, besides where it stands: -1
 ## for one that casts none, else its holes (std.gfx3d.25) and their texture.
 fn Scene.lamp_flag(self, n int) int
-    if not self.items[n].casts or self.items[n].alpha < 1.0
+    if not self.items[n].shadowed() or self.items[n].alpha < 1.0
         return -1
     if m := self.items[n].shadow_mesh
         return (m + 1) * 0x10000000000
@@ -7137,6 +7207,9 @@ pub struct Hider
     pub tested int = 0
     pub hidden int = 0
     pub boxes int = 0
+    ## The items the last frame left out, by their numbers in `scene.items`,
+    ## in the order they were listed in.
+    pub gone List[int] = []
     depth List[float] = []
     ## For an item whose box was looked at this frame: 1 kept, 2 hidden.
     mark List[int] = []
@@ -7170,6 +7243,7 @@ pub fn Hider.hide(mut self, scene Scene, mut seen List[int], places Places, mesh
     self.tested = 0
     self.hidden = 0
     self.boxes = 0
+    self.gone.clear()
     if not self.on or seen.len() < 2 or scene.items.len() >= HIDE_ITEMS
         return
     mut some := false
@@ -7198,6 +7272,7 @@ pub fn Hider.hide(mut self, scene Scene, mut seen List[int], places Places, mesh
             continue
         if scene.items[n].alpha < 1.0
             or scene.items[n].cutoff > 0.0
+            or scene.items[n].fade != 0.0
             or scene.items[n].shader != none
             or scene.items[n].backdrop
             or meshes[mesh].joints.len() > 0
@@ -7255,6 +7330,7 @@ pub fn Hider.hide(mut self, scene Scene, mut seen List[int], places Places, mesh
                 gone = self.behind(m, places.at, n * PLACE_FLOATS + 9)
             if gone
                 self.hidden += 1
+                self.gone.push(n)
             else
                 seen[kept] = n
                 kept += 1

@@ -1,0 +1,89 @@
+## std.gfx3d.109: `Instance.shows` says where an item is drawn: the camera's
+## picture, the shadow maps, both or neither. Every line ends true.
+use std.gfx3d
+use std.gfx3d.render
+use std.gfx3d.soft
+
+## A box above the ground in the sun, drawn with `shows` and `casts`; with
+## `there` false the box is left out.
+fn picture(
+    mut r render.Renderer,
+    box int,
+    ground int,
+    shows int,
+    casts bool,
+    there bool,
+) List[int] ! render.RenderError
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(3.0, 4.0, 6.0), gfx3d.v3(0.0, 0.5, 0.0), 50.0, 1.5),
+        [],
+        0x8090a0,
+    )
+    scene.light.shadows = true
+    scene.light.dir = gfx3d.v3(-0.4, -1.0, -0.3).unit()
+    scene.items.push(gfx3d.Instance(
+        mesh: ground,
+        at: gfx3d.v3(0.0, -0.05, 0.0),
+        color: 0x909090,
+        casts: false,
+    ))
+    if there
+        scene.items.push(gfx3d.Instance(
+            mesh: box,
+            at: gfx3d.v3(0.0, 1.2, 0.0),
+            color: 0xc04020,
+            shows: shows,
+            casts: casts,
+        ))
+    img := r.render(scene, 240, 160)?
+    [img.pixel(x, y) for y in 0..160 for x in 0..240]
+
+## How many pixels of `a` and `b` differ.
+fn apart(a List[int], b List[int]) int
+    mut n := 0
+    for i in 0..a.len()
+        if a[i] != b[i]
+            n += 1
+    n
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    ground := r.add_mesh(gfx3d.box(20.0, 0.1, 20.0))
+    all := picture(mut r, box, ground, 7, true, true)?
+    none_there := picture(mut r, box, ground, 7, true, false)?
+    no_shadow := picture(mut r, box, ground, 7, false, true)?
+    eye := picture(mut r, box, ground, gfx3d.SHOWS_EYE, true, true)?
+    shadow := picture(mut r, box, ground, gfx3d.SHOWS_SHADOW, true, true)?
+    neither := picture(mut r, box, ground, gfx3d.SHOWS_MIRROR, true, true)?
+    stays := picture(mut r, box, ground, gfx3d.SHOWS_SHADOW, false, true)?
+    print("the box and its shadow change the picture: {apart(all, none_there) > 500}, the shadow alone {apart(all, no_shadow) > 100}")
+    print("for the eye alone it is the box with no shadow: {apart(eye, no_shadow) == 0}")
+    print("for the shadow alone the box is gone and its shadow is there: {apart(shadow, none_there) > 100 and apart(shadow, all) > 500}")
+    # Outside the box's own pixels the shadow-only picture is the whole one.
+    mut off := 0
+    mut outside := 0
+    for i in 0..all.len()
+        if no_shadow[i] == none_there[i]
+            outside += 1
+            if shadow[i] != all[i]
+                off += 1
+    print("outside the box's own pixels a shadow-only item gives the whole picture: {off == 0 and outside > 30000}")
+    print("shown nowhere it is as if not there: {apart(neither, none_there) == 0}; `casts` false still means no shadow: {apart(stays, none_there) == 0}")
+    # It is not picked where it is not seen.
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 1.2, 6.0), gfx3d.v3(0.0, 1.2, 0.0), 50.0, 1.5),
+        [],
+        0,
+    )
+    scene.items.push(gfx3d.Instance(
+        mesh: box,
+        at: gfx3d.v3(0.0, 1.2, 0.0),
+        color: 0xc04020,
+        shows: gfx3d.SHOWS_SHADOW,
+    ))
+    meshes := [gfx3d.box(1.0, 1.0, 1.0), gfx3d.box(20.0, 0.1, 20.0)]
+    unseen := soft.pick(meshes, scene, 120.0, 80.0, 240, 160)
+    scene.items[0].shows = 7
+    seen := soft.pick(meshes, scene, 120.0, 80.0, 240, 160)
+    print("picked only where the eye sees it: {unseen == none and seen == 0}")

@@ -515,7 +515,14 @@ by it; `renderer.timings()` counts what was drawn. The levels of the mesh that
 stands in are not looked at. An empty list takes a mesh's levels away. A camera
 that sees along parallel lines has no eye and draws every item as named. The
 CPU, Vulkan and Metal pictures agree, since the mesh is chosen before any of
-them draws. Rejected: levels held by each `Instance` (thousands of items would
+them draws. The distances are those at a scene `quality` of 1 and are
+multiplied by `scene.quality` (std.gfx3d.89), so the levels of fixed things
+follow the budget of `std.gfx3d.detail` (std.gfx3d.107). With
+`set_detail(mesh, levels, zoom: z)`, `z` being the `Camera.zoom()` the
+distances were chosen at, they are also multiplied by the camera's zoom over
+`z`: through a lens twice as long a thing keeps its finer mesh twice as far.
+Without `zoom` the camera's angle of view changes nothing. *(ADR 1815)*
+Rejected: levels held by each `Instance` (thousands of items would
 repeat them, and a renderer could not keep them beside the mesh), a renderer
 that makes the coarser meshes itself (a later step: it needs a mesh simplifier),
 and switching by the item's size on screen (it depends on the picture's size,
@@ -1132,7 +1139,20 @@ cells of depth on the CPU, and after a frame in which under a third of the
 items were hidden it rests for 60 frames and then tries one item in 8.
 `renderer.set_hiding(false)` and `AIL_3D_HIDE=0` turn it off, and
 `renderer.hidden()` gives how many items the last frame left out and how
-many it looked at. The CPU rasteriser draws every item. *(ADR 1752)*
+many it looked at, and `renderer.hidden_items()` which: their numbers in
+`scene.items`, in the order listed, for `detail`'s `seen: false`
+(std.gfx3d.106). The list is empty while the hider rests, so an item not in
+it may still be out of sight. The CPU rasteriser draws every item.
+*(ADR 1752, ADR 1815)*
+
+The list is of the frame before, so an item in it may be in sight now. A
+program may do less for such an item: leave its chains and animation as they
+are, or not load or choose a finer level. It must still list the item in
+`scene.items`, and what casts its shadow: the renderer hides again with this
+frame's view, while an item left out by the program would be missing from the
+first frame it is seen in, and its shadow, which may fall in sight, from every
+frame. The numbers are those of the `scene.items` that was drawn, so a program
+that lists its items anew each frame keeps the number each thing had.
 
 ## Examples
 
@@ -2925,6 +2945,143 @@ fn main()
     print(scene.shadow_turns())
 ```
 
+**std.gfx3d.106** — `use std.gfx3d.detail`: how much detail a thing gets, by
+its size on the screen. `detail.detail()` is the state of one view.
+`d.kind(Kind(from, slots = [], weight = 1.0))` names a sort of thing: `from`
+has, finest level first, the pixels tall from which each level is worth
+drawing, and a thing smaller than the last is at level `from.len()`, not
+worth drawing. `d.view(scene, height, dt)` is called once a frame before the
+picks. `d.pick(kind, id, at, size, loaded = 0, seen = true)` gives the
+`Choice` for a thing `size` metres tall at `at`: its size is `size` times
+`scene.detail_at(at, height)` (std.gfx3d.89), with the quality to the power
+`weight`. The rules:
+
+- A level changes only when the size is 15% past its limit, after half a
+  second at the level before, and at most 10 things change in a frame and 16
+  fade at once, the largest first. `Choice.was` is the level it fades from and
+  `mix` the share of `level`, 1 in a quarter second: the items of `was` are
+  drawn with `fade: mix` and those of `level` with `fade: mix - 1`
+  (std.gfx3d.108).
+- `loaded` is the finest level the program has ready; a finer one is not
+  chosen. `d.wants(most = 8)` lists the things that would be finer, largest
+  first, one out of view at half its size.
+- `slots[level]`, when over 0, is the most things at that level or finer:
+  the largest in view get the places, and a newcomer takes one only when a
+  quarter larger than who holds it. A thing out of view (`seen` false, or not
+  picked) holds its place against those in view for 0.2 s; after that it keeps
+  it only while nobody in view wants it, for a second at most.
+- With `seen` false a thing keeps its level for a second and is then at the
+  coarsest level that is drawn. Each pick with `seen` true starts the second
+  again, so a thing that steps in and out of cover at an edge
+  (`renderer.hidden_items()`, std.gfx3d.78) keeps its level. `Choice.shadow`, the level for its shadow,
+  goes on by its size and changes only when two levels from the thing's or a
+  quarter past a limit.
+- A thing not seen in the frame before, or never, is in its first frame in
+  view at the level its size asks for, with no fade and outside the count of
+  changes: nothing of it was on the screen. Where that level is not loaded or
+  has no free place it takes the finest that is, and fades on from there.
+- A thing not picked is out of view, and forgotten after two seconds.
+- When the eye moves more than 2 m in a frame or the zoom changes by more
+  than a quarter, every pick of that frame takes its level at once with no
+  fade; for a kind with `slots` so does the next frame, when the places have
+  gone to who is in view now.
+
+`d.reach(kind, level, size)` is the distance in metres within which a thing
+is worth drawing at `level`, for cells and merged meshes. A kind that is not
+there gives level 0 and reach 0. An `id` names a thing within its kind: a
+person's face and clothes are two kinds picked with the same `id`, each with
+its own limits, places and levels. *(ADR 1815)*
+
+```ail rules=std.gfx3d.106
+use std.gfx3d
+use std.gfx3d.detail
+
+fn main()
+    mut d := detail.detail()
+    people := d.kind(detail.Kind(from: [150.0, 20.0, 12.0, 4.0]))
+    eye := gfx3d.v3(0.0, 1.6, 0.0)
+    scene := gfx3d.scene(gfx3d.camera(eye, gfx3d.v3(0.0, 1.6, -1.0), 90.0, 1.5), [], 0)
+    d.view(scene, 1080.0, 1.0 / 60.0)
+    near := d.pick(people, 1, gfx3d.v3(0.0, 1.6, -1.0), 0.5)
+    far := d.pick(people, 2, gfx3d.v3(0.0, 1.6, -30.0), 0.5)
+    print("{near.pixels:.0} {near.level} {far.pixels:.0} {far.level}")   # 270 0 9 3
+```
+
+**std.gfx3d.107** — The budget of a `detail.Detail` steers the quality by the
+time frames take. `d.pace(ms)` gives the wanted time between frames (16.7
+for 60 pictures a second; 0, as at first, turns the budget off).
+`d.spent(frame_ms, work_ms = none)` is called once a frame with the time
+from the frame before to this one on the clock and, when the program knows
+it, how long the frame's work took without the wait for the screen.
+`d.quality()` is what the program writes to `Scene.quality`: 1 at first,
+from 0.5 to 2.
+
+Every half second the reading that nine tenths of the frames are no longer
+than is judged. Frames over 1.08 of the wanted time, or work over the wanted
+time: the quality is multiplied by 0.9. Work under three quarters of the
+wanted time for 3 seconds (1 second when under half): by 1.03. With no
+`work_ms`, frames in step with the screen say nothing against room, so the
+quality rises the same way; a rise that is followed by frames too long is
+taken back, and the quality is not raised past that value for 30 seconds,
+doubled each time up to 300. The 3 readings after a change are left out. A
+GPU's report of its own time is not used: it covers parts of two frames
+where frames overlap (std.gfx3d.29) and grows when the GPU slows its clock.
+
+`d.hold(q)` holds the quality and `d.hold(none)` lets it go; `AIL_DETAIL=N`
+in the environment holds it at `N` from the start, for pictures that must
+repeat. `d.cost_at(q)` is what a frame's work would take at quality `q`, by
+a straight line through the last readings with `work_ms`, or `none` while
+they are fewer than 6 or too alike in quality: a program drawing at a slower
+pace asks it whether the faster one would fit. *(ADR 1815)*
+
+```ail rules=std.gfx3d.107
+use std.gfx3d.detail
+
+fn main()
+    mut d := detail.detail()
+    d.pace(16.7)
+    for _ in 0..60
+        d.spent(33.4, work_ms: 20.0)
+    print("{d.quality() < 1.0} {d.cost_at(1.0) == none}")   # true true
+```
+
+**std.gfx3d.108** — `Instance.fade`, from -1 to 1 and 0 by default, leaves a
+fixed pattern of pixels out of the camera's picture: `fade` rounded to
+sixteenths says how many of every sixteen, in a pattern four pixels each way
+that stands still on the screen. Under 0 the pattern is taken from its other
+end, so an item at `f` and one at `f - 1` in the same place fill every pixel
+once: one level of a thing going while the next comes, with nothing blended
+and nothing sorted. At 1 and at -1 nothing of the item is drawn. Its shadow
+is as without a fade, so of two levels one casts (std.gfx3d.109). The three
+renderers leave out the same pixels (`gfx3d.fade_hides`). A fading item hides
+nothing (std.gfx3d.78); a ground of layers, a sky and a veil have no fade.
+*(ADR 1816)*
+
+```ail rules=std.gfx3d.108
+use std.gfx3d
+
+fn main()
+    at := gfx3d.v3(0.0, 0.0, 0.0)
+    going := gfx3d.Instance(mesh: 0, at: at, color: 0xc04020, fade: 0.25)
+    coming := gfx3d.Instance(mesh: 1, at: at, color: 0xc04020, fade: 0.25 - 1.0, casts: false)
+    mut both := 0
+    for y in 0..4
+        for x in 0..4
+            if gfx3d.fade_hides(going.fade_code(), x, y) == gfx3d.fade_hides(coming.fade_code(), x, y)
+                both += 1
+    print("{going.fade_code()} {coming.fade_code()} {both}")   # 4 28 0
+```
+
+**std.gfx3d.109** — `Instance.shows` says where an item is drawn: the sum of
+`gfx3d.SHOWS_EYE` (1), the camera's picture; `SHOWS_SHADOW` (2), the shadow
+maps of the sun and of lamps; and `SHOWS_MIRROR` (4), surroundings drawn from
+the scene. 7 by default. An item without the eye bit is not in the picture,
+hides nothing (std.gfx3d.78) and is not picked (std.gfx3d.6), and its shadow
+falls as before; one without the shadow bit casts none, as with `casts`
+false, which still means no shadow whatever `shows` says. Outside the item's
+own pixels a picture with the item for the shadow alone is the picture with
+the whole item. *(ADR 1816)*
+
 **std.gfx3d.110** — `Texture.blocks` is 0 for plain pictures, four bytes a
 pixel, or `BC7` or `BC5`: then each picture's `pixels` are its blocks of 4 by 4
 pixels, 16 bytes each, row by row, its `width` and `height` still in pixels.
@@ -3058,3 +3215,4 @@ fn main()
     print("{left:.2} {shine} {gloss}")
 
 ```
+
