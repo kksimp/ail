@@ -2545,9 +2545,25 @@ fn yield_cpu()
         return
     syscall(if t == 0 then 24 else 124, 0, 0, 0, 0, 0, 0)
 
+## `snapshot-poison`: a thread that parks while it is parked already is a fault.
+## The inner `blocked_leave` marks it running, so a collection asked for before
+## the outer one leaves waits for it for ever, and the inner registers replace the
+## outer ones the collector scans.
+fn blocked_check()
+    if hs(H_SNAPCHECK) != 3
+        return
+    if atomic_load(load64(global(TASKS)) + P_PARK + 8 * thread_slot()) == 0
+        return
+    flush()
+    out_str("gc verify snapshot: a thread parked for the collector while it was parked already\n")
+    flush_to(2)
+    sys_exit(70)
+
 ## Publish this thread's stack pointer and callee-saved registers, so the
 ## collector may scan the thread while it sleeps. Gives the stack pointer.
 fn blocked_enter() int
+    # Before anything holds a value: see the note below.
+    blocked_check()
     # No value may live across a call below `thread_slot`: the code generators keep such values in
     # callee-saved registers, which would then hold this function's values, not the caller's, when
     # `gc_regs` records them (the caller's are saved in this frame, which is gone once it returns, so
@@ -2644,8 +2660,10 @@ fn gc_par_mark() bool
         return false
     gc_par_cut_roots()
     m := heap_state()
-    atomic_store(m + 8 * H_MDONE, 0)
+    # The mark is opened last (`H_MDONE`): a mark helper from before the program had tasks may
+    # still wake (gc_help.ail, ADR 1774).
     atomic_store(m + 8 * H_MBUSY, 0)
+    atomic_store(m + 8 * H_MDONE, 0)
     atomic_store(global(GC_REQ), 2)
     futex_wake(global(GC_REQ), 2147483647)
     futex_wake(p + P_SEQ, 2147483647)
@@ -2671,8 +2689,8 @@ fn gc_par_sweep(top_i int) bool
     m := heap_state()
     for k in 0..GS_CHUNKS
         _ := gc_sweep_block(k)
-    atomic_store(m + 8 * H_GSNEXT, 0)
     atomic_store(m + 8 * H_GSDONE, 0)
+    atomic_store(m + 8 * H_GSNEXT, 0)
     atomic_store(global(GC_REQ), 3)
     futex_wake(global(GC_REQ), 2147483647)
     futex_wake(p + P_SEQ, 2147483647)
@@ -2764,7 +2782,7 @@ fn mutex_new(v int) int
     m
 
 fn mutex_fault(text str) int
-    store64(global(CHAN_FAULT), str_addr(text))
+    store64(os_scratch(OS_FAULT), str_addr(text))
     0
 
 ## Wait until nobody else holds `m`, then run with its lock word taken; the
@@ -2860,17 +2878,17 @@ fn mutex_leave(m int)
     unlock(m + M_LOCK)
 
 ## The trap message of a poisoned mutex (conc.share.6, ADR 1515) left in
-## `CHAN_FAULT`: 0 when it is poisoned, else 1.
+## `OS_FAULT`: 0 when it is poisoned, else 1.
 fn mutex_poison_fault(m int) int
     if load64(m + M_STATE).bit_and(M_POISON) == 0
         return 1
-    store64(global(CHAN_FAULT), load64(m + M_WHERE))
+    store64(os_scratch(OS_FAULT), load64(m + M_WHERE))
     0
 
 ## `m.get()`: hold the mutex while the value is copied, since a `with` block
 ## changes it in place (conc.share.5, ADR 1515). 1 when this call took it, 2
 ## when this thread held it already (after `lock`), 0 with the trap message
-## in `CHAN_FAULT` when it is poisoned. `mutex_val` reads the value and
+## in `OS_FAULT` when it is poisoned. `mutex_val` reads the value and
 ## `mutex_drop` lets it go.
 fn mutex_hold(m int) int
     det_yield()
@@ -2981,7 +2999,7 @@ fn mutex_swap(m int, v int) int
     mutex_leave(m)
     old
 
-## `m.lock()`: the value, or 0 with the trap message left in `CHAN_FAULT`.
+## `m.lock()`: the value, or 0 with the trap message left in `OS_FAULT`.
 fn mutex_lock(m int) int
     det_yield()
     if mutex_enter(m, true) == 0
@@ -3274,6 +3292,11 @@ fn task_cancelled() bool
     rec := cur_task()
     rec != 0 and atomic_load(rec + T_CANC) != 0
 
+## The word that a cancel of the running task sets and wakes; 0 on the main thread.
+fn cancel_word() int
+    rec := cur_task()
+    if rec == 0 then 0 else rec + T_CANC
+
 ## `task.check()`: the failure `Cancelled` once the running task is cancelled.
 fn task_check(at str)
     det_yield()
@@ -3292,6 +3315,8 @@ fn task_block_on(ch int)
 fn task_cancel(rec int)
     det_yield()
     atomic_xchg(rec + T_CANC, 1)
+    # A task that sleeps holding its thread waits on this word (`time_sleep_held`).
+    futex_wake(rec + T_CANC, 2147483647)
     b := atomic_load(rec + T_BLK)
     if b.bit_and(1) != 0
         # Parked on a descriptor of worker part `b - 1` (park_poll, #2525).

@@ -5,7 +5,7 @@
 ## `api_queries`, `replay`, `api_card`, `edit`, `git_deps`, `net` (starts tools/gate/net_server.py), `spec` (runs
 ## tools/gate/spec.ail), `crypto` (the TLS and crypto vectors, and the parser fuzzers, of tools/native-tls), `tools` (the editor, Garlic and the PDF reader), `std` (the AIL std sources check, format and are
 ## called), `agent_tools` (context, infer, probes, sanitize, leak, fuzz, mutate and the language server), `apicontract` (positions, fix edits and the MCP schemas as a contract, ADR 1117), `parity` (tools/gate/parity.ail:
-## one line per feature, the same on the three hosts but for tests/parity/expected-differences.txt), `selfhost` (tools/self-host/run.sh, or run.ps1 on Windows; only when named).
+## one line per feature, the same on the three hosts but for tests/parity/expected-differences.txt), `counts` (tools/gate/counts.ail: parallel loops, vector loops and copies of a fixed set of programs, ADR 1790), `selfhost` (tools/self-host/run.sh, or run.ps1 on Windows; only when named).
 ## The native run programs are tools/gate/goldens.ail and nativex.
 ## Run it through tools/gate/mac-gate.sh, or with AIL_APP_HOST set to a missing path: a std.app program
 ## (examples/app_todo.ail) would otherwise open the host's window and wait for ever.
@@ -142,6 +142,12 @@ fn Gate.examples(mut self, tmp str)
                 "examples/{name}",
                 "exit {got.status}; output differs from {stem}.out (got {got.out.len()} bytes, want {want.len()})\n{got.out}{got.err}",
             )
+
+    for name in fs.list_dir("examples") else []
+        if name.ends_with(".ail") and slurp("examples/{name}").contains("\n@test ")
+            t := ail_run(["test", "examples/{name}"]) else return
+            if t.status != 0
+                self.red("ail test examples/{name}", "{t.out}{t.err}")
 
     # A program of several modules is a directory: `examples/NAME/main.ail` and `examples/NAME/expected.out` (ADR 1356).
     for name in fs.list_dir("examples") else []
@@ -5894,6 +5900,18 @@ fn Gate.par_cores(mut self)
         or not (r.out.contains("par-cores: GREEN") or r.out.contains("par-cores: SKIPPED"))
         self.red("par-cores", "exit {r.status}\n{r.out}")
 
+## Programs that got slower with every answer right (gate.counts.1-3, ADR 1790): parallel loops, vector loops and copies of
+## a fixed set of programs against tests/counts/expected.txt (tools/gate/counts.ail).
+fn Gate.counts(mut self)
+    r := proc.run("./ail", ["run", "tools/gate/counts.ail"], "", 3600000) else
+        self.red("counts", "could not start tools/gate/counts.ail")
+        return
+    if r.status != 0
+        or not lf(r.out).contains("\nCOUNTS GREEN ") and not r.out.starts_with("COUNTS GREEN ")
+        self.red("counts", "exit {r.status}\n{r.out}{r.err}")
+    elif r.out.contains("NOTE counts")
+        print(r.out.trim())
+
 fn main() !
     args := env.args()
     all := [
@@ -5929,6 +5947,7 @@ fn main() !
         "stress",
         "ffi_abi",
         "par_cores",
+        "counts",
     ]
     suites := if args.len() == 0 then all else args
     tmp := temp_dir()
@@ -6006,6 +6025,7 @@ fn main() !
             "stress" => g.stress(tmp)
             "ffi_abi" => g.ffi_abi()
             "par_cores" => g.par_cores()
+            "counts" => g.counts()
             _ =>
                 io.eprint("unknown suite {s}; suites: {all.join(" ")} selfhost")
                 io.exit(2)
