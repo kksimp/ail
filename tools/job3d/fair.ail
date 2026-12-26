@@ -1,0 +1,161 @@
+## For measuring only: the scene of mix.ail drawn as in a window, 700 frames.
+##     fair W H [WORDS...]
+use std.env
+use std.gfx3d
+use std.gfx3d.metal
+use std.gfx3d.render
+use std.image
+use std.time
+
+fn middle(values List[float]) float
+    if values.len() == 0
+        return 0.0
+    mut sorted := values
+    sorted.sort()
+    sorted[sorted.len() / 2]
+
+## A 64 by 64 picture whose alpha is a checkerboard when `holes`.
+fn picture(holes bool) image.Image ! render.RenderError
+    mut px := List[u8]()
+    for y in 0..64
+        for x in 0..64
+            px.push((100 + x * 2).to_u8())
+            px.push((100 + y * 2).to_u8())
+            px.push(((x ^ y) * 4).to_u8())
+            px.push((if not holes or (x / 8 + y / 8) % 2 == 0 then 255 else 0).to_u8())
+    made := image.image(64, 64, bytes.from_list(px)) else err
+        return render.RenderError(why: err.why)
+    made
+
+fn main() ! render.RenderError
+    args := env.args()
+    w := if args.len() > 1 then (args[0].to_int() else 1920) else 1920
+    h := if args.len() > 1 then (args[1].to_int() else 1080) else 1080
+    words := if args.len() > 2 then args.slice(2) else []
+    solid := words.contains("solid")
+    plain := words.contains("plain")
+    mut r := render.open()
+    leaves := r.add_texture(picture(true)?)
+    stone := r.add_texture(picture(false)?)
+    # Every item has its own mesh, as a game's have: one draw each.
+    mut shape := gfx3d.box(8.0, 6.0, 0.2)
+    if words.contains("dense")
+        # Every triangle twice, the second time in red: each pixel of a mesh is a tie within
+        # it, and a single pass shows none of the red.
+        n := shape.vertex_count()
+        was := shape
+        shape.positions.extend(was.positions)
+        shape.normals.extend(was.normals)
+        shape.uvs.extend(was.uvs)
+        shape.colors = [1.0 for _ in 0..n * 3]
+        for _ in 0..n
+            shape.colors.extend([1.0, 0.1, 0.1])
+        shape.indices.extend([i + n for i in was.indices])
+    if words.contains("ready")
+        shape = gfx3d.prepared(shape, reversed: true)
+    ties := words.contains("ties")
+    shared := r.add_mesh(shape)
+    mut items := List[gfx3d.Instance]()
+    # Twenty-five rows of seven, one row behind the other.
+    for k in 0..175
+        row := k / 7
+        col := k % 7
+        mut item := gfx3d.Instance(
+            mesh: if ties then shared else r.add_mesh(shape),
+            at: gfx3d.v3(
+                (col - 3).to_float() * 7.0 + (row % 3).to_float(),
+                2.0,
+                # No two in one plane: which of two such is seen is not the renderer's to say.
+                0.0 - row.to_float() * 1.5 - col.to_float() * 0.05,
+            ),
+            color: 0x707070 + k * 0x000101,
+            texture: stone,
+            shine: 0.4,
+        )
+        if k < 4
+            item.texture = none
+        elif k % 3 != 0
+            item.texture = leaves
+            item.cutoff = if solid then 0.0 else 0.5
+        elif k % 12 != 0
+            item.normals = stone
+        if words.contains("flat")
+            # Twenty-five across and seven up, a fifth the size, in nearly one plane.
+            item.scale = gfx3d.v3(0.2, 0.2, 1.0)
+            item.at = gfx3d.v3(
+                (k % 25 - 12).to_float() * 1.75,
+                0.8 + (k / 25).to_float() * 1.3,
+                0.0 - k.to_float() * 0.001,
+            )
+        if ties
+            # Side by side and a fifth the size, each column 1.4 m farther: 16 m to 50 m away.
+            item.scale = gfx3d.v3(0.2, 0.2, 1.0)
+            item.at = gfx3d.v3(
+                (k % 25 - 12).to_float() * 1.75,
+                0.8 + (k / 25).to_float() * 1.3,
+                0.0 - (k % 25).to_float() * 1.4,
+            )
+        if ties and k % 5 == 4
+            # Exactly where the one before is, in red: every pixel of the two is at one depth.
+            item.at = items[k - 1].at
+            item.color = 0xff2020
+        items.push(item)
+    for k in 0..35
+        mut glass := gfx3d.Instance(
+            mesh: r.add_mesh(shape),
+            at: gfx3d.v3((k % 7 - 3).to_float() * 7.0, 2.0, 3.0 + (k / 7).to_float()),
+            scale: gfx3d.v3(0.5, 0.5, 1.0),
+            color: 0x80a0c0 + k,
+            alpha: 0.4,
+        )
+        if ties
+            # A pane 1 cm thick whose front is 5 mm behind the front of item 5k + 1, a cut-out or a solid.
+            under := items[k * 5 + 1].at
+            glass.at = gfx3d.v3(under.x + 0.2, under.y - 0.2, under.z + 0.09)
+            glass.scale = gfx3d.v3(0.1, 0.1, 0.05)
+        items.push(glass)
+    if words.contains("far")
+        items.reverse()
+    cam := gfx3d.camera(
+        gfx3d.v3(0.0, 3.0, 16.0),
+        gfx3d.v3(0.0, 2.0, 0.0),
+        60.0,
+        w.to_float() / h.to_float(),
+    )
+    mut scene := gfx3d.scene(cam, items, 0x203040)
+    if not plain
+        scene.fog = gfx3d.Fog(color: 0x9db8d0, density: 0.004)
+        scene.grade = gfx3d.Grade(exposure: 1.25)
+        scene.light.points = [gfx3d.PointLight(
+            at: gfx3d.v3(-4.0, 3.0, 6.0),
+            color: 0xffd0a0,
+            reach: 30.0,
+        )]
+        if not words.contains("dry")
+            scene.wetness = 0.86
+    if words.contains("mirror")
+        scene.mirror_frame = gfx3d.MirrorFrame()
+        for k in 0..scene.items.len()
+            scene.items[k].rough = 0.05
+            scene.items[k].metal = 0.8
+    # As a game in a window draws: into three surfaces in turn, the next frame
+    # recorded while the card draws the last. A frame's time is from its start
+    # to the next one's.
+    mut targets := List[metal.Shared]()
+    for _ in 0..3
+        targets.push(
+            r.shared(w, h) else return render.RenderError(why: "no shared surface: not Metal")
+        )
+    mut walls := List[float]()
+    mut gpus := List[float]()
+    mut last := time.mono_ns()
+    for f in 0..700
+        r.render_shared(scene, w, h, targets[f % 3], ahead: true)?
+        now := time.mono_ns()
+        # The first frames make shaders and wake the card.
+        if f >= 200
+            walls.push((now - last).to_float() / 1000000.0)
+            if times := r.timings()
+                gpus.push(times.gpu_ms else 0.0)
+        last = now
+    print("{w}x{h} {words}: between frames {middle(walls):.3} ms, card {middle(gpus):.3}")
