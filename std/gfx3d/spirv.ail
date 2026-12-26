@@ -2736,11 +2736,6 @@ fn contact_lit(
         # OpFOrdLessThanEqual 188.
         cutoff := emit(mut m, 81, b.float_t, [emit(mut m, 61, b.v4, [l.in_mat]), 3])
         worth = emit(mut m, 167, d.bool_t, [worth, emit(mut m, 188, d.bool_t, [cutoff, b.zero])])
-    work := m.id()
-    done := m.id()
-    m.op(247, [done, 0])
-    m.op(250, [worth, work, done])
-    m.op(248, [work])
     world := emit(mut m, 61, b.v3, [l.in_world])
     # Towards the sun, `Light.contact` units.
     way := emit(mut m, 142, b.v3, [dir, emit(mut m, 136, b.float_t, [
@@ -2765,15 +2760,6 @@ fn contact_lit(
     e := ends[1]
     aw := emit(mut m, 81, b.float_t, [a, 3])
     ew := emit(mut m, 81, b.float_t, [e, 3])
-    deeps := emit(mut m, 100, image_t, [emit(mut m, 61, sampled_t, [deep])])
-    # The frame before showed this place itself.
-    inside0, _, gap0, far0 := glass_at(mut m, b, d, l, glsl, a, e, b.zero, dims, curve, deeps, int2)
-    mut fit := emit(mut m, 167, d.bool_t, [inside0, emit(mut m, 186, d.bool_t, [aw, g[0]])])
-    fit = emit(mut m, 167, d.bool_t, [fit, emit(mut m, 186, d.bool_t, [ew, g[0]])])
-    fit = emit(mut m, 167, d.bool_t, [fit, emit(mut m, 188, d.bool_t, [
-        emit(mut m, 12, b.float_t, [glsl, 4, gap0]),
-        emit(mut m, 129, b.float_t, [c[9], emit(mut m, 133, b.float_t, [c[1], far0])]),
-    ])])
     # How many pixels the walk covers. Either w is above 0.05 where it counts.
     ia := emit(mut m, 136, b.float_t, [b.one, emit(mut m, 12, b.float_t, [glsl, 40, aw, g[0]])])
     ie := emit(mut m, 136, b.float_t, [b.one, emit(mut m, 12, b.float_t, [glsl, 40, ew, g[0]])])
@@ -2790,7 +2776,25 @@ fn contact_lit(
         sq = emit(mut m, 129, b.float_t, [sq, emit(mut m, 133, b.float_t, [across, across])])
     pixels := emit(mut m, 12, b.float_t, [glsl, 31, sq])
     much := emit(mut m, 12, b.float_t, [glsl, 49, c[2], c[3], pixels])
-    fit = emit(mut m, 167, d.bool_t, [fit, emit(mut m, 186, d.bool_t, [much, b.zero])])
+    # A walk that covers too few pixels to shade is not begun: the far view
+    # then reads no depth at all.
+    worth = emit(mut m, 167, d.bool_t, [worth, emit(mut m, 186, d.bool_t, [much, b.zero])])
+    worth = emit(mut m, 167, d.bool_t, [worth, emit(mut m, 186, d.bool_t, [aw, g[0]])])
+    worth = emit(mut m, 167, d.bool_t, [worth, emit(mut m, 186, d.bool_t, [ew, g[0]])])
+    work := m.id()
+    done := m.id()
+    m.op(247, [done, 0])
+    m.op(250, [worth, work, done])
+    m.op(248, [work])
+    deeps := emit(mut m, 100, image_t, [emit(mut m, 61, sampled_t, [deep])])
+    # The frame before showed this place itself.
+    inside0, _, gap0, far0 := glass_at(mut m, b, d, l, glsl, a, e, b.zero, dims, curve, deeps, int2)
+    mut fit := emit(mut m, 167, d.bool_t, [inside0, emit(mut m, 186, d.bool_t, [aw, g[0]])])
+    fit = emit(mut m, 167, d.bool_t, [fit, emit(mut m, 186, d.bool_t, [ew, g[0]])])
+    fit = emit(mut m, 167, d.bool_t, [fit, emit(mut m, 188, d.bool_t, [
+        emit(mut m, 12, b.float_t, [glsl, 4, gap0]),
+        emit(mut m, 129, b.float_t, [c[9], emit(mut m, 133, b.float_t, [c[1], far0])]),
+    ])])
     places := emit(mut m, 12, b.int_t, [
         glsl,
         42,
