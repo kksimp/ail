@@ -150,6 +150,13 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreatePipelineLayout(
     out int,
 ) i32
 
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreatePipelineCache(
+    dev int,
+    info int,
+    alloc int,
+    out int,
+) i32
+
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateGraphicsPipelines(
     dev int,
     cache int,
@@ -545,6 +552,8 @@ struct Post
 ## The device and what does not depend on the frame size.
 pub struct Vulkan
     device int
+    ## A VkPipelineCache all the scene's pipelines share, or 0.
+    store int
     queue int
     physical int
     name str
@@ -1182,8 +1191,10 @@ enum Kind
     ## A veil (std.gfx3d.68): both sides, blended by the alpha it writes.
     Veil
 
+## `store` is `Vulkan.store`.
 fn make_pipeline(
     device int,
+    store int,
     layout int,
     render_pass int,
     kind Kind,
@@ -1355,7 +1366,7 @@ fn make_pipeline(
     cell := rec(8)
     unsafe
         began := time.mono_ns()
-        check(vkCreateGraphicsPipelines(device, 0, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
+        check(vkCreateGraphicsPipelines(device, store, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
         pipe_made(began)
         vkDestroyShaderModule(device, vs, 0)
         vkDestroyShaderModule(device, fs_module, 0)
@@ -1865,10 +1876,12 @@ pub fn open() Vulkan ! VulkanError
     render_pass := make_render_pass(device)?
     texture_layout := make_texture_layout(device)?
     layout := make_layout(device, texture_layout)?
-    pipeline := make_pipeline(device, layout, render_pass, Kind.Solid, false)?
-    clear_pipeline := make_pipeline(device, layout, render_pass, Kind.Clear, false)?
+    store := pipeline_store(device)
+    pipeline := make_pipeline(device, store, layout, render_pass, Kind.Solid, false)?
+    clear_pipeline := make_pipeline(device, store, layout, render_pass, Kind.Clear, false)?
     Vulkan(
         device: device,
+        store: store,
         queue: queue,
         physical: physical,
         name: name,
@@ -1919,6 +1932,21 @@ pub fn open() Vulkan ! VulkanError
         triangles: 0,
         timings: none,
     )
+
+## An empty VkPipelineCache of `device`: what one pipeline compiled, the next
+## with the same shader takes from it. 0, which every call accepts, when the
+## driver makes none or `AIL_3D_PIPE_STORE` is 0 (for timing).
+fn pipeline_store(device int) int
+    if (env.get("AIL_3D_PIPE_STORE") else "") == "0"
+        return 0
+    a := info(17, 40)
+    cell := rec(8)
+    mut made := 0
+    unsafe
+        made = vkCreatePipelineCache(device, a, 0, cell).to_int()
+    release(a)
+    held := take(cell)
+    if made == 0 then held else 0
 
 ## Whether `physical` binds at least five descriptor sets at once:
 ## VkPhysicalDeviceLimits.maxBoundDescriptorSets, of which four are sure.
@@ -3100,20 +3128,50 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     self.bind_storage(set, 3, lamps.buffer, LAMP_BYTES + MANY_BYTES)
     mut glow := 0
     if self.glows
-        glow = make_pipeline(self.device, layout, self.render_pass, Kind.Solid, true, glows: true)?
+        glow = make_pipeline(
+            self.device,
+            self.store,
+            layout,
+            self.render_pass,
+            Kind.Solid,
+            true,
+            glows: true,
+        )?
     Shade(
         pass: pass,
         image: image,
         framebuffer: framebuffer,
-        map_pipeline: make_pipeline(self.device, self.layout, pass, Kind.Map, false)?,
-        map_cut_pipeline: make_pipeline(self.device, self.layout, pass, Kind.CutMap, false)?,
+        map_pipeline: make_pipeline(self.device, self.store, self.layout, pass, Kind.Map, false)?,
+        map_cut_pipeline: make_pipeline(
+            self.device,
+            self.store,
+            self.layout,
+            pass,
+            Kind.CutMap,
+            false,
+        )?,
         texels: texels,
-        pipeline: make_pipeline(self.device, layout, self.render_pass, Kind.Solid, true)?,
-        clear_pipeline: make_pipeline(self.device, layout, self.render_pass, Kind.Clear, true)?,
+        pipeline: make_pipeline(
+            self.device,
+            self.store,
+            layout,
+            self.render_pass,
+            Kind.Solid,
+            true,
+        )?,
+        clear_pipeline: make_pipeline(
+            self.device,
+            self.store,
+            layout,
+            self.render_pass,
+            Kind.Clear,
+            true,
+        )?,
         layout: layout,
         set: set,
         lit_pipeline: make_pipeline(
             self.device,
+            self.store,
             layout,
             self.render_pass,
             Kind.Solid,
@@ -3123,6 +3181,7 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
         )?,
         lit_clear_pipeline: make_pipeline(
             self.device,
+            self.store,
             layout,
             self.render_pass,
             Kind.Clear,
@@ -3133,6 +3192,7 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
         lamps: lamps,
         layered_pipeline: make_pipeline(
             self.device,
+            self.store,
             layout,
             self.render_pass,
             Kind.Solid,
@@ -3142,25 +3202,27 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
             layered: true,
         )?,
         glow_pipeline: glow,
-        bent: bent_pipelines(self.device, layout, self.render_pass, pass, self.glows)?,
+        bent: bent_pipelines(self.device, self.store, layout, self.render_pass, pass, self.glows)?,
     )
 
 ## For meshes that bend: the shadow map's solid and cut-out pipelines, then
 ## with shadows the solid and see-through ones, then with lamps the same two.
 fn bent_pipelines(
     device int,
+    store int,
     layout int,
     render_pass int,
     pass int,
     glows bool,
 ) List[int] ! VulkanError
     [
-        make_pipeline(device, layout, pass, Kind.Map, false, bends: true)?,
-        make_pipeline(device, layout, pass, Kind.CutMap, false, bends: true)?,
-        make_pipeline(device, layout, render_pass, Kind.Solid, true, bends: true)?,
-        make_pipeline(device, layout, render_pass, Kind.Clear, true, bends: true)?,
+        make_pipeline(device, store, layout, pass, Kind.Map, false, bends: true)?,
+        make_pipeline(device, store, layout, pass, Kind.CutMap, false, bends: true)?,
+        make_pipeline(device, store, layout, render_pass, Kind.Solid, true, bends: true)?,
+        make_pipeline(device, store, layout, render_pass, Kind.Clear, true, bends: true)?,
         make_pipeline(
             device,
+            store,
             layout,
             render_pass,
             Kind.Solid,
@@ -3171,6 +3233,7 @@ fn bent_pipelines(
         )?,
         make_pipeline(
             device,
+            store,
             layout,
             render_pass,
             Kind.Clear,
@@ -3202,6 +3265,7 @@ fn Vulkan.shading(mut self) Shade ! VulkanError
         self.veil_pipes.push(
             make_pipeline(
                 self.device,
+                self.store,
                 made.layout,
                 self.render_pass,
                 Kind.Veil,
@@ -3223,6 +3287,7 @@ pub fn Vulkan.add_shader(mut self, code List[int]) ! VulkanError
             four.push(
                 make_pipeline(
                     self.device,
+                    self.store,
                     made.layout,
                     self.render_pass,
                     kind,
@@ -3293,6 +3358,7 @@ fn Vulkan.build_lit(mut self, at int, most int, bends bool) bool ! VulkanError
                 kind = Kind.Clear
         one := make_pipeline(
             self.device,
+            self.store,
             made.layout,
             self.render_pass,
             kind,
@@ -3507,6 +3573,7 @@ fn Vulkan.cut_ready_for(mut self, mask int) ! VulkanError
         self.slow_pipes += 1
         self.cut_depth = make_pipeline(
             self.device,
+            self.store,
             made.layout,
             self.render_pass,
             Kind.CutDepth,
@@ -3518,6 +3585,7 @@ fn Vulkan.cut_ready_for(mut self, mask int) ! VulkanError
         self.slow_pipes += 1
         self.cut_after = make_pipeline(
             self.device,
+            self.store,
             made.layout,
             self.render_pass,
             Kind.CutAfter,
@@ -3533,6 +3601,7 @@ fn Vulkan.cut_ready_for(mut self, mask int) ! VulkanError
     self.slow_pipes += 1
     color := make_pipeline(
         self.device,
+        self.store,
         made.layout,
         self.render_pass,
         Kind.CutColor,
