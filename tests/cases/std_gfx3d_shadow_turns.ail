@@ -1,0 +1,102 @@
+## With `Light.shadow_turns` the farther squares of the shadow map are drawn in
+## turn (std.gfx3d.104): a square held from before reads every place as it was
+## drawn, though the camera has moved; a jump of the camera, a turned sun or a
+## new item draws them again, and so does a caster that moves over a middle one.
+use std.gfx3d
+
+## Where `m` takes `p`.
+fn at(m gfx3d.Mat4, p gfx3d.Vec3) gfx3d.Vec3
+    v := m.m
+    gfx3d.v3(
+        v[0] * p.x + v[4] * p.y + v[8] * p.z + v[12],
+        v[1] * p.x + v[5] * p.y + v[9] * p.z + v[13],
+        v[2] * p.x + v[6] * p.y + v[10] * p.z + v[14],
+    )
+
+struct Run
+    keep gfx3d.SquareKeep
+    placed gfx3d.Places
+    ## The squares as each was last drawn.
+    drawn List[gfx3d.Mat4]
+
+## One frame: which squares it draws, and whether every held one reads the
+## places around the eye as its drawing has them.
+fn frame(mut run Run, scene gfx3d.Scene, meshes List[gfx3d.Mesh]) str
+    boxes := [meshes[0].bounds()]
+    order := scene.draw_order()
+    scene.place(mut run.placed, boxes, [false])
+    scene.hold_sun(mut run.keep, mut run.placed)
+    scene.reach(mut run.placed, meshes)
+    lm := scene.light_matrix(meshes, boxes: boxes, placed: run.placed, spans: run.placed.reach)
+    squares := scene.shadow_squares(
+        lm,
+        meshes,
+        boxes: boxes,
+        placed: run.placed,
+        spans: run.placed.reach,
+    )
+    casters := scene.casters(order, boxes, [false], placed: run.placed, spans: run.placed.reach)
+    used := scene.turn_squares(mut run.keep, lm, squares, run.placed, casters, 1)
+    if run.drawn.len() == 0
+        run.drawn = [q.matrix for q in squares]
+    mut right := true
+    for k in 0..used.len()
+        if run.keep.draw[k]
+            run.drawn[k] = squares[k].matrix
+            continue
+        for p in [gfx3d.v3(0.0, 0.0, 0.0), gfx3d.v3(9.0, 2.0, -7.0), gfx3d.v3(-4.0, 1.0, 11.0)]
+            s := at(lm, p)
+            q := used[k]
+            want := at(run.drawn[k], p)
+            if (s.x * q.scale + q.shift_x - want.x).abs() > 1.0e-6
+                or (s.y * q.scale + q.shift_y - want.y).abs() > 1.0e-6
+                or (s.z * q.deep + q.shift_z - want.z).abs() > 1.0e-6
+                right = false
+    "{[if d then 1 else 0 for d in run.keep.draw]} {right}"
+
+fn main()
+    meshes := [gfx3d.box(1.0, 2.0, 1.0)]
+    mut light := gfx3d.default_light()
+    light.shadows = true
+    light.shadow_reach = 36.0
+    light.shadow_steps = 3
+    light.shadow_turns = 2
+    items := [
+        gfx3d.Instance(mesh: 0, at: gfx3d.v3(2.0, 1.0, 1.0), color: 0x808080),
+        gfx3d.Instance(mesh: 0, at: gfx3d.v3(20.0, 1.0, 15.0), color: 0x808080),
+    ]
+    mut scene := gfx3d.Scene(
+        camera: gfx3d.camera(gfx3d.v3(0.0, 2.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0),
+        items: items,
+        light: light,
+        background: 0,
+    )
+    mut run := Run(keep: gfx3d.SquareKeep(), placed: gfx3d.Places(), drawn: [])
+    print("first: {frame(mut run, scene, meshes)}")
+    for f in 0..4
+        eye := gfx3d.v3(0.02 * f.to_float(), 2.0, 5.0 + 0.03 * f.to_float())
+        scene.camera = gfx3d.camera(eye, gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+        print("walking: {frame(mut run, scene, meshes)}")
+    scene.light.dir = gfx3d.v3(-0.4002, -0.8, -0.45).unit()
+    print("sun a hair on: {frame(mut run, scene, meshes)}")
+    scene.light.dir = gfx3d.v3(-0.7, -0.6, -0.3).unit()
+    print("sun turned: {frame(mut run, scene, meshes)}")
+    print("again: {frame(mut run, scene, meshes)}")
+    scene.camera = gfx3d.camera(gfx3d.v3(30.0, 2.0, 30.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+    print("camera jumped: {frame(mut run, scene, meshes)}")
+    print("standing: {frame(mut run, scene, meshes)}")
+    print("standing: {frame(mut run, scene, meshes)}")
+    for f in 0..3
+        scene.items[0].at = gfx3d.v3(29.0, 1.0, 29.0 + 0.1 * f.to_float())
+        print("a mover in the middle square: {frame(mut run, scene, meshes)}")
+    scene.items.push(gfx3d.Instance(mesh: 0, at: gfx3d.v3(1.0, 1.0, 1.0), color: 0x808080))
+    print("a new item: {frame(mut run, scene, meshes)}")
+    # Under a sun 5 degrees up the same hair moves a long shadow too far to hold.
+    scene.light.dir = gfx3d.v3(0.9962, -0.0872, 0.0).unit()
+    print("sun low: {frame(mut run, scene, meshes)}")
+    print("again: {frame(mut run, scene, meshes)}")
+    scene.light.dir = gfx3d.v3(0.9962, -0.0872, 0.0002).unit()
+    print("sun low, a hair on: {frame(mut run, scene, meshes)}")
+    print("turns asked for: {scene.shadow_turns()}")
+    scene.light.shadow_turns = 1
+    print("turns off: {frame(mut run, scene, meshes)}")

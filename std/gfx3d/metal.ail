@@ -1735,6 +1735,11 @@ pub struct Metal
     ## `AIL_3D_CLOCKS=1`: a line a frame on standard error with the time of
     ## each step, as the Vulkan renderer prints.
     clocks bool
+    ## Whether each square of the shadow map draws only what lies over it
+    ## (std.gfx3d.96); `AIL_3D_SQUARE_CULL=0` draws every caster into each.
+    culls_squares bool = true
+    ## What draws the farther squares of the shadow map in turns (std.gfx3d.104).
+    square_keep gfx3d.SquareKeep
     ## What bloom needs (std.gfx3d.46): the pipelines of what is bright, of the
     ## blur and of the adding, and the two small pictures, of the frame's size
     ## over `gfx3d.BLOOM_SHRINK`.
@@ -2321,6 +2326,8 @@ pub fn open() Metal ! MetalError
         seen: [],
         lamp_keep: gfx3d.LampKeep(),
         clocks: (env.get("AIL_3D_CLOCKS") else "") != "",
+        culls_squares: (env.get("AIL_3D_SQUARE_CULL") else "") != "0",
+        square_keep: gfx3d.SquareKeep(),
         keeps_lamps: (env.get("AIL_3D_LAMP_KEEP") else "") != "0",
         sets: (env.get("AIL_3D_SETS") else "") != "0",
         ranged: (env.get("AIL_3D_BIND_RANGE") else "") != "0",
@@ -2879,6 +2886,7 @@ fn Metal.load(mut self, meshes List[gfx3d.Mesh])
 ## not yet uploaded is left for the next frame.
 pub fn Metal.replace(mut self, handle int, mesh gfx3d.Mesh)
     self.land()
+    self.square_keep.forget()
     self.lamp_keep.forget()
     if handle < 0 or handle >= self.loaded.len()
         # One on its way starts again, from the mesh it is now.
@@ -3066,6 +3074,7 @@ fn Metal.load_textures(mut self, textures List[gfx3d.Texture]) ! MetalError
 ## yet uploaded is left for the next frame.
 pub fn Metal.replace_texture(mut self, handle int, tex gfx3d.Texture)
     self.land()
+    self.square_keep.forget()
     self.lamp_keep.forget()
     at := handle + 1
     if at <= 0 or at >= self.textures.len()
@@ -3465,7 +3474,9 @@ fn Metal.encode_map(
     plan gfx3d.Plan,
     faces List[int] = [],
 ) ! MetalError
-    lamps_held := faces.any(|sides| sides != 63)
+    # A square held from before (std.gfx3d.104) is kept as a lamp's held
+    # squares are.
+    lamps_held := faces.any(|sides| sides != 63) or self.square_keep.draw.any(|drawn| not drawn)
     if lamps_held and self.wipe_pso == 0
         self.wipe_pso = depth_pipeline(self.device, self.library, false, wipe: true)?
         wipe_desc := msg0(class_of("MTLDepthStencilDescriptor"), "new")
@@ -3512,6 +3523,10 @@ fn Metal.encode_map(
         inner := mem.cast(pool_take(self.spare, 4 * 8), 0)
         port := pool_take(self.spare, 48)
         for part in gfx3d.map_parts(scene, squares, plan, flip: true, lamps: self.lamps_now)
+            if part.step >= 0
+                and part.step < self.square_keep.draw.len()
+                and not self.square_keep.draw[part.step]
+                continue
             if part.lamp >= 0
                 and part.lamp < faces.len()
                 and ((faces[part.lamp] >> part.face) & 1) == 0
@@ -3554,8 +3569,14 @@ fn Metal.encode_map(
                     run = plan.map[q]
                 else
                     run = plan.lamps[part.lamp][q]
-                on := scene.items[run.item].mesh
-                holes := scene.items[run.item].cutoff > 0.0
+                many := run.in_square(part.step)
+                if many == 0
+                    continue
+                on := scene.cast_mesh(run.item)
+                # A shadow mesh that is not on the card casts nothing.
+                if on < 0 or on >= self.loaded.len() or self.loaded[on].count <= 0
+                    continue
+                holes := scene.cast_holed(run.item)
                 mut chosen := if holes then self.map_cut_pso else self.map_pso
                 if run.bends
                     chosen = if holes then self.bent_map_cut_pso else self.bent_map_pso
@@ -3576,7 +3597,7 @@ fn Metal.encode_map(
                     send3(enc, self.hot.buffer, self.loaded[on].positions, 0, 0)
                     send3(enc, self.hot.buffer, self.loaded[on].indices, 0, 2)
                 self.recorded(enc, mut bound)
-                send5(enc, self.hot.draw, 3, 0, self.loaded[on].count, run.count, run.first)
+                send5(enc, self.hot.draw, 3, 0, self.loaded[on].count, many, run.first)
         pool_give(self.spare, mem.cast(inner, 0.to_u8()), 4 * 8)
         pool_give(self.spare, port, 48)
         pool_give(self.spare, f, FRAME_FLOATS * 4)
@@ -4447,15 +4468,23 @@ fn Metal.run(
     # records of what stood still are copied (`Scene.plan_kept`).
     scene.place(mut self.places, boxes, bent)
     shadows := scene.light.shadows
+    scene.hold_sun(mut self.square_keep, mut self.places)
     if shadows
         scene.reach(mut self.places, meshes)
-    spans := if shadows then self.places.reach else none
     c1 := time.mono_ns()
     self.seen.clear()
     self.places.seen_into(mut self.seen, self.order, scene.camera.sight())
     # Shadows are planned from `self.order`: a hidden item still casts one.
     self.hider.hide(scene, mut self.seen, self.places, meshes)
-    casters := scene.casters(self.order, boxes, bent, placed: self.places, spans: spans)
+    # `self.places.reach` goes as it is: `spans := if shadows then self.places.reach else none`
+    # made a copy of it, 48 bytes an item, every frame.
+    casters := if shadows then scene.casters(
+        self.order,
+        boxes,
+        bent,
+        placed: self.places,
+        spans: self.places.reach,
+    ) else scene.casters(self.order, boxes, bent, placed: self.places)
     self.lamps_now = scene.lamps_in_order()
     if shadows and self.keeps_lamps
         # A lamp that still casts keeps its squares of the map.
@@ -4479,6 +4508,19 @@ fn Metal.run(
         self.lamp_keep.forget()
         self.lamp_keep.faces = []
     self.lamps_kept = lamps_held.count(|h| h)
+    lm := if shadows then scene.light_matrix(
+        meshes,
+        boxes: boxes,
+        placed: self.places,
+        spans: self.places.reach,
+    ) else gfx3d.identity()
+    mut squares := if shadows then scene.shadow_squares(
+        lm,
+        meshes,
+        boxes: boxes,
+        placed: self.places,
+        spans: self.places.reach,
+    ) else scene.shadow_squares(lm, meshes, boxes: boxes, placed: self.places)
     plan := scene.plan_kept(
         mut self.places,
         self.order,
@@ -4487,6 +4529,7 @@ fn Metal.run(
         casters,
         ordered: self.lamps_now,
         lamps_held: lamps_held,
+        rects: if self.culls_squares then scene.square_rects(lm, squares) else List[float](),
     )
     c2 := time.mono_ns()
     self.hold_records(plan.records)?
@@ -4495,13 +4538,15 @@ fn Metal.run(
     records, groups := scene.sparks()
     self.hold_sparks(records)?
     c3 := time.mono_ns()
-    lm := if shadows then scene.light_matrix(
-        meshes,
-        boxes: boxes,
-        placed: self.places,
-        spans: spans,
-    ) else gfx3d.identity()
-    squares := scene.shadow_squares(lm, meshes, boxes: boxes, placed: self.places, spans: spans)
+    # Which squares are drawn this frame, the others read as they were.
+    squares = scene.turn_squares(
+        mut self.square_keep,
+        lm,
+        squares,
+        self.places,
+        casters,
+        self.loaded.len() * 65536 + self.textures.len() + (if self.map == 0 then 1 << 40 else 0),
+    )
     slots := gfx3d.shadow_slots(squares, flip: true)
     # The shadow map has its own command buffer, so that its GPU time is known.
     mut first_command := command
@@ -4783,6 +4828,9 @@ fn Metal.run(
     prepared := time.mono_ns()
     if self.clocks
         ms := |a int, b int| "{(b - a).to_float() / 1000000.0:.2}"
+        if shadows
+            drawn := [mesh.count for mesh in self.loaded]
+            io.eprint("std.gfx3d {scene.square_tally(plan, squares.len(), drawn)}, drawn this frame {self.square_keep.draw}")
         io.eprint("std.gfx3d clocks, ms: sizing and passes {ms(start, c0)}, places and light {ms(c0, c1)}, plan {ms(c1, c2)}, handing over records {ms(c2, c3)}, shadow map {ms(c3, c4)}, recording {ms(c4, prepared)}, lamps kept {self.lamps_kept} of {lamps_held.len()} {self.lamp_keep.why}, their sides drawn {self.lamp_keep.faces}")
     msg0(command, "commit")
     # Kept past the frame's autorelease pool, until `settle`.
