@@ -2350,3 +2350,31 @@ writes the triangles last to first behind the indices, 4 bytes an index more:
 a device that draws cut-outs' depth first (std.gfx3d.25) needs them for a mesh
 drawn with a cut-off, and for a mesh without them makes them in the frame that
 first draws it so. The picture is the same either way. *(ADR 1736, ADR 1791)*
+
+**std.gfx3d.118** — `Mesh.flutter`, empty by default, is for each vertex of a
+mesh with `sway` (std.gfx3d.114) how far it shakes in the wind, in the
+world's units and at most 0.5, held in steps of `FLUTTER_STEP` (0.002): 0 for
+bark, about 0.02 for leaves. A vertex of an item that the wind blows
+(std.gfx3d.42) moves across the wind and up and down by that much times
+`sin(8 * speed * time + 5.3 x + 7.1 y + 6.1 z)`, of its place before the
+wind's lean, with the gusts' `speed`, so that the points of one leaf move
+differently. It does so in full up to `FLUTTER_FROM` (20) units along the
+camera's view and not at all from `FLUTTER_TO` (40), where leaves would only
+flicker. The picture moves; the shadows do not. A mesh without `flutter`, and
+a scene without wind, are drawn as before. `scene.fluttered(item, p, q,
+amount, depth)` is the point the GPU's shaders make. *(ADR 1825)*
+
+```ail rules=std.gfx3d.118
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 6.0), gfx3d.v3(0.0, 1.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0x000000)
+    scene.wind = gfx3d.v3(1.0, 0.0, 0.0)
+    scene.time = 1.0
+    leaf := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x60b050, sway: 0.1)
+    p := gfx3d.v3(0.3, 1.0, 0.0)
+    print(scene.fluttered(leaf, p, p, 0.02, 5.0) != p)
+    print(scene.fluttered(leaf, p, p, 0.02, 50.0) == p)
+    print(scene.fluttered(leaf, p, p, 0.0, 5.0) == p)
+```
