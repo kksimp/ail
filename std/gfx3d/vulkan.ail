@@ -1436,6 +1436,8 @@ struct Shower
     layout int
     set int
     pipeline int
+    ## The splashes' (std.gfx3d.121), with the same set.
+    rings int
     frame Block
     ## The buffer bound as the shadow map, or the frame's own without one.
     shaded int
@@ -1445,9 +1447,15 @@ RAIN_BYTES := gfx3d.RAIN_FLOATS * 4
 
 ## The pipeline of rain: a strip of two triangles a streak, no vertex input, laid over
 ## the picture by its alpha, hidden by what is nearer and writing no depth.
-fn make_rain_pipeline(device int, layout int, render_pass int) int ! VulkanError
-    vs := shader(device, spirv.rain_vertex_words())?
-    fs_module := shader(device, spirv.rain_fragment_words())?
+fn make_rain_pipeline(
+    device int,
+    layout int,
+    render_pass int,
+    vertex_words List[int],
+    fragment_words List[int],
+) int ! VulkanError
+    vs := shader(device, vertex_words)?
+    fs_module := shader(device, fragment_words)?
     name := c_text("main")
     stages := rec(2 * 48)
     for i, code in [vs, fs_module].enumerate()
@@ -1582,7 +1590,20 @@ fn Vulkan.make_shower(self) Shower ! VulkanError
     Shower(
         layout: layout,
         set: set,
-        pipeline: make_rain_pipeline(self.device, layout, self.render_pass)?,
+        pipeline: make_rain_pipeline(
+            self.device,
+            layout,
+            self.render_pass,
+            spirv.rain_vertex_words(),
+            spirv.rain_fragment_words(),
+        )?,
+        rings: make_rain_pipeline(
+            self.device,
+            layout,
+            self.render_pass,
+            spirv.splash_vertex_words(),
+            spirv.splash_fragment_words(),
+        )?,
         frame: frame,
         shaded: 0,
     )
@@ -1619,6 +1640,11 @@ fn Vulkan.shower_down(self, cb int, scene gfx3d.Scene) int
                 vkCmdBindPipeline(cb, 0, made.pipeline)
                 vkCmdBindDescriptorSets(cb, 0, made.layout, 0, 1, set, 0, 0)
                 vkCmdDraw(cb, 4, count, 0, 0)
+            rings := scene.splash_count()
+            if rings > 0
+                unsafe
+                    vkCmdBindPipeline(cb, 0, made.rings)
+                    vkCmdDraw(cb, 24, rings, 0, 0)
             release(set)
     count
 
@@ -4447,6 +4473,10 @@ fn Vulkan.record(
         if streaks > 0
             draws += 1
             indices += 6 * streaks
+            rings := scene.splash_count()
+            if rings > 0
+                draws += 1
+                indices += 8 * rings
         if flakes := self.flakes
             placed := rec(96)
             for i in 0..16
