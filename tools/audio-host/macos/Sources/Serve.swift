@@ -29,11 +29,11 @@ enum Server {
                 stream = OutStream(rate: Double(p[1]) ?? 44100, ch: max(1, Int(p[2]) ?? 1))
                 reply(stream == nil ? "error bad format" : "ok")
             case "write" where stream != nil:
-                if p.count > 1 { stream!.write(Data(base64Encoded: p[1]) ?? Data()) }
-                reply(stream!.status())
+                let took = p.count < 2 || stream!.write(Data(base64Encoded: p[1]) ?? Data())
+                reply(took ? stream!.status() : "error no device")
             case "writef" where stream != nil:
-                if p.count > 1 { stream!.write(Data(base64Encoded: p[1]) ?? Data(), f32: true) }
-                reply(stream!.status())
+                let took = p.count < 2 || stream!.write(Data(base64Encoded: p[1]) ?? Data(), f32: true)
+                reply(took ? stream!.status() : "error no device")
             case "open_input" where p.count >= 3:
                 input?.close()
                 input = nil

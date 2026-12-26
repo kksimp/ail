@@ -111,7 +111,12 @@ static class Out
     static double nplayed;
     static DateTime last;
     static Thread th;
-    static string failure;
+    // The output is away (std.audio.14): writes answer `no device` until one comes.
+    static bool gone;
+    // With AIL_AUDIO_FAKE=1 the device is a pretend one that the requests `unplug`
+    // and `plug` take away and bring back, so a test needs no sound card.
+    public static bool Fake;
+    static bool Plugged = true;
     static int routes, channels;
     // Frames of latency after the engine takes one, the frames it had taken at
     // `tookAt`, and the most that has been heard.
@@ -126,8 +131,8 @@ static class Out
         lock (mu)
         {
             isNull = silent; rate = r; block = ch * 2; channels = ch; routes = 0;
-            paused = quit = started = false;
-            Zero(); nplayed = 0; delay = 0; failure = null;
+            paused = quit = started = gone = false;
+            Zero(); nplayed = 0; delay = 0;
             last = DateTime.UtcNow;
         }
         if (!silent)
@@ -150,6 +155,12 @@ static class Out
     // The default output's client and render service. Caller holds mu or no thread runs.
     static void Connect()
     {
+        if (Fake)
+        {
+            if (!Plugged) throw new HostError("no device");
+            size = (uint)rate; delay = 0;
+            return;
+        }
         ac = Host.OpenClient(Com.EDataFlowRender, rate, channels);
         object o;
         Host.Check(ac.GetService(ref Com.IID_RenderClient, out o), "render service");
@@ -157,6 +168,30 @@ static class Out
         Host.Check(ac.GetBufferSize(out size), "buffer size");
         long hns; // units of 100 ns
         delay = ac.GetStreamLatency(out hns) >= 0 && hns > 0 ? hns * rate / 10000000L : 0;
+    }
+
+    // The frames the device still holds. Caller holds mu.
+    static uint Padding()
+    {
+        if (Fake)
+        {
+            if (!Plugged) throw new HostError("no device");
+            return 0;
+        }
+        uint pad;
+        Host.Check(ac.GetCurrentPadding(out pad), "padding");
+        return pad;
+    }
+
+    static void Halt()
+    {
+        if (ac != null) { try { ac.Stop(); } catch (COMException) { } }
+    }
+
+    static void Drop()
+    {
+        Halt();
+        if (ac != null) { Marshal.ReleaseComObject(ac); ac = null; rc = null; }
     }
 
     // The frames heard so far, of the `taken` the engine has: the last `delay` are on
@@ -170,14 +205,27 @@ static class Out
         return heard;
     }
 
-    // The output went away (std.audio.14): move to the new default output, drop
-    // what was queued and zero the clock, as a flush does. Caller holds mu.
-    static void Reconnect()
+    // The output went away (std.audio.14): drop what was queued and zero the clock,
+    // as a flush does, and move to the new default output if there is one. Caller holds mu.
+    static void Lose()
     {
-        if (ac != null) { try { ac.Stop(); } catch (COMException) { } Marshal.ReleaseComObject(ac); ac = null; rc = null; }
-        Zero(); started = false;
-        routes++;
-        Connect();
+        Drop();
+        Zero(); started = false; gone = true;
+        Back();
+    }
+
+    // The pretend device's `unplug` and `plug`.
+    public static void Pretend(bool plugged)
+    {
+        lock (mu) { Plugged = plugged; if (!plugged && open && !gone) Lose(); }
+    }
+
+    static void Back()
+    {
+        if (!gone) return;
+        try { Connect(); gone = false; routes++; }
+        catch (HostError) { Drop(); }
+        catch (COMException) { Drop(); }
     }
 
     static void Writer()
@@ -188,28 +236,27 @@ static class Out
             {
                 try
                 {
+                    if (gone) { Monitor.Wait(mu, 200); Back(); continue; }
                     if (q.Count == 0 || paused) { Monitor.Wait(mu, 50); continue; }
-                    uint pad;
-                    Host.Check(ac.GetCurrentPadding(out pad), "padding");
-                    int room = (int)(size - pad);
+                    int room = (int)(size - Padding());
                     if (room <= 0) { Monitor.Wait(mu, 5); continue; }
                     Chunk c = q.Peek();
                     int n = Math.Min(room, (c.Data.Length - c.Off) / block);
-                    IntPtr dst;
-                    Host.Check(rc.GetBuffer((uint)n, out dst), "get buffer");
-                    Marshal.Copy(c.Data, c.Off, dst, n * block);
-                    Host.Check(rc.ReleaseBuffer((uint)n, 0), "release buffer");
+                    if (!Fake)
+                    {
+                        IntPtr dst;
+                        Host.Check(rc.GetBuffer((uint)n, out dst), "get buffer");
+                        Marshal.Copy(c.Data, c.Off, dst, n * block);
+                        Host.Check(rc.ReleaseBuffer((uint)n, 0), "release buffer");
+                    }
                     c.Off += n * block;
                     written += n;
                     if (c.Off >= c.Data.Length) q.Dequeue();
-                    if (!started) { Host.Check(ac.Start(), "start"); started = true; }
+                    if (!started) { if (!Fake) Host.Check(ac.Start(), "start"); started = true; }
                 }
-                catch (HostError e)
-                {
-                    if (!e.Invalidated) { failure = e.Message; return; }
-                    try { Reconnect(); }
-                    catch (HostError e2) { failure = e2.Message; return; }
-                }
+                // Any failure of the device: it is opened anew, and the host goes on.
+                catch (HostError) { Lose(); }
+                catch (COMException) { Lose(); }
             }
         }
     }
@@ -227,19 +274,19 @@ static class Out
     {
         lock (mu)
         {
-            if (failure != null) return "error " + failure;
+            Back();
             long played;
             if (isNull)
             {
                 Tick();
                 played = (long)nplayed;
             }
+            else if (gone) played = 0;
             else
             {
-                uint pad;
-                int hr = ac.GetCurrentPadding(out pad);
-                if (hr == unchecked((int)0x88890004)) { Reconnect(); pad = 0; }
-                else Host.Check(hr, "padding");
+                long pad = 0;
+                try { pad = Padding(); }
+                catch (HostError) { Lose(); }
                 played = written - pad;
                 if (played < 0) played = 0;
                 if (played > written) played = written;
@@ -253,6 +300,14 @@ static class Out
     {
         lock (mu)
         {
+            // A device that vanished since the last look is found here, not by the next request.
+            if (!isNull && !gone)
+            {
+                try { Padding(); }
+                catch (HostError) { Lose(); }
+            }
+            Back();
+            if (gone) throw new HostError("no device");
             int frames = data.Length / block;
             if (frames > 0)
             {
@@ -290,7 +345,7 @@ static class Out
         {
             if (paused) return;
             if (isNull) Tick();
-            if (!isNull && started) ac.Stop();
+            if (!isNull && started) Halt();
             paused = true;
         }
     }
@@ -301,7 +356,7 @@ static class Out
         {
             if (!paused) return;
             if (isNull) Tick();
-            if (!isNull && started) ac.Start();
+            if (!isNull && started && ac != null) ac.Start();
             paused = false;
             Monitor.PulseAll(mu);
         }
@@ -312,7 +367,7 @@ static class Out
         lock (mu)
         {
             Zero(); nplayed = 0;
-            if (!isNull && started) { ac.Stop(); ac.Reset(); started = false; }
+            if (!isNull && started) { if (ac != null) { ac.Stop(); ac.Reset(); } started = false; }
         }
     }
 
@@ -321,7 +376,7 @@ static class Out
         if (!open) return;
         lock (mu) { quit = true; Monitor.PulseAll(mu); }
         if (th != null) { th.Join(); th = null; }
-        if (ac != null) { ac.Stop(); Marshal.ReleaseComObject(ac); ac = null; rc = null; }
+        Drop();
         lock (mu) { q.Clear(); }
         open = false;
     }
@@ -565,6 +620,7 @@ static class Host
         string nv = Environment.GetEnvironmentVariable("AIL_AUDIO_NULL");
         bool silent = !string.IsNullOrEmpty(nv) && nv != "0";
         foreach (string a in args) if (a == "--null") silent = true;
+        Out.Fake = !silent && Environment.GetEnvironmentVariable("AIL_AUDIO_FAKE") == "1";
         outp = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false));
         // `true` drops a byte-order mark: a .NET parent whose console is UTF-8 writes one first (#3193).
         TextReader inp = new StreamReader(Console.OpenStandardInput(), Encoding.ASCII, true, 1 << 20);
@@ -587,6 +643,7 @@ static class Host
                     Out.Start(Int(p[1], 44100), Math.Max(1, Int(p[2], 1)), silent);
                     Reply("ok");
                 }
+                else if (p.Length >= 1 && Out.Fake && (p[0] == "unplug" || p[0] == "plug")) { Out.Pretend(p[0] == "plug"); Reply("ok"); }
                 else if (p.Length >= 1 && p[0] == "close_stream" && Out.Open) { Out.Close(); Reply("ok"); }
                 else if (p.Length >= 1 && Out.Open && p[0] == "write")
                 {

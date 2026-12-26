@@ -38,6 +38,12 @@ case "${1:-}" in
     printf '%s\n' "$out" | sed -n 3p | grep -q '^played [0-9]* buffered [0-9]* routes 0 delay 0$' || { echo "audio-host: bad write reply" >&2; exit 1; }
     [ "$(printf '%s\n' "$out" | sed -n 4p)" = "played 0 buffered 0 routes 0 delay 0" ] || { echo "audio-host: flush did not zero the clock" >&2; exit 1; }
     [ "$(printf '%s\n' "$out" | sed -n 5p)" = ok ] || { echo "audio-host: close_stream failed" >&2; exit 1; }
+    # A device that goes away under a stream and comes back (std.audio.14), on the pretend one.
+    out="$(printf 'open_stream 8000 1\nunplug\nwrite AAAAAAAAAAA=\nclock\nplug\nwrite AAAAAAAAAAA=\nclose_stream\n' | AIL_AUDIO_FAKE=1 "$exe")"
+    [ "$(printf '%s\n' "$out" | sed -n 4p)" = "error no device" ] || { echo "audio-host: a write with no device did not say so" >&2; exit 1; }
+    [ "$(printf '%s\n' "$out" | sed -n 5p)" = "played 0 buffered 0 routes 0 delay 0" ] || { echo "audio-host: bad status with no device" >&2; exit 1; }
+    printf '%s\n' "$out" | sed -n 7p | grep -q ' routes 1 delay 0$' || { echo "audio-host: the device did not come back" >&2; exit 1; }
+    [ "$(printf '%s\n' "$out" | sed -n 8p)" = ok ] || { echo "audio-host: close_stream failed after a lost device" >&2; exit 1; }
     echo "audio-host: protocol ok"
     ;;
 esac
