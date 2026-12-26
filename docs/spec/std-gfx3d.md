@@ -2271,6 +2271,47 @@ out as before; a scene with no marched halo, `Scene.halo_marches()` false,
 is drawn by the shaders it had, as before to the bit. The renderers agree
 as closely as on halos. *(ADR 1786)*
 
+**std.gfx3d.89** — `Scene.finishes` is a table of at most `MAX_FINISHES` (8)
+`Finish`es: ways a material (std.gfx3d.81) is lit close to the eye. An item
+names one with `Instance.finish` and may name a second with
+`Instance.finish_over`; it is then a material, and a number the table does not
+hold counts as `none`. Where each is, the red of the item's roughness map
+(std.gfx3d.24) says (`finish_mask`): `finish` has the share
+`(0.4765 - red) / 0.4765` under the middle, 1 at red 0; `finish_over` the
+share `(red - 0.5235) / 0.4765` over it, 1 at red 1; and within
+`FINISH_PLAIN` (0.0235) of 0.5 the surface is the plain material. Red is read
+only for an item that names a finish, and with no roughness map `finish` is
+everywhere in full. What decides between a finish's close form and its far
+form is the number of pixels a metre covers on the screen at the place drawn:
+`Camera.pixels_per_metre(at, height)` is `height * zoom / (2 * distance)` for
+a picture `height` pixels tall, `zoom` 1 over the tangent of half the camera's
+angle of view (`Camera.zoom`) and the distance that from the eye, no less
+than 0.1, so it does not change as the camera turns; and `Scene.detail_at`
+is that times `Scene.quality`, 1 by default: larger means more detail, and
+a program, or a system that chooses detail for it, lowers it to give every
+finish its far form sooner. A finish is drawn in full from
+`Finish.near` such pixels (500 by default), in its far form, which costs what
+the plain material does, at half of `near` and under, and between them as
+the mix `finish_share`, the smooth step from `near / 2` to `near`. An item's
+record holds its finishes with its metal (`finish_code`):
+`metal + 2 * (finish + 1) + 32 * (finish_over + 1)`, `none` counting as -1,
+which is the metal itself for an item with none. A `Finish` with no more than
+`near` set changes no picture: the skin, cloth and hair it can hold are rules
+of their own. *(ADR 1800)*
+
+```ail rules=std.gfx3d.89
+use std.gfx3d
+
+fn main()
+    eye := gfx3d.camera(gfx3d.v3(0.0, 1.6, 0.0), gfx3d.v3(0.0, 1.6, -1.0), 62.0, 16.0 / 9.0)
+    # A face 1 m and 11 m away in a picture 1080 pixels tall.
+    close := eye.pixels_per_metre(gfx3d.v3(0.0, 1.6, -1.0), 1080.0)
+    far := eye.pixels_per_metre(gfx3d.v3(0.0, 1.6, -11.0), 1080.0)
+    skin := gfx3d.Finish()
+    print(gfx3d.finish_share(close, skin.near))
+    print(gfx3d.finish_share(far, skin.near))
+```
+
 ```ail rules=std.gfx3d.88
 use std.gfx3d
 
@@ -2325,3 +2366,53 @@ writes the triangles last to first behind the indices, 4 bytes an index more:
 a device that draws cut-outs' depth first (std.gfx3d.25) needs them for a mesh
 drawn with a cut-off, and for a mesh without them makes them in the frame that
 first draws it so. The picture is the same either way. *(ADR 1736, ADR 1791)*
+
+**std.gfx3d.106** — `use std.gfx3d.detail`: how much detail a thing gets, by
+its size on the screen. `detail.detail()` is the state of one view.
+`d.kind(Kind(from, slots = [], weight = 1.0))` names a sort of thing: `from`
+has, finest level first, the pixels tall from which each level is worth
+drawing, and a thing smaller than the last is at level `from.len()`, not
+worth drawing. `d.view(scene, height, dt)` is called once a frame before the
+picks. `d.pick(kind, id, at, size, loaded = 0, seen = true)` gives the
+`Choice` for a thing `size` metres tall at `at`: its size is `size` times
+`scene.detail_at(at, height)` (std.gfx3d.89), with the quality to the power
+`weight`. The rules:
+
+- A level changes only when the size is 15% past its limit, after half a
+  second at the level before, and at most 10 things change in a frame and 16
+  fade at once, the largest first. `Choice.was` is the level it fades from and
+  `mix` the share of `level`, 1 in a quarter second.
+- `loaded` is the finest level the program has ready; a finer one is not
+  chosen. `d.wants(most = 8)` lists the things that would be finer, largest
+  first, one out of view at half its size.
+- `slots[level]`, when over 0, is the most things at that level or finer:
+  the largest get the places, and a newcomer takes one only when a quarter
+  larger than who holds it.
+- With `seen` false a thing keeps its level for a second and is then at the
+  coarsest level that is drawn. `Choice.shadow`, the level for its shadow,
+  goes on by its size and changes only when two levels from the thing's or a
+  quarter past a limit.
+- A thing not picked keeps its level and place for two seconds and is then
+  forgotten.
+- When the eye moves more than 2 m in a frame or the zoom changes by more
+  than a quarter, every pick of that frame takes its level at once with no
+  fade; so does a thing picked for the first time.
+
+`d.reach(kind, level, size)` is the distance in metres within which a thing
+is worth drawing at `level`, for cells and merged meshes. A kind that is not
+there gives level 0 and reach 0. *(ADR 1815)*
+
+```ail rules=std.gfx3d.106
+use std.gfx3d
+use std.gfx3d.detail
+
+fn main()
+    mut d := detail.detail()
+    people := d.kind(detail.Kind(from: [150.0, 20.0, 12.0, 4.0]))
+    eye := gfx3d.v3(0.0, 1.6, 0.0)
+    scene := gfx3d.scene(gfx3d.camera(eye, gfx3d.v3(0.0, 1.6, -1.0), 90.0, 1.5), [], 0)
+    d.view(scene, 1080.0, 1.0 / 60.0)
+    near := d.pick(people, 1, gfx3d.v3(0.0, 1.6, -1.0), 0.5)
+    far := d.pick(people, 2, gfx3d.v3(0.0, 1.6, -30.0), 0.5)
+    print("{near.pixels:.0} {near.level} {far.pixels:.0} {far.level}")   # 270 0 9 3
+```

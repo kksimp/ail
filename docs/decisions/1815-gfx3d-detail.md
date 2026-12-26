@@ -1,0 +1,59 @@
+# 1815. `std.gfx3d.detail`: the level of each thing by its size on the screen
+
+- **Status:** Accepted
+- **Date:** 2026-12-26
+- **Decided by:** AI (delegated, ADR 0076), on the designer's direction of 2026-12-25
+- **Topic:** graphics
+- **Spec rules:** std.gfx3d.106 ([std-gfx3d.md](../spec/std-gfx3d.md))
+- **Extends:** [ADR 1800](1800-gfx3d-finishes.md) (pixels a metre), [ADR 1692](1692-std-gfx3d.md) (levels by distance)
+
+## Context
+
+The designer: more is drawn the closer a thing is to the view. "A character that is 1 meter away should have really
+nice hair. But a character off in the distance? Their hair should be visible but doesn't need every strand perfect."
+
+`renderer.set_detail` (std.gfx3d.52) swaps a mesh by distance alone. A game written in AIL had a rule in metres
+of its own for every sort of thing, which misses zoom and the size of the picture (a face 11 m away is 20 pixels
+tall when walking and 49 in a talk), lets only one person at a time be at their best, and changes every level
+with a jump (issue 3455).
+
+## Decision
+
+A module of plain AIL, `std.gfx3d.detail`, that a program asks; the renderer is unchanged. It knows sizes, numbers
+and time, and nothing of what a level is. No new syntax; a program that does not call it draws the same picture.
+
+- **One number decides:** a thing's size times `Scene.detail_at` (std.gfx3d.89), pixels tall on the screen, with
+  zoom, the picture's height and `Scene.quality` in it. It is the number the shaders fade finishes by, so a mesh
+  and its finish change at the same place. By distance, not depth, so turning the head changes nothing.
+- **A `Kind`** for each sort of thing: the pixels from which each level is worth drawing, how many may be at a
+  level at once (`slots`), and how much of the quality it feels (`weight`), so that a budget takes from leaves
+  before faces.
+- **Calm:** 15% past a limit to change, half a second at a level, at most 10 changes given out a frame and 16 fades
+  at once, both largest thing first; a finer level only when the program says it is loaded. A camera put elsewhere
+  settles everything in that frame.
+- **Slots** go to the largest on the screen, a newcomer needing to be a quarter larger. They are given once a frame
+  from the sizes of the frame before, so `pick` needs no order.
+- **Out of view** a thing keeps its level for a second, for a player who turns back, and its shadow's level goes on
+  by its size. The shadow's level changes less often than the thing's, since a changed shadow flickers on the
+  ground.
+- **A thing not picked** keeps its level and its place for two seconds and is then forgotten.
+- **`Choice`** carries `level`, `was` and `mix`, so a program draws two levels across a fade, and hands `mix` to
+  what else follows the choice (`gfx3d.pose_chains`, `Chains.fade`).
+- **Far things are not picked one by one:** `reach(kind, level, size)` is the same limit in metres, to compare with
+  the distance of a cell or a merged mesh.
+- **State is flat lists** and one map a kind. 2,000 things with slots cost 0.09 ms a frame on a cloud x86-64 core.
+
+## Alternatives
+
+- **In the renderer, by item.** The renderer would have to know which meshes are levels of one thing, what is
+  loaded, and what a game thinks matters; and two views of one scene would need two states. ADR 1692 turned size on
+  screen down for the second reason. Here each view has its own `Detail`. Rejected.
+- **Distance with a scale for zoom.** Is what the game had: every kind needs its own table in metres, and the
+  size of the picture is still missing. Rejected.
+- **Projecting a thing's box.** Exact for wide things, but corners beside or behind the camera blow up, and the
+  size changes as the head turns, which makes levels flicker at the edge of the view. Rejected for the height times
+  pixels a metre.
+- **Slots decided inside `pick`.** No frame's delay, but the answer would depend on the order of the picks.
+  Rejected.
+- **No limit on changes a frame.** A mesh drawn for the first time costs its frame (63 at once took 30 to 41 ms on
+  an M2). Rejected.
