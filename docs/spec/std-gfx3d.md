@@ -3760,10 +3760,12 @@ a millisecond for some thousand vertices, so the levels can be made once, in a
 build even; `error` stays what it was on `near`.
 
 `off: 2.0` is the advice for people and their clothes: beside `off: 1.0` at
-the size drawn it can't be told apart, with about half the triangles. Known
-limits, seen only when a level for about 40 pixels is enlarged: a dark notch
-where a collar folds, and a layer of clothes that comes through the one over
-it where the body bends sharply, as a skirt through the lap of an apron.
+the size drawn it can't be told apart, with about half the triangles. Keep
+`off: 1.0` for buildings: a flat strip up to four pixels wide may go at 2, so
+the timbers on a wall vanish and come back. Either way let a change of level
+fade (std.gfx3d.106); at once it is seen. Known limits with `off: 2.0`: a dark
+notch where a collar folds, and a layer of clothes that comes through the one
+over it where the body bends sharply, as a skirt through the lap of an apron.
 
 The result is the same on every computer. It is too slow for a frame: call it
 in a task as the mesh loads, or in a build. A mesh without triangles comes back
