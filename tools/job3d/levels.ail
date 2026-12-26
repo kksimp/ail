@@ -1,0 +1,1173 @@
+## What the quality levels of std.gfx3d cost on this machine: a village street
+## with every effect a game can turn on, drawn at four levels, and each setting
+## of a level taken away in turn.
+##
+##     ./ail run tools/job3d/levels.ail [WIDTH HEIGHT] [low | medium | high | ultra]... [memory] [quick] [FOLDER]
+##
+## 1920 by 1080 and all four levels unless said. Nothing opens on the screen.
+## Writes `level-NAME.png` for each level into FOLDER, `.` unless said, and
+## prints for each level what a frame takes and what each setting's share of it
+## is: the level's time less the same level's without that setting, frame by
+## frame on the same walk, in turns. `quick` only draws each level and leaves
+## the shares out. The same words go to `levels-WIDTHxHEIGHT.txt` in FOLDER,
+## the one file to send with the pictures.
+##
+## `memory`, with one level, only says what memory the program and an NVIDIA
+## card hold with that level. A full run starts itself so once for each level,
+## since a renderer keeps what it made for the last one.
+##
+## On Metal frames are handed over while the last one is drawn, as in a window
+## (std.gfx3d.64), so "frame" is what a game would get. On Vulkan frames wait
+## for each other here: there a game gets about the larger of the card's time
+## and the processor's.
+##
+## Built once (`./ail build tools/job3d/levels.ail -o levels`) it runs on
+## another machine of the same system without AIL.
+
+use std.env
+use std.fs
+use std.gfx3d
+use std.gfx3d.metal
+use std.gfx3d.probes
+use std.gfx3d.render
+use std.image
+use std.image.png
+use std.io
+use std.mem
+use std.proc
+use std.time
+
+## The settings of a level. The numbers are first guesses: they are what this
+## program is for.
+struct Level
+    name str
+    ## How many times smaller each way the frame is drawn, then enlarged.
+    drawn float
+    shadows bool = true
+    ## The share of the game's own shadow reach.
+    shadow_reach float
+    shadow_turns int
+    lamp_shadows int
+    ## 0 none, 1 worked out at half size, 2 at full size.
+    occlusion int
+    contact bool
+    bloom bool
+    smoothing bool
+    probes bool
+    ## 0 none, 1 in water, 2 in puddles and shiny solid things too.
+    mirror int
+    ## 0 the sky's picture, 1 the street's drawn once, 2 near things live,
+    ## 3 the whole street live.
+    street int
+    cloud_volume bool
+    ## Blades a square metre and how far they are drawn, 0 for no grass.
+    grass_density float
+    grass_reach float
+    ## The share of the distance that relief is seen at.
+    relief float
+    fine bool
+    hair bool
+    ## Pixels a metre from which skin, cloth and hair are drawn in full, 0
+    ## leaves their finish out.
+    finish_near float
+    quality float
+    ## On at every level: taken away only to see what they cost.
+    weather bool = true
+    marks bool = true
+
+fn levels() List[Level]
+    [
+        Level(
+            name: "low",
+            drawn: 1.5,
+            shadow_reach: 0.5,
+            shadow_turns: 3,
+            lamp_shadows: 0,
+            occlusion: 0,
+            contact: false,
+            bloom: false,
+            smoothing: false,
+            probes: false,
+            mirror: 0,
+            street: 0,
+            cloud_volume: false,
+            grass_density: 600.0,
+            grass_reach: 50.0,
+            relief: 0.0,
+            fine: false,
+            hair: false,
+            finish_near: 1000.0,
+            quality: 0.7,
+        ),
+        Level(
+            name: "medium",
+            drawn: 1.0,
+            shadow_reach: 0.75,
+            shadow_turns: 2,
+            lamp_shadows: 1,
+            occlusion: 1,
+            contact: false,
+            bloom: true,
+            smoothing: false,
+            probes: true,
+            mirror: 1,
+            street: 1,
+            cloud_volume: false,
+            grass_density: 900.0,
+            grass_reach: 70.0,
+            relief: 0.5,
+            fine: false,
+            hair: false,
+            finish_near: 700.0,
+            quality: 0.85,
+        ),
+        Level(
+            name: "high",
+            drawn: 1.0,
+            shadow_reach: 1.0,
+            shadow_turns: 2,
+            lamp_shadows: 2,
+            occlusion: 2,
+            contact: true,
+            bloom: true,
+            smoothing: true,
+            probes: true,
+            mirror: 2,
+            street: 2,
+            cloud_volume: true,
+            grass_density: 1200.0,
+            grass_reach: 100.0,
+            relief: 1.0,
+            fine: true,
+            hair: true,
+            finish_near: 500.0,
+            quality: 1.0,
+        ),
+        Level(
+            name: "ultra",
+            drawn: 1.0,
+            shadow_reach: 1.0,
+            shadow_turns: 1,
+            lamp_shadows: 4,
+            occlusion: 2,
+            contact: true,
+            bloom: true,
+            smoothing: true,
+            probes: true,
+            mirror: 2,
+            street: 3,
+            cloud_volume: true,
+            grass_density: 1200.0,
+            grass_reach: 150.0,
+            relief: 1.0,
+            fine: true,
+            hair: true,
+            finish_near: 250.0,
+            quality: 1.3,
+        ),
+    ]
+
+## `level` without each of its settings in turn, and what that setting is
+## called. A setting the level has not is not in the list.
+fn without(level Level) List[(str, Level)]
+    mut out := List[(str, Level)]()
+    mut other := level
+    if level.drawn > 1.0
+        other.drawn = 1.0
+        out.push(("drawn {level.drawn} times smaller", other))
+        other = level
+    other.shadows = false
+    out.push(("shadows, all", other))
+    other = level
+    if level.shadow_turns > 1
+        other.shadow_turns = 1
+        out.push(("far shadows in turns", other))
+        other = level
+    if level.lamp_shadows > 0
+        other.lamp_shadows = 0
+        out.push(("shadows of {level.lamp_shadows} lamps", other))
+        other = level
+    if level.occlusion > 1
+        other.occlusion = 1
+        out.push(("occlusion, full against half", other))
+        other = level
+    if level.occlusion > 0
+        other.occlusion = 0
+        out.push(("occlusion, all", other))
+        other = level
+    if level.contact
+        other.contact = false
+        out.push(("contact shadows", other))
+        other = level
+    if level.bloom
+        other.bloom = false
+        out.push(("bloom", other))
+        other = level
+    if level.smoothing
+        other.smoothing = false
+        out.push(("smoothing", other))
+        other = level
+    if level.probes
+        other.probes = false
+        out.push(("light probes", other))
+        other = level
+    if level.mirror > 1
+        other.mirror = 1
+        out.push(("mirrored frame in puddles and solids", other))
+        other = level
+    if level.mirror > 0
+        other.mirror = 0
+        out.push(("mirrored frame, all", other))
+        other = level
+    if level.street > 2
+        other.street = 2
+        out.push(("live street, whole against near", other))
+        other = level
+    if level.street > 1
+        other.street = 1
+        out.push(("live street, all", other))
+        other = level
+    if level.cloud_volume
+        other.cloud_volume = false
+        out.push(("clouds with volume", other))
+        other = level
+    if level.grass_reach > 0.0
+        other.grass_reach = 0.0
+        out.push(("grass", other))
+        other = level
+    if level.relief > 0.0
+        other.relief = 0.0
+        out.push(("relief", other))
+        other = level
+    if level.fine
+        other.fine = false
+        out.push(("fine relief", other))
+        other = level
+    if level.hair
+        other.hair = false
+        out.push(("soft hair", other))
+        other = level
+    if level.finish_near > 0.0
+        other.finish_near = 0.0
+        out.push(("skin, cloth and hair, all", other))
+        other = level
+    if level.quality != 1.0
+        other.quality = 1.0
+        out.push(("detail at {level.quality} against 1", other))
+        other = level
+    other.weather = false
+    out.push(("rain, puddles and cover", other))
+    other = level
+    other.marks = false
+    out.push(("marks", other))
+    out
+
+## The same numbers on every run.
+struct Rng
+    state int
+
+fn Rng.unit(mut self) float
+    self.state = (self.state * 1103515245 + 12345) % 2147483648
+    (self.state / 65536 % 4096).to_float() / 4095.0
+
+## A picture `size` on a side whose pixel at `x`, `y` is `at(x, y)`, four numbers.
+fn drawn(size int, at fn(int, int) List[int]) image.Image
+    mut px := List[u8]()
+    px.reserve(size * size * 4)
+    for y in 0..size
+        for x in 0..size
+            for v in at(x, y)
+                px.push(v.max(0).min(255).to_u8())
+    image.Image(width: size, height: size, pixels: bytes.from_list(px))
+
+fn speck(x int, y int, seed int) float
+    mut n := (x * 374761393 + y * 668265263 + seed * 1442695041) % 2147483648
+    n = ((n / 8192) ^ n) * 1274126177 % 2147483648
+    (n / 4096 % 1024).to_float() / 1023.0
+
+## The heights `high`, `n` on a side, as a normal map that repeats, with the
+## heights themselves in its alpha for relief (std.gfx3d.125).
+fn bumps(high List[float], n int, steep float) image.Image
+    drawn(n, |x, y| bump(high, n, steep, x, y))
+
+fn bump(high List[float], n int, steep float, x int, y int) List[int]
+    dx := (high[y * n + (x + 1) % n] - high[y * n + (x + n - 1) % n]) * steep
+    dy := (high[(y + 1) % n * n + x] - high[(y + n - 1) % n * n + x]) * steep
+    d := gfx3d.v3(0.0 - dx, dy, 1.0).unit()
+    [
+        (d.x * 127.0 + 128.0).to_int(),
+        (d.y * 127.0 + 128.0).to_int(),
+        (d.z * 127.0 + 128.0).to_int(),
+        (high[y * n + x] * 255.0).to_int(),
+    ]
+
+## Round stones, 8 by 8, every other row half a stone along.
+fn cobbles() image.Image
+    n := 256
+    mut high := List[float]()
+    for y in 0..n
+        for x in 0..n
+            row := y / 32
+            u := ((x + row % 2 * 16) % 32).to_float() / 16.0 - 0.97
+            v := (y % 32).to_float() / 16.0 - 0.97
+            top := (1.0 - u * u * u * u).max(0.0) * (1.0 - v * v * v * v).max(0.0)
+            high.push((top * 0.94 + speck(x, y, 5) * 0.06).sqrt())
+    bumps(high, n, 2.2)
+
+fn bricks() image.Image
+    n := 256
+    mut high := List[float]()
+    for y in 0..n
+        for x in 0..n
+            across := (x + y / 16 % 2 * 16) % 32
+            joint := y % 16 < 2 or across < 2
+            high.push(if joint then 0.0 else 0.8 + speck(x, y, 9) * 0.2)
+    bumps(high, n, 1.4)
+
+fn weave() image.Image
+    n := 64
+    mut high := List[float]()
+    for y in 0..n
+        for x in 0..n
+            over := (x / 8 + y / 8) % 2 == 0
+            along := (if over then x % 8 else y % 8).to_float() / 3.5 - 1.0
+            high.push(1.0 - along * along)
+    bumps(high, n, 1.0)
+
+## A tuft of leaves on nothing.
+fn leaves() image.Image
+    n := 96
+    mut px := [0.to_u8() for _ in 0..n * n * 4]
+    mut rng := Rng(state: 7)
+    for _ in 0..620
+        cx := (rng.unit() * 95.0).to_int()
+        cy := (rng.unit() * 95.0).to_int()
+        size := 3 + (rng.unit() * 4.0).to_int()
+        shade := 110 + (rng.unit() * 120.0).to_int()
+        fx := cx - n / 2
+        fy := cy - n / 2
+        limit := n / 2 - size - 3
+        if fx * fx + fy * fy > limit * limit
+            continue
+        for dy in 0 - size..size + 1
+            for dx in 0 - size..size + 1
+                if dx * dx + dy * dy * 2 > size * size
+                    continue
+                at := ((cy + dy) * n + cx + dx) * 4
+                px[at] = (shade * 3 / 4).to_u8()
+                px[at + 1] = shade.to_u8()
+                px[at + 2] = (shade / 2).to_u8()
+                px[at + 3] = 255.to_u8()
+    image.Image(width: n, height: n, pixels: bytes.from_list(px))
+
+## Strands down a picture, thinner and softer towards the bottom.
+fn strands() image.Image
+    drawn(128, |x, y| strand(x, y))
+
+fn strand(x int, y int) List[int]
+    hair := x / 4
+    long := 0.6 + 0.4 * speck(hair, 1, 3)
+    v := y.to_float() / 127.0
+    across := ((x % 4).to_float() - 1.5).abs() / 2.0
+    left := ((long - v) * 5.0).max(0.0).min(1.0)
+    tone := 0.7 + 0.3 * speck(hair, 2, 4)
+    [
+        (190.0 * tone).to_int(),
+        (150.0 * tone).to_int(),
+        (110.0 * tone).to_int(),
+        ((1.25 - across * (0.3 + v)) * left * 255.0).to_int(),
+    ]
+
+fn stain() image.Image
+    drawn(64, |x, y| dark(x, y))
+
+fn dark(x int, y int) List[int]
+    u := (x.to_float() + 0.5) / 32.0 - 1.0
+    v := (y.to_float() + 0.5) / 32.0 - 1.0
+    [
+        40,
+        32,
+        26,
+        ((1.5 - 1.7 * (u * u + v * v) + 0.3 * (u * 9.0).sin() * (v * 7.0).sin()) * 210.0).to_int(),
+    ]
+
+## Lit and dark windows on a wall, what it gives off.
+fn windows() image.Image
+    drawn(64, |x, y| pane(x, y))
+
+fn pane(x int, y int) List[int]
+    inside := x % 32 >= 10 and x % 32 < 22 and y % 32 >= 8 and y % 32 < 24
+    bar := x % 32 == 15 or y % 32 == 15
+    if inside and not bar and speck(x / 32, y / 32, 6) > 0.3
+        return [255, 180, 90, 255]
+    [0, 0, 0, 255]
+
+## A figure turned on a lathe: `round` at `tall`, bottom first.
+fn lathe(tall List[float], round List[float], sides int) gfx3d.Mesh
+    mut mesh := gfx3d.empty_mesh()
+    rows := tall.len()
+    for r in 0..rows
+        low := (r - 1).max(0)
+        high := (r + 1).min(rows - 1)
+        slope := (round[low] - round[high]) / (tall[high] - tall[low]).max(1.0e-6)
+        for s in 0..sides + 1
+            a := s.to_float() * 6.283185307 / sides.to_float()
+            n := gfx3d.v3(a.cos(), slope, a.sin()).unit()
+            mesh.positions.extend([a.cos() * round[r], tall[r], a.sin() * round[r]])
+            mesh.normals.extend([n.x, n.y, n.z])
+            mesh.uvs.extend([
+                s.to_float() / sides.to_float(),
+                1.0 - r.to_float() / (rows - 1).to_float(),
+            ])
+    for r in 0..rows - 1
+        for s in 0..sides
+            i := r * (sides + 1) + s
+            j := i + sides + 1
+            mesh.indices.extend([i, j, i + 1, i + 1, j, j + 1])
+    mesh
+
+## A flat sheet facing up, its picture `per` metres wide.
+fn sheet(wide float, long float, per float) gfx3d.Mesh
+    x := wide / 2.0
+    z := long / 2.0
+    gfx3d.Mesh(
+        positions: [-x, 0.0, -z, -x, 0.0, z, x, 0.0, z, x, 0.0, -z],
+        normals: [0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
+        indices: [0, 1, 2, 0, 2, 3],
+        uvs: [0.0, 0.0, 0.0, long / per, wide / per, long / per, wide / per, 0.0],
+    )
+
+## The end of a roof: a flat triangle 1 wide and 1 high, seen from both sides.
+fn gable() gfx3d.Mesh
+    gfx3d.Mesh(
+        positions: [
+            -0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0, 0.0, -0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0,
+            0.0,
+        ],
+        normals: [
+            0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0,
+            -1.0,
+        ],
+        indices: [0, 1, 2, 3, 5, 4],
+        uvs: [0.0, 1.0, 1.0, 1.0, 0.5, 0.5, 0.0, 1.0, 1.0, 1.0, 0.5, 0.5],
+    )
+
+LAND := 256.0
+LAND_ACROSS := 129
+
+## Flat where the street and its houses stand, hills beyond.
+fn hill(x float, z float) float
+    off := ((x.abs() - 16.0) / 40.0).max(0.0).min(1.0)
+    off * off * (3.0 + 2.5 * (x * 0.05).sin() * (z * 0.043).cos() + 1.2 * (z * 0.11 + x * 0.03).sin()) -
+        0.06
+
+fn land(heights List[float]) gfx3d.Mesh
+    n := LAND_ACROSS
+    cell := LAND / (n - 1).to_float()
+    mut mesh := gfx3d.empty_mesh()
+    for j in 0..n
+        for i in 0..n
+            x := i.to_float() * cell - LAND / 2.0
+            z := j.to_float() * cell - LAND + 40.0
+            mesh.positions.extend([x, heights[j * n + i], z])
+            up := gfx3d
+                .v3(hill(x - 0.5, z) - hill(x + 0.5, z), 1.0, hill(x, z - 0.5) - hill(x, z + 0.5))
+                .unit()
+            mesh.normals.extend([up.x, up.y, up.z])
+            mesh.uvs.extend([x / 4.0, z / 4.0])
+    for j in 0..n - 1
+        for i in 0..n - 1
+            a := j * n + i
+            mesh.indices.extend([a, a + n, a + 1, a + 1, a + n, a + n + 1])
+    mesh
+
+## Where grass grows: not on the street nor at the houses.
+fn meadow(x int, y int) List[int]
+    at := (x.to_float() + 0.5) / 256.0 * LAND - LAND / 2.0
+    edge := 5.2 + speck(x, y, 2) * 0.8
+    [255, 255, 255, if at.abs() < edge then 0 else 255]
+
+## The street at its best, and what the levels choose from.
+struct Village
+    scene gfx3d.Scene
+    ## Which items a level changes: those with relief, with hair, the marks.
+    stones List[int]
+    hair List[int]
+    marks int
+    grass gfx3d.Grass
+    clouds gfx3d.Clouds
+    probes int?
+    sky int
+    ## Surroundings drawn once, and two kept live.
+    still int
+    live int
+    ## The item in front of the camera that mirrors: left out of its sides.
+    cart int
+
+SHADOW_REACH := 90.0
+RELIEF_FAR := 15.0
+STREET_LOW := gfx3d.v3(-6.0, 0.0, -100.0)
+STREET_HIGH := gfx3d.v3(6.0, 7.0, 12.0)
+
+fn village(mut r render.Renderer, w int, h int) Village ! render.RenderError
+    # What stands along the street.
+    n := LAND_ACROSS
+    cell := LAND / (n - 1).to_float()
+    heights := [
+        hill((i % n).to_float() * cell - LAND / 2.0, (i / n).to_float() * cell - LAND + 40.0)
+        for i in 0..n * n
+    ]
+    corner := gfx3d.v3(-LAND / 2.0, 0.0, 40.0 - LAND)
+    ground := r.add_ground(gfx3d.ground(heights, n, LAND, cover: drawn(256, meadow)))
+    stone_map := r.add_texture(cobbles(), anisotropy: 8)
+    brick_map := r.add_texture(bricks(), anisotropy: 8)
+    weave_map := r.add_texture(weave())
+    leaf := r.add_texture(leaves(), anisotropy: 4)
+    hair_map := r.add_texture(strands())
+    lit := r.add_texture(windows())
+    white := r.add_texture(drawn(2, |_, _| [255, 255, 255, 255]))
+    road_mesh := sheet(8.0, 120.0, 2.0)
+    road := r.add_mesh(road_mesh)
+    house := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    cube := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    end := r.add_mesh(gable())
+    trunk := r.add_mesh(lathe([0.0, 2.8], [0.22, 0.16], 9))
+    crowns := [
+        r.add_mesh(gfx3d.crown(4.2, 3.4, 260, 0.75, seed: 1)),
+        r.add_mesh(gfx3d.crown(3.6, 3.8, 240, 0.8, seed: 2)),
+    ]
+    crown_far := r.add_mesh(gfx3d.crown(3.9, 3.5, 60, 1.6, seed: 3))
+    crown_shade := r.add_mesh(lathe([-1.6, -0.9, 0.0, 1.0, 1.7], [0.0, 1.4, 1.9, 1.4, 0.0], 9))
+    body := r.add_mesh(lathe(
+        [0.0, 0.02, 0.5, 0.95, 1.1, 1.38, 1.46, 1.5],
+        [0.0, 0.27, 0.21, 0.16, 0.18, 0.21, 0.09, 0.0],
+        40,
+    ))
+    head := r.add_mesh(lathe(
+        [1.42, 1.47, 1.53, 1.6, 1.66, 1.7],
+        [0.0, 0.06, 0.1, 0.105, 0.08, 0.0],
+        32,
+    ))
+    hair := r.add_mesh(
+        lathe([1.36, 1.5, 1.6, 1.68, 1.72], [0.15, 0.135, 0.125, 0.09, 0.0], 32).combed(),
+    )
+    barrel := r.add_mesh(lathe([0.0, 0.01, 0.5, 1.0, 1.01], [0.0, 0.34, 0.42, 0.34, 0.0], 32))
+    pole := r.add_mesh(lathe([0.0, 3.2], [0.06, 0.05], 10))
+    for crown in crowns
+        r.set_detail(crown, [gfx3d.Detail(from: 45.0, mesh: crown_far)])?
+    mut dice := Rng(state: 20261226)
+    mut stones := List[int]()
+    mut hairs := List[int]()
+    mut items := [
+        gfx3d.Instance(
+            mesh: r.add_mesh(land(heights)),
+            at: gfx3d.v3(0.0, 0.0, 0.0),
+            color: 0x5b6a34,
+            casts: false,
+        ),
+        gfx3d.Instance(
+            mesh: road,
+            at: gfx3d.v3(0.0, 0.0, -48.0),
+            color: 0x6c6862,
+            shine: 0.35,
+            gloss: 30.0,
+            normals: stone_map,
+            relief: 0.05,
+            casts: false,
+        ),
+    ]
+    stones.push(1)
+    mut boxes := List[gfx3d.Instance]()
+    mut lamps := List[gfx3d.PointLight]()
+    for k in 0..24
+        side := if k % 2 == 0 then -1.0 else 1.0
+        z := 2.0 - (k / 2).to_float() * 9.0
+        if k == 3 or k == 8 or k == 13
+            # A gap with a view of the hills.
+            continue
+        tall := 4.4 + dice.unit() * 2.0
+        color := [0xa48d74, 0x9a7e6a, 0xb09a80, 0x8c8478][k % 4]
+        stones.push(items.len())
+        items.push(gfx3d.Instance(
+            mesh: house,
+            at: gfx3d.v3(side * 9.0, tall / 2.0, z),
+            color: color,
+            scale: gfx3d.v3(7.0, tall, 7.0),
+            normals: brick_map,
+            emissive: lit,
+            tile: 3.0,
+            relief: 0.03,
+        ))
+        boxes.push(gfx3d.Instance(
+            mesh: 0,
+            at: gfx3d.v3(side * 9.0, tall / 2.0, z),
+            color: color,
+            scale: gfx3d.v3(7.0, tall, 7.0),
+        ))
+        for slope in [-1.0, 1.0]
+            items.push(gfx3d.Instance(
+                mesh: cube,
+                at: gfx3d.v3(side * 9.0 + slope * 1.92, tall + 1.34, z),
+                color: 0x5a3a30,
+                scale: gfx3d.v3(4.9, 0.18, 7.6),
+                roll: slope * -0.62,
+            ))
+        for face in [-3.48, 3.48]
+            items.push(gfx3d.Instance(
+                mesh: end,
+                at: gfx3d.v3(side * 9.0, tall, z + face),
+                color: color,
+                scale: gfx3d.v3(7.0, 2.6, 1.0),
+            ))
+        # A roof over the door, for the rain to stay off.
+        items.push(gfx3d.Instance(
+            mesh: cube,
+            at: gfx3d.v3(side * 4.9, 2.5, z),
+            color: 0x3c3028,
+            scale: gfx3d.v3(1.5, 0.12, 2.6),
+        ))
+    for k in 0..12
+        side := if k % 2 == 0 then 1.0 else -1.0
+        at := gfx3d.v3(side * 3.7, 0.0, -1.5 - k.to_float() * 8.5)
+        items.push(gfx3d.Instance(mesh: pole, at: at, color: 0x202428, shine: 0.8, gloss: 40.0))
+        items.push(gfx3d.Instance(
+            mesh: cube,
+            at: at.plus(gfx3d.v3(0.0, 3.3, 0.0)),
+            color: 0xffe0b0,
+            scale: gfx3d.v3(0.26, 0.3, 0.26),
+            emissive: white,
+            glow: 1.0,
+            casts: false,
+        ))
+        lamps.push(gfx3d.PointLight(
+            at: at.plus(gfx3d.v3(0.0, 3.3, 0.0)),
+            color: 0xffb468,
+            strength: 1.8,
+            reach: 9.0,
+        ))
+    for k in 0..320
+        side := if k % 2 == 0 then -1.0 else 1.0
+        x := side * (16.0 + dice.unit() * 90.0)
+        z := 20.0 - dice.unit() * 190.0
+        base := gfx3d.v3(x, hill(x, z), z)
+        items.push(gfx3d.Instance(mesh: trunk, at: base, color: 0x4a3626))
+        items.push(gfx3d.Instance(
+            mesh: crowns[k % 2],
+            at: base.plus(gfx3d.v3(0.0, 3.9, 0.0)),
+            color: [0xa8c070, 0x98b060, 0xb8b868][k % 3],
+            texture: leaf,
+            turn: k.to_float(),
+            cutoff: 0.5,
+            sway: 0.1,
+            through: 0.5,
+            shadow_mesh: crown_shade,
+        ))
+    # Fences: small things in number, which the processor pays for.
+    for k in 0..2400
+        side := if k % 2 == 0 then -1.0 else 1.0
+        x := side * (14.0 + (k / 2 % 4).to_float() * 16.0)
+        z := 30.0 - (k / 8).to_float() * 0.6
+        items.push(gfx3d.Instance(
+            mesh: cube,
+            at: gfx3d.v3(x, hill(x, z) + 0.5, z),
+            color: 0x6a5238,
+            scale: gfx3d.v3(0.08, 1.0, 0.14),
+        ))
+    # Things with a shine: barrels, a steel cart with paint, a pond.
+    for k in 0..14
+        side := if k % 3 == 0 then -1.0 else 1.0
+        items.push(gfx3d.Instance(
+            mesh: barrel,
+            at: gfx3d.v3(side * (2.9 + dice.unit() * 0.6), 0.0, 1.5 - k.to_float() * 6.3),
+            color: [0x9aa2ac, 0xa8704c, 0x7c828a][k % 3],
+            metal: 1.0,
+            rough: 0.22 + 0.1 * (k % 3).to_float(),
+        ))
+    cart := items.len()
+    items.push(gfx3d.Instance(
+        mesh: cube,
+        at: gfx3d.v3(-2.1, 0.75, -1.4),
+        color: 0x7a1c1a,
+        scale: gfx3d.v3(1.5, 0.9, 2.6),
+        turn: 0.25,
+        rough: 0.12,
+    ))
+    pond := r.add_mesh(sheet(5.6, 6.4, 2.0))
+    items.push(gfx3d.Instance(
+        mesh: pond,
+        at: gfx3d.v3(8.2, -0.02, -7.0),
+        color: 0x6e6448,
+        casts: false,
+    ))
+    items.push(gfx3d.Instance(
+        mesh: pond,
+        at: gfx3d.v3(8.2, 0.25, -7.0),
+        color: 0x103c44,
+        shine: 0.9,
+        gloss: 60.0,
+        veil: 0,
+        casts: false,
+    ))
+    # Villagers, three of them close to the camera.
+    for k in 0..26
+        side := if k % 2 == 0 then 1.0 else -1.0
+        at := if k < 3 then [
+            gfx3d.v3(0.95, 0.0, 2.6),
+            gfx3d.v3(1.9, 0.0, 1.4),
+            gfx3d.v3(-0.35, 0.0, 0.2),
+        ][k] else gfx3d.v3(side * (0.6 + dice.unit() * 2.0), 0.0, 0.0 - k.to_float() * 2.7)
+        turn := dice.unit() * 6.0
+        items.push(gfx3d.Instance(
+            mesh: body,
+            at: at,
+            color: [0x34506b, 0x7b3a34, 0x4a5b34, 0x6b5a7b][k % 4],
+            turn: turn,
+            rough: 0.85,
+            finish: 0,
+            fine: weave_map,
+        ))
+        items.push(gfx3d.Instance(
+            mesh: head,
+            at: at,
+            color: 0xd9a989,
+            turn: turn,
+            rough: 0.5,
+            finish: 1,
+        ))
+        hairs.push(items.len())
+        items.push(gfx3d.Instance(
+            mesh: hair,
+            at: at,
+            color: [0xffffff, 0xb0a090, 0xffe0b0][k % 3],
+            texture: hair_map,
+            turn: turn,
+            cutoff: 0.5,
+            rough: 0.5,
+            finish: 2,
+        ))
+    # Stains on the street.
+    mut marks := gfx3d.Marks(most: 80)
+    for k in 0..80
+        _ := marks.add(
+            gfx3d.Stamp(
+                at: gfx3d.v3(dice.unit() * 6.0 - 3.0, 0.0, 6.0 - dice.unit() * 60.0),
+                way: gfx3d.v3(0.0, -1.0, 0.0),
+                wide: 1.4,
+                tall: 1.4,
+                turn: k.to_float(),
+            ),
+            road_mesh,
+            items[1],
+        )
+    marked := items.len()
+    items.push(marks.item(r.add_mesh(marks.mesh()), r.add_texture(stain()), 1))
+
+    # An overcast evening with a low sun, after rain and with some still falling.
+    sun := gfx3d.v3(0.5, 0.34, -0.8)
+    faces := gfx3d.sky_faces(gfx3d.Sky(sun: sun, clouds: 0.3, bright: 0.55)) else err
+        return render.RenderError(why: "{err}")
+    sky := r.add_environment(faces)
+    aspect := w.to_float() / h.to_float()
+    mut scene := gfx3d.scene(walk(0.0, aspect), items, 0x8a98ac)
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(0.0 - sun.x, 0.0 - sun.y, 0.0 - sun.z).unit(),
+        ambient: 0.42,
+        diffuse: 0.95,
+        shadows: true,
+        shadow_reach: SHADOW_REACH,
+        shadow_steps: 3,
+        sun_color: 0xffd0a0,
+        ambient_color: 0x90a4c8,
+        ground_color: 0x4a4038,
+        mirror: 1.0,
+        points: lamps,
+    )
+    scene.finishes = [
+        gfx3d.Finish(sheen: 0x505050, soak: 0.8, fine: 0.7, fine_tile: 24.0),
+        gfx3d.Finish(scatter: 0x7a3320),
+        gfx3d.Finish(fringe: 0.8, strand: 0.45),
+    ]
+    scene.veils = [
+        gfx3d.Veil(deep: 0.5, waves: 0.12, span: 1.6, mirror: true, bend: 1.0, under: 0x3f9a96),
+        gfx3d.Veil(laid: true, far: 60.0),
+    ]
+    scene.fog = gfx3d.Fog(color: 0x8c96a8, density: 0.006)
+    scene.grade = gfx3d.Grade(exposure: 1.1)
+    scene.look = gfx3d.Look(saturation: 1.08, contrast: 1.05)
+    scene.environment = sky
+    scene.sky = true
+    scene.wind = gfx3d.v3(1.2, 0.0, 0.5)
+
+    # The light that comes back from the walls, worked out once.
+    grid := probes.grid(gfx3d.v3(-5.0, 0.4, -98.0), gfx3d.v3(3.3, 2.4, 6.0), 4, 3, 19)
+    boxes.push(gfx3d.Instance(
+        mesh: 0,
+        at: gfx3d.v3(0.0, -0.5, -50.0),
+        color: 0x6c6862,
+        scale: gfx3d.v3(60.0, 1.0, 140.0),
+    ))
+    mut plain := gfx3d.scene(scene.camera, boxes, 0x8a98ac)
+    plain.light = scene.light
+    plain.grade = scene.grade
+    plain.environment = scene.environment
+    seen := probes.world([gfx3d.box(1.0, 1.0, 1.0)], plain)
+    mut held := probes.probes([grid])
+    for _ in 0..6
+        _ := held.fill(seen, plain, 100000)
+        _ := held.settle(10.0)
+    Village(
+        scene: scene,
+        stones: stones,
+        hair: hairs,
+        marks: marked,
+        grass: gfx3d.Grass(
+            ground: ground,
+            at: corner,
+            height: 0.32,
+            root: 0x2c4416,
+            tip: 0x8a9a3c,
+            far: 0x66752f,
+        ),
+        clouds: gfx3d.Clouds(
+            picture: r.add_texture(gfx3d.cloud_picture()),
+            cover: 0.5,
+            size: 1800.0,
+            height: 320.0,
+        ),
+        probes: r.add_probes(held),
+        sky: sky,
+        still: r.add_live_environment(),
+        live: r.add_live_environment(),
+        cart: cart,
+    )
+
+## The camera `t` seconds into a walk down the street.
+fn walk(t float, aspect float) gfx3d.Camera
+    eye := gfx3d.v3(0.3 + 0.1 * (t * 2.0).sin(), 1.68, 5.4 - t * 1.3)
+    gfx3d.camera(eye, eye.plus(gfx3d.v3((t * 0.6).sin() * 1.5 + 0.3, -1.1, -10.0)), 60.0, aspect)
+
+## The village as `level` has it: what `Scene.at_level` is to do.
+fn at_level(v Village, level Level) gfx3d.Scene
+    mut scene := v.scene
+    scene.light.shadows = level.shadows
+    scene.light.shadow_reach = SHADOW_REACH * level.shadow_reach
+    scene.light.shadow_turns = level.shadow_turns
+    scene.light.lamp_shadows = level.lamp_shadows
+    if level.occlusion > 0
+        scene.occlusion = gfx3d.Occlusion(radius: 0.7, horizon: true, half: level.occlusion == 1)
+    scene.light.contact = if level.contact then 0.3 else 0.0
+    if level.bloom
+        scene.bloom = gfx3d.Bloom(threshold: 0.8, strength: 0.45)
+    if level.smoothing
+        scene.smoothing = gfx3d.Smoothing()
+    if level.probes
+        scene.probes = v.probes
+    if level.mirror > 0
+        scene.mirror_frame = gfx3d.MirrorFrame(solids: level.mirror > 1)
+    if level.street > 0
+        scene.reflections = if level.street == 1 then v.still else v.live
+    mut clouds := v.clouds
+    clouds.thick = if level.cloud_volume then 300.0 else 0.0
+    scene.clouds = clouds
+    if level.grass_reach > 0.0
+        mut grass := v.grass
+        grass.density = level.grass_density
+        grass.reach = level.grass_reach
+        scene.grass = [grass]
+    for n in v.stones
+        scene.items[n].relief_far = RELIEF_FAR * level.relief
+        if level.relief <= 0.0
+            scene.items[n].relief = 0.0
+    for n in 0..scene.finishes.len()
+        scene.finishes[n].near = level.finish_near
+        if not level.fine
+            scene.finishes[n].fine = 0.0
+        if not level.hair
+            scene.finishes[n].fringe = 0.0
+            scene.finishes[n].strand = 0.0
+    if level.finish_near <= 0.0
+        scene.finishes = []
+        for n in 0..scene.items.len()
+            scene.items[n].finish = none
+    if level.weather
+        scene.wetness = 0.7
+        scene.puddles = gfx3d.Puddles(amount: 0.35, size: 2.2, rings: 0.4)
+        scene.rain = 0.35
+        scene.splashes = 0.35
+        scene.rain_cover = gfx3d.RainCover()
+    if not level.marks
+        _ := scene.items.remove_at(v.marks)
+    scene.quality = level.quality
+    scene.shrink = level.drawn
+    scene
+
+## The times of one frame in milliseconds: on the clock, the card's and the
+## program's own.
+struct Spent
+    clock float
+    card float
+    program float
+
+fn middle(values List[float]) float
+    if values.len() == 0
+        return 0.0
+    sorted := values.sorted()
+    sorted[sorted.len() / 2]
+
+fn middles(all List[Spent]) Spent
+    Spent(
+        clock: middle([s.clock for s in all]),
+        card: middle([s.card for s in all]),
+        program: middle([s.program for s in all]),
+    )
+
+## Where frames go: the program's memory, or Metal's surfaces as in a window.
+struct Stage
+    w int
+    h int
+    targets List[metal.Shared]
+    turn int = 0
+
+## The first frames of a run are not counted: what they keep of the frame
+## before is another scene's.
+SETTLES := 6
+
+## Draws `count` frames of the walk and gives the middle of their times.
+fn run(
+    mut r render.Renderer,
+    v Village,
+    scene gfx3d.Scene,
+    level Level,
+    mut stage Stage,
+    dst *u8,
+    count int,
+) Spent ! render.RenderError
+    mut moving := scene
+    aspect := stage.w.to_float() / stage.h.to_float()
+    mut all := List[Spent]()
+    for f in 0..count + SETTLES
+        t := f.to_float() / 60.0
+        moving.camera = walk(t, aspect)
+        moving.time = t + 1.0
+        start := time.mono_ns()
+        if level.street > 1
+            _ := r.refresh_environment(
+                v.live,
+                moving,
+                gfx3d.v3(-2.1, 1.0, -1.4),
+                reach: if level.street == 2 then 30.0 else 300.0,
+                leave_out: [v.cart],
+                walls: (STREET_LOW, STREET_HIGH),
+            )?
+        besides := (time.mono_ns() - start).to_float() / 1.0e6
+        if stage.targets.len() > 0
+            r.render_shared(
+                moving,
+                stage.w,
+                stage.h,
+                stage.targets[stage.turn % stage.targets.len()],
+                ahead: true,
+            )?
+        else
+            unsafe
+                r.render_enlarged_to(moving, stage.w, stage.h, stage.w, stage.h, dst)?
+        stage.turn += 1
+        clock := (time.mono_ns() - start).to_float() / 1.0e6
+        if f < SETTLES
+            continue
+        times := r.timings() else continue
+        all.push(Spent(
+            clock: clock,
+            card: (times.gpu_ms else 0.0) + (times.around_ms else 0.0),
+            program: times.cpu_ms + besides,
+        ))
+    middles(all)
+
+fn fixed(ms float) str
+    "{ms:.2}"
+
+## `text` with spaces before it, `wide` in all.
+fn right(text str, wide int) str
+    mut out := text
+    while out.len() < wide
+        out = " {out}"
+    out
+
+fn left(text str, wide int) str
+    mut out := text
+    while out.len() < wide
+        out = "{out} "
+    out
+
+fn save(name str, picture image.Image)
+    data := png.encode(picture) else err
+        print("cannot make {name}: {err}")
+        return
+    fs.write_bytes(name, data) else err
+        print("cannot write {name}: {err}")
+
+## The megabytes in use on the first NVIDIA card by every program, or none.
+fn card_memory() int?
+    said := proc.run("nvidia-smi", [
+        "--query-gpu=memory.used",
+        "--format=csv,noheader,nounits",
+    ]) else return none
+    lines := said.out.lines()
+    if lines.len() == 0
+        return none
+    lines[0].trim().to_int()
+
+## What the program says, on the screen at once and kept for its file.
+struct Report
+    lines List[str] = []
+
+fn Report.say(mut self, line str)
+    print(line)
+    io.flush()
+    self.lines.push(line)
+
+## The first line a program of the system says, or none.
+fn asked(program str, words List[str]) str?
+    said := proc.run(program, words) else return none
+    lines := said.out.lines()
+    if lines.len() == 0 or lines[0].trim() == ""
+        return none
+    lines[0].trim()
+
+## The machine's card, as well as the system can tell.
+fn machine() str
+    if name := asked("nvidia-smi", ["--query-gpu=name,driver_version", "--format=csv,noheader"])
+        return name
+    if name := asked("sysctl", ["-n", "machdep.cpu.brand_string"])
+        return name
+    "a card the system does not name"
+
+fn main() !
+    args := env.args()
+    mut sizes := List[int]()
+    mut wanted := List[str]()
+    mut folder := "."
+    mut memory := false
+    mut quick := false
+    mut report := Report()
+    names := [level.name for level in levels()]
+    for word in args
+        if n := word.to_int()
+            sizes.push(n)
+        elif names.contains(word)
+            wanted.push(word)
+        elif word == "memory"
+            memory = true
+        elif word == "quick"
+            quick = true
+        else
+            folder = word
+    w := if sizes.len() == 2 then sizes[0].max(64) else 1920
+    h := if sizes.len() == 2 then sizes[1].max(64) else 1080
+    chosen := [level for level in levels() if wanted.len() == 0 or wanted.contains(level.name)]
+    before := card_memory()
+    mut r := render.open()
+    if r.backend() == "software"
+        report.say("levels: no graphics card to time: {r.refused()}")
+        return
+    if not memory
+        report.say("levels: {machine()}, {r.backend()}, {w}x{h}")
+    r.prepare_shrinks([1.25, 1.5])
+    v := village(mut r, w, h)?
+    # The surroundings of the levels that do not keep them live. They are
+    # drawn as the best level has the street, but mirror nothing themselves.
+    mut calm := at_level(v, levels()[1])
+    calm.reflections = v.still
+    _ := r.refresh_environment(
+        v.still,
+        calm,
+        gfx3d.v3(-2.1, 1.0, -1.4),
+        reach: 300.0,
+        leave_out: [v.cart],
+        cut: true,
+        walls: (STREET_LOW, STREET_HIGH),
+    )?
+    mut targets := List[metal.Shared]()
+    for _ in 0..3
+        if made := r.shared(w, h)
+            targets.push(made)
+    mut stage := Stage(w: w, h: h, targets: targets)
+    unsafe
+        dst := mem.alloc(w * h * 4, 0.to_u8())
+        for level in chosen
+            scene := at_level(v, level)
+            others := if quick or memory then List[(str, Level)]() else without(level)
+            started := time.mono_ns()
+            mut named := [scene]
+            for _, other in others
+                named.push(at_level(v, other))
+            r.prepare_all(named, w, h)?
+            if not memory
+                report.say("")
+                report.say("== {level.name}: made ready in {(time.mono_ns() - started) / 1000000} ms")
+            first := run(mut r, v, scene, level, mut stage, dst, 30)?
+            if memory
+                held := (proc.memory(proc.pid()) else 0) / 1048576
+                now := card_memory()
+                report.say("memory: the program holds {held} MB")
+                if a := before
+                    if b := now
+                        report.say("memory: the card holds {b - a} MB more than before it started")
+                continue
+            # About half a second a run, so that a slow machine is done as
+            # soon as a fast one.
+            count := (450.0 / first.clock.max(1.0)).to_int().max(12).min(90)
+            rounds := if first.clock > 40.0 then 2 else 4
+            whole := run(mut r, v, scene, level, mut stage, dst, count * 2)?
+            times := r.timings()
+            report.say("frame {fixed(whole.clock)} ms, card {fixed(whole.card)}, program {fixed(whole.program)}")
+            # Off Metal the frames here wait for each other; a game's do not.
+            game := if stage.targets.len() > 0 then whole.clock else whole.card.max(whole.program)
+            report.say("a game in a window: about {fixed(game)} ms, {(1000.0 / game.max(0.01)).to_int()} frames a second at most")
+            if t := times
+                report.say("{t.draws} draws, {t.triangles} triangles, {t.blades} blades; shadow maps {fixed(t.shadows_ms else 0.0)} ms, solid {fixed(t.opaque_ms else 0.0)}, see-through {fixed(t.see_through_ms else 0.0)}, live street {fixed(t.around_ms else 0.0)}")
+            if others.len() > 0
+                report.say("{left("what it adds, ms", 36)}{right("frame", 8)}{right("card", 8)}{right("program", 9)}{right("apart", 8)}")
+            for n in 0..others.len()
+                name, other := others[n]
+                mut clocks := List[float]()
+                mut cards := List[float]()
+                mut programs := List[float]()
+                for turn in 0..rounds
+                    # Which of the two goes first changes, for a card that
+                    # warms up or slows down.
+                    mut whole_one := Spent(clock: 0.0, card: 0.0, program: 0.0)
+                    mut less := whole_one
+                    for half in 0..2
+                        if (turn + half) % 2 == 0
+                            whole_one = run(mut r, v, scene, level, mut stage, dst, count)?
+                        else
+                            less = run(mut r, v, named[n + 1], other, mut stage, dst, count)?
+                    clocks.push(whole_one.clock - less.clock)
+                    cards.push(whole_one.card - less.card)
+                    programs.push(whole_one.program - less.program)
+                # How far the turns lie apart: less than that is noise.
+                main_one := if stage.targets.len() > 0 then clocks else cards
+                apart := (main_one.max() else 0.0) - (main_one.min() else 0.0)
+                report.say("{left(name, 36)}{right(fixed(middle(clocks)), 8)}{right(fixed(middle(cards)), 8)}{right(fixed(middle(programs)), 9)}{right(fixed(apart), 8)}")
+            # The picture, once everything kept from frame to frame is there.
+            mut still := scene
+            still.time = 1.5
+            mut picture := r.render_enlarged(still, w, h, w, h)?
+            for _ in 0..12
+                picture = r.render_enlarged(still, w, h, w, h)?
+            save("{folder}/level-{level.name}.png", picture)
+        mem.free(dst)
+    if memory
+        return
+    report.say("")
+    if own := env.executable()
+        for level in chosen
+            said := proc.run(own, ["{w}", "{h}", level.name, "memory"]) else continue
+            for line in said.out.lines()
+                if line.starts_with("memory:")
+                    report.say("{level.name}, {line}")
+    report.say("levels: done")
+    name := "{folder}/levels-{w}x{h}.txt"
+    fs.write_text(name, "{report.lines.join("\n")}\n") else err
+        print("cannot write {name}: {err}")
