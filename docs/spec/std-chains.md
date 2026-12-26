@@ -117,3 +117,17 @@ fn main()
 place at rest, and the lengths are put right from that end and from the root
 in turn: a washing line, a rope between two posts. A chain shorter than the
 way between its ends is stretched at its lower end. *(ADR 1803)*
+
+```ail rules=std.chains.12
+use std.chains
+
+fn main()
+    mut cloth := chains.chains()
+    rope := cloth.add(chains.Garment(chains: 1, points: 2, length: 0.6, hold: 0.0, reach: 9.0, tied: true))
+    for _ in 0..120
+        cloth.set(rope, [0.0, 2.0, 0.0], [0.5, 2.0, 0.0, 1.0, 2.0, 0.0])
+        cloth.step(1.0 / 60.0, chains.Air())
+    x, y, _ := cloth.point(rope, 0, 1)
+    _, sag, _ := cloth.point(rope, 0, 0)
+    print("{x} {y} {sag < 1.9}")   # 1.0 2.0 true
+```
