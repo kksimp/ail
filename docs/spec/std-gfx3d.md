@@ -2554,6 +2554,13 @@ the same handle, for land a program reshapes, and
 `renderer.release_ground(handle)` lets it go: a field that still names it
 has no blades, and the handle is not given again. Both are safe while the
 GPU still draws the frame before.
+A renderer keeps all grounds in one buffer of at least `GROUND_ROOM` words
+(8 MB) and hands the GPU the words (`ground.parts()`) of those that changed,
+no others: `GroundPlaces` puts each at a free place, and one let go is free
+again `GROUND_REST` (2) frames later, so nothing waits for the GPU. Only
+grounds that no longer fit make a new buffer, twice as large as they need.
+The pipelines of grass are made by `renderer.prepare` for a scene with a
+field, or else in the first frame with one.
 `ground.height_at(x, z)` is the height between the four heights around a
 place, and the slopes along x and z. The field's `at` is where the ground's
 corner stands. The ground is cut into squares of `GRASS_TILE` (8) units, and

@@ -2946,6 +2946,50 @@ fn grassy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         off, worst, changed := blocks_off(a, b, bare)
         print("grass by place (round {round}): {off} of 256 blocks differ {off < 8}, worst {worst}, {changed > 20000} drawn")
     scene.grass = []
+    # Plots of land that come and go as a player walks (std.gfx3d.95): each
+    # step lets one go, puts one in another's place or adds one, and only that
+    # one's words are sent; the rest must stay as they were.
+    scene.grade = none
+    scene.wetness = 0.0
+    scene.light.shadows = false
+    scene.camera = gfx3d.camera(gfx3d.v3(32.0, 9.0, -6.0), gfx3d.v3(32.0, 0.0, 30.0), 60.0, 1.0)
+    mut plots := List[int]()
+    for step in 0..12
+        # Heights, cover and size of their own, so that a plot on another's
+        # words would show.
+        across := 9 + step * 2
+        rise := (step % 4).to_float() * 0.4
+        own := gfx3d.ground(
+            [rise for _ in 0..across * across],
+            across,
+            32.0,
+            cover: (if step % 3 == 0 then none else path),
+            growth: (if step % 2 == 0 then growth else none),
+        )
+        if step < 4
+            plots.push(gpu.add_ground(own))
+            _ := cpu.add_ground(own)
+        elif step % 4 == 1
+            gpu.release_ground(plots[step % 3])
+            cpu.release_ground(plots[step % 3])
+            plots[step % 3] = gpu.add_ground(own)
+            _ := cpu.add_ground(own)
+        else
+            gpu.set_ground(plots[step * 3 % 4], own)
+            cpu.set_ground(plots[step * 3 % 4], own)
+        scene.grass = []
+        for n, plot in plots.enumerate()
+            mut beside := field
+            beside.ground = plot
+            beside.at = gfx3d.v3((n % 2).to_float() * 32.0, 0.0, (n / 2).to_float() * 32.0)
+            scene.grass.push(beside)
+        a := gpu.render(scene, 256, 256)?
+        if step < 3
+            continue
+        b := cpu.render(scene, 256, 256)?
+        off, worst, changed := blocks_off(a, b, bare)
+        print("grass on plots (step {step}): {off} of 256 blocks differ {off < 8}, worst {worst}, {changed > 5000} drawn")
+    scene.grass = []
 
 fn windy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
     floor := gpu.add_mesh(gfx3d.box(30.0, 0.2, 30.0))
