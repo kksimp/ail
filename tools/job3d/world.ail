@@ -53,6 +53,10 @@
 ## small normal map that repeats 40 times across it (std.gfx3d.135).
 ## `watermirror` has the water alone mirror the frame before; `allmirror` with it has shiny
 ## solid things do so too, `keptframe` those and not the water. `up` looks at the sky alone.
+## `street` mirrors live surroundings
+## (std.gfx3d.136) seen from the eye, one side of 128 pixels
+## drawn before each frame, and prints what the sides took; `streetnear` leaves
+## out what is farther than 30 from it.
 ## With `walkers` as well, 300 props spread over the land walk to and fro in
 ## every frame, as figures in a game do: what stands still is then all that a
 ## renderer can keep from the frame before.
@@ -772,6 +776,12 @@ fn main() ! render.RenderError
             ) else break
             targets.push(made)
         print("into {targets.len()} shared surfaces, '{shared_how}'")
+    near_street := extras.contains("streetnear")
+    live := if near_street or extras.contains("street") then r.add_live_environment() else -1
+    if live >= 0
+        scene.reflections = live
+    mut arounds := List[float]()
+    mut sides := List[float]()
     unsafe
         dst := mem.alloc(w.max(grow_w) * h.max(grow_h) * 4, 0.to_u8())
         for f in 0..frames + 1
@@ -823,6 +833,16 @@ fn main() ! render.RenderError
                             scene.items[n].pitch = pitch
             # As a game does: the scene is kept, and only its camera moves.
             scene.camera = gfx3d.camera(eye, target, 60.0, w.to_float() / h.to_float())
+            begun := time.mono_ns()
+            if live >= 0
+                _ := r.refresh_environment(
+                    live,
+                    scene,
+                    eye,
+                    reach: if near_street then 30.0 else 300.0,
+                )?
+            besides := (time.mono_ns() - begun).to_float() / 1000000.0
+            sides.push(besides)
             spent := frame(
                 mut r,
                 scene,
@@ -834,7 +854,7 @@ fn main() ! render.RenderError
                 ahead: shared_how == "ahead",
                 out_w: grow_w,
                 out_h: grow_h,
-            )?
+            )? + besides
             most = most.max(held_mb())
             if f == 0
                 first = spent
@@ -850,6 +870,10 @@ fn main() ! render.RenderError
                 split[2] += times.see_through_ms else 0.0
                 draws += times.draws
                 triangles += times.triangles
+                if live >= 0
+                    arounds.push(times.around_ms else 0.0)
+        if live >= 0
+            print("live surroundings: a side took the gpu {middle(arounds, 0.5):.2} ms a frame, which the frame's gpu time leaves out, and the call {middle(sides, 0.5):.2} ms")
         print("first frame (hands over every mesh and picture): {first:.1} ms")
         print("frame on the clock: middle {middle(walls, 0.5):.2} ms, 95th in 100 {middle(walls, 0.95):.2}, worst {middle(walls, 1.0):.2}")
         # Which frames were slow, so that a worst frame can be told from the

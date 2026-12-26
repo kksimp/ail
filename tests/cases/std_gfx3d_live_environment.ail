@@ -1,0 +1,318 @@
+## Surroundings that show the scene as it is now (std.gfx3d.136): one side is
+## drawn anew at each call, a whole round shows over the next six, and
+## nothing is drawn while nothing in view mirrors it.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.gfx3d.spirv
+use std.image
+
+fn near_to(a int, b int, off int) bool
+    mut worst := 0
+    for part in [16777216, 65536, 256]
+        worst = worst.max((a / part % 256 - b / part % 256).abs())
+    worst <= off
+
+## The most a channel differs between two pictures.
+fn apart(a image.Image, b image.Image) int
+    mut worst := 0
+    for k in 0..a.pixels.len()
+        worst = worst.max((a.pixels[k].to_int() - b.pixels[k].to_int()).abs())
+    worst
+
+## The most the green of two pixels side by side differs in the lower half.
+fn roughest(a image.Image) int
+    mut worst := 0
+    for y in a.height / 2..a.height
+        for x in 1..a.width
+            worst = worst.max(((a.pixel(x, y) >> 16) % 256 - (a.pixel(x - 1, y) >> 16) % 256).abs())
+    worst
+
+fn flat(size int, value int) image.Image
+    image.Image(
+        width: size,
+        height: size,
+        pixels: bytes.from_list([value.to_u8() for _ in 0..size * size * 4]),
+    )
+
+fn main() ! render.RenderError
+    # Half way from one picture to another, and which copy is the blurriest,
+    # with the live quarter and the bright half a GPU is told of.
+    print("half way {gfx3d.mixed_picture(flat(1, 10), flat(1, 201), 0.5).pixels[0]}")
+    mut held := gfx3d.environment([flat(32, 0) for _ in 0..gfx3d.LIVE_SIDES])
+    mut told := [held.last_copy()]
+    held.live = true
+    told.push(held.last_copy())
+    held.bright = true
+    told.push(held.last_copy())
+    print("the blurriest copy {told}")
+    # A surface that only rain makes shiny takes the blurriest.
+    print("gloss {gfx3d.live_gloss(0.5, 40.0)}, dull when dry {gfx3d.live_gloss(0.0, 40.0)}")
+    mut r := render.software()
+    box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    at := gfx3d.v3(0.0, 0.0, 0.3)
+    # A mirror on the wall, seen from 3 in front of it, and a red block
+    # behind the eye, 4 wide, whose face stands 8 from the mirror.
+    pane := gfx3d.Instance(
+        mesh: box,
+        at: gfx3d.v3(0.0, 0.0, -0.1),
+        color: 0xffffff,
+        scale: gfx3d.v3(6.0, 6.0, 0.2),
+        metal: 1.0,
+        rough: 0.0,
+    )
+    red := gfx3d.Instance(
+        mesh: box,
+        at: gfx3d.v3(0.0, 0.0, 10.0),
+        color: 0xc02010,
+        scale: gfx3d.v3(4.0, 4.0, 4.0),
+    )
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 0.0, 3.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0),
+        [pane, red],
+        0x204060,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 1.0, diffuse: 0.0)
+    # What counts as mirroring, and the scene a side is drawn from.
+    print("shows it: the pane {scene.shows_around(pane)}, the block {scene.shows_around(red)}")
+    back := scene.live_side([red], at, 4, 0.1, 50.0)
+    print("a side holds {back.items.len()} item, sees the block {back.camera.sees(gfx3d.identity(), gfx3d.v3(-2.0, -2.0, 8.0), gfx3d.v3(2.0, 2.0, 12.0))}, and mirrors nothing live {back.reflections == none}")
+    street := r.add_live_environment(size: 32)
+    scene.reflections = street
+    dark := r.render(scene, 64, 64)?
+    print("before the first call the mirror is {dark.pixel(32, 32).to_hex()}")
+    print("the first call draws: {r.refresh_environment(street, scene, at)?}")
+    # The line of sight that meets the pane x from its middle leaves it as
+    # (x, 0, 3), so the block's edge shows at x = 3 * 2 / 8, 14 pixels from
+    # the picture's middle.
+    first := r.render(scene, 64, 64)?
+    print("the block behind the eye {first.pixel(40, 32).to_hex()}, beside it {first.pixel(54, 32).to_hex()}")
+    # It moves up and to the right of the eye: the mirror shows it there.
+    scene.items[1].at = gfx3d.v3(4.0, 4.0, 10.0)
+    _ := r.refresh_environment(street, scene, at, cut: true)?
+    moved := r.render(scene, 64, 64)?
+    print("moved, with cut: middle {moved.pixel(28, 36).to_hex()}, up and right {moved.pixel(60, 4).to_hex()}")
+    scene.items[1].at = gfx3d.v3(0.0, 0.0, 10.0)
+    _ := r.refresh_environment(street, scene, at, cut: true)?
+    # The block leaves: six calls draw the round without it, six more fade.
+    was := scene
+    scene.items = [pane]
+    for call in 1..13
+        _ := r.refresh_environment(street, scene, at)?
+        if call % 3 == 0
+            now := r.render(scene, 64, 64)?
+            print("{call} calls after it left {now.pixel(32, 32).to_hex()}")
+    # A round is seen from where it began.
+    _ := r.refresh_environment(street, was, at, cut: true)?
+    # Under a grade the mirror shows what a straight look does: the exposure
+    # and the tone act once, also for a block brighter than white.
+    for tone in [gfx3d.Tone.Clamp, gfx3d.Tone.Reinhard, gfx3d.Tone.Filmic]
+        mut graded := was
+        graded.items[1].glow = 3.0
+        graded.grade = gfx3d.Grade(exposure: 1.7, tone: tone)
+        _ := r.refresh_environment(street, graded, at, cut: true)?
+        seen := r.render(graded, 64, 64)?.pixel(32, 32)
+        graded.camera = gfx3d.camera(gfx3d.v3(0.0, 0.0, 3.0), gfx3d.v3(0.0, 0.0, 9.0), 60.0, 1.0)
+        straight := r.render(graded, 64, 64)?.pixel(32, 32)
+        print("graded: like a straight look {near_to(seen, straight, 6)}")
+    # Wholly farther than `reach` or nearer than `near` nothing is drawn.
+    _ := r.refresh_environment(street, was, at, reach: 5.0, cut: true)?
+    print("the block past the reach {r.render(was, 64, 64)?.pixel(32, 32).to_hex()}")
+    _ := r.refresh_environment(street, was, at, near: 12.0, cut: true)?
+    print("nearer than near {r.render(was, 64, 64)?.pixel(32, 32).to_hex()}")
+    # Nothing is drawn when the frame shows nothing shiny, or from afar.
+    mut plain := was
+    plain.items = [red]
+    print("nothing shiny: {r.refresh_environment(street, plain, at)?}")
+    mut away := was
+    away.camera = gfx3d.camera(gfx3d.v3(0.0, 0.0, 7.0), gfx3d.v3(0.0, 0.0, 9.0), 60.0, 1.0)
+    print("the mirror behind the eye: {r.refresh_environment(street, away, at)?}")
+    away.camera = gfx3d.camera(gfx3d.v3(0.0, 0.0, 90.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+    print("90 away: {r.refresh_environment(street, away, at)?}, with a reach of 100 {r.refresh_environment(street, away, at, reach: 100.0)?}")
+    # A street and a car that drives along it, one step a frame: `at` moves with
+    # it, and what the paint shows goes from round to round with no jump.
+    mut town := was
+    town.items = [pane]
+    for k in 0..8
+        town.items.push(gfx3d.Instance(
+            mesh: box,
+            at: gfx3d.v3(-14.0 + k.to_float() * 4.0, 0.0, 9.0),
+            color: if k % 2 == 0 then 0xf0e0c0 else 0x102030,
+            scale: gfx3d.v3(4.0, 30.0, 1.0),
+        ))
+    _ := r.refresh_environment(street, town, at, cut: true)?
+    begun := r.render(town, 32, 32)?
+    mut last := begun
+    mut step := 0
+    mut whole := 0
+    for frame in 0..36
+        _ := r.refresh_environment(
+            street,
+            town,
+            gfx3d.v3(0.1 * frame.to_float(), 0.0, 0.3),
+            leave_out: [0],
+        )?
+        now := r.render(town, 32, 32)?
+        step = step.max(apart(last, now))
+        whole = whole.max(apart(begun, now))
+        last = now
+    print("driving: the paint changes {whole > 150}, by a sixth of white a frame at most {step <= 44}")
+    # A wet floor without a shine of its own takes the blurriest copy, so no
+    # small picture stands on it; under `shine` it mirrors the street sharply.
+    mut road := town
+    road.items[0] = gfx3d.Instance(
+        mesh: box,
+        at: gfx3d.v3(0.0, -2.0, 0.0),
+        color: 0x202020,
+        scale: gfx3d.v3(40.0, 1.0, 12.0),
+    )
+    road.camera = gfx3d.camera(gfx3d.v3(0.0, 1.0, -5.0), gfx3d.v3(0.0, -1.5, 0.0), 60.0, 1.0)
+    road.light.mirror = 1.0
+    road.wetness = 1.0
+    _ := r.refresh_environment(street, road, at, leave_out: [0], cut: true)?
+    glow := roughest(r.render(road, 32, 32)?)
+    road.items[0].shine = 0.5
+    road.items[0].gloss = 64.0
+    sharp := roughest(r.render(road, 32, 32)?)
+    print("the wet road has no edges {glow < 6}, a shiny one has {sharp > 12}")
+    # What the renderer keeps of a frame for the next is left alone: with and
+    # without a call between, the second frame is the same.
+    mut shots := List[image.Image]()
+    for way in 0..3
+        mut other := render.software()
+        _ := other.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+        around := other.add_live_environment(size: 8)
+        mut wet := was
+        wet.reflections = around
+        wet.items.push(gfx3d.Instance(
+            mesh: box,
+            at: gfx3d.v3(0.8, 0.0, 0.7),
+            color: 0x30a040,
+            scale: gfx3d.v3(1.0, 1.0, 0.1),
+        ))
+        if way < 2
+            wet.mirror_frame = gfx3d.MirrorFrame()
+        wet.smoothing = gfx3d.Smoothing()
+        _ := other.refresh_environment(around, wet, at)?
+        _ := other.render(wet, 32, 32)?
+        if way == 1
+            _ := other.refresh_environment(around, wet, at)?
+        shots.push(other.render(wet, 32, 32)?)
+    print("the frame before is kept: {shots[0].pixels == shots[1].pixels}, and it shows: {shots[0].pixels != shots[2].pixels}")
+    _ := r.refresh_environment(7, was, at) else err
+        print(err.why)
+        false
+    # Its pictures are drawn, not given.
+    r.update_environment(street, [flat(8, 0) for _ in 0..gfx3d.LIVE_SIDES]) else err
+        print(err.why)
+    # Only a GPU says what the sides took.
+    if cost := r.timings()
+        print("no time of the sides {cost.around_ms == none}")
+    # The shader that mixes two rounds starts with the SPIR-V magic number.
+    print("mixes {spirv.around_fragment_words()[0] == 0x07230203}")
+    r.remove_texture(street)?
+    _ := r.refresh_environment(street, was, at) else err
+        print(err.why)
+        false
+    seen_only(box)?
+    small_things(mut r, box, r.add_live_environment(size: 32), pane)?
+
+## A side leaves out what neither shows on it nor throws a shadow into it:
+## with sixty blocks all round, some of them only seen by their shadow, each
+## side is the same picture with what is left as with all.
+fn seen_only(box int) ! render.RenderError
+    mut r := render.software()
+    _ := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    at := gfx3d.v3(1.0, 2.0, -3.0)
+    mut scene := gfx3d.scene(
+        gfx3d.camera(at, gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0),
+        [gfx3d.Instance(
+            mesh: box,
+            at: gfx3d.v3(0.0, -0.5, 0.0),
+            color: 0xa0a090,
+            scale: gfx3d.v3(120.0, 1.0, 120.0),
+        )],
+        0x204060,
+    )
+    for k in 0..60
+        around := k.to_float() * 2.4
+        far := 4.0 + (k * 7 % 23).to_float()
+        scene.items.push(gfx3d.Instance(
+            mesh: box,
+            at: gfx3d.v3(around.cos() * far, (k % 5).to_float() * 1.5 + 0.5, around.sin() * far),
+            color: 0x303030 + k * 131071 % 0xc0c0c0,
+            scale: gfx3d.v3(0.5 + (k % 3).to_float(), 1.0 + (k % 4).to_float(), 0.7),
+            turn: around,
+            casts: k % 9 != 0,
+        ))
+    mut same := 0
+    mut left := 0
+    mut unseen := 0
+    for way in 0..3
+        scene.light = gfx3d.Light(
+            dir: [
+                gfx3d.v3(-0.7, -0.5, 0.2),
+                gfx3d.v3(0.3, -0.9, -0.6),
+                gfx3d.v3(0.0, -1.0, 0.0),
+            ][way].unit(),
+            ambient: 0.4,
+            diffuse: 0.6,
+            shadows: true,
+            shadow_reach: 40.0,
+            lamp_shadows: way,
+            points: [gfx3d.PointLight(at: gfx3d.v3(3.0, 5.0, 2.0), reach: 14.0)],
+        )
+        for side in 0..gfx3d.LIVE_SIDES
+            view := gfx3d.live_view(scene, at, side, 80.0)
+            camera := gfx3d.live_camera(at, side, 0.1, 80.0)
+            mut kept := List[gfx3d.Instance]()
+            for item in scene.items
+                from := item.at.minus(at)
+                span := (item.scale else gfx3d.v3(1.0, 1.0, 1.0)).length() / 2.0
+                if view.needs(from.x, from.y, from.z, span, item.casts)
+                    kept.push(item)
+                    if not camera.sees(
+                        gfx3d.identity(),
+                        item.at.minus(gfx3d.v3(span, span, span)),
+                        item.at.plus(gfx3d.v3(span, span, span)),
+                    )
+                        unseen += 1
+            whole := r.render(scene.live_side(scene.items, at, side, 0.1, 80.0), 48, 48)?
+            part := r.render(scene.live_side(kept, at, side, 0.1, 80.0), 48, 48)?
+            left += scene.items.len() - kept.len()
+            if whole.pixels == part.pixels
+                same += 1
+    print("18 sides without what they don't need: {same} the same, {left} items left out, {unseen} kept for their shadow")
+
+## What fills less than a pixel of a side is left out, unless it gives light.
+fn small_things(
+    mut r render.Renderer,
+    box int,
+    street int,
+    pane gfx3d.Instance,
+) ! render.RenderError
+    at := gfx3d.v3(0.0, 0.0, 0.3)
+    for what in ["wide enough", "too small", "small and bright"]
+        mut speck := gfx3d.Instance(
+            mesh: box,
+            # On the middle of a pixel of the side.
+            at: gfx3d.v3(1.24, 1.24, 40.3),
+            color: 0xffffff,
+            scale: if what == "wide enough" then gfx3d.v3(
+                3.0,
+                3.0,
+                3.0,
+            ) else gfx3d.v3(1.4, 1.4, 1.4),
+            glow: if what == "small and bright" then 1.0 else 0.0,
+        )
+        mut scene := gfx3d.scene(
+            gfx3d.camera(gfx3d.v3(0.0, 0.0, 3.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0),
+            [pane, speck],
+            0,
+        )
+        scene.reflections = street
+        _ := r.refresh_environment(street, scene, at, reach: 80.0, cut: true)?
+        shown := r.render(scene, 65, 65)?
+        scene.items = [pane]
+        _ := r.refresh_environment(street, scene, at, reach: 80.0, cut: true)?
+        print("{what}: it shows {shown.pixels != r.render(scene, 65, 65)?.pixels}")

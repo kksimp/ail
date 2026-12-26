@@ -2655,6 +2655,67 @@ fn reflected(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderEr
     c := gpu.render(scene, 256, 256)?
     e := cpu.render(scene, 256, 256)?
     print("after update_environment: gpu {c.pixel(150, 150).to_hex()} cpu {e.pixel(150, 150).to_hex()} {near(c.pixel(150, 150), e.pixel(150, 150))}")
+    # Live surroundings (std.gfx3d.136): drawn anew over twelve calls, plain
+    # and holding more than white under a grade, with a lamp's halo and fog in
+    # the picture and their light on what faces them.
+    street := gpu.add_live_environment(size: 64)
+    _ := cpu.add_live_environment(size: 64)
+    scene.reflections = street
+    scene.light.bounce = 0.4
+    scene.light.points = [gfx3d.PointLight(
+        at: gfx3d.v3(-3.0, 2.0, 2.0),
+        color: 0xffc080,
+        strength: 3.0,
+        reach: 8.0,
+        halo: 0.8,
+    )]
+    scene.fog = gfx3d.Fog(color: 0x506070, density: 0.05)
+    mirror_at := scene.items.len() - 2
+    for graded in [false, true]
+        scene.grade = if graded then gfx3d.Grade(exposure: 1.3, tone: gfx3d.Tone.Filmic) else none
+        # The floor has no shine of its own: wet, it takes the blurriest copy.
+        scene.wetness = if graded then 0.9 else 0.0
+        scene.items[0].glow = 0.0
+        _ := gpu.refresh_environment(street, scene, origin, leave_out: [mirror_at])?
+        _ := cpu.refresh_environment(street, scene, origin, leave_out: [mirror_at])?
+        # The red wall shines from now on, brighter than white.
+        scene.items[0].glow = 3.0
+        mut begun := cpu.render(scene, 256, 256)?
+        for calls in [6, 3, 3]
+            for _ in 0..calls
+                _ := gpu.refresh_environment(street, scene, origin, leave_out: [mirror_at])?
+                _ := cpu.refresh_environment(street, scene, origin, leave_out: [mirror_at])?
+            n := gpu.render(scene, 256, 256)?
+            o := cpu.render(scene, 256, 256)?
+            mut off := 0
+            mut changed := 0
+            for y in 0..256
+                for x in 0..256
+                    if not near(n.pixel(x, y), o.pixel(x, y))
+                        off += 1
+                    if not near(begun.pixel(x, y), o.pixel(x, y))
+                        changed += 1
+            begun = o
+            print("live surroundings (grade {graded}), {calls} calls on: {off} of 65536 pixels differ {off < 1800}, {changed} changed since {(changed > 100) == (calls == 3)}")
+            for x, y in [(150, 150), (105, 150), (128, 230)]
+                print("  at {x},{y}: gpu {n.pixel(x, y).to_hex()} cpu {o.pixel(x, y).to_hex()} {near(n.pixel(x, y), o.pixel(x, y))}")
+    # A side drawn between two frames leaves what the first keeps for the
+    # second: the frame it mirrors and the one it is smoothed with.
+    scene.mirror_frame = gfx3d.MirrorFrame()
+    scene.smoothing = gfx3d.Smoothing(cut: true)
+    mut shots := List[image.Image]()
+    for calling in [false, true]
+        mut fresh := scene
+        fresh.mirror_frame = none
+        _ := gpu.refresh_environment(street, scene, origin, leave_out: [mirror_at], cut: true)?
+        _ := gpu.render(fresh, 256, 256)?
+        _ := gpu.render(scene, 256, 256)?
+        mut next := scene
+        next.smoothing = gfx3d.Smoothing()
+        if calling
+            _ := gpu.refresh_environment(street, next, origin, leave_out: [mirror_at])?
+        shots.push(gpu.render(next, 256, 256)?)
+    print("live surroundings: the frame before is kept {shots[0].pixels == shots[1].pixels}")
 
 ## A floor and a turned box with a normal map of round bumps and a roughness map
 ## of stripes, under a lamp and a slanted sun (std.gfx3d.23, .24).
