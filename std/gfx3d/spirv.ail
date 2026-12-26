@@ -615,6 +615,8 @@ fn mesh_fragment(
             and not veiled
         lamps.cones_at = cones_member(lamps, veiled)
         lamps.many = (extras & gfx3d.EXTRA_MANY) != 0
+        # A veil is not ground.
+        lamps.lawn = (extras & gfx3d.EXTRA_LAWN) != 0 and not veiled
         lamps.many_at = lamps.cones_at + (if lamps.cones then 1 else 0)
         # Rings are in puddles and on water.
         lamps.rings = (extras & gfx3d.EXTRA_RINGS) != 0
@@ -726,6 +728,16 @@ fn mesh_fragment(
         # The rest of the block, in fours of floats: `gfx3d.many_block`.
         m.op(71, [lamps.many_t, 6, 16])
         m.op(72, [lamps.frame_t, lamps.many_at, 35, 2336])
+    if lamps.lawn
+        # The grass's floats and the grounds' words: bindings 12 and 13 of
+        # set 1 (`Scene.grass_block`, `gfx3d.ground_words`).
+        m.op(71, [lamps.lawn_floats, 34, 1])
+        m.op(71, [lamps.lawn_floats, 33, 12])
+        m.op(71, [lamps.lawn_ints_t, 6, 4])
+        m.op(71, [lamps.lawn_land_t, 3])
+        m.op(72, [lamps.lawn_land_t, 0, 35, 0])
+        m.op(71, [lamps.lawn_land, 34, 1])
+        m.op(71, [lamps.lawn_land, 33, 13])
     if lit
         decorate_lamps(mut m, lamps)
         # The normal and roughness maps: binding 0 of sets 2 and 3.
@@ -808,6 +820,8 @@ fn mesh_fragment(
     if lit
         # OpVariable of storage class Function (7) opens the first block.
         m.op(59, [lamps.f_v3, lamps.added, 7])
+        if lamps.lawn
+            m.op(59, [lamps.f_v3, lamps.lawn_out, 7])
         m.op(59, [lamps.f_v3, lamps.mirrored, 7])
         m.op(59, [lamps.f_v3, lamps.glow, 7])
         m.op(59, [lamps.f_v3, lamps.bounced, 7])
@@ -1487,6 +1501,10 @@ fn mesh_fragment(
             backdrop,
             extras,
         )
+    if lamps.lawn
+        # The ground under grass (std.gfx3d.115): before what the surface
+        # gives off, the tone and the fog.
+        shaded = emit(mut m, 133, b.v3, [shaded, lawn_kept(mut m, b, d, lamps, glsl)])
     if glows
         # The emissive map's colors, added when the item names one.
         uv2 := emit(mut m, 61, v2, [in_uv])
@@ -1986,6 +2004,19 @@ struct Lamps
     manyc List[int] = []
     cover bool = false
     open int = 0
+    ## The ground under grass (std.gfx3d.115): whether the shader changes
+    ## it, the grass's floats, the grounds' words and their types, and the
+    ## constants of `LAWN_INTS` and `LAWN_FLOATS`.
+    lawn bool = false
+    lawn_floats int = 0
+    lawn_ints_t int = 0
+    lawn_land_t int = 0
+    lawn_land_ptr int = 0
+    lawn_land int = 0
+    lawn_int_ptr int = 0
+    lawn_out int = 0
+    lawni List[int] = []
+    lawnc List[int] = []
     cover_t int = 0
     coverc List[int] = []
     ## Rings of raindrops (std.gfx3d.83) and their constants.
@@ -2131,7 +2162,282 @@ fn lamp_ids(mut m Module) Lamps
         manyc: [m.id() for _ in 0..5],
         coverc: [m.id() for _ in 0..2],
         ringi: [m.id() for _ in 0..8],
+        lawn_floats: m.id(),
+        lawn_ints_t: m.id(),
+        lawn_land_t: m.id(),
+        lawn_land_ptr: m.id(),
+        lawn_land: m.id(),
+        lawn_int_ptr: m.id(),
+        lawn_out: m.id(),
+        lawni: [m.id() for _ in 0..LAWN_INTS.len()],
+        lawnc: [m.id() for _ in 0..LAWN_FLOATS.len()],
     )
+
+## The whole numbers and the numbers the ground under grass is worked out
+## with (`lawn_kept`); 0 to 4 are the module's own.
+LAWN_INTS := [5, 6, 7, 8, 9, 16, 17, 18, 23, 24, 27, 31, 37, 38, 39, 40, 50, 51, 52, 160, 176, 255]
+LAWN_FLOATS := [1.0 / gfx3d.GRASS_OVER, 0.001, 3.0, 2.0, 0.5, 1.0 / 255.0, 1.0e-6, 7.0]
+
+## The id of the whole number `v` in a shader with the ground under grass.
+fn lawn_int(b Base, l Lamps, v int) int
+    if v >= 0 and v <= 4
+        return [b.c0, b.c1, b.c2, b.c3, b.c4][v]
+    for k, n in LAWN_INTS.enumerate()
+        if n == v
+            return l.lawni[k]
+    0
+
+## What a pixel keeps of its lit color where it lies on a field's ground
+## (std.gfx3d.115), three numbers: `gfx3d.grass_under` of its place.
+fn lawn_kept(mut m Module, b Base, d Depth, l Lamps, glsl int) int
+    f := b.float_t
+    world := emit(mut m, 61, b.v3, [l.in_world])
+    wx := emit(mut m, 81, f, [world, 0])
+    wy := emit(mut m, 81, f, [world, 1])
+    wz := emit(mut m, 81, f, [world, 2])
+    over_k := l.lawnc[0]
+    small := l.lawnc[1]
+    three := l.lawnc[2]
+    two := l.lawnc[3]
+    half := l.lawnc[4]
+    by255 := l.lawnc[5]
+    tiny := l.lawnc[6]
+    seven := l.lawnc[7]
+    # Float `n` of the block, by a whole number's id.
+    cell := lawn_float(mut m, b, d, l, lawn_int(b, l, 52))
+    on := emit(mut m, 186, d.bool_t, [cell, b.zero])
+    safe := emit(mut m, 12, f, [glsl, 40, cell, tiny])
+    mut ok := on
+    mut cells := List[int]()
+    for along, origin in [(wx, 50), (wz, 51)]
+        from := lawn_float(mut m, b, d, l, lawn_int(b, l, origin))
+        at := emit(mut m, 12, f, [glsl, 8, emit(mut m, 136, f, [
+            emit(mut m, 131, f, [along, from]),
+            safe,
+        ])])
+        ok = emit(mut m, 167, d.bool_t, [ok, emit(mut m, 190, d.bool_t, [at, b.zero])])
+        ok = emit(mut m, 167, d.bool_t, [ok, emit(mut m, 188, d.bool_t, [at, seven])])
+        cells.push(emit(mut m, 110, b.int_t, [emit(mut m, 12, f, [glsl, 43, at, b.zero, seven])]))
+    n := emit(mut m, 128, b.int_t, [
+        emit(mut m, 132, b.int_t, [cells[1], lawn_int(b, l, 8)]),
+        cells[0],
+    ])
+    packed := emit(mut m, 110, b.int_t, [lawn_float(mut m, b, d, l, emit(mut m, 128, b.int_t, [
+        lawn_int(b, l, 160),
+        emit(mut m, 195, b.int_t, [n, b.c2]),
+    ]))])
+    which := emit(mut m, 199, b.int_t, [
+        emit(mut m, 195, b.int_t, [packed, emit(mut m, 132, b.int_t, [
+            emit(mut m, 199, b.int_t, [n, b.c3]),
+            lawn_int(b, l, 5),
+        ])]),
+        lawn_int(b, l, 31),
+    ])
+    ok = emit(mut m, 167, d.bool_t, [ok, emit(mut m, 173, d.bool_t, [which, b.c0])])
+    # Off every field's cell the pixel keeps its color and reads no more.
+    m.op(62, [l.lawn_out, emit(mut m, 80, b.v3, [b.one, b.one, b.one])])
+    in_cell := m.id()
+    off_cell := m.id()
+    m.op(247, [off_cell, 0])
+    m.op(250, [ok, in_cell, off_cell])
+    m.op(248, [in_cell])
+    field := emit(mut m, 12, b.int_t, [glsl, 42, emit(mut m, 130, b.int_t, [which, b.c1]), b.c0])
+    o := emit(mut m, 128, b.int_t, [lawn_int(b, l, 176), emit(mut m, 132, b.int_t, [
+        field,
+        lawn_int(b, l, 40),
+    ])])
+    mut fo := List[int]()
+    for k in 0..40
+        if [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 23, 24, 27, 31, 37, 38, 39].contains(k)
+            fo.push(lawn_float(mut m, b, d, l, emit(mut m, 128, b.int_t, [o, lawn_int(b, l, k)])))
+        else
+            fo.push(0)
+    x := emit(mut m, 131, f, [wx, fo[0]])
+    z := emit(mut m, 131, f, [wz, fo[2]])
+    size := fo[3]
+    for v in [x, z]
+        ok = emit(mut m, 167, d.bool_t, [ok, emit(mut m, 190, d.bool_t, [v, b.zero])])
+        ok = emit(mut m, 167, d.bool_t, [ok, emit(mut m, 184, d.bool_t, [v, size])])
+    # Off the field's square the same.
+    in_square := m.id()
+    off_square := m.id()
+    m.op(247, [off_square, 0])
+    m.op(250, [ok, in_square, off_square])
+    m.op(248, [in_square])
+    # The ground's height: four heights around the place.
+    across := emit(mut m, 110, b.int_t, [fo[4]])
+    last := emit(mut m, 111, f, [emit(mut m, 130, b.int_t, [across, b.c1])])
+    top := emit(mut m, 12, b.int_t, [glsl, 42, emit(mut m, 130, b.int_t, [across, b.c2]), b.c0])
+    mut whole := List[int]()
+    mut part := List[int]()
+    for v in [x, z]
+        g := emit(mut m, 12, f, [
+            glsl,
+            43,
+            emit(mut m, 133, f, [v, fo[5]]),
+            b.zero,
+            emit(mut m, 12, f, [glsl, 40, last, b.zero]),
+        ])
+        i := emit(mut m, 12, b.int_t, [
+            glsl,
+            39,
+            emit(mut m, 110, b.int_t, [emit(mut m, 12, f, [glsl, 8, g])]),
+            top,
+        ])
+        whole.push(i)
+        part.push(emit(mut m, 131, f, [g, emit(mut m, 111, f, [i])]))
+    at := emit(mut m, 128, b.int_t, [emit(mut m, 110, b.int_t, [fo[6]]), emit(mut m, 128, b.int_t, [
+        emit(mut m, 132, b.int_t, [whole[1], across]),
+        whole[0],
+    ])])
+    mut hs := List[int]()
+    for step in [b.c0, b.c1, across, emit(mut m, 128, b.int_t, [across, b.c1])]
+        word := lawn_word(mut m, b, l, glsl, emit(mut m, 128, b.int_t, [at, step]))
+        hs.push(emit(mut m, 124, f, [word]))
+    near_h := emit(mut m, 129, f, [hs[0], emit(mut m, 133, f, [
+        emit(mut m, 131, f, [hs[1], hs[0]]),
+        part[0],
+    ])])
+    far_h := emit(mut m, 129, f, [hs[2], emit(mut m, 133, f, [
+        emit(mut m, 131, f, [hs[3], hs[2]]),
+        part[0],
+    ])])
+    level := emit(mut m, 129, f, [near_h, emit(mut m, 133, f, [
+        emit(mut m, 131, f, [far_h, near_h]),
+        part[1],
+    ])])
+    # How far off, and how much lower a curved world draws it.
+    still := emit(mut m, 186, d.bool_t, [lawn_float(mut m, b, d, l, lawn_int(b, l, 23)), half])
+    ex := emit(mut m, 131, f, [wx, lawn_float(mut m, b, d, l, lawn_int(b, l, 16))])
+    ey := emit(mut m, 131, f, [wy, lawn_float(mut m, b, d, l, lawn_int(b, l, 17))])
+    ez := emit(mut m, 131, f, [wz, lawn_float(mut m, b, d, l, lawn_int(b, l, 18))])
+    level2 := emit(mut m, 129, f, [emit(mut m, 133, f, [ex, ex]), emit(mut m, 133, f, [ez, ez])])
+    whole2 := emit(mut m, 129, f, [level2, emit(mut m, 133, f, [ey, ey])])
+    away := emit(mut m, 169, f, [still, fo[24], emit(mut m, 12, f, [glsl, 31, whole2])])
+    sunk := emit(mut m, 169, f, [still, b.zero, emit(mut m, 133, f, [fo[31], level2])])
+    above := emit(mut m, 131, f, [
+        emit(mut m, 131, f, [emit(mut m, 129, f, [wy, sunk]), fo[1]]),
+        level,
+    ])
+    over := emit(mut m, 12, f, [glsl, 43, emit(mut m, 133, f, [above, over_k]), b.zero, b.one])
+    on_ground := emit(mut m, 131, f, [b.one, emit(mut m, 133, f, [
+        emit(mut m, 133, f, [over, over]),
+        emit(mut m, 131, f, [three, emit(mut m, 133, f, [two, over])]),
+    ])])
+    # Too high over the ground the same, before the cover is read.
+    low := emit(mut m, 186, d.bool_t, [on_ground, b.zero])
+    on_it := m.id()
+    over_it := m.id()
+    m.op(247, [over_it, 0])
+    m.op(250, [low, on_it, over_it])
+    m.op(248, [on_it])
+    # The cover's alpha between its four nearest pixels.
+    covered := emit(mut m, 190, d.bool_t, [fo[7], b.zero])
+    mut first := List[int]()
+    mut next := List[int]()
+    mut between := List[int]()
+    for v, wide in [(x, fo[8]), (z, fo[9])]
+        most := emit(mut m, 12, f, [glsl, 40, emit(mut m, 131, f, [wide, b.one]), b.zero])
+        g := emit(mut m, 12, f, [
+            glsl,
+            43,
+            emit(mut m, 131, f, [
+                emit(mut m, 133, f, [
+                    emit(mut m, 136, f, [v, emit(mut m, 12, f, [glsl, 40, size, tiny])]),
+                    wide,
+                ]),
+                half,
+            ]),
+            b.zero,
+            most,
+        ])
+        i := emit(mut m, 110, b.int_t, [emit(mut m, 12, f, [glsl, 8, g])])
+        first.push(i)
+        next.push(emit(mut m, 12, b.int_t, [
+            glsl,
+            39,
+            emit(mut m, 128, b.int_t, [i, b.c1]),
+            emit(mut m, 110, b.int_t, [most]),
+        ]))
+        between.push(emit(mut m, 131, f, [g, emit(mut m, 111, f, [i])]))
+    cw := emit(mut m, 110, b.int_t, [fo[8]])
+    base := emit(mut m, 110, b.int_t, [fo[7]])
+    mut alphas := List[int]()
+    for row, column in [
+        (first[1], first[0]),
+        (first[1], next[0]),
+        (next[1], first[0]),
+        (next[1], next[0]),
+    ]
+        word := lawn_word(mut m, b, l, glsl, emit(mut m, 128, b.int_t, [base, emit(
+            mut m,
+            128,
+            b.int_t,
+            [emit(mut m, 132, b.int_t, [row, cw]), column],
+        )]))
+        alphas.push(emit(mut m, 111, f, [emit(mut m, 199, b.int_t, [
+            emit(mut m, 195, b.int_t, [word, lawn_int(b, l, 24)]),
+            lawn_int(b, l, 255),
+        ])]))
+    near_a := emit(mut m, 129, f, [alphas[0], emit(mut m, 133, f, [
+        emit(mut m, 131, f, [alphas[1], alphas[0]]),
+        between[0],
+    ])])
+    far_a := emit(mut m, 129, f, [alphas[2], emit(mut m, 133, f, [
+        emit(mut m, 131, f, [alphas[3], alphas[2]]),
+        between[0],
+    ])])
+    grown := emit(mut m, 133, f, [
+        emit(mut m, 129, f, [near_a, emit(mut m, 133, f, [
+            emit(mut m, 131, f, [far_a, near_a]),
+            between[1],
+        ])]),
+        by255,
+    ])
+    share := emit(mut m, 133, f, [
+        emit(mut m, 133, f, [emit(mut m, 169, f, [covered, grown, b.one]), on_ground]),
+        emit(mut m, 169, f, [ok, b.one, b.zero]),
+    ])
+    # `gfx3d.grass_ground`.
+    ends := emit(mut m, 12, f, [glsl, 40, emit(mut m, 133, f, [fo[23], half]), small])
+    close := emit(mut m, 12, f, [
+        glsl,
+        43,
+        emit(mut m, 131, f, [b.one, emit(mut m, 136, f, [away, ends])]),
+        b.zero,
+        b.one,
+    ])
+    near := emit(mut m, 133, f, [emit(mut m, 133, f, [close, close]), emit(mut m, 131, f, [
+        three,
+        emit(mut m, 133, f, [two, close]),
+    ])])
+    dark := emit(mut m, 131, f, [b.one, fo[27]])
+    mut kept := List[int]()
+    for k in [37, 38, 39]
+        beyond := fo[k]
+        here := emit(mut m, 129, f, [beyond, emit(mut m, 133, f, [
+            emit(mut m, 131, f, [dark, beyond]),
+            near,
+        ])])
+        kept.push(emit(mut m, 129, f, [b.one, emit(mut m, 133, f, [
+            emit(mut m, 131, f, [here, b.one]),
+            share,
+        ])]))
+    m.op(62, [l.lawn_out, emit(mut m, 80, b.v3, [kept[0], kept[1], kept[2]])])
+    for merge in [over_it, off_square, off_cell]
+        m.op(249, [merge])
+        m.op(248, [merge])
+    emit(mut m, 61, b.v3, [l.lawn_out])
+
+## Float `n` (an id) of the grass's block.
+fn lawn_float(mut m Module, b Base, d Depth, l Lamps, n int) int
+    emit(mut m, 61, b.float_t, [emit(mut m, 65, d.float_ptr, [l.lawn_floats, b.c0, n])])
+
+## Word `n` (an id) of the grounds, never before the first. GLSL.std.450 SMax
+## is 42.
+fn lawn_word(mut m Module, b Base, l Lamps, glsl int, n int) int
+    at := emit(mut m, 12, b.int_t, [glsl, 42, n, b.c0])
+    emit(mut m, 61, b.int_t, [emit(mut m, 65, l.lawn_int_ptr, [l.lawn_land, b.c0, at])])
 
 ## The frame block: the eye, the flags (x: point lights, y: shadows) and 32
 ## lamps of two vectors each.
@@ -2247,6 +2553,17 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
         m.op(43, [b.int_t, l.manyc[2], gfx3d.MANY_GRID - 1])
         m.op(43, [b.float_t, l.manyc[3], float_bits32(gfx3d.MANY_GRID.to_float())])
         m.op(43, [b.int_t, l.manyc[4], gfx3d.MANY_GRID])
+    if l.lawn
+        m.op(59, [d.buffer_ptr, l.lawn_floats, 2])
+        m.op(29, [l.lawn_ints_t, b.int_t])
+        m.op(30, [l.lawn_land_t, l.lawn_ints_t])
+        m.op(32, [l.lawn_land_ptr, 2, l.lawn_land_t])
+        m.op(59, [l.lawn_land_ptr, l.lawn_land, 2])
+        m.op(32, [l.lawn_int_ptr, 2, b.int_t])
+        for k, v in LAWN_INTS.enumerate()
+            m.op(43, [b.int_t, l.lawni[k], v])
+        for k, v in LAWN_FLOATS.enumerate()
+            m.op(43, [b.float_t, l.lawnc[k], float_bits32(v)])
     if l.rings
         for k, v in [
             3.7,
@@ -8561,7 +8878,7 @@ pub fn grass_vertex_words() List[int]
     for n in 112..160
         sl.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(n)])]))
     mut fd := List[int]()
-    for n in 0..37
+    for n in 0..40
         fd.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.iadd(o, s.i(n))])]))
     hk := [s.i(0xFFFFF), s.i(1597), s.i(51749), s.i(7), s.i(1213), s.i(3571), s.i(9), s.i(1933)]
     low16 := s.i(0xFFFF)
@@ -8885,8 +9202,13 @@ pub fn grass_vertex_words() List[int]
     straw := s.vec3(fd[28], fd[29], fd[30])
     green_low := s.vmix(s.vec3(fd[12], fd[13], fd[14]), s.scaled(straw, s.f(0.55)), dryness)
     green_high := s.vmix(s.vec3(fd[16], fd[17], fd[18]), straw, dryness)
-    low := s.vmul(s.vmix(s.scaled(green_low, shade), sink, gone), tint)
-    high := s.vmul(s.vmix(s.scaled(green_high, shade), sink, gone), tint)
+    # What the ground under grass keeps (gfx3d.grass_ground), and what a
+    # sinking blade ends as.
+    beyond := s.vec3(fd[37], fd[38], fd[39])
+    ones3 := s.vec3(one, one, one)
+    ends := s.vmul(sink, s.vadd(ones3, s.scaled(s.vsub(beyond, ones3), tints[3])))
+    low := s.vmul(s.vmix(s.scaled(green_low, shade), ends, gone), tint)
+    high := s.vmul(s.vmix(s.scaled(green_high, shade), ends, gone), tint)
     # The ground's own color and light, which a blade's foot starts at.
     lit_floor := s.vmul(s.vmul(sink, tint), s.vadd(
         s.vsub(
@@ -8900,11 +9222,19 @@ pub fn grass_vertex_words() List[int]
         zero,
         one,
     ])
-    floor_kept := s.sub(one, s.mul(
-        s.mul(fd[27], s.mul(floor_near, floor_near)),
-        s.sub(s.f(3.0), s.mul(s.f(2.0), floor_near)),
+    close_floor := s.mul(s.mul(floor_near, floor_near), s.sub(
+        s.f(3.0),
+        s.mul(s.f(2.0), floor_near),
     ))
-    foot := s.scaled(lit_floor, floor_kept)
+    dark := s.sub(one, fd[27])
+    under_grass := s.vadd(ones3, s.scaled(
+        s.vsub(
+            s.vadd(beyond, s.scaled(s.vsub(s.vec3(dark, dark, dark), beyond), close_floor)),
+            ones3,
+        ),
+        tints[3],
+    ))
+    foot := s.vmul(lit_floor, under_grass)
     # The same mean color at any distance (gfx3d.grass_seen): what the eye
     # sees of the grass at its slant, against a look from close by.
     seen_near := s.f(gfx3d.GRASS_SEEN)
@@ -8923,7 +9253,7 @@ pub fn grass_vertex_words() List[int]
     tip_lit := s.vmul(high, lit)
     root_lit := s.vmul(low, lit)
     at_camera := s.vadd(foot, s.scaled(
-        s.vsub(s.scaled(foot, s.div(s.sub(one, fd[27]), s.most(floor_kept, tiny))), foot),
+        s.vsub(s.scaled(lit_floor, s.sub(one, s.mul(fd[27], tints[3]))), foot),
         hidden,
     ))
     even := s.scaled(
@@ -8954,7 +9284,12 @@ pub fn grass_vertex_words() List[int]
     # A blade that is not drawn is all at its root: no pixel.
     stands := s.vmix(root, place, s.pick(s.less(zero, tall), one, zero))
     shown := s.vec3(s.part(stands, 0), s.sub(s.part(stands, 1), sunk), s.part(stands, 2))
-    at_foot := s.most(s.sub(one, s.mul(s.f(4.0), t)), zero)
+    # A blade of three points has no foot of the ground's color.
+    at_foot := s.pick(
+        s.e(177, s.bool_t, [s.i(3), points]),
+        s.most(s.sub(one, s.mul(s.f(4.0), t)), zero),
+        zero,
+    )
     color := s.vadd(s.vmix(s.vmul(s.vmix(low, high, t), lit), foot, at_foot), even)
     # The grade (std.gfx3d.39): exposure, the tone's curve, then the screen's
     # gamma; without one the light as it is.

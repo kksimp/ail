@@ -398,6 +398,8 @@ struct Shade
     ## device has no emissive maps.
     glow_pipeline int
     lamps Block
+    ## Zeros where no field changes its ground (std.gfx3d.115).
+    blank Block
     ## The same pipelines for meshes that bend (std.gfx3d.26), in the order
     ## `bent_pipelines` makes them.
     bent List[int]
@@ -802,6 +804,10 @@ pub struct Vulkan
     lawn Lawn? = none
     grounds List[gfx3d.Ground] = []
     land_stale bool = false
+    ## The grass's floats and the grounds' words the lit shaders read now
+    ## (std.gfx3d.115): the buffers, 0 for the zeros.
+    lawn_read int = 0
+    lawn_land int = 0
     lawn_tiles List[gfx3d.GrassTile] = []
     beams Beams? = none
     other_beams Beams? = none
@@ -1596,6 +1602,7 @@ struct Lawn
     frame Block?
     frame_bytes int
     land Block?
+    land_bytes int
     ## How many grounds `land` holds, and where each one's words start.
     held int
     starts List[int]
@@ -1746,6 +1753,7 @@ fn Vulkan.make_lawn(self) Lawn ! VulkanError
         frame: none,
         frame_bytes: 0,
         land: none,
+        land_bytes: 0,
         held: -1,
         starts: [],
         shaded: 0,
@@ -1776,9 +1784,11 @@ fn Vulkan.hold_grass(
     if scene.grass.len() == 0
         if self.lawn_tiles.len() > 0
             self.lawn_tiles = []
+        self.read_lawn(0, 0, 0, 0)?
         return
     self.lawn_tiles = scene.grass_tiles(self.grounds)
-    if self.lawn_tiles.len() == 0
+    if self.lawn_tiles.len() == 0 and not scene.lawned()
+        self.read_lawn(0, 0, 0, 0)?
         return
     mut lawn := self.lawn else self.make_lawn()?
     if lawn.held != self.grounds.len() or self.land_stale
@@ -1795,6 +1805,7 @@ fn Vulkan.hold_grass(
         copy_bytes(land.map, words)
         self.bind_storage(lawn.set, 1, land.buffer, words.len())
         lawn.land = land
+        lawn.land_bytes = words.len()
         lawn.held = self.grounds.len()
         lawn.starts = starts
     # The sun's shadow map, read at each blade's root; without one the
@@ -1828,6 +1839,7 @@ fn Vulkan.hold_grass(
         packed.push_f32_le(v)
     if packed.len() > lawn.frame_bytes
         if old := lawn.frame
+            self.idle()?
             unsafe
                 vkDestroyBuffer(self.device, old.buffer, 0)
                 vkFreeMemory(self.device, old.memory, 0)
@@ -1860,7 +1872,31 @@ fn Vulkan.hold_grass(
             lawn.indexed[slot] = most
     if held := lawn.frame
         copy_bytes(held.map, packed)
+        if land := lawn.land
+            if scene.lawned()
+                self.read_lawn(held.buffer, lawn.frame_bytes, land.buffer, lawn.land_bytes)?
+            else
+                self.read_lawn(0, 0, 0, 0)?
     self.lawn = lawn
+
+## Has the lit shaders read `frame` and `land` as the grass's floats and the
+## grounds' words (std.gfx3d.115), or the zeros when `frame` is 0.
+fn Vulkan.read_lawn(mut self, frame int, frame_bytes int, land int, land_bytes int) ! VulkanError
+    if frame == self.lawn_read and land == self.lawn_land
+        return
+    if frame == 0 and self.shade == none
+        return
+    made := self.shading()?
+    # The frame under way may still read the old ones (std.gfx3d.64).
+    self.idle()?
+    if frame == 0
+        self.bind_storage(made.set, 12, made.blank.buffer, LAWN_BLANK)
+        self.bind_storage(made.set, 13, made.blank.buffer, LAWN_BLANK)
+    else
+        self.bind_storage(made.set, 12, frame, frame_bytes)
+        self.bind_storage(made.set, 13, land, land_bytes)
+    self.lawn_read = frame
+    self.lawn_land = land
 
 ## Draws the frame's squares of grass (std.gfx3d.95): a draw a square, all
 ## its blades one indexed list. `to_clip` is the camera's matrix as the pass has it. Returns
@@ -3624,7 +3660,9 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     # Binding 8 is the frame before, for mirroring it (std.gfx3d.84).
     # Binding 9, the light probes (std.gfx3d.94), for both stages (0x11).
     # Binding 10, the probes' picture, for the fragment stage.
-    bindings := rec(9 * 24)
+    # Bindings 12 and 13 are the grass's floats and the grounds' words, for the
+    # ground under grass (std.gfx3d.115).
+    bindings := rec(11 * 24)
     u32_at(bindings, 192, 10)
     u32_at(bindings, 196, 1)
     u32_at(bindings, 200, 1)
@@ -3633,6 +3671,14 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     u32_at(bindings, 172, 7)
     u32_at(bindings, 176, 1)
     u32_at(bindings, 180, 0x11)
+    u32_at(bindings, 216, 12)
+    u32_at(bindings, 220, 7)
+    u32_at(bindings, 224, 1)
+    u32_at(bindings, 228, 0x10)
+    u32_at(bindings, 240, 13)
+    u32_at(bindings, 244, 7)
+    u32_at(bindings, 248, 1)
+    u32_at(bindings, 252, 0x10)
     u32_at(bindings, 144, 8)
     u32_at(bindings, 148, 1)
     u32_at(bindings, 152, 1)
@@ -3673,7 +3719,7 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     set_layout := take(layout_cell)
     pool_size := rec(16)
     u32_at(pool_size, 0, 7)
-    u32_at(pool_size, 4, 4)
+    u32_at(pool_size, 4, 6)
     u32_at(pool_size, 8, 1)
     u32_at(pool_size, 12, 5)
     pool_info := info(33, 40)
@@ -3722,6 +3768,15 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     self.bind_storage(set, 1, texels, size * size * 4)
     lamps := block(self.device, self.physical, LAMP_BYTES + MANY_BYTES, 0x20)?
     self.bind_storage(set, 3, lamps.buffer, LAMP_BYTES + MANY_BYTES)
+    # Zeros stand where no field changes its ground: the shader reads a cell
+    # side of 0 and changes nothing.
+    blank := block(self.device, self.physical, LAWN_BLANK, 0x20)?
+    mut zeros := List[u8]()
+    for _ in 0..LAWN_BLANK
+        zeros.push(0)
+    copy_bytes(blank.map, zeros)
+    self.bind_storage(set, 12, blank.buffer, LAWN_BLANK)
+    self.bind_storage(set, 13, blank.buffer, LAWN_BLANK)
     mut glow := 0
     if self.glows
         glow = make_pipeline(self.device, layout, self.render_pass, Kind.Solid, true, glows: true)?
@@ -3756,6 +3811,7 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
             glows: self.glows,
         )?,
         lamps: lamps,
+        blank: blank,
         layered_pipeline: make_pipeline(
             self.device,
             layout,
@@ -3862,8 +3918,13 @@ pub fn Vulkan.add_shader(mut self, code List[int]) ! VulkanError
     self.codes.push(code)
     _ := self.build_lit(self.lit_set(LIT_FULL), 1000000)?
 
+## The bytes of the zeros that stand for the grass's floats and the grounds'
+## words: as many floats as `Scene.grass_block` is long at most.
+LAWN_BLANK := (gfx3d.GRASS_FRAME_FLOATS + gfx3d.GRASS_FIELDS * gfx3d.GRASS_FIELD_FLOATS) * 4
+
 ## The mask of the set with every effect.
-LIT_FULL := gfx3d.EXTRA_LAMP_SHADOWS
+LIT_FULL := gfx3d.EXTRA_LAWN
+    + gfx3d.EXTRA_LAMP_SHADOWS
     + gfx3d.EXTRA_PATCHES
     + gfx3d.EXTRA_SKY
     + gfx3d.EXTRA_BOUNCE
@@ -4757,6 +4818,7 @@ fn Vulkan.record(
         sky_item := self.sky else gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0)
         # Asked once, not for every run: it works out where the eye is.
         one_step := scene.shadow_steps() == 1
+        lawned := scene.lawned()
         mut held_alpha := -1.0
         # By number, the runs read in place.
         for step in 0..self.planned.main.len()
@@ -4960,6 +5022,7 @@ fn Vulkan.record(
                 and scene.light.ground_color == none
                 and scene.light.bounce <= 0.0
                 and scene.wetness <= 0.0
+                and not lawned
                 glow_only := not run.bends
                     and item_alpha >= 1.0
                     and item_normals == ABSENT
