@@ -1,0 +1,469 @@
+## Binary pushes keep the list's length in a register, and a loop that only copies floats is one call (ADR 1855,
+## type.bytes.17). `out.push_f32_le(x)` and its kin are code in place (lower_bytesint.ail): each push loads the length,
+## the capacity and the address of the bytes from the list, tests the room, stores the new length and then the value.
+## In a loop, or in a row, each push so waits for the store of the one before it.
+##
+## - A counted loop whose body is `out.push_f32_le(xs[i])` and no more becomes `rt.bytes_push_floats`, which asks for
+##   the room of all and converts by vectors.
+## - Any other counted loop that pushes on every pass asks for the room of all its passes in front (`rt.list_reserve`,
+##   as for `push`), so the list does not grow step by step.
+## - The length is carried in a value from push to push: its loads are gone.
+## - Pushes that follow each other with nothing between them that could leave ask for room once, for all of them, and
+##   of the lengths they store only the last stays when nothing between two of them can trap or look.
+##
+## The length is in the list wherever anything can look at it: at every trap, call, stop point and exit. So a value
+## that traps, or a list that fills up in the middle, leaves the same bytes in the list as before. What is known of the
+## length is forgotten at a call and at any store that is not one of these pushes' own. `AIL_OPT_OFF=bytepush` turns
+## the pass off.
+
+## One push: `block` tests the room and branches to `join`, or to `slow`, which grows the list by `w` and goes there.
+struct BytePush
+    block int
+    slow int
+    join int
+    list int
+    w int
+    ## The values of the length before and after it, and of the capacity.
+    n int
+    m int
+    cap int
+
+fn byte_pushes(f Func) Func
+    mut g := f
+    if bp_find(g, defs_of(g)).len() == 0
+        return f
+    drop_unreachable(mut g)
+    if bp_copies(mut g)
+        simplify_in(mut g)
+    bp_reserve(mut g)
+    for x in bp_lists(bp_find(g, defs_of(g)))
+        bp_carry(mut g, x)
+    simplify_in(mut g)
+    for x in bp_lists(bp_find(g, defs_of(g)))
+        bp_once(mut g, x)
+    simplify_in(mut g)
+    merge_blocks_in(mut g)
+    bp_tidy(mut g)
+    g
+
+fn bp_lists(ps List[BytePush]) List[int]
+    mut out := List[int]()
+    for p in ps
+        if not out.contains(p.list)
+            out.push(p.list)
+    out
+
+## The list and the offset of the header word at address `v`: `list_addr xs`, or 8 or 16 bytes further.
+fn bp_header(g Func, defs List[Def], v int)(int, int)?
+    i := inst_of(g, defs, v)?
+    if i.op == "prim" and i.name == "list_addr"
+        return (i.arg(0), 0)
+    if i.op != "add" or i.site >= 0
+        return none
+    off := const_of(g, defs, i.arg(1))?
+    j := inst_of(g, defs, i.arg(0))?
+    if j.op == "prim" and j.name == "list_addr" and (off == 8 or off == 16)
+        return (j.arg(0), off)
+    none
+
+## Whether `v` is the address of a list's bytes, loaded from its header.
+fn bp_data(g Func, defs List[Def], v int) bool
+    i := inst_of(g, defs, v) else return false
+    if i.op != "prim" or i.name != "load64"
+        return false
+    h := bp_header(g, defs, i.arg(0)) else return false
+    h.1 == 16
+
+## The pushes of `g`, known by their cold path: a block that only calls `rt.bytes_conv_grow`.
+fn bp_find(g Func, defs List[Def]) List[BytePush]
+    mut preds := [List[int]() for _ in g.blocks]
+    for b in 0..g.blocks.len()
+        for t in g.blocks[b].term.targets
+            preds[t].push(b)
+    mut out := List[BytePush]()
+    for s in 0..g.blocks.len()
+        n := g.blocks[s].insts.len()
+        if n == 0 or preds[s].len() != 1 or g.blocks[s].term.kind != "jump"
+            continue
+        c := g.blocks[s].insts[n - 1]
+        if c.op != "call" or c.name != "rt.bytes_conv_grow"
+            continue
+        if g.blocks[s].insts.any(|i| i.op != "const" and i.op != "call") or n > 2
+            continue
+        w := const_of(g, defs, c.arg(1)) else continue
+        b := preds[s][0]
+        t := g.blocks[b].term
+        if t.kind != "branch" or t.targets[1] != s or t.targets[0] != g.blocks[s].term.targets[0]
+            continue
+        if preds[t.targets[0]].len() != 2
+            continue
+        test := inst_of(g, defs, t.cond) else continue
+        if test.op != "le" or defs[t.cond].block != b
+            continue
+        sum := inst_of(g, defs, test.arg(0)) else continue
+        if sum.op != "add" or (const_of(g, defs, sum.arg(1)) else -1) != w
+            continue
+        out.push(BytePush(
+            block: b,
+            slow: s,
+            join: t.targets[0],
+            list: c.arg(0),
+            w: w,
+            n: sum.arg(0),
+            m: test.arg(0),
+            cap: test.arg(1),
+        ))
+    out
+
+## Whether `i` may change the header of `x`, for a program's own instruction outside a push of `x`.
+fn bp_forgets(g Func, defs List[Def], x int, i Inst) bool
+    match i.op
+        "call" => not quiet_call(i.name) and i.name != "rt.note_len"
+        "icall" => true
+        "store" => g.vals[i.arg(0)].elem() != none
+        "prim" =>
+            if read_prim(i.name)
+                or i.name == "list_addr"
+                or i.name == "str_addr"
+                or i.name == "float_bits"
+                return false
+            if i.name.starts_with("bswap")
+                return false
+            if i.name == "store64"
+                if h := bp_header(g, defs, i.arg(0))
+                    return h.0 != x or h.1 != 0
+            if not i.name.starts_with("store") and not i.name.starts_with("pstore")
+                return true
+            # The bytes of a list: `data + n` with the data address loaded from a header.
+            a := inst_of(g, defs, i.arg(0)) else return true
+            if a.op != "add"
+                return true
+            not bp_data(g, defs, a.arg(0)) and not bp_data(g, defs, a.arg(1))
+        _ => false
+
+fn bp_value(mut g Func, t Ty) int
+    g.vals.push(t)
+    g.names.push("")
+    g.vals.len() - 1
+
+fn bp_prim(mut g Func, b int, name str, args List[int]) int
+    v := bp_value(mut g, Ty.Int)
+    mut i := inst(v, "prim", args)
+    i.name = name
+    g.blocks[b].insts.push(i)
+    v
+
+## The list whose length `i` reads, or -1.
+fn bp_len_of(g Func, defs List[Def], i Inst) int
+    if i.op == "len"
+        return i.arg(0)
+    if i.op == "prim" and i.name == "load64"
+        if h := bp_header(g, defs, i.arg(0))
+            if h.1 == 0
+                return h.0
+    -1
+
+## Whether `i` stores the length of `x`.
+fn bp_sets(g Func, defs List[Def], x int, i Inst) bool
+    if i.op != "prim" or i.name != "store64"
+        return false
+    h := bp_header(g, defs, i.arg(0)) else return false
+    h.0 == x and h.1 == 0
+
+## Loops that only copy: `for v in xs` with the body `out.push_f32_le(v)`, over the elements of a `List[float]`.
+fn bp_copies(mut g Func) bool
+    mut changed := false
+    for lp in find_loops(g)
+        defs := defs_of(g)
+        c := counted(g, defs, lp) else continue
+        if c.step >= 0
+            or c.q >= 0
+            or g.blocks[lp.header].params.len() != 1
+            or g.blocks[lp.pre].term.kind != "jump"
+            continue
+        mut out := -1
+        mut value := -1
+        mut only := true
+        for b in lp.blocks
+            for i in g.blocks[b].insts
+                if i.op == "call" and i.name == "rt.bytes_conv_grow" and out < 0
+                    out = i.arg(0)
+                elif i.op == "prim" and i.name == "storef32" and value < 0
+                    value = i.arg(1)
+                elif i.op == "ldx"
+                    only = only and i.dst >= 0
+                elif i.op == "prim"
+                    only = only
+                        and (i.name == "list_addr" or i.name == "load64" or i.name == "store64")
+                elif i.site >= 0
+                    or i.op != "const" and i.op != "add" and i.op != "le" and i.op != "lt" and i.op != "gt"
+                    only = false
+        if not only or out < 0 or value < 0 or lp.member[defs[out].block] or lp.blocks.len() != 4
+            continue
+        pushes := bp_find(g, defs).filter(|p| p.list == out and lp.member[p.block])
+        if pushes.len() != 1 or pushes[0].w != 4
+            continue
+        # The value is the element at the counter, a double where it lies.
+        v := inst_of(g, defs, value) else continue
+        if v.op != "ldx"
+            or v.imm != 8
+            or v.arg(1) != c.p
+            or v.elem_off() != 0
+            or g.vals[value] != Ty.Float
+            or lp.member[defs[v.arg(0)].block]
+            continue
+        # The one other element access of the block would be another load: none is allowed. The stores are the push's.
+        mut loads := 0
+        mut sets := 0
+        for b in lp.blocks
+            for i in g.blocks[b].insts
+                if i.op == "ldx"
+                    loads += 1
+                if i.op == "prim" and i.name == "store64"
+                    sets += if bp_sets(g, defs, out, i) then 1 else 2
+        if loads != 1 or sets != 1 or bp_leaks(g, defs, lp)
+            continue
+        exit := g.blocks[lp.header].term
+        mut call := inst(-1, "call", [out, v.arg(0), c.lo, c.hi])
+        call.name = "rt.bytes_push_floats"
+        g.blocks[lp.pre].insts.push(call)
+        g.blocks[lp.pre].term = jump_to(c.exit, exit.args[c.exit_edge])
+        changed = true
+    changed
+
+## Whether a value made in the loop is used after it.
+fn bp_leaks(g Func, defs List[Def], lp LoopInfo) bool
+    for b in 0..g.blocks.len()
+        if lp.member[b]
+            continue
+        if g.blocks[b].insts.any(|i| i.operands().any(|v| lp.member[defs[v].block]))
+            return true
+        if g.blocks[b].term.uses().any(|v| lp.member[defs[v].block])
+            return true
+    # The header's way out may pass values on.
+    g.blocks[lp.header].term.args[1].any(|v| lp.member[defs[v].block])
+
+## In front of a counted loop that pushes on every pass: room for all of its passes, as `reserve_lists` asks for `push`.
+fn bp_reserve(mut g Func)
+    defs := defs_of(g)
+    loops := find_loops(g)
+    dom := dominators(g)
+    pushes := bp_find(g, defs)
+    for lp in loops
+        c := counted_multi(g, defs, lp) else continue
+        if c.step >= 0 or c.q >= 0 or (lp.exits != 1 and not trap_exits_only(g, lp))
+            continue
+        for x in bp_lists(pushes)
+            if lp.member[defs[x].block]
+                continue
+            mut total := 0
+            for p in pushes
+                if p.list == x
+                    and lp.member[p.block]
+                    and lp.latches.all(|l| dom.has(l, p.block))
+                    and not loops.any(|o| o.header != lp.header and lp.member[o.header] and o.member[p.block])
+                    total += p.w
+            # A few bytes in all: the list's own growth does.
+            passes := (const_of(g, defs, c.hi) else 1000) - (const_of(g, defs, c.lo) else 0)
+            if total == 0 or total > MAX_PER or passes * total <= 64
+                continue
+            per := konst_in(mut g, lp.pre, total)
+            one := konst_in(mut g, lp.pre, 1)
+            mut ask := inst(-1, "call", [x, c.lo, c.hi, per, one])
+            ask.name = "rt.list_reserve"
+            g.blocks[lp.pre].insts.push(ask)
+
+## Carries the length of `x` in values through every part of `g` that knows it.
+fn bp_carry(mut g Func, x int)
+    defs := defs_of(g)
+    pushes := bp_find(g, defs).filter(|p| p.list == x)
+    nb := g.blocks.len()
+    # The cold path of a push leaves the length as it is.
+    mut slow := [false for _ in 0..nb]
+    for p in pushes
+        slow[p.slow] = true
+    # At its end a block knows the length (1), does not (2), or knows it if it did at its start (0).
+    mut after := [0 for _ in 0..nb]
+    mut wants := [false for _ in 0..nb]
+    mut forgets := [false for _ in 0..nb]
+    for b in 0..nb
+        if slow[b]
+            continue
+        for i in g.blocks[b].insts
+            if bp_forgets(g, defs, x, i)
+                after[b] = 2
+                forgets[b] = true
+            elif bp_len_of(g, defs, i) == x
+                if after[b] == 0
+                    wants[b] = true
+                after[b] = 1
+            elif bp_sets(g, defs, x, i)
+                after[b] = 1
+    # A loop that pushes and never forgets loads the length once, in front.
+    mut ahead := [false for _ in 0..nb]
+    for lp in find_loops(g)
+        if lp.pre < 0 or lp.member[defs[x].block] or lp.blocks.any(|b| forgets[b])
+            continue
+        if pushes.any(|p| lp.member[p.block])
+            ahead[lp.pre] = true
+    mut preds := [List[int]() for _ in 0..nb]
+    for b in 0..nb
+        for t in g.blocks[b].term.targets
+            preds[t].push(b)
+    # The blocks that read it, or lead to one that does: no other block carries it.
+    mut more := true
+    while more
+        more = false
+        for b in 0..nb
+            if not wants[b] and after[b] == 0 and g.blocks[b].term.targets.any(|t| wants[t])
+                wants[b] = true
+                more = true
+    # The blocks that know it at their start: those all of whose predecessors know it at their end.
+    mut knows := [b != 0 and wants[b] and preds[b].len() > 0 for b in 0..nb]
+    more = true
+    while more
+        more = false
+        for b in 0..nb
+            if knows[b]
+                and preds[b].any(|p| not (ahead[p] or after[p] == 1 or after[p] == 0 and knows[p]))
+                knows[b] = false
+                more = true
+    # A block with more than one way in gets the length as a parameter.
+    mut ends := [-1 for _ in 0..nb]
+    mut starts := [-1 for _ in 0..nb]
+    for b in 0..nb
+        if knows[b] and preds[b].len() > 1
+            starts[b] = bp_value(mut g, Ty.Int)
+    mut repl := [v for v in 0..g.vals.len() + 2 * nb]
+    mut done := [false for _ in 0..nb]
+    mut moved := true
+    while moved
+        moved = false
+        for b in 0..nb
+            if done[b] or knows[b] and preds[b].len() == 1 and not done[preds[b][0]]
+                continue
+            if knows[b] and preds[b].len() == 1
+                starts[b] = ends[preds[b][0]]
+            done[b] = true
+            moved = true
+            mut now := starts[b]
+            mut kept := List[Inst]()
+            for i in g.blocks[b].insts
+                if not slow[b]
+                    if bp_forgets(g, defs, x, i)
+                        now = -1
+                    elif bp_len_of(g, defs, i) == x
+                        if now >= 0
+                            repl[i.dst] = now
+                            continue
+                        now = i.dst
+                    elif bp_sets(g, defs, x, i)
+                        now = i.arg(1)
+                kept.push(i)
+            g.blocks[b].insts = kept
+            if ahead[b] and now < 0
+                p := bp_prim(mut g, b, "list_addr", [x])
+                now = bp_prim(mut g, b, "load64", [p])
+            ends[b] = now
+    for b in 0..nb
+        for e in 0..g.blocks[b].term.targets.len()
+            t := g.blocks[b].term.targets[e]
+            if knows[t] and preds[t].len() > 1
+                g.blocks[b].term.args[e].push(ends[b])
+    for b in 0..nb
+        if knows[b] and preds[b].len() > 1
+            g.blocks[b].params.push(starts[b])
+    for v in 0..repl.len()
+        mut r := repl[v]
+        while repl[r] != r
+            r = repl[r]
+        repl[v] = r
+    rename(mut g, repl)
+
+## Pushes of `x` in a row: the first asks for the room of all, and the others have it.
+fn bp_once(mut g Func, x int)
+    defs := defs_of(g)
+    pushes := bp_find(g, defs).filter(|p| p.list == x)
+    mut from := Map[int, int]()
+    for k in 0..pushes.len()
+        from[pushes[k].block] = k
+    # The pushes that always run right after another one: the block where that one ends tests the room of this one.
+    mut follows := Set[int]()
+    for p in pushes
+        if from.contains(p.join) and not g.blocks[p.join].insts.any(|i| bp_forgets(g, defs, x, i))
+            follows.add(p.join)
+    for p in pushes
+        if follows.contains(p.block)
+            continue
+        mut total := p.w
+        mut at := p.join
+        while follows.contains(at)
+            q := pushes[(from.get(at) else 0)]
+            total += q.w
+            g.blocks[at].term = jump_to(q.join, g.blocks[at].term.args[0])
+            at = q.join
+        if total == p.w
+            continue
+        c := konst_in(mut g, p.block, total)
+        sum := bp_value(mut g, Ty.Int)
+        g.blocks[p.block].insts.push(inst(sum, "add", [p.n, c]))
+        room := bp_value(mut g, Ty.Bool)
+        g.blocks[p.block].insts.push(inst(room, "le", [sum, p.cap]))
+        g.blocks[p.block].term.cond = room
+        last := g.blocks[p.slow].insts.len()
+        for k in 0..last
+            i := g.blocks[p.slow].insts[k]
+            if i.op == "call" and i.name == "rt.bytes_conv_grow"
+                g.blocks[p.slow].insts[k] = i.with_arg(1, c)
+
+## In each block: of the lengths stored only the last stays, when nothing between two of them can trap or look, and
+## the address of a list's bytes is loaded once while the list does not grow.
+fn bp_tidy(mut g Func)
+    defs := defs_of(g)
+    mut repl := [v for v in 0..g.vals.len()]
+    for b in 0..g.blocks.len()
+        mut held := Map[int, int]()
+        mut data := Map[int, int]()
+        mut dead := Set[int]()
+        for k in 0..g.blocks[b].insts.len()
+            i := g.blocks[b].insts[k]
+            if i.op == "prim" and (i.name == "store64" or i.name == "load64")
+                if h := bp_header(g, defs, i.arg(0))
+                    if i.name == "store64" and h.1 == 0
+                        if before := held.get(h.0)
+                            dead.add(before)
+                        held[h.0] = k
+                        continue
+                    if i.name == "load64" and h.1 == 16
+                        if before := data.get(h.0)
+                            repl[i.dst] = before
+                            dead.add(k)
+                        else
+                            data[h.0] = i.dst
+                        continue
+            if not bp_silent(g, defs, i)
+                held.clear()
+            if data.len() > 0 and data.keys().any(|x| bp_forgets(g, defs, x, i))
+                data.clear()
+        if dead.len() > 0
+            g.blocks[b].insts = [
+                g.blocks[b].insts[k]
+                for k in 0..g.blocks[b].insts.len() if not dead.contains(k)
+            ]
+    rename(mut g, repl)
+
+## Whether `i` neither traps nor reads a list's header nor runs other code.
+fn bp_silent(g Func, defs List[Def], i Inst) bool
+    match i.op
+        "len" | "cap" => false
+        "load" | "ldx" => true
+        "call" => quiet_call(i.name)
+        "prim" =>
+            if read_prim(i.name)
+                return bp_header(g, defs, i.arg(0)) == none
+            i.name == "list_addr"
+                or i.name == "float_bits"
+                or i.name.starts_with("bswap")
+                or i.name.starts_with("store")
+                or i.name.starts_with("pstore")
+        _ => i.is_pure()
