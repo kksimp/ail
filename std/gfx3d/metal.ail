@@ -657,6 +657,7 @@ SHADERS := """
         // how far the roughness map's green tips their shine (gfx3d.strand_turn).
         float3 strand = float3(0.0);
         float strand_turn = 0.0;
+        float strand_kept = 1.0;
         if ((fx_set & 16777216) != 0 && combed > 0.0) \{
             strand_power /= combed;
             float3 down = in.tint.x > 8.0 ? in.tint - 16.0
@@ -665,7 +666,15 @@ SHADERS := """
             float len = length(strand);
             if (len > 1.0e-20) strand /= len;
             else combed = 0.0;
-            if ((maps & 2) != 0) strand_turn = (roughness - 0.5) * 0.4;
+            if ((maps & 2) != 0) \{
+                strand_turn = (roughness - 0.5) * 0.4;
+                // The map's alpha: how much of the shine is there.
+                combed *= rough_held.a;
+            }
+            // gfx3d.strand_kept, by the surface's brightest channel.
+            float3 own = in.color.rgb * sampled.rgb * (in.tint.x > 8.0 ? float3(1.0) : in.tint);
+            float most = saturate(max(own.r, max(own.g, own.b)));
+            strand_kept = (1.0 - most * most) * (1.0 - most * most);
         }
         bool haired = (fx_set & 16777216) != 0 && combed > 0.0;
         bool sheened = sheen.r + sheen.g + sheen.b > 0.0;
@@ -867,7 +876,7 @@ SHADERS := """
                     // The band in the hair's own color counts as light on it.
                     float2 both = strand_light(strand_power, strand_turn, facing, n, strand, l, sight) * combed;
                     mirrored += c * both.x;
-                    added += c * both.y;
+                    added += c * (both.y * strand_kept);
                 }
                 if (material) \{
                     float2 both = material_light(rough_a, facing, seen_at, n, l, sight);
@@ -889,7 +898,7 @@ SHADERS := """
                 float2 both = strand_light(strand_power, strand_turn, sun_facing / strength, n, strand, -in.dir / strength, sight)
                               * (combed * share * strength);
                 mirrored += in.sun * both.x;
-                added += in.sun * both.y;
+                added += in.sun * (both.y * strand_kept);
             }
             if (material && sun_facing > 0.0) \{
                 // The sun's highlight on a material, as shadowed as its light.

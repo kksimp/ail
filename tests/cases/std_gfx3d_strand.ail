@@ -45,6 +45,8 @@ fn main() ! render.RenderError
     along, along_own := gfx3d.strand_light(100.0, 0.0, 1.0, 0.0, 1.0)
     print("along the strand {along < 1.0e-6} {along_own < 0.01}, behind {gfx3d.strand_light(100.0, 0.0, -0.1, 1.0, 0.0)}")
     print("turned by the green {near_to(gfx3d.strand_turn(1.0), 0.2)} {gfx3d.strand_turn(0.5)}")
+    # Fair hair keeps little of the band in its own color, dark hair nearly all.
+    print("kept {gfx3d.strand_kept(0.0)} {near_to(gfx3d.strand_kept(0.5), 0.5625)} {gfx3d.strand_kept(1.0)} {gfx3d.strand_kept(0.1) > 0.98}")
     # A finish has it by its share, how close it is and what it is given.
     table := [gfx3d.Finish(strand: 0.5, strand_rough: 0.5, near: 100.0)]
     item := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xffffff, finish: 0)
@@ -123,6 +125,31 @@ fn main() ! render.RenderError
     scene.finishes = [gfx3d.Finish(near: 10.0, strand: 1.0)]
     scene.items[0].mesh = blank
     print("no direction: {differing(plain, r.render(scene, 96, 96)?)} pixels differ")
+    # The alpha of the roughness picture says how much of it is there: none
+    # in the picture's left half, all in its right half (it repeats, so the
+    # outermost columns mix the two).
+    mut half := List[u8]()
+    for _ in 0..8
+        for x in 0..8
+            half.extend([0, 128, 0, if x < 4 then 0 else 255])
+    masks := r.add_weights(image.Image(width: 8, height: 8, pixels: bytes.from_list(half)))
+    scene.items[0].mesh = barrel
+    scene.items[0].roughness = masks
+    scene.finishes = [gfx3d.Finish(near: 10.0)]
+    dull := r.render(scene, 96, 96)?
+    scene.finishes = [gfx3d.Finish(near: 10.0, strand: 1.0)]
+    masked := r.render(scene, 96, 96)?
+    mut left := 0
+    mut right := 0
+    for y in 0..96
+        for x in 0..96
+            if masked.pixel(x, y) != dull.pixel(x, y)
+                if x > 20 and x < 42
+                    left += 1
+                elif x > 54
+                    right += 1
+    print("masked by alpha: left {left} pixels differ, right many {right > 500}")
+    scene.items[0].roughness = none
     # `Mesh.combed`: at each corner of two triangles that are no
     # parallelogram the mean of the ways the picture runs down them, so that
     # the shine does not jump from one to the other.

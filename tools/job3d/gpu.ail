@@ -1606,13 +1606,23 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
     _ := cpu.add_mesh(lock.combed())
     stiff_mesh := gpu.add_mesh(gfx3d.prepared(stiff.combed()))
     _ := cpu.add_mesh(stiff.combed())
+    # The first of them fair, with a picture whose alpha says how much of the
+    # shine is there and whose green moves it.
+    mut some := List[u8]()
+    for y in 0..32
+        for x in 0..32
+            some.extend([0, (96 + y * 2).to_u8(), 0, (x * 8).to_u8()])
+    share_picture := image.Image(width: 32, height: 32, pixels: bytes.from_list(some))
+    shares_there := gpu.add_weights(share_picture)
+    _ := cpu.add_weights(share_picture)
     mut locks := two_plain
     for k in 0..3
         locks.push(gfx3d.Instance(
             mesh: if k == 1 then lock_mesh else stiff_mesh,
             at: gfx3d.v3(k.to_float() * 1.8 - 1.8, 1.2, 1.5),
             turn: 0.3,
-            color: 0x904020,
+            color: if k == 0 then 0xb09468 else 0x904020,
+            roughness: if k == 0 then shares_there else none,
             finish: if k == 2 then none else 0,
             pose: if k == 1 then [gfx3d.identity(), gfx3d.Mat4(m: [
                 0.76, 0.65, 0.0, 0.0, -0.65, 0.76, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,

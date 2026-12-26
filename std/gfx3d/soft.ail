@@ -1146,6 +1146,8 @@ fn fill_triangle(
             # (std.gfx3d.89).
             mut red := 0.0
             mut lying := 0.5
+            # Its alpha: how much of a strand's shine is there (std.gfx3d.119).
+            mut shiny := 1.0
             if item.material()
                 # A material (std.gfx3d.81): its metal, and its roughness as
                 # -1 - rough; the map's green scales the roughness and its
@@ -1197,7 +1199,11 @@ fn fill_triangle(
                     sheen = (shine_of.x, shine_of.y, shine_of.z)
                     nap = napped
                     much, power := gfx3d.strand_in(finishes, item, red, detail / far)
-                    combed = much
+                    if much > 0.0
+                        if rough := maps.roughness
+                            u, v, level := placed(rough, a, b, c, area, cx, cy)
+                            shiny = sample_alpha(rough, u, v, level)
+                    combed = much * shiny
                     strand_powered = power
             # Water's ripples turn its normal (std.gfx3d.69).
             if wet_one := veil
@@ -1256,6 +1262,7 @@ fn fill_triangle(
                 combed,
                 strand_powered,
                 gfx3d.strand_turn(lying),
+                gfx3d.strand_kept(((item.color / 65536 % 256).to_float() * tint.x).max((item.color / 256 % 256).to_float() * tint.y).max((item.color % 256).to_float() * tint.z) / 255.0),
             ) else none
             # What a graded frame adds in linear light; any other adds it after.
             mut given := gfx3d.v3(0.0, 0.0, 0.0)
@@ -1701,29 +1708,37 @@ fn bumped(maps Maps, n gfx3d.Vec3, texel gfx3d.Vec3) gfx3d.Vec3
     right.times(x).plus(up.times(y)).plus(n.times(z)).unit()
 
 ## The shine of strands at a place (std.gfx3d.119): how strong it is, its
-## `gfx3d.strand_power` and the way the strands run there, square to the
-## normal.
+## `gfx3d.strand_power`, `gfx3d.strand_kept` and the way the strands run
+## there, square to the normal.
 struct Strands
     much float
     power float
     turn float
+    kept float
     along gfx3d.Vec3
 
 ## Those of a place with the normal `n` whose strands run along `down`, and
 ## none where that is nothing or straight out of the surface.
-fn strands_at(down gfx3d.Vec3, n gfx3d.Vec3, much float, power float, turn float) Strands?
+fn strands_at(
+    down gfx3d.Vec3,
+    n gfx3d.Vec3,
+    much float,
+    power float,
+    turn float,
+    kept float,
+) Strands?
     t := down.minus(n.times(n.dot(down)))
     long := t.length()
     if long <= 1.0e-20
         return none
-    Strands(much: much, power: power, turn: turn, along: t.times(1.0 / long))
+    Strands(much: much, power: power, turn: turn, kept: kept, along: t.times(1.0 / long))
 
 ## The shares of a light from `l` they send towards `sight`, in its color and
 ## in the hair's own.
 fn Strands.shares(self, n gfx3d.Vec3, l gfx3d.Vec3, sight gfx3d.Vec3)(float, float)
     h := l.plus(sight).unit()
     white, own := gfx3d.strand_light(self.power, self.turn, n.dot(l), n.dot(h), self.along.dot(h))
-    (white * self.much, own * self.much)
+    (white * self.much, own * self.much * self.kept)
 
 ## The texture a handle names, if `textures` has it.
 fn picture_of(textures List[gfx3d.Texture], handle int?) gfx3d.Texture?
