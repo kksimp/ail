@@ -1478,21 +1478,14 @@ struct Lawn
     starts List[int]
     ## The buffer bound as the sun's shadow map.
     shaded int
-    ## For a square drawn as one indexed list (`AIL_3D_GRASS_DRAW=indexed`):
-    ## the pipeline, or 0 for strips, and the index buffers of blades of 9,
-    ## 5 and 3 points with how many blades each holds.
-    listed int
+    ## A square is drawn as one indexed list of triangles: the index buffers
+    ## of blades of 9, 5 and 3 points, with how many blades each holds.
     index List[Block?]
     indexed List[int]
 
-## The pipeline of grass: a strip a blade, no vertex input, solid, seen from
-## both sides, tested against the depth and writing it.
-fn make_grass_pipeline(
-    device int,
-    layout int,
-    render_pass int,
-    listed bool = false,
-) int ! VulkanError
+## The pipeline of grass: a list of triangles, no vertex input, solid, seen
+## from both sides, tested against the depth and writing it.
+fn make_grass_pipeline(device int, layout int, render_pass int) int ! VulkanError
     vs := shader(device, spirv.grass_vertex_words())?
     fs_module := shader(device, spirv.grass_fragment_words())?
     name := c_text("main")
@@ -1506,7 +1499,7 @@ fn make_grass_pipeline(
     vertex_input := info(19, 48)
     assembly := info(20, 32)
     # TRIANGLE_STRIP is 4.
-    u32_at(assembly, 20, if listed then 3 else 4)
+    u32_at(assembly, 20, 3)
     viewport := info(22, 48)
     u32_at(viewport, 20, 1)
     u32_at(viewport, 32, 1)
@@ -1634,12 +1627,6 @@ fn Vulkan.make_lawn(self) Lawn ! VulkanError
         held: -1,
         starts: [],
         shaded: 0,
-        listed: if (env.get("AIL_3D_GRASS_DRAW") else "") == "indexed" then make_grass_pipeline(
-            self.device,
-            layout,
-            self.render_pass,
-            listed: true,
-        )? else 0,
         index: [none, none, none],
         indexed: [0, 0, 0],
     )
@@ -1730,30 +1717,29 @@ fn Vulkan.hold_grass(
         frame := block(self.device, self.physical, lawn.frame_bytes, 0x20)?
         self.bind_storage(lawn.set, 0, frame.buffer, lawn.frame_bytes)
         lawn.frame = frame
-    if lawn.listed != 0
-        for tile in self.lawn_tiles
-            slot := if tile.points >= 9 then 0 elif tile.points >= 5 then 1 else 2
-            if tile.count > lawn.indexed[slot]
-                # The triangles of a strip of `points`, blade after blade.
-                most := (tile.count * 2).min(gfx3d.GRASS_MOST)
-                mut corners := List[u8]()
-                corners.reserve(most * (tile.points - 2) * 12)
-                for blade in 0..most
-                    for j in 0..tile.points - 2
-                        first := blade * tile.points + j
-                        corners.push_u32_le(first)
-                        corners.push_u32_le(first + 1)
-                        corners.push_u32_le(first + 2)
-                if old := lawn.index[slot]
-                    self.idle()?
-                    unsafe
-                        vkDestroyBuffer(self.device, old.buffer, 0)
-                        vkFreeMemory(self.device, old.memory, 0)
-                # INDEX_BUFFER is 0x40.
-                made := block(self.device, self.physical, corners.len(), 0x40)?
-                copy_bytes(made.map, corners)
-                lawn.index[slot] = made
-                lawn.indexed[slot] = most
+    for tile in self.lawn_tiles
+        slot := if tile.points >= 9 then 0 elif tile.points >= 5 then 1 else 2
+        if tile.count > lawn.indexed[slot]
+            # The triangles of a strip of `points`, blade after blade.
+            most := (tile.count * 2).min(gfx3d.GRASS_MOST)
+            mut corners := List[u8]()
+            corners.reserve(most * (tile.points - 2) * 12)
+            for blade in 0..most
+                for j in 0..tile.points - 2
+                    first := blade * tile.points + j
+                    corners.push_u32_le(first)
+                    corners.push_u32_le(first + 1)
+                    corners.push_u32_le(first + 2)
+            if old := lawn.index[slot]
+                self.idle()?
+                unsafe
+                    vkDestroyBuffer(self.device, old.buffer, 0)
+                    vkFreeMemory(self.device, old.memory, 0)
+            # INDEX_BUFFER is 0x40.
+            made := block(self.device, self.physical, corners.len(), 0x40)?
+            copy_bytes(made.map, corners)
+            lawn.index[slot] = made
+            lawn.indexed[slot] = most
     if held := lawn.frame
         copy_bytes(held.map, packed)
         if land := lawn.land
@@ -1782,8 +1768,8 @@ fn Vulkan.read_lawn(mut self, frame int, frame_bytes int, land int, land_bytes i
     self.lawn_read = frame
     self.lawn_land = land
 
-## Draws the frame's squares of grass (std.gfx3d.95): a draw a square, a blade
-## an instance. `to_clip` is the camera's matrix as the pass has it. Returns
+## Draws the frame's squares of grass (std.gfx3d.95): a draw a square, all
+## its blades one indexed list. `to_clip` is the camera's matrix as the pass has it. Returns
 ## the draws and the points sent.
 fn Vulkan.record_grass(self, scene gfx3d.Scene, to_clip List[float])(int, int)
     lawn := self.lawn else return (0, 0)
@@ -1798,7 +1784,7 @@ fn Vulkan.record_grass(self, scene gfx3d.Scene, to_clip List[float])(int, int)
     mut points := 0
     mut bound := -1
     unsafe
-        vkCmdBindPipeline(cb, 0, if lawn.listed != 0 then lawn.listed else lawn.pipeline)
+        vkCmdBindPipeline(cb, 0, lawn.pipeline)
         vkCmdBindDescriptorSets(cb, 0, lawn.layout, 0, 1, sets, 0, 0)
         for tile in self.lawn_tiles
             f32_at(push, 64, tile.tx.to_float())
@@ -1811,16 +1797,13 @@ fn Vulkan.record_grass(self, scene gfx3d.Scene, to_clip List[float])(int, int)
             )
             f32_at(push, 80, tile.points.to_float())
             vkCmdPushConstants(cb, lawn.layout, 0x11, 0, 128, push)
-            if lawn.listed != 0
-                slot := if tile.points >= 9 then 0 elif tile.points >= 5 then 1 else 2
-                if slot != bound
-                    if held := lawn.index[slot]
-                        # VK_INDEX_TYPE_UINT32 is 1.
-                        vkCmdBindIndexBuffer(cb, held.buffer, 0, 1)
-                    bound = slot
-                vkCmdDrawIndexed(cb, tile.count * (tile.points - 2) * 3, 1, 0, 0, 0)
-            else
-                vkCmdDraw(cb, tile.points, tile.count, 0, 0)
+            slot := if tile.points >= 9 then 0 elif tile.points >= 5 then 1 else 2
+            if slot != bound
+                if held := lawn.index[slot]
+                    # VK_INDEX_TYPE_UINT32 is 1.
+                    vkCmdBindIndexBuffer(cb, held.buffer, 0, 1)
+                bound = slot
+            vkCmdDrawIndexed(cb, tile.count * (tile.points - 2) * 3, 1, 0, 0, 0)
             points += tile.points * tile.count
     release(push)
     release(sets)
