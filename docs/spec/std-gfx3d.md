@@ -450,7 +450,14 @@ device cannot say: Metal gives no `opaque_ms` or `see_through_ms`, and the CPU
 rasteriser gives `cpu_ms` alone, its whole drawing time. A tile-based GPU may
 report a pass's share only roughly. Times are at the device's clock of the
 moment, which a GPU with little to do lowers
-([lighting costs](../design/gfx3d-lighting-costs.md)). *(ADR 1692)*
+([lighting costs](../design/gfx3d-lighting-costs.md)). `gpu_ms` runs from
+when the GPU starts a frame to when it has finished it; with a frame under
+way while the next is recorded (std.gfx3d.64) the GPU works on two frames at
+once, and `gpu_ms` can be longer than the time from one frame to the next.
+The first frames drawn with a set of effects take longer while their
+pipelines are made (26 ms and 11 ms against 4.7 ms on an M2 in the lit world
+of `tools/job3d/world.ail`); `renderer.prepare` makes them ahead
+(std.gfx3d.63). *(ADR 1692)*
 
 **std.gfx3d.30** — `renderer.update_texture(handle, img)` replaces a texture's
 picture, on the GPU too, and keeps its anisotropy. `renderer.remove_texture(handle)`
