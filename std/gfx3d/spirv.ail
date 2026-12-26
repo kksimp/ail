@@ -1262,6 +1262,7 @@ fn mesh_fragment(
             image_t,
             sampled_t,
             int2,
+            not layered and (extras & gfx3d.EXTRA_CUTOUTS) != 0,
         )])
     if shadows or (lit and lamps.contact)
         added = emit(mut m, 133, b.float_t, [lambert, share])
@@ -2698,6 +2699,7 @@ fn contact_lit(
     image_t int,
     sampled_t int,
     int2 int,
+    cuts bool,
 ) int
     c := l.contactc
     g := l.glassc
@@ -2712,6 +2714,11 @@ fn contact_lit(
     mut worth := emit(mut m, 186, d.bool_t, [walk, b.zero])
     worth = emit(mut m, 167, d.bool_t, [worth, emit(mut m, 186, d.bool_t, [facing, b.zero])])
     worth = emit(mut m, 167, d.bool_t, [worth, emit(mut m, 186, d.bool_t, [strength, b.zero])])
+    if cuts
+        # A cut-out takes none: its many thin edges would speckle.
+        # OpFOrdLessThanEqual 188.
+        cutoff := emit(mut m, 81, b.float_t, [emit(mut m, 61, b.v4, [l.in_mat]), 3])
+        worth = emit(mut m, 167, d.bool_t, [worth, emit(mut m, 188, d.bool_t, [cutoff, b.zero])])
     work := m.id()
     done := m.id()
     m.op(247, [done, 0])
@@ -2778,7 +2785,15 @@ fn contact_lit(
         ]),
         b.c1,
     ])
-    per := emit(mut m, 136, b.float_t, [b.one, emit(mut m, 111, b.float_t, [places])])
+    asked := emit(mut m, 111, b.float_t, [places])
+    per := emit(mut m, 136, b.float_t, [b.one, asked])
+    # The share of the walk its places cover, `CONTACT_STRIDE` pixels apart.
+    covered := emit(mut m, 12, b.float_t, [
+        glsl,
+        37,
+        emit(mut m, 136, b.float_t, [emit(mut m, 129, b.float_t, [asked, asked]), pixels]),
+        b.one,
+    ])
     # gfx3d.shaft_start of the pixel.
     spot := emit(mut m, 61, b.v4, [coord])
     px := emit(mut m, 110, b.int_t, [emit(mut m, 81, b.float_t, [spot, 0])])
@@ -2824,7 +2839,7 @@ fn contact_lit(
         emit(mut m, 129, b.float_t, [emit(mut m, 111, b.float_t, [j]), start]),
         per,
     ])
-    t := emit(mut m, 133, b.float_t, [part, part])
+    t := emit(mut m, 133, b.float_t, [part, covered])
     inside, _, gap, far := glass_at(mut m, b, d, l, glsl, a, e, t, dims, curve, deeps, int2)
     mut hit := emit(mut m, 167, d.bool_t, [inside, emit(mut m, 186, d.bool_t, [gap, emit(
         mut m,
@@ -2846,7 +2861,7 @@ fn contact_lit(
         mut m,
         131,
         b.float_t,
-        [b.one, emit(mut m, 12, b.float_t, [glsl, 49, c[7], b.one, t])],
+        [b.one, emit(mut m, 12, b.float_t, [glsl, 49, c[7], b.one, part])],
     )])])
     m.op(62, [l.contact_share, emit(mut m, 169, b.float_t, [hit, left, b.one])])
     stop := emit(mut m, 166, d.bool_t, [hit, emit(mut m, 168, d.bool_t, [inside])])

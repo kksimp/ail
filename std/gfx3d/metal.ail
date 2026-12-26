@@ -298,7 +298,7 @@ SHADERS := """
     }
     // The share of the sun's light that reaches `from` past the small things
     // the frame before showed (std.gfx3d.90, soft.contact_lit): a walk of
-    // `Light.contact` units along `sunward`, one place a pixel it covers.
+    // `Light.contact` units along `sunward`, its places two pixels apart.
     static float contact_lit(constant Frame& f, texture2d<float> deep, float3 from, float3 sunward,
                              float facing, float start) \{
         float walk = f.glass[5].w;
@@ -315,13 +315,15 @@ SHADERS := """
         if (much <= 0.0) return 1.0;
         int places = max(min(int(ceil(pixels)), int(walk)), 1);
         float lift = length * facing;
+        // The share of the walk its places cover, gfx3d.CONTACT_STRIDE apart.
+        float covered = min(float(places) * 2.0 / pixels, 1.0);
         for (int i = 0; i < places; i++) \{
             float part = (float(i) + start) / float(places);
-            float t = part * part;
+            float t = part * covered;
             float4 g = glass_at(f, deep, a, e, t);
             if (g.x < 0.0) break;
             if (g.z > 0.004 + 0.004 * g.w && g.z < length * 0.25 + 0.01 * g.w && t * lift > g.w * f.glass[5].z * 0.5)
-                return 1.0 - much * (1.0 - smoothstep(0.6, 1.0, t));
+                return 1.0 - much * (1.0 - smoothstep(0.6, 1.0, part));
         }
         return 1.0;
     }
@@ -601,7 +603,7 @@ SHADERS := """
                     seen += near <= map.read(uint2(clamp(x + i, ends.x, ends.z), clamp(y + j, ends.y, ends.w))) ? across[i + 1] * down[j + 1] : 0.0;
             share = seen * 0.25;
         }
-        if ((fx_set & 262144) != 0 && veil == 0 && f.glass[5].w > 0.0 && sun_facing > 0.0 && share > 0.0) \{
+        if ((fx_set & 262144) != 0 && veil == 0 && cut <= 0.0 && f.glass[5].w > 0.0 && sun_facing > 0.0 && share > 0.0) \{
             // The small shadows the map cannot hold (std.gfx3d.90); where
             // the pixel asks first is gfx3d.shaft_start.
             int cx = int(in.pos.x);

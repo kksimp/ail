@@ -33,15 +33,20 @@ something that frame showed stood in the way.
 - **Only where that frame showed the place itself.** Where its depth at the
   pixel's own place is another, the place was hidden or outside the frame,
   and the walk would read something else's depths: no shadow there.
-- **A length in world units, one place a pixel.** The walk shrinks on the
-  screen with distance, so a near surface asks up to `contact_steps` places
-  and a far one fewer; under 1.5 pixels it asks none, and the shadow fades
-  in between 1.5 and 3. Detail follows distance with no setting, which is
-  what weaker hardware needs.
-- **Places closest at the start**, at the square of their share of the
-  walk, each pixel from its own offset. What stands on the ground is found
-  by every pixel beside it; further along a thin thing is found by some
-  pixels only, which shows as a shadow that thins out, not as bands.
+- **A length in world units, places two pixels apart.** The walk shrinks
+  on the screen with distance, so a near surface asks up to `contact_steps`
+  places and a far one fewer; under 1.5 pixels it asks none, and the shadow
+  fades in between 1.5 and 3. The places lie `CONTACT_STRIDE` (2) pixels
+  apart from the walk's start, each pixel from its own offset, and a walk
+  that is longer on the screen than they cover is cut short: at most 16
+  pixels of shadow with 8 places and 32 with 16, however near the eye. So
+  nothing a pixel wide slips between two places and the shadow is a solid
+  rim. Detail follows distance with no setting, which is what weaker
+  hardware needs.
+- **Cut-outs take none.** Blades of grass, leaves and cards of hair are
+  many thin edges with no thickness in the depths: walked through, they
+  speckle. Their pixels are not shaded; what stands on the ground beside
+  them still is.
 - **A thickness**, a quarter of the length: a walk that passes well behind
   what the frame showed passes behind it.
 - **One more effect bit**, `EXTRA_CONTACT`, the block of the mirrored frame
@@ -62,9 +67,12 @@ its code is used, since that is a compute pass over depths drawn ahead.
   ambient light and lamps, and shade twice what the map already shades.
 - **A length as a share of the picture's height** (the issue's form). A far
   hill would then walk as many pixels as a near stone, and pay as much.
-- **Even steps.** With fewer places than pixels, thin things near the
-  surface are missed by most pixels and the shadow at their foot, the part
-  that matters, turns to noise.
+- **Places spread over the whole walk, closest at the start** (the first
+  form of this decision). A walk that covers 60 pixels with 8 places leaves
+  gaps of 10 pixels and more; a thin thing is then found by some pixels
+  only, and with each pixel's own offset its shadow came out as dots: a
+  dotted line beside a cart's shaft, speckles in grass. A walk as long on
+  the screen as its places can cover has no gaps.
 - **This frame's depths where cut-outs are drawn depth first.** Right for
   those items only; two answers in one picture. Left until solid items
   have such a pass.

@@ -2294,17 +2294,21 @@ shadow map leaves lit walks `contact` world units, under `CONTACT_REACH`
 (4), from its place towards the sun, through the depths of the frame before
 with the camera matrix that frame was drawn with (std.gfx3d.84). The walk
 asks one place for each pixel it covers in that frame, `contact_steps` (8)
-at most and `CONTACT_MOST` (16) at the very most, at `((i + start) / n)²`
-of the walk, `start` being `shaft_start` of the pixel (std.gfx3d.62): the
-places lie closest where the walk begins. The first place that lies more
+at most and `CONTACT_MOST` (16) at the very most: `n` places at `(i + start)
+/ n * contact_share(n, pixels)` of the walk, `start` being `shaft_start` of
+the pixel (std.gfx3d.62) and `contact_share` the lesser of 1 and `n *
+CONTACT_STRIDE (2) / pixels`. The places so lie at most 2 pixels apart from
+the walk's start, and a walk that covers more pixels than that is cut short:
+a shadow is at most `2 * contact_steps` pixels long however near it is. The
+first place that lies more
 than `0.004 + CONTACT_SKIN (0.004) * far` and less than `contact *
 CONTACT_THICK (0.25) + CONTACT_DEEP (0.01) * far` behind what the frame
 showed there, `far` its distance from that camera, and where the walk is
 more than `far * MIRROR_CLEAR / (2 h)` (1 pixel of a frame `h` high) above
 the surface it left, puts the pixel in shadow: the sun's light and its
-highlight are multiplied by `1 - much * contact_end(t)`, `contact_end`
-being 1 less a smooth step of the place `t` along the walk from
-`CONTACT_END` (0.6) to 1. `much`, from `contact_places`, is a smooth step
+highlight are multiplied by `1 - much * contact_end(p)`, `contact_end`
+being 1 less a smooth step of `p = (i + start) / n` from `CONTACT_END` (0.6)
+to 1. `much`, from `contact_places`, is a smooth step
 of the pixels the walk covers from `CONTACT_LEAST` (1.5) to `CONTACT_FULL`
 (3): a surface so far that the walk covers under 1.5 pixels asks nothing,
 and the shadow comes in smoothly as it nears. A place outside the frame ends
@@ -2314,9 +2318,13 @@ where its depth there differs by more than `0.01 + CONTACT_SAME (0.01) *
 far`, as behind something that has moved away or at the edge a turning
 camera has just brought in. Only the sun is shaded, not ambient light,
 lamps or what is mirrored; light that comes through a leaf from behind
-(std.gfx3d.55) is not; veils (std.gfx3d.68) are not. There is no frame
-before on the first frame, after the size changes and after a frame drawn
-without `contact` or `mirror_frame`: those frames have no contact shadows.
+(std.gfx3d.55) is not; veils (std.gfx3d.68) are not; nor is an item drawn
+with a `cutoff` (std.gfx3d.25), whose thin edges would speckle, though it
+still shades what stands beside it. There is no frame before on the first
+frame, after the size changes and after a frame drawn without `contact` or
+`mirror_frame`: those frames have no contact shadows, so neither has a
+single picture drawn once. The frame after the camera jumps has them only
+where it still shows what the frame before showed.
 `light.contact_walk()` is 0 when it is off, which it also is at
 `contact_steps` under 1 and without sun (`diffuse` 0), and else the steps
 plus an eighth of the length: the last number of `Scene.mirror_block`,

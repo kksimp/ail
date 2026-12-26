@@ -448,7 +448,8 @@ fn shade(
     mut lambert := light.diffuse * (if facing > 0.0 then facing else (0.0 - facing) * through)
     if map.len() > 0 and lambert > 0.0
         lambert = lambert * visible(map, slots, s, lambert)
-    if facing > 0.0 and lambert > 0.0 and glass.len() > 0 and glass[23] > 0.0
+    # A cut-out takes none: its many thin edges would speckle.
+    if facing > 0.0 and lambert > 0.0 and glass.len() > 0 and glass[23] > 0.0 and item.cutoff <= 0.0
         # The small shadows the map cannot hold (std.gfx3d.90).
         lambert = lambert * contact_lit(
             glass,
@@ -669,18 +670,22 @@ fn contact_lit(
         return 1.0
     dx := (e.0 / e.3 - a.0 / a.3) * 0.5 * glass[18]
     dy := (e.1 / e.3 - a.1 / a.3) * 0.5 * glass[19]
-    places, much := gfx3d.contact_places(walk, (dx * dx + dy * dy).sqrt())
+    pixels := (dx * dx + dy * dy).sqrt()
+    places, much := gfx3d.contact_places(walk, pixels)
+    if places == 0
+        return 1.0
+    share := gfx3d.contact_share(places, pixels)
     lift := length * facing
     for i in 0..places
         part := (i.to_float() + start) / places.to_float()
-        t := part * part
+        t := part * share
         x, _, gap, far := glass_at(glass, deep, a, e, t)
         if x < 0
             break
         if gap > 0.004 + gfx3d.CONTACT_SKIN * far
             and gap < length * gfx3d.CONTACT_THICK + gfx3d.CONTACT_DEEP * far
             and t * lift > far * glass[22] * 0.5
-            return 1.0 - much * gfx3d.contact_end(t)
+            return 1.0 - much * gfx3d.contact_end(part)
     1.0
 
 ## What the frame before showed where the line from `from` along `way`
