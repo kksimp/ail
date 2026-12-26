@@ -2586,6 +2586,20 @@ smaller than the limit go, except when only `triangles` is given. Where two
 faces lie closer than the first limit and 1/400 of the height, as cloth and its
 lining, the smaller goes: an opaque thing's other face shows from behind too.
 
+Nor does a level have what another loose part of the mesh hides from closer than
+two pixels (and 1/20 of the height), as the two would come through each other:
+a lining that is a part of its own goes whole; an arm goes under its sleeve and
+a skirt under an apron, where every place around is hidden by a part that moves
+with it, so that some cloth stays under each edge. A part narrower than 1/50 of
+the height, as a strand of hair or a strap, hides nothing. With `opaque: false`,
+for a mesh whose texture has holes, what lies under stays and only linings go.
+
+`coarse.laid_on(near, other)` is the level for `other`, a mesh with the vertices
+of `near` in the same order and other places, normals, colors or joints: the
+next person in the same clothes. It has the same triangles. It takes well under
+a millisecond for some thousand vertices, so the levels can be made once, in a
+build even; `error` stays what it was on `near`.
+
 The result is the same on every computer. It is too slow for a frame: call it
 in a task as the mesh loads, or in a build. A mesh without triangles comes back
 as it is; positions must be finite. *(ADR 1830)*

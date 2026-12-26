@@ -50,6 +50,21 @@ FARTHEST := 4.0
 ## first limit, are those of one cloth or board.
 THIN := 0.0025
 
+## Two loose parts closer together than so many times a level's limit can't be
+## told apart there, and each may be off by one limit.
+CLOSE := 2.0
+
+## What lies deeper than this share of the mesh's height is let be.
+FAR_UNDER := 0.05
+
+## A loose part this much of which lies close before a larger one that faces
+## the other way is its lining.
+LINING := 0.7
+
+## A part narrower than this share of the mesh's height, as a strand or a
+## strap, does not hide what is under it and is not hidden itself.
+NARROW := 0.02
+
 ## A picture may slide over the surface by twice the limit; squared.
 SLIDE := 4.0
 
@@ -1168,6 +1183,253 @@ fn unline(mut w Work, limit float)
     w.tris = w.tris[0..to * 3]
     w.both = w.both[0..to]
 
+## Takes away what another loose part of the mesh hides from closer than
+## `close`: the lining of a skirt, and a sleeve's arm or the skirt under an
+## apron. Coarser, the two would come through each other. A lining goes whole.
+## Of what lies under another part only that goes which has nothing but
+## hidden places around it, so that an edge has cloth under it still, and
+## none when the mesh is not `opaque`.
+fn bury(mut w Work, close float, tall float, opaque bool)
+    places := w.place.len()
+    count := w.tris.len() / 3
+    if count == 0
+        return
+    first := w.part[w.place[w.tris[0]]]
+    mut single := true
+    for v in w.tris
+        if w.part[w.place[v]] != first
+            single = false
+            break
+    if single
+        return
+    mut round := Around(start: [], corners: [])
+    mut across := List[int]()
+    around(w, mut round, places)
+    opposite(w, round, mut across)
+    # Each triangle's plane, each part's area and border, each place's normal.
+    mut plane := [0.0 for _ in 0..count * 3]
+    mut area := [0.0 for _ in 0..places]
+    mut rim := [0.0 for _ in 0..places]
+    mut normal := [0.0 for _ in 0..places * 3]
+    for f in 0..count
+        a := w.place[w.tris[f * 3]]
+        b := w.place[w.tris[f * 3 + 1]]
+        c := w.place[w.tris[f * 3 + 2]]
+        ux := w.pos[b * 3] - w.pos[a * 3]
+        uy := w.pos[b * 3 + 1] - w.pos[a * 3 + 1]
+        uz := w.pos[b * 3 + 2] - w.pos[a * 3 + 2]
+        vx := w.pos[c * 3] - w.pos[a * 3]
+        vy := w.pos[c * 3 + 1] - w.pos[a * 3 + 1]
+        vz := w.pos[c * 3 + 2] - w.pos[a * 3 + 2]
+        x := uy * vz - uz * vy
+        y := uz * vx - ux * vz
+        z := ux * vy - uy * vx
+        size := (x * x + y * y + z * z).sqrt()
+        area[w.part[a]] += size * 0.5
+        if size > 0.0
+            plane[f * 3] = x / size
+            plane[f * 3 + 1] = y / size
+            plane[f * 3 + 2] = z / size
+        for k in 0..3
+            q := w.place[w.tris[f * 3 + k]]
+            normal[q * 3] += x
+            normal[q * 3 + 1] += y
+            normal[q * 3 + 2] += z
+            if across[f * 3 + k] == NONE
+                o := w.place[w.tris[next(f * 3 + k)]]
+                dx := w.pos[o * 3] - w.pos[q * 3]
+                dy := w.pos[o * 3 + 1] - w.pos[q * 3 + 1]
+                dz := w.pos[o * 3 + 2] - w.pos[q * 3 + 2]
+                rim[w.part[a]] += (dx * dx + dy * dy + dz * dz).sqrt()
+    strand := [rim[g] > 0.0 and area[g] < rim[g] * 0.5 * tall * NARROW for g in 0..places]
+    # Triangles by the cells they reach into.
+    cell := 1.0 / (tall * 0.012)
+    mut slots := 64
+    while slots < count * 4
+        slots *= 2
+    mut head := [NONE for _ in 0..slots]
+    mut after := List[int]()
+    mut held := List[int]()
+    for f in 0..count
+        g := w.part[w.place[w.tris[f * 3]]]
+        if strand[g]
+            continue
+        a := w.place[w.tris[f * 3]] * 3
+        b := w.place[w.tris[f * 3 + 1]] * 3
+        c := w.place[w.tris[f * 3 + 2]] * 3
+        for x in (w.pos[a].min(w.pos[b]).min(w.pos[c]) * cell).floor().to_int()..(w.pos[a].max(w.pos[b]).max(w.pos[c]) * cell).floor().to_int()
+            + 1
+            for y in (w.pos[a + 1].min(w.pos[b + 1]).min(w.pos[c + 1]) * cell).floor().to_int()..(w.pos[a + 1].max(w.pos[b + 1]).max(w.pos[c + 1]) * cell).floor().to_int()
+                + 1
+                for z in (w.pos[a + 2].min(w.pos[b + 2]).min(w.pos[c + 2]) * cell).floor().to_int()..(w.pos[a + 2].max(w.pos[b + 2]).max(w.pos[c + 2]) * cell).floor().to_int()
+                    + 1
+                    h := cell_of(x, y, z, slots)
+                    after.push(head[h])
+                    held.push(f)
+                    head[h] = held.len() - 1
+    # What each place has before it that faces its way, and behind it that
+    # faces the other way: the triangle, in another part.
+    mut hidden := [false for _ in 0..places]
+    mut lined := [0.0 for _ in 0..places]
+    mut behind := [NONE for _ in 0..places]
+    for p in 0..places
+        if round.start[p] == round.start[p + 1] or strand[w.part[p]]
+            continue
+        long := (normal[p * 3] * normal[p * 3] + normal[p * 3 + 1] * normal[p * 3 + 1] + normal[p * 3 + 2] * normal[p * 3 + 2]).sqrt()
+        if long <= 0.0
+            continue
+        nx := normal[p * 3] / long
+        ny := normal[p * 3 + 1] / long
+        nz := normal[p * 3 + 2] / long
+        cover := if not opaque then NONE else meets(
+            w,
+            head,
+            after,
+            held,
+            plane,
+            slots,
+            cell,
+            p,
+            nx,
+            ny,
+            nz,
+            close,
+        )
+        if cover != NONE and strays_less(w, p, cover)
+            hidden[p] = true
+        back := meets(
+            w,
+            head,
+            after,
+            held,
+            plane,
+            slots,
+            cell,
+            p,
+            0.0 - nx,
+            0.0 - ny,
+            0.0 - nz,
+            close,
+        )
+        if back != NONE
+            g := w.part[p]
+            lined[g] += long * 0.5 / 3.0
+            o := w.part[w.place[w.tris[back * 3]]]
+            if behind[g] == NONE or area[o] > area[behind[g]]
+                behind[g] = o
+    mut to := 0
+    for f in 0..count
+        g := w.part[w.place[w.tris[f * 3]]]
+        lining := behind[g] != NONE
+            and lined[g] > area[g] * LINING
+            and (area[behind[g]] > area[g] or (area[behind[g]] == area[g] and behind[g] < g))
+        if lining or (opaque and w.both[f] == 0 and under(w, round, hidden, f))
+            continue
+        for k in 0..3
+            w.tris[to * 3 + k] = w.tris[f * 3 + k]
+        w.both[to] = w.both[f]
+        to += 1
+    w.tris = w.tris[0..to * 3]
+    w.both = w.both[0..to]
+
+## Whether every place around triangle `f` is hidden.
+fn under(w Work, round Around, hidden List[bool], f int) bool
+    for k in 0..3
+        p := w.place[w.tris[f * 3 + k]]
+        for c in round.start[p]..round.start[p + 1]
+            if not hidden[w.place[w.tris[round.corners[c]]]]
+                or not hidden[w.place[w.tris[next(round.corners[c])]]]
+                or not hidden[w.place[w.tris[prev(round.corners[c])]]]
+                return false
+    true
+
+## Whether place `p` moves with triangle `f` when the joints do.
+fn strays_less(w Work, p int, f int) bool
+    if w.joints.is_empty()
+        return true
+    mut best := 0.0
+    for c in 0..3
+        o := w.place[w.tris[f * 3 + c]]
+        mut shared := 0.0
+        for i in 0..4
+            for k in 0..4
+                if w.joints[p * 4 + i] == w.joints[o * 4 + k]
+                    shared += w.weights[p * 4 + i].min(w.weights[o * 4 + k])
+        best = best.max(shared)
+    best > 0.5
+
+## The nearest triangle of another part than place `p`'s that the line from it
+## in the direction given meets within `close`, and that faces that way.
+fn meets(
+    w Work,
+    head List[int],
+    after List[int],
+    held List[int],
+    plane List[float],
+    slots int,
+    cell float,
+    p int,
+    dx float,
+    dy float,
+    dz float,
+    close float,
+) int
+    x := w.pos[p * 3]
+    y := w.pos[p * 3 + 1]
+    z := w.pos[p * 3 + 2]
+    part := w.part[p]
+    mut best := close
+    mut found := NONE
+    x0 := (x.min(x + dx * close) * cell).floor().to_int()
+    y0 := (y.min(y + dy * close) * cell).floor().to_int()
+    z0 := (z.min(z + dz * close) * cell).floor().to_int()
+    x1 := (x.max(x + dx * close) * cell).floor().to_int()
+    y1 := (y.max(y + dy * close) * cell).floor().to_int()
+    z1 := (z.max(z + dz * close) * cell).floor().to_int()
+    for cx in x0..x1 + 1
+        for cy in y0..y1 + 1
+            for cz in z0..z1 + 1
+                mut at := head[cell_of(cx, cy, cz, slots)]
+                while at != NONE
+                    f := held[at]
+                    at = after[at]
+                    px := plane[f * 3]
+                    py := plane[f * 3 + 1]
+                    pz := plane[f * 3 + 2]
+                    slope := px * dx + py * dy + pz * dz
+                    if slope < 0.25 and (w.both[f] == 0 or slope > -0.25)
+                        continue
+                    a := w.place[w.tris[f * 3]]
+                    if w.part[a] == part
+                        continue
+                    far := (px * (w.pos[a * 3] - x) + py * (w.pos[a * 3 + 1] - y) + pz * (w.pos[a * 3 + 2] - z))
+                        / slope
+                    if far < 0.0 or far > best or (far == best and found != NONE and f >= found)
+                        continue
+                    hx := x + dx * far
+                    hy := y + dy * far
+                    hz := z + dz * far
+                    mut inside := true
+                    for k in 0..3
+                        q := w.place[w.tris[f * 3 + k]] * 3
+                        r := w.place[w.tris[f * 3 + (k + 1) % 3]] * 3
+                        ex := w.pos[r] - w.pos[q]
+                        ey := w.pos[r + 1] - w.pos[q + 1]
+                        ez := w.pos[r + 2] - w.pos[q + 2]
+                        gx := hx - w.pos[q]
+                        gy := hy - w.pos[q + 1]
+                        gz := hz - w.pos[q + 2]
+                        turn := px * (ey * gz - ez * gy)
+                            + py * (ez * gx - ex * gz)
+                            + pz * (ex * gy - ey * gx)
+                        if turn < 0.0
+                            inside = false
+                            break
+                    if inside
+                        best = far
+                        found = f
+    found
+
 ## Whether all of triangle `f` has a second face behind it, and lies on none
 ## but face `mine` itself.
 fn backed(w Work, mate List[int], side List[int], f int, mine int) bool
@@ -1271,8 +1533,16 @@ fn finish(mesh gfx3d.Mesh, w Work, limit float) Coarse
 ## level after the first that is drawn, `from.len() - 1` of them, each made from
 ## the one before. A level is drawn at most as tall as the limit before it and
 ## is off by at most `off` pixels there. `height` is how tall a thing `from`
-## means, in metres; 0 for the mesh's own height.
-pub fn levels(mesh gfx3d.Mesh, from List[float], off float = 1.0, height float = 0.0) List[Coarse]
+## means, in metres; 0 for the mesh's own height. What another loose part of
+## the mesh hides from close by is left out; `opaque` false keeps it, for a mesh
+## whose texture has holes.
+pub fn levels(
+    mesh gfx3d.Mesh,
+    from List[float],
+    off float = 1.0,
+    height float = 0.0,
+    opaque bool = true,
+) List[Coarse]
     requires off > 0.0
     requires from.all(|x| x > 0.0)
     mut out := List[Coarse]()
@@ -1290,6 +1560,7 @@ pub fn levels(mesh gfx3d.Mesh, from List[float], off float = 1.0, height float =
     for i in 1..from.len()
         limit := off * tall / from[i - 1]
         thin_out(mut w, limit, true)
+        bury(mut w, (limit * CLOSE).min(tall * FAR_UNDER), tall, opaque)
         run(mut w, limit, limit * LINE, 0)
         out.push(finish(mesh, w, limit))
     out
@@ -1304,11 +1575,12 @@ pub fn simplify(
     triangles int = 0,
     off float = 1.0,
     height float = 0.0,
+    opaque bool = true,
 ) Coarse
     requires pixels > 0.0 or triangles > 0
     requires off > 0.0
     if pixels > 0.0 and triangles <= 0
-        return levels(mesh, [pixels, pixels], off: off, height: height)[0]
+        return levels(mesh, [pixels, pixels], off: off, height: height, opaque: opaque)[0]
     if mesh.indices.is_empty() or mesh.triangle_count() <= triangles
         return Coarse(mesh: mesh, error: 0.0, line: 0.0, kept: [i for i in 0..mesh.vertex_count()])
     tall := height_of(mesh, height)
@@ -1320,8 +1592,40 @@ pub fn simplify(
     while w.tris.len() / 3 + backs(w) > triangles and limit < last
         limit = last.min(limit * 1.5)
         thin_out(mut w, limit, false)
+        bury(mut w, (limit * CLOSE).min(tall * FAR_UNDER), tall, opaque)
         run(mut w, limit, limit * LINE, fronts(w, triangles))
     finish(mesh, w, limit)
+
+## This level for `other`, a mesh with the same vertices in the same order as
+## the `near` one it was made from, such as another person in the same clothes:
+## the same triangles, on the other's places. It takes a moment, so a game can
+## make its levels once, in a build even, and lay them on everybody. How far
+## off it is was measured on `near`.
+pub fn Coarse.laid_on(self, near gfx3d.Mesh, other gfx3d.Mesh) gfx3d.Mesh
+    requires other.positions.len() == near.positions.len()
+    requires other.normals.len() == near.normals.len()
+    mut out := self.mesh
+    joined := other.joints.len() == near.vertex_count() * 4
+    colored := other.colors.len() == near.positions.len()
+    for i, v in self.kept.enumerate()
+        mut long := 0.0
+        for k in 0..3
+            # A vertex stands a little beside the one it was.
+            out.positions[i * 3 + k] += other.positions[v * 3 + k] - near.positions[v * 3 + k]
+            n := out.normals[i * 3 + k] + other.normals[v * 3 + k] - near.normals[v * 3 + k]
+            out.normals[i * 3 + k] = n
+            long += n * n
+            if colored and out.colors.len() == self.kept.len() * 3
+                out.colors[i * 3 + k] = other.colors[v * 3 + k]
+        long = long.sqrt()
+        for k in 0..3
+            out.normals[i * 3 + k] = if long > 0.0001 then out.normals[i * 3 + k]
+                / long else other.normals[v * 3 + k]
+        if joined and out.joints.len() == self.kept.len() * 4
+            for k in 0..4
+                out.joints[i * 4 + k] = other.joints[v * 4 + k]
+                out.weights[i * 4 + k] = other.weights[v * 4 + k]
+    out
 
 ## The triangles that are the backs of others.
 fn backs(w Work) int

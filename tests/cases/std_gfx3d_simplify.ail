@@ -59,6 +59,40 @@ fn sound(m gfx3d.Mesh) bool
 fn show(name str, near gfx3d.Mesh, c simplify.Coarse)
     print("{name}: {near.triangle_count()} to {c.mesh.triangle_count()}, sound {sound(c.mesh)}, off {c.error:.4}, lines {c.line:.4}")
 
+# A rod with another `gap` inside it: a lining that faces in, or with `arm` one
+# that faces out and goes on where the outer one ends at `end`.
+fn coated(gap float, end float, arm bool) gfx3d.Mesh
+    mut m := grid(
+        60,
+        48,
+        |r,
+        c | Dot(
+            p: gfx3d.v3((float.TAU * c).cos() * 0.1, r * end, (float.TAU * c).sin() * 0.1),
+            n: gfx3d.v3((float.TAU * c).cos(), 0.0, (float.TAU * c).sin()),
+        ),
+        false,
+    )
+    way := if arm then 1.0 else -1.0
+    inner := grid(
+        60,
+        48,
+        |r,
+        c | Dot(
+            p: gfx3d.v3((float.TAU * c).cos() * (0.1 - gap), r, (float.TAU * c).sin() * (0.1 - gap)),
+            n: gfx3d.v3((float.TAU * c).cos() * way, 0.0, (float.TAU * c).sin() * way),
+        ),
+        false,
+    )
+    start := m.vertex_count()
+    m.positions.extend(inner.positions)
+    m.normals.extend(inner.normals)
+    for f in 0..inner.triangle_count()
+        a := inner.indices[f * 3] + start
+        b := inner.indices[f * 3 + 1] + start
+        c := inner.indices[f * 3 + 2] + start
+        m.indices.extend(if arm then [a, b, c] else [a, c, b])
+    m
+
 fn main()
     # A flat square needs two triangles, whatever it was cut into.
     square := grid(20, 20, flat, false)
@@ -177,6 +211,46 @@ fn main()
     print("  only the outer face stays: {coarse.kept.all(|v| v < start)}")
     fine := simplify.simplify(lined, pixels: 4000.0)
     print("  both stay where a pixel shows them: {fine.kept.any(|v| v < start) and fine.kept.any(|v| v >= start)}")
+
+    # A lining farther in than a cloth is thick, at a size that can't tell.
+    skirt := simplify.simplify(coated(0.007, 1.0, false), pixels: 60.0)
+    print("a lining 7 mm in, at 60 pixels: gone {skirt.kept.all(|v| v < start)}")
+    deep := simplify.simplify(coated(0.007, 1.0, false), pixels: 600.0)
+    print("  at 600 pixels: there {deep.kept.any(|v| v >= start)}")
+
+    # An arm in a sleeve that ends at 0.6: gone where the sleeve hides it,
+    # there from a little inside the sleeve's end. A sleeve with holes shows it.
+    sleeved := coated(0.01, 0.6, true)
+    dressed := simplify.simplify(sleeved, pixels: 60.0)
+    arm_from := [
+        dressed.mesh.positions[i * 3 + 1]
+        for i in 0..dressed.kept.len() if dressed.kept[i] >= start
+    ].min() else 9.0
+    print("an arm in a sleeve: from above {arm_from > 0.4} the sleeve's end {arm_from < 0.6}")
+    laced := simplify.simplify(sleeved, pixels: 60.0, opaque: false)
+    arm_whole := [
+        laced.mesh.positions[i * 3 + 1]
+        for i in 0..laced.kept.len() if laced.kept[i] >= start
+    ].min() else 9.0
+    print("  a sleeve with holes in its texture: from its start {arm_whole < 0.05}")
+
+    # A level laid on another body with the same vertices.
+    mut wide := arm
+    for v in 0..wide.vertex_count()
+        wide.positions[v * 3] *= 1.5
+        wide.positions[v * 3 + 1] += 2.0
+    laid := bent.laid_on(arm, wide)
+    itself := bent.laid_on(arm, arm)
+    mut most_off := 0.0
+    for v in 0..laid.vertex_count()
+        at := point(laid, v)
+        most_off = most_off
+            .max(((at.x / 1.5) * (at.x / 1.5) + at.z * at.z).sqrt() - 0.1)
+            .max(1.99 - at.y)
+    mut moved := 0.0
+    for i in 0..itself.positions.len()
+        moved = moved.max((itself.positions[i] - bent.mesh.positions[i]).abs())
+    print("laid on another: sound {sound(laid)}, same triangles {laid.indices == bent.mesh.indices}, near it {most_off < 0.02}; on itself the same {moved < 0.000001}")
 
     # A texture's seam: the two sides stay apart and keep their places.
     mut mapped := grid(30, 30, ball, false)
