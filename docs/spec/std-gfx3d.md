@@ -2429,8 +2429,8 @@ on an item that names none the scene holds, nor on one where the ball around
 its box, at its point nearest the eye (`Places.away`), has `Scene.detail_at`
 under half of `near`. `Scene.spared(items, placed)` then says what a draw of
 `items` spares. While some finish of the scene has a `near` of 0 or less, and
-so shows at any distance, no draw spares any: give one a small `near`
-instead. On a GPU such a draw takes shaders without the code of those
+so shows at any distance, no draw spares any, `Scene.sparable(mask)` is 0 and
+no shaders for it are made: give one a small `near` instead. On a GPU such a draw takes shaders without the code of those
 effects, so that a thing far away costs what one with no finish does; the
 picture is the same. A draw holds all items with one mesh and the same
 pictures (std.gfx3d.25) and is never split for this: one of them close by
