@@ -2420,11 +2420,18 @@ lying on the surface give back in two bands across them. The strands run down
 the item's picture, along `v`, from their roots at its top; on the surface
 their direction `t` is that of growing `v` with `u` kept, made square to the
 normal and of length 1, and where the picture's place does not change over the
-surface there is no such shine. For the sun and each lamp
+surface there is no such shine. Worked out like this it is one direction for a
+whole triangle, and the bands break at the triangles' edges. `Mesh.combed()`
+gives the mesh `strands`, a direction at every vertex, the mean of those of its
+triangles by their size; they turn with the mesh's joints and the item, and
+`t` is then what they come to between the vertices. Hair of bent strips wants
+it. `strands` stand where `colors` do for the shaders, so a mesh has one or the
+other: with `colors` they are not used and `combed` changes nothing. An item
+with no finish draws a mesh with `strands` as one without. For the sun and each lamp
 `strand_light(power, turn, nl, nh, th)` gives two shares, for the cosines `nl`
 between the normal and the light, `nh` between the normal and the direction
 halfway from the light to the eye, and `th` between `t` and that direction:
-`STRAND_WHITE_SHARE` (0.35) and `STRAND_OWN_SHARE` (1.4) times
+`STRAND_WHITE_SHARE` (0.2) and `STRAND_OWN_SHARE` (2) times
 `min(4 * nl, 1) * (0.25 + 0.75 * nl)` times the band
 `(1 - (th + tip * nh)^2 / (1 + tip^2)) ^ (p / 2)`, and 0 where `nl` is not
 above 0. The first has the `tip` `STRAND_WHITE` (0.1), which moves it towards

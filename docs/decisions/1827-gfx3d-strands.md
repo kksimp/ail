@@ -26,18 +26,27 @@ cylinder. Issue 3210 asks for that band close by, at no cost far away.
    distance as it does skin and cloth ([ADR 1800](1800-gfx3d-finishes.md)).
 3. **The strands' direction comes from the picture's place.** It is the way
    `v` grows, which each pixel already works out for normal maps, so a mesh
-   needs nothing new. Sheets of hair have their roots at the picture's top.
-4. **The normal is used too.** The band's sine is worked out from the
+   needs nothing new to shine. Sheets of hair have their roots at the
+   picture's top.
+4. **A mesh may say it for each vertex.** A direction from the picture's place
+   is the same over a whole triangle. On a game's hair it jumped by 4 degrees
+   at half of the edges inside a lock and by 9 at a tenth, about as much as
+   the white band is wide, and the shine broke into hard patches.
+   `Mesh.combed()` works out a smooth direction for each vertex. It is kept
+   where the colors of the vertices are, 16 added to tell it from a color, so
+   the mesh's buffer, the vertex layout and what goes from the vertex to the
+   pixel shader stay as they are. Every vertex pays one comparison for it.
+5. **The normal is used too.** The band's sine is worked out from the
    strand and the normal together with the two tips, each made of length 1,
    so a tip moves the band and does not weaken it.
-5. **The green of the roughness picture moves the bands**, 0.5 not at all.
+6. **The green of the roughness picture moves the bands**, 0.5 not at all.
    Without it the bands are one clean line round a head.
-6. **An effect of its own.** The code is in the shaders only when a finish has
+7. **An effect of its own.** The code is in the shaders only when a finish has
    a `strand` (`EXTRA_STRAND`). Skin and cloth alone pay nothing for it.
 
-The shares 0.35 and 1.4, the tips 0.1 and -0.18 and the widths were chosen on
+The shares 0.2 and 2, the tips 0.1 and -0.18 and the widths were chosen on
 a game's head of hair of crossing sheets, lit from the front, the side,
-behind and by a lamp.
+behind and by a lamp. With 0.35 and 1.4 dark hair shone grey.
 
 ## Rejected alternatives
 
@@ -55,7 +64,15 @@ behind and by a lamp.
 - **Always there under the finishes' bit.** Every scene with skin would pay
   for a larger shader.
 
+- **`combed` for every mesh as it is added.** The renderer does not know then
+  whether an item will shine, and a large world would pay for it at loading.
+- **A stream of its own for the direction.** 12 bytes more for a vertex, a
+  binding more and one more value to interpolate for every item, on chips
+  where that is dear.
+
 ## Consequences
+
+- A mesh cannot have both `colors` and `strands`.
 
 - A sheet whose picture is turned shines the wrong way, and one whose picture
   has no size at a place does not shine there.

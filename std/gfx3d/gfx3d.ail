@@ -237,6 +237,11 @@ pub struct Mesh
     ## Red, green and blue per vertex, 0 to 1, which multiply the surface's
     ## color (std.gfx3d.28); empty for white.
     pub colors List[float] = []
+    ## The way strands of hair run at each vertex, from root to tip, as the x,
+    ## y and z of a direction in the mesh's space (std.gfx3d.119); empty for
+    ## none. `combed` works them out. They stand in the place of `colors`: a
+    ## mesh with both is drawn with its colors.
+    pub strands List[float] = []
     ## A box that lies wholly inside the solid part of the mesh, as its low x,
     ## y and z and then its high ones, or empty for none: an item in view that
     ## stands wholly behind such a box is not drawn (std.gfx3d.78). Nothing may
@@ -291,6 +296,8 @@ pub fn Mesh.posed(self, pose List[Mat4]) Mesh
         return self
     mut positions := List[float]()
     mut normals := List[float]()
+    mut strands := List[float]()
+    runs := self.runs()
     mut m := [0.0 for _ in 0..16]
     for i in 0..self.vertex_count()
         for k in 0..16
@@ -323,13 +330,100 @@ pub fn Mesh.posed(self, pose List[Mat4]) Mesh
             m[2] * a + m[6] * b + m[10] * c,
         ).unit()
         normals.extend([n.x, n.y, n.z])
+        if runs
+            d := self.strands[i * 3]
+            e := self.strands[i * 3 + 1]
+            f := self.strands[i * 3 + 2]
+            t := v3(
+                m[0] * d + m[4] * e + m[8] * f,
+                m[1] * d + m[5] * e + m[9] * f,
+                m[2] * d + m[6] * e + m[10] * f,
+            ).unit()
+            strands.extend([t.x, t.y, t.z])
     Mesh(
         positions: positions,
         normals: normals,
         indices: self.indices,
         uvs: self.uvs,
         colors: self.colors,
+        strands: strands,
     )
+
+## What a vertex shader finds added to each number of a direction: no color is as
+## large, so a shader tells the two apart.
+pub STRAND_WAY := 16.0
+
+## The mesh with its `strands` worked out for the shine of hair
+## (std.gfx3d.119): at each vertex the mean of the ways its triangles' picture
+## runs down, the larger triangles counting more, so that the shine goes
+## smoothly over the triangles that share vertices. Call it once, when the
+## mesh is made and before `prepared`. A mesh with no `uvs`, or with `colors`,
+## comes back as it was.
+pub fn Mesh.combed(self) Mesh
+    limit := self.vertex_count()
+    if self.uvs.len() != limit * 2 or self.colors.len() != 0
+        return self
+    mut ways := [0.0 for _ in 0..limit * 3]
+    mut e := [0.0 for _ in 0..3]
+    for t in 0..self.indices.len() / 3
+        a := self.indices[t * 3]
+        b := self.indices[t * 3 + 1]
+        c := self.indices[t * 3 + 2]
+        if a.min(b).min(c) < 0 or a.max(b).max(c) >= limit
+            continue
+        du := self.uvs[b * 2] - self.uvs[a * 2]
+        dv := self.uvs[b * 2 + 1] - self.uvs[a * 2 + 1]
+        eu := self.uvs[c * 2] - self.uvs[a * 2]
+        ev := self.uvs[c * 2 + 1] - self.uvs[a * 2 + 1]
+        side := du * ev - eu * dv
+        if side == 0.0
+            continue
+        ab := v3(
+            self.positions[b * 3] - self.positions[a * 3],
+            self.positions[b * 3 + 1] - self.positions[a * 3 + 1],
+            self.positions[b * 3 + 2] - self.positions[a * 3 + 2],
+        )
+        ac := v3(
+            self.positions[c * 3] - self.positions[a * 3],
+            self.positions[c * 3 + 1] - self.positions[a * 3 + 1],
+            self.positions[c * 3 + 2] - self.positions[a * 3 + 2],
+        )
+        down := ac.times(du).minus(ab.times(eu)).times(if side < 0.0 then -1.0 else 1.0)
+        long := down.length()
+        if long <= 0.0
+            continue
+        way := down.times(ab.cross(ac).length() / long)
+        e[0] = way.x
+        e[1] = way.y
+        e[2] = way.z
+        for v in 0..3
+            for k in 0..3
+                ways[self.indices[t * 3 + v] * 3 + k] += e[k]
+    for v in 0..limit
+        way := v3(ways[v * 3], ways[v * 3 + 1], ways[v * 3 + 2])
+        long := way.length()
+        if long > 0.0
+            ways[v * 3] = way.x / long
+            ways[v * 3 + 1] = way.y / long
+            ways[v * 3 + 2] = way.z / long
+    mut out := self
+    out.strands = ways
+    out
+
+## Whether the mesh says how strands run over it, and has no colors.
+pub fn Mesh.runs(self) bool
+    self.strands.len() != 0
+        and self.strands.len() == self.positions.len()
+        and self.colors.len() != self.positions.len()
+
+## What the vertex shaders read as the mesh's colors: those, or the way its
+## strands run with `STRAND_WAY` added, or white.
+pub fn Mesh.tints(self) List[float]
+    if self.colors.len() == self.positions.len()
+        return self.colors
+    if self.runs()
+        return [n + STRAND_WAY for n in self.strands]
+    [1.0 for _ in 0..self.vertex_count() * 3]
 
 ## A box around wherever `pose` can take a mesh that lies between `low` and
 ## `high`: a blend of joints stays inside what each joint alone reaches.
@@ -2362,7 +2456,8 @@ pub struct Finish
     pub fringe float = 0.0
     ## Hair (std.gfx3d.119): how strong the shine across the strands is, from
     ## 0, none, to 1. The strands run down the item's picture, their roots at
-    ## its top. Two bands, a white one and over it a wider one in the hair's
+    ## its top; `Mesh.combed` makes the shine go smoothly over bent strips.
+    ## Two bands, a white one and over it a wider one in the hair's
     ## own color. The green of the item's `roughness` picture moves both along
     ## the strand, 0.5 not at all, so that strands need not shine in one line.
     pub strand float = 0.0
@@ -2444,8 +2539,8 @@ pub STRAND_WHITE := 0.1
 pub STRAND_OWN := -0.18
 ## The share of a light the middle of each gives back, the second times the
 ## hair's own color.
-pub STRAND_WHITE_SHARE := 0.35
-pub STRAND_OWN_SHARE := 1.4
+pub STRAND_WHITE_SHARE := 0.2
+pub STRAND_OWN_SHARE := 2.0
 
 ## How far the green of the roughness picture tips both (std.gfx3d.119).
 pub fn strand_turn(green float) float
@@ -3875,6 +3970,7 @@ fn Mesh.sizes(self) List[int]
         self.joints.len(),
         self.weights.len(),
         self.colors.len(),
+        self.strands.len(),
     ]
 
 ## `mesh` with its GPU buffer's bytes written (std.gfx3d.75), which is most of
@@ -3968,6 +4064,8 @@ pub fn feed(mesh Mesh, form MeshShape, mut cur MeshFeed, mut out List[u8], room 
             to := total.min(from + run)
             if form.tinted
                 out.push_f32s_le([mesh.colors[i].to_f32() for i in from..to])
+            elif mesh.runs()
+                out.push_f32s_le([(mesh.strands[i] + STRAND_WAY).to_f32() for i in from..to])
             else
                 out.push_f32s_le([1.0.to_f32() for _ in from..to])
             cur.at = to

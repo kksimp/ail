@@ -64,8 +64,24 @@ fn corner(
             mesh.colors[i * 3],
             mesh.colors[i * 3 + 1],
             mesh.colors[i * 3 + 2],
-        ) else gfx3d.v3(1.0, 1.0, 1.0),
+        ) elif mesh.runs() then turned_way(model, mesh, i) else gfx3d.v3(1.0, 1.0, 1.0),
     )
+
+## The way strands run at vertex `i` in the world, `gfx3d.STRAND_WAY` added
+## (std.gfx3d.119).
+fn turned_way(model gfx3d.Mat4, mesh gfx3d.Mesh, i int) gfx3d.Vec3
+    x := mesh.strands[i * 3]
+    y := mesh.strands[i * 3 + 1]
+    z := mesh.strands[i * 3 + 2]
+    m := model.m
+    way := gfx3d
+        .v3(
+            m[0] * x + m[4] * y + m[8] * z,
+            m[1] * x + m[5] * y + m[9] * z,
+            m[2] * x + m[6] * y + m[10] * z,
+        )
+        .unit()
+    way.plus(gfx3d.v3(gfx3d.STRAND_WAY, gfx3d.STRAND_WAY, gfx3d.STRAND_WAY))
 
 ## The mesh to draw for `item` and the matrix that places it: for one the wind
 ## sways, its points already in the world (std.gfx3d.42).
@@ -1113,7 +1129,10 @@ fn fill_triangle(
             if ground := maps.layers
                 tint = mixed(ground, maps.weights, maps.tile, a, b, c, area, cx, cy)
             own := a.c.times(pa).plus(b.c.times(pb)).plus(c.c.times(pc)).times(1.0 / (pa + pb + pc))
-            tint = gfx3d.v3(tint.x * own.x, tint.y * own.y, tint.z * own.z)
+            # The way strands run stands in the place of a color (std.gfx3d.119).
+            runs := own.x > gfx3d.STRAND_WAY * 0.5
+            if not runs
+                tint = gfx3d.v3(tint.x * own.x, tint.y * own.y, tint.z * own.z)
             # A cut-out seen from behind is lit on that side, and a veil.
             mut normal := if (item.cutoff > 0.0 or veil != none)
                 and not item.keep_normal
@@ -1228,7 +1247,11 @@ fn fill_triangle(
                         )
             # The shine of strands (std.gfx3d.119).
             hair := if combed > 0.0 then strands_at(
-                maps,
+                if runs then own.minus(gfx3d.v3(
+                    gfx3d.STRAND_WAY,
+                    gfx3d.STRAND_WAY,
+                    gfx3d.STRAND_WAY,
+                )) else maps.down,
                 normal.unit(),
                 combed,
                 strand_powered,
@@ -1686,10 +1709,10 @@ struct Strands
     turn float
     along gfx3d.Vec3
 
-## Those of a place with the normal `n`: down the picture, and none where the
-## picture runs nowhere.
-fn strands_at(maps Maps, n gfx3d.Vec3, much float, power float, turn float) Strands?
-    t := maps.down.minus(n.times(n.dot(maps.down)))
+## Those of a place with the normal `n` whose strands run along `down`, and
+## none where that is nothing or straight out of the surface.
+fn strands_at(down gfx3d.Vec3, n gfx3d.Vec3, much float, power float, turn float) Strands?
+    t := down.minus(n.times(n.dot(down)))
     long := t.length()
     if long <= 1.0e-20
         return none

@@ -103,6 +103,13 @@ SHADERS := """
         o.color = d.color;
         o.dir = float3(d.n0.w, d.n1.w, d.n2.w);
         o.tint = tint;
+        // The way strands run in the place of a color (std.gfx3d.119,
+        // gfx3d.STRAND_WAY): turned into the world for an item with a finish,
+        // whose shaders look for it, and white for any other.
+        if (tint.x > 8.0) \{
+            float3 way = tint - 16.0;
+            o.tint = d.mat.x > 15.5 ? d.n0.xyz * way.x + d.n1.xyz * way.y + d.n2.xyz * way.z + 16.0 : float3(1.0);
+        }
         o.sun = rgb_of(d.bones.y);
         o.ambient = (d.color.w - d.bones.w) * rgb_of(d.bones.z) + d.bones.w;
         return o;
@@ -146,7 +153,9 @@ SHADERS := """
                          device const packed_float3* tints [[buffer(8)]]) \{
         uint i = idx[vid];
         Bent b = bend(inst[iid], skin[i], bones, float3(p[i]), float3(n[i]));
-        return placed(inst[iid], f, b.at, b.n, float2(uv[i]), float3(tints[i]));
+        float3 tint = float3(tints[i]);
+        if (tint.x > 8.0) tint = bend(inst[iid], skin[i], bones, float3(p[i]), tint - 16.0).n + 16.0;
+        return placed(inst[iid], f, b.at, b.n, float2(uv[i]), tint);
     }
     vertex float4 map_v(uint vid [[vertex_id]], uint iid [[instance_id]],
                         device const packed_float3* p [[buffer(0)]],
@@ -231,7 +240,7 @@ SHADERS := """
         float2 tip = float2(0.1, -0.18) + turn;
         float2 along = dot(t, h) + tip * dot(n, h);
         float2 band = pow(clamp(1.0 - along * along / (1.0 + tip * tip), 0.0001, 1.0), float2(power * 0.5, power * 0.125));
-        return band * float2(0.35, 1.4) * (min(nl * 4.0, 1.0) * (0.25 + 0.75 * nl));
+        return band * float2(0.2, 2.0) * (min(nl * 4.0, 1.0) * (0.25 + 0.75 * nl));
     }
     // gfx3d.sheen_loss: the share of the light on it that cloth's fibres
     // send towards an eye at the cosine `nv`.
@@ -650,7 +659,8 @@ SHADERS := """
         float strand_turn = 0.0;
         if ((fx_set & 16777216) != 0 && combed > 0.0) \{
             strand_power /= combed;
-            float3 down = (py * tx.x - px * ty.x) * sign(tx.x * ty.y - ty.x * tx.y);
+            float3 down = in.tint.x > 8.0 ? in.tint - 16.0
+                : (py * tx.x - px * ty.x) * sign(tx.x * ty.y - ty.x * tx.y);
             strand = down - n * dot(n, down);
             float len = length(strand);
             if (len > 1.0e-20) strand /= len;
@@ -941,7 +951,8 @@ SHADERS := """
             }
         }
         }
-        float3 base = in.color.rgb * sampled.rgb * in.tint;
+        float3 base = in.color.rgb * sampled.rgb;
+        if ((fx_set & 131072) == 0 || in.tint.x <= 8.0) base *= in.tint;
         if (!hole) \{ /*PAINT*/ }
         float left = (1.0 - 0.3 * wet) * (1.0 - 0.1 * puddle);
         float3 given = glows.sample(smooth_glows, in.uv).rgb;
@@ -2904,13 +2915,7 @@ fn buffers_of(device int, mesh gfx3d.Mesh) Loaded
     Loaded(
         joints: joints,
         skin: skin,
-        colors: float_buffer(
-            device,
-            if mesh.colors.len() == mesh.positions.len() then mesh.colors else [
-                1.0
-                for _ in 0..limit * 3
-            ],
-        ),
+        colors: float_buffer(device, mesh.tints()),
         low: low,
         high: high,
         positions: float_buffer(device, mesh.positions),

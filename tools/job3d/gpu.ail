@@ -1583,6 +1583,67 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 combed_far_changed += 1
     print("strands: {combed_apart} of 65536 pixels differ from the processor's {combed_apart < 2500}")
     print("strands change the picture close by: {combed_changed > 1000}, and no pixel far away: {combed_far_changed == 0}")
+    # And on a mesh that says which way they run (`Mesh.combed`): a bent strip
+    # whose pieces are no parallelograms, still, with joints, and still again
+    # on an item with no finish, which stays white.
+    mut lock := gfx3d.Mesh(positions: [], normals: [], indices: [])
+    for k in 0..9
+        a := 1.3 - k.to_float() * 0.32
+        for side in 0..2
+            wide := (side.to_float() - 0.5) * (1.2 + 0.5 * (k % 2).to_float())
+            lock.positions.extend([wide, a.sin() * 1.5, a.cos() * 1.5])
+            lock.normals.extend([0.0, a.sin(), a.cos()])
+            lock.uvs.extend([side.to_float(), k.to_float() / 8.0])
+            lock.joints.extend([0, 1, 0, 0])
+            lock.weights.extend([1.0 - k.to_float() / 8.0, k.to_float() / 8.0, 0.0, 0.0])
+        if k < 8
+            o := k * 2
+            lock.indices.extend([o, o + 2, o + 3, o, o + 3, o + 1])
+    mut stiff := lock
+    stiff.joints = []
+    stiff.weights = []
+    lock_mesh := gpu.add_mesh(lock.combed())
+    _ := cpu.add_mesh(lock.combed())
+    stiff_mesh := gpu.add_mesh(gfx3d.prepared(stiff.combed()))
+    _ := cpu.add_mesh(stiff.combed())
+    mut locks := two_plain
+    for k in 0..3
+        locks.push(gfx3d.Instance(
+            mesh: if k == 1 then lock_mesh else stiff_mesh,
+            at: gfx3d.v3(k.to_float() * 1.8 - 1.8, 1.2, 1.5),
+            turn: 0.3,
+            color: 0x904020,
+            finish: if k == 2 then none else 0,
+            pose: if k == 1 then [gfx3d.identity(), gfx3d.Mat4(m: [
+                0.76, 0.65, 0.0, 0.0, -0.65, 0.76, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ])] else [],
+        ))
+    game.items = locks
+    game.finishes = [gfx3d.Finish(strand: 1.0, strand_rough: 0.4, near: 0.0)]
+    mut locked := gpu.render(game, 256, 256)?
+    for _ in 0..24
+        locked = gpu.render(game, 256, 256)?
+    locked_there := cpu.render(game, 256, 256)?
+    mut locked_apart := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(locked.pixel(x, y), locked_there.pixel(x, y))
+                locked_apart += 1
+    game.finishes = [gfx3d.Finish(near: 0.0)]
+    mut dull_locks := gpu.render(game, 256, 256)?
+    for _ in 0..24
+        dull_locks = gpu.render(game, 256, 256)?
+    dull_locks_there := cpu.render(game, 256, 256)?
+    mut dull_locks_apart := 0
+    mut locked_changed := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(dull_locks.pixel(x, y), dull_locks_there.pixel(x, y))
+                dull_locks_apart += 1
+            if dull_locks.pixel(x, y) != locked.pixel(x, y)
+                locked_changed += 1
+    print("combed locks: {locked_apart} of 65536 pixels differ from the processor's {locked_apart < 2500}, and they shine {locked_changed > 1000}")
+    print("combed locks with no shine: {dull_locks_apart} of 65536 pixels differ from the processor's {dull_locks_apart < 2500}")
     game.items = haired
     # Skin in shadows of the sun, with no lamp and none of the other effects,
     # on items with no shine and no maps.

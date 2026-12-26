@@ -123,6 +123,45 @@ fn main() ! render.RenderError
     scene.finishes = [gfx3d.Finish(near: 10.0, strand: 1.0)]
     scene.items[0].mesh = blank
     print("no direction: {differing(plain, r.render(scene, 96, 96)?)} pixels differ")
+    # `Mesh.combed`: at each corner of two triangles that are no
+    # parallelogram the mean of the ways the picture runs down them, so that
+    # the shine does not jump from one to the other.
+    kite := gfx3d.Mesh(
+        positions: [-1.0, 1.0, 0.0, 1.0, 1.0, 0.0, -0.5, -1.0, 0.0, 1.0, -1.0, 0.0],
+        normals: [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+        indices: [0, 2, 3, 0, 3, 1],
+        uvs: [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    )
+    ways := kite.combed().strands
+    print("combed: alone {near_to(ways[7], 0.0 - 1.0 / 1.0625.sqrt())} {near_to(ways[10], 0.0 - (ways[9] * ways[9] * -1.0 + 1.0).sqrt())}, shared {near_to(ways[0], ways[9])}, up to the edge {near_to(ways[3], 0.0)} {near_to(ways[4], -1.0)}")
+    mut bare := kite
+    bare.uvs = []
+    mut painted := kite
+    painted.colors = [1.0 for _ in 0..12]
+    print("with colors {painted.combed().strands.len()}, and with no picture {bare.combed().strands.len()}")
+    # A joint turns the way too, here a quarter round z.
+    mut jointed := kite.combed()
+    jointed.joints = [0 for _ in 0..16]
+    jointed.weights = [if k % 4 == 0 then 1.0 else 0.0 for k in 0..16]
+    quarter := gfx3d.Mat4(m: [
+        0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ])
+    turned := jointed.posed([quarter]).strands
+    print("posed {near_to(turned[3], 1.0)} {near_to(turned[4], 0.0)}")
+    # On an even mesh it is the shine there was; on an item that has none, or
+    # no finish, the mesh is white as before.
+    even := r.add_mesh(gfx3d.Mesh(positions: p, normals: n, indices: ix, uvs: uv).combed())
+    scene.items[0].mesh = even
+    scene.finishes = [gfx3d.Finish(near: 10.0, strand: 1.0, strand_rough: 0.3)]
+    combed := r.render(scene, 96, 96)?
+    print("the band stays: {(brightest(combed, plain, 8) - white_at).abs() <= 1}")
+    scene.finishes = [gfx3d.Finish(near: 10.0)]
+    print("combed, no strand: {differing(plain, r.render(scene, 96, 96)?)} pixels differ")
+    scene.finishes = []
+    scene.items[0].finish = none
+    print("combed, no finish: {differing(plain, r.render(scene, 96, 96)?)} pixels differ")
+    scene.items[0].finish = 0
+    scene.finishes = [gfx3d.Finish(near: 10.0, strand: 1.0)]
     # Which effects a scene's shaders hold.
     print("strands in the shaders: {(scene.lit_extras() & gfx3d.EXTRA_STRAND) != 0}")
     scene.finishes = [gfx3d.Finish(sheen: 0x404040)]
