@@ -242,6 +242,15 @@ and after the last; a clip the model lacks gives the file's rest pose. One pose
 serves every part. A skinned part is stored as the file binds it, so draw it
 with a pose. Morph targets are not read. *(ADR 1692)*
 
+**std.gfx3d.139** — `packed_pose(pose)` is a pose as `bytes`, 64 bytes a joint,
+its 16 numbers as `f32`, low byte first, and `Instance.bones` holds such a
+pose, used in place of `pose` when it has at least one whole joint; bytes past
+the last whole joint are ignored. It draws, picks and bounds as the list does,
+to `f32` precision. Items that stand at most 16 apart in `Scene.items` and hold
+equal bytes, as the pieces of one body do, are handed to the GPU once.
+`instance.is_posed()` says whether an item has either, and `instance.joints()`
+is the pose as matrices. *(ADR 1848)*
+
 **std.gfx3d.27** — The shadow map is fitted around the drawn instances that
 cast. `Instance.casts` false keeps an instance out of it: it still receives
 shadows and casts none, so a sky or the land under everything need not widen

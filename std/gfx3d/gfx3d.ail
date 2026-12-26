@@ -354,6 +354,49 @@ pub fn posed_bounds(low Vec3, high Vec3, pose List[Mat4])(Vec3, Vec3)
         hz = hz.max((pose[k].m[2] * low.x).max(pose[k].m[2] * high.x) + (pose[k].m[6] * low.y).max(pose[k].m[6] * high.y) + (pose[k].m[10] * low.z).max(pose[k].m[10] * high.z) + pose[k].m[14])
     (v3(lx, ly, lz), v3(hx, hy, hz))
 
+## `pose` as `Instance.bones` holds it: 64 bytes a joint, its 16 numbers as
+## `f32`, low byte first (std.gfx3d.139).
+pub fn packed_pose(pose List[Mat4]) bytes
+    mut out := List[u8]()
+    out.reserve(pose.len() * 64)
+    for joint in pose
+        for v in joint.m
+            out.push_f32_le(v)
+    bytes.from_list(out)
+
+## `posed_bounds` of a packed pose.
+fn packed_bounds(low Vec3, high Vec3, bones bytes)(Vec3, Vec3)
+    mut lx := 1.0e30
+    mut ly := 1.0e30
+    mut lz := 1.0e30
+    mut hx := -1.0e30
+    mut hy := -1.0e30
+    mut hz := -1.0e30
+    for k in 0..bones.len() / 64
+        o := k * 64
+        ax := bones.f32_le(o)
+        ay := bones.f32_le(o + 4)
+        az := bones.f32_le(o + 8)
+        bx := bones.f32_le(o + 16)
+        by := bones.f32_le(o + 20)
+        bz := bones.f32_le(o + 24)
+        gx := bones.f32_le(o + 32)
+        gy := bones.f32_le(o + 36)
+        gz := bones.f32_le(o + 40)
+        tx := bones.f32_le(o + 48)
+        ty := bones.f32_le(o + 52)
+        tz := bones.f32_le(o + 56)
+        lx = lx.min((ax * low.x).min(ax * high.x) + (bx * low.y).min(bx * high.y) + (gx * low.z).min(gx * high.z) + tx)
+        ly = ly.min((ay * low.x).min(ay * high.x) + (by * low.y).min(by * high.y) + (gy * low.z).min(gy * high.z) + ty)
+        lz = lz.min((az * low.x).min(az * high.x) + (bz * low.y).min(bz * high.y) + (gz * low.z).min(gz * high.z) + tz)
+        hx = hx.max((ax * low.x).max(ax * high.x) + (bx * low.y).max(bx * high.y) + (gx * low.z).max(gx * high.z) + tx)
+        hy = hy.max((ay * low.x).max(ay * high.x) + (by * low.y).max(by * high.y) + (gy * low.z).max(gy * high.z) + ty)
+        hz = hz.max((az * low.x).max(az * high.x) + (bz * low.y).max(bz * high.y) + (gz * low.z).max(gz * high.z) + tz)
+    (v3(lx, ly, lz), v3(hx, hy, hz))
+
+## How many items before one are asked for a pose already written.
+SHARED_PIECES := 16
+
 ## One drawing of a mesh in a frame: `mesh` is the handle the renderer gave it.
 ## The mesh is scaled by `scale` (1 on each axis when `none`), rolled `roll`
 ## radians about the z axis, pitched `pitch` about x, turned `turn` about y, then
@@ -413,6 +456,10 @@ pub struct Instance
     ## The matrix of each joint of a mesh that bends (std.gfx3d.26), from
     ## `model.Model.pose`; empty for the mesh as it is.
     pub pose List[Mat4] = []
+    ## The same from `packed_pose`, used in place of `pose` when not empty
+    ## (std.gfx3d.139). The pieces of one body that stand together in the items
+    ## and hold the same bytes are written for the GPU once.
+    pub bones bytes = b""
     ## Whether the item casts a shadow: not for a sky or the land under
     ## everything, which would widen the shadow map (std.gfx3d.27).
     pub casts bool = true
@@ -437,7 +484,12 @@ pub struct Instance
 ## A box around the item's mesh, which lies between `low` and `high` unposed.
 ## `bends` says whether the mesh has joints.
 pub fn Instance.reach(self, bends bool, low Vec3, high Vec3, wind Vec3? = none)(Vec3, Vec3)
-    a, b := if bends then posed_bounds(low, high, self.pose) else (low, high)
+    a, b := if not bends
+        (low, high)
+    elif self.bones.len() >= 64
+        packed_bounds(low, high, self.bones)
+    else
+        posed_bounds(low, high, self.pose)
     blowing := wind else return (a, b)
     lean := blowing.length() * self.sway.abs()
     if lean == 0.0
@@ -458,6 +510,16 @@ pub fn Instance.reach(self, bends bool, low Vec3, high Vec3, wind Vec3? = none)(
         far / size.z.abs().max(1.0e-6),
     )
     (a.minus(pad), b.plus(pad))
+
+## Whether the item has a pose, packed or not.
+pub fn Instance.is_posed(self) bool
+    self.bones.len() >= 64 or self.pose.len() > 0
+
+## The item's pose as matrices, from `bones` when it holds one.
+pub fn Instance.joints(self) List[Mat4]
+    if self.bones.len() < 64
+        return self.pose
+    [Mat4(m: [self.bones.f32_le(k * 64 + i * 4) for i in 0..16]) for k in 0..self.bones.len() / 64]
 
 ## How fast a swaying point swings, in radians a second, and how much a gust
 ## changes across one unit of the world.
@@ -2433,7 +2495,7 @@ pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
     mut last_veil := none
     for n in order
         item := self.items[n]
-        bends := item.pose.len() > 0 and item.mesh < joints.len() and joints[item.mesh] > 0
+        bends := item.is_posed() and item.mesh < joints.len() and joints[item.mesh] > 0
         # Handles are small: twelve bits each tell them apart.
         key := (item.mesh + 1) * 0x10000000000
             + ((item.texture else -1) + 1) * 0x10000000
@@ -2904,12 +2966,27 @@ fn Scene.run_of(
             if held := starts.get(n)
                 start = held
             else
-                start = bones.len() / 64
-                starts[n] = start
                 item := self.items[n]
                 # Joints the pose leaves out move nothing.
                 still := identity()
-                for j in 0..item.pose.len().max(joints[item.mesh])
+                packed := item.bones.len() / 64
+                most := (if packed > 0 then packed else item.pose.len()).max(joints[item.mesh])
+                # The pieces of one body hold one packed pose: written once.
+                mut same := -1
+                mut m := n - 1
+                while same < 0
+                    and m >= 0
+                    and m >= n - SHARED_PIECES
+                    and packed > 0
+                    and packed >= joints[item.mesh]
+                    and self.items[m].bones == self.items[n].bones
+                    same = starts.get(m) else -1
+                    m -= 1
+                start = if same >= 0 then same else bones.len() / 64
+                starts[n] = start
+                if same < 0 and packed > 0
+                    bones.push_bytes(if item.bones.len() == packed * 64 then item.bones else item.bones[0..packed * 64])
+                for j in (if same >= 0 then most else packed)..most
                     for v in (if j < item.pose.len() then item.pose[j].m else still.m)
                         bones.push_f32_le(v)
         if known := placed
