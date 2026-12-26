@@ -2337,17 +2337,17 @@ past the edge. On a head lit from the side that band is much of the shaded
 part in sight, so the whole of it looks warmer; what faces further away,
 and a shadow cast on the lit side, get none, and the light that comes from
 all around is not colored. A smaller red makes the band narrower and
-weaker together. A scatter near 0 is the plain picture. Far away `w` is 0 and the surface is the plain material to
-the bit. The highlight, the sky's light and what an item lets `through` are
-as before. The wrapped light is shadowed as the light's shadow map says,
-with the place asked about moved towards the light by `Finish.thick` metres
-(0.25 by default) for each unit that `c` is under 0, and not at all where
-the surface faces the light: the thing that wears the finish, about that
-thick, does not keep its own wrapped light off, whatever is farther
-towards the light does, and a shadow cast on the lit side has the same edge
-for the wrapped light as for the plain. The
-three renderers draw the same picture. Light that passes through thin parts
-is not part of this rule. *(ADR 1804, ADR 1820)*
+weaker together. A scatter near 0 is the plain picture. Far away `w` is 0 and
+the surface is the plain material to the bit. The highlight, the sky's light
+and what an item lets `through` are as before. The wrapped light is shadowed as
+the light's shadow map says, with the place asked about moved towards the light
+by `Finish.thick` metres (0.25 by default) for each unit that `c` is under 0,
+and not at all where the surface faces the light: the thing that wears the
+finish, about that thick, does not keep its own wrapped light off, whatever is
+farther towards the light does, and a shadow cast on the lit side has the same
+edge for the wrapped light as for the plain. The three renderers draw the same
+picture. Light that passes through thin parts is not part of this rule. *(ADR
+1804, ADR 1820)*
 
 ```ail rules=std.gfx3d.92
 use std.gfx3d
