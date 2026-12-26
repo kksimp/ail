@@ -838,6 +838,28 @@ mean as at full size. The shade is slightly softer than at full size, keeps
 to the surface it belongs to at an edge, and costs about a third of the
 work. *(ADR 1750)*
 
+**std.gfx3d.112** — An item with `Instance.shade` false takes no shade of
+the corners (std.gfx3d.45, .61, .71): its pixels are as in a frame with no
+`occlusion`, and every other pixel is as with `shade` true, so the item still
+darkens the ground it stands on. It is for a thing lit from inside, as a
+lampshade, and for cards of hair or leaves, which that shade would grey or
+speckle. The item is drawn with the solid items, after those that take the
+shade (`Scene.draw_order`; of two solid items at exactly one depth the one
+that takes the shade then shows), so every depth a later step reads has it
+(the see-through items, the frame mirrored in the next, depth of field, a
+scaler). `Instance.unshaded()` says whether an item is such a one: solid or a
+cut-out, since a see-through item never takes that shade. The CPU's renderer
+leaves alone the pixels where such an item is nearer than what was drawn
+before it. A GPU draws the item once more after the shade is laid over the
+frame and before the light of the air (std.gfx3d.62) and the lamps' halos,
+with the pipeline it was drawn with, where it is in sight, writing no new
+surface: Metal where its depth is at most the frame's; Vulkan with the depths
+asked `UNSHADED_NEARER` (0.00000024, four of the smallest steps of a depth
+near 1) nearer, so that the same test passes again. At the edge of the item a
+pixel is mixed from its samples as before: the item's part unshaded, the
+rest shaded. A scene with no such item, or with no `occlusion`, is drawn as
+before, with no more work. *(ADR 1818)*
+
 **std.gfx3d.72** — `sky_faces(sky, size = 128)` is the six pictures of a sky
 worked out from the air, in the order `environment` takes them (std.gfx3d.50),
 so the drawn sky (std.gfx3d.56), mirrors, sky light and bounced light take it

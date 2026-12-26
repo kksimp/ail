@@ -430,6 +430,10 @@ pub struct Instance
     ## The number in `Scene.veils` of the veil the item is drawn as
     ## (std.gfx3d.68): see-through and soft, as smoke, snow or a glow.
     pub veil int? = none
+    ## Whether the item takes the shade of the frame's corners
+    ## (std.gfx3d.45, .112): not for a thing lit from inside, as a lampshade,
+    ## or cards of hair, which it would grey or speckle.
+    pub shade bool = true
 
 ## A box around the item's mesh, which lies between `low` and `high` unposed.
 ## `bends` says whether the mesh has joints.
@@ -2092,6 +2096,18 @@ pub fn Scene.veil_of(self, n int) Veil?
 pub fn Instance.clear(self) bool
     self.alpha < 1.0 or self.veil != none
 
+## How much nearer, as a share of its depth, a GPU asks an item that takes no
+## shade of the corners when it draws it once more (std.gfx3d.112): four of
+## the smallest steps a depth near 1 can hold, so the item passes its own
+## depth again and shows through nothing that the depths can tell from it.
+pub UNSHADED_NEARER := 0.00000024
+
+## Whether the item is a solid one that takes no shade of the frame's corners
+## (std.gfx3d.112): a renderer draws it once more after the shade is laid
+## over the solid items. A see-through item never takes that shade.
+pub fn Instance.unshaded(self) bool
+    not self.shade and not self.clear()
+
 ## The slot of item `n`'s veil as a GPU's record holds it: 0 for none, 1 more
 ## than its number, 7 for a veil with no fades.
 pub fn Scene.veil_slot(self, n int) int
@@ -2342,6 +2358,7 @@ pub fn Camera.towards(self, p Vec3) Vec3
 ## alpha are left out.
 pub fn Scene.draw_order(self) List[int]
     mut solid := List[int]()
+    mut bare := List[int]()
     mut clear := List[int]()
     for i in 0..self.items.len()
         item := self.items[i]
@@ -2349,8 +2366,14 @@ pub fn Scene.draw_order(self) List[int]
             continue
         if item.clear()
             clear.push(i)
-        else
+        elif item.shade
             solid.push(i)
+        else
+            bare.push(i)
+    # The solid items that take no shade of the corners come last among the
+    # solid ones (std.gfx3d.112).
+    for i in bare
+        solid.push(i)
     clear.sort(by: |i| 0.0 - self.camera.depth_of(self.items[i].at))
     for i in clear
         solid.push(i)
@@ -2439,6 +2462,7 @@ pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
             + (if item.cutoff > 0.0 then 1 else 0)
             + (if bends then 2 else 0)
             + (if item.shine > 0.0 or item.material() then 4 else 0)
+            + (if item.unshaded() then 8 else 0)
         if not item.clear()
             and item.emissive == none
             and item.layers == none
