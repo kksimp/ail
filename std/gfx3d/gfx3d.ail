@@ -6765,7 +6765,7 @@ pub fn grass_sent(tiles List[GrassTile])(int, int)
     (blades, points)
 
 ## The floats of the frame's part of `Scene.grass_block` and of each field's.
-pub GRASS_FRAME_FLOATS := 96
+pub GRASS_FRAME_FLOATS := 160
 pub GRASS_FIELD_FLOATS := 32
 
 ## Every ground as the 32-bit words a GPU's blade shader reads, and where
@@ -6807,9 +6807,19 @@ pub fn Scene.grass_block(
     starts List[int],
     seen Mat4,
     eye float = 1.0,
+    lm Mat4? = none,
+    slots List[float] = [],
 ) List[float]
     fields := self.grass.len().min(GRASS_FIELDS)
     mut out := [0.0 for _ in 0..GRASS_FRAME_FLOATS + fields * GRASS_FIELD_FLOATS]
+    # The sun's shadows: the light's matrix and the squares of its map.
+    if light := lm
+        if slots.len() == MAX_SHADOW_STEPS * SHADOW_SLOT_FLOATS
+            out[49] = 1.0
+            for i in 0..16
+                out[96 + i] = light.m[i]
+            for i, v in slots.enumerate()
+                out[112 + i] = v
     for i in 0..16
         out[i] = seen.m[i]
     if from := self.camera.eye()

@@ -7026,6 +7026,7 @@ pub fn grass_vertex_words() List[int]
     frame_t := s.id()
     frame_ptr := s.id()
     frame := s.id()
+    shade_map := s.id()
     float_ptr := s.id()
     uints_t := s.id()
     land_t := s.id()
@@ -7072,6 +7073,8 @@ pub fn grass_vertex_words() List[int]
     s.mark(72, [frame_t, 0, 35, 0])
     s.mark(71, [frame, 34, 0])
     s.mark(71, [frame, 33, 0])
+    s.mark(71, [shade_map, 34, 0])
+    s.mark(71, [shade_map, 33, 2])
     s.mark(71, [uints_t, 6, 4])
     s.mark(71, [land_t, 3])
     s.mark(72, [land_t, 0, 35, 0])
@@ -7088,6 +7091,7 @@ pub fn grass_vertex_words() List[int]
     s.h(30, [frame_t, floats_t])
     s.h(32, [frame_ptr, 2, frame_t])
     s.h(59, [frame_ptr, frame, 2])
+    s.h(59, [frame_ptr, shade_map, 2])
     s.h(32, [float_ptr, 2, s.float_t])
     s.h(29, [uints_t, s.uint_t])
     s.h(30, [land_t, uints_t])
@@ -7123,6 +7127,14 @@ pub fn grass_vertex_words() List[int]
     mut fr := List[int]()
     for n in 16..49
         fr.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(n)])]))
+    # The sun's shadows: whether there are any, the light's matrix, the slots.
+    shadows_on := s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(49)])])
+    mut lmf := List[int]()
+    for n in 96..112
+        lmf.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(n)])]))
+    mut sl := List[int]()
+    for n in 112..160
+        sl.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(n)])]))
     mut fd := List[int]()
     for n in 0..31
         fd.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.iadd(o, s.i(n))])]))
@@ -7283,7 +7295,70 @@ pub fn grass_vertex_words() List[int]
     floor := s.unit(s.vec3(s.sub(zero, along_x), one, s.sub(zero, along_z)))
     flat := s.most(s.dot(floor, to_sun), zero)
     m := s.sub(one, s.mul(s.mul(half, share), out))
-    lambert := s.mul(s.add(s.mul(own, s.sub(one, m)), s.mul(flat, m)), fr[11])
+    # The sun's shadow at the root (std.gfx3d.14, .43): one texel of the map,
+    # of the first square the root lies in, as the air reads it.
+    rx := s.part(root, 0)
+    ry := s.part(root, 1)
+    rz := s.part(root, 2)
+    mut sp := List[int]()
+    for row in 0..3
+        sp.push(s.add(
+            s.add(s.mul(lmf[row], rx), s.mul(lmf[row + 4], ry)),
+            s.add(s.mul(lmf[row + 8], rz), lmf[row + 12]),
+        ))
+    eight := s.f(8.0)
+    seven := s.f(7.0)
+    mut chosen := List[int]()
+    for back in 0..4
+        q := (3 - back) * 12
+        tx := s.add(s.mul(sp[0], sl[q]), sl[q + 2])
+        ty := s.add(s.mul(sp[1], sl[q + 1]), sl[q + 3])
+        here := [
+            tx,
+            ty,
+            sl[q + 4],
+            sl[q + 5],
+            sl[q + 6],
+            sl[q + 7],
+            sl[q + 8],
+            sl[q + 9],
+            sl[q + 10],
+        ]
+        if back == 0
+            chosen = here
+            continue
+        inside := s.e(167, s.bool_t, [
+            s.e(167, s.bool_t, [
+                s.e(190, s.bool_t, [tx, s.add(here[2], eight)]),
+                s.e(188, s.bool_t, [tx, s.sub(here[4], seven)]),
+            ]),
+            s.e(167, s.bool_t, [
+                s.e(190, s.bool_t, [ty, s.add(here[3], eight)]),
+                s.e(188, s.bool_t, [ty, s.sub(here[5], seven)]),
+            ]),
+        ])
+        for n in 0..9
+            chosen[n] = s.pick(inside, here[n], chosen[n])
+    map_side := s.f(gfx3d.SHADOW_SIZE.to_float())
+    map_x := s.ext(45, s.int_t, [
+        s.to_i(s.ext(43, s.float_t, [chosen[0], zero, map_side])),
+        s.to_i(chosen[2]),
+        s.to_i(chosen[4]),
+    ])
+    map_y := s.ext(45, s.int_t, [
+        s.to_i(s.ext(43, s.float_t, [chosen[1], zero, map_side])),
+        s.to_i(chosen[3]),
+        s.to_i(chosen[5]),
+    ])
+    shadowed := s.less(half, shadows_on)
+    texel := s.e(169, s.int_t, [shadowed, s.iadd(s.imul(map_y, s.i(gfx3d.SHADOW_SIZE)), map_x), c0])
+    caster := s.e(61, s.float_t, [s.e(65, float_ptr, [shade_map, c0, texel])])
+    root_depth := s.sub(
+        s.least(s.add(s.mul(sp[2], chosen[6]), chosen[7]), one),
+        s.mul(s.f(0.0015), chosen[8]),
+    )
+    sunlit := s.pick(s.e(167, s.bool_t, [shadowed, s.less(caster, root_depth)]), zero, one)
+    lambert := s.mul(s.mul(s.add(s.mul(own, s.sub(one, m)), s.mul(flat, m)), fr[11]), sunlit)
     down := s.sub(half, s.mul(half, s.part(floor, 1)))
     lit := s.vadd(
         s.vsub(s.vec3(fr[16], fr[17], fr[18]), s.scaled(s.vec3(fr[20], fr[21], fr[22]), down)),
@@ -7308,7 +7383,7 @@ pub fn grass_vertex_words() List[int]
     # The ground's own color and light, which a blade's foot starts at.
     foot := s.vmul(s.vmul(sink, tint), s.vadd(
         s.vsub(s.vec3(fr[16], fr[17], fr[18]), s.scaled(s.vec3(fr[20], fr[21], fr[22]), down)),
-        s.scaled(s.vec3(fr[12], fr[13], fr[14]), s.mul(flat, fr[11])),
+        s.scaled(s.vec3(fr[12], fr[13], fr[14]), s.mul(s.mul(flat, fr[11]), sunlit)),
     ))
     # This point of the blade.
     c2 := s.i(2)

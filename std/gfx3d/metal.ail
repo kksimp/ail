@@ -875,7 +875,8 @@ SHADERS := """
     vertex Sward grass_v(uint vid [[vertex_id]], uint iid [[instance_id]],
                          device const float* g [[buffer(0)]],
                          device const uint* land [[buffer(1)]],
-                         constant Patch& patch [[buffer(2)]]) \{
+                         constant Patch& patch [[buffer(2)]],
+                         depth2d<float> map [[texture(0)]]) \{
         uint seed = uint(patch.tile.z);
         int o = int(patch.tile.w);
         int points = int(patch.more.x);
@@ -973,7 +974,28 @@ SHADERS := """
         float3 ground_n = normalize(float3(-along_x, 1.0, -along_z));
         float level_light = max(dot(ground_n, to_sun), 0.0);
         float far_share = 1.0 - 0.5 * share * left;
-        float lambert = (own * (1.0 - far_share) + level_light * far_share) * g[27];
+        // The sun's shadow at the root (std.gfx3d.14, .43): one texel of the
+        // map, of the first square the root lies in, as the air reads it.
+        float sunlit = 1.0;
+        if (g[49] > 0.5) \{
+            float3 s = float3(g[96] * root.x + g[100] * root.y + g[104] * root.z + g[108],
+                              g[97] * root.x + g[101] * root.y + g[105] * root.z + g[109],
+                              g[98] * root.x + g[102] * root.y + g[106] * root.z + g[110]);
+            int q = 148;
+            for (int slot = 112; slot < 148; slot += 12) \{
+                float tx = s.x * g[slot] + g[slot + 2];
+                float ty = s.y * g[slot + 1] + g[slot + 3];
+                if (tx >= g[slot + 4] + 8.0 && tx <= g[slot + 6] - 7.0 && ty >= g[slot + 5] + 8.0 && ty <= g[slot + 7] - 7.0) \{
+                    q = slot;
+                    break;
+                }
+            }
+            int mx = clamp(int(min(max(s.x * g[q] + g[q + 2], 0.0), 2048.0)), int(g[q + 4]), int(g[q + 6]));
+            int my = clamp(int(min(max(s.y * g[q + 1] + g[q + 3], 0.0), 2048.0)), int(g[q + 5]), int(g[q + 7]));
+            float root_depth = min(s.z * g[q + 8] + g[q + 9], 1.0) - 0.0015 * g[q + 10];
+            sunlit = root_depth <= map.read(uint2(mx, my)) ? 1.0 : 0.0;
+        }
+        float lambert = (own * (1.0 - far_share) + level_light * far_share) * g[27] * sunlit;
         float down = 0.5 - 0.5 * ground_n.y;
         float3 sky_light = float3(g[32], g[33], g[34]) - float3(g[36], g[37], g[38]) * down;
         float3 lit = sky_light + float3(g[28], g[29], g[30]) * lambert;
@@ -990,7 +1012,7 @@ SHADERS := """
         float3 low = mix(green_low * shade, sink, 1.0 - left) * tint;
         float3 high = mix(green_high * shade, sink, 1.0 - left) * tint;
         // The ground's own color and light, which a blade's foot starts at.
-        float3 foot = sink * tint * (sky_light + float3(g[28], g[29], g[30]) * (level_light * g[27]));
+        float3 foot = sink * tint * (sky_light + float3(g[28], g[29], g[30]) * (level_light * g[27] * sunlit));
         // This point of the blade; a blade that is not drawn is all at its root.
         float t = float(int(vid) / 2) / float((points - 1) / 2);
         float wide = g[o + 11] * (0.7 + 0.6 * lean_r) / share;
@@ -1984,6 +2006,8 @@ pub struct Metal
     land_held int = -1
     land_starts List[int] = []
     lawn_blades int = 0
+    ## A depth texture of one texel, for the grass of a frame without shadows.
+    lawn_blank int = 0
     lawn_points int = 0
     spare_flake_bytes int = 0
     flight_cost gfx3d.Timings? = none
@@ -2411,6 +2435,8 @@ fn Metal.encode_grass(
     scene gfx3d.Scene,
     seen gfx3d.Mat4,
     swap bool,
+    lm gfx3d.Mat4,
+    slots List[float],
 ) int ! MetalError
     self.lawn_blades = 0
     self.lawn_points = 0
@@ -2429,7 +2455,30 @@ fn Metal.encode_grass(
             return MetalError(why: "std.gfx3d.8: cannot make the buffer of the grounds")
         self.land_held = self.grounds.len()
         self.land_starts = starts
-    floats := scene.grass_block(self.grounds, self.land_starts, seen, eye: self.eye_used)
+    shadows := scene.light.shadows and self.map != 0
+    if not shadows and self.lawn_blank == 0
+        # MTLPixelFormatDepth32Float is 252; shader read is usage 1.
+        desc := msg4(
+            class_of("MTLTextureDescriptor"),
+            "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+            252,
+            1,
+            1,
+            0,
+        )
+        msg1(desc, "setUsage:", 1)
+        msg1(desc, "setStorageMode:", 2)
+        self.lawn_blank = msg1(self.device, "newTextureWithDescriptor:", desc)
+        if self.lawn_blank == 0
+            return MetalError(why: "std.gfx3d.8: cannot make the grass's empty shadow map")
+    floats := scene.grass_block(
+        self.grounds,
+        self.land_starts,
+        seen,
+        eye: self.eye_used,
+        lm: if shadows then lm else none,
+        slots: if shadows then slots else [],
+    )
     blades, points := gfx3d.grass_sent(tiles)
     self.lawn_blades = blades
     self.lawn_points = points
@@ -2440,6 +2489,7 @@ fn Metal.encode_grass(
         msg1(enc, "setRenderPipelineState:", self.grass_pso)
         msg3(enc, "setVertexBytes:length:atIndex:", address(block), floats.len() * 4, 0)
         msg3(enc, "setVertexBuffer:offset:atIndex:", self.land, 0, 1)
+        msg2(enc, "setVertexTexture:atIndex:", if shadows then self.map else self.lawn_blank, 0)
         for tile in tiles
             put_floats(patch, [
                 tile.tx.to_float(),
@@ -4834,7 +4884,7 @@ fn Metal.run(
         self.start_main(enc, scene)
         if scene.grass.len() > 0
             # Grass first (std.gfx3d.95), then the items' pipeline.
-            draws += self.encode_grass(enc, scene, shaken, swap)?
+            draws += self.encode_grass(enc, scene, shaken, swap, lm, slots)?
             indices += (self.lawn_points - 2 * self.lawn_blades) * 3
         elif self.lawn_blades != 0
             self.lawn_blades = 0

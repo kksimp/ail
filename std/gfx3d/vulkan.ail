@@ -1468,6 +1468,8 @@ struct Lawn
     ## How many grounds `land` holds, and where each one's words start.
     held int
     starts List[int]
+    ## The buffer bound as the sun's shadow map.
+    shaded int
 
 ## The pipeline of grass: a strip a blade, no vertex input, solid, seen from
 ## both sides, tested against the depth and writing it.
@@ -1549,14 +1551,14 @@ fn make_grass_pipeline(device int, layout int, render_pass int) int ! VulkanErro
 ## 7, for the vertex stage, 1), its pool and set, the pipeline's layout and the
 ## pipeline.
 fn Vulkan.make_lawn(self) Lawn ! VulkanError
-    bindings := rec(2 * 24)
-    for k in 0..2
+    bindings := rec(3 * 24)
+    for k in 0..3
         u32_at(bindings, k * 24, k)
         u32_at(bindings, k * 24 + 4, 7)
         u32_at(bindings, k * 24 + 8, 1)
         u32_at(bindings, k * 24 + 12, 1)
     set_info := info(32, 32)
-    u32_at(set_info, 20, 2)
+    u32_at(set_info, 20, 3)
     i64_at(set_info, 24, bindings)
     layout_cell := rec(8)
     unsafe
@@ -1567,7 +1569,7 @@ fn Vulkan.make_lawn(self) Lawn ! VulkanError
     set_layout := take(layout_cell)
     pool_size := rec(8)
     u32_at(pool_size, 0, 7)
-    u32_at(pool_size, 4, 2)
+    u32_at(pool_size, 4, 3)
     pool_info := info(33, 40)
     u32_at(pool_info, 20, 1)
     u32_at(pool_info, 24, 1)
@@ -1611,6 +1613,7 @@ fn Vulkan.make_lawn(self) Lawn ! VulkanError
         land: none,
         held: -1,
         starts: [],
+        shaded: 0,
     )
 
 ## Keeps a ground for grass and returns its handle (std.gfx3d.95).
@@ -1621,7 +1624,12 @@ pub fn Vulkan.add_ground(mut self, ground gfx3d.Ground) int
 ## Picks the frame's squares of grass and copies what their shader reads to
 ## buffers of the GPU: the grounds when one was added, the frame's block
 ## every frame. Nothing for a scene without grass.
-fn Vulkan.hold_grass(mut self, scene gfx3d.Scene) ! VulkanError
+fn Vulkan.hold_grass(
+    mut self,
+    scene gfx3d.Scene,
+    squares List[gfx3d.ShadowStep],
+    lm gfx3d.Mat4,
+) ! VulkanError
     if scene.grass.len() == 0
         if self.lawn_tiles.len() > 0
             self.lawn_tiles = []
@@ -1643,11 +1651,30 @@ fn Vulkan.hold_grass(mut self, scene gfx3d.Scene) ! VulkanError
         lawn.land = land
         lawn.held = self.grounds.len()
         lawn.starts = starts
+    # The sun's shadow map, read at each blade's root; without one the
+    # grounds stand in its place and are not read.
+    mut shadows := false
+    mut texels := 0
+    mut texel_bytes := 0
+    if scene.light.shadows
+        if shade := self.shade
+            shadows = true
+            texels = shade.texels
+            texel_bytes = gfx3d.SHADOW_SIZE * gfx3d.SHADOW_SIZE * 4
+    if not shadows
+        if land := lawn.land
+            texels = land.buffer
+            texel_bytes = 4
+    if texels != lawn.shaded
+        self.bind_storage(lawn.set, 2, texels, texel_bytes)
+        lawn.shaded = texels
     floats := scene.grass_block(
         self.grounds,
         lawn.starts,
         scene.camera.view_proj,
         eye: self.eye_used,
+        lm: if shadows then lm else none,
+        slots: if shadows then gfx3d.shadow_slots(squares) else [],
     )
     mut packed := List[u8]()
     packed.reserve(floats.len() * 4)
@@ -3100,7 +3127,6 @@ fn Vulkan.plan(mut self, scene gfx3d.Scene, meshes List[gfx3d.Mesh]) ! VulkanErr
     if held := self.instances
         copy_bytes(held.map, self.planned.records)
     self.hold_sparks(scene)?
-    self.hold_grass(scene)?
 
 ## Copies `data` to the address `at` in one call: a loop of pointer writes into
 ## the GPU's memory took 12 ns a byte.
@@ -4057,7 +4083,8 @@ fn Vulkan.record_map(mut self, squares List[gfx3d.ShadowStep], scene gfx3d.Scene
         vkCmdEndRenderPass(cb)
         vkCmdCopyImageToBuffer(cb, made.image, 6, made.texels, 1, region)
         # Stages: transfer 0x1000, fragment shader 0x80.
-        vkCmdPipelineBarrier(cb, 0x1000, 0x80, 0, 1, barrier, 0, 0, 0, 0)
+        # Grass reads the map in its vertex shader (0x8, std.gfx3d.95).
+        vkCmdPipelineBarrier(cb, 0x1000, 0x88, 0, 1, barrier, 0, 0, 0, 0)
     for r in [
         clears,
         pass_info,
@@ -4673,6 +4700,7 @@ pub fn Vulkan.draw(
     self.uses_now = scene.item_uses()
     self.mark()
     self.plan(scene, meshes)?
+    self.hold_grass(scene, squares, lm)?
     c3 := time.mono_ns()
     self.mark()
     self.choose_lit(scene)?
@@ -6941,6 +6969,7 @@ pub fn Vulkan.present(
     self.uses_now = scene.item_uses()
     self.mark()
     self.plan(scene, meshes)?
+    self.hold_grass(scene, squares, lm)?
     self.mark()
     self.choose_lit(scene)?
     self.mark()

@@ -52,8 +52,10 @@ Grass in Ghost of Tsushima"), written from the talk; no code is ported.
 
 - The cost is points drawn, and it is printed: `Timings.blades` and
   `blade_points`. `Grass.detail` and `points` cut it for weaker machines.
-- A GPU does not yet read the sun's shadow at a blade's root (the CPU's
-  renderer does), and lamps (std.gfx3d.29) do not light grass.
+- A blade is in the sun's shadow or out of it as a whole: one texel of the
+  map at its root, read in the vertex shader, so the shadow's edge is soft by
+  blades and costs no pixel work. Blades cast no shadows, and lamps
+  (std.gfx3d.29) do not light grass.
 - Renderers agree in the mean colour of a block, not pixel by pixel.
 
 ## Rejected alternatives
