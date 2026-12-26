@@ -1389,6 +1389,336 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 changed += 1
     print("materials: {metals_apart} of 65536 pixels differ from the processor's {metals_apart < 2500}")
     print("materials change the picture: {changed > 500}")
+    # And with skin (std.gfx3d.92) on both: light wraps past the edges of
+    # shadows close by, and far away the picture is the materials'.
+    mut worn := made
+    worn[0].finish = 0
+    worn[1].finish = 0
+    game.items = worn
+    game.finishes = [gfx3d.Finish(scatter: 0x804020, near: 0.0, thick: 4.0)]
+    mut skinned := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        skinned = gpu.render(game, 256, 256)?
+    skinned_there := cpu.render(game, 256, 256)?
+    game.finishes = [gfx3d.Finish(scatter: 0x804020, near: 1.0e9, thick: 4.0)]
+    mut distant := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        distant = gpu.render(game, 256, 256)?
+    mut skin_apart := 0
+    mut skin_changed := 0
+    mut far_changed := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(skinned.pixel(x, y), skinned_there.pixel(x, y))
+                skin_apart += 1
+            if skinned.pixel(x, y) != metals.pixel(x, y)
+                skin_changed += 1
+            if distant.pixel(x, y) != metals.pixel(x, y)
+                far_changed += 1
+    print("skin: {skin_apart} of 65536 pixels differ from the processor's {skin_apart < 2500}")
+    print("skin changes the picture close by: {skin_changed > 2000}, and no pixel far away: {far_changed == 0}")
+    # And cloth (std.gfx3d.102) on both.
+    game.finishes = [gfx3d.Finish(sheen: 0xc0c8ff, sheen_rough: 0.6, near: 0.0)]
+    mut clothed := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        clothed = gpu.render(game, 256, 256)?
+    clothed_there := cpu.render(game, 256, 256)?
+    game.finishes = [gfx3d.Finish(sheen: 0xc0c8ff, sheen_rough: 0.6, near: 1.0e9)]
+    mut cloth_far := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        cloth_far = gpu.render(game, 256, 256)?
+    mut cloth_apart := 0
+    mut cloth_changed := 0
+    mut cloth_far_changed := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(clothed.pixel(x, y), clothed_there.pixel(x, y))
+                cloth_apart += 1
+            if clothed.pixel(x, y) != metals.pixel(x, y)
+                cloth_changed += 1
+            if cloth_far.pixel(x, y) != metals.pixel(x, y)
+                cloth_far_changed += 1
+    print("cloth: {cloth_apart} of 65536 pixels differ from the processor's {cloth_apart < 2500}")
+    print("cloth changes the picture close by: {cloth_changed > 2000}, and no pixel far away: {cloth_far_changed == 0}")
+    # A finish does not make an item a material: with `shine` and `gloss`
+    # the two keep their highlights under a finish with nothing set, and
+    # skin wraps the light on them as the processor has it.
+    mut two_plain := made
+    for k in 0..2
+        two_plain[k].metal = none
+        two_plain[k].rough = none
+        two_plain[k].shine = 0.225
+        two_plain[k].gloss = 140.0
+    game.items = two_plain
+    game.finishes = []
+    mut bare_faces := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        bare_faces = gpu.render(game, 256, 256)?
+    two_plain[0].finish = 0
+    two_plain[1].finish = 0
+    game.items = two_plain
+    game.finishes = [gfx3d.Finish(near: 0.0)]
+    mut named_faces := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        named_faces = gpu.render(game, 256, 256)?
+    game.finishes = [gfx3d.Finish(scatter: 0x804020, near: 0.0, thick: 4.0)]
+    mut skin_faces := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        skin_faces = gpu.render(game, 256, 256)?
+    faces_there := cpu.render(game, 256, 256)?
+    mut named_changed := 0
+    mut faces_apart := 0
+    mut faces_changed := 0
+    for y in 0..256
+        for x in 0..256
+            if named_faces.pixel(x, y) != bare_faces.pixel(x, y)
+                named_changed += 1
+            if not alike(skin_faces.pixel(x, y), faces_there.pixel(x, y))
+                faces_apart += 1
+            if skin_faces.pixel(x, y) != bare_faces.pixel(x, y)
+                faces_changed += 1
+    print("skin on items that are no materials: a finish with nothing set changes {named_changed} pixels {named_changed == 0}")
+    print("skin on items that are no materials: {faces_apart} of 65536 pixels differ from the processor's {faces_apart < 2500}, and it changes the picture {faces_changed > 1000}")
+    # Cloth on items with no shine of their own, which are no materials
+    # either.
+    two_plain[0].shine = 0.0
+    two_plain[1].shine = 0.0
+    game.items = two_plain
+    game.finishes = [gfx3d.Finish(sheen: 0xc0c8ff, sheen_rough: 0.6, near: 0.0)]
+    mut dull_cloth := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        dull_cloth = gpu.render(game, 256, 256)?
+    dull_there := cpu.render(game, 256, 256)?
+    mut dull_apart := 0
+    mut dull_changed := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(dull_cloth.pixel(x, y), dull_there.pixel(x, y))
+                dull_apart += 1
+            if dull_cloth.pixel(x, y) != bare_faces.pixel(x, y)
+                dull_changed += 1
+    print("cloth on items with no shine: {dull_apart} of 65536 pixels differ from the processor's {dull_apart < 2500}, and it changes the picture {dull_changed > 1000}")
+    # And the soft edge of a cut-out (std.gfx3d.113) on both: stripes whose
+    # alpha falls from 1 to 0 and back, eight times across a card.
+    mut stripes := List[u8]()
+    for _ in 0..64
+        for x in 0..64
+            away := ((x % 8) - 4).abs()
+            stripes.push(240.to_u8())
+            stripes.push(200.to_u8())
+            stripes.push(120.to_u8())
+            stripes.push((away * 255 / 4).to_u8())
+    striped := image.image(64, 64, bytes.from_list(stripes)) else err
+        return render.RenderError(why: err.why)
+    sheet := gfx3d.Mesh(
+        positions: [-2.0, 0.2, 0.0, 2.0, 0.2, 0.0, 2.0, 4.2, 0.5, -2.0, 4.2, 0.5],
+        normals: [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+        indices: [0, 1, 2, 0, 2, 3],
+        uvs: [0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+    )
+    hair_mesh := gpu.add_mesh(sheet)
+    _ := cpu.add_mesh(sheet)
+    hair_picture := gpu.add_texture(striped)
+    _ := cpu.add_texture(striped)
+    mut haired := shiny
+    haired.push(gfx3d.Instance(
+        mesh: hair_mesh,
+        at: gfx3d.v3(0.0, 0.0, 2.0),
+        color: 0xffffff,
+        texture: hair_picture,
+        cutoff: 0.5,
+        rough: 0.7,
+        finish: 0,
+    ))
+    game.items = haired
+    game.finishes = [gfx3d.Finish(near: 0.0)]
+    mut cut_hair := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        cut_hair = gpu.render(game, 256, 256)?
+    game.finishes = [gfx3d.Finish(fringe: 1.0, near: 0.0)]
+    mut soft_hair := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        soft_hair = gpu.render(game, 256, 256)?
+    soft_there := cpu.render(game, 256, 256)?
+    game.finishes = [gfx3d.Finish(fringe: 1.0, near: 1.0e9)]
+    mut hair_far := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        hair_far = gpu.render(game, 256, 256)?
+    mut hair_apart := 0
+    mut hair_changed := 0
+    mut hair_far_changed := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(soft_hair.pixel(x, y), soft_there.pixel(x, y))
+                hair_apart += 1
+            if soft_hair.pixel(x, y) != cut_hair.pixel(x, y)
+                hair_changed += 1
+            if hair_far.pixel(x, y) != cut_hair.pixel(x, y)
+                hair_far_changed += 1
+    print("soft edges: {hair_apart} of 65536 pixels differ from the processor's {hair_apart < 2500}")
+    print("soft edges change the picture close by: {hair_changed > 2000}, and no pixel far away: {hair_far_changed == 0}")
+    # The shine of strands (std.gfx3d.119), down each box's picture.
+    game.items = two_plain
+    game.finishes = [gfx3d.Finish(near: 0.0)]
+    mut uncombed := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        uncombed = gpu.render(game, 256, 256)?
+    game.finishes = [gfx3d.Finish(strand: 1.0, strand_rough: 0.5, near: 0.0)]
+    mut combed := gpu.render(game, 256, 256)?
+    for _ in 0..24
+        combed = gpu.render(game, 256, 256)?
+    combed_there := cpu.render(game, 256, 256)?
+    game.finishes = [gfx3d.Finish(strand: 1.0, strand_rough: 0.5, near: 1.0e9)]
+    combed_far := gpu.render(game, 256, 256)?
+    mut combed_apart := 0
+    mut combed_changed := 0
+    mut combed_far_changed := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(combed.pixel(x, y), combed_there.pixel(x, y))
+                combed_apart += 1
+            if combed.pixel(x, y) != uncombed.pixel(x, y)
+                combed_changed += 1
+            if combed_far.pixel(x, y) != uncombed.pixel(x, y)
+                combed_far_changed += 1
+    print("strands: {combed_apart} of 65536 pixels differ from the processor's {combed_apart < 2500}")
+    print("strands change the picture close by: {combed_changed > 1000}, and no pixel far away: {combed_far_changed == 0}")
+    # And on a mesh that says which way they run (`Mesh.combed`): a bent strip
+    # whose pieces are no parallelograms, still, with joints, and still again
+    # on an item with no finish, which stays white.
+    mut lock := gfx3d.Mesh(positions: [], normals: [], indices: [])
+    for k in 0..9
+        a := 1.3 - k.to_float() * 0.32
+        for side in 0..2
+            wide := (side.to_float() - 0.5) * (1.2 + 0.5 * (k % 2).to_float())
+            lock.positions.extend([wide, a.sin() * 1.5, a.cos() * 1.5])
+            lock.normals.extend([0.0, a.sin(), a.cos()])
+            lock.uvs.extend([side.to_float(), k.to_float() / 8.0])
+            lock.joints.extend([0, 1, 0, 0])
+            lock.weights.extend([1.0 - k.to_float() / 8.0, k.to_float() / 8.0, 0.0, 0.0])
+        if k < 8
+            o := k * 2
+            lock.indices.extend([o, o + 2, o + 3, o, o + 3, o + 1])
+    mut stiff := lock
+    stiff.joints = []
+    stiff.weights = []
+    lock_mesh := gpu.add_mesh(lock.combed())
+    _ := cpu.add_mesh(lock.combed())
+    stiff_mesh := gpu.add_mesh(gfx3d.prepared(stiff.combed()))
+    _ := cpu.add_mesh(stiff.combed())
+    # The first of them fair, with a picture whose alpha says how much of the
+    # shine is there and whose green moves it.
+    mut some := List[u8]()
+    for y in 0..32
+        for x in 0..32
+            some.extend([0, (96 + y * 2).to_u8(), 0, (x * 8).to_u8()])
+    share_picture := image.Image(width: 32, height: 32, pixels: bytes.from_list(some))
+    shares_there := gpu.add_weights(share_picture)
+    _ := cpu.add_weights(share_picture)
+    mut locks := two_plain
+    for k in 0..3
+        locks.push(gfx3d.Instance(
+            mesh: if k == 1 then lock_mesh else stiff_mesh,
+            at: gfx3d.v3(k.to_float() * 1.8 - 1.8, 1.2, 1.5),
+            turn: 0.3,
+            color: if k == 0 then 0xb09468 else 0x904020,
+            roughness: if k == 0 then shares_there else none,
+            finish: if k == 2 then none else 0,
+            pose: if k == 1 then [gfx3d.identity(), gfx3d.Mat4(m: [
+                0.76, 0.65, 0.0, 0.0, -0.65, 0.76, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ])] else [],
+        ))
+    game.items = locks
+    game.finishes = [gfx3d.Finish(strand: 1.0, strand_rough: 0.4, near: 0.0)]
+    mut locked := gpu.render(game, 256, 256)?
+    for _ in 0..24
+        locked = gpu.render(game, 256, 256)?
+    locked_there := cpu.render(game, 256, 256)?
+    mut locked_apart := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(locked.pixel(x, y), locked_there.pixel(x, y))
+                locked_apart += 1
+    game.finishes = [gfx3d.Finish(near: 0.0)]
+    mut dull_locks := gpu.render(game, 256, 256)?
+    for _ in 0..24
+        dull_locks = gpu.render(game, 256, 256)?
+    dull_locks_there := cpu.render(game, 256, 256)?
+    mut dull_locks_apart := 0
+    mut locked_changed := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(dull_locks.pixel(x, y), dull_locks_there.pixel(x, y))
+                dull_locks_apart += 1
+            if dull_locks.pixel(x, y) != locked.pixel(x, y)
+                locked_changed += 1
+    print("combed locks: {locked_apart} of 65536 pixels differ from the processor's {locked_apart < 2500}, and they shine {locked_changed > 1000}")
+    print("combed locks with no shine: {dull_locks_apart} of 65536 pixels differ from the processor's {dull_locks_apart < 2500}")
+    game.items = haired
+    # Skin in shadows of the sun, with no lamp and none of the other effects,
+    # on items with no shine and no maps.
+    mut sun := game
+    sun.items = two_plain
+    for k in 0..2
+        sun.items[k].normals = none
+        sun.items[k].roughness = none
+        sun.items[k].emissive = none
+    sun.light.points = []
+    sun.light.shadows = true
+    sun.light.shadow_steps = 1
+    sun.environment = none
+    sun.sky = false
+    sun.light.ground_color = none
+    sun.light.bounce = 0.0
+    sun.light.mirror = 0.0
+    sun.wetness = 0.0
+    sun.fog = none
+    sun.grade = none
+    sun.finishes = [gfx3d.Finish(near: 0.0)]
+    mut sunny := gpu.render(sun, 256, 256)?
+    for _ in 0..24
+        sunny = gpu.render(sun, 256, 256)?
+    sun.finishes = [gfx3d.Finish(scatter: 0x804020, near: 0.0, thick: 4.0)]
+    sunny_skin := gpu.render(sun, 256, 256)?
+    sunny_there := cpu.render(sun, 256, 256)?
+    mut sunny_apart := 0
+    mut sunny_changed := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(sunny_skin.pixel(x, y), sunny_there.pixel(x, y))
+                sunny_apart += 1
+            if sunny_skin.pixel(x, y) != sunny.pixel(x, y)
+                sunny_changed += 1
+    print("skin in the sun alone, with no shine and no maps: {sunny_apart} of 65536 pixels differ from the processor's {sunny_apart < 2500}, and it changes the picture {sunny_changed > 500}")
+    # Cloth's shine there (std.gfx3d.102).
+    sun.finishes = [gfx3d.Finish(sheen: 0xffffff, sheen_rough: 0.8, near: 0.0)]
+    sunny_cloth := gpu.render(sun, 256, 256)?
+    cloth_sun := cpu.render(sun, 256, 256)?
+    sunny_apart = 0
+    sunny_changed = 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(sunny_cloth.pixel(x, y), cloth_sun.pixel(x, y))
+                sunny_apart += 1
+            if sunny_cloth.pixel(x, y) != sunny.pixel(x, y)
+                sunny_changed += 1
+    print("cloth in the sun alone, with no shine and no maps: {sunny_apart} of 65536 pixels differ from the processor's {sunny_apart < 2500}, and it changes the picture {sunny_changed > 500}")
+    # And the shine of strands (std.gfx3d.119).
+    sun.finishes = [gfx3d.Finish(strand: 1.0, strand_rough: 0.6, near: 0.0)]
+    mut sunny_strands := gpu.render(sun, 256, 256)?
+    for _ in 0..24
+        sunny_strands = gpu.render(sun, 256, 256)?
+    strands_sun := cpu.render(sun, 256, 256)?
+    sunny_apart = 0
+    sunny_changed = 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(sunny_strands.pixel(x, y), strands_sun.pixel(x, y))
+                sunny_apart += 1
+            if sunny_strands.pixel(x, y) != sunny.pixel(x, y)
+                sunny_changed += 1
+    print("strands in the sun alone, with no shine and no maps: {sunny_apart} of 65536 pixels differ from the processor's {sunny_apart < 2500}, and it changes the picture {sunny_changed > 500}")
+    game.finishes = []
     # And with puddles (std.gfx3d.82), whose pattern is whole-number work
     # that every renderer does alike.
     game.items = shiny
@@ -2478,6 +2808,27 @@ fn windy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                 if not near(a.pixel(x, y), b.pixel(x, y))
                     off += 1
         print("wind (time {moment}): {off} of 65536 pixels differ {off < 2000}")
+    # Gusts of the scene's own (std.gfx3d.42): slower and wider, then deep and
+    # close together. The GPU must also differ from itself with the usual ones.
+    for gusts in [
+        gfx3d.Gusts(speed: 1.0, ripple: 1.0, share: 0.35),
+        gfx3d.Gusts(speed: 4.0, ripple: 3.0, share: 0.8),
+    ]
+        scene.time = 1.7
+        scene.gusts = none
+        usual := gpu.render(scene, 256, 256)?
+        scene.gusts = gusts
+        a := gpu.render(scene, 256, 256)?
+        b := cpu.render(scene, 256, 256)?
+        mut off := 0
+        mut changed := 0
+        for y in 0..256
+            for x in 0..256
+                if not near(a.pixel(x, y), b.pixel(x, y))
+                    off += 1
+                if not near(a.pixel(x, y), usual.pixel(x, y))
+                    changed += 1
+        print("wind (gusts {gusts.speed} {gusts.ripple} {gusts.share}): {off} of 65536 pixels differ {off < 2000}, {changed > 200} moved from the usual")
 
 ## Particles (std.gfx3d.40): see-through and adding ones, textured and plain,
 ## before, behind and among blocks, in fog.
@@ -2723,6 +3074,442 @@ fn levelled(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
     theirs := cpu.timings() else return
     print("levels of detail: {off} of 65536 pixels differ {off < 1200}; {mine.draws} draws, {mine.triangles} triangles {mine.triangles == theirs.triangles and mine.draws == 2}")
 
+## Rain in the air (std.gfx3d.116): under a roof and in the open, the GPU's
+## streaks against the CPU's. Their edges differ, so what is held is that few
+## pixels do and that the pictures are as bright.
+fn rained(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    cube := gfx3d.box(2.0, 2.0, 2.0)
+    a := gpu.add_mesh(cube)
+    b := cpu.add_mesh(cube)
+    for roof in [false, true]
+        mut sums := [0, 0]
+        mut far := 0
+        mut pictures := List[image.Image]()
+        for k, mesh in [a, b].enumerate()
+            camera := gfx3d.camera(gfx3d.v3(0.0, 1.5, 4.0), gfx3d.v3(0.0, 1.2, 0.0), 60.0, 1.0)
+            mut items := [gfx3d.Instance(
+                mesh: mesh,
+                at: gfx3d.v3(0.0, -1.0, -4.0),
+                color: 0x405060,
+                scale: gfx3d.v3(15.0, 0.5, 15.0),
+            )]
+            if roof
+                items.push(gfx3d.Instance(
+                    mesh: mesh,
+                    at: gfx3d.v3(3.0, 4.0, -2.0),
+                    color: 0x302820,
+                    scale: gfx3d.v3(3.0, 0.25, 6.0),
+                ))
+            mut scene := gfx3d.scene(camera, items, 0x203040)
+            scene.light.shadows = true
+            scene.rain = 1.0
+            scene.rain_cover = gfx3d.RainCover()
+            scene.wind = gfx3d.v3(1.0, 0.0, 0.3)
+            scene.time = 1.0
+            pictures.push(
+                if k == 0 then gpu.render(scene, 256, 256)? else cpu.render(scene, 256, 256)?,
+            )
+        for y in 0..256
+            for x in 0..256
+                one := pictures[0].pixel(x, y)
+                two := pictures[1].pixel(x, y)
+                sums[0] += one >> 24
+                sums[1] += two >> 24
+                if ((one >> 24) - (two >> 24)).abs() > 8
+                    far += 1
+        print("rain{if roof then " under a roof" else ""}: {far} of 65536 by over 8 levels {far < 13100}, as bright {(sums[0] - sums[1]).abs() * 100 < sums[1]}")
+
+## Whether the two renderers put the same streak in the same place: a hundred
+## streaks 6 pixels wide, and of the pixels that one of them changes from the
+## dry picture, the share the other changes too.
+fn rain_placed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    cube := gfx3d.box(2.0, 2.0, 2.0)
+    a := gpu.add_mesh(cube)
+    b := cpu.add_mesh(cube)
+    mut changed := List[List[bool]]()
+    for k, mesh in [a, b].enumerate()
+        camera := gfx3d.camera(gfx3d.v3(0.0, 1.5, 4.0), gfx3d.v3(0.0, 1.2, 0.0), 60.0, 1.0)
+        floor := gfx3d.Instance(
+            mesh: mesh,
+            at: gfx3d.v3(0.0, -1.0, -4.0),
+            color: 0x203040,
+            scale: gfx3d.v3(15.0, 0.5, 15.0),
+        )
+        mut scene := gfx3d.scene(camera, [floor], 0x101820)
+        scene.wind = gfx3d.v3(1.0, 0.0, 0.3)
+        scene.time = 1.0
+        dry := if k == 0 then gpu.render(scene, 256, 256)? else cpu.render(scene, 256, 256)?
+        scene.rain = 0.005
+        scene.rain_width = 6.0
+        wet := if k == 0 then gpu.render(scene, 256, 256)? else cpu.render(scene, 256, 256)?
+        changed.push([
+            ((wet.pixel(i % 256, i / 256) >> 24) - (dry.pixel(i % 256, i / 256) >> 24)).abs() > 4
+            for i in 0..65536
+        ])
+    mut both := 0
+    mut sums := [0, 0]
+    for i in 0..65536
+        for k in 0..2
+            if changed[k][i]
+                sums[k] += 1
+        if changed[0][i] and changed[1][i]
+            both += 1
+    print("rain in place: {both} pixels under a streak on both, {sums[0]} on the card, {sums[1]} on the processor {sums[1] > 200 and both * 10 >= sums[1] * 8 and both * 10 >= sums[0] * 8}")
+
+## A wet cut-out under a lamp (std.gfx3d.123), with and without puddles: the
+## GPU must show it as the CPU does, and darker than the wet ground without the
+## cut-off.
+fn wet_leaves(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    cube := gfx3d.box(2.0, 0.2, 2.0)
+    white := image.Image(width: 1, height: 1, pixels: bytes.from_list([255, 255, 255, 255]))
+    a := gpu.add_mesh(cube)
+    b := cpu.add_mesh(cube)
+    skin := gpu.add_texture(white)
+    _ := cpu.add_texture(white)
+    for puddles in [false, true]
+        mut seen := List[int]()
+        for k, mesh in [a, b].enumerate()
+            for cutoff in [0.5, 0.0]
+                item := gfx3d.Instance(
+                    mesh: mesh,
+                    at: gfx3d.v3(0.0, 0.0, 0.0),
+                    color: 0x406030,
+                    texture: skin,
+                    cutoff: cutoff,
+                )
+                camera := gfx3d.camera(gfx3d.v3(0.0, 1.5, 2.0), gfx3d.v3(0.0, 0.0, 0.0), 40.0, 1.0)
+                mut scene := gfx3d.scene(camera, [item], 0x000000)
+                scene.light.points = [gfx3d.PointLight(
+                    at: gfx3d.v3(0.0, 1.5, -2.0),
+                    color: 0xffffff,
+                    reach: 8.0,
+                )]
+                scene.wetness = 1.0
+                if puddles
+                    scene.puddles = gfx3d.Puddles(amount: 1.0)
+                picture := if k == 0 then gpu.render(scene, 64, 64)? else cpu.render(scene, 64, 64)?
+                seen.push(picture.pixel(32, 32))
+        print("wet leaf{if puddles then " with puddles" else ""}: {near(seen[0], seen[2])}, darker than the ground {(seen[0] >> 24) < (seen[1] >> 24)}")
+
+## A ball of radius 1 with a picture round it, or one half of the picture on
+## each side, the second mirrored.
+fn round_ball(mirrored bool = false) gfx3d.Mesh
+    mut out := gfx3d.empty_mesh()
+    for y in 0..13
+        for x in 0..25
+            a := y.to_float() * 3.14159265 / 12.0
+            b := x.to_float() * 6.2831853 / 24.0
+            p := gfx3d.v3(a.sin() * b.sin(), a.cos(), a.sin() * b.cos())
+            out.positions.extend([p.x, p.y, p.z])
+            out.normals.extend([p.x, p.y, p.z])
+            u := x.to_float() / 24.0
+            out.uvs.extend([if mirrored then (u - 0.5).abs() else u, y.to_float() / 12.0])
+            if x < 24 and y < 12
+                o := y * 25 + x
+                out.indices.extend([o, o + 25, o + 26, o, o + 26, o + 1])
+    out
+
+## Drops of rain (std.gfx3d.127), the card against the CPU: paint, two
+## finishes parted by a picture, a mirrored picture with a normal map, and an
+## item that is no material; without and with puddles, and in the far form,
+## where there are none.
+fn beads(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    round := gpu.add_mesh(round_ball())
+    _ := cpu.add_mesh(round_ball())
+    folded := gpu.add_mesh(round_ball(mirrored: true))
+    _ := cpu.add_mesh(round_ball(mirrored: true))
+    mut px := List[u8]()
+    mut slopes := List[u8]()
+    for y in 0..32
+        for x in 0..32
+            px.extend([if x < 16 then 0 else 255, 230, 0, 255])
+            slopes.extend([170, 110, 240, 255])
+    parts := gpu.add_texture(image.Image(width: 32, height: 32, pixels: bytes.from_list(px)))
+    _ := cpu.add_texture(image.Image(width: 32, height: 32, pixels: bytes.from_list(px)))
+    tilted := gpu.add_texture(image.Image(width: 32, height: 32, pixels: bytes.from_list(slopes)))
+    _ := cpu.add_texture(image.Image(width: 32, height: 32, pixels: bytes.from_list(slopes)))
+    mut items := List[gfx3d.Instance]()
+    for k in 0..4
+        items.push(gfx3d.Instance(
+            mesh: if k == 2 then folded else round,
+            at: gfx3d.v3((k % 2).to_float() * 2.2 - 1.1, (k / 2).to_float() * 2.2 - 1.1, 0.0),
+            turn: if k == 2 then 3.1 else 1.2,
+            color: 0x902030,
+            rough: if k == 3 then none else 0.3,
+            roughness: if k == 1 then parts else none,
+            normals: if k == 2 then tilted else none,
+            finish: 0,
+            finish_over: if k == 1 then 5 else none,
+            shine: 0.3,
+            gloss: 40.0,
+        ))
+    camera := gfx3d.camera(gfx3d.v3(0.0, 1.0, 8.0), gfx3d.v3(0.0, 0.0, 0.0), 35.0, 1.0)
+    mut scene := gfx3d.scene(camera, items, 0x101418)
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(-0.5, -0.6, -0.6).unit(),
+        ambient: 0.3,
+        diffuse: 0.6,
+        mirror: 0.6,
+    )
+    scene.light.points = [gfx3d.PointLight(
+        at: gfx3d.v3(3.0, 1.0, 4.0),
+        color: 0xffd0a0,
+        strength: 1.0,
+        reach: 12.0,
+    )]
+    for name, near, wetness, puddles in [
+        ("", 0.0, 1.0, false),
+        (" half wet with puddles", 0.0, 0.5, true),
+        (" in the far form", 1.0e9, 1.0, false),
+        (" in a dry scene", 0.0, 0.0, false),
+    ]
+        scene.wetness = wetness
+        scene.puddles = if puddles then gfx3d.Puddles(amount: 0.5) else none
+        mut shots := List[image.Image]()
+        mut apart := 0
+        for some in [14.0, 0.0]
+            scene.finishes = [gfx3d.Finish(near: near) for _ in 0..6]
+            scene.finishes[0].beads = some
+            scene.finishes[5].beads = some * 1.5
+            mut shot := gpu.render(scene, 256, 256)?
+            for _ in 0..24
+                shot = gpu.render(scene, 256, 256)?
+            there := cpu.render(scene, 256, 256)?
+            for y in 0..256
+                for x in 0..256
+                    if not alike(shot.pixel(x, y), there.pixel(x, y))
+                        apart += 1
+            shots.push(shot)
+        mut changed := 0
+        for y in 0..256
+            for x in 0..256
+                if shots[0].pixel(x, y) != shots[1].pixel(x, y)
+                    changed += 1
+        wanted := if near > 0.0 or wetness == 0.0 then changed == 0 else changed > 2000
+        print("drops{name}: {apart} of 2 times 65536 pixels differ from the processor's {apart < 2500}, {changed} changed by them {wanted}")
+
+## A fine relief that repeats (std.gfx3d.135), the card against the CPU: a ball
+## with that alone, one with two finishes parted by a picture, a mirrored one
+## with its own normals and a cut-out, dry and wet, close by and far away.
+fn fine_relief(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    round := gpu.add_mesh(round_ball())
+    _ := cpu.add_mesh(round_ball())
+    folded := gpu.add_mesh(round_ball(mirrored: true))
+    _ := cpu.add_mesh(round_ball(mirrored: true))
+    mut px := List[u8]()
+    mut slopes := List[u8]()
+    mut bumps := List[u8]()
+    mut holes := List[u8]()
+    for y in 0..32
+        for x in 0..32
+            px.extend([if x < 16 then 0 else 255, 170, 0, 255])
+            slopes.extend([170, 110, 240, 255])
+            a := x.to_float() * 0.19635
+            b := y.to_float() * 0.19635
+            bumps.extend([
+                (127.5 + 70.0 * a.sin()).to_int().to_u8(),
+                (127.5 + 70.0 * b.sin()).to_int().to_u8(),
+                220,
+                255,
+            ])
+            holes.extend([200, 190, 90, if (x / 8 + y / 8) % 2 == 0 then 255 else 0])
+    mut ids := List[int]()
+    for held in [px, slopes, bumps, holes]
+        picture := image.Image(width: 32, height: 32, pixels: bytes.from_list(held))
+        ids.push(gpu.add_texture(picture))
+        _ := cpu.add_texture(picture)
+    mut items := List[gfx3d.Instance]()
+    for k in 0..4
+        items.push(gfx3d.Instance(
+            mesh: if k == 2 then folded else round,
+            at: gfx3d.v3((k % 2).to_float() * 2.2 - 1.1, (k / 2).to_float() * 2.2 - 1.1, 0.0),
+            turn: if k == 2 then 3.1 else 1.2,
+            color: 0xa07050,
+            texture: if k == 3 then ids[3] else none,
+            cutoff: if k == 3 then 0.5 else 0.0,
+            rough: if k == 0 then none else 0.4,
+            roughness: if k == 1 then ids[0] else none,
+            normals: if k == 2 then ids[1] else none,
+            fine: ids[2],
+            finish: 0,
+            finish_over: if k == 1 then 5 else none,
+            shine: 0.3,
+            gloss: 40.0,
+        ))
+    camera := gfx3d.camera(gfx3d.v3(0.0, 1.0, 8.0), gfx3d.v3(0.0, 0.0, 0.0), 35.0, 1.0)
+    mut scene := gfx3d.scene(camera, items, 0x101418)
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(-0.5, -0.6, -0.6).unit(),
+        ambient: 0.3,
+        diffuse: 0.6,
+        mirror: 0.6,
+    )
+    scene.light.points = [gfx3d.PointLight(
+        at: gfx3d.v3(3.0, 1.0, 4.0),
+        color: 0xffd0a0,
+        strength: 1.0,
+        reach: 12.0,
+    )]
+    for name, near, wetness, shown in [
+        ("", 0.0, 0.0, true),
+        (" in the wet, under drops", 0.0, 0.7, true),
+        (" part of the way out", 72.0, 0.0, true),
+        (" in the far form", 1.0e9, 0.0, true),
+        (" with no such picture", 0.0, 0.0, false),
+    ]
+        scene.wetness = wetness
+        for n in 0..4
+            scene.items[n].fine = if shown then ids[2] else none
+        mut shots := List[image.Image]()
+        mut apart := 0
+        for some in [0.8, 0.0]
+            scene.finishes = [gfx3d.Finish(near: near) for _ in 0..6]
+            scene.finishes[0].fine = some
+            scene.finishes[0].fine_tile = 5.0
+            scene.finishes[0].soak = 0.4
+            scene.finishes[5].fine = some * 0.6
+            scene.finishes[5].fine_tile = 11.0
+            scene.finishes[5].beads = 14.0
+            mut shot := gpu.render(scene, 256, 256)?
+            for _ in 0..24
+                shot = gpu.render(scene, 256, 256)?
+            there := cpu.render(scene, 256, 256)?
+            for y in 0..256
+                for x in 0..256
+                    if not alike(shot.pixel(x, y), there.pixel(x, y))
+                        apart += 1
+            shots.push(shot)
+        mut changed := 0
+        for y in 0..256
+            for x in 0..256
+                if shots[0].pixel(x, y) != shots[1].pixel(x, y)
+                    changed += 1
+        wanted := if near > 1.0e6 or not shown then changed == 0 else changed > 8000
+        print("fine relief{name}: {apart} of 2 times 65536 pixels differ from the processor's {apart < 2500}, {changed} changed by it {wanted}")
+
+## What drinks the rain (std.gfx3d.126), the card against the CPU: cloth, two
+## finishes parted by a picture, a cut-out and an item that is no material, in
+## sun and lamp light, close by and in the far form.
+fn soaks(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    round := gpu.add_mesh(round_ball())
+    _ := cpu.add_mesh(round_ball())
+    mut px := List[u8]()
+    for y in 0..32
+        for x in 0..32
+            px.extend([if x < 16 then 0 else 255, 230, 0, 255])
+    parts := gpu.add_texture(image.Image(width: 32, height: 32, pixels: bytes.from_list(px)))
+    _ := cpu.add_texture(image.Image(width: 32, height: 32, pixels: bytes.from_list(px)))
+    mut items := List[gfx3d.Instance]()
+    for k in 0..4
+        items.push(gfx3d.Instance(
+            mesh: round,
+            at: gfx3d.v3((k % 2).to_float() * 2.2 - 1.1, (k / 2).to_float() * 2.2 - 1.1, 0.0),
+            turn: 1.2,
+            color: 0x8060a0,
+            rough: if k == 3 then none else 0.9,
+            roughness: if k == 1 then parts else none,
+            cutoff: if k == 2 then 0.5 else 0.0,
+            texture: if k == 2 then parts else none,
+            finish: 0,
+            finish_over: if k == 1 then 1 else none,
+            shine: 0.1,
+            rain_take: if k == 3 then 0.7 else 1.0,
+        ))
+    camera := gfx3d.camera(gfx3d.v3(0.0, 1.0, 8.0), gfx3d.v3(0.0, 0.0, 0.0), 35.0, 1.0)
+    mut scene := gfx3d.scene(camera, items, 0x101418)
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(-0.5, -0.6, -0.6).unit(),
+        ambient: 0.3,
+        diffuse: 0.6,
+        mirror: 0.6,
+    )
+    scene.light.points = [gfx3d.PointLight(
+        at: gfx3d.v3(3.0, 1.0, 4.0),
+        color: 0xffd0a0,
+        strength: 1.0,
+        reach: 12.0,
+    )]
+    for near in [0.0, 1.0e9]
+        mut shots := List[image.Image]()
+        mut apart := 0
+        for wetness, soak in [(0.8, 0.8), (0.8, 0.0), (0.0, 0.8), (0.0, 0.0)]
+            scene.wetness = wetness
+            scene.finishes = [
+                gfx3d.Finish(sheen: 0x807060, soak: soak, near: near),
+                gfx3d.Finish(soak: soak * 0.4, near: near),
+            ]
+            mut shot := gpu.render(scene, 256, 256)?
+            for _ in 0..24
+                shot = gpu.render(scene, 256, 256)?
+            there := cpu.render(scene, 256, 256)?
+            for y in 0..256
+                for x in 0..256
+                    if not alike(shot.pixel(x, y), there.pixel(x, y))
+                        apart += 1
+            shots.push(shot)
+        mut changed := 0
+        mut dry := 0
+        for y in 0..256
+            for x in 0..256
+                if shots[0].pixel(x, y) != shots[1].pixel(x, y)
+                    changed += 1
+                if shots[2].pixel(x, y) != shots[3].pixel(x, y)
+                    dry += 1
+        print("soaked{if near > 0.0 then " in the far form" else ""}: {apart} of 4 times 65536 pixels differ from the processor's {apart < 2500}, it changes the wet picture {changed > 5000} and no dry pixel {dry == 0}")
+
+## How much rain an item takes (std.gfx3d.123), the card against the CPU: all,
+## none, half, and half by a picture whose alpha is three quarters, then the
+## same with puddles.
+fn rain_takes(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    cube := gfx3d.box(2.0, 0.2, 2.0)
+    white := image.Image(width: 1, height: 1, pixels: bytes.from_list([255, 255, 255, 191]))
+    a := gpu.add_mesh(cube)
+    b := cpu.add_mesh(cube)
+    on_card := gpu.add_texture(white)
+    on_cpu := cpu.add_texture(white)
+    for puddles in [false, true]
+        mut alike := true
+        mut card := List[int]()
+        for take in [1.0, 0.0, 0.5]
+            for by_alpha in [false, true]
+                mut seen := List[int]()
+                for k, mesh in [a, b].enumerate()
+                    item := gfx3d.Instance(
+                        mesh: mesh,
+                        at: gfx3d.v3(0.0, 0.0, 0.0),
+                        color: 0x406030,
+                        texture: (if k == 0 then on_card else on_cpu),
+                        rain_take: take,
+                        rain_by_alpha: by_alpha,
+                    )
+                    camera := gfx3d.camera(
+                        gfx3d.v3(0.0, 1.5, 2.0),
+                        gfx3d.v3(0.0, 0.0, 0.0),
+                        40.0,
+                        1.0,
+                    )
+                    mut scene := gfx3d.scene(camera, [item], 0x000000)
+                    scene.light.points = [gfx3d.PointLight(
+                        at: gfx3d.v3(0.0, 1.5, -2.0),
+                        color: 0xffffff,
+                        reach: 8.0,
+                    )]
+                    scene.wetness = 1.0
+                    if puddles
+                        scene.puddles = gfx3d.Puddles(amount: 1.0)
+                    picture := if k == 0 then gpu.render(
+                        scene,
+                        64,
+                        64,
+                    )? else cpu.render(scene, 64, 64)?
+                    seen.push(picture.pixel(32, 32))
+                if not near(seen[0], seen[1])
+                    alike = false
+                card.push(seen[0] >> 8)
+        # All takes more than half, and half more than none.
+        ordered := card[0] != card[2] and card[4] != card[2] and card[4] != card[0]
+        print("rain by item{if puddles then " with puddles" else ""}: {alike}, told apart {ordered}")
+
 fn main() ! render.RenderError
     mut gpu := render.open_gpu()?
     print(gpu.backend())
@@ -2751,9 +3538,16 @@ fn main() ! render.RenderError
     d := cpu.render(seen, 64, 64)?
     print("glass: gpu {c.pixel(32, 32).to_hex()} cpu {d.pixel(32, 32).to_hex()} {near(c.pixel(32, 32), d.pixel(32, 32))}")
     shadowed(mut gpu, mut cpu)?
+    wet_leaves(mut gpu, mut cpu)?
+    rain_takes(mut gpu, mut cpu)?
+    soaks(mut gpu, mut cpu)?
+    beads(mut gpu, mut cpu)?
+    fine_relief(mut gpu, mut cpu)?
     textured(mut gpu, mut cpu)?
     patched(mut gpu, mut cpu)?
     veiled(mut gpu, mut cpu)?
+    rained(mut gpu, mut cpu)?
+    rain_placed(mut gpu, mut cpu)?
     settled(mut gpu, mut cpu)?
     graded(mut gpu, mut cpu)?
     lensed(mut gpu, mut cpu)?

@@ -26,7 +26,18 @@
 ## four a metal; `puddles` puts puddles on the wet ground (std.gfx3d.82), `rings` rings
 ## of raindrops in them (std.gfx3d.83), `reflections` makes them mirror
 ## the frame before (std.gfx3d.84), and `cover` keeps the rain off what lies
-## under something (std.gfx3d.85).
+## under something (std.gfx3d.85); `skin` gives every item skin (std.gfx3d.92)
+## in its close form, and `skinfar` in its far form; `cloth` and `clothfar`
+## the same for cloth (std.gfx3d.102), which drinks the rain with `soak` as
+## well (std.gfx3d.126); `hair` holds three sheets of strands
+## 0.55 m before the camera, which fill the picture, with soft edges
+## (std.gfx3d.113), `hairplain` the same sheets as plain cut-outs, and
+## `hairshine` those with soft edges and the shine of strands
+## (std.gfx3d.119); `strands` and `strandsfar` give every item that shine;
+## `paint` holds a sheet of car paint over a third of the picture, 0.55 m
+## before the camera, and `paintdrops` the same with drops of rain on it
+## (std.gfx3d.127), which want a wet scene; `weave` the same sheet with a
+## small normal map that repeats 40 times across it (std.gfx3d.135).
 ## With `walkers` as well, 300 props spread over the land walk to and fro in
 ## every frame, as figures in a game do: what stands still is then all that a
 ## renderer can keep from the frame before.
@@ -44,6 +55,27 @@ use std.image
 use std.mem
 use std.proc
 use std.time
+
+## The normals of a weave, eight threads each way across the picture.
+fn woven(size int) image.Image
+    mut px := List[u8]()
+    for y in 0..size
+        for x in 0..size
+            u := x.to_float() / size.to_float() * 8.0
+            v := y.to_float() / size.to_float() * 8.0
+            # A thread is round across its own way, and dips where it goes under.
+            over := (u.floor().to_int() + v.floor().to_int()) % 2 == 0
+            left := (u - u.floor()) * 2.0 - 1.0
+            up := (v - v.floor()) * 2.0 - 1.0
+            tip := if over then left else left * 0.4
+            dip := if over then up * 0.4 else up
+            px.extend([
+                (127.5 + 90.0 * tip).to_int().to_u8(),
+                (127.5 - 90.0 * dip).to_int().to_u8(),
+                220,
+                255,
+            ])
+    image.Image(width: size, height: size, pixels: bytes.from_list(px))
 
 ## A seeded sequence, the same on every machine.
 struct Dice
@@ -96,6 +128,46 @@ fn picture(size int, seed int) image.Image
             out.push((if dark then 50 + seed * 29 % 150 else 190).to_u8())
             out.push(255.to_u8())
     image.Image(width: size, height: size, pixels: bytes.from_list(out))
+
+fn hair_noise(n int) float
+    mut x := (n * 1103515245 + 12345) % 2147483648
+    x = (x * 1103515245 + 12345) % 2147483648
+    (x / 65536 % 1000).to_float() / 1000.0
+
+## Strands of hair down a picture, thick at the top and thinning to single
+## hairs with soft sides; the see-through pixels have the hair's color and
+## the picture's sides are clear.
+fn strands(seed int, w int, h int, count int) image.Image
+    mut alpha := [0.0 for _ in 0..w * h]
+    mut tone := [0.7 for _ in 0..w * h]
+    for s in 0..count
+        at := 12.0 + hair_noise(seed * 977 + s * 3) * (w - 24).to_float()
+        long := 0.6 + 0.4 * hair_noise(seed * 31 + s * 7 + 1)
+        thick := 1.5 + 2.5 * hair_noise(seed * 57 + s * 11 + 2)
+        shade := 0.6 + 0.4 * hair_noise(seed * 91 + s * 13 + 3)
+        for y in 0..h - 4
+            v := y.to_float() / h.to_float()
+            if v > long
+                break
+            taper := ((long - v) / 0.2).min(1.0)
+            for dx in -9..10
+                x := at.to_int() + dx
+                if x < 4 or x >= w - 4
+                    continue
+                d := (x.to_float() + 0.5 - at) / (thick * (0.4 + 0.6 * taper))
+                a := (0.0 - d * d).exp() * (0.35 + 0.65 * taper)
+                if a > alpha[y * w + x]
+                    alpha[y * w + x] = a
+                    tone[y * w + x] = shade
+    mut px := List[u8]()
+    for y in 0..h
+        for x in 0..w
+            t := tone[y * w + x]
+            px.push((150.0 * t).to_int().to_u8())
+            px.push((100.0 * t).to_int().to_u8())
+            px.push((60.0 * t).to_int().to_u8())
+            px.push((alpha[y * w + x] * 255.0).to_int().to_u8())
+    image.Image(width: w, height: h, pixels: bytes.from_list(px))
 
 ## The most memory the program has held, in megabytes: Linux's own figure, and
 ## elsewhere `sampled`, the most `held_mb` gave after a frame.
@@ -349,6 +421,85 @@ fn main() ! render.RenderError
             scene.items[n].rough = 0.3 + 0.1 * (n % 6).to_float()
             if n % 4 == 0
                 scene.items[n].metal = 1.0
+    if extras.contains("skin") or extras.contains("skinfar")
+        # Every item wears skin (std.gfx3d.92): its close form everywhere
+        # with `skin`, its far form everywhere with `skinfar`.
+        scene.finishes = [gfx3d.Finish(
+            scatter: 0x99402a,
+            near: if extras.contains("skinfar") then 1.0e9 else 0.0,
+        )]
+        for n in 0..scene.items.len()
+            scene.items[n].finish = 0
+    if extras.contains("cloth") or extras.contains("clothfar")
+        # Every item wears cloth (std.gfx3d.102), close or far in the same way.
+        scene.finishes = [gfx3d.Finish(
+            sheen: 0xc0c8ff,
+            soak: if extras.contains("soak") then 0.8 else 0.0,
+            near: if extras.contains("clothfar") then 1.0e9 else 0.0,
+        )]
+        for n in 0..scene.items.len()
+            scene.items[n].finish = 0
+    if extras.contains("strands") or extras.contains("strandsfar")
+        # Every item shines as strands do (std.gfx3d.119).
+        scene.finishes = [gfx3d.Finish(
+            strand: 0.6,
+            near: if extras.contains("strandsfar") then 1.0e9 else 0.0,
+        )]
+        for n in 0..scene.items.len()
+            scene.items[n].finish = 0
+    # Hair before the camera (std.gfx3d.113): three sheets, placed in every
+    # frame; the first of them is item `hair_from`.
+    mut hair_from := -1
+    mut hair_many := 3
+    shines := extras.contains("hairshine")
+    if shines or extras.contains("hair") or extras.contains("hairplain")
+        flat := gfx3d.Mesh(
+            positions: [-0.7, -0.45, 0.0, 0.7, -0.45, 0.0, 0.7, 0.45, 0.0, -0.7, 0.45, 0.0],
+            normals: [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+            indices: [0, 1, 2, 0, 2, 3],
+            uvs: [0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+        )
+        sheet := r.add_mesh(if shines then flat.combed() else flat)
+        scene.finishes = [gfx3d.Finish(
+            fringe: if extras.contains("hairplain") then 0.0 else 1.0,
+            strand: if shines then 0.6 else 0.0,
+            near: 0.0,
+        )]
+        hair_from = scene.items.len()
+        for k in 0..3
+            scene.items.push(gfx3d.Instance(
+                mesh: sheet,
+                at: gfx3d.v3(0.0, 0.0, 0.0),
+                color: 0xffffff,
+                texture: r.add_texture(strands(k + 1, 512, 256, 46 + 6 * k)),
+                cutoff: 0.5,
+                rough: 0.5,
+                finish: 0,
+                casts: false,
+            ))
+    if extras.contains("paint") or extras.contains("paintdrops") or extras.contains("weave")
+        scene.finishes = [gfx3d.Finish(
+            beads: if extras.contains("paintdrops") then 87.0 else 0.0,
+            fine: if extras.contains("weave") then 0.8 else 0.0,
+            fine_tile: 40.0,
+            near: 0.0,
+        )]
+        hair_from = scene.items.len()
+        hair_many = 1
+        scene.items.push(gfx3d.Instance(
+            mesh: r.add_mesh(gfx3d.Mesh(
+                positions: [-0.35, -0.17, 0.0, 0.35, -0.17, 0.0, 0.35, 0.17, 0.0, -0.35, 0.17, 0.0],
+                normals: [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+                indices: [0, 1, 2, 0, 2, 3],
+                uvs: [0.0, 0.486, 1.0, 0.486, 1.0, 0.0, 0.0, 0.0],
+            )),
+            at: gfx3d.v3(0.0, 0.0, 0.0),
+            color: 0x7a1016,
+            rough: 0.25,
+            fine: if extras.contains("weave") then r.add_texture(woven(128)) else none,
+            finish: 0,
+            casts: false,
+        ))
     if extras.contains("lampshadows")
         scene.light.shadows = true
         scene.light.lamp_shadows = 4
@@ -442,6 +593,28 @@ fn main() ! render.RenderError
                     if k % 4 == 0
                         scene.light.points[k].at.x += 0.4
                             * (f.to_float() * 0.37 + k.to_float()).sin()
+            if hair_from >= 0
+                # The sheets face the camera, 0.55 m before it and 2 cm apart.
+                ahead := target.minus(eye).unit()
+                for k in 0..hair_many
+                    n := hair_from + k
+                    scene.items[n].at = eye.plus(ahead.times(0.59 - 0.02 * k.to_float()))
+                    # Whichever way round the turns go, the sheet's own z
+                    # is to lie along the sight.
+                    mut best := 0.0
+                    for way in 0..4
+                        turn := ahead.x.atan2(ahead.z) * (if way % 2 == 0 then 1.0 else -1.0)
+                        pitch := ahead.y.atan2((ahead.x * ahead.x + ahead.z * ahead.z).sqrt())
+                            * (if way < 2 then 1.0 else -1.0)
+                        mut tried := scene.items[n]
+                        tried.turn = turn
+                        tried.pitch = pitch
+                        m := tried.model().m
+                        along := (m[8] * ahead.x + m[9] * ahead.y + m[10] * ahead.z).abs()
+                        if along > best
+                            best = along
+                            scene.items[n].turn = turn
+                            scene.items[n].pitch = pitch
             # As a game does: the scene is kept, and only its camera moves.
             scene.camera = gfx3d.camera(eye, target, 60.0, w.to_float() / h.to_float())
             spent := frame(mut r, scene, w, h, dst)?
