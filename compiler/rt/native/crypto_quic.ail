@@ -4,7 +4,7 @@
 ## The packet protection pieces of QUIC (RFC 9001 section 5) in `std.crypto`
 ## (std.crypto.12-15, ADR 1504, ADR 1672), over the TLS primitives: an AEAD with the
 ## caller's nonce (`aead_seal`, `aead_open`), the header protection mask
-## (`hp_mask`) and HKDF with the TLS 1.3 label (`hkdf_extract`,
+## (`hp_mask`), both on a whole packet (`quic_seal`), and HKDF with the TLS 1.3 label (`hkdf_extract`,
 ## `hkdf_expand_label`); `aead_key` expands an AES key once for many calls. A suite is named as TLS 1.3 names it; a hash is
 ## "sha256" or "sha384". A wrong name or length is the program's mistake and
 ## traps with the rule.
@@ -134,7 +134,10 @@ fn crypto_hp_mask(suite str, key str, sample str) str
     k := cq_suite(suite, "std.crypto.13")
     ak := cq_schedule(k, key, "std.crypto.13", "hp_mask")
     cq_need("std.crypto.13", "hp_mask", "sample", sample, 16)
-    s := cq_data(sample)
+    crypto_bytes_of(cq_mask(k, ak, cq_data(sample)), 5)
+
+## The header protection mask of suite `k` for the 16 bytes at `s`, in this thread's scratch.
+fn cq_mask(k int, ak int, s int) int
     out := os_scratch(OS_AES + AT_HP)
     if k == 3
         st := alloc_raw(128, KIND_BYTES)
@@ -142,7 +145,62 @@ fn crypto_hp_mask(suite str, key str, sample str) str
         chacha_block(ak, tls_le32(s), s + 4, out, st, x)
     else
         aes_blocks(ak, s, 16, out, aes_scratch(ak))
-    crypto_bytes_of(out, 5)
+    out
+
+## std.crypto.13: `crypto.quic_seal(suite, key, hp_key, nonce, head, pn_len, parts)`, a whole
+## protected packet: `head`, `parts` sealed behind it with `head` as the associated data, and
+## then the mask on `head`'s first byte and on its last `pn_len` bytes, the packet number. The
+## parts are copied once, to where they are encrypted.
+fn crypto_quic_seal(
+    suite str,
+    key str,
+    hp str,
+    nonce str,
+    head str,
+    pn_len int,
+    parts List[int],
+) str
+    rule := "std.crypto.13"
+    k := cq_suite(suite, rule)
+    ak := cq_schedule(k, key, rule, "quic_seal")
+    hk := cq_schedule(k, hp, rule, "quic_seal")
+    cq_need(rule, "quic_seal", "nonce", nonce, 12)
+    hn := cq_len(head)
+    if pn_len < 1 or pn_len > 4 or hn <= pn_len
+        cq_trap(
+            rule,
+            "`quic_seal` needs a packet number of 1 to 4 bytes at the end of the header, not {pn_len} of {hn}",
+        )
+    q := list_addr(parts)
+    items := load64(q + 16)
+    mut n := 0
+    for i in 0..load64(q)
+        n += load64(load64(items + 8 * i))
+    if n < 4 - pn_len
+        cq_trap(
+            rule,
+            "`quic_seal` needs at least {4 - pn_len} bytes to seal, not {n}: pad the packet",
+        )
+    r := str_new(hn + n + 16, hn + n + 16)
+    out := r + 16
+    copy_bytes(out, cq_data(head), hn)
+    body := out + hn
+    mut at := body
+    for i in 0..load64(q)
+        e := load64(items + 8 * i)
+        copy_bytes(at, e + 16, load64(e))
+        at += load64(e)
+    if k == 3
+        chacha_seal(ak, cq_data(nonce), cq_data(head), hn, body, n, body)
+    else
+        aes_gcm_seal(ak, cq_data(nonce), cq_data(head), hn, body, n, body)
+    pn := body - pn_len
+    m := cq_mask(k, hk, pn + 4)
+    low := if load8(out) >= 128 then 15 else 31
+    store8(out, load8(out).bit_xor(load8(m).bit_and(low)))
+    for i in 0..pn_len
+        store8(pn + i, load8(pn + i).bit_xor(load8(m + 1 + i)))
+    str_at(r)
 
 ## The hash length of "sha256" (32) or "sha384" (48); any other name traps.
 fn cq_hash(h str) int

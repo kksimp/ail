@@ -270,11 +270,14 @@ fn Lower.lower_std_call(mut self, m str, name str, npos ast.Pos, args List[ast.A
         a := args[k]
         if a.label != none or a.mutable
             return unsupported(npos, "this call of `{m}.{name}`")
-        mut v := lower_value(a.value, sig.params[k])?
+        # std.crypto.13: the runtime reads `quic_seal`'s `parts` as the addresses of its elements.
+        want := if m == "crypto"
+            and sig.params[k] == Ty.List(Ty.Int) then Ty.List(Ty.Bytes) else sig.params[k]
+        mut v := lower_value(a.value, want)?
         # `bytes` has a `str`'s layout (native-abi.md §2): `hash.sha256(b"abc")` hashes it as is.
         if v.ty == Ty.Bytes and sig.params[k] == Ty.Str
             v = Val(id: op("copy", [v.id], Ty.Str), ty: Ty.Str)
-        vs.push(convert(v, sig.params[k], expr_pos(a.value)))
+        vs.push(convert(v, want, expr_pos(a.value)))
     if m == "random" and name == "int"
         ok := check_branch(op("le", [vs[0], vs[1]], Ty.Bool))
         trap_open("std.random.2", npos)
