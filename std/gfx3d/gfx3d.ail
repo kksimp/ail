@@ -281,6 +281,11 @@ pub struct Mesh
     ## How far each vertex of a mesh with `sway` shakes in the wind, 0 for
     ## bark: 0.02 suits leaves (std.gfx3d.118). Empty, nothing shakes.
     pub flutter List[float] = []
+    ## The way strands of hair run at each vertex, from root to tip, as the x,
+    ## y and z of a direction in the mesh's space (std.gfx3d.119); empty for
+    ## none. `combed` works them out. They stand in the place of `colors`: a
+    ## mesh with both is drawn with its colors.
+    pub strands List[float] = []
     ## A box that lies wholly inside the solid part of the mesh, as its low x,
     ## y and z and then its high ones, or empty for none: an item in view that
     ## stands wholly behind such a box is not drawn (std.gfx3d.78). Nothing may
@@ -349,12 +354,15 @@ fn Mesh.flutter_level(self, v int) int
         return 0
     (self.flutter[v].abs() / FLUTTER_STEP + 0.5).floor().to_int().min(255)
 
-## The mesh's colors as a GPU's buffer holds them.
+## The mesh's colors as a GPU's buffer holds them, or the way its strands run
+## with `STRAND_WAY` added.
 pub fn Mesh.tints(self) List[float]
     tinted := self.colors.len() == self.positions.len()
     stemmed := self.stemmed()
     if tinted and not stemmed
         return self.colors
+    if self.runs() and not stemmed
+        return [n + STRAND_WAY for n in self.strands]
     [self.tint(i, tinted, stemmed) for i in 0..self.vertex_count() * 3]
 
 pub fn Mesh.skinned(self) bool
@@ -379,6 +387,8 @@ pub fn Mesh.posed(self, pose List[Mat4]) Mesh
         return self
     mut positions := List[float]()
     mut normals := List[float]()
+    mut strands := List[float]()
+    runs := self.runs()
     mut m := [0.0 for _ in 0..16]
     for i in 0..self.vertex_count()
         for k in 0..16
@@ -411,13 +421,91 @@ pub fn Mesh.posed(self, pose List[Mat4]) Mesh
             m[2] * a + m[6] * b + m[10] * c,
         ).unit()
         normals.extend([n.x, n.y, n.z])
+        if runs
+            d := self.strands[i * 3]
+            e := self.strands[i * 3 + 1]
+            f := self.strands[i * 3 + 2]
+            t := v3(
+                m[0] * d + m[4] * e + m[8] * f,
+                m[1] * d + m[5] * e + m[9] * f,
+                m[2] * d + m[6] * e + m[10] * f,
+            ).unit()
+            strands.extend([t.x, t.y, t.z])
     Mesh(
         positions: positions,
         normals: normals,
         indices: self.indices,
         uvs: self.uvs,
         colors: self.colors,
+        strands: strands,
     )
+
+## What a vertex shader finds added to each number of a direction: no color is as
+## large, so a shader tells the two apart.
+pub STRAND_WAY := 16.0
+
+## The mesh with its `strands` worked out for the shine of hair
+## (std.gfx3d.119): at each vertex the mean of the ways its triangles' picture
+## runs down, the larger triangles counting more, so that the shine goes
+## smoothly over the triangles that share vertices. Call it once, when the
+## mesh is made and before `prepared`. A mesh with no `uvs`, or with `colors`,
+## comes back as it was.
+pub fn Mesh.combed(self) Mesh
+    limit := self.vertex_count()
+    if self.uvs.len() != limit * 2 or self.colors.len() != 0
+        return self
+    mut ways := [0.0 for _ in 0..limit * 3]
+    mut e := [0.0 for _ in 0..3]
+    for t in 0..self.indices.len() / 3
+        a := self.indices[t * 3]
+        b := self.indices[t * 3 + 1]
+        c := self.indices[t * 3 + 2]
+        if a.min(b).min(c) < 0 or a.max(b).max(c) >= limit
+            continue
+        du := self.uvs[b * 2] - self.uvs[a * 2]
+        dv := self.uvs[b * 2 + 1] - self.uvs[a * 2 + 1]
+        eu := self.uvs[c * 2] - self.uvs[a * 2]
+        ev := self.uvs[c * 2 + 1] - self.uvs[a * 2 + 1]
+        side := du * ev - eu * dv
+        if side == 0.0
+            continue
+        ab := v3(
+            self.positions[b * 3] - self.positions[a * 3],
+            self.positions[b * 3 + 1] - self.positions[a * 3 + 1],
+            self.positions[b * 3 + 2] - self.positions[a * 3 + 2],
+        )
+        ac := v3(
+            self.positions[c * 3] - self.positions[a * 3],
+            self.positions[c * 3 + 1] - self.positions[a * 3 + 1],
+            self.positions[c * 3 + 2] - self.positions[a * 3 + 2],
+        )
+        down := ac.times(du).minus(ab.times(eu)).times(if side < 0.0 then -1.0 else 1.0)
+        long := down.length()
+        if long <= 0.0
+            continue
+        way := down.times(ab.cross(ac).length() / long)
+        e[0] = way.x
+        e[1] = way.y
+        e[2] = way.z
+        for v in 0..3
+            for k in 0..3
+                ways[self.indices[t * 3 + v] * 3 + k] += e[k]
+    for v in 0..limit
+        way := v3(ways[v * 3], ways[v * 3 + 1], ways[v * 3 + 2])
+        long := way.length()
+        if long > 0.0
+            ways[v * 3] = way.x / long
+            ways[v * 3 + 1] = way.y / long
+            ways[v * 3 + 2] = way.z / long
+    mut out := self
+    out.strands = ways
+    out
+
+## Whether the mesh says how strands run over it, and has no colors.
+pub fn Mesh.runs(self) bool
+    self.strands.len() != 0
+        and self.strands.len() == self.positions.len()
+        and self.colors.len() != self.positions.len()
 
 ## A box around wherever `pose` can take a mesh that lies between `low` and
 ## `high`: a blend of joints stays inside what each joint alone reaches.
@@ -1914,6 +2002,9 @@ pub EXTRA_LAWN := 4194304
 
 ## Some item has a finish (std.gfx3d.89).
 pub EXTRA_FINISH := 131072
+## Some finish has the shine of strands (std.gfx3d.119): only with
+## `EXTRA_FINISH`.
+pub EXTRA_STRAND := 16777216
 
 ## A grade with `Tone.AgX` or `Tone.Neutral` (std.gfx3d.100).
 pub EXTRA_CURVES := 8388608
@@ -2008,6 +2099,8 @@ pub fn Scene.lit_extras(self, uses int? = none) int
         out += EXTRA_LAWN
     if (found & ITEMS_FINISH) != 0
         out += EXTRA_FINISH
+        if self.stranded()
+            out += EXTRA_STRAND
     if self.watery()
         out += EXTRA_WATER
     if self.clouded()
@@ -3233,6 +3326,16 @@ pub struct Finish
     ## as see-through as its picture's alpha is under the cutoff. For the
     ## item's `finish`, not its `finish_over`.
     pub fringe float = 0.0
+    ## Hair (std.gfx3d.119): how strong the shine across the strands is, from
+    ## 0, none, to 1. The strands run down the item's picture, their roots at
+    ## its top; `Mesh.combed` makes the shine go smoothly over bent strips.
+    ## Two bands, a white one and over it a wider one in the hair's
+    ## own color. The green of the item's `roughness` picture moves both along
+    ## the strand, 0.5 not at all, so that strands need not shine in one line,
+    ## and its alpha says how much shine is there. 0.45 is a good start.
+    pub strand float = 0.0
+    ## How wide those bands are: from 0.2, a thin line, to 1, all over.
+    pub strand_rough float = 0.4
 
 pub MAX_FINISHES := 8
 
@@ -3296,6 +3399,77 @@ pub fn sheen_in(table List[Finish], item Instance, red float, pixels float)(Vec3
             naps += sheen_nap(table[n].sheen_rough) * k
             shares += k
     (out, naps / shares.max(1.0e-6))
+
+## What `strand_light` takes for a `Finish.strand_rough`, which counts as
+## from 0.2 to 1 (std.gfx3d.119): how often the band's sine is multiplied.
+pub fn strand_power(rough float) float
+    q := rough.max(0.2).min(1.0)
+    (2.0 / (q * q * q * q) - 1.0).max(1.0)
+
+## How far the white band and the band of the hair's own color are tipped
+## along the strand (std.gfx3d.119): the white one towards the ends.
+pub STRAND_WHITE := 0.1
+pub STRAND_OWN := -0.18
+## The share of a light the middle of each gives back, the second times the
+## hair's own color.
+pub STRAND_WHITE_SHARE := 0.2
+pub STRAND_OWN_SHARE := 2.0
+
+## How far the green of the roughness picture tips both (std.gfx3d.119).
+pub fn strand_turn(green float) float
+    (green - 0.5) * 0.4
+
+## The shares of a light that strands of hair send to the eye
+## (std.gfx3d.119), in the light's color and in the hair's own, for a
+## `strand_power`: `nl`, `nh` and `th` are the cosines between the normal and
+## the light, and between the direction halfway from the light to the eye and
+## the normal and the strand, which is square to the normal and runs to the
+## hair's ends. A strand shines most where that direction is square to it
+## (Kajiya and Kay, "Rendering Fur with Three Dimensional Textures", 1989),
+## as two bands (Scheuermann, "Practical Real-Time Hair Rendering and
+## Shading", 2004). `turn` tips both further towards the ends.
+pub fn strand_light(power float, turn float, nl float, nh float, th float)(float, float)
+    if nl <= 0.0
+        return (0.0, 0.0)
+    k := (nl * 4.0).min(1.0) * (0.25 + 0.75 * nl)
+    (k * STRAND_WHITE_SHARE * strand_band(power, STRAND_WHITE + turn, nh, th), k * STRAND_OWN_SHARE * strand_band(power * 0.25, STRAND_OWN + turn, nh, th))
+
+## How much of the band in its own color hair keeps whose brightest channel
+## is `c`, from 0 to 1 (std.gfx3d.119): nearly all when it is dark. Fair hair
+## gives most of the light back already, and would shine white all over.
+pub fn strand_kept(c float) float
+    at := c.max(0.0).min(1.0)
+    left := 1.0 - at * at
+    left * left
+
+fn strand_band(power float, tip float, nh float, th float) float
+    along := th + tip * nh
+    (1.0 - along * along / (1.0 + tip * tip)).max(0.0001).pow(power * 0.5)
+
+## How strong the shine of strands is at a place of `item`, and its
+## `strand_power` there (std.gfx3d.119), by the item's finishes as `skin_in`
+## has them.
+pub fn strand_in(table List[Finish], item Instance, red float, pixels float)(float, float)
+    most := table.len().min(MAX_FINISHES)
+    low, high := finish_mask(red)
+    mut much := 0.0
+    mut powers := 0.0
+    if n := finish_held(item.finish, most)
+        k := low * finish_share(pixels, table[n].near) * table[n].strand.max(0.0).min(1.0)
+        much += k
+        powers += strand_power(table[n].strand_rough) * k
+    if n := finish_held(item.finish_over, most)
+        k := high * finish_share(pixels, table[n].near) * table[n].strand.max(0.0).min(1.0)
+        much += k
+        powers += strand_power(table[n].strand_rough) * k
+    (much, powers / much.max(1.0e-6))
+
+## Whether some finish of the scene has a `strand`.
+pub fn Scene.stranded(self) bool
+    for i in 0..self.finishes.len().min(MAX_FINISHES)
+        if self.finishes[i].strand > 0.0
+            return true
+    false
 
 ## How much of the soft edge of item `n`'s cut-out is drawn (std.gfx3d.113),
 ## before how close it is counts: the `fringe` of its `finish`, and 0 for an
@@ -3430,8 +3604,9 @@ fn scatter_of(finish Finish, share float, pixels float) Vec3
 
 ## What the shaders read of the finishes (std.gfx3d.89): for each of
 ## `MAX_FINISHES`, `FINISH_FLOATS` floats: its `scatter` as three floats
-## from 0 to 1, its `near`, its `thick`, three that are 0, its `sheen` as
-## three floats and its `sheen_nap` (0 with no sheen).
+## from 0 to 1, its `near`, its `thick`, its `fringe`, its `strand` and its
+## `strand_power`, its `sheen` as three floats and its `sheen_nap` (0 with no
+## sheen).
 pub fn Scene.finish_block(self) List[float]
     mut out := [0.0 for _ in 0..MAX_FINISHES * FINISH_FLOATS]
     for i in 0..self.finishes.len().min(MAX_FINISHES)
@@ -3444,6 +3619,8 @@ pub fn Scene.finish_block(self) List[float]
         out[o + 3] = finish.near.max(1.0e-6)
         out[o + 4] = finish.thick.max(0.0)
         out[o + 5] = finish.fringe.max(0.0).min(1.0)
+        out[o + 6] = finish.strand.max(0.0).min(1.0)
+        out[o + 7] = strand_power(finish.strand_rough)
         if finish.sheen != 0
             out[o + 8] = (finish.sheen / 65536 % 256).to_float() / 255.0
             out[o + 9] = (finish.sheen / 256 % 256).to_float() / 255.0
@@ -4922,6 +5099,7 @@ fn Mesh.sizes(self) List[int]
         self.weights.len(),
         self.colors.len(),
         self.sway.len(),
+        self.strands.len(),
     ]
 
 ## `mesh` with its GPU buffer's bytes written (std.gfx3d.75), which is most of
@@ -5018,6 +5196,8 @@ pub fn feed(mesh Mesh, form MeshShape, mut cur MeshFeed, mut out List[u8], room 
                 out.push_f32s_le([mesh.tint(i, form.tinted, true).to_f32() for i in from..to])
             elif form.tinted
                 out.push_f32s_le([mesh.colors[i].to_f32() for i in from..to])
+            elif mesh.runs()
+                out.push_f32s_le([(mesh.strands[i] + STRAND_WAY).to_f32() for i in from..to])
             else
                 out.push_f32s_le([1.0.to_f32() for _ in from..to])
             cur.at = to

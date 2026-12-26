@@ -65,8 +65,24 @@ fn corner(
             mesh.colors[i * 3],
             mesh.colors[i * 3 + 1],
             mesh.colors[i * 3 + 2],
-        ) else gfx3d.v3(1.0, 1.0, 1.0),
+        ) elif mesh.runs() then turned_way(model, mesh, i) else gfx3d.v3(1.0, 1.0, 1.0),
     )
+
+## The way strands run at vertex `i` in the world, `gfx3d.STRAND_WAY` added
+## (std.gfx3d.119).
+fn turned_way(model gfx3d.Mat4, mesh gfx3d.Mesh, i int) gfx3d.Vec3
+    x := mesh.strands[i * 3]
+    y := mesh.strands[i * 3 + 1]
+    z := mesh.strands[i * 3 + 2]
+    m := model.m
+    way := gfx3d
+        .v3(
+            m[0] * x + m[4] * y + m[8] * z,
+            m[1] * x + m[5] * y + m[9] * z,
+            m[2] * x + m[6] * y + m[10] * z,
+        )
+        .unit()
+    way.plus(gfx3d.v3(gfx3d.STRAND_WAY, gfx3d.STRAND_WAY, gfx3d.STRAND_WAY))
 
 ## The mesh to draw for `item` and the matrix that places it: for one the wind
 ## sways, its points already in the world (std.gfx3d.42).
@@ -333,6 +349,7 @@ fn lamps(
     sunk float = 0.0,
     sheen (float, float, float) = (0.0, 0.0, 0.0),
     nap float = 0.0,
+    hair Strands? = none,
 )(gfx3d.Vec3, gfx3d.Vec3, gfx3d.Vec3)
     # Skin (std.gfx3d.92): how far past the edge of a lamp's shadow its
     # light still falls.
@@ -412,6 +429,12 @@ fn lamps(
                 color.y * sheen.1 * shone,
                 color.z * sheen.2 * shone,
             ))
+        if strands := hair
+            # The shine of strands (std.gfx3d.119): the band in the hair's
+            # own color counts as light on it.
+            white, own := strands.shares(n, l, sight)
+            mirrored = mirrored.plus(color.times(white))
+            lit = lit.plus(color.times(own))
         if gloss < 0.0
             own, plain := material_highlight(n, l, sight, -1.0 - gloss)
             tinted = tinted.plus(color.times(own))
@@ -513,6 +536,7 @@ fn shade(
     level bool = false,
     clouds List[float] = [],
     cloudy gfx3d.Texture? = none,
+    hair Strands? = none,
 )(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
     # Light on the far side comes through by the item's `through` (std.gfx3d.55).
@@ -614,6 +638,7 @@ fn shade(
         and wetness <= 0.0
         and light.bounce <= 0.0
         and sheen.0 + sheen.1 + sheen.2 <= 0.0
+        and hair == none
         if keep := lawn
             return (byte_of(r * lit.x * keep.x), byte_of(g * lit.y * keep.y), byte_of(b * lit.z * keep.z))
         return (byte_of(r * lit.x), byte_of(g * lit.y), byte_of(b * lit.z))
@@ -656,7 +681,7 @@ fn shade(
     r = r * left * (1.0 - metal)
     g = g * left * (1.0 - metal)
     b = b * left * (1.0 - metal)
-    added, mut mirrored, mut tinted := lamps(
+    mut added, mut mirrored, mut tinted := lamps(
         light.points,
         glint,
         polish,
@@ -672,6 +697,7 @@ fn shade(
         sunk: sunk,
         sheen: sheen,
         nap: nap,
+        hair: hair,
     )
     if material or (light.mirror > 0.0 and glint > 0.0)
         # The sky's light, mirrored (std.gfx3d.48). A material mirrors it
@@ -768,6 +794,14 @@ fn shade(
             sun.y * sheen.1 * shone,
             sun.z * sheen.2 * shone,
         ))
+    if strands := hair
+        # The shine of strands in the sun (std.gfx3d.119), as shadowed as its
+        # light.
+        if lambert > 0.0 and facing > 0.0
+            toward := gfx3d.v3(0.0 - light.dir.x, 0.0 - light.dir.y, 0.0 - light.dir.z)
+            white, own := strands.shares(unit, toward, sight)
+            mirrored = mirrored.plus(sun.times(lambert / facing * white))
+            added = added.plus(sun.times(lambert / facing * own))
     mirrored = mirrored.plus(gfx3d.v3(head_r * tinted.x, head_g * tinted.y, head_b * tinted.z))
     # The surroundings' light from where the surface faces (std.gfx3d.60), in
     # linear light under a grade.
@@ -1324,7 +1358,10 @@ fn fill_triangle(
             if ground := maps.layers
                 tint = mixed(ground, maps.weights, maps.tile, a, b, c, area, cx, cy)
             own := a.c.times(pa).plus(b.c.times(pb)).plus(c.c.times(pc)).times(1.0 / (pa + pb + pc))
-            tint = gfx3d.v3(tint.x * own.x, tint.y * own.y, tint.z * own.z)
+            # The way strands run stands in the place of a color (std.gfx3d.119).
+            runs := own.x > gfx3d.STRAND_WAY * 0.5
+            if not runs
+                tint = gfx3d.v3(tint.x * own.x, tint.y * own.y, tint.z * own.z)
             # A cut-out seen from behind is lit on that side, and a veil.
             mut normal := if (item.cutoff > 0.0 or veil != none)
                 and not item.keep_normal
@@ -1337,6 +1374,9 @@ fn fill_triangle(
             # The red of the roughness map: where the item's finishes are
             # (std.gfx3d.89).
             mut red := 0.0
+            mut lying := 0.5
+            # Its alpha: how much of a strand's shine is there (std.gfx3d.119).
+            mut shiny := 1.0
             if item.material()
                 # A material (std.gfx3d.81): its metal, and its roughness as
                 # -1 - rough; the map's green scales the roughness and its
@@ -1348,10 +1388,12 @@ fn fill_triangle(
                     shine = item.metalled() * held.z
                     gloss = -1.0 - item.roughed() * held.y
                     red = held.x
+                    lying = held.y
             elif rough := maps.roughness
                 held := textured(rough, a, b, c, area, cx, cy)
                 smooth := 1.0 - held.y
                 red = held.x
+                lying = held.y
                 shine = item.shine * smooth
                 gloss = 1.0 + (item.gloss - 1.0) * smooth
             mut at_world := gfx3d.v3(0.0, 0.0, 0.0)
@@ -1379,6 +1421,8 @@ fn fill_triangle(
             mut sunk := 0.0
             mut sheen := (0.0, 0.0, 0.0)
             mut nap := 0.0
+            mut combed := 0.0
+            mut strand_powered := 1.0
             if finishes.len() > 0 and (item.finish != none or item.finish_over != none)
                 if eye := camera.eye()
                     far := at_world.minus(eye).length().max(gfx3d.DETAIL_NEAREST)
@@ -1388,6 +1432,13 @@ fn fill_triangle(
                     shine_of, napped := gfx3d.sheen_in(finishes, item, red, detail / far)
                     sheen = (shine_of.x, shine_of.y, shine_of.z)
                     nap = napped
+                    much, power := gfx3d.strand_in(finishes, item, red, detail / far)
+                    if much > 0.0
+                        if rough := maps.roughness
+                            u, v, level := placed(rough, a, b, c, area, cx, cy)
+                            shiny = sample_alpha(rough, u, v, level)
+                    combed = much * shiny
+                    strand_powered = power
             # Water's ripples turn its normal (std.gfx3d.69).
             if wet_one := veil
                 if wet_one.waves != 0.0 and wet_one.by_wind
@@ -1472,6 +1523,19 @@ fn fill_triangle(
                             gfx3d.ring_slope(at_world.x, at_world.z, knobs[0], drops.1),
                             drops.0 * ringed * keeps,
                         )
+            # The shine of strands (std.gfx3d.119).
+            hair := if combed > 0.0 then strands_at(
+                if runs then own.minus(gfx3d.v3(
+                    gfx3d.STRAND_WAY,
+                    gfx3d.STRAND_WAY,
+                    gfx3d.STRAND_WAY,
+                )) else maps.down,
+                normal.unit(),
+                combed,
+                strand_powered,
+                gfx3d.strand_turn(lying),
+                gfx3d.strand_kept(((item.color / 65536 % 256).to_float() * tint.x).max((item.color / 256 % 256).to_float() * tint.y).max((item.color % 256).to_float() * tint.z) / 255.0),
+            ) else none
             # What a graded frame adds in linear light; any other adds it after.
             mut given := gfx3d.v3(0.0, 0.0, 0.0)
             mut grain := 0.5
@@ -1563,6 +1627,7 @@ fn fill_triangle(
                 grain: grain,
                 clouds: clouds,
                 cloudy: cloudy,
+                hair: hair,
             )
             # A graded frame has added what the surface gives off already.
             if grade == none
@@ -1961,6 +2026,39 @@ fn bumped(maps Maps, n gfx3d.Vec3, texel gfx3d.Vec3) gfx3d.Vec3
     # how far it stands out.
     z := if texel.z == 0.0 then (1.0 - x * x - y * y).max(0.0).sqrt() else texel.z * 2.0 - 1.0
     right.times(x).plus(up.times(y)).plus(n.times(z)).unit()
+
+## The shine of strands at a place (std.gfx3d.119): how strong it is, its
+## `gfx3d.strand_power`, `gfx3d.strand_kept` and the way the strands run
+## there, square to the normal.
+struct Strands
+    much float
+    power float
+    turn float
+    kept float
+    along gfx3d.Vec3
+
+## Those of a place with the normal `n` whose strands run along `down`, and
+## none where that is nothing or straight out of the surface.
+fn strands_at(
+    down gfx3d.Vec3,
+    n gfx3d.Vec3,
+    much float,
+    power float,
+    turn float,
+    kept float,
+) Strands?
+    t := down.minus(n.times(n.dot(down)))
+    long := t.length()
+    if long <= 1.0e-20
+        return none
+    Strands(much: much, power: power, turn: turn, kept: kept, along: t.times(1.0 / long))
+
+## The shares of a light from `l` they send towards `sight`, in its color and
+## in the hair's own.
+fn Strands.shares(self, n gfx3d.Vec3, l gfx3d.Vec3, sight gfx3d.Vec3)(float, float)
+    h := l.plus(sight).unit()
+    white, own := gfx3d.strand_light(self.power, self.turn, n.dot(l), n.dot(h), self.along.dot(h))
+    (white * self.much, own * self.much * self.kept)
 
 ## The texture a handle names, if `textures` has it.
 fn picture_of(textures List[gfx3d.Texture], handle int?) gfx3d.Texture?

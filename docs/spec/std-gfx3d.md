@@ -2734,6 +2734,69 @@ fn main()
     print(gfx3d.fringe_share(hair, 0.75, 0.5, 400.0))
 ```
 
+**std.gfx3d.119** — The shine of strands, for hair. A finish (std.gfx3d.89)
+with a `strand`, from 0 to 1, adds to the material's own light what strands
+lying on the surface give back in two bands across them. The strands run down
+the item's picture, along `v`, from their roots at its top; on the surface
+their direction `t` is that of growing `v` with `u` kept, made square to the
+normal and of length 1, and where the picture's place does not change over the
+surface there is no such shine. Worked out like this it is one direction for a
+whole triangle, and the bands break at the triangles' edges. `Mesh.combed()`
+gives the mesh `strands`, a direction at every vertex, the mean of those of its
+triangles by their size; they turn with the mesh's joints and the item, and
+`t` is then what they come to between the vertices. Hair of bent strips wants
+it. `strands` stand where `colors` do for the shaders, so a mesh has one or the
+other: with `colors` they are not used and `combed` changes nothing. An item
+with no finish draws a mesh with `strands` as one without. For the sun and each lamp
+`strand_light(power, turn, nl, nh, th)` gives two shares, for the cosines `nl`
+between the normal and the light, `nh` between the normal and the direction
+halfway from the light to the eye, and `th` between `t` and that direction:
+`STRAND_WHITE_SHARE` (0.2) and `STRAND_OWN_SHARE` (2) times
+`min(4 * nl, 1) * (0.25 + 0.75 * nl)` times the band
+`(1 - (th + tip * nh)^2 / (1 + tip^2)) ^ (p / 2)`, and 0 where `nl` is not
+above 0. The first has the `tip` `STRAND_WHITE` (0.1), which moves it towards
+the ends, and `p` is `power`; the second `STRAND_OWN` (-0.18), towards the
+roots, and a quarter of `power`. `power` is
+`strand_power(Finish.strand_rough)`, `max(2 / r^4 - 1, 1)` with the roughness
+`r` (0.4 by default) kept from 0.2 to 1. `turn` is added to both tips:
+`strand_turn` of the green of the item's roughness picture, 0.4 times what it
+is over 0.5, and 0 with no such picture; a green that differs from strand to
+strand breaks up the bands. The surface gains the light's color times
+the first share as a highlight, and times the second as light on it, which
+the item's own color then tints. The second also counts by
+`strand_kept(c) = (1 - c^2)^2`, `c` being the largest channel of the item's
+color times its picture's, kept to 1: nearly all on dark hair, a fifth at 0.75,
+since fair hair gives most of the light back without it, and so one `strand`
+suits both. Both count by the alpha of the item's roughness picture, 1 with no
+such picture, which so says where the hair shines and how much from strand to
+strand; load a picture whose alpha varies with `renderer.add_weights`, whose
+smaller sizes are plain means. Both count by `strand`, by the finish's share
+of the place and by `finish_share` there (`strand_in`), so far away the surface
+is the plain material to the bit, and both are as shadowed as the light they
+come from. The sky and the surroundings add none. The item's own highlight
+stays: hair wants a high roughness or no shine. The three renderers draw the
+same picture. A `strand` of 0.45 with a `strand_rough` of 0.4 is a good start.
+*(ADR 1827)*
+
+```ail rules=std.gfx3d.119
+use std.gfx3d
+
+fn main()
+    power := gfx3d.strand_power(0.4)
+    # Halfway between light and eye is square to the strand, then along it.
+    print(gfx3d.strand_light(power, 0.0, 1.0, 1.0, 0.0).1 > 0.5)
+    print(gfx3d.strand_light(power, 0.0, 1.0, 0.0, 1.0).1 < 0.01)
+    # Its own color is strongest nearer the roots, the white nearer the ends.
+    to_ends := gfx3d.strand_light(power, 0.0, 1.0, 0.995, -0.1)
+    to_roots := gfx3d.strand_light(power, 0.0, 1.0, 0.984, 0.177)
+    print(to_ends.0 > to_roots.0)
+    print(to_roots.1 > to_ends.1)
+    # Fair hair keeps little of the second.
+    print("{gfx3d.strand_kept(0.1) > 0.9} {gfx3d.strand_kept(0.8) < 0.2}")
+    hair := gfx3d.Finish(fringe: 1.0, strand: 0.45, strand_rough: 0.4)
+    print(hair.strand)
+```
+
 ```ail rules=std.gfx3d.88
 use std.gfx3d
 
