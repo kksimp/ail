@@ -6094,25 +6094,25 @@ pub fn Scene.plan_kept_into(
         plan.records.reserve((casters.len() + seen.len()) * INSTANCE_BYTES)
         # Which cells of items lie beside each nearer square (std.gfx3d.96).
         beside := if rects.len() > 0 then self.cells_outside(held, rects) else List[bool]()
-        for batch in self.batches(casters, joints: joints, map: true)
+        # By number, so that no batch's list of items is copied.
+        mut drawn := self.batches(casters, joints: joints, map: true)
+        for at in 0..drawn.len()
             mut near0 := -1
             mut near1 := -1
             mut near2 := -1
-            mut sorted := batch
             if rects.len() > 0
-                items, a, b, c := self.by_square(
-                    batch.items,
+                a, b, c := self.by_square(
+                    mut drawn[at].items,
                     held.reach,
                     held.cell_of,
                     beside,
                     rects,
                 )
-                sorted.items = items
                 near0 = a
                 near1 = b
                 near2 = c
             mut run := self.run_kept(
-                sorted,
+                drawn[at],
                 joints,
                 mut plan.records,
                 mut plan.joints,
@@ -6124,7 +6124,7 @@ pub fn Scene.plan_kept_into(
             run.near2 = near2
             plan.map.push(run)
             if q := under
-                plan.rain_from(run, sorted.items, held, q.matrix)
+                plan.rain_from(run, drawn[at].items, held, q.matrix)
         # Each lamp that casts shadows draws what is within its reach
         # (std.gfx3d.58), as `plan` does; `ordered` is `lamps_in_order`. Of a
         # lamp in `lamps_held` the renderer still has the squares, from a
@@ -6202,54 +6202,70 @@ fn Scene.cells_outside(self, placed Places, rects List[float]) List[bool]
         out.extend(placed.cells_beside(side, up, mid, half))
     out
 
-## `items` with those over the nearest square of `rects` first, then those
-## over the next, and so on, each group in its order, and how many of them the
-## first one, two and three squares draw (-1 for a square there is not).
-## `spans` is `Places.reach`, `beside` is `cells_outside`.
+## Puts those of `items` over the nearest square of `rects` first, then those
+## over the next, and so on, each group in its order, and returns how many of
+## them the first one, two and three squares draw (-1 for a square there is
+## not). `spans` is `Places.reach`, `beside` is `cells_outside`. Items already
+## in that order, as most are, are left as they are and nothing is allocated.
 fn Scene.by_square(
     self,
-    items List[int],
+    mut items List[int],
     spans List[float],
     cell_of List[int],
     beside List[bool],
     rects List[float],
-)(List[int], int, int, int)
+)(int, int, int)
     steps := rects.len() / 4
     cells := if steps > 0 then beside.len() / steps else 0
-    mut of := List[int]()
-    of.reserve(items.len())
-    mut counts := [0, 0, 0, 0]
+    mut near0 := 0
+    mut near1 := 0
+    mut near2 := 0
     mut ordered := true
     mut last := 0
-    for n in items
-        r := n * 6
-        mut found := steps
-        for k in 0..steps
-            if cells > 0 and beside[k * cells + cell_of[n]]
-                continue
-            if spans[r] <= rects[k * 4 + 1]
-                and spans[r + 3] >= rects[k * 4]
-                and spans[r + 1] <= rects[k * 4 + 3]
-                and spans[r + 4] >= rects[k * 4 + 2]
-                found = k
-                break
-        of.push(found)
-        counts[found] += 1
+    for i in 0..items.len()
+        found := square_of(items[i], spans, cell_of, beside, cells, rects)
+        if found == 0
+            near0 += 1
+        elif found == 1
+            near1 += 1
+        elif found == 2
+            near2 += 1
         if found < last
             ordered = false
         last = found
-    near0 := counts[0]
-    near1 := if steps > 1 then near0 + counts[1] else -1
-    near2 := if steps > 2 then near0 + counts[1] + counts[2] else -1
-    if ordered
-        return (items, near0, near1, near2)
-    mut at := [0, near0, near0 + counts[1], near0 + counts[1] + counts[2]]
-    mut out := [0 for _ in 0..items.len()]
-    for i in 0..items.len()
-        k := of[i]
-        out[at[k]] = items[i]
-        at[k] += 1
-    (out, near0, near1, near2)
+    near1 += near0
+    near2 += near1
+    if not ordered
+        mut out := [0 for _ in 0..items.len()]
+        mut at := [0, near0, near1, near2]
+        for i in 0..items.len()
+            k := square_of(items[i], spans, cell_of, beside, cells, rects)
+            out[at[k]] = items[i]
+            at[k] += 1
+        items = out
+    (near0, if steps > 1 then near1 else -1, if steps > 2 then near2 else -1)
+
+## The first of the squares of `rects` that caster `n` reaches, their number
+## for none.
+fn square_of(
+    n int,
+    spans List[float],
+    cell_of List[int],
+    beside List[bool],
+    cells int,
+    rects List[float],
+) int
+    r := n * 6
+    steps := rects.len() / 4
+    for k in 0..steps
+        if cells > 0 and beside[k * cells + cell_of[n]]
+            continue
+        if spans[r] <= rects[k * 4 + 1]
+            and spans[r + 3] >= rects[k * 4]
+            and spans[r + 1] <= rects[k * 4 + 3]
+            and spans[r + 4] >= rects[k * 4 + 2]
+            return k
+    steps
 
 ## For a renderer's clocks: how many casters and triangles each of the sun's
 ## `squares` squares of the shadow map draws of `plan`. `indices` holds the
