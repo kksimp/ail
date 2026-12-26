@@ -6749,43 +6749,50 @@ pub fn Scene.grass_far(self, field Grass) Vec3
 ## stand side by side in a grid of their own each get their cells. A side
 ## of 0 says no field changes its ground.
 pub fn Scene.lawn_grid(self, grounds List[Ground])(float, float, float, List[int])
+    # Each field that takes part and its square's side, read once: a ground
+    # is not copied for every cell.
+    mut which := List[int]()
+    mut sides := List[float]()
     mut cell := 0.0
-    mut first := -1
-    for f, field in self.grass.enumerate()
-        if f >= GRASS_FIELDS or field.floor <= 0.0 or field.blades() == 0
+    for f in 0..self.grass.len().min(GRASS_FIELDS)
+        at := self.grass[f].ground
+        if self.grass[f].floor <= 0.0
+            or self.grass[f].blades() == 0
+            or at < 0
+            or at >= grounds.len()
             continue
-        if field.ground < 0 or field.ground >= grounds.len() or grounds[field.ground].tiles == 0
+        size := grounds[at].size
+        if size <= 0.0
             continue
-        size := grounds[field.ground].size
-        if first < 0 or size < cell
+        if which.len() == 0 or size < cell
             cell = size
-        if first < 0
-            first = f
+        which.push(f)
+        sides.push(size)
     mut cells := [0 for _ in 0..GRASS_GRID * GRASS_GRID]
-    if first < 0
+    if which.len() == 0
         return (0.0, 0.0, 0.0, cells)
-    corner := self.grass[first].at
+    corner := self.grass[which[0]].at
     mut middle := corner
     if eye := self.camera.eye()
         middle = eye
     half := (GRASS_GRID / 2).to_float()
     origin_x := corner.x + (((middle.x - corner.x) / cell).floor() - half + 1.0) * cell
     origin_z := corner.z + (((middle.z - corner.z) / cell).floor() - half + 1.0) * cell
-    for n in 0..GRASS_GRID * GRASS_GRID
-        x := origin_x + ((n % GRASS_GRID).to_float() + 0.5) * cell
-        z := origin_z + ((n / GRASS_GRID).to_float() + 0.5) * cell
-        for f, field in self.grass.enumerate()
-            if f >= GRASS_FIELDS or field.floor <= 0.0 or field.blades() == 0
-                continue
-            if field.ground < 0 or field.ground >= grounds.len() or grounds[field.ground].tiles == 0
-                continue
-            size := grounds[field.ground].size
-            if x >= field.at.x
-                and x < field.at.x + size
-                and z >= field.at.z
-                and z < field.at.z + size
-                cells[n] = f + 1
+    for k, f in which.enumerate()
+        at := self.grass[f].at
+        # The cells whose middles lie on the field's square.
+        x0 := ((at.x - origin_x) / cell - 0.5).ceil().to_int().max(0)
+        z0 := ((at.z - origin_z) / cell - 0.5).ceil().to_int().max(0)
+        for cz in z0..GRASS_GRID
+            z := origin_z + (cz.to_float() + 0.5) * cell
+            if z >= at.z + sides[k]
                 break
+            for cx in x0..GRASS_GRID
+                x := origin_x + (cx.to_float() + 0.5) * cell
+                if x >= at.x + sides[k]
+                    break
+                if cells[cz * GRASS_GRID + cx] == 0
+                    cells[cz * GRASS_GRID + cx] = f + 1
     (origin_x, origin_z, cell, cells)
 
 ## What a thing at `p` keeps of its lit color where it lies on a field's
