@@ -34,6 +34,13 @@ shader once for each square, though only the farthest one shows it.
   still saves; off by
   default, since a mover's shadow far off is late.
 
+What turns change in a picture, measured on the CPU-run GPU (lavapipe), 320 by
+320, every frame against the same frame with no turns: a walking or running
+figure in the farthest square leaves at most 12 pixels of 102400 different, by
+up to 63 levels, on the edge of its shadow. A creeping sun leaves up to 1181
+(about 0.6% on average) different, by up to 50 levels, along shadow edges,
+which is the held direction.
+
 ## Rejected
 
 - **An item that only casts** (the smaller step the issue offered): the

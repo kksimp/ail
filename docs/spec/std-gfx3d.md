@@ -2397,7 +2397,9 @@ far that the end of a shadow cast by a thing 10 high would move a texel of the
 nearest square (less the lower the sun stands: in the square of the sine of its
 height over the ground), then along the new one, every square again; the light on surfaces follows the
 sun at once. In the farthest square a moving thing's shadow may be a frame or
-two late, and wind (std.gfx3d.42) does not redraw a square. The CPU's
+two late, so a moving figure's shadow out there steps at half or a third of
+the frame rate (with a reach of 40 a walker lags under a third of a texel, a
+runner a texel or more), and wind (std.gfx3d.42) does not redraw a square. The CPU's
 renderer draws every square every frame. `scene.turn_squares` is what the
 GPU renderers ask: it gives the squares to read and in `SquareKeep.draw` those
 to draw. *(ADR 1808)*
