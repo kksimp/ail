@@ -1,0 +1,257 @@
+## std.gfx3d.134, std.chains.13: a skirt hung on a body's joints with
+## `std.gfx3d.wear`: it goes with the body with no crease, and stays out of the
+## legs of someone who walks.
+use std.chains
+use std.gfx3d
+use std.gfx3d.wear
+
+COUNT := 6
+POINTS := 3
+FIRST := 4
+## Vertices from chain to chain, and from row to row.
+FINE := 4
+
+## A turn of `a` about the x axis through `at`: a hip that swings a leg.
+fn hip(a float, at gfx3d.Vec3) gfx3d.Mat4
+    c := a.cos()
+    s := a.sin()
+    gfx3d.Mat4(m: [
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        c,
+        s,
+        0.0,
+        0.0,
+        0.0 - s,
+        c,
+        0.0,
+        0.0,
+        at.y - c * at.y + s * at.z,
+        at.z - s * at.y - c * at.z,
+        1.0,
+    ])
+
+## How far round a chain hangs: the first beside the right leg, the next in
+## front of it.
+fn round(at float) float
+    6.2831853 * at / COUNT.to_float()
+
+## The skirt with `joints` of the body (0 the hips, 1 and 2 the legs), or with
+## those of its chains.
+fn skirt(chained bool) gfx3d.Mesh
+    across := COUNT * FINE
+    mut mesh := gfx3d.Mesh(positions: [], normals: [], indices: [])
+    for row in 0..POINTS * FINE + 1
+        down := row.to_float() / FINE.to_float()
+        for col in 0..across + 1
+            at := col.to_float() / FINE.to_float()
+            a := round(at)
+            wide := 0.17 + 0.02 * down
+            x := a.cos() * wide
+            mesh.positions.extend([x, 1.0 - 0.18 * down, a.sin() * wide])
+            mesh.normals.extend([a.cos(), 0.0, a.sin()])
+            if chained
+                c := at.floor().to_int().min(COUNT - 1)
+                next := (c + 1) % COUNT
+                side := at - c.to_float()
+                j := down.floor().to_int().min(POINTS - 1)
+                k := (j + 1).min(POINTS - 1)
+                low := if k == j then 0.0 else down - j.to_float()
+                mesh.joints.extend([
+                    FIRST + c * POINTS + j,
+                    FIRST + c * POINTS + k,
+                    FIRST + next * POINTS + j,
+                    FIRST + next * POINTS + k,
+                ])
+                mesh.weights.extend([
+                    (1.0 - side) * (1.0 - low),
+                    (1.0 - side) * low,
+                    side * (1.0 - low),
+                    side * low,
+                ])
+            else
+                leg := 0.1 + (down / 3.0) * 0.3
+                right := (0.5 + x / 0.16).max(0.0).min(1.0)
+                mesh.joints.extend([0, 1, 2, 0])
+                mesh.weights.extend([1.0 - leg, leg * right, leg * (1.0 - right), 0.0])
+    for row in 0..POINTS * FINE
+        for col in 0..across
+            i := row * (across + 1) + col
+            j := i + across + 1
+            for corner in [i, j, i + 1, i + 1, j, j + 1]
+                mesh.indices.push(corner)
+    mesh
+
+## `m` applied to `p`.
+fn through(m gfx3d.Mat4, p gfx3d.Vec3) gfx3d.Vec3
+    gfx3d.v3(
+        m.m[0] * p.x + m.m[4] * p.y + m.m[8] * p.z + m.m[12],
+        m.m[1] * p.x + m.m[5] * p.y + m.m[9] * p.z + m.m[13],
+        m.m[2] * p.x + m.m[6] * p.y + m.m[10] * p.z + m.m[14],
+    )
+
+fn spot(mesh gfx3d.Mesh, i int) gfx3d.Vec3
+    gfx3d.v3(mesh.positions[i * 3], mesh.positions[i * 3 + 1], mesh.positions[i * 3 + 2])
+
+## How deep the deepest vertex of `mesh` is in the legs that `pose` moves, in
+## millimetres.
+fn depth(mesh gfx3d.Mesh, legs List[wear.Limb], pose List[gfx3d.Mat4]) float
+    mut most := 0.0
+    for leg in legs
+        a := through(pose[leg.joint], leg.from)
+        way := through(pose[leg.joint], leg.to).minus(a)
+        for i in 0..mesh.vertex_count()
+            p := spot(mesh, i).minus(a)
+            w := (p.dot(way) / way.dot(way)).max(0.0).min(1.0)
+            thick := leg.wide * (1.0 - w) + leg.narrow * w
+            most = most.max(thick - p.minus(way.times(w)).length())
+    most * 1000.0
+
+fn main()
+    mut roots := List[float]()
+    mut rest := List[float]()
+    for c in 0..COUNT
+        a := round(c.to_float())
+        roots.extend([a.cos() * 0.17, 1.0, a.sin() * 0.17])
+        for p in 0..POINTS
+            wide := 0.17 + 0.02 * (p + 1).to_float()
+            rest.extend([a.cos() * wide, 1.0 - 0.18 * (p + 1).to_float(), a.sin() * wide])
+    right := gfx3d.v3(0.08, 0.95, 0.0)
+    left := gfx3d.v3(-0.08, 0.95, 0.0)
+    legs := [
+        wear.Limb(
+            joint: 1,
+            from: gfx3d.v3(0.08, 0.92, 0.0),
+            to: gfx3d.v3(0.08, 0.36, 0.0),
+            wide: 0.085,
+            narrow: 0.06,
+        ),
+        wear.Limb(
+            joint: 2,
+            from: gfx3d.v3(-0.08, 0.92, 0.0),
+            to: gfx3d.v3(-0.08, 0.36, 0.0),
+            wide: 0.085,
+            narrow: 0.06,
+        ),
+    ]
+    body := skirt(false)
+    hung := skirt(true)
+    garment := chains.Garment(
+        chains: COUNT,
+        points: POINTS,
+        length: 0.1811,
+        linked: true,
+        ring: true,
+        between: 3,
+    )
+
+    # With no chains to be seen (`mix` 0) the skirt is where the body alone
+    # bends it, at every row of every chain down to the last joint; a pose that
+    # is too short is made longer, and the body's joints are left as they are.
+    mut cloth := chains.chains()
+    # Lengths are in the world, and the item below is 1.2 times as large.
+    mut larger := garment
+    larger.length = 0.1811 * 1.2
+    mut still := wear.worn(mut cloth, larger, body, roots, rest, FIRST)
+    mut pose := [
+        gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.02, 0.05, 0.0), color: 0, roll: 0.1).model(),
+        hip(0.5, right),
+        hip(-0.4, left),
+    ]
+    was := pose
+    still.hang(mut cloth, pose)
+    cloth.step(1.0 / 60.0, chains.Air())
+    still.bend(cloth, mut pose, mix: 0.0)
+    alone := body.posed(pose)
+    mine := hung.posed(pose)
+    mut apart := 0.0
+    for row in 0..POINTS
+        for c in 0..COUNT
+            i := row * FINE * (COUNT * FINE + 1) + c * FINE
+            apart = apart.max(spot(mine, i).minus(spot(alone, i)).length())
+    print("no chains: {pose.len()} joints, as the body bends it: {apart < 1.0e-9}; the body's own joints untouched: {pose[0].m == was[0].m and pose[2].m == was[2].m}")
+
+    # With the chains the top row stays where the body has it, so there is no
+    # step at the hips, and the hem's joints end where the chains' points are,
+    # also on an item that is placed, turned and larger.
+    item := gfx3d.Instance(
+        mesh: 0,
+        at: gfx3d.v3(4.0, 0.5, -2.0),
+        color: 0,
+        turn: 0.7,
+        scale: gfx3d.v3(1.2, 1.2, 1.2),
+    )
+    for f in 0..30
+        pose[1] = hip((f.to_float() * 0.2).sin() * 0.4, right)
+        still.hang(mut cloth, pose, place: item.model())
+        cloth.step(1.0 / 60.0, chains.Air(wx: 4.0, time: f.to_float() / 60.0))
+        still.bend(cloth, mut pose)
+    top := body.posed(pose)
+    moved := hung.posed(pose)
+    mut step := 0.0
+    mut hem := 0.0
+    mut swung := 0.0
+    for c in 0..COUNT
+        step = step.max(spot(moved, c * FINE).minus(spot(top, c * FINE)).length())
+        i := POINTS * FINE * (COUNT * FINE + 1) + c * FINE
+        x, y, z := cloth.point(still.id, c, POINTS - 1)
+        hem = hem.max(through(item.model(), spot(moved, i)).minus(gfx3d.v3(x, y, z)).length())
+        swung = swung.max(spot(moved, i).minus(spot(top, i)).length())
+    print("with chains: the top row with the body: {step < 1.0e-9}; the hem within 5 mm of the chains' ends: {hem < 0.005}; it swings: {swung > 0.02}")
+
+    # Someone walks at 1.4 metres a second with strides of 26 and 34 degrees.
+    # The cloth stays out of the legs; with the check between the chains left
+    # out it does not.
+    for angle in [0.45, 0.6]
+        mut out := List[float]()
+        for between in [3, 0]
+            mut walk := chains.chains()
+            mut coat := wear.worn(
+                mut walk,
+                chains.Garment(
+                    chains: COUNT,
+                    points: POINTS,
+                    length: 0.1811,
+                    linked: true,
+                    ring: true,
+                    between: between,
+                ),
+                body,
+                roots,
+                rest,
+                FIRST,
+                limbs: legs,
+            )
+            mut most := 0.0
+            for f in 0..150
+                swing := (f.to_float() * 0.1).sin() * angle
+                mut now := [gfx3d.identity(), hip(swing, right), hip(0.0 - swing, left)]
+                mut place := gfx3d.identity()
+                place.m[14] = f.to_float() / 60.0 * 1.4
+                coat.hang(mut walk, now, place: place)
+                walk.step(1.0 / 60.0, chains.Air(time: f.to_float() / 60.0))
+                coat.bend(walk, mut now)
+                most = most.max(depth(hung.posed(now), legs, now))
+            out.push(most)
+        print("a stride of {(angle * 57.3).round().to_int()} degrees: in the legs by under a millimetre: {out[0] < 1.0}; unchecked between chains over 20: {out[1] > 20.0}")
+
+    # A mesh with no joints, and a joint the pose does not have: the garment
+    # hangs still and nothing is lost.
+    mut loose := chains.chains()
+    mut line := wear.worn(
+        mut loose,
+        garment,
+        gfx3d.box(1.0, 1.0, 1.0),
+        roots,
+        rest,
+        0,
+        limbs: [wear.Limb(joint: 90, from: right, to: left, wide: 0.05, narrow: 0.05)],
+    )
+    mut none_there := List[gfx3d.Mat4]()
+    line.hang(mut loose, none_there)
+    line.bend(loose, mut none_there)
+    x, y, z := loose.point(line.id, 1, 2)
+    print("no joints: {none_there.len()} made; hangs where it was: {(x - rest[15]).abs() < 1.0e-9 and (y - rest[16]).abs() < 1.0e-9 and (z - rest[17]).abs() < 1.0e-9}")
