@@ -1,0 +1,24 @@
+## conc.task.12: more tasks in a timed receive than the pool has threads give their workers back, so the
+## queued sender runs.
+use std.time
+
+fn poll(ch Channel[int]) int
+    while true
+        if v := ch.recv_for(20)
+            return v
+    unreachable("loop")
+
+fn feed(ch Channel[int], n int)
+    for i in 0..n
+        ch.send(i)
+
+fn main()
+    ch := Channel[int](1)
+    g := TaskGroup[int]()
+    for _ in 0..80
+        g.add(spawn poll(ch))
+    f := spawn feed(ch, 80)
+    rs := g.wait_all() else []
+    f.wait() else
+        print("feeder trapped")
+    print(rs.len())
