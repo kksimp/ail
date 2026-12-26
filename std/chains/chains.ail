@@ -466,6 +466,12 @@ fn Chains.advance(
         mut px := rx
         mut py := ry
         mut pz := rz
+        # One gust for the chain, where it hangs: its points lie under one
+        # another, and the gust passes over the ground.
+        gust := catch * (1.0 - air.gust + air.gust * (phase - rx * dx - rz * dz).sin())
+        pushx := (air.gx + air.wx * gust) * hh
+        pushy := (air.gy + air.wy * gust) * hh
+        pushz := (air.gz + air.wz * gust) * hh
         for p in 0..points
             n := first + c * points + p
             k := n * 3
@@ -476,10 +482,9 @@ fn Chains.advance(
             qx := self.was[k] + mx
             qy := self.was[k + 1] + my
             qz := self.was[k + 2] + mz
-            gust := catch * (1.0 - air.gust + air.gust * (phase - ox * dx - oz * dz).sin())
-            mut x := ox + (ox - qx) * keep + (air.gx + air.wx * gust) * hh
-            mut y := oy + (oy - qy) * keep + (air.gy + air.wy * gust) * hh
-            mut z := oz + (oz - qz) * keep + (air.gz + air.wz * gust) * hh
+            mut x := ox + (ox - qx) * keep + pushx
+            mut y := oy + (oy - qy) * keep + pushy
+            mut z := oz + (oz - qz) * keep + pushz
             # Back towards its place at rest, and never far from it.
             ax := self.rest_was[k] * u + self.rest[k] * t
             ay := self.rest_was[k + 1] * u + self.rest[k + 1] * t
@@ -499,9 +504,11 @@ fn Chains.advance(
                 z = az + ez * back
             long := self.span[n]
             for round in 0..passes
-                # Out of the bodies, then the length; the length once more at
-                # the end, so that cloth never stretches.
-                if round < passes - 1
+                # The length first; then out of the bodies, and the length
+                # again for a point that a body moved, so that cloth never
+                # stretches. A point no body touches is done after one look.
+                if round > 0
+                    mut pushed := false
                     for j in 0..held
                         s := j * 9
                         sx := self.at_step[s]
@@ -519,8 +526,10 @@ fn Chains.advance(
                         cx := x - (sx + tx * w)
                         cy := y - (sy + ty * w)
                         cz := z - (sz + tz * w)
-                        gap := (cx * cx + cy * cy + cz * cz).sqrt()
                         mut thick := self.at_step[s + 7] * (1.0 - w) + self.at_step[s + 8] * w
+                        if cx * cx + cy * cy + cz * cz >= thick * thick
+                            continue
+                        gap := (cx * cx + cy * cy + cz * cz).sqrt()
                         if gap < thick
                             # No farther out than its place at rest lies.
                             mut v := 0.0
@@ -533,6 +542,7 @@ fn Chains.advance(
                             bz := az - (sz + tz * v)
                             thick = thick.min((bx * bx + by * by + bz * bz).sqrt())
                         if gap < thick
+                            pushed = true
                             if gap > 1.0e-9
                                 x += cx * (thick - gap) / gap
                                 y += cy * (thick - gap) / gap
@@ -542,6 +552,8 @@ fn Chains.advance(
                                 x = ax
                                 y = ay
                                 z = az
+                    if not pushed
+                        break
                 lx := x - px
                 ly := y - py
                 lz := z - pz
