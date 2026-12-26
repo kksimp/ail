@@ -143,9 +143,10 @@ pub fn worn(
                     f := onward(three, two, one, t)
                     out.flaps.extend([f.x, f.y, f.z])
     skinned := mesh.skinned()
+    around := if skinned then blocks(mesh) else []
     for n in 0..count
         if skinned and n % (g.points + 1) != g.points
-            out.share(mesh, n)
+            out.share(mesh, around, n)
         out.from.push(out.joints.len())
         mut best := 1.0e300
         mut mine := -1
@@ -226,23 +227,90 @@ fn off(
         w = 1.0
     (x - sx - tx * w, y - sy - ty * w, z - sz - tz * w, w)
 
+## How many triangles, one after the other in the mesh, share a box.
+BLOCK := 16
+
+## The boxes around each `BLOCK` triangles of `mesh`: the least x, y and z,
+## then the most.
+fn blocks(mesh gfx3d.Mesh) List[float]
+    mut out := List[float]()
+    count := mesh.indices.len() / 3 * 3
+    mut from := 0
+    while from < count
+        mut x0 := 1.0e300
+        mut y0 := 1.0e300
+        mut z0 := 1.0e300
+        mut x1 := -1.0e300
+        mut y1 := -1.0e300
+        mut z1 := -1.0e300
+        end := if from + BLOCK * 3 < count then from + BLOCK * 3 else count
+        for i in from..end
+            v := mesh.indices[i] * 3
+            x := mesh.positions[v]
+            y := mesh.positions[v + 1]
+            z := mesh.positions[v + 2]
+            if x < x0
+                x0 = x
+            if x > x1
+                x1 = x
+            if y < y0
+                y0 = y
+            if y > y1
+                y1 = y
+            if z < z0
+                z0 = z
+            if z > z1
+                z1 = z
+        out.extend([x0, y0, z0, x1, y1, z1])
+        from = end
+    out
+
+## The square of how far `x` is outside `low` to `high`.
+fn outside(x float, low float, high float) float
+    d := if x < low then low - x elif x > high then x - high else 0.0
+    d * d
+
 ## Gives node `n` the joints of the cloth where it is nearest: the weights at
-## the nearest point of the nearest triangle, or of the nearest vertex of a
-## mesh with no triangles.
-fn Worn.share(mut self, mesh gfx3d.Mesh, n int)
+## the nearest point of the nearest triangle, the first of several as near, or
+## of the nearest vertex of a mesh with no triangles. `around` is the mesh's
+## `blocks`: most hold nothing near the node, and only their boxes are read.
+fn Worn.share(mut self, mesh gfx3d.Mesh, around List[float], n int)
     p := gfx3d.v3(self.at[n * 3], self.at[n * 3 + 1], self.at[n * 3 + 2])
     mut best := 1.0e300
     mut ends := [0, 0, 0]
     mut parts := [1.0, 0.0, 0.0]
-    for t in 0..mesh.indices.len() / 3
-        a := mesh.indices[t * 3]
-        b := mesh.indices[t * 3 + 1]
-        c := mesh.indices[t * 3 + 2]
-        far, u, v := nearest(p, spot(mesh, a), spot(mesh, b), spot(mesh, c))
-        if far < best
-            best = far
-            ends = [a, b, c]
-            parts = [1.0 - u - v, u, v]
+    triangles := mesh.indices.len() / 3
+    count := around.len() / 6
+    mut start_at := 0
+    mut least := 1.0e300
+    mut boxes := List[float]()
+    for b in 0..count
+        dx := outside(p.x, around[b * 6], around[b * 6 + 3])
+        dy := outside(p.y, around[b * 6 + 1], around[b * 6 + 4])
+        dz := outside(p.z, around[b * 6 + 2], around[b * 6 + 5])
+        d := dx + dy + dz
+        boxes.push(d)
+        if d < least
+            least = d
+            start_at = b
+    mut mine := -1
+    # The nearest box first, then all that are not farther than what it holds.
+    for turn in 0..count + 1
+        b := if turn == 0 then start_at else turn - 1
+        if turn > 0 and (b == start_at or boxes[b] * 0.999999 > best)
+            continue
+        end := (b + 1) * BLOCK
+        last := if end < triangles then end else triangles
+        for t in b * BLOCK..last
+            i0 := mesh.indices[t * 3]
+            i1 := mesh.indices[t * 3 + 1]
+            i2 := mesh.indices[t * 3 + 2]
+            far, u, v := nearest(p, spot(mesh, i0), spot(mesh, i1), spot(mesh, i2))
+            if far < best or (far == best and t < mine)
+                best = far
+                mine = t
+                ends = [i0, i1, i2]
+                parts = [1.0 - u - v, u, v]
     if mesh.indices.len() < 3
         for i in 0..mesh.vertex_count()
             d := spot(mesh, i).minus(p)
