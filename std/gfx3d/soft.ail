@@ -313,7 +313,12 @@ fn lamps(
     casting int = 0,
     cones List[float] = [],
     many List[float] = [],
+    wrap (float, float, float) = (0.0, 0.0, 0.0),
+    sunk float = 0.0,
 )(gfx3d.Vec3, gfx3d.Vec3, gfx3d.Vec3)
+    # Skin (std.gfx3d.92): how far past the edge of a lamp's shadow its
+    # light still falls.
+    widest := wrap.0.max(wrap.1).max(wrap.2)
     mut lit := gfx3d.v3(0.0, 0.0, 0.0)
     mut mirrored := gfx3d.v3(0.0, 0.0, 0.0)
     # What a material mirrors in its own color (std.gfx3d.81).
@@ -334,7 +339,7 @@ fn lamps(
             continue
         l := to.times(1.0 / far)
         facing := n.dot(l)
-        if facing <= 0.0 and through <= 0.0
+        if facing <= 0.0 - widest and through <= 0.0
             continue
         fade := (1.0 - far / lamp.reach) * (1.0 - far / lamp.reach)
         mut k := lamp.strength * fade
@@ -351,17 +356,36 @@ fn lamps(
             # The first lamps cast shadows (std.gfx3d.58).
             shift := gfx3d.lamp_shift(far, gfx3d.lamp_face_side(casting))
             towards := if facing < 0.0 then 0.0 - shift else shift
-            k = k * lamp_seen(map, casting, i, lamp, p.plus(n.times(towards)), facing.abs())
+            # Skin's wrapped light is not kept off by the thing itself.
+            nearer := ((0.0 - facing).max(0.0) * sunk).min(far * 0.9)
+            k = k * lamp_seen(
+                map,
+                casting,
+                i,
+                lamp,
+                p.plus(n.times(towards)).plus(l.times(nearer)),
+                facing.abs(),
+            )
         color := gfx3d.v3(
             (lamp.color / 65536 % 256).to_float() / 255.0 * k,
             (lamp.color / 256 % 256).to_float() / 255.0 * k,
             (lamp.color % 256).to_float() / 255.0 * k,
         )
-        if facing <= 0.0
+        if widest > 0.0
+            lit = lit.plus(gfx3d.v3(
+                color.x * gfx3d.skin_wrap(facing, wrap.0),
+                color.y * gfx3d.skin_wrap(facing, wrap.1),
+                color.z * gfx3d.skin_wrap(facing, wrap.2),
+            ))
+            if facing <= 0.0
+                lit = lit.plus(color.times((0.0 - facing) * through))
+                continue
+        elif facing <= 0.0
             # From the far side, what comes through (std.gfx3d.55).
             lit = lit.plus(color.times((0.0 - facing) * through))
             continue
-        lit = lit.plus(color.times(facing))
+        else
+            lit = lit.plus(color.times(facing))
         if gloss < 0.0
             own, plain := material_highlight(n, l, sight, -1.0 - gloss)
             tinted = tinted.plus(color.times(own))
@@ -441,23 +465,48 @@ fn shade(
     start float = 0.5,
     cones List[float] = [],
     many List[float] = [],
+    wrap (float, float, float) = (0.0, 0.0, 0.0),
+    sunk float = 0.0,
+    sunk_map float = 0.0,
 )(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
     # Light on the far side comes through by the item's `through` (std.gfx3d.55).
     through := item.let_through()
     mut lambert := light.diffuse * (if facing > 0.0 then facing else (0.0 - facing) * through)
+    bare := lambert
+    # Skin's wrapped light (std.gfx3d.92) is not kept off by the thing
+    # itself: the place is nearer the light by as much as it faces away.
+    moved := gfx3d.v3(s.x, s.y, s.z + facing.min(0.0) * sunk_map)
     if map.len() > 0 and lambert > 0.0
-        lambert = lambert * visible(map, slots, s, lambert)
+        lambert = lambert * visible(map, slots, moved, lambert)
     sun := rgb_of(light.sun_color)
     sky := rgb_of(light.ambient_color)
     # A sky's light: less of it from below (std.gfx3d.44).
     under := light.under()
     down := 0.5 - 0.5 * n.unit().y
-    lit := gfx3d.v3(
+    mut lit := gfx3d.v3(
         light.ambient * sky.x - under.x * down + item.glow + lambert * sun.x,
         light.ambient * sky.y - under.y * down + item.glow + lambert * sun.y,
         light.ambient * sky.z - under.z * down + item.glow + lambert * sun.z,
     )
+    # Skin (std.gfx3d.92): the sun's light begins past the edge of its
+    # shadow, as shadowed as the map says there.
+    widest := wrap.0.max(wrap.1).max(wrap.2)
+    if widest > 0.0 and facing > 0.0 - widest
+        mut seen := light.diffuse
+        if map.len() > 0
+            seen = seen * visible(map, slots, moved, bare)
+        lit = gfx3d.v3(
+            lit.x
+                + (seen * gfx3d.skin_wrap(facing, wrap.0) - (if facing > 0.0 then lambert else 0.0))
+                    * sun.x,
+            lit.y
+                + (seen * gfx3d.skin_wrap(facing, wrap.1) - (if facing > 0.0 then lambert else 0.0))
+                    * sun.y,
+            lit.z
+                + (seen * gfx3d.skin_wrap(facing, wrap.2) - (if facing > 0.0 then lambert else 0.0))
+                    * sun.z,
+        )
     mut r := (item.color / 65536 % 256).to_float() / 255.0 * tint.x
     mut g := (item.color / 256 % 256).to_float() / 255.0 * tint.y
     mut b := (item.color % 256).to_float() / 255.0 * tint.z
@@ -517,6 +566,8 @@ fn shade(
         casting: light.casting(),
         cones: cones,
         many: many,
+        wrap: wrap,
+        sunk: sunk,
     )
     if material or (light.mirror > 0.0 and glint > 0.0)
         # The sky's light, mirrored (std.gfx3d.48). A material mirrors it
@@ -931,6 +982,9 @@ fn fill_triangle(
     cover List[float] = [],
     cones List[float] = [],
     many List[float] = [],
+    finishes List[gfx3d.Finish] = [],
+    detail float = 0.0,
+    sink float = 0.0,
 )
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
@@ -1005,6 +1059,9 @@ fn fill_triangle(
                 normal = bumped(maps, normal.unit(), textured(bumps, a, b, c, area, cx, cy))
             mut shine := item.shine
             mut gloss := item.gloss.max(0.0)
+            # The red of the roughness map: where the item's finishes are
+            # (std.gfx3d.89).
+            mut red := 0.0
             if item.material()
                 # A material (std.gfx3d.81): its metal, and its roughness as
                 # -1 - rough; the map's green scales the roughness and its
@@ -1015,8 +1072,11 @@ fn fill_triangle(
                     held := textured(rough, a, b, c, area, cx, cy)
                     shine = item.metalled() * held.z
                     gloss = -1.0 - item.roughed() * held.y
+                    red = held.x
             elif rough := maps.roughness
-                smooth := 1.0 - textured(rough, a, b, c, area, cx, cy).y
+                held := textured(rough, a, b, c, area, cx, cy)
+                smooth := 1.0 - held.y
+                red = held.x
                 shine = item.shine * smooth
                 gloss = 1.0 + (item.gloss - 1.0) * smooth
             mut at_world := gfx3d.v3(0.0, 0.0, 0.0)
@@ -1030,8 +1090,19 @@ fn fill_triangle(
                 or wetness > 0.0
                 or item.through > 0.0
                 or veil != none
+                or (finishes.len() > 0 and (item.finish != none or item.finish_over != none))
                 sum := a.p.times(pa).plus(b.p.times(pb)).plus(c.p.times(pc))
                 at_world = sum.times(1.0 / (pa + pb + pc))
+            # Skin (std.gfx3d.92): how far light wraps here, by the item's
+            # finishes and how close the place is.
+            mut wrap := (0.0, 0.0, 0.0)
+            mut sunk := 0.0
+            if finishes.len() > 0 and (item.finish != none or item.finish_over != none)
+                if eye := camera.eye()
+                    far := at_world.minus(eye).length().max(gfx3d.DETAIL_NEAREST)
+                    wide, thick := gfx3d.skin_in(finishes, item, red, detail / far)
+                    wrap = (wide.x, wide.y, wide.z)
+                    sunk = thick
             # Water's ripples turn its normal (std.gfx3d.69).
             if wet_one := veil
                 if wet_one.waves != 0.0
@@ -1127,6 +1198,9 @@ fn fill_triangle(
                 start: gfx3d.shaft_start(x, y),
                 cones: cones,
                 many: many,
+                wrap: wrap,
+                sunk: sunk,
+                sunk_map: sunk * sink,
             )
             # A graded frame has added what the surface gives off already.
             if grade == none
@@ -1866,6 +1940,9 @@ pub fn draw_deep(
                     cover: cover,
                     cones: cones,
                     many: many,
+                    finishes: scene.finishes,
+                    detail: (if scene.finishes.len() > 0 then scene.detail_scale(h.to_float()) else 0.0),
+                    sink: gfx3d.sunk_scale(lm),
                 )
     if block := creases
         occlude(mut px, depth, block, w, h)
