@@ -1,6 +1,6 @@
 # 0599. Native threads: clone and futex on Linux, one pool, helpers wait
 
-- **Status:** Accepted
+- **Status:** Accepted; point 1 amended by [ADR 1787](1787-c-library-threads-for-programs-that-bind-c.md) (a program that binds a C library starts its Linux workers with `pthread_create`)
 - **Date:** 2026-10-20
 - **Decided by:** AI (delegated, ADR 0076; the designer asked for multi-core by default on 2026-10-20)
 - **Topic:** 11 — Concurrency; 22 — Runtime

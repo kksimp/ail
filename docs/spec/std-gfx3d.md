@@ -948,6 +948,28 @@ to a window of its own (std.gfx3d.9) is drawn at its full size. A picture read
 with `render` or `render_to` has the size asked for and is never enlarged.
 `AIL_3D_METALFX=0` turns the GPU's enlarging off, for comparison. *(ADR 1737)*
 
+**std.gfx3d.78** — `Mesh.solid`, empty by default, is a box that lies wholly
+inside the solid part of the mesh, as its low x, y and z and then its high
+ones: `mesh.hiding(low, high)` gives the mesh with that box, and
+`mesh.hiding_all()` with the whole box around it, for a closed box such as a
+wall or a crate. It is the program's word that nothing shows through the box
+from any side. A GPU renderer may then leave out of the picture any item in
+view that stands wholly behind such boxes, and the picture is the same as
+with every item drawn. Only the picture's list is cut: a hidden item casts
+its shadow as before. A box counts only for an item that is opaque
+(`alpha` 1, no `cutoff`), has no `shader`, does not sway in the scene's wind
+and whose mesh has no joints, and never where the view's near side cuts into
+it or the eye is inside it. An item is left out only when the box around it
+(std.gfx3d.11), with every corner in front of the eye, is behind solid boxes
+over the whole rectangle it takes in the view, by more than a millionth of
+the depth range. `Hider.hide(scene, mut seen, places, meshes)` is what a
+renderer works from: it draws the 96 largest boxes in view into 256 by 144
+cells of depth on the CPU, and after a frame in which under a third of the
+items were hidden it rests for 60 frames and then tries one item in 8.
+`renderer.set_hiding(false)` and `AIL_3D_HIDE=0` turn it off, and
+`renderer.hidden()` gives how many items the last frame left out and how
+many it looked at. The CPU rasteriser draws every item. *(ADR 1752)*
+
 ## Examples
 
 ```ail rules=std.gfx3d.1,std.gfx3d.2,std.gfx3d.3,std.gfx3d.4,std.gfx3d.6,std.gfx3d.7

@@ -10,6 +10,9 @@
 ## Context
 
 ```ail fragment
+struct S
+    xs List[int]?
+
 fn put(s ref S, v int)
     mut xs := s.xs else []
     s.xs = none

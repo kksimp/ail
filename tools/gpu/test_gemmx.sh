@@ -38,6 +38,14 @@ for cfg in "32 32 32 0 0 0 0 1 0 0 2 0 0 0" "32 64 32 0 0 0 0 1 0 0 2 0 0 0" "64
     build $cfg -DMX_FMT=8
     "$out/gemmx"
 done
+# The other GGUF formats (`GemmX.fmt`): the Prefiller's shapes, plain, with the residual and with the SwiGLU of two matrices
+for fmt in 2 3 4 5 6 16 17 40 41 50 51; do
+    for cfg in "32 64 32 0 0 0 0 1 0 0 2 0 0 0" "64 64 32 1 0 0 0 1 0 0 2 0 0 1" "32 64 32 0 0 0 0 1 0 0 1 1 0 0" \
+        "64 64 32 1 0 0 0 1 0 0 2 1 0 0" "32 32 64 0 0 0 0 0 0 0 2 0 0 0"; do
+        build $cfg -DMX_FMT=$fmt
+        "$out/gemmx"
+    done
+done
 # The fused epilogues' bits: the plain kernel's outputs followed by `swiglu_tok_f32` (in f32, no fused multiply-add) and by
 # `add_f32` against the kernels with MX_GLU (f32 and half outputs) and MX_RES, on one case
 build 32 64 32 0 0 0 0 1 0 0 2 0 0 0

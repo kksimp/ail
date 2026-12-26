@@ -1,0 +1,36 @@
+# conc.task.12: a worker's parked tasks wait in order of waking whatever order they came in.
+# Six timeouts, mixed, and tasks that leave the middle of the list early (a channel message
+# ends a timed wait): every sleeper wakes, and no earlier than it asked.
+WAITS := [400, 90, 250, 90, 320, 30, 170]
+
+fn sleeper(ms int, woke Channel[int])
+    t0 := time.mono_ns()
+    time.sleep_ms(ms)
+    if time.mono_ns() - t0 < ms * 1000000
+        print("woke early from {ms}")
+    woke.send(ms)
+
+fn early(ms int, go Channel[int], done Atomic[int])
+    select
+        _ := go.recv() => done.add(1)
+        after ms => print("not told in {ms} ms")
+        closed => print("closed")
+
+fn main() !
+    woke := Channel[int](4096)
+    go := Channel[int](4096)
+    told := Atomic(0)
+    g := TaskGroup()
+    for i in 0..2100
+        g.add(spawn sleeper(WAITS[i % WAITS.len()], woke))
+        if i % 3 == 0
+            g.add(spawn early(5000 + 1000 * (i % 5), go, told))
+    for _ in 0..700
+        go.send(1)
+    g.wait_all()?
+    print("told {told.load()}")
+    mut counts := Map[int, int]()
+    for _ in 0..2100
+        counts[(woke.recv() else 0)] += 1
+    for ms in counts.keys().sorted()
+        print("{ms} ms: {counts[ms]}")

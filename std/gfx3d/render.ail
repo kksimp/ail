@@ -82,6 +82,29 @@ pub fn open_gpu() Renderer ! RenderError
         return RenderError(why: err.why)
     Renderer(meshes: [], textures: [], gone: Map[int, bool](), gpu: none, vk: other, last: none)
 
+## Whether items in view that stand wholly behind a solid box
+## (`Mesh.solid`) are left out of the picture (std.gfx3d.78): on at first, and
+## `AIL_3D_HIDE=0` turns it off. The picture is the same either way.
+pub fn Renderer.set_hiding(mut self, on bool)
+    if gpu := self.gpu
+        mut device := gpu
+        device.hider.turn(on)
+        self.gpu = device
+    if found := self.vk
+        mut other := found
+        other.hider.turn(on)
+        self.vk = other
+
+## How many items in view the last frame left out as hidden, and how many it
+## looked at (std.gfx3d.78): 0 and 0 for a frame that tested nothing, and on
+## the CPU.
+pub fn Renderer.hidden(self)(int, int)
+    if gpu := self.gpu
+        return (gpu.hider.hidden, gpu.hider.tested)
+    if found := self.vk
+        return (found.hider.hidden, found.hider.tested)
+    (0, 0)
+
 ## `metal`, `vulkan` or `software`.
 pub fn Renderer.backend(self) str
     if _ := self.gpu
@@ -257,6 +280,11 @@ pub fn Renderer.prepare(mut self, scene gfx3d.Scene, w int, h int) ! RenderError
         other.prepare(scene, w, h) else err
             return RenderError(why: err.why)
         self.vk = other
+    if gpu := self.gpu
+        mut device := gpu
+        device.prepare(scene, w, h) else err
+            return RenderError(why: err.why)
+        self.gpu = device
 
 ## Six pictures of `scene` as it is seen from `at`, each `size` pixels a side:
 ## what `add_environment` and `update_environment` take, so that shiny things

@@ -2,7 +2,8 @@
 ## product of the dequantised weights computed here, for tiles of 8, 16 and 32 tokens, partial tiles of rows and tokens, a bias
 ## and both weight precisions. Weights and activations are exact in half precision and every sum is exact in f32, so the
 ## SIMD-group products, their shuffles and the tensor cores of CUDA (std.gpu.61, `AIL_GPU_CUDA_MMA`) all give the same numbers;
-## the bound is the half-precision one. Prints `gpu gemmk ok` on every host: where the MSL kernels with SIMD-group operations
+## the bound is the half-precision one. On Metal the MLX-shaped product of the same blocks too (`quant.gemm_x_job_k`), alone, with the
+## residual and with the SwiGLU of two matrices. Prints `gpu gemmk ok` on every host: where the MSL kernels with SIMD-group operations
 ## don't run it stops there.
 use std.gpu
 use std.gpu.quant
@@ -81,7 +82,68 @@ fn q8_0(rows int, cols int)(bytes, List[float])
                 w[r * cols + blk * 32 + i] = q.to_float() / 64.0
     (bytes.from_list(b), w)
 
+## The MLX-shaped product (`GemmX.fmt`) of `w` against `want`: plain with a bias, plus a residual, and the SwiGLU of the product
+## with itself as gate and up.
+fn mlx_shaped(
+    dev gpu.Device,
+    fmt int,
+    w gpu.Buffer,
+    x gpu.Buffer,
+    bias gpu.Buffer,
+    bv List[float],
+    want List[float],
+    mag List[float],
+    shape List[int],
+) ! gpu.GpuError
+    rows := shape[0]
+    cols := shape[1]
+    ntok := shape[2]
+    n := ntok * rows
+    resv := [((i * 5) % 7 - 3).to_float() / 2.0 for i in 0..n]
+    res := dev.buffer(4 * n)?
+    res.write_f32(resv)
+    for name in ["32 64 32", "32 64 32 wm1", "64 64 32 hmma"]
+        for epi in ["", "res", "glu"]
+            mut g := quant.gemm_x_parse(name)
+            g.fmt = fmt
+            g.res = epi == "res"
+            g.glu = epi == "glu"
+            p := quant.gemm_x_pipeline(dev, g)?
+            out := dev.buffer(4 * n)?
+            dev.run_all([quant.gemm_x_job_k(
+                p,
+                g,
+                w,
+                w,
+                x,
+                bias,
+                out,
+                res,
+                rows,
+                cols,
+                ntok,
+                epi != "glu",
+                rows,
+                0,
+                [],
+            )])?
+            got := out.read_f32(n)
+            for i in 0..n
+                plain := want[i] - bv[i % rows]
+                v := if epi
+                    == "glu" then plain * plain / (1.0 + (0.0 - plain).exp()) else if epi
+                    == "res" then want[i] + resv[i] else want[i]
+                # a gated product's error is the product's times about twice its size
+                bound := 0.001 * mag[i] * (if epi == "glu" then 1.0 + 2.0 * plain.abs() else 1.0)
+                    + 0.001
+                assert(
+                    (got[i] - v).abs() <= bound,
+                    "std.gpu.55: format {fmt} shape {shape} [{g.name()}] {epi} element {i}: {got[i]}, want {v}",
+                )
+
 fn main() ! gpu.GpuError
+    # The weights in a block of Q4_K, of Q8_0, and of a format with no kernel (F32).
+    assert(quant.gemm_x_block(3) == 256 and quant.gemm_x_block(8) == 32 and quant.gemm_x_block(0) == 0)
     dev := gpu.open() else
         print("gpu gemmk ok")
         return
@@ -99,7 +161,10 @@ fn main() ! gpu.GpuError
         bias := dev.buffer(4 * rows)?
         bias.write_f32(bv)
         for fmt in [4, 6, 8]
-            m := if fmt == 4 then q4_k(rows, cols) else if fmt == 6 then q6_k(rows, cols) else q8_0(rows, cols)
+            m := if fmt == 4 then q4_k(
+                rows,
+                cols,
+            ) else if fmt == 6 then q6_k(rows, cols) else q8_0(rows, cols)
             w := dev.upload(m.0)?
             mut want := List[float]()
             mut mag := List[float]()
@@ -138,4 +203,6 @@ fn main() ! gpu.GpuError
                             (got[i] - want[i]).abs() <= 0.001 * mag[i] + 0.000001,
                             "std.gpu.55: format {fmt} shape {shape} tile {bt} halfw {halfw} element {i}: {got[i]}, want {want[i]}",
                         )
+            if not dev.spirv()
+                mlx_shaped(dev, fmt, w, x, bias, bv, want, mag, shape)?
     print("gpu gemmk ok")

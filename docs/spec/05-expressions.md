@@ -356,6 +356,11 @@ final `else`, or an `elif` without `then`, is a compile-time error that names
 the missing part. `else if c then ...` is a one-line `if` as the `else` value,
 and means the same as `elif`. *(ADR 0280, ADR 1120)*
 
+A second `else` on the line, `if c then a else b else d`, is
+`(if c then a else b) else d`. Where `a`, or an `elif`'s value, can be absent or
+fail, `if c then a else (b else d)` would read differently, so this is a warning
+at the `if` that asks for brackets; how it parses does not change.
+
 An `if` used as an operand is written in parentheses: `col + (if raw then 4 else 3)`.
 Without them, the one-line form as an operand is `expr.if.8`. *(ADR 0470)*
 
