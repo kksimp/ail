@@ -1019,13 +1019,17 @@ fn pipe_made(began int)
 pub fn pipelines_made()(int, float)
     (PIPES.load(), PIPES_NS.load().to_float() / 1000000.0)
 
+## `AIL_3D_COLD` as `open` read it: drawing reads no environment, so that a
+## program need not allow it (eff.cap.1).
+COLD := Atomic(0)
+
 fn shader(device int, words List[int]) int ! VulkanError
     code := rec(words.len() * 4)
     for i in 0..words.len()
         u32_at(code, i * 4, words[i])
-    # `AIL_3D_COLD`: a number in the header's generator word, which changes
-    # nothing but the bytes, so a driver's store of built shaders misses.
-    cold := (env.get("AIL_3D_COLD") else "").to_int() else 0
+    # A number in the header's generator word changes nothing but the bytes,
+    # so a driver's store of built shaders misses.
+    cold := COLD.load()
     if cold != 0 and words.len() > 2
         u32_at(code, 8, cold & 0xffff)
     # VkShaderModuleCreateInfo.
@@ -1753,6 +1757,7 @@ fn Vulkan.measured(self, cpu_ms float) gfx3d.Timings ! VulkanError
 pub fn open() Vulkan ! VulkanError
     if not loader_present()
         return VulkanError(why: "std.gfx3d.10: no Vulkan loader (libvulkan.so.1, vulkan-1.dll)")
+    COLD.store((env.get("AIL_3D_COLD") else "").to_int() else 0)
     # VkApplicationInfo asks for Vulkan 1.1.
     app := info(0, 48)
     u32_at(app, 44, 0x00401000)
