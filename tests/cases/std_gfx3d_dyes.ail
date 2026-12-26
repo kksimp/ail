@@ -1,0 +1,202 @@
+## Cloth dyed while drawing: std.gfx3d.142.
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn picture(w int, h int, at fn(int, int) int) image.Image
+    mut px := List[u8]()
+    for y in 0..h
+        for x in 0..w
+            rgba := at(x, y)
+            for shift in [24, 16, 8, 0]
+                px.push(((rgba >> shift) & 255).to_u8())
+    image.Image(width: w, height: h, pixels: bytes.from_list(px))
+
+fn rgb(c int) str
+    "{(c >> 16) & 255} {(c >> 8) & 255} {c & 255}"
+
+## The farthest two pictures are apart in one channel, and in how many pixels
+## by more than 2.
+fn apart(a image.Image, b image.Image)(int, int)
+    mut most := 0
+    mut many := 0
+    for i in 0..a.pixels.len()
+        off := (a.pixels[i].to_int() - b.pixels[i].to_int()).abs()
+        most = most.max(off)
+        if off > 2
+            many += 1
+    (most, many)
+
+RED := 0xb02020
+BLUE := 0x2040b0
+GOLD := 0xe0c040
+MUD := 0x604020
+
+fn row(cloth int, trim int) List[int]
+    mut out := [cloth, trim]
+    while out.len() < 15
+        out.push(0x808080)
+    out.push(MUD)
+    out
+
+## The cloth in one row's colors at its full size, as a game would bake it.
+fn baked(cloth image.Image, slots image.Image, colors List[int]) image.Image
+    mut px := List[u8]()
+    for at in 0..cloth.width * cloth.height
+        light := cloth.pixels[at * 4].to_int()
+        dirt := cloth.pixels[at * 4 + 1].to_int()
+        for shift in [16, 8, 0]
+            dye := ((colors[slots.pixels[at * 4].to_int()] >> shift) & 255)
+                * light
+                * 255
+                / 128
+                / 255
+            px.push(((dye.min(255) * (255 - dirt) + ((colors[15] >> shift) & 255) * dirt) / 255).to_u8())
+        px.push(cloth.pixels[at * 4 + 3])
+    image.Image(width: cloth.width, height: cloth.height, pixels: bytes.from_list(px))
+
+fn wall() gfx3d.Mesh
+    gfx3d.Mesh(
+        positions: [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0],
+        normals: [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+        indices: [0, 1, 2, 0, 2, 3],
+        uvs: [0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+    )
+
+fn folds(x int, y int) int
+    light := 96 + (x % 16) * 4
+    dirt := if y >= 48 then (y - 47) * 12 else 0
+    hole := x >= 28 and x < 36 and y >= 28 and y < 36
+    (light << 24) | (dirt << 16) | (if hole then 0 else 255)
+
+fn lines(x int, y int) int
+    if y % 8 == 3 then 0x010000ff else 0xff
+
+fn bumpy(x int, y int) int
+    ((128 + (x % 8) * 6) << 24) | ((128 + (y % 8) * 4) << 16) | 0xf000 | (255 - (x * 7 + y * 3) % 90)
+
+fn uneven(x int, y int) int
+    (((x * 5 + y) % 200) << 16) | 0xffff
+
+fn corner(x int, y int) int
+    if x < 16 and y < 16 then 0x00ff00ff else 0
+
+fn main() !
+    side := 64
+    # Folds of light and dark, dirt at the hem, a hole in the middle.
+    cloth := picture(side, side, folds)
+    # A thin line of trim every eight pixels.
+    slots := picture(side, side, lines)
+    rows := [row(RED, GOLD), row(BLUE, 0xffffff), row(0x208040, 0x101010)]
+    made := gfx3d.dyed(cloth, slots, rows)
+    held := made.dyes else return
+    last := held.far[0].len() - 1
+    print("rows {held.far.len()}, the far pictures from {held.far[0][0].width} by {held.far[0][0].height} down to {held.far[0][last].width}")
+    print("nothing wrong with it {made.fault() == none}")
+    mut short := made
+    short.dyes = gfx3d.Dyes(slots: b"", colors: held.colors, far: held.far)
+    print("without its slots: {short.fault() else ""}")
+    tint := gfx3d.dyed_tint(
+        gfx3d.v3(0.5, 0.25, 1.0),
+        gfx3d.v3(128.0 / 255.0, 0.0, 0.0),
+        gfx3d.v3(0.0, 0.0, 0.0),
+    )
+    print("a light of 128 leaves the dye: {tint.x} {tint.y} {tint.z}")
+    dirty := gfx3d.dyed_tint(
+        gfx3d.v3(0.5, 0.25, 1.0),
+        gfx3d.v3(1.0, 1.0, 0.0),
+        gfx3d.v3(0.25, 0.125, 0.5),
+    )
+    print("dirt covers it: {dirty.x} {dirty.y} {dirty.z}")
+
+    # Each coat looks as one with a dyed picture of its own, near and far.
+    mut r := render.software()
+    mesh := r.add_mesh(wall())
+    coat := r.add_dyes(cloth, slots, rows)?
+    own := [r.add_texture(baked(cloth, slots, colors)) for colors in rows]
+    bumps := r.add_texture(picture(side, side, bumpy))
+    dull := r.add_texture(picture(side, side, uneven))
+    front := |n int, far float| gfx3d.Instance(
+        mesh: mesh,
+        at: gfx3d.v3(-2.2 + n.to_float() * 2.2, 0.0, 0.0 - far),
+        color: if n == 1 then 0xffe0c0 else 0xffffff,
+    )
+    for far in [1.0, 4.0, 7.0, 30.0]
+        mut items := [front(n, far) for n in 0..3]
+        mut scene := gfx3d.scene(
+            gfx3d.camera(gfx3d.v3(0.0, 0.0, 3.0), gfx3d.v3(0.3, 0.0, -4.0), 60.0, 2.0),
+            items,
+            0x304050,
+        )
+        scene.light.shadows = true
+        for n in 0..3
+            scene.items[n].texture = coat
+            scene.items[n].dye_row = n
+        mut plain := scene
+        for n in 0..3
+            plain.items[n].texture = own[n]
+            plain.items[n].dye_row = none
+        most, many := apart(r.render(scene, 256, 128)?, r.render(plain, 256, 128)?)
+        print("{far + 3.0} away: at most {most} of 255 apart, {many} values by more than 2")
+        for n in 0..3
+            for on in 0..2
+                mut one := if on == 0 then scene.items[n] else plain.items[n]
+                one.normals = bumps
+                one.roughness = dull
+                one.rough = 0.8
+                one.cutoff = if n == 0 then 0.5 else 0.0
+                one.relief = if n == 2 then 0.05 else 0.0
+                if on == 0
+                    scene.items[n] = one
+                else
+                    plain.items[n] = one
+        scene.wetness = 0.5
+        plain.wetness = 0.5
+        all, over := apart(r.render(scene, 256, 128)?, r.render(plain, 256, 128)?)
+        print("  with maps, a cut-out, a relief and rain: at most {all} apart, {over} by more than 2")
+
+    # A crowd in all three rows is one draw.
+    crowd := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 0.0, 3.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0),
+        [
+            gfx3d.Instance(
+                mesh: mesh,
+                at: gfx3d.v3(0.0, 0.0, 0.0 - n.to_float()),
+                color: 0xffffff,
+                texture: coat,
+                dye_row: n % 3,
+            )
+            for n in 0..30
+        ],
+        0,
+    )
+    print("batches of 30 coats in 3 rows: {crowd.batches([n for n in 0..30]).len()}")
+
+    # A row added later is as one that was there from the start, packed or not.
+    mut grown := gfx3d.dyed(cloth, slots, rows[0..2])
+    added := grown.add_dye_row(rows[2])
+    more := grown.dyes else return
+    print("row {added} added: {more.far[2][0].pixels == held.far[2][0].pixels}, the colors {more.colors == held.colors}")
+    mut boxed := gfx3d.packed(gfx3d.dyed(cloth, slots, rows[0..2]), gfx3d.BC7)
+    _ := boxed.add_dye_row(rows[2])
+    print("and to a packed one: {boxed.fault() == none}")
+
+    # Fixed colors in a corner, seen only from far.
+    patch := picture(side, side, corner)
+    marked := gfx3d.dyed(cloth, slots, rows, over: patch)
+    painted := marked.dyes else return
+    far_corner := painted.far[1][2].pixels
+    print("the corner of row 2: {far_corner[0]} {far_corner[1]} {far_corner[2]}")
+
+    # What does not fit is drawn without dyes, and refused where it is named.
+    mut odd := crowd
+    odd.items = [crowd.items[0]]
+    odd.items[0].dye_row = 3
+    mut bare := odd
+    bare.items[0].dye_row = none
+    print("a row that is not there: {r.render(odd, 64, 64)?.pixels == r.render(bare, 64, 64)?.pixels}")
+    r.update_prepared(coat, gfx3d.dyed(cloth, slots, [row(GOLD, RED)]))?
+    odd.items[0].dye_row = 0
+    print("other dyes in their place: {rgb(r.render(odd, 64, 64)?.pixel(16, 20) >> 8)}")
+    r.update_texture(coat, cloth)?
+    print("a plain picture in their place: {r.render(odd, 64, 64)?.pixels == r.render(bare, 64, 64)?.pixels}")

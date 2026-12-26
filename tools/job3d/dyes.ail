@@ -1,0 +1,176 @@
+## What dyed cloth (std.gfx3d.142) costs beside a dyed picture for every outfit:
+## coats in 19 outfits of 7 cuts, their pictures 1024 square in blocks, with
+## normals and roughness, under a sun with shadows and a lamp.
+##
+##     dyes MODE WHERE W H FRAMES [OUT.png]
+##
+## MODE is `own` (19 dyed pictures) or `dyes` (7 cuts and a row an outfit);
+## WHERE `near` (a dozen coats fill the picture), `middle` (their pictures at
+## about half size) or `far` (1,500 coats).
+use std.env
+use std.fs
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+use std.image.png
+use std.time
+
+SIDE := 1024
+OUTFITS := 19
+CUTS := 7
+
+fn picture(at fn(int, int) int) image.Image
+    mut px := List[u8]()
+    px.reserve(SIDE * SIDE * 4)
+    for y in 0..SIDE
+        for x in 0..SIDE
+            rgba := at(x, y)
+            for shift in [24, 16, 8, 0]
+                px.push(((rgba >> shift) & 255).to_u8())
+    image.Image(width: SIDE, height: SIDE, pixels: bytes.from_list(px))
+
+## Folds, a weave and a dirty hem.
+fn cloth(cut int) image.Image
+    picture(
+        |x,
+        y | ((90 + ((x / (9 + cut)) % 8) * 7 + (x ^ y) % 13) << 24) | (((y - 900).max(0) * 2) << 16) | 255,
+    )
+
+## Bands, trim a pixel or three wide, and a worked border.
+fn slots(cut int) image.Image
+    picture(
+        |x,
+        y | ((if y % (60 + cut * 7) < 3 then 1 elif (x / 32 + y / 32) % 9 == cut then 2 elif x % 97 == 0 then 3 else 0) << 24) | 255,
+    )
+
+fn weave() image.Image
+    picture(|x, y| ((124 + (x % 6)) << 24) | ((124 + (y % 6)) << 16) | 0xffff)
+
+fn outfit(n int) List[int]
+    mut row := [
+        ((n * 53 + k * 91) % 200 + 40) * 65536
+            + ((n * 97 + k * 31) % 200 + 40) * 256
+            + (n * 29 + k * 67) % 200
+            + 40
+        for k in 0..15
+    ]
+    row.push(0x5a4630)
+    row
+
+## The cut `picture` in the colors of `row` at every size, as a game bakes it.
+fn baked(picture image.Image, slots image.Image, row List[int]) gfx3d.Texture
+    mut px := List[u8]()
+    px.reserve(SIDE * SIDE * 4)
+    mud := row[15]
+    for at in 0..SIDE * SIDE
+        light := picture.pixels[at * 4].to_int()
+        dirt := picture.pixels[at * 4 + 1].to_int()
+        dye := row[slots.pixels[at * 4].to_int()]
+        for shift in [16, 8, 0]
+            lit := (((dye >> shift) & 255) * light / 128).min(255)
+            px.push(((lit * (255 - dirt) + ((mud >> shift) & 255) * dirt) / 255).to_u8())
+        px.push(255.to_u8())
+    gfx3d.texture(image.Image(width: SIDE, height: SIDE, pixels: bytes.from_list(px)))
+
+fn bytes_of(levels List[image.Image]) int
+    mut sum := 0
+    for level in levels
+        sum += level.pixels.len()
+    sum
+
+fn middle(values List[float]) float
+    values.sorted()[values.len() / 2]
+
+fn main() !
+    args := env.args()
+    if args.len() < 5
+        print("dyes own|dyes near|middle|far W H FRAMES [OUT.png]")
+        return
+    dyeing := args[0] == "dyes"
+    w := args[2].to_int() else 1920
+    h := args[3].to_int() else 1080
+    frames := args[4].to_int() else 200
+    mut r := render.open()
+    coat := r.add_mesh(gfx3d.box(1.6, 1.8, 0.4))
+    floor := r.add_mesh(gfx3d.box(200.0, 0.2, 200.0))
+    mut held := 0
+    mut coats := List[int]()
+    for cut in 0..CUTS
+        rows := [outfit(n) for n in 0..OUTFITS if n % CUTS == cut]
+        if dyeing
+            made := gfx3d.packed(gfx3d.dyed(cloth(cut), slots(cut), rows), gfx3d.BC7)
+            held += bytes_of(made.levels)
+            if dyes := made.dyes
+                held += dyes.slots.len() + dyes.colors.len() * 4
+                for far in dyes.far
+                    held += bytes_of(far)
+            coats.push(r.add_prepared(made)?)
+            continue
+        for row in rows
+            made := gfx3d.packed(baked(cloth(cut), slots(cut), row), gfx3d.BC7)
+            held += bytes_of(made.levels)
+            coats.push(r.add_prepared(made)?)
+    bumps := r.add_texture(weave())
+    mut items := [gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -1.0, 0.0), color: 0x807868)]
+    across, deep, apart, back := if args[1]
+        == "near" then (4, 3, 1.7, 2.6) elif args[1]
+        == "middle" then (12, 8, 1.9, 9.0) else (50, 30, 2.2, 45.0)
+    # Where each outfit's picture is without dyes: they were added cut by cut.
+    mut place := [0 for _ in 0..OUTFITS]
+    mut count := 0
+    for cut in 0..CUTS
+        for n in 0..OUTFITS
+            if n % CUTS == cut
+                place[n] = count
+                count += 1
+    for z in 0..deep
+        for x in 0..across
+            n := (x * 5 + z * 3) % OUTFITS
+            items.push(gfx3d.Instance(
+                mesh: coat,
+                at: gfx3d.v3(
+                    (x.to_float() - (across - 1).to_float() / 2.0) * apart,
+                    z.to_float() * 1.9 * (if args[1] == "near" then 1.0 else 0.0),
+                    0.0 - back - z.to_float() * (if args[1] == "near" then 0.0 else apart),
+                ),
+                color: 0xffffff,
+                texture: coats[(if dyeing then n % CUTS else place[n])],
+                dye_row: if dyeing then n / CUTS else none,
+                normals: bumps,
+                roughness: bumps,
+                rough: 0.8,
+            ))
+    eye := gfx3d.v3(0.0, if args[1] == "near" then 1.9 else 3.0, 1.0)
+    mut scene := gfx3d.scene(
+        gfx3d.camera(
+            eye,
+            gfx3d.v3(0.0, if args[1] == "near" then 1.9 else 0.0, 0.0 - back),
+            60.0,
+            w.to_float() / h.to_float(),
+        ),
+        items,
+        0x9db8d0,
+    )
+    scene.light.shadows = true
+    scene.light.points = [gfx3d.PointLight(
+        at: gfx3d.v3(0.0, 4.0, 0.0),
+        color: 0xffd0a0,
+        reach: 20.0,
+    )]
+    r.prepare(scene, w, h)?
+    if args.len() > 5
+        fs.write_bytes(args[5], png.encode(r.render(scene, w, h)?)?)?
+    mut cards := List[float]()
+    mut cpus := List[float]()
+    mut draws := 0
+    for f in 0..frames + 30
+        _ := r.render(scene, w, h)?
+        if times := r.timings()
+            draws = times.draws
+            if f >= 30
+                cards.push(times.gpu_ms else 0.0)
+                cpus.push(times.cpu_ms)
+    if cards.len() == 0
+        print("no times")
+        return
+    print("{r.backend()} {args[0]} {args[1]} {w}x{h}: card {middle(cards):.3} ms, preparing {middle(cpus):.3} ms, {draws} draws, pictures {held.to_float() / 1048576.0:.1} MB")

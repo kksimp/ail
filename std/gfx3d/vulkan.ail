@@ -388,6 +388,8 @@ struct Shade
     pipeline int
     clear_pipeline int
     layout int
+    ## The layout of `set`.
+    set_layout int
     set int
     ## The pipelines of a frame with lamps (std.gfx3d.21), and its frame block.
     lit_pipeline int
@@ -413,7 +415,8 @@ struct Shade
 struct LitSet
     mask int
     ## Solid, see-through, layered, bent solid, bent see-through, then four
-    ## for each shader as `Vulkan.painted` has them; 0 where one is not made
+    ## for dyed cloth (std.gfx3d.142) and four for each shader, both as
+    ## `Vulkan.painted` has them; 0 where one is not made
     ## yet: each waits for an item that needs it (`lit_missing`).
     pipes List[int]
     ## Whether a frame was drawn with them yet: a driver may finish a pipeline
@@ -656,6 +659,17 @@ pub struct Vulkan
     textures List[int]
     ## The image, memory, view and descriptor pool behind each of `textures`.
     held List[List[int]]
+    ## For each texture the descriptor set of its dyes (std.gfx3d.142), 0 for
+    ## one without, and what `upload` returned for their three pictures with the
+    ## set's pool; empty lists before the first dyes.
+    dyed_sets List[int] = []
+    dyed_held List[List[List[int]]] = []
+    ## The layout of those sets, that of the pipelines that read one, and those
+    ## pipelines without any effect, as `painted` has them; 0 and none before
+    ## the first dyes.
+    dye_layout int = 0
+    dyed_layout int = 0
+    dyed_pipes List[int] = []
     ## The buffer pictures go to the GPU through, and its size.
     staging Block?
     staging_bytes int
@@ -1317,6 +1331,7 @@ struct Want
     layered bool = false
     paint List[int] = []
     extras int = 0
+    dyed bool = false
 
 ## The most tasks that ask the driver for pipelines at once.
 PIPE_TASKS := 8
@@ -1349,6 +1364,7 @@ fn make_want(device int, w Want, at int)(int, int, str)
         layered: w.layered,
         paint: w.paint,
         extras: w.extras,
+        dyed: w.dyed,
     ) else err
         return (at, 0, err.why)
     (at, one, "")
@@ -1400,6 +1416,7 @@ fn make_pipeline(
     layered bool = false,
     paint List[int] = [],
     extras int = 0,
+    dyed bool = false,
 ) int ! VulkanError
     clear := kind == Kind.Clear
     veil := kind == Kind.Veil
@@ -1421,6 +1438,7 @@ fn make_pipeline(
             extras: extras,
             veiled: veil,
             fringed: kind == Kind.Fringe,
+            dyed: dyed,
         )
     elif glows
         fs_words = spirv.glow_fragment_words()
@@ -3096,8 +3114,14 @@ fn Vulkan.fill(mut self, handle int, tex gfx3d.Texture, from int) ! VulkanError
     release(region)
 
 ## Copies `tex` and all its sizes to an image on the GPU and returns the
-## descriptor set that names it.
-fn Vulkan.upload(mut self, tex gfx3d.Texture)(int, List[int]) ! VulkanError
+## descriptor set that names it. `bytes_only` is for a byte a pixel, and
+## `stacked` for a picture a shader reads as one of several even when alone.
+fn Vulkan.upload(
+    mut self,
+    tex gfx3d.Texture,
+    bytes_only bool = false,
+    stacked bool = false,
+)(int, List[int]) ! VulkanError
     count := tex.levels.len()
     w := tex.levels[0].width
     h := tex.levels[0].height
@@ -3106,8 +3130,10 @@ fn Vulkan.upload(mut self, tex gfx3d.Texture)(int, List[int]) ! VulkanError
     if tex.cube
         u32_at(a, 16, 0x10)
     u32_at(a, 20, 1)
-    # RGBA8 is 37, BC7 145 and BC5 141.
-    format := if tex.blocks == gfx3d.BC7 then 145 elif tex.blocks == gfx3d.BC5 then 141 else 37
+    # R8 is 9, RGBA8 37, BC7 145 and BC5 141.
+    format := if bytes_only then 9 elif tex.blocks
+        == gfx3d.BC7 then 145 elif tex.blocks
+        == gfx3d.BC5 then 141 else 37
     u32_at(a, 24, format)
     u32_at(a, 28, w)
     u32_at(a, 32, h)
@@ -3134,7 +3160,7 @@ fn Vulkan.upload(mut self, tex gfx3d.Texture)(int, List[int]) ! VulkanError
     view_info := info(15, 80)
     i64_at(view_info, 24, handle)
     # VK_IMAGE_VIEW_TYPE_2D is 1, CUBE 3, 2D_ARRAY 5.
-    u32_at(view_info, 32, if tex.cube then 3 else if slices > 1 then 5 else 1)
+    u32_at(view_info, 32, if tex.cube then 3 elif slices > 1 or stacked then 5 else 1)
     u32_at(view_info, 36, format)
     u32_at(view_info, 56, 1)
     u32_at(view_info, 64, count)
@@ -3215,9 +3241,12 @@ fn Vulkan.load_textures(mut self, textures List[gfx3d.Texture]) ! VulkanError
     while self.textures.len() <= textures.len()
         if some and self.load_ns > 0 and self.load_spent + time.mono_ns() - start >= self.load_ns
             break
-        set, held := self.upload(textures[self.textures.len() - 1])?
+        next := self.textures.len() - 1
+        set, held := self.upload(textures[next])?
         self.textures.push(set)
         self.held.push(held)
+        if textures[next].dyes != none
+            self.redye(next + 1, textures[next])?
         some = true
     self.pictures_late = self.textures.len() <= textures.len()
 
@@ -3240,6 +3269,7 @@ pub fn Vulkan.replace_texture(mut self, handle int, tex gfx3d.Texture) ! VulkanE
     at := handle + 1
     if at <= 0 or at >= self.textures.len()
         return
+    self.redye(at, tex)?
     old := self.held[at]
     if old[2] == self.sky_view
         self.sky_view = 0
@@ -4242,6 +4272,7 @@ fn Vulkan.make_shade(mut self) Shade ! VulkanError
         pipeline: pipes[2],
         clear_pipeline: pipes[3],
         layout: layout,
+        set_layout: set_layout,
         set: set,
         lit_pipeline: pipes[4],
         lit_clear_pipeline: pipes[5],
@@ -4301,6 +4332,156 @@ fn Vulkan.shading(mut self) Shade ! VulkanError
     made := self.make_shade()?
     self.shade = made
     made
+
+## Whether the card binds the fifth set, which a dyed item's dyes are.
+pub fn Vulkan.wears_dyes(self) bool
+    self.glows
+
+## Makes what dyed cloth is drawn with (std.gfx3d.142), once: the layouts, the
+## four pipelines without any effect and those of the set with every effect.
+pub fn Vulkan.dyes_ready(mut self) ! VulkanError
+    if self.dyed_layout != 0 or not self.glows
+        return
+    made := self.shading()?
+    bindings := rec(3 * 24)
+    for k in 0..3
+        # A combined image sampler (1) for the fragment stage (0x10).
+        u32_at(bindings, k * 24, k)
+        u32_at(bindings, k * 24 + 4, 1)
+        u32_at(bindings, k * 24 + 8, 1)
+        u32_at(bindings, k * 24 + 12, 0x10)
+    set_info := info(32, 32)
+    u32_at(set_info, 20, 3)
+    i64_at(set_info, 24, bindings)
+    cell := rec(8)
+    unsafe
+        check(
+            vkCreateDescriptorSetLayout(self.device, set_info, 0, cell),
+            "vkCreateDescriptorSetLayout",
+        )?
+    self.dye_layout = take(cell)
+    # The same sets as the lamps' layout up to the last, so those bound stay.
+    sets_of := rec(40)
+    for k in [0, 2, 3]
+        i64_at(sets_of, k * 8, self.texture_layout)
+    i64_at(sets_of, 8, made.set_layout)
+    i64_at(sets_of, 32, self.dye_layout)
+    push_range := rec(12)
+    u32_at(push_range, 0, 0x11)
+    u32_at(push_range, 8, 128)
+    pipeline_layout := info(30, 48)
+    u32_at(pipeline_layout, 20, 5)
+    i64_at(pipeline_layout, 24, sets_of)
+    u32_at(pipeline_layout, 32, 1)
+    i64_at(pipeline_layout, 40, push_range)
+    out := rec(8)
+    unsafe
+        check(
+            vkCreatePipelineLayout(self.device, pipeline_layout, 0, out),
+            "vkCreatePipelineLayout",
+        )?
+    for r in [bindings, set_info, sets_of, push_range, pipeline_layout]
+        release(r)
+    self.dyed_layout = take(out)
+    mut wants := [self.set_want(made.layout, 0, n) for n in 5..9]
+    full := self.lit_set(LIT_FULL)
+    lacks := self.lit_lacks(full)
+    for n in lacks
+        wants.push(self.set_want(made.layout, LIT_FULL, n))
+    pipes := make_pipelines(self.device, wants) else err
+        self.dyed_layout = 0
+        return err
+    self.dyed_pipes = pipes[0..4]
+    for i, n in lacks.enumerate()
+        self.lit_sets[full].pipes[n] = pipes[4 + i]
+    self.slow_pipes += lacks.len()
+
+## Puts the dyes of `tex` in the place of those of the texture `at`, or
+## nothing when it has none (std.gfx3d.142).
+fn Vulkan.redye(mut self, at int, tex gfx3d.Texture) ! VulkanError
+    if tex.dyes == none and at >= self.dyed_sets.len()
+        return
+    while self.dyed_sets.len() <= at
+        self.dyed_sets.push(0)
+        self.dyed_held.push([])
+    old := self.dyed_held[at]
+    self.dyed_sets[at] = 0
+    self.dyed_held[at] = []
+    if old.len() > 0
+        self.finish()?
+        unsafe
+            check(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
+            for one in old
+                vkDestroyDescriptorPool(self.device, one[3], 0)
+                if one[0] != 0
+                    vkDestroyImageView(self.device, one[2], 0)
+                    vkDestroyImage(self.device, one[0], 0)
+                    vkFreeMemory(self.device, one[1], 0)
+    dyes := tex.dyes else return
+    self.dyes_ready()?
+    size := tex.levels[0]
+    mut palette := List[u8]()
+    for c in dyes.colors
+        for shift in [16, 8, 0]
+            palette.push(((c >> shift) & 255).to_u8())
+        palette.push(255.to_u8())
+    far := gfx3d.Texture(levels: dyes.far[0], more: dyes.far[1..dyes.far.len()], blocks: tex.blocks)
+    slots := gfx3d.Texture(levels: [image.Image(
+        width: size.width,
+        height: size.height,
+        pixels: dyes.slots,
+    )])
+    colors := gfx3d.Texture(levels: [image.Image(
+        width: gfx3d.DYE_SLOTS,
+        height: dyes.far.len(),
+        pixels: bytes.from_list(palette),
+    )])
+    _, far_held := self.upload(far, stacked: true)?
+    _, slots_held := self.upload(slots, bytes_only: true)?
+    _, colors_held := self.upload(colors)?
+    mut held := [far_held, slots_held, colors_held]
+    pool_size := rec(8)
+    u32_at(pool_size, 0, 1)
+    u32_at(pool_size, 4, 3)
+    pool_info := info(33, 40)
+    u32_at(pool_info, 20, 1)
+    u32_at(pool_info, 24, 1)
+    i64_at(pool_info, 32, pool_size)
+    pool_cell := rec(8)
+    unsafe
+        check(
+            vkCreateDescriptorPool(self.device, pool_info, 0, pool_cell),
+            "vkCreateDescriptorPool",
+        )?
+    pool := take(pool_cell)
+    layouts := rec(8)
+    i64_at(layouts, 0, self.dye_layout)
+    alloc := info(34, 40)
+    i64_at(alloc, 16, pool)
+    u32_at(alloc, 24, 1)
+    i64_at(alloc, 32, layouts)
+    set_cell := rec(8)
+    unsafe
+        check(vkAllocateDescriptorSets(self.device, alloc, set_cell), "vkAllocateDescriptorSets")?
+    set := take(set_cell)
+    image_info := rec(24)
+    write := info(35, 64)
+    for k in 0..3
+        i64_at(image_info, 0, self.samplers[0])
+        i64_at(image_info, 8, held[k][2])
+        u32_at(image_info, 16, 5)
+        i64_at(write, 16, set)
+        u32_at(write, 24, k)
+        u32_at(write, 32, 1)
+        u32_at(write, 36, 1)
+        i64_at(write, 40, image_info)
+        unsafe
+            vkUpdateDescriptorSets(self.device, 1, write, 0, 0)
+    for r in [pool_size, pool_info, layouts, alloc, image_info, write]
+        release(r)
+    held.push([0, 0, 0, pool])
+    self.dyed_sets[at] = set
+    self.dyed_held[at] = held
 
 ## Builds the pipelines of the shader with `code` (std.gfx3d.41).
 pub fn Vulkan.add_shader(mut self, code List[int]) ! VulkanError
@@ -4373,12 +4554,12 @@ fn Vulkan.lit_set(mut self, mask int) int
 ## Which pipelines the set `at` still lacks, by their places in it, with room
 ## made for all of them.
 fn Vulkan.lit_lacks(mut self, at int) List[int]
-    wanted := 5 + 4 * self.codes.len()
+    wanted := 9 + 4 * self.codes.len()
     while self.lit_sets[at].pipes.len() < wanted
         self.lit_sets[at].pipes.push(0)
     mut lacks := List[int]()
     for n in 0..wanted
-        if self.lit_sets[at].pipes[n] == 0
+        if self.lit_sets[at].pipes[n] == 0 and (n < 5 or n >= 9 or self.dyed_layout != 0)
             lacks.push(n)
     lacks
 
@@ -4389,17 +4570,19 @@ fn for_bent(n int) bool
 ## The pipeline at `n` of the set of `mask` (see `LitSet.pipes`).
 fn Vulkan.set_want(self, layout int, mask int, n int) Want
     clear := if n < 5 then n == 1 or n == 4 else (n - 5) % 2 == 1
+    dyed := n >= 5 and n < 9
     Want(
-        layout: layout,
+        layout: if dyed then self.dyed_layout else layout,
         render_pass: self.render_pass,
         kind: if clear then Kind.Clear else Kind.Solid,
         shadows: true,
         lit: true,
         bends: for_bent(n),
-        glows: self.glows,
+        glows: self.glows and not dyed,
         layered: n == 2,
-        paint: if n < 5 then [] else self.codes[(n - 5) / 4],
+        paint: if n < 9 then [] else self.codes[(n - 9) / 4],
         extras: mask,
+        dyed: dyed,
     )
 
 ## Makes the pipelines of the set `at` in the places `slots`, all at once.
@@ -4418,10 +4601,12 @@ fn Vulkan.build_lit(mut self, at int, slots List[int]) ! VulkanError
 
 ## Where in a `LitSet` the pipeline of an item stands; `shader` is `ABSENT`
 ## for one without a shader of its own.
-fn lit_slot(bends bool, clear bool, layered bool, shader int) int
+fn lit_slot(bends bool, clear bool, layered bool, shader int, dyed bool) int
     side := if clear then 1 else 0
+    if dyed
+        return 5 + (if bends then 2 else 0) + side
     if shader != ABSENT
-        return 5 + 4 * shader + (if bends then 2 else 0) + side
+        return 9 + 4 * shader + (if bends then 2 else 0) + side
     if bends
         return 3 + side
     if layered then 2 else side
@@ -4446,6 +4631,7 @@ fn cut_plain(item gfx3d.Instance, run gfx3d.Run) bool
         and run.item >= 0
         and item.layers == none
         and item.shader == none
+        and item.dye_row == none
         and item.patched() <= 0.0
         and item.through <= 0.0
         and item.veil == none
@@ -4736,6 +4922,7 @@ fn Vulkan.set_wanted(
             scene.items[k].alpha < 1.0,
             scene.items[k].layers != none,
             scene.items[k].shader else ABSENT,
+            scene.items[k].dye_row != none,
         ))
     if plain
         for kind in self.cut_lacks(mask)
@@ -5467,6 +5654,7 @@ fn Vulkan.record(
             item_shine := if n < 0 then sky_item.shine elif scene.items[n].material() then 1.0 else scene.items[n].shine
             item_texture := if n < 0 then (sky_item.texture else ABSENT) else (scene.items[n].texture else ABSENT)
             item_weights := if n < 0 then (sky_item.weights else ABSENT) else (scene.items[n].weights else ABSENT)
+            item_dyed := n >= 0 and self.dyed_layout != 0 and scene.items[n].dye_row != none
             item_veiled := if n < 0 then sky_item.veil != none else scene.items[n].veil != none
             if rear >= 0 and not deepened
                 # The depth of every cut-out from here on, with a shader that
@@ -5669,6 +5857,7 @@ fn Vulkan.record(
                     item_alpha < 1.0,
                     item_layers != ABSENT,
                     if item_shader < self.painted.len() then item_shader else ABSENT,
+                    item_dyed,
                 )
             mut chosen := if item_alpha < 1.0 then glass_bare else solid_bare
             if item_cutoff > 0.0
@@ -5676,12 +5865,12 @@ fn Vulkan.record(
             if made := shade
                 if run.bends
                     chosen = made.bent[(if lit then 4 else 2) + (if item_alpha < 1.0 then 1 else 0)]
-                    if not lit and item_shader == ABSENT
+                    if not lit and item_shader == ABSENT and not item_dyed
                         slot_of = -1
                 elif item_layers != ABSENT
                     chosen = made.layered_pipeline
                 elif lamps and not lit
-                    if item_shader == ABSENT
+                    if item_shader == ABSENT and not item_dyed
                         slot_of = -1
                     chosen = if item_alpha < 1.0 then made.clear_pipeline else made.pipeline
                     if item_emissive != ABSENT and made.glow_pipeline != 0
@@ -5691,6 +5880,8 @@ fn Vulkan.record(
                 if at < self.painted.len()
                     which := (if run.bends then 2 else 0) + (if item_alpha < 1.0 then 1 else 0)
                     chosen = self.painted[at][which]
+            if item_dyed
+                chosen = self.dyed_pipes[(if run.bends then 2 else 0) + (if item_alpha < 1.0 then 1 else 0)]
             if slot_of >= 0 and rear < 0 and not item_veiled
                 chosen = self.lit_pipe(now, slot_of)
             if takes and n >= 0 and scene.items[n].unshaded()
@@ -5715,6 +5906,14 @@ fn Vulkan.record(
                     continue
                 # No list of the four for every run: it was two blocks a draw.
                 mut handle := item_emissive
+                if item_dyed and slot == 3
+                    # Its dyes stand in the emissive map's place, by a number
+                    # no picture has.
+                    if bound[3] != -2 - item_texture
+                        bound[3] = -2 - item_texture
+                        i64_at(picture, 0, self.dyed_sets[item_texture + 1])
+                        vkCmdBindDescriptorSets(cb, 0, self.dyed_layout, 4, 1, picture, 0, 0)
+                    continue
                 if slot == 0
                     handle = if ground then item_layers else item_texture
                 elif slot == 1
@@ -6686,6 +6885,10 @@ fn Vulkan.record_unshaded(
                 if slot > 0 and (not lamps or (at == 4 and not self.glows))
                     continue
                 mut handle := item.emissive else ABSENT
+                if slot == 3 and item.dye_row != none and self.dyed_layout != 0
+                    i64_at(picture, 0, self.dyed_sets[(item.texture else 0) + 1])
+                    vkCmdBindDescriptorSets(cb, 0, self.dyed_layout, 4, 1, picture, 0, 0)
+                    continue
                 if slot == 0
                     handle = if ground then (item.layers else ABSENT) else (item.texture else ABSENT)
                 elif slot == 1

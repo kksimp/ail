@@ -114,6 +114,10 @@ SHADERS := """
     // The effects this copy of the mesh shader is built with, added up as
     // gfx3d.EXTRA_* (Scene.lit_extras): a scene without one runs no code of it.
     constant int fx_set [[function_constant(0)]];
+    // 1 in the copy for dyed cloth (std.gfx3d.142), 0 in every other, which has
+    // neither its code nor its pictures.
+    constant int dyes_worn [[function_constant(2)]];
+    constant bool dyed = dyes_worn != 0;
     static float3 rgb_of(float packed) \{
         uint c = uint(packed);
         return float3(float((c >> 16) & 255), float((c >> 8) & 255), float(c & 255)) / 255.0;
@@ -854,6 +858,38 @@ SHADERS := """
         }
         return float3(over.x, over.y, 1.0 - min(most * 6.0, 1.0));
     }
+    // soft.dyed: near, the colors of the four nearest slots blended, times the
+    // light, under the dirt (gfx3d.dyed_tint); from half its size down the
+    // row's own picture; between the two sizes both.
+    static float3 dyed_seen(texture2d<float> cut, sampler smooth, texture2d_array<float> small,
+                            texture2d<float> slots, texture2d<float> colors, float2 uv, float2 tx, float2 ty,
+                            float row) \{
+        constexpr sampler repeats(filter::linear, mip_filter::linear, address::repeat);
+        float2 size = float2(float(slots.get_width()), float(slots.get_height()));
+        float2 right = tx * size;
+        float2 down = ty * size;
+        float copy = 0.5 * log2(max(max(dot(right, right), dot(down, down)), 1.0));
+        float3 far = float3(0.0);
+        if (copy > 0.0) far = small.sample(repeats, uv, uint(row), level(copy - 1.0)).rgb;
+        if (copy >= 1.0) return far;
+        uint line = uint(row);
+        float2 spot = (uv - floor(uv)) * size - 0.5;
+        float2 low = floor(spot);
+        float2 part = spot - low;
+        float2 high = low + 1.0;
+        // Around the picture's edge to the other side.
+        uint2 a = uint2(low - floor(low / size) * size + 0.5);
+        uint2 b = uint2(high - floor(high / size) * size + 0.5);
+        float3 c00 = colors.read(uint2(uint(slots.read(a).r * 255.0 + 0.5), line)).rgb;
+        float3 c10 = colors.read(uint2(uint(slots.read(uint2(b.x, a.y)).r * 255.0 + 0.5), line)).rgb;
+        float3 c01 = colors.read(uint2(uint(slots.read(uint2(a.x, b.y)).r * 255.0 + 0.5), line)).rgb;
+        float3 c11 = colors.read(uint2(uint(slots.read(b).r * 255.0 + 0.5), line)).rgb;
+        float3 dye = mix(mix(c00, c10, part.x), mix(c01, c11, part.x), part.y);
+        float2 held = cut.sample(smooth, uv, level(0.0)).rg;
+        float3 mud = colors.read(uint2(15, line)).rgb;
+        float3 near = mix(min(dye * (held.x * 255.0 / 128.0), float3(1.0)), mud, held.y);
+        return mix(near, far, copy);
+    }
     /*SHADE*/
     fragment float4 mesh_f(V in [[stage_in]], bool front [[front_facing]],
                            constant Frame& f [[buffer(0)]],
@@ -879,7 +915,10 @@ SHADERS := """
                            texture2d<float> was [[texture(10)]],
                            texture2d<float> was_deep [[texture(11)]],
                            texture3d<float> probe_pic [[texture(12)]],
-                           texture2d<float> cloud [[texture(13)]]) \{
+                           texture2d<float> cloud [[texture(13)]],
+                           texture2d_array<float> dye_far [[texture(14), function_constant(dyed)]],
+                           texture2d<float> dye_slots [[texture(15), function_constant(dyed)]],
+                           texture2d<float> dye_colors [[texture(16), function_constant(dyed)]]) \{
         float3 n = normalize(in.n);
         float cut = in.mat.w;
         float3 px = dfdx(in.world);
@@ -899,6 +938,12 @@ SHADERS := """
             cut = 0.0;
         }
         float4 sampled = sunk ? picture.sample(smooth, in.uv, gradient2d(tx, ty)) : picture.sample(smooth, in.uv);
+        if (dyed) \{
+            // The blue holds twice the item's row of colors as well.
+            float row = floor(in.color.z * 0.5);
+            in.color.z -= 2.0 * row;
+            sampled.rgb = dyed_seen(picture, smooth, dye_far, dye_slots, dye_colors, in.uv, tx, ty, row);
+        }
         // A veil (std.gfx3d.68): mat.z from 1048576 up is its slot, and mat.w
         // its own alpha in place of a cut-off.
         int veil = int(in.mat.z + 0.5) >> 20;
@@ -3098,13 +3143,16 @@ struct LitSet
     mask int
     ## By `lit_slot`: with cut-outs, solid whole, see-through, veil; the same
     ## four for meshes that bend; the soft edges of cut-outs (std.gfx3d.113)
-    ## and those of meshes that bend; then four for each shader: solid,
+    ## and those of meshes that bend; for dyed cloth (std.gfx3d.142) the first
+    ## three of those for each kind of mesh; then four for each shader: solid,
     ## see-through and the two for meshes that bend. 0 where one is not made.
     pipes List[int]
 
-## The first place in a `LitSet` for soft edges, and for a game's shaders.
+## The first place in a `LitSet` for soft edges, for dyed cloth and for a
+## game's shaders.
 FRINGE_SLOT := 8
-OWN_SLOTS := 10
+DYED_SLOT := 10
+OWN_SLOTS := 16
 
 ## Where in a `LitSet` the pipeline of a cut-out's soft edge stands.
 fn fringe_slot(bends bool) int
@@ -3120,7 +3168,10 @@ fn lit_slot(item gfx3d.Instance, bends bool, shaders int) int
         if at < shaders
             return OWN_SLOTS + 4 * at + (if bends then 2 else 0) + (if clear then 1 else 0)
     # A solid item with no cut-off throws no pixel away.
-    side + (if clear then 2 elif item.cutoff <= 0.0 and item.fade == 0.0 then 1 else 0)
+    kind := if clear then 2 elif item.cutoff <= 0.0 and item.fade == 0.0 then 1 else 0
+    if item.dye_row != none
+        return DYED_SLOT + (if bends then 3 else 0) + kind
+    side + kind
 
 ## The device, the pipelines, the textures of the last size drawn and the
 ## meshes uploaded so far.
@@ -3205,6 +3256,9 @@ pub struct Metal
     ## For a texture of layers, by its place in `textures`, its other three
     ## (std.gfx3d.34).
     slices Map[int, List[int]]
+    ## By the same place, for one with dyes (std.gfx3d.142): the pictures of all
+    ## its rows as one texture, its slots and the rows' colors.
+    dyed Map[int, List[int]] = Map[int, List[int]]()
     samplers List[int]
     ## What the last frame cost, without its counts (std.gfx3d.29).
     pub timings gfx3d.Timings?
@@ -3616,6 +3670,8 @@ struct Bound
     skin int
     uvs int
     records bool
+    ## The place of the texture whose dyes are bound (std.gfx3d.142).
+    dyes int = -1
 
 fn unbound() Bound
     Bound(
@@ -3800,17 +3856,21 @@ struct Want
     part Part
     bends bool
     effects int
+    dyed bool = false
 
 ## The values of a shader's function constants with `value` for constant `at`.
 ## MTLDataTypeInt is 29.
 fn constant_values(value int, at int) int
     values := msg0(class_of("MTLFunctionConstantValues"), "new")
+    set_constant(values, value, at)
+    values
+
+fn set_constant(values int, value int, at int)
     unsafe
         held := mem.alloc(1, 0)
         held.write(value)
         msg3(values, "setConstantValue:type:atIndex:", address(mem.cast(held, 0.to_u8())), 29, at)
         mem.free(held)
-    values
 
 ## The shader `name` of `library` with `value` for its function constant `at`.
 fn constant_function(library int, name str, value int, at int) int
@@ -3871,7 +3931,9 @@ fn make_pipelines(device int, wants List[Want]) List[int] ! MetalError
         mut found := -1
         for k in 0..first_with.len()
             other := wants[first_with[k]]
-            if other.library == wants[i].library and other.effects == wants[i].effects
+            if other.library == wants[i].library
+                and other.effects == wants[i].effects
+                and other.dyed == wants[i].dyed
                 found = k
         if found < 0
             found = first_with.len()
@@ -3879,6 +3941,8 @@ fn make_pipelines(device int, wants List[Want]) List[int] ! MetalError
         shader_of.push(found)
     owners := [wants[i].library for i in first_with]
     values := [constant_values(wants[i].effects, 0) for i in first_with]
+    for k, i in first_with.enumerate()
+        set_constant(values[k], if wants[i].dyed then 1 else 0, 2)
     name := ns_string("mesh_f")
     shaders := at_once(
         owners,
@@ -5015,6 +5079,74 @@ fn upload_cube(device int, tex gfx3d.Texture) int
                 mem.free(region)
     made
 
+## The pictures `rows`, each with all its sizes, as the layers of one texture
+## (std.gfx3d.142).
+fn upload_rows(device int, rows List[List[image.Image]], blocks int) int
+    desc := msg4(
+        class_of("MTLTextureDescriptor"),
+        "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+        pixel_format(blocks),
+        rows[0][0].width,
+        rows[0][0].height,
+        1,
+    )
+    # MTLTextureType2DArray is 3.
+    msg1(desc, "setTextureType:", 3)
+    msg1(desc, "setArrayLength:", rows.len())
+    msg1(desc, "setMipmapLevelCount:", rows[0].len())
+    made := msg1(device, "newTextureWithDescriptor:", desc)
+    if made == 0
+        return 0
+    for row, levels in rows.enumerate()
+        for i, level in levels.enumerate()
+            unsafe
+                region := mem.alloc(6, 0)
+                region.offset(3).write(level.width)
+                region.offset(4).write(level.height)
+                region.offset(5).write(1)
+                msg6(
+                    made,
+                    "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:",
+                    address(mem.cast(region, 0.to_u8())),
+                    i,
+                    row,
+                    gpu_vec_addr(level.pixels),
+                    row_bytes(level.width, blocks),
+                    level.pixels.len(),
+                )
+                mem.free(region)
+    made
+
+## A texture of one byte a pixel and one size.
+fn upload_slots(device int, w int, h int, slots bytes) int
+    # MTLPixelFormatR8Unorm is 10.
+    desc := msg4(
+        class_of("MTLTextureDescriptor"),
+        "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+        10,
+        w,
+        h,
+        0,
+    )
+    made := msg1(device, "newTextureWithDescriptor:", desc)
+    if made == 0
+        return 0
+    unsafe
+        region := mem.alloc(6, 0)
+        region.offset(3).write(w)
+        region.offset(4).write(h)
+        region.offset(5).write(1)
+        msg4(
+            made,
+            "replaceRegion:mipmapLevel:withBytes:bytesPerRow:",
+            address(mem.cast(region, 0.to_u8())),
+            0,
+            gpu_vec_addr(slots),
+            w,
+        )
+        mem.free(region)
+    made
+
 ## Gives `enc` the texture a handle names (the white one for none) at `slot`,
 ## 1 to 3, with its sampler.
 fn Metal.bind_texture(self, enc int, handle int?, slot int)
@@ -5050,6 +5182,16 @@ fn Metal.plain(self, enc int, mut bound Bound, slot int, tex int)
     if bound.pictures[slot] != tex
         bound.pictures[slot] = tex
         send2(enc, self.hot.picture, tex, slot)
+
+## Gives `enc` the dyes of the texture at `at`, slots 14 to 16, unless the draw
+## before left them there (std.gfx3d.142).
+fn Metal.wear(self, enc int, mut bound Bound, at int)
+    if bound.dyes == at
+        return
+    held := self.dyed.get(at) else return
+    bound.dyes = at
+    for k in 0..3
+        send2(enc, self.hot.picture, held[k], 14 + k)
 
 ## Gives `enc` the frame's records, once. A draw says where its own start
 ## with its base instance, which the shaders' instance number includes.
@@ -5106,7 +5248,7 @@ fn Metal.load_textures(mut self, textures List[gfx3d.Texture]) ! MetalError
         self.keep_slices(self.textures.len() - 1, tex)
         some = true
     self.pictures_late = self.textures.len() <= textures.len()
-    if self.textures.contains(0)
+    if self.textures.contains(0) or self.dyed.values().any(|held| held.contains(0))
         return MetalError(why: "std.gfx3d.17: cannot make a texture")
 
 ## Frees the uploaded texture of `handle` and uploads `tex` in its place; one not
@@ -5124,6 +5266,10 @@ pub fn Metal.replace_texture(mut self, handle int, tex gfx3d.Texture)
         for slice in held
             msg0(slice, "release")
         self.slices.remove(at)
+    if held := self.dyed.get(at)
+        for picture in held
+            msg0(picture, "release")
+        self.dyed.remove(at)
     self.textures[at] = upload(self.device, tex)
     self.chosen[at] = self.sampler_for(tex.anisotropy)
     self.keep_slices(at, tex)
@@ -5134,6 +5280,23 @@ fn Metal.keep_slices(mut self, at int, tex gfx3d.Texture)
         self.slices[at] = [
             upload(self.device, gfx3d.Texture(levels: levels, blocks: tex.blocks))
             for levels in tex.more
+        ]
+    if dyes := tex.dyes
+        size := tex.levels[0]
+        mut palette := List[u8]()
+        for c in dyes.colors
+            for shift in [16, 8, 0]
+                palette.push(((c >> shift) & 255).to_u8())
+            palette.push(255.to_u8())
+        colors := image.Image(
+            width: gfx3d.DYE_SLOTS,
+            height: dyes.far.len(),
+            pixels: bytes.from_list(palette),
+        )
+        self.dyed[at] = [
+            upload_rows(self.device, dyes.far, tex.blocks),
+            upload_slots(self.device, size.width, size.height, dyes.slots),
+            upload(self.device, gfx3d.Texture(levels: [colors])),
         ]
 
 ## Color `rgb` as four floats, red and blue exchanged when `swap`.
@@ -5277,6 +5440,22 @@ fn Metal.hold_records(mut self, records List[u8]) ! MetalError
         return
     copy_bytes(msg0(self.instances, "contents"), records)
 
+## Makes the pipelines of dyed cloth with every effect (std.gfx3d.142), solid
+## with no cut-off, straight and bent, once.
+pub fn Metal.dyes_ready(mut self) ! MetalError
+    mut wanted := List[(int, int)]()
+    for slot in [DYED_SLOT + 1, DYED_SLOT + 4]
+        if self.lit_lacks(0, slot)
+            wanted.push((0, slot))
+    if wanted.len() == 0
+        return
+    unsafe
+        held := objc_autoreleasePoolPush()
+        self.build_lit(wanted) else err
+            objc_autoreleasePoolPop(held)
+            return err
+        objc_autoreleasePoolPop(held)
+
 ## Compiles the shader with `code` (std.gfx3d.41), the mesh shaders with its
 ## function in them, and makes its pipelines with every effect for meshes that
 ## do not bend.
@@ -5320,12 +5499,21 @@ fn Metal.lit_want(self, mask int, slot int) Want
             bends: slot >= 4,
             effects: if part == 3 then mask else dry(mask),
         )
-    if slot < OWN_SLOTS
+    if slot < DYED_SLOT
         return Want(
             library: self.fringe_lib,
             part: Part.Fringe,
             bends: slot == FRINGE_SLOT + 1,
             effects: dry(mask),
+        )
+    if slot < OWN_SLOTS
+        part = (slot - DYED_SLOT) % 3
+        return Want(
+            library: if part == 1 then self.whole else self.library,
+            part: [Part.Cut, Part.Whole, Part.Clear][part],
+            bends: slot >= DYED_SLOT + 3,
+            effects: dry(mask),
+            dyed: true,
         )
     part = (slot - OWN_SLOTS) % 4
     Want(
@@ -7070,6 +7258,8 @@ fn Metal.run(
                     five = held[0]
                     six = held[1]
                     seven = held[2]
+            if scene.items[run.item].dye_row != none
+                self.wear(enc, mut bound, one)
             self.pictured(enc, mut bound, 1, one)
             self.pictured(enc, mut bound, 2, two)
             self.pictured(enc, mut bound, 3, self.place_of(scene.items[run.item].roughness))

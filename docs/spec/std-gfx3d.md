@@ -3780,3 +3780,58 @@ fn main()
     print("{pose.len()} joints, the hem at {x}")   # 3 joints, the hem at 2.0
 
 ```
+
+**std.gfx3d.142** — `renderer.add_dyes(picture, slots, rows)` keeps one cut of
+cloth and the colors of each outfit, and `Instance.dye_row` says which outfit an
+item with that `texture` wears; items of one mesh in different rows draw with
+one call. `picture` has the light in red (128 leaves a dye as it is), the dirt
+in green and the cut-out in alpha; `slots`, as large, a slot 0 to
+`DYE_SLOTS` - 1 in red; a row up to `DYE_SLOTS` (16) colors, the last being the
+dirt's. A pixel is `row[slot] * light`, at most white, mixed with the dirt's
+color by the dirt (`gfx3d.dyed_tint`), and then what the picture's color is for
+any item: `Instance.color` multiplies it, and light, wetness, maps, relief and a
+finish take it from there.
+
+The cloth looks as one with a dyed picture of its own would at its two nearest
+sizes. Where it is drawn at its full size the colors of the four nearest slots
+are blended, then lit; from half its width down each row has a picture, dyed
+at full size and made smaller; between the two both are mixed. `over`, a picture
+as large laid by its alpha over the dyed ones before they are made smaller,
+shows only in those: fixed colors for a crowd far away.
+
+There are at most `DYE_ROWS` (256) rows. `gfx3d.dyed` makes the texture beside
+the frames for `add_prepared`, `gfx3d.packed` packs it, and
+`texture.add_dye_row(colors)` adds a row, which `update_prepared` hands over. An
+item whose `texture` has no dyes or not that row, or that has `layers`, a
+`shader` or a `veil`, is drawn as without `dye_row`, and so are all on a card
+that binds only four descriptor sets. A dyed item shows no `emissive` map and no
+`patches`, has no soft edge, and its picture is read with no anisotropy.
+*(ADR 1852)*
+
+```ail rules=std.gfx3d.142
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn plain(red int) image.Image
+    image.Image(width: 2, height: 2, pixels: bytes.from_list([
+        (if k % 4 == 0 then red else k % 4 / 3 * 255).to_u8()
+        for k in 0..16
+    ]))
+
+fn main() !
+    mut r := render.software()
+    body := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    # Slot 0 everywhere, in red for one outfit and in blue for the other.
+    coat := r.add_dyes(plain(128), plain(0), [[0xff0000], [0x0000ff]])?
+    guard := gfx3d.Instance(
+        mesh: body,
+        at: gfx3d.v3(0.0, 0.0, 0.0),
+        color: 0xffffff,
+        texture: coat,
+        dye_row: 1,
+    )
+    camera := gfx3d.camera(gfx3d.v3(0.0, 0.0, 3.0), gfx3d.v3(0.0, 0.0, 0.0), 40.0, 1.0)
+    seen := r.render(gfx3d.scene(camera, [guard], 0), 16, 16)?.pixel(8, 8)
+    print("red {seen >> 24}, blue {((seen >> 8) & 255) > 0}") # red 0, blue true
+```

@@ -27,7 +27,7 @@ float3 make_float3(float); float3 make_float3(float, float, float);
 float3 make_float3(float3); float3 make_float3(packed_float3);
 float4 make_float4(float); float4 make_float4(float, float, float, float);
 float4 make_float4(float2, float, float); float4 make_float4(float3, float);
-uint2 make_uint2(int, int);
+uint2 make_uint2(int, int); uint2 make_uint2(float2);
 float4 operator*(float4x4, float4);
 float4x4 operator*(float4x4, float4x4);
 #define device
@@ -37,11 +37,13 @@ float4x4 operator*(float4x4, float4x4);
 #define kernel
 #define thread
 namespace filter { constexpr int linear = 0; }
-namespace address { constexpr int clamp_to_edge = 0; }
-struct sampler { sampler() = default; constexpr sampler(int, int) {} };
+namespace address { constexpr int clamp_to_edge = 0; constexpr int repeat = 0; }
+namespace mip_filter { constexpr int linear = 0; }
+struct sampler { sampler() = default; constexpr sampler(int, int) {} constexpr sampler(int, int, int) {} };
 struct level { level(float); };
 struct gradient2d { gradient2d(float2, float2); };
 template <class T> struct texture2d { float4 sample(sampler, float2) const; float4 sample(sampler, float2, level) const; float4 sample(sampler, float2, gradient2d) const; float4 read(uint2) const; uint get_width() const; uint get_height() const; };
+template <class T> struct texture2d_array { float4 sample(sampler, float2, uint, level) const; };
 template <class T> struct depth2d { float read(uint2) const; };
 template <class T> struct texturecube { float4 sample(sampler, float3, level) const; };
 template <class T> struct texture3d { float4 sample(sampler, float3, level) const; };
