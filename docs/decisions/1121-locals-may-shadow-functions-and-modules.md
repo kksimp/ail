@@ -54,6 +54,19 @@ Options:
   shape on purpose, reading the field through `self.d` on the same line; the
   error costs a round and the rename adds nothing a reader needs.
 
+### Methods (amended 2026-12-24)
+
+`trait.method.7` let a local share a method's name because a method is only
+reached through a call. A local that holds a function is called too
+(`type.fn.3`, `type.fn.9`), and the rule did not say which one `f()` means. The
+built program called the local; `ail check` typed the method and called the
+local unused; `ail fmt` wrote `self.f()`, which changed what the program did.
+Now the local hides the method, as it hides a function or a field. Rejected:
+the method wins. Programs would change what they do, and a local function would
+be the one local that its own name does not reach. A local that holds no
+function still leaves `f()` to the method (`n := size()`, then `size()`).
+Where the source does not show which it is, `ail fmt` leaves the call bare.
+
 ## Implementation
 
 - `compiler/load/resolve.ail`: the resolver keeps the locals in scope (pushed

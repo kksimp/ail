@@ -1,7 +1,8 @@
 ## Copies of a list a collection method builds from stored elements (own.val.1, #2886). `take`, `reversed`,
 ## `concat`, `sorted` and a map's `values` give a new list whose elements are the stored objects themselves.
-## Reading such a list in place needs nothing more; where it is kept, its elements are copied when they are
-## lists, maps, sets, structs or tuples.
+## Reading such a list in place needs nothing more; where it is kept, or given to a function that writes the
+## elements through a `ref` (lower_refalias.ail), its elements are copied when they are lists, maps, sets,
+## structs or tuples.
 
 use ast
 
@@ -64,3 +65,29 @@ fn read_source(value ast.Expr) ast.Expr
     match value
         Method(recv, name, _, _) => if shares_name(name) then recv else value
         _ => value
+
+## Whether a cell may hold the elements of `r`, objects a list made of them shares.
+fn Lower.holds_elems(self, r ast.Expr) bool
+    t := self.recv_ty(r) else Ty.Unknown
+    match t
+        List(el) => needs_copy(el) and self.held_outside(r)
+        Map(_, v) => needs_copy(v) and self.held_outside(r)
+        # `xs.reversed().take(3)`: the inner list tells.
+        _ => self.held_outside(r)
+
+## Whether an arm of the `if` or `match` `e` gives a list whose elements a cell may hold.
+fn Lower.arm_shares(self, e ast.Expr) bool
+    match e
+        If(branches, els, _, _) =>
+            for br in branches
+                if self.tail_held(br.body)
+                    return true
+            self.tail_held(els else [])
+        Match(_, arms, _) => arms.any(|a| self.tail_held(a.body))
+        _ => false
+
+fn Lower.tail_held(self, body List[ast.Stmt]) bool
+    if body.len() == 0
+        return false
+    e := eval_tail(body) else return false
+    self.held_outside(e)

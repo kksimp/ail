@@ -291,3 +291,38 @@ pub fn Asm.zcvtdq2ps_m(mut self, dst int, m Mem)
 ## `vfmadd231ps dst, a, b`: `dst = a * b + dst`.
 pub fn Asm.zfmadd231ps(mut self, dst int, a int, b int)
     self.zrr(2, 1, 184, dst, a, b)
+
+## `vfmadd231ps dst, a, [m]`: `dst = a * m + dst`, `m` sixteen singles.
+pub fn Asm.zfmadd231ps_m(mut self, dst int, a int, m Mem)
+    self.zrm(2, 1, 184, dst, a, m, 64, false)
+
+pub fn Asm.zpaddd_b(mut self, dst int, a int, m Mem)
+    self.zrm(1, 1, 254, dst, a, m, 4, true)
+
+## `vrndscaleps dst, src, 9`: each single rounded toward minus infinity, no exception.
+pub fn Asm.zfloorps(mut self, dst int, src int)
+    self.zrr(3, 1, 8, dst, 0, src)
+    self.byte(9)
+
+pub fn Asm.zcvtps2dq(mut self, dst int, src int)
+    self.zrr(1, 1, 91, dst, 0, src)
+
+## `vcmpps k, a, b, pred` into the mask register `k` (1 to 7), and with `b` one single of memory in every lane.
+pub fn Asm.zcmpps(mut self, k int, a int, b int, pred int)
+    self.zrr(1, 0, 194, k, a, b)
+    self.byte(pred)
+
+pub fn Asm.zcmpps_b(mut self, k int, a int, m Mem, pred int)
+    self.zrm(1, 0, 194, k, a, m, 4, true)
+    self.byte(pred)
+
+## `vmovaps dst{k}, src`: the lanes of `src` that `k` has; `zmovaps_kz` zeroes the others.
+pub fn Asm.zmovaps_k(mut self, dst int, src int, k int)
+    at0 := self.code.len()
+    self.zrr(1, 0, 40, dst, 0, src)
+    self.code[at0 + 3] = (self.code[at0 + 3].to_int() + k).to_u8()
+
+pub fn Asm.zmovaps_kz(mut self, dst int, src int, k int)
+    at0 := self.code.len()
+    self.zrr(1, 0, 40, dst, 0, src)
+    self.code[at0 + 3] = (self.code[at0 + 3].to_int() + 128 + k).to_u8()

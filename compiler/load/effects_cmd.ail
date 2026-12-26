@@ -40,6 +40,12 @@ fn parallel_report(loaded Loaded, path str, json bool) str
         ]
         return "\{\"ail_api\":1,\"loops\":[{items.join(",")}]}\n"
     mut out := ""
+    mut size := 0
+    for text in loaded.texts
+        size += text.len()
+    # ADR 0911: `ail build` skips the loop proof past this (PROOF_MAX_BYTES in main.ail).
+    if size > 1500000
+        out = "note: about {size} bytes of source, over 1500000: `ail build` splits no loop by itself here (ADR 0911), so `parallel` below holds only for `par for`\n"
     for fr in check.fork_rows(loaded.program)
         out = "{out}{place(files, path, fr.pos)} {fr.func} calls {fr.callees.join(", ")}: {fr.verdict} (conc.par.15: {fr.reason})\n"
     for r in rows

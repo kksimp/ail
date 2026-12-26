@@ -1,0 +1,34 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## Buffers for long writes, used again. A 64 KB block from the heap is memory the core has not
+## touched for a while, so filling it waits for main memory; the block of the write before is
+## still in the core's cache. Each thread slot of the pool block keeps two (`P_BUFS`, core.ail):
+## a file sent over TLS needs one for the file's bytes and one for the records. Names here start with `nbuf_`.
+
+## The bytes of a kept buffer: four TLS records (`TC_BATCH` of `16384 + TC_ROOM`, tls_client.ail),
+## which holds a part of a file too (`NSF_PART`, net_sendfile.ail).
+NBUF_SZ := 65792
+
+## A buffer of `NBUF_SZ` bytes for the caller alone until `nbuf_give`: one this thread keeps, else a
+## new one. A task that waits while it has one keeps it, and the others here take or make another.
+fn nbuf_take() int
+    if load64(global(MULTI)) != 0
+        a := load64(global(TASKS)) + P_BUFS + SLOT_SZ * thread_slot()
+        for i in 0..2
+            b := load64(a + 8 * i)
+            if b != 0
+                store_wb_put(a + 8 * i, 0)
+                return b
+    alloc_raw(NBUF_SZ, KIND_BYTES)
+
+## Keep `b` for the next write on this thread, or leave it to the collector when two are kept. Nothing
+## may use `b` afterwards.
+fn nbuf_give(b int)
+    if load64(global(MULTI)) == 0
+        return
+    a := load64(global(TASKS)) + P_BUFS + SLOT_SZ * thread_slot()
+    for i in 0..2
+        if load64(a + 8 * i) == 0
+            store_wb_put(a + 8 * i, b)
+            return

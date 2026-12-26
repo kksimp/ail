@@ -2305,54 +2305,17 @@ fn native_cli() str
         return "{root}/.native/ail.exe"
     "{root}/.native/ail"
 
-## Builds the native CLI when it is missing or older than the compiler's sources.
-fn ensure_native_cli() bool
-    cli := native_cli()
-    if not native_cli_stale(cli)
-        return true
-    fs.make_dir(path.dir(cli)) else return false
-    fresh := if windows() then "{cli}.new.exe" else "{cli}.new"
-    top := env.get("AIL_ROOT") else "."
-    b := proc.run(ail_path(), ["build", "{top}/compiler/main.ail", "-o", fresh]) else return false
-    if b.status != 0
-        return false
-    fs.rename(fresh, cli) else return false
-    true
-
-## Whether `cli` is missing or older than a `.ail` file under `compiler` or `std` (no `sh` or `find`, ADR 1059).
-## The trees are the toolchain's (`AIL_ROOT`), whatever directory `ail test` runs in.
-fn native_cli_stale(cli str) bool
-    built := fs.metadata(cli) else return true
-    top := env.get("AIL_ROOT") else "."
-    for root in ["{top}/compiler", "{top}/std"]
-        files := fs.walk(root) else continue
-        for f in files
-            if not f.ends_with(".ail")
-                continue
-            m := fs.metadata(f) else continue
-            if m.modified_ms > built.modified_ms
-                return true
-    false
-
 fn doc_augment(file str) Augmented
     none_found := Augmented(lines: [], names: {}, where: {}, fences: {}, origin: [], note: "")
-    if not ensure_native_cli()
+    # `ail` has brought this CLI up to date before it started us; building it again here raced with other tests' builds.
+    r := proc.run(native_cli(), ["doctests", file]) else err
         return Augmented(
             lines: [],
             names: {},
             where: {},
             fences: {},
             origin: [],
-            note: "the native CLI for doc examples didn't build",
-        )
-    r := proc.run(native_cli(), ["doctests", file]) else
-        return Augmented(
-            lines: [],
-            names: {},
-            where: {},
-            fences: {},
-            origin: [],
-            note: "the native CLI for doc examples didn't run",
+            note: "{native_cli()} didn't run: {err}",
         )
     if r.status != 0
         return Augmented(
@@ -2361,7 +2324,7 @@ fn doc_augment(file str) Augmented
             where: {},
             fences: {},
             origin: [],
-            note: "doc examples: {short(r.err)}",
+            note: "{native_cli()} doctests ended with {r.status}: {short(r.err)}",
         )
     out := r.out.split("\n")
     mut names := Map[str, str]()
@@ -5132,7 +5095,8 @@ fn main() !
     for s in skipped_contracts
         verdicts.push(plain(s.name, "skip", s.why))
     if not doc_note.is_empty()
-        verdicts.push(plain("doc examples", "skip", doc_note))
+        # Not a skip: an example nobody ran is not a pass, and `--update` would leave its `# =>` lines out of date.
+        verdicts.push(plain("doc examples", "fail", doc_note))
     dir := path.dir(file)
     # test.run.1: `ail test DIR` of a package directory runs the tests of every module of the package.
     mut mf := module_tests(

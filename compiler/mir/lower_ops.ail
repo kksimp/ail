@@ -45,8 +45,15 @@ fn is_int_lit(e ast.Expr) bool
 ## context's type on; a comparison's operands decide their own.
 fn operand_want(o ast.BinOp, want Ty?) Ty?
     match o
-        Add | Sub | Mul | Div | Rem => want
+        Add | Sub | Mul | Div | Rem => plain_want(want)
         _ => none
+
+## A context that wants a `T?` wants a `T` of an operand: no arithmetic takes an optional.
+@allow("expr.match.3") fn plain_want(want Ty?) Ty?
+    w := want else return none
+    match w
+        Opt(t) => t
+        _ => w
 
 fn Lower.lower_unary(mut self, o ast.UnOp, operand ast.Expr, pos ast.Pos, want Ty?) Val?
     match o
@@ -58,7 +65,7 @@ fn Lower.lower_unary(mut self, o ast.UnOp, operand ast.Expr, pos ast.Pos, want T
                 return Val(id: konst(-9223372036854775807 - 1, Ty.Int), ty: Ty.Int)
             if lit := negative_sized_lit(operand, want)
                 return lit
-            a := lower_value(operand, want)?
+            a := lower_value(operand, plain_want(want))?
             match a.ty
                 Int => Val(
                     id: checked("neg", [a.id], site("expr.arith.1", "neg", "-", pos), Ty.Int),

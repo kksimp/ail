@@ -1957,6 +1957,32 @@ fn main()
     print("{a.high.y} {b.low.x} {b.high.y}")
 ```
 
+**native.sroa.6** — A list literal that fills a struct field which keeps its
+list in place (mem.layout.7) may be built with no list object of its own, as a
+copy is (native.sroa.4): when the literal's list is only pushed to, once for
+each element, and then read for the three words that fill the field, only its
+element block is made, cleared, with room for the elements; each element is
+stored into it where it was pushed, and the length and room are constants. The
+elements are evaluated in the same order, so a trap or a failure halfway leaves
+what it left before. A function small enough to be copied into its caller
+(native.sroa.1) that returns such a literal is covered too; a list that a
+called function builds is not. Nothing a program can observe changes, only the
+allocation. `AIL_OPT_OFF=listlit` turns it off. *(ADR 1766)*
+
+```ail rules=native.sroa.6
+struct Node
+    id int
+    kids List[int]
+    names List[str]
+
+fn main()
+    mut nodes := List[Node]()
+    for i in 0..3
+        nodes.push(Node(id: i, kids: [i, i + 1], names: ["n{i}"]))
+    nodes[1].kids.push(9)
+    print("{nodes[1].kids} {nodes[2].names} {nodes[0].kids.len()}")
+```
+
 **native.stack.1** — A struct built in a function that nothing but calls and
 field accesses ever sees may live in the function's frame, not the heap: when
 every use is a field read or write, or an argument for a parameter that the

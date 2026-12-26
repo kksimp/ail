@@ -9,24 +9,49 @@
 ## or the store of 0 over its elements word that ends its life (lower_layout.ail `put_inline`), all in
 ## the block that makes it, with the elements read at least once and never after that store.
 ## `AIL_OPT_OFF=listhead` turns the pass off.
+##
+## A list literal that fills such a field is taken apart the same way (native.sroa.6, ADR 1766):
+## `kids: [a, b]` makes a list with room for its elements, pushes each and then reads the three
+## words. The list object goes: the element block is made alone and cleared (`rt.obj_new` with the
+## block's kind; the shared empty block for `[]`), each push becomes a store into it, and the length
+## and room are constants. The elements are still evaluated in their order between those stores, so
+## a trap or a collection halfway finds what it found before, less the list object.
+## While it is filled the block is held by one word of the frame (`salloc`), which is cleared where
+## the list object gave up its elements: a value kept across the element expressions would lie in a
+## spill slot long after, and the conservative scan would keep the block and all it holds alive.
+## `AIL_OPT_OFF=listlit` turns this part off.
 
 LH_COPY := "rt.list_copy"
 LH_DEEP := "rt.list_copy_deep"
+
+## The most elements of a literal taken apart: its block comes from `rt.obj_new`'s small classes.
+LH_LIT_MAX := 29
+
+## The element block kinds (rt/native/heap.ail `KIND_LDATA`, `KIND_ATOMIC`).
+## The most literals of one block filled at a time: each holds its block in a frame word.
+LH_CELLS := 4
+
+LH_KIND_LDATA := 3
+LH_KIND_ATOMIC := 11
 
 pub fn list_heads(mut m Module)
     if opt_off("listhead")
         return
     mut have := 0
+    mut lits := 0
     for f in m.funcs
         if f.name == "rt.list_copy_data" or f.name == "rt.list_copy_deep_data"
             have += 1
+        if f.name == "rt.obj_new" or f.name == "rt.empty_data"
+            lits += 1
     if have < 2
         return
+    lit := lits == 2 and not opt_off("listlit")
     for k in 0..m.funcs.len()
         if m.funcs[k].name.starts_with("rt.")
             continue
         mut f := m.funcs[k]
-        if lh_in(mut f)
+        if lh_in(mut f, lit)
             m.funcs[k] = f
 
 ## Whether `i` makes a copy this pass can take apart.
@@ -35,16 +60,52 @@ fn lh_maker(i Inst) bool
         return false
     i.name == LH_COPY and i.argc() == 2 or i.name == LH_DEEP and i.argc() == 3
 
-## Replace the qualifying copies of `f`; returns whether any went.
-fn lh_in(mut f Func) bool
+## The room of the list literal `i` starts, -1 when it starts none: `rt.list_new` or
+## `rt.list_news` with a constant room of at most `LH_LIT_MAX`.
+fn lh_lit_room(f Func, defs List[Def], i Inst) int
+    if i.op != "call" or i.dst < 0 or i.argc() != 1
+        return -1
+    if i.name != "rt.list_new" and i.name != "rt.list_news"
+        return -1
+    c := const_of(f, defs, i.arg(0)) else return -1
+    if c < 0 or c > LH_LIT_MAX then -1 else c
+
+## A new `int` constant `x` of `f`, appended to `out`.
+fn lh_const(mut f Func, mut out List[Inst], x int) int
+    v := f.vals.len()
+    f.vals.push(Ty.Int)
+    f.names.push("")
+    mut c := inst(v, "const", [])
+    c.imm = x
+    out.push(c)
+    v
+
+## A new value of `f` of type `t`.
+fn lh_value(mut f Func, t Ty) int
+    v := f.vals.len()
+    f.vals.push(t)
+    f.names.push("")
+    v
+
+## Replace the qualifying copies of `f`, and its literals when `lit`; returns whether any went.
+fn lh_in(mut f Func, lit bool) bool
     n := f.vals.len()
     mut made := [-1 for _ in 0..n]
+    # A literal's room; -1 for a copy and for everything else.
+    mut room := [-1 for _ in 0..n]
     mut found := false
+    defs := defs_of(f)
     for b in 0..f.blocks.len()
         for i in f.blocks[b].insts
             if lh_maker(i)
                 made[i.dst] = b
                 found = true
+            elif lit
+                c := lh_lit_room(f, defs, i)
+                if c >= 0
+                    made[i.dst] = b
+                    room[i.dst] = c
+                    found = true
     if not found
         return false
     mut zero := [false for _ in 0..n]
@@ -56,6 +117,9 @@ fn lh_in(mut f Func) bool
     mut bad := [false for _ in 0..n]
     mut data := [false for _ in 0..n]
     mut ended := [false for _ in 0..n]
+    # A literal's pushes so far, and whether a word of it was read: no push comes after a read.
+    mut pushes := [0 for _ in 0..n]
+    mut read := [false for _ in 0..n]
     for b in 0..f.blocks.len()
         for i in f.blocks[b].insts
             for j in 0..i.argc()
@@ -65,8 +129,18 @@ fn lh_in(mut f Func) bool
                 if made[v] != b or j != 0
                     bad[v] = true
                 elif i.op == "load" and (i.imm == 0 or i.imm == 8 or i.imm == 16) and not ended[v]
+                    read[v] = true
                     if i.imm == 16
                         data[v] = true
+                elif room[v] >= 0
+                    and i.op == "call"
+                    and (i.name == "rt.list_push" or i.name == "rt.list_pushf")
+                    and i.argc() == 2
+                    and i.arg(1) != v
+                    and not read[v]
+                    and not ended[v]
+                    and pushes[v] < room[v]
+                    pushes[v] += 1
                 elif i.op == "store" and i.imm == 16 and i.argc() == 2 and zero[i.arg(1)]
                     ended[v] = true
                 else
@@ -76,11 +150,56 @@ fn lh_in(mut f Func) bool
                 bad[v] = true
     mut repl := [v for v in 0..n]
     mut any_gone := false
+    # The frame words that hold a literal's block while it is filled, shared by the blocks.
+    mut cells := List[int]()
     for b in 0..f.blocks.len()
         mut out := List[Inst]()
         mut len_of := Map[int, int]()
+        mut room_of := Map[int, int]()
+        mut at := Map[int, int]()
+        mut cell_of := Map[int, int]()
+        mut busy := List[bool]()
         mut changed := false
         for i in f.blocks[b].insts
+            taken := i.dst >= 0 and room[i.dst] >= 0 and made[i.dst] == b and not bad[i.dst]
+            if taken and data[i.dst]
+                c := room[i.dst]
+                scalar := i.name == "rt.list_news"
+                # The lowest frame word no literal of this block holds now.
+                mut k := 0
+                while k < busy.len() and busy[k]
+                    k += 1
+                if k >= LH_CELLS
+                    out.push(i)
+                    continue
+                if k == busy.len()
+                    busy.push(false)
+                if k == cells.len()
+                    cells.push(lh_value(mut f, Ty.Int))
+                busy[k] = true
+                mut call := i
+                call.dst = lh_value(mut f, Ty.Ptr(Ty.Int))
+                if c == 0
+                    which := lh_const(mut f, mut out, if scalar then 1 else 0)
+                    call.name = "rt.empty_data"
+                    call = call.with_args([which])
+                else
+                    size := lh_const(mut f, mut out, 8 * c)
+                    kind := lh_const(
+                        mut f,
+                        mut out,
+                        if scalar then LH_KIND_ATOMIC else LH_KIND_LDATA,
+                    )
+                    call.name = "rt.obj_new"
+                    call = call.with_args([size, kind])
+                out.push(call)
+                out.push(inst(-1, "store", [cells[k], call.dst]))
+                len_of[i.dst] = lh_const(mut f, mut out, pushes[i.dst])
+                room_of[i.dst] = lh_const(mut f, mut out, c)
+                at[i.dst] = 0
+                cell_of[i.dst] = k
+                changed = true
+                continue
             if lh_maker(i) and not bad[i.dst] and data[i.dst]
                 ln := f.vals.len()
                 f.vals.push(Ty.Int)
@@ -89,6 +208,7 @@ fn lh_in(mut f Func) bool
                 rd.imm = 0
                 out.push(rd)
                 len_of[i.dst] = ln
+                room_of[i.dst] = ln
                 mut call := i
                 call.name = "{i.name}_data"
                 out.push(call)
@@ -97,10 +217,30 @@ fn lh_in(mut f Func) bool
                 continue
             v := if i.argc() > 0 then i.arg(0) else -1
             if v >= 0 and len_of.contains(v)
+                if i.op == "load" and i.imm == 16 and cell_of.contains(v)
+                    out.push(inst(i.dst, "load", [cells[cell_of[v]]]))
+                    continue
                 if i.op == "load"
-                    repl[i.dst] = if i.imm == 16 then v else len_of[v]
+                    mut word := len_of[v]
+                    if i.imm == 16
+                        word = v
+                    elif i.imm == 8
+                        word = room_of[v]
+                    repl[i.dst] = word
+                    continue
+                if i.op == "call" and at.contains(v)
+                    blk := lh_value(mut f, Ty.Ptr(Ty.Int))
+                    out.push(inst(blk, "load", [cells[cell_of[v]]]))
+                    mut put := inst(-1, "store", [blk, i.arg(1)])
+                    put.imm = 8 * at[v]
+                    out.push(put)
+                    at[v] = at[v] + 1
                     continue
                 if i.op == "store" and i.imm == 16
+                    if cell_of.contains(v)
+                        # The frame word gives up the block, as the list object did (#2831).
+                        out.push(inst(-1, "store", [cells[cell_of[v]], i.arg(1)]))
+                        busy[cell_of[v]] = false
                     continue
             out.push(i)
         if changed
@@ -108,6 +248,14 @@ fn lh_in(mut f Func) bool
             any_gone = true
     if not any_gone
         return false
+    if cells.len() > 0
+        mut entry := List[Inst]()
+        for c in cells
+            mut sa := inst(c, "salloc", [])
+            sa.imm = 8
+            entry.push(sa)
+        entry.extend(f.blocks[0].insts)
+        f.blocks[0].insts = entry
     for b in 0..f.blocks.len()
         mut out := List[Inst]()
         for i in f.blocks[b].insts

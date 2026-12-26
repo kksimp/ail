@@ -282,6 +282,22 @@ holds many tasks.
 
 Rejected: a second list ordered by time, which every timed wait would pay for to spare a rare delay.
 
+## Amendment 2026-12-23: a short wait among long ones finds its place at once
+
+A worker's time list is in order of waking, and a wait that did not belong at its end looked for its place from the
+first task. A server whose waits have two timeouts (a proxy: idle clients, and backends that answer sooner or fail)
+passed every shorter wait to put in one more. Allium's proxy row on 2 cloud cores spent 2% of its CPU in `park_insert`
+with 256 connections, 10% with 2,000 and 23% with 6,000.
+
+A worker now keeps `PARK_HINTS` (3) hints: tasks in the middle of its list, each the last one put there for some
+timeout. The look starts from the hint with the latest time that is not past the new one. A hint that leaves the list
+gives its place to the task before it. With 6,000 connections the row went from 17,000 to
+24,200 requests/s (two alternating runs each) and from 117 to 80 µs of CPU a request; with 256 nothing measurable changed.
+
+Rejected: a heap or a timer wheel. Both make leaving the list, which nearly every wait does long before its time, cost
+more than two pointer writes, or need a tick; the list is right once its place is found. One list per timeout: the
+number of different timeouts has no bound, and `park_take` and `park_wait_ms` would look at each list's head.
+
 ## Amendment 2026-12-23 (Windows): a write wait is taken in slices (kksimp/ail#2996)
 
 Decided by: AI (delegated, ADR 0076).
@@ -339,3 +355,15 @@ checked its ring and not yet slept does not sleep through the wake.
 
 Rejected: **no timed look at all**, since a change that reports no wake would then hang the task for good rather than
 delay it; **a longer cap**, for little gain: at 100 ms a worker wakes ten times a second.
+
+## Amendment 2026-12-23: a worker with network waits leaves new tasks to others
+
+A task parked on a descriptor stayed stranded while its worker ran a queued task that computed without pause, even with
+other threads free: a server answered nothing for as long as the computation took. A worker with such a task now
+leaves a queued task to an idle worker without one, or starts a thread while the pool is below its target.
+
+Not covered, since a parked task resumes only on its own worker (conc.task.12): a computation that is already on the
+worker (one of its own tasks resumed there), and one taken while no other thread was free. Those need either moving a
+parked task to another worker, which changes conc.task.12, or interrupting computing code at its safepoints.
+
+Decided by: AI (delegated, ADR 0076).
