@@ -6862,8 +6862,13 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
 ## same `out`: only for the items placed anew since the last call and those
 ## that started or stopped casting, or for all when the light has turned or a
 ## mesh has gained or lost its vertices. The result is what `light_matrix`,
+## The number a renderer gives `Scene.reach`: another whenever a mesh it holds
+## may have gained or lost its vertices.
+pub fn held_key(meshes int, loaded int, hollowed int) int
+    (meshes * 1048576 + loaded) * 1048576 + hollowed % 1048576
+
 ## `shadow_squares` and `casters` take as `spans`.
-pub fn Scene.reach(self, mut out Places, meshes List[Mesh])
+pub fn Scene.reach(self, mut out Places, meshes List[Mesh], held int? = none)
     count := self.items.len()
     side, up, along := self.map_frame(out)
     turned := out.lit.len() != 9
@@ -6885,9 +6890,12 @@ pub fn Scene.reach(self, mut out Places, meshes List[Mesh])
         for n in 0..out.stale.len()
             out.stale[n] = true
     # A mesh that gains or loses its vertices changes what its items cast.
-    mut hollow := 0
-    for mesh in meshes
-        hollow = (hollow * 31 + (if mesh.vertex_count() == 0 then 2 else 1)) % 1000000007
+    # A renderer says when that may have happened (`held`): reading every
+    # mesh it holds each frame costs.
+    mut hollow := held else 0
+    if held == none
+        for mesh in meshes
+            hollow = (hollow * 31 + (if mesh.vertex_count() == 0 then 2 else 1)) % 1000000007
     if hollow != out.hollow
         out.hollow = hollow
         for n in 0..out.stale.len()
@@ -9372,9 +9380,11 @@ pub fn Hider.hide(mut self, scene Scene, mut seen List[int], places Places, mesh
     self.gone.clear()
     if not self.on or seen.len() < 2 or scene.items.len() >= HIDE_ITEMS
         return
+    # Only what is in view is asked: reading every mesh held costs.
     mut some := false
-    for k in 0..meshes.len()
-        if meshes[k].solid.len() == 6
+    for n in seen
+        mesh := scene.items[n].mesh
+        if mesh >= 0 and mesh < meshes.len() and meshes[mesh].solid.len() == 6
             some = true
             break
     if not some
