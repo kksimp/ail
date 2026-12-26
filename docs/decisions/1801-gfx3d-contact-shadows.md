@@ -93,3 +93,9 @@ its code is used, since that is a compute pass over depths drawn ahead.
 - The cost is one read for the own place and at most `contact_steps` reads
   of the depths for each lit pixel that faces the sun and is near enough;
   other pixels pay a test.
+- A far view, where no walk is long enough to ask anything, still costs about
+  0.2 ms on an RTX 3070 and 0.35 ms on an M2 at 1920x1080 (2.37 to 2.55 ms and
+  4.77 to 5.11 ms with the lit world of `tools/job3d/world.ail`). Leaving
+  before the first read of the depths, tried on both cards, gained nothing: the
+  cost is the kept depths and the larger shader. So the docs advise leaving
+  `contact` 0 in far views and where a frame's time is tight.
