@@ -6425,6 +6425,9 @@ pub struct Grass
     ## over the distance, and widened to match: a blade under a pixel wide
     ## is worth less than its cost. 0 thins by `near` alone.
     pub thin_from float = 0.0
+    ## Light of its own, added to the scene's ambient light as an item's
+    ## `glow` is (std.gfx3d.3): what the ground and plants beside it carry.
+    pub glow float = 0.0
     ## For a world drawn curved: how far a blade is drawn lower for each
     ## square unit of its root's level distance from the camera (0.00002 is
     ## 0.2 at 100 units), as the game lowers its ground. Only the picture
@@ -6461,10 +6464,20 @@ pub fn grass_seed(tx int, tz int) int
     grass_hash((tx & 1023) + (tz & 1023) * 1024)
 
 ## Where blade `i` of a square with `seed` stands in it, each way in 65536ths
-## of the square's side. The first blades of any count cover the square
-## evenly, so thinning draws the first.
+## of the square's side, before its own small shift (`grass_shift`). The
+## first blades of any count from 64 to 65536 cover the square evenly, so
+## thinning draws the first: of all pairs of 16-bit steps tried, these keep
+## the two nearest blades furthest apart at the worst count, 0.52 of the
+## spacing of an even grid (ADR 1807).
 pub fn grass_place(seed int, i int)(int, int)
-    ((i * 49471 + seed) & 0xFFFF, (i * 37345 + (seed >> 4)) & 0xFFFF)
+    ((i * 48831 + seed) & 0xFFFF, (i * 20097 + (seed >> 4)) & 0xFFFF)
+
+## How far each way blade `i` stands from `grass_place`, as shares of the
+## spacing of the square's blades, from -0.35 to 0.35: `b` is the blade's
+## second hash. Steps alone stand in rows when seen along the ground.
+pub fn grass_shift(b int)(float, float)
+    c := grass_hash(b + 0x1D9F3)
+    (((c & 1023).to_float() / 1023.0 - 0.5) * 0.7, (((c >> 10) & 1023).to_float() / 1023.0 - 0.5) * 0.7)
 
 ## How many blades a square of the field has before any thinning.
 pub fn Grass.blades(self) int
@@ -6581,12 +6594,14 @@ pub fn Scene.grass_blade(
 ) Blade?
     seed := grass_seed(tx, tz)
     u, v := grass_place(seed, i)
-    x := (tx.to_float() + u.to_float() / 65536.0) * GRASS_TILE
-    z := (tz.to_float() + v.to_float() / 65536.0) * GRASS_TILE
-    if x >= ground.size or z >= ground.size
-        return none
     a := grass_hash(seed + i * 9973)
     b := grass_hash(a + 0x2B3C5)
+    shift_x, shift_z := grass_shift(b)
+    spacing := GRASS_TILE / (field.blades().max(1).to_float()).sqrt()
+    x := (tx.to_float() + u.to_float() / 65536.0) * GRASS_TILE + shift_x * spacing
+    z := (tz.to_float() + v.to_float() / 65536.0) * GRASS_TILE + shift_z * spacing
+    if x >= ground.size or z >= ground.size
+        return none
     tall_r := (a & 255).to_float() / 255.0
     turn := ((a >> 8) & 4095).to_float() / 4096.0 * 6.283185307179586
     lean_r := (b & 255).to_float() / 255.0
@@ -6648,10 +6663,11 @@ pub fn Scene.grass_blade(
     sky := grass_rgb(self.light.ambient_color, false)
     under := self.light.under()
     down := 0.5 - 0.5 * floor.y
+    ambient := self.light.ambient + field.glow
     lit := v3(
-        self.light.ambient * sky.x - under.x * down + lambert * sun.x,
-        self.light.ambient * sky.y - under.y * down + lambert * sun.y,
-        self.light.ambient * sky.z - under.z * down + lambert * sun.z,
+        ambient * sky.x - under.x * down + lambert * sun.x,
+        ambient * sky.y - under.y * down + lambert * sun.y,
+        ambient * sky.z - under.z * down + lambert * sun.z,
     )
     linear := self.grade != none
     shade := 0.8 + 0.4 * shade_r
@@ -6678,9 +6694,9 @@ pub fn Scene.grass_blade(
     # The ground's own color and light, which a blade's foot starts at.
     kept := grass_floor_light(field.floor.max(0.0).min(1.0), away, field.reach * 0.5)
     foot := v3(
-        sink.x * tint.x * (self.light.ambient * sky.x - under.x * down + level_light * sun.x),
-        sink.y * tint.y * (self.light.ambient * sky.y - under.y * down + level_light * sun.y),
-        sink.z * tint.z * (self.light.ambient * sky.z - under.z * down + level_light * sun.z),
+        sink.x * tint.x * (ambient * sky.x - under.x * down + level_light * sun.x),
+        sink.y * tint.y * (ambient * sky.y - under.y * down + level_light * sun.y),
+        sink.z * tint.z * (ambient * sky.z - under.z * down + level_light * sun.z),
     ).times(kept)
     low := v3(
         (low_c.x + (sink.x - low_c.x) * (1.0 - out)) * tint.x,
@@ -6966,6 +6982,9 @@ pub fn Scene.grass_block(
         out[o + 27] = field.floor.max(0.0).min(1.0)
         out[o + 31] = field.curve
         out[o + 32] = if field.thin_from > 0.0 then field.thin_from else 1.0e30
+        # The ambient light's gain from `glow`, and the blades' spacing.
+        out[o + 33] = 1.0 + field.glow / self.light.ambient.max(1.0e-6)
+        out[o + 34] = GRASS_TILE / (field.blades().max(1).to_float()).sqrt()
         dry := grass_rgb(field.dry, linear)
         out[o + 28] = dry.x
         out[o + 29] = dry.y

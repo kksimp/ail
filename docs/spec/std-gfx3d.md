@@ -2349,7 +2349,8 @@ corner stands. The ground is cut into squares of `GRASS_TILE` (8) units, and
 a square holds `Grass.blades()` blades, `density` a square unit and at most
 `GRASS_MOST`. Blade `i` of square `tx`, `tz` is `scene.grass_blade(field,
 ground, tx, tz, i)`: its place is `grass_place(grass_seed(tx, tz), i)`,
-65536ths of the square, and `grass_hash` gives its height (0.6 to 1.4 of
+65536ths of the square, moved by `grass_shift`, up to 0.35 of the blades'
+spacing each way, so that they stand in no rows, and `grass_hash` gives its height (0.6 to 1.4 of
 `height`), turn, lean, shade and flutter. These are sums on whole numbers
 under 2^20, which every renderer works alike, so the same place grows the
 same blade whatever the camera, and squares meet without a seam. With `d`
@@ -2385,7 +2386,8 @@ a point (`scene.grass_shown`): the sun on its face, the share `through` of
 it from behind, mixed towards the ground's own light as the blade is
 further off, the sky's and the ground's light, the sun's shadow at its root
 where the renderer has one, the grade (std.gfx3d.39) and fog
-(std.gfx3d.38). `scene.grass_tiles(grounds)` is the squares a renderer
+(std.gfx3d.38). `Grass.glow` adds to the scene's ambient light for the
+field as an item's `glow` does. `scene.grass_tiles(grounds)` is the squares a renderer
 draws: those within `reach` that may be in the picture, each with the
 blades its nearest place keeps and with 9 points within `GRASS_CLOSE` (12)
 units, 5 within `GRASS_MID` (40) and 3 beyond, less where `Grass.points` or

@@ -896,8 +896,8 @@ SHADERS := """
         // A measuring switch (`AIL_3D_GRASS_PROBE=plain`): a strip of the
         // blade's size at a cheap place, with none of the blade's sums.
         if (patch.more.w > 1.5) \{
-            float fu = float((iid * 49471u + seed) & 0xFFFFu) / 65536.0;
-            float fv = float((iid * 37345u + (seed >> 4)) & 0xFFFFu) / 65536.0;
+            float fu = float((iid * 48831u + seed) & 0xFFFFu) / 65536.0;
+            float fv = float((iid * 20097u + (seed >> 4)) & 0xFFFFu) / 65536.0;
             float pt = float(int(vid) / 2) / float((points - 1) / 2);
             float3 at = float3(g[o] + (patch.tile.x + fu) * 8.0 + ((vid & 1u) == 1u ? 0.01 : -0.01) * (1.0 - pt),
                                g[o + 1] + 1.0 + 0.4 * pt,
@@ -908,12 +908,16 @@ SHADERS := """
             plain.color = float4(0.2, 0.5 + 0.3 * pt, 0.1, 1.0);
             return plain;
         }
-        uint u = (iid * 49471u + seed) & 0xFFFFu;
-        uint v = (iid * 37345u + (seed >> 4)) & 0xFFFFu;
-        float x = (patch.tile.x + float(u) / 65536.0) * 8.0;
-        float z = (patch.tile.y + float(v) / 65536.0) * 8.0;
+        uint u = (iid * 48831u + seed) & 0xFFFFu;
+        uint v = (iid * 20097u + (seed >> 4)) & 0xFFFFu;
         uint a = grass_hash(seed + iid * 9973u);
         uint b = grass_hash(a + 0x2B3C5u);
+        // The blade's own small shift (gfx3d.grass_shift), in spacings.
+        uint c3 = grass_hash(b + 0x1D9F3u);
+        float x = (patch.tile.x + float(u) / 65536.0) * 8.0
+            + (float(c3 & 1023u) / 1023.0 - 0.5) * 0.7 * g[o + 34];
+        float z = (patch.tile.y + float(v) / 65536.0) * 8.0
+            + (float((c3 >> 10) & 1023u) / 1023.0 - 0.5) * 0.7 * g[o + 34];
         float tall_r = float(a & 255u) / 255.0;
         float turn = float((a >> 8) & 4095u) * (6.283185307179586 / 4096.0);
         float lean_r = float(b & 255u) / 255.0;
@@ -1035,7 +1039,7 @@ SHADERS := """
         }
         float lambert = (own * (1.0 - far_share) + level_light * far_share) * g[27] * sunlit;
         float down = 0.5 - 0.5 * ground_n.y;
-        float3 sky_light = float3(g[32], g[33], g[34]) - float3(g[36], g[37], g[38]) * down;
+        float3 sky_light = float3(g[32], g[33], g[34]) * g[o + 33] - float3(g[36], g[37], g[38]) * down;
         float3 lit = sky_light + float3(g[28], g[29], g[30]) * lambert;
         bool graded = g[35] > 0.5;
         if (graded) tint = pow(tint, float3(2.2, 2.2, 2.2));

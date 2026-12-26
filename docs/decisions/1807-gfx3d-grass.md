@@ -28,6 +28,15 @@ Grass in Ghost of Tsushima"), written from the talk; no code is ported.
   (`grass_hash`, `grass_seed`, `grass_place`), exact in a float and alike on
   the CPU, in SPIR-V and in Metal. The same place grows the same blade
   wherever the camera is and squares meet without a seam.
+- **A blade's place is a step sequence, `i * (48831, 20097)` in 65536ths
+  of the square, plus a shift of its own** of up to 0.35 of the spacing.
+  Thinning draws the first blades, so every first count must cover the
+  square evenly: over all counts from 64 to 65536 these steps keep the two
+  nearest blades 0.52 of an even grid's spacing apart at worst. The first
+  steps, the plastic number's rounded to 16 bits (49471, 37345), fell to
+  0.24 near 12,800 blades and stood in rows there (found by The Living
+  Chronicle's trial, whose 60243, 22695 reach 0.43). The shift is there
+  because any step sequence shows rows when seen flat along the ground.
 - **The CPU picks the squares and each square's blade count and points** by
   its nearest place; the shader does only the last thinning, by the blade's
   own distance. Blades thinned away go to their root and cost no pixels.

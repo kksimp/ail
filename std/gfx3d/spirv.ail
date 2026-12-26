@@ -7136,21 +7136,28 @@ pub fn grass_vertex_words() List[int]
     for n in 112..160
         sl.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(n)])]))
     mut fd := List[int]()
-    for n in 0..33
+    for n in 0..35
         fd.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.iadd(o, s.i(n))])]))
     hk := [s.i(0xFFFFF), s.i(1597), s.i(51749), s.i(7), s.i(1213), s.i(3571), s.i(9), s.i(1933)]
     low16 := s.i(0xFFFF)
     c255 := s.i(255)
     c8 := s.i(8)
     c16 := s.i(16)
-    u := s.iand(s.iadd(s.imul(i, s.i(49471)), seed), low16)
-    v := s.iand(s.iadd(s.imul(i, s.i(37345)), s.shr(seed, s.i(4))), low16)
+    u := s.iand(s.iadd(s.imul(i, s.i(48831)), seed), low16)
+    v := s.iand(s.iadd(s.imul(i, s.i(20097)), s.shr(seed, s.i(4))), low16)
     side_len := s.f(gfx3d.GRASS_TILE)
     per := s.f(1.0 / 65536.0)
-    x := s.mul(s.add(s.part(tile, 0), s.mul(s.to_f(u), per)), side_len)
-    z := s.mul(s.add(s.part(tile, 1), s.mul(s.to_f(v), per)), side_len)
     a := s.hash(s.iadd(seed, s.imul(i, s.i(9973))), hk)
     b := s.hash(s.iadd(a, s.i(0x2B3C5)), hk)
+    # The blade's own small shift (gfx3d.grass_shift), in spacings.
+    c3 := s.hash(s.iadd(b, s.i(0x1D9F3)), hk)
+    c1023 := s.i(1023)
+    by1023 := s.f(1.0 / 1023.0)
+    shift_k := s.mul(s.f(0.7), fd[34])
+    shift_x := s.mul(s.sub(s.mul(s.to_f(s.iand(c3, c1023)), by1023), half), shift_k)
+    shift_z := s.mul(s.sub(s.mul(s.to_f(s.iand(s.shr(c3, s.i(10)), c1023)), by1023), half), shift_k)
+    x := s.add(s.mul(s.add(s.part(tile, 0), s.mul(s.to_f(u), per)), side_len), shift_x)
+    z := s.add(s.mul(s.add(s.part(tile, 1), s.mul(s.to_f(v), per)), side_len), shift_z)
     by255 := s.f(1.0 / 255.0)
     turn_k := s.f(6.283185307179586 / 4096.0)
     tall_r := s.mul(s.to_f(s.iand(a, c255)), by255)
@@ -7371,7 +7378,10 @@ pub fn grass_vertex_words() List[int]
     lambert := s.mul(s.mul(s.add(s.mul(own, s.sub(one, m)), s.mul(flat, m)), fr[11]), sunlit)
     down := s.sub(half, s.mul(half, s.part(floor, 1)))
     lit := s.vadd(
-        s.vsub(s.vec3(fr[16], fr[17], fr[18]), s.scaled(s.vec3(fr[20], fr[21], fr[22]), down)),
+        s.vsub(
+            s.scaled(s.vec3(fr[16], fr[17], fr[18]), fd[33]),
+            s.scaled(s.vec3(fr[20], fr[21], fr[22]), down),
+        ),
         s.scaled(s.vec3(fr[12], fr[13], fr[14]), lambert),
     )
     graded := s.less(half, fr[19])
@@ -7392,7 +7402,10 @@ pub fn grass_vertex_words() List[int]
     high := s.vmul(s.vmix(s.scaled(green_high, shade), sink, gone), tint)
     # The ground's own color and light, which a blade's foot starts at.
     lit_floor := s.vmul(s.vmul(sink, tint), s.vadd(
-        s.vsub(s.vec3(fr[16], fr[17], fr[18]), s.scaled(s.vec3(fr[20], fr[21], fr[22]), down)),
+        s.vsub(
+            s.scaled(s.vec3(fr[16], fr[17], fr[18]), fd[33]),
+            s.scaled(s.vec3(fr[20], fr[21], fr[22]), down),
+        ),
         s.scaled(s.vec3(fr[12], fr[13], fr[14]), s.mul(s.mul(flat, fr[11]), sunlit)),
     ))
     floor_near := s.ext(43, s.float_t, [
