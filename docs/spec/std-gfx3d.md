@@ -877,6 +877,10 @@ and only then do the veils' shaders hold their code (`EXTRA_WATER`).
   the direction to the eye; beyond that nothing is asked. With
   `waves` the mirrored direction's height is taken without its sign, so that
   the water does not mirror its bed.
+  With `MirrorFrame.solids` false, the cheap way, only such water mirrors the
+  frame: solid surfaces look as they do with no `mirror_frame` and keep those
+  shaders (`EXTRA_FRAME` is not asked for). A floor that should mirror the
+  room, or wet ground, needs `solids`, which is the default.
 - `foam`, a depth: white foam (`FOAM_WHITE`) covers the share `foam_share` of
   the pixel, `out` being the water's depth straight down (`gap` of
   std.gfx3d.69 times the height of the direction to the eye) over `foam`,

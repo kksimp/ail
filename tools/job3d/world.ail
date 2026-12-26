@@ -29,6 +29,8 @@
 ## the frame before (std.gfx3d.84), and `cover` keeps the rain off what lies
 ## under something (std.gfx3d.85). `agx` or `neutral` takes that tone in place
 ## of the filmic one (std.gfx3d.100), and `dither` breaks up bands (std.gfx3d.101).
+## `watermirror` has the water alone mirror the frame before; `allmirror` with it has shiny
+## solid things do so too, `keptframe` those and not the water. `up` looks at the sky alone.
 ## With `walkers` as well, 300 props spread over the land walk to and fro in
 ## every frame, as figures in a game do: what stands still is then all that a
 ## renderer can keep from the frame before.
@@ -236,6 +238,8 @@ fn main() ! render.RenderError
     mut cpus := List[float]()
     mut gpus := List[float]()
     mut copies := List[float]()
+    # The GPU's time in parts: shadows, opaque, see-through.
+    mut split := [0.0, 0.0, 0.0]
     mut draws := 0
     mut triangles := 0
     mut first := 0.0
@@ -390,10 +394,13 @@ fn main() ! render.RenderError
         ))
         # And each way of std.gfx3d.120.
         at := scene.veils.len() - 1
+        if extras.contains("keptframe")
+            # The frame kept for mirroring, but the water mirrors none of it.
+            scene.mirror_frame = gfx3d.MirrorFrame()
         if extras.contains("watermirror")
             scene.veils[at].mirror = true
             if scene.mirror_frame == none
-                scene.mirror_frame = gfx3d.MirrorFrame()
+                scene.mirror_frame = gfx3d.MirrorFrame(solids: extras.contains("allmirror"))
         if extras.contains("foam")
             scene.veils[at].foam = 0.4
         if extras.contains("waterwind")
@@ -460,7 +467,7 @@ fn main() ! render.RenderError
                 (if extras.contains("close") then 9.0 else 14.0),
                 side / 2.0 + side * around * t.sin(),
             )
-            target := gfx3d.v3(side / 2.0, 0.0, side / 2.0)
+            mut target := gfx3d.v3(side / 2.0, 0.0, side / 2.0)
             if extras.contains("walkers")
                 for i in 0..300
                     n := chunks * chunks + i * 67
@@ -474,6 +481,9 @@ fn main() ! render.RenderError
                     if k % 4 == 0
                         scene.light.points[k].at.x += 0.4
                             * (f.to_float() * 0.37 + k.to_float()).sin()
+            if extras.contains("up")
+                # At the sky alone: what a frame costs whatever is in view.
+                target.y = 400.0
             # As a game does: the scene is kept, and only its camera moves.
             scene.camera = gfx3d.camera(eye, target, 60.0, w.to_float() / h.to_float())
             spent := frame(mut r, scene, w, h, dst)?
@@ -487,11 +497,16 @@ fn main() ! render.RenderError
                 cpus.push(times.cpu_ms)
                 gpus.push(times.gpu_ms else 0.0)
                 copies.push(times.copy_ms else 0.0)
+                split[0] += times.shadows_ms else 0.0
+                split[1] += times.opaque_ms else 0.0
+                split[2] += times.see_through_ms else 0.0
                 draws += times.draws
                 triangles += times.triangles
         print("first frame (hands over every mesh and picture): {first:.1} ms")
         print("frame on the clock: middle {middle(walls, 0.5):.2} ms, 95th in 100 {middle(walls, 0.95):.2}, worst {middle(walls, 1.0):.2}")
         print("renderer: cpu {mean(cpus):.2} ms, gpu {mean(gpus):.2} ms, {draws / frames} draws, {triangles / frames} triangles a frame")
+        timed := gpus.len().max(1).to_float()
+        print("renderer's gpu: shadows {split[0] / timed:.2}, opaque {split[1] / timed:.2}, see-through {split[2] / timed:.2}, copy {mean(copies):.2} ms")
         # What the frame takes that the renderer does not count: the wait for
         # the GPU beyond its own time, and the renderer's work before it starts
         # its clock (a copy of the scene for levels of detail is there).
