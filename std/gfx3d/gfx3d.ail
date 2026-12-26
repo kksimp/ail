@@ -217,6 +217,16 @@ pub struct Light
     ## where the sun comes past what casts shadows, and haze in the open. It
     ## needs `shadows` (std.gfx3d.62).
     pub shafts float = 0.0
+    ## Above 0, the sun's small shadows that its map cannot hold, as of a
+    ## stone, a collar or a blade of grass: each lit place walks this many
+    ## world units towards the sun through the depths of the frame before, and
+    ## is in shadow where something stood in the way (std.gfx3d.90). At most
+    ## `CONTACT_REACH`.
+    pub contact float = 0.0
+    ## The most places one walk asks, 1 to `CONTACT_MOST`: a walk asks one a
+    ## pixel it covers, so a far surface asks fewer and one whose walk covers
+    ## under `CONTACT_LEAST` pixels none.
+    pub contact_steps int = 8
 
 pub fn default_light() Light
     Light(dir: v3(-0.4, -0.8, -0.45).unit(), ambient: 0.35, diffuse: 0.65)
@@ -1399,6 +1409,8 @@ pub EXTRA_COVER := 16384
 pub EXTRA_CONES := 32768
 ## Many lamps, found by the cell a place is in (std.gfx3d.87).
 pub EXTRA_MANY := 65536
+## Contact shadows (std.gfx3d.90). 131072 is the finishes' (std.gfx3d.89).
+pub EXTRA_CONTACT := 262144
 
 ## What `Scene.item_uses` finds: some item needs the lamps' shaders, some
 ## item's texture is also in patches (std.gfx3d.66), some item is a cut-out.
@@ -1453,6 +1465,8 @@ pub fn Scene.lit_extras(self, uses int? = none) int
             out += EXTRA_FRAME
     if (found & ITEMS_MATERIAL) != 0
         out += EXTRA_MATERIAL
+    if self.light.contact_walk() > 0.0
+        out += EXTRA_CONTACT
     if self.wetness > 0.0
         out += EXTRA_WET
         if self.puddle_block().0 > 0.0
@@ -1713,28 +1727,92 @@ pub MIRROR_SHARP := 256.0
 pub MIRROR_SMOOTH := 0.1
 pub MIRROR_ROUGH := 0.35
 
-## What mirroring the frame before needs (std.gfx3d.84), or `none` when it is
-## off, cut, or there is no such frame: the 16 numbers of the camera matrix
-## `before` that frame was drawn with, then `reach`, `thick`, the width and
-## height, and that camera's `curve_of` with two zeros.
+## The longest walk of `Light.contact`, in world units, and the most places
+## one may ask (std.gfx3d.90).
+pub CONTACT_REACH := 4.0
+pub CONTACT_MOST := 16
+## A walk that covers under `CONTACT_LEAST` pixels asks nothing and shades
+## nothing; from `CONTACT_FULL` pixels it shades in full.
+pub CONTACT_LEAST := 1.5
+pub CONTACT_FULL := 3.0
+## A place of the walk is behind something when it lies more than
+## `CONTACT_SKIN` of its distance from the eye, and 0.004 units, behind what
+## the frame showed, and no more than the walk's length and `CONTACT_DEEP` of
+## the distance: what stands further in front is taken to be too thin to
+## reach it.
+pub CONTACT_SKIN := 0.004
+pub CONTACT_THICK := 0.25
+pub CONTACT_DEEP := 0.01
+## The frame before showed the walk's own place when their distances differ
+## by under 0.01 units and `CONTACT_SAME` of the distance; a place it did not
+## show, as behind something that has moved away, is not shaded.
+pub CONTACT_SAME := 0.01
+## Past this share of the places asked a shadow fades out, to nothing at
+## the last.
+pub CONTACT_END := 0.6
+## How many pixels apart the places of a walk lie.
+pub CONTACT_STRIDE := 2.0
+
+## What `contact` and `contact_steps` come to as one number: the steps, 1 to
+## `CONTACT_MOST`, plus an eighth of the walk's length, which is under
+## `CONTACT_REACH`; 0 when contact shadows are off (std.gfx3d.90). It is the
+## last float of `Scene.mirror_block`.
+pub fn Light.contact_walk(self) float
+    if self.contact <= 0.0 or self.diffuse <= 0.0 or self.contact_steps < 1
+        return 0.0
+    self.contact_steps.min(CONTACT_MOST).to_float() + self.contact.min(CONTACT_REACH - 0.01) / 8.0
+
+## How many places a walk that covers `pixels` pixels asks, with `walk` from
+## `contact_walk`, and how much of its shadow counts (std.gfx3d.90).
+pub fn contact_places(walk float, pixels float)(int, float)
+    much := smooth_step(CONTACT_LEAST, CONTACT_FULL, pixels)
+    if much <= 0.0
+        return (0, 0.0)
+    (pixels.ceil().to_int().min(walk.to_int()).max(1), much)
+
+## The share of a walk over `pixels` pixels that its `places` cover
+## (std.gfx3d.90): they lie `CONTACT_STRIDE` pixels apart from the walk's
+## start, so that nothing a pixel wide slips between two of them, and a walk
+## that is longer on the screen is cut short.
+pub fn contact_share(places int, pixels float) float
+    if pixels <= 0.0
+        return 1.0
+    (places.to_float() * CONTACT_STRIDE / pixels).min(1.0)
+
+## How much of a shadow found at the share `t` of a walk counts.
+pub fn contact_end(t float) float
+    1.0 - smooth_step(CONTACT_END, 1.0, t)
+
+## What following a line through the frame before needs (std.gfx3d.84, .90),
+## or `none` when neither `mirror_frame` nor `Light.contact` asks for it or
+## there is no such frame: the 16 numbers of the camera matrix `before` that
+## frame was drawn with, then `reach` (0 without a mirrored frame), `thick`,
+## the width and height, that camera's `curve_of`, `MIRROR_CLEAR` pixels as a
+## share of the distance, and `Light.contact_walk`.
 pub fn Scene.mirror_block(self, before Mat4?, w int, h int) List[float]?
-    how := self.mirror_frame else return none
     was := before else return none
-    if how.cut or how.reach <= 0.0
+    walk := self.light.contact_walk()
+    mut reach := 0.0
+    mut thick := 0.0
+    if how := self.mirror_frame
+        if not how.cut and how.reach > 0.0
+            reach = how.reach
+            thick = how.thick.max(0.0)
+    if reach <= 0.0 and walk <= 0.0
         return none
     curve := curve_of(was)
     if curve.0 == 0.0
         return none
     mut out := was.m
     out.extend([
-        how.reach,
-        how.thick.max(0.0),
+        reach,
+        thick,
         w.to_float(),
         h.to_float(),
         curve.0,
         curve.1,
         MIRROR_CLEAR / h.max(1).to_float(),
-        0.0,
+        walk,
     ])
     out
 
@@ -2005,7 +2083,8 @@ pub fn sky_mirror(facing float, up float, sight_up float, gloss float)(float, fl
 
 ## Whether drawing the scene needs where each pixel is in the world: it has
 ## point lights, a shiny item, a normal, roughness or emissive map, layers, or the scene has fog
-## or a grade (std.gfx3d.21 to .24, .33, .34, .38 and .39).
+## or a grade, or the sun has contact shadows (std.gfx3d.21 to .24, .33, .34,
+## .38, .39 and .90).
 ##
 ## `uses` is `item_uses()`, when the caller has it.
 pub fn Scene.needs_lamps(self, uses int? = none) bool
@@ -2013,6 +2092,7 @@ pub fn Scene.needs_lamps(self, uses int? = none) bool
         or self.light.ground_color != none
         or self.light.bounce > 0.0
         or self.wetness > 0.0
+        or self.light.contact_walk() > 0.0
         or self.shadow_steps() > 1
         or (self.sky and self.environment != none)
         or self.fog != none
