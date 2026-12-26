@@ -681,6 +681,17 @@ pub struct Vulkan
     probes_bytes int = 0
     probes_set int = 0
     probes_in int = -1
+    ## Each handle's probes as a picture (`Probes.sampled`) with its size; the
+    ## image in three dimensions bound at binding 10, its memory and view, its
+    ## size, and the buffer it is filled from.
+    pics List[bytes] = []
+    pic_sizes List[(int, int, int)] = []
+    pic int = 0
+    pic_memory int = 0
+    pic_view int = 0
+    pic_size(int, int, int) = (0, 0, 0)
+    pic_block Block?
+    pic_room int = 0
     ## What the last frame cost (std.gfx3d.29).
     pub timings gfx3d.Timings?
     ## Each shader's pipelines (std.gfx3d.41): solid, see-through, then the
@@ -1844,6 +1855,7 @@ pub fn open() Vulkan ! VulkanError
         bones: none,
         bone_bytes: 0,
         probes_block: none,
+        pic_block: none,
         stamps: stamps,
         period: period,
         mask: mask,
@@ -2902,9 +2914,19 @@ fn make_map_pass(device int) int ! VulkanError
     take(cell)
 
 ## Keeps the probes of `handle`, `floats` as `probes.Probes.packed` gives them.
-pub fn Vulkan.hold_probes(mut self, handle int, floats List[float])
+pub fn Vulkan.hold_probes(
+    mut self,
+    handle int,
+    floats List[float],
+    size (int, int, int),
+    texels List[u8],
+)
     while self.probed.len() <= handle
         self.probed.push([])
+        self.pics.push(bytes.from_list([]))
+        self.pic_sizes.push((1, 1, 1))
+    self.pics[handle] = bytes.from_list(texels)
+    self.pic_sizes[handle] = size
     mut bytes_ := List[u8]()
     bytes_.push_f32s_le([v.to_f32() for v in floats])
     self.probed[handle] = bytes_
@@ -2934,6 +2956,14 @@ fn Vulkan.bind_probes(mut self, scene gfx3d.Scene, set int) ! VulkanError
         self.bind_storage(set, 9, held.buffer, self.probes_bytes)
         self.probes_set = set
         self.probes_in = -2
+    size := if want >= 0 then self.pic_sizes[want] else (1, 1, 1)
+    resized := size != self.pic_size
+    if resized
+        self.make_pic(size)?
+    if resized or fresh or self.probes_in != want
+        self.bind_picture(set)
+    if self.probes_in != want or resized
+        self.fill_pic(want)?
     if self.probes_in != want
         if want >= 0
             copy_bytes(held.map, self.probed[want])
@@ -2941,6 +2971,110 @@ fn Vulkan.bind_probes(mut self, scene gfx3d.Scene, set int) ! VulkanError
             for k in 0..4
                 f32_at(held.map, k * 4, 0.0)
         self.probes_in = want
+
+## An image of 16-bit floats of `size` in place of the probes' picture there
+## was, once nothing reads that.
+fn Vulkan.make_pic(mut self, size (int, int, int)) ! VulkanError
+    if self.pic != 0
+        unsafe
+            _ := vkQueueWaitIdle(self.queue)
+            vkDestroyImageView(self.device, self.pic_view, 0)
+            vkDestroyImage(self.device, self.pic, 0)
+            vkFreeMemory(self.device, self.pic_memory, 0)
+        self.pic = 0
+    w, h, d := size
+    a := info(14, 88)
+    # VK_IMAGE_TYPE_3D is 2, R16G16B16A16_SFLOAT 97.
+    u32_at(a, 20, 2)
+    u32_at(a, 24, 97)
+    u32_at(a, 28, w)
+    u32_at(a, 32, h)
+    u32_at(a, 36, d)
+    u32_at(a, 40, 1)
+    u32_at(a, 44, 1)
+    u32_at(a, 48, 1)
+    # Usage: transfer destination 2, sampled 4.
+    u32_at(a, 56, 6)
+    cell := rec(8)
+    unsafe
+        check(vkCreateImage(self.device, a, 0, cell), "vkCreateImage")?
+    release(a)
+    handle := take(cell)
+    requirements := rec(24)
+    unsafe
+        vkGetImageMemoryRequirements(self.device, handle, requirements)
+    # DEVICE_LOCAL is 1.
+    memory := allocate(self.device, self.physical, requirements, 1)?
+    release(requirements)
+    unsafe
+        check(vkBindImageMemory(self.device, handle, memory, 0), "vkBindImageMemory")?
+    view_info := info(15, 80)
+    i64_at(view_info, 24, handle)
+    # VK_IMAGE_VIEW_TYPE_3D is 2; the aspect is color, 1.
+    u32_at(view_info, 32, 2)
+    u32_at(view_info, 36, 97)
+    u32_at(view_info, 56, 1)
+    u32_at(view_info, 64, 1)
+    u32_at(view_info, 72, 1)
+    view_cell := rec(8)
+    unsafe
+        check(vkCreateImageView(self.device, view_info, 0, view_cell), "vkCreateImageView")?
+    release(view_info)
+    self.pic = handle
+    self.pic_memory = memory
+    self.pic_view = take(view_cell)
+    self.pic_size = size
+
+## Points binding 10 of `set` at the probes' picture.
+fn Vulkan.bind_picture(self, set int)
+    image_info := rec(24)
+    i64_at(image_info, 0, self.samplers[0])
+    i64_at(image_info, 8, self.pic_view)
+    u32_at(image_info, 16, 5)
+    write := info(35, 64)
+    i64_at(write, 16, set)
+    u32_at(write, 24, 10)
+    u32_at(write, 32, 1)
+    u32_at(write, 36, 1)
+    i64_at(write, 40, image_info)
+    unsafe
+        vkUpdateDescriptorSets(self.device, 1, write, 0, 0)
+    release(write)
+    release(image_info)
+
+## Records, in the frame's commands and outside a pass, the copy of `want`'s
+## picture into the image; one texel of nothing for -1.
+fn Vulkan.fill_pic(mut self, want int) ! VulkanError
+    w, h, d := self.pic_size
+    room := w * h * d * 8
+    if room > self.pic_room
+        if old := self.pic_block
+            unsafe
+                vkDestroyBuffer(self.device, old.buffer, 0)
+                vkFreeMemory(self.device, old.memory, 0)
+        # TRANSFER_SRC is 1.
+        self.pic_block = block(self.device, self.physical, room, 1)?
+        self.pic_room = room
+    from := self.pic_block else return
+    if want >= 0
+        unsafe
+            _ := memmove(from.map, gpu_vec_addr(self.pics[want]), room)
+    else
+        for k in 0..2
+            f32_at(from.map, k * 4, 0.0)
+    region := rec(56)
+    u32_at(region, 16, 1)
+    u32_at(region, 28, 1)
+    u32_at(region, 44, w)
+    u32_at(region, 48, h)
+    u32_at(region, 52, d)
+    # The whole image is written, so what it held need not be kept (layout 0).
+    # Transfer destination is 7, shader read 5; the fragment stage is 0x80.
+    self.transition(self.pic, 0, 7, 0, 0x1000, 0x80, 0x1000)
+    unsafe
+        vkCmdCopyBufferToImage(self.command, from.buffer, self.pic, 7, 1, region)
+    self.transition(self.pic, 7, 5, 0x1000, 0x20, 0x1000, 0x80)
+    release(region)
 
 ## Points binding `binding` of `set` at `size` bytes of `buffer`.
 fn Vulkan.bind_storage(self, set int, binding int, buffer int, size int)
@@ -2988,7 +3122,12 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     # Binding 7 is the frame's depths, for veils (std.gfx3d.68).
     # Binding 8 is the frame before, for mirroring it (std.gfx3d.84).
     # Binding 9, the light probes (std.gfx3d.94), for both stages (0x11).
-    bindings := rec(8 * 24)
+    # Binding 10, the probes' picture, for the fragment stage.
+    bindings := rec(9 * 24)
+    u32_at(bindings, 192, 10)
+    u32_at(bindings, 196, 1)
+    u32_at(bindings, 200, 1)
+    u32_at(bindings, 204, 0x10)
     u32_at(bindings, 168, 9)
     u32_at(bindings, 172, 7)
     u32_at(bindings, 176, 1)
@@ -3022,7 +3161,7 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     u32_at(bindings, 56, 1)
     u32_at(bindings, 60, 1)
     set_info := info(32, 32)
-    u32_at(set_info, 20, 8)
+    u32_at(set_info, 20, 9)
     i64_at(set_info, 24, bindings)
     layout_cell := rec(8)
     unsafe
@@ -3035,7 +3174,7 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     u32_at(pool_size, 0, 7)
     u32_at(pool_size, 4, 4)
     u32_at(pool_size, 8, 1)
-    u32_at(pool_size, 12, 4)
+    u32_at(pool_size, 12, 5)
     pool_info := info(33, 40)
     u32_at(pool_info, 20, 1)
     u32_at(pool_info, 24, 2)

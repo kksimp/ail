@@ -6192,6 +6192,9 @@ struct Probed
     block_ptr int
     block int
     u_v4 int
+    ## The probes' picture (set 1, binding 10): its image type, sampled type,
+    ## pointer and variable.
+    pic List[int]
     ## The function's constants: floats, then ints, and pointers to a float, an
     ## int and a vector of three of its own.
     c List[int]
@@ -6209,6 +6212,7 @@ fn probed_ids(mut m Module) Probed
         block_ptr: m.id(),
         block: m.id(),
         u_v4: m.id(),
+        pic: [m.id() for _ in 0..4],
         c: [m.id() for _ in 0..16],
         k: [m.id() for _ in 0..6],
         p_f: m.id(),
@@ -6224,6 +6228,8 @@ fn decorate_probed(mut m Module, r Probed)
     m.op(72, [r.block_t, 0, 35, 0])
     m.op(71, [r.block, 34, 1])
     m.op(71, [r.block, 33, 9])
+    m.op(71, [r.pic[3], 34, 1])
+    m.op(71, [r.pic[3], 33, 10])
 
 fn declare_probed(mut m Module, b Base, r Probed)
     m.op(29, [r.list_t, b.v4])
@@ -6232,6 +6238,11 @@ fn declare_probed(mut m Module, b Base, r Probed)
     m.op(59, [r.block_ptr, r.block, 2])
     m.op(32, [r.u_v4, 2, b.v4])
     m.op(33, [r.fn_t, b.v3, b.v3, b.v3, b.v3])
+    # OpTypeImage with Dim 3D (2), sampled.
+    m.op(25, [r.pic[0], b.float_t, 2, 0, 0, 0, 1, 0])
+    m.op(27, [r.pic[1], r.pic[0]])
+    m.op(32, [r.pic[2], 0, r.pic[1]])
+    m.op(59, [r.pic[2], r.pic[3], 0])
     for i, v in [
         0.3, 1.5, 0.5, 0.05, 0.15, 0.000001, 1.0e-12, 0.0001, 0.02, 0.2, 25.0, 0.001, 8.0, 7.0, 6.0,
         2.0,
@@ -6422,6 +6433,52 @@ fn probed_function(mut m Module, b Base, d Depth, r Probed, glsl int)
     m.op(62, [v_ripe, b.zero])
     m.op(62, [v_best, b.zero])
     m.op(62, [v_corner, b.c0])
+    # A clean cell, with nothing between its probes (the second side's w of the
+    # probe at its low corner): the sampler blends the eight by nearness, one
+    # read for each side of the way. It stands in for the loop below.
+    low := s.add(mut m, first_[0], s.mul(mut m, count[0], s.add(mut m, first_[1], s.mul(
+        mut m,
+        count[1],
+        first_[2],
+    ))))
+    low_at := s.iadd(mut m, k[0], s.imul(mut m, s.iadd(mut m, start, s.whole(mut m, low)), k[1]))
+    flag := s.part(mut m, s.read(mut m, s.iadd(mut m, low_at, b.c1)), 3)
+    nearby := m.id()
+    every := m.id()
+    joined := m.id()
+    clean := s.more(mut m, flag, c[2])
+    m.op(247, [joined, 0])
+    m.op(250, [clean, nearby, every])
+    m.op(248, [nearby])
+    head4 := s.read(mut m, b.c0)
+    deep := s.part(mut m, n4, 3)
+    mut uvw := List[int]()
+    mut size := List[int]()
+    for a in 0..3
+        size.push(s.part(mut m, head4, a + 1))
+        g := s.min(mut m, s.max(mut m, fr[a], b.zero), s.sub(mut m, count[a], b.one))
+        mut half_ := s.add(mut m, g, c[2])
+        if a == 2
+            half_ = s.add(mut m, half_, deep)
+        uvw.push(s.div(mut m, half_, size[a]))
+    wide := s.div(mut m, count[0], size[0])
+    mut held_ := 0
+    for a in 0..3
+        twice := [b.zero, c[15], s.add(mut m, c[15], c[15])][a]
+        minus := emit(mut m, 184, d.bool_t, [nor[a], b.zero])
+        side := s.pick(mut m, minus, s.add(mut m, twice, b.one), twice)
+        u := s.add(mut m, uvw[0], s.mul(mut m, wide, side))
+        image_ := emit(mut m, 61, r.pic[1], [r.pic[3]])
+        # OpImageSampleExplicitLod 88, its Lod operand 2.
+        texel := emit(mut m, 88, b.v4, [image_, s.vec(mut m, u, uvw[1], uvw[2]), 2, b.zero])
+        part_ := emit(mut m, 142, b.v4, [texel, s.mul(mut m, nor[a], nor[a])])
+        held_ = if a == 0 then part_ else emit(mut m, 129, b.v4, [held_, part_])
+    m.op(62, [v_acc, emit(mut m, 79, b.v3, [held_, held_, 0, 1, 2])])
+    m.op(62, [v_ripe, s.part(mut m, held_, 3)])
+    m.op(62, [v_total, b.one])
+    m.op(62, [v_best, b.one])
+    m.op(249, [joined])
+    m.op(248, [every])
     c_head := m.id()
     c_check := m.id()
     c_body := m.id()
@@ -6567,6 +6624,8 @@ fn probed_function(mut m Module, b Base, d Depth, r Probed, glsl int)
     m.op(62, [v_corner, s.iadd(mut m, corner, b.c1)])
     m.op(249, [c_head])
     m.op(248, [c_done])
+    m.op(249, [joined])
+    m.op(248, [joined])
     ripe := emit(mut m, 61, f, [v_ripe])
     total := emit(mut m, 61, f, [v_total])
     best := emit(mut m, 61, f, [v_best])
