@@ -19,13 +19,16 @@ street lamp. A game building its rain found it.
   by default, on every renderer and with or without `Scene.puddles`. It is a
   fault in the pictures, so it is not an option.
 - **It still darkens, half as much,** as wet leaves do.
+- **`Instance.rain_take`, 0 to 1, and `rain_by_alpha`** for what the default
+  cannot know: land that holds turf and bare earth in one picture, cloth, a
+  surface that sheds water. On the card they ride as the fraction of the
+  joints' start, so the record does not grow.
 
 ## Rejected
 
 - **No change at all for cut-outs in rain:** wet plants are darker.
 - **A normal of their own for leaf cards:** it changes their dry light too.
+- **A negative `shine` meaning "takes less rain":** a material holds its metal
+  in that place, and 0 cannot carry a sign.
+- **A longer record:** every item of every frame would pay for it.
 
-## Not yet
-
-A field on an item for how much rain it takes, for land that holds turf and
-bare earth in one picture.

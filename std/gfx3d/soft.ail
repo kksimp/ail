@@ -1430,6 +1430,14 @@ fn fill_triangle(
             mut open := 1.0
             if cover.len() > 0 and veil == none
                 open = gfx3d.rain_open(map, cover, at_world.x, at_world.y, at_world.z)
+            # How much of the wetness the item takes there (std.gfx3d.123).
+            if wetness > 0.0 and veil == none
+                mut alpha := 1.0
+                if item.rain_by_alpha
+                    if picture := tex
+                        u, v, level := placed(picture, a, b, c, area, cx, cy)
+                        alpha = sample_alpha(picture, u, v, level)
+                open = open * item.rain_taken(alpha)
             if pools.0 > 0.0 and veil == none
                 puddle = gfx3d.puddle_share(pools.0, pools.1, at_world.x, at_world.z, lies) * open
                 # No puddle stands on a cut-out (std.gfx3d.123).
@@ -2398,6 +2406,8 @@ pub fn draw_deep(
         shine_air(mut px, depth, block, scene, map, slots, lm, w, h)
     if block := hazes
         glow_air(mut px, depth, block, scene, w, h, light, map)
+    shower(mut px, depth, scene, w, h, seen, map)
+    splashed(mut px, depth, scene, w, h, seen, map)
     sparkle(mut px, depth, scene, textures, w, h, seen)
     if block := scene.bloom_block(w, h)
         glow(mut px, block, w, h)
@@ -2408,6 +2418,123 @@ fn shader_of(shaders List[gfx3d.Shader], handle int?) gfx3d.Shader?
     if at < 0 or at >= shaders.len()
         return none
     shaders[at]
+
+## Draws the scene's rain over the items (std.gfx3d.116): the two layers'
+## streaks, each a band between its ends, hidden by what is nearer.
+fn shower(
+    mut px List[u8],
+    depth List[float],
+    scene gfx3d.Scene,
+    w int,
+    h int,
+    seen gfx3d.Mat4,
+    map List[float],
+)
+    count := scene.rain_drops()
+    if count == 0
+        return
+    block := scene.rain_block(seen, w, h)
+    for i in 0..count
+        drop := gfx3d.rain_drop(block, i, map: map) else continue
+        ux := drop.bx - drop.ax
+        uy := drop.by - drop.ay
+        long := (ux * ux + uy * uy).max(1.0e-6)
+        out := drop.width * 0.5
+        color := [byte_of(drop.color.x), byte_of(drop.color.y), byte_of(drop.color.z)]
+        top := drop.ay.min(drop.by) - out
+        bottom := drop.ay.max(drop.by) + out
+        left := drop.ax.min(drop.bx) - out
+        right := drop.ax.max(drop.bx) + out
+        if right < 0.0 or left > w.to_float() or bottom < 0.0 or top > h.to_float()
+            continue
+        for y in pixel(top - 0.5, h)..pixel(bottom + 0.5, h)
+            for x in pixel(left - 0.5, w)..pixel(right + 0.5, w)
+                rx := x.to_float() + 0.5 - drop.ax
+                ry := y.to_float() + 0.5 - drop.ay
+                t := (rx * ux + ry * uy) / long
+                if t < 0.0 or t >= 1.0
+                    continue
+                off := rx * uy - ry * ux
+                at := y * w + x
+                if off * off >= out * out * long or drop.az + (drop.bz - drop.az) * t >= depth[at]
+                    continue
+                for k, c in color.enumerate()
+                    px[at * 4 + k] = mix(c, px[at * 4 + k], drop.alpha * gfx3d.rain_along(t))
+
+## Draws the rings where the rain lands (std.gfx3d.121), each a disk flat on
+## what it lands on.
+fn splashed(
+    mut px List[u8],
+    depth List[float],
+    scene gfx3d.Scene,
+    w int,
+    h int,
+    seen gfx3d.Mat4,
+    map List[float],
+)
+    count := scene.splash_count()
+    if count == 0 or map.len() == 0
+        return
+    block := scene.rain_block(seen, w, h)
+    m := seen.m
+    for i in 0..count
+        ring := gfx3d.rain_splash(block, i, map) else continue
+        p := ring.at
+        r := ring.radius
+        color := [byte_of(ring.color.x), byte_of(ring.color.y), byte_of(ring.color.z)]
+        # The drops, each a soft square of 3 pixels.
+        for q in ring.drops
+            over := m[3] * q.x + m[7] * q.y + m[11] * q.z + m[15]
+            if not (over > 0.05)
+                continue
+            sx := ((m[0] * q.x + m[4] * q.y + m[8] * q.z + m[12]) / over + 1.0) * 0.5 * w.to_float()
+            sy := (1.0 - (m[1] * q.x + m[5] * q.y + m[9] * q.z + m[13]) / over) * 0.5 * h.to_float()
+            sz := (m[2] * q.x + m[6] * q.y + m[10] * q.z + m[14]) / over
+            for y in pixel(sy - 1.5, h)..pixel(sy + 2.5, h)
+                for x in pixel(sx - 1.5, w)..pixel(sx + 2.5, w)
+                    qx := (x.to_float() + 0.5 - sx) / 1.5
+                    qy := (y.to_float() + 0.5 - sy) / 1.5
+                    share := ((1.0 - (qx * qx + qy * qy).sqrt()) * 2.0).max(0.0).min(1.0)
+                    at := y * w + x
+                    if not (share > 0.0) or sz >= depth[at] or sz < 0.0
+                        continue
+                    for k, c in color.enumerate()
+                        px[at * 4 + k] = mix(c, px[at * 4 + k], ring.drop_alpha * share)
+        # The middle and the ends of two radii, on the screen.
+        mut ends := List[(float, float, float)]()
+        for dx, dz in [(0.0, 0.0), (r, 0.0), (0.0, r)]
+            x := p.x + dx
+            z := p.z + dz
+            over := m[3] * x + m[7] * p.y + m[11] * z + m[15]
+            if not (over > 0.05)
+                break
+            ends.push((((m[0] * x + m[4] * p.y + m[8] * z + m[12]) / over + 1.0) * 0.5 * w.to_float(), (1.0 - (m[1] * x + m[5] * p.y + m[9] * z + m[13]) / over) * 0.5 * h.to_float(), (m[2] * x + m[6] * p.y + m[10] * z + m[14]) / over))
+        if ends.len() != 3 or ends[0].2 < 0.0
+            continue
+        mid := ends[0]
+        ax := ends[1].0 - mid.0
+        ay := ends[1].1 - mid.1
+        bx := ends[2].0 - mid.0
+        by := ends[2].1 - mid.1
+        turned := ax * by - ay * bx
+        if not (turned.abs() > 1.0e-9)
+            continue
+        wide := ax.abs() + bx.abs()
+        tall := ay.abs() + by.abs()
+        for y in pixel(mid.1 - tall, h)..pixel(mid.1 + tall + 1.0, h)
+            for x in pixel(mid.0 - wide, w)..pixel(mid.0 + wide + 1.0, w)
+                qx := x.to_float() + 0.5 - mid.0
+                qy := y.to_float() + 0.5 - mid.1
+                u := (qx * by - qy * bx) / turned
+                v := (ax * qy - ay * qx) / turned
+                share := gfx3d.splash_outline(u, v, ring.gap_x, ring.gap_y)
+                if not (share > 0.0)
+                    continue
+                at := y * w + x
+                if mid.2 + u * (ends[1].2 - mid.2) + v * (ends[2].2 - mid.2) >= depth[at]
+                    continue
+                for k, c in color.enumerate()
+                    px[at * 4 + k] = mix(c, px[at * 4 + k], ring.alpha * share)
 
 ## Draws the scene's particles over the items (std.gfx3d.40): each a rectangle
 ## on the screen at one depth, hidden by what is nearer and hiding nothing.

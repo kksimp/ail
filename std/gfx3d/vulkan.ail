@@ -802,6 +802,9 @@ pub struct Vulkan
     ## frame drawn with it.
     moving Looking? = none
     moved_vp gfx3d.Mat4? = none
+    ## What rain is drawn with (std.gfx3d.116), made for the first frame with
+    ## any, or by `prepare`.
+    shower Shower? = none
     ## How many frames smoothing over frames has drawn since a cut.
     smooth_count int = 0
     ## What grass is drawn with (std.gfx3d.95), made for the first frame with
@@ -1691,6 +1694,225 @@ fn Vulkan.sparks_ready(mut self) Flakes ! VulkanError
     )
     self.flakes = made
     made
+
+## What rain is drawn with (std.gfx3d.116): a pipeline with a layout of its
+## own, whose one set holds the block of floats and the sun's
+## shadow map, both read by the vertex shader.
+struct Shower
+    layout int
+    set int
+    pipeline int
+    ## The splashes' (std.gfx3d.121), with the same set.
+    rings int
+    frame Block
+    ## The buffer bound as the shadow map, or the frame's own without one.
+    shaded int
+
+## The bytes of the rain's block.
+RAIN_BYTES := gfx3d.RAIN_FLOATS * 4
+
+## The pipeline of rain: a strip of two triangles a streak, no vertex input, laid over
+## the picture by its alpha, hidden by what is nearer and writing no depth.
+fn make_rain_pipeline(
+    device int,
+    layout int,
+    render_pass int,
+    vertex_words List[int],
+    fragment_words List[int],
+) int ! VulkanError
+    vs := shader(device, vertex_words)?
+    fs_module := shader(device, fragment_words)?
+    name := c_text("main")
+    stages := rec(2 * 48)
+    for i, code in [vs, fs_module].enumerate()
+        o := i * 48
+        u32_at(stages, o, 18)
+        u32_at(stages, o + 20, if i == 0 then 1 else 0x10)
+        i64_at(stages, o + 24, code)
+        i64_at(stages, o + 32, name)
+    vertex_input := info(19, 48)
+    assembly := info(20, 32)
+    # TRIANGLE_STRIP is 4: a streak is four points.
+    u32_at(assembly, 20, 4)
+    viewport := info(22, 48)
+    u32_at(viewport, 20, 1)
+    u32_at(viewport, 32, 1)
+    raster := info(23, 64)
+    f32_at(raster, 56, 1.0)
+    samples := info(24, 48)
+    u32_at(samples, 20, 4)
+    depth := info(25, 104)
+    u32_at(depth, 20, 1)
+    # VK_COMPARE_OP_LESS is 1.
+    u32_at(depth, 28, 1)
+    blend_attachment := rec(32)
+    # Color: source times its alpha (6) plus destination times one minus it
+    # (7). The frame's alpha stays.
+    u32_at(blend_attachment, 0, 1)
+    u32_at(blend_attachment, 4, 6)
+    u32_at(blend_attachment, 8, 7)
+    u32_at(blend_attachment, 20, 1)
+    u32_at(blend_attachment, 28, 15)
+    blend := info(26, 56)
+    u32_at(blend, 28, 1)
+    i64_at(blend, 32, blend_attachment)
+    states := rec(8)
+    u32_at(states, 4, 1)
+    changing := info(27, 32)
+    u32_at(changing, 20, 2)
+    i64_at(changing, 24, states)
+    a := info(28, 144)
+    u32_at(a, 20, 2)
+    i64_at(a, 24, stages)
+    i64_at(a, 32, vertex_input)
+    i64_at(a, 40, assembly)
+    i64_at(a, 56, viewport)
+    i64_at(a, 64, raster)
+    i64_at(a, 72, samples)
+    i64_at(a, 80, depth)
+    i64_at(a, 88, blend)
+    i64_at(a, 96, changing)
+    i64_at(a, 104, layout)
+    i64_at(a, 112, render_pass)
+    u32_at(a, 136, 0xFFFFFFFF)
+    cell := rec(8)
+    unsafe
+        check(vkCreateGraphicsPipelines(device, 0, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
+        vkDestroyShaderModule(device, vs, 0)
+        vkDestroyShaderModule(device, fs_module, 0)
+    for r in [
+        name,
+        stages,
+        vertex_input,
+        assembly,
+        viewport,
+        raster,
+        samples,
+        depth,
+        blend_attachment,
+        blend,
+        states,
+        changing,
+        a,
+    ]
+        release(r)
+    take(cell)
+
+## Makes what rain is drawn with: the set's layout (two storage buffers, type
+## 7, for the vertex stage, 1), its pool and set, the pipeline's layout, the
+## pipeline and the blocks' buffer.
+fn Vulkan.make_shower(self) Shower ! VulkanError
+    bindings := rec(2 * 24)
+    for k in 0..2
+        u32_at(bindings, k * 24, k)
+        u32_at(bindings, k * 24 + 4, 7)
+        u32_at(bindings, k * 24 + 8, 1)
+        u32_at(bindings, k * 24 + 12, 1)
+    set_info := info(32, 32)
+    u32_at(set_info, 20, 2)
+    i64_at(set_info, 24, bindings)
+    layout_cell := rec(8)
+    unsafe
+        check(
+            vkCreateDescriptorSetLayout(self.device, set_info, 0, layout_cell),
+            "vkCreateDescriptorSetLayout",
+        )?
+    set_layout := take(layout_cell)
+    pool_size := rec(8)
+    u32_at(pool_size, 0, 7)
+    u32_at(pool_size, 4, 2)
+    pool_info := info(33, 40)
+    u32_at(pool_info, 20, 1)
+    u32_at(pool_info, 24, 1)
+    i64_at(pool_info, 32, pool_size)
+    pool_cell := rec(8)
+    unsafe
+        check(
+            vkCreateDescriptorPool(self.device, pool_info, 0, pool_cell),
+            "vkCreateDescriptorPool",
+        )?
+    layouts := rec(8)
+    i64_at(layouts, 0, set_layout)
+    alloc := info(34, 40)
+    i64_at(alloc, 16, take(pool_cell))
+    u32_at(alloc, 24, 1)
+    i64_at(alloc, 32, layouts)
+    set_cell := rec(8)
+    unsafe
+        check(vkAllocateDescriptorSets(self.device, alloc, set_cell), "vkAllocateDescriptorSets")?
+    set := take(set_cell)
+    a := info(30, 48)
+    u32_at(a, 20, 1)
+    i64_at(a, 24, layouts)
+    cell := rec(8)
+    unsafe
+        check(vkCreatePipelineLayout(self.device, a, 0, cell), "vkCreatePipelineLayout")?
+    layout := take(cell)
+    for r in [bindings, set_info, pool_size, pool_info, layouts, alloc, a]
+        release(r)
+    # STORAGE_BUFFER is 0x20.
+    frame := block(self.device, self.physical, RAIN_BYTES, 0x20)?
+    self.bind_storage(set, 0, frame.buffer, RAIN_BYTES)
+    Shower(
+        layout: layout,
+        set: set,
+        pipeline: make_rain_pipeline(
+            self.device,
+            layout,
+            self.render_pass,
+            spirv.rain_vertex_words(),
+            spirv.rain_fragment_words(),
+        )?,
+        rings: make_rain_pipeline(
+            self.device,
+            layout,
+            self.render_pass,
+            spirv.splash_vertex_words(),
+            spirv.splash_fragment_words(),
+        )?,
+        frame: frame,
+        shaded: 0,
+    )
+
+## Makes what rain is drawn with for the first frame with any, and puts the
+## block and the shadow map's buffer into it.
+fn Vulkan.hold_rain(mut self, scene gfx3d.Scene, w int, h int) ! VulkanError
+    if scene.rain_drops() == 0
+        return
+    mut made := self.shower else self.make_shower()?
+    mut texels := made.frame.buffer
+    mut held := RAIN_BYTES
+    if scene.light.shadows
+        if shade := self.shade
+            texels = shade.texels
+            held = gfx3d.SHADOW_SIZE * gfx3d.SHADOW_SIZE * 4
+    if texels != made.shaded
+        self.bind_storage(made.set, 1, texels, held)
+        made.shaded = texels
+    seen := scene.shaken(self.smooth_count, w, h)
+    for i, value in scene.rain_block(seen, w, h).enumerate()
+        f32_at(made.frame.map, i * 4, value)
+    self.shower = made
+
+## Draws the rain held into the pass being recorded, after the see-through
+## things. How many streaks it drew.
+fn Vulkan.shower_down(self, cb int, scene gfx3d.Scene) int
+    count := scene.rain_drops()
+    if count > 0
+        if made := self.shower
+            set := rec(8)
+            i64_at(set, 0, made.set)
+            unsafe
+                vkCmdBindPipeline(cb, 0, made.pipeline)
+                vkCmdBindDescriptorSets(cb, 0, made.layout, 0, 1, set, 0, 0)
+                vkCmdDraw(cb, 4, count, 0, 0)
+            rings := scene.splash_count()
+            if rings > 0
+                unsafe
+                    vkCmdBindPipeline(cb, 0, made.rings)
+                    vkCmdDraw(cb, 24, rings, 0, 0)
+            release(set)
+    count
 
 ## Copies the frame's particle records to a buffer the GPU reads.
 fn Vulkan.hold_sparks(mut self, scene gfx3d.Scene) ! VulkanError
@@ -4532,6 +4754,8 @@ pub fn Vulkan.prepare(mut self, scene gfx3d.Scene, w int, h int) ! VulkanError
     self.passes_ready(scene, target)?
     if scene.particles.len() > 0
         _ := self.sparks_ready()?
+    if scene.rain > 0.0 and self.shower == none
+        self.shower = self.make_shower()?
     used := scene.lit_extras()
     mask := used - (used & gfx3d.EXTRA_WATER)
     if mask != used
@@ -5307,6 +5531,7 @@ fn Vulkan.record(
                 and scene.wetness <= 0.0
                 and not lawned
                 and not scene.clouded()
+                and not scene.covered()
                 glow_only := not run.bends
                     and item_alpha >= 1.0
                     and item_normals == ABSENT
@@ -5535,6 +5760,14 @@ fn Vulkan.record(
                     indices += self.loaded[edge_mesh].count * run.count
         if not blending
             self.stamp(2)
+        streaks := self.shower_down(cb, scene)
+        if streaks > 0
+            draws += 1
+            indices += 6 * streaks
+            rings := scene.splash_count()
+            if rings > 0
+                draws += 1
+                indices += 8 * rings
         if flakes := self.flakes
             placed := rec(96)
             for i in 0..16
@@ -5731,6 +5964,7 @@ pub fn Vulkan.draw(
     c4 := time.mono_ns()
     self.mark()
     self.cut_smoothing(scene)
+    self.hold_rain(scene, target.w, target.h)?
     self.record(scene, lm, target, false, post: post)
     self.mark()
     self.glass_frame(scene, target)?
@@ -8282,6 +8516,7 @@ pub fn Vulkan.present(
     self.mark()
     # With smoothing over frames the overlay is drawn after it (std.gfx3d.70).
     self.cut_smoothing(scene)
+    self.hold_rain(scene, target.w, target.h)?
     graded := scene.look_block(target.w, target.h) != none
     lensed := scene.focus_block(target.w, target.h) != none
     streaked := scene.motion_block(self.moved_vp, target.w, target.h) != none

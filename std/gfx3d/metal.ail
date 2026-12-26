@@ -148,7 +148,9 @@ SHADERS := """
         o.uv = uv;
         o.world = world.xyz;
         o.mat = d.mat;
-        o.color = d.color;
+        // No fragment reads the color's fourth part: it carries the item's
+        // rain_code, the fraction of its joints' start (std.gfx3d.123).
+        o.color = float4(d.color.rgb, d.bones.x - floor(d.bones.x));
         o.dir = float3(d.n0.w, d.n1.w, d.n2.w);
         o.tint = own_tint(tint);
         o.sun = rgb_of(d.bones.y);
@@ -905,6 +907,12 @@ SHADERS := """
         float4 under_grass = float4(1.0, 1.0, 1.0, 0.0);
         if ((fx_set & 4194304) != 0 && veil == 0) under_grass = lawn_kept(in.world, lawn, land);
         float leafy = leaf ? 1.0 : under_grass.w;
+        // How much of the wetness the item takes (gfx3d.rain_taken).
+        if ((fx_set & 512) != 0 && veil == 0) \{
+            int code = int(in.color.w * 64.0 + 0.5);
+            open *= float(31 - (code & 31)) / 31.0;
+            if (code >= 32) open *= saturate(sampled.a * 2.0 - 1.0);
+        }
         if ((fx_set & 2560) == 2560 && veil == 0) \{
             float2 spot = in.world.xz * f.extra.z;
             float wave = 0.65 * puddle_wave(spot) + 0.35 * puddle_wave(spot * 2.03 + float2(17.3, 5.1));
@@ -1686,10 +1694,11 @@ SHADERS := """
         if (graded) \{
             // The grade (std.gfx3d.39): exposure, the tone's curve, the screen's gamma.
             float3 e = color * g[31];
-            float3 curved = e;
-            if (g[35] > 2.5) curved = (e * (e * 2.51 + 0.03)) / (e * (e * 2.43 + 0.59) + 0.14);
-            else if (g[35] > 1.5) curved = e / (e + 1.0);
-            seen = pow(saturate(curved), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+            float3 fit = e;
+            if (g[35] > 2.5) fit = (e * (e * 2.51 + 0.03)) / (e * (e * 2.43 + 0.59) + 0.14);
+            else if (g[35] > 1.5) fit = e / (e + 1.0);
+            // The tones that mix the channels (std.gfx3d.100) end encoded.
+            seen = g[35] > 3.5 ? curved(e, g[35]) : pow(saturate(fit), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
         }
         // Fog (std.gfx3d.38) by the root's distance.
         float taken = 0.0;
@@ -1738,6 +1747,178 @@ SHADERS := """
         float3 seen = c.rgb * in.fog.w + in.fog.rgb;
         if (f.flags.y > 0.5) seen = seen.bgr;
         return float4(seen, c.a);
+    }
+    // Rain in the air (std.gfx3d.116): one strip of four points a streak, as
+    // gfx3d.rain_drop. b is Scene.rain_block, with 1 at 63 to swap the red
+    // and blue channels.
+    struct Rained \{ float4 pos [[position]]; float4 color [[flat]]; float along; };
+    vertex Rained rain_v(uint vid [[vertex_id]], uint iid [[instance_id]],
+                         constant float* b [[buffer(0)]],
+                         depth2d<float> map [[texture(0)]]) \{
+        float part = float(iid * 3266489917u) / 4294967296.0;
+        float cls = part * 15.0;
+        float side = b[20] * (cls < 1.0 ? 0.125 : cls < 3.0 ? 0.25 : cls < 7.0 ? 0.5 : 1.0);
+        float high = b[21] * (cls < 3.0 ? 1.0 : 2.0);
+        float3 size = float3(side, high, side);
+        float3 eye = float3(b[16], b[17], b[18]);
+        float3 dealt = float3(float(iid * 3518319155u), float(iid * 2882110345u),
+                              float(iid * 2360945575u)) / 4294967296.0;
+        float3 turn = dealt + float3(b[24], b[25], b[26]) / size + 0.5;
+        float3 at = eye - size * 0.5 + (turn - float3(floor(turn.x), floor(turn.y), floor(turn.z))) * size;
+        float flat = length(at.xz - eye.xz);
+        float away = length(at - eye);
+        float alpha = b[43] * (0.55 + 0.45 * (float(iid * 668265263u) / 4294967296.0));
+        alpha *= saturate(away - 1.3);
+        alpha *= 1.0 - 0.75 * min(flat / (b[20] * 0.5), 1.0);
+        alpha *= saturate((side * 0.5 - flat) / (side * 0.05));
+        alpha *= saturate((b[39] - float(iid)) / 64.0);
+        float phase = b[35] - (at.x * b[32] + at.z * b[33]) * b[36];
+        float lean = b[34] * (b[37] + b[38] * sin(phase));
+        float3 off = float3(b[32] * lean, 9.0, b[33] * lean);
+        float varied = 0.7 + 0.6 * (float(iid * 1640531527u) / 4294967296.0);
+        float half_length = b[27] * varied * 0.5 / length(off);
+        off = float3(off.x, -off.y, off.z) * half_length;
+        // The roof cover (gfx3d.rain_slot), one texel at the drop's height.
+        float tx = at.x * b[44] + b[46];
+        float ty = at.z * b[45] + b[47];
+        if (alpha > 0.0 && b[55] > 0.0
+            && tx >= b[48] + 6.0 && tx <= b[50] - 5.0
+            && ty >= b[49] + 6.0 && ty <= b[51] - 5.0) \{
+            float under = min(at.y * b[52] + b[53], 1.0) - b[54];
+            if (!(under <= map.read(uint2(uint(tx), uint(ty))))) alpha = 0.0;
+        }
+        float4 cx = float4(b[0], b[1], b[2], b[3]);
+        float4 cy = float4(b[4], b[5], b[6], b[7]);
+        float4 cz = float4(b[8], b[9], b[10], b[11]);
+        float4 cw = float4(b[12], b[13], b[14], b[15]);
+        float3 low = at - off;
+        float3 high_end = at + off;
+        float4 a = cx * low.x + cy * low.y + cz * low.z + cw;
+        float4 c = cx * high_end.x + cy * high_end.y + cz * high_end.z + cw;
+        Rained o;
+        o.pos = float4(0.0, 0.0, -1.0, 1.0);
+        o.color = float4(0.0);
+        o.along = vid >= 2 ? 1.0 : 0.0;
+        if (!(alpha > 0.0 && a.w > 0.05 && c.w > 0.05 && a.z >= 0.0 && c.z >= 0.0)) return o;
+        float2 view = float2(b[22], b[23]);
+        float2 one = float2(a.x / a.w + 1.0, 1.0 - a.y / a.w) * 0.5 * view;
+        float2 two = float2(c.x / c.w + 1.0, 1.0 - c.y / c.w) * 0.5 * view;
+        float2 along = two - one;
+        float spread = b[31] * 0.5 * ((vid == 1 || vid == 3) ? 1.0 : -1.0)
+            / sqrt(max(dot(along, along), 1.0e-6));
+        float2 p = (vid >= 2 ? two : one) + float2(along.y, -along.x) * spread;
+        float3 rgb = float3(b[40], b[41], b[42]);
+        int lamps = int(b[56]);
+        for (int k = 0; k < lamps; k++) \{
+            int first = 64 + k * 8;
+            float d = length(float3(b[first], b[first + 1], b[first + 2]) - at);
+            float near_lamp = max(1.0 - d / max(b[first + 3], 0.001), 0.0);
+            rgb += float3(b[first + 4], b[first + 5], b[first + 6]) * near_lamp * near_lamp;
+        }
+        rgb = clamp(rgb * float3(0.7, 0.75, 0.82) + float3(0.12, 0.13, 0.15), float3(0.0), float3(1.0));
+        float thick = b[57] * exp(-b[59] * max(at.y, 0.0));
+        float taken = 1.0 - exp(-thick * max(away - b[58], 0.0));
+        rgb = mix(rgb, float3(b[60], b[61], b[62]), taken);
+        if (b[63] > 0.5) rgb = rgb.bgr;
+        o.pos = float4(p.x / view.x * 2.0 - 1.0, 1.0 - p.y / view.y * 2.0,
+                       vid >= 2 ? c.z / c.w : a.z / a.w, 1.0);
+        o.color = float4(rgb, alpha);
+        return o;
+    }
+    fragment float4 rain_f(Rained in [[stage_in]]) \{
+        float4 c = in.color;
+        c.a *= saturate(3.0 * min(in.along, 1.0 - in.along));
+        return c;
+    }
+    // Rings where the rain lands (std.gfx3d.121), as gfx3d.rain_splash.
+    struct Splashed \{ float4 pos [[position]]; float4 color [[flat]]; float2 uv; float2 gap [[flat]]; };
+    vertex Splashed splash_v(uint vid [[vertex_id]], uint iid [[instance_id]],
+                             constant float* b [[buffer(0)]],
+                             depth2d<float> map [[texture(0)]]) \{
+        Splashed o;
+        o.pos = float4(0.0, 0.0, -1.0, 1.0);
+        o.color = float4(0.0);
+        o.uv = float2(0.0);
+        float later = b[98] + float(iid * 1640531527u) / 4294967296.0;
+        uint turn = uint(b[97]) + uint(floor(later));
+        float age = later - floor(later);
+        float cx = b[16] - 10.0;
+        float cz = b[18] - 10.0;
+        float ux = float(iid * 3518319155u + turn * 2654435761u) / 4294967296.0 - cx / 20.0;
+        float uz = float(iid * 2360945575u + turn * 1181783497u) / 4294967296.0 - cz / 20.0;
+        float x = cx + (ux - floor(ux)) * 20.0;
+        float z = cz + (uz - floor(uz)) * 20.0;
+        float tx = x * b[44] + b[46];
+        float ty = z * b[45] + b[47];
+        if (!(b[55] > 0.0
+              && tx >= b[48] + 6.0 && tx <= b[50] - 5.0
+              && ty >= b[49] + 6.0 && ty <= b[51] - 5.0)) return o;
+        float deep = map.read(uint2(uint(tx), uint(ty)));
+        // Flat ground only, so no rings on leaves (gfx3d.SPLASH_FLAT).
+        float step_over = 0.07 * abs(b[52]);
+        if (abs(map.read(uint2(uint(tx) + 1, uint(ty))) - deep) > step_over
+            || abs(map.read(uint2(uint(tx) - 1, uint(ty))) - deep) > step_over
+            || abs(map.read(uint2(uint(tx), uint(ty) + 1)) - deep) > step_over
+            || abs(map.read(uint2(uint(tx), uint(ty) - 1)) - deep) > step_over) return o;
+        float y = (deep - b[53]) / b[52];
+        float flat = length(float2(x - b[16], z - b[18]));
+        float alpha = 1.4 * b[43] * (1.0 - age) * saturate(10.0 - flat)
+            * saturate((b[96] - float(iid)) / 16.0);
+        // gfx3d.rain_splash's hashes: size, strength, outline and spray.
+        float one = float(iid * 2654435761u + turn * 1640531527u) / 4294967296.0;
+        float two = float(iid * 1181783497u + turn * 3518319155u) / 4294967296.0;
+        alpha *= 0.45 + 0.85 * two;
+        if (!(deep < 1.0 && abs(y - b[17]) <= 14.0 && alpha > 0.0)) return o;
+        float radius = 0.09 * (0.6 + 0.8 * one) * (0.25 + 0.75 * age);
+        // A strip of four quads joined by empty triangles: the ring, then the
+        // drops (gfx3d.thrown).
+        uint quad = vid / 6u;
+        uint corner = uint(clamp(int(vid % 6u) - 1, 0, 3));
+        float2 uv = float2((corner & 1) == 1 ? 1.0 : -1.0, corner >= 2 ? 1.0 : -1.0);
+        float3 p = float3(x + uv.x * radius, y + 0.01, z + uv.y * radius);
+        float2 gap = float2(floor(one * 7.0), floor(two * 5.0));
+        gap = (float2(one * 7.0, two * 5.0) - gap) * 2.6 - 1.3;
+        float part = age / 0.45;
+        if (quad > 0u) \{
+            if (!(part < 1.0 && flat < 4.0)) return o;
+            float k = float(quad - 1u);
+            float a = one * 13.0 + k * 0.37;
+            float c = two * 11.0 + k * 0.61;
+            a -= floor(a);
+            c -= floor(c);
+            float high = a + c - floor(a + c);
+            p = float3(x + (a * 2.0 - 1.0) * 0.09 * part,
+                       y + 0.01 + 0.09 * (0.4 + 0.6 * high) * 4.0 * part * (1.0 - part),
+                       z + (c * 2.0 - 1.0) * 0.09 * part);
+            alpha = min(alpha * 1.5, 1.0);
+            gap = float2(10.0, 0.0);
+        }
+        float4 cx4 = float4(b[0], b[1], b[2], b[3]);
+        float4 cy4 = float4(b[4], b[5], b[6], b[7]);
+        float4 cz4 = float4(b[8], b[9], b[10], b[11]);
+        float4 cw4 = float4(b[12], b[13], b[14], b[15]);
+        o.pos = cx4 * p.x + cy4 * p.y + cz4 * p.z + cw4;
+        if (quad > 0u) o.pos.xy += uv * float2(3.0 / b[22], 3.0 / b[23]) * o.pos.w;
+        float3 rgb = clamp(float3(b[40], b[41], b[42]) * float3(0.7, 0.75, 0.82) + float3(0.12, 0.13, 0.15),
+                           float3(0.0), float3(1.0));
+        if (b[63] > 0.5) rgb = rgb.bgr;
+        o.color = float4(rgb, alpha);
+        o.uv = uv;
+        o.gap = gap;
+        return o;
+    }
+    fragment float4 splash_f(Splashed in [[stage_in]]) \{
+        float4 c = in.color;
+        float d = length(in.uv);
+        if (in.gap.x > 5.0) \{
+            c.a *= saturate((1.0 - d) * 2.0);
+            return c;
+        }
+        // gfx3d.splash_outline.
+        float2 to = in.uv / max(d, 1.0e-6);
+        if (dot(in.gap, in.gap) > 1.44) to = float2(to.x * to.x - to.y * to.y, 2.0 * to.x * to.y);
+        c.a *= max(1.0 - abs(d - 0.75) * 4.0, 0.0) * saturate((1.0 - dot(to, in.gap)) * 3.0);
+        return c;
     }
     vertex float4 back_v(uint vid [[vertex_id]]) \{
         float2 q = float2((vid << 1) & 2, vid & 2);
@@ -2671,6 +2852,11 @@ pub struct Metal
     ## buffer of their records, made for the first frame with any (std.gfx3d.40).
     flake_over int
     flake_add int
+    ## The rain's pipeline (std.gfx3d.116), made for the first frame with any,
+    ## or by `prepare`.
+    shower int
+    ## The splashes' (std.gfx3d.121), made with it.
+    ringer int
     flakes int
     flake_bytes int
     ## The joint matrices of a frame's bent items, and the buffer's size.
@@ -3272,14 +3458,29 @@ fn pipeline(
             return MetalError(why: "std.gfx3d.8: {why}")
         pso
 
+## The pipeline of rain (std.gfx3d.116), blended over what is behind.
+fn rain_pipeline(device int, library int) int ! MetalError
+    blended_pipeline(device, library, "rain_v", "rain_f", false)
+
 ## The pipeline of particles: blended by their alpha over what is behind, or
 ## added to it; the frame's alpha stays.
 fn particle_pipeline(device int, library int, add bool) int ! MetalError
+    blended_pipeline(device, library, "particle_v", "particle_f", add)
+
+## A pipeline of 4 samples that writes color by its alpha, with the functions
+## `vertex_name` and `fragment_name`.
+fn blended_pipeline(
+    device int,
+    library int,
+    vertex_name str,
+    fragment_name str,
+    add bool,
+) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
-    vf := msg1(library, "newFunctionWithName:", ns_string("particle_v"))
-    ff := msg1(library, "newFunctionWithName:", ns_string("particle_f"))
+    vf := msg1(library, "newFunctionWithName:", ns_string(vertex_name))
+    ff := msg1(library, "newFunctionWithName:", ns_string(fragment_name))
     if desc == 0 or vf == 0 or ff == 0
-        return MetalError(why: "std.gfx3d.8: cannot load the shader `particle_v`")
+        return MetalError(why: "std.gfx3d.8: cannot load the shader `{vertex_name}`")
     msg1(desc, "setVertexFunction:", vf)
     msg1(desc, "setFragmentFunction:", ff)
     msg1(desc, "setRasterSampleCount:", 4)
@@ -3595,6 +3796,8 @@ pub fn open() Metal ! MetalError
         flake_over: 0,
         flake_add: 0,
         flakes: 0,
+        shower: 0,
+        ringer: 0,
         flake_bytes: 0,
         map_pso: 0,
         map_cut_pso: 0,
@@ -4745,6 +4948,9 @@ pub fn Metal.prepare(mut self, scene gfx3d.Scene, w int, h int) ! MetalError
     if scene.particles.len() > 0
         self.sparks_ready()?
     self.passes_ready(scene)?
+    if scene.rain > 0.0 and self.shower == 0
+        self.shower = rain_pipeline(self.device, self.library)?
+        self.ringer = blended_pipeline(self.device, self.library, "splash_v", "splash_f", false)?
     mask := scene.lit_extras() & FX_TOLD
     if mask != FX_TOLD
         _ := self.build_lit(self.lit_set(mask), 1000000)?
@@ -6180,6 +6386,9 @@ fn Metal.run(
         self.fringe_ready(if self.lit_now >= 0 then self.lit_sets[self.lit_now].mask else FX_FULL)?
     records, groups := scene.sparks()
     self.hold_sparks(records)?
+    if scene.rain_drops() > 0 and self.shower == 0
+        self.shower = rain_pipeline(self.device, self.library)?
+        self.ringer = blended_pipeline(self.device, self.library, "splash_v", "splash_f", false)?
     c3 := time.mono_ns()
     # Which squares are drawn this frame, the others read as they were.
     squares = scene.turn_squares(
@@ -6512,6 +6721,28 @@ fn Metal.run(
                 send5(enc, self.hot.draw, 3, 0, self.loaded[on].count, run.count, run.first)
                 draws += 1
                 indices += self.loaded[on].count * run.count
+        streaks := scene.rain_drops()
+        if streaks > 0
+            mut seen := scene.rain_block(shaken, self.w, self.h, flip: true)
+            seen[63] = if swap then 1.0 else 0.0
+            rained := pool_take(self.spare, gfx3d.RAIN_FLOATS * 4)
+            put_floats(rained, seen)
+            msg1(enc, "setRenderPipelineState:", self.shower)
+            msg1(enc, "setDepthStencilState:", self.clear_depth)
+            msg1(enc, "setCullMode:", 0)
+            msg3(enc, "setVertexBytes:length:atIndex:", address(rained), gfx3d.RAIN_FLOATS * 4, 0)
+            if self.map != 0
+                msg2(enc, "setVertexTexture:atIndex:", self.map, 0)
+            # MTLPrimitiveTypeTriangleStrip is 4.
+            msg4(enc, "drawPrimitives:vertexStart:vertexCount:instanceCount:", 4, 0, 4, streaks)
+            draws += 1
+            indices += 6 * streaks
+            rings := scene.splash_count()
+            if rings > 0
+                msg1(enc, "setRenderPipelineState:", self.ringer)
+                msg4(enc, "drawPrimitives:vertexStart:vertexCount:instanceCount:", 4, 0, 24, rings)
+                draws += 1
+                indices += 8 * rings
         if groups.len() > 0
             right, up := scene.camera.axes()
             facing := pool_take(self.spare, 32)

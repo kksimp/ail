@@ -3373,3 +3373,110 @@ fn main()
 
 ```
 
+
+**std.gfx3d.116** — `Scene.rain`, 0 by default, from 0 to 1, is rain falling
+in the air: thin streaks laid over the picture, after the see-through things
+and before the particles, hidden by what is nearer and hiding nothing. At 0
+nothing is added and the picture is the same, to the bit.
+`rain_drops()` streaks are drawn, `rain` of `RAIN_DROPS` (20,000); the last
+64 of a count come in by degrees. They are made from their numbers, so the
+scene holds none: each drop keeps its place in the world, falls `RAIN_FALL`
+(9) a second, and wraps in a box of its own around the camera's eye,
+`RAIN_SPAN` (80) wide or a half, a quarter or an eighth of it (for 8, 4, 2
+and 1 drops in 15), so that they are spread about evenly by their distance
+out to 40 units. A rain at a stopped `Scene.time` rests. Each takes the share
+`Scene.rain_lean` (0.25) of the wind's `RAIN_DRIFT` (4 units a second for
+each unit of `Scene.wind`) and leans with the gusts (`Scene.gust`). A streak
+shows `RAIN_SHUTTER` (0.06) seconds of its path, `Scene.rain_width` (1.2, at
+least 1) pixels wide at any distance. It hides `RAIN_ALPHA` (0.42) of what is behind it near
+by and a quarter of that at 40 units, and none within `RAIN_NEAR` (1.3) of
+the eye. Each streak has a strength of its own, from 0.55 of that up, and
+comes and goes over the outer thirds of its length (`rain_along`). Its color is the sky's light and half the sun's, and that of the
+first `RAIN_LAMPS` (4) of `lamps_in_order` where it is, so that a brighter
+light for a moment is lightning. The scene's fog dims it as it does anything
+else; the rain adds no haze of its own. With `Scene.rain_cover`,
+`Light.shadows` and a camera with an eye (`covered()`), a drop under
+something that casts shadows is not drawn, by the one texel of the rain's
+square (std.gfx3d.85) over it, at the drop's own height, so rain falls in
+front of a doorway seen from inside. `rain` does not wet the ground:
+`Scene.wetness` (std.gfx3d.49) is set on its own. `rain_drop(rain_block(...),
+i)` is one streak as every renderer draws it; the renderers differ at the
+streaks' edges. *(ADR 1823)*
+
+```ail rules=std.gfx3d.116
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 6.0), gfx3d.v3(0.0, 1.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0x000000)
+    print(scene.rain_drops())
+    scene.rain = 0.5
+    print(scene.rain_drops())
+    block := scene.rain_block(cam.view_proj, 640, 360)
+    print(block[31])
+    mut seen := 0
+    for i in 0..scene.rain_drops()
+        if gfx3d.rain_drop(block, i) != none
+            seen += 1
+    print(seen > 100)
+```
+
+**std.gfx3d.121** — `Scene.splashes`, 0 by default, from 0 to 1, is the rings
+rain leaves where it lands. `splash_count()` of them are drawn, `rain` times
+`splashes` of `SPLASHES` (800), and none without rain or in a scene that is
+not `covered()` (std.gfx3d.85): the rain's square says how high the highest
+thing that casts shadows is at a place, and a splash lies on it, flat. So
+ground that does not cast shadows gets none. It needs flat ground, the four
+texels beside its own within `SPLASH_FLAT` (0.07) of its height, so that
+leaves, blades and the edges of roofs get none. Each lasts `SPLASH_LIFE` (0.18)
+seconds at one place in the world within `SPLASH_REACH` (10) of the eye, and
+is a ring that grows to `SPLASH_SIZE` (0.09) and fades, in the color of the
+rain's light from the sky and sun. They are drawn after the streaks, hidden
+by what is nearer and hiding nothing. `rain_splash(rain_block(...), i, map)`
+is one splash as every renderer draws it.
+
+Each hit has, by a hash of its number and turn, its own size (0.6 to 1.4 of
+`SPLASH_SIZE`), strength and outline: whole, open on one side or broken in two
+(`splash_outline`). Within `SPLASH_NEAR` (4) of the eye, in the first
+`SPLASH_SPRAY` (0.45) of its life, it also throws `SPLASH_DROPS` (3) drops up,
+each 3 pixels wide, as high as `SPLASH_HIGH` (0.09). *(ADR 1829)*
+
+```ail rules=std.gfx3d.121
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 6.0), gfx3d.v3(0.0, 1.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0x000000)
+    scene.light.shadows = true
+    scene.rain = 1.0
+    scene.splashes = 1.0
+    print(scene.splash_count())
+    scene.rain_cover = gfx3d.RainCover()
+    print(scene.splash_count())
+    print(gfx3d.splash_ring(0.75))
+
+**std.gfx3d.123** — In a wet scene (std.gfx3d.49) an item with a `cutoff`
+above 0 and no `layers`, a cut-out such as a tuft or a leaf card, holds no
+film of water: its shine, gloss and a material's roughness stay as dry, it has
+no puddle and no rings (std.gfx3d.82 and .83), and its color darkens by
+`WET_LEAF` (0.5) of what other surfaces lose (`soaked` with `leaf: true`).
+Its normals say up where its leaves hang every way, so as a film of water it
+would mirror the sun or a lamp from all of a lawn at once. *(ADR 1831)*
+
+Any item says how much of the wetness it takes: `Instance.rain_take`, 1 by
+default, down to 0, which stays dry, in 31 steps. With `rain_by_alpha` the
+alpha of its `texture` says it at each place, times `rain_take`: none at a
+half or under, all at 1, so one picture can hold turf and bare earth. An item
+with `layers` has `rain_take` only. What is taken scales the wetness, the
+puddles and their rings (`Instance.rain_taken`). The card's record holds the
+two as the fraction of where the item's joints start (`rain_code`), exact up
+to `RAIN_TAKE_JOINTS` (262144) joint matrices in a frame; an item bending
+joints past that takes all of it. *(ADR 1831)*
+
+```ail rules=std.gfx3d.123
+use std.gfx3d
+
+fn main()
+    left, shine, gloss := gfx3d.soaked(1.0, 1.0, 0.1, 8.0, leaf: true)
+    print("{left:.2} {shine} {gloss}")
+```
