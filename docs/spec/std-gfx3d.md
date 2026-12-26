@@ -1002,6 +1002,15 @@ many it looked at, and `renderer.hidden_items()` which: their numbers in
 it may still be out of sight. The CPU rasteriser draws every item.
 *(ADR 1752, ADR 1815)*
 
+The list is of the frame before, so an item in it may be in sight now. A
+program may do less for such an item: leave its chains and animation as they
+are, or not load or choose a finer level. It must still list the item in
+`scene.items`, and what casts its shadow: the renderer hides again with this
+frame's view, while an item left out by the program would be missing from the
+first frame it is seen in, and its shadow, which may fall in sight, from every
+frame. The numbers are those of the `scene.items` that was drawn, so a program
+that lists its items anew each frame keeps the number each thing had.
+
 ## Examples
 
 ```ail rules=std.gfx3d.1,std.gfx3d.2,std.gfx3d.3,std.gfx3d.4,std.gfx3d.6,std.gfx3d.7
@@ -2402,7 +2411,9 @@ picks. `d.pick(kind, id, at, size, loaded = 0, seen = true)` gives the
   the largest get the places, and a newcomer takes one only when a quarter
   larger than who holds it.
 - With `seen` false a thing keeps its level for a second and is then at the
-  coarsest level that is drawn. `Choice.shadow`, the level for its shadow,
+  coarsest level that is drawn. Each pick with `seen` true starts the second
+  again, so a thing that steps in and out of cover at an edge
+  (`renderer.hidden_items()`, std.gfx3d.78) keeps its level. `Choice.shadow`, the level for its shadow,
   goes on by its size and changes only when two levels from the thing's or a
   quarter past a limit.
 - A thing not picked keeps its level and place for two seconds and is then

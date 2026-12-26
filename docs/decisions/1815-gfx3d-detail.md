@@ -68,6 +68,12 @@ had. No `Scene.detail_scale`: it would be a second number saying what `quality` 
 second a thing keeps its level out of sight covers. While the hider rests the list is empty and everything counts
 as seen: finer than needed, never coarser. The hider keeps the list as it goes, a push for each hidden item.
 
+The list is for spending less on a thing (chains, animation, a finer level) and never for leaving it or its shadow
+out of the scene: it is a frame old, and the hider does that itself with this frame's view. At a cover's edge the
+list changes from frame to frame and the level does not: a crate in and out of cover on each of 300 frames, or half a
+second each way, kept its level throughout, and one that shows for a single frame every two seconds changes level
+twice in that time, once each way (`tests/cases/std_gfx3d_detail_cover`).
+
 ## Alternatives
 
 - **The budget by GPU milliseconds.** What the issue first had. Wrong on both machines for the reasons above.
