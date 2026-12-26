@@ -1135,6 +1135,9 @@ pub fn pipelines_made()(int, float)
 ## program need not allow it (eff.cap.1).
 COLD := Atomic(0)
 
+## For measuring only: `AIL_3D_NO_FULL=1` makes no set with every effect.
+NO_FULL := Atomic(0)
+
 ## `AIL_3D_PIPE_FAIL` likewise (`make_pipelines`).
 PIPE_FAIL := Atomic(0)
 
@@ -2576,6 +2579,7 @@ fn Vulkan.measured(self, cpu_ms float) gfx3d.Timings ! VulkanError
 pub fn open() Vulkan ! VulkanError
     if not loader_present()
         return VulkanError(why: "std.gfx3d.10: no Vulkan loader (libvulkan.so.1, vulkan-1.dll)")
+    NO_FULL.store(if (env.get("AIL_3D_NO_FULL") else "") == "1" then 1 else 0)
     COLD.store((env.get("AIL_3D_COLD") else "").to_int() else 0)
     PIPE_FAIL.store((env.get("AIL_3D_PIPE_FAIL") else "").to_int() else 0)
     # VkApplicationInfo asks for Vulkan 1.1.
@@ -4210,7 +4214,8 @@ fn Vulkan.make_shade(mut self) Shade ! VulkanError
     # With the lamps' first pipelines, those with every effect, so that no
     # later frame waits for them (see `LitSet`), and the veils'.
     veils := wants.len()
-    for bends in [false, true]
+    bare := NO_FULL.load() == 1
+    for bends in (if bare then List[bool]() else [false, true])
         wants.push(Want(
             layout: layout,
             render_pass: lights,
@@ -4223,12 +4228,14 @@ fn Vulkan.make_shade(mut self) Shade ! VulkanError
         ))
     full := self.lit_set(LIT_FULL)
     # A shader's of the game's own wait for an item with it.
-    lacks := self.lit_lacks(full).filter(|n| n < 5)
+    mut lacks := self.lit_lacks(full).filter(|n| n < 5)
+    if bare
+        lacks = []
     whole := wants.len()
     for n in lacks
         wants.push(self.set_want(layout, LIT_FULL, n))
     pipes := make_pipelines(self.device, wants)?
-    self.veil_pipes = [pipes[veils], pipes[veils + 1]]
+    self.veil_pipes = if bare then [0, 0] else [pipes[veils], pipes[veils + 1]]
     for i, n in lacks.enumerate()
         self.lit_sets[full].pipes[n] = pipes[whole + i]
     self.slow_pipes += lacks.len()
@@ -4329,8 +4336,13 @@ fn Vulkan.paint_ready(mut self, kinds List[(int, int)]) ! VulkanError
             bends: one.1 >= 2,
             paint: self.codes[one.0],
         ))
-        wants.push(self.set_want(made.layout, LIT_FULL, 5 + 4 * one.0 + one.1))
+        if NO_FULL.load() == 0
+            wants.push(self.set_want(made.layout, LIT_FULL, 5 + 4 * one.0 + one.1))
     pipes := make_pipelines(self.device, wants)?
+    if NO_FULL.load() == 1
+        for i, one in lacks.enumerate()
+            self.painted[one.0][one.1] = pipes[i]
+        return
     for i, one in lacks.enumerate()
         self.painted[one.0][one.1] = pipes[2 * i]
         self.lit_sets[full].pipes[5 + 4 * one.0 + one.1] = pipes[2 * i + 1]
