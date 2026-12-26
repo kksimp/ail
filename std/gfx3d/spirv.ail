@@ -7011,9 +7011,9 @@ fn Sh.words(self, lead List[int]) List[int]
 ## blade `InstanceIndex` of one square as `gfx3d.Scene.grass_blade`,
 ## `Blade.point` and `Scene.grass_shown` do. Set 0 holds `Scene.grass_block`
 ## as floats at binding 0 and `gfx3d.ground_words` at binding 1. The push
-## constants are the square: its place in the field in squares along x and
-## z, its seed and where the field's floats start; then the points of a
-## blade. The color goes to location 0.
+## constants are the matrix to clip space; the square: its place in the
+## field in squares along x and z, its seed and where the field's floats
+## start; then the points of a blade. The color goes to location 0.
 pub fn grass_vertex_words() List[int]
     mut s := Sh(marks: [], head: [], body: [], next: 1)
     entry := s.id()
@@ -7078,8 +7078,11 @@ pub fn grass_vertex_words() List[int]
     s.mark(71, [land, 34, 0])
     s.mark(71, [land, 33, 1])
     s.mark(71, [push_t, 2])
+    s.mark(72, [push_t, 0, 5])
     s.mark(72, [push_t, 0, 35, 0])
-    s.mark(72, [push_t, 1, 35, 16])
+    s.mark(72, [push_t, 0, 7, 16])
+    s.mark(72, [push_t, 1, 35, 64])
+    s.mark(72, [push_t, 2, 35, 80])
     # Storage classes: Input 1, Uniform 2, Output 3, PushConstant 9.
     s.h(29, [floats_t, s.float_t])
     s.h(30, [frame_t, floats_t])
@@ -7091,7 +7094,7 @@ pub fn grass_vertex_words() List[int]
     s.h(32, [land_ptr, 2, land_t])
     s.h(59, [land_ptr, land, 2])
     s.h(32, [uint_ptr, 2, s.uint_t])
-    s.h(30, [push_t, s.v4, s.v4])
+    s.h(30, [push_t, s.mat4, s.v4, s.v4])
     s.h(32, [push_ptr, 9, push_t])
     s.h(59, [push_ptr, push, 9])
     s.h(32, [push_v4, 9, s.v4])
@@ -7111,14 +7114,14 @@ pub fn grass_vertex_words() List[int]
     s.b(248, [s.id()])
     k := s.e(61, s.int_t, [vertex])
     i := s.e(61, s.int_t, [instance])
-    tile := s.e(61, s.v4, [s.e(65, push_v4, [push, c0])])
-    more := s.e(61, s.v4, [s.e(65, push_v4, [push, c1])])
+    tile := s.e(61, s.v4, [s.e(65, push_v4, [push, c1])])
+    more := s.e(61, s.v4, [s.e(65, push_v4, [push, s.i(2)])])
     seed := s.to_i(s.part(tile, 2))
     o := s.to_i(s.part(tile, 3))
     points := s.to_i(s.part(more, 0))
     # Float `n` of the frame's part, and of the field's.
     mut fr := List[int]()
-    for n in 16..45
+    for n in 16..49
         fr.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(n)])]))
     mut fd := List[int]()
     for n in 0..26
@@ -7215,13 +7218,13 @@ pub fn grass_vertex_words() List[int]
     wz := fr[6]
     level_wind := s.most(s.sqrt(s.add(s.mul(wx, wx), s.mul(wz, wz))), tiny)
     gust_at := s.sub(
-        s.mul(fr[3], s.f(2.5)),
+        fr[32],
         s.mul(
             s.div(s.add(s.mul(s.part(root, 0), wx), s.mul(s.part(root, 2), wz)), level_wind),
-            s.f(1.5),
+            fr[29],
         ),
     )
-    gust := s.add(s.f(0.65), s.mul(s.f(0.35), s.sin(gust_at)))
+    gust := s.add(fr[30], s.mul(fr[31], s.sin(gust_at)))
     shove := s.mul(fd[19], gust)
     whole_wind := s.sqrt(s.add(s.add(s.mul(wx, wx), s.mul(fr[5], fr[5])), s.mul(wz, wz)))
     flutter := s.mul(
@@ -7320,15 +7323,8 @@ pub fn grass_vertex_words() List[int]
     taken := s.pick(fixed, zero, hazed)
     seen := s.vmix(toned, s.vec3(fr[24], fr[25], fr[26]), taken)
     mat_ptr := s.id()
-    s.h(32, [mat_ptr, 2, s.mat4])
-    # The matrix is the first sixteen floats of the frame's part.
-    mut columns := List[int]()
-    for col in 0..4
-        mut four := List[int]()
-        for row in 0..4
-            four.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(col * 4 + row)])]))
-        columns.push(s.e(80, s.v4, four))
-    vp := s.e(80, s.mat4, columns)
+    s.h(32, [mat_ptr, 9, s.mat4])
+    vp := s.e(61, s.mat4, [s.e(65, mat_ptr, [push, c0])])
     s.b(62, [
         out_pos,
         s.e(145, s.v4, [

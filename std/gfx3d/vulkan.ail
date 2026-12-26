@@ -705,6 +705,11 @@ pub struct Vulkan
     moved_vp gfx3d.Mat4? = none
     ## How many frames smoothing over frames has drawn since a cut.
     smooth_count int = 0
+    ## What grass is drawn with (std.gfx3d.95), made for the first frame with
+    ## any; the grounds by handle; and the squares of the frame being drawn.
+    lawn Lawn? = none
+    grounds List[gfx3d.Ground] = []
+    lawn_tiles List[gfx3d.GrassTile] = []
     beams Beams? = none
     other_beams Beams? = none
     ## What the halos' pass made (std.gfx3d.59), as `beams`.
@@ -1450,6 +1455,251 @@ fn Vulkan.hold_sparks(mut self, scene gfx3d.Scene) ! VulkanError
         copy_bytes(held.map, records)
     self.flakes = flakes
 
+## What grass is drawn with (std.gfx3d.95): a pipeline with a layout of its
+## own, whose one set holds the frame's block of floats and the grounds'
+## words, both read by the vertex shader.
+struct Lawn
+    layout int
+    set int
+    pipeline int
+    frame Block?
+    frame_bytes int
+    land Block?
+    ## How many grounds `land` holds, and where each one's words start.
+    held int
+    starts List[int]
+
+## The pipeline of grass: a strip a blade, no vertex input, solid, seen from
+## both sides, tested against the depth and writing it.
+fn make_grass_pipeline(device int, layout int, render_pass int) int ! VulkanError
+    vs := shader(device, spirv.grass_vertex_words())?
+    fs_module := shader(device, spirv.grass_fragment_words())?
+    name := c_text("main")
+    stages := rec(2 * 48)
+    for i, code in [vs, fs_module].enumerate()
+        o := i * 48
+        u32_at(stages, o, 18)
+        u32_at(stages, o + 20, if i == 0 then 1 else 0x10)
+        i64_at(stages, o + 24, code)
+        i64_at(stages, o + 32, name)
+    vertex_input := info(19, 48)
+    assembly := info(20, 32)
+    # TRIANGLE_STRIP is 4.
+    u32_at(assembly, 20, 4)
+    viewport := info(22, 48)
+    u32_at(viewport, 20, 1)
+    u32_at(viewport, 32, 1)
+    raster := info(23, 64)
+    f32_at(raster, 56, 1.0)
+    samples := info(24, 48)
+    u32_at(samples, 20, 4)
+    depth := info(25, 104)
+    u32_at(depth, 20, 1)
+    u32_at(depth, 24, 1)
+    # VK_COMPARE_OP_LESS is 1.
+    u32_at(depth, 28, 1)
+    blend_attachment := rec(32)
+    u32_at(blend_attachment, 28, 15)
+    blend := info(26, 56)
+    u32_at(blend, 28, 1)
+    i64_at(blend, 32, blend_attachment)
+    states := rec(8)
+    u32_at(states, 4, 1)
+    changing := info(27, 32)
+    u32_at(changing, 20, 2)
+    i64_at(changing, 24, states)
+    a := info(28, 144)
+    u32_at(a, 20, 2)
+    i64_at(a, 24, stages)
+    i64_at(a, 32, vertex_input)
+    i64_at(a, 40, assembly)
+    i64_at(a, 56, viewport)
+    i64_at(a, 64, raster)
+    i64_at(a, 72, samples)
+    i64_at(a, 80, depth)
+    i64_at(a, 88, blend)
+    i64_at(a, 96, changing)
+    i64_at(a, 104, layout)
+    i64_at(a, 112, render_pass)
+    u32_at(a, 136, 0xFFFFFFFF)
+    cell := rec(8)
+    unsafe
+        check(vkCreateGraphicsPipelines(device, 0, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
+        vkDestroyShaderModule(device, vs, 0)
+        vkDestroyShaderModule(device, fs_module, 0)
+    for r in [
+        name,
+        stages,
+        vertex_input,
+        assembly,
+        viewport,
+        raster,
+        samples,
+        depth,
+        blend_attachment,
+        blend,
+        states,
+        changing,
+        a,
+    ]
+        release(r)
+    take(cell)
+
+## Makes what grass is drawn with: the set's layout (two storage buffers, type
+## 7, for the vertex stage, 1), its pool and set, the pipeline's layout and the
+## pipeline.
+fn Vulkan.make_lawn(self) Lawn ! VulkanError
+    bindings := rec(2 * 24)
+    for k in 0..2
+        u32_at(bindings, k * 24, k)
+        u32_at(bindings, k * 24 + 4, 7)
+        u32_at(bindings, k * 24 + 8, 1)
+        u32_at(bindings, k * 24 + 12, 1)
+    set_info := info(32, 32)
+    u32_at(set_info, 20, 2)
+    i64_at(set_info, 24, bindings)
+    layout_cell := rec(8)
+    unsafe
+        check(
+            vkCreateDescriptorSetLayout(self.device, set_info, 0, layout_cell),
+            "vkCreateDescriptorSetLayout",
+        )?
+    set_layout := take(layout_cell)
+    pool_size := rec(8)
+    u32_at(pool_size, 0, 7)
+    u32_at(pool_size, 4, 2)
+    pool_info := info(33, 40)
+    u32_at(pool_info, 20, 1)
+    u32_at(pool_info, 24, 1)
+    i64_at(pool_info, 32, pool_size)
+    pool_cell := rec(8)
+    unsafe
+        check(
+            vkCreateDescriptorPool(self.device, pool_info, 0, pool_cell),
+            "vkCreateDescriptorPool",
+        )?
+    layouts := rec(8)
+    i64_at(layouts, 0, set_layout)
+    alloc := info(34, 40)
+    i64_at(alloc, 16, take(pool_cell))
+    u32_at(alloc, 24, 1)
+    i64_at(alloc, 32, layouts)
+    set_cell := rec(8)
+    unsafe
+        check(vkAllocateDescriptorSets(self.device, alloc, set_cell), "vkAllocateDescriptorSets")?
+    set := take(set_cell)
+    push_range := rec(12)
+    u32_at(push_range, 0, 0x11)
+    u32_at(push_range, 8, 128)
+    a := info(30, 48)
+    u32_at(a, 20, 1)
+    i64_at(a, 24, layouts)
+    u32_at(a, 32, 1)
+    i64_at(a, 40, push_range)
+    cell := rec(8)
+    unsafe
+        check(vkCreatePipelineLayout(self.device, a, 0, cell), "vkCreatePipelineLayout")?
+    layout := take(cell)
+    for r in [bindings, set_info, pool_size, pool_info, layouts, alloc, push_range, a]
+        release(r)
+    Lawn(
+        layout: layout,
+        set: set,
+        pipeline: make_grass_pipeline(self.device, layout, self.render_pass)?,
+        frame: none,
+        frame_bytes: 0,
+        land: none,
+        held: -1,
+        starts: [],
+    )
+
+## Keeps a ground for grass and returns its handle (std.gfx3d.95).
+pub fn Vulkan.add_ground(mut self, ground gfx3d.Ground) int
+    self.grounds.push(ground)
+    self.grounds.len() - 1
+
+## Picks the frame's squares of grass and copies what their shader reads to
+## buffers of the GPU: the grounds when one was added, the frame's block
+## every frame. Nothing for a scene without grass.
+fn Vulkan.hold_grass(mut self, scene gfx3d.Scene) ! VulkanError
+    if scene.grass.len() == 0
+        if self.lawn_tiles.len() > 0
+            self.lawn_tiles = []
+        return
+    self.lawn_tiles = scene.grass_tiles(self.grounds)
+    if self.lawn_tiles.len() == 0
+        return
+    mut lawn := self.lawn else self.make_lawn()?
+    if lawn.held != self.grounds.len()
+        words, starts := gfx3d.ground_words(self.grounds)
+        if old := lawn.land
+            unsafe
+                vkDestroyBuffer(self.device, old.buffer, 0)
+                vkFreeMemory(self.device, old.memory, 0)
+        # STORAGE_BUFFER is 0x20.
+        land := block(self.device, self.physical, words.len(), 0x20)?
+        copy_bytes(land.map, words)
+        self.bind_storage(lawn.set, 1, land.buffer, words.len())
+        lawn.land = land
+        lawn.held = self.grounds.len()
+        lawn.starts = starts
+    floats := scene.grass_block(
+        self.grounds,
+        lawn.starts,
+        scene.camera.view_proj,
+        eye: self.eye_used,
+    )
+    mut packed := List[u8]()
+    packed.reserve(floats.len() * 4)
+    for v in floats
+        packed.push_f32_le(v)
+    if packed.len() > lawn.frame_bytes
+        if old := lawn.frame
+            unsafe
+                vkDestroyBuffer(self.device, old.buffer, 0)
+                vkFreeMemory(self.device, old.memory, 0)
+        lawn.frame_bytes = packed.len() * 2
+        frame := block(self.device, self.physical, lawn.frame_bytes, 0x20)?
+        self.bind_storage(lawn.set, 0, frame.buffer, lawn.frame_bytes)
+        lawn.frame = frame
+    if held := lawn.frame
+        copy_bytes(held.map, packed)
+    self.lawn = lawn
+
+## Draws the frame's squares of grass (std.gfx3d.95): a draw a square, a blade
+## an instance. `to_clip` is the camera's matrix as the pass has it. Returns
+## the draws and the points sent.
+fn Vulkan.record_grass(self, scene gfx3d.Scene, to_clip List[float])(int, int)
+    lawn := self.lawn else return (0, 0)
+    if self.lawn_tiles.len() == 0
+        return (0, 0)
+    cb := self.command
+    push := rec(128)
+    for i in 0..16
+        f32_at(push, i * 4, to_clip[i])
+    sets := rec(8)
+    i64_at(sets, 0, lawn.set)
+    mut points := 0
+    unsafe
+        vkCmdBindPipeline(cb, 0, lawn.pipeline)
+        vkCmdBindDescriptorSets(cb, 0, lawn.layout, 0, 1, sets, 0, 0)
+        for tile in self.lawn_tiles
+            f32_at(push, 64, tile.tx.to_float())
+            f32_at(push, 68, tile.tz.to_float())
+            f32_at(push, 72, gfx3d.grass_seed(tile.tx, tile.tz).to_float())
+            f32_at(
+                push,
+                76,
+                (gfx3d.GRASS_FRAME_FLOATS + tile.field * gfx3d.GRASS_FIELD_FLOATS).to_float(),
+            )
+            f32_at(push, 80, tile.points.to_float())
+            vkCmdPushConstants(cb, lawn.layout, 0x11, 0, 128, push)
+            vkCmdDraw(cb, tile.points, tile.count, 0, 0)
+            points += tile.points * tile.count
+    release(push)
+    release(sets)
+    (self.lawn_tiles.len(), points)
+
 ## The mesh pipeline without depth or vertex input, blending premultiplied color.
 fn make_overlay_pipeline(
     device int,
@@ -1642,8 +1892,14 @@ fn Vulkan.slow_report(mut self, meshes_before int)
 fn ms(from int, to int) str
     "{(to - from).to_float() / 1000000.0:.2}"
 
+## The blades of the frame's squares of grass.
+fn Vulkan.lawn_blades(self) int
+    blades, _ := gfx3d.grass_sent(self.lawn_tiles)
+    blades
+
 ## The finished frame's times; `cpu_ms` is what the program spent preparing it.
 fn Vulkan.measured(self, cpu_ms float) gfx3d.Timings ! VulkanError
+    blades, blade_points := gfx3d.grass_sent(self.lawn_tiles)
     mut times := gfx3d.Timings(
         gpu_ms: none,
         shadows_ms: none,
@@ -1653,6 +1909,8 @@ fn Vulkan.measured(self, cpu_ms float) gfx3d.Timings ! VulkanError
         cpu_ms: cpu_ms,
         draws: self.draws,
         triangles: self.triangles,
+        blades: blades,
+        blade_points: blade_points,
     )
     if self.stamps == 0
         return times
@@ -2842,6 +3100,7 @@ fn Vulkan.plan(mut self, scene gfx3d.Scene, meshes List[gfx3d.Mesh]) ! VulkanErr
     if held := self.instances
         copy_bytes(held.map, self.planned.records)
     self.hold_sparks(scene)?
+    self.hold_grass(scene)?
 
 ## Copies `data` to the address `at` in one call: a loop of pointer writes into
 ## the GPU's memory took 12 ns a byte.
@@ -3916,6 +4175,16 @@ fn Vulkan.record(
         mut streams := 0
         vkCmdSetViewport(cb, 0, 1, viewport)
         vkCmdSetScissor(cb, 0, 1, scissor)
+        if self.lawn_tiles.len() > 0
+            # Grass first (std.gfx3d.95): cheap to shade, and it hides the
+            # ground under it from the dearer shaders. Then the items'
+            # pipeline and set again.
+            lawn_draws, lawn_points := self.record_grass(scene, to_clip)
+            draws += lawn_draws
+            indices += (lawn_points - 2 * self.lawn_blades()) * 3
+            vkCmdBindPipeline(cb, 0, solid)
+            if _ := shade
+                vkCmdBindDescriptorSets(cb, 0, layout, 1, 1, sets, 0, 0)
         vkCmdPushConstants(cb, layout, 0x11, 0, 128, push)
         # Whether the cut-outs' depth goes first, and whether it has.
         deep := self.cut_runs.len() > 0 and self.cut_ahead(scene, lamps)
