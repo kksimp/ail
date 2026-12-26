@@ -190,13 +190,8 @@ fn list_word_lt(kind int, a int, b int) bool
     if kind == 1
         na := load64(a)
         nb := load64(b)
-        n := if na < nb then na else nb
-        for i in 0..n
-            x := load8(a + 16 + i)
-            y := load8(b + 16 + i)
-            if x != y
-                return x < y
-        return na < nb
+        c := memeq_cmp(a + 16, b + 16, if na < nb then na else nb)
+        return if c == 0 then na < nb else c < 0
     if kind == 2
         x := bits_float(a)
         y := bits_float(b)
@@ -297,7 +292,14 @@ fn list_eq(xs List[int], ys List[int], kind int, size int) bool
     # Integer, bool and char elements are plain words (or bytes): compare
     # memory, no call per element.
     if kind == 0
-        return bytes_eq_at(a, b, n * size)
+        return if n * size < MEMEQ_WIDE then memeq_short(a, b, n * size) else memeq_long(
+            a,
+            b,
+            n * size,
+            true,
+        )
+    if kind == 2
+        return memeq_floats(a, b, n, size)
     for i in 0..n
         if not list_word_eq(kind, list_get_word(a, size, i), list_get_word(b, size, i))
             return false

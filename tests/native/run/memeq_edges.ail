@@ -1,0 +1,195 @@
+# `==` and the orderings on `bytes`, `str` and lists of numbers compare 32 bytes a step (ADR 1853): every length from
+# 0 to 200 with the difference in every place, and ranges that begin at any byte, must give what a comparison one
+# element at a time gives. Each line is `name checks failures`.
+struct Pose
+    id int
+    at List[float]
+    tags List[u8]
+    raw bytes
+
+fn report(name str, checks int, bad int)
+    print("{name} {checks} {bad}")
+
+## -1, 0 or 1, a byte at a time (type.bytes.2).
+fn order(a bytes, b bytes) int
+    mut i := 0
+    while i < a.len() and i < b.len()
+        x := a[i].to_int()
+        y := b[i].to_int()
+        if x != y
+            return if x < y then -1 else 1
+        i += 1
+    if a.len() == b.len()
+        return 0
+    if a.len() < b.len() then -1 else 1
+
+fn wrong(a bytes, b bytes) int
+    want := order(a, b)
+    mut bad := 0
+    if (a == b) != (want == 0) or (a != b) == (want == 0)
+        bad += 1
+    if (a < b) != (want < 0)
+        or (a <= b) != (want <= 0)
+        or (a > b) != (want > 0)
+        or (a >= b) != (want >= 0)
+        bad += 1
+    bad
+
+fn fill(n int) List[u8]
+    [(j * 37 + 11).bit_and(255).to_u8() for j in 0..n]
+
+fn main() ! Trapped
+    mut checks := 0
+    mut bad := 0
+    for n in 0..201
+        xs := fill(n)
+        a := bytes.from_list(xs)
+        checks += 3
+        bad += wrong(a, bytes.from_list(xs))
+        bad += wrong(a, bytes.from_list(fill(n + 1)))
+        bad += wrong(bytes.from_list(fill(n + 40)), a)
+        for k in 0..n
+            # The difference at `k`, once with the top bit and once with the lowest; what follows it differs too, the
+            # other way round, and must not decide.
+            for flip in [128, 1]
+                mut ys := xs
+                ys[k] = ys[k].to_int().bit_xor(flip).to_u8()
+                if k + 1 < n
+                    ys[k + 1] = (255 - ys[k + 1].to_int()).to_u8()
+                checks += 2
+                bad += wrong(a, bytes.from_list(ys))
+                if xs == ys or not (xs != ys)
+                    bad += 1
+    report("bytes", checks, bad)
+
+    checks = 0
+    bad = 0
+    for n in 0..201
+        s := "ab".repeat(n / 2 + 1).slice(0, n)
+        checks += 1
+        if s != "ab".repeat(n / 2 + 1).slice(0, n) or s < s or s == "{s}b" or not (s < "{s}b")
+            bad += 1
+        for k in 0..n
+            up := "{s.slice(0, k)}z{s.slice(k + 1, n)}"
+            low := "{s.slice(0, k)}A{s.slice(k + 1, n)}"
+            wide := "{s.slice(0, k)}\u{e9}{s.slice(k + 1, n)}"
+            checks += 3
+            if s == up or not (s < up) or up < s or sorted_first([up, s]) != s
+                bad += 1
+            if s == low or not (low < s) or s < low or sorted_first([s, low]) != low
+                bad += 1
+            if s == wide or not (s < wide) or wide < s
+                bad += 1
+    report("str", checks, bad)
+
+    # A text found at every place of a longer one: the second range begins at any byte.
+    checks = 0
+    bad = 0
+    for at in 0..40
+        for n in [0, 1, 7, 8, 9, 31, 32, 33, 63, 64, 65, 96, 100, 131]
+            want := "0123456789".repeat(14).slice(0, n)
+            text := "{"-".repeat(at)}{want}"
+            checks += 3
+            if not text.starts_with_at(at, want) or not text.ends_with(want)
+                bad += 1
+            if n > 0 and text.starts_with_at(at, "{want.slice(0, n - 1)}!")
+                bad += 1
+            if n > 0 and text.ends_with("!{want.slice(1, n)}")
+                bad += 1
+    report("places", checks, bad)
+
+    checks = 0
+    bad = 0
+    for n in 0..70
+        u16s := [(j * 911).bit_and(65535).to_u16() for j in 0..n]
+        i32s := [(j * 911 - 5000).to_i32() for j in 0..n]
+        ints := [j * 911 - 5000 for j in 0..n]
+        cs := ['a' for j in 0..n]
+        bs := [j % 3 == 0 for j in 0..n]
+        ds := [j.to_float() * 0.5 - 3.0 for j in 0..n]
+        fs := [(j.to_float() * 0.5 - 3.0).to_f32() for j in 0..n]
+        checks += 1
+        if u16s != [
+            (j * 911).bit_and(65535).to_u16()
+            for j in 0..n
+        ] or i32s != [(j * 911 - 5000).to_i32() for j in 0..n]
+            bad += 1
+        for k in 0..n
+            mut a := u16s
+            a[k] = (a[k].to_int().bit_xor(32768)).to_u16()
+            mut b := i32s
+            b[k] = 2000000000.to_i32()
+            mut c := ints
+            c[k] = 0 - 9223372036854775807
+            mut d := cs
+            d[k] = 'b'
+            mut e := bs
+            e[k] = not e[k]
+            mut f := ds
+            f[k] = 1000.0
+            mut g := fs
+            g[k] = 1000.0.to_f32()
+            checks += 7
+            if a == u16s or b == i32s or c == ints or d == cs or e == bs or f == ds or g == fs
+                bad += 1
+    report("lists", checks, bad)
+
+    # A NaN is unequal to itself, `-0.0` equals `0.0` (type.num.6), in every lane and after the last whole step.
+    checks = 0
+    bad = 0
+    nan := 0.0 / 0.0
+    for n in 1..70
+        zeros := [0.0 for j in 0..n]
+        zeros32 := [0.0.to_f32() for j in 0..n]
+        for k in 0..n
+            mut a := zeros
+            a[k] = -0.0
+            mut b := zeros
+            b[k] = nan
+            mut c := zeros32
+            c[k] = (-0.0).to_f32()
+            mut d := zeros32
+            d[k] = nan.to_f32()
+            checks += 4
+            if a != zeros or zeros != a or c != zeros32
+                bad += 1
+            if b == zeros or b == b or not (b != b) or d == zeros32 or d == d
+                bad += 1
+            p := Pose(id: 1, at: a, tags: [1, 2, 3], raw: b"\xff\x00")
+            if p != Pose(id: 1, at: zeros, tags: [1, 2, 3], raw: b"\xff\x00")
+                bad += 1
+            if p == Pose(id: 1, at: b, tags: [1, 2, 3], raw: b"\xff\x00") or p == Pose(
+                id: 1,
+                at: a,
+                tags: [1, 2, 4],
+                raw: b"\xff\x00",
+            )
+                bad += 1
+    report("floats", checks, bad)
+
+    # More than one stretch between looks for a waiting collection (mem.gc.2), with other tasks that allocate.
+    n := 3000000
+    big := bytes.zeros(n)
+    other := spawn churn()
+    same := many(big, n)
+    kept := other.wait()?
+    print("big {same} {kept}")
+
+## Compares of `big` with ranges that differ in one byte near a step's end.
+fn many(big bytes, n int) int
+    mut same := 0
+    for at in [0, 1048575, 1048576, 2097151, 2097152, n - 1]
+        other := bytes.zeros(at) + b"\x01" + bytes.zeros(n - at - 1)
+        if big != other and big < other and other > big and big == bytes.zeros(n)
+            same += 1
+    same
+
+fn churn() int
+    mut sum := 0
+    for i in 0..200000
+        xs := [i, i + 1, i + 2]
+        sum += xs[i % 3] - i
+    sum
+
+fn sorted_first(xs List[str]) str
+    xs.sorted()[0]

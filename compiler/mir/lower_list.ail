@@ -446,21 +446,18 @@ fn Lower.list_equal(mut self, o ast.BinOp, a Val, b Val) Val?
     k := eq_kind(e)
     if k < 0 or not (op_name(o) == "eq" or op_name(o) == "ne")
         return none
-    # A `List[f32]` is compared widened, as doubles (ADR 1592).
-    wide := e == Ty.F32
-    same := call(
-        "rt.list_eq",
-        [
-            if wide then self.words_of(a, e) else a.id,
-            if wide then self.words_of(b, e) else b.id,
-            konst(k, Ty.Int),
-            konst(if wide then 8 else elem_bytes(e), Ty.Int),
-        ],
-        Ty.Bool,
-    )
+    same := self.list_same(e, a.id, b.id)
     if op_name(o) == "ne"
         return Val(id: op("not", [same], Ty.Bool), ty: Ty.Bool)
     Val(id: same, ty: Ty.Bool)
+
+## Whether the lists `x` and `y` of `e`, an element with an `eq_kind`, are equal (ADR 1853).
+fn Lower.list_same(mut self, e Ty, x int, y int) int
+    k := eq_kind(e)
+    size := konst(elem_bytes(e), Ty.Int)
+    if k == 0
+        return call("rt.memeq_words", [x, y, size], Ty.Bool)
+    call("rt.list_eq", [x, y, konst(k, Ty.Int), size], Ty.Bool)
 
 ## `xs[i]`, `xs[a..b]`, and `m[k]` on a map.
 fn Lower.lower_index(mut self, recv ast.Expr, index ast.Expr, pos ast.Pos) Val?
