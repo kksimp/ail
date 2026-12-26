@@ -1089,16 +1089,32 @@ pub fn Renderer.render_enlarged_to(
         unsafe
             _ := memmove(dst, gpu_vec_addr(made.pixels), made.pixels.len())
         return
-    shown := if self.changes(scene) then self.live(scene) else scene
+    # Two calls, not one with a chosen scene: binding the scene to a name
+    # copies it, 1.5 ms a frame for 20,000 items.
+    if self.changes(scene)
+        return self.enlarge_on(self.live(scene), w, h, out_w, out_h, dst)?
+    self.enlarge_on(scene, w, h, out_w, out_h, dst)?
+
+## `render_enlarged_to` on Vulkan, for `scene_shown`, which is `Renderer.live`
+## of the scene asked for.
+fn Renderer.enlarge_on(
+    mut self,
+    scene_shown gfx3d.Scene,
+    w int,
+    h int,
+    out_w int,
+    out_h int,
+    dst *u8,
+) ! RenderError
     mut why := ""
-    dw, dh := self.shrunk(scene, w, h)
+    dw, dh := self.shrunk(scene_shown, w, h)
     if found := self.vk
         mut other := found
         other.drawn_for = (w, h)
         other.draw(
             self.meshes,
             self.textures,
-            shown,
+            scene_shown,
             dw,
             dh,
             dst,
