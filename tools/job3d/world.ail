@@ -36,6 +36,11 @@
 ## renderer can keep from the frame before.
 ## With `streaming`, a land chunk of 131,072 triangles is added every 10 frames at the end, first
 ## with no load limit and then with one (std.gfx3d.73; `AIL_LOAD_LIMIT` milliseconds, 2 if not set).
+## `AIL_WORLD_SHARED=wait` draws the first phase's frames as a window's are,
+## into three shared surfaces in turn with no copy back, waiting for each;
+## `AIL_WORLD_SHARED=ahead` hands each to the GPU and goes on (std.gfx3d.64),
+## so the frame on the clock shows whether recording and drawing overlap.
+## The picture's sum is then of no use. Metal only.
 ## With `AIL_3D_CLOCKS=1` in the environment each frame prints where its time
 ## went on standard error, and where a hand-over under a load limit spent its.
 ## `AIL_3D_KEEP=FILE` writes the last frame's bytes to FILE; `tools/job3d/apart.py`
@@ -43,6 +48,7 @@
 ## the shaders of every effect.
 use std.gc
 use std.gfx3d
+use std.gfx3d.metal
 use std.gfx3d.render
 use std.image
 use std.mem
@@ -129,21 +135,30 @@ fn mean(values List[float]) float
     values.sum() / values.len().to_float()
 
 ## One frame of `scene` into `dst`, and its time on the clock in milliseconds.
+## With `targets` it is drawn as a window's frame is: into the next of those
+## shared surfaces, with no copy back, and with `ahead` handed to the GPU
+## without waiting for it (std.gfx3d.64). With `out_w` it is enlarged to
+## `out_w` by `out_h` and not kept (std.gfx3d.99).
 fn frame(
     mut r render.Renderer,
     scene gfx3d.Scene,
     w int,
     h int,
     dst *u8,
+    targets List[metal.Shared] = [],
+    turn int = 0,
+    ahead bool = false,
     out_w int = 0,
     out_h int = 0,
 ) float ! render.RenderError
     start := time.mono_ns()
-    if out_w > 0
+    if targets.len() > 0
+        r.render_shared(scene, w, h, targets[turn % targets.len()], ahead: ahead)?
+    elif out_w > 0
         # Enlarged by the renderer (std.gfx3d.99); the picture is not kept.
         _ := r.render_enlarged(scene, w, h, out_w, out_h)?
-        return (time.mono_ns() - start).to_float() / 1000000.0
-    r.render_to(scene, w, h, dst)?
+    else
+        r.render_to(scene, w, h, dst)?
     (time.mono_ns() - start).to_float() / 1000000.0
 
 fn main() ! render.RenderError
@@ -471,6 +486,14 @@ fn main() ! render.RenderError
                 casts: false,
                 veil: scene.veils.len() - 1,
             ))
+    # `AIL_WORLD_SHARED`: the frames go to shared surfaces, as a window's do.
+    shared_how := env.get("AIL_WORLD_SHARED") else ""
+    mut targets := List[metal.Shared]()
+    if shared_how != ""
+        for _ in 0..3
+            made := r.shared(w, h) else break
+            targets.push(made)
+        print("into {targets.len()} shared surfaces, '{shared_how}'")
     unsafe
         dst := mem.alloc(w * h * 4, 0.to_u8())
         for f in 0..frames + 1
@@ -497,7 +520,18 @@ fn main() ! render.RenderError
                             * (f.to_float() * 0.37 + k.to_float()).sin()
             # As a game does: the scene is kept, and only its camera moves.
             scene.camera = gfx3d.camera(eye, target, 60.0, w.to_float() / h.to_float())
-            spent := frame(mut r, scene, w, h, dst, out_w: grow_w, out_h: grow_h)?
+            spent := frame(
+                mut r,
+                scene,
+                w,
+                h,
+                dst,
+                targets: targets,
+                turn: f,
+                ahead: shared_how == "ahead",
+                out_w: grow_w,
+                out_h: grow_h,
+            )?
             most = most.max(held_mb())
             if f == 0
                 first = spent
@@ -512,6 +546,13 @@ fn main() ! render.RenderError
                 triangles += times.triangles
         print("first frame (hands over every mesh and picture): {first:.1} ms")
         print("frame on the clock: middle {middle(walls, 0.5):.2} ms, 95th in 100 {middle(walls, 0.95):.2}, worst {middle(walls, 1.0):.2}")
+        # Which frames were slow, so that a worst frame can be told from the
+        # first frames' pipelines: those over twice the middle, at most 12.
+        mut slow := List[str]()
+        for n, spent in walls.enumerate()
+            if spent > 2.0 * middle(walls, 0.5) and slow.len() < 12
+                slow.push("{n + 1} ({spent:.1})")
+        print("frames over twice the middle, of {walls.len()}: {if slow.len() == 0 then "none" else slow.join(", ")}")
         print("renderer: cpu {mean(cpus):.2} ms, gpu {mean(gpus):.2} ms, {draws / frames} draws, {triangles / frames} triangles a frame")
         # What the frame takes that the renderer does not count: the wait for
         # the GPU beyond its own time, and the renderer's work before it starts
