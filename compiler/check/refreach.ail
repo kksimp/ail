@@ -1,0 +1,701 @@
+## own.ref.2, the exact walk: whether a value of a type can hold a `ref`
+## cell, and where the cell hides. Every struct and enum is read once, so the
+## answer has no depth limit and ends for a type that holds itself. A tuple,
+## a type argument, the contents of a `Channel` or `Mutex`, an error type and
+## `any Trait` are looked at. A function type holds a `ref` when a function
+## literal or local function of that type, somewhere in the program, copies a
+## local that holds one (type.fn.5): the type does not show what a function
+## value captured, so the checker goes by the whole program, as it does for
+## `any Trait`.
+use ast
+
+## A function literal or local function that copies a local holding a `ref`.
+pub struct RefFn
+    pub ty Ty
+    pub pos ast.Pos
+    ## The copied local.
+    pub name str
+    ## Where the `ref` is in that local, for the message.
+    pub hides str
+
+## A function literal or local function and the outer locals it copies whose
+## types can matter: one that holds a `ref`, a function type or a type
+## parameter. Which of them copy a `ref` is settled when every body is
+## checked, so the answer does not depend on the order of the functions or
+## the files (`settle_ref_fns`).
+pub struct LitNote
+    pub ty Ty
+    pub pos ast.Pos
+    pub names List[str]
+    pub types List[Ty]
+
+## A value given to another task whose type holds a function type: settled
+## once every function body is checked (`settle_ref_fns`).
+pub struct FnCrossing
+    pub ty Ty
+    pub pos ast.Pos
+    ## What happens to the value there, for the message.
+    pub how str
+
+## The steps from a value of type `t` to a `ref` cell it can hold, outermost
+## first, or none. `seen` holds the structs, enums and traits being read.
+@allow("expr.match.3") fn Checker.ref_steps(self, t Ty, mut seen Set[str]) List[str]?
+    match t
+        RefOf(_) => return ["{self.show(t)}"]
+        ListOf(x) => return self.ref_steps(x, mut seen)
+        SetOf(x) => return self.ref_steps(x, mut seen)
+        Opt(x) => return self.ref_steps(x, mut seen)
+        Conc(_, x) =>
+            if st := self.ref_steps(x, mut seen)
+                return self.step("the contents of {self.show(t)}", st)
+            return none
+        Res(x, errs) =>
+            if st := self.ref_steps(x, mut seen)
+                return st
+            for e in self.errs_of(errs)
+                if st := self.ref_steps(e, mut seen)
+                    return st
+            return none
+        Union(ms) =>
+            for m in ms
+                if st := self.ref_steps(m, mut seen)
+                    return st
+            return none
+        MapOf(k, v) =>
+            if st := self.ref_steps(k, mut seen)
+                return st
+            return self.ref_steps(v, mut seen)
+        Tuple(es) =>
+            for k in 0..es.len()
+                if st := self.ref_steps(es[k], mut seen)
+                    return self.step("element {k} of {self.show(t)}", st)
+            return none
+        FnTy(_, _) =>
+            if f := self.ref_fn_of(t)
+                return ["a function value of type {self.show(t)}, which can be the one made at {self.place(f.pos)} with its copy of `{f.name}`"]
+            return none
+        AnyOf(tr) =>
+            if seen.contains("t{tr}")
+                return none
+            seen.add("t{tr}")
+            for i in 0..impl_info.len()
+                if x := impl_info[i].tr
+                    if x == tr
+                        if st := self.ref_steps(impl_info[i].target, mut seen)
+                            return self.step(
+                                "{self.show(t)}, which can be a `{prog.impls[i].target.name}`",
+                                st,
+                            )
+            return none
+        Param(p) =>
+            # A local of a generic function: any type the program uses for the parameter.
+            if seen.contains("p{p}")
+                return none
+            seen.add("p{p}")
+            for b in fn_lits.binds.get(p) else []
+                if st := self.ref_steps(b, mut seen)
+                    return self.step(
+                        "the type parameter `{tparams[p].name}`, which the program uses for {self.show(b)}",
+                        st,
+                    )
+            return none
+        Struct(i, args) =>
+            for a in args
+                if st := self.ref_steps(a, mut seen)
+                    return self.step("the type argument of {self.show(t)}", st)
+            if i >= field_types.len()
+                return none
+            mode := self.enter("s", i, t, mut seen)
+            if mode == 0
+                return none
+            given := if mode == 1 then binds_of(struct_params[i], args) else []
+            for k in 0..field_types[i].len()
+                if st := self.ref_steps(subst(field_types[i][k], given), mut seen)
+                    mut name := "a field"
+                    if i < prog.structs.len() and k < prog.structs[i].fields.len()
+                        name = "`{prog.structs[i].name}.{prog.structs[i].fields[k].name}`"
+                    return self.step(name, st)
+            return none
+        Enum(i, args) =>
+            for a in args
+                if st := self.ref_steps(a, mut seen)
+                    return self.step("the type argument of {self.show(t)}", st)
+            if i >= variant_types.len()
+                return none
+            mode := self.enter("e", i, t, mut seen)
+            if mode == 0
+                return none
+            given := if mode == 1 then binds_of(enum_params[i], args) else []
+            for v in 0..variant_types[i].len()
+                for f in variant_types[i][v]
+                    if st := self.ref_steps(subst(f, given), mut seen)
+                        mut name := "a variant"
+                        if i < prog.enums.len() and v < prog.enums[i].variants.len()
+                            name = "`{prog.enums[i].name}.{prog.enums[i].variants[v].name}`"
+                        return self.step(name, st)
+            return none
+        _ => return none
+
+## A walk comes to struct or enum `i` (`kind` "s" or "e") as the type `t`: 0 when that type was
+## looked at already, 1 to look at its fields with its own type arguments put in, 2 to look at them
+## once with the parameters left unknown. The same generic type is looked at again for other
+## arguments (`H[int]` beside `H[str]`); a type that nests itself in its own argument would never
+## end that way, so after six forms of one type the rest are judged together, the parameters
+## standing for any type.
+fn Checker.enter(self, kind str, i int, t Ty, mut seen Set[str]) int
+    lead := "{kind}{i}:"
+    key := "{lead}{self.show(t)}"
+    if seen.contains(key)
+        return 0
+    seen.add(key)
+    for k in 0..6
+        slot := "{lead}#{k}"
+        if not seen.contains(slot)
+            seen.add(slot)
+            return 1
+    if seen.contains("{lead}*")
+        return 0
+    seen.add("{lead}*")
+    2
+
+fn Checker.step(self, first str, rest List[str]) List[str]
+    mut out := [first]
+    out.extend(rest)
+    out
+
+## Whether a value of type `t` can hold a `ref` cell (own.ref.2, ct.const.4).
+fn Checker.holds_ref(self, t Ty, depth int) bool
+    mut seen := Set[str]()
+    self.ref_steps(t, mut seen) != none
+
+## Whether an `any` value of trait `tr` can hold a `ref` (own.ref.2).
+fn Checker.any_holds_ref(self, tr int, depth int) bool
+    self.holds_ref(Ty.AnyOf(tr), 0)
+
+## The help of own.ref.2 for a value of type `t`: where the `ref` hides, and
+## what to write instead. None when `t` holds no `ref`.
+fn Checker.ref_help(self, t Ty) str?
+    mut seen := Set[str]()
+    st := self.ref_steps(t, mut seen)?
+    instead := "send plain data through a `Channel`, or hold the shared state itself in a `Mutex`, e.g. `Mutex(Counter(n: 0))`"
+    if st.len() == 1 and not st[0].starts_with("a function value")
+        return some_str(instead)
+    some_str("the `ref` is in {st.join(", in ")}; {instead}")
+
+fn some_str(s str) str?
+    s
+
+## The recorded function literal whose type is `t`, if any: its copy of a
+## local holds a `ref`.
+fn Checker.ref_fn_of(self, t Ty) RefFn?
+    mut other := no_ref_fn()
+    for f in fn_lits.ref_fns
+        if fn_alike(f.ty, t)
+            if not is_prelude_line(f.pos.line)
+                return f
+            other = f
+    other
+
+fn no_ref_fn() RefFn?
+    none
+
+## The type parameters `t` mentions, into `out`.
+@allow("expr.match.3") fn params_in(t Ty, mut out List[int])
+    match t
+        Param(p) =>
+            if not out.contains(p)
+                out.push(p)
+        ListOf(x) => params_in(x, mut out)
+        SetOf(x) => params_in(x, mut out)
+        Opt(x) => params_in(x, mut out)
+        RefOf(x) => params_in(x, mut out)
+        PtrOf(x) => params_in(x, mut out)
+        Conc(_, x) => params_in(x, mut out)
+        Res(x, _) => params_in(x, mut out)
+        MapOf(k, v) =>
+            params_in(k, mut out)
+            params_in(v, mut out)
+        Tuple(es) =>
+            for e in es
+                params_in(e, mut out)
+        FnTy(ps, r) =>
+            for q in ps
+                params_in(q, mut out)
+            params_in(r, mut out)
+        Struct(_, args) =>
+            for a in args
+                params_in(a, mut out)
+        Enum(_, args) =>
+            for a in args
+                params_in(a, mut out)
+        _ => return
+
+## Whether two types can be the same value's: equal, with an unknown part or
+## a type parameter matching anything, at any depth. A result type matches
+## its success type, since a function that can't fail is given where one
+## that can is wanted.
+@allow("expr.match.3") fn fn_alike(a Ty, b Ty) bool
+    if a == b
+        return true
+    match a
+        Unknown => return true
+        Param(_) => return true
+        _ => 0
+    match b
+        Unknown => return true
+        Param(_) => return true
+        _ => 0
+    match a
+        Res(ao, _) =>
+            match b
+                Res(bo, _) => return fn_alike(ao, bo)
+                _ => return fn_alike(ao, b)
+        _ => 0
+    match b
+        Res(bo, _) => return fn_alike(a, bo)
+        _ => 0
+    match a
+        FnTy(ap, ar) =>
+            match b
+                FnTy(bp, br) => return alike_all(ap, bp) and fn_alike(ar, br)
+                _ => return false
+        ListOf(x) =>
+            match b
+                ListOf(y) => return fn_alike(x, y)
+                _ => return false
+        SetOf(x) =>
+            match b
+                SetOf(y) => return fn_alike(x, y)
+                _ => return false
+        Opt(x) =>
+            match b
+                Opt(y) => return fn_alike(x, y)
+                _ => return false
+        RefOf(x) =>
+            match b
+                RefOf(y) => return fn_alike(x, y)
+                _ => return false
+        PtrOf(x) =>
+            match b
+                PtrOf(y) => return fn_alike(x, y)
+                _ => return false
+        MapOf(k, v) =>
+            match b
+                MapOf(k2, v2) => return fn_alike(k, k2) and fn_alike(v, v2)
+                _ => return false
+        Conc(k, x) =>
+            match b
+                Conc(k2, y) => return k == k2 and fn_alike(x, y)
+                _ => return false
+        Tuple(xs) =>
+            match b
+                Tuple(ys) => return alike_all(xs, ys)
+                _ => return false
+        Struct(i, xs) =>
+            match b
+                Struct(j, ys) => return i == j and alike_all(xs, ys)
+                _ => return false
+        Enum(i, xs) =>
+            match b
+                Enum(j, ys) => return i == j and alike_all(xs, ys)
+                _ => return false
+        _ => return false
+
+fn alike_all(xs List[Ty], ys List[Ty]) bool
+    if xs.len() != ys.len()
+        return false
+    for k in 0..xs.len()
+        if not fn_alike(xs[k], ys[k])
+            return false
+    true
+
+## Whether `t` mentions a function type a value of it can hold, or a type
+## parameter: what such a value can hold is known once every body is checked.
+@allow("expr.match.3") fn Checker.has_fn(self, t Ty, mut seen Set[str]) bool
+    match t
+        FnTy(_, _) => true
+        Param(_) => true
+        ListOf(x) => self.has_fn(x, mut seen)
+        SetOf(x) => self.has_fn(x, mut seen)
+        Opt(x) => self.has_fn(x, mut seen)
+        Conc(_, x) => self.has_fn(x, mut seen)
+        RefOf(x) => self.has_fn(x, mut seen)
+        Res(x, errs) =>
+            if self.has_fn(x, mut seen)
+                return true
+            for e in self.errs_of(errs)
+                if self.has_fn(e, mut seen)
+                    return true
+            false
+        Union(ms) =>
+            for m in ms
+                if self.has_fn(m, mut seen)
+                    return true
+            false
+        MapOf(k, v) => self.has_fn(k, mut seen) or self.has_fn(v, mut seen)
+        Tuple(es) =>
+            for e in es
+                if self.has_fn(e, mut seen)
+                    return true
+            false
+        AnyOf(tr) =>
+            if seen.contains("t{tr}")
+                return false
+            seen.add("t{tr}")
+            for i in 0..impl_info.len()
+                if x := impl_info[i].tr
+                    if x == tr and self.has_fn(impl_info[i].target, mut seen)
+                        return true
+            false
+        Struct(i, args) =>
+            for a in args
+                if self.has_fn(a, mut seen)
+                    return true
+            if i >= field_types.len() or self.enter("s", i, Ty.Struct(i, []), mut seen) == 0
+                return false
+            for f in field_types[i]
+                if self.has_fn(f, mut seen)
+                    return true
+            false
+        Enum(i, args) =>
+            for a in args
+                if self.has_fn(a, mut seen)
+                    return true
+            if i >= variant_types.len() or self.enter("e", i, Ty.Enum(i, []), mut seen) == 0
+                return false
+            for vs in variant_types[i]
+                for f in vs
+                    if self.has_fn(f, mut seen)
+                        return true
+            false
+        _ => false
+
+## A function literal or local function at `at`, of type `ty`, copies the
+## outer locals `names`: note those whose type holds a `ref`, a function type
+## or a type parameter, for `settle_ref_fns`.
+fn Checker.note_ref_fn(mut self, ty Ty, at ast.Pos, names List[str])
+    mut kept := List[str]()
+    mut types := List[Ty]()
+    for n in names
+        l := local(n) else continue
+        mut seen := Set[str]()
+        mut again := Set[str]()
+        if self.has_fn(l.ty, mut seen) or self.ref_steps(l.ty, mut again) != none
+            kept.push(n)
+            types.push(l.ty)
+    note := LitNote(ty: ty, pos: at, names: kept, types: types)
+    # A body is checked more than once while error sets are inferred: the last note of a place stands.
+    for k in 0..fn_lits.lits.len()
+        if fn_lits.lits[k].pos == at
+            fn_lits.lits[k] = note
+            return
+    if kept.len() > 0
+        fn_lits.lits.push(note)
+
+## A generic function, struct or enum is used with these types for its
+## parameters: a local of type `T` can hold what any of them can.
+fn Checker.note_binds(mut self, binds List[Bind])
+    mut set := List[Bind]()
+    for b in binds
+        if b.ty == Ty.Unknown or b.ty == Ty.Param(b.param)
+            continue
+        set.push(b)
+        mut have := fn_lits.binds.get(b.param) else []
+        if not have.contains(b.ty)
+            have.push(b.ty)
+            fn_lits.binds[b.param] = have
+    if set.len() > 0
+        self.add_set(set)
+
+fn Checker.add_set(mut self, set List[Bind]) bool
+    key := ["{b.param}={self.show(b.ty)}" for b in set].join(",")
+    if fn_lits.set_keys.contains(key)
+        return false
+    fn_lits.set_keys.add(key)
+    fn_lits.sets.push(set)
+    true
+
+## Which sets bind each type parameter.
+fn Checker.sets_by_param(self) Map[int, List[int]]
+    mut by := Map[int, List[int]]()
+    for i in 0..fn_lits.sets.len()
+        for b in fn_lits.sets[i]
+            mut at := by.get(b.param) else []
+            at.push(i)
+            by[b.param] = at
+    by
+
+fn Checker.keep_sets(mut self, sets List[List[Bind]])
+    fn_lits.sets = []
+    fn_lits.set_keys = Set[str]()
+    for s in sets
+        self.add_set(s)
+
+## Where a call inside a generic function uses that function's own type parameter, the set it
+## left says only that (`T` of the callee is `List[U]` of the caller). Put in what the outer
+## parameter stands for, until nothing new comes. A set whose outer parameter nothing binds
+## belongs to a function the program never calls, and is dropped; a trait's `Self` is bound
+## by its implementations and stays. False when the sets did not settle (a function that calls
+## itself with a growing type): the open sets then stay, and their parameters stand for any type.
+fn Checker.spread_sets(mut self) bool
+    # Drop the sets of functions never called, which can leave others uncalled.
+    mut again := true
+    while again
+        again = false
+        by := self.sets_by_param()
+        mut live := List[List[Bind]]()
+        for set in fn_lits.sets
+            mut ps := List[int]()
+            for b in set
+                params_in(b.ty, mut ps)
+            if [q for q in ps if not trait_self.contains(q) and not by.contains(q)].len() > 0
+                again = true
+            else
+                live.push(set)
+        if again
+            self.keep_sets(live)
+    for round in 0..6
+        by := self.sets_by_param()
+        mut fresh := List[List[Bind]]()
+        for i in 0..fn_lits.sets.len()
+            set := fn_lits.sets[i]
+            mut ps := List[int]()
+            for b in set
+                params_in(b.ty, mut ps)
+            mut others := List[int]()
+            for q in ps
+                for j in by.get(q) else []
+                    if j != i and not others.contains(j)
+                        others.push(j)
+            for j in others
+                fresh.push([Bind(param: b.param, ty: subst(b.ty, fn_lits.sets[j])) for b in set])
+        mut grew := false
+        for s in fresh
+            if self.add_set(s)
+                grew = true
+        if not grew
+            # Settled: every open set is covered by the ones made from it.
+            by2 := self.sets_by_param()
+            mut closed := List[List[Bind]]()
+            for set in fn_lits.sets
+                mut ps := List[int]()
+                for b in set
+                    params_in(b.ty, mut ps)
+                if [q for q in ps if by2.contains(q)].len() == 0
+                    closed.push(set)
+            self.keep_sets(closed)
+            return true
+        if fn_lits.sets.len() > 20000
+            return false
+    false
+
+## A method or an `impl` of a generic type has type parameters of its own, and many calls of it
+## leave no set: a `for` loop's `next`, an operator, a call through a trait. A value of a generic
+## struct or enum is made by a literal, which does leave one; a list or another built-in type
+## reaches an `impl` through a call whose type parameter stands for it. So a function whose
+## receiver is such a type counts as called with every type found in those two ways.
+@allow("expr.match.3") fn Checker.receiver_sets(mut self)
+    known := fn_lits.sets
+    for i in 0..fn_self.len()
+        st := fn_self[i] else continue
+        mut free := List[int]()
+        params_in(st, mut free)
+        if free.len() == 0
+            continue
+        mut own := List[int]()
+        match st
+            Struct(s, _) => own = struct_params[s]
+            Enum(e, _) => own = enum_params[e]
+            _ => own = []
+        for set in known
+            mut given := List[Ty]()
+            for p in own
+                given.push(bound(set, p))
+            mut whole := [b.ty for b in set]
+            if [t for t in given if t != Ty.Unknown].len() > 0
+                match st
+                    Struct(s, _) => whole.push(Ty.Struct(s, given))
+                    Enum(e, _) => whole.push(Ty.Enum(e, given))
+                    _ => 0
+            for t in whole
+                mut mine := List[Bind]()
+                bind(st, t, free, mut mine)
+                if mine.len() > 0
+                    self.note_binds(mine)
+
+## own.ref.2 where a value of type `t` goes to another task at `at`: `how`
+## says what happens to it there. An error now when `t` holds a `ref`; when
+## it holds a function type the answer waits for the end (`settle_ref_fns`).
+## True when the error was reported.
+fn Checker.crossing(mut self, t Ty, at ast.Pos, how str) bool
+    # While the declarations are still being read, the fields a type holds are not all known.
+    early := field_types.len() < prog.structs.len() or variant_types.len() < prog.enums.len()
+    mut seen := Set[str]()
+    waits := early or self.has_fn(t, mut seen)
+    if not waits
+        if help := self.ref_help(t)
+            err_help("own.ref.2", at, how, help)
+            return true
+    if waits
+        for c in fn_lits.crossings
+            if c.pos == at
+                return false
+        fn_lits.crossings.push(FnCrossing(ty: t, pos: at, how: how))
+    false
+
+## Once every body is checked: the crossings whose function type turned out
+## to be one a `ref`-copying literal has (own.ref.2). The error is at the
+## literal, which is the code to change, once for each literal; the place the
+## value goes to another task is often inside a library.
+fn Checker.settle_ref_fns(mut self)
+    # Which functions copy a `ref`: one that copies a function value that does, does too, so repeat
+    # until nothing new is found.
+    # A function inside a generic one is judged once for each type the program uses for a type
+    # parameter, with that type put in, so that a `ref` used for the parameter in one place
+    # does not count against every other use.
+    self.receiver_sets()
+    settled := self.spread_sets()
+    by := self.sets_by_param()
+    mut forms := List[LitNote]()
+    mut form_keys := Set[str]()
+    for l in fn_lits.lits
+        mut ps := List[int]()
+        params_in(l.ty, mut ps)
+        for t in l.types
+            params_in(t, mut ps)
+        mut sets := List[int]()
+        for q in ps
+            for j in by.get(q) else []
+                if not sets.contains(j)
+                    sets.push(j)
+        # With no set for its parameters the function around it is never called. A trait's
+        # `Self` is judged as it stands as well: `ref_steps` asks what it is bound to.
+        if ps.len() == 0 or not settled or [q for q in ps if trait_self.contains(q)].len() > 0
+            forms.push(l)
+        for j in sets
+            set := fn_lits.sets[j]
+            form := LitNote(
+                ty: subst(l.ty, set),
+                pos: l.pos,
+                names: l.names,
+                types: [subst(t, set) for t in l.types],
+            )
+            key := "{pos_key(l.pos)}:{self.show(form.ty)}:{[self.show(t) for t in form.types].join(",")}"
+            if not form_keys.contains(key)
+                form_keys.add(key)
+                forms.push(form)
+    mut found := Set[int]()
+    mut more := true
+    while more
+        more = false
+        for i in 0..forms.len()
+            if found.contains(i)
+                continue
+            l := forms[i]
+            for k in 0..l.types.len()
+                mut seen := Set[str]()
+                if st := self.ref_steps(l.types[k], mut seen)
+                    found.add(i)
+                    fn_lits.ref_fns.push(RefFn(
+                        ty: l.ty,
+                        pos: l.pos,
+                        name: l.names[k],
+                        hides: st.join(", in "),
+                    ))
+                    more = true
+                    break
+    mut told := Set[int]()
+    for c in fn_lits.crossings
+        help := self.ref_help(c.ty) else continue
+        # Every function that copies a `ref` and has a type the value can hold is one to change.
+        mut seen := Set[str]()
+        mut inside := List[Ty]()
+        self.fn_types_within(c.ty, mut seen, mut inside)
+        mut named := false
+        for f in fn_lits.ref_fns
+            # A function of the prelude (`Seq.map`) only passes on what the program's own gave it.
+            if is_prelude_line(f.pos.line) or [t for t in inside if fn_alike(f.ty, t)].len() == 0
+                continue
+            named = true
+            key := pos_key(f.pos)
+            if told.contains(key)
+                continue
+            told.add(key)
+            err_help(
+                "own.ref.2",
+                f.pos,
+                "this function copies `{f.name}`, which holds a `ref`, and a function value of its type goes to another task ({self.place(c.pos)}): only one task may reach a `ref`",
+                "the `ref` is in {f.hides}; keep the shared state in a `Mutex` and copy that instead, e.g. `hits := Mutex(Counter(n: 0))`, or pass plain data",
+            )
+        if not named
+            err_help("own.ref.2", c.pos, c.how, help)
+    fn_lits.crossings = []
+
+## A position for a message: `line N`, with the file's path when the program has several.
+fn Checker.place(self, at ast.Pos) str
+    mut path := ""
+    mut base := 0
+    if not is_prelude_line(at.line)
+        for f in prog.files
+            if f.base < at.line
+                path = f.path
+                base = f.base
+    if is_prelude_line(at.line)
+        return "the prelude"
+    if path == ""
+        return "line {at.line}"
+    "{path}, line {at.line - base}"
+
+## The function types a value of type `t` can hold, into `out`.
+@allow("expr.match.3") fn Checker.fn_types_within(self, t Ty, mut seen Set[str], mut out List[Ty])
+    match t
+        FnTy(_, _) => out.push(t)
+        ListOf(x) => self.fn_types_within(x, mut seen, mut out)
+        SetOf(x) => self.fn_types_within(x, mut seen, mut out)
+        Opt(x) => self.fn_types_within(x, mut seen, mut out)
+        Conc(_, x) => self.fn_types_within(x, mut seen, mut out)
+        Res(x, errs) =>
+            self.fn_types_within(x, mut seen, mut out)
+            for e in self.errs_of(errs)
+                self.fn_types_within(e, mut seen, mut out)
+        Union(ms) =>
+            for m in ms
+                self.fn_types_within(m, mut seen, mut out)
+        MapOf(k, v) =>
+            self.fn_types_within(k, mut seen, mut out)
+            self.fn_types_within(v, mut seen, mut out)
+        Tuple(es) =>
+            for e in es
+                self.fn_types_within(e, mut seen, mut out)
+        Param(p) =>
+            if not seen.contains("p{p}")
+                seen.add("p{p}")
+                for b in fn_lits.binds.get(p) else []
+                    self.fn_types_within(b, mut seen, mut out)
+        AnyOf(tr) =>
+            if not seen.contains("t{tr}")
+                seen.add("t{tr}")
+                for i in 0..impl_info.len()
+                    if x := impl_info[i].tr
+                        if x == tr
+                            self.fn_types_within(impl_info[i].target, mut seen, mut out)
+        Struct(i, args) =>
+            for a in args
+                self.fn_types_within(a, mut seen, mut out)
+            mode := if i < field_types.len() then self.enter("s", i, t, mut seen) else 0
+            if mode != 0
+                given := if mode == 1 then binds_of(struct_params[i], args) else []
+                for ft in field_types[i]
+                    self.fn_types_within(subst(ft, given), mut seen, mut out)
+        Enum(i, args) =>
+            for a in args
+                self.fn_types_within(a, mut seen, mut out)
+            mode := if i < variant_types.len() then self.enter("e", i, t, mut seen) else 0
+            if mode != 0
+                given := if mode == 1 then binds_of(enum_params[i], args) else []
+                for vs in variant_types[i]
+                    for ft in vs
+                        self.fn_types_within(subst(ft, given), mut seen, mut out)
+        _ => return
+
+REF_SPAWN := "a `ref` can't be passed to a spawned task: only one task may reach it"

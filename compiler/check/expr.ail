@@ -88,6 +88,8 @@ use fix
         Method(recv, n, at, args) =>
             if self.range_to_list(recv, n, at, args)
                 return Ty.ListOf(Ty.Int)
+            if callee := self.called_local(recv, n, at)
+                return call(callee, args, expect)
             method(recv, n, at, args, expect)
         Member(recv, n, at) => field(recv, n, at, expect)
         Index(recv, index, _) => index_expr(recv, index)
@@ -169,7 +171,7 @@ fn Checker.unary_expr(mut self, op ast.UnOp, operand ast.Expr, at ast.Pos, expec
                 Int(v, p) => self.sized_literal(v, true, p, k)
                 _ => return Ty.Num(k)
             return Ty.Num(k)
-    self.unary(op, operand, at)
+    self.unary(op, operand, at, expect)
 
 ## `{x:spec}` (lex.str.7, type.str.11): `.N`, `e` and `g` need a float, `x` and `b` an int;
 ## `+`, `0` and `,` need a number.
@@ -385,33 +387,6 @@ fn Checker.ct_const_4(mut self, at ast.Pos, message str)
         message,
         "a constant is shared by the whole program; make the value inside a function",
     )
-
-## Whether a value of type `t` can hold a `ref` cell: a `ref`, or a collection,
-## optional, result, struct or enum that holds one, or an `any Trait` that
-## some implementing type makes hold one (own.ref.2, ct.const.4).
-@allow("expr.match.3") fn Checker.holds_ref(self, t Ty, depth int) bool
-    if depth > 6
-        return false
-    match t
-        RefOf(_) => true
-        AnyOf(tr) => self.any_holds_ref(tr, depth)
-        ListOf(x) => self.holds_ref(x, depth + 1)
-        SetOf(x) => self.holds_ref(x, depth + 1)
-        Opt(x) => self.holds_ref(x, depth + 1)
-        Res(x, _) => self.holds_ref(x, depth + 1)
-        MapOf(k, v) => self.holds_ref(k, depth + 1) or self.holds_ref(v, depth + 1)
-        Struct(i, _) =>
-            for f in field_types[i]
-                if self.holds_ref(f, depth + 1)
-                    return true
-            false
-        Enum(i, _) =>
-            for vs in variant_types[i]
-                for f in vs
-                    if self.holds_ref(f, depth + 1)
-                        return true
-            false
-        _ => false
 
 ## The type of a variant of enum `e` that carries no data. Its type
 ## arguments are `explicit`, or come from the expected type (gen.infer.1).
@@ -808,12 +783,20 @@ fn Checker.sized_literal(mut self, v str, neg bool, at ast.Pos, k str)
 fn is_signed(k str) bool
     k == "i8" or k == "i16" or k == "i32"
 
-fn Checker.unary(mut self, op ast.UnOp, operand ast.Expr, at ast.Pos) Ty
+## What a `-` asks of its operand: an `int`, but nothing it wasn't asked itself of an `if`, whose
+## branches say their type (expr.if.4).
+@allow("expr.match.3") fn neg_want(e ast.Expr, expect Ty?) Ty?
+    match e
+        If => opt_inner(expect else return none)
+        Unary(op, x, _) => if op == ast.UnOp.Neg then neg_want(x, expect) else Ty.Int
+        _ => Ty.Int
+
+fn Checker.unary(mut self, op ast.UnOp, operand ast.Expr, at ast.Pos, expect Ty?) Ty
     if op == ast.UnOp.Spawn
         return spawn_expr(operand, at)
     neg := op == ast.UnOp.Neg
     want := if neg then Ty.Int else Ty.Bool
-    t := self.expr(operand, want, true)
+    t := self.expr(operand, if neg then neg_want(operand, expect) else want, true)
     if reject_unhandled(t, expr_pos(operand))
         return Ty.Unknown
     # std.tensor.14: `-t` on a tensor is elementwise and keeps its type.
@@ -1142,27 +1125,36 @@ pub struct Agree
     pub construct str
     ## The `none` branches, typed once the other branches are (type.opt.10).
     pub none_at List[ast.Pos]
+    ## Whether a branch so far is optional or can fail (expr.if.8, `second_else`).
+    pub absent bool
 
 fn new_agree(expect Ty?, need bool, part str, construct str) Agree
+    # A type the call hasn't inferred yet asks for nothing (gen.infer.1): the branches give it.
+    known := if expect == Ty.Unknown then none else expect
     Agree(
-        expect: expect,
+        expect: known,
         need: need,
         first: no_ty(),
         failed: false,
         part: part,
         construct: construct,
         none_at: [],
+        absent: false,
     )
 
 fn Checker.agree_block(mut self, mut a Agree, body List[ast.Stmt], at ast.Pos)
     if a.need and a.expect == none and body.len() == 1
         if p := bare_none(body[0])
             a.none_at.push(p)
+            a.absent = true
             return
     mut hint := a.expect
     if hint == none
         hint = a.first
     t := block(body, hint, a.need)
+    match t
+        Opt(_) | Res(_, _) => a.absent = true
+        _ => 0
     if not a.need
         return
     mut where := at
@@ -1180,7 +1172,11 @@ fn Checker.agree_block(mut self, mut a Agree, body List[ast.Stmt], at ast.Pos)
                         "this {a.part} is {show(t)}, but {show(want)} is expected",
                     )
             elif t != Ty.Never
-                a.first = want
+                # What the call hasn't inferred yet comes from the branch (gen.infer.1), and the later
+                # branches must fit it.
+                known := filled(want, t)
+                a.expect = known
+                a.first = known
             return
     if t == Ty.Never
         return
@@ -1301,6 +1297,9 @@ fn Checker.if_expr(
             "this `if` ignores the failure; an `if` on a result that can fail needs an `else`",
             "add `else err` and handle the error",
         )
+    # The `then` branches only: the last `else` decides nothing about how a second one reads.
+    if agree.absent
+        self.second_else(at)
     if body := els
         mark := locals.len()
         if nm := else_err

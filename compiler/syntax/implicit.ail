@@ -4,7 +4,22 @@
 ## except where a local or parameter of that name hides the member until its
 ## block ends (ADR 1121). It is in `syntax` so that `ail fmt` can write the
 ## `self.` the loader would add (ADR 1081).
+## A local that holds a function is called by its bare name (type.fn.3), so it
+## hides a method too; where the source doesn't show whether it holds one, the
+## call becomes `self.f(...)`, the checker looks at the type, and `ail fmt`
+## leaves the source as it is.
 use ast
+
+## What the source shows of a local's value: a function, something else, or neither.
+enum Holds
+    Function
+    Other
+    NotSaid
+
+## A local in scope.
+struct Named
+    name str
+    holds Holds
 
 ## The prelude's functions, which a bare call could also mean.
 PRELUDE_FNS := ["print", "unreachable", "assert", "assert_eq", "assert_err", "assert_near"]
@@ -27,8 +42,10 @@ struct SelfCx
     fields Set[str]
     methods Set[str]
     free Set[str]
-    ## The locals in scope that hide a member, innermost last (trait.method.7).
-    scope List[str]
+    ## The type parameters in scope: a value of one may be a function.
+    generics Set[str] = Set[str]()
+    ## The locals in scope that have a member's name, innermost last (trait.method.7).
+    scope List[Named]
     diags List[Diag]
     sites List[ast.Pos]
     ## Write `self.x` as `x` instead (`bare_fields`).
@@ -82,12 +99,13 @@ pub fn rewrite_self(prog ast.Program) SelfDone
             fields: m.fields,
             methods: m.methods,
             free: free,
+            generics: generics_of(prog, f),
             scope: [],
             diags: diags,
             sites: sites,
         )
         for p in f.params
-            cx.declare(p.name)
+            cx.declare(p.name, cx.type_holds(p.ty))
         mut fixed := f
         mut contracts := List[ast.Contract]()
         for c in f.contracts
@@ -128,6 +146,19 @@ pub fn rewrite_self(prog ast.Program) SelfDone
         diags = cx.diags
         sites = cx.sites
     SelfDone(program: out, diags: diags, sites: sites)
+
+## The type parameters a method sees: its own and its type's.
+fn generics_of(prog ast.Program, f ast.FnDecl) Set[str]
+    mut names := Set[str]()
+    for g in f.generics
+        names.add(g.name)
+    owner := match f.within
+        InImpl(k) => prog.impls[k].target
+        _ => f.owner else return names
+    if ps := owner.params
+        for g in ps
+            names.add(g.name)
+    names
 
 ## The names of the methods (functions with a receiver) among `idx`.
 fn method_names(prog ast.Program, idx List[int]) List[str]
@@ -187,12 +218,38 @@ fn SelfCx.owner_module(self) str
     parts := self.owner.split("[")[0].split(".")
     parts[0..parts.len() - 1].join(".")
 
-## trait.method.7: a local or parameter may take a field's name; until its
-## block ends, the bare name means the local and `self.x` the field (ADR 1121).
-## (A method's name changes nothing: a method is only reached by a call.)
-fn SelfCx.declare(mut self, name str)
-    if self.fields.contains(name)
-        self.scope.push(name)
+## trait.method.7: a local or parameter may take a member's name; until its
+## block ends, the bare name means the local and `self.x` the member (ADR 1121).
+## One that holds no function hides no method: a method is only reached by a call.
+fn SelfCx.declare(mut self, name str, holds Holds)
+    if self.fields.contains(name) or self.methods.contains(name)
+        self.scope.push(Named(name: name, holds: holds))
+
+## The innermost local of this name.
+fn SelfCx.local(self, name str) Named?
+    for k in 0..self.scope.len()
+        l := self.scope[self.scope.len() - 1 - k]
+        if l.name == name
+            return l
+    none
+
+fn SelfCx.type_holds(self, t ast.TypeRef) Holds
+    match t.shape
+        FnType(_, _) => Holds.Function
+        Named(n, _) => if self.generics.contains(n) then Holds.NotSaid else Holds.Other
+        Optional(_) | Fallible(
+            _,
+            _,
+        ) | AnyTrait(_) | RefTo(_) | PtrTo(_) | TupleType(_) => Holds.Other
+
+@allow("expr.match.3") fn value_holds(e ast.Expr) Holds
+    match e
+        Closure(_, _, _) => Holds.Function
+        Str(
+            _,
+            _,
+        ) | Bytes(_, _) | Interp(_, _) | Int(_, _) | Float(_, _) | Char(_, _) | Bool(_, _) | ListLit(_, _) => Holds.Other
+        _ => Holds.NotSaid
 
 ## Drop the locals declared since `mark`, a `self.scope.len()`, as their block ends.
 fn SelfCx.leave(mut self, mark int)
@@ -214,7 +271,7 @@ fn SelfCx.stmt(mut self, s ast.Stmt) ast.Stmt
             mut o := none
             if x := otherwise
                 o = self.otherwise(x)
-            self.declare(name)
+            self.declare(name, if otherwise == none then value_holds(value) else Holds.NotSaid)
             ast.Stmt.Let(name, pos, mutable, v, o)
         Assign(target, op, value, pos) =>
             t := self.expr(target)
@@ -225,14 +282,14 @@ fn SelfCx.stmt(mut self, s ast.Stmt) ast.Stmt
         For(is_par, var, var_pos, mutable, iter, body, pos) =>
             it := self.expr(iter)
             mark := self.scope.len()
-            self.declare(var)
+            self.declare(var, Holds.NotSaid)
             nb := self.block(body)
             self.leave(mark)
             ast.Stmt.For(is_par, var, var_pos, mutable, it, nb, pos)
         With(mutex, var, var_pos, body, pos) =>
             mx := self.expr(mutex)
             mark := self.scope.len()
-            self.declare(var)
+            self.declare(var, Holds.NotSaid)
             nb := self.block(body)
             self.leave(mark)
             ast.Stmt.With(mx, var, var_pos, nb, pos)
@@ -245,7 +302,7 @@ fn SelfCx.stmt(mut self, s ast.Stmt) ast.Stmt
         LetTuple(names, value, pos) =>
             v := self.expr(value)
             for b in names
-                self.declare(b.name)
+                self.declare(b.name, Holds.NotSaid)
             ast.Stmt.LetTuple(names, v, pos)
         Handle(value, otherwise) =>
             v := self.expr(value)
@@ -255,10 +312,10 @@ fn SelfCx.stmt(mut self, s ast.Stmt) ast.Stmt
         # type.fn.9: a local function's name and parameters are locals; its body
         # reads the fields as the method does (it copies `self`, type.fn.5).
         LocalFn(d) =>
-            self.declare(d.name)
+            self.declare(d.name, Holds.Function)
             mark := self.scope.len()
             for p in d.params
-                self.declare(p.name)
+                self.declare(p.name, self.type_holds(p.ty))
             mut nd := d
             if body := d.body
                 nd.body = self.block(body)
@@ -275,7 +332,7 @@ fn SelfCx.select_arms(mut self, arms List[ast.SelectArm]) List[ast.SelectArm]
         op := match a.op
             Recv(var, var_pos, ch) =>
                 c := self.expr(ch)
-                self.declare(var)
+                self.declare(var, Holds.NotSaid)
                 ast.SelectOp.Recv(var, var_pos, c)
             Send(ch, v) =>
                 c := self.expr(ch)
@@ -293,7 +350,7 @@ fn SelfCx.otherwise(mut self, o ast.Else) ast.Else
         Handler(err, body, pos) =>
             mark := self.scope.len()
             if e := err
-                self.declare(e.name)
+                self.declare(e.name, Holds.NotSaid)
             nb := self.block(body)
             self.leave(mark)
             ast.Else.Handler(err, nb, pos)
@@ -303,14 +360,14 @@ fn SelfCx.pattern(mut self, p ast.Pattern)
         Variant(_, _, bindings, _) =>
             if bs := bindings
                 for b in bs
-                    self.declare(b.name)
+                    self.declare(b.name, Holds.NotSaid)
         Alt(alts, _) =>
             for a in alts
                 self.pattern(a)
         TuplePat(elems, _) =>
             for a in elems
                 self.pattern(a)
-        BindName(name, _) => self.declare(name)
+        BindName(name, _) => self.declare(name, Holds.NotSaid)
         Nested(_, _, nfields, _) =>
             for a in nfields
                 self.pattern(a)
@@ -353,7 +410,7 @@ fn SelfCx.args(mut self, callee str, args List[ast.Arg]) List[ast.Arg]
 @allow("expr.match.3") fn SelfCx.expr(mut self, e ast.Expr) ast.Expr
     match e
         Name(n, pos) =>
-            if not self.back and self.fields.contains(n) and not self.scope.contains(n)
+            if not self.back and self.fields.contains(n) and self.local(n) == none
                 self.sites.push(pos)
                 return ast.Expr.Member(ast.Expr.Name("self", pos), n, pos)
             e
@@ -362,6 +419,9 @@ fn SelfCx.args(mut self, callee str, args List[ast.Arg]) List[ast.Arg]
             match callee
                 Name(n, npos) =>
                     if not self.methods.contains(n)
+                        return ast.Expr.Call(callee, new_args, pos)
+                    holds := self.local(n)?.holds else Holds.Other
+                    if holds == Holds.Function
                         return ast.Expr.Call(callee, new_args, pos)
                     # After resolution `free` holds the root module's functions by bare name
                     # and the others' qualified: a root function is no rival to a method of
@@ -378,7 +438,8 @@ fn SelfCx.args(mut self, callee str, args List[ast.Arg]) List[ast.Arg]
                             edits: [],
                         ))
                         return ast.Expr.Call(callee, new_args, pos)
-                    self.sites.push(npos)
+                    if holds == Holds.Other
+                        self.sites.push(npos)
                     ast.Expr.Method(ast.Expr.Name("self", npos), n, npos, new_args)
                 _ => ast.Expr.Call(callee: self.expr(callee), args: new_args, pos: pos)
         Interp(parts, pos) =>
@@ -398,9 +459,9 @@ fn SelfCx.args(mut self, callee str, args List[ast.Arg]) List[ast.Arg]
             for c in clauses
                 mut nc := c
                 nc.iter = self.expr(c.iter)
-                self.declare(c.var)
+                self.declare(c.var, Holds.NotSaid)
                 for b in c.unpack
-                    self.declare(b.name)
+                    self.declare(b.name, Holds.NotSaid)
                 nc.cond = self.opt(c.cond)
                 cs.push(nc)
             el := self.expr(elem)
@@ -420,7 +481,7 @@ fn SelfCx.args(mut self, callee str, args List[ast.Arg]) List[ast.Arg]
         Member(recv, name, npos) =>
             if self.back
                 if n := self_field(e)
-                    if self.fields.contains(n) and not self.scope.contains(n)
+                    if self.fields.contains(n) and self.local(n) == none
                         return ast.Expr.Name(n, npos)
             ast.Expr.Member(self.expr(recv), name, npos)
         Index(recv, index, pos) =>
@@ -432,7 +493,7 @@ fn SelfCx.args(mut self, callee str, args List[ast.Arg]) List[ast.Arg]
         Closure(params, body, pos) =>
             mark := self.scope.len()
             for p in params
-                self.declare(p.name)
+                self.declare(p.name, Holds.NotSaid)
             nb := self.expr(body)
             self.leave(mark)
             ast.Expr.Closure(params, nb, pos)
@@ -451,13 +512,13 @@ fn SelfCx.args(mut self, callee str, args List[ast.Arg]) List[ast.Arg]
                     Test(c) => cond = ast.Cond.Test(self.expr(c))
                     Bind(name, bpos, value) =>
                         v := self.expr(value)
-                        self.declare(name)
+                        self.declare(name, Holds.NotSaid)
                         cond = ast.Cond.Bind(name, bpos, v)
                 bs.push(ast.Branch(cond: cond, body: self.block(b.body)))
                 self.leave(mark)
             emark := self.scope.len()
             if ee := else_err
-                self.declare(ee.name)
+                self.declare(ee.name, Holds.NotSaid)
             mut ne := none
             if b := els
                 ne = self.block(b)

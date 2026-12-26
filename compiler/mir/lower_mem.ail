@@ -88,6 +88,8 @@ fn Lower.lower_mem_call(mut self, name str, npos ast.Pos, args List[ast.Arg]) Va
             npos,
         )
         return Val(id: call("rt.mem_from_cstr", [a.id], Ty.Str), ty: Ty.Str)
+    if name == "copy" and args.len() == 2 and a.ty == Ty.Ptr(u8)
+        return self.mem_copy(a, args[1].value, npos)
     if name == "free" and args.len() == 1
         if ptr_target(a.ty) == Ty.Unknown
             return unsupported(npos, "`mem.free` of a `{a.ty.name()}`")
@@ -147,3 +149,38 @@ fn Lower.lower_mem_call(mut self, name str, npos ast.Pos, args List[ast.Arg]) Va
         bits = emit(f, Ty.Int)
     call("rt.mem_fill", [p, a.id, konst(size, Ty.Int), bits], Ty.Unit)
     Val(id: p, ty: pt)
+
+## `mem.copy(dst, src)` (std.mem.2): the bytes of the `List[u8]` `src` to
+## `dst` in one copy, read where the list keeps them. An empty list copies
+## nothing and looks at no pointer; else `dst` is checked as a write of that
+## many bytes is (unsafe.ptr.4-6).
+fn Lower.mem_copy(mut self, dst Val, from ast.Expr, npos ast.Pos) Val?
+    u8 := Ty.Sized("u8")
+    src := deref_use(lower_value(from, Ty.List(u8))?, expr_pos(from))
+    if src.ty != Ty.List(u8)
+        return unsupported(npos, "`mem.copy` from a `{src.ty.name()}`")
+    n := op("len", [src.id], Ty.Int)
+    # 0 copied, 1 past a block's end, 2 a freed block, 3 a null pointer.
+    st := call("rt.mem_copy_list", [dst.id, src.id, n], Ty.Int)
+    ptr_trap_unless(
+        op("ne", [st, konst(3, Ty.Int)], Ty.Bool),
+        "unsafe.ptr.4",
+        "rt.ptr_null_msg",
+        [dst.id],
+        npos,
+    )
+    ptr_trap_unless(
+        op("ne", [st, konst(1, Ty.Int)], Ty.Bool),
+        "unsafe.ptr.5",
+        "rt.memtab_oob_msg",
+        [dst.id, n],
+        npos,
+    )
+    ptr_trap_unless(
+        op("ne", [st, konst(2, Ty.Int)], Ty.Bool),
+        "unsafe.ptr.6",
+        "rt.memtab_freed_msg",
+        [],
+        npos,
+    )
+    Val(id: -1, ty: Ty.Unit)

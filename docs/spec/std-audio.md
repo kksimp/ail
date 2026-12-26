@@ -139,7 +139,7 @@ item list for MP4), `id3(b)` (ID3v2.2-2.4 and ID3v1; text in ISO-8859-1,
 UTF-16 or UTF-8; unsynchronisation undone; compressed and encrypted frames
 skipped) and `mp4(b)` give title, artist, album, album artist, genre, year,
 track number, comment, lyrics, the cover picture and every text field by
-key; reading never fails. *(ADR 1646)*
+key, several values joined by `; `; reading never fails. *(ADR 1646)*
 
 **std.audio.42** — `use std.audio.ogg`: `decode(b bytes) Clip ! AudioError`
 reads an Ogg file (RFC 3533) whose first sound stream is Vorbis I, Opus

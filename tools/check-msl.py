@@ -49,7 +49,7 @@ float length(float2); float length(float3);
 float3 normalize(float3); float3 cross(float3, float3);
 float3 dfdx(float3); float3 dfdy(float3); float2 dfdx(float2); float2 dfdy(float2);
 float max(float, float); float min(float, float); int clamp(int, int, int);
-float sign(float); float saturate(float); float fwidth(float); float pow(float, float); float exp(float);
+float sign(float); float saturate(float); float fwidth(float); float pow(float, float); float exp(float); float exp2(float); float smoothstep(float, float, float);
 float3 saturate(float3);
 float3 pow(float3, float3);
 float mix(float, float, float); float3 mix(float3, float3, float);
@@ -77,6 +77,8 @@ def shaders(path):
 def prepared(body, line, path):
     body = body.replace("#include <metal_stdlib>", "").replace("using namespace metal;", "")
     body = re.sub(r"\b(float[234]|uint2)\(", r"make_\1(", body)
+    # A function constant has its value from the pipeline: any value will do here.
+    body = re.sub(r"\[\[function_constant\(\d+\)\]\];", "= 131071;", body)
     return f'#line {line} "{path}"\n{body}\n'
 
 

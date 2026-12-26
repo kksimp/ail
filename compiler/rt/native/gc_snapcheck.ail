@@ -399,6 +399,28 @@ fn gsc_held(first int)
     flush_to(2)
     sys_exit(70)
 
+## `snapshot-poison`: a block born marked during a low-pause mark is handed out (its payload at `p`, `n`
+## bytes, kind `kind`). Nobody scans it in this mark, so a word in it that the marker would read must not be
+## a freed block's: the paths that hand it out clear such a block even when its caller asked for uncleared
+## words (`gc_inc_black`). A missing clearing shows only when the mark ends before the caller has filled the
+## block, once in many runs; here the word the sweep wrote over the freed block shows it at the first one
+## (ADR 1767). Element blocks and bytes are not scanned word by word, so they may keep old words.
+fn gsc_born(p int, n int, kind int)
+    if hs(H_SNAPCHECK) != 3 or not gc_inc_stale_kind(kind)
+        return
+    for i in 0..n / 8
+        if load64(p + 8 * i) == GSC_POISON
+            flush()
+            out_str("gc verify snapshot: a block born marked holds a word of a freed block: kind ")
+            out_int(kind)
+            out_str(" size ")
+            out_int(n)
+            out_str(" word ")
+            out_int(i)
+            out_str(" (ADR 1767)\n")
+            flush_to(2)
+            sys_exit(70)
+
 fn gsc_fill(from int, to int)
     mut a := from
     while a < to

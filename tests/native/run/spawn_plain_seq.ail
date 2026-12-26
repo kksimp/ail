@@ -1,0 +1,55 @@
+## own.ref.2 (ADR 1771): generators, prelude sequences and generic types of plain values still go
+## to a spawned task, also beside a `ref` that stays in one task.
+
+struct Box
+    n int
+
+fn each[T](xs List[T]) Seq[T]
+    for x in xs
+        yield x
+
+fn sum(move it Seq[int]) int
+    mut t := 0
+    for x in it
+        t += x
+    t
+
+struct Hook[T]
+    f fn(T) int
+
+struct Two
+    a Hook[int]
+    b Hook[str]
+
+fn run_two(t Two) int
+    (t.a.f)(2) + (t.b.f)("abc")
+
+struct Holder[T]
+    ch Channel[T]
+
+fn hold[T](x T) Holder[T]
+    h := Holder[T](ch: Channel[T](1))
+    h.ch.send(x)
+    h
+
+fn take(h Holder[int]) int
+    h.ch.recv() else 0
+
+# A generator that keeps a `ref`, of another element type than the ones given to tasks.
+fn names(c ref Box) Seq[str]
+    for i in 0..2
+        c.n += 1
+        yield "n{c.n}"
+
+fn main()
+    a := spawn sum(move each([1, 2, 3]))
+    b := spawn sum(move Seq.of([1, 2, 3]).map(|x| x * 2).filter(|x| x > 2))
+    step := 3
+    c := spawn run_two(Two(a: Hook[int](f: |x| x + step), b: Hook[str](f: |s| s.len())))
+    e := spawn take(hold(7))
+    print("each {a.wait() else -1}, map {b.wait() else -1}, two {c.wait() else -1}, held {e.wait() else -1}")
+    cell := ref Box(n: 0)
+    mut seen := List[str]()
+    for s in names(cell)
+        seen.push(s)
+    print("ref kept in one task: {seen} {cell.n}")

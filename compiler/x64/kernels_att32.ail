@@ -99,7 +99,8 @@ fn tree16(mut a Asm, x int, z int, t int)
     a.vex_rr(2, 1, 0, 22, t, 0, x)
     a.vex_rr(2, 1, 0, 88, x, x, t)
 
-pub fn gen_att32_kernel(mut a Asm)
+## `z`: `rt.vec_att32z`, its passes in 512-bit registers (kernels_att32z.ail).
+pub fn gen_att32_kernel(mut a Asm, z bool)
     for r in [RBX, RBP, 12, 13, 14, 15]
         a.push(r)
     a.alu_ri("sub", RSP, 232)
@@ -168,11 +169,14 @@ pub fn gen_att32_kernel(mut a Asm)
     a.bind(l_blk)
     a.alu_rm("cmp", 8, at(RDI, 72))
     a.jcc(CC_AE, l_blk_end)
-    block_body(mut a)
+    block_body(mut a, z)
     a.alu_ri("add", 8, 1)
     a.jmp(l_blk)
     a.bind(l_blk_end)
-    finish_rows(mut a)
+    if z
+        zfinish_rows(mut a)
+    else
+        finish_rows(mut a)
     for k in 0..6
         a.vmovups_rm(8 + k, at(RSP, 32 * k))
     a.alu_ri("add", RSP, 232)
@@ -182,7 +186,10 @@ pub fn gen_att32_kernel(mut a Asm)
     a.ret()
 
 ## Block r8: widen its keys and values, then each row that reaches it.
-fn block_body(mut a Asm)
+fn block_body(mut a Asm, z bool)
+    if z
+        a.mov_mr(at(RSP, 208), 14)
+        a.mov_mr(at(RSP, 216), RSI)
     # rcx = cmax = min(16, last - 16 j): the positions any row reaches.
     a.mov_rm(RCX, at(RSP, 200))
     a.mov_rr(RAX, 8)
@@ -243,7 +250,17 @@ fn block_body(mut a Asm)
     a.jmp(l_kbf)
     a.bind(l_f32)
     copy_f32(mut a, 32, 40, 48, 13)
-    copy_f32(mut a, 56, 64, 176, 14)
+    if z
+        # The values are singles by position already.
+        a.mov_rm(RAX, at(RDI, 56))
+        a.mov_rm(RAX, at_index(RAX, 8, 8, 0))
+        a.alu_ri("add", RAX, 16)
+        a.alu_rm("add", RAX, at(RDI, 64))
+        a.mov_mr(at(RSP, 208), RAX)
+        a.mov_rm(RAX, at(RDI, 176))
+        a.mov_mr(at(RSP, 216), RAX)
+    else
+        copy_f32(mut a, 56, 64, 176, 14)
     a.bind(l_kbf)
     keys_by_feature(mut a)
     a.jmp(l_wide)
@@ -256,7 +273,10 @@ fn block_body(mut a Asm)
     prefetch_ahead(mut a)
     # The rows: their scores six rows at a time, then their softmax and their outputs a row at a time, each a pass over
     # the rows so that one row's chains run beside the next's.
-    scores_pass(mut a)
+    if z
+        zscores_pass(mut a)
+    else
+        scores_pass(mut a)
     # A half-precision cache's values widened after the scores, which they do not touch: with one or two rows the
     # scores are a chain of fused multiply-adds a feature long, and the widening's work runs beside its tail.
     l_vdone := a.label()
@@ -265,8 +285,11 @@ fn block_body(mut a Asm)
     a.jcc(CC_NE, l_vdone)
     values_f16(mut a)
     a.bind(l_vdone)
-    for phase in 1..3
-        rows_pass(mut a, phase)
+    rows_pass(mut a, 1, z)
+    if z
+        zoutputs_pass(mut a)
+    else
+        rows_pass(mut a, 2, z)
 
 ## Block r8 + 2's keys (16 rows of `2 * hd` bytes, or `hd / 32 * 34` in a Q8_0 cache, `[rdi + 48]` apart) and values
 ## (`32 * hd` contiguous bytes, or 16 Q8_0 rows `[rdi + 176]` apart) asked into L2 (`prefetcht1`) before the rows run
@@ -736,7 +759,7 @@ fn scores_group(mut a Asm, n int, capped bool)
 
 ## One pass over the rows that reach block r8: for each, rcx its count of positions (also at [rsp + 192]), r11 and r12
 ## its queries and outputs, and r15 moved to its 64 bytes of scores and weights for the phase's body.
-fn rows_pass(mut a Asm, phase int)
+fn rows_pass(mut a Asm, phase int, z bool)
     a.alu_rr("xor", 9, 9)
     l_row := a.label()
     l_next := a.label()
@@ -768,7 +791,9 @@ fn rows_pass(mut a Asm, phase int)
     a.mov_rr(RAX, 9)
     a.shift_ri("shl", RAX, 6)
     a.alu_rr("add", 15, RAX)
-    if phase == 1
+    if phase == 1 and z
+        zrow_softmax(mut a)
+    elif phase == 1
         row_softmax(mut a)
     else
         row_outputs(mut a)

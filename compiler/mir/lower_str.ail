@@ -361,12 +361,24 @@ fn Lower.lower_char_from_code(mut self, args List[ast.Arg], npos ast.Pos) Val?
     t := Ty.Opt(Ty.Char)
     Val(id: call("rt.char_from_code", [k], t), ty: t)
 
-## The type an argument of `r.name(...)` is lowered against: a `str` takes
-## `str` arguments, except where the method's arguments are counts and
-## positions (`s.slice(a, if c then 3 else 2)`).
-fn str_arg_want(t Ty, name str) Ty
-    if t == Ty.Str and (name == "slice" or name == "char_at" or name == "repeat")
-        return Ty.Int
+## The type argument `k` of `r.name(...)` is lowered against: a `str` takes
+## `str` arguments, except for counts, positions and fills
+## (`s.slice(a, if c then 3 else 2)`). Unknown where a `char` may stand for a
+## `str` (type.str.6) and for the reads of `bytes`, whose argument has its own type.
+fn str_arg_want(t Ty, name str, k int) Ty
+    if t == Ty.Char
+        return if name == "to_digit" then Ty.Int else t
+    if t == Ty.Bytes
+        return Ty.Unknown
+    if t == Ty.Str
+        match name
+            "slice" | "char_at" | "repeat" | "to_int" => return Ty.Int
+            "pad_left" | "pad_right" | "center" => return if k == 0 then Ty.Int else Ty.Char
+            "starts_with_at" => return if k == 0 then Ty.Int else t
+            "find" | "split" => return if k == 1 then Ty.Int else Ty.Unknown
+            "contains" | "starts_with" | "ends_with" | "rfind" | "count" | "replace" =>
+                return Ty.Unknown
+            _ => return t
     # unsafe.ptr.2: `p.write(v)` takes a value of the pointee's type, so an `if` or a
     # literal argument is lowered as that, not as the pointer's own type.
     if name.starts_with("write") and not ptr_target(t).is_unknown()

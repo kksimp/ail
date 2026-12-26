@@ -64,3 +64,16 @@ fn Checker.hidden_module(mut self, recv ast.Expr, n str, at ast.Pos) bool
         "rename the {kind}, or import the module under another name: `use std.{x} as {x}_mod`",
     )
     true
+
+## The local a bare call `f(x)` in a method means, although the implicit `self` made it `self.f(x)`: a local that
+## holds a function hides the method of its name (trait.method.7, type.fn.3). The written `self.f(x)` has its two
+## names at two places, the made one at one.
+fn Checker.called_local(self, recv ast.Expr, n str, at ast.Pos) ast.Expr?
+    match recv
+        Name(s, p) =>
+            if s != "self" or p != at
+                return none
+            match local(n)?.ty
+                FnTy(_, _) => ast.Expr.Name(n, at)
+                _ => none
+        _ => none

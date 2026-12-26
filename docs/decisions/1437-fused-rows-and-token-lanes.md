@@ -49,7 +49,7 @@ same floats, slower. There is no precision choice: the fused kernels are not all
 - **A float-lane fold (group sums kept in vector floats).** Faster in C, but it changes the add order of the definition, so the
   bits would differ from the scalar path and between targets.
 - **An EVEX form for CPUs with AVX512-VNNI only, an `i8mm` form, groups of 16 bytes, Windows kernels.** Left for later; those
-  CPUs and shapes run the existing path.
+  CPUs and shapes run the existing path. (Groups of 16 bytes: see the amendment.)
 
 ## Consequences
 
@@ -61,3 +61,18 @@ program chooses; it is false on CPUs with neither AVX-VNNI nor `sdot`.
 
 The prototype is the work of the ail-llm side (kksimp/ail#1955, branch kept). Mac gate, selftest and a decode A/B against
 `AIL_ROWS4=0` run before the PR merges. `rows_u4i8_f32` (ADR 1417) is unchanged.
+
+## Amendment, 2026-12-23: groups of 16 bytes
+
+`g` 16 (32 weights a group) runs in the same kernels, one token and lanes, on x86-64 (both forms) and ARM64; it took the
+two-step path before. MLX files use such groups for all their matrices or for the experts of a mixture. A group is then one
+step on 16-byte vectors (`rows4_half`, `rows4k_chunk` with 4 steps a half), so nothing past it is read, and `block_i8_lanes`
+lays out 8 steps a group in place of 16. It takes `k` of at least 64 columns: below that the length of the lanes could not be
+told from that of `block_i8`. The floats are those of the definition, as before.
+
+Rejected: names of their own for these kernels. The size of a group is known at the call, and one compare a group chooses the
+step, so the 14 kernels and their `_a2` forms stay one set.
+
+Measured on x86-64 (cloud Xeon, AVX-VNNI, one thread, 8,960 rows of 1,536 columns, `tools/perfbench/micro/rows4.ail 8960 32`),
+fused against `AIL_ROWS4=0`: one token 564 against 1,333 us (one plane, bfloat16 scales) and 1,112 against 1,809 us (three
+planes). The same rows in groups of 64 take 357 and 619 us. ARM64 was checked for equal floats under emulation, not timed.

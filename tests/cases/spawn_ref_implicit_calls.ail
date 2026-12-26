@@ -1,0 +1,86 @@
+# own.ref.2 where a generic method is called with no call written, or through a trait: a `for`
+# loop's `next`, an operator, a type parameter's constraint. The types the method is used with
+# come from where the value was made.
+struct Box
+    n int
+
+struct Job
+    f fn() int
+
+struct Src[T]
+    v T
+    left int
+
+fn hold[U](x U) fn() int
+    || [x].len()
+
+fn Src[T].next(mut self) Job?
+    if self.left == 0
+        return none
+    self.left -= 1
+    Job(f: hold(self.v))
+
+struct Pair[T]
+    v T
+    f fn(int) int
+
+fn hold_pair[U](x U) fn(int) int
+    |n| [x].len() + n
+
+impl Add for Pair[T]
+    fn add(self, other Pair[T]) Pair[T]
+        Pair(v: self.v, f: hold_pair(self.v))
+
+trait Makes
+    fn make(self) fn(str) int
+
+struct Own[T]
+    v T
+
+fn hold_own[U](x U) fn(str) int
+    |s| [x].len() + s.len()
+
+impl Makes for Own[T]
+    fn make(self) fn(str) int
+        hold_own(self.v)
+
+trait Lists
+    fn lists(self) fn(bool) int
+
+fn hold_list[U](x U) fn(bool) int
+    |b| if b then [x].len() else 0
+
+impl Lists for List[T]
+    fn lists(self) fn(bool) int
+        hold_list(self)
+
+fn made[M Makes](m M) fn(str) int
+    m.make()
+
+fn listed[M Lists](m M) fn(bool) int
+    m.lists()
+
+fn go(j Job) int
+    (j.f)()
+
+fn call1(f fn(int) int) int
+    f(1)
+
+fn call2(f fn(str) int) int
+    f("a")
+
+fn call3(f fn(bool) int) int
+    f(true)
+
+fn main()
+    c := ref Box(n: 5)
+    for j in Src(v: c, left: 1)
+        a := spawn go(j)
+        print(a.wait() else -1)
+    p := Pair(v: c, f: |n| n)
+    b := spawn call1((p + p).f)
+    print(b.wait() else -1)
+    d := spawn call2(made(Own(v: c)))
+    print(d.wait() else -1)
+    e := spawn call3(listed([c]))
+    print(e.wait() else -1)

@@ -1,0 +1,52 @@
+# std.fs.59: `fs.hold(view, at, n)` keeps pages of a view in memory and `fs.evict` takes them out, held or not. Neither
+# changes what the view holds, and a range outside the view, an empty one and a copy (not a view) are clipped or ignored.
+# Windows holds nothing (`other`, as `fs.lock`), so the test only needs an answer there.
+fn same(b bytes, what str)
+    mut bad := 0
+    for i in 0..b.len()
+        if b[i] != (if i % 2 == 0 then 120 else 121)
+            bad += 1
+    print("{what}: {b.len()} bytes, {bad} changed")
+
+fn hold(b bytes, at int, n int)
+    fs.hold(b, at, n) else err
+        if env.get("OS") != "Windows_NT" or err.kind != Other
+            print("hold failed {err.kind}")
+
+fn main()
+    base := env.get("AIL_TEST_DIR") else
+        print("AIL_TEST_DIR is not set (the gate sets it)")
+        return
+    root := "{base}/hold"
+    # A second run in the same directory finds it there.
+    if not fs.exists(root)
+        fs.make_dir(root) else err
+            print("make_dir failed {err.kind}")
+            return
+    f := "{root}/h.bin"
+    fs.write_text(f, "xy".repeat(50000)) else return
+    b := fs.map(f) else err
+        print("failed {err.kind}")
+        return
+    hold(b, 0, 50000)
+    hold(b, 0, 50000)
+    hold(b, 90000, 1000000)
+    same(b, "held")
+    fs.evict(b, 0, 50000)
+    same(b, "evicted")
+    # Never held, partly held, outside, empty.
+    fs.evict(b, 60000, 1000000)
+    fs.evict(b, 500000, 10)
+    fs.evict(b, 0, 0)
+    fs.evict(b, -5, 10)
+    hold(b, 500000, 10)
+    hold(b, 3, -1)
+    same(b, "again")
+    fs.evict(b"copy", 0, 4)
+    hold(b"copy", 0, 4)
+    fs.drop(b, 0, b.len())
+    fs.unmap(b)
+    fs.evict(b, 0, 4096)
+    hold(b, 0, 4096)
+    again := fs.map(f) else return
+    same(again, "mapped again")

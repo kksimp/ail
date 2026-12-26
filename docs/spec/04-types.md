@@ -1858,12 +1858,12 @@ give for each row and token the same bits as the forms of `type.bytes.32` do. (1
 are, `pa ++ pb ++ pc` (`2 * rb` bytes each plane's worth of columns, `6 * rb` bytes in all: the bytes of `pack_planes`,
 `type.bytes.49`), with `cx` empty and one token; it is the same as `xt.block_i8(2 * rb)` of that. (2) `acts.block_i8_lanes(k, g, planes)`
 on `bytes`: `acts` is `t` tokens one after the other, each `planes` planes of `k` columns as they are (`planes` 1: 8-bit
-activations, with `cx` set; 3: the digit planes, `cx` empty); `k` is `2 * rb`, a multiple of `2 * g`, `g` a multiple of 32 up to
+activations, with `cx` set; 3: the digit planes, `cx` empty); `k` is `2 * rb`, at least 64 and a multiple of `2 * g`, `g` 16 or a multiple of 32 up to
 65536 (the bytes of a group), `t` 1 to 16 (1 to 8 with three planes). The result is the lanes of the `t` tokens laid out for one
 pass over the weights: its first 32 bytes are four words (a mark, `t`, `planes`, `k * 2^17 + g`); after them, for each 32 bytes
 of a row's weights and each of the 16 steps over them (four weight bytes of the chunk, the low nibbles for the first eight
 steps, the high ones after), `8 * ceil(t * planes / 8)` lanes of four bytes, the lane `l` holding the four columns those weights
-multiply in one plane of one token, or zeros. With one plane, lane `l` is token `l`; with three, the tokens go in blocks of four,
+multiply in one plane of one token, or zeros (with `g` 16, for each 16 bytes and 8 steps, four of each kind). With one plane, lane `l` is token `l`; with three, the tokens go in blocks of four,
 block `b` from lane `12 * b`, its plane `p` in the run from `12 * b + n * p` for the `n` tokens of the block (4, or those left),
 so that each plane of a block is a run of lanes. Such an `xt` goes to `rows_u4i8` with `sx`, `cx`, `xs` of `t * (rb / g)` numbers
 (`group * t + token`), and `cx` empty exactly when `planes` is 3; the weights are read once for all `t` tokens and a token's
@@ -2345,6 +2345,12 @@ and number `i` of either is `d * w`, `d` the half-precision scale of its block a
 negative, else it traps. `out.attend_f16_ml(..)` and `out.attend_q8_0_ml(..)` take the same arguments as `attend_f16` and
 `attend_q8_0` (the ALiBi slope included) and push the same `rows * hd` outputs, then `m` and `l` of each row in turn
 (`2 * rows` numbers, each an `f32` widened exactly), so a caller can merge rows computed over disjoint position ranges.
+
+`out.attend_q8_0_at(.., at)` and `out.attend_q8_0_ml_at(.., at)` take the arguments of `attend_q8_0` and one more, a
+`List[int]`: block `j` starts `at[j]` bytes into `ks[j]` and into `vs[j]`, so its key at position `16 * j + t` is at
+`ks[j][at[j] + kb + t * step..]` and its value at `vs[j][at[j] + vb + t * vstep..]`. Entries of `ks` (and of `vs`) may
+then be the same `bytes`, many blocks in one piece of memory. The numbers are `attend_q8_0`'s, bit for bit. Fewer
+offsets than blocks the last row reaches, or a negative one, traps. *(ADR 1754)*
 
 `out.attend_f32(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, vstep, scale, cap, alibi)` is the same as `attend_q8_0` over a cache of little-endian `f32` numbers, keys and values position by position: position `16 * j + t` has its key at `ks[j][kb + t * step..][..4 * hd]` and its value at `vs[j][vb + t * vstep..][..4 * hd]`; the rest is `attend_f16`'s, the same bits on every target. `vstep` must not be negative, else it traps. *(ADR 1564, ADR 1583, ADR 1598)*
 

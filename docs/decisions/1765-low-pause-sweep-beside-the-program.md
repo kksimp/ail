@@ -232,3 +232,8 @@ and after): it marks in the stop, and is not the sweep's.
 `AIL_GC_VERIFY=snapshot-poison`: a marked block pointed to an unmarked one. Until the cause is known the sweep of
 a process with threads stays in the stop, as before. The code, its table of writers and the tests stay, so the
 change that switches it on again is the one line in `gc_bg.ail` and the fix.
+
+Corrected the same day: the program that failed was built by a stale compiler, which had the new runtime but not the
+compiler half of the header fix (`gc_swap` of `rt.hdr_shared` and `rt.hdr_slow`). The gate's cache had published it
+(`tools/gate/fanout.sh build` now always rebuilds the CLI). So those failures are no sign of a second fault. The sweep
+is switched on again by a later change, once that test passes 1,000 runs on that machine with a right compiler.
