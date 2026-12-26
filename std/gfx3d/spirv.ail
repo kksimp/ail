@@ -828,6 +828,9 @@ fn mesh_fragment(
         if lamps.glassy
             m.op(59, [lamps.f_v3, lamps.glass_rgb, 7])
             m.op(59, [lamps.f_float, lamps.glass_much, 7])
+            if lamps.watery
+                for id in lamps.waterv
+                    m.op(59, [lamps.f_float, id, 7])
         m.op(59, [lamps.f_int, lamps.i, 7])
         for id in lamps.cast
             m.op(59, [lamps.f_float, id, 7])
@@ -2272,13 +2275,17 @@ struct Lamps
     ## of the block its vectors are, their type and count, and `FOAM_WHITE`,
     ## `FOAM_DRIFT`, `FOAM_FINE`, `FOAM_THREAD`, `FOAM_THICK` and
     ## `foam_share`'s 1.4, 0.3, 0.2, 0.6 and 0.0001, `FOAM_SPREAD`, 0.01, 0.7,
-    ## 0.8, 0.4 and 1 over `WATER_STEPS`.
+    ## 0.8, 0.4, `WATER_STEPS`, `WATER_FEWEST`,
+    ## `WATER_SPACING`, `WATER_LEVEL` and `WATER_DOWN`.
     ## `glass_at` is the member of the mirrored frame.
     watery bool = false
     water_at int = 0
     water_t int = 0
     water_n int = 0
     waterc List[int] = []
+    ## Variables of water's mirrored line: the place before the one where it
+    ## went behind something, that one (0 for none), and the last asked.
+    waterv List[int] = []
     glass_at int = 0
     ## Clouds (std.gfx3d.124): whether the shader has them, which member of the
     ## block they are and its type, their picture, and what they leave of the
@@ -2452,7 +2459,8 @@ fn lamp_ids(mut m Module) Lamps
         cloud_kept: m.id(),
         water_t: m.id(),
         water_n: m.id(),
-        waterc: [m.id() for _ in 0..16],
+        waterc: [m.id() for _ in 0..20],
+        waterv: [m.id() for _ in 0..3],
         glass_rgb: m.id(),
         glass_much: m.id(),
         glass_t: m.id(),
@@ -2556,7 +2564,11 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
             0.7,
             0.8,
             0.4,
-            1.0 / gfx3d.WATER_STEPS.to_float(),
+            gfx3d.WATER_STEPS.to_float(),
+            gfx3d.WATER_FEWEST.to_float(),
+            gfx3d.WATER_SPACING,
+            gfx3d.WATER_LEVEL,
+            gfx3d.WATER_DOWN,
         ].enumerate()
             m.op(43, [b.float_t, l.waterc[k], float_bits32(v)])
     if l.puddles
@@ -3442,8 +3454,15 @@ fn glass_found(
     reach := emit(mut m, 81, b.float_t, [dims, 0])
     mut worth := emit(mut m, 186, d.bool_t, [reach, b.zero])
     if l.watery
-        # It mirrors whatever its gloss, once there is a frame before.
-        sharp = b.one
+        # It mirrors whatever its gloss, once there is a frame before, unless
+        # it is looked down at.
+        sharp = emit(mut m, 131, b.float_t, [b.one, emit(mut m, 12, b.float_t, [
+            glsl,
+            49,
+            l.waterc[18],
+            l.waterc[19],
+            facing,
+        ])])
         worth = emit(mut m, 167, d.bool_t, [worth, emit(mut m, 186, d.bool_t, [
             emit(mut m, 81, b.float_t, [pond, 1]),
             l.half,
@@ -3537,13 +3556,6 @@ fn glass_found(
         emit(mut m, 129, b.float_t, [emit(mut m, 111, b.float_t, [turn]), l.half]),
         c[14],
     ])
-    mut steps := gfx3d.MIRROR_STEPS
-    mut per := c[7]
-    if l.watery
-        # Water asks at more places, the same ones in every pixel.
-        start = l.half
-        steps = gfx3d.WATER_STEPS
-        per = l.waterc[15]
     # A place counts once the line is `MIRROR_CLEAR` pixels above the
     # surface it left.
     lift := emit(mut m, 133, b.float_t, [reach, facing])
@@ -3556,11 +3568,23 @@ fn glass_found(
     mut low := b.zero
     mut high := b.zero
     mut last := b.zero
-    for i in 0..steps
+    after := m.id()
+    if l.watery
+        # Water asks at the same places in every pixel, more of them on a line
+        # that is long in the picture, and no further than it must.
+        water_walk(mut m, b, d, l, glsl, a, e, dims, curve, deeps, int2, lift, clear)
+        low = emit(mut m, 61, b.float_t, [l.waterv[0]])
+        high = emit(mut m, 61, b.float_t, [l.waterv[1]])
+        met = emit(mut m, 186, d.bool_t, [high, b.zero])
+        more := m.id()
+        m.op(247, [after, 0])
+        m.op(250, [met, more, after])
+        m.op(248, [more])
+    for i in 0..(if l.watery then 0 else gfx3d.MIRROR_STEPS)
         mut part := start
         for _ in 0..i
             part = emit(mut m, 129, b.float_t, [part, b.one])
-        part = emit(mut m, 133, b.float_t, [part, per])
+        part = emit(mut m, 133, b.float_t, [part, c[7]])
         t := emit(mut m, 133, b.float_t, [part, part])
         inside, _, gap, far := glass_at(mut m, b, d, l, glsl, a, e, t, dims, curve, deeps, int2)
         behind := emit(mut m, 167, d.bool_t, [glass_behind(mut m, b, d, l, inside, gap, far), emit(
@@ -3709,7 +3733,83 @@ fn glass_found(
         rgb = untoned(mut m, b, d, l, glsl, rgb)
     m.op(62, [l.glass_rgb, rgb])
     m.op(62, [l.glass_much, emit(mut m, 169, b.float_t, [hit, much, b.zero])])
+    if l.watery
+        m.op(249, [after])
+        m.op(248, [after])
     m.op(249, [done])
+    m.op(248, [done])
+
+## Walks water's mirrored line from `a` to `e` (std.gfx3d.120, soft.marched) to
+## the first place that lies behind what the frame shows: leaves the place
+## before it in `l.waterv[0]` and it in `l.waterv[1]`, 0 without one.
+fn water_walk(
+    mut m Module,
+    b Base,
+    d Depth,
+    l Lamps,
+    glsl int,
+    a int,
+    e int,
+    dims int,
+    curve int,
+    deeps int,
+    int2 int,
+    lift int,
+    clear int,
+)
+    c := l.waterc
+    f := b.float_t
+    # How long the line is in the picture, in its heights.
+    mut ends := List[int]()
+    for four in [a, e]
+        w := emit(mut m, 81, f, [four, 3])
+        for k in 0..2
+            ends.push(emit(mut m, 136, f, [emit(mut m, 81, f, [four, k]), w]))
+    shape := emit(mut m, 136, f, [emit(mut m, 81, f, [dims, 2]), emit(mut m, 81, f, [dims, 3])])
+    wide := emit(mut m, 133, f, [emit(mut m, 131, f, [ends[2], ends[0]]), shape])
+    tall := emit(mut m, 131, f, [ends[3], ends[1]])
+    # GLSL.std.450 Sqrt 31, Ceil 9, FClamp 43.
+    long := emit(mut m, 12, f, [glsl, 31, emit(mut m, 129, f, [
+        emit(mut m, 133, f, [wide, wide]),
+        emit(mut m, 133, f, [tall, tall]),
+    ])])
+    asked := emit(mut m, 133, f, [emit(mut m, 133, f, [long, l.half]), c[17]])
+    steps := emit(mut m, 12, f, [glsl, 43, emit(mut m, 12, f, [glsl, 9, asked]), c[16], c[15]])
+    for id in l.waterv
+        m.op(62, [id, b.zero])
+    m.op(62, [l.i, b.c0])
+    header := m.id()
+    check := m.id()
+    body := m.id()
+    step := m.id()
+    done := m.id()
+    # OpBranch 249, OpLoopMerge 246, OpBranchConditional 250.
+    m.op(249, [header])
+    m.op(248, [header])
+    m.op(246, [done, step, 0])
+    m.op(249, [check])
+    m.op(248, [check])
+    i := emit(mut m, 61, b.int_t, [l.i])
+    k := emit(mut m, 111, f, [i])
+    m.op(250, [emit(mut m, 184, d.bool_t, [k, steps]), body, done])
+    m.op(248, [body])
+    part := emit(mut m, 136, f, [emit(mut m, 129, f, [k, l.half]), steps])
+    t := emit(mut m, 133, f, [part, part])
+    inside, _, gap, far := glass_at(mut m, b, d, l, glsl, a, e, t, dims, curve, deeps, int2)
+    behind := emit(mut m, 167, d.bool_t, [glass_behind(mut m, b, d, l, inside, gap, far), emit(
+        mut m,
+        186,
+        d.bool_t,
+        [emit(mut m, 133, f, [t, lift]), emit(mut m, 133, f, [far, clear])],
+    )])
+    m.op(62, [l.waterv[1], emit(mut m, 169, f, [behind, t, b.zero])])
+    m.op(62, [l.waterv[0], emit(mut m, 61, f, [l.waterv[2]])])
+    m.op(62, [l.waterv[2], t])
+    stop := emit(mut m, 166, d.bool_t, [behind, emit(mut m, 168, d.bool_t, [inside])])
+    m.op(250, [stop, done, step])
+    m.op(248, [step])
+    m.op(62, [l.i, emit(mut m, 128, b.int_t, [i, b.c1])])
+    m.op(249, [header])
     m.op(248, [done])
 
 ## gfx3d.untoned of a color of the frame before: the light it was before the

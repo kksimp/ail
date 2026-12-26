@@ -556,7 +556,11 @@ fn shade(
             # meets it (std.gfx3d.84), in place of the surroundings.
             # Water mirrors whatever its gloss, and with ripples nothing
             # under itself (std.gfx3d.120).
-            sharp := if water.len() > 0 then 1.0 else gfx3d.mirror_sharp(material, polish, rough)
+            sharp := if water.len() > 0 then 1.0 - gfx3d.smooth_step(
+                gfx3d.WATER_LEVEL,
+                gfx3d.WATER_DOWN,
+                unit.dot(sight),
+            ) else gfx3d.mirror_sharp(material, polish, rough)
             if sharp > 0.0
                 mut back := unit.times(2.0 * unit.dot(sight)).minus(sight)
                 if level
@@ -694,7 +698,16 @@ fn marched(
     mut met := false
     mut gone := false
     mut last := 0.0
-    steps := if now.len() > 0 then gfx3d.WATER_STEPS else gfx3d.MIRROR_STEPS
+    mut steps := gfx3d.MIRROR_STEPS
+    if now.len() > 0
+        wide := (e.0 / e.3 - a.0 / a.3) * 0.5 * seen[18] / seen[19]
+        tall := (e.1 / e.3 - a.1 / a.3) * 0.5
+        span := (wide * wide + tall * tall).sqrt() * gfx3d.WATER_SPACING
+        steps = span
+            .ceil()
+            .max(gfx3d.WATER_FEWEST.to_float())
+            .min(gfx3d.WATER_STEPS.to_float())
+            .to_int()
     first := if now.len() > 0 then 0.5 else start
     for i in 0..steps
         part := (i.to_float() + first) / steps.to_float()
