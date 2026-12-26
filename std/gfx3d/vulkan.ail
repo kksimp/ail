@@ -403,6 +403,9 @@ struct LitSet
     ## see-through, layered, bent solid, bent see-through, then four for each
     ## shader as `Vulkan.painted` has them.
     pipes List[int]
+    ## Whether a frame was drawn with them yet: a driver may finish a pipeline
+    ## at its first draw (`AIL_3D_SLOW_MS` reports it).
+    drawn bool = false
 
 ## What ambient occlusion needs (std.gfx3d.45), made for the first frame that
 ## asks for it. Between the solid items and the rest of the frame it takes
@@ -664,6 +667,15 @@ pub struct Vulkan
     slow_pause int = 0
     slow_runs int = 0
     slow_backs int = 0
+    ## For the same report: the pipelines of effects made in this frame, the
+    ## effects the frame before was drawn with, and how many lamps cast shadows
+    ## and how many squares the sun's shadow map had in it.
+    slow_pipes int = 0
+    slow_mask int = -1
+    slow_cast int = 0
+    slow_cast_was int = 0
+    slow_squares int = 0
+    slow_squares_was int = 0
     ## What the renderer spent on its own copy of the scene before `present`.
     pub slow_live int = 0
     ## The particles' pipelines and records, made for the first frame with any
@@ -750,6 +762,8 @@ pub struct Vulkan
     back_regions_bytes int = 0
     cut_color int = 0
     cut_color_mask int = -1
+    ## The color pipeline of each set of effects met so far, one in `pipes`.
+    cut_kept List[LitSet] = []
     cut_first int = -1
     ## Whether the cut-outs' exact depth is drawn again after their colors
     ## (`Kind.CutAfter`): 1 always, 0 never (`AIL_3D_CUT_EXACT`), -1 when the
@@ -990,10 +1004,34 @@ fn device_block(device int, physical int, size int, usage int) int ! VulkanError
         check(vkBindBufferMemory(device, buffer, memory, 0), "vkBindBufferMemory")?
     buffer
 
+## Pipelines made by this program so far and the nanoseconds they took, for
+## `pipelines_made`.
+PIPES := Atomic(0)
+PIPES_NS := Atomic(0)
+
+fn pipe_made(began int)
+    PIPES.add(1)
+    PIPES_NS.add(time.mono_ns() - began)
+
+## How many pipelines Vulkan was asked for so far, and the milliseconds that
+## took: a program that reads it around a frame sees whether the frame waited
+## for one (std.gfx3d.63).
+pub fn pipelines_made()(int, float)
+    (PIPES.load(), PIPES_NS.load().to_float() / 1000000.0)
+
+## `AIL_3D_COLD` as `open` read it: drawing reads no environment, so that a
+## program need not allow it (eff.cap.1).
+COLD := Atomic(0)
+
 fn shader(device int, words List[int]) int ! VulkanError
     code := rec(words.len() * 4)
     for i in 0..words.len()
         u32_at(code, i * 4, words[i])
+    # A number in the header's generator word changes nothing but the bytes,
+    # so a driver's store of built shaders misses.
+    cold := COLD.load()
+    if cold != 0 and words.len() > 2
+        u32_at(code, 8, cold & 0xffff)
     # VkShaderModuleCreateInfo.
     a := info(16, 40)
     i64_at(a, 24, words.len() * 4)
@@ -1320,7 +1358,9 @@ fn make_pipeline(
     u32_at(a, 136, 0xFFFFFFFF)
     cell := rec(8)
     unsafe
+        began := time.mono_ns()
         check(vkCreateGraphicsPipelines(device, 0, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
+        pipe_made(began)
     take(cell)
 
 ## What particles are drawn with: one pipeline that lays them over what is
@@ -1403,7 +1443,9 @@ fn make_particle_pipeline(device int, layout int, render_pass int, add bool) int
     u32_at(a, 136, 0xFFFFFFFF)
     cell := rec(8)
     unsafe
+        began := time.mono_ns()
         check(vkCreateGraphicsPipelines(device, 0, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
+        pipe_made(began)
         vkDestroyShaderModule(device, vs, 0)
         vkDestroyShaderModule(device, fs_module, 0)
     for r in [
@@ -1426,18 +1468,26 @@ fn make_particle_pipeline(device int, layout int, render_pass int, add bool) int
         release(r)
     take(cell)
 
+## The particles' pipelines, made when first needed.
+fn Vulkan.sparks_ready(mut self) Flakes ! VulkanError
+    if held := self.flakes
+        return held
+    made := Flakes(
+        over: make_particle_pipeline(self.device, self.layout, self.render_pass, false)?,
+        add: make_particle_pipeline(self.device, self.layout, self.render_pass, true)?,
+        records: none,
+        size: 0,
+    )
+    self.flakes = made
+    made
+
 ## Copies the frame's particle records to a buffer the GPU reads.
 fn Vulkan.hold_sparks(mut self, scene gfx3d.Scene) ! VulkanError
     records, groups := scene.sparks()
     self.groups = groups
     if groups.len() == 0
         return
-    mut flakes := self.flakes else Flakes(
-        over: make_particle_pipeline(self.device, self.layout, self.render_pass, false)?,
-        add: make_particle_pipeline(self.device, self.layout, self.render_pass, true)?,
-        records: none,
-        size: 0,
-    )
+    mut flakes := self.sparks_ready()?
     if records.len() > flakes.size
         if old := flakes.records
             unsafe
@@ -1513,7 +1563,9 @@ fn make_overlay_pipeline(
     u32_at(a, 136, 0xFFFFFFFF)
     cell := rec(8)
     unsafe
+        began := time.mono_ns()
         check(vkCreateGraphicsPipelines(device, 0, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
+        pipe_made(began)
     # A window makes this pipeline anew at each size, so nothing may be left.
     unsafe
         vkDestroyShaderModule(device, vs, 0)
@@ -1632,11 +1684,38 @@ fn Vulkan.slow_report(mut self, meshes_before int)
         for k in 0..names.len()
             line = "{line}, {names[k]} {ms(self.marks[k], self.marks[k + 1])}"
         line = "{line}; collector runs {stats["collections"] - self.slow_runs}, pauses {(stats["pause_us"] - self.slow_pause).to_float() / 1000.0:.2}, reading it {ms(last, read)}; new meshes {self.loaded.len() - meshes_before}, reversed triangle lists made {self.slow_backs}"
+        line = "{line}; {self.slow_effects()}"
         io.eprint(line)
     self.slow_runs = stats["collections"]
     self.slow_pause = stats["pause_us"]
     self.slow_backs = 0
+    self.slow_pipes = 0
+    self.slow_mask = if self.lit_now >= 0 then self.lit_sets[self.lit_now].mask else 0
+    if self.lit_now >= 0
+        self.lit_sets[self.lit_now].drawn = true
+    if self.lit_bare >= 0
+        self.lit_sets[self.lit_bare].drawn = true
+    self.slow_cast_was = self.slow_cast
+    self.slow_squares_was = self.slow_squares
     self.slow_end = time.mono_ns()
+
+## What of a slow frame may have made the GPU or its driver slow, for
+## `slow_report`: the effects it was drawn with and whether a frame was drawn
+## with their pipelines before, the pipelines made in it, the lamps that cast
+## and the squares of the sun's shadow map against the frame before, and the
+## GPU's time for each pass (off screen of this frame, in a window of the frame
+## before, which is the last one measured).
+fn Vulkan.slow_effects(self) str
+    mask := if self.lit_now >= 0 then self.lit_sets[self.lit_now].mask else 0
+    mut first := false
+    if self.lit_now >= 0 and not self.lit_sets[self.lit_now].drawn
+        first = true
+    if self.lit_bare >= 0 and not self.lit_sets[self.lit_bare].drawn
+        first = true
+    mut line := "effects {mask} (the frame before {self.slow_mask}), first frame drawn with their pipelines {first}, sets of effects {self.lit_sets.len()}, pipelines of effects made {self.slow_pipes}, lamps casting {self.slow_cast} (before {self.slow_cast_was}), squares of the sun's shadow map {self.slow_squares} (before {self.slow_squares_was})"
+    if t := self.timings
+        line = "{line}, gpu {t.gpu_ms else 0.0:.2}: shadows {t.shadows_ms else 0.0:.2}, opaque {t.opaque_ms else 0.0:.2}, see-through {t.see_through_ms else 0.0:.2}, copy {t.copy_ms else 0.0:.2}"
+    line
 
 ## The milliseconds from `from` to `to`, two readings of `time.mono_ns`, as text.
 fn ms(from int, to int) str
@@ -1678,6 +1757,7 @@ fn Vulkan.measured(self, cpu_ms float) gfx3d.Timings ! VulkanError
 pub fn open() Vulkan ! VulkanError
     if not loader_present()
         return VulkanError(why: "std.gfx3d.10: no Vulkan loader (libvulkan.so.1, vulkan-1.dll)")
+    COLD.store((env.get("AIL_3D_COLD") else "").to_int() else 0)
     # VkApplicationInfo asks for Vulkan 1.1.
     app := info(0, 48)
     u32_at(app, 44, 0x00401000)
@@ -1949,7 +2029,8 @@ fn Vulkan.drop_glass(mut self)
 ## A window's overlay drawn over the finished frame, after the copy for
 ## mirroring was taken, so that the next frame mirrors none of it.
 fn Vulkan.overlay_last(mut self, target Target) ! VulkanError
-    mut shown := self.window else return
+    if self.window == none
+        return
     w := target.w
     h := target.h
     if self.glass_pass == 0
@@ -1960,14 +2041,7 @@ fn Vulkan.overlay_last(mut self, target Target) ! VulkanError
                 vkDestroyFramebuffer(self.device, self.glass_over, 0)
         self.glass_over = self.flat_frame(self.glass_pass, target.views[1], w, h)?
         self.glass_seen = target.views[1]
-    if shown.flat_pipeline == 0
-        shown.flat_pipeline = make_overlay_pipeline(
-            self.device,
-            shown.layout,
-            self.glass_pass,
-            one_sample: true,
-        )?
-        self.window = shown
+    self.overlay_ready(self.glass_pass)?
     cb := self.command
     flat := info(43, 64)
     u32_at(flat, 40, w)
@@ -3231,6 +3305,7 @@ fn Vulkan.build_lit(mut self, at int, most int) bool ! VulkanError
                 extras: mask,
             )?,
         )
+        self.slow_pipes += 1
         left -= 1
     self.lit_sets[at].pipes.len() >= wanted
 
@@ -3413,63 +3488,123 @@ fn Vulkan.choose_lit(mut self, scene gfx3d.Scene) ! VulkanError
         self.lit_now = at
         self.lit_bare = bare
         if bare_mask != mask and mask != self.cut_color_mask
-            # One more pipeline, in a frame of its own.
-            made := self.shading()?
-            if self.cut_color != 0
-                unsafe
-                    vkDestroyPipeline(self.device, self.cut_color, 0)
-            self.cut_color = 0
-            self.cut_color_mask = -1
-            if self.cut_depth == 0
-                self.cut_depth = make_pipeline(
-                    self.device,
-                    made.layout,
-                    self.render_pass,
-                    Kind.CutDepth,
-                    true,
-                    lit: true,
-                    glows: self.glows,
-                )?
-            if self.cut_after == 0
-                self.cut_after = make_pipeline(
-                    self.device,
-                    made.layout,
-                    self.render_pass,
-                    Kind.CutAfter,
-                    true,
-                    lit: true,
-                    glows: self.glows,
-                )?
-            self.cut_color = make_pipeline(
-                self.device,
-                made.layout,
-                self.render_pass,
-                Kind.CutColor,
-                true,
-                lit: true,
-                glows: self.glows,
-                extras: mask,
-            )?
-            self.cut_color_mask = mask
+            self.cut_ready_for(mask)?
         return
     full := self.lit_set(LIT_FULL)
     _ := self.build_lit(full, 1000000)?
     self.lit_now = full
     self.lit_bare = full
 
-## Makes now everything a `w` by `h` frame of `scene` would make at its first
-## frame: the target, the passes over the frame and the lamps' pipelines for
-## the effects it uses.
+## The pipelines that draw cut-outs behind their own depth, for the set of
+## effects `mask`: the two of the depth once, and one of the color for each
+## set, kept, so that a set met again or prepared ahead makes none in play.
+fn Vulkan.cut_ready_for(mut self, mask int) ! VulkanError
+    made := self.shading()?
+    if self.cut_depth == 0
+        self.slow_pipes += 1
+        self.cut_depth = make_pipeline(
+            self.device,
+            made.layout,
+            self.render_pass,
+            Kind.CutDepth,
+            true,
+            lit: true,
+            glows: self.glows,
+        )?
+    if self.cut_after == 0
+        self.slow_pipes += 1
+        self.cut_after = make_pipeline(
+            self.device,
+            made.layout,
+            self.render_pass,
+            Kind.CutAfter,
+            true,
+            lit: true,
+            glows: self.glows,
+        )?
+    for k in 0..self.cut_kept.len()
+        if self.cut_kept[k].mask == mask
+            self.cut_color = self.cut_kept[k].pipes[0]
+            self.cut_color_mask = mask
+            return
+    self.slow_pipes += 1
+    color := make_pipeline(
+        self.device,
+        made.layout,
+        self.render_pass,
+        Kind.CutColor,
+        true,
+        lit: true,
+        glows: self.glows,
+        extras: mask,
+    )?
+    self.cut_kept.push(LitSet(mask: mask, pipes: [color]))
+    self.cut_color = color
+    self.cut_color_mask = mask
+
+## Makes the window overlay's pipeline for a frame of one sample, which a pass
+## over the frame leaves (std.gfx3d.70), when there is a window and it has
+## none yet. `pass` is that pass's own for the overlay; all of them agree.
+fn Vulkan.overlay_ready(mut self, pass int) ! VulkanError
+    mut shown := self.window else return
+    if shown.flat_pipeline == 0
+        shown.flat_pipeline = make_overlay_pipeline(
+            self.device,
+            shown.layout,
+            pass,
+            one_sample: true,
+        )?
+        self.window = shown
+
+## Makes the passes over the finished frame that `scene` asks for: depth of
+## field, smoothing, motion blur and colour grading.
+fn Vulkan.passes_ready(mut self, scene gfx3d.Scene, target Target) ! VulkanError
+    if scene.focus_block(target.w, target.h) != none
+        made := self.focused(target)?
+        self.overlay_ready(made.over_pass)?
+    if scene.smoothing != none
+        made := self.settling(target)?
+        self.overlay_ready(made.over_pass)?
+    if scene.motion != none
+        # It has nothing to go by before a second frame, so `post` leaves
+        # out the depths it reads.
+        _ := self.creased(target, scene.occlusion_half())?
+        made := self.focused(target, moving: true)?
+        self.overlay_ready(made.over_pass)?
+    if scene.look_block(target.w, target.h) != none
+        made := self.looked(target)?
+        self.overlay_ready(made.over_pass)?
+    if scene.mirror_frame != none and self.window != none
+        if self.glass_pass == 0
+            self.glass_pass = make_flat_pass(self.device, 37, 1, 6, 6)?
+        self.overlay_ready(self.glass_pass)?
+
+## Makes now everything the first `w` by `h` frames of `scene` would make: the
+## target, the passes over the frame, the particles' pipelines and the lamps'
+## for the effects it uses.
 pub fn Vulkan.prepare(mut self, scene gfx3d.Scene, w int, h int) ! VulkanError
     if w <= 0 or h <= 0
         return VulkanError(why: "a picture needs a positive size")
+    # A frame under way may read what another size takes the place of.
+    self.finish()?
     target := self.sized(w, h)?
     _ := self.post(scene, target)?
+    self.passes_ready(scene, target)?
+    if scene.particles.len() > 0
+        _ := self.sparks_ready()?
     mask := scene.lit_extras()
-    if mask != 0 or scene.needs_lamps() or scene.light.shadows
+    if mask != 0
+        or scene.needs_lamps()
+        or scene.light.shadows
+        or scene.items.any(|item| item.pose.len() > 0)
         _ := self.build_lit(self.lit_set(LIT_FULL), 1000000)?
     if mask != 0
         _ := self.build_lit(self.lit_set(mask), 1000000)?
+        bare := mask - (mask & gfx3d.EXTRA_CUTOUTS)
+        if bare != mask
+            if bare != 0
+                _ := self.build_lit(self.lit_set(bare), 1000000)?
+            self.cut_ready_for(mask)?
 
 ## Writes the frame's block.
 fn Vulkan.set_lamps(
@@ -4398,6 +4533,8 @@ pub fn Vulkan.draw(
     self.mark()
     lm := self.light_of(meshes, scene, self.places, self.places.reach)
     squares := self.squares_of(meshes, scene, lm, self.places, self.places.reach)
+    self.slow_squares = squares.len()
+    self.slow_cast = scene.lamp_shadows()
     c2 := time.mono_ns()
     self.mark()
     self.lamps_now = scene.lamps_in_order()
@@ -4629,7 +4766,9 @@ fn make_flat_pipeline(
     u32_at(a, 136, 0xFFFFFFFF)
     cell := rec(8)
     unsafe
+        began := time.mono_ns()
         check(vkCreateGraphicsPipelines(device, 0, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
+        pipe_made(began)
         vkDestroyShaderModule(device, vs, 0)
         vkDestroyShaderModule(device, fs_module, 0)
     for r in [
@@ -5530,16 +5669,8 @@ fn Vulkan.settle_frame(
     self.transition(was_deep, 7, 5, 0x1000, 0x20, 0x1000, 0x80)
     self.transition(now_deep, 6, 5, 0x800, 0x20, 0x1000, 0x80)
     if over
-        if win := self.window
-            mut shown := win
-            if shown.flat_pipeline == 0
-                shown.flat_pipeline = make_overlay_pipeline(
-                    self.device,
-                    shown.layout,
-                    made.over_pass,
-                    one_sample: true,
-                )?
-                self.window = shown
+        self.overlay_ready(made.over_pass)?
+        if self.window != none
             unsafe
                 vkCmdSetViewport(cb, 0, 1, viewport)
                 vkCmdSetScissor(cb, 0, 1, scissor)
@@ -5777,16 +5908,8 @@ fn Vulkan.look_frame(mut self, scene gfx3d.Scene, target Target, over bool) ! Vu
         vkCmdBlitImage(cb, made.picture[0], 6, frame, 7, 1, blit, 0)
     self.transition(frame, 7, 6, 0x1000, 0x800, 0x1000, 0x1000)
     if over
-        if win := self.window
-            mut shown := win
-            if shown.flat_pipeline == 0
-                shown.flat_pipeline = make_overlay_pipeline(
-                    self.device,
-                    shown.layout,
-                    made.over_pass,
-                    one_sample: true,
-                )?
-                self.window = shown
+        self.overlay_ready(made.over_pass)?
+        if self.window != none
             unsafe
                 vkCmdSetViewport(cb, 0, 1, viewport)
                 vkCmdSetScissor(cb, 0, 1, scissor)
@@ -5999,16 +6122,8 @@ fn Vulkan.lens_frame(
         vkCmdBlitImage(cb, made.picture[0], 6, frame, 7, 1, blit, 0)
     self.transition(frame, 7, 6, 0x1000, 0x800, 0x1000, 0x1000)
     if over
-        if win := self.window
-            mut shown := win
-            if shown.flat_pipeline == 0
-                shown.flat_pipeline = make_overlay_pipeline(
-                    self.device,
-                    shown.layout,
-                    made.over_pass,
-                    one_sample: true,
-                )?
-                self.window = shown
+        self.overlay_ready(made.over_pass)?
+        if self.window != none
             unsafe
                 vkCmdSetViewport(cb, 0, 1, viewport)
                 vkCmdSetScissor(cb, 0, 1, scissor)
@@ -6667,6 +6782,8 @@ pub fn Vulkan.present(
     self.mark()
     lm := self.light_of(meshes, scene, self.places, self.places.reach)
     squares := self.squares_of(meshes, scene, lm, self.places, self.places.reach)
+    self.slow_squares = squares.len()
+    self.slow_cast = scene.lamp_shadows()
     self.mark()
     self.lamps_now = scene.lamps_in_order()
     self.uses_now = scene.item_uses()
