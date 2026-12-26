@@ -7,7 +7,9 @@
 ## Frames are drawn for SETTLE milliseconds and at least WARM of them before the
 ## FRAMES that count, so that the pictures are all on the card, the work of
 ## making them is over and the card is at its clock. The counted frames that
-## took twice the middle or more are printed one by one.
+## took twice the middle or more are printed one by one, and of the frames held
+## back, how many took so long and when the last of them was. The counted
+## frames walk the same path on every run.
 ##
 ## SIDE is the pictures' width and height, 1024 by default. With `packed` they
 ## are BC7 and BC5. With `ahead`, on a Mac, frames overlap as in a window.
@@ -111,6 +113,8 @@ fn main() ! render.RenderError
     mut gpus := List[float]()
     mut walls := List[float]()
     mut held_back := List[float]()
+    # When each held-back frame ended, in milliseconds from the first.
+    mut held_at := List[float]()
     mut slow := List[str]()
     unsafe
         dst := mem.alloc(w * h * 4, 0.to_u8())
@@ -120,7 +124,9 @@ fn main() ! render.RenderError
         mut cards := List[float]()
         mut others := List[str]()
         while walls.len() < frames
-            t := f.to_float() * 0.02
+            # Once settled the camera starts again, so that the last frame is
+            # the same however many were held back.
+            t := (if settled then walls.len() else f).to_float() * 0.02
             eye := gfx3d.v3(3.0 * t.sin(), 6.0, 8.0 + 2.0 * t.cos())
             scene.camera = gfx3d.camera(
                 eye,
@@ -138,6 +144,7 @@ fn main() ! render.RenderError
                 or (f >= WARM and (time.mono_ns() - begun).to_float() / 1000000.0 >= SETTLE)
             if not settled
                 held_back.push(took)
+                held_at.push((time.mono_ns() - begun).to_float() / 1000000.0)
             else
                 walls.push(took)
                 if times := r.timings()
@@ -161,6 +168,14 @@ fn main() ! render.RenderError
             if took >= 2.0 * middle
                 twice += 1
         print("held back {held_back.len()} frames, the first of them {if held_back.len() > 0 then held_back[0] else 0.0:.1} ms, their slowest after it {ranked(held_back.slice(1), 1.0):.1} ms")
+        # The first frame puts the pictures on the card and is left out.
+        mut late := 0
+        mut last := 0
+        for k, took in held_back.enumerate()
+            if k > 0 and took >= 2.0 * middle
+                late += 1
+                last = k
+        print("held-back frames of twice the middle or more, the first frame aside: {late}{if late > 0 then ", the last of them frame {last}, {held_at[last]:.0} ms after the start" else ""}")
         for line in slow
             print(line)
         print("frames of twice the middle or more: {twice} of {walls.len()}")
