@@ -35,8 +35,13 @@ blades, so any `density` over that was the same field.)
   within 16 units is drawn as quarters and those within 8 as quarters again,
   each culled and thinned by its own distance, with the same blades as the
   whole. The first blades of any count are spread evenly over the parts.
-- **Nine points within 8 units, not 12.** Side by side the difference does
-  not show in a dense field.
+- **Nine points within 5 units and three from 15 on** (they were 12 and 40).
+  Side by side at 1080p the pictures cannot be told apart (blocks of 4 by 4
+  pixels differ by 0.3 of 255 levels); it is a fifth of the points, and on an
+  RTX 3070 points are the larger part of what grass costs.
+- **The nearest squares are sent first,** along every line of sight, so a
+  card can leave out what they hide, and the sides of the view are worked
+  out once a frame: half the program's time for choosing squares.
 - **`tufts` is 0.3 by default**; 0.6 and more is for dry, rough places.
 - **A square holds up to 262,144 blades**, 4096 a square unit. Their places
   no longer repeat after 65,536.
@@ -53,7 +58,7 @@ and 90 units from its middle:
 | field | 5 | 30 | 90 |
 |---|---|---|---|
 | 450 as before | 638,000 / 3.50 M | 661,000 / 3.60 M | 714,000 / 4.07 M |
-| 1200, this decision | 632,000 / 3.37 M | 641,000 / 3.30 M | 634,000 / 3.25 M |
+| 1200, this decision | 632,000 / 2.66 M | 641,000 / 2.65 M | 634,000 / 2.63 M |
 
 The Vulkan shader draws the CPU renderer's picture (`tools/job3d/gpu.ail`,
 0 of 256 blocks differ).
