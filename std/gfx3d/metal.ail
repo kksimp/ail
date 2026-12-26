@@ -969,6 +969,55 @@ SHADERS := """
         c.a *= saturate(3.0 * min(in.along, 1.0 - in.along));
         return c;
     }
+    // Rings where the rain lands (std.gfx3d.121), as gfx3d.rain_splash.
+    struct Splashed \{ float4 pos [[position]]; float4 color [[flat]]; float2 uv; };
+    vertex Splashed splash_v(uint vid [[vertex_id]], uint iid [[instance_id]],
+                             constant float* b [[buffer(0)]],
+                             depth2d<float> map [[texture(0)]]) \{
+        Splashed o;
+        o.pos = float4(0.0, 0.0, -1.0, 1.0);
+        o.color = float4(0.0);
+        o.uv = float2(0.0);
+        float later = b[98] + float(iid * 1640531527u) / 4294967296.0;
+        uint turn = uint(b[97]) + uint(floor(later));
+        float age = later - floor(later);
+        float cx = b[16] - 10.0;
+        float cz = b[18] - 10.0;
+        float ux = float(iid * 3518319155u + turn * 2654435761u) / 4294967296.0 - cx / 20.0;
+        float uz = float(iid * 2360945575u + turn * 1181783497u) / 4294967296.0 - cz / 20.0;
+        float x = cx + (ux - floor(ux)) * 20.0;
+        float z = cz + (uz - floor(uz)) * 20.0;
+        float tx = x * b[44] + b[46];
+        float ty = z * b[45] + b[47];
+        if (!(b[55] > 0.0
+              && tx >= b[48] + 6.0 && tx <= b[50] - 5.0
+              && ty >= b[49] + 6.0 && ty <= b[51] - 5.0)) return o;
+        float deep = map.read(uint2(uint(tx), uint(ty)));
+        float y = (deep - b[53]) / b[52];
+        float flat = length(float2(x - b[16], z - b[18]));
+        float alpha = 1.4 * b[43] * (1.0 - age) * saturate(10.0 - flat)
+            * saturate((b[96] - float(iid)) / 16.0);
+        if (!(deep < 1.0 && abs(y - b[17]) <= 14.0 && alpha > 0.0)) return o;
+        float radius = 0.09 * (0.25 + 0.75 * age);
+        float2 uv = float2((vid & 1) == 1 ? 1.0 : -1.0, vid >= 2 ? 1.0 : -1.0);
+        float3 p = float3(x + uv.x * radius, y + 0.01, z + uv.y * radius);
+        float4 cx4 = float4(b[0], b[1], b[2], b[3]);
+        float4 cy4 = float4(b[4], b[5], b[6], b[7]);
+        float4 cz4 = float4(b[8], b[9], b[10], b[11]);
+        float4 cw4 = float4(b[12], b[13], b[14], b[15]);
+        o.pos = cx4 * p.x + cy4 * p.y + cz4 * p.z + cw4;
+        float3 rgb = clamp(float3(b[40], b[41], b[42]) * float3(0.7, 0.75, 0.82) + float3(0.12, 0.13, 0.15),
+                           float3(0.0), float3(1.0));
+        if (b[63] > 0.5) rgb = rgb.bgr;
+        o.color = float4(rgb, alpha);
+        o.uv = uv;
+        return o;
+    }
+    fragment float4 splash_f(Splashed in [[stage_in]]) \{
+        float4 c = in.color;
+        c.a *= max(1.0 - abs(length(in.uv) - 0.75) * 4.0, 0.0);
+        return c;
+    }
     vertex float4 back_v(uint vid [[vertex_id]]) \{
         float2 q = float2((vid << 1) & 2, vid & 2);
         return float4(q * 2.0 - 1.0, 0.0, 1.0);
@@ -1731,6 +1780,8 @@ pub struct Metal
     ## The rain's pipeline (std.gfx3d.116), made for the first frame with any,
     ## or by `prepare`.
     shower int
+    ## The splashes' (std.gfx3d.121), made with it.
+    ringer int
     flakes int
     flake_bytes int
     ## The joint matrices of a frame's bent items, and the buffer's size.
@@ -2396,6 +2447,7 @@ pub fn open() Metal ! MetalError
         flake_add: 0,
         flakes: 0,
         shower: 0,
+        ringer: 0,
         flake_bytes: 0,
         map_pso: 0,
         map_cut_pso: 0,
@@ -3438,6 +3490,7 @@ pub fn Metal.prepare(mut self, scene gfx3d.Scene, w int, h int) ! MetalError
     self.resize(w, h)?
     if scene.rain > 0.0 and self.shower == 0
         self.shower = rain_pipeline(self.device, self.library)?
+        self.ringer = blended_pipeline(self.device, self.library, "splash_v", "splash_f", false)?
     mask := scene.lit_extras() & FX_TOLD
     if mask != FX_TOLD
         _ := self.build_lit(self.lit_set(mask), 1000000)?
@@ -4609,6 +4662,7 @@ fn Metal.run(
     self.hold_sparks(records)?
     if scene.rain_drops() > 0 and self.shower == 0
         self.shower = rain_pipeline(self.device, self.library)?
+        self.ringer = blended_pipeline(self.device, self.library, "splash_v", "splash_f", false)?
     c3 := time.mono_ns()
     lm := if shadows then scene.light_matrix(
         meshes,
@@ -4813,6 +4867,12 @@ fn Metal.run(
             msg4(enc, "drawPrimitives:vertexStart:vertexCount:instanceCount:", 4, 0, 4, streaks)
             draws += 1
             indices += 6 * streaks
+            rings := scene.splash_count()
+            if rings > 0
+                msg1(enc, "setRenderPipelineState:", self.ringer)
+                msg4(enc, "drawPrimitives:vertexStart:vertexCount:instanceCount:", 4, 0, 4, rings)
+                draws += 1
+                indices += 6 * rings
         if groups.len() > 0
             right, up := scene.camera.axes()
             facing := pool_take(self.spare, 32)

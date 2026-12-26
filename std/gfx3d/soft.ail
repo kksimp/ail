@@ -1874,6 +1874,7 @@ pub fn draw_deep(
     if block := hazes
         glow_air(mut px, depth, block, scene, w, h, light, map)
     shower(mut px, depth, scene, w, h, seen, map)
+    splashed(mut px, depth, scene, w, h, seen, map)
     sparkle(mut px, depth, scene, textures, w, h, seen)
     if block := scene.bloom_block(w, h)
         glow(mut px, block, w, h)
@@ -1926,6 +1927,63 @@ fn shower(
                     continue
                 for k, c in color.enumerate()
                     px[at * 4 + k] = mix(c, px[at * 4 + k], drop.alpha * gfx3d.rain_along(t))
+
+## Draws the rings where the rain lands (std.gfx3d.121), each a disk flat on
+## what it lands on.
+fn splashed(
+    mut px List[u8],
+    depth List[float],
+    scene gfx3d.Scene,
+    w int,
+    h int,
+    seen gfx3d.Mat4,
+    map List[float],
+)
+    count := scene.splash_count()
+    if count == 0 or map.len() == 0
+        return
+    block := scene.rain_block(seen, w, h)
+    m := seen.m
+    for i in 0..count
+        ring := gfx3d.rain_splash(block, i, map) else continue
+        p := ring.at
+        r := ring.radius
+        # The middle and the ends of two radii, on the screen.
+        mut ends := List[(float, float, float)]()
+        for dx, dz in [(0.0, 0.0), (r, 0.0), (0.0, r)]
+            x := p.x + dx
+            z := p.z + dz
+            over := m[3] * x + m[7] * p.y + m[11] * z + m[15]
+            if not (over > 0.05)
+                break
+            ends.push((((m[0] * x + m[4] * p.y + m[8] * z + m[12]) / over + 1.0) * 0.5 * w.to_float(), (1.0 - (m[1] * x + m[5] * p.y + m[9] * z + m[13]) / over) * 0.5 * h.to_float(), (m[2] * x + m[6] * p.y + m[10] * z + m[14]) / over))
+        if ends.len() != 3 or ends[0].2 < 0.0
+            continue
+        mid := ends[0]
+        ax := ends[1].0 - mid.0
+        ay := ends[1].1 - mid.1
+        bx := ends[2].0 - mid.0
+        by := ends[2].1 - mid.1
+        turned := ax * by - ay * bx
+        if not (turned.abs() > 1.0e-9)
+            continue
+        wide := ax.abs() + bx.abs()
+        tall := ay.abs() + by.abs()
+        color := [byte_of(ring.color.x), byte_of(ring.color.y), byte_of(ring.color.z)]
+        for y in pixel(mid.1 - tall, h)..pixel(mid.1 + tall + 1.0, h)
+            for x in pixel(mid.0 - wide, w)..pixel(mid.0 + wide + 1.0, w)
+                qx := x.to_float() + 0.5 - mid.0
+                qy := y.to_float() + 0.5 - mid.1
+                u := (qx * by - qy * bx) / turned
+                v := (ax * qy - ay * qx) / turned
+                share := gfx3d.splash_ring((u * u + v * v).sqrt())
+                if not (share > 0.0)
+                    continue
+                at := y * w + x
+                if mid.2 + u * (ends[1].2 - mid.2) + v * (ends[2].2 - mid.2) >= depth[at]
+                    continue
+                for k, c in color.enumerate()
+                    px[at * 4 + k] = mix(c, px[at * 4 + k], ring.alpha * share)
 
 ## Draws the scene's particles over the items (std.gfx3d.40): each a rectangle
 ## on the screen at one depth, hidden by what is nearer and hiding nothing.

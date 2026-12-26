@@ -1049,6 +1049,9 @@ pub struct Scene
     pub rain_lean float = 0.25
     ## A streak's width in pixels of the picture, at any distance.
     pub rain_width float = 1.2
+    ## Rings where the rain lands, 0 for none to 1 (std.gfx3d.121). They need
+    ## `rain_cover`, which says how high the ground is.
+    pub splashes float = 0.0
     ## How that wind gusts: how fast, how far apart, and how much of the push
     ## comes and goes (std.gfx3d.42); `none` is `Gusts()`.
     pub gusts Gusts? = none
@@ -4556,8 +4559,14 @@ pub RAIN_SHUTTER := 0.06
 pub RAIN_ALPHA := 0.42
 ## The most lamps that light the rain: the first of `lamps_in_order`.
 pub RAIN_LAMPS := 4
+## The splashes around the eye at `rain` and `splashes` 1, how far off they
+## are, the seconds one lasts and the radius it grows to.
+pub SPLASHES := 800
+pub SPLASH_REACH := 10.0
+pub SPLASH_LIFE := 0.18
+pub SPLASH_SIZE := 0.09
 ## The floats of the rain's block (`Scene.rain_block`).
-pub RAIN_FLOATS := 96
+pub RAIN_FLOATS := 100
 
 ## How many streaks are drawn.
 pub fn Scene.rain_drops(self) int
@@ -4640,6 +4649,12 @@ pub fn Scene.rain_block(self, seen Mat4, w int, h int, flip bool = false) List[f
         haze := part_of(fog.color)
         for i, v in [fog.density, fog.start, fog.falloff, haze.x, haze.y, haze.z].enumerate()
             out[57 + i] = v
+    out[96] = self.splash_count().to_float()
+    # The splashes' turn, folded to stay exact in a GPU's 32 bits, and how far
+    # into it the clock is.
+    beat := self.time / SPLASH_LIFE
+    out[97] = folded(beat.floor(), 4096.0)
+    out[98] = wrapped(beat)
     lamps := self.lamps_in_order()
     count := lamps.len().min(RAIN_LAMPS)
     out[56] = count.to_float()
@@ -4657,6 +4672,74 @@ pub fn Scene.rain_block(self, seen Mat4, w int, h int, flip bool = false) List[f
         ].enumerate()
             out[64 + k * 8 + i] = v
     out
+
+## How many splashes are drawn: none without rain, `splashes` and a
+## `covered` scene.
+pub fn Scene.splash_count(self) int
+    if not (self.rain > 0.0 and self.splashes > 0.0) or not self.covered()
+        return 0
+    (self.rain.min(1.0) * self.splashes.min(1.0) * SPLASHES.to_float()).ceil().to_int()
+
+## One splash in the world: the middle of its ring, the ring's radius, its
+## color and how much of what is behind it hides.
+pub struct Splash
+    pub at Vec3
+    pub radius float
+    pub color Vec3
+    pub alpha float
+
+## Splash `i`, from the `rain_block` and the shadow map, as the GPU's shaders
+## work it out; `none` where there is nothing to land on.
+pub fn rain_splash(block List[float], i int, map List[float]) Splash?
+    if block[55] <= 0.0
+        return none
+    later := block[98] + dealt(i, 1640531527)
+    turn := block[97].to_int() + later.floor().to_int()
+    age := wrapped(later)
+    side := SPLASH_REACH * 2.0
+    # The same place in the world wherever the eye is, until the splash ends.
+    cx := block[16] - SPLASH_REACH
+    cz := block[18] - SPLASH_REACH
+    x := cx
+        + wrapped(((i * 3518319155 + turn * 2654435761) & 0xffffffff).to_float() / 4294967296.0 - cx / side)
+            * side
+    z := cz
+        + wrapped(((i * 2360945575 + turn * 1181783497) & 0xffffffff).to_float() / 4294967296.0 - cz / side)
+            * side
+    tx := x * block[44] + block[46]
+    ty := z * block[45] + block[47]
+    if tx < block[48] + RAIN_EDGE
+        or tx > block[50] - RAIN_EDGE + 1.0
+        or ty < block[49] + RAIN_EDGE
+        or ty > block[51] - RAIN_EDGE + 1.0
+        return none
+    deep := map[ty.floor().to_int() * SHADOW_SIZE + tx.floor().to_int()]
+    # The height of the highest thing that casts shadows there.
+    y := (deep - block[53]) / block[52]
+    if not (deep < 1.0) or (y - block[17]).abs() > RAIN_HEIGHT
+        return none
+    flat := ((x - block[16]) * (x - block[16]) + (z - block[18]) * (z - block[18])).sqrt()
+    fade := (SPLASH_REACH - flat).max(0.0).min(1.0)
+    alpha := 1.4 * block[43] * (1.0 - age) * fade * ((block[96] - i.to_float()) / 16.0)
+        .max(0.0)
+        .min(1.0)
+    if not (alpha > 0.0)
+        return none
+    Splash(
+        at: v3(x, y + 0.01, z),
+        radius: SPLASH_SIZE * (0.25 + 0.75 * age),
+        color: v3(
+            (block[40] * 0.7 + 0.12).min(1.0),
+            (block[41] * 0.75 + 0.13).min(1.0),
+            (block[42] * 0.82 + 0.15).min(1.0),
+        ),
+        alpha: alpha,
+    )
+
+## How much of a splash's alpha is left at `d` of its radius from the middle:
+## a ring at three quarters of it.
+pub fn splash_ring(d float) float
+    (1.0 - (d - 0.75).abs() * 4.0).max(0.0)
 
 ## The part from 0 to 1 that `by` gives drop `i`, in 32-bit whole numbers.
 fn dealt(i int, by int) float
