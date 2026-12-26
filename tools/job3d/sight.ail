@@ -1,0 +1,82 @@
+## What finding the items in sight costs a frame (`Places.seen_into`), and the
+## items that cast into a shadow map that reaches 60 m (`Scene.reach`,
+## `Scene.casters`), beside `Scene.place`: ITEMS items spread over ground that grows with them, MOVING
+## of them moved each frame, a camera that flies a circle, 200 frames.
+##
+##     ./ail run tools/job3d/sight.ail [ITEMS [MOVING]]
+##
+## It uses only what every version of std.gfx3d has, so one tree's `ail` can
+## run another tree's copy of this file to compare the two.
+use std.env
+use std.gfx3d
+use std.time
+
+fn next(mut seed int) int
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    seed / 256
+
+fn main()
+    args := env.args()
+    count := if args.len() > 0 then (args[0].to_int() else 20000) else 20000
+    moving := if args.len() > 1 then (args[1].to_int() else 300) else 300
+    low, high := gfx3d.box(1.0, 2.0, 1.0).bounds()
+    side := (count.to_float() * 40.0).sqrt()
+    mut seed := 7
+    mut items := List[gfx3d.Instance]()
+    for n in 0..count
+        x := (next(mut seed) % 100000).to_float() / 100000.0 * side - side * 0.5
+        z := (next(mut seed) % 100000).to_float() / 100000.0 * side - side * 0.5
+        items.push(gfx3d.Instance(mesh: 0, at: gfx3d.v3(x, 0.0, z), color: 0x808080, turn: x * 0.1))
+    mut kept := gfx3d.Places()
+    order := [n for n in 0..count]
+    mut seen := List[int]()
+    mut place_ns := 0
+    mut seen_ns := 0
+    mut total := 0
+    frames := 200
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 1.0, 0.0), gfx3d.v3(0.0, 0.0, -1.0), 60.0, 1.5),
+        items,
+        0,
+    )
+    scene.light.shadows = true
+    scene.light.shadow_reach = 60.0
+    meshes := [gfx3d.box(1.0, 2.0, 1.0)]
+    mut reach_ns := 0
+    mut cast_ns := 0
+    mut casting := 0
+    for f in 0..frames + 5
+        for j in 0..moving
+            n := (f * 7919 + j * 31) % count
+            scene.items[n].at = gfx3d.v3(
+                scene.items[n].at.x + 0.25,
+                0.0,
+                scene.items[n].at.z - 0.125,
+            )
+        turn := f.to_float() * 0.05
+        cam := gfx3d.camera(
+            gfx3d.v3(turn.sin() * side * 0.3, 14.0, turn.cos() * side * 0.3),
+            gfx3d.v3(0.0, 0.0, 0.0),
+            60.0,
+            1.78,
+        )
+        t0 := time.mono_ns()
+        scene.place(mut kept, [(low, high)], [false])
+        t1 := time.mono_ns()
+        seen.clear()
+        kept.seen_into(mut seen, order, cam.sight())
+        t2 := time.mono_ns()
+        scene.camera = cam
+        scene.reach(mut kept, meshes)
+        t3 := time.mono_ns()
+        casters := scene.casters(order, [(low, high)], [false], placed: kept, spans: kept.reach)
+        t4 := time.mono_ns()
+        if f >= 5
+            reach_ns += t3 - t2
+            cast_ns += t4 - t3
+            casting += casters.len()
+        if f >= 5
+            place_ns += t1 - t0
+            seen_ns += t2 - t1
+            total += seen.len()
+    print("{count} items, {moving} moving: place {place_ns / frames / 1000} us, in sight {seen_ns / frames / 1000} us, seen {total / frames} a frame, reach {reach_ns / frames / 1000} us, casters {cast_ns / frames / 1000} us, casting {casting / frames}")
