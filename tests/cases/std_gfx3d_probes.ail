@@ -179,6 +179,27 @@ fn main()
     fitted := probes.inside(gfx3d.v3(-2.0, 0.0, -2.0), gfx3d.v3(2.0, 4.0, 2.0), 1.0)
     print("inside a room: {fitted.len()} {fitted.origin.x} {fitted.spacing.y}")
     print("drawn with probes: {drawn.pixel(8, 8) != bare.pixel(8, 8)}")
+    # Probes in the open (std.gfx3d.149): what `update_open_probes` hands over
+    # is what `update_probes` would with the probes `in_the_open` makes.
+    open_ := probes.grid(gfx3d.v3(-2.0, 0.0, -2.0), gfx3d.v3(2.0, 2.0, 2.0), 3, 3, 3)
+    sides := [(i % 7).to_float() / 7.0 for i in 0..open_.len() * 18]
+    share := [((i % 4) + 1).to_float() / 4.0 for i in 0..open_.len()]
+    made := probes.in_the_open(open_, sides, share)
+    print("open: {made.len()} {made.pending()} {made.ready()}")
+    scene.probes = handle
+    r.update_probes(handle, made) else err
+        print(err.why)
+    whole := r.render(scene, 16, 16) else return
+    r.update_open_probes(handle, open_, sides, share) else err
+        print(err.why)
+    direct := r.render(scene, 16, 16) else return
+    print("open drawn: {whole.pixels == direct.pixels} {whole.pixels != bare.pixels}")
+    head, size, texels_ := probes.open_card(open_, sides, share)
+    print("open card: {head.len()} {size.0} {size.1} {size.2} {texels_.len() == open_.len() * 48}")
+    r.update_open_probes(handle, open_, sides, [1.0]) else err
+        print(err.why)
+    r.update_open_probes(7, open_, sides, share) else err
+        print(err.why)
 
 fn sky_of(l gfx3d.Light) gfx3d.Vec3
     gfx3d.v3(l.ambient, l.ambient, l.ambient)
