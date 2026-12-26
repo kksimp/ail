@@ -303,6 +303,31 @@ fn main()
                 bad16 += 1
                 print("differs: {NAMES[fmt]} {k} tokens nb {nb} rows {rows}")
     print("sixteen tokens: cases {cases16}, differ {bad16}")
+    # One plane without a -128 (IQ2_S on x86-64 has a loop of its own for it), and with one in the last place only.
+    mut g3 := Rng(s: 4417)
+    mut cases1 := 0
+    mut bad1 := 0
+    for fmt in 0..3
+        for nb in [1, 2, 7]
+            for last in [-127, -128]
+                rows := 1 + g3.next(9)
+                pad := g3.next(3) * 7
+                r0 := g3.next(2)
+                w := weights(mut g3, fmt, r0 + rows, nb, pad)
+                mut x := [act(mut g3).max(-127) for _c in 0..256 * nb]
+                x[256 * nb - 1] = last
+                sx := [(g3.next(2001) - 1000).to_float() / 256.0 for _b in 0..nb]
+                mut ys := List[float]()
+                call_at(fmt, mut ys, w, pad, i8s(x).block_i8(256 * nb), sx, nb, r0, r0 + rows)
+                cases1 += 1
+                mut ok := ys.len() == rows
+                for r in 0..rows
+                    if ok and ys[r] != ref_row(gr, fmt, w, pad, r0 + r, nb, [x], sx)
+                        ok = false
+                if not ok
+                    bad1 += 1
+                    print("differs: {NAMES[fmt]} one plane, last {last}, nb {nb} rows {rows}")
+    print("one plane: cases {cases1}, differ {bad1}")
     # No rows: nothing pushed.
     mut ys := List[float]()
     ys.rows_iq2_s(
