@@ -1,0 +1,91 @@
+## Cut-outs that let the sun through (std.gfx3d.25, .55) are among those whose
+## depth a device may draw first, and the picture is the one without: fifteen
+## leaves are drawn as they come, and one more, small and in the corner, makes
+## enough of them for Vulkan's depth pass. The rest of the picture stays the
+## same to the last bit, standing still, in the wind and with a mirror.
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+## A leaf: an oval of green with a soft edge and nothing around it.
+fn leaf() image.Image
+    mut px := List[u8]()
+    for y in 0..64
+        for x in 0..64
+            dx := (x.to_float() - 31.5) / 32.0
+            dy := (y.to_float() - 31.5) / 20.0
+            solid := (1.0 - dx * dx - dy * dy) * 600.0
+            px.push(70.to_u8())
+            px.push((120 + x).to_u8())
+            px.push(60.to_u8())
+            px.push(solid.max(0.0).min(255.0).to_int().to_u8())
+    image.Image(width: 64, height: 64, pixels: bytes.from_list(px))
+
+## The pixels that differ between the two pictures left of column 224.
+fn apart(a image.Image, b image.Image) int
+    mut n := 0
+    for y in 0..a.height
+        for x in 0..224
+            if a.pixel(x, y) != b.pixel(x, y)
+                n += 1
+    n
+
+fn draws(r render.Renderer) int
+    if t := r.timings()
+        return t.draws
+    0
+
+## The picture after a dozen frames: Vulkan makes its pipelines over the first
+## few, and a mirror settles.
+fn settled(mut r render.Renderer, scene gfx3d.Scene) image.Image ! render.RenderError
+    for _ in 0..12
+        _ := r.render(scene, 256, 192)?
+    r.render(scene, 256, 192)
+
+fn main() ! render.RenderError
+    mut r := render.open()
+    picture := r.add_texture(leaf())
+    mesh := r.add_mesh(gfx3d.box(2.4, 2.0, 0.02))
+    mut items := List[gfx3d.Instance]()
+    for k in 0..15
+        items.push(gfx3d.Instance(
+                mesh: mesh,
+                # One behind the other, each a little to the side.
+                at: gfx3d.v3((k % 5).to_float() * 0.3 - 1.0, (k % 3).to_float() * 0.3 - 0.4, 0.0 - k.to_float() * 0.2),
+                turn: k.to_float() * 0.09 - 0.6,
+                color: 0x80c080 + k * 8,
+                texture: picture,
+                cutoff: 0.5,
+                through: 0.7,
+                rough: 0.6,
+                metal: 0.1,
+            ))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 6.0), gfx3d.v3(0.0, 0.0, 0.0), 45.0, 256.0 / 192.0)
+    for what in ["still", "wind", "mirror"]
+        mut scene := gfx3d.scene(cam, items, 0x203040)
+        scene.light.dir = gfx3d.v3(0.3, -0.5, 0.8).unit()
+        scene.light.points = [gfx3d.PointLight(
+            at: gfx3d.v3(-1.0, 1.0, -4.0),
+            color: 0xffd0a0,
+            reach: 12.0,
+        )]
+        if what == "wind"
+            scene.wind = gfx3d.v3(0.5, 0.0, 0.2)
+            scene.time = 1.7
+            for k in 0..15
+                scene.items[k].sway = 0.3
+        if what == "mirror"
+            scene.mirror_frame = gfx3d.MirrorFrame()
+            for k in 0..15
+                scene.items[k].rough = 0.05
+                scene.items[k].metal = 0.8
+        few := settled(mut r, scene)?
+        before := draws(r)
+        mut small := scene.items[14]
+        small.at = gfx3d.v3(3.0, 2.2, 0.0)
+        small.scale = gfx3d.v3(0.1, 0.1, 0.1)
+        scene.items.push(small)
+        many := settled(mut r, scene)?
+        # The software renderer and Metal have no such pass to look for.
+        first := r.backend() != "vulkan" or draws(r) > before
+        print("{what}: {apart(few, many)} pixels differ, the sixteenth is seen {few.pixels != many.pixels}, depth first {first}")
