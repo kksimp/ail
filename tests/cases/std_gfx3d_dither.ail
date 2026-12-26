@@ -1,0 +1,67 @@
+## Dither (std.gfx3d.101): a wall in slowly falling light shows bands of one
+## value; with `Grade.dither` they break up and the mean stays.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn red(img image.Image, x int, y int) int
+    (img.pixel(x, y) >> 24) & 255
+
+## The longest run of one value along the row in the middle, and the mean.
+fn band(img image.Image)(int, float)
+    mut most := 0
+    mut run := 0
+    mut sum := 0
+    for x in 0..img.width
+        run = if x > 0 and red(img, x, 20) == red(img, x - 1, 20) then run + 1 else 1
+        most = most.max(run)
+        for y in 0..img.height
+            sum += red(img, x, y)
+    (most, sum.to_float() / (img.width * img.height).to_float())
+
+fn main() ! render.RenderError
+    # The pattern: 0 to under 1, and even over a few pixels.
+    mut least := 1.0
+    mut top := 0.0
+    mut sum := 0.0
+    for y in 0..8
+        for x in 0..8
+            g := gfx3d.grain(x + 1000, y + 500)
+            least = least.min(g)
+            top = top.max(g)
+            sum += g
+    print("grain: from {least < 0.05} to {top > 0.95 and top < 1.0}, mean {(sum / 64.0 - 0.5).abs() < 0.02}")
+
+    mut r := render.software()
+    wall := r.add_mesh(gfx3d.box(120.0, 40.0, 1.0))
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 0.0, 12.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 6.0),
+        [gfx3d.Instance(mesh: wall, at: gfx3d.v3(0.0, 0.0, -0.5), color: 0x404040)],
+        0x000000,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 0.02, diffuse: 0.0, points: [
+        gfx3d.PointLight(
+            at: gfx3d.v3(-30.0, 0.0, 14.0),
+            color: 0xffffff,
+            strength: 0.5,
+            reach: 70.0,
+        ),
+    ])
+    for fog in [false, true]
+        if fog
+            scene.fog = gfx3d.Fog(color: 0x101010, density: 0.02)
+        scene.grade = gfx3d.Grade()
+        plain := r.render(scene, 240, 40)?
+        scene.grade = gfx3d.Grade(dither: true)
+        fine := r.render(scene, 240, 40)?
+        wide, mean := band(plain)
+        thin, same := band(fine)
+        mut most := 0
+        for y in 0..40
+            for x in 0..240
+                most = most.max((red(plain, x, y) - red(fine, x, y)).abs())
+        print("fog {fog}: a band of {wide} pixels becomes {thin}, by at most {most}, mean moved {(mean - same).abs() < 0.3}")
+    print("tone {scene.graded().1}, extras {scene.lit_extras()}")
+    scene.grade = gfx3d.Grade()
+    print("without: extras {scene.lit_extras() & gfx3d.EXTRA_DITHER}")

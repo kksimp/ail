@@ -335,6 +335,28 @@ fn main()
         print("{number}: {seen.y > 0.4}")
 ```
 
+**std.gfx3d.101** — With `Grade.dither`, false by default, the color a
+surface or the drawn sky comes to is cut to a whole number of 0 to 255 after
+adding `grain(x, y)`, from 0 to 1, where without it a half is added; `x` and
+`y` are the pixel. `grain` is `fract(52.9829189 * fract(0.06711056 x +
+0.00583715 y))`, whose mean over a few pixels is a half, so a slow change of
+color shows no bands and keeps its mean. The pattern is the same in every
+frame. A pixel moves by one level at most, by two where see-through items
+lie over each other or fog is added by the processor. Veils (std.gfx3d.68),
+particles, the background and the passes over the finished frame add none.
+`Scene.graded` gives the tone a quarter higher when the grade dithers. Only
+shaders of such a scene hold its code (`EXTRA_DITHER`). *(ADR 1812)*
+
+```ail rules=std.gfx3d.101
+use std.gfx3d
+
+fn main()
+    mut scene := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 0.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0), [], 0x000000)
+    scene.grade = gfx3d.Grade(dither: true)
+    print(scene.graded().1)
+    print(gfx3d.grain(3, 7) < 1.0)
+```
+
 **std.gfx3d.40** — `Scene.particles` are groups drawn after the items, in the
 list's order. Each `Particle` is a square of side `size` centered `at`, facing
 the camera, in its `color` and `alpha` times its group's `texture` (color and

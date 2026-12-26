@@ -526,6 +526,9 @@ fn mesh_fragment(
         lamps.graded = (extras & gfx3d.EXTRA_GRADE) != 0
         if lamps.graded and (extras & gfx3d.EXTRA_CURVES) != 0
             lamps.curvec = [m.id() for _ in 0..CURVE_BITS.len()]
+        # A veil is laid over what is dithered already.
+        if lamps.graded and (extras & gfx3d.EXTRA_DITHER) != 0 and not veiled
+            lamps.grainc = [m.id() for _ in 0..GRAIN_BITS.len()]
         lamps.foggy = (extras & gfx3d.EXTRA_FOG) != 0
         lamps.steps = (extras & gfx3d.EXTRA_STEPS) != 0
         lamps.material = (extras & gfx3d.EXTRA_MATERIAL) != 0
@@ -591,7 +594,8 @@ fn mesh_fragment(
         for v in [dx * crests * 6.2832, dz * crests * 6.2832, rate, dx * part, dz * part]
             ripples.push((m.id(), v))
     glass := m.id()
-    if veiled or lamps.glassy
+    grained := lamps.grainc.len() > 0 and not lamps.glassy
+    if veiled or lamps.glassy or grained
         entry_args.push(coord)
     m.op(15, entry_args)
     # OpExecutionMode OriginUpperLeft.
@@ -622,6 +626,8 @@ fn mesh_fragment(
         m.op(72, [d.buffer_t, 0, 35, 0])
         m.op(71, [d.buffer, 34, 1])
         m.op(71, [d.buffer, 33, 1])
+    if grained
+        m.op(71, [coord, 11, 15])
     if veiled
         # BuiltIn FragCoord is 15.
         m.op(71, [coord, 11, 15])
@@ -711,6 +717,8 @@ fn mesh_fragment(
     m.op(59, [in_v3, in_ambient, 1])
     m.op(59, [in_v3, in_sun, 1])
     m.op(59, [out_v4_t, out_c, 3])
+    if grained
+        m.op(59, [flat_v4, coord, 1])
     if lamps.glassy
         m.op(59, [flat_v4, coord, 1])
         m.op(59, [sampled_ptr, deep, 0])
@@ -1411,6 +1419,8 @@ fn mesh_fragment(
         else
             shaded = fogged(mut m, b, d, lamps, glsl, shaded)
         shaded = emit(mut m, 12, b.v3, [glsl, 46, shaded, clear, thrice(mut m, b, backdrop)])
+        if lamps.grainc.len() > 0
+            shaded = dithered(mut m, b, d, lamps, glsl, shaded, coord)
     r := emit(mut m, 81, b.float_t, [shaded, 0])
     g := emit(mut m, 81, b.float_t, [shaded, 1])
     bl := emit(mut m, 81, b.float_t, [shaded, 2])
@@ -1587,6 +1597,27 @@ fn decoded(mut m Module, b Base, d Depth, l Lamps, glsl int, color int) int
     k := above(mut m, b, d, haze_of(mut m, b, l), l.half)
     lin := emit(mut m, 12, b.v3, [glsl, 26, color, thrice(mut m, b, l.gamma)])
     emit(mut m, 12, b.v3, [glsl, 46, color, lin, thrice(mut m, b, k)])
+
+## What `dithered` needs, as bits: the two shares and the factor of
+## `gfx3d.grain`, 1 / 255 and 0.1.
+GRAIN_BITS := [0x3D897143, 0x3BBF4590, 0x4253EE82, 0x3B808081, 0x3DCCCCCD]
+
+## `shaded` with `gfx3d.grain` of the fragment's pixel less a half, as a share
+## of 255, where the frame dithers: its tone is a quarter over a whole number
+## (std.gfx3d.101). GLSL.std.450 Floor 8, Fract 10.
+fn dithered(mut m Module, b Base, d Depth, l Lamps, glsl int, shaded int, coord int) int
+    c := l.grainc
+    f := b.float_t
+    spot := emit(mut m, 61, b.v4, [coord])
+    x := emit(mut m, 12, f, [glsl, 8, emit(mut m, 81, f, [spot, 0])])
+    y := emit(mut m, 12, f, [glsl, 8, emit(mut m, 81, f, [spot, 1])])
+    sum := emit(mut m, 129, f, [emit(mut m, 133, f, [x, c[0]]), emit(mut m, 133, f, [y, c[1]])])
+    wide := emit(mut m, 133, f, [emit(mut m, 12, f, [glsl, 10, sum]), c[2]])
+    off := emit(mut m, 131, f, [emit(mut m, 12, f, [glsl, 10, wide]), l.half])
+    tone := emit(mut m, 81, f, [haze_of(mut m, b, l), 3])
+    on := emit(mut m, 186, d.bool_t, [emit(mut m, 12, f, [glsl, 10, tone]), c[4]])
+    much := emit(mut m, 169, f, [on, emit(mut m, 133, f, [off, c[3]]), b.zero])
+    plus3(mut m, b, shaded, much)
 
 ## What `curved` and `uncurved` need, as bits: 0.8, the three `AGX_SHARES`, the
 ## least light, -AGX_LOW, 1 / AGX_STOPS, the six of `AGX_CURVE`; from 13 on 1.25
@@ -2099,6 +2130,8 @@ struct Lamps
     ## The numbers of `CURVE_BITS`, in a shader that has the code of
     ## `Tone.AgX` and `Tone.Neutral` (std.gfx3d.100); else empty.
     curvec List[int]
+    ## The numbers of `GRAIN_BITS`, in a shader that dithers (std.gfx3d.101).
+    grainc List[int]
     ## The squares of the shadow map (std.gfx3d.43): their type, its length,
     ## the block's member, the whole numbers 0 to 11, and 8.0 and 7.0.
     slots_t int
@@ -2170,6 +2203,7 @@ fn lamp_ids(mut m Module) Lamps
         mid: m.id(),
         high: m.id(),
         curvec: [],
+        grainc: [],
         slots_t: m.id(),
         slots_n: m.id(),
         shafts_t: m.id(),
@@ -2418,6 +2452,8 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
     m.op(43, [b.float_t, l.high, 0x40200000])
     for k in 0..l.curvec.len()
         m.op(43, [b.float_t, l.curvec[k], CURVE_BITS[k]])
+    for k in 0..l.grainc.len()
+        m.op(43, [b.float_t, l.grainc[k], GRAIN_BITS[k]])
 
 ## Stores in `l.cast` the share of each of the first four lamps' light that
 ## reaches the fragment (std.gfx3d.58), 1 for a lamp that casts no shadow: as

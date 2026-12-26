@@ -779,6 +779,10 @@ pub struct Grade
     ## The exposure follows how bright the frames come out, as an eye does
     ## (std.gfx3d.77).
     pub adapt Adapt? = none
+    ## Breaks up the bands that a slow change from one color to another shows,
+    ## as in fog, a dark sky or a wall far from its lamp: the last rounding
+    ## goes up or down by a fine pattern (std.gfx3d.101).
+    pub dither bool = false
 
 ## Eye adapting (std.gfx3d.77): a renderer measures each frame it draws
 ## (`metered`) and multiplies the exposure of the next by its `eye`, which
@@ -837,10 +841,11 @@ pub fn Scene.eyed(self, eye float) Grade?
     g := self.grade else return none
     if g.adapt == none
         return g
-    Grade(exposure: g.exposure * eye, tone: g.tone, adapt: g.adapt)
+    Grade(exposure: g.exposure * eye, tone: g.tone, adapt: g.adapt, dither: g.dither)
 
 ## `exposure` and the number of `tone`, as a GPU's frame block takes them: the
-## number is 0 for no grade. The exposure is times `eye` when the grade adapts
+## number is 0 for no grade, and a quarter more when the grade dithers
+## (std.gfx3d.101). The exposure is times `eye` when the grade adapts
 ## (std.gfx3d.77).
 pub fn Scene.graded(self, eye float = 1.0)(float, float)
     g := self.eyed(eye) else return (1.0, 0.0)
@@ -850,7 +855,15 @@ pub fn Scene.graded(self, eye float = 1.0)(float, float)
         Tone.Filmic => 3.0
         Tone.AgX => 4.0
         Tone.Neutral => 5.0
-    (g.exposure, number)
+    (g.exposure, if g.dither then number + 0.25 else number)
+
+## What is added to a color of 0 to 255 at the pixel `x`, `y` before it is cut
+## to a whole number, from 0 to 1 (std.gfx3d.101): interleaved gradient noise,
+## whose mean over any few pixels is close to a half.
+pub fn grain(x int, y int) float
+    sum := 0.06711056 * x.to_float() + 0.00583715 * y.to_float()
+    wide := 52.9829189 * (sum - sum.floor())
+    wide - wide.floor()
 
 ## The share of each channel that `Tone.AgX` puts into all three (std.gfx3d.100):
 ## what moving the primaries of sRGB a fifth of the way to its white comes to.
@@ -1466,6 +1479,8 @@ pub EXTRA_CONES := 32768
 pub EXTRA_MANY := 65536
 ## A grade with `Tone.AgX` or `Tone.Neutral` (std.gfx3d.100).
 pub EXTRA_CURVES := 8388608
+## A grade that dithers (std.gfx3d.101).
+pub EXTRA_DITHER := 1048576
 
 ## What `Scene.item_uses` finds: some item needs the lamps' shaders, some
 ## item's texture is also in patches (std.gfx3d.66), some item is a cut-out.
@@ -1511,6 +1526,8 @@ pub fn Scene.lit_extras(self, uses int? = none) int
         out += EXTRA_GRADE
         if self.graded().1 > 3.5
             out += EXTRA_CURVES
+        if (self.grade else Grade()).dither
+            out += EXTRA_DITHER
     if self.fog != none
         out += EXTRA_FOG
     if self.shadow_steps() > 1

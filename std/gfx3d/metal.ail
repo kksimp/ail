@@ -279,6 +279,10 @@ SHADERS := """
         }
         return e / max(exposure, 0.0001);
     }
+    // gfx3d.grain (std.gfx3d.101): what the last rounding goes up or down by.
+    static float grain(float2 at) \{
+        return (fract(52.9829189 * fract(dot(floor(at), float2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
+    }
     // gfx3d.AGX_SHARES, gfx3d.curved and gfx3d.untoned_color (std.gfx3d.100).
     // The second curve is Khronos PBR Neutral, Copyright 2024 The Khronos
     // Group Inc., Apache License 2.0, changed: with no branches.
@@ -431,6 +435,7 @@ SHADERS := """
                 sky = pow(saturate(v), float3(1.0 / 2.2));
                 if ((fx_set & 8388608) != 0 && f.haze.w > 3.5) sky = curved(lin, f.haze.w);
             }
+            if ((fx_set & 1048576) != 0 && fract(f.haze.w) > 0.1) sky += grain(in.pos.xy);
             if (f.flags.y > 0.5) sky = sky.bgr;
             return float4(sky, f.flags.w > 1.5 ? 1.0 : f.flags.w);
         }
@@ -871,6 +876,8 @@ SHADERS := """
             bool adds = veil > 0 && f.veils[veil > 7 ? 7 : veil].w > 0.5;
             done = mix(done, adds ? float3(0.0) : f.fog.rgb, 1.0 - exp(-thick * far));
         }
+        // Dither (std.gfx3d.101): the tone is a quarter over a whole number.
+        if ((fx_set & 1048576) != 0 && veil == 0 && fract(f.haze.w) > 0.1) done += grain(in.pos.xy);
         if (f.flags.y > 0.5) done = done.bgr;
         if (veil > 0) \{
             // Its own alpha, its picture's and its fades (std.gfx3d.68): where
@@ -1621,7 +1628,7 @@ struct Coming
 ## draws any frame correctly, and those a set of pipelines is told apart by.
 ## Cut-outs are not among them: a solid item with no cut-off has its own
 ## pipeline already.
-FX_FULL := 131071 + gfx3d.EXTRA_CURVES
+FX_FULL := 131071 + gfx3d.EXTRA_CURVES + gfx3d.EXTRA_DITHER
 FX_TOLD := FX_FULL - 256
 
 ## The mesh pipelines whose shader has the code of only the effects in `mask`
@@ -2132,7 +2139,7 @@ fn pipeline(
     covered bool = false,
     whole bool = false,
     veil bool = false,
-    effects int = 8519679,
+    effects int = 9568255,
 ) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
     vf := msg1(library, "newFunctionWithName:", ns_string(vertex))
