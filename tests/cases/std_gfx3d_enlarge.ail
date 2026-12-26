@@ -1,0 +1,101 @@
+## Enlarging and sharpening (std.gfx3d.99): the plain forms in std.gfx3d.soft
+## on small pictures, the look's `sharpen`, and a scene drawn small and
+## enlarged with no window.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.gfx3d.soft
+use std.gfx3d.spirv
+
+## A `w` by `h` picture, `left` on its left half and `right` on its right.
+fn halves(w int, h int, left int, right int) List[u8]
+    mut px := List[u8]()
+    for _ in 0..h
+        for x in 0..w
+            v := if x < w / 2 then left else right
+            px.extend([v.to_u8(), v.to_u8(), v.to_u8(), 255.to_u8()])
+    px
+
+## How many values of a row of `px`, `w` wide, are neither `a` nor `b`.
+fn between(px List[u8], w int, row int, a int, b int) int
+    mut n := 0
+    for x in 0..w
+        v := px[(row * w + x) * 4].to_int()
+        if v != a and v != b
+            n += 1
+    n
+
+fn main() ! render.RenderError
+    print(gfx3d.enlarge_places().len())
+    # A flat picture stays flat.
+    flat := halves(8, 6, 90, 90)
+    big := soft.enlarged(flat, 8, 6, 20, 15)
+    mut same := big.len() == 20 * 15 * 4
+    for i in 0..big.len()
+        if big[i].to_int() != (if i % 4 == 3 then 255 else 90)
+            same = false
+    print("a flat picture enlarged is flat: {same}")
+    print("and sharpened is itself: {soft.sharpened(flat, 8, 6, 1.0) == flat}")
+    # An edge stays an edge: at most one column of in-between values, and
+    # nothing outside the two it lies between.
+    edge := halves(8, 6, 40, 200)
+    grown := soft.enlarged(edge, 8, 6, 16, 12)
+    mut inside := true
+    for i in 0..16 * 12
+        v := grown[i * 4].to_int()
+        if v < 40 or v > 200
+            inside = false
+    print("an edge enlarged twice: {between(grown, 16, 5, 40, 200)} values of a row between, all inside {inside}")
+    # Sharpening pushes a soft step apart and never past 0 or 255.
+    mut soft_step := List[u8]()
+    for _ in 0..4
+        for v in [40, 40, 80, 160, 200, 200]
+            soft_step.extend([v.to_u8(), v.to_u8(), v.to_u8(), 255.to_u8()])
+    keen := soft.sharpened(soft_step, 6, 4, 1.0)
+    print("a soft step sharpened: {keen[4 * 6 + 8].to_int() < 80} {keen[4 * 6 + 12].to_int() > 160}")
+    print("none asked changes nothing: {soft.sharpened(soft_step, 6, 4, 0.0) == soft_step}")
+    lobe := soft.sharpen_lobe([0.2, 0.2, 0.2], [0.8, 0.8, 0.8], [0.5, 0.5, 0.5], 1.0)
+    print("the most the neighbors count: {lobe:.4}")
+    print("on black: {soft.sharpen_lobe([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 1.0):.4}")
+    print(spirv.enlarge_fragment_words().len() > 100 and spirv.sharpen_fragment_words().len() > 100)
+    # A scene: how much it is sharpened, and the two ways to the same picture.
+    mut r := render.software()
+    crate := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    cam := gfx3d.camera(gfx3d.v3(1.5, 1.4, 2.6), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.5)
+    mut scene := gfx3d.scene(
+        cam,
+        [gfx3d.Instance(mesh: crate, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xd0a060, turn: 0.4)],
+        0x203040,
+    )
+    print("{scene.sharpen_now(false)} {scene.sharpen_now(true)}")
+    plain := r.render(scene, 96, 64)?
+    scene.look = gfx3d.Look(sharpen: 0.5)
+    print("{scene.sharpen_now(false)} {scene.sharpen_now(true)} {scene.look_block(96, 64) == none}")
+    sharp := r.render(scene, 96, 64)?
+    by_hand := soft.sharpened([plain.pixels[i] for i in 0..plain.pixels.len()], 96, 64, 0.5)
+    mut equal := true
+    mut changed := 0
+    for i in 0..by_hand.len()
+        if by_hand[i] != sharp.pixels[i]
+            equal = false
+        if plain.pixels[i] != sharp.pixels[i]
+            changed += 1
+    print("a look that sharpens is the plain frame sharpened: {equal}, and changes some {changed > 50}")
+    scene.look = none
+    large := r.render_enlarged(scene, 96, 64, 144, 96)?
+    again := soft.sharpened(
+        soft.enlarged([plain.pixels[i] for i in 0..plain.pixels.len()], 96, 64, 144, 96),
+        144,
+        96,
+        gfx3d.ENLARGE_SHARPEN,
+    )
+    mut alike := large.width == 144 and large.height == 96
+    for i in 0..again.len()
+        if again[i] != large.pixels[i]
+            alike = false
+    print("drawn 96x64 and enlarged to {large.width}x{large.height}: {alike}")
+    unchanged := r.render_enlarged(scene, 96, 64, 96, 64)?
+    print("to its own size it is the frame: {unchanged.pixels == plain.pixels}")
+    # The CPU renderer has no window to enlarge in.
+    r.set_upscale(1.5)
+    print(r.can_upscale())
