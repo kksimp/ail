@@ -3243,6 +3243,9 @@ pub WATER_SPACING := 90.0
 ## cosines to its normal, and is not asked for above the second.
 pub WATER_LEVEL := 0.45
 pub WATER_DOWN := 0.6
+## More of a surface than this share under standing water, and it mirrors the
+## frame before the way water does (std.gfx3d.145).
+pub WATER_STANDS := 0.01
 ## A place counts once the line is this many pixels of the frame above the
 ## surface it left, a pixel being `1 / h` of the distance.
 pub MIRROR_CLEAR := 2.0
@@ -3645,6 +3648,22 @@ pub fn soaked(
     least := WET_GLOSS + (WET_POOL - WET_GLOSS) * film * film * film * film * pool * (1.0 - soak)
     glint := WET_SHINE + (SOAK_SHINE - WET_SHINE) * soak
     (1.0 - dark * kept * wet, shine + (glint - shine).max(0.0) * film, gloss + (least - gloss).max(0.0) * film)
+
+## Whether water stands on a surface that rain wets as in `soaked`, `puddle`
+## being its share of a puddle: it then mirrors the frame before the way water
+## does (std.gfx3d.145).
+pub fn water_stands(
+    wetness float,
+    up float,
+    pool float = 1.0,
+    leaf bool = false,
+    lawn float = 0.0,
+    soak float = 0.0,
+    puddle float = 0.0,
+) bool
+    wet := soak_share(wetness, up, soak)
+    film := if leaf then wet * soak else wet * (1.0 - lawn)
+    (film * film * film * film * pool * (1.0 - soak)).max(puddle) > WATER_STANDS
 
 ## How wet the weather makes a surface whose unit normal has the height `up`
 ## (std.gfx3d.49), of which `soak` is drunk (std.gfx3d.126): what drinks is

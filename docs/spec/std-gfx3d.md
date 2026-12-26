@@ -2646,6 +2646,7 @@ mirrored, where they may pick neighbouring pixels. A game that turns this
 on, or rain, puddles or rings (std.gfx3d.49, .82, .83), in the middle of
 play calls `renderer.prepare` (std.gfx3d.63) while it loads with a scene
 that has them set, or the first frames with them wait for their shaders.
+Where water stands on the surface it asks as std.gfx3d.145 has it.
 *(ADR 1781)*
 
 ```ail rules=std.gfx3d.84
@@ -4314,4 +4315,29 @@ fn main()
     mut scene := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 2.0, 0.0), gfx3d.v3(0.0, 20.0, -90.0), 55.0, 1.0), [], 0x90b0d0)
     scene.clouds = gfx3d.Clouds(picture: r.add_texture(gfx3d.cloud_picture()), cover: 0.4, height: 500.0, size: 2400.0, thick: 400.0)
     print(scene.heaped())
+```
+
+**std.gfx3d.145** — Where rain leaves water standing, a surface mirrors the
+frame before (std.gfx3d.84) as evenly as water does (std.gfx3d.120). That is
+where `gfx3d.water_stands(wetness, up)` holds, for a unit normal of height
+`up`: the larger of `film^4 * pool * (1 - soak)` and `puddle` is more than
+`WATER_STANDS` (0.01), `film` being how wet the surface is after its height,
+and what of it a cut-out (`leaf`), grass (`lawn`) or cloth (`soak`) leaves;
+`puddle` the pixel's share of a puddle (std.gfx3d.82); and `pool` that share in
+a scene with puddles, 1 in one without. There every pixel asks at the same
+places, `((i + 0.5) / n)²` of the line, with `n` from `WATER_FEWEST` (4) to
+`WATER_STEPS` (24) as for water, and at none after the first that counts. It
+reads the color smoothed between the four nearest pixels, and its share fades
+to 0 where the line goes by behind something, from half of `thick + 0.03 * far`
+to all of it. The depths and the camera are the frame before's, and its share
+is `mirror_sharp`, as for any surface. It needs `MirrorFrame.solids`.
+*(ADR 1863)*
+
+```ail rules=std.gfx3d.145
+use std.gfx3d
+
+fn main()
+    print(gfx3d.water_stands(1.0, 1.0))
+    print(gfx3d.water_stands(1.0, 0.1))
+    print(gfx3d.water_stands(0.4, 1.0, pool: 0.0))
 ```
