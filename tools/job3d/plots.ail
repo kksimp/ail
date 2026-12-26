@@ -1,0 +1,73 @@
+## What a plot of land costs the frame it comes in (std.gfx3d.95):
+##
+##     ail run tools/job3d/plots.ail
+##
+## 16 plots of 64 units, each about 330 KB (heights 129 by 129, a cover of
+## 256 by 256), and every tenth frame one is let go and a new one takes its
+## place. Prints the program's own time for a frame that brings a plot and for
+## one that does not. The camera looks up, so no blade is drawn: what is left
+## is the grounds' part. Ends with how much longer the slowest of each took.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+use std.time
+
+fn plot(n int, across int, side int) gfx3d.Ground ! image.ImageError
+    mut px := List[u8]()
+    px.reserve(side * side * 4)
+    for at in 0..side * side
+        px.push(255.to_u8())
+        px.push((200 + (at + n) % 50).to_u8())
+        px.push(255.to_u8())
+        px.push(255.to_u8())
+    cover := image.image(side, side, bytes.from_list(px))?
+    gfx3d.ground(
+        [(k * n % 7).to_float() * 0.02 for k in 0..across * across],
+        across,
+        64.0,
+        cover: cover,
+    )
+
+fn middle(times List[float]) float
+    times.sorted()[times.len() / 2]
+
+fn main() !
+    mut r := render.open_gpu() else err
+        print("no GPU: {err.why}")
+        return
+    print(r.backend())
+    mut waiting := List[gfx3d.Ground]()
+    for n in 0..4
+        waiting.push(plot(n + 1, 129, 256)?)
+    camera := gfx3d.camera(gfx3d.v3(128.0, 40.0, 128.0), gfx3d.v3(128.0, 90.0, 130.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(camera, [], 0x8090a0)
+    scene.light.shadows = false
+    mut handles := List[int]()
+    for n in 0..16
+        handles.push(r.add_ground(waiting[n % 4]))
+        scene.grass.push(gfx3d.Grass(
+            at: gfx3d.v3((n % 4).to_float() * 64.0, 0.0, (n / 4).to_float() * 64.0),
+            ground: handles[n],
+        ))
+    r.prepare(scene, 128, 128)?
+    mut still := List[float]()
+    mut brings := List[float]()
+    for frame in 0..400
+        start := time.mono_ns()
+        comes := frame % 10 == 9
+        if comes
+            n := frame / 10 % 16
+            r.release_ground(handles[n])
+            handles[n] = r.add_ground(waiting[frame / 10 % 4])
+            scene.grass[n].ground = handles[n]
+        _ := r.render(scene, 128, 128)?
+        spent := (time.mono_ns() - start).to_float() / 1.0e6
+        if frame >= 20
+            if comes
+                brings.push(spent)
+            else
+                still.push(spent)
+    print("a frame with no new plot: {middle(still):.3} ms, the slowest {still.max() else 0.0:.3}")
+    print("a frame with a new plot:  {middle(brings):.3} ms, the slowest {brings.max() else 0.0:.3}")
+    print("a plot of {waiting[0].word_count() * 4 / 1024} KB costs {middle(brings) - middle(still):.3} ms")
