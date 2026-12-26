@@ -425,6 +425,52 @@ SHADERS := """
         float4 c = now ? was.sample(smooth, spot, level(0.0)) : was.read(uint2(int(g.x), int(g.y)));
         return float4(c.x, c.y, c.z, much);
     }
+    // Where the line of sight meets the relief of a surface (std.gfx3d.125,
+    // soft.relieved): how far its pictures move, and in z the share of the sun
+    // that the relief leaves. `code` is gfx3d.Instance.relief_code.
+    static float3 relieved(texture2d<float> bed, sampler smooth, float2 uv, float2 gx, float2 gy, float3 px,
+                           float3 py, float3 n, float3 to_eye, float away, float3 to_sun, float code) \{
+        float far = floor(-code * 0.125);
+        float left = -code - 8.0 * far;
+        bool shaded = left >= 4.0;
+        float deep = (shaded ? left - 4.0 : left) * (1.0 - smoothstep(far * 2.0 / 3.0, far, away));
+        float3 right = cross(py, n);
+        float3 up = cross(n, px);
+        float whole = dot(px, right);
+        if (deep <= 0.0 || abs(whole) < 1.0e-20) return float3(0.0, 0.0, 1.0);
+        float3 grow_u = (right * gx.x + up * gy.x) / whole;
+        float3 grow_v = (right * gx.y + up * gy.y) / whole;
+        float2 size = float2(bed.get_width(), bed.get_height());
+        float wide = max(dot(gx * size, gx * size), dot(gy * size, gy * size));
+        float copy = wide > 1.0 ? 0.5 * log2(wide) : 0.0;
+        float facing = dot(n, to_eye);
+        float low = max(facing, 0.2);
+        float3 slide = (n * facing - to_eye) * (deep / low);
+        float2 way = float2(dot(slide, grow_u), dot(slide, grow_v));
+        float steps = floor(16.5 - 12.0 * low);
+        float above = 0.0;
+        float hit = 1.0;
+        for (int k = 0; k <= int(steps); k++) \{
+            float part = float(k) / steps;
+            float under = part - 1.0 + bed.sample(smooth, uv + way * part, level(copy)).a;
+            if (under >= 0.0) \{
+                hit = part - (k == 0 ? 0.0 : under / max(under + above, 1.0e-5)) / steps;
+                break;
+            }
+            above = -under;
+        }
+        float2 over = way * hit;
+        float high = dot(n, to_sun);
+        if (!shaded || high <= 0.0) return float3(over.x, over.y, 1.0);
+        float3 climb = (to_sun - n * high) * (deep / max(high, 0.2));
+        float2 rise = float2(dot(climb, grow_u), dot(climb, grow_v));
+        float most = 0.0;
+        for (int k = 0; k < 4; k++) \{
+            float by = hit * (float(k) + 0.5) * 0.25;
+            most = max(most, hit - by - 1.0 + bed.sample(smooth, uv + over + rise * by, level(copy)).a);
+        }
+        return float3(over.x, over.y, 1.0 - min(most * 6.0, 1.0));
+    }
     /*SHADE*/
     fragment float4 mesh_f(V in [[stage_in]], bool front [[front_facing]],
                            constant Frame& f [[buffer(0)]],
@@ -447,9 +493,25 @@ SHADERS := """
                            texture2d<float> was [[texture(10)]],
                            texture2d<float> was_deep [[texture(11)]],
                            texture2d<float> cloud [[texture(13)]]) \{
-        float4 sampled = picture.sample(smooth, in.uv);
         float3 n = normalize(in.n);
         float cut = in.mat.w;
+        float3 px = dfdx(in.world);
+        float3 py = dfdy(in.world);
+        float2 tx = dfdx(in.uv);
+        float2 ty = dfdy(in.uv);
+        // Depth (std.gfx3d.125): from here on the pictures are read where the
+        // line of sight meets the relief, as large as they are at in.uv.
+        bool sunk = (fx_set & 134217728) != 0;
+        float unshaded = 1.0;
+        if (sunk && cut < -7.0) \{
+            float3 to_eye = f.eye.w > 0.0 ? f.eye.xyz - in.world : f.eye.xyz;
+            float3 found = relieved(bumps, smooth_bumps, in.uv, tx, ty, px, py, n, normalize(to_eye),
+                                    f.eye.w > 0.0 ? length(to_eye) : 0.0, -normalize(in.dir), cut);
+            in.uv += found.xy;
+            unshaded = found.z;
+            cut = 0.0;
+        }
+        float4 sampled = sunk ? picture.sample(smooth, in.uv, gradient2d(tx, ty)) : picture.sample(smooth, in.uv);
         // A veil (std.gfx3d.68): mat.z from 1048576 up is its slot, and mat.w
         // its own alpha in place of a cut-off.
         int veil = int(in.mat.z + 0.5) >> 20;
@@ -478,7 +540,7 @@ SHADERS := """
         // gfx3d.patch_tint): mat.z from 4096 up, in 255ths.
         float patches = float(maps >> 12) / 255.0;
         if ((fx_set & 2) != 0 && patches > 0.0) \{
-            float3 wide = picture.sample(smooth, in.uv * 0.125, gradient2d(dfdx(in.uv) * 0.125, dfdy(in.uv) * 0.125)).rgb;
+            float3 wide = picture.sample(smooth, in.uv * 0.125, gradient2d(tx * 0.125, ty * 0.125)).rgb;
             float3 mean = max(picture.sample(smooth, in.uv, level(100.0)).rgb, float3(1.0 / 255.0));
             sampled.rgb = saturate(sampled.rgb * (1.0 + patches * (wide / mean - 1.0)));
         }
@@ -511,13 +573,11 @@ SHADERS := """
         // gfx3d.look_code: under -2.25 the mesh's normals are kept.
         if ((cut > 0.0 || veil > 0) && !front && in.mat.y >= -2.25) n = -n;
         float lies = n.y;
-        float3 bump = bumps.sample(smooth_bumps, in.uv).rgb * 2.0 - 1.0;
-        float4 rough_held = rough.sample(smooth_rough, in.uv);
+        float3 bump = (sunk ? bumps.sample(smooth_bumps, in.uv, gradient2d(tx, ty))
+                            : bumps.sample(smooth_bumps, in.uv)).rgb * 2.0 - 1.0;
+        float4 rough_held = sunk ? rough.sample(smooth_rough, in.uv, gradient2d(tx, ty))
+                                 : rough.sample(smooth_rough, in.uv);
         float roughness = rough_held.g;
-        float3 px = dfdx(in.world);
-        float3 py = dfdy(in.world);
-        float2 tx = dfdx(in.uv);
-        float2 ty = dfdy(in.uv);
         if ((maps & 1) != 0) \{
             // Where u and v grow across the surface, in the world.
             float side = sign(tx.x * ty.y - ty.x * tx.y);
@@ -676,6 +736,8 @@ SHADERS := """
             float2 over = float2(dot(here, f.clouds[0]), dot(here, f.clouds[1]));
             share *= 1.0 - f.clouds[2].z * smoothstep(f.clouds[2].x, f.clouds[2].y, cloud.sample(smooth, over, level(0.0)).r);
         }
+        // A relief's own shadow (std.gfx3d.125).
+        if (sunk) share *= unshaded;
         // A sky's light: less of it from below (std.gfx3d.44).
         lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share);
         // The surroundings' light from where the surface faces
@@ -919,7 +981,7 @@ SHADERS := """
         base = mix(base, float3(0.85), foam);
         if (!hole) \{ /*PAINT*/ }
         float left = (1.0 - 0.3 * wet) * (1.0 - 0.1 * puddle);
-        float3 given = glows.sample(smooth_glows, in.uv).rgb;
+        float3 given = (sunk ? glows.sample(smooth_glows, in.uv, gradient2d(tx, ty)) : glows.sample(smooth_glows, in.uv)).rgb;
         if ((maps & 4) == 0) given = float3(0.0);
         // After every sample: a discarded pixel takes no part in derivatives.
         if (hole) discard_fragment();
@@ -1719,7 +1781,13 @@ struct Coming
 ## draws any frame correctly, and those a set of pipelines is told apart by.
 ## Cut-outs are not among them: a solid item with no cut-off has its own
 ## pipeline already.
-FX_FULL := 131071 + gfx3d.EXTRA_CURVES + gfx3d.EXTRA_DITHER + gfx3d.EXTRA_WATER + gfx3d.EXTRA_CLOUDS
+FX_FULL := 131071
+    + gfx3d.EXTRA_CURVES
+    + gfx3d.EXTRA_DITHER
+    + gfx3d.EXTRA_WATER
+    + gfx3d.EXTRA_CLOUDS
+    + gfx3d.EXTRA_RELIEF
+
 FX_TOLD := FX_FULL - 256
 
 ## The mesh pipelines whose shader has the code of only the effects in `mask`
@@ -2230,7 +2298,7 @@ fn pipeline(
     covered bool = false,
     whole bool = false,
     veil bool = false,
-    effects int = 110231551,
+    effects int = 244449279,
 ) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
     vf := msg1(library, "newFunctionWithName:", ns_string(vertex))

@@ -430,6 +430,14 @@ pub struct Instance
     ## The number in `Scene.veils` of the veil the item is drawn as
     ## (std.gfx3d.68): see-through and soft, as smoke, snow or a glow.
     pub veil int? = none
+    ## How deep the surface goes in where its `normals` picture is lowest, in
+    ## the world's units, by the heights that `gfx3d.with_heights` put in that
+    ## picture: the mortar between stones, a rut (std.gfx3d.125). 0 is flat.
+    pub relief float = 0.0
+    ## Whether what stands out of the relief also keeps the sun off the rest.
+    pub relief_shade bool = false
+    ## How far from the eye the relief is gone; it starts to go at two thirds.
+    pub relief_far float = 15.0
 
 ## A box around the item's mesh, which lies between `low` and `high` unposed.
 ## `bends` says whether the mesh has joints.
@@ -1541,6 +1549,8 @@ pub EXTRA_DITHER := 1048576
 pub EXTRA_WATER := 33554432
 ## Clouds that take the sun (std.gfx3d.124).
 pub EXTRA_CLOUDS := 67108864
+## Surfaces with depth from a picture of heights (std.gfx3d.125).
+pub EXTRA_RELIEF := 134217728
 
 ## What `Scene.item_uses` finds: some item needs the lamps' shaders, some
 ## item's texture is also in patches (std.gfx3d.66), some item is a cut-out.
@@ -1548,6 +1558,7 @@ pub ITEMS_LIT := 1
 pub ITEMS_PATCHED := 2
 pub ITEMS_CUT := 4
 pub ITEMS_MATERIAL := 8
+pub ITEMS_RELIEF := 16
 
 ## What the items ask of the lighting, added up, found in one pass over them.
 ## A renderer asks once a frame and hands the answer to `needs_lamps` and
@@ -1565,7 +1576,9 @@ pub fn Scene.item_uses(self) int
         if (out & ITEMS_LIT) == 0
             and (item.shine > 0.0 or item.normals != none or item.roughness != none or item.emissive != none or item.layers != none or item.shader != none or item.through > 0.0 or item.backdrop or item.veil != none)
             out = out | ITEMS_LIT
-        if out == 15
+        if item.relief > 0.0 and item.sunk()
+            out = out | ITEMS_RELIEF
+        if out == 31
             break
     out
 
@@ -1617,6 +1630,8 @@ pub fn Scene.lit_extras(self, uses int? = none) int
         out += EXTRA_WATER
     if self.clouded()
         out += EXTRA_CLOUDS
+    if (found & ITEMS_RELIEF) != 0
+        out += EXTRA_RELIEF
     out
 
 ## Whether a veil is water in one of the ways of std.gfx3d.120.
@@ -2505,6 +2520,55 @@ pub fn Scene.water_block(self, now Mat4, w int, h int) List[float]
 ## How many times larger than the texture its patches are (std.gfx3d.66).
 pub PATCH_SPAN := 8.0
 
+# ---- Depth on surfaces (std.gfx3d.125) ----
+
+## At how many heights the line of sight asks for the surface: the most, where
+## it runs along the surface, and how many fewer where it looks straight at it.
+pub RELIEF_STEPS := 16.0
+pub RELIEF_FEWER := 12.0
+
+## A line flatter than this (the cosine to the normal) counts as this flat, so
+## that the picture does not swim at the edge of a curve.
+pub RELIEF_LOW := 0.2
+
+## At how many heights the line to the sun asks, and how many times the depth
+## something must stand above it to take all of the sun.
+pub RELIEF_SUN_STEPS := 4
+pub RELIEF_DARK := 6.0
+
+## Whether the renderers give the item depth: one with `relief` and `normals`
+## that is solid, whole and no ground of layers.
+pub fn Instance.sunk(self) bool
+    self.relief > 0.0
+        and self.normals != none
+        and self.cutoff <= 0.0
+        and self.layers == none
+        and self.veil == none
+        and self.alpha >= 1.0
+        and self.relief_far > 0.0
+
+## The number an item's record holds for its relief, in the place of a
+## `cutoff`: minus 8 times how far it is seen in whole units, less 4 with
+## `relief_shade`, less the depth, up to 3.99.
+pub fn Instance.relief_code(self) float
+    far := self.relief_far.ceil().max(1.0).min(1000.0)
+    0.0 - (8.0 * far + (if self.relief_shade then 4.0 else 0.0) + self.relief.min(3.99))
+
+## The normal map `normals` with the heights of `heights` in its alpha
+## (std.gfx3d.125): the red of `heights` says how high the surface lies, white
+## at the top. `heights` may be of another size.
+pub fn with_heights(normals image.Image, heights image.Image) image.Image
+    requires heights.width > 0 and heights.height > 0
+    mut out := List[u8]()
+    for y in 0..normals.height
+        from := y * heights.height / normals.height * heights.width
+        for x in 0..normals.width
+            at := (y * normals.width + x) * 4
+            for k in 0..3
+                out.push(normals.pixels[at + k])
+            out.push(heights.pixels[(from + x * heights.width / normals.width) * 4])
+    image.Image(width: normals.width, height: normals.height, pixels: bytes.from_list(out))
+
 # ---- The shadows of clouds (std.gfx3d.124) ----
 
 ## The clouds over a scene, by the shadow they throw (std.gfx3d.124).
@@ -3024,7 +3088,8 @@ fn Scene.put_look(self, n int, mut out List[u8], bones int)
     slot := if item.veil == none then 0 else self.veil_slot(n)
     out.push_f32_le((if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0) + (if item.emissive != none then 4.0 else 0.0) + (if item.layers != none and slot == 0 then 8.0 else 0.0) + 16.0 * item.let_through() * 255.0 + 4096.0 * (if item.patches > 0.0 then item.patched() else 0.0) * 255.0 + 1048576.0 * slot.to_float())
     # Under 0 for the sky (std.gfx3d.56). A veil's own `alpha` (std.gfx3d.68).
-    out.push_f32_le(if slot > 0 then item.alpha.max(0.0).min(1.0) elif item.backdrop then (if item.tile < 0.0 then -2.0 else -1.0) elif item.layers != none then item.tile else item.cutoff.max(0.0))
+    # From -8 down, a relief (std.gfx3d.125).
+    out.push_f32_le(if slot > 0 then item.alpha.max(0.0).min(1.0) elif item.backdrop then (if item.tile < 0.0 then -2.0 else -1.0) elif item.layers != none then item.tile elif item.sunk() then item.relief_code() else item.cutoff.max(0.0))
     # Where the item's joint matrices start, for a mesh that bends; the colors
     # of the two lights, 24 bits each, which a float holds exactly; and the glow,
     # which neither color tints.
