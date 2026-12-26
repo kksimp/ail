@@ -78,5 +78,5 @@ fresh: one side a call, the last whole round fading in over the next. The game n
   raises it.
 - **What a side leaves out.** Finishes, grass, rain, contact shadows and the bed of water: none can be told in a picture
   128 pixels a side, and each would give the sides larger shaders. What changes the light of the whole street stays:
-  probes, lying snow and the clouds' shadows. `prepare` makes the sides' pipelines with the scene's own.
+  probes, lying snow and the clouds' shadows. `prepare` makes the sides' pipelines and passes with the scene's own.
 - `Timings.around_ms` is the time on the card of the last side known to be done. `gpu_ms` stays the frame's.

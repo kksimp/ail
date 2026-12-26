@@ -24,8 +24,8 @@ second picture, no number for each item and no table.
   still draw with one call.
 - **The row rides in the record's blue** (`blue + 2 * row`): the record is no
   larger, and an item without dyes writes what it wrote.
-- **No effect bit.** Dyed items have pipelines of their own, made with the first
-  dyes, with the dyes in the place of the emissive map (Vulkan) or at three
+- **No effect bit.** Dyed items have pipelines of their own, made for the first
+  scene with such an item (`prepare`, or a frame), with the dyes in the place of the emissive map (Vulkan) or at three
   texture slots only that copy of the shader has (Metal). Nobody else pays.
 - **Fixed colors far away** (`over`) are laid on the small pictures alone. The
   slot `DYE_FIXED` shows those at every size: a far body whose hand reads one spot
