@@ -2296,11 +2296,68 @@ pub struct Finish
     ## wraps past the edge of a shadow is not kept off by what casts
     ## shadow from nearer than this (the thing itself).
     pub thick float = 0.25
+    ## Cloth (std.gfx3d.102): the color `0xRRGGBB` of the soft shine its
+    ## fibres give where the surface is seen or lit at a slant, added to the
+    ## material's own light. 0 for none.
+    pub sheen int = 0
+    ## How wide that shine is: from 0.25, a tight rim as on satin, to 1,
+    ## all over as on felt.
+    pub sheen_rough float = 0.5
 
 pub MAX_FINISHES := 8
 
 ## The floats of a finish in `Scene.finish_block`.
-pub FINISH_FLOATS := 8
+pub FINISH_FLOATS := 12
+
+## What `sheen_light` takes for a `Finish.sheen_rough`: 1 over its square,
+## which is no less than 0.05.
+pub fn sheen_nap(rough float) float
+    1.0 / (rough * rough).max(0.05)
+
+## The share of a light that cloth's fibres add (std.gfx3d.102), for a
+## `sheen_nap` of `nap`: `nl`, `nv` and `nh` are the cosines between the
+## normal and the light, the normal and the eye, and the normal and the
+## direction halfway between those two. The distribution of Estevez and
+## Kulla ("Production Friendly Microfacet Sheen BRDF", 2017) with the
+## visibility of Neubelt and Pettineo ("Crafting a Next-Gen Material
+## Pipeline for The Order: 1886", 2013), times `nl` and pi: AIL's lights
+## carry no 1 / pi.
+pub fn sheen_light(nap float, nl float, nv float, nh float) float
+    if nl <= 0.0
+        return 0.0
+    seen := nv.abs().max(0.0001)
+    across := (1.0 - nh * nh).max(0.0001)
+    (2.0 + nap) * across.pow(nap * 0.5) * nl * 0.125 / (nl + seen - nl * seen).max(0.001)
+
+## The color of cloth's shine at a place of `item` and its `sheen_nap`
+## there (std.gfx3d.102), by the item's finishes as `skin_in` has them.
+pub fn sheen_in(table List[Finish], item Instance, red float, pixels float)(Vec3, float)
+    most := table.len().min(MAX_FINISHES)
+    low, high := finish_mask(red)
+    mut out := v3(0.0, 0.0, 0.0)
+    mut naps := 0.0
+    mut shares := 0.0
+    if n := finish_held(item.finish, most)
+        if table[n].sheen != 0
+            k := low * finish_share(pixels, table[n].near)
+            out = out.plus(rgb_part(table[n].sheen, k))
+            naps += sheen_nap(table[n].sheen_rough) * k
+            shares += k
+    if n := finish_held(item.finish_over, most)
+        if table[n].sheen != 0
+            k := high * finish_share(pixels, table[n].near)
+            out = out.plus(rgb_part(table[n].sheen, k))
+            naps += sheen_nap(table[n].sheen_rough) * k
+            shares += k
+    (out, naps / shares.max(1.0e-6))
+
+## The color `0xRRGGBB` as three floats from 0 to `k`.
+fn rgb_part(color int, k float) Vec3
+    v3(
+        (color / 65536 % 256).to_float() / 255.0 * k,
+        (color / 256 % 256).to_float() / 255.0 * k,
+        (color % 256).to_float() / 255.0 * k,
+    )
 
 ## How much of a finish's close form a place gets that covers `pixels` a
 ## metre: 1 from `near`, 0 at half of `near` and under.
@@ -2378,7 +2435,8 @@ fn scatter_of(finish Finish, share float, pixels float) Vec3
 
 ## What the shaders read of the finishes (std.gfx3d.89): for each of
 ## `MAX_FINISHES`, `FINISH_FLOATS` floats: its `scatter` as three floats
-## from 0 to 1, its `near`, its `thick` and three that are 0.
+## from 0 to 1, its `near`, its `thick`, three that are 0, its `sheen` as
+## three floats and its `sheen_nap` (0 with no sheen).
 pub fn Scene.finish_block(self) List[float]
     mut out := [0.0 for _ in 0..MAX_FINISHES * FINISH_FLOATS]
     for i in 0..self.finishes.len().min(MAX_FINISHES)
@@ -2390,6 +2448,11 @@ pub fn Scene.finish_block(self) List[float]
         # A `near` of 0 or less is full at any distance.
         out[o + 3] = finish.near.max(1.0e-6)
         out[o + 4] = finish.thick.max(0.0)
+        if finish.sheen != 0
+            out[o + 8] = (finish.sheen / 65536 % 256).to_float() / 255.0
+            out[o + 9] = (finish.sheen / 256 % 256).to_float() / 255.0
+            out[o + 10] = (finish.sheen % 256).to_float() / 255.0
+            out[o + 11] = sheen_nap(finish.sheen_rough)
     out
 
 ## What a shader divides by the distance from the eye to have

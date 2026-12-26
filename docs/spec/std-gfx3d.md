@@ -2339,6 +2339,33 @@ fn main()
         print("{gfx3d.skin_wrap(c, 0.35)} {gfx3d.skin_wrap(c, 0.12)} {gfx3d.skin_wrap(c, 0.06)}")
 ```
 
+**std.gfx3d.102** — Cloth. A finish (std.gfx3d.89) with a `sheen`, a color
+`0xRRGGBB`, adds to the material's own light the soft shine that fibres
+give where a surface is lit and seen at a slant. For the sun and each lamp
+the surface gains the light's color times the sheen times
+`sheen_light(nap, nl, nv, nh)`, which is
+`(2 + nap) * (1 - nh * nh) ^ (nap / 2) * nl / (8 * (nl + nv - nl * nv))`
+for the cosines between the normal and the light (`nl`), the eye (`nv`) and
+the direction halfway between them (`nh`), and 0 where `nl` is not above 0.
+`nap` is `sheen_nap(Finish.sheen_rough)`, 1 over the square of the
+roughness (0.5 by default) and at most 20: a low roughness keeps the shine
+to the rim, 1 spreads it over the surface. The sheen counts by the finish's
+share of the place and by `finish_share` there (`sheen_in`), so far away
+the surface is the plain material to the bit; it is as shadowed as the
+light it comes from; and nothing is taken from the material's own light,
+which a cloth wants rough. The sky and the surroundings add no sheen. The
+three renderers draw the same picture. *(ADR 1813)*
+
+```ail rules=std.gfx3d.102
+use std.gfx3d
+
+fn main()
+    nap := gfx3d.sheen_nap(0.5)
+    # Head on, and lit and seen at a slant.
+    print(gfx3d.sheen_light(nap, 1.0, 1.0, 1.0) < 0.01)
+    print(gfx3d.sheen_light(nap, 0.3, 0.3, 0.3) > 0.2)
+```
+
 ```ail rules=std.gfx3d.88
 use std.gfx3d
 

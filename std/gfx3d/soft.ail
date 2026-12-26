@@ -315,6 +315,8 @@ fn lamps(
     many List[float] = [],
     wrap (float, float, float) = (0.0, 0.0, 0.0),
     sunk float = 0.0,
+    sheen (float, float, float) = (0.0, 0.0, 0.0),
+    nap float = 0.0,
 )(gfx3d.Vec3, gfx3d.Vec3, gfx3d.Vec3)
     # Skin (std.gfx3d.92): how far past the edge of a lamp's shadow its
     # light still falls.
@@ -386,6 +388,14 @@ fn lamps(
             continue
         else
             lit = lit.plus(color.times(facing))
+        if sheen.0 + sheen.1 + sheen.2 > 0.0
+            # Cloth's shine (std.gfx3d.102).
+            shone := gfx3d.sheen_light(nap, facing, n.dot(sight), n.dot(l.plus(sight).unit()))
+            mirrored = mirrored.plus(gfx3d.v3(
+                color.x * sheen.0 * shone,
+                color.y * sheen.1 * shone,
+                color.z * sheen.2 * shone,
+            ))
         if gloss < 0.0
             own, plain := material_highlight(n, l, sight, -1.0 - gloss)
             tinted = tinted.plus(color.times(own))
@@ -468,6 +478,8 @@ fn shade(
     wrap (float, float, float) = (0.0, 0.0, 0.0),
     sunk float = 0.0,
     sunk_map float = 0.0,
+    sheen (float, float, float) = (0.0, 0.0, 0.0),
+    nap float = 0.0,
 )(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
     # Light on the far side comes through by the item's `through` (std.gfx3d.55).
@@ -568,6 +580,8 @@ fn shade(
         many: many,
         wrap: wrap,
         sunk: sunk,
+        sheen: sheen,
+        nap: nap,
     )
     if material or (light.mirror > 0.0 and glint > 0.0)
         # The sky's light, mirrored (std.gfx3d.48). A material mirrors it
@@ -638,6 +652,20 @@ fn shade(
         toward := gfx3d.v3(0.0 - light.dir.x, 0.0 - light.dir.y, 0.0 - light.dir.z)
         k := glint * lambert / facing * highlight(unit, toward, sight, polish)
         mirrored = mirrored.plus(sun.times(k))
+    if sheen.0 + sheen.1 + sheen.2 > 0.0 and lambert > 0.0 and facing > 0.0
+        # Cloth's shine in the sun (std.gfx3d.102), as shadowed as its light.
+        toward := gfx3d.v3(0.0 - light.dir.x, 0.0 - light.dir.y, 0.0 - light.dir.z)
+        shone := lambert / facing * gfx3d.sheen_light(
+            nap,
+            facing,
+            unit.dot(sight),
+            unit.dot(toward.plus(sight).unit()),
+        )
+        mirrored = mirrored.plus(gfx3d.v3(
+            sun.x * sheen.0 * shone,
+            sun.y * sheen.1 * shone,
+            sun.z * sheen.2 * shone,
+        ))
     mirrored = mirrored.plus(gfx3d.v3(head_r * tinted.x, head_g * tinted.y, head_b * tinted.z))
     # The surroundings' light from where the surface faces (std.gfx3d.60), in
     # linear light under a grade.
@@ -1094,12 +1122,17 @@ fn fill_triangle(
             # finishes and how close the place is.
             mut wrap := (0.0, 0.0, 0.0)
             mut sunk := 0.0
+            mut sheen := (0.0, 0.0, 0.0)
+            mut nap := 0.0
             if finishes.len() > 0 and (item.finish != none or item.finish_over != none)
                 if eye := camera.eye()
                     far := at_world.minus(eye).length().max(gfx3d.DETAIL_NEAREST)
                     wide, thick := gfx3d.skin_in(finishes, item, red, detail / far)
                     wrap = (wide.x, wide.y, wide.z)
                     sunk = thick
+                    shine_of, napped := gfx3d.sheen_in(finishes, item, red, detail / far)
+                    sheen = (shine_of.x, shine_of.y, shine_of.z)
+                    nap = napped
             # Water's ripples turn its normal (std.gfx3d.69).
             if wet_one := veil
                 if wet_one.waves != 0.0
@@ -1198,6 +1231,8 @@ fn fill_triangle(
                 wrap: wrap,
                 sunk: sunk,
                 sunk_map: sunk * sink,
+                sheen: sheen,
+                nap: nap,
             )
             # A graded frame has added what the surface gives off already.
             if grade == none

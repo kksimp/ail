@@ -1,0 +1,115 @@
+## Cloth (std.gfx3d.102): a finish's `sheen` adds the soft shine of fibres
+## where the surface is lit and seen at a slant; far away the surface is
+## the plain material.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn near_to(a float, b float) bool
+    (a - b).abs() < 1.0e-6 * (1.0 + b.abs())
+
+fn part(img image.Image, x int, y int, shift int) int
+    (img.pixel(x, y) >> shift) & 255
+
+## A ball of radius 1.
+fn ball(rings int, around int) gfx3d.Mesh
+    mut positions := [0.0 for _ in 0..0]
+    mut indices := [0 for _ in 0..0]
+    for i in 0..rings + 1
+        lat := float.PI * i.to_float() / rings.to_float()
+        for j in 0..around + 1
+            lon := 2.0 * float.PI * j.to_float() / around.to_float()
+            positions.push(lat.sin() * lon.cos())
+            positions.push(lat.cos())
+            positions.push(lat.sin() * lon.sin())
+    for i in 0..rings
+        for j in 0..around
+            a := i * (around + 1) + j
+            b := a + around + 1
+            indices.push(a)
+            indices.push(a + 1)
+            indices.push(b)
+            indices.push(a + 1)
+            indices.push(b + 1)
+            indices.push(b)
+    gfx3d.Mesh(positions: positions, normals: positions, indices: indices)
+
+## How many pixels differ by more than 2 in a channel.
+fn differing(a image.Image, b image.Image) int
+    mut count := 0
+    for y in 0..a.height
+        for x in 0..a.width
+            for shift in [24, 16, 8]
+                if (part(a, x, y, shift) - part(b, x, y, shift)).abs() > 2
+                    count += 1
+                    break
+    count
+
+## The most that a pixel of `a` is bluer than that of `b`.
+fn gain(a image.Image, b image.Image) int
+    mut most := 0
+    for y in 0..a.height
+        for x in 0..a.width
+            most = most.max(part(a, x, y, 8) - part(b, x, y, 8))
+    most
+
+fn main() ! render.RenderError
+    # The nap: 1 over the square of the roughness, which is no less than 0.05.
+    print("nap {near_to(gfx3d.sheen_nap(0.5), 4.0)} {near_to(gfx3d.sheen_nap(1.0), 1.0)} {near_to(gfx3d.sheen_nap(0.0), 20.0)}")
+    # The share of a light: none from behind, most where the surface is
+    # seen and lit at a slant, less head on.
+    head_on := gfx3d.sheen_light(4.0, 1.0, 1.0, 1.0)
+    slant := gfx3d.sheen_light(4.0, 0.3, 0.3, 0.3)
+    print("behind {gfx3d.sheen_light(4.0, -0.2, 0.5, 0.1)} head on {head_on < 0.01} at a slant {slant > 0.2}")
+    print("at a slant exactly {near_to(slant, 6.0 * 0.91 * 0.91 * 0.3 * 0.125 / 0.51)}")
+    # A tighter nap keeps the shine nearer the rim.
+    print("tighter {gfx3d.sheen_light(16.0, 0.7, 0.7, 0.9) < gfx3d.sheen_light(2.0, 0.7, 0.7, 0.9)}")
+    wool := gfx3d.Finish(sheen: 0x8090ff, sheen_rough: 0.5, near: 20.0)
+    skin := gfx3d.Finish(scatter: 0x804020, near: 20.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.0), gfx3d.v3(0.0, 0.0, 0.0), 40.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0x000000)
+    scene.finishes = [wool, skin]
+    mut r := render.software()
+    coat := r.add_mesh(ball(24, 48))
+    mut one := gfx3d.Instance(mesh: coat, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x202040, rough: 0.9)
+    one.finish = 0
+    # The sheen at a place: all of it close and where the roughness
+    # picture's red is 0, none far away, none where another finish is.
+    close, nap := gfx3d.sheen_in(scene.finishes, one, 0.0, 40.0)
+    print("close {near_to(close.x, 128.0 / 255.0)} {near_to(close.z, 1.0)} nap {near_to(nap, 4.0)}")
+    far, _ := gfx3d.sheen_in(scene.finishes, one, 0.0, 5.0)
+    half, half_nap := gfx3d.sheen_in(scene.finishes, one, 0.0, 15.0)
+    print("far {far.z} between {near_to(half.z, 0.5)} nap {near_to(half_nap, 4.0)}")
+    one.finish_over = 1
+    other, _ := gfx3d.sheen_in(scene.finishes, one, 1.0, 40.0)
+    print("where skin is {other.z}")
+    one.finish_over = none
+    block := scene.finish_block()
+    print("block {block.len()} {near_to(block[8], 128.0 / 255.0)} {block[10]} {block[11]} {block[gfx3d.FINISH_FLOATS + 11]}")
+    # The sun from the right and a little behind: the rim that faces it
+    # shines in the sheen's color.
+    scene.light = gfx3d.Light(dir: gfx3d.v3(-1.0, 0.0, 0.5).unit(), ambient: 0.0, diffuse: 1.0)
+    mut bare := one
+    bare.finish = none
+    scene.items = [bare]
+    plain := r.render(scene, 96, 96)?
+    scene.items = [one]
+    worn := r.render(scene, 96, 96)?
+    print("the rim shines {gain(worn, plain) > 40}, nowhere darker {gain(plain, worn) == 0}")
+    print("away from the sun as before {part(worn, 20, 48, 8) == part(plain, 20, 48, 8)}")
+    # Seen from far, or with less `quality`, cloth is the plain material.
+    scene.finishes = [gfx3d.Finish(sheen: 0x8090ff, near: 2000.0), skin]
+    print("far form: {differing(r.render(scene, 96, 96)?, plain)} pixels differ")
+    scene.finishes = [wool, skin]
+    scene.quality = 0.05
+    print("low quality: {differing(r.render(scene, 96, 96)?, plain)} pixels differ")
+    scene.quality = 1.0
+    # A lamp's light shines on it too.
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 0.0, diffuse: 0.0, points: [
+        gfx3d.PointLight(at: gfx3d.v3(6.0, 0.0, -3.0), color: 0xffffff, strength: 1.0, reach: 20.0),
+    ])
+    lamp_worn := r.render(scene, 96, 96)?
+    scene.items = [bare]
+    lamp_plain := r.render(scene, 96, 96)?
+    print("lamp: the rim shines {gain(lamp_worn, lamp_plain) > 20}")

@@ -64,7 +64,7 @@ pub error struct MetalError "{self.why}"
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; float4 lots; float4 finish[17]; };
+    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; float4 lots; float4 finish[25]; };
     struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
     struct Skin \{ float4 joints; float4 weights; };
     struct Bent \{ float4 at; float3 n; };
@@ -215,6 +215,14 @@ SHADERS := """
         float s = edge * edge * edge * edge * edge;
         float whole = k * k * v * nl;
         return float2(whole * (1.0 - s), whole * s);
+    }
+    // gfx3d.sheen_light (std.gfx3d.102): the share of a light from `l` that
+    // cloth's fibres add, for the nap `nap`.
+    static float sheen_light(float nap, float nl, float nv, float3 n, float3 l, float3 sight) \{
+        if (nl <= 0.0) return 0.0;
+        float nh = dot(n, normalize(l + sight));
+        float across = max(1.0 - nh * nh, 0.0001);
+        return (2.0 + nap) * pow(across, nap * 0.5) * nl * 0.125 / max(nl + nv - nl * nv, 0.001);
     }
     // gfx3d.material_around and material_share: the share of its surroundings
     // each channel of a material that rough mirrors, seen at the cosine `nv`.
@@ -550,6 +558,11 @@ SHADERS := """
         // faces away, before the light's shadow map is asked: the `thick`
         // of each finish that scatters here (gfx3d.skin_in).
         float sunk = 0.0;
+        // Cloth's shine here (std.gfx3d.102, gfx3d.sheen_in): its color and
+        // its nap, by the shares of the finishes that have one.
+        float3 sheen = float3(0.0);
+        float nap = 0.0;
+        float napped = 0.0;
         if ((fx_set & 131072) != 0 && material && in.mat.x >= 2.0) \{
             int both = int(in.mat.x * 0.5);
             metal_held = in.mat.x - 2.0 * float(both);
@@ -559,21 +572,35 @@ SHADERS := """
                 int first = (both & 15) - 1;
                 int over = (both >> 4) - 1;
                 if (first >= 0) \{
-                    float4 one = f.finish[first * 2];
-                    float3 part = one.rgb * (saturate((0.4765 - red) / 0.4765)
-                                             * smoothstep(one.w * 0.5, one.w, pixels));
+                    float4 one = f.finish[first * 3];
+                    float much = saturate((0.4765 - red) / 0.4765) * smoothstep(one.w * 0.5, one.w, pixels);
+                    float3 part = one.rgb * much;
                     wrap += part;
-                    if (part.r + part.g + part.b > 0.0) sunk += f.finish[first * 2 + 1].x;
+                    if (part.r + part.g + part.b > 0.0) sunk += f.finish[first * 3 + 1].x;
+                    float4 cloth = f.finish[first * 3 + 2];
+                    if (cloth.w > 0.0) \{
+                        sheen += cloth.rgb * much;
+                        nap += cloth.w * much;
+                        napped += much;
+                    }
                 }
                 if (over >= 0) \{
-                    float4 one = f.finish[over * 2];
-                    float3 part = one.rgb * (saturate((red - 0.5235) / 0.4765)
-                                             * smoothstep(one.w * 0.5, one.w, pixels));
+                    float4 one = f.finish[over * 3];
+                    float much = saturate((red - 0.5235) / 0.4765) * smoothstep(one.w * 0.5, one.w, pixels);
+                    float3 part = one.rgb * much;
                     wrap += part;
-                    if (part.r + part.g + part.b > 0.0) sunk += f.finish[over * 2 + 1].x;
+                    if (part.r + part.g + part.b > 0.0) sunk += f.finish[over * 3 + 1].x;
+                    float4 cloth = f.finish[over * 3 + 2];
+                    if (cloth.w > 0.0) \{
+                        sheen += cloth.rgb * much;
+                        nap += cloth.w * much;
+                        napped += much;
+                    }
                 }
             }
         }
+        nap /= max(napped, 0.000001);
+        bool sheened = sheen.r + sheen.g + sheen.b > 0.0;
         float widest = max(wrap.r, max(wrap.g, wrap.b));
         float sun_strength = length(in.dir);
         // The sun's light on skin begins past the edge of its shadow.
@@ -602,7 +629,7 @@ SHADERS := """
             // Skin's wrapped light is not kept off by the thing itself:
             // finish[16].y is a metre towards the light in the map's depth.
             float sun_away = sun_strength > 0.0 ? min(sun_facing / sun_strength - 0.15, 0.0) : 0.0;
-            float deep = (in.s.z + sun_away * sunk * f.finish[16].y) * f.steps[k + 2].x + f.steps[k + 2].y;
+            float deep = (in.s.z + sun_away * sunk * f.finish[24].y) * f.steps[k + 2].x + f.steps[k + 2].y;
             float near = min(deep, 1.0) - (0.0015 + 0.006 * max(1.0 - lambert, 0.0)) * f.steps[k + 2].z;
             // The 2 by 2 texels around the place: each of the 9 it may
             // touch by how much of it lies within them.
@@ -763,6 +790,7 @@ SHADERS := """
                 } else \{
                     added += c * facing;
                 }
+                if (sheened) mirrored += c * (sheen * sheen_light(nap, facing, seen_at, n, l, sight));
                 if (material) \{
                     float2 both = material_light(rough_a, facing, seen_at, n, l, sight);
                     tinted += c * both.x;
@@ -771,6 +799,12 @@ SHADERS := """
                     float h = dot(n, normalize(l + sight));
                     if (h > 0.0) mirrored += c * shine * pow(h, gloss);
                 }
+            }
+            if (sheened && sun_facing > 0.0) \{
+                // Cloth's shine in the sun, as shadowed as its light.
+                float strength = length(in.dir);
+                mirrored += in.sun * (sheen * (sheen_light(nap, sun_facing / strength, seen_at, n, -in.dir / strength, sight)
+                                               * share * strength));
             }
             if (material && sun_facing > 0.0) \{
                 // The sun's highlight on a material, as shadowed as its light.
@@ -1588,7 +1622,7 @@ SHADERS := """
     }
     """
 
-FRAME_FLOATS := 304
+FRAME_FLOATS := 336
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
