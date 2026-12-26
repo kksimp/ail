@@ -75,6 +75,9 @@ SHADERS := """
     // The effects this copy of the mesh shader is built with, added up as
     // gfx3d.EXTRA_* (Scene.lit_extras): a scene without one runs no code of it.
     constant int fx_set [[function_constant(0)]];
+    // 1 in the copy of grass_v for fields whose ground has a growth picture
+    // (std.gfx3d.132), 0 in the other, which has no code for one.
+    constant int by_place [[function_constant(1)]];
     static float3 rgb_of(float packed) \{
         uint c = uint(packed);
         return float3(float((c >> 16) & 255), float((c >> 8) & 255), float(c & 255)) / 255.0;
@@ -1054,7 +1057,7 @@ SHADERS := """
         // What kind of grass grows where the blade stands before a tuft
         // pulls it: one pixel of the growth, up to 1 unit aside by the
         // blade's number (gfx3d.Ground.growth_at, std.gfx3d.132).
-        bool grown = g[o + 40] >= 0.0;
+        bool grown = by_place != 0;
         float dense = 1.0;
         float dry_here = 0.0;
         float high_share = 1.0;
@@ -2341,6 +2344,8 @@ pub struct Metal
     ## holds and where each one's words start; and the blades and points of
     ## the frame being drawn.
     grass_pso int = 0
+    ## The pipeline of fields whose ground has a growth picture (std.gfx3d.132).
+    grass_placed int = 0
     grounds List[gfx3d.Ground] = []
     land int = 0
     land_held int = -1
@@ -2613,13 +2618,14 @@ pub fn library_source() str
     "{SHADERS}\n{whole}"
 
 ## The mesh shader `name` of `library` with the code of `effects` alone: the
-## value of its function constant `fx_set`. MTLDataTypeInt is 29.
-fn mesh_function(library int, name str, effects int) int
+## value of its function constant `fx_set`, or of constant `at`.
+## MTLDataTypeInt is 29.
+fn mesh_function(library int, name str, effects int, at int = 0) int
     values := msg0(class_of("MTLFunctionConstantValues"), "new")
     unsafe
         held := mem.alloc(1, 0)
         held.write(effects)
-        msg3(values, "setConstantValue:type:atIndex:", address(mem.cast(held, 0.to_u8())), 29, 0)
+        msg3(values, "setConstantValue:type:atIndex:", address(mem.cast(held, 0.to_u8())), 29, at)
         made := msg3(
             library,
             "newFunctionWithName:constantValues:error:",
@@ -2733,9 +2739,9 @@ fn particle_pipeline(device int, library int, add bool) int ! MetalError
         pso
 
 ## The pipeline of grass: solid, of four samples, with the depth.
-fn grass_pipeline(device int, library int) int ! MetalError
+fn grass_pipeline(device int, library int, by_place bool = false) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
-    vf := msg1(library, "newFunctionWithName:", ns_string("grass_v"))
+    vf := mesh_function(library, "grass_v", if by_place then 1 else 0, at: 1)
     ff := msg1(library, "newFunctionWithName:", ns_string("grass_f"))
     if desc == 0 or vf == 0 or ff == 0
         return MetalError(why: "std.gfx3d.8: cannot load the shader `grass_v`")
@@ -2812,6 +2818,8 @@ fn Metal.encode_grass(
         return 0
     if self.grass_pso == 0
         self.grass_pso = grass_pipeline(self.device, self.library)?
+    if self.grass_placed == 0 and self.grounds.any(|g| g.growth != none)
+        self.grass_placed = grass_pipeline(self.device, self.library, by_place: true)?
     self.hold_land()?
     shadows := scene.light.shadows and self.map != 0
     if not shadows and self.lawn_blank == 0
@@ -2864,7 +2872,7 @@ fn Metal.encode_grass(
         block := pool_take(self.spare, floats.len() * 4)
         put_floats(block, floats)
         patch := pool_take(self.spare, 32)
-        msg1(enc, "setRenderPipelineState:", self.grass_pso)
+        mut piped := 0
         if floats.len() * 4 <= SET_BYTES_MOST
             msg3(enc, "setVertexBytes:length:atIndex:", address(block), floats.len() * 4, 0)
         else
@@ -2881,6 +2889,11 @@ fn Metal.encode_grass(
         msg3(enc, "setVertexBuffer:offset:atIndex:", self.land, 0, 1)
         msg2(enc, "setVertexTexture:atIndex:", if shadows then self.map else self.lawn_blank, 0)
         for tile in tiles
+            by_place := self.grounds[scene.grass[tile.field].ground].growth != none
+            wanted := if by_place then self.grass_placed else self.grass_pso
+            if wanted != piped
+                msg1(enc, "setRenderPipelineState:", wanted)
+                piped = wanted
             put_floats(patch, [
                 tile.tx.to_float(),
                 tile.tz.to_float(),

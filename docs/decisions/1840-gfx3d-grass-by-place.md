@@ -46,6 +46,10 @@ no soil at the feet of someone looking down.
   a step.
 - **Low blades at the feet** are extra blades with their own numbers after
   the square's, within 3.5 units.
+- **Two blade shaders on the card.** One for fields whose ground has a
+  `growth`, made when a ground first has one, and one without that code. A
+  field without a picture paid 0.07 to 0.10 ms at 1440p on an RTX 3070 for the
+  code it skipped.
 - **Short grass shades its ground less and lies over more,** so a mown place
   does not open into dark gaps.
 
