@@ -2484,9 +2484,14 @@ fn grassy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
     field := gfx3d.Grass(ground: land, at: gfx3d.v3(0.0, 0.0, 0.0), density: 250.0, reach: 50.0)
     scene.params = scene.grass_floor(field)
     bare := gpu.render(scene, 256, 256)?
-    for round in 0..4
-        scene.grass = [field]
-        scene.light.shadows = round == 3
+    for round in 0..5
+        # The last round draws the world curved (`Grass.curve`): the blades
+        # sink and their shadows stay those of the unsunk roots.
+        mut grown := field
+        if round == 4
+            grown.curve = 0.004
+        scene.grass = [grown]
+        scene.light.shadows = round >= 3
         scene.wind = if round > 0 then gfx3d.v3(0.7, 0.0, 0.2) else gfx3d.v3(0.0, 0.0, 0.0)
         scene.time = round.to_float() * 0.9
         scene.fog = if round == 2 then gfx3d.Fog(color: 0x8090a0, density: 0.03) else none

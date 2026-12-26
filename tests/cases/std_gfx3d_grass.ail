@@ -151,14 +151,19 @@ fn main() ! render.RenderError
         windy.wind = gfx3d.v3(3.0, 0.0, 0.0)
         if blown := windy.grass_blade(field, land, 4, 3, 0)
             print("wind: root stays {near(blown.root.x, here.root.x)}, tip moves {blown.point(8, 9).x > tip.x}")
-    # A curved world lowers a far root by the square of its level distance.
+    # A world drawn curved: the blade is drawn lower by the square of its
+    # root's level distance, and its root, light and shadow stay where they
+    # were, so a shadow's edge on the grass meets the one on the ground.
     mut bowed := field
-    bowed.curve = 0.001
-    if flat_blade := scene.grass_blade(field, land, 4, 3, 0)
-        if low_blade := scene.grass_blade(bowed, land, 4, 3, 0)
+    bowed.curve = 0.01
+    if flat_blade := scene.grass_blade(field, land, 4, 3, 0, shadow: 0.25)
+        if low_blade := scene.grass_blade(bowed, land, 4, 3, 0, shadow: 0.25)
             ex := flat_blade.root.x - 32.0
             ez := flat_blade.root.z - 20.0
-            print("curve lowers the root: {near(flat_blade.root.y - low_blade.root.y, 0.001 * (ex * ex + ez * ez))}")
+            drop := flat_blade.point(0, 9).y - low_blade.point(0, 9).y
+            print("curve lowers the blade: {near(drop, 0.01 * (ex * ex + ez * ez))}, by over a hand {drop > 0.1}")
+            print("its root stays: {near(flat_blade.root.y, low_blade.root.y)}")
+            print("its light stays: {near(flat_blade.lit.y, low_blade.lit.y) and near(flat_blade.foot.y, low_blade.foot.y)}")
     mut short := scene
     short.grass = [gfx3d.Grass(at: gfx3d.v3(0.0, 0.0, 0.0), ground: 0, density: 200.0, reach: 5.0)]
     print("past reach: {short.grass_blade(short.grass[0], land, 7, 7, 0) == none}")

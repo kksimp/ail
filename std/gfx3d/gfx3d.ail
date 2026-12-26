@@ -6421,9 +6421,11 @@ pub struct Grass
     ## that shades it, which a blade's foot follows: 0.5 for a ground drawn
     ## with `grass_shaded`, 0 for one drawn plainly.
     pub floor float = 0.5
-    ## For a world drawn curved: how far a blade's root is lowered for each
-    ## square unit of its level distance from the camera (0.00002 is 0.2 at
-    ## 100 units), as the game lowers its ground. 0 for a flat world.
+    ## For a world drawn curved: how far a blade is drawn lower for each
+    ## square unit of its root's level distance from the camera (0.00002 is
+    ## 0.2 at 100 units), as the game lowers its ground. Only the picture
+    ## sinks: light, shadows and haze are those of the unsunk root. 0 for a
+    ## flat world.
     pub curve float = 0.0
     ## How much of the light behind a blade comes through it (std.gfx3d.55).
     pub through float = 0.4
@@ -6479,6 +6481,9 @@ pub struct Blade
     pub lit Vec3
     pub foot Vec3
     pub taken float
+    ## How far below `root` the blade is drawn, in a world drawn curved
+    ## (`Grass.curve`): its light, shadow and haze are those of `root`.
+    pub sunk float = 0.0
 
 ## How far up blade point `k` of `points` is, 0 at the root to 1 at the tip:
 ## the points come in pairs across the blade, and the last is the tip.
@@ -6491,7 +6496,7 @@ pub fn Blade.point(self, k int, points int) Vec3
     half := self.wide * (1.0 - t * t) * (if k % 2 == 0 then -0.5 else 0.5)
     v3(
         self.root.x + self.lean.x * self.tall * t * t + self.side.x * half,
-        self.root.y + self.tall * t * (1.0 - t) + self.lean.y * self.tall * t * t,
+        self.root.y - self.sunk + self.tall * t * (1.0 - t) + self.lean.y * self.tall * t * t,
         self.root.z + self.lean.z * self.tall * t * t + self.side.z * half,
     )
 
@@ -6578,15 +6583,16 @@ pub fn Scene.grass_blade(
     phase := ((b >> 16) & 15).to_float() / 16.0 * 6.283185307179586
     level, along_x, along_z := ground.height_at(x, z)
     cr, cg, cb, grows := ground.cover_at(x, z)
-    mut root := v3(field.at.x + x, field.at.y + level, field.at.z + z)
+    root := v3(field.at.x + x, field.at.y + level, field.at.z + z)
     eye := self.camera.eye()
     mut away := field.near
+    # Where a root stands: a curved world lowers what is drawn, here only.
+    mut sunk := 0.0
     if from := eye
         away = root.minus(from).length()
-        # Where a root stands: the one place a curved world lowers it.
         ex := root.x - from.x
         ez := root.z - from.z
-        root = v3(root.x, root.y - field.curve * (ex * ex + ez * ez), root.z)
+        sunk = field.curve * (ex * ex + ez * ez)
     share := (field.near / away.max(1.0e-6)).min(1.0)
     keep := share * field.blades().to_float()
     if i.to_float() >= keep
@@ -6692,6 +6698,7 @@ pub fn Scene.grass_blade(
         lit: lit,
         foot: foot,
         taken: taken,
+        sunk: sunk,
     )
 
 fn grass_toned(light float, grade Grade?) float
