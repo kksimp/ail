@@ -2571,7 +2571,9 @@ differ a little from that vertex's. A solid box (std.gfx3d.78) and prepared
 bytes (std.gfx3d.75) are not taken over.
 
 It may keep more triangles than asked where a step would turn a triangle over or
-tear a border or a texture's seam. Triangles drawn from both sides stay so. Of
+tear a border or a texture's seam. `gfx3d.tube` and other shapes of flat faces
+have such a seam around every face: clear `mesh.uvs` first when no texture goes
+on it. Triangles drawn from both sides stay so. Of
 eight or more loose open strips narrower than the limit, such as cards of hair,
 a share stays and is made wider, so that they cover as much; other loose parts
 smaller than the limit go, except when only `triangles` is given. Where two
@@ -2587,9 +2589,10 @@ use std.gfx3d
 use std.gfx3d.simplify
 
 fn main()
-    # A tube of 24 sides along a bend, for things under 200 and under 40 pixels.
+    # A bent tube without a texture, for things under 200 and under 40 pixels.
     path := [gfx3d.v3((n.to_float() * 0.2).sin(), n.to_float() * 0.1, 0.0) for n in 0..40]
-    near := gfx3d.tube(path, 0.05)
+    mut near := gfx3d.tube(path, 0.05)
+    near.uvs.clear()
     far := simplify.levels(near, [200.0, 40.0, 8.0])
     print(far.len())                                                               # 2
     print(far[1].mesh.triangle_count() < near.triangle_count() / 2)                # true

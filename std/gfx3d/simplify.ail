@@ -10,15 +10,16 @@
 ## off (Garland and Heckbert's quadrics), with normals, colors and texture
 ## places counted in (Hoppe's). One thread, and ties go by place in the mesh:
 ## the same mesh gives the same levels on every computer. Slow work for a
-## frame: call it on a task of its own as the thing loads, or in a build.
+## frame: call it on a task of its own as the thing loads, or in a build. When
+## no texture goes on the mesh, clear its `uvs` first: their borders are kept,
+## and `gfx3d.tube` and its like have one around every face.
 use std.gfx3d
 
 ## A coarser mesh. `error` is how far its surface is off and `line` how far a
 ## border, a seam or the edge of a color moved, both in metres and by the
-## method's own estimate. `kept`
-## has for each vertex the vertex of the near mesh it was: it has that one's
-## color and joints; its place, normal and texture place are those that suit all
-## it stands in for.
+## method's own estimate. `kept` has for each vertex the vertex of the near mesh
+## it was: it has that one's color and joints; its place, normal and texture
+## place are those that suit all it stands in for.
 pub struct Coarse
     pub mesh gfx3d.Mesh
     pub error float
@@ -333,12 +334,32 @@ fn quadrics(mut w Work, across List[int], places int, again List[bool])
                 e := t + k
                 o := across[e]
                 if o >= 0
-                    and w.tris[next(o)] == w.tris[e]
-                    and w.tris[o] == w.tris[next(e)]
+                    and not parts(w, w.tris[next(o)], w.tris[e])
+                    and not parts(w, w.tris[o], w.tris[next(e)])
                     and not ends(w, w.tris[e], w.tris[next(e)], w.tris[prev(e)])
                     continue
                 draw_line(mut w, e)
         t += 3
+
+## Whether what the two sides of an edge look like at one place, vertices `a`
+## and `b`, is apart enough to see. The small corners of a round thing with
+## flat faces are not.
+fn parts(w Work, a int, b int) bool
+    if a == b
+        return false
+    mut normal := 0.0
+    mut color := 0.0
+    mut map := 0.0
+    for n in 0..w.looks
+        d := w.look[a * w.looks + n] - w.look[b * w.looks + n]
+        if n < 3
+            normal += d * d
+        elif n < w.looks - w.maps
+            color += d * d
+        else
+            map += d * d
+    step := COLOR_STEP / COLOR_OFF
+    normal > 1.0 or color > step * step or map > 0.0
 
 ## Whether a color ends at the edge from vertex `a` to `b`: the two have one
 ## color, and `c`, the third of their triangle, another.
