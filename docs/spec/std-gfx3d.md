@@ -726,7 +726,8 @@ one set with every effect from the first frame with lamps or shadows, draws
 the first frames of a new set with that, the same picture, and makes the
 set's own a shader a frame. `renderer.pipelines_made()` gives how many
 pipelines the GPU's driver was asked for so far and the milliseconds they
-took (0 on the CPU), so a program sees whether a frame waited for one;
+took added up (0 on the CPU), so a program sees whether a frame waited for
+one; on Vulkan `prepare` makes several at once and waits less than that sum;
 on Vulkan `AIL_3D_COLD=N` changes the shaders' bytes and nothing else, so that
 the driver's store of built shaders misses as on a first run. *(ADR 1733)*
 
