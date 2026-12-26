@@ -2218,6 +2218,21 @@ fn pool_give(pool int, p *u8, size int)
 OBJC_SLOTS := 2048
 OBJC_NAMES := Atomic(0)
 
+## Pipelines made by this program so far and the nanoseconds they took, for
+## `pipelines_made`.
+PIPES := Atomic(0)
+PIPES_NS := Atomic(0)
+
+fn pipe_made(began int)
+    PIPES.add(1)
+    PIPES_NS.add(time.mono_ns() - began)
+
+## How many pipelines Metal was asked for so far, and the milliseconds that
+## took: a program that reads it around a frame sees whether the frame waited
+## for one (std.gfx3d.63).
+pub fn pipelines_made()(int, float)
+    (PIPES.load(), PIPES_NS.load().to_float() / 1000000.0)
+
 ## The table's address; the first caller makes it.
 fn objc_table() int
     at := OBJC_NAMES.load()
@@ -2483,12 +2498,14 @@ fn pipeline(
     unsafe
         err := mem.alloc(1, 0)
         err.write(0)
+        began := time.mono_ns()
         pso := msg2(
             device,
             "newRenderPipelineStateWithDescriptor:error:",
             desc,
             address(mem.cast(err, 0.to_u8())),
         )
+        pipe_made(began)
         why := if pso == 0 then error_text(err.read()) else ""
         mem.free(err)
         msg0(desc, "release")
@@ -2521,12 +2538,14 @@ fn particle_pipeline(device int, library int, add bool) int ! MetalError
     unsafe
         err := mem.alloc(1, 0)
         err.write(0)
+        began := time.mono_ns()
         pso := msg2(
             device,
             "newRenderPipelineStateWithDescriptor:error:",
             desc,
             address(mem.cast(err, 0.to_u8())),
         )
+        pipe_made(began)
         why := if pso == 0 then error_text(err.read()) else ""
         mem.free(err)
         msg0(desc, "release")
@@ -2536,14 +2555,17 @@ fn particle_pipeline(device int, library int, add bool) int ! MetalError
             return MetalError(why: "std.gfx3d.8: {why}")
         pso
 
-## Makes the particles' pipelines when first needed and copies the frame's
-## records to a buffer the GPU reads.
-fn Metal.hold_sparks(mut self, records List[u8]) ! MetalError
-    if records.len() == 0
-        return
+## Makes the particles' pipelines when first needed.
+fn Metal.sparks_ready(mut self) ! MetalError
     if self.flake_over == 0
         self.flake_over = particle_pipeline(self.device, self.library, false)?
         self.flake_add = particle_pipeline(self.device, self.library, true)?
+
+## Copies the frame's particle records to a buffer the GPU reads.
+fn Metal.hold_sparks(mut self, records List[u8]) ! MetalError
+    if records.len() == 0
+        return
+    self.sparks_ready()?
     if records.len() > self.flake_bytes
         if self.flakes != 0
             msg0(self.flakes, "release")
@@ -2582,12 +2604,14 @@ fn depth_pipeline(
     unsafe
         err := mem.alloc(1, 0)
         err.write(0)
+        began := time.mono_ns()
         pso := msg2(
             device,
             "newRenderPipelineStateWithDescriptor:error:",
             desc,
             address(mem.cast(err, 0.to_u8())),
         )
+        pipe_made(began)
         why := if pso == 0 then error_text(err.read()) else ""
         mem.free(err)
         msg0(desc, "release")
@@ -3720,13 +3744,56 @@ fn Metal.choose_lit(mut self, scene gfx3d.Scene) ! MetalError
     if self.build_lit(at, 1)?
         self.lit_now = at
 
-## Makes now what the first `w` by `h` frame of `scene` would make: the
-## frame's pictures and the mesh pipelines for the set of effects it uses, so
-## that no frame waits for them (std.gfx3d.63).
+## Makes the passes over the frame that `run` would make for `scene`, when
+## they are not there yet.
+fn Metal.passes_ready(mut self, scene gfx3d.Scene) ! MetalError
+    w := self.w
+    h := self.h
+    aired := scene.shaft_pass(w, h) != none
+    hazy := scene.halo_pass(w, h) != none
+    lens := scene.focus_block(w, h) != none
+    settling := scene.smoothing != none
+    # Motion blur has nothing to go by before a second frame.
+    streaks := scene.motion != none
+    if streaks
+        self.hold_motion()?
+    if lens
+        self.hold_focus()?
+    if settling
+        self.hold_settle()?
+    if scene.look_block(w, h) != none
+        self.hold_look()?
+    if scene.adapting() != none
+        self.hold_meter()?
+    if scene.bloom_block(w, h) != none
+        self.hold_glow()?
+    if aired
+        self.hold_air()?
+    if hazy
+        self.hold_haze(marched: scene.halo_marches())?
+    if aired or hazy or lens or settling or streaks or scene.occlusion_block(
+        w,
+        h,
+    ) != none or scene.veils_meet() or scene.mirror_frame != none
+        self.hold_creases(half: scene.occlusion_half())?
+
+## Makes now what the first `w` by `h` frames of `scene` would make: the
+## frame's pictures, the pipelines of the shadow map, of the passes over the
+## frame and of what the items and particles are, and the mesh pipelines for
+## the set of effects it uses, so that no frame waits for them
+## (std.gfx3d.63).
 pub fn Metal.prepare(mut self, scene gfx3d.Scene, w int, h int) ! MetalError
     if w <= 0 or h <= 0
         return MetalError(why: "a picture needs a positive size")
     self.resize(w, h)?
+    if scene.light.shadows
+        self.map_ready(self.keeps_lamps and scene.lamp_shadows() > 0)?
+    if scene.items.any(|item| item.pose.len() > 0)
+        # Before the set: it holds pipelines for bent meshes only after these.
+        self.bent_ready()?
+    if scene.particles.len() > 0
+        self.sparks_ready()?
+    self.passes_ready(scene)?
     mask := scene.lit_extras() & FX_TOLD
     if mask != FX_TOLD
         _ := self.build_lit(self.lit_set(mask), 1000000)?
@@ -3819,11 +3886,8 @@ fn shader_body(code List[int]) str
     lines.push("return float3(v{code[at]}, v{code[at + 1]}, v{code[at + 2]});")
     lines.join(" ")
 
-## Makes the pipelines for bent meshes and copies the frame's joint matrices to
-## a buffer the GPU reads.
-fn Metal.hold_bones(mut self, joints List[u8]) ! MetalError
-    if joints.len() == 0
-        return
+## Makes the pipelines for bent meshes when first needed.
+fn Metal.bent_ready(mut self) ! MetalError
     if self.bent_pso == 0
         self.bent_pso = pipeline(
             self.device,
@@ -3847,6 +3911,12 @@ fn Metal.hold_bones(mut self, joints List[u8]) ! MetalError
         )
         self.bent_map_pso = depth_pipeline(self.device, self.library, false, bends: true)?
         self.bent_map_cut_pso = depth_pipeline(self.device, self.library, true, bends: true)?
+
+## Copies the frame's joint matrices to a buffer the GPU reads.
+fn Metal.hold_bones(mut self, joints List[u8]) ! MetalError
+    if joints.len() == 0
+        return
+    self.bent_ready()?
     if joints.len() > self.bone_bytes
         if self.bones != 0
             msg0(self.bones, "release")
@@ -3856,6 +3926,22 @@ fn Metal.hold_bones(mut self, joints List[u8]) ! MetalError
             self.bone_bytes = 0
             return MetalError(why: "std.gfx3d.26: cannot make the joint buffer")
     copy_bytes(msg0(self.bones, "contents"), joints)
+
+## Makes the shadow map's pipelines when first needed; with `held` also the one
+## that empties a single square, for a map that keeps a lamp's squares
+## (std.gfx3d.58): the second frame with such a lamp is the first to need it.
+fn Metal.map_ready(mut self, held bool) ! MetalError
+    if self.map_pso == 0
+        self.map_pso = depth_pipeline(self.device, self.library, false)?
+        self.map_cut_pso = depth_pipeline(self.device, self.library, true)?
+    if held and self.wipe_pso == 0
+        self.wipe_pso = depth_pipeline(self.device, self.library, false, wipe: true)?
+        wipe_desc := msg0(class_of("MTLDepthStencilDescriptor"), "new")
+        # MTLCompareFunctionAlways is 7.
+        msg1(wipe_desc, "setDepthCompareFunction:", 7)
+        msg1(wipe_desc, "setDepthWriteEnabled:", 1)
+        self.wipe_depth = msg1(self.device, "newDepthStencilStateWithDescriptor:", wipe_desc)
+        msg0(wipe_desc, "release")
 
 ## Encodes the pass that draws the shadow map of `scene` into `command`.
 fn Metal.encode_map(
@@ -3870,17 +3956,8 @@ fn Metal.encode_map(
     # A square held from before (std.gfx3d.104) is kept as a lamp's held
     # squares are.
     lamps_held := faces.any(|sides| sides != 63) or self.square_keep.draw.any(|drawn| not drawn)
-    if lamps_held and self.wipe_pso == 0
-        self.wipe_pso = depth_pipeline(self.device, self.library, false, wipe: true)?
-        wipe_desc := msg0(class_of("MTLDepthStencilDescriptor"), "new")
-        # MTLCompareFunctionAlways is 7.
-        msg1(wipe_desc, "setDepthCompareFunction:", 7)
-        msg1(wipe_desc, "setDepthWriteEnabled:", 1)
-        self.wipe_depth = msg1(self.device, "newDepthStencilStateWithDescriptor:", wipe_desc)
-        msg0(wipe_desc, "release")
+    self.map_ready(lamps_held)?
     if self.map == 0
-        self.map_pso = depth_pipeline(self.device, self.library, false)?
-        self.map_cut_pso = depth_pipeline(self.device, self.library, true)?
         desc := msg4(
             class_of("MTLTextureDescriptor"),
             "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
@@ -4034,12 +4111,14 @@ fn flat_pipeline(
     unsafe
         err := mem.alloc(1, 0)
         err.write(0)
+        began := time.mono_ns()
         pso := msg2(
             device,
             "newRenderPipelineStateWithDescriptor:error:",
             desc,
             address(mem.cast(err, 0.to_u8())),
         )
+        pipe_made(began)
         why := if pso == 0 then error_text(err.read()) else ""
         mem.free(err)
         msg0(desc, "release")

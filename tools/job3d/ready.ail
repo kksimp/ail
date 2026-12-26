@@ -1,0 +1,142 @@
+## Whether `renderer.prepare` makes all that the frames after it need
+## (std.gfx3d.63, issue 3493): each kind of thing a scene may ask of a GPU in
+## turn is prepared and then drawn for four frames in which something moves,
+## and no frame may ask the driver for a pipeline.
+##
+##     ./ail run tools/job3d/ready.ail
+##
+## A line for each: its name, the pipelines made ahead and those made in the
+## frames, `true` when those are none. The last line says whether all are.
+## Without a GPU it stops: the processor's renderer makes none.
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+W := 160
+H := 90
+
+fn turned(angle float) gfx3d.Mat4
+    c := angle.cos()
+    n := angle.sin()
+    gfx3d.Mat4(m: [c, n, 0.0, 0.0, -n, c, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+
+## The same place with one more thing asked of it, named `what`.
+fn dress(mut scene gfx3d.Scene, what str, stem int, holes int)
+    if what == "sun"
+        or what == "a lamp's shadow"
+        or what == "shafts"
+        or what == "bent meshes with shadows"
+        scene.light.shadows = true
+    match what
+        "a lamp's shadow" =>
+            scene.light.points = [gfx3d.PointLight(at: gfx3d.v3(1.0, 3.0, 1.0), reach: 9.0)]
+            scene.light.lamp_shadows = 1
+        "particles" =>
+            some := [gfx3d.Particle(at: gfx3d.v3(0.0, 1.0, 1.0), size: 0.3, color: 0xffa040)]
+            scene.particles = [gfx3d.Particles(points: some, add: true)]
+        "cut-outs" =>
+            scene.items[1].texture = holes
+            scene.items[1].cutoff = 0.5
+        "a veil that fades where it meets" =>
+            scene.veils = [gfx3d.Veil(meet: 1.0)]
+            scene.items[1].veil = 0
+            scene.items[1].alpha = 0.5
+        "bent meshes" => _ := 0
+        "occlusion" => scene.occlusion = gfx3d.Occlusion()
+        "occlusion at half size" => scene.occlusion = gfx3d.Occlusion(half: true)
+        "bloom" => scene.bloom = gfx3d.Bloom()
+        "smoothing" => scene.smoothing = gfx3d.Smoothing()
+        "look" => scene.look = gfx3d.Look(saturation: 0.7)
+        "focus" => scene.focus = gfx3d.Focus()
+        "motion" => scene.motion = gfx3d.Motion()
+        "an eye that adapts" => scene.grade = gfx3d.Grade(adapt: gfx3d.Adapt())
+        "shafts" => scene.light.shafts = 0.6
+        "halos" =>
+            scene.light.points = [gfx3d.PointLight(at: gfx3d.v3(1.0, 3.0, 1.0), halo: 0.8)]
+        "a cone's halo" =>
+            down := gfx3d.v3(0.0, -1.0, 0.0)
+            scene.light.points = [gfx3d.PointLight(
+                at: gfx3d.v3(1.0, 3.0, 1.0),
+                halo: 0.8,
+                towards: down,
+            )]
+        "the frame before mirrored" =>
+            scene.light.mirror = 1.0
+            scene.items[0].shine = 0.9
+            scene.items[0].gloss = 400.0
+            scene.mirror_frame = gfx3d.MirrorFrame()
+        _ => scene.light.ambient = 0.3
+    if what == "bent meshes" or what == "bent meshes with shadows"
+        scene.items[1].mesh = stem
+        scene.items[1].pose = [gfx3d.identity(), turned(0.5)]
+
+fn main() ! render.RenderError
+    mut r := render.open()
+    print("ready: {r.backend()} {r.refused()}")
+    if r.backend() != "vulkan" and r.backend() != "metal"
+        return
+    floor := r.add_mesh(gfx3d.box(12.0, 0.2, 12.0))
+    cube := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    mut pole := gfx3d.box(0.5, 2.0, 0.5)
+    for i in 0..pole.vertex_count()
+        top := pole.positions[i * 3 + 1] > 0.0
+        pole.joints.extend([(if top then 1 else 0), 0, 0, 0])
+        pole.weights.extend([1.0, 0.0, 0.0, 0.0])
+    stem := r.add_mesh(pole)
+    mut px := List[u8]()
+    for k in 0..16 * 16
+        px.extend([200.to_u8(), 190.to_u8(), 150.to_u8(), (if k % 8 < 4 then 255 else 0).to_u8()])
+    holes := r.add_texture(
+        image.image(16, 16, bytes.from_list(px)) else return render.RenderError(why: "no picture")
+    )
+    mut all := true
+    # What stands on others comes after them: a thing made for one is there for the next.
+    for what in [
+        "plain",
+        "bent meshes",
+        "particles",
+        "look",
+        "an eye that adapts",
+        "bloom",
+        "motion",
+        "focus",
+        "smoothing",
+        "a veil that fades where it meets",
+        "halos",
+        "a cone's halo",
+        "the frame before mirrored",
+        "occlusion",
+        "occlusion at half size",
+        "cut-outs",
+        "sun",
+        "bent meshes with shadows",
+        "a lamp's shadow",
+        "shafts",
+    ]
+        mut scene := gfx3d.scene(
+            gfx3d.camera(gfx3d.v3(0.0, 2.5, 7.0), gfx3d.v3(0.0, 0.5, 0.0), 55.0, 16.0 / 9.0),
+            [
+                gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0x607050),
+                gfx3d.Instance(mesh: cube, at: gfx3d.v3(0.0, 0.8, 0.0), color: 0xa06040),
+                gfx3d.Instance(mesh: cube, at: gfx3d.v3(-2.0, 0.5, 0.0), color: 0x4060a0),
+            ],
+            0x8fb4d8,
+        )
+        dress(mut scene, what, stem, holes)
+        start, _ := r.pipelines_made()
+        r.prepare(scene, W, H)?
+        ahead, _ := r.pipelines_made()
+        for n in 0..4
+            on := n.to_float() * 0.1
+            scene.items[2].at = gfx3d.v3(-2.0 + on, 0.5, 0.0)
+            scene.camera = gfx3d.camera(
+                gfx3d.v3(on, 2.5, 7.0),
+                gfx3d.v3(0.0, 0.5, 0.0),
+                55.0,
+                16.0 / 9.0,
+            )
+            _ := r.render(scene, W, H)?
+        after, _ := r.pipelines_made()
+        all = all and after == ahead
+        print("{what}: {ahead - start} ahead, {after - ahead} in the frames, {after == ahead}")
+    print("no frame waited: {all}")
