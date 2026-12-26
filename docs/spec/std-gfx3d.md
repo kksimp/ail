@@ -2352,11 +2352,12 @@ GPU still draws the frame before.
 place, and the slopes along x and z. The field's `at` is where the ground's
 corner stands. The ground is cut into squares of `GRASS_TILE` (8) units, and
 a square holds `Grass.blades()` blades, `density` a square unit and at most
-`GRASS_MOST`. Blade `i` of square `tx`, `tz` is `scene.grass_blade(field,
+`GRASS_MOST` (262144). Blade `i` of square `tx`, `tz` is `scene.grass_blade(field,
 ground, tx, tz, i)`: its place is `grass_place(grass_seed(tx, tz), i)`,
-65536ths of the square, moved by `grass_shift`, up to 0.35 of the blades'
+65536ths of the square, every fourth blade in the same quarter of it and
+every sixteenth in the same quarter of that, moved by `grass_shift`, up to 0.35 of the blades'
 spacing each way, so that they stand in no rows, and `grass_hash` gives its height (0.6 to 1.4 of
-`height`), turn, lean, shade and flutter. With `tufts` (0 to 1, 0.6
+`height`), turn, lean, shade and flutter. With `tufts` (0 to 1, 0.3
 unless the field says otherwise) blades gather: `grass_tuft(x, z)` is the
 middle of the tuft a place belongs to, the nearest of one middle anywhere in
 each cell of `GRASS_TUFT` (0.32) units, looked for in the four cells around
@@ -2366,9 +2367,12 @@ leans out from the middle by `GRASS_SPLAY` times `tufts` a unit. These are sums 
 under 2^20, which every renderer works alike, so the same place grows the
 same blade whatever the camera, and squares meet without a seam. With `d`
 from the camera to the root, the field draws the share `min(1, near / d)` of
-its blades (`Grass.share`; from `thin_from` units on, 25 unless the field
-says otherwise and 0 for never, times `min(1, thin_from / d)` as well), the lowest numbers first, each wider by one over that share, so
-the ground stays as covered; the last tenth of them (`GRASS_GROW`) rise from
+its blades (`Grass.share`; `near` is 5 unless the field says otherwise; from
+`thin_from` units on, 15 and 0 for never, times `min(1, thin_from / d)` as
+well), so `density` (1200) is the number close by. They are the lowest
+numbers, each `grass_widen(share)` as wide, the share to the power -0.75, so
+the grass covers less far off, where the ground has its colour
+(std.gfx3d.115); the last tenth of them (`GRASS_GROW`) rise from
 nothing as the camera nears, and over the last fifth of `reach`
 (`GRASS_SINK`) blades sink into the ground and take the colour `far`. Past
 `reach` nothing is drawn. A blade is a strip of `points` points (9, 5 or 3;
@@ -2399,7 +2403,8 @@ field as an item's `glow` does. The mean colour of a patch of grass is the
 same at any distance: a look along the ground sees only tips, and a look
 down sees roots and ground between them, so each blade is evened.
 `Grass.thick()` is how many blades a level look meets in a unit of height
-(blades a square unit times width, height and `GRASS_CROSS`, 0.8), the
+close by (blades a square unit times width, height and `GRASS_CROSS`, 0.8;
+where the share `s` is drawn, `s * grass_widen(s)` of it), the
 look sees the tangent of its slant to the ground over that deep into a
 blade's height, and `grass_seen(deep)` is what it then sees: the share of
 the fall from tip colour to root colour and the share of the ground. To
@@ -2408,14 +2413,16 @@ height, a look at grass a few steps off) less the mean seen at its own
 slant (`Blade.even`), nothing where the look is steeper than that, and
 none of it once the blade has sunk into the ground. `scene.grass_tiles(grounds)` is the squares a renderer
 draws: those within `reach` that may be in the picture, each with the
-blades its nearest place keeps and with 9 points within `GRASS_CLOSE` (12)
-units, 5 within `GRASS_MID` (40) and 3 beyond, less where `Grass.points` or
+blades its nearest place keeps (`count` of them: `first`, `first + step` and
+so on; a square within `GRASS_QUARTERS`, 16, units comes in quarters, and a
+quarter within half of that in quarters again) and with 9 points within `GRASS_CLOSE` (5)
+units, 5 within `GRASS_MID` (15) and 3 beyond, less where `Grass.points` or
 `detail` says so. `Timings.blades` and `blade_points` count what was sent
 (`grass_sent`). A GPU makes each blade in its vertex shader from the frame's
 floats (`scene.grass_block`) and the grounds' words (`ground_words`), one
-draw a square, all its blades one indexed list of triangles, solid, before the scene's items. At most `GRASS_FIELDS` (20)
+draw a square or part, all its blades one indexed list of triangles, solid, before the scene's items. At most `GRASS_FIELDS` (20)
 fields are drawn. Blades are thinner than a pixel, so the renderers agree
-in the mean colour of a block of pixels and not pixel by pixel. *(ADR 1807)*
+in the mean colour of a block of pixels and not pixel by pixel. *(ADR 1807, ADR 1826)*
 
 ```ail rules=std.gfx3d.95
 use std.gfx3d
@@ -2453,7 +2460,12 @@ taken by how much grows there, the cover's alpha between its four nearest
 pixels (`Ground.cover_share`), so a path or bare earth of the cover keeps
 its colour, and so does a pixel outside every field's square or of a veil.
 A blade's foot, the colour blades sink to and their evened mean follow the
-same sums. A pixel finds its field through a grid of 8 by 8 cells over the
+same sums. In a wet scene (std.gfx3d.49) that ground, by the same share
+(`gfx3d.grass_lawn` gives both), holds no film of water, no puddle and no
+rings, and darkens by `WET_LEAF` (0.5) of what bare ground loses (`soaked`
+with `lawn:`); the blades darken as much and mirror nothing, so rain draws
+no line where they end. Blades under a roof (std.gfx3d.85) darken too.
+A pixel finds its field through a grid of 8 by 8 cells over the
 fields' squares (`Scene.lawn_grid`, written into `scene.grass_block`), not
 by a loop: where two fields' squares share a cell the first in
 `Scene.grass` has it. For a curved world (`Grass.curve`) the height is
@@ -2478,4 +2490,18 @@ fn main()
     close := gfx3d.grass_under([field], block, [land], gfx3d.v3(128.0, 0.0, 11.0))
     far := gfx3d.grass_under([field], block, [land], gfx3d.v3(128.0, 0.0, 200.0))
     print(close.y < far.y and far.y < 1.0)
+**std.gfx3d.123** — In a wet scene (std.gfx3d.49) an item with a `cutoff`
+above 0 and no `layers`, a cut-out such as a tuft or a leaf card, holds no
+film of water: its shine, gloss and a material's roughness stay as dry, it has
+no puddle and no rings (std.gfx3d.82 and .83), and its color darkens by
+`WET_LEAF` (0.5) of what other surfaces lose (`soaked` with `leaf: true`).
+Its normals say up where its leaves hang every way, so as a film of water it
+would mirror the sun or a lamp from all of a lawn at once. *(ADR 1831)*
+
+```ail rules=std.gfx3d.123
+use std.gfx3d
+
+fn main()
+    left, shine, gloss := gfx3d.soaked(1.0, 1.0, 0.1, 8.0, leaf: true)
+    print("{left:.2} {shine} {gloss}")
 ```

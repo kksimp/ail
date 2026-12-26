@@ -801,6 +801,7 @@ fn mesh_fragment(
         m.op(59, [lamps.f_v3, lamps.added, 7])
         if lamps.lawn
             m.op(59, [lamps.f_v3, lamps.lawn_out, 7])
+            m.op(59, [lamps.f_float, lamps.lawn_part, 7])
         m.op(59, [lamps.f_v3, lamps.mirrored, 7])
         m.op(59, [lamps.f_v3, lamps.glow, 7])
         m.op(59, [lamps.f_v3, lamps.bounced, 7])
@@ -926,6 +927,8 @@ fn mesh_fragment(
                 b.one,
             ])
         wet = b.zero
+        if lamps.lawn
+            lawn_kept(mut m, b, d, mut lamps, glsl)
         if lamps.cover
             lamps.open = rain_open(mut m, b, d, lamps, glsl)
         if lamps.puddles
@@ -1001,6 +1004,21 @@ fn mesh_fragment(
             if lamps.cover
                 # No puddle where the rain does not reach (std.gfx3d.85).
                 lamps.puddle = emit(mut m, 133, b.float_t, [lamps.puddle, lamps.open])
+            if not layered and not veiled
+                # No puddle stands on a cut-out (std.gfx3d.123).
+                lamps.puddle = emit(mut m, 169, b.float_t, [
+                    emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), b.zero]),
+                    b.zero,
+                    lamps.puddle,
+                ])
+            if lamps.lawn
+                # Nor on ground under grass, by its share.
+                lamps.puddle = emit(mut m, 133, b.float_t, [lamps.puddle, emit(
+                    mut m,
+                    131,
+                    b.float_t,
+                    [b.one, lamps.lawn_share],
+                )])
             straight := emit(mut m, 80, b.v3, [b.zero, b.one, b.zero])
             unit = emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 12, b.v3, [
                 glsl,
@@ -1030,16 +1048,38 @@ fn mesh_fragment(
             b.one,
         ])
         wet = emit(mut m, 133, b.float_t, [wetness, up])
+        # A cut-out holds no film of water and darkens half as much
+        # (std.gfx3d.123): OpFOrdGreaterThan 186, OpSelect 169.
+        mut film := wet
+        if lamps.lawn
+            # Ground under grass does as the grass on it, by its share.
+            film = emit(mut m, 133, b.float_t, [wet, emit(
+                mut m,
+                131,
+                b.float_t,
+                [b.one, lamps.lawn_share],
+            )])
+        if not layered and not veiled
+            leaf := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), b.zero])
+            film = emit(mut m, 169, b.float_t, [leaf, b.zero, film])
+            dims := if lamps.lawn then lawn_dimmed(mut m, b, lamps, wet) else wet
+            wet = emit(mut m, 169, b.float_t, [
+                leaf,
+                emit(mut m, 133, b.float_t, [wet, lamps.half]),
+                dims,
+            ])
+        elif lamps.lawn
+            wet = lawn_dimmed(mut m, b, lamps, wet)
         short := emit(mut m, 12, b.float_t, [
             glsl,
             40,
             emit(mut m, 131, b.float_t, [lamps.half, shine]),
             b.zero,
         ])
-        shine = emit(mut m, 129, b.float_t, [shine, emit(mut m, 133, b.float_t, [short, wet])])
+        shine = emit(mut m, 129, b.float_t, [shine, emit(mut m, 133, b.float_t, [short, film])])
         # Standing water is nearer a mirror: the least gloss rises from
         # WET_GLOSS to WET_POOL with the fourth power of `wet`.
-        wet2 := emit(mut m, 133, b.float_t, [wet, wet])
+        wet2 := emit(mut m, 133, b.float_t, [film, film])
         mut stands := emit(mut m, 133, b.float_t, [wet2, wet2])
         if lamps.puddles
             # With puddles, water stands only in them (std.gfx3d.82).
@@ -1065,7 +1105,7 @@ fn mesh_fragment(
             emit(mut m, 131, b.float_t, [pooled, gloss]),
             b.zero,
         ])
-        gloss = emit(mut m, 129, b.float_t, [gloss, emit(mut m, 133, b.float_t, [dull, wet])])
+        gloss = emit(mut m, 129, b.float_t, [gloss, emit(mut m, 133, b.float_t, [dull, film])])
         if lamps.material
             # gfx3d.soaked_rough: towards MATERIAL_WET where it faces up.
             drier := emit(mut m, 12, b.float_t, [
@@ -1078,7 +1118,7 @@ fn mesh_fragment(
                 mut m,
                 133,
                 b.float_t,
-                [drier, wet],
+                [drier, film],
             )])
         if lamps.puddles
             # Standing water's shine and gloss, and a material as smooth as
@@ -1456,7 +1496,7 @@ fn mesh_fragment(
     if lamps.lawn
         # The ground under grass (std.gfx3d.115): before what the surface
         # gives off, the tone and the fog.
-        shaded = emit(mut m, 133, b.v3, [shaded, lawn_kept(mut m, b, d, lamps, glsl)])
+        shaded = emit(mut m, 133, b.v3, [shaded, lamps.lawn_rgb])
     if glows
         # The emissive map's colors, added when the item names one.
         uv2 := emit(mut m, 61, v2, [in_uv])
@@ -1958,6 +1998,10 @@ struct Lamps
     lawn_land int = 0
     lawn_int_ptr int = 0
     lawn_out int = 0
+    # The variable its share is written to, then what was read of the two.
+    lawn_part int = 0
+    lawn_rgb int = 0
+    lawn_share int = 0
     lawni List[int] = []
     lawnc List[int] = []
     cover_t int = 0
@@ -2109,6 +2153,7 @@ fn lamp_ids(mut m Module) Lamps
         lawn_land: m.id(),
         lawn_int_ptr: m.id(),
         lawn_out: m.id(),
+        lawn_part: m.id(),
         lawni: [m.id() for _ in 0..LAWN_INTS.len()],
         lawnc: [m.id() for _ in 0..LAWN_FLOATS.len()],
     )
@@ -2128,8 +2173,9 @@ fn lawn_int(b Base, l Lamps, v int) int
     0
 
 ## What a pixel keeps of its lit color where it lies on a field's ground
-## (std.gfx3d.115), three numbers: `gfx3d.grass_under` of its place.
-fn lawn_kept(mut m Module, b Base, d Depth, l Lamps, glsl int) int
+## (std.gfx3d.115), `lawn_rgb`, and how much of the place is that ground,
+## `lawn_share`: `gfx3d.grass_lawn` of its place.
+fn lawn_kept(mut m Module, b Base, d Depth, mut l Lamps, glsl int)
     f := b.float_t
     world := emit(mut m, 61, b.v3, [l.in_world])
     wx := emit(mut m, 81, f, [world, 0])
@@ -2176,6 +2222,7 @@ fn lawn_kept(mut m Module, b Base, d Depth, l Lamps, glsl int) int
     ok = emit(mut m, 167, d.bool_t, [ok, emit(mut m, 173, d.bool_t, [which, b.c0])])
     # Off every field's cell the pixel keeps its color and reads no more.
     m.op(62, [l.lawn_out, emit(mut m, 80, b.v3, [b.one, b.one, b.one])])
+    m.op(62, [l.lawn_part, b.zero])
     in_cell := m.id()
     off_cell := m.id()
     m.op(247, [off_cell, 0])
@@ -2364,10 +2411,17 @@ fn lawn_kept(mut m Module, b Base, d Depth, l Lamps, glsl int) int
             share,
         ])]))
     m.op(62, [l.lawn_out, emit(mut m, 80, b.v3, [kept[0], kept[1], kept[2]])])
+    m.op(62, [l.lawn_part, share])
     for merge in [over_it, off_square, off_cell]
         m.op(249, [merge])
         m.op(248, [merge])
-    emit(mut m, 61, b.v3, [l.lawn_out])
+    l.lawn_rgb = emit(mut m, 61, b.v3, [l.lawn_out])
+    l.lawn_share = emit(mut m, 61, b.float_t, [l.lawn_part])
+
+## The wetness that darkens ground under grass: by its share half of it.
+fn lawn_dimmed(mut m Module, b Base, l Lamps, wet int) int
+    half := emit(mut m, 133, b.float_t, [l.half, l.lawn_share])
+    emit(mut m, 133, b.float_t, [wet, emit(mut m, 131, b.float_t, [b.one, half])])
 
 ## Float `n` (an id) of the grass's block.
 fn lawn_float(mut m Module, b Base, d Depth, l Lamps, n int) int
@@ -7443,13 +7497,20 @@ pub fn grass_vertex_words() List[int]
     # instance is 0). SDiv is 135, SMod 139.
     nth := s.iadd(s.imul(s.e(61, s.int_t, [instance]), points), s.e(61, s.int_t, [vertex]))
     k := s.e(139, s.int_t, [nth, points])
-    i := s.e(135, s.int_t, [nth, points])
+    # Parts 2 and 3 of `more`: the first blade and the step to the next, 1
+    # for a whole square, 4 or 16 for a part of a near one.
+    i := s.iadd(
+        s.imul(s.e(135, s.int_t, [nth, points]), s.to_i(s.part(more, 3))),
+        s.to_i(s.part(more, 2)),
+    )
     # Float `n` of the frame's part, and of the field's.
     mut fr := List[int]()
     for n in 16..49
         fr.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(n)])]))
     # The sun's shadows: whether there are any, the light's matrix, the slots.
     shadows_on := s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(49)])])
+    # What rain takes of a blade's light (gfx3d.Scene.grass_wet).
+    rained := s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(53)])])
     mut lmf := List[int]()
     for n in 96..112
         lmf.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(n)])]))
@@ -7464,8 +7525,21 @@ pub fn grass_vertex_words() List[int]
     c255 := s.i(255)
     c8 := s.i(8)
     c16 := s.i(16)
-    u := s.iand(s.iadd(s.imul(i, s.i(48831)), seed), low16)
-    v := s.iand(s.iadd(s.imul(i, s.i(20097)), s.shr(seed, s.i(4))), low16)
+    # gfx3d.grass_place: every fourth blade is in the same quarter, every
+    # sixteenth in the same quarter of that.
+    c2 := s.i(2)
+    c4 := s.i(4)
+    half_side := s.i(32768)
+    fourth_side := s.i(16384)
+    j := s.shr(i, c4)
+    u := s.iadd(s.shr(s.iand(s.iadd(s.imul(j, s.i(48831)), seed), low16), c2), s.iadd(
+        s.imul(s.iand(i, c1), half_side),
+        s.imul(s.iand(s.shr(i, c2), c1), fourth_side),
+    ))
+    v := s.iadd(s.shr(s.iand(s.iadd(s.imul(j, s.i(20097)), s.shr(seed, c4)), low16), c2), s.iadd(
+        s.imul(s.iand(s.shr(i, c1), c1), half_side),
+        s.imul(s.iand(s.shr(i, s.i(3)), c1), fourth_side),
+    ))
     side_len := s.f(gfx3d.GRASS_TILE)
     per := s.f(1.0 / 65536.0)
     a := s.hash(s.iadd(seed, s.imul(i, s.i(9973))), hk)
@@ -7588,6 +7662,9 @@ pub fn grass_vertex_words() List[int]
         s.least(s.div(fd[24], s.most(away, tiny)), one),
         s.least(s.div(fd[32], s.most(away, tiny)), one),
     )
+    # gfx3d.grass_widen (Sqrt is 31).
+    share_root := s.ext(31, s.float_t, [s.most(share, tiny)])
+    widen := s.div(one, s.mul(share_root, s.ext(31, s.float_t, [share_root])))
     keep := s.mul(share, fd[25])
     fi := s.to_f(i)
     grow := s.least(s.div(s.sub(keep, fi), s.add(s.mul(keep, s.f(gfx3d.GRASS_GROW)), one)), one)
@@ -7760,12 +7837,16 @@ pub fn grass_vertex_words() List[int]
     own := s.add(many, s.mul(s.sub(own_one, many), share))
     lambert := s.mul(s.mul(s.add(s.mul(own, s.sub(one, m)), s.mul(flat, m)), fr[11]), sunlit)
     down := s.sub(half, s.mul(half, s.part(floor, 1)))
-    lit := s.vadd(
-        s.vsub(
-            s.scaled(s.vec3(fr[16], fr[17], fr[18]), fd[33]),
-            s.scaled(s.vec3(fr[20], fr[21], fr[22]), down),
+    dry := s.sub(one, s.mul(rained, s.part(floor, 1)))
+    lit := s.scaled(
+        s.vadd(
+            s.vsub(
+                s.scaled(s.vec3(fr[16], fr[17], fr[18]), fd[33]),
+                s.scaled(s.vec3(fr[20], fr[21], fr[22]), down),
+            ),
+            s.scaled(s.vec3(fr[12], fr[13], fr[14]), lambert),
         ),
-        s.scaled(s.vec3(fr[12], fr[13], fr[14]), lambert),
+        dry,
     )
     graded := s.less(half, fr[19])
     plain_tint := s.vec3(tints[0], tints[1], tints[2])
@@ -7789,12 +7870,15 @@ pub fn grass_vertex_words() List[int]
     low := s.vmul(s.vmix(s.scaled(green_low, shade), ends, gone), tint)
     high := s.vmul(s.vmix(s.scaled(green_high, shade), ends, gone), tint)
     # The ground's own color and light, which a blade's foot starts at.
-    lit_floor := s.vmul(s.vmul(sink, tint), s.vadd(
-        s.vsub(
-            s.scaled(s.vec3(fr[16], fr[17], fr[18]), fd[33]),
-            s.scaled(s.vec3(fr[20], fr[21], fr[22]), down),
+    lit_floor := s.vmul(s.vmul(sink, tint), s.scaled(
+        s.vadd(
+            s.vsub(
+                s.scaled(s.vec3(fr[16], fr[17], fr[18]), fd[33]),
+                s.scaled(s.vec3(fr[20], fr[21], fr[22]), down),
+            ),
+            s.scaled(s.vec3(fr[12], fr[13], fr[14]), s.mul(s.mul(flat, fr[11]), sunlit)),
         ),
-        s.scaled(s.vec3(fr[12], fr[13], fr[14]), s.mul(s.mul(flat, fr[11]), sunlit)),
+        dry,
     ))
     floor_near := s.ext(43, s.float_t, [
         s.sub(one, s.div(away, s.most(s.mul(fd[23], half), s.f(0.001)))),
@@ -7820,7 +7904,7 @@ pub fn grass_vertex_words() List[int]
     slant := s.most(s.dot(floor, s.unit(to_eye)), zero)
     slope := s.div(slant, s.sqrt(s.most(s.sub(one, s.mul(slant, slant)), tiny)))
     deep := s.pick(fixed, seen_near, s.most(
-        s.least(s.div(slope, s.most(fd[35], tiny)), seen_near),
+        s.least(s.div(slope, s.most(s.mul(fd[35], s.mul(share, widen)), tiny)), seen_near),
         s.f(1.0e-4),
     ))
     hidden := s.sub(one, s.div(deep, seen_near))
@@ -7846,12 +7930,11 @@ pub fn grass_vertex_words() List[int]
         out,
     )
     # This point of the blade.
-    c2 := s.i(2)
     pairs := s.to_f(s.e(135, s.int_t, [s.iadd(points, s.i(-1)), c2]))
     t := s.div(s.to_f(s.e(135, s.int_t, [k, c2])), pairs)
     tt := s.mul(t, t)
     right := s.e(170, s.bool_t, [s.iand(k, c1), c1])
-    wide := s.div(s.mul(fd[11], s.add(s.f(0.7), s.mul(s.f(0.6), lean_r))), share)
+    wide := s.mul(s.mul(fd[11], s.add(s.f(0.7), s.mul(s.f(0.6), lean_r))), widen)
     across_blade := s.mul(s.mul(wide, s.sub(one, tt)), s.pick(right, half, s.f(-0.5)))
     reach_up := s.mul(tall, tt)
     rise := s.add(s.mul(s.mul(tall, t), s.sub(one, t)), s.mul(s.part(lean, 1), reach_up))
