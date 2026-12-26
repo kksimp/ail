@@ -41,7 +41,15 @@ cylinder. Issue 3210 asks for that band close by, at no cost far away.
    so a tip moves the band and does not weaken it.
 6. **The green of the roughness picture moves the bands**, 0.5 not at all.
    Without it the bands are one clean line round a head.
-7. **An effect of its own.** The code is in the shaders only when a finish has
+   **Its alpha says how strong the shine is**, so that strands can differ, and
+   short hairs at the brow stay dull, without a change of roughness. A picture
+   with no alpha shines everywhere.
+7. **Fair hair keeps less of the band in its own color** (`strand_kept`). The
+   band is light on the hair, and hair of a light color already gives most of
+   its light back: at a strength that suits dark hair whole sides of a fair
+   head turned a flat pale yellow. The factor `(1 - c^2)^2` leaves dark hair
+   as it was (0.96 at 0.14).
+8. **An effect of its own.** The code is in the shaders only when a finish has
    a `strand` (`EXTRA_STRAND`). Skin and cloth alone pay nothing for it.
 
 The shares 0.2 and 2, the tips 0.1 and -0.18 and the widths were chosen on
@@ -61,6 +69,11 @@ behind and by a lamp. With 0.35 and 1.4 dark hair shone grey.
   `u` yet, and a picture can be turned.
 - **The hair's color for both bands.** Dark hair then has no visible shine
   at all.
+- **The blue of the roughness picture for the strength.** It is the metal's
+  share (std.gfx3d.81), and most pictures hold 0 there, so their hair would
+  not shine and nothing would say why.
+- **Taking what the shine gives from the diffuse light**, as cloth does. Not
+  tried: the own band is more than the light it would be taken from.
 - **Always there under the finishes' bit.** Every scene with skin would pay
   for a larger shader.
 

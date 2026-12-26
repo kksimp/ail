@@ -1024,7 +1024,12 @@ fn mesh_fragment(
             lamps.nap = napped
             if lamps.strands
                 # gfx3d.strand_turn of the map's green.
-                lamps.combed = combed
+                # The map's alpha says how much of the shine is there.
+                lamps.combed = emit(mut m, 133, b.float_t, [combed, emit(mut m, 169, b.float_t, [
+                    has,
+                    emit(mut m, 81, b.float_t, [texel, 3]),
+                    b.one,
+                ])])
                 lamps.combs = combs
                 lamps.strand_turn = emit(mut m, 169, b.float_t, [
                     has,
@@ -1639,6 +1644,18 @@ fn mesh_fragment(
             emit(mut m, 80, b.v3, [runs, runs, runs]),
         ])
     rgb := emit(mut m, 133, b.v3, [emit(mut m, 133, b.v3, [plain, seen]), own])
+    if lit and lamps.strands
+        # gfx3d.strand_kept, by the brightest channel. GLSL.std.450 FMax 40,
+        # FClamp 43.
+        most := emit(mut m, 12, b.float_t, [glsl, 40, emit(mut m, 81, b.float_t, [rgb, 0]), emit(
+            mut m,
+            12,
+            b.float_t,
+            [glsl, 40, emit(mut m, 81, b.float_t, [rgb, 1]), emit(mut m, 81, b.float_t, [rgb, 2])],
+        )])
+        held := emit(mut m, 12, b.float_t, [glsl, 43, most, b.zero, b.one])
+        left := emit(mut m, 131, b.float_t, [b.one, emit(mut m, 133, b.float_t, [held, held])])
+        lamps.strand_kept = emit(mut m, 133, b.float_t, [left, left])
     mut albedo := rgb
     if code.len() > 0
         # A shader's color stands in for the surface's own (std.gfx3d.41).
@@ -2269,12 +2286,13 @@ struct Lamps
     nap int = 0
     ## The shine of strands at the fragment (std.gfx3d.119): whether the
     ## shader has it, how strong it is, its gfx3d.strand_power and
-    ## gfx3d.strand_turn, the way the strands run, a vector, and 0.4, 0.1,
+    ## gfx3d.strand_turn, its gfx3d.strand_kept, the way the strands run, a vector, and 0.4, 0.1,
     ## -0.18, 0.35, 1.4, 0.25, 0.75 and 0.125.
     strands bool = false
     combed int = 0
     combs int = 0
     strand_turn int = 0
+    strand_kept int = 0
     strand int = 0
     strandc List[int] = []
     ## gfx3d.STRAND_WAY, which the way strands run carries where a color would
@@ -3410,7 +3428,7 @@ fn strand_shares(mut m Module, b Base, l Lamps, glsl int, unit int, toward int, 
             emit(mut m, 133, b.float_t, [k, l.strandc[3 + band]]),
             emit(mut m, 12, b.float_t, [glsl, 26, across, power]),
         ]))
-    (out[0], out[1])
+    (out[0], emit(mut m, 133, b.float_t, [out[1], l.strand_kept]))
 
 ## What the surface's own color keeps of its light under cloth's shine
 ## (std.gfx3d.102): 1 less the largest channel of the sheen times
