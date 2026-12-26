@@ -34,6 +34,15 @@ read by the driver and by `gfx3d.unpacked` give the same bytes; BC5 differs by
 at most 2, which the format leaves to the device. A plain picture of 2048 by
 2048 with its sizes is 22.4 MB, in blocks 5.6 MB.
 
+## Timed
+
+RTX 3070, `tools/job3d/maps.ail` 1024 at 2560x1440, 64 pictures and 64 normal
+maps: in blocks 179 MB against 716 MB. Once settled the frames are as fast
+(card 0.91 to 0.92 ms against 0.93, frame 1.82 to 1.83 ms on both) and the
+first frame, which puts the pictures on the card, is 0.22 to 0.26 s against
+1.05 to 1.15 s. Frames of about 11 ms come in the first half second when the
+card takes blocks.
+
 ## Limits
 
 A block's colors lie on a line (two lines in mode 1), so a block whose colors
