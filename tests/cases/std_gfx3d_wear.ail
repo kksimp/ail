@@ -39,24 +39,35 @@ fn hip(a float, at gfx3d.Vec3) gfx3d.Mat4
 fn round(at float) float
     6.2831853 * at / COUNT.to_float()
 
+## The same for a coat that is open in front: a chain beside the opening on
+## each side, and the cloth goes on past those by a third of the way from one
+## chain to the next.
+PAST := 0.35
+
+fn round_open(at float) float
+    (120.0 + 60.0 * at) * 0.0174532925
+
 ## The skirt with `joints` of the body (0 the hips, 1 and 2 the legs), or with
 ## those of its chains.
-fn skirt(chained bool) gfx3d.Mesh
+fn skirt(chained bool, open bool = false) gfx3d.Mesh
     across := COUNT * FINE
     mut mesh := gfx3d.Mesh(positions: [], normals: [], indices: [])
     for row in 0..POINTS * FINE + 1
         down := row.to_float() / FINE.to_float()
         for col in 0..across + 1
-            at := col.to_float() / FINE.to_float()
-            a := round(at)
+            spread := col.to_float() / across.to_float()
+            at := if open then spread * (COUNT.to_float() - 1.0 + 2.0 * PAST) -
+                PAST else col.to_float() / FINE.to_float()
+            a := if open then round_open(at) else round(at)
             wide := 0.17 + 0.02 * down
             x := a.cos() * wide
             mesh.positions.extend([x, 1.0 - 0.18 * down, a.sin() * wide])
             mesh.normals.extend([a.cos(), 0.0, a.sin()])
             if chained
-                c := at.floor().to_int().min(COUNT - 1)
-                next := (c + 1) % COUNT
-                side := at - c.to_float()
+                near := if open then at.max(0.0).min(COUNT.to_float() - 1.0) else at
+                c := near.floor().to_int().min(COUNT - 1)
+                next := if open then (c + 1).min(COUNT - 1) else (c + 1) % COUNT
+                side := near - c.to_float()
                 j := down.floor().to_int().min(POINTS - 1)
                 k := (j + 1).min(POINTS - 1)
                 low := if k == j then 0.0 else down - j.to_float()
@@ -96,6 +107,25 @@ fn through(m gfx3d.Mat4, p gfx3d.Vec3) gfx3d.Vec3
 fn spot(mesh gfx3d.Mesh, i int) gfx3d.Vec3
     gfx3d.v3(mesh.positions[i * 3], mesh.positions[i * 3 + 1], mesh.positions[i * 3 + 2])
 
+## The share of the triangles of `mesh` whose normal the pose has turned to the
+## other side of the cloth, or nearly.
+fn turned_over(mesh gfx3d.Mesh) float
+    mut wrong := 0
+    count := mesh.indices.len() / 3
+    for t in 0..count
+        a := spot(mesh, mesh.indices[t * 3])
+        b := spot(mesh, mesh.indices[t * 3 + 1])
+        c := spot(mesh, mesh.indices[t * 3 + 2])
+        v := mesh.indices[t * 3] * 3
+        n := c.minus(a).cross(b.minus(a))
+        if n.dot(gfx3d.v3(
+            mesh.normals[v],
+            mesh.normals[v + 1],
+            mesh.normals[v + 2],
+        )) < 0.3 * n.length()
+            wrong += 1
+    wrong.to_float() / count.to_float()
+
 ## How deep the deepest vertex of `mesh` is in the legs that `pose` moves, in
 ## millimetres.
 fn depth(mesh gfx3d.Mesh, legs List[wear.Limb], pose List[gfx3d.Mat4]) float
@@ -109,6 +139,46 @@ fn depth(mesh gfx3d.Mesh, legs List[wear.Limb], pose List[gfx3d.Mat4]) float
             thick := leg.wide * (1.0 - w) + leg.narrow * w
             most = most.max(thick - p.minus(way.times(w)).length())
     most * 1000.0
+
+## Someone goes forward at `pace` / 3 metres a second, with thighs that swing by `angle` about `lift` and
+## knees that bend by up to `bent`: how deep the cloth is in the legs, in
+## millimetres, and the most of it that is turned over.
+fn knees(
+    garment chains.Garment,
+    body gfx3d.Mesh,
+    hung gfx3d.Mesh,
+    roots List[float],
+    rest List[float],
+    legs List[wear.Limb],
+    past float,
+    angle float,
+    lift float,
+    bent float,
+    pace float,
+)(float, float)
+    mut air := chains.chains()
+    mut coat := wear.worn(mut air, garment, body, roots, rest, FIRST, limbs: legs, past: past)
+    mut most := 0.0
+    mut over := 0.0
+    for f in 0..330
+        mut now := [gfx3d.identity() for _ in 0..24]
+        for leg in 0..2
+            x := 0.08 - 0.16 * leg.to_float()
+            p := f.to_float() / 60.0 * pace + leg.to_float() * 3.14159265
+            fold := (p - 0.8).cos() * 0.5 + 0.5
+            now[1 + leg] = hip(0.0 - p.sin() * angle - lift, gfx3d.v3(x, 0.92, 0.0))
+            now[22 + leg] = now[1 + leg].mul(hip(0.1 + bent * fold * fold, gfx3d.v3(x, 0.5, 0.0)))
+        mut place := gfx3d.identity()
+        place.m[14] = f.to_float() / 180.0 * pace
+        coat.hang(mut air, now, place: place)
+        air.step(1.0 / 60.0, chains.Air(time: f.to_float() / 60.0))
+        coat.bend(air, mut now)
+        # The first half second starts in the middle of a stride.
+        if f >= 30
+            cloth := hung.posed(now)
+            most = most.max(depth(cloth, legs, now))
+            over = over.max(turned_over(cloth))
+    (most, over)
 
 fn main()
     mut roots := List[float]()
@@ -250,36 +320,50 @@ fn main()
             narrow: 0.06,
         ))
         halves.push(wear.Limb(
-            joint: thigh + 20,
+            joint: thigh + 21,
             from: gfx3d.v3(x, 0.5, 0.0),
             to: gfx3d.v3(x, 0.1, 0.0),
             wide: 0.06,
             narrow: 0.045,
         ))
+    # The cloth tilts with the knee, so its inner side does not come out on top.
     for name, angle, lift, bent, pace in [
         ("walk", 0.45, 0.05, 0.9, 6.0),
         ("jog", 0.6, 0.15, 1.3, 8.0),
         ("run", 0.75, 0.25, 1.6, 9.0),
     ]
-        mut air := chains.chains()
-        mut coat := wear.worn(mut air, garment, body, roots, rest, FIRST, limbs: halves)
-        mut most := 0.0
-        for f in 0..300
-            mut now := [gfx3d.identity() for _ in 0..23]
-            for leg in 0..2
-                x := 0.08 - 0.16 * leg.to_float()
-                p := f.to_float() / 60.0 * pace + leg.to_float() * 3.14159265
-                fold := (p - 0.8).cos() * 0.5 + 0.5
-                now[1 + leg] = hip(0.0 - p.sin() * angle - lift, gfx3d.v3(x, 0.92, 0.0))
-                now[21 + leg] = now[1 + leg].mul(hip(
-                    0.1 + bent * fold * fold,
-                    gfx3d.v3(x, 0.5, 0.0),
-                ))
-            coat.hang(mut air, now)
-            air.step(1.0 / 60.0, chains.Air(time: f.to_float() / 60.0))
-            coat.bend(air, mut now)
-            most = most.max(depth(hung.posed(now), halves, now))
-        print("knees at a {name}: in the legs by under 3 mm: {most < 3.0}")
+        deep, over := knees(garment, body, hung, roots, rest, halves, 0.0, angle, lift, bent, pace)
+        print("knees at a {name}: in the legs by under 3 mm: {deep < 3.0}; inner side up: {(over * 100.0).round().to_int()}%")
+
+    # A coat open in front, whose cloth goes on past its outer chains: with
+    # `past` what lies beyond them stays out of the legs too.
+    mut open := garment
+    open.ring = false
+    mut tops := List[float]()
+    mut places := List[float]()
+    for c in 0..COUNT
+        a := round_open(c.to_float())
+        tops.extend([a.cos() * 0.17, 1.0, a.sin() * 0.17])
+        for p in 0..POINTS
+            wide := 0.17 + 0.02 * (p + 1).to_float()
+            places.extend([a.cos() * wide, 1.0 - 0.18 * (p + 1).to_float(), a.sin() * wide])
+    mut depths := List[float]()
+    for past in [PAST, 0.0]
+        deep, _ := knees(
+            open,
+            skirt(false, open: true),
+            skirt(true, open: true),
+            tops,
+            places,
+            halves,
+            past,
+            0.6,
+            0.15,
+            1.3,
+            8.0,
+        )
+        depths.push(deep)
+    print("an open coat at a jog: its edges in the legs by under 20 mm: {depths[0] < 20.0}; without `past` over 40: {depths[1] > 40.0}")
 
     # Cloth made inside a limb, as a tight sleeve is, is not pushed out of it.
     mut snug := chains.chains()
