@@ -2271,6 +2271,111 @@ out as before; a scene with no marched halo, `Scene.halo_marches()` false,
 is drawn by the shaders it had, as before to the bit. The renderers agree
 as closely as on halos. *(ADR 1786)*
 
+**std.gfx3d.89** — `Scene.finishes` is a table of at most `MAX_FINISHES` (8)
+`Finish`es: ways a surface is lit close to the eye. An item
+names one with `Instance.finish` and may name a second with
+`Instance.finish_over`; it stays a material (std.gfx3d.81) or not as it was, and a number the table does not
+hold counts as `none`. Where each is, the red of the item's roughness map
+(std.gfx3d.24) says (`finish_mask`): `finish` has the share
+`(0.4765 - red) / 0.4765` under the middle, 1 at red 0; `finish_over` the
+share `(red - 0.5235) / 0.4765` over it, 1 at red 1; and within
+`FINISH_PLAIN` (0.0235) of 0.5 the surface is the plain material. Red is read
+only for an item that names a finish, and with no roughness map `finish` is
+everywhere in full. What decides between a finish's close form and its far
+form is the number of pixels a metre covers on the screen at the place drawn:
+`Camera.pixels_per_metre(at, height)` is `height * zoom / (2 * distance)` for
+a picture `height` pixels tall, `zoom` 1 over the tangent of half the camera's
+angle of view (`Camera.zoom`) and the distance that from the eye, no less
+than 0.1, so it does not change as the camera turns; and `Scene.detail_at`
+is that times `Scene.quality`, 1 by default: larger means more detail, and
+a program, or a system that chooses detail for it, lowers it to give every
+finish its far form sooner. A finish is drawn in full from
+`Finish.near` such pixels (500 by default), in its far form, which costs what
+the plain material does, at half of `near` and under, and between them as
+the mix `finish_share`, the smooth step from `near / 2` to `near`. An item's
+record holds its finishes with its fourth float, a material's metal or
+another item's shine, kept under 16 (`finish_code`):
+`held + 16 * (finish + 1) + 256 * (finish_over + 1)`, `none` counting as -1,
+which is the float itself for an item with none. A `Finish` with no more than
+`near` set changes no picture: the skin, cloth and hair it can hold are rules
+of their own. *(ADR 1800, ADR 1820)*
+
+```ail rules=std.gfx3d.89
+use std.gfx3d
+
+fn main()
+    eye := gfx3d.camera(gfx3d.v3(0.0, 1.6, 0.0), gfx3d.v3(0.0, 1.6, -1.0), 62.0, 16.0 / 9.0)
+    # A face 1 m and 11 m away in a picture 1080 pixels tall.
+    close := eye.pixels_per_metre(gfx3d.v3(0.0, 1.6, -1.0), 1080.0)
+    far := eye.pixels_per_metre(gfx3d.v3(0.0, 1.6, -11.0), 1080.0)
+    skin := gfx3d.Finish()
+    print(gfx3d.finish_share(close, skin.near))
+    print(gfx3d.finish_share(far, skin.near))
+```
+
+**std.gfx3d.92** — Skin. A finish (std.gfx3d.89) with a `scatter`, a color
+`0xRRGGBB`, lets the light of the sun and of the lamps begin past the edge
+of its shadow, each channel by its own amount: where the light meets the
+surface with the cosine `c`, channel `j` is lit by
+`skin_wrap(c, w[j])` in place of `max(c, 0)`: `c` where `c >= w[j]`, so
+that what faces the light is lit as without; 0 where `c <= -w[j]`; and
+`(c + w[j])^2 / (4 * w[j])` between. `w` is the scatter as three numbers
+from 0 to 1, times the finish's share of the place and times `finish_share`
+there (`Scene.scatter_at`). With red furthest, skin turns red where light
+gives way to shadow; about `0x99402a` suits it. A scatter near 0 is the
+plain picture. Far away `w` is 0 and the surface is the plain material to
+the bit. The highlight, the sky's light and what an item lets `through` are
+as before. The wrapped light is shadowed as the light's shadow map says,
+with the place asked about moved towards the light by `Finish.thick` metres
+(0.25 by default) for each unit that `c` is under 0, and not at all where
+the surface faces the light: the thing that wears the finish, about that
+thick, does not keep its own wrapped light off, whatever is farther
+towards the light does, and a shadow cast on the lit side has the same edge
+for the wrapped light as for the plain. The
+three renderers draw the same picture. Light that passes through thin parts
+is not part of this rule. *(ADR 1804, ADR 1820)*
+
+```ail rules=std.gfx3d.92
+use std.gfx3d
+
+fn main()
+    # On the edge of the shadow, and a little past it: red, green, blue.
+    for c in [0.0, -0.2]
+        print("{gfx3d.skin_wrap(c, 0.35)} {gfx3d.skin_wrap(c, 0.12)} {gfx3d.skin_wrap(c, 0.06)}")
+```
+
+**std.gfx3d.102** — Cloth. A finish (std.gfx3d.89) with a `sheen`, a color
+`0xRRGGBB`, adds to the material's own light the soft shine that fibres
+give where a surface is lit and seen at a slant. For the sun and each lamp
+the surface gains the light's color times the sheen times
+`sheen_light(nap, nl, nv, nh)`, which is
+`(2 + nap) * (1 - nh * nh) ^ (nap / 2) * nl * min(4 * nl, 1) / (8 * (nl + nv - nl * nv))`
+for the cosines between the normal and the light (`nl`), the eye (`nv`) and
+the direction halfway between them (`nh`), and 0 where `nl` is not above 0.
+`nap` is `sheen_nap(Finish.sheen_rough)`, 1 over the square of the
+roughness (0.5 by default) and at most 20: a low roughness keeps the shine
+to the rim, 1 spreads it over the surface. The sheen counts by the finish's
+share of the place and by `finish_share` there (`sheen_in`), so far away
+the surface is the plain material to the bit; it is as shadowed as the
+light it comes from. The factor `min(4 * nl, 1)` lets it start flat where
+the surface turns from the light. What the fibres send to the eye is taken
+from the surface's own color, which keeps `1 - s * sheen_loss(nap, nv)` of
+the sun's and the lamps' light, `s` the largest channel of the sheen there and `sheen_loss`
+the share `sheen_light` comes to over every direction of light:
+`(0.187 + 0.235 * q) * (1 - nv) ^ (1.052 * q - 0.092) + 0.106 / max(nap, 1)`
+with `q` the square root of `nap`, at most 1. The sky and the surroundings
+add no sheen. The three renderers draw the same picture. *(ADR 1813)*
+
+```ail rules=std.gfx3d.102
+use std.gfx3d
+
+fn main()
+    nap := gfx3d.sheen_nap(0.5)
+    # Head on, and lit and seen at a slant.
+    print(gfx3d.sheen_light(nap, 1.0, 1.0, 1.0) < 0.01)
+    print(gfx3d.sheen_light(nap, 0.3, 0.3, 0.3) > 0.2)
+```
+
 ```ail rules=std.gfx3d.88
 use std.gfx3d
 

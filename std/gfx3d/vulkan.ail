@@ -3113,7 +3113,7 @@ fn bent_pipelines(
 ## The frame block of lamps: the eye, the flags, 32 point lights and the fog's
 ## color and start, density and falloff, down to the three vectors of the
 ## shafts of light and the eight of the veils.
-LAMP_BYTES := 2336
+LAMP_BYTES := 2736
 
 ## After them, `gfx3d.many_block` (std.gfx3d.87).
 MANY_BYTES := gfx3d.MANY_FOURS * 16
@@ -3184,6 +3184,7 @@ LIT_FULL := gfx3d.EXTRA_LAMP_SHADOWS
     + gfx3d.EXTRA_COVER
     + gfx3d.EXTRA_CONES
     + gfx3d.EXTRA_MANY
+    + gfx3d.EXTRA_FINISH
 
 ## Where in `lit_sets` the set of `mask` is, added empty when it is new.
 fn Vulkan.lit_set(mut self, mask int) int
@@ -3477,6 +3478,7 @@ fn Vulkan.set_lamps(
     scene gfx3d.Scene,
     squares List[gfx3d.ShadowStep],
     lm gfx3d.Mat4,
+    tall float = 0.0,
 ) ! VulkanError
     made := self.shading()?
     at := made.lamps.map
@@ -3532,6 +3534,14 @@ fn Vulkan.set_lamps(
     # without one, which the shader with every effect may draw.
     for k, value in gfx3d.cone_block(self.lamps_now).enumerate()
         f32_at(at, 1824 + k * 4, value)
+    # The finishes (std.gfx3d.89), and what gives the pixels a metre covers
+    # at a distance.
+    # Written with no finish too: the shader with every effect reads them.
+    for k, value in scene.finish_block().enumerate()
+        f32_at(at, 2336 + k * 4, value)
+    tail := 2336 + gfx3d.MAX_FINISHES * gfx3d.FINISH_FLOATS * 4
+    f32_at(at, tail, scene.detail_scale(tall))
+    f32_at(at, tail + 4, gfx3d.sunk_scale(lm))
     # Many lamps (std.gfx3d.87): their cells, written when the lamps change.
     # A scene without them has its lamps listed in the first cell and a cell
     # size without end (`per` 0), for the shader with every effect.
@@ -4411,7 +4421,7 @@ pub fn Vulkan.draw(
     self.cut_ready(scene)?
     self.mark()
     if needs_frame(scene, self.planned, self.uses_now) or scene.shafts()
-        self.set_lamps(scene, squares, lm)?
+        self.set_lamps(scene, squares, lm, tall: h.to_float())?
     if scene.light.shadows
         self.record_map(squares, scene)?
     self.stamp(1)
@@ -6678,7 +6688,7 @@ pub fn Vulkan.present(
     self.cut_ready(scene)?
     self.mark()
     if needs_frame(scene, self.planned, self.uses_now) or scene.shafts()
-        self.set_lamps(scene, squares, lm)?
+        self.set_lamps(scene, squares, lm, tall: win.h.to_float())?
     if scene.light.shadows
         self.record_map(squares, scene)?
     self.stamp(1)
