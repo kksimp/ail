@@ -17,7 +17,7 @@ STUB = r"""
 typedef unsigned int uint;
 #define VECTOR(T, N) typedef T T##N __attribute__((ext_vector_type(N)))
 VECTOR(float, 2); VECTOR(float, 3); VECTOR(float, 4);
-VECTOR(uint, 2); VECTOR(uint, 4); VECTOR(int, 2); VECTOR(int, 4);
+VECTOR(uint, 2); VECTOR(uint, 4); VECTOR(int, 2); VECTOR(int, 3); VECTOR(int, 4);
 struct packed_float2 { float v[2]; operator float2() const; };
 struct packed_float3 { float v[3]; operator float3() const; };
 struct float4x4 { float4 c[4]; float4 operator[](int) const; };
@@ -35,6 +35,7 @@ float4x4 operator*(float4x4, float4x4);
 #define vertex
 #define fragment
 #define kernel
+#define thread
 struct sampler {};
 struct level { level(float); };
 struct gradient2d { gradient2d(float2, float2); };
@@ -57,6 +58,9 @@ float mix(float, float, float); float3 mix(float3, float3, float);
 template <class T> T as_type(uint);
 float sin(float); float cos(float); float tan(float); float atan(float); float sqrt(float); float abs(float);
 float floor(float); float ceil(float); float log(float); float log2(float); float atan2(float, float);
+float2 floor(float2); float3 floor(float3); float2 abs(float2); float3 abs(float3);
+float2 min(float2, float2); float2 max(float2, float2); float3 min(float3, float3);
+float2 select(float2, float2, int2); float3 select(float3, float3, int3);
 float3 max(float3, float3); float4 max(float4, float4); float4 min(float4, float4); float3 clamp(float3, float3, float3); float2 clamp(float2, float, float);
 """
 
