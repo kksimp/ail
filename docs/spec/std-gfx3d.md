@@ -996,7 +996,11 @@ cells of depth on the CPU, and after a frame in which under a third of the
 items were hidden it rests for 60 frames and then tries one item in 8.
 `renderer.set_hiding(false)` and `AIL_3D_HIDE=0` turn it off, and
 `renderer.hidden()` gives how many items the last frame left out and how
-many it looked at. The CPU rasteriser draws every item. *(ADR 1752)*
+many it looked at, and `renderer.hidden_items()` which: their numbers in
+`scene.items`, in the order listed, for `detail`'s `seen: false`
+(std.gfx3d.106). The list is empty while the hider rests, so an item not in
+it may still be out of sight. The CPU rasteriser draws every item.
+*(ADR 1752, ADR 1815)*
 
 ## Examples
 
