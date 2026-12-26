@@ -3,11 +3,14 @@
 ## enlarged with no window.
 
 use std.gfx3d
+use std.mem
 use std.gfx3d.render
 use std.gfx3d.soft
 use std.gfx3d.spirv
 
 ## A `w` by `h` picture, `left` on its left half and `right` on its right.
+extern c "ail:rt" fn gpu_vec_addr(b bytes) int
+
 fn halves(w int, h int, left int, right int) List[u8]
     mut px := List[u8]()
     for _ in 0..h
@@ -94,6 +97,13 @@ fn main() ! render.RenderError
         if again[i] != large.pixels[i]
             alike = false
     print("drawn 96x64 and enlarged to {large.width}x{large.height}: {alike}")
+    mut kept := List[u8]()
+    for _ in 0..144 * 96 * 4
+        kept.push(0)
+    held := bytes.from_list(kept)
+    unsafe
+        r.render_enlarged_to(scene, 96, 64, 144, 96, mem.null().offset(gpu_vec_addr(held)))?
+    print("into kept bytes the same: {held == large.pixels}")
     unchanged := r.render_enlarged(scene, 96, 64, 96, 64)?
     print("to its own size it is the frame: {unchanged.pixels == plain.pixels}")
     # The CPU renderer has no window to enlarge in.
