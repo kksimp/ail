@@ -2366,3 +2366,53 @@ writes the triangles last to first behind the indices, 4 bytes an index more:
 a device that draws cut-outs' depth first (std.gfx3d.25) needs them for a mesh
 drawn with a cut-off, and for a mesh without them makes them in the frame that
 first draws it so. The picture is the same either way. *(ADR 1736, ADR 1791)*
+
+**std.gfx3d.106** — `use std.gfx3d.detail`: how much detail a thing gets, by
+its size on the screen. `detail.detail()` is the state of one view.
+`d.kind(Kind(from, slots = [], weight = 1.0))` names a sort of thing: `from`
+has, finest level first, the pixels tall from which each level is worth
+drawing, and a thing smaller than the last is at level `from.len()`, not
+worth drawing. `d.view(scene, height, dt)` is called once a frame before the
+picks. `d.pick(kind, id, at, size, loaded = 0, seen = true)` gives the
+`Choice` for a thing `size` metres tall at `at`: its size is `size` times
+`scene.detail_at(at, height)` (std.gfx3d.89), with the quality to the power
+`weight`. The rules:
+
+- A level changes only when the size is 15% past its limit, after half a
+  second at the level before, and at most 10 things change in a frame and 16
+  fade at once, the largest first. `Choice.was` is the level it fades from and
+  `mix` the share of `level`, 1 in a quarter second.
+- `loaded` is the finest level the program has ready; a finer one is not
+  chosen. `d.wants(most = 8)` lists the things that would be finer, largest
+  first, one out of view at half its size.
+- `slots[level]`, when over 0, is the most things at that level or finer:
+  the largest get the places, and a newcomer takes one only when a quarter
+  larger than who holds it.
+- With `seen` false a thing keeps its level for a second and is then at the
+  coarsest level that is drawn. `Choice.shadow`, the level for its shadow,
+  goes on by its size and changes only when two levels from the thing's or a
+  quarter past a limit.
+- A thing not picked keeps its level and place for two seconds and is then
+  forgotten.
+- When the eye moves more than 2 m in a frame or the zoom changes by more
+  than a quarter, every pick of that frame takes its level at once with no
+  fade; so does a thing picked for the first time.
+
+`d.reach(kind, level, size)` is the distance in metres within which a thing
+is worth drawing at `level`, for cells and merged meshes. A kind that is not
+there gives level 0 and reach 0. *(ADR 1815)*
+
+```ail rules=std.gfx3d.106
+use std.gfx3d
+use std.gfx3d.detail
+
+fn main()
+    mut d := detail.detail()
+    people := d.kind(detail.Kind(from: [150.0, 20.0, 12.0, 4.0]))
+    eye := gfx3d.v3(0.0, 1.6, 0.0)
+    scene := gfx3d.scene(gfx3d.camera(eye, gfx3d.v3(0.0, 1.6, -1.0), 90.0, 1.5), [], 0)
+    d.view(scene, 1080.0, 1.0 / 60.0)
+    near := d.pick(people, 1, gfx3d.v3(0.0, 1.6, -1.0), 0.5)
+    far := d.pick(people, 2, gfx3d.v3(0.0, 1.6, -30.0), 0.5)
+    print("{near.pixels:.0} {near.level} {far.pixels:.0} {far.level}")   # 270 0 9 3
+```
