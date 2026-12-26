@@ -799,6 +799,8 @@ fn mesh_fragment(
     if lit
         # OpVariable of storage class Function (7) opens the first block.
         m.op(59, [lamps.f_v3, lamps.added, 7])
+        if lamps.lawn
+            m.op(59, [lamps.f_v3, lamps.lawn_out, 7])
         m.op(59, [lamps.f_v3, lamps.mirrored, 7])
         m.op(59, [lamps.f_v3, lamps.glow, 7])
         m.op(59, [lamps.f_v3, lamps.bounced, 7])
@@ -1955,6 +1957,7 @@ struct Lamps
     lawn_land_ptr int = 0
     lawn_land int = 0
     lawn_int_ptr int = 0
+    lawn_out int = 0
     lawni List[int] = []
     lawnc List[int] = []
     cover_t int = 0
@@ -2105,6 +2108,7 @@ fn lamp_ids(mut m Module) Lamps
         lawn_land_ptr: m.id(),
         lawn_land: m.id(),
         lawn_int_ptr: m.id(),
+        lawn_out: m.id(),
         lawni: [m.id() for _ in 0..LAWN_INTS.len()],
         lawnc: [m.id() for _ in 0..LAWN_FLOATS.len()],
     )
@@ -2170,6 +2174,13 @@ fn lawn_kept(mut m Module, b Base, d Depth, l Lamps, glsl int) int
         lawn_int(b, l, 31),
     ])
     ok = emit(mut m, 167, d.bool_t, [ok, emit(mut m, 173, d.bool_t, [which, b.c0])])
+    # Off every field's cell the pixel keeps its color and reads no more.
+    m.op(62, [l.lawn_out, emit(mut m, 80, b.v3, [b.one, b.one, b.one])])
+    in_cell := m.id()
+    off_cell := m.id()
+    m.op(247, [off_cell, 0])
+    m.op(250, [ok, in_cell, off_cell])
+    m.op(248, [in_cell])
     field := emit(mut m, 12, b.int_t, [glsl, 42, emit(mut m, 130, b.int_t, [which, b.c1]), b.c0])
     o := emit(mut m, 128, b.int_t, [lawn_int(b, l, 176), emit(mut m, 132, b.int_t, [
         field,
@@ -2187,6 +2198,12 @@ fn lawn_kept(mut m Module, b Base, d Depth, l Lamps, glsl int) int
     for v in [x, z]
         ok = emit(mut m, 167, d.bool_t, [ok, emit(mut m, 190, d.bool_t, [v, b.zero])])
         ok = emit(mut m, 167, d.bool_t, [ok, emit(mut m, 184, d.bool_t, [v, size])])
+    # Off the field's square the same.
+    in_square := m.id()
+    off_square := m.id()
+    m.op(247, [off_square, 0])
+    m.op(250, [ok, in_square, off_square])
+    m.op(248, [in_square])
     # The ground's height: four heights around the place.
     across := emit(mut m, 110, b.int_t, [fo[4]])
     last := emit(mut m, 111, f, [emit(mut m, 130, b.int_t, [across, b.c1])])
@@ -2247,6 +2264,13 @@ fn lawn_kept(mut m Module, b Base, d Depth, l Lamps, glsl int) int
         emit(mut m, 133, f, [over, over]),
         emit(mut m, 131, f, [three, emit(mut m, 133, f, [two, over])]),
     ])])
+    # Too high over the ground the same, before the cover is read.
+    low := emit(mut m, 186, d.bool_t, [on_ground, b.zero])
+    on_it := m.id()
+    over_it := m.id()
+    m.op(247, [over_it, 0])
+    m.op(250, [low, on_it, over_it])
+    m.op(248, [on_it])
     # The cover's alpha between its four nearest pixels.
     covered := emit(mut m, 190, d.bool_t, [fo[7], b.zero])
     mut first := List[int]()
@@ -2339,7 +2363,11 @@ fn lawn_kept(mut m Module, b Base, d Depth, l Lamps, glsl int) int
             emit(mut m, 131, f, [here, b.one]),
             share,
         ])]))
-    emit(mut m, 80, b.v3, [kept[0], kept[1], kept[2]])
+    m.op(62, [l.lawn_out, emit(mut m, 80, b.v3, [kept[0], kept[1], kept[2]])])
+    for merge in [over_it, off_square, off_cell]
+        m.op(249, [merge])
+        m.op(248, [merge])
+    emit(mut m, 61, b.v3, [l.lawn_out])
 
 ## Float `n` (an id) of the grass's block.
 fn lawn_float(mut m Module, b Base, d Depth, l Lamps, n int) int
