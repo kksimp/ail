@@ -12,6 +12,21 @@ fn near_to(a int, b int, off int) bool
         worst = worst.max((a / part % 256 - b / part % 256).abs())
     worst <= off
 
+## The most a channel differs between two pictures.
+fn apart(a image.Image, b image.Image) int
+    mut worst := 0
+    for k in 0..a.pixels.len()
+        worst = worst.max((a.pixels[k].to_int() - b.pixels[k].to_int()).abs())
+    worst
+
+## The most the green of two pixels side by side differs in the lower half.
+fn roughest(a image.Image) int
+    mut worst := 0
+    for y in a.height / 2..a.height
+        for x in 1..a.width
+            worst = worst.max(((a.pixel(x, y) >> 16) % 256 - (a.pixel(x - 1, y) >> 16) % 256).abs())
+    worst
+
 fn main() ! render.RenderError
     mut r := render.software()
     box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
@@ -90,6 +105,52 @@ fn main() ! render.RenderError
     print("the mirror behind the eye: {r.refresh_environment(street, away, at)?}")
     away.camera = gfx3d.camera(gfx3d.v3(0.0, 0.0, 90.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
     print("90 away: {r.refresh_environment(street, away, at)?}, with a reach of 100 {r.refresh_environment(street, away, at, reach: 100.0)?}")
+    # A street and a car that drives along it, one step a frame: `at` moves with
+    # it, and what the paint shows goes from round to round with no jump.
+    mut town := was
+    town.items = [pane]
+    for k in 0..8
+        town.items.push(gfx3d.Instance(
+            mesh: box,
+            at: gfx3d.v3(-14.0 + k.to_float() * 4.0, 0.0, 9.0),
+            color: if k % 2 == 0 then 0xf0e0c0 else 0x102030,
+            scale: gfx3d.v3(4.0, 30.0, 1.0),
+        ))
+    _ := r.refresh_environment(street, town, at, cut: true)?
+    begun := r.render(town, 32, 32)?
+    mut last := begun
+    mut step := 0
+    mut whole := 0
+    for frame in 0..36
+        _ := r.refresh_environment(
+            street,
+            town,
+            gfx3d.v3(0.1 * frame.to_float(), 0.0, 0.3),
+            leave_out: [0],
+        )?
+        now := r.render(town, 32, 32)?
+        step = step.max(apart(last, now))
+        whole = whole.max(apart(begun, now))
+        last = now
+    print("driving: the paint changes {whole > 150}, by a sixth of white a frame at most {step <= 44}")
+    # A wet floor without a shine of its own takes the blurriest copy, so no
+    # small picture stands on it; under `shine` it mirrors the street sharply.
+    mut road := town
+    road.items[0] = gfx3d.Instance(
+        mesh: box,
+        at: gfx3d.v3(0.0, -2.0, 0.0),
+        color: 0x202020,
+        scale: gfx3d.v3(40.0, 1.0, 12.0),
+    )
+    road.camera = gfx3d.camera(gfx3d.v3(0.0, 1.0, -5.0), gfx3d.v3(0.0, -1.5, 0.0), 60.0, 1.0)
+    road.light.mirror = 1.0
+    road.wetness = 1.0
+    _ := r.refresh_environment(street, road, at, leave_out: [0], cut: true)?
+    glow := roughest(r.render(road, 32, 32)?)
+    road.items[0].shine = 0.5
+    road.items[0].gloss = 64.0
+    sharp := roughest(r.render(road, 32, 32)?)
+    print("the wet road has no edges {glow < 6}, a shiny one has {sharp > 12}")
     # What the renderer keeps of a frame for the next is left alone: with and
     # without a call between, the second frame is the same.
     mut shots := List[image.Image]()

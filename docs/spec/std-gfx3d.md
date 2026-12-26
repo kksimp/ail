@@ -2308,10 +2308,14 @@ light or soft shadow edges, and what is shiny in it mirrors `environment`,
 never the live pictures. Under a grade (std.gfx3d.39) it holds light from
 before the exposure and the tone, up to `LIVE_RANGE` (8) times white, so that
 both act once, in the frame that mirrors it, and a lamp keeps its color.
-Nothing is drawn, and what is shown stays, when the scene's eye is farther
+What mirrors live surroundings takes the copy (std.gfx3d.50) that its own
+`gloss` or roughness asks for, as if it were dry, and an item that only rain
+makes shiny, with no `shine` and no material, takes the blurriest: a wet road
+shows the glow of the street, and its sharp mirror is `Scene.mirror_frame`.
+After the first call nothing is drawn, and what is shown stays, when the scene's eye is farther
 than `reach` from `at`, or no item in the camera's view takes surroundings: a
-material, a custom shader, or an item with `shine`, a `roughness` map or
-wetness under a `Light.mirror`, and any item under a `Light.bounce`. Live
+material, a custom shader, or an item with `shine` or a `roughness` map
+under a `Light.mirror`, and any item under a `Light.bounce`. Live
 surroundings are for mirroring: a `Scene.sky` that shows them shows them dark
 under a grade. A handle that is not from `add_live_environment`, or was
 removed, is refused. *(ADR 1845)*

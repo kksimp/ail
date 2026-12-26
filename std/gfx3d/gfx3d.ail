@@ -538,6 +538,9 @@ pub struct Texture
     ## Whether the pictures hold up to `LIVE_RANGE` times the light of white
     ## (std.gfx3d.136).
     pub bright bool = false
+    ## Whether they are a live environment's (std.gfx3d.136): a surface then
+    ## takes the copy `live_gloss` asks for.
+    pub live bool = false
 
 ## What is wrong with a texture not made by this module, or `none`
 ## (std.gfx3d.51): it has a picture of at most `TEXTURE_SIZE` a side, each size
@@ -627,9 +630,9 @@ fn dimmed(color int) int
 ## The scene as side `side` of a live environment around `at` shows it
 ## (std.gfx3d.136), with `items` in place of its own: seen by `cube_camera`,
 ## holding, for a graded scene, light from before the exposure and the tone,
-## `LIVE_RANGE` times as dark: the frame that mirrors it adds the three. What is named here is what a side has: shiny things in it
-## mirror `environment`, never the live one, and the shadows of the sun have
-## hard edges.
+## `LIVE_RANGE` times as dark: the frame that mirrors it adds the three. What
+## is named here is what a side has: shiny things in it mirror `environment`,
+## never the live one, and the shadows of the sun have hard edges.
 pub fn Scene.live_side(self, items List[Instance], at Vec3, side int, near float, reach float) Scene
     requires side >= 0 and side < LIVE_SIDES
     requires near > 0.0 and reach > near
@@ -663,14 +666,15 @@ pub fn Scene.live_side(self, items List[Instance], at Vec3, side int, near float
 
 ## Whether `item` mirrors the scene's surroundings or takes light from them
 ## (std.gfx3d.48, .60, .81), so that a live environment shows on it. A custom
-## shader may, so it counts.
+## shader may, so it counts; what only rain makes shiny shows no more than a
+## glow of it and does not.
 pub fn Scene.shows_around(self, item Instance) bool
     if item.alpha <= 0.0
         return false
     self.light.bounce > 0.0
         or item.material()
         or item.shader != none
-        or (self.light.mirror > 0.0 and (item.shine > 0.0 or self.wetness > 0.0 or item.roughness != none))
+        or (self.light.mirror > 0.0 and (item.shine > 0.0 or item.roughness != none))
 
 ## `from` with the share `much` of the way to `to` gone, for each value of two
 ## pictures of one size: a live environment on its way to the round drawn
@@ -694,10 +698,22 @@ pub fn Texture.blurriest(self) int
             last = k
     last
 
-## `blurriest` as a GPU's frame block takes it: a half more when the pictures
-## hold `LIVE_RANGE` (std.gfx3d.136).
+## `blurriest` as a GPU's frame block takes it: a quarter more for a live
+## environment, and a half more when it holds `LIVE_RANGE` (std.gfx3d.136).
 pub fn Texture.last_copy(self) float
-    self.blurriest().to_float() + (if self.bright then 0.5 else 0.0)
+    self.blurriest().to_float()
+        + (if self.live then 0.25 else 0.0)
+        + (if self.bright then 0.5 else 0.0)
+
+## The gloss that says which copy of a live environment a surface mirrors
+## (std.gfx3d.136): its own, dry, from its `shine` and `gloss` as
+## `look_code` has them, and 0, the blurriest copy, for one that only rain
+## makes shiny. A wet road shows the glow of the street and no small pictures
+## in wrong places; what it mirrors sharply comes from `Scene.mirror_frame`.
+pub fn live_gloss(shine float, gloss float) float
+    if gloss < 0.0
+        return material_gloss(-1.0 - gloss)
+    if shine > 0.0 then gloss else 0.0
 
 ## Which copy of an environment with `last` as its blurriest a surface of that
 ## `gloss` mirrors: 0, the sharpest, from a gloss of 64 (std.gfx3d.50).

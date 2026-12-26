@@ -26,8 +26,17 @@ fresh: one side a call, the last whole round fading in over the next. The game n
 - **Light past white.** A side is drawn with an exposure of an eighth and no tone curve, and what mirrors it takes it
   eight times as bright (`LIVE_RANGE`). Colors stay 8 bits a channel, so every pipeline there is draws a side. Cut at
   white, warm windows turned green and street lamps in the paint dull grey; with 8 they look as with 16.
-- **The number the shaders read for the blurriest copy** holds a half more for such pictures, so the frame block does
-  not grow and no effect bit is used.
+- **Steps in the dark.** The 8 bits hold a screen value, close to the square root of the light, so an eighth of the
+  light costs a factor of 2.6 in the step and not 8. A dusk sky and a dim wall in black paint show none; a chrome ball
+  under the same sky shows faint ones when the picture is brightened. The dither of a graded frame evens them out.
+- **A wet road takes the blurriest copy.** A picture 128 pixels a side, stretched over a flat road and seen from one
+  place, showed blocks where nothing stands. So a surface mirrors live surroundings by its own dry gloss, and one with
+  no shine of its own by the blurriest copy. A game says which items show the street by giving them `shine` or a
+  material; the wet road's sharp mirror stays `Scene.mirror_frame`.
+- **No jump when `at` moves.** A round belongs to one place, and rounds blend into each other in equal steps, a sixth
+  of the difference a frame.
+- **The number the shaders read for the blurriest copy** holds a quarter more for live pictures and a half more again
+  for those of a graded scene, so the frame block does not grow and no effect bit is used.
 
 ## Alternatives
 
