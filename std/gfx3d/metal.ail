@@ -1262,7 +1262,7 @@ SHADERS := """
     // gfx3d.ground_words; `patch` is the square (its place in squares, its
     // seed), the points of a blade and whether red and blue change places.
     // All light is worked out here: the fragment stage only hands it on.
-    struct Sward \{ float4 pos [[position]]; float4 color; };
+    struct Sward \{ float4 pos [[position]]; float3 color; };
     struct Patch \{ float4 tile; float4 more; };
     static uint grass_hash(uint n) \{
         uint h = n & 0xFFFFFu;
@@ -1277,7 +1277,7 @@ SHADERS := """
     static Sward grass_none() \{
         Sward none;
         none.pos = float4(2.0, 2.0, 2.0, 1.0);
-        none.color = float4(0.0, 0.0, 0.0, 1.0);
+        none.color = float3(0.0, 0.0, 0.0);
         return none;
     }
     // Whether blade `fi` is sure to be thinned away where at most `dense` of
@@ -1391,7 +1391,7 @@ SHADERS := """
         float tuft_z = z;
         float tuft_r = 0.5;
         float tuft_least = 1.0e9;
-        for (int n = 0; n < 4; n++) \{
+        for (int n = 0; tufts > 0.0 && n < 4; n++) \{
             int tgx = tcx + (n & 1);
             int tgz = tcz + (n >> 1);
             uint th = grass_hash(uint(((tgx + 8) & 1023) + ((tgz + 8) & 1023) * 1024));
@@ -1495,9 +1495,16 @@ SHADERS := """
         // gfx3d.snow_share of the ground at the root, without its grains.
         float white = 0.0;
         if (weathered && snowed > 0.0) \{
-            float2 spot = root.xz * 0.7;
-            float held = 0.65 * puddle_wave(spot) + 0.35 * puddle_wave(spot * 2.03 + float2(17.3, 5.1));
-            float level_snow = snowed * 1.55 - 0.15 - held - 0.5 * max(1.0 - ground_n.y, 0.0);
+            float slope = 0.5 * max(1.0 - ground_n.y, 0.0);
+            // What holds the snow back is 0 to 1: a thin cover then lies
+            // nowhere and a thick one everywhere, whatever holds it.
+            float laid_flat = snowed * 1.55 - 0.15 - slope;
+            float held = laid_flat > 0.0 ? 0.0 : 1.0;
+            if (laid_flat > 0.0 && laid_flat < 1.12) \{
+                float2 spot = root.xz * 0.7;
+                held = 0.65 * puddle_wave(spot) + 0.35 * puddle_wave(spot * 2.03 + float2(17.3, 5.1));
+            }
+            float level_snow = snowed * 1.55 - 0.15 - held - slope;
             white = saturate((ground_n.y - 0.35) / 0.45)
                 * max(saturate(level_snow * 9.0), min(snowed * 0.8, 0.22) * 0.8);
         }
@@ -1760,11 +1767,11 @@ SHADERS := """
         Sward made;
         made.pos = float4(g[0], g[1], g[2], g[3]) * place.x + float4(g[4], g[5], g[6], g[7]) * place.y
             + float4(g[8], g[9], g[10], g[11]) * place.z + float4(g[12], g[13], g[14], g[15]);
-        made.color = float4(seen, 1.0);
+        made.color = seen;
         return made;
     }
     fragment float4 grass_f(Sward in [[stage_in]]) \{
-        return in.color;
+        return float4(in.color, 1.0);
     }
     // Particles (std.gfx3d.40): a square facing the camera around each record.
     struct Spark \{ float4 place; float4 color; float4 fog; };
