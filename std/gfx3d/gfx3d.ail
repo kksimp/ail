@@ -703,6 +703,52 @@ fn halved(img image.Image, plain bool = false) image.Image
             out.push(((all + 2) / 4).to_u8())
     image.Image(width: w, height: h, pixels: bytes.from_list(out))
 
+## `img` with the color of each wholly see-through pixel taken from the
+## nearest pixel that is not, by steps to the four neighbours and round the
+## picture's sides; the alphas stay. For the picture of a cut-out with a soft
+## edge (std.gfx3d.113): a pixel of that edge mixes the colors of see-through
+## pixels in, and black there shows as a dark rim. A picture with no pixel to
+## take from is returned as it is.
+pub fn spread_color(img image.Image) image.Image
+    w := img.width
+    h := img.height
+    mut px := List[u8]()
+    mut queue := List[int]()
+    mut reached := [false for _ in 0..w * h]
+    for i in 0..w * h
+        for k in 0..4
+            px.push(img.pixels[i * 4 + k])
+        if img.pixels[i * 4 + 3] > 0.to_u8()
+            reached[i] = true
+            queue.push(i)
+    if queue.len() == 0 or queue.len() == w * h
+        return img
+    mut head := 0
+    while head < queue.len()
+        from := queue[head]
+        head += 1
+        x := from % w
+        y := from / w
+        for side in 0..4
+            mut nx := x
+            mut ny := y
+            if side == 0
+                nx = (x + 1) % w
+            elif side == 1
+                nx = (x + w - 1) % w
+            elif side == 2
+                ny = (y + 1) % h
+            else
+                ny = (y + h - 1) % h
+            to := ny * w + nx
+            if reached[to]
+                continue
+            reached[to] = true
+            for k in 0..3
+                px[to * 4 + k] = px[from * 4 + k]
+            queue.push(to)
+    image.Image(width: w, height: h, pixels: bytes.from_list(px))
+
 ## `img` as a texture. A side longer than `TEXTURE_SIZE` is halved until it fits.
 pub fn texture(img image.Image, anisotropy int = 1) Texture
     mut at := img
@@ -2303,6 +2349,11 @@ pub struct Finish
     ## How wide that shine is: from 0.25, a tight rim as on satin, to 1,
     ## all over as on felt.
     pub sheen_rough float = 0.5
+    ## Hair (std.gfx3d.113): how much of the soft edge of a cut-out is
+    ## drawn, from 0, none, to 1: the pixels its `cutoff` leaves out, each
+    ## as see-through as its picture's alpha is under the cutoff. For the
+    ## item's `finish`, not its `finish_over`.
+    pub fringe float = 0.0
 
 pub MAX_FINISHES := 8
 
@@ -2366,6 +2417,55 @@ pub fn sheen_in(table List[Finish], item Instance, red float, pixels float)(Vec3
             naps += sheen_nap(table[n].sheen_rough) * k
             shares += k
     (out, naps / shares.max(1.0e-6))
+
+## How much of the soft edge of item `n`'s cut-out is drawn (std.gfx3d.113),
+## before how close it is counts: the `fringe` of its `finish`, and 0 for an
+## item that is no solid cut-out.
+pub fn Scene.fringe_of(self, n int) float
+    item := self.items[n]
+    if item.cutoff <= 0.0 or item.clear() or item.alpha <= 0.0
+        return 0.0
+    at := finish_held(item.finish, self.finishes.len().min(MAX_FINISHES)) else return 0.0
+    self.finishes[at].fringe.max(0.0).min(1.0)
+
+## Whether the soft edge of item `n` is too far away for any of it to be
+## drawn in a picture `height` pixels tall (std.gfx3d.113): its place has
+## under a quarter of its finish's `near` in pixels a metre, where the edge
+## is gone from half. So what is twice as near as its place is still judged
+## rightly.
+pub fn Scene.fringe_gone(self, n int, height float) bool
+    item := self.items[n]
+    at := finish_held(item.finish, self.finishes.len().min(MAX_FINISHES)) else return true
+    self.detail_at(item.at, height) < self.finishes[at].near * 0.25
+
+## Whether some finish of the scene has a `fringe`.
+pub fn Scene.fringes(self) bool
+    for i in 0..self.finishes.len().min(MAX_FINISHES)
+        if self.finishes[i].fringe > 0.0
+            return true
+    false
+
+## How see-through a pixel of that soft edge is (std.gfx3d.113), 0 for not
+## drawn: `alpha` is the picture's there, under the item's `cutoff`, and
+## `pixels` is `Scene.detail_at` there.
+pub fn fringe_share(finish Finish, alpha float, cutoff float, pixels float) float
+    if alpha <= 0.0 or alpha >= cutoff
+        return 0.0
+    alpha / cutoff * finish.fringe.max(0.0).min(1.0) * finish_share(pixels, finish.near)
+
+## The items whose soft edges are drawn, after everything else, the furthest
+## first (std.gfx3d.113): those with a `fringe_of` whose place is close
+## enough for any of it. `height` is the picture's, in pixels.
+pub fn Scene.fringed(self, height float) List[int]
+    mut out := List[int]()
+    if not self.fringes()
+        return out
+    for n in 0..self.items.len()
+        if self.fringe_of(n) <= 0.0 or self.fringe_gone(n, height)
+            continue
+        out.push(n)
+    out.sort(by: |i| 0.0 - self.camera.depth_of(self.items[i].at))
+    out
 
 ## The color `0xRRGGBB` as three floats from 0 to `k`.
 fn rgb_part(color int, k float) Vec3
@@ -2464,6 +2564,7 @@ pub fn Scene.finish_block(self) List[float]
         # A `near` of 0 or less is full at any distance.
         out[o + 3] = finish.near.max(1.0e-6)
         out[o + 4] = finish.thick.max(0.0)
+        out[o + 5] = finish.fringe.max(0.0).min(1.0)
         if finish.sheen != 0
             out[o + 8] = (finish.sheen / 65536 % 256).to_float() / 255.0
             out[o + 9] = (finish.sheen / 256 % 256).to_float() / 255.0

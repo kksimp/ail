@@ -1440,6 +1440,65 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 cloth_far_changed += 1
     print("cloth: {cloth_apart} of 65536 pixels differ from the processor's {cloth_apart < 2500}")
     print("cloth changes the picture close by: {cloth_changed > 2000}, and no pixel far away: {cloth_far_changed == 0}")
+    # And the soft edge of a cut-out (std.gfx3d.113) on both: stripes whose
+    # alpha falls from 1 to 0 and back, eight times across a card.
+    mut stripes := List[u8]()
+    for _ in 0..64
+        for x in 0..64
+            away := ((x % 8) - 4).abs()
+            stripes.push(240.to_u8())
+            stripes.push(200.to_u8())
+            stripes.push(120.to_u8())
+            stripes.push((away * 255 / 4).to_u8())
+    striped := image.image(64, 64, bytes.from_list(stripes)) else err
+        return render.RenderError(why: err.why)
+    sheet := gfx3d.Mesh(
+        positions: [-2.0, 0.2, 0.0, 2.0, 0.2, 0.0, 2.0, 4.2, 0.5, -2.0, 4.2, 0.5],
+        normals: [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+        indices: [0, 1, 2, 0, 2, 3],
+        uvs: [0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+    )
+    hair_mesh := gpu.add_mesh(sheet)
+    _ := cpu.add_mesh(sheet)
+    hair_picture := gpu.add_texture(striped)
+    _ := cpu.add_texture(striped)
+    mut haired := shiny
+    haired.push(gfx3d.Instance(
+        mesh: hair_mesh,
+        at: gfx3d.v3(0.0, 0.0, 2.0),
+        color: 0xffffff,
+        texture: hair_picture,
+        cutoff: 0.5,
+        rough: 0.7,
+        finish: 0,
+    ))
+    game.items = haired
+    game.finishes = [gfx3d.Finish(near: 0.0)]
+    mut cut_hair := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        cut_hair = gpu.render(game, 256, 256)?
+    game.finishes = [gfx3d.Finish(fringe: 1.0, near: 0.0)]
+    mut soft_hair := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        soft_hair = gpu.render(game, 256, 256)?
+    soft_there := cpu.render(game, 256, 256)?
+    game.finishes = [gfx3d.Finish(fringe: 1.0, near: 1.0e9)]
+    mut hair_far := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        hair_far = gpu.render(game, 256, 256)?
+    mut hair_apart := 0
+    mut hair_changed := 0
+    mut hair_far_changed := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(soft_hair.pixel(x, y), soft_there.pixel(x, y))
+                hair_apart += 1
+            if soft_hair.pixel(x, y) != cut_hair.pixel(x, y)
+                hair_changed += 1
+            if hair_far.pixel(x, y) != cut_hair.pixel(x, y)
+                hair_far_changed += 1
+    print("soft edges: {hair_apart} of 65536 pixels differ from the processor's {hair_apart < 2500}")
+    print("soft edges change the picture close by: {hair_changed > 2000}, and no pixel far away: {hair_far_changed == 0}")
     game.finishes = []
     # And with puddles (std.gfx3d.82), whose pattern is whole-number work
     # that every renderer does alike.

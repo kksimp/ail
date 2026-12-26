@@ -459,6 +459,7 @@ pub fn lit_fragment_words(
     covered bool = false,
     extras int = 0,
     veiled bool = false,
+    fringed bool = false,
 ) List[int]
     mesh_fragment(
         true,
@@ -467,6 +468,7 @@ pub fn lit_fragment_words(
         layered: layered,
         code: code,
         covered: covered,
+        fringed: fringed,
         # A material mirrors what is around it (std.gfx3d.81).
         extras: (if (extras & gfx3d.EXTRA_MATERIAL) != 0 then extras | gfx3d.EXTRA_MIRROR else extras),
         veiled: veiled,
@@ -481,6 +483,7 @@ fn mesh_fragment(
     covered bool = false,
     extras int = 0,
     veiled bool = false,
+    fringed bool = false,
 ) List[int]
     mut m := Module(words: [], next: 1)
     entry := m.id()
@@ -881,7 +884,16 @@ fn mesh_fragment(
                 emit(mut m, 81, b.float_t, [texel, 0]),
                 b.zero,
             ])
-            wide, some, thick, shiny, napped := skin_wrap(mut m, b, d, lamps, glsl, fin_whole, red)
+            wide, some, thick, shiny, napped, soft_edge := skin_wrap(
+                mut m,
+                b,
+                d,
+                lamps,
+                glsl,
+                fin_whole,
+                red,
+            )
+            lamps.fringe = soft_edge
             lamps.wrap = wide
             lamps.wraps = some
             lamps.sunk = thick
@@ -1649,6 +1661,45 @@ fn mesh_fragment(
                 b.float_t,
                 [cut, inside, b.one],
             )])
+        if fringed and lamps.finishes
+            # The soft edge of a cut-out (std.gfx3d.113): the pixels its
+            # cutoff leaves out, each as see-through as its alpha is under
+            # the cutoff, and the pixels of its edge, of whose samples the
+            # first draw left some (std.gfx3d.47). OpLogicalOr 166,
+            # OpFOrdLessThanEqual 188, OpFOrdGreaterThanEqual 190, OpFwidth
+            # 209; GLSL.std.450 FMin 37, FMax 40.
+            edge_share := emit(mut m, 133, b.float_t, [
+                emit(mut m, 12, b.float_t, [
+                    glsl,
+                    37,
+                    emit(mut m, 136, b.float_t, [alpha, emit(mut m, 12, b.float_t, [
+                        glsl,
+                        40,
+                        cutoff,
+                        lamps.tiny,
+                    ])]),
+                    b.one,
+                ]),
+                lamps.fringe,
+            ])
+            edge_wide := emit(mut m, 12, b.float_t, [
+                glsl,
+                40,
+                emit(mut m, 209, b.float_t, [alpha]),
+                lamps.tiny,
+            ])
+            within := emit(mut m, 129, b.float_t, [
+                emit(mut m, 136, b.float_t, [
+                    emit(mut m, 131, b.float_t, [alpha, cutoff]),
+                    edge_wide,
+                ]),
+                lamps.half,
+            ])
+            hole = emit(mut m, 166, d.bool_t, [
+                emit(mut m, 190, d.bool_t, [within, b.one]),
+                emit(mut m, 188, d.bool_t, [edge_share, b.zero]),
+            ])
+            out = emit(mut m, 80, b.v4, [r, g, bl, edge_share])
         gone := m.id()
         kept := m.id()
         m.op(247, [kept, 0])
@@ -1987,6 +2038,9 @@ struct Lamps
     ## What the surface's own color keeps of the sun's and the lamps' light
     ## under that shine (`sheen_keep`).
     kept int = 0
+    ## How much of the soft edge of a cut-out is drawn at the fragment
+    ## (std.gfx3d.113), before the picture's alpha counts.
+    fringe int = 0
     cover bool = false
     open int = 0
     cover_t int = 0
@@ -2835,7 +2889,7 @@ fn skin_wrap(
     glsl int,
     whole int,
     red int,
-)(int, int, int, int, int)
+)(int, int, int, int, int, int)
     both := emit(mut m, 110, b.int_t, [whole])
     first := emit(mut m, 130, b.int_t, [emit(mut m, 199, b.int_t, [both, l.nth[15]]), b.c1])
     over := emit(mut m, 130, b.int_t, [emit(mut m, 195, b.int_t, [both, b.c4]), b.c1])
@@ -2878,6 +2932,7 @@ fn skin_wrap(
     mut sheen := 0
     mut naps := b.zero
     mut shares := b.zero
+    mut fringe := b.zero
     for pass in 0..2
         which := if pass == 0 then first else over
         share := if pass == 0 then low else high
@@ -2906,6 +2961,14 @@ fn skin_wrap(
             emit(mut m, 133, b.float_t, [share, close]),
             b.zero,
         ])
+        if pass == 0
+            # The soft edge of a cut-out (std.gfx3d.113, gfx3d.fringe_share):
+            # the first finish's `fringe` by how close the place is.
+            fringe = emit(mut m, 169, b.float_t, [
+                on,
+                emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [two, 1]), close]),
+                b.zero,
+            ])
         part := emit(mut m, 142, b.v3, [emit(mut m, 79, b.v3, [one, one, 0, 1, 2]), much])
         sum = if sum == 0 then part else emit(mut m, 129, b.v3, [sum, part])
         # Cloth's shine: the finish's sheen by its share, and its nap.
@@ -2940,7 +3003,7 @@ fn skin_wrap(
         b.float_t,
         [glsl, 40, emit(mut m, 81, b.float_t, [sum, 1]), emit(mut m, 81, b.float_t, [sum, 2])],
     )])
-    (sum, emit(mut m, 169, b.float_t, [emit(mut m, 186, d.bool_t, [widest, b.zero]), b.one, b.zero]), sunk, sheen, emit(mut m, 136, b.float_t, [naps, emit(mut m, 12, b.float_t, [glsl, 40, shares, l.tiny])]))
+    (sum, emit(mut m, 169, b.float_t, [emit(mut m, 186, d.bool_t, [widest, b.zero]), b.one, b.zero]), sunk, sheen, emit(mut m, 136, b.float_t, [naps, emit(mut m, 12, b.float_t, [glsl, 40, shares, l.tiny])]), fringe)
 
 ## What the surface's own color keeps of its light under cloth's shine
 ## (std.gfx3d.102): 1 less the largest channel of the sheen times

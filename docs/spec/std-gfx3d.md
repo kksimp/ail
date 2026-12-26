@@ -2371,6 +2371,37 @@ fn main()
     print(gfx3d.sheen_light(nap, 0.3, 0.3, 0.3) > 0.2)
 ```
 
+**std.gfx3d.113** — The soft edge of a cut-out, for hair. A solid cut-out
+(std.gfx3d.25) whose `finish` (std.gfx3d.89) has a `fringe`, from 0 to 1, is
+drawn as before, and then its soft edge: after every other item, those items
+once more, the furthest first by `Instance.at`. In that second draw a pixel
+where the picture's alpha is under the `cutoff` and above 0 is laid over what
+is behind by `fringe_share`, which is
+`alpha / cutoff * fringe * finish_share(pixels, near)`, wherever nothing drawn
+before is nearer; it writes no depth. So the edge is whole where it meets
+the solid part and falls away with the picture's alpha, and far away
+(`finish_share` 0) the item is the plain cut-out to the bit;
+`Scene.fringed` leaves out an item whose place has under a quarter of `near`
+in pixels a metre. On a GPU the second draw also fills the samples that
+std.gfx3d.47 left of a pixel on the solid part's edge. Soft edges of one
+item are not sorted among themselves. The color of the picture's see-through
+pixels shows in the edge: `spread_color(img)` gives each wholly see-through
+pixel the color of the nearest pixel that is not, and keeps the alphas. A
+picture read past its side takes the other side's alpha, so
+the last row and column of such a picture should be clear. The three
+renderers draw the same picture. *(ADR 1819)*
+
+```ail rules=std.gfx3d.113
+use std.gfx3d
+
+fn main()
+    hair := gfx3d.Finish(fringe: 1.0, near: 100.0)
+    # At half the cutoff, close by: half see-through. Far away: not drawn.
+    print(gfx3d.fringe_share(hair, 0.25, 0.5, 400.0))
+    print(gfx3d.fringe_share(hair, 0.25, 0.5, 40.0))
+    print(gfx3d.fringe_share(hair, 0.75, 0.5, 400.0))
+```
+
 ```ail rules=std.gfx3d.88
 use std.gfx3d
 

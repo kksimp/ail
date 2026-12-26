@@ -541,6 +541,9 @@ SHADERS := """
         // What the surface's own color keeps of its light under cloth's
         // shine (std.gfx3d.102).
         float cloth_kept = 1.0;
+        // The soft edge of a cut-out (std.gfx3d.113, gfx3d.fringe_share): how
+        // much of it is drawn, before the picture's alpha counts.
+        float fringe = 0.0;
         float3 around_light = float3(0.0);
         float around_at = 1.0;
         // A material (std.gfx3d.81): mat.y is its roughness as -1 - rough.
@@ -584,6 +587,7 @@ SHADERS := """
                 if (first >= 0) \{
                     float4 one = f.finish[first * 3];
                     float much = saturate((0.4765 - red) / 0.4765) * smoothstep(one.w * 0.5, one.w, pixels);
+                    fringe = f.finish[first * 3 + 1].y * smoothstep(one.w * 0.5, one.w, pixels);
                     float3 part = one.rgb * much;
                     wrap += part;
                     if (part.r + part.g + part.b > 0.0) sunk += f.finish[first * 3 + 1].x;
@@ -1711,6 +1715,11 @@ pub struct Metal
     ## pipeline for meshes that bend, 0 before the first bent frame.
     whole_pso int
     bent_whole_pso int = 0
+    ## The pipelines of the soft edges of cut-outs (std.gfx3d.113), made for
+    ## the first frame that draws one: for the effects `fringe_mask`, a mesh
+    ## that does not bend and one that does.
+    fringe_psos List[int] = []
+    fringe_mask int = -1
     clear_pso int
     back_pso int
     depth int
@@ -2158,7 +2167,27 @@ pub fn library_source() str
             "bool hole = solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut);",
             "bool hole = false;",
         )
-    "{SHADERS}\n{whole}"
+    # `mesh_fringe_f`, the soft edge of a cut-out (std.gfx3d.113): the pixels
+    # its cutoff leaves out, each as see-through as its alpha is under the
+    # cutoff, and the pixels of its edge, of whose samples the first draw
+    # left some. A pixel all inside is thrown away, and not lit.
+    fringe := SHADERS
+        .slice(from, to)
+        .replace("fragment float4 mesh_f(", "fragment float4 mesh_fringe_f(")
+        .replace(
+            "bool hole = solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut);",
+            "bool hole = cut <= 0.0 || inside >= 1.0;",
+        )
+        .replace(
+            "if (hole) discard_fragment();",
+            "float edge_share = min(sampled.a / max(cut, 1.0e-6), 1.0) * fringe;\n        if (hole || edge_share <= 0.0) discard_fragment();",
+        )
+        .replace(
+            "return float4(done, solid ? (cut > 0.0 ? inside : 1.0) : f.flags.w);",
+            "return float4(done, edge_share);",
+        )
+    # `mesh_whole_f` stays last: a test reads from it to the end.
+    "{SHADERS}\n{fringe}\n{whole}"
 
 ## The mesh shader `name` of `library` with the code of `effects` alone: the
 ## value of its function constant `fx_set`. MTLDataTypeInt is 29.
@@ -2189,11 +2218,13 @@ fn pipeline(
     whole bool = false,
     veil bool = false,
     effects int = 262143,
+    fringe bool = false,
 ) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
     vf := msg1(library, "newFunctionWithName:", ns_string(vertex))
     ff := if fragment == "mesh_f"
-        or fragment == "mesh_whole_f" then mesh_function(library, fragment, effects) else msg1(
+        or fragment == "mesh_whole_f"
+        or fragment == "mesh_fringe_f" then mesh_function(library, fragment, effects) else msg1(
             library,
             "newFunctionWithName:",
             ns_string(fragment),
@@ -2224,6 +2255,14 @@ fn pipeline(
         msg1(first, "setDestinationRGBBlendFactor:", 5)
         msg1(first, "setSourceAlphaBlendFactor:", 1)
         msg1(first, "setDestinationAlphaBlendFactor:", 5)
+    if fringe
+        # By the alpha the shader writes over what is behind (std.gfx3d.113);
+        # the frame's alpha stays: zero 0 of the new, one 1 of the old.
+        msg1(first, "setBlendingEnabled:", 1)
+        msg1(first, "setSourceRGBBlendFactor:", 4)
+        msg1(first, "setDestinationRGBBlendFactor:", 5)
+        msg1(first, "setSourceAlphaBlendFactor:", 0)
+        msg1(first, "setDestinationAlphaBlendFactor:", 1)
     unsafe
         err := mem.alloc(1, 0)
         err.write(0)
@@ -3346,6 +3385,25 @@ pub fn Metal.add_shader(mut self, code List[int]) ! MetalError
         pipeline(self.device, library, "mesh_bent_v", "mesh_f", false, covered: true)?,
         pipeline(self.device, library, "mesh_bent_v", "mesh_f", true)?,
     ])
+
+## Makes `fringe_psos` for the effects `mask`.
+fn Metal.fringe_ready(mut self, mask int) ! MetalError
+    if self.fringe_mask == mask and self.fringe_psos.len() == 2
+        return
+    self.fringe_psos.clear()
+    for vertex in ["mesh_v", "mesh_bent_v"]
+        self.fringe_psos.push(
+            pipeline(
+                self.device,
+                self.library,
+                vertex,
+                "mesh_fringe_f",
+                false,
+                effects: mask,
+                fringe: true,
+            )?,
+        )
+    self.fringe_mask = mask
 
 ## Where in `lit_sets` the set of `mask` is, added empty when it is new.
 fn Metal.lit_set(mut self, mask int) int
@@ -4605,6 +4663,8 @@ fn Metal.run(
     self.hold_records(plan.records)?
     self.hold_bones(plan.joints)?
     self.choose_lit(scene)?
+    if scene.fringes()
+        self.fringe_ready(if self.lit_now >= 0 then self.lit_sets[self.lit_now].mask else FX_FULL)?
     records, groups := scene.sparks()
     self.hold_sparks(records)?
     c3 := time.mono_ns()
@@ -4798,6 +4858,78 @@ fn Metal.run(
                 tall: h.to_float(),
             ))
             enc = self.resume_main(command, pass_desc, resolve, scene, ptr, swap)
+            written = -1.0
+            bound = unbound()
+        # The soft edges of cut-outs (std.gfx3d.113): those items once more,
+        # after everything else, the furthest first.
+        if scene.fringes() and self.fringe_psos.len() == 2
+            mut edges := List[int]()
+            mut depths := List[float]()
+            for k in 0..plan.main.len()
+                named := plan.main[k].item
+                if named < 0 or scene.fringe_of(named) <= 0.0
+                    continue
+                # One item alone that is too far for any of it.
+                if plan.main[k].count == 1 and scene.fringe_gone(named, h.to_float())
+                    continue
+                far := scene.camera.depth_of(scene.items[named].at)
+                mut to := edges.len()
+                edges.push(k)
+                depths.push(far)
+                while to > 0 and depths[to - 1] < far
+                    edges[to] = edges[to - 1]
+                    depths[to] = depths[to - 1]
+                    to -= 1
+                edges[to] = k
+                depths[to] = far
+            if edges.len() > 0
+                # Where nothing nearer is, and no depth written; both sides.
+                msg1(enc, "setDepthStencilState:", self.clear_depth)
+                msg1(enc, "setCullMode:", 0)
+                if written != 2.0
+                    written = 2.0
+                    put_floats(f, frame_values(
+                        scene,
+                        lm,
+                        swap,
+                        2.0,
+                        slots,
+                        last: last_copy,
+                        vp: shaken,
+                        eye: self.eye_used,
+                        tall: h.to_float(),
+                        glass: mirror,
+                    ))
+                    msg3(enc, "setVertexBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 3)
+                    msg3(enc, "setFragmentBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 0)
+            for k in edges
+                run := plan.main[k]
+                on := scene.items[run.item].mesh
+                send1(enc, self.hot.pipeline, self.fringe_psos[(if run.bends then 1 else 0)])
+                if run.bends and bound.skin != on
+                    bound.skin = on
+                    send3(enc, self.hot.buffer, self.loaded[on].skin, 0, 6)
+                    send3(enc, self.hot.buffer, self.bones, 0, 7)
+                white := self.textures[0]
+                self.pictured(enc, mut bound, 1, self.place_of(scene.items[run.item].texture))
+                self.pictured(enc, mut bound, 2, self.place_of(scene.items[run.item].normals))
+                self.pictured(enc, mut bound, 3, self.place_of(scene.items[run.item].roughness))
+                self.pictured(enc, mut bound, 4, self.place_of(scene.items[run.item].emissive))
+                self.plain(enc, mut bound, 5, white)
+                self.plain(enc, mut bound, 6, white)
+                self.plain(enc, mut bound, 7, white)
+                self.plain(enc, mut bound, 8, around)
+                if bound.mesh != on
+                    bound.mesh = on
+                    send3(enc, self.hot.buffer, self.loaded[on].positions, 0, 0)
+                    send3(enc, self.hot.buffer, self.loaded[on].normals, 0, 1)
+                    send3(enc, self.hot.buffer, self.loaded[on].indices, 0, 2)
+                    send3(enc, self.hot.buffer, self.loaded[on].uvs, 0, 4)
+                    send3(enc, self.hot.buffer, self.loaded[on].colors, 0, 8)
+                self.recorded(enc, mut bound)
+                send5(enc, self.hot.draw, 3, 0, self.loaded[on].count, run.count, run.first)
+                draws += 1
+                indices += self.loaded[on].count * run.count
         if groups.len() > 0
             right, up := scene.camera.axes()
             facing := pool_take(self.spare, 32)
