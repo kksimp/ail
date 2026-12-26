@@ -544,6 +544,8 @@ pub struct Texture
     ## Whether they are a live environment's (std.gfx3d.136): a surface then
     ## takes the copy `live_gloss` asks for.
     pub live bool = false
+    ## The street a live environment stands in (std.gfx3d.140), or `none`.
+    pub walls Walls? = none
 
 ## What is wrong with a texture not made by this module, or `none`
 ## (std.gfx3d.51): it has a picture of at most `TEXTURE_SIZE` a side, each size
@@ -744,6 +746,57 @@ pub struct LiveSide
     pub half int
     pub to int
     pub much float
+
+## The box that a live environment's pictures are taken to show, from `low` to
+## `high`, and the place `at` they were drawn from (std.gfx3d.140).
+pub struct Walls
+    pub low Vec3
+    pub high Vec3
+    pub at Vec3
+
+## How far outside the walls a place still mirrors by them in full, and from
+## where on not at all (std.gfx3d.140).
+pub WALLS_NEAR := 1.0
+pub WALLS_FAR := 3.0
+
+## Where to look in the pictures of a live environment for what a surface at
+## `place` mirrors towards `way`, of length 1 (std.gfx3d.140): towards the
+## point where the line from there meets the walls, as seen from where the
+## pictures were drawn. Any length.
+pub fn Walls.towards(self, place Vec3, way Vec3) Vec3
+    inside := v3(
+        place.x.max(self.low.x).min(self.high.x),
+        place.y.max(self.low.y).min(self.high.y),
+        place.z.max(self.low.z).min(self.high.z),
+    )
+    off := place.minus(inside).length()
+    if off >= WALLS_FAR
+        return way
+    # Never 0, so that a line along a wall meets the others.
+    x := way.x + 0.000001
+    y := way.y + 0.000001
+    z := way.z + 0.000001
+    far := ((self.high.x - inside.x) / x)
+        .max((self.low.x - inside.x) / x)
+        .min(((self.high.y - inside.y) / y).max((self.low.y - inside.y) / y))
+        .min(((self.high.z - inside.z) / z).max((self.low.z - inside.z) / z))
+    seen := inside.plus(way.times(far)).minus(self.at)
+    share := ((off - WALLS_NEAR) / (WALLS_FAR - WALLS_NEAR)).max(0.0).min(1.0)
+    keeps := share * share * (3.0 - 2.0 * share)
+    seen.times((1.0 - keeps) / seen.length().max(0.000001)).plus(way.times(keeps))
+
+## The walls as a GPU's frame block has them: a 1 behind the first corner says
+## that there are any.
+pub fn walls_block(walls Walls?) List[float]
+    w := walls else return [0.0 for _ in 0..12]
+    [w.low.x, w.low.y, w.low.z, 1.0, w.high.x, w.high.y, w.high.z, 0.0, w.at.x, w.at.y, w.at.z, 0.0]
+
+## The walls of what the scene mirrors, among the renderer's `textures`.
+pub fn Scene.walls_in(self, textures List[Texture]) Walls?
+    t := self.mirrored() else return none
+    if t < 0 or t >= textures.len() or not textures[t].cube
+        return none
+    textures[t].walls
 
 ## `from` with the share `much` of the way to `to` gone, for each value of two
 ## pictures of one size: a live environment on its way to the round drawn

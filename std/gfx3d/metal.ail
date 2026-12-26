@@ -64,7 +64,7 @@ pub error struct MetalError "{self.why}"
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; float4 lots; };
+    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; float4 lots; float4 street[3]; };
     struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
     struct Skin \{ float4 joints; float4 weights; };
     struct Bent \{ float4 at; float3 n; };
@@ -263,6 +263,17 @@ SHADERS := """
             slope += d * (ring / max(far, 0.0001));
         }
         return slope;
+    }
+    // gfx3d.Walls.towards: where to look in the pictures of a live
+    // environment, drawn from street[2], for what `place` mirrors `way`.
+    static float3 walled(constant Frame& f, float3 place, float3 way) \{
+        float3 inside = clamp(place, f.street[0].xyz, f.street[1].xyz);
+        float off = length(place - inside);
+        if (off >= 3.0) return way;
+        float3 along = way + 0.000001;
+        float3 far = max((f.street[1].xyz - inside) / along, (f.street[0].xyz - inside) / along);
+        float3 seen = inside + way * min(far.x, min(far.y, far.z)) - f.street[2].xyz;
+        return mix(seen / max(length(seen), 0.000001), way, smoothstep(1.0, 3.0, off));
     }
     // gfx3d.untoned: the light a graded frame's color was.
     static float untoned(float c, float exposure, float tone) \{
@@ -750,7 +761,9 @@ SHADERS := """
                     // the copy gfx3d.mirror_level names, in linear light under a grade.
                     // A live environment (std.gfx3d.136) has a quarter or more over it.
                     float dull = 1.0 - min(max(f.sky.z > floor(f.sky.z) ? dry : gloss, 0.0), 64.0) / 64.0;
-                    seen_sky = around.sample(smooth, n * (2.0 * facing_eye) - sight, level(dull * dull * floor(f.sky.z))).rgb;
+                    float3 toward = n * (2.0 * facing_eye) - sight;
+                    if (f.street[0].w > 0.0) toward = walled(f, in.world, toward);
+                    seen_sky = around.sample(smooth, toward, level(dull * dull * floor(f.sky.z))).rgb;
                     if (f.sky.z - floor(f.sky.z) > 0.4) seen_sky *= 2.5733295;
                     if (f.haze.w > 0.5) seen_sky = pow(seen_sky, float3(2.2));
                 }
@@ -1554,7 +1567,7 @@ SHADERS := """
     }
     """
 
-FRAME_FLOATS := 236
+FRAME_FLOATS := 248
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
@@ -3173,6 +3186,7 @@ fn frame_values(
     vp gfx3d.Mat4? = none,
     eye float = 1.0,
     glass List[float] = [],
+    walls gfx3d.Walls? = none,
 ) List[float]
     mut block := List[float]()
     block.extend((vp else scene.camera.view_proj).m)
@@ -3231,6 +3245,8 @@ fn frame_values(
     block.extend(gfx3d.rain_slot(scene.rain_square(), flip: true))
     # Whether the lamps are found by cells (std.gfx3d.87).
     block.extend([if scene.many() then 1.0 else 0.0, 0.0, 0.0, 0.0])
+    # The street around a live environment (std.gfx3d.140).
+    block.extend(gfx3d.walls_block(walls))
     block
 
 ## Copies the frame's instance records to a buffer the GPU reads.
@@ -4406,6 +4422,7 @@ fn Metal.run(
         if t >= 0 and t < textures.len() and textures[t].cube and t + 1 < self.textures.len()
             around = self.textures[t + 1]
             last_copy = textures[t].last_copy()
+    walls := scene.walls_in(textures)
     # What the sky shows stays `environment` (std.gfx3d.57).
     mut behind := around
     if t := scene.environment
@@ -4617,6 +4634,7 @@ fn Metal.run(
                         1.0,
                         slots,
                         last: last_copy,
+                        walls: walls,
                         vp: shaken,
                         eye: self.eye_used,
                     ))
@@ -4697,6 +4715,7 @@ fn Metal.run(
                     alpha,
                     slots,
                     last: last_copy,
+                    walls: walls,
                     vp: shaken,
                     eye: self.eye_used,
                     glass: mirror,
@@ -4729,6 +4748,7 @@ fn Metal.run(
                 1.0,
                 slots,
                 last: last_copy,
+                walls: walls,
                 vp: shaken,
                 eye: self.eye_used,
             ))
