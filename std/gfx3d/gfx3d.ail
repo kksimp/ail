@@ -632,6 +632,62 @@ fn dimmed(color int) int
         out += ((color / part % 256).to_float() / LIVE_SCALE + 0.5).to_int() * part
     out
 
+## The camera of side `side` of a live environment seen from `at` (std.gfx3d.136).
+pub fn live_camera(at Vec3, side int, near float, reach float) Camera
+    requires side >= 0 and side < LIVE_SIDES
+    requires near > 0.0 and reach > near
+    cube_camera(at, side, near: near, far: reach.max(1000.0))
+
+## What one side of a live environment can show (std.gfx3d.136): the four
+## planes from its eye through its edges, and what throws a shadow over them.
+pub struct LiveView
+    ## Of each plane, the way in as x, y and z, and how far in a shadow goes for
+    ## each unit of its length, 0 without shadows.
+    planes List[(Vec3, float)]
+    ## The longest shadow that matters.
+    long float
+    ## The lamps that may cast shadows, seen from the eye, and how far each shines.
+    lamps List[(Vec3, float)]
+
+## The view of side `side` of a live environment seen from `at`.
+pub fn live_view(scene Scene, at Vec3, side int, reach float) LiveView
+    requires side >= 0 and side < LIVE_SIDES
+    towards := cube_towards(side, 0.5, 0.5)
+    # An axis of the world, so the others are the edges' ways.
+    across := v3(towards.y.abs(), towards.z.abs(), towards.x.abs())
+    up := v3(towards.z.abs(), towards.x.abs(), towards.y.abs())
+    sun := scene.light.dir.unit()
+    mut planes := List[(Vec3, float)]()
+    for way in [across, across.times(-1.0), up, up.times(-1.0)]
+        inwards := towards.plus(way).unit()
+        planes.push((inwards, if scene.light.shadows then inwards.dot(sun).max(0.0) else 0.0))
+    LiveView(
+        planes: planes,
+        long: reach * 2.0,
+        lamps: if scene.lamp_shadows() == 0 then [] else [
+            (lamp.at.minus(at), lamp.reach)
+            for lamp in scene.light.points
+        ],
+    )
+
+## Whether the side can show anything of an item, a ball `span` around the
+## place `x`, `y`, `z` from the eye, or of its shadow if it `casts` one.
+pub fn LiveView.needs(self, x float, y float, z float, span float, casts bool) bool
+    for k in 0..4
+        inwards, lean := self.planes[k]
+        out := 0.0 - (inwards.x * x + inwards.y * y + inwards.z * z) - span
+        if out <= 0.0 or (casts and out <= lean * (self.long + span * 2.0))
+            continue
+        if not casts
+            return false
+        # A lamp's shadows go every way, as far as it shines.
+        for n in 0..self.lamps.len()
+            lamp, shines := self.lamps[n]
+            if lamp.minus(v3(x, y, z)).length() <= shines + span
+                return true
+        return false
+    true
+
 ## The scene as side `side` of a live environment around `at` shows it
 ## (std.gfx3d.136), with `items` in place of its own: seen by `cube_camera`,
 ## holding, for a graded scene, light from before the exposure and the tone,
@@ -642,7 +698,7 @@ pub fn Scene.live_side(self, items List[Instance], at Vec3, side int, near float
     requires side >= 0 and side < LIVE_SIDES
     requires near > 0.0 and reach > near
     mut out := Scene(
-        camera: cube_camera(at, side, near: near, far: reach.max(1000.0)),
+        camera: live_camera(at, side, near, reach),
         items: items,
         light: self.light,
         background: self.background,

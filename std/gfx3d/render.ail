@@ -67,6 +67,8 @@ pub struct Renderer
     ## the mesh's own middle its farthest corner is, -1 where not yet known.
     boxes List[(gfx3d.Vec3, gfx3d.Vec3)] = []
     spans List[float] = []
+    ## Whether the mesh has joints.
+    bends List[bool] = []
     ## The GPU's milliseconds for the sides drawn since the last frame, `none`
     ## where it cannot say.
     sides_ms float? = 0.0
@@ -458,10 +460,12 @@ pub fn Renderer.refresh_environment(
         return drew
     bright := scene.grade != none
     if cut or around.done.len() == 0 or around.bright != bright
-        items := self.items_near(scene, at, reach, leave_out)
+        mut seen := scene.live_side([], at, 0, near, reach)
+        seen.items = self.items_near(scene, at, reach, leave_out, around.size)
         mut sides := List[image.Image]()
         for side in 0..gfx3d.LIVE_SIDES
-            sides.push(self.draw_side(scene.live_side(items, at, side, near, reach), around.size))
+            seen.camera = gfx3d.live_camera(at, side, near, reach)
+            sides.push(self.draw_side(seen, around.size))
         self.put_live(handle, sides, bright)?
         self.live_ones[handle] = LiveAround(
             size: around.size,
@@ -481,8 +485,8 @@ pub fn Renderer.refresh_environment(
         around.at = at
         around.near = near
         around.reach = reach
-    items := self.items_near(scene, around.at, around.reach, leave_out)
-    seen := scene.live_side(items, around.at, side, around.near, around.reach)
+    mut seen := scene.live_side([], around.at, side, around.near, around.reach)
+    seen.items = self.items_near(scene, around.at, around.reach, leave_out, around.size, side: side)
     around.drawn.push(self.draw_side(seen, around.size))
     if around.fading
         # The same step each time, so that the last lands on `done`.
@@ -543,11 +547,21 @@ fn Renderer.refresh_on_card(
         around.at = at
         around.near = near
         around.reach = reach
-    items := self.items_near(scene, around.at, around.reach, leave_out)
+    # One scene for all sides, and the items handed to it: a copy of
+    # thousands of them for each side took longer than recording it.
+    mut seen := scene.live_side([], around.at, 0, around.near, around.reach)
+    seen.items = self.items_near(
+        scene,
+        around.at,
+        around.reach,
+        leave_out,
+        around.size,
+        side: if whole then none else around.turn,
+    )
     into := 1 - around.half
     sides := if whole then [n for n in 0..gfx3d.LIVE_SIDES] else [around.turn]
     for side in sides
-        seen := scene.live_side(items, around.at, side, around.near, around.reach)
+        seen.camera = gfx3d.live_camera(around.at, side, around.near, around.reach)
         # The same step each time, so that the last lands on the whole round.
         much := if whole then (if side == gfx3d.LIVE_SIDES - 1 then 1.0 else 0.0) elif around.fading then 1.0
             / (gfx3d.LIVE_SIDES - side).to_float() else 0.0
@@ -559,8 +573,12 @@ fn Renderer.refresh_on_card(
             much: much,
         )
         # A copy of the side's items only where one of them needs a change.
-        shown := if self.changes(seen) then self.live(seen) else seen
-        if not self.card_side(shown, around.size, to)?
+        there := if self.changes(seen) then self.card_side(
+            self.live(seen),
+            around.size,
+            to,
+        )? else self.card_side(seen, around.size, to)?
+        if not there
             return false
         around.shown_at = around.shown_at.plus(around.done_at.minus(around.shown_at).times(much))
     if whole
@@ -591,29 +609,33 @@ fn Renderer.add_side(mut self, took float?)
     self.sides_ms = if more := took then before + more else none
 
 ## Draws one side of a live environment on the GPU, where it stays. False when
-## its picture is not there yet.
+## its picture is not there yet. Written as `draw_to` is, so that the device is
+## changed in place: whether a side was drawn is asked of it, since a call with
+## `else` whose value is kept made a copy of it.
 fn Renderer.card_side(mut self, seen gfx3d.Scene, size int, to gfx3d.LiveSide) bool ! RenderError
     mut why := ""
     mut failed := false
     mut drawn := false
     if gpu := self.gpu
         mut device := gpu
-        drawn = device.draw_side(self.meshes, self.textures, seen, size, to) else err
+        device.draw_side(self.meshes, self.textures, seen, size, to) else err
             failed = true
             why = err.why
-            false
-        if drawn
-            self.add_side(device.side_ms)
+        took := device.side_ms
+        drawn = device.side_drawn
         self.gpu = device
+        if drawn
+            self.add_side(took)
     if found := self.vk
         mut other := found
-        drawn = other.draw_side(self.meshes, self.textures, seen, size, to) else err
+        other.draw_side(self.meshes, self.textures, seen, size, to) else err
             failed = true
             why = err.why
-            false
-        if drawn
-            self.add_side(other.side_ms)
+        took := other.side_ms
+        drawn = other.side_drawn
         self.vk = other
+        if drawn
+            self.add_side(took)
     if failed
         return RenderError(why: why)
     drawn
@@ -647,16 +669,21 @@ fn Renderer.span(mut self, scene gfx3d.Scene, i int) float
     while self.spans.len() <= n
         self.spans.push(-1.0)
         self.boxes.push((gfx3d.v3(0.0, 0.0, 0.0), gfx3d.v3(0.0, 0.0, 0.0)))
+        self.bends.push(false)
     if self.spans[n] < 0.0
         low, high := self.meshes[n].bounds()
         self.boxes[n] = (low, high)
         self.spans[n] = farthest(low, high)
+        self.bends[n] = self.meshes[n].skinned()
     size := scene.items[i].scale else gfx3d.v3(1.0, 1.0, 1.0)
     wide := size.x.abs().max(size.y.abs()).max(size.z.abs())
-    if scene.items[i].pose.len() == 0 and (scene.items[i].sway == 0.0 or scene.wind == none)
+    # Without joints and wind the rest of the item says nothing, so it is not
+    # read: that was half the time of looking through 20,000.
+    if (not self.bends[n] or scene.items[i].pose.len() == 0)
+        and (scene.wind == none or scene.items[i].sway == 0.0)
         return self.spans[n] * wide
     low, high := self.boxes[n]
-    a, b := scene.items[i].reach(self.meshes[n].skinned(), low, high, wind: scene.wind)
+    a, b := scene.items[i].reach(self.bends[n], low, high, wind: scene.wind)
     farthest(a, b) * wide
 
 ## How far from the middle the farthest corner of a box is.
@@ -670,21 +697,43 @@ fn farthest(low gfx3d.Vec3, high gfx3d.Vec3) float
         .length()
 
 ## The items of `scene` that come within `reach` of `at`, without those
-## numbered in `leave_out`.
+## numbered in `leave_out` and those too small to fill a pixel of a side of
+## `size` pixels, which only flicker there. One that gives off light is kept.
+## With `side`, only what can be seen on that side or throw a shadow into it.
+## A scene's thousands of items are read in place, a line of memory of each.
 fn Renderer.items_near(
     mut self,
     scene gfx3d.Scene,
     at gfx3d.Vec3,
     reach float,
     leave_out List[int],
+    size int,
+    side int? = none,
 ) List[gfx3d.Instance]
     mut out := List[gfx3d.Instance]()
+    wide := size.to_float()
+    view := if n := side then gfx3d.live_view(scene, at, n, reach) else none
     for i in 0..scene.items.len()
         span := self.span(scene, i)
-        if span >= 0.0
-            and scene.items[i].at.minus(at).length() <= reach + span
-            and not leave_out.contains(i)
-            out.push(scene.items[i])
+        if span < 0.0
+            continue
+        x := scene.items[i].at.x - at.x
+        y := scene.items[i].at.y - at.y
+        z := scene.items[i].at.z - at.z
+        far := x * x + y * y + z * z
+        if far > (reach + span) * (reach + span)
+            continue
+        # At 90 degrees a side is as many pixels wide as twice the distance.
+        if span * wide * (span * wide) < far
+            and scene.items[i].glow <= 0.0
+            and scene.items[i].emissive == none
+            continue
+        if seen := view
+            if not seen.needs(x, y, z, span, scene.items[i].casts)
+                continue
+        if leave_out.contains(i)
+            continue
+        out.push(scene.items[i])
     out
 
 ## Whether a frame of `scene` would show surroundings seen from `at`: its eye
@@ -895,8 +944,15 @@ fn Renderer.changes(mut self, scene gfx3d.Scene) bool
     # With nothing removed and no layers or surroundings held, only an item's
     # own layers or shader can be wrong.
     if self.gone.len() == 0 and not self.textures.any(|t| t.more.len() > 0)
-        return scene.items.any(|i| (i.layers != none or i.shader != none) and self.misfit(i))
-    scene.items.any(|i| self.misfit(i))
+        for i in 0..scene.items.len()
+            if (scene.items[i].layers != none or scene.items[i].shader != none)
+                and self.misfit(scene.items[i])
+                return true
+        return false
+    for i in 0..scene.items.len()
+        if self.misfit(scene.items[i])
+            return true
+    false
 
 ## Whether the texture `handle` cannot be a plain picture: removed, or layers
 ## or surroundings.
@@ -1020,7 +1076,10 @@ fn Renderer.clean(self, mut shown gfx3d.Scene)
 pub fn Renderer.timings(self) gfx3d.Timings?
     self.last
 
-## Keeps what a frame on the GPU cost, with the sides drawn before it.
+## Keeps what a frame on the GPU cost, with the sides drawn before it. To be
+## called once the device is back in its place: a call that takes the whole
+## renderer while the device is out made a copy of the device, 1.3 ms a frame
+## with 20,000 items.
 fn Renderer.noted(mut self, cost gfx3d.Timings?)
     mut held := cost else
         self.last = none
@@ -1160,8 +1219,9 @@ fn Renderer.draw_to(mut self, scene_shown gfx3d.Scene, w int, h int, dst *u8) ! 
         device.draw(self.meshes, self.textures, scene_shown, w, h, dst) else err
             failed = true
             why = err.why
-        self.noted(device.timings)
+        cost := device.timings
         self.gpu = device
+        self.noted(cost)
         drawn = true
     if found := self.vk
         mut other := found
@@ -1169,8 +1229,9 @@ fn Renderer.draw_to(mut self, scene_shown gfx3d.Scene, w int, h int, dst *u8) ! 
         other.draw(self.meshes, self.textures, scene_shown, w, h, dst) else err
             failed = true
             why = err.why
-        self.noted(other.timings)
+        cost := other.timings
         self.vk = other
+        self.noted(cost)
         drawn = true
     if failed
         return RenderError(why: why)
@@ -1242,8 +1303,9 @@ fn Renderer.show(mut self, scene_shown gfx3d.Scene) ! RenderError
         other.present(self.meshes, self.textures, scene_shown) else err
             failed = true
             why = err.why
-        self.noted(other.timings)
+        cost := other.timings
         self.vk = other
+        self.noted(cost)
     if failed
         return RenderError(why: why)
     self.settle()
@@ -1316,8 +1378,9 @@ fn Renderer.share(
         ) else err
             failed = true
             why = err.why
-        self.noted(device.timings)
+        cost := device.timings
         self.gpu = device
+        self.noted(cost)
     if failed
         return RenderError(why: why)
     self.settle()

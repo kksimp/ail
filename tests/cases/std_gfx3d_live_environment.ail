@@ -214,3 +214,105 @@ fn main() ! render.RenderError
     _ := r.refresh_environment(street, was, at) else err
         print(err.why)
         false
+    seen_only(box)?
+    small_things(mut r, box, r.add_live_environment(size: 32), pane)?
+
+## A side leaves out what neither shows on it nor throws a shadow into it:
+## with sixty blocks all round, some of them only seen by their shadow, each
+## side is the same picture with what is left as with all.
+fn seen_only(box int) ! render.RenderError
+    mut r := render.software()
+    _ := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    at := gfx3d.v3(1.0, 2.0, -3.0)
+    mut scene := gfx3d.scene(
+        gfx3d.camera(at, gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0),
+        [gfx3d.Instance(
+            mesh: box,
+            at: gfx3d.v3(0.0, -0.5, 0.0),
+            color: 0xa0a090,
+            scale: gfx3d.v3(120.0, 1.0, 120.0),
+        )],
+        0x204060,
+    )
+    for k in 0..60
+        around := k.to_float() * 2.4
+        far := 4.0 + (k * 7 % 23).to_float()
+        scene.items.push(gfx3d.Instance(
+            mesh: box,
+            at: gfx3d.v3(around.cos() * far, (k % 5).to_float() * 1.5 + 0.5, around.sin() * far),
+            color: 0x303030 + k * 131071 % 0xc0c0c0,
+            scale: gfx3d.v3(0.5 + (k % 3).to_float(), 1.0 + (k % 4).to_float(), 0.7),
+            turn: around,
+            casts: k % 9 != 0,
+        ))
+    mut same := 0
+    mut left := 0
+    mut unseen := 0
+    for way in 0..3
+        scene.light = gfx3d.Light(
+            dir: [
+                gfx3d.v3(-0.7, -0.5, 0.2),
+                gfx3d.v3(0.3, -0.9, -0.6),
+                gfx3d.v3(0.0, -1.0, 0.0),
+            ][way].unit(),
+            ambient: 0.4,
+            diffuse: 0.6,
+            shadows: true,
+            shadow_reach: 40.0,
+            lamp_shadows: way,
+            points: [gfx3d.PointLight(at: gfx3d.v3(3.0, 5.0, 2.0), reach: 14.0)],
+        )
+        for side in 0..gfx3d.LIVE_SIDES
+            view := gfx3d.live_view(scene, at, side, 80.0)
+            camera := gfx3d.live_camera(at, side, 0.1, 80.0)
+            mut kept := List[gfx3d.Instance]()
+            for item in scene.items
+                from := item.at.minus(at)
+                span := (item.scale else gfx3d.v3(1.0, 1.0, 1.0)).length() / 2.0
+                if view.needs(from.x, from.y, from.z, span, item.casts)
+                    kept.push(item)
+                    if not camera.sees(
+                        gfx3d.identity(),
+                        item.at.minus(gfx3d.v3(span, span, span)),
+                        item.at.plus(gfx3d.v3(span, span, span)),
+                    )
+                        unseen += 1
+            whole := r.render(scene.live_side(scene.items, at, side, 0.1, 80.0), 48, 48)?
+            part := r.render(scene.live_side(kept, at, side, 0.1, 80.0), 48, 48)?
+            left += scene.items.len() - kept.len()
+            if whole.pixels == part.pixels
+                same += 1
+    print("18 sides without what they don't need: {same} the same, {left} items left out, {unseen} kept for their shadow")
+
+## What fills less than a pixel of a side is left out, unless it gives light.
+fn small_things(
+    mut r render.Renderer,
+    box int,
+    street int,
+    pane gfx3d.Instance,
+) ! render.RenderError
+    at := gfx3d.v3(0.0, 0.0, 0.3)
+    for what in ["wide enough", "too small", "small and bright"]
+        mut speck := gfx3d.Instance(
+            mesh: box,
+            # On the middle of a pixel of the side.
+            at: gfx3d.v3(1.24, 1.24, 40.3),
+            color: 0xffffff,
+            scale: if what == "wide enough" then gfx3d.v3(
+                3.0,
+                3.0,
+                3.0,
+            ) else gfx3d.v3(1.4, 1.4, 1.4),
+            glow: if what == "small and bright" then 1.0 else 0.0,
+        )
+        mut scene := gfx3d.scene(
+            gfx3d.camera(gfx3d.v3(0.0, 0.0, 3.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0),
+            [pane, speck],
+            0,
+        )
+        scene.reflections = street
+        _ := r.refresh_environment(street, scene, at, cut: true)?
+        shown := r.render(scene, 65, 65)?
+        scene.items = [pane]
+        _ := r.refresh_environment(street, scene, at, cut: true)?
+        print("{what}: it shows {shown.pixels != r.render(scene, 65, 65)?.pixels}")

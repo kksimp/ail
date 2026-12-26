@@ -716,6 +716,7 @@ pub struct Vulkan
     round_pipe int = 0
     aside Aside
     pub side_ms float? = none
+    pub side_drawn bool = false
     beams Beams? = none
     other_beams Beams? = none
     ## What the halos' pass made (std.gfx3d.59), as `beams`.
@@ -5451,7 +5452,8 @@ fn Vulkan.step_aside(mut self)
     self.timings = was.timings
 
 ## Draws `scene`, a side of a live environment `size` pixels wide, into the
-## pictures of `to` and fades what is shown. False, with nothing drawn, while
+## pictures of `to` and fades what is shown. `side_drawn` is
+## false, with nothing drawn, while
 ## the environment's own picture is not on the card yet. `side_ms` then says
 ## what it took the GPU.
 pub fn Vulkan.draw_side(
@@ -5461,12 +5463,13 @@ pub fn Vulkan.draw_side(
     scene gfx3d.Scene,
     size int,
     to gfx3d.LiveSide,
-) bool ! VulkanError
+) ! VulkanError
+    self.side_drawn = false
     # The frame under way is the game's: its times are taken first.
     self.finish()?
     self.load_textures(textures)?
     if to.handle + 1 >= self.held.len()
-        return false
+        return
     self.hold_round(to.handle)?
     self.step_aside()
     mut why := ""
@@ -5477,7 +5480,7 @@ pub fn Vulkan.draw_side(
     self.step_aside()
     if why != ""
         return VulkanError(why: why)
-    true
+    self.side_drawn = true
 
 ## Turns leaving out hidden items on or off (std.gfx3d.78), for sides too.
 pub fn Vulkan.turn_hiding(mut self, on bool)
