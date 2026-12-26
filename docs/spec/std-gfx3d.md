@@ -2303,6 +2303,8 @@ draws, one with `cut`, and one whose scene has a grade where the round's had
 none or the other way round, draws all six sides and shows them at once.
 A side holds the items of `scene` that come within `reach` of `at`, by a ball
 around each, without those numbered in `leave_out`: the shiny thing itself.
+It leaves out an item whose ball is less than a pixel of the side wide, unless it
+has a `glow` or an `emissive` map: a lamp stays.
 It has the scene's light, background, fog, veils, wetness, wind and sky. It
 has no particles, ambient occlusion, bloom, puddles, rain cover, shafts of
 light or soft shadow edges, and what is shiny in it mirrors `environment`,
@@ -2322,7 +2324,8 @@ under a grade. A handle that is not from `add_live_environment`, or was
 removed, is refused, and so is a live one by `update_environment`. On a GPU the pictures are drawn and mixed where they stay,
 and until the GPU has them (std.gfx3d.74) a call draws nothing.
 What a call costs: when it draws, one frame of `size` by `size` pixels of the
-items within `reach`, and a look through all items; when it does not, only a
+items within `reach` that show on that side or throw a shadow into it, and a look
+through all items; when it does not, only a
 look for a shiny item in view, or nothing when the eye is past `reach`.
 `Timings.around_ms` says what the GPU took. *(ADR 1845)*
 

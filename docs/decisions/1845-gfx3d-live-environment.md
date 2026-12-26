@@ -61,4 +61,11 @@ fresh: one side a call, the last whole round fading in over the next. The game n
 - A side has its own targets, records and hiding, swapped with the game's while it is drawn (`step_aside`), so what a
   frame keeps for the next is left alone. The lists as long as the scene are swapped in place and not copied: with
   20,000 items the copies took 6 ms a side.
+- **A side lists only what it needs.** Of the items within `reach`, those that show in its quarter of a turn or throw a
+  shadow into it (`gfx3d.LiveView`), and none under a pixel wide unless it gives light. With 20,000 items around and 60
+  or 3,000 left on a side, the call's processor time fell to a third (6.0 to 1.9 ms and 14.4 to 5.3 ms, a slow
+  four-core machine).
+- **The device is changed in place.** It holds lists as long as the scene. A call on the whole renderer, or an `else`
+  with a value, between taking it out and putting it back makes the compiler copy it, 2.5 ms on that machine, and once did so
+  for every frame, live street or not. `draw_to`, `show` and `card_side` are written to avoid it.
 - `Timings.around_ms` is the sides' own time on the card. `gpu_ms` stays the frame's.

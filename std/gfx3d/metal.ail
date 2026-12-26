@@ -1827,6 +1827,7 @@ pub struct Metal
     round_psos List[int] = []
     aside Aside
     pub side_ms float? = 0.0
+    pub side_drawn bool = false
 
 ## The address in `p`. `memmove` returns its first argument, and with no bytes
 ## to move touches nothing; reading the address back from a `mem` block took a
@@ -5050,7 +5051,8 @@ pub fn Metal.turn_hiding(mut self, on bool)
     self.hider[1].turn(on)
 
 ## Draws `scene`, a side of a live environment `size` pixels wide, into the
-## pictures of `to` and fades what is shown. False, with nothing drawn, while
+## pictures of `to` and fades what is shown. `side_drawn` is
+## false, with nothing drawn, while
 ## the environment's own picture is not on the GPU yet. The side is handed
 ## over and not waited for; `side_ms` is what the one before it took.
 pub fn Metal.draw_side(
@@ -5060,10 +5062,11 @@ pub fn Metal.draw_side(
     scene gfx3d.Scene,
     size int,
     to gfx3d.LiveSide,
-) bool ! MetalError
+) ! MetalError
+    self.side_drawn = false
     self.load_textures(textures)?
     if to.handle + 1 >= self.textures.len()
-        return false
+        return
     unsafe
         frame_pool := objc_autoreleasePoolPush()
         self.hold_round(to.handle, size) else err
@@ -5078,7 +5081,7 @@ pub fn Metal.draw_side(
         objc_autoreleasePoolPop(frame_pool)
         if why != ""
             return MetalError(why: why)
-    true
+    self.side_drawn = true
 
 ## Makes the twelve pictures behind the live environment `handle`, the round
 ## being drawn and the last whole one in turns, and the pipelines that fill
