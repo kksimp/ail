@@ -751,6 +751,21 @@ fn veiled(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         ("water with ripples", gfx3d.Veil(deep: 0.8, waves: 0.35, span: 2.5)),
         ("water with ripples later", gfx3d.Veil(deep: 0.8, waves: 0.35, span: 2.5, speed: 2.0)),
         ("water with ripples and rings", gfx3d.Veil(deep: 0.8, waves: 0.35, span: 2.5)),
+        # The ways of std.gfx3d.120, one at a time and together.
+        ("water with foam", gfx3d.Veil(deep: 0.8, foam: 0.5)),
+        ("water in the wind", gfx3d.Veil(deep: 0.8, waves: 0.35, span: 2.5, by_wind: true)),
+        ("water that mirrors", gfx3d.Veil(deep: 0.8, mirror: true)),
+        (
+            "water with all of it, graded, and rings",
+            gfx3d.Veil(
+                deep: 0.8,
+                waves: 0.1,
+                span: 2.5,
+                mirror: true,
+                foam: 0.5,
+                by_wind: true,
+            ),
+        ),
     ]
         mut items := solid
         for k in 0..3
@@ -787,6 +802,12 @@ fn veiled(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
             # Rings of raindrops on the water (std.gfx3d.83).
             scene.wetness = 1.0
             scene.puddles = gfx3d.Puddles(amount: 0.0, rings: 0.6)
+        if name.starts_with("water")
+            scene.wind = gfx3d.v3(0.9, 0.0, -0.7)
+        if veil.mirror
+            scene.mirror_frame = gfx3d.MirrorFrame()
+        if name.contains("graded")
+            scene.grade = gfx3d.Grade(exposure: 1.2, tone: gfx3d.Tone.AgX)
         if name.ends_with("in fog")
             scene.fog = gfx3d.Fog(color: 0x90a0b0, start: 2.0, density: 0.15)
         scene.light.points = [gfx3d.PointLight(
@@ -794,8 +815,14 @@ fn veiled(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
             color: 0xfff0d0,
             reach: 12.0,
         )]
-        a := gpu.render(scene, 256, 256)?
-        b := cpu.render(scene, 256, 256)?
+        mut a := gpu.render(scene, 256, 256)?
+        mut b := cpu.render(scene, 256, 256)?
+        if veil.mirror
+            # It mirrors the frame before, which mirrors the one before that.
+            for _ in 0..12
+                a = gpu.render(scene, 256, 256)?
+            for _ in 0..3
+                b = cpu.render(scene, 256, 256)?
         mut off := 0
         mut changed := 0
         for y in 0..256

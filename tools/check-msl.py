@@ -79,7 +79,7 @@ def prepared(body, line, path):
     body = body.replace("#include <metal_stdlib>", "").replace("using namespace metal;", "")
     body = re.sub(r"\b(float[234]|uint2)\(", r"make_\1(", body)
     # A function constant has its value from the pipeline: any value will do here.
-    body = re.sub(r"\[\[function_constant\(\d+\)\]\];", "= 9568255;", body)
+    body = re.sub(r"\[\[function_constant\(\d+\)\]\];", "= 43122687;", body)
     return f'#line {line} "{path}"\n{body}\n'
 
 

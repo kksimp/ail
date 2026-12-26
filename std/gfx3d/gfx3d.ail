@@ -1533,6 +1533,9 @@ pub EXTRA_MANY := 65536
 pub EXTRA_CURVES := 8388608
 ## A grade that dithers (std.gfx3d.101).
 pub EXTRA_DITHER := 1048576
+## Water with foam, a wind of its own or the frame mirrored (std.gfx3d.120).
+## Only the shader of the veils holds its code.
+pub EXTRA_WATER := 33554432
 
 ## What `Scene.item_uses` finds: some item needs the lamps' shaders, some
 ## item's texture is also in patches (std.gfx3d.66), some item is a cut-out.
@@ -1605,7 +1608,17 @@ pub fn Scene.lit_extras(self, uses int? = none) int
         out += EXTRA_CONES
     if self.many()
         out += EXTRA_MANY
+    if self.watery()
+        out += EXTRA_WATER
     out
+
+## Whether a veil is water in one of the ways of std.gfx3d.120.
+pub fn Scene.watery(self) bool
+    for k in 0..self.veils.len().min(MAX_VEILS)
+        v := self.veils[k]
+        if v.foam > 0.0 or v.by_wind or (v.mirror and self.mirror_frame != none)
+            return true
+    false
 
 # ---- Many lamps (std.gfx3d.87) ----
 
@@ -2216,6 +2229,15 @@ pub struct Veil
     pub span float = 4.0
     ## How fast the ripples run with `Scene.time`.
     pub speed float = 1.0
+    ## Water (std.gfx3d.120) shows what the frame around it shows, the houses
+    ## and trees on its shore, in place of the sky; needs `Scene.mirror_frame`.
+    pub mirror bool = false
+    ## White foam lies on it where it is less deep than this, in shreds that
+    ## close up towards the shore.
+    pub foam float = 0.0
+    ## The ripples run with `Scene.wind`, as steep as it blows at each place
+    ## (`Scene.gust`) times `waves`; none without wind.
+    pub by_wind bool = false
 
 ## The four ripples of water (std.gfx3d.69): each a direction over the
 ## ground, how many crests it has in a `span`, how fast it runs and its share
@@ -2237,6 +2259,70 @@ pub fn ripple(x float, z float, time float, span float, speed float)(float, floa
         sx += c * part * dx
         sz += c * part * dz
     (sx, sz)
+
+## The same four ripples run by a wind towards the unit direction (`ux`, `uz`)
+## over the ground (std.gfx3d.120): all of them go downwind.
+pub fn wind_ripple(
+    x float,
+    z float,
+    time float,
+    span float,
+    speed float,
+    ux float,
+    uz float,
+)(float, float)
+    ax := 0.0 - (x * ux + z * uz)
+    az := x * uz - z * ux
+    mut sx := 0.0
+    mut sz := 0.0
+    for dx, dz, crests, rate, part in RIPPLES
+        clock := time * speed * (if dx < 0.0 then 0.0 - rate else rate)
+        c := ((ax * dx + az * dz) * crests * 6.2832 / span.max(0.001) + clock).cos()
+        sx += c * part * dx
+        sz += c * part * dz
+    (sz * uz - sx * ux, 0.0 - sx * uz - sz * ux)
+
+## What moves the ripples of a veil with `by_wind` (std.gfx3d.120): the unit
+## direction the wind blows over the ground, the steady and the changing part
+## of its strength, and `Gusts`' ripple and clock. Zeros without wind.
+pub fn Scene.water_wind(self)(float, float, float, float, float, float)
+    w := self.wind else return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    hard := (w.x * w.x + w.z * w.z).sqrt()
+    if hard < 1.0e-6
+        return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    ripple, steady, share := self.gusting().parts()
+    turn := 6.283185307179586
+    clock := self.time * self.gusting().speed
+    (w.x / hard, w.z / hard, hard * steady, hard * share, ripple, clock - turn * (clock / turn).floor())
+
+## The foam on water (std.gfx3d.120) at (`x`, `z`): the share of the pixel it
+## covers where the water is `depth` deep, for a veil whose `foam` is `reach`.
+## `spread` is how far away the place is over how steeply it is seen, by which
+## threads too thin for a pixel are drawn wider and fainter.
+pub fn foam_share(reach float, depth float, x float, z float, time float, spread float = 0.0) float
+    if reach <= 0.0
+        return 0.0
+    out := (depth.max(0.0) / reach).min(1.0)
+    drift := time * FOAM_DRIFT
+    # Threads run where two patterns that drift past each other are alike,
+    # thinner the deeper the water, and all is white at the very edge.
+    apart := (puddle_wave(x * FOAM_FINE + drift, z * FOAM_FINE) - puddle_wave(x * FOAM_FINE * 1.4 - drift, z * FOAM_FINE * 1.4 + drift)).abs()
+    own := (FOAM_THREAD * (1.0 - out)).max(0.0001)
+    wide := own + FOAM_SPREAD * spread
+    threads := (1.0 - smooth_step(0.0, 1.0, apart / wide)) * own / wide
+    edge := 1.0 - smooth_step(0.05, 0.2, out)
+    edge.max(threads) * (1.0 - smooth_step(0.6, 1.0, out)) * FOAM_THICK
+
+## How many squares of foam's pattern lie in a unit of the world, how many it
+## drifts in a second, how wide its threads are at the shore, how much of what
+## lies under them they hide, how fast they widen with `spread`, and how white
+## they are.
+pub FOAM_FINE := 3.0
+pub FOAM_DRIFT := 0.25
+pub FOAM_THREAD := 0.3
+pub FOAM_THICK := 0.85
+pub FOAM_SPREAD := 0.001
+pub FOAM_WHITE := 0.92
 
 ## The normal `n` of water with ripples `waves` steep (std.gfx3d.69).
 pub fn rippled(n Vec3, slope (float, float), waves float) Vec3
@@ -2279,11 +2365,11 @@ pub fn Scene.veiled(self) bool
 ## Whether a veil that is drawn fades where it meets a surface, so that the
 ## frame's depths have to be kept to be read.
 pub fn Scene.veils_meet(self) bool
-    if not self.veils.any(|v| v.meet > 0.0 or v.deep > 0.0)
+    if not self.veils.any(|v| v.meet > 0.0 or v.deep > 0.0 or v.foam > 0.0)
         return false
     for n in 0..self.items.len()
         if v := self.veil_of(n)
-            if v.meet > 0.0 or v.deep > 0.0
+            if v.meet > 0.0 or v.deep > 0.0 or v.foam > 0.0
                 return true
     false
 
@@ -2318,10 +2404,21 @@ pub fn depth_gap(curve (float, float), z float, behind float) float
 
 ## The share of itself a veil shows (std.gfx3d.68) with `gap` between it and
 ## the surface behind and `dist` from the eye.
-pub fn veil_share(v Veil, gap float, dist float, glancing float = 0.0) float
-    mut k := 1.0
+## `own` is what the item's alpha and its texture's leave of it, and `foam`
+## how much of it is foam (`foam_share`), which hides what lies behind.
+pub fn veil_share(
+    v Veil,
+    gap float,
+    dist float,
+    glancing float = 0.0,
+    own float = 1.0,
+    foam float = 0.0,
+) float
+    mut k := own
     if v.deep > 0.0
-        k = 1.0 - (0.0 - gap.max(0.0) / v.deep).exp() * (1.0 - glancing)
+        k = k * (1.0 - (0.0 - gap.max(0.0) / v.deep).exp() * (1.0 - glancing))
+    if foam > 0.0
+        k = 1.0 - (1.0 - k) * (1.0 - foam)
     if v.meet > 0.0
         k = k * (gap / v.meet).max(0.0).min(1.0)
     if v.near > 0.0
@@ -2356,6 +2453,32 @@ pub fn Scene.veil_block(self) List[float]
         out[37 + k * 4] = v.waves
         out[38 + k * 4] = v.span.max(0.001)
         out[39 + k * 4] = v.speed
+    # The gusts' ripple and clock (std.gfx3d.120), in floats no veil uses.
+    _, _, _, _, ripple, clock := self.water_wind()
+    out[33] = ripple
+    out[35] = clock
+    out
+
+## The 56 floats a GPU's frame block holds for water (std.gfx3d.120): the
+## first four of `water_wind`; for each slot 1 to 7 the veil's `foam`, then 1
+## for `mirror` and 1 for `by_wind`; and `mirror_block` of the camera matrix
+## `now` that this frame, `w` by `h`, is drawn with.
+pub fn Scene.water_block(self, now Mat4, w int, h int) List[float]
+    ux, uz, steady, share, _, _ := self.water_wind()
+    mut out := [ux, uz, steady, share]
+    known := self.camera.depth_curve().0 != 0.0
+    for k in 0..7
+        if k < self.veils.len().min(MAX_VEILS)
+            v := self.veils[k]
+            out.extend([
+                if known then v.foam.max(0.0) else 0.0,
+                if v.mirror then 1.0 else 0.0,
+                if v.by_wind then 1.0 else 0.0,
+                0.0,
+            ])
+        else
+            out.extend([0.0, 0.0, 0.0, 0.0])
+    out.extend(self.mirror_block(now, w, h) else [0.0 for _ in 0..24])
     out
 
 ## How many times larger than the texture its patches are (std.gfx3d.66).

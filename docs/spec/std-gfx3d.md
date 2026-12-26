@@ -857,6 +857,49 @@ four `RIPPLES` (direction `(dx, dz)`, `crests`, `rate`, `part`) of
 being `Scene.time` and `span` at least 0.001. The ripples are meant for a
 surface that lies flat. *(ADR 1741)*
 
+**std.gfx3d.120** — Water (std.gfx3d.69) has three more ways, each a field of
+its `Veil` and off by default; `Scene.watery` says whether a scene uses one,
+and only then do the veils' shaders hold their code (`EXTRA_WATER`).
+
+- `mirror`, in a scene with a `mirror_frame` whose surfaces mirror the sky: the
+  water mirrors what is seen around it as std.gfx3d.84 has it, with these
+  differences. Its share is 1 whatever its gloss. The mirrored line is
+  followed through the depths of the opaque items of this frame, by this
+  frame's camera, and only the color is the frame before's, read where the
+  place found was in that frame; nothing is found when it was not in it. With
+  `waves` the mirrored direction's height is taken without its sign, so that
+  the water does not mirror its bed.
+- `foam`, a depth: white foam (`FOAM_WHITE`) covers the share `foam_share` of
+  the pixel, `out` being the water's depth straight down (`gap` of
+  std.gfx3d.69 times the height of the direction to the eye) over `foam`,
+  held to 0 to 1. The share is the larger of an even edge,
+  `1 - smooth_step(0.05, 0.2, out)`, and threads, times
+  `1 - smooth_step(0.6, 1, out)` and `FOAM_THICK` (0.85). The threads run
+  where two smooth patterns of the kind std.gfx3d.82 uses, `FOAM_FINE` (3)
+  squares a unit, are alike as they drift past each other with `Scene.time`;
+  far away they are drawn wider and as much fainter. Foam takes the place of
+  the water's color, of its shine and of what `deep` lets through, before
+  `meet`, `near` and `far`.
+- `by_wind`: the ripples run with `Scene.wind`. They are the four of
+  std.gfx3d.69 seen along the wind, all of them going downwind
+  (`wind_ripple`), and `waves` is multiplied by the wind's strength over the
+  ground times `Scene.gust` at the place (std.gfx3d.42). Without wind the
+  water lies still.
+
+*(ADR 1828)*
+
+```ail rules=std.gfx3d.120
+use std.gfx3d
+
+fn main()
+    mut scene := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 2.0, 8.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0), [], 0x90b0d0)
+    scene.light.mirror = 1.0
+    scene.mirror_frame = gfx3d.MirrorFrame()
+    scene.wind = gfx3d.v3(0.8, 0.0, 0.0)
+    scene.veils = [gfx3d.Veil(deep: 1.5, waves: 0.15, mirror: true, foam: 0.3, by_wind: true)]
+    print(scene.watery())
+```
+
 **std.gfx3d.70** — With `Scene.smoothing` set, a renderer keeps the frame it
 shows and the depths of its solid items, and the next frame of the same size
 is smoothed with it after everything else of the frame, before the overlay.
@@ -2182,7 +2225,7 @@ grade's look; a window's overlay is not in it. There is no frame before on
 the first frame, after the size changes, after a frame drawn without
 `mirror_frame`, and when `MirrorFrame.cut` is true, which a program sets
 for the frame after the camera jumps: those frames are as without
-`mirror_frame`. Veils (std.gfx3d.68) do not mirror the frame. A scene
+`mirror_frame`. A veil mirrors it only as std.gfx3d.120 has it. A scene
 without `mirror_frame` is drawn by shaders without this code
 (`EXTRA_FRAME`) and keeps no frame, as before to the bit; the renderers
 agree as closely as on the mirrored sky, except at the edges of what is

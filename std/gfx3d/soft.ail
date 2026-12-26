@@ -442,6 +442,8 @@ fn shade(
     cones List[float] = [],
     many List[float] = [],
     grain float = 0.5,
+    water List[float] = [],
+    level bool = false,
 )(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
     # Light on the far side comes through by the item's `through` (std.gfx3d.55).
@@ -539,9 +541,13 @@ fn shade(
         if glass.len() > 0 and unit.dot(sight) > 0.0
             # What the frame before showed where the mirrored line of sight
             # meets it (std.gfx3d.84), in place of the surroundings.
-            sharp := gfx3d.mirror_sharp(material, polish, rough)
+            # Water mirrors whatever its gloss, and with ripples nothing
+            # under itself (std.gfx3d.120).
+            sharp := if water.len() > 0 then 1.0 else gfx3d.mirror_sharp(material, polish, rough)
             if sharp > 0.0
-                back := unit.times(2.0 * unit.dot(sight)).minus(sight)
+                mut back := unit.times(2.0 * unit.dot(sight)).minus(sight)
+                if level
+                    back.y = back.y.abs()
                 found, much := marched(
                     glass,
                     glass_px,
@@ -550,6 +556,7 @@ fn shade(
                     back,
                     start,
                     glass[16] * unit.dot(sight),
+                    now: water,
                 )
                 if much > 0.0
                     mut exposure := 1.0
@@ -652,15 +659,21 @@ fn marched(
     way gfx3d.Vec3,
     start float,
     lift float,
+    now List[float] = [],
 )(gfx3d.Vec3, float)
     nothing := gfx3d.v3(0.0, 0.0, 0.0)
-    a := clip_of(glass, from)
-    mut e := clip_of(glass, from.plus(way.times(glass[16])))
+    # Water asks this frame's depths, `deep`, by its camera, `now`, and only
+    # the color of the frame before (std.gfx3d.120).
+    seen := if now.len() > 0 then now else glass
+    a := clip_of(seen, from)
+    mut e := clip_of(seen, from.plus(way.times(seen[16])))
+    mut whole := 1.0
     if a.3 <= 0.05
         return (nothing, 0.0)
     if e.3 < 0.05
         # The line leaves through the camera's own plane: up to there.
         s := (a.3 - 0.05) / (a.3 - e.3)
+        whole = s
         e = (a.0 + (e.0 - a.0) * s, a.1 + (e.1 - a.1) * s, a.2 + (e.2 - a.2) * s, 0.05)
     # The first place where the line is behind what the frame showed.
     mut low := 0.0
@@ -671,11 +684,11 @@ fn marched(
     for i in 0..gfx3d.MIRROR_STEPS
         part := (i.to_float() + start) / gfx3d.MIRROR_STEPS.to_float()
         t := part * part
-        x, _, gap, far := glass_at(glass, deep, a, e, t)
+        x, _, gap, far := glass_at(seen, deep, a, e, t)
         if not met and not gone
             if x < 0
                 gone = true
-            elif gap > 0.02 + 0.01 * far and t * lift > far * glass[22]
+            elif gap > 0.02 + 0.01 * far and t * lift > far * seen[22]
                 met = true
                 low = last
                 high = t
@@ -684,15 +697,26 @@ fn marched(
         return (nothing, 0.0)
     for _ in 0..gfx3d.MIRROR_HALVES
         mid := (low + high) * 0.5
-        x, _, gap, far := glass_at(glass, deep, a, e, mid)
-        if x >= 0 and gap > 0.02 + 0.01 * far and mid * lift > far * glass[22]
+        x, _, gap, far := glass_at(seen, deep, a, e, mid)
+        if x >= 0 and gap > 0.02 + 0.01 * far and mid * lift > far * seen[22]
             high = mid
         else
             low = mid
-    x, y, gap, far := glass_at(glass, deep, a, e, high)
+    mut x, mut y, gap, far := glass_at(seen, deep, a, e, high)
     # Past something thin, or behind what faces the camera: nothing known.
-    if x < 0 or gap > glass[17] + 0.03 * far
+    if x < 0 or gap > seen[17] + 0.03 * far
         return (nothing, 0.0)
+    if now.len() > 0
+        # Where that place was in the frame before.
+        p := clip_of(glass, from.plus(way.times(seen[16] * whole * high)))
+        if p.3 <= 0.0001
+            return (nothing, 0.0)
+        px_x := (p.0 / p.3 * 0.5 + 0.5) * glass[18]
+        px_y := (0.5 - p.1 / p.3 * 0.5) * glass[19]
+        if px_x < 0.0 or px_y < 0.0 or px_x >= glass[18] or px_y >= glass[19]
+            return (nothing, 0.0)
+        x = px_x.to_int().min(glass[18].to_int() - 1)
+        y = px_y.to_int().min(glass[19].to_int() - 1)
     w := glass[18].to_int()
     spot := (y * w + x) * 4
     u := (x.to_float() + 0.5) / glass[18]
@@ -948,6 +972,8 @@ fn fill_triangle(
     cover List[float] = [],
     cones List[float] = [],
     many List[float] = [],
+    water List[float] = [],
+    breeze (float, float, float, float, float, float) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
 )
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
@@ -1051,7 +1077,26 @@ fn fill_triangle(
                 at_world = sum.times(1.0 / (pa + pb + pc))
             # Water's ripples turn its normal (std.gfx3d.69).
             if wet_one := veil
-                if wet_one.waves != 0.0
+                if wet_one.waves != 0.0 and wet_one.by_wind
+                    # They run with the wind, as steep as it blows here
+                    # (std.gfx3d.120).
+                    ux, uz, steady, share, ripple, clock := breeze
+                    hard := steady
+                        + share * (clock - (at_world.x * ux + at_world.z * uz) * ripple).sin()
+                    normal = gfx3d.rippled(
+                        normal.unit(),
+                        gfx3d.wind_ripple(
+                            at_world.x,
+                            at_world.z,
+                            knobs[0],
+                            wet_one.span,
+                            wet_one.speed,
+                            ux,
+                            uz,
+                        ),
+                        wet_one.waves * hard,
+                    )
+                elif wet_one.waves != 0.0
                     normal = gfx3d.rippled(
                         normal.unit(),
                         gfx3d.ripple(at_world.x, at_world.z, knobs[0], wet_one.span, wet_one.speed),
@@ -1106,6 +1151,30 @@ fn fill_triangle(
                 if picture := maps.emissive
                     given = textured(picture, a, b, c, area, cx, cy)
             mut painted := none
+            # Foam where the water is not deep (std.gfx3d.120): how deep it
+            # is straight down, from how far behind the ground lies.
+            mut foam := 0.0
+            if wet_one := veil
+                if wet_one.foam > 0.0 and curve.0 != 0.0
+                    steepness := camera.towards(at_world).y.abs()
+                    away := if eye := camera.eye() then at_world.minus(eye).length() else 0.0
+                    foam = gfx3d.foam_share(
+                        wet_one.foam,
+                        gfx3d.depth_gap(curve, z, depth[at]) * steepness,
+                        at_world.x,
+                        at_world.z,
+                        knobs[0],
+                        spread: away / steepness.max(0.01),
+                    )
+                    white := gfx3d.FOAM_WHITE * foam
+                    painted = gfx3d.Color(
+                        r: (item.color / 65536 % 256).to_float() / 255.0 * tint.x * (1.0 - foam)
+                            + white,
+                        g: (item.color / 256 % 256).to_float() / 255.0 * tint.y * (1.0 - foam)
+                            + white,
+                        b: (item.color % 256).to_float() / 255.0 * tint.z * (1.0 - foam) + white,
+                    )
+                    shine = shine * (1.0 - foam)
             if shading := painter
                 u, v := mapped(a, b, c, area, cx, cy)
                 kept := (item.color / 65536 % 256).to_float() / 255.0 * tint.x
@@ -1143,9 +1212,11 @@ fn fill_triangle(
                 around: around,
                 puddle: puddle,
                 pool: pool,
-                glass: (if veil == none then glass else []),
+                glass: (if (if v := veil then v.mirror else true) then glass else []),
+                water: (if (if v := veil then v.mirror else false) then water else []),
+                level: (if v := veil then v.waves != 0.0 else false),
                 glass_px: glass_px,
-                glass_depth: glass_depth,
+                glass_depth: (if veil == none then glass_depth else depth),
                 start: gfx3d.shaft_start(x, y),
                 cones: cones,
                 many: many,
@@ -1176,13 +1247,14 @@ fn fill_triangle(
                     u, v, level := placed(picture, a, b, c, area, cx, cy)
                     share = share * sample_alpha(picture, u, v, level)
                 far := if eye := camera.eye() then at_world.minus(eye).length() else 0.0
-                share = share
-                    * gfx3d.veil_share(
-                        soft,
-                        gfx3d.depth_gap(curve, z, depth[at]),
-                        far,
-                        glancing: (if soft.deep > 0.0 then gfx3d.glance(normal.unit(), camera.towards(at_world)) else 0.0),
-                    )
+                share = gfx3d.veil_share(
+                    soft,
+                    gfx3d.depth_gap(curve, z, depth[at]),
+                    far,
+                    glancing: (if soft.deep > 0.0 then gfx3d.glance(normal.unit(), camera.towards(at_world)) else 0.0),
+                    own: share,
+                    foam: foam,
+                )
                 if soft.add
                     px[at * 4] = byte_of((px[at * 4].to_float() + r.to_float() * share) / 255.0)
                     px[at * 4 + 1] = byte_of((px[at * 4 + 1].to_float() + g.to_float() * share) / 255.0)
@@ -1795,6 +1867,9 @@ pub fn draw_deep(
     map := if shadows then shadow_map(meshes, scene, squares, textures) else List[float]()
     knobs := scene.knobs()
     curve := scene.camera.depth_curve()
+    # Water that mirrors follows the line through this frame (std.gfx3d.120).
+    water := scene.mirror_block(seen, w, h) else List[float]()
+    breeze := scene.water_wind()
     cover := if scene.covered() then gfx3d.rain_slot(scene.rain_square()) else List[float]()
     mut cones := List[float]()
     if scene.coned()
@@ -1894,6 +1969,8 @@ pub fn draw_deep(
                     cover: cover,
                     cones: cones,
                     many: many,
+                    water: water,
+                    breeze: breeze,
                 )
     if block := creases
         occlude(mut px, depth, block, w, h)
