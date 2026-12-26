@@ -1192,6 +1192,26 @@ enum Kind
     Veil
 
 ## `store` is `Vulkan.store`.
+fn kind_name(k Kind) str
+    match k
+        Kind.Solid => "solid"
+        Kind.Clear => "clear"
+        Kind.Map => "map"
+        Kind.CutMap => "cutmap"
+        Kind.CutDepth => "cutdepth"
+        Kind.CutColor => "cutcolor"
+        Kind.CutAfter => "cutafter"
+        Kind.Veil => "veil"
+
+fn probe_ms(ns int) str
+    "{ns.to_float() / 1000000.0:.1}"
+
+fn probe_hash(words List[int]) int
+    mut sum := 0
+    for w in words
+        sum = (sum * 31 + (w & 0xffffffff)) % 1000000007
+    sum
+
 fn make_pipeline(
     device int,
     store int,
@@ -1206,6 +1226,7 @@ fn make_pipeline(
     paint List[int] = [],
     extras int = 0,
 ) int ! VulkanError
+    t0 := time.mono_ns()
     clear := kind == Kind.Clear
     veil := kind == Kind.Veil
     depth_only := kind == Kind.Map or kind == Kind.CutMap
@@ -1232,8 +1253,10 @@ fn make_pipeline(
         fs_words = spirv.cut_fragment_words()
     if (kind == Kind.CutDepth or kind == Kind.CutAfter)
         fs_words = spirv.cut_fragment_words(covered: true)
+    t1 := time.mono_ns()
     vs := shader(device, vs_words)?
     fs_module := shader(device, fs_words)?
+    t2 := time.mono_ns()
     name := c_text("main")
     stages := rec(2 * 48)
     for i, code in [vs, fs_module].enumerate()
@@ -1368,6 +1391,12 @@ fn make_pipeline(
         began := time.mono_ns()
         check(vkCreateGraphicsPipelines(device, store, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
         pipe_made(began)
+        t3 := time.mono_ns()
+        code := (paint.len() > 0)
+        fh := probe_hash(fs_words)
+        vh := probe_hash(vs_words)
+        fl := fs_words.len()
+        print("PIPE {PIPES.load()} {kind_name(kind)} extras {extras} lit {lit} bends {bends} layered {layered} shader {code} fs {fh} {fl} vs {vh} words {probe_ms(t1 - t0)} modules {probe_ms(t2 - t1)} driver {probe_ms(t3 - began)}")
         vkDestroyShaderModule(device, vs, 0)
         vkDestroyShaderModule(device, fs_module, 0)
     take(cell)

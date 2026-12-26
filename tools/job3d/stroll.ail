@@ -24,7 +24,7 @@ use std.gfx3d.render
 use std.image
 use std.time
 
-FRAMES := 600
+FRAMES := 30
 
 ## The tint of an item with a shader of its own.
 fn striped(s gfx3d.Surface) gfx3d.Color
@@ -124,27 +124,40 @@ fn eye_at(n int, w int, h int) gfx3d.Camera
     eye := gfx3d.v3((step * 0.01).sin() * 3.0, 1.7, 8.0 - step * 0.02)
     gfx3d.camera(eye, gfx3d.v3(0.0, 1.2, -10.0), 60.0, w.to_float() / h.to_float())
 
+fn since(t int) str
+    "{(time.mono_ns() - t).to_float() / 1000000.0:.1} ms"
+
 fn main() ! render.RenderError
     args := env.args()
     w := if args.len() > 1 then (args[0].to_int() else 1920) else 1920
     h := if args.len() > 1 then (args[1].to_int() else 1080) else 1080
     ahead := args.contains("ahead")
+    t0 := time.mono_ns()
     mut r := render.open()
+    print("TIME open {since(t0)}")
     if r.backend() != "vulkan" and r.backend() != "metal" and not args.contains("processor")
         print("stroll: no GPU here, the renderer is {r.backend()}: {r.refused()}")
         print("give `processor` to walk with it all the same")
         return
+    t1 := time.mono_ns()
     paint := r.add_shader(gfx3d.shader(striped))?
+    print("TIME add_shader {since(t1)}")
+    t2 := time.mono_ns()
     items := things(mut r, paint) else err
         print("stroll: {err.why}")
         return
+    print("TIME meshes and pictures {since(t2)}")
     mut scene := gfx3d.scene(eye_at(0, w, h), items, 0x8fb4d8)
     print("stroll: {r.backend()}, {w}x{h}, {scene.items.len()} items, sets named ahead {ahead}")
     if ahead
         for n in [0, 100, 200, 300, 400, 500, 550]
             mut later := scene
             dress(mut later, n)
+            t3 := time.mono_ns()
+            a0, a1 := r.pipelines_made()
             r.prepare(later, w, h)?
+            b0, b1 := r.pipelines_made()
+            print("TIME prepare {n}: {since(t3)}, {b0 - a0} pipelines, driver {b1 - a1:.1}")
     before, before_ms := r.pipelines_made()
     print("before the first frame: {before} pipelines, {before_ms:.1} ms")
     mut seen := before
