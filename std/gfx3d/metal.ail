@@ -575,9 +575,12 @@ SHADERS := """
         // A sky's light: less of it from below (std.gfx3d.44).
         lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share);
         // The surroundings' light from where the surface faces
-        // (std.gfx3d.60): extra.x is how much, sky.z their blurriest copy.
+        // (std.gfx3d.60): extra.x is how much, sky.z their blurriest copy, and
+        // a half more when they hold gfx3d.LIVE_RANGE (std.gfx3d.136):
+        // 2.5733295 is gfx3d.LIVE_SCALE.
         if ((fx_set & 8) != 0 && f.extra.x > 0.0 && f.sky.z >= 0.0) \{
-            float3 soft = around.sample(smooth, n, level(f.sky.z)).rgb;
+            float3 soft = around.sample(smooth, n, level(floor(f.sky.z))).rgb;
+            if (f.sky.z - floor(f.sky.z) > 0.4) soft *= 2.5733295;
             if (f.haze.w > 0.5) soft = pow(soft, float3(2.2));
             lit += soft * f.extra.x;
         }
@@ -598,6 +601,12 @@ SHADERS := """
         } else if ((maps & 2) != 0) \{
             shine *= 1.0 - roughness;
             gloss = 1.0 + (gloss - 1.0) * (1.0 - roughness);
+        }
+        // What a live environment is mirrored by: gfx3d.live_gloss.
+        float dry = shine > 0.0 ? gloss : 0.0;
+        if (material) \{
+            float dry_a = max(coarse, 0.089) * max(coarse, 0.089);
+            dry = clamp(2.0 / (dry_a * dry_a) - 2.0, 0.0, 64.0);
         }
         // Rain (std.gfx3d.49, gfx3d.soaked): sky.y is the wetness.
         wet = (fx_set & 512) != 0 ? min(max(f.sky.y, 0.0), 1.0) * open * min(max(n.y, 0.0), 1.0) : 0.0;
@@ -739,8 +748,10 @@ SHADERS := """
                 if (f.sky.z >= 0.0) \{
                     // Surroundings stand in for the two colors (std.gfx3d.50), at
                     // the copy gfx3d.mirror_level names, in linear light under a grade.
-                    float dull = 1.0 - min(max(gloss, 0.0), 64.0) / 64.0;
-                    seen_sky = around.sample(smooth, n * (2.0 * facing_eye) - sight, level(dull * dull * f.sky.z)).rgb;
+                    // A live environment (std.gfx3d.136) has a quarter or more over it.
+                    float dull = 1.0 - min(max(f.sky.z > floor(f.sky.z) ? dry : gloss, 0.0), 64.0) / 64.0;
+                    seen_sky = around.sample(smooth, n * (2.0 * facing_eye) - sight, level(dull * dull * floor(f.sky.z))).rgb;
+                    if (f.sky.z - floor(f.sky.z) > 0.4) seen_sky *= 2.5733295;
                     if (f.haze.w > 0.5) seen_sky = pow(seen_sky, float3(2.2));
                 }
                 if ((fx_set & 8192) != 0 && veil == 0 && f.glass[4].x > 0.0 && facing_eye > 0.0) \{
@@ -4354,7 +4365,7 @@ fn Metal.run(
     if t := scene.mirrored()
         if t >= 0 and t < textures.len() and textures[t].cube and t + 1 < self.textures.len()
             around = self.textures[t + 1]
-            last_copy = textures[t].blurriest().to_float()
+            last_copy = textures[t].last_copy()
     # What the sky shows stays `environment` (std.gfx3d.57).
     mut behind := around
     if t := scene.environment
