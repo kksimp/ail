@@ -728,6 +728,9 @@ the set's own that its items need a shader a frame. `renderer.pipelines_made()` 
 pipelines the GPU's driver was asked for so far and the milliseconds they
 took added up (0 on the CPU), so a program sees whether a frame waited for
 one; `prepare` makes several at once, and on Vulkan waits less than that sum;
+`renderer.prepare_all(scenes, w, h)` is `prepare` for each of `scenes`, but
+with the shaders of all their sets made at once, so a game that hands over
+its sets together waits less; the pipelines and the pictures are the same;
 with `AIL_3D_LATE_WARN=1`, a frame after the first `prepare` that had to make
 one names its effects on standard error, once for each set of them;
 on Vulkan `AIL_3D_COLD=N` changes the shaders' bytes and nothing else, so that
@@ -1761,7 +1764,7 @@ fn main() ! render.RenderError
     mut night := scene
     night.light.points = [gfx3d.PointLight(at: gfx3d.v3(1.0, 2.0, 1.0), color: 0xffd0a0, reach: 6.0, halo: 0.3)]
     night.bloom = gfx3d.Bloom()
-    r.prepare(night, 64, 64)?
+    r.prepare_all([scene, night], 64, 64)?
     img := r.render(scene, 64, 64)?
     print(img.width)
 ```

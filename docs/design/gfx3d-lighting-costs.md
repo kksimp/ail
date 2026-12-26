@@ -74,7 +74,7 @@ one machine the last picture is the same.
   clocks fall while it waits. A shorter wait keeps them up.
 - `tools/job3d/ready.ail` prepares and draws each kind of thing in turn and says whether any frame made a pipeline.
 
-What a game does: while it loads, hand `prepare` one scene for each set of effects it will turn on, holding one item of
+What a game does: while it loads, hand `prepare_all` one scene for each set of effects it will turn on, holding one item of
 each kind in play. Run it once with `AIL_3D_LATE_WARN=1`: a frame that
 waited names the effects no scene given to `prepare` had. `Renderer.pipelines_made()` read around a frame says the same
 to the program.

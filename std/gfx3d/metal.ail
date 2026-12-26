@@ -3438,26 +3438,37 @@ fn Metal.build_lit(mut self, wanted List[(int, int)]) ! MetalError
             self.lit_sets[at].pipes.push(0)
         self.lit_sets[at].pipes[slot] = pipes[i]
 
-## Chooses the set of pipelines for a frame of `scene` with the kinds of item
-## in `slots`, and makes those that no set can stand in for: a kind's in the
-## set with every effect, its first time, and with it the one of this set.
-## With `all` nothing is left to stand in for; else one that is still lacking
-## is made.
-fn Metal.choose_lit(mut self, scene gfx3d.Scene, slots List[int], all bool) ! MetalError
+## The set of pipelines `scene` is drawn with. Adds to `wanted` those no set
+## can stand in for: a kind's in the set with every effect, its first time, and
+## with it the one of this set. With `all` nothing is left to stand in for.
+fn Metal.lit_wanted(
+    mut self,
+    mut wanted List[(int, int)],
+    scene gfx3d.Scene,
+    slots List[int],
+    all bool,
+) int
     mask := scene.lit_extras() & FX_TOLD
     at := if mask == FX_TOLD or not self.sets then 0 else self.lit_set(mask)
-    self.lit_now = at
-    mut wanted := List[(int, int)]()
     # The four that any scene may ask for next are made the first time.
     for slot in 0..4
-        if self.lit_lacks(0, slot)
+        if self.lit_lacks(0, slot) and not wanted.contains((0, slot))
             wanted.push((0, slot))
     for slot in slots
         new := self.lit_lacks(0, slot)
-        if new and slot >= 4
+        if new and not wanted.contains((0, slot))
             wanted.push((0, slot))
-        if at != 0 and (new or all) and self.lit_lacks(at, slot)
+        if at != 0 and (new or all) and self.lit_lacks(at, slot) and not wanted.contains((at, slot))
             wanted.push((at, slot))
+    at
+
+## Chooses the set of pipelines for a frame of `scene` with the kinds of item
+## in `slots`, and makes those that no set can stand in for, or when there are
+## none, one that is still lacking.
+fn Metal.choose_lit(mut self, scene gfx3d.Scene, slots List[int]) ! MetalError
+    mut wanted := List[(int, int)]()
+    at := self.lit_wanted(mut wanted, scene, slots, false)
+    self.lit_now = at
     if at != 0 and wanted.len() == 0
         for slot in slots
             if wanted.len() == 0 and self.lit_lacks(at, slot)
@@ -3504,23 +3515,32 @@ fn Metal.passes_ready(mut self, scene gfx3d.Scene) ! MetalError
     ) != none or scene.veils_meet() or scene.mirror_frame != none
         self.hold_creases(half: scene.occlusion_half())?
 
-## Makes now what the first `w` by `h` frames of `scene` would make: the
-## frame's pictures, the pipelines of the shadow map, of the passes over the
-## frame and of what the items and particles are, and the mesh pipelines for
-## the set of effects it uses, so that no frame waits for them
-## (std.gfx3d.63).
-pub fn Metal.prepare(mut self, scene gfx3d.Scene, w int, h int) ! MetalError
+## Makes now what the first `w` by `h` frames of each of `scenes` would make:
+## the frame's pictures, the pipelines of the shadow map, of the passes over
+## the frame and of what the items and particles are, and the mesh pipelines
+## for the sets of effects they use, those of all scenes at once, so that no
+## frame waits for them (std.gfx3d.63).
+pub fn Metal.prepare(mut self, scenes List[gfx3d.Scene], w int, h int) ! MetalError
     if w <= 0 or h <= 0
         return MetalError(why: "a picture needs a positive size")
     unsafe
         held := objc_autoreleasePoolPush()
-        self.all_ready(scene, w, h) else err
+        self.all_ready(scenes, w, h) else err
             objc_autoreleasePoolPop(held)
             return err
         objc_autoreleasePoolPop(held)
 
-fn Metal.all_ready(mut self, scene gfx3d.Scene, w int, h int) ! MetalError
+fn Metal.all_ready(mut self, scenes List[gfx3d.Scene], w int, h int) ! MetalError
     self.resize(w, h)?
+    mut wanted := List[(int, int)]()
+    for n in 0..scenes.len()
+        self.scene_ready(mut wanted, scenes[n])?
+    if wanted.len() > 0
+        self.build_lit(wanted)?
+
+## `prepare` for one scene, but for the mesh pipelines, which it adds to
+## `wanted`.
+fn Metal.scene_ready(mut self, mut wanted List[(int, int)], scene gfx3d.Scene) ! MetalError
     if scene.light.shadows
         self.map_ready(self.keeps_lamps and scene.lamp_shadows() > 0)?
     if scene.items.any(|item| item.pose.len() > 0)
@@ -3533,7 +3553,7 @@ fn Metal.all_ready(mut self, scene gfx3d.Scene, w int, h int) ! MetalError
         slot := lit_slot(scene.items[k], scene.items[k].pose.len() > 0, self.paint_libs.len())
         if not slots.contains(slot)
             slots.push(slot)
-    self.choose_lit(scene, slots, true)?
+    _ := self.lit_wanted(mut wanted, scene, slots, true)
 
 ## The source of the mesh shaders in which the shader with `code` gives the
 ## surface its color.
@@ -4686,7 +4706,7 @@ fn Metal.run(
         slot := lit_slot(scene.items[plan.main[q].item], plan.main[q].bends, self.paint_libs.len())
         if not kinds.contains(slot)
             kinds.push(slot)
-    self.choose_lit(scene, kinds, false)?
+    self.choose_lit(scene, kinds)?
     records, groups := scene.sparks()
     self.hold_sparks(records)?
     c3 := time.mono_ns()
