@@ -86,8 +86,18 @@ SHADERS := """
         world.w = p.w;
         float3 w = float3(d.model[0].w, d.model[1].w, d.model[2].w);
         float across = max(length(w.xz), 1.0e-6);
-        float phase = d.model[3].w - dot(world.xz, w.xz) / across * 1.5;
-        world.xyz += w * (abs(world.y - d.model[3].y) * (0.65 + 0.35 * sin(phase)));
+        // The clock, and under 0 the gusts' own ripple and share with it
+        // (gfx3d.Scene.gust_clock).
+        float clock = d.model[3].w;
+        float own = clock < 0.0 ? 1.0 : 0.0;
+        float turns = floor(clock * -0.125);
+        float code = turns - 1.0;
+        float hundredths = floor(code * 0.015625);
+        float ripple = mix(1.5, (code - 64.0 * hundredths) / 10.0, own);
+        float share = mix(0.35, hundredths / 100.0, own);
+        float steady = mix(0.65, 1.0 - share, own);
+        float phase = mix(clock, -clock - 8.0 * turns, own) - dot(world.xz, w.xz) / across * ripple;
+        world.xyz += w * (abs(world.y - d.model[3].y) * (steady + share * sin(phase)));
         return world;
     }
     static V placed(device const Inst& d, constant Frame& f, float4 p, float3 local, float2 uv,
