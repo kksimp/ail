@@ -49,7 +49,8 @@ one machine the last picture is the same.
   program's own would gain nothing on a later run and cannot help the first.
 - So on Metal, too, only the pipelines the items need are made, up to 8 at once (`at_once`, on an `NSOperationQueue`),
   and less source is compiled: the meshes' part and the passes' part apart and at once, a game's shader with only the
-  first, and one mesh shader for items with cut-outs and without, told apart by a function constant.
+  first, and one mesh shader for items with cut-outs and without, told apart by a function constant. That first run now
+  waits 0.88 s: 0.4 s to open and 0.48 s for 25 pipelines. With nothing prepared a change costs 3 frames, not 8.
 - The one pipeline made after the first frame on the M2 empties a single square of the shadow map. It is first needed
   in the second frame in which a lamp casts shadows, when the squares of the first are kept (std.gfx3d.58). `prepare`
   makes it since, and also what it left to the first frame before: the shadow map's own on Metal, and on both
