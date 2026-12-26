@@ -620,6 +620,10 @@ pub struct Vulkan
     ## The picture of depths at binding 7, which a veil reads (std.gfx3d.68),
     ## and the pipelines of veils: plain, then for a mesh that bends.
     deep_view int = 0
+    ## A picture of depths just made, 0 for none: the frame that first draws
+    ## with it puts it in the layout it is read in before anything is drawn,
+    ## since a lit shader's set names it from the frame's start.
+    deep_new int = 0
     veil_pipes List[int] = []
     ## The frame before, for a scene that mirrors it (std.gfx3d.84): its
     ## image, memory and view, its size, the camera matrix it was drawn
@@ -4024,6 +4028,11 @@ fn Vulkan.record(
     between := if parts := post then parts.between else 0
     if parts := post
         i64_at(pass_info, 16, parts.first)
+    if self.deep_new != 0
+        # Layouts: undefined 0, shader read 5. Access: shader read 0x20.
+        # Stages: top of pipe 1, fragment shader 0x80.
+        self.transition(self.deep_new, 0, 5, 0, 0x20, 1, 0x80)
+        self.deep_new = 0
     unsafe
         vkCmdBeginRenderPass(cb, pass_info, 0)
         vkCmdBindPipeline(cb, 0, solid)
@@ -5000,6 +5009,7 @@ fn Vulkan.creased(mut self, target Target, half bool) Creases ! VulkanError
     deep, deep_memory, deep_view := self.image(w, h, 100, 1, 0x15, 1)?
     image, memory, view := self.image(sw, sh, 9, 1, 0x14, 1)?
     made.pictures = [deep, deep_memory, deep_view, image, memory, view]
+    self.deep_new = deep
     made.frames = [
         self.flat_frame(made.depths, deep_view, w, h)?,
         self.flat_frame(made.shares, view, sw, sh)?,
