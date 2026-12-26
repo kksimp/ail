@@ -711,7 +711,7 @@ pub struct Vulkan
     ## any; the grounds by handle; and the squares of the frame being drawn.
     lawn Lawn? = none
     grounds List[gfx3d.Ground] = []
-    land_stale bool = false
+    land_changed List[int] = []
     ## The grass's floats and the grounds' words the lit shaders read now
     ## (std.gfx3d.115): the buffers, 0 for the zeros.
     lawn_read int = 0
@@ -1469,16 +1469,14 @@ struct Lawn
     layout int
     set int
     pipeline int
-    ## The one of fields whose ground has a growth picture (std.gfx3d.132),
-    ## made once a ground has one: 0 before.
+    ## The one of fields whose ground has a growth picture (std.gfx3d.132).
     placed int
     frame Block?
     frame_bytes int
     land Block?
     land_bytes int
-    ## How many grounds `land` holds, and where each one's words start.
-    held int
-    starts List[int]
+    ## Where each ground's words are in `land`.
+    places gfx3d.GroundPlaces
     ## The buffer bound as the sun's shadow map.
     shaded int
     ## A square is drawn as one indexed list of triangles: the index buffers
@@ -1629,13 +1627,12 @@ fn Vulkan.make_lawn(self) Lawn ! VulkanError
         layout: layout,
         set: set,
         pipeline: make_grass_pipeline(self.device, layout, self.render_pass)?,
-        placed: 0,
+        placed: make_grass_pipeline(self.device, layout, self.render_pass, by_place: true)?,
         frame: none,
         frame_bytes: 0,
         land: none,
         land_bytes: 0,
-        held: -1,
-        starts: [],
+        places: gfx3d.ground_places(),
         shaded: 0,
         index: [none, none, none],
         indexed: [0, 0, 0],
@@ -1644,13 +1641,14 @@ fn Vulkan.make_lawn(self) Lawn ! VulkanError
 ## Keeps a ground for grass and returns its handle (std.gfx3d.95).
 pub fn Vulkan.add_ground(mut self, ground gfx3d.Ground) int
     self.grounds.push(ground)
+    self.land_changed.push(self.grounds.len() - 1)
     self.grounds.len() - 1
 
-## Puts `ground` in the place of the one `handle` names; the buffer of the
-## grounds is made anew at the next frame with grass.
+## Puts `ground` in the place of the one `handle` names; the next frame with
+## grass hands the GPU its words and no other ground's.
 pub fn Vulkan.set_ground(mut self, handle int, ground gfx3d.Ground)
     self.grounds[handle] = ground
-    self.land_stale = true
+    self.land_changed.push(handle)
 
 ## Picks the frame's squares of grass and copies what their shader reads to
 ## buffers of the GPU: the grounds when one was added, the frame's block
@@ -1671,30 +1669,30 @@ fn Vulkan.hold_grass(
         self.read_lawn(0, 0, 0, 0)?
         return
     mut lawn := self.lawn else self.make_lawn()?
-    if lawn.held != self.grounds.len() or self.land_stale
-        self.land_stale = false
-        words, starts := gfx3d.ground_words(self.grounds)
-        if old := lawn.land
-            # The frame under way may still read the old one (std.gfx3d.64).
-            self.idle()?
-            unsafe
-                vkDestroyBuffer(self.device, old.buffer, 0)
-                vkFreeMemory(self.device, old.memory, 0)
-        # STORAGE_BUFFER is 0x20.
-        land := block(self.device, self.physical, words.len(), 0x20)?
-        copy_bytes(land.map, words)
-        self.bind_storage(lawn.set, 1, land.buffer, words.len())
-        lawn.land = land
-        lawn.land_bytes = words.len()
-        lawn.held = self.grounds.len()
-        lawn.starts = starts
-        if lawn.placed == 0 and self.grounds.any(|g| g.growth != none)
-            lawn.placed = make_grass_pipeline(
-                self.device,
-                lawn.layout,
-                self.render_pass,
-                by_place: true,
-            )?
+    lawn.places.turn()
+    if self.land_changed.len() > 0
+        if lawn.places.put(self.grounds, self.land_changed)
+            if old := lawn.land
+                # The frame under way may still read the old one (std.gfx3d.64).
+                self.idle()?
+                unsafe
+                    vkDestroyBuffer(self.device, old.buffer, 0)
+                    vkFreeMemory(self.device, old.memory, 0)
+            # STORAGE_BUFFER is 0x20.
+            size := lawn.places.room * 4
+            made := block(self.device, self.physical, size, 0x20)?
+            self.bind_storage(lawn.set, 1, made.buffer, size)
+            lawn.land = made
+            lawn.land_bytes = size
+            self.land_changed = [n for n in 0..self.grounds.len()]
+        if land := lawn.land
+            for handle in self.land_changed
+                mut at := land.map + lawn.places.starts[handle] * 4
+                for part in self.grounds[handle].parts()
+                    unsafe
+                        _ := memmove(at, gpu_vec_addr(part), part.len())
+                    at += part.len()
+        self.land_changed = []
     # The sun's shadow map, read at each blade's root; without one the
     # grounds stand in its place and are not read.
     mut shadows := false
@@ -1714,7 +1712,7 @@ fn Vulkan.hold_grass(
         lawn.shaded = texels
     floats := scene.grass_block(
         self.grounds,
-        lawn.starts,
+        lawn.places.starts,
         scene.camera.view_proj,
         eye: self.eye_used,
         lm: if shadows then lm else none,
@@ -1730,7 +1728,8 @@ fn Vulkan.hold_grass(
             unsafe
                 vkDestroyBuffer(self.device, old.buffer, 0)
                 vkFreeMemory(self.device, old.memory, 0)
-        lawn.frame_bytes = packed.len() * 2
+        # Room for the most fields at once: no new buffer as fields come.
+        lawn.frame_bytes = LAWN_BLANK
         frame := block(self.device, self.physical, lawn.frame_bytes, 0x20)?
         self.bind_storage(lawn.set, 0, frame.buffer, lawn.frame_bytes)
         lawn.frame = frame
@@ -3881,6 +3880,8 @@ pub fn Vulkan.prepare(mut self, scene gfx3d.Scene, w int, h int) ! VulkanError
         return VulkanError(why: "a picture needs a positive size")
     target := self.sized(w, h)?
     _ := self.post(scene, target)?
+    if scene.grass.len() > 0 and self.lawn == none
+        self.lawn = self.make_lawn()?
     mask := scene.lit_extras()
     if mask != 0 or scene.needs_lamps() or scene.light.shadows
         _ := self.build_lit(self.lit_set(LIT_FULL), 1000000)?

@@ -2339,17 +2339,17 @@ pub struct Metal
     spare_bones int = 0
     spare_bone_bytes int = 0
     spare_flakes int = 0
-    ## Grass (std.gfx3d.95): its pipeline, made for the first frame with any;
-    ## the grounds by handle; the buffer of their words, how many grounds it
-    ## holds and where each one's words start; and the blades and points of
-    ## the frame being drawn.
+    ## Grass (std.gfx3d.95): its pipelines, made by `prepare` or for the first
+    ## frame with any; the grounds by handle; the buffer of their words, where
+    ## each one's are and which changed since it was written; and the blades
+    ## and points of the frame being drawn.
     grass_pso int = 0
     ## The pipeline of fields whose ground has a growth picture (std.gfx3d.132).
     grass_placed int = 0
     grounds List[gfx3d.Ground] = []
     land int = 0
-    land_held int = -1
-    land_starts List[int] = []
+    land_places gfx3d.GroundPlaces
+    land_changed List[int] = []
     lawn_blades int = 0
     ## A depth texture of one texel, for the grass of a frame without shadows.
     lawn_blank int = 0
@@ -2772,26 +2772,43 @@ fn grass_pipeline(device int, library int, by_place bool = false) int ! MetalErr
 ## Keeps a ground for grass and returns its handle (std.gfx3d.95).
 pub fn Metal.add_ground(mut self, ground gfx3d.Ground) int
     self.grounds.push(ground)
+    self.land_changed.push(self.grounds.len() - 1)
     self.grounds.len() - 1
 
-## Puts `ground` in the place of the one `handle` names; the buffer of the
-## grounds is made anew at the next frame with grass.
+## Puts `ground` in the place of the one `handle` names; the next frame with
+## grass hands the GPU its words and no other ground's.
 pub fn Metal.set_ground(mut self, handle int, ground gfx3d.Ground)
     self.grounds[handle] = ground
-    self.land_held = -1
+    self.land_changed.push(handle)
 
-## Hands the GPU the grounds' words when they are not the ones it has.
+## Makes the two pipelines of grass, once: with both there from the start no
+## frame in play waits for one.
+fn Metal.grass_ready(mut self) ! MetalError
+    if self.grass_pso == 0
+        self.grass_pso = grass_pipeline(self.device, self.library)?
+    if self.grass_placed == 0
+        self.grass_placed = grass_pipeline(self.device, self.library, by_place: true)?
+
+## Hands the GPU the words of the grounds that changed since the last frame,
+## each at a place no frame under way reads.
 fn Metal.hold_land(mut self) ! MetalError
-    if self.land_held != self.grounds.len()
-        words, starts := gfx3d.ground_words(self.grounds)
+    if self.land_changed.len() == 0
+        return
+    if self.land_places.put(self.grounds, self.land_changed)
         if self.land != 0
             # A frame under way holds on to the old one until it is done.
             msg0(self.land, "release")
-        self.land = byte_buffer(self.device, words)
+        self.land = room_buffer(self.device, self.land_places.room * 4)
         if self.land == 0
             return MetalError(why: "std.gfx3d.8: cannot make the buffer of the grounds")
-        self.land_held = self.grounds.len()
-        self.land_starts = starts
+        self.land_changed = [n for n in 0..self.grounds.len()]
+    base := msg0(self.land, "contents")
+    for handle in self.land_changed
+        mut at := base + self.land_places.starts[handle] * 4
+        for part in self.grounds[handle].parts()
+            copy_part(at, part, 0, part.len())
+            at += part.len()
+    self.land_changed = []
 
 ## The most bytes Metal takes with the commands; more go in a buffer of
 ## their own, as the floats of over 16 fields of grass do.
@@ -2816,10 +2833,7 @@ fn Metal.encode_grass(
     tiles := scene.grass_tiles(self.grounds)
     if tiles.len() == 0
         return 0
-    if self.grass_pso == 0
-        self.grass_pso = grass_pipeline(self.device, self.library)?
-    if self.grass_placed == 0 and self.grounds.any(|g| g.growth != none)
-        self.grass_placed = grass_pipeline(self.device, self.library, by_place: true)?
+    self.grass_ready()?
     self.hold_land()?
     shadows := scene.light.shadows and self.map != 0
     if not shadows and self.lawn_blank == 0
@@ -2839,7 +2853,7 @@ fn Metal.encode_grass(
             return MetalError(why: "std.gfx3d.8: cannot make the grass's empty shadow map")
     floats := scene.grass_block(
         self.grounds,
-        self.land_starts,
+        self.land_places.starts,
         seen,
         eye: self.eye_used,
         lm: if shadows then lm else none,
@@ -3023,6 +3037,7 @@ pub fn open() Metal ! MetalError
     clear_depth := msg1(device, "newDepthStencilStateWithDescriptor:", depth_desc)
     msg0(depth_desc, "release")
     Metal(
+        land_places: gfx3d.ground_places(),
         device: device,
         queue: queue,
         mesh_pso: mesh_pso,
@@ -4075,6 +4090,8 @@ pub fn Metal.prepare(mut self, scene gfx3d.Scene, w int, h int) ! MetalError
     if w <= 0 or h <= 0
         return MetalError(why: "a picture needs a positive size")
     self.resize(w, h)?
+    if scene.grass.len() > 0
+        self.grass_ready()?
     mask := scene.lit_extras() & FX_TOLD
     if mask != FX_TOLD
         _ := self.build_lit(self.lit_set(mask), 1000000)?
@@ -4839,10 +4856,10 @@ fn Metal.start_main(self, enc int, scene gfx3d.Scene)
         # side of 0, and the shader reads no further.
         mut under := [0.0 for _ in 0..56]
         mut grounds := false
-        if scene.lawned() and self.land != 0 and self.land_held == self.grounds.len()
+        if scene.lawned() and self.land != 0 and self.land_changed.len() == 0
             under = scene.grass_block(
                 self.grounds,
-                self.land_starts,
+                self.land_places.starts,
                 scene.camera.view_proj,
                 eye: self.eye_used,
             )
@@ -5632,6 +5649,7 @@ fn Metal.run(
 
 ## Takes the other set of the buffers the program writes each frame.
 fn Metal.turn_buffers(mut self)
+    self.land_places.turn()
     instances := self.instances
     self.instances = self.spare_instances
     self.spare_instances = instances
