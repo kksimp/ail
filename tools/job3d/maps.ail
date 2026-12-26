@@ -4,6 +4,11 @@
 ##
 ##     ./ail run tools/job3d/maps.ail [SIDE [FRAMES [WIDTH HEIGHT [packed] [ahead]]]]
 ##
+## Frames are drawn for SETTLE milliseconds and at least WARM of them before the
+## FRAMES that count, so that the pictures are all on the card, the work of
+## making them is over and the card is at its clock. The counted frames that
+## took twice the middle or more are printed one by one.
+##
 ## SIDE is the pictures' width and height, 1024 by default. With `packed` they
 ## are BC7 and BC5. With `ahead`, on a Mac, frames overlap as in a window.
 ## Printed: the card's mean milliseconds, the frame's time on the clock, the
@@ -53,10 +58,17 @@ fn ranked(values List[float], share float) float
     sorted := values.sorted()
     sorted[(share * (sorted.len() - 1).to_float() + 0.5).to_int()]
 
+# The least frames and the least time drawn before any frame is counted.
+WARM := 60
+SETTLE := 3000.0
+
+# The most slow frames printed.
+SHOWN := 20
+
 fn main() ! render.RenderError
     args := env.args()
     side := if args.len() > 0 then (args[0].to_int() else 1024) else 1024
-    frames := if args.len() > 1 then (args[1].to_int() else 120) else 120
+    frames := if args.len() > 1 then (args[1].to_int() else 600) else 600
     w := if args.len() > 3 then (args[2].to_int() else 2560) else 2560
     h := if args.len() > 3 then (args[3].to_int() else 1440) else 1440
     words := if args.len() > 4 then args.slice(4) else []
@@ -98,9 +110,16 @@ fn main() ! render.RenderError
                 targets.push(made)
     mut gpus := List[float]()
     mut walls := List[float]()
+    mut held_back := List[float]()
+    mut slow := List[str]()
     unsafe
         dst := mem.alloc(w * h * 4, 0.to_u8())
-        for f in 0..frames + 5
+        mut settled := false
+        begun := time.mono_ns()
+        mut f := 0
+        mut cards := List[float]()
+        mut others := List[str]()
+        while walls.len() < frames
             t := f.to_float() * 0.02
             eye := gfx3d.v3(3.0 * t.sin(), 6.0, 8.0 + 2.0 * t.cos())
             scene.camera = gfx3d.camera(
@@ -114,14 +133,37 @@ fn main() ! render.RenderError
                 r.render_shared(scene, w, h, targets[f % 3], ahead: true)?
             else
                 r.render_to(scene, w, h, dst)?
-            if f >= 5
-                walls.push((time.mono_ns() - start).to_float() / 1000000.0)
+            took := (time.mono_ns() - start).to_float() / 1000000.0
+            settled = settled
+                or (f >= WARM and (time.mono_ns() - begun).to_float() / 1000000.0 >= SETTLE)
+            if not settled
+                held_back.push(took)
+            else
+                walls.push(took)
                 if times := r.timings()
-                    gpus.push(times.gpu_ms else 0.0)
+                    card := times.gpu_ms else 0.0
+                    gpus.push(card)
+                    cards.push(card)
+                    others.push("card {card:.2}, of it shadows {times.shadows_ms else 0.0:.2} and the picture {times.opaque_ms else 0.0:.2}, copy {times.copy_ms else 0.0:.2}, preparing {times.cpu_ms:.2}")
+                else
+                    others.push("no times")
+            f += 1
+        middle := ranked(walls, 0.5)
+        for k, took in walls.enumerate()
+            if took >= 2.0 * middle and slow.len() < SHOWN
+                slow.push("slow frame {held_back.len() + k}: {took:.2} ms, {others[k]}")
         mut sum := 0
         for at in 0..w * h * 4
             sum = (sum * 31 + dst.offset(at).read().to_int()) % 1000000007
         print("{r.backend()}: pictures {side}, {w}x{h}, {frames} frames, blocks on the card: {words.contains("packed") and r.reads_blocks()}")
+        mut twice := 0
+        for took in walls
+            if took >= 2.0 * middle
+                twice += 1
+        print("held back {held_back.len()} frames, the first of them {if held_back.len() > 0 then held_back[0] else 0.0:.1} ms, their slowest after it {ranked(held_back.slice(1), 1.0):.1} ms")
+        for line in slow
+            print(line)
+        print("frames of twice the middle or more: {twice} of {walls.len()}")
         card := if gpus.len() > 0 then gpus.sum() / gpus.len().to_float() else 0.0
         print("card {card:.2} ms; frame on the clock: middle {ranked(walls, 0.5):.2} ms, worst 1 in 20 {ranked(walls, 0.95):.2}{if targets.len() == 3 then ", frames overlapping" else ""}")
         print("pictures: {held} bytes")
