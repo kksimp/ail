@@ -64,14 +64,17 @@ pub error struct MetalError "{self.why}"
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; };
+    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; float4 lots; };
     struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
     struct Skin \{ float4 joints; float4 weights; };
     struct Bent \{ float4 at; float3 n; };
-    struct Lamp \{ float4 at; float4 color; };
+    struct Lamp \{ float4 at; float4 color; float4 cone; };
     struct V \{ float4 pos [[position]]; float3 n; float3 s; float2 uv; float3 world;
                float4 mat [[flat]]; float4 color [[flat]]; float3 dir [[flat]]; float3 tint;
                float3 ambient [[flat]]; float3 sun [[flat]]; };
+    // The effects this copy of the mesh shader is built with, added up as
+    // gfx3d.EXTRA_* (Scene.lit_extras): a scene without one runs no code of it.
+    constant int fx_set [[function_constant(0)]];
     static float3 rgb_of(float packed) \{
         uint c = uint(packed);
         return float3(float((c >> 16) & 255), float((c >> 8) & 255), float(c & 255)) / 255.0;
@@ -196,12 +199,159 @@ SHADERS := """
                             sampler smooth [[sampler(0)]]) \{
         if (picture.sample(smooth, in.uv).a < in.cut) discard_fragment();
     }
+    // gfx3d.material_light (std.gfx3d.81): the share of a light from `l` a
+    // material mirrors in its own color, and the share it mirrors as it is.
+    // `a` is its roughness squared, `nl` and `nv` the cosines to the light and
+    // the eye.
+    static float2 material_light(float a, float nl, float nv, float3 n, float3 l, float3 sight) \{
+        if (nl <= 0.0) return float2(0.0);
+        float3 h = normalize(l + sight);
+        float nh = dot(n, h);
+        float lh = saturate(dot(l, h));
+        float a2 = a * a;
+        float k = a / (1.0 - nh * nh + nh * nh * a2);
+        float v = 0.5 / (nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2));
+        float edge = 1.0 - lh;
+        float s = edge * edge * edge * edge * edge;
+        float whole = k * k * v * nl;
+        return float2(whole * (1.0 - s), whole * s);
+    }
+    // gfx3d.material_around and material_share: the share of its surroundings
+    // each channel of a material that rough mirrors, seen at the cosine `nv`.
+    static float3 material_around(float rough, float nv, float3 lead) \{
+        float rx = 1.0 - rough;
+        float q = min(rx * rx, exp2(-9.28 * min(nv, 1.0))) * rx + 0.0425 - 0.0275 * rough;
+        float ka = -1.04 * q + 1.04 - 0.572 * rough;
+        float kb = 1.04 * q - 0.04 + 0.022 * rough;
+        return (lead * ka + kb) * (1.0 + lead * (1.0 / max(ka + kb, 0.01) - 1.0));
+    }
+    // gfx3d.puddle_hash: whole numbers that stay under 31 bits.
+    static float puddle_hash(int ix, int iz) \{
+        int n = (ix & 1023) + (iz & 1023) * 1024;
+        n = (n * 1597 + 51749) & 0xFFFFF;
+        n = n ^ (n >> 7);
+        n = (n * 1213 + 3571) & 0xFFFFF;
+        n = n ^ (n >> 9);
+        n = (n * 1933) & 0xFFFFF;
+        return float(n) / 1048575.0;
+    }
+    // gfx3d.puddle_wave.
+    static float puddle_wave(float2 at) \{
+        float2 low = float2(floor(at.x), floor(at.y));
+        int ix = int(low.x);
+        int iz = int(low.y);
+        float2 u = float2(smoothstep(0.0, 1.0, at.x - low.x), smoothstep(0.0, 1.0, at.y - low.y));
+        return mix(mix(puddle_hash(ix, iz), puddle_hash(ix + 1, iz), u.x),
+                   mix(puddle_hash(ix, iz + 1), puddle_hash(ix + 1, iz + 1), u.x), u.y);
+    }
+    // gfx3d.ring_slope: two layers of squares, one drop at a time in each.
+    static float2 ring_slope(float2 at, float time, float per) \{
+        float2 slope = float2(0.0);
+        for (int layer = 0; layer < 2; layer++) \{
+            float2 q = at * (layer == 0 ? per : per * 0.71) + float2(3.7, 1.3) * float(layer);
+            float2 c = float2(floor(q.x), floor(q.y));
+            int ix = int(c.x) + 64 * layer;
+            int iz = int(c.y);
+            float beat = time * 1.25 + puddle_hash(ix + 37, iz + 91);
+            float cycle = floor(beat);
+            float t = beat - cycle;
+            int jx = ix + (int(cycle) & 1023) * 17;
+            float2 d = q - c - 0.3 - 0.4 * float2(puddle_hash(jx + 5, iz + 11), puddle_hash(jx + 23, iz + 47));
+            float far = length(d);
+            float off = far - t * 0.3;
+            float ring = sin(off * 3.14159265 / 0.08) * max(1.0 - abs(off) / 0.08, 0.0) * (1.0 - t);
+            slope += d * (ring / max(far, 0.0001));
+        }
+        return slope;
+    }
+    // gfx3d.untoned: the light a graded frame's color was.
+    static float untoned(float c, float exposure, float tone) \{
+        if (tone < 0.5) return c;
+        float v = pow(clamp(c, 0.0, 1.0), 2.2);
+        float k = min(v, 0.98);
+        float e = v;
+        if (tone > 2.5) \{
+            float a = 2.43 * k - 2.51;
+            float b = 0.59 * k - 0.03;
+            e = (0.0 - b - sqrt(max(b * b - 4.0 * a * 0.14 * k, 0.0))) / (2.0 * a);
+        } else if (tone > 1.5) \{
+            e = k / (1.0 - k);
+        }
+        return e / max(exposure, 0.0001);
+    }
+    // The place `t` of the way from `a` to `e` in the frame before
+    // (std.gfx3d.84): its pixel, x below 0 outside the frame, how far behind
+    // what that frame showed there the place is, and how far it is.
+    static float4 glass_at(constant Frame& f, texture2d<float> deep, float4 a, float4 e, float t) \{
+        float4 p = a + (e - a) * t;
+        if (p.w <= 0.0001) return float4(-1.0, -1.0, 0.0, 0.0);
+        float x = (p.x / p.w * 0.5 + 0.5) * f.glass[4].z;
+        float y = (0.5 - p.y / p.w * 0.5) * f.glass[4].w;
+        float z = p.z / p.w;
+        if (x < 0.0 || y < 0.0 || x >= f.glass[4].z || y >= f.glass[4].w || z < 0.0 || z > 1.0)
+            return float4(-1.0, -1.0, 0.0, 0.0);
+        float xi = min(floor(x), f.glass[4].z - 1.0);
+        float yi = min(floor(y), f.glass[4].w - 1.0);
+        float far = f.glass[5].x * z / (1.0 + f.glass[5].y * z);
+        float was = deep.read(uint2(int(xi), int(yi))).x;
+        return float4(xi, yi, far - f.glass[5].x * was / (1.0 + f.glass[5].y * was), far);
+    }
+    // What the frame before showed where the line from `from` along `way`
+    // meets it, and in w how much of it counts (std.gfx3d.84).
+    static float4 glass_found(constant Frame& f, texture2d<float> was, texture2d<float> deep,
+                              float3 from, float3 way, float start, float lift) \{
+        float3 to = from + way * f.glass[4].x;
+        float4 a = f.glass[0] * from.x + f.glass[1] * from.y + f.glass[2] * from.z + f.glass[3];
+        float4 e = f.glass[0] * to.x + f.glass[1] * to.y + f.glass[2] * to.z + f.glass[3];
+        if (a.w <= 0.05) return float4(0.0);
+        if (e.w < 0.05) \{
+            // The line leaves through the camera's own plane: up to there.
+            float4 cut = a + (e - a) * ((a.w - 0.05) / (a.w - e.w));
+            e = float4(cut.x, cut.y, cut.z, 0.05);
+        }
+        float low = 0.0;
+        float high = 0.0;
+        float last = 0.0;
+        bool met = false;
+        bool gone = false;
+        for (int i = 0; i < 12; i++) \{
+            float part = (float(i) + start) / 12.0;
+            float t = part * part;
+            if (!met && !gone) \{
+                float4 g = glass_at(f, deep, a, e, t);
+                if (g.x < 0.0) \{
+                    gone = true;
+                } else if (g.z > 0.02 + 0.01 * g.w && t * lift > g.w * f.glass[5].z) \{
+                    met = true;
+                    low = last;
+                    high = t;
+                }
+            }
+            last = t;
+        }
+        if (!met) return float4(0.0);
+        for (int i = 0; i < 4; i++) \{
+            float mid = (low + high) * 0.5;
+            float4 g = glass_at(f, deep, a, e, mid);
+            if (g.x >= 0.0 && g.z > 0.02 + 0.01 * g.w && mid * lift > g.w * f.glass[5].z) high = mid; else low = mid;
+        }
+        float4 g = glass_at(f, deep, a, e, high);
+        // Past something thin, or behind what faces the camera: nothing known.
+        if (g.x < 0.0 || g.z > f.glass[4].y + 0.03 * g.w) return float4(0.0);
+        float u = (g.x + 0.5) / f.glass[4].z;
+        float v = (g.y + 0.5) / f.glass[4].w;
+        float edge = smoothstep(0.0, 0.08, min(min(u, 1.0 - u), min(v, 1.0 - v)));
+        float much = edge * (1.0 - smoothstep(0.8, 1.0, high));
+        float4 c = was.read(uint2(int(g.x), int(g.y)));
+        return float4(c.x, c.y, c.z, much);
+    }
     /*SHADE*/
     fragment float4 mesh_f(V in [[stage_in]], bool front [[front_facing]],
                            constant Frame& f [[buffer(0)]],
                            depth2d<float> map [[texture(0)]],
                            texture2d<float> picture [[texture(1)]],
                            constant Lamp* lamps [[buffer(1)]],
+                           constant float4* many [[buffer(2)]],
                            texture2d<float> bumps [[texture(2)]],
                            texture2d<float> rough [[texture(3)]],
                            texture2d<float> glows [[texture(4)]],
@@ -213,7 +363,9 @@ SHADERS := """
                            texture2d<float> ground2 [[texture(6)]],
                            texture2d<float> ground3 [[texture(7)]],
                            texturecube<float> around [[texture(8)]],
-                           texture2d<float> behind [[texture(9)]]) \{
+                           texture2d<float> behind [[texture(9)]],
+                           texture2d<float> was [[texture(10)]],
+                           texture2d<float> was_deep [[texture(11)]]) \{
         float4 sampled = picture.sample(smooth, in.uv);
         float3 n = normalize(in.n);
         float cut = in.mat.w;
@@ -222,7 +374,7 @@ SHADERS := """
         int veil = int(in.mat.z + 0.5) >> 20;
         float sheer = cut;
         if (veil > 0) cut = 0.0;
-        if (cut < 0.0) \{
+        if ((fx_set & 4) != 0 && cut < 0.0) \{
             // The sky (std.gfx3d.56): the surroundings at their sharpest along
             // the line of sight, graded as light is and clear of fog.
             float3 sky = around.sample(smooth, in.world - f.eye.xyz, level(0.0)).rgb;
@@ -241,7 +393,7 @@ SHADERS := """
         // The picture in patches 8 times its size (std.gfx3d.66,
         // gfx3d.patch_tint): mat.z from 4096 up, in 255ths.
         float patches = float(maps >> 12) / 255.0;
-        if (patches > 0.0) \{
+        if ((fx_set & 2) != 0 && patches > 0.0) \{
             float3 wide = picture.sample(smooth, in.uv * 0.125, gradient2d(dfdx(in.uv) * 0.125, dfdy(in.uv) * 0.125)).rgb;
             float3 mean = max(picture.sample(smooth, in.uv, level(100.0)).rgb, float3(1.0 / 255.0));
             sampled.rgb = saturate(sampled.rgb * (1.0 + patches * (wide / mean - 1.0)));
@@ -262,10 +414,22 @@ SHADERS := """
             sampled = float4(mixed, 1.0);
             cut = 0.0;
         }
+        // A cut-out's edge (std.gfx3d.47): how much of the pixel is inside, 0.5
+        // where the alpha crosses the cutoff and all or none a pixel to either
+        // side. A solid item's pipeline turns it into samples; flags.w is 2 there.
+        float inside = saturate((sampled.a - cut) / max(fwidth(sampled.a), 1.0e-6) + 0.5);
+        bool solid = f.flags.w > 1.5;
+        // A hole is thrown away at the end, after every sample that asks its
+        // neighbours. What lights it is not worked out: the lamps, the
+        // shadows and the mirrored sky ask no neighbour.
+        bool hole = solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut);
         // A cut-out seen from behind is lit on that side, and a veil.
-        if ((cut > 0.0 || veil > 0) && !front) n = -n;
+        // gfx3d.look_code: under -2.25 the mesh's normals are kept.
+        if ((cut > 0.0 || veil > 0) && !front && in.mat.y >= -2.25) n = -n;
+        float lies = n.y;
         float3 bump = bumps.sample(smooth_bumps, in.uv).rgb * 2.0 - 1.0;
-        float roughness = rough.sample(smooth_rough, in.uv).g;
+        float4 rough_held = rough.sample(smooth_rough, in.uv);
+        float roughness = rough_held.g;
         float3 px = dfdx(in.world);
         float3 py = dfdy(in.world);
         float2 tx = dfdx(in.uv);
@@ -299,6 +463,76 @@ SHADERS := """
             }
             n = normalize(n - float3(slope.x, 0.0, slope.y) * water.y);
         }
+        // A puddle's water lies level (std.gfx3d.82, gfx3d.puddle_share), by
+        // the surface's own normal: extra.y is how much of the pattern is
+        // under water, extra.z 1 over its size.
+        float puddle = 0.0;
+        float pool = 1.0;
+        // Under a cover the rain does not reach (std.gfx3d.85,
+        // gfx3d.rain_open): rain is gfx3d.rain_slot.
+        float open = 1.0;
+        if ((fx_set & 16896) == 16896 && veil == 0 && f.rain[2].w > 0.0) \{
+            float rx = in.world.x * f.rain[0].x + f.rain[0].z;
+            float rz = in.world.z * f.rain[0].y + f.rain[0].w;
+            if (rx >= f.rain[1].x + 6.0 && rx <= f.rain[1].z - 5.0
+                && rz >= f.rain[1].y + 6.0 && rz <= f.rain[1].w - 5.0) \{
+                int ix = int(rx);
+                int iz = int(rz);
+                float part_x = rx - float(ix);
+                float part_z = rz - float(iz);
+                float3 over = float3(1.0 - part_x, 1.0, part_x);
+                float3 along = float3(1.0 - part_z, 1.0, part_z);
+                float under = min(in.world.y * f.rain[2].x + f.rain[2].y, 1.0) - f.rain[2].z;
+                float clear = 0.0;
+                for (int j = -1; j <= 1; j++)
+                    for (int i = -1; i <= 1; i++)
+                        clear += under <= map.read(uint2(ix + i, iz + j)) ? over[i + 1] * along[j + 1] : 0.0;
+                open = clear * 0.25;
+            }
+        }
+        if ((fx_set & 2560) == 2560 && veil == 0) \{
+            float2 spot = in.world.xz * f.extra.z;
+            float wave = 0.65 * puddle_wave(spot) + 0.35 * puddle_wave(spot * 2.03 + float2(17.3, 5.1));
+            // gfx3d.puddle_from.
+            float rest = 1.0 - saturate(f.extra.y);
+            float rest4 = rest * rest * rest * rest;
+            float from = 0.165 + 0.52 * rest + 0.315 * rest4 * rest4 * rest4 * rest4;
+            puddle = smoothstep(from, from + 0.15, wave) * smoothstep(0.95, 0.99, lies) * open;
+            n = normalize(mix(n, float3(0.0, 1.0, 0.0), puddle));
+            // With puddles, water stands only in them.
+            if (f.extra.y > 0.0) pool = puddle;
+        }
+        // Rings where raindrops land (std.gfx3d.83), in puddles and on water
+        // that ripples: veils[0].w is how steep, veils[8].x 1 over the
+        // square's size, veils[0].z the time.
+        if ((fx_set & 4096) != 0 && f.veils[0].w > 0.0) \{
+            float ringed = veil > 0 ? (water.y != 0.0 ? 1.0 : 0.0) : puddle;
+            if (ringed > 0.0) \{
+                float keeps = 1.0;
+                if (f.eye.w > 0.0) \{
+                    // gfx3d.ring_fade.
+                    float3 to_eye = f.eye.xyz - in.world;
+                    float away = length(to_eye);
+                    float facing_eye = max(abs(dot(n, to_eye / away)), 0.001);
+                    keeps = 1.0 - smoothstep(0.5, 1.0, away * f.veils[8].x / (90.0 * facing_eye));
+                }
+                float2 drops = ring_slope(in.world.xz, f.veils[0].z, f.veils[8].x);
+                n = normalize(n - float3(drops.x, 0.0, drops.y) * (f.veils[0].w * ringed * keeps));
+            }
+        }
+        float3 lit = float3(0.0);
+        float3 added = float3(0.0);
+        float3 mirrored = float3(0.0);
+        float3 around_light = float3(0.0);
+        float around_at = 1.0;
+        // A material (std.gfx3d.81): mat.y is its roughness as -1 - rough.
+        // Under -3.75 it is the gloss of an item with kept normals.
+        bool material = (fx_set & 1024) != 0 && in.mat.y < 0.0 && in.mat.y >= -3.75;
+        float metal = 0.0;
+        float coarse = 0.0;
+        float3 tinted = float3(0.0);
+        float wet = 0.0;
+        if (!hole) \{
         // Light on the far side comes through by the item's `through`
         // (std.gfx3d.55): mat.z from 16 up, in 255ths.
         float through = float((maps >> 4) & 255) / 255.0;
@@ -309,13 +543,16 @@ SHADERS := """
             // The first square of the map that the place lies in, 8 texels
             // from its edge, else the last (std.gfx3d.43, gfx3d.shadow_slots).
             // The map's first row is at y = 1.
+            // A map of one square has it in every slot: the last is read.
             int k = 9;
-            for (int slot = 0; slot < 9; slot += 3) \{
-                float2 t = in.s.xy * f.steps[slot].xy + f.steps[slot].zw;
-                float4 ends = f.steps[slot + 1];
-                if (t.x >= ends.x + 8.0 && t.x <= ends.z - 7.0 && t.y >= ends.y + 8.0 && t.y <= ends.w - 7.0) \{
-                    k = slot;
-                    break;
+            if ((fx_set & 64) != 0) \{
+                for (int slot = 0; slot < 9; slot += 3) \{
+                    float2 t = in.s.xy * f.steps[slot].xy + f.steps[slot].zw;
+                    float4 ends = f.steps[slot + 1];
+                    if (t.x >= ends.x + 8.0 && t.x <= ends.z - 7.0 && t.y >= ends.y + 8.0 && t.y <= ends.w - 7.0) \{
+                        k = slot;
+                        break;
+                    }
                 }
             }
             float2 place = in.s.xy * f.steps[k].xy + f.steps[k].zw;
@@ -336,41 +573,95 @@ SHADERS := """
             share = seen * 0.25;
         }
         // A sky's light: less of it from below (std.gfx3d.44).
-        float3 lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share);
+        lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share);
         // The surroundings' light from where the surface faces
         // (std.gfx3d.60): extra.x is how much, sky.z their blurriest copy.
-        if (f.extra.x > 0.0 && f.sky.z >= 0.0) \{
+        if ((fx_set & 8) != 0 && f.extra.x > 0.0 && f.sky.z >= 0.0) \{
             float3 soft = around.sample(smooth, n, level(f.sky.z)).rgb;
             if (f.haze.w > 0.5) soft = pow(soft, float3(2.2));
             lit += soft * f.extra.x;
         }
-        float3 added = float3(0.0);
-        float3 mirrored = float3(0.0);
         float shine = in.mat.x;
-        float gloss = in.mat.y;
-        if ((maps & 2) != 0) \{
+        // gfx3d.look_code: a gloss, or -4 - gloss with kept normals.
+        float gloss = in.mat.y < -3.75 ? -4.0 - in.mat.y : in.mat.y;
+        // A material (std.gfx3d.81): mat.x is its metal and mat.y its
+        // roughness as -1 - rough, or -2.5 - rough with kept normals. The
+        // map's green scales the roughness, its blue the metal.
+        if (material) \{
+            metal = shine;
+            coarse = (in.mat.y < -2.25 ? -2.5 : -1.0) - in.mat.y;
+            if ((maps & 2) != 0) \{
+                float4 held = rough_held;
+                coarse *= held.g;
+                metal = saturate(metal * held.b);
+            }
+        } else if ((maps & 2) != 0) \{
             shine *= 1.0 - roughness;
             gloss = 1.0 + (gloss - 1.0) * (1.0 - roughness);
         }
         // Rain (std.gfx3d.49, gfx3d.soaked): sky.y is the wetness.
-        float wet = min(max(f.sky.y, 0.0), 1.0) * min(max(n.y, 0.0), 1.0);
+        wet = (fx_set & 512) != 0 ? min(max(f.sky.y, 0.0), 1.0) * open * min(max(n.y, 0.0), 1.0) : 0.0;
         shine += max(0.5 - shine, 0.0) * wet;
-        gloss += max(48.0 + 464.0 * wet * wet * wet * wet - gloss, 0.0) * wet;
+        gloss += max(48.0 + 464.0 * wet * wet * wet * wet * pool - gloss, 0.0) * wet;
+        // Standing water's shine and gloss (std.gfx3d.82).
+        shine += max(0.9 - shine, 0.0) * puddle;
+        gloss += max(512.0 - gloss, 0.0) * puddle;
+        if (material) \{
+            // gfx3d.soaked_rough; no highlight of the older kind.
+            coarse -= max(coarse - 0.1, 0.0) * wet;
+            coarse -= max(coarse - 0.089, 0.0) * puddle;
+            shine = 0.0;
+            gloss = 1.0;
+        }
+        // gfx3d.material_light without its cosine checks: a = rough squared.
+        float rough_a = max(coarse, 0.089) * max(coarse, 0.089);
         int count = int(f.flags.z);
         // How many of the lamps cast shadows (std.gfx3d.58).
         int casting = int(f.sky.w);
-        if (count > 0 || shine > 0.0) \{
+        if (count > 0 || shine > 0.0 || material) \{
             float3 sight = f.eye.w > 0.0 ? normalize(f.eye.xyz - in.world) : f.eye.xyz;
-            for (int k = 0; k < count; k++) \{
-                float3 to = lamps[k].at.xyz - in.world;
+            float seen_at = max(abs(dot(n, sight)), 0.0001);
+            // With many lamps, only those of the place's cell
+            // (std.gfx3d.87, gfx3d.many_block and many_cell).
+            bool cells = (fx_set & 65536) != 0 && f.lots.x > 0.5;
+            int first = 0;
+            int last = count;
+            if (cells) \{
+                float gx = (in.world.x - many[0].x) * many[0].z;
+                float gz = (in.world.z - many[0].y) * many[0].z;
+                last = 0;
+                if (gx >= 0.0 && gx < 64.0 && gz >= 0.0 && gz < 64.0) \{
+                    float4 cell = many[1 + int(gz) * 64 + int(gx)];
+                    first = int(cell.x);
+                    last = first + int(cell.y);
+                }
+            }
+            for (int j = first; j < last; j++) \{
+                int k = j;
+                Lamp lamp;
+                if (cells) \{
+                    k = int(many[4865 + (j >> 2)][j & 3]);
+                    lamp.at = many[4097 + k * 3];
+                    lamp.color = many[4098 + k * 3];
+                    lamp.cone = many[4099 + k * 3];
+                } else \{
+                    lamp = lamps[k];
+                }
+                float3 to = lamp.at.xyz - in.world;
                 float far = length(to);
-                float reach = lamps[k].at.w;
+                float reach = lamp.at.w;
                 if (far >= reach || far <= 0.0) continue;
                 float3 l = to / far;
                 float facing = dot(n, l);
                 if (facing <= 0.0 && through <= 0.0) continue;
                 float fade = (1.0 - far / reach) * (1.0 - far / reach);
-                if (k < casting && reach > 0.05) \{
+                if ((fx_set & 32768) != 0) \{
+                    // A cone of light (std.gfx3d.86, gfx3d.cone_share).
+                    float within = saturate(lamp.cone.w - dot(l, lamp.cone.xyz));
+                    if (within <= 0.0) continue;
+                    fade *= within * within;
+                }
+                if ((fx_set & 1) != 0 && k < casting && reach > 0.05) \{
                     // The first lamps cast shadows (std.gfx3d.58): the 9 texels
                     // around the place in the lamp's square that faces it
                     // (gfx3d.cube_side, lamp_face_at, lamp_depth, lamp_bias).
@@ -409,54 +700,110 @@ SHADERS := """
                         fade *= seen / 9.0;
                     }
                 }
-                float3 c = lamps[k].color.rgb * fade;
+                float3 c = lamp.color.rgb * fade;
                 if (facing <= 0.0) \{
                     added += c * (-facing * through);
                     continue;
                 }
                 added += c * facing;
-                if (shine > 0.0) \{
+                if (material) \{
+                    float2 both = material_light(rough_a, facing, seen_at, n, l, sight);
+                    tinted += c * both.x;
+                    mirrored += c * both.y;
+                } else if (shine > 0.0) \{
                     float h = dot(n, normalize(l + sight));
                     if (h > 0.0) mirrored += c * shine * pow(h, gloss);
                 }
             }
-            if (shine > 0.0 && sun_facing > 0.0) \{
+            if (material && sun_facing > 0.0) \{
+                // The sun's highlight on a material, as shadowed as its light.
+                float strength = length(in.dir);
+                float2 both = material_light(rough_a, sun_facing, seen_at, n, -in.dir / strength, sight)
+                              * (share * strength);
+                tinted += in.sun * both.x;
+                mirrored += in.sun * both.y;
+            } else if (shine > 0.0 && sun_facing > 0.0) \{
                 float strength = length(in.dir);
                 float h = dot(n, normalize(sight - in.dir / strength));
                 if (h > 0.0) mirrored += in.sun * (shine * share * strength * pow(h, gloss));
             }
-            // The sky's light, mirrored (std.gfx3d.48, gfx3d.sky_mirror).
-            float facing_eye = dot(n, sight);
-            float grazing = 1.0 - min(abs(facing_eye), 1.0);
-            float high_up = min(max(0.5 + (2.0 * facing_eye * n.y - sight.y) * (0.5 + 0.125 * gloss), 0.0), 1.0);
-            float3 seen_sky = in.ambient - f.more.yzw * (1.0 - high_up);
-            if (f.sky.z >= 0.0) \{
-                // Surroundings stand in for the two colors (std.gfx3d.50), at
-                // the copy gfx3d.mirror_level names, in linear light under a grade.
-                float dull = 1.0 - min(max(gloss, 0.0), 64.0) / 64.0;
-                seen_sky = around.sample(smooth, n * (2.0 * facing_eye) - sight, level(dull * dull * f.sky.z)).rgb;
-                if (f.haze.w > 0.5) seen_sky = pow(seen_sky, float3(2.2));
+            // A material mirrors the sky as the gloss nearest its roughness
+            // does (gfx3d.material_gloss).
+            if (material) gloss = clamp(2.0 / (rough_a * rough_a) - 2.0, 0.0, 64.0);
+            if ((fx_set & 128) != 0) \{
+                // The sky's light, mirrored (std.gfx3d.48, gfx3d.sky_mirror).
+                float facing_eye = dot(n, sight);
+                float grazing = 1.0 - min(abs(facing_eye), 1.0);
+                float high_up = min(max(0.5 + (2.0 * facing_eye * n.y - sight.y) * (0.5 + 0.125 * gloss), 0.0), 1.0);
+                float3 seen_sky = in.ambient - f.more.yzw * (1.0 - high_up);
+                if (f.sky.z >= 0.0) \{
+                    // Surroundings stand in for the two colors (std.gfx3d.50), at
+                    // the copy gfx3d.mirror_level names, in linear light under a grade.
+                    float dull = 1.0 - min(max(gloss, 0.0), 64.0) / 64.0;
+                    seen_sky = around.sample(smooth, n * (2.0 * facing_eye) - sight, level(dull * dull * f.sky.z)).rgb;
+                    if (f.haze.w > 0.5) seen_sky = pow(seen_sky, float3(2.2));
+                }
+                if ((fx_set & 8192) != 0 && veil == 0 && f.glass[4].x > 0.0 && facing_eye > 0.0) \{
+                    // What the frame before showed where the mirrored line of
+                    // sight meets it (std.gfx3d.84), in place of the surroundings.
+                    float sharp = material ? 1.0 - smoothstep(0.1, 0.35, coarse) : smoothstep(48.0, 256.0, gloss);
+                    if (sharp > 0.0) \{
+                        // Where the pixel asks first: gfx3d.shaft_start.
+                        int gx = int(in.pos.x);
+                        int gy = int(in.pos.y);
+                        int gm = gx ^ gy;
+                        int turn = ((gm & 1) << 3) | ((gy & 1) << 2) | (gm & 2) | ((gy & 2) >> 1);
+                        float4 found = glass_found(f, was, was_deep, in.world, n * (2.0 * facing_eye) - sight,
+                                                   (float(turn) + 0.5) / 16.0, f.glass[4].x * facing_eye);
+                        if (found.w > 0.0) \{
+                            // A frame kept for reading back has red and blue exchanged.
+                            float3 lit = f.flags.y > 0.5 ? found.zyx : found.xyz;
+                            lit = float3(untoned(lit.x, f.haze.z, f.haze.w), untoned(lit.y, f.haze.z, f.haze.w),
+                                         untoned(lit.z, f.haze.z, f.haze.w));
+                            seen_sky = mix(seen_sky, lit, found.w * sharp);
+                        }
+                    }
+                }
+                if (material) \{
+                    // What it mirrors of its surroundings waits for its color.
+                    around_light = seen_sky * (f.sky.x > 0.0 ? f.sky.x : 1.0);
+                    around_at = abs(facing_eye);
+                } else \{
+                    mirrored += seen_sky
+                                * (f.sky.x * shine * (0.25 + 0.75 * grazing * grazing * grazing * grazing * grazing));
+                }
             }
-            mirrored += seen_sky
-                        * (f.sky.x * shine * (0.25 + 0.75 * grazing * grazing * grazing * grazing * grazing));
+        }
         }
         float3 base = in.color.rgb * sampled.rgb * in.tint;
-        /*PAINT*/
-        float left = 1.0 - 0.3 * wet;
+        if (!hole) \{ /*PAINT*/ }
+        float left = (1.0 - 0.3 * wet) * (1.0 - 0.1 * puddle);
         float3 given = glows.sample(smooth_glows, in.uv).rgb;
         if ((maps & 4) == 0) given = float3(0.0);
         // After every sample: a discarded pixel takes no part in derivatives.
-        // A cut-out's edge (std.gfx3d.47): how much of the pixel is inside, 0.5
-        // where the alpha crosses the cutoff and all or none a pixel to either
-        // side. A solid item's pipeline turns it into samples; flags.w is 2 there.
-        float inside = saturate((sampled.a - cut) / max(fwidth(sampled.a), 1.0e-6) + 0.5);
-        bool solid = f.flags.w > 1.5;
-        if (solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut)) discard_fragment();
+        if (hole) discard_fragment();
+        float3 lead = base;
+        if (material) \{
+            // What it mirrors head on: 0.04 of the light, its own color as a
+            // metal, which has no color of its own under the light.
+            lead = mix(float3(0.04), base, metal);
+            mirrored += lead * tinted + around_light * material_around(coarse, around_at, lead);
+            left *= 1.0 - metal;
+        }
         float3 done = saturate(base * left * (lit + added) + mirrored + given);
         // Grade (std.gfx3d.39): haze.z is the exposure, haze.w the tone, 0 for
         // none, 1 clamp, 2 Reinhard, 3 filmic.
-        if (f.haze.w > 0.5) \{
-            float3 v = (pow(base, float3(2.2)) * left * (lit + added) + mirrored + pow(given, float3(2.2)))
+        if ((fx_set & 16) != 0 && f.haze.w > 0.5) \{
+            float3 deep_base = pow(base, float3(2.2));
+            float3 mirrors = mirrored;
+            if (material) \{
+                // In linear light what it mirrors head on is worked out again.
+                float3 deep_lead = mix(float3(0.04), deep_base, metal);
+                mirrors += deep_lead * tinted - lead * tinted
+                           + around_light * (material_around(coarse, around_at, deep_lead)
+                                             - material_around(coarse, around_at, lead));
+            }
+            float3 v = (deep_base * left * (lit + added) + mirrors + pow(given, float3(2.2)))
                        * f.haze.z;
             if (f.haze.w > 2.5)
                 v = (v * (v * 2.51 + 0.03)) / (v * (v * 2.43 + 0.59) + 0.14);
@@ -465,7 +812,7 @@ SHADERS := """
             done = pow(saturate(v), float3(1.0 / 2.2));
         }
         // Fog (std.gfx3d.38): fog is (color, start), haze (density, falloff).
-        if (f.haze.x > 0.0 && f.eye.w > 0.0) \{
+        if ((fx_set & 32) != 0 && f.haze.x > 0.0 && f.eye.w > 0.0) \{
             float far = max(length(f.eye.xyz - in.world) - f.fog.w, 0.0);
             float thick = f.haze.x * exp(-f.haze.y * max(in.world.y, 0.0));
             // A veil that adds its light fades in fog, towards no color.
@@ -1046,6 +1393,109 @@ SHADERS := """
         }
         return float4(air, reached);
     }
+    // Whether a lamp's light reaches p (std.gfx3d.88, gfx3d.lamp_open): one
+    // texel of the square of lamp k that faces p.
+    static float lamp_open(depth2d<float> map, int casting, int k, float3 lamp, float reach, float3 p) \{
+        float3 d = p - lamp;
+        float3 a = float3(abs(d.x), abs(d.y), abs(d.z));
+        float deep = max(a.x, max(a.y, a.z));
+        if (deep <= 0.05 || reach <= 0.05) return 1.0;
+        int face;
+        float2 st;
+        if (a.x >= a.y && a.x >= a.z) \{
+            face = d.x > 0.0 ? 0 : 1;
+            st = float2(d.x > 0.0 ? -d.z : d.z, -d.y);
+        } else if (a.y >= a.z) \{
+            face = d.y > 0.0 ? 2 : 3;
+            st = float2(d.x, d.y > 0.0 ? d.z : -d.z);
+        } else \{
+            face = d.z > 0.0 ? 4 : 5;
+            st = float2(d.z > 0.0 ? d.x : -d.x, -d.y);
+        }
+        st = 0.5 + 0.5 * st / deep;
+        int side = casting <= 2 ? 256 : 170;
+        int across = 1024 / side;
+        int square = k * 6 + face;
+        int left = 1024 + (square % across) * side;
+        int top = 1024 + (square / across) * side;
+        int x = clamp(int(st.x * float(side)), 0, side - 1);
+        int y = clamp(int(st.y * float(side)), 0, side - 1);
+        float bias = 2.0 * deep / float(side) + 0.01;
+        float near = reach / (reach - 0.05) * (1.0 - 0.05 / max(deep - bias, 0.05));
+        return near <= map.read(uint2(left + x, top + y)) ? 1.0 : 0.0;
+    }
+    // halo_f for a scene with a lamp whose halo is marched (std.gfx3d.88,
+    // gfx3d.halo_march): one that casts shadows or is a cone. The line within
+    // the lamp's reach is cut into 8 pieces of the same angle around the
+    // lamp; each gives its part of halo_f's sum, times whether the lamp's
+    // light reaches a place in it and the cone's share there.
+    fragment float4 halo_march_f(float4 pos [[position]], constant Air& a [[buffer(0)]],
+                                 constant Frame& f [[buffer(1)]],
+                                 constant Lamp* lamps [[buffer(2)]],
+                                 texture2d<float> deep [[texture(0)]],
+                                 depth2d<float> map [[texture(1)]]) \{
+        int i = int(pos.x);
+        int j = int(pos.y);
+        int x = min(i * 4 + 2, int(a.how.z) - 1);
+        int y = min(j * 4 + 2, int(a.how.w) - 1);
+        float3 p = air_place(a, float2(float(x), float(y)), deep.read(uint2(x, y)).x);
+        float3 way = p - f.eye.xyz;
+        float reached = length(way);
+        float far = max(reached, 1.0e-20);
+        float3 line = way / far;
+        // Where the texel asks first: gfx3d.shaft_start.
+        int m = i ^ j;
+        int order = ((m & 1) << 3) | ((j & 1) << 2) | (m & 2) | ((j & 2) >> 1);
+        float start = (float(order) + 0.5) / 16.0;
+        float3 air = float3(0.0);
+        int count = int(f.flags.z);
+        int casting = int(f.sky.w);
+        for (int k = 0; k < count; k++) \{
+            float halo = lamps[k].color.w;
+            float reach = max(lamps[k].at.w, 1.0e-20);
+            float3 q = lamps[k].at.xyz - f.eye.xyz;
+            float nearest = dot(q, line);
+            float h2 = max(dot(q, q) - nearest * nearest, 0.0);
+            float r2 = reach * reach;
+            if (halo <= 0.0 || h2 >= r2) continue;
+            float core = 0.05 * reach;
+            float w = sqrt(r2 - h2);
+            float from = max(-nearest, -w);
+            float to = min(far - nearest, w);
+            if (to <= from) continue;
+            float wide = max(core, a.last.y * length(q));
+            float hh = sqrt(h2 + wide * wide);
+            float3 cone = lamps[k].cone.xyz;
+            bool coned = dot(cone, cone) > 0.0;
+            bool shadowed = k < casting && reach > 0.05;
+            float sum = 0.0;
+            if (coned || shadowed) \{
+                float first = atan(from / hh);
+                float turn = (atan(to / hh) - first) / 8.0;
+                float t0 = from;
+                for (int s = 0; s < 8; s++) \{
+                    float t1 = hh * tan(first + float(s + 1) * turn);
+                    float part = turn / hh - (t1 - t0) / (r2 + wide * wide);
+                    float3 at = f.eye.xyz + line * (nearest + hh * tan(first + (float(s) + start) * turn));
+                    if (shadowed) part *= lamp_open(map, casting, k, lamps[k].at.xyz, reach, at);
+                    if (coned) \{
+                        float3 l = lamps[k].at.xyz - at;
+                        float len = length(l);
+                        if (len > 0.0) \{
+                            float within = saturate(lamps[k].cone.w - dot(l / len, cone));
+                            part *= within * within;
+                        }
+                    }
+                    sum += part;
+                    t0 = t1;
+                }
+            } else \{
+                sum = (atan(to / hh) - atan(from / hh)) / hh - (to - from) / (r2 + wide * wide);
+            }
+            air += lamps[k].color.rgb * (halo * max(sum, 0.0) * core * 0.31830988);
+        }
+        return float4(air, reached);
+    }
     // Each pixel takes the four texels of the small picture around it, each
     // by how near it lies and how well its distance fits the pixel's own
     // (gfx3d.shaft_fit); blending adds the light to the frame. a.last.x says
@@ -1081,7 +1531,7 @@ SHADERS := """
     }
     """
 
-FRAME_FLOATS := 196
+FRAME_FLOATS := 236
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
@@ -1114,6 +1564,25 @@ struct Coming
     colors int
     skin int
     indices int
+
+## The mesh shader's effects, added up as `gfx3d.EXTRA_*`: all of them, which
+## draws any frame correctly, and those a set of pipelines is told apart by.
+## Cut-outs are not among them: a solid item with no cut-off has its own
+## pipeline already.
+FX_FULL := 131071
+FX_TOLD := 131071 - 256
+
+## The mesh pipelines whose shader has the code of only the effects in `mask`
+## (`gfx3d.Scene.lit_extras`), so that a frame without an effect runs none of
+## its code. `Metal.prepare` makes a set whole; else one pipeline a frame is
+## made from the first frame that asks, and the frame draws with the
+## pipelines of every effect until the set is whole.
+struct LitSet
+    mask int
+    ## Solid with cut-outs, solid whole, see-through, veil; the same four for
+    ## meshes that bend; then four for each shader as `Metal.painted` has
+    ## them. 0 where one is not made yet.
+    pipes List[int]
 
 ## The device, the pipelines, the textures of the last size drawn and the
 ## meshes uploaded so far.
@@ -1172,6 +1641,10 @@ pub struct Metal
     ## The joint matrices of a frame's bent items, and the buffer's size.
     bones int
     bone_bytes int
+    ## The buffer of `gfx3d.many_block` (std.gfx3d.87), 0 before the first
+    ## scene with many lamps, and the lamps it was made for.
+    many int
+    many_for List[gfx3d.PointLight]
     ## The sampler of each of `textures`, one of `samplers` by its anisotropy
     ## 1, 2, 4, 8 or 16 (std.gfx3d.31).
     chosen List[int]
@@ -1181,9 +1654,17 @@ pub struct Metal
     samplers List[int]
     ## What the last frame cost, without its counts (std.gfx3d.29).
     pub timings gfx3d.Timings?
+    ## What leaves out the items hidden behind solid boxes (std.gfx3d.78).
+    pub hider gfx3d.Hider
     ## Each shader's pipelines (std.gfx3d.41): solid, see-through, then the
     ## same two for meshes that bend.
     painted List[List[int]] = []
+    ## Each shader's library, for the pipelines of other sets of effects.
+    paint_libs List[int] = []
+    ## The mesh pipelines built with fewer effects than all (see `LitSet`),
+    ## and the set this frame draws with, -1 for the pipelines above.
+    lit_sets List[LitSet] = []
+    lit_now int = -1
     ## What ambient occlusion needs (std.gfx3d.45): the pipelines that write
     ## the depths, the shares and the frame times the shares, made for the
     ## first frame that asks, and the two pictures between them, of the
@@ -1237,11 +1718,20 @@ pub struct Metal
     smooth_count int = 0
     kept_turn int = -1
     kept_vp gfx3d.Mat4? = none
+    ## The frame before, for a scene that mirrors it (std.gfx3d.84): its
+    ## colors, its depths and the camera matrix it was drawn with.
+    glass int = 0
+    glass_deep int = 0
+    glass_vp gfx3d.Mat4? = none
     ## `Scene.lamps_in_order` of the frame being drawn (std.gfx3d.58).
     lamps_now List[gfx3d.PointLight] = []
     ## Where the items were and what their records held, kept between frames
     ## (`Scene.place`, `Scene.plan_kept`).
     places gfx3d.Places
+    # The frame's items that can be drawn, in drawing order, and those of them in sight: kept, so that a
+    # frame fills them again without growing two lists of a large scene from nothing.
+    order List[int]
+    seen List[int]
     ## `AIL_3D_CLOCKS=1`: a line a frame on standard error with the time of
     ## each step, as the Vulkan renderer prints.
     clocks bool
@@ -1292,6 +1782,9 @@ pub struct Metal
     wipe_pso int = 0
     wipe_depth int = 0
     keeps_lamps bool = true
+    ## Whether a frame may draw with the pipelines of its own set of effects
+    ## (`LitSet`); `AIL_3D_SETS=0` keeps the pipelines of every effect.
+    sets bool = true
     ## A mesh's first three buffers go to the encoder in one call
     ## (`AIL_3D_BIND_RANGE=0`: one call each).
     ranged bool = true
@@ -1465,7 +1958,6 @@ struct Hot
     pipeline int
     buffer int
     buffers int
-    offset int
     picture int
     sampler int
     draw int
@@ -1475,13 +1967,12 @@ fn hot() Hot
         pipeline: sel("setRenderPipelineState:"),
         buffer: sel("setVertexBuffer:offset:atIndex:"),
         buffers: sel("setVertexBuffers:offsets:withRange:"),
-        offset: sel("setVertexBufferOffset:atIndex:"),
         picture: sel("setFragmentTexture:atIndex:"),
         sampler: sel("setFragmentSamplerState:atIndex:"),
-        draw: sel("drawPrimitives:vertexStart:vertexCount:instanceCount:"),
+        draw: sel("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:"),
     )
 
-## Calls by a selector already looked up, with one to four arguments.
+## Calls by a selector already looked up, with one to five arguments.
 fn send1(o int, s int, a int) int
     unsafe
         objc_msgSend(o, s, a, 0, 0, 0, 0, 0)
@@ -1498,19 +1989,31 @@ fn send4(o int, s int, a int, b int, c int, d int) int
     unsafe
         objc_msgSend(o, s, a, b, c, d, 0, 0)
 
+fn send5(o int, s int, a int, b int, c int, d int, e int) int
+    unsafe
+        objc_msgSend(o, s, a, b, c, d, e, 0)
+
 ## What an encoder already holds, so that a draw hands over only what differs
-## from the draw before it: the texture of each slot (0 for none yet), the mesh
+## from the draw before it: the texture and the sampler of each slot (0 for none yet), the mesh
 ## whose buffers are bound, the mesh whose joints are, and whether the frame's
 ## records are. Draws come sorted by mesh, then pictures.
 struct Bound
     pictures List[int]
+    samplers List[int]
     mesh int
     skin int
     uvs int
     records bool
 
 fn unbound() Bound
-    Bound(pictures: [0 for _ in 0..9], mesh: -1, skin: -1, uvs: -1, records: false)
+    Bound(
+        pictures: [0 for _ in 0..9],
+        samplers: [0 for _ in 0..9],
+        mesh: -1,
+        skin: -1,
+        uvs: -1,
+        records: false,
+    )
 
 fn ns_string(text str) int
     unsafe
@@ -1542,11 +2045,31 @@ pub fn library_source() str
     whole := SHADERS
         .slice(from, to)
         .replace("fragment float4 mesh_f(", "fragment float4 mesh_whole_f(")
+        .replace("if (hole) discard_fragment();", "")
         .replace(
-            "if (solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut)) discard_fragment();",
-            "",
+            "bool hole = solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut);",
+            "bool hole = false;",
         )
     "{SHADERS}\n{whole}"
+
+## The mesh shader `name` of `library` with the code of `effects` alone: the
+## value of its function constant `fx_set`. MTLDataTypeInt is 29.
+fn mesh_function(library int, name str, effects int) int
+    values := msg0(class_of("MTLFunctionConstantValues"), "new")
+    unsafe
+        held := mem.alloc(1, 0)
+        held.write(effects)
+        msg3(values, "setConstantValue:type:atIndex:", address(mem.cast(held, 0.to_u8())), 29, 0)
+        made := msg3(
+            library,
+            "newFunctionWithName:constantValues:error:",
+            ns_string(name),
+            values,
+            0,
+        )
+        mem.free(held)
+        msg0(values, "release")
+        made
 
 fn pipeline(
     device int,
@@ -1557,10 +2080,16 @@ fn pipeline(
     covered bool = false,
     whole bool = false,
     veil bool = false,
+    effects int = 131071,
 ) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
     vf := msg1(library, "newFunctionWithName:", ns_string(vertex))
-    ff := msg1(library, "newFunctionWithName:", ns_string(fragment))
+    ff := if fragment == "mesh_f"
+        or fragment == "mesh_whole_f" then mesh_function(library, fragment, effects) else msg1(
+            library,
+            "newFunctionWithName:",
+            ns_string(fragment),
+        )
     if desc == 0 or vf == 0 or ff == 0
         return MetalError(why: "std.gfx3d.8: cannot load the shader `{vertex}`")
     msg1(desc, "setVertexFunction:", vf)
@@ -1776,18 +2305,24 @@ pub fn open() Metal ! MetalError
         instance_bytes: 0,
         bones: 0,
         bone_bytes: 0,
+        many: 0,
+        many_for: [],
         chosen: [],
         slices: Map[int, List[int]](),
         samplers: [sampler(device, n) for n in [1, 2, 4, 8, 16]],
         timings: none,
+        hider: gfx3d.hider(),
         hot: hot(),
         spare: pool(),
         time_from: msg0(ns_string("GPUStartTime"), "retain"),
         time_to: msg0(ns_string("GPUEndTime"), "retain"),
         places: gfx3d.Places(),
+        order: [],
+        seen: [],
         lamp_keep: gfx3d.LampKeep(),
         clocks: (env.get("AIL_3D_CLOCKS") else "") != "",
         keeps_lamps: (env.get("AIL_3D_LAMP_KEEP") else "") != "0",
+        sets: (env.get("AIL_3D_SETS") else "") != "0",
         ranged: (env.get("AIL_3D_BIND_RANGE") else "") != "0",
         tiles: tile_memory(device),
         enlarges: metalfx(device),
@@ -2037,9 +2572,19 @@ fn Metal.resize(mut self, w int, h int) ! MetalError
     ]
         .concat(self.glows)
         .concat(self.kept)
-        .concat([self.kept_deep, self.graded, self.lensed, self.streaks])
+        .concat([
+            self.kept_deep,
+            self.graded,
+            self.lensed,
+            self.streaks,
+            self.glass,
+            self.glass_deep,
+        ])
         if old != 0
             msg0(old, "release")
+    self.glass = 0
+    self.glass_deep = 0
+    self.glass_vp = none
     self.kept = []
     self.kept_deep = 0
     self.graded = 0
@@ -2098,11 +2643,9 @@ fn Metal.frame_pair(mut self, keep_color bool, keep_depth bool)(int, int) ! Meta
 ## Copies `data` to the address `at` in one call (a loop of pointer writes made
 ## a frame that handed over a mesh or a picture take three to five frames' time).
 fn copy_bytes(at int, data List[u8])
-    if data.len() == 0
-        return
-    held := bytes.from_list(data)
     unsafe
-        _ := memcpy(at, gpu_vec_addr(held), held.len())
+        # Straight from the list (std.mem.2): no copy of it is made first.
+        mem.copy(ptr_of(at), data)
 
 ## Writes `values` to `dst` as 32-bit floats. The block must hold four bytes for each.
 fn put_floats(dst *u8, values List[float])
@@ -2449,7 +2992,11 @@ fn Metal.pictured(self, enc int, mut bound Bound, slot int, at int)
     if bound.pictures[slot] != tex
         bound.pictures[slot] = tex
         send2(enc, self.hot.picture, tex, slot)
-        send2(enc, self.hot.sampler, self.chosen[at], slot - 1)
+    # Most pictures share one sampler: it stays where the draw before put it.
+    how := self.chosen[at]
+    if bound.samplers[slot] != how
+        bound.samplers[slot] = how
+        send2(enc, self.hot.sampler, how, slot - 1)
 
 ## Gives `enc` the texture `tex` at `slot`, which has no sampler of its own.
 fn Metal.plain(self, enc int, mut bound Bound, slot int, tex int)
@@ -2457,14 +3004,12 @@ fn Metal.plain(self, enc int, mut bound Bound, slot int, tex int)
         bound.pictures[slot] = tex
         send2(enc, self.hot.picture, tex, slot)
 
-## Gives `enc` the frame's records from `first` on: the buffer once, then only
-## where in it.
-fn Metal.recorded(self, enc int, mut bound Bound, first int)
-    if bound.records
-        send2(enc, self.hot.offset, first * gfx3d.INSTANCE_BYTES, 5)
-    else
+## Gives `enc` the frame's records, once. A draw says where its own start
+## with its base instance, which the shaders' instance number includes.
+fn Metal.recorded(self, enc int, mut bound Bound)
+    if not bound.records
         bound.records = true
-        send3(enc, self.hot.buffer, self.instances, first * gfx3d.INSTANCE_BYTES, 5)
+        send3(enc, self.hot.buffer, self.instances, 0, 5)
 
 ## The sampler of a texture of `anisotropy`.
 fn Metal.sampler_for(self, anisotropy int) int
@@ -2569,8 +3114,10 @@ fn lamp_values(points List[gfx3d.PointLight]) List[float]
             (lamp.color % 256).to_float() / 255.0 * k,
             lamp.haloed(),
         ])
+        # Its cone (std.gfx3d.86).
+        out.extend(lamp.cone())
     if out.len() == 0
-        out = [0.0 for _ in 0..8]
+        out = [0.0 for _ in 0..12]
     out
 
 ## The `Frame` of a draw with `alpha`; `lm` is the light's matrix when there are
@@ -2585,6 +3132,7 @@ fn frame_values(
     last float = -1.0,
     vp gfx3d.Mat4? = none,
     eye float = 1.0,
+    glass List[float] = [],
 ) List[float]
     mut block := List[float]()
     block.extend((vp else scene.camera.view_proj).m)
@@ -2625,12 +3173,24 @@ fn frame_values(
         last,
         scene.lamp_shadows().to_float(),
     ])
-    # How much the surroundings light surfaces (std.gfx3d.60).
-    block.extend([scene.light.bounce.max(0.0), 0.0, 0.0, 0.0])
+    # How much the surroundings light surfaces (std.gfx3d.60), and the
+    # puddles (std.gfx3d.82).
+    under_water, per := scene.puddle_block()
+    block.extend([scene.light.bounce.max(0.0), under_water, per, 0.0])
     # Shafts of light (std.gfx3d.62), for their own shader.
     block.extend(gfx3d.shaft_block(scene, lm))
     # The veils' fades (std.gfx3d.68).
     block.extend(scene.veil_block())
+    # Where the frame before is, for mirroring it (std.gfx3d.84); a reach of
+    # 0 without one.
+    if glass.len() == 24
+        block.extend(glass)
+    else
+        block.extend([0.0 for _ in 0..24])
+    # Where the rain's square of the shadow map lies (std.gfx3d.85).
+    block.extend(gfx3d.rain_slot(scene.rain_square(), flip: true))
+    # Whether the lamps are found by cells (std.gfx3d.87).
+    block.extend([if scene.many() then 1.0 else 0.0, 0.0, 0.0, 0.0])
     block
 
 ## Copies the frame's instance records to a buffer the GPU reads.
@@ -2666,12 +3226,108 @@ pub fn Metal.add_shader(mut self, code List[int]) ! MetalError
         mem.free(err)
         if library == 0
             return MetalError(why: "std.gfx3d.41: {why}")
+    self.paint_libs.push(library)
     self.painted.push([
         pipeline(self.device, library, "mesh_v", "mesh_f", false, covered: true)?,
         pipeline(self.device, library, "mesh_v", "mesh_f", true)?,
         pipeline(self.device, library, "mesh_bent_v", "mesh_f", false, covered: true)?,
         pipeline(self.device, library, "mesh_bent_v", "mesh_f", true)?,
     ])
+
+## Where in `lit_sets` the set of `mask` is, added empty when it is new.
+fn Metal.lit_set(mut self, mask int) int
+    for i in 0..self.lit_sets.len()
+        if self.lit_sets[i].mask == mask
+            return i
+    self.lit_sets.push(LitSet(mask: mask, pipes: []))
+    self.lit_sets.len() - 1
+
+## The pipeline at `slot` of a `LitSet` of `mask`.
+fn Metal.lit_pipe(self, mask int, slot int) int ! MetalError
+    if slot < 8
+        vertex := if slot >= 4 then "mesh_bent_v" else "mesh_v"
+        part := slot % 4
+        if part == 0
+            return pipeline(
+                self.device,
+                self.library,
+                vertex,
+                "mesh_f",
+                false,
+                covered: true,
+                effects: mask,
+            )
+        if part == 1
+            return pipeline(
+                self.device,
+                self.library,
+                vertex,
+                "mesh_whole_f",
+                false,
+                whole: true,
+                effects: mask,
+            )
+        return pipeline(
+            self.device,
+            self.library,
+            vertex,
+            "mesh_f",
+            true,
+            veil: part == 3,
+            effects: mask,
+        )
+    part := (slot - 8) % 4
+    pipeline(
+        self.device,
+        self.paint_libs[(slot - 8) / 4],
+        if part >= 2 then "mesh_bent_v" else "mesh_v",
+        "mesh_f",
+        part % 2 == 1,
+        covered: part % 2 == 0,
+        effects: mask,
+    )
+
+## Makes up to `most` of the pipelines the set `at` still lacks, and says
+## whether it is whole. Those for meshes that bend wait for the first bent
+## frame, as the pipelines of every effect do.
+fn Metal.build_lit(mut self, at int, most int) bool ! MetalError
+    mask := self.lit_sets[at].mask
+    total := 8 + 4 * self.paint_libs.len()
+    while self.lit_sets[at].pipes.len() < total
+        self.lit_sets[at].pipes.push(0)
+    mut left := most
+    for n in 0..total
+        if self.lit_sets[at].pipes[n] != 0 or (n >= 4 and n < 8 and self.bent_pso == 0)
+            continue
+        if left <= 0
+            return false
+        made := self.lit_pipe(mask, n)?
+        self.lit_sets[at].pipes[n] = made
+        left -= 1
+    true
+
+## Chooses the mesh pipelines for `scene`: those with the code of just the
+## effects it uses once they are all made, one a frame; until then those of
+## every effect, which draw the same picture.
+fn Metal.choose_lit(mut self, scene gfx3d.Scene) ! MetalError
+    self.lit_now = -1
+    mask := scene.lit_extras() & FX_TOLD
+    if mask == FX_TOLD or not self.sets
+        return
+    at := self.lit_set(mask)
+    if self.build_lit(at, 1)?
+        self.lit_now = at
+
+## Makes now what the first `w` by `h` frame of `scene` would make: the
+## frame's pictures and the mesh pipelines for the set of effects it uses, so
+## that no frame waits for them (std.gfx3d.63).
+pub fn Metal.prepare(mut self, scene gfx3d.Scene, w int, h int) ! MetalError
+    if w <= 0 or h <= 0
+        return MetalError(why: "a picture needs a positive size")
+    self.resize(w, h)?
+    mask := scene.lit_extras() & FX_TOLD
+    if mask != FX_TOLD
+        _ := self.build_lit(self.lit_set(mask), 1000000)?
 
 ## The source of the mesh shaders in which the shader with `code` gives the
 ## surface its color.
@@ -2889,31 +3545,38 @@ fn Metal.encode_map(
             msg1(enc, "setScissorRect:", address(mem.cast(inner, 0.to_u8())))
             put_floats(f, frame_values(scene, part.matrix, false, 1.0, slots))
             msg3(enc, "setVertexBytes:length:atIndex:", address(f), FRAME_FLOATS * 4, 3)
-            for run in (if part.lamp < 0 then plan.map else plan.lamps[part.lamp])
-                item := scene.items[run.item]
-                mesh := self.loaded[item.mesh]
-                holes := item.cutoff > 0.0
+            # By number and in place, as in `run`: a list picked by `if` was
+            # a copy of the part's runs.
+            runs := if part.lamp < 0 then plan.map.len() else plan.lamps[part.lamp].len()
+            for q in 0..runs
+                mut run := gfx3d.Run(item: 0, first: 0, count: 0)
+                if part.lamp < 0
+                    run = plan.map[q]
+                else
+                    run = plan.lamps[part.lamp][q]
+                on := scene.items[run.item].mesh
+                holes := scene.items[run.item].cutoff > 0.0
                 mut chosen := if holes then self.map_cut_pso else self.map_pso
                 if run.bends
                     chosen = if holes then self.bent_map_cut_pso else self.bent_map_pso
-                    if bound.skin != item.mesh
-                        bound.skin = item.mesh
-                        send3(enc, self.hot.buffer, mesh.skin, 0, 6)
+                    if bound.skin != on
+                        bound.skin = on
+                        send3(enc, self.hot.buffer, self.loaded[on].skin, 0, 6)
                         send3(enc, self.hot.buffer, self.bones, 0, 7)
                 if chosen != current
                     current = chosen
                     send1(enc, self.hot.pipeline, current)
                 if holes
-                    self.pictured(enc, mut bound, 1, self.place_of(item.texture))
-                    if bound.uvs != item.mesh
-                        bound.uvs = item.mesh
-                        send3(enc, self.hot.buffer, mesh.uvs, 0, 4)
-                if bound.mesh != item.mesh
-                    bound.mesh = item.mesh
-                    send3(enc, self.hot.buffer, mesh.positions, 0, 0)
-                    send3(enc, self.hot.buffer, mesh.indices, 0, 2)
-                self.recorded(enc, mut bound, run.first)
-                send4(enc, self.hot.draw, 3, 0, mesh.count, run.count)
+                    self.pictured(enc, mut bound, 1, self.place_of(scene.items[run.item].texture))
+                    if bound.uvs != on
+                        bound.uvs = on
+                        send3(enc, self.hot.buffer, self.loaded[on].uvs, 0, 4)
+                if bound.mesh != on
+                    bound.mesh = on
+                    send3(enc, self.hot.buffer, self.loaded[on].positions, 0, 0)
+                    send3(enc, self.hot.buffer, self.loaded[on].indices, 0, 2)
+                self.recorded(enc, mut bound)
+                send5(enc, self.hot.draw, 3, 0, self.loaded[on].count, run.count, run.first)
         pool_give(self.spare, mem.cast(inner, 0.to_u8()), 4 * 8)
         pool_give(self.spare, port, 48)
         pool_give(self.spare, f, FRAME_FLOATS * 4)
@@ -3023,12 +3686,16 @@ fn Metal.hold_air(mut self) ! MetalError
             return MetalError(why: "std.gfx3d.8: cannot make a {self.w}x{self.h} frame")
 
 ## Makes what the halos need and the frame does not have yet.
-fn Metal.hold_haze(mut self) ! MetalError
+## With `marched`, also the pipeline for halos that are marched
+## (std.gfx3d.88).
+fn Metal.hold_haze(mut self, marched bool = false) ! MetalError
     if self.haze_psos.len() == 0
         self.haze_psos = [
             flat_pipeline(self.device, self.library, "halo_f", 115, 1, 0)?,
             flat_pipeline(self.device, self.library, "halo_add_f", PIXEL_FORMAT, 4, 2, main: true)?,
         ]
+    if marched and self.haze_psos.len() == 2
+        self.haze_psos.push(flat_pipeline(self.device, self.library, "halo_march_f", 115, 1, 0)?)
     if self.haze == 0
         qw := (self.w + gfx3d.SHAFT_SHRINK - 1) / gfx3d.SHAFT_SHRINK
         qh := (self.h + gfx3d.SHAFT_SHRINK - 1) / gfx3d.SHAFT_SHRINK
@@ -3283,7 +3950,13 @@ fn Metal.encode_haze(self, command int, block List[float], frame int, swap bool,
         msg1(first, "setLoadAction:", 0)
         msg1(first, "setStoreAction:", 1)
         enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
-        msg1(enc, "setRenderPipelineState:", self.haze_psos[0])
+        # Halos of lamps that cast shadows or are cones are marched, through
+        # the shadow map (std.gfx3d.88).
+        if self.haze_psos.len() > 2 and scene.halo_marches()
+            msg1(enc, "setRenderPipelineState:", self.haze_psos[2])
+            msg2(enc, "setFragmentTexture:atIndex:", self.map, 1)
+        else
+            msg1(enc, "setRenderPipelineState:", self.haze_psos[0])
         msg2(enc, "setFragmentTexture:atIndex:", self.deep, 0)
         msg3(enc, "setFragmentBytes:length:atIndex:", address(held), values.len() * 4, 0)
         msg3(enc, "setFragmentBytes:length:atIndex:", frame, FRAME_FLOATS * 4, 1)
@@ -3387,12 +4060,58 @@ fn Metal.start_main(self, enc int, scene gfx3d.Scene)
         if self.deep != 0 then self.deep else self.textures[0],
         9,
     )
+    # The frame before and its depths (std.gfx3d.84), or anything.
+    msg2(
+        enc,
+        "setFragmentTexture:atIndex:",
+        if self.glass != 0 then self.glass else self.textures[0],
+        10,
+    )
+    msg2(
+        enc,
+        "setFragmentTexture:atIndex:",
+        if self.glass_deep != 0 then self.glass_deep else self.textures[0],
+        11,
+    )
     values := lamp_values(self.lamps_now)
     unsafe
         lamp_block := pool_take(self.spare, values.len() * 4)
         put_floats(lamp_block, values)
         msg3(enc, "setFragmentBytes:length:atIndex:", address(lamp_block), values.len() * 4, 1)
+        # The cells of many lamps (std.gfx3d.87); without them the shader
+        # does not read what is here.
+        if scene.many() and self.many != 0
+            msg3(enc, "setFragmentBuffer:offset:atIndex:", self.many, 0, 2)
+        else
+            msg3(enc, "setFragmentBytes:length:atIndex:", address(lamp_block), values.len() * 4, 2)
         pool_give(self.spare, lamp_block, values.len() * 4)
+
+## Hands the GPU `gfx3d.many_block` of the frame's lamps, when they are not
+## the lamps it has (std.gfx3d.87).
+fn Metal.hold_many(mut self, most int)
+    # The lamps that count: a scene's first `most` (`Scene.lamp_limit`).
+    # Compared where they are: the list is copied only when the block is
+    # made again, not in every frame.
+    count := if self.lamps_now.len() > most then most else self.lamps_now.len()
+    if self.many != 0 and self.many_for.len() == count
+        mut same := true
+        for i in 0..count
+            if self.many_for[i] != self.lamps_now[i]
+                same = false
+                break
+        if same
+            return
+    if self.many == 0
+        # MTLResourceStorageModeShared is 0.
+        self.many = msg2(self.device, "newBufferWithLength:options:", gfx3d.MANY_FOURS * 16, 0)
+        if self.many == 0
+            return
+    counted := self.lamps_now.slice(0, count)
+    # One push of the whole block: a lamp that moves makes it every frame.
+    mut packed := List[u8]()
+    packed.push_f32s_le([v.to_f32() for v in gfx3d.many_block(counted)])
+    copy_bytes(msg0(self.many, "contents"), packed)
+    self.many_for = counted
 
 ## The frame's main pass again after ambient occlusion and the shafts of
 ## light, which read the frame's block at `frame`: the color and depth
@@ -3566,6 +4285,42 @@ pub fn Metal.draw_shared(
             return err
         objc_autoreleasePoolPop(frame_pool)
 
+## Fills `order` with the items of `scene` this device can draw, in
+## `Scene.draw_order`'s order: the solid ones as they come, then the see-through
+## ones from the farthest. Written in place: no new list a frame.
+fn Metal.fill_order(mut self, scene gfx3d.Scene)
+    known := self.loaded.len()
+    pictures := self.textures.len() - 1
+    had := self.order.len()
+    mut q := 0
+    mut clear := List[int]()
+    for n in 0..scene.items.len()
+        on := scene.items[n].mesh
+        if on < 0 or on >= known or scene.items[n].alpha <= 0.0
+            continue
+        if self.loaded[on].count <= 0
+            continue
+        if self.pictures_late and not scene.items[n].pictured(pictures)
+            continue
+        if scene.items[n].clear()
+            clear.push(n)
+            continue
+        if q >= had
+            self.order.push(n)
+        else
+            self.order[q] = n
+        q += 1
+    if clear.len() > 0
+        clear.sort(by: |i| 0.0 - scene.camera.depth_of(scene.items[i].at))
+        for w in 0..clear.len()
+            if q >= had
+                self.order.push(clear[w])
+            else
+                self.order[q] = clear[w]
+            q += 1
+    while self.order.len() > q
+        _ := self.order.pop()
+
 ## One frame: resolved into `target`, or, when that is 0, into the Metal's own
 ## texture and read back to `dst`.
 fn Metal.run(
@@ -3624,7 +4379,14 @@ fn Metal.run(
     streak := scene.motion_block(self.moved_vp, w, h)
     if scene.motion != none
         self.moved_vp = scene.camera.view_proj
-    after := settling or look != none or adapt != none or lens != none or streak != none
+    # A frame kept for the next to mirror (std.gfx3d.84) is copied from there.
+    mirroring := scene.mirror_frame != none
+    after := settling
+        or look != none
+        or adapt != none
+        or lens != none
+        or streak != none
+        or mirroring
     # An enlarged frame (std.gfx3d.65) is resolved into the small picture.
     resolve := if after then self.resolved elif enlarge then self.small elif target
         != 0 then target else self.resolved
@@ -3637,10 +4399,14 @@ fn Metal.run(
     hazy := scene.halo_pass(w, h) != none
     # The veils that fade where they meet a surface read the depths too
     # (std.gfx3d.68).
-    mut owed := scene.occlusion_block(
-        w,
-        h,
-    ) != none or aired or hazy or scene.veils_meet() or settling or lens != none or streak != none
+    mut owed := scene.occlusion_block(w, h) != none
+        or aired
+        or hazy
+        or scene.veils_meet()
+        or settling
+        or lens != none
+        or streak != none
+        or mirroring
     if streak != none
         self.hold_motion()?
     if lens != none
@@ -3661,7 +4427,7 @@ fn Metal.run(
     if aired
         self.hold_air()?
     if hazy
-        self.hold_haze()?
+        self.hold_haze(marched: scene.halo_marches())?
     if owed
         self.hold_creases(half: scene.occlusion_half())?
         msg1(first, "setStoreAction:", 1)
@@ -3672,13 +4438,7 @@ fn Metal.run(
         msg1(first, "setStoreAction:", 2)
     command := msg0(self.queue, "commandBuffer")
     c0 := time.mono_ns()
-    drawable := [
-        n
-        for n in scene.draw_order() if scene.items[n].mesh >= 0
-            and scene.items[n].mesh < self.loaded.len()
-            and self.loaded[scene.items[n].mesh].count > 0
-            and (not self.pictures_late or scene.items[n].pictured(self.textures.len() - 1))
-    ]
+    self.fill_order(scene)
     # Where the frame's items are, worked out once for its shadow map, its
     # culling and its records.
     boxes := [(mesh.low, mesh.high) for mesh in self.loaded]
@@ -3691,16 +4451,17 @@ fn Metal.run(
         scene.reach(mut self.places, meshes)
     spans := if shadows then self.places.reach else none
     c1 := time.mono_ns()
-    mut seen := List[int]()
-    sight := scene.camera.sight()
-    for n in drawable
-        if self.places.seen(n, sight)
-            seen.push(n)
-    casters := scene.casters(drawable, boxes, bent, placed: self.places, spans: spans)
+    self.seen.clear()
+    self.places.seen_into(mut self.seen, self.order, scene.camera.sight())
+    # Shadows are planned from `self.order`: a hidden item still casts one.
+    self.hider.hide(scene, mut self.seen, self.places, meshes)
+    casters := scene.casters(self.order, boxes, bent, placed: self.places, spans: spans)
     self.lamps_now = scene.lamps_in_order()
     if shadows and self.keeps_lamps
         # A lamp that still casts keeps its squares of the map.
         self.lamps_now = self.lamp_keep.settled(self.lamps_now, scene.lamp_shadows())
+    if scene.many()
+        self.hold_many(scene.lamp_limit())
     # A lamp's squares of the shadow map are kept while nothing changes
     # within its reach (std.gfx3d.58).
     mut lamps_held := List[bool]()
@@ -3708,7 +4469,7 @@ fn Metal.run(
         lamps_held = scene.held_lamps(
             mut self.lamp_keep,
             self.places,
-            drawable,
+            self.order,
             self.lamps_now,
             self.loaded.len(),
             drew: self.map != 0,
@@ -3720,8 +4481,8 @@ fn Metal.run(
     self.lamps_kept = lamps_held.count(|h| h)
     plan := scene.plan_kept(
         mut self.places,
-        drawable,
-        seen,
+        self.order,
+        self.seen,
         [mesh.joints for mesh in self.loaded],
         casters,
         ordered: self.lamps_now,
@@ -3730,6 +4491,7 @@ fn Metal.run(
     c2 := time.mono_ns()
     self.hold_records(plan.records)?
     self.hold_bones(plan.joints)?
+    self.choose_lit(scene)?
     records, groups := scene.sparks()
     self.hold_sparks(records)?
     c3 := time.mono_ns()
@@ -3758,6 +4520,7 @@ fn Metal.run(
     shaken := scene.shaken(self.smooth_count, self.w, self.h)
     if scene.smoothing != none
         self.smooth_count += 1
+    mirror := scene.mirror_block(self.glass_vp, self.w, self.h) else []
     unsafe
         f := pool_take(self.spare, FRAME_FLOATS * 4)
         ptr := address(f)
@@ -3785,10 +4548,13 @@ fn Metal.run(
         # starts, not for every draw.
         mut written := -1.0
         mut bound := unbound()
-        for run in plan.main
-            item := scene.items[run.item]
-            mesh := self.loaded[item.mesh]
-            if item.clear() and not blending
+        # By number, and the item's and the mesh's fields read in place: a
+        # copy of the item, with its pose, and of the mesh's record for every
+        # draw were two blocks each for the collector.
+        for q in 0..plan.main.len()
+            run := plan.main[q]
+            on := scene.items[run.item].mesh
+            if scene.items[run.item].clear() and not blending
                 blending = true
                 if owed
                     owed = false
@@ -3811,22 +4577,36 @@ fn Metal.run(
                 # Front faces only: cull back 2.
                 msg1(enc, "setCullMode:", 2)
             # A solid item with no cut-off throws no pixel away.
-            whole := not blending and item.cutoff <= 0.0
+            whole := not blending and scene.items[run.item].cutoff <= 0.0
             mut chosen := if blending then self.clear_pso elif whole then self.whole_pso else self.mesh_pso
             if run.bends
                 chosen = if blending then self.bent_clear_pso elif whole then self.bent_whole_pso else self.bent_pso
-                if bound.skin != item.mesh
-                    bound.skin = item.mesh
-                    send3(enc, self.hot.buffer, mesh.skin, 0, 6)
+                if bound.skin != on
+                    bound.skin = on
+                    send3(enc, self.hot.buffer, self.loaded[on].skin, 0, 6)
                     send3(enc, self.hot.buffer, self.bones, 0, 7)
-            if at := item.shader
+            if at := scene.items[run.item].shader
                 if at < self.painted.len()
                     chosen = self.painted[at][(if run.bends then 2 else 0) + (if blending then 1 else 0)]
             # A veil shows both sides (std.gfx3d.68): cull none is 0.
             at_veil := if run.bends then 1 else 0
-            veiled := item.veil != none and at_veil < self.veil_psos.len()
+            veiled := scene.items[run.item].veil != none and at_veil < self.veil_psos.len()
             if veiled
                 chosen = self.veil_psos[at_veil]
+            if self.lit_now >= 0
+                # The same pipeline of the set built for this scene's effects.
+                mut slot := (if run.bends then 4 else 0)
+                    + (if veiled then 3 elif blending then 2 elif whole then 1 else 0)
+                if not veiled
+                    if at := scene.items[run.item].shader
+                        if at < self.painted.len()
+                            slot = 8
+                                + 4 * at
+                                + (if run.bends then 2 else 0)
+                                + (if blending then 1 else 0)
+                if slot < self.lit_sets[self.lit_now].pipes.len()
+                    and self.lit_sets[self.lit_now].pipes[slot] != 0
+                    chosen = self.lit_sets[self.lit_now].pipes[slot]
             if blending and veiled != unculled
                 unculled = veiled
                 msg1(enc, "setCullMode:", if veiled then 0 else 2)
@@ -3836,27 +4616,27 @@ fn Metal.run(
             # A ground of layers (std.gfx3d.34) has them and their weights in
             # the first two slots and its other three in slots 5 to 7, which
             # hold the white picture otherwise.
-            mut one := self.place_of(item.texture)
-            mut two := self.place_of(item.normals)
+            mut one := self.place_of(scene.items[run.item].texture)
+            mut two := self.place_of(scene.items[run.item].normals)
             mut five := self.textures[0]
             mut six := five
             mut seven := five
-            if t := item.layers
+            if t := scene.items[run.item].layers
                 one = self.place_of(t)
-                two = self.place_of(item.weights)
+                two = self.place_of(scene.items[run.item].weights)
                 if held := self.slices.get(t + 1)
                     five = held[0]
                     six = held[1]
                     seven = held[2]
             self.pictured(enc, mut bound, 1, one)
             self.pictured(enc, mut bound, 2, two)
-            self.pictured(enc, mut bound, 3, self.place_of(item.roughness))
-            self.pictured(enc, mut bound, 4, self.place_of(item.emissive))
+            self.pictured(enc, mut bound, 3, self.place_of(scene.items[run.item].roughness))
+            self.pictured(enc, mut bound, 4, self.place_of(scene.items[run.item].emissive))
             self.plain(enc, mut bound, 5, five)
             self.plain(enc, mut bound, 6, six)
             self.plain(enc, mut bound, 7, seven)
-            self.plain(enc, mut bound, 8, if item.backdrop then behind else around)
-            alpha := if blending then item.alpha.min(1.0) else 2.0
+            self.plain(enc, mut bound, 8, if scene.items[run.item].backdrop then behind else around)
+            alpha := if blending then scene.items[run.item].alpha.min(1.0) else 2.0
             if alpha != written
                 written = alpha
                 put_floats(f, frame_values(
@@ -3868,26 +4648,27 @@ fn Metal.run(
                     last: last_copy,
                     vp: shaken,
                     eye: self.eye_used,
+                    glass: mirror,
                 ))
                 msg3(enc, "setVertexBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 3)
                 msg3(enc, "setFragmentBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 0)
-            if bound.mesh != item.mesh
-                bound.mesh = item.mesh
+            if bound.mesh != on
+                bound.mesh = on
                 if self.ranged
-                    trio.offset(0).write(mesh.positions)
-                    trio.offset(1).write(mesh.normals)
-                    trio.offset(2).write(mesh.indices)
+                    trio.offset(0).write(self.loaded[on].positions)
+                    trio.offset(1).write(self.loaded[on].normals)
+                    trio.offset(2).write(self.loaded[on].indices)
                     send4(enc, self.hot.buffers, trio_at, zeros_at, 0, 3)
                 else
-                    send3(enc, self.hot.buffer, mesh.positions, 0, 0)
-                    send3(enc, self.hot.buffer, mesh.normals, 0, 1)
-                    send3(enc, self.hot.buffer, mesh.indices, 0, 2)
-                send3(enc, self.hot.buffer, mesh.uvs, 0, 4)
-                send3(enc, self.hot.buffer, mesh.colors, 0, 8)
-            self.recorded(enc, mut bound, run.first)
-            send4(enc, self.hot.draw, 3, 0, mesh.count, run.count)
+                    send3(enc, self.hot.buffer, self.loaded[on].positions, 0, 0)
+                    send3(enc, self.hot.buffer, self.loaded[on].normals, 0, 1)
+                    send3(enc, self.hot.buffer, self.loaded[on].indices, 0, 2)
+                send3(enc, self.hot.buffer, self.loaded[on].uvs, 0, 4)
+                send3(enc, self.hot.buffer, self.loaded[on].colors, 0, 8)
+            self.recorded(enc, mut bound)
+            send5(enc, self.hot.draw, 3, 0, self.loaded[on].count, run.count, run.first)
             draws += 1
-            indices += mesh.count * run.count
+            indices += self.loaded[on].count * run.count
         if owed
             msg0(enc, "endEncoding")
             put_floats(f, frame_values(
@@ -3944,6 +4725,20 @@ fn Metal.run(
     msg0(enc, "endEncoding")
     if block := glow
         self.encode_glow(command, block, resolve)
+    if mirroring
+        # This frame for the next to mirror (std.gfx3d.84): its colors and
+        # the depths the passes between wrote, copied by the GPU.
+        if self.glass == 0
+            self.glass = texture(self.device, PIXEL_FORMAT, self.w, self.h, 1, read: true)
+            self.glass_deep = texture(self.device, 55, self.w, self.h, 1, read: true)
+        if self.glass != 0 and self.glass_deep != 0 and self.deep != 0
+            copy := msg0(command, "blitCommandEncoder")
+            msg2(copy, "copyFromTexture:toTexture:", resolve, self.glass)
+            msg2(copy, "copyFromTexture:toTexture:", self.deep, self.glass_deep)
+            msg0(copy, "endEncoding")
+            self.glass_vp = shaken
+    else
+        self.glass_vp = none
     # The picture that holds the finished frame.
     mut shown := resolve
     if values := lens

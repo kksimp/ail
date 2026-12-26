@@ -11,8 +11,8 @@ Chapter key: `std.plist`
 (`bplist00`) or, when `data` does not start with that, UTF-8 XML (std.plist.2);
 `parse_binary` reads only the binary form. Values become `Json`: a dictionary an
 object (keys in file order), an array or set an array, a string a string (ASCII, or
-UTF-16 big-endian with lone surrogates as U+FFFD), an integer or real a number (16-byte
-integers by their low 8 bytes), true and false booleans, a date its seconds since
+UTF-16 big-endian with lone surrogates as U+FFFD), an integer or real a number (also a
+16-byte integer, which is how an unsigned number past 2^63 is written), true and false booleans, a date its seconds since
 2001-01-01 UTC as a number, data its base64 text, a UID its number. A trailer, offset,
 reference or length outside the file, a non-string dictionary key, an unknown object
 type or nesting past 512 levels (a cycle) fails with `PlistError` and its `why`. An
@@ -24,7 +24,7 @@ each 16 bytes of it) fails the same way. *(ADR 1654)*
 `defaults export` and Xcode write it: the `DOCTYPE` is dropped, the root is `<plist>`
 with one value, and `dict`, `array`, `string`, `integer`, `real`, `true`, `false`,
 `date` (its text) and `data` (its base64 text, whitespace removed) map as in
-std.plist.1. A `dict` key without a value, a non-`key` where a key goes, a bad number
+std.plist.1. An `integer` is decimal with an optional sign, or `0x` and hex digits. A `dict` key without a value, a non-`key` where a key goes, a bad number
 or an unknown element fails with `PlistError`. *(ADR 1654)*
 
 ```ail rules=std.plist.1,std.plist.2

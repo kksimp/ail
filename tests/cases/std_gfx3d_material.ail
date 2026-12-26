@@ -1,0 +1,86 @@
+## Materials (std.gfx3d.81): `Instance.metal` and `Instance.rough` give a
+## surface the highlight of a real material. A scene with none is lit by the
+## shaders it had, and one with some asks for the material's code.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.gfx3d.spirv
+use std.image
+
+fn part(img image.Image, x int, y int, shift int) int
+    (img.pixel(x, y) >> shift) & 255
+
+## How many pixels of the square are brighter than `level` in green.
+fn bright(img image.Image, level int) int
+    mut count := 0
+    for y in 0..img.height
+        for x in 0..img.width
+            if part(img, x, y, 16) > level
+                count += 1
+    count
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    wall := r.add_mesh(gfx3d.box(4.0, 4.0, 0.2))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 6.0), gfx3d.v3(0.0, 0.0, 0.0), 40.0, 1.0)
+    mut one := gfx3d.Instance(mesh: wall, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xd0a040)
+    mut scene := gfx3d.scene(cam, [one], 0x000000)
+    # A lamp in front of the wall, a little to the side, and no other light.
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 0.0, diffuse: 0.0, points: [
+        gfx3d.PointLight(at: gfx3d.v3(0.5, 0.5, 3.0), color: 0xffffff, strength: 1.0, reach: 12.0),
+    ])
+    print("no material: {one.material()}, extras {scene.lit_extras()}")
+    matte := r.render(scene, 96, 96)?
+    one.rough = 0.3
+    scene.items = [one]
+    print("rough alone: {one.material()}, metal {one.metalled()}, rough {one.roughed()}, extras {scene.lit_extras()}")
+    smooth := r.render(scene, 96, 96)?
+    one.rough = 0.8
+    scene.items = [one]
+    coarse := r.render(scene, 96, 96)?
+    # A smooth surface has a small bright highlight, a rough one a wide faint one.
+    print("smooth is brightest {bright(smooth, 250) > 0 and bright(coarse, 250) == 0}")
+    # Away from the highlight a surface that is no metal keeps its color.
+    print("matte part as before {(part(smooth, 8, 88, 24) - part(matte, 8, 88, 24)).abs() <= 2}")
+    # A metal has no color of its own under the light, and its highlight has
+    # the surface's color: more red than blue.
+    one.metal = 1.0
+    one.rough = 0.3
+    scene.items = [one]
+    metal := r.render(scene, 96, 96)?
+    print("a metal is dark away from the highlight {part(metal, 8, 88, 24) < part(matte, 8, 88, 24) / 2}")
+    mut red := 0
+    mut blue := 0
+    for y in 0..96
+        for x in 0..96
+            red += part(metal, x, y, 24)
+            blue += part(metal, x, y, 8)
+    print("its highlight has its color {red > blue * 2}")
+    # A rough metal's highlight is wider and fainter.
+    one.rough = 0.8
+    scene.items = [one]
+    worn := r.render(scene, 96, 96)?
+    print("rough spreads wider {bright(worn, 24) > bright(metal, 24) and bright(worn, 250) == 0}")
+    # Without a lamp a metal still mirrors the sky's light.
+    scene.light.points = []
+    scene.light.ambient = 1.0
+    scene.light.ambient_color = 0x4080ff
+    lone := r.render(scene, 96, 96)?
+    print("a metal mirrors the sky {part(lone, 48, 48, 24) > 20}")
+    # The numbers: twice as rough, a highlight's peak is far lower; a white
+    # metal in white surroundings stays white.
+    sharp, _ := gfx3d.material_light(0.2, 1.0, 1.0, 1.0, 1.0)
+    dull, _ := gfx3d.material_light(0.4, 1.0, 1.0, 1.0, 1.0)
+    print("peak at 0.2 over 0.4: {(sharp / dull + 0.5).to_int()}")
+    a, b := gfx3d.material_around(0.6, 0.7)
+    print("white stays white {(gfx3d.material_share(1.0, a, b) - 1.0).abs() < 0.001}")
+    print("gloss of 0.5: {gfx3d.material_gloss(0.5)}, soaked 0.6: {(gfx3d.soaked_rough(1.0, 1.0, 0.6) * 1000.0 + 0.5).to_int()} of 1000")
+    # The record of a material: its metal, and -1 - rough where the gloss is.
+    mut record := List[u8]()
+    scene.put_instance(0, mut record)
+    print("record {record.len() == gfx3d.INSTANCE_BYTES}")
+    # The GPU's shader holds the code only when asked.
+    none_of := spirv.lit_fragment_words(extras: 0).len()
+    some := spirv.lit_fragment_words(extras: gfx3d.EXTRA_MATERIAL).len()
+    mirror := spirv.lit_fragment_words(extras: gfx3d.EXTRA_MIRROR).len()
+    print("materials add code {some > mirror and mirror > none_of}")

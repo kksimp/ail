@@ -1,0 +1,79 @@
+## Puddles (std.gfx3d.82): `Scene.puddles` puts standing water in patches on
+## wet ground that lies flat. Without rain there are none, and a scene with
+## none is drawn by the shaders it had.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+## How many pixels of the two pictures differ.
+fn apart(a image.Image, b image.Image) int
+    mut count := 0
+    for y in 0..a.height
+        for x in 0..a.width
+            if a.pixel(x, y) != b.pixel(x, y)
+                count += 1
+    count
+
+fn main() ! render.RenderError
+    # The pattern is whole-number work, so every renderer gets these.
+    print("squares: {(gfx3d.puddle_hash(0, 0) * 1048575.0 + 0.5).floor()} {(gfx3d.puddle_hash(5, 7) * 1048575.0 + 0.5).floor()} {(gfx3d.puddle_hash(1023, 1023) * 1048575.0 + 0.5).floor()}")
+    print("it repeats after 1024 squares {gfx3d.puddle_hash(3, 9) == gfx3d.puddle_hash(1027, -1015)}")
+    # How much of flat ground is under water: near `amount` when soaked.
+    mut wet := 0
+    mut half := 0
+    for i in 0..200
+        for j in 0..200
+            x := i.to_float() * 0.37 - 30.0
+            z := j.to_float() * 0.37 - 30.0
+            if gfx3d.puddle_share(0.35, 1.0 / 3.0, x, z, 1.0) > 0.5
+                wet += 1
+            if gfx3d.puddle_share(0.35 * 0.5, 1.0 / 3.0, x, z, 1.0) > 0.5
+                half += 1
+    print("soaked, a third or so is water {wet > 8000 and wet < 18000}")
+    print("half as wet, less {half < wet / 2 and half > 0}")
+    print("none on a slope {gfx3d.puddle_share(0.35, 1.0, 2.5, 2.5, 0.9) == 0.0}, none when dry {gfx3d.puddle_share(0.0, 1.0, 2.5, 2.5, 1.0) == 0.0}")
+    mut r := render.software()
+    ground := r.add_mesh(gfx3d.box(40.0, 0.2, 40.0))
+    wall := r.add_mesh(gfx3d.box(8.0, 4.0, 0.3))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 3.0, 9.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(
+        cam,
+        [
+            gfx3d.Instance(mesh: ground, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0x807060),
+            gfx3d.Instance(mesh: wall, at: gfx3d.v3(0.0, 2.0, -5.0), color: 0xc04030),
+        ],
+        0x000000,
+    )
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(-0.3, -0.8, -0.5),
+        ambient: 0.5,
+        diffuse: 0.6,
+        mirror: 1.0,
+    )
+    dry := r.render(scene, 96, 96)?
+    scene.puddles = gfx3d.Puddles()
+    print("dry: block {scene.puddle_block()}, extras {scene.lit_extras()}")
+    print("dry with puddles asked for is the dry picture {apart(dry, r.render(scene, 96, 96)?) == 0}")
+    scene.puddles = none
+    scene.wetness = 1.0
+    rained := r.render(scene, 96, 96)?
+    print("wet: extras {scene.lit_extras()}")
+    scene.puddles = gfx3d.Puddles()
+    print("wet with puddles: extras {scene.lit_extras()}")
+    pooled := r.render(scene, 96, 96)?
+    # The wall is red.
+    mut on_ground := 0
+    mut on_wall := 0
+    for y in 0..96
+        for x in 0..96
+            if rained.pixel(x, y) != pooled.pixel(x, y)
+                if ((rained.pixel(x, y) >> 24) & 255) > ((rained.pixel(x, y) >> 8) & 255) * 2
+                    on_wall += 1
+                else
+                    on_ground += 1
+    print("puddles change the ground {on_ground > 300}, not the wall {on_wall == 0}")
+    scene.puddles = gfx3d.Puddles(amount: 0.0)
+    print("an amount of 0 is the wet picture {apart(rained, r.render(scene, 96, 96)?) == 0}, extras {scene.lit_extras()}")
+    print("the pattern's level: none {gfx3d.puddle_from(0.0)}, falls as it rains {gfx3d.puddle_from(0.35) < gfx3d.puddle_from(0.1)}")
+    print("smooth step {gfx3d.smooth_step(0.0, 1.0, -1.0)} {gfx3d.smooth_step(0.0, 1.0, 0.5)} {gfx3d.smooth_step(2.0, 4.0, 9.0)}")

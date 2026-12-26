@@ -1,0 +1,137 @@
+# The chunks of a held region (conc.par.30, `hold_start`) that the main thread starts outside a
+# chunk. A model's token is over a hundred such regions of tens of microseconds, so what a region
+# costs besides its chunks matters: at each one every thread waits for the last. Each thread takes
+# its own block from a word only it writes in the common case, runs the chunks with its own
+# record, and counts them as ended once a block, so the threads share one written word a region
+# (`P_HDONE`) and the one that starts it (`P_HGEN`): about what a spin barrier costs.
+
+## The bytes between two threads' words: two cache lines, as processors fetch lines in pairs.
+HT_STEP := 128
+## The thread's block: the region (`P_HGEN`'s value for it) times 16, plus the chunks taken of it.
+HT_CUR := 0
+## Chunks the thread ended and has not counted in `P_HDONE` yet.
+HT_PEND := 8
+## The main thread's only: the held region running now, else 0.
+HT_ACT := 16
+## Looks at a region in which a thread has one chunk before a thread that is done takes another's:
+## a chunk not started by then has a late thread, and looking at every thread's word sooner only
+## takes the line from a thread on its way.
+HOLD_LATE := 64
+
+## The words of thread `slot` (0 the main thread).
+fn p_hthr(slot int) int
+    load64(global(TASKS)) + P_HTHR + HT_STEP * slot
+
+## Whether the chunks of `grp` are taken by `hold_share`.
+fn hold_own(grp int) bool
+    load64(g_hw(grp)) != 0 and load64(g_fast(grp)) != 0
+
+## Starts the region: its number, then the word the held workers look at.
+fn hold_open(p int, grp int)
+    store64(g_next(grp), atomic_load(p + P_HGEN) + 1)
+    store64(p + P_HDONE, 0)
+    store64(p_hthr(0) + HT_ACT, grp)
+    atomic_store(p + P_HGRP, grp)
+    atomic_add(p + P_HGEN, 1)
+    if atomic_load(p + P_HPARK) > 0
+        futex_wake(p + P_HGEN, MAXW)
+
+## The next chunk of block `s` (of `n` chunks) of region number `gen` for this thread, counted
+## from the block's first, or -1 when all are taken. A thread still at an older region finds a later number.
+fn hold_claim(s int, gen int, n int) int
+    a := p_hthr(s) + HT_CUR
+    while true
+        v := atomic_load(a)
+        g := v / 16
+        k := if g == gen then v % 16 else 0
+        if g > gen or k >= n
+            return -1
+        if atomic_cas(a, v, gen * 16 + k + 1) == v
+            return k
+    -1
+
+## Thread `slot` of `grp` (worker `idx` is slot `idx + 1`): its own block, then the other blocks' chunks
+## no thread has started, from the next block on. The main thread's block is the first, so every
+## chunk before one it runs has been started (a trap there is reported in order, `main_chunk_trap`).
+fn hold_share(p int, grp int, slot int, idx int)
+    n := load64(grp)
+    nt := load64(g_hw(grp))
+    if slot >= nt
+        return
+    gen := load64(g_next(grp))
+    t := p_hthr(slot)
+    hold_block(p, grp, slot, slot, gen, idx)
+    if load64(t + HT_PEND) != 0
+        hold_ended(t, grp, 0)
+    if n <= nt
+        for _ in 0..HOLD_LATE
+            # The main thread looks at the count alone: a region inside its own chunk moved `P_HGEN`.
+            if (if idx < 0 then atomic_load(p + P_HDONE) == n else atomic_load(p + P_HGEN) != gen)
+                return
+            cpu_pause()
+    for j in 1..nt
+        hold_block(p, grp, (slot + j) % nt, slot, gen, idx)
+        if load64(t + HT_PEND) != 0
+            hold_ended(t, grp, 0)
+
+## The chunks of block `s` that no thread has started, run by thread `slot`.
+fn hold_block(p int, grp int, s int, slot int, gen int, idx int)
+    n := load64(grp)
+    nt := load64(g_hw(grp))
+    b0 := (s * n + nt - 1) / nt
+    nb := ((s + 1) * n + nt - 1) / nt - b0
+    while true
+        k := hold_claim(s, gen, nb)
+        if k < 0
+            return
+        if atomic_load(global(GC_REQ)) != 0
+            gc_park()
+        crec := chunk_rec(p, grp, b0 + k, idx)
+        if idx < 0
+            store64(p + P_MCHUNK, crec)
+            par_chunk(grp, crec)
+            store64(p + P_MCHUNK, 0)
+        else
+            # The same record as the last chunk's as a rule.
+            if load64(p + P_CUR + SLOT_SZ * idx) != crec
+                store64(p + P_CUR + SLOT_SZ * idx, crec)
+            par_chunk(grp, crec)
+            held_release(idx + 1)
+            if failed()
+                _ := err_take()
+        chunk_keep(crec, grp, 2)
+        t := p_hthr(slot) + HT_PEND
+        store64(t, load64(t) + 1)
+
+## Counts the chunks this thread has ended before its running one sleeps (`prog_wait`), so that the
+## count of running chunks (`tasks_live`) is right.
+fn hold_flush()
+    if load64(global(TASKS)) == 0
+        return
+    t := p_hthr(worker_index() + 1)
+    if load64(t + HT_PEND) != 0
+        hold_ended(t, load64(p_hthr(0) + HT_ACT), 0)
+
+## `more` chunks and the thread's uncounted ones (its words `t`) have ended; the last of the
+## region wakes the main thread if it sleeps.
+fn hold_ended(t int, grp int, more int)
+    p := load64(global(TASKS))
+    k := load64(t + HT_PEND) + more
+    store64(t + HT_PEND, 0)
+    if atomic_add(p + P_HDONE, k) + k == load64(grp)
+        atomic_xchg(g_fin(grp), 1)
+        if atomic_load(g_sleep(grp)) != 0
+            futex_wake(g_fin(grp), 2147483647)
+
+## The tasks alive now: `TASKS_LIVE` and the chunks of the running held region that have not
+## ended, less the main thread's own.
+fn tasks_live() int
+    live := atomic_load(global(TASKS_LIVE))
+    p := load64(global(TASKS))
+    if p == 0
+        return live
+    grp := load64(p_hthr(0) + HT_ACT)
+    if grp == 0
+        return live
+    mine := if load64(p + P_MCHUNK) != 0 then 1 else 0
+    live + load64(grp) - atomic_load(p + P_HDONE) - mine

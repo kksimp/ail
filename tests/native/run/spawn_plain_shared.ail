@@ -1,0 +1,99 @@
+# own.ref.2, the other side: values that hold no `ref` still go to another task, however deep
+# the type is nested, when it holds itself, in a tuple, as a type argument, through a channel,
+# in a mutex, and as a function value whose copies are plain. A function that copies a `ref`
+# stays fine while no function value of its type goes to another task.
+struct Leaf
+    n int
+
+struct B1
+    l Leaf
+
+struct B2
+    a B1
+
+struct B3
+    a B2
+
+struct B4
+    a B3
+
+struct B5
+    a B4
+
+struct B6
+    a B5
+
+struct B7
+    a B6
+
+struct B8
+    a B7
+
+struct B9
+    a B8
+
+struct Wrap[T]
+    v T
+
+## A type that holds itself.
+struct Tree
+    n int
+    kids List[Tree]
+
+struct Job
+    id int
+    tree Tree
+
+struct Tally
+    n int
+
+fn deep(x B9) int
+    x.a.a.a.a.a.a.a.a.l.n
+
+fn weigh(t Tree) int
+    mut n := t.n
+    for k in t.kids
+        n += weigh(k)
+    n
+
+fn pair(t (int, Tree)) int
+    t.0 + weigh(t.1)
+
+fn wrapped(w Wrap[List[int]]) int
+    w.v.len()
+
+fn drain(jobs Channel[Job], total Mutex[Tally]) int
+    mut seen := 0
+    for j in jobs
+        with total as mut t
+            t.n += weigh(j.tree) + j.id
+        seen += 1
+    seen
+
+fn apply(f fn(int) int, n int) int
+    f(n)
+
+fn main()
+    tree := Tree(n: 1, kids: [Tree(n: 2, kids: []), Tree(n: 3, kids: [Tree(n: 4, kids: [])])])
+    a := spawn deep(B9(a: B8(a: B7(a: B6(a: B5(a: B4(a: B3(a: B2(a: B1(l: Leaf(n: 9)))))))))))
+    b := spawn weigh(tree)
+    c := spawn pair((5, tree))
+    d := spawn wrapped(Wrap(v: [1, 2, 3]))
+    print("deep {a.wait() else -1}, tree {b.wait() else -1}, tuple {c.wait() else -1}, wrap {d.wait() else -1}")
+    jobs := Channel[Job](4)
+    total := Mutex(Tally(n: 0))
+    w := spawn drain(jobs, total)
+    for i in 0..3
+        jobs.send(Job(id: i, tree: tree))
+    jobs.close()
+    print("jobs {w.wait() else -1}, total {total.lock().n}")
+    step := 10
+    e := spawn apply(|n| n + step, 1)
+    print("function with a plain copy: {e.wait() else -1}")
+    # A function that copies a `ref`, of another type than the one given to the task.
+    cell := ref Tally(n: 0)
+    fn bump()
+        cell.n += 1
+    bump()
+    bump()
+    print("ref kept in one task: {cell.n}")

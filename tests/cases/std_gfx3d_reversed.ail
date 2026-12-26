@@ -1,0 +1,18 @@
+## `gfx3d.prepared(mesh, reversed: true)` writes the triangles last to first
+## behind the indices (std.gfx3d.75), and `mesh_shape` of the result agrees.
+use std.gfx3d
+
+fn main()
+    m := gfx3d.box(1.0, 2.0, 3.0)
+    p := gfx3d.prepared(m, reversed: true)
+    q := gfx3d.prepared(m)
+    held := p.made_ready() else return
+    plain := q.made_ready() else return
+    n := m.indices.len()
+    mut bad := 0
+    for t in 0..n / 3
+        for k in 0..3
+            if held.data.u32_le(held.form.back + (t * 3 + k) * 4)
+                != m.indices[(n / 3 - 1 - t) * 3 + k]
+                bad += 1
+    print("indices {n}, back {held.form.back}, bytes {held.form.bytes} against {plain.form.bytes}, wrong {bad}, shape agrees {gfx3d.mesh_shape(p).bytes == held.form.bytes}, plain back {plain.form.back}")

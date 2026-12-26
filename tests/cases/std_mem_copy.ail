@@ -1,0 +1,24 @@
+# std.mem.2: mem.copy writes a List[u8]'s bytes to a pointer in one copy.
+use std.mem
+
+fn main()
+    mut xs := List[u8]()
+    for i in 0..1000
+        xs.push((i * 7 % 256).to_u8())
+    unsafe
+        block := mem.alloc(1001, 0.to_u8())
+        block.offset(1000).write(77)
+        mem.copy(block, xs)
+        mut same := true
+        for i in 0..1000
+            if block.offset(i).read() != xs[i]
+                same = false
+        print("copied {same}, the byte after is kept {block.offset(1000).read() == 77}")
+        # Into the middle of a block, and a short list.
+        mem.copy(block.offset(998), [1, 2, 3])
+        print("{block.offset(997).read()} {block.offset(998).read()} {block.offset(999).read()} {block.offset(1000).read()}")
+        # An empty list copies nothing and looks at no pointer.
+        mem.copy(mem.null(), List[u8]())
+        mem.copy(block.offset(1001), List[u8]())
+        print("empty copies nothing {block.offset(1000).read() == 3}")
+        mem.free(block)

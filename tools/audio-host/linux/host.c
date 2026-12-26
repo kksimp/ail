@@ -418,7 +418,13 @@ static void *in_reader(void *arg) {
         int q = I.quit;
         pthread_mutex_unlock(&I.mu);
         if (q) break;
-        snd_pcm_sframes_t n = snd_pcm_readi(I.pcm, tmp, (snd_pcm_uframes_t)per);
+        // Never block in a read: with ALSA's pulse device (PulseAudio, PipeWire) nothing wakes a
+        // blocked reader, and closing the input waited for it forever.
+        int w = snd_pcm_wait(I.pcm, 100);
+        if (w == 0) continue;
+        snd_pcm_sframes_t n = w < 0 ? w : snd_pcm_avail_update(I.pcm);
+        if (n == 0) { usleep(1000); continue; }
+        if (n > 0) n = snd_pcm_readi(I.pcm, tmp, (snd_pcm_uframes_t)(n < per ? n : per));
         if (n < 0) {
             if (snd_pcm_recover(I.pcm, (int)n, 1) < 0) usleep(5000);
             continue;
@@ -443,8 +449,8 @@ static void input_close(void) {
     pthread_mutex_lock(&I.mu);
     I.quit = 1;
     pthread_mutex_unlock(&I.mu);
-    if (I.pcm) snd_pcm_drop(I.pcm);
     if (!I.null) pthread_join(I.th, NULL);
+    if (I.pcm) snd_pcm_drop(I.pcm);
     if (I.pcm) { snd_pcm_close(I.pcm); I.pcm = NULL; }
     free(I.buf);
     I.buf = NULL;
