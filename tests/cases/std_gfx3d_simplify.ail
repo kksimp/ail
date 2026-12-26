@@ -1,0 +1,209 @@
+# std.gfx3d.simplify (std.gfx3d.122): coarser meshes from a finished one.
+use std.gfx3d
+use std.gfx3d.simplify
+
+struct Dot
+    p gfx3d.Vec3
+    n gfx3d.Vec3
+
+# A grid of `rows` by `cols` squares through `at(row, col)`, both 0 to 1.
+fn grid(rows int, cols int, at fn(float, float) Dot, both bool) gfx3d.Mesh
+    mut m := gfx3d.empty_mesh()
+    for r in 0..rows + 1
+        for c in 0..cols + 1
+            d := at(r.to_float() / rows.to_float(), c.to_float() / cols.to_float())
+            m.positions.extend([d.p.x, d.p.y, d.p.z])
+            n := d.n.unit()
+            m.normals.extend([n.x, n.y, n.z])
+    for r in 0..rows
+        for c in 0..cols
+            i := r * (cols + 1) + c
+            j := i + cols + 1
+            m.indices.extend([i, j, i + 1, i + 1, j, j + 1])
+            if both
+                m.indices.extend([i, i + 1, j, i + 1, j + 1, j])
+    m
+
+fn flat(r float, c float) Dot
+    Dot(p: gfx3d.v3(c, r, 0.0), n: gfx3d.v3(0.0, 0.0, 1.0))
+
+fn ball(r float, c float) Dot
+    t := float.PI * (1.0 - r)
+    a := float.TAU * c
+    n := gfx3d.v3(t.sin() * a.cos(), t.cos(), t.sin() * a.sin())
+    Dot(p: n, n: n)
+
+fn rod(r float, c float) Dot
+    a := float.TAU * c
+    Dot(p: gfx3d.v3(a.cos() * 0.1, r, a.sin() * 0.1), n: gfx3d.v3(a.cos(), 0.0, a.sin()))
+
+fn point(m gfx3d.Mesh, v int) gfx3d.Vec3
+    gfx3d.v3(m.positions[v * 3], m.positions[v * 3 + 1], m.positions[v * 3 + 2])
+
+fn area(m gfx3d.Mesh) float
+    mut sum := 0.0
+    for f in 0..m.triangle_count()
+        a := point(m, m.indices[f * 3])
+        b := point(m, m.indices[f * 3 + 1])
+        c := point(m, m.indices[f * 3 + 2])
+        sum += b.minus(a).cross(c.minus(a)).length() * 0.5
+    sum
+
+# Whether every number is one the renderers can take.
+fn sound(m gfx3d.Mesh) bool
+    n := m.vertex_count()
+    m.indices.all(|i| i >= 0 and i < n)
+        and m.normals.len() == n * 3
+        and m.positions.all(|x| x.is_finite())
+
+fn show(name str, near gfx3d.Mesh, c simplify.Coarse)
+    print("{name}: {near.triangle_count()} to {c.mesh.triangle_count()}, sound {sound(c.mesh)}, off {c.error:.4}, lines {c.line:.4}")
+
+fn main()
+    # A flat square needs two triangles, whatever it was cut into.
+    square := grid(20, 20, flat, false)
+    s := simplify.simplify(square, pixels: 100.0)
+    show("square", square, s)
+    print("  its area stays: {(area(s.mesh) - 1.0).abs() < 0.0001}")
+
+    # A box has nothing to give.
+    show("box", gfx3d.box(1.0, 1.0, 1.0), simplify.simplify(gfx3d.box(1.0, 1.0, 1.0), pixels: 50.0))
+
+    # A ball by size: each level is off by no more than a pixel by its own
+    # word, and its corners lie near the ball.
+    round := grid(40, 80, ball, false)
+    for i, l in simplify.levels(round, [200.0, 50.0, 12.0, 4.0]).enumerate()
+        limit := [2.0 / 200.0, 2.0 / 50.0, 2.0 / 12.0][i]
+        show("ball {i + 1}", round, l)
+        far := [
+            (point(l.mesh, v).length() - 1.0).abs()
+            for v in 0..l.mesh.vertex_count()
+        ].max() else 9.0
+        print("  within the limit: {l.error <= limit}, corners {far <= limit}; size kept: {area(l.mesh) / area(round) > 0.8}")
+
+    # By count: no more than asked, and the cost told.
+    low := simplify.simplify(round, triangles: 200)
+    print("by count: {low.mesh.triangle_count() <= 200 and low.mesh.triangle_count() > 100}, off {low.error > 0.0}")
+    both := simplify.simplify(round, pixels: 200.0, triangles: 200)
+    print("whichever comes first: {both.mesh.triangle_count() > 200 and both.error <= 0.01}")
+
+    # A cloth drawn from both sides keeps its corners, its edge and its back.
+    cloth := grid(16, 16, flat, true)
+    c := simplify.simplify(cloth, pixels: 100.0)
+    show("cloth", cloth, c)
+    print("  area of both sides: {(area(c.mesh) - 2.0).abs() < 0.0001}")
+
+    # A belt: the edge of a color moves at most half a pixel, and no vertex
+    # has a color that was not there.
+    mut coat := grid(60, 48, rod, false)
+    for v in 0..coat.vertex_count()
+        h := coat.positions[v * 3 + 1]
+        coat.colors.extend(if h > 0.49 and h < 0.56 then [0.8, 0.6, 0.1] else [0.2, 0.3, 0.5])
+    belted := simplify.simplify(coat, pixels: 60.0)
+    show("belt", coat, belted)
+    mut least := 1.0
+    mut most := 0.0
+    for v in 0..belted.mesh.vertex_count()
+        if belted.mesh.colors[v * 3] == 0.8
+            least = least.min(belted.mesh.positions[v * 3 + 1])
+            most = most.max(belted.mesh.positions[v * 3 + 1])
+    pixel := 1.0 / 60.0
+    print("  belt from {(least - 0.5).abs() < pixel * 0.5} to {(most - 0.55).abs() < pixel * 0.5}")
+
+    # An arm keeps rings of vertices at the elbow, each with a near vertex's
+    # joints and weights.
+    mut arm := grid(60, 24, rod, false)
+    for v in 0..arm.vertex_count()
+        share := ((arm.positions[v * 3 + 1] - 0.4) / 0.2).max(0.0).min(1.0)
+        arm.joints.extend([0, 1, 0, 0])
+        arm.weights.extend([1.0 - share, share, 0.0, 0.0])
+    stiff := grid(60, 24, rod, false)
+    bent := simplify.simplify(arm, pixels: 60.0)
+    show("arm", arm, bent)
+    show("rod", stiff, simplify.simplify(stiff, pixels: 60.0))
+    mut own := true
+    mut at_elbow := 0
+    for v in 0..bent.mesh.vertex_count()
+        for k in 0..4
+            own = own and bent.mesh.weights[v * 4 + k] == arm.weights[bent.kept[v] * 4 + k]
+        h := bent.mesh.positions[v * 3 + 1]
+        at_elbow += if h > 0.42 and h < 0.58 then 1 else 0
+    print("  joints are its own: {own}, vertices in the elbow: {at_elbow >= 6}")
+
+    # Cards of hair narrower than a pixel: fewer and wider, as much in all.
+    mut hair := gfx3d.empty_mesh()
+    for n in 0..200
+        card := grid(
+            4,
+            1,
+            |r,
+            c | Dot(
+                p: gfx3d.v3(n.to_float() * 0.005 + c * 0.004, r, 0.0),
+                n: gfx3d.v3(0.0, 0.0, 1.0),
+            ),
+            true,
+        )
+        first := hair.vertex_count()
+        hair.positions.extend(card.positions)
+        hair.normals.extend(card.normals)
+        hair.indices.extend([i + first for i in card.indices])
+    thin := simplify.simplify(hair, pixels: 25.0)
+    show("hair", hair, thin)
+    print("  covers as much: {(area(thin.mesh) / area(hair) - 1.0).abs() < 0.05}")
+
+    # A coat with a lining a hair's breadth inside it: the lining stays inside.
+    mut lined := grid(60, 48, rod, false)
+    inside := grid(
+        60,
+        48,
+        |r,
+        c | Dot(
+            p: gfx3d.v3((float.TAU * c).cos() * 0.098, r, (float.TAU * c).sin() * 0.098),
+            n: gfx3d.v3(0.0 - (float.TAU * c).cos(), 0.0, 0.0 - (float.TAU * c).sin()),
+        ),
+        false,
+    )
+    start := lined.vertex_count()
+    lined.positions.extend(inside.positions)
+    lined.normals.extend(inside.normals)
+    for f in 0..inside.triangle_count()
+        lined.indices.extend([
+            inside.indices[f * 3] + start,
+            inside.indices[f * 3 + 2] + start,
+            inside.indices[f * 3 + 1] + start,
+        ])
+    coarse := simplify.simplify(lined, pixels: 100.0)
+    show("lined", lined, coarse)
+    mut widest := 0.0
+    mut closest := 1.0
+    for v in 0..coarse.mesh.vertex_count()
+        x := coarse.mesh.positions[v * 3]
+        z := coarse.mesh.positions[v * 3 + 2]
+        if coarse.kept[v] >= start
+            widest = widest.max(x.hypot(z))
+        else
+            closest = closest.min(x.hypot(z))
+    print("  the lining is well inside: {widest < closest - 0.005}")
+
+    # A texture's seam: the two sides stay apart and keep their places.
+    mut mapped := grid(30, 30, ball, false)
+    for r in 0..31
+        for c2 in 0..31
+            mapped.uvs.extend([c2.to_float() / 30.0, r.to_float() / 30.0])
+    m := simplify.simplify(mapped, pixels: 40.0)
+    show("mapped", mapped, m)
+    mut torn := 0
+    for f in 0..m.mesh.triangle_count()
+        us := [m.mesh.uvs[m.mesh.indices[f * 3 + k] * 2] for k in 0..3]
+        torn += if (us.max() else 0.0) - (us.min() else 0.0) > 0.6 then 1 else 0
+    print("  triangles across the seam: {torn}")
+
+    # Twice the same; nothing from nothing; a mesh with no area.
+    print("same again: {simplify.levels(coat, [90.0, 30.0, 9.0]) == simplify.levels(coat, [90.0, 30.0, 9.0])}")
+    show("empty", gfx3d.empty_mesh(), simplify.simplify(gfx3d.empty_mesh(), pixels: 10.0))
+    mut dust := gfx3d.empty_mesh()
+    for _ in 0..6
+        dust.positions.extend([1.0, 2.0, 3.0])
+        dust.normals.extend([0.0, 1.0, 0.0])
+    dust.indices = [0, 1, 2, 3, 4, 5]
+    show("dust", dust, simplify.simplify(dust, pixels: 10.0))
