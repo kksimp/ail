@@ -1024,6 +1024,9 @@ pub fn pipelines_made()(int, float)
 ## program need not allow it (eff.cap.1).
 COLD := Atomic(0)
 
+## `AIL_3D_PIPE_FAIL` likewise (`make_pipelines`).
+PIPE_FAIL := Atomic(0)
+
 fn shader(device int, words List[int]) int ! VulkanError
     code := rec(words.len() * 4)
     for i in 0..words.len()
@@ -1239,9 +1242,9 @@ fn make_want(device int, w Want, at int)(int, int, str)
 ## of the time goes to the driver's compiler, which works on one core for each.
 ## When one fails, the others are waited for and destroyed, and the error is
 ## that of the first in the list, whichever task came to it. For a test,
-## `AIL_3D_PIPE_FAIL=N` refuses the Nth of each list.
+## `AIL_3D_PIPE_FAIL=N`, read by `open`, refuses the Nth of each list.
 fn make_pipelines(device int, wants List[Want]) List[int] ! VulkanError
-    fail := (env.get("AIL_3D_PIPE_FAIL") else "").to_int() else 0
+    fail := PIPE_FAIL.load()
     next := Atomic(0)
     mut done := List[List[(int, int, str)]]()
     if wants.len() < 2
@@ -1844,6 +1847,7 @@ pub fn open() Vulkan ! VulkanError
     if not loader_present()
         return VulkanError(why: "std.gfx3d.10: no Vulkan loader (libvulkan.so.1, vulkan-1.dll)")
     COLD.store((env.get("AIL_3D_COLD") else "").to_int() else 0)
+    PIPE_FAIL.store((env.get("AIL_3D_PIPE_FAIL") else "").to_int() else 0)
     # VkApplicationInfo asks for Vulkan 1.1.
     app := info(0, 48)
     u32_at(app, 44, 0x00401000)
