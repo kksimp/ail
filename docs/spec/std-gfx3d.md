@@ -2567,3 +2567,74 @@ falls as before; one without the shadow bit casts none, as with `casts`
 false, which still means no shadow whatever `shows` says. Outside the item's
 own pixels a picture with the item for the shadow alone is the picture with
 the whole item. *(ADR 1816)*
+
+**std.gfx3d.122** — `std.gfx3d.simplify` makes coarser meshes from a finished
+one. `simplify.levels(mesh, from, off: 1.0, height: 0.0)` takes the limits of a
+`detail.Kind` (std.gfx3d.106), in pixels tall, finest first, and gives
+`from.len() - 1` values `Coarse`, each made from the one before: the first is
+for things under `from[0]` pixels, the second for those under `from[1]`. Each is
+off by at most `off` pixels at the largest size it is drawn at, and a border, a
+seam or the edge between two colors has moved at most half as far.
+`height` is the metres `from` measures; 0 takes the mesh's own height, so give
+it for a part of a figure. `simplify.simplify(mesh, pixels: P)` makes one for
+things at most `P` pixels tall, and `triangles: N` one of at most `N` triangles;
+with both it ends at the one that comes first.
+
+`Coarse.mesh` is a mesh like any other. `error` is how far its surface is off and
+`line` how far a border moved, in metres, as the method estimates it. `kept` has
+the near mesh's vertex for each of its vertices, whose color, joints and weights
+it has; so the same pose bends both. Its place, normal and texture place may
+differ a little from that vertex's. A solid box (std.gfx3d.78) and prepared
+bytes (std.gfx3d.75) are not taken over.
+
+It may keep more triangles than asked where a step would turn a triangle over or
+tear a border or a texture's seam. `gfx3d.tube` and other shapes of flat faces
+have such a seam around every face: clear `mesh.uvs` first when no texture goes
+on it. Triangles drawn from both sides stay so. Of
+eight or more loose open strips narrower than the limit, such as cards of hair,
+a share stays and is made wider, so that they cover as much; other loose parts
+smaller than the limit go, except when only `triangles` is given. Where two
+faces lie closer than the first limit and 1/400 of the height, as cloth and its
+lining, the smaller goes: an opaque thing's other face shows from behind too.
+
+Nor does a level have what another loose part of the mesh hides from closer than
+two pixels (and 1/20 of the height), as the two would come through each other:
+a lining that is a part of its own goes whole; an arm goes under its sleeve and
+a skirt under an apron, where every place around is hidden by a part that moves
+with it, so that some cloth stays under each edge. A part narrower than 1/50 of
+the height, as a strand of hair or a strap, hides nothing. With `opaque: false`,
+for a mesh whose texture has holes, what lies under stays and only linings go.
+
+`coarse.laid_on(near, other)` is the level for `other`, a mesh with the vertices
+of `near` in the same order and other places, normals, colors or joints: the
+next person in the same clothes. It has the same triangles. It takes well under
+a millisecond for some thousand vertices, so the levels can be made once, in a
+build even; `error` stays what it was on `near`.
+
+`off: 2.0` is the advice for people and their clothes: beside `off: 1.0` at
+the size drawn it can't be told apart, with about half the triangles. Keep
+`off: 1.0` for buildings: a flat strip up to four pixels wide may go at 2, so
+the timbers on a wall vanish and come back. Either way let a change of level
+fade (std.gfx3d.106); at once it is seen. Known limits with `off: 2.0`: a dark
+notch where a collar folds, and a layer of clothes that comes through the one
+over it where the body bends sharply, as a skirt through the lap of an apron.
+
+The result is the same on every computer. It is too slow for a frame: call it
+in a task as the mesh loads, or in a build. A mesh without triangles comes back
+as it is; positions must be finite. *(ADR 1830)*
+
+```ail rules=std.gfx3d.122
+use std.gfx3d
+use std.gfx3d.simplify
+
+fn main()
+    # A bent tube without a texture, for things under 200 and under 40 pixels.
+    path := [gfx3d.v3((n.to_float() * 0.2).sin(), n.to_float() * 0.1, 0.0) for n in 0..40]
+    mut near := gfx3d.tube(path, 0.05)
+    near.uvs.clear()
+    far := simplify.levels(near, [200.0, 40.0, 8.0])
+    print(far.len())                                                               # 2
+    print(far[1].mesh.triangle_count() < near.triangle_count() / 2)                # true
+    print(far[1].error <= 3.9 / 40.0)                                              # true
+    print(far[1].mesh.indices.all(|i| i < far[1].kept.len()))                      # true
+```
