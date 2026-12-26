@@ -2348,5 +2348,6 @@ copy with `add_probes`, `update_probes` replaces it, and `Scene.probes` names
 it: where a box holds a place (up to half a spacing past its outer probes,
 fading out over the next), the probes' light stands in for the ambient light of
 lit items, items with a shader included. A scene without probes is drawn as
-before. *(ADR 1806)*
+before. A place in a cell that is not clean costs a graphics card more, so a
+game lays its grids inside its rooms where it can. *(ADR 1806)*
 

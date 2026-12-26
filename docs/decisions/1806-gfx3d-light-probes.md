@@ -25,6 +25,29 @@ between (the visibility test of the DDGI paper). The graphics cards read the
 same floats in one buffer with the same sums. Probes are off unless a scene
 names them.
 
+- A cell whose eight probes are traced and see one another is *clean*: the eight
+  are blended by nearness alone, which a card's sampler does from a 3D texture
+  of 16-bit floats in three reads. The other cells weigh each probe by facing
+  and by what stands between, and do not read a probe behind the surface. The
+  two ways differ by at most 3 of 255 in the test room.
+- `probes.inside(lo, hi, spacing)` lays the grid inside a room, which leaves
+  most cells clean (91 pixels in 100 of the test room, against 40 with the outer
+  probes past its walls).
+
+## Cost
+
+`tools/job3d/bounce.ail`, added time between frames drawn as a window's, test
+room with about 500 probes, 2026-12-26:
+
+| | 1080p | 1440p |
+|---|---|---|
+| Apple M2, grid inside the room | 0.86 ms | 1.50 ms |
+| Apple M2, grid through the walls | 1.63 ms | 2.87 ms |
+| RTX 3070 (card time), either grid | 0.2 to 0.4 ms | 0.4 to 0.7 ms |
+
+So a game should lay the grid inside its rooms where it can. Scenes without
+probes run none of the code.
+
 - A probe traced only a few times is mixed with the ambient light it takes the
   place of, so a loading level shows no patches. `ready()` is the share shown.
 - Each pass turns the rays and is averaged with the newer half of those before;
