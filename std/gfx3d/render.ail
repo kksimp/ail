@@ -2011,7 +2011,13 @@ pub fn Renderer.render_enlarged(
     larger := out_w != dw or out_h != dh
     if self.backend() == "software" or self.vk == none
         # Sharpened once, after the enlarging.
-        small := self.render(unsharpened(scene), dw, dh)?
+        # A Mac's frame is told what it is a smaller one of, as `share` does,
+        # or it would not mirror the full one before it (std.gfx3d.133).
+        self.drawn_as((w, h))
+        small := self.render(unsharpened(scene), dw, dh) else err
+            self.drawn_as((0, 0))
+            return err
+        self.drawn_as((0, 0))
         mut px := [small.pixels[i] for i in 0..small.pixels.len()]
         if larger
             px = soft.enlarged(px, dw, dh, out_w, out_h)
@@ -2024,6 +2030,13 @@ pub fn Renderer.render_enlarged(
         self.render_enlarged_to(scene, w, h, out_w, out_h, mem.null().offset(gpu_vec_addr(held)))?
     image.image(out_w, out_h, held) else err
         return RenderError(why: err.why)
+
+## Tells Metal which size the next frame is a smaller one of; (0, 0) for none.
+fn Renderer.drawn_as(mut self, size(int, int))
+    if gpu := self.gpu
+        mut device := gpu
+        device.family = size
+        self.gpu = device
 
 ## `render_enlarged` into the `out_w * out_h * 4` bytes at `dst`: a program that
 ## keeps them for every frame spends no time on a new picture for each.
