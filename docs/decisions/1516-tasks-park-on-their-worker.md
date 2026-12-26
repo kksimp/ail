@@ -403,3 +403,28 @@ A worker that goes idle with tasks parked on descriptors is counted where it is 
 word and no readiness set. Test: `task_park_net` under `strace` with 24 workers (suite `misc`).
 
 Decided by: AI (delegated, ADR 0076).
+
+## Amendment 2026-12-26: small sends of one worker go out together
+
+Decided by: AI (delegated, ADR 0076).
+
+In a proxy with 256 connections a request costs two small sends, and about half of each send is the kernel waking the
+peer's thread: the peer handles the bytes and sleeps again before the worker's next task sends. A socket write of up to
+4 KiB (`PARK_SEND_MAX`) by a task whose worker has other ready tasks now parks the task first. It goes on, and sends,
+once those have run, so the worker's sends follow each other closely and one wake serves several. A proxy on two cores
+went from 43 to 35 microseconds of processor time per request (about 15% more requests in turn, 32 to 1,000
+connections; no change with one connection or when requests need no second task).
+
+The gain is the peer's saved wakes, so there is none when the peer never sleeps. A relay that does no work of its own
+between two busy peers did about as many requests as before, for about 8% more processor time each; with 9 to 18
+microseconds of work per request it did 20 to 29% more. The second is what a real proxy looks like.
+
+The write itself is unchanged: it still sends, and reports its error, before it returns. The task gives way before the
+connection's descriptor is read, so a connection closed meanwhile reads as `closed`. Limits keep the wait short: a task
+that has already run 100 microseconds in its turn sends at once, since the tasks beside it are likely as long; a send
+that has waited 500 microseconds goes before any ready task; and the descriptors are looked at again after each round
+of waiting sends, so tasks that write to each other without end hold nobody up.
+
+Rejected: **keeping the bytes and sending them later**, about 5% faster still, but a write would report success before
+it was sent, and every close, shutdown, file send and read would have to flush first; **a public call for it**, since a
+program can't know which other tasks share its worker.
