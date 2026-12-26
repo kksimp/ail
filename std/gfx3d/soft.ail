@@ -1873,6 +1873,7 @@ pub fn draw_deep(
         shine_air(mut px, depth, block, scene, map, slots, lm, w, h)
     if block := hazes
         glow_air(mut px, depth, block, scene, w, h, light, map)
+    shower(mut px, depth, scene, w, h, seen, map)
     sparkle(mut px, depth, scene, textures, w, h, seen)
     if block := scene.bloom_block(w, h)
         glow(mut px, block, w, h)
@@ -1883,6 +1884,48 @@ fn shader_of(shaders List[gfx3d.Shader], handle int?) gfx3d.Shader?
     if at < 0 or at >= shaders.len()
         return none
     shaders[at]
+
+## Draws the scene's rain over the items (std.gfx3d.116): the two layers'
+## streaks, each a band between its ends, hidden by what is nearer.
+fn shower(
+    mut px List[u8],
+    depth List[float],
+    scene gfx3d.Scene,
+    w int,
+    h int,
+    seen gfx3d.Mat4,
+    map List[float],
+)
+    count := scene.rain_drops()
+    if count == 0
+        return
+    block := scene.rain_block(seen, w, h)
+    for i in 0..count
+        drop := gfx3d.rain_drop(block, i, map: map) else continue
+        ux := drop.bx - drop.ax
+        uy := drop.by - drop.ay
+        long := (ux * ux + uy * uy).max(1.0e-6)
+        out := drop.width * 0.5
+        color := [byte_of(drop.color.x), byte_of(drop.color.y), byte_of(drop.color.z)]
+        top := drop.ay.min(drop.by) - out
+        bottom := drop.ay.max(drop.by) + out
+        left := drop.ax.min(drop.bx) - out
+        right := drop.ax.max(drop.bx) + out
+        if right < 0.0 or left > w.to_float() or bottom < 0.0 or top > h.to_float()
+            continue
+        for y in pixel(top - 0.5, h)..pixel(bottom + 0.5, h)
+            for x in pixel(left - 0.5, w)..pixel(right + 0.5, w)
+                rx := x.to_float() + 0.5 - drop.ax
+                ry := y.to_float() + 0.5 - drop.ay
+                t := (rx * ux + ry * uy) / long
+                if t < 0.0 or t >= 1.0
+                    continue
+                off := rx * uy - ry * ux
+                at := y * w + x
+                if off * off >= out * out * long or drop.az + (drop.bz - drop.az) * t >= depth[at]
+                    continue
+                for k, c in color.enumerate()
+                    px[at * 4 + k] = mix(c, px[at * 4 + k], drop.alpha * gfx3d.rain_along(t))
 
 ## Draws the scene's particles over the items (std.gfx3d.40): each a rectangle
 ## on the screen at one depth, hidden by what is nearer and hiding nothing.

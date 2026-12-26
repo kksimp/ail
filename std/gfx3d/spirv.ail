@@ -6821,3 +6821,476 @@ pub fn smooth_fragment_words() List[int]
     m.op(253, [])
     m.op(56, [])
     finish(m)
+
+## A shader being written in three parts: what marks its ids, what declares
+## types, constants and variables, and the body of `main`. A constant is
+## declared where it is first wanted.
+struct Sh
+    marks List[int]
+    head List[int]
+    body List[int]
+    next int
+    glsl int = 0
+    void_t int = 0
+    fn_t int = 0
+    float_t int = 0
+    int_t int = 0
+    uint_t int = 0
+    bool_t int = 0
+    v3 int = 0
+    v4 int = 0
+    mat4 int = 0
+
+fn Sh.id(mut self) int
+    self.next += 1
+    self.next - 1
+
+fn Sh.mark(mut self, code int, args List[int])
+    self.marks.push((args.len() + 1) * 65536 + code)
+    self.marks.extend(args)
+
+fn Sh.h(mut self, code int, args List[int])
+    self.head.push((args.len() + 1) * 65536 + code)
+    self.head.extend(args)
+
+fn Sh.b(mut self, code int, args List[int])
+    self.body.push((args.len() + 1) * 65536 + code)
+    self.body.extend(args)
+
+## An instruction of the body with a result of type `kind`.
+fn Sh.e(mut self, code int, kind int, args List[int]) int
+    id := self.id()
+    mut all := [kind, id]
+    all.extend(args)
+    self.b(code, all)
+    id
+
+fn Sh.types(mut self)
+    self.glsl = self.id()
+    self.void_t = self.id()
+    self.fn_t = self.id()
+    self.float_t = self.id()
+    self.int_t = self.id()
+    self.uint_t = self.id()
+    self.bool_t = self.id()
+    self.v3 = self.id()
+    self.v4 = self.id()
+    self.mat4 = self.id()
+    self.h(19, [self.void_t])
+    self.h(33, [self.fn_t, self.void_t])
+    self.h(22, [self.float_t, 32])
+    self.h(21, [self.int_t, 32, 1])
+    self.h(21, [self.uint_t, 32, 0])
+    self.h(20, [self.bool_t])
+    self.h(23, [self.v3, self.float_t, 3])
+    self.h(23, [self.v4, self.float_t, 4])
+    self.h(24, [self.mat4, self.v4, 4])
+
+fn Sh.f(mut self, v float) int
+    id := self.id()
+    self.h(43, [self.float_t, id, float_bits32(v)])
+    id
+
+fn Sh.i(mut self, v int) int
+    id := self.id()
+    self.h(43, [self.int_t, id, v & 0xFFFFFFFF])
+    id
+
+fn Sh.add(mut self, a int, b int) int
+    self.e(129, self.float_t, [a, b])
+
+fn Sh.sub(mut self, a int, b int) int
+    self.e(131, self.float_t, [a, b])
+
+fn Sh.mul(mut self, a int, b int) int
+    self.e(133, self.float_t, [a, b])
+
+fn Sh.div(mut self, a int, b int) int
+    self.e(136, self.float_t, [a, b])
+
+## A function of GLSL.std.450 with a result of type `kind`.
+fn Sh.ext(mut self, code int, kind int, args List[int]) int
+    mut all := [self.glsl, code]
+    all.extend(args)
+    self.e(12, kind, all)
+
+fn Sh.sin(mut self, a int) int
+    self.ext(13, self.float_t, [a])
+
+fn Sh.cos(mut self, a int) int
+    self.ext(14, self.float_t, [a])
+
+fn Sh.sqrt(mut self, a int) int
+    self.ext(31, self.float_t, [a])
+
+fn Sh.exp(mut self, a int) int
+    self.ext(27, self.float_t, [a])
+
+fn Sh.floor(mut self, a int) int
+    self.ext(8, self.float_t, [a])
+
+fn Sh.least(mut self, a int, b int) int
+    self.ext(37, self.float_t, [a, b])
+
+fn Sh.most(mut self, a int, b int) int
+    self.ext(40, self.float_t, [a, b])
+
+fn Sh.iadd(mut self, a int, b int) int
+    self.e(128, self.int_t, [a, b])
+
+fn Sh.imul(mut self, a int, b int) int
+    self.e(132, self.int_t, [a, b])
+
+fn Sh.iand(mut self, a int, b int) int
+    self.e(199, self.int_t, [a, b])
+
+fn Sh.shr(mut self, a int, b int) int
+    self.e(194, self.int_t, [a, b])
+
+fn Sh.to_f(mut self, a int) int
+    self.e(111, self.float_t, [a])
+
+fn Sh.to_i(mut self, a int) int
+    self.e(110, self.int_t, [a])
+
+fn Sh.vec3(mut self, x int, y int, z int) int
+    self.e(80, self.v3, [x, y, z])
+
+fn Sh.part(mut self, v int, k int) int
+    self.e(81, self.float_t, [v, k])
+
+fn Sh.scaled(mut self, v int, s int) int
+    self.e(142, self.v3, [v, s])
+
+fn Sh.vadd(mut self, a int, b int) int
+    self.e(129, self.v3, [a, b])
+
+fn Sh.vsub(mut self, a int, b int) int
+    self.e(131, self.v3, [a, b])
+
+fn Sh.vmul(mut self, a int, b int) int
+    self.e(133, self.v3, [a, b])
+
+fn Sh.dot(mut self, a int, b int) int
+    self.e(148, self.float_t, [a, b])
+
+fn Sh.unit(mut self, a int) int
+    self.ext(69, self.v3, [a])
+
+## `b` where `pick`, else `a`.
+fn Sh.pick(mut self, pick int, b int, a int) int
+    self.e(169, self.float_t, [pick, b, a])
+
+fn Sh.less(mut self, a int, b int) int
+    self.e(184, self.bool_t, [a, b])
+
+## `a` towards `b` by `t`, each a vector of three and `t` one number.
+fn Sh.vmix(mut self, a int, b int, t int) int
+    self.ext(46, self.v3, [a, b, self.vec3(t, t, t)])
+
+fn Sh.words(self, lead List[int]) List[int]
+    mut out := [0x07230203, 0x00010000, 0, self.next, 0]
+    out.extend(lead)
+    out.extend(self.marks)
+    out.extend(self.head)
+    out.extend(self.body)
+    out
+
+# ---- Rain (std.gfx3d.116) ----
+
+## The vertex shader of rain: it makes point `VertexIndex` of the strip of
+## streak `InstanceIndex` as `gfx3d.rain_drop` does. Set 0 holds the
+## `Scene.rain_block` as floats at binding 0 and the sun's shadow map, for the roof cover, at
+## binding 1. The color goes to location 0.
+pub fn rain_vertex_words() List[int]
+    mut s := Sh(marks: [], head: [], body: [], next: 1)
+    entry := s.id()
+    vertex := s.id()
+    instance := s.id()
+    out_pos := s.id()
+    out_color := s.id()
+    out_along := s.id()
+    s.types()
+    floats_t := s.id()
+    frame_t := s.id()
+    frame_ptr := s.id()
+    frame := s.id()
+    shade_map := s.id()
+    float_ptr := s.id()
+    in_int := s.id()
+    out_v4 := s.id()
+    out_float := s.id()
+    lead := [
+        2 * 65536 + 17,
+        1,
+        6 * 65536 + 11,
+        s.glsl,
+        0x4C534C47,
+        0x6474732E,
+        0x3035342E,
+        0,
+        3 * 65536 + 14,
+        0,
+        1,
+        10 * 65536 + 15,
+        0,
+        entry,
+        MAIN_A,
+        0,
+        vertex,
+        instance,
+        out_pos,
+        out_color,
+        out_along,
+    ]
+    # BuiltIn 11: VertexIndex 42, InstanceIndex 43, Position 0. Location 30,
+    # DescriptorSet 34, Binding 33, ArrayStride 6, BufferBlock 3, Offset 35.
+    s.mark(71, [vertex, 11, 42])
+    s.mark(71, [instance, 11, 43])
+    s.mark(71, [out_pos, 11, 0])
+    s.mark(71, [out_color, 30, 0])
+    s.mark(71, [out_along, 30, 1])
+    s.mark(71, [floats_t, 6, 4])
+    s.mark(71, [frame_t, 3])
+    s.mark(72, [frame_t, 0, 35, 0])
+    s.mark(71, [frame, 34, 0])
+    s.mark(71, [frame, 33, 0])
+    s.mark(71, [shade_map, 34, 0])
+    s.mark(71, [shade_map, 33, 1])
+    # Storage classes: Input 1, Uniform 2, Output 3.
+    s.h(29, [floats_t, s.float_t])
+    s.h(30, [frame_t, floats_t])
+    s.h(32, [frame_ptr, 2, frame_t])
+    s.h(59, [frame_ptr, frame, 2])
+    s.h(59, [frame_ptr, shade_map, 2])
+    s.h(32, [float_ptr, 2, s.float_t])
+    s.h(32, [in_int, 1, s.int_t])
+    s.h(59, [in_int, vertex, 1])
+    s.h(59, [in_int, instance, 1])
+    s.h(32, [out_v4, 3, s.v4])
+    s.h(59, [out_v4, out_pos, 3])
+    s.h(59, [out_v4, out_color, 3])
+    s.h(32, [out_float, 3, s.float_t])
+    s.h(59, [out_float, out_along, 3])
+    c0 := s.i(0)
+    zero := s.f(0.0)
+    one := s.f(1.0)
+    half := s.f(0.5)
+    s.b(54, [s.void_t, entry, 0, s.fn_t])
+    s.b(248, [s.id()])
+    v := s.e(61, s.int_t, [vertex])
+    i := s.e(61, s.int_t, [instance])
+    mut b := List[int]()
+    for k in 0..gfx3d.RAIN_FLOATS
+        b.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(k)])]))
+    # The part from 0 to 1 that each of five multipliers gives the drop, in
+    # 32-bit whole numbers. Bitcast 124, IMul 132, ConvertUToF 112.
+    ui := s.e(124, s.uint_t, [i])
+    by32 := s.f(1.0 / 4294967296.0)
+    mut part := List[int]()
+    for by in [3518319155, 2882110345, 2360945575, 1640531527, 3266489917, 668265263]
+        k := s.id()
+        s.h(43, [s.uint_t, k, by])
+        part.push(s.mul(s.e(112, s.float_t, [s.e(132, s.uint_t, [ui, k])]), by32))
+    class := s.mul(part[4], s.f(15.0))
+    side := s.mul(b[20], s.pick(s.less(class, one), s.f(0.125), s.pick(
+        s.less(class, s.f(3.0)),
+        s.f(0.25),
+        s.pick(s.less(class, s.f(7.0)), half, one),
+    )))
+    high := s.mul(b[21], s.pick(s.less(class, s.f(3.0)), one, s.f(2.0)))
+    sizes := [side, high, side]
+    eye := [b[16], b[17], b[18]]
+    mut at := List[int]()
+    for axis in 0..3
+        corner := s.sub(eye[axis], s.mul(sizes[axis], half))
+        turn := s.add(s.add(part[axis], s.div(b[24 + axis], sizes[axis])), half)
+        at.push(s.add(corner, s.mul(s.sub(turn, s.floor(turn)), sizes[axis])))
+    x := at[0]
+    y := at[1]
+    z := at[2]
+    dx0 := s.sub(x, b[16])
+    dy0 := s.sub(y, b[17])
+    dz0 := s.sub(z, b[18])
+    level := s.add(s.mul(dx0, dx0), s.mul(dz0, dz0))
+    flat := s.sqrt(level)
+    away := s.sqrt(s.add(level, s.mul(dy0, dy0)))
+    # Each streak has a strength of its own.
+    mut alpha := s.mul(b[43], s.add(s.f(0.55), s.mul(s.f(0.45), part[5])))
+    alpha = s.mul(alpha, s.ext(43, s.float_t, [s.sub(away, s.f(gfx3d.RAIN_NEAR)), zero, one]))
+    far_share := s.least(s.div(flat, s.mul(b[20], half)), one)
+    alpha = s.mul(alpha, s.sub(one, s.mul(s.f(0.75), far_share)))
+    edge := s.div(s.sub(s.mul(side, half), flat), s.mul(side, s.f(0.05)))
+    alpha = s.mul(alpha, s.ext(43, s.float_t, [edge, zero, one]))
+    last := s.mul(s.sub(b[39], s.to_f(i)), s.f(1.0 / 64.0))
+    alpha = s.mul(alpha, s.ext(43, s.float_t, [last, zero, one]))
+    # The streak leans by the gust where it is.
+    phase := s.sub(b[35], s.mul(s.add(s.mul(x, b[32]), s.mul(z, b[33])), b[36]))
+    lean := s.mul(b[34], s.add(b[37], s.mul(b[38], s.sin(phase))))
+    lx := s.mul(b[32], lean)
+    lz := s.mul(b[33], lean)
+    deep := s.f(gfx3d.RAIN_FALL)
+    long := s.sqrt(s.add(s.add(s.mul(lx, lx), s.mul(deep, deep)), s.mul(lz, lz)))
+    varied := s.add(s.f(0.7), s.mul(s.f(0.6), part[3]))
+    hl := s.div(s.mul(s.mul(b[27], varied), half), long)
+    off := [s.mul(lx, hl), s.sub(zero, s.mul(deep, hl)), s.mul(lz, hl)]
+    # The roof cover (gfx3d.rain_open), at the drop's own height.
+    slot := b[44..56]
+    tx := s.add(s.mul(x, slot[0]), slot[2])
+    ty := s.add(s.mul(z, slot[1]), slot[3])
+    edge_in := s.f(gfx3d.RAIN_EDGE)
+    past := s.f(gfx3d.RAIN_EDGE - 1.0)
+    # FOrdGreaterThanEqual 190, FOrdLessThanEqual 188, LogicalAnd 167.
+    mut inside := s.less(zero, slot[11])
+    for test in [
+        s.e(190, s.bool_t, [tx, s.add(slot[4], edge_in)]),
+        s.e(188, s.bool_t, [tx, s.sub(slot[6], past)]),
+        s.e(190, s.bool_t, [ty, s.add(slot[5], edge_in)]),
+        s.e(188, s.bool_t, [ty, s.sub(slot[7], past)]),
+    ]
+        inside = s.e(167, s.bool_t, [inside, test])
+    near := s.sub(s.least(s.add(s.mul(y, slot[8]), slot[9]), one), slot[10])
+    texel := s.iadd(s.imul(s.to_i(s.floor(ty)), s.i(gfx3d.SHADOW_SIZE)), s.to_i(s.floor(tx)))
+    where := s.e(169, s.int_t, [inside, texel, c0])
+    caster := s.e(61, s.float_t, [s.e(65, float_ptr, [shade_map, c0, where])])
+    bare := s.pick(s.e(188, s.bool_t, [near, caster]), one, zero)
+    open := s.pick(inside, bare, one)
+    alpha = s.mul(alpha, open)
+    # The two ends in clip space.
+    mut ends := List[List[int]]()
+    for sign in [s.f(-1.0), one]
+        px := s.add(x, s.mul(off[0], sign))
+        py := s.add(y, s.mul(off[1], sign))
+        pz := s.add(z, s.mul(off[2], sign))
+        mut clip := List[int]()
+        for row in 0..4
+            clip.push(s.add(
+                s.add(s.mul(b[row], px), s.mul(b[4 + row], py)),
+                s.add(s.mul(b[8 + row], pz), b[12 + row]),
+            ))
+        ends.push(clip)
+    mut shown := s.e(167, s.bool_t, [s.less(zero, alpha), s.less(s.f(0.05), ends[0][3])])
+    for test in [
+        s.less(s.f(0.05), ends[1][3]),
+        s.e(190, s.bool_t, [ends[0][2], zero]),
+        s.e(190, s.bool_t, [ends[1][2], zero]),
+    ]
+        shown = s.e(167, s.bool_t, [shown, test])
+    width_t := b[22]
+    height_t := b[23]
+    mut screen := List[List[int]]()
+    for clip in ends
+        screen.push([
+            s.mul(s.mul(s.add(s.div(clip[0], clip[3]), one), half), width_t),
+            s.mul(s.mul(s.sub(one, s.div(clip[1], clip[3])), half), height_t),
+            s.div(clip[2], clip[3]),
+        ])
+    width := b[31]
+    # Which point of the strip: the end (0 or 1) is its upper bit, the side
+    # its lower. IEqual 170, LogicalOr 166.
+    at_end := s.e(175, s.bool_t, [v, s.i(2)])
+    right := s.e(166, s.bool_t, [s.e(170, s.bool_t, [v, s.i(1)]), s.e(170, s.bool_t, [v, s.i(3)])])
+    sign := s.pick(right, one, s.f(-1.0))
+    ux := s.sub(screen[1][0], screen[0][0])
+    uy := s.sub(screen[1][1], screen[0][1])
+    ulen := s.sqrt(s.most(s.add(s.mul(ux, ux), s.mul(uy, uy)), s.f(1.0e-6)))
+    spread := s.div(s.mul(s.mul(width, half), sign), ulen)
+    at_x := s.add(s.pick(at_end, screen[1][0], screen[0][0]), s.mul(uy, spread))
+    at_y := s.sub(s.pick(at_end, screen[1][1], screen[0][1]), s.mul(ux, spread))
+    two := s.f(2.0)
+    ndc_x := s.sub(s.mul(s.div(at_x, width_t), two), one)
+    ndc_y := s.sub(s.mul(s.div(at_y, height_t), two), one)
+    depth := s.pick(at_end, screen[1][2], screen[0][2])
+    s.b(62, [out_pos, s.e(80, s.v4, [
+        s.pick(shown, ndc_x, zero),
+        s.pick(shown, ndc_y, zero),
+        s.pick(shown, depth, s.f(-1.0)),
+        one,
+    ])])
+    # The light: the sky's and the sun's, and the lamps' at the drop.
+    mut rgb := [b[40], b[41], b[42]]
+    lamps := s.to_i(b[56])
+    for k in 0..gfx3d.RAIN_LAMPS
+        first := 64 + k * 8
+        vx := s.sub(b[first], x)
+        vy := s.sub(b[first + 1], y)
+        vz := s.sub(b[first + 2], z)
+        d := s.sqrt(s.add(s.add(s.mul(vx, vx), s.mul(vy, vy)), s.mul(vz, vz)))
+        near_lamp := s.most(s.sub(one, s.div(d, s.most(b[first + 3], s.f(0.001)))), zero)
+        # SLessThan 177.
+        lit := s.pick(s.e(177, s.bool_t, [s.i(k), lamps]), s.mul(near_lamp, near_lamp), zero)
+        for c in 0..3
+            rgb[c] = s.add(rgb[c], s.mul(b[first + 4 + c], lit))
+    for c, gain in [s.f(0.7), s.f(0.75), s.f(0.82)].enumerate()
+        floor_c := s.f(if c == 0 then 0.12 elif c == 1 then 0.13 else 0.15)
+        rgb[c] = s.least(s.add(s.mul(rgb[c], gain), floor_c), one)
+    # Fog by the drop's distance.
+    thick := s.mul(b[57], s.exp(s.sub(zero, s.mul(b[59], s.most(y, zero)))))
+    taken := s.sub(one, s.exp(s.sub(zero, s.mul(thick, s.most(s.sub(away, b[58]), zero)))))
+    for c in 0..3
+        rgb[c] = s.add(rgb[c], s.mul(s.sub(b[60 + c], rgb[c]), taken))
+    s.b(62, [out_along, s.pick(at_end, one, zero)])
+    s.b(62, [out_color, s.e(80, s.v4, [rgb[0], rgb[1], rgb[2], alpha])])
+    s.b(253, [])
+    s.b(56, [])
+    s.words(lead)
+
+## The fragment shader of rain: the color the vertex shader worked out, its
+## alpha coming and going along the streak (`gfx3d.rain_along`).
+pub fn rain_fragment_words() List[int]
+    mut s := Sh(marks: [], head: [], body: [], next: 1)
+    entry := s.id()
+    in_color := s.id()
+    out_color := s.id()
+    in_along := s.id()
+    s.types()
+    in_v4 := s.id()
+    out_v4 := s.id()
+    in_float := s.id()
+    lead := [
+        2 * 65536 + 17,
+        1,
+        6 * 65536 + 11,
+        s.glsl,
+        0x4C534C47,
+        0x6474732E,
+        0x3035342E,
+        0,
+        3 * 65536 + 14,
+        0,
+        1,
+        8 * 65536 + 15,
+        4,
+        entry,
+        MAIN_A,
+        0,
+        in_color,
+        out_color,
+        in_along,
+        3 * 65536 + 16,
+        entry,
+        7,
+    ]
+    s.mark(71, [in_color, 30, 0])
+    s.mark(71, [out_color, 30, 0])
+    s.mark(71, [in_along, 30, 1])
+    s.h(32, [in_v4, 1, s.v4])
+    s.h(59, [in_v4, in_color, 1])
+    s.h(32, [out_v4, 3, s.v4])
+    s.h(59, [out_v4, out_color, 3])
+    s.h(32, [in_float, 1, s.float_t])
+    s.h(59, [in_float, in_along, 1])
+    zero := s.f(0.0)
+    one := s.f(1.0)
+    three := s.f(3.0)
+    s.b(54, [s.void_t, entry, 0, s.fn_t])
+    s.b(248, [s.id()])
+    c := s.e(61, s.v4, [in_color])
+    along := s.e(61, s.float_t, [in_along])
+    share := s.ext(43, s.float_t, [s.mul(three, s.least(along, s.sub(one, along))), zero, one])
+    # OpCompositeExtract 81, OpCompositeInsert 82.
+    alpha := s.mul(s.e(81, s.float_t, [c, 3]), share)
+    s.b(62, [out_color, s.e(82, s.v4, [alpha, c, 3])])
+    s.b(253, [])
+    s.b(56, [])
+    s.words(lead)

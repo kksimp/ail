@@ -1039,6 +1039,16 @@ pub struct Scene
     ## The direction the wind blows in and, as its length, how hard: it sways
     ## the items with a `sway`, in time with `time` (std.gfx3d.42).
     pub wind Vec3? = none
+    ## Rain falling around the camera, 0 (none, at no cost) to 1
+    ## (std.gfx3d.116): thin streaks that fall with the wind, lit by the sky,
+    ## the sun and lamps, and with `rain_cover` kept from under roofs. It says
+    ## nothing about the ground: give `wetness` for that.
+    pub rain float = 0.0
+    ## The share of the wind the falling drops take (std.gfx3d.116): they stay
+    ## near upright.
+    pub rain_lean float = 0.25
+    ## A streak's width in pixels of the picture, at any distance.
+    pub rain_width float = 1.2
     ## How that wind gusts: how fast, how far apart, and how much of the push
     ## comes and goes (std.gfx3d.42); `none` is `Gusts()`.
     pub gusts Gusts? = none
@@ -2066,6 +2076,8 @@ pub fn Scene.needs_lamps(self, uses int? = none) bool
         or self.light.bounce > 0.0
         or self.wetness > 0.0
         or self.shadow_steps() > 1
+        # The rain's square leaves the sun's only a quarter of the map.
+        or self.covered()
         or (self.sky and self.environment != none)
         or self.fog != none
         or self.grade != none
@@ -4403,7 +4415,10 @@ pub RAIN_EDGE := 6.0
 ## `rain_cover`, wetness, shadows and a camera with an eye.
 pub fn Scene.covered(self) bool
     how := self.rain_cover else return false
-    how.size > 0.0 and self.wetness > 0.0 and self.light.shadows and self.camera.eye() != none
+    how.size > 0.0
+        and (self.wetness > 0.0 or self.rain > 0.0)
+        and self.light.shadows
+        and self.camera.eye() != none
 
 ## The rain's square of the shadow map (std.gfx3d.85), `none` without
 ## `covered`: seen from straight above, its middle at the camera's eye moved
@@ -4473,6 +4488,22 @@ pub fn rain_slot(square ShadowStep?, flip bool = false) List[float]
         1.0,
     ]
 
+## 1 where the one texel of `map` over the place lets the rain down to it and
+## 0 where it does not, as `rain_open` with no soft edge: a streak is thin, and
+## this is read for every drop.
+fn rain_bare(map List[float], slot List[float], x float, y float, z float) float
+    if slot.len() < 12 or slot[11] <= 0.0
+        return 1.0
+    tx := x * slot[0] + slot[2]
+    ty := z * slot[1] + slot[3]
+    if tx < slot[4] + RAIN_EDGE
+        or tx > slot[6] - RAIN_EDGE + 1.0
+        or ty < slot[5] + RAIN_EDGE
+        or ty > slot[7] - RAIN_EDGE + 1.0
+        return 1.0
+    near := (y * slot[8] + slot[9]).min(1.0) - slot[10]
+    if near <= map[ty.floor().to_int() * SHADOW_SIZE + tx.floor().to_int()] then 1.0 else 0.0
+
 ## How open to the rain the place `x`, `y`, `z` is, from 0 under a cover to 1
 ## under the sky (std.gfx3d.85): the share of the 2 by 2 texels around it in
 ## `map`, the shadow map, that it is not under, as shadows count theirs
@@ -4501,6 +4532,245 @@ pub fn rain_open(map List[float], slot List[float], x float, y float, z float) f
             if near <= map[(iy + j) * SHADOW_SIZE + ix + i]
                 seen += across[i + 1] * down[j + 1]
     seen * 0.25
+
+# ---- Rain in the air (std.gfx3d.116) ----
+
+## The streaks around the eye at `rain` 1.
+pub RAIN_DROPS := 20000
+## Each drop wraps in a box of its own around the eye, `RAIN_SPAN` wide, or a
+## half, a quarter or an eighth of it, for 8, 4, 2 and 1 drops in 15: so the
+## streaks are spread about evenly by their distance out to half the span.
+pub RAIN_SPAN := 80.0
+## The height of the two narrow boxes; the two wide ones are twice as high.
+pub RAIN_HEIGHT := 14.0
+## Drops come in from this far of the eye to one unit farther.
+pub RAIN_NEAR := 1.3
+## Units a second a drop falls, how far the wind would carry it for each unit
+## of `Scene.wind` in a second (of which it takes `Scene.rain_lean`), and the
+## seconds of its path one streak shows.
+pub RAIN_FALL := 9.0
+pub RAIN_DRIFT := 4.0
+pub RAIN_SHUTTER := 0.06
+## How much of what is behind a near streak hides. At half the span it hides a
+## quarter as much.
+pub RAIN_ALPHA := 0.42
+## The most lamps that light the rain: the first of `lamps_in_order`.
+pub RAIN_LAMPS := 4
+## The floats of the rain's block (`Scene.rain_block`).
+pub RAIN_FLOATS := 96
+
+## How many streaks are drawn.
+pub fn Scene.rain_drops(self) int
+    if not (self.rain > 0.0)
+        return 0
+    (self.rain.min(1.0) * RAIN_DROPS.to_float()).ceil().to_int()
+
+fn wrapped(v float) float
+    v - v.floor()
+
+## `v` less the whole numbers of `period` in it.
+fn folded(v float, period float) float
+    wrapped(v / period) * period
+
+## What a renderer's rain shader reads for a `w` by `h` view seen by `seen`,
+## `RAIN_FLOATS` numbers: the matrix (0); the eye and the streaks drawn (16);
+## the widest box's side, the lowest's height, and `w`, `h` (20); how far the
+## drops have got, within the boxes (24), and the streak's length (27); the
+## mean fall, a unit way (28), and the width (31); the wind across the ground,
+## x and z (32), the speed the drops take of it (34), and the gusts' clock
+## (35); their ripple, steady part and share (36); the drops' number with its
+## part (39); the light's color (40) and the alpha (43); `rain_slot` (44); the
+## lamps (56); the fog's density, start, falloff and color (57); and from 64
+## eight a lamp: place and reach, color times strength.
+pub fn Scene.rain_block(self, seen Mat4, w int, h int, flip bool = false) List[float]
+    mut out := [0.0 for _ in 0..RAIN_FLOATS]
+    for i in 0..16
+        out[i] = seen.m[i]
+    eye := self.camera.eye() else v3(0.0, 0.0, 0.0)
+    wind := self.wind else v3(0.0, 0.0, 0.0)
+    ripple, steady, share := self.gusting().parts()
+    across := (wind.x * wind.x + wind.z * wind.z).sqrt()
+    taken := RAIN_DRIFT * self.rain_lean
+    dx := wind.x * taken * steady
+    dz := wind.z * taken * steady
+    speed := (dx * dx + RAIN_FALL * RAIN_FALL + dz * dz).sqrt()
+    # How far the drops have fallen and drifted, less the eye, so that they
+    # stay put in the world as the eye moves. Folded into a length that every
+    # box divides, and worked out in 64 bits.
+    numbers := [
+        eye.x,
+        eye.y,
+        eye.z,
+        self.rain_drops().to_float(),
+        RAIN_SPAN,
+        RAIN_HEIGHT,
+        w.to_float(),
+        h.to_float(),
+        folded(dx * self.time - eye.x, RAIN_SPAN),
+        folded(0.0 - RAIN_FALL * self.time - eye.y, RAIN_HEIGHT * 2.0),
+        folded(dz * self.time - eye.z, RAIN_SPAN),
+        speed * RAIN_SHUTTER,
+        dx / speed,
+        0.0 - RAIN_FALL / speed,
+        dz / speed,
+        self.rain_width.max(1.0),
+        if across > 0.0 then wind.x / across else 0.0,
+        if across > 0.0 then wind.z / across else 0.0,
+        across * taken,
+        self.time * self.gusting().speed,
+        ripple,
+        steady,
+        share,
+        self.rain.min(1.0) * RAIN_DROPS.to_float(),
+    ]
+    for i, v in numbers.enumerate()
+        out[16 + i] = v
+    # The sky's light and half the sun's.
+    sun := part_of(self.light.sun_color)
+    sky := part_of(self.light.ambient_color)
+    glint := self.light.diffuse * 0.5
+    out[40] = sky.x * self.light.ambient + sun.x * glint
+    out[41] = sky.y * self.light.ambient + sun.y * glint
+    out[42] = sky.z * self.light.ambient + sun.z * glint
+    out[43] = RAIN_ALPHA
+    for i, v in rain_slot(self.rain_square(), flip: flip).enumerate()
+        out[44 + i] = v
+    # Fog (std.gfx3d.38) by the drop's distance.
+    if fog := self.fog
+        haze := part_of(fog.color)
+        for i, v in [fog.density, fog.start, fog.falloff, haze.x, haze.y, haze.z].enumerate()
+            out[57 + i] = v
+    lamps := self.lamps_in_order()
+    count := lamps.len().min(RAIN_LAMPS)
+    out[56] = count.to_float()
+    for k in 0..count
+        lamp := lamps[k]
+        color := part_of(lamp.color).times(lamp.strength)
+        for i, v in [
+            lamp.at.x,
+            lamp.at.y,
+            lamp.at.z,
+            lamp.reach,
+            color.x,
+            color.y,
+            color.z,
+        ].enumerate()
+            out[64 + k * 8 + i] = v
+    out
+
+## The part from 0 to 1 that `by` gives drop `i`, in 32-bit whole numbers.
+fn dealt(i int, by int) float
+    ((i * by) & 0xffffffff).to_float() / 4294967296.0
+
+fn part_of(color int) Vec3
+    v3(
+        (color / 65536 % 256).to_float() / 255.0,
+        (color / 256 % 256).to_float() / 255.0,
+        (color % 256).to_float() / 255.0,
+    )
+
+## How much of a streak's alpha is left at `t`, from 0 at one end to 1 at the
+## other: it comes and goes over the outer thirds, so that it reads as a drop
+## in motion.
+pub fn rain_along(t float) float
+    (3.0 * t.min(1.0 - t)).max(0.0).min(1.0)
+
+## One streak on the screen: its two ends in pixels, their depths as
+## the depth picture holds them, its width in pixels, its color and alpha.
+pub struct Drop
+    pub ax float
+    pub ay float
+    pub az float
+    pub bx float
+    pub by float
+    pub bz float
+    pub width float
+    pub color Vec3
+    pub alpha float
+
+## Drop `i`, from the `rain_block`, as the GPU's rain shaders work it out;
+## `none` for one that is not seen. `map` is the shadow map, for the cover.
+pub fn rain_drop(block List[float], i int, map List[float] = []) Drop?
+    # Numbers for the box, the place in it and the length, spread evenly for
+    # any count: whole-number arithmetic, the same everywhere.
+    class := dealt(i, 3266489917) * 15.0
+    side := block[20]
+        * (if class < 1.0 then 0.125 elif class < 3.0 then 0.25 elif class < 7.0 then 0.5 else 1.0)
+    high := block[21] * (if class < 3.0 then 1.0 else 2.0)
+    x := block[16] - side * 0.5 + wrapped(dealt(i, 3518319155) + block[24] / side + 0.5) * side
+    y := block[17] - high * 0.5 + wrapped(dealt(i, 2882110345) + block[25] / high + 0.5) * high
+    z := block[18] - side * 0.5 + wrapped(dealt(i, 2360945575) + block[26] / side + 0.5) * side
+    flat := ((x - block[16]) * (x - block[16]) + (z - block[18]) * (z - block[18])).sqrt()
+    near := (x - block[16]) * (x - block[16])
+        + (y - block[17]) * (y - block[17])
+        + (z - block[18]) * (z - block[18])
+    # Each streak has a strength of its own.
+    mut alpha := block[43] * (0.55 + 0.45 * dealt(i, 668265263))
+    alpha *= (near.sqrt() - RAIN_NEAR).max(0.0).min(1.0)
+    # Fainter far off, and in by degrees at the box's edge.
+    alpha *= 1.0 - 0.75 * (flat / (block[20] * 0.5)).min(1.0)
+    alpha *= ((side * 0.5 - flat) / (side * 0.05)).max(0.0).min(1.0)
+    # The last drops of a count that is not full come in by degrees.
+    alpha *= ((block[39] - i.to_float()) / 64.0).max(0.0).min(1.0)
+    if not (alpha > 0.0)
+        return none
+    # The streak leans by the gust where it is.
+    phase := block[35] - (x * block[32] + z * block[33]) * block[36]
+    lean := block[34] * (block[37] + block[38] * phase.sin())
+    mut dx := block[32] * lean
+    mut dz := block[33] * lean
+    deep := RAIN_FALL
+    long := (dx * dx + deep * deep + dz * dz).sqrt()
+    half := block[27] * (0.7 + 0.6 * dealt(i, 1640531527)) * 0.5 / long
+    dx *= half
+    dz *= half
+    dy := 0.0 - deep * half
+    if map.len() > 0
+        alpha *= rain_bare(map, block[44..56], x, y, z)
+    if not (alpha > 0.0)
+        return none
+    ax := block[0] * (x - dx) + block[4] * (y - dy) + block[8] * (z - dz) + block[12]
+    ay := block[1] * (x - dx) + block[5] * (y - dy) + block[9] * (z - dz) + block[13]
+    az := block[2] * (x - dx) + block[6] * (y - dy) + block[10] * (z - dz) + block[14]
+    aw := block[3] * (x - dx) + block[7] * (y - dy) + block[11] * (z - dz) + block[15]
+    bx := block[0] * (x + dx) + block[4] * (y + dy) + block[8] * (z + dz) + block[12]
+    by := block[1] * (x + dx) + block[5] * (y + dy) + block[9] * (z + dz) + block[13]
+    bz := block[2] * (x + dx) + block[6] * (y + dy) + block[10] * (z + dz) + block[14]
+    bw := block[3] * (x + dx) + block[7] * (y + dy) + block[11] * (z + dz) + block[15]
+    if not (aw > 0.05 and bw > 0.05 and az >= 0.0 and bz >= 0.0)
+        return none
+    mut r := block[40]
+    mut g := block[41]
+    mut b := block[42]
+    for k in 0..block[56].to_int()
+        at := 64 + k * 8
+        lx := block[at] - x
+        ly := block[at + 1] - y
+        lz := block[at + 2] - z
+        reach := (1.0 - (lx * lx + ly * ly + lz * lz).sqrt() / block[at + 3].max(0.001)).max(0.0)
+        r += block[at + 4] * reach * reach
+        g += block[at + 5] * reach * reach
+        b += block[at + 6] * reach * reach
+    r = (r * 0.7 + 0.12).min(1.0)
+    g = (g * 0.75 + 0.13).min(1.0)
+    b = (b * 0.82 + 0.15).min(1.0)
+    far := (near.sqrt() - block[58]).max(0.0)
+    taken := 1.0 - (0.0 - block[57] * (0.0 - block[59] * y.max(0.0)).exp() * far).exp()
+    Drop(
+        ax: (ax / aw + 1.0) * 0.5 * block[22],
+        ay: (1.0 - ay / aw) * 0.5 * block[23],
+        az: az / aw,
+        bx: (bx / bw + 1.0) * 0.5 * block[22],
+        by: (1.0 - by / bw) * 0.5 * block[23],
+        bz: bz / bw,
+        width: block[31],
+        color: v3(
+            r + (block[60] - r) * taken,
+            g + (block[61] - g) * taken,
+            b + (block[62] - b) * taken,
+        ),
+        alpha: alpha,
+    )
 
 # ---- Shadows from lamps (std.gfx3d.58) ----
 
