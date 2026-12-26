@@ -343,6 +343,21 @@ gust is `6.28 / ripple` units from the next. `ripple` counts in tenths up to
 `scene.gust(p)` is `gust` at a place for a `sway` above 0, a number without a
 unit from `1 - 2 * share` to 1, and 1 without wind: whatever else the wind
 moves reads it or the three numbers, so that it leans in the same gusts.
+
+**std.gfx3d.114** — a mesh of many plants in one, such as a field merged so
+that it is drawn at once, has no origin for each plant. `Mesh.sway` gives it
+one number a vertex, the vertex's height above its own plant's foot, and a
+swaying item of such a mesh uses it as `h` of std.gfx3d.42 in place of the
+distance above or below `at`. The number is in the mesh's units: it is taken
+without its sign and stretched by the item's size along y. A list of another
+length than the vertices counts as none. The gust is taken where the vertex
+stands, as for any swaying point, so merged plants lean as the same plants
+drawn one by one do, but for the last bits of their positions; a wide crown
+takes each side's own gust, merged or not. A value above the mesh's own height
+is drawn as given, and such a plant at the edge of the picture may be left
+out. A GPU holds the number in the mesh's color stream (`Mesh.tints`), so it
+costs no memory there; a mesh with `sway` holds its red and green in 1023rds,
+up to 4. Picking and `Mesh.bounds` take the mesh as it stands.
 `scene.gust_clock()` is what an item's record carries to a GPU.
 *(ADR 1692, ADR 1809)*
 

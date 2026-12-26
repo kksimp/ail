@@ -237,6 +237,14 @@ pub struct Mesh
     ## Red, green and blue per vertex, 0 to 1, which multiply the surface's
     ## color (std.gfx3d.28); empty for white.
     pub colors List[float] = []
+    ## For a mesh of many plants in one, such as a field merged into one mesh:
+    ## for each vertex its height above its own plant's foot, which the wind
+    ## then sways it by in place of its height above `Instance.at`
+    ## (std.gfx3d.114). In the mesh's own units, so `Instance.size` stretches it
+    ## along y; no more than the mesh itself is high, or a plant at the edge of
+    ## the picture may be left out. Empty, or of another length than the
+    ## vertices, for none. It costs no memory on the GPU.
+    pub sway List[float] = []
     ## A box that lies wholly inside the solid part of the mesh, as its low x,
     ## y and z and then its high ones, or empty for none: an item in view that
     ## stands wholly behind such a box is not drawn (std.gfx3d.78). Nothing may
@@ -269,6 +277,38 @@ pub fn Mesh.triangle_count(self) int
     self.indices.len() / 3
 
 ## Whether every vertex has its four joints and weights.
+## Whether the mesh says of each vertex how high above its plant's foot it
+## stands (std.gfx3d.114).
+pub fn Mesh.stemmed(self) bool
+    self.sway.len() != 0 and self.sway.len() == self.vertex_count()
+
+## Number `i` of the mesh's colors as a GPU's buffer holds them, three a
+## vertex. A mesh with `sway` holds there, for its vertex shaders, red and
+## green as one number of -1 or less (twelve bits each, in 1023rds), then
+## blue, then the vertex's height (std.gfx3d.114).
+fn Mesh.tint(self, i int, tinted bool, stemmed bool) float
+    if not stemmed
+        return if tinted then self.colors[i] else 1.0
+    v := i / 3
+    part := i % 3
+    if part == 2
+        return self.sway[v].abs()
+    if part == 1
+        return if tinted then self.colors[v * 3 + 2] else 1.0
+    red := if tinted then self.colors[v * 3] else 1.0
+    green := if tinted then self.colors[v * 3 + 1] else 1.0
+    r := (red * 1023.0 + 0.5).floor().to_int().max(0).min(4095)
+    g := (green * 1023.0 + 0.5).floor().to_int().max(0).min(4095)
+    0.0 - (1 + r * 4096 + g).to_float()
+
+## The mesh's colors as a GPU's buffer holds them.
+pub fn Mesh.tints(self) List[float]
+    tinted := self.colors.len() == self.positions.len()
+    stemmed := self.stemmed()
+    if tinted and not stemmed
+        return self.colors
+    [self.tint(i, tinted, stemmed) for i in 0..self.vertex_count() * 3]
+
 pub fn Mesh.skinned(self) bool
     n := self.vertex_count() * 4
     n > 0 and self.joints.len() == n and self.weights.len() == n
@@ -432,8 +472,16 @@ pub struct Instance
     pub veil int? = none
 
 ## A box around the item's mesh, which lies between `low` and `high` unposed.
-## `bends` says whether the mesh has joints.
-pub fn Instance.reach(self, bends bool, low Vec3, high Vec3, wind Vec3? = none)(Vec3, Vec3)
+## `bends` says whether the mesh has joints, `stemmed` whether it has `sway`
+## numbers of its own (std.gfx3d.114).
+pub fn Instance.reach(
+    self,
+    bends bool,
+    low Vec3,
+    high Vec3,
+    wind Vec3? = none,
+    stemmed bool = false,
+)(Vec3, Vec3)
     a, b := if bends then posed_bounds(low, high, self.pose) else (low, high)
     blowing := wind else return (a, b)
     lean := blowing.length() * self.sway.abs()
@@ -447,6 +495,9 @@ pub fn Instance.reach(self, bends bool, low Vec3, high Vec3, wind Vec3? = none)(
         y := if corner / 2 % 2 == 0 then a.y else b.y
         z := if corner / 4 == 0 then a.z else b.z
         height = height.max((m[1] * x + m[5] * y + m[9] * z + m[13] - self.at.y).abs())
+    # A vertex's own height is at most the mesh's.
+    if stemmed
+        height = (b.y - a.y).abs() * self.size().y.abs()
     far := lean * height
     size := self.size()
     pad := v3(
@@ -497,14 +548,16 @@ pub fn Scene.gust_clock(self) float
     0.0 - (clock - turn * (clock / turn).floor() + 8.0 * (tenths + 64 * hundredths + 1).to_float())
 
 ## Where the wind takes the world point `p` of `item` at the scene's `time`
-## (std.gfx3d.42). The GPU's vertex shaders do the same.
-pub fn Scene.swayed(self, item Instance, p Vec3) Vec3
+## (std.gfx3d.42). The GPU's vertex shaders do the same. `height` is the point's
+## height above its own plant's foot, where the mesh says it (std.gfx3d.114).
+pub fn Scene.swayed(self, item Instance, p Vec3, height float? = none) Vec3
     blowing := self.wind else return p
     w := blowing.times(item.sway)
     ripple, steady, share := self.gusting().parts()
     across := (w.x * w.x + w.z * w.z).sqrt().max(1.0e-6)
     phase := self.time * self.gusting().speed - (p.x * w.x + p.z * w.z) / across * ripple
-    p.plus(w.times((p.y - item.at.y).abs() * (steady + share * phase.sin())))
+    high := height else (p.y - item.at.y).abs()
+    p.plus(w.times(high * (steady + share * phase.sin())))
 
 ## The gust at the place `p` (std.gfx3d.42): the share of the wind's full push
 ## that is felt there now, a number without a unit, from `1 - 2 * share` to 1
@@ -3459,6 +3512,7 @@ fn Mesh.sizes(self) List[int]
         self.joints.len(),
         self.weights.len(),
         self.colors.len(),
+        self.sway.len(),
     ]
 
 ## `mesh` with its GPU buffer's bytes written (std.gfx3d.75), which is most of
@@ -3548,9 +3602,12 @@ pub fn feed(mesh Mesh, form MeshShape, mut cur MeshFeed, mut out List[u8], room 
                 out.push_f32s_le([0.0.to_f32() for _ in from..to])
             cur.at = to
         elif cur.stream == 3
-            total = if form.tinted then mesh.colors.len() else limit * 3
+            stemmed := mesh.stemmed()
+            total = if form.tinted and not stemmed then mesh.colors.len() else limit * 3
             to := total.min(from + run)
-            if form.tinted
+            if stemmed
+                out.push_f32s_le([mesh.tint(i, form.tinted, true).to_f32() for i in from..to])
+            elif form.tinted
                 out.push_f32s_le([mesh.colors[i].to_f32() for i in from..to])
             else
                 out.push_f32s_le([1.0.to_f32() for _ in from..to])
@@ -3688,6 +3745,9 @@ pub struct Places
     ## empties `from` when a mesh's box changes.
     pub from List[float] = []
     pub meshes int = 0
+    ## For each mesh, whether it has `sway` numbers (std.gfx3d.114). A renderer
+    ## fills it.
+    pub stemmed List[bool] = []
     ## How far each item reaches across, up and along the light, six numbers
     ## an item as `Scene.light_spans` has them, with a least of 1.0e30 for an
     ## item that casts nothing; the light's three directions they were worked
@@ -3972,7 +4032,8 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
             continue
         mut low, mut high := boxes[item.mesh]
         if moving
-            a, b := item.reach(bends, low, high, wind: self.wind)
+            stemmed := item.mesh < out.stemmed.len() and out.stemmed[item.mesh]
+            a, b := item.reach(bends, low, high, wind: self.wind, stemmed: stemmed)
             low = a
             high = b
         cx := (low.x + high.x) * 0.5 * sc.x
@@ -4227,7 +4288,13 @@ fn Scene.cast_spans(
         if item.mesh >= boxes.len() and not seen.contains(item.mesh)
             seen[item.mesh] = meshes[item.mesh].bounds()
         unposed, far := if item.mesh < boxes.len() then boxes[item.mesh] else seen[item.mesh]
-        a, b := item.reach(meshes[item.mesh].skinned(), unposed, far, wind: self.wind)
+        a, b := item.reach(
+            meshes[item.mesh].skinned(),
+            unposed,
+            far,
+            wind: self.wind,
+            stemmed: meshes[item.mesh].stemmed(),
+        )
         box := item.span(a, b)
         fx, tx := box.along(rx)
         fy, ty := box.along(ry)

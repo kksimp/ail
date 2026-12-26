@@ -75,6 +75,9 @@ fn blown(scene gfx3d.Scene, item gfx3d.Instance, mesh gfx3d.Mesh)(gfx3d.Mesh, gf
         return (mesh, model)
     mut out := mesh
     out.ready = none
+    stemmed := mesh.stemmed()
+    up := model.m
+    stretch := (up[4] * up[4] + up[5] * up[5] + up[6] * up[6]).sqrt()
     for i in 0..mesh.vertex_count()
         p := moved(
             model,
@@ -82,7 +85,8 @@ fn blown(scene gfx3d.Scene, item gfx3d.Instance, mesh gfx3d.Mesh)(gfx3d.Mesh, gf
             mesh.positions[i * 3 + 1],
             mesh.positions[i * 3 + 2],
         )
-        q := scene.swayed(item, p)
+        height := if stemmed then mesh.sway[i].abs() * stretch else none
+        q := scene.swayed(item, p, height: height)
         out.positions[i * 3] = q.x
         out.positions[i * 3 + 1] = q.y
         out.positions[i * 3 + 2] = q.z
@@ -1803,7 +1807,13 @@ pub fn draw_deep(
                 glow_air(mut px, depth, block, scene, w, h, light, map)
                 hazes = none
         unposed, far := boxes[item.mesh]
-        low, high := item.reach(meshes[item.mesh].skinned(), unposed, far, wind: scene.wind)
+        low, high := item.reach(
+            meshes[item.mesh].skinned(),
+            unposed,
+            far,
+            wind: scene.wind,
+            stemmed: meshes[item.mesh].stemmed(),
+        )
         if not scene.camera.sees(item.model(), low, high)
             continue
         mesh, model := blown(scene, item, meshes[item.mesh].posed(item.pose))
