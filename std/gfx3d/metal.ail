@@ -562,9 +562,10 @@ SHADERS := """
     // What the frame before showed where the line from `from` along `way`
     // meets it, and in w how much of it counts (std.gfx3d.84).
     static float4 glass_found(constant Frame& f, texture2d<float> was, texture2d<float> deep,
-                              float3 from, float3 way, float start, float lift, bool now, sampler smooth) \{
+                              float3 from, float3 way, float start, float lift, bool now, bool even, sampler smooth) \{
         // Water asks this frame's depths by its camera, f.now, and only the
-        // color of the frame before (std.gfx3d.120).
+        // color of the frame before (std.gfx3d.120). Water that stands on a
+        // surface asks as evenly, all of the frame before (std.gfx3d.145).
         constant float4* b = now ? f.now : f.glass;
         float whole = 1.0;
         float3 to = from + way * b[4].x;
@@ -583,7 +584,7 @@ SHADERS := """
         bool met = false;
         bool gone = false;
         int steps = 12;
-        if (now) \{
+        if (even) \{
             // Fewer places on a line that is short in the picture.
             float2 span = (float2(e.x, e.y) / e.w - float2(a.x, a.y) / a.w) * float2(0.5 * b[4].z / b[4].w, 0.5);
             steps = int(clamp(ceil(length(span) * 90.0), 4.0, 24.0));
@@ -591,7 +592,7 @@ SHADERS := """
         for (int i = 0; i < steps; i++) \{
             float part = (float(i) + start) / float(steps);
             float t = part * part;
-            if (now && (met || gone)) break;
+            if (even && (met || gone)) break;
             if (!met && !gone) \{
                 float4 g = glass_at(b, deep, a, e, t);
                 if (g.x < 0.0) \{
@@ -615,7 +616,7 @@ SHADERS := """
         if (g.x < 0.0 || g.z > b[4].y + 0.03 * g.w) return float4(0.0);
         float sure = 1.0;
         float2 spot = float2(0.0);
-        if (now) \{
+        if (even) \{
             // Towards a miss it fades into what it mirrors without the frame.
             float most = b[4].y + 0.03 * g.w;
             sure = 1.0 - smoothstep(most * 0.5, most, g.z);
@@ -634,7 +635,7 @@ SHADERS := """
         float v = (g.y + 0.5) / b[4].w;
         float edge = smoothstep(0.0, 0.08, min(min(u, 1.0 - u), min(v, 1.0 - v)));
         float much = edge * (1.0 - smoothstep(0.8, 1.0, high)) * sure;
-        float4 c = now ? was.sample(smooth, spot, level(0.0)) : was.read(uint2(int(g.x), int(g.y)));
+        float4 c = even ? was.sample(smooth, spot, level(0.0)) : was.read(uint2(int(g.x), int(g.y)));
         return float4(c.x, c.y, c.z, much);
     }
     // Light probes (std.gfx3d.94): the same sums as `probes.Probes.blend`,
@@ -1675,7 +1676,10 @@ SHADERS := """
         // A leaf darkens half as much (gfx3d.WET_LEAF).
         wet *= 1.0 - 0.5 * (leaf ? 1.0 - soak : leafy);
         shine += max(0.5 - 0.25 * soak - shine, 0.0) * film;
-        gloss += max(48.0 + 464.0 * film * film * film * film * pool * (1.0 - soak) - gloss, 0.0) * film;
+        float pools = film * film * film * film * pool * (1.0 - soak);
+        gloss += max(48.0 + 464.0 * pools - gloss, 0.0) * film;
+        // gfx3d.water_stands: it mirrors the way water does.
+        bool stands = max(pools, puddle) > 0.01;
         // Standing water's shine and gloss (std.gfx3d.82).
         shine += max(0.9 - shine, 0.0) * puddle;
         gloss += max(512.0 - gloss, 0.0) * puddle;
@@ -1872,9 +1876,9 @@ SHADERS := """
                         int gm = gx ^ gy;
                         int turn = ((gm & 1) << 3) | ((gy & 1) << 2) | (gm & 2) | ((gy & 2) >> 1);
                         float4 found = pond
-                            ? glass_found(f, was, behind, in.world, way, 0.5, f.now[4].x * facing_eye, true, smooth)
-                            : glass_found(f, was, was_deep, in.world, way, (float(turn) + 0.5) / 16.0,
-                                          f.glass[4].x * facing_eye, false, smooth);
+                            ? glass_found(f, was, behind, in.world, way, 0.5, f.now[4].x * facing_eye, true, true, smooth)
+                            : glass_found(f, was, was_deep, in.world, way, stands ? 0.5 : (float(turn) + 0.5) / 16.0,
+                                          f.glass[4].x * facing_eye, false, stands, smooth);
                         if (found.w > 0.0) \{
                             // A frame kept for reading back has red and blue exchanged.
                             float3 shown = f.flags.y > 0.5 ? found.zyx : found.xyz;
