@@ -1,0 +1,63 @@
+## Palette dyes (std.gfx3d.139): a picture's slots take their colors from the
+## item's row, near from the slots and far from the row's own picture.
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+## A picture 64 wide: slot 0 left, slot 1 right, a line of slot 2 one pixel
+## wide, the corner its own color, full light and no dirt.
+fn cloth()(image.Image, image.Image)
+    mut picture := List[u8]()
+    mut slots := List[u8]()
+    for y in 0..64
+        for x in 0..64
+            own := x < 8 and y < 8
+            slot := if own then 255 elif x == 40 then 2 elif x < 32 then 0 else 1
+            if own
+                picture.extend([255, 0, 255, 255])
+            else
+                picture.extend([128, 0, 0, 255])
+            slots.extend([slot.to_u8(), 0, 0, 255])
+    (image.Image(width: 64, height: 64, pixels: bytes.from_list(picture)), image.Image(width: 64, height: 64, pixels: bytes.from_list(slots)))
+
+## What a square seen from `away` shows at (`x`, `y`) of 64 by 64, wearing `row`.
+fn seen(row int, away float, x int, y int, tint int = 0xffffff) int ! render.RenderError
+    mut r := render.software()
+    square := r.add_mesh(gfx3d.box(2.0, 2.0, 0.1))
+    picture, slots := cloth()
+    plain := [0x000000 for _ in 0..16]
+    mut red := plain
+    red[0] = 0xc02020
+    red[1] = 0x20c020
+    red[2] = 0xffffff
+    mut blue := plain
+    blue[0] = 0x2020c0
+    blue[1] = 0xc0c020
+    blue[2] = 0x000000
+    skin := r.add_dyes(picture, slots, [red, blue])
+    items := [gfx3d.Instance(
+        mesh: square,
+        at: gfx3d.v3(0.0, 0.0, 0.0),
+        color: tint,
+        texture: skin,
+        dye_row: row,
+    )]
+    camera := gfx3d.camera(gfx3d.v3(0.0, 0.0, away), gfx3d.v3(0.0, 0.0, 0.0), 40.0, 1.0)
+    mut scene := gfx3d.scene(camera, items, 0x000000)
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 1.0, diffuse: 0.0)
+    picture_of := r.render(scene, 64, 64)?
+    (picture_of.pixel(x, y) >> 8) & 0xffffff
+
+fn close(a int, b int) bool
+    (a / 65536 - b / 65536).abs() <= 6
+        and (a / 256 % 256 - b / 256 % 256).abs() <= 6
+        and (a % 256 - b % 256).abs() <= 6
+
+fn main() ! render.RenderError
+    print("first row: {close(seen(0, 2.5, 16, 32)?, 0xc02020)} {close(seen(0, 2.5, 52, 32)?, 0x20c020)}")
+    print("second row: {close(seen(1, 2.5, 16, 32)?, 0x2020c0)} {close(seen(1, 2.5, 52, 32)?, 0xc0c020)}")
+    print("tint over dye: {close(seen(0, 2.5, 16, 32, tint: 0x808080)?, 0x601010)}")
+    print("row past the last is the last: {seen(9, 2.5, 16, 32)? == seen(1, 2.5, 16, 32)?}")
+    print("far: {close(seen(0, 40.0, 30, 32)?, 0xc02020)} {close(seen(1, 40.0, 30, 32)?, 0x2020c0)}")
+    half := gfx3d.dyed_color(0x808080, 0x402000, 128.0 / 255.0, 0.5)
+    print("light and dirt: {half.x > 0.3 and half.x < 0.4} {half.z > 0.2 and half.z < 0.3}")

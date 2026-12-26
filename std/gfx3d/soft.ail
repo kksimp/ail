@@ -274,6 +274,46 @@ fn smoothed(img image.Image, u float, v float) gfx3d.Vec3
 ## `tex` at `u`, `v`, between the two copies nearest in size to `level`
 ## (std.gfx3d.17).
 fn sample(tex gfx3d.Texture, u float, v float, level float) gfx3d.Vec3
+    if dyes := tex.dyes
+        return dyed_sample(tex, dyes, u, v, level)
+    plain_sample(tex, u, v, level)
+
+## A dyed picture (std.gfx3d.139): near, the four slot numbers around the
+## place, each looked up and the colors blended, over the picture's light and
+## dirt; from half size down the row's own dyed picture; a soft step between.
+fn dyed_sample(tex gfx3d.Texture, dyes gfx3d.Dyes, u float, v float, level float) gfx3d.Vec3
+    share := level.max(0.0).min(1.0)
+    row := dyes.row.max(0).min(dyes.rows.len() - 1)
+    mut out := gfx3d.v3(0.0, 0.0, 0.0)
+    if share < 1.0
+        near := tex.levels[0]
+        texel := smoothed(near, u, v)
+        own := texel
+        colors := dyes.rows[row]
+        x := (u - u.floor()) * near.width.to_float() - 0.5
+        y := (v - v.floor()) * near.height.to_float() - 0.5
+        fx := x - x.floor()
+        fy := y - y.floor()
+        for dy in 0..2
+            for dx in 0..2
+                px := (x.floor().to_int() + dx + near.width) % near.width
+                py := (y.floor().to_int() + dy + near.height) % near.height
+                slot := dyes.slots.pixels[(py * near.width + px) * 4].to_int()
+                c := if slot == gfx3d.DYE_OWN then own else gfx3d.dyed_color(
+                    colors[slot.min(15)],
+                    colors[15],
+                    texel.x,
+                    texel.y,
+                )
+                part := (if dx == 0 then 1.0 - fx else fx) * (if dy == 0 then 1.0 - fy else fy)
+                out = out.plus(c.times(part))
+    if share > 0.0
+        levels := dyes.far[row]
+        far := plain_sample(gfx3d.Texture(levels: levels), u, v, level - 1.0)
+        out = out.times(1.0 - share).plus(far.times(share))
+    out
+
+fn plain_sample(tex gfx3d.Texture, u float, v float, level float) gfx3d.Vec3
     last := tex.levels.len() - 1
     at := if level > 0.0 then level.min(last.to_float()) else 0.0
     below := at.to_int()
@@ -742,16 +782,7 @@ fn shade(
                 if level
                     back.y = back.y.abs()
                 reach := glass[16] * unit.dot(sight)
-                found, much := if over then marched(
-                    glass,
-                    glass_px,
-                    behind,
-                    at,
-                    back,
-                    start,
-                    reach,
-                    now: water,
-                ) else marched(
+                found, much := if over then marched(glass, glass_px, behind, at, back, start, reach, now: water) else marched(
                     glass,
                     glass_px,
                     glass_depth,
@@ -2566,7 +2597,15 @@ pub fn draw_deep(
         mvp := seen.mul(model)
         nm := item.normal_matrix()
         lmm := lm.mul(model)
-        tex := picture_of(textures, item.texture)
+        mut tex := picture_of(textures, item.texture)
+        # Which coloring of a dyed picture it wears (std.gfx3d.139).
+        if picture := tex
+            if dyes := picture.dyes
+                mut worn := picture
+                mut picked := dyes
+                picked.row = item.dye_row
+                worn.dyes = picked
+                tex = worn
         # A veil takes no shader and no layers (std.gfx3d.68).
         soft := scene.veil_of(n)
         painter := if soft == none then shader_of(shaders, item.shader) else none

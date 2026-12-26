@@ -665,6 +665,9 @@ pub struct Instance
     ## each place of it, times `rain_take`: none at a half or under, all at 1.
     ## Not for an item with `layers`.
     pub rain_by_alpha bool = false
+    ## Which coloring of its dyed `texture` the item wears, counted from 0
+    ## (std.gfx3d.139).
+    pub dye_row int = 0
     ## How deep the surface goes in where its `normals` picture is lowest, in
     ## the world's units, by the heights that `gfx3d.with_heights` put in that
     ## picture: the mortar between stones, a rut (std.gfx3d.125). 0 is flat.
@@ -867,6 +870,94 @@ pub struct Texture
     ## picture's `pixels` are then its blocks, 16 bytes for 4 by 4 pixels, its
     ## `width` and `height` still in pixels (std.gfx3d.110).
     pub blocks int = 0
+    ## What the picture is dyed with, for a texture `dyed` made
+    ## (std.gfx3d.139).
+    pub dyes Dyes? = none
+
+## Palette dyes (std.gfx3d.139): a picture's pixels take their colors from a
+## row of 16 by the slot each names, so that one picture serves many colorings.
+pub struct Dyes
+    ## The slot each pixel names, in its red.
+    pub slots image.Image
+    ## The colorings, 16 colors each, `0xrrggbb`.
+    pub rows List[List[int]]
+    ## Each row's picture dyed, from half size down, for surfaces far enough
+    ## that a slot number can't be read.
+    pub far List[List[image.Image]]
+    ## The row an item being drawn has picked.
+    pub row int = 0
+
+## The most colorings one dyed picture holds, and the slot that shows the
+## picture's own color.
+pub DYE_ROWS := 256
+pub DYE_OWN := 255
+
+## The color a place of a dyed picture gets (std.gfx3d.139): `color` the row's
+## slot, `mud` its slot 15, `light` the picture's red (128 leaves the color as
+## it is) and `dirt` its green, all 0 to 1.
+pub fn dyed_color(color int, mud int, light float, dirt float) Vec3
+    by := light * 255.0 / 128.0
+    part := dirt.max(0.0).min(1.0)
+    v3(
+        ((color / 65536 % 256).to_float() / 255.0 * by).min(1.0) * (1.0 - part)
+            + (mud / 65536 % 256).to_float() / 255.0 * part,
+        ((color / 256 % 256).to_float() / 255.0 * by).min(1.0) * (1.0 - part)
+            + (mud / 256 % 256).to_float() / 255.0 * part,
+        ((color % 256).to_float() / 255.0 * by).min(1.0) * (1.0 - part)
+            + (mud % 256).to_float() / 255.0 * part,
+    )
+
+## `picture` with `slots` and `rows` as palette dyes (std.gfx3d.139): the
+## pictures of one size, at most `TEXTURE_SIZE` a side, at most `DYE_ROWS` rows
+## of 16 colors. The far pictures are made here, once, from the full size.
+pub fn dyed(
+    picture image.Image,
+    slots image.Image,
+    rows List[List[int]],
+    anisotropy int = 1,
+) Texture
+    requires picture.width == slots.width and picture.height == slots.height
+    requires picture.width <= TEXTURE_SIZE and picture.height <= TEXTURE_SIZE
+    requires rows.len() >= 1 and rows.len() <= DYE_ROWS
+    requires rows.all(|row| row.len() == 16)
+    mut out := texture(picture, anisotropy: anisotropy)
+    mut far := List[List[image.Image]]()
+    for row in rows
+        far.push(far_dyes(picture, slots, row))
+    out.dyes = Dyes(slots: slots, rows: rows, far: far)
+    out
+
+## One row's dyed picture from half size down to one pixel.
+fn far_dyes(picture image.Image, slots image.Image, row List[int]) List[image.Image]
+    mut full := List[u8]()
+    for at in 0..picture.width * picture.height
+        slot := slots.pixels[at * 4].to_int()
+        if slot == DYE_OWN
+            for k in 0..4
+                full.push(picture.pixels[at * 4 + k])
+        else
+            c := dyed_color(
+                row[slot.min(15)],
+                row[15],
+                picture.pixels[at * 4].to_int().to_float() / 255.0,
+                picture.pixels[at * 4 + 1].to_int().to_float() / 255.0,
+            )
+            full.push((c.x * 255.0 + 0.5).to_int().to_u8())
+            full.push((c.y * 255.0 + 0.5).to_int().to_u8())
+            full.push((c.z * 255.0 + 0.5).to_int().to_u8())
+            full.push(picture.pixels[at * 4 + 3])
+    mut at := image.Image(
+        width: picture.width,
+        height: picture.height,
+        pixels: bytes.from_list(full),
+    )
+    mut levels := List[image.Image]()
+    while at.width > 1 or at.height > 1
+        at = halved(at, plain: true)
+        levels.push(at)
+    if levels.len() == 0
+        levels.push(at)
+    levels
 
 ## The compressed forms of `Texture.blocks` (std.gfx3d.110): `BC7` for color
 ## with alpha, `BC5` for the two numbers of a normal map.
