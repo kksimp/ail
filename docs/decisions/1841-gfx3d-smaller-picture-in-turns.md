@@ -25,10 +25,12 @@ which is a hitch in the very frames that should be quickest.
 
 ## Cost
 
-A named factor keeps one more set of the frame's pictures, at its own size: at
-1080p drawn and 1.25, about the memory of a 1536 by 864 frame's color, depth,
-effect and enlarging pictures, which depends on the effects in use. Nothing is
-shared between sets.
+A named factor keeps one more set of pictures. Counted from the formats on
+Vulkan with no effects on (color and depth of 4 samples, the resolved and
+read-back pictures at the drawn size, the enlarger's three at the shown size),
+not measured: about 78 MB for 1.25 at 1920 by 1080, and 138 MB at 2560 by
+1440. Effects in use add their own pictures. Metal is smaller where color and
+depth stay in tile memory. Nothing is shared between sets.
 
 ## Rejected
 
