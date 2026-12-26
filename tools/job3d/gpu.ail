@@ -1557,6 +1557,33 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 hair_far_changed += 1
     print("soft edges: {hair_apart} of 65536 pixels differ from the processor's {hair_apart < 2500}")
     print("soft edges change the picture close by: {hair_changed > 2000}, and no pixel far away: {hair_far_changed == 0}")
+    # The shine of strands (std.gfx3d.119), down each box's picture.
+    game.items = two_plain
+    game.finishes = [gfx3d.Finish(near: 0.0)]
+    mut uncombed := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        uncombed = gpu.render(game, 256, 256)?
+    game.finishes = [gfx3d.Finish(strand: 1.0, strand_rough: 0.5, near: 0.0)]
+    mut combed := gpu.render(game, 256, 256)?
+    for _ in 0..24
+        combed = gpu.render(game, 256, 256)?
+    combed_there := cpu.render(game, 256, 256)?
+    game.finishes = [gfx3d.Finish(strand: 1.0, strand_rough: 0.5, near: 1.0e9)]
+    combed_far := gpu.render(game, 256, 256)?
+    mut combed_apart := 0
+    mut combed_changed := 0
+    mut combed_far_changed := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(combed.pixel(x, y), combed_there.pixel(x, y))
+                combed_apart += 1
+            if combed.pixel(x, y) != uncombed.pixel(x, y)
+                combed_changed += 1
+            if combed_far.pixel(x, y) != uncombed.pixel(x, y)
+                combed_far_changed += 1
+    print("strands: {combed_apart} of 65536 pixels differ from the processor's {combed_apart < 2500}")
+    print("strands change the picture close by: {combed_changed > 1000}, and no pixel far away: {combed_far_changed == 0}")
+    game.items = haired
     # Skin in shadows of the sun, with no lamp and none of the other effects,
     # on items with no shine and no maps.
     mut sun := game
@@ -1605,6 +1632,21 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
             if sunny_cloth.pixel(x, y) != sunny.pixel(x, y)
                 sunny_changed += 1
     print("cloth in the sun alone, with no shine and no maps: {sunny_apart} of 65536 pixels differ from the processor's {sunny_apart < 2500}, and it changes the picture {sunny_changed > 500}")
+    # And the shine of strands (std.gfx3d.119).
+    sun.finishes = [gfx3d.Finish(strand: 1.0, strand_rough: 0.6, near: 0.0)]
+    mut sunny_strands := gpu.render(sun, 256, 256)?
+    for _ in 0..24
+        sunny_strands = gpu.render(sun, 256, 256)?
+    strands_sun := cpu.render(sun, 256, 256)?
+    sunny_apart = 0
+    sunny_changed = 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(sunny_strands.pixel(x, y), strands_sun.pixel(x, y))
+                sunny_apart += 1
+            if sunny_strands.pixel(x, y) != sunny.pixel(x, y)
+                sunny_changed += 1
+    print("strands in the sun alone, with no shine and no maps: {sunny_apart} of 65536 pixels differ from the processor's {sunny_apart < 2500}, and it changes the picture {sunny_changed > 500}")
     game.finishes = []
     # And with puddles (std.gfx3d.82), whose pattern is whole-number work
     # that every renderer does alike.

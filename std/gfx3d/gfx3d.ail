@@ -1463,6 +1463,9 @@ pub EXTRA_CONES := 32768
 pub EXTRA_MANY := 65536
 ## Some item has a finish (std.gfx3d.89).
 pub EXTRA_FINISH := 131072
+## Some finish has the shine of strands (std.gfx3d.119): only with
+## `EXTRA_FINISH`.
+pub EXTRA_STRAND := 16777216
 
 ## What `Scene.item_uses` finds: some item needs the lamps' shaders, some
 ## item's texture is also in patches (std.gfx3d.66), some item is a cut-out.
@@ -1537,6 +1540,8 @@ pub fn Scene.lit_extras(self, uses int? = none) int
         out += EXTRA_MANY
     if (found & ITEMS_FINISH) != 0
         out += EXTRA_FINISH
+        if self.stranded()
+            out += EXTRA_STRAND
     out
 
 # ---- Many lamps (std.gfx3d.87) ----
@@ -2355,6 +2360,14 @@ pub struct Finish
     ## as see-through as its picture's alpha is under the cutoff. For the
     ## item's `finish`, not its `finish_over`.
     pub fringe float = 0.0
+    ## Hair (std.gfx3d.119): how strong the shine across the strands is, from
+    ## 0, none, to 1. The strands run down the item's picture, their roots at
+    ## its top. Two bands, a white one and over it a wider one in the hair's
+    ## own color. The green of the item's `roughness` picture moves both along
+    ## the strand, 0.5 not at all, so that strands need not shine in one line.
+    pub strand float = 0.0
+    ## How wide those bands are: from 0.2, a thin line, to 1, all over.
+    pub strand_rough float = 0.4
 
 pub MAX_FINISHES := 8
 
@@ -2418,6 +2431,69 @@ pub fn sheen_in(table List[Finish], item Instance, red float, pixels float)(Vec3
             naps += sheen_nap(table[n].sheen_rough) * k
             shares += k
     (out, naps / shares.max(1.0e-6))
+
+## What `strand_light` takes for a `Finish.strand_rough`, which counts as
+## from 0.2 to 1 (std.gfx3d.119): how often the band's sine is multiplied.
+pub fn strand_power(rough float) float
+    q := rough.max(0.2).min(1.0)
+    (2.0 / (q * q * q * q) - 1.0).max(1.0)
+
+## How far the white band and the band of the hair's own color are tipped
+## along the strand (std.gfx3d.119): the white one towards the ends.
+pub STRAND_WHITE := 0.1
+pub STRAND_OWN := -0.18
+## The share of a light the middle of each gives back, the second times the
+## hair's own color.
+pub STRAND_WHITE_SHARE := 0.35
+pub STRAND_OWN_SHARE := 1.4
+
+## How far the green of the roughness picture tips both (std.gfx3d.119).
+pub fn strand_turn(green float) float
+    (green - 0.5) * 0.4
+
+## The shares of a light that strands of hair send to the eye
+## (std.gfx3d.119), in the light's color and in the hair's own, for a
+## `strand_power`: `nl`, `nh` and `th` are the cosines between the normal and
+## the light, and between the direction halfway from the light to the eye and
+## the normal and the strand, which is square to the normal and runs to the
+## hair's ends. A strand shines most where that direction is square to it
+## (Kajiya and Kay, "Rendering Fur with Three Dimensional Textures", 1989),
+## as two bands (Scheuermann, "Practical Real-Time Hair Rendering and
+## Shading", 2004). `turn` tips both further towards the ends.
+pub fn strand_light(power float, turn float, nl float, nh float, th float)(float, float)
+    if nl <= 0.0
+        return (0.0, 0.0)
+    k := (nl * 4.0).min(1.0) * (0.25 + 0.75 * nl)
+    (k * STRAND_WHITE_SHARE * strand_band(power, STRAND_WHITE + turn, nh, th), k * STRAND_OWN_SHARE * strand_band(power * 0.25, STRAND_OWN + turn, nh, th))
+
+fn strand_band(power float, tip float, nh float, th float) float
+    along := th + tip * nh
+    (1.0 - along * along / (1.0 + tip * tip)).max(0.0001).pow(power * 0.5)
+
+## How strong the shine of strands is at a place of `item`, and its
+## `strand_power` there (std.gfx3d.119), by the item's finishes as `skin_in`
+## has them.
+pub fn strand_in(table List[Finish], item Instance, red float, pixels float)(float, float)
+    most := table.len().min(MAX_FINISHES)
+    low, high := finish_mask(red)
+    mut much := 0.0
+    mut powers := 0.0
+    if n := finish_held(item.finish, most)
+        k := low * finish_share(pixels, table[n].near) * table[n].strand.max(0.0).min(1.0)
+        much += k
+        powers += strand_power(table[n].strand_rough) * k
+    if n := finish_held(item.finish_over, most)
+        k := high * finish_share(pixels, table[n].near) * table[n].strand.max(0.0).min(1.0)
+        much += k
+        powers += strand_power(table[n].strand_rough) * k
+    (much, powers / much.max(1.0e-6))
+
+## Whether some finish of the scene has a `strand`.
+pub fn Scene.stranded(self) bool
+    for i in 0..self.finishes.len().min(MAX_FINISHES)
+        if self.finishes[i].strand > 0.0
+            return true
+    false
 
 ## How much of the soft edge of item `n`'s cut-out is drawn (std.gfx3d.113),
 ## before how close it is counts: the `fringe` of its `finish`, and 0 for an
@@ -2552,8 +2628,9 @@ fn scatter_of(finish Finish, share float, pixels float) Vec3
 
 ## What the shaders read of the finishes (std.gfx3d.89): for each of
 ## `MAX_FINISHES`, `FINISH_FLOATS` floats: its `scatter` as three floats
-## from 0 to 1, its `near`, its `thick`, three that are 0, its `sheen` as
-## three floats and its `sheen_nap` (0 with no sheen).
+## from 0 to 1, its `near`, its `thick`, its `fringe`, its `strand` and its
+## `strand_power`, its `sheen` as three floats and its `sheen_nap` (0 with no
+## sheen).
 pub fn Scene.finish_block(self) List[float]
     mut out := [0.0 for _ in 0..MAX_FINISHES * FINISH_FLOATS]
     for i in 0..self.finishes.len().min(MAX_FINISHES)
@@ -2566,6 +2643,8 @@ pub fn Scene.finish_block(self) List[float]
         out[o + 3] = finish.near.max(1.0e-6)
         out[o + 4] = finish.thick.max(0.0)
         out[o + 5] = finish.fringe.max(0.0).min(1.0)
+        out[o + 6] = finish.strand.max(0.0).min(1.0)
+        out[o + 7] = strand_power(finish.strand_rough)
         if finish.sheen != 0
             out[o + 8] = (finish.sheen / 65536 % 256).to_float() / 255.0
             out[o + 9] = (finish.sheen / 256 % 256).to_float() / 255.0

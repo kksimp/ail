@@ -224,6 +224,15 @@ SHADERS := """
         float across = max(1.0 - nh * nh, 0.0001);
         return (2.0 + nap) * pow(across, nap * 0.5) * nl * min(nl * 4.0, 1.0) * 0.125 / max(nl + nv - nl * nv, 0.001);
     }
+    // gfx3d.strand_light (std.gfx3d.119): the shares of a light from `l` that
+    // strands along `t` send to the eye, in its color and in the hair's own.
+    static float2 strand_light(float power, float turn, float nl, float3 n, float3 t, float3 l, float3 sight) \{
+        float3 h = normalize(l + sight);
+        float2 tip = float2(0.1, -0.18) + turn;
+        float2 along = dot(t, h) + tip * dot(n, h);
+        float2 band = pow(clamp(1.0 - along * along / (1.0 + tip * tip), 0.0001, 1.0), float2(power * 0.5, power * 0.125));
+        return band * float2(0.35, 1.4) * (min(nl * 4.0, 1.0) * (0.25 + 0.75 * nl));
+    }
     // gfx3d.sheen_loss: the share of the light on it that cloth's fibres
     // send towards an eye at the cosine `nv`.
     static float sheen_loss(float nap, float nv) \{
@@ -583,6 +592,10 @@ SHADERS := """
         float3 sheen = float3(0.0);
         float nap = 0.0;
         float napped = 0.0;
+        // The shine of strands here (std.gfx3d.119, gfx3d.strand_in): how
+        // strong it is and gfx3d.strand_power.
+        float combed = 0.0;
+        float strand_power = 0.0;
         if ((fx_set & 131072) != 0 && in.mat.x >= 16.0) \{
             int both = int(in.mat.x * 0.0625);
             metal_held = in.mat.x - 16.0 * float(both);
@@ -598,6 +611,11 @@ SHADERS := """
                     float3 part = one.rgb * much;
                     wrap += part;
                     if (part.r + part.g + part.b > 0.0) sunk += f.finish[first * 3 + 1].x;
+                    if ((fx_set & 16777216) != 0) \{
+                        float2 hair = f.finish[first * 3 + 1].zw;
+                        combed += much * hair.x;
+                        strand_power += much * hair.x * hair.y;
+                    }
                     float4 cloth = f.finish[first * 3 + 2];
                     if (cloth.w > 0.0) \{
                         sheen += cloth.rgb * much;
@@ -611,6 +629,11 @@ SHADERS := """
                     float3 part = one.rgb * much;
                     wrap += part;
                     if (part.r + part.g + part.b > 0.0) sunk += f.finish[over * 3 + 1].x;
+                    if ((fx_set & 16777216) != 0) \{
+                        float2 hair = f.finish[over * 3 + 1].zw;
+                        combed += much * hair.x;
+                        strand_power += much * hair.x * hair.y;
+                    }
                     float4 cloth = f.finish[over * 3 + 2];
                     if (cloth.w > 0.0) \{
                         sheen += cloth.rgb * much;
@@ -621,6 +644,20 @@ SHADERS := """
             }
         }
         nap /= max(napped, 0.000001);
+        // Which way they run, down the picture and square to the normal, and
+        // how far the roughness map's green tips their shine (gfx3d.strand_turn).
+        float3 strand = float3(0.0);
+        float strand_turn = 0.0;
+        if ((fx_set & 16777216) != 0 && combed > 0.0) \{
+            strand_power /= combed;
+            float3 down = (py * tx.x - px * ty.x) * sign(tx.x * ty.y - ty.x * tx.y);
+            strand = down - n * dot(n, down);
+            float len = length(strand);
+            if (len > 1.0e-20) strand /= len;
+            else combed = 0.0;
+            if ((maps & 2) != 0) strand_turn = (roughness - 0.5) * 0.4;
+        }
+        bool haired = (fx_set & 16777216) != 0 && combed > 0.0;
         bool sheened = sheen.r + sheen.g + sheen.b > 0.0;
         if (sheened) \{
             float3 towards = f.eye.w > 0.0 ? normalize(f.eye.xyz - in.world) : f.eye.xyz;
@@ -718,7 +755,7 @@ SHADERS := """
         int count = int(f.flags.z);
         // How many of the lamps cast shadows (std.gfx3d.58).
         int casting = int(f.sky.w);
-        if (count > 0 || shine > 0.0 || material || sheened) \{
+        if (count > 0 || shine > 0.0 || material || sheened || haired) \{
             float3 sight = f.eye.w > 0.0 ? normalize(f.eye.xyz - in.world) : f.eye.xyz;
             float seen_at = max(abs(dot(n, sight)), 0.0001);
             // With many lamps, only those of the place's cell
@@ -816,6 +853,12 @@ SHADERS := """
                     added += c * facing;
                 }
                 if (sheened) mirrored += c * (sheen * sheen_light(nap, facing, seen_at, n, l, sight));
+                if (haired) \{
+                    // The band in the hair's own color counts as light on it.
+                    float2 both = strand_light(strand_power, strand_turn, facing, n, strand, l, sight) * combed;
+                    mirrored += c * both.x;
+                    added += c * both.y;
+                }
                 if (material) \{
                     float2 both = material_light(rough_a, facing, seen_at, n, l, sight);
                     tinted += c * both.x;
@@ -830,6 +873,13 @@ SHADERS := """
                 float strength = length(in.dir);
                 mirrored += in.sun * (sheen * (sheen_light(nap, sun_facing / strength, seen_at, n, -in.dir / strength, sight)
                                                * share * strength));
+            }
+            if (haired && sun_facing > 0.0) \{
+                float strength = length(in.dir);
+                float2 both = strand_light(strand_power, strand_turn, sun_facing / strength, n, strand, -in.dir / strength, sight)
+                              * (combed * share * strength);
+                mirrored += in.sun * both.x;
+                added += in.sun * both.y;
             }
             if (material && sun_facing > 0.0) \{
                 // The sun's highlight on a material, as shadowed as its light.
