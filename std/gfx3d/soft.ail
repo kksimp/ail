@@ -64,8 +64,24 @@ fn corner(
             mesh.colors[i * 3],
             mesh.colors[i * 3 + 1],
             mesh.colors[i * 3 + 2],
-        ) else gfx3d.v3(1.0, 1.0, 1.0),
+        ) elif mesh.runs() then turned_way(model, mesh, i) else gfx3d.v3(1.0, 1.0, 1.0),
     )
+
+## The way strands run at vertex `i` in the world, `gfx3d.STRAND_WAY` added
+## (std.gfx3d.119).
+fn turned_way(model gfx3d.Mat4, mesh gfx3d.Mesh, i int) gfx3d.Vec3
+    x := mesh.strands[i * 3]
+    y := mesh.strands[i * 3 + 1]
+    z := mesh.strands[i * 3 + 2]
+    m := model.m
+    way := gfx3d
+        .v3(
+            m[0] * x + m[4] * y + m[8] * z,
+            m[1] * x + m[5] * y + m[9] * z,
+            m[2] * x + m[6] * y + m[10] * z,
+        )
+        .unit()
+    way.plus(gfx3d.v3(gfx3d.STRAND_WAY, gfx3d.STRAND_WAY, gfx3d.STRAND_WAY))
 
 ## The mesh to draw for `item` and the matrix that places it: for one the wind
 ## sways, its points already in the world (std.gfx3d.42).
@@ -313,7 +329,15 @@ fn lamps(
     casting int = 0,
     cones List[float] = [],
     many List[float] = [],
+    wrap (float, float, float) = (0.0, 0.0, 0.0),
+    sunk float = 0.0,
+    sheen (float, float, float) = (0.0, 0.0, 0.0),
+    nap float = 0.0,
+    hair Strands? = none,
 )(gfx3d.Vec3, gfx3d.Vec3, gfx3d.Vec3)
+    # Skin (std.gfx3d.92): how far past the edge of a lamp's shadow its
+    # light still falls.
+    widest := wrap.0.max(wrap.1).max(wrap.2)
     mut lit := gfx3d.v3(0.0, 0.0, 0.0)
     mut mirrored := gfx3d.v3(0.0, 0.0, 0.0)
     # What a material mirrors in its own color (std.gfx3d.81).
@@ -334,7 +358,7 @@ fn lamps(
             continue
         l := to.times(1.0 / far)
         facing := n.dot(l)
-        if facing <= 0.0 and through <= 0.0
+        if facing <= 0.0 - widest and through <= 0.0
             continue
         fade := (1.0 - far / lamp.reach) * (1.0 - far / lamp.reach)
         mut k := lamp.strength * fade
@@ -351,17 +375,50 @@ fn lamps(
             # The first lamps cast shadows (std.gfx3d.58).
             shift := gfx3d.lamp_shift(far, gfx3d.lamp_face_side(casting))
             towards := if facing < 0.0 then 0.0 - shift else shift
-            k = k * lamp_seen(map, casting, i, lamp, p.plus(n.times(towards)), facing.abs())
+            # Skin's wrapped light is not kept off by the thing itself.
+            nearer := ((0.0 - facing).max(0.0) * sunk).min(far * 0.9)
+            k = k * lamp_seen(
+                map,
+                casting,
+                i,
+                lamp,
+                p.plus(n.times(towards)).plus(l.times(nearer)),
+                facing.abs(),
+            )
         color := gfx3d.v3(
             (lamp.color / 65536 % 256).to_float() / 255.0 * k,
             (lamp.color / 256 % 256).to_float() / 255.0 * k,
             (lamp.color % 256).to_float() / 255.0 * k,
         )
-        if facing <= 0.0
+        if widest > 0.0
+            lit = lit.plus(gfx3d.v3(
+                color.x * gfx3d.skin_wrap(facing, wrap.0),
+                color.y * gfx3d.skin_wrap(facing, wrap.1),
+                color.z * gfx3d.skin_wrap(facing, wrap.2),
+            ))
+            if facing <= 0.0
+                lit = lit.plus(color.times((0.0 - facing) * through))
+                continue
+        elif facing <= 0.0
             # From the far side, what comes through (std.gfx3d.55).
             lit = lit.plus(color.times((0.0 - facing) * through))
             continue
-        lit = lit.plus(color.times(facing))
+        else
+            lit = lit.plus(color.times(facing))
+        if sheen.0 + sheen.1 + sheen.2 > 0.0
+            # Cloth's shine (std.gfx3d.102).
+            shone := gfx3d.sheen_light(nap, facing, n.dot(sight), n.dot(l.plus(sight).unit()))
+            mirrored = mirrored.plus(gfx3d.v3(
+                color.x * sheen.0 * shone,
+                color.y * sheen.1 * shone,
+                color.z * sheen.2 * shone,
+            ))
+        if strands := hair
+            # The shine of strands (std.gfx3d.119): the band in the hair's
+            # own color counts as light on it.
+            white, own := strands.shares(n, l, sight)
+            mirrored = mirrored.plus(color.times(white))
+            lit = lit.plus(color.times(own))
         if gloss < 0.0
             own, plain := material_highlight(n, l, sight, -1.0 - gloss)
             tinted = tinted.plus(color.times(own))
@@ -443,23 +500,62 @@ fn shade(
     many List[float] = [],
     lawn gfx3d.GroundColor? = none,
     lawn_share float = 0.0,
+    wrap (float, float, float) = (0.0, 0.0, 0.0),
+    sunk float = 0.0,
+    sunk_map float = 0.0,
+    sheen (float, float, float) = (0.0, 0.0, 0.0),
+    nap float = 0.0,
+    hair Strands? = none,
+    soak float = 0.0,
+    snow float = 0.0,
 )(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
     # Light on the far side comes through by the item's `through` (std.gfx3d.55).
     through := item.let_through()
     mut lambert := light.diffuse * (if facing > 0.0 then facing else (0.0 - facing) * through)
+    bare := lambert
+    # Skin's wrapped light (std.gfx3d.92) is not kept off by the thing
+    # itself: the place is nearer the light by as much as it faces away.
+    moved := gfx3d.v3(s.x, s.y, s.z + facing.min(0.0) * sunk_map)
     if map.len() > 0 and lambert > 0.0
-        lambert = lambert * visible(map, slots, s, lambert)
+        lambert = lambert * visible(map, slots, moved, lambert)
     sun := rgb_of(light.sun_color)
     sky := rgb_of(light.ambient_color)
     # A sky's light: less of it from below (std.gfx3d.44).
     under := light.under()
     down := 0.5 - 0.5 * n.unit().y
-    lit := gfx3d.v3(
-        light.ambient * sky.x - under.x * down + item.glow + lambert * sun.x,
-        light.ambient * sky.y - under.y * down + item.glow + lambert * sun.y,
-        light.ambient * sky.z - under.z * down + item.glow + lambert * sun.z,
+    # Cloth (std.gfx3d.102): what its fibres send to the eye of the sun's
+    # and the lamps' light is taken from what the surface's own color gets.
+    mut kept := 1.0
+    if sheen.0 + sheen.1 + sheen.2 > 0.0
+        loss := gfx3d.sheen_loss(nap, n.unit().dot(camera.towards(at)))
+        kept = 1.0 - sheen.0.max(sheen.1).max(sheen.2) * loss
+    mut lit := gfx3d.v3(
+        light.ambient * sky.x - under.x * down + item.glow + lambert * kept * sun.x,
+        light.ambient * sky.y - under.y * down + item.glow + lambert * kept * sun.y,
+        light.ambient * sky.z - under.z * down + item.glow + lambert * kept * sun.z,
     )
+    # Skin (std.gfx3d.92): the sun's light begins past the edge of its
+    # shadow, as shadowed as the map says there.
+    widest := wrap.0.max(wrap.1).max(wrap.2)
+    if widest > 0.0 and facing > 0.0 - widest
+        mut seen := light.diffuse
+        if map.len() > 0
+            seen = seen * visible(map, slots, moved, bare)
+        lit = gfx3d.v3(
+            lit.x
+                + (seen * gfx3d.skin_wrap(facing, wrap.0) - (if facing > 0.0 then lambert else 0.0))
+                    * kept
+                    * sun.x,
+            lit.y
+                + (seen * gfx3d.skin_wrap(facing, wrap.1) - (if facing > 0.0 then lambert else 0.0))
+                    * kept
+                    * sun.y,
+            lit.z
+                + (seen * gfx3d.skin_wrap(facing, wrap.2) - (if facing > 0.0 then lambert else 0.0))
+                    * kept
+                    * sun.z,
+        )
     mut r := (item.color / 65536 % 256).to_float() / 255.0 * tint.x
     mut g := (item.color / 256 % 256).to_float() / 255.0 * tint.y
     mut b := (item.color % 256).to_float() / 255.0 * tint.z
@@ -468,6 +564,11 @@ fn shade(
         r = own.r.max(0.0)
         g = own.g.max(0.0)
         b = own.b.max(0.0)
+    # Lying snow (std.gfx3d.130) stands in for the surface's color.
+    if snow > 0.0
+        r += (gfx3d.SNOW_RED - r) * snow
+        g += (gfx3d.SNOW_GREEN - g) * snow
+        b += (gfx3d.SNOW_BLUE - b) * snow
     if grade != none
         r = r.pow(2.2)
         g = g.pow(2.2)
@@ -481,6 +582,8 @@ fn shade(
         and not material
         and wetness <= 0.0
         and light.bounce <= 0.0
+        and sheen.0 + sheen.1 + sheen.2 <= 0.0
+        and hair == none
         if keep := lawn
             seen := keep.over(gfx3d.v3(r * lit.x, g * lit.y, b * lit.z), gfx3d.v3(1.0, 1.0, 1.0))
             return (byte_of(seen.x), byte_of(seen.y), byte_of(seen.z))
@@ -498,6 +601,7 @@ fn shade(
         gloss,
         pool: pool,
         leaf: leaf,
+        soak: soak,
         lawn: lawn_share,
     )
     # A puddle (std.gfx3d.82): darker again, and standing water's shine and
@@ -508,9 +612,10 @@ fn shade(
     mut rough := 0.0
     if material
         rough = gfx3d.soaked_rough(
-            if leaf then 0.0 else wetness * (1.0 - lawn_share),
+            if leaf then wetness * soak else wetness * (1.0 - lawn_share),
             unit.y,
             -1.0 - gloss,
+            soak: soak,
         )
         rough = rough - (rough - gfx3d.MATERIAL_SMOOTHEST).max(0.0) * puddle
         glint = shine
@@ -524,7 +629,7 @@ fn shade(
     r = r * left * (1.0 - metal)
     g = g * left * (1.0 - metal)
     b = b * left * (1.0 - metal)
-    added, mut mirrored, mut tinted := lamps(
+    mut added, mut mirrored, mut tinted := lamps(
         light.points,
         glint,
         polish,
@@ -536,6 +641,11 @@ fn shade(
         casting: light.casting(),
         cones: cones,
         many: many,
+        wrap: wrap,
+        sunk: sunk,
+        sheen: sheen,
+        nap: nap,
+        hair: hair,
     )
     if material or (light.mirror > 0.0 and glint > 0.0)
         # The sky's light, mirrored (std.gfx3d.48). A material mirrors it
@@ -606,6 +716,28 @@ fn shade(
         toward := gfx3d.v3(0.0 - light.dir.x, 0.0 - light.dir.y, 0.0 - light.dir.z)
         k := glint * lambert / facing * highlight(unit, toward, sight, polish)
         mirrored = mirrored.plus(sun.times(k))
+    if sheen.0 + sheen.1 + sheen.2 > 0.0 and lambert > 0.0 and facing > 0.0
+        # Cloth's shine in the sun (std.gfx3d.102), as shadowed as its light.
+        toward := gfx3d.v3(0.0 - light.dir.x, 0.0 - light.dir.y, 0.0 - light.dir.z)
+        shone := lambert / facing * gfx3d.sheen_light(
+            nap,
+            facing,
+            unit.dot(sight),
+            unit.dot(toward.plus(sight).unit()),
+        )
+        mirrored = mirrored.plus(gfx3d.v3(
+            sun.x * sheen.0 * shone,
+            sun.y * sheen.1 * shone,
+            sun.z * sheen.2 * shone,
+        ))
+    if strands := hair
+        # The shine of strands in the sun (std.gfx3d.119), as shadowed as its
+        # light.
+        if lambert > 0.0 and facing > 0.0
+            toward := gfx3d.v3(0.0 - light.dir.x, 0.0 - light.dir.y, 0.0 - light.dir.z)
+            white, own := strands.shares(unit, toward, sight)
+            mirrored = mirrored.plus(sun.times(lambert / facing * white))
+            added = added.plus(sun.times(lambert / facing * own))
     mirrored = mirrored.plus(gfx3d.v3(head_r * tinted.x, head_g * tinted.y, head_b * tinted.z))
     # The surroundings' light from where the surface faces (std.gfx3d.60), in
     # linear light under a grade.
@@ -616,9 +748,9 @@ fn shade(
             if grade != none
                 soft = gfx3d.v3(soft.x.pow(2.2), soft.y.pow(2.2), soft.z.pow(2.2))
             bounced = soft.times(light.bounce)
-    mut x := r * (lit.x + added.x + bounced.x) + mirrored.x
-    mut y := g * (lit.y + added.y + bounced.y) + mirrored.y
-    mut z := b * (lit.z + added.z + bounced.z) + mirrored.z
+    mut x := r * (lit.x + added.x * kept + bounced.x) + mirrored.x
+    mut y := g * (lit.y + added.y * kept + bounced.y) + mirrored.y
+    mut z := b * (lit.z + added.z * kept + bounced.z) + mirrored.z
     # The ground under grass (std.gfx3d.115).
     if keep := lawn
         seen := keep.over(gfx3d.v3(x, y, z), gfx3d.v3(1.0, 1.0, 1.0))
@@ -959,6 +1091,12 @@ fn fill_triangle(
     lawn_fields List[gfx3d.Grass] = [],
     lawn_block List[float] = [],
     lawn_grounds List[gfx3d.Ground] = [],
+    finishes List[gfx3d.Finish] = [],
+    drinks (float, float) = (0.0, 0.0),
+    snowfall float = 0.0,
+    detail float = 0.0,
+    sink float = 0.0,
+    fringe bool = false,
 )
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
@@ -981,7 +1119,7 @@ fn fill_triangle(
             wc := edge(a, b, cx, cy) / area
             if wa < 0.0 or wb < 0.0 or wc < 0.0
                 continue
-            if clear
+            if clear or fringe
                 if (wa == 0.0 and not keeps(b, c)) or (wb == 0.0 and not keeps(c, a))
                     continue
                 if wc == 0.0 and not keeps(a, b)
@@ -1002,10 +1140,17 @@ fn fill_triangle(
                 at_map = sum.times(1.0 / (pa + pb + pc))
             mut tint := gfx3d.v3(1.0, 1.0, 1.0)
             patches := item.patched()
+            # The picture's alpha where only a cut-out's soft edge is drawn
+            # (std.gfx3d.113).
+            mut edge_alpha := 0.0
             if picture := tex
                 if item.cutoff > 0.0 and veil == none
                     u, v, level := placed(picture, a, b, c, area, cx, cy)
-                    if sample_alpha(picture, u, v, level) < item.cutoff
+                    edge_alpha = sample_alpha(picture, u, v, level)
+                    if fringe
+                        if edge_alpha >= item.cutoff or edge_alpha <= 0.0
+                            continue
+                    elif edge_alpha < item.cutoff
                         continue
                 tint = textured(picture, a, b, c, area, cx, cy)
                 if patches > 0.0
@@ -1023,16 +1168,26 @@ fn fill_triangle(
             if ground := maps.layers
                 tint = mixed(ground, maps.weights, maps.tile, a, b, c, area, cx, cy)
             own := a.c.times(pa).plus(b.c.times(pb)).plus(c.c.times(pc)).times(1.0 / (pa + pb + pc))
-            tint = gfx3d.v3(tint.x * own.x, tint.y * own.y, tint.z * own.z)
+            # The way strands run stands in the place of a color (std.gfx3d.119).
+            runs := own.x > gfx3d.STRAND_WAY * 0.5
+            if not runs
+                tint = gfx3d.v3(tint.x * own.x, tint.y * own.y, tint.z * own.z)
             # A cut-out seen from behind is lit on that side, and a veil.
             mut normal := if (item.cutoff > 0.0 or veil != none)
                 and not item.keep_normal
                 and area > 0.0 then n.times(-1.0) else n
             lies := normal.unit().y
+            flat_normal := normal.unit()
             if bumps := maps.normals
                 normal = bumped(maps, normal.unit(), textured(bumps, a, b, c, area, cx, cy))
             mut shine := item.shine
             mut gloss := item.gloss.max(0.0)
+            # The red of the roughness map: where the item's finishes are
+            # (std.gfx3d.89).
+            mut red := 0.0
+            mut lying := 0.5
+            # Its alpha: how much of a strand's shine is there (std.gfx3d.119).
+            mut shiny := 1.0
             if item.material()
                 # A material (std.gfx3d.81): its metal, and its roughness as
                 # -1 - rough; the map's green scales the roughness and its
@@ -1043,8 +1198,13 @@ fn fill_triangle(
                     held := textured(rough, a, b, c, area, cx, cy)
                     shine = item.metalled() * held.z
                     gloss = -1.0 - item.roughed() * held.y
+                    red = held.x
+                    lying = held.y
             elif rough := maps.roughness
-                smooth := 1.0 - textured(rough, a, b, c, area, cx, cy).y
+                held := textured(rough, a, b, c, area, cx, cy)
+                smooth := 1.0 - held.y
+                red = held.x
+                lying = held.y
                 shine = item.shine * smooth
                 gloss = 1.0 + (item.gloss - 1.0) * smooth
             mut at_world := gfx3d.v3(0.0, 0.0, 0.0)
@@ -1056,11 +1216,37 @@ fn fill_triangle(
                 or grade != none
                 or painting
                 or wetness > 0.0
+                or snowfall > 0.0
                 or item.through > 0.0
                 or veil != none
                 or lawn_block.len() > 0
+                or (finishes.len() > 0 and (item.finish != none or item.finish_over != none))
                 sum := a.p.times(pa).plus(b.p.times(pb)).plus(c.p.times(pc))
                 at_world = sum.times(1.0 / (pa + pb + pc))
+            # Skin (std.gfx3d.92): how far light wraps here, by the item's
+            # finishes and how close the place is.
+            mut wrap := (0.0, 0.0, 0.0)
+            mut sunk := 0.0
+            mut sheen := (0.0, 0.0, 0.0)
+            mut nap := 0.0
+            mut combed := 0.0
+            mut strand_powered := 1.0
+            if finishes.len() > 0 and (item.finish != none or item.finish_over != none)
+                if eye := camera.eye()
+                    far := at_world.minus(eye).length().max(gfx3d.DETAIL_NEAREST)
+                    wide, thick := gfx3d.skin_in(finishes, item, red, detail / far)
+                    wrap = (wide.x, wide.y, wide.z)
+                    sunk = thick
+                    shine_of, napped := gfx3d.sheen_in(finishes, item, red, detail / far)
+                    sheen = (shine_of.x, shine_of.y, shine_of.z)
+                    nap = napped
+                    much, power := gfx3d.strand_in(finishes, item, red, detail / far)
+                    if much > 0.0
+                        if rough := maps.roughness
+                            u, v, level := placed(rough, a, b, c, area, cx, cy)
+                            shiny = sample_alpha(rough, u, v, level)
+                    combed = much * shiny
+                    strand_powered = power
             # Water's ripples turn its normal (std.gfx3d.69).
             if wet_one := veil
                 if wet_one.waves != 0.0
@@ -1084,6 +1270,55 @@ fn fill_triangle(
             mut open := 1.0
             if cover.len() > 0 and veil == none
                 open = gfx3d.rain_open(map, cover, at_world.x, at_world.y, at_world.z)
+            # How much of the wetness the item takes there (std.gfx3d.123).
+            if (wetness > 0.0 or snowfall > 0.0) and veil == none
+                mut alpha := 1.0
+                if item.rain_by_alpha
+                    if picture := tex
+                        u, v, level := placed(picture, a, b, c, area, cx, cy)
+                        alpha = sample_alpha(picture, u, v, level)
+                open = open * item.rain_taken(alpha)
+            # Lying snow (std.gfx3d.130): where it lies it wins over water,
+            # soak, gloss and the finishes' shine.
+            mut snow := 0.0
+            if snowfall > 0.0 and veil == none
+                mut away := 0.0
+                if eye := camera.eye()
+                    away = at_world.minus(eye).length()
+                share, grain := gfx3d.snow_share(
+                    snowfall,
+                    at_world.x,
+                    at_world.y,
+                    at_world.z,
+                    lies,
+                    (1.0 - normal.unit().dot(flat_normal)) * 4.0,
+                    away: away,
+                    leaf: item.cutoff > 0.0 and item.layers == none,
+                )
+                snow = share * open
+                if snow > 0.0
+                    # It fills the joints, and its grains catch the light.
+                    held := normal.unit()
+                    rough_by := grain * open
+                    normal = gfx3d
+                        .v3(
+                            held.x + (flat_normal.x - held.x) * 0.7 * snow + rough_by,
+                            held.y + (flat_normal.y - held.y) * 0.7 * snow,
+                            held.z + (flat_normal.z - held.z) * 0.7 * snow - rough_by,
+                        )
+                        .unit()
+                    left := 1.0 - snow
+                    open *= left
+                    # Snow lies over what grass makes of its ground.
+                    if keep := lawn
+                        lawn = keep.snowed(snow)
+                    if gloss < 0.0
+                        rough := -1.0 - gloss
+                        gloss = -1.0 - (rough + (1.0 - rough) * snow)
+                    shine *= left
+                    sheen = (sheen.0 * left, sheen.1 * left, sheen.2 * left)
+                    wrap = (wrap.0 * left, wrap.1 * left, wrap.2 * left)
+                    combed *= left
             if pools.0 > 0.0 and veil == none
                 puddle = gfx3d.puddle_share(pools.0, pools.1, at_world.x, at_world.z, lies) * open
                 # No puddle stands on a cut-out (std.gfx3d.123).
@@ -1118,6 +1353,26 @@ fn fill_triangle(
                             gfx3d.ring_slope(at_world.x, at_world.z, knobs[0], drops.1),
                             drops.0 * ringed * keeps,
                         )
+            # What the item drinks of the rain (std.gfx3d.126): wet fibres
+            # lie flat, so cloth loses its shine.
+            mut soak := 0.0
+            if wetness > 0.0 and veil == none and drinks.0 + drinks.1 > 0.0
+                soak = gfx3d.soak_at(drinks, red) * (1.0 - snow)
+                dry := 1.0 - soak * gfx3d.soak_share(wetness * open, normal.unit().y, soak)
+                sheen = (sheen.0 * dry, sheen.1 * dry, sheen.2 * dry)
+            # The shine of strands (std.gfx3d.119).
+            hair := if combed > 0.0 then strands_at(
+                if runs then own.minus(gfx3d.v3(
+                    gfx3d.STRAND_WAY,
+                    gfx3d.STRAND_WAY,
+                    gfx3d.STRAND_WAY,
+                )) else maps.down,
+                normal.unit(),
+                combed,
+                strand_powered,
+                gfx3d.strand_turn(lying),
+                gfx3d.strand_kept(((item.color / 65536 % 256).to_float() * tint.x).max((item.color / 256 % 256).to_float() * tint.y).max((item.color % 256).to_float() * tint.z) / 255.0),
+            ) else none
             # What a graded frame adds in linear light; any other adds it after.
             mut given := gfx3d.v3(0.0, 0.0, 0.0)
             if grade != none
@@ -1169,6 +1424,14 @@ fn fill_triangle(
                 many: many,
                 lawn: lawn,
                 lawn_share: lawn_share,
+                wrap: wrap,
+                sunk: sunk,
+                sunk_map: sunk * sink,
+                sheen: sheen,
+                nap: nap,
+                hair: hair,
+                soak: soak,
+                snow: snow,
             )
             # A graded frame has added what the surface gives off already.
             if grade == none
@@ -1210,6 +1473,21 @@ fn fill_triangle(
                     px[at * 4] = mix(r, px[at * 4], share)
                     px[at * 4 + 1] = mix(g, px[at * 4 + 1], share)
                     px[at * 4 + 2] = mix(bl, px[at * 4 + 2], share)
+            elif fringe
+                mut share := 0.0
+                if eye := camera.eye()
+                    if first := item.finish
+                        if first >= 0 and first < finishes.len()
+                            far := at_world.minus(eye).length().max(gfx3d.DETAIL_NEAREST)
+                            share = gfx3d.fringe_share(
+                                finishes[first],
+                                edge_alpha,
+                                item.cutoff,
+                                detail / far,
+                            )
+                px[at * 4] = mix(r, px[at * 4], share)
+                px[at * 4 + 1] = mix(g, px[at * 4 + 1], share)
+                px[at * 4 + 2] = mix(bl, px[at * 4 + 2], share)
             elif item.alpha >= 1.0
                 depth[at] = z
                 px[at * 4] = r
@@ -1542,6 +1820,39 @@ fn bumped(maps Maps, n gfx3d.Vec3, texel gfx3d.Vec3) gfx3d.Vec3
     z := texel.z * 2.0 - 1.0
     right.times(x).plus(up.times(y)).plus(n.times(z)).unit()
 
+## The shine of strands at a place (std.gfx3d.119): how strong it is, its
+## `gfx3d.strand_power`, `gfx3d.strand_kept` and the way the strands run
+## there, square to the normal.
+struct Strands
+    much float
+    power float
+    turn float
+    kept float
+    along gfx3d.Vec3
+
+## Those of a place with the normal `n` whose strands run along `down`, and
+## none where that is nothing or straight out of the surface.
+fn strands_at(
+    down gfx3d.Vec3,
+    n gfx3d.Vec3,
+    much float,
+    power float,
+    turn float,
+    kept float,
+) Strands?
+    t := down.minus(n.times(n.dot(down)))
+    long := t.length()
+    if long <= 1.0e-20
+        return none
+    Strands(much: much, power: power, turn: turn, kept: kept, along: t.times(1.0 / long))
+
+## The shares of a light from `l` they send towards `sight`, in its color and
+## in the hair's own.
+fn Strands.shares(self, n gfx3d.Vec3, l gfx3d.Vec3, sight gfx3d.Vec3)(float, float)
+    h := l.plus(sight).unit()
+    white, own := gfx3d.strand_light(self.power, self.turn, n.dot(l), n.dot(h), self.along.dot(h))
+    (white * self.much, own * self.much * self.kept)
+
 ## The texture a handle names, if `textures` has it.
 fn picture_of(textures List[gfx3d.Texture], handle int?) gfx3d.Texture?
     t := handle else return none
@@ -1847,13 +2158,20 @@ pub fn draw_deep(
     mut lawn_block := List[float]()
     if scene.lawned()
         lawn_block = scene.grass_block(grounds, [0 for _ in grounds], seen, eye: eye)
-    for n in scene.draw_order()
+    # The soft edges of cut-outs come last (std.gfx3d.113).
+    mut order := scene.draw_order()
+    firsts := order.len()
+    for n in scene.fringed(h.to_float())
+        order.push(n)
+    for turn in 0..order.len()
+        n := order[turn]
+        fringe := turn >= firsts
         item := scene.items[n]
         if item.mesh < 0 or item.mesh >= meshes.len()
             continue
-        if item.clear()
+        if item.clear() or fringe
             if grassy
-                grass(mut px, mut depth, scene, grounds, w, h, seen, eye, map, slots, lm)
+                grass(mut px, mut depth, scene, grounds, w, h, seen, eye, map, slots, lm, cover)
                 grassy = false
             if block := creases
                 occlude(mut px, depth, block, w, h)
@@ -1931,15 +2249,23 @@ pub fn draw_deep(
                     lawn_fields: (if lawn_block.len() > 0 then scene.grass else []),
                     lawn_block: lawn_block,
                     lawn_grounds: (if lawn_block.len() > 0 then grounds else []),
+                    finishes: scene.finishes,
+                    drinks: scene.soaks(item),
+                    snowfall: scene.snow_cover,
+                    detail: (if scene.finishes.len() > 0 then scene.detail_scale(h.to_float()) else 0.0),
+                    sink: gfx3d.sunk_scale(lm),
+                    fringe: fringe,
                 )
     if grassy
-        grass(mut px, mut depth, scene, grounds, w, h, seen, eye, map, slots, lm)
+        grass(mut px, mut depth, scene, grounds, w, h, seen, eye, map, slots, lm, cover)
     if block := creases
         occlude(mut px, depth, block, w, h)
     if block := beams
         shine_air(mut px, depth, block, scene, map, slots, lm, w, h)
     if block := hazes
         glow_air(mut px, depth, block, scene, w, h, light, map)
+    shower(mut px, depth, scene, w, h, seen, map)
+    splashed(mut px, depth, scene, w, h, seen, map)
     sparkle(mut px, depth, scene, textures, w, h, seen)
     if block := scene.bloom_block(w, h)
         glow(mut px, block, w, h)
@@ -1950,6 +2276,123 @@ fn shader_of(shaders List[gfx3d.Shader], handle int?) gfx3d.Shader?
     if at < 0 or at >= shaders.len()
         return none
     shaders[at]
+
+## Draws the scene's rain over the items (std.gfx3d.116): the two layers'
+## streaks, each a band between its ends, hidden by what is nearer.
+fn shower(
+    mut px List[u8],
+    depth List[float],
+    scene gfx3d.Scene,
+    w int,
+    h int,
+    seen gfx3d.Mat4,
+    map List[float],
+)
+    count := scene.rain_drops()
+    if count == 0
+        return
+    block := scene.rain_block(seen, w, h)
+    for i in 0..count
+        drop := gfx3d.rain_drop(block, i, map: map) else continue
+        ux := drop.bx - drop.ax
+        uy := drop.by - drop.ay
+        long := (ux * ux + uy * uy).max(1.0e-6)
+        out := drop.width * 0.5
+        color := [byte_of(drop.color.x), byte_of(drop.color.y), byte_of(drop.color.z)]
+        top := drop.ay.min(drop.by) - out
+        bottom := drop.ay.max(drop.by) + out
+        left := drop.ax.min(drop.bx) - out
+        right := drop.ax.max(drop.bx) + out
+        if right < 0.0 or left > w.to_float() or bottom < 0.0 or top > h.to_float()
+            continue
+        for y in pixel(top - 0.5, h)..pixel(bottom + 0.5, h)
+            for x in pixel(left - 0.5, w)..pixel(right + 0.5, w)
+                rx := x.to_float() + 0.5 - drop.ax
+                ry := y.to_float() + 0.5 - drop.ay
+                t := (rx * ux + ry * uy) / long
+                if t < 0.0 or t >= 1.0
+                    continue
+                off := rx * uy - ry * ux
+                at := y * w + x
+                if off * off >= out * out * long or drop.az + (drop.bz - drop.az) * t >= depth[at]
+                    continue
+                for k, c in color.enumerate()
+                    px[at * 4 + k] = mix(c, px[at * 4 + k], drop.alpha * gfx3d.rain_along(t))
+
+## Draws the rings where the rain lands (std.gfx3d.121), each a disk flat on
+## what it lands on.
+fn splashed(
+    mut px List[u8],
+    depth List[float],
+    scene gfx3d.Scene,
+    w int,
+    h int,
+    seen gfx3d.Mat4,
+    map List[float],
+)
+    count := scene.splash_count()
+    if count == 0 or map.len() == 0
+        return
+    block := scene.rain_block(seen, w, h)
+    m := seen.m
+    for i in 0..count
+        ring := gfx3d.rain_splash(block, i, map) else continue
+        p := ring.at
+        r := ring.radius
+        color := [byte_of(ring.color.x), byte_of(ring.color.y), byte_of(ring.color.z)]
+        # The drops, each a soft square of 3 pixels.
+        for q in ring.drops
+            over := m[3] * q.x + m[7] * q.y + m[11] * q.z + m[15]
+            if not (over > 0.05)
+                continue
+            sx := ((m[0] * q.x + m[4] * q.y + m[8] * q.z + m[12]) / over + 1.0) * 0.5 * w.to_float()
+            sy := (1.0 - (m[1] * q.x + m[5] * q.y + m[9] * q.z + m[13]) / over) * 0.5 * h.to_float()
+            sz := (m[2] * q.x + m[6] * q.y + m[10] * q.z + m[14]) / over
+            for y in pixel(sy - 1.5, h)..pixel(sy + 2.5, h)
+                for x in pixel(sx - 1.5, w)..pixel(sx + 2.5, w)
+                    qx := (x.to_float() + 0.5 - sx) / 1.5
+                    qy := (y.to_float() + 0.5 - sy) / 1.5
+                    share := ((1.0 - (qx * qx + qy * qy).sqrt()) * 2.0).max(0.0).min(1.0)
+                    at := y * w + x
+                    if not (share > 0.0) or sz >= depth[at] or sz < 0.0
+                        continue
+                    for k, c in color.enumerate()
+                        px[at * 4 + k] = mix(c, px[at * 4 + k], ring.drop_alpha * share)
+        # The middle and the ends of two radii, on the screen.
+        mut ends := List[(float, float, float)]()
+        for dx, dz in [(0.0, 0.0), (r, 0.0), (0.0, r)]
+            x := p.x + dx
+            z := p.z + dz
+            over := m[3] * x + m[7] * p.y + m[11] * z + m[15]
+            if not (over > 0.05)
+                break
+            ends.push((((m[0] * x + m[4] * p.y + m[8] * z + m[12]) / over + 1.0) * 0.5 * w.to_float(), (1.0 - (m[1] * x + m[5] * p.y + m[9] * z + m[13]) / over) * 0.5 * h.to_float(), (m[2] * x + m[6] * p.y + m[10] * z + m[14]) / over))
+        if ends.len() != 3 or ends[0].2 < 0.0
+            continue
+        mid := ends[0]
+        ax := ends[1].0 - mid.0
+        ay := ends[1].1 - mid.1
+        bx := ends[2].0 - mid.0
+        by := ends[2].1 - mid.1
+        turned := ax * by - ay * bx
+        if not (turned.abs() > 1.0e-9)
+            continue
+        wide := ax.abs() + bx.abs()
+        tall := ay.abs() + by.abs()
+        for y in pixel(mid.1 - tall, h)..pixel(mid.1 + tall + 1.0, h)
+            for x in pixel(mid.0 - wide, w)..pixel(mid.0 + wide + 1.0, w)
+                qx := x.to_float() + 0.5 - mid.0
+                qy := y.to_float() + 0.5 - mid.1
+                u := (qx * by - qy * bx) / turned
+                v := (ax * qy - ay * qx) / turned
+                share := gfx3d.splash_outline(u, v, ring.gap_x, ring.gap_y)
+                if not (share > 0.0)
+                    continue
+                at := y * w + x
+                if mid.2 + u * (ends[1].2 - mid.2) + v * (ends[2].2 - mid.2) >= depth[at]
+                    continue
+                for k, c in color.enumerate()
+                    px[at * 4 + k] = mix(c, px[at * 4 + k], ring.alpha * share)
 
 ## Draws the scene's particles over the items (std.gfx3d.40): each a rectangle
 ## on the screen at one depth, hidden by what is nearer and hiding nothing.
@@ -2044,28 +2487,43 @@ fn grass(
     map List[float],
     slots List[float],
     lm gfx3d.Mat4,
+    cover List[float],
 )
     m := seen.m
+    weathered := scene.grass_weathered()
     to_sun := scene.light.dir.unit().times(-1.0)
     for tile in scene.grass_tiles(grounds)
         field := scene.grass[tile.field]
         ground := grounds[field.ground]
         for nth in 0..tile.count
             i := tile.first + nth * tile.step
-            mut blade := scene.grass_blade(field, ground, tile.tx, tile.tz, i) else continue
+            # As under a roof, where none is buried, to learn where it stands.
+            mut blade := scene.grass_blade(
+                field,
+                ground,
+                tile.tx,
+                tile.tz,
+                i,
+                open: (if weathered then 0.0 else 1.0),
+            ) else continue
+            mut open := 1.0
+            if weathered
+                open = gfx3d.rain_bare(map, cover, blade.root.x, blade.root.y, blade.root.z)
+            # The sun's shadow at the root, for the whole blade.
+            mut sunlit := 1.0
             if map.len() > 0
-                # The sun's shadow at the root, for the whole blade.
                 s := moved(lm, blade.root.x, blade.root.y, blade.root.z)
-                open := visible(map, slots, s, 1.0)
-                if open < 1.0
-                    blade = scene.grass_blade(
-                        field,
-                        ground,
-                        tile.tx,
-                        tile.tz,
-                        i,
-                        shadow: open,
-                    ) else continue
+                sunlit = visible(map, slots, s, 1.0)
+            if sunlit < 1.0 or (weathered and open > 0.0)
+                blade = scene.grass_blade(
+                    field,
+                    ground,
+                    tile.tx,
+                    tile.tz,
+                    i,
+                    shadow: sunlit,
+                    open: open,
+                ) else continue
             mut tips := List[Tip]()
             mut whole := true
             for k in 0..tile.points

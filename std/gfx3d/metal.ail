@@ -64,7 +64,7 @@ pub error struct MetalError "{self.why}"
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; float4 lots; };
+    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; float4 lots; float4 finish[25]; };
     struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
     struct Skin \{ float4 joints; float4 weights; };
     struct Bent \{ float4 at; float3 n; };
@@ -75,9 +75,10 @@ SHADERS := """
     // The effects this copy of the mesh shader is built with, added up as
     // gfx3d.EXTRA_* (Scene.lit_extras): a scene without one runs no code of it.
     constant int fx_set [[function_constant(0)]];
-    // 1 in the copy of grass_v for fields whose ground has a growth picture
-    // (std.gfx3d.132), 0 in the other, which has no code for one.
-    constant int by_place [[function_constant(1)]];
+    // Which copy of grass_v this is: 1 for fields whose ground has a growth
+    // picture (std.gfx3d.132), 2 more for snow or a cover over the grass
+    // (gfx3d.Scene.grass_weathered). A copy has no code for what it is not for.
+    constant int grass_kind [[function_constant(1)]];
     static float3 rgb_of(float packed) \{
         uint c = uint(packed);
         return float3(float((c >> 16) & 255), float((c >> 8) & 255), float(c & 255)) / 255.0;
@@ -113,9 +114,23 @@ SHADERS := """
         o.uv = uv;
         o.world = world.xyz;
         o.mat = d.mat;
-        o.color = d.color;
+        // No fragment reads the color's fourth part: it carries the item's
+        // rain_code, the fraction of its joints' start (std.gfx3d.123).
+        // Red and green hold what its two finishes drink of the rain
+        // (gfx3d.Scene.soaks, std.gfx3d.126), 2 for each step: carried there
+        // too, 1 for each step of the first and 256 for the second's.
+        float2 drinks = floor(d.color.rg * 0.5);
+        o.color = float4(d.color.rg - 2.0 * drinks, d.color.b,
+                         d.bones.x - floor(d.bones.x) + drinks.x + 256.0 * drinks.y);
         o.dir = float3(d.n0.w, d.n1.w, d.n2.w);
         o.tint = tint;
+        // The way strands run in the place of a color (std.gfx3d.119,
+        // gfx3d.STRAND_WAY): turned into the world for an item with a finish,
+        // whose shaders look for it, and white for any other.
+        if (tint.x > 8.0) \{
+            float3 way = tint - 16.0;
+            o.tint = d.mat.x > 15.5 ? d.n0.xyz * way.x + d.n1.xyz * way.y + d.n2.xyz * way.z + 16.0 : float3(1.0);
+        }
         o.sun = rgb_of(d.bones.y);
         o.ambient = (d.color.w - d.bones.w) * rgb_of(d.bones.z) + d.bones.w;
         return o;
@@ -159,7 +174,9 @@ SHADERS := """
                          device const packed_float3* tints [[buffer(8)]]) \{
         uint i = idx[vid];
         Bent b = bend(inst[iid], skin[i], bones, float3(p[i]), float3(n[i]));
-        return placed(inst[iid], f, b.at, b.n, float2(uv[i]), float3(tints[i]));
+        float3 tint = float3(tints[i]);
+        if (tint.x > 8.0) tint = bend(inst[iid], skin[i], bones, float3(p[i]), tint - 16.0).n + 16.0;
+        return placed(inst[iid], f, b.at, b.n, float2(uv[i]), tint);
     }
     vertex float4 map_v(uint vid [[vertex_id]], uint iid [[instance_id]],
                         device const packed_float3* p [[buffer(0)]],
@@ -229,6 +246,30 @@ SHADERS := """
         float whole = k * k * v * nl;
         return float2(whole * (1.0 - s), whole * s);
     }
+    // gfx3d.sheen_light (std.gfx3d.102): the share of a light from `l` that
+    // cloth's fibres add, for the nap `nap`.
+    static float sheen_light(float nap, float nl, float nv, float3 n, float3 l, float3 sight) \{
+        if (nl <= 0.0) return 0.0;
+        float nh = dot(n, normalize(l + sight));
+        float across = max(1.0 - nh * nh, 0.0001);
+        return (2.0 + nap) * pow(across, nap * 0.5) * nl * min(nl * 4.0, 1.0) * 0.125 / max(nl + nv - nl * nv, 0.001);
+    }
+    // gfx3d.strand_light (std.gfx3d.119): the shares of a light from `l` that
+    // strands along `t` send to the eye, in its color and in the hair's own.
+    static float2 strand_light(float power, float turn, float nl, float3 n, float3 t, float3 l, float3 sight) \{
+        float3 h = normalize(l + sight);
+        float2 tip = float2(0.1, -0.18) + turn;
+        float2 along = dot(t, h) + tip * dot(n, h);
+        float2 band = pow(clamp(1.0 - along * along / (1.0 + tip * tip), 0.0001, 1.0), float2(power * 0.5, power * 0.125));
+        return band * float2(0.2, 2.0) * (min(nl * 4.0, 1.0) * (0.25 + 0.75 * nl));
+    }
+    // gfx3d.sheen_loss: the share of the light on it that cloth's fibres
+    // send towards an eye at the cosine `nv`.
+    static float sheen_loss(float nap, float nv) \{
+        float q = sqrt(max(nap, 0.0));
+        float side = max(1.0 - min(abs(nv), 1.0), 0.0001);
+        return min((0.187 + 0.235 * q) * pow(side, 1.052 * q - 0.092) + 0.106 / max(nap, 1.0), 1.0);
+    }
     // gfx3d.material_around and material_share: the share of its surroundings
     // each channel of a material that rough mirrors, seen at the cosine `nv`.
     static float3 material_around(float rough, float nv, float3 lead) \{
@@ -239,6 +280,13 @@ SHADERS := """
         return (lead * ka + kb) * (1.0 + lead * (1.0 / max(ka + kb, 0.01) - 1.0));
     }
     // gfx3d.puddle_hash: whole numbers that stay under 31 bits.
+    // gfx3d.skin_wrap (std.gfx3d.92) for each channel of `wrap`: the cosine
+    // `facing` where it is `wrap` or more, falling smoothly to nothing at
+    // `wrap` past the edge of the light's shadow.
+    static float3 skin_wrap(float facing, float3 wrap) \{
+        float3 within = clamp(float3(facing), -wrap, wrap);
+        return saturate(facing) + ((within + wrap) * (within + wrap) / (4.0 * max(wrap, 1.0e-6)) - max(within, 0.0));
+    }
     static float puddle_hash(int ix, int iz) \{
         int n = (ix & 1023) + (iz & 1023) * 1024;
         n = (n * 1597 + 51749) & 0xFFFFF;
@@ -572,6 +620,7 @@ SHADERS := """
         // gfx3d.look_code: under -2.25 the mesh's normals are kept.
         if ((cut > 0.0 || veil > 0) && !front && in.mat.y >= -2.25) n = -n;
         float lies = n.y;
+        float3 flat_n = n;
         float3 bump = bumps.sample(smooth_bumps, in.uv).rgb * 2.0 - 1.0;
         float4 rough_held = rough.sample(smooth_rough, in.uv);
         float roughness = rough_held.g;
@@ -619,6 +668,8 @@ SHADERS := """
         // Under a cover the rain does not reach (std.gfx3d.85,
         // gfx3d.rain_open): rain is gfx3d.rain_slot.
         float open = 1.0;
+        float soak = 0.0;
+        float snow = 0.0;
         if ((fx_set & 16896) == 16896 && veil == 0 && f.rain[2].w > 0.0) \{
             float rx = in.world.x * f.rain[0].x + f.rain[0].z;
             float rz = in.world.z * f.rain[0].y + f.rain[0].w;
@@ -645,7 +696,40 @@ SHADERS := """
         under_grass.laid = float3(0.0, 0.0, 0.0);
         under_grass.share = 0.0;
         if ((fx_set & 4194304) != 0 && veil == 0) under_grass = lawn_kept(in.world, lawn, land);
-        float leafy = leaf ? 1.0 : under_grass.share;
+        // How much of the wetness the item takes (gfx3d.rain_taken).
+        if ((fx_set & 512) != 0 && veil == 0) \{
+            int code = int((in.color.w - floor(in.color.w)) * 64.0 + 0.5);
+            open *= float(31 - (code & 31)) / 31.0;
+            if (code >= 32) open *= saturate(sampled.a * 2.0 - 1.0);
+            // What it drinks here (gfx3d.soak_at).
+            float red = (maps & 2) != 0 ? rough_held.r : 0.0;
+            int drinks = int(in.color.w);
+            soak = (float(drinks & 255) * saturate((0.4765 - red) / 0.4765)
+                    + float(drinks >> 8) * saturate((red - 0.5235) / 0.4765)) / 255.0;
+        }
+        // Lying snow (std.gfx3d.130, gfx3d.snow_share): shaft[2].w is
+        // Scene.snow_cover. Where it lies it wins over water, soak and shine.
+        if ((fx_set & 512) != 0 && veil == 0 && f.shaft[2].w > 0.0) \{
+            float away = f.eye.w > 0.0 ? length(f.eye.xyz - in.world) : 0.0;
+            float2 spot = in.world.xz * 0.7;
+            float wave = puddle_wave(float2(in.world.x * 0.8 + in.world.z * 0.6 + in.world.y * 0.7,
+                                             in.world.z * 0.8 - in.world.x * 0.6 + in.world.y * 0.4) * 16.0);
+            float fine = (wave - 0.5) * saturate(1.5 - away / 8.0);
+            float held = 0.65 * puddle_wave(spot) + 0.35 * puddle_wave(spot * 2.03 + float2(17.3, 5.1)) + 0.5 * fine;
+            float tilt = saturate((1.0 - dot(n, flat_n)) * 4.0);
+            float level = min(f.shaft[2].w, 1.0) * (1.55 + tilt) - 0.15 - held - 0.5 * max(1.0 - lies, 0.0);
+            float dust = min(f.shaft[2].w * 0.8, 0.22) * saturate(0.8 + 0.9 * fine);
+            snow = saturate((lies - 0.35) / 0.45) * max(saturate(level * 9.0), dust);
+            if (leaf) snow *= saturate(max(0.6 + 2.5 * fine, 0.15));
+            float grain = 0.5 * fine * snow * open;
+            snow *= open;
+            if (snow > 0.0) n = normalize(mix(n, flat_n, 0.7 * snow) + float3(grain, 0.0, -grain));
+            open *= 1.0 - snow;
+            soak *= 1.0 - snow;
+            // It lies over what grass makes of its ground (GroundColor.snowed).
+            under_grass.own += (1.0 - under_grass.own) * snow;
+            under_grass.laid *= 1.0 - snow;
+        }
         if ((fx_set & 2560) == 2560 && veil == 0) \{
             float2 spot = in.world.xz * f.extra.z;
             float wave = 0.65 * puddle_wave(spot) + 0.35 * puddle_wave(spot * 2.03 + float2(17.3, 5.1));
@@ -653,7 +737,7 @@ SHADERS := """
             float rest = 1.0 - saturate(f.extra.y);
             float rest4 = rest * rest * rest * rest;
             float from = 0.165 + 0.52 * rest + 0.315 * rest4 * rest4 * rest4 * rest4;
-            puddle = leaf ? 0.0 : smoothstep(from, from + 0.15, wave) * smoothstep(0.95, 0.99, lies) * open * (1.0 - leafy);
+            puddle = leaf ? 0.0 : smoothstep(from, from + 0.15, wave) * smoothstep(0.95, 0.99, lies) * open * (1.0 - under_grass.share);
             n = normalize(mix(n, float3(0.0, 1.0, 0.0), puddle));
             // With puddles, water stands only in them.
             if (f.extra.y > 0.0) pool = puddle;
@@ -679,6 +763,12 @@ SHADERS := """
         float3 lit = float3(0.0);
         float3 added = float3(0.0);
         float3 mirrored = float3(0.0);
+        // What the surface's own color keeps of its light under cloth's
+        // shine (std.gfx3d.102).
+        float cloth_kept = 1.0;
+        // The soft edge of a cut-out (std.gfx3d.113, gfx3d.fringe_share): how
+        // much of it is drawn, before the picture's alpha counts.
+        float fringe = 0.0;
         float3 around_light = float3(0.0);
         float around_at = 1.0;
         // A material (std.gfx3d.81): mat.y is its roughness as -1 - rough.
@@ -694,8 +784,118 @@ SHADERS := """
         float through = float((maps >> 4) & 255) / 255.0;
         float sun_facing = -dot(n, in.dir);
         float lambert = max(0.0, sun_facing) + max(0.0, -sun_facing) * through;
+        // Finishes (std.gfx3d.89, gfx3d.finish_of): with one, mat.x is
+        // metal + 2 * (finish + 1) + 32 * (finish_over + 1). `wrap` is how
+        // far light wraps here (std.gfx3d.92, gfx3d.scatter_in): each
+        // finish's scatter by its share of the place, which the roughness
+        // map's red gives (gfx3d.finish_mask), and by how close the place
+        // is: lots.y over the distance is the pixels a metre covers.
+        float metal_held = in.mat.x;
+        float3 wrap = float3(0.0);
+        // How far towards a light the place is moved, for each unit that it
+        // faces away, before the light's shadow map is asked: the `thick`
+        // of each finish that scatters here (gfx3d.skin_in).
+        float sunk = 0.0;
+        // Cloth's shine here (std.gfx3d.102, gfx3d.sheen_in): its color and
+        // its nap, by the shares of the finishes that have one.
+        float3 sheen = float3(0.0);
+        float nap = 0.0;
+        float napped = 0.0;
+        // The shine of strands here (std.gfx3d.119, gfx3d.strand_in): how
+        // strong it is and gfx3d.strand_power.
+        float combed = 0.0;
+        float strand_power = 0.0;
+        if ((fx_set & 131072) != 0 && in.mat.x >= 16.0) \{
+            int both = int(in.mat.x * 0.0625);
+            metal_held = in.mat.x - 16.0 * float(both);
+            if (f.eye.w > 0.0) \{
+                float pixels = f.lots.y / max(length(f.eye.xyz - in.world), 0.1);
+                float red = (maps & 2) != 0 ? rough_held.r : 0.0;
+                int first = (both & 15) - 1;
+                int over = (both >> 4) - 1;
+                if (first >= 0) \{
+                    float4 one = f.finish[first * 3];
+                    float much = saturate((0.4765 - red) / 0.4765) * smoothstep(one.w * 0.5, one.w, pixels);
+                    fringe = f.finish[first * 3 + 1].y * smoothstep(one.w * 0.5, one.w, pixels);
+                    float3 part = one.rgb * much;
+                    wrap += part;
+                    if (part.r + part.g + part.b > 0.0) sunk += f.finish[first * 3 + 1].x;
+                    if ((fx_set & 16777216) != 0) \{
+                        float2 hair = f.finish[first * 3 + 1].zw;
+                        combed += much * hair.x;
+                        strand_power += much * hair.x * hair.y;
+                    }
+                    float4 cloth = f.finish[first * 3 + 2];
+                    if (cloth.w > 0.0) \{
+                        sheen += cloth.rgb * much;
+                        nap += cloth.w * much;
+                        napped += much;
+                    }
+                }
+                if (over >= 0) \{
+                    float4 one = f.finish[over * 3];
+                    float much = saturate((red - 0.5235) / 0.4765) * smoothstep(one.w * 0.5, one.w, pixels);
+                    float3 part = one.rgb * much;
+                    wrap += part;
+                    if (part.r + part.g + part.b > 0.0) sunk += f.finish[over * 3 + 1].x;
+                    if ((fx_set & 16777216) != 0) \{
+                        float2 hair = f.finish[over * 3 + 1].zw;
+                        combed += much * hair.x;
+                        strand_power += much * hair.x * hair.y;
+                    }
+                    float4 cloth = f.finish[over * 3 + 2];
+                    if (cloth.w > 0.0) \{
+                        sheen += cloth.rgb * much;
+                        nap += cloth.w * much;
+                        napped += much;
+                    }
+                }
+            }
+        }
+        nap /= max(napped, 0.000001);
+        // Which way they run, down the picture and square to the normal, and
+        // how far the roughness map's green tips their shine (gfx3d.strand_turn).
+        float3 strand = float3(0.0);
+        float strand_turn = 0.0;
+        float strand_kept = 1.0;
+        if ((fx_set & 16777216) != 0 && combed > 0.0) \{
+            strand_power /= combed;
+            float3 down = in.tint.x > 8.0 ? in.tint - 16.0
+                : (py * tx.x - px * ty.x) * sign(tx.x * ty.y - ty.x * tx.y);
+            strand = down - n * dot(n, down);
+            float len = length(strand);
+            if (len > 1.0e-20) strand /= len;
+            else combed = 0.0;
+            if ((maps & 2) != 0) \{
+                strand_turn = (roughness - 0.5) * 0.4;
+                // The map's alpha: how much of the shine is there.
+                combed *= rough_held.a;
+            }
+            // gfx3d.strand_kept, by the surface's brightest channel.
+            float3 own = in.color.rgb * sampled.rgb * (in.tint.x > 8.0 ? float3(1.0) : in.tint);
+            float most = saturate(max(own.r, max(own.g, own.b)));
+            strand_kept = (1.0 - most * most) * (1.0 - most * most);
+        }
+        sheen *= 1.0 - snow;
+        wrap *= 1.0 - snow;
+        combed *= 1.0 - snow;
+        bool haired = (fx_set & 16777216) != 0 && combed > 0.0;
+        // Wet fibres lie flat: cloth loses its shine (std.gfx3d.126).
+        if ((fx_set & 512) != 0) \{
+            float faces = saturate(n.y);
+            sheen *= 1.0 - soak * (saturate(f.sky.y) * open * (faces + soak * (1.0 - faces)));
+        }
+        bool sheened = sheen.r + sheen.g + sheen.b > 0.0;
+        if (sheened) \{
+            float3 towards = f.eye.w > 0.0 ? normalize(f.eye.xyz - in.world) : f.eye.xyz;
+            cloth_kept = 1.0 - max(sheen.r, max(sheen.g, sheen.b)) * sheen_loss(nap, dot(n, towards));
+        }
+        float widest = max(wrap.r, max(wrap.g, wrap.b));
+        float sun_strength = length(in.dir);
+        // The sun's light on skin begins past the edge of its shadow.
+        bool wrapped = widest > 0.0 && sun_strength > 0.0 && sun_facing > -widest * sun_strength;
         float share = 1.0;
-        if (f.flags.x > 0.0 && lambert > 0.0) \{
+        if (f.flags.x > 0.0 && (lambert > 0.0 || wrapped)) \{
             // The first square of the map that the place lies in, 8 texels
             // from its edge, else the last (std.gfx3d.43, gfx3d.shadow_slots).
             // The map's first row is at y = 1.
@@ -715,7 +915,10 @@ SHADERS := """
             int4 ends = int4(f.steps[k + 1]);
             int x = int(place.x);
             int y = int(place.y);
-            float deep = in.s.z * f.steps[k + 2].x + f.steps[k + 2].y;
+            // Skin's wrapped light is not kept off by the thing itself:
+            // finish[16].y is a metre towards the light in the map's depth.
+            float sun_away = sun_strength > 0.0 ? min(sun_facing / sun_strength, 0.0) : 0.0;
+            float deep = (in.s.z + sun_away * sunk * f.finish[24].y) * f.steps[k + 2].x + f.steps[k + 2].y;
             float near = min(deep, 1.0) - (0.0015 + 0.006 * max(1.0 - lambert, 0.0)) * f.steps[k + 2].z;
             // The 2 by 2 texels around the place: each of the 9 it may
             // touch by how much of it lies within them.
@@ -729,7 +932,12 @@ SHADERS := """
             share = seen * 0.25;
         }
         // A sky's light: less of it from below (std.gfx3d.44).
-        lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share);
+        lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share * cloth_kept);
+        if (wrapped) \{
+            // gfx3d.skin_wrap for each channel, in place of the cosine.
+            float3 round = skin_wrap(sun_facing / sun_strength, wrap) * sun_strength;
+            lit += in.sun * ((round - max(sun_facing, 0.0)) * (share * cloth_kept));
+        }
         // The surroundings' light from where the surface faces
         // (std.gfx3d.60): extra.x is how much, sky.z their blurriest copy.
         if ((fx_set & 8) != 0 && f.extra.x > 0.0 && f.sky.z >= 0.0) \{
@@ -737,14 +945,14 @@ SHADERS := """
             if (f.haze.w > 0.5) soft = pow(soft, float3(2.2));
             lit += soft * f.extra.x;
         }
-        float shine = in.mat.x;
+        float shine = metal_held;
         // gfx3d.look_code: a gloss, or -4 - gloss with kept normals.
         float gloss = in.mat.y < -3.75 ? -4.0 - in.mat.y : in.mat.y;
         // A material (std.gfx3d.81): mat.x is its metal and mat.y its
         // roughness as -1 - rough, or -2.5 - rough with kept normals. The
         // map's green scales the roughness, its blue the metal.
         if (material) \{
-            metal = shine;
+            metal = metal_held;
             coarse = (in.mat.y < -2.25 ? -2.5 : -1.0) - in.mat.y;
             if ((maps & 2) != 0) \{
                 float4 held = rough_held;
@@ -755,19 +963,26 @@ SHADERS := """
             shine *= 1.0 - roughness;
             gloss = 1.0 + (gloss - 1.0) * (1.0 - roughness);
         }
-        // Rain (std.gfx3d.49, gfx3d.soaked): sky.y is the wetness.
-        wet = (fx_set & 512) != 0 ? min(max(f.sky.y, 0.0), 1.0) * open * min(max(n.y, 0.0), 1.0) : 0.0;
-        float film = wet * (1.0 - leafy);
-        // A leaf darkens half as much (gfx3d.WET_LEAF).
-        wet *= 1.0 - 0.5 * leafy;
-        shine += max(0.5 - shine, 0.0) * film;
-        gloss += max(48.0 + 464.0 * film * film * film * film * pool - gloss, 0.0) * film;
+        // Snow is matte (std.gfx3d.130).
+        shine *= 1.0 - snow;
+        metal *= 1.0 - snow;
+        if (material) coarse += (1.0 - coarse) * snow;
+        // Rain (std.gfx3d.49, gfx3d.soaked): sky.y is the wetness. What the
+        // surface drinks wets it on all sides (gfx3d.soak_share).
+        float wet_up = saturate(n.y);
+        wet = (fx_set & 512) != 0 ? min(max(f.sky.y, 0.0), 1.0) * open * (wet_up + soak * (1.0 - wet_up)) : 0.0;
+        float film = leaf ? wet * soak : wet * (1.0 - under_grass.share);
+        // A leaf, and ground by its share of grass, darkens half as much
+        // (gfx3d.WET_LEAF).
+        wet *= leaf ? 0.5 + 0.5 * soak : 1.0 - 0.5 * under_grass.share;
+        shine += max(0.5 - 0.25 * soak - shine, 0.0) * film;
+        gloss += max(48.0 + 464.0 * film * film * film * film * pool * (1.0 - soak) - gloss, 0.0) * film;
         // Standing water's shine and gloss (std.gfx3d.82).
         shine += max(0.9 - shine, 0.0) * puddle;
         gloss += max(512.0 - gloss, 0.0) * puddle;
         if (material) \{
             // gfx3d.soaked_rough; no highlight of the older kind.
-            coarse -= max(coarse - 0.1, 0.0) * film;
+            coarse -= max(coarse - (0.1 + 0.25 * soak), 0.0) * film;
             coarse -= max(coarse - 0.089, 0.0) * puddle;
             shine = 0.0;
             gloss = 1.0;
@@ -777,7 +992,7 @@ SHADERS := """
         int count = int(f.flags.z);
         // How many of the lamps cast shadows (std.gfx3d.58).
         int casting = int(f.sky.w);
-        if (count > 0 || shine > 0.0 || material) \{
+        if (count > 0 || shine > 0.0 || material || sheened || haired) \{
             float3 sight = f.eye.w > 0.0 ? normalize(f.eye.xyz - in.world) : f.eye.xyz;
             float seen_at = max(abs(dot(n, sight)), 0.0001);
             // With many lamps, only those of the place's cell
@@ -812,7 +1027,7 @@ SHADERS := """
                 if (far >= reach || far <= 0.0) continue;
                 float3 l = to / far;
                 float facing = dot(n, l);
-                if (facing <= 0.0 && through <= 0.0) continue;
+                if (facing <= -widest && through <= 0.0) continue;
                 float fade = (1.0 - far / reach) * (1.0 - far / reach);
                 if ((fx_set & 32768) != 0) \{
                     // A cone of light (std.gfx3d.86, gfx3d.cone_share).
@@ -851,6 +1066,8 @@ SHADERS := """
                         int x = int(st.x * float(side));
                         int y = int(st.y * float(side));
                         float bias = 2.0 * deep / float(side) * (1.0 + 3.0 * (1.0 - saturate(abs(facing)))) + 0.01;
+                        // Skin's wrapped light is not kept off by the thing itself.
+                        bias += min(max(-facing, 0.0) * sunk, far * 0.9) * deep / far;
                         float near = reach / (reach - 0.05) * (1.0 - 0.05 / max(deep - bias, 0.05));
                         float seen = 0.0;
                         for (int j = -1; j <= 1; j++)
@@ -860,11 +1077,25 @@ SHADERS := """
                     }
                 }
                 float3 c = lamp.color.rgb * fade;
-                if (facing <= 0.0) \{
+                if (widest > 0.0) \{
+                    added += c * skin_wrap(facing, wrap);
+                    if (facing <= 0.0) \{
+                        added += c * (-facing * through);
+                        continue;
+                    }
+                } else if (facing <= 0.0) \{
                     added += c * (-facing * through);
                     continue;
+                } else \{
+                    added += c * facing;
                 }
-                added += c * facing;
+                if (sheened) mirrored += c * (sheen * sheen_light(nap, facing, seen_at, n, l, sight));
+                if (haired) \{
+                    // The band in the hair's own color counts as light on it.
+                    float2 both = strand_light(strand_power, strand_turn, facing, n, strand, l, sight) * combed;
+                    mirrored += c * both.x;
+                    added += c * (both.y * strand_kept);
+                }
                 if (material) \{
                     float2 both = material_light(rough_a, facing, seen_at, n, l, sight);
                     tinted += c * both.x;
@@ -873,6 +1104,19 @@ SHADERS := """
                     float h = dot(n, normalize(l + sight));
                     if (h > 0.0) mirrored += c * shine * pow(h, gloss);
                 }
+            }
+            if (sheened && sun_facing > 0.0) \{
+                // Cloth's shine in the sun, as shadowed as its light.
+                float strength = length(in.dir);
+                mirrored += in.sun * (sheen * (sheen_light(nap, sun_facing / strength, seen_at, n, -in.dir / strength, sight)
+                                               * share * strength));
+            }
+            if (haired && sun_facing > 0.0) \{
+                float strength = length(in.dir);
+                float2 both = strand_light(strand_power, strand_turn, sun_facing / strength, n, strand, -in.dir / strength, sight)
+                              * (combed * share * strength);
+                mirrored += in.sun * both.x;
+                added += in.sun * (both.y * strand_kept);
             }
             if (material && sun_facing > 0.0) \{
                 // The sun's highlight on a material, as shadowed as its light.
@@ -934,9 +1178,11 @@ SHADERS := """
             }
         }
         }
-        float3 base = in.color.rgb * sampled.rgb * in.tint;
+        float3 base = in.color.rgb * sampled.rgb;
+        if ((fx_set & 131072) == 0 || in.tint.x <= 8.0) base *= in.tint;
         if (!hole) \{ /*PAINT*/ }
-        float left = (1.0 - 0.3 * wet) * (1.0 - 0.1 * puddle);
+        base = mix(base, float3(0.80, 0.83, 0.88), snow);
+        float left = (1.0 - (0.3 + 0.2 * soak) * wet) * (1.0 - 0.1 * puddle);
         float3 given = glows.sample(smooth_glows, in.uv).rgb;
         if ((maps & 4) == 0) given = float3(0.0);
         // After every sample: a discarded pixel takes no part in derivatives.
@@ -949,6 +1195,9 @@ SHADERS := """
             mirrored += lead * tinted + around_light * material_around(coarse, around_at, lead);
             left *= 1.0 - metal;
         }
+        // Cloth (std.gfx3d.102): what its fibres send to the eye of the
+        // lamps' light is taken from what the surface's own color gets.
+        added *= cloth_kept;
         float3 done = saturate(lawn_over(base * left * (lit + added) + mirrored, under_grass.own, under_grass.laid) + given);
         // Grade (std.gfx3d.39): haze.z is the exposure, haze.w the tone, 0 for
         // none, 1 clamp, 2 Reinhard, 3 filmic.
@@ -1057,7 +1306,9 @@ SHADERS := """
         // What kind of grass grows where the blade stands before a tuft
         // pulls it: one pixel of the growth, up to 1 unit aside by the
         // blade's number (gfx3d.Ground.growth_at, std.gfx3d.132).
-        bool grown = by_place != 0;
+        bool grown = (grass_kind & 1) != 0;
+        // Snow, or a cover over some of the grass (gfx3d.Scene.grass_weathered).
+        bool weathered = (grass_kind & 2) != 0;
         float dense = 1.0;
         float dry_here = 0.0;
         float high_share = 1.0;
@@ -1151,17 +1402,51 @@ SHADERS := """
         float widen = 1.0 / (share_root * sqrt(share_root));
         float keep = share * g[o + 25] * dense;
         float fi = float(iid);
+        // Whether the sky is open over the root (gfx3d.rain_bare), one texel of
+        // the map: from 84 on is gfx3d.rain_slot, at 54 Scene.snow_cover.
+        float3 ground_n = normalize(float3(-along_x, 1.0, -along_z));
+        float open_sky = 1.0;
+        float snowed = 0.0;
+        if (weathered) \{
+            float tx = root.x * g[84] + g[86];
+            float ty = root.z * g[85] + g[87];
+            if (g[95] > 0.0 && tx >= g[88] + 6.0 && tx <= g[90] - 5.0 && ty >= g[89] + 6.0 && ty <= g[91] - 5.0) \{
+                float under = min(root.y * g[92] + g[93], 1.0) - g[94];
+                open_sky = under <= map.read(uint2(uint(tx), uint(ty))) ? 1.0 : 0.0;
+            }
+            snowed = g[54] * open_sky;
+        }
+        float snow_low = 1.0 - 0.65 * snowed;
+        // What stays under the snow: fewer by their order, then each by its own
+        // number (gfx3d.grass_left, gfx3d.grass_snow_sent).
+        float some = 1.0 - 0.9 * snowed * snowed;
+        float own_left = 1.0;
+        if (weathered && snowed > 0.0) \{
+            float sent = min(3.0 * some, 1.0);
+            keep *= sent;
+            own_left = low_one ? 1.0 : (some / sent * 1.1 - float((a >> 8) & 255u) / 255.0) * 10.0;
+        }
         // GRASS_FEET, GRASS_FEET_RISE and GRASS_FEET_TALL.
         bool stays = low_one ? fi - g[o + 25] < keep * g[o + 50] * dense && away < 3.5 : fi < keep;
         // A blade its own place thins away, or past the ground's edge, is
         // not drawn: its points all go to one place outside the picture.
-        if (!(stays && x < g[o + 3] && z < g[o + 3] && away < reach)) \{
+        if (!(stays && x < g[o + 3] && z < g[o + 3] && away < reach && own_left > 0.0)) \{
             Sward none;
             none.pos = float4(2.0, 2.0, 2.0, 1.0);
             none.color = float4(0.0, 0.0, 0.0, 1.0);
             return none;
         }
         float grow = low_one ? min((3.5 - away) / 1.5, 1.0) * 0.45 : min((keep - fi) / (keep * 0.1 + 1.0), 1.0);
+        // gfx3d.snow_share of the ground at the root, without its grains.
+        float white = 0.0;
+        if (weathered && snowed > 0.0) \{
+            float2 spot = root.xz * 0.7;
+            float held = 0.65 * puddle_wave(spot) + 0.35 * puddle_wave(spot * 2.03 + float2(17.3, 5.1));
+            float level_snow = snowed * 1.55 - 0.15 - held - 0.5 * max(1.0 - ground_n.y, 0.0);
+            white = saturate((ground_n.y - 0.35) / 0.45)
+                * max(saturate(level_snow * 9.0), min(snowed * 0.8, 0.22) * 0.8);
+        }
+        if (weathered) grow = low_one ? grow * max(1.0 - 2.0 * snowed, 0.0) : min(grow, own_left);
         float left = saturate((reach - away) / (reach * 0.2));
         // The patch (gfx3d.grass_patch): how dry and how tall around here.
         float pgx = max(x, 0.0) / 6.0;
@@ -1184,6 +1469,7 @@ SHADERS := """
         float patch_tall = mix(t0, t1, psz) / 255.0;
         float tall = max(g[o + 10] * (0.6 + 0.8 * tall_r) * grow * left * grows * high_share
             * (1.0 + g[o + 26] * (patch_tall - 0.5)) * (1.0 + tufts * (tuft_r * 1.2 - 0.6)), 0.0);
+        if (weathered) tall *= snow_low;
         float sn = sin(turn);
         float cs = cos(turn);
         // Where the ground keeps it short it lies over more.
@@ -1202,7 +1488,6 @@ SHADERS := """
         float3 to_sun = float3(g[24], g[25], g[26]);
         float facing = dot(face, to_sun);
         float own = facing > 0.0 ? facing : -facing * g[o + 15];
-        float3 ground_n = normalize(float3(-along_x, 1.0, -along_z));
         float level_light = max(dot(ground_n, to_sun), 0.0);
         // Half the sun's light is the ground's; the rest the blade's own,
         // and for a wider blade that stands for many, the mean of the many.
@@ -1238,6 +1523,8 @@ SHADERS := """
         float3 sky_light = float3(g[32], g[33], g[34]) * g[o + 33] - float3(g[36], g[37], g[38]) * down;
         // A wet blade darkens as the ground under it (std.gfx3d.123).
         float dry = 1.0 - g[53] * ground_n.y;
+        // Less under a cover, and none where snow lies.
+        if (weathered) dry = 1.0 - g[53] * open_sky * (1.0 - snowed) * ground_n.y;
         float3 lit = (sky_light + float3(g[28], g[29], g[30]) * lambert) * dry;
         bool graded = g[35] > 0.5;
         if (graded) tint = pow(tint, float3(2.2, 2.2, 2.2));
@@ -1318,9 +1605,21 @@ SHADERS := """
         float3 low = mix(green_low * shade, ends, 1.0 - left) * tint;
         float3 high = mix(green_high * shade, ends, 1.0 - left) * tint;
         // The ground's own color and light, which a blade's foot starts at.
-        float3 lit_floor = sink * tint * (sky_light + float3(g[28], g[29], g[30]) * (level_light * g[27] * sunlit)) * dry;
-        float3 foot = lawn_over(lit_floor, 1.0 + (beyond + (near_floor - beyond) * close_by_floor - 1.0) * hides,
-                                (laid + (near_laid - laid) * close_by_floor) * hides * laid_light);
+        float3 floor_light = sky_light + float3(g[28], g[29], g[30]) * (level_light * g[27] * sunlit);
+        float3 lit_floor = sink * tint * floor_light * dry;
+        float3 flakes = float3(0.80, 0.83, 0.88);
+        float tips = 0.0;
+        float drift = 0.0;
+        if (weathered) \{
+            if (graded) flakes = pow(flakes, float3(2.2, 2.2, 2.2));
+            // Far off a blade is as white as its ground (GRASS_SNOW_FAR).
+            float whole = still ? 0.0 : smoothstep(0.0, 0.3, away / reach);
+            tips = snowed * (1.0 - whole);
+            drift = white * whole;
+        }
+        float3 foot_own = 1.0 + (beyond + (near_floor - beyond) * close_by_floor - 1.0) * hides;
+        float3 foot_strewn = (laid + (near_laid - laid) * close_by_floor) * hides;
+        float3 foot = lawn_over(lit_floor, foot_own, foot_strewn * laid_light);
         // The same mean color at any distance (gfx3d.grass_seen): what the
         // eye sees of the grass at its slant, against a look from close by.
         float slant = still ? 1.0 : max(dot(ground_n, normalize(to_eye)), 0.0);
@@ -1328,6 +1627,7 @@ SHADERS := """
         float seen_near = 0.35 / max(dense, 0.01);
         float thin = 1.0 - 0.35 * dry_here;
         float thick_here = g[o + 35] * share * widen * dense * high_share * thin;
+        if (weathered) thick_here *= snow_low * some;
         float deep = still ? seen_near
             : max(min(slant / sqrt(max(1.0 - slant * slant, 1.0e-6)) / max(thick_here, 1.0e-6), seen_near), 1.0e-4);
         float hidden = 1.0 - deep / seen_near;
@@ -1340,6 +1640,7 @@ SHADERS := """
         float3 at_camera = foot + (lawn_over(lit_floor, 1.0 + (near_floor - 1.0) * hides, near_laid * hides * laid_light) - foot) * hidden;
         float3 even = ((root_lit - tip_lit) * (near_fall - far_fall) + (at_camera - root_lit) * near_ground
             - (foot - root_lit) * far_ground) * left;
+        if (weathered) even *= 1.0 - tips - drift;
         // This point of the blade; a blade that is not drawn is all at its root.
         float t = float(int(vid) / 2) / float((points - 1) / 2);
         float wide = g[o + 11] * (0.7 + 0.6 * lean_r) * widen * thin;
@@ -1365,7 +1666,25 @@ SHADERS := """
         // The foot of a blade of three points is half the ground's color.
         float3 own_color = mix(low, high, t);
         if (t > 0.74 && t < 0.999) own_color = mix(own_color, straw * tint * float3(1.0, 0.88, 0.8), head);
-        float3 color = mix(own_color * lit, grown ? lawn_over(lit_floor, under_foot, foot_laid * laid_light) : foot, points > 3 ? max(1.0 - 4.0 * t, 0.0) : 0.5 - 0.5 * t) + even;
+        float3 own_lit = own_color * lit;
+        float at_foot = points > 3 ? max(1.0 - 4.0 * t, 0.0) : 0.5 - 0.5 * t;
+        float3 shown_foot = grown ? lawn_over(lit_floor, under_foot, foot_laid * laid_light) : foot;
+        if (weathered) \{
+            // Snow from GRASS_SNOW_FROM of the way up on, and on the ground at
+            // the foot (gfx3d.GroundColor.snowed).
+            float up_t = saturate((t - 0.3) / 0.7);
+            own_lit = mix(own_lit, flakes * floor_light,
+                          tips * (points > 3 ? 1.0 : 0.6) * (up_t * up_t * (3.0 - 2.0 * up_t)) + drift);
+            // The next point of a blade of few is higher up, and white ground
+            // shows that.
+            if (points < 9) at_foot *= 1.0 - 0.5 * white;
+            float3 snowy = mix(sink * tint, flakes, white) * floor_light
+                * (1.0 - g[53] * open_sky * (1.0 - white) * ground_n.y);
+            float3 kept = grown ? under_foot : foot_own;
+            float3 strewn = grown ? foot_laid : foot_strewn;
+            shown_foot = lawn_over(snowy, kept + (1.0 - kept) * white, strewn * (1.0 - white) * laid_light);
+        }
+        float3 color = mix(own_lit, shown_foot, at_foot) + even;
         float3 seen = saturate(color);
         if (graded) \{
             // The grade (std.gfx3d.39): exposure, the tone's curve, the screen's gamma.
@@ -1422,6 +1741,178 @@ SHADERS := """
         float3 seen = c.rgb * in.fog.w + in.fog.rgb;
         if (f.flags.y > 0.5) seen = seen.bgr;
         return float4(seen, c.a);
+    }
+    // Rain in the air (std.gfx3d.116): one strip of four points a streak, as
+    // gfx3d.rain_drop. b is Scene.rain_block, with 1 at 63 to swap the red
+    // and blue channels.
+    struct Rained \{ float4 pos [[position]]; float4 color [[flat]]; float along; };
+    vertex Rained rain_v(uint vid [[vertex_id]], uint iid [[instance_id]],
+                         constant float* b [[buffer(0)]],
+                         depth2d<float> map [[texture(0)]]) \{
+        float part = float(iid * 3266489917u) / 4294967296.0;
+        float cls = part * 15.0;
+        float side = b[20] * (cls < 1.0 ? 0.125 : cls < 3.0 ? 0.25 : cls < 7.0 ? 0.5 : 1.0);
+        float high = b[21] * (cls < 3.0 ? 1.0 : 2.0);
+        float3 size = float3(side, high, side);
+        float3 eye = float3(b[16], b[17], b[18]);
+        float3 dealt = float3(float(iid * 3518319155u), float(iid * 2882110345u),
+                              float(iid * 2360945575u)) / 4294967296.0;
+        float3 turn = dealt + float3(b[24], b[25], b[26]) / size + 0.5;
+        float3 at = eye - size * 0.5 + (turn - float3(floor(turn.x), floor(turn.y), floor(turn.z))) * size;
+        float flat = length(at.xz - eye.xz);
+        float away = length(at - eye);
+        float alpha = b[43] * (0.55 + 0.45 * (float(iid * 668265263u) / 4294967296.0));
+        alpha *= saturate(away - 1.3);
+        alpha *= 1.0 - 0.75 * min(flat / (b[20] * 0.5), 1.0);
+        alpha *= saturate((side * 0.5 - flat) / (side * 0.05));
+        alpha *= saturate((b[39] - float(iid)) / 64.0);
+        float phase = b[35] - (at.x * b[32] + at.z * b[33]) * b[36];
+        float lean = b[34] * (b[37] + b[38] * sin(phase));
+        float3 off = float3(b[32] * lean, 9.0, b[33] * lean);
+        float varied = 0.7 + 0.6 * (float(iid * 1640531527u) / 4294967296.0);
+        float half_length = b[27] * varied * 0.5 / length(off);
+        off = float3(off.x, -off.y, off.z) * half_length;
+        // The roof cover (gfx3d.rain_slot), one texel at the drop's height.
+        float tx = at.x * b[44] + b[46];
+        float ty = at.z * b[45] + b[47];
+        if (alpha > 0.0 && b[55] > 0.0
+            && tx >= b[48] + 6.0 && tx <= b[50] - 5.0
+            && ty >= b[49] + 6.0 && ty <= b[51] - 5.0) \{
+            float under = min(at.y * b[52] + b[53], 1.0) - b[54];
+            if (!(under <= map.read(uint2(uint(tx), uint(ty))))) alpha = 0.0;
+        }
+        float4 cx = float4(b[0], b[1], b[2], b[3]);
+        float4 cy = float4(b[4], b[5], b[6], b[7]);
+        float4 cz = float4(b[8], b[9], b[10], b[11]);
+        float4 cw = float4(b[12], b[13], b[14], b[15]);
+        float3 low = at - off;
+        float3 high_end = at + off;
+        float4 a = cx * low.x + cy * low.y + cz * low.z + cw;
+        float4 c = cx * high_end.x + cy * high_end.y + cz * high_end.z + cw;
+        Rained o;
+        o.pos = float4(0.0, 0.0, -1.0, 1.0);
+        o.color = float4(0.0);
+        o.along = vid >= 2 ? 1.0 : 0.0;
+        if (!(alpha > 0.0 && a.w > 0.05 && c.w > 0.05 && a.z >= 0.0 && c.z >= 0.0)) return o;
+        float2 view = float2(b[22], b[23]);
+        float2 one = float2(a.x / a.w + 1.0, 1.0 - a.y / a.w) * 0.5 * view;
+        float2 two = float2(c.x / c.w + 1.0, 1.0 - c.y / c.w) * 0.5 * view;
+        float2 along = two - one;
+        float spread = b[31] * 0.5 * ((vid == 1 || vid == 3) ? 1.0 : -1.0)
+            / sqrt(max(dot(along, along), 1.0e-6));
+        float2 p = (vid >= 2 ? two : one) + float2(along.y, -along.x) * spread;
+        float3 rgb = float3(b[40], b[41], b[42]);
+        int lamps = int(b[56]);
+        for (int k = 0; k < lamps; k++) \{
+            int first = 64 + k * 8;
+            float d = length(float3(b[first], b[first + 1], b[first + 2]) - at);
+            float near_lamp = max(1.0 - d / max(b[first + 3], 0.001), 0.0);
+            rgb += float3(b[first + 4], b[first + 5], b[first + 6]) * near_lamp * near_lamp;
+        }
+        rgb = clamp(rgb * float3(0.7, 0.75, 0.82) + float3(0.12, 0.13, 0.15), float3(0.0), float3(1.0));
+        float thick = b[57] * exp(-b[59] * max(at.y, 0.0));
+        float taken = 1.0 - exp(-thick * max(away - b[58], 0.0));
+        rgb = mix(rgb, float3(b[60], b[61], b[62]), taken);
+        if (b[63] > 0.5) rgb = rgb.bgr;
+        o.pos = float4(p.x / view.x * 2.0 - 1.0, 1.0 - p.y / view.y * 2.0,
+                       vid >= 2 ? c.z / c.w : a.z / a.w, 1.0);
+        o.color = float4(rgb, alpha);
+        return o;
+    }
+    fragment float4 rain_f(Rained in [[stage_in]]) \{
+        float4 c = in.color;
+        c.a *= saturate(3.0 * min(in.along, 1.0 - in.along));
+        return c;
+    }
+    // Rings where the rain lands (std.gfx3d.121), as gfx3d.rain_splash.
+    struct Splashed \{ float4 pos [[position]]; float4 color [[flat]]; float2 uv; float2 gap [[flat]]; };
+    vertex Splashed splash_v(uint vid [[vertex_id]], uint iid [[instance_id]],
+                             constant float* b [[buffer(0)]],
+                             depth2d<float> map [[texture(0)]]) \{
+        Splashed o;
+        o.pos = float4(0.0, 0.0, -1.0, 1.0);
+        o.color = float4(0.0);
+        o.uv = float2(0.0);
+        float later = b[98] + float(iid * 1640531527u) / 4294967296.0;
+        uint turn = uint(b[97]) + uint(floor(later));
+        float age = later - floor(later);
+        float cx = b[16] - 10.0;
+        float cz = b[18] - 10.0;
+        float ux = float(iid * 3518319155u + turn * 2654435761u) / 4294967296.0 - cx / 20.0;
+        float uz = float(iid * 2360945575u + turn * 1181783497u) / 4294967296.0 - cz / 20.0;
+        float x = cx + (ux - floor(ux)) * 20.0;
+        float z = cz + (uz - floor(uz)) * 20.0;
+        float tx = x * b[44] + b[46];
+        float ty = z * b[45] + b[47];
+        if (!(b[55] > 0.0
+              && tx >= b[48] + 6.0 && tx <= b[50] - 5.0
+              && ty >= b[49] + 6.0 && ty <= b[51] - 5.0)) return o;
+        float deep = map.read(uint2(uint(tx), uint(ty)));
+        // Flat ground only, so no rings on leaves (gfx3d.SPLASH_FLAT).
+        float step_over = 0.07 * abs(b[52]);
+        if (abs(map.read(uint2(uint(tx) + 1, uint(ty))) - deep) > step_over
+            || abs(map.read(uint2(uint(tx) - 1, uint(ty))) - deep) > step_over
+            || abs(map.read(uint2(uint(tx), uint(ty) + 1)) - deep) > step_over
+            || abs(map.read(uint2(uint(tx), uint(ty) - 1)) - deep) > step_over) return o;
+        float y = (deep - b[53]) / b[52];
+        float flat = length(float2(x - b[16], z - b[18]));
+        float alpha = 1.4 * b[43] * (1.0 - age) * saturate(10.0 - flat)
+            * saturate((b[96] - float(iid)) / 16.0);
+        // gfx3d.rain_splash's hashes: size, strength, outline and spray.
+        float one = float(iid * 2654435761u + turn * 1640531527u) / 4294967296.0;
+        float two = float(iid * 1181783497u + turn * 3518319155u) / 4294967296.0;
+        alpha *= 0.45 + 0.85 * two;
+        if (!(deep < 1.0 && abs(y - b[17]) <= 14.0 && alpha > 0.0)) return o;
+        float radius = 0.09 * (0.6 + 0.8 * one) * (0.25 + 0.75 * age);
+        // A strip of four quads joined by empty triangles: the ring, then the
+        // drops (gfx3d.thrown).
+        uint quad = vid / 6u;
+        uint corner = uint(clamp(int(vid % 6u) - 1, 0, 3));
+        float2 uv = float2((corner & 1) == 1 ? 1.0 : -1.0, corner >= 2 ? 1.0 : -1.0);
+        float3 p = float3(x + uv.x * radius, y + 0.01, z + uv.y * radius);
+        float2 gap = float2(floor(one * 7.0), floor(two * 5.0));
+        gap = (float2(one * 7.0, two * 5.0) - gap) * 2.6 - 1.3;
+        float part = age / 0.45;
+        if (quad > 0u) \{
+            if (!(part < 1.0 && flat < 4.0)) return o;
+            float k = float(quad - 1u);
+            float a = one * 13.0 + k * 0.37;
+            float c = two * 11.0 + k * 0.61;
+            a -= floor(a);
+            c -= floor(c);
+            float high = a + c - floor(a + c);
+            p = float3(x + (a * 2.0 - 1.0) * 0.09 * part,
+                       y + 0.01 + 0.09 * (0.4 + 0.6 * high) * 4.0 * part * (1.0 - part),
+                       z + (c * 2.0 - 1.0) * 0.09 * part);
+            alpha = min(alpha * 1.5, 1.0);
+            gap = float2(10.0, 0.0);
+        }
+        float4 cx4 = float4(b[0], b[1], b[2], b[3]);
+        float4 cy4 = float4(b[4], b[5], b[6], b[7]);
+        float4 cz4 = float4(b[8], b[9], b[10], b[11]);
+        float4 cw4 = float4(b[12], b[13], b[14], b[15]);
+        o.pos = cx4 * p.x + cy4 * p.y + cz4 * p.z + cw4;
+        if (quad > 0u) o.pos.xy += uv * float2(3.0 / b[22], 3.0 / b[23]) * o.pos.w;
+        float3 rgb = clamp(float3(b[40], b[41], b[42]) * float3(0.7, 0.75, 0.82) + float3(0.12, 0.13, 0.15),
+                           float3(0.0), float3(1.0));
+        if (b[63] > 0.5) rgb = rgb.bgr;
+        o.color = float4(rgb, alpha);
+        o.uv = uv;
+        o.gap = gap;
+        return o;
+    }
+    fragment float4 splash_f(Splashed in [[stage_in]]) \{
+        float4 c = in.color;
+        float d = length(in.uv);
+        if (in.gap.x > 5.0) \{
+            c.a *= saturate((1.0 - d) * 2.0);
+            return c;
+        }
+        // gfx3d.splash_outline.
+        float2 to = in.uv / max(d, 1.0e-6);
+        if (dot(in.gap, in.gap) > 1.44) to = float2(to.x * to.x - to.y * to.y, 2.0 * to.x * to.y);
+        c.a *= max(1.0 - abs(d - 0.75) * 4.0, 0.0) * saturate((1.0 - dot(to, in.gap)) * 3.0);
+        return c;
     }
     vertex float4 back_v(uint vid [[vertex_id]]) \{
         float2 q = float2((vid << 1) & 2, vid & 2);
@@ -2077,7 +2568,7 @@ SHADERS := """
     }
     """
 
-FRAME_FLOATS := 236
+FRAME_FLOATS := 336
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
@@ -2115,7 +2606,7 @@ struct Coming
 ## draws any frame correctly, and those a set of pipelines is told apart by.
 ## Cut-outs are not among them: a solid item with no cut-off has its own
 ## pipeline already.
-FX_FULL := 4325375
+FX_FULL := 4456447
 FX_TOLD := FX_FULL - 256
 
 ## The mesh pipelines whose shader has the code of only the effects in `mask`
@@ -2149,6 +2640,11 @@ pub struct Metal
     ## pipeline for meshes that bend, 0 before the first bent frame.
     whole_pso int
     bent_whole_pso int = 0
+    ## The pipelines of the soft edges of cut-outs (std.gfx3d.113), made for
+    ## the first frame that draws one: for the effects `fringe_mask`, a mesh
+    ## that does not bend and one that does.
+    fringe_psos List[int] = []
+    fringe_mask int = -1
     clear_pso int
     back_pso int
     depth int
@@ -2182,6 +2678,11 @@ pub struct Metal
     ## buffer of their records, made for the first frame with any (std.gfx3d.40).
     flake_over int
     flake_add int
+    ## The rain's pipeline (std.gfx3d.116), made for the first frame with any,
+    ## or by `prepare`.
+    shower int
+    ## The splashes' (std.gfx3d.121), made with it.
+    ringer int
     flakes int
     flake_bytes int
     ## The joint matrices of a frame's bent items, and the buffer's size.
@@ -2346,6 +2847,8 @@ pub struct Metal
     grass_pso int = 0
     ## The pipeline of fields whose ground has a growth picture (std.gfx3d.132).
     grass_placed int = 0
+    ## Both again for weather that differs by place (Scene.grass_weathered).
+    grass_weathered List[int] = []
     grounds List[gfx3d.Ground] = []
     land int = 0
     land_places gfx3d.GroundPlaces
@@ -2615,7 +3118,27 @@ pub fn library_source() str
             "bool hole = solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut);",
             "bool hole = false;",
         )
-    "{SHADERS}\n{whole}"
+    # `mesh_fringe_f`, the soft edge of a cut-out (std.gfx3d.113): the pixels
+    # its cutoff leaves out, each as see-through as its alpha is under the
+    # cutoff, and the pixels of its edge, of whose samples the first draw
+    # left some. A pixel all inside is thrown away, and not lit.
+    fringe := SHADERS
+        .slice(from, to)
+        .replace("fragment float4 mesh_f(", "fragment float4 mesh_fringe_f(")
+        .replace(
+            "bool hole = solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut);",
+            "bool hole = cut <= 0.0 || inside >= 1.0;",
+        )
+        .replace(
+            "if (hole) discard_fragment();",
+            "float edge_share = min(sampled.a / max(cut, 1.0e-6), 1.0) * fringe;\n        if (hole || edge_share <= 0.0) discard_fragment();",
+        )
+        .replace(
+            "return float4(done, solid ? (cut > 0.0 ? inside : 1.0) : f.flags.w);",
+            "return float4(done, edge_share);",
+        )
+    # `mesh_whole_f` stays last: a test reads from it to the end.
+    "{SHADERS}\n{fringe}\n{whole}"
 
 ## The mesh shader `name` of `library` with the code of `effects` alone: the
 ## value of its function constant `fx_set`, or of constant `at`.
@@ -2646,12 +3169,14 @@ fn pipeline(
     covered bool = false,
     whole bool = false,
     veil bool = false,
-    effects int = 4325375,
+    effects int = 4456447,
+    fringe bool = false,
 ) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
     vf := msg1(library, "newFunctionWithName:", ns_string(vertex))
     ff := if fragment == "mesh_f"
-        or fragment == "mesh_whole_f" then mesh_function(library, fragment, effects) else msg1(
+        or fragment == "mesh_whole_f"
+        or fragment == "mesh_fringe_f" then mesh_function(library, fragment, effects) else msg1(
             library,
             "newFunctionWithName:",
             ns_string(fragment),
@@ -2682,6 +3207,14 @@ fn pipeline(
         msg1(first, "setDestinationRGBBlendFactor:", 5)
         msg1(first, "setSourceAlphaBlendFactor:", 1)
         msg1(first, "setDestinationAlphaBlendFactor:", 5)
+    if fringe
+        # By the alpha the shader writes over what is behind (std.gfx3d.113);
+        # the frame's alpha stays: zero 0 of the new, one 1 of the old.
+        msg1(first, "setBlendingEnabled:", 1)
+        msg1(first, "setSourceRGBBlendFactor:", 4)
+        msg1(first, "setDestinationRGBBlendFactor:", 5)
+        msg1(first, "setSourceAlphaBlendFactor:", 0)
+        msg1(first, "setDestinationAlphaBlendFactor:", 1)
     unsafe
         err := mem.alloc(1, 0)
         err.write(0)
@@ -2700,14 +3233,29 @@ fn pipeline(
             return MetalError(why: "std.gfx3d.8: {why}")
         pso
 
+## The pipeline of rain (std.gfx3d.116), blended over what is behind.
+fn rain_pipeline(device int, library int) int ! MetalError
+    blended_pipeline(device, library, "rain_v", "rain_f", false)
+
 ## The pipeline of particles: blended by their alpha over what is behind, or
 ## added to it; the frame's alpha stays.
 fn particle_pipeline(device int, library int, add bool) int ! MetalError
+    blended_pipeline(device, library, "particle_v", "particle_f", add)
+
+## A pipeline of 4 samples that writes color by its alpha, with the functions
+## `vertex_name` and `fragment_name`.
+fn blended_pipeline(
+    device int,
+    library int,
+    vertex_name str,
+    fragment_name str,
+    add bool,
+) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
-    vf := msg1(library, "newFunctionWithName:", ns_string("particle_v"))
-    ff := msg1(library, "newFunctionWithName:", ns_string("particle_f"))
+    vf := msg1(library, "newFunctionWithName:", ns_string(vertex_name))
+    ff := msg1(library, "newFunctionWithName:", ns_string(fragment_name))
     if desc == 0 or vf == 0 or ff == 0
-        return MetalError(why: "std.gfx3d.8: cannot load the shader `particle_v`")
+        return MetalError(why: "std.gfx3d.8: cannot load the shader `{vertex_name}`")
     msg1(desc, "setVertexFunction:", vf)
     msg1(desc, "setFragmentFunction:", ff)
     msg1(desc, "setRasterSampleCount:", 4)
@@ -2739,9 +3287,9 @@ fn particle_pipeline(device int, library int, add bool) int ! MetalError
         pso
 
 ## The pipeline of grass: solid, of four samples, with the depth.
-fn grass_pipeline(device int, library int, by_place bool = false) int ! MetalError
+fn grass_pipeline(device int, library int, kind int = 0) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
-    vf := mesh_function(library, "grass_v", if by_place then 1 else 0, at: 1)
+    vf := mesh_function(library, "grass_v", kind, at: 1)
     ff := msg1(library, "newFunctionWithName:", ns_string("grass_f"))
     if desc == 0 or vf == 0 or ff == 0
         return MetalError(why: "std.gfx3d.8: cannot load the shader `grass_v`")
@@ -2782,12 +3330,18 @@ pub fn Metal.set_ground(mut self, handle int, ground gfx3d.Ground)
     self.land_changed.push(handle)
 
 ## Makes the two pipelines of grass, once: with both there from the start no
-## frame in play waits for one.
-fn Metal.grass_ready(mut self) ! MetalError
+## frame in play waits for one. The two for weather that differs by place come
+## with the first scene that has it, here or in `prepare`.
+fn Metal.grass_ready(mut self, scene gfx3d.Scene) ! MetalError
     if self.grass_pso == 0
         self.grass_pso = grass_pipeline(self.device, self.library)?
     if self.grass_placed == 0
-        self.grass_placed = grass_pipeline(self.device, self.library, by_place: true)?
+        self.grass_placed = grass_pipeline(self.device, self.library, kind: 1)?
+    if scene.grass_weathered() and self.grass_weathered.len() == 0
+        self.grass_weathered = [
+            grass_pipeline(self.device, self.library, kind: 2)?,
+            grass_pipeline(self.device, self.library, kind: 3)?,
+        ]
 
 ## Hands the GPU the words of the grounds that changed since the last frame,
 ## each at a place no frame under way reads.
@@ -2833,7 +3387,7 @@ fn Metal.encode_grass(
     tiles := scene.grass_tiles(self.grounds)
     if tiles.len() == 0
         return 0
-    self.grass_ready()?
+    self.grass_ready(scene)?
     self.hold_land()?
     shadows := scene.light.shadows and self.map != 0
     if not shadows and self.lawn_blank == 0
@@ -2858,7 +3412,9 @@ fn Metal.encode_grass(
         eye: self.eye_used,
         lm: if shadows then lm else none,
         slots: if shadows then slots else [],
+        rain: if shadows then gfx3d.rain_slot(scene.rain_square(), flip: true) else [],
     )
+    weathered := scene.grass_weathered()
     blades, points := gfx3d.grass_sent(tiles)
     self.lawn_blades = blades
     self.lawn_points = points
@@ -2904,7 +3460,10 @@ fn Metal.encode_grass(
         msg2(enc, "setVertexTexture:atIndex:", if shadows then self.map else self.lawn_blank, 0)
         for tile in tiles
             by_place := self.grounds[scene.grass[tile.field].ground].growth != none
-            wanted := if by_place then self.grass_placed else self.grass_pso
+            kind := if by_place then 1 else 0
+            mut wanted := if by_place then self.grass_placed else self.grass_pso
+            if weathered
+                wanted = self.grass_weathered[kind]
             if wanted != piped
                 msg1(enc, "setRenderPipelineState:", wanted)
                 piped = wanted
@@ -3050,6 +3609,8 @@ pub fn open() Metal ! MetalError
         flake_over: 0,
         flake_add: 0,
         flakes: 0,
+        shower: 0,
+        ringer: 0,
         flake_bytes: 0,
         map_pso: 0,
         map_cut_pso: 0,
@@ -3465,13 +4026,7 @@ fn buffers_of(device int, mesh gfx3d.Mesh) Loaded
     Loaded(
         joints: joints,
         skin: skin,
-        colors: float_buffer(
-            device,
-            if mesh.colors.len() == mesh.positions.len() then mesh.colors else [
-                1.0
-                for _ in 0..limit * 3
-            ],
-        ),
+        colors: float_buffer(device, mesh.tints()),
         low: low,
         high: high,
         positions: float_buffer(device, mesh.positions),
@@ -3898,6 +4453,7 @@ fn frame_values(
     vp gfx3d.Mat4? = none,
     eye float = 1.0,
     glass List[float] = [],
+    tall float = 0.0,
 ) List[float]
     mut block := List[float]()
     block.extend((vp else scene.camera.view_proj).m)
@@ -3955,7 +4511,11 @@ fn frame_values(
     # Where the rain's square of the shadow map lies (std.gfx3d.85).
     block.extend(gfx3d.rain_slot(scene.rain_square(), flip: true))
     # Whether the lamps are found by cells (std.gfx3d.87).
-    block.extend([if scene.many() then 1.0 else 0.0, 0.0, 0.0, 0.0])
+    # lots.y: what gives the pixels a metre covers at a distance
+    # (std.gfx3d.89), then the finishes.
+    block.extend([if scene.many() then 1.0 else 0.0, scene.detail_scale(tall), 0.0, 0.0])
+    block.extend(scene.finish_block())
+    block.extend([scene.detail_scale(tall), gfx3d.sunk_scale(lm), 0.0, 0.0])
     block
 
 ## Copies the frame's instance records to a buffer the GPU reads.
@@ -3998,6 +4558,25 @@ pub fn Metal.add_shader(mut self, code List[int]) ! MetalError
         pipeline(self.device, library, "mesh_bent_v", "mesh_f", false, covered: true)?,
         pipeline(self.device, library, "mesh_bent_v", "mesh_f", true)?,
     ])
+
+## Makes `fringe_psos` for the effects `mask`.
+fn Metal.fringe_ready(mut self, mask int) ! MetalError
+    if self.fringe_mask == mask and self.fringe_psos.len() == 2
+        return
+    self.fringe_psos.clear()
+    for vertex in ["mesh_v", "mesh_bent_v"]
+        self.fringe_psos.push(
+            pipeline(
+                self.device,
+                self.library,
+                vertex,
+                "mesh_fringe_f",
+                false,
+                effects: mask,
+                fringe: true,
+            )?,
+        )
+    self.fringe_mask = mask
 
 ## Where in `lit_sets` the set of `mask` is, added empty when it is new.
 fn Metal.lit_set(mut self, mask int) int
@@ -4090,8 +4669,11 @@ pub fn Metal.prepare(mut self, scene gfx3d.Scene, w int, h int) ! MetalError
     if w <= 0 or h <= 0
         return MetalError(why: "a picture needs a positive size")
     self.resize(w, h)?
+    if scene.rain > 0.0 and self.shower == 0
+        self.shower = rain_pipeline(self.device, self.library)?
+        self.ringer = blended_pipeline(self.device, self.library, "splash_v", "splash_f", false)?
     if scene.grass.len() > 0
-        self.grass_ready()?
+        self.grass_ready(scene)?
     mask := scene.lit_extras() & FX_TOLD
     if mask != FX_TOLD
         _ := self.build_lit(self.lit_set(mask), 1000000)?
@@ -5291,8 +5873,13 @@ fn Metal.run(
     self.hold_records(plan.records)?
     self.hold_bones(plan.joints)?
     self.choose_lit(scene)?
+    if scene.fringes()
+        self.fringe_ready(if self.lit_now >= 0 then self.lit_sets[self.lit_now].mask else FX_FULL)?
     records, groups := scene.sparks()
     self.hold_sparks(records)?
+    if scene.rain_drops() > 0 and self.shower == 0
+        self.shower = rain_pipeline(self.device, self.library)?
+        self.ringer = blended_pipeline(self.device, self.library, "splash_v", "splash_f", false)?
     c3 := time.mono_ns()
     lm := if shadows then scene.light_matrix(
         meshes,
@@ -5376,6 +5963,7 @@ fn Metal.run(
                         last: last_copy,
                         vp: shaken,
                         eye: self.eye_used,
+                        tall: h.to_float(),
                     ))
                     enc = self.resume_main(command, pass_desc, resolve, scene, ptr, swap)
                     current = 0
@@ -5456,6 +6044,7 @@ fn Metal.run(
                     last: last_copy,
                     vp: shaken,
                     eye: self.eye_used,
+                    tall: h.to_float(),
                     glass: mirror,
                 ))
                 msg3(enc, "setVertexBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 3)
@@ -5488,13 +6077,117 @@ fn Metal.run(
                 last: last_copy,
                 vp: shaken,
                 eye: self.eye_used,
+                tall: h.to_float(),
             ))
             enc = self.resume_main(command, pass_desc, resolve, scene, ptr, swap)
+            written = -1.0
+            bound = unbound()
+        # The soft edges of cut-outs (std.gfx3d.113): those items once more,
+        # after everything else, the furthest first.
+        if scene.fringes() and self.fringe_psos.len() == 2
+            mut edges := List[int]()
+            mut depths := List[float]()
+            for k in 0..plan.main.len()
+                named := plan.main[k].item
+                if named < 0 or scene.fringe_of(named) <= 0.0
+                    continue
+                # One item alone that is too far for any of it.
+                if plan.main[k].count == 1 and scene.fringe_gone(named, h.to_float())
+                    continue
+                far := scene.camera.depth_of(scene.items[named].at)
+                mut to := edges.len()
+                edges.push(k)
+                depths.push(far)
+                while to > 0 and depths[to - 1] < far
+                    edges[to] = edges[to - 1]
+                    depths[to] = depths[to - 1]
+                    to -= 1
+                edges[to] = k
+                depths[to] = far
+            if edges.len() > 0
+                # Where nothing nearer is, and no depth written; both sides.
+                msg1(enc, "setDepthStencilState:", self.clear_depth)
+                msg1(enc, "setCullMode:", 0)
+                if written != 2.0
+                    written = 2.0
+                    put_floats(f, frame_values(
+                        scene,
+                        lm,
+                        swap,
+                        2.0,
+                        slots,
+                        last: last_copy,
+                        vp: shaken,
+                        eye: self.eye_used,
+                        tall: h.to_float(),
+                        glass: mirror,
+                    ))
+                    msg3(enc, "setVertexBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 3)
+                    msg3(enc, "setFragmentBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 0)
+            for k in edges
+                run := plan.main[k]
+                on := scene.items[run.item].mesh
+                send1(enc, self.hot.pipeline, self.fringe_psos[(if run.bends then 1 else 0)])
+                if run.bends and bound.skin != on
+                    bound.skin = on
+                    send3(enc, self.hot.buffer, self.loaded[on].skin, 0, 6)
+                    send3(enc, self.hot.buffer, self.bones, 0, 7)
+                white := self.textures[0]
+                self.pictured(enc, mut bound, 1, self.place_of(scene.items[run.item].texture))
+                self.pictured(enc, mut bound, 2, self.place_of(scene.items[run.item].normals))
+                self.pictured(enc, mut bound, 3, self.place_of(scene.items[run.item].roughness))
+                self.pictured(enc, mut bound, 4, self.place_of(scene.items[run.item].emissive))
+                self.plain(enc, mut bound, 5, white)
+                self.plain(enc, mut bound, 6, white)
+                self.plain(enc, mut bound, 7, white)
+                self.plain(enc, mut bound, 8, around)
+                if bound.mesh != on
+                    bound.mesh = on
+                    send3(enc, self.hot.buffer, self.loaded[on].positions, 0, 0)
+                    send3(enc, self.hot.buffer, self.loaded[on].normals, 0, 1)
+                    send3(enc, self.hot.buffer, self.loaded[on].indices, 0, 2)
+                    send3(enc, self.hot.buffer, self.loaded[on].uvs, 0, 4)
+                    send3(enc, self.hot.buffer, self.loaded[on].colors, 0, 8)
+                self.recorded(enc, mut bound)
+                send5(enc, self.hot.draw, 3, 0, self.loaded[on].count, run.count, run.first)
+                draws += 1
+                indices += self.loaded[on].count * run.count
+        streaks := scene.rain_drops()
+        if streaks > 0
+            mut seen := scene.rain_block(shaken, self.w, self.h, flip: true)
+            seen[63] = if swap then 1.0 else 0.0
+            rained := pool_take(self.spare, gfx3d.RAIN_FLOATS * 4)
+            put_floats(rained, seen)
+            msg1(enc, "setRenderPipelineState:", self.shower)
+            msg1(enc, "setDepthStencilState:", self.clear_depth)
+            msg1(enc, "setCullMode:", 0)
+            msg3(enc, "setVertexBytes:length:atIndex:", address(rained), gfx3d.RAIN_FLOATS * 4, 0)
+            if self.map != 0
+                msg2(enc, "setVertexTexture:atIndex:", self.map, 0)
+            # MTLPrimitiveTypeTriangleStrip is 4.
+            msg4(enc, "drawPrimitives:vertexStart:vertexCount:instanceCount:", 4, 0, 4, streaks)
+            draws += 1
+            indices += 6 * streaks
+            rings := scene.splash_count()
+            if rings > 0
+                msg1(enc, "setRenderPipelineState:", self.ringer)
+                msg4(enc, "drawPrimitives:vertexStart:vertexCount:instanceCount:", 4, 0, 24, rings)
+                draws += 1
+                indices += 8 * rings
         if groups.len() > 0
             right, up := scene.camera.axes()
             facing := pool_take(self.spare, 32)
             put_floats(facing, [right.x, right.y, right.z, 0.0, up.x, up.y, up.z, 0.0])
-            put_floats(f, frame_values(scene, lm, swap, 1.0, slots, vp: shaken, eye: self.eye_used))
+            put_floats(f, frame_values(
+                scene,
+                lm,
+                swap,
+                1.0,
+                slots,
+                vp: shaken,
+                eye: self.eye_used,
+                tall: h.to_float(),
+            ))
             msg1(enc, "setDepthStencilState:", self.clear_depth)
             msg1(enc, "setCullMode:", 0)
             msg3(enc, "setVertexBytes:length:atIndex:", address(facing), 32, 1)
