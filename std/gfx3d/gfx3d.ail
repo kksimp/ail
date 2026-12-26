@@ -6292,11 +6292,17 @@ pub GRASS_FIELDS := 20
 pub GRASS_PATCH := 6.0
 
 ## The most blades in one square.
-pub GRASS_MOST := 65536
+pub GRASS_MOST := 262144
+
+## A square nearer than this is drawn in quarters, and a quarter nearer than
+## half of it in quarters again, each with the blades its own nearest place
+## keeps: close by the blades are many, and thinning whole squares would send
+## most of them for nothing.
+pub GRASS_QUARTERS := 16.0
 
 ## From how far a square's blades have fewer points: under the first every
 ## blade has the field's `points`, under the second at most 5, then 3.
-pub GRASS_CLOSE := 12.0
+pub GRASS_CLOSE := 8.0
 pub GRASS_MID := 40.0
 
 ## The share of the kept blades, counted from the last, that grow in, and the
@@ -6410,8 +6416,10 @@ pub fn Ground.cover_at(self, x float, z float)(float, float, float, float)
 pub struct Grass
     pub ground int
     pub at Vec3
-    ## Blades on a square unit of ground close by.
-    pub density float = 300.0
+    ## Blades on a square unit of ground close by, up to `near` units away:
+    ## over about 1000 the grass closes to one carpet. Farther off they are
+    ## thinned to far fewer whatever the number here, so it costs little.
+    pub density float = 1200.0
     ## A blade's height and its width at the root, about: each blade differs.
     pub height float = 0.4
     pub width float = 0.012
@@ -6437,12 +6445,13 @@ pub struct Grass
     ## From this far off the blades are thinned once more, by `thin_from`
     ## over the distance, and widened to match: a blade under a pixel wide
     ## is worth less than its cost. 0 thins by `near` alone.
-    pub thin_from float = 25.0
+    pub thin_from float = 15.0
     ## How much the blades gather in tufts, 0 to 1: at 1 each stands half
     ## the way to the middle of the nearest tuft (one in a cell of
     ## `GRASS_TUFT`), a tuft is up to 0.6 taller or shorter than the rest,
-    ## and its blades lean out. 0 spreads the blades evenly.
-    pub tufts float = 0.6
+    ## and its blades lean out. 0 spreads the blades evenly; much over 0.3
+    ## the soil shows between the tufts, as in dry and rough places.
+    pub tufts float = 0.3
     ## Light of its own, added to the scene's ambient light as an item's
     ## `glow` is (std.gfx3d.3): what the ground and plants beside it carry.
     pub glow float = 0.0
@@ -6458,8 +6467,9 @@ pub struct Grass
     ## wind of length 1 in a full gust (std.gfx3d.42).
     pub sway float = 0.3
     ## Up to here every blade is drawn; beyond, `near / distance` of them,
-    ## each as much wider.
-    pub near float = 10.0
+    ## each wider (`grass_widen`). For a thin field raise it, so that the
+    ## few blades there are stay.
+    pub near float = 5.0
     ## Where the grass ends.
     pub reach float = 100.0
     ## Scales `density`: under 1 for fewer and wider blades on a slow device.
@@ -6482,13 +6492,16 @@ pub fn grass_seed(tx int, tz int) int
     grass_hash((tx & 1023) + (tz & 1023) * 1024)
 
 ## Where blade `i` of a square with `seed` stands in it, each way in 65536ths
-## of the square's side, before its own small shift (`grass_shift`). The
-## first blades of any count from 64 to 65536 cover the square evenly, so
-## thinning draws the first: of all pairs of 16-bit steps tried, these keep
-## the two nearest blades furthest apart at the worst count, 0.52 of the
-## spacing of an even grid (ADR 1807).
+## of the square's side, before its own small shift (`grass_shift`). Every
+## fourth blade stands in the same quarter of the square: quarter `i % 4`,
+## the lower bit along x; and every sixteenth in the same quarter of that,
+## `i / 4 % 4`, so near squares can be drawn in parts (`GRASS_QUARTERS`).
+## The first blades of any count cover each part evenly, so thinning draws the first: of all pairs of 16-bit steps tried,
+## these keep the two nearest blades furthest apart at the worst count, 0.52
+## of the spacing of an even grid (ADR 1807).
 pub fn grass_place(seed int, i int)(int, int)
-    ((i * 48831 + seed) & 0xFFFF, (i * 20097 + (seed >> 4)) & 0xFFFF)
+    j := i >> 4
+    ((((j * 48831 + seed) & 0xFFFF) >> 2) + (i & 1) * 32768 + ((i >> 2) & 1) * 16384, (((j * 20097 + (seed >> 4)) & 0xFFFF) >> 2) + ((i >> 1) & 1) * 32768 + ((i >> 3) & 1) * 16384)
 
 ## How far each way blade `i` stands from `grass_place`, as shares of the
 ## spacing of the square's blades, from -0.35 to 0.35: `b` is the blade's
@@ -6614,7 +6627,8 @@ pub GRASS_CROSS := 0.8
 
 ## How much grass a level look meets in a unit of height, as a number of
 ## blades one behind the other: the blades on a unit of ground times a
-## blade's width, its height and `GRASS_CROSS`. Thinning leaves it as it is.
+## blade's width, its height and `GRASS_CROSS`. Where the share `s` of the
+## blades is drawn it is `s * grass_widen(s)` of this.
 pub fn Grass.thick(self) float
     self.blades().to_float() / (GRASS_TILE * GRASS_TILE) * self.width * self.height * GRASS_CROSS
 
@@ -6878,6 +6892,15 @@ pub fn Grass.share(self, away float) float
     first := (self.near / d).min(1.0)
     if self.thin_from > 0.0 then first * (self.thin_from / d).min(1.0) else first
 
+## How much wider each blade is where the share `share` of a field's blades
+## is drawn: less than one over it, so that the grass covers less of the
+## ground far off, where a look along it meets many blades anyhow and the
+## ground has the grass's color (std.gfx3d.115). As wide as one over the
+## share, the blades of a dense field would be strips a unit wide.
+pub fn grass_widen(share float) float
+    root := share.max(1.0e-6).sqrt()
+    1.0 / (root * root.sqrt())
+
 ## Blade `i` of square `tx`, `tz` of `field` on `ground` (std.gfx3d.95), or
 ## `none` when it is not drawn: thinned away, past `reach`, or where nothing
 ## grows. `shadow` is the share of the sun's light that reaches its root.
@@ -7046,7 +7069,8 @@ pub fn Scene.grass_blade(
     mut deep := GRASS_SEEN
     if from := eye
         slant := floor.dot(from.minus(root).unit()).max(0.0)
-        deep = (slant / (1.0 - slant * slant).max(1.0e-6).sqrt() / field.thick().max(1.0e-6)).min(GRASS_SEEN)
+        thick := field.thick() * share * grass_widen(share)
+        deep = (slant / (1.0 - slant * slant).max(1.0e-6).sqrt() / thick.max(1.0e-6)).min(GRASS_SEEN)
     hidden := 1.0 - deep / GRASS_SEEN
     dark := 1.0 - field.floor.max(0.0).min(1.0) * grows
     from_far := grass_seen(deep)
@@ -7093,7 +7117,7 @@ pub fn Scene.grass_blade(
         lean: lean,
         side: side,
         tall: tall,
-        wide: field.width * (0.7 + 0.6 * lean_r) / share,
+        wide: field.width * (0.7 + 0.6 * lean_r) * grass_widen(share),
         low: low,
         high: high,
         lit: lit,
@@ -7136,17 +7160,22 @@ pub fn Scene.grass_shown(self, blade Blade, t float, eye float = 1.0, points int
     )
 
 ## One square of a field for one frame: which field of `Scene.grass`, which
-## square, how many of its blades are sent and with how many points each.
+## square, how many of its blades are sent and with how many points each. They
+## are the blades `first`, `first + step` and so on: all of a square's by ones,
+## one quarter's by fours, or a quarter of that by sixteens.
 pub struct GrassTile
     pub field int
     pub tx int
     pub tz int
     pub count int
     pub points int
+    pub first int = 0
+    pub step int = 1
 
 ## The squares of grass a renderer draws this frame (std.gfx3d.95): those
 ## within `reach` that may be in the picture, each with the blades its
-## nearest place keeps, so that a far square sends few. `grounds` are the
+## nearest place keeps, so that a far square sends few. A square nearer than
+## `GRASS_QUARTERS` comes in parts, those in view. `grounds` are the
 ## renderer's, by handle.
 pub fn Scene.grass_tiles(self, grounds List[Ground]) List[GrassTile]
     mut out := List[GrassTile]()
@@ -7171,7 +7200,6 @@ pub fn Scene.grass_tiles(self, grounds List[Ground]) List[GrassTile]
             z0 = ((from.z - field.at.z - field.reach) / GRASS_TILE).floor().to_int().max(0)
             x1 = (((from.x - field.at.x + field.reach) / GRASS_TILE).floor().to_int() + 1).min(ground.tiles)
             z1 = (((from.z - field.at.z + field.reach) / GRASS_TILE).floor().to_int() + 1).min(ground.tiles)
-        pad := field.height * 1.5 + field.width * field.reach / field.near.max(1.0e-6)
         for tz in z0..z1
             for tx in x0..x1
                 at := tz * ground.tiles + tx
@@ -7183,29 +7211,71 @@ pub fn Scene.grass_tiles(self, grounds List[Ground]) List[GrassTile]
                     field.at.z + tz.to_float() * GRASS_TILE,
                 )
                 high := v3(low.x + GRASS_TILE, field.at.y + ground.highs[at], low.z + GRASS_TILE)
-                mut away := field.near
-                if from := eye
-                    dx := (low.x - from.x).max(from.x - high.x).max(0.0)
-                    dy := (low.y - from.y).max(from.y - high.y).max(0.0)
-                    dz := (low.z - from.z).max(from.z - high.z).max(0.0)
-                    away = (dx * dx + dy * dy + dz * dz).sqrt()
-                if away >= field.reach
-                    continue
-                if not self.camera.sees(
-                    identity(),
-                    v3(low.x - pad, low.y, low.z - pad),
-                    v3(high.x + pad, high.y + pad, high.z + pad),
+                self.grass_part(
+                    mut out,
+                    field,
+                    GrassTile(field: f, tx: tx, tz: tz, count: blades, points: 3),
+                    low,
+                    high,
                 )
-                    continue
-                share := field.share(away)
-                count := (share * blades.to_float()).ceil().to_int().min(blades)
-                mut points := 3
-                if away < GRASS_CLOSE
-                    points = field.points
-                elif away < GRASS_MID
-                    points = field.points.min(5)
-                out.push(GrassTile(field: f, tx: tx, tz: tz, count: count, points: points.max(3)))
     out
+
+# Adds the square `whole`, or a part of it, that reaches from `low` to `high`,
+# to `out` if it may be in the picture: as it is, or in quarters when it is
+# near. `whole.count` is the blades of the square before any thinning.
+fn Scene.grass_part(
+    self,
+    mut out List[GrassTile],
+    field Grass,
+    whole GrassTile,
+    low Vec3,
+    high Vec3,
+)
+    mut away := field.near
+    if from := self.camera.eye()
+        dx := (low.x - from.x).max(from.x - high.x).max(0.0)
+        dy := (low.y - from.y).max(from.y - high.y).max(0.0)
+        dz := (low.z - from.z).max(from.z - high.z).max(0.0)
+        away = (dx * dx + dy * dy + dz * dz).sqrt()
+    if away >= field.reach
+        return
+    # As far as its tallest and its widest blade, the one furthest off, reach.
+    side := high.x - low.x
+    pad := field.height * 1.5 + field.width * grass_widen(field.share(away + side * 1.5))
+    if not self.camera.sees(
+        identity(),
+        v3(low.x - pad, low.y, low.z - pad),
+        v3(high.x + pad, high.y + pad, high.z + pad),
+    )
+        return
+    if (whole.step == 1 and away < GRASS_QUARTERS)
+        or (whole.step == 4 and away < GRASS_QUARTERS / 2.0)
+        half := side / 2.0
+        for q in 0..4
+            corner := v3(
+                low.x + (q % 2).to_float() * half,
+                low.y,
+                low.z + (q / 2).to_float() * half,
+            )
+            mut part := whole
+            part.first = whole.first + q * whole.step
+            part.step = whole.step * 4
+            self.grass_part(mut out, field, part, corner, v3(
+                corner.x + half,
+                high.y,
+                corner.z + half,
+            ))
+        return
+    mut tile := whole
+    keep := (field.share(away) * whole.count.to_float()).ceil().to_int().min(whole.count)
+    tile.count = (keep - whole.first + whole.step - 1).max(0) / whole.step
+    if tile.count == 0
+        return
+    if away < GRASS_CLOSE
+        tile.points = field.points.max(3)
+    elif away < GRASS_MID
+        tile.points = field.points.min(5).max(3)
+    out.push(tile)
 
 ## The blades and the blade points in `tiles`, as a frame sends them.
 pub fn grass_sent(tiles List[GrassTile])(int, int)

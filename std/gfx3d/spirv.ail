@@ -7443,7 +7443,12 @@ pub fn grass_vertex_words() List[int]
     # instance is 0). SDiv is 135, SMod 139.
     nth := s.iadd(s.imul(s.e(61, s.int_t, [instance]), points), s.e(61, s.int_t, [vertex]))
     k := s.e(139, s.int_t, [nth, points])
-    i := s.e(135, s.int_t, [nth, points])
+    # Parts 2 and 3 of `more`: the first blade and the step to the next, 1
+    # for a whole square, 4 or 16 for a part of a near one.
+    i := s.iadd(
+        s.imul(s.e(135, s.int_t, [nth, points]), s.to_i(s.part(more, 3))),
+        s.to_i(s.part(more, 2)),
+    )
     # Float `n` of the frame's part, and of the field's.
     mut fr := List[int]()
     for n in 16..49
@@ -7464,8 +7469,21 @@ pub fn grass_vertex_words() List[int]
     c255 := s.i(255)
     c8 := s.i(8)
     c16 := s.i(16)
-    u := s.iand(s.iadd(s.imul(i, s.i(48831)), seed), low16)
-    v := s.iand(s.iadd(s.imul(i, s.i(20097)), s.shr(seed, s.i(4))), low16)
+    # gfx3d.grass_place: every fourth blade is in the same quarter, every
+    # sixteenth in the same quarter of that.
+    c2 := s.i(2)
+    c4 := s.i(4)
+    half_side := s.i(32768)
+    fourth_side := s.i(16384)
+    j := s.shr(i, c4)
+    u := s.iadd(s.shr(s.iand(s.iadd(s.imul(j, s.i(48831)), seed), low16), c2), s.iadd(
+        s.imul(s.iand(i, c1), half_side),
+        s.imul(s.iand(s.shr(i, c2), c1), fourth_side),
+    ))
+    v := s.iadd(s.shr(s.iand(s.iadd(s.imul(j, s.i(20097)), s.shr(seed, c4)), low16), c2), s.iadd(
+        s.imul(s.iand(s.shr(i, c1), c1), half_side),
+        s.imul(s.iand(s.shr(i, s.i(3)), c1), fourth_side),
+    ))
     side_len := s.f(gfx3d.GRASS_TILE)
     per := s.f(1.0 / 65536.0)
     a := s.hash(s.iadd(seed, s.imul(i, s.i(9973))), hk)
@@ -7588,6 +7606,9 @@ pub fn grass_vertex_words() List[int]
         s.least(s.div(fd[24], s.most(away, tiny)), one),
         s.least(s.div(fd[32], s.most(away, tiny)), one),
     )
+    # gfx3d.grass_widen (Sqrt is 31).
+    share_root := s.ext(31, s.float_t, [s.most(share, tiny)])
+    widen := s.div(one, s.mul(share_root, s.ext(31, s.float_t, [share_root])))
     keep := s.mul(share, fd[25])
     fi := s.to_f(i)
     grow := s.least(s.div(s.sub(keep, fi), s.add(s.mul(keep, s.f(gfx3d.GRASS_GROW)), one)), one)
@@ -7820,7 +7841,7 @@ pub fn grass_vertex_words() List[int]
     slant := s.most(s.dot(floor, s.unit(to_eye)), zero)
     slope := s.div(slant, s.sqrt(s.most(s.sub(one, s.mul(slant, slant)), tiny)))
     deep := s.pick(fixed, seen_near, s.most(
-        s.least(s.div(slope, s.most(fd[35], tiny)), seen_near),
+        s.least(s.div(slope, s.most(s.mul(fd[35], s.mul(share, widen)), tiny)), seen_near),
         s.f(1.0e-4),
     ))
     hidden := s.sub(one, s.div(deep, seen_near))
@@ -7846,12 +7867,11 @@ pub fn grass_vertex_words() List[int]
         out,
     )
     # This point of the blade.
-    c2 := s.i(2)
     pairs := s.to_f(s.e(135, s.int_t, [s.iadd(points, s.i(-1)), c2]))
     t := s.div(s.to_f(s.e(135, s.int_t, [k, c2])), pairs)
     tt := s.mul(t, t)
     right := s.e(170, s.bool_t, [s.iand(k, c1), c1])
-    wide := s.div(s.mul(fd[11], s.add(s.f(0.7), s.mul(s.f(0.6), lean_r))), share)
+    wide := s.mul(s.mul(fd[11], s.add(s.f(0.7), s.mul(s.f(0.6), lean_r))), widen)
     across_blade := s.mul(s.mul(wide, s.sub(one, tt)), s.pick(right, half, s.f(-0.5)))
     reach_up := s.mul(tall, tt)
     rise := s.add(s.mul(s.mul(tall, t), s.sub(one, t)), s.mul(s.part(lean, 1), reach_up))

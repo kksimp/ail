@@ -959,10 +959,17 @@ SHADERS := """
         // The blade and its point. All of a square's blades are one indexed
         // list of triangles: an instance a blade costs this chip ten times
         // as much (ADR 1807).
-        uint iid = drawn / uint(points);
+        // more.z and more.w: the first blade and the step to the next, 1 for
+        // a whole square, 4 or 16 for a part of a near one.
+        uint iid = drawn / uint(points) * uint(patch.more.w) + uint(patch.more.z);
         uint vid = drawn % uint(points);
-        uint u = (iid * 48831u + seed) & 0xFFFFu;
-        uint v = (iid * 20097u + (seed >> 4)) & 0xFFFFu;
+        // gfx3d.grass_place: every fourth blade is in the same quarter, every
+        // sixteenth in the same quarter of that.
+        uint nth = iid >> 4;
+        uint u = (((nth * 48831u + seed) & 0xFFFFu) >> 2)
+            + (iid & 1u) * 32768u + ((iid >> 2) & 1u) * 16384u;
+        uint v = (((nth * 20097u + (seed >> 4)) & 0xFFFFu) >> 2)
+            + ((iid >> 1) & 1u) * 32768u + ((iid >> 3) & 1u) * 16384u;
         uint a = grass_hash(seed + iid * 9973u);
         uint b = grass_hash(a + 0x2B3C5u);
         // The blade's own small shift (gfx3d.grass_shift), in spacings.
@@ -1040,6 +1047,9 @@ SHADERS := """
         // Where a root stands: a curved world lowers what is drawn, here only.
         float sunk = still ? 0.0 : g[o + 31] * (to_eye.x * to_eye.x + to_eye.z * to_eye.z);
         float share = min(close_by / max(away, 1.0e-6), 1.0) * min(g[o + 32] / max(away, 1.0e-6), 1.0);
+        // gfx3d.grass_widen.
+        float share_root = sqrt(max(share, 1.0e-6));
+        float widen = 1.0 / (share_root * sqrt(share_root));
         float keep = share * g[o + 25];
         float fi = float(iid);
         // A blade its own place thins away, or past the ground's edge, is
@@ -1151,7 +1161,7 @@ SHADERS := """
         // eye sees of the grass at its slant, against a look from close by.
         float slant = still ? 1.0 : max(dot(ground_n, normalize(to_eye)), 0.0);
         float deep = still ? 0.35
-            : max(min(slant / sqrt(max(1.0 - slant * slant, 1.0e-6)) / max(g[o + 35], 1.0e-6), 0.35), 1.0e-4);
+            : max(min(slant / sqrt(max(1.0 - slant * slant, 1.0e-6)) / max(g[o + 35] * share * widen, 1.0e-6), 0.35), 1.0e-4);
         float hidden = 1.0 - deep / 0.35;
         float far_ground = exp(-1.0 / deep);
         float far_fall = deep - deep * far_ground;
@@ -1164,7 +1174,7 @@ SHADERS := """
             - (foot - root_lit) * far_ground) * left;
         // This point of the blade; a blade that is not drawn is all at its root.
         float t = float(int(vid) / 2) / float((points - 1) / 2);
-        float wide = g[o + 11] * (0.7 + 0.6 * lean_r) / share;
+        float wide = g[o + 11] * (0.7 + 0.6 * lean_r) * widen;
         float aside = wide * (1.0 - t * t) * ((vid & 1u) == 1u ? 0.5 : -0.5);
         float up = tall * t * t;
         float3 place = root;
@@ -2683,8 +2693,8 @@ fn Metal.encode_grass(
                 (gfx3d.GRASS_FRAME_FLOATS + tile.field * gfx3d.GRASS_FIELD_FLOATS).to_float(),
                 tile.points.to_float(),
                 if swap then 1.0 else 0.0,
-                0.0,
-                0.0,
+                tile.first.to_float(),
+                tile.step.to_float(),
             ])
             msg3(enc, "setVertexBytes:length:atIndex:", address(patch), 32, 2)
             corners := tile.count * (tile.points - 2) * 3
