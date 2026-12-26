@@ -382,6 +382,14 @@ pub struct Instance
     ## `metal` and 0.5 for `rough`.
     pub metal float? = none
     pub rough float? = none
+    ## A finish from `Scene.finishes`, by number (std.gfx3d.89): how the
+    ## item's surface is lit close to the eye, as skin, cloth or hair. The
+    ## item stays a material or not, as it was. The red of the item's `roughness` picture
+    ## says where: `finish` where it is under 0.5, in full at 0, and
+    ## `finish_over` where it is over 0.5, in full at 1, so one mesh can be
+    ## skin, plain and hair. With no such picture `finish` is everywhere.
+    pub finish int? = none
+    pub finish_over int? = none
     ## Handles of textures that hold a normal map (std.gfx3d.23) and a roughness
     ## map (std.gfx3d.24), laid out by the same `Mesh.uvs` as `texture`.
     pub normals int? = none
@@ -695,6 +703,52 @@ fn halved(img image.Image, plain bool = false) image.Image
             out.push(((all + 2) / 4).to_u8())
     image.Image(width: w, height: h, pixels: bytes.from_list(out))
 
+## `img` with the color of each wholly see-through pixel taken from the
+## nearest pixel that is not, by steps to the four neighbours and round the
+## picture's sides; the alphas stay. For the picture of a cut-out with a soft
+## edge (std.gfx3d.113): a pixel of that edge mixes the colors of see-through
+## pixels in, and black there shows as a dark rim. A picture with no pixel to
+## take from is returned as it is.
+pub fn spread_color(img image.Image) image.Image
+    w := img.width
+    h := img.height
+    mut px := List[u8]()
+    mut queue := List[int]()
+    mut reached := [false for _ in 0..w * h]
+    for i in 0..w * h
+        for k in 0..4
+            px.push(img.pixels[i * 4 + k])
+        if img.pixels[i * 4 + 3] > 0.to_u8()
+            reached[i] = true
+            queue.push(i)
+    if queue.len() == 0 or queue.len() == w * h
+        return img
+    mut head := 0
+    while head < queue.len()
+        from := queue[head]
+        head += 1
+        x := from % w
+        y := from / w
+        for side in 0..4
+            mut nx := x
+            mut ny := y
+            if side == 0
+                nx = (x + 1) % w
+            elif side == 1
+                nx = (x + w - 1) % w
+            elif side == 2
+                ny = (y + 1) % h
+            else
+                ny = (y + h - 1) % h
+            to := ny * w + nx
+            if reached[to]
+                continue
+            reached[to] = true
+            for k in 0..3
+                px[to * 4 + k] = px[from * 4 + k]
+            queue.push(to)
+    image.Image(width: w, height: h, pixels: bytes.from_list(px))
+
 ## `img` as a texture. A side longer than `TEXTURE_SIZE` is halved until it fits.
 pub fn texture(img image.Image, anisotropy int = 1) Texture
     mut at := img
@@ -983,6 +1037,14 @@ pub struct Scene
     ## Ground under a roof stays dry (std.gfx3d.85): what casts shadows also
     ## keeps the rain off what is below it, within `size` around the camera.
     pub rain_cover RainCover? = none
+    ## What items name with `Instance.finish` (std.gfx3d.89), at most
+    ## `MAX_FINISHES`.
+    pub finishes List[Finish] = []
+    ## Multiplies every size on the screen that detail is chosen by
+    ## (std.gfx3d.89): under 1 things count as smaller and get their far
+    ## forms sooner, as a slower computer wants; over 1 later. A system
+    ## that chooses detail writes it; a program without one may set it.
+    pub quality float = 1.0
     ## What shaders read as `Surface.time` and `Surface.p0` to `p3`: at most
     ## four numbers (std.gfx3d.41).
     pub time float = 0.0
@@ -1399,6 +1461,13 @@ pub EXTRA_COVER := 16384
 pub EXTRA_CONES := 32768
 ## Many lamps, found by the cell a place is in (std.gfx3d.87).
 pub EXTRA_MANY := 65536
+## Some item has a finish (std.gfx3d.89).
+pub EXTRA_FINISH := 131072
+
+## The effects a single draw can do without though the scene has them
+## (std.gfx3d.117, `Scene.spared`). A renderer has one more set of shaders for
+## a scene with any of these, without all of them.
+pub SPARABLE := EXTRA_FINISH
 
 ## What `Scene.item_uses` finds: some item needs the lamps' shaders, some
 ## item's texture is also in patches (std.gfx3d.66), some item is a cut-out.
@@ -1406,6 +1475,7 @@ pub ITEMS_LIT := 1
 pub ITEMS_PATCHED := 2
 pub ITEMS_CUT := 4
 pub ITEMS_MATERIAL := 8
+pub ITEMS_FINISH := 16
 
 ## What the items ask of the lighting, added up, found in one pass over them.
 ## A renderer asks once a frame and hands the answer to `needs_lamps` and
@@ -1420,10 +1490,13 @@ pub fn Scene.item_uses(self) int
             out = out | ITEMS_PATCHED | ITEMS_LIT
         if (out & ITEMS_MATERIAL) == 0 and item.material()
             out = out | ITEMS_MATERIAL | ITEMS_LIT
+        if (out & ITEMS_FINISH) == 0 and self.finished(item)
+            # Only the lamps' shaders read a finish.
+            out = out | ITEMS_FINISH | ITEMS_LIT
         if (out & ITEMS_LIT) == 0
             and (item.shine > 0.0 or item.normals != none or item.roughness != none or item.emissive != none or item.layers != none or item.shader != none or item.through > 0.0 or item.backdrop or item.veil != none)
             out = out | ITEMS_LIT
-        if out == 15
+        if out == 31
             break
     out
 
@@ -1467,6 +1540,8 @@ pub fn Scene.lit_extras(self, uses int? = none) int
         out += EXTRA_CONES
     if self.many()
         out += EXTRA_MANY
+    if (found & ITEMS_FINISH) != 0
+        out += EXTRA_FINISH
     out
 
 # ---- Many lamps (std.gfx3d.87) ----
@@ -1802,7 +1877,9 @@ pub fn Scene.sky_run(self, square int, mut plan Plan) Instance?
         if self.items[plan.main[i].item].alpha < 1.0
             at = i
             break
-    plan.main.insert(at, Run(item: -1, first: first, count: 1))
+    # The sky wears no finish (std.gfx3d.117).
+    spares := if self.finishes.len() > 0 then EXTRA_FINISH else 0
+    plan.main.insert(at, Run(item: -1, first: first, count: 1, spares: spares))
     item
 
 pub fn scene(cam Camera, items List[Instance], background int) Scene
@@ -2256,6 +2333,435 @@ pub fn look_of(code float)(bool, bool, float)
 pub LOOK_KEPT := -2.25
 pub LOOK_PLAIN_KEPT := -3.75
 
+## A way a surface is lit close to the eye (std.gfx3d.89). From `near`
+## pixels a metre on the screen (`Scene.detail_at`) it is drawn in
+## full, at half of `near` and under in its far form, which costs what a
+## plain material does, and in between as a smooth mix of the two
+## (`finish_share`). The default suits a face: in full from about 120
+## pixels tall, plain under 60. A `near` of 0 shows the finish at any
+## distance, and no draw of the scene is then drawn by the smaller shaders
+## (std.gfx3d.117): to see a finish far away give it a small `near` instead.
+pub struct Finish
+    pub near float = 500.0
+    ## Skin (std.gfx3d.92): how far the light of the sun and the lamps
+    ## wraps past the edge of its shadow, a color `0xRRGGBB` with each
+    ## channel from 0 (not at all) to 255 (all the way round). Skin wants
+    ## red furthest, about `0x7a3320` to start with. 0 for none.
+    pub scatter int = 0
+    ## About how thick what wears the finish is, in metres: light that
+    ## wraps past the edge of a shadow is not kept off by what casts
+    ## shadow from nearer than this (the thing itself).
+    pub thick float = 0.25
+    ## Cloth (std.gfx3d.102): the color `0xRRGGBB` of the soft shine its
+    ## fibres give where the surface is seen or lit at a slant, added to the
+    ## material's own light. 0 for none.
+    pub sheen int = 0
+    ## How wide that shine is: from 0.25, a tight rim as on satin, to 1,
+    ## all over as on felt.
+    pub sheen_rough float = 0.5
+    ## Hair (std.gfx3d.113): how much of the soft edge of a cut-out is
+    ## drawn, from 0, none, to 1: the pixels its `cutoff` leaves out, each
+    ## as see-through as its picture's alpha is under the cutoff. For the
+    ## item's `finish`, not its `finish_over`.
+    pub fringe float = 0.0
+
+pub MAX_FINISHES := 8
+
+## The floats of a finish in `Scene.finish_block`.
+pub FINISH_FLOATS := 12
+
+## What `sheen_light` takes for a `Finish.sheen_rough`: 1 over its square,
+## which is no less than 0.05.
+pub fn sheen_nap(rough float) float
+    1.0 / (rough * rough).max(0.05)
+
+## The share of a light that cloth's fibres add (std.gfx3d.102), for a
+## `sheen_nap` of `nap`: `nl`, `nv` and `nh` are the cosines between the
+## normal and the light, the normal and the eye, and the normal and the
+## direction halfway between those two. The distribution of Estevez and
+## Kulla ("Production Friendly Microfacet Sheen BRDF", 2017) with the
+## visibility of Neubelt and Pettineo ("Crafting a Next-Gen Material
+## Pipeline for The Order: 1886", 2013), times `nl` and pi: AIL's lights
+## carry no 1 / pi. It starts flat where the surface turns from the light
+## (times `nl * 4` under a quarter), so the edge of the light is no line.
+pub fn sheen_light(nap float, nl float, nv float, nh float) float
+    if nl <= 0.0
+        return 0.0
+    seen := nv.abs().max(0.0001)
+    across := (1.0 - nh * nh).max(0.0001)
+    (2.0 + nap)
+        * across.pow(nap * 0.5)
+        * nl
+        * (nl * 4.0).min(1.0)
+        * 0.125
+        / (nl + seen - nl * seen).max(0.001)
+
+## The share of all the light on it that cloth's fibres send towards an eye
+## at the cosine `nv` from the normal (std.gfx3d.102): what `sheen_light`
+## comes to over every direction of light, fitted to within 0.07. The
+## material's own color keeps `1 - sheen * sheen_loss` of its light, so that
+## cloth does not give back more light than falls on it.
+pub fn sheen_loss(nap float, nv float) float
+    q := nap.max(0.0).sqrt()
+    side := (1.0 - nv.abs().min(1.0)).max(0.0001)
+    ((0.187 + 0.235 * q) * side.pow(1.052 * q - 0.092) + 0.106 / nap.max(1.0)).min(1.0)
+
+## The color of cloth's shine at a place of `item` and its `sheen_nap`
+## there (std.gfx3d.102), by the item's finishes as `skin_in` has them.
+pub fn sheen_in(table List[Finish], item Instance, red float, pixels float)(Vec3, float)
+    most := table.len().min(MAX_FINISHES)
+    low, high := finish_mask(red)
+    mut out := v3(0.0, 0.0, 0.0)
+    mut naps := 0.0
+    mut shares := 0.0
+    if n := finish_held(item.finish, most)
+        if table[n].sheen != 0
+            k := low * finish_share(pixels, table[n].near)
+            out = out.plus(rgb_part(table[n].sheen, k))
+            naps += sheen_nap(table[n].sheen_rough) * k
+            shares += k
+    if n := finish_held(item.finish_over, most)
+        if table[n].sheen != 0
+            k := high * finish_share(pixels, table[n].near)
+            out = out.plus(rgb_part(table[n].sheen, k))
+            naps += sheen_nap(table[n].sheen_rough) * k
+            shares += k
+    (out, naps / shares.max(1.0e-6))
+
+## How much of the soft edge of item `n`'s cut-out is drawn (std.gfx3d.113),
+## before how close it is counts: the `fringe` of its `finish`, and 0 for an
+## item that is no solid cut-out.
+pub fn Scene.fringe_of(self, n int) float
+    item := self.items[n]
+    if item.cutoff <= 0.0 or item.clear() or item.alpha <= 0.0
+        return 0.0
+    at := finish_held(item.finish, self.finishes.len().min(MAX_FINISHES)) else return 0.0
+    self.finishes[at].fringe.max(0.0).min(1.0)
+
+## Whether the soft edge of item `n` is too far away for any of it to be
+## drawn in a picture `height` pixels tall (std.gfx3d.113): its place has
+## under a quarter of its finish's `near` in pixels a metre, where the edge
+## is gone from half. So what is twice as near as its place is still judged
+## rightly.
+pub fn Scene.fringe_gone(self, n int, height float) bool
+    item := self.items[n]
+    at := finish_held(item.finish, self.finishes.len().min(MAX_FINISHES)) else return true
+    self.detail_at(item.at, height) < self.finishes[at].near * 0.25
+
+## Whether some finish of the scene has a `fringe`.
+pub fn Scene.fringes(self) bool
+    for i in 0..self.finishes.len().min(MAX_FINISHES)
+        if self.finishes[i].fringe > 0.0
+            return true
+    false
+
+## How see-through a pixel of that soft edge is (std.gfx3d.113), 0 for not
+## drawn: `alpha` is the picture's there, under the item's `cutoff`, and
+## `pixels` is `Scene.detail_at` there.
+pub fn fringe_share(finish Finish, alpha float, cutoff float, pixels float) float
+    if alpha <= 0.0 or alpha >= cutoff
+        return 0.0
+    alpha / cutoff * finish.fringe.max(0.0).min(1.0) * finish_share(pixels, finish.near)
+
+## The items whose soft edges are drawn, after everything else, the furthest
+## first (std.gfx3d.113): those with a `fringe_of` whose place is close
+## enough for any of it. `height` is the picture's, in pixels.
+pub fn Scene.fringed(self, height float) List[int]
+    mut out := List[int]()
+    if not self.fringes()
+        return out
+    for n in 0..self.items.len()
+        if self.fringe_of(n) <= 0.0 or self.fringe_gone(n, height)
+            continue
+        out.push(n)
+    out.sort(by: |i| 0.0 - self.camera.depth_of(self.items[i].at))
+    out
+
+## The color `0xRRGGBB` as three floats from 0 to `k`.
+fn rgb_part(color int, k float) Vec3
+    v3(
+        (color / 65536 % 256).to_float() / 255.0 * k,
+        (color / 256 % 256).to_float() / 255.0 * k,
+        (color % 256).to_float() / 255.0 * k,
+    )
+
+## How much of a finish's close form a place gets that covers `pixels` a
+## metre: 1 from `near`, 0 at half of `near` and under.
+pub fn finish_share(pixels float, near float) float
+    if near <= 0.0
+        return 1.0
+    smooth_step(near * 0.5, near, pixels)
+
+## Where an item's two finishes are, from the red of its `roughness`
+## picture, 0 to 1: the share of `finish`, 1 at 0 and falling to nothing
+## just under the middle, and the share of `finish_over`, rising from just
+## over the middle to 1 at 1. Within `FINISH_PLAIN` of 0.5 both are 0, so
+## that a picture of 8 bits, which cannot hold 0.5, can say plain.
+pub fn finish_mask(red float)(float, float)
+    wide := 0.5 - FINISH_PLAIN
+    (((wide - red) / wide).max(0.0).min(1.0), ((red - 0.5 - FINISH_PLAIN) / wide).max(0.0).min(1.0))
+
+pub FINISH_PLAIN := 0.0235
+
+## The cosine a wrapped light counts as (std.gfx3d.92): the cosine
+## `facing` between the normal and the light where it is `wrap` (0 to 1) or
+## more, so that what faces the light is lit as without; from there it
+## falls smoothly to nothing at `wrap` past the edge of the light's
+## shadow, as `(facing + wrap)^2 / (4 * wrap)`. With no `wrap` it is the
+## cosine, and nothing past the edge.
+pub fn skin_wrap(facing float, wrap float) float
+    within := facing.max(0.0 - wrap).min(wrap)
+    facing.max(0.0).min(1.0)
+        + ((within + wrap) * (within + wrap) / (4.0 * wrap.max(1.0e-6)) - within.max(0.0))
+
+## How far light wraps at a place of an item with finishes (std.gfx3d.92),
+## each channel from 0 to 1: its finishes' `scatter`, each by its share of
+## the place (`finish_mask` of `red`, the roughness map's red there, 0
+## without one) and by how close the place is (`finish_share` of `pixels`,
+## `Scene.detail_at` there).
+pub fn Scene.scatter_at(self, item Instance, red float, pixels float) Vec3
+    wide, _ := skin_in(self.finishes, item, red, pixels)
+    wide
+
+## `Scene.scatter_at` for a scene whose `finishes` are `table`, and how
+## far towards a light a place that faces away from it is moved, for each
+## unit of the cosine, before the light's shadow map is asked (std.gfx3d.92): the
+## `thick` of each finish that scatters there.
+pub fn skin_in(table List[Finish], item Instance, red float, pixels float)(Vec3, float)
+    most := table.len().min(MAX_FINISHES)
+    low, high := finish_mask(red)
+    mut out := v3(0.0, 0.0, 0.0)
+    mut sunk := 0.0
+    if n := finish_held(item.finish, most)
+        part := scatter_of(table[n], low, pixels)
+        out = out.plus(part)
+        if part.x + part.y + part.z > 0.0
+            sunk += table[n].thick.max(0.0)
+    if n := finish_held(item.finish_over, most)
+        part := scatter_of(table[n], high, pixels)
+        out = out.plus(part)
+        if part.x + part.y + part.z > 0.0
+            sunk += table[n].thick.max(0.0)
+    (out, sunk)
+
+## The depth in a shadow map with the matrix `lm` that a metre towards
+## the light is.
+pub fn sunk_scale(lm Mat4) float
+    v3(lm.m[2], lm.m[6], lm.m[10]).length()
+
+fn scatter_of(finish Finish, share float, pixels float) Vec3
+    if finish.scatter == 0 or share <= 0.0
+        return v3(0.0, 0.0, 0.0)
+    k := share * finish_share(pixels, finish.near) / 255.0
+    v3(
+        (finish.scatter / 65536 % 256).to_float() * k,
+        (finish.scatter / 256 % 256).to_float() * k,
+        (finish.scatter % 256).to_float() * k,
+    )
+
+## What the shaders read of the finishes (std.gfx3d.89): for each of
+## `MAX_FINISHES`, `FINISH_FLOATS` floats: its `scatter` as three floats
+## from 0 to 1, its `near`, its `thick`, three that are 0, its `sheen` as
+## three floats and its `sheen_nap` (0 with no sheen).
+pub fn Scene.finish_block(self) List[float]
+    mut out := [0.0 for _ in 0..MAX_FINISHES * FINISH_FLOATS]
+    for i in 0..self.finishes.len().min(MAX_FINISHES)
+        finish := self.finishes[i]
+        o := i * FINISH_FLOATS
+        out[o] = (finish.scatter / 65536 % 256).to_float() / 255.0
+        out[o + 1] = (finish.scatter / 256 % 256).to_float() / 255.0
+        out[o + 2] = (finish.scatter % 256).to_float() / 255.0
+        # A `near` of 0 or less is full at any distance.
+        out[o + 3] = finish.near.max(1.0e-6)
+        out[o + 4] = finish.thick.max(0.0)
+        out[o + 5] = finish.fringe.max(0.0).min(1.0)
+        if finish.sheen != 0
+            out[o + 8] = (finish.sheen / 65536 % 256).to_float() / 255.0
+            out[o + 9] = (finish.sheen / 256 % 256).to_float() / 255.0
+            out[o + 10] = (finish.sheen % 256).to_float() / 255.0
+            out[o + 11] = sheen_nap(finish.sheen_rough)
+    out
+
+## What a shader divides by the distance from the eye to have
+## `Scene.detail_at` in a picture `height` pixels tall.
+pub fn Scene.detail_scale(self, height float) float
+    self.quality.max(0.0) * height * self.camera.zoom() * 0.5
+
+## Finds the items that show a finish in a picture `height` pixels tall, for
+## `spared`: those that name one and whose box in `placed` comes as close to
+## the eye as that finish shows. Once a frame, after the items are placed.
+##
+## Only items not much further away than that are asked in every frame. Of
+## the others some are looked at again as the eye moves, so that each has had
+## its turn when it has gone `ASK_AGAIN` metres; and an item that is placed
+## anew is asked in the next frame.
+pub fn Scene.ask_spared(self, mut placed Places, height float)
+    # The little more is for the shaders' smaller floats.
+    scale := self.detail_scale(height) * 1.001
+    mut shows := List[float]()
+    mut most := 0.0
+    placed.sparing = true
+    for i in 0..self.finishes.len().min(MAX_FINISHES)
+        near := self.finishes[i].near
+        if near <= 0.0
+            # It shows at any distance.
+            placed.sparing = false
+            return
+        shows.push(scale / (near * 0.5))
+        most = most.max(shows[i])
+    for q in 0..placed.shown.len()
+        n := placed.shown[q]
+        if n < placed.close.len()
+            placed.close[n] = false
+    for q in 0..placed.shown_meshes.len()
+        placed.close_mesh[placed.shown_meshes[q]] = false
+    placed.shown.clear()
+    placed.shown_meshes.clear()
+    # Along parallel lines of sight no finish shows.
+    eye := self.camera.eye() else return
+    count := self.items.len()
+    # Each item's turn comes within `ASK_AGAIN` metres and one frame's way,
+    # which is less: one twice as far off cannot have come close before it.
+    beyond := most + 2.0 * ASK_AGAIN
+    mut gone := ASK_AGAIN
+    if from := placed.asked_from
+        gone = eye.minus(from).length().min(ASK_AGAIN)
+    if placed.shows != shows or placed.listed.len() != count
+        placed.shows = shows
+        placed.asked.clear()
+        placed.close = [false for _ in 0..count]
+        placed.listed = [false for _ in 0..count]
+        gone = ASK_AGAIN
+    placed.asked_from = eye
+    placed.turns += count.to_float() * gone / ASK_AGAIN
+    mut turns := placed.turns.to_int()
+    placed.turns -= turns.to_float()
+    if gone >= ASK_AGAIN
+        turns = count
+    for _ in 0..turns.min(count)
+        placed.turn = if placed.turn + 1 < count then placed.turn + 1 else 0
+        n := placed.turn
+        if not placed.listed[n] and placed.away(n, eye) < beyond
+            placed.listed[n] = true
+            placed.asked.push(n)
+    mut kept := 0
+    for q in 0..placed.asked.len()
+        n := placed.asked[q]
+        away := placed.away(n, eye).max(DETAIL_NEAREST)
+        if away >= beyond
+            placed.listed[n] = false
+            continue
+        placed.asked[kept] = n
+        kept += 1
+        if away >= most
+            continue
+        mut far := 0.0
+        if k := finish_held(self.items[n].finish, shows.len())
+            far = shows[k]
+        if k := finish_held(self.items[n].finish_over, shows.len())
+            far = far.max(shows[k])
+        mesh := self.items[n].mesh
+        if away >= far or mesh < 0
+            continue
+        placed.close[n] = true
+        placed.shown.push(n)
+        while placed.close_mesh.len() <= mesh
+            placed.close_mesh.push(false)
+        if not placed.close_mesh[mesh]
+            placed.close_mesh[mesh] = true
+            placed.shown_meshes.push(mesh)
+    while placed.asked.len() > kept
+        _ := placed.asked.pop()
+
+## How far the eye goes, in metres, while `Scene.ask_spared` looks at every
+## item once.
+pub ASK_AGAIN := 32.0
+
+## Which of the `SPARABLE` effects a draw of `items`, which have one mesh,
+## does without (std.gfx3d.117): `EXTRA_FINISH` when the scene has finishes
+## and `ask_spared` found none of the items to show its own. They may be drawn
+## by shaders without these effects, from records written as `plain`, and look
+## the same.
+pub fn Scene.spared(self, items List[int], placed Places) int
+    if self.finishes.len() == 0 or items.len() == 0 or not placed.sparing
+        return 0
+    mesh := self.items[items[0]].mesh
+    if mesh >= 0 and mesh < placed.close_mesh.len() and placed.close_mesh[mesh]
+        for q in 0..items.len()
+            if placed.close[items[q]]
+                return 0
+    EXTRA_FINISH
+
+## The part of the effects `mask` that some draw of the scene may do without
+## (std.gfx3d.117): those in `SPARABLE`, none when a finish shows at any
+## distance, for then `ask_spared` lets no draw spare them.
+pub fn Scene.sparable(self, mask int) int
+    for i in 0..self.finishes.len().min(MAX_FINISHES)
+        if self.finishes[i].near <= 0.0
+            return 0
+    mask & SPARABLE
+
+## Whether the item has a finish that the scene holds.
+pub fn Scene.finished(self, item Instance) bool
+    if self.finishes.len() == 0 or (item.finish == none and item.finish_over == none)
+        return false
+    first, over := self.finishes_of(item)
+    first != none or over != none
+
+## The numbers of an item's finishes that the scene holds, each `none`
+## when the item names none or one the scene has not.
+pub fn Scene.finishes_of(self, item Instance)(int?, int?)
+    most := self.finishes.len().min(MAX_FINISHES)
+    (finish_held(item.finish, most), finish_held(item.finish_over, most))
+
+fn finish_held(named int?, most int) int?
+    n := named?
+    if n >= 0 and n < most then n else none
+
+## What an item's record holds in place of `held`, a material's `metal` or
+## another item's `shine`, when it has a finish:
+## `held + 16 * (finish + 1) + 256 * (finish_over + 1)`, a finish that is
+## `none` counting as -1, and `held` kept under `FINISH_STEP`. Without
+## finishes it is `held` itself.
+pub fn finish_code(held float, first int?, over int?) float
+    held.max(0.0).min(FINISH_STEP - 1.0 / 1024.0)
+        + FINISH_STEP * ((first else -1) + 1).to_float()
+        + FINISH_STEP * 16.0 * ((over else -1) + 1).to_float()
+
+## The step of a finish's number in `finish_code`: above every `metal` and
+## every `shine` in use.
+pub FINISH_STEP := 16.0
+
+## `finish_code` read back: the metal and the two finishes.
+pub fn finish_of(code float)(float, int?, int?)
+    whole := (code / FINISH_STEP).floor().to_int()
+    first := whole % 16 - 1
+    over := whole / 16 - 1
+    (code - FINISH_STEP * whole.to_float(), if first < 0 then none else first, if over < 0 then none else over)
+
+## How many times larger than at a right angle of view the camera shows
+## things: 1 over the tangent of half its angle of view (`fov`).
+pub fn Camera.zoom(self) float
+    m := self.view_proj.m
+    v3(m[1], m[5], m[9]).length()
+
+## How many pixels a metre covers at `at` in a picture `height` pixels
+## tall (std.gfx3d.89): `height * zoom / (2 * distance)`, the distance
+## from the eye and no less than `DETAIL_NEAREST`. It does not change as
+## the camera turns. A thing's size on the screen is its size times this.
+## 0 for a camera with no eye.
+pub fn Camera.pixels_per_metre(self, at Vec3, height float) float
+    if eye := self.eye()
+        return height * self.zoom() / (2.0 * at.minus(eye).length().max(DETAIL_NEAREST))
+    0.0
+
+pub DETAIL_NEAREST := 0.1
+
+## What detail at `at` is chosen by (std.gfx3d.89): the camera's
+## `pixels_per_metre` times the scene's `quality`.
+pub fn Scene.detail_at(self, at Vec3, height float) float
+    self.quality.max(0.0) * self.camera.pixels_per_metre(at, height)
+
 ## A material's `metal` and `rough`, each from 0 to 1.
 pub fn Instance.metalled(self) float
     (self.metal else 0.0).max(0.0).min(1.0)
@@ -2504,23 +3010,32 @@ pub INSTANCE_BYTES := 160
 ## light's direction times its strength; the color with ambient plus glow; and
 ## shine, gloss, 1 for a normal map plus 2 for a roughness map plus 4 for an emissive one plus 8 for layers, and the cut-off;
 ## and where its joints start, the colors of the lights and its glow.
-pub fn Scene.put_instance(self, n int, mut out List[u8], bones int = 0)
+pub fn Scene.put_instance(self, n int, mut out List[u8], bones int = 0, plain bool = false)
     x, y, z := self.items[n].axes()
-    self.put_record(n, x, y, z, mut out, bones)
+    self.put_record(n, x, y, z, mut out, bones, plain: plain)
 
 ## The same with the item's directions worked out before.
-fn Scene.put_record(self, n int, x Vec3, y Vec3, z Vec3, mut out List[u8], bones int)
+fn Scene.put_record(
+    self,
+    n int,
+    x Vec3,
+    y Vec3,
+    z Vec3,
+    mut out List[u8],
+    bones int,
+    plain bool = false,
+)
     if self.items[n].backdrop
         # The sky's square, set across the far end of sight (std.gfx3d.56):
         # `sky_item` put its middle there, these are its right and upper edges.
         if place := self.camera.sky_place()
-            self.put_placed(n, place.1, place.2, v3(0.0, 0.0, 1.0), mut out, bones)
+            self.put_placed(n, place.1, place.2, v3(0.0, 0.0, 1.0), mut out, bones, plain)
             return
-    self.put_placed(n, x, y, z, mut out, bones)
+    self.put_placed(n, x, y, z, mut out, bones, plain)
 
 ## `put_record` for an item whose directions, as long as it is, are `x`, `y`
 ## and `z` times its size.
-fn Scene.put_placed(self, n int, x Vec3, y Vec3, z Vec3, mut out List[u8], bones int)
+fn Scene.put_placed(self, n int, x Vec3, y Vec3, z Vec3, mut out List[u8], bones int, plain bool)
     item := self.items[n]
     # The model matrix, whose bottom row is 0 0 0 1 for every item: the shaders
     # take that for granted, and get the lean of the wind and its clock there.
@@ -2563,7 +3078,7 @@ fn Scene.put_placed(self, n int, x Vec3, y Vec3, z Vec3, mut out List[u8], bones
     out.push_f32_le(z.y * iz)
     out.push_f32_le(z.z * iz)
     out.push_f32_le(dir.z)
-    self.put_look(n, mut out, bones)
+    self.put_look(n, mut out, bones, plain)
 
 ## The bytes of a record that hold where the item is and how it is turned, with
 ## the light's direction: all before its look. They stay as they are while the
@@ -2572,7 +3087,7 @@ pub TURNED_BYTES := 112
 
 ## The rest of item `n`'s record, after its `TURNED_BYTES`: its color and the
 ## other numbers of its look.
-fn Scene.put_look(self, n int, mut out List[u8], bones int)
+fn Scene.put_look(self, n int, mut out List[u8], bones int, plain bool)
     item := self.items[n]
     out.push_f32_le((item.color / 65536 % 256).to_float() / 255.0)
     out.push_f32_le((item.color / 256 % 256).to_float() / 255.0)
@@ -2581,10 +3096,16 @@ fn Scene.put_look(self, n int, mut out List[u8], bones int)
     # The fourth and fifth floats (std.gfx3d.25, .81): `shine` and `gloss`,
     # or a material's `metal` and `rough`. The fifth says which, and whether
     # the back of a cut-out keeps its normal: `look_code`.
-    if item.material()
-        out.push_f32_le(item.metalled())
+    held := if item.material() then item.metalled() else item.shine.max(0.0)
+    if not plain and self.finishes.len() > 0 and (item.finish != none or item.finish_over != none)
+        # With its finishes (std.gfx3d.89): `finish_code`.
+        first, over := self.finishes_of(item)
+        out.push_f32_le(finish_code(held, first, over))
+    elif self.finishes.len() > 0
+        # No number of an item without a finish reads as a finish.
+        out.push_f32_le(finish_code(held, none, none))
     else
-        out.push_f32_le(item.shine.max(0.0))
+        out.push_f32_le(held)
     out.push_f32_le(item.look_code())
     # From 16 up, `through` in 255ths (std.gfx3d.55); from 4096 up, `patches`
     # in 255ths (std.gfx3d.66); from 1,048,576 up, the veil's slot.
@@ -2610,6 +3131,11 @@ pub struct Run
     pub count int
     ## Whether the draw bends its mesh by the joint matrices.
     pub bends bool = false
+    ## The effects of `SPARABLE` that none of its items shows (std.gfx3d.117):
+    ## shaders without them draw it.
+    pub spares int = 0
+    ## Whether some of its items has a soft edge to draw (std.gfx3d.113).
+    pub fringed bool = false
 
 ## The draws of one frame and the instance records they read.
 pub struct Plan
@@ -2740,6 +3266,7 @@ pub fn Scene.plan_kept(
     casters List[int],
     ordered List[PointLight]? = none,
     lamps_held List[bool] = [],
+    height float = 0.0,
 ) Plan
     mut plan := Plan(map: [], main: [], records: [], joints: [])
     self.plan_kept_into(
@@ -2751,12 +3278,17 @@ pub fn Scene.plan_kept(
         casters,
         ordered: ordered,
         lamps_held: lamps_held,
+        height: height,
     )
     plan
 
 ## `plan_kept` into `plan`, whose lists a renderer keeps from frame to frame
 ## too: the records of a large scene are megabytes, and a new list for them
 ## every frame is what the collector then has to clear away.
+##
+## With the picture's `height` in pixels each run of `main` says what it
+## `spares` (std.gfx3d.117) and whether it is `fringed`; without it none
+## spares anything and none is fringed.
 pub fn Scene.plan_kept_into(
     self,
     mut plan Plan,
@@ -2767,6 +3299,7 @@ pub fn Scene.plan_kept_into(
     casters List[int],
     ordered List[PointLight]? = none,
     lamps_held List[bool] = [],
+    height float = 0.0,
 )
     count := self.items.len()
     if held.known.len() != count or held.turned.len() != count * TURNED_BYTES / 8
@@ -2830,15 +3363,30 @@ pub fn Scene.plan_kept_into(
                 plan.lamps.push(runs)
     else
         plan.records.reserve(seen.len() * INSTANCE_BYTES)
+    worn := height > 0.0 and self.finishes.len() > 0
+    edged := worn and self.fringes()
+    if worn
+        self.ask_spared(mut held, height)
     for batch in self.batches(seen, joints: joints)
-        plan.main.push(self.run_kept(
+        spares := if worn then self.spared(batch.items, held) else 0
+        mut run := self.run_kept(
             batch,
             joints,
             mut plan.records,
             mut plan.joints,
             mut starts,
             mut held,
-        ))
+            plain: spares != 0,
+        )
+        run.spares = spares
+        # A draw's items are all cut-outs or none is.
+        if edged and spares == 0 and self.items[batch.item].cutoff > 0.0
+            for q in 0..batch.items.len()
+                n := batch.items[q]
+                if self.fringe_of(n) > 0.0 and not self.fringe_gone(n, height)
+                    run.fringed = true
+                    break
+        plan.main.push(run)
 
 fn Scene.run_kept(
     self,
@@ -2848,9 +3396,10 @@ fn Scene.run_kept(
     mut bones List[u8],
     mut starts Map[int, int],
     mut held Places,
+    plain bool = false,
 ) Run
     if batch.bends
-        return self.run_of(batch, joints, mut records, mut bones, mut starts, none)
+        return self.run_of(batch, joints, mut records, mut bones, mut starts, none, plain: plain)
     first := records.len() / INSTANCE_BYTES
     # By number: `for n in batch.items` copied the list for every batch.
     for w in 0..batch.items.len()
@@ -2861,7 +3410,7 @@ fn Scene.run_kept(
             # In one copy (the slice is read in place): fourteen pushes
             # took three times as long.
             records.push_i64s_le(held.turned[from..from + TURNED_BYTES / 8])
-            self.put_look(n, mut records, 0)
+            self.put_look(n, mut records, 0, plain)
             continue
         at := records.len()
         k := n * PLACE_FLOATS
@@ -2872,6 +3421,7 @@ fn Scene.run_kept(
             v3(held.at[k + 6], held.at[k + 7], held.at[k + 8]),
             mut records,
             0,
+            plain: plain,
         )
         if state == 0
             # It moved: held only once it has stood for a frame, so a world
@@ -2891,6 +3441,7 @@ fn Scene.run_of(
     mut bones List[u8],
     mut starts Map[int, int],
     placed Places?,
+    plain bool = false,
 ) Run
     first := records.len() / INSTANCE_BYTES
     # By number: `for n in batch.items` copied the list for every batch.
@@ -2919,9 +3470,10 @@ fn Scene.run_of(
                 v3(known.at[k + 6], known.at[k + 7], known.at[k + 8]),
                 mut records,
                 start,
+                plain: plain,
             )
         else
-            self.put_instance(n, mut records, bones: start)
+            self.put_instance(n, mut records, bones: start, plain: plain)
     Run(item: batch.item, first: first, count: batch.items.len(), bends: batch.bends)
 
 # ---- Between the screen and the world (std.gfx3d.12) ----
@@ -3653,6 +4205,23 @@ pub struct Places
     pub turned List[int] = []
     pub known List[int] = []
     pub shone List[float] = []
+    ## For `Scene.ask_spared`: how far from the eye each finish shows, and
+    ## where the eye was in the frame before; the items to ask in every frame,
+    ## and for each item whether it is one of them; the item whose turn to be
+    ## looked at came last, and the part of a turn left over.
+    pub shows List[float] = []
+    pub asked_from Vec3? = none
+    pub asked List[int] = []
+    pub listed List[bool] = []
+    pub turn int = 0
+    pub turns float = 0.0
+    ## What it found: for each item and each mesh whether a finish shows on it
+    ## and the lists of those; and whether a draw may spare anything at all.
+    pub close List[bool] = []
+    pub close_mesh List[bool] = []
+    pub shown List[int] = []
+    pub shown_meshes List[int] = []
+    pub sparing bool = false
     ## How many items the last `Scene.place` placed anew: 0 when nothing moved.
     ## For each of them five numbers in `moved_from`: the item, the middle of
     ## the box it had before, and how far that box reached from its middle.
@@ -3704,6 +4273,25 @@ fn Places.near(self, n int, p Vec3, reach float) bool
         + (self.at[k + 6] * self.at[k + 6] + self.at[k + 7] * self.at[k + 7] + self.at[k + 8] * self.at[k + 8]).sqrt()
         + (self.at[k + 9] * self.at[k + 9] + self.at[k + 10] * self.at[k + 10] + self.at[k + 11] * self.at[k + 11]).sqrt()
     d2.sqrt() <= reach + spare
+
+## No less than how far `p` is from the ball around item `n`'s box, under 0
+## inside it.
+pub fn Places.away(self, n int, p Vec3) float
+    k := n * PLACE_FLOATS + 9
+    dx := p.x - self.at[k]
+    dy := p.y - self.at[k + 1]
+    dz := p.z - self.at[k + 2]
+    ax := self.at[k + 3]
+    ay := self.at[k + 4]
+    az := self.at[k + 5]
+    bx := self.at[k + 6]
+    by := self.at[k + 7]
+    bz := self.at[k + 8]
+    cx := self.at[k + 9]
+    cy := self.at[k + 10]
+    cz := self.at[k + 11]
+    round := ax * ax + ay * ay + az * az + bx * bx + by * by + bz * bz + cx * cx + cy * cy + cz * cz
+    (dx * dx + dy * dy + dz * dz).sqrt() - round.sqrt()
 
 ## The least and the most of `d.dot(p)` over the points `p` of item `n`'s box,
 ## as `Span.along` gives.
@@ -3880,6 +4468,9 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
             out.moved_from.push((out.at[b + 3] * out.at[b + 3] + out.at[b + 4] * out.at[b + 4] + out.at[b + 5] * out.at[b + 5]).sqrt() + (out.at[b + 6] * out.at[b + 6] + out.at[b + 7] * out.at[b + 7] + out.at[b + 8] * out.at[b + 8]).sqrt() + (out.at[b + 9] * out.at[b + 9] + out.at[b + 10] * out.at[b + 10] + out.at[b + 11] * out.at[b + 11]).sqrt())
         if next <= out.known.len()
             out.known[next - 1] = 0
+        if next <= out.listed.len() and not out.listed[next - 1]
+            out.listed[next - 1] = true
+            out.asked.push(next - 1)
         out.from[f] = if moving then -1.0e30 else item.mesh.to_float()
         out.from[f + 1] = item.at.x
         out.from[f + 2] = item.at.y

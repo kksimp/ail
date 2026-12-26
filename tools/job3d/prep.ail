@@ -5,11 +5,12 @@
 ## that flies a circle. Software Vulkan hides gains under a millisecond in the
 ## noise of its own work; this does not.
 ##
-##     ./ail run tools/job3d/prep.ail [ITEMS [FRAMES [steps] [moving]]]
+##     ./ail run tools/job3d/prep.ail [ITEMS [FRAMES [steps] [moving] [worn]]]
 ##
 ## With `steps` the shadow map has three squares (std.gfx3d.43). With `moving`
 ## every prop moves and turns every frame: the world where keeping what was
-## worked out for the last frame saves nothing. Prints the
+## worked out for the last frame saves nothing. With `worn` every prop names a
+## finish that shows from 10 metres (std.gfx3d.117). Prints the
 ## middle and the worst of each step over the frames, in milliseconds.
 use std.gfx3d
 use std.env
@@ -101,11 +102,18 @@ fn main()
     items = []
     if args.len() > 2 and args.slice(2).contains("steps")
         scene.light.shadow_steps = 3
+    if args.len() > 2 and args.slice(2).contains("worn")
+        # 1080 pixels at 60 degrees: 93 pixels a metre at 10 metres.
+        scene.finishes = [gfx3d.Finish(scatter: 0x7a3320, near: 187.0)]
+        for n in chunks * chunks..scene.items.len()
+            scene.items[n].finish = 0
     moving := args.len() > 2 and args.slice(2).contains("moving")
     names := ["places", "light", "order", "culling", "casters", "plan", "all"]
     mut spent := [List[float]() for _ in names]
     mut kept := gfx3d.Places()
     mut tally := 0
+    mut spares := 0
+    mut draws := 0
     for f in 0..frames + 1
         t := f.to_float() / frames.to_float() * 6.2832
         eye := gfx3d.v3(side / 2.0 + side * 0.3 * t.cos(), 14.0, side / 2.0 + side * 0.3 * t.sin())
@@ -136,7 +144,9 @@ fn main()
         casters := scene.casters(order, boxes, bent, placed: kept, spans: kept.reach)
         e := ms(t4)
         t5 := time.mono_ns()
-        plan := scene.plan_kept(mut kept, order, seen, [0 for _ in meshes], casters)
+        plan := scene.plan_kept(mut kept, order, seen, [0 for _ in meshes], casters, height: 1080.0)
+        spares += plan.main.count(|r| r.spares != 0)
+        draws += plan.main.len()
         g := ms(t5)
         tally += plan.records.len() + squares.len()
         # The first frame makes every list.
@@ -146,4 +156,5 @@ fn main()
     print("{scene.items.len()} items, {frames} frames, {scene.shadow_steps()} shadow squares; ms a frame, middle and worst")
     for k, name in names.enumerate()
         print("{name}: {middle(spent[k], 0.5):.2} {middle(spent[k], 1.0):.2}")
+    print("draws a frame {draws / (frames + 1)}, sparing effects {spares / (frames + 1)}")
     print("checked {tally}")

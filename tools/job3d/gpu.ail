@@ -1389,6 +1389,253 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 changed += 1
     print("materials: {metals_apart} of 65536 pixels differ from the processor's {metals_apart < 2500}")
     print("materials change the picture: {changed > 500}")
+    # And with skin (std.gfx3d.92) on both: light wraps past the edges of
+    # shadows close by, and far away the picture is the materials'.
+    mut worn := made
+    worn[0].finish = 0
+    worn[1].finish = 0
+    game.items = worn
+    game.finishes = [gfx3d.Finish(scatter: 0x804020, near: 0.0, thick: 4.0)]
+    mut skinned := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        skinned = gpu.render(game, 256, 256)?
+    skinned_there := cpu.render(game, 256, 256)?
+    game.finishes = [gfx3d.Finish(scatter: 0x804020, near: 1.0e9, thick: 4.0)]
+    mut distant := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        distant = gpu.render(game, 256, 256)?
+    mut skin_apart := 0
+    mut skin_changed := 0
+    mut far_changed := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(skinned.pixel(x, y), skinned_there.pixel(x, y))
+                skin_apart += 1
+            if skinned.pixel(x, y) != metals.pixel(x, y)
+                skin_changed += 1
+            if distant.pixel(x, y) != metals.pixel(x, y)
+                far_changed += 1
+    print("skin: {skin_apart} of 65536 pixels differ from the processor's {skin_apart < 2500}")
+    print("skin changes the picture close by: {skin_changed > 2000}, and no pixel far away: {far_changed == 0}")
+    # And cloth (std.gfx3d.102) on both.
+    game.finishes = [gfx3d.Finish(sheen: 0xc0c8ff, sheen_rough: 0.6, near: 0.0)]
+    mut clothed := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        clothed = gpu.render(game, 256, 256)?
+    clothed_there := cpu.render(game, 256, 256)?
+    game.finishes = [gfx3d.Finish(sheen: 0xc0c8ff, sheen_rough: 0.6, near: 1.0e9)]
+    mut cloth_far := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        cloth_far = gpu.render(game, 256, 256)?
+    mut cloth_apart := 0
+    mut cloth_changed := 0
+    mut cloth_far_changed := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(clothed.pixel(x, y), clothed_there.pixel(x, y))
+                cloth_apart += 1
+            if clothed.pixel(x, y) != metals.pixel(x, y)
+                cloth_changed += 1
+            if cloth_far.pixel(x, y) != metals.pixel(x, y)
+                cloth_far_changed += 1
+    print("cloth: {cloth_apart} of 65536 pixels differ from the processor's {cloth_apart < 2500}")
+    print("cloth changes the picture close by: {cloth_changed > 2000}, and no pixel far away: {cloth_far_changed == 0}")
+    # A finish does not make an item a material: with `shine` and `gloss`
+    # the two keep their highlights under a finish with nothing set, and
+    # skin wraps the light on them as the processor has it.
+    mut two_plain := made
+    for k in 0..2
+        two_plain[k].metal = none
+        two_plain[k].rough = none
+        two_plain[k].shine = 0.225
+        two_plain[k].gloss = 140.0
+    game.items = two_plain
+    game.finishes = []
+    mut bare_faces := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        bare_faces = gpu.render(game, 256, 256)?
+    two_plain[0].finish = 0
+    two_plain[1].finish = 0
+    game.items = two_plain
+    game.finishes = [gfx3d.Finish(near: 0.0)]
+    mut named_faces := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        named_faces = gpu.render(game, 256, 256)?
+    game.finishes = [gfx3d.Finish(scatter: 0x804020, near: 0.0, thick: 4.0)]
+    mut skin_faces := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        skin_faces = gpu.render(game, 256, 256)?
+    faces_there := cpu.render(game, 256, 256)?
+    mut named_changed := 0
+    mut named_worst := 0
+    mut faces_apart := 0
+    mut faces_changed := 0
+    for y in 0..256
+        for x in 0..256
+            if named_faces.pixel(x, y) != bare_faces.pixel(x, y)
+                named_changed += 1
+                for shift in [24, 16, 8, 0]
+                    named_worst = named_worst.max((((named_faces.pixel(x, y) >> shift) & 255) - ((bare_faces.pixel(x, y) >> shift) & 255)).abs())
+            if not alike(skin_faces.pixel(x, y), faces_there.pixel(x, y))
+                faces_apart += 1
+            if skin_faces.pixel(x, y) != bare_faces.pixel(x, y)
+                faces_changed += 1
+    # The finish's number travels in the same 32-bit float as the item's
+    # shine, 16 and up, which rounds the shine by up to a millionth: on the M2
+    # one pixel lands on the other side of a step. Two pixels may, by one step.
+    print("skin on items that are no materials: a finish with nothing set changes {named_changed} pixels by at most {named_worst} {named_changed <= 2 and named_worst <= 1}")
+    print("skin on items that are no materials: {faces_apart} of 65536 pixels differ from the processor's {faces_apart < 2500}, and it changes the picture {faces_changed > 1000}")
+    # Cloth on items with no shine of their own, which are no materials
+    # either.
+    two_plain[0].shine = 0.0
+    two_plain[1].shine = 0.0
+    game.items = two_plain
+    game.finishes = [gfx3d.Finish(sheen: 0xc0c8ff, sheen_rough: 0.6, near: 0.0)]
+    mut dull_cloth := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        dull_cloth = gpu.render(game, 256, 256)?
+    dull_there := cpu.render(game, 256, 256)?
+    mut dull_apart := 0
+    mut dull_changed := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(dull_cloth.pixel(x, y), dull_there.pixel(x, y))
+                dull_apart += 1
+            if dull_cloth.pixel(x, y) != bare_faces.pixel(x, y)
+                dull_changed += 1
+    print("cloth on items with no shine: {dull_apart} of 65536 pixels differ from the processor's {dull_apart < 2500}, and it changes the picture {dull_changed > 1000}")
+    # And the soft edge of a cut-out (std.gfx3d.113) on both: stripes whose
+    # alpha falls from 1 to 0 and back, eight times across a card.
+    mut stripes := List[u8]()
+    for _ in 0..64
+        for x in 0..64
+            away := ((x % 8) - 4).abs()
+            stripes.push(240.to_u8())
+            stripes.push(200.to_u8())
+            stripes.push(120.to_u8())
+            stripes.push((away * 255 / 4).to_u8())
+    striped := image.image(64, 64, bytes.from_list(stripes)) else err
+        return render.RenderError(why: err.why)
+    sheet := gfx3d.Mesh(
+        positions: [-2.0, 0.2, 0.0, 2.0, 0.2, 0.0, 2.0, 4.2, 0.5, -2.0, 4.2, 0.5],
+        normals: [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+        indices: [0, 1, 2, 0, 2, 3],
+        uvs: [0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+    )
+    hair_mesh := gpu.add_mesh(sheet)
+    _ := cpu.add_mesh(sheet)
+    hair_picture := gpu.add_texture(striped)
+    _ := cpu.add_texture(striped)
+    mut haired := shiny
+    haired.push(gfx3d.Instance(
+        mesh: hair_mesh,
+        at: gfx3d.v3(0.0, 0.0, 2.0),
+        color: 0xffffff,
+        texture: hair_picture,
+        cutoff: 0.5,
+        rough: 0.7,
+        finish: 0,
+    ))
+    game.items = haired
+    game.finishes = [gfx3d.Finish(near: 0.0)]
+    mut cut_hair := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        cut_hair = gpu.render(game, 256, 256)?
+    game.finishes = [gfx3d.Finish(fringe: 1.0, near: 0.0)]
+    mut soft_hair := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        soft_hair = gpu.render(game, 256, 256)?
+    soft_there := cpu.render(game, 256, 256)?
+    game.finishes = [gfx3d.Finish(fringe: 1.0, near: 1.0e9)]
+    mut hair_far := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        hair_far = gpu.render(game, 256, 256)?
+    mut hair_apart := 0
+    mut hair_changed := 0
+    mut hair_far_changed := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(soft_hair.pixel(x, y), soft_there.pixel(x, y))
+                hair_apart += 1
+            if soft_hair.pixel(x, y) != cut_hair.pixel(x, y)
+                hair_changed += 1
+            if hair_far.pixel(x, y) != cut_hair.pixel(x, y)
+                hair_far_changed += 1
+    print("soft edges: {hair_apart} of 65536 pixels differ from the processor's {hair_apart < 2500}")
+    print("soft edges change the picture close by: {hair_changed > 2000}, and no pixel far away: {hair_far_changed == 0}")
+    # Draws that spare the finishes (std.gfx3d.117): the two boxes and the
+    # hair come nearer, from where no finish shows to where all do, and with
+    # the scene prepared no frame of the walk makes a pipeline.
+    game.finishes = [gfx3d.Finish(scatter: 0x7a3320, sheen: 0x404040, fringe: 1.0, near: 1.0e9)]
+    gpu.prepare(game, 256, 256)?
+    _ := gpu.render(game, 256, 256)?
+    ready, _ := gpu.pipelines_made()
+    mut walked := 0
+    mut walk_changed := 0
+    mut before := gpu.render(game, 256, 256)?
+    for near in [400.0, 200.0, 100.0, 50.0, 25.0, 0.0]
+        game.finishes[0].near = near
+        closer := gpu.render(game, 256, 256)?
+        close_there := cpu.render(game, 256, 256)?
+        for y in 0..256
+            for x in 0..256
+                if not alike(closer.pixel(x, y), close_there.pixel(x, y))
+                    walked += 1
+                if closer.pixel(x, y) != before.pixel(x, y)
+                    walk_changed += 1
+        before = closer
+    after, _ := gpu.pipelines_made()
+    print("coming closer to finishes: {walk_changed > 2000}, pipelines made on the way {after - ready} {after == ready}")
+    print("coming closer to finishes: {walked} pixels in 6 pictures differ from the processor's {walked < 15000}")
+    # Skin in shadows of the sun, with no lamp and none of the other effects,
+    # on items with no shine and no maps.
+    mut sun := game
+    sun.items = two_plain
+    for k in 0..2
+        sun.items[k].normals = none
+        sun.items[k].roughness = none
+        sun.items[k].emissive = none
+    sun.light.points = []
+    sun.light.shadows = true
+    sun.light.shadow_steps = 1
+    sun.environment = none
+    sun.sky = false
+    sun.light.ground_color = none
+    sun.light.bounce = 0.0
+    sun.light.mirror = 0.0
+    sun.wetness = 0.0
+    sun.fog = none
+    sun.grade = none
+    sun.finishes = [gfx3d.Finish(near: 0.0)]
+    mut sunny := gpu.render(sun, 256, 256)?
+    for _ in 0..24
+        sunny = gpu.render(sun, 256, 256)?
+    sun.finishes = [gfx3d.Finish(scatter: 0x804020, near: 0.0, thick: 4.0)]
+    sunny_skin := gpu.render(sun, 256, 256)?
+    sunny_there := cpu.render(sun, 256, 256)?
+    mut sunny_apart := 0
+    mut sunny_changed := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(sunny_skin.pixel(x, y), sunny_there.pixel(x, y))
+                sunny_apart += 1
+            if sunny_skin.pixel(x, y) != sunny.pixel(x, y)
+                sunny_changed += 1
+    print("skin in the sun alone, with no shine and no maps: {sunny_apart} of 65536 pixels differ from the processor's {sunny_apart < 2500}, and it changes the picture {sunny_changed > 500}")
+    # Cloth's shine there (std.gfx3d.102).
+    sun.finishes = [gfx3d.Finish(sheen: 0xffffff, sheen_rough: 0.8, near: 0.0)]
+    sunny_cloth := gpu.render(sun, 256, 256)?
+    cloth_sun := cpu.render(sun, 256, 256)?
+    sunny_apart = 0
+    sunny_changed = 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(sunny_cloth.pixel(x, y), cloth_sun.pixel(x, y))
+                sunny_apart += 1
+            if sunny_cloth.pixel(x, y) != sunny.pixel(x, y)
+                sunny_changed += 1
+    print("cloth in the sun alone, with no shine and no maps: {sunny_apart} of 65536 pixels differ from the processor's {sunny_apart < 2500}, and it changes the picture {sunny_changed > 500}")
+    game.finishes = []
     # And with puddles (std.gfx3d.82), whose pattern is whole-number work
     # that every renderer does alike.
     game.items = shiny
