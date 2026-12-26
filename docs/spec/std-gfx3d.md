@@ -2312,6 +2312,33 @@ fn main()
     print(gfx3d.finish_share(far, skin.near))
 ```
 
+**std.gfx3d.92** — Skin. A finish (std.gfx3d.89) with a `scatter`, a color
+`0xRRGGBB`, lets the light of the sun and of the lamps begin past the edge
+of its shadow, each channel by its own amount: where the light meets the
+surface with the cosine `c`, channel `j` is lit by
+`skin_wrap(c, w[j]) = clamp((c + w[j]) / (1 + w[j]), 0, 1)` in place of
+`max(c, 0)`, and `w` is the scatter as three numbers from 0 to 1, times the
+finish's share of the place and times `finish_share` there
+(`Scene.scatter_at`). With red furthest, skin turns red where light gives
+way to shadow. Far away `w` is 0 and the surface is the plain material to
+the bit. The highlight, the sky's light and what an item lets `through` are
+as before. The wrapped light is shadowed as the light's shadow map says,
+with the place asked about moved towards the light by `Finish.thick` metres
+(0.25 by default) for each unit that `c` is under `SKIN_MARGIN` (0.15): the
+thing that wears the finish, about that thick, does not keep its own
+wrapped light off, and whatever is farther towards the light does. The
+three renderers draw the same picture. Light that passes through thin parts
+is not part of this rule. *(ADR 1804)*
+
+```ail rules=std.gfx3d.92
+use std.gfx3d
+
+fn main()
+    # On the edge of the shadow, and a little past it: red, green, blue.
+    for c in [0.0, -0.2]
+        print("{gfx3d.skin_wrap(c, 0.35)} {gfx3d.skin_wrap(c, 0.12)} {gfx3d.skin_wrap(c, 0.06)}")
+```
+
 ```ail rules=std.gfx3d.88
 use std.gfx3d
 

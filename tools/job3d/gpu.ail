@@ -1389,6 +1389,35 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 changed += 1
     print("materials: {metals_apart} of 65536 pixels differ from the processor's {metals_apart < 2500}")
     print("materials change the picture: {changed > 500}")
+    # And with skin (std.gfx3d.92) on both: light wraps past the edges of
+    # shadows close by, and far away the picture is the materials'.
+    mut worn := made
+    worn[0].finish = 0
+    worn[1].finish = 0
+    game.items = worn
+    game.finishes = [gfx3d.Finish(scatter: 0x804020, near: 0.0, thick: 4.0)]
+    mut skinned := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        skinned = gpu.render(game, 256, 256)?
+    skinned_there := cpu.render(game, 256, 256)?
+    game.finishes = [gfx3d.Finish(scatter: 0x804020, near: 1.0e9, thick: 4.0)]
+    mut distant := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        distant = gpu.render(game, 256, 256)?
+    mut skin_apart := 0
+    mut skin_changed := 0
+    mut far_changed := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(skinned.pixel(x, y), skinned_there.pixel(x, y))
+                skin_apart += 1
+            if skinned.pixel(x, y) != metals.pixel(x, y)
+                skin_changed += 1
+            if distant.pixel(x, y) != metals.pixel(x, y)
+                far_changed += 1
+    print("skin: {skin_apart} of 65536 pixels differ from the processor's {skin_apart < 2500}")
+    print("skin changes the picture close by: {skin_changed > 2000}, and no pixel far away: {far_changed == 0}")
+    game.finishes = []
     # And with puddles (std.gfx3d.82), whose pattern is whole-number work
     # that every renderer does alike.
     game.items = shiny

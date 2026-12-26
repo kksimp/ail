@@ -1,0 +1,122 @@
+## Skin (std.gfx3d.92): a finish's `scatter` lets the light of the sun and
+## the lamps begin past the edge of its shadow, red furthest; far away the
+## surface is the plain material.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn near_to(a float, b float) bool
+    (a - b).abs() < 1.0e-6 * (1.0 + b.abs())
+
+fn part(img image.Image, x int, y int, shift int) int
+    (img.pixel(x, y) >> shift) & 255
+
+## A ball of radius 1.
+fn ball(rings int, around int) gfx3d.Mesh
+    mut positions := [0.0 for _ in 0..0]
+    mut indices := [0 for _ in 0..0]
+    for i in 0..rings + 1
+        lat := float.PI * i.to_float() / rings.to_float()
+        for j in 0..around + 1
+            lon := 2.0 * float.PI * j.to_float() / around.to_float()
+            positions.push(lat.sin() * lon.cos())
+            positions.push(lat.cos())
+            positions.push(lat.sin() * lon.sin())
+    for i in 0..rings
+        for j in 0..around
+            a := i * (around + 1) + j
+            b := a + around + 1
+            indices.push(a)
+            indices.push(a + 1)
+            indices.push(b)
+            indices.push(a + 1)
+            indices.push(b + 1)
+            indices.push(b)
+    gfx3d.Mesh(positions: positions, normals: positions, indices: indices)
+
+## How many pixels differ by more than 2 in a channel.
+fn differing(a image.Image, b image.Image) int
+    mut count := 0
+    for y in 0..a.height
+        for x in 0..a.width
+            for shift in [24, 16, 8]
+                if (part(a, x, y, shift) - part(b, x, y, shift)).abs() > 2
+                    count += 1
+                    break
+    count
+
+fn main() ! render.RenderError
+    # The wrapped cosine: as before with no wrap, light from the edge on
+    # with some, and never more than 1.
+    print("wrap {gfx3d.skin_wrap(0.5, 0.0)} {gfx3d.skin_wrap(-0.2, 0.0)} {gfx3d.skin_wrap(0.0, 0.5)} {gfx3d.skin_wrap(-0.5, 0.5)} {gfx3d.skin_wrap(1.0, 0.5)} {gfx3d.skin_wrap(-0.25, 1.0)}")
+    skin := gfx3d.Finish(scatter: 0x804020, near: 20.0, thick: 2.0)
+    cloth := gfx3d.Finish(near: 10.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.0), gfx3d.v3(0.0, 0.0, 0.0), 40.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0x000000)
+    scene.finishes = [skin, cloth]
+    mut r := render.software()
+    head := r.add_mesh(ball(24, 48))
+    mut one := gfx3d.Instance(mesh: head, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xe0ac8c, rough: 0.6)
+    print("plain: finished {scene.finished(one)}, extras {scene.lit_extras() & gfx3d.EXTRA_FINISH}")
+    one.finish = 0
+    scene.items = [one]
+    print("skin: finished {scene.finished(one)}, extras {scene.lit_extras() & gfx3d.EXTRA_FINISH}, uses {scene.item_uses() & gfx3d.ITEMS_FINISH}")
+    # How far light wraps at a place: all of the scatter close and where
+    # the roughness picture's red is 0, none far away or where red is 0.5.
+    close := scene.scatter_at(one, 0.0, 40.0)
+    print("close {near_to(close.x, 128.0 / 255.0)} {near_to(close.y, 64.0 / 255.0)} {near_to(close.z, 32.0 / 255.0)}")
+    far := scene.scatter_at(one, 0.0, 5.0)
+    masked := scene.scatter_at(one, 0.5, 40.0)
+    between := scene.scatter_at(one, 0.0, 15.0)
+    print("far {far.x} masked {masked.x} between {near_to(between.x, 64.0 / 255.0)}")
+    wide, sunk := gfx3d.skin_in(scene.finishes, one, 0.0, 40.0)
+    _, none_sunk := gfx3d.skin_in(scene.finishes, one, 0.0, 5.0)
+    print("thick {near_to(wide.x, close.x)} {sunk} {none_sunk}")
+    # What the shaders read.
+    block := scene.finish_block()
+    print("block {block.len()} {near_to(block[0], 128.0 / 255.0)} {block[3]} {block[4]} {block[gfx3d.FINISH_FLOATS + 3]} {block[gfx3d.FINISH_FLOATS * 2 + 3]}")
+    print("scale {near_to(scene.detail_scale(1080.0) / 4.0, scene.detail_at(gfx3d.v3(0.0, 0.0, 0.0), 1080.0))}")
+    print("a metre in the map {near_to(gfx3d.sunk_scale(gfx3d.look_at(gfx3d.v3(3.0, 4.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), gfx3d.v3(0.0, 1.0, 0.0))), 1.0)}")
+    # The sun from the right: the plain ball is dark past the edge of its
+    # shadow, skin is lit there, and red most.
+    scene.light = gfx3d.Light(dir: gfx3d.v3(-1.0, 0.0, 0.0), ambient: 0.0, diffuse: 1.0)
+    mut bare := one
+    bare.finish = none
+    scene.items = [bare]
+    plain := r.render(scene, 96, 96)?
+    scene.items = [one]
+    near_by := r.render(scene, 96, 96)?
+    # A little left of the middle, where the ball faces away from the sun.
+    print("plain past the edge {part(plain, 40, 48, 24)} skin lit there {part(near_by, 40, 48, 24) > 20}")
+    print("red furthest {part(near_by, 40, 48, 24) > part(near_by, 40, 48, 16) * 2 and part(near_by, 40, 48, 16) >= part(near_by, 40, 48, 8)}")
+    print("facing the sun about as before {(part(near_by, 84, 48, 24) - part(plain, 84, 48, 24)).abs() <= 6}")
+    # Seen from far, or with less `quality`, skin is the plain material.
+    scene.finishes = [gfx3d.Finish(scatter: 0x804020, near: 2000.0, thick: 2.0), cloth]
+    print("far form: {differing(r.render(scene, 96, 96)?, plain)} pixels differ")
+    scene.finishes = [skin, cloth]
+    scene.quality = 0.05
+    print("low quality: {differing(r.render(scene, 96, 96)?, plain)} pixels differ")
+    scene.quality = 1.0
+    # With shadows the ball's own shadow does not keep the wrapped light
+    # off when the finish is as thick as the ball, and does when it is thin.
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(-1.0, 0.0, 0.0),
+        ambient: 0.0,
+        diffuse: 1.0,
+        shadows: true,
+    )
+    shadowed := r.render(scene, 96, 96)?
+    print("with shadows: {differing(shadowed, near_by)} differ, past the edge as without {(part(shadowed, 40, 48, 24) - part(near_by, 40, 48, 24)).abs() <= 6}")
+    scene.finishes = [gfx3d.Finish(scatter: 0x804020, near: 20.0, thick: 0.0), cloth]
+    thin := r.render(scene, 96, 96)?
+    print("thin: darker past the edge {part(thin, 40, 48, 24) < part(shadowed, 40, 48, 24)}")
+    # A lamp's light wraps too.
+    scene.finishes = [skin, cloth]
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 0.0, diffuse: 0.0, points: [
+        gfx3d.PointLight(at: gfx3d.v3(6.0, 0.0, 0.0), color: 0xffffff, strength: 1.0, reach: 20.0),
+    ])
+    lamp_skin := r.render(scene, 96, 96)?
+    scene.items = [bare]
+    lamp_plain := r.render(scene, 96, 96)?
+    print("lamp: plain {part(lamp_plain, 40, 48, 24)} skin lit {part(lamp_skin, 40, 48, 24) > 10}")

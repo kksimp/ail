@@ -64,7 +64,7 @@ pub error struct MetalError "{self.why}"
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; float4 lots; };
+    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; float4 lots; float4 finish[17]; };
     struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
     struct Skin \{ float4 joints; float4 weights; };
     struct Bent \{ float4 at; float3 n; };
@@ -538,8 +538,48 @@ SHADERS := """
         float through = float((maps >> 4) & 255) / 255.0;
         float sun_facing = -dot(n, in.dir);
         float lambert = max(0.0, sun_facing) + max(0.0, -sun_facing) * through;
+        // Finishes (std.gfx3d.89, gfx3d.finish_of): with one, mat.x is
+        // metal + 2 * (finish + 1) + 32 * (finish_over + 1). `wrap` is how
+        // far light wraps here (std.gfx3d.92, gfx3d.scatter_in): each
+        // finish's scatter by its share of the place, which the roughness
+        // map's red gives (gfx3d.finish_mask), and by how close the place
+        // is: lots.y over the distance is the pixels a metre covers.
+        float metal_held = in.mat.x;
+        float3 wrap = float3(0.0);
+        // How far towards a light the place is moved, for each unit that it
+        // faces away, before the light's shadow map is asked: the `thick`
+        // of each finish that scatters here (gfx3d.skin_in).
+        float sunk = 0.0;
+        if ((fx_set & 131072) != 0 && material && in.mat.x >= 2.0) \{
+            int both = int(in.mat.x * 0.5);
+            metal_held = in.mat.x - 2.0 * float(both);
+            if (f.eye.w > 0.0) \{
+                float pixels = f.lots.y / max(length(f.eye.xyz - in.world), 0.1);
+                float red = (maps & 2) != 0 ? rough_held.r : 0.0;
+                int first = (both & 15) - 1;
+                int over = (both >> 4) - 1;
+                if (first >= 0) \{
+                    float4 one = f.finish[first * 2];
+                    float3 part = one.rgb * (saturate((0.4765 - red) / 0.4765)
+                                             * smoothstep(one.w * 0.5, one.w, pixels));
+                    wrap += part;
+                    if (part.r + part.g + part.b > 0.0) sunk += f.finish[first * 2 + 1].x;
+                }
+                if (over >= 0) \{
+                    float4 one = f.finish[over * 2];
+                    float3 part = one.rgb * (saturate((red - 0.5235) / 0.4765)
+                                             * smoothstep(one.w * 0.5, one.w, pixels));
+                    wrap += part;
+                    if (part.r + part.g + part.b > 0.0) sunk += f.finish[over * 2 + 1].x;
+                }
+            }
+        }
+        float widest = max(wrap.r, max(wrap.g, wrap.b));
+        float sun_strength = length(in.dir);
+        // The sun's light on skin begins past the edge of its shadow.
+        bool wrapped = widest > 0.0 && sun_strength > 0.0 && sun_facing > -widest * sun_strength;
         float share = 1.0;
-        if (f.flags.x > 0.0 && lambert > 0.0) \{
+        if (f.flags.x > 0.0 && (lambert > 0.0 || wrapped)) \{
             // The first square of the map that the place lies in, 8 texels
             // from its edge, else the last (std.gfx3d.43, gfx3d.shadow_slots).
             // The map's first row is at y = 1.
@@ -559,7 +599,10 @@ SHADERS := """
             int4 ends = int4(f.steps[k + 1]);
             int x = int(place.x);
             int y = int(place.y);
-            float deep = in.s.z * f.steps[k + 2].x + f.steps[k + 2].y;
+            // Skin's wrapped light is not kept off by the thing itself:
+            // finish[16].y is a metre towards the light in the map's depth.
+            float sun_away = sun_strength > 0.0 ? min(sun_facing / sun_strength - 0.15, 0.0) : 0.0;
+            float deep = (in.s.z + sun_away * sunk * f.finish[16].y) * f.steps[k + 2].x + f.steps[k + 2].y;
             float near = min(deep, 1.0) - (0.0015 + 0.006 * max(1.0 - lambert, 0.0)) * f.steps[k + 2].z;
             // The 2 by 2 texels around the place: each of the 9 it may
             // touch by how much of it lies within them.
@@ -574,6 +617,11 @@ SHADERS := """
         }
         // A sky's light: less of it from below (std.gfx3d.44).
         lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share);
+        if (wrapped) \{
+            // gfx3d.skin_wrap for each channel, in place of the cosine.
+            float3 round = saturate((sun_facing / sun_strength + wrap) / (1.0 + wrap)) * sun_strength;
+            lit += in.sun * ((round - max(sun_facing, 0.0)) * share);
+        }
         // The surroundings' light from where the surface faces
         // (std.gfx3d.60): extra.x is how much, sky.z their blurriest copy.
         if ((fx_set & 8) != 0 && f.extra.x > 0.0 && f.sky.z >= 0.0) \{
@@ -588,7 +636,7 @@ SHADERS := """
         // roughness as -1 - rough, or -2.5 - rough with kept normals. The
         // map's green scales the roughness, its blue the metal.
         if (material) \{
-            metal = shine;
+            metal = metal_held;
             coarse = (in.mat.y < -2.25 ? -2.5 : -1.0) - in.mat.y;
             if ((maps & 2) != 0) \{
                 float4 held = rough_held;
@@ -653,7 +701,7 @@ SHADERS := """
                 if (far >= reach || far <= 0.0) continue;
                 float3 l = to / far;
                 float facing = dot(n, l);
-                if (facing <= 0.0 && through <= 0.0) continue;
+                if (facing <= -widest && through <= 0.0) continue;
                 float fade = (1.0 - far / reach) * (1.0 - far / reach);
                 if ((fx_set & 32768) != 0) \{
                     // A cone of light (std.gfx3d.86, gfx3d.cone_share).
@@ -692,6 +740,8 @@ SHADERS := """
                         int x = int(st.x * float(side));
                         int y = int(st.y * float(side));
                         float bias = 2.0 * deep / float(side) * (1.0 + 3.0 * (1.0 - saturate(abs(facing)))) + 0.01;
+                        // Skin's wrapped light is not kept off by the thing itself.
+                        bias += min(max(0.15 - facing, 0.0) * sunk, far * 0.9) * deep / far;
                         float near = reach / (reach - 0.05) * (1.0 - 0.05 / max(deep - bias, 0.05));
                         float seen = 0.0;
                         for (int j = -1; j <= 1; j++)
@@ -701,11 +751,18 @@ SHADERS := """
                     }
                 }
                 float3 c = lamp.color.rgb * fade;
-                if (facing <= 0.0) \{
+                if (widest > 0.0) \{
+                    added += c * saturate((facing + wrap) / (1.0 + wrap));
+                    if (facing <= 0.0) \{
+                        added += c * (-facing * through);
+                        continue;
+                    }
+                } else if (facing <= 0.0) \{
                     added += c * (-facing * through);
                     continue;
+                } else \{
+                    added += c * facing;
                 }
-                added += c * facing;
                 if (material) \{
                     float2 both = material_light(rough_a, facing, seen_at, n, l, sight);
                     tinted += c * both.x;
@@ -1531,7 +1588,7 @@ SHADERS := """
     }
     """
 
-FRAME_FLOATS := 236
+FRAME_FLOATS := 304
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
@@ -1569,8 +1626,8 @@ struct Coming
 ## draws any frame correctly, and those a set of pipelines is told apart by.
 ## Cut-outs are not among them: a solid item with no cut-off has its own
 ## pipeline already.
-FX_FULL := 131071
-FX_TOLD := 131071 - 256
+FX_FULL := 262143
+FX_TOLD := 262143 - 256
 
 ## The mesh pipelines whose shader has the code of only the effects in `mask`
 ## (`gfx3d.Scene.lit_extras`), so that a frame without an effect runs none of
@@ -2080,7 +2137,7 @@ fn pipeline(
     covered bool = false,
     whole bool = false,
     veil bool = false,
-    effects int = 131071,
+    effects int = 262143,
 ) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
     vf := msg1(library, "newFunctionWithName:", ns_string(vertex))
@@ -3133,6 +3190,7 @@ fn frame_values(
     vp gfx3d.Mat4? = none,
     eye float = 1.0,
     glass List[float] = [],
+    tall float = 0.0,
 ) List[float]
     mut block := List[float]()
     block.extend((vp else scene.camera.view_proj).m)
@@ -3190,7 +3248,11 @@ fn frame_values(
     # Where the rain's square of the shadow map lies (std.gfx3d.85).
     block.extend(gfx3d.rain_slot(scene.rain_square(), flip: true))
     # Whether the lamps are found by cells (std.gfx3d.87).
-    block.extend([if scene.many() then 1.0 else 0.0, 0.0, 0.0, 0.0])
+    # lots.y: what gives the pixels a metre covers at a distance
+    # (std.gfx3d.89), then the finishes.
+    block.extend([if scene.many() then 1.0 else 0.0, scene.detail_scale(tall), 0.0, 0.0])
+    block.extend(scene.finish_block())
+    block.extend([scene.detail_scale(tall), gfx3d.sunk_scale(lm), 0.0, 0.0])
     block
 
 ## Copies the frame's instance records to a buffer the GPU reads.
@@ -4568,6 +4630,7 @@ fn Metal.run(
                         last: last_copy,
                         vp: shaken,
                         eye: self.eye_used,
+                        tall: h.to_float(),
                     ))
                     enc = self.resume_main(command, pass_desc, resolve, scene, ptr, swap)
                     current = 0
@@ -4648,6 +4711,7 @@ fn Metal.run(
                     last: last_copy,
                     vp: shaken,
                     eye: self.eye_used,
+                    tall: h.to_float(),
                     glass: mirror,
                 ))
                 msg3(enc, "setVertexBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 3)
@@ -4680,13 +4744,23 @@ fn Metal.run(
                 last: last_copy,
                 vp: shaken,
                 eye: self.eye_used,
+                tall: h.to_float(),
             ))
             enc = self.resume_main(command, pass_desc, resolve, scene, ptr, swap)
         if groups.len() > 0
             right, up := scene.camera.axes()
             facing := pool_take(self.spare, 32)
             put_floats(facing, [right.x, right.y, right.z, 0.0, up.x, up.y, up.z, 0.0])
-            put_floats(f, frame_values(scene, lm, swap, 1.0, slots, vp: shaken, eye: self.eye_used))
+            put_floats(f, frame_values(
+                scene,
+                lm,
+                swap,
+                1.0,
+                slots,
+                vp: shaken,
+                eye: self.eye_used,
+                tall: h.to_float(),
+            ))
             msg1(enc, "setDepthStencilState:", self.clear_depth)
             msg1(enc, "setCullMode:", 0)
             msg3(enc, "setVertexBytes:length:atIndex:", address(facing), 32, 1)
