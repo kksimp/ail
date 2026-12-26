@@ -459,6 +459,7 @@ pub fn lit_fragment_words(
     covered bool = false,
     extras int = 0,
     veiled bool = false,
+    fringed bool = false,
 ) List[int]
     mesh_fragment(
         true,
@@ -467,6 +468,7 @@ pub fn lit_fragment_words(
         layered: layered,
         code: code,
         covered: covered,
+        fringed: fringed,
         # A material mirrors what is around it (std.gfx3d.81).
         extras: (if (extras & gfx3d.EXTRA_MATERIAL) != 0 then extras | gfx3d.EXTRA_MIRROR else extras),
         veiled: veiled,
@@ -481,6 +483,7 @@ fn mesh_fragment(
     covered bool = false,
     extras int = 0,
     veiled bool = false,
+    fringed bool = false,
 ) List[int]
     mut m := Module(words: [], next: 1)
     entry := m.id()
@@ -543,7 +546,9 @@ fn mesh_fragment(
             and not veiled
         lamps.cones_at = cones_member(lamps, veiled)
         lamps.many = (extras & gfx3d.EXTRA_MANY) != 0
-        lamps.many_at = lamps.cones_at + (if lamps.cones then 1 else 0)
+        lamps.finishes = (extras & gfx3d.EXTRA_FINISH) != 0
+        lamps.finish_at = lamps.cones_at + (if lamps.cones then 1 else 0)
+        lamps.many_at = lamps.finish_at + (if lamps.finishes then 1 else 0)
         # Rings are in puddles and on water.
         lamps.rings = (extras & gfx3d.EXTRA_RINGS) != 0
             and (extras & gfx3d.EXTRA_WET) != 0
@@ -647,10 +652,15 @@ fn mesh_fragment(
         # A vector for each lamp: `gfx3d.cone_block`.
         m.op(71, [lamps.cones_t, 6, 16])
         m.op(72, [lamps.frame_t, cones_member(lamps, veiled), 35, 1824])
+    if lamps.finishes
+        # Twenty-five vectors of the block: `Scene.finish_block`, and one
+        # with what gives the pixels a metre covers and `gfx3d.sunk_scale`.
+        m.op(71, [lamps.finish_t, 6, 16])
+        m.op(72, [lamps.frame_t, lamps.finish_at, 35, 2336])
     if lamps.many
         # The rest of the block, in fours of floats: `gfx3d.many_block`.
         m.op(71, [lamps.many_t, 6, 16])
-        m.op(72, [lamps.frame_t, lamps.many_at, 35, 2336])
+        m.op(72, [lamps.frame_t, lamps.many_at, 35, 2736])
     if lit
         decorate_lamps(mut m, lamps)
         # The normal and roughness maps: binding 0 of sets 2 and 3.
@@ -750,6 +760,7 @@ fn mesh_fragment(
     mut water := 0
     mut bend := 0
     mut plus := 0
+    mut fin_whole := 0
     if lit
         mat = emit(mut m, 61, b.v4, [lamps.in_mat])
         if veiled
@@ -792,6 +803,22 @@ fn mesh_fragment(
         way := emit(mut m, 169, b.float_t, [flip, lamps.minus, b.one])
         unit = emit(mut m, 142, b.v3, [unit, way])
         shine = emit(mut m, 81, b.float_t, [mat, 0])
+        if lamps.finishes
+            # With finishes mat.x is the shine, or a material's metal,
+            # + 16 * (finish + 1) + 256 * (finish_over + 1)
+            # (gfx3d.finish_code). Floor is 8.
+            fin_whole = emit(mut m, 12, b.float_t, [glsl, 8, emit(
+                mut m,
+                133,
+                b.float_t,
+                [shine, lamps.finc[4]],
+            )])
+            shine = emit(mut m, 131, b.float_t, [shine, emit(
+                mut m,
+                133,
+                b.float_t,
+                [fin_whole, lamps.finc[13]],
+            )])
         # gfx3d.look_code: under -3.75 the gloss of an item with kept
         # normals, as -4 - gloss.
         plain_kept := emit(mut m, 184, d.bool_t, [written, lamps.keptc[1]])
@@ -852,6 +879,27 @@ fn mesh_fragment(
                 b.zero,
                 b.one,
             ])
+        if lamps.finishes
+            red := emit(mut m, 169, b.float_t, [
+                has,
+                emit(mut m, 81, b.float_t, [texel, 0]),
+                b.zero,
+            ])
+            wide, some, thick, shiny, napped, soft_edge := skin_wrap(
+                mut m,
+                b,
+                d,
+                lamps,
+                glsl,
+                fin_whole,
+                red,
+            )
+            lamps.fringe = soft_edge
+            lamps.wrap = wide
+            lamps.wraps = some
+            lamps.sunk = thick
+            lamps.sheen = shiny
+            lamps.nap = napped
         wet = b.zero
         if lamps.cover
             lamps.open = rain_open(mut m, b, d, lamps, glsl)
@@ -1223,15 +1271,49 @@ fn mesh_fragment(
     mut added := lambert
     mut share := b.one
     if shadows
-        share = if lit then stepped(
-            mut m,
-            b,
-            d,
-            lamps,
-            glsl,
-            in_s,
-            lambert,
-        ) else visible(mut m, b, d, glsl, in_s, lambert)
+        if lit and lamps.finishes
+            # Skin's wrapped light (std.gfx3d.92) is not kept off by the
+            # thing itself: the place is nearer the sun by as much as it
+            # faces away. FMin is 37, FMax 40, Length 66.
+            at_map := emit(mut m, 61, b.v4, [in_s])
+            strong := emit(mut m, 12, b.float_t, [
+                glsl,
+                40,
+                emit(mut m, 12, b.float_t, [glsl, 66, dir]),
+                lamps.tiny,
+            ])
+            away := emit(mut m, 12, b.float_t, [
+                glsl,
+                37,
+                emit(mut m, 131, b.float_t, [emit(mut m, 136, b.float_t, [facing, strong]), b.zero]),
+                b.zero,
+            ])
+            tail := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [
+                lamps.frame,
+                lamps.nth[lamps.finish_at],
+                lamps.fini[0],
+            ])])
+            nearer := emit(mut m, 133, b.float_t, [
+                emit(mut m, 133, b.float_t, [away, lamps.sunk]),
+                emit(mut m, 81, b.float_t, [tail, 1]),
+            ])
+            moved := emit(mut m, 80, b.v4, [
+                emit(mut m, 81, b.float_t, [at_map, 0]),
+                emit(mut m, 81, b.float_t, [at_map, 1]),
+                emit(mut m, 129, b.float_t, [emit(mut m, 81, b.float_t, [at_map, 2]), nearer]),
+                emit(mut m, 81, b.float_t, [at_map, 3]),
+            ])
+            share = stepped_at(mut m, b, d, lamps, glsl, moved, lambert, false)
+        else
+            share = if lit then stepped(
+                mut m,
+                b,
+                d,
+                lamps,
+                glsl,
+                in_s,
+                lambert,
+            ) else visible(mut m, b, d, glsl, in_s, lambert)
         if lit
             # Without shadows the map holds nothing: take no notice of it.
             flags := emit(mut m, 65, lamps.u_v4, [lamps.frame, b.c1])
@@ -1239,6 +1321,12 @@ fn mesh_fragment(
             on := emit(mut m, 186, d.bool_t, [y, b.zero])
             share = emit(mut m, 169, b.float_t, [on, share, b.one])
         added = emit(mut m, 133, b.float_t, [lambert, share])
+    if lit and lamps.finishes
+        # Cloth (std.gfx3d.102): what its fibres send to the eye of the
+        # sun's and the lamps' light is taken from what the surface's own
+        # color gets.
+        lamps.kept = sheen_keep(mut m, b, lamps, glsl, unit)
+        added = emit(mut m, 133, b.float_t, [added, lamps.kept])
     sun := emit(mut m, 61, b.v3, [in_sun])
     mut ambient := emit(mut m, 61, b.v3, [in_ambient])
     if lit
@@ -1249,7 +1337,25 @@ fn mesh_fragment(
         up := emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [unit, 1]), lamps.half])
         down := emit(mut m, 131, b.float_t, [lamps.half, up])
         ambient = emit(mut m, 131, b.v3, [ambient, emit(mut m, 142, b.v3, [under, down])])
-    total := emit(mut m, 129, b.v3, [ambient, emit(mut m, 142, b.v3, [sun, added])])
+    mut total := emit(mut m, 129, b.v3, [ambient, emit(mut m, 142, b.v3, [sun, added])])
+    if lit and lamps.finishes
+        # Skin (std.gfx3d.92): the sun's light begins past the edge of its
+        # shadow. `dir` holds the sun's strength as its length.
+        strength := emit(mut m, 12, b.float_t, [glsl, 66, dir])
+        level_at := emit(mut m, 136, b.float_t, [facing, emit(mut m, 12, b.float_t, [
+            glsl,
+            40,
+            strength,
+            lamps.tiny,
+        ])])
+        round := emit(mut m, 142, b.v3, [wrapped(mut m, b, lamps, glsl, level_at), strength])
+        plain := emit(mut m, 12, b.float_t, [glsl, 40, facing, b.zero])
+        more := emit(mut m, 131, b.v3, [round, emit(mut m, 80, b.v3, [plain, plain, plain])])
+        counted := emit(mut m, 142, b.v3, [more, emit(mut m, 133, b.float_t, [
+            emit(mut m, 133, b.float_t, [share, lamps.wraps]),
+            lamps.kept,
+        ])])
+        total = emit(mut m, 129, b.v3, [total, emit(mut m, 133, b.v3, [sun, counted])])
     # OpImageSampleImplicitLod is 87; OpFMul of vectors 133.
     uv := emit(mut m, 61, v2, [in_uv])
     texel := if layered
@@ -1326,6 +1432,7 @@ fn mesh_fragment(
                 b.float_t,
                 [b.one, lamps.mat_metal],
             )])
+
         if mirrors
             left := emit(mut m, 131, b.float_t, [b.one, emit(
                 mut m,
@@ -1552,6 +1659,45 @@ fn mesh_fragment(
                 b.float_t,
                 [cut, inside, b.one],
             )])
+        if fringed and lamps.finishes
+            # The soft edge of a cut-out (std.gfx3d.113): the pixels its
+            # cutoff leaves out, each as see-through as its alpha is under
+            # the cutoff, and the pixels of its edge, of whose samples the
+            # first draw left some (std.gfx3d.47). OpLogicalOr 166,
+            # OpFOrdLessThanEqual 188, OpFOrdGreaterThanEqual 190, OpFwidth
+            # 209; GLSL.std.450 FMin 37, FMax 40.
+            edge_share := emit(mut m, 133, b.float_t, [
+                emit(mut m, 12, b.float_t, [
+                    glsl,
+                    37,
+                    emit(mut m, 136, b.float_t, [alpha, emit(mut m, 12, b.float_t, [
+                        glsl,
+                        40,
+                        cutoff,
+                        lamps.tiny,
+                    ])]),
+                    b.one,
+                ]),
+                lamps.fringe,
+            ])
+            edge_wide := emit(mut m, 12, b.float_t, [
+                glsl,
+                40,
+                emit(mut m, 209, b.float_t, [alpha]),
+                lamps.tiny,
+            ])
+            within := emit(mut m, 129, b.float_t, [
+                emit(mut m, 136, b.float_t, [
+                    emit(mut m, 131, b.float_t, [alpha, cutoff]),
+                    edge_wide,
+                ]),
+                lamps.half,
+            ])
+            hole = emit(mut m, 166, d.bool_t, [
+                emit(mut m, 190, d.bool_t, [within, b.one]),
+                emit(mut m, 188, d.bool_t, [edge_share, b.zero]),
+            ])
+            out = emit(mut m, 80, b.v4, [r, g, bl, edge_share])
         gone := m.id()
         kept := m.id()
         m.op(247, [kept, 0])
@@ -1868,6 +2014,31 @@ struct Lamps
     many_t int = 0
     many_at int = 0
     manyc List[int] = []
+    ## Finishes (std.gfx3d.89): whether the shader reads them, the type of
+    ## their part of the block and which member it is; how far light wraps
+    ## at the fragment (std.gfx3d.92), a vector, and 1.0 where it does at
+    ## all, else 0.0; and 0.4765, 0.5235, 0.1, 0.9, a sixteenth and 16.
+    finishes bool = false
+    finish_t int = 0
+    finish_at int = 0
+    wrap int = 0
+    wraps int = 0
+    finc List[int] = []
+    ## How far towards a light the fragment is moved, for each unit that it
+    ## faces away, before the light's shadow map is asked (gfx3d.skin_in);
+    ## and the whole numbers 24 and 25.
+    sunk int = 0
+    fini List[int] = []
+    ## Cloth's shine at the fragment (std.gfx3d.102, gfx3d.sheen_in): its
+    ## color, a vector, and its nap.
+    sheen int = 0
+    nap int = 0
+    ## What the surface's own color keeps of the sun's and the lamps' light
+    ## under that shine (`sheen_keep`).
+    kept int = 0
+    ## How much of the soft edge of a cut-out is drawn at the fragment
+    ## (std.gfx3d.113), before the picture's alpha counts.
+    fringe int = 0
     cover bool = false
     open int = 0
     cover_t int = 0
@@ -2009,6 +2180,9 @@ fn lamp_ids(mut m Module) Lamps
         cover_t: m.id(),
         cones_t: m.id(),
         many_t: m.id(),
+        finish_t: m.id(),
+        finc: [m.id() for _ in 0..15],
+        fini: [m.id() for _ in 0..2],
         manyc: [m.id() for _ in 0..5],
         coverc: [m.id() for _ in 0..2],
         ringi: [m.id() for _ in 0..8],
@@ -2102,8 +2276,30 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
         # After those: at 1824, a vector for each lamp.
         m.op(28, [l.cones_t, b.v4, l.count])
         members.push(l.cones_t)
+    if l.finishes
+        # After those: at 2336, three vectors for each finish and one more.
+        m.op(43, [b.int_t, l.fini[0], 24])
+        m.op(43, [b.int_t, l.fini[1], 25])
+        m.op(28, [l.finish_t, b.v4, l.fini[1]])
+        members.push(l.finish_t)
+        # gfx3d.finish_mask's 0.4765 and 0.5235, and gfx3d.DETAIL_NEAREST.
+        m.op(43, [b.float_t, l.finc[0], float_bits32(0.5 - gfx3d.FINISH_PLAIN)])
+        m.op(43, [b.float_t, l.finc[1], float_bits32(0.5 + gfx3d.FINISH_PLAIN)])
+        m.op(43, [b.float_t, l.finc[2], float_bits32(gfx3d.DETAIL_NEAREST)])
+        m.op(43, [b.float_t, l.finc[3], float_bits32(0.9)])
+        # One over gfx3d.FINISH_STEP; the step itself is the last.
+        m.op(43, [b.float_t, l.finc[4], float_bits32(1.0 / gfx3d.FINISH_STEP)])
+        m.op(43, [b.float_t, l.finc[13], float_bits32(gfx3d.FINISH_STEP)])
+        # The least the sheen divides by, as the materials' 0.0001.
+        m.op(43, [b.float_t, l.finc[14], float_bits32(0.0001)])
+        # gfx3d.sheen_light's 0.125 and 0.001.
+        m.op(43, [b.float_t, l.finc[5], float_bits32(0.125)])
+        m.op(43, [b.float_t, l.finc[6], float_bits32(0.001)])
+        # gfx3d.sheen_loss's numbers, and sheen_light's 4.
+        for k, v in [0.187, 0.235, -0.092, 1.052, 0.106, 4.0].enumerate()
+            m.op(43, [b.float_t, l.finc[7 + k], float_bits32(v)])
     if l.many
-        # Last: at 2336, as many fours as the buffer holds. OpTypeRuntimeArray
+        # Last: at 2736, as many fours as the buffer holds. OpTypeRuntimeArray
         # is 29.
         m.op(29, [l.many_t, b.v4])
         members.push(l.many_t)
@@ -2373,13 +2569,36 @@ fn lamps_seen(mut m Module, b Base, d Depth, l Lamps, glsl int, world int, unit 
             b.float_t,
             [b.one, facing],
         )])])
-        bias := emit(mut m, 129, b.float_t, [
+        mut bias := emit(mut m, 129, b.float_t, [
             emit(mut m, 133, b.float_t, [
                 emit(mut m, 136, b.float_t, [emit(mut m, 133, b.float_t, [two, far]), side]),
                 slope,
             ]),
             l.lampc[5],
         ])
+        if l.finishes
+            # Skin's wrapped light is not kept off by the thing itself:
+            # nearer the lamp by `sunk` for each unit it faces away, as the
+            # square's depth counts it. FMin is 37.
+            away := emit(mut m, 12, b.float_t, [
+                glsl,
+                40,
+                emit(mut m, 129, b.float_t, [
+                    emit(mut m, 136, b.float_t, [emit(mut m, 148, b.float_t, [unit, v]), long]),
+                    b.zero,
+                ]),
+                b.zero,
+            ])
+            less := emit(mut m, 12, b.float_t, [
+                glsl,
+                37,
+                emit(mut m, 133, b.float_t, [away, l.sunk]),
+                emit(mut m, 133, b.float_t, [long, l.finc[3]]),
+            ])
+            bias = emit(mut m, 129, b.float_t, [bias, emit(mut m, 136, b.float_t, [
+                emit(mut m, 133, b.float_t, [less, far]),
+                long,
+            ])])
         nearer := emit(mut m, 12, b.float_t, [
             glsl,
             40,
@@ -2641,6 +2860,267 @@ fn glass_behind(mut m Module, b Base, d Depth, l Lamps, inside int, gap int, far
 ## (std.gfx3d.85): after the puddles' and the mirrored frame's.
 fn cover_member(l Lamps) int
     9 + (if l.puddles then 1 else 0) + (if l.glassy then 1 else 0)
+
+## `gfx3d.skin_wrap` of the cosine `facing` for each channel of `l.wrap`:
+## `clamp(facing, 0, 1) + ((t + w)^2 / (4 * max(w, tiny)) - max(t, 0))` with
+## `t` the cosine kept within `-w` and `w`. OpFNegate is 127; FClamp 43,
+## FMax 40.
+fn wrapped(mut m Module, b Base, l Lamps, glsl int, facing int) int
+    ones := emit(mut m, 80, b.v3, [b.one, b.one, b.one])
+    none_of := emit(mut m, 80, b.v3, [b.zero, b.zero, b.zero])
+    level := emit(mut m, 80, b.v3, [facing, facing, facing])
+    within := emit(mut m, 12, b.v3, [glsl, 43, level, emit(mut m, 127, b.v3, [l.wrap]), l.wrap])
+    up := emit(mut m, 129, b.v3, [within, l.wrap])
+    four := emit(mut m, 129, b.v3, [l.wrap, l.wrap])
+    under := emit(mut m, 12, b.v3, [
+        glsl,
+        40,
+        emit(mut m, 129, b.v3, [four, four]),
+        emit(mut m, 80, b.v3, [l.tiny, l.tiny, l.tiny]),
+    ])
+    tail := emit(mut m, 131, b.v3, [
+        emit(mut m, 136, b.v3, [emit(mut m, 133, b.v3, [up, up]), under]),
+        emit(mut m, 12, b.v3, [glsl, 40, within, none_of]),
+    ])
+    emit(mut m, 129, b.v3, [emit(mut m, 12, b.v3, [glsl, 43, level, none_of, ones]), tail])
+
+## How far light wraps at the fragment (std.gfx3d.92, gfx3d.scatter_in), a
+## vector, and 1.0 where it does at all, else 0.0. `whole` is the floor of
+## half of mat.x, which holds the item's two finishes, and `red` the
+## roughness map's red there. OpBitwiseAnd 199, OpShiftRightArithmetic 195,
+## OpISub 130, OpSGreaterThanEqual 175, GLSL.std.450 SClamp 45, SmoothStep 49.
+fn skin_wrap(
+    mut m Module,
+    b Base,
+    d Depth,
+    l Lamps,
+    glsl int,
+    whole int,
+    red int,
+)(int, int, int, int, int, int)
+    both := emit(mut m, 110, b.int_t, [whole])
+    first := emit(mut m, 130, b.int_t, [emit(mut m, 199, b.int_t, [both, l.nth[15]]), b.c1])
+    over := emit(mut m, 130, b.int_t, [emit(mut m, 195, b.int_t, [both, b.c4]), b.c1])
+    # gfx3d.finish_mask.
+    low := emit(mut m, 12, b.float_t, [
+        glsl,
+        43,
+        emit(mut m, 136, b.float_t, [emit(mut m, 131, b.float_t, [l.finc[0], red]), l.finc[0]]),
+        b.zero,
+        b.one,
+    ])
+    high := emit(mut m, 12, b.float_t, [
+        glsl,
+        43,
+        emit(mut m, 136, b.float_t, [emit(mut m, 131, b.float_t, [red, l.finc[1]]), l.finc[0]]),
+        b.zero,
+        b.one,
+    ])
+    # The pixels a metre covers here: the ninth vector's x over the distance
+    # from the eye, which is at no place when its w is 0.
+    eye := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c0])])
+    placed := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [eye, 3]), b.zero])
+    away := emit(mut m, 12, b.float_t, [glsl, 66, emit(mut m, 131, b.v3, [
+        emit(mut m, 79, b.v3, [eye, eye, 0, 1, 2]),
+        emit(mut m, 61, b.v3, [l.in_world]),
+    ])])
+    scale := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [
+        l.frame,
+        l.nth[l.finish_at],
+        l.fini[0],
+    ])])
+    pixels := emit(mut m, 136, b.float_t, [emit(mut m, 81, b.float_t, [scale, 0]), emit(
+        mut m,
+        12,
+        b.float_t,
+        [glsl, 40, away, l.finc[2]],
+    )])
+    mut sum := 0
+    mut sunk := b.zero
+    mut sheen := 0
+    mut naps := b.zero
+    mut shares := b.zero
+    mut fringe := b.zero
+    for pass in 0..2
+        which := if pass == 0 then first else over
+        share := if pass == 0 then low else high
+        named := emit(mut m, 175, d.bool_t, [which, b.c0])
+        on := emit(mut m, 167, d.bool_t, [named, placed])
+        slot := emit(mut m, 132, b.int_t, [
+            emit(mut m, 12, b.int_t, [glsl, 45, which, b.c0, l.nth[7]]),
+            l.nth[3],
+        ])
+        one := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, l.nth[l.finish_at], slot])])
+        two := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [
+            l.frame,
+            l.nth[l.finish_at],
+            emit(mut m, 128, b.int_t, [slot, b.c1]),
+        ])])
+        near := emit(mut m, 81, b.float_t, [one, 3])
+        close := emit(mut m, 12, b.float_t, [
+            glsl,
+            49,
+            emit(mut m, 133, b.float_t, [near, l.half]),
+            near,
+            pixels,
+        ])
+        much := emit(mut m, 169, b.float_t, [
+            on,
+            emit(mut m, 133, b.float_t, [share, close]),
+            b.zero,
+        ])
+        if pass == 0
+            # The soft edge of a cut-out (std.gfx3d.113, gfx3d.fringe_share):
+            # the first finish's `fringe` by how close the place is.
+            fringe = emit(mut m, 169, b.float_t, [
+                on,
+                emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [two, 1]), close]),
+                b.zero,
+            ])
+        part := emit(mut m, 142, b.v3, [emit(mut m, 79, b.v3, [one, one, 0, 1, 2]), much])
+        sum = if sum == 0 then part else emit(mut m, 129, b.v3, [sum, part])
+        # Cloth's shine: the finish's sheen by its share, and its nap.
+        three := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [
+            l.frame,
+            l.nth[l.finish_at],
+            emit(mut m, 128, b.int_t, [slot, b.c2]),
+        ])])
+        nap_one := emit(mut m, 81, b.float_t, [three, 3])
+        counted := emit(mut m, 169, b.float_t, [
+            emit(mut m, 186, d.bool_t, [nap_one, b.zero]),
+            much,
+            b.zero,
+        ])
+        shine_part := emit(mut m, 142, b.v3, [
+            emit(mut m, 79, b.v3, [three, three, 0, 1, 2]),
+            counted,
+        ])
+        sheen = if sheen == 0 then shine_part else emit(mut m, 129, b.v3, [sheen, shine_part])
+        naps = emit(mut m, 129, b.float_t, [naps, emit(mut m, 133, b.float_t, [nap_one, counted])])
+        shares = emit(mut m, 129, b.float_t, [shares, counted])
+        # The finish's `thick` where it scatters at all.
+        lit_at := emit(mut m, 186, d.bool_t, [emit(mut m, 148, b.float_t, [part, part]), b.zero])
+        sunk = emit(mut m, 129, b.float_t, [sunk, emit(mut m, 169, b.float_t, [
+            lit_at,
+            emit(mut m, 81, b.float_t, [two, 0]),
+            b.zero,
+        ])])
+    widest := emit(mut m, 12, b.float_t, [glsl, 40, emit(mut m, 81, b.float_t, [sum, 0]), emit(
+        mut m,
+        12,
+        b.float_t,
+        [glsl, 40, emit(mut m, 81, b.float_t, [sum, 1]), emit(mut m, 81, b.float_t, [sum, 2])],
+    )])
+    (sum, emit(mut m, 169, b.float_t, [emit(mut m, 186, d.bool_t, [widest, b.zero]), b.one, b.zero]), sunk, sheen, emit(mut m, 136, b.float_t, [naps, emit(mut m, 12, b.float_t, [glsl, 40, shares, l.tiny])]), fringe)
+
+## What the surface's own color keeps of its light under cloth's shine
+## (std.gfx3d.102): 1 less the largest channel of the sheen times
+## gfx3d.sheen_loss. GLSL.std.450 Sqrt 31, Pow 26, FAbs 4, FMin 37, FMax 40.
+fn sheen_keep(mut m Module, b Base, l Lamps, glsl int, unit int) int
+    world := emit(mut m, 61, b.v3, [l.in_world])
+    eye := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c0])])
+    from := emit(mut m, 142, b.v3, [world, emit(mut m, 81, b.float_t, [eye, 3])])
+    sight := emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 131, b.v3, [
+        emit(mut m, 79, b.v3, [eye, eye, 0, 1, 2]),
+        from,
+    ])])
+    nv := emit(mut m, 12, b.float_t, [
+        glsl,
+        37,
+        emit(mut m, 12, b.float_t, [glsl, 4, emit(mut m, 148, b.float_t, [unit, sight])]),
+        b.one,
+    ])
+    side := emit(mut m, 12, b.float_t, [
+        glsl,
+        40,
+        emit(mut m, 131, b.float_t, [b.one, nv]),
+        l.finc[14],
+    ])
+    q := emit(mut m, 12, b.float_t, [glsl, 31, emit(mut m, 12, b.float_t, [
+        glsl,
+        40,
+        l.nap,
+        b.zero,
+    ])])
+    lead := emit(mut m, 129, b.float_t, [l.finc[7], emit(mut m, 133, b.float_t, [l.finc[8], q])])
+    power := emit(mut m, 129, b.float_t, [emit(mut m, 133, b.float_t, [l.finc[10], q]), l.finc[9]])
+    rest := emit(mut m, 136, b.float_t, [l.finc[11], emit(
+        mut m,
+        12,
+        b.float_t,
+        [glsl, 40, l.nap, b.one],
+    )])
+    loss := emit(mut m, 12, b.float_t, [
+        glsl,
+        37,
+        emit(mut m, 129, b.float_t, [
+            emit(mut m, 133, b.float_t, [lead, emit(mut m, 12, b.float_t, [glsl, 26, side, power])]),
+            rest,
+        ]),
+        b.one,
+    ])
+    most := emit(mut m, 12, b.float_t, [glsl, 40, emit(mut m, 81, b.float_t, [l.sheen, 0]), emit(
+        mut m,
+        12,
+        b.float_t,
+        [
+            glsl,
+            40,
+            emit(mut m, 81, b.float_t, [l.sheen, 1]),
+            emit(mut m, 81, b.float_t, [l.sheen, 2]),
+        ],
+    )])
+    emit(mut m, 131, b.float_t, [b.one, emit(mut m, 133, b.float_t, [most, loss])])
+
+## gfx3d.sheen_light for the fragment's nap: the share of a light from
+## `toward` that cloth's fibres add (std.gfx3d.102). GLSL.std.450 Pow is 26,
+## FAbs 4, FMax 40, Normalize 69.
+fn sheen_share(mut m Module, b Base, l Lamps, glsl int, unit int, toward int, sight int) int
+    halfway := emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 129, b.v3, [toward, sight])])
+    nl := emit(mut m, 12, b.float_t, [
+        glsl,
+        40,
+        emit(mut m, 148, b.float_t, [unit, toward]),
+        b.zero,
+    ])
+    nv := emit(mut m, 12, b.float_t, [
+        glsl,
+        40,
+        emit(mut m, 12, b.float_t, [glsl, 4, emit(mut m, 148, b.float_t, [unit, sight])]),
+        l.finc[14],
+    ])
+    nh := emit(mut m, 148, b.float_t, [unit, halfway])
+    across := emit(mut m, 12, b.float_t, [
+        glsl,
+        40,
+        emit(mut m, 131, b.float_t, [b.one, emit(mut m, 133, b.float_t, [nh, nh])]),
+        l.finc[14],
+    ])
+    spread := emit(mut m, 12, b.float_t, [glsl, 26, across, emit(
+        mut m,
+        133,
+        b.float_t,
+        [l.nap, l.half],
+    )])
+    top := emit(mut m, 133, b.float_t, [
+        emit(mut m, 133, b.float_t, [emit(mut m, 129, b.float_t, [l.sky[5], l.nap]), spread]),
+        emit(mut m, 133, b.float_t, [emit(mut m, 133, b.float_t, [nl, l.finc[5]]), emit(
+            mut m,
+            12,
+            b.float_t,
+            [glsl, 37, emit(mut m, 133, b.float_t, [nl, l.finc[12]]), b.one],
+        )]),
+    ])
+    under := emit(mut m, 12, b.float_t, [
+        glsl,
+        40,
+        emit(mut m, 131, b.float_t, [
+            emit(mut m, 129, b.float_t, [nl, nv]),
+            emit(mut m, 133, b.float_t, [nl, nv]),
+        ]),
+        l.finc[6],
+    ])
+    emit(mut m, 136, b.float_t, [top, under])
 
 ## Which member the lamps' cones are (std.gfx3d.86): the last. A veil's
 ## shader has the veils' part there and none of the three before.
@@ -3348,7 +3828,22 @@ fn lamp_light(
         fade = emit(mut m, 133, b.float_t, [fade, emit(mut m, 133, b.float_t, [within, within])])
     color := emit(mut m, 142, b.v3, [emit(mut m, 79, b.v3, [given, given, 0, 1, 2]), fade])
     sum := emit(mut m, 61, b.v3, [l.added])
-    m.op(62, [l.added, emit(mut m, 129, b.v3, [sum, emit(mut m, 142, b.v3, [color, lit_side])])])
+    mut lit_now := emit(mut m, 142, b.v3, [color, lit_side])
+    if l.finishes
+        # Skin (std.gfx3d.92): the lamp's light begins past the edge of its
+        # shadow; what comes through from behind is added as before.
+        came := emit(mut m, 133, b.float_t, [other_side, through])
+        round := emit(mut m, 129, b.v3, [
+            wrapped(mut m, b, l, glsl, facing),
+            emit(mut m, 80, b.v3, [came, came, came]),
+        ])
+        flat := emit(mut m, 80, b.v3, [lit_side, lit_side, lit_side])
+        chosen := emit(mut m, 129, b.v3, [flat, emit(mut m, 142, b.v3, [
+            emit(mut m, 131, b.v3, [round, flat]),
+            l.wraps,
+        ])])
+        lit_now = emit(mut m, 133, b.v3, [color, chosen])
+    m.op(62, [l.added, emit(mut m, 129, b.v3, [sum, lit_now])])
     halfway := emit(mut m, 129, b.v3, [toward, sight])
     high := highlight(mut m, b, d, l, glsl, unit, halfway, gloss)
     facing_it := emit(mut m, 186, d.bool_t, [facing, b.zero])
@@ -3356,6 +3851,14 @@ fn lamp_light(
     k := emit(mut m, 133, b.float_t, [seen, shine])
     was := emit(mut m, 61, b.v3, [l.mirrored])
     m.op(62, [l.mirrored, emit(mut m, 129, b.v3, [was, emit(mut m, 142, b.v3, [color, k])])])
+    if l.finishes
+        # Cloth's shine (std.gfx3d.102).
+        shine_k := sheen_share(mut m, b, l, glsl, unit, toward, sight)
+        shine_was := emit(mut m, 61, b.v3, [l.mirrored])
+        m.op(62, [l.mirrored, emit(mut m, 129, b.v3, [shine_was, emit(mut m, 133, b.v3, [
+            color,
+            emit(mut m, 142, b.v3, [l.sheen, shine_k]),
+        ])])])
     if l.material
         tint_k, plain_k := material_shares(mut m, b, l, glsl, unit, toward, sight)
         plain_was := emit(mut m, 61, b.v3, [l.mirrored])
@@ -3389,8 +3892,23 @@ fn lamp_light(
     sunny := emit(mut m, 186, d.bool_t, [sun_facing, b.zero])
     k_sun := emit(mut m, 169, b.float_t, [sunny, product, b.zero])
     glint := emit(mut m, 142, b.v3, [sun_color, k_sun])
-    extra := emit(mut m, 133, b.v3, [rgb, emit(mut m, 61, b.v3, [l.added])])
+    mut from_lamps := emit(mut m, 61, b.v3, [l.added])
+    if l.finishes
+        from_lamps = emit(mut m, 142, b.v3, [from_lamps, l.kept])
+    extra := emit(mut m, 133, b.v3, [rgb, from_lamps])
     mut mirror := emit(mut m, 129, b.v3, [emit(mut m, 61, b.v3, [l.mirrored]), glint])
+    if l.finishes
+        # Cloth's shine in the sun (std.gfx3d.102), as shadowed as its light.
+        shine_k := sheen_share(mut m, b, l, glsl, unit, emit(mut m, 127, b.v3, [sun]), sight)
+        mirror = emit(mut m, 129, b.v3, [mirror, emit(mut m, 133, b.v3, [sun_color, emit(
+            mut m,
+            142,
+            b.v3,
+            [l.sheen, emit(mut m, 133, b.float_t, [
+                emit(mut m, 133, b.float_t, [strength, share]),
+                shine_k,
+            ])],
+        )])])
     if l.material
         # The sun's highlight on a material, as shadowed as its light.
         tint_k, plain_k := material_shares(
