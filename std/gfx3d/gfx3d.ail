@@ -6280,6 +6280,9 @@ pub fn sky_faces(sky Sky, size int = 128) List[image.Image] ! image.ImageError
 ## same square.
 pub GRASS_TILE := 8.0
 
+## The most fields of grass in a scene; more are not drawn.
+pub GRASS_FIELDS := 32
+
 ## The most blades in one square.
 pub GRASS_MOST := 65536
 
@@ -6336,8 +6339,12 @@ pub fn ground(heights List[float], across int, size float, cover image.Image? = 
             if img := cover
                 px0 := (tx.to_float() * GRASS_TILE / size * img.width.to_float()).floor().to_int()
                 pz0 := (tz.to_float() * GRASS_TILE / size * img.height.to_float()).floor().to_int()
-                px1 := ((tx + 1).to_float() * GRASS_TILE / size * img.width.to_float()).ceil().to_int()
-                pz1 := ((tz + 1).to_float() * GRASS_TILE / size * img.height.to_float()).ceil().to_int()
+                px1 := ((tx + 1).to_float() * GRASS_TILE / size * img.width.to_float())
+                    .ceil()
+                    .to_int()
+                pz1 := ((tz + 1).to_float() * GRASS_TILE / size * img.height.to_float())
+                    .ceil()
+                    .to_int()
                 mut found := false
                 for z in pz0.min(img.height - 1)..pz1.min(img.height)
                     for x in px0.min(img.width - 1)..px1.min(img.width)
@@ -6383,12 +6390,7 @@ pub fn Ground.cover_at(self, x float, z float)(float, float, float, float)
     px := (x / self.size * img.width.to_float()).floor().to_int().max(0).min(img.width - 1)
     pz := (z / self.size * img.height.to_float()).floor().to_int().max(0).min(img.height - 1)
     at := (pz * img.width + px) * 4
-    (
-        img.pixels[at].to_int().to_float() / 255.0,
-        img.pixels[at + 1].to_int().to_float() / 255.0,
-        img.pixels[at + 2].to_int().to_float() / 255.0,
-        img.pixels[at + 3].to_int().to_float() / 255.0,
-    )
+    (img.pixels[at].to_int().to_float() / 255.0, img.pixels[at + 1].to_int().to_float() / 255.0, img.pixels[at + 2].to_int().to_float() / 255.0, img.pixels[at + 3].to_int().to_float() / 255.0)
 
 ## A field of grass (std.gfx3d.95): blades made by the renderer over the
 ## ground `ground`, a handle from `renderer.add_ground`, whose corner of least
@@ -6484,7 +6486,15 @@ fn grass_rgb(color int, linear bool) Vec3
 ## Blade `i` of square `tx`, `tz` of `field` on `ground` (std.gfx3d.95), or
 ## `none` when it is not drawn: thinned away, past `reach`, or where nothing
 ## grows. `shadow` is the share of the sun's light that reaches its root.
-pub fn Scene.grass_blade(self, field Grass, ground Ground, tx int, tz int, i int, shadow float = 1.0) Blade?
+pub fn Scene.grass_blade(
+    self,
+    field Grass,
+    ground Ground,
+    tx int,
+    tz int,
+    i int,
+    shadow float = 1.0,
+) Blade?
     seed := grass_seed(tx, tz)
     u, v := grass_place(seed, i)
     x := (tx.to_float() + u.to_float() / 65536.0) * GRASS_TILE
@@ -6625,7 +6635,7 @@ pub fn Scene.grass_tiles(self, grounds List[Ground]) List[GrassTile]
         return out
     eye := self.camera.eye()
     for f, field in self.grass.enumerate()
-        if field.ground < 0 or field.ground >= grounds.len()
+        if f >= GRASS_FIELDS or field.ground < 0 or field.ground >= grounds.len()
             continue
         ground := grounds[field.ground]
         blades := field.blades()
@@ -6729,7 +6739,8 @@ pub fn Scene.grass_block(
     seen Mat4,
     eye float = 1.0,
 ) List[float]
-    mut out := [0.0 for _ in 0..GRASS_FRAME_FLOATS + self.grass.len() * GRASS_FIELD_FLOATS]
+    fields := self.grass.len().min(GRASS_FIELDS)
+    mut out := [0.0 for _ in 0..GRASS_FRAME_FLOATS + fields * GRASS_FIELD_FLOATS]
     for i in 0..16
         out[i] = seen.m[i]
     if from := self.camera.eye()
@@ -6779,6 +6790,8 @@ pub fn Scene.grass_block(
     linear := self.grade != none
     for f, field in self.grass.enumerate()
         o := GRASS_FRAME_FLOATS + f * GRASS_FIELD_FLOATS
+        if f >= fields
+            break
         if field.ground < 0 or field.ground >= grounds.len()
             continue
         ground := grounds[field.ground]
