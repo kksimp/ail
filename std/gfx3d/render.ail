@@ -6,12 +6,14 @@
 ##     cube := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
 ##     img := r.render(scene, 640, 480)?
 
+use std.env
 use std.gfx3d
 use std.gfx3d.metal
 use std.gfx3d.probes
 use std.gfx3d.soft
 use std.gfx3d.vulkan
 use std.image
+use std.io
 use std.mem
 use std.time
 
@@ -67,6 +69,11 @@ pub struct Renderer
     ## The handles of meshes that still hold the bytes `gfx3d.prepared` wrote
     ## (std.gfx3d.75): dropped once the GPU has them.
     waiting List[int] = []
+    ## Whether to say which effects a frame waited for (`tell_late`), and what
+    ## was said so far.
+    late_warn bool = false
+    prepared bool = false
+    late_told List[str] = []
     ## Why `open` did not take the GPU, empty when it did or was not asked to.
     no_gpu str = ""
     ## The grounds grass stands on, by handle (std.gfx3d.95).
@@ -96,6 +103,8 @@ pub fn Renderer.refused(self) str
 
 ## The GPU, or an error that says why there is none.
 pub fn open_gpu() Renderer ! RenderError
+    # Read here, as drawing itself reads no environment (eff.cap.1).
+    late := (env.get("AIL_3D_LATE_WARN") else "") == "1"
     if fs.exists("/System/Library/CoreServices/SystemVersion.plist")
         made := metal.open() else err
             return RenderError(why: err.why)
@@ -106,10 +115,19 @@ pub fn open_gpu() Renderer ! RenderError
             gpu: made,
             vk: none,
             last: none,
+            late_warn: late,
         )
     other := vulkan.open() else err
         return RenderError(why: err.why)
-    Renderer(meshes: [], textures: [], gone: Map[int, bool](), gpu: none, vk: other, last: none)
+    Renderer(
+        meshes: [],
+        textures: [],
+        gone: Map[int, bool](),
+        gpu: none,
+        vk: other,
+        last: none,
+        late_warn: late,
+    )
 
 ## Whether items in view that stand wholly behind a solid box
 ## (`Mesh.solid`) are left out of the picture (std.gfx3d.78): on at first, and
@@ -316,9 +334,13 @@ pub fn Renderer.add_environment(mut self, faces List[image.Image]) int
 ## of effects it uses, so that no frame of a game waits for them
 ## (std.gfx3d.63). The items count by their kinds: give it one of each kind
 ## in play (a cut-out, a material, a posed mesh, particles). A game calls it
-## while loading, once for each set of effects it will turn on.
+## while loading, once for each set of effects it will turn on. After the
+## first call, with `AIL_3D_LATE_WARN=1` in the environment when the renderer
+## was opened, a later frame that had to make a pipeline says so on standard
+## error, once for each such set.
 pub fn Renderer.prepare(mut self, scene gfx3d.Scene, w int, h int) ! RenderError
     requires w > 0 and h > 0
+    self.prepared = true
     if found := self.vk
         mut other := found
         other.prepare(scene, w, h) else err
@@ -332,6 +354,78 @@ pub fn Renderer.prepare(mut self, scene gfx3d.Scene, w int, h int) ! RenderError
             self.gpu = device
             return RenderError(why: err.why)
         self.gpu = device
+
+## How many pipelines there are before a frame, or -1 when nobody asked to be
+## told of late ones.
+fn Renderer.late_from(self) int
+    if not self.late_warn or not self.prepared
+        return -1
+    made, _ := self.pipelines_made()
+    made
+
+## Names on standard error what a scene given to `prepare` lacked, when the
+## frame of `scene` had to make a pipeline: `since` is `late_from` before it.
+fn Renderer.tell_late(mut self, scene gfx3d.Scene, since int)
+    if since < 0
+        return
+    made, _ := self.pipelines_made()
+    if made == since
+        return
+    asked := asks(scene)
+    if self.late_told.contains(asked)
+        return
+    self.late_told.push(asked)
+    io.eprint("std.gfx3d.63: a frame waited for a pipeline ({made - since} made); give `prepare` a scene with all of: {asked}")
+
+## The effects by the bits of `Scene.lit_extras`, from the first.
+LATE_NAMES := [
+    "shadows from lamps",
+    "patches",
+    "a sky with surroundings",
+    "bounced light",
+    "colour grading",
+    "fog",
+    "shadow steps",
+    "mirrored surroundings",
+    "cut-outs",
+    "wetness",
+    "a material",
+    "puddles",
+    "rain rings",
+    "the mirrored frame",
+    "a roof against rain",
+    "a cone lamp",
+    "many lamps",
+]
+
+## What of `scene` needs pipelines of its own, in words.
+fn asks(scene gfx3d.Scene) str
+    mask := scene.lit_extras()
+    mut out := List[str]()
+    for i, name in LATE_NAMES.enumerate()
+        if ((mask >> i) & 1) != 0
+            out.push(name)
+    if scene.light.shadows
+        out.push("sun shadows")
+    if scene.items.any(|item| item.pose.len() > 0)
+        out.push("a posed mesh")
+    if scene.items.any(|item| item.shader != none)
+        out.push("a shader of the game's own")
+    if scene.items.any(|item| item.veil != none)
+        out.push("a veil")
+    if scene.particles.len() > 0
+        out.push("particles")
+    if scene.focus != none
+        out.push("depth of field")
+    if scene.smoothing != none
+        out.push("smoothing")
+    if scene.motion != none
+        out.push("motion blur")
+    if scene.look != none
+        out.push("a look")
+    if out.len() == 0
+        return "its items"
+    out.join(", ")
 
 ## How many pipelines the GPU's driver was asked for so far in this program,
 ## and the milliseconds that took, added up (`prepare` makes several at once on
@@ -962,6 +1056,7 @@ fn Renderer.draw_to(mut self, scene_shown gfx3d.Scene, w int, h int, dst *u8) ! 
     mut why := ""
     mut failed := false
     mut drawn := false
+    since := self.late_from()
     if gpu := self.gpu
         mut device := gpu
         device.draw(self.meshes, self.textures, scene_shown, w, h, dst) else err
@@ -983,6 +1078,7 @@ fn Renderer.draw_to(mut self, scene_shown gfx3d.Scene, w int, h int, dst *u8) ! 
         return RenderError(why: why)
     if drawn
         self.settle()
+        self.tell_late(scene_shown, since)
         return
     # In two blocks: a byte at a time was 8 MB of checked reads for a full HD picture.
     held := bytes.from_list(self.rasterize(scene_shown, w, h))
@@ -1041,6 +1137,7 @@ pub fn Renderer.set_overlay(self, src *u8)
 
 ## Presents `scene_shown`, which is `Renderer.live` of the scene asked for.
 fn Renderer.show(mut self, scene_shown gfx3d.Scene) ! RenderError
+    since := self.late_from()
     mut why := ""
     mut failed := false
     if found := self.vk
@@ -1054,6 +1151,7 @@ fn Renderer.show(mut self, scene_shown gfx3d.Scene) ! RenderError
     if failed
         return RenderError(why: why)
     self.settle()
+    self.tell_late(scene_shown, since)
 
 ## Draws `scene` into the attached window, with no copy through the program.
 pub fn Renderer.present(mut self, scene gfx3d.Scene) ! RenderError
@@ -1120,6 +1218,7 @@ fn Renderer.share(
     target metal.Shared,
     ahead bool,
 ) ! RenderError
+    since := self.late_from()
     mut why := ""
     mut failed := false
     if gpu := self.gpu
@@ -1140,6 +1239,7 @@ fn Renderer.share(
     if failed
         return RenderError(why: why)
     self.settle()
+    self.tell_late(scene_shown, since)
 
 ## `scene` as a `w` by `h` picture.
 pub fn Renderer.render(mut self, scene gfx3d.Scene, w int, h int) image.Image ! RenderError
