@@ -8,6 +8,7 @@
 
 use std.gfx3d
 use std.gfx3d.metal
+use std.gfx3d.probes
 use std.gfx3d.soft
 use std.gfx3d.vulkan
 use std.image
@@ -56,6 +57,8 @@ pub struct Renderer
     glass_depth List[float] = []
     glass_w int = 0
     glass_vp gfx3d.Mat4? = none
+    ## Probes of `add_probes` (std.gfx3d.94).
+    held_probes List[probes.Probes] = []
     ## What the software renderer's eye has come to (std.gfx3d.77).
     eye float = 1.0
     ## The handles of meshes that still hold the bytes `gfx3d.prepared` wrote
@@ -662,11 +665,42 @@ fn Renderer.clean(self, mut shown gfx3d.Scene)
 pub fn Renderer.timings(self) gfx3d.Timings?
     self.last
 
+## Keeps a copy of `made` for frames to be lit by; `Scene.probes` names them by
+## the handle (std.gfx3d.94).
+pub fn Renderer.add_probes(mut self, made probes.Probes) int
+    self.held_probes.push(made)
+    self.card_probes(self.held_probes.len() - 1)
+    self.held_probes.len() - 1
+
+## Replaces the probes of `handle`, after they were filled or settled further.
+pub fn Renderer.update_probes(mut self, handle int, made probes.Probes) ! RenderError
+    if handle < 0 or handle >= self.held_probes.len()
+        return RenderError(why: "std.gfx3d.94: no probes have this handle")
+    self.held_probes[handle] = made
+    self.card_probes(handle)
+
+## Hands the probes of `handle` to the graphics card, where there is one.
+fn Renderer.card_probes(mut self, handle int)
+    if found := self.gpu
+        mut device := found
+        w, h, d, texels := self.held_probes[handle].sampled()
+        device.hold_probes(handle, self.held_probes[handle].packed(), (w, h, d), texels)
+        self.gpu = device
+    if found := self.vk
+        mut other := found
+        w, h, d, texels := self.held_probes[handle].sampled()
+        other.hold_probes(handle, self.held_probes[handle].packed(), (w, h, d), texels)
+        self.vk = other
+
 ## The CPU rasteriser's picture of `scene`, timed and counted: it draws what the
 ## camera can see.
 fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
     start := time.mono_ns()
     mut px := List[u8]()
+    mut probed := List[probes.Probes]()
+    if handle := scene.probes
+        if handle >= 0 and handle < self.held_probes.len()
+            probed = [self.held_probes[handle]]
     adapt := scene.adapting()
     mut eye := 1.0
     if how := adapt
@@ -690,6 +724,7 @@ fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
             textures: self.textures,
             shaders: self.shaders,
             eye: eye,
+            probed: probed,
         )
     else
         if how := scene.smoothing
@@ -710,6 +745,7 @@ fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
             glass: mirror,
             glass_px: self.glass,
             glass_depth: self.glass_depth,
+            probed: probed,
         )
         if scene.mirror_frame != none
             self.glass = now
