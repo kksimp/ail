@@ -495,6 +495,35 @@ struct Beams
 ## its picture of depths.
 ## What colour grading keeps (std.gfx3d.76): the pass and pipeline that draw
 ## the graded frame into a picture of its own, which is then copied back.
+## What enlarging and sharpening the finished frame keep (std.gfx3d.99), for
+## the sizes they were last used at.
+struct Enlarging
+    ## The passes that write the enlarged picture (left to be read) and the
+    ## sharpened one (left to be copied from), and the one that draws a
+    ## window's overlay on that.
+    pass int
+    last_pass int
+    over_pass int
+    layout int
+    enlarge_pipeline int
+    sharpen_pipeline int
+    overlay_pipeline int
+    ## The size written and the frame's own.
+    w int
+    h int
+    sw int
+    sh int
+    ## The view of the frame the sets were made for.
+    seen int
+    ## The enlarged picture and the sharpened one: image, memory and view of
+    ## each.
+    pictures List[int]
+    frames List[int]
+    pool int
+    sets List[int]
+    ## The sharpened picture is read back from here.
+    readback Block
+
 struct Looking
     pass int
     layout int
@@ -715,6 +744,10 @@ pub struct Vulkan
     meter_eye float = 1.0
     ## Colour grading (std.gfx3d.76), for the size it was last used at.
     looking Looking? = none
+    ## Enlarging and sharpening (std.gfx3d.99), and how many times smaller
+    ## each way than its window a presented frame is drawn.
+    enlarging Enlarging? = none
+    upscale float = 1.0
     ## What depth of field keeps (std.gfx3d.79), as colour grading does.
     focusing Looking? = none
     ## What motion blur made (std.gfx3d.80), and the camera matrix of the last
@@ -1932,6 +1965,9 @@ fn Vulkan.drop_target(mut self)
     if held := self.looking
         if held.seen == t.views[1]
             self.drop_looking()
+    if held := self.enlarging
+        if held.seen == t.views[1]
+            self.drop_enlarging()
     if held := self.focusing
         if held.seen == t.views[1]
             self.drop_focusing()
@@ -4423,10 +4459,16 @@ pub fn Vulkan.draw(
     w int,
     h int,
     dst *u8,
+    out_w int = 0,
+    out_h int = 0,
 ) ! VulkanError
     # Not a `requires`: the native backend can't report one on a function taking a pointer.
     if w <= 0 or h <= 0
         return VulkanError(why: "a picture needs a positive size")
+    # The size `dst` takes: the frame's own, or a larger one it is enlarged
+    # to (std.gfx3d.99).
+    ow := if out_w > 0 then out_w else w
+    oh := if out_h > 0 then out_h else h
     self.marks.clear()
     self.mark()
     meshes_before := self.loaded.len()
@@ -4499,9 +4541,20 @@ pub fn Vulkan.draw(
     self.motion_frame(scene, target, post, false)?
     self.meter_frame(scene, target)?
     self.look_frame(scene, target, false)?
+    last := self.enlarge_frame(scene, target, ow, oh, false)?
+    mut from_map := target.readback.map
+    mut from_image := target.images[1]
+    mut to_buffer := target.readback.buffer
+    if last != 0
+        if kept := self.enlarging
+            from_map = kept.readback.map
+            from_image = last
+            to_buffer = kept.readback.buffer
+            u32_at(region, 44, ow)
+            u32_at(region, 48, oh)
     self.mark()
     unsafe
-        vkCmdCopyImageToBuffer(cb, target.images[1], 6, target.readback.buffer, 1, region)
+        vkCmdCopyImageToBuffer(cb, from_image, 6, to_buffer, 1, region)
         # Stages: transfer 0x1000, host 0x4000.
         vkCmdPipelineBarrier(cb, 0x1000, 0x4000, 0, 1, barrier, 0, 0, 0, 0)
         self.stamp(4)
@@ -4521,7 +4574,7 @@ pub fn Vulkan.draw(
         io.eprint("std.gfx3d clocks, ms: sizing and loading {ms(start, c0)}, passes {ms(c0, c1)}, places and light {ms(c1, c2)}, plan {ms(c2, c3)}, lamps and shadow map {ms(c3, c4)}, recording {ms(c4, prepared)}, handed over until done {ms(prepared, c5)}, reading the clocks {ms(c5, copying)}, gpu {times.gpu_ms else 0.0:.2} of it the shadow map {times.shadows_ms else 0.0:.2}")
     unsafe
         # In one call: a loop of pointer writes took 16 ms for 1280 by 800.
-        _ := memmove(address(dst), target.readback.map, w * h * 4)
+        _ := memmove(address(dst), from_map, (if last != 0 then ow * oh else w * h) * 4)
     if copy := times.copy_ms
         times.copy_ms = copy + (time.mono_ns() - copying).to_float() / 1000000.0
     self.timings = times
@@ -5875,6 +5928,209 @@ fn Vulkan.look_frame(mut self, scene gfx3d.Scene, target Target, over bool) ! Vu
     for r in [blit, flat, viewport, scissor, push, sets]
         release(r)
 
+# ---- Enlarging and sharpening (std.gfx3d.99) ----
+
+## Has `present` draw each frame `factor` times smaller each way than the
+## window, from 1 to 4, and enlarge it (std.gfx3d.99).
+pub fn Vulkan.set_upscale(mut self, factor float)
+    self.upscale = factor.max(1.0).min(4.0)
+
+## Lets go of what enlarging made for the frame's size.
+fn Vulkan.drop_enlarging(mut self)
+    mut made := self.enlarging else return
+    if made.w == 0
+        return
+    unsafe
+        for frame in made.frames
+            vkDestroyFramebuffer(self.device, frame, 0)
+        vkDestroyDescriptorPool(self.device, made.pool, 0)
+        for k in [0, 3]
+            vkDestroyImageView(self.device, made.pictures[k + 2], 0)
+            vkDestroyImage(self.device, made.pictures[k], 0)
+            vkFreeMemory(self.device, made.pictures[k + 1], 0)
+        vkDestroyBuffer(self.device, made.readback.buffer, 0)
+        vkFreeMemory(self.device, made.readback.memory, 0)
+    made.w = 0
+    made.h = 0
+    self.enlarging = made
+
+## What enlarging `target` to `w` by `h` and sharpening it need, made anew
+## when a size changes.
+fn Vulkan.enlarged(mut self, target Target, w int, h int) Enlarging ! VulkanError
+    mut made := Enlarging(
+        pass: 0,
+        last_pass: 0,
+        over_pass: 0,
+        layout: 0,
+        enlarge_pipeline: 0,
+        sharpen_pipeline: 0,
+        overlay_pipeline: 0,
+        w: 0,
+        h: 0,
+        sw: 0,
+        sh: 0,
+        seen: 0,
+        pictures: [],
+        frames: [],
+        pool: 0,
+        sets: [],
+        readback: Block(buffer: 0, memory: 0, map: 0),
+    )
+    if held := self.enlarging
+        if held.w == w
+            and held.h == h
+            and held.sw == target.w
+            and held.sh == target.h
+            and held.seen == target.views[1]
+            return held
+        made = held
+    else
+        made.pass = make_flat_pass(self.device, 37, 1, -1, 5)?
+        made.last_pass = make_flat_pass(self.device, 37, 1, -1, 6)?
+        made.over_pass = make_flat_pass(self.device, 37, 1, 6, 6)?
+        push_range := rec(12)
+        u32_at(push_range, 0, 0x11)
+        u32_at(push_range, 8, 128)
+        layouts := rec(8)
+        i64_at(layouts, 0, self.texture_layout)
+        a := info(30, 48)
+        u32_at(a, 20, 1)
+        i64_at(a, 24, layouts)
+        u32_at(a, 32, 1)
+        i64_at(a, 40, push_range)
+        cell := rec(8)
+        unsafe
+            check(vkCreatePipelineLayout(self.device, a, 0, cell), "vkCreatePipelineLayout")?
+        made.layout = take(cell)
+        release(push_range)
+        release(layouts)
+        release(a)
+        made.enlarge_pipeline = make_flat_pipeline(
+            self.device,
+            made.layout,
+            made.pass,
+            spirv.enlarge_fragment_words(),
+            1,
+            0,
+        )?
+        made.sharpen_pipeline = make_flat_pipeline(
+            self.device,
+            made.layout,
+            made.last_pass,
+            spirv.sharpen_fragment_words(),
+            1,
+            0,
+        )?
+    self.enlarging = made
+    self.drop_enlarging()
+    # Usage: transfer source 1, sampled 4, color attachment 0x10.
+    one, one_memory, one_view := self.image(w, h, 37, 1, 0x14, 1)?
+    two, two_memory, two_view := self.image(w, h, 37, 1, 0x11, 1)?
+    made.pictures = [one, one_memory, one_view, two, two_memory, two_view]
+    made.frames = [
+        self.flat_frame(made.pass, one_view, w, h)?,
+        self.flat_frame(made.last_pass, two_view, w, h)?,
+        self.flat_frame(made.over_pass, two_view, w, h)?,
+    ]
+    pool, sets := self.reading_sets([target.views[1], one_view, one_view])?
+    made.pool = pool
+    made.sets = sets
+    made.readback = block(self.device, self.physical, w * h * 4, 2, read: true)?
+    made.seen = target.views[1]
+    made.w = w
+    made.h = h
+    made.sw = target.w
+    made.sh = target.h
+    self.enlarging = made
+    made
+
+## After every other pass over the frame: enlarges it to `w` by `h` where
+## that is another size and sharpens it (std.gfx3d.99), then with `over` draws
+## the window's overlay on the result at that size. The image to copy from
+## (layout 6), or 0 when the frame is neither enlarged nor sharpened.
+fn Vulkan.enlarge_frame(
+    mut self,
+    scene gfx3d.Scene,
+    target Target,
+    w int,
+    h int,
+    over bool,
+) int ! VulkanError
+    larger := w != target.w or h != target.h
+    sharpen := scene.sharpen_now(larger)
+    if not larger and sharpen <= 0.0
+        return 0
+    mut made := self.enlarged(target, w, h)?
+    cb := self.command
+    frame := target.images[1]
+    flat := info(43, 64)
+    u32_at(flat, 40, w)
+    u32_at(flat, 44, h)
+    viewport := rec(24)
+    f32_at(viewport, 8, w.to_float())
+    f32_at(viewport, 12, h.to_float())
+    f32_at(viewport, 20, 1.0)
+    scissor := rec(16)
+    u32_at(scissor, 8, w)
+    u32_at(scissor, 12, h)
+    push := rec(128)
+    f32_at(push, 0, target.w.to_float())
+    f32_at(push, 4, target.h.to_float())
+    f32_at(push, 8, w.to_float())
+    f32_at(push, 12, h.to_float())
+    f32_at(push, 16, sharpen)
+    sets := rec(8)
+    # Layouts: shader read 5, transfer source 6. Access: shader read 0x20,
+    # transfer read 0x800. Stages: fragment shader 0x80, transfer 0x1000.
+    self.transition(frame, 6, 5, 0x800, 0x20, 0x1000, 0x80)
+    unsafe
+        vkCmdSetViewport(cb, 0, 1, viewport)
+        vkCmdSetScissor(cb, 0, 1, scissor)
+        if larger
+            i64_at(sets, 0, made.sets[0])
+            i64_at(flat, 16, made.pass)
+            i64_at(flat, 24, made.frames[0])
+            vkCmdBeginRenderPass(cb, flat, 0)
+            vkCmdBindPipeline(cb, 0, made.enlarge_pipeline)
+            vkCmdBindDescriptorSets(cb, 0, made.layout, 0, 1, sets, 0, 0)
+            vkCmdPushConstants(cb, made.layout, 0x11, 0, 128, push)
+            vkCmdDraw(cb, 3, 1, 0, 0)
+            vkCmdEndRenderPass(cb)
+            # The sharpener reads the enlarged picture, which has the size
+            # written.
+            f32_at(push, 0, w.to_float())
+            f32_at(push, 4, h.to_float())
+        i64_at(sets, 0, made.sets[(if larger then 1 else 0)])
+        i64_at(flat, 16, made.last_pass)
+        i64_at(flat, 24, made.frames[1])
+        vkCmdBeginRenderPass(cb, flat, 0)
+        vkCmdBindPipeline(cb, 0, made.sharpen_pipeline)
+        vkCmdBindDescriptorSets(cb, 0, made.layout, 0, 1, sets, 0, 0)
+        vkCmdPushConstants(cb, made.layout, 0x11, 0, 128, push)
+        vkCmdDraw(cb, 3, 1, 0, 0)
+        vkCmdEndRenderPass(cb)
+    self.transition(frame, 5, 6, 0x20, 0x800, 0x80, 0x1000)
+    if over
+        if win := self.window
+            if made.overlay_pipeline == 0
+                made.overlay_pipeline = make_overlay_pipeline(
+                    self.device,
+                    win.layout,
+                    made.over_pass,
+                    one_sample: true,
+                )?
+                self.enlarging = made
+            unsafe
+                i64_at(flat, 16, made.over_pass)
+                i64_at(flat, 24, made.frames[2])
+                vkCmdBeginRenderPass(cb, flat, 0)
+            self.record_overlay(w, flat: true, pipeline: made.overlay_pipeline)
+            unsafe
+                vkCmdEndRenderPass(cb)
+    for r in [flat, viewport, scissor, push, sets]
+        release(r)
+    made.pictures[3]
+
 # ---- Depth of field (std.gfx3d.79) ----
 
 ## Lets go of what depth of field made for the frame's size, or with `moving`
@@ -6559,14 +6815,15 @@ pub fn Vulkan.set_overlay(self, src *u8)
     unsafe
         _ := memmove(win.overlay.map, address(src), win.w * win.h * 4)
 
-fn Vulkan.record_overlay(self, width int, flat bool = false)
+fn Vulkan.record_overlay(self, width int, flat bool = false, pipeline int = 0)
     win := self.window else return
+    chosen := if pipeline != 0 then pipeline elif flat then win.flat_pipeline else win.pipeline
     sets := rec(8)
     i64_at(sets, 0, win.set)
     push := rec(8)
     u32_at(push, 0, width)
     unsafe
-        vkCmdBindPipeline(self.command, 0, if flat then win.flat_pipeline else win.pipeline)
+        vkCmdBindPipeline(self.command, 0, chosen)
         vkCmdBindDescriptorSets(self.command, 0, win.layout, 0, 1, sets, 0, 0)
         vkCmdPushConstants(self.command, win.layout, 0x10, 0, 4, push)
         vkCmdDraw(self.command, 3, 1, 0, 0)
@@ -6681,7 +6938,10 @@ pub fn Vulkan.present(
     self.mark()
     mut win := self.window else return VulkanError(why: "std.gfx3d.10: no window is attached")
     start := time.mono_ns()
-    target := self.sized(win.w, win.h)?
+    # Drawn smaller than the window and enlarged (std.gfx3d.99), when asked.
+    draw_w := (win.w.to_float() / self.upscale).round().to_int().max(1)
+    draw_h := (win.h.to_float() / self.upscale).round().to_int().max(1)
+    target := self.sized(draw_w, draw_h)?
     self.mark()
     self.load(meshes)?
     self.mark()
@@ -6776,23 +7036,42 @@ pub fn Vulkan.present(
     # A frame kept for mirroring (std.gfx3d.84) is copied before the
     # overlay is drawn.
     glassy := scene.mirror_frame != none
-    over_now := scene.smoothing == none and not graded and not lensed and not streaked
+    # A frame that is enlarged or sharpened gets its overlay after that, at
+    # the window's own size (std.gfx3d.99): `early` is every other frame.
+    larger := draw_w != win.w or draw_h != win.h
+    early := not larger and scene.sharpen_now(false) <= 0.0
+    over_now := early and scene.smoothing == none and not graded and not lensed and not streaked
     self.record(scene, lm, target, over_now and not glassy, post: post)
     self.mark()
     self.glass_frame(scene, target)?
     if glassy and over_now
         self.overlay_last(target)?
-    self.focus_frame(scene, target, post, scene.smoothing == none and not graded and not streaked)?
-    self.settle_frame(scene, target, post, not graded and not streaked)?
-    self.motion_frame(scene, target, post, not graded)?
+    self.focus_frame(
+        scene,
+        target,
+        post,
+        early and scene.smoothing == none and not graded and not streaked,
+    )?
+    self.settle_frame(scene, target, post, early and not graded and not streaked)?
+    self.motion_frame(scene, target, post, early and not graded)?
     self.meter_frame(scene, target)?
-    self.look_frame(scene, target, true)?
+    self.look_frame(scene, target, early)?
+    last := self.enlarge_frame(scene, target, win.w, win.h, true)?
     self.mark()
     # Layouts: undefined 0, transfer destination 7, present 1000001002.
     self.transition(image, 0, 7, 0, 0x1000, 0x1000, 0x1000)
     unsafe
         # Linear filter 1: the frame may be scaled to the window's pixels.
-        vkCmdBlitImage(self.command, target.images[1], 6, image, 7, 1, blit, 1)
+        vkCmdBlitImage(
+            self.command,
+            if last != 0 then last else target.images[1],
+            6,
+            image,
+            7,
+            1,
+            blit,
+            1,
+        )
     self.transition(image, 7, 1000001002, 0x1000, 0, 0x1000, 0x2000)
     self.stamp(4)
     unsafe

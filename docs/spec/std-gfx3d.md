@@ -882,7 +882,8 @@ for one `Sky` are the same on every host. *(ADR 1746)*
 **std.gfx3d.76** — `Scene.look`, `none` by default, grades the colors of the
 finished frame: after bloom (std.gfx3d.46) and smoothing (std.gfx3d.70), and
 before a window's overlay, which is not graded. `Look` has `tint` (0xffffff),
-`saturation` (1), `contrast` (1) and `vignette` (0). Each pixel's red, green
+`saturation` (1), `contrast` (1) and `vignette` (0), and `sharpen`
+(std.gfx3d.99). Each pixel's red, green
 and blue, as screen values from 0 to 1, are multiplied by the tint's; with
 `grey = 0.2126 r + 0.7152 g + 0.0722 b` of those, each becomes `grey + (c -
 grey) * saturation`, then `(c - 0.5) * contrast + 0.5`, then is multiplied by
@@ -975,9 +976,43 @@ own sharpness whatever the factor. Where `renderer.can_upscale()` (Metal on
 macOS 13 or later with an Apple GPU, by MetalFX's spatial scaler) the GPU
 enlarges the frame, which keeps edges sharper than stretching; elsewhere the
 host stretches the small frame over the canvas. A view the program presents
-to a window of its own (std.gfx3d.9) is drawn at its full size. A picture read
-with `render` or `render_to` has the size asked for and is never enlarged.
-`AIL_3D_METALFX=0` turns the GPU's enlarging off, for comparison. *(ADR 1737)*
+to a window of its own (std.gfx3d.9) is enlarged by the GPU's own passes
+(std.gfx3d.99). A picture read with `render` or `render_to` has the size asked
+for and is never enlarged. `AIL_3D_METALFX=0` has Metal enlarge with its own
+passes (std.gfx3d.99) in place of MetalFX, for comparison. *(ADR 1737, ADR 1810)*
+
+**std.gfx3d.99** — Enlarging and sharpening the finished frame, each one pass
+over it, with no data from other frames. `soft.enlarged(px, sw, sh, w, h)`
+gives each pixel of the larger picture from 12 pixels around its place in the
+small one (`gfx3d.enlarge_places`): the direction and the strength of the edge
+there are found from their brightness, the 12 are weighted by a window that is
+round on flat ground and long and thin along an edge, and the result is held
+between the least and the most of the four nearest; alpha is the nearest
+pixel's. `soft.sharpened(px, w, h, sharpen)` gives each pixel as
+`(lobe * (up + left + right + down) + own) / (4 * lobe + 1)`, where `lobe`
+(`soft.sharpen_lobe`) is the most negative weight that keeps every channel
+between 0 and 1, never under `-SHARPEN_LIMIT` (0.1875), times `sharpen`; so
+it sharpens less where contrast is already high. Alpha is not changed.
+`Look.sharpen`, 0 by default and at most 1, sharpens the finished frame with
+that pass on every renderer, after the look's other parts and before a
+window's overlay; a look that only sharpens makes no grading pass. About
+0.3 suits a frame that is not enlarged: near 1, thin things get light rims.
+`scene.sharpen_now(enlarged)` is the look's `sharpen`, or `ENLARGE_SHARPEN`
+(0.87) for a frame these passes enlarged when the look has none, else 0. A
+frame that is neither enlarged nor sharpened has no pass and is not changed.
+On Vulkan `renderer.can_upscale()` is true: `renderer.set_upscale(f)`, which a
+view calls with its own factor, has `present` draw the scene `f` times smaller
+each way than the window, enlarge it and sharpen it, and draw the window's
+overlay last at the window's own size, so its words and shapes stay sharp.
+On Metal the passes enlarge where MetalFX is not there, and a frame MetalFX
+enlarged is sharpened only when the look asks. `renderer.render_enlarged(scene,
+w, h, out_w, out_h)`, with `out_w >= w` and `out_h >= h`, is the scene drawn
+`w` by `h`, enlarged to the larger size and sharpened, as a picture: by the
+GPU's passes on Vulkan, by the plain forms elsewhere. The GPU's pictures agree
+with the plain forms of the same small frame to within a few steps of 255. A
+frame that is enlarged shows what was not drawn only as well as its edges tell
+it: thin things narrower than a drawn pixel still flicker when they move. *(ADR
+1810)*
 
 **std.gfx3d.78** — `Mesh.solid`, empty by default, is a box that lies wholly
 inside the solid part of the mesh, as its low x, y and z and then its high

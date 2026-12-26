@@ -6821,3 +6821,317 @@ pub fn smooth_fragment_words() List[int]
     m.op(253, [])
     m.op(56, [])
     finish(m)
+
+# ---- Enlarging and sharpening (std.gfx3d.99) ----
+#
+# The two passes of FidelityFX Super Resolution 1 as `std.gfx3d.soft` has them
+# in `enlarged` and `sharpened`. Ported from ffx_fsr1.h, v1.20210629, and
+# changed as said there, where the licence is in full:
+# Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
+
+## One float operation on two floats.
+fn fsr2(mut m Module, c Crease, code int, a int, b int) int
+    emit(mut m, code, c.float_t, [a, b])
+
+## One GLSL.std.450 function of floats.
+fn fsr_ext(mut m Module, c Crease, which int, args List[int]) int
+    mut all := [c.glsl, which]
+    all.extend(args)
+    emit(mut m, 12, c.float_t, all)
+
+## The red, green and blue of the picture's texel `x`, `y`, kept inside
+## `last_x`, `last_y`.
+fn fsr_read(mut m Module, c Crease, x int, y int, last_x int, last_y int) List[int]
+    texel := crease_texel(
+        mut m,
+        c,
+        false,
+        emit(mut m, 12, c.int_t, [c.glsl, 45, x, c.c0, last_x]),
+        emit(mut m, 12, c.int_t, [c.glsl, 45, y, c.c0, last_y]),
+    )
+    [emit(mut m, 81, c.float_t, [texel, k]) for k in 0..3]
+
+## The fragment shader that enlarges the picture at set 0, binding 0
+## (std.gfx3d.99), as `soft.enlarged` does. The first four floats of the push
+## constants are the picture's width and height and those written.
+pub fn enlarge_fragment_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    c := crease_start(mut m, entry, false)
+    half := crease_float(mut m, c, 0x3F000000)
+    two := crease_float(mut m, c, 0x40000000)
+    minus := crease_float(mut m, c, 0xBF800000)
+    tiny := crease_float(mut m, c, 0x1E3CE508)
+    least := crease_float(mut m, c, float_bits32(1.0 / 32768.0))
+    two_fifths := crease_float(mut m, c, float_bits32(0.4))
+    base_a := crease_float(mut m, c, float_bits32(1.5625))
+    base_b := crease_float(mut m, c, float_bits32(0.5625))
+    lobe_step := crease_float(mut m, c, float_bits32(0.25 - 0.04 - 0.5))
+    floats := [minus, c.zero, c.one, two]
+    ints := [crease_int(mut m, c, 0xFFFFFFFF), c.c0, c.c1, crease_int(mut m, c, 2)]
+    places := gfx3d.enlarge_places()
+    m.op(54, [c.void_t, entry, 0, c.fn_t])
+    m.op(248, [m.id()])
+    sizes := crease_row(mut m, c, [c.c0, c.c1], 0)
+    sw := emit(mut m, 81, c.float_t, [sizes, 0])
+    sh := emit(mut m, 81, c.float_t, [sizes, 1])
+    ow := emit(mut m, 81, c.float_t, [sizes, 2])
+    oh := emit(mut m, 81, c.float_t, [sizes, 3])
+    last_x := emit(mut m, 130, c.int_t, [emit(mut m, 110, c.int_t, [sw]), c.c1])
+    last_y := emit(mut m, 130, c.int_t, [emit(mut m, 110, c.int_t, [sh]), c.c1])
+    at := emit(mut m, 61, c.v4, [c.coord])
+    # The pixel's place in the picture read, the texel `f` and the way past it.
+    px := fsr2(
+        mut m,
+        c,
+        131,
+        fsr2(mut m, c, 133, emit(mut m, 81, c.float_t, [at, 0]), fsr2(mut m, c, 136, sw, ow)),
+        half,
+    )
+    py := fsr2(
+        mut m,
+        c,
+        131,
+        fsr2(mut m, c, 133, emit(mut m, 81, c.float_t, [at, 1]), fsr2(mut m, c, 136, sh, oh)),
+        half,
+    )
+    fx := fsr_ext(mut m, c, 8, [px])
+    fy := fsr_ext(mut m, c, 8, [py])
+    tx := fsr2(mut m, c, 131, px, fx)
+    ty := fsr2(mut m, c, 131, py, fy)
+    ix := emit(mut m, 110, c.int_t, [fx])
+    iy := emit(mut m, 110, c.int_t, [fy])
+    mut taps := List[List[int]]()
+    mut light := List[int]()
+    for k in 0..12
+        rgb := fsr_read(
+            mut m,
+            c,
+            emit(mut m, 128, c.int_t, [ix, ints[places[k * 2] + 1]]),
+            emit(mut m, 128, c.int_t, [iy, ints[places[k * 2 + 1] + 1]]),
+            last_x,
+            last_y,
+        )
+        taps.push(rgb)
+        light.push(fsr2(mut m, c, 129, fsr2(mut m, c, 133, rgb[2], half), fsr2(
+            mut m,
+            c,
+            129,
+            fsr2(mut m, c, 133, rgb[0], half),
+            rgb[1],
+        )))
+    # The edge at each corner of the middle square: `soft.edge_at`.
+    rx := fsr2(mut m, c, 131, c.one, tx)
+    ry := fsr2(mut m, c, 131, c.one, ty)
+    weights := [
+        fsr2(mut m, c, 133, rx, ry),
+        fsr2(mut m, c, 133, tx, ry),
+        fsr2(mut m, c, 133, rx, ty),
+        fsr2(mut m, c, 133, tx, ty),
+    ]
+    corners := [[0, 2, 3, 4, 7], [1, 3, 4, 5, 8], [3, 6, 7, 8, 10], [4, 7, 8, 9, 11]]
+    mut dir_x := c.zero
+    mut dir_y := c.zero
+    mut len := c.zero
+    for n in 0..4
+        la := light[corners[n][0]]
+        lb := light[corners[n][1]]
+        lc := light[corners[n][2]]
+        ld := light[corners[n][3]]
+        le := light[corners[n][4]]
+        mut squares := c.zero
+        for pair in [[lb, ld], [la, le]]
+            ahead := fsr_ext(mut m, c, 4, [fsr2(mut m, c, 131, pair[1], lc)])
+            behind := fsr_ext(mut m, c, 4, [fsr2(mut m, c, 131, lc, pair[0])])
+            most := fsr_ext(mut m, c, 40, [fsr_ext(mut m, c, 40, [ahead, behind]), tiny])
+            across := fsr2(mut m, c, 131, pair[1], pair[0])
+            share := fsr_ext(mut m, c, 37, [
+                fsr2(mut m, c, 136, fsr_ext(mut m, c, 4, [across]), most),
+                c.one,
+            ])
+            squares = fsr2(mut m, c, 129, squares, fsr2(mut m, c, 133, share, share))
+            if pair[0] == lb
+                dir_x = fsr2(mut m, c, 129, dir_x, fsr2(mut m, c, 133, across, weights[n]))
+            else
+                dir_y = fsr2(mut m, c, 129, dir_y, fsr2(mut m, c, 133, across, weights[n]))
+        len = fsr2(mut m, c, 129, len, fsr2(mut m, c, 133, squares, weights[n]))
+    size := fsr2(
+        mut m,
+        c,
+        129,
+        fsr2(mut m, c, 133, dir_x, dir_x),
+        fsr2(mut m, c, 133, dir_y, dir_y),
+    )
+    none_there := emit(mut m, 184, c.bool_t, [size, least])
+    # GLSL.std.450 InverseSqrt is 32.
+    scale := fsr_ext(mut m, c, 32, [fsr_ext(mut m, c, 40, [size, tiny])])
+    ux := emit(mut m, 169, c.float_t, [none_there, c.one, fsr2(mut m, c, 133, dir_x, scale)])
+    uy := emit(mut m, 169, c.float_t, [none_there, c.zero, fsr2(mut m, c, 133, dir_y, scale)])
+    halved := fsr2(mut m, c, 133, len, half)
+    edge := fsr2(mut m, c, 133, halved, halved)
+    stretch := fsr2(
+        mut m,
+        c,
+        136,
+        fsr2(mut m, c, 129, fsr2(mut m, c, 133, ux, ux), fsr2(mut m, c, 133, uy, uy)),
+        fsr_ext(mut m, c, 40, [fsr_ext(mut m, c, 4, [ux]), fsr_ext(mut m, c, 4, [uy])]),
+    )
+    len_x := fsr2(mut m, c, 129, c.one, fsr2(
+        mut m,
+        c,
+        133,
+        fsr2(mut m, c, 131, stretch, c.one),
+        edge,
+    ))
+    len_y := fsr2(mut m, c, 131, c.one, fsr2(mut m, c, 133, half, edge))
+    lobe := fsr2(mut m, c, 129, half, fsr2(mut m, c, 133, lobe_step, edge))
+    clip := fsr2(mut m, c, 136, c.one, lobe)
+    mut sums := [c.zero, c.zero, c.zero]
+    mut total := c.zero
+    for k in 0..12
+        off_x := fsr2(mut m, c, 131, floats[places[k * 2] + 1], tx)
+        off_y := fsr2(mut m, c, 131, floats[places[k * 2 + 1] + 1], ty)
+        vx := fsr2(
+            mut m,
+            c,
+            133,
+            fsr2(mut m, c, 129, fsr2(mut m, c, 133, off_x, ux), fsr2(mut m, c, 133, off_y, uy)),
+            len_x,
+        )
+        vy := fsr2(
+            mut m,
+            c,
+            133,
+            fsr2(mut m, c, 131, fsr2(mut m, c, 133, off_y, ux), fsr2(mut m, c, 133, off_x, uy)),
+            len_y,
+        )
+        d2 := fsr_ext(mut m, c, 37, [
+            fsr2(mut m, c, 129, fsr2(mut m, c, 133, vx, vx), fsr2(mut m, c, 133, vy, vy)),
+            clip,
+        ])
+        base := fsr2(mut m, c, 131, fsr2(mut m, c, 133, two_fifths, d2), c.one)
+        window := fsr2(mut m, c, 131, fsr2(mut m, c, 133, lobe, d2), c.one)
+        shaped := fsr2(
+            mut m,
+            c,
+            131,
+            fsr2(mut m, c, 133, base_a, fsr2(mut m, c, 133, base, base)),
+            base_b,
+        )
+        weight := fsr2(mut m, c, 133, shaped, fsr2(mut m, c, 133, window, window))
+        for ch in 0..3
+            sums[ch] = fsr2(mut m, c, 129, sums[ch], fsr2(mut m, c, 133, taps[k][ch], weight))
+        total = fsr2(mut m, c, 129, total, weight)
+    # Kept between the four nearest: f 3, g 4, j 7, k 8.
+    mut parts := List[int]()
+    for ch in 0..3
+        low := fsr_ext(mut m, c, 37, [
+            fsr_ext(mut m, c, 37, [taps[3][ch], taps[4][ch]]),
+            fsr_ext(mut m, c, 37, [taps[7][ch], taps[8][ch]]),
+        ])
+        high := fsr_ext(mut m, c, 40, [
+            fsr_ext(mut m, c, 40, [taps[3][ch], taps[4][ch]]),
+            fsr_ext(mut m, c, 40, [taps[7][ch], taps[8][ch]]),
+        ])
+        parts.push(fsr_ext(mut m, c, 37, [
+            fsr_ext(mut m, c, 40, [fsr2(mut m, c, 136, sums[ch], total), low]),
+            high,
+        ]))
+    parts.push(c.one)
+    m.op(62, [c.out_c, emit(mut m, 80, c.v4, parts)])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)
+
+## The fragment shader that sharpens the picture at set 0, binding 0
+## (std.gfx3d.99), as `soft.sharpened` does. Float 4 of the push constants is
+## how much, floats 0 and 1 the picture's width and height.
+pub fn sharpen_fragment_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    c := crease_start(mut m, entry, false)
+    four := crease_float(mut m, c, 0x40800000)
+    tiny := crease_float(mut m, c, 0x1E3CE508)
+    minus_tiny := crease_float(mut m, c, 0x9E3CE508)
+    limit := crease_float(mut m, c, float_bits32(0.0 - gfx3d.SHARPEN_LIMIT))
+    m.op(54, [c.void_t, entry, 0, c.fn_t])
+    m.op(248, [m.id()])
+    sizes := crease_row(mut m, c, [c.c0, c.c1], 0)
+    how := crease_row(mut m, c, [c.c0, c.c1], 1)
+    sharpen := emit(mut m, 81, c.float_t, [how, 0])
+    last_x := emit(mut m, 130, c.int_t, [
+        emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [sizes, 0])]),
+        c.c1,
+    ])
+    last_y := emit(mut m, 130, c.int_t, [
+        emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [sizes, 1])]),
+        c.c1,
+    ])
+    at := emit(mut m, 61, c.v4, [c.coord])
+    x := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 0])])
+    y := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 1])])
+    own := fsr_read(mut m, c, x, y, last_x, last_y)
+    up := fsr_read(mut m, c, x, emit(mut m, 130, c.int_t, [y, c.c1]), last_x, last_y)
+    down := fsr_read(mut m, c, x, emit(mut m, 128, c.int_t, [y, c.c1]), last_x, last_y)
+    left := fsr_read(mut m, c, emit(mut m, 130, c.int_t, [x, c.c1]), y, last_x, last_y)
+    right := fsr_read(mut m, c, emit(mut m, 128, c.int_t, [x, c.c1]), y, last_x, last_y)
+    # `soft.sharpen_lobe`.
+    mut most := c.zero
+    mut rings := List[int]()
+    for ch in 0..3
+        low := fsr_ext(mut m, c, 37, [
+            fsr_ext(mut m, c, 37, [up[ch], left[ch]]),
+            fsr_ext(mut m, c, 37, [right[ch], down[ch]]),
+        ])
+        high := fsr_ext(mut m, c, 40, [
+            fsr_ext(mut m, c, 40, [up[ch], left[ch]]),
+            fsr_ext(mut m, c, 40, [right[ch], down[ch]]),
+        ])
+        hit_low := fsr2(
+            mut m,
+            c,
+            136,
+            fsr_ext(mut m, c, 37, [low, own[ch]]),
+            fsr_ext(mut m, c, 40, [fsr2(mut m, c, 133, four, high), tiny]),
+        )
+        hit_high := fsr2(
+            mut m,
+            c,
+            136,
+            fsr2(mut m, c, 131, c.one, fsr_ext(mut m, c, 40, [high, own[ch]])),
+            fsr_ext(mut m, c, 37, [
+                fsr2(mut m, c, 131, fsr2(mut m, c, 133, four, low), four),
+                minus_tiny,
+            ]),
+        )
+        both := fsr_ext(mut m, c, 40, [emit(mut m, 127, c.float_t, [hit_low]), hit_high])
+        most = if ch == 0 then both else fsr_ext(mut m, c, 40, [most, both])
+        rings.push(fsr2(
+            mut m,
+            c,
+            129,
+            fsr2(mut m, c, 129, up[ch], left[ch]),
+            fsr2(mut m, c, 129, right[ch], down[ch]),
+        ))
+    lobe := fsr2(
+        mut m,
+        c,
+        133,
+        fsr_ext(mut m, c, 40, [fsr_ext(mut m, c, 37, [most, c.zero]), limit]),
+        fsr_ext(mut m, c, 43, [sharpen, c.zero, c.one]),
+    )
+    under := fsr2(mut m, c, 129, fsr2(mut m, c, 133, four, lobe), c.one)
+    mut parts := List[int]()
+    for ch in 0..3
+        parts.push(fsr2(
+            mut m,
+            c,
+            136,
+            fsr2(mut m, c, 129, fsr2(mut m, c, 133, lobe, rings[ch]), own[ch]),
+            under,
+        ))
+    parts.push(c.one)
+    m.op(62, [c.out_c, emit(mut m, 80, c.v4, parts)])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)

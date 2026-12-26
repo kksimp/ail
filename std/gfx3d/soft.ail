@@ -2443,3 +2443,193 @@ fn glow(mut px List[u8], block List[float], w int, h int)
                 added := (above * (1.0 - fy) + below * fy) * block[1]
                 if added > 0.0
                     px[at + c] = lit_over(px[at + c], added)
+
+# ---- Enlarging and sharpening (std.gfx3d.99) ----
+#
+# A finished picture enlarged with its edges kept, and sharpened: the two
+# steps of FidelityFX Super Resolution 1. `enlarged` is its edge-adaptive
+# enlarging (EASU) and `sharpened` its sharpening (RCAS). This is the plain
+# form the GPU renderers' passes are tested against, and what
+# `Renderer.render_enlarged` runs with the CPU's renderer.
+#
+# Ported from ffx_fsr1.h, v1.20210629, and changed: written in AIL, exact
+# divisions and square roots in place of the bit approximations, reads kept
+# inside the picture, sharpness as a share from 0 to 1. The same holds for
+# the passes in std.gfx3d.spirv and std.gfx3d.metal.
+#
+# FidelityFX Super Resolution Sample
+
+#
+# Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files(the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and / or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions :
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+# THE SOFTWARE.
+
+## One of the four corners of the middle square adds its share `w` of the
+## direction and length of the edge there, from its own value `c` and those
+## above (`a`), left (`b`), right (`d`) and below (`e`). `sums` holds the
+## direction's x and y and the length.
+fn edge_at(mut sums List[float], w float, a float, b float, c float, d float, e float)
+    dc := d - c
+    cb := c - b
+    dir_x := d - b
+    mut len_x := dir_x.abs() / dc.abs().max(cb.abs()).max(1.0e-20)
+    len_x = len_x.min(1.0)
+    ec := e - c
+    ca := c - a
+    dir_y := e - a
+    mut len_y := dir_y.abs() / ec.abs().max(ca.abs()).max(1.0e-20)
+    len_y = len_y.min(1.0)
+    sums[0] += dir_x * w
+    sums[1] += dir_y * w
+    sums[2] += (len_x * len_x + len_y * len_y) * w
+
+## The `sw` by `sh` picture `from`, four bytes a pixel, enlarged to `w` by `h`
+## (std.gfx3d.99): each pixel from 12 around its place in it, weighted along
+## the edge found there, and kept between the least and the most of the four
+## nearest. Alpha is that of the nearest.
+pub fn enlarged(from List[u8], sw int, sh int, w int, h int) List[u8]
+    requires w > 0 and h > 0 and from.len() == sw * sh * 4
+    places := gfx3d.enlarge_places()
+    mut out := [0.to_u8() for _ in 0..w * h * 4]
+    scale_x := sw.to_float() / w.to_float()
+    scale_y := sh.to_float() / h.to_float()
+    mut red := [0.0 for _ in 0..12]
+    mut green := [0.0 for _ in 0..12]
+    mut blue := [0.0 for _ in 0..12]
+    mut light := [0.0 for _ in 0..12]
+    for y in 0..h
+        py := (y.to_float() + 0.5) * scale_y - 0.5
+        fy := py.floor()
+        ty := py - fy
+        for x in 0..w
+            px := (x.to_float() + 0.5) * scale_x - 0.5
+            fx := px.floor()
+            tx := px - fx
+            for k in 0..12
+                at_x := (fx.to_int() + places[k * 2]).max(0).min(sw - 1)
+                at_y := (fy.to_int() + places[k * 2 + 1]).max(0).min(sh - 1)
+                at := (at_y * sw + at_x) * 4
+                red[k] = from[at].to_int().to_float() / 255.0
+                green[k] = from[at + 1].to_int().to_float() / 255.0
+                blue[k] = from[at + 2].to_int().to_float() / 255.0
+                # Twice the brightness, near enough.
+                light[k] = blue[k] * 0.5 + (red[k] * 0.5 + green[k])
+            # b 0, c 1, e 2, f 3, g 4, h 5, i 6, j 7, k 8, l 9, n 10, o 11.
+            mut sums := [0.0, 0.0, 0.0]
+            edge_at(
+                mut sums,
+                (1.0 - tx) * (1.0 - ty),
+                light[0],
+                light[2],
+                light[3],
+                light[4],
+                light[7],
+            )
+            edge_at(mut sums, tx * (1.0 - ty), light[1], light[3], light[4], light[5], light[8])
+            edge_at(mut sums, (1.0 - tx) * ty, light[3], light[6], light[7], light[8], light[10])
+            edge_at(mut sums, tx * ty, light[4], light[7], light[8], light[9], light[11])
+            mut dir_x := sums[0]
+            mut dir_y := sums[1]
+            size := dir_x * dir_x + dir_y * dir_y
+            if size < 1.0 / 32768.0
+                dir_x = 1.0
+                dir_y = 0.0
+            else
+                dir_x = dir_x / size.sqrt()
+                dir_y = dir_y / size.sqrt()
+            mut len := sums[2] * 0.5
+            len = len * len
+            # The window: round on flat ground, long and thin along an edge.
+            stretch := (dir_x * dir_x + dir_y * dir_y) / dir_x.abs().max(dir_y.abs())
+            len_x := 1.0 + (stretch - 1.0) * len
+            len_y := 1.0 - 0.5 * len
+            lobe := 0.5 + (0.25 - 0.04 - 0.5) * len
+            clip := 1.0 / lobe
+            mut sum_r := 0.0
+            mut sum_g := 0.0
+            mut sum_b := 0.0
+            mut sum_w := 0.0
+            for k in 0..12
+                off_x := places[k * 2].to_float() - tx
+                off_y := places[k * 2 + 1].to_float() - ty
+                vx := (off_x * dir_x + off_y * dir_y) * len_x
+                vy := (off_y * dir_x - off_x * dir_y) * len_y
+                d2 := (vx * vx + vy * vy).min(clip)
+                mut base := 0.4 * d2 - 1.0
+                mut window := lobe * d2 - 1.0
+                base = 1.5625 * base * base - 0.5625
+                window = window * window
+                weight := base * window
+                sum_r += red[k] * weight
+                sum_g += green[k] * weight
+                sum_b += blue[k] * weight
+                sum_w += weight
+            # Kept between the four nearest: f 3, g 4, j 7, k 8.
+            to := (y * w + x) * 4
+            out[to] = byte_of((sum_r / sum_w).max(red[3].min(red[4]).min(red[7]).min(red[8])).min(red[3].max(red[4]).max(red[7]).max(red[8])))
+            out[to + 1] = byte_of((sum_g / sum_w).max(green[3].min(green[4]).min(green[7]).min(green[8])).min(green[3].max(green[4]).max(green[7]).max(green[8])))
+            out[to + 2] = byte_of((sum_b / sum_w).max(blue[3].min(blue[4]).min(blue[7]).min(blue[8])).min(blue[3].max(blue[4]).max(blue[7]).max(blue[8])))
+            near_x := (fx.to_int() + (if tx < 0.5 then 0 else 1)).max(0).min(sw - 1)
+            near_y := (fy.to_int() + (if ty < 0.5 then 0 else 1)).max(0).min(sh - 1)
+            out[to + 3] = from[(near_y * sw + near_x) * 4 + 3]
+    out
+
+## How much the four neighbors count against a pixel in `sharpened`
+## (std.gfx3d.99), from 0 down to `-gfx3d.SHARPEN_LIMIT * sharpen`: for each channel
+## the most that leaves the result between 0 and 1, from the least and the most
+## of the four (`low`, `high`) and the pixel's own value `own`.
+pub fn sharpen_lobe(low List[float], high List[float], own List[float], sharpen float) float
+    mut most := -1.0e30
+    for c in 0..3
+        hit_low := low[c].min(own[c]) / (4.0 * high[c]).max(1.0e-20)
+        hit_high := (1.0 - high[c].max(own[c])) / (4.0 * low[c] - 4.0).min(-1.0e-20)
+        most = most.max((0.0 - hit_low).max(hit_high))
+    most.min(0.0).max(0.0 - gfx3d.SHARPEN_LIMIT) * sharpen.max(0.0).min(1.0)
+
+## The `w` by `h` picture `from` sharpened (std.gfx3d.99), `sharpen` from 0
+## for none to 1: each pixel with the four beside it taken away as far as
+## `sharpen_lobe` allows, which is less the more contrast there already is.
+## Alpha is not changed.
+pub fn sharpened(from List[u8], w int, h int, sharpen float) List[u8]
+    requires from.len() == w * h * 4
+    if sharpen <= 0.0
+        return from
+    mut out := [0.to_u8() for _ in 0..w * h * 4]
+    mut low := [0.0, 0.0, 0.0]
+    mut high := [0.0, 0.0, 0.0]
+    mut own := [0.0, 0.0, 0.0]
+    mut ring := [0.0, 0.0, 0.0]
+    for y in 0..h
+        for x in 0..w
+            at := (y * w + x) * 4
+            up := ((y - 1).max(0) * w + x) * 4
+            down := ((y + 1).min(h - 1) * w + x) * 4
+            left := (y * w + (x - 1).max(0)) * 4
+            right := (y * w + (x + 1).min(w - 1)) * 4
+            for c in 0..3
+                b := from[up + c].to_int().to_float() / 255.0
+                d := from[left + c].to_int().to_float() / 255.0
+                f := from[right + c].to_int().to_float() / 255.0
+                e := from[down + c].to_int().to_float() / 255.0
+                own[c] = from[at + c].to_int().to_float() / 255.0
+                low[c] = b.min(d).min(f).min(e)
+                high[c] = b.max(d).max(f).max(e)
+                ring[c] = b + d + f + e
+            lobe := sharpen_lobe(low, high, own, sharpen)
+            for c in 0..3
+                out[at + c] = byte_of((lobe * ring[c] + own[c]) / (4.0 * lobe + 1.0))
+            out[at + 3] = from[at + 3]
+    out
