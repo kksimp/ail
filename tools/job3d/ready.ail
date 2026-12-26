@@ -6,10 +6,10 @@
 ##     ./ail run tools/job3d/ready.ail
 ##
 ## A line for each: its name, the pipelines made ahead and those made in the
-## frames, `true` when those are none. Then a posed mesh that `prepare` was
-## not told of, which must be drawn right all the same, a pipeline that the
-## driver refuses, and two renderers in turn. The last line says whether all is
-## as it should be.
+## frames, `true` when those are none. Then the kinds of item one by one,
+## prepared and not, a pipeline that the driver refuses, two renderers in turn,
+## and a mesh posed after `prepare`, which must be drawn right all the same.
+## The last line says whether all is as it should be.
 ## Without a GPU it stops: the processor's renderer makes none.
 use std.env
 use std.fs
@@ -77,9 +77,92 @@ fn dress(mut scene gfx3d.Scene, what str, stem int, holes int)
         scene.items[1].mesh = stem
         scene.items[1].pose = [gfx3d.identity(), turned(0.5)]
 
+fn tinted(s gfx3d.Surface) gfx3d.Color
+    gfx3d.Color(r: s.color.r, g: s.color.g * (0.5 + 0.5 * (s.at.y * 6.0).sin()), b: s.color.b)
+
+## Each kind of item that has pipelines of its own, in one set of effects where
+## `prepare` is told of it, so that no frame makes one, and in another where it
+## is not: then the frames make them, and the picture is the same from the
+## first of them on.
+fn kinds(mut r render.Renderer, floor int, stem int, holes int) bool ! render.RenderError
+    paint := r.add_shader(gfx3d.shader(tinted))?
+    mut px := List[u8]()
+    for k in 0..16 * 16
+        px.extend([(k % 251).to_u8(), 120.to_u8(), 90.to_u8(), 255.to_u8()])
+    flat := image.image(
+        16,
+        16,
+        bytes.from_list(px),
+    ) else return render.RenderError(why: "no picture")
+    ground := r.add_layers([flat, flat])
+    around := r.add_environment([flat for _ in 0..6])
+    mut all := true
+    for kind in [
+        "see-through",
+        "layered",
+        "a shader",
+        "a shader, see-through",
+        "a shader, cut out",
+        "cut out",
+        "cut out, see-through",
+        "posed",
+        "posed, see-through",
+        "posed, cut out",
+        "posed, a shader",
+        "a sky",
+    ]
+        mut told := true
+        mut same := true
+        for ahead in [true, false]
+            mut scene := gfx3d.scene(
+                gfx3d.camera(gfx3d.v3(0.0, 2.5, 7.0), gfx3d.v3(0.0, 0.5, 0.0), 55.0, 16.0 / 9.0),
+                [
+                    gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0x607050),
+                    gfx3d.Instance(
+                        mesh: stem,
+                        at: gfx3d.v3(0.0, 0.8, 0.0),
+                        color: 0xa06040,
+                        shine: 0.4,
+                    ),
+                ],
+                0x8fb4d8,
+            )
+            scene.fog = gfx3d.Fog(color: 0x8090a0, density: 0.03)
+            scene.light.shadows = true
+            scene.grade = gfx3d.Grade()
+            if ahead
+                scene.light.bounce = 0.3
+            if kind.contains("see-through")
+                scene.items[1].alpha = 0.6
+            if kind.contains("layered")
+                scene.items[0].layers = ground
+            if kind.contains("shader")
+                scene.items[1].shader = paint
+            if kind.contains("cut out")
+                scene.items[1].texture = holes
+                scene.items[1].cutoff = 0.5
+            if kind.contains("posed")
+                scene.items[1].pose = [gfx3d.identity(), turned(0.6)]
+            if kind == "a sky"
+                scene.environment = around
+                scene.sky = true
+            if ahead
+                r.prepare(scene, W, H)?
+            before, _ := r.pipelines_made()
+            first := r.render(scene, W, H)?
+            for _ in 0..7
+                next := r.render(scene, W, H)?
+                same = same and next.pixels == first.pixels
+            after, _ := r.pipelines_made()
+            if ahead
+                told = after == before
+        print("{kind}: prepared, no frame waited {told}; not prepared, the same picture throughout {same}")
+        all = all and told and same
+    all
+
 ## A posed mesh that `prepare` was not told of: its frames make the pipelines
-## it needs, one each, which `AIL_3D_LATE_WARN` tells of, and show from the first on what they show once all are
-## there.
+## it needs, one each, which `AIL_3D_LATE_WARN` tells of, and show from the
+## first on what they show once all are there.
 fn unprepared(mut r render.Renderer, floor int, stem int) bool ! render.RenderError | fs.IoError
     mut scene := gfx3d.scene(
         gfx3d.camera(gfx3d.v3(0.0, 2.5, 7.0), gfx3d.v3(0.0, 0.5, 0.0), 55.0, 16.0 / 9.0),
@@ -252,6 +335,7 @@ fn main() ! render.RenderError | fs.IoError
         all = all and after == ahead
         print("{what}: {ahead - start} ahead, {after - ahead} in the frames, {after == ahead}")
     print("no frame waited: {all}")
+    all = kinds(mut r, floor, stem, holes)? and all
     all = refused(mut r, floor)? and all
     all = in_turn()? and all
     # Last: standard error goes to a file from there on.

@@ -48,9 +48,11 @@ one machine the last picture is the same.
   in the second frame in which a lamp casts shadows, when the squares of the first are kept (std.gfx3d.58). `prepare`
   makes it since, and also what it left to the first frame before: the shadow map's own on Metal, and on both
   backends those for posed meshes, particles, depth of field, smoothing, motion blur and colour grading.
-- 8 of the 19 pipelines Vulkan makes for a set of effects are for posed meshes. They are made only for a scene that has
-  one, as on Metal: 99 pipelines for the walk's sets instead of 147. A posed mesh nobody prepared is drawn with the set
-  of every effect, the same picture, while its own are made one a frame.
+- A set of effects has a pipeline on Vulkan for each kind of item: solid, see-through, layered, posed, with a shader of
+  the game's own, each with the cut-outs' code and without. Only those the scene's items need are made: 57 for the
+  walk's sets, where all of them were 147. An item of a kind nobody prepared is drawn with the set of every effect, the
+  same picture, and the next frame makes its own. Unprepared, a change of the walk costs 3 or 4 frames that make one,
+  not 19 (the counts are of the cloud's software driver).
 - What a cold RTX 3070 waits for (2026-12-26) is its driver, at about 8 us a word of pixel shader: 20 to 105 ms for a
   set's own, 170 to 200 ms for one with every effect. It pays again for the same pixel shader with another blend or
   depth state, and not for one that differs only in its vertex shader. Those for posed meshes were therefore free one
