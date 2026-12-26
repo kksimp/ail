@@ -129,6 +129,7 @@ pub struct Chains
     most List[float] = []
     bodies List[float] = []
     bodies_was List[float] = []
+    at_step List[float] = []
     gi List[int] = []
     gf List[float] = []
     carry float = 0.0
@@ -417,8 +418,32 @@ fn Chains.advance(
     dy := if blow > 0.0 then air.wy / blow else 0.0
     dz := if blow > 0.0 then air.wz / blow else 0.0
     hh := h * h
+    # With no body in the way the length is put right once.
+    passes := if held > 0 then ROUNDS + 1 else 1
     phase := (self.clock + t * h) * air.speed
     u := 1.0 - t
+    # Where the bodies are in this step, worked out once for all the points:
+    # one end, the way to the other and its length squared, the two radii.
+    while self.at_step.len() < held * 9
+        self.at_step.push(0.0)
+    for j in 0..held
+        s := body + j * 8
+        o := j * 9
+        self.at_step[o] = self.bodies_was[s] * u + self.bodies[s] * t
+        self.at_step[o + 1] = self.bodies_was[s + 1] * u + self.bodies[s + 1] * t
+        self.at_step[o + 2] = self.bodies_was[s + 2] * u + self.bodies[s + 2] * t
+        self.at_step[o + 3] = self.bodies_was[s + 3] * u + self.bodies[s + 3] * t - self.at_step[o]
+        self.at_step[o + 4] = self.bodies_was[s + 4] * u
+            + self.bodies[s + 4] * t -
+            self.at_step[o + 1]
+        self.at_step[o + 5] = self.bodies_was[s + 5] * u
+            + self.bodies[s + 5] * t -
+            self.at_step[o + 2]
+        self.at_step[o + 6] = self.at_step[o + 3] * self.at_step[o + 3]
+            + self.at_step[o + 4] * self.at_step[o + 4]
+            + self.at_step[o + 5] * self.at_step[o + 5]
+        self.at_step[o + 7] = self.bodies[s + 6]
+        self.at_step[o + 8] = self.bodies[s + 7]
     for c in 0..count
         r := root + c * 3
         # Where the chain hangs in this step, and how far that moved.
@@ -466,23 +491,24 @@ fn Chains.advance(
             off := (ex * ex + ey * ey + ez * ez).sqrt()
             reach := self.most[n]
             if off > reach and off > 0.0
-                x = ax + ex * reach / off
-                y = ay + ey * reach / off
-                z = az + ez * reach / off
+                back := reach / off
+                x = ax + ex * back
+                y = ay + ey * back
+                z = az + ez * back
             long := self.span[n]
-            for round in 0..ROUNDS + 1
+            for round in 0..passes
                 # Out of the bodies, then the length; the length once more at
                 # the end, so that cloth never stretches.
-                if round < ROUNDS
+                if round < passes - 1
                     for j in 0..held
-                        s := body + j * 8
-                        sx := self.bodies_was[s] * u + self.bodies[s] * t
-                        sy := self.bodies_was[s + 1] * u + self.bodies[s + 1] * t
-                        sz := self.bodies_was[s + 2] * u + self.bodies[s + 2] * t
-                        tx := self.bodies_was[s + 3] * u + self.bodies[s + 3] * t - sx
-                        ty := self.bodies_was[s + 4] * u + self.bodies[s + 4] * t - sy
-                        tz := self.bodies_was[s + 5] * u + self.bodies[s + 5] * t - sz
-                        line := tx * tx + ty * ty + tz * tz
+                        s := j * 9
+                        sx := self.at_step[s]
+                        sy := self.at_step[s + 1]
+                        sz := self.at_step[s + 2]
+                        tx := self.at_step[s + 3]
+                        ty := self.at_step[s + 4]
+                        tz := self.at_step[s + 5]
+                        line := self.at_step[s + 6]
                         mut w := 0.0
                         if line > 0.0
                             w = (((x - sx) * tx + (y - sy) * ty + (z - sz) * tz) / line)
@@ -492,7 +518,7 @@ fn Chains.advance(
                         cy := y - (sy + ty * w)
                         cz := z - (sz + tz * w)
                         gap := (cx * cx + cy * cy + cz * cz).sqrt()
-                        mut thick := self.bodies[s + 6] * (1.0 - w) + self.bodies[s + 7] * w
+                        mut thick := self.at_step[s + 7] * (1.0 - w) + self.at_step[s + 8] * w
                         if gap < thick
                             # No farther out than its place at rest lies.
                             mut v := 0.0
@@ -519,9 +545,10 @@ fn Chains.advance(
                 lz := z - pz
                 far := (lx * lx + ly * ly + lz * lz).sqrt()
                 if far > 1.0e-9
-                    x = px + lx * long / far
-                    y = py + ly * long / far
-                    z = pz + lz * long / far
+                    scale := long / far
+                    x = px + lx * scale
+                    y = py + ly * scale
+                    z = pz + lz * scale
                 else
                     y = py - long
             self.was[k] = ox
