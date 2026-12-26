@@ -81,6 +81,7 @@ pub struct Renderer
     ## `save_memory` was asked for (std.gfx3d.138), and so many meshes and
     ## textures, from the first on, have been let go of.
     saving bool = false
+    picking bool = true
     lightened int = 0
     bared int = 0
 
@@ -210,11 +211,15 @@ fn Renderer.settle(mut self)
 ## Lets go of what a GPU has its own copy of by now (std.gfx3d.138).
 fn Renderer.lighten(mut self)
     for handle in self.lightened..self.meshes.len()
-        self.meshes[handle] = self.meshes[handle].for_picking()
+        self.meshes[handle] = self.kept(self.meshes[handle])
     self.lightened = self.meshes.len()
     for handle in self.bared..self.textures.len()
         self.textures[handle] = bare(self.textures[handle])
     self.bared = self.textures.len()
+
+## What stays of a mesh that a GPU has.
+fn Renderer.kept(self, mesh gfx3d.Mesh) gfx3d.Mesh
+    if self.picking then mesh.for_picking() else mesh.husk()
 
 ## What a frame still reads of a texture that a GPU has: how it is read and
 ## whether it has layers. Surroundings stay whole, as each frame asks which of
@@ -228,16 +233,18 @@ fn bare(tex gfx3d.Texture) gfx3d.Texture
 ## From now on keeps in main memory only what `pick` and the frames themselves
 ## read of each mesh and texture that a GPU has: a mesh's points, triangles,
 ## joints and weights, and no picture (std.gfx3d.138). Without a GPU all is
-## kept, as it is what is drawn from.
-pub fn Renderer.save_memory(mut self)
+## kept, as it is what is drawn from. Without `picking` not even that stays, and
+## `pick` may not be called while a GPU draws.
+pub fn Renderer.save_memory(mut self, picking bool = true)
     self.saving = true
+    self.picking = picking
 
 ## Replaces the mesh of `handle`, on the GPU too (std.gfx3d.20).
 pub fn Renderer.update_mesh(mut self, handle int, mesh gfx3d.Mesh) ! RenderError
     requires handle >= 0 and handle < self.meshes.len()
     # One that was let go of before stays so: the GPU is given `mesh` below.
     if handle < self.lightened
-        self.meshes[handle] = mesh.for_picking()
+        self.meshes[handle] = self.kept(mesh)
     else
         self.meshes[handle] = mesh
         self.await(handle)
@@ -1386,8 +1393,10 @@ fn Renderer.read_back(mut self, scene gfx3d.Scene, w int, h int) bytes ! RenderE
     held
 
 ## The number in `scene.items` of the nearest instance under the pixel `x`,
-## `y` of a `w` by `h` view, or `none` (std.gfx3d.6).
+## `y` of a `w` by `h` view, or `none` (std.gfx3d.6). Not after
+## `save_memory(picking: false)` with a GPU: the meshes' triangles are gone then.
 pub fn Renderer.pick(self, scene gfx3d.Scene, x float, y float, w int, h int) int?
+    requires self.picking or (self.gpu == none and self.vk == none)
     if self.details.len() == 0
         return soft.pick(self.meshes, scene, x, y, w, h)
     mut shown := scene
