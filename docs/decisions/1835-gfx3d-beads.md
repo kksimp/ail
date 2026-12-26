@@ -28,9 +28,11 @@ are covered in small round drops, each with its own glint.
    pixels wide to four.
 4. **Close form only,** by the finish's `near`. A wet car far away looks as it
    did.
-5. **No effect bit.** The code runs in shaders that have both finishes and
-   wetness, in a branch that only an item with drops takes. The frame's data
-   grows by 32 bytes, one float a finish.
+5. **An effect bit of its own,** `EXTRA_BEADS`: only a wet frame with a finish
+   that has `beads` draws with shaders that hold the code, and there an item
+   without drops skips it by a branch. Without the bit, wet cloth in a scene
+   with no drops paid 0.1 ms at 2560x1440 on an RTX 3070 for the branch alone.
+   The frame's data grows by 32 bytes, one float a finish.
 
 ## Rejected
 
