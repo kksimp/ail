@@ -2478,6 +2478,27 @@ fn windy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                 if not near(a.pixel(x, y), b.pixel(x, y))
                     off += 1
         print("wind (time {moment}): {off} of 65536 pixels differ {off < 2000}")
+    # Gusts of the scene's own (std.gfx3d.42): slower and wider, then deep and
+    # close together. The GPU must also differ from itself with the usual ones.
+    for gusts in [
+        gfx3d.Gusts(speed: 1.0, ripple: 1.0, share: 0.35),
+        gfx3d.Gusts(speed: 4.0, ripple: 3.0, share: 0.8),
+    ]
+        scene.time = 1.7
+        scene.gusts = none
+        usual := gpu.render(scene, 256, 256)?
+        scene.gusts = gusts
+        a := gpu.render(scene, 256, 256)?
+        b := cpu.render(scene, 256, 256)?
+        mut off := 0
+        mut changed := 0
+        for y in 0..256
+            for x in 0..256
+                if not near(a.pixel(x, y), b.pixel(x, y))
+                    off += 1
+                if not near(a.pixel(x, y), usual.pixel(x, y))
+                    changed += 1
+        print("wind (gusts {gusts.speed} {gusts.ripple} {gusts.share}): {off} of 65536 pixels differ {off < 2000}, {changed > 200} moved from the usual")
 
 ## Particles (std.gfx3d.40): see-through and adding ones, textured and plain,
 ## before, behind and among blocks, in fog.
@@ -2723,6 +2744,88 @@ fn levelled(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
     theirs := cpu.timings() else return
     print("levels of detail: {off} of 65536 pixels differ {off < 1200}; {mine.draws} draws, {mine.triangles} triangles {mine.triangles == theirs.triangles and mine.draws == 2}")
 
+## Rain in the air (std.gfx3d.116): under a roof and in the open, the GPU's
+## streaks against the CPU's. Their edges differ, so what is held is that few
+## pixels do and that the pictures are as bright.
+fn rained(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    cube := gfx3d.box(2.0, 2.0, 2.0)
+    a := gpu.add_mesh(cube)
+    b := cpu.add_mesh(cube)
+    for roof in [false, true]
+        mut sums := [0, 0]
+        mut far := 0
+        mut pictures := List[image.Image]()
+        for k, mesh in [a, b].enumerate()
+            camera := gfx3d.camera(gfx3d.v3(0.0, 1.5, 4.0), gfx3d.v3(0.0, 1.2, 0.0), 60.0, 1.0)
+            mut items := [gfx3d.Instance(
+                mesh: mesh,
+                at: gfx3d.v3(0.0, -1.0, -4.0),
+                color: 0x405060,
+                scale: gfx3d.v3(15.0, 0.5, 15.0),
+            )]
+            if roof
+                items.push(gfx3d.Instance(
+                    mesh: mesh,
+                    at: gfx3d.v3(3.0, 4.0, -2.0),
+                    color: 0x302820,
+                    scale: gfx3d.v3(3.0, 0.25, 6.0),
+                ))
+            mut scene := gfx3d.scene(camera, items, 0x203040)
+            scene.light.shadows = true
+            scene.rain = 1.0
+            scene.rain_cover = gfx3d.RainCover()
+            scene.wind = gfx3d.v3(1.0, 0.0, 0.3)
+            scene.time = 1.0
+            pictures.push(
+                if k == 0 then gpu.render(scene, 256, 256)? else cpu.render(scene, 256, 256)?,
+            )
+        for y in 0..256
+            for x in 0..256
+                one := pictures[0].pixel(x, y)
+                two := pictures[1].pixel(x, y)
+                sums[0] += one >> 24
+                sums[1] += two >> 24
+                if ((one >> 24) - (two >> 24)).abs() > 8
+                    far += 1
+        print("rain{if roof then " under a roof" else ""}: {far} of 65536 by over 8 levels {far < 13100}, as bright {(sums[0] - sums[1]).abs() * 100 < sums[1]}")
+
+## Whether the two renderers put the same streak in the same place: a hundred
+## streaks 6 pixels wide, and of the pixels that one of them changes from the
+## dry picture, the share the other changes too.
+fn rain_placed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    cube := gfx3d.box(2.0, 2.0, 2.0)
+    a := gpu.add_mesh(cube)
+    b := cpu.add_mesh(cube)
+    mut changed := List[List[bool]]()
+    for k, mesh in [a, b].enumerate()
+        camera := gfx3d.camera(gfx3d.v3(0.0, 1.5, 4.0), gfx3d.v3(0.0, 1.2, 0.0), 60.0, 1.0)
+        floor := gfx3d.Instance(
+            mesh: mesh,
+            at: gfx3d.v3(0.0, -1.0, -4.0),
+            color: 0x203040,
+            scale: gfx3d.v3(15.0, 0.5, 15.0),
+        )
+        mut scene := gfx3d.scene(camera, [floor], 0x101820)
+        scene.wind = gfx3d.v3(1.0, 0.0, 0.3)
+        scene.time = 1.0
+        dry := if k == 0 then gpu.render(scene, 256, 256)? else cpu.render(scene, 256, 256)?
+        scene.rain = 0.005
+        scene.rain_width = 6.0
+        wet := if k == 0 then gpu.render(scene, 256, 256)? else cpu.render(scene, 256, 256)?
+        changed.push([
+            ((wet.pixel(i % 256, i / 256) >> 24) - (dry.pixel(i % 256, i / 256) >> 24)).abs() > 4
+            for i in 0..65536
+        ])
+    mut both := 0
+    mut sums := [0, 0]
+    for i in 0..65536
+        for k in 0..2
+            if changed[k][i]
+                sums[k] += 1
+        if changed[0][i] and changed[1][i]
+            both += 1
+    print("rain in place: {both} pixels under a streak on both, {sums[0]} on the card, {sums[1]} on the processor {sums[1] > 200 and both * 10 >= sums[1] * 8 and both * 10 >= sums[0] * 8}")
+
 ## A wet cut-out under a lamp (std.gfx3d.123), with and without puddles: the
 ## GPU must show it as the CPU does, and darker than the wet ground without the
 ## cut-off.
@@ -2758,6 +2861,59 @@ fn wet_leaves(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderE
                 seen.push(picture.pixel(32, 32))
         print("wet leaf{if puddles then " with puddles" else ""}: {near(seen[0], seen[2])}, darker than the ground {(seen[0] >> 24) < (seen[1] >> 24)}")
 
+## How much rain an item takes (std.gfx3d.123), the card against the CPU: all,
+## none, half, and half by a picture whose alpha is three quarters, then the
+## same with puddles.
+fn rain_takes(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    cube := gfx3d.box(2.0, 0.2, 2.0)
+    white := image.Image(width: 1, height: 1, pixels: bytes.from_list([255, 255, 255, 191]))
+    a := gpu.add_mesh(cube)
+    b := cpu.add_mesh(cube)
+    on_card := gpu.add_texture(white)
+    on_cpu := cpu.add_texture(white)
+    for puddles in [false, true]
+        mut alike := true
+        mut card := List[int]()
+        for take in [1.0, 0.0, 0.5]
+            for by_alpha in [false, true]
+                mut seen := List[int]()
+                for k, mesh in [a, b].enumerate()
+                    item := gfx3d.Instance(
+                        mesh: mesh,
+                        at: gfx3d.v3(0.0, 0.0, 0.0),
+                        color: 0x406030,
+                        texture: (if k == 0 then on_card else on_cpu),
+                        rain_take: take,
+                        rain_by_alpha: by_alpha,
+                    )
+                    camera := gfx3d.camera(
+                        gfx3d.v3(0.0, 1.5, 2.0),
+                        gfx3d.v3(0.0, 0.0, 0.0),
+                        40.0,
+                        1.0,
+                    )
+                    mut scene := gfx3d.scene(camera, [item], 0x000000)
+                    scene.light.points = [gfx3d.PointLight(
+                        at: gfx3d.v3(0.0, 1.5, -2.0),
+                        color: 0xffffff,
+                        reach: 8.0,
+                    )]
+                    scene.wetness = 1.0
+                    if puddles
+                        scene.puddles = gfx3d.Puddles(amount: 1.0)
+                    picture := if k == 0 then gpu.render(
+                        scene,
+                        64,
+                        64,
+                    )? else cpu.render(scene, 64, 64)?
+                    seen.push(picture.pixel(32, 32))
+                if not near(seen[0], seen[1])
+                    alike = false
+                card.push(seen[0] >> 8)
+        # All takes more than half, and half more than none.
+        ordered := card[0] != card[2] and card[4] != card[2] and card[4] != card[0]
+        print("rain by item{if puddles then " with puddles" else ""}: {alike}, told apart {ordered}")
+
 fn main() ! render.RenderError
     mut gpu := render.open_gpu()?
     print(gpu.backend())
@@ -2787,9 +2943,12 @@ fn main() ! render.RenderError
     print("glass: gpu {c.pixel(32, 32).to_hex()} cpu {d.pixel(32, 32).to_hex()} {near(c.pixel(32, 32), d.pixel(32, 32))}")
     shadowed(mut gpu, mut cpu)?
     wet_leaves(mut gpu, mut cpu)?
+    rain_takes(mut gpu, mut cpu)?
     textured(mut gpu, mut cpu)?
     patched(mut gpu, mut cpu)?
     veiled(mut gpu, mut cpu)?
+    rained(mut gpu, mut cpu)?
+    rain_placed(mut gpu, mut cpu)?
     settled(mut gpu, mut cpu)?
     graded(mut gpu, mut cpu)?
     lensed(mut gpu, mut cpu)?
