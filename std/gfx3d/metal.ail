@@ -3529,8 +3529,10 @@ FX_TOLD := FX_FULL - 256
 ## The mesh pipelines whose shader has the code of only the effects in `mask`
 ## (`gfx3d.Scene.lit_extras`), so that a frame without an effect runs none of
 ## its code. Each is made when `Metal.prepare` or a frame first has an item
-## for it. One that a new set still lacks is stood in for by that of the set
-## with every effect, which draws the same picture, and a frame makes one.
+## for it. One that a new set still lacks is stood in for by that of another
+## with all its effects and more, which draws the same picture: in a game that
+## uses `prepare` the one with all it was told of (`Told`), else the one with
+## every effect, until the frames have made the set's own, one each.
 struct LitSet
     mask int
     ## By `lit_slot`: with cut-outs, solid whole, see-through, veil; the same
@@ -3538,6 +3540,20 @@ struct LitSet
     ## and those of meshes that bend; then four for each shader: solid,
     ## see-through and the two for meshes that bend. 0 where one is not made.
     pipes List[int]
+
+## What `Metal.prepare` was told of, all its scenes added together: a frame
+## that uses nothing else needs no pipeline that is not there.
+struct Told
+    ## Whether it was called. Until then a set with every effect is kept.
+    any bool = false
+    ## The effects, `gfx3d.EXTRA_*` added up, and the kinds of item, by
+    ## `lit_slot`.
+    mask int = 0
+    slots List[int] = []
+
+## Whether a shader with the effects `mask` draws a frame that uses `used`.
+fn covers(mask int, used int) bool
+    (mask & used) == used
 
 ## The first place in a `LitSet` for soft edges, and for a game's shaders.
 FRINGE_SLOT := 8
@@ -3648,11 +3664,17 @@ pub struct Metal
     ## What leaves out the items hidden behind solid boxes (std.gfx3d.78).
     pub hider gfx3d.Hider
     ## Each shader's library (std.gfx3d.41): the mesh shaders with its function.
+    ## 0 while its code is still among the last ones added, in `paint_codes`.
     paint_libs List[int] = []
+    paint_codes List[List[int]] = []
     ## The mesh pipelines (see `LitSet`), the set with every effect first, and
     ## the set this frame draws with.
     lit_sets List[LitSet] = []
     lit_now int = 0
+    ## What stands in for the pipelines that set lacks in this frame: the
+    ## place in it and the pipeline.
+    lit_lent List[(int, int)] = []
+    told Told
     ## What ambient occlusion needs (std.gfx3d.45): the pipelines that write
     ## the depths, the shares and the frame times the shares, made for the
     ## first frame that asks, and the two pictures between them, of the
@@ -4209,8 +4231,9 @@ fn or_error(target int, name str, args List[int])(int, str)
         (made, why)
 
 ## The libraries of `sources`, compiled at once; `rule` is the rule an error
-## names.
-fn libraries(device int, sources List[str], rule str) List[int] ! MetalError
+## names, and with `from` it says which shader of the game's own, the first
+## being that one. After an error none is left.
+fn libraries(device int, sources List[str], rule str, from int = -1) List[int] ! MetalError
     texts := [ns_string(source) for source in sources]
     made := at_once(
         [device for _ in sources],
@@ -4221,7 +4244,11 @@ fn libraries(device int, sources List[str], rule str) List[int] ! MetalError
         if made[i] == 0
             # Again, for what is wrong with it.
             _, why := or_error(device, "newLibraryWithSource:options:error:", [texts[i], 0])
-            return MetalError(why: "{rule}: {why}")
+            for library in made
+                # A message to nothing, 0, does nothing.
+                msg0(library, "release")
+            named := if from >= 0 then "shader {from + i}: " else ""
+            return MetalError(why: "{rule}: {named}{why}")
     made
 
 ## What a mesh pipeline is for: items with cut-outs, solid items without,
@@ -4751,6 +4778,7 @@ pub fn open() Metal ! MetalError
         whole: made[1],
         passes: passes,
         lit_sets: [LitSet(mask: FX_FULL, pipes: [])],
+        told: Told(),
         flake_over: 0,
         flake_add: 0,
         flakes: 0,
@@ -5732,25 +5760,27 @@ fn Metal.hold_records(mut self, records List[u8]) ! MetalError
         return
     copy_bytes(msg0(self.instances, "contents"), records)
 
-## Compiles the shader with `code` (std.gfx3d.41), the mesh shaders with its
-## function in them, and makes its pipelines with every effect for meshes that
-## do not bend.
-pub fn Metal.add_shader(mut self, code List[int]) ! MetalError
-    unsafe
-        held := objc_autoreleasePoolPush()
-        self.shader_added(code) else err
-            objc_autoreleasePoolPop(held)
-            return err
-        objc_autoreleasePoolPop(held)
+## Keeps the shader with `code` (std.gfx3d.41). `prepare` or the next frame
+## compiles all that were added since, at once.
+pub fn Metal.add_shader(mut self, code List[int])
+    self.paint_libs.push(0)
+    self.paint_codes.push(code)
 
-fn Metal.shader_added(mut self, code List[int]) ! MetalError
-    made := libraries(self.device, [shader_source(code)], "std.gfx3d.41")?
-    self.paint_libs.push(made[0])
-    first := OWN_SLOTS + 4 * (self.paint_libs.len() - 1)
-    self.build_lit([(0, first), (0, first + 1)]) else err
-        _ := self.paint_libs.pop()
-        msg0(made[0], "release")
-        return err
+## Compiles the shaders of the game's own that are not yet: for each the mesh
+## shaders with its function in them.
+fn Metal.shaders_ready(mut self) ! MetalError
+    if self.paint_codes.len() == 0
+        return
+    from := self.paint_libs.len() - self.paint_codes.len()
+    made := libraries(
+        self.device,
+        [shader_source(code) for code in self.paint_codes],
+        "std.gfx3d.41",
+        from: from,
+    )?
+    for i in 0..made.len()
+        self.paint_libs[from + i] = made[i]
+    self.paint_codes.clear()
 
 ## Where in `lit_sets` the set of `mask` is, added empty when it is new.
 fn Metal.lit_set(mut self, mask int) int
@@ -5808,48 +5838,76 @@ fn Metal.build_lit(mut self, wanted List[(int, int)]) ! MetalError
             self.lit_sets[at].pipes.push(0)
         self.lit_sets[at].pipes[slot] = pipes[i]
 
-## The set of pipelines `scene` is drawn with. Adds to `wanted` those no set
-## can stand in for: a kind's in the set with every effect, its first time, and
-## with it the one of this set. With `all` nothing is left to stand in for.
-fn Metal.lit_wanted(
-    mut self,
-    mut wanted List[(int, int)],
-    scene gfx3d.Scene,
-    slots List[int],
-    all bool,
-) int
-    mask := scene.lit_extras() & FX_TOLD
-    at := if mask == FX_TOLD or not self.sets then 0 else self.lit_set(mask)
-    # The four that any scene may ask for next are made the first time.
-    for slot in 0..4
-        if self.lit_lacks(0, slot) and not wanted.contains((0, slot))
-            wanted.push((0, slot))
-    for slot in slots
-        new := self.lit_lacks(0, slot)
-        if new and not wanted.contains((0, slot))
-            wanted.push((0, slot))
-        if at != 0 and (new or all) and self.lit_lacks(at, slot) and not wanted.contains((at, slot))
-            wanted.push((at, slot))
-    at
+## The set of `lit_sets` with the fewest effects that has all of `mask` and a
+## pipeline at `slot`, -1 for none.
+fn Metal.cover(self, mask int, slot int) int
+    mut best := -1
+    for i in 0..self.lit_sets.len()
+        has := self.lit_sets[i].mask
+        if covers(has, mask)
+            and not self.lit_lacks(i, slot)
+            and (best < 0 or has.count_ones() < self.lit_sets[best].mask.count_ones())
+            best = i
+    best
+
+## Which of `lit_sets` has the effects `mask`.
+fn Metal.set_of(mut self, mask int) int
+    if mask == FX_TOLD or not self.sets then 0 else self.lit_set(mask)
+
+fn Metal.want_lit(self, mut wanted List[(int, int)], at int, slot int)
+    if self.lit_lacks(at, slot) and not wanted.contains((at, slot))
+        wanted.push((at, slot))
+
+## Adds to `wanted` what has every effect `prepare` was told of so far, for
+## each kind of item it was told of, where nothing made has: it stands in for
+## the sets nobody named that hold no other effect. With one scene it is that
+## scene's own.
+fn Metal.stand_ins(mut self, mut wanted List[(int, int)])
+    at := self.set_of(self.told.mask)
+    for slot in self.told.slots
+        if self.cover(self.told.mask, slot) < 0
+            self.want_lit(mut wanted, at, slot)
 
 ## Chooses the set of pipelines for a frame of `scene` with the kinds of item
 ## in `slots`, and makes those that no set can stand in for, or when there are
-## none, one that is still lacking.
+## none, one that is still lacking, unless `prepare` was told of all its
+## effects. Without a `prepare` the set with every effect is made first.
 fn Metal.choose_lit(mut self, scene gfx3d.Scene, slots List[int]) ! MetalError
-    mut wanted := List[(int, int)]()
-    at := self.lit_wanted(mut wanted, scene, slots, false)
+    self.shaders_ready()?
+    mask := scene.lit_extras() & FX_TOLD
+    at := self.set_of(mask)
     self.lit_now = at
-    if at != 0 and wanted.len() == 0
-        for slot in slots
-            if wanted.len() == 0 and self.lit_lacks(at, slot)
-                wanted.push((at, slot))
+    self.lit_lent.clear()
+    mut wanted := List[(int, int)]()
+    mut later := List[(int, int)]()
+    if not self.told.any
+        # The four that any scene may ask for next are made the first time.
+        for slot in 0..4
+            self.want_lit(mut wanted, 0, slot)
+    for slot in slots
+        if not self.lit_lacks(at, slot)
+            continue
+        from := self.cover(mask, slot)
+        if from < 0
+            if not self.told.any
+                self.want_lit(mut wanted, 0, slot)
+            self.want_lit(mut wanted, at, slot)
+        else
+            self.lit_lent.push((slot, self.lit_sets[from].pipes[slot]))
+            if not covers(self.told.mask, self.lit_sets[from].mask & FX_TOLD)
+                later.push((at, slot))
+    if wanted.len() == 0 and later.len() > 0
+        wanted.push(later[0])
     if wanted.len() > 0
         self.build_lit(wanted)?
 
 ## The pipeline this frame draws the kind of item at `slot` with.
 fn Metal.lit_pipe(self, slot int) int
     if self.lit_lacks(self.lit_now, slot)
-        return self.lit_sets[0].pipes[slot]
+        for i in 0..self.lit_lent.len()
+            place, lent := self.lit_lent[i]
+            if place == slot
+                return lent
     self.lit_sets[self.lit_now].pipes[slot]
 
 ## Makes the passes over the frame that `run` would make for `scene`, when
@@ -5894,10 +5952,21 @@ fn Metal.passes_ready(mut self, scene gfx3d.Scene) ! MetalError
 ## the frame's pictures, the pipelines of the shadow map, of the passes over
 ## the frame and of what the items and particles are, and the mesh pipelines
 ## for the sets of effects they use, those of all scenes at once, so that no
-## frame waits for them (std.gfx3d.63).
-pub fn Metal.prepare(mut self, scenes List[gfx3d.Scene], w int, h int) ! MetalError
+## frame waits for them (std.gfx3d.63). A frame that uses only what the
+## scenes of all calls do, in whatever mix, then makes none. With `any_effect`
+## that holds for every effect there is.
+pub fn Metal.prepare(
+    mut self,
+    scenes List[gfx3d.Scene],
+    w int,
+    h int,
+    any_effect bool = false,
+) ! MetalError
     if w <= 0 or h <= 0
         return MetalError(why: "a picture needs a positive size")
+    self.told.any = true
+    if any_effect
+        self.told.mask = FX_TOLD
     unsafe
         held := objc_autoreleasePoolPush()
         self.all_ready(scenes, w, h) else err
@@ -5914,6 +5983,8 @@ fn Metal.all_ready(mut self, scenes List[gfx3d.Scene], w int, h int) ! MetalErro
     # a target will be larger than the frame.
     if not self.scales or scenes.any(|scene| scene.sharpen_now(false) > 0.0)
         self.sharpen_ready(not self.scales)?
+    self.shaders_ready()?
+    self.stand_ins(mut wanted)
     if wanted.len() > 0
         self.build_lit(wanted)?
 
@@ -5940,7 +6011,13 @@ fn Metal.scene_ready(mut self, mut wanted List[(int, int)], scene gfx3d.Scene) !
         edge := fringe_slot(scene.items[k].is_posed())
         if scene.fringe_of(k) > 0.0 and not slots.contains(edge)
             slots.push(edge)
-    _ := self.lit_wanted(mut wanted, scene, slots, true)
+    mask := scene.lit_extras() & FX_TOLD
+    self.told.mask = self.told.mask | mask
+    at := self.set_of(mask)
+    for slot in slots
+        self.want_lit(mut wanted, at, slot)
+        if not self.told.slots.contains(slot)
+            self.told.slots.push(slot)
 
 ## The source of the mesh shaders in which the shader with `code` gives the
 ## surface its color.
