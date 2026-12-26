@@ -3182,6 +3182,13 @@ pub SNOW_LEAF := 0.6
 pub SNOW_PATCH := 0.7
 pub SNOW_GRAIN := 16.0
 
+## The color of lying snow as the light takes it: in a graded frame, `linear`,
+## to the power 2.2.
+pub fn snow_color(linear bool) Vec3
+    if linear
+        return v3(SNOW_RED.pow(2.2), SNOW_GREEN.pow(2.2), SNOW_BLUE.pow(2.2))
+    v3(SNOW_RED, SNOW_GREEN, SNOW_BLUE)
+
 ## How much of a place snow covers, and the grain it gives the normal
 ## (std.gfx3d.130): `cover` is `Scene.snow_cover`, (`x`, `y`, `z`) where the
 ## place is, `up` how much its surface faces up, `tilt` how far its normal
@@ -6813,9 +6820,9 @@ pub fn rain_slot(square ShadowStep?, flip bool = false) List[float]
     ]
 
 ## 1 where the one texel of `map` over the place lets the rain down to it and
-## 0 where it does not, as `rain_open` with no soft edge: a streak is thin, and
-## this is read for every drop.
-fn rain_bare(map List[float], slot List[float], x float, y float, z float) float
+## 0 where it does not, as `rain_open` with no soft edge: a streak and a blade
+## of grass are thin, and this is read for every one.
+pub fn rain_bare(map List[float], slot List[float], x float, y float, z float) float
     if slot.len() < 12 or slot[11] <= 0.0
         return 1.0
     tx := x * slot[0] + slot[2]
@@ -9729,6 +9736,14 @@ pub struct Blade
     ## of it there is, 0 to 1, and its color.
     pub head float = 0.0
     pub ear Vec3
+    ## How white with snow its tip is, 0 to 1 (std.gfx3d.130), from
+    ## `GRASS_SNOW_FROM` of the way up on; how white all of it is, far off; and
+    ## the snow's color in the light of the ground.
+    pub snow float = 0.0
+    pub drift float = 0.0
+    ## How much of the ground at its foot is white, 0 to 1.
+    pub foot_snow float = 0.0
+    pub snow_lit Vec3
     ## Whether its upper half is broken, and the way that then points, about
     ## 1 long.
     pub broken bool = false
@@ -9738,6 +9753,36 @@ pub struct Blade
 ## is all dry.
 pub GRASS_STRAW_THIN := 0.35
 pub GRASS_BROKEN := 3.0
+
+## Under full snow a blade stands this share lower, and its snow starts so far
+## up it. The low blades at the feet are gone at the cover `GRASS_SNOW_FEET`.
+pub GRASS_SNOW_SINK := 0.65
+pub GRASS_SNOW_FROM := 0.3
+pub GRASS_SNOW_FEET := 0.5
+
+## The share of a field's blades that stand out of the snow under the cover
+## `c`: two thirds at 0.6, and one in ten at 1, so that a meadow is a white
+## field with a few tips.
+pub GRASS_SNOW_GONE := 0.9
+
+pub fn grass_left(c float) float
+    1.0 - GRASS_SNOW_GONE * c * c
+
+## Which those are: of the first `GRASS_SNOW_SENT` times as many blades of a
+## square, all that are sent, each stays by its own number. By their order
+## alone few blades would stand in rows.
+pub GRASS_SNOW_SENT := 3.0
+pub GRASS_SNOW_FADE := 0.1
+
+fn grass_snow_sent(c float) float
+    (GRASS_SNOW_SENT * grass_left(c)).min(1.0)
+
+## By this share of `reach`, and the more the nearer to it, a whole blade has
+## the snow of the ground it stands on (`snow_share`): so a meadow is as white
+## as the land past it, and no line shows where the blades end. A blade of three points shows its tip
+## over more of it: this share of the snow gives it the others' mean.
+pub GRASS_SNOW_FAR := 0.3
+pub GRASS_SNOW_WIDE := 0.6
 
 ## Two kinds of grass mix this many units to each side of their border.
 pub GRASS_MIX := 1.0
@@ -10177,6 +10222,11 @@ fn lawn_at(
 fn grass_litter(straw Vec3, dry float) GroundColor
     GroundColor(own: v3(1.0, 1.0, 1.0).times(1.0 - dry), laid: straw.times(0.8 * dry))
 
+## The same ground where snow covers the share `s` of it (std.gfx3d.130): the
+## snow is the ground's own color there, and grass changes only the rest.
+pub fn GroundColor.snowed(self, s float) GroundColor
+    self.to(GroundColor(own: v3(1.0, 1.0, 1.0), laid: v3(0.0, 0.0, 0.0)), s)
+
 fn GroundColor.times(self, k float) GroundColor
     GroundColor(own: self.own.times(k), laid: self.laid.times(k))
 
@@ -10265,7 +10315,10 @@ pub fn Scene.grass_blade(
     tz int,
     i int,
     shadow float = 1.0,
+    open float = 1.0,
 ) Blade?
+    # Snow comes down where the rain does (std.gfx3d.85, .130).
+    snowed := self.snow_cover.max(0.0).min(1.0) * open
     seed := grass_seed(tx, tz)
     u, v := grass_place(seed, i)
     a := grass_hash(seed + i * 9973)
@@ -10319,13 +10372,20 @@ pub fn Scene.grass_blade(
         ez := root.z - from.z
         sunk = field.curve * (ex * ex + ez * ez)
     share := field.share(away)
-    keep := share * field.blades().to_float() * dense
+    keep := share * field.blades().to_float() * dense * grass_snow_sent(snowed)
     mut grow := ((keep - i.to_float()) / (keep * GRASS_GROW + 1.0)).min(1.0)
+    if snowed > 0.0
+        # Its own number, of a turn's finest steps, against the share that stays.
+        stays := grass_left(snowed) / grass_snow_sent(snowed)
+        own := ((a >> 8) & 255).to_float() / 255.0
+        grow = grow.min((stays * (1.0 + GRASS_SNOW_FADE) - own) / GRASS_SNOW_FADE)
     if low_one
         past := (i - field.blades()).to_float()
         grow = ((GRASS_FEET - away) / GRASS_FEET_RISE).min(1.0) * GRASS_FEET_TALL
         if past >= keep * field.feet.max(0.0).min(1.0) * dense
             return none
+        # Snow buries them first.
+        grow *= (1.0 - snowed / GRASS_SNOW_FEET).max(0.0)
     if grow <= 0.0
         return none
     out := ((field.reach - away) / (field.reach * GRASS_SINK)).max(0.0).min(1.0)
@@ -10339,6 +10399,7 @@ pub fn Scene.grass_blade(
         * high_share
         * (1.0 + patchy * (patch_tall - 0.5))
         * (1.0 + tufts * (tuft_r * 1.2 - 0.6))
+        * (1.0 - GRASS_SNOW_SINK * snowed)
     if tall <= 0.0
         return none
     side := v3(turn.cos(), 0.0, turn.sin())
@@ -10387,7 +10448,10 @@ pub fn Scene.grass_blade(
     down := 0.5 - 0.5 * floor.y
     ambient := self.light.ambient + field.glow
     # A wet blade darkens as the ground under it, with no shine (std.gfx3d.123).
-    rained := 1.0 - self.grass_wet() * floor.y
+    # What snow lies on holds no wetness, on the ground or on a blade.
+    # The ground's grains are left out: they are too fine for a blade.
+    white, _ := snow_share(snowed, root.x, root.y, root.z, floor.y, 0.0, away: 1.0e9)
+    rained := 1.0 - self.grass_wet() * open * (1.0 - snowed) * floor.y
     lit := v3(
         ambient * sky.x - under.x * down + lambert * sun.x,
         ambient * sky.y - under.y * down + lambert * sun.y,
@@ -10479,6 +10543,34 @@ pub fn Scene.grass_blade(
         (high_c.y + (ends.y - high_c.y) * (1.0 - out)) * tint.y,
         (high_c.z + (ends.z - high_c.z) * (1.0 - out)) * tint.z,
     )
+    # Far off a blade is as white as its ground.
+    mut whole := 0.0
+    if snowed > 0.0 and eye != none
+        whole = (away / (field.reach * GRASS_SNOW_FAR)).min(1.0)
+        whole = whole * whole * (3.0 - 2.0 * whole)
+    tips := snowed * (1.0 - whole)
+    drift := white * whole
+    flakes := snow_color(linear)
+    ground_light := v3(
+        ambient * sky.x - under.x * down + level_light * sun.x,
+        ambient * sky.y - under.y * down + level_light * sun.y,
+        ambient * sky.z - under.z * down + level_light * sun.z,
+    )
+    mut foot_shown := under_foot.over(bare, laid_light)
+    if white > 0.0
+        # The snow on the ground, for the foot.
+        dry_floor := 1.0 - self.grass_wet() * open * (1.0 - white) * floor.y
+        floor_color := mixed(v3(sink.x * tint.x, sink.y * tint.y, sink.z * tint.z), flakes, white)
+        foot_shown = under_foot
+            .snowed(white)
+            .over(
+                v3(
+                    floor_color.x * ground_light.x,
+                    floor_color.y * ground_light.y,
+                    floor_color.z * ground_light.z,
+                ).times(dry_floor),
+                laid_light,
+            )
     # The same mean color at any distance (`grass_seen`).
     # Where fewer blades stand the eye sees deeper, and more of the ground.
     seen := GRASS_SEEN / dense.max(0.01)
@@ -10491,6 +10583,8 @@ pub fn Scene.grass_blade(
             * dense
             * high_share
             * (1.0 - GRASS_STRAW_THIN * dry)
+            * (1.0 - GRASS_SNOW_SINK * snowed)
+            * grass_left(snowed)
         deep = (slant / (1.0 - slant * slant).max(1.0e-6).sqrt() / thick.max(1.0e-6)).min(seen)
     hidden := 1.0 - deep / seen
     close := grass_ground(
@@ -10509,7 +10603,7 @@ pub fn Scene.grass_blade(
             grass_even(high.x * lit.x, low.x * lit.x, foot.x, close.x, hidden, from_near, from_far),
             grass_even(high.y * lit.y, low.y * lit.y, foot.y, close.y, hidden, from_near, from_far),
             grass_even(high.z * lit.z, low.z * lit.z, foot.z, close.z, hidden, from_near, from_far),
-        ).times(out)
+        ).times(out * (1.0 - tips - drift))
     mut taken := 0.0
     if fog := self.fog
         if from := eye
@@ -10538,11 +10632,19 @@ pub fn Scene.grass_blade(
         low: low,
         high: high,
         lit: lit,
-        foot: under_foot.over(bare, laid_light),
+        foot: foot_shown,
         even: even,
         taken: taken,
         sunk: sunk,
         head: head,
+        snow: tips,
+        drift: drift,
+        foot_snow: white,
+        snow_lit: v3(
+            flakes.x * ground_light.x,
+            flakes.y * ground_light.y,
+            flakes.z * ground_light.z,
+        ),
         broken: broken,
         fall: v3(0.0 - 0.85 * turn.sin(), -0.35, 0.85 * turn.cos()),
         ear: v3(straw.x * tint.x, straw.y * tint.y * 0.88, straw.z * tint.z * 0.8),
@@ -10566,13 +10668,23 @@ pub fn Scene.grass_shown(self, blade Blade, t float, eye float = 1.0, points int
     # The foot is the ground's color; a quarter of the way up it is the blade's.
     # A blade of three points has no point there: its foot is half the
     # ground's color, which gives it the mean color of a blade of five.
-    w := if points > 3 then (1.0 - 4.0 * t).max(0.0) else 0.5 - 0.5 * t
+    mut w := if points > 3 then (1.0 - 4.0 * t).max(0.0) else 0.5 - 0.5 * t
+    if points < 9
+        # Its next point is higher up, and white ground shows that.
+        w *= 1.0 - 0.5 * blade.foot_snow
     mut c := mixed(blade.low, blade.high, t)
     if blade.head > 0.0 and points == 9 and t > 0.74 and t < 0.999
         c = mixed(c, blade.ear, blade.head)
-    cr := c.x * blade.lit.x
-    cg := c.y * blade.lit.y
-    cb := c.z * blade.lit.z
+    mut cr := c.x * blade.lit.x
+    mut cg := c.y * blade.lit.y
+    mut cb := c.z * blade.lit.z
+    if blade.snow + blade.drift > 0.0
+        up := ((t - GRASS_SNOW_FROM) / (1.0 - GRASS_SNOW_FROM)).max(0.0)
+        lies := if points > 3 then 1.0 else GRASS_SNOW_WIDE
+        much := blade.snow * lies * (up * up * (3.0 - 2.0 * up)) + blade.drift
+        cr += (blade.snow_lit.x - cr) * much
+        cg += (blade.snow_lit.y - cg) * much
+        cb += (blade.snow_lit.z - cb) * much
     light := v3(
         cr + (blade.foot.x - cr) * w + blade.even.x,
         cg + (blade.foot.y - cg) * w + blade.even.y,
@@ -10772,9 +10884,14 @@ fn Scene.grass_part(
             )
         return
     mut tile := whole
-    keep := (field.share(away) * whole.count.to_float() * most).ceil().to_int().min(whole.count)
+    # What snow buries is not sent, but for a cover that may keep it off.
+    snowed := if self.covered() then 0.0 else self.snow_cover.max(0.0).min(1.0)
+    keep := (field.share(away) * whole.count.to_float() * most * grass_snow_sent(snowed))
+        .ceil()
+        .to_int()
+        .min(whole.count)
     tile.count = (keep - whole.first + whole.step - 1).max(0) / whole.step
-    if away < GRASS_FEET and field.feet > 0.0
+    if away < GRASS_FEET and field.feet > 0.0 and snowed < GRASS_SNOW_FEET
         # The low blades at the feet, after all of the square's.
         mut low_ones := whole
         low_ones.first = (whole.count + whole.step - 1) / whole.step * whole.step + whole.first
@@ -10943,6 +11060,12 @@ fn GroundPlaces.lay_out(mut self, grounds List[Ground]) bool
     self.resting = []
     true
 
+## Whether rain or snow makes the blades differ from place to place, by the
+## snow on them or a cover over them (std.gfx3d.85, .130). Only then does a
+## GPU run the blade shader that reads those.
+pub fn Scene.grass_weathered(self) bool
+    self.snow_cover > 0.0 or (self.wetness > 0.0 and self.covered())
+
 # The share of its light a blade on level ground loses in rain.
 fn Scene.grass_wet(self) float
     WET_DARK * WET_LEAF * self.wetness.max(0.0).min(1.0)
@@ -10956,8 +11079,9 @@ fn Scene.grass_wet(self) float
 ## color and the exposure; the sky's light and the tone's number; what a
 ## surface facing down loses and the fog's density; the fog's color and
 ## start; its falloff, the gusts' ripple, steady part and share, and their
-## clock (`time * speed`); at 53 what rain takes of a blade's light; then room for more and, from float 64, for eight
-## places that press blades down. A field's part: `at` and the ground's size; the points
+## clock (`time * speed`); at 53 what rain takes of a blade's light, at 54
+## `snow_cover`, and from 84 where the rain's square of the map is, `rain`
+## (`rain_slot`); then room for more. A field's part: `at` and the ground's size; the points
 ## across, the cells in a unit, where its heights start and where its cover
 ## does (under 0 for none); the cover's width and height, `height`, `width`;
 ## `root` and `through`; `tip` and `sway`; `far` and `reach`; `near` and the
@@ -10973,6 +11097,7 @@ pub fn Scene.grass_block(
     eye float = 1.0,
     lm Mat4? = none,
     slots List[float] = [],
+    rain List[float] = [],
 ) List[float]
     fields := self.grass.len().min(GRASS_FIELDS)
     mut out := [0.0 for _ in 0..GRASS_FRAME_FLOATS + fields * GRASS_FIELD_FLOATS]
@@ -11036,6 +11161,9 @@ pub fn Scene.grass_block(
     out[51] = origin_z
     out[52] = cell
     out[53] = self.grass_wet()
+    out[54] = self.snow_cover.max(0.0).min(1.0)
+    for i, v in rain.enumerate()
+        out[84 + i] = v
     for n, which in cells.enumerate()
         out[GRASS_GRID_AT + n / 4] += (which * (1 << (5 * (n % 4)))).to_float()
     for f, field in self.grass.enumerate()

@@ -1948,6 +1948,9 @@ struct Lawn
     pipeline int
     ## The one of fields whose ground has a growth picture (std.gfx3d.132).
     placed int
+    ## Both again for weather that differs by place, `placed` second
+    ## (gfx3d.Scene.grass_weathered): none until a scene has it.
+    weathered List[int]
     frame Block?
     frame_bytes int
     land Block?
@@ -1963,14 +1966,16 @@ struct Lawn
 
 ## The pipeline of grass: a list of triangles, no vertex input, solid, seen
 ## from both sides, tested against the depth and writing it.
-## `by_place` is for fields whose ground has a growth picture.
+## `by_place` is for fields whose ground has a growth picture, `weathered`
+## for scenes with snow or a cover (gfx3d.Scene.grass_weathered).
 fn make_grass_pipeline(
     device int,
     layout int,
     render_pass int,
     by_place bool = false,
+    weathered bool = false,
 ) int ! VulkanError
-    vs := shader(device, spirv.grass_vertex_words(by_place: by_place))?
+    vs := shader(device, spirv.grass_vertex_words(by_place: by_place, weathered: weathered))?
     fs_module := shader(device, spirv.grass_fragment_words())?
     name := c_text("main")
     stages := rec(2 * 48)
@@ -2107,6 +2112,7 @@ fn Vulkan.make_lawn(self) Lawn ! VulkanError
         set: set,
         pipeline: make_grass_pipeline(self.device, layout, self.render_pass)?,
         placed: make_grass_pipeline(self.device, layout, self.render_pass, by_place: true)?,
+        weathered: [],
         frame: none,
         frame_bytes: 0,
         land: none,
@@ -2116,6 +2122,22 @@ fn Vulkan.make_lawn(self) Lawn ! VulkanError
         index: [none, none, none],
         indexed: [0, 0, 0],
     )
+
+## The lawn with every pipeline `scene`'s grass is drawn with.
+fn Vulkan.lawn_ready(self, scene gfx3d.Scene) Lawn ! VulkanError
+    mut lawn := self.lawn else self.make_lawn()?
+    if scene.grass_weathered() and lawn.weathered.len() == 0
+        for by_place in [false, true]
+            lawn.weathered.push(
+                make_grass_pipeline(
+                    self.device,
+                    lawn.layout,
+                    self.render_pass,
+                    by_place: by_place,
+                    weathered: true,
+                )?,
+            )
+    lawn
 
 ## Keeps a ground for grass and returns its handle (std.gfx3d.95).
 pub fn Vulkan.add_ground(mut self, ground gfx3d.Ground) int
@@ -2147,7 +2169,7 @@ fn Vulkan.hold_grass(
     if self.lawn_tiles.len() == 0 and not scene.lawned()
         self.read_lawn(0, 0, 0, 0)?
         return
-    mut lawn := self.lawn else self.make_lawn()?
+    mut lawn := self.lawn_ready(scene)?
     lawn.places.turn()
     if self.land_changed.len() > 0
         if lawn.places.put(self.grounds, self.land_changed)
@@ -2196,6 +2218,7 @@ fn Vulkan.hold_grass(
         eye: self.eye_used,
         lm: if shadows then lm else none,
         slots: if shadows then gfx3d.shadow_slots(squares) else [],
+        rain: if shadows then gfx3d.rain_slot(scene.rain_square()) else [],
     )
     mut packed := List[u8]()
     packed.reserve(floats.len() * 4)
@@ -2276,6 +2299,7 @@ fn Vulkan.record_grass(self, scene gfx3d.Scene, to_clip List[float])(int, int)
         f32_at(push, i * 4, to_clip[i])
     sets := rec(8)
     i64_at(sets, 0, lawn.set)
+    weathered := scene.grass_weathered()
     mut points := 0
     mut bound := -1
     mut piped := 0
@@ -2283,7 +2307,10 @@ fn Vulkan.record_grass(self, scene gfx3d.Scene, to_clip List[float])(int, int)
         vkCmdBindDescriptorSets(cb, 0, lawn.layout, 0, 1, sets, 0, 0)
         for tile in self.lawn_tiles
             by_place := self.grounds[scene.grass[tile.field].ground].growth != none
-            wanted := if by_place then lawn.placed else lawn.pipeline
+            kind := if by_place then 1 else 0
+            mut wanted := if by_place then lawn.placed else lawn.pipeline
+            if weathered
+                wanted = lawn.weathered[kind]
             if wanted != piped
                 vkCmdBindPipeline(cb, 0, wanted)
                 piped = wanted
@@ -4878,8 +4905,8 @@ fn Vulkan.scene_ready(
         _ := self.sparks_ready()?
     if scene.rain > 0.0 and self.shower == none
         self.shower = self.make_shower()?
-    if scene.grass.len() > 0 and self.lawn == none
-        self.lawn = self.make_lawn()?
+    if scene.grass.len() > 0
+        self.lawn = self.lawn_ready(scene)?
     used := scene.lit_extras()
     mask := used - (used & gfx3d.EXTRA_WATER)
     if mask != used
