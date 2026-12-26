@@ -167,3 +167,16 @@ fn main()
     scene.time = 2.5
     air := scene.air(4.0)
     print("air {air.wx} {air.wy} {air.wz} at {air.time}, gust {air.gust} {air.speed} {air.ripple}; calm {calm.wx} {calm.wz}")
+
+    # The air's gust is the scene's (std.gfx3d.42): with gusts of the
+    # scene's own, what `std.chains` works out from the air's numbers is
+    # `scene.gust` at the same place.
+    scene.gusts = gfx3d.Gusts(speed: 1.0, ripple: 0.4, share: 0.5)
+    set := scene.air(4.0)
+    mut gap := 0.0
+    for k in 0..8
+        spot := gfx3d.v3(k.to_float() * 1.7 - 5.0, 1.0, k.to_float() * 0.9)
+        d := (spot.x * set.wx + spot.z * set.wz) / (set.wx * set.wx + set.wz * set.wz).sqrt()
+        felt := 1.0 - set.gust + set.gust * (set.speed * set.time - set.ripple * d).sin()
+        gap = gap.max((felt - scene.gust(spot)).abs())
+    print("gusts of the scene's own: {set.gust} {set.speed} {set.ripple}, the same as scene.gust to {gap < 1.0e-9}")

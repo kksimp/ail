@@ -457,19 +457,68 @@ pub fn Instance.reach(self, bends bool, low Vec3, high Vec3, wind Vec3? = none)(
     )
     (a.minus(pad), b.plus(pad))
 
-## How fast a swaying point swings, in radians a second, and how much a gust
-## changes across one unit of the world.
-SWAY_RATE := 2.5
-SWAY_WAVE := 1.5
+## How the wind gusts (std.gfx3d.42): the gusts pass a place `speed` radians a
+## second and lie `ripple` radians apart for each unit along the wind, so a
+## gust is `6.28 / ripple` units from the next; `share` of the wind's push
+## comes and goes with them and the rest is steady. A renderer holds `ripple`
+## in tenths, up to 6.3, and `share` in hundredths, from 0 to 1.
+pub struct Gusts
+    pub speed float = 2.5
+    pub ripple float = 1.5
+    pub share float = 0.35
+
+## `ripple` in tenths and `share` in hundredths, as a renderer holds them.
+pub fn Gusts.held(self)(int, int)
+    ((self.ripple * 10.0 + 0.5).floor().to_int().max(0).min(63), (self.share * 100.0 + 0.5).floor().to_int().max(0).min(100))
+
+## The ripple, the steady part of the push and the part that comes and goes,
+## as held.
+pub fn Gusts.parts(self)(float, float, float)
+    tenths, hundredths := self.held()
+    if tenths == 15 and hundredths == 35
+        return (1.5, 0.65, 0.35)
+    share := hundredths.to_float() / 100.0
+    (tenths.to_float() / 10.0, 1.0 - share, share)
+
+## The scene's gusts: `Scene.gusts`, or the usual ones.
+pub fn Scene.gusting(self) Gusts
+    self.gusts else Gusts()
+
+## The gusts' clock as an item's record carries it to a GPU's vertex shader.
+## With the gusts as they are by default it is `time * speed`. Otherwise, and
+## for a clock under 0, it is under 0: less the clock's place in its turn (0 to
+## 6.28) and less 8 times one more than `ripple`'s tenths plus 64 times
+## `share`'s hundredths.
+pub fn Scene.gust_clock(self) float
+    tenths, hundredths := self.gusting().held()
+    clock := self.time * self.gusting().speed
+    if tenths == 15 and hundredths == 35 and clock >= 0.0
+        return clock
+    turn := 6.283185307179586
+    0.0 - (clock - turn * (clock / turn).floor() + 8.0 * (tenths + 64 * hundredths + 1).to_float())
 
 ## Where the wind takes the world point `p` of `item` at the scene's `time`
 ## (std.gfx3d.42). The GPU's vertex shaders do the same.
 pub fn Scene.swayed(self, item Instance, p Vec3) Vec3
     blowing := self.wind else return p
     w := blowing.times(item.sway)
+    ripple, steady, share := self.gusting().parts()
     across := (w.x * w.x + w.z * w.z).sqrt().max(1.0e-6)
-    phase := self.time * SWAY_RATE - (p.x * w.x + p.z * w.z) / across * SWAY_WAVE
-    p.plus(w.times((p.y - item.at.y).abs() * (0.65 + 0.35 * phase.sin())))
+    phase := self.time * self.gusting().speed - (p.x * w.x + p.z * w.z) / across * ripple
+    p.plus(w.times((p.y - item.at.y).abs() * (steady + share * phase.sin())))
+
+## The gust at the place `p` (std.gfx3d.42): the share of the wind's full push
+## that is felt there now, a number without a unit, from `1 - 2 * share` to 1
+## of `Scene.gusts` (0.3 to 1 by default). It is `1 - share + share *
+## sin(speed * time - ripple * d)`, where `d` is how far `p` lies along the
+## wind's level direction; 1 without wind. A swaying item leans by this at
+## each of its points.
+pub fn Scene.gust(self, p Vec3) float
+    w := self.wind else return 1.0
+    ripple, steady, share := self.gusting().parts()
+    across := (w.x * w.x + w.z * w.z).sqrt().max(1.0e-6)
+    phase := self.time * self.gusting().speed - (p.x * w.x + p.z * w.z) / across * ripple
+    steady + share * phase.sin()
 
 ## Whether the wind moves the item at all.
 pub fn Scene.blows(self, item Instance) bool
@@ -991,6 +1040,9 @@ pub struct Scene
     ## The direction the wind blows in and, as its length, how hard: it sways
     ## the items with a `sway`, in time with `time` (std.gfx3d.42).
     pub wind Vec3? = none
+    ## How that wind gusts: how fast, how far apart, and how much of the push
+    ## comes and goes (std.gfx3d.42); `none` is `Gusts()`.
+    pub gusts Gusts? = none
 
 ## The line of sight through each place of the view (std.gfx3d.56): through
 ## `x`, `y`, each from -1 at the left and bottom to 1, it is the first plus `x`
@@ -2545,7 +2597,7 @@ fn Scene.put_placed(self, n int, x Vec3, y Vec3, z Vec3, mut out List[u8], bones
     out.push_f32_le(item.at.x)
     out.push_f32_le(item.at.y)
     out.push_f32_le(item.at.z)
-    out.push_f32_le(if blows then self.time * SWAY_RATE else 1.0)
+    out.push_f32_le(if blows then self.gust_clock() else 1.0)
     # The normal matrix's columns (the rotation after the inverse of the
     # scale), each with a part of the light's direction times its strength.
     ix := if sc.x == 0.0 then 0.0 else 1.0 / sc.x
@@ -6217,14 +6269,22 @@ pub fn sky_faces(sky Sky, size int = 128) List[image.Image] ! image.ImageError
 
 ## The air for `Chains.step` (std.gfx3d.98): the scene's wind as a speed of
 ## `speed` metres a second in its level direction, gusting in time with the
-## leaves the same wind sways (std.gfx3d.42). The length of `Scene.wind` is
+## leaves the same wind sways, by the scene's `gusts` (std.gfx3d.42). The length of `Scene.wind` is
 ## how far things bend, not a speed, so the speed is given. Still air
 ## without a wind.
 pub fn Scene.air(self, speed float) chains.Air
     if w := self.wind
         level := (w.x * w.x + w.z * w.z).sqrt()
         if level > 0.0
-            return chains.Air(wx: w.x / level * speed, wz: w.z / level * speed, time: self.time)
+            ripple, _, share := self.gusting().parts()
+            return chains.Air(
+                wx: w.x / level * speed,
+                wz: w.z / level * speed,
+                gust: share,
+                speed: self.gusting().speed,
+                ripple: ripple,
+                time: self.time,
+            )
     chains.Air(time: self.time)
 
 ## Turns the joints of a garment of `std.chains` to where its points are
