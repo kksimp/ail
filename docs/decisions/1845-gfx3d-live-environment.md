@@ -73,6 +73,11 @@ fresh: one side a call, the last whole round fading in over the next. The game n
   of each parts what both use, the shown pictures. A side has a shadow map of its own (32 MB): the game's keeps squares
   from frame to frame (`Light.shadow_turns`, and lamps on Metal), which a side drawn over it would have lost each frame. The wait had been 0.5 ms of a 1.3 ms call on an
   RTX 3070.
+- **The map is drawn once a round.** All six sides look from one place, so the round's first side lists everything
+  within `reach` for the map and the other five keep it and its matrix. No memory is added: the sides had that map
+  already. A moving thing's shadow lags by up to a round. Rejected: a map for each environment (32 MB each) and a smaller
+  map for the sides, which needs the map's size handed to every shader that reads it. On software Vulkan with 3,000 boxes
+  a side fell from 25 to 14 ms (`tools/job3d/sides.ail`).
 - **`reach` is 30 from the start**, not 80: on that card a side of what stands within 30 took 1.3 ms of the program's
   time with the wait, within 300 3.0 ms, and the car's paint shows little of what is farther. A game for strong machines
   raises it.

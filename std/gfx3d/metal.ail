@@ -4180,6 +4180,8 @@ pub struct Metal
     aside Aside
     pub side_ms float? = 0.0
     pub side_drawn bool = false
+    ## The shadow map the sides' own holds, for the round under way.
+    side_map gfx3d.SideMap? = none
 
 ## The address in `p`. `memmove` returns its first argument, and with no bytes
 ## to move touches nothing; reading the address back from a `mem` block took a
@@ -8060,6 +8062,13 @@ fn Metal.run(
     scene.hold_sun(mut self.square_keep, mut self.places[0])
     if shadows
         scene.reach(mut self.places[0], meshes)
+    # A later side of a round reads the map its first side drew.
+    mut kept_map := none
+    if to := side
+        if not to.fresh and shadows
+            if kept := self.side_map
+                if kept.handle == to.handle
+                    kept_map = kept
     c1 := time.mono_ns()
     self.seen.clear()
     self.places[0].seen_into(mut self.seen, self.order, scene.camera.sight())
@@ -8068,7 +8077,8 @@ fn Metal.run(
     self.hider[0].hide(scene, mut self.seen, self.places[0], meshes)
     # `self.places[0].reach` goes as it is: `spans := if shadows then self.places[0].reach else none`
     # made a copy of it, 48 bytes an item, every frame.
-    casters := if shadows then scene.casters(
+    # With the map already drawn nothing is planned for it.
+    casters := if kept_map != none then List[int]() elif shadows then scene.casters(
         self.order,
         boxes,
         bent,
@@ -8085,7 +8095,9 @@ fn Metal.run(
     # A lamp's squares of the shadow map are kept while nothing changes
     # within its reach (std.gfx3d.58).
     mut lamps_held := List[bool]()
-    if shadows and self.keeps_lamps
+    if kept_map != none
+        lamps_held = []
+    elif shadows and self.keeps_lamps
         lamps_held = scene.held_lamps(
             mut self.lamp_keep[0],
             self.places[0],
@@ -8099,13 +8111,13 @@ fn Metal.run(
         self.lamp_keep[0].forget()
         self.lamp_keep[0].faces = []
     self.lamps_kept = lamps_held.count(|h| h)
-    lm := if shadows then scene.light_matrix(
+    lm := if round := kept_map then round.lm elif shadows then scene.light_matrix(
         meshes,
         boxes: boxes,
         placed: self.places[0],
         spans: self.places[0].reach,
     ) else gfx3d.identity()
-    mut squares := if shadows then scene.shadow_squares(
+    mut squares := if round := kept_map then round.squares elif shadows then scene.shadow_squares(
         lm,
         meshes,
         boxes: boxes,
@@ -8154,10 +8166,19 @@ fn Metal.run(
     slots := gfx3d.shadow_slots(squares, flip: true)
     # The shadow map has its own command buffer, so that its GPU time is known.
     mut first_command := command
-    if shadows
+    if shadows and kept_map == none
         first_command = msg0(self.queue, "commandBuffer")
         self.encode_map(first_command, scene, squares, slots, plan, faces: self.lamp_keep[0].faces)?
         msg0(first_command, "commit")
+    if to := side
+        if kept_map == none
+            # A side that drew its own map from its own items leaves none for
+            # the others.
+            self.side_map = if to.fresh and shadows then gfx3d.SideMap(
+                handle: to.handle,
+                lm: lm,
+                squares: squares,
+            ) else none
     c4 := time.mono_ns()
     mut enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
     mut draws := 0
@@ -8696,7 +8717,7 @@ fn Metal.run(
     msg0(command, "commit")
     # Kept past the frame's autorelease pool, until `settle`.
     kept := msg0(command, "retain")
-    kept_first := if shadows then msg0(first_command, "retain") else 0
+    kept_first := if shadows and kept_map == none then msg0(first_command, "retain") else 0
     # The frame before, if it is still under way: the GPU goes on to this one
     # as soon as it has finished that one.
     mut before := ""

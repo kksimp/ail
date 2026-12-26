@@ -3109,7 +3109,10 @@ finish (std.gfx3d.89) in it, water neither bends nor tints what lies under it,
 and what is shiny in it mirrors `environment`, never the live pictures. An
 item shows in it as its `SHOWS_MIRROR` bit says (std.gfx3d.109), whatever its
 eye bit says. A frame's shadow map keeps the squares it holds
-(std.gfx3d.104): the sides have a map of their own. `prepare` with a scene whose
+(std.gfx3d.104): the sides have a map of their own. On a GPU that map is drawn once a round, with its first side,
+from every item the round holds, and the five after it read it; so the shadow
+of a thing that moved may lie in a mirror where it was for up to a round. Two
+live environments drawn in turn share that one map, so each of their sides draws it again. `prepare` with a scene whose
 `reflections` is live makes the pipelines of its sides too. Under a grade (std.gfx3d.39) it holds light from
 before the exposure and the tone, up to `LIVE_RANGE` (8) times white, so that
 both act once, in the frame that mirrors it, and a lamp keeps its color.
