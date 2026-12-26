@@ -3,6 +3,7 @@
 - Status: Accepted
 - Date: 2026-12-26
 - Decided by: AI (delegated, ADR 0076)
+- Amended by: [ADR 1820](1820-gfx3d-finish-not-material.md) (the curve, and where the place asked of the shadow map is moved)
 - Spec: std.gfx3d.92
 
 ## Context

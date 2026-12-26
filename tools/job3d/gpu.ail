@@ -1417,6 +1417,45 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 far_changed += 1
     print("skin: {skin_apart} of 65536 pixels differ from the processor's {skin_apart < 2500}")
     print("skin changes the picture close by: {skin_changed > 2000}, and no pixel far away: {far_changed == 0}")
+    # A finish does not make an item a material: with `shine` and `gloss`
+    # the two keep their highlights under a finish with nothing set, and
+    # skin wraps the light on them as the processor has it.
+    mut two_plain := made
+    for k in 0..2
+        two_plain[k].metal = none
+        two_plain[k].rough = none
+        two_plain[k].shine = 0.225
+        two_plain[k].gloss = 140.0
+    game.items = two_plain
+    game.finishes = []
+    mut bare_faces := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        bare_faces = gpu.render(game, 256, 256)?
+    two_plain[0].finish = 0
+    two_plain[1].finish = 0
+    game.items = two_plain
+    game.finishes = [gfx3d.Finish(near: 0.0)]
+    mut named_faces := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        named_faces = gpu.render(game, 256, 256)?
+    game.finishes = [gfx3d.Finish(scatter: 0x804020, near: 0.0, thick: 4.0)]
+    mut skin_faces := gpu.render(game, 256, 256)?
+    for _ in 0..12
+        skin_faces = gpu.render(game, 256, 256)?
+    faces_there := cpu.render(game, 256, 256)?
+    mut named_changed := 0
+    mut faces_apart := 0
+    mut faces_changed := 0
+    for y in 0..256
+        for x in 0..256
+            if named_faces.pixel(x, y) != bare_faces.pixel(x, y)
+                named_changed += 1
+            if not alike(skin_faces.pixel(x, y), faces_there.pixel(x, y))
+                faces_apart += 1
+            if skin_faces.pixel(x, y) != bare_faces.pixel(x, y)
+                faces_changed += 1
+    print("skin on items that are no materials: a finish with nothing set changes {named_changed} pixels {named_changed == 0}")
+    print("skin on items that are no materials: {faces_apart} of 65536 pixels differ from the processor's {faces_apart < 2500}, and it changes the picture {faces_changed > 1000}")
     game.finishes = []
     # And with puddles (std.gfx3d.82), whose pattern is whole-number work
     # that every renderer does alike.

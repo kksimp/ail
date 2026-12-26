@@ -35,6 +35,27 @@ fn ball(rings int, around int) gfx3d.Mesh
             indices.push(b)
     gfx3d.Mesh(positions: positions, normals: positions, indices: indices)
 
+## A 4 by 4 roughness picture: no red, so the first finish is everywhere.
+fn dull() image.Image ! image.ImageError
+    mut px := List[u8]()
+    for _ in 0..16
+        px.push(0.to_u8())
+        px.push(230.to_u8())
+        px.push(255.to_u8())
+        px.push(255.to_u8())
+    image.image(4, 4, bytes.from_list(px))?
+
+## How many pixels differ by more than `by` in a channel.
+fn off_by(a image.Image, b image.Image, by int) int
+    mut count := 0
+    for y in 0..a.height
+        for x in 0..a.width
+            for shift in [24, 16, 8]
+                if (part(a, x, y, shift) - part(b, x, y, shift)).abs() > by
+                    count += 1
+                    break
+    count
+
 ## How many pixels differ by more than 2 in a channel.
 fn differing(a image.Image, b image.Image) int
     mut count := 0
@@ -47,10 +68,12 @@ fn differing(a image.Image, b image.Image) int
     count
 
 fn main() ! render.RenderError
-    # The wrapped cosine: as before with no wrap, light from the edge on
-    # with some, and never more than 1.
+    # The wrapped cosine: the cosine with no wrap, and with some wherever
+    # the surface faces the light by the wrap or more; light from the edge
+    # on, to nothing at the wrap past it, and never more than 1.
     print("wrap {gfx3d.skin_wrap(0.5, 0.0)} {gfx3d.skin_wrap(-0.2, 0.0)} {gfx3d.skin_wrap(0.0, 0.5)} {gfx3d.skin_wrap(-0.5, 0.5)} {gfx3d.skin_wrap(1.0, 0.5)} {gfx3d.skin_wrap(-0.25, 1.0)}")
-    skin := gfx3d.Finish(scatter: 0x804020, near: 20.0, thick: 2.0)
+    print("facing the light as without: {gfx3d.skin_wrap(0.5, 0.5)} {gfx3d.skin_wrap(0.8, 0.35)} {gfx3d.skin_wrap(0.25, 0.5)}")
+    skin := gfx3d.Finish(scatter: 0x804020, near: 20.0, thick: 2.5)
     cloth := gfx3d.Finish(near: 10.0)
     cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.0), gfx3d.v3(0.0, 0.0, 0.0), 40.0, 1.0)
     mut scene := gfx3d.scene(cam, [], 0x000000)
@@ -88,18 +111,18 @@ fn main() ! render.RenderError
     scene.items = [one]
     near_by := r.render(scene, 96, 96)?
     # A little left of the middle, where the ball faces away from the sun.
-    print("plain past the edge {part(plain, 40, 48, 24)} skin lit there {part(near_by, 40, 48, 24) > 20}")
-    print("red furthest {part(near_by, 40, 48, 24) > part(near_by, 40, 48, 16) * 2 and part(near_by, 40, 48, 16) >= part(near_by, 40, 48, 8)}")
-    print("facing the sun about as before {(part(near_by, 84, 48, 24) - part(plain, 84, 48, 24)).abs() <= 6}")
+    print("plain past the edge {part(plain, 45, 48, 24)} skin lit there {part(near_by, 45, 48, 24) > 15}")
+    print("red furthest {part(near_by, 45, 48, 24) > part(near_by, 45, 48, 16) * 2 and part(near_by, 45, 48, 16) >= part(near_by, 45, 48, 8)}")
+    print("facing the sun as before {part(near_by, 84, 48, 24) == part(plain, 84, 48, 24) and part(near_by, 72, 48, 16) == part(plain, 72, 48, 16)}")
     # Seen from far, or with less `quality`, skin is the plain material.
-    scene.finishes = [gfx3d.Finish(scatter: 0x804020, near: 2000.0, thick: 2.0), cloth]
+    scene.finishes = [gfx3d.Finish(scatter: 0x804020, near: 2000.0, thick: 2.5), cloth]
     print("far form: {differing(r.render(scene, 96, 96)?, plain)} pixels differ")
     scene.finishes = [skin, cloth]
     scene.quality = 0.05
     print("low quality: {differing(r.render(scene, 96, 96)?, plain)} pixels differ")
     scene.quality = 1.0
     # With shadows the ball's own shadow does not keep the wrapped light
-    # off when the finish is as thick as the ball, and does when it is thin.
+    # off when the finish is thicker than the ball, and does when it is thin.
     scene.light = gfx3d.Light(
         dir: gfx3d.v3(-1.0, 0.0, 0.0),
         ambient: 0.0,
@@ -107,16 +130,47 @@ fn main() ! render.RenderError
         shadows: true,
     )
     shadowed := r.render(scene, 96, 96)?
-    print("with shadows: {differing(shadowed, near_by)} differ, past the edge as without {(part(shadowed, 40, 48, 24) - part(near_by, 40, 48, 24)).abs() <= 6}")
+    print("with shadows: {off_by(shadowed, near_by, 12)} differ, past the edge as without {(part(shadowed, 45, 48, 24) - part(near_by, 45, 48, 24)).abs() <= 3}")
     scene.finishes = [gfx3d.Finish(scatter: 0x804020, near: 20.0, thick: 0.0), cloth]
     thin := r.render(scene, 96, 96)?
-    print("thin: darker past the edge {part(thin, 40, 48, 24) < part(shadowed, 40, 48, 24)}")
+    print("thin: darker past the edge {part(thin, 45, 48, 24) < part(shadowed, 45, 48, 24)}")
     # A lamp's light wraps too.
     scene.finishes = [skin, cloth]
     scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 0.0, diffuse: 0.0, points: [
-        gfx3d.PointLight(at: gfx3d.v3(6.0, 0.0, 0.0), color: 0xffffff, strength: 1.0, reach: 20.0),
+        gfx3d.PointLight(at: gfx3d.v3(6.0, 0.0, 0.0), color: 0xffffff, strength: 4.0, reach: 20.0),
     ])
     lamp_skin := r.render(scene, 96, 96)?
     scene.items = [bare]
     lamp_plain := r.render(scene, 96, 96)?
-    print("lamp: plain {part(lamp_plain, 40, 48, 24)} skin lit {part(lamp_skin, 40, 48, 24) > 10}")
+    print("lamp: plain {part(lamp_plain, 45, 48, 24)} skin lit {part(lamp_skin, 45, 48, 24) > 10}")
+    # A finish does not make an item a material: one with `shine`, `gloss`
+    # and a roughness picture keeps its highlight, and with a scatter of
+    # next to nothing its picture (a finish with no scatter: to the bit).
+    grey := dull() else err
+        return render.RenderError(why: err.why)
+    rough := r.add_texture(grey)
+    mut face := gfx3d.Instance(
+        mesh: head,
+        at: gfx3d.v3(0.0, 0.0, 0.0),
+        color: 0xe0ac8c,
+        shine: 0.225,
+        gloss: 140.0,
+        roughness: rough,
+    )
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(-0.55, -0.45, -0.35).unit(),
+        ambient: 0.24,
+        diffuse: 1.0,
+    )
+    scene.items = [face]
+    unnamed := r.render(scene, 96, 96)?
+    face.finish = 0
+    scene.items = [face]
+    print("no material: {not face.material()}, code {gfx3d.finish_code(0.225, 0, none)}, read back {near_to(gfx3d.finish_of(gfx3d.finish_code(0.225, 0, 1)).0, 0.225)}")
+    scene.finishes = [gfx3d.Finish(near: 20.0), cloth]
+    print("a finish with nothing set: {off_by(r.render(scene, 96, 96)?, unnamed, 0)} pixels differ")
+    scene.finishes = [gfx3d.Finish(scatter: 0x010000, near: 20.0), cloth]
+    print("a scatter of 0x010000: {off_by(r.render(scene, 96, 96)?, unnamed, 1)} pixels differ by more than 1")
+    scene.finishes = [skin, cloth]
+    worn := r.render(scene, 96, 96)?
+    print("skin on it: {off_by(worn, unnamed, 8) > 100} and no pixel brighter where it faces the sun {part(worn, 60, 40, 24) == part(unnamed, 60, 40, 24)}")
