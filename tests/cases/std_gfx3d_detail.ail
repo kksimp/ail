@@ -1,49 +1,387 @@
-## std.gfx3d.52: a mesh's levels of detail, chosen by how far an item is from
-## the camera's eye.
+## std.gfx3d.106 and std.gfx3d.107: detail by size on the screen, and the
+## budget that steers the quality. Every line says what was
+## tested and ends true.
 use std.gfx3d
-use std.gfx3d.render
+use std.gfx3d.detail
 
-fn counts(mut r render.Renderer, scene gfx3d.Scene) str ! render.RenderError
-    _ := r.render(scene, 64, 64)?
-    times := r.timings() else return "none"
-    "{times.draws} draws, {times.triangles} triangles"
+fn looking(fov float) gfx3d.Scene
+    gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 1.6, 0.0), gfx3d.v3(0.0, 1.6, -10.0), fov, 16.0 / 9.0),
+        [],
+        0,
+    )
 
-fn main() ! render.RenderError
-    mut r := render.software()
-    shape := gfx3d.tube(gfx3d.arc(gfx3d.v3(0.0, -1.0, 0.0), gfx3d.v3(0.0, 1.0, 0.0), 0.0, 6), 0.5)
-    post := r.add_mesh(shape)
-    slab := r.add_mesh(gfx3d.box(1.0, 2.0, 1.0))
-    full := shape.triangle_count()
-    print("the post has more triangles than the box: {full > 12}")
-    origin := gfx3d.v3(0.0, 0.0, 0.0)
-    items := [
-        gfx3d.Instance(mesh: post, at: origin, color: 0xff0000),
-        gfx3d.Instance(mesh: slab, at: gfx3d.v3(2.0, 0.0, 0.0), color: 0x00ff00),
-    ]
-    near := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 0.0, 8.0), origin, 50.0, 1.0), items, 0)
-    middle := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 0.0, 30.0), origin, 50.0, 1.0), items, 0)
-    far := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 0.0, 90.0), origin, 50.0, 1.0), items, 0)
-    before := counts(mut r, middle)?
-    print("no levels: {counts(mut r, near)? == before} {before == "2 draws, {full + 12} triangles"}")
+fn ahead(metres float) gfx3d.Vec3
+    gfx3d.v3(0.0, 1.6, 0.0 - metres)
 
-    r.set_detail(post, [gfx3d.Detail(from: 20.0, mesh: slab), gfx3d.Detail(from: 60.0)])?
-    print("near: {counts(mut r, near)? == before}")
-    print("from 20 the box stands in: {counts(mut r, middle)?}")
-    print("from 60 nothing: {counts(mut r, far)?}")
-    # The mesh is chosen before anything is drawn, so a picture with levels is
-    # the picture of the scene that names the other mesh.
-    with_levels := r.render(middle, 64, 64)?
-    mut named := middle
-    named.items[0].mesh = slab
-    mut plain := render.software()
-    _ := plain.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
-    _ := plain.add_mesh(gfx3d.box(1.0, 2.0, 1.0))
-    print("same picture: {with_levels.pixels == plain.render(named, 64, 64)?.pixels}")
-    print("picked near: {r.pick(near, 32.0, 32.0, 64, 64) else -1} far: {r.pick(far, 32.0, 32.0, 64, 64) else -1}")
+## The time between frames for `work` ms of work on a screen that shows a
+## frame every `pace` ms.
+fn shown(work float, pace float) float
+    (work / pace).ceil().max(1.0) * pace
 
-    r.set_detail(post, [])?
-    print("taken away: {counts(mut r, far)? == before}")
-    r.set_detail(post, [gfx3d.Detail(from: 30.0, mesh: slab), gfx3d.Detail(from: 10.0)]) else err
-        print(err.why)
-    r.set_detail(post, [gfx3d.Detail(from: 5.0, mesh: 9)]) else err
-        print(err.why)
+## Runs a budget for 120 s against a load that jumps at 20 s (a frame then
+## takes 12 ms plus 9 for each unit of quality) and eases at 70 s. Gives the
+## seconds from the jump until the quality last changed before 70 s, the
+## changes between 30 s and 70 s, the quality at 70 s and at the end, and
+## what `cost_at(0.7)` says at the end.
+fn budget_run(known bool)(float, int, float, float, float)
+    mut d := detail.detail()
+    d.pace(16.7)
+    mut t := 0.0
+    mut last := 1.0
+    mut settled := 0.0
+    mut late := 0
+    mut at70 := 0.0
+    while t < 120.0
+        base := if t > 70.0 then 2.0 else (if t > 20.0 then 12.0 else 4.0)
+        work := base + 9.0 * d.quality()
+        frame := shown(work, 16.7)
+        if known
+            d.spent(frame, work_ms: work)
+        else
+            d.spent(frame)
+        if t <= 70.0
+            at70 = d.quality()
+        t += frame / 1000.0
+        if d.quality() != last
+            if t > 20.0 and t < 30.0
+                settled = t - 20.0
+            if t > 30.0 and t < 70.0
+                late += 1
+            last = d.quality()
+    (settled, late, at70, d.quality(), d.cost_at(0.7) else -1.0)
+
+fn main()
+    people := detail.Kind(from: [150.0, 20.0, 12.0, 4.0])
+    scene := looking(62.0)
+
+    # A face 0.24 m tall on a picture 1080 high: its size, and its level.
+    mut d := detail.detail()
+    k := d.kind(people)
+    d.view(scene, 1080.0, 1.0 / 60.0)
+    one := d.pick(k, 1, ahead(1.0), 0.24)
+    far := d.pick(k, 2, ahead(18.0), 0.24)
+    gone := d.pick(k, 3, ahead(200.0), 0.24)
+    print("sizes: {(one.pixels - 215.7).abs() < 0.5} {(far.pixels - 12.0).abs() < 0.1}; levels {one.level} {far.level} {gone.level} of {people.from.len()}")
+
+    # Half the tangent of half the angle of view, twice the size; and the
+    # size is by distance, so it is the same beside the view's middle.
+    mut z := detail.detail()
+    kz := z.kind(people)
+    wide := looking(90.0)
+    narrow := looking(53.13010235)
+    z.view(wide, 1080.0, 0.016)
+    a := z.pick(kz, 1, ahead(10.0), 1.0)
+    side := z.pick(kz, 2, gfx3d.v3(6.0, 1.6, -8.0), 1.0)
+    z.view(narrow, 1080.0, 0.016)
+    b := z.pick(kz, 1, ahead(10.0), 1.0)
+    print("zoom doubles the size: {(b.pixels / a.pixels - 2.0).abs() < 1.0e-6}; the same beside the middle: {(side.pixels - a.pixels).abs() < 1.0e-9}")
+
+    # Walking back and forth over a limit by 5% never changes the level; 20%
+    # past it does, with a fade of a quarter second.
+    mut w := detail.detail()
+    kw := w.kind(people)
+    limit := 0.24 * 1080.0 * scene.camera.zoom() / 2.0 / 20.0
+    mut changes := 0
+    mut was := -1
+    for f in 0..240
+        w.view(scene, 1080.0, 1.0 / 60.0)
+        c := w.pick(kw, 1, ahead(limit * (if f % 20 < 10 then 1.05 else 0.95)), 0.24)
+        if was >= 0 and c.level != was
+            changes += 1
+        was = c.level
+    mut mixes := List[float]()
+    mut seen_was := -1
+    for f in 0..30
+        w.view(scene, 1080.0, 1.0 / 60.0)
+        c := w.pick(kw, 1, ahead(limit * 0.8), 0.24)
+        if c.level != was and seen_was < 0
+            seen_was = c.was
+            mixes.push(c.mix)
+        elif seen_was >= 0
+            mixes.push(c.mix)
+        was = c.level
+    mut rises := mixes.len() > 0
+    for i in 1..mixes.len()
+        if mixes[i] < mixes[i - 1]
+            rises = false
+    print("over a limit by 5%: {changes} changes; 20% past it: level {was} from {seen_was}, mix from {mixes[0]:.2} up to {mixes[mixes.len() - 1]:.1} in {mixes.count(|m| m < 1.0)} frames, never down {rises}")
+
+    # The same walk towards a thing gives the same levels at 30 and at 60
+    # frames a second, a frame apart at most.
+    mut levels30 := List[int]()
+    mut levels60 := List[int]()
+    for fps in [30, 60]
+        mut t := detail.detail()
+        kt := t.kind(people)
+        for f in 0..fps * 6
+            at := 40.0 - 6.0 * (f + 1).to_float() / fps.to_float()
+            t.view(scene, 1080.0, 1.0 / fps.to_float())
+            c := t.pick(kt, 1, ahead(at), 0.24)
+            if fps == 30
+                levels30.push(c.level)
+            elif f % 2 == 1
+                levels60.push(c.level)
+    mut differ := 0
+    for i in 0..levels30.len()
+        if levels30[i] != levels60[i]
+            differ += 1
+    print("30 and 60 frames a second: levels {levels30[0]} to {levels30[levels30.len() - 1]}, apart in {differ <= 3} few frames")
+
+    # Slots: of 12 faces up close only 4 are at level 0, the largest; a
+    # newcomer a tenth larger does not take a place, one a half larger does.
+    mut s := detail.detail()
+    ks := s.kind(detail.Kind(from: [150.0, 20.0, 12.0, 4.0], slots: [4, 12]))
+    mut most := 0
+    mut who := List[int]()
+    for f in 0..90
+        s.view(scene, 1080.0, 1.0 / 60.0)
+        mut best := 0
+        who.clear()
+        for id in 0..12
+            c := s.pick(ks, id, ahead(0.6 + id.to_float() * 0.05), 0.24)
+            if c.level == 0
+                best += 1
+                who.push(id)
+        most = most.max(best)
+    print("slots: never more than 4 at their best {most == 4}, the nearest four {who == [0, 1, 2, 3]}")
+    # A place at a level counts those at finer ones too, whether or not the
+    # finer level has a limit of its own.
+    mut counts := List[str]()
+    for slots in [[4, 12], [0, 12], [12, 4]]
+        mut m := detail.detail()
+        km := m.kind(detail.Kind(from: [150.0, 20.0, 12.0, 4.0], slots: slots))
+        mut worst := 0
+        mut at := List[int]()
+        for f in 0..90
+            m.view(scene, 1080.0, 1.0 / 60.0)
+            at = [0, 0, 0]
+            for id in 0..30
+                at[m.pick(km, id, ahead(0.6 + id.to_float() * 0.01), 0.24).level] += 1
+            worst = worst.max(at[0] + at[1])
+        counts.push("{slots}: {at}, at most {worst}")
+    print("30 faces, places and how many at each level, and at level 1 or finer: {counts.join("; ")}")
+    mut tenth := 9
+    mut half := 9
+    for f in 0..90
+        s.view(scene, 1080.0, 1.0 / 60.0)
+        for id in 0..12
+            _ := s.pick(ks, id, ahead(0.6 + id.to_float() * 0.05), 0.24)
+        tenth = s.pick(ks, 50, ahead(0.75 / 1.1), 0.24).level
+    for f in 0..90
+        s.view(scene, 1080.0, 1.0 / 60.0)
+        mut best := 0
+        for id in 0..12
+            if s.pick(ks, id, ahead(0.6 + id.to_float() * 0.05), 0.24).level == 0
+                best += 1
+        half = s.pick(ks, 51, ahead(0.75 / 1.5), 0.24).level
+        most = most.max(best + (if half == 0 then 1 else 0))
+    print("a newcomer a tenth larger than the smallest seated stays at level {tenth}; one a half larger gets level {half}; still at most 4: {most == 4}")
+
+    # One that is not picked gives its place to one in view that wants it;
+    # after two seconds it is forgotten.
+    mut g := detail.detail()
+    kg := g.kind(detail.Kind(from: [150.0, 20.0], slots: [1]))
+    for f in 0..30
+        g.view(scene, 1080.0, 1.0 / 60.0)
+        _ := g.pick(kg, 1, ahead(0.8), 0.24)
+        _ := g.pick(kg, 2, ahead(1.0), 0.24)
+    for f in 0..60
+        g.view(scene, 1080.0, 1.0 / 60.0)
+        _ := g.pick(kg, 2, ahead(1.0), 0.24)
+    waiting := g.pick(kg, 2, ahead(1.0), 0.24).level
+    g.view(scene, 1080.0, 1.0 / 60.0)
+    back := g.pick(kg, 1, ahead(0.8), 0.24)
+    mut after := 9
+    for f in 0..200
+        g.view(scene, 1080.0, 1.0 / 60.0)
+        after = g.pick(kg, 2, ahead(1.0), 0.24).level
+    print("away for a second: back at level {back.level} with no fade {back.mix == 1.0}, as the other has its place at {waiting}; forgotten after two: {g.len(kg) == 1}, the other still at level {after}")
+
+    # Out of view a thing keeps its level for a second, then is at the
+    # coarsest that is drawn; its shadow's level goes on by its size.
+    mut u := detail.detail()
+    ku := u.kind(people)
+    for f in 0..10
+        u.view(scene, 1080.0, 1.0 / 60.0)
+        _ := u.pick(ku, 1, ahead(1.0), 0.24)
+    mut soon := 9
+    mut late := detail.Choice(level: 9, was: 9, mix: 0.0, shadow: 9, pixels: 0.0)
+    for f in 0..120
+        u.view(scene, 1080.0, 1.0 / 60.0)
+        c := u.pick(ku, 1, ahead(1.0), 0.24, seen: false)
+        if f == 30
+            soon = c.level
+        late = c
+    u.view(scene, 1080.0, 1.0 / 60.0)
+    _ := u.pick(ku, 1, ahead(1.0), 0.24)
+    u.view(scene, 1080.0, 1.0 / 60.0)
+    again := u.pick(ku, 1, ahead(1.0), 0.24)
+    print("out of view: level {soon} after half a second, {late.level} after two, shadow {late.shadow}; in view again level {again.level}")
+
+    # A jump of the camera settles everything in one frame with no fade,
+    # and otherwise at most ten things change level in a frame.
+    mut j := detail.detail()
+    kj := j.kind(people)
+    for f in 0..40
+        j.view(scene, 1080.0, 1.0 / 60.0)
+        for id in 0..60
+            _ := j.pick(kj, id, ahead(30.0 + id.to_float() * 0.01), 0.24)
+    mut moved := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 1.6, -29.5), gfx3d.v3(0.0, 1.6, -40.0), 62.0, 16.0 / 9.0),
+        [],
+        0,
+    )
+    j.view(moved, 1080.0, 1.0 / 60.0)
+    mut settled := 0
+    mut before := [0 for _ in 0..60]
+    for id in 0..60
+        c := j.pick(kj, id, ahead(30.0 + id.to_float() * 0.01), 0.24)
+        if c.level == 0 and c.mix == 1.0
+            settled += 1
+        before[id] = c.level
+    # Now a step back of 1.4 m: no jump, so ten a frame, sixteen fades at most.
+    slow := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 1.6, -28.1), gfx3d.v3(0.0, 1.6, -40.0), 62.0, 16.0 / 9.0),
+        [],
+        0,
+    )
+    mut most_changes := 0
+    mut most_fades := 0
+    for f in 0..40
+        j.view(slow, 1080.0, 1.0 / 60.0)
+        mut changed := 0
+        mut fades := 0
+        for id in 0..60
+            c := j.pick(kj, id, ahead(30.0 + id.to_float() * 0.01), 0.24)
+            if c.level != before[id]
+                changed += 1
+            if c.mix < 1.0
+                fades += 1
+            before[id] = c.level
+        most_changes = most_changes.max(changed)
+        most_fades = most_fades.max(fades)
+    print("a camera jump settles all 60 in one frame: {settled == 60}; else at most {most_changes} change in a frame and {most_fades} fade at once, all at level {before[59]} in the end")
+
+    # What to load next: those that would be finer were it ready, largest
+    # first, one out of view at half its size.
+    mut l := detail.detail()
+    kl := l.kind(people)
+    l.view(scene, 1080.0, 1.0 / 60.0)
+    held := l.pick(kl, 7, ahead(1.0), 0.24, loaded: 2)
+    _ := l.pick(kl, 8, ahead(0.6), 0.24, loaded: 2, seen: false)
+    _ := l.pick(kl, 9, ahead(0.9), 0.24, loaded: 2)
+    _ := l.pick(kl, 10, ahead(30.0), 0.24, loaded: 2)
+    wants := l.wants()
+    print("not loaded: drawn at level {held.level}; wanted {[w.id for w in wants]} at levels {[w.level for w in wants]}")
+
+    # The same limit in metres, and a lower quality felt in full, in part
+    # and not at all.
+    mut q := detail.detail()
+    full := q.kind(people)
+    part := q.kind(detail.Kind(from: [150.0, 20.0, 12.0, 4.0], weight: 0.5))
+    fixed := q.kind(detail.Kind(from: [150.0, 20.0, 12.0, 4.0], weight: 0.0))
+    q.view(scene, 1080.0, 1.0 / 60.0)
+    reach := q.reach(full, 1, 0.24)
+    at_limit := q.pick(full, 1, ahead(reach), 0.24)
+    mut lower := looking(62.0)
+    lower.quality = 0.5
+    q.view(lower, 1080.0, 1.0 / 60.0)
+    print("reach of level 1: {reach:.1} m, where it is {at_limit.pixels:.1} pixels; at quality a half: {q.reach(full, 1, 0.24) / reach:.3} {q.reach(part, 1, 0.24) / reach:.3} {q.reach(fixed, 1, 0.24) / reach:.3}")
+    print("a kind that is not there: level {q.pick(99, 1, ahead(1.0), 1.0).level}, reach {q.reach(99, 0, 1.0)}")
+
+    # The budget (std.gfx3d.107), with the work known: after a jump in load
+    # the quality settles within 5 s where frames fit again, stays there,
+    # and rises once the load eases.
+    b_settled, b_late, b_at70, b_end, b_cost := budget_run(true)
+    print("budget: settled {b_settled < 5.0} in under 5 s at a quality where 12 + 9q fits 16.7: {12.0 + 9.0 * b_at70 <= 16.7}; changes in the next 40 s: {b_late}; after the load eased it rose: {b_end > b_at70 * 1.5}; a frame at quality 0.7 would take {b_cost:.1} ms")
+    # With only the time between frames: the same, and its tries to rise are few and taken back.
+    blind, tries, low, high, none_known := budget_run(false)
+    print("by the time between frames alone: settled {blind < 9.0}, fits {12.0 + 9.0 * low <= 16.7}, tries in 40 s: {tries <= 4}, rose later {high > low}, cost unknown {none_known < 0.0}")
+    # One long frame in thirty changes nothing; nor does a budget that is
+    # off or held.
+    mut spiky := detail.detail()
+    spiky.pace(16.7)
+    for f in 0..600
+        spiky.spent(if f % 30 == 7 then 50.0 else 16.7, work_ms: 14.0)
+    mut off := detail.detail()
+    mut kept := detail.detail()
+    kept.pace(16.7)
+    kept.hold(0.8)
+    for f in 0..600
+        off.spent(40.0)
+        kept.spent(40.0)
+    print("one long frame in thirty: quality {spiky.quality()}; no pace given: {off.quality()}; held: {kept.quality()}")
+    kept.hold(none)
+    for f in 0..60
+        kept.spent(40.0)
+    print("let go, it steers again: {kept.quality() < 0.8}; never under {detail.QUALITY_LEAST}: {kept.quality() >= detail.QUALITY_LEAST}")
+
+    # A start with slow frames that load: the first second is left out, and
+    # so are frames said to load, but not loading that never ends.
+    mut start := detail.detail()
+    start.pace(16.7)
+    for f in 0..20
+        start.spent(50.0, work_ms: 48.0)
+    for f in 0..200
+        start.spent(
+            if f % 5 == 0 then 60.0 else 9.0,
+            work_ms: if f % 5 == 0 then 60.0 else 9.0,
+            loading: f % 5 == 0,
+        )
+    calm := start.quality()
+    for f in 0..200
+        start.spent(40.0, work_ms: 40.0 * start.quality(), loading: true)
+    print("slow frames that load take nothing: {calm >= 1.0}; loading for 8 s does: {start.quality() < calm}")
+
+    # Much room, from the lowest quality: back at 1 in 6 s.
+    mut roomy := detail.detail()
+    roomy.pace(16.7)
+    roomy.hold(0.5)
+    roomy.hold(none)
+    mut took := 0.0
+    while roomy.quality() < 1.0 and took < 60.0
+        roomy.spent(16.7, work_ms: 5.0 + 4.0 * roomy.quality())
+        took += 0.0167
+    print("much room: from 0.5 to 1 in under 6 s: {took < 6.0}")
+
+    # A pace out of reach. Where the quality saves 0.6 ms in 9 it comes back
+    # and is left alone; where it saves 4 in 20 it stays down, as it does
+    # when the load grows by half while it is left alone.
+    for known in [true, false]
+        mut stuck := detail.detail()
+        stuck.pace(6.0)
+        mut under := 0
+        for f in 0..6000
+            took_ms := 8.4 + 0.6 * stuck.quality()
+            stuck.spent(took_ms, work_ms: if known then took_ms else none)
+            if stuck.quality() < 1.0
+                under += 1
+        print("lowering saves 0.6 of 9 ms, work known {known}: quality {stuck.quality()}, lower for under a fifth of the time: {under < 1200}")
+        for f in 0..600
+            stuck.spent(
+                5.0 + 9.0 * stuck.quality(),
+                work_ms: if known then 5.0 + 9.0 * stuck.quality() else none,
+            )
+        print("the load grows and lowering helps: quality {stuck.quality()}")
+    mut helps := detail.detail()
+    helps.pace(6.0)
+    for f in 0..3000
+        helps.spent(12.0 + 8.0 * helps.quality(), work_ms: 12.0 + 8.0 * helps.quality())
+    print("lowering saves 4 of 20 ms: quality {helps.quality()}")
+
+    # A person's face and clothes: two kinds picked with one id, each with
+    # its own limits, places and levels.
+    mut two := detail.detail()
+    face := two.kind(detail.Kind(from: [150.0, 40.0, 16.0, 4.0], slots: [1]))
+    clothes := two.kind(detail.Kind(from: [400.0, 60.0]))
+    mut pair := List[int]()
+    for f in 0..3
+        two.view(scene, 1080.0, 1.0 / 60.0)
+        for id in 1..3
+            head := two.pick(face, id, ahead(id.to_float()), 0.24)
+            coat := two.pick(clothes, id, ahead(id.to_float()), 1.2)
+            if f == 2
+                pair.push(head.level)
+                pair.push(coat.level)
+    print("face and clothes with one id: levels {pair}; things of each kind {two.len(face)} {two.len(clothes)}")

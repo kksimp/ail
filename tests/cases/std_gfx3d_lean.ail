@@ -40,12 +40,18 @@ fn main()
     print("cut-outs do: {count(spirv.lit_fragment_words(covered: true, extras: gfx3d.EXTRA_CUTOUTS), 252) == 1}")
     # The cut-outs' depth pass reads the picture's alpha and nothing else.
     print("cut-outs' depth: {costs(spirv.cut_fragment_words(covered: true))}")
-    # Metal's source has the same pair, and every function once.
+    # Metal's source for the solid items has no such call.
     msl := metal.library_source()
-    print("metal: one mesh_f, one mesh_whole_f: {msl.count("fragment float4 mesh_f(") == 1 and msl.count("fragment float4 mesh_whole_f(") == 1}")
-    print("metal: nothing else twice: {msl.count("fragment float4 air_f(") == 1 and msl.count("struct Spark") == 1 and msl.count("vertex V mesh_v(") == 1}")
-    whole := msl.slice(msl.find("mesh_whole_f(") else 0, msl.len())
-    print("metal: mesh_whole_f throws no pixel away: {whole.len() > 2000 and not whole.contains("discard_fragment")}")
+    whole := metal.whole_source()
+    print("metal: a solid item's shader throws no pixel away: {msl.count("discard_fragment") == 2 and whole.count("discard_fragment") == 1 and whole.contains("bool hole = false;")}")
+    # The meshes' source and the passes' are compiled apart: each function is
+    # in one of them.
+    passes := metal.passes_source()
+    print("metal: the meshes' part: {msl.count("fragment float4 mesh_f(") == 1 and msl.count("vertex V mesh_v(") == 1 and not msl.contains("air_f(")}")
+    print("metal: the passes' part: {passes.count("fragment float4 air_f(") == 1 and passes.count("struct Spark") == 1 and not passes.contains("mesh_f(")}")
+    # The soft edge of a cut-out (std.gfx3d.113) leaves out what is all inside.
+    fringe := metal.fringe_source()
+    print("metal: the soft edges' part: {fringe.contains("bool hole = cut <= 0.0 || inside >= 1.0;") and fringe.contains("return float4(done, edge_share);") and fringe.count("float edge_share") == 1}")
     # Each effect's code is in the shader only with its bit.
     names := ["lamp shadows", "patches", "sky", "bounce", "grade", "fog", "steps", "mirror"]
     for k, name in names.enumerate()

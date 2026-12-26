@@ -32,7 +32,9 @@ fn main() !
     for extras in [
         1, 2, 4, 8, 15, 16, 32, 64, 128, 240, 511, 512, 640, 1023, 1024, 1536, 2047, 2560, 3584,
         4095, 6656, 8191, 8320, 10880, 16383, 16896, 19456, 27264, 32767, 32768, 32769, 65535,
-        65536, 98305, 131071,
+        65536, 98305, 131071, 131072, 131073, 131087, 131327, 132096, 132224, 197760, 261119,
+        262143, 2097152, 2162687, 4194304, 6815743, 8388624, 8519679, 1048592, 9568255, 67108864,
+        67108928, 76677119, 83361791, 16908288, 100139007, 134217728, 134218240, 234356735,
     ]
         write("{dir}/gfx3d_lfs{extras}.spv", spirv.lit_fragment_words(extras: extras))?
     # A veil's (std.gfx3d.68), which reads the frame's depths.
@@ -42,6 +44,17 @@ fn main() !
     # A veil in a scene that mirrors the frame before (std.gfx3d.84) does not.
     write("{dir}/gfx3d_halo_march.spv", spirv.halo_march_fragment_words())?
     write("{dir}/gfx3d_lvfs_frame.spv", spirv.lit_fragment_words(extras: 131071, veiled: true))?
+    write("{dir}/gfx3d_lvfs_finish.spv", spirv.lit_fragment_words(extras: 262143, veiled: true))?
+    # Water that mirrors, foams and runs with the wind (std.gfx3d.120): with
+    # every effect, alone, and with the mirror but no frame before.
+    for extras in [
+        244449279, 134217728, 110231551, 100663296, 76677119, 43122687, 33554432, 33554560,
+        33562752,
+    ]
+        write(
+            "{dir}/gfx3d_lvfs_water{extras}.spv",
+            spirv.lit_fragment_words(extras: extras, veiled: true),
+        )?
     write("{dir}/gfx3d_gfs.spv", spirv.glow_fragment_words())?
     # The cut-outs' depth pass in the frame (std.gfx3d.25).
     write("{dir}/gfx3d_cutdepth.spv", spirv.cut_fragment_words(covered: true))?
@@ -50,8 +63,11 @@ fn main() !
     write("{dir}/gfx3d_shfs.spv", spirv.lit_fragment_words(code: code))?
     # Its Metal source, for `tools/check-msl.py FILE`.
     fs.write_text("{dir}/gfx3d_shader.metal", metal.shader_source(code))?
-    # The source the Metal renderer compiles, as it puts it together.
+    # The four sources the Metal renderer compiles, as it puts them together.
     fs.write_text("{dir}/gfx3d_library.metal", metal.library_source())?
+    fs.write_text("{dir}/gfx3d_whole.metal", metal.whole_source())?
+    fs.write_text("{dir}/gfx3d_passes.metal", metal.passes_source())?
+    fs.write_text("{dir}/gfx3d_fringe.metal", metal.fringe_source())?
     write("{dir}/gfx3d_pvs.spv", spirv.particle_vertex_words())?
     write("{dir}/gfx3d_aofs.spv", spirv.occlusion_fragment_words())?
     write("{dir}/gfx3d_shaftfs.spv", spirv.shaft_fragment_words())?
@@ -69,7 +85,13 @@ fn main() !
     write("{dir}/gfx3d_aobfs.spv", spirv.occlusion_blend_fragment_words())?
     write("{dir}/gfx3d_aohfs.spv", spirv.occlusion_fragment_words(coarse: true))?
     write("{dir}/gfx3d_aobhfs.spv", spirv.occlusion_blend_half_fragment_words())?
+    write("{dir}/gfx3d_enlargefs.spv", spirv.enlarge_fragment_words())?
+    write("{dir}/gfx3d_sharpenfs.spv", spirv.sharpen_fragment_words())?
     write("{dir}/gfx3d_pfs.spv", spirv.particle_fragment_words())?
+    # Grass, without and with a growth picture under it (std.gfx3d.132).
+    write("{dir}/gfx3d_grvs.spv", spirv.grass_vertex_words())?
+    write("{dir}/gfx3d_grpvs.spv", spirv.grass_vertex_words(by_place: true))?
+    write("{dir}/gfx3d_grfs.spv", spirv.grass_fragment_words())?
     write("{dir}/gfx3d_ovs.spv", spirv.overlay_vertex_words())?
     write("{dir}/gfx3d_ofs.spv", spirv.overlay_fragment_words())?
     write("{dir}/gfx3d_cfs.spv", spirv.cut_fragment_words())?

@@ -1,0 +1,750 @@
+## A coat on a body that moves (spec std.gfx3d.134, ADR 1843): a garment of
+## `std.chains` whose chains hang from the joints of a figure, not from a rigid
+## item. Every place of it goes where the body's joints take the cloth there,
+## blended as the cloth's own vertices are, and the chains' shift and turn come
+## on top, so it leaves the body with no crease.
+##
+##     mut coat := wear.worn(mut cloth, garment, skirt, roots, rest, first, limbs: legs)
+##     # every frame, with `item.pose` holding the body's joints:
+##     coat.hang(mut cloth, item.pose, place: item.model())
+##     cloth.step(dt, scene.air(1.0))
+##     coat.bend(cloth, mut item.pose)
+use std.chains
+use std.gfx3d
+
+## A part of the body that cloth lies against: a capsule that goes where
+## `joint` goes. `from` and `to` are the ends of its middle line in the mesh's
+## space, with no movement, and `wide` and `narrow` its radius at each.
+pub struct Limb
+    pub joint int
+    pub from gfx3d.Vec3
+    pub to gfx3d.Vec3
+    pub wide float
+    pub narrow float
+
+## A garment on a body: what `worn` makes.
+pub struct Worn
+    ## The garment's number in the `Chains` it was made with, for
+    ## `Chains.fade`, `reset` and `remove`.
+    pub id int
+    ## Where its joints begin in the pose, one for each link:
+    ## `first + chain * points + link`.
+    pub first int
+    chains int
+    points int
+    # A node is a place of a chain: its root, then its points, chain by chain.
+    # Three numbers each, with no movement.
+    at List[float]
+    # The body's joints that move a node: `joints[from[n]..from[n + 1]]`, with
+    # their shares. The last point of a chain goes with the node above it,
+    # which is the last link's joint.
+    from List[int]
+    joints List[int]
+    shares List[float]
+    limbs List[Limb]
+    # How far each node is from each limb's middle line with no movement.
+    clear List[float]
+    # The limb each node lies nearest, -1 for one midway between two, and the
+    # way to each node from each limb's middle line, of length 1.
+    near List[int]
+    way List[float]
+    # How many places between neighbouring chains are looked after, and the pairs.
+    between int
+    pairs int
+    # This frame's: the blend of each node, twelve numbers; where each node is
+    # in the mesh's space with no chains; the limbs; what goes to `Chains`.
+    blend List[float]
+    still List[float]
+    moved List[float]
+    lines List[float]
+    turns List[float]
+    ways List[float]
+    roots List[float]
+    rest List[float]
+    bodies List[float]
+    # Where each node is drawn, in the mesh's space.
+    drawn List[float]
+    # From the world to the mesh.
+    back List[float]
+
+## Hangs `garment` on a body and adds it to `cloth`. `mesh` is the cloth as the
+## body alone bends it, with its joints and weights (std.gfx3d.26), before any
+## vertex is given to the garment's own joints; the body's mesh will do for a
+## tight garment. `roots` and `rest` are as `Chains.set` takes them, in the
+## mesh's space with no movement. The garment's joints begin at `first`; weights
+## of `mesh` on those are left out. `limbs` keeps the cloth off the legs.
+pub fn worn(
+    mut cloth chains.Chains,
+    garment chains.Garment,
+    mesh gfx3d.Mesh,
+    roots List[float],
+    rest List[float],
+    first int,
+    limbs List[Limb] = [],
+) Worn
+    requires garment.chains > 0 and garment.points > 0
+    requires roots.len() == garment.chains * 3
+    requires rest.len() == garment.chains * garment.points * 3
+    mut g := garment
+    g.bodies = garment.bodies.max(limbs.len())
+    count := g.chains * (g.points + 1)
+    mut out := Worn(
+        id: cloth.add(g),
+        first: first,
+        chains: g.chains,
+        points: g.points,
+        at: [],
+        from: [0],
+        joints: [],
+        shares: [],
+        limbs: limbs,
+        clear: [],
+        near: [],
+        way: [],
+        between: if g.linked then g.between.max(0) else 0,
+        pairs: if g.ring and g.chains > 2 then g.chains else g.chains - 1,
+        blend: [0.0 for _ in 0..count * 12],
+        still: [0.0 for _ in 0..count * 3],
+        moved: [0.0 for _ in 0..count * 3],
+        lines: [0.0 for _ in 0..limbs.len() * 8],
+        turns: [0.0 for _ in 0..limbs.len() * 9],
+        ways: [0.0 for _ in 0..count * limbs.len() * 3],
+        roots: roots,
+        rest: rest,
+        bodies: [0.0 for _ in 0..limbs.len() * 8],
+        drawn: [0.0 for _ in 0..count * 3],
+        back: [],
+    )
+    for c in 0..g.chains
+        for k in 0..3
+            out.at.push(roots[c * 3 + k])
+        for k in 0..g.points * 3
+            out.at.push(rest[c * g.points * 3 + k])
+    skinned := mesh.skinned()
+    for n in 0..count
+        if skinned and n % (g.points + 1) != g.points
+            out.share(mesh, n)
+        out.from.push(out.joints.len())
+        mut best := 1.0e300
+        mut mine := -1
+        for k in 0..limbs.len()
+            limb := limbs[k]
+            x, y, z, w := off(
+                out.at[n * 3],
+                out.at[n * 3 + 1],
+                out.at[n * 3 + 2],
+                limb.from.x,
+                limb.from.y,
+                limb.from.z,
+                limb.to.x - limb.from.x,
+                limb.to.y - limb.from.y,
+                limb.to.z - limb.from.z,
+            )
+            gap := (x * x + y * y + z * z).sqrt()
+            out.clear.push(gap)
+            free := gap - limb.wide * (1.0 - w) - limb.narrow * w
+            out.way.extend(if gap > 0.0 then [x / gap, y / gap, z / gap] else [0.0, 0.0, 0.0])
+            # A thigh and its shin are one side: beside the knee the ways from
+            # both are alike.
+            other := (n * limbs.len() + mine.max(0)) * 3
+            alike := mine >= 0
+                and gap > 0.0
+                and x * out.way[other] + y * out.way[other + 1] + z * out.way[other + 2] > gap * 0.7
+            if (free - best).abs() < 0.005 and not alike
+                mine = -1
+            elif free < best and gap > 0.0
+                mine = k
+            best = best.min(free)
+        out.near.push(mine)
+    out
+
+## The way from the nearest point of a line to a point, and how far along the
+## line that is, 0 to 1: the line starts at `s` and goes `t`.
+fn off(
+    x float,
+    y float,
+    z float,
+    sx float,
+    sy float,
+    sz float,
+    tx float,
+    ty float,
+    tz float,
+)(float, float, float, float)
+    long := tx * tx + ty * ty + tz * tz
+    w := if long > 0.0 then (((x - sx) * tx + (y - sy) * ty + (z - sz) * tz) / long).max(0.0).min(1.0) else 0.0
+    (x - sx - tx * w, y - sy - ty * w, z - sz - tz * w, w)
+
+## Gives node `n` the joints of the cloth where it is nearest: the weights at
+## the nearest point of the nearest triangle, or of the nearest vertex of a
+## mesh with no triangles.
+fn Worn.share(mut self, mesh gfx3d.Mesh, n int)
+    p := gfx3d.v3(self.at[n * 3], self.at[n * 3 + 1], self.at[n * 3 + 2])
+    mut best := 1.0e300
+    mut ends := [0, 0, 0]
+    mut parts := [1.0, 0.0, 0.0]
+    for t in 0..mesh.indices.len() / 3
+        a := mesh.indices[t * 3]
+        b := mesh.indices[t * 3 + 1]
+        c := mesh.indices[t * 3 + 2]
+        far, u, v := nearest(p, spot(mesh, a), spot(mesh, b), spot(mesh, c))
+        if far < best
+            best = far
+            ends = [a, b, c]
+            parts = [1.0 - u - v, u, v]
+    if mesh.indices.len() < 3
+        for i in 0..mesh.vertex_count()
+            d := spot(mesh, i).minus(p)
+            if d.dot(d) < best
+                best = d.dot(d)
+                ends = [i, i, i]
+    start := self.joints.len()
+    mut sum := 0.0
+    for e in 0..3
+        for k in 0..4
+            w := parts[e] * mesh.weights[ends[e] * 4 + k]
+            j := mesh.joints[ends[e] * 4 + k].max(0)
+            if not (w > 0.001) or (j >= self.first and j < self.first + self.chains * self.points)
+                continue
+            sum += w
+            mut at := start
+            while at < self.joints.len() and self.joints[at] != j
+                at += 1
+            if at == self.joints.len()
+                self.joints.push(j)
+                self.shares.push(0.0)
+            self.shares[at] += w
+    for at in start..self.joints.len()
+        self.shares[at] = self.shares[at] / sum
+
+fn spot(mesh gfx3d.Mesh, i int) gfx3d.Vec3
+    gfx3d.v3(mesh.positions[i * 3], mesh.positions[i * 3 + 1], mesh.positions[i * 3 + 2])
+
+## The square of how far `p` is from the triangle `a`, `b`, `c`, and the shares
+## of `b` and `c` in its nearest point.
+fn nearest(p gfx3d.Vec3, a gfx3d.Vec3, b gfx3d.Vec3, c gfx3d.Vec3)(float, float, float)
+    ab := b.minus(a)
+    ac := c.minus(a)
+    ap := p.minus(a)
+    d00 := ab.dot(ab)
+    d01 := ab.dot(ac)
+    d11 := ac.dot(ac)
+    d20 := ap.dot(ab)
+    d21 := ap.dot(ac)
+    area := d00 * d11 - d01 * d01
+    if area > 1.0e-18
+        u := (d11 * d20 - d01 * d21) / area
+        v := (d00 * d21 - d01 * d20) / area
+        if u >= 0.0 and v >= 0.0 and u + v <= 1.0
+            return (apart(ap, ab, ac, u, v), u, v)
+    # Outside, or a triangle with no area: the nearest of its three edges.
+    u := if d00 > 0.0 then (d20 / d00).max(0.0).min(1.0) else 0.0
+    v := if d11 > 0.0 then (d21 / d11).max(0.0).min(1.0) else 0.0
+    bc := c.minus(b)
+    long := bc.dot(bc)
+    w := if long > 0.0 then (p.minus(b).dot(bc) / long).max(0.0).min(1.0) else 0.0
+    one := apart(ap, ab, ac, u, 0.0)
+    two := apart(ap, ab, ac, 0.0, v)
+    three := apart(ap, ab, ac, 1.0 - w, w)
+    if one <= two and one <= three
+        return (one, u, 0.0)
+    if two <= three
+        return (two, 0.0, v)
+    (three, 1.0 - w, w)
+
+fn apart(ap gfx3d.Vec3, ab gfx3d.Vec3, ac gfx3d.Vec3, u float, v float) float
+    d := ap.minus(ab.times(u)).minus(ac.times(v))
+    d.dot(d)
+
+## Before `Chains.step`, every frame: gives the garment its roots, its places
+## at rest and its limbs where `pose`, the body's joints, has them. `place` is
+## the item's `model()` when the chains are in the world, none when they are in
+## the mesh's space; its size must be the same in all directions. A joint `pose`
+## does not have moves nothing. A place at rest that a limb has moved into is
+## put outside it, though never farther from its middle line than it is with no
+## movement: a leg that steps forward takes the cloth along.
+pub fn Worn.hang(mut self, mut cloth chains.Chains, pose List[gfx3d.Mat4], place gfx3d.Mat4? = none)
+    self.mix_joints(pose)
+    self.set_limbs(pose)
+    mut m := [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    self.back = m
+    if p := place
+        if inv := p.inverse()
+            m = p.m
+            self.back = inv.m
+    size := (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt()
+    self.keep_out()
+    held := self.limbs.len()
+    row := self.points + 1
+    for c in 0..self.chains
+        for p in 0..row
+            n := c * row + p
+            x := self.moved[n * 3]
+            y := self.moved[n * 3 + 1]
+            z := self.moved[n * 3 + 2]
+            gx := m[0] * x + m[4] * y + m[8] * z + m[12]
+            gy := m[1] * x + m[5] * y + m[9] * z + m[13]
+            gz := m[2] * x + m[6] * y + m[10] * z + m[14]
+            if p == 0
+                self.roots[c * 3] = gx
+                self.roots[c * 3 + 1] = gy
+                self.roots[c * 3 + 2] = gz
+            else
+                k := (c * self.points + p - 1) * 3
+                self.rest[k] = gx
+                self.rest[k + 1] = gy
+                self.rest[k + 2] = gz
+    for j in 0..held
+        s := j * 8
+        b := j * 8
+        x := self.lines[s]
+        y := self.lines[s + 1]
+        z := self.lines[s + 2]
+        u := x + self.lines[s + 3]
+        v := y + self.lines[s + 4]
+        w := z + self.lines[s + 5]
+        self.bodies[b] = m[0] * x + m[4] * y + m[8] * z + m[12]
+        self.bodies[b + 1] = m[1] * x + m[5] * y + m[9] * z + m[13]
+        self.bodies[b + 2] = m[2] * x + m[6] * y + m[10] * z + m[14]
+        self.bodies[b + 3] = m[0] * u + m[4] * v + m[8] * w + m[12]
+        self.bodies[b + 4] = m[1] * u + m[5] * v + m[9] * w + m[13]
+        self.bodies[b + 5] = m[2] * u + m[6] * v + m[10] * w + m[14]
+        self.bodies[b + 6] = self.lines[s + 6] * size
+        self.bodies[b + 7] = self.lines[s + 7] * size
+    cloth.set(self.id, self.roots, self.rest, bodies: self.bodies)
+
+## Where the places at rest go so that no limb is in them: `still` with each
+## place taken out, then the places between neighbouring chains.
+fn Worn.keep_out(mut self)
+    held := self.limbs.len()
+    row := self.points + 1
+    for k in 0..self.still.len()
+        self.moved[k] = self.still[k]
+    if held == 0
+        return
+    # The ways from the limbs, wherever those turned.
+    for n in 0..self.chains * row
+        for j in 0..held
+            q := (n * held + j) * 3
+            for k in 0..3
+                self.ways[q + k] = self.turns[j * 9 + k] * self.way[q]
+                    + self.turns[j * 9 + 3 + k] * self.way[q + 1]
+                    + self.turns[j * 9 + 6 + k] * self.way[q + 2]
+    for c in 0..self.chains
+        for p in 1..row
+            self.clear_place(c * row + p, c * row + p, 0.0)
+    for s in 0..self.between
+        b := (s + 1).to_float() / (self.between + 1).to_float()
+        for c in 0..self.pairs
+            for p in 1..row
+                self.clear_place(c * row + p, (c + 1) % self.chains * row + p, b)
+
+## How far a place of the cloth is from the middle line of limb `l` with no
+## movement: it has the shares `u0` and `u1` of node `n` and the one below it,
+## and `v0` and `v1` of `o` and the one below that.
+fn Worn.apart_still(self, n int, o int, l int, u0 float, u1 float, v0 float, v1 float) float
+    i := n * 3
+    j := o * 3
+    # The last node of the last chain has none below it.
+    p := if u1 > 0.0 or v1 > 0.0 then 3 else 0
+    a := self.limbs[l].from
+    b := self.limbs[l].to
+    x, y, z, _ := off(
+        self.at[i] * u0 + self.at[i + p] * u1 + self.at[j] * v0 + self.at[j + p] * v1,
+        self.at[i + 1] * u0
+            + self.at[i + p + 1] * u1
+            + self.at[j + 1] * v0
+            + self.at[j + p + 1] * v1,
+        self.at[i + 2] * u0
+            + self.at[i + p + 2] * u1
+            + self.at[j + 2] * v0
+            + self.at[j + p + 2] * v1,
+        a.x,
+        a.y,
+        a.z,
+        b.x - a.x,
+        b.y - a.y,
+        b.z - a.z,
+    )
+    (x * x + y * y + z * z).sqrt()
+
+## Takes the place `b` of the way from node `n` to node `o` out of every limb,
+## along its way from that limb with no movement, and both nodes with it. A
+## node goes to its own side of the limb it lies nearest even when that limb
+## has passed it.
+fn Worn.clear_place(mut self, n int, o int, b float)
+    a := 1.0 - b
+    held := self.limbs.len()
+    for j in 0..held
+        s := j * 8
+        dx, dy, dz, w := off(
+            self.moved[n * 3] * a + self.moved[o * 3] * b,
+            self.moved[n * 3 + 1] * a + self.moved[o * 3 + 1] * b,
+            self.moved[n * 3 + 2] * a + self.moved[o * 3 + 2] * b,
+            self.lines[s],
+            self.lines[s + 1],
+            self.lines[s + 2],
+            self.lines[s + 3],
+            self.lines[s + 4],
+            self.lines[s + 5],
+        )
+        mut thick := self.lines[s + 6] * (1.0 - w) + self.lines[s + 7] * w
+        gap := dx * dx + dy * dy + dz * dz
+        own := n == o and self.near[n] == j
+        if gap >= thick * thick and not own
+            continue
+        thick = thick.min(
+            if n == o then self.clear[n * held + j] else self.apart_still(n, o, j, a, 0.0, b, 0.0),
+        )
+        if gap >= thick * thick and not own
+            continue
+        u := (n * held + j) * 3
+        v := (o * held + j) * 3
+        nx := self.ways[u] * a + self.ways[v] * b
+        ny := self.ways[u + 1] * a + self.ways[v + 1] * b
+        nz := self.ways[u + 2] * a + self.ways[v + 2] * b
+        long := (nx * nx + ny * ny + nz * nz).sqrt()
+        if long < 1.0e-6
+            continue
+        along := (dx * nx + dy * ny + dz * nz) / long
+        go := if own then thick - along else (thick * thick - gap + along * along).sqrt() - along
+        if go <= 0.0
+            continue
+        by := go / long / (a * a + b * b)
+        self.moved[n * 3] += nx * by * a
+        self.moved[n * 3 + 1] += ny * by * a
+        self.moved[n * 3 + 2] += nz * by * a
+        if o != n
+            self.moved[o * 3] += nx * by * b
+            self.moved[o * 3 + 1] += ny * by * b
+            self.moved[o * 3 + 2] += nz * by * b
+
+## Each node's blend of the body's joints, and where it takes the node.
+fn Worn.mix_joints(mut self, pose List[gfx3d.Mat4])
+    row := self.points + 1
+    for n in 0..self.chains * row
+        b := n * 12
+        if n % row == self.points
+            for k in 0..12
+                self.blend[b + k] = self.blend[b - 12 + k]
+        else
+            for k in 0..12
+                self.blend[b + k] = 0.0
+            mut whole := 1.0
+            for e in self.from[n]..self.from[n + 1]
+                j := self.joints[e]
+                if j >= pose.len() or pose[j].m.len() != 16
+                    continue
+                w := self.shares[e]
+                whole -= w
+                for col in 0..4
+                    self.blend[b + col * 3] += w * pose[j].m[col * 4]
+                    self.blend[b + col * 3 + 1] += w * pose[j].m[col * 4 + 1]
+                    self.blend[b + col * 3 + 2] += w * pose[j].m[col * 4 + 2]
+            # What no joint takes stays as it is.
+            self.blend[b] += whole
+            self.blend[b + 4] += whole
+            self.blend[b + 8] += whole
+        x := self.at[n * 3]
+        y := self.at[n * 3 + 1]
+        z := self.at[n * 3 + 2]
+        for k in 0..3
+            self.still[n * 3 + k] = self.blend[b + k] * x
+                + self.blend[b + 3 + k] * y
+                + self.blend[b + 6 + k] * z
+                + self.blend[b + 9 + k]
+
+## Each limb where its joint has it: one end, the way to the other, the radii.
+fn Worn.set_limbs(mut self, pose List[gfx3d.Mat4])
+    for j in 0..self.limbs.len()
+        s := j * 8
+        a := self.limbs[j].from
+        b := self.limbs[j].to
+        self.lines[s] = a.x
+        self.lines[s + 1] = a.y
+        self.lines[s + 2] = a.z
+        self.lines[s + 3] = b.x - a.x
+        self.lines[s + 4] = b.y - a.y
+        self.lines[s + 5] = b.z - a.z
+        self.lines[s + 6] = self.limbs[j].wide
+        self.lines[s + 7] = self.limbs[j].narrow
+        for k in 0..9
+            self.turns[j * 9 + k] = if k % 4 == 0 then 1.0 else 0.0
+        joint := self.limbs[j].joint
+        if joint < 0 or joint >= pose.len() or pose[joint].m.len() != 16
+            continue
+        for k in 0..3
+            x := pose[joint].m[k]
+            y := pose[joint].m[4 + k]
+            z := pose[joint].m[8 + k]
+            self.turns[j * 9 + k] = x
+            self.turns[j * 9 + 3 + k] = y
+            self.turns[j * 9 + 6 + k] = z
+            self.lines[s + k] = x * a.x + y * a.y + z * a.z + pose[joint].m[12 + k]
+            self.lines[s + 3 + k] = x * (b.x - a.x) + y * (b.y - a.y) + z * (b.z - a.z)
+
+## After `Chains.step`, every frame: writes the garment's joints into `pose`
+## from `first` on, and makes room for them when `pose` ends before that. Each
+## is the body's blend at the top of its link, then the link's shift and its
+## turn by the shortest way, with the cloth along each link and between the
+## chains put out of the limbs once more. `mix` is what `Chains.fade` gave: at 0 the cloth
+## goes with the body alone.
+pub fn Worn.bend(mut self, cloth chains.Chains, mut pose List[gfx3d.Mat4], mix float = 1.0)
+    while pose.len() < self.first + self.chains * self.points
+        pose.push(gfx3d.identity())
+    count, points := cloth.shape(self.id)
+    share := if count == self.chains and points == self.points then mix.max(0.0).min(1.0) else 0.0
+    start := cloth.first(self.id) * 3
+    row := self.points + 1
+    i := self.back
+    for c in 0..self.chains
+        for p in 0..row
+            n := (c * row + p) * 3
+            bx := self.still[n]
+            by := self.still[n + 1]
+            bz := self.still[n + 2]
+            self.drawn[n] = bx
+            self.drawn[n + 1] = by
+            self.drawn[n + 2] = bz
+            # A root is where the body has it.
+            if p > 0 and share > 0.0
+                k := start + (c * self.points + p - 1) * 3
+                x := cloth.now[k]
+                y := cloth.now[k + 1]
+                z := cloth.now[k + 2]
+                self.drawn[n] += (i[0] * x + i[4] * y + i[8] * z + i[12] - bx) * share
+                self.drawn[n + 1] += (i[1] * x + i[5] * y + i[9] * z + i[13] - by) * share
+                self.drawn[n + 2] += (i[2] * x + i[6] * y + i[10] * z + i[14] - bz) * share
+    if share > 0.0 and self.limbs.len() > 0
+        self.clear_links(share)
+    for c in 0..self.chains
+        for j in 0..self.points
+            n := c * row + j
+            at := self.first + c * self.points + j
+            if at >= 0 and pose[at].m.len() == 16
+                k := n * 3
+                self.joint(
+                    n,
+                    self.still[k],
+                    self.still[k + 1],
+                    self.still[k + 2],
+                    self.still[k + 3],
+                    self.still[k + 4],
+                    self.still[k + 5],
+                    self.drawn[k],
+                    self.drawn[k + 1],
+                    self.drawn[k + 2],
+                    self.drawn[k + 3],
+                    self.drawn[k + 4],
+                    self.drawn[k + 5],
+                    mut pose[at].m,
+                )
+
+## How many places along a link are looked after: its middle and its lower end.
+LOWS := 2
+
+## A last push for what is drawn: takes the cloth along the links, and between
+## one chain and the next, out of the limbs. The solver looks after the points
+## and the way from one to the next chain's at the same height, so a raised
+## knee can stand in the middle of a link.
+fn Worn.clear_links(mut self, share float)
+    row := self.points + 1
+    for c in 0..self.chains
+        d := (c + 1) % self.chains
+        sides := if c < self.pairs then self.between + 1 else 1
+        for p in 0..self.points
+            for l in 0..self.limbs.len()
+                self.clear_patch(c * row + p, d * row + p, l, sides, p > 0, share)
+
+## Takes the patch of cloth between the link below node `n` and the one below
+## node `o` out of limb `l`, at `sides` places across. The two nodes above stay
+## where they are when they are roots, not `free`.
+fn Worn.clear_patch(mut self, n int, o int, l int, sides int, free bool, share float)
+    s := l * 8
+    sx := self.lines[s]
+    sy := self.lines[s + 1]
+    sz := self.lines[s + 2]
+    tx := self.lines[s + 3]
+    ty := self.lines[s + 4]
+    tz := self.lines[s + 5]
+    wide := self.lines[s + 6]
+    thin := self.lines[s + 7] - wide
+    long := tx * tx + ty * ty + tz * tz
+    per := if long > 0.0 then 1.0 / long else 0.0
+    i := n * 3
+    j := o * 3
+    # From the limb's end to the four corners.
+    mut ax := self.drawn[i] - sx
+    mut ay := self.drawn[i + 1] - sy
+    mut az := self.drawn[i + 2] - sz
+    mut bx := self.drawn[i + 3] - sx
+    mut by := self.drawn[i + 4] - sy
+    mut bz := self.drawn[i + 5] - sz
+    mut cx := self.drawn[j] - sx
+    mut cy := self.drawn[j + 1] - sy
+    mut cz := self.drawn[j + 2] - sz
+    mut dx := self.drawn[j + 3] - sx
+    mut dy := self.drawn[j + 4] - sy
+    mut dz := self.drawn[j + 5] - sz
+    # Nothing to do when a plane parts the patch from the limb: the one that
+    # faces from the limb to the patch's middle.
+    mx := (ax + bx + cx + dx) * 0.25
+    my := (ay + by + cy + dy) * 0.25
+    mz := (az + bz + cz + dz) * 0.25
+    m := ((mx * tx + my * ty + mz * tz) * per).max(0.0).min(1.0)
+    ex := mx - tx * m
+    ey := my - ty * m
+    ez := mz - tz * m
+    apart := (ex * ex + ey * ey + ez * ez).sqrt()
+    out := (wide * apart).max(ex * tx + ey * ty + ez * tz + (wide + thin) * apart)
+    if ex * ax + ey * ay + ez * az >= out
+        and ex * bx + ey * by + ez * bz >= out
+        and ex * cx + ey * cy + ez * cz >= out
+        and ex * dx + ey * dy + ez * dz >= out
+        return
+    mut pushed := false
+    for k in 0..sides
+        b := k.to_float() / sides.to_float()
+        a := 1.0 - b
+        for e in 1..LOWS + 1
+            low := e.to_float() / LOWS.to_float()
+            u0 := a * (1.0 - low)
+            u1 := a * low
+            v0 := b * (1.0 - low)
+            v1 := b * low
+            x := ax * u0 + bx * u1 + cx * v0 + dx * v1
+            y := ay * u0 + by * u1 + cy * v0 + dy * v1
+            z := az * u0 + bz * u1 + cz * v0 + dz * v1
+            w := ((x * tx + y * ty + z * tz) * per).max(0.0).min(1.0)
+            mut thick := wide + thin * w
+            gx := x - tx * w
+            gy := y - ty * w
+            gz := z - tz * w
+            gap := gx * gx + gy * gy + gz * gz
+            if gap >= thick * thick
+                continue
+            # Never farther out than with no movement.
+            all := self.limbs.len()
+            f := n * all + l
+            g := o * all + l
+            thick = thick.min(self.apart_still(n, o, l, u0, u1, v0, v1))
+            if gap >= thick * thick
+                continue
+            # The way out on the side it has with no movement.
+            held := all * 3
+            u := f * 3
+            v := g * 3
+            hx := self.ways[u] * u0
+                + self.ways[u + held] * u1
+                + self.ways[v] * v0
+                + self.ways[v + held] * v1
+            hy := self.ways[u + 1] * u0
+                + self.ways[u + held + 1] * u1
+                + self.ways[v + 1] * v0
+                + self.ways[v + held + 1] * v1
+            hz := self.ways[u + 2] * u0
+                + self.ways[u + held + 2] * u1
+                + self.ways[v + 2] * v0
+                + self.ways[v + held + 2] * v1
+            size := hx * hx + hy * hy + hz * hz
+            if size < 1.0e-12
+                continue
+            along := gx * hx + gy * hy + gz * hz
+            top := if free then 1.0 else 0.0
+            go := ((along * along + size * (thick * thick - gap)).sqrt() - along)
+                / size
+                * share
+                / ((u0 * u0 + v0 * v0) * top + u1 * u1 + v1 * v1)
+            nx := hx * go
+            ny := hy * go
+            nz := hz * go
+            ax += nx * u0 * top
+            ay += ny * u0 * top
+            az += nz * u0 * top
+            bx += nx * u1
+            by += ny * u1
+            bz += nz * u1
+            cx += nx * v0 * top
+            cy += ny * v0 * top
+            cz += nz * v0 * top
+            dx += nx * v1
+            dy += ny * v1
+            dz += nz * v1
+            pushed = true
+    if pushed
+        self.drawn[i] = ax + sx
+        self.drawn[i + 1] = ay + sy
+        self.drawn[i + 2] = az + sz
+        self.drawn[i + 3] = bx + sx
+        self.drawn[i + 4] = by + sy
+        self.drawn[i + 5] = bz + sz
+        self.drawn[j] = cx + sx
+        self.drawn[j + 1] = cy + sy
+        self.drawn[j + 2] = cz + sz
+        self.drawn[j + 3] = dx + sx
+        self.drawn[j + 4] = dy + sy
+        self.drawn[j + 5] = dz + sz
+
+## Joint `n`'s blend, then the turn from the link `a` to `b` to the link `t` to
+## `u` about `a`, and the way from `a` to `t`, into `m`.
+fn Worn.joint(
+    self,
+    n int,
+    ax float,
+    ay float,
+    az float,
+    bx float,
+    by float,
+    bz float,
+    tx float,
+    ty float,
+    tz float,
+    ux float,
+    uy float,
+    uz float,
+    mut m List[float],
+)
+    dx := bx - ax
+    dy := by - ay
+    dz := bz - az
+    ex := ux - tx
+    ey := uy - ty
+    ez := uz - tz
+    mut r00 := 1.0
+    mut r01 := 0.0
+    mut r02 := 0.0
+    mut r10 := 0.0
+    mut r11 := 1.0
+    mut r12 := 0.0
+    mut r20 := 0.0
+    mut r21 := 0.0
+    mut r22 := 1.0
+    long := ((dx * dx + dy * dy + dz * dz) * (ex * ex + ey * ey + ez * ez)).sqrt()
+    # None for a link with no length, or one that points the opposite way.
+    if long > 1.0e-18
+        cos := (dx * ex + dy * ey + dz * ez) / long
+        if cos > -0.999999
+            kx := (dy * ez - dz * ey) / long
+            ky := (dz * ex - dx * ez) / long
+            kz := (dx * ey - dy * ex) / long
+            f := 1.0 / (1.0 + cos)
+            r00 = cos + kx * kx * f
+            r01 = kx * ky * f - kz
+            r02 = kx * kz * f + ky
+            r10 = ky * kx * f + kz
+            r11 = cos + ky * ky * f
+            r12 = ky * kz * f - kx
+            r20 = kz * kx * f - ky
+            r21 = kz * ky * f + kx
+            r22 = cos + kz * kz * f
+    for col in 0..4
+        b := n * 12 + col * 3
+        last := col == 3
+        x := self.blend[b] - (if last then ax else 0.0)
+        y := self.blend[b + 1] - (if last then ay else 0.0)
+        z := self.blend[b + 2] - (if last then az else 0.0)
+        k := col * 4
+        m[k] = r00 * x + r01 * y + r02 * z + (if last then tx else 0.0)
+        m[k + 1] = r10 * x + r11 * y + r12 * z + (if last then ty else 0.0)
+        m[k + 2] = r20 * x + r21 * y + r22 * z + (if last then tz else 0.0)
+        m[k + 3] = if last then 1.0 else 0.0

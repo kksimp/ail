@@ -1,0 +1,799 @@
+## std.chains (spec std.chains.1-13, ADR 1803): chains of points that hang,
+## lag behind, swing past and catch wind, for coats, capes, skirts, long hair,
+## ropes and washing lines. Plain numbers in and out: it knows nothing of
+## pictures, and `gfx3d.pose_chains` turns its points into the joints of a mesh.
+##
+##     mut cloth := chains.chains()
+##     coat := cloth.add(chains.Garment(chains: 6, points: 3, length: 0.18))
+##     # every frame:
+##     cloth.set(coat, roots, rest, bodies)     # where it hangs, its shape at rest, what it lies against
+##     cloth.step(dt, chains.Air(wx: 2.0))
+##     x, y, z := cloth.point(coat, 0, 2)
+##
+## One `Chains` holds every garment of a scene in flat lists of numbers, so a
+## crowd is no more objects for the collector than one coat, and a step is one
+## loop. Lengths are in metres and times in seconds.
+
+## A step is this long whatever the frames are, so cloth moves alike at 30 and
+## at 60 frames a second (std.chains.5).
+pub STEP := 1.0 / 120.0
+
+## The most steps one `Chains.step` takes; time beyond them is dropped.
+pub STEPS_MOST := 4
+
+## How often a step pushes points out of the bodies and puts the lengths
+## right again.
+ROUNDS := 2
+
+## How often a step puts the lengths of a tied chain right from both ends.
+TIES := 4
+
+## How one garment is made and how it moves. The numbers `keep` and `hold`
+## are for one step of `STEP` seconds.
+pub struct Garment
+    ## How many chains hang side by side, and the points of each below its root.
+    pub chains int
+    pub points int
+    ## How far each point is from the one above it; `lengths`, when it has
+    ## `points` numbers, gives each link its own, top first.
+    pub length float = 0.2
+    pub lengths List[float] = []
+    ## The share of its speed a point keeps from step to step: 0.90 is heavy
+    ## cloth, 0.96 swings like a bell.
+    pub keep float = 0.90
+    ## The share of the way back to its place at rest a point goes each step.
+    pub hold float = 0.02
+    ## The farthest a point may be from its place at rest; `reaches`, when it
+    ## has `points` numbers, gives each point of a chain its own, top first,
+    ## so that a coat stays on the hips and its hem swings.
+    pub reach float = 0.4
+    pub reaches List[float] = []
+    ## How much of its wearer's movement the garment feels: all of it up to
+    ## `free` metres a second; of what goes beyond, the share `follow` it is
+    ## taken along for nothing, as cloth on a body is, and feels the rest. So
+    ## a walker's coat trails as it would in still air and a runner's does
+    ## not stream out flat. `follow` 0 feels everything.
+    pub free float = 1.5
+    pub follow float = 0.8
+    ## How much wind it catches: the push on a point, in metres a second
+    ## squared, for each metre a second of wind. 0 for someone indoors.
+    pub wind float = 2.0
+    ## A root that moves farther than this in one frame was put elsewhere, not
+    ## moved: the garment starts again at rest there.
+    pub jump float = 1.0
+    ## Whether neighbouring chains keep their distance, and whether the last
+    ## chain is the first one's neighbour, as in a skirt.
+    pub linked bool = false
+    pub ring bool = false
+    ## Whether the last point of each chain is held at its place at rest: a
+    ## washing line, a rope between two posts, a strap. A chain shorter than
+    ## the way between its two ends is stretched at its lower end.
+    pub tied bool = false
+    ## How many places between two neighbouring chains are kept out of the
+    ## bodies as well, so that the cloth between them does not dip into a leg:
+    ## 3 for a coat of six chains. For `linked` garments.
+    pub between int = 0
+    ## The most bodies `Chains.set` can give it.
+    pub bodies int = 8
+
+## The air and the pull of the ground: the wind's speed in metres a second
+## and gravity in metres a second squared. The wind comes in gusts that pass
+## over the ground: a point feels the wind times
+## `1 - gust + gust * sin(speed * time - ripple * d)`, `d` being how far it
+## lies along the wind's level direction, which with these numbers is the
+## gust std.gfx3d gives leaves and grass (std.gfx3d.42). `time` is the
+## scene's clock, in seconds.
+pub struct Air
+    pub wx float = 0.0
+    pub wy float = 0.0
+    pub wz float = 0.0
+    pub gust float = 0.35
+    pub speed float = 2.5
+    pub ripple float = 1.5
+    pub time float = 0.0
+    pub gx float = 0.0
+    pub gy float = -9.8
+    pub gz float = 0.0
+
+## Numbers kept for each garment in `Chains.gi`.
+GI := 10
+G_FIRST := 0
+G_CHAINS := 1
+G_POINTS := 2
+G_ROOT := 3
+G_BODY := 4
+G_BODIES := 5
+G_HELD := 6
+G_STATE := 7
+G_EFFORT := 8
+G_FLAGS := 9
+
+## And in `Chains.gf`.
+GF := 9
+F_KEEP := 0
+F_HOLD := 1
+F_REACH := 2
+F_FOLLOW := 3
+F_WIND := 4
+F_JUMP := 5
+F_FELT := 6
+F_MIX := 7
+F_BETWEEN := 8
+
+## `G_STATE`: no garment here, one that has had no `set` yet or was reset,
+## one that moves.
+FREE := 0
+FRESH := 1
+LIVE := 2
+
+## A garment's `effort`: not stepped, one cheap step a frame with no bodies
+## and no links, or everything.
+pub ASLEEP := 0
+pub LIGHT := 1
+pub FULL := 2
+
+## Every garment of a scene. `now` holds three numbers for each point, `rest`
+## where each would be with no movement and `roots` where each chain hangs, as
+## the last `set` gave them; `first(id)` and `first_root(id)` say where a
+## garment's begin. A program reads them and changes them only through the
+## methods.
+pub struct Chains
+    pub now List[float] = []
+    pub rest List[float] = []
+    pub roots List[float] = []
+    was List[float] = []
+    rest_was List[float] = []
+    roots_was List[float] = []
+    span List[float] = []
+    most List[float] = []
+    bodies List[float] = []
+    bodies_was List[float] = []
+    at_step List[float] = []
+    gi List[int] = []
+    gf List[float] = []
+    carry float = 0.0
+
+## No garments.
+pub fn chains() Chains
+    Chains()
+
+## How many garments it has room for: every number `add` has given is below it.
+pub fn Chains.len(self) int
+    self.gi.len() / GI
+
+## Whether `id` is a garment of `self`.
+pub fn Chains.has(self, id int) bool
+    id >= 0 and id < self.len() and self.gi[id * GI + G_STATE] != FREE
+
+## Where the points of garment `id` begin in `now` and `rest`, as a point's
+## number: chain `c`, point `p` is at `(first + c * points + p) * 3`.
+pub fn Chains.first(self, id int) int
+    if not self.has(id)
+        return 0
+    self.gi[id * GI + G_FIRST]
+
+## Where its roots begin in `roots`, as a chain's number.
+pub fn Chains.first_root(self, id int) int
+    if not self.has(id)
+        return 0
+    self.gi[id * GI + G_ROOT]
+
+## The chains of garment `id` and the points of each; 0 and 0 for none.
+pub fn Chains.shape(self, id int)(int, int)
+    if not self.has(id)
+        return (0, 0)
+    (self.gi[id * GI + G_CHAINS], self.gi[id * GI + G_POINTS])
+
+## A garment more, at rest until its first `set` and `step` (std.chains.1).
+## The room of a removed garment of the same shape is used again. The number
+## it gives names the garment from then on.
+pub fn Chains.add(mut self, g Garment) int
+    count := g.chains.max(0)
+    points := g.points.max(0)
+    most := g.bodies.max(0)
+    mut id := -1
+    for k in 0..self.len()
+        b := k * GI
+        if self.gi[b + G_STATE] == FREE
+            and self.gi[b + G_CHAINS] == count
+            and self.gi[b + G_POINTS] == points
+            and self.gi[b + G_BODIES] == most
+            id = k
+            break
+    if id < 0
+        id = self.len()
+        self.gi.push(self.now.len() / 3)
+        self.gi.push(count)
+        self.gi.push(points)
+        self.gi.push(self.roots.len() / 3)
+        self.gi.push(self.bodies.len() / 8)
+        self.gi.push(most)
+        self.gi.push(0)
+        self.gi.push(FRESH)
+        self.gi.push(FULL)
+        self.gi.push(0)
+        for _ in 0..GF
+            self.gf.push(0.0)
+        for _ in 0..count * points * 3
+            self.now.push(0.0)
+            self.was.push(0.0)
+            self.rest.push(0.0)
+            self.rest_was.push(0.0)
+        for _ in 0..count * points
+            self.span.push(0.0)
+            self.most.push(0.0)
+        for _ in 0..count * 3
+            self.roots.push(0.0)
+            self.roots_was.push(0.0)
+        for _ in 0..most * 8
+            self.bodies.push(0.0)
+            self.bodies_was.push(0.0)
+    b := id * GI
+    self.gi[b + G_HELD] = 0
+    self.gi[b + G_STATE] = FRESH
+    self.gi[b + G_EFFORT] = FULL
+    self.gi[b + G_FLAGS] = (if g.linked then 1 else 0)
+        + (if g.ring then 2 else 0)
+        + (if g.tied then 4 else 0)
+    f := id * GF
+    self.gf[f + F_KEEP] = g.keep.max(0.0).min(1.0)
+    self.gf[f + F_HOLD] = g.hold.max(0.0).min(1.0)
+    self.gf[f + F_REACH] = g.reach.max(0.0)
+    self.gf[f + F_FOLLOW] = g.follow.max(0.0).min(1.0)
+    self.gf[f + F_WIND] = g.wind
+    self.gf[f + F_JUMP] = g.jump.max(0.0)
+    self.gf[f + F_FELT] = g.free.max(0.0)
+    self.gf[f + F_MIX] = 1.0
+    self.gf[f + F_BETWEEN] = g.between.max(0).to_float()
+    first := self.gi[b + G_FIRST]
+    for c in 0..count
+        for p in 0..points
+            self.span[first + c * points + p] = (if g.lengths.len() == points then g.lengths[p] else g.length).max(0.0)
+            self.most[first + c * points + p] = (if g.reaches.len() == points then g.reaches[p] else g.reach).max(0.0)
+    id
+
+## Takes garment `id` away; its number may name a later one.
+pub fn Chains.remove(mut self, id int)
+    if self.has(id)
+        self.gi[id * GI + G_STATE] = FREE
+
+## How much of garment `id` is worked out: `FULL`, `LIGHT` or `ASLEEP`
+## (std.chains.10). One that wakes starts at rest.
+pub fn Chains.effort(mut self, id int, level int)
+    if not self.has(id)
+        return
+    b := id * GI
+    to := level.max(ASLEEP).min(FULL)
+    if self.gi[b + G_EFFORT] == ASLEEP and to != ASLEEP
+        self.gi[b + G_STATE] = FRESH
+    self.gi[b + G_EFFORT] = to
+    self.gf[id * GF + F_MIX] = if to == ASLEEP then 0.0 else 1.0
+
+## Changes garment `id` to `level` with no jump, and gives the share of its
+## movement to show this frame, which a writer of joints takes as its `mix`
+## (std.chains.11). Called once a frame that took `dt` seconds. The share runs
+## to 1 for `FULL` and `LIGHT` and to 0 for `ASLEEP`, in `over` seconds: a
+## garment sent to sleep is stepped until its share is 0, where it shows its
+## rest shape, and one that wakes starts at rest with share 0. So a garment
+## that is far away may be a mesh with no joints for it at all, and changing
+## to the one that has them shows nothing. A garment not there gives 0.
+pub fn Chains.fade(mut self, id int, level int, dt float, over float = 0.25) float
+    if not self.has(id)
+        return 0.0
+    b := id * GI
+    f := id * GF
+    to := level.max(ASLEEP).min(FULL)
+    mut share := self.gf[f + F_MIX]
+    part := if over > 0.0 and dt == dt then dt.max(0.0) / over else 1.0
+    if to == ASLEEP
+        share = (share - part).max(0.0)
+        if share <= 0.0
+            self.gi[b + G_EFFORT] = ASLEEP
+    else
+        if self.gi[b + G_EFFORT] == ASLEEP
+            self.gi[b + G_STATE] = FRESH
+            share = 0.0
+        share = (share + part).min(1.0)
+        self.gi[b + G_EFFORT] = to
+    self.gf[f + F_MIX] = share
+    share
+
+## Puts garment `id` at rest where its next `set` says.
+pub fn Chains.reset(mut self, id int)
+    if self.has(id)
+        self.gi[id * GI + G_STATE] = FRESH
+
+## Where garment `id` is this frame (std.chains.2): `roots` has three numbers
+## for each chain, where it hangs; `rest` three for each point, chain by chain
+## from the top, where it would be with no movement; `bodies` eight for each
+## thing it lies against: the two ends of a capsule's middle line, then its
+## radius at each end. A body never pushes a point farther from its middle
+## line than the point's place at rest is, so cloth that is posed close to a
+## leg stays there (std.chains.6). Numbers that are missing leave what was there, and bodies beyond the
+## garment's room are left out. A root that moved farther than the garment's
+## `jump` puts it at rest there (std.chains.8).
+pub fn Chains.set(mut self, id int, roots List[float], rest List[float], bodies List[float] = [])
+    if not self.has(id)
+        return
+    b := id * GI
+    count := self.gi[b + G_CHAINS]
+    points := self.gi[b + G_POINTS]
+    at := self.gi[b + G_FIRST] * 3
+    root := self.gi[b + G_ROOT] * 3
+    body := self.gi[b + G_BODY] * 8
+    jump := self.gf[id * GF + F_JUMP]
+    mut far := false
+    for k in 0..(count * 3).min(roots.len())
+        self.roots_was[root + k] = self.roots[root + k]
+        self.roots[root + k] = roots[k]
+        if not ((roots[k] - self.roots_was[root + k]).abs() <= jump)
+            far = true
+    for k in 0..(count * points * 3).min(rest.len())
+        self.rest_was[at + k] = self.rest[at + k]
+        self.rest[at + k] = rest[k]
+    held := (bodies.len() / 8).min(self.gi[b + G_BODIES])
+    same := held == self.gi[b + G_HELD]
+    for k in 0..held * 8
+        self.bodies_was[body + k] = if same then self.bodies[body + k] else bodies[k]
+        self.bodies[body + k] = bodies[k]
+    self.gi[b + G_HELD] = held
+    if far
+        self.gi[b + G_STATE] = FRESH
+    if self.gi[b + G_STATE] == FRESH
+        self.settle(id)
+
+## Every point of garment `id` at its place at rest, with no speed.
+fn Chains.settle(mut self, id int)
+    b := id * GI
+    at := self.gi[b + G_FIRST] * 3
+    root := self.gi[b + G_ROOT] * 3
+    body := self.gi[b + G_BODY] * 8
+    for k in 0..self.gi[b + G_CHAINS] * self.gi[b + G_POINTS] * 3
+        self.now[at + k] = self.rest[at + k]
+        self.was[at + k] = self.rest[at + k]
+        self.rest_was[at + k] = self.rest[at + k]
+    for k in 0..self.gi[b + G_CHAINS] * 3
+        self.roots_was[root + k] = self.roots[root + k]
+    for k in 0..self.gi[b + G_HELD] * 8
+        self.bodies_was[body + k] = self.bodies[body + k]
+    self.gi[b + G_STATE] = LIVE
+
+## Where point `p` of chain `c` of garment `id` is; three zeros for none.
+pub fn Chains.point(self, id int, c int, p int)(float, float, float)
+    if not self.has(id)
+        return (0.0, 0.0, 0.0)
+    b := id * GI
+    if c < 0 or c >= self.gi[b + G_CHAINS] or p < 0 or p >= self.gi[b + G_POINTS]
+        return (0.0, 0.0, 0.0)
+    k := (self.gi[b + G_FIRST] + c * self.gi[b + G_POINTS] + p) * 3
+    (self.now[k], self.now[k + 1], self.now[k + 2])
+
+## Moves every garment on by `dt` seconds (std.chains.3 to std.chains.9), in
+## steps of `STEP` with what is left over kept for the next call, `STEPS_MOST`
+## at most: time beyond them is dropped, so cloth does not race after a long
+## frame. What `set` gave is spread over the steps, from where it was the
+## frame before to where it is now.
+pub fn Chains.step(mut self, dt float, air Air)
+    if not (dt > 0.0)
+        return
+    self.carry += dt
+    mut steps := (self.carry / STEP).floor().to_int()
+    if steps > STEPS_MOST
+        steps = STEPS_MOST
+        self.carry = 0.0
+    else
+        self.carry -= steps.to_float() * STEP
+    for id in 0..self.len()
+        b := id * GI
+        if self.gi[b + G_STATE] != LIVE or self.gi[b + G_EFFORT] == ASLEEP
+            continue
+        if self.gi[b + G_EFFORT] == LIGHT
+            # One step for the whole frame, its numbers stretched to its length.
+            h := dt.min(0.05)
+            n := h / STEP
+            f := id * GF
+            keep := self.gf[f + F_KEEP].pow(n)
+            hold := 1.0 - (1.0 - self.gf[f + F_HOLD]).pow(n)
+            self.advance(id, 1.0, 1.0, dt, h, keep, hold, false, air)
+        else
+            for k in 0..steps
+                f := id * GF
+                self.advance(
+                    id,
+                    (k + 1).to_float() / steps.to_float(),
+                    1.0 / steps.to_float(),
+                    dt,
+                    STEP,
+                    self.gf[f + F_KEEP],
+                    self.gf[f + F_HOLD],
+                    true,
+                    air,
+                )
+        if not self.sound(id)
+            # A number that is no number: start again at rest (std.chains.9).
+            self.settle(id)
+    # The frame is spent: the next `set` starts from here.
+    if steps > 0
+        for id in 0..self.len()
+            b := id * GI
+            if self.gi[b + G_STATE] != LIVE
+                continue
+            at := self.gi[b + G_FIRST] * 3
+            root := self.gi[b + G_ROOT] * 3
+            body := self.gi[b + G_BODY] * 8
+            for k in 0..self.gi[b + G_CHAINS] * self.gi[b + G_POINTS] * 3
+                self.rest_was[at + k] = self.rest[at + k]
+            for k in 0..self.gi[b + G_CHAINS] * 3
+                self.roots_was[root + k] = self.roots[root + k]
+            for k in 0..self.gi[b + G_HELD] * 8
+                self.bodies_was[body + k] = self.bodies[body + k]
+
+## Whether every point of garment `id` is a number.
+fn Chains.sound(self, id int) bool
+    b := id * GI
+    at := self.gi[b + G_FIRST] * 3
+    for k in 0..self.gi[b + G_CHAINS] * self.gi[b + G_POINTS] * 3
+        if not (self.now[at + k] - self.now[at + k] == 0.0)
+            return false
+    true
+
+## One step of `h` seconds for garment `id`: what `set` gave is taken `t` of
+## the way from the frame before, and `part` of the roots' movement, which
+## took `dt` seconds, falls in this step. `whole` is false for the cheap step.
+fn Chains.advance(
+    mut self,
+    id int,
+    t float,
+    part float,
+    dt float,
+    h float,
+    keep float,
+    hold float,
+    whole bool,
+    air Air,
+)
+    b := id * GI
+    f := id * GF
+    count := self.gi[b + G_CHAINS]
+    points := self.gi[b + G_POINTS]
+    first := self.gi[b + G_FIRST]
+    root := self.gi[b + G_ROOT] * 3
+    body := self.gi[b + G_BODY] * 8
+    held := if whole then self.gi[b + G_HELD] else 0
+    follow := self.gf[f + F_FOLLOW]
+    felt_to := self.gf[f + F_FELT] * dt
+    catch := self.gf[f + F_WIND]
+    blow := (air.wx * air.wx + air.wz * air.wz).sqrt()
+    dx := if blow > 0.0 then air.wx / blow * air.ripple else 0.0
+    dz := if blow > 0.0 then air.wz / blow * air.ripple else 0.0
+    hh := h * h
+    # With no body in the way the length is put right once.
+    passes := if held > 0 then ROUNDS + 1 else 1
+    # The frame ends at `air.time`: this step lies before it.
+    phase := (air.time - (1.0 - t) * dt) * air.speed
+    u := 1.0 - t
+    # Where the bodies are in this step, worked out once for all the points:
+    # one end, the way to the other and its length squared, the two radii.
+    while self.at_step.len() < held * 9
+        self.at_step.push(0.0)
+    for j in 0..held
+        s := body + j * 8
+        o := j * 9
+        self.at_step[o] = self.bodies_was[s] * u + self.bodies[s] * t
+        self.at_step[o + 1] = self.bodies_was[s + 1] * u + self.bodies[s + 1] * t
+        self.at_step[o + 2] = self.bodies_was[s + 2] * u + self.bodies[s + 2] * t
+        self.at_step[o + 3] = self.bodies_was[s + 3] * u + self.bodies[s + 3] * t - self.at_step[o]
+        self.at_step[o + 4] = self.bodies_was[s + 4] * u
+            + self.bodies[s + 4] * t -
+            self.at_step[o + 1]
+        self.at_step[o + 5] = self.bodies_was[s + 5] * u
+            + self.bodies[s + 5] * t -
+            self.at_step[o + 2]
+        self.at_step[o + 6] = self.at_step[o + 3] * self.at_step[o + 3]
+            + self.at_step[o + 4] * self.at_step[o + 4]
+            + self.at_step[o + 5] * self.at_step[o + 5]
+        self.at_step[o + 7] = self.bodies[s + 6]
+        self.at_step[o + 8] = self.bodies[s + 7]
+    for c in 0..count
+        r := root + c * 3
+        # Where the chain hangs in this step, and how far that moved.
+        rx := self.roots_was[r] * u + self.roots[r] * t
+        ry := self.roots_was[r + 1] * u + self.roots[r + 1] * t
+        rz := self.roots_was[r + 2] * u + self.roots[r + 2] * t
+        # Of the root's way this frame, what lies beyond `felt_to` is felt
+        # only in part: the rest the points are taken along.
+        wx := self.roots[r] - self.roots_was[r]
+        wy := self.roots[r + 1] - self.roots_was[r + 1]
+        wz := self.roots[r + 2] - self.roots_was[r + 2]
+        way := (wx * wx + wy * wy + wz * wz).sqrt()
+        along := if way > felt_to and way > 0.0 then (way - felt_to) * follow / way * part else 0.0
+        mx := wx * along
+        my := wy * along
+        mz := wz * along
+        mut px := rx
+        mut py := ry
+        mut pz := rz
+        # One gust for the chain, where it hangs: its points lie under one
+        # another, and the gust passes over the ground.
+        gust := catch * (1.0 - air.gust + air.gust * (phase - rx * dx - rz * dz).sin())
+        pushx := (air.gx + air.wx * gust) * hh
+        pushy := (air.gy + air.wy * gust) * hh
+        pushz := (air.gz + air.wz * gust) * hh
+        for p in 0..points
+            n := first + c * points + p
+            k := n * 3
+            # Taken along with the wearer, with no speed gained from it.
+            ox := self.now[k] + mx
+            oy := self.now[k + 1] + my
+            oz := self.now[k + 2] + mz
+            qx := self.was[k] + mx
+            qy := self.was[k + 1] + my
+            qz := self.was[k + 2] + mz
+            mut x := ox + (ox - qx) * keep + pushx
+            mut y := oy + (oy - qy) * keep + pushy
+            mut z := oz + (oz - qz) * keep + pushz
+            # Back towards its place at rest, and never far from it.
+            ax := self.rest_was[k] * u + self.rest[k] * t
+            ay := self.rest_was[k + 1] * u + self.rest[k + 1] * t
+            az := self.rest_was[k + 2] * u + self.rest[k + 2] * t
+            x += (ax - x) * hold
+            y += (ay - y) * hold
+            z += (az - z) * hold
+            ex := x - ax
+            ey := y - ay
+            ez := z - az
+            off := (ex * ex + ey * ey + ez * ez).sqrt()
+            reach := self.most[n]
+            if off > reach and off > 0.0
+                back := reach / off
+                x = ax + ex * back
+                y = ay + ey * back
+                z = az + ez * back
+            long := self.span[n]
+            for round in 0..passes
+                # The length first; then out of the bodies, and the length
+                # again for a point that a body moved, so that cloth never
+                # stretches. A point no body touches is done after one look.
+                if round > 0
+                    mut pushed := false
+                    for j in 0..held
+                        s := j * 9
+                        sx := self.at_step[s]
+                        sy := self.at_step[s + 1]
+                        sz := self.at_step[s + 2]
+                        tx := self.at_step[s + 3]
+                        ty := self.at_step[s + 4]
+                        tz := self.at_step[s + 5]
+                        line := self.at_step[s + 6]
+                        mut w := 0.0
+                        if line > 0.0
+                            w = (((x - sx) * tx + (y - sy) * ty + (z - sz) * tz) / line)
+                                .max(0.0)
+                                .min(1.0)
+                        cx := x - (sx + tx * w)
+                        cy := y - (sy + ty * w)
+                        cz := z - (sz + tz * w)
+                        mut thick := self.at_step[s + 7] * (1.0 - w) + self.at_step[s + 8] * w
+                        if cx * cx + cy * cy + cz * cz >= thick * thick
+                            continue
+                        gap := (cx * cx + cy * cy + cz * cz).sqrt()
+                        if gap < thick
+                            # No farther out than its place at rest lies.
+                            mut v := 0.0
+                            if line > 0.0
+                                v = (((ax - sx) * tx + (ay - sy) * ty + (az - sz) * tz) / line)
+                                    .max(0.0)
+                                    .min(1.0)
+                            bx := ax - (sx + tx * v)
+                            by := ay - (sy + ty * v)
+                            bz := az - (sz + tz * v)
+                            thick = thick.min((bx * bx + by * by + bz * bz).sqrt())
+                        if gap < thick
+                            pushed = true
+                            if gap > 1.0e-9
+                                x += cx * (thick - gap) / gap
+                                y += cy * (thick - gap) / gap
+                                z += cz * (thick - gap) / gap
+                            else
+                                # On the middle line: out towards its place at rest.
+                                x = ax
+                                y = ay
+                                z = az
+                    if not pushed
+                        break
+                lx := x - px
+                ly := y - py
+                lz := z - pz
+                far := (lx * lx + ly * ly + lz * lz).sqrt()
+                if far > 1.0e-9
+                    scale := long / far
+                    x = px + lx * scale
+                    y = py + ly * scale
+                    z = pz + lz * scale
+                else
+                    y = py - long
+            self.was[k] = ox
+            self.was[k + 1] = oy
+            self.was[k + 2] = oz
+            self.now[k] = x
+            self.now[k + 1] = y
+            self.now[k + 2] = z
+            px = x
+            py = y
+            pz = z
+    if whole and (self.gi[b + G_FLAGS] & 1) != 0 and count > 1
+        self.link(id, t)
+    if (self.gi[b + G_FLAGS] & 4) != 0
+        self.tie(id, t)
+
+## Holds the last point of each chain of garment `id` at its place at rest
+## (std.chains.12), and puts the lengths right from that end and from the
+## root in turn, so that the chain hangs between the two.
+fn Chains.tie(mut self, id int, t float)
+    b := id * GI
+    count := self.gi[b + G_CHAINS]
+    points := self.gi[b + G_POINTS]
+    first := self.gi[b + G_FIRST]
+    root := self.gi[b + G_ROOT] * 3
+    u := 1.0 - t
+    for c in 0..count
+        base := first + c * points
+        end := (base + points - 1) * 3
+        r := root + c * 3
+        for turn in 0..TIES
+            for axis in 0..3
+                self.now[end + axis] = self.rest_was[end + axis] * u + self.rest[end + axis] * t
+            # From the held end upwards: each point to its length from the one below.
+            mut p := points - 2
+            while p >= 0
+                k := (base + p) * 3
+                self.pull(k, k + 3, self.span[base + p + 1])
+                p -= 1
+            # And from the root downwards, the held end left where it is.
+            for q in 0..points - 1
+                k := (base + q) * 3
+                if q == 0
+                    self.pull_to(
+                        k,
+                        self.roots_was[r] * u + self.roots[r] * t,
+                        self.roots_was[r + 1] * u + self.roots[r + 1] * t,
+                        self.roots_was[r + 2] * u + self.roots[r + 2] * t,
+                        self.span[base],
+                    )
+                else
+                    self.pull(k, k - 3, self.span[base + q])
+
+## Moves the point at `k` of `now` to `long` from the point at `to`.
+fn Chains.pull(mut self, k int, to int, long float)
+    self.pull_to(k, self.now[to], self.now[to + 1], self.now[to + 2], long)
+
+## Moves the point at `k` of `now` to `long` from the place `x`, `y`, `z`.
+fn Chains.pull_to(mut self, k int, x float, y float, z float, long float)
+    lx := self.now[k] - x
+    ly := self.now[k + 1] - y
+    lz := self.now[k + 2] - z
+    far := (lx * lx + ly * ly + lz * lz).sqrt()
+    if far > 1.0e-9
+        self.now[k] = x + lx * long / far
+        self.now[k + 1] = y + ly * long / far
+        self.now[k + 2] = z + lz * long / far
+
+## Neighbouring chains of garment `id` keep the distance their places at rest
+## have, point for point, and each chain its lengths after that
+## (std.chains.7).
+fn Chains.link(mut self, id int, t float)
+    b := id * GI
+    count := self.gi[b + G_CHAINS]
+    points := self.gi[b + G_POINTS]
+    first := self.gi[b + G_FIRST]
+    root := self.gi[b + G_ROOT] * 3
+    pairs := if (self.gi[b + G_FLAGS] & 2) != 0 and count > 2 then count else count - 1
+    u := 1.0 - t
+    for c in 0..pairs
+        d := (c + 1) % count
+        for p in 0..points
+            i := (first + c * points + p) * 3
+            j := (first + d * points + p) * 3
+            ax := self.rest[i] - self.rest[j]
+            ay := self.rest[i + 1] - self.rest[j + 1]
+            az := self.rest[i + 2] - self.rest[j + 2]
+            want := (ax * ax + ay * ay + az * az).sqrt()
+            x := self.now[i] - self.now[j]
+            y := self.now[i + 1] - self.now[j + 1]
+            z := self.now[i + 2] - self.now[j + 2]
+            have := (x * x + y * y + z * z).sqrt()
+            if have > 1.0e-9
+                # Each of the two goes half of the way.
+                shift := (want - have) / have * 0.5
+                self.now[i] += x * shift
+                self.now[i + 1] += y * shift
+                self.now[i + 2] += z * shift
+                self.now[j] -= x * shift
+                self.now[j + 1] -= y * shift
+                self.now[j + 2] -= z * shift
+    places := self.gf[id * GF + F_BETWEEN].to_int()
+    if places > 0 and self.gi[b + G_HELD] > 0
+        for c in 0..pairs
+            d := (c + 1) % count
+            for p in 0..points
+                self.clear_between(
+                    (first + c * points + p) * 3,
+                    (first + d * points + p) * 3,
+                    self.gi[b + G_HELD],
+                    places,
+                    u,
+                    t,
+                )
+    for c in 0..count
+        r := root + c * 3
+        mut px := self.roots_was[r] * u + self.roots[r] * t
+        mut py := self.roots_was[r + 1] * u + self.roots[r + 1] * t
+        mut pz := self.roots_was[r + 2] * u + self.roots[r + 2] * t
+        for p in 0..points
+            n := first + c * points + p
+            k := n * 3
+            lx := self.now[k] - px
+            ly := self.now[k + 1] - py
+            lz := self.now[k + 2] - pz
+            far := (lx * lx + ly * ly + lz * lz).sqrt()
+            if far > 1.0e-9
+                self.now[k] = px + lx * self.span[n] / far
+                self.now[k + 1] = py + ly * self.span[n] / far
+                self.now[k + 2] = pz + lz * self.span[n] / far
+            px = self.now[k]
+            py = self.now[k + 1]
+            pz = self.now[k + 2]
+
+## Puts the cloth between the points `i` and `j` of two neighbouring chains out
+## of the bodies: `places` places on the way from one to the other, each moved
+## towards the side it has at rest, and the two points with it by how near
+## they are.
+fn Chains.clear_between(mut self, i int, j int, held int, places int, u float, t float)
+    for s in 0..places
+        b := (s + 1).to_float() / (places + 1).to_float()
+        a := 1.0 - b
+        for k in 0..held
+            o := k * 9
+            sx := self.at_step[o]
+            sy := self.at_step[o + 1]
+            sz := self.at_step[o + 2]
+            tx := self.at_step[o + 3]
+            ty := self.at_step[o + 4]
+            tz := self.at_step[o + 5]
+            line := self.at_step[o + 6]
+            x := self.now[i] * a + self.now[j] * b - sx
+            y := self.now[i + 1] * a + self.now[j + 1] * b - sy
+            z := self.now[i + 2] * a + self.now[j + 2] * b - sz
+            w := if line > 0.0 then ((x * tx + y * ty + z * tz) / line).max(0.0).min(1.0) else 0.0
+            cx := x - tx * w
+            cy := y - ty * w
+            cz := z - tz * w
+            thick := self.at_step[o + 7] * (1.0 - w) + self.at_step[o + 8] * w
+            gap := cx * cx + cy * cy + cz * cz
+            if gap >= thick * thick
+                continue
+            nx := (self.rest_was[i] * a + self.rest_was[j] * b) * u
+                + (self.rest[i] * a + self.rest[j] * b) * t -
+                sx -
+                tx * w
+            ny := (self.rest_was[i + 1] * a + self.rest_was[j + 1] * b) * u
+                + (self.rest[i + 1] * a + self.rest[j + 1] * b) * t -
+                sy -
+                ty * w
+            nz := (self.rest_was[i + 2] * a + self.rest_was[j + 2] * b) * u
+                + (self.rest[i + 2] * a + self.rest[j + 2] * b) * t -
+                sz -
+                tz * w
+            long := (nx * nx + ny * ny + nz * nz).sqrt()
+            if long < 1.0e-9
+                continue
+            along := (cx * nx + cy * ny + cz * nz) / long
+            # Along the way to its place at rest until it is out, or there.
+            go := ((thick * thick - gap + along * along).sqrt() - along).min((long - along).max(0.0))
+            by := go / long / (a * a + b * b)
+            self.now[i] += nx * by * a
+            self.now[i + 1] += ny * by * a
+            self.now[i + 2] += nz * by * a
+            self.now[j] += nx * by * b
+            self.now[j + 1] += ny * by * b
+            self.now[j + 2] += nz * by * b
