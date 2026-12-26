@@ -9,15 +9,20 @@
 ## With `turns` the farther squares are drawn every second frame
 ## (std.gfx3d.104). With `day` the sun crosses the sky once in 20 minutes at 60
 ## frames a second, from 45 degrees up; with `dusk` the same from 5 degrees.
+## With `ahead`, on a Mac, frames overlap as a game's do in a window: each is
+## drawn into one of three shared surfaces and the next is recorded while the
+## card draws it. The time on the clock is then what counts.
 ## Printed: the shadow map's and the card's mean milliseconds, the CPU's, and
 ## the last frame's pixels as one number. `AIL_3D_KEEP=FILE` writes that frame's
 ## bytes (`tools/job3d/apart.py`). `AIL_3D_CLOCKS=1` also prints what each
 ## square draws; `AIL_3D_SQUARE_CULL=0` draws every caster into each square.
 use std.env
 use std.gfx3d
+use std.gfx3d.metal
 use std.gfx3d.render
 use std.image
 use std.mem
+use std.time
 
 struct Dice
     state int
@@ -154,6 +159,12 @@ fn main() ! render.RenderError
     low := words.contains("dusk")
     moving := low or words.contains("day")
     up := if low then 0.0873 else 0.7854
+    mut targets := List[metal.Shared]()
+    if words.contains("ahead")
+        for _ in 0..3
+            if made := r.shared(w, h)
+                targets.push(made)
+    mut walls := List[float]()
     mut shadows := List[float]()
     mut gpus := List[float]()
     mut cpus := List[float]()
@@ -171,7 +182,13 @@ fn main() ! render.RenderError
                     0.0 - up.sin(),
                     up.cos() * round.sin(),
                 )
-            r.render_to(scene, w, h, dst)?
+            start := time.mono_ns()
+            if targets.len() == 3
+                r.render_shared(scene, w, h, targets[f % 3], ahead: true)?
+            else
+                r.render_to(scene, w, h, dst)?
+            if f >= 5
+                walls.push((time.mono_ns() - start).to_float() / 1000000.0)
             if f >= 5
                 if times := r.timings()
                     cpus.push(times.cpu_ms)
@@ -182,6 +199,7 @@ fn main() ! render.RenderError
             sum = (sum * 31 + dst.offset(at).read().to_int()) % 1000000007
         print("{r.backend()}: {trees} trees, {w}x{h}, {frames} frames")
         print("shadow map {mean(shadows):.2} ms, card {mean(gpus):.2} ms, cpu {mean(cpus):.2} ms")
+        print("frame on the clock: middle {ranked(walls, 0.5):.2} ms, worst 1 in 20 {ranked(walls, 0.95):.2}{if targets.len() == 3 then ", frames overlapping" else ""}")
         print("shadow map by frame: middle {ranked(shadows, 0.5):.2}, worst 1 in 20 {ranked(shadows, 0.95):.2}, worst {ranked(shadows, 1.0):.2} ms; card worst 1 in 20 {ranked(gpus, 0.95):.2}, worst {ranked(gpus, 1.0):.2} ms")
         print("last frame's pixels: {sum}")
         if keep := env.get("AIL_3D_KEEP")

@@ -559,6 +559,8 @@ pub struct Vulkan
     cpu bool
     ## Whether the device binds the five sets that emissive maps need.
     glows bool
+    ## Whether it reads BC7 and BC5 pictures (std.gfx3d.110).
+    pub blocks_ok bool
     command int
     render_pass int
     layout int
@@ -1771,7 +1773,11 @@ pub fn open() Vulkan ! VulkanError
         raw.push_u32_le(read_u32(props, 568))
         aniso = bytes.from_list(raw).f32_le(0)
         u32_at(wanted_features, 76, 1)
-        i64_at(device_info, 64, wanted_features)
+    # textureCompressionBC (std.gfx3d.110).
+    blocks_ok := read_u32(features, 88) != 0 and (env.get("AIL_3D_BC") else "") != "0"
+    if blocks_ok
+        u32_at(wanted_features, 88, 1)
+    i64_at(device_info, 64, wanted_features)
     release(features)
     release(props)
     device_cell := rec(8)
@@ -1812,6 +1818,7 @@ pub fn open() Vulkan ! VulkanError
         device: device,
         queue: queue,
         physical: physical,
+        blocks_ok: blocks_ok,
         name: name,
         cpu: kind == 4,
         glows: binds_five(physical),
@@ -2214,8 +2221,9 @@ fn Vulkan.upload(mut self, tex gfx3d.Texture)(int, List[int]) ! VulkanError
     if tex.cube
         u32_at(a, 16, 0x10)
     u32_at(a, 20, 1)
-    # RGBA8 is 37.
-    u32_at(a, 24, 37)
+    # RGBA8 is 37, BC7 145 and BC5 141.
+    format := if tex.blocks == gfx3d.BC7 then 145 elif tex.blocks == gfx3d.BC5 then 141 else 37
+    u32_at(a, 24, format)
     u32_at(a, 28, w)
     u32_at(a, 32, h)
     u32_at(a, 36, 1)
@@ -2242,7 +2250,7 @@ fn Vulkan.upload(mut self, tex gfx3d.Texture)(int, List[int]) ! VulkanError
     i64_at(view_info, 24, handle)
     # VK_IMAGE_VIEW_TYPE_2D is 1, CUBE 3, 2D_ARRAY 5.
     u32_at(view_info, 32, if tex.cube then 3 else if slices > 1 then 5 else 1)
-    u32_at(view_info, 36, 37)
+    u32_at(view_info, 36, format)
     u32_at(view_info, 56, 1)
     u32_at(view_info, 64, count)
     u32_at(view_info, 72, slices)
@@ -2294,7 +2302,7 @@ fn Vulkan.upload(mut self, tex gfx3d.Texture)(int, List[int]) ! VulkanError
     for r in [pool_size, pool_info, layouts, alloc, image_info, write]
         release(r)
     cube := if tex.cube then 1 else 0
-    (set, [handle, memory, view, pool, w, h, count, tex.anisotropy, slices, cube, tex.blurriest()])
+    (set, [handle, memory, view, pool, w, h, count, tex.anisotropy, slices, cube, tex.blurriest(), tex.blocks])
 
 fn white_pixel() image.Image
     image.Image(width: 1, height: 1, pixels: bytes.from_list([255.to_u8() for _ in 0..4]))
@@ -2356,7 +2364,10 @@ pub fn Vulkan.replace_texture(mut self, handle int, tex gfx3d.Texture) ! VulkanE
     # A picture of the same size is written into the image there is (std.gfx3d.30),
     # once no frame is under way (`begin`).
     if old[4] == size.width and old[5] == size.height and old[6] == tex.levels.len()
-        if old[7] == tex.anisotropy and old[8] == 1 + tex.more.len() and (old[9] == 1) == tex.cube
+        if old[7] == tex.anisotropy
+            and old[8] == 1 + tex.more.len()
+            and (old[9] == 1) == tex.cube
+            and old[11] == tex.blocks
             self.fill(old[0], tex, 5)?
             return
     set, held := self.upload(tex)?

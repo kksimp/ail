@@ -1279,6 +1279,56 @@ fn stood_in(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
         worst = worst.max(apart)
     print("shadow squares in turns: at most {worst} of 65536 pixels differ {worst < 700}")
 
+## Textures in blocks (std.gfx3d.110): the card reads them as `gfx3d.unpacked`
+## does, color and normal map.
+fn packed_pictures() ! render.RenderError
+    mut gpu := render.open()
+    cube := gpu.add_mesh(gfx3d.box(2.0, 2.0, 2.0))
+    mut color := List[u8]()
+    mut bump := List[u8]()
+    for y in 0..64
+        for x in 0..64
+            color.extend([
+                (x * 4).to_u8(),
+                ((x * 2 + y * 2) % 256).to_u8(),
+                (250 - y * 3).to_u8(),
+                255.to_u8(),
+            ])
+            u := ((x % 16).to_float() - 7.5) / 18.0
+            v := ((y % 16).to_float() - 7.5) / 18.0
+            unit := gfx3d.v3(u, 0.0 - v, (1.0 - u * u - v * v).sqrt()).unit()
+            bump.push((unit.x * 127.5 + 127.5).round().to_int().to_u8())
+            bump.push((unit.y * 127.5 + 127.5).round().to_int().to_u8())
+            bump.push((unit.z * 127.5 + 127.5).round().to_int().to_u8())
+            bump.push(255.to_u8())
+    skin := gfx3d.packed(
+        gfx3d.texture(image.Image(width: 64, height: 64, pixels: bytes.from_list(color))),
+        gfx3d.BC7,
+    )
+    map := gfx3d.packed(
+        gfx3d.texture(image.Image(width: 64, height: 64, pixels: bytes.from_list(bump))),
+        gfx3d.BC5,
+    )
+    mut pictures := List[image.Image]()
+    for tex in [(skin, map), (gfx3d.unpacked(skin), gfx3d.unpacked(map))]
+        first := gpu.add_prepared(tex.0)?
+        second := gpu.add_prepared(tex.1)?
+        item := gfx3d.Instance(
+            mesh: cube,
+            at: gfx3d.v3(0.0, 0.0, 0.0),
+            color: 0xffffff,
+            texture: first,
+            normals: second,
+        )
+        cam := gfx3d.camera(gfx3d.v3(1.0, 2.0, 3.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+        pictures.push(gpu.render(gfx3d.scene(cam, [item], 0x203040), 192, 192)?)
+    mut off := 0
+    for y in 0..192
+        for x in 0..192
+            if not near(pictures[0].pixel(x, y), pictures[1].pixel(x, y))
+                off += 1
+    print("pictures in blocks (read as blocks: {gpu.reads_blocks()}): {off} of 36864 pixels differ {off < 200}")
+
 fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
     floor := gpu.add_mesh(gfx3d.box(14.0, 0.2, 14.0))
     _ := cpu.add_mesh(gfx3d.box(14.0, 0.2, 14.0))
@@ -2815,6 +2865,7 @@ fn main() ! render.RenderError
     moved(mut gpu, mut cpu)?
     lamplit(mut gpu, mut cpu)?
     stood_in(mut gpu, mut cpu)?
+    packed_pictures()?
     lamp_shadowed(mut gpu, mut cpu)?
     haloed(mut gpu, mut cpu)?
     reflected(mut gpu, mut cpu)?
