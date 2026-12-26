@@ -64,6 +64,10 @@ pub error struct MetalError "{self.why}"
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
+    // Colors and sums of light are `lo`: 16-bit on Metal unless
+    // AIL_3D_HALF=0 (`lowered` rewrites this line). Places, texture
+    // coordinates, depths, exponents and anything squared twice stay float.
+    typedef float lo; typedef float3 lo3; typedef float4 lo4;
     struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; float4 lots; };
     struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
     struct Skin \{ float4 joints; float4 weights; };
@@ -520,17 +524,17 @@ SHADERS := """
                 n = normalize(n - float3(drops.x, 0.0, drops.y) * (f.veils[0].w * ringed * keeps));
             }
         }
-        float3 lit = float3(0.0);
-        float3 added = float3(0.0);
-        float3 mirrored = float3(0.0);
-        float3 around_light = float3(0.0);
+        lo3 lit = lo3(0.0);
+        lo3 added = lo3(0.0);
+        lo3 mirrored = lo3(0.0);
+        lo3 around_light = lo3(0.0);
         float around_at = 1.0;
         // A material (std.gfx3d.81): mat.y is its roughness as -1 - rough.
         // Under -3.75 it is the gloss of an item with kept normals.
         bool material = (fx_set & 1024) != 0 && in.mat.y < 0.0 && in.mat.y >= -3.75;
         float metal = 0.0;
         float coarse = 0.0;
-        float3 tinted = float3(0.0);
+        lo3 tinted = lo3(0.0);
         float wet = 0.0;
         if (!hole) \{
         // Light on the far side comes through by the item's `through`
@@ -573,13 +577,13 @@ SHADERS := """
             share = seen * 0.25;
         }
         // A sky's light: less of it from below (std.gfx3d.44).
-        lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share);
+        lit = lo3(in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share));
         // The surroundings' light from where the surface faces
         // (std.gfx3d.60): extra.x is how much, sky.z their blurriest copy.
         if ((fx_set & 8) != 0 && f.extra.x > 0.0 && f.sky.z >= 0.0) \{
             float3 soft = around.sample(smooth, n, level(f.sky.z)).rgb;
             if (f.haze.w > 0.5) soft = pow(soft, float3(2.2));
-            lit += soft * f.extra.x;
+            lit += lo3(soft * f.extra.x);
         }
         float shine = in.mat.x;
         // gfx3d.look_code: a gloss, or -4 - gloss with kept normals.
@@ -702,17 +706,17 @@ SHADERS := """
                 }
                 float3 c = lamp.color.rgb * fade;
                 if (facing <= 0.0) \{
-                    added += c * (-facing * through);
+                    added += lo3(c * (-facing * through));
                     continue;
                 }
-                added += c * facing;
+                added += lo3(c * facing);
                 if (material) \{
                     float2 both = material_light(rough_a, facing, seen_at, n, l, sight);
-                    tinted += c * both.x;
-                    mirrored += c * both.y;
+                    tinted += lo3(c * both.x);
+                    mirrored += lo3(c * both.y);
                 } else if (shine > 0.0) \{
                     float h = dot(n, normalize(l + sight));
-                    if (h > 0.0) mirrored += c * shine * pow(h, gloss);
+                    if (h > 0.0) mirrored += lo3(c * shine * pow(h, gloss));
                 }
             }
             if (material && sun_facing > 0.0) \{
@@ -720,12 +724,12 @@ SHADERS := """
                 float strength = length(in.dir);
                 float2 both = material_light(rough_a, sun_facing, seen_at, n, -in.dir / strength, sight)
                               * (share * strength);
-                tinted += in.sun * both.x;
-                mirrored += in.sun * both.y;
+                tinted += lo3(in.sun * both.x);
+                mirrored += lo3(in.sun * both.y);
             } else if (shine > 0.0 && sun_facing > 0.0) \{
                 float strength = length(in.dir);
                 float h = dot(n, normalize(sight - in.dir / strength));
-                if (h > 0.0) mirrored += in.sun * (shine * share * strength * pow(h, gloss));
+                if (h > 0.0) mirrored += lo3(in.sun * (shine * share * strength * pow(h, gloss)));
             }
             // A material mirrors the sky as the gloss nearest its roughness
             // does (gfx3d.material_gloss).
@@ -766,11 +770,11 @@ SHADERS := """
                 }
                 if (material) \{
                     // What it mirrors of its surroundings waits for its color.
-                    around_light = seen_sky * (f.sky.x > 0.0 ? f.sky.x : 1.0);
+                    around_light = lo3(seen_sky * (f.sky.x > 0.0 ? f.sky.x : 1.0));
                     around_at = abs(facing_eye);
                 } else \{
-                    mirrored += seen_sky
-                                * (f.sky.x * shine * (0.25 + 0.75 * grazing * grazing * grazing * grazing * grazing));
+                    mirrored += lo3(seen_sky
+                                    * (f.sky.x * shine * (0.25 + 0.75 * grazing * grazing * grazing * grazing * grazing)));
                 }
             }
         }
@@ -787,23 +791,23 @@ SHADERS := """
             // What it mirrors head on: 0.04 of the light, its own color as a
             // metal, which has no color of its own under the light.
             lead = mix(float3(0.04), base, metal);
-            mirrored += lead * tinted + around_light * material_around(coarse, around_at, lead);
+            mirrored += lo3(lead) * tinted + around_light * lo3(material_around(coarse, around_at, lead));
             left *= 1.0 - metal;
         }
-        float3 done = saturate(base * left * (lit + added) + mirrored + given);
+        float3 done = float3(saturate(lo3(base * left) * (lit + added) + mirrored + lo3(given)));
         // Grade (std.gfx3d.39): haze.z is the exposure, haze.w the tone, 0 for
         // none, 1 clamp, 2 Reinhard, 3 filmic.
         if ((fx_set & 16) != 0 && f.haze.w > 0.5) \{
             float3 deep_base = pow(base, float3(2.2));
-            float3 mirrors = mirrored;
+            float3 mirrors = float3(mirrored);
             if (material) \{
                 // In linear light what it mirrors head on is worked out again.
                 float3 deep_lead = mix(float3(0.04), deep_base, metal);
-                mirrors += deep_lead * tinted - lead * tinted
-                           + around_light * (material_around(coarse, around_at, deep_lead)
+                mirrors += deep_lead * float3(tinted) - lead * float3(tinted)
+                           + float3(around_light) * (material_around(coarse, around_at, deep_lead)
                                              - material_around(coarse, around_at, lead));
             }
-            float3 v = (deep_base * left * (lit + added) + mirrors + pow(given, float3(2.2)))
+            float3 v = (deep_base * left * float3(lit + added) + mirrors + pow(given, float3(2.2)))
                        * f.haze.z;
             if (f.haze.w > 2.5)
                 v = (v * (v * 2.51 + 0.03)) / (v * (v * 2.43 + 0.59) + 0.14);
@@ -2250,7 +2254,7 @@ pub fn open() Metal ! MetalError
         library = msg3(
             device,
             "newLibraryWithSource:options:error:",
-            ns_string(library_source()),
+            ns_string(lowered(library_source())),
             0,
             address(mem.cast(err, 0.to_u8())),
         )
@@ -3218,7 +3222,7 @@ pub fn Metal.add_shader(mut self, code List[int]) ! MetalError
         library = msg3(
             self.device,
             "newLibraryWithSource:options:error:",
-            ns_string(shader_source(code)),
+            ns_string(lowered(shader_source(code))),
             0,
             address(mem.cast(err, 0.to_u8())),
         )
@@ -3328,6 +3332,17 @@ pub fn Metal.prepare(mut self, scene gfx3d.Scene, w int, h int) ! MetalError
     mask := scene.lit_extras() & FX_TOLD
     if mask != FX_TOLD
         _ := self.build_lit(self.lit_set(mask), 1000000)?
+
+## `source` with its colors and sums of light in 16-bit numbers, which an
+## Apple chip works on faster and which differ from 32-bit ones by a last
+## step of a color at most. `AIL_3D_HALF=0` leaves them 32-bit.
+fn lowered(source str) str
+    if (env.get("AIL_3D_HALF") else "") == "0"
+        return source
+    source.replace(
+        "typedef float lo; typedef float3 lo3; typedef float4 lo4;",
+        "typedef half lo; typedef half3 lo3; typedef half4 lo4;",
+    )
 
 ## The source of the mesh shaders in which the shader with `code` gives the
 ## surface its color.

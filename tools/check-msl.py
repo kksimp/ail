@@ -60,6 +60,18 @@ float floor(float); float ceil(float); float log(float); float log2(float); floa
 float3 max(float3, float3); float4 max(float4, float4); float4 min(float4, float4); float3 clamp(float3, float3, float3); float2 clamp(float2, float, float);
 """
 
+# The 16-bit forms of `lo`, as strict as clang is about mixing vectors of two kinds.
+LO = r"""
+typedef _Float16 half;
+VECTOR(half, 3); VECTOR(half, 4);
+half3 make_half3(half); half3 make_half3(double); half3 make_half3(float3); half3 make_half3(half3);
+half3 make_half3(half, half, half);
+half4 make_half4(float4); half4 make_half4(half3, half);
+float3 make_float3(half3); float4 make_float4(half4);
+half3 saturate(half3); half3 pow(half3, half3); half3 mix(half3, half3, half); half3 max(half3, half3);
+half3 min(half3, half3); half dot(half3, half3);
+"""
+
 
 def shaders(path):
     text = path.read_text()
@@ -76,14 +88,25 @@ def shaders(path):
 
 def prepared(body, line, path):
     body = body.replace("#include <metal_stdlib>", "").replace("using namespace metal;", "")
-    body = re.sub(r"\b(float[234]|uint2)\(", r"make_\1(", body)
+    body = re.sub(r"\b(float[234]|uint2|lo[34])\(", r"make_\1(", body)
     # A function constant has its value from the pipeline: any value will do here.
     body = re.sub(r"\[\[function_constant\(\d+\)\]\];", "= 131071;", body)
     return f'#line {line} "{path}"\n{body}\n'
 
 
 def check(clang, path):
-    source = STUB + shaders(pathlib.Path(path))
+    """Once with `lo` as float and once as the 16-bit kind (`metal.lowered`)."""
+    body = shaders(pathlib.Path(path))
+    wide = "#define make_lo3 make_float3\n#define make_lo4 make_float4\n"
+    narrow = LO + "#define make_lo3 make_half3\n#define make_lo4 make_half4\n"
+    lowered = body.replace(
+        "typedef float lo; typedef float3 lo3; typedef float4 lo4;",
+        "typedef half lo; typedef half3 lo3; typedef half4 lo4;",
+    )
+    return max(check_source(clang, STUB + wide + body), check_source(clang, STUB + narrow + lowered))
+
+
+def check_source(clang, source):
     done = subprocess.run(
         [clang, "-x", "c++", "-std=c++17", "-fsyntax-only", "-"],
         input=source,
