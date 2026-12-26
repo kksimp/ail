@@ -5,13 +5,15 @@
 ## 500 keeps the rain off what is under cover and 550 makes every item a
 ## material. Each change is a new set of effects.
 ##
-##     ./ail run tools/job3d/stroll.ail [WIDTH HEIGHT [ahead] [processor]]
+##     ./ail run tools/job3d/stroll.ail [WIDTH HEIGHT [ahead] [rest] [processor]]
 ##
 ## It prints every frame in which the driver was asked for a pipeline (how
 ## many, how long they took, the frame's whole time), the five slowest frames,
 ## the middle frame and the last frame's picture number. With `ahead` each
 ## set is handed to `renderer.prepare` before the walk, as a game does behind
-## its loading picture: then no frame of the walk should make one.
+## its loading picture: then no frame of the walk should make one. `rest` sleeps
+## five seconds before the first frame, to tell a machine that is still waking
+## up or a driver that is still at work from slow drawing.
 ## Without a GPU it stops, unless `processor` asks for the walk all the same.
 ## The first run after an install finds nothing in the driver's store of built
 ## shaders. To have that again: on Vulkan `AIL_3D_COLD=N` in the environment,
@@ -129,6 +131,7 @@ fn main() ! render.RenderError
     w := if args.len() > 1 then (args[0].to_int() else 1920) else 1920
     h := if args.len() > 1 then (args[1].to_int() else 1080) else 1080
     ahead := args.contains("ahead")
+    opened := time.mono_ns()
     mut r := render.open()
     if r.backend() != "vulkan" and r.backend() != "metal" and not args.contains("processor")
         print("stroll: no GPU here, the renderer is {r.backend()}: {r.refused()}")
@@ -141,6 +144,7 @@ fn main() ! render.RenderError
     mut scene := gfx3d.scene(eye_at(0, w, h), items, 0x8fb4d8)
     print("stroll: {r.backend()}, {w}x{h}, {scene.items.len()} items, sets named ahead {ahead}")
     began := time.mono_ns()
+    print("opening the GPU and the lamps' first shaders: {(began - opened).to_float() / 1000000.0:.1} ms")
     if ahead
         for n in [0, 100, 200, 300, 400, 500, 550]
             mut later := scene
@@ -151,6 +155,8 @@ fn main() ! render.RenderError
     if ahead
         waited := (time.mono_ns() - began).to_float() / 1000000.0
         print("the wait for the sets named ahead: {waited:.1} ms")
+    if args.contains("rest")
+        time.sleep_ms(5000)
     mut seen := before
     mut seen_ms := before_ms
     mut spent := List[float]()
@@ -184,5 +190,20 @@ fn main() ! render.RenderError
         worst = "{worst} {(one / 1000).to_float() / 1000.0:.1} (frame {one % 1000})"
     mid := order[order.len() / 2]
     print("first frame {spent[0]:.1} ms; slowest after it:{worst}; middle {(mid / 1000).to_float() / 1000.0:.1} ms")
+    mut parts := ""
+    for from, to in [
+        (1, 20),
+        (20, 50),
+        (50, 100),
+        (100, 200),
+        (200, 300),
+        (300, 400),
+        (400, 500),
+        (500, 600),
+    ]
+        mut some := spent[from..to]
+        some.sort()
+        parts = "{parts} {from}: {some[some.len() / 2]:.1}"
+    print("middle frame from frame{parts} ms")
     print("pipelines made after the first frame: {late}")
     print("last picture {last}")

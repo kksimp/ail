@@ -150,13 +150,6 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreatePipelineLayout(
     out int,
 ) i32
 
-extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreatePipelineCache(
-    dev int,
-    info int,
-    alloc int,
-    out int,
-) i32
-
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateGraphicsPipelines(
     dev int,
     cache int,
@@ -552,8 +545,6 @@ struct Post
 ## The device and what does not depend on the frame size.
 pub struct Vulkan
     device int
-    ## A VkPipelineCache all the scene's pipelines share, or 0.
-    store int
     queue int
     physical int
     name str
@@ -1192,8 +1183,7 @@ enum Kind
     ## A veil (std.gfx3d.68): both sides, blended by the alpha it writes.
     Veil
 
-## One pipeline to make: what `make_pipeline` takes beside the device and the
-## store.
+## One pipeline to make: what `make_pipeline` takes beside the device.
 struct Want
     layout int
     render_pass int
@@ -1212,13 +1202,7 @@ PIPE_TASKS := 8
 ## Makes those of `wants` that no other task took, `next` being the first not
 ## taken, until none is left: the place of each, the pipeline or 0, and why it
 ## failed.
-fn make_some(
-    device int,
-    store int,
-    wants List[Want],
-    next Atomic[int],
-    fail int,
-) List[(int, int, str)]
+fn make_some(device int, wants List[Want], next Atomic[int], fail int) List[(int, int, str)]
     mut made := List[(int, int, str)]()
     while true
         at := next.add(1)
@@ -1227,13 +1211,12 @@ fn make_some(
         if at == fail - 1
             made.push((at, 0, "std.gfx3d.63: AIL_3D_PIPE_FAIL={fail} refused pipeline {fail} of {wants.len()}"))
             continue
-        made.push(make_want(device, store, wants[at], at))
+        made.push(make_want(device, wants[at], at))
     made
 
-fn make_want(device int, store int, w Want, at int)(int, int, str)
+fn make_want(device int, w Want, at int)(int, int, str)
     one := make_pipeline(
         device,
-        store,
         w.layout,
         w.render_pass,
         w.kind,
@@ -1253,16 +1236,16 @@ fn make_want(device int, store int, w Want, at int)(int, int, str)
 ## When one fails, the others are waited for and destroyed, and the error is
 ## that of the first in the list, whichever task came to it. For a test,
 ## `AIL_3D_PIPE_FAIL=N` refuses the Nth of each list.
-fn make_pipelines(device int, store int, wants List[Want]) List[int] ! VulkanError
+fn make_pipelines(device int, wants List[Want]) List[int] ! VulkanError
     fail := (env.get("AIL_3D_PIPE_FAIL") else "").to_int() else 0
     next := Atomic(0)
     mut done := List[List[(int, int, str)]]()
     if wants.len() < 2
-        done.push(make_some(device, store, wants, next, fail))
+        done.push(make_some(device, wants, next, fail))
     else
         group := TaskGroup[List[(int, int, str)]]()
         for _ in 0..wants.len().min(PIPE_TASKS)
-            group.add(spawn make_some(device, store, wants, next, fail))
+            group.add(spawn make_some(device, wants, next, fail))
         done = group.wait_all() else err
             return VulkanError(why: "std.gfx3d.63: {err.message}")
     mut pipes := [0 for _ in wants]
@@ -1283,10 +1266,8 @@ fn make_pipelines(device int, store int, wants List[Want]) List[int] ! VulkanErr
                 vkDestroyPipeline(device, pipe, 0)
     VulkanError(why: why)
 
-## `store` is `Vulkan.store`.
 fn make_pipeline(
     device int,
-    store int,
     layout int,
     render_pass int,
     kind Kind,
@@ -1458,7 +1439,7 @@ fn make_pipeline(
     cell := rec(8)
     unsafe
         began := time.mono_ns()
-        check(vkCreateGraphicsPipelines(device, store, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
+        check(vkCreateGraphicsPipelines(device, 0, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
         pipe_made(began)
         vkDestroyShaderModule(device, vs, 0)
         vkDestroyShaderModule(device, fs_module, 0)
@@ -1968,12 +1949,10 @@ pub fn open() Vulkan ! VulkanError
     render_pass := make_render_pass(device)?
     texture_layout := make_texture_layout(device)?
     layout := make_layout(device, texture_layout)?
-    store := pipeline_store(device)
-    pipeline := make_pipeline(device, store, layout, render_pass, Kind.Solid, false)?
-    clear_pipeline := make_pipeline(device, store, layout, render_pass, Kind.Clear, false)?
+    pipeline := make_pipeline(device, layout, render_pass, Kind.Solid, false)?
+    clear_pipeline := make_pipeline(device, layout, render_pass, Kind.Clear, false)?
     Vulkan(
         device: device,
-        store: store,
         queue: queue,
         physical: physical,
         name: name,
@@ -2024,21 +2003,6 @@ pub fn open() Vulkan ! VulkanError
         triangles: 0,
         timings: none,
     )
-
-## An empty VkPipelineCache of `device`: what one pipeline compiled, the next
-## with the same shader takes from it. 0, which every call accepts, when the
-## driver makes none or `AIL_3D_PIPE_STORE` is 0 (for timing).
-fn pipeline_store(device int) int
-    if (env.get("AIL_3D_PIPE_STORE") else "") == "0"
-        return 0
-    a := info(17, 40)
-    cell := rec(8)
-    mut made := 0
-    unsafe
-        made = vkCreatePipelineCache(device, a, 0, cell).to_int()
-    release(a)
-    held := take(cell)
-    if made == 0 then held else 0
 
 ## Whether `physical` binds at least five descriptor sets at once:
 ## VkPhysicalDeviceLimits.maxBoundDescriptorSets, of which four are sure.
@@ -3267,7 +3231,7 @@ fn Vulkan.make_shade(mut self) Shade ! VulkanError
     whole := wants.len()
     for n in lacks
         wants.push(self.set_want(layout, LIT_FULL, n))
-    pipes := make_pipelines(self.device, self.store, wants)?
+    pipes := make_pipelines(self.device, wants)?
     self.veil_pipes = [pipes[veils], pipes[veils + 1]]
     for i, n in lacks.enumerate()
         self.lit_sets[full].pipes[n] = pipes[whole + i]
@@ -3355,9 +3319,19 @@ pub fn Vulkan.add_shader(mut self, code List[int]) ! VulkanError
                 bends: bends,
                 paint: code,
             ))
-    self.painted.push(make_pipelines(self.device, self.store, wants)?)
+    # With them the four of the set with every effect.
     self.codes.push(code)
-    _ := self.build_lit(self.lit_set(LIT_FULL), 1000000, true)?
+    full := self.lit_set(LIT_FULL)
+    lacks := self.lit_lacks(full, true)
+    for n in lacks
+        wants.push(self.set_want(made.layout, LIT_FULL, n))
+    pipes := make_pipelines(self.device, wants) else err
+        _ := self.codes.pop()
+        return err
+    self.painted.push(pipes[0..4])
+    for i, n in lacks.enumerate()
+        self.lit_sets[full].pipes[n] = pipes[4 + i]
+    self.slow_pipes += lacks.len()
 
 ## The mask of the set with every effect.
 LIT_FULL := gfx3d.EXTRA_LAMP_SHADOWS
@@ -3431,7 +3405,7 @@ fn Vulkan.build_lit(mut self, at int, most int, bends bool) bool ! VulkanError
     mut wants := List[Want]()
     for i in 0..now
         wants.push(self.set_want(made.layout, mask, lacks[i]))
-    pipes := make_pipelines(self.device, self.store, wants)?
+    pipes := make_pipelines(self.device, wants)?
     for i, pipe in pipes.enumerate()
         self.lit_sets[at].pipes[lacks[i]] = pipe
     self.slow_pipes += now
@@ -3636,7 +3610,7 @@ fn Vulkan.cut_ready_for(mut self, mask int) ! VulkanError
         mut wants := List[Want]()
         for kind in lacks
             wants.push(self.cut_want(made.layout, kind, mask))
-        pipes := make_pipelines(self.device, self.store, wants)?
+        pipes := make_pipelines(self.device, wants)?
         for i, kind in lacks.enumerate()
             self.cut_put(kind, mask, pipes[i])
     for k in 0..self.cut_kept.len()
@@ -3695,7 +3669,7 @@ fn Vulkan.set_ready(mut self, mask int, bends bool) ! VulkanError
         wants.push(self.cut_want(made.layout, kind, mask))
     if wants.len() == 0
         return
-    pipes := make_pipelines(self.device, self.store, wants)?
+    pipes := make_pipelines(self.device, wants)?
     for i, one in sets.enumerate()
         at, n := one
         self.lit_sets[at].pipes[n] = pipes[i]

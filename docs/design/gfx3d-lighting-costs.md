@@ -51,9 +51,14 @@ one machine the last picture is the same.
 - 8 of the 19 pipelines Vulkan makes for a set of effects are for posed meshes. They are made only for a scene that has
   one, as on Metal: 99 pipelines for the walk's sets instead of 147. A posed mesh nobody prepared is drawn with the set
   of every effect, the same picture, while its own are made one a frame.
+- What a cold RTX 3070 waits for (2026-12-26) is its driver, at about 8 us a word of pixel shader: 20 to 105 ms for a
+  set's own, 170 to 200 ms for one with every effect. It pays again for the same pixel shader with another blend or
+  depth state, and not for one that differs only in its vertex shader. Those for posed meshes were therefore free one
+  after the other. A `VkPipelineCache` of the program's own gained nothing and is not used.
 - On Vulkan `prepare` hands the driver up to 8 pipelines at once, one to a task (`PIPE_TASKS`), as its compiler works on
   one core for each. The pipelines and the error of a refused one are the same however many tasks there are. A pipeline
-  needed in play is still made on the drawing task.
+  needed in play is still made on the drawing task. For the walk's sets a cold RTX 3070 waited 0.9 s instead of 4.0
+  (without opening the GPU and the shaders with every effect, 1.5 s before).
 - `tools/job3d/ready.ail` prepares and draws each kind of thing in turn and says whether any frame made a pipeline.
 
 What a game does: while it loads, hand `prepare` one scene for each set of effects it will turn on, holding one item of
