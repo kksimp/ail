@@ -2758,6 +2758,59 @@ fn wet_leaves(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderE
                 seen.push(picture.pixel(32, 32))
         print("wet leaf{if puddles then " with puddles" else ""}: {near(seen[0], seen[2])}, darker than the ground {(seen[0] >> 24) < (seen[1] >> 24)}")
 
+## How much rain an item takes (std.gfx3d.123), the card against the CPU: all,
+## none, half, and half by a picture whose alpha is three quarters, then the
+## same with puddles.
+fn rain_takes(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    cube := gfx3d.box(2.0, 0.2, 2.0)
+    white := image.Image(width: 1, height: 1, pixels: bytes.from_list([255, 255, 255, 191]))
+    a := gpu.add_mesh(cube)
+    b := cpu.add_mesh(cube)
+    on_card := gpu.add_texture(white)
+    on_cpu := cpu.add_texture(white)
+    for puddles in [false, true]
+        mut alike := true
+        mut card := List[int]()
+        for take in [1.0, 0.0, 0.5]
+            for by_alpha in [false, true]
+                mut seen := List[int]()
+                for k, mesh in [a, b].enumerate()
+                    item := gfx3d.Instance(
+                        mesh: mesh,
+                        at: gfx3d.v3(0.0, 0.0, 0.0),
+                        color: 0x406030,
+                        texture: (if k == 0 then on_card else on_cpu),
+                        rain_take: take,
+                        rain_by_alpha: by_alpha,
+                    )
+                    camera := gfx3d.camera(
+                        gfx3d.v3(0.0, 1.5, 2.0),
+                        gfx3d.v3(0.0, 0.0, 0.0),
+                        40.0,
+                        1.0,
+                    )
+                    mut scene := gfx3d.scene(camera, [item], 0x000000)
+                    scene.light.points = [gfx3d.PointLight(
+                        at: gfx3d.v3(0.0, 1.5, -2.0),
+                        color: 0xffffff,
+                        reach: 8.0,
+                    )]
+                    scene.wetness = 1.0
+                    if puddles
+                        scene.puddles = gfx3d.Puddles(amount: 1.0)
+                    picture := if k == 0 then gpu.render(
+                        scene,
+                        64,
+                        64,
+                    )? else cpu.render(scene, 64, 64)?
+                    seen.push(picture.pixel(32, 32))
+                if not near(seen[0], seen[1])
+                    alike = false
+                card.push(seen[0] >> 8)
+        # All takes more than half, and half more than none.
+        ordered := card[0] != card[2] and card[4] != card[2] and card[4] != card[0]
+        print("rain by item{if puddles then " with puddles" else ""}: {alike}, told apart {ordered}")
+
 fn main() ! render.RenderError
     mut gpu := render.open_gpu()?
     print(gpu.backend())
@@ -2787,6 +2840,7 @@ fn main() ! render.RenderError
     print("glass: gpu {c.pixel(32, 32).to_hex()} cpu {d.pixel(32, 32).to_hex()} {near(c.pixel(32, 32), d.pixel(32, 32))}")
     shadowed(mut gpu, mut cpu)?
     wet_leaves(mut gpu, mut cpu)?
+    rain_takes(mut gpu, mut cpu)?
     textured(mut gpu, mut cpu)?
     patched(mut gpu, mut cpu)?
     veiled(mut gpu, mut cpu)?

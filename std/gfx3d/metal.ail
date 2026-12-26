@@ -100,7 +100,9 @@ SHADERS := """
         o.uv = uv;
         o.world = world.xyz;
         o.mat = d.mat;
-        o.color = d.color;
+        // No fragment reads the color's fourth part: it carries the item's
+        // rain_code, the fraction of its joints' start (std.gfx3d.123).
+        o.color = float4(d.color.rgb, fract(d.bones.x));
         o.dir = float3(d.n0.w, d.n1.w, d.n2.w);
         o.tint = tint;
         o.sun = rgb_of(d.bones.y);
@@ -492,6 +494,12 @@ SHADERS := """
                         clear += under <= map.read(uint2(ix + i, iz + j)) ? over[i + 1] * along[j + 1] : 0.0;
                 open = clear * 0.25;
             }
+        }
+        // How much of the wetness the item takes (gfx3d.rain_taken).
+        if ((fx_set & 512) != 0 && veil == 0) \{
+            int code = int(in.color.w * 64.0 + 0.5);
+            open *= float(31 - (code & 31)) / 31.0;
+            if (code >= 32) open *= saturate(sampled.a * 2.0 - 1.0);
         }
         if ((fx_set & 2560) == 2560 && veil == 0) \{
             float2 spot = in.world.xz * f.extra.z;

@@ -2334,6 +2334,16 @@ no puddle and no rings (std.gfx3d.82 and .83), and its color darkens by
 Its normals say up where its leaves hang every way, so as a film of water it
 would mirror the sun or a lamp from all of a lawn at once. *(ADR 1831)*
 
+Any item says how much of the wetness it takes: `Instance.rain_take`, 1 by
+default, down to 0, which stays dry, in 31 steps. With `rain_by_alpha` the
+alpha of its `texture` says it at each place, times `rain_take`: none at a
+half or under, all at 1, so one picture can hold turf and bare earth. An item
+with `layers` has `rain_take` only. What is taken scales the wetness, the
+puddles and their rings (`Instance.rain_taken`). The card's record holds the
+two as the fraction of where the item's joints start (`rain_code`), exact up
+to `RAIN_TAKE_JOINTS` (262144) joint matrices in a frame; an item bending
+joints past that takes all of it. *(ADR 1831)*
+
 ```ail rules=std.gfx3d.123
 use std.gfx3d
 

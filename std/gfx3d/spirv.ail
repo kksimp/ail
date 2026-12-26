@@ -347,11 +347,15 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
         toward.push(emit(mut m, 81, b.float_t, [col, 3]))
     m.op(62, [out_n, sum])
     m.op(62, [out_dir, emit(mut m, 80, b.v3, toward)])
-    m.op(62, [out_color, given[7]])
     m.op(62, [out_tint, emit(mut m, 61, b.v3, [in_tint])])
     # The two lights' colors from their 24 bits: OpShiftRightLogical 194,
     # OpBitwiseAnd 199, OpConvertSToF 111.
     rest := emit(mut m, 61, b.v4, [in_rest])
+    # No fragment reads the color's fourth part: it carries the item's
+    # rain_code, the fraction of its joints' start (std.gfx3d.123).
+    # OpCompositeInsert 82; GLSL.std.450 Fract 10.
+    taken := emit(mut m, 12, b.float_t, [glsl, 10, emit(mut m, 81, b.float_t, [rest, 0])])
+    m.op(62, [out_color, emit(mut m, 82, b.v4, [taken, given[7], 3])])
     mut colors := List[int]()
     for k in [1, 2]
         word := emit(mut m, 110, b.int_t, [emit(mut m, 81, b.float_t, [rest, k])])
@@ -702,6 +706,12 @@ fn mesh_fragment(
         m.op(59, [front_ptr, in_front, 1])
     m.op(59, [in_v2, in_uv, 1])
     m.op(59, [in_v3, in_n, 1])
+    takes := lit and mirrors and not veiled and (extras & gfx3d.EXTRA_WET) != 0
+    # 64, 32, 31 and 1 / 31 as bits, for the item's rain_code.
+    take_k := [m.id() for _ in 0..4]
+    if takes
+        for k, bits in [0x42800000, 0x42000000, 0x41F80000, 0x3D042108].enumerate()
+            m.op(43, [b.float_t, take_k[k], bits])
     m.op(32, [flat_v4, 1, b.v4])
     m.op(59, [flat_v4, in_color, 1])
     m.op(59, [in_v3, in_dir, 1])
@@ -746,6 +756,9 @@ fn mesh_fragment(
     mut gloss := 0
     mut mat := 0
     mut wet := 0
+    # The share of the wetness the item takes, and its picture read early for it.
+    mut taken := 0
+    mut early := 0
     mut soft := 0
     mut water := 0
     mut bend := 0
@@ -855,6 +868,51 @@ fn mesh_fragment(
         wet = b.zero
         if lamps.cover
             lamps.open = rain_open(mut m, b, d, lamps, glsl)
+        if takes
+            # How much of the wetness the item takes (gfx3d.rain_taken):
+            # OpFOrdGreaterThanEqual 190, GLSL.std.450 Floor 8. Its picture is
+            # read here once and used again below.
+            coded := emit(mut m, 81, b.float_t, [emit(mut m, 61, b.v4, [in_color]), 3])
+            held := emit(mut m, 12, b.float_t, [glsl, 8, emit(mut m, 129, b.float_t, [
+                emit(mut m, 133, b.float_t, [coded, take_k[0]]),
+                lamps.half,
+            ])])
+            by_alpha := emit(mut m, 190, d.bool_t, [held, take_k[1]])
+            fewer := emit(mut m, 131, b.float_t, [held, emit(mut m, 169, b.float_t, [
+                by_alpha,
+                take_k[1],
+                b.zero,
+            ])])
+            taken = emit(mut m, 133, b.float_t, [
+                emit(mut m, 131, b.float_t, [take_k[2], fewer]),
+                take_k[3],
+            ])
+            if not layered
+                early = emit(mut m, 87, b.v4, [
+                    emit(mut m, 61, sampled_t, [picture]),
+                    emit(mut m, 61, v2, [in_uv]),
+                ])
+                stays := emit(mut m, 12, b.float_t, [
+                    glsl,
+                    43,
+                    emit(mut m, 131, b.float_t, [
+                        emit(mut m, 129, b.float_t, [
+                            emit(mut m, 81, b.float_t, [early, 3]),
+                            emit(mut m, 81, b.float_t, [early, 3]),
+                        ]),
+                        b.one,
+                    ]),
+                    b.zero,
+                    b.one,
+                ])
+                taken = emit(mut m, 133, b.float_t, [taken, emit(
+                    mut m,
+                    169,
+                    b.float_t,
+                    [by_alpha, stays, b.one],
+                )])
+            if lamps.cover
+                lamps.open = emit(mut m, 133, b.float_t, [lamps.open, taken])
         if lamps.puddles
             # A puddle's water lies level (std.gfx3d.82, gfx3d.puddle_share),
             # by the surface's own normal. GLSL.std.450 SmoothStep is 49.
@@ -928,6 +986,8 @@ fn mesh_fragment(
             if lamps.cover
                 # No puddle where the rain does not reach (std.gfx3d.85).
                 lamps.puddle = emit(mut m, 133, b.float_t, [lamps.puddle, lamps.open])
+            elif takes
+                lamps.puddle = emit(mut m, 133, b.float_t, [lamps.puddle, taken])
             if not layered and not veiled
                 # No puddle stands on a cut-out (std.gfx3d.123).
                 lamps.puddle = emit(mut m, 169, b.float_t, [
@@ -956,6 +1016,8 @@ fn mesh_fragment(
         if lamps.cover
             # Dry where the rain does not reach (std.gfx3d.85).
             wetness = emit(mut m, 133, b.float_t, [wetness, lamps.open])
+        elif takes
+            wetness = emit(mut m, 133, b.float_t, [wetness, taken])
         up := emit(mut m, 12, b.float_t, [
             glsl,
             43,
@@ -1285,6 +1347,8 @@ fn mesh_fragment(
             mat,
             uv,
         )
+    elif early != 0
+        early
     else
         emit(mut m, 87, b.v4, [emit(mut m, 61, sampled_t, [picture]), uv])
     plain := emit(mut m, 79, b.v3, [color, color, 0, 1, 2])

@@ -430,6 +430,13 @@ pub struct Instance
     ## The number in `Scene.veils` of the veil the item is drawn as
     ## (std.gfx3d.68): see-through and soft, as smoke, snow or a glow.
     pub veil int? = none
+    ## How much of the scene's wetness the item takes, from 0, which stays
+    ## dry, to 1, in 31 steps (std.gfx3d.123).
+    pub rain_take float = 1.0
+    ## Whether the alpha of the item's `texture` says how much rain stays at
+    ## each place of it, times `rain_take`: none at a half or under, all at 1.
+    ## Not for an item with `layers`.
+    pub rain_by_alpha bool = false
 
 ## A box around the item's mesh, which lies between `low` and `high` unposed.
 ## `bends` says whether the mesh has joints.
@@ -2194,6 +2201,26 @@ pub fn Scene.veil_block(self) List[float]
         out[39 + k * 4] = v.speed
     out
 
+## The most joint matrices a frame holds with every item's `rain_take` still
+## exact: it rides on where an item's joints start, a 32-bit float.
+pub RAIN_TAKE_JOINTS := 262144
+
+## `rain_take` and `rain_by_alpha` as an instance's record holds them, a
+## fraction under 1 added to where its joints start: 0 for the defaults, then
+## 1 / 64 for each of 31 steps less, and a half for the picture's alpha.
+pub fn Instance.rain_code(self) float
+    taken := (self.rain_take.max(0.0).min(1.0) * 31.0 + 0.5).floor()
+    alpha := if self.rain_by_alpha and self.layers == none then 32.0 else 0.0
+    (31.0 - taken + alpha) / 64.0
+
+## How much of the scene's wetness a place of the item takes where its
+## picture's alpha is `alpha`, as every renderer works it out (std.gfx3d.123).
+pub fn Instance.rain_taken(self, alpha float) float
+    taken := (self.rain_take.max(0.0).min(1.0) * 31.0 + 0.5).floor() / 31.0
+    if not self.rain_by_alpha or self.layers != none
+        return taken
+    taken * (alpha * 2.0 - 1.0).max(0.0).min(1.0)
+
 ## How many times larger than the texture its patches are (std.gfx3d.66).
 pub PATCH_SPAN := 8.0
 
@@ -2605,7 +2632,9 @@ fn Scene.put_look(self, n int, mut out List[u8], bones int)
     # which neither color tints.
     sun := (self.light.sun_color & 0xffffff).to_float()
     sky := (self.light.ambient_color & 0xffffff).to_float()
-    out.push_f32_le(bones.to_float())
+    # The joints' start, with `rain_code` as its fraction where that is exact.
+    taken := if bones + item.pose.len() < RAIN_TAKE_JOINTS then item.rain_code() else 0.0
+    out.push_f32_le(bones.to_float() + taken)
     out.push_f32_le(sun)
     out.push_f32_le(sky)
     out.push_f32_le(item.glow)
@@ -2917,6 +2946,7 @@ fn Scene.run_of(
                 for j in 0..item.pose.len().max(joints[item.mesh])
                     for v in (if j < item.pose.len() then item.pose[j].m else still.m)
                         bones.push_f32_le(v)
+        at := records.len()
         if known := placed
             # Read in place: a list bound to a name here is copied.
             k := n * PLACE_FLOATS
@@ -2930,6 +2960,14 @@ fn Scene.run_of(
             )
         else
             self.put_instance(n, mut records, bones: start)
+        # A mesh with more joints than its pose names may reach past the limit
+        # where the pose does not: no fraction then, so no joint is wrong.
+        if batch.bends and start + joints[self.items[n].mesh] >= RAIN_TAKE_JOINTS
+            whole := List[u8]()
+            mut bytes := whole
+            bytes.push_f32_le(start.to_float())
+            for k in 0..4
+                records[at + 144 + k] = bytes[k]
     Run(item: batch.item, first: first, count: batch.items.len(), bends: batch.bends)
 
 # ---- Between the screen and the world (std.gfx3d.12) ----
