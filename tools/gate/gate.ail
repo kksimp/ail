@@ -377,7 +377,11 @@ fn case_run(args List[str], threads int) proc.Output ! proc.ProcError
     secs := alarm_for(path.stem(args.last() else ""))
     env := if threads > 0 then "AIL_THREADS={threads} " else ""
     script := "{env}perl -e 'alarm {secs}; exec @ARGV' \"$PWD/ail\" \"$@\""
-    proc.run("sh", cat(["-c", script, "sh"], args))
+    # `run` waits until nobody holds the child's output any more. A process the case left behind can hold it for ever
+    # (on Windows the alarm ends Git's perl, not what it started), and the whole suite then waits: name the case instead.
+    proc.run("sh", cat(["-c", script, "sh"], args), none, (secs + 60) * 1000) else err
+        print("STUCK {args.last() else ""}: after {secs + 60} s something it started still held its output")
+        return err
 
 ## tests/cases/native_only.txt: the stems of cases that use features only the native CLI has.
 fn native_only() List[str]
@@ -447,7 +451,9 @@ fn run_case(at str, exp str, threads int) str?
         ) else return "could not start ail"
         if r.status != 0
             # What it printed is shown when it gave no reason: a run that ends without one is hard to trace (batch 211).
-            return if r.err == "" then "exit {r.status}, nothing on standard error; it printed:\n{r.out}" else "exit {r.status}\n{r.err}"
+            if r.err == ""
+                return "exit {r.status}, nothing on standard error; it printed:\n{r.out}"
+            return "exit {r.status}\n{r.err}"
         if r.out != want_out
             return "output differs\n--- expected\n{want_out}--- actual\n{r.out}"
         return none
