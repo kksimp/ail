@@ -2053,6 +2053,18 @@ fn error_text(err int) str
 ## shader that may do so makes a GPU shade a pixel before it knows whether
 ## something nearer hides it, so the solid items with no cut-off
 ## (std.gfx3d.25) are drawn by this one.
+fn cold_source(source str) str
+    cold := (env.get("AIL_3D_COLD") else "").to_int() else 0
+    if cold == 0
+        return source
+    was := "return float4(done"
+    count := source.split(was).len() - 1
+    print("cold {cold}: {count} returns changed")
+    more := "float3(f.flags.w * {cold}.0e-30)"
+    source
+        .replace("return float4(done * share,", "return float4((done + {more}) * share,")
+        .replace("return float4(done, solid", "return float4(done + {more}, solid")
+
 pub fn library_source() str
     from := SHADERS.find("/*SHADE*/") else 0
     to := SHADERS.find("/*SHADED*/") else 0
@@ -2274,7 +2286,7 @@ pub fn open() Metal ! MetalError
         library = msg3(
             device,
             "newLibraryWithSource:options:error:",
-            ns_string(library_source()),
+            ns_string(cold_source(library_source())),
             0,
             address(mem.cast(err, 0.to_u8())),
         )
@@ -3242,7 +3254,7 @@ pub fn Metal.add_shader(mut self, code List[int]) ! MetalError
         library = msg3(
             self.device,
             "newLibraryWithSource:options:error:",
-            ns_string(shader_source(code)),
+            ns_string(cold_source(shader_source(code))),
             0,
             address(mem.cast(err, 0.to_u8())),
         )
