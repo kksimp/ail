@@ -2561,7 +2561,7 @@ the whole item. *(ADR 1816)*
 (std.gfx3d.25) out of the camera's picture where it is seen almost edge-on: a
 picture on a card seen that flat smears into streaks. It is a sine, that of
 the angle between the surface and the line of sight, rounded to one of 1/32 to
-15/32 when over 0; 0.25 is about 14 degrees. A pixel seen no steeper than that
+15/32 when over 0; 0.25, about 14 degrees, suits most plants. A pixel seen no steeper than that
 is left out whatever its alpha; from there to one and a half times it the
 cut-off rises from 1 down to the item's own and the pixel is covered in
 proportion (`gfx3d.edge_share`), so a card goes softly, its leaves shrinking,

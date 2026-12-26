@@ -16,6 +16,8 @@ a trial of its own by the stretch of the picture, about 4 to 1, and wanted it fr
 ## Decision
 
 - **A number for each item,** the sine under which nothing is drawn, 0 for off. 0.25 is a stretch of 4 to 1.
+  Tried in a game on oaks, firs, saplings, bushes and ferns at 0.19, 0.25 and 0.38: the first leaves streaks, the last
+  opens holes in the firs, 0.25 suits all.
 - **Decided in the pixel,** from how the place in the world changes to the next pixel. That is the plane of the
   triangle as it is drawn, right for cards that sway, shake or bend, whatever normals the leaves are lit by, and one end
   of a near card can go while the other stays.
