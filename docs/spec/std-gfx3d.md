@@ -2337,17 +2337,17 @@ past the edge. On a head lit from the side that band is much of the shaded
 part in sight, so the whole of it looks warmer; what faces further away,
 and a shadow cast on the lit side, get none, and the light that comes from
 all around is not colored. A smaller red makes the band narrower and
-weaker together. A scatter near 0 is the plain picture. Far away `w` is 0 and the surface is the plain material to
-the bit. The highlight, the sky's light and what an item lets `through` are
-as before. The wrapped light is shadowed as the light's shadow map says,
-with the place asked about moved towards the light by `Finish.thick` metres
-(0.25 by default) for each unit that `c` is under 0, and not at all where
-the surface faces the light: the thing that wears the finish, about that
-thick, does not keep its own wrapped light off, whatever is farther
-towards the light does, and a shadow cast on the lit side has the same edge
-for the wrapped light as for the plain. The
-three renderers draw the same picture. Light that passes through thin parts
-is not part of this rule. *(ADR 1804, ADR 1820)*
+weaker together. A scatter near 0 is the plain picture. Far away `w` is 0 and
+the surface is the plain material to the bit. The highlight, the sky's light
+and what an item lets `through` are as before. The wrapped light is shadowed as
+the light's shadow map says, with the place asked about moved towards the light
+by `Finish.thick` metres (0.25 by default) for each unit that `c` is under 0,
+and not at all where the surface faces the light: the thing that wears the
+finish, about that thick, does not keep its own wrapped light off, whatever is
+farther towards the light does, and a shadow cast on the lit side has the same
+edge for the wrapped light as for the plain. The three renderers draw the same
+picture. Light that passes through thin parts is not part of this rule. *(ADR
+1804, ADR 1820)*
 
 ```ail rules=std.gfx3d.92
 use std.gfx3d
@@ -2422,21 +2422,29 @@ fn main()
 ```
 
 **std.gfx3d.117** — A draw does without the effects in `SPARABLE`, today
-`EXTRA_FINISH`, when none of its items shows them. `Scene.spared(items,
-placed, height)` says which: a finish (std.gfx3d.89) does not show on an item
-that names none the scene holds, nor on one whose box, at its point nearest
-the eye (`Places.away`), has `Scene.detail_at` under half of `near`, for a
-picture `height` pixels tall. An item with a `near` of 0 or less never spares
-it. On a GPU such a draw takes shaders without the code of those effects, so
-that a thing far away costs what one with no finish does; the picture is the
-same. A draw holds all items with one mesh and the same pictures
-(std.gfx3d.25) and is never split for this: one of them close by gives all of
-them the whole shaders. The number of draws does not change. `Run.spares`
-holds the answer for each draw of a plan made with a `height`, and
-`Run.fringed` whether some item of it has a soft edge to draw
+`EXTRA_FINISH`, when none of its items shows them. `Scene.ask_spared(mut
+placed, height)`, once a frame after the items are placed, finds those that
+do in a picture `height` pixels tall: a finish (std.gfx3d.89) does not show
+on an item that names none the scene holds, nor on one where the ball around
+its box, at its point nearest the eye (`Places.away`), has `Scene.detail_at`
+under half of `near`. `Scene.spared(items, placed)` then says what a draw of
+`items` spares. While some finish of the scene has a `near` of 0 or less, and
+so shows at any distance, no draw spares any: give one a small `near`
+instead. On a GPU such a draw takes shaders without the code of those
+effects, so that a thing far away costs what one with no finish does; the
+picture is the same. A draw holds all items with one mesh and the same
+pictures (std.gfx3d.25) and is never split for this: one of them close by
+gives all of them the whole shaders. The number of draws does not change.
+`Run.spares` holds the answer for each draw of a plan made with a `height`,
+and `Run.fringed` whether some item of it has a soft edge to draw
 (std.gfx3d.113). `renderer.prepare` (std.gfx3d.63) makes the shaders with and
 without, and those of the soft edges, so that none is made when a thing comes
-closer. *(ADR 1824)*
+closer.
+
+A frame asks only the items that are not much further away than a finish
+shows, and those placed anew. Of the others it looks at some as the eye moves,
+at each once in `ASK_AGAIN` metres, so a large world that stands still costs
+next to nothing. *(ADR 1824)*
 
 ```ail rules=std.gfx3d.117
 use std.gfx3d
@@ -2450,10 +2458,11 @@ fn main()
     # Nothing of it shows under 50 pixels a metre: here from 10 metres on.
     scene.finishes = [gfx3d.Finish(scatter: 0x7a3320, near: 100.0)]
     half := gfx3d.v3(0.5, 0.5, 0.5)
-    placed := scene.placed([(half.times(-1.0), half)], [false])
-    print(scene.spared([0], placed, 1000.0) != 0)
-    print(scene.spared([1], placed, 1000.0) != 0)
-    print(scene.spared([0, 1], placed, 1000.0) != 0)
+    mut placed := scene.placed([(half.times(-1.0), half)], [false])
+    scene.ask_spared(mut placed, 1000.0)
+    print(scene.spared([0], placed) != 0)
+    print(scene.spared([1], placed) != 0)
+    print(scene.spared([0, 1], placed) != 0)
 ```
 
 ```ail rules=std.gfx3d.88

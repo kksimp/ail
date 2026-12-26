@@ -2667,57 +2667,110 @@ pub fn Scene.finish_block(self) List[float]
 pub fn Scene.detail_scale(self, height float) float
     self.quality.max(0.0) * height * self.camera.zoom() * 0.5
 
-## Which of the `SPARABLE` effects a draw of `items` does without
-## (std.gfx3d.117), added up: `EXTRA_FINISH` when the scene has finishes and
-## none of the items shows any of its own in a picture `height` pixels tall,
-## since it names none or the nearest point of its box in `placed` is so far
-## that `finish_share` is 0. The items may be drawn by shaders without these
-## effects, from records that `put_spared` has been over, and look the same.
-pub fn Scene.spared(self, items List[int], placed Places, height float) int
-    if self.finishes.len() == 0
-        return 0
-    most := self.finishes.len().min(MAX_FINISHES)
+## Finds the items that show a finish in a picture `height` pixels tall, for
+## `spared`: those that name one and whose box in `placed` comes as close to
+## the eye as that finish shows. Once a frame, after the items are placed.
+##
+## Only items not much further away than that are asked in every frame. Of
+## the others some are looked at again as the eye moves, so that each has had
+## its turn when it has gone `ASK_AGAIN` metres; and an item that is placed
+## anew is asked in the next frame.
+pub fn Scene.ask_spared(self, mut placed Places, height float)
+    # The little more is for the shaders' smaller floats.
     scale := self.detail_scale(height) * 1.001
-    mut eye := none
-    mut asked := false
-    for q in 0..items.len()
-        n := items[q]
-        if self.items[n].finish == none and self.items[n].finish_over == none
+    mut shows := List[float]()
+    mut most := 0.0
+    placed.sparing = true
+    for i in 0..self.finishes.len().min(MAX_FINISHES)
+        near := self.finishes[i].near
+        if near <= 0.0
+            # It shows at any distance.
+            placed.sparing = false
+            return
+        shows.push(scale / (near * 0.5))
+        most = most.max(shows[i])
+    for q in 0..placed.shown.len()
+        n := placed.shown[q]
+        if n < placed.close.len()
+            placed.close[n] = false
+    for q in 0..placed.shown_meshes.len()
+        placed.close_mesh[placed.shown_meshes[q]] = false
+    placed.shown.clear()
+    placed.shown_meshes.clear()
+    # Along parallel lines of sight no finish shows.
+    eye := self.camera.eye() else return
+    count := self.items.len()
+    # Each item's turn comes within `ASK_AGAIN` metres and one frame's way,
+    # which is less: one twice as far off cannot have come close before it.
+    beyond := most + 2.0 * ASK_AGAIN
+    mut gone := ASK_AGAIN
+    if from := placed.asked_from
+        gone = eye.minus(from).length().min(ASK_AGAIN)
+    if placed.shows != shows or placed.listed.len() != count
+        placed.shows = shows
+        placed.asked.clear()
+        placed.close = [false for _ in 0..count]
+        placed.listed = [false for _ in 0..count]
+        gone = ASK_AGAIN
+    placed.asked_from = eye
+    placed.turns += count.to_float() * gone / ASK_AGAIN
+    mut turns := placed.turns.to_int()
+    placed.turns -= turns.to_float()
+    if gone >= ASK_AGAIN
+        turns = count
+    for _ in 0..turns.min(count)
+        placed.turn = if placed.turn + 1 < count then placed.turn + 1 else 0
+        n := placed.turn
+        if not placed.listed[n] and placed.away(n, eye) < beyond
+            placed.listed[n] = true
+            placed.asked.push(n)
+    mut kept := 0
+    for q in 0..placed.asked.len()
+        n := placed.asked[q]
+        away := placed.away(n, eye).max(DETAIL_NEAREST)
+        if away >= beyond
+            placed.listed[n] = false
             continue
-        # The pixels a metre at which the first of its finishes begins.
-        mut least := 1.0e30
-        if k := finish_held(self.items[n].finish, most)
-            least = self.finishes[k].near * 0.5
-        if k := finish_held(self.items[n].finish_over, most)
-            least = least.min(self.finishes[k].near * 0.5)
-        if least >= 1.0e30
+        placed.asked[kept] = n
+        kept += 1
+        if away >= most
             continue
-        if not asked
-            asked = true
-            eye = self.camera.eye()
-        # A `near` of 0 or less is full at any distance. The little more is
-        # for the shaders' smaller floats.
-        if least <= 0.0
-            return 0
-        if at := eye
-            if self.detail_scale(height) * 1.001 >= least * placed.away(n, at).max(DETAIL_NEAREST)
+        mut far := 0.0
+        if k := finish_held(self.items[n].finish, shows.len())
+            far = shows[k]
+        if k := finish_held(self.items[n].finish_over, shows.len())
+            far = far.max(shows[k])
+        mesh := self.items[n].mesh
+        if away >= far or mesh < 0
+            continue
+        placed.close[n] = true
+        placed.shown.push(n)
+        while placed.close_mesh.len() <= mesh
+            placed.close_mesh.push(false)
+        if not placed.close_mesh[mesh]
+            placed.close_mesh[mesh] = true
+            placed.shown_meshes.push(mesh)
+    while placed.asked.len() > kept
+        _ := placed.asked.pop()
+
+## How far the eye goes, in metres, while `Scene.ask_spared` looks at every
+## item once.
+pub ASK_AGAIN := 32.0
+
+## Which of the `SPARABLE` effects a draw of `items`, which have one mesh,
+## does without (std.gfx3d.117): `EXTRA_FINISH` when the scene has finishes
+## and `ask_spared` found none of the items to show its own. They may be drawn
+## by shaders without these effects, from records written as `plain`, and look
+## the same.
+pub fn Scene.spared(self, items List[int], placed Places) int
+    if self.finishes.len() == 0 or items.len() == 0 or not placed.sparing
+        return 0
+    mesh := self.items[items[0]].mesh
+    if mesh >= 0 and mesh < placed.close_mesh.len() and placed.close_mesh[mesh]
+        for q in 0..items.len()
+            if placed.close[items[q]]
                 return 0
     EXTRA_FINISH
-
-## Takes the finishes out of the `count` records from number `first` that
-## `put_instance` wrote of `items`: their fourth float is then a material's
-## metal or another item's shine alone, as shaders without `EXTRA_FINISH`
-## read it.
-fn Scene.put_spared(self, items List[int], first int, mut records List[u8])
-    for q in 0..items.len()
-        n := items[q]
-        if self.items[n].finish == none and self.items[n].finish_over == none
-            continue
-        held := if self.items[n].material() then self.items[n].metalled() else self.items[n].shine.max(0.0)
-        records.set_f32_le(
-            (first + q) * INSTANCE_BYTES + TURNED_BYTES + 16,
-            finish_code(held, none, none),
-        )
 
 ## Whether the item has a finish that the scene holds.
 pub fn Scene.finished(self, item Instance) bool
@@ -3028,23 +3081,32 @@ pub INSTANCE_BYTES := 160
 ## light's direction times its strength; the color with ambient plus glow; and
 ## shine, gloss, 1 for a normal map plus 2 for a roughness map plus 4 for an emissive one plus 8 for layers, and the cut-off;
 ## and where its joints start, the colors of the lights and its glow.
-pub fn Scene.put_instance(self, n int, mut out List[u8], bones int = 0)
+pub fn Scene.put_instance(self, n int, mut out List[u8], bones int = 0, plain bool = false)
     x, y, z := self.items[n].axes()
-    self.put_record(n, x, y, z, mut out, bones)
+    self.put_record(n, x, y, z, mut out, bones, plain: plain)
 
 ## The same with the item's directions worked out before.
-fn Scene.put_record(self, n int, x Vec3, y Vec3, z Vec3, mut out List[u8], bones int)
+fn Scene.put_record(
+    self,
+    n int,
+    x Vec3,
+    y Vec3,
+    z Vec3,
+    mut out List[u8],
+    bones int,
+    plain bool = false,
+)
     if self.items[n].backdrop
         # The sky's square, set across the far end of sight (std.gfx3d.56):
         # `sky_item` put its middle there, these are its right and upper edges.
         if place := self.camera.sky_place()
-            self.put_placed(n, place.1, place.2, v3(0.0, 0.0, 1.0), mut out, bones)
+            self.put_placed(n, place.1, place.2, v3(0.0, 0.0, 1.0), mut out, bones, plain)
             return
-    self.put_placed(n, x, y, z, mut out, bones)
+    self.put_placed(n, x, y, z, mut out, bones, plain)
 
 ## `put_record` for an item whose directions, as long as it is, are `x`, `y`
 ## and `z` times its size.
-fn Scene.put_placed(self, n int, x Vec3, y Vec3, z Vec3, mut out List[u8], bones int)
+fn Scene.put_placed(self, n int, x Vec3, y Vec3, z Vec3, mut out List[u8], bones int, plain bool)
     item := self.items[n]
     # The model matrix, whose bottom row is 0 0 0 1 for every item: the shaders
     # take that for granted, and get the lean of the wind and its clock there.
@@ -3087,7 +3149,7 @@ fn Scene.put_placed(self, n int, x Vec3, y Vec3, z Vec3, mut out List[u8], bones
     out.push_f32_le(z.y * iz)
     out.push_f32_le(z.z * iz)
     out.push_f32_le(dir.z)
-    self.put_look(n, mut out, bones)
+    self.put_look(n, mut out, bones, plain)
 
 ## The bytes of a record that hold where the item is and how it is turned, with
 ## the light's direction: all before its look. They stay as they are while the
@@ -3096,7 +3158,7 @@ pub TURNED_BYTES := 112
 
 ## The rest of item `n`'s record, after its `TURNED_BYTES`: its color and the
 ## other numbers of its look.
-fn Scene.put_look(self, n int, mut out List[u8], bones int)
+fn Scene.put_look(self, n int, mut out List[u8], bones int, plain bool)
     item := self.items[n]
     out.push_f32_le((item.color / 65536 % 256).to_float() / 255.0)
     out.push_f32_le((item.color / 256 % 256).to_float() / 255.0)
@@ -3106,7 +3168,7 @@ fn Scene.put_look(self, n int, mut out List[u8], bones int)
     # or a material's `metal` and `rough`. The fifth says which, and whether
     # the back of a cut-out keeps its normal: `look_code`.
     held := if item.material() then item.metalled() else item.shine.max(0.0)
-    if self.finishes.len() > 0 and (item.finish != none or item.finish_over != none)
+    if not plain and self.finishes.len() > 0 and (item.finish != none or item.finish_over != none)
         # With its finishes (std.gfx3d.89): `finish_code`.
         first, over := self.finishes_of(item)
         out.push_f32_le(finish_code(held, first, over))
@@ -3374,7 +3436,10 @@ pub fn Scene.plan_kept_into(
         plan.records.reserve(seen.len() * INSTANCE_BYTES)
     worn := height > 0.0 and self.finishes.len() > 0
     edged := worn and self.fringes()
+    if worn
+        self.ask_spared(mut held, height)
     for batch in self.batches(seen, joints: joints)
+        spares := if worn then self.spared(batch.items, held) else 0
         mut run := self.run_kept(
             batch,
             joints,
@@ -3382,19 +3447,16 @@ pub fn Scene.plan_kept_into(
             mut plan.joints,
             mut starts,
             mut held,
+            plain: spares != 0,
         )
-        if worn
-            run.spares = self.spared(batch.items, held, height)
-            if (run.spares & EXTRA_FINISH) != 0
-                self.put_spared(batch.items, run.first, mut plan.records)
-            elif edged
-                for q in 0..batch.items.len()
-                    if self.fringe_of(batch.items[q]) > 0.0 and not self.fringe_gone(
-                        batch.items[q],
-                        height,
-                    )
-                        run.fringed = true
-                        break
+        run.spares = spares
+        # A draw's items are all cut-outs or none is.
+        if edged and spares == 0 and self.items[batch.item].cutoff > 0.0
+            for q in 0..batch.items.len()
+                n := batch.items[q]
+                if self.fringe_of(n) > 0.0 and not self.fringe_gone(n, height)
+                    run.fringed = true
+                    break
         plan.main.push(run)
 
 fn Scene.run_kept(
@@ -3405,9 +3467,10 @@ fn Scene.run_kept(
     mut bones List[u8],
     mut starts Map[int, int],
     mut held Places,
+    plain bool = false,
 ) Run
     if batch.bends
-        return self.run_of(batch, joints, mut records, mut bones, mut starts, none)
+        return self.run_of(batch, joints, mut records, mut bones, mut starts, none, plain: plain)
     first := records.len() / INSTANCE_BYTES
     # By number: `for n in batch.items` copied the list for every batch.
     for w in 0..batch.items.len()
@@ -3418,7 +3481,7 @@ fn Scene.run_kept(
             # In one copy (the slice is read in place): fourteen pushes
             # took three times as long.
             records.push_i64s_le(held.turned[from..from + TURNED_BYTES / 8])
-            self.put_look(n, mut records, 0)
+            self.put_look(n, mut records, 0, plain)
             continue
         at := records.len()
         k := n * PLACE_FLOATS
@@ -3429,6 +3492,7 @@ fn Scene.run_kept(
             v3(held.at[k + 6], held.at[k + 7], held.at[k + 8]),
             mut records,
             0,
+            plain: plain,
         )
         if state == 0
             # It moved: held only once it has stood for a frame, so a world
@@ -3448,6 +3512,7 @@ fn Scene.run_of(
     mut bones List[u8],
     mut starts Map[int, int],
     placed Places?,
+    plain bool = false,
 ) Run
     first := records.len() / INSTANCE_BYTES
     # By number: `for n in batch.items` copied the list for every batch.
@@ -3476,9 +3541,10 @@ fn Scene.run_of(
                 v3(known.at[k + 6], known.at[k + 7], known.at[k + 8]),
                 mut records,
                 start,
+                plain: plain,
             )
         else
-            self.put_instance(n, mut records, bones: start)
+            self.put_instance(n, mut records, bones: start, plain: plain)
     Run(item: batch.item, first: first, count: batch.items.len(), bends: batch.bends)
 
 # ---- Between the screen and the world (std.gfx3d.12) ----
@@ -4210,6 +4276,23 @@ pub struct Places
     pub turned List[int] = []
     pub known List[int] = []
     pub shone List[float] = []
+    ## For `Scene.ask_spared`: how far from the eye each finish shows, and
+    ## where the eye was in the frame before; the items to ask in every frame,
+    ## and for each item whether it is one of them; the item whose turn to be
+    ## looked at came last, and the part of a turn left over.
+    pub shows List[float] = []
+    pub asked_from Vec3? = none
+    pub asked List[int] = []
+    pub listed List[bool] = []
+    pub turn int = 0
+    pub turns float = 0.0
+    ## What it found: for each item and each mesh whether a finish shows on it
+    ## and the lists of those; and whether a draw may spare anything at all.
+    pub close List[bool] = []
+    pub close_mesh List[bool] = []
+    pub shown List[int] = []
+    pub shown_meshes List[int] = []
+    pub sparing bool = false
     ## How many items the last `Scene.place` placed anew: 0 when nothing moved.
     ## For each of them five numbers in `moved_from`: the item, the middle of
     ## the box it had before, and how far that box reached from its middle.
@@ -4262,26 +4345,24 @@ fn Places.near(self, n int, p Vec3, reach float) bool
         + (self.at[k + 9] * self.at[k + 9] + self.at[k + 10] * self.at[k + 10] + self.at[k + 11] * self.at[k + 11]).sqrt()
     d2.sqrt() <= reach + spare
 
-## How far `p` is from item `n`'s box, 0 inside it.
+## No less than how far `p` is from the ball around item `n`'s box, under 0
+## inside it.
 pub fn Places.away(self, n int, p Vec3) float
     k := n * PLACE_FLOATS + 9
     dx := p.x - self.at[k]
     dy := p.y - self.at[k + 1]
     dz := p.z - self.at[k + 2]
-    # The box's edges stand square to each other: along each what is within
-    # the box is taken off. An edge of no length takes nothing off.
-    mut left := dx * dx + dy * dy + dz * dz
-    for e in 1..4
-        x := self.at[k + e * 3]
-        y := self.at[k + e * 3 + 1]
-        z := self.at[k + e * 3 + 2]
-        half := (x * x + y * y + z * z).sqrt()
-        if half <= 0.0
-            continue
-        along := (dx * x + dy * y + dz * z).abs() / half
-        out := (along - half).max(0.0)
-        left -= along * along - out * out
-    left.max(0.0).sqrt()
+    ax := self.at[k + 3]
+    ay := self.at[k + 4]
+    az := self.at[k + 5]
+    bx := self.at[k + 6]
+    by := self.at[k + 7]
+    bz := self.at[k + 8]
+    cx := self.at[k + 9]
+    cy := self.at[k + 10]
+    cz := self.at[k + 11]
+    round := ax * ax + ay * ay + az * az + bx * bx + by * by + bz * bz + cx * cx + cy * cy + cz * cz
+    (dx * dx + dy * dy + dz * dz).sqrt() - round.sqrt()
 
 ## The least and the most of `d.dot(p)` over the points `p` of item `n`'s box,
 ## as `Span.along` gives.
@@ -4458,6 +4539,9 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
             out.moved_from.push((out.at[b + 3] * out.at[b + 3] + out.at[b + 4] * out.at[b + 4] + out.at[b + 5] * out.at[b + 5]).sqrt() + (out.at[b + 6] * out.at[b + 6] + out.at[b + 7] * out.at[b + 7] + out.at[b + 8] * out.at[b + 8]).sqrt() + (out.at[b + 9] * out.at[b + 9] + out.at[b + 10] * out.at[b + 10] + out.at[b + 11] * out.at[b + 11]).sqrt())
         if next <= out.known.len()
             out.known[next - 1] = 0
+        if next <= out.listed.len() and not out.listed[next - 1]
+            out.listed[next - 1] = true
+            out.asked.push(next - 1)
         out.from[f] = if moving then -1.0e30 else item.mesh.to_float()
         out.from[f + 1] = item.at.x
         out.from[f + 2] = item.at.y

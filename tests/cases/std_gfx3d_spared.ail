@@ -1,6 +1,6 @@
 ## Draws that spare effects (std.gfx3d.117): `Scene.spared` says whether some
 ## item of a draw is close enough for its finish to show, `Places.away` how
-## far its box is, and a plan's runs and records follow.
+## far the ball around its box is, and a plan's runs and records follow.
 
 use std.gfx3d
 
@@ -19,40 +19,73 @@ fn main()
     # At 90 degrees and 1000 pixels a metre at distance d covers 500 / d.
     # Under `near / 2`, 50 pixels a metre, nothing shows: from 10 m on.
     mut scene := gfx3d.scene(cam, [], 0)
-    scene.finishes = [gfx3d.Finish(scatter: 0x7a3320, near: 100.0), gfx3d.Finish(near: 0.0)]
+    scene.finishes = [gfx3d.Finish(scatter: 0x7a3320, near: 100.0), gfx3d.Finish(near: 1.0)]
     body := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, -20.0), color: 0xffffff, shine: 0.25)
     mut far := body
     far.finish = 0
     mut close := far
     close.at = gfx3d.v3(0.0, 0.0, -9.0)
-    # Its place is at 10.4 m and its nearest side at 9.9 m.
+    # Its place is at 10.4 m and the ball around it begins at 9.5 m.
     mut edge := far
     edge.at = gfx3d.v3(0.0, 0.0, -10.4)
     mut past := far
-    past.at = gfx3d.v3(0.0, 0.0, -10.6)
+    past.at = gfx3d.v3(0.0, 0.0, -10.9)
     mut always := far
     always.finish_over = 1
     mut unheld := close
     unheld.finish = 7
     scene.items = [body, far, close, edge, past, always, unheld]
     half := gfx3d.v3(0.5, 0.5, 0.5)
-    placed := scene.placed([(half.times(-1.0), half)], [false])
-    print("away {[placed.away(n, gfx3d.v3(0.0, 0.0, 0.0)) for n in 1..4]}")
-    print("from inside {placed.away(2, gfx3d.v3(0.2, 0.0, -9.1))}, past a corner {placed.away(2, gfx3d.v3(3.5, 4.5, -9.0))}")
+    mut placed := scene.placed([(half.times(-1.0), half)], [false])
+    print("away {[(placed.away(n, gfx3d.v3(0.0, 0.0, 0.0)) + 0.75.sqrt() + scene.items[n].at.z).abs() < 1.0e-9 for n in 1..4]}")
+    print("from inside {placed.away(2, gfx3d.v3(0.2, 0.0, -9.1)) < 0.0}")
+    scene.ask_spared(mut placed, 1000.0)
     for n, name in [
         "no finish",
         "far",
         "close",
         "near side close",
         "near side far",
-        "at any distance",
+        "far, a finish that shows to 1000 m",
         "a number not held",
     ].enumerate()
-        print("{name}: spares {scene.spared([n], placed, 1000.0) == gfx3d.EXTRA_FINISH}")
-    print("one close item among far ones: {scene.spared([0, 1, 4, 2], placed, 1000.0)}")
+        print("{name}: spares {scene.spared([n], placed) == gfx3d.EXTRA_FINISH}")
+    print("one close item among far ones: {scene.spared([0, 1, 4, 2], placed)}")
+    # The answers are kept until the eye has gone as far as an item was too
+    # far; another finish, another place and another picture are asked anew.
+    scene.camera = gfx3d.camera(gfx3d.v3(0.0, 0.0, -8.0), gfx3d.v3(0.0, 0.0, -9.0), 90.0, 1.0)
+    scene.ask_spared(mut placed, 1000.0)
+    print("eight metres on: far spares {scene.spared([1], placed) != 0}, past {scene.spared([4], placed) != 0}")
+    scene.camera = gfx3d.camera(gfx3d.v3(0.0, 0.0, -10.0), gfx3d.v3(0.0, 0.0, -11.0), 90.0, 1.0)
+    scene.ask_spared(mut placed, 1000.0)
+    print("ten metres on: far spares {scene.spared([1], placed) != 0}")
+    scene.camera = cam
+    scene.ask_spared(mut placed, 1000.0)
+    print("back again: far spares {scene.spared([1], placed) != 0}")
+    scene.items[1].finish = 1
+    scene.ask_spared(mut placed, 1000.0)
+    print("named another finish: spares {scene.spared([1], placed) != 0}")
+    scene.items[1].finish = 0
+    scene.ask_spared(mut placed, 4000.0)
+    print("a picture four times as tall: spares {scene.spared([1], placed) != 0}")
     scene.quality = 0.5
-    print("half the quality, close: spares {scene.spared([2], placed, 1000.0) != 0}")
+    scene.ask_spared(mut placed, 1000.0)
+    print("half the quality, close: spares {scene.spared([2], placed) != 0}")
     scene.quality = 1.0
+    # A finish that shows at any distance: nothing in the scene spares it.
+    scene.finishes[1].near = 0.0
+    scene.ask_spared(mut placed, 1000.0)
+    print("a finish with a near of 0: far spares {scene.spared([1], placed) != 0}")
+    scene.finishes[1].near = 1.0
+    # An item that comes closer between two frames.
+    order := [n for n in 0..scene.items.len()]
+    boxes := [(half.times(-1.0), half)]
+    mut kept_places := scene.placed(boxes, [false])
+    _ := scene.plan_kept(mut kept_places, order, [1], [0], order, height: 1000.0)
+    scene.items[1].at = gfx3d.v3(0.0, 0.0, -5.0)
+    scene.place(mut kept_places, boxes, [false])
+    moved := scene.plan_kept(mut kept_places, order, [1], [0], order, height: 1000.0)
+    print("came closer: spares {moved.main[0].spares}")
     # A plan: all far, in one draw, whose records hold the shine alone.
     scene.items = [body, far, past]
     plan := plan_of(scene, 1000.0)

@@ -19,8 +19,8 @@ nothing on the RTX 3070.
 ## Decision
 
 1. **A choice for each draw.** `Scene.spared` says for the items of a draw
-   whether none shows a finish, by the point of each item's box nearest the
-   eye, so that the answer is never wrong for a pixel. Such a draw takes the
+   whether none shows a finish, by the ball around each item's box, so that
+   the answer is never wrong for a pixel. Such a draw takes the
    pipelines without the effect (`Run.spares`).
 2. **Two sets, not one for each mix.** The scene's set, and the same without
    all of `SPARABLE`. Another effect joins by adding its bit to `SPARABLE`
@@ -35,7 +35,13 @@ nothing on the RTX 3070.
    pipelines, and on Metal the pipelines of bending meshes when an item has a
    pose. Without `prepare` the second set comes after the first, a pipeline a
    frame, and until it is whole the draws take the first.
-6. **`Run.fringed`.** Whether a draw has a soft edge was asked of its first
+6. **The close items are found, not the far ones.** `Scene.ask_spared` keeps
+   the few items that are at most 64 metres further away than a finish shows
+   and asks only those in every frame. Each other item has its turn once in
+   32 metres of the eye's way, so nothing can come close unseen and no frame
+   looks at all. An item placed anew joins the list. A draw then looks at its
+   items only when one with its mesh is close.
+7. **`Run.fringed`.** Whether a draw has a soft edge was asked of its first
    item alone; a draw whose first item names no finish lost the edges of the
    others. The plan now asks every item.
 
@@ -49,6 +55,11 @@ its finish shows.
 - **Split a draw into near and far items.** A crowd of one mesh would become
   two draws or more, and which ones would change as the camera moves; the
   processor's time for a draw is the scarcer one in large scenes.
+- **Ask every item in sight in every frame.** The first form of this. With
+  finishes on 20,000 items it cost 0.8 ms of the program's time on the RTX
+  3070's PC and won 0.1 ms on the card.
+- **Look at a `near` of 0 item by item.** Such a finish shows on everything
+  that names it, so everything would have to be asked in every frame.
 - **Judge by the item's place, as `Scene.fringe_gone` does.** A wide item's
   near end could show its finish while its place is far.
 - **Branches in the shader.** Measured on both cards: no gain.

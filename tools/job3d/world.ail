@@ -30,7 +30,9 @@
 ## in its close form, and `skinfar` in its far form; `cloth` and `clothfar`
 ## the same for cloth (std.gfx3d.102); `hair` holds three sheets of strands
 ## 0.55 m before the camera, which fill the picture, with soft edges
-## (std.gfx3d.113), and `hairplain` the same sheets as plain cut-outs.
+## (std.gfx3d.113), `hairplain` the same sheets as plain cut-outs, and
+## `hairshine` those with soft edges and the shine of strands
+## (std.gfx3d.119); `strands` and `strandsfar` give every item that shine.
 ## With `walkers` as well, 300 props spread over the land walk to and fro in
 ## every frame, as figures in a game do: what stands still is then all that a
 ## renderer can keep from the frame before.
@@ -410,10 +412,19 @@ fn main() ! render.RenderError
         )]
         for n in 0..scene.items.len()
             scene.items[n].finish = 0
+    if extras.contains("strands") or extras.contains("strandsfar")
+        # Every item shines as strands do (std.gfx3d.119).
+        scene.finishes = [gfx3d.Finish(
+            strand: 0.6,
+            near: if extras.contains("strandsfar") then 1.0e9 else 0.0,
+        )]
+        for n in 0..scene.items.len()
+            scene.items[n].finish = 0
     # Hair before the camera (std.gfx3d.113): three sheets, placed in every
     # frame; the first of them is item `hair_from`.
     mut hair_from := -1
-    if extras.contains("hair") or extras.contains("hairplain")
+    shines := extras.contains("hairshine")
+    if shines or extras.contains("hair") or extras.contains("hairplain")
         sheet := r.add_mesh(gfx3d.Mesh(
             positions: [-0.7, -0.45, 0.0, 0.7, -0.45, 0.0, 0.7, 0.45, 0.0, -0.7, 0.45, 0.0],
             normals: [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
@@ -421,7 +432,8 @@ fn main() ! render.RenderError
             uvs: [0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0],
         ))
         scene.finishes = [gfx3d.Finish(
-            fringe: if extras.contains("hair") then 1.0 else 0.0,
+            fringe: if extras.contains("hairplain") then 0.0 else 1.0,
+            strand: if shines then 0.6 else 0.0,
             near: 0.0,
         )]
         hair_from = scene.items.len()
