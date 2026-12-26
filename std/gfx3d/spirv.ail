@@ -1532,6 +1532,7 @@ fn mesh_fragment(
             image_t,
             sampled_t,
             int2,
+            v2,
             pond: pond,
             waves: (if veiled then emit(mut m, 81, b.float_t, [water, 1]) else 0),
         )
@@ -2244,7 +2245,8 @@ struct Lamps
     ## Water (std.gfx3d.120): whether the shader holds its code, which member
     ## of the block its vectors are, their type and count, and `FOAM_WHITE`,
     ## `FOAM_DRIFT`, `FOAM_FINE`, `FOAM_THREAD`, `FOAM_THICK` and
-    ## `foam_share`'s 1.4, 0.05, 0.2, 0.6 and 0.0001, `FOAM_SPREAD` and 0.01.
+    ## `foam_share`'s 1.4, 0.3, 0.2, 0.6 and 0.0001, `FOAM_SPREAD`, 0.01, 0.7,
+    ## 0.8, 0.4 and 1 over `WATER_STEPS`.
     ## `glass_at` is the member of the mirrored frame.
     watery bool = false
     water_at int = 0
@@ -2413,7 +2415,7 @@ fn lamp_ids(mut m Module) Lamps
         ringc: [m.id() for _ in 0..11],
         water_t: m.id(),
         water_n: m.id(),
-        waterc: [m.id() for _ in 0..12],
+        waterc: [m.id() for _ in 0..16],
         glass_rgb: m.id(),
         glass_much: m.id(),
         glass_t: m.id(),
@@ -2508,12 +2510,16 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
             gfx3d.FOAM_THREAD,
             gfx3d.FOAM_THICK,
             1.4,
-            0.05,
+            0.3,
             0.2,
             0.6,
             0.0001,
             gfx3d.FOAM_SPREAD,
             0.01,
+            0.7,
+            0.8,
+            0.4,
+            1.0 / gfx3d.WATER_STEPS.to_float(),
         ].enumerate()
             m.op(43, [b.float_t, l.waterc[k], float_bits32(v)])
     if l.puddles
@@ -3220,10 +3226,12 @@ fn foam_share(
         emit(mut m, 129, b.float_t, [emit(mut m, 133, b.float_t, [z, c[5]]), drift]),
     )
     apart := emit(mut m, 12, b.float_t, [glsl, 4, emit(mut m, 131, b.float_t, [wide, fine])])
+    high := emit(mut m, 133, b.float_t, [emit(mut m, 129, b.float_t, [wide, fine]), l.half])
+    left := emit(mut m, 131, b.float_t, [b.one, out])
     own := emit(mut m, 12, b.float_t, [
         glsl,
         40,
-        emit(mut m, 133, b.float_t, [c[3], emit(mut m, 131, b.float_t, [b.one, out])]),
+        emit(mut m, 133, b.float_t, [c[3], emit(mut m, 133, b.float_t, [left, left])]),
         c[9],
     ])
     # Too thin for a pixel, they are drawn wider and fainter. Length is 66.
@@ -3239,14 +3247,30 @@ fn foam_share(
         b.one,
         emit(mut m, 136, b.float_t, [apart, thread]),
     ])])
-    threads := emit(mut m, 133, b.float_t, [full, emit(mut m, 136, b.float_t, [own, thread])])
-    edge := emit(mut m, 131, b.float_t, [b.one, emit(mut m, 12, b.float_t, [
-        glsl,
-        49,
-        c[6],
-        c[7],
-        out,
+    # Broken where both patterns are low, and fainter the deeper it is.
+    mut threads := emit(mut m, 133, b.float_t, [full, emit(mut m, 136, b.float_t, [own, thread])])
+    for part in [emit(mut m, 12, b.float_t, [glsl, 49, c[6], c[12], high]), left, c[13]]
+        threads = emit(mut m, 133, b.float_t, [threads, part])
+    # The edge in patches, with holes where the patterns are apart.
+    nearer := emit(mut m, 129, b.float_t, [out, emit(mut m, 133, b.float_t, [
+        emit(mut m, 131, b.float_t, [l.half, high]),
+        l.half,
     ])])
+    edge := emit(mut m, 133, b.float_t, [
+        emit(mut m, 131, b.float_t, [b.one, emit(mut m, 12, b.float_t, [
+            glsl,
+            49,
+            b.zero,
+            c[7],
+            nearer,
+        ])]),
+        emit(mut m, 131, b.float_t, [b.one, emit(mut m, 133, b.float_t, [c[12], emit(
+            mut m,
+            12,
+            b.float_t,
+            [glsl, 49, b.zero, c[14], apart],
+        )])]),
+    ])
     much := emit(mut m, 133, b.float_t, [
         emit(mut m, 133, b.float_t, [emit(mut m, 12, b.float_t, [glsl, 40, edge, threads]), emit(
             mut m,
@@ -3277,6 +3301,7 @@ fn glass_found(
     image_t int,
     sampled_t int,
     int2 int,
+    v2 int,
     pond int = 0,
     waves int = 0,
 )
@@ -3405,10 +3430,17 @@ fn glass_found(
         emit(mut m, 199, b.int_t, [py, c2]),
         b.c1,
     ])])
-    start := emit(mut m, 136, b.float_t, [
+    mut start := emit(mut m, 136, b.float_t, [
         emit(mut m, 129, b.float_t, [emit(mut m, 111, b.float_t, [turn]), l.half]),
         c[14],
     ])
+    mut steps := gfx3d.MIRROR_STEPS
+    mut per := c[7]
+    if l.watery
+        # Water asks at more places, the same ones in every pixel.
+        start = l.half
+        steps = gfx3d.WATER_STEPS
+        per = l.waterc[15]
     # A place counts once the line is `MIRROR_CLEAR` pixels above the
     # surface it left.
     lift := emit(mut m, 133, b.float_t, [reach, facing])
@@ -3421,11 +3453,11 @@ fn glass_found(
     mut low := b.zero
     mut high := b.zero
     mut last := b.zero
-    for i in 0..gfx3d.MIRROR_STEPS
+    for i in 0..steps
         mut part := start
         for _ in 0..i
             part = emit(mut m, 129, b.float_t, [part, b.one])
-        part = emit(mut m, 133, b.float_t, [part, c[7]])
+        part = emit(mut m, 133, b.float_t, [part, per])
         t := emit(mut m, 133, b.float_t, [part, part])
         inside, _, gap, far := glass_at(mut m, b, d, l, glsl, a, e, t, dims, curve, deeps, int2)
         behind := emit(mut m, 167, d.bool_t, [glass_behind(mut m, b, d, l, inside, gap, far), emit(
@@ -3478,7 +3510,17 @@ fn glass_found(
     ])
     mut hit := emit(mut m, 167, d.bool_t, [met, inside])
     hit = emit(mut m, 167, d.bool_t, [hit, emit(mut m, 188, d.bool_t, [gap, most])])
+    mut sure := b.one
+    mut places := List[int]()
     if l.watery
+        # Towards a miss it fades into what it mirrors without the frame.
+        sure = emit(mut m, 131, b.float_t, [b.one, emit(mut m, 12, b.float_t, [
+            glsl,
+            49,
+            emit(mut m, 133, b.float_t, [most, l.half]),
+            most,
+            gap,
+        ])])
         # Where that place was in the frame before.
         met_at := emit(mut m, 129, b.v3, [world, emit(mut m, 142, b.v3, [back, emit(
             mut m,
@@ -3517,6 +3559,7 @@ fn glass_found(
                 emit(mut m, 81, b.float_t, [dims, 2 + k]),
             ])
             wide := emit(mut m, 81, b.float_t, [dims, 2 + k])
+            places.push(emit(mut m, 136, b.float_t, [part, wide]))
             hit = emit(mut m, 167, d.bool_t, [hit, emit(mut m, 190, d.bool_t, [part, b.zero])])
             hit = emit(mut m, 167, d.bool_t, [hit, emit(mut m, 184, d.bool_t, [part, wide])])
             spots.push(emit(mut m, 110, b.int_t, [emit(mut m, 12, b.float_t, [
@@ -3549,14 +3592,15 @@ fn glass_found(
                 high,
             ])]),
         ]),
-        sharp,
+        emit(mut m, 133, b.float_t, [sharp, sure]),
     ])
-    shown := emit(mut m, 95, b.v4, [
-        emit(mut m, 100, image_t, [emit(mut m, 61, sampled_t, [glass])]),
-        cell,
-        2,
-        b.c0,
-    ])
+    # Water's color is smoothed. OpImageSampleExplicitLod is 88.
+    shown := if l.watery then emit(mut m, 88, b.v4, [emit(mut m, 61, sampled_t, [glass]), emit(mut m, 80, v2, places), 2, b.zero]) else emit(
+        mut m,
+        95,
+        b.v4,
+        [emit(mut m, 100, image_t, [emit(mut m, 61, sampled_t, [glass])]), cell, 2, b.c0],
+    )
     mut rgb := emit(mut m, 79, b.v3, [shown, shown, 0, 1, 2])
     if l.graded
         rgb = untoned(mut m, b, d, l, glsl, rgb)

@@ -866,17 +866,26 @@ and only then do the veils' shaders hold their code (`EXTRA_WATER`).
   differences. Its share is 1 whatever its gloss. The mirrored line is
   followed through the depths of the opaque items of this frame, by this
   frame's camera, and only the color is the frame before's, read where the
-  place found was in that frame; nothing is found when it was not in it. With
+  place found was in that frame; nothing is found when it was not in it. It
+  asks at `WATER_STEPS` (24) places, in every pixel the same ones (`start` is
+  a half), reads the color smoothed between the four nearest pixels, and its
+  share fades from 1 to 0 where the line goes by behind something, from half of
+  `thick + 0.03 * far` to all of it. With
   `waves` the mirrored direction's height is taken without its sign, so that
   the water does not mirror its bed.
 - `foam`, a depth: white foam (`FOAM_WHITE`) covers the share `foam_share` of
   the pixel, `out` being the water's depth straight down (`gap` of
   std.gfx3d.69 times the height of the direction to the eye) over `foam`,
-  held to 0 to 1. The share is the larger of an even edge,
-  `1 - smooth_step(0.05, 0.2, out)`, and threads, times
-  `1 - smooth_step(0.6, 1, out)` and `FOAM_THICK` (0.85). The threads run
-  where two smooth patterns of the kind std.gfx3d.82 uses, `FOAM_FINE` (3)
-  squares a unit, are alike as they drift past each other with `Scene.time`;
+  held to 0 to 1. The share is the larger of an edge and of threads, times
+  `1 - smooth_step(0.6, 1, out)` and `FOAM_THICK` (0.75). Both come from two
+  smooth patterns of the kind std.gfx3d.82 uses, `FOAM_FINE` (3) and 1.4 times
+  that squares a unit, that drift past each other with `Scene.time`. With
+  `high` their mean and `apart` the distance between them, the edge is
+  `1 - smooth_step(0, 0.2, out + (0.5 - high) / 2)` times
+  `1 - 0.7 smooth_step(0, 0.4, apart)`: white in patches, with holes. The
+  threads run where the two are alike, `FOAM_THREAD (1 - out)²` wide in
+  `apart`, times `0.8 (1 - out) smooth_step(0.3, 0.7, high)`, so they break up
+  and thin out towards deep water;
   far away they are drawn wider and as much fainter. Foam takes the place of
   the water's color, of its shine and of what `deep` lets through, before
   `meet`, `near` and `far`.
