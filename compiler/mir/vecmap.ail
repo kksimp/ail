@@ -13,8 +13,9 @@
 ## No overlap test is needed, which is where AIL is ahead of C. Two lists never share part of their elements:
 ## a list's elements are a block of its own, so two element addresses `base_a + 8i` and `base_b + 8i` at the same
 ## counter are the same element or elements of different lists. A later lane's access to element `i + 1`
-## therefore never meets lane 0's access to element `i`, whatever the lists are. Accesses at two different
-## counters (`out[len] = a[i]`) are only taken when the two lists are known to be different lists (alias.ail).
+## therefore never meets lane 0's access to element `i`, whatever the lists are. Accesses at two different indexes
+## (`out[len] = a[i]`, `y[o + s + k] = y[o + k]`) are taken when the lists are known to be different (alias.ail) or
+## when the distance between the two places is one that no pass reaches (vecdist.ail, ADR 1859).
 ##
 ## Each lane does its scalar operation with the operands in the written order, never fused, so every element gets
 ## the bits of the scalar loop. A loop that carries a `float` from one iteration to the next (a sum) is left
@@ -260,20 +261,23 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) str
     for x in tested
         if not lane.contains(x)
             return VW_BRANCH
-    # Accesses at two different counters need lists that are apart.
-    mut doubt := List[List[int]]()
-    for x in access
-        if x.op != "stx"
-            continue
-        for y in access
-            if not vmap_same_index(offs, x, y) and not alias_apart(g, defs, x.arg(0), y.arg(0))
-                doubt.push([x.arg(0), y.arg(0)])
+    # Accesses at two different indexes need lists that are apart, or a distance no pass reaches (vecdist.ail).
+    mut doubt := List[(int, int)]()
+    for n in 0..access.len()
+        for m in 0..n
+            x := access[m]
+            y := access[n]
+            if (x.op == "stx" or y.op == "stx")
+                and not vmap_same_index(offs, x, y)
+                and not alias_apart(g, defs, x.arg(0), y.arg(0))
+                doubt.push((m, n))
+    mut close := List[(int, int)]()
     # The rest take a look at the whole function.
     if doubt.len() > 0
         view := alias_view(g)
         for pair in doubt
-            if not alias_apart_in(g, defs, view, pair[0], pair[1])
-                return vw_same(g, defs, pair[0], pair[1])
+            if not alias_apart_in(g, defs, view, access[pair.0].arg(0), access[pair.1].arg(0))
+                close.push(pair)
     # Singles in single-precision lanes (native.vec.14) when every `float` operation is an `f32` one; over
     # `List[float]` too when every load is rounded to `f32` at once and every store is of an `f32` (`vmap_wide_ps`):
     # the loads narrow eight doubles to singles and the stores widen them back (`vldx`/`vstx` `imm` 4).
@@ -284,8 +288,17 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) str
         for i in bb.insts
             if i.op == "call" and i.name == "rt.f32_exp"
                 return VW_EXP32
-    vmap_build(mut g, lp, c, bb, esz, single, ps, steps, offs)
+    lanes := vmap_lanes(esz, single, ps)
+    mut late := List[VDist]()
+    for pair in close
+        if not vdist_far(g, defs, lp, c, access[pair.0], access[pair.1], offs, lanes, mut late)
+            return vw_same(g, defs, access[pair.0].arg(0), access[pair.1].arg(0))
+    vmap_build(mut g, lp, c, bb, esz, single, ps, steps, offs, late)
     ""
+
+## Elements a pass of the wider vector loop does: 4 (8 in 32-bit lanes and in single-precision lanes, native.vec.14).
+fn vmap_lanes(esz int, single bool, ps bool) int
+    if ps then 8 elif single then 4 else 32 / esz
 
 ## Whether the lanes of a loop over `List[f32]` can stay singles (`imm` 3, native.vec.14): every `fadd`, `fsub`,
 ## `fmul` and `fdiv` is read only by its `f32_round`, and each operand is a lane (a single, or such a rounding)
@@ -429,9 +442,21 @@ fn vmap_build(
     ps bool,
     steps List[int],
     offs Map[int, Off],
+    late List[VDist],
 )
     h := lp.header
     hb := g.blocks[h]
+    # The bound, or a value the counter never is below when two accesses are too close for a pass (vecdist.ail).
+    bound := vdist_limit(
+        mut g,
+        lp,
+        bb,
+        late,
+        offs,
+        vmap_lanes(esz, single, ps),
+        c.bound,
+        g.blocks[lp.pre].term.args[0][c.k],
+    )
     np := hb.params.len()
     narrow := esz == 4 and not single
     lg := if esz == 4 then 2 else 3
@@ -473,7 +498,7 @@ fn vmap_build(
     tp := tparams[c.k]
     c0 := new_val(mut g, Ty.Bool)
     mut pt_insts := List[Inst]()
-    mut blim := c.bound
+    mut blim := bound
     if vmap_has_hard_math(bb)
         # `tanh` in lanes are slower than the scalar calls on ARM64 (measured, ADR 1432): only the
         # x86-64 targets (0 and 3, so `target % 3 == 0`) enter the vector loops, the others find `tp < tp` false.
@@ -492,7 +517,7 @@ fn vmap_build(
             vmap_const(z3, 3),
             inst(rm, "rem", [tg, z3]),
             inst(e0, "eq", [rm, z0]),
-            inst(sl, "select", [e0, c.bound, tp]),
+            inst(sl, "select", [e0, bound, tp]),
         ])
         blim = sl
     pt_insts.push(inst(c0, "lt", [tp, blim]))
@@ -596,8 +621,7 @@ fn vmap_build(
     bm3 := new_val(mut g, Ty.Int)
     top := new_val(mut g, Ty.Int)
     fits := new_val(mut g, Ty.Bool)
-    # Elements a four-lane pass does: 4 (8 in 32-bit lanes and in single-precision lanes, native.vec.14).
-    per4 := if ps then 8 elif single then 4 else 32 / esz
+    per4 := vmap_lanes(esz, single, ps)
     pb_insts := [
         vmap_const(one, per4 / 2 - 1),
         inst(bm1, "sub", [c.bound, one]),

@@ -1,0 +1,194 @@
+## How far apart two accesses of an element loop are (native.vec.8, ADR 1859). `vmap_loop` (vecmap.ail) puts
+## several iterations into one pass: each operation of the body does all its lanes before the next one runs. That
+## gives another result than one iteration after the other only when some lane of an access meets the element an
+## operation later in the body touches in an earlier iteration, which takes two accesses of one list, one of them
+## a store, at different indexes.
+##
+## Every index here is a counter that steps by 1 plus a value fixed in the loop, so the distance between two
+## accesses is the same in every iteration. With `d` = the address of the access that comes first in the body
+## minus the address of the later one, in elements:
+##
+##   - `d >= 0`: the first access reaches an element before, or in the same iteration as, the later one does.
+##     All its lanes run first, so the order is kept (`a[i] = a[i + 1]`).
+##   - `d <= -lanes`: the later access reaches the element at least a whole pass earlier.
+##   - between: a lane would read or write too soon. The loop runs as written.
+##
+## Often the distance is known when the program is compiled: a constant, or a multiple of the loop's own bound, as
+## in the passes of a Fourier transform, where `y[o + k]` and `y[o + s + k]` for `k in 0..s` never meet. Otherwise
+## the block in front of the loop computes it once and picks the loop as written when it is too small. Two lists
+## that may be one are the same case: two lists never share part of their elements (alias.ail), so their distance
+## is a real one, whichever lists they are.
+
+## The most distances a loop tests before it starts; more would cost a short loop too much.
+VDIST_TESTS := 4
+
+## A value as `c` plus a sum of values times whole numbers, all of it modulo 2^64, as addresses are.
+struct Lin
+    of List[int]
+    by List[int]
+    c int
+
+fn Lin.plus(mut self, o Lin, k int)
+    self.c = self.c.wrapping_add(o.c.wrapping_mul(k))
+    for n in 0..o.of.len()
+        self.add_term(o.of[n], o.by[n].wrapping_mul(k))
+
+fn Lin.add_term(mut self, v int, k int)
+    for n in 0..self.of.len()
+        if self.of[n] == v
+            self.by[n] = self.by[n].wrapping_add(k)
+            if self.by[n] == 0
+                _ := self.of.remove_at(n)
+                _ := self.by.remove_at(n)
+            return
+    if k != 0
+        self.of.push(v)
+        self.by.push(k)
+
+## `v` taken apart through copies, sums, differences and multiples by constants. `keep` stays whole.
+fn vdist_lin(g Func, defs List[Def], v int, keep int, depth int) Lin
+    whole := Lin(of: [v], by: [1], c: 0)
+    if v == keep or depth > 6
+        return whole
+    if n := const_of(g, defs, v)
+        return Lin(of: [], by: [], c: n)
+    i := inst_of(g, defs, v) else return whole
+    match i.op
+        "copy" => vdist_lin(g, defs, i.arg(0), keep, depth + 1)
+        "add" | "sub" =>
+            mut l := vdist_lin(g, defs, i.arg(0), keep, depth + 1)
+            l.plus(vdist_lin(g, defs, i.arg(1), keep, depth + 1), if i.op == "add" then 1 else -1)
+            l
+        "mul" =>
+            for k in 0..2
+                if by := const_of(g, defs, i.arg(k))
+                    mut l := Lin(of: [], by: [], c: 0)
+                    l.plus(vdist_lin(g, defs, i.arg(1 - k), keep, depth + 1), by)
+                    return l
+            whole
+        "shl" =>
+            by := const_of(g, defs, i.arg(1)) else return whole
+            if by < 0 or by > 32
+                return whole
+            mut l := Lin(of: [], by: [], c: 0)
+            l.plus(vdist_lin(g, defs, i.arg(0), keep, depth + 1), 1.shl(by))
+            l
+        _ => whole
+
+## Two accesses whose distance is only known when the loop starts: `x` comes first in the body.
+struct VDist
+    x Inst
+    y Inst
+
+## The index of the element `a` touches in the loop's first iteration.
+fn vdist_index(g Func, defs List[Def], lp LoopInfo, a Inst, offs Map[int, Off], keep int) Lin
+    o := offs.get(a.arg(1)) else Off(counter: a.arg(1), inv: -1)
+    mut l := Lin(of: [], by: [], c: a.elem_off())
+    k := param_index(g.blocks[lp.header], o.counter)
+    l.plus(vdist_lin(g, defs, g.blocks[lp.pre].term.args[0][k], keep, 0), 1)
+    if o.inv >= 0
+        l.plus(vdist_lin(g, defs, o.inv, keep, 0), 1)
+    l
+
+## Whether `x`, which comes first in the body, and `y` may be in one pass of `lanes` elements. The pair goes to `late`
+## when only the running program can tell.
+fn vdist_far(
+    g Func,
+    defs List[Def],
+    lp LoopInfo,
+    c Counted,
+    x Inst,
+    y Inst,
+    offs Map[int, Off],
+    lanes int,
+    mut late List[VDist],
+) bool
+    if opt_off("vdist") or x.imm != y.imm
+        return false
+    mut d := vdist_index(g, defs, lp, x, offs, c.bound)
+    d.plus(vdist_index(g, defs, lp, y, offs, c.bound), -1)
+    lx := alias_list(g, defs, x.arg(0))
+    if lx >= 0 and lx == alias_list(g, defs, y.arg(0))
+        if d.of.len() == 0
+            return d.c >= 0 or d.c <= -lanes
+        # A multiple of the bound, away from 0: the loop does at most `bound` iterations, so the two never meet.
+        if d.of.len() == 1 and d.of[0] == c.bound and d.by[0].abs() < 4096 and d.c.abs() < 4096
+            if (d.by[0] > 0 and d.c >= 0) or (d.by[0] < 0 and d.c <= 0)
+                return true
+    for t in late
+        mut e := vdist_index(g, defs, lp, t.x, offs, c.bound)
+        e.plus(vdist_index(g, defs, lp, t.y, offs, c.bound), -1)
+        e.plus(d, -1)
+        same := alias_list(
+            g,
+            defs,
+            t.x.arg(0),
+        ) == alias_list(g, defs, t.y.arg(0)) and lx == alias_list(g, defs, y.arg(0))
+        if e.of.len() == 0 and e.c == 0 and same and lx >= 0 and t.x.imm == x.imm
+            return true
+    if late.len() >= VDIST_TESTS
+        return false
+    late.push(VDist(x: x, y: y))
+    true
+
+## The address of the element `a` touches in the loop's first iteration, computed at the end of `out`.
+fn vdist_addr(mut g Func, lp LoopInfo, bb Block, a Inst, offs Map[int, Off], mut out List[Inst]) int
+    o := offs.get(a.arg(1)) else Off(counter: a.arg(1), inv: -1)
+    k := param_index(g.blocks[lp.header], o.counter)
+    mut at := g.blocks[lp.pre].term.args[0][k]
+    if o.inv >= 0
+        inv := vmap_fixed(mut g, bb, o.inv, mut out)
+        sum := new_val(mut g, Ty.Int)
+        out.push(inst(sum, "add", [at, inv]))
+        at = sum
+    by := new_val(mut g, Ty.Int)
+    bytes := new_val(mut g, Ty.Int)
+    addr := new_val(mut g, Ty.Int)
+    out.push(vmap_const(by, if a.imm == 4 then 2 else 3))
+    out.push(inst(bytes, "shl", [at, by]))
+    out.push(inst(addr, "add", [a.arg(0), bytes]))
+    if a.elem_off() == 0
+        return addr
+    off := new_val(mut g, Ty.Int)
+    moved := new_val(mut g, Ty.Int)
+    out.push(vmap_const(off, a.elem_off() * a.imm))
+    out.push(inst(moved, "add", [addr, off]))
+    moved
+
+## The bound the vector loops may run to: `bound`, or the counter's start when a distance of `late` is too small, so that
+## none of them runs. Computed in front of the loop.
+fn vdist_limit(
+    mut g Func,
+    lp LoopInfo,
+    bb Block,
+    late List[VDist],
+    offs Map[int, Off],
+    lanes int,
+    bound int,
+    start int,
+) int
+    mut lim := bound
+    mut out := List[Inst]()
+    for t in late
+        ax := vdist_addr(mut g, lp, bb, t.x, offs, mut out)
+        ay := vdist_addr(mut g, lp, bb, t.y, offs, mut out)
+        d := new_val(mut g, Ty.Int)
+        nought := new_val(mut g, Ty.Int)
+        ahead := new_val(mut g, Ty.Bool)
+        span := new_val(mut g, Ty.Int)
+        over := new_val(mut g, Ty.Int)
+        near := new_val(mut g, Ty.Int)
+        fine := new_val(mut g, Ty.Bool)
+        next := new_val(mut g, Ty.Int)
+        # `d >= 0`, or `d + span <= 0`.
+        out.push(inst(d, "sub", [ax, ay]))
+        out.push(vmap_const(nought, 0))
+        out.push(inst(ahead, "ge", [d, nought]))
+        out.push(vmap_const(span, lanes * t.x.imm))
+        out.push(inst(over, "add", [d, span]))
+        out.push(inst(near, "select", [ahead, nought, over]))
+        out.push(inst(fine, "le", [near, nought]))
+        out.push(inst(next, "select", [fine, lim, start]))
+        lim = next
+    g.blocks[lp.pre].insts.extend(out)
+    lim
