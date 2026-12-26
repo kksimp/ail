@@ -394,6 +394,9 @@ BURIED := 0.25
 ## The seconds a changed probe takes to come to about two thirds of its new
 ## light.
 BLEND := 0.3
+## A probe sees another when what its map holds that way is at least this much
+## of the way there.
+OPEN := 0.9
 
 ## Boxes of probes and what each one has gathered.
 pub struct Probes
@@ -424,6 +427,10 @@ pub struct Probes
     later List[int] = []
     later_next int = 0
     refining List[bool]
+    ## By the probe at its low corner, whether a cell is clean: its eight probes
+    ## are traced and see one another, so nothing stands between them and a
+    ## place in it takes their light by nearness alone.
+    clean List[bool]
 
 ## Probes in `grids`, none traced yet: all wait.
 pub fn probes(grids List[Grid]) Probes
@@ -444,6 +451,7 @@ pub fn probes(grids List[Grid]) Probes
         passes: [0 for _ in 0..total],
         times: [0 for _ in 0..total],
         refining: [false for _ in 0..total],
+        clean: [false for _ in 0..total],
     )
 
 pub fn Probes.len(self) int
@@ -864,6 +872,7 @@ pub fn Probes.put(mut self, ids List[int], got List[float])
         if self.passes[n] < REFINE and not self.refining[n]
             self.refining[n] = true
             self.later.push(n)
+    self.mark(ids)
 
 ## Takes, traces and puts up to `most` waiting probes; how many still wait.
 ## Call `settle` as well: light that has bounced before is read from what is
@@ -922,6 +931,120 @@ fn Probes.seen_along(self, map int, d gfx3d.Vec3)(float, float)
         square += self.shown[t + 1] * w
     (mean, square)
 
+## The light at the probe whose floats start at `at` from the sides that look
+## the way `n` does, each by the square of the way's part along it.
+fn Probes.facing(self, at int, n gfx3d.Vec3) gfx3d.Vec3
+    ax := at + (if n.x >= 0.0 then 0 else 3)
+    ay := at + (if n.y >= 0.0 then 6 else 9)
+    az := at + (if n.z >= 0.0 then 12 else 15)
+    kx := n.x * n.x
+    ky := n.y * n.y
+    kz := n.z * n.z
+    gfx3d.v3(
+        self.shown[ax] * kx + self.shown[ay] * ky + self.shown[az] * kz,
+        self.shown[ax + 1] * kx + self.shown[ay + 1] * ky + self.shown[az + 1] * kz,
+        self.shown[ax + 2] * kx + self.shown[ay + 2] * ky + self.shown[az + 2] * kz,
+    )
+
+## Looks again at the cells around the probes `moved`: which are clean. A box
+## too large for a graphics card's picture of it has none.
+fn Probes.mark(mut self, moved List[int])
+    if not self.fits()
+        return
+    for n in moved
+        b := self.box_of(n)
+        g := self.grids[b]
+        at := n - self.starts[b]
+        i := at % g.nx
+        j := at / g.nx % g.ny
+        k := at / g.nx / g.ny
+        for corner in 0..8
+            x := i - corner % 2
+            y := j - corner / 2 % 2
+            z := k - corner / 4
+            if x < 0
+                or y < 0
+                or z < 0
+                or x > (g.nx - 2).max(0)
+                or y > (g.ny - 2).max(0)
+                or z > (g.nz - 2).max(0)
+                continue
+            self.clean[self.starts[b] + x + g.nx * (y + g.ny * z)] = self.open_cell(b, x, y, z)
+
+## Whether each of the eight probes of the cell at `x`, `y`, `z` of box `b` is
+## traced and sees the other seven.
+fn Probes.open_cell(self, b int, x int, y int, z int) bool
+    g := self.grids[b]
+    mut ids := List[int]()
+    for corner in 0..8
+        i := (x + corner % 2).min(g.nx - 1)
+        j := (y + corner / 2 % 2).min(g.ny - 1)
+        k := (z + corner / 4).min(g.nz - 1)
+        n := self.starts[b] + i + g.nx * (j + g.ny * k)
+        if not (self.shown[n * FLOATS + FLOATS - 1] > 0.0)
+            return false
+        ids.push(n)
+    for from in ids
+        for to in ids
+            way_ := g.at(to - self.starts[b]).minus(g.at(from - self.starts[b]))
+            far := way_.length()
+            if far <= 0.0
+                continue
+            mean, _ := self.seen_along(from * FLOATS + 18, way_.times(1.0 / far))
+            if mean < far * OPEN
+                return false
+    true
+
+## Whether the boxes fit in one picture of a graphics card (`sampled`).
+fn Probes.fits(self) bool
+    mut deep := 0
+    for g in self.grids
+        if g.nx * 6 > 2048 or g.ny > 2048
+            return false
+        deep += g.nz
+    deep <= 2048
+
+## The width, height and depth of `sampled`, and its texels.
+fn Probes.sampled_size(self)(int, int, int, int)
+    mut w := 1
+    mut h := 1
+    mut d := 0
+    if self.fits()
+        for g in self.grids
+            w = w.max(g.nx * 6)
+            h = h.max(g.ny)
+            d += g.nz
+    d = d.max(1)
+    (w, h, d, w * h * d)
+
+## The light of the probes as a picture in three dimensions for a graphics
+## card, four 16-bit floats a texel: red, green and blue times how much is
+## shown, and how much is shown. The boxes lie one behind the other in depth,
+## each six sides side by side in width. `(1, 1, 1)` and one texel where they
+## do not fit, and then no cell is clean.
+pub fn Probes.sampled(self)(int, int, int, List[u8])
+    w, h, d, _ := self.sampled_size()
+    mut texels := [0.0 for _ in 0..w * h * d * 4]
+    if self.fits()
+        mut deep := 0
+        for b, g in self.grids.enumerate()
+            for n in 0..g.len()
+                at := (self.starts[b] + n) * FLOATS
+                shown_ := self.shown[at + FLOATS - 1].max(0.0)
+                i := n % g.nx
+                j := n / g.nx % g.ny
+                k := n / g.nx / g.ny
+                for side in 0..6
+                    t := (((deep + k) * h + j) * w + side * g.nx + i) * 4
+                    for c in 0..3
+                        texels[t + c] = self.shown[at + side * 3 + c] * shown_
+                    texels[t + 3] = shown_
+            deep += g.nz
+    mut out := List[u8]()
+    for x in texels
+        out.push_f16_le(x)
+    (w, h, d, out)
+
 ## The light that reaches `p` on a surface facing `n` from the eight probes of
 ## `box` around it, and how much of the place lies in the box, 1 within half a
 ## spacing of its probes and 0 one and a half spacings out.
@@ -953,6 +1076,25 @@ fn Probes.from_box(self, box int, p gfx3d.Vec3, n gfx3d.Vec3, whole bool)(gfx3d.
     mut total := 0.0
     mut ripe := 0.0
     mut best := 0.0
+    if self.clean[self.starts[box] + x0 + g.nx * (y0 + g.ny * z0)]
+        # Nothing stands between the probes: their light by nearness alone,
+        # which a graphics card's sampler works out in one read for each side
+        # of the surface's way.
+        for corner in 0..8
+            i := (x0 + corner % 2).min(g.nx - 1)
+            j := (y0 + corner / 2 % 2).min(g.ny - 1)
+            k := (z0 + corner / 4).min(g.nz - 1)
+            at := (self.starts[box] + i + g.nx * (j + g.ny * k)) * FLOATS
+            w := (if corner % 2 == 1 then tx else 1.0 - tx)
+                * (if corner / 2 % 2 == 1 then ty else 1.0 - ty)
+                * (if corner / 4 == 1 then tz else 1.0 - tz)
+            total += w
+            w2 := w * (if whole then 1.0 else self.shown[at + FLOATS - 1].max(0.0))
+            ripe += w2
+            sum = sum.plus(self.facing(at, n).times(w2))
+        if not (ripe > 0.0)
+            return (gfx3d.v3(0.0, 0.0, 0.0), 0.0)
+        return (sum.times(1.0 / ripe), inside * (ripe / total))
     for corner in 0..8
         i := (x0 + corner % 2).min(g.nx - 1)
         j := (y0 + corner / 2 % 2).min(g.ny - 1)
@@ -999,17 +1141,7 @@ fn Probes.from_box(self, box int, p gfx3d.Vec3, n gfx3d.Vec3, whole bool)(gfx3d.
         total += w
         w = w * (if whole then 1.0 else ready_.max(0.0))
         ripe += w
-        ax := at + (if n.x >= 0.0 then 0 else 3)
-        ay := at + (if n.y >= 0.0 then 6 else 9)
-        az := at + (if n.z >= 0.0 then 12 else 15)
-        kx := n.x * n.x * w
-        ky := n.y * n.y * w
-        kz := n.z * n.z * w
-        sum = gfx3d.v3(
-            sum.x + self.shown[ax] * kx + self.shown[ay] * ky + self.shown[az] * kz,
-            sum.y + self.shown[ax + 1] * kx + self.shown[ay + 1] * ky + self.shown[az + 1] * kz,
-            sum.z + self.shown[ax + 2] * kx + self.shown[ay + 2] * ky + self.shown[az + 2] * kz,
-        )
+        sum = sum.plus(self.facing(at, n).times(w))
     if not (ripe > 0.0)
         return (gfx3d.v3(0.0, 0.0, 0.0), 0.0)
     # Where every probe around all but cannot see the place, as in a crack, what
@@ -1045,12 +1177,16 @@ pub HEAD := 13
 pub EACH := 38
 
 ## What is shown, laid out for a graphics card, in fours of floats: the number
-## of boxes; for each of `BOXES` its origin and first probe, its spacing and the
-## least of the three, and its counts; then for each probe its six sides, the
-## first with how much of it is shown, and its map two directions to a four.
+## of boxes and the size of `sampled`; for each of `BOXES` its origin and first
+## probe, its spacing and the least of the three, and its counts with the depth
+## its light starts at in `sampled`; then for each probe its six sides, the
+## first with how much of it is shown, the second with whether the cell it is
+## the low corner of is clean, and its map two directions to a four.
 pub fn Probes.packed(self) List[float]
     boxes := self.grids.len().min(BOXES)
-    mut out := [boxes.to_float(), 0.0, 0.0, 0.0]
+    w, h, d, _ := self.sampled_size()
+    mut out := [boxes.to_float(), w.to_float(), h.to_float(), d.to_float()]
+    mut deep := 0
     for b in 0..BOXES
         if b >= boxes
             out.extend([0.0 for _ in 0..12])
@@ -1059,13 +1195,14 @@ pub fn Probes.packed(self) List[float]
         least := g.spacing.x.min(g.spacing.y).min(g.spacing.z)
         out.extend([g.origin.x, g.origin.y, g.origin.z, self.starts[b].to_float()])
         out.extend([g.spacing.x, g.spacing.y, g.spacing.z, least])
-        out.extend([g.nx.to_float(), g.ny.to_float(), g.nz.to_float(), 0.0])
+        out.extend([g.nx.to_float(), g.ny.to_float(), g.nz.to_float(), deep.to_float()])
+        deep += g.nz
     for n in 0..self.len()
         at := n * FLOATS
         for side in 0..6
             for c in 0..3
                 out.push(self.shown[at + side * 3 + c])
-            out.push(self.shown[at + FLOATS - 1])
+            out.push(if side == 1 then (if self.clean[n] then 1.0 else 0.0) else self.shown[at + FLOATS - 1])
         for t in 0..SEE * SEE * 2
             out.push(self.shown[at + 18 + t])
     out
@@ -1126,4 +1263,5 @@ pub fn load(data List[u8]) Probes?
         out.waiting[n] = false
         out.passes[n] = REFINE
         out.times[n] = ENOUGH
+    out.mark([n for n in 0..total])
     out

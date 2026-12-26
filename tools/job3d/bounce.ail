@@ -45,46 +45,51 @@ fn main() ! render.RenderError
     )
     scene.grade = gfx3d.Grade(exposure: 4.0)
     world := probes.world([cube], scene)
-    mut held := probes.probes([probes.grid(
-        gfx3d.v3(-4.6, 0.25, -4.6),
-        gfx3d.v3(1.02, 0.9, 1.02),
-        10,
-        5,
-        10,
-    )])
-    handle := r.add_probes(held)
-    mut t := time.mono_ns()
-    while held.ready() < 1.0
-        _ := held.fill(world, scene, 500)
-        _ := held.settle(10.0)
-    print("fill {held.len()} probes to shown in full: {(time.mono_ns() - t) / 1000000} ms on one core")
-    t = time.mono_ns()
-    r.update_probes(handle, held)?
-    print("hand them to the card: {(time.mono_ns() - t) / 1000} us")
-    for w, h in [(1920, 1080), (2560, 1440)]
-        for with_ in [false, true]
-            scene.probes = if with_ then handle else none
-            mut best := 1.0e9
-            for frame in 0..30
-                t = time.mono_ns()
-                _ := r.render(scene, w, h)?
-                ms := (time.mono_ns() - t).to_float() / 1.0e6
-                if frame > 4
-                    best = best.min(ms)
-            gpu_ms := if tm := r.timings() then tm.gpu_ms else none
-            print("{w}x{h} probes {with_}: {best} ms a frame with read back, {gpu_ms} ms on the card")
-            mut targets := []
-            for _ in 0..3
-                made := r.shared(w, h) else break
-                targets.push(made)
-            if targets.len() == 3
-                mut walls := List[float]()
-                for frame in 0..130
+    # First a box whose outer probes are past the walls, which leaves the
+    # walls' cells to the full lookup, then one inside the room, where the
+    # sampler reads nearly every cell.
+    for inside in [false, true]
+        mut held := probes.probes([probes.grid(
+            if inside then gfx3d.v3(-3.7, 0.25, -3.7) else gfx3d.v3(-4.6, 0.25, -4.6),
+            if inside then gfx3d.v3(0.925, 0.9, 0.925) else gfx3d.v3(1.02, 0.9, 1.02),
+            if inside then 9 else 10,
+            5,
+            if inside then 9 else 10,
+        )])
+        print("probes inside the room: {inside}")
+        handle := r.add_probes(held)
+        mut t := time.mono_ns()
+        while held.ready() < 1.0
+            _ := held.fill(world, scene, 500)
+            _ := held.settle(10.0)
+        print("fill {held.len()} probes to shown in full: {(time.mono_ns() - t) / 1000000} ms on one core")
+        t = time.mono_ns()
+        r.update_probes(handle, held)?
+        print("hand them to the card: {(time.mono_ns() - t) / 1000} us")
+        for w, h in [(1920, 1080), (2560, 1440)]
+            for with_ in [false, true]
+                scene.probes = if with_ then handle else none
+                mut best := 1.0e9
+                for frame in 0..30
                     t = time.mono_ns()
-                    r.render_shared(scene, w, h, targets[frame % 3], ahead: true)?
-                    if frame >= 30
-                        walls.push((time.mono_ns() - t).to_float() / 1.0e6)
-                walls.sort()
-                print("{w}x{h} probes {with_}: {walls[walls.len() / 2]} ms between frames as a window's")
-            for target in targets
-                r.unshare(target)
+                    _ := r.render(scene, w, h)?
+                    ms := (time.mono_ns() - t).to_float() / 1.0e6
+                    if frame > 4
+                        best = best.min(ms)
+                gpu_ms := if tm := r.timings() then tm.gpu_ms else none
+                print("{w}x{h} probes {with_}: {best} ms a frame with read back, {gpu_ms} ms on the card")
+                mut targets := []
+                for _ in 0..3
+                    made := r.shared(w, h) else break
+                    targets.push(made)
+                if targets.len() == 3
+                    mut walls := List[float]()
+                    for frame in 0..130
+                        t = time.mono_ns()
+                        r.render_shared(scene, w, h, targets[frame % 3], ahead: true)?
+                        if frame >= 30
+                            walls.push((time.mono_ns() - t).to_float() / 1.0e6)
+                    walls.sort()
+                    print("{w}x{h} probes {with_}: {walls[walls.len() / 2]} ms between frames as a window's")
+                for target in targets
+                    r.unshare(target)

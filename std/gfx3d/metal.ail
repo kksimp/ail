@@ -347,7 +347,8 @@ SHADERS := """
     }
     // Light probes (std.gfx3d.94): the same sums as `probes.Probes.blend`,
     // over the fours of `probes.Probes.packed`.
-    static float3 probe_box(constant float4* pr, int b, float3 p, float3 n, thread float& share) \{
+    static float3 probe_box(constant float4* pr, texture3d<float> pic, int b, float3 p, float3 n,
+                            thread float& share) \{
         share = 0.0;
         float4 o4 = pr[1 + 3 * b];
         float4 g4 = pr[2 + 3 * b];
@@ -360,6 +361,23 @@ SHADERS := """
         if (inside <= 0.0) return float3(0.0);
         float3 first = max(min(floor(fr), counts - 2.0), float3(0.0));
         float3 t = min(max(fr - first, float3(0.0)), float3(1.0));
+        // A clean cell, with nothing between its probes: the sampler blends
+        // the eight by nearness, one read for each side of the way.
+        int low = 13 + (int(o4.w) + int(first.x + counts.x * (first.y + counts.y * first.z))) * 38;
+        if (pr[low + 1].w > 0.5) \{
+            constexpr sampler blend(filter::linear, address::clamp_to_edge);
+            float3 size = pr[0].yzw;
+            float3 at3 = min(max(fr, float3(0.0)), counts - 1.0) + float3(0.5, 0.5, 0.5 + pr[3 + 3 * b].w);
+            float3 uvw = at3 / size;
+            float wide = counts.x / size.x;
+            float3 k = n * n;
+            float4 c = pic.sample(blend, uvw + float3(wide * (n.x >= 0.0 ? 0.0 : 1.0), 0.0, 0.0), level(0.0)) * k.x
+                     + pic.sample(blend, uvw + float3(wide * (n.y >= 0.0 ? 2.0 : 3.0), 0.0, 0.0), level(0.0)) * k.y
+                     + pic.sample(blend, uvw + float3(wide * (n.z >= 0.0 ? 4.0 : 5.0), 0.0, 0.0), level(0.0)) * k.z;
+            if (!(c.a > 0.0)) return float3(0.0);
+            share = inside * c.a;
+            return c.rgb / c.a;
+        }
         float3 sum = float3(0.0);
         float total = 0.0;
         float ripe = 0.0;
@@ -419,13 +437,13 @@ SHADERS := """
         share = inside * (ripe / total);
         return sum * (min(best / 0.02, 1.0) / ripe);
     }
-    static float3 probe_light(constant float4* pr, float3 p, float3 n, float3 outside) \{
+    static float3 probe_light(constant float4* pr, texture3d<float> pic, float3 p, float3 n, float3 outside) \{
         float3 sum = float3(0.0);
         float left = 1.0;
         int boxes = int(pr[0].x);
         for (int b = 0; b < boxes && left > 0.0; b++) \{
             float share;
-            float3 got = probe_box(pr, b, p, n, share);
+            float3 got = probe_box(pr, pic, b, p, n, share);
             float take = min(left, share);
             sum += got * take;
             left -= take;
@@ -453,7 +471,8 @@ SHADERS := """
                            texturecube<float> around [[texture(8)]],
                            texture2d<float> behind [[texture(9)]],
                            texture2d<float> was [[texture(10)]],
-                           texture2d<float> was_deep [[texture(11)]]) \{
+                           texture2d<float> was_deep [[texture(11)]],
+                           texture3d<float> probe_pic [[texture(12)]]) \{
         float4 sampled = picture.sample(smooth, in.uv);
         float3 n = normalize(in.n);
         float cut = in.mat.w;
@@ -663,7 +682,7 @@ SHADERS := """
         // A sky's light: less of it from below (std.gfx3d.44).
         float3 around_light = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y);
         // The probes' light where their boxes reach (std.gfx3d.94).
-        if ((fx_set & 2097152) != 0) around_light = probe_light(probed, in.world, n, around_light);
+        if ((fx_set & 2097152) != 0) around_light = probe_light(probed, probe_pic, in.world, n, around_light);
         lit = around_light + in.sun * (lambert * share);
         // The surroundings' light from where the surface faces
         // (std.gfx3d.60): extra.x is how much, sky.z their blurriest copy.
@@ -1742,6 +1761,12 @@ pub struct Metal
     probes int
     probes_bytes int
     probes_in int
+    ## Each handle's probes as a picture (`Probes.sampled`), its size, and the
+    ## texture that holds the one in `probes_in`, with that texture's size.
+    pics List[bytes]
+    pic_sizes List[(int, int, int)]
+    pic int
+    pic_size(int, int, int)
     ## The sampler of each of `textures`, one of `samplers` by its anisotropy
     ## 1, 2, 4, 8 or 16 (std.gfx3d.31).
     chosen List[int]
@@ -2408,6 +2433,10 @@ pub fn open() Metal ! MetalError
         probes: 0,
         probes_bytes: 0,
         probes_in: -1,
+        pics: [],
+        pic_sizes: [],
+        pic: 0,
+        pic_size: (0, 0, 0),
         chosen: [],
         slices: Map[int, List[int]](),
         samplers: [sampler(device, n) for n in [1, 2, 4, 8, 16]],
@@ -4189,9 +4218,19 @@ fn Metal.start_main(self, enc int, scene gfx3d.Scene)
         pool_give(self.spare, lamp_block, values.len() * 4)
 
 ## Keeps the probes of `handle`, `floats` as `probes.Probes.packed` gives them.
-pub fn Metal.hold_probes(mut self, handle int, floats List[float])
+pub fn Metal.hold_probes(
+    mut self,
+    handle int,
+    floats List[float],
+    size (int, int, int),
+    texels List[u8],
+)
     while self.probed.len() <= handle
         self.probed.push([])
+        self.pics.push(bytes.from_list([]))
+        self.pic_sizes.push((0, 0, 0))
+    self.pics[handle] = bytes.from_list(texels)
+    self.pic_sizes[handle] = size
     mut bytes_ := List[u8]()
     bytes_.push_f32s_le([v.to_f32() for v in floats])
     self.probed[handle] = bytes_
@@ -4216,13 +4255,53 @@ fn Metal.ready_probes(mut self, scene gfx3d.Scene)
     if self.probes == 0
         return
     copy_bytes(msg0(self.probes, "contents"), self.probed[want])
+    if not self.fill_pic(want)
+        return
     self.probes_in = want
+
+## Copies the picture of `want`'s light into the texture the sampler reads.
+fn Metal.fill_pic(mut self, want int) bool
+    size := self.pic_sizes[want]
+    w, h, d := size
+    if self.pic == 0 or self.pic_size != size
+        if self.pic != 0
+            msg0(self.pic, "release")
+        desc := msg0(class_of("MTLTextureDescriptor"), "new")
+        # MTLTextureType3D is 7, MTLPixelFormatRGBA16Float is 115.
+        msg1(desc, "setTextureType:", 7)
+        msg1(desc, "setPixelFormat:", 115)
+        msg1(desc, "setWidth:", w)
+        msg1(desc, "setHeight:", h)
+        msg1(desc, "setDepth:", d)
+        self.pic = msg1(self.device, "newTextureWithDescriptor:", desc)
+        msg0(desc, "release")
+        self.pic_size = size
+    if self.pic == 0
+        return false
+    unsafe
+        region := mem.alloc(6, 0)
+        region.offset(3).write(w)
+        region.offset(4).write(h)
+        region.offset(5).write(d)
+        msg6(
+            self.pic,
+            "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:",
+            address(mem.cast(region, 0.to_u8())),
+            0,
+            0,
+            gpu_vec_addr(self.pics[want]),
+            w * 8,
+            w * h * 8,
+        )
+        mem.free(region)
+    true
 
 ## Binds the probes the mesh shader reads: no boxes for a scene without.
 fn Metal.bind_probes(self, enc int, scene gfx3d.Scene)
     want := scene.probes else -1
     if want >= 0 and want == self.probes_in and self.probes != 0
         msg3(enc, "setFragmentBuffer:offset:atIndex:", self.probes, 0, 3)
+        msg2(enc, "setFragmentTexture:atIndex:", self.pic, 12)
         return
     unsafe
         none_ := pool_take(self.spare, 16)
