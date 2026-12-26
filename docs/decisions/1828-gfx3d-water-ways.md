@@ -39,11 +39,18 @@ twelve; on ripples it broke what is thin, a roof's edge or a post, into dark
 specks. Water asks at twice as many places instead, and fades out where a line
 goes by behind something.
 
-**It asks no more than it must.** The walk took 0.65 ms at 1920x1080 on an RTX
-3070. A line that is short in the picture, as all far ones are, asks at fewer
-places; the walk stops where the line meets something or leaves the picture; and
-water looked down at, which mirrors about a twentieth of the light, does not
-ask.
+**It asks no more than it must.** A line that is short in the picture, as all
+far ones are, asks at fewer places; the walk stops where the line meets
+something or leaves the picture; and water looked down at, which mirrors about
+a twentieth of the light, does not ask.
+
+**Solid surfaces need not mirror too.** Keeping a frame also gives every solid
+item the shader that mirrors it (std.gfx3d.84), and shiny ones walk a line of
+their own. `MirrorFrame.solids` false leaves that out for a scene whose only
+mirror is its water. Measured with 20,000 items at 1920x1080 on an RTX 3070:
+the water's own mirroring costs 0.11 ms, the solid items' another 0.55.
+The default stays true: a scene that sets `mirror_frame` without such water
+does so for its floors and puddles (std.gfx3d.84), and would lose them.
 
 ## Rejected alternatives
 

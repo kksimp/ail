@@ -2322,7 +2322,7 @@ pub fn Scene.lit_extras(self, uses int? = none) int
     # A material mirrors what is around it whatever `Light.mirror` is.
     if self.light.mirror > 0.0 or (found & ITEMS_MATERIAL) != 0
         out += EXTRA_MIRROR
-        if self.mirror_frame != none
+        if (if kept := self.mirror_frame then kept.solids else false)
             out += EXTRA_FRAME
     if (found & ITEMS_MATERIAL) != 0
         out += EXTRA_MATERIAL
@@ -2602,6 +2602,11 @@ pub struct MirrorFrame
     pub thick float = 0.4
     ## A frame that takes nothing from the one before: the first after a cut.
     pub cut bool = false
+    ## Whether solid surfaces that are sharp mirrors show it, and not only
+    ## water with `Veil.mirror`. False is the cheap way: the solid items'
+    ## shaders are then the ones of a scene with no frame kept (std.gfx3d.120).
+    ## A shiny floor or wet ground that mirrors the scene needs it.
+    pub solids bool = true
 
 ## How many places along a mirrored line are asked, and how many times the
 ## stretch where it goes behind a surface is halved (std.gfx3d.84).
@@ -2691,14 +2696,18 @@ pub fn contact_end(t float) float
 ## there is no such frame: the 16 numbers of the camera matrix `before` that
 ## frame was drawn with, then `reach` (0 without a mirrored frame), `thick`,
 ## the width and height, that camera's `curve_of`, `MIRROR_CLEAR` pixels as a
-## share of the distance, and `Light.contact_walk`.
-pub fn Scene.mirror_block(self, before Mat4?, w int, h int) List[float]?
+## share of the distance, and `Light.contact_walk`. `reach` is 0 too in the
+## block of solid surfaces, `water` false, when they do not mirror the frame
+## (`MirrorFrame.solids`).
+pub fn Scene.mirror_block(self, before Mat4?, w int, h int, water bool = false) List[float]?
     was := before else return none
     walk := self.light.contact_walk()
     mut reach := 0.0
     mut thick := 0.0
+    mut solids := false
     if how := self.mirror_frame
         if not how.cut and how.reach > 0.0
+            solids = how.solids
             reach = how.reach
             thick = how.thick.max(0.0)
     if reach <= 0.0 and walk <= 0.0
@@ -2708,7 +2717,7 @@ pub fn Scene.mirror_block(self, before Mat4?, w int, h int) List[float]?
         return none
     mut out := was.m
     out.extend([
-        reach,
+        if water or solids then reach else 0.0,
         thick,
         w.to_float(),
         h.to_float(),
@@ -3680,7 +3689,7 @@ pub fn Scene.water_block(self, now Mat4, w int, h int) List[float]
             ])
         else
             out.extend([0.0, 0.0, 0.0, 0.0])
-    out.extend(self.mirror_block(now, w, h) else [0.0 for _ in 0..24])
+    out.extend(self.mirror_block(now, w, h, water: true) else [0.0 for _ in 0..24])
     out
 
 ## The most joint matrices a frame holds with every item's `rain_take` still
