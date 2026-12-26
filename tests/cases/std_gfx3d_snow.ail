@@ -1,0 +1,65 @@
+## Snow falling in the air (std.gfx3d.129): flakes, soft, of many sizes, none
+## at the eye, kept from under roofs.
+use std.gfx3d
+use std.gfx3d.render
+use std.gfx3d.spirv
+use std.image
+
+fn scene_of(snow float, roof bool, time float) gfx3d.Scene
+    camera := gfx3d.camera(gfx3d.v3(0.0, 1.5, 4.0), gfx3d.v3(0.0, 1.2, 0.0), 60.0, 1.0)
+    mut items := [gfx3d.Instance(
+        mesh: 0,
+        at: gfx3d.v3(0.0, -1.0, -4.0),
+        color: 0x202830,
+        scale: gfx3d.v3(15.0, 0.5, 15.0),
+    )]
+    if roof
+        items.push(gfx3d.Instance(
+            mesh: 0,
+            at: gfx3d.v3(0.0, 4.0, 0.0),
+            color: 0x302820,
+            scale: gfx3d.v3(20.0, 0.25, 20.0),
+        ))
+    mut scene := gfx3d.scene(camera, items, 0x101820)
+    scene.light.shadows = true
+    scene.rain_cover = gfx3d.RainCover()
+    scene.snow = snow
+    scene.time = time
+    scene
+
+fn picture(snow float, roof bool, time float) image.Image ! render.RenderError
+    mut r := render.software()
+    _ := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    r.render(scene_of(snow, roof, time), 256, 256)
+
+fn changed(a image.Image, b image.Image) int
+    mut count := 0
+    for y in 0..256
+        for x in 0..256
+            if a.pixel(x, y) != b.pixel(x, y)
+                count += 1
+    count
+
+fn main() ! render.RenderError
+    scene := scene_of(1.0, false, 1.0)
+    block := scene.rain_block(scene.camera.view_proj, 256, 256)
+    mut widths := List[float]()
+    mut nearest := 100.0
+    for i in 0..scene.fallen()
+        flake := gfx3d.rain_drop(block, i) else continue
+        widths.push(flake.width)
+        nearest = nearest.min(flake.az)
+    mut small := 0
+    mut large := 0
+    for w in widths
+        if w <= 1.5
+            small += 1
+        if w >= 3.0
+            large += 1
+    print("flakes {scene.snow_flakes()}, streaks {scene.rain_drops()}, both {scene.fallen()}")
+    print("seen: {widths.len() > 500}, many small {small > 100}, some large {large > 5}")
+    print("snow shows: {changed(picture(0.0, false, 1.0)?, picture(1.0, false, 1.0)?) > 500}")
+    print("less under a roof: {changed(picture(0.0, true, 1.0)?, picture(1.0, true, 1.0)?) < changed(picture(0.0, false, 1.0)?, picture(1.0, false, 1.0)?)}")
+    print("a stopped clock rests it: {changed(picture(1.0, false, 1.0)?, picture(1.0, false, 1.0)?) == 0}")
+    print("time moves it: {changed(picture(1.0, false, 1.0)?, picture(1.0, false, 1.3)?) > 500}")
+    print("the card's shaders: {spirv.rain_vertex_words()[0] == 0x07230203} {spirv.rain_fragment_words()[0] == 0x07230203}")

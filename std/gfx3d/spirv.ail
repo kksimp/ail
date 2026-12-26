@@ -7092,6 +7092,7 @@ pub fn rain_vertex_words() List[int]
     out_pos := s.id()
     out_color := s.id()
     out_along := s.id()
+    out_across := s.id()
     s.types()
     floats_t := s.id()
     frame_t := s.id()
@@ -7114,7 +7115,7 @@ pub fn rain_vertex_words() List[int]
         3 * 65536 + 14,
         0,
         1,
-        10 * 65536 + 15,
+        11 * 65536 + 15,
         0,
         entry,
         MAIN_A,
@@ -7124,6 +7125,7 @@ pub fn rain_vertex_words() List[int]
         out_pos,
         out_color,
         out_along,
+        out_across,
     ]
     # BuiltIn 11: VertexIndex 42, InstanceIndex 43, Position 0. Location 30,
     # DescriptorSet 34, Binding 33, ArrayStride 6, BufferBlock 3, Offset 35.
@@ -7132,6 +7134,7 @@ pub fn rain_vertex_words() List[int]
     s.mark(71, [out_pos, 11, 0])
     s.mark(71, [out_color, 30, 0])
     s.mark(71, [out_along, 30, 1])
+    s.mark(71, [out_across, 30, 2])
     s.mark(71, [floats_t, 6, 4])
     s.mark(71, [frame_t, 3])
     s.mark(72, [frame_t, 0, 35, 0])
@@ -7154,6 +7157,7 @@ pub fn rain_vertex_words() List[int]
     s.h(59, [out_v4, out_color, 3])
     s.h(32, [out_float, 3, s.float_t])
     s.h(59, [out_float, out_along, 3])
+    s.h(59, [out_float, out_across, 3])
     c0 := s.i(0)
     zero := s.f(0.0)
     one := s.f(1.0)
@@ -7175,7 +7179,10 @@ pub fn rain_vertex_words() List[int]
         s.h(43, [s.uint_t, k, by])
         part.push(s.mul(s.e(112, s.float_t, [s.e(132, s.uint_t, [ui, k])]), by32))
     class := s.mul(part[4], s.f(15.0))
-    side := s.mul(b[20], s.pick(s.less(class, one), s.f(0.125), s.pick(
+    # The flakes come after the streaks. SGreaterThanEqual 175.
+    flake := s.e(175, s.bool_t, [i, s.to_i(b[19])])
+    span := s.pick(flake, s.mul(b[20], half), b[20])
+    side := s.mul(span, s.pick(s.less(class, one), s.f(0.125), s.pick(
         s.less(class, s.f(3.0)),
         s.f(0.25),
         s.pick(s.less(class, s.f(7.0)), half, one),
@@ -7186,11 +7193,18 @@ pub fn rain_vertex_words() List[int]
     mut at := List[int]()
     for axis in 0..3
         corner := s.sub(eye[axis], s.mul(sizes[axis], half))
-        turn := s.add(s.add(part[axis], s.div(b[24 + axis], sizes[axis])), half)
+        moved := s.pick(flake, b[101 + axis], b[24 + axis])
+        turn := s.add(s.add(part[axis], s.div(moved, sizes[axis])), half)
         at.push(s.add(corner, s.mul(s.sub(turn, s.floor(turn)), sizes[axis])))
-    x := at[0]
+    turned := s.add(b[104], s.mul(part[3], s.f(6.283185307179586)))
+    sway := s.f(gfx3d.SNOW_WANDER)
+    x := s.pick(flake, s.add(at[0], s.mul(sway, s.sin(turned))), at[0])
     y := at[1]
-    z := at[2]
+    z := s.pick(
+        flake,
+        s.add(at[2], s.mul(sway, s.sin(s.add(turned, s.f(1.5707963267948966))))),
+        at[2],
+    )
     dx0 := s.sub(x, b[16])
     dy0 := s.sub(y, b[17])
     dz0 := s.sub(z, b[18])
@@ -7198,13 +7212,28 @@ pub fn rain_vertex_words() List[int]
     flat := s.sqrt(level)
     away := s.sqrt(s.add(level, s.mul(dy0, dy0)))
     # Each streak has a strength of its own.
-    mut alpha := s.mul(b[43], s.add(s.f(0.55), s.mul(s.f(0.45), part[5])))
-    alpha = s.mul(alpha, s.ext(43, s.float_t, [s.sub(away, s.f(gfx3d.RAIN_NEAR)), zero, one]))
-    far_share := s.least(s.div(flat, s.mul(b[20], half)), one)
+    mut alpha := s.mul(
+        s.pick(flake, s.f(gfx3d.SNOW_ALPHA), b[43]),
+        s.add(s.f(0.55), s.mul(s.f(0.45), part[5])),
+    )
+    # A flake comes to half a unit of the eye, out of focus.
+    blur := s.pick(
+        flake,
+        s.ext(43, s.float_t, [s.mul(s.sub(s.f(2.5), away), half), zero, one]),
+        zero,
+    )
+    shut := s.mul(
+        s.ext(43, s.float_t, [s.mul(s.sub(away, s.f(gfx3d.SNOW_NEAR)), s.f(2.0)), zero, one]),
+        s.sub(one, s.mul(s.f(0.6), blur)),
+    )
+    far_off := s.ext(43, s.float_t, [s.sub(away, s.f(gfx3d.RAIN_NEAR)), zero, one])
+    alpha = s.mul(alpha, s.pick(flake, shut, far_off))
+    far_share := s.least(s.div(flat, s.mul(span, half)), one)
     alpha = s.mul(alpha, s.sub(one, s.mul(s.f(0.75), far_share)))
     edge := s.div(s.sub(s.mul(side, half), flat), s.mul(side, s.f(0.05)))
     alpha = s.mul(alpha, s.ext(43, s.float_t, [edge, zero, one]))
-    last := s.mul(s.sub(b[39], s.to_f(i)), s.f(1.0 / 64.0))
+    counted := s.pick(flake, s.add(b[100], b[19]), b[39])
+    last := s.mul(s.sub(counted, s.to_f(i)), s.f(1.0 / 64.0))
     alpha = s.mul(alpha, s.ext(43, s.float_t, [last, zero, one]))
     # The streak leans by the gust where it is.
     phase := s.sub(b[35], s.mul(s.add(s.mul(x, b[32]), s.mul(z, b[33])), b[36]))
@@ -7215,7 +7244,8 @@ pub fn rain_vertex_words() List[int]
     long := s.sqrt(s.add(s.add(s.mul(lx, lx), s.mul(deep, deep)), s.mul(lz, lz)))
     varied := s.add(s.f(0.7), s.mul(s.f(0.6), part[3]))
     hl := s.div(s.mul(s.mul(b[27], varied), half), long)
-    off := [s.mul(lx, hl), s.sub(zero, s.mul(deep, hl)), s.mul(lz, hl)]
+    long_of := s.pick(flake, zero, hl)
+    off := [s.mul(lx, long_of), s.sub(zero, s.mul(deep, long_of)), s.mul(lz, long_of)]
     # The roof cover (gfx3d.rain_open), at the drop's own height.
     slot := b[44..56]
     tx := s.add(s.mul(x, slot[0]), slot[2])
@@ -7267,7 +7297,22 @@ pub fn rain_vertex_words() List[int]
             s.mul(s.mul(s.sub(one, s.div(clip[1], clip[3])), half), height_t),
             s.div(clip[2], clip[3]),
         ])
-    width := b[31]
+    # A flake is a square of its size at its distance (gfx3d.rain_drop).
+    rows := s.sqrt(s.add(s.add(s.mul(b[1], b[1]), s.mul(b[5], b[5])), s.mul(b[9], b[9])))
+    grain := s.sub(s.mul(s.f(2.2), varied), s.f(1.2))
+    spread_out := s.add(one, s.mul(s.f(1.5), blur))
+    at_size := s.div(
+        s.mul(
+            s.mul(s.mul(s.f(gfx3d.SNOW_SIZE), s.mul(grain, spread_out)), s.mul(rows, half)),
+            height_t,
+        ),
+        ends[0][3],
+    )
+    size := s.least(s.most(at_size, s.f(1.5)), s.mul(height_t, s.f(0.02)))
+    grown := s.pick(flake, s.mul(size, half), zero)
+    screen[0][1] = s.sub(screen[0][1], grown)
+    screen[1][1] = s.add(screen[1][1], grown)
+    width := s.pick(flake, size, b[31])
     # Which point of the strip: the end (0 or 1) is its upper bit, the side
     # its lower. IEqual 170, LogicalOr 166.
     at_end := s.e(175, s.bool_t, [v, s.i(2)])
@@ -7304,14 +7349,21 @@ pub fn rain_vertex_words() List[int]
         for c in 0..3
             rgb[c] = s.add(rgb[c], s.mul(b[first + 4 + c], lit))
     for c, gain in [s.f(0.7), s.f(0.75), s.f(0.82)].enumerate()
-        floor_c := s.f(if c == 0 then 0.12 elif c == 1 then 0.13 else 0.15)
-        rgb[c] = s.least(s.add(s.mul(rgb[c], gain), floor_c), one)
+        floor_c := s.pick(
+            flake,
+            s.f(if c == 0 then 0.3 elif c == 1 then 0.32 else 0.35),
+            s.f(if c == 0 then 0.12 elif c == 1 then 0.13 else 0.15),
+        )
+        gain_c := s.pick(flake, s.f(if c == 0 then 0.9 elif c == 1 then 0.92 else 0.95), gain)
+        rgb[c] = s.least(s.add(s.mul(rgb[c], gain_c), floor_c), one)
     # Fog by the drop's distance.
     thick := s.mul(b[57], s.exp(s.sub(zero, s.mul(b[59], s.most(y, zero)))))
     taken := s.sub(one, s.exp(s.sub(zero, s.mul(thick, s.most(s.sub(away, b[58]), zero)))))
     for c in 0..3
         rgb[c] = s.add(rgb[c], s.mul(s.sub(b[60 + c], rgb[c]), taken))
     s.b(62, [out_along, s.pick(at_end, one, zero)])
+    # 2 for a streak: only a flake is round.
+    s.b(62, [out_across, s.pick(flake, s.pick(right, one, zero), s.f(2.0))])
     s.b(62, [out_color, s.e(80, s.v4, [rgb[0], rgb[1], rgb[2], alpha])])
     s.b(253, [])
     s.b(56, [])
@@ -7325,6 +7377,7 @@ pub fn rain_fragment_words() List[int]
     in_color := s.id()
     out_color := s.id()
     in_along := s.id()
+    in_across := s.id()
     s.types()
     in_v4 := s.id()
     out_v4 := s.id()
@@ -7341,7 +7394,7 @@ pub fn rain_fragment_words() List[int]
         3 * 65536 + 14,
         0,
         1,
-        8 * 65536 + 15,
+        9 * 65536 + 15,
         4,
         entry,
         MAIN_A,
@@ -7349,6 +7402,7 @@ pub fn rain_fragment_words() List[int]
         in_color,
         out_color,
         in_along,
+        in_across,
         3 * 65536 + 16,
         entry,
         7,
@@ -7356,12 +7410,14 @@ pub fn rain_fragment_words() List[int]
     s.mark(71, [in_color, 30, 0])
     s.mark(71, [out_color, 30, 0])
     s.mark(71, [in_along, 30, 1])
+    s.mark(71, [in_across, 30, 2])
     s.h(32, [in_v4, 1, s.v4])
     s.h(59, [in_v4, in_color, 1])
     s.h(32, [out_v4, 3, s.v4])
     s.h(59, [out_v4, out_color, 3])
     s.h(32, [in_float, 1, s.float_t])
     s.h(59, [in_float, in_along, 1])
+    s.h(59, [in_float, in_across, 1])
     zero := s.f(0.0)
     one := s.f(1.0)
     three := s.f(3.0)
@@ -7370,8 +7426,15 @@ pub fn rain_fragment_words() List[int]
     c := s.e(61, s.v4, [in_color])
     along := s.e(61, s.float_t, [in_along])
     share := s.ext(43, s.float_t, [s.mul(three, s.least(along, s.sub(one, along))), zero, one])
+    across := s.e(61, s.float_t, [in_across])
+    # gfx3d.flake_share; FOrdGreaterThan 186.
+    two := s.f(2.0)
+    ax := s.sub(s.mul(along, two), one)
+    ay := s.sub(s.mul(across, two), one)
+    off := s.sqrt(s.add(s.mul(ax, ax), s.mul(ay, ay)))
+    round := s.ext(43, s.float_t, [s.mul(s.sub(s.f(1.15), off), two), zero, one])
     # OpCompositeExtract 81, OpCompositeInsert 82.
-    alpha := s.mul(s.e(81, s.float_t, [c, 3]), share)
+    alpha := s.mul(s.e(81, s.float_t, [c, 3]), s.pick(s.less(s.f(1.5), across), share, round))
     s.b(62, [out_color, s.e(82, s.v4, [alpha, c, 3])])
     s.b(253, [])
     s.b(56, [])
