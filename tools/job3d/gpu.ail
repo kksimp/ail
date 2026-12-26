@@ -2457,6 +2457,9 @@ fn grassy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
     for z in 0..33
         for x in 0..33
             heights.push(0.8 * (x.to_float() * 0.4).sin() * (z.to_float() * 0.3).cos() + 0.9)
+    # The ground is darker under the grass close by (gfx3d.grass_shaded).
+    shade := gpu.add_shader(gfx3d.shader(gfx3d.grass_shaded))?
+    _ := cpu.add_shader(gfx3d.shader(gfx3d.grass_shaded))?
     slab := gpu.add_mesh(gfx3d.box(6.0, 0.3, 6.0))
     _ := cpu.add_mesh(gfx3d.box(6.0, 0.3, 6.0))
     land := gpu.add_ground(gfx3d.ground(heights, 33, 64.0))
@@ -2465,7 +2468,12 @@ fn grassy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
     mut scene := gfx3d.Scene(
         camera: cam,
         items: [
-            gfx3d.Instance(mesh: floor, at: gfx3d.v3(32.0, 0.0, 32.0), color: 0x403020),
+            gfx3d.Instance(
+                mesh: floor,
+                at: gfx3d.v3(32.0, 0.0, 32.0),
+                color: 0x403020,
+                shader: shade,
+            ),
             # A slab in the air, whose shadow falls on the grass in the last round.
             gfx3d.Instance(mesh: slab, at: gfx3d.v3(32.0, 5.0, 30.0), color: 0x808080),
         ],
@@ -2473,8 +2481,9 @@ fn grassy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         background: 0x203040,
     )
     scene.light.shadows = false
-    bare := gpu.render(scene, 256, 256)?
     field := gfx3d.Grass(ground: land, at: gfx3d.v3(0.0, 0.0, 0.0), density: 250.0, reach: 50.0)
+    scene.params = scene.grass_floor(field)
+    bare := gpu.render(scene, 256, 256)?
     for round in 0..4
         scene.grass = [field]
         scene.light.shadows = round == 3

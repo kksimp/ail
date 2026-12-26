@@ -2361,7 +2361,12 @@ nothing as the camera nears, and over the last fifth of `reach`
 `reach` nothing is drawn. A blade is a strip of `points` points (9, 5 or 3;
 `blade_share`, `Blade.point`) from `root` colour to `tip`, bent as it
 leans; its foot is the colour `far`, the ground's, in the ground's light,
-and a quarter of the way up it is the blade's own. `grass_patch(x, z)` is how
+and a quarter of the way up it is the blade's own. Grass shades the ground
+it stands on: `gfx3d.grass_shaded` is a shader (std.gfx3d.41) for the item
+under a field, which takes half the ground's light at the camera and none
+from half the field's `reach` on (`grass_floor_light`), with
+`scene.grass_floor(field)` as the scene's `params`; a blade's foot loses
+the share `floor` (0.5) the same way, 0 for a ground drawn without it. `grass_patch(x, z)` is how
 dry and how tall the grass is around a place, numbers that change slowly
 over patches of `GRASS_PATCH` (6) units: with `patchy` (0 to 1) the height
 follows it, blades turn towards the colour `dry` by its square, and one

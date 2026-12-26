@@ -6417,6 +6417,10 @@ pub struct Grass
     ## one blade in 32 is dry anywhere. 0 is one even green.
     pub dry int = 0xa39a52
     pub patchy float = 0.5
+    ## How much of its light the ground loses at the camera to the grass
+    ## that shades it, which a blade's foot follows: 0.5 for a ground drawn
+    ## with `grass_shaded`, 0 for one drawn plainly.
+    pub floor float = 0.5
     ## How much of the light behind a blade comes through it (std.gfx3d.55).
     pub through float = 0.4
     ## How far a blade gives to `Scene.wind`, as its height's share for a
@@ -6516,6 +6520,32 @@ pub fn grass_patch(x float, z float)(float, float)
     t0 := tall[0] + (tall[1] - tall[0]) * sx
     t1 := tall[2] + (tall[3] - tall[2]) * sx
     (d0 + (d1 - d0) * sz, t0 + (t1 - t0) * sz)
+
+## The share of its light the ground under grass keeps `away` from the
+## camera, when it loses `floor` of it at the camera and none from `ends` on.
+pub fn grass_floor_light(floor float, away float, ends float) float
+    near := (1.0 - away / ends.max(0.001)).max(0.0).min(1.0)
+    1.0 - floor * near * near * (3.0 - 2.0 * near)
+
+## A shader (std.gfx3d.41) for the item under a field of grass: the ground
+## is darker close to the camera, where it shows between the stalks that
+## shade it, and its own color from `p3` units off, where blades thin and
+## sink into it. It reads `Scene.params` as `scene.grass_floor(field)` gives
+## them: the camera's place and that distance. Half the light is taken at
+## the camera.
+pub fn grass_shaded(s Surface) Color
+    dx := s.at.x - s.p0
+    dy := s.at.y - s.p1
+    dz := s.at.z - s.p2
+    away := (dx * dx + dy * dy + dz * dz).sqrt()
+    keep := grass_floor_light(0.5, away, s.p3)
+    Color(r: s.color.r * keep, g: s.color.g * keep, b: s.color.b * keep)
+
+## The `Scene.params` `grass_shaded` reads for `field`: the camera's place,
+## and half the field's `reach`.
+pub fn Scene.grass_floor(self, field Grass) List[float]
+    eye := self.camera.eye() else return [0.0, 0.0, 0.0, 0.001]
+    [eye.x, eye.y, eye.z, field.reach * 0.5]
 
 ## Blade `i` of square `tx`, `tz` of `field` on `ground` (std.gfx3d.95), or
 ## `none` when it is not drawn: thinned away, past `reach`, or where nothing
@@ -6621,11 +6651,12 @@ pub fn Scene.grass_blade(
         green_high.z + (straw.z - green_high.z) * dryness,
     ).times(shade)
     # The ground's own color and light, which a blade's foot starts at.
+    kept := grass_floor_light(field.floor.max(0.0).min(1.0), away, field.reach * 0.5)
     foot := v3(
         sink.x * tint.x * (self.light.ambient * sky.x - under.x * down + level_light * sun.x),
         sink.y * tint.y * (self.light.ambient * sky.y - under.y * down + level_light * sun.y),
         sink.z * tint.z * (self.light.ambient * sky.z - under.z * down + level_light * sun.z),
-    )
+    ).times(kept)
     low := v3(
         (low_c.x + (sink.x - low_c.x) * (1.0 - out)) * tint.x,
         (low_c.y + (sink.y - low_c.y) * (1.0 - out)) * tint.y,
@@ -6906,6 +6937,7 @@ pub fn Scene.grass_block(
         out[o + 24] = field.near
         out[o + 25] = field.blades().to_float()
         out[o + 26] = field.patchy.max(0.0).min(1.0)
+        out[o + 27] = field.floor.max(0.0).min(1.0)
         dry := grass_rgb(field.dry, linear)
         out[o + 28] = dry.x
         out[o + 29] = dry.y

@@ -41,6 +41,10 @@ Grass in Ghost of Tsushima"), written from the talk; no code is ported.
   and a sinking blade ends as exactly that, so feet do not stand on the
   ground as dark stubs and the end of `reach` does not show. The item under
   the field is given the colour `far`.
+- **The ground between the stalks is darkened by a shader written in AIL**
+  (`gfx3d.grass_shaded`, std.gfx3d.41) that the game puts on the item under
+  the field, with the camera's place in `Scene.params`. The lit shaders, the
+  item's record and the frame's block are untouched.
 - **Height and dryness change slowly over patches of 6 units** (`patchy`,
   `dry`), from the same hashes; a few blades are dry anywhere.
 - **The wind is the scene's gust** (`Scene.gust`, ADR 1809), so grass,
@@ -69,5 +73,14 @@ Grass in Ghost of Tsushima"), written from the talk; no code is ported.
   the vertex shader already do.
 - **Random numbers from `sin` or floats.** They differ between GPUs and from
   the CPU, so blades would move between machines and at square edges.
+- **A "covered by grass" bit in the item's record and a multiply in the lit
+  shaders.** No float of the record is free; it needs a bit of the maps
+  word, an effect bit, a member of the frame block and a new variant of
+  every lit shader on three renderers, for what a surface shader does
+  already. Its cost is that the scene's four `params` are taken; a game
+  that needs them writes its own ground shader and calls
+  `grass_floor_light`.
+- **A second sheet of ground drawn by the grass pass.** It would fight the
+  game's own ground for the depth.
 - **Blended tips for soft edges.** Needs sorting and shades pixels twice;
   four samples a pixel already soften a solid blade.
