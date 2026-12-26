@@ -144,6 +144,19 @@ pub struct Detail
     ceiling float = 0.0
     ceiling_left float = 0.0
     wait float = 0.0
+    ## Seconds still left out at the start, and how long frames have been
+    ## loading without a pause.
+    warm float = 0.0
+    loaded float = 0.0
+    ## Where the quality was when it began to go down, 0 while it does not,
+    ## and the two readings then; how long it is left alone because going
+    ## down did not help, the wait after that, and the reading it was for.
+    top float = 0.0
+    top_long float = 0.0
+    top_work float = 0.0
+    alone float = 0.0
+    alone_wait float = 0.0
+    alone_cost float = 0.0
     past_quality List[float] = []
     past_cost List[float] = []
 
@@ -561,6 +574,20 @@ pub SKIPPED := 3
 pub TOO_LONG := 1.08
 pub ROOM := 0.75
 
+## Under this share there is much room: the quality rises by `QUALITY_FAST`
+## after every judgement.
+pub MUCH := 0.6
+pub QUALITY_FAST := 1.1
+
+## The seconds left out after `pace`, while a program loads and warms up, and
+## the longest that loading without a pause is left out.
+pub WARM := 1.0
+pub LOADING_MOST := 3.0
+
+## Going down helps when the lowest quality makes frames shorter by at least
+## this share; otherwise the quality is given back.
+pub WORTH := 0.1
+
 ## After a rise that did not hold, the quality is not raised past where it
 ## was for this many seconds, doubled each time up to the most.
 pub RETRY := 30.0
@@ -576,6 +603,9 @@ pub fn Detail.pace(mut self, ms float)
         self.span = 0.0
         self.calm = 0.0
         self.skip = SKIPPED
+        self.warm = WARM
+        self.top = 0.0
+        self.alone = 0.0
     self.wanted = if ms > 0.0 then ms else 0.0
 
 ## The quality the budget has come to, from `QUALITY_LEAST` to
@@ -597,13 +627,28 @@ pub fn Detail.hold(mut self, quality float?)
 ## the player sees, and `work_ms`, when the program knows it, how long the
 ## frame's work took without the wait for the screen. Every `JUDGE` seconds
 ## the nine tenths longest reading is judged against the wanted time: too
-## long, and the quality goes down at once; room for `CALM` seconds (a third
-## of that with the work under half the wanted time), and it goes up a
-## little. A GPU's own report of its time is not asked for: it
-## covers parts of two frames where frames overlap, and grows when the GPU
-## slows its clock for want of work.
-pub fn Detail.spent(mut self, frame_ms float, work_ms float? = none)
+## long, and the quality goes down at once; room for `CALM` seconds, and it
+## goes up a little; much room, and it goes up by a tenth after every
+## judgement. When going down does not make the frames shorter, the graphics
+## card is not what is slow, and the quality goes back to where it was.
+##
+## `loading` says that something was loaded or made in this frame, a mesh, a
+## picture or a pipeline (`renderer.loading() > 0` tells of the first two on
+## their way): such a frame is left out, as is the first second after `pace`.
+## A GPU's own report of its time is not asked for: it covers parts of two
+## frames where frames overlap, and grows when the GPU slows its clock for
+## want of work.
+pub fn Detail.spent(mut self, frame_ms float, work_ms float? = none, loading bool = false)
     if self.wanted <= 0.0 or self.held or not (frame_ms > 0.0)
+        return
+    if self.warm > 0.0
+        self.warm -= frame_ms / 1000.0
+        return
+    self.loaded = if loading then self.loaded + frame_ms / 1000.0 else 0.0
+    if loading and self.loaded < LOADING_MOST
+        # The next frames still feel it. A world that never stops loading is
+        # judged all the same.
+        self.skip = SKIPPED
         return
     if self.skip > 0
         self.skip -= 1
@@ -630,7 +675,14 @@ pub fn Detail.spent(mut self, frame_ms float, work_ms float? = none)
         if self.past_quality.len() > 64
             self.past_quality.remove_at(0)
             self.past_cost.remove_at(0)
+    self.alone = (self.alone - span).max(0.0)
     if long > self.wanted * TOO_LONG or (worked and work > self.wanted)
+        if self.alone > 0.0
+            if long.max(work) <= self.alone_cost * 1.25
+                # Going down did not help a moment ago.
+                self.calm = 0.0
+                return
+            self.alone = 0.0
         if self.since_rise < 2.0 * JUDGE + 0.1
             # The rise did not hold: back to where it was, and not past it for a while.
             self.level = self.before
@@ -638,11 +690,25 @@ pub fn Detail.spent(mut self, frame_ms float, work_ms float? = none)
             self.wait = (self.wait * 2.0).max(RETRY).min(RETRY_MOST)
             self.ceiling_left = self.wait
             self.since_rise = 1.0e9
+            self.top = 0.0
         else
-            self.level = (self.level * QUALITY_DOWN).max(QUALITY_LEAST)
+            if self.top == 0.0 or long > self.top_long * 1.1 or work > self.top_work * 1.1
+                # The way down begins, or the load has grown on the way.
+                self.top = self.level
+                self.top_long = long
+                self.top_work = work
+            if self.wasted(long, work, worked)
+                self.level = self.top
+                self.alone_wait = (self.alone_wait * 2.0).max(RETRY).min(RETRY_MOST)
+                self.alone = self.alone_wait
+                self.alone_cost = self.top_long.max(self.top_work)
+                self.top = 0.0
+            else
+                self.level = (self.level * QUALITY_DOWN).max(QUALITY_LEAST)
         self.calm = 0.0
         self.skip = SKIPPED
         return
+    self.top = 0.0
     # Room: the work is well under the wanted time; or, with only the time
     # between frames known and frames in step with the screen, nothing says
     # there is none, and a careful rise finds out.
@@ -651,21 +717,36 @@ pub fn Detail.spent(mut self, frame_ms float, work_ms float? = none)
         self.calm = 0.0
         return
     self.calm += span
-    # With the work under half the wanted time, a third of the wait.
-    patience := if worked and work < self.wanted * 0.5 then CALM / 3.0 else CALM
-    if self.calm < patience or self.level >= QUALITY_MOST
+    # Much room: the work, or a frame that does not wait for the screen, is
+    # far under the wanted time.
+    much := work < self.wanted * MUCH
+    if self.calm < (if much then JUDGE else CALM) or self.level >= QUALITY_MOST
         return
-    up := (self.level * QUALITY_UP).min(QUALITY_MOST)
+    up := (self.level * (if much then QUALITY_FAST else QUALITY_UP)).min(QUALITY_MOST)
     if self.ceiling_left > 0.0 and up > self.ceiling
         return
     if self.ceiling_left <= 0.0 and self.since_rise > 4.0 * CALM
         # The last rise held: the next failed one waits the short time again.
         self.wait = 0.0
+    self.alone_wait = 0.0
     self.before = self.level
     self.level = up
     self.since_rise = 0.0
     self.calm = 0.0
     self.skip = SKIPPED
+
+## Whether going down from `top` to this level was for nothing: with the work
+## known, once a quarter of the quality is gone, by what the lowest quality
+## would save on a straight line; at the lowest, by the time between frames.
+fn Detail.wasted(self, long float, work float, worked bool) bool
+    if self.top < QUALITY_LEAST * 1.25
+        return false
+    if self.level <= QUALITY_LEAST
+        return long > self.top_long * (1.0 - WORTH)
+    if not worked or self.level > self.top * 0.75
+        return false
+    saved := (self.top_work - work) * (self.top - QUALITY_LEAST) / (self.top - self.level)
+    saved < self.top_work * WORTH
 
 ## The reading that nine tenths of `xs` are no longer than; sorts `xs`.
 fn ninth(mut xs List[float]) float
