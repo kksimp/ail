@@ -2335,3 +2335,63 @@ writes the triangles last to first behind the indices, 4 bytes an index more:
 a device that draws cut-outs' depth first (std.gfx3d.25) needs them for a mesh
 drawn with a cut-off, and for a mesh without them makes them in the frame that
 first draws it so. The picture is the same either way. *(ADR 1736, ADR 1791)*
+
+**std.gfx3d.95** — `Scene.grass` is a list of `Grass` fields, empty by
+default; a scene without one is drawn as before, to the bit and at the cost
+it had. A field grows on a `Ground`, kept by `renderer.add_ground(ground)`
+and named by the handle that returns: `gfx3d.ground(heights, across, size,
+cover:)` is a square of `size` units with `across` heights along a side, row
+by row from its corner, and `cover`, a picture stretched over it, whose
+colour tints the blades and whose alpha scales their height (0 grows none).
+`ground.height_at(x, z)` is the height between the four heights around a
+place, and the slopes along x and z. The field's `at` is where the ground's
+corner stands. The ground is cut into squares of `GRASS_TILE` (8) units, and
+a square holds `Grass.blades()` blades, `density` a square unit and at most
+`GRASS_MOST`. Blade `i` of square `tx`, `tz` is `scene.grass_blade(field,
+ground, tx, tz, i)`: its place is `grass_place(grass_seed(tx, tz), i)`,
+65536ths of the square, and `grass_hash` gives its height (0.6 to 1.4 of
+`height`), turn, lean, shade and flutter. These are sums on whole numbers
+under 2^20, which every renderer works alike, so the same place grows the
+same blade whatever the camera, and squares meet without a seam. With `d`
+from the camera to the root, the field draws the share `min(1, near / d)` of
+its blades, the lowest numbers first, each wider by one over that share, so
+the ground stays as covered; the last tenth of them (`GRASS_GROW`) rise from
+nothing as the camera nears, and over the last fifth of `reach`
+(`GRASS_SINK`) blades sink into the ground and take the colour `far`. Past
+`reach` nothing is drawn. A blade is a strip of `points` points (9, 5 or 3;
+`blade_share`, `Blade.point`) from `root` colour to `tip`, bent as it
+leans. The wind leans it by `sway` times the gust at its root
+(`Scene.gust`, std.gfx3d.42) and flutters it. Its light is worked out once
+a point (`scene.grass_shown`): the sun on its face, the share `through` of
+it from behind, mixed towards the ground's own light as the blade is
+further off, the sky's and the ground's light, the sun's shadow at its root
+where the renderer has one, the grade (std.gfx3d.39) and fog
+(std.gfx3d.38). `scene.grass_tiles(grounds)` is the squares a renderer
+draws: those within `reach` that may be in the picture, each with the
+blades its nearest place keeps and with 9 points within `GRASS_CLOSE` (12)
+units, 5 within `GRASS_MID` (40) and 3 beyond, less where `Grass.points` or
+`detail` says so. `Timings.blades` and `blade_points` count what was sent
+(`grass_sent`). A GPU makes each blade in its vertex shader from the frame's
+floats (`scene.grass_block`) and the grounds' words (`ground_words`), one
+draw a square, solid, before the scene's items. At most `GRASS_FIELDS` (32)
+fields are drawn. Blades are thinner than a pixel, so the renderers agree
+in the mean colour of a block of pixels and not pixel by pixel. *(ADR 1807)*
+
+```ail rules=std.gfx3d.95
+use std.gfx3d
+
+fn main()
+    land := gfx3d.ground([0.0, 0.0, 2.0, 2.0], 2, 16.0)
+    y, _, slope := land.height_at(8.0, 4.0)
+    print("{y} {slope}")
+    field := gfx3d.Grass(ground: 0, at: gfx3d.v3(0.0, 0.0, 0.0), density: 100.0)
+    print(field.blades())
+    camera := gfx3d.camera(gfx3d.v3(8.0, 2.0, -4.0), gfx3d.v3(8.0, 1.0, 8.0), 60.0, 1.0)
+    mut scene := gfx3d.scene(camera, [], 0x000000)
+    scene.grass = [field]
+    tiles := scene.grass_tiles([land])
+    blades, points := gfx3d.grass_sent(tiles)
+    print("{tiles.len()} {blades} {points}")
+    if blade := scene.grass_blade(field, land, 0, 0, 0)
+        print(blade.root.x < 8.0 and blade.tall > 0.0)
+```

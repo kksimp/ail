@@ -1,0 +1,65 @@
+# ADR 1807: grass as blades made on the GPU
+
+- Status: Accepted
+- Date: 2026-12-26
+- Decided by: AI (delegated, ADR 0076)
+- Spec: std.gfx3d.95
+- Amends: [ADR 1692](1692-std-gfx3d.md)
+
+## Context
+
+Issue 3465: a game wants ground covered in grass to about 100 units, at 60
+frames a second on a desktop card and with a good picture on an Apple M2.
+As items (std.gfx3d.21) that is a record of 100 bytes a tuft built on the
+CPU every frame, and tufts drawn as cut-out pictures shade each pixel many
+times, which a chip that draws in tiles pays most for. The method here is
+the one Sucker Punch described for Ghost of Tsushima (GDC 2021, "Procedural
+Grass in Ghost of Tsushima"), written from the talk; no code is ported.
+
+## Decision
+
+- **`Scene.grass`, a list of `Grass` fields on a `Ground`** the renderer
+  keeps (`renderer.add_ground`). Empty by default: no pipeline is made and
+  nothing is sent until a frame has grass.
+- **A blade is made in the vertex shader** from its number in its square and
+  the point's number. Nothing is stored a blade: the frame sends about 120
+  floats, and 32 bytes and one draw a square of 8 units.
+- **Places and looks come from sums on whole numbers under 2^20**
+  (`grass_hash`, `grass_seed`, `grass_place`), exact in a float and alike on
+  the CPU, in SPIR-V and in Metal. The same place grows the same blade
+  wherever the camera is and squares meet without a seam.
+- **The CPU picks the squares and each square's blade count and points** by
+  its nearest place; the shader does only the last thinning, by the blade's
+  own distance. Blades thinned away go to their root and cost no pixels.
+- **Far off, fewer and wider blades** (share `near / d`, width over the
+  share), growing in over the last tenth, so the cover holds and nothing
+  pops. Points drop 9, 5, 3 with distance.
+- **Solid strips, all light at the points.** No blending, no cut-off, no
+  texture: each pixel is shaded once and the fragment stage hands on a
+  colour. Drawn before the items, so what stands in grass hides it early.
+- **The wind is the scene's gust** (`Scene.gust`, ADR 1809), so grass,
+  swaying items and cloth lean together.
+- **Room is kept in the frame's floats for eight places that push blades
+  aside** (feet, wheels); they are not read yet.
+
+## Consequences
+
+- The cost is points drawn, and it is printed: `Timings.blades` and
+  `blade_points`. `Grass.detail` and `points` cut it for weaker machines.
+- A GPU does not yet read the sun's shadow at a blade's root (the CPU's
+  renderer does), and lamps (std.gfx3d.29) do not light grass.
+- Renderers agree in the mean colour of a block, not pixel by pixel.
+
+## Rejected alternatives
+
+- **Tufts as swaying items with cut-out pictures.** The CPU and record cost
+  above, and several layers of pixels thrown away by the cut-off.
+- **Blades built on the CPU into a buffer each frame.** Hundreds of
+  thousands of blades a frame is tens of megabytes moved.
+- **A compute pass that culls blades into a buffer.** A second kind of
+  pipeline on both GPUs for what the square's count and one comparison in
+  the vertex shader already do.
+- **Random numbers from `sin` or floats.** They differ between GPUs and from
+  the CPU, so blades would move between machines and at square edges.
+- **Blended tips for soft edges.** Needs sorting and shades pixels twice;
+  four samples a pixel already soften a solid blade.
