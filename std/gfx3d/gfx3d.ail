@@ -6443,11 +6443,22 @@ pub struct SquareKeep
     pub key List[float] = []
     ## Whether the last call of `turn_squares` wants each square drawn.
     pub draw List[bool] = []
+    ## What the rain's square was last drawn with, a list to fill next, and
+    ## whether that drawing still stands (`Scene.keep_rain`).
+    pub rain List[float] = []
+    pub rain_spare List[float] = []
+    pub rain_held bool = false
 
 ## After this every square is drawn anew: for a renderer that replaced a mesh
 ## or a picture or lost its map.
 pub fn SquareKeep.forget(mut self)
     self.drawn = []
+    self.forget_rain()
+
+## After this the rain's square is drawn anew.
+fn SquareKeep.forget_rain(mut self)
+    self.rain.clear()
+    self.rain_held = false
 
 ## Every how many frames a farther square is drawn: `Light.shadow_turns`, and 1
 ## with one square.
@@ -6464,7 +6475,7 @@ pub fn Scene.hold_sun(self, mut keep SquareKeep, mut placed Places)
     placed.sun = none
     if self.shadow_turns() < 2
         keep.sun = none
-        keep.forget()
+        keep.drawn = []
         return
     now := self.light.dir.unit()
     mut nearest := self.light.shadow_reach
@@ -6501,7 +6512,7 @@ pub fn Scene.turn_squares(
     turns := self.shadow_turns()
     keep.draw = [true for _ in 0..count]
     if turns < 2 or count < 2
-        keep.forget()
+        keep.drawn = []
         return squares
     keep.frame += 1
     key := [
@@ -6531,6 +6542,59 @@ pub fn Scene.turn_squares(
         # The matrix of the farthest square is `lm` itself.
         out.push(q)
     out
+
+## Sets `keep.rain_held`: whether the rain's square of the map (std.gfx3d.85)
+## still holds what it would be drawn with, so that a renderer need not draw it
+## again (std.gfx3d.143): the square stands where it stood, and the casters
+## over it are the same items in the same places, casting alike. A mesh that
+## only sways or flutters counts as still. With `RainCover.bodies` it is drawn
+## every frame that a posed body is over it. `casters` is `Scene.casters`,
+## `bent` whether each mesh has joints and `meshes` as for `turn_squares`.
+pub fn Scene.keep_rain(
+    self,
+    mut keep SquareKeep,
+    placed Places,
+    casters List[int],
+    bent List[bool],
+    meshes int,
+)
+    q := self.rain_square() else
+        keep.forget_rain()
+        return
+    how := self.rain_cover else return
+    keep.rain_spare.clear()
+    for v in q.matrix.m
+        keep.rain_spare.push(v)
+    keep.rain_spare.push(q.side.to_float())
+    keep.rain_spare.push(meshes.to_float())
+    cx := 0.0 - q.matrix.m[12] * how.size * 0.5
+    cz := 0.0 - q.matrix.m[13] * how.size * 0.5
+    for n in casters
+        if n >= placed.len()
+            continue
+        box := placed.box(n)
+        round := box.hx.length() + box.hy.length() + box.hz.length()
+        if (box.mid.x - cx).abs() > how.size * 0.5 + round
+            or (box.mid.z - cz).abs() > how.size * 0.5 + round
+            continue
+        mesh := self.cast_mesh(n)
+        if mesh >= 0 and mesh < bent.len() and bent[mesh]
+            if how.bodies
+                keep.forget_rain()
+                return
+            continue
+        keep.rain_spare.push(n.to_float())
+        keep.rain_spare.push(mesh.to_float())
+        keep.rain_spare.push(self.lamp_flag(n).to_float())
+        for p in [box.mid, box.hx, box.hy, box.hz]
+            keep.rain_spare.push(p.x)
+            keep.rain_spare.push(p.y)
+            keep.rain_spare.push(p.z)
+    keep.rain_held = keep.rain_spare == keep.rain
+    if not keep.rain_held
+        keep.rain.clear()
+        for v in keep.rain_spare
+            keep.rain.push(v)
 
 ## `old`, a square as it was drawn, read from the place `s` of `lm`: its matrix
 ## is `lm` scaled and moved, since the light has not turned. `none` when it
@@ -6622,6 +6686,10 @@ fn Scene.stirred(self, k int, rects List[float], placed Places, casters List[int
 ## `size` of the world's units across, around the camera.
 pub struct RainCover
     pub size float = 64.0
+    ## Whether posed bodies (items of a mesh with joints) keep rain off too.
+    ## Left out, the ground under a standing person is wet, and the map from
+    ## above is not drawn anew while people walk.
+    pub bodies bool = false
 
 ## How far above and below the camera's eye the rain's square of the map
 ## reaches, the step by which that height moves, how far under a cover a place
@@ -6630,6 +6698,9 @@ pub RAIN_ABOVE := 96.0
 pub RAIN_STEP := 8.0
 pub RAIN_BIAS := 0.2
 pub RAIN_EDGE := 6.0
+## The longest step the square's middle moves by; a sixteenth of its size when
+## that is shorter.
+pub RAIN_STRIDE := 4.0
 
 ## Whether the scene keeps rain off what lies under a cover: with
 ## `rain_cover`, wetness, shadows and a camera with an eye.
@@ -6653,8 +6724,11 @@ pub fn Scene.rain_square(self) ShadowStep?
     half := SHADOW_SIZE / 2
     side := if self.lamp_shadows() > 0 then 256 else half
     texel := how.size / side.to_float()
-    cx := (eye.x / texel).floor() * texel
-    cz := (eye.z / texel).floor() * texel
+    # The middle moves in steps of whole texels, at most RAIN_STRIDE long, so
+    # that a renderer keeps the map while the eye stays near.
+    stride := (RAIN_STRIDE.min(how.size / 16.0) / texel).round().max(1.0) * texel
+    cx := (eye.x / stride + 0.5).floor() * stride
+    cz := (eye.z / stride + 0.5).floor() * stride
     top := (eye.y / RAIN_STEP).floor() * RAIN_STEP + RAIN_ABOVE
     span := 2.0 * RAIN_ABOVE
     k := 2.0 / how.size
@@ -7261,6 +7335,8 @@ pub struct MapPart
     ## Which of the sun's squares this is, for `Run.in_square`; -1 for a
     ## lamp's and the rain's, which draw everything.
     pub step int = -1
+    ## The rain's square.
+    pub rain bool = false
 
 ## Every square a GPU draws of the shadow map: the sun's `squares`, then six
 ## for each lamp that casts shadows (std.gfx3d.58). With `flip` the lamps' are
@@ -7297,7 +7373,15 @@ pub fn map_parts(
     # The rain's square (std.gfx3d.85): what the sun's are drawn with, seen
     # from above.
     if q := scene.rain_square()
-        out.push(MapPart(matrix: q.matrix, x: q.x, y: q.y, side: q.side, inset: 4, lamp: -1))
+        out.push(MapPart(
+            matrix: q.matrix,
+            x: q.x,
+            y: q.y,
+            side: q.side,
+            inset: 4,
+            lamp: -1,
+            rain: true,
+        ))
     out
 
 ## What a renderer remembers to keep a lamp's squares of the shadow map from

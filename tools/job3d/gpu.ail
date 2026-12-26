@@ -4512,8 +4512,71 @@ fn lean() ! render.RenderError
         same = same and kept.render(windy, 64, 64)?.pixels == less.render(windy, 64, 64)?.pixels
     print("saving memory: the same in the wind {same}")
 
+## What the rain's square sees of two roofs, one of which a game moves.
+fn under_roofs(camera_x float, roof_x float, mesh int) gfx3d.Scene
+    mut items := [
+        gfx3d.Instance(
+            mesh: mesh,
+            at: gfx3d.v3(0.0, -0.5, 0.0),
+            color: 0x808080,
+            scale: gfx3d.v3(40.0, 1.0, 40.0),
+        ),
+        gfx3d.Instance(
+            mesh: mesh,
+            at: gfx3d.v3(roof_x, 3.0, -1.0),
+            color: 0x806050,
+            scale: gfx3d.v3(3.0, 0.2, 3.0),
+        ),
+        gfx3d.Instance(
+            mesh: mesh,
+            at: gfx3d.v3(4.0, 3.0, -3.0),
+            color: 0x506080,
+            scale: gfx3d.v3(2.0, 0.2, 2.0),
+        ),
+    ]
+    camera := gfx3d.camera(gfx3d.v3(camera_x, 8.0, 9.0), gfx3d.v3(camera_x, 0.0, -1.0), 55.0, 1.0)
+    mut scene := gfx3d.scene(camera, items, 0x000000)
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(-0.3, -1.0, -0.2),
+        ambient: 0.4,
+        diffuse: 0.7,
+        shadows: true,
+        shadow_reach: 24.0,
+    )
+    scene.wetness = 1.0
+    scene.puddles = gfx3d.Puddles(amount: 0.5, size: 1.5)
+    scene.rain_cover = gfx3d.RainCover(size: 24.0)
+    scene
+
+## The rain's square kept from frame to frame (std.gfx3d.143): frames drawn
+## in a row, with the camera and a roof moving, are those of a new renderer.
+fn rain_kept() ! render.RenderError
+    mut kept := render.open_gpu()?
+    mesh := kept.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    mut apart := 0
+    for camera_x, roof_x in [
+        (0.0, -2.0),
+        (0.0, -2.0),
+        (0.4, -2.0),
+        (0.8, -2.0),
+        (0.8, 0.0),
+        (5.0, 0.0),
+        (5.0, 0.0),
+        (0.0, -2.0),
+    ]
+        mut fresh := render.open_gpu()?
+        fresh.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+        a := kept.render(under_roofs(camera_x, roof_x, mesh), 128, 128)?
+        b := fresh.render(under_roofs(camera_x, roof_x, mesh), 128, 128)?
+        for y in 0..128
+            for x in 0..128
+                if a.pixel(x, y) != b.pixel(x, y)
+                    apart += 1
+    print("rain's square kept: {apart} pixels unlike a new renderer's {apart == 0}")
+
 fn main() ! render.RenderError
     mut gpu := render.open_gpu()?
+    rain_kept()?
     print(gpu.backend())
     mut cpu := render.software()
     cube := gfx3d.box(2.0, 2.0, 2.0)

@@ -3731,7 +3731,8 @@ fn Vulkan.plan(
         placed: self.places,
         spans: self.places.reach,
     ) else scene.casters(self.order, self.boxes, self.bent, placed: self.places)
-    if scene.shadow_turns() > 1
+    # For the squares taken in turns and the rain's that is kept.
+    if scene.shadow_turns() > 1 or scene.covered()
         self.cast_now = casters
     scene.plan_kept_into(
         mut self.planned,
@@ -5145,7 +5146,8 @@ fn Vulkan.record_map(mut self, squares List[gfx3d.ShadowStep], scene gfx3d.Scene
     f32_at(clears, 0, 1.0)
     # With squares held (std.gfx3d.104) the map is kept, and each square that
     # is drawn is emptied first: aspect depth (2), the depth 1, one layer.
-    kept := self.square_keep.draw.any(|drawn| not drawn)
+    rained := self.square_keep.rain_held
+    kept := rained or self.square_keep.draw.any(|drawn| not drawn)
     wipe := rec(24)
     u32_at(wipe, 0, 2)
     f32_at(wipe, 8, 1.0)
@@ -5193,6 +5195,10 @@ fn Vulkan.record_map(mut self, squares List[gfx3d.ShadowStep], scene gfx3d.Scene
         for part in parts
             # Each square of the map in turn (std.gfx3d.43); the outermost
             # four texels of the sun's stay empty (std.gfx3d.27).
+            # The rain's square as it was drawn (std.gfx3d.143).
+            if part.rain and rained
+                continue
+            still := part.rain and not (if how := scene.rain_cover then how.bodies else false)
             if kept
                 if part.step >= 0
                     and part.step < self.square_keep.draw.len()
@@ -5230,6 +5236,8 @@ fn Vulkan.record_map(mut self, squares List[gfx3d.ShadowStep], scene gfx3d.Scene
                 if item_mesh < 0
                     or item_mesh >= self.loaded.len()
                     or self.loaded[item_mesh].count <= 0
+                    continue
+                if still and self.loaded[item_mesh].joints > 0
                     continue
                 wanted_streams := if run.bends then 6 else 5
                 if item_mesh != on_mesh or wanted_streams != streams
@@ -6065,6 +6073,13 @@ pub fn Vulkan.draw(
     self.uses_now = scene.item_uses()
     self.mark()
     self.plan(scene, meshes, lm, squares)?
+    scene.keep_rain(
+        mut self.square_keep,
+        self.places,
+        self.cast_now,
+        self.bent,
+        self.loaded.len() * 65536 + self.textures.len(),
+    )
     # Which squares are drawn this frame, the others read as they were.
     squares = scene.turn_squares(
         mut self.square_keep,
@@ -8618,6 +8633,13 @@ pub fn Vulkan.present(
     self.uses_now = scene.item_uses()
     self.mark()
     self.plan(scene, meshes, lm, squares)?
+    scene.keep_rain(
+        mut self.square_keep,
+        self.places,
+        self.cast_now,
+        self.bent,
+        self.loaded.len() * 65536 + self.textures.len(),
+    )
     # Which squares are drawn this frame, the others read as they were.
     squares = scene.turn_squares(
         mut self.square_keep,

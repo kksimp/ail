@@ -2525,9 +2525,10 @@ fn main()
 what lies under something: in a scene with wetness (std.gfx3d.49),
 `Light.shadows` and a camera with an eye, `Scene.covered()`, one more square
 of the shadow map (std.gfx3d.43) is drawn from straight above with what the
-sun's squares are drawn with, the items that cast shadows. `rain_square()`
+sun's squares are drawn with, the items that cast shadows (but see
+std.gfx3d.143). `rain_square()`
 is that square: `RainCover.size` (64) of the world's units across, its
-middle at the eye's `x` and `z` moved to a whole texel, reaching `RAIN_ABOVE`
+middle at the eye's `x` and `z` moved in steps (std.gfx3d.143), reaching `RAIN_ABOVE`
 (96) units above and below the eye's height moved to a whole `RAIN_STEP`
 (8). It has the map's last quarter, 1024 texels a side, or with lamps that
 cast shadows (std.gfx3d.58) the 256 texels in its last corner; the sun then
@@ -2558,6 +2559,42 @@ fn main()
     square := scene.rain_square() else return
     print(square.side)
     print(gfx3d.rain_slot(square)[11])
+```
+
+**std.gfx3d.143** — The middle of the rain's square (std.gfx3d.85) moves
+in steps of the whole number of texels nearest `RAIN_STRIDE` (4), or a
+sixteenth of `RainCover.size` when that is shorter, and at least one texel: it
+is the step nearest the eye. Posed bodies, the items whose mesh has joints,
+are left out of the square unless `RainCover.bodies`, `false` by default, is
+true, so the ground under a standing person is as wet as beside them. A
+renderer on a card keeps the square from frame to frame and draws it again
+only when what it shows has changed: its place, its size, or an item that casts
+into it appearing, going, moving, or casting with another mesh or other holes.
+A mesh that only sways or flutters (std.gfx3d.53) counts as still, and keeps
+the dry patch it had when the square was drawn. With `bodies`, the square is
+drawn every frame that a posed body is over it. `Scene.keep_rain(keep,
+placed, casters, bent, meshes)` is that rule, for a renderer: it sets
+`keep.rain_held`, and `keep.forget()` drops what was kept. *(ADR 1856)*
+
+```ail rules=std.gfx3d.143
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 9.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    roof := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 3.0, 0.0), color: 0x605850)
+    mut scene := gfx3d.scene(cam, [roof], 0x000000)
+    scene.light.shadows = true
+    scene.wetness = 1.0
+    scene.rain_cover = gfx3d.RainCover()
+    meshes := [gfx3d.box(2.0, 0.2, 2.0)]
+    boxes := [mesh.bounds() for mesh in meshes]
+    mut keep := gfx3d.SquareKeep()
+    mut placed := gfx3d.Places()
+    for _ in 0..2
+        scene.place(mut placed, boxes, [false])
+        casters := scene.casters(scene.draw_order(), boxes, [false], placed: placed)
+        scene.keep_rain(mut keep, placed, casters, [false], meshes.len())
+        print(keep.rain_held)   # false, then true
 ```
 
 **std.gfx3d.86** — A lamp with `PointLight.towards`, `none` by default, is a

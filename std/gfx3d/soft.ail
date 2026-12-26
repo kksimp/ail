@@ -1768,7 +1768,8 @@ fn shadow_map(
             lamp_square(mut map, meshes, scene, textures, lamp, casting, slot, face)
     # What keeps the rain off, seen from above (std.gfx3d.85).
     if q := scene.rain_square()
-        shadow_square(mut map, meshes, scene, q, textures)
+        still := if how := scene.rain_cover then not how.bodies else false
+        shadow_square(mut map, meshes, scene, q, textures, still: still)
     map
 
 ## A corner of a triangle on its way into a lamp's square: clip x, y, z and w,
@@ -1918,6 +1919,7 @@ fn shadow_square(
     scene gfx3d.Scene,
     square gfx3d.ShadowStep,
     textures List[gfx3d.Texture],
+    still bool = false,
 )
     n := gfx3d.SHADOW_SIZE
     lm := square.matrix
@@ -1930,6 +1932,9 @@ fn shadow_square(
         # A shadow mesh casts in the mesh's place (std.gfx3d.103).
         on := scene.cast_mesh(q)
         if on < 0 or on >= meshes.len()
+            continue
+        # With `still` no posed body casts (std.gfx3d.143).
+        if still and meshes[on].joints.len() > 0
             continue
         mesh, model := blown(scene, item, meshes[on].posed(item.pose))
         m := lm.mul(model)

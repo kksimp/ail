@@ -5645,7 +5645,9 @@ fn Metal.encode_map(
 ) ! MetalError
     # A square held from before (std.gfx3d.104) is kept as a lamp's held
     # squares are.
-    lamps_held := faces.any(|sides| sides != 63) or self.square_keep.draw.any(|drawn| not drawn)
+    lamps_held := faces.any(|sides| sides != 63)
+        or self.square_keep.draw.any(|drawn| not drawn)
+        or self.square_keep.rain_held
     self.map_ready(lamps_held)?
     if self.map == 0
         desc := msg4(
@@ -5687,6 +5689,10 @@ fn Metal.encode_map(
                 and part.step < self.square_keep.draw.len()
                 and not self.square_keep.draw[part.step]
                 continue
+            # The rain's square as it was drawn (std.gfx3d.143).
+            if part.rain and self.square_keep.rain_held
+                continue
+            still := part.rain and not (if how := scene.rain_cover then how.bodies else false)
             if part.lamp >= 0
                 and part.lamp < faces.len()
                 and ((faces[part.lamp] >> part.face) & 1) == 0
@@ -5735,6 +5741,8 @@ fn Metal.encode_map(
                 on := scene.cast_mesh(run.item)
                 # A shadow mesh that is not on the card casts nothing.
                 if on < 0 or on >= self.loaded.len() or self.loaded[on].count <= 0
+                    continue
+                if still and self.loaded[on].joints > 0
                     continue
                 holes := scene.cast_holed(run.item)
                 mut chosen := if holes then self.map_cut_pso else self.map_pso
@@ -6921,6 +6929,13 @@ fn Metal.run(
         self.ringer = blended_pipeline(self.device, self.passes, "splash_v", "splash_f", false)?
     c3 := time.mono_ns()
     # Which squares are drawn this frame, the others read as they were.
+    scene.keep_rain(
+        mut self.square_keep,
+        self.places,
+        casters,
+        [mesh.joints > 0 for mesh in self.loaded],
+        self.loaded.len() * 65536 + self.textures.len() + (if self.map == 0 then 1 << 40 else 0),
+    )
     squares = scene.turn_squares(
         mut self.square_keep,
         lm,
