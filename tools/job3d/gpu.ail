@@ -367,6 +367,43 @@ fn leafy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                     changed += 1
         before.push(b)
         print("  light through leaves {through}: {off} of 65536 pixels differ, {changed} changed {off < 3000 and (through == 0.0 or changed > 2000)}")
+    # A cut-out and a solid that fade (std.gfx3d.108), alone and with the
+    # creases, which read the frame's depth through the pattern's holes.
+    for creases in [false, true]
+        fading := [
+            gfx3d.Instance(mesh: floor, at: origin, color: 0xc0b090),
+            gfx3d.Instance(
+                mesh: card,
+                at: gfx3d.v3(-1.5, 1.6, 0.0),
+                color: 0xffffff,
+                texture: skin,
+                turn: 0.3,
+                cutoff: 0.5,
+                fade: 0.5,
+            ),
+            gfx3d.Instance(
+                mesh: card,
+                at: gfx3d.v3(1.8, 1.6, 0.0),
+                color: 0x60c040,
+                turn: -0.4,
+                shine: 0.4,
+                fade: -0.25,
+            ),
+        ]
+        mut scene := gfx3d.Scene(camera: cam, items: fading, light: light, background: 0x102030)
+        if creases
+            scene.occlusion = gfx3d.Occlusion(radius: 0.5, strength: 1.0)
+        a := gpu.render(scene, 256, 256)?
+        b := cpu.render(scene, 256, 256)?
+        mut off := 0
+        mut holes := 0
+        for y in 0..256
+            for x in 0..256
+                if not alike(a.pixel(x, y), b.pixel(x, y))
+                    off += 1
+                if b.pixel(x, y) != before[0].pixel(x, y)
+                    holes += 1
+        print("  a cut-out and a solid fading (creases {creases}): {off} of 65536 pixels differ, {holes} changed by the fade {off < 3000 and holes > 1500}")
 
 ## Surroundings (std.gfx3d.50): six pictures of stripes around a mirror floor,
 ## a glossy box and a dull one. The GPU and the CPU agree, sharp and blurred,
@@ -2082,6 +2119,29 @@ fn bent(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                 if not alike(a.pixel(x, y), b.pixel(x, y))
                     off += 1
         print("bent (shadows {shadows}, shine {shine}): {off} of 65536 pixels differ {off < 3000}")
+    # A mesh that bends, fading (std.gfx3d.108).
+    items[1].fade = 0.5
+    items[2].fade = -0.5
+    items[3].alpha = 1.0
+    fading := gfx3d.Scene(
+        camera: cam,
+        items: items,
+        light: gfx3d.Light(
+            dir: gfx3d.v3(-0.3, -0.8, -0.5).unit(),
+            ambient: 0.3,
+            diffuse: 0.7,
+            shadows: true,
+        ),
+        background: 0x102030,
+    )
+    faded_gpu := gpu.render(fading, 256, 256)?
+    faded_cpu := cpu.render(fading, 256, 256)?
+    mut fade_off := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(faded_gpu.pixel(x, y), faded_cpu.pixel(x, y))
+                fade_off += 1
+    print("bent and fading: {fade_off} of 65536 pixels differ {fade_off < 3000}")
 
 ## Shadows kept near the camera in a wide world (std.gfx3d.27): a block that
 ## does not cast, one inside the reach and one outside it.
@@ -2777,6 +2837,86 @@ fn shown(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                     shade += 1
     print("shows: for the eye alone {eye} pixels from the box with no shadow {eye == 0}; nowhere {nowhere} from no box {nowhere == 0}; for the shadow alone {beside} from the whole outside the box {beside == 0}, a shadow of {shade} pixels {shade > 100}")
 
+## `Instance.fade` (std.gfx3d.108): the GPU leaves out the pixels the CPU
+## renderer does, a fading item and the one coming fill each pixel once, and
+## an item that is gone keeps its shadow.
+fn faded(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    box := gpu.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    ground := gpu.add_mesh(gfx3d.box(20.0, 0.1, 20.0))
+    cpu_box := cpu.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    cpu_ground := cpu.add_mesh(gfx3d.box(20.0, 0.1, 20.0))
+    mut on_gpu := List[image.Image]()
+    mut on_cpu := List[image.Image]()
+    # No box, the box whole, at a half, at a quarter with the next coming in
+    # blue, the blue one alone, and the box gone with its shadow.
+    for how in 0..6
+        for side in 0..2
+            mut scene := gfx3d.scene(
+                gfx3d.camera(gfx3d.v3(3.0, 4.0, 6.0), gfx3d.v3(0.0, 0.5, 0.0), 50.0, 1.5),
+                [],
+                0x8090a0,
+            )
+            scene.light.shadows = how == 5
+            scene.light.dir = gfx3d.v3(-0.4, -1.0, -0.3).unit()
+            scene.items.push(gfx3d.Instance(
+                mesh: if side == 0 then ground else cpu_ground,
+                at: gfx3d.v3(0.0, -0.05, 0.0),
+                color: 0x909090,
+                casts: false,
+            ))
+            if how != 0 and how != 4
+                scene.items.push(gfx3d.Instance(
+                    mesh: if side == 0 then box else cpu_box,
+                    at: gfx3d.v3(0.0, 1.2, 0.0),
+                    color: 0xc04020,
+                    fade: [0.0, 0.0, 0.5, 0.25, 0.0, 1.0][how],
+                ))
+            if how == 3 or how == 4
+                scene.items.push(gfx3d.Instance(
+                    mesh: if side == 0 then box else cpu_box,
+                    at: gfx3d.v3(0.0, 1.2, 0.0),
+                    color: 0x2040c0,
+                    fade: if how == 3 then -0.75 else 0.0,
+                ))
+            if side == 0
+                on_gpu.push(gpu.render(scene, 240, 160)?)
+            else
+                on_cpu.push(cpu.render(scene, 240, 160)?)
+    mut own := 0
+    mut left := 0
+    mut agree := 0
+    mut first := 0
+    mut next := 0
+    mut neither := 0
+    mut shadow := 0
+    for y in 1..159
+        for x in 1..239
+            # Pixels with the box all around them on both renderers: at its
+            # rim the GPU draws part of a pixel.
+            mut inside := true
+            for dy in -1..2
+                for dx in -1..2
+                    if on_gpu[1].pixel(x + dx, y + dy) == on_gpu[0].pixel(x + dx, y + dy)
+                        or on_cpu[1].pixel(x + dx, y + dy) == on_cpu[0].pixel(x + dx, y + dy)
+                        inside = false
+            if on_gpu[5].pixel(x, y) != on_gpu[0].pixel(x, y)
+                shadow += 1
+            if not inside
+                continue
+            own += 1
+            kept := on_gpu[2].pixel(x, y) == on_gpu[1].pixel(x, y)
+            if kept
+                left += 1
+            if kept == (on_cpu[2].pixel(x, y) == on_cpu[1].pixel(x, y))
+                agree += 1
+            if on_gpu[3].pixel(x, y) == on_gpu[1].pixel(x, y)
+                first += 1
+            elif on_gpu[3].pixel(x, y) == on_gpu[4].pixel(x, y)
+                next += 1
+            else
+                neither += 1
+    print("fade: at a half {left} of {own} pixels left {(left * 2 - own).abs() * 50 < own}, the same ones as on the CPU {agree} of {own} {agree == own}; one going and one coming {first} and {next}, neither {neither} {neither == 0 and (first * 4 - own * 3).abs() * 25 < own}; gone with its shadow left, {shadow} pixels {shadow > 100}")
+
 fn main() ! render.RenderError
     mut gpu := render.open_gpu()?
     print(gpu.backend())
@@ -2806,6 +2946,7 @@ fn main() ! render.RenderError
     print("glass: gpu {c.pixel(32, 32).to_hex()} cpu {d.pixel(32, 32).to_hex()} {near(c.pixel(32, 32), d.pixel(32, 32))}")
     shadowed(mut gpu, mut cpu)?
     shown(mut gpu, mut cpu)?
+    faded(mut gpu, mut cpu)?
     textured(mut gpu, mut cpu)?
     patched(mut gpu, mut cpu)?
     veiled(mut gpu, mut cpu)?
