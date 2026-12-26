@@ -2434,7 +2434,7 @@ picks. `d.pick(kind, id, at, size, loaded = 0, seen = true)` gives the
 - A level changes only when the size is 15% past its limit, after half a
   second at the level before, and at most 10 things change in a frame and 16
   fade at once, the largest first. `Choice.was` is the level it fades from and
-  `mix` the share of `level`, 1 in a quarter second: the items of `was` are
+  `mix` the share of `level`, 1 after 0.3 seconds: the items of `was` are
   drawn with `fade: mix` and those of `level` with `fade: mix - 1`
   (std.gfx3d.108).
 - `loaded` is the finest level the program has ready; a finer one is not
