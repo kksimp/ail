@@ -1,0 +1,234 @@
+# A list read out of a struct a call has just made is taken, not copied, when nothing reads the field
+# afterwards (own.val.1, ADR 1793). Every function here prints the same with `AIL_OPT_OFF=ownfield`.
+
+use std.gc
+
+struct St
+    n int
+    xs List[int]
+    ys List[int]
+
+fn make(n int) St
+    St(n: n, xs: [i for i in 0..n], ys: [i * 2 for i in 0..n])
+
+fn again(n int) int
+    mut st := make(n)
+    mut t := 0
+    for r in 0..3
+        st = make(n + r)
+        mut xs := st.xs
+        xs[0] = 100 + r
+        t += xs[0] + st.xs[0] + st.ys.len()
+    t
+
+## A copy inside a loop over one struct: every pass needs its own list.
+fn looped(n int) int
+    st := make(n)
+    mut keep := List[List[int]]()
+    for r in 0..3
+        mut xs := st.xs
+        xs[0] = r + 1
+        keep.push(xs)
+    keep[0][0] * 100 + keep[1][0] * 10 + keep[2][0]
+
+## The struct is made inside the loop: one copy for each.
+fn each(n int) int
+    mut keep := List[List[int]]()
+    for r in 0..3
+        st := make(n)
+        mut xs := st.xs
+        xs[0] = r + 1
+        keep.push(xs)
+    keep[0][0] * 100 + keep[1][0] * 10 + keep[2][0]
+
+## The field is read again after the copy.
+fn reread(n int) int
+    st := make(n)
+    mut xs := st.xs
+    xs[1] = 77
+    xs[1] * 1000 + st.xs[1] + st.xs.len()
+
+## Two copies of one field.
+fn twice(n int) int
+    st := make(n)
+    mut a := st.ys
+    mut b := st.ys
+    a[1] = 5
+    b[1] = 6
+    a[1] * 10 + b[1]
+
+## The whole struct is used afterwards.
+fn whole(n int) int
+    st := make(n)
+    mut xs := st.xs
+    xs[2] = 9
+    other := st
+    xs[2] * 10 + other.xs[2]
+
+fn pick(n int, first bool) int
+    st := make(n)
+    if first
+        mut xs := st.xs
+        xs[3] = 50
+        return xs[3] + xs.len()
+    mut ys := st.ys
+    ys[3] = 60
+    ys[3] + ys.len()
+
+fn grow(mut st St, k int)
+    st.xs.push(k)
+    st.n += 1
+
+fn total(st St) int
+    mut t := 0
+    for x in st.xs
+        t += x
+    t + st.n
+
+## Calls before the copy are fine; one after it keeps the copy.
+fn before(n int) int
+    mut st := make(n)
+    grow(mut st, 5)
+    t := total(st)
+    mut xs := st.xs
+    xs[0] = 1000
+    t + xs[0] + xs.len()
+
+fn after(n int) int
+    mut st := make(n)
+    mut xs := st.xs
+    xs[0] = 1000
+    grow(mut st, 5)
+    total(st) + xs[0] + xs.len()
+
+## An earlier copy of the same field, an element read first, a length read afterwards.
+fn earlier(n int) int
+    st := make(n)
+    a := st.xs
+    first := st.ys[1]
+    mut b := st.xs
+    b[0] = 7
+    mut c := st.ys
+    c[1] = 70
+    a[0] + b[0] + c[1] + first
+
+fn length_after(n int) int
+    st := make(n)
+    mut xs := st.xs
+    xs.push(1)
+    xs.len() * 100 + st.xs.len()
+
+## Taken in a loop that reads the field on the way round.
+fn round(n int) int
+    st := make(n)
+    mut t := 0
+    mut keep := List[int]()
+    for r in 0..3
+        t += st.ys[r]
+        if r == 2
+            keep = st.ys
+            keep[0] = 500
+    t + keep[0] + st.ys[0]
+
+TABLE := make(4)
+
+fn table() St
+    TABLE
+
+fn constant() int
+    t := table()
+    mut xs := t.xs
+    xs[0] = 99
+    u := table()
+    xs[0] * 100 + u.xs[0] + TABLE.xs[0]
+
+## A field that points to its list (a generic struct), and one kept in place (mem.layout.7).
+struct Two[T]
+    a List[T]
+    b List[T]
+
+fn two(n int) Two[str]
+    Two(a: ["a{i}" for i in 0..n], b: ["b{i}" for i in 0..n])
+
+fn far(n int) str
+    t := two(n)
+    mut a := t.a
+    mut b := t.b
+    a.push("end")
+    b[0] = "first"
+    "{a[0]} {a[n]} {b[0]} {b[n - 1]} {a.len()} {b.len()}"
+
+## A large struct: one list out of many fields, the others read before and after.
+struct Wide
+    id int
+    name str
+    w0 float
+    w1 float
+    w2 float
+    w3 float
+    tags List[str]
+    rows List[List[int]]
+    w4 float
+    w5 float
+    marks List[int]
+    w6 float
+    note str
+
+fn wide(n int) Wide
+    Wide(id: n, name: "wide{n}", w0: 0.5, w1: 1.5, w2: 2.5, w3: 3.5, tags: ["t{i}" for i in 0..n],
+        rows: [[i, i * i] for i in 0..n], w4: 4.5, w5: 5.5, marks: [i * 3 for i in 0..n], w6: 6.5, note: "n")
+
+fn large(n int) str
+    w := wide(n)
+    sum := w.w0 + w.w3
+    mut rows := w.rows
+    mut tags := w.tags
+    rows[1][1] = 400
+    rows.push([7, 7])
+    tags.push(w.name)
+    "{sum + w.w6} {rows[1][1]} {rows.len()} {tags[n]} {w.marks[2]} {w.note} {w.id}"
+
+## The taken lists outlive their structs across collections, and grow afterwards.
+fn kept(rounds int) int
+    mut all := List[List[str]]()
+    mut inner := List[List[List[int]]]()
+    for r in 0..rounds
+        w := wide(20 + r % 5)
+        mut tags := w.tags
+        mut rows := w.rows
+        for k in 0..40
+            tags.push("more{r}_{k}")
+            rows.push([r, k])
+        all.push(tags)
+        inner.push(rows)
+        junk := ["junk{r}_{k}" for k in 0..300]
+        if junk.len() != 300
+            return -1
+    mut t := 0
+    for r in 0..rounds
+        n := 20 + r % 5
+        if all[r].len() != n + 40 or all[r][n + 39] != "more{r}_39" or all[r][0] != "t0"
+            t += 1
+        if inner[r].len() != n + 40 or inner[r][n + 39][1] != 39 or inner[r][3][1] != 9
+            t += 1
+    t
+
+fn main()
+    print(before(8))
+    print(after(8))
+    print(earlier(8))
+    print(length_after(8))
+    print(round(8))
+    print(constant())
+    print(again(8))
+    print(looped(8))
+    print(each(8))
+    print(reread(8))
+    print(twice(8))
+    print(whole(8))
+    print(pick(8, true) + pick(8, false))
+    print(far(6))
+    print(large(5))
+    before := gc.stats()["collections"]
+    wrong := kept(2000)
+    print("wrong: {wrong}, collected: {gc.stats()["collections"] > before}")

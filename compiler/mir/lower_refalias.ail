@@ -14,13 +14,15 @@ struct RefWrite
     ## The write replaces a list or struct that lies in the field itself (mem.layout.6), so only an
     ## argument that is that very field sees it.
     whole bool
+    ## The local whose object it is in, "" when unknown or not a local's.
+    root str
 
-## A value passed with `mut` (or as a `mut self` receiver), from the place `field` names; `shared`
-## when that place is reached through a `ref`, else it is inside a parameter of the function.
+## A value passed with `mut` (or as a `mut self` receiver), from the place `field` names: `who` holds it.
 struct MutPass
     field str
     ty Ty
-    shared bool
+    who Holder
+    root str
 
 ## A copy to decide on: value `id` of function `fun`, of a value in `field`.
 struct ArgCopy
@@ -33,40 +35,61 @@ struct ArgCopy
     ## The value lies in a read-only `self` of this type, which may be what a cell holds; "" for a value that
     ## this function reads through a `ref`.
     owner str
+    ## The value lies in an object that only this function holds: a local's.
+    own bool
+    ## Of the arms of an `if` or a `match`, one may be a local's object and another one that a cell holds.
+    either bool
+    ## That local, "" when it isn't known.
+    root str
 
 ## The entry for a call through a function value.
 ANY_FN := "#any"
 
 struct RefWatch
-    ## What each function writes through a `ref`, and through its `mut` parameters.
+    ## What each function writes through a `ref`, through its `mut` parameters, and in its own locals.
     refs Map[str, List[RefWrite]]
     params Map[str, List[RefWrite]]
-    ## The values passed with `mut`, by `FUNCTION|VALUE`.
+    own Map[str, List[RefWrite]]
+    ## The values passed with `mut`, by `FUNCTION|VALUE` and, for the call they go to, `#SITE|ARGUMENT`: the
+    ## value may be another one with the same content once the function is simplified.
     passes Map[str, MutPass]
     copies List[ArgCopy]
+    ## The function of the last one, so that a call in a function without any looks nothing up.
+    passer str
     ## Where the object of a name read in place comes from, by `FUNCTION|KEY`.
     from Map[str, Origin]
 
 ## The place whose object a name reads: its field as `Node.i`, whether that lies in the read-only `self`, who
-## else can hold it, and whether something outside the function may.
+## else can hold it, and whether something outside the function may. `brief`: the place may change later, so a
+## second name for the object may outlast what it holds now. `root`: the local that owns the object, "" when unknown.
 struct Origin
     field str
     mine bool
     holder Holder
     held bool
+    brief bool
+    fields List[str]
+    root str
+    ## An `if` or a `match`, whose arms may give objects of different holders.
+    mixed bool = false
 
 fn new_ref_watch() RefWatch
-    RefWatch(refs: {}, params: {}, passes: {}, copies: [], from: {})
+    RefWatch(refs: {}, params: {}, own: {}, passes: {}, passer: "", copies: [], from: {})
 
-fn RefWatch.add(mut self, fun str, shared bool, w RefWrite) bool
-    if shared
-        if self.refs.contains(fun) and self.refs[fun].contains(w)
-            return false
-        self.refs.push(fun, w)
-        return true
-    if self.params.contains(fun) and self.params[fun].contains(w)
-        return false
-    self.params.push(fun, w)
+fn RefWatch.add(mut self, fun str, who Holder, w RefWrite) bool
+    match who
+        Cell =>
+            if self.refs.contains(fun) and self.refs[fun].contains(w)
+                return false
+            self.refs.push(fun, w)
+        Caller =>
+            if self.params.contains(fun) and self.params[fun].contains(w)
+                return false
+            self.params.push(fun, w)
+        Nobody =>
+            if self.own.contains(fun) and self.own[fun].contains(w)
+                return false
+            self.own.push(fun, w)
     true
 
 # ---- places ----
@@ -136,11 +159,13 @@ fn Lower.note_ref_write(mut self, place ast.Expr)
 fn Lower.note_write_of(mut self, place ast.Expr, t Ty, whole bool)
     if self.is_rt
         return
-    shared := match self.holder_of(place)
-        Cell => true
-        Caller => false
-        Nobody => return
-    _ := watch.add(fname, shared, RefWrite(field: self.kept_in(place), ty: t, whole: whole))
+    who := self.holder_of(place)
+    _ := watch.add(fname, who, RefWrite(
+        field: self.kept_in(place),
+        ty: t,
+        whole: whole,
+        root: if who == Holder.Nobody then self.owner_local(place) else "",
+    ))
 
 ## An assignment to `target`: the object that holds the field or element changes.
 fn Lower.note_ref_assign(mut self, target ast.Expr)
@@ -179,10 +204,7 @@ fn Lower.note_inline_write(mut self, target ast.Expr)
 fn Lower.note_elem_fields(mut self, place ast.Expr, t Ty)
     if self.is_rt
         return
-    shared := match self.holder_of(place)
-        Cell => true
-        Caller => false
-        Nobody => return
+    who := self.holder_of(place)
     match t
         Struct(n) =>
             l := lay.by.get(n) else return
@@ -190,7 +212,12 @@ fn Lower.note_elem_fields(mut self, place ast.Expr, t Ty)
             for k in 0..slots.len()
                 if k < l.inl.len() and l.inl[k] > 0
                     at := "{n}.{slots[k].name}"
-                    _ := watch.add(fname, shared, RefWrite(field: at, ty: slots[k].ty, whole: true))
+                    _ := watch.add(fname, who, RefWrite(
+                        field: at,
+                        ty: slots[k].ty,
+                        whole: true,
+                        root: if who == Holder.Nobody then self.owner_local(place) else "",
+                    ))
                     self.note_elem_fields(place, slots[k].ty)
         _ => return
 
@@ -232,25 +259,44 @@ fn Lower.note_ref_method(mut self, recv ast.Expr, name str, args List[ast.Arg])
 fn Lower.note_mut_pass(mut self, e ast.Expr, id int, t Ty)
     if self.is_rt or id < 0
         return
-    shared := match self.holder_of(e)
-        Cell => true
-        Caller => false
-        Nobody => return
-    watch.passes["{fname}|{id}"] = MutPass(field: self.kept_in(e), ty: t, shared: shared)
+    who := self.holder_of(e)
+    watch.passer = fname
+    watch.passes["{fname}|{id}"] = MutPass(
+        field: self.kept_in(e),
+        ty: t,
+        who: who,
+        root: self.owner_local(e),
+    )
+
+## The call at `site` takes `args`.
+fn Lower.note_call_passes(mut self, args List[int], site int)
+    if self.is_rt or watch.passer != fname
+        return
+    for k in 0..args.len()
+        if p := watch.passes.get("{fname}|{args[k]}")
+            watch.passes["#{site}|{k}"] = p
+
+## What argument `k` of the call `i` in the function `fun` was passed with, when that is `mut`.
+fn RefWatch.pass_of(self, fun str, i Inst, k int) MutPass?
+    if p := self.passes.get("#{i.site}|{k}")
+        return p
+    self.passes.get("{fun}|{i.arg(k)}")
 
 ## `for mut x in place`: any object inside an element may change.
 fn Lower.note_ref_for_mut(mut self, place ast.Expr)
     if self.is_rt
         return
-    shared := match self.holder_of(place)
-        Cell => true
-        Caller => false
-        Nobody => return
+    who := self.holder_of(place)
     t := self.recv_ty(place) else Ty.Unknown
     mut all := List[Ty]()
     self.objects_in(ref_target(t) else t, mut all)
     for x in all
-        _ := watch.add(fname, shared, RefWrite(field: "*", ty: x, whole: false))
+        _ := watch.add(fname, who, RefWrite(
+            field: "*",
+            ty: x,
+            whole: false,
+            root: if who == Holder.Nobody then self.owner_local(place) else "",
+        ))
 
 ## The types of the objects a value of type `t` is made of, `t` included.
 fn Lower.objects_in(self, t Ty, mut out List[Ty])
@@ -290,25 +336,62 @@ fn Lower.objects_in(self, t Ty, mut out List[Ty])
 fn Lower.arg_apart(mut self, e ast.Expr, v Val) int
     self.apart(e, v)
 
-## The name `n` reads the object of the place `e` in place.
-fn Lower.note_from(mut self, n str, e ast.Expr)
-    if self.is_rt
-        return
-    key := lookup(n) else return
-    watch.from["{fname}|{key}"] = Origin(
+## Where the object of the place `e` comes from. Asked before a name for it is declared, which may hide `e`'s own.
+fn Lower.origin_of(self, e ast.Expr) Origin
+    Origin(
         field: self.kept_in(e),
         mine: self.in_self(e),
         holder: self.holder_of(e),
         held: self.held_outside(e),
+        fields: self.fields_of(e),
+        brief: self.place_changes(e),
+        root: self.owner_local(e),
+        mixed: not is_place(e) and self.place_tail(e, true),
     )
 
-## The names bound in the innermost scope are the object of `e`, or parts of it.
-fn Lower.note_scope_from(mut self, e ast.Expr)
-    # `match (self.a, b)`: the parts stay as they are.
-    if tuple_items(e).any(|x| self.held_outside(x))
+## `origin_of` the value that `if n := x` binds.
+fn Lower.bound_origin(self, c ast.Cond) Origin?
+    match c
+        Bind(_, _, x) => self.origin_of(x)
+        Test => none
+
+## The name `n` reads the object that `from` tells of in place.
+fn Lower.note_from(mut self, n str, from Origin)
+    if self.is_rt
+        return
+    key := lookup(n) else return
+    watch.from["{fname}|{key}"] = from
+
+## The name `n` reads the place `e` only as long as nothing changes that.
+fn Lower.note_brief(mut self, n str)
+    key := "{fname}|{lookup(n) else ""}"
+    if watch.from.contains(key)
+        watch.from[key].brief = true
+
+## The names bound in the innermost scope are parts of the value that `match` looks at, which `from` tells of.
+## `inside`: they lie in it, as the fields of a struct or tuple do, and it may change, so each name holds its
+## part as it is now.
+fn Lower.note_scope_from(mut self, from Origin, inside bool)
+    if self.is_rt
         return
     for n in self.scopes[self.scopes.len() - 1].keys()
-        self.note_from(n, e)
+        key := lookup(n) else continue
+        t := var_ty.get(key) else continue
+        if not inside or is_uniq(t) or not self.held_ty(t)
+            self.note_from(n, from)
+            continue
+        # Which field of the value a name got isn't followed.
+        part := Origin(
+            field: "*",
+            mine: from.mine,
+            holder: from.holder,
+            held: from.held,
+            fields: [],
+            brief: from.brief,
+            root: from.root,
+        )
+        write_var(key, cur, self.copy_from(part, Val(id: read_var(key, cur), ty: t)))
+        self.note_apart(key)
 
 @allow("expr.match.3") fn tuple_items(e ast.Expr) List[ast.Expr]
     match e
@@ -316,8 +399,8 @@ fn Lower.note_scope_from(mut self, e ast.Expr)
         _ => []
 
 ## The name `n` of `if n := x` is `x` behind a copy to decide on: nothing else holds it.
-fn Lower.note_bound_from(mut self, n str, x ast.Expr)
-    self.note_from(n, x)
+fn Lower.note_bound_from(mut self, n str, x ast.Expr, from Origin)
+    self.note_from(n, from)
     key := lookup(n) else return
     if self.opt_live(x) and self.held_ty(var_ty.get(key) else Ty.Unknown)
         self.note_apart(key)
@@ -329,6 +412,9 @@ fn Lower.note_apart(mut self, key str)
         mine: false,
         holder: Holder.Nobody,
         held: false,
+        fields: [],
+        brief: false,
+        root: "",
     )
 
 ## Whether the object of the place `e` lies in the read-only `self`.
@@ -350,7 +436,7 @@ fn Lower.step_in_self(self, r ast.Expr) bool
 ## `if n := e`: `v`, the element of a collection inside a cell, as `n` holds it.
 fn Lower.bound_apart(mut self, c ast.Cond, v Val) Val
     match c
-        Bind(_, _, x) => if self.opt_live(x) then Val(id: self.apart(x, v), ty: v.ty) else v
+        Bind(_, _, x) => if self.opt_live(x) then self.kept_apart(x, v) else v
         Test => v
 
 fn Lower.apart(mut self, e ast.Expr, v Val) int
@@ -358,6 +444,11 @@ fn Lower.apart(mut self, e ast.Expr, v Val) int
         return v.id
     if not self.held_outside(e)
         return v.id
+    self.copy_from(self.origin_of(e), v)
+
+## A copy of `v`, read from the place `from` tells of, that `settle_arg_copies` drops when nothing changes the place
+## while the copy is in use.
+fn Lower.copy_from(mut self, from Origin, v Val) int
     name := "copy.arg.{v.ty.name()}"
     if not sigs.contains(name)
         sigs[name] = Sig(params: [v.ty], ret: v.ty, fails: false)
@@ -366,10 +457,13 @@ fn Lower.apart(mut self, e ast.Expr, v Val) int
     watch.copies.push(ArgCopy(
         fun: fname,
         id: id,
-        field: self.kept_in(e),
+        field: from.field,
         ty: v.ty,
-        fields: self.fields_of(e),
-        owner: if self.in_self(e) and self.self_in_cell() then self.self_ty else "",
+        fields: from.fields,
+        owner: if from.mine and self.self_in_cell() then self.self_ty else "",
+        own: from.holder == Holder.Nobody and not from.held,
+        either: from.mixed,
+        root: from.root,
     ))
     id
 
@@ -385,6 +479,41 @@ fn Lower.fields_of(self, e ast.Expr) List[str]
             Member => out.push(self.kept_in(x))
             _ => continue
     out
+
+## The place `e`, read in place by a name that lives on: `v`, or a copy to decide on when the object may change
+## while the name is in use.
+fn Lower.kept_apart(mut self, e ast.Expr, v Val) Val
+    if self.is_rt or is_uniq(v.ty) or not self.held_ty(v.ty) or not self.place_changes(e)
+        return v
+    Val(id: self.copy_from(self.origin_of(e), v), ty: v.ty)
+
+## The place that holds the element `e`: `m` for `m.get(k)?`.
+@allow("expr.match.3") fn held_place(e ast.Expr) ast.Expr
+    match e
+        Method(r, name, _, _) => if hands_out(name) then held_place(r) else e
+        Try(x, _, _) => held_place(x)
+        _ => e
+
+## The local that owns the object which the place `e` lies in, "" when that isn't known: two locals never share an
+## object (own.val.1).
+fn Lower.owner_local(self, e ast.Expr) str
+    root := path_root(held_place(e)) else return ""
+    key := lookup(root) else return ""
+    at := "{fname}|{key}"
+    if o := watch.from.get(at)
+        return o.root
+    if facts.locals.contains(at) then key else ""
+
+## Whether something may change the object of the place `e` while this function runs.
+fn Lower.place_changes(self, e ast.Expr) bool
+    if self.held_outside(e)
+        return true
+    root := path_root(held_place(e)) else return false
+    key := lookup(root) else return self_slot(root) >= 0
+    at := "{fname}|{key}"
+    if o := watch.from.get(at)
+        return o.brief
+    not facts.stable.contains(at)
 
 ## Whether `e` may give an object that a cell holds.
 fn Lower.held_outside(self, e ast.Expr) bool
@@ -447,7 +576,7 @@ fn Lower.follow_ref_writes(mut self)
         more = false
         for g in taken.sorted()
             for w in watch.refs.get(g) else []
-                more = watch.add(ANY_FN, true, w) or more
+                more = watch.add(ANY_FN, Holder.Cell, w) or more
         for f in self.funcs
             if f.name.starts_with("rt.")
                 continue
@@ -455,19 +584,26 @@ fn Lower.follow_ref_writes(mut self)
                 for i in b.insts
                     if i.op == "icall"
                         for w in watch.refs.get(ANY_FN) else []
-                            more = watch.add(f.name, true, w) or more
+                            more = watch.add(f.name, Holder.Cell, w) or more
                     elif i.op == "call" and not i.name.starts_with("rt.")
                         for w in watch.refs.get(i.name) else []
-                            more = watch.add(f.name, true, w) or more
+                            more = watch.add(f.name, Holder.Cell, w) or more
                         if f.name.starts_with("any.")
                             # A dispatcher hands its own `mut` parameters on.
                             for w in watch.params.get(i.name) else []
-                                more = watch.add(f.name, false, w) or more
+                                more = watch.add(f.name, Holder.Caller, w) or more
+                        if not watch.params.contains(i.name)
+                            continue
                         for k in 0..i.argc()
-                            p := watch.passes.get("{f.name}|{i.arg(k)}") else continue
+                            p := watch.pass_of(f.name, i, k) else continue
                             for w in watch.params.get(i.name) else []
-                                more = watch.add(f.name, p.shared, through(w, p)) or more
+                                more = watch.add(f.name, p.who, through(w, p)) or more
 
 ## The callee's write `w` of what it was passed, as a write of the place `p` it was passed from.
 fn through(w RefWrite, p MutPass) RefWrite
-    if w.field == "^" then RefWrite(field: p.field, ty: w.ty, whole: w.whole) else w
+    RefWrite(
+        field: if w.field == "^" then p.field else w.field,
+        ty: w.ty,
+        whole: w.whole,
+        root: if p.who == Holder.Nobody then p.root else "",
+    )
